@@ -16,7 +16,7 @@ behind an unfinished `early.json`.
 **Keep the public gate for now.** A deposit included after that collection
 cannot reach safe first on the same canonical chain. Only a buyer who
 already funded earlier could gain GPU time in this window. The
-[browser](../../dreggference/web/src/buyer/session.ts) waits for a fresh
+[browser](https://github.com/emberian/dregg-winter-workshop/blob/1a1b2a157/dreggference/web/src/buyer/session.ts) waits for a fresh
 offer before funding even a continuation. To speed up sequential orders,
 measure how often the next buyer actually has a safe deposit waiting.
 Opening a second deposit sooner would tie up more buyer funds without
@@ -45,9 +45,9 @@ four-tick leases A and B.
    A's nonce plus one. Missing, pending, reverted or contradictory evidence
    closes admission. Keep A pending until normal safe confirmation.
 2. Keep ordinary offers suspended. Add a separate, fresh indication
-   restricted to [buyers already checking their deposit](../../dreggference/web/src/buyer/eth-payment.ts).
+   restricted to [buyers already checking their deposit](https://github.com/emberian/dregg-winter-workshop/blob/1a1b2a157/dreggference/web/src/buyer/eth-payment.ts).
    Preserve every installed pin. Simply dropping `early_ticks` fails
-   [offer validation](../../dreggference/web/src/inference-offer.ts).
+   [offer validation](https://github.com/emberian/dregg-winter-workshop/blob/1a1b2a157/dreggference/web/src/inference-offer.ts).
    Recheck at the control socket and again under the job lock. Reject
    `fundingTx` for B. Require the usual secret, matching safe and latest
    lease, fresh head and at least 3,600 seconds remaining. Check both

@@ -72,7 +72,7 @@ already constructs native turns and Solana outbox witnesses.
   separation of pinned bootstrap, advancement and execution verification.
   Check fork coverage and imported types before reuse. The older Solana
   Tower model does not describe the captured Votor banks.
-* [QSAG](../../qsag/docs/QUORUM_AND_CONSENSUS_SCALING.md) has
+* [QSAG](https://github.com/emberian/dregg-winter-workshop/blob/79625498e/qsag/docs/QUORUM_AND_CONSENSUS_SCALING.md) has
   committee aggregation, custody and handoff machinery. Its mock
   Alpenglow traffic is a different signature system. Existing foreign
   chain certificates must still verify under the native rules.

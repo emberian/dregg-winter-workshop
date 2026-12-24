@@ -8,8 +8,8 @@ wallet at the same checkpoint needs the same payload, regardless of its
 leaf index. A wallet already downloading appended commitments can derive
 that payload locally and obtain paths for new receipts in the same pass.
 
-[Implementation](../../dreggference/web/src/evm-path-refresh.ts) ·
-[Wasm comparison](../../dreggference/web/scripts/evm-path-refresh-check.mjs) ·
+[Implementation](https://github.com/emberian/dregg-winter-workshop/blob/1a1b2a157/dreggference/web/src/evm-path-refresh.ts) ·
+[Wasm comparison](https://github.com/emberian/dregg-winter-workshop/blob/1a1b2a157/dreggference/web/scripts/evm-path-refresh-check.mjs) ·
 [Depth-12 predecessor](pool5-path-refresh.md) · [Wallet plan](pool5-next.md)
 
 ## Choose according to what the wallet has
@@ -40,7 +40,7 @@ that payload locally and obtain paths for new receipts in the same pass.
   ownership, publication finality, non-consumption or data availability.
 
 The pins are `{chainId, to, scope, count, current}` from
-[readEvmHeader](../../dreggference/web/src/evm-snapshot.ts). The caller
+[readEvmHeader](https://github.com/emberian/dregg-winter-workshop/blob/1a1b2a157/dreggference/web/src/evm-snapshot.ts). The caller
 must authenticate both pins and their branch independently of any mirror.
 Counts refer only to published commitments. Openings are
 `{index, commitment, path}`. Each path uses the existing 1,552-byte Wasm
@@ -81,7 +81,7 @@ This variant does not need a remote mirror or a private lookup.
 ## Differential results
 
 The test makes 1,563 calls to the real browser
-[VaultWasm.evmPaths](../../dreggference/web/src/vault.ts) in the main
+[VaultWasm.evmPaths](https://github.com/emberian/dregg-winter-workshop/blob/1a1b2a157/dreggference/web/src/vault.ts) in the main
 comparison and controls. It compares 912 retained paths and 1,246 new
 openings byte for byte over 43 intervals. All matched. Small cases compare
 every leaf, including two positions with identical commitments. Changing

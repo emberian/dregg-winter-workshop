@@ -68,7 +68,7 @@ once, however many proofs prepare it.
 
 The first three policies prefer one funded input. Each policy minimizes
 change within the preferred input count. Grouping and scheduling are
-simulated. The [browser selector](../../dreggference/web/src/evm-select.ts)
+simulated. The [browser selector](https://github.com/emberian/dregg-winter-workshop/blob/6def435f8/dreggference/web/src/evm-select.ts)
 itself takes a requested total and an exactness flag. The model treats
 all notes as eligible within an account. A real wallet should only join
 receipts the user permits it to use together. Public withdrawals can

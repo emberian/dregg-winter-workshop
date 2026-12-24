@@ -39,7 +39,7 @@ completely.
   checks authorization, memory and conservation but accepts raw witnesses
   at its host boundary. A verified receipt could let a policy authorize a
   transition without passing note secrets to a general-purpose host.
-  [QSAG allowances](../../qsag/lean/Qsag/Cred/TabAllowance.lean) describe
+  [QSAG allowances](https://github.com/emberian/dregg-winter-workshop/blob/79625498e/qsag/lean/Qsag/Cred/TabAllowance.lean) describe
   disjoint budgets and protected grace under a funded registry assumption.
   Do not count a page, an allowance and a note as three sources of funds.
 
@@ -145,7 +145,7 @@ soundness.
 
 ### When is the append position known?
 
-The original [web transfer](../../dreggference/web/src/main.ts)
+The original [web transfer](https://github.com/emberian/dregg-winter-workshop/blob/1a1b2a157/dreggference/web/src/main.ts)
 predicted the next leaf when sealing discovery envelopes. An unrelated
 append could invalidate both memos even while the input root was valid.
 The [EVM memo](../../dreggference/crates/dreggference-sdk/src/uniform_memo.rs)
@@ -153,7 +153,7 @@ already supports sealing before placement. Its fixed three envelopes cost
 6,386 B independently of the proof.
 
 For ordinary JoinSplits the devnet wallet and relay now support
-[v3 discovery](../../dreggference/web/API.md#post-v1relayjoinsplit).
+[v3 discovery](https://github.com/emberian/dregg-winter-workshop/blob/1a1b2a157/dreggference/web/API.md#post-v1relayjoinsplit).
 The [shared codec](../../dreggference/crates/dreggference-wire/src/pool5_discovery.rs)
 binds scope, destination tree, output slot and ordered commitments.
 The spend binds the ciphertext pair hash. After placement, open both

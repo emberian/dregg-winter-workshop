@@ -59,7 +59,7 @@ original payer's credit. Do not deposit again to retry.
 
 ## Funding and admission assumptions
 
-The [buyer adapter](../../dreggference/web/src/buyer/evm-lease.ts) builds
+The [buyer adapter](https://github.com/emberian/dregg-winter-workshop/blob/1a1b2a157/dreggference/web/src/buyer/evm-lease.ts) builds
 the native buyer's 224-byte lease prefix. The model session nonce follows
 separately. Use a fresh random 32-byte PayWord seed and an independent
 32-byte admission secret for every lease. A full close publishes the last
@@ -96,7 +96,7 @@ cargo build --locked -j2 -p dreggference-wire --example evm_lease_ticks
 (cd dreggference/web && node scripts/evm-lease-check.mjs)
 ```
 
-The [Anvil exercise](../../dreggference/web/scripts/evm-lease-check.mjs)
+The [Anvil exercise](https://github.com/emberian/dregg-winter-workshop/blob/1a1b2a157/dreggference/web/scripts/evm-lease-check.mjs)
 uses the [Rust payer and verifier](../../dreggference/crates/dreggference-wire/examples/evm_lease_ticks.rs).
 It simulates the number of accepted groups and tests payment separately
 from model execution. A copied deposit gets its own channel. An altered
@@ -128,7 +128,7 @@ Allow for testnet subsidies and keep the service cap separate from
 network fees.
 
 The P12 kernel and the escrow are the last two CREATEs of the one Ethereum
-plan (`eth-deploy plan`, [deployment.rs](../../dreggference/crates/dreggference-p3/src/deployment.rs)):
+plan (`eth-deploy plan`, [deployment.rs](https://github.com/emberian/dregg-winter-workshop/blob/6def435f8/dreggference/crates/dreggference-p3/src/deployment.rs)):
 the kernel is emitted from the current Lean with the payment programs; one
 escrow per operator is compiled with solc 0.8.30 for its worker, owner root and
 price (`operators.json`) and the model the service pins name. Escrows differ

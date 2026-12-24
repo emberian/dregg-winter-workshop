@@ -4,7 +4,7 @@ For the [existing challenge sets](../../dsig-v2/crates/dsig-lattice-pcs/src/ring
 the smallest uniform **integer** multiplier on the Euclidean norm of
 power-basis lifts is **85 for Standard128** and **78 for Everyday80**.
 The calculation uses the same 70 coordinates that
-[DSIG folds](../../dsig-v2/crates/dsig-lattice-pcs/src/fold_ring71.rs).
+[DSIG folds](https://github.com/emberian/dregg-winter-workshop/blob/db5fe3434/dsig-v2/crates/dsig-lattice-pcs/src/fold_ring71.rs).
 It needs no change to the short challenge sampler.
 
 | Challenge | Simple squared bound | Sharper squared bound | Attained squared ratio above | Integer ceiling |

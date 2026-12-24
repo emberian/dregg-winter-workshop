@@ -2,7 +2,7 @@
 
 [Noon delivery](noon-delivery.md) · Browser experiment · [Observation model](MeetingRights.lean) · [Local measurements](noon-together.json)
 
-**Privacy limit.** The delivery envelopes are encrypted. The [S03 Plonky3 prover](../../dreggference/crates/dreggference-p3/src/p3_native.rs) uses experimental blinding and its proof hiding is unproven. The observations below describe messages supplied to the participants. They do not bound everything an observer might learn from a proof.
+**Privacy limit.** The delivery envelopes are encrypted. The [S03 Plonky3 prover](https://github.com/emberian/dregg-winter-workshop/blob/6def435f8/dreggference/crates/dreggference-p3/src/p3_native.rs) uses experimental blinding and its proof hiding is unproven. The observations below describe messages supplied to the participants. They do not bound everything an observer might learn from a proof.
 
 A worker is owed three units of a funded claim. They intend to use one to pay someone else. There are two different things the worker might still own. One is the three units. The other is the decision whether, when and where to forward one of them.
 

@@ -1,0 +1,207 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: AGPL-3.0-or-later
+"""What the documentation says, held against the tree, and with --live against the network that runs.
+
+  scripts/check_docs.py                  links of every Markdown page; names and paths in the pages that speak for the project
+  scripts/check_docs.py --live [<url>]   the figures of the public network, against its explorer and Solana (needs the network)
+
+* A relative link leads to a tracked file, or to one that a program here writes. A link into a page of docs/guide leads to a heading of it.
+  What a note says of a file that was removed is linked at the last revision that had it: https://github.com/<repository>/blob/<revision>/<path>.
+* In PAGES an identifier in backquotes, with an underscore or a dot in it, is a word of the sources, and a path in backquotes is a path of the tree.
+  Names of other projects are in ELSEWHERE. A line that names a revision speaks of that revision and is left alone.
+* FIGURES has every figure of the public network that a page repeats, with the query it is an answer to. A page that loses one has to lose its row.
+
+The commands in docs/guide are parsed by the program itself (`cargo test -p solana-squared-node guide_`), and so are the paths of docs/guide/http-api.md.
+"""
+import json
+import os
+import re
+import statistics
+import subprocess
+import sys
+import urllib.parse
+import urllib.request
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+PAGES = ["README.md", "panzk/README.md", "dsig-v2/README.md", "docs/guide/", "docs/manual/"]
+SOURCES = (".lean", ".rs", ".ts", ".tsx", ".mjs", ".js", ".py", ".sh", ".toml", ".tsv", ".json", ".glsl", ".comp", ".sml", ".pnk", ".hex", ".c", ".h")
+# Names that a page has from another repository or a standard, as regular expressions of the whole name.
+ELSEWHERE_FILE = "scripts/docs_names_elsewhere.txt"
+PUBLIC = "https://solsqrd.dregg.pro/node"
+DEVNET = "https://api.devnet.solana.com"
+
+# (page, the text with the figure as a group, which figure, how far off it may be)
+FIGURES = [
+    ("docs/guide/monitoring.md", r"public vault \| (\d+) transactions", "transactions", 0.05),
+    ("docs/guide/monitoring.md", r"transactions, ([\d.]+) million units, [\d,]+ lamports,", "million_units", 0.02),
+    ("docs/guide/monitoring.md", r"million units, ([\d,]+) lamports,", "fees", 0.05),
+    ("docs/guide/monitoring.md", r"The program, ([\d,]+) bytes", "program_bytes", 0),
+    ("docs/guide/monitoring.md", r"first \d+ batches \(`(\w+)`\)", "vault", None),
+    ("docs/guide/architecture.md", r"\[([\d.]+) million units in \d+ transactions\]", "million_units", 0.02),
+    ("docs/guide/architecture.md", r"million units in (\d+) transactions\]", "transactions", 0.05),
+    ("docs/manual/ch08-ledger-and-private-value.typ", r"some (\d+) transactions", "transactions", 0.05),
+    ("docs/manual/ch08-ledger-and-private-value.typ", r"\[([\d.]+) million on Devnet", "million_units", 0.02),
+    ("docs/manual/ch22-operations.typ", r"about ([\d,]+) lamports on Devnet", "fees", 0.05),
+    ("dreggference/web/src/views/about.tsx", r"about (\d+) transactions and \d+ million compute units", "transactions", 0.05),
+    ("dreggference/web/src/views/about.tsx", r"transactions and (\d+) million compute units", "million_units", 0.02),
+    ("dreggference/web/src/views/about.tsx", r"The last proof: (\d+) million compute units down", "million_units", 0.02),
+]
+
+
+def git(*args):
+    return subprocess.run(["git", "-C", ROOT, *args], capture_output=True, text=True, check=True).stdout
+
+
+def read(path):
+    if not os.path.isfile(os.path.join(ROOT, path)):
+        return ""  # another lane is moving it
+    with open(os.path.join(ROOT, path), encoding="utf-8", errors="replace") as f:
+        return f.read()
+
+
+def prose(text):
+    """The lines outside code blocks, with their numbers."""
+    fenced = False
+    for n, line in enumerate(text.split("\n"), 1):
+        if line.lstrip().startswith("```"):
+            fenced = not fenced
+        elif not fenced:
+            yield n, line
+
+
+def headings(text):
+    """The anchors that GitHub and the web app make of a page's headings."""
+    slugs = set()
+    for _, line in prose(text):
+        if m := re.match(r"#{1,6}\s+(.*)", line):
+            said = re.sub(r"\[([^\]]*)\]\([^)]*\)", r"\1", m[1]).strip().lower()
+            slugs.add(re.sub(r"[^\w\- ]", "", said).replace(" ", "-"))
+    return slugs
+
+
+def links(files):
+    there = set(files)
+    for f in files:
+        while "/" in f:
+            f = f.rsplit("/", 1)[0]
+            there.add(f)
+    red, unknown = [], []
+    for page in (f for f in files if f.endswith(".md")):
+        for n, line in prose(read(page)):
+            for target in re.findall(r"\]\(<?([^)\s>]+)>?(?:\s+\"[^\"]*\")?\)", line):
+                if re.match(r"[a-zA-Z][\w+.-]*:|/", target):
+                    continue
+                path, _, anchor = target.partition("#")
+                if path and "." not in path and "/" not in path:
+                    continue  # mathematics: `f[x](t)`
+                to = os.path.normpath(os.path.join(os.path.dirname(page), urllib.parse.unquote(path))) if path else page
+                if to != "." and to not in there:
+                    unknown.append((page, n, target, to))
+                elif anchor and to.startswith("docs/guide/") and anchor not in headings(read(to)):
+                    red.append(f"{page}:{n}: no heading #{anchor} in {to}")
+    # What Git ignores by name is written by a program here (scripts/artifacts.tsv).
+    asked = "\n".join(sorted({u[3] for u in unknown}))
+    out = subprocess.run(["git", "-C", ROOT, "check-ignore", "--stdin"], input=asked, capture_output=True, text=True).stdout
+    ignored = set(out.split("\n"))
+    return red + [f"{p}:{n}: dead link {t}" for p, n, t, to in unknown if to not in ignored]
+
+
+def names(files):
+    words, stems, named = set(), set(), set()
+    for f in files:
+        stems.update(re.findall(r"\w+", os.path.basename(f)))
+        if f.endswith(SOURCES) and os.path.basename(f) != "check_docs.py":
+            text = read(f)
+            its = set(re.findall(r"\w+", text))
+            words |= its
+            # Files that a program writes or reads by name.
+            named.update(re.findall(r"(?<![\w-])[\w-]{1,60}\.(?:toml|sh|md)\b", text))
+            if f.endswith(".rs"):
+                # What serde calls a variant.
+                words.update(re.sub(r"(?<=[a-z0-9])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])", "_", w).lower() for w in its if w[0].isupper() and len(w) < 80)
+    tails = set()
+    for f in files:
+        parts = f.split("/")
+        tails.update("/".join(parts[i:j]) for i in range(len(parts)) for j in range(i + 1, len(parts) + 1))
+    elsewhere = [re.compile(l) for l in read(ELSEWHERE_FILE).split("\n") if l and not l.startswith("#")]
+    red = []
+    pages = [f for f in files if f.endswith((".md", ".typ")) and any(f == p or p.endswith("/") and f.startswith(p) for p in PAGES)]
+    for page in pages:
+        for n, line in prose(read(page)):
+            if re.search(r"\brevision\b", line):
+                continue
+            for said in re.findall(r"`([^`\n]+)`", line):
+                if any(e.fullmatch(said) for e in elsewhere):
+                    continue
+                if re.fullmatch(r"(?:\.\./)*[\w.-]+(?:/[\w.-]+)*\.(?:lean|rs|md|ts|tsx|mjs|py|toml|sh|tsv|typ)", said):
+                    at = said.replace("../", "")
+                    if at not in tails and at not in named and os.path.splitext(at)[0] not in tails:
+                        red.append(f"{page}:{n}: no file `{said}`")
+                elif re.fullmatch(r"(?:[A-Za-z]\w*/)*[A-Za-z]\w*(?:(?:\.|::)[A-Za-z]\w*)*'?", said) and re.search(r"[a-z0-9]_[a-z]|[A-Z]\w*\.[a-z]\w*", said):
+                    for part in re.split(r"[./:]+", said.rstrip("'")):
+                        if part and part not in words and part not in stems:
+                            red.append(f"{page}:{n}: no source has `{said}`" + ("" if part == said else f" ({part})"))
+                            break
+    return red
+
+
+def ask(url, body=None):
+    # Some front ends turn Python's own name away.
+    request = urllib.request.Request(url, body and json.dumps(body).encode(), {"content-type": "application/json", "user-agent": "check-docs"})
+    with urllib.request.urlopen(request, timeout=30) as answer:
+        return json.load(answer)
+
+
+def live(node):
+    settled, before = [], ask(f"{node}/explore")["ok"]["batches"]
+    vault = ask(f"{node}/explore/vault")["ok"]
+    while before > 0:
+        batches = ask(f"{node}/explore/batches/{before}")["ok"]["batches"]
+        if not batches:
+            break
+        settled += [b["settled"] for b in batches if b.get("settled")]
+        before = min(b["seq"] for b in batches)
+    info = lambda key: ask(DEVNET, {"jsonrpc": "2.0", "id": 1, "method": "getAccountInfo", "params": [key, {"encoding": "jsonParsed"}]})["result"]["value"]
+    program = info(info(vault["program"])["data"]["parsed"]["info"]["programData"])
+    middle = lambda k: statistics.median(b[k] for b in settled)
+    true = {
+        "vault": vault["vault"],
+        "transactions": middle("transactions"),
+        "million_units": middle("units") / 1e6,
+        "fees": middle("fees"),
+        # The 45 bytes before the program are the loader's own.
+        "program_bytes": program["space"] - 45,
+    }
+    print(f"{len(settled)} batches of {node}: {true}")
+    red = []
+    for page, text, which, off in FIGURES:
+        found = re.findall(text, read(page))
+        if not found:
+            red.append(f"{page}: no figure where FIGURES has {which}: /{text}/")
+        for said in found:
+            if off is None:
+                good = said == true[which]
+            else:
+                value = float(said.replace(",", ""))
+                # What a page rounds to a whole number may be off by the rounding.
+                rounding = 0 if "." in said or "," in said else 0.5
+                good = abs(value - true[which]) <= off * true[which] + rounding
+            if not good:
+                red.append(f"{page}: says {said} for {which}, and it is {true[which]}")
+    return red
+
+
+def main():
+    if sys.argv[1:2] == ["--live"]:
+        red = live((sys.argv[2] if len(sys.argv) > 2 else PUBLIC).rstrip("/"))
+    elif len(sys.argv) > 1:
+        sys.exit(__doc__)
+    else:
+        files = [f for f in git("ls-files").split("\n") if f and os.path.isfile(os.path.join(ROOT, f))]
+        red = links(files) + names(files)
+    print("\n".join(red) if red else "the documentation agrees")
+    sys.exit(1 if red else 0)
+
+
+if __name__ == "__main__":
+    main()

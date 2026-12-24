@@ -8,7 +8,7 @@ distribution as a sampler that takes no payment witness. Lean checked
 `P3Privacy.exact` with only propext, Classical.choice and Quot.sound.
 
 The same coupling now runs as the cargo test `sampled_views_are_real_prover_outputs`
-in [the crate](../../dreggference/crates/dreggference-p3/src/p3_native_hiding.rs),
+in [the crate](https://github.com/emberian/dregg-winter-workshop/blob/6def435f8/dreggference/crates/dreggference-p3/src/p3_native_hiding.rs),
 against the stock opening's own fields and rows at a salted packet's coins.
 [P3Hiding](../../dreggference/lean/Dreggference/Evm/P3Hiding.lean) lists what is
 still assumed.

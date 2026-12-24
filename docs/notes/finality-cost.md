@@ -137,7 +137,7 @@ multiplications. This counts operations in one implementation.
 A circuit needs sound non-native field reductions, encodings,
 subgroup and infinity rules and the final product test as well.
 
-* [QSAG migration](../../qsag/crates/qsag-migrate/src/bls12_381.rs)
+* [QSAG migration](https://github.com/emberian/dregg-winter-workshop/blob/79625498e/qsag/crates/qsag-migrate/src/bls12_381.rs)
   has native G1 arithmetic, compressed decoding and subgroup tests.
   Its ownership relation does not check an Ethereum aggregate.
 * Breadstuffs `metatheory/Dregg2/Circuit/Emit/Bls12381{Tower,TowerExt,Forcing}.lean`

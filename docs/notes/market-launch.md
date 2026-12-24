@@ -1,6 +1,6 @@
 # Four-step local service demo
 
-15 December 2026 · [Choose a route](market-map.html) · [Read a local bill](../../dreggference/web/market.html) · [Compare model guarantees](market-guarantees.md)
+15 December 2026 · [Choose a route](market-map.html) · [Read a local bill](https://github.com/emberian/dregg-winter-workshop/blob/1a1b2a157/dreggference/web/market.html) · [Compare model guarantees](market-guarantees.md)
 
 **For a native purchase, start with the [Rust market node](market-node.md#what-runs-in-the-workshop).** Its buyer checks signed offers and authorizes a reservation against recovered funds. The following older SDK example enforces the budget, writes the bill and publishes the result itself. The four-step numbers use a synthetic model and fixture wallets. Running this example does not demonstrate a full DreggOS application.
 

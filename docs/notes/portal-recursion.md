@@ -48,7 +48,7 @@ DSIG_THREADS=2 cargo test --locked --offline -j2 -p panzk-zkvm --lib -- gigacirc
 
 ## Public interchain demonstration
 
-The [browser check](../../dreggference/web/scripts/evm-check.mjs) uses synthetic Solana terms and local spend verification. The [Lair watch](../../panzk/crates/panzk-zkvm/src/lair/interchain.rs) observes the authoritative origin escrow. Preselected settlements and refunds export XCESCR01. Successful open-solver credits export XCSOLP01, committing the full 32-byte winning account along with the outcome. A watch cannot prove remote finality or absence. Keep one escrow lifecycle.
+The [browser check](https://github.com/emberian/dregg-winter-workshop/blob/1a1b2a157/dreggference/web/scripts/evm-check.mjs) uses synthetic Solana terms and local spend verification. The [Lair watch](../../panzk/crates/panzk-zkvm/src/lair/interchain.rs) observes the authoritative origin escrow. Preselected settlements and refunds export XCESCR01. Successful open-solver credits export XCSOLP01, committing the full 32-byte winning account along with the outcome. A watch cannot prove remote finality or absence. Keep one escrow lifecycle.
 
 Require a real origin reservation, a finalized destination fill, independent recipient recovery and a private spend accepted on Sepolia. Settle the origin against authenticated remote evidence. In a separate run demonstrate the refund path and delayed delivery. Bind the full 32-byte Solana payout key separately from an EVM address. Publish both chains' receipts and identify the public amounts and linking identifiers. The [payment milestones](../../dreggference/evm/COMPARISON.md) cover the destination leg.
 
@@ -93,7 +93,7 @@ The [funded batch](../../dsig-v2/crates/dsig-dark-coord/src/dark_fba/funded.rs) 
 
 A repeated predicate survives a split and rejoin. A positive allowance must be partitioned. For arbitrary future exclusion queries, singleton exclusions already distinguish every pair of different origin sets. A single-input transfer after a consolidation inherits the entire set. A wallet can forget exact history if it retains enough to distinguish those sets, or narrow the future queries it promises. For a recovery branch, all states sharing a retained view and requiring that branch must admit a common valid witness. This condition leaves the cost of finding it open.
 
-The [browser discovery check](../../dreggference/web/scripts/discovery-check.mjs) proved a 493,234-byte local Standard128 spend using the retained paths. Pool5 and Spine scan the full memo feed page by page and keep owned paths and association witnesses. Independently paginated paths may survive until the final page. This measures functional recovery. Secure erasure, incremental catch-up and EVM snapshot management are separate work.
+The [browser discovery check](https://github.com/emberian/dregg-winter-workshop/blob/1a1b2a157/dreggference/web/scripts/discovery-check.mjs) proved a 493,234-byte local Standard128 spend using the retained paths. Pool5 and Spine scan the full memo feed page by page and keep owned paths and association witnesses. Independently paginated paths may survive until the final page. This measures functional recovery. Secure erasure, incremental catch-up and EVM snapshot management are separate work.
 
 ### Full origin account with the existing EVM call
 

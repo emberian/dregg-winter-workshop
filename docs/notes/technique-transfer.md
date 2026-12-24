@@ -30,8 +30,8 @@ the following savings establishes validity of an unverified child.
 
 | Priority and proposed collaborators | Source → second consumer | Smallest deciding test |
 |---|---|---|
-| 1 · Proof and PanZK | [Six-round streaming](../../dsig-v2/crates/dsig-sheetpan/src/weight_sink.rs) → [binary joins](../../dsig-v2/crates/dsig-sheetpan/src/transition/inner_stream.rs) | Reissue the same two-key payment join with retained SSP1s. Compare every byte, peak RSS and time. Refuse both independently issued false joins. |
-| 1 · Proof and induction | [QSAG](../../qsag/crates/qsag-agg/src/zk_hem/v2/hash.rs) and [WHIR](../../dsig-v2/crates/dsig-whir/src/schedule.rs) sibling bounds → [Sheetpan framing](../../dsig-v2/crates/dsig-sheetpan/src/transition.rs) | Check the maximum over distinct counts and implement one BinPCS integer budget for merged openings. Compare the pinned payment frame, a mismatched frame-size refusal and the browser reader under a separately selected frame size. |
+| 1 · Proof and PanZK | [Six-round streaming](../../dsig-v2/crates/dsig-sheetpan/src/weight_sink.rs) → [binary joins](https://github.com/emberian/dregg-winter-workshop/blob/227105f14/dsig-v2/crates/dsig-sheetpan/src/transition/inner_stream.rs) | Reissue the same two-key payment join with retained SSP1s. Compare every byte, peak RSS and time. Refuse both independently issued false joins. |
+| 1 · Proof and induction | [QSAG](https://github.com/emberian/dregg-winter-workshop/blob/79625498e/qsag/crates/qsag-agg/src/zk_hem/v2/hash.rs) and [WHIR](../../dsig-v2/crates/dsig-whir/src/schedule.rs) sibling bounds → [Sheetpan framing](../../dsig-v2/crates/dsig-sheetpan/src/transition.rs) | Check the maximum over distinct counts and implement one BinPCS integer budget for merged openings. Compare the pinned payment frame, a mismatched frame-size refusal and the browser reader under a separately selected frame size. |
 | 1 · Proof, consensus and Solana | [Evidence search](../../panzk/crates/panzk-zkvm/src/zolean/search.rs) → [joint](solana-bank-joint.md), [imported](panzk-reuse.md) and [continued](panzk-recursive-fragment.md) bank evidence | Ask for exactly the same three results under the same pins. Vary what survives at the producer, who holds the ELF, and who must append. Reject a wrong anchor and a forbidden profile before ranking. |
 | 2 · Settlement and proof | [Exit2 round grouping](p3-exit.md) ↔ [interleaved observations](observation-replay.md) | Try physical permutations on exactly the same logical operations. Record key, compiled products, first exhausted bank, transfer bytes and receiver time or gas. Check the same result and an incorrect last port on each feasible candidate. |
 | 2 · Market, personal and onion | [Durable acknowledgments](../../dreggference/crates/dreggference-node/src/paid_service/unix/frontier.rs) → [hop accounting](../../onion/crates/dregg-onion/src/relay_pay.rs) | Lose a reply after persisting a tick, restore a single hop, retry identically, then change one field. Require no extra charge, no skipped liability and no shared cross-hop identifier. |
@@ -84,7 +84,7 @@ price. Execution savings there initially buy room for missing checks.
 
 [UnifiedStepCo](../../dsig-v2/crates/dsig-sheetpan/src/unified.rs) builds
 a 64 × 64 matrix, binds six variables, then replays its prefix to form
-one weight per word. [Binary](../../dsig-v2/crates/dsig-sheetpan/src/transition/pair.rs)
+one weight per word. [Binary](https://github.com/emberian/dregg-winter-workshop/blob/227105f14/dsig-v2/crates/dsig-sheetpan/src/transition/pair.rs)
 still materializes a weight per bit for one child, saves a sixteenth of
 the other and repeats the left prefix. At 29 joint variables those
 weight buffers alone peak at 10.625 GiB.
@@ -130,7 +130,7 @@ do not promise monotone addresses. Do not assume a single forward pass.
 ### The frame ceiling
 
 The archived frame is
-[payment-32.ssp1](../../dreggference/web/src/flows/payment-32.ssp1). The
+[payment-32.ssp1](https://github.com/emberian/dregg-winter-workshop/blob/1a1b2a157/dreggference/web/src/flows/payment-32.ssp1). The
 native verifier accepted that capture. For a binary tree of height h and **exactly** q distinct leaves,
 let k = ceil(log₂ q). The sharp maximum sibling count is
 
@@ -164,7 +164,7 @@ saving applies to padded frames only. It cannot reduce the already
 unpadded [17-receipt observation packet](observation-replay.md).
 [EndpointIvc::unframe](../../panzk/crates/panzk-zkvm/src/word_ivc/sem.rs)
 requires an exact length. Changing it also changes the [workbench
-fixture](../../dreggference/web/src/flows/history-check.ts) and its pin.
+fixture](https://github.com/emberian/dregg-winter-workshop/blob/1a1b2a157/dreggference/web/src/flows/history-check.ts) and its pin.
 The historical capture stays as measured. A new frame needs its own
 declared bound and digest. Canopy-path encodings have a different law.
 

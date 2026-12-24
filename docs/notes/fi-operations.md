@@ -64,13 +64,13 @@ to buy inference. No cross-chain settlement or exchange is enabled here.
 | Voucher kernel | `0x2ef0380d6d8610ba8dca1ce5b120559400999815` |
 
 Rebuild the [linked vault](../../dreggference/evm/README.md) and check the
-[wallet manifest](../../dreggference/web/public/ethereum-deployment.json).
+[wallet manifest](https://github.com/emberian/dregg-winter-workshop/blob/1a1b2a157/dreggference/web/public/ethereum-deployment.json).
 The constructor creates and initializes the vault in one transaction. Use
 an independent gas estimate at each nonce on the target network. In this
 deployment the first four creations exhausted their Osaka-based limits.
 All twelve successful creations together used 227,159,995 Sepolia gas.
 The nonce-4 Osaka rehearsal used 32,063,005. The earlier addresses from
-nonces 0–3 have no contracts. Both [inference contracts](../../dreggference/web/public/inference-deployment.json)
+nonces 0–3 have no contracts. Both [inference contracts](https://github.com/emberian/dregg-winter-workshop/blob/1a1b2a157/dreggference/web/public/inference-deployment.json)
 together used 34,607,154 Sepolia gas.
 
 Two browser passkeys made a 200 wei deposit, a transfer with 150 wei for
@@ -190,7 +190,7 @@ configuration, larger orders and refunds retain their existing waits.
 ## Early admission on Sepolia
 
 The December 16 deployment enables `early_ticks: 4` on the ETH worker
-and in the buyer's [pinned offer](../../dreggference/web/src/flows/eth-service-pins.json).
+and in the buyer's [pinned offer](https://github.com/emberian/dregg-winter-workshop/blob/1a1b2a157/dreggference/web/src/flows/eth-service-pins.json).
 [One paid token](https://fi-demo.dregg.pro/#buy/ethereum) is selected
 initially. Orders of 2–64 tokens and all refunds retain the safe-head rule.
 Pinning the worker, escrow and fee does not reserve capacity.
@@ -232,7 +232,7 @@ funding. Pool count, verification keys and ledger bytes matched across the
 restart. The Chrome client encrypts the change and zero-fee openings before
 transmission, even when change is zero. The spend binds both ordered
 envelopes. Old tabs can still send the rejected plaintext format, so
-refresh before submitting. The [API](../../dreggference/web/API.md#post-v1intentswap)
+refresh before submitting. The [API](https://github.com/emberian/dregg-winter-workshop/blob/1a1b2a157/dreggference/web/API.md#post-v1intentswap)
 describes the exact request and placement checks.
 
 A disposable virtual passkey received a [25 USDC test deposit](https://explorer.solana.com/tx/6VrhTA3XHBgK87UfcVYHDr9n1zPqnaPFyYYWGfhWMiKoL6wYZUVRp9dRB2Nmo3SBHgPBPUaesPUnT4rFdMhox5s?cluster=devnet).

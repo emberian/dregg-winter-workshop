@@ -12,7 +12,7 @@ The [operator](../../dreggference/crates/dreggference-lease/src/bin/supervisor/e
 
 ## Installation
 
-Build the operator with `cargo build --locked --release -j2 -p dreggference-lease --bin supervisor` from the workspace root with the workshop Lean toolchain. Install the [service](../../dreggference/web/ops/dreggfi-bonsai-eth.service) on the Vulkan host. Its working directory contains the following files.
+Build the operator with `cargo build --locked --release -j2 -p dreggference-lease --bin supervisor` from the workspace root with the workshop Lean toolchain. Install the [service](https://github.com/emberian/dregg-winter-workshop/blob/236aa1b64/dreggference/web/ops/dreggfi-bonsai-eth.service) on the Vulkan host. Its working directory contains the following files.
 
 | Path | Contents |
 | --- | --- |
@@ -45,7 +45,7 @@ bin/supervisor check --eth --root operator \
     --model "$HOME/models/Ternary-Bonsai-2-2B-PTQ1_0.gguf"
 ```
 
-The supervisor listens on 127.0.0.1:47925; [`dreggfi-worker-reach@bonsai-eth`](../../dreggference/web/ops/dreggfi-worker-reach@.service) publishes it as an iroh endpoint and [`dreggfi-reach-dial@bonsai-eth`](../../dreggference/web/ops/dreggfi-reach-dial@.service) carries the gateway's port 47925 to it through relays. Forward only the `/eth/bonsai/control` and `/eth/bonsai/compute` upgrade paths. Query `GET /v1/eth/inference/offer` for an uncached offer. The Anvil adapter only binds loopback. The exact demo browser Origin and originless native clients are accepted.
+The supervisor listens on 127.0.0.1:47925; [`dreggfi-worker-reach@bonsai-eth`](https://github.com/emberian/dregg-winter-workshop/blob/236aa1b64/dreggference/web/ops/dreggfi-worker-reach@.service) publishes it as an iroh endpoint and [`dreggfi-reach-dial@bonsai-eth`](https://github.com/emberian/dregg-winter-workshop/blob/236aa1b64/dreggference/web/ops/dreggfi-reach-dial@.service) carries the gateway's port 47925 to it through relays. Forward only the `/eth/bonsai/control` and `/eth/bonsai/compute` upgrade paths. Query `GET /v1/eth/inference/offer` for an uncached offer. The Anvil adapter only binds loopback. The exact demo browser Origin and originless native clients are accepted.
 
 ## Admission and settlement
 

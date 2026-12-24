@@ -5,7 +5,7 @@
 16 December 2026 · persvati · Chromium and native Rust · R1 Everyday80
 
 The [last encrypted answer](conditional-inference.md) can now survive
-the browser. The [reader](../../dreggference/web/buyer-wasm/README.md#reopen-the-last-encrypted-projection)
+the browser. The [reader](https://github.com/emberian/dregg-winter-workshop/blob/1a1b2a157/dreggference/web/buyer-wasm/README.md#reopen-the-last-encrypted-projection)
 has a private checkpoint, an independently selected worker and model,
 the original prompt and a signed reply. It has no payment or submission
 interface. The local supervisor can keep just the signed ciphertext for

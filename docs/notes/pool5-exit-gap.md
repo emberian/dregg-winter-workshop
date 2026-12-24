@@ -29,7 +29,7 @@ existing wallet need not generate that same dummy.
 See the [wire](../../dreggference/crates/dreggference-wire/src/pool5_joinsplit_evm.rs),
 [key derivation](../../dreggference/crates/dreggference-wire/src/pool5.rs),
 [ordinary router](../../dreggference/lean/Dreggference/Evm/NativePayment.lean),
-[Exit2 circuit](../../dreggference/crates/dreggference-p3/src/p3_exit.rs) and
+[Exit2 circuit](https://github.com/emberian/dregg-winter-workshop/blob/6def435f8/dreggference/crates/dreggference-p3/src/p3_exit.rs) and
 [ExitVault](../../dreggference/lean/Dreggference/Evm/ExitVault.lean).
 An isolated Exit2 proof cannot consume an ordinary S03 note. Matching the
 tree arity and witness size alone changes none of those rules.

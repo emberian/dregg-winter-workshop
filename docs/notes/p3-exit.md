@@ -33,7 +33,7 @@ one Keccak256 rate block with padding. The 19 permutations require
 balance addition. The public payout is the exact amount inside the
 committed note. No separate assertion of balance equality is needed.
 
-The [Rust prover and verifier](../../dreggference/crates/dreggference-p3/src/p3_exit.rs)
+The [Rust prover and verifier](https://github.com/emberian/dregg-winter-workshop/blob/6def435f8/dreggference/crates/dreggference-p3/src/p3_exit.rs)
 use separate 20-bit gate and witness tables. A masked gate sumcheck with 20 rounds reduces to three
 readings. A second sumcheck contracts their affine wiring and the mask
 terms against two XOR shares of the witness. It uses one share selector
@@ -87,7 +87,7 @@ changes that address. The deployment pins an independently generated
 ordinary wiring graph and the addresses of all verifier modules before
 funding.
 
-The [browser](../../dreggference/web/scripts/p3-exit-funded.mjs)
+The [browser](https://github.com/emberian/dregg-winter-workshop/blob/6def435f8/dreggference/web/scripts/p3-exit-funded.mjs)
 generates a fresh synthetic secret in Chrome and gives the depositor
 its owner hash. The host funds seven leaves, with the 739-wei note
 at a randomly selected position. The browser rebuilds the path from the deposit logs,

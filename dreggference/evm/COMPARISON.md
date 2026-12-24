@@ -64,7 +64,7 @@ A spend-budget model over the standard JSP2 statement and [joined row fixtures](
 
 The subtotal combines a Cancun execution instrument with a separate settlement test and Osaka calldata accounting. The remaining margin must also cover call overhead, memory expansion and any gas needed to enter nested calls. The quotient already consumes packed tower hints. Counting their conversion as a future saving would double-count an existing optimization. The first target is a complete direct spend with no supplied intermediate claims. The reference price requires a further major reduction in execution.
 
-The [browser preflight](../web/src/evm-snapshot.ts) checks a Sepolia snapshot against independently configured addresses, scope and spend key digest. It checks code presence. Deployment and runtime identity still need independent confirmation.
+The [browser preflight](https://github.com/emberian/dregg-winter-workshop/blob/1a1b2a157/dreggference/web/src/evm-snapshot.ts) checks a Sepolia snapshot against independently configured addresses, scope and spend key digest. It checks code presence. Deployment and runtime identity still need independent confirmation.
 
 The [column weight diagnostic](../../docs/notes/row-h.md) matched all 512 entries on seeds 23–25. Factoring reduces the operation model from 35,145 to 1,829 extension products at the cost of extra bit operations and lookup tables. Its EVM cost is still unmeasured.
 

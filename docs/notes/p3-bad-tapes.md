@@ -10,7 +10,7 @@ that joint rank, the selected direction's leaf tests and the 8,256-bit
 wire rank remains open.
 
 The argument follows
-[p3_native_hiding.rs](../../dreggference/crates/dreggference-p3/src/p3_native_hiding.rs).
+[p3_native_hiding.rs](https://github.com/emberian/dregg-winter-workshop/blob/6def435f8/dreggference/crates/dreggference-p3/src/p3_native_hiding.rs).
 Write `K = Poly64`, `F = Poly192`, `k = |K| = 2^64` and `q = |F| = k³`.
 The experiment samples every field challenge independently and uniformly
 in F and every position independently within its stratum. In particular,

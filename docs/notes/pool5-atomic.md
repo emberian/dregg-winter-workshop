@@ -11,7 +11,7 @@ a compatible wallet and their own keys. On-chain finality is separate.
 
 ## A matched comparison
 
-The [browser driver](../../dreggference/web/scripts/ethereum-wallet-check.mjs)
+The [browser driver](https://github.com/emberian/dregg-winter-workshop/blob/6def435f8/dreggference/web/scripts/ethereum-wallet-check.mjs)
 approved each operation once on the atomic deployment. It then discarded
 the browser and restored the local chain to before deployment. It
 deployed the separately compiled deferred router at the same address,
@@ -84,7 +84,7 @@ call to fail after a successful spend.
 
 ## Wallet recovery and payment choices
 
-* The [wallet reader](../../dreggference/web/src/evm-discovery.ts) uses
+* The [wallet reader](https://github.com/emberian/dregg-winter-workshop/blob/1a1b2a157/dreggference/web/src/evm-discovery.ts) uses
   the [depth-16 update](pool5-path16.md) directly. The public checkpoint
   retains the opening of the final leaf and index zero. It borrows
   currently displayed paths, checks them at the saved root and advances

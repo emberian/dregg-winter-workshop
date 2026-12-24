@@ -12,7 +12,7 @@ lookup, settlement and the independent memo checks. The binary case ran
 second, so the difference does not establish a speedup.
 
 The cargo test
-[`browser_joinsplit_request_verifies_on_the_native_receiver`](../../dreggference/crates/dreggference-node/src/bin/devnet/association_fixture.rs)
+[`browser_joinsplit_request_verifies_on_the_native_receiver`](https://github.com/emberian/dregg-winter-workshop/blob/236aa1b64/dreggference/crates/dreggference-node/src/bin/devnet/association_fixture.rs)
 runs the daemon's own binary decoder, `parse_joinsplit_request` and
 `verify_joinsplit_request` on a checked-in fixture from the browser Wasm
 (`dreggference-node/tests/fixtures/pool5-association`). It
@@ -25,13 +25,13 @@ profile or changing either policy root caused verification to refuse.
 
 ## Which verifier runs
 
-1. The [web send flow](../../dreggference/web/src/main.ts) selects a
+1. The [web send flow](https://github.com/emberian/dregg-winter-workshop/blob/1a1b2a157/dreggference/web/src/main.ts) selects a
    tree, proves the payment and uses fresh bus salts to bind each input
    to a separate policy proof. On direct L1, the public recipient is the
    relayer when the withdrawal is zero. The private destination remains
    inside the note. A standalone proof with a zero public recipient
    cannot be substituted for this request.
-2. The [relay](../../dreggference/crates/dreggference-node/src/bin/dreggfi-devnetd.rs)
+2. The [relay](https://github.com/emberian/dregg-winter-workshop/blob/236aa1b64/dreggference/crates/dreggference-node/src/bin/dreggfi-devnetd.rs)
    derives terms from the selected scope, relayer, fees, recipient and
    memo. It checks the Flat segmented-key D12 proof with
    `verify_pool5_joinsplit_sbf`. For each input it matches the ordered
@@ -73,7 +73,7 @@ POOL5_ASSOCIATION_FIXTURE="$work" cargo test --locked -p dreggference-node \
 
 ## Optional paired association experiment
 
-The [experimental receiver](../../dreggference/crates/dreggference-node/src/bin/devnet/association_fixture.rs)
+The [experimental receiver](https://github.com/emberian/dregg-winter-workshop/blob/236aa1b64/dreggference/crates/dreggference-node/src/bin/devnet/association_fixture.rs)
 (`pair_sidecar_verifies_under_the_pinned_policy`, feature `pool5-pair-lab`) reads
 only the original Flat JoinSplit, metadata, two discovery frames, the
 experimental Slab pair and three public fixture pins. Neither old

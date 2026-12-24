@@ -26,7 +26,7 @@ This gives no security level for the browser proof, Fiat–Shamir transcript or 
 | 23 coordinates v | A false wiring sum reaches the correct authenticated product | 1 + 22 × 2 |
 | **69** | **Combined arithmetic** | **137** |
 
-The [gate prover](../../dreggference/crates/dreggference-p3/src/p3_native_gate.rs) sends a constant
+The [gate prover](https://github.com/emberian/dregg-winter-workshop/blob/6def435f8/dreggference/crates/dreggference-p3/src/p3_native_gate.rs) sends a constant
 and coefficients of degree two and above. In characteristic two, the running
 sum plus the high coefficients gives the missing linear coefficient.
 `expand_sum` and `sc_exact` connect that representation to the existing
@@ -50,7 +50,7 @@ a + γ(b + γc) + ηm. If m is correct, only the quadratic in γ can hide an
 error. If m differs, every γ leaves at most one η that can hide it.
 `projection` uses the worse of these cases. Adding both costs would overcount.
 
-The [wiring prover](../../dreggference/crates/dreggference-p3/src/p3_native_wire.rs) folds the
+The [wiring prover](https://github.com/emberian/dregg-winter-workshop/blob/6def435f8/dreggference/crates/dreggference-p3/src/p3_native_wire.rs) folds the
 share selector first. The model renumbers physical bits so Z(2i) and Z(2i+1)
 are the two shares of logical bit i. Both get the same weight W(i).
 `wiring_sum` proves the two-share sum equals the logical dot product.

@@ -5,7 +5,7 @@
 **For the same Wasm payment, the raw proof and delivery fields fell from
 2,941,626 to 452,306 bytes (84.6%).** A fresh native verifier accepted
 one 183,608-byte association proof covering both original input links.
-The [supplier fixture](../../scripts/check-pool5-supplier) preserved
+The [supplier fixture](https://github.com/emberian/dregg-winter-workshop/blob/1a1b2a157/scripts/check-pool5-supplier) preserved
 the 264,426-byte JoinSplit and both 2,136-byte delivery frames. It used
 the same relayer key for recipient and relayer as the direct L1 browser
 path and independently reproduced the resulting statement binding.
@@ -26,7 +26,7 @@ local fixture in native Rust. It is not in the released browser Wasm.
 
 ## Where the saving comes from
 
-The [browser](../../dreggference/web/wasm/src/lib.rs) uses
+The [browser](https://github.com/emberian/dregg-winter-workshop/blob/1a1b2a157/dreggference/web/wasm/src/lib.rs) uses
 `MicroVoleithProfile::Qrom128` twice. In each 1,336,464-byte
 [MVH1](../../dsig-v2/crates/dsig-slab/src/micro_voleith.rs) proof,
 1,285,136 bytes are corrections and 41,256 are the masked witness.
@@ -88,7 +88,7 @@ A live receiver would derive both links from a separately verified
 JoinSplit and obtain the policy from its pinned local state. It must
 validate membership scope, active policy, registered depth and profile,
 and use the exact SLB1 decoder. The
-[current daemon](../../dreggference/crates/dreggference-node/src/bin/dreggfi-devnetd.rs)
+[current daemon](https://github.com/emberian/dregg-winter-workshop/blob/236aa1b64/dreggference/crates/dreggference-node/src/bin/dreggfi-devnetd.rs)
 expects two MVH1 proofs. A new explicit verifier choice is required.
 The association check alone cannot authorize a payment or demonstrate
 solvency. Reusing a previous verdict across changed salts, links or
@@ -130,6 +130,6 @@ everyone who relies on it.
 ## Repeat
 
 The paired prover now lives in the browser vault's
-[association pair](../../dreggference/web/wasm/src/poi_pair.rs).
+[association pair](https://github.com/emberian/dregg-winter-workshop/blob/1a1b2a157/dreggference/web/wasm/src/poi_pair.rs).
 `scripts/check-pool5-preproduction wallet` checks its wire format against
 the private pair Wasm build.

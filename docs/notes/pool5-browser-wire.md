@@ -11,7 +11,7 @@ requires the original two Qrom128 association proofs.
 
 ## What actually traveled
 
-The [Chrome rehearsal](../../dreggference/web/scripts/pool5-wallet-check.mjs)
+The [Chrome rehearsal](https://github.com/emberian/dregg-winter-workshop/blob/1a1b2a157/dreggference/web/scripts/pool5-wallet-check.mjs)
 used an isolated single-threaded Wasm build with real browser credentials
 from a virtual authenticator. Alice received 25 test units from the
 fixture and sent one to Bob. After the original wallet closed, Bob
@@ -40,14 +40,14 @@ fixture payment. The return payment exercised the JSON-only route.
 In this Chrome run generating and self-checking just the two original
 association proofs took 1,034 ms. The pair took 756 ms. A separate
 native process verified the JoinSplit in 195 ms and the pair in 16 ms.
-See the [repeated browser measurements](../../dreggference/web/wasm/PAIR.md)
+See the [repeated browser measurements](https://github.com/emberian/dregg-winter-workshop/blob/1a1b2a157/dreggference/web/wasm/PAIR.md)
 for timing and Wasm memory. Local timings vary with load. These are
 client and relay costs. The experiment gives no reduction in Ethereum
 gas, Solana packet count or on-chain verification work.
 
 ## Ordinary transport
 
-The [sender](../../dreggference/web/src/main.ts) uses the capability
+The [sender](https://github.com/emberian/dregg-winter-workshop/blob/1a1b2a157/dreggference/web/src/main.ts) uses the capability
 from the status request that rechecks the current deployment, relayer
 and tier after proving. If the relay advertises `joinsplit_wire` equal to
 `DRGJSB01`, it sends one octet-stream POST to the existing JoinSplit
@@ -55,8 +55,8 @@ endpoint. Otherwise it sends the existing JSON. Select once and never
 retry a submitted payment in another format. Chrome switched to JSON
 when the fixture stopped advertising support while Bob's tab was open.
 
-[Browser encoding](../../dreggference/web/src/joinsplit-wire.ts) and
-[Rust decoding](../../dreggference/crates/dreggference-node/src/bin/devnet/joinsplit_wire.rs)
+[Browser encoding](https://github.com/emberian/dregg-winter-workshop/blob/1a1b2a157/dreggference/web/src/joinsplit-wire.ts) and
+[Rust decoding](https://github.com/emberian/dregg-winter-workshop/blob/236aa1b64/dreggference/crates/dreggference-node/src/bin/devnet/joinsplit_wire.rs)
 use eight ASCII magic bytes and six little-endian 32-bit lengths,
 then the six contiguous fields in order.
 
@@ -114,7 +114,7 @@ Use a Cargo build of `dreggference-node`,
 web dependencies, Node with Playwright and local Chrome. From the
 repository root, run `scripts/check-pool5-browser-wire` for the ordinary
 route. For the additional experiment build the private
-[lab Wasm](../../dreggference/web/wasm/PAIR.md), copy its output to
+[lab Wasm](https://github.com/emberian/dregg-winter-workshop/blob/1a1b2a157/dreggference/web/wasm/PAIR.md), copy its output to
 `dreggfi_vault.wasm` in a private directory and set `DREGGFI_WASM_OUT`
 to that directory. Run `scripts/check-pool5-browser-wire --pair-lab`.
 The wrapper uses synthetic credentials and temporary public fixtures.

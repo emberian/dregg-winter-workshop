@@ -14,7 +14,7 @@ The [wallet](../../dreggference/crates/dreggference-node/src/bin/inference-tab.r
 pins native SOL, depth 12, Everyday80, the Devnet genesis, the pool
 `BYu5TXc1CJLw1Z5GjFmAauyXVNuQ7CrpGx6PH4HY5Bwc` and the frozen PayWord
 key `2RZFKaLtZShjLWHon9o3vGgkQhk4tp2HV8rSKjq1AdE9`.
-Check the [current offer](../../dreggference/web/src/flows/service-pins.json)
+Check the [current offer](https://github.com/emberian/dregg-winter-workshop/blob/1a1b2a157/dreggference/web/src/flows/service-pins.json)
 against an independently trusted release.
 
 ## What each side can see

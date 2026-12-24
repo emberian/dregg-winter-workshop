@@ -124,7 +124,7 @@ curl -fL --proto '=https' --proto-redir '=https' \
 The buyer checks the 429,183,456-byte GGUF against SHA-256
 `36061ad406df8a4903a6db005be350c50fabfaf717f9ef0acf4b76adcd9929fa`.
 The [buyer](../../dreggference/crates/dreggference-node/src/bin/buy-confidential.rs)
-compiles in the checkout's [service terms](../../dreggference/web/src/flows/service-pins.json)
+compiles in the checkout's [service terms](https://github.com/emberian/dregg-winter-workshop/blob/1a1b2a157/dreggference/web/src/flows/service-pins.json)
 (pool, model and price) and its [network description](../../dreggference/web/ops/network/devnet.json)
 (the registry program, cluster, RPC and serving root). No operator is pinned.
 

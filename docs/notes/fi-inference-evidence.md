@@ -30,7 +30,7 @@ outbox, voucher, key, opening, sketches, exit pins and private ledger files
 out of the browser. The exporter discards all names, paths, timings and
 token IDs. The run type itself identifies the fixed public example.
 
-The [exporter](../../dreggference/web/scripts/inference-receipt-check.mjs)
+The [exporter](https://github.com/emberian/dregg-winter-workshop/blob/1a1b2a157/dreggference/web/scripts/inference-receipt-check.mjs)
 requires one uninterrupted job. It checks the [buyer's](../../dreggference/crates/dreggference-node/examples/private_step.rs)
 ordered matrix names, cumulative byte counts, receipt and decryption counts,
 zero additional tab payments and final reference comparison. It also checks
@@ -44,7 +44,7 @@ tests use in-memory inputs shaped like the Rust diagnostics.
 
 ## Recompute the totals
 
-The [browser](../../dreggference/web/src/flows/inference-receipt.ts)
+The [browser](https://github.com/emberian/dregg-winter-workshop/blob/1a1b2a157/dreggference/web/src/flows/inference-receipt.ts)
 uses the [2B dimensions](../../hfhss/crates/bonsai-model/src/config.rs)
 and [fused layer order](../../dreggference/crates/dreggference-node/src/bonsai_engine.rs).
 There are 18 linear attention layers and six full attention layers. Each

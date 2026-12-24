@@ -38,7 +38,7 @@ the settled reservation. No EVM event or snapshot reader enters recovery.
    on separate forks. A fresh process recovers the opening from the strict paid
    reservation. Its 1,588 bytes contain a 32-byte root, 16-byte amount,
    4-byte index and 48 sibling hashes, ordered from the leaf up.
-5. The [browser wallet helper](../../dreggference/web/src/solana-opening.ts)
+5. The [browser wallet helper](https://github.com/emberian/dregg-winter-workshop/blob/1a1b2a157/dreggference/web/src/solana-opening.ts)
    derives the proceeds note and checks ownership and path membership.
    The rehearsal rejects a truncated packet, a different owner and changes
    to the root, amount, index and siblings. Chrome generates a new proof

@@ -16,7 +16,7 @@ From the repository root with Node 22.18+ run
 (cd dreggference/web && node scripts/explorer-check.mjs)
 ```
 
-The schedule probe's original baseline passed five cases and failed four. On Node 26.13.0 the expanded probe passed 22 checks plus four using checked-in Wasm. It imported the [receipt matcher](../../dreggference/flappy-dreggon/claim-receipt.mjs), [timeline renderer](../../dreggference/web/src/stage.ts), [lab controls](../../dreggference/web/src/lab-actions.ts) and [poller](../../dreggference/web/src/payword.ts). It ran [game handlers](../../dreggference/flappy-dreggon/app.js) in an isolated JS context. No browser, actual clipboard, daemon or transactions were involved.
+The schedule probe's original baseline passed five cases and failed four. On Node 26.13.0 the expanded probe passed 22 checks plus four using checked-in Wasm. It imported the [receipt matcher](../../dreggference/flappy-dreggon/claim-receipt.mjs), [timeline renderer](https://github.com/emberian/dregg-winter-workshop/blob/1a1b2a157/dreggference/web/src/stage.ts), [lab controls](https://github.com/emberian/dregg-winter-workshop/blob/1a1b2a157/dreggference/web/src/lab-actions.ts) and [poller](https://github.com/emberian/dregg-winter-workshop/blob/1a1b2a157/dreggference/web/src/payword.ts). It ran [game handlers](../../dreggference/flappy-dreggon/app.js) in an isolated JS context. No browser, actual clipboard, daemon or transactions were involved.
 
 In the Wasm run, the checked-in engine plays preset zero with fog at single steps and 50 ms frames. Both runs clear at tick 758 with identical flap tapes and input commitments. Removing the intermediate decision refresh in memory caused the first difference at tape index 7 even though both runs lasted 758 ticks. Compare inputs as well as outcomes. Each catch-up frame still performs one effects pass.
 
@@ -42,7 +42,7 @@ The game’s acknowledgement describes a daemon recording. The separate LiteSVM 
 
 The [explorer check](../../dreggference/web/scripts/explorer-check.mjs) uses installed web dependencies. The captures it reads are the deployment's, pinned by `scripts/rebuild-proof-history.mjs` in `public/captures/<network>/captures.json`, which the site build recomputes from the files. The two-transfer test uses a synthetic unlinked SPL route over the captured statement. The SDK's linked MMR example needs its own statement and account decoding.
 
-[Gateway tests](../../dreggference/crates/dreggference-lease/src/bin/gateway.rs) use in-memory responses to check bounded reads on success and error, HEAD lengths, incomplete replies and unsupported framing.
+[Gateway tests](https://github.com/emberian/dregg-winter-workshop/blob/2fb08398f/dreggference/crates/dreggference-lease/src/bin/gateway.rs) use in-memory responses to check bounded reads on success and error, HEAD lengths, incomplete replies and unsupported framing.
 
 **Open with Solana and settlement.** The RFQ rehearsal reopens wallets, but the conductor supplies invoice and change openings. Define the wallet-owned record for each output, bind it to chain, vault, scope, owner and approved commitment, and reconcile it against a fresh pinned snapshot after restarting both conductor and wallet. Exercise altered amount and altered commitment before allowing withdrawal. The repeated expired cleanup assertion in the rehearsal was syntax checked only in this offline pass.
 
@@ -60,4 +60,4 @@ The poller correctly ignores a late first reply. Applying that same rule to clai
 
 ## Why the review needed callers
 
-The RFQ wallet checks premature and expired cleanup, four consumed inputs, resulting roots and independent exits. A review of the settlement helper alone missed these controls. Similarly, [refreshStatus](../../dreggference/web/src/main.ts#L204) resolves a status failure as false, so the current post-receipt path still attempts a scan. The [explorer](../../dreggference/web/explorer/index.html) uses a bounded range slider. Its projection does not normally receive arbitrary text. Include one caller and the data producer in every future workflow review.
+The RFQ wallet checks premature and expired cleanup, four consumed inputs, resulting roots and independent exits. A review of the settlement helper alone missed these controls. Similarly, [refreshStatus](https://github.com/emberian/dregg-winter-workshop/blob/1a1b2a157/dreggference/web/src/main.ts#L204) resolves a status failure as false, so the current post-receipt path still attempts a scan. The [explorer](https://github.com/emberian/dregg-winter-workshop/blob/1a1b2a157/dreggference/web/explorer/index.html) uses a bounded range slider. Its projection does not normally receive arbitrary text. Include one caller and the data producer in every future workflow review.

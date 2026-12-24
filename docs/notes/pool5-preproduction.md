@@ -23,7 +23,7 @@ is who decides the transition and what happens after the process stops.
 
 ## Browser, paired proof and relay
 
-Build both [private browser modules](../../dreggference/web/wasm/PAIR.md)
+Build both [private browser modules](https://github.com/emberian/dregg-winter-workshop/blob/1a1b2a157/dreggference/web/wasm/PAIR.md)
 and put them in an absolute `DREGGFI_WASM_OUT` directory. Set
 `DREGG_PAIR_DAEMON_TEST` to an absolute path to the prebuilt
 `dreggfi-devnetd` test executable with feature `pool5-pair-lab`.
@@ -46,13 +46,13 @@ It sends nothing. On fresh approval, the sender posts a **single
 JoinSplit, a 192,616-byte association proof and 4,272 encrypted memo
 bytes. No MVH1 proofs, salts or wallet witnesses are sent. A standard
 return payment still works. Sources include the
-[wallet](../../dreggference/web/src/main.ts),
-[wire format](../../dreggference/web/src/joinsplit-wire.ts) and
-[Chrome driver](../../dreggference/web/scripts/pool5-wallet-check.mjs).
+[wallet](https://github.com/emberian/dregg-winter-workshop/blob/1a1b2a157/dreggference/web/src/main.ts),
+[wire format](https://github.com/emberian/dregg-winter-workshop/blob/1a1b2a157/dreggference/web/src/joinsplit-wire.ts) and
+[Chrome driver](https://github.com/emberian/dregg-winter-workshop/blob/1a1b2a157/dreggference/web/scripts/pool5-wallet-check.mjs).
 
 The driver delivers those exact public bytes, the original fixture leaf,
 three independently computed roots and a predicted post-state root to
-[the daemon test](../../dreggference/crates/dreggference-node/src/bin/devnet/joinsplit_pair.rs).
+[the daemon test](https://github.com/emberian/dregg-winter-workshop/blob/236aa1b64/dreggference/crates/dreggference-node/src/bin/devnet/joinsplit_pair.rs).
 It runs the linked Rust test binary. The test reconstructs the deposit
 tree, parses both delivery envelopes, checks the proofs against its
 own state, rechecks policy under the settlement lock, applies a simulated
@@ -109,7 +109,7 @@ same 739 test wei, saving 2,619,886 gas. A fresh dummy salt gave
 8,467,709 gas. Fresh randomized packets account for differences from
 the earlier funded comparison.
 
-The [Rust builder](../../dreggference/scripts/exit_private_plan.rs) and
+The [Rust builder](https://github.com/emberian/dregg-winter-workshop/blob/00589ff27/dreggference/scripts/exit_private_plan.rs) and
 [Lean linker](../../dreggference/lean/Dreggference/Evm/ExitP.lean)
 read the same pinned public graph. Rust issues the proof and exports the
 opening data. The browser Wasm supplies the ordinary statement and

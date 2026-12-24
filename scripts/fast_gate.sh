@@ -33,6 +33,7 @@ run() { # name, command...
 
 run "lean spec lock" python3 scripts/check_lean_spec_lock.py --check
 run "generated files: declared, ignored, emitted by something" scripts/check-artifacts
+run "documentation: links, and names and paths that the tree has" python3 scripts/check_docs.py
 run "the files and names that the Manual cites" python3 scripts/check_manual_sources.py
 run "the Lean that Rust cites and the Rust that Lean cites" python3 scripts/check_cited_names.py
 

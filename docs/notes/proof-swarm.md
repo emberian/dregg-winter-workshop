@@ -42,7 +42,7 @@ Fiat–Shamir, PCS and implementation correspondence open.
 
 ## What went into the recursive verifier
 
-[Graph::bridge](../../dsig-v2/crates/dsig-sheetpan/src/transition/join.rs)
+[Graph::bridge](https://github.com/emberian/dregg-winter-workshop/blob/227105f14/dsig-v2/crates/dsig-sheetpan/src/transition/join.rs)
 uses 29 variables, one unbatched opening, two 256-node canopies and
 the `[7,4]` schedule at Classical128 with 20 work bits. This explicit
 control is separate from the Everyday80 demo default. The normal verifier
@@ -97,7 +97,7 @@ needs proof of the actor transition.
   The bounded size sweep in [Arena](ivc-arena.md) measured the decoder
   cost. Call carry widths are checked before the zipped assignment.
 * GLM asked whether the additional view digit is tied to the numeric
-  address. [SelfShout](../../dsig-v2/crates/dsig-slab/src/self_shout.rs)
+  address. [SelfShout](https://github.com/emberian/dregg-winter-workshop/blob/b7f1395e6/dsig-v2/crates/dsig-slab/src/self_shout.rs)
   checks indicator parity, pair products and both address bits for all
   ten digits. In a full-size zero-valued table, the packed lookup accepted
   the correct digit and refused zero, two bits, three bits and another

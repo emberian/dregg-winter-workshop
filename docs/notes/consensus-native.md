@@ -14,7 +14,7 @@ cross-chain payment records have a **Finality** tab. These captures are
 independent of the nearby recorded event list. The older History verifier
 still starts from the separate Osaka tip at height 74.
 
-[The browser worker](../../dreggference/web/src/flows/finality/check.worker.ts)
+[The browser worker](https://github.com/emberian/dregg-winter-workshop/blob/1a1b2a157/dreggference/web/src/flows/finality/check.worker.ts)
 loads one [WASM instance](../../consensus/examples/finality_web.rs) per
 check and obtains BLS12-381 operations from the pinned Noble dependency.
 It validates points and preserves repeated positions in the aggregate.

@@ -43,7 +43,7 @@ same statement without delivering the memo. Existing direct and batch
 deployments use their previous routes. There is no public deployment.
 
 The event makes ciphertext available to log readers even when the call is
-nested. The [browser discovery reader](../../dreggference/web/src/evm-discovery.ts)
+nested. The [browser discovery reader](https://github.com/emberian/dregg-winter-workshop/blob/1a1b2a157/dreggference/web/src/evm-discovery.ts)
 validates event framing, statement scope and digest, ciphertext digest, and the opened note’s exact output-slot commitment. It decapsulates locally, then reconstructs
 the commitment path from all public vault leaves. It does not ask the RPC
 to search for a particular note. All note candidates are checked against the scan’s original block. Normal head advancement is permitted. A changed original hash or chain is refused.

@@ -14,8 +14,8 @@ Both gas figures are of openings at Plonky3's own estimate of 104 bits, with cha
 ([parameters](hyperparameters.md)); a field of 256 bits would, at an estimated 13 to 17 million gas for
 ExitP.
 
-[Local receipts](pool5-exit-funded.json) · [Anvil test](../../dreggference/web/scripts/p3-exit-private-fund.mjs)
-· [Wallet control](../../dreggference/web/scripts/p3-exit-private-control.mjs)
+[Local receipts](pool5-exit-funded.json) · [Anvil test](https://github.com/emberian/dregg-winter-workshop/blob/6def435f8/dreggference/web/scripts/p3-exit-private-fund.mjs)
+· [Wallet control](https://github.com/emberian/dregg-winter-workshop/blob/6def435f8/dreggference/web/scripts/p3-exit-private-control.mjs)
 · [528-round layout](pool5-exit-private.md)
 
 ## What was funded
@@ -30,7 +30,7 @@ threaded browser Wasm library. The original atomic deployment accepted
 it. Another fresh process saw no spendable recipient balance.
 
 The harness used the same synthetic test input and salts to build the
-[local native ExitP proof](../../dreggference/crates/dreggference-p3/src/p3_private_exit.rs).
+[local native ExitP proof](https://github.com/emberian/dregg-winter-workshop/blob/6def435f8/dreggference/crates/dreggference-p3/src/p3_private_exit.rs).
 For the comparison a fresh Anvil deployed the
 [dual router](../../dreggference/lean/Dreggference/Evm/NativePayment.lean)
 at the same nonce as the ordinary router. The constructor pins the new
@@ -96,8 +96,8 @@ refer to the native replay only.
 | Circuit layout | The [static schedule](../../dreggference/lean/Dreggference/Evm/ExitP.json) comes from the earlier exploratory compiler. Rust and Lean consume the pinned artifact. Its derivation has yet to be formally verified. |
 | Local deployment | [Lean](../../dreggference/lean/Dreggference/Evm/ExitP.lean) reads and pins the graph, links the module addresses and compiles EvmDsl to bytecode. The test uses a warm local S03 deployment plan and the existing Solidity constructor. |
 | Ordinary payment and recovery | The TypeScript wallet and Rust Wasm module run under Node. Each process opens a test PRF and uses read-only loopback RPC. There is no real passkey in this experiment. |
-| Witness | The wallet computes both public statements and returns the synthetic note salt, dummy salt, index and path to the local test. The [Rust fixture helper](../../dreggference/scripts/exit_private_plan.rs) derives the fixed test credential for that wallet. Real credentials must remain in custody. |
-| New proof | The Rust [issuer and verifier](../../dreggference/crates/dreggference-p3/src/p3_exit.rs) run the sumchecks and binary WHIR. The [Rust exporter](../../dreggference/crates/dreggference-p3/src/p3_exit_wire.rs) creates the proof body, including ring advice. |
+| Witness | The wallet computes both public statements and returns the synthetic note salt, dummy salt, index and path to the local test. The [Rust fixture helper](https://github.com/emberian/dregg-winter-workshop/blob/00589ff27/dreggference/scripts/exit_private_plan.rs) derives the fixed test credential for that wallet. Real credentials must remain in custody. |
+| New proof | The Rust [issuer and verifier](https://github.com/emberian/dregg-winter-workshop/blob/6def435f8/dreggference/crates/dreggference-p3/src/p3_exit.rs) run the sumchecks and binary WHIR. The [Rust exporter](https://github.com/emberian/dregg-winter-workshop/blob/6def435f8/dreggference/crates/dreggference-p3/src/p3_exit_wire.rs) creates the proof body, including ring advice. |
 | Actual acceptance | Lean-generated EVM runtimes compute the statement checks, transcript, wiring, opening and vault transition. No host verdict authorizes payment. |
 | Raw tests | The Node harness drives the local fixture and ABI calls, compares the emitted outer reading against the native issuer, checks the opening, then verifies receipts, logs, balances and refusal paths. |
 

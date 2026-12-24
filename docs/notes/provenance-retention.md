@@ -7,8 +7,8 @@ Foundry's cast. No network service or build is required.
 
 ## Current wallet
 
-The script calls the browser's actual [note and prover encoders](../../dreggference/web/src/vault.ts)
-and [association witness parser](../../dreggference/web/src/sync.ts). It intercepts
+The script calls the browser's actual [note and prover encoders](https://github.com/emberian/dregg-winter-workshop/blob/1a1b2a157/dreggference/web/src/vault.ts)
+and [association witness parser](https://github.com/emberian/dregg-winter-workshop/blob/1a1b2a157/dreggference/web/src/sync.ts). It intercepts
 the argument arrays just before Wasm. The path fixtures are synthetic and the
 same input is serialized twice to measure its width. Only the optional discovery
 test produces a real spend proof. Neither experiment proves a historical origin

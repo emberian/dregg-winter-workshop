@@ -53,7 +53,7 @@ query and arrival in the same transaction that stores the recovered
 result and retains the encrypted signed reply for **Save signed reply**.
 It does not advance the payment counters.
 
-The [portable file](../../dreggference/web/src/buyer/portable.ts) is
+The [portable file](https://github.com/emberian/dregg-winter-workshop/blob/1a1b2a157/dreggference/web/src/buyer/portable.ts) is
 encrypted under a separate key derived from the buyer passkey. The
 following sizes are observations from one order on persvati.
 
@@ -66,7 +66,7 @@ following sizes are observations from one order on persvati.
 Either encrypted export requires the same passkey PRF, the original
 prompt and the pinned software, service and model. The file contains
 neither wallet authority nor payment vouchers. Reopening it on a second
-device is read-only. The [Chrome test](../../dreggference/web/scripts/buyer-portable-check.mjs)
+device is read-only. The [Chrome test](https://github.com/emberian/dregg-winter-workshop/blob/1a1b2a157/dreggference/web/scripts/buyer-portable-check.mjs)
 used two independent storage origins on the same relying-party hostname
 with one test authenticator. Physical passkey synchronization was not
 tested. **Forget private query** leaves payment history intact. It cannot
@@ -130,7 +130,7 @@ node scripts/buyer-continuation-check.mjs "$DWW_TEST_OWNER_EXPORT" "$DREGG_BONSA
 node scripts/buyer-portable-check.mjs "$DWW_TEST_OWNER_EXPORT" "$DREGG_BONSAI_2B_GGUF"
 ```
 
-See the [WASM build and live Chrome cases](../../dreggference/web/buyer-wasm/README.md#reopen-the-last-encrypted-projection).
+See the [WASM build and live Chrome cases](https://github.com/emberian/dregg-winter-workshop/blob/1a1b2a157/dreggference/web/buyer-wasm/README.md#reopen-the-last-encrypted-projection).
 For a private loopback operator, `supervisor serve --keep-final-reply`
 enables a bounded drain of the outstanding final answer if the browser
 drops both sockets. With `ROOT` the operator directory and lower-case

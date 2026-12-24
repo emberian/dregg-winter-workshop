@@ -19,7 +19,7 @@ invoice frames, channel secrets, private recovery records or proofs.
 The two peers already know the asset pair, amounts, ordered owners,
 deadline, pool and a session identifier. The test driver provisions
 a fresh shared 32-byte secret to model an authenticated private session.
-The [quote box](../../dreggference/web/src/evm-quote-box.ts) imports a
+The [quote box](https://github.com/emberian/dregg-winter-workshop/blob/1a1b2a157/dreggference/web/src/evm-quote-box.ts) imports a
 nonexportable AES-GCM key. Each recipient samples a 24-byte invoice
 salt inside its own context. The 52-byte frame carries a random 12-byte
 IV, encrypted salt and tag. Locally supplied associated data binds the

@@ -14,7 +14,7 @@ wallet, not the proof system.
 
 ## A browser can pay again
 
-The [Chrome rehearsal](../../dreggference/web/scripts/ethereum-wallet-check.mjs)
+The [Chrome rehearsal](https://github.com/emberian/dregg-winter-workshop/blob/6def435f8/dreggference/web/scripts/ethereum-wallet-check.mjs)
 used three virtual WebAuthn authenticators, distinct local gas accounts,
 the combined browser Wasm, and a fresh deployment of the Lean-generated
 S03 verifier and ETH vault on Osaka Anvil. One unit below is 0.0001 test
@@ -57,10 +57,10 @@ Setup, simulated chain changes and counterfactual branches are excluded.
 A partial withdrawal is a disclosure choice. A later exit of the
 remainder requires another proof.
 
-The [spend builder](../../dreggference/web/src/evm-wallet-spend.ts)
+The [spend builder](https://github.com/emberian/dregg-winter-workshop/blob/6def435f8/dreggference/web/src/evm-wallet-spend.ts)
 freezes the selected leaves and checks both owners, commitments, native
 asset, positive amounts, positions and common scope, root, chain, vault
-and block. The [UI](../../dreggference/web/src/ethereum-wallet.tsx)
+and block. The [UI](https://github.com/emberian/dregg-winter-workshop/blob/6def435f8/dreggference/web/src/ethereum-wallet.tsx)
 requires explicit selection and reviews the contributing indices,
 payout, delivery mode and change. It re-finds the reviewed notes in
 a fresh scan before proving. A second leaf may carry an identical
@@ -110,7 +110,7 @@ partial withdrawals can still be correlated by amount and timing.
 
 ## What changed on the wire
 
-[The EVM-only codec](../../dreggference/web/src/evm-scan-memo.ts)
+[The EVM-only codec](https://github.com/emberian/dregg-winter-workshop/blob/1a1b2a157/dreggference/web/src/evm-scan-memo.ts)
 preserves DRGUMEM1 length and framing. Before proving it checks the
 three hints against the three actual encryption keys, changes every
 inner magic to DRGSCAN1 and clears the two hint bytes in every slot.
@@ -124,7 +124,7 @@ copy, using its own directory identifier at each slot. It uses the
 ordinary KEM decapsulation and MAC checks, then checks ownership,
 scope and the exact published output commitment. Local copies never
 replace the public bytes during proof or event verification. The
-[unit harness](../../dreggference/web/scripts/evm-scan-check.mjs)
+[unit harness](https://github.com/emberian/dregg-winter-workshop/blob/1a1b2a157/dreggference/web/scripts/evm-scan-check.mjs)
 tests real custody, all three slots, invalid markers, different owners,
 wrong scope, altered encrypted data and mixed or duplicate inputs.
 

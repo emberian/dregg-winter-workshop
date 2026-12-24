@@ -1,7 +1,7 @@
 # Recover unspent private deliveries
 
 On the local [delivery-only deployment](p3-delivery.md), call
-[discoverUnspentEvmPayments](../../dreggference/web/src/evm-discovery.ts)
+[discoverUnspentEvmPayments](https://github.com/emberian/dregg-winter-workshop/blob/1a1b2a157/dreggference/web/src/evm-discovery.ts)
 with the provider, restored wallet, pinned vault and router addresses and
 the vault's deployment block. Each result contains the opened note and a
 verified membership snapshot. Use `snapshot.indices[0]` and
@@ -14,7 +14,7 @@ chain and original block hash again before returning. Newly inserted notes
 await root publication. A burn takes effect immediately, including when
 the new outputs still await publication.
 
-The [vault event scan](../../dreggference/web/src/evm-spent.ts) covers the
+The [vault event scan](https://github.com/emberian/dregg-winter-workshop/blob/1a1b2a157/dreggference/web/src/evm-spent.ts) covers the
 three writers to the vault's nullifier map.
 
 | Vault operation | Public burn evidence |

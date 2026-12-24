@@ -38,7 +38,7 @@ Eleven implementation deputies worked across the SDK, node, worker, controller a
 
 [Delegated observation](../../dreggference/crates/dreggference-sdk/src/delegated_watch.rs) now supports a durable callback. The integration test writes the pending request and watch checkpoint atomically, reopens both roles and exercises actual depth-12 settlement and wallet scans. The caller remains responsible for publishing the checkpoint pin independently.
 
-[Daemon deposit recovery](../../dreggference/crates/dreggference-node/src/bin/dreggfi-devnetd.rs) uses the exact signature and observed finalized pool evidence. Final failure or proven expiry with prior-state parity can release the pending record. Success requires candidate parity. Other observations remain pending. The tests use offline observations. This assumes an append-only pool, normal recent blockhash and a trustworthy finalized RPC. Older pending formats require manual handling.
+[Daemon deposit recovery](https://github.com/emberian/dregg-winter-workshop/blob/236aa1b64/dreggference/crates/dreggference-node/src/bin/dreggfi-devnetd.rs) uses the exact signature and observed finalized pool evidence. Final failure or proven expiry with prior-state parity can release the pending record. Success requires candidate parity. Other observations remain pending. The tests use offline observations. This assumes an append-only pool, normal recent blockhash and a trustworthy finalized RPC. Older pending formats require manual handling.
 
 ## The economics of actually exiting
 

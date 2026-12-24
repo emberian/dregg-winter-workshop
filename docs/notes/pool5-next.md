@@ -23,7 +23,7 @@ output is never a second payment.
 
 ## What the browser can do
 
-The [ordinary ETH wallet](../../dreggference/web/src/ethereum-wallet.tsx)
+The [ordinary ETH wallet](https://github.com/emberian/dregg-winter-workshop/blob/6def435f8/dreggference/web/src/ethereum-wallet.tsx)
 uses [S03](p3-salted-joint.md) and the existing Lean-generated delivery
 router. The wallet selects from a single verified snapshot. Enter the
 amounts and receiving codes, check the proposed leaves, owner fingerprints
@@ -36,16 +36,16 @@ withdrawal always uses explicit selection.
 | Two | One remaining slot | Same |
 | Three | None | Exact single or exact pair, otherwise stop before approval |
 
-The [selector](../../dreggference/web/src/evm-select.ts) sorts by value
+The [selector](https://github.com/emberian/dregg-winter-workshop/blob/6def435f8/dreggference/web/src/evm-select.ts) sorts by value
 and leaf, then walks both ends of the sorted list. It takes O(n log n)
 time and O(n) space. The preference for one note avoids automatically
 combining independent receipts. It can leave more change than a pair
 would. No hidden consolidation or automatic public payout. The
-[comparison](../../dreggference/web/scripts/evm-select-check.mjs)
+[comparison](https://github.com/emberian/dregg-winter-workshop/blob/6def435f8/dreggference/web/scripts/evm-select-check.mjs)
 enumerates all singles and pairs for 23,764 requests including exact
 mode, ties, impossible payments and the uint128 boundary.
 
-The [builder](../../dreggference/web/src/evm-wallet-spend.ts) uses three
+The [builder](https://github.com/emberian/dregg-winter-workshop/blob/6def435f8/dreggference/web/src/evm-wallet-spend.ts) uses three
 ordinary output commitments and one 6,386-byte delivery, shuffling each
 note with its encryption key. Everyone uses the same format. A mix of
 scan codes and standard descriptors stops at review. No descriptor is
@@ -62,7 +62,7 @@ proving session. The authorizing proof is submit-ready once shared.
 
 ## History without an account-specific server
 
-The [session reader](../../dreggference/web/src/evm-discovery.ts) saves
+The [session reader](https://github.com/emberian/dregg-winter-workshop/blob/1a1b2a157/dreggference/web/src/evm-discovery.ts) saves
 a block height and hash, chain, vault, router, deployment height, pool
 scope, the published leaf bytes, public burns, validated direct deposit
 fields and positioned public ciphertexts. No new persistent wallet
@@ -96,9 +96,9 @@ Lock, account and chain changes reset the reader.
 
 The counts cover log pages and deposit transaction fetches only. Chain,
 deployment, code, liability, header and root checks still run. The
-[deposit rehearsal](../../dreggference/web/scripts/evm-deposit-check.mjs)
+[deposit rehearsal](https://github.com/emberian/dregg-winter-workshop/blob/1a1b2a157/dreggference/web/scripts/evm-deposit-check.mjs)
 compares full returned notes and snapshots against cold scans. The
-[spent rehearsal](../../dreggference/web/scripts/evm-spent-check.mjs)
+[spent rehearsal](https://github.com/emberian/dregg-winter-workshop/blob/1a1b2a157/dreggference/web/scripts/evm-spent-check.mjs)
 checks the unchanged-root case and a repeated burn across the boundary.
 
 The [standalone ETH vault](../../dreggference/lean/Dreggference/Evm/NativePayment.lean)
@@ -122,7 +122,7 @@ deployment. Do not point it at an RFQ-only event stream.
 
 ## Where the saving comes from
 
-The [Chrome rehearsal](../../dreggference/web/scripts/ethereum-wallet-check.mjs)
+The [Chrome rehearsal](https://github.com/emberian/dregg-winter-workshop/blob/6def435f8/dreggference/web/scripts/ethereum-wallet-check.mjs)
 uses four independent virtual passkeys, the rate-8 S03 browser Wasm and
 13 checked local contract runtimes on Osaka Anvil. Two branches restore
 the same funded positions, worth four and one units. One unit is

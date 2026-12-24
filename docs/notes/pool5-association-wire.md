@@ -5,16 +5,16 @@
 One direct JoinSplit paying five units to a supplier and returning one
 unit of change took **3,924,944 bytes** as a browser JSON request.
 The same proofs and encrypted deliveries took **2,944,306 bytes** in
-the [binary frame](../../dreggference/web/src/joinsplit-wire.ts).
+the [binary frame](https://github.com/emberian/dregg-winter-workshop/blob/1a1b2a157/dreggference/web/src/joinsplit-wire.ts).
 Removing Base64 saved 980,638 bytes (24.98%) before any HTTP compression.
 
-The [offline measurement](../../scripts/check-pool5-association-wire)
+The [offline measurement](https://github.com/emberian/dregg-winter-workshop/blob/1a1b2a157/scripts/check-pool5-association-wire)
 recreates the six-leaf [post-claim supplier fixture](pool5-supplier.md).
 The service receipts and policy trees are synthetic. The browser’s
-[Wasm custody](../../dreggference/web/wasm/src/lib.rs) produces and
+[Wasm custody](https://github.com/emberian/dregg-winter-workshop/blob/1a1b2a157/dreggference/web/wasm/src/lib.rs) produces and
 self-checks one Everyday80 JoinSplit and two depth-six Qrom128 proofs
 of association in Both mode. Each association link matches its input
-in the JoinSplit. As in [the direct browser route](../../dreggference/web/src/main.ts),
+in the JoinSplit. As in [the direct browser route](https://github.com/emberian/dregg-winter-workshop/blob/1a1b2a157/dreggference/web/src/main.ts),
 the public recipient is the relayer even at zero public withdrawal.
 The supplier owns the private output.
 

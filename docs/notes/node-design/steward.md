@@ -38,7 +38,7 @@ protected publication pin. [Two surviving stores](../../../dreggference/crates/d
 supply encrypted bodies. Losing freshness evidence blocks action.
 A convenient full wallet replica would also duplicate spending power.
 Instead recover observation first and require separate approval to
-enroll a replacement signer. For shared recovery, [QSAG's personal ceremony](../../../qsag/crates/qsag-quorum/src/personal_release.rs)
+enroll a replacement signer. For shared recovery, [QSAG's personal ceremony](https://github.com/emberian/dregg-winter-workshop/blob/79625498e/qsag/crates/qsag-quorum/src/personal_release.rs)
 opens a PRF check digest. Key recovery and device rotation still require
 their own protocols.
 
@@ -50,7 +50,7 @@ reissue the same slot before deputy invocation. Both devices see the same
 old backup. Their initial forecasts must match. Only the first deputy
 may finish after consulting the live grant head. Both must recognize an
 already settled service payment after a lost acknowledgement. Carry
-[Keygate's durable admission ordering](../../../keygate/crates/keygate-broker/src/engine.rs)
+[Keygate's durable admission ordering](https://github.com/emberian/dregg-winter-workshop/blob/2649cf608/keygate/crates/keygate-broker/src/engine.rs)
 into the dispatcher and interrupt after recording intent. On return show
 an uncertain effect until the child reconciles it. Count new external
 requests during rehearsal. Require zero in both histories.

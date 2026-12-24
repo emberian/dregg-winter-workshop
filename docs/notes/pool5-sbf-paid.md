@@ -48,17 +48,17 @@ directory.
 
 ## Decision path
 
-1. The [real wallet UI](../../dreggference/web/src/main.ts) made a
+1. The [real wallet UI](https://github.com/emberian/dregg-winter-workshop/blob/1a1b2a157/dreggference/web/src/main.ts) made a
    direct D12 Flat Everyday80 proof and one two-member D6 Qrom148
    Uniform association proof. When the test removed the paired capability
    during proving, the page refused to post. A fresh opt-in was required.
-2. [Test transport](../../dreggference/web/scripts/paired-bank.mjs)
+2. [Test transport](https://github.com/emberian/dregg-winter-workshop/blob/236aa1b64/dreggference/web/scripts/paired-bank.mjs)
    forwarded the browser's original octet-stream body to the linked
    Rust daemon test. Public synthetic deposit arguments and the encrypted
    deposit memo were provided once. No transfer note opening was passed
    to the agent, signer or verifier. The relay rechecked its live
    association roots and both ordered links before any submission.
-3. [The signed control](../../dreggference/crates/dreggference-node/src/bin/devnet/paired_sbf.rs)
+3. [The signed control](https://github.com/emberian/dregg-winter-workshop/blob/236aa1b64/dreggference/crates/dreggference-node/src/bin/devnet/paired_sbf.rs)
    installed the programs and pushed the same proof through the SDK
    and LiteSVM. It checked the real deposit, both marker accounts,
    log, current root, closed stage, backing and liability.
@@ -67,7 +67,7 @@ directory.
    used the same validator for both legs. Only a finalized payment
    with the expected event, root, count, markers, program ownership,
    token balance and liability could produce the observation.
-5. [The linked relay test](../../dreggference/crates/dreggference-node/src/bin/devnet/paired_session.rs)
+5. [The linked relay test](https://github.com/emberian/dregg-winter-workshop/blob/236aa1b64/dreggference/crates/dreggference-node/src/bin/devnet/paired_session.rs)
    compared the validator observation with the signed control and
    passed the actual signature into the normal mirror commit. It
    reloaded the ledger from disk, rebuilt the note tree, association
@@ -95,7 +95,7 @@ and Spine ledger entry carry different rights.
 
 ## Reproduce
 
-Use [the private two-module Wasm build](../../dreggference/web/wasm/PAIR.md)
+Use [the private two-module Wasm build](https://github.com/emberian/dregg-winter-workshop/blob/1a1b2a157/dreggference/web/wasm/PAIR.md)
 and [Agave setup](pool5-agave.md) on a loopback-only Linux test host.
 Set absolute paths for `DREGGFI_WASM_OUT`, `DREGG_PROGRAM_SO` and
 `DSIG_SOLANA_SBF_SO`. For the validator run, set `POOL5_AGAVE_TEST`

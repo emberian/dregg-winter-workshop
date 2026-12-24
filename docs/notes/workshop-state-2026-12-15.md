@@ -111,7 +111,7 @@ These three paired native timings are a smoke test. Repeat with interleaved orde
 ## dsig-v2 integrations to reconcile
 
 * [Passkey verifier](../../panzk/crates/panzk-passkey/src/zk_passkey.rs) links Circle-P256 and the slab. Match the 768-bit link and its challenges to the [Lean budget](../../panzk/lean/PanZk/Passkey/ZkPasskeySound.lean) that still describes VOLE.
-* [Keygate](../../keygate/crates/keygate-broker/src/guardrail.rs) consumes XMSS aggregation. Compare the native trace, prover hints and emitted WOTS wiring on one input, then share the schedule.
+* [Keygate](https://github.com/emberian/dregg-winter-workshop/blob/2649cf608/keygate/crates/keygate-broker/src/guardrail.rs) consumes XMSS aggregation. Compare the native trace, prover hints and emitted WOTS wiring on one input, then share the schedule.
 * [IR loader](../../dsig-v2/crates/dsig-piop/src/ir/loader.rs) and SAT checker have round-trip and differential evidence. Connect Rust decoding to the Lean checker statements.
 
 ## Reproduce from the repository root

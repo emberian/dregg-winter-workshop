@@ -11,7 +11,7 @@ statement byte for byte and keep the same padded dimensions.
 Executable differential
 · Original gate expansion
 · [Wasm input credentials](../../panzk/crates/panzk-passkey-wasm/src/pool5.rs)
-· [Payment builder](../../dreggference/web/src/evm-wallet-spend.ts)
+· [Payment builder](https://github.com/emberian/dregg-winter-workshop/blob/6def435f8/dreggference/web/src/evm-wallet-spend.ts)
 
 ## Reuse the private owner
 

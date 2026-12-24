@@ -3,7 +3,7 @@
 ## S03 wallet build
 
 Both browser modules can carry the folded, salted rate-8 prover alongside
-their standard payment methods. The [wallet client](../../dreggference/web/src/vault.ts)
+their standard payment methods. The [wallet client](https://github.com/emberian/dregg-winter-workshop/blob/1a1b2a157/dreggference/web/src/vault.ts)
 reads the compiled program key with `evmProgramKey()` and rejects a key
 different from `0xa949cc51fc1c0e76ccf0689afffb378e29235c07e49bd3fe7c80e4d1b6028d45`.
 The Ethereum wallet also checks this key against its deployment before
@@ -53,13 +53,13 @@ Rust modules, while the upstream coset adapter is a source patch.
 
 ## Direct-only research harness
 
-The local wallet build compiles the [direct Plonky3 prover](../../dreggference/crates/dreggference-p3/src/p3_native.rs) into the same single-threaded WASM module as the wallet custody methods. The direct module has no host imports. It exports `dw_evm_prove_direct` and omits `dw_evm_prove`. The earlier EVM proof methods are removed from the two temporary entry crates before compilation. The browser uses the existing Pool5 trace builder and credentials, without constructing an earlier proof.
+The local wallet build compiles the [direct Plonky3 prover](https://github.com/emberian/dregg-winter-workshop/blob/6def435f8/dreggference/crates/dreggference-p3/src/p3_native.rs) into the same single-threaded WASM module as the wallet custody methods. The direct module has no host imports. It exports `dw_evm_prove_direct` and omits `dw_evm_prove`. The earlier EVM proof methods are removed from the two temporary entry crates before compilation. The browser uses the existing Pool5 trace builder and credentials, without constructing an earlier proof.
 
 The custody method fills the two input credentials internally and checks the 6,176-word trace's first 44 words against the public statement. The prover takes the trace, the 352-byte statement and a fresh 32-byte WebCrypto seed. A successful call returns exactly three fields. These are the statement, 32-byte vault spend digest and one proof prefixed with the eight-byte ASCII marker `DWWP3N01`. The marker selects a format. The program digest and verifier must separately agree on the public plan, encoding rate and folded check.
 
-The [loopback harness](../../dreggference/web/scripts/p3-native-browser.mjs) routes the test wallet WASM and its matching `proveEvm` method on a single Playwright page. It refuses a module with host imports or the earlier EVM proving export. It requires the single-threaded browser profile. The old UI schedule string is retained as a local harness selector. It does not assert that a security profile has been achieved. The shipped client, public WASM and shared build targets stay unmodified.
+The [loopback harness](https://github.com/emberian/dregg-winter-workshop/blob/6def435f8/dreggference/web/scripts/p3-native-browser.mjs) routes the test wallet WASM and its matching `proveEvm` method on a single Playwright page. It refuses a module with host imports or the earlier EVM proving export. It requires the single-threaded browser profile. The old UI schedule string is retained as a local harness selector. It does not assert that a security profile has been achieved. The shipped client, public WASM and shared build targets stay unmodified.
 
-The [Chrome check](../../dreggference/web/scripts/p3-native-check.mjs) uses simulated wallet identities. The invoice page closes before the sender opens. The sender page closes before the recipient reopens with the same identity. The recipient checks its retained invoice against the payment's public output and proves a withdrawal. Only public commitments pass between contexts. The simulation constructs a local tree from these commitments, so this test alone cannot establish vault acceptance. It rejects a wrong root, an unbalanced amount, unsupported profile, locked vault and different owner. The optional repeat check repeats the exact same statement and requires a distinct commitment root.
+The [Chrome check](https://github.com/emberian/dregg-winter-workshop/blob/6def435f8/dreggference/web/scripts/p3-native-check.mjs) uses simulated wallet identities. The invoice page closes before the sender opens. The sender page closes before the recipient reopens with the same identity. The recipient checks its retained invoice against the payment's public output and proves a withdrawal. Only public commitments pass between contexts. The simulation constructs a local tree from these commitments, so this test alone cannot establish vault acceptance. It rejects a wrong root, an unbalanced amount, unsupported profile, locked vault and different owner. The optional repeat check repeats the exact same statement and requires a distinct commitment root.
 
 **Use only local test identities.** JavaScript capable of inspecting the page's WASM memory is inside this trust boundary. The browser ABI has no raw trace output. Checking that boundary and seeing fresh proof commitments does not prove that the proof hides private values. Joint blinding of the trace, gate and wiring messages and sampled openings needs its own analysis.
 

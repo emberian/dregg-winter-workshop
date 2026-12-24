@@ -22,13 +22,13 @@ counts alone give no wall-clock deadline.
 ### When a reservation becomes a claim
 
 For delegation to independent payees, [the manual, chapter 12](../manual/ch12-one-time-keys-and-sealed-orders.typ)
-describes interval accounting over an assumed budget. QSAG's [`TabEscrowState`](../../qsag/crates/qsag-cred/src/tab.rs#L3098)
+describes interval accounting over an assumed budget. QSAG's [`TabEscrowState`](https://github.com/emberian/dregg-winter-workshop/blob/79625498e/qsag/crates/qsag-cred/src/tab.rs#L3098)
 registers disjoint intervals for allowances and sub-tabs. It records the
 highest valid voucher per allowance. A cooperative close or a two-phase
 expiry reclaim determines the payout and releases slack. The registry is
 append-only, so closing an allowance never makes its old interval reusable.
-[The Lean model](../../qsag/lean/Qsag/Cred/TabAllowance.lean#L1156) proves
-`escrow_registry_never_overcommits` and [payee protection within grace](../../qsag/lean/Qsag/Cred/TabAllowance.lean#L1434).
+[The Lean model](https://github.com/emberian/dregg-winter-workshop/blob/79625498e/qsag/lean/Qsag/Cred/TabAllowance.lean#L1156) proves
+`escrow_registry_never_overcommits` and [payee protection within grace](https://github.com/emberian/dregg-winter-workshop/blob/79625498e/qsag/lean/Qsag/Cred/TabAllowance.lean#L1434).
 
 In the [credential benchmark](../../panzk/crates/panzk-zkvm/tests/uniform_blind_vc_bench.rs#L266),
 the folded capability authorizes a Bushel debit of 350. That call supplies

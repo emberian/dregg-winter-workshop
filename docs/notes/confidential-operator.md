@@ -14,7 +14,7 @@ token’s fourth tick. Across leases the buyer retains the decoder state and
 selects the next input locally.
 
 The public model is 429,183,456 bytes. Both ends check the
-[model digest](../../dreggference/web/src/flows/service-pins.json).
+[model digest](https://github.com/emberian/dregg-winter-workshop/blob/1a1b2a157/dreggference/web/src/flows/service-pins.json).
 The operator also checks the Vulkan HELLO, the Ed448 public key and the hash
 of the ML-DSA-44 receipt key. DPW1 uses the individual registration root for
 each matrix. Leave the global manifest override unset. The buyer pins each

@@ -15,7 +15,7 @@ The [raw ABI](../../panzk/crates/panzk-passkey-wasm/src/lib.rs) exports
 `pool5_seal_discovery_memo`, `pool5_scan_discovery_memos`,
 `pool5_prove_spend` and `pool5_verify_spend`. The optional
 [bindgen facade](../../panzk/crates/panzk-passkey-wasm/src/pool5.rs)
-is a distinct API. The [browser adapters](../../dreggference/web/wasm/src/lib.rs)
+is a distinct API. The [browser adapters](https://github.com/emberian/dregg-winter-workshop/blob/1a1b2a157/dreggference/web/wasm/src/lib.rs)
 also export `dw_prove_joinsplit`, `dw_scan_joinsplit_memos`,
 `dw_seal_joinsplit_memo`, `dw_prove_coreceipt`, `dw_prove_poi` and
 `dw_export_viewing_key`. A program exporting a method says nothing about

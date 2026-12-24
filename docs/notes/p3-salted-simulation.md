@@ -23,9 +23,9 @@ independent uniform 512-bit salt and each algebraic mask its specified
 independent uniform coins. The same position reuses its salt on reopening.
 A position identifies both its tree and its row.
 
-[The wallet](../../dreggference/crates/dreggference-p3/src/p3_native.rs) derives mask
+[The wallet](https://github.com/emberian/dregg-winter-workshop/blob/6def435f8/dreggference/crates/dreggference-p3/src/p3_native.rs) derives mask
 and salt seeds with tags 6 and 7 from one 32-byte entropy input. The
-[coset path](../../dreggference/crates/dreggference-p3/src/p3_cosets.rs) additionally
+[coset path](https://github.com/emberian/dregg-winter-workshop/blob/6def435f8/dreggference/crates/dreggference-p3/src/p3_cosets.rs) additionally
 derives per-coset streams with tag 9 from a fresh matrix seed and the
 little-endian coset number. The earlier lazy implementation hashes each
 row counter under tag 8. Moving any of these seeded implementations to
@@ -87,7 +87,7 @@ Lean's `untilHit` gives the deterministic post-release step.
 | 8 | 21, 19, 18 | 2,883,584 | 27 + 22 + 17 |
 
 These are the heights and counts in
-[the replay code](../../dreggference/crates/dreggference-p3/src/p3_native_hiding.rs).
+[the replay code](https://github.com/emberian/dregg-winter-workshop/blob/6def435f8/dreggference/crates/dreggference-p3/src/p3_native_hiding.rs).
 The bound needs no conditional entropy from the *row contents* of an
 unopened position. It holds even if all those rows are known. The
 `BadRoot` and `RepeatedScale` checks on the extra high-coordinate

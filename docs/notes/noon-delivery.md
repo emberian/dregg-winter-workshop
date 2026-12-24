@@ -4,7 +4,7 @@
 
 [Follow-up on live and advance consent](noon-together.md) compares the original two payments with a single transfer agreed by the recipients.
 
-**Privacy limit.** The wallets encrypt the delivery memos. The [S03 Plonky3 prover](../../dreggference/crates/dreggference-p3/src/p3_native.rs) uses experimental blinding. Proof hiding is unproven. Successful settlement and recovery do not establish zero knowledge or anonymity.
+**Privacy limit.** The wallets encrypt the delivery memos. The [S03 Plonky3 prover](https://github.com/emberian/dregg-winter-workshop/blob/6def435f8/dreggference/crates/dreggference-p3/src/p3_native.rs) uses experimental blinding. Proof hiding is unproven. Successful settlement and recovery do not establish zero knowledge or anonymity.
 
 The question was whether a worker could spend a future payment *before* the institution knew who would ultimately supply the backing. On local Osaka Anvil, the worker received three units and paid one onward. After that, the issuer changed how the vault would meet the liability. None of the three holders needed to sign the change, replace a note or produce another proof.
 

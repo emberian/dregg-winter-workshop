@@ -6,9 +6,9 @@ proof openings separately.
 
 ## Self-change without a second ML-KEM ciphertext
 
-The [Pool5 browser](../../dreggference/web/src/main.ts#L572-L584)
+The [Pool5 browser](https://github.com/emberian/dregg-winter-workshop/blob/1a1b2a157/dreggference/web/src/main.ts#L572-L584)
 sends output 0 to the recipient and output 1 to itself. Both get
-[random 24-byte salts](../../dreggference/web/src/vault.ts#L264-L268).
+[random 24-byte salts](https://github.com/emberian/dregg-winter-workshop/blob/1a1b2a157/dreggference/web/src/vault.ts#L264-L268).
 [Discovery v3](../../dreggference/crates/dreggference-wire/src/pool5_discovery.rs#L17-L140)
 requires two 2,136-byte frames. It checks the ordered pair hash, scope,
 tree, slot, both commitments and both inclusion paths. Replacing one frame

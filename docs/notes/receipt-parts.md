@@ -33,7 +33,7 @@ particular occupancy. There is no on-chain proof verification in that
 number. Both recovered bodies matched byte for byte. Only the diamond
 was passed to a fresh cryptographic verifier in this experiment.
 
-The [native receiver](../../panzk/crates/panzk-zkvm/examples/recursive_dag.rs)
+The [native receiver](https://github.com/emberian/dregg-winter-workshop/blob/6e10a476d/panzk/crates/panzk-zkvm/examples/recursive_dag.rs)
 used the independently retained 160-byte approval, its registered programs
 and the reconstructed diamond. The decision took 64.94 ms after setup.
 It rejected the order, key, tip, intermediate, length and cycle controls.

@@ -2,11 +2,11 @@
 
 The [constructive simulator and Lean distribution theorem](p3-privacy.md) now test the actual mask corrections and formalize their fixed-tape distribution under explicit map assumptions. The accelerated wallet rank check takes about 8.8 seconds in Chrome. General privacy of the hashed packet remains open.
 
-**December 17.** The statement of hiding and the list of open hypotheses now live in [P3Hiding](../../dreggference/lean/Dreggference/Evm/P3Hiding.lean). The measurement argument of section 2 below was prose. It is now checked on the stock opening by cargo tests in [the rank module](../../dreggference/crates/dreggference-p3/src/p3_native_hiding.rs): at a real S03 packet's coins the opening is unchanged on uniform samples of the kernel of the high and low projections, and sampled witness-free views are reproduced by the real gate, wiring and opening code. The S03 build always runs the rank screen. The option described below no longer exists. The Python drivers in the reproduction section are historical.
+**December 17.** The statement of hiding and the list of open hypotheses now live in [P3Hiding](../../dreggference/lean/Dreggference/Evm/P3Hiding.lean). The measurement argument of section 2 below was prose. It is now checked on the stock opening by cargo tests in [the rank module](https://github.com/emberian/dregg-winter-workshop/blob/6def435f8/dreggference/crates/dreggference-p3/src/p3_native_hiding.rs): at a real S03 packet's coins the opening is unchanged on uniform samples of the kernel of the high and low projections, and sampled witness-free views are reproduced by the real gate, wiring and opening code. The S03 build always runs the rank screen. The option described below no longer exists. The Python drivers in the reproduction section are historical.
 
 **Fixed challenge tapes only.** I found sufficient linear conditions for shifting one valid direct wallet witness to another while keeping the algebraic messages fixed. All seven checked tapes meet them. This includes the two browser transfers and two independent withdrawals at log inverse rates 5 and 8. There is no zero-knowledge theorem for the hashed protocol here. Do not treat a passing rank screen as permission to put real credentials in the prover.
 
-The test reads the program, 352-byte statement and public proof. It does not read wallet secrets. The Python replay recovers the challenges and ordered sample positions. The [Rust diagnostic](../../dreggference/crates/dreggference-p3/src/p3_native_hiding.rs) checks the ranks in the actual Plonky3 Poly64 and Poly192 fields. The test is neither an admission check nor an independent verifier of the proof.
+The test reads the program, 352-byte statement and public proof. It does not read wallet secrets. The Python replay recovers the challenges and ordered sample positions. The [Rust diagnostic](https://github.com/emberian/dregg-winter-workshop/blob/6def435f8/dreggference/crates/dreggference-p3/src/p3_native_hiding.rs) checks the ranks in the actual Plonky3 Poly64 and Poly192 fields. The test is neither an admission check nor an independent verifier of the proof.
 
 | Public tapes, second layout | Minimum block rank | High rank on available masks | High rank on S alone | Conditional wire rank in bits |
 |---|---:|---:|---:|---:|
@@ -20,20 +20,20 @@ The second layout moves three groups of sixteen ordinary words into holes. In th
 
 Let K be Poly64 and F its cubic extension Poly192. Fix the public program and statement and **externally fix all challenges**. These include both sumchecks, the bit ring switch and WHIR. Start with independent uniform random mask words. Take two private witnesses of the same public statement, each satisfying every gate.
 
-Write X for the 65,536 logical words with all unused positions filled independently at random. The first logical X words can be private. The [direct prover](../../dreggference/crates/dreggference-p3/src/p3_native.rs) commits to Z = (X + S, S), with S independent and uniform in K^65536. The argument below concerns the algebraic transcript under this fixed tape, including the actual opened field elements and excluding digests. A sufficient test is an invertible translation of the masks between the two witnesses that preserves a collection of measurements containing this transcript. Bijection here is over ideal independent uniforms. A single real wallet CSPRNG seed does not give this many statistically independent bits.
+Write X for the 65,536 logical words with all unused positions filled independently at random. The first logical X words can be private. The [direct prover](https://github.com/emberian/dregg-winter-workshop/blob/6def435f8/dreggference/crates/dreggference-p3/src/p3_native.rs) commits to Z = (X + S, S), with S independent and uniform in K^65536. The argument below concerns the algebraic transcript under this fixed tape, including the actual opened field elements and excluding digests. A sufficient test is an invertible translation of the masks between the two witnesses that preserves a collection of measurements containing this transcript. Bijection here is over ideal independent uniforms. A single real wallet CSPRNG seed does not give this many statistically independent bits.
 
 We use three steps. Fix the nonlinear gate messages. Preserve a stronger collection of linear measurements than the opening sends. Then correct the wiring messages within the kernel of those measurements.
 
 ## 1. Mask the gates and their three endpoints
 
-The [gate prover](../../dreggference/crates/dreggference-p3/src/p3_native_gate.rs) uses 71 independent F elements in X. Mask j takes words 65024 + 4j through 65026 + 4j. No ordinary form reads these 213 words. The fourth word in each slot is available for other randomization.
+The [gate prover](https://github.com/emberian/dregg-winter-workshop/blob/6def435f8/dreggference/crates/dreggference-p3/src/p3_native_gate.rs) uses 71 independent F elements in X. Mask j takes words 65024 + 4j through 65026 + 4j. No ordinary form reads these 213 words. The fourth word in each slot is available for other randomization.
 
 For x in F^22 put D(x) = x₀² + x₀. Replace A(x), B(x), C(x) by A′ = A + D μA and analogously B′ and C′. On the Boolean cube D vanishes. Add to the outer summand eq(r,x)(A′B′ + C′) a polynomial
 
     M(x) = Σᵢ mᵢ(xᵢ) ∏_{j>i} xⱼ
     mᵢ(t) = aᵢ₀ + Σ_{k=2..dᵢ} aᵢₖ (tᵏ + t)
 
-where d₀ = 5 and the other 21 degrees are 3. Each mᵢ has equal endpoint values, so its contribution sums to zero. The gate sumcheck sends the constant and powers two through degree d, reconstructing the linear term. At round i, prior masks affect the linear term only and later masks sum away. The dᵢ fresh coefficients translate the entire transmitted message. At the final point u, requiring u₀ outside {0,1} makes the map from μA, μB, μC to the three terminals invertible. Thus first choose the three new μ to match the old endpoints. Then choose 68 coefficients to restore all the messages, with a unique inverse for the reverse change. The verifier derives M(u) from the terminal equation and checks all four readings through [the same wiring sumcheck](../../dreggference/crates/dreggference-p3/src/p3_native_wire.rs).
+where d₀ = 5 and the other 21 degrees are 3. Each mᵢ has equal endpoint values, so its contribution sums to zero. The gate sumcheck sends the constant and powers two through degree d, reconstructing the linear term. At round i, prior masks affect the linear term only and later masks sum away. The dᵢ fresh coefficients translate the entire transmitted message. At the final point u, requiring u₀ outside {0,1} makes the map from μA, μB, μC to the three terminals invertible. Thus first choose the three new μ to match the old endpoints. Then choose 68 coefficients to restore all the messages, with a unique inverse for the reverse change. The verifier derives M(u) from the terminal equation and checks all four readings through [the same wiring sumcheck](https://github.com/emberian/dregg-winter-workshop/blob/6def435f8/dreggference/crates/dreggference-p3/src/p3_native_wire.rs).
 
 ## 2. Preserve WHIR and the bit opening together
 
@@ -71,7 +71,7 @@ At a conditioned high position the stronger high measurement already fixes all i
 ## Check before releasing a packet
 
 The native test is a library called by every S03 proof in
-[the crate](../../dreggference/crates/dreggference-p3/build.rs). It replays the proposed public transcript, checks the low and high
+[the crate](https://github.com/emberian/dregg-winter-workshop/blob/6def435f8/dreggference/crates/dreggference-p3/build.rs). It replays the proposed public transcript, checks the low and high
 projection ranks, the endpoint determinant, the 8,256-bit wiring rank and
 the unused high-point condition. A refusal returns an error before proof
 bytes leave WASM. It does not retry automatically.

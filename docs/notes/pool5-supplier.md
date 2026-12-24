@@ -8,7 +8,7 @@ supplier payment and keep one unit of change. A fresh supplier wallet
 can decrypt its own note and prove a five-unit withdrawal with neither
 buyer nor provider present.
 
-The [experiment](../../scripts/check-pool5-supplier) starts **after** two
+The [experiment](https://github.com/emberian/dregg-winter-workshop/blob/1a1b2a157/scripts/check-pool5-supplier) starts **after** two
 assumed PayWord collections. The funding, service, claim proofs, policy
 authority, ordered host and settlement are outside the experiment.
 The current market host requires an immediate public withdrawal.
@@ -61,8 +61,8 @@ repeat a burn. The market ledger itself never ran.
 
 ## The expensive part of the direct wallet request
 
-The [browser send path](../../dreggference/web/src/main.ts) also requests
-two association proofs. The script uses the [web fixture’s](../../dreggference/web/scripts/pool5-fixture.mjs)
+The [browser send path](https://github.com/emberian/dregg-winter-workshop/blob/1a1b2a157/dreggference/web/src/main.ts) also requests
+two association proofs. The script uses the [web fixture’s](https://github.com/emberian/dregg-winter-workshop/blob/1a1b2a157/dreggference/web/scripts/pool5-fixture.mjs)
 synthetic clean tree and gap root. It generates and self-verifies two
 depth-six Qrom128 proofs in Both mode and matches both link commitments
 to the corresponding JoinSplit public fields. One run added 1,496 ms.

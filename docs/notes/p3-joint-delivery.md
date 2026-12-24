@@ -73,7 +73,7 @@ collection or automatic reimbursement.
 A separate direct-delivery test closed the initial contexts and stopped
 using the relay account. The recipient and change owner each reopened,
 generated a proof, and invoked the browser's
-[local exit encoder](../../dreggference/web/src/evm-delivered-exit.ts).
+[local exit encoder](https://github.com/emberian/dregg-winter-workshop/blob/1a1b2a157/dreggference/web/src/evm-delivered-exit.ts).
 They supplied separate Anvil fee accounts. The payment relay nonce stayed
 unchanged through both exits. The provider allowed only the two expected
 transactions for that fresh wallet. The receipt had to match its account,

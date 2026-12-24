@@ -1,0 +1,7 @@
+# Names in the pages that scripts/check_docs.py reads which no source here has, and why. One regular expression a line.
+# pqtlsn, of which the Manual's chapter 11 speaks:
+response_bound|peek_resistant
+# The compiler of the example in the Manual's appendix A:
+billing_cap|stats_cap
+# A variable of a formula in the Manual's appendix D:
+minor_j

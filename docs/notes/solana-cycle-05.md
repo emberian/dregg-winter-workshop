@@ -29,12 +29,12 @@ marks both spent. Those fixture defaults would repeat the dummy
 nullifier if the same owner made another single-input spend in that
 pool. Confirm it in preview before paying for a proof.
 
-* Start in [vault.ts](../../dreggference/web/src/vault.ts#L708).
+* Start in [vault.ts](https://github.com/emberian/dregg-winter-workshop/blob/1a1b2a157/dreggference/web/src/vault.ts#L708).
   Receiver creates and retains its invoice opening. Send only the
   intended public descriptor and agreed invoice material. Draw fresh
   private salts per distinct operation, preserve them and the actual
   proof across retries. Compare both markers and all outputs in preview.
-* Extract the pure invoice lookup from [the EVM snapshot reader](../../dreggference/web/src/evm-snapshot.ts).
+* Extract the pure invoice lookup from [the EVM snapshot reader](https://github.com/emberian/dregg-winter-workshop/blob/1a1b2a157/dreggference/web/src/evm-snapshot.ts).
   In the Solana SDK
   retain the authenticated publication positions and roots already
   checked while reconstructing the prefix. Enumerate every matching
@@ -162,7 +162,7 @@ binding before writing a new host operation.
    and relayer set to zero. Verify both private invoices locally,
    including expected mint, positive amount, owner and standard note
    type. The program cannot infer an exchange rate from hidden assets.
-   The [EVM consent flow](../../dreggference/web/src/evm-rfq.ts) is a
+   The [EVM consent flow](https://github.com/emberian/dregg-winter-workshop/blob/1a1b2a157/dreggference/web/src/evm-rfq.ts) is a
    reference. Recompute the capsule after proving before release.
 4. Refute standalone and ordinary paired consumption under
    [opcode 103](../../dreggference/crates/dreggference-program/src/coreceipt_flash.rs#L1384).
@@ -198,7 +198,7 @@ first. A new ETH-only helper can call both fill and root publication in
 one transaction. Authenticate the ordered vault events in the same
 successful typed receipt, the vault's code and its membership against
 an independently pinned local block. Compare with the current split
-[fill and publication](../../dreggference/web/scripts/evm-check.mjs#L208).
+[fill and publication](https://github.com/emberian/dregg-winter-workshop/blob/1a1b2a157/dreggference/web/scripts/evm-check.mjs#L208).
 Bind the 32-byte payee, actual amount, scope, inserted note, commitment,
 position, published prefix count and path. Preserve the original vault
 and proof interface as controls. A local pin leaves consensus finality open.
@@ -231,7 +231,7 @@ priced with a funded loss budget for delayed evidence.
   one-use authorization in two trials with different receipt digests.
   Pay once per requested obligation. A second provider can still earn a
   separate availability payment. A different library root cannot claim.
-* **Game bounty as a second consumer.** Compare the [daemon acknowledgment](../../dreggference/crates/dreggference-node/src/bin/dreggfi-devnetd.rs)
+* **Game bounty as a second consumer.** Compare the [daemon acknowledgment](https://github.com/emberian/dregg-winter-workshop/blob/236aa1b64/dreggference/crates/dreggference-node/src/bin/dreggfi-devnetd.rs)
   to an actual funded payout and recipient re-spend. Share the budget,
   tracking and delivery path with proof bounties. Keep theorem and game
   verification separate. A claimed local ledger entry is insufficient.
