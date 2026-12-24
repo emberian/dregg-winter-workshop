@@ -3,11 +3,15 @@
 import { For, Show, createResource, createSignal } from "solid-js";
 import type { Chain } from "../chain";
 import { base58, count, sol } from "../format";
+import caller from "../../../../dsig-v2/crates/solana-squared-caller-sbf/src/lib.rs?raw";
 import { type Said, ask } from "../reading";
 import type { Session } from "../session";
 import { CopyButton, Facts, Field, Go, Panel, doing } from "../ui";
 
 const Code = (p: { text: string; what: string }) => <div class="snippet"><pre tabindex="0">{p.text}</pre><CopyButton text={p.text} name={"Copy " + p.what} /></div>;
+
+/** The function that takes the lamports out of the answer, from the source of the program that is tested with it. */
+const LAMPORTS = caller.split("// <shown: lamports>\n")[1]!.split("// </shown>")[0]!.trimEnd();
 
 const calls = (vault: string, program: string, node: string, field: string) => `// data: [82, 0], then the account's path: GET ${node}/light/account/<address in hex>,
 // field ${field}, without its first byte. About 256,000 compute units.
@@ -16,11 +20,10 @@ const VAULT: Pubkey = pubkey!("${vault}");
 
 invoke(&Instruction { program_id: SOLANA_SQUARED, accounts: vec![AccountMeta::new_readonly(VAULT, false)], data }, &[vault.clone()])?;
 let (program, said) = get_return_data().ok_or(ProgramError::InvalidAccountData)?;
-require!(program == SOLANA_SQUARED && said.len() == 200 && said[8..40] == account.to_bytes());
-require!(matches!(u64::from_le_bytes(said[72..80].try_into().unwrap()), 5 | 6));  // an account under a key
-let batches  = u64::from_le_bytes(said[0..8].try_into().unwrap());      // settled so far
-let updates  = u64::from_le_bytes(said[80..88].try_into().unwrap());    // signed by the account
-let lamports = u64::from_le_bytes(said[176..184].try_into().unwrap());`;
+require!(program == SOLANA_SQUARED);
+let has = lamports(&said, &account.to_bytes()).ok_or(ProgramError::InvalidAccountData)?;
+
+${LAMPORTS}`;
 
 const pays = (vault: string, program: string) => `// The deposit's record is a new account at [b"SSQDEPST", vault, index], where index is the vault's u64 at byte 376.
 // Accounts: payer (signer, writable), vault (writable), record (writable), System program.
@@ -59,7 +62,7 @@ export function Build(p: { chain: Chain; session: Session }) {
       <form class="form" onSubmit={e => { e.preventDefault(); void read.start(); }}>
         <Field name="Account" value={address()} set={v => { setAddress(v); setFound(undefined); }} placeholder={example() || "An account's address"} />
         <div class="actions"><Go of={read} name="Ask Solana" busy="Asking Solana…" disabled={!address().trim() && !example()} /><Show when={session.me()}><button type="button" onClick={() => void session.accountKey().then(k => { setAddress(base58(k)); setFound(undefined); })}>Use my account</button></Show></div></form>
-      <Show when={found()}>{f => <div class="answer"><Facts of={[["Balance", sol(f().lamports)], ["Updates signed", count(f().nonce)], ["As of batch", count(f().batches - 1n)], ["Cost", `${count(f().units)} compute units, ${count(f().path)} bytes of instruction data`]]} /></div>}</Show>
+      <Show when={found()}>{f => <div class="answer"><Facts of={[["Balance", sol(f().lamports)], ...(f().signed == null ? [] : [["Updates signed", count(f().signed!)] as [string, string]]), ["As of batch", count(f().batches - 1n)], ["Cost", `${count(f().units)} compute units, ${count(f().path)} bytes of instruction data`]]} /></div>}</Show>
       <h3>From your program</h3>
       <Code text={calls(base58(n().vault), base58(n().bridge), chain.url(), n().oneTime ? "escape.one_time" : "escape.signer")} what="the call" />
       <p class="fine"><a href="#/docs/solana-programs">Every field of the answer, calls into Solana² and out of it, and accounts that cross</a></p>

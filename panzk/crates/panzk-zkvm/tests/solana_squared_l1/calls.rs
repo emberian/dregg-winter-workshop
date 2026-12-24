@@ -146,15 +146,16 @@ fn a_program_sends_a_message_and_is_called_back() {
     assert!(d.l.send(&[L1Instruction { program_id: DESK_PROGRAM, accounts: by, data: forged }], false).is_err());
 
     // The desk reads what bob has below, and cannot be told another thing.
-    let look = |d: &mut Desk, path: &[u8]| {
+    let look = |d: &mut Desk, of: &[u8], path: &[u8]| {
         let accounts = vec![rw(d.desk), ro(d.l.vault), ro(PROGRAM)];
-        d.l.send(&[L1Instruction { program_id: DESK_PROGRAM, accounts, data: [&[LOOK, 0][..], path].concat() }], false)
+        d.l.send(&[L1Instruction { program_id: DESK_PROGRAM, accounts, data: [&[LOOK][..], of, &[0], path].concat() }], false)
     };
     let path = b.ledger().escape(&root_of(&bob), 0).unwrap()[1..].to_vec();
     let mut lie = path.clone();
     lie[96 + 72] ^= 1;
-    assert!(look(&mut d, &lie).is_err());
-    let read = units(look(&mut d, &path));
+    assert!(look(&mut d, &bob[..], &lie).is_err());
+    assert!(look(&mut d, &[0x11; 32], &path).is_err());
+    let read = units(look(&mut d, &bob[..], &path));
     assert_eq!(d.said(104), 300_000);
     println!("units: send {sent}, call back {called}, read {read}; message {} B, record {} B", m.len(), record.len());
 }

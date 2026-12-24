@@ -9,6 +9,7 @@
   What a note says of a file that was removed is linked at the last revision that had it: https://github.com/<repository>/blob/<revision>/<path>.
 * In PAGES an identifier in backquotes, with an underscore or a dot in it, is a word of the sources, and a path in backquotes is a path of the tree.
   Names of other projects are in ELSEWHERE. A line that names a revision speaks of that revision and is left alone.
+* A piece of source that a page shows, between `// <shown: name>` and `// </shown>`, is on the page as it is in the source (SHOWN).
 * FIGURES has every figure of the public network that a page repeats, with the query it is an answer to. A page that loses one has to lose its row.
 
 The commands in docs/guide are parsed by the program itself (`cargo test -p solana-squared-node guide_`), and so are the paths of docs/guide/http-api.md.
@@ -29,6 +30,9 @@ SOURCES = (".lean", ".rs", ".ts", ".tsx", ".mjs", ".js", ".py", ".sh", ".toml", 
 ELSEWHERE_FILE = "scripts/docs_names_elsewhere.txt"
 PUBLIC = "https://solsqrd.dregg.pro/node"
 DEVNET = "https://api.devnet.solana.com"
+
+# (source, the page that shows a part of it)
+SHOWN = [("dsig-v2/crates/solana-squared-caller-sbf/src/lib.rs", "docs/guide/solana-programs.md")]
 
 # (page, the text with the figure as a group, which figure, how far off it may be)
 FIGURES = [
@@ -104,6 +108,18 @@ def links(files):
     out = subprocess.run(["git", "-C", ROOT, "check-ignore", "--stdin"], input=asked, capture_output=True, text=True).stdout
     ignored = set(out.split("\n"))
     return red + [f"{p}:{n}: dead link {t}" for p, n, t, to in unknown if to not in ignored]
+
+
+def shown():
+    """Source that a page shows is the source: what stands between `// <shown: name>` and `// </shown>`."""
+    red = []
+    for source, page in SHOWN:
+        for name, text in re.findall(r"^// <shown: (\w+)>\n(.*?)^// </shown>$", read(source), flags=re.S | re.M):
+            if text.strip() not in read(page):
+                red.append(f"{page}: `{name}` is not as {source} has it")
+        if "// <shown: " not in read(source):
+            red.append(f"{source}: shows nothing, and SHOWN names it")
+    return red
 
 
 def names(files):
@@ -198,7 +214,7 @@ def main():
         sys.exit(__doc__)
     else:
         files = [f for f in git("ls-files").split("\n") if f and os.path.isfile(os.path.join(ROOT, f))]
-        red = links(files) + names(files)
+        red = links(files) + shown() + names(files)
     print("\n".join(red) if red else "the documentation agrees")
     sys.exit(1 if red else 0)
 

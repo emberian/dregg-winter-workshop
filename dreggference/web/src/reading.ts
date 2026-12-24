@@ -8,7 +8,18 @@ import { base58, concat } from "./format";
 import { address32, hex, unhex } from "../wallet-ext/src/wire";
 
 const READ = 82, ACCOUNT = 0;
-export type Said = { batches: bigint; lamports: bigint; nonce: bigint; units: number; path: number };
+/** `signed` is how many updates the account's key has signed, or `null` for an account of Solana's. */
+export type Said = { batches: bigint; lamports: bigint; signed: bigint | null; units: number; path: number };
+
+/** Where the lamports and the count are, by the kind of account: as `lamports` of `solana-squared-caller-sbf` has it (Lean `lamportsRead`). */
+function read(b: Uint8Array): Pick<Said, "lamports" | "signed"> | undefined {
+  const w = new DataView(b.buffer, b.byteOffset, b.length), at = (i: number) => w.getBigUint64(i, true);
+  switch (at(72)) {
+    case 1n: case 2n: case 3n: return { lamports: at(80), signed: null };
+    case 5n: case 6n: return { lamports: at(168) ? at(176) : 0n, signed: at(80) };
+    default: return undefined;
+  }
+}
 
 const le = (n: number, bytes: number) => Uint8Array.from({ length: bytes }, (_, i) => Math.floor(n / 2 ** (8 * i)) & 255);
 
@@ -33,7 +44,9 @@ export async function ask(chain: Chain, address: string): Promise<Said> {
   const tx = transaction(address32(t.transaction.message.accountKeys[0]!), n.vault, n.bridge, data);
   const { value: v } = await solana.ask<{ value: { err: unknown; unitsConsumed: number; returnData?: { data: [string, string] } | null } }>("simulateTransaction", btoa(Array.from(tx, x => String.fromCharCode(x)).join("")), { encoding: "base64", sigVerify: false, replaceRecentBlockhash: true, commitment: "confirmed" });
   if (v.err || !v.returnData) throw new Error("Solana does not take this path. The account changed in a batch that is not settled yet: try again when it is.");
-  const b = Uint8Array.from(atob(v.returnData.data[0]), c => c.charCodeAt(0)), w = new DataView(b.buffer);
+  const b = Uint8Array.from(atob(v.returnData.data[0]), c => c.charCodeAt(0));
   if (b.length !== 200 || hex(b.subarray(8, 40)) !== address32(address)) throw new Error("Solana answered for another account.");
-  return { batches: w.getBigUint64(0, true), nonce: w.getBigUint64(80, true), lamports: w.getBigUint64(168, true) ? w.getBigUint64(176, true) : 0n, units: v.unitsConsumed, path: data.length };
+  const has = read(b);
+  if (!has) throw new Error("Solana answered with a kind of account that this page does not know.");
+  return { batches: new DataView(b.buffer).getBigUint64(0, true), ...has, units: v.unitsConsumed, path: data.length };
 }

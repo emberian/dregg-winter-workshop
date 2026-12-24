@@ -41,13 +41,28 @@ const VAULT: Pubkey = pubkey!("<the vault>");
 
 invoke(&Instruction { program_id: SOLANA_SQUARED, accounts: vec![AccountMeta::new_readonly(VAULT, false)], data }, &[vault.clone()])?;
 let (program, said) = get_return_data().ok_or(ProgramError::InvalidAccountData)?;
-let u64_at = |i: usize| u64::from_le_bytes(said[i..i + 8].try_into().unwrap());
-require!(program == SOLANA_SQUARED && said.len() == 200 && said[8..40] == account.to_bytes());
-require!(matches!(u64_at(72), 5 | 6));          // an account under a key
-let (batches, lamports) = (u64_at(0), u64_at(176));
+require!(program == SOLANA_SQUARED);
+let has = lamports(&said, &account.to_bytes()).ok_or(ProgramError::InvalidAccountData)?;
 ```
 
-* Check the program that returned the data, the address, and the kind. Without the kind you may read a Solana account's empty blocks as a balance of zero.
+with this function of the program above:
+
+```rust
+/// The lamports that the vault's `READ` says `account` has. `None` when it speaks of another account, or of a kind that this does not know.
+pub fn lamports(said: &[u8], account: &[u8; 32]) -> Option<u64> {
+    if said.len() != 200 || said[8..40] != account[..] {
+        return None;
+    }
+    let u64_at = |i: usize| Some(u64::from_le_bytes(said[i..i + 8].try_into().ok()?));
+    match u64_at(72)? {
+        1..=3 => u64_at(80),                                              // an account, a token account or a mint of Solana's
+        5 | 6 => if u64_at(168)? == 0 { Some(0) } else { u64_at(176) },   // an account under a key
+        _ => None,
+    }
+}
+```
+
+* Check the program that returned the data, the address, and the kind. The kind says where the lamports are: without it you read a Solana account's empty blocks as a balance of zero, or a key's count of updates as its lamports.
 * The path is good until the next batch settles. A path under an older root is refused, so fetch it right before you send.
 * Between an operator's promise and a settlement the vault has no root to read against. A program on Solana may assume nothing then.
 * `[82, 1]` with a path among the transactions done returns the salt of a message that ran: 40 bytes, the batches and the salt.
