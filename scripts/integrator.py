@@ -1717,6 +1717,8 @@ def run():
                                   ".local/share/solana/install/active_release/bin")) + ":" + os.environ["PATH"]
 
     def leave(*_):                                        # stopping the loop stops what it started
+        if LOCK.acquire(timeout=5):                       # and keeps every result it has
+            save()
         for k in list(KIDS):
             try:
                 os.killpg(k, signal.SIGTERM)
