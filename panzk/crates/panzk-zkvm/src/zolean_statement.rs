@@ -36,7 +36,7 @@ fn marked(field: &str, ctors: &BTreeSet<u64>) -> bool {
 }
 
 fn digest(hex: &str) -> Option<BinDigest> {
-    let mut out = BinDigest::default();
+    let mut out = [0; 48];
     if hex.len() != 2 * out.len() || !hex.is_ascii() {
         return None;
     }
