@@ -1886,14 +1886,15 @@ def not_green(gid):
 
 
 def due_set():
-    """The feature set of this machine's gates that is longest due: FEATURES_S after its last build, or RED_S when one of its gates is not green."""
+    """The feature set of this machine's gates that is longest due: FEATURES_S after its last build, or RED_S when one of its gates is
+    not green, and then before all others: also before one that was never built."""
     sets = {}
     for g in gate_rows(GATE / "src"):
         if g.get("features") and not g.get("request") and for_hbox(g) != FORGE:
             k = f"{g['crate']} {g['features']}"
             sets[k] = min(sets.get(k, FEATURES_S), RED_S if not_green(g["id"]) else FEATURES_S)
     late = {k: time.time() - S["wide"].get(k, 0) - wait for k, wait in sets.items()}
-    k = max(sorted(late), key=late.get, default=None)
+    k = max(sorted(late), key=lambda k: (late[k] > 0 and sets[k] == RED_S, late[k]), default=None)
     return k if k and late[k] > 0 else None
 
 
