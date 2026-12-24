@@ -851,6 +851,10 @@ def pass_on(pipe, src, cwd, lost, keep=None):
             BUILT.append("ran")
         if re.search(rb"\(signal: (9|15), SIG|exited with code (137|143)", b):
             BUILT.append("killed")                            # by the machine, for memory: no verdict on the code
+        if b.startswith(b"error: failed to cache artifact"):
+            BUILT.append("collided")                          # with another view that put the same module into Lake's cache: nor is this
+        if re.match(rb"error: \S+\.lean:\d+", b):
+            BUILT.append("wrong")
         if re.match(rb"(error|warning)", b) or not b.strip():     # a remark ends where the next thing said begins
             remark = re.match(rb"warning: (missing `\[lints\]`|unused workspace dependency)", b)
         if remark or re.match(rb"warning: .*\(manifest\) generated", b) or re.match(rb"\s+(Compiling|Checking|Blocking|Fresh|Locking|Adding|Running) ", b):
@@ -890,8 +894,8 @@ def work(v):
         lost = set()
         if req.get("with") and joint(v, req, src, at, res, t0):
             return
-        killed = 0
-        for attempt in (1, 2, 3, 4):
+        killed = collided = 0
+        for attempt in range(1, 8):
             lost.clear()
             BUILT.clear()
             res.pop("note", None)
@@ -924,6 +928,11 @@ def work(v):
             if res["status"] == "green" and req["do"] in ("cargo", "test") and res["laid"] and "built" not in BUILT:
                 res["note"] = ("NOTHING WAS COMPILED: none of your files is part of what this checks, so the answer is main's, not yours"
                                    + (" (a #[cfg(test)] module needs `test`, or `cargo <crate> --tests`)" if req["do"] == "cargo" else ""))
+            if "collided" in BUILT and "wrong" not in BUILT and res["status"] == "red" and collided < 3 and (req["do"] != "run" or re.match(r"(cd \S+ && )?lake build [^;&|]*$", req["cmd"].strip())):
+                collided += 1
+                print("check: another check put the same module into Lake's cache at the same moment; this is no verdict. Again, with what is built", flush=True)
+                restore(v, req, src, at)
+                continue
             if "killed" in BUILT and res["status"] == "red":
                 res |= {"status": "stopped by the machine", "note": "it ran out of memory and ended the compiler: this says nothing about your files"}
                 if killed < 2 and req["do"] != "run":
@@ -934,7 +943,7 @@ def work(v):
                     restore(v, req, src, at)
                     continue
                 break
-            if res["status"] != "red" or lost or "ran" in BUILT or attempt == 4 or req["at"] or head == at or req["do"] == "run":
+            if res["status"] != "red" or lost or "ran" in BUILT or attempt - collided >= 4 or req["at"] or head == at or req["do"] == "run":
                 break
             print(f"check: red against {at[:9]}; main is at {head[:9]} now, trying there", flush=True)
             # The caller's files are put back to the old commit's first, so that the move applies cleanly.
@@ -1329,13 +1338,14 @@ def lean_loop():
             def share():
                 snapshot("lean", c, {"red": [n for n, x in STATE["lean"].items() if x["status"] != "green"], "projects": I.lean_projects(src), "lean": STATE["lean"]})
             # The project's own step of the whole-tree verdict: every library and program it declares.
-            for again in (False, True):
+            for again in range(3):
                 rc, s, lg = step("lean", f"bash {d}/driver.sh --on-hbox {d} lean:{p}", src, 48, 3 * 3600,
                                  env={"HBV_ROOT": str(W / "lean"), "HBV_EMITTED": "1", "HBV_LEAN_THREADS": "8", "SWARM_BUILD_INNER": "1"}, share=share)
                 said = "".join(f.read_text(errors="replace") for f in d.glob("lean_*.log"))
                 ended = re.search(r"exited with code (143|137)", said) and not re.search(r"^error: \S+\.lean:\d+", said, re.M)
-                if not ended:
-                    break                                     # else the machine ended a compiler for memory: once more
+                collided = "error: failed to cache artifact" in said and not re.search(r"^error: \S+\.lean:\d+", said, re.M)
+                if not (ended and again < 1 or collided):
+                    break                                     # else the machine ended a compiler for memory, or a check cached the same module: again
             got = I.steps_of(d, c).get(f"lean:{p}") or {"status": "red", "secs": s, "peak": 0, "log": str(lg), "commit": c}
             if ended and got["status"] == "red":
                 got["status"] = "oom"                         # no verdict on the project
