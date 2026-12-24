@@ -665,7 +665,9 @@ LATER_JOBS = {"dregg/evm-block26651203", "panzk/passkey-wasm", "dregg/flappy-was
 
 # The jobs call cargo for a crate each; every call had other features, and so its own build of most of what is under it.
 EMIT_CARGO = """#!/bin/bash
-# About the workspace, the cargo that unites its features; any other call is rustup's.
+# About the workspace, the cargo that unites its features; any other call is rustup's. A program of a workspace of its own is run from a target of its
+# own, which no clearing touches: one crate of the last proof takes rustc fourteen minutes, and all others stood at the lock of their common target.
+case " $* " in " run "*" --manifest-path "*) CARGO_TARGET_DIR=$CARGO_TARGET_DIR-own exec "$HOME/.cargo/bin/cargo" "$@" ;; esac
 case " $* " in " +"*|*" --manifest-path "*|*" --target "*) ;;
   *) [ "$PWD" = "{src}" ] && RUSTC={rustc} exec {cargo} "$@" ;;
 esac
