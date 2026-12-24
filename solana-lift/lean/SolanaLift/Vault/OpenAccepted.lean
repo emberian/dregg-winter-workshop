@@ -259,12 +259,12 @@ def termsFit (bs : List UInt8) : Bool := (openA.2.filter Need.data).all (·.told
 def openIs (ss : List Stm) (a : Way) (r : Way × List Need) (ok : Need → Bool) : Bool := decide (walks (claimU id) (capOf openLen) 4000 1 ss a = some r) && r.2.all ok
 
 /-- What the vault has of its terms: it is counted from the slot that the runtime told, and its lease and the slots past it are the instruction's. -/
-def openSays (b : Way) : Bool := tagHeld b && decide (Sym.look .b8 2 (aData + vSettled) b.sym.cells = some (.new 0)) && decide (Sym.look .b8 2 (aData + Life.vLease) b.sym.cells = some (.old .b8 rData iLease)) &&
-  decide (Sym.look .b8 2 (aData + vWindSlots) b.sym.cells = some (.old .b8 rData iWind)) && b.log.any fun c => c.name = sysClock && c.args = [.lit (.ofNat clockAt)] && c.given = 0 && c.notes[0]? = some (0, clockAt - heap)
+def openSays (c3 c4 : Bool) (b : Way) : Bool := decide (Sym.look .b8 2 aLamports b.sym.cells = some (madeLam (.ofNat (vaultLen + 128)) 7 c3 c4 2)) && rentIn 7 b.log && (tagHeld b && decide (Sym.look .b8 2 (aData + vSettled) b.sym.cells = some (.new 0)) && decide (Sym.look .b8 2 (aData + Life.vLease) b.sym.cells = some (.old .b8 rData iLease)) &&
+  decide (Sym.look .b8 2 (aData + vWindSlots) b.sym.cells = some (.old .b8 rData iWind)) && b.log.any fun c => c.name = sysClock && c.args = [.lit (.ofNat clockAt)] && c.given = 0 && c.notes[0]? = some (0, clockAt - heap))
 
 theorem openA_is : openIs (Life.open_.list.take 2) ⟨begins [0, 1, 2, 3] id, [], [], [true, false, false, true, false]⟩ openA openNeedA = true := by decide +kernel
 theorem openB_is (c3 c4 : Bool) : openIs [openMakes] (openA.1.bare [c3, c4, c4]) (openB c3 c4) (openNeedB c3 c4) = true := by cases c3 <;> cases c4 <;> decide +kernel
-theorem openC_is (c3 c4 : Bool) : (openIs openTail ((openB c3 c4).1.bare []) (openC c3 c4) (·.isHash (claimU id) (capOf openLen)) && openSays (openC c3 c4).1) = true := by cases c3 <;> cases c4 <;> decide +kernel
+theorem openC_is (c3 c4 : Bool) : (openIs openTail ((openB c3 c4).1.bare []) (openC c3 c4) (·.isHash (claimU id) (capOf openLen)) && openSays c3 c4 (openC c3 c4).1) = true := by cases c3 <;> cases c4 <;> decide +kernel
 
 /-- **The bonds' account**: the Token program's, of the mint that the instruction names, and nobody but the vault may move what it holds. -/
 structure BondsOf (g : GuestMem) (a v D : Nat) : Prop where
@@ -292,7 +292,7 @@ theorem open_accepted (Sv : Serves S) (Py : Pays S (progOf g D openLen)) {rate y
     (signs : g.load .b1 (.ofNat (A 0 + aSigner)) = some 1) (sys : ∀ j, j < 4 → wd g (A 3 + (aKey + 8 * j)) = some 0) (four : ∀ i j, i < 4 → j < 4 → i ≠ j → A i ≠ A j) (cheap : (perByte rate years).toNat < 2 ^ 40)
     {x : UInt64} (hx : wd g (A 0 + aLamports) = some x) (has : (vaultCost (perByte rate years)).toNat ≤ x.toNat) (few : ∀ i, i < 2 → ∀ x, wd g (A i + aLamports) = some x → x.toNat < 2 ^ 62) :
     ∃ g', Thru S 1 Life.open_ g g' ∧ Ends g g' ∧ (∃ s, dw g' (A 1) vSettled = some s ∧ Clock S s.toNat) ∧ (∃ z, dw g' (A 1) Life.vLease = some z ∧ wd g (D + iLease) = some z) ∧
-      ∃ z, dw g' (A 1) vWindSlots = some z ∧ wd g (D + iWind) = some z := by
+      (∃ z, dw g' (A 1) vWindSlots = some z ∧ wd g (D + iWind) = some z) ∧ ∃ y y', wd g (A 1 + aLamports) = some y ∧ wd g' (A 1 + aLamports) = some y' ∧ y'.toNat ≤ y.toNat + (vaultCost (perByte rate years)).toNat := by
   have ol : openLen = 370 := rfl
   have vl : vaultLen + 128 = 9399 := rfl
   have q : SameOf [0, 1, 2, 3] A id := ⟨fun i hi => ⟨hi, rfl, rfl⟩, fun i hi j hj _ _ ne => four i j (by simp at hi; omega) (by simp at hj; omega) ne⟩
@@ -393,7 +393,13 @@ theorem open_accepted (Sv : Serves S) (Py : Pays S (progOf g D openLen)) {rate y
   obtain ⟨ε2, m2, g2, r2, s2⟩ := piece (openB_is c3 c4) (fun _ _ h => .inr (.inl h)) g1 (bare [c3, c4, c4] s1)
   obtain ⟨hc, tg⟩ := Bool.and_eq_true_iff.1 (openC_is c3 c4)
   obtain ⟨ε3, m3, g3, r3, s3⟩ := piece hc (fun _ _ h => .inr (.inr h)) g2 (bare [] s2)
-  simp only [openSays, Bool.and_eq_true, decide_eq_true_eq, List.any_eq_true] at tg
+  obtain ⟨tl, tg⟩ := Bool.and_eq_true_iff.1 tg
+  obtain ⟨tl, ri⟩ := Bool.and_eq_true_iff.1 tl
+  have most : ((madeLam (.ofNat (vaultLen + 128)) 7 c3 c4 2).val ε3).toNat ≤ lr.toNat + (vaultCost per).toNat :=
+    made_lam h4 (old_word (w := .b8) (i := 1) g3.1 g3.2 (by decide) lr1) (cost_told (k := .ofNat (vaultLen + 128)) (cost := vaultCost per) Rn h3 (rent_in Rn s3.reach (by decide) rfl (by rw [g3.1]; rfl) ri s3.log).1 (by rw [← hper]; rfl)) (by rw [cost]; omega)
+  have lams := s3.holds.word s3.reach (w := .b8) (r := 2) (o := aLamports) (by decide) (by decide) (by decide) (of_decide_eq_true tl)
+  rw [show ε3.at_ 2 aLamports = .ofNat (A 1 + aLamports) by unfold Env.at_; rw [g3.1]; exact congrArg (fun a => UInt64.ofNat (a + _)) (base_acct (i := 1) (by decide))] at lams
+  simp only [Bool.and_eq_true, decide_eq_true_eq, List.any_eq_true] at tg
   obtain ⟨⟨⟨⟨tg, t1⟩, t2⟩, t3⟩, cl, hcl, ⟨⟨n1, n2⟩, n3⟩, n4⟩ := tg
   have here : ∀ {o : Nat} {v : V}, aData + o + 8 ≤ aData + growth → Sym.look .b8 2 (aData + o) (openC c3 c4).1.sym.cells = some v → dw m3 (A 1) o = some (v.val ε3) := fun {o v} ho hl => by
     have := s3.holds.word s3.reach (w := .b8) (r := 2) (o := aData + o) (by decide) (by exact ho) (by exact ho) hl
@@ -402,7 +408,7 @@ theorem open_accepted (Sv : Serves S) (Py : Pays S (progOf g D openLen)) {rate y
     have l := load_word B.flat (w := .b8) (a := .ofNat (D + o)) fun k hk => by have := rd (o + k) (by simp only [size] at hk; omega); rwa [ofNat_add, ← Nat.add_assoc, ← ofNat_add] at this
     show g.load .b8 (.ofNat (D + o)) = some ((ε3.g0.load .b8 (.ofNat (ε3.base rData + o))).getD 0)
     rw [g3.1, g3.2, show baseOf A D openLen rData = D from rfl, l]; rfl
-  refine ⟨m3, Thru.of_list ?_, ends_of s3 g3.2 (by decide) rfl tg, ⟨_, here (by decide) t1, ?_⟩, ⟨_, here (by decide) t2, there (by decide)⟩, ⟨_, here (by decide) t3, there (by decide)⟩⟩
+  refine ⟨m3, Thru.of_list ?_, ends_of s3 g3.2 (by decide) rfl tg, ⟨_, here (by decide) t1, ?_⟩, ⟨_, here (by decide) t2, there (by decide)⟩, ⟨_, here (by decide) t3, there (by decide)⟩, _, _, lr1, lams, by rw [← hper]; exact most⟩
   rotate_left
   · -- The slot is the one that was told.
     obtain ⟨u, m', H, e, k⟩ := s3.log cl hcl
