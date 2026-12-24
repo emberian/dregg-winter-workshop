@@ -8,6 +8,7 @@
 //! * [`purse`]: what the operator settles for nothing;
 //! * [`config`], [`cli`], [`deploy`]: configurations, keys, networks on one machine, `systemd` units; [`ops`]: what an operator does by hand;
 //! * [`front`]: what strangers reach of a network, and the web app; [`faucet`]: test lamports for them;
+//! * [`credentials`]: a demo issuer, a faucet and a poll that take a credential once, and the door before a gated pool;
 //! * [`bootstrap`]: a vault opened on a real cluster; [`journey`]: what a user does, checked on a network that runs.
 
 pub mod agent;
@@ -18,6 +19,7 @@ pub mod cli;
 mod confine;
 pub mod config;
 pub mod core;
+pub mod credentials;
 pub mod deploy;
 pub mod durable;
 pub mod faucet;

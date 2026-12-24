@@ -220,6 +220,11 @@ pub enum Commands {
         #[command(subcommand)]
         what: crate::bounty::BountyCmd,
     },
+    /// The demo issuer of credentials, and the association sets of a gated pool.
+    Credentials {
+        #[command(subcommand)]
+        what: crate::credentials::CredentialsCmd,
+    },
     #[command(flatten)]
     Ops(crate::ops::Ops),
     /// Open the vault of a network that `keygen` made on its cluster, where the vault program is already: pay its keys, make its token, seal the key of its
@@ -466,6 +471,7 @@ pub fn run_cli(cli: Cli) -> Result<(), String> {
             Ok(())
         }
         Commands::Agent { what } => crate::agent::run(what),
+        Commands::Credentials { what } => crate::credentials::run(what),
         Commands::Ops(ops) => crate::ops::run(ops),
         Commands::Bounty { what } => crate::bounty::run(what),
     }

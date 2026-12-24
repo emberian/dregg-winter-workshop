@@ -79,8 +79,8 @@ impl Default for Limits {
 
 /// The kinds of action that strangers may hand in ([`crate::wire::MempoolAction`]).
 const KINDS: [&str; 7] = ["create_account", "transfer_or_exit", "fission_order", "message", "bounty_fund", "agent_create", "agent_move"];
-/// The largest action: a transfer with two one-time signatures in hex is 67 KB, and a spend of notes 210 KB.
-const MOST: usize = 512 << 10;
+/// The largest action: a transfer with two one-time signatures in hex is 67 KB and a spend of notes 210 KB. An admission to a gated pool has four proofs beside its spend; nobody has measured it.
+const MOST: usize = 2 << 20;
 /// The largest improvement of a contract: a certificate of 1.2 MB in hex. The sequencer checks one in some seconds.
 const MOST_IMPROVEMENT: usize = 4 << 20;
 /// Improvements at once, of everybody.
@@ -103,14 +103,14 @@ const MOST_KNOWN: usize = 100_000;
 /// Whether `GET /node<path>` is somebody's look at the ledger.
 fn looks(path: &str) -> bool {
     let tail = |head: &str| path.strip_prefix(head);
-    matches!(path, "/network" | "/state" | "/status" | "/next" | "/health" | "/faucet")
+    matches!(path, "/network" | "/state" | "/status" | "/next" | "/health" | "/faucet" | "/credentials" | "/credentials/tree" | "/credentials/sets")
         || tail("/light/account/").is_some_and(|k| k.len() == 64 && k.bytes().all(|c| c.is_ascii_hexdigit()))
         || tail("/light/batch/").is_some_and(|n| matches!(n.len(), 1..=19) && n.bytes().all(|c| c.is_ascii_digit()))
 }
 
 /// Whether `POST /node<path>` is passed on, when its body is in order ([`acts`]).
 fn takes(path: &str) -> bool {
-    matches!(path, "/submit" | "/swap" | "/renew" | "/exit" | "/faucet" | "/improve" | "/improve/check" | "/quote" | "/solana")
+    matches!(path, "/submit" | "/swap" | "/renew" | "/exit" | "/faucet" | "/improve" | "/improve/check" | "/quote" | "/solana" | "/credentials/enroll" | "/credentials/claim" | "/credentials/vote")
 }
 
 /// Whether `POST /node<path>` with this body is something that strangers do here.
@@ -120,7 +120,7 @@ fn acts(path: &str, body: &[u8]) -> Result<(), &'static str> {
         kind: String,
     }
     match path {
-        "/faucet" | "/swap" | "/renew" | "/exit" | "/improve/check" => Ok(()),
+        "/faucet" | "/swap" | "/renew" | "/exit" | "/improve/check" | "/credentials/enroll" | "/credentials/claim" | "/credentials/vote" => Ok(()),
         "/submit" => match serde_json::from_slice::<Kind>(body) {
             Ok(k) if KINDS.contains(&k.kind.as_str()) => Ok(()),
             _ => Err("not an action that this network takes from outside"),
@@ -411,6 +411,7 @@ impl Front {
                 };
                 let what = match path {
                     "/quote" => What::Look,
+                    "/credentials/enroll" | "/credentials/claim" => What::Faucet,
                     "/solana" => What::Solana,
                     "/faucet" => What::Faucet,
                     _ => What::Act,
@@ -553,6 +554,16 @@ mod tests {
             assert!(!looks(p), "{p}");
         }
         assert!(acts("/submit", br#"{"kind":"transfer_or_exit","lamports":1}"#).is_ok());
+        for p in ["/credentials", "/credentials/tree", "/credentials/sets"] {
+            assert!(looks(p) && acts(p, b"{}").is_err(), "{p}");
+        }
+        for p in ["/credentials/enroll", "/credentials/claim", "/credentials/vote"] {
+            assert!(!looks(p) && acts(p, b"{}").is_ok(), "{p}");
+        }
+        // The faucet's own question, and what is not there.
+        for p in ["/credentials/check", "/credentials/", "/credentials/tree/0", "/credentials/journal"] {
+            assert!(!looks(p) && acts(p, b"{}").is_err(), "{p}");
+        }
         // What the rules name has a way through, and what they do not has none.
         for p in ["/submit", "/swap", "/renew", "/exit", "/faucet", "/improve", "/improve/check", "/quote", "/solana"] {
             assert!(takes(p), "{p}");

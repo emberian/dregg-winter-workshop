@@ -16,6 +16,8 @@
 //! web desk: bytes in hex, 64-bit numbers in decimal strings, `{"ok": …}` or `{"error": "…"}`. A light client passes what
 //! changes the ledger on to the sequencer and answers the rest itself.
 //!
+//! **Credentials.** What is under `/credentials` the sequencer answers, if its configuration has an issuer ([`crate::credentials`]).
+//!
 //! **Operators.** `/health` answers while the process runs, `/ready` when it can do its work and otherwise with 503 and why ([`crate::health`]), `/status`
 //! says how it stands, and `/metrics` says it to Prometheus.
 
@@ -401,7 +403,7 @@ impl Outbox {
 
 /// A 64-bit number, as a decimal string (what wallets write) or a JSON integer.
 #[derive(Clone, Copy, Debug)]
-struct Num(u64);
+pub(crate) struct Num(pub(crate) u64);
 
 impl<'de> Deserialize<'de> for Num {
     fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
@@ -582,6 +584,7 @@ pub(crate) struct Server {
     ws: broadcast::Sender<WsEvent>,
     l1: Arc<L1Watch>,
     stop: watch::Receiver<bool>,
+    credentials: Option<Arc<crate::credentials::Desk>>,
 }
 
 pub(crate) fn reply(status: StatusCode, body: Vec<u8>, any_origin: bool) -> Reply {
@@ -802,6 +805,37 @@ impl Server {
         self.role == RoleKind::LightClient
     }
 
+    /// What is under `/credentials`.
+    async fn credentials(&self, method: &Method, path: &str, body: Vec<u8>) -> Reply {
+        if self.gateway() {
+            let (status, b) = self.forward(method.clone(), path, body).await;
+            return reply(status, b, true);
+        }
+        let Some(desk) = &self.credentials else { return refuse(StatusCode::NOT_FOUND, "this network has no credentials") };
+        if path == "/credentials/sets"
+            && let Err(r) = self.noted(desk).await
+        {
+            return r;
+        }
+        desk.route(method, path, body).await
+    }
+
+    /// Have the gated pool's sets be of the notes there are now.
+    async fn noted(&self, desk: &crate::credentials::Desk) -> Result<(), Reply> {
+        let done = match self.ask(RpcRequest::GetDeskState).await? {
+            RpcResponse::Ok(v) => desk.notes(v).await,
+            RpcResponse::Err(e) => Err(e),
+        };
+        done.map_err(|e| refuse(StatusCode::INTERNAL_SERVER_ERROR, &e))
+    }
+
+    /// Whether `action`, which came with this admission, may go to the state machine. Every action that is submitted here passes by this.
+    async fn admitted(&self, action: &MempoolAction, admission: Option<String>) -> Result<(), Reply> {
+        let Some(desk) = self.credentials.as_ref().filter(|d| d.gates(action)) else { return Ok(()) };
+        self.noted(desk).await?;
+        desk.admit(action.clone(), admission).await.map_err(|e| refuse(StatusCode::BAD_REQUEST, &e))
+    }
+
     async fn rpc(&self, body: Vec<u8>) -> Reply {
         let req = match parse::<RpcRequest>(&body) {
             Ok(RpcRequest::PeerMessage { .. }) => return refuse(StatusCode::BAD_REQUEST, "messages of peers go to /peer"),
@@ -811,6 +845,11 @@ impl Server {
         if self.gateway() && matches!(req, RpcRequest::SubmitAction { .. } | RpcRequest::GetTicketKeys { .. }) {
             let (status, b) = self.forward(Method::POST, "/rpc", body).await;
             return reply(status, b, true);
+        }
+        if let RpcRequest::SubmitAction { action } = &req
+            && let Err(r) = self.admitted(action, None).await
+        {
+            return r;
         }
         match self.ask(req).await {
             Ok(r) => match serde_json::to_vec(&r) {
@@ -823,11 +862,15 @@ impl Server {
 
     /// An action for the sequencer, of a request that `read` understands.
     async fn act(&self, path: &str, body: Vec<u8>, read: impl FnOnce(&[u8]) -> Result<MempoolAction, String>) -> Reply {
-        let action = match read(&body) {
+        let (plain, admission) = crate::credentials::split(&body);
+        let action = match read(&plain) {
             Ok(a) => a,
             Err(e) => return refuse(StatusCode::BAD_REQUEST, &e),
         };
         if !self.gateway() {
+            if let Err(r) = self.admitted(&action, admission).await {
+                return r;
+            }
             return self.asked(RpcRequest::SubmitAction { action }).await;
         }
         let (status, b) = self.forward(Method::POST, path, body).await;
@@ -840,6 +883,9 @@ impl Server {
 
     async fn route(&self, method: &Method, path: &str, q: Option<&str>, headers: &HeaderMap, body: Vec<u8>) -> Reply {
         let bad = |e: String| refuse(StatusCode::BAD_REQUEST, &e);
+        if path == "/credentials" || path.starts_with("/credentials/") {
+            return self.credentials(method, path, body).await;
+        }
         if method == Method::GET {
             if let Some(key) = path.strip_prefix("/light/account/") {
                 return match root_of_hex(key) {
@@ -1137,6 +1183,11 @@ pub async fn spawn_daemon_with_shutdown(cfg: RoleConfig, manifest: NetworkManife
         return Err("prover_keys are for provers outside the network, and without an auth_token everybody outside is a peer".into());
     }
     let http = reqwest::Client::builder().connect_timeout(CONNECT_TIMEOUT).timeout(ANSWER_TIMEOUT).build().map_err(|e| format!("the HTTP client: {e}"))?;
+    let credentials = match &cfg.credentials {
+        Some(_) if role != RoleKind::Sequencer => return Err("credentials are the sequencer's".into()),
+        Some(c) => Some(crate::credentials::Desk::open(c, &manifest, http.clone())?),
+        None => None,
+    };
     let (core_tx, mut core_rx) = mpsc::channel(CORE_QUEUE);
     let (ws, _) = broadcast::channel(4_096);
     let (stop, stopping) = watch::channel(false);
@@ -1280,7 +1331,7 @@ pub async fn spawn_daemon_with_shutdown(cfg: RoleConfig, manifest: NetworkManife
         Some(p) => p.list.iter().map(|e| base_url(&e.endpoint)).collect(),
         None => vec![base_url(&manifest.sequencer_url)],
     };
-    let server = Arc::new(Server { role, token: cfg.auth_token, provers, profile: manifest.profile.clone(), sequencers, http, core: core_tx.clone(), ws, l1: l1_watch, stop: stopping.clone() });
+    let server = Arc::new(Server { role, token: cfg.auth_token, provers, profile: manifest.profile.clone(), sequencers, http, core: core_tx.clone(), ws, l1: l1_watch, stop: stopping.clone(), credentials });
     if let Some((listener, key)) = onion {
         tasks.spawn(crate::onion::serve(listener, key, server.clone(), stopping.clone()));
     }

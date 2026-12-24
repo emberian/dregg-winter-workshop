@@ -590,7 +590,7 @@ fn wots_build_merkle_tree(pk_seed: &[u8; 32], leaves: &[[u8; 32]; FANOUT_SLOTS])
 /// was returned once must never be returned again, across crashes, restarts, `fork()`, or
 /// concurrent processes sharing the same store. [`TabAuthorityKey`] reserves through this trait
 /// before it releases any chain node.
-pub trait WotsSlotStore {
+pub trait WotsSlotStore: Send {
     /// Durably reserve and return the lowest unreserved slot (`0..64`) of `tree_id`, or
     /// [`TabError::AuthoritySlotsExhausted`] if all 64 are reserved.
     fn reserve_next_slot(&mut self, tree_id: &Digest32) -> Result<u8, TabError>;

@@ -85,6 +85,7 @@ pub(crate) fn role_config(role: RoleKind, index: u32, bind_addr: String, keys: &
         sbf_program_path: None,
         onion_bind_addr: None,
         onion_key_file: None,
+        credentials: None,
     }
 }
 

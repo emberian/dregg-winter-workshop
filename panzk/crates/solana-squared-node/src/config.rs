@@ -506,6 +506,9 @@ pub struct RoleConfig {
     pub onion_bind_addr: Option<String>,
     #[serde(default)]
     pub onion_key_file: Option<PathBuf>,
+    /// The sequencer's: an issuer of credentials for tests, and the doors that take them.
+    #[serde(default)]
+    pub credentials: Option<crate::credentials::CredentialsConfig>,
 }
 
 fn default_span_target() -> usize {
