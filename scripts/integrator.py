@@ -1609,14 +1609,18 @@ def batch_loop():
                 doing("batch", "idle: the heavy gates of the last batch still run")
                 time.sleep(20)
                 continue
-            if not FORGE and not pinned and S["emitted"] and pick and pick != last and (new := lacks(pick)):
+            # A proof here takes a quarter of an hour and reads the artifacts: hbox builds the commit they are of, not one whose books are to come.
+            if not FORGE and not pinned and S["emitted"] and pick and pick != last:
                 e = S["emitted"]
-                if not e.get("pending") and e["commit"] != last and not lacks(e["commit"]):
-                    pick = e["commit"]                           # the newest that has all it reads
-                elif time.time() - began < 3 * 3600:
-                    doing("batch", f"waiting for the emission: {len(new)} files that {pick[:9]} declares are not there yet, as {new[0]}")
-                    time.sleep(20)
-                    continue
+                ensure(e["commit"])
+                diff = changed(e["commit"], pick)
+                if e.get("pending") or diff is None or any(x.endswith(".lean") or x.startswith("scripts/artifacts") for x in diff) or lacks(pick):
+                    if not e.get("pending") and e["commit"] != last and not lacks(e["commit"]):
+                        pick = e["commit"]
+                    elif time.time() - began < 3 * 3600:
+                        doing("batch", f"waiting for the emission: the artifacts of {pick[:9]} are not there yet ({len(lacks(pick))} files missing)")
+                        time.sleep(20)
+                        continue
             if not pick or pick == last:
                 doing("batch", "idle: main has not moved")
                 time.sleep(10)
