@@ -16,6 +16,7 @@ Options, anywhere before a `--`:
   --mem <GB> (8; tests 12)   --limit <minutes> (10; tests and run 20; at most 60)   --jobs <n> (6)   --lane <name>
 What follows `--` goes to the test executable (`-- --nocapture`), or to cargo check.
 
+A generated artifact that main needs and the integrator has not emitted yet is taken from your checkout.
 The Lean files you name are laid over main by themselves. The last line says green, red, oom or timeout, the
 seconds, and the commit it was against; the exit code is 0 for green alone. A red against a commit that main has
 left behind is tried again on the tip of main in the same view, and the second answer is the one that counts.
@@ -187,6 +188,14 @@ def serve():
         while left and (b := inp.read(min(left, 1 << 20))):
             f.write(b)
             left -= len(b)
+    if req["found"]:                                          # the follower takes them too, until the integrator has its own
+        with tarfile.open(v / "files.tar") as t:
+            for m in t:
+                if m.name in req["found"] and m.isfile() and (W / "extra" / m.name).resolve().is_relative_to(W / "extra"):
+                    (W / "extra" / m.name).parent.mkdir(parents=True, exist_ok=True)
+                    (W / "extra" / f"{m.name}.new").write_bytes(t.extractfile(m).read())
+                    (W / "extra" / f"{m.name}.new").replace(W / "extra" / m.name)
+        (W / "extra").touch()
     for d in ("upper", "work", "tmp"):
         (v / d).mkdir()
     admit(v, req)
@@ -198,19 +207,22 @@ def serve():
     argv = scope(v.name, req["mem"], req["limit"] * 60 + 60, 100,
                  ["unshare", "-m", "--propagation", "private", "bash", "-c", inner, "_", str(gen), str(v), str(W / req["kind"]),
                   *as_user(["python3", "-I", str(CODE / "check.py"), "_work", str(v)])])
-    p = subprocess.Popen(argv, stdin=subprocess.DEVNULL, cwd="/", start_new_session=True)
+    p, hung = subprocess.Popen(argv, stdin=subprocess.DEVNULL, cwd="/", start_new_session=True), []
 
     def hang_up():
         while inp.read(4096):
             pass
+        hung.append(True)
         subprocess.run(["sudo", "-n", "systemctl", "stop", f"{v.name}.scope"], capture_output=True)
     threading.Thread(target=hang_up, daemon=True).start()
     p.wait()
     try:
         res = json.loads((v / "result.json").read_text())
     except (OSError, ValueError):
-        res = {"status": "oom" if time.time() - req["began"] < req["limit"] * 60 else "timeout", "secs": round(time.time() - req["began"]), "peak": 0,
+        res = {"status": "ended by its caller" if hung else "oom" if time.time() - req["began"] < req["limit"] * 60 else "timeout", "secs": round(time.time() - req["began"]), "peak": 0,
                "commit": info["commit"], "rc": 1, "note": "its processes were stopped from outside"}
+    if res.get("lost") and not req["found"]:
+        print("\x1elost " + json.dumps(res["lost"]), flush=True)     # the caller sends them and asks again
     say(req, res)
     subprocess.run(["sudo", "-n", "rm", "-rf", "--one-file-system", str(v)], check=False)
     keep.close()
@@ -313,6 +325,22 @@ def commands(req, src):
     return [(src, ["cargo", "test", "--locked", *req["crate"], *req["target"], *req["args"], "--", *req["filters"], *req["after"]])]
 
 
+def pass_on(pipe, src, cwd, lost):
+    """A command's output to the caller, without cargo's progress and its remarks on the workspace's manifests;
+    the files it says it cannot read are put in `lost`, relative to the tree."""
+    remark = False
+    for b in iter(pipe.readline, b""):
+        remark = b.strip() != b"" if remark else re.match(rb"warning: (missing `\[lints\]`|unused workspace dependency|.*\(manifest\) generated)", b)
+        if remark or re.match(rb"\s+(Compiling|Checking|Blocking|Fresh|Locking|Adding|Running) ", b):
+            continue
+        sys.stdout.buffer.write(b)
+        sys.stdout.buffer.flush()
+        for m in re.findall(rb"couldn't read `([^`]+)`: No such file", b):
+            q = Path(os.path.normpath(cwd / m.decode(errors="replace")))
+            if q.is_relative_to(src) and not q.exists():
+                lost.add(str(q.relative_to(src)))
+
+
 def work(v):
     """Inside the view, as the user. Runs the request, and again at the tip of main when an older commit gave red."""
     v = Path(v)
@@ -335,25 +363,31 @@ def work(v):
         if want and want != at:
             move(src, at, want)
             at = want
+        lost = set()
         for attempt in (1, 2):
+            lost.clear()
             res["laid"] = lay(v, req, src, at)
             rc = 0
             for cwd, argv in commands(req, src):
                 print(f"check: {shlex.join(argv)}" + (f"  (in {cwd.relative_to(src)})" if cwd != src else ""), flush=True)
                 left = req["limit"] * 60 - (time.time() - t0)
-                p = subprocess.Popen(argv, cwd=cwd, stderr=subprocess.STDOUT, start_new_session=True)
+                p = subprocess.Popen(argv, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, start_new_session=True)
+                t = threading.Thread(target=pass_on, args=(p.stdout, src, cwd, lost), daemon=True)
+                t.start()
                 try:
                     r = p.wait(max(left, 1))
                 except subprocess.TimeoutExpired:
                     os.killpg(p.pid, signal.SIGKILL)
                     p.wait()
                     r = 124
+                t.join(5)
                 rc = rc or r
                 if r == 124:
                     break
             head, behind = tip()
             res |= {"status": "green" if rc == 0 else "timeout" if rc == 124 else "red", "rc": rc if rc > 0 else 128 - rc, "commit": at, "behind": None if req["at"] else behind}
-            if res["status"] != "red" or attempt == 2 or req["at"] or head == at or req["do"] == "run":
+            res["lost"] = sorted(lost)
+            if res["status"] != "red" or lost or attempt == 2 or req["at"] or head == at or req["do"] == "run":
                 break
             print(f"check: red against {at[:9]}; main is at {head[:9]} now, trying there", flush=True)
             # The caller's files are put back to the old commit's first, so that the move applies cleanly.
@@ -431,8 +465,18 @@ def step(name, cmd, cwd, mem, limit_s, weight=50, env=None):
 
 
 def artifacts(src):
-    """The generated files Git does not hold, as the integrator last emitted them."""
+    """The generated files Git does not hold, as the integrator last emitted them; what it has not emitted
+    yet, as a caller sent it."""
     with I.stored():
+        has = set((I.LOOP / "outputs").read_text().split("\n"))
+        for f in (W / "extra").rglob("*"):
+            r = str(f.relative_to(W / "extra"))
+            if f.is_file():
+                if r in has or any(r.startswith(x) for x in has if x.endswith("/")) and (I.ARTS / r).exists():
+                    f.unlink()
+                elif not (src / r).exists() or (src / r).read_bytes() != f.read_bytes():
+                    (src / r).parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copyfile(f, src / r)
         subprocess.run(["rsync", "-rlci", "--no-times", f"--files-from={I.LOOP / 'outputs'}", f"{I.ARTS}/", f"{src}/"], capture_output=True)
 
 
@@ -445,7 +489,8 @@ def rust_loop():
     while True:
         try:
             c = fetch()
-            if c == done:
+            now = (c, (W / "extra").stat().st_mtime, (I.LOOP / "emitted.json").stat().st_mtime)
+            if now == done:
                 time.sleep(10)
                 continue
             I.checkout(src, c)
@@ -473,7 +518,7 @@ def rust_loop():
             log(f"rust {c[:9]}: {lg.stem} exit {rc}, {s} s")
             snapshot("rust", c, {"red": red, "good": STATE["good"]})
             keep_state()
-            done = c
+            done = now
         except Exception:
             log("rust: " + traceback.format_exc()[-1500:])
             time.sleep(30)
@@ -574,7 +619,7 @@ def ask(argv):
     after = []
     if "--" in argv:
         after, argv = argv[argv.index("--") + 1:], argv[: argv.index("--")]
-    req = {"do": argv[0], "files": [], "dirs": [], "gone": [], "patches": [], "at": "", "kind": "rust", "args": [], "after": after, "filters": [], "crate": [], "target": [],
+    req = {"do": argv[0], "files": [], "dirs": [], "gone": [], "patches": [], "at": "", "kind": "rust", "args": [], "after": after, "found": [], "filters": [], "crate": [], "target": [],
            "lane": os.environ.get("SWARM_LANE", ""), "jobs": 6, "mem": 12 if argv[0] in ("test", "run") else 8, "limit": 20 if argv[0] in ("test", "run") else 10,
            "asked": time.time(), "what": shlex.join(argv)}
     lay_, rest, a = [], [], argv[1:]
@@ -638,13 +683,35 @@ def ask(argv):
                 raise SystemExit(f"check: --as: no such file {disk}")
             else:
                 req["gone"].append(p)
-    data = buf.getvalue()
-    req["tar"] = len(data)
-    p = subprocess.Popen([*SSH, f"python3 -I {CODE}/check.py _serve"], stdin=subprocess.PIPE)
+    lost = send(req, buf.getvalue())
+    if isinstance(lost, int):
+        return lost
+    found = [f for f in lost if (root / f).is_file()]
+    if len(found) < len(lost):
+        print(f"check: neither main's tree nor this checkout has {', '.join(sorted(set(lost) - set(found))[:5])}: scripts/emit-all writes it")
+        return 1
+    print(f"check: {len(found)} artifacts main has not emitted yet are sent from this checkout; again with them", flush=True)
+    more = io.BytesIO(buf.getvalue())
+    with tarfile.open(fileobj=more, mode="a") as t:
+        for f in found:
+            t.add(root / f, arcname=f)
+    return send(req | {"found": found}, more.getvalue())
+
+
+def send(req, data):
+    """One check: its exit code, or the artifacts the tree lacks. stdin stays open: the check ends when this command does."""
+    p = subprocess.Popen([*SSH, f"python3 -I {CODE}/check.py _serve"], stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+    lost = None
     try:
-        p.stdin.write(json.dumps(req).encode() + b"\n" + data)
-        p.stdin.flush()                                       # and left open: the check ends when this command does
-        return p.wait()
+        p.stdin.write(json.dumps(req | {"tar": len(data)}).encode() + b"\n" + data)
+        p.stdin.flush()
+        for l in iter(p.stdout.readline, b""):
+            if l.startswith(b"\x1elost "):
+                lost = json.loads(l[6:])
+            else:
+                sys.stdout.buffer.write(l)
+                sys.stdout.buffer.flush()
+        return lost or p.wait()
     except (KeyboardInterrupt, BrokenPipeError):
         p.stdin.close()
         return p.wait() or 130
@@ -657,7 +724,7 @@ def stop():
 
 def deploy():
     here = Path(__file__).resolve().parent
-    subprocess.run([*SSH, f"mkdir -p {CODE} {LOGS}/lean {W}/bin {W}/cache {VIEWS} {GENS} {W}/.cargo"], check=True)
+    subprocess.run([*SSH, f"mkdir -p {CODE} {LOGS}/lean {W}/bin {W}/cache {W}/extra {VIEWS} {GENS} {W}/.cargo"], check=True)
     subprocess.run(["rsync", "-c", str(here / "check.py"), str(here / "integrator.py"), f"hbox:{CODE}/"], check=True)
     subprocess.run([*SSH, f"python3 -I {CODE}/check.py _setup"], check=True)
     stop()
