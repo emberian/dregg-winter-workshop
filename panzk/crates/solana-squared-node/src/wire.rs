@@ -2500,6 +2500,9 @@ pub enum RpcRequest {
     GetNetwork,
     /// `GET /state` (`Solana²` Web Desk & Cipherclerk shielded state + `Package` light header).
     GetDeskState,
+    /// `GET /state?leaves=<n>&spent=<n>&records=<n>`: the same without that many of the first commitments, nullifiers and payments of the shielded account. These
+    /// lists only grow, so a wallet that has read them once asks for the rest.
+    GetDeskStateSince { leaves: usize, spent: usize, records: usize },
     /// `POST /quote { sell, amount }`.
     QuoteAmm { sell: bool, amount: u64 },
     /// The other venues, and what an order there would come to.

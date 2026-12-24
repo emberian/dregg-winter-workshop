@@ -4,6 +4,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { Ledger, kept } from "../src/ledger.ts";
 import { Names } from "../src/names.ts";
+import { Node } from "../src/node.ts";
 
 const h = n => "11".repeat(n), ME = "22".repeat(32), HERE = "33".repeat(32), PAID = "05".repeat(32);
 const network = { name: "Test", rpc: "http://127.0.0.1:1", sequencer: "http://127.0.0.1:2", bridge: h(32), vault: h(32), chain: h(50), instance: h(32), anchor: h(156), solana: h(50), programs: [], oneTime: false, notes: false };
@@ -80,4 +81,25 @@ test("the list keeps what the wallet has to find again", () => {
   const recent = Array.from({ length: 30 }, (_, i) => old({ seq: String(i) }));
   const stay = [{ offer }, { link }, { exit }, { leaving }, { hall }].map(old), go = [{}, { offer: { ...offer, gone: true } }, { link: { ...link, taken: true } }, { exit: { ...exit, claimed: true } }, { hall: { ...hall, taken: true } }].map(old);
   assert.deepEqual(kept([...recent, ...go, ...stay]), [...recent, ...stay]);
+});
+
+test("a wallet asks a node for the notes since its last look, and has all of them", async () => {
+  const asked = [], at = i => String(i).padStart(64, "0");
+  let of = { account: "a", leaves: [], spent: [], records: [] };
+  const grow = n => { for (let i = 0; i < n; i++) { of.leaves.push(at(of.leaves.length)); of.records.push({ commitment: of.leaves.at(-1), leafIndex: String(of.leaves.length - 1) }); } of.spent.push(at(900 + of.spent.length)); };
+  globalThis.fetch = async url => {
+    const u = new URL(url), k = l => Number(u.searchParams.get(l) ?? 0);
+    asked.push(u.search);
+    return new Response(JSON.stringify({ ok: { batches: "1", of: { ...of, leaves: of.leaves.slice(k("leaves")), spent: of.spent.slice(k("spent")), records: of.records.slice(k("records")) } } }));
+  };
+  const look = async () => assert.deepEqual((await new Node("http://127.0.0.1:77").state()).of, of);
+  await look();
+  grow(3); await look();
+  await look();
+  grow(2); await look();
+  assert.deepEqual(asked, ["", "?leaves=0&spent=0&records=0", "?leaves=2&spent=0&records=2", "?leaves=2&spent=0&records=2"]);
+  // Another ledger at the same address: what was kept is of no use, and all of it is asked for.
+  of = { account: "a", leaves: [], spent: [], records: [] }; grow(1); of.leaves[0] = at(77); of.records[0].commitment = at(77);
+  await look();
+  assert.equal(asked.at(-1), "");
 });

@@ -1038,7 +1038,8 @@ impl Common {
         Ok(crate::below::Kept::find(&s.ledger, &s.below, &self.env.of, code, path)?.json(code))
     }
 
-    fn desk_state(&self) -> Value {
+    /// The state as wallets read it, without the first `leaves` commitments, `spent` nullifiers and `records` payments of the shielded account.
+    fn desk_state(&self, [leaves, spent, records]: [usize; 3]) -> Value {
         let (s, dec) = (self.state(), |n: u64| Value::String(n.to_string()));
         let hashes = |l: &mut dyn Iterator<Item = &Hash>| l.map(|h| Value::String(hex::encode(h))).collect::<Vec<_>>();
         let of = self.env.pool.as_ref().map(|p| {
@@ -1046,6 +1047,7 @@ impl Common {
             let records: Vec<Value> = s
                 .records
                 .iter()
+                .skip(records)
                 .map(|r| {
                     json!({ "commitment": r.commitment_hex, "leafIndex": dec(r.leaf_index), "ciphertext": r.ciphertext_hex, "body": r.body_hex, "sealed": r.sealed_hex })
                 })
@@ -1054,7 +1056,7 @@ impl Common {
                 "account": hex::encode(p.notes_address), "asset": dec(k.asset), "pool": hex::encode(k.pool), "slack": k.slack.map(dec), "floor": dec(k.floor),
                 "epochSlots": dec(k.epoch_slots), "profile": self.manifest.profile.to_ascii_lowercase(),
                 "exit": k.out.map(|o| json!({ "verifier": hex::encode(o.verifier), "key": hex::encode(o.key), "tier": dec(o.tier.into()), "legs": o.legs })),
-                "leaves": hashes(&mut s.leaves.iter()), "spent": hashes(&mut s.spent.iter().map(|x| &x.0)), "records": records,
+                "leaves": hashes(&mut s.leaves.iter().skip(leaves)), "spent": hashes(&mut s.spent.iter().skip(spent).map(|x| &x.0)), "records": records,
             })
         });
         let window: Vec<Value> = s.window.iter().map(|r| json!({ "intent": hex::encode(r.intent), "until": dec(r.until) })).collect();
@@ -1507,7 +1509,8 @@ impl NodeCore {
             RpcRequest::Health => Ok(json!({ "status": "ready", "role": self.role.as_str() })),
             RpcRequest::Status => Ok(self.status()),
             RpcRequest::GetNetwork => c.manifest.cipherclerk_network_json(),
-            RpcRequest::GetDeskState => Ok(c.desk_state()),
+            RpcRequest::GetDeskState => Ok(c.desk_state([0; 3])),
+            RpcRequest::GetDeskStateSince { leaves, spent, records } => Ok(c.desk_state([leaves, spent, records])),
             RpcRequest::QuoteAmm { sell, amount } => c.quote(sell, amount),
             RpcRequest::GetMarkets => Ok(crate::markets::view(&c.env, c.state())),
             RpcRequest::QuoteMarket { of } => crate::markets::quote(&c.env, c.state(), &of),

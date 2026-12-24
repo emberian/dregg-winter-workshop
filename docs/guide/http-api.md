@@ -27,6 +27,7 @@ What a node answers. A wallet asks a light client, which answers reads itself an
 | `GET /explore/find/<text>` | yes | What a batch number, an address, a digest, or a signature on Solana is of, or `null` |
 | `GET /light/account/<64 hex>` | yes | [An account with its proof](#an-account), or `null` when there is none, which nothing proves |
 | `GET /light/certified/<number>/<64 hex>` | no | An account under the state that the stakers' statement of that number certified, in a network of many producers |
+| `GET /state?leaves=<n>&spent=<n>&records=<n>` | yes | The same without so many of the first commitments, nullifiers and payments of the shielded account. The three lists only grow: a wallet that has read them asks for the rest |
 | `GET /pool/buckets?from=<epoch>&to=<epoch>` | yes | The shielded account's nullifiers, a list for each of these epochs, with the account's proof and its notes' state. `to` past the account's epoch means up to it. The request is of two epochs and says nothing of the asker's notes ([privacy](privacy.md#nullifiers-that-a-light-wallet-can-keep-up-with)) |
 | `GET /markets` | yes | The concentrated pool, the order books and the hall of baskets, with the certificates of its last batches. `null` without markets |
 | `GET /agents`, `/light/agent/<64 hex>` | yes | The agents without keys, and one with the proof of its account |

@@ -1190,7 +1190,10 @@ impl Server {
                 "/manifest" => reply(StatusCode::OK, self.manifest.clone(), true),
                 "/network" => self.asked(RpcRequest::GetNetwork).await,
                 "/next" => self.next().await,
-                "/state" => self.asked(RpcRequest::GetDeskState).await,
+                "/state" => match (query_num(q, "leaves"), query_num(q, "spent"), query_num(q, "records")) {
+                    (Ok(leaves), Ok(spent), Ok(records)) => self.asked(RpcRequest::GetDeskStateSince { leaves, spent, records }).await,
+                    _ => self.asked(RpcRequest::GetDeskState).await,
+                },
                 "/pool/buckets" => match query_num(q, "from").and_then(|from| Ok((from, query_num(q, "to")?))) {
                     Ok((from, to)) => self.asked(RpcRequest::GetPoolBuckets { from, to }).await,
                     Err(e) => bad(e),

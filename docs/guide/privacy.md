@@ -40,7 +40,7 @@ A spend is routed into one block of each level of a ladder of epochs. When a blo
 
 A wallet can make those openings itself. `GET /pool/buckets?from=&to=` has every nullifier of the epochs it asks for, 32 bytes each, and all it says of itself is when it last asked. It rebuilds the blocks and takes the answer only when they give the state that the account's proof has (`routed_nullifiers::ObliviousSync`). The node still sees your address: ask [through relays](operating.md#hide-who-asks) to hide it.
 
-The wallet of the web app does not do this yet. It reads every note's record and every nullifier from `GET /state` each time, and looks through them itself. The node does not learn which are yours by that. The answer has about 3.3 KB for each note and grows with all of them.
+The wallet of the web app reads every note's record and every nullifier from `GET /state`, and looks through them itself. The node does not learn which are yours by that. The first look of a page has about 3.3 KB for each note there is. The looks after it ask for what came since, by how many of each the page has: that says when it last looked, and nothing of your notes.
 
 ### Many addresses, one secret
 

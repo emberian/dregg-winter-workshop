@@ -106,6 +106,15 @@ export type NodeLetter = { number: string; envelope_hex: string };
 /** The node has another directory by now than the one it was asked of. */
 export class Changed extends Error {}
 
+/** The lists of a shielded account that only grow, as a node gave them last, by its URL. */
+type Grows = { leaves: unknown[]; spent: string[]; records: unknown[] };
+const had = new Map<string, Grows>();
+/** `old` with what came since: `got` begins with the last of `old`, or it is of another history. */
+function joined<T>(old: T[], got: T[]): T[] | undefined {
+  if (!old.length) return got;
+  return JSON.stringify(got[0]) === JSON.stringify(old.at(-1)) ? [...old, ...got.slice(1)] : undefined;
+}
+
 export class Node {
   readonly url: string;
   constructor(url: string) { this.url = baseUrl(url, "node's address"); }
@@ -122,7 +131,18 @@ export class Node {
     return v.ok as T;
   }
   network(): Promise<Record<string, unknown>> { return this.#ask("/network"); }
-  state(): Promise<NodeState> { return this.#ask("/state"); }
+  /** The last batch, and the shielded account whole. Of its lists a node is asked for what came since the last look, whatever is this wallet's in them. */
+  async state(): Promise<NodeState> {
+    const old = had.get(this.url), from = (l: unknown[]) => Math.max(l.length - 1, 0);
+    let s = await this.#ask<NodeState>(old ? `/state?leaves=${from(old.leaves)}&spent=${from(old.spent)}&records=${from(old.records)}` : "/state");
+    if (old && s.of) {
+      const of = s.of as NonNullable<NodeState["of"]> & Grows;
+      const leaves = joined(old.leaves, of.leaves), spent = joined(old.spent, of.spent), records = joined(old.records, of.records);
+      s = leaves && spent && records ? { ...s, of: { ...of, leaves, spent, records } } : await this.#ask<NodeState>("/state");
+    }
+    if (s.of) { const { leaves, spent, records } = s.of as unknown as Grows; had.set(this.url, { leaves, spent, records }); }
+    return s;
+  }
   /** The batch that an action sent now goes into, and its slot. */
   next(): Promise<{ seq: string; slot: string }> { return this.#ask("/next"); }
   agents(): Promise<Agent[]> { return this.#ask("/agents"); }

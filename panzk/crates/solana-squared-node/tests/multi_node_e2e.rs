@@ -775,6 +775,11 @@ fn notes_trade_and_leave(n: &Net) {
 
     // The change leaves for an address on L1.
     let s = state();
+    // A wallet that has read some of the lists asks for the rest, and what it has with it is the whole.
+    let rest = ask("GET", &format!("{}/state?leaves=1&spent=2&records=1", n.gateway), None).unwrap();
+    for (list, had) in [("leaves", 1), ("spent", 2), ("records", 1)] {
+        assert_eq!(rest["of"][list].as_array().unwrap()[..], s["of"][list].as_array().unwrap()[had..], "{list}");
+    }
     let (mine, tree) = w.find(&s);
     let (at, note) = *mine.iter().find(|m| m.1.note.commitment() == change_note.commitment()).expect("the change is found");
     let (home, lamports, fee) = (addr(&user(71)), 30_000_000u64, 5_000u64);

@@ -172,14 +172,24 @@ fn looks(path: &str) -> bool {
         || tail("/light/batch/").is_some_and(|n| matches!(n.len(), 1..=19) && n.bytes().all(|c| c.is_ascii_digit()))
 }
 
-/// What of a look is passed on: `path`, and of `/pool/buckets` the two epochs it is asked for. No other look has a query. `None` when it does not name them.
+/// What of a look is passed on: `path`, of `/pool/buckets` the two epochs it is asked for, and of `/state` how much of its lists the asker has. No other look
+/// has a query. `None` for buckets of no epochs.
 fn asked_for(path: &str, query: Option<&str>) -> Option<String> {
-    if path != "/pool/buckets" {
-        return Some(path.into());
+    // Numbers under these names, in this order, and nothing else.
+    let numbers = |names: &[&str]| -> Option<String> {
+        let (mut parts, mut out) = (query?.split('&'), Vec::new());
+        for name in names {
+            let n: u64 = parts.next()?.strip_prefix(name)?.strip_prefix('=')?.parse().ok()?;
+            out.push(format!("{name}={n}"));
+        }
+        parts.next().is_none().then(|| format!("{path}?{}", out.join("&")))
+    };
+    match path {
+        "/pool/buckets" => numbers(&["from", "to"]),
+        // All of it is an answer to any question about it.
+        "/state" => Some(numbers(&["leaves", "spent", "records"]).unwrap_or_else(|| path.into())),
+        _ => Some(path.into()),
     }
-    let (from, to) = query?.strip_prefix("from=")?.split_once("&to=")?;
-    let (from, to): (u64, u64) = (from.parse().ok()?, to.parse().ok()?);
-    Some(format!("{path}?from={from}&to={to}"))
 }
 
 /// Whether `POST /node<path>` is passed on, when its body is in order ([`acts`]).
@@ -925,7 +935,11 @@ mod tests {
         for q in [None, Some(""), Some("from=3"), Some("to=9&from=3"), Some("from=3&to=9&nullifier=00"), Some("from=3&to=-1")] {
             assert!(asked_for("/pool/buckets", q).is_none(), "{q:?}");
         }
-        assert_eq!(asked_for("/state", Some("from=3")).as_deref(), Some("/state"));
+        assert_eq!(asked_for("/state", Some("leaves=3&spent=4&records=5")).as_deref(), Some("/state?leaves=3&spent=4&records=5"));
+        for q in [None, Some("from=3"), Some("leaves=3&spent=4"), Some("leaves=3&spent=4&records=5&mine=6")] {
+            assert_eq!(asked_for("/state", q).as_deref(), Some("/state"));
+        }
+        assert_eq!(asked_for("/next", Some("leaves=3&spent=4&records=5")).as_deref(), Some("/next"));
         for p in ["/explore", "/explore/vault", "/explore/moves", "/explore/moves/12", "/explore/batches/9", "/explore/batch/0", &format!("/explore/account/{k}"), "/explore/find/39nDt8LX"] {
             assert!(looks(p), "{p}");
         }
