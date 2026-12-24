@@ -1129,7 +1129,7 @@ def error_files(d):
     return out
 
 
-CAP_GB = 45 if FORGE else 25     # what this loop's root may hold; it had grown from 36 to 89 GB on forge in one night
+CAP_GB = 55 if FORGE else 25     # what this loop's root may hold; it had grown from 36 to 89 GB on forge in one night. Its 63 crates fill 49: at 45 each clearing took what the next build wanted
 
 
 def tree_gb(p=ROOT):
