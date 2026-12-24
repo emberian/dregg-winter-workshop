@@ -1907,6 +1907,23 @@ def gate_lean_exes(src):
 NEXT = LOOP / "next.py"      # a version of this file that waits to take over
 
 
+WANT = {"until": 0, "gid": None, "begun": time.time()}
+
+
+def claim(gid, gb):
+    """On hbox the check desk starts at 15 to 24 GB available and a heavy proof at 33 or more, so the desk always came first and proofs waited
+    for hours. When no slow gate has begun for 20 minutes, the first in the line claims what it needs for at most 15: the desk leaves that much
+    alone (scripts/check.py, claimed()). Then half an hour goes by before the next claim. LOCK is not held."""
+    now = time.time()
+    with LOCK:
+        if now < WANT["until"] + 1800 or now - max(WANT["begun"], BEGUN[-1][0] if BEGUN else 0) < 1200:
+            return
+        WANT.update(until=now + 900, gid=gid)
+        (LOOP / "wants.new").write_text(json.dumps({"gb": gb, "until": now + 900, "gate": S["gates"][gid]["line"]}))
+        (LOOP / "wants.new").replace(LOOP / "wants.json")
+    log(f"claims {gb} GB for {S['gates'][gid]['line'].replace(chr(9), ' ')[:110]}")
+
+
 def slow_loop(who, heavy):
     """Runs queued gates: those of class heavy, or the others. Each worker has one at a time; what the workers of a machine run beside
     each other fits its memory (MEMORY). A line of the file loop/first is a part of the rows that go before the rest."""
@@ -1933,6 +1950,10 @@ def slow_loop(who, heavy):
             def own(k):
                 return (max(S["gates"].get(k, {}).get("peak", 0), S["need"].get(k, 0)) or HEAVY_GUESS) // 1024 + 1
             fits = [x for x in sorted(q) if own(x[-1]) + spare <= avail]
+            if time.time() < WANT["until"]:          # what gathers now is for one gate
+                fits = [x for x in fits if x[-1] == WANT["gid"]]
+            elif not fits and not FORGE and "the build" not in BUSY:
+                claim(min(q)[-1], own(min(q)[-1]) + spare)
             if "the build" in BUSY or not fits:
                 doing(who, f"waiting for {'the build' if 'the build' in BUSY else 'memory'} ({avail} GB available, {own(min(q)[-1]) + spare} wanted by the first of {len(q)} in the queue)")
                 time.sleep(10)
@@ -1945,6 +1966,9 @@ def slow_loop(who, heavy):
                     continue
                 RUNNING.add(j["own"])
                 BEGUN[:] = BEGUN[-20:] + [(time.time(), own_gb)]
+                if WANT["gid"] == gid and time.time() < WANT["until"]:
+                    WANT["until"] = time.time()
+                    (LOOP / "wants.json").unlink(missing_ok=True)
             exes = [str(HEAVY_BINS / j["own"] / Path(x).name) for x in j["exes"]]
             if not j.get("cmd") and (not all(map(os.path.exists, exes)) or sha("".join(map(file_sha, exes))) != j["sha"]):
                 with LOCK:

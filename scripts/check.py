@@ -610,7 +610,7 @@ def wait_turn(v, req, lock):
                 pos = next((i for i, r in enumerate(line) if r["id"] == req["id"]), len(line))
                 avail = int(re.search(r"MemAvailable: +(\d+)", Path("/proc/meminfo").read_text())[1]) / 2**20
                 # As earlyoom counts it: under 12 GB, with swap full, it ends compilers. What ZFS holds is not free to it.
-                room = avail > max(0, req["mem"] - 14) + ({"short": 6, "medium": 7, "long": 8} if SECOND else {"short": 15, "medium": 19, "long": 24})[kind] or bool(os.environ.get("CHECK_TRIAL"))
+                room = avail > max(0, req["mem"] - 14) + ({"short": 6, "medium": 7, "long": 8} if SECOND else {"short": 15, "medium": 19, "long": 24})[kind] + (0 if req["critical"] else claimed()) or bool(os.environ.get("CHECK_TRIAL"))
                 full = kind == "medium" and sum(1 for _, r in every.values() if r.get("began") and size(r) != "long") >= 14 or kind == "long" and late >= 16 and not req["critical"]
                 why = "soon" if o == "soon" else "line" if pos or sum(1 for r in busy if r["critical"] == req["critical"]) >= (2 if req["critical"] else here) or full else "" if room else "memory"
                 if os.environ.get("CHECK_TRIAL") and time.time() - req["born"] < 8:
@@ -1119,7 +1119,7 @@ def step(name, cmd, cwd, mem, limit_s, weight=300, env=None, share=None):
         time.sleep(60)
     argv = scope(f"dwwfollow-{name}-{os.getpid()}-{int(t0)}", mem, limit_s, weight,
                  as_user(["env", "-i", *(f"{k}={x}" for k, x in e.items()), "bash", "-c", f"cd {shlex.quote(str(cwd))} && {cmd}"]))
-    while not SECOND and int(re.search(r"MemAvailable: +(\d+)", Path("/proc/meminfo").read_text())[1]) / 2**20 < 20:
+    while not SECOND and int(re.search(r"MemAvailable: +(\d+)", Path("/proc/meminfo").read_text())[1]) / 2**20 < 20 + claimed():
         time.sleep(5)                                         # under 12 the machine ends compilers, the lanes' first
     while REPO and emitting():                                # the other repository's builds do not start beside an emission
         time.sleep(10)
@@ -1868,6 +1868,18 @@ def stop(repo=""):
     w = BASE / repo
     r = subprocess.run([*SSH, f"p=$(cat {w}/follow.pid 2>/dev/null) && ps -o args= -p $p | grep -q 'check.py _follow' && kill $p && while kill -0 $p 2>/dev/null; do sleep 0.3; done && echo stopped $p; true"], capture_output=True, text=True)
     print(r.stdout + r.stderr, end="")
+
+
+def claimed():
+    """GB that the integrator's next heavy proof waits for, beyond the 12 that every start here leaves (integrator.py, claim()). It asks only when
+    none has begun for 20 minutes, and for 15 at most."""
+    if SECOND:
+        return 0
+    try:
+        w = json.loads((I.ROOT / "loop/wants.json").read_text())
+        return max(0, w["gb"] - 12) if time.time() < w["until"] else 0
+    except (OSError, ValueError, KeyError):
+        return 0
 
 
 def rules():
