@@ -354,42 +354,45 @@ to 682); item 3 takes words out of a proof and none out of the transcript.
 Read from mainnet on 2026-12-23 (slot 484,883,481 and two near it): 5,000 lamports a signature; a third of the transactions that were not
 votes paid no priority fee, and the ones that did paid a median of 8,000 to 100,000 micro-lamports a unit; blocks held 8 to 14M units of such
 transactions; rent 2,575 lamports a byte; SOL at $58.22. "With priority" below is 10,000 micro-lamports a unit. A core-hour is taken at $0.04.
-Units of a settlement are other runs' figures for the binary check (55 to 77M), and the last proof's are its note's estimate for the real one (4M
-units, 165 KB), with the thin thread's measured 6.0 s and 104 core-seconds added to the batch's.
+Units of a settlement are other runs' figures for the binary check (55 to 77M). The last proof's are of the one real batch that was settled by one, in
+`large` (`last-proof.md`): 66 transactions, 2,609,103 units, 210,209 bytes of proof, 132 core-seconds added to the batch's. That was one run by hand in LiteSVM,
+from files that the tree does not hold. No vault on a network has settled by a last proof, and the last proof's rows of the other three rooms are
+*estimates*: that run's figures, over their count of actions.
 
 | Room | Actions | Check on L1 | Transactions | Units | Fee | Fee with priority | An action | Prover, core-seconds |
 |---|---|---|---|---|---|---|---|---|
 | `small` | 4 | binary proof | 43 | 37.3M | $0.013 | $0.034 | $0.0031 to $0.0086 | 9 |
-| | | last proof | 49 | 4M | $0.014 | $0.017 | $0.0036 to $0.0042 | 113 |
+| | | last proof | 66 | 2.6M | $0.019 | $0.021 | $0.0048 to $0.0052 | 141 |
 | `large` | 28 | binary proof | 51 | 43.1M | $0.015 | $0.040 | $0.0005 to $0.0014 | 62 |
-| | | last proof | 49 | 4M | $0.014 | $0.017 | $0.0005 to $0.0006 | 166 |
+| | | last proof | 66 | 2.6M | $0.019 | $0.021 | $0.0007 | 194 |
 | `huge` | 108 | binary proof | 93 | 65.8M | $0.027 | $0.065 | $0.0003 to $0.0006 | 76 |
-| | | last proof | 49 | 4M | $0.014 | $0.017 | $0.00013 to $0.00015 | 180 |
+| | | last proof | 66 | 2.6M | $0.019 | $0.021 | $0.00018 to $0.00019 | 208 |
 | `span` | 1,032 | binary proof | 113 | 75.3M | $0.033 | $0.077 | $0.00003 to $0.00007 | 635 |
-| | | last proof | 49 | 4M | $0.014 | $0.017 | $0.00001 to $0.00002 | 739 |
+| | | last proof | 66 | 2.6M | $0.019 | $0.021 | $0.00002 | 767 |
 
 The binary rows of `small` and `large` are of the proofs as they are after the cuts above, settled in LiteSVM by the vault's program
 (`l1_checks_the_proof_at_each_rate`: 3 and 21 actions, rate `2^-6`; `open` with 21 actions is 59 transactions and 53.7M units); those of `huge`
-and `span` are the morning's. The prover's seconds are the morning's throughout.
+and `span` are the morning's. So are the batch prover's seconds throughout.
 
-A settlement costs between one and eight cents whichever room it is and whichever check; the prover's machine is a tenth of a cent, or seven
-tenths for a thousand transactions. The cost of an action is that over the size of the batch, so the count of actions settled together moves it by a
-factor of 150, and the choice of check by one and a half to four. What the proof's size does set:
+A settlement costs between one and eight cents whichever room it is and whichever check; the prover's machine is a tenth of a cent, two tenths with the
+last proof, or eight tenths for a thousand transactions. The cost of an action is that over the size of the batch, so the count of actions settled together moves it by a
+factor of 150, and the choice of check, with priority, by one and a half to four. Without it the last proof is the dearer check in `small` and `large`, by its
+transactions. What the proof's size does set, with a last proof taken at the 35 s that three isolated cores needed for a circuit of its size:
 
 | A vault settling every | With | Actions a second | Of Solana's units, binary check | With the last proof | Settled on L1 after, on average |
 |---|---|---|---|---|---|
-| 2 s | `small` | 2 | 7.5% | 0.8% | 4 s; 10 s with the last proof, which does not keep up |
-| 10 s | `large` | 2.8 | 1.7% | 0.16% | 15 s; 19 s |
-| 10 s | `huge` | 10.8 | 2.6% | 0.16% | 17 s; 21 s |
-| 60 s | `huge` | 1.8 | 0.44% | 0.03% | 42 s; 46 s |
-| 600 s | `span` | 1.7 | 0.05% | 0.003% | 382 s; 386 s |
+| 2 s | `small` | 2 | 7.5% | 0.5% | 4 s; 39 s with the last proof, which does not keep up |
+| 10 s | `large` | 2.8 | 1.7% | 0.10% | 15 s; 50 s, on four such machines |
+| 10 s | `huge` | 10.8 | 2.6% | 0.10% | 17 s; 52 s, on four such machines |
+| 60 s | `huge` | 1.8 | 0.44% | 0.02% | 42 s; 77 s |
+| 600 s | `span` | 1.7 | 0.05% | 0.002% | 382 s; 417 s |
 
 * **How often.** A binary check is 37 to 54M units for the rooms settled again, and was 55 to 77M. A block has 50M and one account 20M of it, every 200 ms (100M and 40M while blocks took 400 ms): two to four
-  blocks of one account's room, in 43 to 113 transactions. Settling every few seconds takes a tenth of the chain. The last proof's check is one
-  transaction.
-* **How soon.** Half the interval, the proving, and the landing. At 6 s the last proof adds less than a `large` room's own proving; at the 216 s it
-  first took it would have been the whole delay and three cents of machine a settlement, about what it saves in fees.
+  blocks of one account's room, in 43 to 113 transactions. Settling every few seconds takes a tenth of the chain. The last proof's check is
+  three transactions of under 900,000 units each.
+* **How soon.** Half the interval, the proving, and the landing. At 35 s the last proof is most of the delay of a vault that settles every ten
+  seconds, and a tenth of it for one that settles every ten minutes.
 * **Capital.** The proof's account holds its rent while it is checked: 242 KB is 0.62 SOL, $36, returned.
 * **Small batches.** A settlement of two transactions costs as much as one of a hundred. An action costs a cent in `small` and a hundredth of a
-  cent in `span`; a vault with little traffic pays the floor of the check for each of its batches, and there the last proof's 49 transactions
+  cent in `span`; a vault with little traffic pays the floor of the check for each of its batches, and there the last proof's 66 transactions
   are more than the 43 the binary check now takes.
