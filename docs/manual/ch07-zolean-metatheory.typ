@@ -450,7 +450,7 @@ Some verifiers lean on something that the kernel cannot see, such as another pro
   To go from `direct` to `tree` the account shows a proof of `Migrates`: the new root opens to a state that reads the same at every port.
 ]
 
-Replace the verifier a hundred times. `genealogy_chain_sound` says that the state behind the last root was reached from the first by steps within the floor. Otherwise it names the step and a bad challenge there, or two blocks that the run hashed have one digest (`genealogy_chain_sound_at_book`, at the hash that the ledger computes; of a hash in general it could only name a second preimage, which nearly every block of a hash that shrinks has).
+Replace the verifier a hundred times. `genealogy_chain_sound` says that the state behind the last root was reached from the first by steps within the floor. Otherwise it names the step and a bad challenge there, or two blocks that the run hashed have one digest (`replacements_keep_the_identity`, at the hash that the ledger computes; of a hash in general it could only name a second preimage, which nearly every block of a hash that shrinks has).
 
 === What the kernel proof is worth
 
