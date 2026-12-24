@@ -276,20 +276,20 @@ def guard():
             pass
 
 
-def step(who, name, cmd, logf, mem, limit, cwd, env=None, slot=None, jobs=8, weight=None):
+def step(who, name, cmd, logf, mem, limit, cwd, env=None, slot=None, jobs=8, weight=None, takes=None):
     """step_once, again for as long as the guard ended it for other tenants of forge: a build each time with half the jobs, down to
     two, and once 3 GB more are available than it began with, so that a large crate is not begun and lost over and over."""
     more = 0
     while True:
         unit = f"dwwinteg-{os.getpid()}-{next(UNITS)}.scope"
-        res = step_once(who, name, cmd, logf, mem, limit, cwd, env, slot, jobs, weight, unit, more)
+        res = step_once(who, name, cmd, logf, mem, limit, cwd, env, slot, jobs, weight, unit, more, takes)
         if unit not in GAVE_WAY:
             return res
         GAVE_WAY.discard(unit)
         jobs, more = max(2, jobs // 2), 3 if name == "build" else 0
 
 
-def step_once(who, name, cmd, logf, mem, limit, cwd, env, slot, jobs, weight, unit, more):
+def step_once(who, name, cmd, logf, mem, limit, cwd, env, slot, jobs, weight, unit, more, takes):
     """Run a bash command under swarm-build (in a reserved build slot when one is named, at
     another CPU weight than a lane's 50 when one is given). Returns (rc, seconds, peak MiB, killed at its cap)."""
     floor = BUILD_FLOOR_GB if name == "build" else FLOOR_GB
@@ -305,11 +305,11 @@ def step_once(who, name, cmd, logf, mem, limit, cwd, env, slot, jobs, weight, un
         BUSY.add("the build")
     # forge has 30 GB, of which a RAM disk and three build slots of other lanes may take all: on 2026-12-24 at 00:10 it stood still, and the
     # services on it, with this loop's 20. Nothing starts there without FORGE_LEAVE_GB beside what it is likely to take. A gate's cap is a
-    # third over what it needed last; of a build or a request that is not known, and 3 are asked for. What the steps begun in the last half
+    # third over what it needed last; a request says what it `takes`; of a build that is not known, and 3 are asked for. What the steps begun in the last half
     # minute will take is not taken yet, so it counts as gone: a batch's tests and the requests after a build all start in one second.
     if FORGE:
         cap = int(mem.rstrip("G"))
-        own = min(6, -(-cap * 3 // 4)) if name == "gate" and who != "requests" else min(3, cap)
+        own = min(6, takes or -(-cap * 3 // 4)) if name == "gate" else min(3, cap)
         while True:
             with STARTING:
                 STARTED[:] = [x for x in STARTED if time.time() - x[0] < 30]
@@ -1155,7 +1155,7 @@ class View:
         shutil.rmtree(self.at, ignore_errors=True)
 
 
-def run_gate(src, g, exes, mem, limit, lg, who, threads, sbf=SBF / "current", view=None):
+def run_gate(src, g, exes, mem, limit, lg, who, threads, sbf=SBF / "current", view=None, takes=None):
     env = {"RUST_TEST_THREADS": str(threads), "RAYON_NUM_THREADS": str(threads), "DSIG_THREADS": str(threads),
            "CARGO_MANIFEST_DIR": str(src / g["dir"]), "CARGO_PKG_NAME": g["name"], "RUST_BACKTRACE": "1",
            "CARGO_TARGET_DIR": str(GATE / "target")} | sbf_env(sbf)
@@ -1166,7 +1166,7 @@ def run_gate(src, g, exes, mem, limit, lg, who, threads, sbf=SBF / "current", vi
                              for e in exes) + "exit $rc"
     if view:
         cmd = view.inside(cmd, src / g["dir"])
-    rc, s, pk, oom = step(who, "gate", cmd, lg, mem, limit, src / g["dir"], env)
+    rc, s, pk, oom = step(who, "gate", cmd, lg, mem, limit, src / g["dir"], env, takes=takes)
     text = lg.read_text(errors="replace")
     st = "oom" if oom else "timeout" if rc == 124 else "red" if rc else "green"
     if st == "green" and re.search(r"^running \d+ tests?$", text, re.M) and not re.search(r"^running [1-9]", text, re.M):
@@ -1701,7 +1701,23 @@ def queue(g, c, bid, seq, behind=None, view=None):
     (HEAVY_BINS / own / "sbf").mkdir()
     for x in (view.at / "sbf" if view else SBF / "current").glob("*.so"):
         os.link(x, HEAVY_BINS / own / "sbf" / x.name)
-    return {k: g[k] for k in ("exes", "sha", "dir", "name", "env", "filters", "args", "lane", "line", "id")} | {"commit": c, "batch": bid, "seq": seq, "own": own, "behind": behind, "late": g.get("late", False)}
+    return {k: g[k] for k in ("exes", "sha", "dir", "name", "env", "filters", "args", "lane", "line", "id")} | {k: g.get(k, "") for k in ("crate", "target")} | {"commit": c, "batch": bid, "seq": seq, "own": own, "behind": behind, "late": g.get("late", False)}
+
+
+def asked_gb(crate, target, filters, rows):
+    """GB a request is likely to take: the most that a gate here took whose tests it may name; 6 when one of the gates file's `rows` that it
+    may name is heavy, which forge has never run; or else 3."""
+    want, most = filters.split(), 0
+
+    def same(f):
+        has = [] if f[4] == "-" else f[4].split()
+        return f[1:3] == [crate, target] and (not want or not has or any(a in b or b in a for a in want for b in has))
+    for x in S["gates"].values():
+        if same(x["line"].split("\t")):
+            most = max(most, x.get("peak") or 0)
+    if any(same(r["line"].split("\t")) and r.get("class") == "heavy" for r in rows if not r.get("request") and not r.get("bad")):
+        most = max(most, 6 << 10)
+    return -(-most // 1024) or 3
 
 
 def answer(j, lg, view):
@@ -1709,7 +1725,8 @@ def answer(j, lg, view):
     exes = [str(HEAVY_BINS / j["own"] / Path(x).name) for x in j["exes"]]
     try:
         # Beside the sum of the batch's runs (MEMORY): it neither waits for them nor they for it. The slice bounds both.
-        res = run_gate(GATE / "src", j, exes, f"{MEM_SUM}G", HEAVY_S // 6, lg, "requests", 4, HEAVY_BINS / j["own"] / "sbf", view)
+        res = run_gate(GATE / "src", j, exes, f"{MEM_SUM}G", HEAVY_S // 6, lg, "requests", 4, HEAVY_BINS / j["own"] / "sbf", view,
+                       asked_gb(j["crate"], j["target"], j["filters"], gate_rows(GATE / "src")))
         if j["behind"] and res["status"] != "green":
             res["note"] = f"(on artifacts of {j['behind'][:9]}) " + res["note"]
     except Exception:
