@@ -2853,31 +2853,7 @@ mod tests {
     }
 
     #[test]
-    fn signed_call_codec_carries_legacy_and_key_committed_zktls_discharges() {
-        let proxy = crate::zktls_oracle::tests::Proxy::new(0x71);
-        let (plaintext, at) = crate::zktls_oracle::tests::oracle_record("187.42", "", None, 0x17);
-        let transcript = crate::zktls_oracle::tests::transcript(&proxy, [0x44; 32], &plaintext, at);
-        let mut call = sample_call();
-        call.evidence.discharges[0].transcript = Some(Box::new(transcript.into()));
-        let bytes = encode_signed_call(&call).unwrap();
-        let decoded = decode_signed_call(&bytes).unwrap();
-        let request_header = match decoded.evidence.discharges[0].transcript.as_deref() {
-            Some(crate::zktls_oracle::ZkTlsDischargeTranscript::Legacy(transcript)) => {
-                &transcript.notarized.request_header_window
-            }
-            _ => panic!("legacy transcript changed kind"),
-        };
-        let expected_prefix = format!(
-            "{} HTTP/1.1\r\n",
-            String::from_utf8_lossy(crate::zktls_oracle::tests::REQUEST_PRICE)
-        );
-        assert!(request_header.starts_with(expected_prefix.as_bytes()));
-        assert_eq!(decoded, call);
-        assert!(decode_signed_call(&bytes[..bytes.len() - 1]).is_err());
-        let mut trailing = bytes;
-        trailing.push(0);
-        assert!(decode_signed_call(&trailing).is_err());
-
+    fn signed_call_codec_carries_a_key_committed_zktls_discharge() {
         let (_caveat, session) = crate::zktls_oracle::tests::session::discharge(9, 78, 2, 3);
         let mut call = sample_call();
         call.evidence.discharges[0].transcript = Some(Box::new(session.into()));
@@ -2896,6 +2872,9 @@ mod tests {
         }
         assert_eq!(decoded, call);
         assert!(decode_signed_call(&bytes[..bytes.len() - 1]).is_err());
+        let mut trailing = bytes;
+        trailing.push(0);
+        assert!(decode_signed_call(&trailing).is_err());
     }
 
     #[test]

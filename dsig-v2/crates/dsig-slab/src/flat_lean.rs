@@ -55,7 +55,7 @@ use dsig_binfield::{BinExt, BinTranscript, ChallengeField};
 use crate::claim_batch_lean::{Padded, Received};
 use crate::hidden::{Algebra, HiddenShape, Plain, Recorder};
 use crate::intmul::MulField;
-use crate::intmul_lean::{Arena, Labels};
+use crate::intmul_lean::{Arena, Labels, Store};
 use crate::layout::{Layout, SegId};
 use crate::native::wiring::WiringKey;
 use crate::slab::Claim;
@@ -378,7 +378,10 @@ struct Flat<'p, A: Mode<'p, E>, E: MulField> {
     failed: bool,
     /// The last run's index and algebra, for its product check.
     last: Option<(usize, A)>,
-    /// The last run's scratch values and drawn challenges.
+    /// The memory the compiled receivers' arenas use in turn.
+    store: Store<E, A::V>,
+    /// The last run's scratch values, from the first that a claim of its record reads to the end, and
+    /// its drawn challenges.
     out: Vec<A::V>,
     drawn: Vec<E>,
     claims: Vec<(Vec<E>, A::V)>,
@@ -450,6 +453,7 @@ fn verify_with<'p, E: MulField, A: Mode<'p, E>>(
         tx: BinTranscript::from_aligned_state([0; 25]),
         failed: false,
         last: None,
+        store: Store::default(),
         out: Vec::new(),
         drawn: Vec::new(),
         claims: Vec::new(),
@@ -549,7 +553,7 @@ impl<'p, E: MulField, A: Mode<'p, E>> FlatOps for Flat<'p, A, E> {
         if self.failed {
             return;
         }
-        let Flat { receivers, runs, tx, out, drawn, failed, log, last, .. } = self;
+        let Flat { receivers, runs, tx, store, out, drawn, failed, log, last, .. } = self;
         let Some(run) = runs.get(k as usize).filter(|r| r.kind as u64 == kind) else {
             *failed = true;
             return;
@@ -569,7 +573,7 @@ impl<'p, E: MulField, A: Mode<'p, E>> FlatOps for Flat<'p, A, E> {
         let mut arena = if native {
             Arena::new_native(&mut alg, tx, run.labels, &run.sent)
         } else {
-            Arena::new(&mut alg, tx, run.labels, &run.sent, &words)
+            Arena::new_in(std::mem::take(store), &mut alg, tx, run.labels, &run.sent, &words)
         };
         let t = match &run.statement {
             Statement::Rows(rows) if native => crate::native::word_rows::receive(rows.program(), 0, &mut arena),
@@ -590,12 +594,17 @@ impl<'p, E: MulField, A: Mode<'p, E>> FlatOps for Flat<'p, A, E> {
             *failed = true;
             return;
         }
-        let hs = arena.scratch().to_vec();
+        // The claims count their outputs from the list's end, which holds up to a million entries.
+        let read = run.claims.iter().map(|c| c.j as usize + 1).max().unwrap_or(0);
+        let hs = arena.scratch()[arena.scratch().len().saturating_sub(read)..].to_vec();
         *out = hs.into_iter().map(|h| arena.carried(h)).collect();
         *drawn = arena.point().to_vec();
         if arena.failed() {
             *failed = true;
             return;
+        }
+        if !native {
+            *store = arena.into_store();
         }
         if let Some(log) = log {
             let Some(words) = run.statement.words() else {

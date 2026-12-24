@@ -185,8 +185,34 @@ enum Run {
     Other,
 }
 
+/// The memory of an arena's values and scratch list, empty, for the next evaluation to fill: a
+/// verifier runs a receiver after another, and fresh memory for each faults in every page again.
+pub(crate) struct Store<E, V> {
+    pubs: Vec<E>,
+    hids: Vec<V>,
+    scratch: Vec<u64>,
+}
+
+impl<E, V> Default for Store<E, V> {
+    fn default() -> Self {
+        Self { pubs: Vec::new(), hids: Vec::new(), scratch: Vec::new() }
+    }
+}
+
 impl<'a, E: MulField, A: Algebra<E>> Arena<'a, A, E> {
     pub(crate) fn new(alg: &'a mut A, tx: &'a mut BinTranscript, labels: Labels, sent: &'a [E], words: &'a [u64]) -> Self {
+        Self::new_in(Store::default(), alg, tx, labels, sent, words)
+    }
+
+    /// [`Self::new`] in the memory of `store`.
+    pub(crate) fn new_in(
+        store: Store<E, A::V>,
+        alg: &'a mut A,
+        tx: &'a mut BinTranscript,
+        labels: Labels,
+        sent: &'a [E],
+        words: &'a [u64],
+    ) -> Self {
         Self {
             alg,
             tx,
@@ -196,12 +222,13 @@ impl<'a, E: MulField, A: Algebra<E>> Arena<'a, A, E> {
             words,
             native: false,
             pubs: {
-                let mut pubs = Vec::with_capacity(pubs_reserve(words.len()));
+                let mut pubs = store.pubs;
+                pubs.reserve(pubs_reserve(words.len()));
                 pubs.extend([E::ZERO, E::ONE]);
                 pubs
             },
-            hids: Vec::new(),
-            scratch: Vec::new(),
+            hids: store.hids,
+            scratch: store.scratch,
             failed: false,
             eq: HashMap::new(),
             eq_reads: HashMap::new(),
@@ -218,6 +245,15 @@ impl<'a, E: MulField, A: Algebra<E>> Arena<'a, A, E> {
             #[cfg(test)]
             carried_ops: 0,
         }
+    }
+
+    /// The arena's memory, emptied, when its evaluation is over.
+    pub(crate) fn into_store(self) -> Store<E, A::V> {
+        let Self { mut pubs, mut hids, mut scratch, .. } = self;
+        pubs.clear();
+        hids.clear();
+        scratch.clear();
+        Store { pubs, hids, scratch }
     }
 
     /// The arena for a receiver of [`crate::native`], which reads the statement itself.

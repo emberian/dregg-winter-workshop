@@ -245,10 +245,6 @@ fn put_spec(w: &mut WireWriter, spec: &ToolCallSpec) -> Result<(), String> {
                 w.raw(d);
             }
         }
-        ToolCallSpec::NotarizedHttps(https) => {
-            w.u8(2);
-            w.raw(&https.bytes());
-        }
         ToolCallSpec::PqTlsnHttps(https) => {
             if https.json_path.len() > MAX_JSON_SEGMENTS {
                 return Err("JSON path exceeds wire limit".into());
@@ -309,17 +305,6 @@ fn get_spec(r: &mut WireReader<'_>) -> Result<ToolCallSpec, WireError> {
             steps: r.u64()?,
             initial_weights: r.flag()?.then(|| r.arr()).transpose()?,
         },
-        2 => ToolCallSpec::NotarizedHttps(HttpsToolSpec {
-            proxy_key_hash: r.arr()?,
-            sni_hostname: bytes64(r)?,
-            min_timestamp: r.u64()?,
-            max_timestamp: r.u64()?,
-            request_commitment: r.arr()?,
-            record_seq: r.flag()?.then(|| r.u64()).transpose()?,
-            response_slice_offset: r.u64()?,
-            max_result_len: r.u32()?,
-            profile: get_profile(r)?,
-        }),
         kind @ (3 | 5) => {
             let n = usize::from(r.u8()?);
             if n == 0 || n > MAX_SEATS {

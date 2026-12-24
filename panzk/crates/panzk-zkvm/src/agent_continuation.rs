@@ -40,7 +40,7 @@
 //! * a compiled Catena / open-hypergraph kernel proved with `Optic + Shout`
 //!   ([`ToolCallSpec::Kernel`]), or a chain of SGD steps on committed weights
 //!   ([`ToolCallSpec::ChainedLearning`]), both from `dsig_hypergraph::kernel_receipt`;
-//! * a notarized HTTPS exchange ([`ToolCallSpec::NotarizedHttps`], `panzk-zktls`);
+//! * a pqtlsn-notarized HTTPS JSON call ([`ToolCallSpec::PqTlsnHttps`], `panzk-zktls`);
 //! * a signed DSIG call tree with a redacted JSON proof and public policy, bound to the full form;
 //! * a worker's post-quantum stream receipt for a model call ([`ToolCallSpec::ModelReceipt`]).
 //!
@@ -83,7 +83,7 @@ use crate::prefix_umem::{
     BitPrefix, CertRegime, PrefixRadixUmem, PrefixUmemError, SealCarrier, SealFunctor, UmemRegionSlot,
 };
 use crate::zktls_oracle::{
-    CaveatJsonSegment, PqTlsnOracleCaveat, PqTlsnOracleTranscript, ZkTlsOracleCaveat, ZkTlsTranscript,
+    CaveatJsonSegment, PqTlsnOracleCaveat, PqTlsnOracleTranscript,
 };
 
 /// Why a form, a fill or a tree was refused. Nothing changed.
@@ -403,71 +403,14 @@ fn frame_to(tree: &PrefixRadixUmem, open: &[BitPrefix], here: &mut Vec<bool>) ->
 // Tool-call specs and evidence
 // ---------------------------------------------------------------------------------------------
 
-/// The terms of a notarized HTTPS call: who notarizes, which server, when, which request, and
-/// where in the response body the result is read.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct HttpsToolSpec {
-    pub proxy_key_hash: Digest50,
-    pub sni_hostname: Vec<u8>,
-    pub min_timestamp: u64,
-    pub max_timestamp: u64,
-    /// The commitment of the request the agent sent. The result answers this request only.
-    pub request_commitment: [u8; 32],
-    pub record_seq: Option<u64>,
-    /// Offset in the response body of the attested slice (the tool's result).
-    pub response_slice_offset: u64,
-    /// The longest result the agent takes.
-    pub max_result_len: u32,
-    pub profile: BinZkProfile,
-}
-
-impl HttpsToolSpec {
-    /// The oracle caveat these terms and a claimed result make.
-    fn caveat(&self, attested_slice: &[u8]) -> ZkTlsOracleCaveat {
-        ZkTlsOracleCaveat {
-            notary: 0,
-            caveat_id: 0,
-            proxy_key_hash: self.proxy_key_hash,
-            sni_hostname: self.sni_hostname.clone(),
-            min_timestamp: self.min_timestamp,
-            max_timestamp: self.max_timestamp,
-            expected_request_commitment: Some(self.request_commitment),
-            expected_record_seq: self.record_seq,
-            request_slice_offset: None,
-            request_attested_slice: None,
-            slice_offset: self.response_slice_offset,
-            attested_slice: attested_slice.to_vec(),
-            profile: self.profile,
-        }
-    }
-
-    fn bytes(&self) -> Vec<u8> {
-        let seq = self
-            .record_seq
-            .map_or(vec![0u8], |s| [&[1u8][..], &s.to_le_bytes()].concat());
-        [
-            &self.proxy_key_hash[..],
-            &(self.sni_hostname.len() as u64).to_le_bytes(),
-            &self.sni_hostname,
-            &words_bytes(&[self.min_timestamp, self.max_timestamp]),
-            &self.request_commitment,
-            &seq,
-            &self.response_slice_offset.to_le_bytes(),
-            &self.max_result_len.to_le_bytes(),
-            &[self.profile.id()],
-        ]
-        .concat()
-    }
-}
-
 /// The terms of a pqtlsn-notarized HTTPS JSON call: the seats (their ML-DSA-87 key digests in seat
 /// order), the key-exchange groups admitted, the server name and the roots its chain must reach, the
 /// freshness window, the request's method and target and its whole JSON body when given (without
 /// one the request has no body), the JSON path the result is read at, and the longest result
 /// taken. The evidence is the receipt itself ([`PqTlsnOracleTranscript`]), of a session whose
 /// statement's `context` is [`pqtlsn_tool_context`] of the form's digest: the session was made
-/// for this form, and fills no other. The result is read from the response the receipt
-/// discloses, a disclosure the witnessed-call proof replaces.
+/// for this form, and fills no other. The result is read from the response, which the receipt
+/// discloses whole to whoever checks it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PqTlsnHttpsToolSpec {
     pub seat_pins: Vec<[u8; 32]>,
@@ -580,8 +523,6 @@ pub enum ToolCallSpec {
         steps: u64,
         initial_weights: Option<[u8; 32]>,
     },
-    /// A slice of the response to one notarized HTTPS request.
-    NotarizedHttps(HttpsToolSpec),
     /// The JSON value at a path in the response to one pqtlsn-notarized HTTPS call.
     PqTlsnHttps(PqTlsnHttpsToolSpec),
     /// The stream receipt numbered `seq` on `channel` for model `model_id` and the query with
@@ -615,9 +556,6 @@ impl ToolCallSpec {
                     &[kernel, examples, &steps.to_le_bytes(), &init],
                 )
             }
-            Self::NotarizedHttps(spec) => {
-                digest50(b"bushel.agent.tool.spec.https.v1", &[&spec.bytes()])
-            }
             Self::PqTlsnHttps(spec) => {
                 digest50(b"bushel.agent.tool.spec.pqtlsn_https.v3", &[&spec.bytes()])
             }
@@ -647,10 +585,6 @@ pub enum ToolEvidence {
     CallTree(Vec<u8>),
     Kernel(Box<HypergraphComputeReceipt>),
     ChainedLearning(Box<ChainedLearningReceipt>),
-    NotarizedHttps {
-        transcript: Box<ZkTlsTranscript>,
-        attested_slice: Vec<u8>,
-    },
     PqTlsnHttps {
         transcript: Box<PqTlsnOracleTranscript>,
         json_value: Vec<u8>,
@@ -697,9 +631,6 @@ impl ToolEvidence {
                     b"bushel.agent.tool.out.chain.v1",
                     &[&r.kernel, &after, &losses],
                 )
-            }
-            Self::NotarizedHttps { attested_slice, .. } => {
-                digest50(b"bushel.agent.tool.out.https.v1", &[attested_slice])
             }
             Self::PqTlsnHttps { json_value, .. } => {
                 digest50(b"bushel.agent.tool.out.pqtlsn_https.v1", &[json_value])
@@ -806,21 +737,6 @@ pub fn verify_tool_evidence(
             }
             verify_chained_learning(k, receipt, context)
                 .map_err(|e| ContinuationError::ToolProof(e.to_string()))?;
-        }
-        (
-            ToolCallSpec::NotarizedHttps(https),
-            ToolEvidence::NotarizedHttps {
-                transcript,
-                attested_slice,
-            },
-        ) => {
-            if attested_slice.is_empty() || attested_slice.len() > https.max_result_len as usize {
-                return Err(ContinuationError::SpecMismatch("result length"));
-            }
-            https
-                .caveat(attested_slice)
-                .verify_transcript(transcript)
-                .map_err(|e| ContinuationError::ToolProof(format!("{e:?}")))?;
         }
         (
             ToolCallSpec::PqTlsnHttps(https),
@@ -2307,102 +2223,6 @@ mod tests {
         assert_eq!(
             check(claims_other, by_other(&claims_other)),
             Err(ContinuationError::SpecMismatch("worker key"))
-        );
-    }
-
-    #[test]
-    fn a_notarized_https_response_fills_a_call_only_with_the_bytes_the_server_sent() {
-        use crate::zktls_oracle::tests::{ATTESTED, FABRICATED, Proxy, oracle_record, transcript};
-        let proxy = Proxy::new(0x11);
-        let (pt, at) = oracle_record("187.42", "", None, 0x17);
-        let terms = proxy.caveat(0, 0, at, ATTESTED);
-        let https = HttpsToolSpec {
-            proxy_key_hash: terms.proxy_key_hash,
-            sni_hostname: terms.sni_hostname.clone(),
-            min_timestamp: terms.min_timestamp,
-            max_timestamp: terms.max_timestamp,
-            request_commitment: terms.expected_request_commitment.unwrap(),
-            record_seq: terms.expected_record_seq,
-            response_slice_offset: terms.slice_offset,
-            max_result_len: 64,
-            profile: terms.profile,
-        };
-        let genesis = UmemBoundary::genesis(membrane(1000).c_membrane);
-        let f = form(
-            genesis.clone(),
-            ToolCallSpec::NotarizedHttps(https.clone()),
-            b"toolu_price",
-            None,
-        );
-        let (ks, table) = (ToolKernels::new(), caps());
-        let t = Box::new(transcript(&proxy, [0x44; 32], &pt, at));
-        let check = |f: &AgentPendingForm, slice: &[u8]| {
-            let evidence = ToolEvidence::NotarizedHttps {
-                transcript: t.clone(),
-                attested_slice: slice.to_vec(),
-            };
-            verify_resume(f, &untagged(evidence, None), &ks, &table, 1)
-        };
-        let out = check(&f, ATTESTED).unwrap();
-        assert_eq!(
-            out.output,
-            digest50(b"bushel.agent.tool.out.https.v1", &[ATTESTED])
-        );
-
-        // Bytes the server did not send at that offset.
-        assert!(matches!(
-            check(&f, FABRICATED),
-            Err(ContinuationError::ToolProof(_))
-        ));
-        // The same exchange offered for a call that pinned another request or another notary.
-        let other_request = HttpsToolSpec {
-            request_commitment: [7; 32],
-            ..https.clone()
-        };
-        assert!(matches!(
-            check(
-                &form(
-                    genesis.clone(),
-                    ToolCallSpec::NotarizedHttps(other_request),
-                    b"toolu_price",
-                    None
-                ),
-                ATTESTED
-            ),
-            Err(ContinuationError::ToolProof(_))
-        ));
-        let other_notary = HttpsToolSpec {
-            proxy_key_hash: [7; 50],
-            ..https.clone()
-        };
-        assert!(matches!(
-            check(
-                &form(
-                    genesis.clone(),
-                    ToolCallSpec::NotarizedHttps(other_notary),
-                    b"toolu_price",
-                    None
-                ),
-                ATTESTED
-            ),
-            Err(ContinuationError::ToolProof(_))
-        ));
-        // A result longer than the agent takes.
-        let short = HttpsToolSpec {
-            max_result_len: 4,
-            ..https
-        };
-        assert_eq!(
-            check(
-                &form(
-                    genesis.clone(),
-                    ToolCallSpec::NotarizedHttps(short),
-                    b"toolu_price",
-                    None
-                ),
-                ATTESTED
-            ),
-            Err(ContinuationError::SpecMismatch("result length"))
         );
     }
 
