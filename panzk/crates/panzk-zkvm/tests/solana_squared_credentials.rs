@@ -52,8 +52,8 @@ fn a_credential_acts_once_in_a_scope_from_any_address_and_says_nothing_else() {
     let alice = enrolled(&mut issuer, ADULT_HERE, 0xA11CE);
     let child = enrolled(&mut issuer, [17, 756, 1, 0, 0, 0], 0xC41D);
     let abroad = enrolled(&mut issuer, [40, 840, 1, 0, 0, 0], 0xAB0AD);
-    // Alice's credential is of the tree as it was before the others came: the issuer's last word is of a later tree.
-    let alice = issuer.credential(alice.slot).unwrap().unwrap();
+    // Each credential is of the tree as it was when its holder came, and the issuer's last word is of the tree with all three.
+    let [alice, child, abroad] = [alice, child, abroad].map(|c| issuer.credential(c.slot).unwrap().unwrap());
     let heartbeats = [issuer.word().unwrap().1];
     let s = standing(&heartbeats, &issuer, None);
     let mut book = ScopedActionBook::default();
