@@ -116,16 +116,48 @@ fn settle(h: &Header, cert: Certificate) -> L1Action {
     L1Action::SettleBatch { header: *h, cert: cert.into() }
 }
 
-/// `why` is a check of this client's, or the program's error. The errors of Lean's program are the numbers of its checks, and one.
-fn says(e: &str, why: &str) -> bool {
-    let of_program = [DENIED, STATE, "InvalidInstructionData"].contains(&why) || why.starts_with("Custom(");
-    e.contains(why) || of_program && e.contains("Custom(") && program() == crate::vault_program::LEAN
+/// Why something is refused: by a check of this client's, or by the program's, whose error it is.
+#[derive(Clone, Copy)]
+struct Why<'a> {
+    says: &'a str,
+    /// The number of the check in Lean's program (`SolanaLift.Vault`), which says more than the error that the Rust program has for many. The program's error is one more (`refusal`).
+    lean: Option<u32>,
+}
+
+impl<'a> From<&'a str> for Why<'a> {
+    fn from(says: &'a str) -> Self {
+        Why { says, lean: None }
+    }
+}
+
+impl<'a> From<&'a String> for Why<'a> {
+    fn from(says: &'a String) -> Self {
+        says.as_str().into()
+    }
+}
+
+/// The error `says` of the Rust program, where Lean's fails at its check `n`.
+fn at(says: &str, n: u32) -> Why<'_> {
+    Why { says, lean: Some(n) }
+}
+
+impl Why<'_> {
+    /// Whether `e` is this refusal. On Lean's program a test names the check that it means: any number would do for a transaction that is refused for something else.
+    fn is(&self, e: &str) -> bool {
+        let of_program = [DENIED, STATE, "InvalidInstructionData"].contains(&self.says) || self.says.starts_with("Custom(");
+        if program() != crate::vault_program::LEAN || !of_program {
+            return e.contains(self.says);
+        }
+        let n = self.lean.unwrap_or_else(|| panic!("name the check of Lean's program that this is: {e}"));
+        e.contains(&format!("Custom({})", n + 1))
+    }
 }
 
 #[track_caller]
-fn refused(r: Result<u64, String>, why: &str) {
-    let e = r.expect_err(why);
-    assert!(says(&e, why), "{e}, and not {why}");
+fn refused<'a>(r: Result<u64, String>, why: impl Into<Why<'a>>) {
+    let why = why.into();
+    let e = r.expect_err(why.says);
+    assert!(why.is(&e), "{e}, and not {} (Lean's check {:?})", why.says, why.lean);
 }
 
 /// The committee's vault over HTTP, by the calls a real cluster has: opened and bonded, two deposits, a batch, its exits claimed, an
@@ -184,7 +216,7 @@ fn a_committee_vault_over_http() {
     let least = l.rpc.rent_exempt_minimum(0).unwrap();
     local.airdrop(&exits[0].recipient, least).unwrap();
     l.execute_action(&claim(0)).unwrap();
-    refused(l.execute_action(&claim(0)), STATE);
+    refused(l.execute_action(&claim(0)), at(STATE, 275));
     l.execute_action(&claim(1)).unwrap();
     assert_eq!(l.balance(&exits[0].recipient).unwrap(), least + 100);
     assert_eq!(l.balance(&exits[1].recipient).unwrap(), 2_000_000);
@@ -199,7 +231,7 @@ fn a_committee_vault_over_http() {
 
     // A batch that is late ends no vault.
     l.warp_slots_rpc(n.manifest.lease_slots + 1).unwrap();
-    refused(l.execute_action(&L1Action::WindOut), STATE);
+    refused(l.execute_action(&L1Action::WindOut), at(STATE, 583));
 
     let heir = Handoff { epoch: 1, prev_entry: n.manifest.handoff().unwrap().digest(&HostKeccak256), prev_closing_batch: s.trail, ..n.manifest.handoff().unwrap() };
     refused(l.execute_action(&L1Action::HandoffCommittee { next: heir, cert: n.sign(&heir.to_bytes(), &[0]) }), "a quorum of 3");
@@ -210,12 +242,12 @@ fn a_committee_vault_over_http() {
     let key = load_ed25519_signing_key(n.keys.join("operator.key")).unwrap();
     let staker = n.manifest.operator_pubkey().unwrap();
     let slash = |evidence| L1Action::Slash { staker, evidence };
-    for (seq, digest) in [(0, h.digest(&HostKeccak256)), (1, [1; 32])] {
+    for (seq, digest, lean) in [(0, h.digest(&HostKeccak256), 823), (1, [1; 32], 821)] {
         let p = Preconf { instance: vault, slot: seq + 1, seq, digest };
-        refused(l.execute_action(&slash(Evidence::Broken((p, key.sign(&p.to_bytes()).to_bytes())))), STATE);
+        refused(l.execute_action(&slash(Evidence::Broken((p, key.sign(&p.to_bytes()).to_bytes())))), at(STATE, lean));
     }
     // The same promise twice is no fault; two are, once.
-    refused(l.execute_action(&slash(Evidence::Equivocation([n.promise(1), n.promise(1)]))), STATE);
+    refused(l.execute_action(&slash(Evidence::Equivocation([n.promise(1), n.promise(1)]))), at(STATE, 813));
     let slash = slash(Evidence::Equivocation([n.promise(1), n.promise(2)]));
     l.execute_action(&slash).unwrap();
     let s = l.observe_vault().unwrap();
@@ -315,7 +347,7 @@ fn an_operator_that_is_away_keeps_its_stake() {
     l.unstake(2 * bond).unwrap();
     let s = l.observe_vault().unwrap();
     assert_eq!((s.bonded, s.unbonding, s.staked), (0, 2 * bond, 0));
-    refused(other.release_stake(&me), STATE);
+    refused(other.release_stake(&me), at(STATE, 758));
     l.warp_slots(s.release_slot + 1 - s.slot).unwrap();
     other.release_stake(&me).unwrap();
     assert!(l.staker(&me).unwrap().is_none());
@@ -1004,7 +1036,8 @@ fn accounts_and_private_notes_settle_by_proofs() {
             deposits: a.tape.deposits.clone(), exits: a.tape.exits.clone(), shown, keep: true,
         };
         if claims > 0 {
-            refused(l.execute_action(&action(None)), &format!("Custom({})", dsig_solana_wire::semvm::machine::Refused::Claims as u32));
+            // Lean's program wants the account that has them shown.
+            refused(l.execute_action(&action(None)), at(&format!("Custom({})", dsig_solana_wire::semvm::machine::Refused::Claims as u32), 445));
             assert_eq!(l.observe_vault().unwrap().seq, s.seq);
         }
         let t = std::time::Instant::now();
@@ -1898,7 +1931,7 @@ fn a_vault_ends_only_at_a_time_it_named() {
     ] {
         match open(&of(execution.clone(), wind)) {
             Ok(_) => assert!(ok, "opened: {execution:?}, {wind}"),
-            Err(e) => assert!(!ok && says(&e, "InvalidInstructionData"), "{execution:?}, {wind}: {e}"),
+            Err(e) => assert!(!ok && Why::from("InvalidInstructionData").is(&e), "{execution:?}, {wind}: {e}"),
         }
     }
 }
