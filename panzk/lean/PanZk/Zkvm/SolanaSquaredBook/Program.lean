@@ -200,6 +200,11 @@ def FlowAdd (fa fv a v fa' fv' : Word) : Prop :=
 
 /-! ## The run -/
 
+/-- **An update of an account at the nonce `b` may be for `n`**: that one, or a later one that the account's key has (`inKey`). -/
+structure MayBe (b n : Word) : Prop where
+  later : b.toNat ≤ n.toNat
+  own : n.toNat / generation = b.toNat / generation
+
 /-- What passes from item to item. Between actions `op` is `0`; in an execution `1`, and `2` once it has a leg. -/
 structure Cx where
   acc : Dg
@@ -282,9 +287,10 @@ inductive Step : Nat → Cx → Left → Cx → Prop where
         { c with acc := acc', nm := H c.nm k, fn := fn', fa := fa', fv := fv', wr := 1#64
                  ev := chainFrom H c.ev [⟨6#64, 0#64, 0#64, 0#64⟩,
                   chain H [if there then chain H (solRec k x m) else Dg.zero, chain H (solRec k x' m')]] }
-  /-- An update of a key's account, for its nonce `n`: the one it has come to, or a later one. The account goes on from `n`, so nothing that was signed for a nonce before it is ever taken. -/
+  /-- An update of a key's account, for its nonce `n`: the one it has come to, or a later one of the same generation. The account goes on from `n`, so nothing that was signed for a nonce before it
+  is ever taken. -/
   | leg (c : Cx) (k vk m fl cm pt cm' pt' acc' : Dg) (d0 a d1 fn' fa' fv' : Word) (signed : Bool) (opened : c.op ≠ 0#64)
-      (n : Word) (later : m.b.toNat ≤ n.toNat) (tag : m.a = tagPlain ∨ m.a = tagFloor) (room : n + 1#64 ≠ 0#64) (moved : PortAdd pt d0 a d1 pt')
+      (n : Word) (turn : MayBe m.b n) (tag : m.a = tagPlain ∨ m.a = tagFloor) (room : n + 1#64 ≠ 0#64) (moved : PortAdd pt d0 a d1 pt')
       (lamports : fn' = c.fn + d0 ∧ Small fn') (flow : FlowAdd c.fa c.fv a d1 fa' fv')
       (old : ChainIn H Q Dg.zero [k, vk, m, fl, cm, pt])
       (new : ChainIn H Q Dg.zero [k, vk, ⟨m.a, n + 1#64, m.c, m.d⟩, fl, cm', pt'])
@@ -313,7 +319,7 @@ inductive Step : Nat → Cx → Left → Cx → Prop where
         { c with done := done', fees := c.fees + fee, op := 0#64 }
   /-- A change of key, for the nonce `n` as a leg is, on to the next generation of one-time keys. The present key signs it, or that it agrees is a claim. -/
   | upgrade (c : Cx) (k vk m fl cm pt vk' acc' done' r : Dg) (signed : Bool) (idle : c.op = 0#64)
-      (n : Word) (later : m.b.toNat ≤ n.toNat) (tag : m.a = tagPlain ∨ m.a = tagFloor) (room : nextFirst n ≠ 0#64) (some_ : vk' ≠ Dg.zero)
+      (n : Word) (turn : MayBe m.b n) (tag : m.a = tagPlain ∨ m.a = tagFloor) (room : nextFirst n ≠ 0#64) (some_ : vk' ≠ Dg.zero)
       (known : Put H Q (slotOf vk') vk' vk' c.reg r)
       (old : ChainIn H Q Dg.zero [k, vk, m, fl, cm, pt])
       (new : ChainIn H Q Dg.zero [k, vk', ⟨m.a, nextFirst n, m.c, m.d⟩, fl, cm, pt])
@@ -939,6 +945,12 @@ def sealM (z y inst : DW) (zero : W .u64) : SemM DW := do
   let c ← constW 12#64
   chainM z [y, inst, ⟨c, zero, zero, zero⟩]
 
+/-- The nonces `b` and `n` are of one generation. -/
+def ownM (b n : W .u64) : SemM Unit := do
+  let x ← shrW n 10
+  let y ← shrW b 10
+  requireEqW x y
+
 /-- `8`: the record; the commitment after; `(lamports, asset)`, `(amount, how)`, `(siblings, signature)`, `(siblings of the
 one-time key, the signature's salt)`. The lowest bit of `how` says whether it is signed, and the others how many of the account's nonces it leaves out. -/
 def legProg : SemM (W .u64) := do
@@ -966,6 +978,7 @@ def legProg : SemM (W .u64) := do
   let n ← m.b +w left
   let nonce ← n +w one
   requireLtW m.b nonce
+  ownM m.b n
   let pt' ← portM pt d0 a d1 zero
   let fn ← c.fn +w d0
   smallM fn
@@ -1061,12 +1074,13 @@ def finishProg : SemM (W .u64) := do
   let q ← addKW p 2#64
   jumpM q { c with done, fees, claims, acts, op := zero }
 
-/-- The nonce that an update is for, of an account at the nonce `b`: as many after it as `how` says above its lowest bit. There is a nonce after it. -/
+/-- The nonce that an update is for, of an account at the nonce `b`: as many after it as `how` says above its lowest bit, in the same generation. There is a nonce after it. -/
 def laterM (b how one : W .u64) : SemM (W .u64) := do
   let left ← shrW how 1
   let n ← b +w left
   let after ← n +w one
   requireLtW b after
+  ownM b n
   pure n
 
 /-- The first nonce of the next generation (`nextFirst`), where there is one. -/

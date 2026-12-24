@@ -25,7 +25,8 @@ program:
 What these do not say. The balances a program commits to are the program's own count: lamports that an entry of the queue credits to the account come without a
 leg, and no leg of the wallet's programs pays them out. A one-time key's number is a word of the message, so that each signature has a number of its own rests
 with the holder of the guard key. And a leg in which nothing leaves needs no signature, so anybody who knows the state can make one, which uses one of the
-account's counts: a signature made for the count before it is then of no leg.
+account's counts, or some, and none past the generation the account is in (`inKey`): a signature made for a count before it is then of no leg, and the holder
+signs again (`Rotation.always_a_next`).
 -/
 
 namespace PanZk.Zkvm.SolanaSquared.Book

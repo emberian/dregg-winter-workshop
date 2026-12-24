@@ -480,7 +480,7 @@ theorem create_refines [Nonempty P] (nb : ¬ Broken H Q) (bc : BookCfg H Q cfg) 
       h.slot, h.bond⟩
 
 theorem upgrade_refines (nb : ¬ Broken H Q) (bc : BookCfg H Q cfg) {c : Cx} {s : L2State} (h : Rel H Q c s) (sigs : TakesSigs H Q be c.inst)
-    {k vk m fl cm pt vk' acc' done' r : Dg} {signed : Bool} {n : Word} (later : m.b.toNat ≤ n.toNat) (tag : m.a = tagPlain ∨ m.a = tagFloor) (room : nextFirst n ≠ 0#64) (some_ : vk' ≠ Dg.zero)
+    {k vk m fl cm pt vk' acc' done' r : Dg} {signed : Bool} {n : Word} (turn : MayBe m.b n) (tag : m.a = tagPlain ∨ m.a = tagFloor) (room : nextFirst n ≠ 0#64) (some_ : vk' ≠ Dg.zero)
     (known : Put H Q (slotOf vk') vk' vk' c.reg r)
     (old : ChainIn H Q Dg.zero [k, vk, m, fl, cm, pt])
     (new : ChainIn H Q Dg.zero [k, vk', ⟨m.a, nextFirst n, m.c, m.d⟩, fl, cm, pt])
@@ -520,7 +520,7 @@ theorem upgrade_refines (nb : ¬ Broken H Q) (bc : BookCfg H Q cfg) {c : Cx} {s 
     · exact ⟨auth, by rw [b.plain t]; rfl⟩
   obtain ⟨q, hq⟩ := adm
   have hand : cfg.handoverTx (wide k) n.toNat (wide vk') = wide (chain H (handoverOf k vk' n)) := bc.handover k vk' n
-  have count : v.nonce + (n.toNat - m.b.toNat) = n.toNat := by rw [b.nonce]; exact Nat.add_sub_of_le later
+  have count : v.nonce + (n.toNat - m.b.toNat) = n.toNat := by rw [b.nonce]; exact Nat.add_sub_of_le turn.later
   have same : ({ v with vk := wide vk', commitment := wide cm, port := v.port, nonce := firstOfNext n.toNat } : VkAccount) =
       { v with vk := wide vk', nonce := firstOfNext n.toNat } := by rw [← b.commitment]
   rw [same] at gl li ha
@@ -530,8 +530,8 @@ theorem upgrade_refines (nb : ¬ Broken H Q) (bc : BookCfg H Q cfg) {c : Cx} {s 
   · simp only [apply, ga, count, hand, rekey]
     rw [← b.vk] at hauth
     rw [ite_eq_left]
-    simp only [Bool.and_eq_true, Bool.not_eq_true']
-    exact ⟨⟨⟨by simpa using fresh.1, List.contains_iff_mem.2 mem⟩, hauth⟩, hq⟩
+    simp only [Bool.and_eq_true, Bool.not_eq_true', beq_iff_eq]
+    exact ⟨⟨⟨⟨by simpa using fresh.1, List.contains_iff_mem.2 mem⟩, hauth⟩, hq⟩, by rw [b.nonce]; exact turn.own⟩
   · exact ⟨⟨gl, fresh.2.1, h.good.registry, h.good.vault, h.good.fees, h.good.inbox, h.good.slot, h.good.bond⟩,
       ⟨li, fresh.2.2.1, h.within.registry, h.within.mints.put fun _ _ _ _ e => by cases e⟩, ha, fresh.2.2.2, h.reg, h.vault, h.fees, h.inbox, h.slot, h.bond⟩
 

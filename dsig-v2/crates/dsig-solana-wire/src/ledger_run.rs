@@ -162,6 +162,12 @@ pub fn place_of(nonce: u64) -> u64 {
     nonce % GENERATION
 }
 
+/// The nonce that an update of an account at the nonce `now` is for, which leaves out `skip` of them (Lean `inKey`, `MayBe`): of the generation that the account is in, and never the last there is. Whoever makes a
+/// batch names it where a proof shows the leg and nobody signed for a nonce, so without this two updates could take an account to its end. Whoever signs has a key of this generation alone.
+pub fn update_of(now: u64, skip: u64) -> Option<u64> {
+    now.checked_add(skip).filter(|n| n >> KEY_DEPTH == now >> KEY_DEPTH && *n < u64::MAX)
+}
+
 /// The first nonce of the generation after that of `nonce`, which an account has after a change of key (Lean `nextFirst`).
 pub fn next_first(nonce: u64) -> Option<u64> {
     ((nonce >> KEY_DEPTH) + 1).checked_mul(GENERATION)
@@ -656,7 +662,7 @@ impl Run {
         if m[0] != TAG_PLAIN || next[0] == 0 {
             return Err(Refused::Kind);
         }
-        let n = m[1].checked_add(b.word()?).ok_or(Refused::Amount)?;
+        let n = update_of(m[1], b.word()?).ok_or(Refused::Amount)?;
         if place_of(n) >= CHANGE_KEYS {
             return Err(Refused::Signature);
         }
@@ -692,11 +698,11 @@ impl Run {
         let com = b.dg()?;
         let (d0, a, d1) = (b.word()?, b.word()?, b.word()?);
         // The nonce it is for, and the one after.
-        let n = m[1].checked_add(b.word()?).ok_or(Refused::Amount)?;
+        let n = update_of(m[1], b.word()?).ok_or(Refused::Amount)?;
         if place_of(n) >= LEG_KEYS {
             return Err(Refused::Signature);
         }
-        let nonce = n.checked_add(1).ok_or(Refused::Amount)?;
+        let nonce = n + 1;
         let new = port_add(&pt, d0, a, d1)?;
         self.flow(d0, a, d1)?;
         let head = chain_from(ZERO, &[k, vk]);

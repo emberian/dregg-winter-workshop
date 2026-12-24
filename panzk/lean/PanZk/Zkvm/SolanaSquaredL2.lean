@@ -159,6 +159,15 @@ def firstOfNext (n : Nat) : Nat := (n / generation + 1) * generation
 theorem lt_firstOfNext (n : Nat) : n < firstOfNext n := by
   unfold firstOfNext generation; omega
 
+/-- **An update is for a count of the generation that the account is in**: `skip` counts are left out, and the one after them has the account's key still. A key signs for its own generation
+alone, so nobody who signs again has to leave out more. And whoever makes a batch names the count where nobody signed it, for a key that is a program: without this rule two updates would
+take an account to its last count, and nothing could be done with it after (`SolanaSquaredBook/Rotation.always_a_next`). -/
+def inKey (nonce skip : Nat) : Bool := (nonce + skip) / generation == nonce / generation
+
+@[simp] theorem inKey_zero (n : Nat) : inKey n 0 = true := by simp [inKey]
+
+theorem inKey_iff {n skip : Nat} : inKey n skip = true ↔ (n + skip) / generation = n / generation := beq_iff_eq
+
 theorem firstOfNext_mod (n : Nat) : firstOfNext n % generation = 0 := Nat.mul_mod_left _ _
 
 inductive Account where
@@ -280,7 +289,7 @@ structure Leg (P : Type) where
   deltas : DeltaVec
   proof : P
   /-- How many of the account's nonces it leaves out. What its holder signed for those, and nobody took, is of no use to anybody after it: so whoever signs again signs for a nonce
-  that nothing was signed for. -/
+  that nothing was signed for. None past the generation of the account's key (`inKey`). -/
   skip : Nat
 
 /-- What a leg's proof states: the public words of a proof under the account's key. -/
@@ -390,11 +399,11 @@ def VkAccount.after (v : VkAccount) (g : Leg P) : VkAccount :=
 def VkAccount.states (v : VkAccount) (tx : Digest) (slot : Nat) (g : Leg P) : LegStatement :=
   ⟨tx, g.key, v.nonce + g.skip, slot, v.commitment, g.commitment, g.deltas⟩
 
-/-- One leg: a proof under the account's own key, and balances that stay nonnegative. -/
+/-- One leg: a proof under the account's own key, balances that stay nonnegative, and a count of the key's generation. -/
 def leg (be : Backend P) (tx : Digest) (slot : Nat) (l : Ledger) (g : Leg P) : Option Ledger :=
   match get g.key l with
   | some (.vk v) =>
-    if be.leg v.vk (v.states tx slot g) g.proof && solvent (v.after g).port then some (put g.key (.vk (v.after g)) l)
+    if be.leg v.vk (v.states tx slot g) g.proof && solvent (v.after g).port && inKey v.nonce g.skip then some (put g.key (.vk (v.after g)) l)
     else none
   | _ => none
 
@@ -496,7 +505,7 @@ def admits (be : Backend P) (floor : Option Digest) (vk : Digest) (p : P) : Bool
 
 /-- A new key for the account at `k`, done under `tx`, for its nonce `n`. The key has the counts of the next generation. -/
 def rekey (be : Backend P) (s : L2State) (tx : Digest) (k : Key) (v : VkAccount) (n : Nat) (vk : Digest) (auth p : P) : Option L2State :=
-  if !s.done.contains tx && s.registry.contains vk && be.handover v.vk tx k n vk auth && admits be v.floor vk p then
+  if !s.done.contains tx && s.registry.contains vk && be.handover v.vk tx k n vk auth && admits be v.floor vk p && n / generation == v.nonce / generation then
     some { s with accounts := put k (.vk { v with vk, nonce := firstOfNext n }) s.accounts, done := tx :: s.done }
   else none
 
@@ -579,8 +588,19 @@ theorem leg_some {be : Backend P} {tx : Digest} {slot : Nat} {l l' : Ledger} {g 
     split at h
     · rename_i c
       simp only [Bool.and_eq_true] at c
-      exact ⟨v, e, c.1, c.2, (Option.some.inj h).symm⟩
+      exact ⟨v, e, c.1.1, c.1.2, (Option.some.inj h).symm⟩
     · cases h
+  · cases h
+
+/-- And it is for a count of the generation its account is in. -/
+theorem leg_inKey {be : Backend P} {tx : Digest} {slot : Nat} {l l' : Ledger} {g : Leg P} (h : leg be tx slot l g = some l') {v : VkAccount}
+    (at_ : get g.key l = some (.vk v)) : inKey v.nonce g.skip = true := by
+  unfold leg at h
+  simp only [at_] at h
+  split at h
+  · rename_i c
+    simp only [Bool.and_eq_true] at c
+    exact c.2
   · cases h
 
 theorem leg_held {be : Backend P} {tx : Digest} {slot : Nat} {l l' : Ledger} {g : Leg P}
@@ -666,7 +686,17 @@ theorem rekey_some {be : Backend P} {s s' : L2State} {tx : Digest} {k : Key} {v 
   split at h
   · rename_i c
     simp only [Bool.and_eq_true, Bool.not_eq_true'] at c
-    exact ⟨c.1.1.1, List.contains_iff_mem.1 c.1.1.2, c.1.2, c.2, (Option.some.inj h).symm⟩
+    exact ⟨c.1.1.1.1, List.contains_iff_mem.1 c.1.1.1.2, c.1.1.2, c.1.2, (Option.some.inj h).symm⟩
+  · cases h
+
+/-- And it is for a count of the generation its account is in. -/
+theorem rekey_inKey {be : Backend P} {s s' : L2State} {tx : Digest} {k : Key} {v : VkAccount} {n : Nat} {vk : Digest} {auth p : P}
+    (h : rekey be s tx k v n vk auth p = some s') : n / generation = v.nonce / generation := by
+  unfold rekey at h
+  split at h
+  · rename_i c
+    simp only [Bool.and_eq_true, beq_iff_eq] at c
+    exact c.2
   · cases h
 
 /-- What a new account has was there. -/
@@ -2050,6 +2080,15 @@ theorem write_refused :
       apply { cfg with assetOf := fun _ => usd } be start (.exec ⟨6#400, [(9#400, .mint 0 usd 100 0#400),
         (wallet, .svm 50 (some (usd, 100)) 0#400)], .bytecode (), [], [], 0⟩) = none := by kernel_decide
 
+/-- **Nobody uses up the counts of an account.** The pool's key takes every proof, whatever count it is for, so whoever makes a batch names the count: a leg, or a change of key, that leaves out all
+counts to the end is refused, and so is one for the first count of the next generation. One that leaves out what its generation has is taken. -/
+#tooth tooth_the_last_count_is_not_named :
+    let leg := fun skip => apply cfg be start (.exec ⟨5#400, [], .builtin (), [⟨pool, 2#400, [], (), skip⟩], [], 0⟩)
+    let change := fun skip => apply cfg be start (.upgrade pool keyFolded skip () ())
+    leg (2 ^ 64 - 2) = none ∧ leg 1024 = none ∧ ((leg 1023).map fun s => get pool s.accounts) = some (some (.vk ⟨keyAny, none, 2#400, [(native, 300)], 1024⟩)) ∧
+      change (2 ^ 64 - 2) = none ∧ change 1024 = none ∧ ((change 1023).map fun s => get pool s.accounts) = some (some (.vk ⟨keyFolded, none, 0#400, [(native, 300)], 1024⟩)) := by
+  kernel_decide
+
 /-- An upgrade to a key the floor does not admit, and to one nobody registered: refused. -/
 theorem upgrade_refused :
     apply cfg be start (.upgrade cell keyAny 0 () ()) = none ∧
@@ -2146,7 +2185,7 @@ with a state that has another key registered they have one, and its header is th
 
 end Example
 
-#assert_std_axioms applyAll_floored solanaSquared_zero_inflation solanaSquared_bridged vkAccount_needs_its_key no_replay no_foreign_tx_squatting
+#assert_std_axioms leg_inKey rekey_inKey Example.tooth_the_last_count_is_not_named applyAll_floored solanaSquared_zero_inflation solanaSquared_bridged vkAccount_needs_its_key no_replay no_foreign_tx_squatting
   vk_by_create no_stranger_can_squat_derived_account lamports_before_the_account
   exec_accepts legAll_port apply_floored
   solanaSquared_upgrade_preserves_floor floorHolds_of_admits solanaSquared_court_never_slashes_honest court_refutes_false

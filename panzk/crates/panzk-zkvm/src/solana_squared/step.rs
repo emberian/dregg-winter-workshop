@@ -414,7 +414,7 @@ impl Moves {
 }
 
 /// How a leg or a change of key is authorized: a signature the program checks, or a claim. It says which nonce of the account it is for: the one the account has come to, or a later
-/// one, and then those between are void.
+/// one of the same generation, and then those between are void.
 #[derive(Clone, Debug)]
 pub enum Auth {
     Signed(Signature),
@@ -432,7 +432,7 @@ impl Auth {
             Auth::Claimed => now,
             Auth::ClaimedFor(n) => *n,
         };
-        if n >= now && n < u64::MAX { Ok(n) } else { Err(StepError::Shape("a nonce that the account has gone past")) }
+        n.checked_sub(now).and_then(|skip| wire::update_of(now, skip)).ok_or(StepError::Shape("a nonce that the account has gone past, or one that its key does not have"))
     }
 
     /// The word of the tape: whether it is signed, and how many nonces it leaves out.

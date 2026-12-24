@@ -6,7 +6,7 @@
 //! header, which has the root after it: a ledger that comes out with that root is the one that was meant, whatever the tape is, since no two ledgers have one root
 //! (Lean `SolanaSquaredBook.Follow`).
 
-use dsig_solana_wire::ledger_run::{EMPTY_DATA, next_first};
+use dsig_solana_wire::ledger_run::{EMPTY_DATA, next_first, update_of};
 
 use super::super::bump;
 use super::{Account, LIMIT, Ledger, NATIVE, Root, StepError, VkAccount, ZERO, chain, home_of, narrow, wide};
@@ -47,7 +47,7 @@ fn words_of(tag: u64) -> Option<usize> {
 
 /// The nonce that a leg or a change of key of `v` is for, by the word `how` of its item: how many nonces it leaves out, over a bit that says whether it is signed.
 fn signed_for(v: &VkAccount, how: u64) -> Result<u64, StepError> {
-    v.nonce.checked_add(how >> 1).ok_or(NONCE)
+    update_of(v.nonce, how >> 1).ok_or(NONCE)
 }
 
 fn sum(a: u64, b: u64) -> Result<u64, StepError> {
@@ -109,7 +109,7 @@ impl Ledger {
                     if w.0[29] != NATIVE {
                         bump(&mut v.port, w.0[29], i128::from(w.0[30] as i64));
                     }
-                    (v.commitment, v.nonce) = (wide(&w.root(24)), signed_for(&v, w.0[31])?.checked_add(1).ok_or(NONCE)?);
+                    (v.commitment, v.nonce) = (wide(&w.root(24)), signed_for(&v, w.0[31])? + 1);
                     self.put(key, Account::Vk(v))?;
                 }
                 9 => self.vault = self.vault.checked_sub(w.0[12]).ok_or(AMOUNT)?,

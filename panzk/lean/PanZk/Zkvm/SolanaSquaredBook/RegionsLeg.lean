@@ -48,6 +48,8 @@ theorem leg_region (hs : IsComp H Q sponge) :
   bstep nonce h16
   refine (SemBWP.of_semWP (wp_requireLtW (by wlt) (by wlt))).step ?_
   intro _ _ _ _ ⟨_, _, hless⟩
+  refine SemBWP.step (ownM_bwp (by wlt) (by wlt)) ?_
+  intro _ _ _ _ ⟨_, own⟩
   bfrag portM_bwp (by dlt) (by wlt) (by wlt) (by wlt) (by wlt) h0 with pt' h19
   bstep fn h20
   refine SemBWP.step (smallM_bwp (by wlt)) ?_
@@ -96,7 +98,7 @@ theorem leg_region (hs : IsComp H Q sponge) :
   rw [maskOf_getLsbD_zero] at says h36 h37
   rw [el] at h36
   refine next.next' (.leg (cw.cx V) (k.v V) (vk.v V) (m.v V) (fl.v V) (cm.v V) (pt.v V) (cm'.v V) (pt'.v V) (acc.v V)
-    (V x.1.id) (V x.2.id) (V y.1.id) (V fn.id) (V f.1.id) (V f.2.id) ((V y.2.id).getLsbD 0) op (V n.id) later h15 ne h19 ⟨h20, by rw [h20]; exact h21⟩ h22
+    (V x.1.id) (V x.2.id) (V y.1.id) (V fn.id) (V f.1.id) (V f.2.id) ((V y.2.id).getLsbD 0) op (V n.id) ⟨later, own⟩ h15 ne h19 ⟨h20, by rw [h20]; exact h21⟩ h22
     old_ new_ h26 hl h31.2 h30.2 (fun t => ?_)) ?_ ?_ ⟨?_, trivial, trivial⟩
   · have says := says (by simpa using t)
     rw [el] at says
