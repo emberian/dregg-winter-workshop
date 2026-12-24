@@ -436,6 +436,18 @@ fn ceil_div_pow2(x: usize, k: usize) -> usize {
     x.div_ceil(1 << k)
 }
 
+/// The least multiple of `2^k` that is at least `x`.
+fn ceil_to_pow2_multiple(x: usize, k: usize) -> usize {
+    ceil_div_pow2(x, k) << k
+}
+
+/// Every round's dimension is `2^fold` times the next one's. The verifier fixes only the final
+/// polynomial's length, so it holds a round to `final_dim * 2^(folds left)` coefficients; those
+/// are the dimensions the rounds are analysed at exactly when every division by `2^fold` is exact.
+fn dims_exact(rounds: &[RoundSpec]) -> bool {
+    rounds.iter().all(|r| r.dim % (1usize << r.fold_vars) == 0)
+}
+
 /// Largest rate of the codes met while folding a dimension-`dim` code on `2^log_domain` points
 /// by `2^k` (dimensions round up at every halving).
 fn max_rate(dim: usize, log_domain: usize, k: usize) -> f64 {
@@ -721,6 +733,9 @@ impl Schedule {
             });
             dim = ceil_div_pow2(dim, kv);
         }
+        if !dims_exact(&rounds) {
+            return Err(ScheduleError::Size);
+        }
         let final_dim = dim;
         let mask_dim = if zk { rounds.get(1).map_or(final_dim, |r| r.dim) } else { 0 };
         let ood0 = {
@@ -862,6 +877,11 @@ impl Schedule {
         best.ok_or(last_err)
     }
 
+    /// The first domain from `2^min_d0` up on which the zero-knowledge blinding fits, and the
+    /// blinding `b`: the least fixed point of `b = pad((min(t0, fibers) + 5 ZK_OOD) 2^k0)`, where
+    /// `t0` is round 0's query count at dimension `2^n + b` and `pad` raises `2^n + b` to a
+    /// multiple of `2^total_folds`. The padding makes every round's dimension the one the verifier
+    /// enforces ([`dims_exact`]); the extra cells are uniform blinders like the rest.
     fn blinding_from(
         n: usize,
         min_d0: usize,
@@ -885,7 +905,7 @@ impl Schedule {
                 }
                 let (_, t0) = choose_round(regime, base + b, rho, log_domain, k0, total_folds, true, 1, target, grind)
                     .ok_or(ScheduleError::Infeasible { round: 0 })?;
-                let next = (t0.min(fibers) + 5 * ZK_OOD) << k0;
+                let next = ceil_to_pow2_multiple(base + ((t0.min(fibers) + 5 * ZK_OOD) << k0), total_folds) - base;
                 if next == b {
                     return Ok((log_domain, b));
                 }
@@ -1181,8 +1201,18 @@ impl PairSchedule {
             && a_prefix_folds[0] == b_k0
             && rem.is_none();
 
+        // The variables `G` ends at: `A` after its prefix, plus the stacking variable and one per
+        // remainder merge, less `G`'s folds.
+        let pre_fold_sum: usize = a_prefix_folds.iter().sum();
+        let g_fold_sum: usize = g_folds.iter().sum();
+        let final_g = (config.num_vars + config.zk as usize + 1 + rem.is_some() as usize)
+            .checked_sub(pre_fold_sum + g_fold_sum)
+            .filter(|f| (2..=8).contains(f))
+            .ok_or(ScheduleError::Size)?;
         // Build canonical commitment schedules for `A` (and `B`, and optional `rem`), sized one
-        // target bit higher to cover the merge union bound cleanly.
+        // target bit higher to cover the merge union bound cleanly. Each folds down to `G`'s final
+        // variables, so its blinding pads its dimension to a multiple of `2^(vars - final_g)`, as
+        // deep as the pair folds it: then every dimension of `G` is the one the verifier enforces.
         let build_commit_sched = |n: usize, pre_doms: &[usize], pre_folds: &[usize]| -> Result<Schedule, ScheduleError> {
             let cfg = Config { num_vars: n, target_bits: config.target_bits + 1.0, ..config };
             let vars_est = n + cfg.zk as usize;
@@ -1198,11 +1228,11 @@ impl PairSchedule {
                     let mut rem_v = vars_est - pre_sum;
                     let mut ld = *doms.last().unwrap();
                     let mut ok = true;
-                    while rem_v > 8 {
+                    while rem_v > final_g {
                         let prev_k = *full_folds.last().unwrap();
                         let min_ld = ld.saturating_sub(prev_k);
                         let next_ld = min_ld.max(rem_v + floor_pad).min(ld.saturating_sub(1));
-                        let kv = (rem_v - 6).clamp(1, 4).min(next_ld.saturating_sub(2));
+                        let kv = rem_v.saturating_sub(6).clamp(1, 4).min(rem_v - final_g).min(next_ld.saturating_sub(2));
                         if kv == 0 || next_ld <= kv || next_ld >= ld || next_ld < min_ld {
                             ok = false;
                             break;
@@ -1391,6 +1421,10 @@ impl PairSchedule {
                 grind_bits: grind,
             });
             dim = ceil_div_pow2(dim, kv);
+        }
+        let used = a_pre.iter().chain([&b0]).chain(rem_sched.iter().map(|rm| &rm.single.rounds[0])).copied();
+        if !dims_exact(&g_rounds) || !dims_exact(&used.collect::<Vec<_>>()) {
+            return Err(ScheduleError::Size);
         }
         let final_dim = dim;
         let g_ood = ood_samples(g_rounds[0].list, g_rounds[0].dim, target, 0);
@@ -1978,11 +2012,13 @@ mod tests {
         assert_eq!(s.config.regime, Regime::UniqueDecoding);
         assert_eq!(s.vars, 21);
         assert_eq!(s.rounds.iter().map(|r| r.fold_vars).collect::<Vec<_>>(), [4, 4, 4, 3]);
-        assert_eq!(s.rounds.iter().map(|r| r.queries).collect::<Vec<_>>(), [645, 290, 268, 265]);
-        // b = 2^4 (645 + 5 * 2) and rate (2^20 + b) / 2^21.
-        assert_eq!(s.blind_cells, 10_480);
-        assert!(close(s.rounds[0].rate, (1048576.0 + 10480.0) / 2097152.0, 1e-12));
-        assert_eq!((s.ood0, s.final_dim, s.mask_dim), (2, (1048576 + 10480usize).div_ceil(1 << 15), 66_191));
+        assert_eq!(s.rounds.iter().map(|r| r.queries).collect::<Vec<_>>(), [661, 291, 268, 265]);
+        // 2^4 (661 + 5 * 2) = 10,736 cells, raised so that 2^20 + b is a multiple of 2^15 (the
+        // folds): b = 2^15 and rate (2^20 + 2^15) / 2^21; every round's dimension is exact.
+        assert_eq!(s.blind_cells, 32_768);
+        assert!(close(s.rounds[0].rate, (1048576.0 + 32768.0) / 2097152.0, 1e-12));
+        assert_eq!(s.rounds.iter().map(|r| r.dim).collect::<Vec<_>>(), [33 << 15, 33 << 11, 33 << 7, 33 << 3]);
+        assert_eq!((s.ood0, s.final_dim, s.mask_dim), (2, 33, 33 << 11));
         assert!(s.rbr_bits >= s.required_rbr_bits && s.qrom_bits >= 128.0);
         let plain = ud(false).unwrap();
         assert_eq!(plain.rounds.iter().map(|r| r.queries).collect::<Vec<_>>(), [637, 290, 268, 265]);
@@ -2093,9 +2129,9 @@ mod tests {
         // Exact query counts formalized in `lean/Dsig/ConcreteSecurity/SecurityTier.lean`
         // (`everyday80ZkRows`, `n = 8..=20`, JohnsonLinear, grind = 16).
         let lean_everyday80_queries: &[(usize, &[usize])] = &[
-            (8, &[57, 42]),
-            (9, &[63, 45]),
-            (10, &[72, 49]),
+            (8, &[57, 57]),
+            (9, &[63, 63]),
+            (10, &[74]),
             (11, &[87, 56]),
             (12, &[87, 47]),
             (13, &[82, 46]),
@@ -2105,7 +2141,7 @@ mod tests {
             (17, &[77, 39, 31]),
             (18, &[77, 39, 31]),
             (19, &[77, 39, 31]),
-            (20, &[77, 39, 31, 26]),
+            (20, &[77, 39, 28]),
         ];
         for &(n, expected_q) in lean_everyday80_queries {
             let s80 = Schedule::for_tier(n, true, SecurityTier::Everyday80).unwrap();

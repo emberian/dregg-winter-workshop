@@ -266,8 +266,62 @@ fn lean_optimized_lines_match_the_calculator() {
     assert_eq!(pinned_sizes("optimized"), (11..=30).collect::<Vec<_>>());
 }
 
-/// Prints candidate lines for the Lean table (`--ignored --nocapture`); Lean accepts a line only
-/// if its own checks pass.
+fn lean_regime(r: Regime) -> &'static str {
+    match r {
+        Regime::UniqueDecoding => ".uniqueDecoding",
+        Regime::Johnson => ".johnson",
+        Regime::JohnsonLinear => ".johnsonLinear",
+        Regime::ChaiFan => ".chaiFan",
+    }
+}
+
+/// A round of a Lean row: `(fold,logDomain,queries,oodNext,eta)`.
+fn lean_round(r: &dsig_whir::schedule::RoundSpec) -> String {
+    format!("({},{},{},{},{})", r.fold_vars, r.log_domain, r.queries, r.ood_next, eta_index(r.eta, r.rate))
+}
+
+/// ` <bits>` when the schedule grinds, else nothing (the optional last argument of Lean's builders).
+fn lean_grind(bits: usize) -> String {
+    if bits == 0 { String::new() } else { format!(" {bits}") }
+}
+
+/// The schedule as a row of `WhirShipped.lean`: `buildWithDomains regime n zk ood0 [rounds] grind`.
+fn lean_row(s: &Schedule) -> String {
+    let rounds: Vec<String> = s.rounds.iter().map(lean_round).collect();
+    format!(
+        "buildWithDomains {} {} {} {} [{}]{}",
+        lean_regime(s.config.regime),
+        s.config.num_vars,
+        s.config.zk,
+        s.ood0,
+        rounds.join(","),
+        lean_grind(s.rounds[0].grind_bits)
+    )
+}
+
+/// The pair as a row of `WhirShipped.lean`: `buildPairWithDomains regime n zk d0 ood0 (k0,t0,eta0) gOod [rounds] grind`.
+fn lean_pair_row(p: &PairSchedule) -> String {
+    let r = &p.single.rounds[0];
+    let g: Vec<String> = p.g_rounds.iter().map(lean_round).collect();
+    format!(
+        "buildPairWithDomains {} {} {} {} {} ({},{},{}) {} [{}]{}",
+        lean_regime(p.config.regime),
+        p.config.num_vars,
+        p.config.zk,
+        r.log_domain,
+        p.single.ood0,
+        r.fold_vars,
+        r.queries,
+        eta_index(r.eta, r.rate),
+        p.g_ood,
+        g.join(","),
+        lean_grind(r.grind_bits)
+    )
+}
+
+/// Prints candidate lines for the Lean table (`--ignored --nocapture`), each descriptor line
+/// followed by the row it is built from (`lean: ...`); Lean accepts a line only if its own checks
+/// pass. Then the `Everyday80` rows of `SecurityTier.lean`.
 #[test]
 #[ignore = "prints candidate lines; not a check"]
 fn print_candidate_lines() {
@@ -276,19 +330,44 @@ fn print_candidate_lines() {
         .unwrap_or_else(|_| (7..=30).collect());
     for p in PLANS.iter().filter(|p| ns.contains(&p.num_vars)) {
         let s = Schedule::shipped(p.num_vars, p.zk).expect("table row builds");
-        println!("{}", line("shipped", &s));
+        println!("{}\nlean: (\"shipped\", {}),", line("shipped", &s), lean_row(&s));
     }
     for p in PAIR_PLANS.iter().filter(|p| ns.contains(&p.num_vars)) {
-        println!("{}", pair_line(&PairParams::shipped(p.num_vars).expect("pair row builds").schedule));
+        let pair = PairParams::shipped(p.num_vars).expect("pair row builds").schedule;
+        println!("{}\nlean: {},", pair_line(&pair), lean_pair_row(&pair));
     }
     for &n in &ns {
         if let Some(s) = compute("regime", Regime::JohnsonLinear, n, true) {
-            println!("{}", line("regime", &s));
+            println!("{}\nlean: (\"regime\", {}),", line("regime", &s), lean_row(&s));
         }
+    }
+    for &n in &ns {
         if n >= 11 {
             if let Some(s) = compute("optimized", Regime::JohnsonLinear, n, true) {
-                println!("{}", line("optimized", &s));
+                println!("{}\nlean: (\"optimized\", {}),", line("optimized", &s), lean_row(&s));
             }
         }
+    }
+    for n in 8..=20 {
+        let s = Schedule::for_tier(n, true, dsig_whir::SecurityTier::Everyday80).expect("tier row builds");
+        println!("everyday80: {},", lean_row(&s));
+    }
+    // The zero-knowledge rows of `WhirKeccakKatData.lean` (`examples/evm_whir_fixtures.rs` writes the file)
+    // and the profile of `Jsp2WhirPublic.lean` (the public-prefix opening of `dreggference-wire`).
+    let jsp2 = dsig_whir::evm::EvmProfile { tier: dsig_whir::evm::EvmTier::Johnson128, num_vars: 14, zk: true };
+    let jsp2_params =
+        dsig_whir::WhirParams::with_plan_domains_grinding(jsp2.config(), vec![23, 22, 21], vec![5, 3, 2], jsp2.tier.grind_bits())
+            .expect("jsp2 plan builds");
+    let evm = dsig_whir::evm::EvmProfile::all().filter(|p| p.zk).map(|prof| (prof.name(), prof.params().expect("EVM profile builds")));
+    for (name, params) in evm.chain([("jsp2_n14_johnson128_zk".to_string(), jsp2_params)]) {
+        let s = &params.schedule;
+        let vk: String = dsig_whir::evm::vk_digest(&params).iter().map(|b| format!("{b:02x}")).collect();
+        let rounds: Vec<String> =
+            s.rounds.iter().map(|r| format!("({}, {}, {}, {})", r.fold_vars, r.log_domain, r.queries, r.ood_next)).collect();
+        println!(
+            "evm:   {{ name := \"{}\", vk := 0x{}, numVars := {}, zk := {}, vars := {}, blindCells := {}, maskDim := {},\n    regimeTag := {}, ood0 := {}, grind := {}, finalVars := {}, finalDim := {},\n    rounds := [{}] }}",
+            name, vk, s.config.num_vars, s.config.zk, s.vars, s.blind_cells, s.mask_dim, s.config.regime.tag(), s.ood0,
+            s.rounds[0].grind_bits, s.final_vars, s.final_dim, rounds.join(", ")
+        );
     }
 }

@@ -22,10 +22,11 @@ calculator's own proximity parameters name (`anOf s (rads s)`):
   with generators of the two-power orders, the protocol's round-by-round error is at most `2^-264`
   under `CodeBounds`; `protocol_state_of_ok` gives the state function with that error in every
   round.
-* `shippedPlain_ok`, `shippedPlain_rbr`: every shipped schedule without zero knowledge is
-  `protocolOk`, so its protocol has that error. `shippedZk_covered`: of the 59 shipped schedules
-  with zero knowledge 4 are; the others are sized by the calculator at `ceil (dim / 2^fold)`, not at
-  the dimensions the verifier enforces.
+* `shippedPlain_ok`, `shippedPlain_rbr`, `shippedZk_ok`, `shippedZk_rbr`: every shipped schedule,
+  without zero knowledge and with it, is `protocolOk`, so its protocol has that error. The
+  zero-knowledge schedules are covered because their blinding raises the committed dimension to a
+  multiple of `2^folds` (`Whir.dim0Of`): every round's dimension is then the next one's times
+  `2^fold`, the dimension the verifier enforces.
 -/
 
 namespace Dsig.Crypto.Whir
@@ -307,13 +308,12 @@ theorem shippedPlain_ok : shippedPlain.all (fun p => protocolOk p.2) = true := b
 /-- The plan table has 24 schedules without zero knowledge. -/
 theorem shippedPlain_length : shippedPlain.length = 24 := by decide +kernel
 
-/-- **Of the 59 shipped schedules with zero knowledge, 4 are covered.** The others pass the
-calculator's `check` at dimensions `ceil (dim / 2^fold)` that are not the next round's dimension
-times `2^fold`, which is what the verifier holds a round to (`shapeOk` refuses them). -/
-theorem shippedZk_covered :
-    shippedZk.length = 59 ∧ (shippedZk.filter fun p => protocolOk p.2).length = 4
-      ∧ shippedZk.all (fun p => check p.2) = true := by
-  decide +kernel
+/-- **Every shipped schedule with zero knowledge is covered**: it passes `check`, its dimensions
+are the ones the verifier enforces, and its script's forms end at `done`. -/
+theorem shippedZk_ok : shippedZk.all (fun p => protocolOk p.2) = true := by decide +kernel
+
+/-- The plan table, `with_regime` and `optimized` have 59 schedules with zero knowledge. -/
+theorem shippedZk_length : shippedZk.length = 59 := by decide +kernel
 
 section Shipped
 
@@ -328,9 +328,18 @@ theorem shippedPlain_rbr (S : List F) (hnd : S.Nodup) (hE : S.length = fieldE) (
     protocolRbr S (paramsOf p.2 gen (mOf p.2)) (anOf p.2 (rads p.2)) ≤ Frac.twoNeg 264 :=
   protocol_rbr_of_ok S hnd hE h2 gen hgen p.2 (List.all_eq_true.mp shippedPlain_ok p hp) hcode
 
+/-- **The shipped schedules with zero knowledge.** Over a field of `|E|` elements in odd
+characteristic with generators of the two-power orders, the protocol of every such schedule has
+round-by-round error at most `2^-264`, under the bounds on its round codes. -/
+theorem shippedZk_rbr (S : List F) (hnd : S.Nodup) (hE : S.length = fieldE) (h2 : (add one one : F) ≠ zero)
+    (gen : Nat → F) (hgen : ∀ d, 1 ≤ d → IsGen (gen d) d) (p : String × Schedule) (hp : p ∈ shippedZk)
+    (hcode : CodeBounds S (paramsOf p.2 gen (mOf p.2)) (anOf p.2 (rads p.2))) :
+    protocolRbr S (paramsOf p.2 gen (mOf p.2)) (anOf p.2 (rads p.2)) ≤ Frac.twoNeg 264 :=
+  protocol_rbr_of_ok S hnd hE h2 gen hgen p.2 (List.all_eq_true.mp shippedZk_ok p hp) hcode
+
 end Shipped
 
 #assert_std_axioms formsOk_eq linked_paramsOf prox_paramsOf protocol_rbr_of_ok protocol_state_of_ok
-  shippedPlain_ok shippedZk_covered shippedPlain_rbr
+  shippedPlain_ok shippedZk_ok shippedPlain_rbr shippedZk_rbr
 
 end Dsig.Crypto.Whir

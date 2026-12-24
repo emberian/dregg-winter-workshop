@@ -10,7 +10,7 @@ contract Jsp2WhirPublicTest is TestBase {
     address constant OPENING = address(0x1743);
     bytes4 constant LINK = bytes4(keccak256("jsp2WhirPublic(bytes32,bytes)"));
     bytes4 constant VERIFY = bytes4(keccak256("verifyWhirOpening(bytes32,bytes32,bytes)"));
-    bytes32 constant VK = 0x8b49463576cf6f8f3bdff7748225c24e6e4081c23c7e2b4f731085a165752459;
+    bytes32 constant VK = 0x9b443b47a3c89dcc62936fdc04142f1aa7897f288eccd6e2fb087a4289359fbb;
     bytes32 digest;
     bytes32 context;
     bytes words;

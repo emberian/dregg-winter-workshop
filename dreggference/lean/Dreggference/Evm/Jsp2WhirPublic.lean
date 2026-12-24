@@ -30,7 +30,7 @@ set_option autoImplicit false
 open Dreggference.Evm EvmDsl WhirKeccak
 
 private def profile : WhirKeccak.Kat.Profile :=
-  { name := "jsp2_n14_johnson128_zk", vk := 0x8b49463576cf6f8f3bdff7748225c24e6e4081c23c7e2b4f731085a165752459, numVars := 14, zk := true, vars := 15, blindCells := 1120, maskDim := 547,
+  { name := "jsp2_n14_johnson128_zk", vk := 0x9b443b47a3c89dcc62936fdc04142f1aa7897f288eccd6e2fb087a4289359fbb, numVars := 14, zk := true, vars := 15, blindCells := 2048, maskDim := 576,
     regimeTag := 4, ood0 := 2, grind := 20, finalVars := 5, finalDim := 18,
     rounds := [(5, 23, 25, 1), (3, 22, 17, 1), (2, 21, 15, 0)] }
 #guard profileFits profile && vkOf profile == profile.vk

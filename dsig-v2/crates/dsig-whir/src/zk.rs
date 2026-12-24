@@ -12,7 +12,7 @@
 //! `|L_0| = 2^(n+1)` (rate `(N + b) / 2N`, doubled domain only if that exceeds
 //! [`crate::schedule::ZK_MAX_RATE`]).
 //!
-//! It also samples `R` uniform in `E^(D_1)`, `D_1 = ceil((N + b) / 2^k0)`, the dimension of the
+//! It also samples `R` uniform in `E^(D_1)`, `D_1 = (N + b) / 2^k0`, the dimension of the
 //! next code, and puts `R^(y_j)` in initial leaf `j` (whose fiber folds to `y_j`). Each leaf is
 //! `hash_leaf(tree_nonce | salt_j | Z^|fiber_j | R^(y_j))` with a fresh 32-byte nonce per tree
 //! and 32-byte salt per leaf.
@@ -40,7 +40,9 @@
 //!   the conjugates `sigma^i(z)` and their invariance are basis-free), that the five conjugates
 //!   of `z_j notin F_p` are distinct (5 is prime, so `F_p(z_j) = E`), and CRT over `F_p[x]`.
 //!   None of it depends on `X^5 - 3` being a binomial. The schedule sets `b` to
-//!   `2^k0 (min(t_0, fibers) + 10)`.
+//!   `2^k0 (min(t_0, fibers) + 10)` raised so that `N + b` is a multiple of `2^(total folds)`:
+//!   the lemma needs at least that many blinders and holds with more, and the raise makes every
+//!   round's code the one the verifier enforces (it fixes only the final polynomial's length).
 //! * **Lemma C (sumcheck masking; replaces the donor's V2.3, whose fold scalars are a
 //!   different protocol).** Write `T_j` for the `k0`-variate residue of point `j`. The round-`l`
 //!   sumcheck polynomial is `h_l = C_l + sum_j gamma_j e_jl eq(w_jl, X) (u_jl + (X - w_jl) D_jl)`

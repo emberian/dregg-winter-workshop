@@ -40,10 +40,10 @@ def profiles : List Profile := [
   { name := "n20_johnson128", vk := 0x968537a788a5688c88cd44f6c1a313a7b57cf1fcbcc0434f06cf154cef820297, numVars := 20, zk := false, vars := 20, blindCells := 0, maskDim := 0,
     regimeTag := 4, ood0 := 1, grind := 20, finalVars := 4, finalDim := 16,
     rounds := [(4, 28, 28, 1), (3, 27, 20, 1), (3, 26, 17, 1), (3, 25, 15, 1), (3, 24, 13, 0)] },
-  { name := "n16_johnson106_zk", vk := 0xc2384425f60762d1eaf42e86fc9e64303d8588c290978cc8909e98e5ff4e6631, numVars := 16, zk := true, vars := 17, blindCells := 928, maskDim := 2077,
+  { name := "n16_johnson106_zk", vk := 0x5ec87f4c69adaf0cf7bcc5a89d574be463c1d28a974aaabea65473da77879c93, numVars := 16, zk := true, vars := 17, blindCells := 8192, maskDim := 2304,
     regimeTag := 4, ood0 := 2, grind := 22, finalVars := 4, finalDim := 9,
-    rounds := [(5, 25, 19, 1), (3, 24, 13, 1), (3, 23, 12, 1), (2, 22, 10, 0)] },
-  { name := "n16_johnson128_zk", vk := 0x15b30335ec55cfcd58434367167d4b065dbcd5f06f03d7eba571232202abe713, numVars := 16, zk := true, vars := 17, blindCells := 1120, maskDim := 2083,
+    rounds := [(5, 25, 20, 1), (3, 24, 14, 1), (3, 23, 12, 1), (2, 22, 10, 0)] },
+  { name := "n16_johnson128_zk", vk := 0x29f0458b8e9a1c31f7afe2e92bac1115e2936c6fc19e367e8a0691508499cfe3, numVars := 16, zk := true, vars := 17, blindCells := 8192, maskDim := 2304,
     regimeTag := 4, ood0 := 2, grind := 20, finalVars := 4, finalDim := 9,
     rounds := [(5, 25, 25, 1), (3, 24, 17, 1), (3, 23, 15, 1), (2, 22, 13, 0)] }]
 

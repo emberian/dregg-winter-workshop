@@ -1002,7 +1002,8 @@ def buildRoundsAt : Nat → List (Nat × Nat × Nat × Nat × Nat) → List Roun
   | _, [] => []
   | dim, (k, d, t, o, j) :: rest => ⟨k, d, dim, t, o, j⟩ :: buildRoundsAt (ceilDivPow2 dim k) rest
 
-/-- Blinding cells of zero-knowledge mode: `(min t0 fibers + 5 ZK_OOD) 2^k0`. -/
+/-- Blinding cells of zero-knowledge mode: `(min t0 fibers + 5 ZK_OOD) 2^k0`, before `dim0Of` raises
+the committed dimension to a multiple of `2^folds`. -/
 def blindCells (zk : Bool) (logDomain0 : Nat) : List (Nat × Nat × Nat × Nat) → Nat
   | (k, t, _, _) :: _ => if zk then (Nat.min t (2 ^ (logDomain0 - k)) + 5 * zkOod) * 2 ^ k else 0
   | [] => 0
@@ -1011,13 +1012,20 @@ def blindCellsAt (zk : Bool) : List (Nat × Nat × Nat × Nat × Nat) → Nat
   | (k, d, t, _, _) :: _ => if zk then (Nat.min t (2 ^ (d - k)) + 5 * zkOod) * 2 ^ k else 0
   | [] => 0
 
+/-- The committed dimension: `2^n` coefficients and `b` blinding cells, raised to a multiple of
+`2^folds` with the extra cells blinders too. The verifier fixes only the final polynomial's length,
+so it holds a round to that length times `2^(folds left)`; with the raise every round's dimension
+is the next one's times `2^fold`, and those are the dimensions the rounds are analysed at. -/
+def dim0Of (n b folds : Nat) : Nat := ceilDivPow2 (2 ^ n + b) folds * 2 ^ folds
+
 def build (regime : Regime) (n : Nat) (zk : Bool) (logDomain0 ood0 : Nat)
     (plan : List (Nat × Nat × Nat × Nat)) (grind : Nat := 0) : Schedule :=
-  ⟨regime, n, zk, ood0, buildRounds (2 ^ n + blindCells zk logDomain0 plan) logDomain0 plan, grind⟩
+  ⟨regime, n, zk, ood0,
+    buildRounds (dim0Of n (blindCells zk logDomain0 plan) (plan.map (·.1)).sum) logDomain0 plan, grind⟩
 
 def buildWithDomains (regime : Regime) (n : Nat) (zk : Bool) (ood0 : Nat)
     (plan : List (Nat × Nat × Nat × Nat × Nat)) (grind : Nat := 0) : Schedule :=
-  ⟨regime, n, zk, ood0, buildRoundsAt (2 ^ n + blindCellsAt zk plan) plan, grind⟩
+  ⟨regime, n, zk, ood0, buildRoundsAt (dim0Of n (blindCellsAt zk plan) (plan.map (·.1)).sum) plan, grind⟩
 
 /-- Smallest `e` with `x ≤ 2^e`. -/
 def clog2 (x : Nat) : Nat := if x ≤ 1 then 0 else (x - 1).log2 + 1
@@ -1070,6 +1078,17 @@ structure PairSchedule where
   /-- Proof-of-work bits on every query challenge (the shared round-0 queries and `G`'s). -/
   grind : Nat
   deriving DecidableEq, Repr
+
+/-- Every round's dimension is divisible by `2^fold`. The verifier fixes only the final
+polynomial's length and holds a round to that length times `2^(folds left)`; for rounds whose
+dimensions are chained by `ceilDivPow2` (`buildRoundsAt`), those are the rounds' own dimensions
+exactly when every division is exact. -/
+def roundsExact (rs : List Round) : Bool := rs.all fun r => decide (r.dim % 2 ^ r.fold = 0)
+
+/-- A pair's dimensions are the ones its verifier enforces: round 0's and `G`'s divisions are
+exact, and `G` starts at twice round 0's folded dimension. -/
+def PairSchedule.dimsExact (p : PairSchedule) : Bool :=
+  roundsExact (p.r0 :: p.g) && decide ((p.g.head?.map (·.dim)) = some (2 * (p.r0.dim / 2 ^ p.r0.fold)))
 
 /-- The rounds of `G` as a schedule (no zero knowledge; its out-of-domain samples first). -/
 def PairSchedule.gSchedule (p : PairSchedule) : Schedule := ⟨p.regime, p.numVars, false, p.gOod, p.g, p.grind⟩
@@ -1216,19 +1235,20 @@ theorem pair_hypotheses_consistent :
    fun p _ logT _ hrbr _ => qromEnvelope_mono logT (pairChallengeRounds p) hrbr⟩
 
 /-- Pair rounds from the plan: round 0 `(k0, t0, eta0)` on `2^d0` points with the zero-knowledge
-blinding of a single schedule, then `G`'s rounds from dimension `2 ceil (D_0 / 2^k0)` on
+blinding of a single schedule, raised to a multiple of `2^(k0 + folds of G - 1)` (`dim0Of`; `G`'s
+first fold takes the stacking variable), then `G`'s rounds from dimension `2 (D_0 / 2^k0)` on
 `2^(d0 - 1)` points. -/
 def buildPair (regime : Regime) (n : Nat) (zk : Bool) (d0 ood0 : Nat) (r0 : Nat × Nat × Nat)
     (gOod : Nat) (gplan : List (Nat × Nat × Nat × Nat)) (grind : Nat := 0) : PairSchedule :=
   let (k0, t0, j0) := r0
-  let dim0 := 2 ^ n + blindCells zk d0 [(k0, t0, 0, j0)]
+  let dim0 := dim0Of n (blindCells zk d0 [(k0, t0, 0, j0)]) (k0 + (gplan.map (·.1)).sum - 1)
   ⟨regime, n, zk, ood0, ⟨k0, d0, dim0, t0, 0, j0⟩, gOod, buildRounds (2 * ceilDivPow2 dim0 k0) (d0 - 1) gplan, grind⟩
 
 /-- Pair rounds with explicit per-round `logDomain` for `G` (supporting adaptive domain shrinkage). -/
 def buildPairWithDomains (regime : Regime) (n : Nat) (zk : Bool) (d0 ood0 : Nat) (r0 : Nat × Nat × Nat)
     (gOod : Nat) (gplan : List (Nat × Nat × Nat × Nat × Nat)) (grind : Nat := 0) : PairSchedule :=
   let (k0, t0, j0) := r0
-  let dim0 := 2 ^ n + blindCells zk d0 [(k0, t0, 0, j0)]
+  let dim0 := dim0Of n (blindCells zk d0 [(k0, t0, 0, j0)]) (k0 + (gplan.map (·.1)).sum - 1)
   ⟨regime, n, zk, ood0, ⟨k0, d0, dim0, t0, 0, j0⟩, gOod, buildRoundsAt (2 * ceilDivPow2 dim0 k0) gplan, grind⟩
 
 def sixteenthsOf (l : List Frac) : Nat :=

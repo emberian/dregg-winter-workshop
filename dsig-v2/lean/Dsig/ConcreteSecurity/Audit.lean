@@ -103,7 +103,7 @@ def Dsig.ConcreteSecurity.Whir.setNames (l : List (String × Schedule)) : List S
 /--
 info: WHIR, unique decoding: every round-by-round term
   theorem: Dsig.ConcreteSecurity.Whir.shippedUD_terms_le
-  parameter sets (7): shipped n=7 zk=0, shipped n=8 zk=0, shipped n=9 zk=0, shipped n=10 zk=0, shipped n=11 zk=0, shipped n=30 zk=0, shipped n=30 zk=1
+  parameter sets (6): shipped n=7 zk=0, shipped n=8 zk=0, shipped n=9 zk=0, shipped n=10 zk=0, shipped n=11 zk=0, shipped n=30 zk=0
   for all: (p : String × Schedule)
   given: p ∈ shippedUD
   proved: (∀ (t : Frac), t ∈ terms p.snd → t ≤ budget (kBound p.snd)) ∧ budget (kBound p.snd) ≤ Frac.twoNeg 264
@@ -143,7 +143,7 @@ WHIR, unique decoding: 2^64 classical queries
   axioms: std
 WHIR, Johnson linear-n (preprint): every round-by-round term
   theorem: Dsig.ConcreteSecurity.Whir.shippedJL_terms_le
-  parameter sets (76): shipped n=8 zk=1, shipped n=9 zk=1, shipped n=10 zk=1, shipped n=11 zk=1, shipped n=12 zk=0, shipped n=12 zk=1, shipped n=13 zk=0, shipped n=13 zk=1, shipped n=14 zk=0, shipped n=14 zk=1, shipped n=15 zk=0, shipped n=15 zk=1, shipped n=16 zk=0, shipped n=16 zk=1, shipped n=17 zk=0, shipped n=17 zk=1, shipped n=18 zk=0, shipped n=18 zk=1, shipped n=19 zk=0, shipped n=19 zk=1, shipped n=20 zk=0, shipped n=20 zk=1, shipped n=21 zk=0, shipped n=21 zk=1, shipped n=22 zk=0, shipped n=22 zk=1, shipped n=23 zk=0, shipped n=23 zk=1, shipped n=24 zk=0, shipped n=24 zk=1, shipped n=25 zk=0, shipped n=25 zk=1, shipped n=26 zk=0, shipped n=26 zk=1, shipped n=27 zk=0, shipped n=27 zk=1, shipped n=28 zk=0, shipped n=28 zk=1, shipped n=29 zk=0, shipped n=29 zk=1, regime n=8 zk=1, regime n=9 zk=1, regime n=10 zk=1, regime n=11 zk=1, regime n=12 zk=1, regime n=13 zk=1, regime n=14 zk=1, regime n=15 zk=1, regime n=16 zk=1, regime n=17 zk=1, regime n=18 zk=1, regime n=19 zk=1, regime n=20 zk=1, regime n=21 zk=1, regime n=22 zk=1, regime n=23 zk=1, optimized n=11 zk=1, optimized n=12 zk=1, optimized n=13 zk=1, optimized n=14 zk=1, optimized n=15 zk=1, optimized n=16 zk=1, optimized n=17 zk=1, optimized n=18 zk=1, optimized n=19 zk=1, optimized n=20 zk=1, optimized n=21 zk=1, optimized n=22 zk=1, optimized n=23 zk=1, optimized n=24 zk=1, optimized n=25 zk=1, optimized n=26 zk=1, optimized n=27 zk=1, optimized n=28 zk=1, optimized n=29 zk=1, optimized n=30 zk=1
+  parameter sets (77): shipped n=8 zk=1, shipped n=9 zk=1, shipped n=10 zk=1, shipped n=11 zk=1, shipped n=12 zk=0, shipped n=12 zk=1, shipped n=13 zk=0, shipped n=13 zk=1, shipped n=14 zk=0, shipped n=14 zk=1, shipped n=15 zk=0, shipped n=15 zk=1, shipped n=16 zk=0, shipped n=16 zk=1, shipped n=17 zk=0, shipped n=17 zk=1, shipped n=18 zk=0, shipped n=18 zk=1, shipped n=19 zk=0, shipped n=19 zk=1, shipped n=20 zk=0, shipped n=20 zk=1, shipped n=21 zk=0, shipped n=21 zk=1, shipped n=22 zk=0, shipped n=22 zk=1, shipped n=23 zk=0, shipped n=23 zk=1, shipped n=24 zk=0, shipped n=24 zk=1, shipped n=25 zk=0, shipped n=25 zk=1, shipped n=26 zk=0, shipped n=26 zk=1, shipped n=27 zk=0, shipped n=27 zk=1, shipped n=28 zk=0, shipped n=28 zk=1, shipped n=29 zk=0, shipped n=29 zk=1, shipped n=30 zk=1, regime n=8 zk=1, regime n=9 zk=1, regime n=10 zk=1, regime n=11 zk=1, regime n=12 zk=1, regime n=13 zk=1, regime n=14 zk=1, regime n=15 zk=1, regime n=16 zk=1, regime n=17 zk=1, regime n=18 zk=1, regime n=19 zk=1, regime n=20 zk=1, regime n=21 zk=1, regime n=22 zk=1, regime n=23 zk=1, optimized n=11 zk=1, optimized n=12 zk=1, optimized n=13 zk=1, optimized n=14 zk=1, optimized n=15 zk=1, optimized n=16 zk=1, optimized n=17 zk=1, optimized n=18 zk=1, optimized n=19 zk=1, optimized n=20 zk=1, optimized n=21 zk=1, optimized n=22 zk=1, optimized n=23 zk=1, optimized n=24 zk=1, optimized n=25 zk=1, optimized n=26 zk=1, optimized n=27 zk=1, optimized n=28 zk=1, optimized n=29 zk=1, optimized n=30 zk=1
   for all: (p : String × Schedule)
   given: p ∈ shippedJL
   proved: (∀ (t : Frac), t ∈ terms p.snd → t ≤ budget (kBound p.snd)) ∧ budget (kBound p.snd) ≤ Frac.twoNeg 264
@@ -252,12 +252,7 @@ WHIR negative check: Johnson-linear, one query fewer fails check
   axioms: std
 WHIR negative check: Johnson-linear, eta one lower
   theorem: Dsig.ConcreteSecurity.Whir.shippedJL_smaller_eta_fails
-  proved: ((List.filter (fun p => !(p.fst == "regime" && p.snd.numVars == 23)) shippedJL).all fun p => etaTight p.snd) = true
-  named hypotheses: none
-  axioms: std
-WHIR: the one round with eta slack
-  theorem: Dsig.ConcreteSecurity.Whir.shippedJLRegime_n23_eta_slack
-  proved: ((List.filter (fun p => p.snd.numVars == 23) shippedJLRegime).all fun p => termsOk (smallerEta p.snd 0) && (List.range' 1 (p.snd.rounds.length - 1)).all fun i => !termsOk (smallerEta p.snd i)) = true
+  proved: (shippedJL.all fun p => etaTight p.snd) = true
   named hypotheses: none
   axioms: std
 WHIR negative check: pairs, one query fewer
@@ -327,7 +322,6 @@ open Dsig.ConcreteSecurity Dsig.ConcreteSecurity.Whir in
   "WHIR negative check: one out-of-domain sample fewer" shipped_one_fewer_ood_sample_fails
   "WHIR negative check: Johnson-linear, one query fewer fails check" shippedJL_check_fails_with_one_fewer_query
   "WHIR negative check: Johnson-linear, eta one lower" shippedJL_smaller_eta_fails
-  "WHIR: the one round with eta slack" shippedJLRegime_n23_eta_slack
   "WHIR negative check: pairs, one query fewer" shippedPairs_one_fewer_query_fails
   "WHIR negative check: pairs, eta one lower in a round of G" shippedPairsJL_smaller_eta_fails
   "WHIR: 400-bit Merkle QROM BHT collision bound" merkle400Collision_le_195

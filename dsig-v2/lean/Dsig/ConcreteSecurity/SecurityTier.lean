@@ -141,9 +141,9 @@ Each is checked by kernel reduction against `checkForTier`. -/
 `>= 80`-bit QROM at `2^40` quantum queries, `>= 104`-bit classical ROM at `2^64` queries),
 matching `dsig_whir::Schedule::for_tier(n, true, SecurityTier::Everyday80)` round-for-round. -/
 def everyday80ZkRows : List Schedule :=
-  [ buildWithDomains .johnsonLinear 8  true 2 [(3,15,57,1,1),(2,14,42,0,1)] 16,
-    buildWithDomains .johnsonLinear 9  true 2 [(3,15,63,1,1),(2,14,45,0,1)] 16,
-    buildWithDomains .johnsonLinear 10 true 2 [(3,15,72,1,1),(2,14,49,0,1)] 16,
+  [ buildWithDomains .johnsonLinear 8 true 2 [(3,15,57,1,1),(2,12,57,0,1)] 16,
+    buildWithDomains .johnsonLinear 9 true 2 [(3,15,63,1,1),(2,12,63,0,1)] 16,
+    buildWithDomains .johnsonLinear 10 true 2 [(5,16,74,0,1)] 16,
     buildWithDomains .johnsonLinear 11 true 2 [(3,15,87,1,1),(3,14,56,0,1)] 16,
     buildWithDomains .johnsonLinear 12 true 2 [(4,16,87,1,1),(2,15,47,0,1)] 16,
     buildWithDomains .johnsonLinear 13 true 2 [(4,17,82,1,1),(2,16,46,0,1)] 16,
@@ -153,7 +153,7 @@ def everyday80ZkRows : List Schedule :=
     buildWithDomains .johnsonLinear 17 true 2 [(5,21,77,1,1),(3,20,39,1,1),(2,19,31,0,1)] 16,
     buildWithDomains .johnsonLinear 18 true 2 [(5,22,77,1,1),(3,21,39,1,1),(3,20,31,0,1)] 16,
     buildWithDomains .johnsonLinear 19 true 2 [(5,23,77,1,1),(3,22,39,1,1),(4,21,31,0,1)] 16,
-    buildWithDomains .johnsonLinear 20 true 2 [(5,24,77,1,1),(3,23,39,1,1),(3,22,31,1,1),(2,21,26,0,1)] 16 ]
+    buildWithDomains .johnsonLinear 20 true 2 [(5,24,77,1,1),(4,23,39,1,1),(4,22,28,0,1)] 16 ]
 
 /-- Shipped `Standard128` (reference) ZK schedules for `n = 8..20` from `WhirShipped.shippedRows`. -/
 def standard128ZkRows : List Schedule :=
@@ -162,6 +162,11 @@ def standard128ZkRows : List Schedule :=
 set_option exponentiation.threshold 512 in
 theorem everyday80ZkRows_checked :
     everyday80ZkRows.all (checkForTier everyday80) = true := by
+  decide +kernel
+
+/-- The `Everyday80` rows are analysed at the dimensions their verifier enforces: every round's
+dimension is `2^fold` times the next one's (`roundsExact`, from `dim0Of`). -/
+theorem everyday80ZkRows_dims_exact : everyday80ZkRows.all (fun s => roundsExact s.rounds) = true := by
   decide +kernel
 
 set_option exponentiation.threshold 512 in
