@@ -7,6 +7,7 @@ use dreggference_wire::pool5::pool5_pk_prf;
 use dsig_realcrypto::mlkem_diversified::Wallet;
 
 use super::*;
+use crate::solana_squared::Delta;
 use crate::solana_squared::market_evidence::tests::{feed, history};
 use crate::solana_squared::market_rule::{Bits, Path, Read, Stat, Window};
 use crate::solana_squared::partition_split::split_circuits;
@@ -99,7 +100,8 @@ fn tx_out(a: &Move, lamports: u64) -> Digest {
 }
 
 fn statement(m: &Market, made: &Made, tx: Digest, slot: u64) -> LegStatement {
-    let deltas = if made.moved == 0 { vec![] } else { vec![Delta { asset: NATIVE, delta: made.moved }] };
+    // As a step ledger states a leg: its lamports, also when there are none.
+    let deltas = vec![Delta { asset: NATIVE, delta: made.moved }];
     LegStatement { tx, key: at(), nonce: 0, slot, before: m.state.commitment(), after: made.after.state.commitment(), deltas }
 }
 

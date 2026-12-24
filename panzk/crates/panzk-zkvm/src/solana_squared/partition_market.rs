@@ -42,7 +42,7 @@ use super::shielded_amm::{LADDER, Opening, Routed, View};
 use super::shielded_note::{Hash, NoteRecord, Owned, Spending, scope};
 use super::shielded_spend::{Proven, Spend, spend_circuit};
 use super::step::{LIMIT, Root, short, wide};
-use super::{Delta, Digest, Key, LegStatement, NATIVE};
+use super::{Digest, Key, LegStatement, NATIVE};
 use crate::bushel_host::digest50;
 
 /// A market's state as its receiver needs it.
@@ -293,8 +293,8 @@ impl MarketLeg {
         if (State { view, sets, outcome }).commitment() != st.after {
             return Err("the market's state after".into());
         }
-        let deltas: Vec<Delta> = (moved != 0).then_some(Delta { asset: NATIVE, delta: moved }).into_iter().collect();
-        if st.deltas != deltas {
+        // A step ledger states the lamports of every leg, also when there are none.
+        if st.deltas.iter().any(|d| d.asset != NATIVE && d.delta != 0) || st.deltas.iter().filter(|d| d.asset == NATIVE).map(|d| i128::from(d.delta)).sum::<i128>() != i128::from(moved) {
             return Err("the leg does not move what the sets are worth".into());
         }
         Ok(())

@@ -8,6 +8,9 @@
 //! images. Each refusal is matched on its reason. Which changes to a step break a row of the circuit is
 //! `partial_zk`'s own test.
 //!
+//! [`markets_come_to_what_solana_and_their_ledger_say`]: two markets of a step ledger, one on a Solana account over a window of slots, opened in such tables, and one on another account of
+//! the ledger, read under the ledger's own roots. Nobody signs a number.
+//!
 //! The ignored tests read captured mainnet slots: the costs of one slot's section and account proof
 //! (`mainnet_section_costs`), and whole receipts of consecutive slots received in a chain
 //! (`mainnet_chain_carries_sections`).
@@ -26,7 +29,7 @@ use dsig_slab::slab_circuit::{
 };
 use dsig_slab::wiring::Wiring;
 use panzk_zkvm::solana_slot::account_proof::{
-    AccountInfoProof, AccountInfoSnapshot, BankOpenStructure, BankTable, LightClientSlotAnchor,
+    AccountInfoProof, AccountInfoSnapshot, BankOpenStructure, BankTable, LightClientSlotAnchor, SilenceProof,
     blake3_root_pack13, prove_bank_words, verify_bank_words,
 };
 use panzk_zkvm::solana_slot::partial_zk::*;
@@ -159,6 +162,198 @@ fn view<'a>(items: &'a [SignedItem], changes: &[ChangeRecords], circuit: &'a Loa
 fn refused<T: std::fmt::Debug>(r: Result<T, String>, reason: &str) {
     let e = r.expect_err(reason);
     assert!(e.contains(reason), "refused for another reason: {e:?} does not say {reason:?}");
+}
+
+/// The emitted bank step proved on its own witness: its circuit, the records of its changes with the last one taken for a removal, and its table.
+fn bank_step(rng: &mut XofRng) -> (LoadedSlabCircuit, Vec<ChangeRecords>, CommittedSlabTable) {
+    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("descriptors");
+    let read = |f: &str| std::fs::read(dir.join(f)).unwrap_or_else(|e| panic!("{f}: {e} (scripts/emit-all solift/consensus-bank-step)"));
+    let circuit = LoadedSlabCircuit::from_slcl_bytes(&read("solana_bank_step_open.slcl")).unwrap();
+    let (_, values, _) = placed(&read("solana_bank_step_open.vec"));
+    let witness = circuit.run(&read("solana_bank_step_open.slrn"), &values).unwrap();
+    let pub_io: Vec<u64> = circuit.pub_io_words().iter().map(|&i| witness[i]).collect();
+    let changes = BankRecords::changes(&read("solana_bank_step_open.shape")).unwrap();
+    let (_, table) = prove_slab_circuit_transparent_with_table(&circuit, &pub_io, &witness, CONTEXT, Everyday80::BANK, Destination::Offchain, rng).unwrap();
+    (circuit, changes, table)
+}
+
+#[test]
+fn markets_come_to_what_solana_and_their_ledger_say() {
+    use ed25519_dalek::{Signer as _, SigningKey};
+    use dreggference_wire::pool5::pool5_pk_prf;
+    use dsig_binfield::BinZkProfile;
+    use dsig_realcrypto::mlkem_diversified::Wallet;
+    use dsig_solana_wire::ledger_run::{Crossing, compress};
+    use panzk_zkvm::solana_squared::evidence::{Proof, StepChain, VkDesc, World};
+    use panzk_zkvm::solana_squared::market_evidence::{Seen, Settled, Shown, Slots, show_ledger};
+    use panzk_zkvm::solana_squared::market_rule::{Bits, Feed, Path, Read, Rule, Stat, Window};
+    use panzk_zkvm::solana_squared::partition_market::{Basis, Holding, Market, MarketKey, Move, Outcome, To, redeem_together, split_salt};
+    use panzk_zkvm::solana_squared::portfolio;
+    use panzk_zkvm::solana_squared::shielded_amm::Opening;
+    use panzk_zkvm::solana_squared::shielded_note::receive;
+    use panzk_zkvm::solana_squared::step::claims::{ClaimBundle, discharge, key_of, vk_of};
+    use panzk_zkvm::solana_squared::step::{Auth, Batch, Ledger, Moves, Root, StepLeg, Transaction, short, wide};
+    use panzk_zkvm::solana_squared::{Account, NATIVE, VkAccount, solana_key};
+
+    const P: BinZkProfile = BinZkProfile::Everyday80;
+    const CLUSTER: Key = [0xC1; 32];
+    const VENUE: Key = [0x77; 32];
+    let mut rng = XofRng::from_seed([0x43; 32]);
+
+    // --- Solana: a venue's account has a price at byte 8 of its data. Slot 0 writes 700, slot 1 others alone, slot 2 writes 1,000.
+    let (circuit, changes, base) = bank_step(&mut rng);
+    let at = BankOpenStructure::from_circuit(&circuit).unwrap();
+    let venue = |price: u64| account(VENUE, 5_000_000, OWNER, [&[1; 8][..], &price.to_le_bytes(), &[2; 40]].concat());
+    let other = |n: u8| (([n; 32], None, Some(account([n; 32], 1_000 + u64::from(n), OWNER, vec![]))) as AccountChange);
+    let writes = |price| -> AccountChange { (VENUE, Some(venue(1)), Some(venue(price))) };
+    let mut slot = |i: u64, images: &[AccountChange], rng: &mut XofRng| {
+        let (table, opened) = commit_images(&base, &changes, images, rng);
+        let anchor = LightClientSlotAnchor::from_verified_slot(SLOT + i, [i as u8; 32], BankTable::of_committed(&table), Everyday80::BANK, &circuit).unwrap();
+        let record = |k: usize| (changes[opened[k].change].new.unwrap() - at.after_base) / 64;
+        (table, anchor, record(0))
+    };
+    let (t0, a0, r0) = slot(0, &[writes(700), other(1)], &mut rng);
+    let (t1, a1, _) = slot(1, &[other(2)], &mut rng);
+    let (t2, a2, r2) = slot(2, &[writes(1_000)], &mut rng);
+    let wrote = |i: u64, table: &CommittedSlabTable, record, price, rng: &mut XofRng| Box::new(AccountInfoProof::prove(SLOT + i, &at, table, record, venue(price), rng).unwrap());
+    let started = Instant::now();
+    let silence = SilenceProof::prove(SLOT + 1, &at, &t1, VENUE, &mut rng).unwrap();
+    let (made, started) = (started.elapsed(), Instant::now());
+    silence.verify(&a1).unwrap();
+    println!("silence of a slot of {} records: proved in {made:?}, checked in {:?}, {} bytes", at.after_count, started.elapsed(), silence.to_bytes().len());
+    assert_eq!(SilenceProof::from_bytes(&silence.to_bytes()).unwrap(), silence);
+    // No silence of a slot that wrote the account: neither its prover makes it, nor does one that leaves the address out or puts another there.
+    refused(SilenceProof::prove(SLOT, &at, &t0, VENUE, &mut rng), "the slot changed the account");
+    let quiet = SilenceProof::prove(SLOT, &at, &t0, [0x78; 32], &mut rng).unwrap();
+    quiet.verify(&a0).unwrap();
+    refused(SilenceProof { address: VENUE, ..quiet.clone() }.verify(&a0), "the slot changed the account");
+    let mut hidden = SilenceProof { address: VENUE, ..quiet.clone() };
+    hidden.changed[r0] = [0x79; 32];
+    refused(hidden.verify(&a0), "wiring verify");
+    hidden.changed.remove(r0);
+    refused(hidden.verify(&a0), "a part of its records");
+
+    let mut slots = Slots::default();
+    // With a slot left out nothing would be known of the time between.
+    slots.push(a0.clone()).unwrap();
+    assert!(slots.push(a2.clone()).is_err());
+    [a1, a2].into_iter().for_each(|a| slots.push(a).unwrap());
+    let solana = Feed::Solana { chain: CLUSTER, address: VENUE, offset: 8 };
+    let shown = vec![
+        Shown::Solana { feed: solana.clone(), wrote: wrote(0, &t0, r0, 700, &mut rng), silent: vec![silence.clone()] },
+        Shown::Solana { feed: solana.clone(), wrote: wrote(2, &t2, r2, 1_000, &mut rng), silent: vec![] },
+    ];
+    let price = Read::Whole(Bits { lo: 0, n: 64 });
+    let mean = Path { feed: solana.clone(), read: price, window: Window { start: SLOT, every: 1, count: 3 }, stat: Stat::Mean };
+
+    // --- The ledger: a payer, a venue whose key's holder moves its price, and the two markets.
+    let of = StepChain { id: solana_key(&[0xc0; 32]), profile: P, solana: None, floors: None };
+    let inst = of.instance();
+    let mut world = World::default();
+    world.add_step(of);
+    world.seen = Seen { solana: [(CLUSTER, slots)].into(), ledgers: [(inst, Settled::default())].into(), ..Seen::default() };
+    let (payer, holder) = (SigningKey::from_bytes(&[1; 32]), SigningKey::from_bytes(&[2; 32]));
+    let desc = |k: &SigningKey| VkDesc::Signer(k.verifying_key().to_bytes());
+    let [pays, sells, first, second] = [0x11u8, 0x22, 0x33, 0x44].map(|b| key_of(&[b; 32]));
+    // The venue's state is a block beside another: the price is a word of the right one.
+    let state = |price: u64| [[7; 4], [0, price, 0, 0]];
+    let commits = |price: u64| compress(&state(price)[0], &state(price)[1]);
+    let own = Feed::Ledger { inst: Feed::HERE, key: sells, block: 4, way: vec![true] };
+    let least = Path { feed: own.clone(), read: Read::Whole(Bits::word(1)), window: Window { start: 1, every: 1, count: 3 }, stat: Stat::Least };
+    let key = |rule| MarketKey { basis: Basis::Ranges { cuts: vec![800, 900] }, q: 100, rule, opens: 1, deadline: 1_000, epoch_slots: 1_000 };
+    let mut markets = [Market::new(key(Rule::Path(mean)), &inst, &first, 0), Market::new(key(Rule::Path(least)), &inst, &second, 0)];
+    let ends = [first, second];
+    let market_desc = |m: &Market| VkDesc::Partition(Box::new(m.key.clone()));
+    let new = |d: &VkDesc, commitment: Root| Account::Vk(VkAccount { vk: wide(&vk_of(d)), floor: None, commitment: wide(&commitment), port: vec![(NATIVE, 0)], nonce: 0 });
+    let commitment = |m: &Market| short(&m.state.commitment());
+    let accounts = vec![
+        (pays, new(&desc(&payer), [1; 4])),
+        (sells, new(&desc(&holder), commits(850))),
+        (first, new(&market_desc(&markets[0]), commitment(&markets[0]))),
+        (second, new(&market_desc(&markets[1]), commitment(&markets[1]))),
+    ];
+    let mut ledger = Ledger::genesis(accounts, &[]).unwrap();
+    let claimed = |key, commitment, lamports| StepLeg { key, commitment, moves: Moves::lamports(lamports), auth: Auth::Claimed };
+    let mut evidence = vec![];
+    // One batch with one transaction, each of whose claims its receiver checks; then the receiver has the ledger's next root.
+    let mut run = |world: &mut World, ledger: &mut Ledger, deposit: u64, t: Transaction, proofs: &dyn Fn(&Batch, &Root) -> Vec<Proof>| -> Result<(), String> {
+        let mut b = Batch::new(inst, ledger);
+        b.tick();
+        if deposit != 0 {
+            b.deposit(pays, deposit).unwrap();
+        }
+        let proofs = proofs(&b, &t.digest());
+        b.transaction(&t).map_err(|e| format!("{e:?}"))?;
+        discharge(world, &of, b.claims(), &ClaimBundle { proofs, pq: None })?;
+        *ledger = b.ledger().clone();
+        world.seen.ledgers.get_mut(&inst).unwrap().push(ledger.slot, ledger.root())?;
+        Ok(())
+    };
+    let sign = |k: &SigningKey, b: &Batch, tx: &Root, g: &StepLeg| Proof::Signed { desc: desc(k), signature: k.sign(&wide(&b.leg_digest(tx, &g.key, &g.commitment, &g.moves).unwrap())).to_bytes() };
+
+    // Slot 1: four sets of each market, in one transaction that the payer signs once.
+    let sk = [40; 32];
+    let wallet = Wallet::from_seed(&[1; 32], &pool5_pk_prf(&sk));
+    let mine = || wallet.address(&wallet.index(&[3; 8]));
+    let splits = [0, 1].map(|i| markets[i].splitting(4, |_| mine(), &[i as u8 + 1; 32]).unwrap());
+    let each: Vec<Root> = splits.iter().map(|s| split_salt(&s.records, 9)).collect();
+    let opening = Opening { exits: vec![], keys: vec![pays, first, second] };
+    let mut legs = vec![claimed(pays, [2; 4], -800)];
+    let mut shows = vec![];
+    for (i, s) in splits.iter().enumerate() {
+        let proof = Box::new(s.prove(P, [i as u8 + 9; 32]).unwrap());
+        let made = markets[i].leg(Move::Split { sets: 4, notes: s.records.clone(), proof, nonce: 9, opening: opening.clone(), with: each.clone() }, 1).unwrap();
+        legs.push(claimed(ends[i], commitment(&made.after), made.moved));
+        shows.push(Proof::Partition(Box::new(made.leg)));
+        markets[i] = made.after;
+    }
+    let pay = legs[0].clone();
+    let t = Transaction { salt: portfolio::salt(&each), legs, ..Transaction::default() };
+    run(&mut world, &mut ledger, 800, t, &|b, tx| [vec![sign(&payer, b, tx, &pay)], shows.clone()].concat()).unwrap();
+    let see = |ledger: &Ledger, price| show_ledger(&own, ledger.slot, ledger, &|x| (*x == commits(price)).then(|| state(price))).unwrap();
+    evidence.push(see(&ledger, 850));
+
+    // Slots 2 to 4: the venue's price moves to 820, 870 and 10. The last is after the window.
+    for price in [820, 870, 10] {
+        let leg = claimed(sells, commits(price), 0);
+        let t = Transaction { salt: [price; 4], legs: vec![leg.clone()], ..Transaction::default() };
+        run(&mut world, &mut ledger, 0, t, &|b, tx| vec![sign(&holder, b, tx, &leg)]).unwrap();
+        evidence.push(see(&ledger, price));
+    }
+
+    // Slot 5: anybody resolves both. The mean of 700, 700 and 1,000 is 800, in the middle cell; the least of 850, 820 and 870 is 820, there too.
+    let resolves = |markets: &[Market; 2], i: usize, action: Move, ledger: &Ledger| {
+        let made = markets[i].leg(action, ledger.slot + 1).unwrap();
+        (Transaction { salt: [i as u64 + 50; 4], legs: vec![claimed(ends[i], commitment(&made.after), 0)], ..Transaction::default() }, made)
+    };
+    for (i, (shown, number)) in [(shown.clone(), 800), (evidence[..3].to_vec(), 820)].into_iter().enumerate() {
+        let action = markets[i].resolve(shown, &inst, &world.seen).unwrap();
+        assert!(matches!(action, Move::Resolve { number: n, .. } if n == number));
+        // Another number, by the same states: the ledger's receiver refuses the batch.
+        let Move::Resolve { evidence, .. } = action.clone() else { unreachable!() };
+        let (t, made) = resolves(&markets, i, Move::Resolve { number: number + 100, evidence }, &ledger);
+        refused(run(&mut world, &mut ledger.clone(), 0, t, &|_, _| vec![Proof::Partition(Box::new(made.leg.clone()))]), "another number");
+        let (t, made) = resolves(&markets, i, action, &ledger);
+        run(&mut world, &mut ledger, 0, t, &|_, _| vec![Proof::Partition(Box::new(made.leg.clone()))]).unwrap();
+        markets[i] = made.after;
+        assert_eq!(markets[i].state.outcome, Some(Outcome::Valid(number)));
+    }
+    // A slot that nobody showed to be silent, and an account that is not the venue's.
+    let bare = vec![Shown::Solana { feed: solana.clone(), wrote: wrote(0, &t0, r0, 700, &mut rng), silent: vec![] }, shown[1].clone()];
+    let fresh = Market::new(markets[0].key.clone(), &inst, &first, 0);
+    assert!(fresh.resolve(bare, &inst, &world.seen).is_err());
+
+    // The next slot: the middle leg of each is worth four sets, and one transaction pays all of it to an address above.
+    let notes = splits.each_ref().map(|s| receive(&wallet, &sk, &s.records)[1].1);
+    let hold: Vec<Holding> = (0..2).map(|i| Holding { market: &markets[i], at: ends[i], notes: vec![(notes[i], 1, 4)] }).collect();
+    let moves = redeem_together(&hold, (To::Above([6; 4]), 0), &mine(), P, [8; 32]).unwrap();
+    let Move::Redeem { payout, .. } = &moves[0].0 else { unreachable!() };
+    let salt = payout.salt;
+    let made: Vec<_> = moves.into_iter().zip(&markets).map(|((a, _), m)| m.leg(a, ledger.slot + 1).unwrap()).collect();
+    let legs = made.iter().zip(ends).map(|(m, at)| claimed(at, commitment(&m.after), m.moved)).collect();
+    let t = Transaction { salt, legs, exits: vec![Crossing::value([6; 4], 800)], ..Transaction::default() };
+    run(&mut world, &mut ledger, 0, t, &|_, _| made.iter().map(|m| Proof::Partition(Box::new(m.leg.clone()))).collect()).unwrap();
+    ends.iter().for_each(|k| assert_eq!(ledger.get(k).unwrap().as_vk().unwrap().port, vec![(NATIVE, 0)]));
 }
 
 #[test]
