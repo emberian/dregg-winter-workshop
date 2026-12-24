@@ -61,3 +61,15 @@ test("a one-time key signs one update, and a second only where no batch took the
     await assert.rejects(sign("3", "z"), /older state/);
   } finally { globalThis.fetch = fetched; }
 });
+
+test("a transaction is signed for a test network that the site names, and for no other", async () => {
+  const h = n => "11".repeat(n), kept = new Map([["network", { name: "n", rpc: "https://rpc.example", sequencer: "https://node.example", bridge: h(32), vault: h(32), chain: h(50), instance: h(32), anchor: h(156) }]]);
+  const core = { open() {}, takeJob: () => undefined, call: r => r === "account" ? { address: "me" } : r.review ? { title: "", effects: [], shown: "s", refused: null } : { signedTransaction: "00" } };
+  const wallet = new Wallet(core, { get: async k => structuredClone(kept.get(k)), set: async (k, v) => { kept.set(k, structuredClone(v)); } }, async kind => kind === "intent" ? "s" : true, async () => new Uint8Array());
+  await wallet.create(await backupOf(new Uint8Array(32).fill(1)), "correct horse battery");
+  await wallet.serve("https://site.example", { method: "connect" });
+  const sign = chain => wallet.serve("https://site.example", { method: "sign", account: "me", request: { transaction: { transaction: "00" } }, ...(chain ? { chain } : {}) });
+  await assert.rejects(sign(), /does not say which network/);
+  await assert.rejects(sign("solana:mainnet"), /test networks only/);
+  assert.deepEqual(await sign("solana:devnet"), { signedTransaction: "00" });
+});

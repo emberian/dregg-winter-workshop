@@ -162,7 +162,7 @@ function Verifiers(p: { chain: Chain; session: Session; at: string }) {
         <p class="fine">There is no program here, no way of writing the balances down, and no kind of proof. Those can all be replaced.</p>
       </Panel>
       <Panel title="What checks it now" note="Can be replaced at any time, by whoever can prove that the replacement is as safe.">
-        <Show when={cell()} fallback={<p class="empty">This network has no such account at the moment. You can still check the verifiers below.</p>}>{c => <Facts of={[
+        <Show when={cell()} fallback={<p class="empty">This network has no such account. You can still check the verifiers below.</p>}>{c => <Facts of={[
           ["Verifier", VERIFIERS[c().by.name ?? ""]?.[0] ?? "Another program"], ["How the balances are stored", VERIFIERS[c().by.name ?? ""]?.[1] ?? "Another layout"],
           ["Program", <><Copy text={c().by.digest} what="the program's digest" /> {size(c().by.size)}</>], ["State root", <Copy text={c().root} what="the state's root" />],
           ["Work to check one step", `at most ${count(BigInt(c().by.steps))} machine steps`], ["Trusts", c().by.labels.length ? "Outside checker " + c().by.labels.join(", ") : "Nothing outside"],
@@ -198,7 +198,7 @@ function Circuits(p: { chain: Chain; session: Session; at: string }) {
   return <>
     <h2 class="part">A contract that pays for a cheaper circuit</h2>
     <p class="lead">You can read all of it below. Every node evaluates its circuit for each payment. Whoever has a cheaper circuit that makes the same payments can put it in force, and is paid out of the bounty in the same transaction.</p>
-    <Show when={here()} fallback={<p class="empty">This network has no such contract at the moment.</p>}>{c => <>
+    <Show when={here()} fallback={<p class="empty">This network has no such contract.</p>}>{c => <>
       <div class="columns">
         <Panel title="The contract" side={<Copy text={base58(c().address)} what="the contract's address" />}>
           <Facts of={[["Bounty left", sol(c().bounty)], ["For each constraint row saved", sol(c().reward)], ["Principal", sol(c().principal)], ["Paid out so far", sol(c().released)],

@@ -208,6 +208,7 @@ try {
   assert(ed25519.verify(un(signed.signedTransaction.slice(2, 130)), un(t.message), un(pub)));
   assert.match(said.at(-1), /Transfer\s+1\.234 SOL from .* \(you\) to/);
   assert.match((await ask(page, "transaction", { wire: t.wire, chain: "solana:mainnet" })).error, /test networks only/);
+  assert.match((await ask(page, "transaction", { wire: t.wire })).error, /does not say which network/);
   const refused = async (run, why) => {
     const r = await answering(run, async w => {
       assert.match(await w.locator("h1").textContent(), /This request cannot be signed/);
@@ -216,10 +217,10 @@ try {
     });
     assert.match(r.error, why);
   };
-  await refused(() => ask(page, "transaction", { wire: transaction(pub, fill(32, 66), "00", [0, 1]).wire }), /does not read/);
+  await refused(() => ask(page, "transaction", { wire: transaction(pub, fill(32, 66), "00", [0, 1]).wire, chain: "solana:devnet" }), /does not read/);
   await refused(() => ask(page, "message", t.message), /is a Solana transaction/);
   const deposit = transaction(pub, network.bridge, "21" + le(2_000_000_000n) + fill(32, 5) + fill(18, 0), [0, 2, 1, 1]);
-  await answering(() => ask(page, "transaction", { wire: deposit.wire }), press("Approve"));
+  await answering(() => ask(page, "transaction", { wire: deposit.wire, chain: "solana:devnet" }), press("Approve"));
   assert.match(said.at(-1), /Deposit into SolanaSquared\s+2 SOL/);
 
   // --- Post-quantum legs ---

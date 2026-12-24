@@ -50,7 +50,7 @@ async function approved(wallet: SolanaSquaredWallet, request: Record<string, unk
     : kind === "update" ? await f["solanasquared:oneTime"].sign({ account, update: body as Record<string, unknown> })
     : kind === "name" ? { spend: await f["solanasquared:names"].take({ account, ...taking(body) }) }
     : kind === "piece" ? { spend: await f["solanasquared:pieces"].give({ account, ...giving(body) }) }
-    : kind === "transaction" ? (await f["solana:signTransaction"].signTransaction({ account, transaction: unhex((body as { transaction: string }).transaction) }))[0]
+    : kind === "transaction" ? (await f["solana:signTransaction"].signTransaction({ account, transaction: unhex((body as { transaction: string }).transaction), chain: f["solanasquared:verifyZodaLight"].network()?.rpc.includes("devnet") ? "solana:devnet" : "solana:localnet" }))[0]
     : (await f["solanasquared:signPqLeg"].signPqLeg({ account, request }))[0];
   return encode(answer) as Record<string, unknown>;
 }
