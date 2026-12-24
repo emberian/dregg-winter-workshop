@@ -2613,6 +2613,174 @@ struct Lin<'s, E> {
     tau: &'s [E],
 }
 
+/// Whether [`bit_profiles_by_word`] is less work than [`bit_profiles_by_lane`]. The unit is a product of `E`, and eight
+/// evaluations of a map count four: few on a machine with GFNI, whose maps are small. Without it a map is a table of
+/// `2 ^ 11` elements, and an order that takes many of them pays for the cache as well.
+fn profiles_by_word<E: ChallengeField>(q_ops: &[WordCoefficients<E>], num_words: usize, num_lanes: usize) -> bool {
+    let batches = num_words.div_ceil(64);
+    let (mut entries, mut maps) = (0usize, 0usize);
+    for q in q_ops {
+        let n = if let WordCoefficients::Sparse(row) = q { row.len() } else { num_words };
+        entries += n;
+        maps += n.min(batches);
+    }
+    let by_lane = num_lanes * (32 * maps + 64 * q_ops.len());
+    let by_word = 32 * num_words * num_lanes.div_ceil(64) + 64 * entries;
+    // The estimates are rough: below twice the work the lanes keep the order in which the table lies.
+    if num_lanes < num_words { 2 * by_word < by_lane } else { by_word < by_lane }
+}
+
+/// `s[op][b] = sum_(l, w) eq_l[l] q_ops[op][w] (bit b of word w of lane l)`, lane by lane.
+fn bit_profiles_by_lane<E: ChallengeField>(q_ops: &[WordCoefficients<E>], eq_l: &[E], seg_words: &[u64], wv: usize) -> Vec<Vec<E>> {
+    let (num_lanes, num_words, k_op) = (eq_l.len(), 1usize << wv, q_ops.len());
+    // Lane-outer: transpose 64-word batches per lane with prebuilt 2.5 KiB `WordBitMap`s.
+    let word_batches = num_words.div_ceil(64);
+    let batch_maps: Vec<Vec<(usize, WordBitMap<E>)>> = (0..word_batches)
+        .map(|b| {
+            let lo = b * 64;
+            let take = (num_words - lo).min(64);
+            let mut out = Vec::new();
+            for oi in 0..k_op {
+                if let Some(map) = q_ops[oi].bit_map(lo, take) {
+                    out.push((oi, map));
+                }
+            }
+            out
+        })
+        .collect();
+    par::fold_range(
+        num_lanes,
+        1,
+        || (vec![vec![E::ZERO; 64]; k_op], vec![[E::ZERO; 64]; k_op]),
+        |(mut acc, mut tmp), lane| {
+            let el = eq_l[lane];
+            if el == E::ZERO {
+                return (acc, tmp);
+            }
+            for t in &mut tmp {
+                t.fill(E::ZERO);
+            }
+            let lane_base = lane << wv;
+            for b in 0..word_batches {
+                if batch_maps[b].is_empty() {
+                    continue;
+                }
+                let lo = b * 64;
+                let take = (num_words - lo).min(64);
+                let mut planes = [0u64; 64];
+                let mut or_all = 0u64;
+                for (i, slot) in planes.iter_mut().take(take).enumerate() {
+                    let w = seg_words[lane_base + lo + i];
+                    *slot = w;
+                    or_all |= w;
+                }
+                if or_all == 0 {
+                    continue;
+                }
+                transpose64(&mut planes);
+                for (oi, map) in &batch_maps[b] {
+                    let dst = &mut tmp[*oi];
+                    for c in 0..8usize {
+                        let chunk: &[u64; 8] = planes[8 * c..8 * c + 8].try_into().unwrap();
+                        if chunk.iter().any(|&x| x != 0) {
+                            let ev = map.eval8(chunk);
+                            for i in 0..8 {
+                                dst[8 * c + i] ^= ev[i];
+                            }
+                        }
+                    }
+                }
+            }
+            for oi in 0..k_op {
+                mul_add_slice(el, &tmp[oi], &mut acc[oi]);
+            }
+            (acc, tmp)
+        },
+        |(mut a, tmp), (b, _)| {
+            for (x, y) in a.iter_mut().zip(&b) {
+                for (u, v) in x.iter_mut().zip(y) {
+                    *u ^= *v;
+                }
+            }
+            (a, tmp)
+        },
+    )
+    .0
+}
+
+/// The sums of [`bit_profiles_by_lane`], word by word: a word is folded over the lanes once, for every shift that reads it.
+fn bit_profiles_by_word<E: ChallengeField>(q_ops: &[WordCoefficients<E>], eq_l: &[E], seg_words: &[u64], wv: usize) -> Vec<Vec<E>> {
+    let (num_lanes, num_words, k_op) = (eq_l.len(), 1usize << wv, q_ops.len());
+    let mut word_terms: Vec<Vec<(usize, E)>> = vec![Vec::new(); num_words];
+    for (oi, q) in q_ops.iter().enumerate() {
+        q.for_nonzero(|w, c| word_terms[w].push((oi, c)));
+    }
+    // Word-outer: prebuild 2.5 KiB `WordBitMap`s over 64-lane batches of `eq_l`,
+    // fold each active word `w` into a stack-local `[E; 64]` in L1, and accumulate.
+    let lane_batches = num_lanes.div_ceil(64);
+    let lane_maps: Vec<WordBitMap<E>> = (0..lane_batches)
+        .map(|b| {
+            let lo = b * 64;
+            let take = (num_lanes - lo).min(64);
+            let mut wts = [E::ZERO; 64];
+            wts[..take].copy_from_slice(&eq_l[lo..lo + take]);
+            WordBitMap::new(&wts)
+        })
+        .collect();
+    par::fold_range(
+        num_words,
+        4,
+        || (vec![vec![E::ZERO; 64]; k_op], [E::ZERO; 64]),
+        |(mut acc, mut m_w), w| {
+            if word_terms[w].is_empty() {
+                return (acc, m_w);
+            }
+            m_w.fill(E::ZERO);
+            let mut any = false;
+            for (b, map) in lane_maps.iter().enumerate() {
+                let lo = b * 64;
+                let take = (num_lanes - lo).min(64);
+                let mut planes = [0u64; 64];
+                let mut or_all = 0u64;
+                for (i, dst) in planes.iter_mut().take(take).enumerate() {
+                    let val = seg_words[((lo + i) << wv) | w];
+                    *dst = val;
+                    or_all |= val;
+                }
+                if or_all == 0 {
+                    continue;
+                }
+                any = true;
+                transpose64(&mut planes);
+                for c in 0..8usize {
+                    let chunk: &[u64; 8] = planes[8 * c..8 * c + 8].try_into().unwrap();
+                    if chunk.iter().any(|&x| x != 0) {
+                        let ev = map.eval8(chunk);
+                        for i in 0..8 {
+                            m_w[8 * c + i] ^= ev[i];
+                        }
+                    }
+                }
+            }
+            if any {
+                for &(oi, coeff) in &word_terms[w] {
+                    mul_add_slice(coeff, &m_w, &mut acc[oi]);
+                }
+            }
+            (acc, m_w)
+        },
+        |(mut a, m_w), (b, _)| {
+            for (x, y) in a.iter_mut().zip(&b) {
+                for (u, v) in x.iter_mut().zip(y) {
+                    *u ^= *v;
+                }
+            }
+            (a, m_w)
+        },
+    )
+    .0
+}
+
 /// Coalesced rank-1 shift factorization of `W_step(j, w)` (`j in 0..64`, `w in 0..2^wv`):
 /// `W_step(j, w) = sum_{oi} p_ops[oi][j] * q_ops[oi][w]`.
 struct FactoredWordWeights<E: ChallengeField> {
@@ -2620,8 +2788,6 @@ struct FactoredWordWeights<E: ChallengeField> {
     p_ops: Vec<[E; 64]>,
     /// Per distinct `ShiftOp`: length-`2^wv` word coefficient vector `Q_op[w]`.
     q_ops: Vec<WordCoefficients<E>>,
-    /// Per word `w`: sparse list of `(op_idx, coeff)` with `coeff != 0`.
-    word_terms: Vec<Vec<(usize, E)>>,
 }
 
 /// The flat rows' word coefficients, per distinct shift in increasing packed order:
@@ -2706,7 +2872,6 @@ fn factor_word_step_weights<E: ChallengeField>(
     r_i: &[E],
     scale_data: E,
     gamma: E,
-    transpose: bool,
     lin: Option<Lin<'_, E>>,
 ) -> FactoredWordWeights<E> {
     let layout = RowLayout::from_system(sys);
@@ -2756,7 +2921,7 @@ fn factor_word_step_weights<E: ChallengeField>(
         q_ops.extend(lq);
         jobs.resize_with(q_ops.len(), Vec::new);
     }
-    finish_factored_word_weights(num_words, p_ops, q_ops, &inst_weights, &jobs, transpose, &mut phase)
+    finish_factored_word_weights(num_words, p_ops, q_ops, &inst_weights, &jobs, &mut phase)
 }
 
 /// The distinct shifts of a system's step weights, each numbered in order of first use with its
@@ -2878,7 +3043,6 @@ fn finish_factored_word_weights<E: ChallengeField>(
     mut q_ops: Vec<WordCoefficients<E>>,
     inst_weights: &[Vec<E>],
     jobs: &[Vec<RefJob<E>>],
-    transpose: bool,
     phase: &mut crate::slab::PhaseTimer,
 ) -> FactoredWordWeights<E> {
     // A shift whose terms touch at least an eighth of the words is held dense, filled across the
@@ -2985,15 +3149,7 @@ fn finish_factored_word_weights<E: ChallengeField>(
     }
     phase.lap("step weights: dense shifts");
 
-    // Only the word-outer SIMD path needs the transpose.
-    let mut word_terms = Vec::new();
-    if transpose {
-        word_terms.resize_with(num_words, Vec::new);
-        for (oi, qv) in q_ops.iter().enumerate() {
-            qv.for_nonzero(|w, c| word_terms[w].push((oi, c)));
-        }
-    }
-    FactoredWordWeights { p_ops, q_ops, word_terms }
+    FactoredWordWeights { p_ops, q_ops }
 }
 
 /// Forward evaluation of a `WordSystem`'s three linear constraint matrices `(A, B, C)` on the
@@ -4402,8 +4558,7 @@ impl<E: ChallengeField> WordInner<E> {
         #[cfg(not(feature = "vulkan"))]
         let folded: Option<Vec<E>> = None;
         phase.lap("word inner: lanes folded on the device");
-        let transpose = folded.is_none() && eq_rho_lane.is_some_and(|lanes| lanes.len() >= num_words);
-        let factored = factor_word_step_weights(sys, eq_r_j, r_i, scale_data, gamma, transpose, lin);
+        let factored = factor_word_step_weights(sys, eq_r_j, r_i, scale_data, gamma, lin);
         if crate::slab::trace_enabled() {
             let dense = factored.q_ops.iter().filter(|q| matches!(q, WordCoefficients::Dense(_))).count();
             let entries: usize = factored.q_ops.iter().map(|q| if let WordCoefficients::Sparse(row) = q { row.len() } else { 0 }).sum();
@@ -4450,147 +4605,11 @@ impl<E: ChallengeField> WordInner<E> {
                         .collect()
                 }
                 Some(eq_l) => {
-                    let num_lanes = eq_l.len();
-                    debug_assert_eq!(seg_words.len(), num_lanes * num_words);
-                    if num_lanes < num_words {
-                        // Lane-outer: transpose 64-word batches per lane with prebuilt 2.5 KiB `WordBitMap`s.
-                        let word_batches = num_words.div_ceil(64);
-                        let batch_maps: Vec<Vec<(usize, WordBitMap<E>)>> = (0..word_batches)
-                            .map(|b| {
-                                let lo = b * 64;
-                                let take = (num_words - lo).min(64);
-                                let mut out = Vec::new();
-                                for oi in 0..k_op {
-                                    if let Some(map) = factored.q_ops[oi].bit_map(lo, take) {
-                                        out.push((oi, map));
-                                    }
-                                }
-                                out
-                            })
-                            .collect();
-                        par::fold_range(
-                            num_lanes,
-                            1,
-                            || (vec![vec![E::ZERO; 64]; k_op], vec![[E::ZERO; 64]; k_op]),
-                            |(mut acc, mut tmp), lane| {
-                                let el = eq_l[lane];
-                                if el == E::ZERO {
-                                    return (acc, tmp);
-                                }
-                                for t in &mut tmp {
-                                    t.fill(E::ZERO);
-                                }
-                                let lane_base = lane << wv;
-                                for b in 0..word_batches {
-                                    if batch_maps[b].is_empty() {
-                                        continue;
-                                    }
-                                    let lo = b * 64;
-                                    let take = (num_words - lo).min(64);
-                                    let mut planes = [0u64; 64];
-                                    let mut or_all = 0u64;
-                                    for (i, slot) in planes.iter_mut().take(take).enumerate() {
-                                        let w = seg_words[lane_base + lo + i];
-                                        *slot = w;
-                                        or_all |= w;
-                                    }
-                                    if or_all == 0 {
-                                        continue;
-                                    }
-                                    transpose64(&mut planes);
-                                    for (oi, map) in &batch_maps[b] {
-                                        let dst = &mut tmp[*oi];
-                                        for c in 0..8usize {
-                                            let chunk: &[u64; 8] = planes[8 * c..8 * c + 8].try_into().unwrap();
-                                            if chunk.iter().any(|&x| x != 0) {
-                                                let ev = map.eval8(chunk);
-                                                for i in 0..8 {
-                                                    dst[8 * c + i] ^= ev[i];
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                                for oi in 0..k_op {
-                                    mul_add_slice(el, &tmp[oi], &mut acc[oi]);
-                                }
-                                (acc, tmp)
-                            },
-                            |(mut a, tmp), (b, _)| {
-                                for (x, y) in a.iter_mut().zip(&b) {
-                                    for (u, v) in x.iter_mut().zip(y) {
-                                        *u ^= *v;
-                                    }
-                                }
-                                (a, tmp)
-                            },
-                        )
-                        .0
+                    debug_assert_eq!(seg_words.len(), eq_l.len() * num_words);
+                    if profiles_by_word(&factored.q_ops, num_words, eq_l.len()) {
+                        bit_profiles_by_word(&factored.q_ops, eq_l, seg_words, wv)
                     } else {
-                        // Word-outer: prebuild 2.5 KiB `WordBitMap`s over 64-lane batches of `eq_l`,
-                        // fold each active word `w` into a stack-local `[E; 64]` in L1, and accumulate.
-                        let lane_batches = num_lanes.div_ceil(64);
-                        let lane_maps: Vec<WordBitMap<E>> = (0..lane_batches)
-                            .map(|b| {
-                                let lo = b * 64;
-                                let take = (num_lanes - lo).min(64);
-                                let mut wts = [E::ZERO; 64];
-                                wts[..take].copy_from_slice(&eq_l[lo..lo + take]);
-                                WordBitMap::new(&wts)
-                            })
-                            .collect();
-                        par::fold_range(
-                            num_words,
-                            4,
-                            || (vec![vec![E::ZERO; 64]; k_op], [E::ZERO; 64]),
-                            |(mut acc, mut m_w), w| {
-                                if factored.word_terms[w].is_empty() {
-                                    return (acc, m_w);
-                                }
-                                m_w.fill(E::ZERO);
-                                let mut any = false;
-                                for (b, map) in lane_maps.iter().enumerate() {
-                                    let lo = b * 64;
-                                    let take = (num_lanes - lo).min(64);
-                                    let mut planes = [0u64; 64];
-                                    let mut or_all = 0u64;
-                                    for (i, dst) in planes.iter_mut().take(take).enumerate() {
-                                        let val = seg_words[((lo + i) << wv) | w];
-                                        *dst = val;
-                                        or_all |= val;
-                                    }
-                                    if or_all == 0 {
-                                        continue;
-                                    }
-                                    any = true;
-                                    transpose64(&mut planes);
-                                    for c in 0..8usize {
-                                        let chunk: &[u64; 8] = planes[8 * c..8 * c + 8].try_into().unwrap();
-                                        if chunk.iter().any(|&x| x != 0) {
-                                            let ev = map.eval8(chunk);
-                                            for i in 0..8 {
-                                                m_w[8 * c + i] ^= ev[i];
-                                            }
-                                        }
-                                    }
-                                }
-                                if any {
-                                    for &(oi, coeff) in &factored.word_terms[w] {
-                                        mul_add_slice(coeff, &m_w, &mut acc[oi]);
-                                    }
-                                }
-                                (acc, m_w)
-                            },
-                            |(mut a, m_w), (b, _)| {
-                                for (x, y) in a.iter_mut().zip(&b) {
-                                    for (u, v) in x.iter_mut().zip(y) {
-                                        *u ^= *v;
-                                    }
-                                }
-                                (a, m_w)
-                            },
-                        )
-                        .0
+                        bit_profiles_by_lane(&factored.q_ops, eq_l, seg_words, wv)
                     }
                 }
             }
@@ -6624,6 +6643,45 @@ mod tests {
     }
 
     #[test]
+    fn bit_profiles_are_the_same_by_lane_and_by_word() {
+        let mut rng = XofRng::from_seed([0x5B; 32]);
+        let mut ext = || BinExt(core::array::from_fn(|_| dsig_binfield::GF2_64(rng.next_u64())));
+        let mut chosen = [0; 2];
+        for (wv, lanes) in [(0usize, 1usize), (3, 1), (3, 64), (6, 2), (7, 70), (9, 4), (9, 256)] {
+            let n = 1usize << wv;
+            let q_ops: Vec<WordCoefficients<BinExt>> = (0..if lanes == 256 { 12 } else { 3 })
+                .map(|k| match k % 3 {
+                    0 | 1 => WordCoefficients::Dense(dsig_field::arena::copied(&(0..n).map(|w| if w % 5 == k { BinExt::ZERO } else { ext() }).collect::<Vec<_>>())),
+                    _ => {
+                        let words: Vec<usize> = (0..n).step_by(9).collect();
+                        WordCoefficients::Sparse(SparseRow { values: words.iter().map(|_| ext()).collect(), words })
+                    }
+                })
+                .collect();
+            let eq_l: Vec<BinExt> = (0..lanes).map(|l| if l == 3 { BinExt::ZERO } else { ext() }).collect();
+            // Words of zeros too, which both orders pass over.
+            let words: Vec<u64> = (0..n * lanes).map(|i| if i % 7 < 3 { 0 } else { ext().words()[0].0 }).collect();
+            let want: Vec<Vec<BinExt>> = q_ops
+                .iter()
+                .map(|q| {
+                    let mut s = vec![BinExt::ZERO; 64];
+                    q.for_nonzero(|w, c| {
+                        for (l, &e) in eq_l.iter().enumerate() {
+                            let x = words[l * n + w];
+                            (0..64).filter(|b| x >> b & 1 == 1).for_each(|b| s[b] ^= e * c);
+                        }
+                    });
+                    s
+                })
+                .collect();
+            assert_eq!(bit_profiles_by_lane(&q_ops, &eq_l, &words, wv), want, "{lanes} lanes of {n} words, by lane");
+            assert_eq!(bit_profiles_by_word(&q_ops, &eq_l, &words, wv), want, "{lanes} lanes of {n} words, by word");
+            chosen[profiles_by_word(&q_ops, n, lanes) as usize] += 1;
+        }
+        assert!(chosen.iter().all(|&c| c > 0), "the shapes take both orders: {chosen:?}");
+    }
+
+    #[test]
     fn sparse_shift_rows_stay_sparse_and_match_dense() {
         let mut sys = WordSystem::new(1 << 16);
         for i in 0..64 {
@@ -6632,10 +6690,9 @@ mod tests {
         let beta = BinExt([dsig_binfield::GF2_64(2); 5]);
         let weights = factor_word_step_weights(
             &sys, &[BinExt::ONE; 64], &vec![beta; sys.transparent_row_vars()],
-            BinExt::ONE, BinExt::ONE, false, None,
+            BinExt::ONE, BinExt::ONE, None,
         );
         assert_eq!(weights.q_ops.len(), 64);
-        assert!(weights.word_terms.is_empty());
         assert!(weights.q_ops.iter().all(|q| matches!(q, WordCoefficients::Sparse(_))));
         let mut sparse = std::collections::BTreeMap::new();
         let mut dense = vec![BinExt::ZERO; 128];

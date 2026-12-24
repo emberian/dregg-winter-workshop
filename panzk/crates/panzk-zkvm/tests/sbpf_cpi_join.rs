@@ -4,13 +4,16 @@
 //! checked as one instruction; and the records and callees a verifier must refuse.
 #![cfg(feature = "full")]
 
-use dsig_binfield::BinZkProfile;
+use dsig_binfield::{BinZkProfile, Destination};
 use panzk_zkvm::sbpf_zk_exec::cpi::{
     Account, Callee, Caller, CalleeProof, CpiError, INVOKE_SIGNED_C, INVOKE_SIGNED_RUST, Instr, InstrAccount, Key,
     Outcome, Program, Programs, Reserved, RunProof, SYSTEM_PROGRAM, SbpfCallRecord, Txn, derive_address, execute,
     join, prove_run, run_program, serialize, verify_run,
 };
-use panzk_zkvm::sbpf_zk_exec::{SBPF_MM_HEAP_START as HEAP, SbpfVersion, SbpfZkError, insn, tape_digest};
+use panzk_zkvm::sbpf_zk_exec::{
+    SBPF_MM_HEAP_START as HEAP, SbpfVersion, SbpfZkError, execute_sparse_run, insn, pinned_sbpf_zk_exec_sparse_program, tape_digest,
+};
+use panzk_zkvm::sem_vm::SemHidingPolicy;
 
 const V: SbpfVersion = SbpfVersion::V0;
 /// `TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA` (Lean `SolanaLift.Transfer.programId`).
@@ -153,9 +156,14 @@ fn arguments(heap: &mut Heap, txn: &Txn, instr: &Instr, ask: &Ask<'_>) -> [u64; 
 
 /// A program that writes the structures of `asks`, makes each invocation and returns zero.
 fn invoking(txn: &Txn, instr: &Instr, asks: &[Ask<'_>]) -> Program {
+    invoking_after(vec![], txn, instr, asks)
+}
+
+/// The same after `code`, which falls through.
+fn invoking_after(mut code: Vec<u64>, txn: &Txn, instr: &Instr, asks: &[Ask<'_>]) -> Program {
     let mut heap = Heap::default();
     let calls: Vec<([u64; 5], bool)> = asks.iter().map(|a| (arguments(&mut heap, txn, instr, a), a.c)).collect();
-    let mut code = insn::lddw(1, HEAP).to_vec();
+    code.extend(insn::lddw(1, HEAP));
     for (i, w) in heap.0.chunks(8).enumerate() {
         let w = u64::from_le_bytes(w.try_into().unwrap());
         if w != 0 {
@@ -583,5 +591,83 @@ fn proves_on_the_gpu() {
             "cpi join {profile:?}: CPU {cpu_ms:.1} ms, GPU {gpu_ms:.1} ms; {} commits, {} opens, {} dense sessions, {} zerocheck regions, {} lane folds",
             stats.binpcs_commits, stats.binpcs_opens, stats.dense_sessions_started, stats.zerocheck_regions, stats.lane_folds
         );
+    }
+}
+
+/// A constant-product swap in eight ticks, each quoting `out = y * in / (x + in)` after a 30 basis point fee, and then the
+/// token program's Transfer: a short hook of an exchange.
+fn hook(txn: &Txn, instr: &Instr) -> Program {
+    let mut code = vec![insn::mov64_imm(6, 1_000_000), insn::mov64_imm(7, 2_000_000), insn::mov64_imm(8, 0), insn::mov64_imm(9, 8)];
+    let body = [
+        insn::mov64_imm(2, 5_000),
+        insn::mul64_imm(V, 2, 9_970),
+        insn::div64_imm(V, 2, 10_000),
+        insn::mov64_reg(3, 7),
+        insn::mul64_reg(V, 3, 2),
+        insn::add64_reg(6, 2),
+        insn::div64_reg(V, 3, 6),
+        insn::sub64_reg(7, 3),
+        insn::add64_reg(8, 3),
+        insn::add64_imm(9, -1),
+    ];
+    code.extend(body);
+    code.push(insn::jne_imm(9, 0, -(body.len() as i16) - 1));
+    invoking_after(code, txn, instr, &[token_ask(true)])
+}
+
+/// What the hook's proof costs and where its table's words go. The table is a function of the run alone and takes the least plan
+/// that holds it; a book or a prover that sends it up a size fails here.
+#[test]
+fn a_short_hook() {
+    let (txn, instr) = world();
+    let p = programs(hook(&txn, &instr));
+    let mut callee = |t: &Txn, i: &Instr, u: u64| native(&p, t, i, u);
+    let program = &p.deployed[0].1;
+    let (input, _, _) = run_program(program, &txn, &instr, UNITS, (&p.reserved, Some(&p.rent)), &mut callee).expect("runs");
+    let (trace, _, exec) = execute_sparse_run(&input, program.sparse_image()).expect("the book runs");
+    let book = pinned_sbpf_zk_exec_sparse_program().unwrap();
+    assert!(trace.pcs.len() < 200, "a short hook");
+    println!(
+        "{} instructions, {} words touched, {} arena words, {} hashes, activations {:?}",
+        trace.pcs.len(), trace.slots.len(), exec.arena_words.len(), exec.hash_ops.len(), exec.activation_counts
+    );
+    let layout = book.zk_layout(&exec).unwrap();
+    let mut parts: Vec<(usize, String)> = layout
+        .segments()
+        .iter()
+        .map(|g| {
+            let region = g.name.strip_prefix('r').and_then(|k| k.parse::<usize>().ok()).map_or("", |k| book.regions()[k].name.as_str());
+            (layout.segment_data_bits(layout.id(&g.name).unwrap()) / 64, format!("{} {region}", g.name))
+        })
+        .collect();
+    parts.sort();
+    for (words, name) in parts.iter().rev() {
+        println!("  {words:>6} words  {name}");
+    }
+    for profile in [BinZkProfile::Everyday80, BinZkProfile::Standard128] {
+        let s = book.zk_opening_shape(&exec, &SemHidingPolicy::new(profile, Destination::Offchain)).unwrap();
+        println!(
+            "{profile:?}: table 2^{} bits, rate 1/2^{}, {} queries; {} words of table, {} of masks, room for {}",
+            s.params.bit_vars, s.params.log_inv_rate, s.params.queries, s.data_words, s.bank_words, s.caller_words
+        );
+        assert!(s.params.bit_vars <= 25, "the hook's table went up a size");
+        let mut best = [f64::MAX; 3];
+        for i in 0..3 {
+            let mut t = std::time::Instant::now();
+            let mut lap = |k: usize| {
+                best[k] = best[k].min(t.elapsed().as_secs_f64() * 1e3);
+                t = std::time::Instant::now();
+            };
+            execute_sparse_run(&input, program.sparse_image()).unwrap();
+            lap(0);
+            let (run, out) = prove_run(&p, &txn, &instr, UNITS, profile, [i; 32]).expect("proves");
+            lap(1);
+            assert_eq!(verify_run(&p, &txn, &instr, UNITS, profile, &run).expect("verifies"), out);
+            lap(2);
+            if i == 0 {
+                println!("  {} bytes", run.proof.proof_byte_len());
+            }
+        }
+        println!("  execute {:.1} ms, prove {:.1} ms, verify {:.1} ms", best[0], best[1], best[2]);
     }
 }
