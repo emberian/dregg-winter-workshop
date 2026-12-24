@@ -45,7 +45,7 @@ Every name begins with `solana_squared_` and has the label `role`.
 | `vault_operator_convicted`, `equivocation_seen` | 1 |
 | `wal_bytes` | the disk is filling |
 
-Watch the payer's balance too: `payer.key` settles, and lends Solana the account of each check. Also count batches against `--max-seqs`.
+Watch the payer's balance too: `payer.key` settles, and lends Solana the account of each check. Also watch `epoch_ends` in `/status`: around that batch the committee hands over, and a quorum of it has to be up.
 
 ## What it costs
 

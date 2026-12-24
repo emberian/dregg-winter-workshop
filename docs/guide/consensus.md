@@ -80,12 +80,20 @@ A node writes what it promises, votes, releases or signs to `wal/`, with `fsync`
 
 ## Handing over
 
-A committee has keys for `--max-seqs` batches. The next committee takes over by a quorum's signatures of its entry, which `HANDOFF` checks on Solana.
+A committee has keys for the batches of one epoch: `--max-seqs`, or `--first-epoch` for the first. The next entry takes over by a quorum's signatures, which `HANDOFF` checks on Solana.
+
+**The nodes do this by themselves.** While an epoch runs, each member makes its keys of the next one from a new secret, and batches carry them to everybody. When Solana has settled the epoch's last batch, each member loses the secret of the epoch that is over and signs the next entry, and the sequencer sends a quorum's signatures to Solana. The roster stays the manifest's. In a node's `/status`, `epoch_ends` is the first number of the next epoch and `next_entry_signed_by` the members who have signed. That every batch settles under the committee that signed it, across any number of hand-overs, is `CommitteeHandover.settled_by_its_own_roster`, proved of the model.
+
+The new secrets are in `wal/committee-<n>/epoch-secrets`, so a copy of `keys` does not bring them back. A member that lost its directory makes new keys, and votes again once a batch has brought them.
+
+Two things are not built: a hand-over to another roster, and one where stakers certify.
+
+By hand, for a member whose node is down:
 
 ```sh
 solana-squared hand-over --config <dir>/committee-0.toml --entry-hex <the next committee's entry>
 ```
 
-Run it for a member whose node is down. In this order it makes the entry durable, writes the member's seed over, and signs. The member votes on nothing more of the epoch and opens no order of it. Asked again, it signs the same entry again. It refuses while Solana may still settle a batch whose header the member signed.
+In this order it makes the entry durable, writes the member's seed over, and signs. The member votes on nothing more of the epoch and opens no order of it. Asked again, it signs the same entry again. It refuses while Solana may still settle a batch whose header the member signed.
 
-The signatures of a quorum then go to Solana. No node sends that instruction by itself, and the public Devnet network has not handed over yet.
+A new vault on Devnet handed over for the first time on 23 December 2026, two seconds after Solana had settled the last batch of its first epoch.

@@ -13,11 +13,12 @@ Decide these. The vault keeps them for good.
 | `--lease-slots` | 100 | Slots of Solana the operator has for the next batch. On a cluster use far more: the Devnet network has 216,000, about a day |
 | `--wind-slots` | 216,000 | Slots past the lease after which anybody may freeze the vault for good. Longer than any outage you mean to survive. Devnet has 6,480,000, about a month |
 | `--unbond-slots` | 50 | Slots a bond waits before its operator has it back |
-| `--max-seqs` | 256 | Batches that the committee has keys for. Devnet has 131,072 |
+| `--max-seqs` | 256 | Batches of an epoch, for which the committee makes keys. Devnet has 16,384 |
+| `--first-epoch` | `--max-seqs` | Batches of the first epoch, if it is to have another number. Devnet has 64 |
 | `--slot-len` | 5 | Solana's slots in one of the ledger's |
 | `--no-pool` | off | Begin without a public pool, shielded notes and faucet. What they hold has no holder that can leave a frozen vault |
 
-**The committee's keys run out.** Each batch uses one. When `--max-seqs` batches are done, the committee has to hand over to a next one or the network ends. Plan for that before you open the vault. See [Handing over](consensus.md#handing-over).
+**The committee renews its keys.** Each batch uses one. When the batches of an epoch are done, the committee hands over to itself with new keys. A quorum of the members has to be up for that, or nothing more settles until it is. A short first epoch shows early that it works. See [Handing over](consensus.md#handing-over).
 
 ## Open the vault
 
@@ -38,7 +39,7 @@ solana -ud -k <deployer.json> program deploy --program-id <program.json> \
 solana-squared keygen --out-dir <dir> --l1-rpc-url https://api.devnet.solana.com \
   --program-id <program address> --execution l1-proof --no-pool --provers 1 \
   --lease-slots 216000 --unbond-slots 216000 --wind-slots 6480000 \
-  --max-seqs 131072 --ticket-bits 0 --public-url https://<host>/node
+  --max-seqs 16384 --first-epoch 64 --ticket-bits 0 --public-url https://<host>/node
 
 # 3. The token, the sealed verifier key, the vault and the bond.
 #    It looks before each step, so run it again after an error.
