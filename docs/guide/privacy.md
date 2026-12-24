@@ -1,18 +1,19 @@
 # Privacy, path by path
 
-Solana² does not have one privacy setting. What a payment shows depends on the kind of account it moves through and on how it reaches the network. A network settled by proof, as the public Devnet one is, has public accounts only.
+Solana² does not have one privacy setting. What a payment shows depends on the kind of account it moves through and on how it reaches the network. The public Devnet network, as it runs today (24 December 2026), has public accounts only.
 
 ## Who sees what
 
 | Path | Everybody sees | Hidden from everybody | Who sees more |
 |---|---|---|---|
 | Public account | balance, amounts, who paid whom, when | nothing | |
-| Shielded pool, `DRGPOOL5` notes | that the pool moved, when, the nullifiers and new commitments, what went to or from the public pool | the owner, the amount of a note, which note was spent | whoever clears a batch of offers sees the offers |
+| Shielded pool, `DRGPOOL5` notes | that the pool moved, when, the nullifiers and new commitments, what went to or from the public pool | the owner, the amount of a note, which note was spent | whoever makes or checks a batch of offers sees the offers, and what each was paid |
 | Sealed order | who sent it, its fees, its size, the round it is for | what it asks, until its batch is locked | nobody before `t` members release their keys |
-| Child ledger with a private leg | that its parent account moved, and by how much | its accounts and payments | whoever runs the child |
+| Child ledger with a private leg | that its parent account moved, and by how much; how many actions and how many program runs its batch had, and how long each run was, which tells programs apart | its accounts, payments and programs | whoever runs the child |
 | Handle, `@name` | the digest of the name, that an entry exists | the name in the transaction | anybody who guesses the name can test the guess |
 | Generative piece | its picture or an encryption of it, digests, that it was minted or changed hands, when | the seed, the rules, the holder, the traits | the holder: the picture and the traits. A former holder keeps them |
-| Request to a node | nothing | | the node: your address and what you asked |
+| Request to a node | nothing | | the node: your IP address and what you asked |
+| Request to Solana's RPC | nothing | | whoever runs that RPC: your IP address and your wallet's Solana address |
 
 ## Public accounts
 
@@ -28,7 +29,8 @@ Things to know:
 
 * **A swap shows its net amount.** Offers cross with each other at one price, and the rest goes to the public pool as one order. A single offer in a batch is therefore visible in the pool's reserves.
 * **The clearer learns the offers** and cannot take from them (`ShieldedPublicLiquidity.every_owner_is_paid`).
-* **An exit names its address and amount** on Solana.
+* **An exit names its address and amount** on Solana. Solana pays it when somebody asks, and shows who asked beside it. If your own wallet asks, everybody sees that the note was yours. Let whoever is paid ask, or the network where it does.
+* **A note begins in the open.** Everybody sees which public account paid for a note and how much is in it, or that the faucet made it. What is hidden is when it is spent, and where that goes.
 * **Few users hide little.** The set you hide in is the notes of the account.
 * **That the proof tells nothing more is argued, and proved only of a model.** Lean proves that a masked opening shows the same for any two witnesses, for a model of the opening under conditions on its masks. That the prover you run is that model is not proved; it checks the conditions each time it makes a proof.
 
@@ -37,6 +39,8 @@ Things to know:
 A spend is routed into one block of each level of a ladder of epochs. When a block's last epoch ends, a validator keeps only the root of its tree. A wallet shows that a note was not spent by one opening for each block between the note's birth and a recent horizon. A note younger than `2^m` epochs needs at most `2m` openings, for `m` up to the ladder's 8 levels (`RoutedNullifiers.cover_length_le`), and one more for each 256 epochs of its age after that (`cover_length_any`), and a note is spent once (`RoutedNullifiersStep.history_unique_spends`).
 
 A node answers with those openings at `POST /light/routed-nullifier`. The request names the nullifier key, so ask your own node, or [through relays](operating.md#hide-who-asks).
+
+The wallet of the web app does not do this yet. It reads every note's record and every nullifier from `GET /state` each time, and looks through them itself. The node does not learn which are yours by that. The answer has about 3.3 KB for each note and grows with all of them.
 
 ### Many addresses, one secret
 
@@ -65,4 +69,6 @@ A presentation shows the attributes that the venue asks to see, a tag for the ve
 
 ## What the network layer shows
 
-Without further steps, a node sees your IP address beside your request. `onion-gateway` sends requests through two relays: the first knows you and not the request, the second knows the node and not you. Somebody who watches both can match requests by time. Nobody runs such relays for the Devnet network, so its operator sees your address.
+Without further steps, a node sees your IP address beside your request. `onion-gateway` sends requests through two relays: the first knows you and not the request, the second knows the node and not you. Somebody who watches both can match requests by time. Nobody runs such relays for the Devnet network, so its operator sees your IP address.
+
+The relays carry requests to a node and nothing else. The wallet asks Solana's RPC itself: for the balance of its own Solana address and the state of the vault, about once a batch while its page is open. So `api.devnet.solana.com` sees your IP address beside your wallet's Solana address, with a gateway or without one. A VPN or Tor hides the IP address from it.

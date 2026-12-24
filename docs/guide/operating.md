@@ -183,7 +183,7 @@ node_addr = "<node>:7103"
 node_key_hex = "<the key that onion-key printed>"
 ```
 
-Each address has to be written as the hop before it has it in `--allow-next`. Point the wallet at the gateway's address. The node remembers the requests of the last minutes, so that none is played again, and at most 65,536: whoever sends that many shuts this door for the others until those are old. Nothing limits a sender, because nobody knows who sends.
+Each address has to be written as the hop before it has it in `--allow-next`. Point the wallet at the gateway's address. It still asks Solana's RPC itself, which sees its IP address and its Solana address ([Privacy](privacy.md#what-the-network-layer-shows)). The node remembers the requests of the last minutes, so that none is played again, and at most 65,536: whoever sends that many shuts this door for the others until those are old. Nothing limits a sender, because nobody knows who sends.
 
 ## Upgrade
 
