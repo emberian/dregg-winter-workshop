@@ -1763,14 +1763,19 @@ pub async fn spawn_daemon_with_shutdown(cfg: RoleConfig, manifest: NetworkManife
     let (gpu, profile, prover_id, prover_core) = (cfg.gpu, manifest.bin_profile(), cfg.prover_id.unwrap_or(0), core_tx.clone());
     thread("ssq-prover", &ended_tx, move || {
         while let Ok(job) = prover_rx.recv() {
-            match execute_prover_job(&job, profile, prover_id, gpu) {
+            let (what, start) = (crate::prove::name_of(&job), Instant::now());
+            let came = match execute_prover_job(&job, profile, prover_id, gpu) {
                 Ok(out) => {
-                    if prover_core.blocking_send(CoreCmd::Event(NodeIn::ProverCompleted(out))).is_err() {
-                        return;
-                    }
+                    println!("[{}] {what}: proved in {:.1} s", role.as_str(), start.elapsed().as_secs_f64());
+                    NodeIn::ProverCompleted(out)
                 }
-                // Its lease runs out, and the sequencer gives it to another.
-                Err(e) => eprintln!("[{}] a proof was not made: {e}", role.as_str()),
+                Err(e) => {
+                    eprintln!("[{}] {what}: not proved: {e}", role.as_str());
+                    NodeIn::ProverFailed { job_id: job.id() }
+                }
+            };
+            if prover_core.blocking_send(CoreCmd::Event(came)).is_err() {
+                return;
             }
         }
     })?;

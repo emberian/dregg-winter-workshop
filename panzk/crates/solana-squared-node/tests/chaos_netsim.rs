@@ -1468,6 +1468,30 @@ fn one_broken_promise_costs_the_bond_though_the_watchtower_forgets_and_l1_moves_
 
 // --- Leases ---
 
+/// Proofs that take longer than any lease, on a machine that is busy, are each made once and by one prover, who asks for no other meanwhile.
+#[test]
+fn a_proof_that_takes_long_is_made_once() {
+    let c = cluster((4, 1), |_| ());
+    let mut s = Sim::new(&c, 5, 0, None);
+    s.held.extend([PeerId::Prover(0), PeerId::Prover(1)]);
+    s.until("a first look at L1", 5_000, |s| s.open() == Some(0));
+    for k in 0..2 {
+        s.until("a draft", 30_000, |s| s.open() == Some(k));
+        let a = s.pay(&user(k as usize), recipient(0x50), SOL, 0);
+        s.submit(a);
+    }
+    s.until("both provers at work", 30_000, |s| s.kept.len() == 2);
+    s.run(200_000);
+    let made: Vec<(PeerId, u64)> = s.kept.iter().map(|(p, o)| if let ProverOutput::OffchainStepBatch { seq, .. } = o { (*p, *seq) } else { panic!("a batch's proof") }).collect();
+    assert_eq!(made.iter().map(|m| m.1).collect::<BTreeSet<_>>(), BTreeSet::from([0, 1]));
+    assert!(made.len() == 2 && made[0].0 != made[1].0, "{made:?}");
+    s.held.clear();
+    for (by, output) in std::mem::take(&mut s.kept) {
+        s.feed(by, NodeIn::ProverCompleted(output));
+    }
+    s.until("both on L1", 60_000, |s| s.vault().seq >= 2);
+}
+
 /// A prover that is gone loses its job when its lease is over, however often it asks for it before; one that sends something else than a proof
 /// loses it at once. Both are passed over while others ask, and the batch goes on by the first honest one.
 #[test]
@@ -1491,7 +1515,15 @@ fn a_prover_holds_a_job_no_longer_than_its_lease() {
         }
     }
     let same = |a: &ProverJob, b: &ProverJob| serde_json::to_value(a).unwrap() == serde_json::to_value(b).unwrap();
-    let (job, leased) = (job.expect("a job"), s.now);
+    let (job, begun) = (job.expect("a job"), s.now);
+    // As long as it says that it is at it, nobody else is given it.
+    while s.now < begun + 90_000 {
+        s.run(5_000);
+        tell(&mut s, PeerId::Prover(9), WireMsg::AtProverJob { prover_id: 9 }).unwrap();
+        assert!(!poll(&mut s, 8).is_some_and(|j| same(&j, &job)));
+    }
+    tell(&mut s, PeerId::Prover(6), WireMsg::AtProverJob { prover_id: 9 }).unwrap_err();
+    let leased = s.now;
     // The one that has it asks again and again; the lease goes on as it was.
     while s.now < leased + 28_000 {
         s.run(1_000);

@@ -76,6 +76,7 @@ What a node answers. A wallet asks a light client, which answers reads itself an
 | `chain`, `final_blocks` | With many producers: length, slot, epoch, density, tip, and how many blocks are final |
 | `l1` | When Solana last answered, actions taken and refused, the last refusal, what it is doing |
 | `next_seq`, `next_slot`, `waiting`, `unsettled` | The sequencer's queue |
+| `proving` | The jobs that provers have in hand: `what` (`committee`, `alone`, `child`, `fold` or `root`), the batches `first` to `last`, the numbers of the `provers`, and `for_ms` |
 | `slot_orders` | What a sender of a sealed order needs, or `null` |
 | `purse` | Batches that it still gives, and when the next one is there |
 | `promised_lamports`, `headroom_lamports`, `load_bps` | What its bond covers |

@@ -60,6 +60,11 @@ impl Task {
         }
     }
 
+    /// For the status.
+    pub fn name(&self) -> &'static str {
+        ["committee", "alone", "child", "fold", "root"][self.kind()]
+    }
+
     fn kind(&self) -> usize {
         match self {
             Task::Committee(_) => 0,

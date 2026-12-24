@@ -2416,6 +2416,10 @@ pub enum WireMsg {
     PollProverJob {
         prover_id: u32,
     },
+    /// The prover is still at the job that the sequencer gave it last, so nobody else needs to make that proof.
+    AtProverJob {
+        prover_id: u32,
+    },
     ProverJobAssigned {
         job: Option<ProverJob>,
     },
@@ -2497,6 +2501,14 @@ pub enum ProverJob {
         #[serde(with = "crossings")]
         exits: Vec<Crossing>,
     },
+}
+
+impl ProverJob {
+    pub fn id(&self) -> u64 {
+        match self {
+            Self::OffchainStepBatch { job_id, .. } | Self::L1TransparentSpan { job_id, .. } | Self::PermissionlessDaFallback { job_id, .. } | Self::Child { job_id, .. } | Self::Fold { job_id, .. } | Self::Root { job_id, .. } => *job_id,
+        }
+    }
 }
 
 /// Words as base64 of their bytes: a proof for L1 has thirty thousand.

@@ -58,7 +58,7 @@ An empty batch takes as long as a full one. How much faster more cores make it w
 
 ## What a prover can do wrong
 
-The sequencer checks a proof as the committee and Solana do. The worst that one of the operator's provers can do is waste its own lease, and then it is passed over for that batch while others ask. A stranger's lease keeps nobody out. A lease does not get longer by asking again.
+The sequencer checks a proof as the committee and Solana do. The worst that one of the operator's provers can do is waste its own lease, and then it is passed over for that batch while others ask. A stranger's lease keeps nobody out. A lease does not get longer by asking again. The operator's own provers say while they are at a proof, and keep it as long as they do, for ten minutes at most: so a proof that takes long on a busy machine is not made twice. `proving` in the sequencer's `/status` has the jobs that provers have in hand.
 
 A batch of a vault that takes proofs has two to be made: one that the committee checks before it signs, and one for Solana. The sequencer lends both at once, so two provers make them side by side, and the batch settles sooner by the shorter of the two. One prover makes them one after the other, and does not wait for the certificate between them.
 

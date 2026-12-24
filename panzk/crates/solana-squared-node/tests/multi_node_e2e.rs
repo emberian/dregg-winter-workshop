@@ -294,12 +294,19 @@ impl Net {
     /// Wait until every batch there is settled on L1 and known at the gateway, and no deposit waits: the number of the next batch and
     /// its slot.
     fn still(&self) -> (u64, u64) {
-        until("the network to come to rest", || {
+        let begun = Instant::now();
+        loop {
             let (s, l1) = (self.status(), self.see());
             let next = num(&s["next_seq"]);
             let seen = num(&ask("GET", &format!("{}/state", self.gateway), None).unwrap()["batches"]);
-            (l1.seq == next && l1.inbox == l1.deposits_total_count && seen == next).then(|| (next, num(&s["next_slot"])))
-        })
+            if l1.seq == next && l1.inbox == l1.deposits_total_count && seen == next {
+                return (next, num(&s["next_slot"]));
+            }
+            // What it waits for is said by the sequencer, and what each proof took is in the provers' logs.
+            let waits = || format!("batch {next} is next, L1 has {} and the gateway {seen}; {} of {} entries are taken in; it waits for {}, proves {} and joins {}", l1.seq, l1.inbox, l1.deposits_total_count, s["standing"], s["proving"], s["together"]);
+            assert!(begun.elapsed() < PATIENCE, "the network to come to rest: not in {PATIENCE:?}: {}", waits());
+            std::thread::sleep(Duration::from_millis(40));
+        }
     }
 
     /// Submit what `make` makes for the slot of the next batch, again if the batch went without it, and wait until it is settled.

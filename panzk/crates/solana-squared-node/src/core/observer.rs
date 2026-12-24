@@ -29,14 +29,18 @@ const TIMES: u32 = 4;
 const RESCUE: u64 = 1_500;
 /// The number of the job in which a prover proves a batch by itself.
 const OWN_JOB: u64 = 1 << 63;
+/// For how long a prover says that it is still at a job. No proof takes so long on a machine that is any use for it, so after that another may have the job.
+const LONGEST_PROOF_MS: u64 = 600_000;
 
 // --- The prover ---
 
 /// Takes jobs from the sequencer one at a time. Anybody may settle what the committee certified, and when who made a batch does not ([`RESCUE`]), a prover does.
 pub(super) struct Worker {
     id: u32,
-    /// The job at hand and since when.
+    /// The job at hand and since when. It is that until the thread that proves says what came of it: a second one would wait behind the first.
     busy: Option<(u64, u64)>,
+    /// When it last said to who gave it the job that it is at it.
+    said_ms: u64,
     /// The last result, for a sequencer that did not get it.
     done: Option<(u64, WireMsg)>,
     asked_ms: Option<u64>,
@@ -53,15 +57,9 @@ pub(super) struct Worker {
     proved: Option<(u64, L1Action)>,
 }
 
-fn job_id(j: &ProverJob) -> u64 {
-    match j {
-        ProverJob::OffchainStepBatch { job_id, .. } | ProverJob::L1TransparentSpan { job_id, .. } | ProverJob::PermissionlessDaFallback { job_id, .. } | ProverJob::Child { job_id, .. } | ProverJob::Fold { job_id, .. } | ProverJob::Root { job_id, .. } => *job_id,
-    }
-}
-
 impl Worker {
     pub(super) fn new(id: u32) -> Self {
-        Worker { id, busy: None, done: None, asked_ms: None, asked: 0, of: PeerId::Sequencer, strips: BTreeMap::new(), waits: None, rescue: None, proved: None }
+        Worker { id, busy: None, said_ms: 0, done: None, asked_ms: None, asked: 0, of: PeerId::Sequencer, strips: BTreeMap::new(), waits: None, rescue: None, proved: None }
     }
 
     pub(super) fn status(&self) -> Value {
@@ -70,9 +68,11 @@ impl Worker {
 
     pub(super) fn tick(&mut self, c: &mut Common) -> Result<Effects, String> {
         let mut out = self.rescue(c)?;
-        // A job that nothing came of is given up when the sequencer has long given it to another.
-        if self.busy.is_some_and(|(_, since)| c.now_ms.saturating_sub(since) > 2 * super::sequencer::lease_ms(c)) {
-            self.busy = None;
+        // However long it takes here, it is not to be made twice.
+        let at_it = self.busy.is_some_and(|(id, since)| id & OWN_JOB == 0 && c.now_ms.saturating_sub(since) < LONGEST_PROOF_MS);
+        if at_it && c.now_ms.saturating_sub(self.said_ms) >= super::sequencer::lease_ms(c) / 4 {
+            self.said_ms = c.now_ms;
+            out.push(send(self.of, WireMsg::AtProverJob { prover_id: self.id }));
         }
         if self.busy.is_none() && self.asked_ms.is_none_or(|t| c.now_ms.saturating_sub(t) >= c.poll_ms) {
             self.asked_ms = Some(c.now_ms);
@@ -171,6 +171,13 @@ impl Worker {
         Ok(vec![send(self.of, msg)])
     }
 
+    /// Nothing came of the job `id`. Whoever gave it gives it to another when the lease is over, and to this one again if it asked before that.
+    pub(super) fn on_failed(&mut self, c: &Common, id: u64) {
+        if self.busy.take_if(|b| b.0 == id).is_some() {
+            self.asked_ms = Some(c.now_ms + super::sequencer::lease_ms(c));
+        }
+    }
+
     pub(super) fn on_msg(&mut self, c: &mut Common, from: PeerId, msg: WireMsg) -> Result<Effects, String> {
         match msg {
             WireMsg::ProverJobAssigned { job: None } => Ok(vec![]),
@@ -178,14 +185,14 @@ impl Worker {
                 if !matches!(from, PeerId::Sequencer | PeerId::Producer(_)) {
                     return Err("jobs are the sequencer's to give".into());
                 }
-                let id = job_id(&job) & !OWN_JOB;
+                let id = job.id() & !OWN_JOB;
                 if let Some((_, msg)) = self.done.as_ref().filter(|d| d.0 == id) {
                     return Ok(vec![send(from, msg.clone())]);
                 }
                 if self.busy.is_some() {
                     return Ok(vec![]);
                 }
-                (self.busy, self.of) = (Some((id, c.now_ms)), from);
+                (self.busy, self.said_ms, self.of) = (Some((id, c.now_ms)), c.now_ms, from);
                 Ok(vec![NodeEffect::RunProverJob(job)])
             }
             WireMsg::PublishDaStrip { .. } => {

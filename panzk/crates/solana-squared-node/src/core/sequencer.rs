@@ -759,6 +759,10 @@ impl Sequencer {
                 "pairs": s.com.rules().pairs, "key_set_bytes": s.key_set(), "sealed_across_rounds": s.seals_twins(),
             })),
             "prices": { "byte": self.prices.byte, "bit": self.prices.bit, "margin": self.prices.margin },
+            "proving": self.lent.iter().filter(|l| l.1.is_lent()).map(|(t, l)| {
+                let by: Vec<Lease> = l.own.iter().chain(&l.strangers).copied().collect();
+                json!({ "what": t.name(), "first": t.first(), "last": t.last(), "provers": by.iter().map(|b| b.to).collect::<Vec<_>>(), "for_ms": by.iter().map(|b| c.now_ms.saturating_sub(b.since)).max() })
+            }).collect::<Vec<_>>(),
             "together": self.roots.as_ref().map(|r| {
                 let (joined, proved, proofs, root) = r.told();
                 json!({ "joined": joined, "proved": proved, "proofs": proofs, "root": root.map(|(first, last, made)| json!({ "first": first, "last": last, "made": made })) })
@@ -2127,9 +2131,7 @@ impl Sequencer {
         }
         let tasks = self.tasks(c)?;
         self.lent.retain(|t, _| tasks.contains(t));
-        let pace = self.roots.as_ref().map(|r| r.pace);
-        // A fold takes longer than what a lease was for. Whoever has one that is over may still bring it.
-        let lease = |t: &Task| lease_ms(c).max(pace.map_or(0, |p| 2 * p.of(t)));
+        let lease = self.leases(c);
         self.lent.iter_mut().for_each(|(t, l)| l.expire(now, lease(t)));
         let first = |may: &dyn Fn(&Lent) -> bool| tasks.iter().find(|t| self.lent.get(*t).map_or_else(|| may(&Lent::default()), may)).copied();
         let asked = |t: &Task| self.lent.get(t).map_or(0, |l| l.asked);
@@ -2143,6 +2145,23 @@ impl Sequencer {
         let Some(t) = t else { return Ok(vec![send(from, WireMsg::ProverJobAssigned { job: None })]) };
         self.lent.entry(t).or_default().lend(id, now, now + lease(&t));
         Ok(vec![send(from, WireMsg::ProverJobAssigned { job: self.job_of(c, &t) })])
+    }
+
+    /// For how long a job is given to a prover that says nothing more. A fold takes longer than what a lease was for. Whoever has one that is over may still bring it.
+    fn leases(&self, c: &Common) -> impl Fn(&Task) -> u64 + use<> {
+        let (least, pace) = (lease_ms(c), self.roots.as_ref().map(|r| r.pace));
+        move |t| least.max(pace.map_or(0, |p| 2 * p.of(t)))
+    }
+
+    /// The prover `id` is still at what it has a lease on, so the lease goes on.
+    fn still_at(&mut self, c: &Common, id: u32) {
+        let lease = self.leases(c);
+        self.provers.insert(id, c.now_ms);
+        for (t, l) in &mut self.lent {
+            if let Some(o) = l.own.as_mut().filter(|o| o.to == id) {
+                o.until = o.until.max(c.now_ms + lease(t));
+            }
+        }
     }
 
     /// Whether a proof of `t` by `by` is looked at.
@@ -2574,6 +2593,10 @@ impl Sequencer {
             WireMsg::TicketKeyReply { member, key_wire_hex } => self.on_key(c, wal, from, member, &key_wire_hex),
             WireMsg::HeaderSignatureReply { member, seq, signature_hex, after_signature_hex, .. } => self.on_signature(c, from, member, seq, [&signature_hex, &after_signature_hex]),
             WireMsg::PollProverJob { prover_id } if from == PeerId::Prover(prover_id) => self.assign(c, from, prover_id),
+            WireMsg::AtProverJob { prover_id } if from == PeerId::Prover(prover_id) => {
+                self.still_at(c, prover_id);
+                Ok(vec![])
+            }
             WireMsg::SubmitProverOutput { output } => match from {
                 PeerId::Prover(by) => self.on_output(c, by, output),
                 _ => Err("proofs come from provers".into()),

@@ -173,6 +173,8 @@ pub enum NodeIn {
     L1Refused { first: u64, last: u64 },
     /// Prover worker job completion (local worker thread/GPU or remote worker callback).
     ProverCompleted(ProverOutput),
+    /// No proof came of the job of this number.
+    ProverFailed { job_id: u64 },
     /// The proof that [`NodeEffect::ProveSlot`] asked for.
     SlotProved { seq: u64, slot: u64, proof: Result<SlotProof, String> },
     /// The keys that [`NodeEffect::MakeKeys`] asked for.
@@ -1818,6 +1820,12 @@ impl NodeCore {
                 Role::Prover(w) => w.on_output(c, output),
                 _ => Ok(vec![]),
             },
+            NodeIn::ProverFailed { job_id } => {
+                if let Role::Prover(w) = &mut self.of {
+                    w.on_failed(c, job_id);
+                }
+                Ok(vec![])
+            }
             NodeIn::SlotProved { seq, slot, proof } => match &mut self.of {
                 Role::Sequencer(s) => s.on_slot_proved(c, wal, seq, slot, proof),
                 _ => Ok(vec![]),
