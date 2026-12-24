@@ -461,10 +461,21 @@ def BlockS.log (B : BlockS) (w : Nat → BitVec 64) : List Ent :=
      (B.acct i).slotsOf w (insOf B.nIns),
      ⟨(B.acct i).nA w (insOf B.nIns), (B.acct i).bA w (insOf B.nIns), (B.acct i).cA w (insOf B.nIns)⟩)
 
-/-- What an accepted state circuit says of its public words. -/
+/-- **The openings spell the shape.** The state trie before and after are the shape's trees with
+hole references `hr` and leaves `lfB`, `lfA` (`OT.build`), and each touched account's storage tries
+before and after are its storage shape's trees with the same hole references (`optBuild`). -/
+def BlockS.Spells (B : BlockS) (L : List AcctLog) (P P' : Node) : Prop :=
+  ∃ (hr : Nat → Raw) (lfB lfA : Nat → Node) (sB sA : StorS → Nat → Node),
+    P = B.tB.build hr lfB ∧ P' = B.tA.build hr lfA ∧
+    L.map (·.sto) = B.touched.map fun i =>
+      (B.acct i).sto.map fun T => (optBuild hr (sB T) T.tB, optBuild hr (sA T) T.tA)
+
+/-- What an accepted state circuit says of its public words: the openings, which spell the shape
+(`BlockS.Spells`), and their log. -/
 def StateOk (B : BlockS) (w : Nat → BitVec 64) (pubIo : List (BitVec 64)) : Prop :=
   ∃ (L : List AcctLog) (P P' : Node), Opened (pubBytes pubIo 0) P L ∧ Closed P P' L ∧
-    rootOf P' = pubBytes pubIo 1 ∧ before L = (B.log w).flatMap entBefore ∧ after L = (B.log w).flatMap entAfter
+    rootOf P' = pubBytes pubIo 1 ∧ before L = (B.log w).flatMap entBefore ∧
+    after L = (B.log w).flatMap entAfter ∧ B.Spells L P P'
 
 theorem touched_mem {B : BlockS} {i : Nat} (h : i ∈ B.touched) : i < B.accts.length ∧ (B.acct i).extra = false := by
   simp only [BlockS.touched, List.mem_filter, List.mem_range, Bool.not_eq_true'] at h
@@ -620,7 +631,7 @@ theorem stateBody_sound (w : Nat → BitVec 64) (B : BlockS) (hB : B.ok = true) 
     | none => obtain ⟨a, b, c⟩ := h3 hp; simp [emptyW, a, b, c]
   have hmemL : ∀ A ∈ B.touched.map logAt, ∃ i ∈ B.touched, A = logAt i := fun A hA => by
     obtain ⟨i, hi, rfl⟩ := List.mem_map.mp hA; exact ⟨i, hi, rfl⟩
-  refine ⟨B.touched.map logAt, B.tB.build (holeRef w) lfB, B.tA.build (holeRef w) lfA, ?_, ?_, ?_, ?_, ?_⟩
+  refine ⟨B.touched.map logAt, B.tB.build (holeRef w) lfB, B.tA.build (holeRef w) lfA, ?_, ?_, ?_, ?_, ?_, ?_⟩
   · -- the openings
     refine ⟨?_, OT.build_not_stub _ lfB (fun _ => rfl) B.tB hhB, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
     · refine OT.wf_build _ lfB (holeRef_wf w) B.tB hnB fun i hi => .leaf ?_ ?_ ?_
@@ -759,6 +770,12 @@ theorem stateBody_sound (w : Nat → BitVec 64) (B : BlockS) (hB : B.ok = true) 
     apply flatMap_congr'
     intro i _
     rfl
+  · refine ⟨holeRef w, lfB, lfA, fun T => T.lfBR w ins, fun T => T.lfAR w ins, rfl, rfl, ?_⟩
+    rw [List.map_map]
+    apply List.map_congr_left
+    intro i _
+    simp only [Function.comp, logAt]
+    cases (B.acct i).sto <;> rfl
 
 #assert_std_axioms stateBody_sound
 
@@ -829,7 +846,7 @@ theorem block_state (B : BlockS) (hB : B.ok = true) {pubIo : List (BitVec 64)} {
         ss.seenAlong (Body.Prefix.init parent.state)) ∨
       ∃ q, Block.runBody fork parent blk = .ok q ∧ (∃ T', Holds T' q.state) ∧
         ∀ U, Holds U q.state → rootOf U = pubBytes pubIo 1) := by
-  obtain ⟨L, P, P', ho, hcl, hr', hbe, haf⟩ := state_proved B hB hsat
+  obtain ⟨L, P, P', ho, hcl, hr', hbe, haf, _⟩ := state_proved B hB hsat
   rw [← hbe] at hfit hlast
   rw [← haf] at hlast
   refine ⟨L, P, ho, ?_⟩

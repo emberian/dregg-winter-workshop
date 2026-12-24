@@ -198,7 +198,7 @@ theorem block_flat (B : BlockS) (hB : B.ok = true) {pubIo : List (BitVec 64)} {w
       ∃ q, Block.runBody fork parent blk = .ok q ∧ (∃ T', Holds T' q.state) ∧
         (∀ U, Holds U q.state → rootOf U = pubBytes pubIo 1) ∧ e.Holds q.toBlockOutput ∧
         StateInv.StateOk X q.state) := by
-  obtain ⟨L, P, P', ho, hcl, hr', hbe, haf⟩ := state_proved B hB hsat
+  obtain ⟨L, P, P', ho, hcl, hr', hbe, haf, _⟩ := state_proved B hB hsat
   refine ⟨L, P, ho, ?_⟩
   by_cases hc : Clash (blockSeen L P T0 parent.state (bodyState fork parent blk) ++
     c.stmts.seenAlong (Body.Prefix.init parent.state))

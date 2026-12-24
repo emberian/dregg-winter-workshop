@@ -45,11 +45,15 @@ permutations), so a contract that is handed the words recomputes it chunk by chu
 ## Statements
 
 `batch_sound`: a satisfying witness gives posted words `f` under the public digest whose header has
-the public count, and for every state held by a trie with the public root before: Keccak-256 has a
-collision, or the token's account holds WETH9's deployed bytecode, the posted transfers, in order, each run that bytecode to success on the
-storage the ones before left (`Weth9.Batch`), and the state with the token's storage so moved
-(`runs`) is held by a trie, every one of which has the public root after.
-`batchKey_sound`: the same of the key a receiver computes from the bytes it is sent.
+the public count, and openings that are the plan's trees with hole references and leaves, and for
+every state held by a trie with the public root before: two of the byte strings the statement hashes
+have one Keccak-256 digest (`batchSeen`: the openings' nodes, the trie's, the touched addresses and
+slots, the states' addresses and codes, WETH9's bytes), or the token's account holds WETH9's
+deployed bytecode, the posted transfers, in order, each run that bytecode to success on the storage
+the ones before left (`Weth9.Batch`), and the state with the token's storage so moved (`runs`) is
+held by a trie, every one of which has the public root after.
+`batchKey_sound`: the same of the key a receiver computes from the bytes it is sent, for the plan it
+computed.
 -/
 
 namespace Dreggference.Evm.Weth9BlockCircuit
@@ -651,15 +655,16 @@ the circuit), and what the block's statements hash (`BlockTrie.blockSeen`). -/
 def batchSeen (L : List AcctLog) (P T0 : Node) (st st' : State) : List Raw :=
   code.data.toList :: blockSeen L P T0 st st'
 
-/-- **What an accepted batch says**, of its public words: posted words with the public digest and
-count, the openings the witness spells (`Lg`, `Pb` under the root before, `Pa` with the root after),
-and for every state held by a trie with the root before, the batch run on it; or two of the byte
-strings the statement hashes (`batchSeen`: the openings' nodes, the honest trie's, the touched
-addresses and slots, the states' addresses and codes, WETH9's bytes) have one Keccak-256 digest. -/
-def BatchOk (pubIo : List (BitVec 64)) : Prop :=
+/-- **What an accepted batch of the state shape `B` says**, of its public words: posted words with the
+public digest and count, the openings the witness spells (`Lg`, `Pb` under the root before, `Pa`
+with the root after: the shape's trees with hole references and leaves, `BlockS.Spells`), and for
+every state held by a trie with the root before, the batch run on it; or two of the byte strings the
+statement hashes (`batchSeen`: the openings' nodes, the honest trie's, the touched addresses and
+slots, the states' addresses and codes, WETH9's bytes) have one Keccak-256 digest. -/
+def BatchOk (B : BlockS) (pubIo : List (BitVec 64)) : Prop :=
   ∃ (f : Nat → BitVec 64) (m n : Nat) (Lg : List AcctLog) (Pb Pa : Node),
     Posted f m n ∧ digestOf (chunksOf m n) f = pubBytes pubIo 3 ∧ pubIo.getD 16 0 = BitVec.ofNat 64 n ∧
-    Opened (pubBytes pubIo 0) Pb Lg ∧ Closed Pb Pa Lg ∧ rootOf Pa = pubBytes pubIo 1 ∧
+    Opened (pubBytes pubIo 0) Pb Lg ∧ Closed Pb Pa Lg ∧ rootOf Pa = pubBytes pubIo 1 ∧ B.Spells Lg Pb Pa ∧
     let tok := (Sym.pubNat pubIo 2).toAddress
     ∀ (T0 : Node) (st : State), Holds T0 st → rootOf T0 = pubBytes pubIo 0 →
       Clash (batchSeen Lg Pb T0 st (runs tok (xfers f m n) st)) ∨ ((st.get tok).code = code ∧
@@ -816,7 +821,7 @@ theorem batch_of_facts (w : Nat → BitVec 64) (P : Plan) (hP : P.okRest = true)
 
 theorem batchBody_sound (w : Nat → BitVec 64) (P : Plan) (hP : P.okRest = true) (L : List Entry) (hL : LanesHold w L)
     (pub : WVec 8) (q : WVec 9) (hst : StateOk P.B w (pub.words.map (·.val w))) :
-    SlabSound w (batchBody P L q) (fun _ => BatchOk ((pub.words ++ q.words).map (·.val w))) := by
+    SlabSound w (batchBody P L q) (fun _ => BatchOk P.B ((pub.words ++ q.words).map (·.val w))) := by
   have hP' := hP
   simp only [Plan.okRest, Bool.and_eq_true, beq_iff_eq, decide_eq_true_eq, List.all_eq_true] at hP'
   obtain ⟨⟨⟨⟨htouch, hsto⟩, hm⟩, hn⟩, hidx⟩ := hP'
@@ -850,7 +855,7 @@ theorem batchBody_sound (w : Nat → BitVec 64) (P : Plan) (hP : P.okRest = true
   apply (finalW_sound w _ P.T fin 0 P.held (fun k hk => by rw [Nat.zero_add]; exact hfl k hk)).step; intro _ hfin
   apply (digestW_sound w L hL _ _ (by simp [hql])).step; intro _ hdig
   refine (emitRow_sound w _).weaken fun _ hcount => ?_
-  obtain ⟨Lg, Pb, Pa, ho, hcl, hr1, hbe, haf⟩ := hst
+  obtain ⟨Lg, Pb, Pa, ho, hcl, hr1, hbe, haf, hsp⟩ := hst
   have hget : ∀ k s, P.held[k]? = some s → P.held.getD k 0 = s := fun k s h => by
     rw [List.getD_eq_getElem?_getD, h]; rfl
   have hnotx : ∀ s ∈ P.held, (P.T.slot s).extra = false := fun s hs => by
@@ -875,7 +880,7 @@ theorem batchBody_sound (w : Nat → BitVec 64) (P : Plan) (hP : P.okRest = true
     rw [List.map_append, List.drop_append, List.drop_of_length_le (by simp [hpl]), List.nil_append]
     simp [hpl, List.map_take, List.map_drop]
   refine ⟨postedOf w L, P.m, P.n, Lg, Pb, Pa, ?_, ?_, ?_, by rw [hpubs 0 (by decide)]; exact ho, hcl,
-    by rw [hpubs 1 (by decide)]; exact hr1, ?_⟩
+    by rw [hpubs 1 (by decide)]; exact hr1, hsp, ?_⟩
   · refine ⟨?_, ⟨hm, hn⟩, fun i hi => ?_, fun k h1 h2 => ?_⟩
     · rw [eqLin_sat_iff, WWord.eval_lin, eval_const] at hhead; exact hhead
     · have := (hhold i _ (List.getElem?_eq_getElem (show i < P.held.length from hi))).1
@@ -919,7 +924,7 @@ theorem batchBody_sound (w : Nat → BitVec 64) (P : Plan) (hP : P.okRest = true
       rfl
 
 theorem batchM_sound (w : Nat → BitVec 64) (P : Plan) (hP : P.ok = true) (hL : LanesHold w P.B.lanes) :
-    SlabSoundPub w (batchM P P.B.lanes) (fun pub => pub.vals w) (fun pub => BatchOk (pub.vals w)) := by
+    SlabSoundPub w (batchM P P.B.lanes) (fun pub => pub.vals w) (fun pub => BatchOk P.B (pub.vals w)) := by
   have hP' := hP
   simp only [Plan.ok, Bool.and_eq_true] at hP'
   unfold batchM
@@ -937,18 +942,19 @@ theorem batchM_sound (w : Nat → BitVec 64) (P : Plan) (hP : P.ok = true) (hL :
 /-- **An accepted batch circuit is a batch.** If a witness satisfies `batchCircuit P` with public
 words `pubIo` (seventeen: the state roots before and after, the token's address, the batch's digest,
 the number of transfers) and the plan checks, there are posted words `f` with that digest, a batch of
-that many transfers (`Posted`), such that for every state held by a trie with the root before:
-Keccak-256 has a collision, or the posted transfers run the token's deployed bytecode one after the
-other to success, each on the storage the ones before it left (`Weth9.Batch`), and the state with the
-token's storage after them and everything else unchanged (`runs`) is held by a trie, and only by
-tries with the root after.
+that many transfers (`Posted`), and openings that are `P`'s trees with hole references and leaves
+(`BlockS.Spells`), such that for every state held by a trie with the root before: two of the byte
+strings `batchSeen` lists have one Keccak-256 digest, or the posted transfers run the token's
+deployed bytecode one after the other to success, each on the storage the ones before it left
+(`Weth9.Batch`), and the state with the token's storage after them and everything else unchanged
+(`runs`) is held by a trie, and only by tries with the root after.
 
 The token's account holds WETH9's deployed code (its code hash is a constant of the circuit). What
 this leaves to the caller: who signed the transfers, their nonces and their fees; the state after is
 the state before with the token's balances moved. Who discharges the hypotheses: `hP` the receiver,
 which evaluates it (`batchKey`); `hsat` the proof's verification. -/
 theorem batch_sound (P : Plan) (hP : P.ok = true) {pubIo : List (BitVec 64)} {w : Nat → BitVec 64}
-    (hsat : (batchCircuit P).Sat pubIo w) : BatchOk pubIo := by
+    (hsat : (batchCircuit P).Sat pubIo w) : BatchOk P.B pubIo := by
   obtain ⟨hio, hblk, hand, hmul, hrd⟩ := (sat_iff_blocks _ pubIo w).1 hsat.1
   have hok : ∀ e ∈ P.B.lanes, e.ok = true := by
     have := hP
@@ -1013,10 +1019,11 @@ theorem receive_ok {bs : ByteArray} {P : Plan} {L : List Entry} (h : receive bs 
       · cases h
 
 /-- **The key from the bytes proves batches.** Whatever bytes a receiver is sent, a witness of the
-circuit it computes from them gives `BatchOk` of the public words: a prover chooses no shape that the
-receiver does not check. -/
+circuit it computes from them gives `BatchOk` of the public words, for the plan the receiver
+computed: a prover chooses no shape that the receiver does not check. -/
 theorem batchKey_sound (bs : ByteArray) {c : Dsig.Compiler.SlabCall.Circuit} (h : batchKey bs = .ok c)
-    {pubIo : List (BitVec 64)} {w : Nat → BitVec 64} (hsat : c.Sat pubIo w) : BatchOk pubIo := by
+    {pubIo : List (BitVec 64)} {w : Nat → BitVec 64} (hsat : c.Sat pubIo w) :
+    ∃ P L, receive bs = .ok (P, L) ∧ BatchOk P.B pubIo := by
   unfold batchKey at h
   cases hr : receive bs with
   | error e => rw [hr] at h; cases h
@@ -1026,7 +1033,7 @@ theorem batchKey_sound (bs : ByteArray) {c : Dsig.Compiler.SlabCall.Circuit} (h 
     obtain ⟨hok, rfl⟩ := receive_ok hr
     simp only [Functor.map, Except.map, Except.ok.injEq] at h
     subst h
-    exact batch_sound P hok hsat
+    exact ⟨P, _, rfl, batch_sound P hok hsat⟩
 
 #assert_std_axioms batchKey_sound
 
@@ -1058,7 +1065,8 @@ theorem noEmpty_runs (tok : Address) : ∀ (ts : List Xfer) (st : State), StateI
 /-- **What a receiver that accepts a batch's seventeen public words holds.** Whatever bytes `bs` a
 receiver is sent, a witness of the circuit it computes from them (`batchKey bs = .ok c`) with public
 words `pubIo` gives posted words `f` with the public digest and count, and the openings the witness
-spells, such that for every Ethereum state `st` in which no present account is empty (EIP-161) and
+spells, which are the trees of the plan `P` the receiver computed from the bytes with hole references
+and leaves (`BlockS.Spells`), such that for every Ethereum state `st` in which no present account is empty (EIP-161) and
 whose trie, the one Ethereum builds (`stateTrie`), has the public root before: the account at the
 public address holds WETH9's deployed bytes, the posted transfers run those bytes to success, in
 order, each on the storage the ones before left (`Weth9.Batch`), and the trie Ethereum builds of the
@@ -1071,9 +1079,9 @@ What this leaves to the caller: who signed the transfers, their nonces and fees 
 token's frames, not whole transactions). -/
 theorem batch_state (bs : ByteArray) {c : Dsig.Compiler.SlabCall.Circuit} (h : batchKey bs = .ok c)
     {pubIo : List (BitVec 64)} {w : Nat → BitVec 64} (hsat : c.Sat pubIo w) :
-    ∃ (f : Nat → BitVec 64) (m n : Nat) (Lg : List AcctLog) (Pb Pa : Node),
+    ∃ P L, receive bs = .ok (P, L) ∧ ∃ (f : Nat → BitVec 64) (m n : Nat) (Lg : List AcctLog) (Pb Pa : Node),
       Posted f m n ∧ digestOf (chunksOf m n) f = pubBytes pubIo 3 ∧ pubIo.getD 16 0 = BitVec.ofNat 64 n ∧
-      Opened (pubBytes pubIo 0) Pb Lg ∧ Closed Pb Pa Lg ∧ rootOf Pa = pubBytes pubIo 1 ∧
+      Opened (pubBytes pubIo 0) Pb Lg ∧ Closed Pb Pa Lg ∧ rootOf Pa = pubBytes pubIo 1 ∧ P.B.Spells Lg Pb Pa ∧
       ∀ st : State, StateInv.NoEmpty st → rootOf (stateTrie st) = pubBytes pubIo 0 →
         Clash (stateBytes st ++ stateBytes (runs (Sym.pubNat pubIo 2).toAddress (xfers f m n) st) ++
           batchSeen Lg Pb (stateTrie st) st (runs (Sym.pubNat pubIo 2).toAddress (xfers f m n) st)) ∨
@@ -1081,8 +1089,8 @@ theorem batch_state (bs : ByteArray) {c : Dsig.Compiler.SlabCall.Circuit} (h : b
           Batch (tokenStore st (Sym.pubNat pubIo 2).toAddress) (xfers f m n)
             (tokenStore (runs (Sym.pubNat pubIo 2).toAddress (xfers f m n) st) (Sym.pubNat pubIo 2).toAddress) ∧
           rootOf (stateTrie (runs (Sym.pubNat pubIo 2).toAddress (xfers f m n) st)) = pubBytes pubIo 1) := by
-  obtain ⟨f, m, n, Lg, Pb, Pa, hp, hd, hn, ho, hcl, hr1, hall⟩ := batchKey_sound bs h hsat
-  refine ⟨f, m, n, Lg, Pb, Pa, hp, hd, hn, ho, hcl, hr1, fun st hne hr0 => ?_⟩
+  obtain ⟨P, L, hrc, f, m, n, Lg, Pb, Pa, hp, hd, hn, ho, hcl, hr1, hsp, hall⟩ := batchKey_sound bs h hsat
+  refine ⟨P, L, hrc, f, m, n, Lg, Pb, Pa, hp, hd, hn, ho, hcl, hr1, hsp, fun st hne hr0 => ?_⟩
   by_cases nb : Clash (stateBytes st ++ stateBytes (runs (Sym.pubNat pubIo 2).toAddress (xfers f m n) st) ++
       batchSeen Lg Pb (stateTrie st) st (runs (Sym.pubNat pubIo 2).toAddress (xfers f m n) st))
   · exact .inl nb
