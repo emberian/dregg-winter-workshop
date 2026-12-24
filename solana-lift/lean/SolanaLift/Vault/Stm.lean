@@ -311,7 +311,7 @@ def E.ok (k : Nat) (e : E) : Bool := k + e.need < 6 && e.fits
 def arity : UInt32 → Option Nat
   | 0x48504a38 | 0xa22b9c85 => some 5 -- `sol_try_find_program_address`, `sol_invoke_signed_c`
   | 0x9377323c | 0x5fdcde31 => some 4 -- `sol_create_program_address`, `sol_memcmp_`
-  | 0xd7793abb | 0x11f49d86 | 0xaa2607ca => some 3 -- `sol_keccak256`, `sol_sha256`, `sol_curve_validate_point`
+  | 0xd7793abb | 0x11f49d86 | 0xaa2607ca | 0x5d2245e4 => some 3 -- `sol_keccak256`, `sol_sha256`, `sol_curve_validate_point`, `sol_get_return_data`
   | 0x717cc4a3 | 0x434371f8 | 0x3770fb22 => some 3 -- `sol_memcpy_`, `sol_memmove_`, `sol_memset_`
   | 0xa226d3eb => some 2 -- `sol_set_return_data`
   | 0xd56b5fe9 | 0xbf7188f6 => some 1 -- `sol_get_clock_sysvar`, `sol_get_rent_sysvar`

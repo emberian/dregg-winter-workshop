@@ -497,6 +497,8 @@ bounded-state	solana-squared-node	test:chaos_netsim	-	a_state_longer_than_any_me
 bounded-state	panzk-zkvm	lib	-	checked::tests	light	-	-
 ssq-node-on-lean	solana-squared-node	lib	-	vault_program:: l1::tests::a_committee_vault_over_http l1::tests::an_operator_that_is_away l1::tests::a_vault_is_observed_in_one_state	light	SOLANA_SQUARED_SBF_SO=../../../dsig-v2/crates/crossing-counter-sbf/artifacts/vault_node.so	--nocapture
 ssq-node-on-lean	solana-squared-node	test:samasika_consensus	-	five_producers a_longer_chain the_stake_certifies two_statements	light	SOLANA_SQUARED_SBF_SO=../../../dsig-v2/crates/crossing-counter-sbf/artifacts/vault_node.so	--nocapture
+ssq-node-on-lean	panzk-zkvm	test:solana_squared_e2e	-	notes_leave_the_frozen_vault	heavy	SOLANA_SQUARED_SBF_SO=../../../dsig-v2/crates/crossing-counter-sbf/artifacts/vault_node.so	--nocapture
+ssq-node-on-lean	solana-squared-node	lib	-	accounts_and_private_notes_settle_by_proofs	light	SOLANA_SQUARED_SBF_SO=../../../dsig-v2/crates/crossing-counter-sbf/artifacts/vault_node.so DSIG_SOLANA_SBF_SO=/home/ember/mdpool/dww-integ/sbf/current/dsig_solana_sbf.so	--nocapture
 ssq-node-on-lean	solana-squared-node	test:chaos_netsim	-	committees_hand_over crash_and_wal	light	SOLANA_SQUARED_SBF_SO=../../../dsig-v2/crates/crossing-counter-sbf/artifacts/vault_node.so	--nocapture
 ssq-node-on-lean	solana-squared-node	test:multi_node_e2e	-	nine_processes producers::one_command_starts	heavy	SOLANA_SQUARED_SBF_SO=../../../dsig-v2/crates/crossing-counter-sbf/artifacts/vault_node.so	--nocapture --test-threads=1
 explorer	solana-squared-node	lib	-	explorer:: l1::tests::a_committee_vault_over_http l1::tests::a_vault_that_checks_proofs_settles_by_one	light	-	--nocapture

@@ -156,7 +156,8 @@ const AFTER: u64 = 4;
 const OPENS: u64 = 5;
 /// Inside a leg of an account of private notes ([`shielded`]), or after one that gave a pool an order, which the pool's leg has yet to show.
 const SHIELDED: u64 = 6;
-const ORDERED: u64 = 7;
+/// A leg of private notes gave a pool an order, and nothing else is taken before the pool's leg.
+pub const ORDERED: u64 = 7;
 
 /// Compute units of the work, over what it costs.
 use price::BLOCK;
@@ -223,7 +224,7 @@ pub struct Head {
     pub count: u64,
     pub phase: u64,
     /// Claims among them that are not about a call of the queue alone: a key's leg or consent, a floor, a transaction that was signed here or has a leg.
-    foreign: u64,
+    pub foreign: u64,
     stuck: stuck::Stuck,
     chain: [u64; 7],
     /// Whether the ledger has a checker of floors, it, and the terms made for its statements.

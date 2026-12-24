@@ -24,7 +24,7 @@ def vaultAt : List (Nat × Option Nat) := [
   (Life.opFreeze, some 0), (Life.opReclaim, some 0), (Life.opEscape, some 1), (Life.opDepositClose, some 0), (Life.opPost, some 1), (Settle.opTakeCheck, none),
   (OrderFill.opFill, some 1), (OrderFill.opExpire, some 1), (SealedQueue.opSeal, some 1), (SealedQueue.opResolve, some 0),
   (Crossing.opTake, some 4), (Crossing.opSeal, some 3), (Crossing.opLand, some 1), (Crossing.opBack, none), (Crossing.opEscape, some 1), (Crossing.opReclaim, some 0),
-  (Calls.opRead, some 0), (Calls.opMover, some 1), (Tokens.opFetch, some 3)] ++
+  (Calls.opRead, some 0), (Calls.opMover, some 1), (Tokens.opFetch, some 3), (Shown.opProgram, none)] ++
   Shown.handled.map fun x => (x.1, none)
 
 /-- **Every instruction of the program is there, and no other.** -/

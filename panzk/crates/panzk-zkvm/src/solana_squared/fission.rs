@@ -131,7 +131,7 @@ impl Pool {
 
     /// Take `ask` (Lean `fill`): what it is paid, which is `0` when the pool stays as it was. Returned too are the two blocks the
     /// lane reads. `None` for an order no lane takes: one over the limit, or to a pool without reserves.
-    fn take(&mut self, t: &Terms, ask: &Ask) -> Option<(u64, [Root; 2])> {
+    pub(super) fn take(&mut self, t: &Terms, ask: &Ask) -> Option<(u64, [Root; 2])> {
         if !t.ok() || !self.ok() {
             return None;
         }

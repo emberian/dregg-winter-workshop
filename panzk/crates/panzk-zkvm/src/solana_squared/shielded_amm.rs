@@ -1925,17 +1925,18 @@ mod tests {
         Owned { note: DrgPool5Note::standard(note_asset(asset), amount, owner_of(&key, &guard), salt), key, guard }
     }
 
-    /// L1 follows the account through payments in, out and inside, and trades, over many epochs, as the engine does: the same claim, or both refuse.
-    #[test]
-    fn l1_follows_an_account_of_notes_as_the_engine_does() {
+    /// The pool that the account of [`legs`] trades with, and its fees.
+    const POOL: Pool = Pool { lamports: 1 << 40, tokens: 1 << 40, fees: 0, withheld: 0 };
+    const TERMS: fission::Terms = fission::Terms { fee: fission::Rate { parts: 30, cap: LIMIT }, transfer: fission::Rate { parts: 0, cap: 0 } };
+
+    /// The legs of an account through payments in, out and inside, and trades, over many epochs: each with its turn, its kind, and what the pool was asked and paid.
+    fn legs(key: ShieldedKey, turns: u64, rng: &mut XofRng, mut each: impl FnMut(u64, usize, &OnL1, &LegStatement, Option<(Ask, u64)>, &mut XofRng)) {
         let profile = BinZkProfile::Everyday80;
-        let mut rng = XofRng::bound([3; 32], b"l1-notes", &[], &[]);
-        let key = l1_key(4);
         let mut s = Shielded::new(key, INST, NOTES, 9);
         let (mut slot, mut mine, mut made_so_far) = (9u64, Vec::<Owned>::new(), 0u64);
         let mut fresh = || { made_so_far += 1; made_so_far };
-        let (mut kinds, mut most, mut widest) = ([0; 4], 0, 0);
-        for turn in 0..60 {
+        for turn in 0..turns {
+            let mut asked = None;
             slot += [0, 1, 3, 9, 40][(rng.next_u64() % 5) as usize];
             let before = s.commitment();
             let kind = if turn < 4 { 0 } else { (rng.next_u64() % 4) as usize };
@@ -1944,7 +1945,7 @@ mod tests {
                     let of: Vec<Owned> = (0..1 + rng.next_u64() % 4).map(|i| note(if i % 2 == 0 { NATIVE } else { 7 }, 5_000_000 + rng.next_u64() % 1_000_000, fresh())).collect();
                     let notes = of.iter().map(|o| o.note).collect();
                     mine.extend(of);
-                    s.shield(notes, turn, Opening { exits: vec![], keys: vec![[9; 4], NOTES] }, slot).unwrap()
+                    s.shield(notes, turn, Opening { exits: vec![Crossing::value([turn, 2, 3, 4], 77); turn as usize % 3], keys: vec![[9; 4], NOTES] }, slot).unwrap()
                 }
                 1 | 2 => {
                     let Some(at) = mine.iter().position(|o| o.note.asset_id == note_asset(NATIVE)) else { continue };
@@ -1965,32 +1966,41 @@ mod tests {
                         let made = [offer.note(7).commitment(), note(NATIVE, 0, fresh()).note.commitment(), note(NATIVE, 0, fresh()).note.commitment()];
                         Intent { offer, until: slot, spend: unproved(&s, &o, made) }
                     }).collect();
-                    let pool = Pool { lamports: 1 << 40, tokens: 1 << 40, fees: 0, withheld: 0 };
-                    let terms = fission::Terms { fee: fission::Rate { parts: 30, cap: LIMIT }, transfer: fission::Rate { parts: 0, cap: 0 } };
                     let offers: Vec<Offer> = intents.iter().map(|x| x.offer).collect();
-                    let c = clear(&key, &PoolKey { terms, asset: 7 }, &pool, &offers, 5_000).expect("a price");
+                    let c = clear(&key, &PoolKey { terms: TERMS, asset: 7 }, &POOL, &offers, 5_000).expect("a price");
+                    asked = Some((c.ask, c.paid));
                     let (payouts, back, nfs) = (s.payouts(&intents, &c), s.back(&intents, &c), Shielded::spent_by(&intents, &c));
                     let (intents, until) = c.fills.iter().map(|f| (intents[f.at].spend.clone(), intents[f.at].until)).unzip();
-                    let swap = Swap { ask: c.ask, paid: c.paid, fee: c.fee, rate: c.rate, intents, until, payouts, back, passed: vec![], proof: Proven::OnL1(b"SLAB".to_vec()) };
+                    let swap = Swap { ask: c.ask, paid: c.paid, fee: c.fee, rate: c.rate, intents, until, payouts, back, passed: vec![[turn as u8 + 1; 32]; turn as usize % 3], proof: Proven::OnL1(b"SLAB".to_vec()) };
                     let m = moves(&key, &c.ask, c.paid, c.fee).unwrap();
                     s.made(Op::Swap(Box::new(swap)), &nfs, m, slot).unwrap()
                 }
             };
-            kinds[kind] += 1;
             let st = state(&made, before, slot);
-            let leg = made.leg.on_l1(&INST, &st, profile).unwrap();
-            let (mut w, calls) = on_chain(&leg, &st, 1_300_000).unwrap_or_else(|e| panic!("turn {turn}, kind {kind}: {e:?}"));
+            each(turn, kind, &made.leg.on_l1(&INST, &st, profile).unwrap(), &st, asked, rng);
+            s = made.after;
+        }
+    }
+
+    /// L1 follows the account as the engine does: the same claim, or both refuse.
+    #[test]
+    fn l1_follows_an_account_of_notes_as_the_engine_does() {
+        let key = l1_key(4);
+        let (mut kinds, mut most, mut widest) = ([0; 4], 0, 0);
+        legs(key, 60, &mut XofRng::bound([3; 32], b"l1-notes", &[], &[]), |turn, kind, leg, st, _, rng| {
+            kinds[kind] += 1;
+            let (mut w, calls) = on_chain(leg, st, 1_300_000).unwrap_or_else(|e| panic!("turn {turn}, kind {kind}: {e:?}"));
             let h = claim_run::split(slice(&mut w)).unwrap().0;
-            assert_eq!(h.claims, claim(&key, &st), "turn {turn}, kind {kind}");
+            assert_eq!(h.claims, claim(&key, st), "turn {turn}, kind {kind}");
             assert_eq!(h.phase == claim_run::IDLE, kind != 3, "an order waits for the pool's leg");
             // However small the calls are, it is the same.
             if turn % 7 == 0 {
-                assert_eq!(on_chain(&leg, &st, 1_000_000).unwrap().0[..HEAD / 8], w[..HEAD / 8]);
+                assert_eq!(on_chain(leg, st, 1_000_000).unwrap().0[..HEAD / 8], w[..HEAD / 8]);
             }
             (most, widest) = (most.max(calls), widest.max(leg.space()));
             // Another account after, another amount, another slot; and any word of what is shown.
             for bent in [LegStatement { after: wide(&[1; 4]), ..st.clone() }, LegStatement { deltas: vec![Delta { asset: NATIVE, delta: 1 }, st.deltas[1]], ..st.clone() }, LegStatement { tx: wide(&[2; 4]), ..st.clone() }] {
-                assert!(kind == 3 && bent.tx != st.tx || on_chain(&leg, &bent, 1_300_000).is_err(), "turn {turn}, kind {kind}");
+                assert!(kind == 3 && bent.tx != st.tx || on_chain(leg, &bent, 1_300_000).is_err(), "turn {turn}, kind {kind}");
             }
             for part in 0..4 {
                 let mut bent = leg.clone();
@@ -2000,15 +2010,259 @@ mod tests {
                 b[at] ^= 1 << (rng.next_u64() % 8);
                 // It is refused, or L1 establishes another claim, as of an account under another key. Only a part of the account that its commitment does not name, and
                 // nothing reads, leaves the claim as it is.
-                if let Ok((mut w, _)) = on_chain(&bent, &st, 1_300_000) {
-                    let same = claim_run::split(slice(&mut w)).unwrap().0.claims == claim(&key, &st);
+                if let Ok((mut w, _)) = on_chain(&bent, st, 1_300_000) {
+                    let same = claim_run::split(slice(&mut w)).unwrap().0.claims == claim(&key, st);
                     assert!(part == 0 || !same, "turn {turn}, kind {kind}, part {part}, byte {at}");
                 }
             }
-            s = made.after;
-        }
+        });
         println!("{kinds:?} payments in, out, inside and trades; at most {most} calls and {widest} bytes");
         assert!(kinds.iter().all(|n| *n > 5));
+    }
+
+    // --- The two programs of the vault ---
+
+    use dsig_solana_wire::bridge_vault::{CLAIMS_NOTES, CLAIMS_NOTES_GO, CLAIMS_POOL, CLAIMS_SPENT};
+    use litesvm::LiteSVM;
+    use solana_account::Account;
+    use solana_address::Address;
+    use solana_instruction::{AccountMeta, Instruction};
+    use solana_keypair::Keypair;
+    use solana_message::{VersionedMessage, v1};
+    use solana_signer::Signer as _;
+    use solana_transaction::versioned::VersionedTransaction;
+
+    const VAULT_PROGRAM: Address = Address::new_from_array([0x51; 32]);
+    const CLAIMS: Address = Address::new_from_array([0x52; 32]);
+    const STAGE: Address = Address::new_from_array([0x53; 32]);
+
+    /// The Rust vault and the one that Lean writes, each on a chain of its own.
+    struct Vaults {
+        svm: [LiteSVM; 2],
+        payer: Keypair,
+        /// The most units that a call took of each.
+        most: [u64; 2],
+    }
+
+    impl Vaults {
+        fn new() -> Self {
+            let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
+            let at = |name, or: &str| std::env::var_os(name).map_or_else(|| root.join(or), Into::into);
+            let payer = Keypair::new_from_array([41; 32]);
+            let svm = [
+                at("SOLANA_SQUARED_SBF_SO", "dsig-v2/crates/solana-squared-sbf/target/deploy/solana_squared_sbf.so"),
+                at("LEAN_NODE_VAULT_SO", "dsig-v2/crates/crossing-counter-sbf/artifacts/vault_node.so"),
+            ]
+            .map(|so| {
+                let mut svm = LiteSVM::new().with_mainnet_features().with_builtins();
+                svm.add_program(VAULT_PROGRAM, &std::fs::read(&so).unwrap_or_else(|e| panic!("{}: {e}", so.display()))).unwrap();
+                svm.airdrop(&payer.pubkey(), 100_000_000_000).unwrap();
+                svm
+            });
+            Vaults { svm, payer, most: [0; 2] }
+        }
+
+        fn put(&mut self, k: Address, owner: Address, data: &[u8]) {
+            for svm in &mut self.svm {
+                svm.set_account(k, Account { lamports: 1 << 40, data: data.to_vec(), owner, executable: false, rent_epoch: u64::MAX }).unwrap();
+            }
+        }
+
+        /// One instruction on the account of claims.
+        fn send(&mut self, what: &str, op: u8, data: &[u8], stage: bool) -> Option<Vec<u8>> {
+            let mut accounts = vec![AccountMeta::new(self.payer.pubkey(), true), AccountMeta::new(CLAIMS, false)];
+            accounts.extend(stage.then(|| AccountMeta::new_readonly(STAGE, false)));
+            self.call(what, op, data, accounts, CLAIMS)
+        }
+
+        /// One instruction to both: the bytes of `on` after it, which are the same, or `None` when both refuse.
+        fn call(&mut self, what: &str, op: u8, data: &[u8], accounts: Vec<AccountMeta>, on: Address) -> Option<Vec<u8>> {
+            let ix = Instruction { program_id: VAULT_PROGRAM, accounts, data: [&[op][..], data].concat() };
+            let after: Vec<_> = self.svm.iter_mut().zip(&mut self.most).map(|(svm, most)| {
+                svm.expire_blockhash();
+                let config = v1::TransactionConfig::empty().with_compute_unit_limit(1_400_000).with_loaded_accounts_data_size_limit(64 << 20);
+                let m = v1::Message::try_compile_with_config(&self.payer.pubkey(), std::slice::from_ref(&ix), svm.latest_blockhash(), config).unwrap();
+                match svm.send_transaction(VersionedTransaction::try_new(VersionedMessage::V1(m), &[&self.payer]).unwrap()) {
+                    Ok(done) => {
+                        *most = (*most).max(done.compute_units_consumed);
+                        Ok(svm.get_account(&on).unwrap().data)
+                    }
+                    Err(e) => Err(e.err),
+                }
+            }).collect();
+            match &after[..] {
+                [Ok(a), Ok(b)] => {
+                    let at = a.iter().zip(b).position(|(x, y)| x != y);
+                    assert!(at.is_none() && a.len() == b.len(), "{what}, instruction {op}: the accounts differ from byte {at:?} on");
+                    Some(a.clone())
+                }
+                [Err(_), Err(_)] => None,
+                _ => panic!("{what}, instruction {op}: {:?}", after.iter().map(|a| a.as_ref().map(|_| ())).collect::<Vec<_>>()),
+            }
+        }
+
+        /// The leg by both, in calls of `units`: its claims at the end, if they take it. `pool` is the data of the pool's leg, for a trade.
+        fn leg(&mut self, what: &str, leg: &OnL1, begin: &[u8], stages: &[Vec<u8>], pool: Option<&[u8]>, mut units: impl FnMut() -> u32) -> Option<Root> {
+            let mut w = claims(leg.space());
+            let (h, m) = claim_run::split(slice(&mut w)).unwrap();
+            for (at, b) in leg.writes() {
+                claim_run::write(h, m, MESSAGE + at, b).unwrap();
+            }
+            h.payer = claim_run::dg(&self.payer.pubkey().to_bytes());
+            self.put(CLAIMS, VAULT_PROGRAM, slice(&mut w));
+            self.send(what, CLAIMS_NOTES, begin, false)?;
+            for (i, s) in stages.iter().enumerate() {
+                self.put(STAGE, Address::new_from_array(VERIFIER), s);
+                self.send(what, CLAIMS_SPENT, &[i as u8], true)?;
+            }
+            for _ in 0..400 {
+                let mut d: Vec<u64> = self.send(what, CLAIMS_NOTES_GO, &units().to_le_bytes(), false)?.chunks_exact(8).map(|c| u64::from_le_bytes(c.try_into().unwrap())).collect();
+                let (phase, claims) = { let h = claim_run::split(slice(&mut d)).unwrap().0; (h.phase, h.claims) };
+                match phase {
+                    claim_run::IDLE => return Some(claims),
+                    claim_run::ORDERED => {
+                        let mut d: Vec<u64> = self.send(what, CLAIMS_POOL, pool.expect("a trade"), false)?.chunks_exact(8).map(|c| u64::from_le_bytes(c.try_into().unwrap())).collect();
+                        return Some(claim_run::split(slice(&mut d)).unwrap().0.claims);
+                    }
+                    _ => {}
+                }
+            }
+            panic!("{what}: it does not end")
+        }
+    }
+
+    /// The pool's leg of a trade: as [`super::super::step::l1_claims`] writes it.
+    fn pools_leg(ask: Ask, paid: u64) -> Vec<u8> {
+        let mut after = POOL;
+        assert_eq!(after.take(&TERMS, &ask).expect("a pool that fills it").0, paid);
+        let moved = [after.holds()[0].wrapping_sub(POOL.holds()[0]), after.holds()[1].wrapping_sub(POOL.holds()[1])];
+        let n = |l: &[u64]| l.iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<u8>>();
+        [n(&after.commitment()), n(&[moved[0], moved[1], 5, 60]), vec![0xB0; 48], n(&[TERMS.fee.parts, TERMS.fee.cap, 0, 0]), n(&[POOL.lamports, POOL.tokens, POOL.fees, POOL.withheld])].concat()
+    }
+
+    /// The vault that Lean writes and the Rust one take the same legs of an account of notes, by the same account of claims after every transaction, in calls of any size; and neither takes a leg of
+    /// which a bit was changed that the other refuses.
+    #[test]
+    fn both_vaults_follow_an_account_of_notes() {
+        let mut both = Vaults::new();
+        let (mut kinds, mut refused, mut taken) = ([0; 4], 0, 0);
+        legs(l1_key(4), 45, &mut XofRng::bound([4; 32], b"both-vaults", &[], &[]), |turn, kind, leg, st, asked, rng| {
+            kinds[kind] += 1;
+            let what = format!("turn {turn}, kind {kind}");
+            let stages: Vec<Vec<u8>> = leg.proofs.iter().map(checked_stage).collect();
+            let (begin, pool) = (begun(st, leg), asked.map(|(ask, paid)| pools_leg(ask, paid)));
+            let whole = both.leg(&what, leg, &begin, &stages, pool.as_deref(), || 1_300_000).unwrap_or_else(|| panic!("{what}: refused by both"));
+            if kind != 3 {
+                assert_eq!(whole, claim(&l1_key(4), st), "{what}");
+            }
+            if turn % 5 == 0 {
+                let sizes = [500_000, 700_000, 1_000_000];
+                assert_eq!(both.leg(&what, leg, &begin, &stages, pool.as_deref(), || sizes[(rng.next_u64() % 3) as usize]), Some(whole), "{what}");
+            }
+            for part in 0..7 {
+                let (mut bent, mut begin, mut stages, mut pool) = (leg.clone(), begin.clone(), stages.clone(), pool.clone());
+                let b = match part {
+                    0 => &mut bent.account,
+                    1 => &mut bent.active,
+                    2 => &mut bent.op,
+                    3 => &mut bent.witness,
+                    4 => &mut begin,
+                    5 if !stages.is_empty() => { let i = (rng.next_u64() % stages.len() as u64) as usize; &mut stages[i] }
+                    6 if pool.is_some() => pool.as_mut().unwrap(),
+                    _ => continue,
+                };
+                if b.is_empty() { continue }
+                let at = (rng.next_u64() % b.len() as u64) as usize;
+                b[at] ^= 1 << (rng.next_u64() % 8);
+                match both.leg(&format!("{what}, part {part}, byte {at}"), &bent, &begin, &stages, pool.as_deref(), || 1_300_000) {
+                    None => refused += 1,
+                    Some(_) => taken += 1,
+                }
+            }
+        });
+        println!("{kinds:?} payments in, out, inside and trades; of the changed, {refused} refused and {taken} taken by both; at most {:?} units a call", both.most);
+        assert!(kinds.iter().all(|n| *n > 3) && refused > 60);
+    }
+
+    /// The vault that Lean writes and the Rust one read a spend out of a frozen vault alike: what the ledger is made of, for a vault that has its instance, a name of it, or nothing but an address of its
+    /// code; the account's record and key; its state, and every block of its nullifiers. The run is the same bytes after each call, and neither takes a changed bit that the other refuses.
+    #[test]
+    fn both_vaults_read_a_note_out() {
+        use dsig_solana_wire::bridge_vault::{V_EXECUTION, V_FROZEN, V_INBOX, V_NAMESPACE, V_STATE, VAULT_SEED, VAULT_SPACE};
+        use dsig_solana_wire::claim_run::Reader;
+        use dsig_solana_wire::ledger_name::{Parts, namespace};
+        use dsig_solana_wire::semvm::settle;
+        let mut both = Vaults::new();
+        let mut rng = XofRng::bound([5; 32], b"note-out", &[], &[]);
+        let long = |n: usize| [&(n as u32).to_le_bytes()[..], &vec![n as u8; n]].concat();
+        let programs = [&[1][..], &long(70), &long(0), &long(150), &[0x3A; 32], &[0x3B; 17]].concat();
+        let (none, floors) = (vec![0], [&[1][..], &[0x3C; 50]].concat());
+        let (at, payer) = (Address::new_from_array(VAULT), both.payer.pubkey());
+        let (mut refused, mut taken) = (0, 0);
+        for turn in 0..6u64 {
+            let parts = [&[0x3D; 48][..], &[1], if turn % 2 == 0 { &none } else { &programs }, if turn % 3 == 0 { &none } else { &floors }].concat();
+            let ledger = Parts::read(&mut Reader(&parts)).unwrap();
+            let inst = ledger.instance(&VAULT);
+            let mut v = vec![0u8; VAULT_SPACE];
+            let (keys, named): (Vec<u8>, [u8; 32]) = match turn % 3 {
+                0 => (vec![0], *claim_run::bytes(&inst)),
+                1 => ([&[2][..], &[0x3E; 64]].concat(), settle::name(&HostKeccak256, &inst, &[0x3E; 64])),
+                _ => (vec![0], [0; 32]),
+            };
+            // An account with notes spent in four epochs, the last of them its current one.
+            let mut s = Shielded::new(account().key, inst, [5, 6, 7, 8], 0);
+            for (i, slot) in [0, 3, 6, 23 + 40 * turn].into_iter().enumerate() {
+                s = spent(&s, &[[0x11 + i as u8; 32], [0x21 + i as u8; 32]], slot);
+                s.view.add([[0x60 + i as u8; 32]]).unwrap();
+                s.view.close();
+            }
+            let (state, record) = settled(&s, 1_000);
+            v[..8].copy_from_slice(VAULT_SEED);
+            v[V_NAMESPACE..V_NAMESPACE + 32].copy_from_slice(&namespace([9; 8], &ledger.code()));
+            v[V_STATE..V_STATE + 50].copy_from_slice(&state);
+            v[V_INBOX..V_INBOX + 8].copy_from_slice(&3u64.to_le_bytes());
+            v[V_EXECUTION..V_EXECUTION + 32].copy_from_slice(&named);
+            v[V_FROZEN] = 1;
+            both.put(at, VAULT_PROGRAM, &v);
+            let fresh: [Hash; 2] = [[0x41; 32], [0x42; 32]];
+            let begun = [&keys[..], &parts, &TO, &400u64.to_le_bytes(), s.anchors().last().unwrap(), fresh.as_flattened(), &[0x31; 96], &s.key_shown(), &record].concat();
+            let items = s.shown_unspent(&fresh).unwrap();
+            let run_at = |salt: u64| Address::find_program_address(&[note_out::RUN_SEED, &VAULT, payer.as_ref(), &salt.to_le_bytes()], &VAULT_PROGRAM).0;
+            let mut salt = 1_000 * turn;
+            // Open a run, and read the items: how far it came, by both.
+            let mut read = |both: &mut Vaults, what: &str, begun: &[u8], items: &[Vec<u8>]| -> Option<Vec<u8>> {
+                salt += 1;
+                let run = run_at(salt);
+                let accounts = vec![AccountMeta::new(payer, true), AccountMeta::new_readonly(at, false), AccountMeta::new(run, false), AccountMeta::new_readonly(Address::default(), false)];
+                let mut now = both.call(what, note_out::OPEN, &[&salt.to_le_bytes()[..], begun].concat(), accounts, run)?;
+                for (n, i) in items.iter().enumerate() {
+                    let mut accounts = vec![AccountMeta::new(payer, true), AccountMeta::new(run, false)];
+                    let data = if i.len() <= 3_000 && n % 2 == 0 {
+                        [&[0][..], i].concat()
+                    } else {
+                        both.put(STAGE, Address::default(), &[&[0xEE; 5][..], i, &[0xEE; 3]].concat());
+                        accounts.push(AccountMeta::new_readonly(STAGE, false));
+                        [&[1][..], &5u32.to_le_bytes(), &(i.len() as u32).to_le_bytes()].concat()
+                    };
+                    now = both.call(&format!("{what}, item {n}"), note_out::ITEMS, &data, accounts, run)?;
+                }
+                Some(now)
+            };
+            let whole = read(&mut both, &format!("turn {turn}"), &begun, &items).unwrap_or_else(|| panic!("turn {turn}: refused by both"));
+            assert!(NoteOut::read(whole.as_slice().try_into().unwrap()).unwrap().whole(), "turn {turn}");
+            for n in 0..40 {
+                let (mut begun, mut items) = (begun.clone(), items.clone());
+                let b = if n < 16 { &mut begun } else { let i = (rng.next_u64() % items.len() as u64) as usize; &mut items[i] };
+                let byte = (rng.next_u64() % b.len() as u64) as usize;
+                b[byte] ^= 1 << (rng.next_u64() % 8);
+                match read(&mut both, &format!("turn {turn}, change {n} at byte {byte}"), &begun, &items) {
+                    None => refused += 1,
+                    Some(_) => taken += 1,
+                }
+            }
+        }
+        println!("of the changed, {refused} refused and {taken} taken by both; at most {:?} units a call", both.most);
+        assert!(refused > 150);
     }
 
     /// A spend and a clearing proved for L1 are what the verifier's own code accepts, of their statements and no others.
