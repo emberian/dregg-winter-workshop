@@ -228,8 +228,8 @@ certcall-transcript	panzk-zkvm	test:witnessed_run	-	four_chained_calls_with_a_to
 solcons-data	path:consensus/helius	bin:helius	-	wire::tests::	light	-	-
 certcall-response	panzk-zkvm	lib	-	witnessed_response::	light	-	-
 toolcalls	dreggference-node	test:tool_desk	-	-	heavy	-	--nocapture
-toolcalls	dreggference-node	test:open_agent_tool_episode	-	-	heavy	-	--nocapture
-toolcalls	dreggference-node	lib	-	toolcall_episode::	heavy	-	--nocapture
+toolcalls	dreggference-node	test:open_agent_tool_episode	-	-	light	-	--nocapture
+toolcalls	dreggference-node	lib	-	toolcall_episode::	light	-	--nocapture
 sp-leaf	dsig-sheetpan	test:cycle	-	mixer_cycle_from_stated_leaves	light	DSIG_THREADS=4 RAYON_NUM_THREADS=4	--nocapture
 ethlc	panzk-zkvm	test:eth_light_step	-	recorded_mainnet_bootstraps_and_updates_prove_one_by_one	light	DSIG_THREADS=4	--nocapture
 ethlc	panzk-zkvm	test:eth_light_cycle	-	six_mainnet_periods_fold_into_one_receipt	light	DSIG_THREADS=4 RAYON_NUM_THREADS=4	--ignored --nocapture
@@ -255,7 +255,7 @@ leansbpf	path:dreggference/crates/voice-cell-rs	test:lean_sbpf_voice_litesvm	-	-
 circuit-ir-bench	panzk-zkvm	test:checked_lanes	-	sixteen_reduced_lanes	light	DSIG_THREADS=4 RAYON_NUM_THREADS=4	--nocapture
 costmodel	dsig-binfield	test:lean_binpcs_plan	-	-	light	-	-
 costmodel	dsig-binfield	lib	-	accounting::tests::	light	-	-
-evmlift-receipt	dreggference-sdk	test:evm_plain_cycle	-	plain_run	heavy	DSIG_THREADS=4 RAYON_NUM_THREADS=4	--nocapture
+evmlift-receipt	dreggference-sdk	test:evm_plain_cycle	-	plain_run	light	DSIG_THREADS=4 RAYON_NUM_THREADS=4	--nocapture
 costmodel	dsig-binfield	test:lean_opening_bytes	-	-	light	-	-
 circuit-ir-bench	panzk-zkvm	test:checked_lanes	-	sixteen_lane_form_lanes	light	DSIG_THREADS=4 RAYON_NUM_THREADS=4	--nocapture
 svmexec-real	panzk-zkvm	test:checked_lanes	-	sixteen_path_lanes	light	DSIG_THREADS=4 RAYON_NUM_THREADS=4	--nocapture
@@ -270,7 +270,7 @@ evmlift-nodes2	dreggference-sdk	test:evm_block_state	-	block_state_proves_and_ve
 evmlift-measure	dreggference-sdk	test:evm_tx_batch	-	tx15_frames_prove_as_one_batch	light	-	--nocapture
 evmlift-frames	dreggference-sdk	test:evm_block_members	-	block_instances_prove_as_template_members	heavy	-	--nocapture
 costmodel	dsig-binfield	test:opening_timing	-	-	heavy	DSIG_THREADS=1 RAYON_NUM_THREADS=1 CALIB_REPS=3	--ignored --nocapture
-ethlc	panzk-zkvm	test:eth_light_bls	-	recorded_mainnet_updates_verify_with_their_aggregates_proved	heavy	DSIG_THREADS=4 RAYON_NUM_THREADS=4	--ignored --nocapture
+ethlc	panzk-zkvm	test:eth_light_bls	-	recorded_mainnet_updates_verify_with_their_aggregates_proved	light	DSIG_THREADS=4 RAYON_NUM_THREADS=4	--ignored --nocapture
 ethlc	panzk-zkvm	test:eth_light_bls	-	recorded_mainnet_aggregates_verify_natively_with_blst	light	-	--nocapture
 intmul-leanc	dsig-slab	lib	-	intmul_lean::tests::	light	-	-
 lv-fs3	dsig-binfield	lib	-	pcs::verify_kat::codeword0_kat_file_is_current	light	-	--exact
@@ -374,7 +374,7 @@ astra1	dsig-whir	lib	-	fp_zoda:: uncached_stages_match_cached_ntt	light	-	-
 vinf2	dreggference-qwen-verify	lib	-	tables_equal ledger_equals claim_digest	light	-	-
 vinf2	dreggference-qwen-verify	test:receipt	parallel	clears flags refused transfer	light	-	-
 ssq12-solanasquared	dsig-solana-wire	lib	std	bridge_vault:: semvm::settle::	light	-	-
-ssq12-solanasquared	panzk-zkvm	lib	-	solana_squared::	light	-	--skip solana_squared::step::fold:: --skip solana_squared::step::span::tests::the_shape --skip solana_squared::step::l1_floor::tests::the_shape
+ssq12-solanasquared	panzk-zkvm	lib	-	solana_squared::	light	-	--skip two_batches_are_one_proof
 ssq12-solanasquared	panzk-zkvm	test:solana_squared_e2e	-	a_ nothing_is published_data	light	-	--nocapture
 samasika-l1	panzk-zkvm	test:solana_squared_e2e	-	staking::	light	-	--nocapture
 samasika-l1	dsig-solana-wire	lib	std	samasika::	light	-	-
@@ -382,7 +382,8 @@ ssq12-solanasquared	panzk-zkvm	test:solana_squared_e2e	-	deposit_batch an_upgrad
 ssq14-step-book	panzk-zkvm	lib	-	solana_squared::step::tests::	light	-	-
 ssq27-orders	panzk-zkvm	lib	-	solana_squared::fission::	light	-	-
 ssq27-orders	panzk-zkvm	test:solana_squared_fission	-	orders_of a_pools	light	-	-
-ssq15-fold	panzk-zkvm	lib	-	solana_squared::step::fold:: staged_schedule	heavy	-	--nocapture
+ssq15-fold	panzk-zkvm	lib	-	staged_schedule	light	-	--nocapture
+ssq15-fold	panzk-zkvm	lib	-	two_batches_are_one_proof	heavy	-	--nocapture
 ssq18-l1-proof	panzk-zkvm	lib	-	solana_squared::step::l1::	light	-	--nocapture
 ssq19-l1-machine	dsig-solana-wire	lib	std	semvm::machine::tests::	light	-	-
 ssq19-l1-machine	dsig-slab	lib	-	ragged_rows_prove_at_192_as_at_320 explicit_wiring_proves_transparently_at_192_as_at_320	light	-	-
@@ -443,10 +444,8 @@ ssq-promote	panzk-zkvm	test:solana_squared_guarded_wallet	-	guardians_replace by
 ssq-promote	dsig-dark-coord	lib	-	pq_vdf	light	-	-
 ssq-promote	panzk-zkvm	test:solana_squared_payword	-	one_action_settles	light	-	-
 ssq34-span	panzk-zkvm	lib	-	a_span_is_one_run a_span_has_no_gap	light	-	-
-ssq34-span	panzk-zkvm	lib	-	solana_squared::step::span::tests::the_shape	heavy	-	-
 ssq34-span	panzk-zkvm	test:solana_squared_e2e	-	span::ten_batches_settle_by_one_proof	heavy	-	--nocapture
 ssq34-span	panzk-zkvm	test:solana_squared_e2e	-	span::l1_refuses	light	-	--nocapture
-ssq34-treasury	panzk-zkvm	lib	-	solana_squared::step::l1_floor::	heavy	-	--nocapture
 ssq34-treasury	panzk-zkvm	test:solana_squared_e2e	-	treasury::l1_admits	heavy	-	--nocapture
 webgpu	dsig-binfield	lib	-	pcs::code_device::tests	light	-	-
 ssq33-routed-spends	panzk-zkvm	lib	-	solana_squared::routed_nullifiers solana_squared::shielded_amm::tests	light	-	--nocapture
