@@ -2674,9 +2674,8 @@ def render(states):
         cnt[x["status"]] = cnt.get(x["status"], 0) + 1
     o.append(f"Gates: {len(g)}; " + ", ".join(f"{k} {v}" for k, v in sorted(cnt.items())) + f"; {sum(1 for x in g.values() if x.get('queued'))} waiting in the slow loops.")
     ages = sorted((time.time() - x["sure"][1]) / 60 for x in g.values() if x["status"] == "green" and x.get("sure"))
-    if ages:
-        o.append(f"Of the green ones {len(ages)} are green with the artifacts of their own commit, half of them seen so in the last {ages[len(ages) // 2]:.0f} minutes, nine in ten in {ages[len(ages) * 9 // 10]:.0f}; "
-                 f"{cnt.get('green', 0) - len(ages)} so far only with older ones: the emission of a commit they ran at is to come.")
+    o.append(f"Of the green ones {len(ages)} are known to be green with the artifacts of their own commit" + (f", half of them seen so in the last {ages[len(ages) // 2]:.0f} minutes, nine in ten in {ages[len(ages) * 9 // 10]:.0f}" if ages else "")
+             + f"; {cnt.get('green', 0) - len(ages)} are green so far in part on older ones, until the emission of a commit they ran at is here.")
     o += census_lines(next((st["census"] for st, *_ in states.values() if st.get("census")), None))
     o += [f"Cannot run anywhere of ours, so unproved: {' '.join(x[1:-1])} ({x[0]}): {x[-1]}" for x in (cannot_run(tip) if tip else [])]
     unbuilt = sorted({p for st, *_ in states.values() for p in st.get("unbuilt", [])})
