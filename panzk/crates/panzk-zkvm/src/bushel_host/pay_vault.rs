@@ -413,6 +413,11 @@ impl VaultLedger {
         self.nonces.get(&principal).copied().unwrap_or(0)
     }
 
+    /// How many sequence numbers have been used here, by everybody: all that a refused operation may change.
+    pub fn numbers_used(&self) -> u128 {
+        self.nonces.values().map(|n| u128::from(*n)).sum()
+    }
+
     /// Hash chain over the accepted operations.
     pub fn head(&self) -> Digest50 {
         self.head

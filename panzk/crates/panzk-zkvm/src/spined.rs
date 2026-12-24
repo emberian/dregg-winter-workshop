@@ -61,7 +61,9 @@
 //! ([`Spined::journal_head`]) commits to the whole history and a damaged frame anywhere before
 //! the last fails to open. A mutation is verified on a staged host outside the state lock, then
 //! appended and synced before the staged host replaces the live one, so an acknowledged turn
-//! survives a crash. A torn last frame (short, or with a tag that does not match) is never
+//! survives a crash. The live state is what the file replays to: a vault or bond operation that is
+//! refused has used its signer's sequence number, and is journaled and kept like an accepted one;
+//! a request refused at the cost of nothing leaves no frame, and a file with one does not open. A torn last frame (short, or with a tag that does not match) is never
 //! acknowledged and is cut off on open. An append that fails is truncated back out of the file
 //! and stops the daemon: nothing is appended after a partial frame. A request that panics while
 //! staged is never journaled; a state file that holds a panicking request anyway fails to open.
@@ -1790,8 +1792,14 @@ impl Spined {
                 restore_record(&mut transition, turn)?;
                 continue;
             }
-            if catch_unwind(AssertUnwindSafe(|| apply(&mut host, turn))).is_err() {
-                return Err(SpinedError::Malformed("a journaled request panics when replayed"));
+            let used = numbers_used(&host);
+            match catch_unwind(AssertUnwindSafe(|| apply(&mut host, turn))) {
+                Err(_) => return Err(SpinedError::Malformed("a journaled request panics when replayed")),
+                // The daemon answered it when it wrote it. To go on would lose what it did, and all that follows from it.
+                Ok(Err(_)) if numbers_used(&host) == used => {
+                    return Err(SpinedError::Malformed("a journaled request is refused when replayed"));
+                }
+                Ok(_) => {}
             }
         }
         if let Some(stream) = &mut transition {
@@ -1932,6 +1940,9 @@ impl Spined {
                 continue;
             }
             let response = mutation_response(&applied);
+            if applied.is_err() && numbers_used(&staged_host) == numbers_used(&base) {
+                return Ok(response);
+            }
             let (_len, _previous) = state.append(request)?;
             #[cfg(feature = "cap-fold")]
             if let Some(advance) = &self.advance {
@@ -1943,9 +1954,7 @@ impl Spined {
                 }
             }
             state.mutations_since_snapshot = state.mutations_since_snapshot.saturating_add(1);
-            if applied.is_ok() {
-                state.host = Arc::new(staged_host);
-            }
+            state.host = Arc::new(staged_host);
             state.maybe_checkpoint()?;
             return Ok(response);
         }
@@ -2193,6 +2202,11 @@ enum MutationOutcome {
     Checkpoint(AppliedCheckpoint),
     Vault(VaultOutcome),
     Bond(BondOutcome),
+}
+
+/// What a refused request may have changed ([`crate::bushel_host::VaultLedger::numbers_used`]).
+fn numbers_used(host: &DaemonHost) -> u128 {
+    host.bushel_host().pay_vaults().numbers_used()
 }
 
 fn mutation_response(applied: &Result<MutationOutcome, SpinedError>) -> Vec<u8> {
@@ -2729,7 +2743,10 @@ mod tests {
         seq: u64,
         amount: u64,
     ) -> Vec<u8> {
-        let op = VaultOp::Credit { account: principal_account(principal), amount };
+        vault_request(signing_key, chain_id, principal, seq, VaultOp::Credit { account: principal_account(principal), amount })
+    }
+
+    fn vault_request(signing_key: &MlDsaSigningKey, chain_id: &[u8; 32], principal: PrincipalId, seq: u64, op: VaultOp) -> Vec<u8> {
         let message = SignedVaultOp::message_of(principal, seq, &op);
         let signed = SignedVaultOp { principal, seq, op, tag: pq_sign(signing_key, chain_id, &message) };
         let mut request = vec![OP_VAULT_OP];
@@ -3170,6 +3187,64 @@ mod tests {
         assert_eq!(reopened.journal_head(), head);
         assert_eq!(reopened.host().bushel_host().pay_vaults().balance(&principal_account(controller)), 0);
         drop(reopened);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A payer is refused once, and goes on. What it did afterwards is there when the daemon starts again, from the journal and
+    /// from a snapshot: the ledger is the one it had, to the byte. What cost nobody a sequence number is not in the file, and a
+    /// file that has a request which its replay refuses does not open.
+    #[test]
+    fn a_restart_has_the_ledger_that_the_daemon_had_whatever_was_refused() {
+        let dir = std::env::temp_dir().join(format!("panzk-spined-refusal-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("state.drgspn");
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(snapshot::path_for(&path));
+        let ((controller_pk, controller_sk), (payer_pk, payer_sk)) = (pq_principal(10), pq_principal(1));
+        let mut genesis = SpinedGenesis::new([0x63; 32], 0);
+        genesis.controller = genesis.enroll(controller_pk);
+        let payer = genesis.enroll(payer_pk);
+        genesis.nft_depth = 6;
+        genesis.tct_log2_capacity = 8;
+        Spined::create(&path, &genesis).unwrap();
+        let ledger = |s: &Spined| s.host().bushel_host().pay_vaults().snapshot_bytes();
+        let account = principal_account(payer);
+        let by_payer = |seq, op| vault_request(&payer_sk, &genesis.chain_id, payer, seq, op);
+
+        let spined = Spined::open_with_snapshot_every(&path, 0).unwrap();
+        // Nobody but the controller makes units. The refusal uses the payer's first number.
+        let refused = by_payer(0, VaultOp::Credit { account, amount: 1 });
+        assert_eq!(spined.handle(&refused).unwrap()[0], STATUS_ERR);
+        assert_eq!(spined.host().bushel_host().pay_vaults().nonce(payer), 1);
+        assert_eq!(spined.journal_head().1, 2);
+        // The same bytes again, and a stranger's signature under the payer's name, use nothing.
+        let strangers = vault_request(&controller_sk, &genesis.chain_id, payer, 1, VaultOp::Credit { account, amount: 1 });
+        for nothing in [&refused, &strangers] {
+            assert_eq!(spined.handle(nothing).unwrap()[0], STATUS_ERR);
+            assert_eq!(spined.journal_head().1, 2);
+        }
+        let credit = vault_request(&controller_sk, &genesis.chain_id, genesis.controller, 0, VaultOp::Credit { account, amount: 60 });
+        assert_eq!(spined.handle(&credit).unwrap()[0], STATUS_OK);
+        let open = by_payer(1, VaultOp::OpenVault { nonce: [7; 32], deposit: 50 });
+        assert_eq!(spined.handle(&open).unwrap()[0], STATUS_OK);
+        assert_eq!(spined.host().bushel_host().pay_vaults().balance(&account), 10);
+        let (had, head) = (ledger(&spined), spined.journal_head());
+        drop(spined);
+
+        for from_snapshot in [false, true] {
+            let again = Spined::open_with_snapshot_every(&path, 0).unwrap();
+            assert_eq!(again.replayed_frames(), if from_snapshot { 0 } else { 3 });
+            assert_eq!((ledger(&again), again.journal_head()), (had.clone(), head));
+            again.checkpoint().unwrap();
+        }
+
+        let again = Spined::open_with_snapshot_every(&path, 0).unwrap();
+        lock(&again.state).append(&open).unwrap();
+        drop(again);
+        assert!(matches!(
+            Spined::open_with_snapshot_every(&path, 0),
+            Err(SpinedError::Malformed("a journaled request is refused when replayed"))
+        ));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
