@@ -5,18 +5,24 @@ import Dsig.Prelude.CollisionIn
 import Dsig.Tactics.StdAxioms
 
 /-!
-# The column dispute court
+# Two column dispute courts, one of them removed
 
-What `dreggference-col-dispute`, the `Dispute58` court (`hfhss-wire`, `col_dispute`), the `Ed448`
-slasher (`ed448_slash.rs`) and the `dark-pouw/kron-projection/v1` admissibility check compute, and
-what their verdicts mean.
+**The court of the program `dreggference-col-dispute` is `Dispute58`: sections 8 to 10.** The `PTJ1`
+court over `Q5`, with its 198-byte job, its forty tiles and `resolveFullDispute` (sections 1, 3, 4 and 7), was in
+an earlier build of that program and is in none now. Its records are still made by the receipts of `dark-pouw`
+(`pouw_receipt.rs`), and no program on Solana judges them. So `honest_miner_never_slashed` and
+`forged_cell_admits_slash` are of a court that nobody runs; of the one in the tree see
+`honest_worker_framing_immunity` and `dispute58_two_round_cheater_always_slashed`.
+
+With them are the `Ed448` slasher (`ed448_slash.rs`) and the `dark-pouw/kron-projection/v1` admissibility
+check: what they compute and what their verdicts mean.
 
 1. **Arithmetic.** The `PTJ1` layout; `signed_i40`, trit and `i8` scale decoding; the column inner
    product fits `i64` at the four court widths `K ∈ {5120, 6144, 10240, 17408}`
    (`dotQ5_multiwidth_i64_exact`, `deployed_all_four_widths_fit_i64`) and does not at modulus `Q6`
    (`k34816_q6_exceeds_i64_requires_i128`); `reduce_q58_u128` is reduction modulo `Q_STREAM` below
    `2^116`.
-2. **The single-cell court.** A forged cell admits a slash (`forged_cell_admits_slash`). Reading the
+2. **The single-cell court (`PTJ1`, removed).** A forged cell admits a slash (`forged_cell_admits_slash`). Reading the
    scale byte unsigned, or not binding the opened column, slashes an honest worker.
 3. **The two-round court.** A false claim is slashed whatever the worker posts
    (`dispute58_two_round_cheater_always_slashed`), and a worker that posts the true running sums is
@@ -404,7 +410,7 @@ theorem deployed_all_four_widths_fit_i64 :
     ∀ K ∈ courtWidths, (K / ptq1GroupRows) * 2 ^ 53 < 2 ^ 63 := by
   decide
 
-/-! ## 4. The single-cell court -/
+/-! ## 4. The single-cell court (`PTJ1`; no program has it now) -/
 
 structure TileTreeHasher where
   leafHash : Nat → Nat → List UInt8 → Digest32
@@ -574,7 +580,7 @@ def resolveFullDispute (H : TileTreeHasher) (S : ShaMatrixHasher)
       else none
   else none
 
-/-- An honest miner is not slashed, or two of the inputs hashed for the dispute witness and the
+/-- Of the removed `PTJ1` court: an honest miner is not slashed, or two of the inputs hashed for the dispute witness and the
 honest openings collide (`FullDisputeCollision`). -/
 theorem honest_miner_never_slashed (H : TileTreeHasher) (S : ShaMatrixHasher)
     (modelRoot inputRoot outputRoot : Digest32)

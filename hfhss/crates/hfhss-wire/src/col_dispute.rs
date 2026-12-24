@@ -5,8 +5,9 @@
 //!   `10240` = 80 tiles `mtp.eh_proj`, `17408` = 136 tiles `ffn_down`, up to `COL_DISPUTE_MAX_K = 32640`),
 //! - arbitrary 128-multiple `N` up to `COL_DISPUTE_MAX_N = 248_320` (`lm_head`).
 //!
-//! ## Account Layout Compatibility (`PTJ1` & `PTC1`)
-//! Byte-exact with `dreggference-col-dispute`:
+//! ## Account layouts (`PTJ1` & `PTC1`)
+//! These were accounts of an earlier build of `dreggference-col-dispute`. The program in this tree has only the
+//! [`dispute58`] court and reads neither. `dark-pouw`'s receipts still write both:
 //! - `PTJ1`:
 //!   - `K = 5120` (`198 B`): `magic(4) || root(32) || n(4) || m(4) || row_root(32) || claimant(32) || out_root(32) || status(1) || verdict(1) || t(4) || j(4) || claimed(8) || actual(8) || source_job(32)`
 //!   - `K != 5120` (`202 B`): `198 B` prefix `|| k(4)` (`k` in `u32` LE at `[198..202]`).
@@ -23,7 +24,7 @@ pub const PTQ1_BLOCK_BYTES: usize = 28;
 pub const COL_GROUP_BYTES: usize = PTQ1_BLOCK_BYTES + 1; // 29 B
 pub const TILE_BYTES: usize = TILE * COL_GROUP_BYTES; // 3,712 B
 
-/// Magic tags matching `dreggference-col-dispute`.
+/// Magic tags of the `PTJ1` court.
 pub const COL_DISPUTE_CACHE_TAG: [u8; 4] = *b"PTC1";
 pub const COL_DISPUTE_JOB_TAG: [u8; 4] = *b"PTJ1";
 
@@ -49,7 +50,7 @@ pub const COL_DISPUTE_IX2_ARGS_LEN: usize = 40;
 pub const COL_DISPUTE_MAX_K: usize = 255 * TILE;
 pub const COL_DISPUTE_MAX_N: usize = 248_320;
 
-/// Matrix SHA-256 Merkle domains matching `dreggference-col-dispute`.
+/// Matrix SHA-256 Merkle domains of the `PTJ1` court.
 pub const COL_DISPUTE_ROW_DOMAIN: &[u8] = b"dreggference/Bc-i40/v1";
 pub const COL_DISPUTE_OUTPUT_DOMAIN: &[u8] = b"dreggference/Yq5/v1";
 pub const COL_DISPUTE_NODE_DOMAIN: &[u8] = b"dreggference/matrix-node/v1";
