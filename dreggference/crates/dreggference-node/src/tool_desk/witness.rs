@@ -31,7 +31,9 @@
 //! places of the episode's run. In place of a presentation, the agent's own grant is the plan's,
 //! and the episode is the one whose keeper step the receiver accepted.
 //!
-//! What is not checked here, and what it rests on: that the server's answer is the server's rests
+//! What is not checked here, and what it rests on: that anybody made a refused call, since for a refused record
+//! [`verify_call`] recomputes the clause and looks at no presentation; the record's era and the grant's meter, which
+//! are the desk's word (the era is not compared with the time in the notary's statement); that the server's answer is the server's rests
 //! on fewer than `threshold` seats deviating and on the WebPKI key of the name; that the desk
 //! released the credential into no other request is the desk's word; the hidden values' meaning is
 //! the witnessed-call proof's (`PanZk.WitnessedCall`), which this check does not run.
@@ -77,12 +79,6 @@ impl PqtlsnWitness {
     pub fn seat_pins(&self) -> Vec<[u8; 32]> {
         vec![sha3_256(&self.seat.public_key())]
     }
-
-    /// The SHA3-256 pins of the seat keys of a receipt this witness made (what a receiver pins).
-    pub fn pins(receipt: &[u8]) -> Result<Vec<[u8; 32]>, String> {
-        let r = pqtlsn_wire::receipt::Receipt::from_bytes(receipt).map_err(|e| format!("{e:?}"))?;
-        Ok(r.seat_keys.iter().map(|k| sha3_256(k)).collect())
-    }
 }
 
 impl Witness for PqtlsnWitness {
@@ -108,8 +104,7 @@ impl Witness for PqtlsnWitness {
         let seat_keys = session.seat_keys();
         let receipt = Receipt::new(&n, seat_keys.clone(), Disclose::RESPONSE).to_bytes();
         let sealed = Receipt::new(&n, seat_keys, Disclose::ALL).to_bytes();
-        let pins = Self::pins(&receipt)?;
-        let v = verify_receipt(&receipt, &pins).map_err(|e| format!("the receipt does not verify: {e:?}"))?;
+        let v = verify_receipt(&receipt, &self.seat_pins()).map_err(|e| format!("the receipt does not verify: {e:?}"))?;
         Ok(Witnessed { receipt, statement: v.statement_bytes, response: n.response_plaintext, sealed })
     }
 }

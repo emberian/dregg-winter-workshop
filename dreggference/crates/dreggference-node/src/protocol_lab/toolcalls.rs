@@ -29,8 +29,7 @@
 //!   ([`super::toolcall_episode`]).
 //!
 //! The era of a call is the bench's era. The notary's seat runs in this process: a receiver pins
-//! the seat key digests the reply names, which here only shows the check; a deployment pins seats
-//! it does not run.
+//! the digests of its keys from the witness, before any call. A deployment pins seats that it does not run.
 
 use std::collections::BTreeMap;
 use std::sync::{Mutex, MutexGuard, OnceLock};
@@ -62,6 +61,8 @@ const OWNER: u64 = 1;
 struct Lab {
     desk: ToolDesk,
     stand_in_root: Vec<u8>,
+    /// What a receiver pins: the notary seat's key digest, read from the witness when the desk is made and never from a receipt.
+    seats: Vec<[u8; 32]>,
     run: [u8; 32],
     runs: u64,
     index: u64,
@@ -79,6 +80,7 @@ impl Lab {
         let witness = PqtlsnWitness { connect: Box::new(stand_in.connector()), roots: vec![stand_in_root.clone()], now_unix: Box::new(now_unix),
             seat: PqtlsnWitness::seat_from_seed(&dregg_toolcall::keccak(b"dregg.lab.toolcalls.seat.v1", &[])),
         };
+        let seats = witness.seat_pins();
         let mut desk = ToolDesk::new(HOST_ID, Box::new(witness));
         let owner = PrincipalGenesis::of_key(b.member_key(OWNER).ok_or("the bench has no owner")?).pin();
         let shapes = shapes::all();
@@ -88,7 +90,7 @@ impl Lab {
             desk.register(ToolRow { capability: cap, credential, pinned: pinned(name), owner: Owner::Principal(owner) }).map_err(|e| e.to_string())?;
         }
         let run: [u8; 32] = dregg_toolcall::keccak(b"dregg.lab.toolcalls.run.v1", &runs.to_le_bytes());
-        Ok(Lab { desk, stand_in_root, run, runs, index: 0, prev: [0; 32] })
+        Ok(Lab { desk, stand_in_root, seats, run, runs, index: 0, prev: [0; 32] })
     }
 }
 
@@ -224,13 +226,12 @@ fn call(b: &Bench, lab: &mut Lab, body: &Value) -> Result<Value, String> {
         lab.index += 1;
         lab.prev = dregg_toolcall::keccak(b"", statement);
         let receipt = answer.receipt.as_deref().unwrap_or_default();
-        let seats = PqtlsnWitness::pins(receipt)?;
         let owner = PrincipalGenesis::of_key(b.member_key(OWNER).ok_or("the bench has no owner")?).pin();
         let evidence = Evidence { record: &answer.record, capability: &cap, grant: &record, agent_key: &agent_key, tag: &tag, discharges: &[], verifier_keys: &[], receipt: Some(receipt) };
-        let pins = Pins { host: &HOST_ID, owner: &owner, seats: &seats, roots: std::slice::from_ref(&lab.stand_in_root) };
+        let pins = Pins { host: &HOST_ID, owner: &owner, seats: &lab.seats, roots: std::slice::from_ref(&lab.stand_in_root) };
         let verdict = verify_call(&evidence, &pins);
         out["receipt_hex"] = json!(hex(receipt));
-        out["seat_pins_hex"] = json!(seats.iter().map(|p| hex(p)).collect::<Vec<_>>());
+        out["seat_pins_hex"] = json!(lab.seats.iter().map(|p| hex(p)).collect::<Vec<_>>());
         out["response"] = json!(String::from_utf8_lossy(answer.response.as_deref().unwrap_or_default()));
         out["receiver"] = match verdict {
             Ok(()) => json!({"accepted": true}),

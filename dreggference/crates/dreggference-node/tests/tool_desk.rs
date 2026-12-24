@@ -109,6 +109,7 @@ fn a_tool_call_inside_its_grant_is_witnessed_and_outside_it_is_refused_by_clause
 
     let servers = StandIn::new("notes.example.test", RESPONSE);
     let witness = PqtlsnWitness { connect: Box::new(servers.connector()), roots: vec![servers.root.clone()], now_unix: Box::new(now), seat: PqtlsnWitness::seat_from_seed(&[0x5e; 32]) };
+    let seats = witness.seat_pins();
     let mut desk = ToolDesk::new(HOST, Box::new(witness));
     let owner_pin = PrincipalGenesis::of_key(&owner.pk).pin();
     for (cap, secret) in [(&notes, SECRET), (&mail, "re_mail_secret_000")] {
@@ -224,7 +225,6 @@ fn a_tool_call_inside_its_grant_is_witnessed_and_outside_it_is_refused_by_clause
     // A fresh receiver: the owner's pin, the deployment, the seats' keys and the test root.
     for (a, presented_by) in [(&first, &agent), (&second, &agent), (&third, &discharged)] {
         let receipt = a.receipt.as_deref().unwrap();
-        let seats = PqtlsnWitness::pins(receipt).unwrap();
         let Outcome::Witnessed { run: r, index, prev: p, .. } = &a.record.outcome else { unreachable!() };
         let action = presentation_action(&a.record.auth.capability, &a.record.auth.args, r, *index, p);
         let message = presented_by
@@ -244,6 +244,9 @@ fn a_tool_call_inside_its_grant_is_witnessed_and_outside_it_is_refused_by_clause
         };
         let pins = Pins { host: &HOST, owner: &owner_pin, seats: &seats, roots: std::slice::from_ref(&servers.root) };
         assert_eq!(verify_call(&evidence, &pins), Ok(()));
+        // Another notary's seat, which signed nothing here.
+        let other_seat = [[7; 32]];
+        assert!(matches!(verify_call(&evidence, &Pins { seats: &other_seat, ..pins }), Err(Rejected::Receipt(_))));
         // The same receipt under another call's authorization is not this call.
         let mut other = a.record.clone();
         other.auth.args[0].1 = HoleView::Shown(b"something else".to_vec());

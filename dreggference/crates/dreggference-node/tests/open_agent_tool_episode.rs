@@ -212,7 +212,7 @@ fn an_operatorless_agents_episode_of_tool_calls_is_sealed_and_a_fresh_receiver_c
     let wider = ToolPlan { cap: 1000, ..plan.clone() };
     assert!(tool_episode(&fresh.spec, &wider, &step, 0).is_none());
     for r in receipts.iter().flatten() {
-        assert_eq!(PqtlsnWitness::pins(r).unwrap(), seats);
+        assert!(panzk_zktls::pqtlsn_receipt::verify_receipt(r, &seats).is_ok(), "one seat signs every call");
     }
     let pins = EpisodePins { plan: &plan, seats: &seats, roots: std::slice::from_ref(&servers.root) };
     assert_eq!(verify_episode(&read, &journal, &receipts, &pins), Ok(()));
