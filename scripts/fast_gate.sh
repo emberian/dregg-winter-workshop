@@ -72,6 +72,13 @@ run "passkey: Lean pin, hiding, proof size ceiling" cargo test --no-fail-fast \
   -p dsig-sidecar -p panzk-passkey --test lean_concrete_security --test hiding --test proof_budget
 run "work-ticket chain" cargo test -p dark-pouw --lib -- chain::
 
+# Who may answer the wallet's questions, permissions, the vault, pins and what a site is told of a credential. They read TypeScript, which Node does from 23 on.
+if node -e 'process.exit(process.features.typescript ? 0 : 1)' 2>/dev/null; then
+  run "the wallet's own tests" node --test dreggference/web/wallet-ext/tests/*.test.mjs
+else
+  echo "NOT RUN     the wallet's own tests: they need Node 23 or later"
+fi
+
 if [ "$fail" -ne 0 ]; then
   echo "fast gate: FAILED (see $LOG)"
   exit 1
