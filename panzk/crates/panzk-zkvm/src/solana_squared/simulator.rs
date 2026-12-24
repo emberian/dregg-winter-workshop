@@ -1012,7 +1012,7 @@ impl<'a> Sim<'a> {
             // The corrupt member votes for this batch and for another, and leaks what it can from the start.
             let mut other = batch.clone();
             other.public[0] ^= 1;
-            let ballot = |phase, batch| Ballot { lane, phase, batch };
+            let ballot = |phase, batch| Ballot { lane: lane.into(), phase, batch };
             let online = if fails && round == 0 { self.seats.com.roster.quorum as usize - 1 - self.cfg.members.1 as usize } else { honest };
             let mut votes = Vec::new();
             for m in &mut self.seats.members[..online] {
@@ -1041,7 +1041,7 @@ impl<'a> Sim<'a> {
                 votes.extend(m.sign(&[v]));
             }
             let lock = blind::Certificate::gather(&self.seats.com, ballot(Phase::Precommit, batch.root()), &votes).map_err(text("the lock"))?;
-            ensure!(self.seats.com.locks(&lock, &other).is_err(), "a lock of another batch");
+            ensure!(self.seats.com.locks(&lock, &other, &[]).is_err(), "a lock of another batch");
             self.peek(&batch, &lock, left.map(|l| l.1), stale)?;
             return Ok((batch, kinds, lock));
         }
@@ -1089,7 +1089,7 @@ impl<'a> Sim<'a> {
     fn open(&mut self, batch: &BlindBatch, lock: &blind::Certificate) -> Result<Vec<Option<Payload>>, String> {
         let mut releases: Vec<TicketRelease> = Vec::new();
         for i in 0..self.honest() {
-            let r = self.seats.members[i].release(&self.seats.com, lock, batch).map_err(text("a release"))?;
+            let r = self.seats.members[i].release(&self.seats.com, lock, batch, &[]).map_err(text("a release"))?;
             for o in r.iter().flat_map(|r| r.tickets().into_iter().map(|t| r.opening(t))) {
                 ensure!(!self.seats.com.convicts_opening(lock, batch, &o.map_err(text("an opening"))?), "an honest release convicts");
             }

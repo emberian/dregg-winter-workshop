@@ -1089,11 +1089,8 @@ fn members_sign_only_what_they_locked(n: &Net, events: &Events, t: &Treasury, c:
         batch_wire_hex: batch_wire_hex.clone(),
         availability_wire_hex: hex::encode(encode_availability(&opening)),
         valid_polka_hex: None,
-        block_hex: None,
-        public_hex: None,
-        earlier_hex: vec![],
     });
-    let polka = Certificate::gather(&com, Ballot { lane, phase: Phase::Prevote, batch: blind.root() }, &prevotes).unwrap();
+    let polka = Certificate::gather(&com, Ballot { lane: lane.into(), phase: Phase::Prevote, batch: blind.root() }, &prevotes).unwrap();
     let precommits = votes(WireMsg::PolkaReached { polka_cert_hex: hex::encode(encode_blind_cert(&polka).unwrap()) });
     let lock = Certificate::gather(&com, Ballot { phase: Phase::Precommit, ..polka.ballot }, &precommits).unwrap();
 
@@ -1127,7 +1124,6 @@ fn members_sign_only_what_they_locked(n: &Net, events: &Events, t: &Treasury, c:
             ticket_keys: vec![],
             releases: vec![],
             slot_part_hex: None,
-            block_hex: None,
             after_hex: hex::encode(after.to_bytes()),
         },
     };

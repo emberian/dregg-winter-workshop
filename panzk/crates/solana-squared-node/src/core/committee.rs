@@ -8,25 +8,27 @@
 use std::collections::BTreeMap;
 
 use ed25519_dalek::{Signer as _, SigningKey};
-use panzk_zkvm::solana_squared::blind_seq::{Ballot, BlindBatch, Lane, Member, Phase, StandSnapshot};
+use panzk_zkvm::solana_squared::blind_seq::{Ballot, BlindBatch, Member, Phase, StandSnapshot};
 use panzk_zkvm::solana_squared::slot_encrypt::Secret;
+use panzk_zkvm::solana_squared::step::Root;
 
 use super::observer::Follower;
-use super::producers::{Wins, patience};
 use super::{
-    BlindCert, Block, Chain, Common, Proposal, DeskState, Digest, Effects, HEADER_BYTES, PeerId, ReplayState, Strip, Value, Wal, WalRecord, WireMsg, cert_message, digest_of, json,
+    BlindCert, Block, Common, DeskState, Digest, Effects, HEADER_BYTES, PeerId, ReplayState, Strip, Value, Wal, WalRecord, WireMsg, cert_message, digest_of, json,
     keep, lane_of_hex, send, unhex, why,
 };
 use crate::book::{PublicPart, assemble};
 use crate::l1_shown::Shown;
 use crate::slots;
 use crate::wire::{
-    Sequencing, decode_availability, decode_blind_batch, decode_blind_cert, decode_settled_step_batch, decode_ticket_key, decode_ticket_release, encode_ticket_key,
+    Sequencing, decode_availability, decode_blind_batch, decode_blind_cert, decode_settled_step_batch, decode_ticket_key, decode_ticket_release, encode_blind_cert, encode_ticket_key,
     encode_ticket_release, encode_vote,
 };
 
 /// Checkpoints in the log before the older ones are dropped from it.
 const CHECKPOINTS: u32 = 32;
+/// Votes in the log before the older ones are dropped from it: while no quorum is there, no batch is certified, and there is no checkpoint.
+const BALLOTS: u32 = 512;
 
 pub(super) struct Seat {
     member: Member,
@@ -44,23 +46,25 @@ pub(super) struct Seat {
     follows: Follower,
     /// The secrets of its seats of slot encryption, by pair. They are taken when their keys are made, and those are written before they are sent.
     slots: Vec<Vec<Secret>>,
-    /// Batches proposed for the next number that it has checked and not voted on: another winner of the slot may still come.
-    heard: Vec<Heard>,
-    /// Blocks for that number, where there are many producers.
-    wins: Option<Wins>,
-    /// The proposals for that number that it has checked, and the one it precommitted last, with its prevotes: a producer that proposes another is shown it.
-    bodies: Vec<Proposal>,
-    locked_on: Option<Proposal>,
-    /// The number it votes on, and when it last prevoted there, or first heard of it.
-    voting: (u64, u64),
+    /// Votes it was asked for where there are many producers: another block may still come that everybody takes.
+    calls: Vec<Call>,
+    /// The number and the time of its last prevote there.
+    voted: Option<(u64, u64)>,
+    /// Votes since the log was cut.
+    ballots: u32,
 }
 
-/// A proposal that waits for its rival.
-struct Heard {
-    from: PeerId,
-    lane: Lane,
-    batch: BlindBatch,
-    block: Block,
+/// A block that somebody asks for votes for.
+struct Call {
+    from: Vec<PeerId>,
+    number: u64,
+    round: u64,
+    /// The roots of its header and its batch.
+    block: Root,
+    batch: Digest,
+    /// The slot it was made in, the first round for it.
+    slot: u64,
+    polka: Option<BlindCert>,
     at_ms: u64,
 }
 
@@ -71,10 +75,6 @@ struct Locked {
     pair: u32,
     /// Who holds the next number's tickets.
     holders: Vec<[u8; 32]>,
-}
-
-fn block_of(hex: Option<&str>) -> Result<Block, String> {
-    Block::from_bytes(&unhex("a block", hex.ok_or("a batch without its block")?)?).ok_or_else(|| "not a block".into())
 }
 
 impl Seat {
@@ -91,14 +91,12 @@ impl Seat {
                 s.clear();
             }
         }
-        let wins = c.chain.as_ref().map(|k| Wins::open(k, c.dir.join("wins"))).transpose()?;
-        let locked_on = said.committee_locked_on.as_ref().map(|(_, p)| Proposal::from_bytes(p).ok_or("a proposal in the log that does not read")).transpose()?;
         let mut before = BTreeMap::from([(0, c.genesis.clone())]);
         if let Some((_, _, _, state)) = &said.latest_checkpoint {
             let s = DeskState::from_bytes(&c.env, state)?;
             before.insert(s.seq, s);
         }
-        Ok(Seat { member, key, said, unwritten: BTreeMap::new(), locked: BTreeMap::new(), before, checkpoints: 0, shows: BTreeMap::new(), follows: Follower::default(), slots, heard: vec![], wins, bodies: vec![], locked_on, voting: (u64::MAX, 0) })
+        Ok(Seat { member, key, said, unwritten: BTreeMap::new(), locked: BTreeMap::new(), before, checkpoints: 0, shows: BTreeMap::new(), follows: Follower::default(), slots, calls: vec![], voted: None, ballots: 0 })
     }
 
     /// Get the published batches that did not reach this member.
@@ -108,31 +106,87 @@ impl Seat {
         Ok(out)
     }
 
-    /// Vote for the one of the blocks heard that everybody takes, a moment after the first came.
+    /// Vote for the last block it was asked for that is on the chain it holds, a moment after it came. A round has its time before the next: a member that prevotes the next precommits nothing in it any
+    /// more.
     fn decide(&mut self, c: &Common, wal: &mut Wal) -> Result<Effects, String> {
-        let Some(chain) = &c.chain else { return Ok(vec![]) };
-        self.heard.retain(|h| h.lane.seq == chain.next_seq());
-        let Some(round) = self.heard.iter().filter(|h| c.now_ms >= h.at_ms + c.round_ms / 4).map(|h| h.lane.round).min() else { return Ok(vec![]) };
-        let (all, rest) = std::mem::take(&mut self.heard).into_iter().partition::<Vec<_>, _>(|h| h.lane.round == round);
-        self.heard = rest;
-        let best = chain.choose(all.iter().map(|h| &h.block)).map(|b| b.batch);
-        let Some(h) = all.into_iter().find(|h| Some(h.block.batch) == best) else { return Ok(vec![]) };
-        self.vote(c, wal, h.from, h.lane, &h.batch, None)
+        let Some(k) = &c.chain else { return Ok(vec![]) };
+        let Some(number) = k.voting() else { return Ok(vec![]) };
+        self.calls.retain(|x| x.number == number);
+        if self.voted.is_some_and(|(n, at)| n == number && c.now_ms < at + c.round_ms / 2) {
+            return Ok(vec![]);
+        }
+        // This is what makes a lock a lock of the chain that grew: more than a third of the stake, on the rules, held it (Lean `CertifiedGrowth.PrevotesHeld`, `PrevotesAbove`).
+        let above = |x: &Call| k.any(&x.block).is_some_and(|b| b.seq >= number && k.holds(b.seq, &x.batch));
+        let held = |x: &&Call| c.now_ms >= x.at_ms + c.round_ms / 4 && above(x);
+        let Some(round) = self.calls.iter().filter(held).map(|x| x.round).max() else { return Ok(vec![]) };
+        let (all, rest) = std::mem::take(&mut self.calls).into_iter().partition::<Vec<_>, _>(|x| x.round <= round);
+        self.calls = rest;
+        let held = all.into_iter().find(|x| x.round == round && above(x));
+        let x = held.ok_or("a call")?;
+        let old = self.member.stand(number);
+        match self.member.prevote_from(&c.com, c.com.round(number, round), x.batch, x.slot, x.polka.as_ref()) {
+            Some(b) => {
+                self.voted = Some((number, c.now_ms));
+                self.cast(wal, &x.from, old, b)
+            }
+            // It is locked on another. Whoever sees that quorum's prevotes proposes that one again.
+            None => self.show_polka(c),
+        }
     }
 
-    fn vote(&mut self, c: &Common, wal: &mut Wal, to: PeerId, lane: Lane, batch: &BlindBatch, polka: Option<&BlindCert>) -> Result<Effects, String> {
-        let old = self.member.stand(lane.seq);
-        match self.member.prevote(&c.com, lane, batch, polka) {
-            Some(b) => {
-                self.voting = (lane.seq, c.now_ms);
-                self.cast(wal, to, old, b, None)
-            }
-            None => match self.locked_on.as_ref().filter(|p| p.blind.lane.seq == lane.seq) {
-                // Whoever wins a slot next makes that one again.
-                Some(p) => Ok(vec![super::to_all(super::BroadcastTarget::AllProducers, p.msg(&c.com.lane(lane.seq, p.round), None)?)]),
-                None => Err("no prevote: another batch is locked, or the round is over".into()),
-            },
+    fn show_polka(&self, c: &Common) -> Result<Effects, String> {
+        let Some((p, _)) = c.chain.as_ref().and_then(|k| k.polka()) else { return Ok(vec![]) };
+        Ok(vec![super::to_all(super::BroadcastTarget::AllProducers, WireMsg::PolkaReached { polka_cert_hex: hex::encode(encode_blind_cert(p)?) })])
+    }
+
+    /// What a member answers that is asked about the votes of another number than it votes on.
+    fn elsewhere(&self, c: &Common, from: PeerId, number: u64, batch: &Digest) -> Effects {
+        match c.chain.as_ref().and_then(|k| k.voting()) {
+            Some(h) if number < h => self.votes_again(from, number, batch),
+            // It lacks a lock.
+            _ => c.ask_chain(None).map(|m| send(from, m)).into_iter().collect(),
         }
+    }
+
+    /// A producer asks for votes in round `round` of number `number`, for `block` or with a quorum's prevotes for it. The node has taken the block in, if it could.
+    pub(super) fn called(&mut self, c: &mut Common, from: PeerId, number: u64, round: u64, block: &Block, polka: Option<BlindCert>) -> Result<Effects, String> {
+        let k = c.chain.as_mut().ok_or("this network has one sequencer")?;
+        if k.voting() != Some(number) {
+            return Ok(self.elsewhere(c, from, number, &block.batch));
+        }
+        if let Some((was, vote)) = self.said.committee_votes.get(&(number, round, Phase::Prevote)) {
+            return Ok(if *was == block.batch { vec![send(from, Self::vote_msg(vote))] } else { vec![] });
+        }
+        if k.slot(c.l1_slot).is_none_or(|now| round > now + 1) {
+            return Err("a round to come".into());
+        }
+        if let Some(p) = &polka {
+            if (p.ballot.phase, p.ballot.batch, p.ballot.lane.seq) != (Phase::Prevote, block.batch, number) {
+                return Err("not the prevotes for the block".into());
+            }
+            c.com.certified(p).map_err(why)?;
+            k.prefer(p)?;
+        }
+        let (root, mut out) = (block.header.root(), vec![]);
+        if k.has(&root) && !k.holds(block.seq, &block.batch) && k.next_seq() > number {
+            // This one holds a better chain. Whoever asks may not have seen it.
+            if let Some(tip) = k.whole(&k.tip().root()) {
+                out.push(send(from, WireMsg::ChainBlocks { blocks_hex: vec![hex::encode(tip.to_bytes())], locks_hex: vec![], begins: false }));
+            }
+        }
+        let room = self.calls.len() < 64;
+        match self.calls.iter_mut().find(|x| (x.number, x.round, x.block) == (number, round, root)) {
+            Some(x) => {
+                if !x.from.contains(&from) {
+                    x.from.push(from);
+                }
+                x.polka = x.polka.take().or(polka);
+            }
+            // The blocks before it may still be on their way.
+            None if room => self.calls.push(Call { from: vec![from], number, round, block: root, batch: block.batch, slot: block.slot(), polka, at_ms: c.now_ms }),
+            None => {}
+        }
+        Ok(out)
     }
 
     pub(super) fn status(&self) -> Value {
@@ -148,44 +202,39 @@ impl Seat {
 
     /// Votes that were cast for the batch `root` at `seq`. A member whose part in a number is over helps with these alone.
     fn votes_again(&self, to: PeerId, seq: u64, root: &Digest) -> Effects {
-        let all = self.said.committee_votes.range((seq, 0, Phase::Prevote)..=(seq, u8::MAX, Phase::Precommit));
+        let all = self.said.committee_votes.range((seq, 0, Phase::Prevote)..=(seq, u64::MAX, Phase::Precommit));
         all.filter(|v| v.1.0 == *root).map(|v| send(to, Self::vote_msg(&v.1.1))).collect()
     }
 
     /// Log a ballot with the stand it leaves, then send it.
-    fn cast(&mut self, wal: &mut Wal, to: PeerId, old: Option<StandSnapshot>, b: Ballot, on: Option<Proposal>) -> Result<Effects, String> {
+    fn cast(&mut self, wal: &mut Wal, to: &[PeerId], old: Option<StandSnapshot>, b: Ballot) -> Result<Effects, String> {
         let seq = b.lane.seq;
         let vote = self.member.sign(&[b]).pop().ok_or("a vote")?;
         let vote_wire = encode_vote(&vote);
         let stand = self.member.stand(seq).ok_or("a stand")?;
-        let r = WalRecord::CommitteeBallot { seq, round: b.lane.round, phase: b.phase, batch_root: b.batch, stand, vote_wire: vote_wire.clone(), locked_on: on.as_ref().map(Proposal::to_bytes).transpose()? };
+        let r = WalRecord::CommitteeBallot { seq, round: b.lane.round, phase: b.phase, batch_root: b.batch, stand, vote_wire: vote_wire.clone() };
         if let Err(e) = wal.append(&r) {
             self.member.restore_stand(seq, old.unwrap_or_default()).map_err(why)?;
             return Err(e.to_string());
         }
         self.said.apply(&r);
-        self.locked_on = on.or(self.locked_on.take());
-        Ok(vec![send(to, Self::vote_msg(&vote_wire))])
+        self.ballots += 1;
+        if self.ballots >= BALLOTS {
+            wal.compact(&self.all_said()).map_err(|e| e.to_string())?;
+            self.ballots = 0;
+        }
+        Ok(to.iter().map(|to| send(*to, Self::vote_msg(&vote_wire))).collect())
     }
 
-    fn propose(&mut self, c: &Common, wal: &mut Wal, from: PeerId, lane: &str, batch: &str, a: &str, polka: Option<&str>, block: Option<&str>, public: Option<&str>, earlier: &[String]) -> Result<Effects, String> {
+    fn propose(&mut self, c: &Common, wal: &mut Wal, from: PeerId, lane: &str, batch: &str, a: &str, polka: Option<&str>) -> Result<Effects, String> {
+        if c.chain.is_some() {
+            return Err("a batch without its block".into());
+        }
         let lane = lane_of_hex(lane)?;
         let batch = decode_blind_batch(&unhex("a batch", batch)?).ok_or("not a batch")?;
         let root = batch.root();
-        // It precommits what it can show the others. So after a restart it takes in the batch again, and then gives the vote it gave.
-        let said = self.said.committee_votes.get(&(lane.seq, lane.round, Phase::Prevote));
-        let lacks = c.chain.is_some() && self.bodies.iter().all(|p| p.blind.root() != root);
-        let again = said.filter(|v| lacks && v.0 == root).map(|v| send(from, Self::vote_msg(&v.1)));
-        if let Some((was, vote)) = said.filter(|_| again.is_none()) {
-            return match (*was == root, &c.chain) {
-                (true, _) => Ok(vec![send(from, Self::vote_msg(vote))]),
-                // Another producer has the round. This one makes its next batch for a later one.
-                (false, Some(_)) => {
-                    let block_hex = self.wins.as_ref().and_then(|w| w.of_batch(was)).map(|b| hex::encode(b.to_bytes()));
-                    Ok(vec![send(from, WireMsg::RoundTaken { seq: lane.seq, block_hex })])
-                }
-                (false, None) => Err("another batch has this round's prevote".into()),
-            };
+        if let Some((was, vote)) = self.said.committee_votes.get(&(lane.seq, lane.round.into(), Phase::Prevote)) {
+            return if *was == root { Ok(vec![send(from, Self::vote_msg(vote))]) } else { Err("another batch has this round's prevote".into()) };
         }
         if self.said.committee_stands.get(&lane.seq).is_some_and(|s| s.released) {
             return Ok(self.votes_again(from, lane.seq, &root));
@@ -198,64 +247,12 @@ impl Seat {
         let a = decode_availability(&unhex("an opening", a)?).ok_or("not an opening")?;
         batch.check(&c.com, &was.root, was.pair, &was.holders, &a).map_err(why)?;
         let polka = polka.map(|p| decode_blind_cert(&unhex("a certificate", p)?).ok_or("not a certificate".to_string())).transpose()?;
-        let Some(chain) = &c.chain else { return self.vote(c, wal, from, lane, &batch, polka.as_ref()) };
-        if self.voting.0 != lane.seq {
-            self.voting = (lane.seq, c.now_ms);
-        }
-        if self.heard.iter().any(|h| (h.lane, h.block.batch) == (lane, root)) {
-            return Ok(vec![]);
-        }
-        let public = unhex("a public part", public.ok_or("a batch without its public part")?)?;
-        let block = block_of(block)?;
-        let said = PublicPart::from_bytes(&public)?;
-        // The slot in the public part is the one that the header on L1 will have.
-        if !block.names(&batch) || block.public != PublicPart::digest(&public) || said.slot != block.slot() {
-            return Err("the block of another batch".into());
-        }
-        // Once it is locked it is too late to say that L1 has no such entries.
-        self.queued(c, lane.seq, said.inbox, &said)?;
-        let wins = self.wins.as_mut().ok_or("no blocks here")?;
-        for b in earlier.iter().take(usize::from(u8::MAX)) {
-            wins.add(chain, &block_of(Some(b))?, c.l1_slot)?;
-        }
-        let twice = wins.add(chain, &block, c.l1_slot)?;
-        if let Some(was) = twice {
-            return Ok(vec![super::to_all(super::BroadcastTarget::AllWatchtowers, WireMsg::TwoBlocks { blocks_hex: [was, block].map(|b| hex::encode(b.unproved().to_bytes())).into() })]);
-        }
-        // A quorum's prevotes for a batch say that its block was good when it came.
-        if let Some(p) = &polka {
-            // It needs no block for its round. But rounds that follow each other for want of an answer take their time, or whoever has a quorum's prevotes could use them all up.
-            let known = wins.rounds().max(usize::from(p.ballot.lane.round) + 1);
-            let voted = self.said.committee_votes.range((lane.seq, 0, Phase::Prevote)..=(lane.seq, u8::MAX, Phase::Precommit)).next_back().map_or(0, |v| usize::from(v.0.1) + 1);
-            let waited = c.now_ms >= self.voting.1 + c.round_ms * patience(lane.round.saturating_sub(1)) / 2;
-            if usize::from(lane.round) > if waited { known.max(voted) + 1 } else { known } {
-                return Err("a round that nothing came before".into());
-            }
-            self.know(chain, Proposal { round: lane.round, blind: batch.clone(), availability: a, public, polka: None, block: Some(block), lock: None });
-            if let Some(vote) = again {
-                return Ok(vec![vote]);
-            }
-            return self.vote(c, wal, from, lane, &batch, polka.as_ref());
-        }
-        if usize::from(lane.round) >= wins.rounds() {
-            return Err("a round that nothing came before, or that begins too early".into());
-        }
-        self.know(chain, Proposal { round: lane.round, blind: batch.clone(), availability: a, public, polka: None, block: Some(block.clone()), lock: None });
-        if let Some(vote) = again {
-            return Ok(vec![vote]);
-        }
-        self.heard.push(Heard { from, lane, batch, block, at_ms: c.now_ms });
-        Ok(vec![])
+        let old = self.member.stand(lane.seq);
+        let b = self.member.prevote(&c.com, lane, &batch, polka.as_ref()).ok_or("no prevote: another batch is locked, or the round is over")?;
+        self.cast(wal, &[from], old, b)
     }
 
-    fn know(&mut self, chain: &Chain, p: Proposal) {
-        self.bodies.retain(|b| b.blind.lane.seq == chain.next_seq());
-        if self.bodies.iter().all(|b| b.blind.root() != p.blind.root()) {
-            self.bodies.push(p);
-        }
-    }
-
-    fn polka(&mut self, c: &Common, wal: &mut Wal, from: PeerId, cert: &str) -> Result<Effects, String> {
+    fn polka(&mut self, c: &mut Common, wal: &mut Wal, from: PeerId, cert: &str) -> Result<Effects, String> {
         let polka = decode_blind_cert(&unhex("a certificate", cert)?).ok_or("not a certificate")?;
         let b = polka.ballot;
         if let Some((was, vote)) = self.said.committee_votes.get(&(b.lane.seq, b.lane.round, Phase::Precommit)) {
@@ -264,30 +261,32 @@ impl Seat {
         if self.said.committee_stands.get(&b.lane.seq).is_some_and(|s| s.released) {
             return Ok(self.votes_again(from, b.lane.seq, &b.batch));
         }
-        let body = self.bodies.iter().find(|p| p.block.as_ref().is_some_and(|x| x.batch == b.batch)).cloned();
-        if c.chain.is_some() && body.is_none() {
-            // It comes with the next message. A lock on a batch that this member could not show would leave the others nothing to propose.
-            return Ok(vec![]);
+        if let Some(k) = &mut c.chain {
+            if k.voting() != Some(b.lane.seq) {
+                return Ok(self.elsewhere(c, from, b.lane.seq, &b.batch));
+            }
+            c.com.certified(&polka).map_err(why)?;
+            // It is on the disk that this member holds the block. A lock on one that it could not show would leave the others nothing to propose.
+            if !k.prefer(&polka)? {
+                return Ok(c.ask_chain(None).map(|m| send(from, m)).into_iter().collect());
+            }
         }
         let old = self.member.stand(b.lane.seq);
         match self.member.precommit(&c.com, &polka) {
-            Some(b) => {
-                let on = body.map(|p| Proposal { round: b.lane.round, polka: Some(polka), ..p });
-                self.cast(wal, from, old, b, on)
-            }
+            Some(b) => self.cast(wal, &[from], old, b),
             // It is locked in a later round, so this one is over for it.
             None => Ok(self.votes_again(from, b.lane.seq, &b.batch)),
         }
     }
 
-    fn release(&mut self, c: &mut Common, wal: &mut Wal, from: PeerId, batch: &str, lock: &str, block: Option<&str>) -> Result<Effects, String> {
+    fn release(&mut self, c: &mut Common, wal: &mut Wal, from: PeerId, batch: &str, lock: &str) -> Result<Effects, String> {
         let batch = decode_blind_batch(&unhex("a batch", batch)?).ok_or("not a batch")?;
-        if let Some(k) = c.chain.as_ref().filter(|k| k.next_seq() < batch.lane.seq) {
-            return Ok(vec![send(from, WireMsg::FetchChain { from: k.next_seq() })]);
-        }
         let lock = decode_blind_cert(&unhex("a certificate", lock)?).ok_or("not a certificate")?;
-        self.release_locked(c, wal, &batch, &lock, block)?;
         let seq = batch.lane.seq;
+        if !self.release_locked(c, wal, &batch, &lock)? {
+            // The blocks before it are missing here.
+            return Ok(c.ask_chain(None).map(|m| send(from, m)).into_iter().collect());
+        }
         // Of a batch that was final before this member was back it has given nothing, and nobody needs it.
         let Some(r) = self.said.committee_releases.get(&seq) else { return Ok(vec![]) };
         // Signed, so that what it gives is its own to answer for. The log has it for this batch and no other.
@@ -297,26 +296,22 @@ impl Seat {
         Ok(vec![send(from, WireMsg::TicketReleaseReply { member: given.member, seq, round: r.round, release_wire_hex, slot_key_hex, signature_hex })])
     }
 
-    /// See to it that this member's release of `batch`, which `lock` locks, is in the log.
-    fn release_locked(&mut self, c: &mut Common, wal: &mut Wal, batch: &BlindBatch, lock: &BlindCert, block: Option<&str>) -> Result<(), String> {
+    /// See to it that this member's release of `batch`, which `lock` locks, is in the log. `false`: where there are many producers it does not see on its chain that the batch is locked.
+    fn release_locked(&mut self, c: &mut Common, wal: &mut Wal, batch: &BlindBatch, lock: &BlindCert) -> Result<bool, String> {
         let (seq, root) = (batch.lane.seq, batch.root());
-        let next = Locked { root, pair: batch.next_pair(), holders: batch.next.iter().map(|r| r.payer).collect() };
-        if c.chain.as_ref().is_some_and(|k| k.block(seq).is_some_and(|b| b.batch == root && k.is_certified(b))) && c.com.locks(lock, batch).is_err() {
-            // This node began at it, by the stake's certificate, and does not know whose votes locked it.
-            keep(&mut self.locked, seq, next);
-            return Ok(());
-        }
-        // The chain first: a member that has not the blocks before this one asks for them, and gives its keys then.
-        if let Some(chain) = c.chain.as_mut().filter(|k| k.block(seq).is_none_or(|b| b.batch != root) || !self.locked.contains_key(&seq)) {
-            let block = block_of(block)?;
-            c.com.locks(lock, batch).map_err(why)?;
-            if !block.names(batch) {
-                return Err("the block of another batch".into());
+        let mut above = vec![];
+        let mut lock = lock.clone();
+        if let Some(k) = &mut c.chain {
+            if !(seq < k.locked() && k.holds(seq, &root) && k.lock_of(seq).is_some()) {
+                k.lock_by(&lock, &c.com, &c.roster)?;
+                if !(seq < k.locked() && k.holds(seq, &root)) {
+                    return Ok(false);
+                }
+                c.weigh();
             }
-            if block.seq == chain.next_seq() {
-                chain.check(&block, c.l1_slot)?;
-            }
-            chain.lock(block)?;
+            // One that is long final has nobody's lock here any more.
+            let Some(l) = c.chain.as_ref().and_then(|k| k.lock_of(seq)) else { return Ok(true) };
+            (lock, above) = l;
         }
         if let Some(was) = self.said.committee_releases.get(&seq) {
             if was.root != root {
@@ -324,8 +319,7 @@ impl Seat {
             }
         } else {
             if !self.unwritten.contains_key(&seq) {
-                c.com.locks(lock, batch).map_err(why)?;
-                let r = self.member.release(&c.com, lock, batch).map_err(why)?;
+                let r = self.member.release(&c.com, &lock, batch, &above).map_err(why)?;
                 let release_wire = r.as_ref().map(encode_ticket_release).transpose()?;
                 let stand = self.member.stand(seq).ok_or("a stand")?;
                 let slot_key = slots::release(&mut self.slots, batch).as_ref().map(slots::encode_slot_keys);
@@ -338,9 +332,9 @@ impl Seat {
         }
         if !self.locked.contains_key(&seq) {
             // The root has all that the next batch is checked by.
-            keep(&mut self.locked, seq, next);
+            keep(&mut self.locked, seq, Locked { root, pair: batch.next_pair(), holders: batch.next.iter().map(|r| r.payer).collect() });
         }
-        Ok(())
+        Ok(true)
     }
 
     fn header_msg(&self, seq: u64) -> Option<WireMsg> {
@@ -379,12 +373,13 @@ impl Seat {
         if batch.lane.seq != seq {
             return Err("a lock of another number".into());
         }
-        c.com.locks(&lock, &batch).map_err(why)?;
-        self.release_locked(c, wal, &batch, &lock, how.block_hex.as_deref())?;
+        if !self.release_locked(c, wal, &batch, &lock)? {
+            return Ok(c.ask_chain(None).map(|m| send(from, m)).into_iter().collect());
+        }
         let public = unhex("a public part", &how.public_hex)?;
         let digest = PublicPart::digest(&public);
         let named = match &c.chain {
-            Some(_) => how.block_hex.as_deref().map(|b| block_of(Some(b))).transpose()?.is_some_and(|b| b.public == digest && b.names(&batch)),
+            Some(k) => k.block(seq).is_some_and(|b| b.public == digest && b.names(&batch)),
             None => digest == batch.public,
         };
         if !named {
@@ -392,7 +387,7 @@ impl Seat {
         }
         let public = PublicPart::from_bytes(&public)?;
         if public.inbox == inbox {
-            self.queued(c, seq, inbox, &public)?;
+            c.queued(seq, inbox, &public)?;
         }
         // A slot that is still to come would hold up every batch behind this one, on L1 too.
         let l1 = c.l1.as_ref().ok_or("this member has not seen L1 yet")?;
@@ -436,22 +431,6 @@ impl Seat {
         Ok(self.header_msg(seq).map(|m| send(from, m)).into_iter().collect())
     }
 
-    /// What a batch takes from L1's queue is there, as this member sees L1 itself: a message of the queue has no signatures here. L1 settles no
-    /// batch of another queue, but whoever goes by the committee's word does not wait for L1. The sequencer asks again when this member was behind.
-    fn queued(&self, c: &Common, seq: u64, inbox: u64, public: &PublicPart) -> Result<(), String> {
-        let l1 = c.l1.as_ref().ok_or("this member has not seen L1 yet")?;
-        if l1.seq > seq {
-            return Ok(());
-        }
-        for (index, e) in (inbox..).zip(public.entries()?) {
-            let there = l1.pending_deposits.iter().find(|d| d.index == index).map(|d| d.to_entry()).transpose()?;
-            if there != Some(e) {
-                return Err(format!("entry {index} is not in L1's queue as this member sees it"));
-            }
-        }
-        Ok(())
-    }
-
     /// Know the state before batch `s.seq`, now and after a restart.
     fn known(&mut self, wal: &mut Wal, s: DeskState) -> Result<(), String> {
         if self.before.last_key_value().is_some_and(|b| *b.0 >= s.seq) {
@@ -485,7 +464,6 @@ impl Seat {
                 batch_root: *root,
                 stand: s.committee_stands[seq].clone(),
                 vote_wire: vote.clone(),
-                locked_on: s.committee_locked_on.as_ref().filter(|l| l.0 == *seq && *phase == Phase::Precommit).map(|l| l.1.clone()),
             });
         }
         for (seq, r) in &s.committee_releases {
@@ -531,11 +509,11 @@ impl Seat {
                 let key = self.member.publish(&lane_of_hex(&lane_hex)?, ticket).map_err(why)?;
                 Ok(vec![send(from, WireMsg::TicketKeyReply { member: self.member.index(), key_wire_hex: hex::encode(encode_ticket_key(&key)?) })])
             }
-            WireMsg::ProposeBlind { lane_hex, batch_wire_hex, availability_wire_hex, valid_polka_hex, block_hex, public_hex, earlier_hex } => {
-                self.propose(c, wal, from, &lane_hex, &batch_wire_hex, &availability_wire_hex, valid_polka_hex.as_deref(), block_hex.as_deref(), public_hex.as_deref(), &earlier_hex)
+            WireMsg::ProposeBlind { lane_hex, batch_wire_hex, availability_wire_hex, valid_polka_hex } => {
+                self.propose(c, wal, from, &lane_hex, &batch_wire_hex, &availability_wire_hex, valid_polka_hex.as_deref())
             }
             WireMsg::PolkaReached { polka_cert_hex } => self.polka(c, wal, from, &polka_cert_hex),
-            WireMsg::RequestTicketRelease { batch_wire_hex, lock_cert_hex, block_hex } => self.release(c, wal, from, &batch_wire_hex, &lock_cert_hex, block_hex.as_deref()),
+            WireMsg::RequestTicketRelease { batch_wire_hex, lock_cert_hex } => self.release(c, wal, from, &batch_wire_hex, &lock_cert_hex),
             WireMsg::CertifySettledBatch { at_seq, inbox, pre_state_hex, settled_wire_hex, sequencing, .. } => {
                 self.certify(c, wal, from, at_seq, inbox, &pre_state_hex, &settled_wire_hex, &sequencing)
             }
@@ -562,7 +540,7 @@ mod tests {
     use crate::book::Entry;
     use crate::cli::{KeygenOptions, bootstrap_l1, generate_cluster_configs};
     use crate::config::{NetworkManifest, RoleConfig};
-    use crate::core::{NodeCore, NodeIn, Role};
+    use crate::core::{NodeCore, NodeIn};
     use crate::l1::L1Adapter as _;
     use panzk_zkvm::solana_squared::{Deposit, solana_key};
 
@@ -578,9 +556,8 @@ mod tests {
         let cfg = RoleConfig { wal_dir: dir.path().join("wal"), ..RoleConfig::load(&made.committee[0]).unwrap() };
         let mut node = NodeCore::open(&cfg, &m).unwrap();
         let takes = |node: &NodeCore, seq: u64, inbox: u64, amounts: &[u64]| {
-            let Role::Committee(seat) = &node.of else { unreachable!() };
             let entry = |n: &u64| hex::encode(Entry { of: Deposit::value(*n, solana_key(&[7; 32])), brings: vec![] }.to_bytes());
-            seat.queued(&node.common, seq, inbox, &PublicPart { deposits: amounts.iter().map(entry).collect(), ..PublicPart::default() })
+            node.common.queued(seq, inbox, &PublicPart { deposits: amounts.iter().map(entry).collect(), ..PublicPart::default() })
         };
         l1.deposit(5_000_000, &solana_key(&[7; 32]), None).unwrap();
         l1.deposit(6_000_000, &solana_key(&[7; 32]), None).unwrap();

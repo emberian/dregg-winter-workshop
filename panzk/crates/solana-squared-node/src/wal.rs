@@ -4,7 +4,7 @@
 //! A promise, a vote, a release of ticket keys or a signature is on the disk before it is sent, so a node that starts again never contradicts what it said. What a
 //! crash left of a record at the end is cut off; damage before the end is an error. One process at a time has the log.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -61,14 +61,11 @@ pub enum WalRecord {
     /// Committee member Tendermint ballot (`Prevote` or `Precommit`) + updated `StandSnapshot`, persisted before signing/sending.
     CommitteeBallot {
         seq: u64,
-        round: u8,
+        round: u64,
         phase: Phase,
         batch_root: Digest,
         stand: StandSnapshot,
         vote_wire: Vec<u8>,
-        /// Of a precommit where there are many producers: the batch and the prevotes for it (`core::Proposal::to_bytes`). A member that is locked on a batch
-        /// has to be able to show it to whoever proposes another.
-        locked_on: Option<Vec<u8>>,
     },
     /// Committee member `pqtr-sched` cover seed release for a quorum-locked batch, persisted before puncturing/sending.
     CommitteeRelease {
@@ -114,19 +111,18 @@ fn put_bytes(out: &mut Vec<u8>, b: &[u8]) {
 }
 
 fn put_stand(out: &mut Vec<u8>, s: &StandSnapshot) {
-    put_u32(out, s.prevoted.len() as u32);
-    for &r in &s.prevoted {
-        out.push(r);
-    }
-    put_u32(out, s.precommitted.len() as u32);
-    for &r in &s.precommitted {
-        out.push(r);
+    match s.prevoted {
+        None => out.push(0),
+        Some(r) => {
+            out.push(1);
+            put_u64(out, r);
+        }
     }
     match &s.locked {
         None => out.push(0),
         Some((r, d)) => {
             out.push(1);
-            out.push(*r);
+            put_u64(out, *r);
             out.extend_from_slice(d);
         }
     }
@@ -159,25 +155,14 @@ fn take_vec(b: &mut &[u8]) -> Option<Vec<u8>> {
 }
 
 fn take_stand(b: &mut &[u8]) -> Option<StandSnapshot> {
-    let n_pre = take_u32(b)? as usize;
-    if n_pre > 256 {
-        return None;
-    }
-    let mut prevoted = BTreeSet::new();
-    for _ in 0..n_pre {
-        prevoted.insert(take_u8(b)?);
-    }
-    let n_com = take_u32(b)? as usize;
-    if n_com > 256 {
-        return None;
-    }
-    let mut precommitted = BTreeSet::new();
-    for _ in 0..n_com {
-        precommitted.insert(take_u8(b)?);
-    }
+    let prevoted = match take_u8(b)? {
+        0 => None,
+        1 => Some(take_u64(b)?),
+        _ => return None,
+    };
     let locked = match take_u8(b)? {
         0 => None,
-        1 => Some((take_u8(b)?, take::<50>(b)?)),
+        1 => Some((take_u64(b)?, take::<50>(b)?)),
         _ => return None,
     };
     let released = match take_u8(b)? {
@@ -185,7 +170,7 @@ fn take_stand(b: &mut &[u8]) -> Option<StandSnapshot> {
         1 => true,
         _ => return None,
     };
-    Some(StandSnapshot { prevoted, precommitted, locked, released })
+    Some(StandSnapshot { prevoted, locked, released })
 }
 
 impl WalRecord {
@@ -214,15 +199,14 @@ impl WalRecord {
                 out.extend_from_slice(post_state);
                 put_u64(&mut out, *released_var);
             }
-            WalRecord::CommitteeBallot { seq, round, phase, batch_root, stand, vote_wire, locked_on } => {
+            WalRecord::CommitteeBallot { seq, round, phase, batch_root, stand, vote_wire } => {
                 out.push(4);
                 put_u64(&mut out, *seq);
-                out.push(*round);
+                put_u64(&mut out, *round);
                 out.push(*phase as u8);
                 out.extend_from_slice(batch_root);
                 put_stand(&mut out, stand);
                 put_bytes(&mut out, vote_wire);
-                put_bytes(&mut out, locked_on.as_deref().unwrap_or(&[]));
             }
             WalRecord::CommitteeRelease { seq, round, batch_root, stand, release_wire, slot_key } => {
                 out.push(5);
@@ -293,7 +277,7 @@ impl WalRecord {
             }
             4 => {
                 let seq = take_u64(&mut b)?;
-                let round = take_u8(&mut b)?;
+                let round = take_u64(&mut b)?;
                 let phase = match take_u8(&mut b)? {
                     0 => Phase::Prevote,
                     1 => Phase::Precommit,
@@ -302,8 +286,7 @@ impl WalRecord {
                 let batch_root = take::<50>(&mut b)?;
                 let stand = take_stand(&mut b)?;
                 let vote_wire = take_vec(&mut b)?;
-                let locked_on = Some(take_vec(&mut b)?).filter(|p| !p.is_empty());
-                WalRecord::CommitteeBallot { seq, round, phase, batch_root, stand, vote_wire, locked_on }
+                WalRecord::CommitteeBallot { seq, round, phase, batch_root, stand, vote_wire }
             }
             5 => {
                 let seq = take_u64(&mut b)?;
@@ -375,6 +358,9 @@ pub struct Released {
     pub slot_key: Option<Vec<u8>>,
 }
 
+/// The votes that a member can give again, of one number. Without a quorum for a long time there is a round for each block, and nobody asks for the votes of an old one.
+const VOTES: usize = 32;
+
 /// What the records of a log say together.
 #[derive(Clone, Debug, Default)]
 pub struct ReplayState {
@@ -383,9 +369,8 @@ pub struct ReplayState {
     pub sequencer_settled: BTreeMap<u64, (Digest, u64)>,
     pub active_promised_var: u128,
     pub committee_stands: BTreeMap<u64, StandSnapshot>,
-    pub committee_votes: BTreeMap<(u64, u8, Phase), (Digest, Vec<u8>)>,
-    /// The last batch it precommitted, with its number, where there are many producers.
-    pub committee_locked_on: Option<(u64, Vec<u8>)>,
+    /// By number, round and phase: those of the last [`VOTES`] rounds of each number.
+    pub committee_votes: BTreeMap<(u64, u64, Phase), (Digest, Vec<u8>)>,
     pub committee_releases: BTreeMap<u64, Released>,
     pub committee_header_sigs: BTreeMap<u64, ([u8; HEADER_BYTES], [u8; 64])>,
     pub latest_checkpoint: Option<(u64, u64, [u8; 32], Vec<u8>)>,
@@ -429,10 +414,16 @@ impl ReplayState {
                     self.active_promised_var = self.active_promised_var.saturating_sub(u128::from(*released_var));
                 }
             }
-            WalRecord::CommitteeBallot { seq, round, phase, batch_root, stand, vote_wire, locked_on } => {
-                self.committee_locked_on = locked_on.clone().map(|p| (*seq, p)).or(self.committee_locked_on.take());
+            WalRecord::CommitteeBallot { seq, round, phase, batch_root, stand, vote_wire } => {
                 self.committee_stands.insert(*seq, stand.clone());
                 self.committee_votes.insert((*seq, *round, *phase), (*batch_root, vote_wire.clone()));
+                let of = (*seq, 0, Phase::Prevote)..=(*seq, u64::MAX, Phase::Precommit);
+                if self.committee_votes.range(of.clone()).count() > VOTES {
+                    // Not the last precommit: whoever gathers that one may still need it.
+                    let last = self.committee_votes.range(of.clone()).rev().find(|v| v.0.2 == Phase::Precommit).map(|v| *v.0);
+                    let old = self.committee_votes.range(of).map(|v| *v.0).find(|k| Some(*k) != last);
+                    old.map(|k| self.committee_votes.remove(&k));
+                }
             }
             WalRecord::CommitteeRelease { seq, round, batch_root, stand, release_wire, slot_key } => {
                 self.committee_stands.insert(*seq, stand.clone());
@@ -678,9 +669,8 @@ mod tests {
 
     fn sample_records() -> Vec<WalRecord> {
         let mut stand = StandSnapshot::default();
-        stand.prevoted.insert(0);
-        stand.precommitted.insert(0);
-        stand.locked = Some((0, [0xAB; 50]));
+        stand.prevoted = Some(90_000);
+        stand.locked = Some((90_000, [0xAB; 50]));
         vec![
             WalRecord::SequencerPreconf {
                 instance: [0x11; 32],
@@ -693,12 +683,11 @@ mod tests {
             },
             WalRecord::CommitteeBallot {
                 seq: 0,
-                round: 0,
+                round: 90_000,
                 phase: Phase::Precommit,
                 batch_root: [0xAB; 50],
                 stand: stand.clone(),
                 vote_wire: vec![1, 2, 3, 4, 5],
-                locked_on: Some(vec![7; 90]),
             },
             WalRecord::CommitteeRelease {
                 seq: 0,
@@ -761,7 +750,7 @@ mod tests {
         assert_eq!(replay.active_promised_var, 0);
         assert_eq!(replay.watchtower_preconfs, [(Preconf { instance: [0x11; 32], slot: 8, seq: 7, digest: [0x55; 32] }, [0x66; 64])]);
         assert!(replay.committee_stands[&0].released);
-        assert_eq!(replay.committee_stands[&0].locked, Some((0, [0xAB; 50])));
+        assert_eq!(replay.committee_stands[&0].locked, Some((90_000, [0xAB; 50])));
 
         wal.compact(&expected[1..3]).unwrap();
         drop(wal);

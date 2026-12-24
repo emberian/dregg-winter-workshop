@@ -169,7 +169,7 @@ fn vote(s: &mut Seats, b: &BlindBatch, votes: &mut dyn FnMut(&mut Member, &Commi
         sign = sign.min(t);
         all.append(&mut w);
     }
-    let ballot = Ballot { lane: b.lane, phase, batch: b.root() };
+    let ballot = Ballot { lane: b.lane.into(), phase, batch: b.root() };
     let (gather, c) = least(3, || Certificate::gather(&s.com, ballot, &all).unwrap());
     (sign, gather, c)
 }
@@ -196,13 +196,13 @@ fn blind() {
         row(format!("n={n}: a certificate checked"), certified);
         let (_, _, lock) = vote(&mut s, &b, &mut |m, c| m.precommit(c, &polka), Phase::Precommit);
         let t = Instant::now();
-        let first = s.members[0].release(&s.com, &lock, &b).unwrap().unwrap();
+        let first = s.members[0].release(&s.com, &lock, &b, &[]).unwrap().unwrap();
         let release = t.elapsed();
         row(format!("n={n}: a member's release for 32 of 32 tickets, the lock checked in it"), release);
         row(format!("n={n}: the release, bytes"), first.encode().unwrap().len());
         let mut releases = vec![first];
         for m in &mut s.members[1..s.com.threshold] {
-            releases.push(m.release(&s.com, &lock, &b).unwrap().unwrap());
+            releases.push(m.release(&s.com, &lock, &b, &[]).unwrap().unwrap());
         }
         let keys = |t: u32| s.members.iter().map(|m| m.publish(&lane, t)).collect();
         let (open, got) = least(3, || s.com.open(&b, &keys, &releases).unwrap());

@@ -13,7 +13,8 @@
 //!
 //! **The lock.** The members vote twice on a [`BlindBatch`]: prevotes, then precommits of what a quorum prevoted. A member that
 //! precommitted prevotes another batch only on a later quorum of prevotes for it, so one sequence number locks one batch over
-//! all its rounds (Lean `one_lock_per_seq`). A member signs one Merkle root for everything it votes on in a tick
+//! all its rounds (Lean `one_lock_per_seq`). Where the chain grows ahead of its locks, the votes of a number are for a batch at any height from that number on, and its
+//! lock is of all the batches up to that one ([`Committee::locks`]). A member signs one Merkle root for everything it votes on in a tick
 //! ([`Vote`]), and a certificate carries either the quorum's 3,309-byte signatures or one proof of them ([`Seal`]).
 //!
 //! **The release.** Only a locked batch makes a member hand out keys ([`Member::release`]): those of its tickets, by the least
@@ -101,6 +102,34 @@ impl Lane {
 
     fn ticket(&self, bits: u8, index: u32) -> Result<Ticket, BlindError> {
         Ok(Ticket::new(self.tag()?, bits, index)?)
+    }
+}
+
+/// The number and the round of a vote. A round of votes is not a round of keys: where many producers propose, it is the slot of the block voted on, and slots do not run out.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Round {
+    pub instance: [u8; 32],
+    pub epoch: u64,
+    /// The first number that has no lock.
+    pub seq: u64,
+    pub round: u64,
+}
+
+impl Round {
+    pub fn bytes(&self) -> [u8; 56] {
+        let mut b = [0; 56];
+        b[..32].copy_from_slice(&self.instance);
+        b[32..40].copy_from_slice(&self.epoch.to_le_bytes());
+        b[40..48].copy_from_slice(&self.seq.to_le_bytes());
+        b[48..].copy_from_slice(&self.round.to_le_bytes());
+        b
+    }
+}
+
+/// The vote on what was sealed to a round, in that round.
+impl From<Lane> for Round {
+    fn from(l: Lane) -> Self {
+        Round { instance: l.instance, epoch: l.epoch, seq: l.seq, round: l.round.into() }
     }
 }
 
@@ -202,6 +231,11 @@ impl Committee {
         Lane { instance: self.roster.instance, epoch: self.roster.epoch, seq, round }
     }
 
+    /// The votes of number `seq` in round `round`.
+    pub fn round(&self, seq: u64, round: u64) -> Round {
+        Round { instance: self.roster.instance, epoch: self.roster.epoch, seq, round }
+    }
+
     /// From number `seq` on the members vote with these weights: those of the stakes that the block before leaves.
     pub fn weigh(&mut self, seq: u64, w: Weights) {
         let all = self.weights.get_or_insert_with(BTreeMap::new);
@@ -253,7 +287,7 @@ impl Committee {
         let tag = o.ticket.tag;
         let (seq, round) = (tag.lane() / ROUNDS, (tag.lane() % ROUNDS) as u8);
         let lane = self.lane(seq, round);
-        if self.locks(lock, batch).is_err() || seq != batch.lane.seq || lane.tag() != Ok(tag) {
+        if self.locks(lock, batch, &[]).is_err() || seq != batch.lane.seq || lane.tag() != Ok(tag) {
             return false;
         }
         let included = if round == batch.lane.round { batch.tickets() } else { Vec::new() };
@@ -275,13 +309,18 @@ impl Committee {
 
     /// Whether `c` is a quorum's on its ballot.
     pub fn certified(&self, c: &Certificate) -> Result<(), BlindError> {
+        self.certified_by(c, &|members| self.reached(c.ballot.lane.seq, members))
+    }
+
+    /// The same where `reached` says who is a quorum: for a number of a history that the weights here are not of.
+    pub fn certified_by(&self, c: &Certificate, reached: &dyn Fn(&BTreeSet<u32>) -> bool) -> Result<(), BlindError> {
         let no = |why| Err(BlindError::Certificate(why));
         let b = &c.ballot;
         if (b.lane.instance, b.lane.epoch) != (self.roster.instance, self.roster.epoch) {
             return no("of another instance or epoch");
         }
         let members: BTreeSet<u32> = c.votes.iter().map(|v| v.0.member).collect();
-        if members.len() != c.votes.len() || !self.reached(b.lane.seq, &members) {
+        if members.len() != c.votes.len() || !reached(&members) {
             return no("no quorum");
         }
         for (s, path) in &c.votes {
@@ -307,10 +346,16 @@ impl Committee {
         Ok(())
     }
 
-    /// `c` locks `batch`.
-    pub fn locks(&self, c: &Certificate, batch: &BlindBatch) -> Result<(), BlindError> {
-        let b = &c.ballot;
-        if b.phase != Phase::Precommit || b.batch != batch.root() || b.lane.seq != batch.lane.seq {
+    /// `c` locks `batch`: its votes are for `batch`, or for the last of `above`, the batches that go on from it one after another. A lock is of all from its number on.
+    pub fn locks(&self, c: &Certificate, batch: &BlindBatch, above: &[BlindBatch]) -> Result<(), BlindError> {
+        let (b, mut at) = (&c.ballot, (batch.lane.seq, batch.root()));
+        for next in above {
+            if (next.lane.seq, next.prev) != (at.0 + 1, at.1) {
+                return Err(BlindError::Certificate("batches that are not one after another"));
+            }
+            at = (next.lane.seq, next.root());
+        }
+        if b.phase != Phase::Precommit || b.batch != at.1 || b.lane.seq > batch.lane.seq {
             return Err(BlindError::Certificate("not a lock of this batch"));
         }
         self.certified(c)
@@ -590,14 +635,14 @@ pub enum Phase {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Ballot {
     /// The round of the vote, which a batch proposed again was not sealed to.
-    pub lane: Lane,
+    pub lane: Round,
     pub phase: Phase,
     pub batch: Digest,
 }
 
 impl Ballot {
     fn leaf(&self) -> Hash {
-        keccak(&[b"solana-squared/ballot/v1", &self.lane.bytes(), &[self.phase as u8], &self.batch])
+        keccak(&[b"solana-squared/ballot/v2", &self.lane.bytes(), &[self.phase as u8], &self.batch])
     }
 }
 
@@ -692,10 +737,10 @@ impl Certificate {
 /// Durable consensus and release state of a [`Member`] for one sequence number, persisted to a crash-safe WAL.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct StandSnapshot {
-    pub prevoted: BTreeSet<u8>,
-    pub precommitted: BTreeSet<u8>,
+    /// The last round it prevoted in. It votes in none before it any more.
+    pub prevoted: Option<u64>,
     /// The last batch it precommitted, and the round.
-    pub locked: Option<(u8, Digest)>,
+    pub locked: Option<(u64, Digest)>,
     pub released: bool,
 }
 
@@ -751,6 +796,11 @@ impl Member {
         (com.roster.instance, com.roster.epoch) == (self.instance, self.roster_epoch) && *lane == com.lane(lane.seq, lane.round) && lane.round < self.rounds
     }
 
+    /// Whether `com` is the member's own committee and `at` one of its rounds of votes.
+    fn votes_in(&self, com: &Committee, at: &Round) -> bool {
+        (com.roster.instance, com.roster.epoch) == (self.instance, self.roster_epoch) && *at == com.round(at.seq, at.round)
+    }
+
     /// The member's keys as its roster's key signs them.
     pub fn register(&self, roster: &Handoff, sign: impl FnOnce(&[u8]) -> [u8; 64]) -> Registration {
         let schedule = self.epoch.commitment();
@@ -766,42 +816,50 @@ impl Member {
     /// Whether the member prevotes `batch` in the round of `lane`: once a round, and where it is locked on another batch only
     /// with a quorum's later prevotes for this one. The caller has checked the batch ([`BlindBatch::check`]).
     pub fn prevote(&mut self, com: &Committee, lane: Lane, batch: &BlindBatch, valid: Option<&Certificate>) -> Option<Ballot> {
-        if !self.owns(com, &lane) || !self.owns(com, &batch.lane) {
+        if !self.owns(com, &lane) || !self.owns(com, &batch.lane) || batch.lane.seq != lane.seq {
             return None;
         }
-        let root = batch.root();
-        let later = |from: u8| {
+        self.prevote_from(com, lane.into(), batch.root(), batch.lane.round.into(), valid)
+    }
+
+    /// Whether the member prevotes the batch with root `root` in the round `lane`, where `first` is the round it was first proposed in. The caller has checked the batch,
+    /// that it is of the number `lane.seq` or goes on from there, and that the batch before that number is locked.
+    pub fn prevote_from(&mut self, com: &Committee, lane: Round, root: Digest, first: u64, valid: Option<&Certificate>) -> Option<Ballot> {
+        if !self.votes_in(com, &lane) {
+            return None;
+        }
+        let later = |from: u64| {
             valid.is_some_and(|c| {
                 let b = &c.ballot;
                 b.phase == Phase::Prevote && b.batch == root && b.lane.seq == lane.seq && (from..lane.round).contains(&b.lane.round) && com.certified(c).is_ok()
             })
         };
-        // A batch sealed to an earlier round is one a quorum prevoted then.
-        if batch.lane.seq != lane.seq || batch.lane.round > lane.round || (batch.lane.round < lane.round && !later(batch.lane.round)) {
+        // A batch proposed in an earlier round is one a quorum prevoted then.
+        if first > lane.round || (first < lane.round && !later(first)) {
             return None;
         }
         let s = self.stands.entry(lane.seq).or_default();
-        if s.prevoted.contains(&lane.round) || s.released {
+        if s.prevoted.is_some_and(|r| r >= lane.round) || s.released {
             return None;
         }
         if s.locked.is_some_and(|(r, v)| v != root && !later(r)) {
             return None;
         }
-        s.prevoted.insert(lane.round);
+        s.prevoted = Some(lane.round);
         Some(Ballot { lane, phase: Phase::Prevote, batch: root })
     }
 
     /// The member precommits what `polka` shows a quorum prevoted, once a round, and is locked on it.
     pub fn precommit(&mut self, com: &Committee, polka: &Certificate) -> Option<Ballot> {
         let b = polka.ballot;
-        if !self.owns(com, &b.lane) || b.phase != Phase::Prevote || com.certified(polka).is_err() {
+        if !self.votes_in(com, &b.lane) || b.phase != Phase::Prevote || com.certified(polka).is_err() {
             return None;
         }
         let s = self.stands.entry(b.lane.seq).or_default();
         // A round before the one it is locked in is over for it, and so is one before the last it prevoted in: that vote may be for another batch, and with a lock from before it
         // it would have needed a quorum's later prevotes (Lean `Follows.locked`). Without this a quorum whose prevotes come late locks one batch, and the later round another.
-        let over = s.locked.is_some_and(|(r, _)| b.lane.round <= r) || s.prevoted.last().is_some_and(|r| b.lane.round < *r);
-        if s.released || over || !s.precommitted.insert(b.lane.round) {
+        let over = s.locked.is_some_and(|(r, _)| b.lane.round <= r) || s.prevoted.is_some_and(|r| b.lane.round < r);
+        if s.released || over {
             return None;
         }
         s.locked = Some((b.lane.round, b.batch));
@@ -818,12 +876,12 @@ impl Member {
     }
 
     /// Hand out the keys of `batch`'s tickets, which `lock` locks, and erase every key of its sequence number. `None` for a
-    /// batch without orders.
-    pub fn release(&mut self, com: &Committee, lock: &Certificate, batch: &BlindBatch) -> Result<Option<TicketRelease>, BlindError> {
-        if !self.owns(com, &lock.ballot.lane) || !self.owns(com, &batch.lane) {
+    /// batch without orders. `above` are the batches after it up to the one that was voted on, as [`Committee::locks`] has them.
+    pub fn release(&mut self, com: &Committee, lock: &Certificate, batch: &BlindBatch, above: &[BlindBatch]) -> Result<Option<TicketRelease>, BlindError> {
+        if !self.votes_in(com, &lock.ballot.lane) || !self.owns(com, &batch.lane) {
             return Err(BlindError::Batch("of another instance, epoch or round"));
         }
-        com.locks(lock, batch)?;
+        com.locks(lock, batch, above)?;
         let s = self.stands.entry(batch.lane.seq).or_default();
         if s.released {
             return Err(BlindError::Batch("released before"));

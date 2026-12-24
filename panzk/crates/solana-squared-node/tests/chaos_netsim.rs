@@ -175,7 +175,7 @@ impl Audit {
                 let b = decode_blind_batch(&raw(batch_wire_hex)).unwrap();
                 if self.locks.iter().all(|l| l.0.root() != b.root()) {
                     let c = solana_squared_node::wire::decode_blind_cert(&raw(lock_cert_hex)).unwrap();
-                    com.locks(&c, &b).unwrap();
+                    com.locks(&c, &b, &[]).unwrap();
                     self.locks.push((b, c));
                 }
             }
@@ -519,7 +519,7 @@ impl Sim {
         let round = hex::decode(lane_hex).unwrap()[48];
         let lane = Lane { round, ..b.lane };
         let m = &self.corrupt[&i];
-        let other = Ballot { lane, phase: Phase::Prevote, batch: [0xBB; 50] };
+        let other = Ballot { lane: lane.into(), phase: Phase::Prevote, batch: [0xBB; 50] };
         let votes = m.sign(&[other, Ballot { phase: Phase::Precommit, ..other }]);
         let all: Vec<u32> = (0..1 << self.com.bits).collect();
         let leak = m.leak(&b.lane, &all).unwrap();
@@ -778,8 +778,8 @@ fn partition(n: u32, f: u32) {
     s.until("a quorum's precommits", 10_000, |s| precommits(s).iter().map(|v| v.signed.member).collect::<BTreeSet<_>>().len() >= q);
 
     // Somebody else has the votes. The lock is as good in its hands: a quorum gives it the seeds of batch A.
-    let lock = Certificate::gather(&s.com, Ballot { lane, phase: Phase::Precommit, batch: root }, &precommits(&s)).unwrap();
-    let ask = WireMsg::RequestTicketRelease { batch_wire_hex: hex::encode(encode_blind_batch(&a)), lock_cert_hex: hex::encode(encode_blind_cert(&lock).unwrap()), block_hex: None };
+    let lock = Certificate::gather(&s.com, Ballot { lane: lane.into(), phase: Phase::Precommit, batch: root }, &precommits(&s)).unwrap();
+    let ask = WireMsg::RequestTicketRelease { batch_wire_hex: hex::encode(encode_blind_batch(&a)), lock_cert_hex: hex::encode(encode_blind_cert(&lock).unwrap()) };
     let honest = n - f;
     for i in 0..q as u32 {
         s.feed(PeerId::Committee(i), NodeIn::Net { from: PeerId::Prover(1), msg: ask.clone() });
@@ -796,9 +796,6 @@ fn partition(n: u32, f: u32) {
         batch_wire_hex: hex::encode(encode_blind_batch(&b)),
         availability_wire_hex: hex::encode(solana_squared_node::wire::encode_availability(&open)),
         valid_polka_hex: None,
-        block_hex: None,
-        public_hex: None,
-        earlier_hex: vec![],
     };
     for i in 0..honest {
         s.feed(PeerId::Committee(i), NodeIn::Net { from: SEQ, msg: rival.clone() });

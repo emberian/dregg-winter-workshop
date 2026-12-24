@@ -18,7 +18,7 @@ use panzk_zkvm::sem_vm::SemVmZkProof;
 use panzk_zkvm::solana_slot::account_proof::AccountInfoSnapshot;
 use panzk_zkvm::solana_squared::batch::Availability;
 use panzk_zkvm::solana_squared::blind_seq::{
-    self, Ballot, BlindBatch, Lane, Phase, Registration, Reservation, Seal, SealedOrder, Tick, Vote,
+    self, Ballot, BlindBatch, Lane, Phase, Registration, Reservation, Round, Seal, SealedOrder, Tick, Vote,
 };
 use panzk_zkvm::solana_squared::evidence::{Aside, Exit, Proof, SolanaProof, VkDesc};
 use panzk_zkvm::solana_squared::fission::{Ask, Filled, Order as FissionOrder, PoolKey, PoolLeg, Rate, Terms as PoolTerms};
@@ -375,13 +375,13 @@ pub fn decode_blind_batch(b: &[u8]) -> Option<BlindBatch> {
 }
 
 pub fn write_ballot(w: &mut BinWriter, b: &Ballot) {
-    write_lane(w, &b.lane);
+    w.fixed(&b.lane.bytes());
     w.u8(b.phase as u8);
     w.fixed(&b.batch);
 }
 
 pub fn read_ballot(r: &mut BinReader<'_>) -> Option<Ballot> {
-    let lane = read_lane(r)?;
+    let lane = Round { instance: r.fixed()?, epoch: r.u64()?, seq: r.u64()?, round: r.u64()? };
     let phase = match r.u8()? {
         0 => Phase::Prevote,
         1 => Phase::Precommit,
@@ -1612,11 +1612,24 @@ pub struct Sequencing {
     /// Of the orders under slot encryption, when there are any: `slots::encode_part`.
     #[serde(default)]
     pub slot_part_hex: Option<String>,
-    /// The block it was proposed in, where there are many producers.
-    #[serde(default)]
-    pub block_hex: Option<String>,
     /// `book::DeskState::to_bytes` after the batch.
     pub after_hex: String,
+}
+
+impl Sequencing {
+    /// The batch and its lock.
+    pub fn locked(&self) -> Result<(BlindBatch, blind_seq::Certificate), String> {
+        let raw = |s: &str| hex::decode(s).map_err(|e| e.to_string());
+        Ok((decode_blind_batch(&raw(&self.batch_wire_hex)?).ok_or("not a batch")?, decode_blind_cert(&raw(&self.lock_cert_hex)?).ok_or("not a certificate")?))
+    }
+}
+
+/// The batch of a block that is not empty: `core::Body`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BodyWire {
+    pub batch_wire_hex: String,
+    pub availability_wire_hex: String,
+    pub public_hex: String,
 }
 
 /// Peer-to-peer protocol messages exchanged among `NodeCore` instances.
@@ -1638,33 +1651,36 @@ pub enum WireMsg {
         batch_wire_hex: String,
         availability_wire_hex: String,
         valid_polka_hex: Option<String>,
-        /// Where there are many producers: `core::Block::to_bytes`, and the batch's public part, which the others need to follow it.
-        #[serde(default)]
-        block_hex: Option<String>,
-        #[serde(default)]
-        public_hex: Option<String>,
-        /// The other blocks for this number that were won: a round after the first needs as many.
-        #[serde(default)]
-        earlier_hex: Vec<String>,
     },
-    /// A member has prevoted another batch in the round of a proposal: that one's block, if it still has it.
-    RoundTaken {
-        seq: u64,
-        block_hex: Option<String>,
+    /// A producer asks for votes, where there are many: for a block of number `number` or any that goes on from there, in the round `round`. It is the slot of the block. With the prevotes of
+    /// a quorum for the block it may be a later slot.
+    ProposeBlock {
+        number: u64,
+        round: u64,
+        /// `core::Block::to_bytes`.
+        block_hex: String,
+        /// The batch of the block, where it is not empty.
+        #[serde(default)]
+        body: Option<BodyWire>,
+        #[serde(default)]
+        polka_hex: Option<String>,
+    },
+    FetchBody {
+        batch_root_hex: String,
+    },
+    BatchBody {
+        body: BodyWire,
     },
     /// A producer passes on an action: nobody knows who makes the next batch.
     GossipAction {
         action: MempoolAction,
     },
-    /// A locked batch, for the other producers, who make the same state of it.
-    LockedBatch {
-        batch_wire_hex: String,
+    /// A lock, where there are many producers, with the block it was voted on: all blocks from the lock's number to that one are locked.
+    LockedBlock {
         lock_cert_hex: String,
-        public_hex: String,
         block_hex: String,
-    },
-    FetchLocked {
-        seq: u64,
+        #[serde(default)]
+        body: Option<BodyWire>,
     },
     /// The producers' stakes under a root that L1 had when an epoch began: place, key and stake of each.
     FetchStakes {
@@ -1693,12 +1709,19 @@ pub enum WireMsg {
     TwoBlocks {
         blocks_hex: Vec<String>,
     },
-    /// The blocks from a number on, for a node that comes late or was away.
+    /// What a node lacks of the chain. The first number whose lock it has not seen is `from`; `have` are the roots of some of its blocks, the last first.
     FetchChain {
         from: u64,
+        have: Vec<Root>,
     },
+    /// Blocks one after another, and the locks up to the last of them.
     ChainBlocks {
         blocks_hex: Vec<String>,
+        #[serde(default)]
+        locks_hex: Vec<String>,
+        /// Nobody can show the blocks before the first any more: begin at it.
+        #[serde(default)]
+        begins: bool,
     },
     /// Sequencer broadcasts a gathered `Phase::Prevote` quorum certificate (`polka`) to trigger `Precommit`.
     PolkaReached {
@@ -1712,8 +1735,6 @@ pub enum WireMsg {
     RequestTicketRelease {
         batch_wire_hex: String,
         lock_cert_hex: String,
-        #[serde(default)]
-        block_hex: Option<String>,
     },
     TicketReleaseReply {
         member: u32,

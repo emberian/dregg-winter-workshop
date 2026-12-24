@@ -77,7 +77,7 @@ impl Fix {
                 m.sign(&[v]).pop()
             })
             .collect();
-        Certificate::gather(&self.com, Ballot { lane, phase: Phase::Prevote, batch: b.root() }, &votes)
+        Certificate::gather(&self.com, Ballot { lane: lane.into(), phase: Phase::Prevote, batch: b.root() }, &votes)
     }
 
     fn precommit(&mut self, who: &[usize], polka: &Certificate) -> Result<Certificate, BlindError> {
@@ -103,10 +103,10 @@ fn a_locked_batch_opens_and_nothing_else_does() {
     assert!(BlindBatch::sample_ok(&b.root(), &b.zoda, &a));
 
     let polka = f.prevote(&[0, 1, 3], 0, &b, None).unwrap();
-    assert!(f.members[0].release(&f.com, &polka, &b).is_err(), "a prevote is no lock");
+    assert!(f.members[0].release(&f.com, &polka, &b, &[]).is_err(), "a prevote is no lock");
     let lock = f.precommit(&[0, 1, 2], &polka).unwrap();
-    let opened: Vec<TicketRelease> = (0..3).map(|i| f.members[i].release(&f.com, &lock, &b).unwrap().unwrap()).collect();
-    assert_eq!(f.members[0].release(&f.com, &lock, &b), Err(BlindError::Batch("released before")));
+    let opened: Vec<TicketRelease> = (0..3).map(|i| f.members[i].release(&f.com, &lock, &b, &[]).unwrap().unwrap()).collect();
+    assert_eq!(f.members[0].release(&f.com, &lock, &b, &[]), Err(BlindError::Batch("released before")));
 
     let want = vec![Some(payload(0)), Some(payload(1)), None, None];
     for pair in [[0, 1], [1, 2], [0, 2]] {
@@ -148,7 +148,7 @@ fn a_failed_rounds_shares_do_not_add_up() {
     let leaked = f.members[3].leak(&l0, &[0]).unwrap();
     let polka = f.prevote(&[0, 1, 2], 1, &b1, None).unwrap();
     let lock = f.precommit(&[0, 1, 2], &polka).unwrap();
-    let mut r: Vec<_> = (0..3).map(|i| f.members[i].release(&f.com, &lock, &b1).unwrap().unwrap()).collect();
+    let mut r: Vec<_> = (0..3).map(|i| f.members[i].release(&f.com, &lock, &b1, &[]).unwrap().unwrap()).collect();
     assert_eq!(f.com.open(&b1, &f.keys(l1), &r).unwrap(), [Some(payload(1))]);
     r.push(leaked.clone());
     let access = f.com.access(&l0, 0, &f.keys(l0)(0).unwrap()).unwrap();
@@ -175,9 +175,9 @@ fn one_sequence_number_locks_one_batch() {
     let polka2 = f.prevote(&[0, 1, 2, 3], 2, &b0, Some(&polka)).unwrap();
     let lock = f.precommit(&[0, 1, 2], &polka2).unwrap();
     // Locked in round 2, sealed to round 0: the keys of round 0 open it.
-    let r: Vec<_> = (0..2).map(|i| f.members[i].release(&f.com, &lock, &b0).unwrap().unwrap()).collect();
+    let r: Vec<_> = (0..2).map(|i| f.members[i].release(&f.com, &lock, &b0, &[]).unwrap().unwrap()).collect();
     assert_eq!(f.com.open(&b0, &f.keys(l0), &r).unwrap(), [Some(payload(1))]);
-    assert_eq!(f.com.locks(&lock, &other), Err(BlindError::Certificate("not a lock of this batch")));
+    assert_eq!(f.com.locks(&lock, &other, &[]), Err(BlindError::Certificate("not a lock of this batch")));
 }
 
 /// The prevotes of round 0 come together only after three members have prevoted another batch in round 2: they precommit round 0 no more, and the number locks what
@@ -194,6 +194,44 @@ fn a_late_quorum_of_prevotes_locks_nothing() {
     assert!(f.members[0].precommit(&f.com, &late).is_some(), "it has voted in no later round");
     assert!([1, 2].iter().all(|i| f.members[*i].precommit(&f.com, &late).is_none()));
     assert!(f.precommit(&[1, 2, 3], &polka).is_ok());
+}
+
+/// The votes of a number are for a batch at any height from there on, and a lock is of all the batches up to it: the member gives the keys of the first, which alone has orders.
+#[test]
+fn a_lock_is_of_all_batches_up_to_the_one_voted_on() {
+    let mut f = fix(0);
+    let u = key(10);
+    let l = |n| f.com.lane(n, 0);
+    let (lanes, order) = ([l(7), l(8), l(9)], f.order(l(7), 0, &u, &payload(1).to_bytes()));
+    let first = f.batch(lanes[0], vec![order]).0;
+    let after = |lane, b: &BlindBatch| BlindBatch::new(lane, b.root(), 0, vec![], vec![], [4; 50]).unwrap().0;
+    let second = after(lanes[1], &first);
+    let third = after(lanes[2], &second);
+    // Slot 90,000 is a round as good as any, and the round after it is over for who voted there.
+    let vote = |f: &mut Fix, who: &[usize], round: u64, b: &BlindBatch, polka: Option<&Certificate>| {
+        let at = f.com.round(7, round);
+        let votes: Vec<Vote> = who.iter().filter_map(|i| { let v = f.members[*i].prevote_from(&f.com, at, b.root(), 90_000, polka)?; f.members[*i].sign(&[v]).pop() }).collect();
+        Certificate::gather(&f.com, Ballot { lane: at, phase: Phase::Prevote, batch: b.root() }, &votes)
+    };
+    let polka = vote(&mut f, &[0, 1, 2], 90_000, &third, None).unwrap();
+    assert!(vote(&mut f, &[0, 1, 2, 3], 89_999, &second, None).is_err());
+    let lock = f.precommit(&[0, 1, 2], &polka).unwrap();
+    // What goes on from the batch one is locked on is another batch.
+    let fourth = after(f.com.lane(10, 0), &third);
+    assert!(vote(&mut f, &[0, 1, 2, 3], 90_001, &fourth, None).is_err());
+    assert!(vote(&mut f, &[0, 1, 2, 3], 90_002, &third, Some(&polka)).is_ok());
+
+    let above = [second.clone(), third.clone()];
+    assert_eq!((f.com.locks(&lock, &first, &above), f.com.locks(&lock, &second, &above[1..]), f.com.locks(&lock, &third, &[])), (Ok(()), Ok(()), Ok(())));
+    let no = |w| Err(BlindError::Certificate(w));
+    assert_eq!(f.com.locks(&lock, &first, &above[..1]), no("not a lock of this batch"));
+    assert_eq!(f.com.locks(&lock, &first, &above[1..]), no("batches that are not one after another"));
+    assert_eq!(f.com.locks(&lock, &fourth, &[]), no("not a lock of this batch"));
+    let before = f.batch(f.com.lane(6, 0), vec![]).0;
+    let seventh = after(lanes[0], &before);
+    assert!(f.com.locks(&lock, &before, &[seventh, second.clone(), third.clone()]).is_err(), "the lock of number 7 is of nothing before it");
+    assert!(f.members[0].release(&f.com, &lock, &first, &[]).is_err());
+    assert_eq!(f.members[0].release(&f.com, &lock, &first, &above).unwrap().unwrap().member, 0);
 }
 
 #[test]
@@ -274,7 +312,7 @@ fn certificates() {
 #[test]
 fn one_signature_a_tick() {
     let f = fix(0);
-    let ballot = |instance: u8, batch: u8| Ballot { lane: Lane { instance: [instance; 32], ..f.com.lane(7, 0) }, phase: Phase::Prevote, batch: [batch; 50] };
+    let ballot = |instance: u8, batch: u8| Ballot { lane: Round { instance: [instance; 32], ..f.com.round(7, 0) }, phase: Phase::Prevote, batch: [batch; 50] };
     let many: Vec<Ballot> = (0..20).map(|i| ballot(i, 1)).chain([ballot(0x51, 1)]).collect();
     let votes = f.members[2].sign(&many);
     assert!(votes.len() == 21 && votes.iter().all(|v| v.signature == votes[0].signature));
@@ -336,12 +374,12 @@ fn foreign_epoch_or_instance_cannot_draw_vote_or_poison_stand() {
     let polka1 = f1.prevote(&[0, 1, 2], 0, &b1, None).unwrap();
     assert!(f0.members[0].precommit(&f1.com, &polka1).is_none());
     let lock1 = f1.precommit(&[0, 1, 2], &polka1).unwrap();
-    assert!(f0.members[0].release(&f1.com, &lock1, &b1).is_err());
+    assert!(f0.members[0].release(&f1.com, &lock1, &b1, &[]).is_err());
 
     // Member 0's stand for seq 7 in epoch 0 remains completely clean.
     let polka0 = f0.prevote(&[0, 1, 2], 0, &b0, None).unwrap();
     let lock0 = f0.precommit(&[0, 1, 2], &polka0).unwrap();
-    assert!(f0.members[0].release(&f0.com, &lock0, &b0).is_ok());
+    assert!(f0.members[0].release(&f0.com, &lock0, &b0, &[]).is_ok());
 }
 
 /// Orders under slot encryption in a batch, by payers who asked for no ticket: one that opens, one whose ciphertext was spoiled, and one made

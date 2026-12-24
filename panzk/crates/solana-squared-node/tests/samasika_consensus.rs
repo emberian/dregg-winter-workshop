@@ -15,22 +15,21 @@ use std::time::{Duration, Instant};
 
 use dsig_solana_wire::ledger_run::Crossing;
 use ed25519_dalek::{Signer as _, SigningKey};
-use panzk_zkvm::solana_squared::blind_seq::BlindBatch;
 use panzk_zkvm::solana_squared::economics::Prices;
 use panzk_zkvm::solana_squared::evidence::VkDesc;
-use panzk_zkvm::solana_squared::samasika::{SSQ, StakeTable};
+use panzk_zkvm::solana_squared::samasika::{SSQ, StakeTable, Tip, canonical_tip};
 use panzk_zkvm::solana_squared::step::claims::{Claim, key_of, vk_of};
 use panzk_zkvm::solana_squared::step::{Ledger, Moves, Root, tx_of, wide};
 use panzk_zkvm::solana_squared::{Account, NATIVE, VkAccount, net, solana_key};
 use serde_json::Value;
-use solana_squared_node::book::{PublicPart, blind_payload, transfer_bits};
+use solana_squared_node::book::{blind_payload, transfer_bits};
 use solana_squared_node::cli::{GeneratedCluster, KeygenOptions, bootstrap_l1, generate_cluster_configs};
 use solana_squared_node::config::{NetworkManifest, RoleConfig, load_ed25519_signing_key, load_solana_keypair};
-use solana_squared_node::core::{Block, BroadcastTarget, NodeCore, NodeEffect, NodeIn, execute_prover_job, made_by, vrf_secret};
+use solana_squared_node::core::{Block, BroadcastTarget, NodeCore, NodeEffect, NodeIn, execute_prover_job, vrf_secret};
 use solana_squared_node::l1::{InMemoryLiteSvmL1, L1Action, L1Adapter, table_of};
 use panzk_zkvm::solana_squared::slot_encrypt::{Release, VoidProof};
 use solana_squared_node::slots::{Asks, Given, Payer, SlotSender, decode_part, encode_part, encode_slot_keys, slot_fees};
-use solana_squared_node::wire::{BinReader, BinWriter, encode_availability, encode_blind_batch, read_lane, MempoolAction, PeerId, ProverOutput, RpcRequest, RpcResponse, WireMsg, WsEvent, decode_blind_batch, write_sealed_order};
+use solana_squared_node::wire::{BinWriter, MempoolAction, PeerId, ProverOutput, RpcRequest, RpcResponse, WireMsg, WsEvent, decode_blind_batch, write_sealed_order};
 
 const TICK: u64 = 50;
 /// Milliseconds of one of L1's slots, and L1's slots in one of the producers'. One in forty is won, so there is a batch every four seconds.
@@ -49,6 +48,12 @@ fn user(n: usize) -> SigningKey {
 
 fn address(k: &SigningKey) -> [u8; 32] {
     k.verifying_key().to_bytes()
+}
+
+/// The blocks that `n` has seen locked.
+fn locked(n: &NodeCore) -> &[Block] {
+    let k = n.chain().unwrap();
+    &k.blocks()[..k.locked().saturating_sub(k.first()) as usize]
 }
 
 enum Event {
@@ -71,23 +76,25 @@ struct Sim {
     asked: u64,
     alerts: Vec<(PeerId, String)>,
     acts: Vec<(PeerId, String, Result<u64, String>)>,
-    /// By slot: who proposed what, and in which round, as it was first sent.
-    proposed: BTreeMap<u64, BTreeMap<[u8; 32], (Block, u8)>>,
+    /// By slot: who made what block, as it was first sent.
+    proposed: BTreeMap<u64, BTreeMap<[u8; 32], Block>>,
     rng: u64,
     /// Of a hundred packets, how many are lost, and how many come twice.
     lost: u64,
     twice: u64,
-    /// A producer that sends each of its proposals for the last round as well, which would leave no round for anybody after it.
+    /// A producer that asks for votes for each of its blocks in a round far ahead as well: whoever voted there would vote in none for a long time.
     jumps: Option<PeerId>,
     /// A producer that signs another block for each slot it wins.
     doubles: Option<SigningKey>,
     /// A staker that signs another statement for each number it signs, and sends that one to half of the others.
     sign_twice: Option<SigningKey>,
-    /// By number: the locked batch's root, and its tickets.
-    locked: BTreeMap<u64, ([u8; 50], Vec<u32>)>,
-    /// The round of each lock, and the members in it; and every vote as it was first sent, by number: when, the member, the round, the phase and the batch.
-    locks: BTreeMap<u64, (u8, Vec<u32>)>,
-    cast: BTreeMap<u64, Vec<(u64, u32, u8, bool, String)>>,
+    /// Nodes that reach only each other, and are reached by no other.
+    split: BTreeSet<PeerId>,
+    /// By the number of the block that was voted on: its batch's root.
+    locked: BTreeMap<u64, [u8; 50]>,
+    /// By the number of the votes: that of the block, the round, the members in it, and when it was first shown; and every vote as it was first sent, by number: when, the member, the round, the phase and the batch.
+    locks: BTreeMap<u64, (u64, u64, Vec<u32>, u64)>,
+    cast: BTreeMap<u64, Vec<(u64, u32, u64, bool, String)>>,
     slot_proofs: Vec<(Duration, usize)>,
     /// The proofs of won slots are kept back until two producers have one for the same number, and then come at once.
     hold: bool,
@@ -98,8 +105,6 @@ struct Sim {
     frames: Option<u32>,
     /// What a node refused of a batch's part.
     refused: Vec<(PeerId, String)>,
-    /// The locked batches that have orders under slot encryption.
-    slotted: BTreeMap<u64, BlindBatch>,
 }
 
 impl Sim {
@@ -147,8 +152,8 @@ impl Sim {
         }
         let mut s = Sim {
             made, manifest, dir, l1, nodes: BTreeMap::new(), apart: BTreeSet::new(), queue: BTreeMap::new(), count: 0, now: 0, replies: BTreeMap::new(), asked: 0,
-            alerts: vec![], acts: vec![], proposed: BTreeMap::new(), rng: 1, lost: 0, twice: 0, jumps: None, doubles: None, sign_twice: None, locked: BTreeMap::new(), locks: BTreeMap::new(), cast: BTreeMap::new(), slot_proofs: vec![], hold: false, held: vec![], together: BTreeSet::new(),
-            frames: None, refused: vec![], slotted: BTreeMap::new(),
+            alerts: vec![], acts: vec![], proposed: BTreeMap::new(), rng: 1, lost: 0, twice: 0, jumps: None, doubles: None, sign_twice: None, split: BTreeSet::new(), locked: BTreeMap::new(), locks: BTreeMap::new(), cast: BTreeMap::new(), slot_proofs: vec![], hold: false, held: vec![], together: BTreeSet::new(),
+            frames: None, refused: vec![],
         };
         let t = Instant::now();
         let all = (0..5).map(PeerId::Committee).chain((0..5).map(PeerId::Producer)).chain([PeerId::Prover(0), PeerId::Watchtower(0), PeerId::LightClient(0)]);
@@ -181,22 +186,20 @@ impl Sim {
     fn see(&mut self, msg: &WireMsg) {
         let raw = |s: &str| hex::decode(s).unwrap();
         match msg {
-            WireMsg::ProposeBlind { block_hex: Some(b), lane_hex, .. } => {
-                let (b, round) = (Block::from_bytes(&raw(b)).unwrap(), raw(lane_hex)[48]);
-                let was = self.proposed.entry(b.slot()).or_default().entry(b.producer).or_insert_with(|| (b.clone(), round));
-                assert_eq!(was.0.batch, b.batch, "a producer made two blocks in slot {}", b.slot());
+            WireMsg::ProposeBlock { block_hex: b, .. } => {
+                let b = Block::from_bytes(&raw(b)).unwrap();
+                let was = self.proposed.entry(b.slot()).or_default().entry(b.producer).or_insert_with(|| b.clone());
+                assert_eq!(was.batch, b.batch, "a producer made two blocks in slot {}", b.slot());
             }
-            WireMsg::LockedBatch { batch_wire_hex, .. } => {
-                let b = decode_blind_batch(&raw(batch_wire_hex)).unwrap();
-                let WireMsg::LockedBatch { lock_cert_hex, .. } = msg else { unreachable!() };
-                let c = solana_squared_node::wire::decode_blind_cert(&raw(lock_cert_hex)).unwrap();
-                let by = (c.ballot.lane.round, c.votes.iter().map(|v| v.0.member).collect::<Vec<_>>());
-                let was = self.locked.insert(b.lane.seq, (b.root(), b.orders.iter().map(|o| o.ticket).collect()));
-                if b.slotted().next().is_some() {
-                    self.slotted.insert(b.lane.seq, b.clone());
-                }
-                assert!(was.as_ref().is_none_or(|w| w.0 == b.root()), "two locks at {}: the second of round {}, in {by:?}; the first {:?}; votes {:?}", b.lane.seq, b.lane.round, self.locks.get(&b.lane.seq), self.votes(b.lane.seq));
-                self.locks.insert(b.lane.seq, by);
+            WireMsg::LockedBlock { lock_cert_hex, block_hex, .. } => {
+                let (b, c) = (Block::from_bytes(&raw(block_hex)).unwrap(), solana_squared_node::wire::decode_blind_cert(&raw(lock_cert_hex)).unwrap());
+                let (number, round) = (c.ballot.lane.seq, c.ballot.lane.round);
+                let by = (b.seq, round, c.votes.iter().map(|v| v.0.member).collect::<Vec<_>>(), self.now);
+                assert_eq!(c.ballot.batch, b.batch);
+                let was = self.locked.insert(b.seq, b.batch);
+                let one = was.is_none_or(|w| w == b.batch) && self.locks.get(&number).is_none_or(|l| l.0 == b.seq) && self.locks.range(number + 1..b.seq + 1).next().is_none();
+                assert!(one, "two locks at {number}: {by:?}, and {:?}; votes {:?}", self.locks, self.votes(number));
+                self.locks.entry(number).or_insert(by);
             }
             WireMsg::CastVote { vote_wire_hex } => {
                 let v = solana_squared_node::wire::decode_vote(&raw(vote_wire_hex)).unwrap();
@@ -211,7 +214,7 @@ impl Sim {
         }
     }
 
-    fn votes(&self, seq: u64) -> &[(u64, u32, u8, bool, String)] {
+    fn votes(&self, seq: u64) -> &[(u64, u32, u64, bool, String)] {
         self.cast.get(&seq).map_or(&[], |v| v)
     }
 
@@ -231,7 +234,7 @@ impl Sim {
     }
 
     fn send(&mut self, from: PeerId, to: PeerId, msg: WireMsg) {
-        if self.apart.contains(&from) || self.apart.contains(&to) {
+        if self.apart.contains(&from) || self.apart.contains(&to) || self.split.contains(&from) != self.split.contains(&to) {
             return;
         }
         let framed = self.frames.filter(|_| to == PeerId::Committee(0)).and_then(|t| Self::framed(t, &msg));
@@ -283,13 +286,9 @@ impl Sim {
                     BroadcastTarget::AllLightClients => matches!(q, PeerId::LightClient(_)),
                 };
                 let to: Vec<PeerId> = self.nodes.keys().copied().filter(|q| *q != p && is(q)).collect();
-                if let (true, WireMsg::ProposeBlind { lane_hex, batch_wire_hex, availability_wire_hex, block_hex, public_hex, .. }) = (self.jumps == Some(p), &msg) {
-                    let last = WireMsg::ProposeBlind {
-                        lane_hex: format!("{}{:02x}", &lane_hex[..96], self.manifest.max_rounds - 1),
-                        batch_wire_hex: batch_wire_hex.clone(), availability_wire_hex: availability_wire_hex.clone(), valid_polka_hex: None,
-                        block_hex: block_hex.clone(), public_hex: public_hex.clone(), earlier_hex: vec![],
-                    };
-                    to.iter().for_each(|q| self.send(p, *q, last.clone()));
+                if let (true, WireMsg::ProposeBlock { number, round, block_hex, body, .. }) = (self.jumps == Some(p), &msg) {
+                    let ahead = WireMsg::ProposeBlock { number: *number, round: round + 10_000, block_hex: block_hex.clone(), body: body.clone(), polka_hex: None };
+                    to.iter().for_each(|q| self.send(p, *q, ahead.clone()));
                 }
                 let other = self.sign_twice.as_ref().and_then(|k| second_statement(k, &msg));
                 other.into_iter().for_each(|m| to.iter().step_by(2).for_each(|q| self.send(p, *q, m.clone())));
@@ -346,26 +345,13 @@ impl Sim {
 
     /// Another batch for the slot of the proposal `msg` that `p` makes, with a block that `key` signs.
     fn rival(&self, p: PeerId, key: &SigningKey, msg: &WireMsg) -> Option<WireMsg> {
-        let WireMsg::ProposeBlind { lane_hex, block_hex: Some(b), .. } = msg else { return None };
-        let raw = |s: &str| hex::decode(s).unwrap();
-        let first = Block::from_bytes(&raw(b)).unwrap();
+        let WireMsg::ProposeBlock { number, round, block_hex, .. } = msg else { return None };
+        let first = Block::from_bytes(&hex::decode(block_hex).unwrap()).unwrap();
         if first.producer != address(key) {
             return None;
         }
-        let node = self.nodes[&p].as_ref()?;
-        let head = node.head()?;
-        let public = PublicPart { slot: first.slot(), inbox: head.ledger.inbox, deposits: vec![], items: vec![], prices: [9, 9, 9] }.to_bytes();
-        let lane = read_lane(&mut BinReader::new(&raw(lane_hex))).unwrap();
-        let WireMsg::ProposeBlind { batch_wire_hex, .. } = msg else { return None };
-        let was = decode_blind_batch(&raw(batch_wire_hex)).unwrap();
-        let digest = PublicPart::digest(&public);
-        let (batch, a) = BlindBatch::new(lane, was.prev, was.pair, vec![], vec![], made_by(&digest, &first.producer, first.slot())).unwrap();
-        let mut block = node.chain()?.unproved(key, first.slot(), first.header.summary.last_vrf_out, batch.root())?;
-        (block.public, block.proof) = (digest, first.proof.clone());
-        Some(WireMsg::ProposeBlind {
-            lane_hex: lane_hex.clone(), batch_wire_hex: hex::encode(encode_blind_batch(&batch)), availability_wire_hex: hex::encode(encode_availability(&a)),
-            valid_polka_hex: None, block_hex: Some(hex::encode(block.to_bytes())), public_hex: Some(hex::encode(&public)), earlier_hex: vec![],
-        })
+        let block = self.nodes[&p].as_ref()?.chain()?.rival(key, &first, ([0x99; 50], first.pair, [9; 50]));
+        Some(WireMsg::ProposeBlock { number: *number, round: *round, block_hex: hex::encode(block.to_bytes()), body: None, polka_hex: None })
     }
 
     /// Let `ms` pass.
@@ -421,18 +407,29 @@ impl Sim {
     }
 
     fn blocks(&self) -> &[Block] {
-        self.producer(0).chain().unwrap().blocks()
+        locked(self.producer(0))
+    }
+
+    /// The tickets of the orders in the batch of number `seq`, as its members got it.
+    fn tickets(&self, seq: u64) -> Vec<u32> {
+        self.body(seq).blind.orders.iter().map(|o| o.ticket).collect()
+    }
+
+    fn body(&self, seq: u64) -> solana_squared_node::core::Body {
+        let root = self.blocks()[seq as usize].batch;
+        self.live().find_map(|(_, n)| n.body(&root)).expect("somebody has the batch").clone()
     }
 
     fn settled(&self) -> u64 {
         self.l1.observe_vault().unwrap().seq
     }
 
-    /// The producers' and members' chains and states are one, for all that are up and reached.
+    /// What is locked is one chain, and the states after it are one, for all that are up and reached.
     fn agree(&self) -> bool {
-        let roots: BTreeSet<Root> = self.live().filter(|n| !matches!(n.0, PeerId::Prover(_))).map(|n| n.1.chain().unwrap().tip().root()).collect();
+        let roots: BTreeSet<Root> = self.live().filter(|n| !matches!(n.0, PeerId::Prover(_))).map(|n| locked(n.1).last().map_or([0; 4], |b| b.header.root())).collect();
         let states: BTreeSet<Vec<u8>> = self.live().filter_map(|n| n.1.head()).map(|h| h.ledger.commitment().to_vec()).collect();
-        roots.len() == 1 && states.len() == 1
+        let open = self.live().filter_map(|n| Some((n.1.head()?.seq, n.1.chain()?.locked()))).all(|(head, locked)| head == locked);
+        roots.len() == 1 && states.len() == 1 && open
     }
 
     fn ask(&mut self, to: PeerId, req: RpcRequest) -> u64 {
@@ -514,9 +511,16 @@ fn check_chain(s: &Sim) {
     for b in s.blocks() {
         assert!(b.slot() > slot, "a block after one of a later slot");
         slot = b.slot();
-        assert_eq!(s.proposed[&slot][&b.producer].0.batch, b.batch);
-        assert_eq!(s.locked[&b.seq].0, b.batch);
+        assert_eq!(s.proposed[&slot][&b.producer].batch, b.batch);
+        assert!(s.locked.get(&b.seq).is_none_or(|l| *l == b.batch));
     }
+    // The locks are one after another, each from where the last one ends.
+    let mut next = 0;
+    for (from, l) in &s.locks {
+        assert_eq!(*from, next);
+        next = l.0 + 1;
+    }
+    assert!(s.blocks().len() as u64 <= next);
 }
 
 #[test]
@@ -551,17 +555,16 @@ fn five_producers_make_one_chain() {
         s.until("two winners for one number", 200_000, |s| !s.hold);
         let n = s.blocks().len() as u64;
         s.until("their batch", 60_000, |s| s.blocks().len() as u64 > n && s.agree());
-        let one_round = s.together.iter().all(|t| s.proposed[t].values().all(|b| b.1 == 0));
-        (one_round && s.together.contains(&s.blocks()[n as usize].slot())).then_some(n)
+        (s.together.contains(&s.blocks()[n as usize].slot())).then_some(n)
     });
     let n = n.expect("a batch of one of the two");
-    let rivals: Vec<&(Block, u8)> = s.proposed.values().flat_map(|p| p.values()).filter(|b| b.0.seq == n).collect();
-    let first: Vec<&Block> = rivals.iter().filter(|b| b.1 == 0).map(|b| &b.0).collect();
+    let first: Vec<&Block> = s.proposed.values().flat_map(|p| p.values()).filter(|b| b.seq == n && s.together.contains(&b.slot())).collect();
     assert!(first.len() > 1);
     // All that have heard both take the same one (Lean `canonicalTip_congr`).
     let b = &s.blocks()[n as usize];
-    let best = s.producer(0).chain().unwrap().choose(first.iter().copied().filter(|x| s.together.contains(&x.slot()))).unwrap();
-    assert_eq!(best.batch, b.batch, "another of two winners than everybody's");
+    let tips: Vec<Tip> = first.iter().map(|b| Tip::from(&b.header)).collect();
+    let best = canonical_tip(&SSQ, tips.iter().map(|t| t.summary.global_slot).max().unwrap(), &tips).unwrap();
+    assert_eq!(best.hash, b.header.root(), "another of two winners than everybody's");
     println!("  batch {n}: slots {:?} were won, and producer {} has the batch", first.iter().map(|b| (b.slot(), who(&s, &b.producer))).collect::<Vec<_>>(), who(&s, &b.producer));
     check_chain(&s);
     step("two winners made one chain", &s);
@@ -606,7 +609,7 @@ fn five_producers_make_one_chain() {
     let fork = forged(&s, 1, |slot| slot % 2 == 0, 100);
     let blocks_hex: Vec<String> = fork.iter().map(|b| hex::encode(b.to_bytes())).collect();
     for p in s.nodes.keys().copied().collect::<Vec<_>>() {
-        s.feed(p, NodeIn::Net { from: PeerId::Producer(1), msg: WireMsg::ChainBlocks { blocks_hex: blocks_hex.clone() } });
+        s.feed(p, NodeIn::Net { from: PeerId::Producer(1), msg: WireMsg::ChainBlocks { blocks_hex: blocks_hex.clone(), locks_hex: vec![], begins: false } });
     }
     assert!(s.live().filter(|n| !matches!(n.0, PeerId::Prover(_))).all(|n| n.1.chain().unwrap().blocks().iter().any(|b| b.header.root() == tip)));
     assert!(s.acts.iter().all(|a| !a.1.starts_with("Slash")));
@@ -663,7 +666,7 @@ fn orders_under_slot_encryption(s: &mut Sim, u: &[SigningKey]) {
         // The compact mode at 24 seats: 14 bits a coefficient of the one ciphertext, ten bytes a seat, the tag and the binding.
         assert_eq!(good.3, 5 * 256 * 14 / 8 + 24 * 10 + 16 + 32 + blind_payload(&s.pay(&u[0], home, sent, 1)).len());
         s.until("an answer to both", 60_000, |s| s.replies.contains_key(&good.0) && s.replies.contains_key(&bad.0));
-        if s.replies[&good.0].is_ok() && s.replies[&bad.0].is_ok() && s.locked[&good.1].1.len() == 2 {
+        if s.replies[&good.0].is_ok() && s.replies[&bad.0].is_ok() && s.tickets(good.1).len() == 2 {
             let set = status["slot_orders"]["key_set_bytes"].as_u64().unwrap();
             break (was, good.1, [good.2, bad.2], slot_fees(&asks.prices, set, good.3, asks.bits, asks.tip).unwrap());
         }
@@ -671,10 +674,10 @@ fn orders_under_slot_encryption(s: &mut Sim, u: &[SigningKey]) {
     };
     let mut want = tickets.to_vec();
     want.sort_unstable();
-    assert_eq!(s.locked[&lane_seq].1, want);
+    assert_eq!(s.tickets(lane_seq), want);
     // A member signs, for the locked batch, a key that is not its seat's. Whoever has the batch says so, and its own keys were said nothing of.
     assert!(s.alerts.iter().all(|a| a.1 != "committee_bad_release"));
-    let (b, seat) = (s.slotted[&lane_seq].clone(), s.manifest.slot_keys.as_ref().unwrap().seating.of(1).start);
+    let (b, seat) = (s.body(lane_seq).blind, s.manifest.slot_keys.as_ref().unwrap().seating.of(1).start);
     let member = load_ed25519_signing_key(s.made.keys_dir.join("committee-1.ed25519.key")).unwrap();
     let bad = Given::sign(&member, &b, 1, None, Some(encode_slot_keys(&vec![(b.pair, Release { member: seat as usize, bytes: vec![0x44; 640] })])));
     let answer = |g: &Given| WireMsg::TicketReleaseReply {
@@ -749,10 +752,11 @@ fn forged(s: &Sim, by: usize, at: impl Fn(u64) -> bool, n: usize) -> Vec<Block> 
     let key = load_ed25519_signing_key(s.made.keys_dir.join(name)).unwrap();
     let _ = vrf_secret(&key);
     let dir = tempfile::tempdir().unwrap();
-    let mut c = solana_squared_node::core::Chain::open(s.manifest.producers.as_ref().unwrap(), s.manifest.handoff().unwrap().instance, s.manifest.bin_profile(), dir.path().into()).unwrap();
+    let mut c = solana_squared_node::core::Chain::open(s.manifest.producers.as_ref().unwrap(), (s.manifest.handoff().unwrap().instance, s.manifest.handoff().unwrap().epoch), s.manifest.bin_profile(), dir.path().into()).unwrap();
+    c.set_clock(0, 1);
     for slot in (1..).filter(|t| at(*t)).take(n) {
-        let b = c.unproved(&key, slot, [slot, 1, 2, 3], [slot as u8; 50]).unwrap();
-        c.lock(b).unwrap();
+        let b = c.unproved(&key, slot, [slot, 1, 2, 3], None).unwrap();
+        c.told(&b, slot).unwrap();
     }
     c.blocks().to_vec()
 }
@@ -767,7 +771,7 @@ fn a_longer_chain_that_was_sparse_is_not_taken() {
     let of = ProducersConfig { seed_hex: "05".repeat(32), list: vec![entry(&keys[0], 80), entry(&keys[1], 15), entry(&keys[2], 5)] };
     let dir = tempfile::tempdir().unwrap();
     let open = |name: &str| {
-        let mut c = Chain::open(&of, [7; 32], dsig_binfield::BinZkProfile::Everyday80, dir.path().join(name)).unwrap();
+        let mut c = Chain::open(&of, ([7; 32], 0), dsig_binfield::BinZkProfile::Everyday80, dir.path().join(name)).unwrap();
         c.set_clock(0, 1);
         c.stakes_at(1, of.stakes().unwrap());
         c
@@ -781,8 +785,8 @@ fn a_longer_chain_that_was_sparse_is_not_taken() {
             if slot > now {
                 return c;
             }
-            let b = c.unproved(by, slot, [slot, 9, 9, 9], [slot as u8; 50]).unwrap();
-            c.lock(b).unwrap();
+            let b = c.unproved(by, slot, [slot, 9, 9, 9], None).unwrap();
+            c.told(&b, slot).unwrap();
         }
     };
     let ours = make("honest", &keys[0], &|_| 2_000);
@@ -794,33 +798,39 @@ fn a_longer_chain_that_was_sparse_is_not_taken() {
 
     // A node that has the honest chain by hearsay, and saw no lock.
     let mut node = open("node");
-    for b in ours.blocks() {
-        node.told(b.clone()).unwrap();
-    }
-    assert_eq!(node.consider(old.blocks(), now), Ok(Verdict::Worse));
+    assert_eq!(tell(&mut node, ours.blocks(), now), Ok(Verdict::Taken));
+    assert_eq!(tell(&mut node, old.blocks(), now), Ok(Verdict::Worse));
     assert_eq!(node.tip().root(), ours.tip().root());
-    // One that is denser as well would be taken, if its slots had been won.
-    assert_eq!(node.consider(dense.blocks(), now), Err("a block without its proof".into()));
+    // Of one that is denser as well it takes no block, since nobody shows that its slots were won.
+    assert_eq!(node.consider(&dense.blocks()[0], now), Err("a block without its proof".into()));
     assert_eq!(node.tip().root(), ours.tip().root());
-    // The other way round, whoever was told the old keys' chain first gives it up for the honest one, once that is proved.
+    // The other way round, whoever was told the old keys' chain first gives it up for the honest one.
     let mut misled = open("misled");
-    for b in old.blocks() {
-        misled.told(b.clone()).unwrap();
-    }
-    assert_eq!(misled.consider(ours.blocks(), now), Err("a block without its proof".into()));
+    tell(&mut misled, old.blocks(), now).unwrap();
+    assert_eq!(misled.tip().root(), old.tip().root());
+    assert_eq!(tell(&mut misled, ours.blocks(), now), Ok(Verdict::Taken));
+    assert_eq!(misled.tip().root(), ours.tip().root());
     // Whoever saw the committee's locks does not weigh at all.
     let mut there = make("there", &keys[0], &|_| 2_000);
-    let e = there.consider(dense.blocks(), now).unwrap_err();
+    there.lock_all();
+    let e = tell(&mut there, dense.blocks(), now).unwrap_err();
     assert!(e.contains("against the lock"), "{e}");
     // One that began at a later block has nothing to say of what was before it, and no chain that parts there takes it back.
     let mut late = open("late");
     let from = 300;
     late.told_from(ours.blocks()[from].clone());
-    assert_eq!(late.lock(ours.blocks()[3].clone()), Ok(()));
-    assert!(late.lock(dense.blocks()[from].clone()).is_err() && late.consider(dense.blocks(), now).is_err());
-    assert_eq!(late.consider(&dense.blocks()[..from], now), Ok(Verdict::Known));
-    late.lock(ours.blocks()[from + 1].clone()).unwrap();
+    assert_eq!(late.voting(), None, "where the votes are it learns from the next lock");
+    assert_eq!(late.told(&ours.blocks()[3], now), Ok(Verdict::Known));
+    assert!(tell(&mut late, dense.blocks(), now).is_err());
+    assert_eq!(tell(&mut late, &dense.blocks()[..from], now), Ok(Verdict::Known));
+    assert_eq!(late.told(&ours.blocks()[from + 1], now), Ok(Verdict::Taken));
+    late.certify(3, ours.signed_digest(&ours.blocks()[3])).unwrap();
     assert_eq!((late.next_seq(), late.tip().root()), (from as u64 + 2, ours.blocks()[from + 1].header.root()));
+}
+
+/// Tell `c` of blocks one after another: what came of the last.
+fn tell(c: &mut solana_squared_node::core::Chain, blocks: &[Block], now: u64) -> Result<solana_squared_node::core::Verdict, String> {
+    blocks.iter().map(|b| c.told(b, now)).last().expect("a block").and_then(|v| blocks.iter().map(|b| c.told(b, now)).find(Result::is_err).unwrap_or(Ok(v)))
 }
 
 /// The honest chain had an outage once: twelve sub-windows without a block, so its minimum window density is 0 for ever. Much later somebody with old
@@ -835,7 +845,7 @@ fn an_old_outage_does_not_give_the_chain_to_a_later_fork() {
     let of = ProducersConfig { seed_hex: "05".repeat(32), list: vec![entry(&keys[0], 80), entry(&keys[1], 15), entry(&keys[2], 5)] };
     let dir = tempfile::tempdir().unwrap();
     let open = |name: &str| {
-        let mut c = Chain::open(&of, [7; 32], dsig_binfield::BinZkProfile::Everyday80, dir.path().join(name)).unwrap();
+        let mut c = Chain::open(&of, ([7; 32], 0), dsig_binfield::BinZkProfile::Everyday80, dir.path().join(name)).unwrap();
         c.set_clock(0, 1);
         c.stakes_at(1, of.stakes().unwrap());
         c
@@ -844,8 +854,8 @@ fn an_old_outage_does_not_give_the_chain_to_a_later_fork() {
     // `c` with a block of `by` at every `every`-th slot from `from` up to `to`.
     let grow = |c: &mut Chain, by: &SigningKey, from: u64, to: u64, every: u64| {
         for slot in (from..to).step_by(every as usize) {
-            let b = c.unproved(by, slot, [slot, 9, 9, 9], [slot as u8; 50]).unwrap();
-            c.lock(b).unwrap();
+            let b = c.unproved(by, slot, [slot, 9, 9, 9], None).unwrap();
+            c.told(&b, slot).unwrap();
         }
     };
     // The outage is sub-windows 21 to 32. The fork leaves at sub-window 34.
@@ -854,7 +864,7 @@ fn an_old_outage_does_not_give_the_chain_to_a_later_fork() {
     grow(&mut shared, &keys[0], 33 * sub, 34 * sub, 2_000);
     let from = |name: &str| {
         let mut c = open(name);
-        shared.blocks().iter().for_each(|b| c.lock(b.clone()).unwrap());
+        tell(&mut c, shared.blocks(), now).unwrap();
         c
     };
     let mut ours = from("honest");
@@ -869,7 +879,7 @@ fn an_old_outage_does_not_give_the_chain_to_a_later_fork() {
 
     // A node that has the honest chain by hearsay is told the fork: the headers of both show where they part, and it keeps its own.
     let mut node = open("node");
-    ours.blocks().iter().for_each(|b| node.told(b.clone()).unwrap());
+    tell(&mut node, ours.blocks(), now).unwrap();
     let parted = shared.blocks().len();
     let c = node.fork_cert(parted as u64, &fork.blocks()[parted..]).unwrap();
     let (start, end) = c.window(&SSQ, &a, &b);
@@ -879,7 +889,7 @@ fn an_old_outage_does_not_give_the_chain_to_a_later_fork() {
     assert_eq!((c.fork_at(&SSQ, &a, &b), start, end), (34, 40 * sub as u128, 55 * sub as u128));
     // The same from the chains' whole records, as a node that kept every header has them.
     let whole = |c: &Chain| {
-        let mut at = Chain::open(&of, [7; 32], dsig_binfield::BinZkProfile::Everyday80, dir.path().join("none")).unwrap().tip().clone();
+        let mut at = Chain::open(&of, ([7; 32], 0), dsig_binfield::BinZkProfile::Everyday80, dir.path().join("none")).unwrap().tip().clone();
         let mut records = vec![];
         for b in c.blocks() {
             if at.summary.passes(&SSQ, b.slot()) {
@@ -895,66 +905,113 @@ fn an_old_outage_does_not_give_the_chain_to_a_later_fork() {
     let inside = |c: &Chain| c.blocks().iter().filter(|b| (start..end).contains(&(b.slot() as u128))).count() as u64;
     assert_eq!((left, right), (inside(&ours), inside(&fork)));
     assert!(left > right && better_with(&SSQ, now, &a, &b, &c) && !better_with(&SSQ, now, &b, &a, &c.swap()));
-    assert_eq!(node.consider(fork.blocks(), now), Ok(Verdict::Worse));
+    assert_eq!(tell(&mut node, fork.blocks(), now), Ok(Verdict::Worse));
     assert_eq!(node.tip().root(), ours.tip().root());
-    // The other way round, whoever was told the fork first would give it up for the honest chain, once that is proved.
+    // The other way round, whoever was told the fork first gives it up for the honest chain.
     let mut misled = open("misled");
-    fork.blocks().iter().for_each(|b| misled.told(b.clone()).unwrap());
-    assert_eq!(misled.consider(ours.blocks(), now), Err("a block without its proof".into()));
+    tell(&mut misled, fork.blocks(), now).unwrap();
+    assert_eq!(misled.tip().root(), fork.tip().root());
+    assert_eq!(tell(&mut misled, ours.blocks(), now), Ok(Verdict::Taken));
+    assert_eq!(misled.tip().root(), ours.tip().root());
 }
 
-/// Whoever has the certificate of a block takes no chain without it, however long and dense that one is. The same chain is taken by a node that has no
-/// certificate, but for its proofs, which nobody could make here.
+/// Whoever has the certificate of a block, or its lock, takes no chain without it, however long and dense that one is. A node that has neither takes the same chain.
 #[test]
 fn a_better_chain_without_the_certified_block_is_not_taken() {
-    use solana_squared_node::core::{Chain, ProducerEntry, ProducersConfig, vrf_pubkey_hex};
+    use solana_squared_node::core::{Chain, ProducerEntry, ProducersConfig, Verdict, vrf_pubkey_hex};
     let keys: Vec<SigningKey> = (1..=2).map(|n| SigningKey::from_bytes(&[n; 32])).collect();
     let entry = |k: &SigningKey, stake| ProducerEntry { ed25519_pubkey_hex: hex::encode(address(k)), vrf_pubkey_hex: vrf_pubkey_hex(&vrf_secret(k)), stake, endpoint: String::new() };
     let of = ProducersConfig { seed_hex: "05".repeat(32), list: vec![entry(&keys[0], 80), entry(&keys[1], 20)] };
     let dir = tempfile::tempdir().unwrap();
     let open = |name: &str| {
-        let mut c = Chain::open(&of, [7; 32], dsig_binfield::BinZkProfile::Everyday80, dir.path().join(name)).unwrap();
+        let mut c = Chain::open(&of, ([7; 32], 0), dsig_binfield::BinZkProfile::Everyday80, dir.path().join(name)).unwrap();
         c.set_clock(0, 1);
         c
     };
     let grow = |c: &mut Chain, by: &SigningKey, from: u64, every: u64, n: u64| {
         for slot in (0..n).map(|i| from + i * every) {
-            let b = c.unproved(by, slot, [slot, 9, 9, 9], [slot as u8; 50]).unwrap();
-            c.lock(b).unwrap();
+            let b = c.unproved(by, slot, [slot, 9, 9, 9], None).unwrap();
+            c.told(&b, slot).unwrap();
         }
     };
     let (mut ours, mut fork) = (open("ours"), open("fork"));
     grow(&mut ours, &keys[0], 40, 40, 6);
-    fork.lock(ours.blocks()[0].clone()).unwrap();
+    fork.told(&ours.blocks()[0], 400).unwrap();
     grow(&mut fork, &keys[1], 41, 1, 60);
-    let node = |name: &str| {
-        let mut c = open(name);
-        ours.blocks().iter().for_each(|b| c.told(b.clone()).unwrap());
-        c
-    };
-    // It would take the longer one, if that had proofs.
-    assert_eq!(node("without").consider(fork.blocks(), 400), Err("a block without its proof".into()));
+    // With nothing final the longer one is taken.
+    let mut c = open("without");
+    tell(&mut c, ours.blocks(), 400).unwrap();
+    assert_eq!((tell(&mut c, fork.blocks(), 400), c.tip().root()), (Ok(Verdict::Taken), fork.tip().root()));
+
     let refused = Err("a chain without a block that the stake certified".to_string());
     let third = ours.signed_digest(&ours.blocks()[2]);
-    let mut c = node("with");
+    let mut c = open("with");
+    tell(&mut c, ours.blocks(), 400).unwrap();
     c.certify(2, third).unwrap();
-    assert_eq!((c.done(), c.consider(fork.blocks(), 400)), (3, refused.clone()));
-    // One that goes on from the certified block is as good as before.
+    assert_eq!((c.done(), c.told(&fork.blocks()[2], 400)), (3, refused.clone()));
+    assert_eq!((c.voting(), c.floor()), (Some(0), 3), "a certificate says nothing of where the votes are");
+    // The same by a lock that is not yet certified.
+    let mut l = open("locked");
+    tell(&mut l, &ours.blocks()[..3], 400).unwrap();
+    l.lock_all();
+    tell(&mut l, &ours.blocks()[3..], 400).unwrap();
+    let e = tell(&mut l, fork.blocks(), 400).unwrap_err();
+    assert!(e.contains("against the lock") && l.tip().root() == ours.tip().root() && l.done() == 0, "{e}");
+    assert_eq!((l.voting(), l.floor()), (Some(3), 3));
+    // One that goes on from the certified or locked block is as good as before.
     let mut later = open("later");
-    ours.blocks()[..3].iter().for_each(|b| later.lock(b.clone()).unwrap());
+    tell(&mut later, &ours.blocks()[..3], 400).unwrap();
     grow(&mut later, &keys[1], 130, 1, 60);
-    assert_eq!(c.consider(later.blocks(), 400), Err("a block without its proof".into()));
+    for c in [&mut c, &mut l] {
+        assert_eq!((tell(c, later.blocks(), 400), c.tip().root()), (Ok(Verdict::Taken), later.tip().root()));
+    }
     // A node that was on the fork and gets the certificate leaves it, and one that has no block yet does not take it.
     let mut misled = open("misled");
-    fork.blocks().iter().for_each(|b| misled.told(b.clone()).unwrap());
+    tell(&mut misled, fork.blocks(), 400).unwrap();
     misled.certify(2, third).unwrap();
     assert_eq!(misled.next_seq(), 2);
     let mut new = open("new");
     new.certify(2, third).unwrap();
-    assert_eq!(new.consider(fork.blocks(), 400), refused);
-    assert_eq!(new.consider(ours.blocks(), 400), Err("a block without its proof".into()));
+    assert_eq!(tell(&mut new, fork.blocks(), 400), refused);
+    assert_eq!((tell(&mut new, ours.blocks(), 400), new.tip().root()), (Ok(Verdict::Taken), ours.tip().root()));
+    assert_eq!(open("proofs").consider(&ours.blocks()[0], 400), Err("a block without its proof".into()));
     // It begins again at the certified block and at no other.
     assert_eq!(new.anchor(Block { proof: None, ..ours.blocks()[2].clone() }), Err("not a later block with its proof".into()));
+}
+
+/// Nobody knows the state after a block that is not locked, so nothing with orders or actions stands on one. Whoever has the chain sees that, without the batch.
+#[test]
+fn a_block_with_orders_stands_on_a_locked_one() {
+    use solana_squared_node::core::{Chain, ProducerEntry, ProducersConfig, Verdict, vrf_pubkey_hex};
+    let key = SigningKey::from_bytes(&[1; 32]);
+    let entry = ProducerEntry { ed25519_pubkey_hex: hex::encode(address(&key)), vrf_pubkey_hex: vrf_pubkey_hex(&vrf_secret(&key)), stake: 80, endpoint: String::new() };
+    let of = ProducersConfig { seed_hex: "05".repeat(32), list: vec![entry] };
+    let dir = tempfile::tempdir().unwrap();
+    let mut c = Chain::open(&of, ([7; 32], 0), dsig_binfield::BinZkProfile::Everyday80, dir.path().join("c")).unwrap();
+    c.set_clock(0, 1);
+    let next = |c: &Chain, slot: u64, full: Option<([u8; 50], u32)>| c.unproved(&key, slot, [slot, 9, 9, 9], full).unwrap();
+    // The first may have something in it: nothing is before it.
+    let first = next(&c, 40, Some(([1; 50], 1)));
+    assert_eq!(c.told(&first, 400), Ok(Verdict::Taken));
+    let (full, empty) = (next(&c, 80, Some(([2; 50], 2))), next(&c, 81, None));
+    assert_eq!((c.told(&full, 400), c.next_seq()), (Ok(Verdict::Early), 1));
+    // One that says that it is empty and turns the pair of keys is not empty.
+    let turned = next(&c, 82, Some((empty.batch, 2)));
+    assert_eq!(c.told(&turned, 400), Ok(Verdict::Early));
+    assert_eq!((c.told(&empty, 400), c.empty_at(1).is_some(), c.empty_at(0).is_none()), (Ok(Verdict::Taken), true, true));
+    let on_it = next(&c, 120, Some(([3; 50], 2)));
+    assert_eq!(c.told(&on_it, 400), Ok(Verdict::Early));
+    // Once the one before is locked it is good.
+    c.lock_all();
+    assert_eq!((c.told(&on_it, 400), c.next_seq()), (Ok(Verdict::Taken), 3));
+    // A node that has to check the batch first holds no chain with it before it has.
+    let mut v = Chain::open(&of, ([7; 32], 0), dsig_binfield::BinZkProfile::Everyday80, dir.path().join("v")).unwrap();
+    v.set_clock(0, 1);
+    v.checks = true;
+    assert_eq!((v.told(&first, 400), v.told(&empty, 400), v.next_seq()), (Ok(Verdict::Worse), Ok(Verdict::Worse), 0));
+    assert_eq!(v.doubts().len(), 1);
+    v.vouch(&first.header.root());
+    assert_eq!((v.choose(400), v.next_seq()), (Ok(true), 2));
 }
 
 /// The stakers sign each block that is locked, and more than two thirds of the stake make it final. With 400 of 1,000 away nothing more is final, the chain goes on and nobody
@@ -977,8 +1034,8 @@ fn the_stake_certifies_blocks() {
     let was = bond(&s);
     s.nodes.insert(PeerId::Producer(0), None);
     s.run(3_000);
-    let (n, blocks) = (done(&s), s.producer(1).chain().unwrap().next_seq());
-    s.until("five blocks more", 120_000, |s| s.producer(1).chain().unwrap().next_seq() >= blocks + 5);
+    let (n, blocks) = (done(&s), s.producer(1).chain().unwrap().locked());
+    s.until("five blocks more", 120_000, |s| s.producer(1).chain().unwrap().locked() >= blocks + 5);
     assert_eq!(done(&s), n, "600 of 1,000 are no quorum");
     s.run(20_000);
     assert_eq!(s.settled(), n, "L1 settles what is certified and nothing else");
@@ -986,17 +1043,17 @@ fn the_stake_certifies_blocks() {
     // With its member of the committee away too no batch is locked: the four others have 600 together. Nobody loses anything for that either.
     s.nodes.insert(PeerId::Committee(0), None);
     s.run(2_000);
-    let locked = s.producer(1).chain().unwrap().next_seq();
+    let locked = s.producer(1).chain().unwrap().locked();
     s.run(15_000);
-    assert_eq!(s.producer(1).chain().unwrap().next_seq(), locked, "four of five members are no quorum with less than two thirds of the stake");
+    assert_eq!(s.producer(1).chain().unwrap().locked(), locked, "four of five members are no quorum with less than two thirds of the stake");
     assert_eq!(bond(&s), was);
     s.up(PeerId::Committee(0));
-    s.until("a batch by the quorum that is back", 60_000, |s| s.producer(1).chain().unwrap().next_seq() > locked);
+    s.until("a batch by the quorum that is back", 60_000, |s| s.producer(1).chain().unwrap().locked() > locked);
     // Those that go down in the meantime have what they signed on their disks.
     s.nodes.insert(PeerId::Producer(2), None);
     s.up(PeerId::Producer(2));
     s.up(PeerId::Producer(0));
-    let to = s.producer(1).chain().unwrap().next_seq();
+    let to = s.producer(1).chain().unwrap().locked();
     s.until("the blocks of the meantime to be final", 60_000, |s| done(s) >= to && one_statement(s));
     check_statements(&s);
     s.until("them on L1", 60_000, |s| s.settled() >= to);
@@ -1007,38 +1064,144 @@ fn the_stake_certifies_blocks() {
     assert!(s.alerts.is_empty() && s.acts.iter().all(|a| !a.1.starts_with("Slash")), "{:?}", s.alerts);
 }
 
-/// A quorum is away for as long as it takes to win more slots than a number has rounds. The number has rounds left when it is back, and goes on at once. Meanwhile whoever has the
-/// last proposal keeps it, also when its maker is gone.
+/// A quorum is away while many slots are won, and whoever has seen the blocks goes down and comes back, one after another and then all at once. The chain is on their disks, and the quorum that is
+/// back locks all of it.
 #[test]
 fn a_long_time_without_a_quorum_uses_up_no_number() {
-    let mut s = Sim::with(48, None);
+    let mut s = Sim::with(96, None);
     s.until("batches", 60_000, |s| s.settled() >= 2);
     [PeerId::Producer(0), PeerId::Committee(0)].into_iter().for_each(|p| drop(s.nodes.insert(p, None)));
     s.run(3_000);
-    let n = s.producer(1).chain().unwrap().next_seq();
+    let of = |s: &Sim, i: u32| { let k = s.producer(i).chain().unwrap(); (k.locked(), k.next_seq()) };
+    let (n, _) = of(&s, 1);
     // One in 67 slots is won by the 600 that are there.
-    s.run(300_000);
-    assert_eq!(s.producer(1).chain().unwrap().next_seq(), n);
-    let rounds = s.proposed.values().flat_map(|p| p.values()).filter(|b| b.0.seq == n).map(|b| b.1).max().unwrap();
-    println!("{rounds} rounds of {} in 3,000 slots", s.manifest.max_rounds);
-    assert!((8..14).contains(&rounds));
-    // Those that made proposals go down, one after another, and come back without them.
+    s.run(200_000);
+    let (locked, tip) = of(&s, 1);
+    println!("{} blocks after the last lock in 2,000 slots", tip - locked);
+    assert!(locked == n && (15..50).contains(&(tip - n)));
+    // Those that made blocks go down, one after another, and come back.
     for i in 1..5 {
         s.nodes.insert(PeerId::Producer(i), None);
         s.run(1_000);
         s.up(PeerId::Producer(i));
         s.run(6_000);
     }
+    assert!(of(&s, 1).1 >= tip);
     // Then all of them at once.
     let all: Vec<PeerId> = s.nodes.keys().copied().collect();
     all.iter().for_each(|p| drop(s.nodes.insert(*p, None)));
     s.run(1_000);
     all.into_iter().for_each(|p| s.up(p));
+    assert!(of(&s, 1).1 >= tip, "the chain is on the disk");
     let back = s.now;
-    s.until("the number to be locked", 60_000, |s| s.producer(1).chain().unwrap().next_seq() > n);
-    println!("locked {} ms after the quorum was back", s.now - back);
-    s.until("more batches", 90_000, |s| s.settled() >= n + 2 && s.agree());
+    s.until("the number to be locked", 60_000, |s| of(s, 1).0 > tip.max(n));
+    println!("locked {} ms after the quorum was back: {:?}", s.now - back, s.locks[&n]);
+    assert!(s.locks[&n].0 >= tip - 1, "one lock is of all that grew");
+    s.until("more batches", 200_000, |s| s.settled() >= tip + 2 && s.agree());
     check_chain(&s);
+}
+
+/// The staker of 400 goes away for more than an epoch. The chain grows without it and nothing is final. When it is back one lock takes in all that grew, the stakers sign the statement of each block in turn,
+/// by the tables of three epochs, and L1 takes them one after another.
+#[test]
+fn the_chain_grows_for_an_epoch_without_a_quorum() {
+    let mut s = Sim::new();
+    s.until("batches", 60_000, |s| s.settled() >= 3);
+    let bond = |s: &Sim| { let v = s.l1.observe_vault().unwrap(); (v.staked, v.unbonding, v.stakers.iter().map(|x| x.bonded).collect::<Vec<_>>()) };
+    let was = bond(&s);
+    [PeerId::Producer(0), PeerId::Committee(0)].into_iter().for_each(|p| drop(s.nodes.insert(p, None)));
+    // What was on its way comes to an end.
+    s.run(5_000);
+    let chain = |s: &Sim| { let k = s.producer(1).chain().unwrap(); (k.locked(), k.next_seq(), k.tip().summary) };
+    let (from, _, before) = chain(&s);
+    // The last lock before it left may have no certificate.
+    let fin = s.producer(1).last_certified().unwrap().number;
+    s.until("what is certified to settle", 60_000, |s| s.settled() >= fin);
+    let left = s.now;
+    for e in [0, 1, 2] {
+        if e > 0 {
+            s.jump(e * SSQ.slots_per_epoch + 3);
+        }
+        s.run(70_000);
+        let (locked, tip, t) = chain(&s);
+        println!("epoch {e}: {} blocks after the last lock, length {}, density {}; {} on L1", tip - locked, t.chain_length, t.min_window_density, s.settled());
+        assert!(locked == from && t.epoch == e && tip >= from + 4 * (e + 1), "the chain stands still at {tip}");
+    }
+    let (_, tip, after) = chain(&s);
+    assert!(after.chain_length > before.chain_length + 12);
+    // Every node that is there has it, and nothing more is final.
+    s.until("one tip", 20_000, |s| s.live().filter_map(|n| n.1.chain()).filter(|k| k.next_seq() > from).map(|k| k.tip().root()).collect::<BTreeSet<_>>().len() == 1);
+    assert_eq!((s.settled(), s.producer(1).last_certified().unwrap().number), (fin, fin));
+    assert_eq!(bond(&s), was, "a staker that was away lost something");
+    assert!(s.acts.iter().all(|a| !a.1.starts_with("Slash")), "{:?}", s.acts);
+
+    // Somebody puts a batch with something in it on the tip. No node takes it, and no member votes for it.
+    let by = load_ed25519_signing_key(s.made.keys_dir.join("producer-1.key")).unwrap();
+    let now = s.producer(1).chain().unwrap().slot(s.l1.observe_vault().unwrap().slot).unwrap();
+    let full = s.producer(1).chain().unwrap().unproved(&by, now, [1; 4], Some(([0x77; 50], 0))).unwrap();
+    let ask = WireMsg::ProposeBlock { number: from, round: now, block_hex: hex::encode(full.to_bytes()), body: None, polka_hex: None };
+    s.nodes.keys().copied().collect::<Vec<_>>().into_iter().for_each(|p| s.feed(p, NodeIn::Net { from: PeerId::Producer(1), msg: ask.clone() }));
+    s.run(3_000);
+    assert!(s.live().filter_map(|n| n.1.chain()).all(|k| !k.has(&full.header.root())));
+    assert!(s.votes(from).iter().all(|v| v.4 != "77777777"));
+
+    s.up(PeerId::Producer(0));
+    s.up(PeerId::Committee(0));
+    let back = s.now;
+    s.until("a lock", 60_000, |s| s.locks.contains_key(&from));
+    let (to, _, by, at) = s.locks[&from].clone();
+    println!("away for {} s of the test and {} slots; the first lock {} ms after the return, by {by:?}: numbers {from} to {to}", (back - left) / 1_000, after.global_slot - before.global_slot, at - back);
+    assert!(to + 1 >= tip, "one lock is of all that grew");
+    s.until("every block of the span to be certified", 120_000, |s| s.producer(1).last_certified().unwrap().number > to);
+    println!("all {} certified {} ms after the return", to + 1 - from, s.now - back);
+    s.until("them on L1", 300_000, |s| s.settled() > to && s.agree() && one_statement(s));
+    println!("all {} on L1 {} ms after the return", to + 1 - from, s.now - back);
+    // Each by a certificate and a settlement of its own.
+    let ok = |what: &str| s.acts.iter().filter(|a| a.1.starts_with(what) && a.2.is_ok()).count() as u64;
+    assert!(ok("Certify") > to && ok("SettleBatch") > to, "{} {}", ok("Certify"), ok("SettleBatch"));
+    let k = s.producer(1).chain().unwrap();
+    assert!((from + 1..=to).all(|n| k.empty_at(n).is_some()), "all but the first are empty");
+    assert_eq!(bond(&s), was);
+    check_statements(&s);
+    check_chain(&s);
+    // And it goes on with what is sent.
+    let n = s.settled();
+    s.until("more batches", 90_000, |s| s.settled() >= n + 2);
+}
+
+/// While the quorum is away the others are cut in two, and each half makes a chain of its own. When all are back the lock is of one of the two, and every node is on it.
+#[test]
+fn a_fork_without_a_quorum_ends_with_the_lock() {
+    let mut s = Sim::new();
+    s.until("batches", 60_000, |s| s.settled() >= 2);
+    [PeerId::Producer(0), PeerId::Committee(0)].into_iter().for_each(|p| drop(s.nodes.insert(p, None)));
+    s.run(5_000);
+    s.split = [PeerId::Producer(1), PeerId::Committee(1)].into();
+    let from = s.producer(1).chain().unwrap().locked();
+    let chain = |s: &Sim, i: u32| s.producer(i).chain().unwrap().blocks()[from as usize..].to_vec();
+    let last = s.now + 60_000;
+    s.until("both to have some blocks", 400_000, |s| s.now > last && chain(s, 1).len() >= 4 && chain(s, 2).len() >= 4);
+    let (a, b) = (chain(&s, 1), chain(&s, 2));
+    let shared = a.iter().zip(&b).take_while(|(a, b)| a.batch == b.batch).count();
+    println!("two chains after number {from}: {} and {} blocks, {shared} of them shared", a.len(), b.len());
+    assert!(a.len() > shared && b.len() > shared);
+    s.split.clear();
+    s.up(PeerId::Producer(0));
+    s.up(PeerId::Committee(0));
+    let back = s.now;
+    let tip = a.len().max(b.len()) as u64;
+    s.until("a lock of what grew", 90_000, |s| s.producer(1).chain().unwrap().locked() >= from + tip && s.agree());
+    println!("one chain {} ms after the return; the first lock: {:?}", s.now - back, s.locks[&from]);
+    let now = chain(&s, 1);
+    let is = |x: &[Block]| x[shared..].iter().all(|b| now.iter().any(|n| n.batch == b.batch));
+    assert!(is(&a) != is(&b), "one of the two and not the other");
+    for (p, n) in s.live().filter(|n| !matches!(n.0, PeerId::Prover(_))) {
+        assert_eq!(locked(n)[from as usize].batch, now[0].batch, "{p:?} is on another chain");
+    }
+    let to = from + tip;
+    s.until("it on L1", 200_000, |s| s.settled() >= to && s.agree() && one_statement(s));
+    check_chain(&s);
+    assert!(s.acts.iter().all(|a| !a.1.starts_with("Slash")) && s.alerts.is_empty(), "{:?}", s.alerts);
 }
 
 /// All that are up and follow the chain have the same last certificate.
@@ -1070,8 +1233,8 @@ fn two_statements_of_one_number_cost_the_stake() {
         s.until("final blocks", 60_000, |s| s.settled() >= n + 2);
         s.jump(e * SSQ.slots_per_epoch + 3);
     }
-    let n = s.settled();
-    s.until("blocks by the table that has both", 60_000, |s| s.settled() >= n + 2);
+    // A statement is measured by the table of the block before it, so that one has to be of this epoch.
+    s.until("blocks by the table that has both", 60_000, |s| s.producer(0).last_certified().unwrap().slot >= 2 * SSQ.slots_per_epoch);
     let weight = |s: &Sim, i: usize| { let v = s.l1.observe_vault().unwrap(); v.voters.iter().find(|x| x.key == key(s, i)).unwrap().weights.iter().find(|w| w.0 == 1).unwrap().1 };
     assert_eq!((weight(&s, 3), weight(&s, 2)), ((STAKES[3] + 60) * BOND, STAKES[2] * BOND));
     let its = load_ed25519_signing_key(s.made.keys_dir.join("producer-3.key")).unwrap();
@@ -1124,8 +1287,8 @@ fn bad_network(seed: u64) {
     let n = s.settled();
     s.until("one chain and state, and more batches", 90_000, |s| s.agree() && s.settled() >= n + 2);
     check_chain(&s);
-    let rounds = s.proposed.values().flat_map(|p| p.values()).filter(|b| b.1 > 0).count();
-    println!("seed {seed}: {crashes} crashes, {} batches, {} on L1, {} slots won, {rounds} proposals after a round that failed", s.blocks().len(), s.settled(), s.proposed.len());
+    let long = s.locks.iter().map(|(from, l)| l.0 + 1 - from).max().unwrap_or(0);
+    println!("seed {seed}: {crashes} crashes, {} batches, {} on L1, {} slots won, {long} blocks in the longest lock", s.blocks().len(), s.settled(), s.proposed.len());
     assert!(s.acts.iter().all(|a| !a.1.starts_with("Slash")) && n >= 5, "{n} batches settled");
 }
 
@@ -1141,9 +1304,9 @@ fn whoever_was_away_for_long_comes_back() {
     s.until("seventy batches", 900_000, |s| s.blocks().len() >= from + 70);
     gone.iter().for_each(|p| s.up(*p));
     s.until("one chain", 60_000, Sim::agree);
-    let n = s.producer(1).chain().unwrap().next_seq();
+    let n = s.producer(1).chain().unwrap().locked();
     let me = key(&s, 1);
-    s.until("a batch of the one that was away", 200_000, |s| s.producer(1).chain().unwrap().blocks().iter().any(|b| b.seq >= n && b.producer == me));
+    s.until("a batch of the one that was away", 200_000, |s| locked(s.producer(1)).iter().any(|b| b.seq >= n && b.producer == me));
     s.until("it on L1", 60_000, |s| s.settled() > n);
     // And it all starts again from the disk.
     for p in gone {

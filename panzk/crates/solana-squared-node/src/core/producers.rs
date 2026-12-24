@@ -1,15 +1,19 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! Who makes the next batch, in a network of many producers: [`samasika`] over the committee's locks.
+//! Who makes the next batch, in a network of many producers: [`samasika`] and the stake's locks on it.
 //!
 //! **A slot.** L1's clock counts the slots. In each, every producer draws in private against its stake. One slot in forty has a winner, and
 //! nobody knows who it is before the block is out. A winner proposes a batch with a [`Block`]: a header that says the whole chain in 352 bytes, a
 //! proof that it follows the one before and that the slot was won, and the producer's signature. A slot without a winner is a slot without a block.
 //! Nobody owes one, so a producer that is away has done nothing wrong.
 //!
-//! **A fork.** Two winners make two blocks after one parent. The members of the committee wait a moment for the other, and vote for the one that
-//! [`canonical_tip`] takes, which is the same for all that have seen both. A lock ends the fork: its keys open the orders of one batch, and only then does
-//! anybody know the state that the next block starts from. So a fork among locked batches is one block deep, and the producers that lost take
-//! their actions into the next batch.
+//! **The chain does not wait.** A producer builds in every slot it wins, on the tip it holds. While more than two thirds of the stake are there a lock follows each block at once.
+//! With less the chain goes on under Samasika alone and nothing is final, until a lock of the quorum that is back takes in all that grew (Lean `Samasika.CertifiedGrowth`).
+//! What a batch does depends on the state before it, and nobody knows that while the batches before are sealed. So only a block right after a locked one has orders or actions. All
+//! others are empty, and [`empty`] says what that is: whoever has the chain sees it, and needs nothing but the blocks.
+//!
+//! **A fork.** Among the chains that have the last locked or certified block a node holds the one that [`samasika`] takes, which is the same for all that have seen them. If a quorum
+//! has prevoted a block after that, it holds one with that block: somebody may be locked on it. A lock ends the fork: its keys open the orders of one batch, and
+//! the producers that lost take their actions into another.
 //!
 //! **Another history.** Whoever comes late, or was away, is told chains by others and has to choose ([`Chain::consider`]). Keys of an old committee
 //! and of producers that have left can sign any history they like, and a longer one than ours. What they cannot do is fill the slots right after they left the honest chain,
@@ -23,32 +27,32 @@
 //! length or density, and a node that was away for long begins again at a certified block ([`Chain::anchor`]).
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
 use dsig_binfield::BinZkProfile;
 use dsig_field::keccak::digest50_framed;
-use dsig_solana_wire::samasika::{Block as SignedBlock, slot_at};
+use dsig_solana_wire::samasika::{Block as SignedBlock, drawn_with, epoch_of, slot_at};
 use ed25519_dalek::{Signer as _, SigningKey};
 use panzk_zkvm::sem_vm::SemVmZkProof;
 use panzk_zkvm::solana_squared::Digest;
-use panzk_zkvm::solana_squared::blind_seq::BlindBatch;
+use panzk_zkvm::solana_squared::blind_seq::{self, BlindBatch, Certificate as BlindCert, Committee, Lane, Phase};
 use panzk_zkvm::solana_squared::operator::signed_by;
 use panzk_zkvm::solana_squared::samasika::{
-    self, ForkCert, Header, Record, SSQ, SlotProof, StakeTable, Summary, Tip, VrfPublicKey, VrfSecretKey, Win, better_chain, better_with, canonical_tip, draw, short_range,
+    self, ForkCert, Header, Record, SSQ, SlotProof, StakeTable, Summary, Tip, VrfPublicKey, VrfSecretKey, Win, better_with, draw,
 };
 use panzk_zkvm::solana_squared::step::{Root, short, wide};
 use serde::{Deserialize, Serialize};
 
 use super::finals::Weights;
 use super::{KEPT, why};
+use crate::book::PublicPart;
 use crate::config::decode_hex_exact;
 use crate::l1::{EpochTable, L1VaultSnapshot, table_of};
-use crate::wire::{BinReader, BinWriter};
+use crate::wire::{BinReader, BinWriter, decode_blind_cert, encode_blind_cert};
 
 /// Blocks that keep their proofs, for whoever comes late. L1 has settled what is before them, and a node that lacks those begins at one of these.
 const PROVED: u64 = super::KEPT as u64;
-/// The blocks that were won for one number, at most: there are no more rounds than that.
-const MOST_WINS: usize = 256;
 /// Slots by which a block may be ahead of this node's sight of L1's clock.
 const AHEAD: u64 = 1;
 
@@ -111,6 +115,10 @@ pub struct Block {
     /// The digest of its public part.
     pub public: Digest,
     pub producer: [u8; 32],
+    /// The root of the header before.
+    pub parent: Root,
+    /// Which of the members' pairs of keys the next batch's orders are sealed to ([`BlindBatch::next_pair`]).
+    pub pair: u32,
     /// The chain after it. In place of the ledger's root, which nobody knows while the orders are sealed, it has [`body`]: the batch determines
     /// the ledger.
     pub header: Header,
@@ -119,9 +127,18 @@ pub struct Block {
     pub signature: [u8; 64],
 }
 
-/// What a block's header has of its batch and producer. The proof is of the header, so nobody can put a win under another batch or name.
-fn body(instance: &[u8; 32], seq: u64, batch: &Digest, producer: &[u8; 32]) -> Root {
-    short(&digest50_framed(b"solana-squared.block-body/v1", &[instance, &seq.to_le_bytes(), batch, producer]))
+/// What a block's header has of its batch, its producer and the block before. The proof is of the header, so nobody can put a win under another batch or name.
+fn body(instance: &[u8; 32], seq: u64, batch: &Digest, producer: &[u8; 32], parent: &Root, pair: u32) -> Root {
+    short(&digest50_framed(b"solana-squared.block-body/v2", &[instance, &seq.to_le_bytes(), batch, producer, &wide(parent)[..32], &pair.to_le_bytes()]))
+}
+
+/// The batch of a block with nothing in it that `producer` makes in `slot`, in `lane` after the batch with root `prev`, and its public part. They are a function of the chain, so nobody
+/// has to send them.
+pub fn empty(lane: Lane, prev: Digest, pair: u32, producer: &[u8; 32], slot: u64) -> (BlindBatch, Vec<u8>) {
+    static NOTHING: OnceLock<[u8; 144]> = OnceLock::new();
+    let zoda = *NOTHING.get_or_init(|| panzk_zkvm::solana_squared::batch::publish(&[]).expect("nothing has a commitment").0);
+    let public = PublicPart { slot, ..PublicPart::default() }.to_bytes();
+    (BlindBatch { lane, prev, orders: vec![], pair, next: vec![], public: made_by(&PublicPart::digest(&public), producer, slot), zoda }, public)
 }
 
 /// The `public` digest of a blind batch that `producer` makes in `slot`, whose public part has the digest `public`. So a locked batch has one block:
@@ -147,7 +164,7 @@ impl Block {
 
     /// Whether `b` is the batch of this block, and of no other.
     pub fn names(&self, b: &BlindBatch) -> bool {
-        (b.lane.seq, b.root(), b.public) == (self.seq, self.batch, made_by(&self.public, &self.producer, self.slot()))
+        (b.lane.seq, b.root(), b.public, b.next_pair()) == (self.seq, self.batch, made_by(&self.public, &self.producer, self.slot()), self.pair)
     }
 
     pub fn to_bytes(&self) -> Vec<u8> {
@@ -156,6 +173,8 @@ impl Block {
         w.fixed(&self.batch);
         w.fixed(&self.public);
         w.fixed(&self.producer);
+        w.root(&self.parent);
+        w.u32(self.pair);
         w.fixed(&self.header.to_bytes());
         w.fixed(&self.signature);
         w.opt(self.proof.as_ref(), |w, p| {
@@ -169,9 +188,10 @@ impl Block {
     pub fn from_bytes(b: &[u8]) -> Option<Self> {
         let mut r = BinReader::new(b);
         let (seq, batch, public, producer) = (r.u64()?, r.fixed()?, r.fixed()?, r.fixed()?);
+        let (parent, pair) = (r.root()?, r.u32()?);
         let (header, signature) = (Header::from_bytes(&r.fixed()?)?, r.fixed()?);
         let proof = r.opt(|r| Some(SlotProof { ret0: r.u64()?, fuel_out: r.u64()?, proof: SemVmZkProof::from_bytes(r.slice(32 << 20)?)? }))?;
-        r.is_empty().then_some(Block { seq, batch, public, producer, header, proof, signature })
+        r.is_empty().then_some(Block { seq, batch, public, producer, parent, pair, header, proof, signature })
     }
 }
 
@@ -181,6 +201,7 @@ pub struct Making {
     pub seq: u64,
     batch: Digest,
     public: Digest,
+    pair: u32,
     win: Win,
     parent: Header,
     ledger: Root,
@@ -213,35 +234,76 @@ impl Making {
     pub fn block(&self, instance: &[u8; 32], key: &SigningKey, proof: SlotProof) -> Block {
         let signature = key.sign(&signed_block(instance, &self.header).to_bytes()).to_bytes();
         let producer = key.verifying_key().to_bytes();
-        Block { seq: self.seq, batch: self.batch, public: self.public, producer, header: self.header, proof: Some(proof), signature }
+        Block { seq: self.seq, batch: self.batch, public: self.public, producer, parent: self.parent.root(), pair: self.pair, header: self.header, proof: Some(proof), signature }
     }
 }
 
 // --- The chain ---
 
-/// What [`Chain::consider`] made of another's chain.
+/// What [`Chain::consider`] made of a block.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Verdict {
-    /// It has nothing after what this node has.
+    /// This node has it.
     Known,
-    /// It went on from this node's tip, or was better than what this node had: now it is this node's.
+    /// It is on the chain that this node holds now, or that chain goes on from another block than before.
     Taken,
-    /// This node's is better.
+    /// It is kept, and this node's chain is better.
     Worse,
+    /// This node has not the block before it.
+    Apart,
+    /// It has orders or actions, and the block before it has no lock that this node has seen.
+    Early,
 }
 
+/// A lock that this node has checked: a quorum's precommits of number `from` for the batch of number `to`, so all batches from the one to the other are locked.
+struct Lock {
+    from: u64,
+    cert: Vec<u8>,
+}
+
+/// A block as the next one is checked by it.
+#[derive(Clone, Copy)]
+struct Place {
+    header: Header,
+    /// The number of the next.
+    seq: u64,
+    batch: Digest,
+    pair: u32,
+}
+
+/// What a node knows of the blocks: the chain it holds, and beside it the others that go on from its last locked block.
+///
+/// Their proofs are on the disk alone. An epoch without a quorum makes some 20,000 blocks, and a proof has 146 kB.
 pub struct Chain {
     pub producers: ProducersConfig,
     instance: [u8; 32],
+    /// The committee's, for the lanes of empty batches.
+    epoch: u64,
     profile: BinZkProfile,
     keys: Vec<[u8; 32]>,
     genesis: Header,
+    origin: Root,
     /// The number of the first block this node has: zero, but for one that was away for long ([`Chain::anchor`]).
     first: u64,
-    /// By their batches' numbers, from the first.
+    /// The chain it holds, by their batches' numbers from the first.
     blocks: Vec<Block>,
-    /// The blocks before this number are locked for this node: it checked the lock itself.
+    /// The number of each block of that chain, by its header's root.
+    at: BTreeMap<Root, u64>,
+    /// The blocks beside it, each after another one here or after one of the chain.
+    side: BTreeMap<Root, Block>,
+    /// Whether this node checks the batches of blocks, and the blocks whose batch it has not checked yet: it holds no chain with one, but by a lock.
+    pub checks: bool,
+    doubt: BTreeSet<Root>,
+    /// The blocks before this number are locked for this node: it checked the lock itself. And whether a lock ends there, so that the members vote on this number next. A node that began at a
+    /// certified block does not know that, since a block may be certified in the middle of what one lock has.
     seen: u64,
+    ends: bool,
+    /// By the number of the last batch of each.
+    locks: BTreeMap<u64, Lock>,
+    /// The last prevotes of a quorum for the number [`Self::voting`], and their block.
+    polka: Option<(BlindCert, Root)>,
+    /// Something changed since this node chose its chain.
+    stirred: bool,
     /// L1's stake table at the start of an epoch, where it changed.
     tables: BTreeMap<u64, StakeTable>,
     /// The tables this node has seen on L1, each when it was the last.
@@ -257,111 +319,6 @@ pub struct Chain {
     /// L1's slot in which slot 0 began, and how many of L1's a slot has, once this node has looked at the vault.
     clock: Option<(u64, u64)>,
     dir: PathBuf,
-}
-
-/// The blocks for the next number that a node knows were won, by slot and producer. A proposal of a round needs as many before it: so rounds are used up by
-/// slots that were won, and nobody can take the last one at once.
-///
-/// While less than a quorum is there every round comes to nothing, and a number has no more than its members have keys for. So after the first [`FREE`] a round begins only so many slots after the
-/// last, twice as many each time ([`rest`]). In the meantime whoever is there goes on asking for votes for the last proposal, and the quorum that comes back locks that one.
-///
-/// They are on the disk too. When every node goes down while a number has no lock, its members know the rounds they have voted in, and nobody could show them a later one.
-pub struct Wins {
-    dir: PathBuf,
-    of: BTreeMap<(u64, [u8; 32]), Block>,
-}
-
-/// Rounds of a number that follow each other as slots are won.
-pub const FREE: usize = 8;
-
-/// Slots from the block of the round before to that of round `round`, at least.
-pub fn rest(round: usize) -> u64 {
-    match round.checked_sub(FREE) {
-        None => 0,
-        Some(n) => 40u64.saturating_mul(1 << n.min(40)),
-    }
-}
-
-/// How many times as long as a round to wait for round `round` before another is begun without a block that was won for it.
-pub fn patience(round: u8) -> u64 {
-    1 << usize::from(round).saturating_sub(FREE).min(16)
-}
-
-/// How many rounds the blocks of these slots, in ascending order, are of: those that come too early count for none.
-fn rounds(slots: impl Iterator<Item = u64>) -> (usize, u64) {
-    slots.fold((0, 0), |(n, last), slot| if n == 0 || slot >= last.saturating_add(rest(n)) { (n + 1, slot) } else { (n, last) })
-}
-
-impl Wins {
-    /// Those in `dir` that are for the next number of `c`: they were checked before they were written.
-    pub fn open(c: &Chain, dir: PathBuf) -> Result<Self, String> {
-        let bad = |e: std::io::Error| format!("{}: {e}", dir.display());
-        std::fs::create_dir_all(&dir).map_err(bad)?;
-        let mut of = BTreeMap::new();
-        for e in std::fs::read_dir(&dir).map_err(bad)? {
-            let at = e.map_err(bad)?.path();
-            match std::fs::read(&at).ok().and_then(|b| Block::from_bytes(&b)).filter(|b| c.fits(b).is_ok()) {
-                Some(b) => drop(of.insert((b.slot(), b.producer), b)),
-                // Of a number that is over, or half written: whoever has it sends it again.
-                None => std::fs::remove_file(&at).map_err(bad)?,
-            }
-        }
-        Ok(Wins { dir, of })
-    }
-
-    fn file(&self, at: &(u64, [u8; 32])) -> PathBuf {
-        self.dir.join(format!("{}-{}", at.0, hex::encode(&at.1[..8])))
-    }
-
-    /// Take in `b`, once it is checked. The other block of its win, if this node has one: then its producer has signed two.
-    pub fn add(&mut self, c: &Chain, b: &Block, l1_slot: u64) -> Result<Option<Block>, String> {
-        if self.of.values().any(|b| b.seq != c.next_seq()) {
-            self.clear();
-        }
-        let at = (b.slot(), b.producer);
-        if let Some(was) = self.of.get(&at) {
-            // One proof is enough for a win, so two blocks of it cost nobody more.
-            c.fits(b)?;
-            return Ok(Some(was).filter(|w| w.header != b.header).cloned());
-        }
-        c.check(b, l1_slot)?;
-        if self.of.len() >= MOST_WINS {
-            return Err("more blocks for one number than it has rounds".into());
-        }
-        std::fs::write(self.file(&at), b.to_bytes()).map_err(|e| format!("{}: {e}", self.file(&at).display()))?;
-        self.of.insert(at, b.clone());
-        Ok(None)
-    }
-
-    /// The rounds that they have used up: the next proposal is for this one.
-    pub fn rounds(&self) -> usize {
-        rounds(self.of.keys().map(|k| k.0)).0
-    }
-
-    /// The first slot whose winner may begin the next round.
-    pub fn next_slot(&self) -> u64 {
-        match rounds(self.of.keys().map(|k| k.0)) {
-            (0, _) => 0,
-            (n, last) => last.saturating_add(rest(n)),
-        }
-    }
-
-    pub fn clear(&mut self) {
-        for at in std::mem::take(&mut self.of).into_keys() {
-            // One that stays is let go of when the node starts again.
-            let _ = std::fs::remove_file(self.file(&at));
-        }
-    }
-
-    /// The one that proposed `batch`.
-    pub fn of_batch(&self, batch: &Digest) -> Option<&Block> {
-        self.of.values().find(|b| b.batch == *batch)
-    }
-
-    /// Those beside `b`.
-    pub fn beside(&self, b: &Block) -> Vec<String> {
-        self.of.values().filter(|x| x.header != b.header).map(|x| hex::encode(x.to_bytes())).collect()
-    }
 }
 
 /// A producer's own side.
@@ -385,15 +342,17 @@ impl Draws {
 }
 
 impl Chain {
-    /// The chain as this node had it: its blocks are in `dir`, one a file.
-    pub fn open(producers: &ProducersConfig, instance: [u8; 32], profile: BinZkProfile, dir: PathBuf) -> Result<Self, String> {
+    /// The chain as this node had it: its blocks are in `dir`, one a file, and those beside it in `side`.
+    pub fn open(producers: &ProducersConfig, (instance, epoch): ([u8; 32], u64), profile: BinZkProfile, dir: PathBuf) -> Result<Self, String> {
         let table = producers.stakes()?;
         let seed = root_of(&decode_hex_exact("producers.seed_hex", &producers.seed_hex)?);
         let hash = root_of(&instance);
         let genesis = Header { summary: Summary::genesis(&SSQ, seed, table.commitment(), hash), ledger: hash };
-        std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+        std::fs::create_dir_all(dir.join("side")).map_err(|e| format!("{}: {e}", dir.display()))?;
         let mut c = Chain {
-            producers: producers.clone(), instance, profile, keys: producers.keys()?, voters: BTreeMap::new(), stakers: BTreeSet::new(), done: 0, certified: BTreeMap::new(), proved: 0, genesis, first: 0, blocks: vec![], seen: 0, tables: BTreeMap::from([(0, table.clone())]), known: vec![table], clock: None, dir,
+            producers: producers.clone(), instance, epoch, profile, keys: producers.keys()?, voters: BTreeMap::new(), stakers: BTreeSet::new(), done: 0, certified: BTreeMap::new(), proved: 0,
+            origin: genesis.root(), genesis, first: 0, blocks: vec![], at: BTreeMap::new(), side: BTreeMap::new(), checks: false, doubt: BTreeSet::new(), seen: 0, ends: true, locks: BTreeMap::new(),
+            polka: None, stirred: true, tables: BTreeMap::from([(0, table.clone())]), known: vec![table], clock: None, dir,
         };
         if let Ok(b) = std::fs::read(c.stakes_file()) {
             c.tables.extend(Self::read_stakes(&b).ok_or_else(|| format!("{} does not read", c.stakes_file().display()))?);
@@ -404,20 +363,42 @@ impl Chain {
         if let Ok(b) = std::fs::read(c.dir.join("first")) {
             c.first = u64::from_le_bytes(b.try_into().map_err(|_| format!("{}: not a number", c.dir.join("first").display()))?);
         }
-        while let Ok(b) = std::fs::read(c.file(c.next_seq())) {
-            let Some((seen, b)) = b.split_first() else { break };
-            // One that does not follow is of a fork that this node has left.
-            let after = |b: &Block| b.seq == c.next_seq() && (c.first > 0 && c.blocks.is_empty() || c.fits(b).is_ok());
-            let Some(b) = Block::from_bytes(b).filter(after) else { break };
-            c.blocks.push(b);
-            if *seen == 1 {
-                c.seen = c.next_seq();
+        let read = |at: &Path| std::fs::read(at).ok().and_then(|b| Block::from_bytes(&b));
+        let mut proofs = vec![];
+        while let Some(b) = read(&c.file(c.next_seq())) {
+            let begins = c.first > 0 && c.blocks.is_empty();
+            if !begins && c.place(&b.parent).is_none_or(|p| c.follows(&p, &b).is_err()) || b.seq != c.next_seq() {
+                break;
             }
+            proofs.push(b.proof.is_some());
+            c.push(b);
         }
         if c.blocks.is_empty() {
-            (c.first, c.seen) = (0, 0);
+            c.first = 0;
         }
-        c.proved = c.blocks.iter().find(|b| b.proof.is_some()).map_or(c.next_seq(), |b| b.seq);
+        c.proved = c.first + proofs.iter().position(|p| *p).unwrap_or(proofs.len()) as u64;
+        // A node that went down while it changed chains has some blocks of each in the other's place.
+        let mut rest = vec![];
+        for (dir, side) in [(c.dir.clone(), false), (c.dir.join("side"), true)] {
+            for e in std::fs::read_dir(&dir).map_err(|e| format!("{}: {e}", dir.display()))? {
+                let at = e.map_err(|e| e.to_string())?.path();
+                let seq = at.file_name().and_then(|n| n.to_str()?.parse::<u64>().ok());
+                if side || seq.is_some_and(|n| n >= c.next_seq()) {
+                    rest.push((read(&at), at));
+                }
+            }
+        }
+        rest.sort_by_key(|r| r.0.as_ref().map(|b| b.seq));
+        for (b, at) in rest {
+            let Some(b) = b.filter(|b| b.proof.is_some() && c.place(&b.parent).is_some_and(|p| c.follows(&p, b).is_ok()) && !c.has(&b.header.root())) else {
+                let _ = std::fs::remove_file(&at);
+                continue;
+            };
+            let root = b.header.root();
+            std::fs::rename(&at, c.side_file(&root)).map_err(|e| format!("{}: {e}", at.display()))?;
+            c.side.insert(root, b.unproved());
+        }
+        c.read_locks()?;
         Ok(c)
     }
 
@@ -425,15 +406,51 @@ impl Chain {
         self.dir.join(format!("{seq}"))
     }
 
-    /// Write a block, with whether this node saw its lock.
-    fn save(&self, b: &Block, seen: bool) -> Result<(), String> {
-        let (tmp, to) = (self.dir.join("new"), self.file(b.seq));
+    fn side_file(&self, root: &Root) -> PathBuf {
+        self.dir.join("side").join(hex::encode(&wide(root)[..32]))
+    }
+
+    fn write(&self, to: &Path, bytes: &[u8]) -> Result<(), String> {
+        let tmp = self.dir.join("new");
         let write = || {
-            std::fs::write(&tmp, [&[u8::from(seen)][..], &b.to_bytes()].concat())?;
+            std::fs::write(&tmp, bytes)?;
             std::fs::File::open(&tmp)?.sync_all()?;
-            std::fs::rename(&tmp, &to)
+            std::fs::rename(&tmp, to)
         };
         write().map_err(|e| format!("{}: {e}", to.display()))
+    }
+
+    fn push(&mut self, b: Block) {
+        self.at.insert(b.header.root(), b.seq);
+        self.blocks.push(b.unproved());
+    }
+
+    // --- Locks on the disk ---
+
+    fn lock_file(&self, to: u64) -> PathBuf {
+        self.dir.join(format!("lock-{to}"))
+    }
+
+    fn read_locks(&mut self) -> Result<(), String> {
+        for e in std::fs::read_dir(&self.dir).map_err(|e| format!("{}: {e}", self.dir.display()))? {
+            let at = e.map_err(|e| e.to_string())?.path();
+            let Some(to) = at.file_name().and_then(|n| n.to_str()?.strip_prefix("lock-")?.parse::<u64>().ok()) else { continue };
+            let cert = std::fs::read(&at).map_err(|e| format!("{}: {e}", at.display()))?;
+            let c = decode_blind_cert(&cert).ok_or_else(|| format!("{} does not read", at.display()))?;
+            // It was checked before it was written. One whose block is not here is of what this node began after.
+            if self.block(to).is_some_and(|b| b.batch == c.ballot.batch) {
+                self.locks.insert(to, Lock { from: c.ballot.lane.seq, cert });
+            }
+        }
+        let last = self.locks.last_key_value().map(|l| l.0 + 1);
+        (self.seen, self.ends) = (last.unwrap_or(if self.first == 0 { 0 } else { self.first + 1 }), last.is_some() || self.first == 0);
+        if let Some(c) = std::fs::read(self.dir.join("polka")).ok().and_then(|b| decode_blind_cert(&b)) {
+            if let Some(root) = self.of_batch(&c.ballot.batch).filter(|_| self.ends && c.ballot.lane.seq == self.seen) {
+                self.polka = Some((c, root));
+                self.hold(&root)?;
+            }
+        }
+        Ok(())
     }
 
     pub fn set_clock(&mut self, genesis: u64, slot_len: u64) {
@@ -628,8 +645,50 @@ impl Chain {
         of.ok_or_else(|| format!("the block of batch {seq}, where this node has none before it"))
     }
 
+    /// The block of number `seq`, without its proof.
     pub fn block(&self, seq: u64) -> Option<&Block> {
         self.blocks.get(seq.checked_sub(self.first)? as usize)
+    }
+
+    /// What the next block goes on from: the root of the last batch, and the pair of keys that the next one's orders are sealed to.
+    pub fn before(&self, seq: u64) -> Option<(Digest, u32)> {
+        match seq.checked_sub(1) {
+            None => Some(([0; 50], 0)),
+            Some(s) => self.block(s).map(|b| (b.batch, b.pair)),
+        }
+    }
+
+    fn read(&self, at: &Path) -> Option<Block> {
+        std::fs::read(at).ok().and_then(|b| Block::from_bytes(&b))
+    }
+
+    /// The block with the header's root `root`, with its proof where it still has it.
+    pub fn whole(&self, root: &Root) -> Option<Block> {
+        match self.at.get(root) {
+            Some(seq) => self.read(&self.file(*seq)),
+            None => self.side.get(root).and_then(|_| self.read(&self.side_file(root))),
+        }
+    }
+
+    pub fn has(&self, root: &Root) -> bool {
+        self.at.contains_key(root) || self.side.contains_key(root)
+    }
+
+    /// The block with the root `root`, on the chain this node holds or beside it, without its proof.
+    pub fn any(&self, root: &Root) -> Option<&Block> {
+        self.at.get(root).and_then(|s| self.block(*s)).or_else(|| self.side.get(root))
+    }
+
+    /// The header's root of the block with the batch `batch`, among those that are not final.
+    pub fn of_batch(&self, batch: &Digest) -> Option<Root> {
+        let from = self.locks.first_key_value().map_or(self.first, |l| l.1.from);
+        let held = self.blocks.iter().rev().take_while(|b| b.seq >= from).find(|b| b.batch == *batch);
+        held.or_else(|| self.side.values().find(|b| b.batch == *batch)).map(|b| b.header.root())
+    }
+
+    /// Whether the chain this node holds has the batch `batch` at number `seq`.
+    pub fn holds(&self, seq: u64, batch: &Digest) -> bool {
+        self.block(seq).is_some_and(|b| b.batch == *batch)
     }
 
     /// What the producer of `b` signed of it.
@@ -637,8 +696,142 @@ impl Chain {
         signed_block(&self.instance, &b.header).digest
     }
 
+    fn place(&self, root: &Root) -> Option<Place> {
+        if self.first == 0 && *root == self.origin {
+            return Some(Place { header: self.genesis, seq: 0, batch: [0; 50], pair: 0 });
+        }
+        self.any(root).map(|b| Place { header: b.header, seq: b.seq + 1, batch: b.batch, pair: b.pair })
+    }
+
+    // --- What is final, and what is locked ---
+
+    /// The blocks before this number stay: they are locked, or the stake certified them. Only a block of this number may have orders or actions.
+    pub fn floor(&self) -> u64 {
+        let certified = self.certified.keys().rev().find(|s| self.block(**s).is_some_and(|b| self.is_certified(b)));
+        certified.map_or(0, |s| s + 1).max(self.seen)
+    }
+
+    /// The blocks before this number are locked for this node.
+    pub fn locked(&self) -> u64 {
+        self.seen
+    }
+
+    /// The number that the members vote on, as far as this node knows. It comes from locks alone: a block may be certified in the middle of what one lock has, and a member that
+    /// went on from there might lock another batch than the one it precommitted (Lean `CertifiedGrowth.VotesAtLocks`).
+    pub fn voting(&self) -> Option<u64> {
+        Some(self.seen).filter(|_| self.ends)
+    }
+
+    /// The lock of number `seq`, and the batches after that one up to the one it was voted on.
+    pub fn lock_of(&self, seq: u64) -> Option<(BlindCert, Vec<BlindBatch>)> {
+        let (to, l) = self.locks.range(seq..).next().filter(|l| l.1.from <= seq)?;
+        // All but the first of a lock are empty.
+        let above = (seq + 1..=*to).map(|n| Some(self.empty_at(n)?.0)).collect::<Option<_>>()?;
+        Some((decode_blind_cert(&l.cert)?, above))
+    }
+
+    /// The first number of a block that this node could still be asked about and whose lock it has not seen. A later lock says that there was one (Lean `CertifiedGrowth.lock_is_at_a_lock`), but
+    /// the members give their keys for the lock itself.
+    pub fn lacks_from(&self) -> u64 {
+        let mut next = self.proved.max(if self.first > 0 { self.first + 1 } else { 0 });
+        for (to, l) in self.locks.range(next..) {
+            if l.from > next {
+                break;
+            }
+            next = to + 1;
+        }
+        next
+    }
+
+    /// The empty batch of number `seq` on the chain this node holds, and its public part: `None` where the block is not empty.
+    pub fn empty_at(&self, seq: u64) -> Option<(BlindBatch, Vec<u8>)> {
+        let (b, (prev, pair)) = (self.block(seq)?, self.before(seq)?);
+        Some(self.nothing(seq, prev, pair, &b.producer, b.slot())).filter(|e| b.batch == e.0.root())
+    }
+
+    fn nothing(&self, seq: u64, prev: Digest, pair: u32, producer: &[u8; 32], slot: u64) -> (BlindBatch, Vec<u8>) {
+        empty(Lane { instance: self.instance, epoch: self.epoch, seq, round: 0 }, prev, pair, producer, slot)
+    }
+
+    /// The batch of an empty block that `producer` makes in `slot` after the last one.
+    pub fn next_empty(&self, producer: &[u8; 32], slot: u64) -> Option<(BlindBatch, Vec<u8>)> {
+        let (prev, pair) = self.before(self.next_seq())?;
+        Some(self.nothing(self.next_seq(), prev, pair, producer, slot))
+    }
+
+    /// Take a lock: the votes of a quorum by the stakes that the block before its number leaves, for a block this node has. From here on it takes no chain without that block.
+    /// Whether it was new; [`Verdict::Apart`] where the block is not here.
+    pub fn lock_by(&mut self, cert: &BlindCert, com: &Committee, roster: &[[u8; 32]]) -> Result<Verdict, String> {
+        let (from, batch) = (cert.ballot.lane.seq, cert.ballot.batch);
+        if cert.ballot.phase != Phase::Precommit {
+            return Err("not a lock".into());
+        }
+        let Some(root) = self.of_batch(&batch) else { return Ok(Verdict::Apart) };
+        let to = self.any(&root).expect("it is here").seq;
+        if self.locks.range(to..).next().is_some_and(|l| l.1.from <= to) && self.holds(to, &batch) {
+            return Ok(Verdict::Known);
+        }
+        // One that this node missed before a later one.
+        let missed = to < self.seen && self.holds(to, &batch);
+        if from > to {
+            return Err("a lock of a batch before its number".into());
+        }
+        // By what the votes weigh.
+        let (fork, path) = self.branch(&root).ok_or("a block apart")?;
+        let before = match from.checked_sub(fork) {
+            Some(i) if i > 0 => self.side[&path[i as usize - 1]].header,
+            _ => match self.header_before(from) {
+                Ok(h) => *h,
+                Err(_) => return Ok(Verdict::Apart),
+            },
+        };
+        let w = self.weights(drawn_with(epoch_of(before.summary.global_slot))).ok_or("this node does not know yet whose stake locks this number")?;
+        let of = blind_seq::Weights { total: w.total, of: roster.iter().map(|m| w.of.get(m).copied().unwrap_or(0)).collect() };
+        com.certified_by(cert, &|m| of.reached(m)).map_err(why)?;
+        if !missed && self.ends && from < self.seen || !path.is_empty() && fork < self.floor() {
+            return Err(format!("two locks at {from}: a quorum of the stake has locked another batch than the one this node saw locked"));
+        }
+        let bytes = encode_blind_cert(cert)?;
+        // The lock is on the disk before anybody is asked for the keys: a member that gave them votes no more.
+        self.hold(&root)?;
+        self.write(&self.lock_file(to), &bytes)?;
+        self.locks.insert(to, Lock { from, cert: bytes });
+        if !missed {
+            self.locked_to(to)?;
+        }
+        Ok(Verdict::Taken)
+    }
+
+    fn locked_to(&mut self, to: u64) -> Result<(), String> {
+        (self.seen, self.ends, self.polka) = (to + 1, true, None);
+        let _ = std::fs::remove_file(self.dir.join("polka"));
+        self.prune();
+        self.drop_proofs()
+    }
+
+    /// A quorum prevoted a block for the number that the members vote on; the caller has checked the votes. This node holds a chain with that block from here on, until there is a lock or a
+    /// later quorum. `false`: the block is not here.
+    pub fn prefer(&mut self, polka: &BlindCert) -> Result<bool, String> {
+        let b = &polka.ballot;
+        if self.voting() != Some(b.lane.seq) || self.polka.as_ref().is_some_and(|p| p.0.ballot.lane.round >= b.lane.round) {
+            return Ok(true);
+        }
+        let Some(root) = self.of_batch(&b.batch) else { return Ok(false) };
+        self.write(&self.dir.join("polka"), &encode_blind_cert(polka)?)?;
+        self.polka = Some((polka.clone(), root));
+        self.hold(&root)?;
+        // A quorum has checked its batches.
+        self.doubt.retain(|r| !self.at.contains_key(r));
+        Ok(true)
+    }
+
+    /// The last prevotes of a quorum that this node knows for the number the members vote on, and their block.
+    pub fn polka(&self) -> Option<(&BlindCert, &Block)> {
+        self.polka.as_ref().and_then(|(c, r)| Some((c, self.any(r)?)))
+    }
+
     /// A quorum of the stake certified the block of number `seq`, whose producer signed `digest`. From here on this node takes no chain without it (Lean
-    /// `certified_stays`). It gives up a block that it was told of and that is not that one; one whose lock it saw is never another than the certified one, while
+    /// `certified_stays`). It gives up a block that is not that one; one whose lock it saw is never another than the certified one, while
     /// at most a third of the stake is off the rules.
     pub fn certify(&mut self, seq: u64, digest: [u8; 32]) -> Result<(), String> {
         self.certified.insert(seq, digest);
@@ -646,12 +839,18 @@ impl Chain {
             self.certified.pop_first();
         }
         self.done = self.done.max(seq + 1);
-        if let Some(b) = self.block(seq).filter(|b| self.signed_digest(b) != digest) {
-            if b.seq < self.seen {
+        // One from before the block this node began at says nothing of its chain.
+        if seq >= self.first && self.block(seq).is_none_or(|b| self.signed_digest(b) != digest) {
+            if seq < self.seen && self.block(seq).is_some() {
                 return Err(format!("a quorum of the stake certified another block at {seq} than the one this node saw locked"));
             }
-            self.blocks.truncate((seq - self.first) as usize);
+            let beside = self.side.iter().find(|(_, b)| b.seq == seq && self.signed_digest(b) == digest).map(|b| *b.0);
+            match beside {
+                Some(root) => self.hold(&root)?,
+                None => self.give_up(seq),
+            }
         }
+        self.prune();
         self.drop_proofs()
     }
 
@@ -669,16 +868,57 @@ impl Chain {
         self.certified.get(&b.seq).is_some_and(|d| *d != self.signed_digest(b))
     }
 
-    /// The proofs of the last blocks are kept for whoever comes late, and those of the blocks that are not final, whose batches everybody still has to take one after another.
+    /// Drop the chain from number `seq` on.
+    fn give_up(&mut self, seq: u64) {
+        while self.next_seq() > seq.max(self.first) {
+            let b = self.blocks.pop().expect("a block");
+            self.at.remove(&b.header.root());
+            let _ = std::fs::remove_file(self.file(b.seq));
+        }
+        self.proved = self.proved.min(self.next_seq());
+    }
+
+    /// Let go of the blocks beside the chain that do not go on from its last locked or certified block.
+    fn prune(&mut self) {
+        let floor = self.floor();
+        let mut order: Vec<(u64, Root)> = self.side.iter().map(|(r, b)| (b.seq, *r)).collect();
+        order.sort_unstable();
+        for (seq, root) in order {
+            let parent = self.side[&root].parent;
+            let goes_on = seq >= floor && (self.side.contains_key(&parent) || self.at.get(&parent).is_some_and(|s| *s + 1 >= floor) || floor == 0 && parent == self.origin);
+            if !goes_on {
+                self.side.remove(&root);
+                let _ = std::fs::remove_file(self.side_file(&root));
+            }
+        }
+        let doubt = std::mem::take(&mut self.doubt);
+        self.doubt = doubt.into_iter().filter(|r| self.any(r).is_some_and(|b| b.seq >= floor)).collect();
+        if self.polka.as_ref().is_some_and(|p| !self.has(&p.1)) {
+            self.polka = None;
+        }
+        self.stirred = true;
+    }
+
+    /// The proofs of the last blocks are kept for whoever comes late, and those of the blocks that are not final, whose batches everybody still has to take one after another. So are those from
+    /// the block before the last lock that begins with a final one: who begins there sees which number is voted on.
     fn drop_proofs(&mut self) -> Result<(), String> {
-        while self.proved < self.done.min(self.next_seq().saturating_sub(PROVED)) {
-            if let Some(i) = self.proved.checked_sub(self.first) {
-                self.blocks[i as usize].proof = None;
-                self.save(&self.blocks[i as usize], self.proved < self.seen)?;
+        let begin = self.begin().unwrap_or(0);
+        while self.proved < self.done.min(self.next_seq().saturating_sub(PROVED)).min(begin) {
+            if let Some(b) = self.block(self.proved) {
+                self.write(&self.file(self.proved), &b.to_bytes())?;
             }
             self.proved += 1;
         }
+        while self.locks.len() > KEPT && self.locks.first_key_value().is_some_and(|l| *l.0 < self.proved) {
+            let (to, _) = self.locks.pop_first().expect("a lock");
+            let _ = std::fs::remove_file(self.lock_file(to));
+        }
         Ok(())
+    }
+
+    /// The last certified block after which a lock begins.
+    fn begin(&self) -> Option<u64> {
+        self.locks.values().rev().filter_map(|l| l.from.checked_sub(1)).find(|s| self.block(*s).is_some_and(|b| self.is_certified(b)))
     }
 
     /// Begin again at `b`, which a quorum of the stake certified and this node has checked that: the blocks between its own last one and `b` have no proofs any more, and
@@ -690,15 +930,24 @@ impl Chain {
         if self.certified.get(&b.seq) != Some(&self.signed_digest(&b)) {
             return Err("a block that this node has no certificate of".into());
         }
-        if !self.is_producer(&b.producer) || !signed_by(&b.producer, &signed_block(&self.instance, &b.header).to_bytes(), &b.signature) || b.header.ledger != body(&self.instance, b.seq, &b.batch, &b.producer) {
+        if !self.is_signed(&b) || b.header.ledger != self.body_of(&b) {
             return Err("no producer's signature".into());
         }
-        self.save(&b, true)?;
-        let at = self.dir.join("first");
-        std::fs::write(&at, b.seq.to_le_bytes()).map_err(|e| format!("{}: {e}", at.display()))?;
-        (self.first, self.seen, self.proved) = (b.seq, b.seq + 1, b.seq);
-        self.blocks = vec![b];
+        self.write(&self.file(b.seq), &b.to_bytes())?;
+        self.write(&self.dir.join("first"), &b.seq.to_le_bytes())?;
+        self.told_from(b);
         Ok(())
+    }
+
+    /// Begin at `b` without its proof: [`Self::anchor`] for tests.
+    #[doc(hidden)]
+    pub fn told_from(&mut self, b: Block) {
+        (self.first, self.seen, self.ends, self.proved, self.polka) = (b.seq, b.seq + 1, false, b.seq, None);
+        self.blocks.clear();
+        self.at.clear();
+        self.locks.clear();
+        self.push(b);
+        self.prune();
     }
 
     /// The number of the first block this node has.
@@ -706,6 +955,12 @@ impl Chain {
         self.first
     }
 
+    /// The first block whose proof this node still has.
+    pub fn proved_from(&self) -> u64 {
+        self.proved
+    }
+
+    /// The chain this node holds, without the proofs.
     pub fn blocks(&self) -> &[Block] {
         &self.blocks
     }
@@ -714,17 +969,22 @@ impl Chain {
         self.keys.contains(key)
     }
 
-    /// Whether `b` is a block after `parent`: all but its proof.
-    fn follows(&self, parent: &Header, seq: u64, b: &Block) -> Result<(), String> {
+    fn body_of(&self, b: &Block) -> Root {
+        body(&self.instance, b.seq, &b.batch, &b.producer, &b.parent, b.pair)
+    }
+
+    /// Whether `b` is a block after `p`: all but its proof, and what its batch may have.
+    fn follows(&self, p: &Place, b: &Block) -> Result<(), String> {
         let s = &b.header.summary;
-        if b.seq != seq || b.header.ledger != body(&self.instance, seq, &b.batch, &b.producer) {
+        let parent = p.header.root();
+        if b.seq != p.seq || b.parent != parent || b.header.ledger != self.body_of(b) {
             return Err("a block of another batch".into());
         }
-        let of = samasika::Block { slot: s.global_slot, vrf_out: s.last_vrf_out, parent_hash: parent.root(), parent_stakes: self.taken_in(&parent.summary, s.global_slot)? };
-        if parent.summary.step(&SSQ, &of) != Some(*s) {
+        let of = samasika::Block { slot: s.global_slot, vrf_out: s.last_vrf_out, parent_hash: parent, parent_stakes: self.taken_in(&p.header.summary, s.global_slot)? };
+        if p.header.summary.step(&SSQ, &of) != Some(*s) {
             return Err("a header that does not follow from the one before".into());
         }
-        if !self.is_producer(&b.producer) || !signed_by(&b.producer, &signed_block(&self.instance, &b.header).to_bytes(), &b.signature) {
+        if !self.is_signed(b) {
             return Err("no producer's signature".into());
         }
         Ok(())
@@ -736,111 +996,210 @@ impl Chain {
         p.verify(parent, &b.header, self.profile).map(|_| ()).map_err(|e| format!("the proof of a slot that was won: {e:?}"))
     }
 
-    /// Whether `b` may be the next block, where L1's clock is at `l1_slot`.
-    pub fn check(&self, b: &Block, l1_slot: u64) -> Result<(), String> {
-        if b.slot() > self.slot(l1_slot).ok_or("this node has not seen L1's clock")? + AHEAD {
+    fn now(&self, l1_slot: u64) -> Result<u64, String> {
+        Ok(self.slot(l1_slot).ok_or("this node has not seen L1's clock")? + AHEAD)
+    }
+
+    /// Another node shows a block. It is kept with its proof if it goes on from the last locked block or from one that does, and the chain this node holds is chosen again. Never one
+    /// against a lock that this node saw, and never one beside a block that this node has the certificate of, however much better that chain is.
+    pub fn consider(&mut self, b: &Block, l1_slot: u64) -> Result<Verdict, String> {
+        self.add(b, l1_slot, true)
+    }
+
+    fn add(&mut self, b: &Block, l1_slot: u64, proved: bool) -> Result<Verdict, String> {
+        let (now, root) = (self.now(l1_slot)?, b.header.root());
+        if self.has(&root) || b.seq < self.first {
+            return Ok(Verdict::Known);
+        }
+        if b.slot() > now {
             return Err("a block of a slot to come".into());
         }
-        self.fits(b)?;
-        self.proved(self.tip(), b)
-    }
-
-    /// Whether `b` is a block after the last one, signed by a producer: all but the proof that its slot was won.
-    pub fn fits(&self, b: &Block) -> Result<(), String> {
-        self.follows(self.tip(), self.next_seq(), b)
-    }
-
-    /// The one of `blocks`, all of which may be next, that everybody takes.
-    pub fn choose<'a>(&self, blocks: impl IntoIterator<Item = &'a Block>) -> Option<&'a Block> {
-        let all: Vec<&Block> = blocks.into_iter().collect();
-        let tips: Vec<Tip> = all.iter().map(|b| Tip::from(&b.header)).collect();
-        // They are all there now, whatever this node's sight of the clock.
-        let now = tips.iter().map(|t| t.summary.global_slot).max()?;
-        let best = canonical_tip(&SSQ, now, &tips)?;
-        all.into_iter().find(|b| b.header.root() == best.hash)
-    }
-
-    /// The committee locked the batch of `b`, and this node has checked that and `b`.
-    pub fn lock(&mut self, b: Block) -> Result<(), String> {
-        if b.seq < self.first {
-            // It began after that one.
-            return Ok(());
-        }
-        if let Some(was) = self.block(b.seq).filter(|_| b.seq < self.seen) {
-            return if was.batch == b.batch { Ok(()) } else { Err(format!("another batch is locked at {}", b.seq)) };
-        }
-        let seq = b.seq;
-        self.follows(self.header_before(seq)?, seq, &b)?;
-        if self.against(&b) {
-            return Err(format!("a lock at {seq}, where the stake certified another block"));
-        }
-        self.save(&b, true)?;
-        // What another node told of the numbers from here on goes, unless it began with this very block.
-        if self.block(seq).is_none_or(|o| o.header != b.header) {
-            self.blocks.truncate((seq - self.first) as usize);
-            self.blocks.push(b);
-        }
-        self.seen = seq + 1;
-        self.drop_proofs()
-    }
-
-    /// What another node says the chain is from its first block's number on. It is taken where it is better than this node's from there, after its
-    /// proofs were checked, never against a lock that this node saw, and never without a block that this node has the certificate of, however much better it is.
-    pub fn consider(&mut self, other: &[Block], l1_slot: u64) -> Result<Verdict, String> {
-        let now = self.slot(l1_slot).ok_or("this node has not seen L1's clock")? + AHEAD;
-        let other = &other[other.iter().take_while(|b| b.seq < self.first).count()..];
-        let ours = |b: &&Block| self.block(b.seq).is_some_and(|o| o.header == b.header);
-        let known = other.iter().take_while(ours).count();
-        let new = &other[known..];
-        let Some(first) = new.first() else { return Ok(Verdict::Known) };
-        if first.seq < self.done && self.block(first.seq).is_some() || new.iter().any(|b| self.against(b)) {
+        let floor = self.floor();
+        if self.against(b) || b.seq < self.done && self.block(b.seq).is_some_and(|b| self.is_certified(b)) {
             return Err("a chain without a block that the stake certified".into());
         }
-        // By their headers first: whoever has a worse chain is not worth the proofs.
-        let mut parent = self.header_before(first.seq)?;
-        for (i, b) in new.iter().enumerate() {
-            self.follows(parent, first.seq + i as u64, b)?;
-            parent = &b.header;
+        if b.seq < floor {
+            return Err(format!("another chain, against the lock this node saw at {}", b.seq));
         }
-        if parent.summary.global_slot > now {
-            return Err("a chain from the future".into());
+        let Some(p) = self.place(&b.parent) else { return Ok(Verdict::Apart) };
+        self.follows(&p, b)?;
+        let empty = self.nothing(b.seq, p.batch, p.pair, &b.producer, b.slot());
+        let empty = (b.batch, b.public, b.pair) == (empty.0.root(), PublicPart::digest(&empty.1), p.pair);
+        if !empty && b.seq > floor {
+            return Ok(Verdict::Early);
         }
-        if first.seq < self.next_seq() {
-            let (theirs, ours) = (Tip::from(parent), Tip::from(self.tip()));
-            // Two that parted lately by length. Two that parted long ago by their blocks in the window after the fork, which the headers of both show.
-            let better = if short_range(&SSQ, now, &theirs, &ours) {
-                better_chain(&SSQ, now, &theirs, &ours)
-            } else {
-                better_with(&SSQ, now, &theirs, &ours, &self.fork_cert(first.seq, new)?.swap())
-            };
-            if !better {
-                return Ok(Verdict::Worse);
-            }
+        if proved {
+            self.proved(&p.header, b)?;
+            self.write(&self.side_file(&root), &b.to_bytes())?;
         }
-        if first.seq < self.seen {
-            return Err(format!("another chain, against the lock this node saw at {}", first.seq));
+        self.side.insert(root, b.unproved());
+        if !empty && self.checks {
+            self.doubt.insert(root);
         }
-        let mut parent = self.header_before(first.seq)?;
-        for b in new {
-            self.proved(parent, b)?;
-            parent = &b.header;
-        }
-        self.blocks.truncate((first.seq - self.first) as usize);
-        for b in new {
-            self.save(b, false)?;
-            self.blocks.push(b.clone());
-        }
-        Ok(Verdict::Taken)
+        self.stirred = true;
+        self.choose(l1_slot)?;
+        Ok(if self.at.contains_key(&root) { Verdict::Taken } else { Verdict::Worse })
     }
 
+    fn is_signed(&self, b: &Block) -> bool {
+        self.is_producer(&b.producer) && signed_by(&b.producer, &signed_block(&self.instance, &b.header).to_bytes(), &b.signature)
+    }
+
+    /// Another block of the slot and producer of `b`: then that one has signed two.
+    pub fn twice(&self, b: &Block) -> Option<&Block> {
+        if !self.is_signed(b) {
+            return None;
+        }
+        let same = |x: &&Block| (x.slot(), x.producer) == (b.slot(), b.producer) && x.header != b.header;
+        // The slots of a chain ascend.
+        let i = self.blocks.partition_point(|x| x.slot() < b.slot());
+        self.side.values().find(same).or_else(|| self.blocks.get(i).filter(same))
+    }
+
+    /// The blocks whose batch this node has not checked. Before that it holds no chain with one.
+    pub fn doubts(&self) -> Vec<Block> {
+        self.doubt.iter().filter_map(|r| self.any(r).cloned()).collect()
+    }
+
+    /// The batch of the block with the root `root` is one that the members may vote for.
+    pub fn vouch(&mut self, root: &Root) {
+        self.stirred |= self.doubt.remove(root);
+    }
+
+    /// How many blocks this node knows for number `seq`.
+    pub fn of_number(&self, seq: u64) -> usize {
+        self.side.values().filter(|b| b.seq == seq).count() + usize::from(self.block(seq).is_some())
+    }
+
+    /// From the chain this node holds to the block `root`: the number of the first block that is not on it, and the blocks from there on.
+    fn branch(&self, root: &Root) -> Option<(u64, Vec<Root>)> {
+        let (mut at, mut path) = (*root, vec![]);
+        while let Some(b) = self.side.get(&at) {
+            path.push(at);
+            at = b.parent;
+        }
+        path.reverse();
+        let fork = match self.at.get(&at) {
+            Some(s) => s + 1,
+            None if self.first == 0 && at == self.origin => 0,
+            None => return None,
+        };
+        Some((fork, path))
+    }
+
+    /// Hold the best of the chains this node has seen. Whether it holds another tip now.
+    pub fn choose(&mut self, l1_slot: u64) -> Result<bool, String> {
+        if !std::mem::take(&mut self.stirred) {
+            return Ok(false);
+        }
+        let (now, was) = (self.now(l1_slot).inspect_err(|_| self.stirred = true)?, self.tip().root());
+        let parents: BTreeSet<Root> = self.side.values().map(|b| b.parent).collect();
+        // A chain whose last blocks may not be held yet can still be the best one without them.
+        let ends: Vec<Root> = self.side.keys().filter(|r| !parents.contains(*r)).copied().collect();
+        for end in ends {
+            let Some((fork, mut path)) = self.branch(&end) else { continue };
+            let good = path.iter().take_while(|r| !self.doubt.contains(*r) && self.side[*r].slot() <= now).count();
+            path.truncate(good);
+            if !path.is_empty() && self.beats(fork, &path, now)? {
+                self.hold(&path[path.len() - 1])?;
+            }
+        }
+        Ok(self.tip().root() != was)
+    }
+
+    /// Whether the chain with the blocks `path` from number `fork` on is better than the one this node holds.
+    fn beats(&self, fork: u64, path: &[Root], now: u64) -> Result<bool, String> {
+        if fork == self.next_seq() {
+            return Ok(true);
+        }
+        // Somebody may be locked on what a quorum prevoted.
+        if self.polka.as_ref().is_some_and(|p| !path.contains(&p.1) && self.at.get(&p.1).is_none_or(|s| *s >= fork)) {
+            return Ok(false);
+        }
+        let new: Vec<&Block> = path.iter().map(|r| &self.side[r]).collect();
+        let (theirs, ours) = (Tip::from(&new[new.len() - 1].header), Tip::from(self.tip()));
+        // Two that parted lately by length. Two that parted long ago by their blocks in the window after the fork, which the headers of both show.
+        Ok(better_with(&SSQ, now, &theirs, &ours, &self.fork_cert(fork, new)?.swap()))
+    }
+
+    /// Hold the chain that ends with the block `root` beside the one this node holds. What it held from the fork on is beside it then.
+    fn hold(&mut self, root: &Root) -> Result<(), String> {
+        if self.at.contains_key(root) {
+            return Ok(());
+        }
+        let (fork, path) = self.branch(root).ok_or("a block apart")?;
+        let bad = |e: std::io::Error| format!("{}: {e}", self.dir.display());
+        let moved = |from: PathBuf, to: PathBuf| match std::fs::rename(&from, &to) {
+            // One without a proof, of a test.
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            r => r.map_err(bad),
+        };
+        for b in &self.blocks[(fork - self.first) as usize..] {
+            moved(self.file(b.seq), self.side_file(&b.header.root()))?;
+        }
+        for r in &path {
+            moved(self.side_file(r), self.file(self.side[r].seq))?;
+        }
+        let old = self.blocks.split_off((fork - self.first) as usize);
+        for b in old {
+            let r = b.header.root();
+            self.at.remove(&r);
+            self.side.insert(r, b);
+        }
+        for r in &path {
+            let b = self.side.remove(r).expect("a block of the path");
+            self.push(b);
+        }
+        Ok(())
+    }
+
+    // --- For the others ---
+
+    /// Some blocks of the chain that ends with `root`, the last ones closer together: who gets them finds the last that it has too.
+    pub fn have(&self, root: &Root) -> Vec<Root> {
+        let (fork, path) = self.branch(root).unwrap_or((self.next_seq(), vec![]));
+        let from = self.floor().saturating_sub(1).max(self.first);
+        let all = path.iter().rev().copied().chain((from..fork).rev().filter_map(|s| self.block(s)).map(|b| b.header.root()));
+        // Where they are is counted from the end: 0, 1, 2, 4, 8 and so on.
+        let (mut out, mut last) = (vec![], None);
+        for (i, r) in all.enumerate() {
+            if i.is_power_of_two() || i == 0 {
+                out.push(r);
+            }
+            last = Some(r);
+        }
+        out.extend(last.filter(|l| out.last() != Some(l)));
+        out
+    }
+
+    /// What a node lacks that is voting on number `from` and has the blocks `have`: the next blocks of this node's chain, `most` of them, and the locks up to the last one. `true`:
+    /// nobody can show it the blocks before these any more, so it has to begin at the first.
+    pub fn show(&self, from: u64, have: &[Root], most: usize) -> (Vec<Block>, Vec<Vec<u8>>, bool) {
+        let shared = have.iter().filter_map(|r| self.at.get(r)).max().map(|s| s + 1);
+        let mut first = shared.unwrap_or(from.min(self.next_seq()));
+        let gone = first < self.proved || first < self.first;
+        if gone {
+            // It could not say which number is voted on if it began at another.
+            let Some(b) = self.begin().filter(|b| *b >= self.proved && *b > first) else { return (vec![], vec![], false) };
+            first = b;
+        }
+        let blocks: Vec<Block> = (first..self.next_seq()).take(most).map_while(|s| self.read(&self.file(s)).filter(|b| b.proof.is_some())).collect();
+        let to = blocks.last().map_or(first, |b| b.seq + 1);
+        let since = if gone { first + 1 } else { from };
+        let locks = self.locks.range(since..to.max(since)).map(|l| l.1.cert.clone()).take(most).collect();
+        (blocks, locks, gone)
+    }
+
+    // --- Where two chains parted ---
+
     /// The records the blocks add after the header `parent` (Lean `recordsFrom`): the header before each block that is in a later sub-window.
-    fn records<'a>(parent: &'a Header, blocks: impl IntoIterator<Item = &'a Block>) -> Vec<Record> {
-        let (mut at, mut out) = (parent, vec![]);
+    fn records<'a>(parent: &Header, blocks: impl IntoIterator<Item = &'a Block>) -> Vec<Record> {
+        let (mut at, mut out) = (*parent, vec![]);
         for b in blocks {
             if at.summary.passes(&SSQ, b.slot()) {
                 out.push(at.summary.record(at.root()));
             }
-            at = &b.header;
+            at = b.header;
         }
         out
     }
@@ -849,7 +1208,7 @@ impl Chain {
     /// the left): the last records both have, with the digest of the ones before them, and each chain's records after those. A node has them in the
     /// headers it kept, 48 bytes of each that begins a sub-window. One that began at a later block ([`Self::anchor`]) and has no such header before the
     /// fork cannot show a shared record: it is told it by a node that kept its headers.
-    pub fn fork_cert(&self, seq: u64, new: &[Block]) -> Result<ForkCert, String> {
+    pub fn fork_cert<'a>(&self, seq: u64, new: impl IntoIterator<Item = &'a Block>) -> Result<ForkCert, String> {
         let parent = self.header_before(seq)?;
         let own = self.blocks.get((seq - self.first) as usize..).unwrap_or_default();
         let (left, right) = (Self::records(parent, own), Self::records(parent, new));
@@ -870,31 +1229,37 @@ impl Chain {
         Ok(ForkCert { before, shared, left: left[same..].to_vec(), right: right[same..].to_vec() })
     }
 
-    /// A block after this chain's tip whose slot nobody has shown to be won: what a test makes a history of.
+    /// A block after this chain's tip whose slot nobody has shown to be won: what a test makes a history of. `batch`: the root of its batch and its next pair, where it is not empty.
     #[doc(hidden)]
-    pub fn unproved(&self, key: &SigningKey, slot: u64, vrf_out: Root, batch: Digest) -> Option<Block> {
-        let (parent, producer) = (self.tip(), key.verifying_key().to_bytes());
-        let stakes = self.taken_in(&parent.summary, slot).ok()?;
-        let summary = parent.summary.step(&SSQ, &samasika::Block { slot, vrf_out, parent_hash: parent.root(), parent_stakes: stakes })?;
-        let seq = self.next_seq();
-        let header = Header { summary, ledger: body(&self.instance, seq, &batch, &producer) };
+    pub fn unproved(&self, key: &SigningKey, slot: u64, vrf_out: Root, batch: Option<(Digest, u32)>) -> Option<Block> {
+        let (at, producer) = (self.tip(), key.verifying_key().to_bytes());
+        let stakes = self.taken_in(&at.summary, slot).ok()?;
+        let parent = at.root();
+        let summary = at.summary.step(&SSQ, &samasika::Block { slot, vrf_out, parent_hash: parent, parent_stakes: stakes })?;
+        let (seq, (nothing, public)) = (self.next_seq(), self.next_empty(&producer, slot)?);
+        let (batch, pair) = batch.unwrap_or((nothing.root(), nothing.pair));
+        let header = Header { summary, ledger: body(&self.instance, seq, &batch, &producer, &parent, pair) };
         let signature = key.sign(&signed_block(&self.instance, &header).to_bytes()).to_bytes();
-        Some(Block { seq, batch, public: [0; 50], producer, header, proof: None, signature })
+        Some(Block { seq, batch, public: PublicPart::digest(&public), producer, parent, pair, header, proof: None, signature })
     }
 
-    /// Put a block at the tip as one that this node was told of and has not seen locked.
+    /// Another block for the slot of `b`, after the same block, with the batch `batch`, its next pair and its public part's digest. Its proof is that of `b`, and of nothing here.
     #[doc(hidden)]
-    pub fn told(&mut self, b: Block) -> Result<(), String> {
-        self.follows(self.tip(), self.next_seq(), &b)?;
-        self.blocks.push(b);
-        Ok(())
+    pub fn rival(&self, key: &SigningKey, b: &Block, (batch, pair, public): (Digest, u32, Digest)) -> Block {
+        let header = Header { ledger: body(&self.instance, b.seq, &batch, &b.producer, &b.parent, pair), ..b.header };
+        Block { batch, pair, public, signature: key.sign(&signed_block(&self.instance, &header).to_bytes()).to_bytes(), header, ..b.clone() }
     }
 
-    /// Begin at `b` without its proof: [`Self::anchor`] for tests.
+    /// Hear of a block as [`Self::consider`] does, without its proof.
     #[doc(hidden)]
-    pub fn told_from(&mut self, b: Block) {
-        (self.first, self.seen, self.proved) = (b.seq, b.seq + 1, b.seq);
-        self.blocks = vec![b];
+    pub fn told(&mut self, b: &Block, l1_slot: u64) -> Result<Verdict, String> {
+        self.add(b, l1_slot, false)
+    }
+
+    /// The chain up to its tip is locked, by votes that nobody shows.
+    #[doc(hidden)]
+    pub fn lock_all(&mut self) {
+        self.locked_to(self.next_seq() - 1).expect("nothing is written");
     }
 
     fn signed_file(&self) -> PathBuf {
@@ -943,12 +1308,12 @@ impl Chain {
         None
     }
 
-    /// The block of `win` for the blind batch with root `batch`, whose public part has the digest `public`; still to be proved.
-    pub fn make(&self, win: Win, batch: Digest, public: Digest, producer: &[u8; 32]) -> Result<Making, String> {
+    /// The block of `win` for the blind batch with root `batch`, whose public part has the digest `public`; still to be proved. `pair` is for the orders of the next.
+    pub fn make(&self, win: Win, (batch, public, pair): (Digest, Digest, u32), producer: &[u8; 32]) -> Result<Making, String> {
         let (seq, parent) = (self.next_seq(), *self.tip());
-        let ledger = body(&self.instance, seq, &batch, producer);
+        let ledger = body(&self.instance, seq, &batch, producer, &parent.root(), pair);
         let stakes = self.taken_in(&parent.summary, win.slot)?;
         let header = win.header(&SSQ, &parent, ledger, stakes).ok_or("a slot that is not after the last block's")?;
-        Ok(Making { seq, batch, public, win, parent, ledger, stakes, header, profile: self.profile })
+        Ok(Making { seq, batch, public, pair, win, parent, ledger, stakes, header, profile: self.profile })
     }
 }

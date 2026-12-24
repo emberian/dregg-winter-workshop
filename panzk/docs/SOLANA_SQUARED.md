@@ -428,20 +428,26 @@ to hold up. An epoch is drawn with L1's table of stakes as the epoch before it b
 tenth of a second to make), and a signature.
 
 * **A slot without a winner** has no block. A producer that is away owes none and loses nothing.
-* **Two winners after one block.** The members wait a quarter of a round for the second block, and vote for the one that `samasika::canonical_tip` takes (Lean `canonicalTip_congr`: all that
-  have seen the same blocks take the same one). The other producer's actions go into the next batch. If the votes split all the same, the next winner has the next round,
-  and proposes again what a quorum prevoted. A round is used up by a block that was won and by nothing else: a proposal for a later one brings the blocks before it.
-* **Less than a quorum.** Then nothing is locked and the chain stands still: a block is built on a locked one, whose orders are open. After eight rounds of a number the next begins 40 slots after the last at the
-  earliest, then 80, and so on (`producers::rest`), so the number has rounds left whenever the quorum is back. Until then the producers ask for votes for the last proposal, whoever made it. The members' votes
-  and the blocks that rounds were used up by are on the disk, so all of it goes on when every node was down.
+* **The chain does not wait for a lock** (`Chain`, Lean `Samasika/CertifiedGrowth`). A producer builds in every slot it wins, on the tip it holds. Nobody knows the state after a batch whose
+  orders are sealed, so only a block right after a locked one has orders or actions. Every other block is empty, and an empty batch is a function of the blocks before it (`producers::empty`): whoever
+  has the chain sees whether a block may stand where it does, without the batch.
+* **The tip a node holds** is the one of `samasika::canonical_tip` among the chains that have its last locked or certified block, and the last block that a quorum prevoted after that, since somebody may be locked on it. All
+  that have seen the same blocks hold the same one (Lean `canonicalTip_congr`). So two winners after one block end in one chain, and the other producer's actions go into a later batch.
 * **The lock** is a vote of the stake. The producers are the committee, each with one key for its blocks, its votes and its registration, and a vote weighs what stands behind its staker in the
-  table by which the block is certified (`Committee::weigh`, Lean `Finality.one_lock`). So the quorum turns over with the table, and a member that has left, or was convicted, has a vote of no
-  weight. A staker whom the manifest does not name has registered no keys for votes: its stake is in the total and votes for nothing. No key opens an order until two votes of a quorum have ended the fork. Every producer opens the locked batch and has the same
-  state after it. Its maker promises it against its own stake, has it proved, certified and settled; another does when the maker has not in twelve rounds.
+  table by which the block is certified (`Common::weigh`, Lean `Finality.one_lock`). So the quorum turns over with the table, and a member that has left, or was convicted, has a vote of no
+  weight. A staker whom the manifest does not name has registered no keys for votes: its stake is in the total and votes for nothing. The votes of the first number without a lock are for a block of that number or any above it, and a lock at a block is
+  of all the blocks up to it. A member prevotes only a block on the chain it holds. It goes on to the next number by a lock and never by a certificate, which may be of a block in the middle of what one
+  lock has (`VotesAtLocks`).
+* **A round of votes** is the slot of the block voted on, so there are always more, and nobody uses them up. The maker of the last block asks for the votes, and every other producer does when nothing came of that in four rounds' time. A
+  block that a quorum prevoted is proposed again in the round of a later slot. The rounds that orders are sealed to are others: the number of blocks known for the batch's number.
+* **Less than a quorum.** Then the chain grows under Samasika alone and nothing more is final, for as long as it takes. When the quorum is back it locks the last block, and all before it with that. The stakers then sign the
+  statements of all those blocks in turn, and L1 takes them one after another. The blocks, the locks and the last prevotes of a quorum are on the disk, so all of it goes on when every node was down.
+* **No key opens an order** until two votes of a quorum have ended the fork. Every producer opens the locked batches one after another and has the same
+  state after each. The maker of a batch promises it against its own stake, has it proved, certified and settled; another does when the maker has not in twelve rounds.
 * **The certificate of the stake** (`core/finals.rs`, Lean `Samasika/Finality`). A producer that holds the lock of a batch and has opened it has made the header with which the batch
   settles. It signs the statement that the block and that header are the next final ones, after the statement before, so all that hold the lock sign the same 120 bytes. The signature is on its
   disk first, and it signs one statement a number. When stakers with more than two thirds of the stake have signed, by the table that the slot lottery uses at the block before, the
-  block is final: no node takes a chain without it, however long or dense (Lean `certified_stays`), and a node that was away for long begins again at a final block
+  block is final: no node takes a chain without it, however long or dense (Lean `certified_stays`), and a node that was away for long begins again at a final block after which a lock begins,
   and at no other. With a third of the stake away nothing more is final and nobody loses anything. The producers keep every batch that is not final, and one that comes back takes them one after another
   and signs each. `/status` has the number of final blocks (`final_blocks`).
 * **L1 goes by that certificate.** Such a network opens a vault without a committee (`vault_committee`), which settles what its stakers certified and nothing else. Whoever made the block
@@ -540,7 +546,7 @@ host gets its own nodes' keys and no others. There is no container and no orches
 | Test | What it runs |
 |---|---|
 | `chaos_netsim` | The nodes' state machines, the ones the programs run, in one process under a simulated network that loses, delays and reorders messages, splits, and kills nodes |
-| `samasika_consensus` | Five producers of unequal stakes with the proofs of their slots, over three epochs: two winners after one block, two producers and a member away, a maker that goes down with its batch locked, an order opened and a spoiled one that pays, a longer chain that was sparse, two blocks for one slot that cost the stake, nodes that were away for seventy batches, stakes that leave L1's table and come into it, and nodes that crash on a network that loses, doubles and delays packets |
+| `samasika_consensus` | Five producers of unequal stakes with the proofs of their slots, over three epochs: two winners after one block, two producers and a member away, a maker that goes down with its batch locked, an order opened and a spoiled one that pays, a longer chain that was sparse, two blocks for one slot that cost the stake, nodes that were away for seventy batches, a quorum that is away for more than two epochs while the chain grows, two chains that grew apart meanwhile, a block with orders on one that is not locked, stakes that leave L1's table and come into it, and nodes that crash on a network that loses, doubles and delays packets |
 | `multi_node_e2e` | Ten processes over sockets with the L1 program. Transfers, a sealed order, trades with the pool in the open and shielded, a private child's batch, a treasury's upgrade, exits paid on L1, an operator that promises twice and loses its bond. In a second network the committee and the sequencer stop for good, the watchtower winds the vault out, and it is left with its rent. In a third a counter leaves Solana, is counted on by messages, and comes home to its program. In a fourth the committee stops with one counter below and one in the queue, and both come home |
 
 **What it does not do.** Where one sequencer has the seat the network does not choose another: when it is gone, provers settle what was certified and
