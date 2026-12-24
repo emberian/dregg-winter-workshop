@@ -19,7 +19,7 @@ use panzk_zkvm::solana_squared::step::Root;
 
 use super::observer::Follower;
 use super::{
-    BlindCert, Block, Common, DeskState, Digest, Effects, HEADER_BYTES, Header, NodeEffect, PeerId, ReplayState, Strip, Value, Wal, WalRecord, WireMsg, cert_message, digest_of, json,
+    BlindCert, Block, Chain, Common, DeskState, Digest, Effects, HEADER_BYTES, Header, NodeEffect, PeerId, ReplayState, Strip, Value, Wal, WalRecord, WireMsg, cert_message, digest_of, json,
     keep, lane_of_hex, send, unhex, why,
 };
 use crate::book::{PublicPart, assemble};
@@ -70,9 +70,16 @@ pub(super) struct Seat {
     calls: Vec<Call>,
     /// The number and the time of its last prevote there.
     voted: Option<(u64, u64)>,
+    /// The last block of the chain it holds, and since when that is the last.
+    tip: Option<(Root, u64)>,
+    /// When it last asked for what the others have, before a vote in an old round.
+    asked_ms: u64,
     /// Votes since the log was cut.
     ballots: u32,
 }
+
+/// The slots after which a round is an old one. Whoever votes in one may just be back, from a stop or from the other side of a cut.
+const OLD: u64 = 32;
 
 /// A block that somebody asks for votes for.
 struct Call {
@@ -97,6 +104,22 @@ struct Locked {
     holders: Vec<[u8; 32]>,
 }
 
+/// Whether a block of number `to` may be locked with the number `number`: all after that one are empty.
+fn is_bare(k: &Chain, number: u64, to: u64) -> bool {
+    // A block with orders on one that is certified and whose lock this member has not seen is of a later number: the lock of this one is not of it.
+    k.floor() <= number || (number + 1..=to).all(|n| k.empty_at(n).is_some())
+}
+
+/// Whether the chain `k` goes on after the block of number `seq`, so that a lock could have more of it.
+fn goes_on(k: &Chain, number: u64, seq: u64) -> bool {
+    seq + 1 < k.next_seq() && is_bare(k, number, seq + 1)
+}
+
+/// Whether `round` is an old one by L1's clock.
+fn is_old(k: &Chain, l1_slot: u64, round: u64) -> bool {
+    k.slot(l1_slot).is_none_or(|now| now > round + OLD)
+}
+
 /// The member's keys of `epoch`: without them it says nothing there.
 fn own(members: &mut BTreeMap<u64, Member>, epoch: u64) -> Result<&mut Member, String> {
     members.get_mut(&epoch).ok_or_else(|| format!("this member has no keys of epoch {epoch}"))
@@ -117,7 +140,7 @@ impl Seat {
         let closed = c.terms.is_some().then(|| Closed::open(&c.dir)).transpose()?;
         let mut seat = Seat {
             index, members: BTreeMap::new(), first_secret, closed, over: false, making: None, told_ms: 0, forgot: 0, key, said, unwritten: BTreeMap::new(), locked: BTreeMap::new(), before, checkpoints: 0,
-            shows: BTreeMap::new(), follows: Follower::default(), slots: vec![], calls: vec![], voted: None, ballots: 0,
+            shows: BTreeMap::new(), follows: Follower::default(), slots: vec![], calls: vec![], voted: None, tip: None, asked_ms: 0, ballots: 0,
         };
         // The keys of the epoch it was in are made before it says anything. An epoch that it closed has no secret any more.
         let now = c.com.roster.epoch;
@@ -286,22 +309,39 @@ impl Seat {
 
     /// Vote for the last block it was asked for that is on the chain it holds, a moment after it came. A round has its time before the next: a member that prevotes the next precommits nothing in it any
     /// more.
+    ///
+    /// In an old round it votes for the last block of its chain alone, and when no other came for a round's time after it asked for what the others have. A member that was away holds the chain of the
+    /// time when it left. Some of those that stayed may have prevoted the last block of that, before they went on, also on another chain, and with its vote those old ones would be a quorum's: everybody
+    /// has to go back to that block then (Lean `CertifiedGrowth.lock_keeps_what_grew`, whose `holds` are chains of these days). A block that a quorum prevoted is voted for at once.
     fn decide(&mut self, c: &Common, wal: &mut Wal) -> Result<Effects, String> {
         let Some(k) = &c.chain else { return Ok(vec![]) };
         let Some(number) = k.voting() else { return Ok(vec![]) };
         self.calls.retain(|x| x.number == number);
+        let tip = k.tip().root();
+        let since = self.tip.filter(|t| t.0 == tip).map_or(c.now_ms, |t| t.1);
+        self.tip = Some((tip, since));
         if self.voted.is_some_and(|(n, at)| n == number && c.now_ms < at + c.round_ms / 2) {
             return Ok(vec![]);
         }
         // This is what makes a lock a lock of the chain that grew: more than a third of the stake, on the rules, held it (Lean `CertifiedGrowth.PrevotesHeld`, `PrevotesAbove`).
-        // A block with orders on one that is certified and whose lock this member has not seen is of a later number: the lock of this one is not of it.
-        let bare = |to: u64| k.floor() <= number || (number + 1..=to).all(|n| k.empty_at(n).is_some());
-        let above = |x: &Call| k.any(&x.block).is_some_and(|b| b.seq >= number && k.holds(b.seq, &x.batch) && bare(b.seq));
-        let held = |x: &&Call| c.now_ms >= x.at_ms + c.round_ms / 4 && above(x);
-        let Some(round) = self.calls.iter().filter(held).map(|x| x.round).max() else { return Ok(vec![]) };
+        let old = |x: &Call| x.polka.is_none() && is_old(k, c.l1_slot, x.round);
+        let above = |x: &Call| {
+            let b = k.any(&x.block).filter(|b| b.seq >= number && k.holds(b.seq, &x.batch) && is_bare(k, number, b.seq));
+            b.is_some_and(|b| !old(x) || !goes_on(k, number, b.seq))
+        };
+        let ready = |x: &Call| c.now_ms >= if old(x) { since.max(x.at_ms) + c.round_ms } else { x.at_ms + c.round_ms / 4 };
+        let held = |x: &&Call| ready(x) && above(x);
+        let Some(round) = self.calls.iter().filter(held).map(|x| x.round).max() else {
+            // The network may lose a question or its answer.
+            if c.now_ms < self.asked_ms + c.retry_ms() || !self.calls.iter().any(|x| old(x) && above(x)) {
+                return Ok(vec![]);
+            }
+            self.asked_ms = c.now_ms;
+            return Ok(c.ask_chain(None).map(|m| super::to_all(super::BroadcastTarget::AllProducers, m)).into_iter().collect());
+        };
         let (all, rest) = std::mem::take(&mut self.calls).into_iter().partition::<Vec<_>, _>(|x| x.round <= round);
         self.calls = rest;
-        let held = all.into_iter().find(|x| x.round == round && above(x));
+        let held = all.into_iter().find(|x| x.round == round && ready(x) && above(x));
         let x = held.ok_or("a call")?;
         let member = own(&mut self.members, c.com.roster.epoch)?;
         let old = member.stand(number);
@@ -352,7 +392,8 @@ impl Seat {
             k.prefer(p)?;
         }
         let (root, mut out) = (block.header.root(), vec![]);
-        if k.has(&root) && !k.holds(block.seq, &block.batch) && k.next_seq() > number {
+        let old = polka.is_none() && is_old(k, c.l1_slot, round);
+        if k.has(&root) && k.next_seq() > number && (!k.holds(block.seq, &block.batch) || old && goes_on(k, number, block.seq)) {
             // This one holds a better chain. Whoever asks may not have seen it.
             if let Some(tip) = k.whole(&k.tip().root()) {
                 out.push(send(from, WireMsg::ChainBlocks { blocks_hex: vec![hex::encode(tip.to_bytes())], locks_hex: vec![], begins: false }));

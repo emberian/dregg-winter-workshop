@@ -39,6 +39,12 @@ which form is taken.
   and it has, or is within, every block that the lottery had settled by then (`lock_keeps_what_settled`); such a block is on every staker's
   chain, so stakers with more than two thirds of the stake lock it in one round (`a_returning_quorum_locks`). They then sign the statements of
   the blocks in between, in order.
+* **A staker that was away has the chain of these days before it votes.** Some of those that stayed may have prevoted the last block it knew
+  and then gone on, also on another chain. With its vote those old prevotes would be a quorum's, and since somebody may then be locked on that
+  block everybody goes back to it. When those that are back vote only for what they hold by then, a lock keeps what grew while they were away
+  (`lock_keeps_what_grew`). In the node a member asked for a vote in a round of more than 32 slots ago first asks the others for their chain,
+  waits for a round's time in which its own did not change, and votes for the last block of it alone. Only the prevotes of a quorum from
+  before the outage still bring back the block they are for.
 * **A block whose parent is not locked carries no orders and no actions.** The lock is what opens a batch's orders, so the state after an
   unlocked batch is not known to whoever builds on it. Blocks made ahead of a lock keep the chain's length and density and promise nothing.
 

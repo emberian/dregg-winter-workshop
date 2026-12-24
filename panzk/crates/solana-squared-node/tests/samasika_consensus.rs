@@ -1133,7 +1133,8 @@ fn the_stake_certifies_blocks() {
 #[test]
 fn a_long_time_without_a_quorum_uses_up_no_number() {
     let mut s = Sim::with(96, None);
-    s.until("batches", 60_000, |s| s.settled() >= 2);
+    // At a time when nothing is voted on: a block that the quorum prevoted before it went away is locked first, by itself.
+    s.until("batches", 60_000, |s| s.settled() >= 2 && (0..5).all(|i| unlocked(s, i).is_empty()));
     [PeerId::Producer(0), PeerId::Committee(0)].into_iter().for_each(|p| drop(s.nodes.insert(p, None)));
     s.run(3_000);
     let of = |s: &Sim, i: u32| { let k = s.producer(i).chain().unwrap(); (k.locked(), k.next_seq()) };
@@ -1170,7 +1171,8 @@ fn a_long_time_without_a_quorum_uses_up_no_number() {
 #[test]
 fn the_chain_grows_for_an_epoch_without_a_quorum() {
     let mut s = Sim::new();
-    s.until("batches", 60_000, |s| s.settled() >= 3);
+    // At a time when nothing is voted on: a block that the quorum prevoted before it went away is locked first, by itself.
+    s.until("batches", 60_000, |s| s.settled() >= 3 && (0..5).all(|i| unlocked(s, i).is_empty()));
     let bond = |s: &Sim| { let v = s.l1.observe_vault().unwrap(); (v.staked, v.unbonding, v.stakers.iter().map(|x| x.bonded).collect::<Vec<_>>()) };
     let was = bond(&s);
     [PeerId::Producer(0), PeerId::Committee(0)].into_iter().for_each(|p| drop(s.nodes.insert(p, None)));
@@ -1231,6 +1233,81 @@ fn the_chain_grows_for_an_epoch_without_a_quorum() {
     // And it goes on with what is sent.
     let n = s.settled();
     s.until("more batches", 90_000, |s| s.settled() >= n + 2);
+}
+
+/// The blocks of producer `i`'s chain that it has not seen locked.
+fn unlocked(s: &Sim, i: u32) -> Vec<Block> {
+    let k = s.producer(i).chain().unwrap();
+    k.blocks()[(k.locked() - k.first()) as usize..].to_vec()
+}
+
+/// Whether member `m` has voted for `b`.
+fn has_voted(s: &Sim, m: u32, b: &Block) -> bool {
+    s.cast.values().flatten().any(|v| v.1 == m && v.4 == hex::encode(&b.batch[..4]))
+}
+
+/// The staker of 400 is back, and its producer asks for votes for the block it made before it left. The first lock is of the chain that the others have by now, all of it.
+fn back_to_the_chain_that_grew(s: &mut Sim, number: u64) {
+    let grown = unlocked(s, 1);
+    assert!((2..5).all(|i| unlocked(s, i).last().map(|b| b.batch) == grown.last().map(|b| b.batch)), "one chain");
+    s.up(PeerId::Producer(0));
+    s.up(PeerId::Committee(0));
+    let back = s.now;
+    // The producers that stayed are heard a moment later than the members.
+    s.split = (1..5).map(PeerId::Producer).collect();
+    s.run(700);
+    s.split.clear();
+    s.until("a lock", 60_000, |s| s.locks.contains_key(&number));
+    let (to, _, by, at) = s.locks[&number].clone();
+    println!("{} blocks grew; the first lock {} ms after the return, by {by:?}: numbers {number} to {to}", grown.len(), at - back);
+    s.until("one chain", 60_000, |s| s.agree());
+    let now = s.producer(1).chain().unwrap();
+    assert!(grown.iter().all(|b| now.holds(b.seq, &b.batch)), "what grew was put aside: {:?}", s.votes(number));
+    assert!(to >= number + grown.len() as u64 - 1, "one lock is of all that grew: {:?}", s.votes(number));
+    s.until("it on L1", 120_000, |s| s.settled() > to && s.agree());
+    check_chain(s);
+    assert!(s.alerts.is_empty() && s.acts.iter().all(|a| !a.1.starts_with("Slash")), "{:?}", s.alerts);
+}
+
+/// The largest staker makes a block and goes away before its member voted for it. The others vote for it, go on from it, and are no quorum. With the vote of that member they would be one for that
+/// block alone.
+#[test]
+fn a_vote_from_before_an_outage_does_not_end_the_first_lock_early() {
+    let mut s = Sim::new();
+    s.until("batches", 60_000, |s| s.settled() >= 2);
+    let own = |s: &Sim| {
+        let k = s.producer(0).chain().unwrap();
+        unlocked(s, 0).first().filter(|b| k.voting() == Some(b.seq) && b.producer == key(s, 0) && !has_voted(s, 0, b)).cloned()
+    };
+    s.until("a block of the largest staker", 120_000, |s| own(s).is_some());
+    let first = own(&s).unwrap();
+    [PeerId::Producer(0), PeerId::Committee(0)].into_iter().for_each(|p| drop(s.nodes.insert(p, None)));
+    s.until("the votes of the others", 10_000, |s| (1..5).all(|m| has_voted(s, m, &first)));
+    s.until("more blocks", 120_000, |s| unlocked(s, 1).len() >= 5);
+    s.run(1_000);
+    assert!(!has_voted(&s, 0, &first) && unlocked(&s, 1)[0].batch == first.batch, "the chain goes on from it");
+    back_to_the_chain_that_grew(&mut s, first.seq);
+}
+
+/// The largest staker's producer makes a block that only two of the members see, and those vote for it. Then it is away, and all the others go on with another chain, those two as well. When it is back
+/// with its member the two old votes and that member's are more than two thirds. The network does not go back to that block.
+#[test]
+fn votes_from_before_an_outage_do_not_put_aside_what_grew() {
+    let mut s = Sim::new();
+    s.until("batches", 60_000, |s| s.settled() >= 2 && (0..5).all(|i| unlocked(s, i).is_empty()));
+    s.nodes.insert(PeerId::Committee(0), None);
+    s.split = [PeerId::Producer(0), PeerId::Committee(1), PeerId::Committee(4)].into();
+    s.until("a block of the largest staker", 120_000, |s| unlocked(s, 0).first().is_some_and(|b| has_voted(s, 1, b) && has_voted(s, 4, b)));
+    let left = unlocked(&s, 0)[0].clone();
+    s.nodes.insert(PeerId::Producer(0), None);
+    // What it made after that one is as old.
+    s.until("a longer chain", 400_000, |s| unlocked(s, 1).len() >= 12);
+    s.split.clear();
+    let on = |s: &Sim, m: u32| s.nodes[&PeerId::Committee(m)].as_ref().unwrap().chain().unwrap().holds(left.seq, &unlocked(s, 1)[0].batch);
+    s.until("the two on it", 60_000, |s| on(s, 1) && on(s, 4));
+    s.run(4_000);
+    assert!(unlocked(&s, 1)[0].batch != left.batch);
+    back_to_the_chain_that_grew(&mut s, left.seq);
 }
 
 /// While the quorum is away the others are cut in two, and each half makes a chain of its own. When all are back the lock is of one of the two, and every node is on it.

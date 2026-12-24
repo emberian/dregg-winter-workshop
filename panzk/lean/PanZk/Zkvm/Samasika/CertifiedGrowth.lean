@@ -47,7 +47,9 @@ and the statements stay one a block, in order (`spanOn`, `Next`, `LockedAhead`).
   (`PrevotesHeld`). So a locked block is on the chain that a staker on the rules held (`locked_is_held`), and against
   any chain a party on the rules holds from then on it has, or is within, the block of every pivot that was `delay`
   old when the votes were cast (`lock_keeps_what_settled`): the quorum that returns certifies the chain that grew, and
-  nothing the lottery had settled is left. `next_statements_are_held` is that for the statements signed after the
+  nothing the lottery had settled is left. `lock_keeps_what_grew`: that is so for what grew during the outage too,
+  whatever the stakers that stayed had prevoted before, when those that are back vote only for what they hold by then:
+  a staker that was away has to have the chain of the others before it votes. `next_statements_are_held` is that for the statements signed after the
   lock, and `CertifiedRun.next_is_of_what_grew` for a run whose producers keep the last locked block.
 * `a_returning_quorum_locks`: the block of such a pivot is on the chain of every staker on the rules, so the rules let
   all of them prevote it, and after any votes in which no quorum prevoted anything, stakers with more than two thirds
@@ -798,6 +800,27 @@ theorem lock_keeps_what_settled (hV : Follows Tb off V) (ho : Tb.Third off) (hh 
   have b := T.viable_through_pivot p su hP eP v₂ h₂ u₂
   exact ⟨P, hP, eP, b, List.suffix_or_suffix_of_suffix a vs⟩
 
+/-- **What stakers voted before the quorum was back does not lock an old block.** The stakers `gone` and those off the
+rules are at most two thirds of the stake: the ones that voted before slot `since`, while the others were away. Those
+that are back prevote from `since` on, and only what they hold then, a chain of the run and not the one they had when
+they left. However the others voted before, at whatever chains, the locked block has, or is within, the block of every
+pivot that was `delay` old at `since`. (With `lock_keeps_what_settled` alone `since` would have to be before the first
+vote of the number, and what grew during the outage could be left.) -/
+theorem lock_keeps_what_grew {gone : ι → Bool} (hV : Follows Tb off V) (ho : Tb.Third off)
+    (few : Tb.TwoThirds (fun i => off i || gone i)) (hh : HoldsViable T (fun i => off i || gone i) holds since)
+    (hp : PrevotesHeld holds Tb (fun i => off i || gone i) V since upto) {r : Nat} {v : List β} (l : Locked Tb V r v)
+    {s : Nat} (p : Pivot W delay s) (hs : s + delay ≤ since) {n₂ : Nat} {t₂ : List β} (v₂ : T.Viable n₂ t₂)
+    (h₂ : s + delay ≤ n₂) (u₂ : n₂ ≤ upto) :
+    ∃ P, T.ruled P = true ∧ label slot P = s ∧ P <:+ t₂ ∧ (P <:+ v ∨ v <:+ P) := by
+  obtain ⟨i, n, oi, sn, un, vs⟩ := polka_is_held few hp r (lock_has_polka hV ho l)
+  have vt := hh i n oi sn un
+  have hd := T.delay_pos
+  have su : s < upto := by omega
+  obtain ⟨P, hP, eP⟩ := T.pivot_block p su
+  have a := T.viable_through_pivot p su hP eP vt (by omega) un
+  have b := T.viable_through_pivot p su hP eP v₂ h₂ u₂
+  exact ⟨P, hP, eP, b, List.suffix_or_suffix_of_suffix a vs⟩
+
 /-- **The rules let a quorum that is back lock what grew, in one round.** Take any votes so far in which no quorum
 prevoted anything (the quorum was away), and a round `r` nobody has voted in. The block of a pivot `delay` slots old is
 on the chain of every staker on the rules, so each of them may prevote it; when those awake have more than two thirds
@@ -909,7 +932,7 @@ end Return
   signsAhead_onward signsAhead_ruled certified_is_locked lock_is_at_a_lock holder_signs_locked signsSpans_ahead
   lock_makes_next tooth_votes_follow_a_lock_not_a_certificate tipHaving_has tipHaving_eq_having
   tooth_a_longer_chain_without_the_block keeps_every_lock no_locked_block_is_left CertifiedRun.has CertifiedRun.after CertifiedRun.genesis
-  CertifiedRun.sound CertifiedRun.certRun polka_is_held locked_is_held lock_keeps_what_settled a_returning_quorum_locks
+  CertifiedRun.sound CertifiedRun.certRun polka_is_held locked_is_held lock_keeps_what_settled lock_keeps_what_grew a_returning_quorum_locks
   next_statements_are_held CertifiedRun.next_is_of_what_grew
 
 end PanZk.Zkvm.Samasika.Finality
