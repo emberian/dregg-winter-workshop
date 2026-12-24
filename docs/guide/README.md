@@ -1,6 +1,6 @@
 # Solana² documentation
 
-Solana² is a validity rollup on Solana, built so that rollups can settle inside rollups. (So far that works in a vault that settles by signatures, and not yet in one that settles by proof: [the pieces](architecture.md#the-pieces).) A vault program on Solana holds the funds and one state root. Batches of actions run off Solana, and the vault takes the state after a batch on a proof that it checks, or on the signatures of a quorum, as the vault was opened.
+Solana² is a validity rollup on Solana, built so that rollups can settle inside rollups. [Ledgers inside ledgers](ledgers.md) says how that works and how to run one. A vault program on Solana holds the funds and one state root. Batches of actions run off Solana, and the vault takes the state after a batch on a proof that it checks, or on the signatures of a quorum, as the vault was opened.
 
 These pages are for people who run a part of a network, write programs against one, or want to know what is proved. To use the public Devnet network you need a browser: [solsqrd.dregg.pro](https://solsqrd.dregg.pro/). The same text is in the web app at `#/docs`.
 
@@ -14,6 +14,7 @@ These pages are for people who run a part of a network, write programs against o
 | Run one for other people | [A public network](operating.md) |
 | Produce blocks or vote | [Producers and committee](consensus.md) |
 | Prove batches | [Provers](provers.md) |
+| Run a ledger of your own inside a network | [Ledgers inside ledgers](ledgers.md) |
 | Watch a network, and get it back after a fault | [Monitoring and recovery](monitoring.md) |
 | Read or call Solana² from a Solana program | [Solana programs](solana-programs.md) |
 | Sell ETH for SOL here without a bridge | [Orders from Ethereum](ethereum-orders.md) |

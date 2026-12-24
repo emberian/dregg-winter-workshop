@@ -53,7 +53,7 @@ impl Hands<'_> {
         c.args(above.iter().flat_map(|a| ["--above", a])).stdout(Stdio::from(out.try_clone().unwrap())).stderr(Stdio::from(out));
         let p = Runs(c.spawn().unwrap(), log);
         let url = format!("http://{at}");
-        until("whoever runs a ledger to listen", || ask("GET", &format!("{url}/"), None).ok());
+        until("whoever runs a ledger to listen", || TcpStream::connect(&at).ok());
         (p, url)
     }
 
@@ -70,7 +70,7 @@ use std::net::TcpListener;
 #[test]
 fn a_ledger_in_a_ledger_settles_by_its_own_proof() {
     let n = Net::with(|o| {
-        o.execution = L1ExecutionKind::L1ZkProof { room: "open".into(), floors_enabled: false };
+        o.execution = L1ExecutionKind::L1ZkProof { room: "open".into() };
         o.pool = false;
     });
     let h = Hands { n: &n, dir: n.of.dir.join("holders") };
