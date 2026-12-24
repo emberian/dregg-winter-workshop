@@ -1213,6 +1213,10 @@ def rust_loop():
                     bad |= more
                 STATE["tests"] = {"secs": s, "left out": sorted(bad), "commit": c}
             log(f"rust {c[:9]}: {lg.stem} exit {rc}, {s} s")
+            # Nothing had cleared this target: on 2026-12-24 it held 2,377 incremental states, 24 of one crate, and the image had grown to 112 GB.
+            if time.time() - STATE.get("cleared", 0) > 3600:
+                STATE["cleared"] = time.time()
+                I.clear_stale(ws.member, [W / "rust/target"], 2, 3, 3, united=True)
             share()
             keep_state()
             done = now
