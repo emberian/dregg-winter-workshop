@@ -1830,8 +1830,8 @@ def run():
 # ---------------------------------------------------------------------------------------------
 HOME = Path(os.path.expanduser("~"))
 ST = HOME / ".dww-xbus/integrator"
-ME = "opus-integration-cycle"
-NAMES = ("integrator", ME, "opus-batch-integrator")      # what lanes write to
+ME = "opus-integration-cycle-2"
+NAMES = ("integrator", ME, "opus-integration-cycle", "opus-batch-integrator")      # what lanes write to
 
 
 def ssh(host, cmd, inp=None, timeout=120):
