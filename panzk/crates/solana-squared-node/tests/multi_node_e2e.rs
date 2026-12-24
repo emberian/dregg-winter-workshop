@@ -75,6 +75,8 @@ mod faults;
 mod names;
 #[path = "multi_node/outside.rs"]
 mod outside;
+#[path = "multi_node/producers.rs"]
+mod producers;
 #[path = "multi_node/studio.rs"]
 mod studio;
 #[path = "multi_node/terms.rs"]
@@ -230,9 +232,13 @@ impl Net {
         }
         after(&made);
         let options = LocalnetOptions { program: Some(vault_program()), binary: Some(env!("CARGO_BIN_EXE_solana-squared").into()), ..LocalnetOptions::new(dir.path()) };
-        let of = localnet_up(&options).unwrap();
+        Self::of(localnet_up(&options).unwrap(), dir)
+    }
+
+    /// The network that runs in `dir`.
+    fn of(of: LocalnetHandle, dir: tempfile::TempDir) -> Net {
         let m = &of.manifest;
-        let l1 = SolanaRpcL1Client::from_manifest(m, Some(&made.keys_dir.join("payer.key")), None).unwrap();
+        let l1 = SolanaRpcL1Client::from_manifest(m, Some(&of.dir.join("keys/payer.key")), None).unwrap();
         let chain = m.step_chain().unwrap();
         let url = |s: &str| s.trim_end_matches('/').to_string();
         let (gateway, sequencer, tower) = (url(&m.light_client_url), url(&m.sequencer_url), url(&m.watchtower_urls[0]));

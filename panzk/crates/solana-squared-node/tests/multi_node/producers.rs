@@ -1,0 +1,87 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//! `solana-squared localnet up --profile samasika`: what somebody sees who starts a network of four producers with one command, reads it at the light client's address as the
+//! web app does, and sends it a sealed order.
+
+use std::process::Command;
+
+use solana_squared_node::slots::{Asks, Payer, SlotSender};
+
+use super::*;
+
+/// What the light client says.
+fn seen(n: &Net) -> Value {
+    ask("GET", &format!("{}/status", n.gateway), None).unwrap()
+}
+
+#[test]
+fn one_command_starts_four_producers() {
+    let dir = tempfile::Builder::new().prefix("solana-squared-net-").tempdir().unwrap();
+    let binary = env!("CARGO_BIN_EXE_solana-squared");
+    let begun = Instant::now();
+    let done = Command::new(binary)
+        .args(["localnet", "up", "--profile", "samasika", "--provers", "1", "--no-agent", "--base-port", &free_ports().to_string()])
+        .arg("--dir")
+        .arg(dir.path())
+        .arg("--program")
+        .arg(vault_program())
+        .output()
+        .unwrap();
+    assert!(done.status.success(), "{}", String::from_utf8_lossy(&done.stderr));
+    println!("the network is up after {:.1?}", begun.elapsed());
+    let n = Net::of(LocalnetHandle::open(dir.path()).unwrap(), dir);
+    let all: Vec<&str> = n.of.processes.iter().map(|p| p.name.as_str()).collect();
+    assert_eq!(all.iter().filter(|p| p.starts_with("producer-") || **p == "sequencer").count(), 4, "{all:?}");
+    // Each has its stake on L1.
+    let l1 = n.see();
+    let stakes: Vec<u64> = n.m().producers.as_ref().unwrap().list.iter().map(|p| p.stake).collect();
+    assert_eq!((l1.staked, l1.stakers.len()), (stakes.iter().sum(), 4));
+
+    let alice = user(1);
+    let a = account_of(&alice);
+    let create = MempoolAction::CreateAccount { vk: vk_of(&VkDesc::Signer(addr(&alice))), commitment: COMMITMENT, number: 0, signer_pubkey_hex: Some(hex::encode(addr(&alice))) };
+    let r = n.post("/submit", &serde_json::to_value(create).unwrap()).unwrap();
+    println!("{:.1?}: an account in batch {}", begun.elapsed(), r["seq"]);
+    let has = || ask("GET", &format!("{}/light/account/{}", n.gateway, hex_of(&a)), None).ok().filter(|v| !v.is_null()).map(|v| num(&v["lamports"]));
+    until("the account at the light client", || has().map(drop));
+    n.l1.deposit(50_000_000, &solana_key(&address_of(&a)), None).unwrap();
+    until("the deposit", || has().filter(|l| *l == 50_000_000));
+    println!("{:.1?}: a deposit", begun.elapsed());
+
+    let v = until("final blocks at the light client", || Some(seen(&n)).filter(|v| v["producers"]["final"]["seq"].as_u64() >= Some(1)));
+    let of = &v["producers"];
+    assert_eq!(of["list"].as_array().unwrap().iter().map(|p| num(&p["stake"])).collect::<Vec<_>>(), stakes);
+    assert!(num(&of["final"]["signed"]) >= num(&of["final"]["needed"]));
+    assert!(of["blocks"].as_array().unwrap().iter().all(|b| b["slot_proof_checked"] == true && b["producer"].as_u64() < Some(4)));
+
+    // Sealed to the round that is open, with the keys that the light client passes on, each checked against the manifest.
+    let sender = SlotSender::new(n.m()).unwrap();
+    let home = addr(&user(70));
+    n.l1.airdrop_rpc(&home, RENT).unwrap();
+    let prices = RoleConfig::load(n.of.dir.join("sequencer.toml")).unwrap().prices.as_prices();
+    let seq = until("an order that its round takes", || {
+        let next = ask("GET", &format!("{}/next", n.gateway), None).ok()?;
+        next["sealed_round"]["takes"].as_bool().filter(|t| *t)?;
+        let columns = ask("GET", &format!("{}/slot-keys", n.gateway), None).ok()?;
+        let slot = num(&next["slot"]);
+        let me = n.shown(&a);
+        let hidden = n.transfer(n.salt(), &alice, To::Above(home), 2_000_000, Some(me.nonce + 1), slot);
+        let by = Payer { key: &alice, account: a, commitment: COMMITMENT, nonce: me.nonce, slot };
+        let asks = Asks { bits: transfer_bits(1, 1), tip: 0, prices };
+        let sealed = sender.seal(&columns, &addr(&alice), &blind_payload(&hidden)).unwrap();
+        let (lane, o) = (sealed.0, sender.order(&n.inst, &by, &asks, sealed).unwrap());
+        let mut w = BinWriter::new();
+        write_sealed_order(&mut w, &o);
+        let order = MempoolAction::SubmitBlindOrder { lane_hex: hex::encode(lane.bytes()), order_wire_hex: hex::encode(w.finish()) };
+        n.post("/submit", &serde_json::to_value(order).unwrap()).map_err(|e| println!("  again: {e}")).ok().map(|r| num(&r["seq"]))
+    });
+    println!("{:.1?}: a sealed order in batch {seq}", begun.elapsed());
+    let b = until("the batch with what became of the order", || {
+        ask("GET", &format!("{}/light/batch/{seq}", n.gateway), None).ok().filter(|b| !b["sealed"].is_null() && !b["final"].is_null())
+    });
+    assert_eq!(b["sealed"], json!({ "locked": 1, "opened": 1, "void": 0, "empty": 0 }));
+    assert_eq!((&b["block"]["final"], &b["block"]["slot_proof_checked"], &b["final"]["seq"]), (&json!(true), &json!(true), &json!(seq)));
+    let listed = seen(&n)["sealed"]["batches"].as_array().unwrap().iter().find(|x| x["seq"] == seq).cloned().unwrap();
+    assert_eq!((&listed["locked"], &listed["opened"]), (&json!(1), &json!(1)));
+    until("the batch to settle", || (n.see().seq > seq).then_some(()));
+    println!("{:.1?}: it is on L1", begun.elapsed());
+}

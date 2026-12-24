@@ -145,3 +145,21 @@ fn a_batch_has_room_in_its_proof() {
     let why = Draft::new(&mut env, &state, &entries[..fits + 1]).err().unwrap();
     assert!(why.contains("no room left"), "{why}");
 }
+
+/// `localnet up` has what `keygen` has, and a network by its name, whose stakes open orders for every quorum and for no third.
+#[test]
+fn a_localnet_has_the_producers_it_is_asked_for() {
+    let of = |words: &[&str]| {
+        let cli = Cli::try_parse_from(["solana-squared", "localnet", "up", "--dir", "net"].iter().chain(words)).unwrap();
+        let Commands::Localnet { action } = cli.command else { panic!("a localnet") };
+        action.options().unwrap()
+    };
+    let (plain, new) = (of(&[]), LocalnetOptions::new("net"));
+    assert_eq!((&plain.producers, plain.slot_orders, plain.pool, plain.slot_len, plain.max_seqs), (&new.producers, false, true, SLOT_LEN, MAX_SEQS));
+    let named = of(&["--profile", "samasika"]);
+    assert_eq!((named.producers.len(), named.slot_orders, named.pool, named.slot_len), (4, true, true, 1));
+    assert!(named.producers.iter().all(|s| 3 * s < named.producers.iter().sum()), "any one may be away");
+    assert!(Seating::by_stake(named.seats, &named.producers).is_some());
+    let other = of(&["--profile", "samasika", "--producers", "40,25,20,10,5", "--slot-len", "3", "--seats", "20", "--max-seqs", "64", "--no-pool"]);
+    assert_eq!((&other.producers[..], other.slot_len, other.seats, other.max_seqs, other.pool), (&[40, 25, 20, 10, 5][..], 3, 20, 64, false));
+}

@@ -33,6 +33,8 @@ use solana_squared_node::wire::{BinWriter, MempoolAction, PeerId, ProverOutput, 
 
 #[path = "samasika/agent.rs"]
 mod agent;
+#[path = "samasika/standing.rs"]
+mod standing;
 
 const TICK: u64 = 50;
 /// Milliseconds of one of L1's slots, and L1's slots in one of the producers'. One in forty is won, so there is a batch every four seconds.
@@ -126,10 +128,14 @@ impl Sim {
     /// `behind`: somebody who runs no node has staked so many least bonds behind that producer from the start. `seats`: among how many the keys of
     /// slot encryption are shared out.
     fn seated(max_seqs: u64, behind: Option<(u64, usize)>, seats: u32) -> Self {
+        Self::staked(&STAKES, max_seqs, behind, seats)
+    }
+
+    fn staked(stakes: &[u64], max_seqs: u64, behind: Option<(u64, usize)>, seats: u32) -> Self {
         let so = std::env::var_os("SOLANA_SQUARED_SBF_SO").expect("SOLANA_SQUARED_SBF_SO names solana_squared_sbf.so");
         let dir = tempfile::tempdir().unwrap();
         let o = KeygenOptions {
-            max_seqs, provers: 1, producers: STAKES.to_vec(), seats, slot_len: SLOT, wind_slots: 0, ..KeygenOptions::new(dir.path().join("net"))
+            max_seqs, provers: 1, producers: stakes.to_vec(), seats, slot_len: SLOT, wind_slots: 0, ..KeygenOptions::new(dir.path().join("net"))
         };
         let t = Instant::now();
         let made = generate_cluster_configs(&o).unwrap();
@@ -159,9 +165,10 @@ impl Sim {
             frames: None, refused: vec![],
         };
         let t = Instant::now();
-        let all = (0..5).map(PeerId::Committee).chain((0..5).map(PeerId::Producer)).chain([PeerId::Prover(0), PeerId::Watchtower(0), PeerId::LightClient(0)]);
+        let n = stakes.len() as u32;
+        let all = (0..n).map(PeerId::Committee).chain((0..n).map(PeerId::Producer)).chain([PeerId::Prover(0), PeerId::Watchtower(0), PeerId::LightClient(0)]);
         all.for_each(|p| s.up(p));
-        println!("thirteen nodes: {:.2?}", t.elapsed());
+        println!("{} nodes: {:.2?}", s.nodes.len(), t.elapsed());
         s
     }
 
