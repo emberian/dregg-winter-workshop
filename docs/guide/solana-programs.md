@@ -67,7 +67,7 @@ pub fn lamports(said: &[u8], account: &[u8; 32]) -> Option<u64> {
 * Between an operator's promise and a settlement the vault has no root to read against. A program on Solana may assume nothing then.
 * `[82, 1]` with a path among the transactions done returns the salt of a message that ran: 40 bytes, the batches and the salt.
 
-What a success means is proved as `Boundary.read_true` and `ran_true`: the record is that account's in the settled state, or two inputs that were hashed collide.
+What a success means is proved as `Boundary.read_true` and `ran_true`: the record is that account's in the settled state, or two inputs that were hashed collide. `caller_reads_true` goes on to what the function above gives: it is what that account has in lamports.
 
 The path is over 1,000 bytes. Send the transaction in the v1 format, which takes 4,096 bytes, or keep the path in an account.
 

@@ -424,6 +424,69 @@ where
       have := ih fun e m => g e (List.mem_cons_of_mem _ m)
       omega
 
+/-- What a program on Solana takes for the lamports of the account at `k` out of the record that a read returned: nothing if the record is another account's
+or of a kind that it does not know. `lamports` of `solana-squared-caller-sbf` is this on the record's bytes, and what the guide and the web app have is that. -/
+def lamportsRead (k : Key) : List Dg → Option Nat
+  | [a, _, kind, _, _, port] =>
+    if a ≠ nar k then none
+    else if kind.a = 1#64 ∨ kind.a = 2#64 ∨ kind.a = 3#64 then some kind.b.toNat
+    else if kind.a = tagPlain ∨ kind.a = tagFloor then some (if port.a = 0#64 then 0 else port.b.toNat)
+    else none
+  | _ => none
+
+theorem lamportsRead_enc {k j : Key} {a : Account} (g : GoodAcc a) {n : Nat} (h : lamportsRead k (enc j a) = some n) :
+    nar j = nar k ∧ (n : Int) = net a.holds native := by
+  by_cases same : nar j = nar k
+  · refine ⟨same, ?_⟩
+    cases g with
+    | svm l x hl hx =>
+      simp only [enc, lamportsRead, same, ne_eq, not_true_eq_false, ite_false, true_or, ite_true, Option.some.injEq, lim_word hl] at h
+      simp [← h, Account.holds, net]
+    | token l a n x hl ha hn hx =>
+      simp only [enc, lamportsRead, same, ne_eq, not_true_eq_false, ite_false, true_or, or_true, ite_true, Option.some.injEq, lim_word hl] at h
+      simp [← h, Account.holds, net, ha]
+    | mint l a n x hl ha hn hx =>
+      simp only [enc, lamportsRead, same, ne_eq, not_true_eq_false, ite_false, or_true, ite_true, Option.some.injEq, lim_word hl] at h
+      simp [← h, Account.holds, net, ha]
+    | vk v hv =>
+      have tag : ∀ b : Bool, ¬ ((if b then tagFloor else tagPlain) = 1#64 ∨ (if b then tagFloor else tagPlain) = 2#64 ∨ (if b then tagFloor else tagPlain) = 3#64)
+          ∧ ((if b then tagFloor else tagPlain) = tagPlain ∨ (if b then tagFloor else tagPlain) = tagFloor) := by decide
+      simp only [enc, lamportsRead, same, ne_eq, not_true_eq_false, ite_false, ite_eq_right (tag _).1, ite_eq_left (tag _).2, Option.some.injEq] at h
+      rw [← h]
+      show _ = net v.port native
+      have hp := hv.port
+      revert hp
+      generalize v.port = q
+      intro hp
+      cases hp with
+      | none => simp [portW, Dg.zero, net]
+      | one m hm =>
+        rw [lim_eq] at hm
+        simp [portW, net]; omega
+      | two m a p hm ha hp =>
+        rw [lim_eq] at hm
+        simp [portW, net, ha]; omega
+  · have nothing : lamportsRead k (enc j a) = none := by
+      cases a with
+      | svm l t x => cases t <;> simp [enc, lamportsRead, same]
+      | mint l a n x => simp [enc, lamportsRead, same]
+      | vk v => simp [enc, lamportsRead, same]
+    rw [nothing] at h
+    cases h
+
+/-- **What a caller takes for an account's lamports is what the settled ledger has there.** Of a record of another account, or of a kind that the caller
+does not know, it takes nothing. -/
+theorem caller_reads_true {root : Dg} {s : L2State} (g : Good s) (w : StateIn H Q s) (ri : RootIn H Q s) (e : root = rootOf H s) (b : Backed s) {i : Nat}
+    {R : List Dg} (h : Opens H Q root i R) {k : Key} {n : Nat} (r : lamportsRead k R = some n) :
+    Broken H Q ∨ ∃ e ∈ s.accounts, nar e.1 = nar k ∧ (n : Int) = net e.2.holds native := by
+  rcases read_true g w ri e b h with nb | ⟨a, m, _, rfl⟩
+  · exact .inl nb
+  · exact .inr ⟨a, m, lamportsRead_enc (g.ledger.accounts a m) r⟩
+
+/-- A reader that always takes the word where a key's lamports are has zero for a Solana account with seven. -/
+theorem tooth_a_reader_without_the_kind : ((enc 1#400 (.svm 7 none 0#400))[5]?.map fun d => d.b.toNat) = some 0 ∧
+    lamportsRead 1#400 (enc 1#400 (.svm 7 none 0#400)) = some 7 := by decide
+
 /-- The transaction `tx` is among those done of the ledger with the root `root`. -/
 def DoneUnder (H : Comp) (Q : Asked) (root tx : Dg) : Prop :=
   ∃ acc done reg x y : Dg, (∃ sibs : List Dg, sibs.length = depth ∧ Path H Q sibs (slotOf tx) tx done) ∧
@@ -523,6 +586,6 @@ theorem below_is_a_port {clock now : Nat} {p : Port} (h : Since H Q N vault cloc
   obtain ⟨c, hc, claimed⟩ := claims (H := H) (Q := Q) (N := N) (vault := vault) now es p.v.exits b rfl q.paid enough
   exact ⟨_, sent.trans (.one s claimed), ⟨q.live, rfl, hc⟩, rfl, rfl⟩
 
-#assert_std_axioms port_reached since_timed counts_now taken_or_returned lease_counts_from lag_is_paid_off many_entries_stop_nobody the_other_half_is_time pressed_are_bounded tooth_too_far_behind_for_any_batch tooth_many_entries_stop_a_vault_without_gaps port_solvent port_once tooth_an_entry_left_behind read_true ran_true below_is_a_port
+#assert_std_axioms port_reached since_timed counts_now taken_or_returned lease_counts_from lag_is_paid_off many_entries_stop_nobody the_other_half_is_time pressed_are_bounded tooth_too_far_behind_for_any_batch tooth_many_entries_stop_a_vault_without_gaps port_solvent port_once tooth_an_entry_left_behind read_true caller_reads_true tooth_a_reader_without_the_kind ran_true below_is_a_port
 
 end PanZk.Zkvm.SolanaSquared.Book
