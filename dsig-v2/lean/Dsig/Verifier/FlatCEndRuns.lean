@@ -43,10 +43,10 @@ variable (E : FlatEnv F) (A : FArena F)
 
 /-- **A word-rows run meets its clause** when its receiver's kernels meet theirs. -/
 theorem run_of_wordRows (k kind a b : UInt64) (hk : kind = 0) (cxk : UInt64) (Ak : WiringCEnd.Arena F)
-    (hs : WordRowsCEnd.OpsSound cxk (E.wr k.toNat) Ak) (hok : Ak.ok = true)
+    (hs : WordRowsCEnd.OpsSound (WordRowsC.instRecv cxk) (E.wr k.toNat) Ak) (hok : Ak.ok = true)
     (hS : A.runS k.toNat = Ak.scr.map Ak.val) (hC : A.runCh k.toNat = (runOf E k kind a b).ch) :
     Call.run E A k kind a b := by
-  obtain ⟨h1, h2, h3⟩ := WordRowsCEnd.accepts cxk (E.wr k.toNat) Ak hs hok
+  obtain ⟨h1, h2, h3⟩ := WordRowsCEnd.accepts (WordRowsC.instRecv cxk) (E.wr k.toNat) Ak hs hok
   have W := FlatFS.wordRows_st (E.wr k.toNat) E.lim (⟨⟨[], 0, true⟩, []⟩ : Sh (WordRowsCDyn.St F) F)
   refine ⟨?_, ?_, hC⟩
   · simp only [runOf, eq_true hk, ↓reduceIte]
@@ -56,11 +56,11 @@ theorem run_of_wordRows (k kind a b : UInt64) (hk : kind = 0) (cxk : UInt64) (Ak
 
 /-- **A multiplier run meets its clause** when its receiver's kernels meet theirs. -/
 theorem run_of_intMul (k kind a b : UInt64) (hk : kind = 1) (cxk : UInt64) (Ak : WiringCEnd.Arena F)
-    (hs : IntMulCEnd.OpsSound cxk (E.im k.toNat) Ak) (hok : Ak.ok = true)
+    (hs : IntMulCEnd.OpsSound (IntMulC.instHd cxk) (E.im k.toNat) Ak) (hok : Ak.ok = true)
     (hS : A.runS k.toNat = Ak.scr.map Ak.val) (hC : A.runCh k.toNat = (runOf E k kind a b).ch) :
     Call.run E A k kind a b := by
   have h0 : ¬kind = 0 := by rw [hk]; decide
-  obtain ⟨g1, g2⟩ := IntMulCEnd.accepts cxk (E.im k.toNat) Ak hs hok
+  obtain ⟨g1, g2⟩ := IntMulCEnd.accepts (IntMulC.instHd cxk) (E.im k.toNat) Ak hs hok
   have W := FlatFS.intMul_st (E.im k.toNat) E.lim (⟨⟨[], 0, true⟩, []⟩ : Sh (IntMulCSound.St F) F)
   refine ⟨?_, ?_, hC⟩
   · simp only [runOf, h0, eq_true hk, ↓reduceIte]
@@ -70,12 +70,12 @@ theorem run_of_intMul (k kind a b : UInt64) (hk : kind = 1) (cxk : UInt64) (Ak :
 
 /-- **A hash-prover run meets its clause** when its receiver's kernels meet theirs. -/
 theorem run_of_arx (k kind a b : UInt64) (hk : kind = 2) (cxk : UInt64) (Ak : WiringCEnd.Arena F)
-    (hs : ArxCEnd.OpsSound cxk (E.ax k.toNat) Ak) (hok : Ak.ok = true)
+    (hs : ArxCEnd.OpsSound (ArxC.instHd cxk) (E.ax k.toNat) Ak) (hok : Ak.ok = true)
     (hS : A.runS k.toNat = Ak.scr.map Ak.val) (hC : A.runCh k.toNat = (runOf E k kind a b).ch) :
     Call.run E A k kind a b := by
   have h0 : ¬kind = 0 := by rw [hk]; decide
   have h1 : ¬kind = 1 := by rw [hk]; decide
-  obtain ⟨g1, g2⟩ := ArxCEnd.accepts cxk (E.ax k.toNat) Ak hs hok
+  obtain ⟨g1, g2⟩ := ArxCEnd.accepts (ArxC.instHd cxk) (E.ax k.toNat) Ak hs hok
   have W := FlatFS.arx_st (E.ax k.toNat) E.lim (⟨⟨[], 0, 0, true⟩, []⟩ : Sh (ArxCSound.St F) F)
   refine ⟨?_, ?_, hC⟩
   · simp only [runOf, h0, h1, eq_true hk, ↓reduceIte]
@@ -85,13 +85,13 @@ theorem run_of_arx (k kind a b : UInt64) (hk : kind = 2) (cxk : UInt64) (Ak : Wi
 
 /-- **A wiring run meets its clause** when its receiver's kernels meet theirs. -/
 theorem run_of_wiring (k kind a b : UInt64) (hk : kind = 3) (cxk : UInt64) (Ak : WiringCEnd.Arena F)
-    (hs : WiringCEnd.OpsSound cxk (E.wi k.toNat) Ak a b) (hok : Ak.ok = true)
+    (hs : WiringCEnd.OpsSound (WiringC.instRecv cxk) (E.wi k.toNat) Ak a b) (hok : Ak.ok = true)
     (hS : A.runS k.toNat = Ak.scr.map Ak.val) (hC : A.runCh k.toNat = (runOf E k kind a b).ch) :
     Call.run E A k kind a b := by
   have h0 : ¬kind = 0 := by rw [hk]; decide
   have h1 : ¬kind = 1 := by rw [hk]; decide
   have h2 : ¬kind = 2 := by rw [hk]; decide
-  obtain ⟨g1, g2, g3⟩ := WiringCEnd.accepts cxk (E.wi k.toNat) Ak hs hok
+  obtain ⟨g1, g2, g3⟩ := WiringCEnd.accepts (WiringC.instRecv cxk) (E.wi k.toNat) Ak hs hok
   have W := FlatFS.wiring_st (E.wi k.toNat) E.lim (⟨⟨[], 0, true⟩, []⟩ : Sh (WiringCDyn.St F) F) a b
   refine ⟨?_, ?_, hC⟩
   · simp only [runOf, h0, h1, h2, eq_true hk, ↓reduceIte]
@@ -106,11 +106,11 @@ point (`hred`, the glue's). `hne`: the model's run leaves a value (its scratch l
 reduced value: the shape `ClaimBatchCRun` proves of the run). -/
 theorem batch_of_claimBatch (cs : List (List F × F)) (hp : pointsOk E cs = true) (cxb t0 : UInt64)
     (Ab : ClaimBatchCEnd.Arena F)
-    (hs : ClaimBatchCEnd.OpsSound cxb (E.cbEnv (cs.flatMap (·.1))) Ab t0 (cs.map (·.2)) (UInt64.ofNat cs.length) false)
+    (hs : ClaimBatchCEnd.OpsSound (ClaimBatchC.instRecv cxb) (E.cbEnv (cs.flatMap (·.1))) Ab t0 (cs.map (·.2)) (UInt64.ofNat cs.length) false)
     (hok : Ab.ok = true) (hne : 0 < (batchRun E cs).st.s.length)
     (hred : A.reduced = some ((reducedOf (E.cbEnv (cs.flatMap (·.1))) (batchRun E cs).st).1, Ab.last)) :
     Call.batch E A cs := by
-  obtain ⟨g1, g2, g3⟩ := ClaimBatchCEnd.accepts cxb (E.cbEnv (cs.flatMap (·.1))) Ab hs hok
+  obtain ⟨g1, g2, g3⟩ := ClaimBatchCEnd.accepts (ClaimBatchC.instRecv cxb) (E.cbEnv (cs.flatMap (·.1))) Ab hs hok
   have W : (batchRun E cs).st = ClaimBatchC.receive (H := ClaimBatchCDyn.Model (E.cbEnv (cs.flatMap (·.1))))
       (⟨cs.map (·.2), 0, true⟩ : ClaimBatchCDyn.St F) (UInt64.ofNat cs.length) false :=
     FlatFS.claimBatch_st _ E.lim _ _ _

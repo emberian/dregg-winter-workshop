@@ -106,41 +106,41 @@ def Arena.last {F : Type} (A : Arena F) : F := A.val (A.scr.getD (A.scr.length -
 
 namespace Call
 
-variable {F : Type} [LawfulCommRing F] (cx : UInt64) (env : Env F) (A : Arena F)
+variable {F : Type} [LawfulCommRing F] (Rs : RecvOps UInt64 UInt64) (env : Env F) (A : Arena F)
 
 /-- `cb_mul a b`: a handle of the product of the operands' values. -/
-def mul (a b : UInt64) : Prop := A.val (cMul cx a b) = CommRingOps.mul (A.val a) (A.val b)
+def mul (a b : UInt64) : Prop := A.val (Rs.mul a b) = CommRingOps.mul (A.val a) (A.val b)
 /-- `cb_add a b`: a handle of the sum. -/
-def add (a b : UInt64) : Prop := A.val (cAdd cx a b) = CommRingOps.add (A.val a) (A.val b)
+def add (a b : UInt64) : Prop := A.val (Rs.add a b) = CommRingOps.add (A.val a) (A.val b)
 /-- `cb_zero`: a handle of `0`. -/
-def zero : Prop := A.val (cZero cx) = CommRingOps.zero
+def zero : Prop := A.val (Rs.zero) = CommRingOps.zero
 /-- `cb_one`: a handle of `1`. -/
-def one : Prop := A.val (cOne cx) = CommRingOps.one
+def one : Prop := A.val (Rs.one) = CommRingOps.one
 /-- `cb_coord i`: a handle of coordinate `i` of the model's point `env.x` (the claims' points,
 then the challenges), zero past it. -/
-def coord (i : UInt64) : Prop := A.val (cCoord cx i) = env.x.getD i.toNat CommRingOps.zero
+def coord (i : UInt64) : Prop := A.val (Rs.coord i) = env.x.getD i.toNat CommRingOps.zero
 /-- `cb_eq b n i`: a handle of `eq` of the point's coordinates `b .. b + n` at the low `n` bits
 of `i`. -/
-def eq (b n i : UInt64) : Prop := A.val (cEq cx b n i) = eqVec (WiringCSound.vec env.x b n) i.toNat
+def eq (b n i : UInt64) : Prop := A.val (Rs.eq b n i) = eqVec (WiringCSound.vec env.x b n) i.toNat
 /-- `cb_push t h`: `h` becomes entry `t` of the scratch list, and the new length is returned. -/
-def push (t h : UInt64) : Prop := (cPush cx t h).toNat = t.toNat + 1 ∧ A.scr.getD t.toNat 0 = h
+def push (t h : UInt64) : Prop := (Rs.push t h).toNat = t.toNat + 1 ∧ A.scr.getD t.toNat 0 = h
 /-- `cb_get t i`: entry `i < t` of the scratch list. -/
-def get (t i : UInt64) : Prop := i.toNat < t.toNat ∧ cGet cx t i = A.scr.getD i.toNat 0
+def get (t i : UInt64) : Prop := i.toNat < t.toNat ∧ Rs.get t i = A.scr.getD i.toNat 0
 /-- `cb_recv t tag k`, with `d` challenges drawn so far: the `k` values pushed are the first `k`
 of the prover's message `tag` after those challenges (`env.P`). -/
 def recv (t tag k : UInt64) (d : Nat) : Prop :=
-  (cRecv cx t tag k).toNat = t.toNat + k.toNat ∧
+  (Rs.recv t tag k).toNat = t.toNat + k.toNat ∧
     ∀ j, j < k.toNat → A.val (A.scr.getD (t.toNat + j) 0) = (env.P (env.ch.take d) tag.toNat).getD j CommRingOps.zero
 /-- `cb_draw t`, with `d` challenges drawn so far: the value pushed is the model's next
 challenge `env.ch[d]`. That the challenges are the transcript's is what this clause asks. -/
 def draw (t : UInt64) (d : Nat) : Prop :=
-  (cDraw cx t).toNat = t.toNat + 1 ∧ A.val (A.scr.getD t.toNat 0) = env.ch.getD d CommRingOps.zero
+  (Rs.draw t).toNat = t.toNat + 1 ∧ A.val (A.scr.getD t.toNat 0) = env.ch.getD d CommRingOps.zero
 /-- `cb_assert_zero t h`: the token unchanged; an evaluation that did not fail had `h` zero. -/
-def assertZero (t h : UInt64) : Prop := cAssertZero cx t h = t ∧ A.val h = CommRingOps.zero
+def assertZero (t h : UInt64) : Prop := Rs.assertZero t h = t ∧ A.val h = CommRingOps.zero
 /-- `cb_absorb t tag h`: the token unchanged. -/
-def absorb (t tag h : UInt64) : Prop := cAbsorb cx t tag h = t
+def absorb (t tag h : UInt64) : Prop := Rs.absorb t tag h = t
 /-- `cb_absorb_word t tag w`: the token unchanged. -/
-def absorbWord (t tag w : UInt64) : Prop := cAbsorbWord cx t tag w = t
+def absorbWord (t tag w : UInt64) : Prop := Rs.absorbWord t tag w = t
 
 end Call
 
@@ -171,11 +171,11 @@ structure PT {F : Type} [LawfulCommRing F] (A : Arena F) where
   g : Prop
   inv : g → Inv A t σ
 
-/-- The handles of the paired run of the evaluation `cx` against the model `env`. -/
-abbrev Pair (_cx : UInt64) (_env : Env F) (A : Arena F) : Type := PH A
+/-- The handles of the paired run of the operations `Rs` against the model `env`. -/
+abbrev Pair (_Rs : RecvOps UInt64 UInt64) (_env : Env F) (A : Arena F) : Type := PH A
 
 /-- Its tokens. -/
-abbrev PairT (_cx : UInt64) (_env : Env F) (A : Arena F) : Type := PT A
+abbrev PairT (_Rs : RecvOps UInt64 UInt64) (_env : Env F) (A : Arena F) : Type := PT A
 
 theorem getD_snoc_left (s : List F) (x : F) (j : Nat) (h : j < s.length) : (s ++ [x]).getD j zero = s.getD j zero := by
   simp [List.getD_eq_getElem?_getD, List.getElem?_append_left h]
@@ -185,13 +185,13 @@ theorem getD_append_right' (s r : List F) (j : Nat) :
   rw [List.getD_eq_getElem?_getD, List.getD_eq_getElem?_getD, List.getElem?_append_right (by omega),
     Nat.add_sub_cancel_left]
 
-variable (cx : UInt64) (env : Env F) (A : Arena F)
+variable (Rs : RecvOps UInt64 UInt64) (env : Env F) (A : Arena F)
 
 /-- `push` in the paired run. -/
 def pPush (tk : PT A) (h : PH A) : PT A where
-  t := cPush cx tk.t h.a
+  t := Rs.push tk.t h.a
   σ := { tk.σ with s := tk.σ.s ++ [h.v] }
-  g := tk.g ∧ h.g ∧ Call.push cx A tk.t h.a
+  g := tk.g ∧ h.g ∧ Call.push Rs A tk.t h.a
   inv := fun ⟨gt, gh, hc⟩ => by
     obtain ⟨i1, i2, i3⟩ := tk.inv gt
     refine ⟨by rw [hc.1, i1]; simp, i2, fun j hj => ?_⟩
@@ -206,18 +206,18 @@ def pPush (tk : PT A) (h : PH A) : PT A where
 
 /-- `get` in the paired run. -/
 def pGet (tk : PT A) (i : UInt64) : PH A where
-  a := cGet cx tk.t i
+  a := Rs.get tk.t i
   v := tk.σ.s.getD i.toNat zero
-  g := tk.g ∧ Call.get cx A tk.t i
+  g := tk.g ∧ Call.get Rs A tk.t i
   agree := fun ⟨gt, hc⟩ => by
     obtain ⟨i1, -, i3⟩ := tk.inv gt
     rw [hc.2]; exact i3 _ (i1 ▸ hc.1)
 
 /-- `recv` in the paired run. -/
 def pRecv (tk : PT A) (tag k : UInt64) : PT A where
-  t := cRecv cx tk.t tag k
+  t := Rs.recv tk.t tag k
   σ := { tk.σ with s := tk.σ.s ++ (List.range k.toNat).map fun i => (env.P (env.ch.take tk.σ.d) tag.toNat).getD i zero }
-  g := tk.g ∧ Call.recv cx env A tk.t tag k tk.σ.d
+  g := tk.g ∧ Call.recv Rs env A tk.t tag k tk.σ.d
   inv := fun ⟨gt, hc⟩ => by
     obtain ⟨i1, i2, i3⟩ := tk.inv gt
     refine ⟨by rw [hc.1, i1]; simp, i2, fun j hj => ?_⟩
@@ -232,9 +232,9 @@ def pRecv (tk : PT A) (tag k : UInt64) : PT A where
 
 /-- `draw` in the paired run. -/
 def pDraw (tk : PT A) : PT A where
-  t := cDraw cx tk.t
+  t := Rs.draw tk.t
   σ := { tk.σ with s := tk.σ.s ++ [env.ch.getD tk.σ.d zero], d := tk.σ.d + 1 }
-  g := tk.g ∧ Call.draw cx env A tk.t tk.σ.d
+  g := tk.g ∧ Call.draw Rs env A tk.t tk.σ.d
   inv := fun ⟨gt, hc⟩ => by
     obtain ⟨i1, i2, i3⟩ := tk.inv gt
     refine ⟨by rw [hc.1, i1]; simp, i2, fun j hj => ?_⟩
@@ -249,9 +249,9 @@ def pDraw (tk : PT A) : PT A where
 
 /-- `assertZero` in the paired run. -/
 noncomputable def pAssertZero (tk : PT A) (h : PH A) : PT A where
-  t := cAssertZero cx tk.t h.a
+  t := Rs.assertZero tk.t h.a
   σ := { tk.σ with ok := tk.σ.ok && isZeroB h.v }
-  g := tk.g ∧ h.g ∧ Call.assertZero cx A tk.t h.a
+  g := tk.g ∧ h.g ∧ Call.assertZero Rs A tk.t h.a
   inv := fun ⟨gt, gh, hc⟩ => by
     obtain ⟨i1, i2, i3⟩ := tk.inv gt
     refine ⟨by rw [hc.1]; exact i1, ?_, i3⟩
@@ -260,48 +260,48 @@ noncomputable def pAssertZero (tk : PT A) (h : PH A) : PT A where
 
 /-- `absorb` in the paired run. -/
 def pAbsorb (tk : PT A) (tag : UInt64) (h : PH A) : PT A where
-  t := cAbsorb cx tk.t tag h.a
+  t := Rs.absorb tk.t tag h.a
   σ := tk.σ
-  g := tk.g ∧ h.g ∧ Call.absorb cx tk.t tag h.a
+  g := tk.g ∧ h.g ∧ Call.absorb Rs tk.t tag h.a
   inv := fun ⟨gt, _, hc⟩ => by
-    show Inv A (cAbsorb cx tk.t tag h.a) tk.σ
-    rw [show cAbsorb cx tk.t tag h.a = tk.t from hc]; exact tk.inv gt
+    show Inv A (Rs.absorb tk.t tag h.a) tk.σ
+    rw [show Rs.absorb tk.t tag h.a = tk.t from hc]; exact tk.inv gt
 
 /-- `absorbWord` in the paired run. -/
 def pAbsorbWord (tk : PT A) (tag w : UInt64) : PT A where
-  t := cAbsorbWord cx tk.t tag w
+  t := Rs.absorbWord tk.t tag w
   σ := tk.σ
-  g := tk.g ∧ Call.absorbWord cx tk.t tag w
+  g := tk.g ∧ Call.absorbWord Rs tk.t tag w
   inv := fun ⟨gt, hc⟩ => by
-    show Inv A (cAbsorbWord cx tk.t tag w) tk.σ
-    rw [show cAbsorbWord cx tk.t tag w = tk.t from hc]; exact tk.inv gt
+    show Inv A (Rs.absorbWord tk.t tag w) tk.σ
+    rw [show Rs.absorbWord tk.t tag w = tk.t from hc]; exact tk.inv gt
 
 /-- **The paired run's operations.** Each is the extern's call on Rust's handles and tokens
 beside the model's operation (`ClaimBatchCDyn.model`) on its values and state, recording its
 `Call` clause; the branches (`isZero`, `len`, `word`) are the model's. -/
-noncomputable instance pair : RecvOps (Pair cx env A) (PairT cx env A) where
-  mul p q := ⟨cMul cx p.a q.a, mul p.v q.v, p.g ∧ q.g ∧ Call.mul cx A p.a q.a,
+noncomputable instance pair : RecvOps (Pair Rs env A) (PairT Rs env A) where
+  mul p q := ⟨Rs.mul p.a q.a, mul p.v q.v, p.g ∧ q.g ∧ Call.mul Rs A p.a q.a,
     fun ⟨gp, gq, hc⟩ => by rw [hc, p.agree gp, q.agree gq]⟩
-  add p q := ⟨cAdd cx p.a q.a, add p.v q.v, p.g ∧ q.g ∧ Call.add cx A p.a q.a,
+  add p q := ⟨Rs.add p.a q.a, add p.v q.v, p.g ∧ q.g ∧ Call.add Rs A p.a q.a,
     fun ⟨gp, gq, hc⟩ => by rw [hc, p.agree gp, q.agree gq]⟩
-  zero := ⟨cZero cx, zero, Call.zero cx A, id⟩
-  one := ⟨cOne cx, one, Call.one cx A, id⟩
-  coord i := ⟨cCoord cx i, env.x.getD i.toNat zero, Call.coord cx env A i, id⟩
-  eq b n i := ⟨cEq cx b n i, eqVec (WiringCSound.vec env.x b n) i.toNat, Call.eq cx env A b n i, id⟩
+  zero := ⟨Rs.zero, zero, Call.zero Rs A, id⟩
+  one := ⟨Rs.one, one, Call.one Rs A, id⟩
+  coord i := ⟨Rs.coord i, env.x.getD i.toNat zero, Call.coord Rs env A i, id⟩
+  eq b n i := ⟨Rs.eq b n i, eqVec (WiringCSound.vec env.x b n) i.toNat, Call.eq Rs env A b n i, id⟩
   word := env.w
-  push := pPush cx A
-  get := pGet cx A
+  push := pPush Rs A
+  get := pGet Rs A
   len tk := UInt64.ofNat tk.σ.s.length
   isZero p := env.isZ p.v
-  recv := pRecv cx env A
-  draw := pDraw cx env A
-  assertZero := pAssertZero cx A
-  absorb := pAbsorb cx A
-  absorbWord := pAbsorbWord cx A
+  recv := pRecv Rs env A
+  draw := pDraw Rs env A
+  assertZero := pAssertZero Rs A
+  absorb := pAbsorb Rs A
+  absorbWord := pAbsorbWord Rs A
 
 /-- **The model's run is the paired run's second component**: the model values and states of
 `pair` are a map of instances to `ClaimBatchCDyn.model env`. -/
-theorem sndHom : RHom (H₁ := Pair cx env A) (T₁ := PairT cx env A) (H₂ := Model env) (T₂ := St F)
+theorem sndHom : RHom (H₁ := Pair Rs env A) (T₁ := PairT Rs env A) (H₂ := Model env) (T₂ := St F)
     (fun p => PH.v p) (fun tk => PT.σ tk) where
   mul _ _ := rfl
   add _ _ := rfl
@@ -326,15 +326,15 @@ def start (t0 : UInt64) (vs : List F) : PT A := ⟨t0, ⟨vs, 0, true⟩, Inv A 
 
 /-- The paired run of the claim batch's receiver. -/
 noncomputable def run (t0 : UInt64) (vs : List F) (K : UInt64) (defer : Bool) : PT A :=
-  receive (H := Pair cx env A) (T := PairT cx env A) (start A t0 vs) K defer
+  receive (H := Pair Rs env A) (T := PairT Rs env A) (start A t0 vs) K defer
 
 /-- **The paired run's model component is `receive` at the model** (`receive_hom`). -/
 theorem run_model (t0 : UInt64) (vs : List F) (K : UInt64) (defer : Bool) :
-    (run cx env A t0 vs K defer).σ = receive (H := Model env) (T := St F) ⟨vs, 0, true⟩ K defer :=
-  receive_hom (sndHom cx env A) (start A t0 vs) K defer
+    (run Rs env A t0 vs K defer).σ = receive (H := Model env) (T := St F) ⟨vs, 0, true⟩ K defer :=
+  receive_hom (sndHom Rs env A) (start A t0 vs) K defer
 
-/-- **The trust in Rust's operations, for one evaluation of `cb_receive`.** `cx` is the
-evaluation, `env` the model's environment (the statement's words, a zero test true only of zero,
+/-- **The trust in Rust's operations, for one evaluation of `cb_receive`.** `Rs` are the
+operations (for the Rust evaluation `cx`, `ClaimBatchC.instRecv cx`), `env` the model's environment (the statement's words, a zero test true only of zero,
 the claims' points, the prover's messages, the challenges), `A` what the arena holds at its end,
 `t0` the token `cb_receive` is given over the claims' values `vs`.
 
@@ -349,32 +349,32 @@ the claims' points, the prover's messages, the challenges), `A` what the arena h
 Who discharges it: the Rust arena (`claim_batch_lean.rs` over `intmul_lean::Arena`, transparent
 mode) and its driver. Lean does not see Rust; this is the one place the dependence is stated. -/
 structure OpsSound (t0 : UInt64) (vs : List F) (K : UInt64) (defer : Bool) : Prop where
-  word : ∀ i, cWord cx i = env.w i
-  isZero : ∀ h, A.pub h → cIsZero cx h = env.isZ (A.val h)
-  calls : A.ok = true → (run cx env A t0 vs K defer).g
-  done : A.ok = true → A.scr.length = (run cx env A t0 vs K defer).t.toNat
+  word : ∀ i, Rs.word i = env.w i
+  isZero : ∀ h, A.pub h → Rs.isZero h = env.isZ (A.val h)
+  calls : A.ok = true → (run Rs env A t0 vs K defer).g
+  done : A.ok = true → A.scr.length = (run Rs env A t0 vs K defer).t.toNat
 
 /-- Where its handles agree, the paired run branches on the zero test as `cb_receive` does. -/
 theorem pair_isZero {t0 : UInt64} {vs : List F} {K : UInt64} {defer : Bool}
-    (hs : OpsSound cx env A t0 vs K defer) (p : Pair cx env A) (hp : p.g) (hpub : A.pub p.a) :
-    Ops.isZero p = cIsZero cx p.a := by
+    (hs : OpsSound Rs env A t0 vs K defer) (p : Pair Rs env A) (hp : p.g) (hpub : A.pub p.a) :
+    Ops.isZero p = Rs.isZero p.a := by
   show env.isZ p.v = _
   rw [hs.isZero _ hpub, p.agree hp]
 
 /-- The paired run reads the words `cb_word` reads. -/
 theorem pair_word {t0 : UInt64} {vs : List F} {K : UInt64} {defer : Bool}
-    (hs : OpsSound cx env A t0 vs K defer) (i : UInt64) : Ops.word (Pair cx env A) i = cWord cx i :=
+    (hs : OpsSound Rs env A t0 vs K defer) (i : UInt64) : Ops.word (Pair Rs env A) i = Rs.word i :=
   (hs.word i).symm
 
 /-- **If Rust's evaluation did not fail, the model's run accepts**, and Rust's scratch list is
 exactly as long as the model's and reads as it entry by entry. -/
 theorem accepts {t0 : UInt64} {vs : List F} {K : UInt64} {defer : Bool}
-    (hs : OpsSound cx env A t0 vs K defer) (hok : A.ok = true) :
+    (hs : OpsSound Rs env A t0 vs K defer) (hok : A.ok = true) :
     (receive (H := Model env) (T := St F) ⟨vs, 0, true⟩ K defer).ok = true ∧
       A.scr.length = (receive (H := Model env) (T := St F) ⟨vs, 0, true⟩ K defer).s.length ∧
       ∀ j, j < (receive (H := Model env) (T := St F) ⟨vs, 0, true⟩ K defer).s.length →
         A.val (A.scr.getD j 0) = (receive (H := Model env) (T := St F) ⟨vs, 0, true⟩ K defer).s.getD j zero := by
-  obtain ⟨i1, i2, i3⟩ := (run cx env A t0 vs K defer).inv (hs.calls hok)
+  obtain ⟨i1, i2, i3⟩ := (run Rs env A t0 vs K defer).inv (hs.calls hok)
   rw [run_model] at i1 i2 i3
   exact ⟨i2, (hs.done hok).trans i1, i3⟩
 
@@ -418,8 +418,8 @@ evaluation that satisfies `OpsSound`. -/
 theorem receive_sound_ops (h2 : Char2 F) (env : Env F) (K : UInt64) (vs : List F) (hvs : vs.length = K.toNat)
     (hpts : env.pts.length = K.toNat * (env.w 1).toNat) (S : List F) (hS : S.Nodup) (W : List Bool → F)
     (hfalse : ∃ c ∈ claimsOf env K vs, ¬ c.Holds ((decode env.w).logical W))
-    (cx : F × List F → UInt64) (A : F × List F → Arena F) (t0 : UInt64)
-    (hrun : ∀ p, OpsSound (cx p) (envAt env p.1 p.2) (A p) t0 vs K false) :
+    (Rs : F × List F → RecvOps UInt64 UInt64) (A : F × List F → Arena F) (t0 : UInt64)
+    (hrun : ∀ p, OpsSound (Rs p) (envAt env p.1 p.2) (A p) t0 vs K false) :
     ((coinPairs S (tuples S (env.w 2).toNat)).filter (fun p =>
         (A p).ok && decide (mle p.2 W = (A p).last))).length * S.length
       ≤ ((K.toNat - 1) * S.length + S.length * ((env.w 2).toNat * 2)) * S.length ^ (env.w 2).toNat := by
@@ -433,7 +433,7 @@ theorem receive_sound_ops (h2 : Char2 F) (env : Env F) (K : UInt64) (vs : List F
     have hok' : wordsOk (Model (envAt env p.1 p.2)) = true := by
       rw [ClaimBatchCRun.wordsOk_w (env₁ := envAt env p.1 p.2) (env₂ := env) rfl]; exact hc.1
     obtain ⟨-, mid, hs⟩ := ClaimBatchCRun.receive_model h2 (envAt env p.1 p.2) hok' K hc.2 vs hvs p.1 p.2 hρ rfl hpts
-    obtain ⟨hacc, hlen, hent⟩ := accepts (cx p) (envAt env p.1 p.2) (A p) (hrun p) hok
+    obtain ⟨hacc, hlen, hent⟩ := accepts (Rs p) (envAt env p.1 p.2) (A p) (hrun p) hok
     refine ⟨hacc, ?_⟩
     rw [hv]
     unfold Arena.last
@@ -444,7 +444,7 @@ theorem receive_sound_ops (h2 : Char2 F) (env : Env F) (K : UInt64) (vs : List F
       cases hA : (A p).ok
       · rfl
       · exfalso
-        have hm := (accepts (cx p) (envAt env p.1 p.2) (A p) (hrun p) hA).1
+        have hm := (accepts (Rs p) (envAt env p.1 p.2) (A p) (hrun p) hA).1
         have hw : wordsOk (Model (envAt env p.1 p.2)) = wordsOk (Model env) :=
           ClaimBatchCRun.wordsOk_w (env₁ := envAt env p.1 p.2) (env₂ := env) rfl
         have hb : (!(wordsOk (Model (envAt env p.1 p.2)) && countOk K)) = true := by
@@ -467,12 +467,12 @@ input layout (`hvs`, `hpts`), the challenge set (`hS`), the false statement (`hf
 theorem receive_sound_field (F : ChallengeField) (env : Env F.E) (K : UInt64) (vs : List F.E) (hvs : vs.length = K.toNat)
     (hpts : env.pts.length = K.toNat * (env.w 1).toNat) (S : List F.E) (hS : S.Nodup)
     (W : List Bool → F.E) (hfalse : ∃ c ∈ claimsOf env K vs, ¬ c.Holds ((decode env.w).logical W))
-    (cx : F.E × List F.E → UInt64) (A : F.E × List F.E → Arena F.E) (t0 : UInt64)
-    (hrun : ∀ p, OpsSound (cx p) (envAt env p.1 p.2) (A p) t0 vs K false) :
+    (Rs : F.E × List F.E → RecvOps UInt64 UInt64) (A : F.E × List F.E → Arena F.E) (t0 : UInt64)
+    (hrun : ∀ p, OpsSound (Rs p) (envAt env p.1 p.2) (A p) t0 vs K false) :
     ((coinPairs S (tuples S (env.w 2).toNat)).filter (fun p =>
         (A p).ok && decide (mle p.2 W = (A p).last))).length * S.length
       ≤ ((K.toNat - 1) * S.length + S.length * ((env.w 2).toNat * 2)) * S.length ^ (env.w 2).toNat :=
-  receive_sound_ops F.char2 env K vs hvs hpts S hS W hfalse cx A t0 hrun
+  receive_sound_ops F.char2 env K vs hvs hpts S hS W hfalse Rs A t0 hrun
 
 #assert_std_axioms no_universal_hom sndHom run_model accepts pair_isZero pair_word receive_sound_ops
   receive_sound_field

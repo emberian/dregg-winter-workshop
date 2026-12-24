@@ -548,11 +548,15 @@ value, which is added to `acc`; push the total. -/
     else walk nI item t v (j + 1) (nextLevel v x nxt) cursor acc
   else if _hv : nxt < v then walk nI item t nxt 0 nxt cursor acc
   else Ops.push t acc
-termination_by (v.toNat, (nI - j).toNat)
+termination_by v.toNat * (nI.toNat + 1) + (nI - j).toNat -- a number, so that the kernel evaluates it
 decreasing_by
-  · exact Prod.Lex.right _ (sub_succ_lt h)
-  · exact Prod.Lex.right _ (sub_succ_lt h)
-  · exact Prod.Lex.left _ _ (UInt64.lt_iff_toNat_lt.1 _hv)
+  · have := sub_succ_lt h; omega
+  · have := sub_succ_lt h; omega
+  · have h1 : nxt.toNat + 1 ≤ v.toNat := UInt64.lt_iff_toNat_lt.1 _hv
+    have h2 := Nat.mul_le_mul_right (nI.toNat + 1) h1
+    rw [Nat.add_mul, Nat.one_mul] at h2
+    have h3 : (nI - 0).toNat = nI.toNat := by simp
+    omega
 
 /-- `walk` from the largest level. -/
 @[inline] def walkAll (H : Type) {T : Type} [Ops H T] (t : T) (item : T → UInt64 → UInt64 → T) : T :=
