@@ -210,7 +210,10 @@ impl Finals {
             let named = Named::after(&before, slot, block, header).ok_or("a block that is not after the last certified one")?;
             // The key itself knows what it signed of the number, whatever this node's records say. On an error nothing is sent, and the same is made again.
             let own = self.sign(named).and_then(|own| self.put(Entry { named, own: own.map(|s| s.signature), signatures: vec![] }).map(|()| own));
-            let own = own.inspect_err(|_| drop(self.opened.insert(at + 1, (slot, block, header))))?;
+            if own.is_err() {
+                self.opened.insert(at + 1, (slot, block, header));
+            }
+            let own = own?;
             if let Some(s) = own {
                 self.votes.entry(at + 1).or_default().insert(s.staker, s);
                 news.signed.push(s);

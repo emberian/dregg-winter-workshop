@@ -2385,6 +2385,7 @@ pub fn names_of(data: &[u8]) -> Option<names::Published> {
 mod tests {
     use super::*;
 
+    mod across_tests;
     mod child_tests;
     use crate::cli::{KeygenOptions, generate_cluster_configs};
     use crate::config::load_ed25519_signing_key;
@@ -2410,17 +2411,16 @@ mod tests {
         }
 
         fn take(&mut self, entries: Vec<Entry>, actions: Vec<MempoolAction>, blind: &[Unsealed]) -> Assembled {
+            let seed = |a: &_| matches!(a, MempoolAction::ShieldedFaucet { .. }).then(|| hex::encode([3; 32]));
+            let items: Vec<PublicItem> = actions.into_iter().map(|action| PublicItem { seed_hex: seed(&action), action }).collect();
             let public = PublicPart {
                 slot: self.state.tip.slot + 1,
                 inbox: self.state.ledger.inbox,
                 deposits: entries.iter().map(|e| hex::encode(e.to_bytes())).collect(),
-                items: actions
-                    .into_iter()
-                    .map(|action| PublicItem { seed_hex: matches!(action, MempoolAction::ShieldedFaucet { .. }).then(|| hex::encode([3; 32])), action })
-                    .collect(),
                 prices: [1, 1, 1_000],
                 keys: vec![],
-                tables: vec![],
+                tables: self.sequencer.tables_in(&items),
+                items,
             };
             let a = assemble(&mut self.sequencer, &self.state, &public, blind, true).unwrap();
             let read = PublicPart::from_bytes(&public.to_bytes()).unwrap();
@@ -2436,7 +2436,7 @@ mod tests {
             assert!(accounts.iter().all(|(k, h)| a.after.svm.get(k) == Some(h) || a.exits.iter().any(|x| x.recipient == *k && x.data == h.digest())));
             // The claims of the batch have their proofs.
             self.member.prepare(a.batch.claims().iter().zip(&a.proofs)).unwrap();
-            assert!(stripped(&self.member.world, &self.member.of, a.batch.claims(), &a.proofs).unwrap().is_empty());
+            assert!(self.member.with_tables(&read, |env| stripped(&env.world, &env.of, a.batch.claims(), &a.proofs)).unwrap().is_empty());
             self.state = a.after.clone();
             a
         }
