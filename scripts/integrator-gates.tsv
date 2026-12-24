@@ -611,6 +611,7 @@ ssq-credential-wallet	path:dreggference/web/wallet-ext/wallet-wasm	test:credenti
 ssq-credential-wallet	path:dreggference/web/wallet-ext/wallet-wasm	test:wallet	-	-	light	-	-
 ssq-credential-wallet	path:dreggference/web/wallet-ext/prover-wasm	test:prover	-	-	light	-	--nocapture
 solana-markets	solana-squared-node	lib	-	markets:: front::tests	light	-	--nocapture
+solana-markets	solana-squared-node	lib	-	claims::	light	-	--nocapture
 solana-markets	panzk-zkvm	test:solana_squared_basket_market	-	a_step_ledger an_open_market	light	-	-
 solana-markets	panzk-unimodular-clearing	lib	-	account::	light	-	-
 passkey-wallet	path:dreggference/web/wallet-ext/wallet-wasm	test:passkey	-	-	light	-	-

@@ -237,4 +237,150 @@ theorem nextF_spec {fs : List Code} {D n : Nat} {s t : St} (h : Exec fs D nextF 
 
 #assert_std_axioms takeF_spec nextF_spec
 
+/-! ## A challenge -/
+
+/-- Where field `i` of the transcript starts. -/
+def c5 : Nat → UInt64
+  | 0 => 0
+  | 1 => 5
+  | 2 => 10
+  | 3 => 15
+  | 4 => 20
+  | _ => 25
+
+theorem c5_le (i : Nat) : (c5 i).toNat ≤ 25 := by unfold c5; split <;> decide
+
+/-- **The challenge the transcript gives**: six fields of 40 bits, each modulo `p`. -/
+def coinAt (b : UInt64 → UInt8) : Ext := ofWords fun i => (get64 b (0x300000000 + c5 i) &&& 0xffffffffff).toNat
+
+def chHead : List Insn := [const r2 (.ofNat state), const r3 0xffffffffff]
+
+def chB : Nat → List Insn
+  | 0 => [ld64 r0 r2 0, and r0 r3, modp r0, st32 r1 0 r0]
+  | 1 => [ld64 r0 r2 5, and r0 r3, modp r0, st32 r1 4 r0]
+  | 2 => [ld64 r0 r2 10, and r0 r3, modp r0, st32 r1 8 r0]
+  | 3 => [ld64 r0 r2 15, and r0 r3, modp r0, st32 r1 12 r0]
+  | 4 => [ld64 r0 r2 20, and r0 r3, modp r0, st32 r1 16 r0]
+  | _ => [ld64 r0 r2 25, and r0 r3, modp r0, st32 r1 20 r0]
+
+theorem challengeF_eq : challengeF = .ops (chHead ++ chB 0 ++ chB 1 ++ chB 2 ++ chB 3 ++ chB 4 ++ chB 5) := rfl
+
+theorem chB_mem (k : Nat) (hk : k < 6) (s : St) :
+    (run (chB k) s).mem.byte = put32 s.mem.byte (s.reg 1 + cOf k) ((get64 s.mem.byte (s.reg 2 + c5 k) &&& s.reg 3) % 2013265921) := by
+  rcases (by omega : k = 0 ∨ k = 1 ∨ k = 2 ∨ k = 3 ∨ k = 4 ∨ k = 5) with rfl | rfl | rfl | rfl | rfl | rfl <;>
+  asm [chB, cOf, c5, st32, modp_next]
+
+theorem chB_keeps (k : Nat) (hk : k < 6) (q : Reg) (hq : q ≠ 0) : (chB k).all (fun i => i.dst != some q) = true := by
+  rcases (by omega : k = 0 ∨ k = 1 ∨ k = 2 ∨ k = 3 ∨ k = 4 ∨ k = 5) with rfl | rfl | rfl | rfl | rfl | rfl <;>
+    simp [chB, Insn.dst, st32, modp, SolanaLift.Asm.and, ld64, r0, r1, r2, r3, hq.symm]
+
+theorem chHead_run (s : St) : (run chHead s).mem = s.mem ∧ (run chHead s).reg 1 = s.reg 1 ∧
+    (run chHead s).reg 2 = 0x300000000 ∧ (run chHead s).reg 3 = 0xffffffffff := by
+  refine ⟨?_, ?_, ?_, ?_⟩ <;> asm [chHead, state, heap, UInt64.reduceOfNat]
+
+/-- A byte of the transcript's first 33 is none of the 24 at `R1`, where those are apart. -/
+theorem ch_far {R1 : UInt64} (hsep : ∀ z, z - 0x300000000 < 33 → ¬ (z - R1 < 24)) (j k : Nat) (hk : k < 6) (i : UInt64)
+    (hi : i < 8) : ¬ ((0x300000000 + c5 j + i) - (R1 + cOf k) < 4) := by
+  apply out_far (cOf_le k)
+  apply hsep
+  have e : (0x300000000 : UInt64) + c5 j + i - 0x300000000 = c5 j + i := by grind
+  have := c5_le j
+  have hi' := UInt64.lt_iff_toNat_lt.mp hi
+  rw [e, UInt64.lt_iff_toNat_lt, UInt64.toNat_add]
+  simp only [UInt64.reduceToNat] at *
+  omega
+
+structure ChMid (s : St) (k : Nat) (t : St) : Prop where
+  r1 : t.reg 1 = s.reg 1
+  r2 : t.reg 2 = 0x300000000
+  r3 : t.reg 3 = 0xffffffffff
+  rd : t.mem.rd = s.mem.rd
+  wr : t.mem.wr = s.mem.wr
+  old : ∀ j, get64 t.mem.byte (0x300000000 + c5 j) = get64 s.mem.byte (0x300000000 + c5 j)
+  done : ∀ j, j < k → get32 t.mem.byte (s.reg 1 + cOf j) =
+    (get64 s.mem.byte (0x300000000 + c5 j) &&& 0xffffffffff) % 2013265921 &&& 0xffffffff
+  out : ∀ z, ¬ (z - s.reg 1 < 24) → t.mem.byte z = s.mem.byte z
+
+theorem chmid_step (s : St) (hsep : ∀ z, z - 0x300000000 < 33 → ¬ (z - s.reg 1 < 24)) (k : Nat) (hk : k < 6) (t : St)
+    (M : ChMid s k t) : ChMid s (k + 1) (run (chB k) t) := by
+  have hm := chB_mem k hk t
+  rw [M.r1, M.r2, M.r3, M.old k] at hm
+  have keep (q : Reg) (hq : q ≠ 0) : (run (chB k) t).reg q = t.reg q := run_reg q _ t (chB_keeps k hk q hq)
+  refine ⟨(keep 1 (by decide)).trans M.r1, (keep 2 (by decide)).trans M.r2, (keep 3 (by decide)).trans M.r3,
+    (run_rd _ t).trans M.rd, (run_wr _ t).trans M.wr, fun j => ?_, fun j hj => ?_, fun z hz => ?_⟩
+  · rw [hm, get64_congr fun i hi => put32_apart _ (ch_far hsep j k hk i hi)]
+    exact M.old j
+  · rw [hm]
+    by_cases e : j = k
+    · subst e; exact get32_put32 _ _ _
+    · rw [get32_put32_far (cOf_far (s.reg 1) k j hk (by omega) (Ne.symm e))]
+      exact M.done j (by omega)
+  · rw [hm, put32_apart _ (out_far (cOf_le k) hz)]
+    exact M.out z hz
+
+/-- **A challenge**: `challengeF` leaves at `r1` the canonical element `coinAt` of the transcript, where the 24 bytes at `r1`
+are apart from the transcript's first 33; nothing else changes. -/
+theorem challengeF_spec {fs : List Code} {D n : Nat} {s t : St} (h : Exec fs D challengeF s n t)
+    (hsep : ∀ z, z - 0x300000000 < 33 → ¬ (z - s.reg 1 < 24)) :
+    Canon t.mem.byte (s.reg 1) ∧ eltAt t.mem.byte (s.reg 1) = coinAt s.mem.byte ∧
+    (∀ z, ¬ (z - s.reg 1 < 24) → t.mem.byte z = s.mem.byte z) ∧ t.mem.rd = s.mem.rd ∧ t.mem.wr = s.mem.wr := by
+  rw [challengeF_eq] at h
+  obtain ⟨-, ht⟩ := exec_ops h (fun k e => by have := congrArg List.length e; simp [chHead, chB] at this)
+  obtain ⟨hm0, h1, h2, h3⟩ := chHead_run s
+  have M0 : ChMid s 0 (run chHead s) := ⟨h1, h2, h3, by rw [hm0], by rw [hm0], fun j => by rw [hm0],
+    fun j hj => absurd hj (Nat.not_lt_zero _), fun z _ => by rw [hm0]⟩
+  have M := chmid_step s hsep 5 (by decide) _ (chmid_step s hsep 4 (by decide) _ (chmid_step s hsep 3 (by decide) _
+    (chmid_step s hsep 2 (by decide) _ (chmid_step s hsep 1 (by decide) _ (chmid_step s hsep 0 (by decide) _ M0)))))
+  simp only [run_append] at ht
+  rw [← ht] at M
+  have word : ∀ k, k < 6 → wd t.mem.byte (s.reg 1) k = (get64 s.mem.byte (0x300000000 + c5 k) &&& 0xffffffffff).toNat % p := by
+    intro k hk
+    show (get32 t.mem.byte (s.reg 1 + cOf k)).toNat = _
+    have lt : ((get64 s.mem.byte (0x300000000 + c5 k) &&& 0xffffffffff) % 2013265921).toNat < 2013265921 := by
+      rw [UInt64.toNat_mod]; exact Nat.mod_lt _ (by decide)
+    rw [M.done k hk, and_low _ (by omega), UInt64.toNat_mod]
+    rfl
+  refine ⟨fun k hk => by rw [word k hk]; exact Nat.mod_lt _ (by decide), ?_, M.out, M.rd, M.wr⟩
+  exact ofWords_congr fun i hi => by rw [word i hi, Nat.mod_mod]
+
+/-- The low 40 bits of a word read depend on its first five bytes alone. -/
+theorem get64_low40 {b b' : UInt64 → UInt8} {a : UInt64} (h : ∀ k, k < 5 → b (a + UInt64.ofNat k) = b' (a + UInt64.ofNat k)) :
+    get64 b a &&& 0xffffffffff = get64 b' a &&& 0xffffffffff := by
+  apply bits64
+  intro n hn
+  obtain ⟨k, l, hk, hl, rfl⟩ : ∃ k l, k < 8 ∧ l < 8 ∧ n = 8 * k + l := ⟨n / 8, n % 8, by omega, by omega, by omega⟩
+  have m : (0xffffffffff : UInt64).toBitVec.getLsbD (8 * k + l) = decide (8 * k + l < 40) := by
+    show (BitVec.ofNat 64 (2 ^ 40 - 1)).getLsbD _ = _
+    rw [BitVec.getLsbD_ofNat, Nat.testBit_two_pow_sub_one]
+    simp [hn]
+  rw [UInt64.toBitVec_and, UInt64.toBitVec_and, BitVec.getLsbD_and, BitVec.getLsbD_and, m, get64_bit _ _ hk hl,
+    get64_bit _ _ hk hl]
+  by_cases e : k < 5
+  · rw [h k e]
+  · simp [show ¬ 8 * k + l < 40 by omega]
+
+/-- **A challenge is a function of the transcript.** -/
+theorem coinAt_of_digest {b b' : UInt64 → UInt8} (h : digestAt b = digestAt b') : coinAt b = coinAt b' := by
+  have hb : ∀ j, j < 32 → b (0x300000000 + UInt64.ofNat j) = b' (0x300000000 + UInt64.ofNat j) := by
+    intro j hj
+    have := congrArg (fun l : List UInt8 => l.getD j 0) h
+    simp only [digestAt, bytesAt_getD _ _ _ _ hj] at this
+    exact this
+  unfold coinAt
+  congr 1
+  funext i
+  congr 1
+  apply get64_low40
+  intro k hk
+  have e : (0x300000000 : UInt64) + c5 i + UInt64.ofNat k = 0x300000000 + UInt64.ofNat ((c5 i).toNat + k) := by
+    have := c5_le i
+    apply UInt64.toNat_inj.mp
+    rw [UInt64.toNat_add, UInt64.toNat_add, UInt64.toNat_add, UInt64.toNat_ofNat', UInt64.toNat_ofNat']
+    simp only [UInt64.reduceToNat]
+    omega
+  rw [e]
+  exact hb _ (by have := c5_le i; omega)
+
+#assert_std_axioms challengeF_spec coinAt_of_digest
+
 end SolanaLift.LastProof

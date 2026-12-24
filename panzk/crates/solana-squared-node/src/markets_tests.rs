@@ -12,39 +12,39 @@ use panzk_zkvm::solana_squared::step::claims::stripped;
 
 const SOL: u64 = 1_000_000_000;
 
-struct Net {
+pub(crate) struct Net {
     _dir: tempfile::TempDir,
-    sequencer: Env,
-    member: Env,
-    state: DeskState,
+    pub(crate) sequencer: Env,
+    pub(crate) member: Env,
+    pub(crate) state: DeskState,
 }
 
-struct User(SigningKey);
+pub(crate) struct User(pub(crate) SigningKey);
 
 impl User {
-    fn pk(&self) -> [u8; 32] {
+    pub(crate) fn pk(&self) -> [u8; 32] {
         self.0.verifying_key().to_bytes()
     }
 
-    fn hex(&self) -> String {
+    pub(crate) fn hex(&self) -> String {
         hex::encode(self.pk())
     }
 
-    fn at(&self, number: u64) -> Root {
+    pub(crate) fn at(&self, number: u64) -> Root {
         holding(&self.pk(), number)
     }
 
-    fn sign(&self, d: &[u8]) -> String {
+    pub(crate) fn sign(&self, d: &[u8]) -> String {
         hex::encode(self.0.sign(d).to_bytes())
     }
 
-    fn create(&self) -> MempoolAction {
+    pub(crate) fn create(&self) -> MempoolAction {
         MempoolAction::CreateAccount { vk: vk_of(&VkDesc::Signer(self.pk())), commitment: PLAIN, number: 0, signer_pubkey_hex: Some(self.hex()) }
     }
 }
 
 impl Net {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         let dir = tempfile::tempdir().unwrap();
         let made = generate_cluster_configs(&KeygenOptions { max_seqs: 1, max_rounds: 1, ticket_bits: 0, ..KeygenOptions::new(dir.path().join("net")) }).unwrap();
         let env = |n: u8| Env::new(&made.manifest, [n; 32], None, &dir.path().join(n.to_string())).unwrap();
@@ -58,31 +58,31 @@ impl Net {
         n
     }
 
-    fn e(&self) -> &MarketsEnv {
+    pub(crate) fn e(&self) -> &MarketsEnv {
         self.member.markets.as_ref().unwrap()
     }
 
-    fn m(&self) -> &Markets {
+    pub(crate) fn m(&self) -> &Markets {
         self.state.markets.as_ref().unwrap()
     }
 
-    fn slot(&self) -> u64 {
+    pub(crate) fn slot(&self) -> u64 {
         self.state.ledger.slot + 1
     }
 
     /// Lamports, and the asset, of an account.
-    fn has(&self, k: &Root, asset: u64) -> [i128; 2] {
+    pub(crate) fn has(&self, k: &Root, asset: u64) -> [i128; 2] {
         self.state.ledger.get(k).map_or([0; 2], |a| [NATIVE, asset].map(|x| net(&a.holds(), x)))
     }
 
     /// The ledger as the next batch's actions find it.
-    fn next(&self) -> Ledger {
+    pub(crate) fn next(&self) -> Ledger {
         let mut b = Batch::new(self.member.inst, &self.state.ledger);
         b.tick();
         b.ledger().clone()
     }
 
-    fn batch(&mut self, deposits: &[([u8; 32], u64)], actions: Vec<MempoolAction>) -> Assembled {
+    pub(crate) fn batch(&mut self, deposits: &[([u8; 32], u64)], actions: Vec<MempoolAction>) -> Assembled {
         let entries: Vec<Entry> = deposits.iter().map(|(to, n)| Entry { of: Inbound::value(*n, solana_key(to)), brings: vec![] }).collect();
         let mut d = Draft::new(&mut self.sequencer, &self.state, &entries).unwrap();
         for action in actions {
@@ -127,12 +127,12 @@ impl Net {
         a
     }
 
-    fn act(&mut self, acts: Vec<MarketAct>) -> Vec<Value> {
+    pub(crate) fn act(&mut self, acts: Vec<MarketAct>) -> Vec<Value> {
         let a = self.batch(&[], acts.into_iter().map(|act| MempoolAction::Market { act }).collect());
         a.results.into_iter().map(Result::unwrap).collect()
     }
 
-    fn refused(&mut self, act: MarketAct) -> String {
+    pub(crate) fn refused(&mut self, act: MarketAct) -> String {
         let mut d = Draft::new(&mut self.sequencer, &self.state, &[]).unwrap();
         d.item(&self.sequencer, MempoolAction::Market { act }, None).and_then(|i| d.offer(&mut self.sequencer, i)).unwrap_err()
     }
@@ -141,7 +141,7 @@ impl Net {
         self.state.ledger.get(k).unwrap().as_vk().unwrap().nonce
     }
 
-    fn order(&self, u: &User, venue: Root, sell: bool, amount: u64, least: u64, limit: Option<u128>) -> MarketAct {
+    pub(crate) fn order(&self, u: &User, venue: Root, sell: bool, amount: u64, least: u64, limit: Option<u128>) -> MarketAct {
         let (k, until) = (u.at(0), self.slot());
         let o = Order { pool: wide(&venue), asset: self.e().asset, ask: Ask { sell, amount, least }, fee: 500, until };
         let d = match limit {
@@ -186,7 +186,7 @@ impl Net {
         MarketAct::Collect { signer_pubkey_hex: u.hex(), deposits: names.iter().map(hex::encode).collect(), takes }
     }
 
-    fn fund(&self, u: &User) -> MarketAct {
+    pub(crate) fn fund(&self, u: &User) -> MarketAct {
         let (to, l) = (u.at(0), self.next());
         let tx = tx_of(&fund_salt(&to), &[], [holding(&self.e().house, GIFTS), to].into_iter());
         let [lamports, tokens] = self.e().gives(&l).unwrap().map(|n| n as i64);
@@ -204,7 +204,7 @@ fn num(v: &Value) -> u64 {
 }
 
 /// Two accounts with the house's test money.
-fn two() -> (Net, User, User) {
+pub(crate) fn two() -> (Net, User, User) {
     let (mut n, a, b) = (Net::new(), User(SigningKey::from_bytes(&[0x61; 32])), User(SigningKey::from_bytes(&[0x62; 32])));
     n.batch(&[], vec![a.create(), b.create()]);
     let gifts = [&a, &b].map(|u| n.fund(u)).to_vec();

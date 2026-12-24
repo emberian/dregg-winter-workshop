@@ -29,8 +29,7 @@ use panzk_zkvm::solana_squared::fission::{Ask, Filled, Limited, Order, Pool, Rat
 use panzk_zkvm::solana_squared::fission_clmm::{self, ClmmKey, ClmmLeg, ClmmOrder, ClmmPool, Tick};
 use panzk_zkvm::solana_squared::fission_lob::{self, Answer, LobKey, LobLeg, LobOp, MakerFilled, MakerOrder, Orderbook, Quote, SCALE, SLOTS, Slot};
 use panzk_zkvm::solana_squared::operator::signed_by;
-use panzk_zkvm::solana_squared::shielded_amm::{Hash, Opening, Spend};
-use panzk_zkvm::solana_squared::shielded_note::pay_binding;
+use panzk_zkvm::solana_squared::shielded_amm::{Hash, Opening};
 use panzk_zkvm::solana_squared::step::claims::{Claim, key_of, vk_of};
 use panzk_zkvm::solana_squared::step::{Auth, LIMIT, Ledger, Moves, Root, StepLeg, Transaction, home_of, narrow, short, tx_of, wide};
 use panzk_zkvm::solana_squared::{Account, NATIVE, VkAccount, net};
@@ -38,7 +37,9 @@ use panzk_zkvm::sem_vm::SemVmZkProof;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::book::{Env, PLAIN, Work, address_of, dec, fresh, leg, signed, unhex, vk_account, why};
+use crate::claims::{self, ClaimsConfig};
+use crate::outcomes::Watched;
+use crate::book::{Env, PLAIN, Work, address_of, dec, leg, signed, vk_account, why};
 use crate::config::decode_hex_exact;
 use crate::wire::{BinReader, BinWriter, ShieldedRecordWire, read_op_cert, write_op_cert};
 
@@ -50,7 +51,7 @@ const MOST_BOOKS: usize = 64;
 const MOST_DEPOSITS: usize = 512;
 const TOLD: usize = 8;
 /// What the house gives an account, once: 3 SOL, and 500 of the token.
-const GIVES: [u64; 2] = [3_000_000_000, 500_000_000];
+pub(crate) const GIVES: [u64; 2] = [3_000_000_000, 500_000_000];
 /// The number of the house's account that gives it.
 pub(crate) const GIFTS: u64 = 1;
 const VENUE_SALT: u64 = u64::from_le_bytes(*b"ssq-venu");
@@ -93,6 +94,9 @@ pub struct MarketsConfig {
     pub gift_lamports: u64,
     pub gift_tokens: u64,
     pub house_goods: u64,
+    /// The markets of claims that the network begins with.
+    #[serde(default)]
+    pub claims: Vec<ClaimsConfig>,
 }
 
 impl MarketsConfig {
@@ -117,6 +121,7 @@ impl MarketsConfig {
             gift_lamports: 4_000_000_000_000,
             gift_tokens: 1 << 49,
             house_goods: 1_000_000_000,
+            claims: ClaimsConfig::standard(price),
         }
     }
 
@@ -198,6 +203,7 @@ impl MarketsConfig {
             all.push((*k, account(&VkDesc::BasketStore(e.store(g.asset)), PLAIN, g.asset, 0)));
             all.push((holding(&e.house, g.asset), account(&house, PLAIN, g.asset, self.house_goods)));
         }
+        all.extend(claims::accounts(e.clmm, &self.claims)?);
         Ok(all)
     }
 }
@@ -224,6 +230,8 @@ pub struct MarketsEnv {
     pub house: [u8; 32],
     /// The lamports that the house began with to give away.
     pub gifts: u64,
+    /// The ledger's instance, which the notes of claims are scoped to.
+    pub inst: Root,
 }
 
 impl MarketsEnv {
@@ -249,6 +257,7 @@ impl MarketsEnv {
             stores,
             goods: c.goods.clone(),
             house: decode_hex_exact("house_pubkey_hex", &c.house_pubkey_hex)?,
+            inst: [0; 4],
             gifts: c.gift_lamports,
         })
     }
@@ -321,12 +330,15 @@ pub struct Markets {
     pub resolved: Vec<Resolved>,
     /// The accounts the house gave money to.
     pub funded: BTreeSet<Root>,
+    pub claims: claims::All,
+    /// The ledger's roots, for as many slots as those markets ask for.
+    pub watched: Watched,
 }
 
 impl Markets {
     pub fn genesis(e: &MarketsEnv, c: &MarketsConfig) -> Result<Self, String> {
         let first = Listing { key: LobKey { terms: e.terms, asset: e.asset, makers: vec![wide(&holding(&e.house, 0))] }, book: c.book() };
-        Ok(Markets { clmm: c.clmm()?, books: [(e.book, first)].into(), hall: State::default(), opened: BTreeMap::new(), resolved: vec![], funded: BTreeSet::new() })
+        Ok(Markets { clmm: c.clmm()?, books: [(e.book, first)].into(), hall: State::default(), opened: BTreeMap::new(), resolved: vec![], funded: BTreeSet::new(), claims: claims::genesis(&e.inst, e.clmm, &c.claims)?, watched: Watched::default() })
     }
 
     /// The venues are the ledger's.
@@ -340,7 +352,7 @@ impl Markets {
         let waits = self.hall.entries().iter().filter(|(_, x)| x.stage == basket::Stage::Waiting);
         let opened = waits.clone().count() == self.opened.len()
             && waits.into_iter().all(|(n, x)| self.opened.get(n).is_some_and(|t| e.market().backs(&x.deposit, t).is_ok()));
-        if is(&e.clmm, &VkDesc::FissionedClmm(e.clmm_key), self.clmm.commitment()) && books && hall && opened {
+        if is(&e.clmm, &VkDesc::FissionedClmm(e.clmm_key), self.clmm.commitment()) && books && hall && opened && claims::holds(&self.claims, l) {
             Ok(())
         } else {
             Err("the venues are not the ledger's".into())
@@ -378,6 +390,8 @@ impl Markets {
         }
         w.u32(self.funded.len() as u32);
         self.funded.iter().for_each(|k| w.root(k));
+        claims::write(w, &self.claims);
+        self.watched.write(w);
     }
 
     pub fn read(e: &MarketsEnv, r: &mut BinReader<'_>) -> Option<Self> {
@@ -403,7 +417,7 @@ impl Markets {
         let opened = names.into_iter().map(|n| Some((n, read_opened(r)?))).collect::<Option<_>>()?;
         let resolved = (0..r.u32()?).map(|_| Some(Resolved { seq: r.u64()?, of: read_resolution(r)? })).collect::<Option<_>>()?;
         let funded = (0..r.u32()?).map(|_| r.root()).collect::<Option<_>>()?;
-        Some(Markets { clmm, books, hall, opened, resolved, funded })
+        Some(Markets { clmm, books, hall, opened, resolved, funded, claims: claims::read(&e.inst, e.clmm, r)?, watched: Watched::read(r)? })
     }
 
     /// The book at `at`, or the one that the account `maker` opens there with an offer.
@@ -424,9 +438,9 @@ impl Markets {
         Ok((Some(number), b))
     }
 
-    /// Whether an order in the hall waits for its batch in `slot`: then the ledger goes on by itself until it is resolved.
+    /// Whether an order in the hall waits for its batch in `slot`, or a market of claims for its end: then the ledger goes on by itself until it is resolved.
     pub fn waits(&self, e: &MarketsEnv, slot: u64) -> bool {
-        self.opened.values().any(|t| e.market().window(t.batch).is_some_and(|(_, dead)| slot < dead))
+        self.opened.values().any(|t| e.market().window(t.batch).is_some_and(|(_, dead)| slot < dead)) || claims::waits(&self.claims, slot)
     }
 }
 
@@ -753,6 +767,8 @@ pub enum MarketAct {
     Collect { signer_pubkey_hex: String, deposits: Vec<String>, takes: Vec<Take> },
     /// Test money of the house, once an account. The account signs that it takes it.
     Fund { signer_pubkey_hex: String, signature_hex: String },
+    /// Something with a market of claims.
+    Claims { of: claims::Act },
 }
 
 /// The owner's signatures by which the part of its deposits that is of one asset leaves the hall, and comes into its account.
@@ -775,6 +791,7 @@ pub fn touches(env: &Env, a: &MarketAct) -> Vec<Root> {
     let signer = |s: &str| decode_hex_exact::<32>("", s).ok();
     match a {
         MarketAct::Order { owner_key, .. } | MarketAct::Quote { owner_key, .. } => vec![*owner_key],
+        MarketAct::Claims { of } => claims::touches(of),
         MarketAct::Basket { note: Some(_), .. } => vec![],
         MarketAct::Basket { signer_pubkey_hex: s, sell, basket, .. } => {
             let good = env.markets.as_ref().and_then(|m| m.goods.get(usize::from(basket[0]))).map_or(0, |g| g.asset);
@@ -908,18 +925,9 @@ impl Work {
                         let com = narrow(&vk_account(self.batch.ledger(), &from)?.commitment).ok_or("a commitment")?;
                         (com, Proof::Signed { desc: VkDesc::Signer(owner), signature: sig(signature_hex)? })
                     }
-                    Some((pool, x)) => {
-                        let spend = Spend::from_bytes(&unhex("a spend", &x.spend_wire_hex)?).ok_or("not a spend")?;
+                    Some((_, x)) => {
                         let out = d.amount.checked_add(*fee).filter(|n| *n < LIMIT).ok_or("an amount")?;
-                        let there = self.state.notes.clone().ok_or("no shielded account")?;
-                        let tx = tx_of(&salt, &[], opening.keys.iter().copied());
-                        fresh(&self.state, &there, &spend, out, &pay_binding(&there.scope(), &tx, out), env.profile())?;
-                        let (made, nfs) = (spend.made, spend.nullifiers);
-                        let paid = there.paid(spend, out, salt, opening, self.slot())?;
-                        let com = paid.after.commitment();
-                        self.notes_made(Some(paid.after), 0, made, x.change.iter().cloned().collect());
-                        self.spent(&pool.shielded, nfs);
-                        (com, Proof::Shielded(Box::new(paid.leg)))
+                        self.from_note(env, x, out, salt, opening)?
                     }
                 };
                 let hall = moves(NATIVE, if d.asset == NATIVE { n } else { 0 });
@@ -984,12 +992,13 @@ impl Work {
                 self.run(&Transaction { salt: fund_salt(&g.to), legs: g.legs, ..Transaction::default() }, proofs)?;
                 json!({ "lamports": dec(g.gives[0]), "tokens": dec(g.gives[1]) })
             }
+            MarketAct::Claims { of } => self.claims(env, e, &mut m, of)?,
         };
         self.state.markets = Some(m);
         Ok(told)
     }
 
-    /// Resolve each batch of the hall whose window is over and that somebody waits for. Everybody who makes the batch makes the same.
+    /// Resolve each batch of the hall whose window is over and that somebody waits for, and end the markets of claims whose number is known. Everybody who makes the batch makes the same.
     pub(crate) fn resolve(&mut self, env: &Env) -> Result<usize, String> {
         let Ok((e, mut m)) = self.venues(env) else { return Ok(0) };
         let slot = self.slot();
@@ -1011,8 +1020,9 @@ impl Work {
             m.resolved.truncate(TOLD);
             self.run(&Transaction { salt: [*b, HALL_SALT, 0, 0], legs, ..Transaction::default() }, vec![proof])?;
         }
+        let ended = self.settle_claims(env, &mut m)?;
         self.state.markets = Some(m);
-        Ok(due.len())
+        Ok(due.len() + ended)
     }
 }
 
@@ -1295,6 +1305,7 @@ pub fn view(env: &Env, state: &crate::book::DeskState) -> Value {
             "waiting": m.opened.iter().map(order).collect::<Vec<_>>(), "ended": ended.collect::<Vec<_>>(),
             "resolved": m.resolved.iter().map(|r| resolution_json(e, r)).collect::<Vec<_>>(),
         },
+        "claims": claims::view(env, m, next),
     })
 }
 
@@ -1307,6 +1318,10 @@ pub enum MarketQuote {
     /// Where the book is that an account's first offer opens.
     OwnBook { maker: String },
     Hall { basket: [u8; 2], sell: bool, limit: u64, lots: u64 },
+    /// What each leg of a market of claims is paid at each of these numbers.
+    Claims { address: String, at: Vec<u64> },
+    /// The notes of a market of claims as everybody sees them.
+    ClaimNotes { address: String },
 }
 
 pub fn quote(env: &Env, state: &crate::book::DeskState, q: &MarketQuote) -> Result<Value, String> {
@@ -1330,6 +1345,8 @@ pub fn quote(env: &Env, state: &crate::book::DeskState, q: &MarketQuote) -> Resu
             let met = (0..SLOTS).filter(|i| after.slots[*i] != b.book.slots[*i]).count();
             Ok(json!({ "pays": dec(paid), "crosses": met }))
         }
+        MarketQuote::Claims { address, at } => claims::pays(m, address, at),
+        MarketQuote::ClaimNotes { address } => claims::notes(m, address),
         MarketQuote::Hall { basket, sell, limit, lots } => {
             let (market, batch) = (e.market(), e.batch(state.ledger.slot + 1));
             let mine = Ticket { batch, limit: *limit, lots: *lots, sell: *sell, basket: (basket[0], basket[1]), owner: [0; 32], salt: [0; 24] };
@@ -1350,4 +1367,4 @@ pub fn quote(env: &Env, state: &crate::book::DeskState, q: &MarketQuote) -> Resu
 
 #[cfg(all(test, feature = "litesvm-backend"))]
 #[path = "markets_tests.rs"]
-mod tests;
+pub(crate) mod tests;

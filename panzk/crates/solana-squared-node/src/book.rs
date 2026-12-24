@@ -204,7 +204,7 @@ impl Env {
             drawn: None,
             solana,
             pool: PoolEnv::of(m)?,
-            markets: m.genesis_markets.as_ref().map(MarketsEnv::of).transpose()?,
+            markets: m.genesis_markets.as_ref().map(|c| MarketsEnv::of(c).map(|e| MarketsEnv { inst: of.instance(), ..e })).transpose()?,
             house: None,
             claimless: m.execution != L1ExecutionKind::CommitteeFastPath,
             proved: matches!(m.execution, L1ExecutionKind::L1ZkProof { .. }),
@@ -1850,6 +1850,9 @@ impl Draft {
         batch.tick();
         let mut state = state.clone();
         draws(env, &mut state)?;
+        if let Some(m) = &mut state.markets {
+            crate::claims::follow(env, m, &state.ledger)?;
+        }
         let inbox = state.ledger.inbox;
         let mut w = Work { batch, proofs: vec![], notes_at: BTreeMap::new(), state, gone: vec![], book: names::Book::default() };
         w.book.forced(&mut w.state.names);

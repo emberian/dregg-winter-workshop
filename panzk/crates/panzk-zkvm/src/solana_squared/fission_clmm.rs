@@ -198,6 +198,20 @@ impl ClmmPool {
         h(h(h(self.reserves.words(), self.spot()), chain(&ticks)), POOL_TAG)
     }
 
+    /// The way from the commitment down to the block that begins with the root of the price: `true` is the right side.
+    pub const SPOT: [bool; 3] = [false, false, true];
+
+    /// The two sides of a digest that is on that way, for whoever shows the price under a root of the ledger ([`super::market_evidence::show_ledger`]).
+    pub fn sides(&self, x: &Root) -> Option<[Root; 2]> {
+        let ticks: Vec<Root> = self.ticks.iter().map(tick_words).collect();
+        let mut left = self.reserves.words();
+        [self.spot(), chain(&ticks), POOL_TAG].into_iter().find_map(|right| {
+            let both = [left, right];
+            left = h(left, right);
+            (left == *x).then_some(both)
+        })
+    }
+
     /// The lamports and the tokens its account must have.
     pub fn holds(&self) -> [u64; 2] {
         self.reserves.holds()
