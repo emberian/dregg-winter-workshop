@@ -6,6 +6,7 @@
 # DSIG_VULKAN_REQUIRE_GPU=1 sends a line to hbox, which has the GPU; a test that needs one fails where there is none.
 # Every filter has to name a test that is there: scripts/gate_census.py --filters says which do not, and without
 # arguments how many tests no line reaches.
+# A test that no machine of ours can run is a line too: `#cannot-run`, lane, crate, target, filters, the reason. The verdict lists them.
 # Edit your own lines under xbus lock file:scripts/integrator-gates.tsv.
 authmesh	dregg-authmesh	lib	-	tests::	light	-	-
 authmesh	panzk-zkvm	lib	-	agent_continuation::	light	-	-
@@ -532,6 +533,7 @@ zolean-reflect	panzk-zkvm	test:zklean_floor_upgrade	-	zklean_upgrade_gate_trace	
 zolean-reflect	panzk-zkvm	test:zklean_floor_upgrade	-	zklean_floor_gates_bushel_upgrades	heavy	-	--nocapture
 agile-machine	panzk-zkvm	lib	-	agile_verifier::	light	-	-
 agile-account	panzk-zkvm	lib	-	solana_squared::agile::	light	-	-
+#cannot-run	agile-account	solana-squared-node	test:multi_node_e2e	agile::an_account_outlives_its_verifiers	its eight certificates passed 22.7 GB of memory without one run finishing: the admission of the chain's verifier has 262,144 rows of facts, that of the two-round protocol 524,288
 structured	dsig-slab	test:structured_kernels	-	-	light	-	-
 structured	dsig-catena	test:slab_kernels	-	-	light	DSIGC_BIN=/tank/lanes/dww-integ-loop/src/dsig-v2/lean/.lake/build/bin/dsigc	--nocapture
 structured	dsig-catena	test:wregion_exact64	-	-	light	DSIGC_BIN=/tank/lanes/dww-integ-loop/src/dsig-v2/lean/.lake/build/bin/dsigc	-
