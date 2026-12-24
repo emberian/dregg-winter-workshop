@@ -382,14 +382,14 @@ and the seed is gathered in the first 42. They are made for a block that reaches
 a quarter of the longest delay. Five of L1's 200 ms make a second, for four seconds. On 2026-12-23 a slot's proof took under 0.3 s on one core (0.12 s on four) and 8 ms to check, and a megabyte took 1.1 s, 150 KB 0.25 s, over an
 open connection to a host 112 ms away. The rest is for longer ways, new connections and clocks that do not agree, none of which was measured: a network that knows its delay to be shorter can take shorter slots. Everything below is in proportion to that delay.
 
-| One block in | Slot; latest block | A block every | Final at 2^-40; 2^-80, two thirds honest | The same, three fifths honest | Epoch |
+| One block in | Slot; latest block | A block every | Safe from a fork made off the rules at 2^-40; 2^-80, two thirds honest | The same, three fifths honest | Epoch |
 |---|---|---|---|---|---|
 | **40 slots (what runs)** | 1 s; 4 s | 40 s | 9.1 h; 15.2 h | 29.7 h; 48.7 h | 11.9 days |
 | 40 slots | 0.4 s; 1.6 s | 16 s | 3.6 h; 6.1 h | 11.9 h; 19.5 h | 4.8 days |
 | 64 slots | 1 s; 4 s | 64 s | 14.0 h; 23.3 h | 44.1 h; 71.8 h | 8.7 days at least |
 | 4 slots, outside that theorem | 4 s; 4 s | 16 s | 2.6 h; 4.6 h | 7.8 h; 13.5 h | not covered by it |
 
-At one block in 40 slots the hours are Lean's (`MarginNumbers.final_two_thirds_delay4`: 32,652 and 54,664 slots; `final_three_fifths_delay4`: 106,959 and 175,333); the other two rows are from a script, in floating point. They are for the chain alone. A batch that the committee has locked, or L1 has settled, does not wait for them.
+At one block in 40 slots the hours are Lean's (`MarginNumbers.final_two_thirds_delay4`: 32,652 and 54,664 slots; `final_three_fifths_delay4`: 106,959 and 175,333); the other two rows are from a script, in floating point. They are the odds of `FinalAfter`: the race of a block's chain against every fork whose blocks since it parted were all made off the rules. They are not the odds of Theorem 2's premises: `Pivots` asks for a pivot in every 22,118 slots, `ForkFloor` counts each window without its ends, no theorem says how likely either is, and so none says after how long the lottery alone is final. A batch that the committee has locked, or L1 has settled, does not wait for any of it.
 
 What an epoch costs is a staker's way out: a stake that leaves is at risk until the next epoch's end, so up to two epochs, 24 days at a second a slot. Sub-windows of `2^13` slots would halve that. Two thirds honest would still be
 covered, with 60% of all stake awake, and three fifths no longer by the theorem.

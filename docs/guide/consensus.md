@@ -18,14 +18,16 @@ With one sequencer the network does not choose another when it is gone.
 
 The rule is Ouroboros Samasika (ePrint 2020/352). In each slot every producer draws in private against its stake, so nobody knows beforehand whom to hold up. One slot in forty has a winner. The winner's block carries a proof that it follows the last block and that the slot was won.
 
-`Samasika/Theorem2` proves the paper's main theorem for the parameters that run (`ssqParams`, `Parameters.lean`): from comparisons between counts of won slots, the chain has a common prefix, growth and quality, and a long-range fork is not preferred to a chain that was kept. How likely those comparisons are is in `MarginOdds` and `MarginNumbers`.
+`Samasika/Theorem2` proves the paper's main theorem for the parameters that run (`ssqParams`, `Parameters.lean`): from comparisons between counts of won slots, the chain has a common prefix, growth and quality, and a long-range fork is not preferred to a chain that was kept. How likely all of those comparisons are is not proved: the theorem asks for a pivot (a slot from which the honest count stays ahead both ways) in every 22,118 slots, and no theorem gives the odds of that.
 
-| Honest stake | Final at 2^-40 by the lottery alone | At 2^-80 |
+What has odds is the race against one kind of fork: a chain whose blocks since it parted were all made by producers off the rules. `MarginNumbers` counts the draws. So long after a block, but for the chance at the top of the column, no such fork is preferred to a chain that has the block:
+
+| Honest stake | Safe from such a fork at 2^-40 | At 2^-80 |
 |---|---|---|
 | Two thirds | 9.1 hours | 15.2 hours |
 | Three fifths | 29.7 hours | 48.7 hours |
 
-These hold for slots of one second and blocks that reach every producer within four. A batch that the stakers certified, or Solana settled, does not wait for them.
+Honest producers that build on both sides of a fork are not in these numbers, so they are not the time to finality of the lottery alone. They are for slots of one second and blocks that reach every producer within four. A batch that the stakers certified, or Solana settled, does not wait for them.
 
 **The length of a slot.** `--slot-len` is how many of Solana's slots one of the ledger's has. A block has to reach every producer within four of the ledger's slots, its proof made and checked. Measure your own network before you shorten it.
 
@@ -37,6 +39,8 @@ A staker that holds the lock of a batch signs that its block is the next final o
 * A staker that signs one statement a number is convicted by nobody (`one_statement_a_number_is_no_fault`).
 * To be away costs nothing (`Slashing.offline_or_ddosed_staker_never_slashed`).
 * While the quorum is away the chain grows by the lottery alone. When it is back, one lock takes in all of what grew (`CertifiedGrowth`).
+
+**Such a network is closed to new stakers today, and nothing on Solana keeps them out.** The producers that `keygen` named are the only ones with keys to vote. Anybody can bond a stake on Solana, and from the epoch whose table has it that stake counts in the total and votes for nothing. If a third of the total does not vote, whether it is a stranger's or of a producer that never returns, no batch locks: nothing more is certified or settled, and there is no way on. Watch the table of stakes, and do not put value on such a network until stakers can register keys to vote.
 
 **What costs a stake.** Two blocks for one slot, two promises for one slot or number, two certified statements for one number, a promise where Solana settled another batch, or a strip of data that is not the header's. The whole stake goes: 90% burnt, 10% to whoever showed it. Stake that stands behind a convicted staker goes too, for two statements of one number.
 
