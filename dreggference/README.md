@@ -119,7 +119,8 @@ Finalized Devnet transactions (`4.5.0-rc.1`, `cargo-build-sbf --arch v3`) verify
 ### Build & Test
 
 ```bash
-# 1. Build both zero-alloc Solana SBF programs (SBPFv3 for Devnet 4.5+ / LiteSVM)
+# 1. Build both zero-alloc Solana SBF programs and the verifier that they call (SBPFv3 for Devnet 4.5+ / LiteSVM)
+(cd ../dsig-v2/crates/dsig-solana-sbf && cargo-build-sbf --arch v3 -- --locked)
 cargo-build-sbf --arch v3 --manifest-path crates/dreggference-program/Cargo.toml --sbf-out-dir target/deploy
 cargo-build-sbf --arch v3 --manifest-path crates/dreggference-col-dispute/Cargo.toml --sbf-out-dir target/deploy
 
