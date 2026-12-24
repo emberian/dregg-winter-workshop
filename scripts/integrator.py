@@ -1747,9 +1747,9 @@ def slow_loop(who, heavy):
     while True:
         try:
             first = [x for x in (LOOP / "first").read_text().splitlines() if x.strip()] if (LOOP / "first").exists() else []
-            with LOCK:
+            with LOCK:                               # not one that still runs from an older build
                 q = [(not any(x in S["gates"][k]["line"] for x in first), S["gates"][k].get("status") != "never-run", S["gates"][k].get("ranat", 0), k) for k in S["gates"] if S["gates"][k].get("queued")
-                     and S["gates"][k]["queued"]["own"] not in RUNNING and (S["gates"][k]["line"].split("\t")[5:6] == ["heavy"] and not on_gpu(S["gates"][k]["line"])) == heavy]
+                     and not any(r.startswith(f"{k}-") for r in RUNNING) and (S["gates"][k]["line"].split("\t")[5:6] == ["heavy"] and not on_gpu(S["gates"][k]["line"])) == heavy]
             if not q:
                 doing(who, "idle")
                 time.sleep(20)
