@@ -44,6 +44,10 @@ A staker that holds the lock of a batch signs that its block is the next final o
 
 **What costs a stake.** Two blocks for one slot, two promises for one slot or number, two certified statements for one number, or a promise where Solana settled another batch. The whole stake goes: 90% burnt, 10% to whoever showed it. The vault would also take a stake for a strip of data that is not the header's, but nodes sign the data they serve as another message than the one the vault reads, so today that costs nobody a stake: a watchtower only prints a warning. Stake that stands behind a convicted staker goes too, for two statements of one number.
 
+**The key on the producer's machine is the whole stake.** One Ed25519 key signs the blocks, puts the stake in, takes it out and names the account it is paid back to. Whoever copies it can take the stake out to an account of their own, and there is no second key to stop that with. Until there is, keep no more behind such a key than you would leave on that machine.
+
+**At most about 24 stakers can make a certificate.** Solana takes all the signatures of one in one transaction. With 36 equal stakes a quorum is 25 signers, and nothing would settle. `keygen` makes at most seven producers.
+
 A stake that leaves is at risk until the second epoch after is over. At one second a slot that can take 24 days.
 
 ## Sealed orders
