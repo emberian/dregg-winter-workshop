@@ -65,11 +65,11 @@ largest.
 -/
 
 -- OPEN: not covered by this file or by `WhirShipped`:
---  * The link from `Unmodelled.rbr`, `qrom`, `rom` to the protocol: no model of the WHIR
---    verifier or of its compiled argument defines them, and `ACFY24_Thm5_2_RbrTerms`,
---    `CDHZ25_QromEnvelope` and `RomEnvelope_AsStated` are the only constraints on them. A bound
---    such as `rbr ≤ 2^-264` is the exact arithmetic of the formula those hypotheses assume, not
---    a property of the verifier in `crates/dsig-whir/src/verifier.rs`. Reed-Solomon codes are
+--  * The link from `Unmodelled.qrom`, `rom` to the compiled argument: `CDHZ25_QromEnvelope` and
+--    `RomEnvelope_AsStated` are the only constraints on them. `rbr` has a model: the protocol of
+--    `Dsig.Crypto.WhirProtocol`, whose round-by-round error is at most the largest of `termsWith`
+--    under bounds on the round codes at the dimensions the verifier enforces
+--    (`Dsig.Crypto.WhirProtocolSound`: `protocolRbr_le`, `protocol_qrom_le`). Reed-Solomon codes are
 --    modelled in `lean-real` (`DsigReal.ReedSolomon`), where every list-size bound the three
 --    regimes use is proved (unique decoding, the Johnson bound) and the agreement errors are named
 --    hypotheses about defined codes: `BCIKS20_Thm4_1` (unique decoding; its proof needs
