@@ -2109,6 +2109,10 @@ def batch_of(c, wide, asked, alone):
             record(g, {"status": "no-artifact-yet" if lag else "build-red", "secs": 0, "peak": 0, **e}, c, bid, None, 0)
             continue
         g["exes"] = [exe[k] for k in ks]
+        with LOCK:                                   # the error it had is gone, and it has no other result yet
+            x = S["gates"].get(g["id"], {})
+            if x.get("status") == "build-red":
+                x.update(status="compiles-again", why=[], log="", note=f"compiles again since {bid}, and has not run yet")
         g["older"] = older(g, c, behind, outputs, swaps)
         lack = [n for p, n in lean_exes(g["env"]) if FORGE and not (src / lean_exe_path(p, n)).is_file()]
         if lack:
