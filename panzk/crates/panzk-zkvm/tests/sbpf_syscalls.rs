@@ -455,6 +455,7 @@ fn agrees_with_the_lean_word_machine() {
                     })
                     .collect(),
                 program_id: unhex(f[12]).try_into().unwrap(),
+                hosted: false,
             },
             fuel_budget: num(7),
         };

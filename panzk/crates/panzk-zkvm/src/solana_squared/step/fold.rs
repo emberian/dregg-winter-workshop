@@ -361,7 +361,7 @@ mod tests {
         println!("checked in {:?}", t.elapsed());
         // The span's statement, but for what its run returned and the fuel it left.
         let s = span.whole().run().unwrap().statement;
-        let folded = batch_statement(&INST, &from.root(), &z.post, z.acts, &chain(&claims), [&flows.deposits, &flows.exits], [s.ret0, s.fuel_out]);
+        let folded = batch_statement(&INST, &from.root(), &z.post, z.acts, &chain(&claims), [&flows.deposits, &flows.exits], [FUEL, s.ret0, s.fuel_out]);
         assert_eq!(folded, s);
         // Another instance, start, end or count; a claim left out, or the claims in another order; a deposit or an exit that was not made.
         let with = |h: &dyn Fn(&mut FoldZk)| {

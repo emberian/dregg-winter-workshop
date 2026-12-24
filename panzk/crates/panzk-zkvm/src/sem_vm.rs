@@ -9779,6 +9779,8 @@ mod tests {
             fixed_rows: Vec::new(),
             pending: Vec::new(),
             twist_mem: BTreeMap::new(),
+            allocs: 0,
+            seat: None,
         };
         assert_eq!(st.read_cell(0).unwrap(), [11, 22]);
         assert_eq!(st.read_cell(1).unwrap(), [33, 44]);
