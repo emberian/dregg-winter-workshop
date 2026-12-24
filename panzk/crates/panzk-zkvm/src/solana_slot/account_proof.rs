@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! Openings of the bank step's words against a slot receipt's bank commitment, and the account
-//! proof made of one ([`AccountInfoProof`]): an account the slot changed, as it stands after it.
+//! proof made of one ([`AccountInfoProof`]): an account the slot changed, as it stands after it; and that a slot
+//! changed no such account ([`SilenceProof`]).
 //!
 //! In `PanZk.Solana.BankOpen.stepCircuit` every account the slot changed and left live has a
 //! record whose head is the 64 words at `after_base + 64 j` (`BankOpen.RecAt`), in the order of the
@@ -51,6 +52,8 @@ const TRANSCRIPT_BANK_WORD_OPEN: &[u8] = b"panzk-zkvm/solana-bank-word-open/v2";
 const CONTEXT_ACCOUNT_INFO_PROOF: &[u8] = b"panzk-zkvm/solana-account-info-proof/v2";
 const WORD_OPEN_TAG: &[u8; 8] = b"BNKWOP01";
 const ACCOUNT_PROOF_TAG: &[u8; 8] = b"SOLACCP1";
+const SILENCE_PROOF_TAG: &[u8; 8] = b"SOLSILN1";
+const CONTEXT_SILENCE_PROOF: &[u8] = b"panzk-zkvm/solana-silence/v1";
 const ANCHOR_TAG: &[u8; 8] = b"SOLANCH2";
 
 // --- Exact BLAKE3 tree root-input computation matching `PanZk/Solana/Blake3.lean` ---
@@ -728,6 +731,83 @@ impl AccountInfoProof {
             account,
             opening,
         })
+    }
+}
+
+/// That slot `slot` left no account at `address`: the addresses of all the accounts that it changed and left live, opened at the heads of the bank step's records, and that is none
+/// of them (`SOLSILN1`). What the account held before the slot it holds after it, unless the slot closed it, which this does not tell apart.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SilenceProof {
+    pub slot: u64,
+    pub address: [u8; 32],
+    /// One a record, in the records' order.
+    pub changed: Vec<[u8; 32]>,
+    pub opening: BankWordOpeningProof,
+}
+
+impl SilenceProof {
+    fn slices(after_base: usize, changed: &[[u8; 32]]) -> Option<Vec<(usize, [u64; 32])>> {
+        changed.iter().enumerate().map(|(i, a)| Some((after_base.checked_add(BANK_RECORD_WORDS.checked_mul(i)?)?, a.map(u64::from)))).collect()
+    }
+
+    fn context(slot: u64) -> Vec<u8> {
+        [CONTEXT_SILENCE_PROOF, &slot.to_le_bytes()].concat()
+    }
+
+    pub fn prove(slot: u64, structure: &BankOpenStructure, table: &CommittedSlabTable, address: [u8; 32], rng: &mut XofRng) -> Result<Self, String> {
+        let words = &table.table.words()[table.words_word_offset..];
+        let head = |k: usize| {
+            let at = structure.after_record_word(k)?;
+            let bytes: Vec<u8> = words.get(at..at + 32).ok_or("a record past the table")?.iter().map(|w| u8::try_from(*w)).collect::<Result<_, _>>().map_err(|_| "an address byte")?;
+            Ok(bytes.try_into().expect("32 bytes"))
+        };
+        let changed = (0..structure.after_count).map(head).collect::<Result<Vec<[u8; 32]>, String>>()?;
+        if changed.contains(&address) {
+            return Err("the slot changed the account".into());
+        }
+        let all = Self::slices(structure.after_base, &changed).ok_or("a record past the table")?;
+        let slices: Vec<(usize, &[u64])> = all.iter().map(|(at, w)| (*at, &w[..])).collect();
+        let opening = prove_bank_words(table, &slices, &Self::context(slot), rng)?;
+        Ok(Self { slot, address, changed, opening })
+    }
+
+    pub fn verify(&self, anchor: &LightClientSlotAnchor) -> Result<(), String> {
+        if self.slot != anchor.slot || self.changed.len() != anchor.after_count {
+            return Err("silence of another slot, or of a part of its records".into());
+        }
+        if self.changed.contains(&self.address) {
+            return Err("the slot changed the account".into());
+        }
+        let params = BinPcsParams::for_destination(anchor.bit_vars, anchor.target, Destination::Offchain).map_err(|e| format!("silence params: {e:?}"))?;
+        let all = Self::slices(anchor.after_base, &self.changed).ok_or("a record past the table")?;
+        let slices: Vec<(usize, &[u64])> = all.iter().map(|(at, w)| (*at, &w[..])).collect();
+        verify_bank_words(&params, anchor.words_word_offset, &anchor.bank, &slices, &Self::context(self.slot), &self.opening)
+    }
+
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let ob = self.opening.to_bytes();
+        let mut w = Writer::new();
+        w.tag(SILENCE_PROOF_TAG);
+        w.count(self.slot as usize);
+        w.part(&self.address);
+        w.count(self.changed.len());
+        w.part(self.changed.as_flattened());
+        w.count(ob.len());
+        w.part(&ob);
+        w.finish()
+    }
+
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, String> {
+        let mut r = Reader::new(bytes);
+        r.tag(SILENCE_PROOF_TAG).ok_or("silence: not SOLSILN1")?;
+        let slot = r.count().ok_or("silence: missing slot")? as u64;
+        let address = r.part(32).ok_or("silence: missing address")?.try_into().expect("32 bytes");
+        let n = r.count_within(1 << 20, 32).ok_or("silence: record count")?;
+        let changed = r.part(32 * n).ok_or("silence: truncated addresses")?.as_chunks().0.to_vec();
+        let olen = r.count_within(usize::MAX, 1).ok_or("silence: opening length")?;
+        let opening = BankWordOpeningProof::from_bytes(r.part(olen).ok_or("silence: truncated opening")?)?;
+        r.finish().ok_or("silence: trailing bytes")?;
+        Ok(Self { slot, address, changed, opening })
     }
 }
 

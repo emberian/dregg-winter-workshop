@@ -542,6 +542,8 @@ fable-pool5-notes-out	panzk-zkvm	lib	-	a_note_is_proved_for_the_verifier_on_sola
 fable-pool5-notes-out	panzk-zkvm	test:solana_squared_e2e	-	notes_leave_the_frozen_vault	heavy	-	--nocapture
 tachyon-routed	panzk-zkvm	lib	-	solana_squared::routed_nullifiers::hiding	light	-	--nocapture
 partition-market	panzk-zkvm	lib	-	solana_squared::partition_market::	light	-	-
+market-evidence	panzk-zkvm	lib	-	solana_squared::market_evidence::	light	-	--nocapture
+portfolio	panzk-zkvm	lib	-	solana_squared::portfolio::	light	-	-
 shielded-dispatch	panzk-zkvm	lib	-	solana_squared::shielded_dispatch::	light	-	--nocapture
 whir-receiver	dsig-whir	lib	-	lean_arena::tests	light	-	-
 child-ledgers	solana-squared-node	lib	-	child_tests:: layers::swaps::	light	-	--nocapture

@@ -22,6 +22,7 @@
 //! * [`payword`]: accounts a payer streams from, a hash a payment, settled by one leg whatever their number;
 //! * [`atomic`]: one step of several people in instances that know nothing of each other, done whole or not at all by the word of a chain of others;
 //! * [`partition_market`]: accounts whose claims add up: cells, tranches, term loans and forecasts, paid out of one hoard whatever happens;
+//! * [`market_rule`], [`market_evidence`]: what such a market comes to, as a function of the states of ledgers, of Solana and of Ethereum, and what shows it; [`portfolio`]: programs over several markets;
 //! * [`shielded_dispatch`]: cells where credentialed providers serve a demand together, at prices that all see, by plans that nobody does;
 //! * [`basket_market`]: accounts where orders on baskets of goods meet, a batch at a time, at one price a good;
 //! * [`clock`]: sequential hash steps beside a ledger's slots, for receivers that do not take a proposer's word for time;
@@ -76,10 +77,13 @@ pub mod guarded_wallet;
 pub mod home;
 #[cfg(feature = "devnet")]
 pub mod lifecycle;
+pub mod market_evidence;
+pub mod market_rule;
 pub mod mempool;
 pub mod operator;
 pub mod partition_market;
 pub mod payword;
+pub mod portfolio;
 pub mod pq_wallet;
 pub mod private_l3;
 pub mod qwen_gate;

@@ -308,7 +308,7 @@ impl Ledger {
     }
 
     /// What opens the record of the account at `k` under the ledger's state ([`dsig_solana_wire::wind_out::account`]).
-    fn opening(&self, k: &Root) -> Option<Vec<u8>> {
+    pub(super) fn opening(&self, k: &Root) -> Option<Vec<u8>> {
         let rec = record(k, self.accounts.get(k)?)?;
         let state = [self.done.root(), self.registry.root(), [self.vault, self.fees, self.slot, self.bond_pool]];
         let words = [&state[..], &rec, &self.acc.siblings(place(k))].concat();

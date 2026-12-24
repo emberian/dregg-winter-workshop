@@ -1357,6 +1357,8 @@ pub struct World {
     pub screens: Screens,
     /// The tables of stakes of the receiver's own instance as L1 has them, by their epochs: what its book may say of them.
     pub tables: BTreeMap<u64, Weights>,
+    /// The chains that the receiver follows, by which it reads what a market's number is.
+    pub seen: super::market_evidence::Seen,
 }
 
 impl World {
