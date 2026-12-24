@@ -8,6 +8,9 @@ import Dsig.Tooth
 Authoritative single-source Lean 4 `SlabDsl` specification and `.slbc` emitter for Flappy DREGGon
 post-quantum `MicroVoleith` run proofs (`dreggference/flappy-dreggon/wasm/descriptors/flappy_run_v1.slbc`).
 
+**What it attests is a statement and not a flight.** `finalScore`, `ticks`, `crystals`, `clearedFlag` and `inputTapeCommit` are inputs of the prover, tied to its secret and to each
+other by the hashes and guards below. No constraint relates them to the game's physics, so whoever pays by a proof replays the tape.
+
 Replaces the legacy handwritten 303-row Rust circuit (`run_seal_word_system`) and closes `FD-01`,
 `FD-06`, `FD-09`, `FD-10`, and `FUNGUS-03`:
 

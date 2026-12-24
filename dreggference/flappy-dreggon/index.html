@@ -74,7 +74,7 @@
                 <p class="overlay-desc">
                   Press <kbd>Space</kbd> / <kbd>↑</kbd> / <kbd>W</kbd> or <strong>Click Canvas</strong> to flap.
                   Ride thermal wind shafts, time crumbling ash gates, warp through <code>DRGLINK</code> wormholes,
-                  and reach the Exit Gate to prove the run!
+                  and reach the Exit Gate to seal your score!
                 </p>
                 <div class="overlay-actions">
                   <button id="btn-overlay-start" class="btn-primary btn-lg">▶ FLAP TO LAUNCH</button>
@@ -95,7 +95,7 @@
                   <div><span class="k">BOUNTY</span><strong id="end-bounty-status">LOCKED</strong></div>
                 </div>
                 <div class="overlay-actions">
-                  <button id="btn-overlay-seal" class="btn-accent btn-lg">⚡ Seal Post-Quantum Run Proof</button>
+                  <button id="btn-overlay-seal" class="btn-accent btn-lg">⚡ Seal Post-Quantum Score Statement</button>
                   <button id="btn-overlay-retry" class="btn-secondary btn-lg">↻ Fly Again (R)</button>
                 </div>
               </div>
@@ -184,7 +184,7 @@
             </div>
 
             <div class="card-actions stack">
-              <button id="btn-seal-proof" class="btn-accent">⚡ Seal Post-Quantum Run Proof</button>
+              <button id="btn-seal-proof" class="btn-accent">⚡ Seal Post-Quantum Score Statement</button>
               <button id="btn-export-proof" class="btn-secondary" disabled>📦 Export Portable FDRP0002 Proof</button>
               <button id="btn-claim-bounty" class="btn-primary" disabled>Submit proof to daemon</button>
               <button id="btn-tamper-score" class="btn-danger" disabled>🧪 Tamper Test: DevTools score=9999</button>
@@ -194,9 +194,10 @@
               <input id="input-claim-url" type="text" value="http://127.0.0.1:47920/v1/flappy/bounty" aria-label="Flappy bounty claim endpoint" style="width:100%;font-size:11px;padding:3px 6px;background:#100d20;color:#d6d2f0;border:1px solid rgba(46,242,255,0.28);border-radius:4px;" />
             </div>
 
+            <p class="mono-dim">The proof ties a score, a tick count and the hash of an input tape to a secret of yours. It does not show that anybody flew the run: that takes the tape and a replay.</p>
             <div id="proof-result" class="proof-box hidden">
               <div class="proof-status-row">
-                <span id="pr-status-badge" class="pill pill-green">VERIFIED PASS</span>
+                <span id="pr-status-badge" class="pill pill-green">STATEMENT VERIFIED</span>
                 <span id="pr-profile-lbl" class="mono-dim">Fast128</span>
               </div>
               <div class="kv-grid">

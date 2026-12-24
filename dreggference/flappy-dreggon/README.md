@@ -18,7 +18,7 @@ A crisp, deterministic `60 Hz` HTML5 Canvas + Rust-WASM (`+simd128`) arcade game
    - Live `VOLE µs/tick`, rolling sparkline, verified tick counter, and forged-tick rejection probe displayed in the HUD.
 
 3. **Run attestation and bounty terms**
-   - The [Lean circuit](../lean/Dreggference/FlappyRunSlabEmit.lean) binds 35 public words to a prover secret and enforces the clear and bounty policy. It commits to the input tape and causal VOLE root. Replaying physics is a separate check.
+   - The [Lean circuit](../lean/Dreggference/FlappyRunSlabEmit.lean) binds 35 public words to a prover secret and enforces the clear and bounty policy. It commits to the input tape and causal VOLE root. **It is a signed score and does not prove a flight**: score, ticks, the cleared flag and the tape's digest are the prover's to choose. Whoever pays by it replays the tape.
    - The game derives an escrow tag and note commitment from Pool5 terms. The daemon acknowledgement records a nullifier. Neither operation deposits funds.
 
 4. **Interactive Dungeon Mapmaker & Fog-of-War `FrustumMembrane` (`wasm/src/dungeon.rs`)**

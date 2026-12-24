@@ -1053,7 +1053,7 @@ pub extern "C" fn fd_export_sealed_proof() -> i32 {
 pub extern "C" fn fd_verify_sealed_proof() -> i32 {
     with_engine(|eng| {
         let Some(sealed) = eng.sealed_proof.as_ref() else {
-            return Err("No sealed proof yet — click Seal Post-Quantum Run Proof first".into());
+            return Err("No sealed statement yet: click Seal Post-Quantum Score Statement first".into());
         };
         let root = eng.keeper.root();
         match verify_sealed_run_proof(
@@ -1078,7 +1078,7 @@ pub extern "C" fn fd_verify_sealed_proof() -> i32 {
 pub extern "C" fn fd_verify_tampered_score(tampered_score: u32) -> i32 {
     with_engine(|eng| {
         let Some(sealed) = eng.sealed_proof.as_ref() else {
-            return Err("No sealed proof yet — click Seal Post-Quantum Run Proof first".into());
+            return Err("No sealed statement yet: click Seal Post-Quantum Score Statement first".into());
         };
         let attack_score = if tampered_score == sealed.final_score {
             tampered_score.wrapping_add(1)

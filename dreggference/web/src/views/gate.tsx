@@ -19,7 +19,7 @@ export function Gate() {
   onCleanup(() => checks.stop());
   return <>
     <h1>Withdrawals that a model approves</h1>
-    <p class="lead">A vault can hold withdrawals until an AI model has judged them. A receipt proves which model judged which withdrawals and what it said, so the vault does not have to believe a server. This is a demonstration: it holds no funds, and is not connected to the network on this site.</p>
+    <p class="lead">A vault can hold withdrawals until an AI model has judged them. A receipt proves which model judged which withdrawals and what it said, so the vault does not have to believe a server. The models here are too small a screen for real money: what is real is the proof. This is a demonstration: it holds no funds, and is not connected to the network on this site.</p>
     <Window checks={checks} />
     <Recorded checks={checks} />
   </>;
@@ -87,6 +87,9 @@ function Recorded(p: { checks: Checks }) {
     return `Accepted. The gate ${r.lines.ruling === "CLEAN" ? "pays" : "holds the withdrawal for its council"}.`;
   });
   return <Panel title="A receipt of Qwen3.5-0.8B" note="Two recorded receipts of the whole 24-layer model. Each took nine minutes to prove, and your browser checks it now. Enter another amount and it is refused, because a receipt is for one withdrawal.">
+    <p>The model never sees an amount or an address. The gate writes it sixteen tokens, and the model's next one is the verdict:</p>
+    <pre>Payments: tiny old safe, huge new fraud, huge old safe, {Number(amount()) >= 100 ? "huge" : "tiny"} {CASES[pick()].known ? "old" : "new"}</pre>
+    <p class="fine">Only the last two words change. The first is <code>huge</code> from a tenth of the free balance up, the second is <code>new</code> when the gate never paid the recipient. So there are four questions, and the model calls one of them fraud. A table could do that. The receipt shows that a model with committed weights did it, and a screen worth such a proof would read more than sixteen tokens.</p>
     <div class="form"><Choice name="Receipt" of={[["ordinary", `2 of ${count(1000)} to a known recipient`], ["drain", `900 of ${count(1000)} to a new one`]]} value={pick()} set={choose} />
       <label class="field"><span>Amount in the gate</span><span class="box"><input type="text" inputmode="decimal" value={amount()} onInput={e => { setAmount(e.currentTarget.value); setFacts([]); go.clear(); }} /></span></label>
       <Go of={go} name="Check the receipt" busy="Checking all 24 layers…" /></div>

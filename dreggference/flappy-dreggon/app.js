@@ -1155,7 +1155,7 @@ function runSealProof() {
   el.btnExportProof.disabled = false;
   el.btnClaimBounty.disabled = !res.bountyClaimable;
 
-  el.prStatusBadge.textContent = res.verified ? "VERIFIED PASS (LOCAL)" : "FAILED";
+  el.prStatusBadge.textContent = res.verified ? "STATEMENT VERIFIED (LOCAL)" : "FAILED";
   el.prStatusBadge.className = res.verified ? "pill pill-green" : "pill pill-danger";
   el.prProfileLbl.textContent = `${res.profile} · ${res.rbrBits.map((b) => Math.round(b)).join("/")}b RBR`;
   el.prBytes.textContent = `${res.proofBytes.toLocaleString()} B (${res.wireBytes.toLocaleString()} B wire)`;
