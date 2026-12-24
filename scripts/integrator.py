@@ -268,8 +268,8 @@ def available_gb():
 
 
 STARTING, STARTED = threading.Lock(), []     # (when, GB, scope) of the steps that run on forge
-AHEAD = {}                   # scope -> since when a build or a request waits for memory on forge: nothing else begins there for so long
-AHEAD_S = 90                 # but no longer than this, for other tenants may hold what it waits for
+AHEAD = {}                   # scope -> (since when, whether a build or a request) it waits for memory on forge: what is behind it does not begin there for so long
+AHEAD_S = 90                 # but no longer than this, for other tenants may hold what it waits for; a build or a request, before which nothing goes, 240
 SMALL_GB = 1                 # and nothing that takes no more than this waits for them: on 2026-12-24 a dozen requests in a row held a batch to ten gates in six minutes
 GAVE_WAY = set()             # scopes the guard ended, not a limit of their own
 LIGHT = set()                # scopes of the batch's own runs that have begun on forge: LIGHT_JOBS at most. One that waits for memory holds no place:
@@ -282,9 +282,9 @@ class TimeUp(Exception):
     """The batch's time ran out while a run of it waited for memory."""
 
 
-def ahead():
-    """A build or a request waits, and has not waited too long. STARTING is held."""
-    return any(time.time() - at < AHEAD_S for at in AHEAD.values())
+def ahead(first=False):
+    """Something waits that goes before a gate that is green, or, with `first`, before one that is not: a build or a request. STARTING is held."""
+    return any(time.time() - at < (240 if top else AHEAD_S) and (top or not first) for at, top in AHEAD.values())
 
 
 def guard():
@@ -346,17 +346,19 @@ def step_once(who, name, cmd, logf, mem, limit, cwd, env, slot, jobs, weight, un
             with STARTING:
                 STARTED[:] = [x for x in STARTED if time.time() - x[0] < 30]
                 avail, want = available_gb() - sum(gb for _, gb, _ in STARTED), FORGE_LEAVE_GB + own + more
-                asked = who in ("batch", "requests") or who == "tests" and getattr(PRESSING, "on", False)
-                if avail >= want and (asked or own <= SMALL_GB or not ahead()) and (who != "tests" or len(LIGHT) < LIGHT_JOBS):
+                top = who in ("batch", "requests")
+                asked = top or who == "tests" and getattr(PRESSING, "on", False)
+                if avail >= want and (top or own <= SMALL_GB or not ahead(first=asked)) and (who != "tests" or len(LIGHT) < LIGHT_JOBS):
                     STARTED.append((time.time(), own, unit))
                     if who == "tests":
                         LIGHT.add(unit)
                     AHEAD.pop(unit, None)
                     break
                 if asked:
-                    AHEAD.setdefault(unit, time.time())
+                    AHEAD.setdefault(unit, (time.time(), top))
             if who == "tests":                       # its line in the verdict says how many gates are to go
                 if TESTS[0].over():
+                    AHEAD.pop(unit, None)
                     raise TimeUp
             else:
                 doing(who, f"waiting: {avail} GB of memory to give on the machine, {want} wanted")
