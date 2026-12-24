@@ -517,3 +517,4 @@ settle-fast	dsig-solana-wire	lib	std	semvm::pieces:: semvm::last_proof::	light	-
 settle-fast	solana-squared-node	lib	-	l1::http_tests::	light	-	-
 basket-clearing	panzk-unimodular-clearing	lib	-	unimodular:: solver:: order:: account::	light	-	-
 basket-clearing	panzk-zkvm	test:solana_squared_basket_market	-	a_batch_of a_step_ledger	light	-	-
+tracepack	dsig-binfield	lib	-	trace192::	light	-	-
