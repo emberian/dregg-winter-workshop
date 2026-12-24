@@ -620,7 +620,8 @@ def wait_turn(v, req, lock):
                 # at that moment, the machine ended two compilers in one minute (2026-12-24 03:43).
                 avail -= sum({"short": 1, "medium": 3, "long": 5}[size(r | {"began": None})] for _, r in every.values() if r.get("began") and time.time() - r["began"] < 180)
                 # As earlyoom counts it: under 12 GB, with swap full, it ends compilers. What ZFS holds is not free to it.
-                room = avail > max(0, req["mem"] - 14) + ({"short": 6, "medium": 7, "long": 8} if SECOND else {"short": 15, "medium": 19, "long": 24})[kind] + (0 if req["critical"] else claimed()) or bool(os.environ.get("CHECK_TRIAL"))
+                # And a view may write 7 GB: on 2026-12-24 those of twenty checks took 47, and / fell from 60 GB free to 41 in half an hour.
+                room = free_gb("/") >= FLOOR_GB + 7 and avail > max(0, req["mem"] - 14) + ({"short": 6, "medium": 7, "long": 8} if SECOND else {"short": 15, "medium": 19, "long": 24})[kind] + (0 if req["critical"] else claimed()) or bool(os.environ.get("CHECK_TRIAL"))
                 full = kind == "medium" and sum(1 for _, r in every.values() if r.get("began") and size(r) != "long") >= 14 or kind == "long" and late >= 16 and not req["critical"]
                 why = "soon" if o == "soon" else "line" if pos or sum(1 for r in busy if r["critical"] == req["critical"]) >= (2 if req["critical"] else here) or full else "" if room else "memory"
                 if os.environ.get("CHECK_TRIAL") and time.time() - req["born"] < 8:
@@ -1152,7 +1153,7 @@ def step(name, cmd, cwd, mem, limit_s, weight=300, env=None, share=None):
 def artifacts(src):
     """The generated files Git does not hold, as the integrator last emitted them; what it has not emitted
     yet, as a caller sent it."""
-    with I.stored():
+    with I.stored(read=True):
         has = set((I.LOOP / "outputs").read_text().split("\n"))
         for f in (W / "extra").rglob("*"):
             r = str(f.relative_to(W / "extra"))

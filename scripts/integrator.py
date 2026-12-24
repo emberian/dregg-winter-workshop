@@ -119,10 +119,10 @@ NOW = {}                     # thread -> what it is doing
 
 
 @contextlib.contextmanager
-def stored():
-    """Held while the stored artifacts are written or read, by this process or by the Mac's relay."""
+def stored(read=False):
+    """Held while the stored artifacts are written or, by any number at once, read: by this process, the check desk or the Mac's relay."""
     with open(ROOT / "store.lock", "w") as f:
-        fcntl.flock(f, fcntl.LOCK_EX)
+        fcntl.flock(f, fcntl.LOCK_SH if read else fcntl.LOCK_EX)
         yield
 
 
@@ -253,6 +253,12 @@ AHEAD = {}                   # scope -> since when a build or a request waits fo
 AHEAD_S = 90                 # but no longer than this, for other tenants may hold what it waits for
 SMALL_GB = 2                 # and nothing that takes no more than this waits for them: on 2026-12-24 a dozen requests in a row held a batch to ten gates in six minutes
 GAVE_WAY = set()             # scopes the guard ended, not a limit of their own
+LIGHT = set()                # scopes of the batch's own runs that have begun on forge: LIGHT_JOBS at most. One that waits for memory holds no place:
+                             # on 2026-12-24 five that wanted 6 GB each stood in all five, with three hundred small gates behind them
+
+
+class TimeUp(Exception):
+    """The batch's time ran out while a run of it waited for memory."""
 
 
 def ahead():
@@ -320,13 +326,19 @@ def step_once(who, name, cmd, logf, mem, limit, cwd, env, slot, jobs, weight, un
                 STARTED[:] = [x for x in STARTED if time.time() - x[0] < 30]
                 avail, want = available_gb() - sum(gb for _, gb, _ in STARTED), FORGE_LEAVE_GB + own + more
                 asked = who in ("batch", "requests")
-                if avail >= want and (asked or own <= SMALL_GB or not ahead()):
+                if avail >= want and (asked or own <= SMALL_GB or not ahead()) and (who != "tests" or len(LIGHT) < LIGHT_JOBS):
                     STARTED.append((time.time(), own, unit))
+                    if who == "tests":
+                        LIGHT.add(unit)
                     AHEAD.pop(unit, None)
                     break
                 if asked:
                     AHEAD.setdefault(unit, time.time())
-            doing(who, f"waiting: {avail} GB of memory to give on the machine, {want} wanted")
+            if who == "tests":                       # its line in the verdict says how many gates are to go
+                if TESTS[0].over():
+                    raise TimeUp
+            else:
+                doing(who, f"waiting: {avail} GB of memory to give on the machine, {want} wanted")
             time.sleep(2 if asked else 10)
     if was and NOW.get(who) != was and not was[1].startswith("waiting"):      # it waited, and now runs: say again what it does
         doing(who, was[1])
@@ -365,6 +377,7 @@ def step_once(who, name, cmd, logf, mem, limit, cwd, env, slot, jobs, weight, un
         KIDS.discard(p.pid)
     with STARTING:
         STARTED[:] = [x for x in STARTED if x[2] != unit]
+        LIGHT.discard(unit)
     if FORGE and rc == 124:                          # stopped before it could clear its scope
         subprocess.run(["systemctl", "stop", unit], capture_output=True)
     peak, oom = 0, False
@@ -1423,7 +1436,7 @@ def room_for(gs):
     gb = min(MEM_SUM, likely(gs) // 1024 + 1)
     if FORGE:
         with STARTING:
-            if gb > SMALL_GB and ahead():
+            if gb > SMALL_GB and ahead() or len(LIGHT) >= LIGHT_JOBS:
                 return False
             if available_gb() - sum(x for at, x, _ in STARTED if time.time() - at < 30) < FORGE_LEAVE_GB + min(6, gb):
                 return False
@@ -1496,12 +1509,15 @@ def run_shared(src, gs, lg, who, view):
         part = gs[n:n + size]
         if len(part) < 2:
             continue
-        got = run_merged(src, part, lg.with_name(f"{lg.stem}-{n}{lg.suffix}"), who, view)
-        if not got and len(part) > 3:
-            S["fits"][key] = max(2, min(S["fits"].get(key, len(part)), len(part)) // 2)
-            half = len(part) // 2
-            for k, h in enumerate((part[:half], part[half:])):
-                got |= run_merged(src, h, lg.with_name(f"{lg.stem}-{n}-{k}{lg.suffix}"), who, view)
+        try:
+            got = run_merged(src, part, lg.with_name(f"{lg.stem}-{n}{lg.suffix}"), who, view)
+            if not got and len(part) > 3:
+                S["fits"][key] = max(2, min(S["fits"].get(key, len(part)), len(part)) // 2)
+                half = len(part) // 2
+                for k, h in enumerate((part[:half], part[half:])):
+                    got = got | run_merged(src, h, lg.with_name(f"{lg.stem}-{n}-{k}{lg.suffix}"), who, view)
+        except TimeUp:                               # what has ended counts; the caller leaves the rest to the next batch
+            return out
         out |= got
     return out
 
@@ -1702,7 +1718,7 @@ def batch(c, wide=None, asked=False, alone=False):
     checkout(src, c)
     arts = S["emitted"]["commit"] if S["emitted"] else None
     if S["copied"] != rev():
-        with stored():
+        with stored(read=True):
             r = subprocess.run(["rsync", "-rlci", "--no-times", f"--files-from={LOOP / 'outputs'}", f"{ARTS}/", f"{src}/"], capture_output=True, text=True)
         S["copied"] = rev()
     else:
@@ -1895,12 +1911,16 @@ def batch(c, wide=None, asked=False, alone=False):
         if len(gs) > 1:
             got = run_shared(src, gs, d / f"run-{i:03d}-{Path(gs[0]['exes'][0]).name}.log", "tests", view)
         for n, g in enumerate(gs):
-            if g["id"] not in got and over():
-                with LOCK:                   # one by one takes minutes; the newest commit's batch goes first
+            res = got.get(g["id"])
+            try:                             # one by one takes minutes; the newest commit's batch goes first
+                res = res or not over() and MEMORY.run(g["id"], lambda cap: run_gate(src, g, g["exes"], cap, LIGHT_S, d / f"gate-{i:03d}-{n}-{g['name']}.log", "tests", 4, view.at / "sbf", view))
+            except TimeUp:
+                res = None
+            if not res:
+                with LOCK:
                     left[0] -= 1
                     dropped[0] += 1
                 continue
-            res = got.get(g["id"]) or MEMORY.run(g["id"], lambda cap: run_gate(src, g, g["exes"], cap, LIGHT_S, d / f"gate-{i:03d}-{n}-{g['name']}.log", "tests", 4, view.at / "sbf", view))
             long = res.pop("long", False) or res["status"] in ("oom", "timeout") or (g["id"] not in got and res["secs"] > SLOW_S)
             with LOCK:
                 if res["status"] == "oom" and FORGE and not g.get("request"):      # hbox has the memory
@@ -1928,7 +1948,7 @@ def batch(c, wide=None, asked=False, alone=False):
         doing("tests", f"testing {c[:9]}: {len(light)} light gates in {len(work)} runs")
         try:
             # When its time is up, one() leaves what it is given to the next batch: that needs no memory.
-            in_turn(work, one, LIGHT_JOBS, lambda gs: over() or room_for(gs))
+            in_turn(work, one, 4 * LIGHT_JOBS if FORGE else LIGHT_JOBS, lambda gs: over() or room_for(gs))
         finally:
             view and view.drop()
         t["tests"] = time.time() - t0 - sum(t.values())
@@ -1940,9 +1960,10 @@ def batch(c, wide=None, asked=False, alone=False):
         log(f"batch {bid} {c[:9]}: {round(time.time() - t0)}s {t} light {len(light)} slow {len(slow)} swaps {len(swaps)}")
         save()
         doing("tests", "idle")
-    TESTS[0] = threading.Thread(target=finish, daemon=True)
-    TESTS[0].left = left
-    TESTS[0].start()
+    tests = threading.Thread(target=finish, daemon=True)
+    tests.left, tests.over = left, over
+    TESTS[0] = tests
+    tests.start()
     return True
 
 
@@ -2436,8 +2457,8 @@ def relay():
     keep = ST / "relay"
     keep.mkdir(exist_ok=True)
     t0 = time.time()
-    for src, dst, far in ((f"hbox:{a}/artifacts/", f"{keep}/", a), (f"{keep}/", f"dregg-forge:{b}/artifacts/", b)):
-        subprocess.run(["rsync", "-a", "--delete", "--timeout=120", f"--rsync-path=mkdir -p {far}/artifacts && flock {far}/store.lock rsync", src, dst],
+    for src, dst, far, how in ((f"hbox:{a}/artifacts/", f"{keep}/", a, "-s"), (f"{keep}/", f"dregg-forge:{b}/artifacts/", b, "-x")):
+        subprocess.run(["rsync", "-a", "--delete", "--timeout=600", f"--rsync-path=mkdir -p {far}/artifacts && flock {how} -w 500 {far}/store.lock rsync", src, dst],
                        check=True, capture_output=True, timeout=3600)
     ssh("dregg-forge", f"cat > {b}/loop/outputs", ssh("hbox", f"cat {a}/loop/outputs").stdout)
     ssh("dregg-forge", f"cat > {b}/loop/emitted.new && mv {b}/loop/emitted.new {b}/loop/emitted.json", want)
