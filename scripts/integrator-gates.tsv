@@ -657,7 +657,7 @@ census	panzk-voleith	all	-	-	light	-	-
 census	panzk-xorand	all	-	-	light	-	-
 census	panzk-passkey-wasm	all	-	-	light	-	-
 zolean-forgeries	panzk-zkvm	lib	-	zolean::tests:: zolean::search::tests:: zolean::runtime_bundle_ zklean::tests::	light	-	-
-zolean-forgeries	panzk-zkvm	lib	-	zolean::native::tests:: zolean::lean_ffi::	light	-	-
+zolean-forgeries	panzk-zkvm	lib	lean-native	zolean::native::tests:: zolean::lean_ffi::	light	-	-
 zkhol-kernel	panzk-zkvm	lib	-	zkhol:: floor_hol::tests::	light	-	-
 bushel-host	panzk-zkvm	lib	-	bushel_host::tests::	light	-	-
 bushel-host	panzk-zkvm	lib	-	bushel_host::op_bond::tests:: bushel_host::pay_vault::tests::	light	-	-

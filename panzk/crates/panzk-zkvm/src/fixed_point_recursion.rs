@@ -1052,10 +1052,12 @@ fn check_ragged_draws(pad: BinExt) {
     });
     let ends = squeeze_ends(&tap);
     let (outer, inner, gamma) = ragged_points(&tap, &ends, &step, &proof).unwrap();
+    assert_eq!(inner.len(), width);
     let row = 6 + system.transparent_row_vars();
     let mut extracted = Vec::new();
     for (idx, region) in regions.iter().enumerate() {
-        let mut point = inner[idx * width..(idx + 1) * width].to_vec();
+        // Every region's inner point is a prefix of the one inner point.
+        let mut point = inner[..width].to_vec();
         append_word_claims(&mut extracted, &system, &outer[..row], &point, &side_selectors(gamma));
         point.extend_from_slice(&outer[row..row + region.lane_vars]);
         assert_eq!(claims[idx].0, layout.lift(region.seg, &point));
