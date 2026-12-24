@@ -35,7 +35,7 @@ use super::roots::{self, Halves, Roots, Task};
 use super::{
     Body, Digest, opening_of,     BlindBatch, BlindCert, Block, BroadcastTarget, Certificate, Common, DeskState, Effects, KEPT, L1Action, NodeEffect, PeerId, ProverJob, ProverOutput, ReplayState,
     RoleConfig, RpcResponse, SlotProof, Strip, Value, View, Wal, WalRecord, WireMsg, WsEvent, alert, cert_message, decode_hex_exact, digest_of, digest50_framed, json, keep,
-    lane_of_hex, send, signed_by, strip_message, to_all, unhex, why,
+    judged, lane_of_hex, send, signed_by, strip_message, to_all, unhex, why,
 };
 use crate::again::{After, Parts, Script};
 use crate::markets::MarketAct;
@@ -206,6 +206,20 @@ struct Made {
     /// Its batch, if it is not empty, and who waits for it.
     body: Option<Body>,
     waiting: Vec<Waiting>,
+}
+
+/// An action that is not in the draft yet, and the request that brought it.
+struct Waits {
+    req_id: Option<u64>,
+    action: MempoolAction,
+    /// How often its proofs were checked since it began to wait.
+    rounds: u32,
+}
+
+impl Waits {
+    fn new((req_id, action): (Option<u64>, MempoolAction)) -> Self {
+        Waits { req_id, action, rounds: 0 }
+    }
 }
 
 /// A block for which this node gathers votes.
@@ -447,9 +461,9 @@ pub(super) struct Sequencer {
     thoughts: crate::agent::Thoughts,
     reservations: Vec<Reservation>,
     blind: BTreeMap<u32, SealedOrder>,
-    queue: VecDeque<(Option<u64>, MempoolAction)>,
+    queue: VecDeque<Waits>,
     /// Actions whose proofs are being checked beside this node, by the number of the checks.
-    checking: BTreeMap<u64, (Option<u64>, MempoolAction)>,
+    checking: BTreeMap<u64, Waits>,
     flight: Option<Flight>,
     behind: BTreeMap<u64, Sequenced>,
     /// Where the vault takes proofs: which batches settle together.
@@ -788,15 +802,15 @@ impl Sequencer {
         if self.turn.is_some() && !paid && !matches!(a, MempoolAction::ReserveBlindTicket { .. }) {
             out.push(to_all(BroadcastTarget::AllProducers, WireMsg::GossipAction { action: a.clone() }));
         }
-        self.queue.push_back((Some(req_id), a));
+        self.queue.push_back(Waits::new((Some(req_id), a)));
         out.extend(self.take(c)?);
         Ok(out)
     }
 
     /// The proofs of an action are checked: it is the first to be taken now. `None`: they were of something else.
     pub(super) fn on_checked(&mut self, c: &mut Common, id: u64) -> Option<Result<Effects, String>> {
-        let a = self.checking.remove(&id)?;
-        self.queue.push_front(a);
+        let w = self.checking.remove(&id)?;
+        self.queue.push_front(Waits { rounds: w.rounds + 1, ..w });
         Some(self.take(c))
     }
 
@@ -810,23 +824,23 @@ impl Sequencer {
         self.begin(c)?;
         self.full = false;
         let mut held = VecDeque::new();
-        let mut moved: BTreeSet<Root> = self.checking.values().flat_map(|a| touches(&c.env, &a.1)).collect();
-        while let Some((req_id, a)) = self.queue.pop_front() {
+        let mut moved: BTreeSet<Root> = self.checking.values().flat_map(|w| touches(&c.env, &w.action)).collect();
+        while let Some(Waits { req_id, action: a, rounds }) = self.queue.pop_front() {
             let own = touches(&c.env, &a);
             if own.iter().any(|k| moved.contains(k)) || self.checking.len() >= MOST_CHECKING {
                 moved.extend(own);
-                held.push_back((req_id, a));
+                held.push_back(Waits { req_id, action: a, rounds });
                 continue;
             }
             let r = match &a {
                 MempoolAction::ReserveBlindTicket { payer_hex, signature_hex } => self.reserve(c, payer_hex, signature_hex).map(Some),
                 MempoolAction::SubmitBlindOrder { .. } => self.sealed(c, req_id, a.clone()).map(|()| None),
                 _ if c.beside => {
-                    let (r, jobs) = checked::deferring(|| self.act(c, req_id, a.clone()));
+                    let (r, jobs) = judged(rounds, || self.act(c, req_id, a.clone()));
                     if r.is_err() && !jobs.is_empty() {
                         let id = c.next_check();
                         moved.extend(own);
-                        self.checking.insert(id, (req_id, a));
+                        self.checking.insert(id, Waits { req_id, action: a, rounds });
                         out.push(NodeEffect::Check { id, jobs: Checks::of(jobs) });
                         continue;
                     }
@@ -841,7 +855,7 @@ impl Sequencer {
                 Err(e) if e.starts_with(NO_ROOM) && self.draft.as_ref().is_some_and(|d| !d.is_empty()) => {
                     self.full = true;
                     moved.extend(own);
-                    held.push_back((req_id, a));
+                    held.push_back(Waits { req_id, action: a, rounds });
                 }
                 Err(e) => out.extend(tell(req_id, Err(e))),
             }
@@ -1278,7 +1292,7 @@ impl Sequencer {
         let since_ms = self.held_back.as_ref().filter(|u| u.entry == entry).map_or(c.now_ms, |u| u.since_ms);
         for (req_id, action) in self.unmade(out) {
             match entry {
-                Some(_) => self.queue.push_back((req_id, action)),
+                Some(_) => self.queue.push_back(Waits::new((req_id, action))),
                 None => out.extend(tell(req_id, Err(format!("no batch can be made now: {why}")))),
             }
         }
@@ -1302,7 +1316,7 @@ impl Sequencer {
             out.extend(tell(w.req_id, Err(format!("a batch with it could not be proved: {why}"))));
         }
         let again = self.unmade(out);
-        self.queue.extend(again);
+        self.queue.extend(again.into_iter().map(Waits::new));
     }
 
     fn unpromise(&mut self, w: &Waiting) {
@@ -1423,7 +1437,7 @@ impl Sequencer {
         let proof = match proof {
             Ok(p) => p,
             Err(e) => {
-                self.queue.extend(m.waiting.into_iter().map(|w| (w.req_id, w.action)));
+                self.queue.extend(m.waiting.into_iter().map(|w| Waits::new((w.req_id, w.action))));
                 return Err(e);
             }
         };
@@ -1547,7 +1561,7 @@ impl Sequencer {
         }
         if t.mine.as_ref().is_some_and(|m| !k.holds(m.0, &m.1)) || !self.level(c) && self.draft.is_some() {
             let waiting = self.unmade(&mut out);
-            self.queue.extend(waiting);
+            self.queue.extend(waiting.into_iter().map(Waits::new));
         }
         out.extend(self.take(c)?);
         out.extend(self.call(c)?);
@@ -1621,7 +1635,7 @@ impl Sequencer {
         let taken: BTreeMap<Vec<u8>, usize> = items.iter().enumerate().map(|(i, x)| (of(&x.action), i)).collect();
         let mut waiting = vec![];
         let mut all = self.unmade(out);
-        all.extend(std::mem::take(&mut self.queue));
+        all.extend(std::mem::take(&mut self.queue).into_iter().map(|w| (w.req_id, w.action)));
         for (req_id, action) in all {
             let desk = desks(&action);
             let w = |item| Waiting { req_id, action: action.clone(), item, own: None, at_risk: 0, promised: false, desk };
@@ -1629,7 +1643,7 @@ impl Sequencer {
                 (Some(i), _) => waiting.push(w(Some(*i))),
                 (None, Some(o)) if blind.orders.contains(&o) => waiting.push(w(None)),
                 (None, Some(_)) => out.extend(tell(req_id, Err("the batch of its round is locked without it: seal it for the next".into()))),
-                (None, None) => self.queue.push_back((req_id, action)),
+                (None, None) => self.queue.push_back(Waits::new((req_id, action))),
             }
         }
         Ok(waiting)
@@ -1688,7 +1702,7 @@ impl Sequencer {
             return Ok(out);
         }
         let waiting = self.unmade(&mut out);
-        self.queue.extend(waiting);
+        self.queue.extend(waiting.into_iter().map(Waits::new));
         let seq = state.seq;
         // What this node made and promised before is settled, or the batches after it would not be there.
         self.behind.clear();
@@ -2518,7 +2532,7 @@ impl Sequencer {
             }
             WireMsg::GossipAction { action } if matches!(from, PeerId::Producer(_)) && self.turn.is_some() => {
                 if self.queue.len() < MOST_WAITING {
-                    self.queue.push_back((None, action));
+                    self.queue.push_back(Waits::new((None, action)));
                 }
                 self.take(c)
             }
@@ -2558,7 +2572,36 @@ impl Sequencer {
 
 #[cfg(test)]
 mod apart {
+    use super::super::{ROUNDS, checked, judged};
     use super::first_bad;
+
+    /// Something that asks for the check of another proof each time that it is judged still comes to an end, and to the answer that its proof has.
+    #[test]
+    fn what_asks_for_another_check_each_time_gets_an_answer() {
+        for good in [true, false] {
+            let r = if good { Ok(()) } else { Err("no good".to_string()) };
+            let mut made = 0u32;
+            let mut pass = |rounds| {
+                judged(rounds, || {
+                    made += 1;
+                    let (now, later) = (r.clone(), r.clone());
+                    checked::once(checked::key("another each time", &[&[u8::from(good)], &made.to_le_bytes()]), || now, || Box::new(|| later))?;
+                    checked::none_waits()
+                })
+            };
+            let mut rounds = 0;
+            let answer = loop {
+                let (r, jobs) = pass(rounds);
+                if jobs.is_empty() {
+                    break r;
+                }
+                assert_eq!(r, Err(checked::WAITS.into()));
+                jobs.into_iter().for_each(checked::Job::run);
+                rounds += 1;
+            };
+            assert_eq!((answer, rounds, made), (r, ROUNDS, ROUNDS + 1));
+        }
+    }
 
     /// However many there are and whichever spoils the batch, it is that one and no other, and it takes few batches to find.
     #[test]

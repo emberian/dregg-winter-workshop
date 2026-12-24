@@ -227,6 +227,12 @@ impl Checks {
 /// Times that one message may ask for more checks. One whose proofs are good asks once: a pass comes to all of them. After one that is not, what follows it may be another statement, with a check of its own.
 const ROUNDS: u32 = 64;
 
+/// Judge what somebody sent with `f`: what comes of it and, when it has proofs that nobody has checked, their checks, and then it is to be judged again. After [`ROUNDS`] passes `f` makes its checks itself,
+/// so there is an end and an answer whatever it is that asks for another check each time.
+fn judged<R>(rounds: u32, f: impl FnOnce() -> R) -> (R, Vec<Job>) {
+    if rounds < ROUNDS { checked::deferring(f) } else { (checked::here(f), vec![]) }
+}
+
 type Effects = Vec<NodeEffect>;
 
 /// The opening of a blind batch's ciphertexts, which whoever has the batch makes again.
@@ -1707,7 +1713,7 @@ impl NodeCore {
             NodeIn::ClientRpc { req, .. } => matches!(req, RpcRequest::JudgeVerifier { .. } | RpcRequest::JudgeImprovement { .. }),
             _ => false,
         };
-        if !(waits && self.common.beside && rounds < ROUNDS) {
+        if !(waits && self.common.beside) {
             return self.step(input);
         }
         // Whoever waits for the answer sends it again and again meanwhile.
@@ -1715,7 +1721,7 @@ impl NodeCore {
             return Ok(vec![]);
         }
         let again = input.clone();
-        let (r, jobs) = checked::deferring(|| self.step(input));
+        let (r, jobs) = judged(rounds, || self.step(input));
         match r {
             // Whatever came of it, it is not known yet, and nobody is told.
             _ if !jobs.is_empty() => {
