@@ -535,7 +535,7 @@ FORS: covered forgery positions
 leanSPHINCS: FORS forgery position within 2^24 signatures
   theorem: Dsig.ConcreteSecurity.LeanSphincs.fors_forgery_covered_bits
   for all: (q : Nat) (sel : List Nat → Nat → List Nat)
-  given: q ≤ 2 ^ 24
+  given: q ≤ 2 ^ LeanSphincs.logMaxSignatures
   proved: forsCoverCount LeanSphincs.forsKeys (2 ^ LeanSphincs.forsHeight) LeanSphincs.forsTrees q sel * 2 ^ 129 ≤ LeanSphincs.forsKeys ^ (q + 1) * (2 ^ LeanSphincs.forsHeight) ^ LeanSphincs.forsTrees
   named hypotheses: none
   axioms: std
