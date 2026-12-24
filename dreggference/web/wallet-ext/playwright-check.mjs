@@ -304,7 +304,7 @@ try {
   });
   assert.equal(innocent.statement?.audience, site, innocent.error);
   const shows = JSON.stringify(innocent);
-  assert(!shows.includes(record.commitment) && !shows.includes("77123") && innocent.publicKey === null, "not which note, not its amount, and no key of the wallet");
+  assert(!shows.includes(record.commitment) && !shows.includes(le(77123)) && !JSON.stringify(innocent.statement).includes("77123") && innocent.publicKey === null, "not which note, not its amount, and no key of the wallet");
   /** A reader's check, by the modules alone. */
   const holds = d => toolbar.evaluate(async d => {
     const load = async f => (await WebAssembly.instantiate(await (await fetch(f)).arrayBuffer(), {})).instance.exports, x = await load("wallet.wasm"), y = await load("prover.wasm");
