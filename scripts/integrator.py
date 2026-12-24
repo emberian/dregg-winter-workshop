@@ -2342,6 +2342,9 @@ def away_loop(who):
                     ends(gid, j["commit"], res | {"status": "timeout"})
                     S["home"].append(gid)
             else:
+                if res["status"] in ("green", "red") and res["peak"]:
+                    with LOCK:                       # an estimate from a run that was stopped once kept 29 GB for a test of 0.3
+                        S["need"][gid] = max(res["peak"], 300)
                 settled(gid, j, res | {"on": AWAY})
         except Lost as x:
             log(f"{AWAY}: {x}")
