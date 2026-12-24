@@ -289,11 +289,11 @@ impl Shielded {
         short(&self.account.0)
     }
 
-    /// The payment of `out` lamports of a note in the ledger's transaction `tx`, of which `effects` say what it is for.
+    /// The payment of `out` lamports of a note in the ledger's transaction `tx`, of which `effects` say what it is for. It goes to no venue that asks for a credential.
     pub fn pay(&self, out: u64, tx: &Root, title: &'static str, mut effects: Vec<Effect>, pins: &Pins, me: &Account, keys: &NoteKeys) -> Result<Plan, String> {
         let at = self.scope(pins)?;
         let binding = pay_binding(&at, tx, out);
-        let mine = self.pick(keys, &at, 0, out, &[])?;
+        let mine = self.pick(keys, &at, 0, out, &[], None)?;
         let (change, change_record) = Fresh { keys, of: [&mine.nullifier, &binding, &[]] }.change(0, mine.owned.note.amount - out)?;
         let made = exit_notes(&mine.owned, out, change).ok_or("more than the note has")?;
         let tree = self.tree().ok_or("the account's notes are no tree")?;
@@ -301,7 +301,7 @@ impl Shielded {
         effects.push(spends(0, &mine, out));
         effects.extend(self.about(&me.public_key.0));
         let public = Public { offer: None, until: None, payout: None, change: change_record, nullifier: Hex(mine.nullifier), root: Hex(spending.root) };
-        Ok(Plan { title, effects, public, profile: self.profile.of(), spending })
+        Ok(Plan { title, effects, public, profile: self.profile.of(), spending, gate: None })
     }
 }
 

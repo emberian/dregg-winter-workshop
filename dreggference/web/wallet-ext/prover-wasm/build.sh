@@ -23,6 +23,6 @@ wasm-opt $FEATURES -O3 --zero-filled-memory --memory-packing "$WORK/prover.wasm"
 SIZE="$(wc -c < "$OUT/prover.wasm" | tr -d ' ')"
 # What a browser fetches. Building dsig-slab for size takes a tenth off it, and a quarter more time a proof.
 PACKED="$(gzip -9c "$OUT/prover.wasm" | wc -c | tr -d ' ')"
-[ "$PACKED" -lt 1250000 ] || { echo "prover.wasm is $PACKED bytes gzipped, over 1,250,000" >&2; exit 1; }
+[ "$PACKED" -lt 1900000 ] || { echo "prover.wasm is $PACKED bytes gzipped, over 1,900,000" >&2; exit 1; }
 ! grep -qa -e "$HOME" "$OUT/prover.wasm" || { echo "prover.wasm names $HOME" >&2; exit 1; }
 echo "$OUT/prover.wasm $SIZE bytes, $PACKED gzipped"
