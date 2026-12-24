@@ -854,7 +854,7 @@ def build(src, commit, gates, d, crates, ws, last):
             cmd = f"cargo test{quick} --locked --no-run --timings --message-format=json-render-diagnostics " + " ".join(map(shlex.quote, sel)) + f" > {lg}.json"
             rc, s, pk, killed = step("batch", "build", cmd, lg, BUILD_MEM, 2 * 3600, src,
                                 BUILD_ENV | {"RUSTC_WRAPPER": str(LOOP / "rustc-leaf"), "CARGO_TARGET_DIR": str(GATE / ("target" if man == "Cargo.toml" else "target-standalone"))},
-                                "integ-build" if man == "Cargo.toml" else "integ-build2", jobs, weight=(100 if testing() else 400) if FORGE else None)
+                                "integ-build" if man == "Cargo.toml" else "integ-build2", jobs, weight=(100 if testing() else 400) if FORGE else 250)
             secs, peak = secs + s, max(peak, pk)
             if not Path(f"{lg}.json").exists():
                 raise RuntimeError("cargo did not start: " + lg.read_text(errors="replace")[-300:])
