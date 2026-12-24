@@ -1,8 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Numbers and bytes as people read them.
-import { unhex } from "../wallet-ext/src/wire";
-
-export { base58, units } from "../wallet-ext/src/wire";
+export { Reader, base58, concat, units } from "../wallet-ext/src/wire";
 
 export function decimal(n: bigint, places: number): string {
   const digits = (n < 0n ? -n : n).toString().padStart(places + 1, "0"), cut = digits.length - places;
@@ -35,25 +33,3 @@ export const round = (n: number | bigint | string) => { const x = Number(n); ret
 
 /** About how long, for somebody who waits. */
 export const about = (seconds: number) => seconds < 90 ? `about ${Math.ceil(seconds / 5) * 5} seconds` : `about ${Math.round(seconds / 60)} minutes`;
-
-export function concat(parts: readonly Uint8Array[]): Uint8Array<ArrayBuffer> {
-  const out = new Uint8Array(parts.reduce((n, p) => n + p.length, 0));
-  let at = 0;
-  for (const p of parts) { out.set(p, at); at += p.length; }
-  return out;
-}
-
-/** Bytes in hex, read in order. */
-export class Reader {
-  readonly #b: Uint8Array; readonly #v: DataView; at = 0;
-  constructor(hex: string) { this.#b = unhex(hex); this.#v = new DataView(this.#b.buffer); }
-  take(n: number): Uint8Array {
-    if (this.at + n > this.#b.length) throw new Error("The node's answer is cut short.");
-    return this.#b.subarray(this.at, this.at += n);
-  }
-  hex(n: number): string { return Array.from(this.take(n), x => x.toString(16).padStart(2, "0")).join(""); }
-  u8(): number { return this.take(1)[0]!; }
-  u32(): number { const at = this.at; this.take(4); return this.#v.getUint32(at, true); }
-  u64(): bigint { const at = this.at; this.take(8); return this.#v.getBigUint64(at, true); }
-  get left(): number { return this.#b.length - this.at; }
-}

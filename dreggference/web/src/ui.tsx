@@ -2,6 +2,7 @@
 // The few parts that every view is made of.
 import { type Accessor, For, type JSX, Show, createEffect, createSignal } from "solid-js";
 import { encode } from "uqr";
+import { eitherWay } from "../wallet-ext/src/wire";
 import { said, short } from "./format";
 
 export const good = <T,>(x: T | { error: string } | undefined): T | undefined => x !== null && typeof x === "object" && "error" in x ? undefined : x as T | undefined;
@@ -37,7 +38,7 @@ export function Field(p: { name: string; unit?: string; value: string; set: (v: 
   return <label class="field"><span>{p.name}</span><span class="box">
     <Show when={p.area} fallback={<input type="text" value={p.value} placeholder={p.placeholder ?? ""} inputmode={p.numeric ? "decimal" : "text"} autocomplete="off" autocapitalize="off" spellcheck={false} onInput={e => p.set(e.currentTarget.value)} />}>
       <textarea rows={2} value={p.value} placeholder={p.placeholder ?? ""} autocomplete="off" autocapitalize="off" spellcheck={false} onInput={e => p.set(e.currentTarget.value)} /></Show>
-    <Show when={p.unit}><em>{p.unit}</em></Show></span><Show when={p.help}><small>{p.help}</small></Show></label>;
+    <Show when={p.unit}><em>{p.unit}</em></Show></span><Show when={p.numeric && eitherWay(p.value)} fallback={<Show when={p.help}><small>{p.help}</small></Show>}>{why => <small role="alert">{why()}</small>}</Show></label>;
 }
 
 /** The sign of what an amount is of. */
@@ -50,7 +51,8 @@ export function Sum(p: { name: string; of: string; value: string; set?: (v: stri
   return <div class="sum" classList={{ answers: !p.set }}><div class="sum-top"><span>{p.name}</span><Show when={p.has !== undefined}><small>{p.has}</small></Show>
     <Show when={p.set && p.most !== undefined && p.most > 0n}><button type="button" class="mini" onClick={() => part(p.most! / 2n)}>Half</button><button type="button" class="mini" onClick={() => part(p.most!)}>Max</button></Show></div>
     <div class="sum-row"><Show when={p.set} fallback={<output aria-label={p.label ?? p.name}><Show when={!p.coming} fallback={<span class="skeleton" aria-label="Asking the pool" />}>{p.value || "0"}</Show></output>}>
-      <input type="text" aria-label={p.label ?? p.name} value={p.value} placeholder="0" inputmode="decimal" autocomplete="off" spellcheck={false} onInput={e => p.set!(e.currentTarget.value.replace(",", "."))} /></Show><Token of={p.of} /></div></div>;
+      <input type="text" aria-label={p.label ?? p.name} value={p.value} placeholder="0" inputmode="decimal" autocomplete="off" spellcheck={false} onInput={e => p.set!(e.currentTarget.value)} /></Show><Token of={p.of} /></div>
+    <Show when={p.set && eitherWay(p.value)}>{why => <p class="outcome" role="alert" data-is="failed">{why()}</p>}</Show></div>;
 }
 /** Between two amounts: give what was got, and get what was given. */
 export const Turn = (p: { turn: () => void }) => <button type="button" class="turn" aria-label="Turn it around" onClick={() => p.turn()}><svg viewBox="0 0 20 20" width="18" height="18" aria-hidden="true"><path d="M7 4v12M7 16l-3-3M7 16l3-3M13 16V4M13 4l-3 3M13 4l3 3" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" /></svg></button>;

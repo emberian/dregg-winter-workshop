@@ -5,7 +5,7 @@ import { test } from "node:test";
 import { U64, actionJson, baseUrl, words } from "../src/node.ts";
 import { backupOf } from "../src/vault.ts";
 import { Wallet, readNetwork } from "../src/wallet.ts";
-import { address32, units } from "../src/wire.ts";
+import { address32, eitherWay, units } from "../src/wire.ts";
 
 test("an action keeps every digit of its numbers", () => {
   const key = "ffffffffffffffff" + "0100000000000000" + "00".repeat(15) + "80";
@@ -16,6 +16,9 @@ test("an action keeps every digit of its numbers", () => {
 test("an amount has a point or a comma, and is refused where the two readings differ", () => {
   for (const [text, n] of [["0.5", 500n], ["0,5", 500n], [" 12,25 ", 12250n], ["0,125", 125n], ["1.500", 1500n], ["7", 7000n]]) assert.equal(units(text, 3), n, text);
   for (const bad of ["1,500", "1,500.5", "1.2,3", ",5", "5,", "-1", "0.0005", ""]) assert.equal(units(bad, 3), undefined, bad);
+  // Whoever typed it is told why, and nobody else.
+  assert.match(eitherWay("1,500"), /1500 or 1\.5:/);
+  for (const plain of ["1.500", "0,125", "1,50", "1500", ""]) assert.equal(eitherWay(plain), undefined, plain);
 });
 
 test("an address has one spelling", () => {

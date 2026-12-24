@@ -105,6 +105,14 @@ try {
 
   await page.getByRole("button", { name: "Concentrated pool", exact: true }).click();
   await panel("Trade with the pool").getByText(/^1 SOL = [\d.]+ tUSD$/).waitFor();
+  // A comma with three digits after it is a thousand to one reader and a thousandth to another: the page says so, and offers nothing for it.
+  const give = panel("Trade with the pool").locator(".sum input"), typed = await give.inputValue();
+  await give.fill("1,500");
+  await panel("Trade with the pool").getByText('Write 1500 or 1.5').waitFor();
+  assert.equal(await give.inputValue(), "1,500");
+  await panel("Trade with the pool").getByRole("button", { name: "Place the order" }).click();
+  await panel("Trade with the pool").getByText("Enter an amount above zero.").waitFor();
+  await give.fill(typed);
   await said(panel("Trade with the pool"), "Place the order", /^Filled: 2\d\d\.\d+ tUSD\.$/);
   await panel("One proof for everybody's orders").getByText(/Your last batch: 1 order, proved in/).waitFor();
   await shot("pool");
