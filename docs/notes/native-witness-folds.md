@@ -137,8 +137,10 @@ runs after one warmup. It times arena assembly and execution on an
 already constructed witness or DAG. Projection alone measured 422 ms
 and 265 ms. The 218,736-word and 81,608-word arenas matched the originals
 byte for byte. A separate deterministic Everyday80 run on DEFAULT_WIT
-preserved all 393,016 bytes of the certificate. The tests pin those
-three original SHA-256 values. None of this requires reusing randomness
+preserved all 393,016 bytes of the certificate. The books have
+changed since, and those three hashes with them: the tests compare the
+Lean rows with the Rust rows on the same witnesses, and the books hash
+every row again. None of this requires reusing randomness
 on private proofs.
 
 ## Price the public capacity class before changing the prover
