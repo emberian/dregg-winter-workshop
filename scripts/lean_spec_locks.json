@@ -39,7 +39,7 @@
     "panzk/lean/PanZk/Bushel/PrefixUmem.lean": "5082e96404d87779af154e673eafc1c81040034dc667cfd7fc1db3ae9a4c3a11",
     "panzk/lean/PanZk/Bushel/RefinementContract.lean": "9fb2aebd50918784ce9796551f68f647261f2645d1f2373e0a3c9ea2aa9a81c0",
     "panzk/lean/PanZk/Bushel/UmemPcm.lean": "7658c070a7d2ac0eb088d4f93a884b21fc9179d68762a8b6eade3380009f12c1",
-    "panzk/lean/PanZk/Zkvm/ExecLookup.lean": "685c96b3d34b5556e7e46d9df9cf6a00aca6c2f6a19d69ca53a26501e6529a32",
+    "panzk/lean/PanZk/Zkvm/ExecLookup.lean": "efde0e131ef7914e80290fef07191058e68a974e6246d2d8ac82e8e931e5a4de",
     "panzk/lean/PanZk/Zkvm/SemVmFuelDescent.lean": "7f645599dd11f472df7ddd2cbed2d4ba88c20777105a47c86085cd09778a5498",
     "panzk/lean/PanZk/Zkvm/SemVmRefine.lean": "ca89c1ee15e8af7a6507623b038b921bfaa63eb3d4c80b56ee38d9defea2f939",
     "panzk/lean/PanZk/Zkvm/SemVmRefineCanaries.lean": "7c805ecbd3c1cddc060203501643e7140fa113db8093372ad0a4fc9f03f1a961"
