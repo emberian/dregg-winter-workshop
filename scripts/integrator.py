@@ -33,6 +33,7 @@ import concurrent.futures as cf
 import contextlib
 import fcntl
 import hashlib
+import itertools
 import json
 import os
 import re
@@ -222,6 +223,9 @@ def free_gb():
     return v.f_bavail * v.f_frsize >> 30
 
 
+UNITS = itertools.count(1)
+
+
 def step(who, name, cmd, logf, mem, limit, cwd, env=None, slot=None, jobs=8, weight=None):
     """Run a bash command under swarm-build (in a reserved build slot when one is named, at
     another CPU weight than a lane's 50 when one is given). Returns (rc, seconds, peak MiB, killed at its cap)."""
@@ -231,12 +235,17 @@ def step(who, name, cmd, logf, mem, limit, cwd, env=None, slot=None, jobs=8, wei
     logf.parent.mkdir(parents=True, exist_ok=True)
     inner = ('cg=/sys/fs/cgroup$(cut -d: -f3 /proc/self/cgroup); '
              + (f'systemctl {"" if FORGE else "--user "}set-property --runtime "${{cg##*/}}" CPUWeight={weight}; ' if weight else "") + 'bash -c "$1"; rc=$?; '
-             'cat "$cg/memory.peak" > "$2.peak" 2>/dev/null; grep "^oom_kill " "$cg/memory.events" > "$2.oom" 2>/dev/null; exit $rc')
+             'cat "$cg/memory.peak" > "$2.peak" 2>/dev/null; grep "^oom_kill " "$cg/memory.events" > "$2.oom" 2>/dev/null; '
+             # What the command left running (a test's servers, when it was stopped) is in this step's own scope and nowhere
+             # else. Any other group, as a login session's, is left alone.
+             'case "${cg##*/}" in run-*.scope|dwwinteg-*.scope) for p in $(cat "$cg/cgroup.procs"); do '
+             '[ "$p" = $$ ] || kill -9 "$p" 2>/dev/null; done ;; esac; exit $rc')
     argv = ["swarm-build", "bash", "-c", inner, "_", cmd, str(logf)]
     if FORGE:
         # swarm-build needs root's user manager, which ends with the last login there. The same scope from the
         # system manager, in a slice of the loop's own whose limit covers all of it (run() sets it).
-        argv = ["systemd-run", "--scope", "--quiet", f"--slice={SLICE}", "-p", f"MemoryMax={mem}", "-p", "MemorySwapMax=0", "-p", "CPUWeight=50",
+        unit = f"dwwinteg-{os.getpid()}-{next(UNITS)}.scope"
+        argv = ["systemd-run", "--scope", "--quiet", f"--unit={unit}", f"--slice={SLICE}", "-p", f"MemoryMax={mem}", "-p", "MemorySwapMax=0", "-p", "CPUWeight=50",
                 "--", "nice", "-n", "15"] + argv[1:]
     if slot:
         argv = [f"{os.environ['HOME']}/.local/bin/swarm-slot", "--lane", "integrator", "--slot", slot, "--jobs", str(jobs)] + argv
@@ -257,6 +266,8 @@ def step(who, name, cmd, logf, mem, limit, cwd, env=None, slot=None, jobs=8, wei
                 p.wait()
             rc = 124
         KIDS.discard(p.pid)
+    if FORGE and rc == 124:                          # stopped before it could clear its scope
+        subprocess.run(["systemctl", "stop", unit], capture_output=True)
     peak, oom = 0, False
     try:
         peak = int(Path(f"{logf}.peak").read_text()) >> 20
@@ -1594,6 +1605,7 @@ def run():
         shutil.rmtree(ROOT / "tmp", ignore_errors=True)
         (ROOT / "tmp").mkdir()
         os.environ["TMPDIR"] = str(ROOT / "tmp")           # its /tmp is memory
+        subprocess.run(["systemctl", "stop", SLICE], check=True)      # what the last loop left in it; this process is not in it
         subprocess.run(["systemctl", "set-property", "--runtime", SLICE, "MemoryMax=20G", "MemorySwapMax=0"], check=True)
     os.environ["PATH"] = ":".join(f"{os.environ['HOME']}/{p}" for p in (".cargo/bin", ".elan/bin", ".local/bin", ".foundry/bin",
                                   ".local/share/solana/install/active_release/bin")) + ":" + os.environ["PATH"]
