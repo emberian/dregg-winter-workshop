@@ -178,6 +178,18 @@ if [ $BUILD = 1 ]; then
   for q in "${projects[@]}"; do
     seen=0; for p in "${ordered[@]}"; do [ "$p" = "$q" ] && seen=1; done; [ $seen = 1 ] || ordered+=("$q")
   done
+  # What the builds take from the network comes first, and is asked for again: a repository that does not answer for a minute costs that minute, and not the project whose turn it is an hour from now.
+  fetched() { # directory, command...
+    local d=$1 n; shift
+    for n in 1 2 3 4 5 6; do
+      (cd "$REPO/$d" && "$@") > "$LOGS/fetch.log" 2>&1 && return
+      echo "emit-all: $* in $d: not fetched, try $n of 6: $(grep -m1 -i error "$LOGS/fetch.log")" >&2
+      [ $n = 6 ] || sleep $((10 * n))
+    done
+    echo "emit-all: nothing is built, because $d lacks what it is built with (log $LOGS/fetch.log). Run it again when the network answers" >&2; exit 1
+  }
+  for p in "${ordered[@]}"; do fetched "$p" lake resolve-deps; done
+  if [[ " ${K[*]} " == *" cmd "* ]]; then fetched . cargo fetch --locked; fi
   for p in "${ordered[@]}"; do
     exes=()
     for i in "${!N[@]}"; do
