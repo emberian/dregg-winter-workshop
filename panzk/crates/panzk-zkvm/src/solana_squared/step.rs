@@ -48,8 +48,8 @@ pub mod last_wire;
 pub mod settle;
 pub mod span;
 pub mod stuck;
+mod tree;
 
-use std::collections::{BTreeMap, HashMap};
 use std::sync::OnceLock;
 
 use dsig_binfield::{BinZkProfile, Destination};
@@ -58,6 +58,7 @@ use dsig_solana_wire::ledger_run::{self as wire, Crossing, EMPTY_DATA, carried, 
 
 use claims::{Claim, EvItem};
 pub use keys::{Keys, Signature, sig_ok};
+use tree::Tree;
 
 use super::{Account, Balances, Digest, NATIVE, VkAccount};
 use crate::bushel_host::digest50;
@@ -134,46 +135,6 @@ fn place(k: &Root) -> u64 {
     k[0] & ((1 << DEPTH) - 1)
 }
 
-// --- Trees ---
-
-/// A tree of [`DEPTH`] levels, all but the nodes over its leaves the empty tree's.
-#[derive(Clone, Debug, Default)]
-struct Tree {
-    nodes: HashMap<(u8, u64), Root>,
-}
-
-/// The roots of empty trees of `0..=DEPTH` levels.
-fn empty(level: usize) -> Root {
-    static E: OnceLock<Vec<Root>> = OnceLock::new();
-    E.get_or_init(|| std::iter::successors(Some(ZERO), |x| Some(h(*x, *x))).take(DEPTH + 1).collect())[level]
-}
-
-impl Tree {
-    fn node(&self, level: usize, i: u64) -> Root {
-        self.nodes.get(&(level as u8, i)).copied().unwrap_or_else(|| empty(level))
-    }
-
-    fn root(&self) -> Root {
-        self.node(DEPTH, 0)
-    }
-
-    fn siblings(&self, i: u64) -> Vec<Root> {
-        (0..DEPTH).map(|l| self.node(l, (i >> l) ^ 1)).collect()
-    }
-
-    /// Set leaf `i`, and return the siblings on its path.
-    fn put(&mut self, i: u64, v: Root) -> Vec<Root> {
-        let sibs = self.siblings(i);
-        let mut x = v;
-        for (l, s) in sibs.iter().enumerate() {
-            self.nodes.insert((l as u8, i >> l), x);
-            x = if i >> l & 1 == 1 { h(*s, x) } else { h(x, *s) };
-        }
-        self.nodes.insert((DEPTH as u8, 0), x);
-        sibs
-    }
-}
-
 // --- Records ---
 
 /// Lean `portW`, of balances the program keeps: lamports first, and one other asset at most.
@@ -207,10 +168,10 @@ fn record(k: &Root, a: &Account) -> Option<[Root; 6]> {
 /// The ledger, as its operator holds it.
 #[derive(Clone, Debug, Default)]
 pub struct Ledger {
-    accounts: BTreeMap<Root, Account>,
-    acc: Tree,
-    done: Tree,
-    registry: Tree,
+    /// The accounts, each under the digest of its record.
+    acc: Tree<(Root, Account)>,
+    done: Tree<()>,
+    registry: Tree<()>,
     /// Lamports the parent holds for this ledger.
     pub vault: u64,
     pub fees: u64,
@@ -241,34 +202,41 @@ impl From<SemVmError> for StepError {
 
 impl Ledger {
     pub fn get(&self, k: &Root) -> Option<&Account> {
-        self.accounts.get(k)
+        self.near(k).filter(|e| e.0 == *k).map(|e| &e.1)
     }
 
+    /// The account at the place of `k`, whichever it is.
+    fn near(&self, k: &Root) -> Option<&(Root, Account)> {
+        self.acc.get(place(k))
+    }
+
+    /// The accounts in the order of their keys.
     pub fn accounts(&self) -> impl Iterator<Item = (&Root, &Account)> {
-        self.accounts.iter()
+        let mut l: Vec<_> = self.acc.leaves().into_iter().map(|(_, _, (k, a))| (k, a)).collect();
+        l.sort_unstable_by_key(|e| e.0);
+        l.into_iter()
     }
 
     /// Whether the transaction is done.
     pub fn is_done(&self, tx: &Root) -> bool {
-        self.done.node(0, place(tx)) == *tx
+        self.done.leaf(place(tx)) == *tx
     }
 
     /// Set the account at `k`; its path's siblings, and the leaf before.
     fn put(&mut self, k: Root, a: Account) -> Result<(Vec<Root>, Root), StepError> {
         let leaf = chain(&record(&k, &a).ok_or(StepError::Shape("an account"))?);
-        let old = self.acc.node(0, place(&k));
-        if old != ZERO && !self.accounts.contains_key(&k) {
+        if self.near(&k).is_some_and(|e| e.0 != k) {
             return Err(StepError::Place);
         }
-        self.accounts.insert(k, a);
-        Ok((self.acc.put(place(&k), leaf), old))
+        let old = self.acc.leaf(place(&k));
+        Ok((self.acc.put(place(&k), leaf, (k, a)), old))
     }
 
-    fn mark(tree: &mut Tree, x: Root) -> Result<Vec<Root>, StepError> {
-        if tree.node(0, place(&x)) != ZERO || x == ZERO {
+    fn mark(tree: &mut Tree<()>, x: Root) -> Result<Vec<Root>, StepError> {
+        if tree.leaf(place(&x)) != ZERO || x == ZERO {
             return Err(StepError::Place);
         }
-        Ok(tree.put(place(&x), x))
+        Ok(tree.put(place(&x), x, ()))
     }
 
     /// A ledger's first accounts and registered keys. Batches change it after that.
@@ -278,7 +246,7 @@ impl Ledger {
             if super::net(&a.holds(), NATIVE) != 0 {
                 return Err(StepError::Shape("an account that holds what no deposit brought"));
             }
-            if l.accounts.contains_key(&k) {
+            if l.get(&k).is_some() {
                 return Err(StepError::Place);
             }
             if let Account::Mint { asset, .. } = &a {
@@ -311,7 +279,7 @@ impl Ledger {
 
     /// What opens the record of the account at `k` under the ledger's state ([`dsig_solana_wire::wind_out::account`]).
     pub(super) fn opening(&self, k: &Root) -> Option<Vec<u8>> {
-        let rec = record(k, self.accounts.get(k)?)?;
+        let rec = record(k, self.get(k)?)?;
         let state = [self.done.root(), self.registry.root(), [self.vault, self.fees, self.slot, self.bond_pool]];
         let words = [&state[..], &rec, &self.acc.siblings(place(k))].concat();
         Some(words.as_flattened().iter().flat_map(|w| w.to_le_bytes()).collect())
@@ -350,19 +318,18 @@ impl Ledger {
         for v in [self.vault, self.fees, self.inbox, self.slot, self.bond_pool] {
             out.extend(v.to_le_bytes());
         }
-        out.extend((self.accounts.len() as u32).to_le_bytes());
-        for (k, a) in &self.accounts {
+        let accounts: Vec<_> = self.accounts().collect();
+        out.extend((accounts.len() as u32).to_le_bytes());
+        for (k, a) in accounts {
             put_root(&mut out, k);
             let ab = a.to_bytes();
             out.extend((ab.len() as u32).to_le_bytes());
             out.extend(ab);
         }
         for tree in [&self.done, &self.registry] {
-            let mut leaves: Vec<(u64, Root)> =
-                tree.nodes.iter().filter_map(|(&(lvl, idx), &val)| (lvl == 0 && val != ZERO).then_some((idx, val))).collect();
-            leaves.sort_by_key(|e| e.0);
+            let leaves = tree.leaves();
             out.extend((leaves.len() as u32).to_le_bytes());
-            for (idx, val) in leaves {
+            for (idx, val, ()) in leaves {
                 out.extend(idx.to_le_bytes());
                 put_root(&mut out, &val);
             }
@@ -407,7 +374,7 @@ impl Ledger {
             for _ in 0..n_leaves {
                 let idx = take_u64(&mut b)?;
                 let val = take_root(&mut b)?;
-                tree.put(idx, val);
+                tree.put(idx, val, ());
             }
         }
         (b.is_empty() && l.root() == expected_root).then_some(l)
@@ -572,13 +539,13 @@ impl Batch {
         if lamports >= LIMIT {
             return Err(amount);
         }
-        let taken = |a: &Self| a.ledger.acc.node(0, place(&to)) != ZERO;
+        let taken = |a: &Self| a.ledger.acc.leaf(place(&to)) != ZERO;
         match self.ledger.get(&to).cloned() {
             None if taken(self) => {
                 if self.exits.len() >= dsig_solana_wire::bridge_vault::MAX_EXITS {
                     return Err(StepError::Shape("more exits than a settlement records"));
                 }
-                let (k, a) = self.ledger.accounts.iter().find(|e| place(e.0) == place(&to)).expect("the account at a taken place");
+                let (k, a) = self.ledger.near(&to).expect("the account at a taken place");
                 let rec = record(k, a).ok_or(StepError::Shape("an account"))?;
                 let sibs = self.ledger.acc.siblings(place(&to));
                 self.tag(13);
@@ -639,7 +606,7 @@ impl Batch {
     fn wallet_at(&self, key: &Root) -> Result<Option<u64>, StepError> {
         match self.ledger.get(key) {
             Some(Account::Svm { lamports, token: None, data }) if *data == wide(&EMPTY_DATA) => Ok(Some(*lamports)),
-            None if self.ledger.acc.node(0, place(key)) == ZERO => Ok(None),
+            None if self.ledger.acc.leaf(place(key)) == ZERO => Ok(None),
             _ => Err(StepError::Place),
         }
     }
@@ -712,7 +679,7 @@ impl Batch {
             Account::Svm { lamports: l, .. } | Account::Mint { lamports: l, .. } => *l = l.checked_add(lamports).filter(|v| *v < LIMIT).ok_or(amount)?,
             Account::Vk(_) => return Err(StepError::Shape("a call paid for by an account of a key")),
         }
-        if lamports >= LIMIT || (was.is_none() && self.ledger.acc.node(0, place(&to)) != ZERO) {
+        if lamports >= LIMIT || (was.is_none() && self.ledger.acc.leaf(place(&to)) != ZERO) {
             return Err(StepError::Place);
         }
         self.ledger.vault = self.ledger.vault.checked_add(lamports).filter(|v| *v < LIMIT).ok_or(StepError::Shape("an amount"))?;
@@ -746,7 +713,7 @@ impl Batch {
     pub fn create(&mut self, vk: Root, floor: Option<Root>, commitment: Root, number: u64) -> Result<Root, StepError> {
         let key = home_of(&vk, floor.as_ref(), &commitment, number);
         let was = self.wallet_at(&key)?;
-        if vk[0] == NATIVE || self.ledger.registry.node(0, place(&vk)) != vk {
+        if vk[0] == NATIVE || self.ledger.registry.leaf(place(&vk)) != vk {
             return Err(StepError::Shape("a key that is not registered"));
         }
         let known = self.ledger.registry.siblings(place(&vk));
@@ -772,7 +739,7 @@ impl Batch {
         let nonce = v.nonce;
         let floor = v.floor.as_ref().and_then(narrow);
         (v.vk, v.nonce) = (wide(&next), nonce + 1);
-        if self.ledger.registry.node(0, place(&next)) != next {
+        if self.ledger.registry.leaf(place(&next)) != next {
             return Err(StepError::Shape("a key that is not registered"));
         }
         let known = self.ledger.registry.siblings(place(&next));

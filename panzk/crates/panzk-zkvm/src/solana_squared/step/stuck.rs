@@ -63,7 +63,7 @@ pub fn no_programs(ledger: &Ledger, to: &Root, lamports: u64, what: &Root) -> St
 
 /// For an account that comes down to `to` and finds its place taken; `None` where it does not.
 pub fn taken(ledger: &Ledger, to: &Root, lamports: u64, what: &Root) -> Option<StuckProof> {
-    let (k, a) = ledger.accounts.iter().find(|(k, _)| place(k) == place(to))?;
+    let (k, a) = ledger.near(to)?;
     let data = [&front(ledger, to, lamports, what, stuck::TAKEN)[..], &le(&record(k, a)?), &le(&ledger.acc.siblings(place(to)))].concat();
     Some(StuckProof { data, ..Default::default() })
 }
@@ -94,8 +94,8 @@ pub(super) fn ways(
     let named = message[4..].as_chunks::<32>().0;
     // An account in the way.
     for (k, address) in keys.iter().zip(&written).filter(|_| room.is_none()) {
-        let there = ledger.accounts.iter().find(|(j, _)| place(j) == place(k));
-        if let Some((j, a)) = there.filter(|(j, a)| *j != k || a.as_vk().is_some()) {
+        let there = ledger.near(k);
+        if let Some((j, a)) = there.filter(|(j, a)| j != k || a.as_vk().is_some()) {
             let at = named.iter().position(|n| n == address).expect("an account of the message") as u8;
             let rec = record(j, a).expect("an account the ledger keeps");
             all.push(of(stuck::BLOCKED, [&[at][..], &le(&rec), &le(&ledger.acc.siblings(place(k)))].concat()));
