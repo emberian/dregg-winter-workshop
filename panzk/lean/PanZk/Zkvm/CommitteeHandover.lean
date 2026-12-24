@@ -88,7 +88,9 @@ structure Header where
   rest : Nat
   deriving DecidableEq
 
-/-- `hsig e i h`: member `i` of the roster of `e` has a verifying signature on the header `h`. -/
+/-- `hsig e i h`: member `i` of the roster of `e` is shown signing the header `h`. Like `SigView`, it
+is a view of the signatures the vault was shown, not of every signature that would verify, so
+`Keeps` is said of those. -/
 abbrev HeaderSigs := HandoffEntry → Nat → Header → Bool
 
 abbrev Signed (hsig : HeaderSigs) (e : HandoffEntry) (h : Header) : Prop := e.quorum ≤ cnt e.committeeSize (hsig e · h)

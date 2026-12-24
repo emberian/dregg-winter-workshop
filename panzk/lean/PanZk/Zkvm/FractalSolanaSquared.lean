@@ -38,7 +38,8 @@ import Dsig.Tactics.StdAxioms
    prevClosingBatchDigest, membersRoot, committeeSize, faultBound, quorum)`; a roster's numbers are
    sound when `quorum ≤ committeeSize` and `committeeSize + faultBound + 1 ≤ 2 * quorum`
    (`twoThirdsRule` meets this for every `f < n`). Two walks from one trusted anchor never fork
-   (`handoff_chain_from_anchor_unique`). A release share rides on a precommit and is tagged
+   unless an honest member is shown signing two hand-offs of one roster among the certificates
+   the walks carry (`handoff_chain_from_anchor_unique`). A release share rides on a precommit and is tagged
    `(instanceId, height, round, batchDigest)`; a key opens only on a single-round precommit quorum,
    at most one batch per round opens, and at least `t - f` honest validators precommitted it
    (`round_bound_release_blocks_cross_round_harvest`). Teeth: a fixed count of 21 on a roster that
@@ -669,8 +670,17 @@ theorem twoThirdsRule_mono {n n' f f' : Nat} (hn : n ≤ n') (hf : f ≤ f') :
     twoThirdsRule n f ≤ twoThirdsRule n' f' := by
   unfold twoThirdsRule; omega
 
-/-- `sig e i e'`: member `i` of the roster of `e` has a verifying signature on `e'`. -/
+/-- `sig e i e'`: member `i` of the roster of `e` is shown signing `e'`. It is a view of the
+signatures a reader was shown (`shownBy`), not of every signature that would verify: one that
+verifies exists on every entry, whether or not the member signed it. -/
 abbrev SigView := HandoffEntry → Nat → HandoffEntry → Bool
+
+/-- `verify e i e' σ`: the signature `σ` verifies as member `i` of the roster of `e` signing `e'`. -/
+abbrev SigCheck (Sig : Type) := HandoffEntry → Nat → HandoffEntry → Sig → Bool
+
+/-- The view of the signatures `shown`: member `i` of the roster of `e` signed `e'` by one of them. -/
+def shownBy {Sig : Type} (verify : SigCheck Sig) (shown : List Sig) : SigView :=
+  fun e i e' => shown.any (verify e i e')
 
 /-- `corrupt e i`: member `i` of the roster of `e` is corrupt. -/
 abbrev CorruptView := HandoffEntry → Nat → Bool
@@ -684,10 +694,12 @@ def Follows (H : List Nat → Nat) (e e' : HandoffEntry) : Prop :=
   e'.instanceId = e.instanceId ∧ e'.epoch = e.epoch + 1 ∧ e'.prevEntryDigest = H e.signedBytes ∧
     e'.NumbersSound
 
-/-- An honest member of a roster signs one hand-off. -/
-def HonestOnce (sig : SigView) (corrupt : CorruptView) : Prop :=
-  ∀ e i e₁ e₂, i < e.committeeSize → corrupt e i = false → sig e i e₁ = true →
-    sig e i e₂ = true → e₁ = e₂
+/-- An honest member of a roster signs one hand-off, of the signatures `shown`: no two of them
+verify as one honest member of a roster signing two different hand-offs. Of every signature that
+would verify it would be false. -/
+def HonestOnce {Sig : Type} (verify : SigCheck Sig) (corrupt : CorruptView) (shown : List Sig) : Prop :=
+  ∀ e i e₁ e₂ σ₁ σ₂, σ₁ ∈ shown → σ₂ ∈ shown → i < e.committeeSize → corrupt e i = false →
+    verify e i e₁ σ₁ = true → verify e i e₂ σ₂ = true → e₁ = e₂
 
 /-- The roster of `e` has at most its stated number of corrupt members. -/
 abbrev RosterOk (corrupt : CorruptView) (e : HandoffEntry) : Prop :=
@@ -700,14 +712,16 @@ inductive Walk (H : List Nat → Nat) (sig : SigView) : HandoffEntry → List Ha
   | cons {a e : HandoffEntry} {rest : List HandoffEntry} :
       Follows H a e → Certified sig a e → Walk H sig e rest → Walk H sig a (e :: rest)
 
-/-- **Walks from one anchor do not fork.** If the anchor's numbers are sound and the rosters
-along one walk keep within their fault bounds, every other walk from the same anchor is a prefix
-of it or extends it. -/
-theorem handoff_chain_from_anchor_unique (H : List Nat → Nat) (sig : SigView)
-    (corrupt : CorruptView) (hhon : HonestOnce sig corrupt) :
+/-- **Walks from one anchor do not fork.** Two walks certified by the signatures `shown₁` and
+`shown₂` they carry: if the anchor's numbers are sound, the rosters along the first keep within
+their fault bounds, and no honest member is shown signing two hand-offs of one roster among those
+signatures, the walks are one a prefix of the other. -/
+theorem handoff_chain_from_anchor_unique {Sig : Type} (H : List Nat → Nat) (verify : SigCheck Sig)
+    (corrupt : CorruptView) (shown₁ shown₂ : List Sig)
+    (hhon : HonestOnce verify corrupt (shown₁ ++ shown₂)) :
     ∀ (w₁ w₂ : List HandoffEntry) (a : HandoffEntry), a.NumbersSound → RosterOk corrupt a →
-      (∀ e ∈ w₁, RosterOk corrupt e) → Walk H sig a w₁ → Walk H sig a w₂ →
-      w₁ <+: w₂ ∨ w₂ <+: w₁
+      (∀ e ∈ w₁, RosterOk corrupt e) → Walk H (shownBy verify shown₁) a w₁ →
+      Walk H (shownBy verify shown₂) a w₂ → w₁ <+: w₂ ∨ w₂ <+: w₁
   | [], _, _, _, _, _, _, _ => Or.inl List.nil_prefix
   | _ :: _, [], _, _, _, _, _, _ => Or.inr List.nil_prefix
   | e₁ :: r₁, e₂ :: r₂, a, hsound, hok, hoks, hw₁, hw₂ => by
@@ -716,11 +730,18 @@ theorem handoff_chain_from_anchor_unique (H : List Nat → Nat) (sig : SigView)
       cases hw₂ with
       | cons hf₂ hc₂ hr₂ =>
         obtain ⟨i, hi, hs₁, hs₂, hci⟩ :=
-          quorum_honest_overlap a.committeeSize a.quorum a.faultBound (sig a · e₁) (sig a · e₂)
+          quorum_honest_overlap a.committeeSize a.quorum a.faultBound
+            (shownBy verify shown₁ a · e₁) (shownBy verify shown₂ a · e₂)
             (corrupt a) hc₁ hc₂ hok hsound.2
-        have heq : e₁ = e₂ := hhon a i e₁ e₂ hi hci hs₁ hs₂
+        have hs₁' : shown₁.any (verify a i e₁) = true := hs₁
+        have hs₂' : shown₂.any (verify a i e₂) = true := hs₂
+        obtain ⟨σ₁, m₁, v₁⟩ := List.any_eq_true.mp hs₁'
+        obtain ⟨σ₂, m₂, v₂⟩ := List.any_eq_true.mp hs₂'
+        have heq : e₁ = e₂ := hhon a i e₁ e₂ σ₁ σ₂ (List.mem_append_left _ m₁)
+          (List.mem_append_right _ m₂) hi hci v₁ v₂
         subst heq
-        have ih := handoff_chain_from_anchor_unique H sig corrupt hhon r₁ r₂ e₁ hf₁.2.2.2
+        have ih := handoff_chain_from_anchor_unique H verify corrupt shown₁ shown₂ hhon r₁ r₂ e₁
+          hf₁.2.2.2
           (hoks e₁ List.mem_cons_self) (fun e he => hoks e (List.mem_cons_of_mem _ he)) hr₁ hr₂
         rcases ih with h | h
         · exact Or.inl ((List.prefix_cons_inj e₁).2 h)
