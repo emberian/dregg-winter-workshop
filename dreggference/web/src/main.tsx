@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Solana² in a browser: an account that pays and is paid, SOL in from Solana and out to it, the ledger as this browser checks it, and what a developer needs.
-// A network with a shielded pool has private notes and accounts that cross in place of the wallet's page.
+// A network with private notes has a page for them beside the public account's.
 import { For, Match, Show, Switch, createEffect, createResource, createSignal, lazy, on } from "solid-js";
 import { render } from "solid-js/web";
 import { type Chain, type Runs, createChain } from "./chain";
@@ -34,13 +34,15 @@ const Docs = lazy(() => import("./views/docs"));
 const NAMES: Record<string, string> = { wallet: "Wallet", cash: "Swap", markets: "Markets", crossing: "Move SOL", layers: "Layers", studio: "Studio", names: "Names", ledger: "Explorer", build: "Build", about: "How it works", docs: "Docs", agents: "Agents", playground: "Playground", gate: "Withdrawals that a model approves", optimize: "Contracts", credentials: "Credentials", node: "Node", keys: "Your wallet", take: "A payment for you", ask: "A request for SOL" };
 /** What a page needs its network to have. */
 const NEEDS: Partial<Record<string, keyof Runs>> = { cash: "notes", crossing: "notes", markets: "markets", agents: "agents", layers: "layers", optimize: "contracts", studio: "studio", names: "names" };
-/** The pages of a network, and one that leads to what another network of this site has beside them. The money comes first: in accounts under one-time keys, or in private notes. */
+/** The pages of a network, and one that leads to what another network of this site has beside them. The money comes first: in accounts under one-time keys, in private notes, or in both. */
 const views = (chain: Chain): readonly string[] => {
   const has = chain.runs(), s = chain.state(), all = [...(chain.network()?.oneTime === false ? [] : ["wallet"]), "cash", "crossing", "markets", "agents", "layers", "optimize", "studio", "names", "playground", "ledger", "build", "about", "docs"];
   return all.filter(v => {
     if (v === "playground") return beside(chain).length > 0;
     const need = NEEDS[v];
     // Contracts are in the menu where there is one to work with. The page is there under its address either way.
+    // A public account of one-time keys adds and withdraws SOL on the wallet's page. One of another kind has a page for that.
+    if (v === "crossing" && chain.network()?.oneTime) return false;
     if (v === "optimize" && has.contracts && !s?.contracts?.length && !s?.cells?.length) return false;
     return !need || has[need];
   });

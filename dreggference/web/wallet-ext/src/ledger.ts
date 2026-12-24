@@ -355,6 +355,16 @@ export class Ledger {
     });
   }
 
+  /** Lamports of the wallet's public account into a private note of its own. */
+  shield(lamports: bigint): Promise<Entry> {
+    return this.#do("Paid into the private balance", async () => {
+      const { node, n } = await this.#pinned(), a = await this.#mine(), { of } = await this.#shielded(node, n);
+      if (!n.oneTime) throw new Error("This network pays private notes from its faucet alone.");
+      const seq = await this.#update(a, lamports, FEE, { shield: { account: of.account } });
+      return { seq: String(seq), moved: String(-(lamports + FEE)), detail: `Everybody sees that ${lamports} lamports went in. What you do with the note is private.` };
+    });
+  }
+
   /** Solana opens an address with the least that an account there holds, or more. Less would wait in the vault until something is at the address, for nobody who has the exit paid adds to it.
    *  Whether something is there already is not asked: of a note's exit that would tell the server whose address the wallet asks after. */
   async #opens(solana: Solana, lamports: bigint): Promise<void> {
@@ -484,12 +494,15 @@ export class Ledger {
   async #update(at: { nonce: string; commitment: string }, lamports: bigint, fee: bigint, what: Record<string, Record<string, unknown>>, under?: string, of?: Record<string, unknown>, to?: { address: string; what: Record<string, unknown> }): Promise<bigint> {
     const { node, n } = await this.#pinned(), said = JSON.stringify([n.vault, at.nonce, String(lamports), String(fee), what]);
     const salt = [...new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(said)))].map(x => x.toString(16).padStart(2, "0")).join("");
-    const sign = async () => await this.wallet.approve({ update: { nonce: at.nonce, commitment: at.commitment, lamports, fee, what, slot: 0n, salt } }) as { auth: string[]; from: string; to: string | null; slot: string };
+    const sign = async () => await this.wallet.approve({ update: { nonce: at.nonce, commitment: at.commitment, lamports, fee, what, slot: 0n, salt } }) as { auth: string[]; from: string; to: string | null; slot: string; paid?: { amount: string; owner: string; salt: string; record: { commitment: string; ciphertext: string; body: string } } | null };
     let signed = await sign(), again = true;
     const leave = what.leave as { to: string } | undefined, stays = words(PLAIN);
+    const paid = signed.paid;
     // Of an agent's move the network makes the agent's part itself, and this account's is the other.
     const agent = (s: typeof signed) => ({ account: words(s.from), new_commitment: stays, auth_hex: s.auth.join(","), signer_pubkey_hex: null });
-    const action: Record<string, unknown> = of ? { ...of, salt: words(salt), auth_hex: signed.auth.join(","), signer_pubkey_hex: null } : to ? { kind: "agent_move", address_hex: to.address, what: to.what, number: words(salt)[0], with: agent(signed) } : { kind: "transfer_or_exit", salt: words(salt), from: words(signed.from), from_new_commitment: stays, to: signed.to === null ? null : words(signed.to),
+    const action: Record<string, unknown> = paid ? { kind: "shield", from: words(signed.from), from_new_commitment: stays, fee: new U64(fee), auth_hex: signed.auth.join(","), signer_pubkey_hex: null,
+      notes: [{ asset: new U64(0n), amount: new U64(paid.amount), owner_hex: paid.owner, salt_hex: paid.salt }],
+      records: [{ commitment_hex: paid.record.commitment, leaf_index: 0, ciphertext_hex: paid.record.ciphertext, body_hex: paid.record.body }] } : of ? { ...of, salt: words(salt), auth_hex: signed.auth.join(","), signer_pubkey_hex: null } : to ? { kind: "agent_move", address_hex: to.address, what: to.what, number: words(salt)[0], with: agent(signed) } : { kind: "transfer_or_exit", salt: words(salt), from: words(signed.from), from_new_commitment: stays, to: signed.to === null ? null : words(signed.to),
       to_new_commitment: signed.to === null ? null : stays, to_new_vk: under === undefined ? null : words(under), exit_recipient_hex: leave?.to ?? null,
       lamports: new U64(lamports), asset: new U64(0n), token_amount: new U64(0n), fee: new U64(fee), auth_hex: signed.auth.join(","), signer_pubkey_hex: null };
     const { seq: first } = await node.next(), paying = BigInt((what.take as { link: { nonce: string } } | undefined)?.link.nonce ?? at.nonce);

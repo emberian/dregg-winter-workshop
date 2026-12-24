@@ -8,11 +8,16 @@ import type { Cleared } from "../../wallet-ext/src/node";
 import { To, addressed } from "./names";
 import { Choice, Copy, type Doing, type Fact, Facts, Field, Go, Lines, Panel, Sum, Tabs, bad, doing, good } from "../ui";
 
-type Way = "swap" | "limit" | "order" | "send" | "receive";
+/** Lamports the network takes for a payment into notes. */
+const FEE = 5_000n;
+
+type Way = "add" | "swap" | "limit" | "order" | "send" | "receive";
 const WAYS: readonly (readonly [Way, string])[] = [["swap", "Swap"], ["limit", "Limit"], ["order", "Public order"], ["send", "Send"], ["receive", "Receive"]];
+/** Where Solana checks the proofs a public account pays into notes, and the pool takes the orders of notes alone. */
+const PROVED: typeof WAYS = [["swap", "Swap"], ["limit", "Limit"], ["add", "Add"], ["send", "Send"], ["receive", "Receive"]];
 
 export function Cash(p: { chain: Chain; session: Session }) {
-  const { chain, session } = p, [way, setWay] = createSignal<Way>("swap");
+  const { chain, session } = p, proved = () => chain.network()?.oneTime === true, [way, setWay] = createSignal<Way>("swap");
   const pool = () => chain.state()?.pool, asset = () => chain.state()?.of?.asset ?? null;
   const live = createMemo(() => session.view()?.notes.filter(n => !n.spent) ?? []);
   const held = (native: boolean) => live().filter(n => (n.asset === "0") === native).reduce((s, n) => s + BigInt(n.amount), 0n);
@@ -22,7 +27,7 @@ export function Cash(p: { chain: Chain; session: Session }) {
   const test = doing(async () => { const e = await session.act(x => x.faucet()); if (!session.showing()) await session.show(); return e; });
   // The wallet in this page is this page. The extension shows its notes to no site that its user has not let see them.
   createEffect(on(() => session.view() !== undefined && !session.elsewhere() && !session.showing() && !session.hasExtension() && chain.state()?.of !== undefined, yes => { if (yes) void show.start(); }));
-  const hand: Hand = { held: native => shown() ? held(native) : undefined, show, test };
+  const hand: Hand = { held: native => shown() ? held(native) : undefined, show, test, add: () => proved() ? () => setWay("add") : undefined };
   return <div class="stage">
     <div class="stage-head">
       <Show when={shown() && live().length} fallback={<><h1>Swap in private</h1>
@@ -31,14 +36,15 @@ export function Cash(p: { chain: Chain; session: Session }) {
       <Show when={bad(chain.light())}>{e => <p class="banner" role="alert">This page does not accept the node's last state: {e()}</p>}</Show>
     </div>
     <section class="card" aria-label="Trade and pay">
-      <Tabs name="What to do" of={WAYS} value={way()} set={setWay} />
-      <Show when={pool() || way() === "receive" || way() === "send"} fallback={<p class="empty">This network has no pool.</p>}>
+      <Tabs name="What to do" of={proved() ? PROVED : WAYS} value={way()} set={setWay} />
+      <Show when={pool() || way() === "receive" || way() === "send" || way() === "add"} fallback={<p class="empty">This network has no pool.</p>}>
         <Switch>
           <Match when={way() === "swap"}><Trade chain={chain} session={session} hand={hand} is="swap" /></Match>
           <Match when={way() === "limit"}><Trade chain={chain} session={session} hand={hand} is="limit" /></Match>
           <Match when={way() === "order"}><Trade chain={chain} session={session} hand={hand} is="order" /></Match>
-          <Match when={way() === "send"}><Send session={session} hand={hand} /></Match>
-          <Match when={way() === "receive"}><Receive session={session} asset={asset()} hand={hand} /></Match>
+          <Match when={way() === "add"}><Add session={session} /></Match>
+          <Match when={way() === "send"}><Send session={session} hand={hand} proved={proved()} /></Match>
+          <Match when={way() === "receive"}><Receive session={session} asset={proved() ? null : asset()} hand={hand} /></Match>
         </Switch>
       </Show>
     </section>
@@ -48,13 +54,13 @@ export function Cash(p: { chain: Chain; session: Session }) {
         <Switch fallback={<ul class="notes"><For each={session.view()!.notes}>{n => <li data-spent={n.spent || undefined}><strong>{money(n.asset, n.amount, asset())}</strong><span>note {n.leafIndex}{n.spent ? ", spent" : ""}</span><Copy text={n.commitment} what="the note's commitment" /></li>}</For></ul>}>
           <Match when={!session.showing()}><p class="empty">Your wallet finds your notes by trying each payment on the ledger with its key. This page then sees which ones are yours.</p><Go of={show} name="Show my notes" quiet /></Match>
           <Match when={!session.view()}><p class="empty"><span class="skeleton wide" /></p></Match>
-          <Match when={!session.view()!.notes.length}><p class="empty">No notes yet. Test notes are free.</p></Match>
+          <Match when={!session.view()!.notes.length}><p class="empty">No notes yet. {proved() ? "Add SOL from your public account." : "Test notes are free."}</p></Match>
         </Switch>
         <Show when={session.trouble()}><p class="outcome" data-is="failed" role="alert">{session.trouble()}</p></Show>
       </Panel></Show>
       <Show when={session.elsewhere()}><p class="empty">The wallet is on another network.</p></Show>
       <Show when={price()}>{x => <Panel title="The pool"><Facts of={[["Price", <>{x().toFixed(2)} {TOKEN} for one SOL</>], ["Holds", <>{dial(BigInt(pool()!.lamports), 9)} SOL and {dial(BigInt(pool()!.tokens), 6)} {TOKEN}</>]]} />
-        <p class="fine">Bundles of goods, a pool with ranges and order books are under <a href="#/markets">Markets</a>.</p></Panel>}</Show>
+        <Show when={chain.runs().markets}><p class="fine">Bundles of goods, a pool with ranges and order books are under <a href="#/markets">Markets</a>.</p></Show></Panel>}</Show>
       <Show when={chain.state()?.cleared}>{c => <LastClearing of={c()} />}</Show>
       <Activity session={session} />
     </div>
@@ -62,7 +68,9 @@ export function Cash(p: { chain: Chain; session: Session }) {
 }
 
 /** What the wallet has to give, and how it comes to have something. */
-type Hand = { held: (native: boolean) => bigint | undefined; show: Doing; test: Doing };
+type Hand = { held: (native: boolean) => bigint | undefined; show: Doing; test: Doing;
+  /** To the form by which the public account pays into notes, where a wallet gets its first ones so. */
+  add: () => (() => void) | undefined };
 /** The action's button, or what comes before it: a wallet, a look at its notes, or something in it. */
 function Do(p: { session: Session; hand: Hand; needs?: boolean; children: JSX.Element }) {
   const open = doing(() => p.session.start("new"));
@@ -71,6 +79,7 @@ function Do(p: { session: Session; hand: Hand; needs?: boolean; children: JSX.El
     <Match when={p.session.opening()}><div class="go"><button type="button" class="primary" disabled>Reading your wallet…</button></div></Match>
     <Match when={!p.session.me()}><Go of={open} name="Open a wallet to start" busy="Making your keys…" /></Match>
     <Match when={p.needs !== false && p.hand.held(true) === undefined}><Go of={p.hand.show} name="Show my balance" busy="Looking for your notes…" /></Match>
+    <Match when={empty() && p.hand.add()}>{add => <div class="go"><button type="button" class="primary" onClick={() => add()()}>Add SOL first</button></div>}</Match>
     <Match when={empty()}><Go of={p.hand.test} name={`Get test SOL and ${TOKEN}`} busy="Paying them to you, a few seconds…" /></Match>
   </Switch>;
 }
@@ -170,7 +179,29 @@ function Trade(p: { chain: Chain; session: Session; hand: Hand; is: "swap" | "li
     <p class="fine">{open ? "Everybody sees this order and your public account. It is filled in the next batch or not at all." : "All swaps of a batch get one price. The nodes that make the batch see your offer, and everybody else sees the totals. If the price does not reach your limit, nothing is spent."}</p></>;
 }
 
-function Send(p: { session: Session; hand: Hand }) {
+/** SOL of the public account into a private note. */
+function Add(p: { session: Session }) {
+  const [amount, setAmount] = createSignal(""), account = () => good(p.session.view()?.account), open = doing(() => p.session.start("new"));
+  /** What the account can put in, less the fee. */
+  const most = () => { const a = account(); return a ? BigInt(a.lamports) > FEE ? BigInt(a.lamports) - FEE : 0n : undefined; };
+  const short = () => { const n = units(amount(), 9), m = most(); return !!n && m !== undefined && n > m; };
+  const go = doing(async () => {
+    const n = units(amount(), 9);
+    if (!n) throw new Error("Enter an amount of SOL above zero.");
+    const e = await p.session.act(x => x.shield(n));
+    if (!p.session.showing()) await p.session.show();
+    return e;
+  });
+  return <><div class="form" onInput={go.clear}>
+    <Sum name="You add" label="Amount" of="SOL" value={amount()} set={setAmount} most={most()} has={most() === undefined ? undefined : dial(most()!, 9) + " SOL in your public account"} />
+    <Lines of={[["Fee", sol(FEE), "quiet"]]} />
+    <Show when={p.session.me()} fallback={<Go of={open} name="Open a wallet to start" busy="Making your keys…" />}>
+      <Show when={account()} fallback={<p class="empty">This comes out of your public account. <a href="#/wallet">Open it and add SOL</a>.</p>}>
+        <Go of={go} name={short() ? "Not enough SOL" : "Add to your private balance"} busy="Paying it in…" disabled={short()} /></Show></Show></div>
+    <p class="fine">Everybody sees that your account paid this in. After that, a swap or a payment from your private balance shows neither you nor how much you have.</p></>;
+}
+
+function Send(p: { session: Session; hand: Hand; proved: boolean }) {
   const [amount, setAmount] = createSignal(""), to = addressed(p.session, "solana");
   const go = doing(async () => {
     const n = units(amount(), 9);
@@ -182,7 +213,7 @@ function Send(p: { session: Session; hand: Hand }) {
     <Sum name="You send" label="Amount" of="SOL" value={amount()} set={setAmount} most={p.hand.held(true)} has={p.hand.held(true) === undefined ? undefined : dial(p.hand.held(true)!, 9) + " SOL"} />
     <To session={p.session} of={to} name="To the Solana address" placeholder="Any address, or @name" />
     <Do session={p.session} hand={p.hand}><Go of={go} name="Send to Solana" busy="Proving on this device…" /></Do></div>
-    <p class="fine">Solana sees the amount and who is paid, and not whose note it was. It pays once the batch has settled and somebody asks it to. Let whoever is paid do that, or the network where it does: if you ask, under <a href="#/crossing">Move SOL</a>, your wallet's address is on Solana beside the payment.</p></>;
+    <p class="fine">Solana sees the amount and who is paid, and not whose note it was. It pays once the batch has settled and somebody asks it to. Let whoever is paid do that, or the network where it does: if you ask, under <a href={p.proved ? "#/wallet" : "#/crossing"}>{p.proved ? "Wallet" : "Move SOL"}</a>, your wallet's address is on Solana beside the payment.</p></>;
 }
 
 function Receive(p: { session: Session; asset: string | null; hand: Hand }) {

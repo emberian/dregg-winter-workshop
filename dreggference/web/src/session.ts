@@ -207,10 +207,10 @@ export function createSession(chain: Chain) {
   }
 
   /** Have Solana pay what is due, where nobody else has. A network's faucet pays out what settles (`Faucet::pays_out`); when that has not for a while, the wallet
-   *  of this page does, unasked, for the user said yes when they sent it, and it costs this wallet the fee alone. Where notes are shielded it never does: whoever
-   *  asks for the payment of a note is seen on Solana beside it. */
+   *  of this page does, unasked, for the user said yes when they sent it, and it costs this wallet the fee alone. What a private note pays it never
+   *  asks for: whoever asks is seen on Solana beside it. */
   async function collect(): Promise<void> {
-    const due = view()?.exits.find(x => x.settled && !x.claimed), there = view()?.solana;
+    const due = view()?.exits.find(x => x.settled && !x.claimed && !x.ofNote), there = view()?.solana;
     if (paying || !chain.network()?.oneTime || !due || !keeper || !ledger || !there || "error" in there) return;
     if (waits.get(due.id) === undefined) waits.set(due.id, Date.now());
     if (Date.now() - waits.get(due.id)! < 12_000 || BigInt(there.balance) < 10_000n) { clearTimeout(looks); looks = setTimeout(() => void refresh(), 3_000); return; }
