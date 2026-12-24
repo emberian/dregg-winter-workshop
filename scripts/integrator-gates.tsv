@@ -491,28 +491,20 @@ fast-gate	dsig-binfield	lib	-	pcs:: pcs_plan::	light	-	-
 fast-gate	dsig-slab	lib	-	binext_mul adjacent_link keccak_in_place hidden::	light	-	-
 fast-gate	dsig-slab	lib	-	word_and_co ragged_outer word_ops::tests::the_ word_ops::tests::a_ word_ops::tests::lean_wprg_word_and_mul_codec_roundtrip_and_negative_checks	light	-	-
 fast-gate	dsig-slab	test:slab	-	-	light	-	-
-descriptors	dsig-satkat	test:sat_kat	-	-	light	-	-
 descriptors	dsig-piop	test:lean_kat	-	-	light	-	-
 descriptors	dsig-piop	test:piop_verifier_kat	-	-	light	-	-
 descriptors	dsig-piop	test:piop_zk_verifier_kat	-	-	light	-	-
 descriptors	dsig-piop	test:eval_check	-	-	light	-	-
+descriptors	dsig-piop	lib	-	::	light	-	-
+descriptors	dsig-piop	test:automata	-	-	light	-	-
+descriptors	dsig-piop	test:dfa_and_umem	-	-	light	-	-
+descriptors	dsig-piop	test:kripke	-	-	light	-	-
+descriptors	dsig-piop	test:protocol	-	-	light	-	-
+descriptors	dsig-piop	test:shared_pull	-	-	light	-	-
+descriptors	dsig-piop	test:wots_merkle_wiring	-	-	light	-	-
+descriptors	dsig-piop	test:zk_libra_kronecker	-	-	light	-	-
+descriptors	dsig-piop	test:zk_piop	-	-	light	-	-
 descriptors	dsig-realcrypto	test:mldsa65_residue_circuit	-	-	light	-	-
-certificates	dsig-certs	test:atl_tropical	-	-	light	-	-
-certificates	dsig-certs	test:buchi_progress	-	-	light	-	-
-certificates	dsig-certs	test:datalog	-	-	light	-	-
-certificates	dsig-certs	test:delta_spine	-	-	light	-	-
-certificates	dsig-certs	test:horn	-	-	light	-	-
-certificates	dsig-certs	test:linear_horn	-	-	light	-	-
-certificates	dsig-certs	test:lp_bound	-	-	light	-	-
-certificates	dsig-certs	test:lp_circuits	-	-	light	-	-
-certificates	dsig-certs	test:lrat_farkas	-	-	light	-	-
-certificates	dsig-certs	test:nfa_absence	-	-	light	-	-
-certificates	dsig-certs	test:proof_cost	-	-	light	-	-
-certificates	dsig-certs	test:reg_aut	-	-	light	-	-
-certificates	dsig-certs	test:regex	-	-	light	-	-
-certificates	dsig-certs	test:rmfe_tusos_integration	-	-	light	-	-
-certificates	dsig-certs	test:stratified	-	-	light	-	-
-ring-switch	dsig-ring-switch	lib	-	tests::	light	-	-
 x509-chain	tee-verify-core	lib	-	tests::	light	-	-
 x509-chain	tee-verify-core	test:real_hardware_vectors	-	-	light	-	-
 tls-record	panzk-zktls	lib	-	tests::	light	-	-
@@ -603,7 +595,6 @@ census	dreggference-sdk	test:svm_e2e	-	-	light	-	-
 census	dreggference-sdk	test:svm_spine_vault	-	-	light	-	-
 census	dreggference-wire	lib	-	spine_vault::tests tab_escrow::tests anon_pool::tests ed448_slash::tests scan_slash::tests pay_channel::tests interchain::tests	light	-	-
 census	dsig-lattice-pcs	lib	-	co_outerlab71::	light	-	-
-census	dsig-piop	all	-	-	light	-	-
 census	dsig-certs	all	-	-	light	-	-
 census	dsig-ring-switch	all	-	-	light	-	-
 census	dsig-satkat	all	-	-	light	-	-
