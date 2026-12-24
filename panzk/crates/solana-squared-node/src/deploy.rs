@@ -719,7 +719,7 @@ mod tests {
         let (seed, network) = (c.member_master_seed_file.clone().unwrap(), NetworkManifest::load(&c.network_manifest).unwrap());
         assert!(crate::handover::needs_seed(&c.wal_dir, &network.handoff().unwrap()));
         // The node runs, and its epoch ends.
-        fs::write(c.wal_dir.join("log"), "x").unwrap();
+        drop(crate::wal::Wal::open(&c.wal_dir).unwrap());
         let now = network.handoff().unwrap();
         crate::handover::Closed::open(&c.wal_dir).unwrap().close(&now, &crate::terms::next_entry(&now, [9; 32]), Some(&seed)).unwrap();
         assert!(!seed.exists() && !crate::handover::needs_seed(&c.wal_dir, &now));

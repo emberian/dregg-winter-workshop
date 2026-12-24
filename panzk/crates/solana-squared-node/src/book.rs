@@ -192,8 +192,9 @@ pub struct Env {
 }
 
 /// The files of the statements that a node checks certificates against: those of floors, of verifiers and of contracts.
-pub(crate) const STATEMENTS: [&str; 7] = [
-    "zklean_vaultfloor.zlface", "zklean_vaultfloor.zlnames", "zklean_agile.zlface", "zklean_agile_migrates.zlface", "zklean_agile.zlnames", "zklean_ratchet.zlface", "zklean_ratchet.zlnames",
+pub(crate) const STATEMENTS: [&str; 8] = [
+    "zklean_vaultfloor.zlface", "zklean_vaultfloor.zlnames", "zklean_agile.zlface", "zklean_agile_migrates.zlface", "zklean_agile_pareto.zlface", "zklean_agile.zlnames", "zklean_ratchet.zlface",
+    "zklean_ratchet.zlnames",
 ];
 
 /// Where they are in the checkout this program was built in.
