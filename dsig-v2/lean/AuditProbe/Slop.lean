@@ -85,6 +85,12 @@ structure Pair (H : List Nat → Fin 7) where
   eq : H a = H b
 theorem opening_unique_of_no_pair (H : List Nat → Fin 7) (a b : List Nat) (h : H a = H b) :
     a = b ∨ Nonempty (Pair H) := if e : a = b then .inl e else .inr ⟨⟨a, b, e, h⟩⟩
+-- the same alternative inside a definition that the conclusion names, under quantifiers and a `let`
+def Opens (H : List Nat → Fin 7) (d : Fin 7) (n : Nat) : Prop :=
+  ∃ a : List Nat, H a = d ∧ a.length = n ∧ let s := a; ∀ b, H b = d → Collides H ∨ b = s
+def Settles (H : List Nat → Fin 7) (a : List Nat) : Prop := Opens H (H a) a.length
+theorem batch_settles (H : List Nat → Fin 7) (a : List Nat) : Settles H a :=
+  ⟨a, rfl, rfl, fun b h => if e : b = a then .inr e else .inl ⟨b, a, e, h⟩⟩
 
 -- (13) a hash of 128 bits to 64 assumed injective
 structure Block where

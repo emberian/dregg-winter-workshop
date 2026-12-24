@@ -172,6 +172,7 @@ premise never established	Dreggference.VaultInvariants.RewardCapped
 proof[unused-hypothesis]	Dreggference.Evm.Erc8551.Verifier.digestE_ev
 proof[unused-hypothesis]	Dreggference.Evm.Erc8551.Verifier.opened_states
 shape[restates-premise]	Dreggference.Evm.Sym.NoPub.of
+shape[unlocated-collision]	Dreggference.ColDispute.MerkleCollision.Valid.hasHashCollision
 shape[unlocated-collision]	Dreggference.Evm.BlockFlat.OutStmts.fold_out
 shape[unlocated-collision]	Dreggference.Evm.BlockFlat.block_flat
 shape[unlocated-collision]	Dreggference.Evm.BlockLog.acctW_empty_iff
@@ -191,8 +192,11 @@ shape[unlocated-collision]	Dreggference.Evm.BlockTrie.block_root
 shape[unlocated-collision]	Dreggference.Evm.BlockTrie.eq_empty_of_root
 shape[unlocated-collision]	Dreggference.Evm.BlockTrie.lastW_slot
 shape[unlocated-collision]	Dreggference.Evm.BlockTrie.lastW_writes
+shape[unlocated-collision]	Dreggference.Evm.BlockTrie.opened_refines
 shape[unlocated-collision]	Dreggference.Evm.BlockTrie.slotKey_inj
+shape[unlocated-collision]	Dreggference.Evm.BlockTrie.state_after
 shape[unlocated-collision]	Dreggference.Evm.FinalizedRun.finalized_run
+shape[unlocated-collision]	Dreggference.Evm.StateTrie.bind_aux
 shape[unlocated-collision]	Dreggference.Evm.StateTrie.bind_child
 shape[unlocated-collision]	Dreggference.Evm.StateTrie.refOf_eq
 shape[unlocated-collision]	Dreggference.Evm.StateTrie.refines_of_root
@@ -230,7 +234,13 @@ shape[unlocated-collision]	Dreggference.Evm.TxCallCircuit.code_eq_of_kec
 shape[unlocated-collision]	Dreggference.Evm.TxCallCircuit.sf_write
 shape[unlocated-collision]	Dreggference.Evm.TxCallCircuit.slotKey_inj
 shape[unlocated-collision]	Dreggference.Evm.TxCallCircuit.slots_sf
+shape[unlocated-collision]	Dreggference.Evm.TxCallStmt.frameRuns_rootRuns
 shape[unlocated-collision]	Dreggference.Evm.TxCreate.newAddr_fresh
+shape[unlocated-collision]	Dreggference.Evm.TxCycle.Meaning.mono
+shape[unlocated-collision]	Dreggference.Evm.TxCycle.meaning_listed
+shape[unlocated-collision]	Dreggference.Evm.TxCycle.meant_meaning
+shape[unlocated-collision]	Dreggference.Evm.TxCycle.receipt
+shape[unlocated-collision]	Dreggference.Evm.TxCycle.receipt_one
 shape[unlocated-collision]	Dreggference.Evm.TxCycle.run_chain
 shape[unlocated-collision]	Dreggference.Evm.TxPlainCircuit.addrKey_inj
 shape[unlocated-collision]	Dreggference.Evm.TxPlainCircuit.code_empty
@@ -239,9 +249,14 @@ shape[unlocated-collision]	Dreggference.Evm.TxPlainCircuit.plain_core
 shape[unlocated-collision]	Dreggference.Evm.TxPlainCircuit.plain_root
 shape[unlocated-collision]	Dreggference.Evm.TxPlainCircuit.plain_root_legacy
 shape[unlocated-collision]	Dreggference.Evm.TxPlainCircuit.step_root
+shape[unlocated-collision]	Dreggference.Evm.TxPlainCycle.plain_listed
+shape[unlocated-collision]	Dreggference.Evm.TxPlainCycle.plain_meaning
+shape[unlocated-collision]	Dreggference.Evm.TxPlainCycle.plain_transfers
 shape[unlocated-collision]	Dreggference.Evm.TxSigCircuit.plain_root_signed
+shape[unlocated-collision]	Dreggference.Evm.TxTreeStmt.emptyRuns
 shape[unlocated-collision]	Dreggference.Evm.TxTreeStmt.getCode_of_view
 shape[unlocated-collision]	Dreggference.Evm.TxTreeStmt.kec_inj
+shape[unlocated-collision]	Dreggference.Evm.TxTreeStmt.keyTree_rootRuns
 shape[unlocated-collision]	Dreggference.Evm.TxTreeStmt.not_isEmpty_of_view
 shape[unlocated-collision]	Dreggference.Evm.TxTreeStmt.sweepNeeds_settle
 shape[unlocated-collision]	Dreggference.Evm.TxTreeStmt.sweepOk_settle
@@ -253,6 +268,13 @@ shape[unlocated-collision]	Dreggference.Evm.TxTreeStmt.view_sweepFold
 shape[unlocated-collision]	Dreggference.Evm.Weth9Block.chain_from
 shape[unlocated-collision]	Dreggference.Evm.Weth9Block.eq_of_root
 shape[unlocated-collision]	Dreggference.Evm.Weth9Block.writes_at
+shape[unlocated-collision]	Dreggference.Evm.Weth9BlockCircuit.batchKey_sound
+shape[unlocated-collision]	Dreggference.Evm.Weth9BlockCircuit.batch_of_facts
+shape[unlocated-collision]	Dreggference.Evm.Weth9BlockCircuit.batch_sound
+shape[unlocated-collision]	Dreggference.Evm.Weth9Cycle.relation_tx
+shape[unlocated-collision]	Dreggference.Evm.Weth9Tx.deepTx_root
+shape[unlocated-collision]	Dreggference.Evm.Weth9Tx.fixTx_root
+shape[unlocated-collision]	Dreggference.Evm.Weth9Tx.tx_root
 shape[unlocated-collision]	Dreggference.Evm.Weth9TxCall.weth9_root
 shape[unlocated-collision]	Dreggference.Finality.EthereumChain.attested_canonical
 shape[unlocated-collision]	Dreggference.Finality.EthereumChain.execution_binds
@@ -268,3 +290,4 @@ shape[unlocated-collision]	Dreggference.Finality.Ssz.sha_binds
 shape[unlocated-collision]	Dreggference.Finality.Ssz.sha_branch_binds
 shape[unlocated-collision]	Dreggference.Finality.Ssz.stateRoot_binds
 shape[unlocated-collision]	Dreggference.Finality.Ssz.tree_binds
+shape[unlocated-collision]	Dreggference.VaultInvariants.note5_unique_nullifier_per_leaf

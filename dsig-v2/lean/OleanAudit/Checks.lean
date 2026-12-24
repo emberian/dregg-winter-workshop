@@ -507,26 +507,43 @@ partial def freeCollision (env : Environment) (isOurs : Name → Bool) (e : Expr
         return judge xs conjs
   else return false
 
-/-- A conclusion with an unlocated collision among its alternatives, or a premise that denies one. -/
-def unlocatedCollision (env : Environment) (isOurs : Name → Bool) (d : TheoremVal) :
-    MetaM (Option String) :=
-  forallTelescope d.type fun xs goal => do
-    for c in splitAnd goal do
-      let alts := splitOr c
-      if alts.length < 2 then continue
-      for a in alts do
+/-- Where the statement `e` offers "or some collision exists" as an alternative, or assumes that none does: at its top, under its quantifiers, conjunctions and
+`let`s, and inside the project's own definitions that it is written with (`via`, the innermost first; at most `fuel` deep). A theorem whose conclusion is
+`BatchOk p` says no more than `BatchOk` does. -/
+partial def claimsCollision (env : Environment) (isOurs : Name → Bool) (fuel : Nat) (via : List Name) (e : Expr) : MetaM (Option String) := do
+  let e := e.consumeMData.headBeta
+  let place := if via.isEmpty then "" else s!" inside {" of ".intercalate (via.map toString)}"
+  match e with
+  | .letE _ _ v b _ => claimsCollision env isOurs fuel via (b.instantiate1 v)
+  | .forallE n t b _ =>
+    if let some a := notArg? t then
+      if ← freeCollision env isOurs a then return some s!"assumes `¬ {← head a}`, that no collision exists at all{place}"
+    withLocalDeclD n t fun x => claimsCollision env isOurs fuel via (b.instantiate1 x)
+  | _ =>
+    if e.isAppOfArity ``And 2 then
+      if let some r ← claimsCollision env isOurs fuel via (e.getArg! 0) then return some r
+      return ← claimsCollision env isOurs fuel via (e.getArg! 1)
+    if e.isAppOfArity ``Exists 2 then
+      return ← withLocalDeclD `x (e.getArg! 0) fun x => claimsCollision env isOurs fuel via ((e.getArg! 1).beta #[x])
+    if e.isAppOfArity ``Or 2 then
+      for a in splitOr e do
         if ← freeCollision env isOurs a then
-          return some s!"concludes `… ∨ {← head a}`, which says only that some collision exists"
-    for x in xs do
-      let some a := notArg? (← inferType x) | continue
-      if ← freeCollision env isOurs a then
-        return some s!"assumes `¬ {← head a}`, that no collision exists at all"
-    return none
+          return some s!"concludes `… ∨ {← head a}`, which says only that some collision exists{place}"
+      return none
+    let .const c ls := e.getAppFn | return none
+    unless fuel > 0 && !via.contains c && isPlainPredicate env isOurs c do return none
+    let some (.defnInfo d) := env.find? c | return none
+    unless d.levelParams.length == ls.length do return none
+    claimsCollision env isOurs (fuel - 1) (c :: via) ((d.value.instantiateLevelParams d.levelParams ls).beta e.getAppArgs)
 where
   head (a : Expr) : MetaM String := do
     match a.consumeMData.getAppFn.constName? with
     | some n => return toString (privateToUserName n)
     | none => return "∃ …"
+
+/-- A conclusion with an unlocated collision among its alternatives, or a premise that denies one. -/
+def unlocatedCollision (env : Environment) (isOurs : Name → Bool) (d : TheoremVal) : MetaM (Option String) :=
+  claimsCollision env isOurs 6 [] d.type
 
 /-! ### Injectivity that counting refutes -/
 

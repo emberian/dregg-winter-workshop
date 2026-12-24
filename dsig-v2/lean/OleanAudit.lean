@@ -15,7 +15,8 @@ than the one their name gives:
   `shape[trivial-predicate]`: a definition ignores the input the statement quantifies over;
 * `shape[closed-fixture]`: a universal name over one evaluated instance;
 * `shape[unlocated-collision]`: `P ∨ Collision H` or `¬ Collision H → P` where `Collision H` is only
-  `∃ x y, x ≠ y ∧ H x = H y`: true by counting for a compressing `H`, so the theorem says nothing;
+  `∃ x y, x ≠ y ∧ H x = H y`: true by counting for a compressing `H`, so the theorem says nothing; also where
+  it stands inside a definition of the project that the statement is written with;
 * `shape[false-injectivity]`: a premise that a function is injective from more bits to fewer;
 * `shape[record-hypothesis]`: a proof-carrying record nothing builds;
 * `premise never established`, `premise established only on a trivial instance`: a project predicate
@@ -116,6 +117,7 @@ def slopExpect : List (String × String) :=
    ("opening_unique", "shape[unlocated-collision]"),
    ("opening_unique_of_no_collision", "shape[unlocated-collision]"),
    ("opening_unique_of_no_pair", "shape[unlocated-collision]"),
+   ("batch_settles", "inside AuditProbe.Slop.Opens of AuditProbe.Slop.Settles"),
    ("digest_unique", "shape[false-injectivity]"),
    ("solvent_wit", "-"), ("isZero_wit", "-"), ("isOne_wit", "-"), ("encode_length", "-")]
 
