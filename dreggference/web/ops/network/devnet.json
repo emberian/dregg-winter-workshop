@@ -6,31 +6,32 @@
     "name": "Solana² Devnet",
     "rpc": "https://api.devnet.solana.com",
     "genesis": "EtWTRABZaYq6iMfeYKouRu166VU2xqa1wcaWoxPkrZBG",
-    "program_id": "Aoii4d3uEpiii7ghKw9ZRb7gvDn2KgdTWicFczRFH2T4",
-    "vault": "B1xBk5Xz1U6ivUWh8kqoK3PQ2nyp2efMsHL8wA3wi9p9",
-    "token_mint": "5vJSnnMsBmxjc4da5MQErUTFG11oHNkeNDN7uBiE4GuH",
-    "operator": "FSNZxf6fQGTLj5WLtSE78irVtkP4eyB5D1vtrTg6KrQr",
+    "program_id": "8ovdK9fMJDiZCMX1YeK6mzeF1ifWP1NenGoLrh7NeZQ4",
+    "vault": "BKQRJwBL5KrqEnMewaoLBNQGa1XfFgzNcQiFPTfRycPK",
+    "token_mint": "6JJc6Ciq8S9CNXCDm8hDj6toEk4dGuYgj1LnBWnVHYxp",
+    "operator": "65YPj2TS4HkoSME8ux5QuobuehqbJXV5RD6dhW4zgLWU",
     "committee": [
-      "C9ex5yGWW5tPFxq1d7twukjGvzVS6Qwkh37i6ZQ1ULsx",
-      "G5AWSMoCwM7mVXs8HZix9B1jsZyrgnf93ZNnu9dY1HwV",
-      "F3riQ6evogN6MSk6o9bGv72DwfLeHK1K7k5vM1xW8G9j",
-      "Avr2KZ7WhmYGx5MbTMxQ4LQHvKfSh431Gke8RVSyrnNv"
+      "DuWQaacRvcu4nyFSzn793zwahwYJyupza2G6LDG4XsJL",
+      "BJTS7tdqfDaxH9BKDqHxkRN6rcAoKr5h78PfNAiQfex9",
+      "8Hy9DLUY5G8w4pgFQytHYVSYg1fSBWHzgxKCKmRPPoaa",
+      "2ggGAY1dvUraTq5AkMfVbugwTwgVHEKNxgLddiDdaFmN"
     ],
     "execution": {
       "mode": "l1-zk-proof",
       "room": "open",
-      "key_keccak256": "f21f828b64571059fbeaae482fc4dbfa59360932151abfd05b701bd95429bc24",
-      "key_account": "G1Pet71GTktvS1wAniu7bbwP9Eo2Hcuv4xgB4Jv1XKqt",
-      "circuits_account": "G2NUdrsH8YkJJB7vJCNjJU6sanZ1wMrXFEj6CzwyXQhQ"
+      "key_keccak256": "e0d3d6039f91606aa47a3dd352b33c37f2fe17899602cc4da757ae1f254cf5bf",
+      "key_account": "34g5CereUmWyr2NBGx1xxcb96PqkL4iakJKzRupjerj3",
+      "circuits_account": "8XX8vP8fYUcP5nx243d3XBPMbo1c7uSAU4p7J55qKJu9"
     },
     "profile": "everyday80",
     "lease_slots": 216000,
     "unbond_slots": 216000,
     "wind_slots": 6480000,
-    "chain": "d5825473bbe5d0464a5c965011b68e31eef9f5156b303231267668b55194e5036ec8cc9d430d7217aab20481cc5612b30d43",
-    "instance": "259554036558003b42d083586dcd51fa0653307aba024c16b902d0084f2ef8a4",
-    "anchor": "53535148414e443194d34473ace56c2847212e6acd366ebfca8500f7e8a304352e43c5fa95ac051600000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000031d8e2dd1377b030ec0306749fb7da410928bd9a314a41692f5b3a3df1d5730d040000000100000003000000",
+    "chain": "9a3c8fe96f1dbc1033344f5a6bf4819fcd22f0289be9fca114eb8a3647260ae56899512cb5bc54f4247b8060d4f065db3b70",
+    "instance": "49572ff6777030fc77f71465325f856126c828b80ce62e04685c6bf8c7725738",
+    "anchor": "53535148414e4431994bcdcd61baa2d26175ececb677611f5b34c7c811c7e588d58feca3f2257e7a000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000b93f5306e064da082f0f317bfd6e27fb65762b42a3769de13036e58a79db944f040000000100000003000000",
     "node": "https://solsqrd.dregg.pro/node",
-    "max_batches": 131072
+    "first_epoch_batches": 64,
+    "epoch_batches": 16384
   }
 }

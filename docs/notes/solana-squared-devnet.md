@@ -5,9 +5,11 @@ A network whose vault takes no batch without a proof that L1 checks. What it is 
 
 | | |
 |---|---|
-| Vault program | `Aoii4d3uEpiii7ghKw9ZRb7gvDn2KgdTWicFczRFH2T4`, upgradeable by `B1HbyyXjJoh2xmh3VjBAnUBwHtn1kUwNkU9Ma5S9tsmY` |
-| Vault | `B1xBk5Xz1U6ivUWh8kqoK3PQ2nyp2efMsHL8wA3wi9p9` |
-| What a batch needs | A quorum of 3 of 4 members, and a proof in the room `open` under the sealed key `G1Pet71GTktvS1wAniu7bbwP9Eo2Hcuv4xgB4Jv1XKqt` |
+| Vault program | `8ovdK9fMJDiZCMX1YeK6mzeF1ifWP1NenGoLrh7NeZQ4`, upgradeable by `B1HbyyXjJoh2xmh3VjBAnUBwHtn1kUwNkU9Ma5S9tsmY` |
+| Vault | `BKQRJwBL5KrqEnMewaoLBNQGa1XfFgzNcQiFPTfRycPK` |
+| Built from | The program, the rooms and the node from `27e30e775`; the node also has `008f9899e`, and the page is of `63fd16152` |
+| What a batch needs | A quorum of 3 of 4 members, and a proof in the room `open` under the sealed key `34g5CereUmWyr2NBGx1xxcb96PqkL4iakJKzRupjerj3` |
+| Epochs | 64 batches, then 16,384 each. The committee handed over to itself for the first time on 23 December 2026, two seconds after L1 had settled batch 63 |
 | Lease, unbonding | 216,000 slots each, about a day |
 | May be frozen | By anybody, for good, 6,480,000 slots after the lease, about a month without a batch |
 
@@ -111,11 +113,13 @@ while the program stays what it is. The page says all of this.
 
 * **Restart**: `localnet down`, then `up --on-cluster`. Nodes go on from their logs, and a settlement goes on from what L1 has of it.
 * **Upgrade the program**: step 1 again with the same program key. A vault's sealed key stays good while the check's layout does. If a change moves the
-  vault's own layout, make a new vault.
+  vault's own layout, the ledger's state or the manifest, make a new vault under a program address of its own: the old network goes on beside it until the new one has passed step 5. `program deploy` refuses a program that
+  calls what the cluster does not have yet, before it costs anything.
 * **Money**: `payer.key` settles. It lends L1 the account of the check, and has it back with each batch. `bootstrap` tops it up.
 * **An idle network** settles an empty batch when L1 has waited for half of the time after which anybody may freeze the vault: about every two weeks. The committee has
   keys for the batches of an epoch (`--max-seqs`, and `--first-epoch` for the first), and hands over to itself with new ones when they are used up: each member makes them while the epoch runs, in some 25 seconds for 16,384, and
-  the hand-over takes as long as a settlement and a transaction. With one ticket a round nobody can seal an order ahead, and the front lets none through.
+  the hand-over takes as long as a settlement and a transaction. In a node's `status`, `epoch_ends` is the first number of the next epoch, and `next_entry_signed_by` the members whose signatures it has. The secrets of later epochs
+  are in the members' own directories (`wal/committee-<n>/epoch-secrets`), so a copy of `keys` does not bring them back: a member that lost its directory makes new keys of the epoch that runs. With one ticket a round nobody can seal an order ahead, and the front lets none through.
 * **One RPC for all of it**: each node looks at L1 every two seconds, eight nodes at four calls a second. A batch that settles sends some 180 transactions within two
   seconds, 32 requests at a time.
 
