@@ -291,6 +291,7 @@ def available_gb():
 
 STARTING, STARTED = threading.Lock(), []     # (when, GB, scope) of the steps that run on forge
 AHEAD = {}                   # scope -> (since when, whether a build or a request) it waits for memory on forge. The first of them keeps others from beginning
+TOP_S = 240                  # a build or a request claims without a break for so long: runs of the batch took what came free, and a lane's question stood for 13 minutes
 CLAIMS = 45, 120             # for the first 45 of every 120 seconds: a claim of 6 GB can be half a gigabyte short for minutes, with one small test running
 SMALL_GB = 1                 # and nothing that takes no more than this waits for them: on 2026-12-24 a dozen requests in a row held a batch to ten gates in six minutes
 GAVE_WAY = set()             # scopes the guard ended, not a limit of their own
@@ -310,7 +311,8 @@ def ahead(since=None):
     if not AHEAD:
         return False
     at, top = min(AHEAD.values(), key=lambda x: (not x[1], x[0]))
-    return (top or since is None or at < since) and (time.time() - at) % CLAIMS[1] < CLAIMS[0]
+    waited = time.time() - at
+    return (top or since is None or at < since) and (top and waited < TOP_S or waited % CLAIMS[1] < CLAIMS[0])
 
 
 def guard():
