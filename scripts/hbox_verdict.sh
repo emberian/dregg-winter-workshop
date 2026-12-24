@@ -10,6 +10,9 @@
 # Selectors (default: all of them):
 #   lean                 every Lean project (a directory with a lakefile), dependencies first
 #   lean:<dir>           one project, e.g. lean:panzk/lean
+#   read:<dir>           what only a built project shows (scripts/check_lean_spec_lock.py --built): the axioms of its
+#                        theorems, hollow statements, theorems about emitted artifacts. Selected with `lean`; a step of
+#                        its own, because a finding is no reason to call the build red
 #   emit                 scripts/emit-all: the generated artifacts (books, circuits, descriptors,
 #                        vectors, wasm) that Git does not hold, written where cargo reads them;
 #                        selected with every cargo or gate step
@@ -177,8 +180,8 @@ on_hbox() {
   mapfile -t projs < <(lean_projects)
   for s in "${sel[@]}"; do
     case "$s" in
-      lean) for p in "${projs[@]}"; do steps+=("lean:$p"); done ;;
-      lean:*|emit|gate|cargo:workspace|cargo:standalone|cargo:wasm|cargo:vulkan) steps+=("$s") ;;
+      lean) for p in "${projs[@]}"; do steps+=("lean:$p" "read:$p"); done ;;
+      lean:*|read:*|emit|gate|cargo:workspace|cargo:standalone|cargo:wasm|cargo:vulkan) steps+=("$s") ;;
       cargo) steps+=(cargo:workspace cargo:standalone cargo:wasm cargo:vulkan) ;;
       *) # a path: the project that holds it and every project that requires that one
         for p in "${projs[@]}"; do
@@ -196,7 +199,7 @@ on_hbox() {
   [ -n "${HBV_EMITTED:-}" ] || ! printf '%s\n' "${steps[@]}" | grep -qE '^(cargo:|gate$)' || steps+=(emit)
   # Keep the selected steps in canonical order, once each.
   local order=() x
-  for p in "${projs[@]}"; do order+=("lean:$p"); done
+  for p in "${projs[@]}"; do order+=("lean:$p" "read:$p"); done
   order+=(emit cargo:workspace cargo:standalone cargo:wasm cargo:vulkan gate)
   for x in "${order[@]}"; do
     printf '%s\n' "${steps[@]}" | grep -qx "$x" || continue
@@ -217,6 +220,7 @@ on_hbox() {
         else
           run_step "$x" "$LEAN_MEM" "$budget cd $p && lake build && lake build $t && [ \${emitted:-0} = 0 ]"
         fi ;;
+      read:*) run_step "$x" 16G "python3 scripts/check_lean_spec_lock.py --built ${x#read:}" ;;
       emit) run_step emit 48G "bash scripts/emit-all -j 6" ;;
       cargo:workspace) run_step "$x" 32G "cargo check --locked --workspace --all-targets --keep-going" ;;
       cargo:standalone)

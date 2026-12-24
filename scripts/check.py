@@ -1382,6 +1382,12 @@ def lean_loop():
                 got["status"] = "oom"                         # no verdict on the project
             STATE["lean"][p] = got
             share()
+            # What only a built project shows, a step of its own: the checks have the build already. A few minutes, so not after every one.
+            if got["status"] == "green" and time.time() - STATE.setdefault("read", {}).get(p, {}).get("at", 0) > 3 * 3600:
+                (d / "read").mkdir()
+                step("read", f"bash {d}/driver.sh --on-hbox {d}/read read:{p}", src, 16, 3600, env={"HBV_ROOT": str(W / "lean"), "HBV_EMITTED": "1", "SWARM_BUILD_INNER": "1"})
+                if f"read:{p}" in (seen := I.steps_of(d / "read", c)):
+                    STATE["read"][p] = seen[f"read:{p}"] | {"at": time.time()}
             log(f"lean {c[:9]}: {p} {got['status']} {got['secs']} s, {len(todo) - 1} more to build")
             keep_state()
         except Exception:

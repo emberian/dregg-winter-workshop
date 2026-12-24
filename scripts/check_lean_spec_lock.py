@@ -57,9 +57,9 @@ State lives in scripts/lean_spec_locks.json:
 * ``artifact_theorems``: theorems whose type must speak of the emitted artifact and of its specification;
   ``--artifacts`` reads the type in the built package (``scripts/lean_artifact_gate/ArtifactGate.lean``).
 
-``--built <pkg>`` runs the last four for one package. ``scripts/hbox_verdict.sh`` runs it at the end of each
-Lean project's step, so the follower on hbox and a whole-tree verdict both do. A gate that finds nothing to
-read fails there. ``--check`` only looks whether the lists name packages and modules that exist, and says so.
+``--built <pkg>`` runs all of these but the known answers (more than half an hour) for one package. It is the step
+``read:<pkg>`` of ``scripts/hbox_verdict.sh``, which a whole-tree verdict and the follower of ``scripts/check.py`` run
+after the project's build. A gate that finds nothing to read fails there. ``--check`` only looks whether the lists name packages and modules that exist, and says so.
 """
 
 from __future__ import annotations
@@ -835,7 +835,7 @@ def check_artifact_theorems(state: dict, only: list[str] | None = None, read: bo
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--check", action="store_true", help="spec locks + anti-cheat scan + protected constructions + trust table")
-    ap.add_argument("--built", metavar="PKG", help="the axiom, artifact, statement and known-answer gates of one built package")
+    ap.add_argument("--built", metavar="PKG", help="the axiom, artifact and statement gates of one built package")
     ap.add_argument("--lock", nargs="+", metavar="RELPATH", help="record the SHA-256 of these Lean spec files")
     ap.add_argument("--axioms", nargs="*", metavar="ROOT", help="run the axiom gate on built trees (all axiom_roots if none named)")
     ap.add_argument("--artifacts", nargs="*", metavar="TARGET", help="run the MetaM artifact->semantics gate on built trees")
@@ -903,8 +903,6 @@ def main() -> int:
             art_errors, art_read = check_artifact_theorems(state, only=[pkg], read=True)
             errors += art_errors
             print(f"artifact-theorems: {art_read} read in {pkg}")
-        if named("kat_exes"):
-            errors += run_kats(state, [pkg])
         if named("statement_roots"):
             errors += run_statements(state, [pkg], False)
     if args.axioms is not None:

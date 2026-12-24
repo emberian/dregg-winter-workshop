@@ -730,7 +730,7 @@ def followed():
     """What the follower of scripts/check.py last built: each Lean project, and the whole workspace's type check.
     They are built there once, for the checks and for this verdict."""
     st = json.loads((CHECKS / "state.json").read_text())
-    got = {f"lean:{p}": x for p, x in st["lean"].items()} | ({"cargo:workspace": st["rust"]} if st["rust"] else {})
+    got = {f"lean:{p}": x for p, x in st["lean"].items()} | {f"read:{p}": x for p, x in st.get("read", {}).items()} | ({"cargo:workspace": st["rust"]} if st["rust"] else {})
     for n, g in got.items():
         if S["lean"].get(n, {}).get("log") != g["log"] or S["lean"][n]["commit"] != g["commit"]:
             note({n: g}, g["commit"])
