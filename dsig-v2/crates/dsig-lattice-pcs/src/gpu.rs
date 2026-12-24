@@ -172,13 +172,12 @@ mod tests {
     use dsig_field::rng::SplitMix64;
     use dsig_field::transcript::Transcript;
 
-    /// The Vulkan device, or `None` (the test returns) when there is none; with
-    /// `DSIG_VULKAN_REQUIRE_GPU=1` a missing device fails the test instead.
+    /// The Vulkan device. Without one the test fails, or, with `DSIG_VULKAN_ALLOW_SKIP` set, gets `None` and returns.
     pub(crate) fn device(test: &str) -> Option<dsig_vulkan::Device> {
         match dsig_vulkan::Device::open() {
             Ok(dev) => Some(dev),
             Err(e) => {
-                assert!(std::env::var_os("DSIG_VULKAN_REQUIRE_GPU").is_none(), "{test}: GPU required but unavailable: {e}");
+                assert!(std::env::var_os("DSIG_VULKAN_ALLOW_SKIP").is_some(), "{test}: no Vulkan GPU (DSIG_VULKAN_ALLOW_SKIP=1 passes over it): {e}");
                 eprintln!("{test}: skipped, no Vulkan device ({e})");
                 None
             }

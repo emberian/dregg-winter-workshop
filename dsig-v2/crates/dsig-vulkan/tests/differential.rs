@@ -1,5 +1,5 @@
 //! GPU vs CPU differential tests across small and multi-stage sizes. Without a Vulkan GPU every
-//! test prints "skipped: no Vulkan device" and returns; with `DSIG_VULKAN_REQUIRE_GPU=1` it fails instead.
+//! test fails; with `DSIG_VULKAN_ALLOW_SKIP` set it says so and returns.
 
 use dsig_binfield::BinTranscript;
 use dsig_field::ext5::Ext5;
@@ -21,7 +21,7 @@ fn gpu(test: &str) -> Option<Device> {
             Some(d)
         }
         Err(e) => {
-            assert!(std::env::var_os("DSIG_VULKAN_REQUIRE_GPU").is_none(), "{test}: GPU required but unavailable: {e}");
+            assert!(std::env::var_os("DSIG_VULKAN_ALLOW_SKIP").is_some(), "{test}: no Vulkan GPU (DSIG_VULKAN_ALLOW_SKIP=1 passes over it): {e}");
             eprintln!("{test}: skipped: no Vulkan device ({e})");
             None
         }

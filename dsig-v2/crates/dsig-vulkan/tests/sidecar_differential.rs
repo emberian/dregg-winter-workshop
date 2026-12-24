@@ -1,7 +1,7 @@
 //! The sidecar's prime-field prover on the GPU (`dsig_vulkan::sidecar`) against the host
 //! prover: the field kernels against `MontFp`, a BaseFold commitment and opening, and a whole
-//! Ed25519 batch proof (commitment and GKR on the device), byte for byte. Without a Vulkan GPU every test prints "skipped" and
-//! returns; with `DSIG_VULKAN_REQUIRE_GPU=1` it fails instead.
+//! Ed25519 batch proof (commitment and GKR on the device), byte for byte. Without a Vulkan GPU every test fails;
+//! with `DSIG_VULKAN_ALLOW_SKIP` set it says so and returns.
 
 use std::time::Instant;
 
@@ -20,7 +20,7 @@ fn gpu(test: &str) -> Option<Device> {
             Some(d)
         }
         Err(e) => {
-            assert!(std::env::var_os("DSIG_VULKAN_REQUIRE_GPU").is_none(), "{test}: GPU required but unavailable: {e}");
+            assert!(std::env::var_os("DSIG_VULKAN_ALLOW_SKIP").is_some(), "{test}: no Vulkan GPU (DSIG_VULKAN_ALLOW_SKIP=1 passes over it): {e}");
             eprintln!("{test}: skipped: no Vulkan device ({e})");
             None
         }
@@ -34,7 +34,7 @@ fn service(test: &str) -> Option<GpuService> {
             Some(s)
         }
         Err(e) => {
-            assert!(std::env::var_os("DSIG_VULKAN_REQUIRE_GPU").is_none(), "{test}: GPU required but unavailable: {e}");
+            assert!(std::env::var_os("DSIG_VULKAN_ALLOW_SKIP").is_some(), "{test}: no Vulkan GPU (DSIG_VULKAN_ALLOW_SKIP=1 passes over it): {e}");
             eprintln!("{test}: skipped: no GPU service ({e})");
             None
         }

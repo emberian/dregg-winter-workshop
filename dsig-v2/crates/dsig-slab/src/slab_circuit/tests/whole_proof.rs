@@ -511,7 +511,7 @@ mod gpu {
     /// What runs at `GF(2^192)`.
     const LARGE_192: Shape = Shape { sha: 0, keccak: 0, ..LARGE };
 
-    /// `None` without a device, unless `DSIG_VULKAN_REQUIRE_GPU` is set.
+    /// Without a device the test fails, or, with `DSIG_VULKAN_ALLOW_SKIP` set, gets `None`.
     fn service() -> Option<GpuService> {
         match GpuService::start() {
             Ok(s) => {
@@ -520,7 +520,7 @@ mod gpu {
                 Some(s)
             }
             Err(e) => {
-                assert!(std::env::var_os("DSIG_VULKAN_REQUIRE_GPU").is_none(), "a GPU is required: {e}");
+                assert!(std::env::var_os("DSIG_VULKAN_ALLOW_SKIP").is_some(), "no Vulkan GPU (DSIG_VULKAN_ALLOW_SKIP=1 passes over it): {e}");
                 eprintln!("skipped: no Vulkan device ({e})");
                 None
             }

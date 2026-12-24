@@ -561,7 +561,7 @@ fn proves_on_the_gpu() {
     let service = match GpuService::start() {
         Ok(s) => s,
         Err(e) => {
-            assert!(std::env::var_os("DSIG_VULKAN_REQUIRE_GPU").is_none(), "a GPU is required: {e}");
+            assert!(std::env::var_os("DSIG_VULKAN_ALLOW_SKIP").is_some(), "no Vulkan GPU (DSIG_VULKAN_ALLOW_SKIP=1 passes over it): {e}");
             return;
         }
     };

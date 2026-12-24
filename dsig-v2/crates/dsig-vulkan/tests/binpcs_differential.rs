@@ -4,8 +4,7 @@
 //! hiding), and `PrefixBinPcs` (`L = 36`, `L = 45`, `L = 64`, transparent, hiding, and split
 //! DA/trace `TREE_SPLIT_TRACE = 0x80`) at both `Classical128` and `Qrom128`.
 //!
-//! Without a Vulkan GPU every test prints "skipped: no Vulkan device" and returns; with
-//! `DSIG_VULKAN_REQUIRE_GPU=1` it fails instead (zero silent CPU fallback).
+//! Without a Vulkan GPU every test fails; with `DSIG_VULKAN_ALLOW_SKIP` set it says so and returns.
 
 use std::rc::Rc;
 
@@ -42,8 +41,8 @@ fn gpu(test: &str) -> Option<Rc<Device>> {
         }
         Err(e) => {
             assert!(
-                std::env::var_os("DSIG_VULKAN_REQUIRE_GPU").is_none(),
-                "{test}: GPU required but unavailable: {e}"
+                std::env::var_os("DSIG_VULKAN_ALLOW_SKIP").is_some(),
+                "{test}: no Vulkan GPU (DSIG_VULKAN_ALLOW_SKIP=1 passes over it): {e}"
             );
             eprintln!("{test}: skipped: no Vulkan device ({e})");
             None

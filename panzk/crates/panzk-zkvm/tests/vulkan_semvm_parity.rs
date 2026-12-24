@@ -1,8 +1,8 @@
 //! End-to-end `sem_vm` & `.zolean` (`zkLean` / `zkHOL`) hiding `Uniform` (`ZKU1`) and
 //! transparent `BinPcs` (`SPO2`) GPU vs CPU bit-for-bit parity tests and wall-time comparison.
 //!
-//! Run with `--features vulkan`. Without a Vulkan GPU every test skips cleanly unless
-//! `DSIG_VULKAN_REQUIRE_GPU=1` is set (zero silent CPU fallback).
+//! Run with `--features vulkan`. Without a Vulkan GPU every test fails; with
+//! `DSIG_VULKAN_ALLOW_SKIP` set it says so and returns.
 
 #![cfg(feature = "vulkan")]
 
@@ -26,8 +26,8 @@ fn gpu(test: &str) -> Option<GpuService> {
         }
         Err(e) => {
             assert!(
-                std::env::var_os("DSIG_VULKAN_REQUIRE_GPU").is_none(),
-                "{test}: GPU required but unavailable: {e}"
+                std::env::var_os("DSIG_VULKAN_ALLOW_SKIP").is_some(),
+                "{test}: no Vulkan GPU (DSIG_VULKAN_ALLOW_SKIP=1 passes over it): {e}"
             );
             eprintln!("{test}: skipped: no Vulkan device with subgroup-32 compute ({e})");
             None

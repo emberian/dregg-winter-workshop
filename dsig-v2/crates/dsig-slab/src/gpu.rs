@@ -882,7 +882,7 @@ mod tests {
         let service = match GpuService::start() {
             Ok(s) => s,
             Err(e) => {
-                assert!(std::env::var_os("DSIG_VULKAN_REQUIRE_GPU").is_none(), "GPU required but unavailable: {e}");
+                assert!(std::env::var_os("DSIG_VULKAN_ALLOW_SKIP").is_some(), "no Vulkan GPU (DSIG_VULKAN_ALLOW_SKIP=1 passes over it): {e}");
                 return;
             }
         };

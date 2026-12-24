@@ -3,8 +3,8 @@
 //! `GF(2^320)` and `GF(2^192)`, each against the host: a dense session on words, a zerocheck
 //! region's rounds, the lookup row sum-check and the lane fold.
 //!
-//! Without a Vulkan device with subgroup-32 compute every test skips, unless
-//! `DSIG_VULKAN_REQUIRE_GPU` is set.
+//! Without a Vulkan device with subgroup-32 compute every test fails; with `DSIG_VULKAN_ALLOW_SKIP` set it
+//! says so and returns.
 
 use dsig_binfield::poly::{WordBitMap, eq_table, fold};
 use dsig_binfield::{BinExt, BinExt192, ChallengeField, GF2_64};
@@ -19,7 +19,7 @@ fn gpu(test: &str) -> Option<Device> {
     match Device::open() {
         Ok(dev) if dev.info().has_subgroup_size_control_32 => Some(dev),
         other => {
-            assert!(std::env::var_os("DSIG_VULKAN_REQUIRE_GPU").is_none(), "{test}: a GPU is required");
+            assert!(std::env::var_os("DSIG_VULKAN_ALLOW_SKIP").is_some(), "{test}: no Vulkan GPU with subgroup-32 compute (DSIG_VULKAN_ALLOW_SKIP=1 passes over it)");
             eprintln!("{test}: skipped ({})", other.err().map_or("no subgroup-32 compute".to_string(), |e| e.to_string()));
             None
         }

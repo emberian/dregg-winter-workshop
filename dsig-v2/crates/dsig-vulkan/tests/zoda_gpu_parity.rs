@@ -5,8 +5,7 @@
 //! (one of them the size of a 27B model's weight tile), the 16-row data-availability layout, and
 //! `Z` committed in slices across several submissions.
 //!
-//! Without a Vulkan GPU every test prints "skipped: no Vulkan device" and returns; with
-//! `DSIG_VULKAN_REQUIRE_GPU=1` it fails instead.
+//! Without a Vulkan GPU every test fails; with `DSIG_VULKAN_ALLOW_SKIP` set it says so and returns.
 
 use dsig_binfield::zoda::{
     TensorZodaPlan, ZodaCommitment, ZodaProverState, ZodaRadiusMode, ZodaSecurityTarget, commit_zoda, open_zoda_mle,
@@ -25,8 +24,8 @@ fn gpu(test: &str) -> Option<Device> {
         }
         Err(e) => {
             assert!(
-                std::env::var_os("DSIG_VULKAN_REQUIRE_GPU").is_none(),
-                "{test}: GPU required but unavailable: {e}"
+                std::env::var_os("DSIG_VULKAN_ALLOW_SKIP").is_some(),
+                "{test}: no Vulkan GPU (DSIG_VULKAN_ALLOW_SKIP=1 passes over it): {e}"
             );
             eprintln!("{test}: skipped: no Vulkan device ({e})");
             None

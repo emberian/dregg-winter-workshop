@@ -3,7 +3,7 @@
 //! 2. `gf64_panel_elim.comp` (`GF(2^64)` blocked carryless row-XOR panel elimination & `UniformPlan`),
 //! 3. `pointer_link_row.comp` (`PointerLinkCo` Gruen row sumcheck + multi-table folding).
 //!
-//! Zero silent CPU fallback: fails when `DSIG_VULKAN_REQUIRE_GPU=1` and no GPU is available.
+//! Without a GPU every test fails; with `DSIG_VULKAN_ALLOW_SKIP` set it says so and returns.
 
 use std::rc::Rc;
 use std::time::Instant;
@@ -30,8 +30,8 @@ fn gpu(test: &str) -> Option<Rc<Device>> {
         }
         Err(e) => {
             assert!(
-                std::env::var_os("DSIG_VULKAN_REQUIRE_GPU").is_none(),
-                "{test}: GPU required but unavailable: {e}"
+                std::env::var_os("DSIG_VULKAN_ALLOW_SKIP").is_some(),
+                "{test}: no Vulkan GPU (DSIG_VULKAN_ALLOW_SKIP=1 passes over it): {e}"
             );
             eprintln!("{test}: skipped: no Vulkan device ({e})");
             None

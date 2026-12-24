@@ -5,8 +5,8 @@
 //! fields, so what `solana_squared_e2e` shows L1 taking and refusing is of these proofs too. A hiding
 //! proof mixes in fresh randomness, so its receiver's word is what is compared.
 //!
-//! Run with `--features vulkan`. Without a Vulkan GPU every test skips unless
-//! `DSIG_VULKAN_REQUIRE_GPU=1` is set.
+//! Run with `--features vulkan`. Without a Vulkan GPU every test fails; with
+//! `DSIG_VULKAN_ALLOW_SKIP` set it says so and returns.
 
 #![cfg(feature = "vulkan")]
 
@@ -30,7 +30,7 @@ fn gpu(test: &str) -> Option<GpuService> {
             Some(service)
         }
         Err(e) => {
-            assert!(std::env::var_os("DSIG_VULKAN_REQUIRE_GPU").is_none(), "{test}: GPU required but unavailable: {e}");
+            assert!(std::env::var_os("DSIG_VULKAN_ALLOW_SKIP").is_some(), "{test}: no Vulkan GPU (DSIG_VULKAN_ALLOW_SKIP=1 passes over it): {e}");
             eprintln!("{test}: skipped: {e}");
             None
         }

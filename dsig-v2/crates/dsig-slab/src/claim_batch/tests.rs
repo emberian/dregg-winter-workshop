@@ -412,7 +412,7 @@ fn sparse_blocks_preserve_both_terminal_evaluations() {
 #[ignore = "needs a Vulkan GPU"]
 fn claim_batch_on_the_gpu_has_the_cpu_proof() {
     let Ok(service) = crate::gpu::GpuService::start() else {
-        assert!(std::env::var_os("DSIG_VULKAN_REQUIRE_GPU").is_none(), "GPU required but unavailable");
+        assert!(std::env::var_os("DSIG_VULKAN_ALLOW_SKIP").is_some(), "no Vulkan GPU (DSIG_VULKAN_ALLOW_SKIP=1 passes over it)");
         return;
     };
     let client = service.client();
