@@ -8,8 +8,11 @@
 //!
 //! [`join`] decides from a record alone, with the caller's accounts and what came of the callee, whether
 //! the runtime makes that invocation: it runs the syscall on the slices the record read and compares the
-//! rest. It is `SolanaLift.Cpi.join`, whose soundness against the runtime specification's `invokeSigned`
-//! is `SolanaLift.Cpi.join_sound`. [`record`] is the same code on the caller's whole memory, which
+//! rest. It is written after `SolanaLift.Cpi.join`, whose soundness against the runtime specification's
+//! `invokeSigned` is `SolanaLift.Cpi.join_sound`, and no theorem says that the two are one function. The job
+//! `solift/cpi-join-verdicts` of `scripts/artifacts.tsv` has the Lean one decide the honest and the changed
+//! records of `tests/sbpf_cpi_join.rs`, and stops where they differ. Owed: that a receiver runs the compiled
+//! Lean `join`. [`record`] is the same code on the caller's whole memory, which
 //! finds the slices.
 //!
 //! The input is one copied buffer (no `virtual_address_space_adjustments`), as the execution book has it. What goes
