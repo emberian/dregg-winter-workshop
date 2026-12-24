@@ -840,6 +840,60 @@ theorem sampleDist_tv_le_of_zero_right {α : Type} [DecidableEq α]
     exact Nat.le_refl _
   exact QProb.le_trans hTri (QProb.le_trans hAddZero hLe)
 
+/-! ## Distributions of one bit -/
+
+private theorem countIn_bool_add : (l : List Bool) → countIn true l + countIn false l = l.length
+  | [] => rfl
+  | b :: l => by
+    have ih := countIn_bool_add l
+    cases b <;> simp [countIn] <;> omega
+
+theorem length_finRange : (n : Nat) → (finRange n).length = n
+  | 0 => rfl
+  | n + 1 => by simp only [finRange, List.length_cons, List.length_map, length_finRange n]
+
+/-- A bit that some involution of the coins flips is `true` as often as `false`. -/
+theorem countIn_true_eq_false_of_flip (d : SampleDist Bool) (f : Fin d.card → Fin d.card) (hf : ∀ i, f (f i) = i)
+    (hflip : ∀ i, d.sample (f i) = !d.sample i) : countIn true d.vals = countIn false d.vals := by
+  have hnot : countIn true d.vals = countIn true (d.map not).vals :=
+    sampleDist_countIn_eq_of_bijection d (d.map not) f f hf hf
+      (fun i => by show (!d.sample (f i)) = d.sample i; rw [hflip, Bool.not_not]) true
+  have h₁ : countIn true (d.map not).vals =
+      listSumNat ((finRange d.card).map fun i => if (!d.sample i) = true then 1 else 0) :=
+    countIn_map_eq_listSumNat true (fun i => !d.sample i) (finRange d.card)
+  have h₂ : countIn false d.vals = listSumNat ((finRange d.card).map fun i => if d.sample i = false then 1 else 0) :=
+    countIn_map_eq_listSumNat false d.sample (finRange d.card)
+  rw [hnot, h₁, h₂]
+  refine congrArg (fun k => listSumNat ((finRange d.card).map k)) (funext fun i => ?_)
+  cases d.sample i <;> rfl
+
+/-- A bit that is always `true` and one that is `true` as often as `false` are at distance one half. -/
+theorem sampleDist_tv_half (d e : SampleDist Bool) (hd : ∀ i, d.sample i = true)
+    (he : countIn true e.vals = countIn false e.vals) : (SampleDist.tv d e).num * 2 = (SampleDist.tv d e).den := by
+  have hlen : ∀ d : SampleDist Bool, countIn true d.vals + countIn false d.vals = d.card := fun d => by
+    rw [countIn_bool_add, SampleDist.vals, List.length_map, length_finRange]
+  have hd0 : countIn false d.vals = 0 := countIn_eq_zero_of_not_mem false fun hmem => by
+    obtain ⟨i, _, hi⟩ := List.mem_map.mp hmem
+    rw [hd i] at hi
+    cases hi
+  have hd1 : countIn true d.vals = d.card := by have := hlen d; omega
+  have hecard := hlen e
+  have hnum := tvNum_over_supp d e [true, false] (.cons (by decide) (.cons (by decide) .nil))
+    (fun x _ => by cases x <;> simp) (fun x _ => by cases x <;> simp)
+  simp only [List.map_cons, List.map_nil, listSumNat] at hnum
+  rw [hd0, hd1, he] at hnum
+  rw [he] at hecard
+  have key : ∀ m n k x : Nat, k + k = n → absDiff (m * n) (k * m) + (absDiff (0 * n) (k * m) + 0) = x →
+      x * 2 = 2 * m * n := by
+    intro m n k x hn hx
+    subst hn
+    have hm : m * (k + k) = k * m + k * m := by rw [Nat.mul_add, Nat.mul_comm]
+    rw [Nat.mul_assoc, hm]
+    rw [hm, Nat.zero_mul] at hx
+    unfold absDiff at hx
+    omega
+  exact key d.card e.card (countIn false e.vals) _ hecard hnum
+
 /-! ## The distance and the counting games -/
 
 private theorem absDiff_le_add (a b : Nat) : absDiff a b ≤ a + b := by
@@ -959,3 +1013,6 @@ end Dsig.Prelude.FinDist
   Dsig.Prelude.FinDist.sampleDist_tv_le_of_zero_right
   Dsig.Prelude.FinDist.listSumNat_finRange
   Dsig.Prelude.FinDist.tv_le_of_bad
+  Dsig.Prelude.FinDist.length_finRange
+  Dsig.Prelude.FinDist.countIn_true_eq_false_of_flip
+  Dsig.Prelude.FinDist.sampleDist_tv_half
