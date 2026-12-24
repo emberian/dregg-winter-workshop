@@ -407,39 +407,48 @@ fn what_a_proof_is_made_of() {
     }
 }
 
-/// A closed batch passes the machine under its room's key, and its proof names no claim.
+/// A closed batch passes the machine under its room's key, and its proof names no claim. A room has one key, whatever claims a batch in it has.
 #[test]
 fn a_closed_batch_is_checked_a_piece_at_a_time() {
-    use super::super::closed::{CLOSED, Closed, FEE, Opening, Order, ROOM, Transfer, order};
+    use super::super::closed::{Closed, FEE, Opening, Order, ROOMS, Transfer, order, tests::keyed_batch};
     let names = Opening { id: [3; 50], chain: [4; 50] };
-    let (programs, counts, opening) = (programs(ROOM), CLOSED.counts().unwrap(), Opening1::of_room(ROOM));
     let mut b = Batch::new(names.instance(), &Ledger::genesis(vec![], &[]).unwrap());
     b.deposit([77, 0, 0, 0], 1_000_000).unwrap();
-    let orders: Vec<Order> = (0..3)
+    let made: Vec<Order> = (0..3)
         .map(|i| {
             let t = Transfer { src: [77, 0, 0, 0], dst: [88, 0, 0, 0], life: names.life(i), lamports: 1_000 + i };
             order(&mut b, &t, FEE).unwrap();
             Order { message: t.message(), accounts: vec![] }
         })
         .collect();
-    let t = std::time::Instant::now();
-    let (p, _) = Closed::new(b, names, &orders).unwrap().prove_l1(opening, &counts, [5; 32]).unwrap();
-    let proved = t.elapsed();
-    assert_eq!(p.statement.outs[1..5], [0; 4]);
-    let (key, words) = (p.key(&programs).unwrap(), p.words().unwrap());
-    let spent = check_in(&key, &programs.book, &words, 1_300_000, None).unwrap();
-    println!("{ROOM}: proved in {proved:?}, {} bytes ({} absorbed), key {} bytes, book {} bytes; {spent:?}", 8 * words.len(), 8 * key[machine::k::ABSORBED], 8 * key.len(), 8 * programs.book.len());
-    // Changed, it is refused where it is read, by a key that asks for no grinding: what the statement says of claims, roots, and the instance; every stretch
-    // of what the prover sends, the permutations' among them; and the leaves and nodes of the trees.
-    let key = without_grinding(key);
-    let refused = |i: usize| {
-        let mut w = words.clone();
-        w[i] ^= 1 << (i % 64);
-        check_in(&key, &programs.book, &w, u64::MAX, None).expect_err("a changed word");
-    };
-    check_in(&key, &programs.book, &words, u64::MAX, None).unwrap();
-    let (statement, header, absorbed) = (key[machine::k::STATEMENT] as usize, key[machine::k::HEADER] as usize, key[machine::k::ABSORBED] as usize);
-    [4, 11, 15, 19, 20, 21, 22, 23, 24, 31].into_iter().for_each(|i| refused(statement + i));
-    // The last word absorbed is the grinding's.
-    (header..absorbed - 1).step_by(1_009).chain((absorbed..words.len()).step_by(2_003)).for_each(refused);
+    let orders = Closed::new(b, names, &made).unwrap();
+    for (name, room) in ROOMS {
+        let (programs, counts, opening) = (programs(name), room.counts().unwrap(), Opening1::of_room(name));
+        let mut last = None;
+        for (what, c) in [("orders", Some(orders.clone())), ("what keys say", (name == "keyed").then(keyed_batch))] {
+            let Some(c) = c else { continue };
+            let t = std::time::Instant::now();
+            let (p, _) = c.prove_l1(opening, &counts, [5; 32]).unwrap();
+            let proved = t.elapsed();
+            assert_eq!(p.statement.outs[1..5], [0; 4]);
+            let (key, words) = (p.key(&programs).unwrap(), p.words().unwrap());
+            let spent = check_in(&key, &programs.book, &words, 1_300_000, None).unwrap();
+            println!("{name}, {what}: proved in {proved:?}, {} bytes ({} absorbed), key {} bytes, book {} bytes; {spent:?}", 8 * words.len(), 8 * key[machine::k::ABSORBED], 8 * key.len(), 8 * programs.book.len());
+            assert!(last.replace((key.clone(), words)).is_none_or(|l| l.0 == key), "a room has one key");
+        }
+        let (key, words) = last.unwrap();
+        // Changed, it is refused where it is read, by a key that asks for no grinding: what the statement says of claims, roots, and the instance; every stretch
+        // of what the prover sends, the permutations' among them; and the leaves and nodes of the trees.
+        let key = without_grinding(key);
+        let refused = |i: usize| {
+            let mut w = words.clone();
+            w[i] ^= 1 << (i % 64);
+            check_in(&key, &programs.book, &w, u64::MAX, None).expect_err("a changed word");
+        };
+        check_in(&key, &programs.book, &words, u64::MAX, None).unwrap();
+        let (statement, header, absorbed) = (key[machine::k::STATEMENT] as usize, key[machine::k::HEADER] as usize, key[machine::k::ABSORBED] as usize);
+        [4, 11, 15, 19, 20, 21, 22, 23, 24, 31].into_iter().for_each(|i| refused(statement + i));
+        // The last word absorbed is the grinding's.
+        (header..absorbed - 1).step_by(1_009).chain((absorbed..words.len()).step_by(2_003)).for_each(refused);
+    }
 }

@@ -20,15 +20,15 @@ use dsig_binfield::{BinZkProfile, Destination};
 use dsig_solana_wire::ledger_run::Crossing;
 
 use super::claims::{Claim, EvItem, message_salt};
-use super::keys::Signature;
+use super::keys::{Keys, Signature};
 use super::l1::{L1Proof, Opening1};
-use super::{Batch, FUEL, KEY_DEPTH, LIMIT, Ledger, Root, StepError, ZERO, batch_statement, chain, chain_from, h, narrow, record, tx_of, wide};
+use super::{Auth, Batch, FUEL, KEY_DEPTH, LIMIT, Ledger, Moves, Root, StepError, StepLeg, Transaction, ZERO, batch_statement, chain, chain_from, h, narrow, record, tx_of, wide};
 use crate::sem_vm::{SemExecution, SemHidingPolicy, SemOutcome, SemProveOptions, SemTileCounts, SemVmError, SemVmProgram, SemVmZkProof, StateAbi};
 use crate::bushel_host::digest50;
 use crate::solana_slot::account_proof::AccountInfoSnapshot;
 use crate::solana_slot::partial_zk::SPL_TOKEN_PROGRAM_ID;
 use crate::solana_squared::evidence::{StepChain, step_account};
-use crate::solana_squared::{Account, Digest};
+use crate::solana_squared::{Account, Digest, VkAccount};
 
 const CLOSED_SEMSTATE: &[u8] = include_bytes!("../../../artifacts/sem_vm/solana_squared_closed_step.semstate");
 
@@ -477,21 +477,46 @@ impl ClosedZk {
     }
 }
 
-/// The room's name: where its shape and its programs are, beside the batches'.
-pub const ROOM: &str = "closed";
-
-/// How many items of each kind the room of closed batches has.
+/// How many items of each kind a room of closed batches has.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Room {
     pub ticks: usize,
-    /// Deposits to Solana accounts and free addresses.
+    /// Deposits to Solana accounts and free addresses, and to accounts of keys.
     pub credits: usize,
+    pub deposits: usize,
     /// Orders of lamports, and of tokens.
     pub lamports: usize,
     pub tokens: usize,
+    pub registers: usize,
+    /// Transactions of legs, and their exits.
+    pub transactions: usize,
+    pub exits: usize,
+    /// Legs of all transactions together, each of which has one or more: under keys of one, and under keys of several.
+    pub legs: usize,
+    pub several: usize,
+    /// Changes of key that a key of one signs, and that a key of several agrees to; and how many of them are under a floor.
+    pub signed: usize,
+    pub agreed: usize,
+    pub floors: usize,
+    /// Members of a key of several, and how many of them sign. What counts is all the members, and all the signatures, that the batch shows.
+    pub members: usize,
+    pub signers: usize,
 }
 
-pub const CLOSED: Room = Room { ticks: 4, credits: 8, lamports: 8, tokens: 8 };
+const NONE: Room = Room {
+    ticks: 0, credits: 0, deposits: 0, lamports: 0, tokens: 0, registers: 0, transactions: 0, exits: 0, legs: 0, several: 0, signed: 0, agreed: 0, floors: 0, members: 0, signers: 0,
+};
+
+/// The rooms, by the names of the directories that their shapes and programs are in, beside the batches'. Each kind of item a room has costs every check in it, so
+/// `closed` is for orders alone. `keyed` has every kind of claim that the program checks, so a batch may have orders and claims of keys, and it has every region that
+/// `closed` has: the rows of its circuits serve both ([`super::l1::Programs`]).
+pub const ROOMS: [(&str, Room); 2] = [
+    ("closed", Room { ticks: 4, credits: 8, lamports: 8, tokens: 8, ..NONE }),
+    ("keyed", Room {
+        ticks: 4, credits: 4, deposits: 4, lamports: 4, tokens: 4, registers: 4, transactions: 4, exits: 4, legs: 4, several: 4, signed: 2, agreed: 2, floors: 4, members: 5,
+        signers: 3,
+    }),
+];
 
 impl Room {
     /// A batch that fills it.
@@ -499,25 +524,65 @@ impl Room {
         // The payer, whose account at 1 has tokens of the mint 3, as another's at 2 has.
         let (payer, mint) = ([1 << 20, 0, 0, 0], [3, 0, 0, 0]);
         let accounts = [([1 << 21, 0, 0, 0], payer), ([1 << 22, 0, 0, 0], [9, 0, 0, 0])].map(|(k, owner)| token_account(&k, &mint, &owner, 1, 1_000));
-        let genesis = accounts.iter().map(|a| Ok((root_at(&a.pubkey, 0).expect("32 bytes"), empty(step_account(a).map_err(|_| StepError::Shape("a token account"))?)))).collect::<Result<_, StepError>>()?;
+        let mut genesis = accounts.iter().map(|a| Ok((root_at(&a.pubkey, 0).expect("32 bytes"), empty(step_account(a).map_err(|_| StepError::Shape("a token account"))?)))).collect::<Result<Vec<_>, StepError>>()?;
+        // An account for each leg, and one for each change of key: whether its key is of several. Every member has the same key, which signs once for each.
+        let (legs, changes) = (self.several + self.legs, self.agreed + self.signed);
+        if legs < self.transactions || changes < self.floors {
+            return Err(StepError::Shape("a transaction without a leg, or a floor without a change of key"));
+        }
+        let of_several: Vec<bool> = [(true, self.several), (false, self.legs), (true, self.agreed), (false, self.signed)].iter().flat_map(|(s, n)| vec![*s; *n]).collect();
+        let holder = |i: usize| -> Root { [1 << 24 | i as u64, 0, 0, 0] };
+        let (keys, next, threshold) = (Keys::new([7; 32]), [5; 4], self.signers as u64);
+        let list = KeyList::new(&[next]).expect("a list of one key");
+        for (i, several) in of_several.iter().enumerate() {
+            let vk = if *several { key_of_several(threshold, &vec![keys.vk(); self.members]).ok_or(StepError::Shape("a key of several"))? } else { keys.vk() };
+            let floor = (legs..legs + self.floors).contains(&i).then(|| wide(&list.floor()));
+            genesis.push((holder(i), Account::Vk(VkAccount { vk: wide(&vk), floor, commitment: wide(&ZERO), port: Vec::new(), nonce: 0 })));
+        }
+        let sign = |m: &Root| keys.sign(0, m).expect("the first of its numbers");
+        let agree = |m: &Root| Shown::Several { threshold, members: (0..self.members).map(|i| (keys.vk(), (i < self.signers).then(|| sign(m)))).collect() };
+
         let names = Opening { id: [1; 50], chain: [2; 50] };
-        let mut b = Batch::new(names.instance(), &Ledger::genesis(genesis, &[])?);
+        let mut b = Batch::new(names.instance(), &Ledger::genesis(genesis, &[next])?);
         (0..self.ticks).for_each(|_| b.tick());
         let [src, dst] = accounts.each_ref().map(|a| root_at(&a.pubkey, 0).expect("32 bytes"));
         [src, dst].into_iter().chain((2..self.credits).map(|_| payer)).try_for_each(|k| b.deposit(k, 1))?;
-        let mut orders = Vec::new();
+        (0..self.deposits).try_for_each(|_| b.deposit(holder(0), self.exits as u64))?;
+        (0..self.registers as u64).try_for_each(|i| b.register([1 << 20 | i, 1, 0, 0]))?;
+        let mut shown = Vec::new();
         for i in 0..self.lamports as u64 {
             let t = Transfer { src: payer, dst: [1 << 23 | i, 0, 0, 0], life: names.life(i), lamports: 1 };
             order(&mut b, &t, FEE + 1)?;
-            orders.push(Order { message: t.message(), accounts: vec![] });
+            shown.push(Shown::Order(Order { message: t.message(), accounts: vec![] }));
         }
         for i in 0..self.tokens as u64 {
             let t = TokenTransfer { payer, src, dst, life: names.life(1 << 32 | i), amount: 1 };
             order_tokens(&mut b, &t, FEE)?;
             let accounts = vec![token_account(&src, &mint, &payer, 1, 1_000 - i), token_account(&dst, &mint, &[9, 0, 0, 0], 1, 1_000 + i)];
-            orders.push(Order { message: t.message(), accounts });
+            shown.push(Shown::Order(Order { message: t.message(), accounts }));
         }
-        Closed::new(b, names, &orders).map_err(|_| StepError::Shape("a room"))
+        for t in 0..self.transactions {
+            // The first pays every exit, with what was deposited for its first leg.
+            let (salt, exits) = ([t as u64, 2, 0, 0], vec![Crossing::value(payer, 1); if t == 0 { self.exits } else { 0 }]);
+            let mine: Vec<usize> = (t..legs).step_by(self.transactions).collect();
+            let tx = tx_of(&salt, &exits, mine.iter().map(|i| holder(*i)));
+            let mut made = Vec::new();
+            for i in mine {
+                let moves = Moves::lamports(if i == 0 { -(self.exits as i64) } else { 0 });
+                let m = b.leg_digest(&tx, &holder(i), &ZERO, &moves).ok_or(StepError::NoAccount)?;
+                let auth = if of_several[i] { Auth::Claimed } else { Auth::Signed(sign(&m)) };
+                shown.extend(of_several[i].then(|| agree(&m)));
+                made.push(StepLeg { key: holder(i), commitment: ZERO, moves, auth });
+            }
+            b.transaction(&Transaction { salt, legs: made, exits, ..Transaction::default() })?;
+        }
+        for i in legs..legs + changes {
+            let m = consent_of(&b, &holder(i), &next).ok_or(StepError::NoAccount)?;
+            b.upgrade(holder(i), next)?;
+            shown.push(if of_several[i] { agree(&m) } else { Shown::Signed(sign(&m)) });
+            shown.extend((i < legs + self.floors).then(|| list.shows(&next).expect("the key it lists")));
+        }
+        Closed::of(b, names, &shown).map_err(|_| StepError::Shape("a room"))
     }
 
     /// The counts of every proof in this room.
@@ -561,7 +626,7 @@ pub fn order_tokens(b: &mut Batch, t: &TokenTransfer, with: u64) -> Result<(), S
     let (Some(left), Some(from), Some(to)) = (left, from, to) else { return Err(shape) };
     let left = Account::Svm { lamports: left, token: None, data: wide(&super::EMPTY_DATA) };
     let writes = vec![(t.payer, left), (t.src, from), (t.dst, to)];
-    b.call(t.payer, with, t.payer, &super::Transaction { salt: message_salt(&t.message()), writes, fee: FEE, ..Default::default() })
+    b.call(t.payer, with, t.payer, &Transaction { salt: message_salt(&t.message()), writes, fee: FEE, ..Default::default() })
 }
 
 /// Take in the entry of the queue that ordered `t` with `with` lamports for its payer, and run it.
@@ -572,9 +637,9 @@ pub fn order(b: &mut Batch, t: &Transfer, with: u64) -> Result<(), StepError> {
     let more = lamports(&t.dst)?.checked_add(t.lamports).ok_or(StepError::Shape("an amount"))?;
     let of = |n| Account::Svm { lamports: n, token: None, data: wide(&super::EMPTY_DATA) };
     let writes = vec![(t.src, of(left)), (t.dst, of(more))];
-    b.call(t.src, with, t.src, &super::Transaction { salt: message_salt(&t.message()), writes, fee: FEE, ..Default::default() })
+    b.call(t.src, with, t.src, &Transaction { salt: message_salt(&t.message()), writes, fee: FEE, ..Default::default() })
 }
 
 #[cfg(test)]
 #[path = "closed_tests.rs"]
-mod tests;
+pub(super) mod tests;

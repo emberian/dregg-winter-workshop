@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! A batch of messages that the queue ordered, runs of the Token program's bytecode among them, settles by its proof alone (`solana_squared::step::closed`, Lean `closed_settles_on_l1`): its proof leaves no
-//! claims, so nothing is carried out on L1 and no account of claims is opened.
+//! claims, so nothing is carried out on L1 and no account of claims is opened. So does one with legs and changes of key that several keys agree to.
 use super::*;
 use panzk_zkvm::solana_squared::evidence::step_account;
-use panzk_zkvm::solana_squared::step::closed::{CLOSED, Closed, Opening, Order, ROOM, TokenTransfer, Transfer, order, order_tokens};
+use panzk_zkvm::solana_squared::step::closed::{self, Closed, KeyList, Opening, Order, Shown, TokenTransfer, Transfer, consent_of, key_of_several, order, order_tokens};
 
 const BOB: Address = [0xB0; 32];
 
@@ -29,8 +29,9 @@ enum Ask {
 }
 
 /// Alice deposits a million lamports, and what two Token accounts need, hers with 1,000 tokens and Bob's with 5. Then she orders `asks` of Bob's, each with 10,000
-/// lamports more for what it pays. A transfer of tokens is run here by the bytecode of mainnet's Token program, and the batch has what that left.
-fn orders(asks: &[Ask]) -> Orders {
+/// lamports more for what it pays. A transfer of tokens is run here by the bytecode of mainnet's Token program, and the batch has what that left. The ledger began
+/// with the accounts `holders` and the keys `registry` too.
+fn orders(asks: &[Ask], holders: Vec<(Root, Account)>, registry: &[Root]) -> Orders {
     let mut world = World::default();
     let id = solana_key(&L1::vault_address().to_bytes());
     let deployed = vec![(TOKEN, load_elf(&root().join("solana-lift/programs/spl_token.so")))];
@@ -43,7 +44,7 @@ fn orders(asks: &[Ask]) -> Orders {
     let who = alice.pubkey().to_bytes();
     let of_tokens = |k: Address, owner: Address, lamports, n| AccountInfoSnapshot { lamports, ..of_token(k, token_bytes(&USD_MINT, &owner, n)) };
     let genesis = [of_tokens(FROM, who, 0, 1_000), of_tokens(TO, BOB, 0, 5)].map(|a| (root_of(&a.pubkey), step_account(&a).unwrap()));
-    let genesis = StepLedger::genesis(genesis.into(), &[]).unwrap();
+    let genesis = StepLedger::genesis(genesis.into_iter().chain(holders).collect(), registry).unwrap();
     let mut batch = Batch::new(of.instance(), &genesis);
     batch.deposit(root_of(&who), 1_000_000).unwrap();
     [FROM, TO].iter().for_each(|k| batch.deposit(root_of(k), RENT).unwrap());
@@ -103,56 +104,143 @@ fn fund(l: &mut L1, o: &Orders) {
     o.orders.iter().for_each(|x| post(l, &o.alice, &x.message));
 }
 
-#[test]
-fn a_batch_of_orders_settles_without_its_claims() {
-    let o = orders(&[Ask::Lamports(300_000), Ask::Tokens(400), Ask::Lamports(250_000), Ask::Tokens(600)]);
+/// Settle the batch by its proof in the room `name`, `shown` being what shows its claims, on L1 where `after_orders` lamports were deposited after what
+/// [`fund`] does. The committee's word for each ledger of `others` in place of the one after the batch is refused. Returns that ledger.
+fn settles(name: &str, o: &Orders, shown: &[Shown], after_orders: &[(u64, Address)], exits: &[Exit], others: &[Digest]) -> StepLedger {
     // What the step book leaves of this batch, L1 would have to establish.
     let step = o.batch.clone().prove(E80, [1; 32]).unwrap().0;
-    assert_eq!(step.claims.len(), 4);
-    let closed = Closed::new(o.batch.clone(), o.names, &o.orders).unwrap();
+    assert_eq!(step.claims.len(), shown.len());
+    let room = closed::ROOMS.iter().find(|r| r.0 == name).unwrap().1.counts().unwrap();
+    let closed = Closed::of(o.batch.clone(), o.names, shown).unwrap();
     let t = Instant::now();
-    let (proof, after) = closed.prove_l1(Opening1::of_room(ROOM), &CLOSED.counts().unwrap(), [5; 32]).unwrap();
-    println!("four orders proved in {:?}", t.elapsed());
+    let (proof, after) = closed.prove_l1(Opening1::of_room(name), &room, [5; 32]).unwrap();
+    println!("{} claims proved in {:?}", shown.len(), t.elapsed());
     assert_eq!(proof.statement.outs[1..5], [0; 4]);
-    let (programs, words) = (room_programs(ROOM), proof.words().unwrap());
+    let (programs, words) = (room_programs(name), proof.words().unwrap());
 
     // A vault that names this key and no other.
     let digest = H.keccak256(&[&[0xFF; 4][..], machine::bytes(&proof.key(&programs).unwrap())].concat());
     let mut l = L1::open_with(&o.genesis.commitment(), settle::name(&H, &o.of.instance(), &digest));
     l.svm.airdrop(&l.payer.pubkey(), 1_000_000_000_000).unwrap();
     l.svm.airdrop(&o.alice.pubkey(), 1_000_000_000).unwrap();
-    fund(&mut l, &o);
+    fund(&mut l, o);
+    after_orders.iter().for_each(|(n, to)| l.deposit(*n, *to));
     let deposits: Vec<Crossing> = l.queue().iter().map(|d| d.crossing().unwrap()).collect();
-    assert_eq!(deposits.len(), 7);
+    assert_eq!(deposits.len(), 3 + o.orders.len() + after_orders.len());
+    let paid: Vec<Crossing> = exits.iter().map(|e| Crossing::value(root_of(&e.recipient), e.amount)).collect();
 
     let key = l.seal(&proof, &programs);
     assert_eq!(key.digest, digest);
     let (check, made) = l.upload(&key, &words, 50);
     let (checked, parts) = l.check(&key, check, &words).unwrap();
-    // A deposit that was not made, or one left out, is not what the proof took in.
-    let told = l.tell(check, &deposits, &[], &[digest]).unwrap();
+    // One lamport more in the last entry of the queue, or that entry left out, is not what the proof took in.
+    let before = l.svm.get_account(&check).unwrap();
+    let mut more = deposits.clone();
+    more.last_mut().unwrap().n += 1;
+    for other in [&more[..], &deposits[..deposits.len() - 1]] {
+        assert_eq!(l.tell(check, other, &paid, &[digest]).unwrap_err(), no(Unchecked::Flows));
+        l.svm.set_account(check, before.clone()).unwrap();
+    }
+    let told = l.tell(check, &deposits, &paid, &[digest]).unwrap();
 
-    // The whole committee signs a header under which Bob has more; and the batch's own.
-    let h = header_of(&l, &o.genesis.commitment(), after.commitment(), &[]);
+    // The whole committee signs a header of another ledger; and the batch's own.
+    let h = header_of(&l, &o.genesis.commitment(), after.commitment(), exits);
     let all = [0, 1, 2, 3];
-    let mut other = o.genesis.clone();
-    other.vault = 1;
-    let theft = Header { post_state: other.commitment(), ..h.clone() };
-    assert_eq!(error_of(l.settle_with(&theft, &l.certificate(&theft, &all), true, &[check])), DENIED);
+    for other in others {
+        assert_ne!(*other, h.post_state);
+        let theft = Header { post_state: *other, ..h.clone() };
+        assert_eq!(error_of(l.settle_with(&theft, &l.certificate(&theft, &all), true, &[check])), DENIED);
+    }
     let settled = l.settle_with(&h, &l.certificate(&h, &all), true, &[check]).unwrap().compute_units_consumed;
-    assert_eq!(l.vault_u64(l1::V_INBOX), 7);
+    assert_eq!(l.vault_u64(l1::V_INBOX), deposits.len() as u64);
     println!(
-        "closed: key {} bytes, book {} bytes, proof {} bytes; check {} units in {} transactions {parts:?}, flows and settlement {} units in {}; no transaction about a claim",
+        "{name}: key {} bytes, book {} bytes, proof {} bytes; check {} units in {} transactions {parts:?}, flows and settlement {} units in {}; no transaction about a claim",
         8 * key.words.len(), 8 * programs.book.len(), 8 * words.len(), checked.units, checked.calls + made.calls, told.units + settled, told.calls + 1
     );
+    for (i, e) in exits.iter().enumerate() {
+        l.claim(&h, exits, i, e.amount).unwrap();
+        assert_eq!(l.svm.get_balance(&Pubkey::new_from_array(e.recipient)), Some(e.amount));
+    }
+    after
+}
+
+#[test]
+fn a_batch_of_orders_settles_without_its_claims() {
+    let o = orders(&[Ask::Lamports(300_000), Ask::Tokens(400), Ask::Lamports(250_000), Ask::Tokens(600)], vec![], &[]);
+    let shown: Vec<Shown> = o.orders.iter().cloned().map(Shown::Order).collect();
+    // Another ledger than the one the batch leaves.
+    let mut other = o.genesis.clone();
+    other.vault = 1;
+    let after = settles("closed", &o, &shown, &[], &[], &[other.commitment()]);
     assert!(matches!(after.get(&root_of(&BOB)), Some(Account::Svm { lamports: 550_000, .. })));
     assert!(matches!(after.get(&root_of(&TO)), Some(Account::Svm { token: Some((_, 1_005)), lamports: RENT, .. })));
+}
+
+/// A treasury under a key of five, of whom three sign, and under a floor that lists the keys it may have; and an account under a key of one.
+const TREASURY: Address = [0x7A; 32];
+const ONE: Address = [0x1E; 32];
+/// Whom the treasury pays on L1.
+const PAYEE: Address = [0x9E; 32];
+
+/// The treasury pays the other account, and a payee on L1; then both have another key, the treasury's one that its floor lists. In the same batch Alice's order runs.
+/// All of it settles by one proof, and nothing about a key is carried out on L1.
+#[test]
+fn a_batch_of_what_keys_say_settles_without_its_claims() {
+    let members: Vec<Keys> = (21..26).map(|n| Keys::new([n; 32])).collect();
+    let (one, next) = (Keys::new([31; 32]), Keys::new([32; 32]).vk());
+    let list = KeyList::new(&[[9; 4], next]).unwrap();
+    let vk = key_of_several(3, &members.iter().map(Keys::vk).collect::<Vec<_>>()).unwrap();
+    let (treasury, other) = (root_of(&TREASURY), root_of(&ONE));
+    let floored = Account::Vk(VkAccount { vk: step::wide(&vk), floor: Some(step::wide(&list.floor())), commitment: step::wide(&[0; 4]), port: Vec::new(), nonce: 0 });
+    let mut o = orders(&[Ask::Lamports(300_000)], vec![(treasury, floored), (other, step::account(&one.vk(), &[0; 4]))], &[next]);
+    // What the members `who` show of `m`, each signing with the key's number `nonce`.
+    let several = |m: &Root, nonce: u64, who: [usize; 3]| Shown::Several {
+        threshold: 3,
+        members: members.iter().enumerate().map(|(i, k)| (k.vk(), who.contains(&i).then(|| k.sign(nonce, m).unwrap()))).collect(),
+    };
+
+    let b = &mut o.batch;
+    b.deposit(treasury, 5_000_000).unwrap();
+    let exits = [Exit::pay(PAYEE, 2_000_000)];
+    let paid = vec![Crossing::value(root_of(&PAYEE), 2_000_000)];
+    let salt = [70, 0, 0, 0];
+    let tx = tx_of(&salt, &paid, [treasury, other].into_iter());
+    let (pays, gets) = (Moves::lamports(-2_300_005), Moves::lamports(300_000));
+    let leg = b.leg_digest(&tx, &treasury, &[1, 0, 0, 0], &pays).unwrap();
+    let signed = one.sign(0, &b.leg_digest(&tx, &other, &[2, 0, 0, 0], &gets).unwrap()).unwrap();
+    let legs = vec![
+        StepLeg { key: treasury, commitment: [1, 0, 0, 0], moves: pays, auth: Auth::Claimed },
+        StepLeg { key: other, commitment: [2, 0, 0, 0], moves: gets, auth: Auth::Signed(signed) },
+    ];
+    b.transaction(&Transaction { salt, legs, exits: paid, fee: 5, ..Transaction::default() }).unwrap();
+    // The ledger before either key is changed: what the committee would have the treasury be.
+    let unchanged = b.ledger().commitment();
+    let agreed = consent_of(b, &treasury, &next).unwrap();
+    b.upgrade(treasury, next).unwrap();
+    let consent = consent_of(b, &other, &next).unwrap();
+    b.upgrade(other, next).unwrap();
+    assert!(matches!(b.claims(), [Claim::Evidence { .. }, Claim::Leg { .. }, Claim::Consent { .. }, Claim::Floor { .. }, Claim::Consent { .. }]));
+    let shown = [
+        Shown::Order(o.orders[0].clone()),
+        several(&leg, 0, [0, 2, 4]),
+        several(&agreed, 1, [1, 2, 3]),
+        list.shows(&next).unwrap(),
+        Shown::Signed(one.sign(1, &consent).unwrap()),
+    ];
+    // The room of orders alone has no place for it.
+    let closed = Closed::of(o.batch.clone(), o.names, &shown).unwrap();
+    assert!(closed.prove_l1(Opening1::of_room("closed"), &closed::ROOMS[0].1.counts().unwrap(), [5; 32]).is_err());
+
+    let after = settles("keyed", &o, &shown, &[(5_000_000, TREASURY)], &exits, &[unchanged, o.genesis.commitment()]);
+    let key = |a: &Root| after.get(a).and_then(Account::as_vk).map(|v| (v.vk, v.nonce));
+    assert_eq!((key(&treasury), key(&other)), (Some((step::wide(&next), 2)), Some((step::wide(&next), 2))));
+    assert!(matches!(after.get(&root_of(&BOB)), Some(Account::Svm { lamports: 300_000, .. })));
 }
 
 /// The step book's own proof of the batch, under a vault that takes it, does not settle by itself: what a closed proof is for.
 #[test]
 fn the_steps_proof_of_orders_waits_for_its_claims() {
-    let o = orders(&[Ask::Tokens(400)]);
+    let o = orders(&[Ask::Tokens(400)], vec![], &[]);
     let (counts, programs) = room("queue");
     let (proof, _) = o.batch.clone().prove_l1(Opening1::of_room("queue"), &counts, [5; 32]).unwrap();
     let words = proof.words().unwrap();

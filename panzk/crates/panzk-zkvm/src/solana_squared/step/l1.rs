@@ -39,7 +39,7 @@ impl Opening1 {
     /// fewer queries, 38 at `2^-6` where 58 are at `2^-4`, and its prover a codeword four times as long. The rooms of one batch are
     /// proved in seconds either way; the larger ones, and the certificates', stay at `2^-4`.
     pub fn of_room(name: &str) -> Self {
-        let log_inv_rate = if matches!(name, "small" | "large" | "open" | "claims" | "closed") { 6 } else { Self::COMMON.shape.log_inv_rate };
+        let log_inv_rate = if matches!(name, "small" | "large" | "open" | "claims" | "closed" | "keyed") { 6 } else { Self::COMMON.shape.log_inv_rate };
         Self { shape: ChainOpening { log_inv_rate, ..Self::COMMON.shape }, ..Self::COMMON }
     }
 
@@ -108,7 +108,7 @@ pub const ROOMS: [(&str, Room); 7] = [
 pub struct Programs {
     /// The verifier that Lean emits for the room's proofs.
     pub programs: Vec<u8>,
-    /// The rows of the circuits those run over. The rooms of the step book share them: L1 holds them once.
+    /// The rows of the circuits those run over. The rooms of one book share them: L1 holds them once.
     pub book: Vec<u64>,
     /// The words of the header that verifier was written for ([`L1Proof::streams`]).
     pub header: Vec<u64>,
@@ -126,8 +126,12 @@ impl Programs {
         // A line is a place and the word there, in hex.
         let word = |l: &str| l.split_once(" 0x").and_then(|(_, w)| u64::from_str_radix(w, 16).ok()).ok_or_else(|| format!("{}: {l}", path.display()));
         let header = header.lines().filter(|l| !l.starts_with('#')).map(word).collect::<Result<_, _>>()?;
-        // The room of claims has every kind of item, so every circuit of the step book. The other books have one room each.
-        let whole = if [super::l1_floor::ROOM, super::closed::ROOM].contains(&name) { name } else { "claims" };
+        // The room of its book that has every circuit any of the book's rooms has.
+        let whole = match name {
+            super::l1_floor::ROOM => name,
+            _ if super::closed::ROOMS.iter().any(|r| r.0 == name) => "keyed",
+            _ => "claims",
+        };
         Ok(Self { programs: of(name)?, book: key::book(&of(whole)?)?, header })
     }
 }

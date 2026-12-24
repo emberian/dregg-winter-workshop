@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-use super::super::{Auth, Keys, Moves, StepLeg, Transaction, account, sig_ok};
+use super::super::{account, sig_ok};
 use super::*;
-use crate::solana_squared::VkAccount;
 use crate::solana_squared::evidence::message_accounts;
 use crate::solana_squared::step::l1::shape_is;
 
@@ -283,6 +282,13 @@ fn keyed(k: &Holders, from: &Ledger) -> (Batch, Vec<Shown>, Said) {
     (b, shown, Said { leg, agreed, signed })
 }
 
+/// [`keyed`], closed.
+pub(in super::super) fn keyed_batch() -> Closed {
+    let (k, from) = holders();
+    let (b, shown, _) = keyed(&k, &from);
+    Closed::of(b, NAMES, &shown).unwrap()
+}
+
 /// A leg under a key of several, a change of key that such a key agrees to, the floor's list, and a change that a key of one signs: the run leaves no claim, and
 /// says what the step says otherwise.
 #[test]
@@ -418,8 +424,32 @@ fn a_member_does_not_sign_for_all() {
     }
 }
 
-/// The shape the emitter reads is the room's.
+/// The wider room has a batch of orders and of what keys say, which the room of orders has not.
 #[test]
-fn the_shape_is_the_rooms() {
-    shape_is(ROOM, CLOSED.shape_files().unwrap());
+fn a_room_has_every_kind_of_claim() {
+    let [orders, every] = ROOMS.map(|(name, room)| {
+        let c = room.counts().unwrap();
+        println!("{name}: {c:?}");
+        c
+    });
+    // Every region the one has, the other has: the rows of its circuits serve both.
+    assert!(orders.activations.iter().zip(&every.activations).all(|(a, b)| *a == 0 || *b > 0));
+    let (k, from) = holders();
+    let (mut b, mut shown, _) = keyed(&k, &from);
+    b.deposit(ALICE, 1_000_000).unwrap();
+    for i in 0..2 {
+        let t = Transfer { src: ALICE, dst: BOB, life: NAMES.life(i), lamports: 7 };
+        order(&mut b, &t, 10_000).unwrap();
+        shown.push(Shown::Order(Order { message: t.message(), accounts: vec![] }));
+    }
+    let counts = SemTileCounts::of(&Closed::of(b, NAMES, &shown).unwrap().run().unwrap());
+    assert!(counts.fits(&every) && !counts.fits(&orders), "{counts:?}");
+}
+
+/// The shapes the emitter reads are the rooms'.
+#[test]
+fn the_shapes_are_the_rooms() {
+    for (name, room) in ROOMS {
+        shape_is(name, room.shape_files().unwrap());
+    }
 }

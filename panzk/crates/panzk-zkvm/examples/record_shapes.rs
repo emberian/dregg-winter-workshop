@@ -79,7 +79,9 @@ fn run() -> Result<(), Failed> {
                 for (name, room) in l1::ROOMS {
                     write(&format!("solana_squared_l1/{name}"), &mut || Ok(room.shape_files()?))?;
                 }
-                write(&format!("solana_squared_l1/{}", closed::ROOM), &mut || Ok(closed::CLOSED.shape_files()?))?;
+                for (name, room) in closed::ROOMS {
+                    write(&format!("solana_squared_l1/{name}"), &mut || Ok(room.shape_files()?))?;
+                }
                 write(&format!("solana_squared_l1/{}", l1_floor::ROOM), &mut || floor(&artifacts))?;
             }
             "last" => {

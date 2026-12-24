@@ -145,8 +145,13 @@ signature or by those of its several: what they sign is the claim with the insta
 may have (`KeyList`), in which the next key is shown at its place. So an account under such keys moves, and has another key, in a batch that L1 settles by its proof alone.
 A batch with any other claim is settled as before. It is one run and no recursion: a proof that verifies the proof of the step and those of its claims
 would be of a program of 31 MB for two of them (`step::fold`), which no key on L1 has room for; this one has 252 kB, and the step book 166.
-Measured in LiteSVM, two transfers of tokens by mainnet's program and two of lamports, at Common128: proved in 2.5 s, checked with 64.0M units in 69 transactions, told and settled
-with 0.13M in three, and none about a claim.
+It is proved for L1 in one of two rooms (`closed::ROOMS`), and a vault names the key of each that it takes. `closed` is for orders alone: eight of lamports and eight of tokens.
+`keyed` has four of each, and beside them four transactions with eight legs between them, half of those under keys of several, four exits, four registrations, and four changes of key, two by a key of
+one and two by a key of several, each under a floor: thirty members of keys, of whom eighteen sign. A batch that has both orders and claims of keys is one proof there. The
+rows of `keyed`'s circuits serve both rooms, so L1 holds them once.
+Measured in LiteSVM at Common128. In `closed`, two transfers of tokens by mainnet's program and two of lamports: proved in 1.2 s, checked with 56.2M units in 57 transactions, told and
+settled with 0.13M in three. In `keyed`, an order of lamports, a treasury's payment under a key of five of whom three sign, to another account and to a payee on L1, and a change of key
+of both accounts, the treasury's under its floor: proved in 1.7 s, checked with 79.5M units in 80 transactions, told and settled with 0.13M in four. In neither is a transaction about a claim.
 
 ## 4. What crosses between Solana and the ledger
 
@@ -431,7 +436,7 @@ encryption are of the first epoch, and orders are sealed to reserved tickets aft
 | L1 settles on | a quorum of the committee, or the stakers' certificate | the quorum, and L1's own run of the batch or check of its proof |
 | A dishonest quorum | can settle a false state | cannot; it can still withhold data or stop |
 | A batch with claims | settles: each member checks them | settles when L1 has established the same claims itself (`CLAIMS_*`, `claim_run`): legs and consents of Ed25519 keys, legs of programs' keys, transactions of Solana programs, and, where the instance names a checker of floors, treasuries' updates and upgrades |
-| A closed batch | | settles by its proof: it has no claims, and no `CLAIMS_*` call is made. Its vault names the key of the room `closed` |
+| A closed batch | | settles by its proof: it has no claims, and no `CLAIMS_*` call is made. Its vault names the key of the room `closed`, of `keyed` for batches with claims of keys, or of both |
 | Claims L1 cannot establish | | a post-quantum wallet's leg, a gate's: such a batch does not settle |
 | A dead committee | the same as on the right, if whoever opened the vault named a time for it (`V_WIND_SLOTS`), whose word it then is that the state is a step ledger's: the state is the last one that the committee signed for. If not, the vault stops | anybody winds it out after the lease and `V_WIND_SLOTS` more (`WIND_OUT`): `RECLAIM` returns deposits, `ESCAPE` pays accounts: whole, but a treasury by updates its floor allows. An account under a key of the row above has no way out, and had none before |
 | In `demo` | the first half | the second half, a batch with no claims |
