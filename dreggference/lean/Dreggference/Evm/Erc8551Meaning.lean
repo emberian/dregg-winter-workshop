@@ -12,6 +12,10 @@ the proof system argues for:
 * `refuted_means`: the refuted assertion's commitment after some layer is not the commitment to the policy's state there,
   though the one before it is to the state that was opened; so (`honest_not_refuted`) an assertion whose layer is right
   is refuted only with two states of one commitment;
+* `settled_claim_means`, `settled_batch_means`: from a finished call of the contract's bytes to that, with the one step
+  that is owed in the statement: `Backed` of the very words whose proof the pinned verifier accepted in this call. It is
+  no hypothesis on all proofs, since an argument system has accepting proofs without a trace and only makes them
+  hard to find: such a hypothesis would hold of no verifier;
 * `under_batch`: a claim with a path to a settled batch's root is one of the eight, or its path and the tree hold two
   blocks with one hash, or a block that hashes to zero.
 -/
@@ -86,6 +90,25 @@ theorem batch_means {p : Params} {os : Nat → Opening} (ok : ∀ k, k < 2 ^ bat
     obtain ⟨j, hj, rfl⟩ := List.mem_map.1 he
     exact (ok j (List.mem_range.1 hj)).small) h _ (List.mem_map.2 ⟨k, List.mem_range.2 hk, rfl⟩)
   exact ofNat_small (by have := (ok k hk).verdict; omega) (verdict_lt _ _) this
+
+/-- **What a claim settled by proof means, from the contract's bytes**: a finished `settleProof` opened its digest as a claim about a withdrawal, on a proof that
+the pinned verifier accepted there; and if that proof's circuit has a trace, the verdict is the policy's. -/
+theorem settled_claim_means {p : Params} {ctx : CallContext} {s t : Frame.State} {out : Bytes} (r : Runs p ctx s) (hs : selector ctx = Sel.settleProof)
+    (h : Frame.run ⟨0, ctx, s⟩ = .ok (.finished out t)) :
+    slot ctx t.world (at_ (asked ctx) 1) = 1 ∧ ∃ (o : Opening) (envelope : Bytes), o.Ok ∧ asked ctx = (o.claim p.model p.policy).digest ∧
+      Accepted p ctx s.world p.claimVk (rootOf (blockBytes (publicPairs p (asked ctx) o))) envelope ∧
+      (Backed (screenCircuit policy) (publicPairs p (asked ctx) o) → o.verdict = verdict policy o.withdrawal) := by
+  obtain ⟨h1, o, envelope, ok, hd, ha⟩ := settled_by_proof r hs h
+  exact ⟨h1, o, envelope, ok, hd, ha, screened_means ok⟩
+
+/-- The same of a batch: eight openings under the settled root, on one accepted proof. -/
+theorem settled_batch_means {p : Params} {ctx : CallContext} {s t : Frame.State} {out : Bytes} (r : Runs p ctx s) (hs : selector ctx = Sel.settleBatch)
+    (h : Frame.run ⟨0, ctx, s⟩ = .ok (.finished out t)) :
+    slot ctx t.world (at_ (asked ctx) 2) = 2 ∧ ∃ (os : Nat → Opening) (envelope : Bytes), (∀ k, k < 2 ^ batchLog → (os k).Ok) ∧
+      asked ctx = batchRoot (fun k => ((os k).claim p.model p.policy).digest) ∧ Accepted p ctx s.world p.batchVk (rootOf (blockBytes (batchPairs p os))) envelope ∧
+      (Backed (batchCircuit policy batchLog) (batchPairs p os) → ∀ k, k < 2 ^ batchLog → (os k).verdict = verdict policy (os k).withdrawal) := by
+  obtain ⟨h1, os, envelope, ok, hd, ha⟩ := batch_by_proof r hs h
+  exact ⟨h1, os, envelope, ok, hd, ha, batch_means ok⟩
 
 /-! ## Refutations -/
 
@@ -296,6 +319,6 @@ theorem under_batch {p : Params} {ctx : CallContext} {w : World} {d root : Nat} 
   obtain ⟨path, h1, h2, h3⟩ := under_path u
   exact ⟨os, envelope, path, ok, ha, open_batch hd (fun _ => keccak_lt _) path h1 h2 (h3.trans hr)⟩
 
-#assert_std_axioms under_batch screened_means batch_means step_means refuted_means honest_not_refuted open_batch publicPairs_words batchPairs_words stepPairs_words
+#assert_std_axioms settled_claim_means settled_batch_means under_batch screened_means batch_means step_means refuted_means honest_not_refuted open_batch publicPairs_words batchPairs_words stepPairs_words
 
 end Dreggference.Evm.Erc8551.Verifier
