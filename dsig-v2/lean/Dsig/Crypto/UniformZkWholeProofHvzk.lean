@@ -3,6 +3,10 @@ import Dsig.Prelude.CountingGame
 import Dsig.Prelude.ProbabilisticRelationalHoare
 import Dsig.Crypto.OpeningMask
 import Dsig.BinField.GF2_64
+import Dsig.ConcreteSecurity.HidingRows
+import Dsig.ConcreteSecurity.EverydayRows
+import Dsig.ConcreteSecurity.CommonRows
+import Dsig.ConcreteSecurity.SemTurnPlan
 
 /-!
 # `Dsig.Crypto.UniformZkWholeProofHvzk` — Whole-Proof `UniformPlan` (`ZKU1`) `pRHL` Two-Witness HVZK & `pad_null < 5` Coupling Leak Tooth
@@ -10,7 +14,14 @@ import Dsig.BinField.GF2_64
 Composes `Dsig.Prelude.ProbabilisticRelationalHoare` (`pRHL` bijection coupling over finite uniform
 masking tapes) with `Dsig.Crypto.OpeningMask` (`ker W` rank & characteristic-2 affine shift
 equivalence) to mechanize whole-proof statistical honest-verifier zero-knowledge for `UniformPlan`
-(`crates/dsig-binfield/src/pcs_uniform.rs`, `crates/dsig-slab/src/zk.rs`):
+(`crates/dsig-binfield/src/pcs_uniform.rs`, `crates/dsig-slab/src/zk.rs`).
+
+The proof system here is a `UniformWholeSystem`: any additive maps for the opened fibers, the claim
+coupling and the sum-checks, any Boolean tests, with the rank conditions H1 to H4 as hypotheses. No
+theorem here or elsewhere says that the messages of the prover that runs are such a system's, or that
+H1 to H3 hold of its layout: the prover checks the ranks at run time
+(`UniformPlan::general_position`), and only H4's count is proved of the shipped rows (item 3). So
+"whole proof" is the whole of this model's view.
 
 1. **Joint Whole-Proof View & `pad_null ≥ 5` Coupling Masking (`WholeUniformView`,
    `pad_null_lifts_to_opening_kernel`, `padKernelReachesCoupling_of_rightInv`,
@@ -23,7 +34,8 @@ equivalence) to mechanize whole-proof statistical honest-verifier zero-knowledge
    Constructs an involutive affine bijection `φ_{w0, w1}` on `(u_rows, pad_randomness)` preserving
    both `nonAbort` (zero witness-dependent retry/timing leakage) and `WholeUniformView` identically,
    yielding exact `0` `pRHL` total-variation distance.
-3. **Shipped `UniformPlan` `pad_null ≥ 5` Parameter Pins (`shipped_uniform_plans_pad_null_ge_five`).**
+3. **`pad_null ≥ 5` at every row a hiding plan may take (`shippedHidingRows_pad_null_ge_five`)**, read
+   from the tables that the Rust plans are written from.
 4. **General Rank-Nullity Obstruction & Cryptanalytic Negative Tooth
    (`exists_nonzero_left_kernel`, `pad_map_not_surjective_of_pad_null_lt_five`,
    `pad_null_lt_five_witness_leak_functional`, `tooth_pad_null_lt_five_leaks_claim_coupling`,
@@ -518,20 +530,24 @@ theorem uniform_whole_proof_zero_retry_leakage (h2 : (2 : F) = 0)
 
 end WholeViewAlgebra
 
-/-- Shipped `UniformPlan::for_slab_128` 128-bit hiding profiles (`pcs_uniform.rs`,
-`UniformZkByteVerify.lean`, `BinPcsShipped.lean`): `J = 16` uniform rows and
-`2^pad_bits - queries ≥ 5` across all seven shipped query counts
-(`59` at `bv = 18` `Classical128`; `96, 108, 116` at `bv = 19` `Classical128`/`Qrom128`/`Qrom148`;
-and `127, 176, 190` at `bv = 20` `Classical128`/`Qrom128`/`Qrom148`). -/
-theorem shipped_uniform_plans_pad_null_ge_five :
-    (16 ≥ 16 ∧ 2 ^ 6 - 59 ≥ 5) ∧
-    (16 ≥ 16 ∧ 2 ^ 7 - 96 ≥ 5) ∧
-    (16 ≥ 16 ∧ 2 ^ 7 - 108 ≥ 5) ∧
-    (16 ≥ 16 ∧ 2 ^ 7 - 116 ≥ 5) ∧
-    (16 ≥ 16 ∧ 2 ^ 8 - 127 ≥ 5) ∧
-    (16 ≥ 16 ∧ 2 ^ 8 - 176 ≥ 5) ∧
-    (16 ≥ 16 ∧ 2 ^ 8 - 190 ≥ 5) := by
-  decide
+/-- Every row a hiding plan may take: the 128-bit tiers' (`HidingRows`), those of `Everyday80` and
+`Common128` at both destinations, and the SemVM's small tables' (`SemTurnPlan`). -/
+def shippedHidingRows : List Dsig.ConcreteSecurity.BinPcsPlan.Row :=
+  open Dsig.ConcreteSecurity.BinPcsPlan in
+  hidingRows ++ (everydayHidingChainRows ++ everydayHidingOffchainRows)
+    ++ (commonHidingChainRows ++ commonHidingOffchainRows) ++ (semTurnRows ++ semCompactRows)
+
+/-- **`pad_null ≥ 5` at every hiding row.** At `q` queries a data row's pad block has
+`2^(padBits q)` words, and at least five of them are beyond the opened fibers: the count that a claim
+coupling in `GF(2^64)^5` asks for (`PadKernelReachesCoupling`). The rows are the tables that the
+Rust plans are written from, so a row whose query count leaves fewer is refused here. -/
+theorem shippedHidingRows_pad_null_ge_five :
+    shippedHidingRows.all (fun r =>
+      decide (5 ≤ 2 ^ Dsig.ConcreteSecurity.BinPcsPlan.padBits r.queries - r.queries)) = true := by
+  decide +kernel
+
+/-- It is no property of every query count: at `60` it fails. -/
+theorem pad_null_lt_five_at_60 : ¬ 5 ≤ 2 ^ Dsig.ConcreteSecurity.BinPcsPlan.padBits 60 - 60 := by decide
 
 /-! ## 4. General `pad_null < 5` Rank-Nullity Obstruction & Cryptanalytic Negative Tooth -/
 
@@ -1092,7 +1108,7 @@ end Dsig.Crypto.UniformZkWholeProofHvzk
   Dsig.Crypto.UniformZkWholeProofHvzk.uniform_whole_proof_two_witness_bijection
   Dsig.Crypto.UniformZkWholeProofHvzk.uniform_whole_proof_prhl_zero_dist
   Dsig.Crypto.UniformZkWholeProofHvzk.uniform_whole_proof_zero_retry_leakage
-  Dsig.Crypto.UniformZkWholeProofHvzk.shipped_uniform_plans_pad_null_ge_five
+  Dsig.Crypto.UniformZkWholeProofHvzk.shippedHidingRows_pad_null_ge_five
   Dsig.Crypto.UniformZkWholeProofHvzk.exists_nonzero_left_kernel
   Dsig.Crypto.UniformZkWholeProofHvzk.pad_map_not_surjective_of_pad_null_lt_five
   Dsig.Crypto.UniformZkWholeProofHvzk.pad_null_lt_five_witness_leak_functional
