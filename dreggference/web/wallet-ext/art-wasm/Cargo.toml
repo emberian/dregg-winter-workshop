@@ -1,0 +1,44 @@
+[package]
+name = "solana2-art"
+version = "0.1.0"
+edition = "2024"
+license = "AGPL-3.0-or-later"
+publish = false
+description = "The Solana² wallet's studio of private generative pieces, for wasm32-unknown-unknown"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+dsig-field = { path = "../../../../dsig-v2/crates/dsig-field", features = ["std"] }
+dsig-binfield = { path = "../../../../dsig-v2/crates/dsig-binfield" }
+dsig-realcrypto = { path = "../../../../dsig-v2/crates/dsig-realcrypto" }
+dsig-slab = { path = "../../../../dsig-v2/crates/dsig-slab" }
+dsig-sheetpan = { path = "../../../../dsig-v2/crates/dsig-sheetpan" }
+dreggference-wire = { path = "../../../crates/dreggference-wire", default-features = false, features = ["std"] }
+zeroize = "1"
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+getrandom-02 = { package = "getrandom", version = "0.2", features = ["custom"] }
+
+[workspace]
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
+
+# Where a proof's time goes.
+[profile.release.package.dsig-field]
+opt-level = 3
+[profile.release.package.dsig-binfield]
+opt-level = 3
+[profile.release.package.dsig-slab]
+opt-level = 2
+[profile.release.package.dsig-keccak-gkr]
+opt-level = 2
+
+[profile.test]
+opt-level = 3

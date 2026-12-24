@@ -2,11 +2,13 @@
 // The wallet, wherever it runs: the extension's service worker and the embedded provider differ in where they store, how they ask
 // the user and nothing else. The seed is on disk only as `vault.ts` seals it, and in memory only inside the module of `core.ts`.
 import type { Account, Core, Review } from "./core.ts";
+import { type Act, type Credential, type CredentialSummary, type Policy, type Presented, type Sets, type Standing, setsOf, treeOf } from "./credentials.ts";
+import type { Disclosure } from "./disclosure.ts";
 import { type Attempt, type Kind, type Method, type Permissions, allowed, readPermissions } from "./gate.ts";
 import type { Prove } from "./prover.ts";
-import { type Kept, type Sealed, backupOf, open, openHere, seal, sealHere, seedOf } from "./vault.ts";
+import { type Closed, type Kept, type Sealed, backupOf, open, openHere, openText, seal, sealHere, sealText, seedOf } from "./vault.ts";
 import { Node, baseUrl } from "./node.ts";
-import { encode, hex, unhex } from "./wire.ts";
+import { encode, framed, hex, unhex } from "./wire.ts";
 
 /** Test networks only: the wallet signs for no other chain. */
 export const CHAINS = ["solana:devnet", "solana:localnet"] as const;
@@ -51,7 +53,10 @@ export type PageRequest =
   | { method: "oneTimeKey" }
   | { method: "receive"; nonce: string }
   | { method: "notes"; of: ShieldedAccount }
-  | { method: "requestDisclosure"; about: DisclosureRequest };
+  | { method: "requestDisclosure"; about: DisclosureRequest }
+  | { method: "credentials" }
+  | { method: "enroll"; attrs: string[] }
+  | { method: "present"; policy: Policy; act: Act };
 
 /** A shielded account as everybody sees it (`wallet-wasm/src/spend.rs` `Shielded`): bytes in hex or as `Uint8Array`, numbers as decimal strings or `bigint`. */
 export type ShieldedAccount = Record<string, unknown>;
@@ -61,20 +66,19 @@ export type Holding = { commitment: string; leafIndex: string; asset: string; am
 /** What a recovery comes to: `why` it cannot finish, or `null`. */
 export type Recovered = { lane: string; refused: (string | null)[]; why: string | null; devices: { keys: string[]; need: number; freeze: number }; after: string | null };
 
-export type PathStep = { position: number; siblings: string[] };
-export type Innocence = { cleanPath: PathStep[]; gap: [string, string]; gapPath: PathStep[] };
-/** A site shows the records it asks about. The wallet finds its own among them. */
-export type DisclosureRequest = { challenge: string; expires: string; scope: string; cleanRoot: string; badGapRoot: string;
-  candidates: { record: Record<string, unknown>; innocence?: Innocence }[] };
-export type Choice = { commitment: string; innocence: boolean; opening: boolean };
-type Found = { commitment: string; leafIndex: string; asset: string; amount: string; salt: string; ownerRoot: string };
+/** A site shows the whole account that it asks about, and the association sets it goes by. The wallet finds its own notes, and makes their paths itself. */
+export type DisclosureRequest = { challenge: string; expires: string; of: ShieldedAccount; sets: Sets; cleanRoot: string; badGapRoot: string };
+/** A note to show: whole, or that it is innocent. */
+export type Choice = { commitment: string; opening: boolean };
+/** A note that can be shown, and whether the sets take it. */
+export type Disclosable = { commitment: string; leafIndex: string; asset: string; amount: string; innocent: boolean };
 
 /** One-time keys that signed: of `account`, the key `nonce`, on `digest`. */
 type Use = { account: string; nonce: string; digest: string };
 /** Messages one key may sign. A second is for an update whose batch went without it: it shows secrets, and leaves 128 bits. A third would not. */
 const A_KEY = 2;
 
-const METHOD_OF: Record<string, Method> = { message: "signMessage", transaction: "signTransaction", shieldedSwap: "spendNotes", shieldedExit: "spendNotes", shieldedRenew: "spendNotes" };
+const METHOD_OF: Record<string, Method> = { message: "signMessage", transaction: "signTransaction", shieldedSwap: "spendNotes", shieldedExit: "spendNotes", shieldedRenew: "spendNotes", present: "credentials" };
 const random = () => crypto.getRandomValues(new Uint8Array(32));
 const OWN = "This wallet";
 const DECLINED = "The request was declined.";
@@ -86,11 +90,13 @@ export class Wallet {
   readonly prove: Prove;
   /** Called whenever the keys are used, to put off the lock. */
   readonly used: () => void;
+  /** Whether the pages it serves are the wallet's own, and may know why nothing is shown. Another site is not told: that somebody is too young is an answer too. */
+  readonly own: boolean;
   #account: Account | undefined;
   /** One change of what is stored at a time. */
   #writes: Promise<unknown> = Promise.resolve();
-  constructor(core: Core, store: Store, ask: Ask, prove: Prove, used: () => void = () => {}) {
-    this.core = core; this.store = store; this.ask = ask; this.prove = prove; this.used = used;
+  constructor(core: Core, store: Store, ask: Ask, prove: Prove, used: () => void = () => {}, own = false) {
+    this.core = core; this.store = store; this.ask = ask; this.prove = prove; this.used = used; this.own = own;
   }
 
   get account(): Account | undefined { return this.#account; }
@@ -244,6 +250,18 @@ export class Wallet {
         await this.#unlocked(origin);
         return this.holdings(r.of);
       case "requestDisclosure": return this.#disclose(origin, r.about);
+      case "credentials":
+        await this.#allow(origin, "credentials");
+        await this.#unlocked(origin);
+        return this.summaries();
+      case "enroll":
+        await this.#allow(origin, "credentials");
+        await this.#unlocked(origin);
+        return this.enroll(r.attrs);
+      case "present":
+        await this.#allow(origin, "credentials");
+        await this.#unlocked(origin);
+        return this.#present(origin, JSON.parse(JSON.stringify({ policy: r.policy, act: r.act })) as { policy: Policy; act: Act });
       case "sign": return this.#sign(origin, r);
       default: throw new Error("Not a request this wallet knows.");
     }
@@ -253,35 +271,44 @@ export class Wallet {
     if (r.chain !== undefined && !(CHAINS as readonly string[]).includes(r.chain)) throw new Error("This wallet signs for Solana test networks only.");
     // A copy: what is reviewed is what is signed.
     const request = JSON.parse(JSON.stringify(r.request)) as typeof r.request;
-    await this.#allow(origin, METHOD_OF[Object.keys(request)[0] ?? ""] ?? "signPqLeg");
+    const kind = Object.keys(request)[0] ?? "";
+    if (kind === "present") throw new Error("Not a request this wallet knows.");
+    await this.#allow(origin, METHOD_OF[kind] ?? "signPqLeg");
     const { address } = await this.#unlocked(origin);
     if (r.account !== address) throw new Error("Unknown account.");
-    return this.#approved(origin, request);
+    return this.#approved(origin, await this.#gated(request));
   }
 
   /** What the wallet's own page asks for. It is read, shown and approved as a site's request is; the site is the wallet. */
   async approve(request: Record<string, unknown>): Promise<Record<string, unknown>> {
     await this.#unlocked(OWN);
-    return this.#approved(OWN, JSON.parse(JSON.stringify(encode(request))) as Record<string, unknown>);
+    return this.#approved(OWN, await this.#gated(JSON.parse(JSON.stringify(encode(request))) as Record<string, unknown>));
   }
 
   async #approved(origin: string, request: Record<string, unknown>): Promise<Record<string, unknown>> {
     const pins = await this.pins(), name = (await this.network())?.name ?? null;
     const review = this.core.call<Review>({ review: { request, pins } });
-    // A proof authorizes a spend of a note, made here and now, while the user looks on.
-    const proves = METHOD_OF[Object.keys(request)[0] ?? ""] === "spendNotes";
+    // A proof authorizes a spend of a note, and shows what is shown of a credential. It is made here and now, while the user looks on.
+    const kind = Object.keys(request)[0] ?? "", presents = kind === "present", proves = presents || METHOD_OF[kind] === "spendNotes";
+    const gated = !!(request[kind] as { gate?: unknown } | undefined)?.gate;
     let done!: () => void;
     const work = new Promise<void>(r => { done = r; });
     try {
-      const shown = await this.ask<string>("intent", { origin, review, network: name, proves }, undefined, proves ? work : undefined);
-      if (review.refused !== null) throw new Error("Blind signing refused: " + review.refused + ".");
+      const shown = await this.ask<string>("intent", { origin, review, network: name, proves, presents }, undefined, proves ? work : undefined);
+      if (review.refused !== null && (presents || gated) && !this.own && origin !== OWN) throw new Error(DECLINED);
+      if (review.refused !== null) throw new Error(presents ? review.refused.charAt(0).toUpperCase() + review.refused.slice(1) + "." : "Blind signing refused: " + review.refused + ".");
       if (shown !== review.shown) throw new Error(DECLINED);
       const update = request.update as Record<string, unknown> | undefined;
       // Where it goes now. The batch may have moved on while the user read.
       if (update) update.slot = await this.#slot();
       const signed = this.core.call<Record<string, unknown>>({ authorize: { request, pins, shown, random: random() } }), job = this.core.takeJob();
       if (update) await this.#count(signed.uses as Use[]);
-      return job ? { ...signed, spend: hex(await this.prove(job)) } : signed;
+      if (!job) return signed;
+      const proved = await this.prove(job);
+      if (presents) return { ...signed, admission: hex(proved) };
+      if (!gated) return { ...signed, spend: hex(proved) };
+      const [spend, admission] = framed(proved);
+      return { ...signed, spend: hex(spend!), admission: hex(admission!) };
     } finally { done(); }
   }
 
@@ -313,29 +340,90 @@ export class Wallet {
   async holdings(of: ShieldedAccount): Promise<Holding[]> { return this.core.call({ holdings: { of, pins: await this.pins() } }); }
   async receive(nonce: bigint): Promise<string> { return this.core.call<{ address: string }>({ address: { nonce: String(nonce) } }).address; }
 
+  // --- Credentials ---
+
+  /** The credentials that the wallet keeps, whole. No site gets this. */
+  async credentials(): Promise<Credential[]> {
+    const closed = await this.store.get("credentials") as Closed | undefined;
+    return closed === undefined ? [] : JSON.parse(await openText(this.#storeKey(), closed)) as Credential[];
+  }
+  #storeKey(): Uint8Array { return unhex(this.core.call<string>("storeKey")); }
+  async #keep(l: readonly Credential[]): Promise<void> { await this.store.set("credentials", await sealText(this.#storeKey(), JSON.stringify(l))); }
+
+  async #node(): Promise<Node> {
+    const n = await this.network();
+    if (!n) throw new Error("No network is pinned.");
+    return new Node(n.sequencer);
+  }
+
+  /** What a site is told of them: how each stands with its issuer, by the list that the pinned network's node has. */
+  async summaries(): Promise<CredentialSummary[]> {
+    const all = await this.credentials();
+    if (!all.length) return [];
+    const tree = treeOf(await (await this.#node()).issuerList());
+    const standing = (credential: Credential) => { try { return this.core.call<Standing>({ standing: { credential, tree } }); } catch { return null; } };
+    return all.map(c => ({ issuer: c.issuer, schema: c.schema, standing: standing(c) }));
+  }
+
+  /** Have the pinned network's demonstration issuer enroll `attrs`, under a blinding factor that is made here, and keep the credential. The issuer is told the attributes: it
+   *  is who vouches for them. */
+  async enroll(attrs: readonly string[]): Promise<Standing> {
+    const node = await this.#node(), { issuer, schema } = await node.credentials(), blind = hex(crypto.getRandomValues(new Uint8Array(24)));
+    const { slot } = await node.enroll({ attrs: [...attrs], blind }), credential: Credential = { issuer, schema, attrs: [...attrs], blind, slot };
+    // Kept before anything else can fail: nobody makes the blinding factor again.
+    await this.#write(async () => this.#keep([credential, ...await this.credentials()]));
+    return this.core.call<Standing>({ standing: { credential, tree: treeOf(await node.issuerList()) } });
+  }
+
+  /** Forget the credential at a place in its issuer's list. */
+  drop(slot: string): Promise<void> { return this.#write(async () => this.#keep((await this.credentials()).filter(c => c.slot !== slot))); }
+
+  /** The newest credential of the policy's issuer and schema, with the issuer's list to find its path in. */
+  async #holding(policy: Policy): Promise<{ credential: Credential; tree: ReturnType<typeof treeOf> }> {
+    const credential = (await this.credentials()).find(c => c.issuer === policy.issuer && c.schema === policy.schema);
+    if (!credential) throw new Error("This wallet has no credential of the issuer that is asked for.");
+    return { credential, tree: treeOf(await (await this.#node()).issuerList()) };
+  }
+
+  /** Show what `policy` asks, for `act`. The user is told of each attribute what becomes of it. */
+  async present(request: { policy: Policy; act: Act }): Promise<Presented> {
+    await this.#unlocked(OWN);
+    return this.#present(OWN, request);
+  }
+  async #present(origin: string, { policy, act }: { policy: Policy; act: Act }): Promise<Presented> {
+    return await this.#approved(origin, { present: { policy, act, ...await this.#holding(policy) } }) as Presented;
+  }
+
+  /** A spend at a venue that asks for more than the spend names the venue's policy as its `gate`. The wallet adds the credential, and what the node publishes. */
+  async #gated(request: Record<string, unknown>): Promise<Record<string, unknown>> {
+    const kind = Object.keys(request)[0] ?? "", body = request[kind] as { gate?: Policy | null } | undefined;
+    if (METHOD_OF[kind] !== "spendNotes" || !body?.gate) return request;
+    const policy = body.gate, sets = policy.association === null ? null : setsOf(await (await this.#node()).associationSets());
+    return { [kind]: { ...body, gate: { policy, ...await this.#holding(policy), sets } } };
+  }
+
   async pins(): Promise<Record<string, unknown>> {
     const n = await this.network();
     return n ? { bridge: n.bridge, vault: n.vault, chain: n.chain, instance: n.instance, solana: n.solana, programs: n.programs } : { programs: [] };
   }
 
-  async #disclose(origin: string, about: DisclosureRequest): Promise<unknown> {
+  async #disclose(origin: string, about: DisclosureRequest): Promise<Disclosure> {
     await this.#allow(origin, "requestDisclosure");
     await this.#unlocked(origin);
     if (BigInt(about.expires) > BigInt(Math.floor(Date.now() / 1000) + 24 * 3600)) throw new Error("A disclosure is good for a day at most.");
-    const mine = this.core.call<Found[]>({ scan: { records: about.candidates.map(c => c.record), scope: about.scope } });
-    if (!mine.length) throw new Error("None of these notes is this wallet's.");
-    const paths = new Map(about.candidates.map(c => [c.record.commitment as string, c.innocence]));
-    const statement = (choices: readonly Choice[]) => ({ audience: origin, challenge: about.challenge, expires: about.expires, scope: about.scope,
-      cleanRoot: about.cleanRoot, badGapRoot: about.badGapRoot, items: mine.flatMap(n => {
-        const c = choices.find(c => c.commitment === n.commitment);
-        return c ? [{ commitment: n.commitment, leafIndex: n.leafIndex, innocence: c.innocence ? paths.get(n.commitment) ?? null : null,
-          opening: c.opening ? { asset: n.asset, amount: n.amount, ownerRoot: n.ownerRoot, salt: n.salt } : null }] : [];
-      }) });
-    const read = (choices: readonly Choice[]) => this.core.call<Review>({ discloseReview: { request: statement(choices) } });
-    const answer = await this.ask<{ choices: Choice[]; shown: string }>("disclosure",
-      { origin, notes: mine.map(n => ({ commitment: n.commitment, leafIndex: n.leafIndex, asset: n.asset, amount: n.amount, innocence: paths.get(n.commitment) !== undefined })) },
-      async x => read(x as Choice[]));
-    if (!answer) throw new Error(DECLINED);
-    return this.core.call({ disclose: { request: statement(answer.choices), shown: answer.shown, random: random() } });
+    // A copy: what is reviewed is what is shown.
+    const { of, sets, cleanRoot, badGapRoot, challenge, expires } = JSON.parse(JSON.stringify(about)) as DisclosureRequest, pins = await this.pins();
+    const notes = this.core.call<Disclosable[]>({ disclosable: { of, pins, sets } });
+    if (!notes.length) throw new Error("None of these notes is this wallet's.");
+    const request = (choices: readonly Choice[]) => ({ audience: origin, challenge, expires, of, sets, cleanRoot, badGapRoot, choices: choices.map(({ commitment, opening }) => ({ commitment, opening })) });
+    let done!: () => void;
+    const work = new Promise<void>(r => { done = r; });
+    try {
+      const answer = await this.ask<{ choices: Choice[]; shown: string }>("disclosure", { origin, notes },
+        async x => this.core.call<Review>({ discloseReview: { request: request(x as Choice[]), pins } }), work);
+      if (!answer) throw new Error(DECLINED);
+      const made = this.core.call<Disclosure>({ disclose: { request: request(answer.choices), pins, shown: answer.shown, random: random() } }), job = this.core.takeJob();
+      return job ? { ...made, proofs: framed(await this.prove(job)).map(hex) } : made;
+    } finally { done(); }
   }
 }

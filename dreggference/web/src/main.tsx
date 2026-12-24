@@ -14,12 +14,13 @@ import { Crossing } from "./views/crossing";
 import { Gate } from "./views/gate";
 import { Ledger } from "./views/ledger";
 import { NodePage, Offline } from "./views/node";
+import { Optimize } from "./views/optimize";
 import { Ask, Take } from "./views/take";
 import { Wallet } from "./views/wallet";
 
-const NAMES: Record<string, string> = { wallet: "Wallet", cash: "Private balance", crossing: "Move SOL", ledger: "Explorer", build: "Build", about: "How it works", gate: "Withdrawals that a model approves", node: "Node", take: "A payment for you", ask: "A request for SOL" };
+const NAMES: Record<string, string> = { wallet: "Wallet", cash: "Private balance", crossing: "Move SOL", ledger: "Explorer", build: "Build", about: "How it works", gate: "Withdrawals that a model approves", optimize: "Contracts", node: "Node", take: "A payment for you", ask: "A request for SOL" };
 /** A ledger that Solana checks by a proof has accounts under one-time keys, and no pool and no notes. */
-const views = (chain: Chain): readonly string[] => chain.network()?.oneTime === false ? ["cash", "crossing", "ledger", "build", "about"] : ["wallet", "ledger", "build", "about"];
+const views = (chain: Chain): readonly string[] => chain.network()?.oneTime === false ? ["cash", "crossing", "ledger", "optimize", "build", "about"] : ["wallet", "ledger", "optimize", "build", "about"];
 const read = () => { const [view = "", ...rest] = location.hash.replace(/^#\/?/, "").split("/"); return { view, at: rest.join("/") }; };
 
 function App() {
@@ -52,6 +53,7 @@ function App() {
         <Match when={!chain.state()}><Offline chain={chain} /></Match>
         <Match when={view() === "take" && route().at}>{seed => <Take chain={chain} session={session} seed={seed()} />}</Match>
         <Match when={view() === "ask" && route().at}>{at => <Ask chain={chain} session={session} at={at()} />}</Match>
+        <Match when={view() === "optimize"}><Optimize chain={chain} session={session} at={route().at} /></Match>
         <Match when={view() === "crossing"}><Crossing chain={chain} session={session} /></Match>
         <Match when={view() === "ledger"}><Ledger chain={chain} at={route().at} /></Match>
         <Match when={view() === "build"}><Build chain={chain} session={session} /></Match>

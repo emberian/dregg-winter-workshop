@@ -155,6 +155,8 @@ tr[data-bad] td { color: var(--bad); }
 td[data-ruling=CLEAN] { color: var(--good); font-weight: 580; } td[data-ruling=SUSPICIOUS] { color: var(--wait); font-weight: 580; }
 
 .crumbs { display: flex; flex-wrap: wrap; gap: 16px; margin: 24px 0 -16px; font-size: 14px; }
+.rows-plain { margin: 0; padding: 0; list-style: none; }
+.step > h3 { margin-top: 0; }
 .step + .step { margin-top: 16px; padding-top: 16px; border-top: 1px solid var(--line); }
 .step-of { margin: 0 0 6px; color: var(--soft); font-size: 13px; }
 .items li { display: grid; grid-template-columns: 5.6em minmax(0, 1fr); gap: 8px; padding: 4px 0; font-size: 14px; overflow-wrap: anywhere; }

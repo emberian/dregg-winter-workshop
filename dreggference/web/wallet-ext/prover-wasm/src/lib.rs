@@ -1,9 +1,13 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! The wallet's prover. `wallet.wasm` makes a [`Job`] when the user has approved a spend of a shielded note; this module makes the
-//! proof, on the same device, with the engine's own prover (`panzk_zkvm::solana_squared::shielded_spend`), and checks it as a
-//! receiver does before anybody gets it.
+//! The wallet's prover. `wallet.wasm` makes a job when the user has approved it; this module makes the proof, on the same device, with
+//! the engine's own prover, and checks it as a receiver does before anybody gets it. A job is one of
 //!
-//! The module is apart from the wallet's because it is large: it is loaded when a spend is approved, and dropped after it. It imports
+//! * a [`Job`]: a spend of a shielded note (`panzk_zkvm::solana_squared::shielded_spend`);
+//! * a [`Presenting`]: what a credential shows at a venue, and nothing else of it (`solana_squared::credentials`);
+//! * a [`GatedSpend`]: a spend with what a venue asks beside it, which is a credential and that the note is innocent;
+//! * [`HeldNotes`]: that notes which are held are innocent, for one reader, without saying which notes.
+//!
+//! The module is apart from the wallet's because it is large: it is loaded when a job is approved, and dropped after it. It imports
 //! nothing, so it has no way to send what it is given anywhere.
 
 use zeroize::Zeroize;
@@ -15,6 +19,19 @@ pub mod shielded_note;
 #[path = "../../../../../panzk/crates/panzk-zkvm/src/solana_squared/shielded_spend.rs"]
 #[allow(dead_code)]
 pub mod shielded_spend;
+
+pub mod credentials;
+#[path = "../../../../../panzk/crates/panzk-zkvm/src/pool5_joinsplit_poi.rs"]
+#[allow(dead_code)]
+pub mod pool5_joinsplit_poi;
+#[path = "../../../../../panzk/crates/panzk-zkvm/src/tab.rs"]
+#[allow(dead_code)]
+pub mod tab;
+#[allow(dead_code)]
+pub mod uniform_blind_vc;
+#[path = "../../../../../panzk/crates/panzk-zkvm/src/wire.rs"]
+#[allow(dead_code)]
+mod wire;
 
 pub type Digest = [u8; 50];
 type Key = Digest;
@@ -29,10 +46,23 @@ mod bushel_host {
     pub use dsig_field::keccak::digest50_framed as digest50;
 }
 
-use shielded_note::Job;
+use credentials::{
+    Admission, Credential, CredentialPolicy, GatedSpend, HeldCheck, HeldNotes, Innocence, Presenting, Sets, admission_for_spend, context, door, door_scope,
+    no_grants, present, trees,
+};
+use shielded_note::{Hash, Job};
 use shielded_spend::spend_circuit;
+use uniform_blind_vc::{IssuerFreshnessPolicy, UniformBlindVcCircuit, VerificationPolicy};
 
-// The proof's randomness comes with the job. The crates below link a source for provers this module does not call.
+/// The seed of one of the engine's proofs. The randomness came with the job, from the browser: this module has no source of its own.
+fn fresh_zk_seed(domain: &[u8], entropy: Hash) -> Result<Hash, std::io::Error> {
+    if entropy == [0; 32] {
+        return Err(std::io::Error::other("a job without randomness"));
+    }
+    Ok(bushel_host::digest50(b"solana2-prover/seed/v1", &[domain, &entropy])[..32].try_into().expect("32 bytes"))
+}
+
+// The crates below link a source of randomness for provers this module does not call.
 #[cfg(target_arch = "wasm32")]
 getrandom_02::register_custom_getrandom!(no_randomness);
 #[cfg(target_arch = "wasm32")]
@@ -40,17 +70,112 @@ fn no_randomness(_: &mut [u8]) -> Result<(), getrandom_02::Error> {
     Err(getrandom_02::Error::UNSUPPORTED)
 }
 
-/// Prove the spend of `job`: [`shielded_spend::Spend::to_bytes`].
+/// Prove `job`: the bytes of a spend ([`shielded_spend::Spend`]) or of an [`Admission`]; for a [`GatedSpend`] the spend and the admission,
+/// and for [`HeldNotes`] an [`Innocence`] of each, every one after its length in four bytes.
 pub fn prove(job: &[u8]) -> Result<Vec<u8>, String> {
-    let mut job = Job::from_bytes(job).ok_or("Not a spend to prove.")?;
+    let bad = |_| "Not a job this prover knows.";
+    match job.first_chunk::<8>() {
+        Some(Presenting::TAG) => prove_presentation(Presenting::from_bytes(job).map_err(bad)?),
+        Some(GatedSpend::TAG) => prove_gated(GatedSpend::from_bytes(job).map_err(bad)?),
+        Some(HeldNotes::TAG) => prove_held(HeldNotes::from_bytes(job).map_err(bad)?),
+        _ => {
+            let mut job = Job::from_bytes(job).ok_or("Not a spend to prove.")?;
+            let proved = prove_spend(&job);
+            wipe(&mut job);
+            proved
+        }
+    }
+}
+
+fn wipe(job: &mut Job) {
+    job.seed.zeroize();
+    job.spending.owned.key.zeroize();
+}
+
+fn forget(c: &mut Credential) {
+    c.blind.zeroize();
+    c.attrs.zeroize();
+}
+
+fn prove_spend(job: &Job) -> Result<Vec<u8>, String> {
     if *spend_circuit().digest50() != job.circuit {
         return Err("The account's notes are spent by another circuit than this prover's.".into());
     }
     let s = &job.spending;
     let proved = s.prove(job.profile, job.seed).and_then(|p| p.check(&s.scope, s.out, &s.binding, job.profile).map(|()| p.to_bytes()));
-    job.seed.zeroize();
-    job.spending.owned.key.zeroize();
     proved.map_err(|e| format!("The spend was not proved: {e}"))
+}
+
+/// The bytes of `a`, once the credential's proof and signatures hold at the venue for `scope` and `subject`.
+fn checked(a: &Admission, policy: &CredentialPolicy, scope: &Hash, subject: &Hash) -> Result<Vec<u8>, String> {
+    let att = &a.presentation.issuer_attestation;
+    let asked = VerificationPolicy {
+        expected_issuer_vk: &policy.issuer,
+        freshness: IssuerFreshnessPolicy::ExactCredRoot { expected_cred_root: att.cred_root, min_issuer_epoch: att.issuer_epoch },
+        expected_cap_root_digest: &door(&policy.venue).cap.cap_id(),
+        expected_reg_root: &no_grants(),
+        current_slot: 0,
+        context: &context(policy, scope, subject),
+        expected_profile: policy.profile,
+    };
+    let circuit = UniformBlindVcCircuit::load().map_err(|e| format!("{e:?}"))?;
+    circuit.verify_at_context(&a.presentation, &asked).map_err(|e| format!("The credential's proof does not hold: {e:?}"))?;
+    a.to_bytes()
+}
+
+fn prove_presentation(mut p: Presenting) -> Result<Vec<u8>, String> {
+    let made = present(&p.policy, &p.credential, &p.scope, &p.subject, None, p.entropy);
+    let answer = made.and_then(|presentation| checked(&Admission { presentation, innocence: None }, &p.policy, &p.scope, &p.subject));
+    p.entropy.zeroize();
+    forget(&mut p.credential);
+    answer
+}
+
+/// Items, each after its length.
+fn framed(items: &[Vec<u8>]) -> Vec<u8> {
+    items.iter().flat_map(|b| [&(b.len() as u32).to_le_bytes()[..], b].concat()).collect()
+}
+
+fn prove_gated(mut g: GatedSpend) -> Result<Vec<u8>, String> {
+    let answer = (|| {
+        let (policy, s, seed) = (&g.policy, &g.spend.spending, g.spend.seed);
+        let sets = g.sets.as_ref().map(trees).transpose()?;
+        let era = g.credential.attestation.issuer_epoch;
+        let a = admission_for_spend(policy, &g.credential, era, s, seed, sets.as_ref().map(|(c, b)| (c, b)), seed)?;
+        let admission = checked(&a, policy, &door_scope(policy, era), &s.nullifier())?;
+        if let (Some(i), Some((clean, bad))) = (&a.innocence, &sets) {
+            let roots = Sets { clean_root: clean.root(), bad_gap_root: bad.root() };
+            i.check_held(clean.depth(), &roots, &s.scope, &s.root, &a.presentation.statement.bus_port_commit, policy.profile).map_err(|e| e.to_string())?;
+        }
+        Ok(framed(&[prove_spend(&g.spend)?, admission]))
+    })();
+    wipe(&mut g.spend);
+    forget(&mut g.credential);
+    answer
+}
+
+fn prove_held(mut h: HeldNotes) -> Result<Vec<u8>, String> {
+    let answer = (|| {
+        let (clean, bad) = trees(&h.sets)?;
+        let roots = Sets { clean_root: clean.root(), bad_gap_root: bad.root() };
+        let one = |n: &Job| {
+            let s = &n.spending;
+            let i = Innocence::prove(s, n.seed, &clean, &bad, &h.memo, n.profile, n.seed)?;
+            let name = i.check_held(clean.depth(), &roots, &s.scope, &s.root, &h.memo, n.profile).map_err(|e| e.to_string())?;
+            if name != s.nullifier() { Err("The proof is of another note.".to_string()) } else { Ok(i.to_bytes()) }
+        };
+        Ok(framed(&h.notes.iter().map(one).collect::<Result<Vec<_>, _>>()?))
+    })();
+    h.notes.iter_mut().for_each(wipe);
+    answer
+}
+
+/// Whether the innocence of a held note is what its reader asked for ([`HeldCheck`]).
+pub fn check(asked: &[u8]) -> Result<(), String> {
+    let c = HeldCheck::from_bytes(asked).map_err(|_| "Not something this module checks.")?;
+    let i = Innocence::from_bytes(&c.innocence).ok_or("Not a proof that a note is innocent.")?;
+    let name = i.check_held(c.depth, &c.sets, &c.scope, &c.anchor, &c.memo, c.profile).map_err(|e| e.to_string())?;
+    if name == c.name { Ok(()) } else { Err("The proof is of a note with another name.".into()) }
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -61,13 +186,10 @@ mod exports {
         Box::into_raw(vec![0u8; n].into_boxed_slice()).cast()
     }
 
-    /// Prove the job at `p`, which is wiped: `address << 32 | length` of an answer, which is a byte, zero for a spend, and then the
-    /// spend or why there is none.
-    #[unsafe(no_mangle)]
-    extern "C" fn ssq_prove(p: *mut u8, n: usize) -> u64 {
+    fn answered(p: *mut u8, n: usize, of: impl FnOnce(&[u8]) -> Result<Vec<u8>, String>) -> u64 {
         // SAFETY: `p` is of `ssq_alloc(n)` and is given once; the caller is this module's loader.
         let mut job = unsafe { Box::from_raw(std::ptr::slice_from_raw_parts_mut(p, n)) };
-        let answer = super::prove(&job);
+        let answer = of(&job);
         zeroize::Zeroize::zeroize(&mut job);
         let b = match answer {
             Ok(b) => [&[0][..], &b].concat(),
@@ -76,5 +198,18 @@ mod exports {
         .into_boxed_slice();
         let n = b.len() as u64;
         (Box::into_raw(b).cast::<u8>() as u64) << 32 | n
+    }
+
+    /// Prove the job at `p`, which is wiped: `address << 32 | length` of an answer, which is a byte, zero for a proof, and then what
+    /// was proved ([`super::prove`]) or why nothing was.
+    #[unsafe(no_mangle)]
+    extern "C" fn ssq_prove(p: *mut u8, n: usize) -> u64 {
+        answered(p, n, super::prove)
+    }
+
+    /// [`super::check`], answered as [`ssq_prove`] is: a byte, zero when the proof holds, and then nothing or why it does not.
+    #[unsafe(no_mangle)]
+    extern "C" fn ssq_check(p: *mut u8, n: usize) -> u64 {
+        answered(p, n, |b| super::check(b).map(|()| Vec::new()))
     }
 }

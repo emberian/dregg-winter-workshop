@@ -11,11 +11,13 @@
 //!
 //! **The interface.** The module imports nothing. A request is JSON, with bytes in hex and 64-bit numbers in decimal strings,
 //! and beside it one blob of bytes; the answer is JSON. The seed comes in by [`ssq_open`], which wipes the buffer it came in. What a
-//! spend of a shielded note is proved from goes out by [`ssq_job`], once, to the prover on this device (`prover-wasm`).
+//! spend of a shielded note, a credential or a disclosure is proved from goes out by [`ssq_job`], once, to the prover on this device
+//! (`prover-wasm`).
 
 #[macro_use]
 pub mod json;
 
+pub mod credentials;
 pub mod disclose;
 pub mod engine;
 pub mod guardian;
@@ -26,7 +28,15 @@ pub mod node;
 pub mod notes;
 pub mod solana;
 pub mod spend;
+#[path = "../../../../../panzk/crates/panzk-zkvm/src/tab.rs"]
+#[allow(dead_code)]
+pub mod tab;
+#[allow(dead_code)]
+pub mod uniform_blind_vc;
 pub mod update;
+#[path = "../../../../../panzk/crates/panzk-zkvm/src/wire.rs"]
+#[allow(dead_code)]
+mod wire;
 
 use std::cell::RefCell;
 
@@ -113,7 +123,7 @@ fn leave_job(job: Zeroizing<Vec<u8>>) {
     JOB.set(Some(job));
 }
 
-/// The job of the spend that was authorized last. It has the spend key: it is for `prover-wasm`, and is given once.
+/// The job of what was authorized last. It has the spend key, or a credential: it is for `prover-wasm`, and is given once.
 pub fn take_job() -> Option<Zeroizing<Vec<u8>>> {
     JOB.take()
 }
@@ -168,9 +178,16 @@ choice! {
         Holdings { of: spend::Shielded, pins: intent::Pins },
         /// A note for the holder of `address`.
         Pay { address: json::Bytes, note: notes::Payment, random: Hex<32> },
-        /// What a disclosure tells its reader, and then the disclosure, signed.
-        DiscloseReview { request: disclose::Request },
-        Disclose { request: disclose::Request, shown: Hex<50>, random: Hex<32> },
+        /// How a credential stands in its issuer's list.
+        Standing { credential: credentials::Credential, tree: credentials::Tree },
+        /// What the wallet's credentials are sealed under where they are stored. It is for the wallet's own store.
+        StoreKey,
+        /// The unspent notes of this wallet, and which of them `sets` take.
+        Disclosable { of: spend::Shielded, pins: intent::Pins, sets: credentials::Sets },
+        /// What a disclosure tells its reader, and then the disclosure, whose proofs the prover makes of the job that is left.
+        DiscloseReview { request: Box<disclose::Request>, pins: intent::Pins },
+        Disclose { request: Box<disclose::Request>, pins: intent::Pins, shown: Hex<50>, random: Hex<32> },
+        /// A reader's check of all of a disclosure but its proofs, which it answers for the prover's `ssq_check`.
         VerifyDisclosure { disclosure: Box<disclose::Disclosure> },
     }
 }
@@ -218,8 +235,11 @@ pub fn call(request: &[u8], blob: &[u8]) -> Result<Value, String> {
         Call::Scan { records, scope } => with_keys(|k| out(k.notes().scan(&records, &scope.0))),
         Call::Holdings { of, pins } => with_keys(|k| out(of.holdings(&pins, k.notes())?)),
         Call::Pay { address, note, random } => out(notes::pay(&address.0, &note, &random.0)?),
-        Call::DiscloseReview { request } => out(request.review()?),
-        Call::Disclose { request, shown, random } => with_keys(|k| out(k.disclose(request, &shown.0, &random.0)?)),
+        Call::Standing { credential, tree } => out(credential.standing(&tree)?),
+        Call::StoreKey => with_keys(|k| out(Hex(*k.store_key()))),
+        Call::Disclosable { of, pins, sets } => with_keys(|k| out(disclose::disclosable(&of, &pins, &sets, k.notes())?)),
+        Call::DiscloseReview { request, pins } => with_keys(|k| out(request.review(&pins, k.notes())?)),
+        Call::Disclose { request, pins, shown, random } => with_keys(|k| out(k.disclose(&request, &pins, &shown.0, &random.0)?)),
         Call::VerifyDisclosure { disclosure } => out(disclosure.verify()?),
     }
 }

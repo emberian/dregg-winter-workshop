@@ -40,7 +40,7 @@ export class Core {
 
   lock(): void { this.#x.ssq_lock(); }
 
-  /** What the spend that was authorized last is proved from. It has the spend key: it is for the prover alone, which wipes it. */
+  /** What was authorized last is proved from this. It has the spend key or a credential: it is for the prover alone, which wipes it. */
   takeJob(): Uint8Array<ArrayBuffer> | undefined {
     const at = this.#x.ssq_job(), p = Number(at >> 32n), n = Number(at & 0xffffffffn);
     if (n === 0) return undefined;

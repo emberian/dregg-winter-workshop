@@ -1,0 +1,110 @@
+// Credentials at rest, what a node says of them in the module's words, and what a site is told. No browser: node --test wallet-ext/tests
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import { demoAttributes, policyOf, treeOf } from "../src/credentials.ts";
+import { verifyDisclosure } from "../src/disclosure.ts";
+import { backupOf, openText, sealText } from "../src/vault.ts";
+import { Wallet } from "../src/wallet.ts";
+import { framed, hex } from "../src/wire.ts";
+
+const ISSUER = "ab".repeat(1312), VENUE = "5a".repeat(32), KEY = "07".repeat(32);
+const asked = { venue: VENUE, schema: "7", must_show: "4", shown: ["0", "0", "1", "0", "0", "0"], range: ["18", "150"], association: null, profile: "everyday80" };
+const tree = { era: "40", leaves: ["01".repeat(32)], attestation: { issuer_epoch: "40", cred_root: "02".repeat(32), signature: "03" } };
+const act = { faucet: { day: "40", to: "a1".repeat(32) } };
+const network = { name: "Test", rpc: "http://127.0.0.1:1", sequencer: "http://127.0.0.1:2", bridge: "00".repeat(32), vault: "00".repeat(32), chain: "00".repeat(50), instance: "00".repeat(32), anchor: "00".repeat(156) };
+
+/** A wallet whose module and prover are played, in front of a node that is. What each was asked is in `seen`. */
+function played({ own = false, refused = null } = {}) {
+  const kept = new Map([["network", network]]), seen = { calls: [], asks: [], bodies: [], jobs: 0 };
+  let job;
+  const core = { open() {}, lock() {}, takeJob: () => { const j = job; job = undefined; return j; }, call(r) {
+    seen.calls.push(r);
+    if (r === "account") return { address: "me" };
+    if (r === "storeKey") return KEY;
+    if (r.standing) return { era: "40", among: 1 };
+    if (r.review) return { title: "", effects: [], shown: "digest", refused };
+    if (r.authorize) { job = new Uint8Array([1]); return r.authorize.request.present ? { tag: "t", scope: "s", subject: "u" } : { nullifier: "n" }; }
+    throw new Error("not played: " + JSON.stringify(r));
+  } };
+  const ask = async (kind, details) => { seen.asks.push([kind, details]); return kind === "permission" ? true : details.review.refused === null ? "digest" : undefined; };
+  const prove = async () => { seen.jobs++; return new Uint8Array([2, 0, 0, 0, 9, 9, 1, 0, 0, 0, 7]); };
+  const wallet = new Wallet(core, { get: async k => kept.get(k), set: async (k, v) => { kept.set(k, v); } }, ask, prove, () => {}, own);
+  globalThis.fetch = async (url, init) => {
+    const path = new URL(url).pathname;
+    if (init.body) seen.bodies.push([path, JSON.parse(init.body)]);
+    const ok = { "/credentials": { issuer: ISSUER, schema: "7" }, "/credentials/tree": tree, "/credentials/enroll": { slot: "0", era: "40" }, "/credentials/sets": { depth: 6, clean: [["1", "02"]], bad: ["3"], clean_root: "c", bad_gap_root: "b", scope: "s", anchor: "a" } }[path];
+    return new Response(JSON.stringify({ ok }));
+  };
+  return { wallet, kept, seen };
+}
+test("credentials are sealed to one wallet's key", async () => {
+  const key = () => new Uint8Array(32).fill(7), c = await sealText(key(), "34 years");
+  assert.equal(await openText(key(), c), "34 years");
+  assert(!JSON.stringify(c).includes("34 years"));
+  await assert.rejects(openText(new Uint8Array(32).fill(8), c), /not this wallet's/);
+  const wiped = key();
+  await openText(wiped, c);
+  assert(wiped.every(b => b === 0), "the key is wiped");
+});
+
+test("the prover's items come apart as they were put together, or not at all", () => {
+  assert.deepEqual(framed(new Uint8Array([2, 0, 0, 0, 9, 8, 0, 0, 0, 0])).map(hex), ["0908", ""]);
+  assert.throws(() => framed(new Uint8Array([3, 0, 0, 0, 9, 8])), /cut short/);
+});
+
+test("a policy and a list are in the module's words", () => {
+  assert.deepEqual(policyOf(ISSUER, asked), { venue: VENUE, issuer: ISSUER, schema: "7", mustShow: "4", shown: asked.shown, range: ["18", "150"], association: null, profile: "everyday80" });
+  assert.deepEqual(treeOf(tree).attestation, { issuerEpoch: "40", credRoot: "02".repeat(32), signature: "03" });
+  const a = demoAttributes({ age: 34, region: 756, human: true, accredited: false });
+  assert.deepEqual([a.length, ...a.slice(0, 4)], [6, "34", "756", "1", "0"]);
+});
+
+test("a site has a credential kept and shown, and never reads it", async () => {
+  const { wallet, kept, seen } = played();
+  await wallet.create(await backupOf(new Uint8Array(32)), "correct horse battery");
+  const site = "https://venue.example";
+  await wallet.serve(site, { method: "connect" });
+  const attrs = ["34", "756", "1", "0", "40", "4711"];
+  assert.deepEqual(await wallet.serve(site, { method: "enroll", attrs }), { era: "40", among: 1 });
+  const [path, body] = seen.bodies[0];
+  assert.deepEqual([path, body.attrs, body.blind.length], ["/credentials/enroll", attrs, 48]);
+  assert(!JSON.stringify(kept.get("credentials")).includes("4711"), "at rest it is sealed");
+  assert.deepEqual(await wallet.serve(site, { method: "credentials" }), [{ issuer: ISSUER, schema: "7", standing: { era: "40", among: 1 } }]);
+  const shown = await wallet.serve(site, { method: "present", policy: policyOf(ISSUER, asked), act });
+  assert.deepEqual([shown.tag, shown.admission.length > 0], ["t", true]);
+  assert(!JSON.stringify(shown).includes("4711"));
+  // A site gives no credential of its own, and cannot reach a presentation around its own permission.
+  await assert.rejects(wallet.serve(site, { method: "sign", account: "me", request: { present: { policy: policyOf(ISSUER, asked), act } } }), /Not a request/);
+  await assert.rejects(wallet.serve(site, { method: "present", policy: { ...policyOf(ISSUER, asked), issuer: "cd".repeat(1312) }, act }), /no credential of the issuer/);
+  // A swap at a venue: the site names the policy, and the wallet adds the credential and the sets it asked the node for.
+  const swap = await wallet.serve(site, { method: "sign", account: "me", request: { shieldedSwap: { gate: { ...policyOf(ISSUER, asked), association: 6 } } } });
+  assert.deepEqual([swap.spend, swap.admission], ["0909", "07"]);
+  const { gate } = seen.calls.findLast(c => c.authorize).authorize.request.shieldedSwap;
+  assert.deepEqual([gate.credential.attrs, gate.sets], [attrs, { depth: 6, clean: [["1", "02"]], bad: ["3"] }]);
+  const plain = await wallet.serve(site, { method: "sign", account: "me", request: { shieldedSwap: {} } });
+  assert.deepEqual([plain.spend.length, "admission" in plain], [22, false]);
+});
+
+test("only the wallet's own page is told why a credential does not do", async () => {
+  for (const own of [false, true]) {
+    const { wallet, kept, seen } = played({ own, refused: "the venue asks for age from 18 to 150, and this credential has another" });
+      await wallet.create(await backupOf(new Uint8Array(32)), "correct horse battery");
+    await wallet.serve("https://venue.example", { method: "connect" });
+    await wallet.serve("https://venue.example", { method: "enroll", attrs: ["17", "756", "1", "0", "40", "1"] });
+    const said = await wallet.serve("https://venue.example", { method: "present", policy: policyOf(ISSUER, asked), act }).catch(e => e.message);
+    assert.match(said, own ? /^The venue asks for age from 18 to 150/ : /^The request was declined\.$/);
+    assert.equal(seen.jobs, 0, "nothing was proved");
+    assert.equal(seen.asks.at(-1)[1].presents, true, "the user is shown why");
+  }
+});
+
+test("a reader takes a disclosure for its own question alone, with every proof checked", async () => {
+  const expected = { audience: "https://desk.example", challenge: "01", anchor: "02", depth: 6, cleanRoot: "03", badGapRoot: "04", profile: "everyday80" };
+  const d = { statement: { ...expected, expires: "100", names: ["05"], openings: [] }, proofs: ["06"], publicKey: null, signature: null };
+  const checked = [], core = { call: () => ({ innocent: 1, opened: 0, checks: ["0a", "0b"] }) }, prove = async b => { checked.push(hex(b)); return new Uint8Array(); };
+  assert.deepEqual(await verifyDisclosure(core, prove, d, expected, 99_000), { innocent: 1, opened: 0 });
+  assert.deepEqual(checked, ["0a", "0b"]);
+  await assert.rejects(verifyDisclosure(core, prove, d, { ...expected, cleanRoot: "00" }, 99_000), /cleanRoot/);
+  await assert.rejects(verifyDisclosure(core, prove, d, expected, 101_000), /no longer good/);
+  await assert.rejects(verifyDisclosure(core, async () => { throw new Error("does not verify"); }, d, expected, 99_000), /does not verify/);
+});

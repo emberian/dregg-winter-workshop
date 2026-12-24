@@ -35,6 +35,8 @@ pub struct Keys {
     notes: NoteKeys,
     /// The seed of [`Keys::one_time`]'s, whose tree takes a moment to make.
     once: Zeroizing<[u8; 32]>,
+    /// What the wallet's credentials are sealed under where they are stored.
+    store: Zeroizing<[u8; 32]>,
     one_time: OnceCell<step::Keys>,
 }
 
@@ -60,6 +62,7 @@ impl Keys {
             pq,
             notes: NoteKeys::new(&derive("drgpool5-spend", seed), &derive("drgpool5-view", seed)),
             once: derive("one-time", seed),
+            store: derive("credentials", seed),
             one_time: OnceCell::new(),
         }
     }
@@ -77,6 +80,11 @@ impl Keys {
     /// The keys of the wallet's account in a ledger whose proof checks the signatures ([`crate::update`]).
     pub fn one_time(&self) -> &step::Keys {
         self.one_time.get_or_init(|| step::Keys::new(*self.once))
+    }
+
+    /// The key that the wallet's credentials are sealed under at rest. It opens nothing else.
+    pub fn store_key(&self) -> &[u8; 32] {
+        &self.store
     }
 
     pub fn notes(&self) -> &NoteKeys {
@@ -125,19 +133,31 @@ impl Keys {
             ])),
             Signs::Update(u) => Ok(u.sign(pins, self.one_time())?.write()),
             Signs::Spend(plan) => {
-                let (job, public) = plan.job(self.notes.secret(b"proof", &[random, shown]));
-                crate::leave_job(job.to_bytes().ok_or("The ledger's proofs have parameters this wallet does not know.")?);
+                let made = plan.job(self.notes.secret(b"proof", &[random, shown]));
+                let (job, public) = made.ok_or("The ledger's proofs have parameters this wallet does not know.")?;
+                crate::leave_job(job);
                 Ok(public.write())
+            }
+            Signs::Present(showing) => {
+                let (job, told) = showing.job(self.notes.secret(b"presentation", &[random, shown]));
+                crate::leave_job(job);
+                Ok(told.write())
             }
         }
     }
 
-    pub fn disclose(&self, request: disclose::Request, shown: &[u8; 50], random: &[u8; 32]) -> Result<Disclosure, String> {
-        let digest = request.review()?.shown.0;
+    /// The disclosure that the user was shown, but for the proofs of its notes: their job is left for the prover ([`crate::take_job`]).
+    pub fn disclose(&self, request: &disclose::Request, pins: &Pins, shown: &[u8; 50], random: &[u8; 32]) -> Result<Disclosure, String> {
+        let read = request.read(pins, &self.notes)?;
+        let digest = read.statement.digest();
         if digest != *shown {
             return Err("The disclosure is not the one that was shown.".into());
         }
-        let signature = Bytes(self.ml_dsa(&digest, disclose::CTX, random)?);
-        Ok(Disclosure { statement: request, public_key: Bytes(self.pq_public.clone()), signature })
+        // Whoever gets an opening can show it on: the key says who showed it. The other notes' owner speaks in their proofs.
+        let signed = if read.statement.openings.is_empty() { None } else { Some(Bytes(self.ml_dsa(&digest, disclose::CTX, random)?)) };
+        if let Some(job) = read.job(|i| self.notes.secret(b"innocence", &[random, shown, &[i]]))? {
+            crate::leave_job(job);
+        }
+        Ok(Disclosure { statement: read.statement, proofs: Vec::new(), public_key: signed.as_ref().map(|_| Bytes(self.pq_public.clone())), signature: signed })
     }
 }

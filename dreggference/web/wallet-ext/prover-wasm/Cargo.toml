@@ -4,16 +4,23 @@ version = "0.1.0"
 edition = "2024"
 license = "AGPL-3.0-or-later"
 publish = false
-description = "The Solana² wallet's prover of spends of shielded notes, for wasm32-unknown-unknown"
+description = "The Solana² wallet's prover of spends, credentials and innocent notes, for wasm32-unknown-unknown"
 
 [lib]
 crate-type = ["cdylib", "rlib"]
+# The engine's files keep their own tests in `panzk-zkvm`. This crate's are in `tests`.
+test = false
+doctest = false
 
 [dependencies]
+dregg-authmesh = { path = "../../../../identity/crates/dregg-authmesh" }
+dregg-tab = { path = "../../../../identity/crates/dregg-tab", default-features = false, features = ["alloc"] }
 dsig-field = { path = "../../../../dsig-v2/crates/dsig-field", features = ["std"] }
 dsig-binfield = { path = "../../../../dsig-v2/crates/dsig-binfield" }
+dsig-mldsa = { path = "../../../../dsig-v2/crates/dsig-mldsa" }
 dsig-realcrypto = { path = "../../../../dsig-v2/crates/dsig-realcrypto" }
 dsig-slab = { path = "../../../../dsig-v2/crates/dsig-slab" }
+dsig-solana-wire = { path = "../../../../dsig-v2/crates/dsig-solana-wire", default-features = false, features = ["std"] }
 dreggference-wire = { path = "../../../crates/dreggference-wire", default-features = false, features = ["std"] }
 zeroize = "1"
 
@@ -21,6 +28,10 @@ zeroize = "1"
 getrandom-02 = { package = "getrandom", version = "0.2", features = ["custom"] }
 
 [workspace]
+
+# `panzk-zkvm`'s own features, which its files name.
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(feature, values("full"))'] }
 
 [profile.release]
 opt-level = "s"

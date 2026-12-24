@@ -1,0 +1,72 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Credentials beside the wallet's module (`wallet-wasm/src/credentials.rs`): what a node says of them, in the module's words, and what a page
+// does with them at a node's doors. A node gives an issuer's list and a venue's sets whole, so asking for them says nothing of who asks.
+import type { Node } from "./node.ts";
+
+/** A credential as the wallet keeps it, sealed. All of it but the issuer and the schema stays on this device, until the user shows some of it. */
+export type Credential = { issuer: string; schema: string; attrs: string[]; blind: string; slot: string };
+/** What a site is told of one: not its attributes and not its place. `standing` is `null` when the issuer's list does not have it now. */
+export type CredentialSummary = { issuer: string; schema: string; standing: Standing | null };
+/** The issuer's era, and how many are in its list. */
+export type Standing = { era: string; among: number };
+
+/** What a venue asks (`solana_squared::credentials::CredentialPolicy`), and what a wallet is asked to show it for. */
+export type Policy = { venue: string; issuer: string; schema: string; mustShow: string; shown: string[]; range: [string, string]; association: number | null; profile: string };
+export type Act = { faucet: { day: string; to: string } } | { vote: { poll: string; choice: string; question: string; option: string } } | { once: { kind: string; window: string; subject: string } };
+/** What leaves the device: `admission` is for the venue, and has the tag in it. */
+export type Presented = { admission: string; tag: string; scope: string; subject: string };
+
+/** An issuer's list and a venue's association sets as the module reads them. */
+export type Tree = { era: string; leaves: string[]; attestation: { issuerEpoch: string; credRoot: string; signature: string } };
+export type Sets = { depth: number; clean: [string, string][]; bad: string[] };
+
+/** The same from a node (`GET /credentials`, `/credentials/tree`, `/credentials/sets`). */
+export type NodePolicy = { venue: string; schema: string; must_show: string; shown: string[]; range: [string, string]; association: number | null; profile: string };
+export type NodeDesk = { issuer: string; schema: string; era: string; enrolled: number; venues: { faucet: NodePolicy; poll: NodePolicy; pool: NodePolicy | null };
+  faucet: { window: string; lamports: string | null; acted: number }; poll: { id: string; question: string; options: string[]; tally: number[]; acted: number } };
+export type NodeTree = { era: string; leaves: string[]; attestation: { issuer_epoch: string; cred_root: string; signature: string } };
+export type NodeSets = Sets & { clean_root: string; bad_gap_root: string; scope: string; anchor: string };
+
+export const policyOf = (issuer: string, p: NodePolicy): Policy =>
+  ({ venue: p.venue, issuer, schema: p.schema, mustShow: p.must_show, shown: p.shown, range: p.range, association: p.association, profile: p.profile });
+export const treeOf = ({ era, leaves, attestation: a }: NodeTree): Tree => ({ era, leaves, attestation: { issuerEpoch: a.issuer_epoch, credRoot: a.cred_root, signature: a.signature } });
+export const setsOf = ({ depth, clean, bad }: NodeSets): Sets => ({ depth, clean, bad });
+
+/** The attributes of the demonstration issuer's schema, in order. */
+export const DEMO_SCHEMA = String(0x5351_4944_0000_0001n);
+export type DemoAttributes = { age: number; region: number; human: boolean; accredited: boolean };
+/** Six numbers for the demonstration issuer: with them the day, and a serial number that nobody else has. */
+export function demoAttributes(a: DemoAttributes): string[] {
+  const serial = crypto.getRandomValues(new BigUint64Array(1))[0]!;
+  return [a.age, a.region, a.human ? 1 : 0, a.accredited ? 1 : 0, Math.floor(Date.now() / 86_400_000)].map(String).concat(String(serial));
+}
+
+/** Who holds credentials: the wallet itself, or a page of ours that asks it through its Wallet Standard features. */
+export interface Holder {
+  /** Have the user approve what is shown, and the device prove it. */
+  present(request: { policy: Policy; act: Act }): Promise<Presented>;
+}
+
+/** The doors of a node's network where a credential acts once. Each answers what the node said, beside what was handed in. */
+export class Doors {
+  readonly node: Node;
+  readonly holder: Holder;
+  constructor(node: Node, holder: Holder) { this.node = node; this.holder = holder; }
+
+  look(): Promise<NodeDesk> { return this.node.credentials(); }
+
+  /** Have the faucet pay the account at `to`, in hex: once a day for each credential, whatever the address. */
+  async claim(to: string): Promise<{ handed: Presented; tag: string; paid: Record<string, unknown> }> {
+    const { issuer, venues, faucet } = await this.look();
+    const handed = await this.holder.present({ policy: policyOf(issuer, venues.faucet), act: { faucet: { day: faucet.window, to } } });
+    return { handed, ...await this.node.claimOnce({ kind: "faucet", window: faucet.window, to, admission: handed.admission }) };
+  }
+
+  /** Vote for the option with this number, from zero: once for each credential. */
+  async vote(choice: number): Promise<{ handed: Presented; tag: string; tally: number[] }> {
+    const { issuer, venues, poll } = await this.look(), option = poll.options[choice];
+    if (option === undefined) throw new Error("The poll has no such option.");
+    const handed = await this.holder.present({ policy: policyOf(issuer, venues.poll), act: { vote: { poll: poll.id, choice: String(choice), question: poll.question, option } } });
+    return { handed, ...await this.node.vote({ poll: poll.id, choice, admission: handed.admission }) };
+  }
+}

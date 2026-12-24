@@ -82,6 +82,21 @@ export async function openHere(k: Kept): Promise<Uint8Array> {
   catch { throw new Error("This browser has lost the key of its wallet. Open the wallet again with its recovery code or with your Solana wallet."); }
 }
 
+/** Text that the open wallet alone reads again, under a key that its module makes of the seed. */
+export type Closed = { iv: string; ciphertext: string };
+const CLOSED = text("solana2-vault/credentials");
+const storeKey = (key: Uint8Array) => crypto.subtle.importKey("raw", key as B, "AES-GCM", false, ["encrypt", "decrypt"]).finally(() => key.fill(0));
+/** `key` is wiped. */
+export async function sealText(key: Uint8Array, s: string): Promise<Closed> {
+  const iv = random(12);
+  return { iv: b64(iv), ciphertext: b64(new Uint8Array(await crypto.subtle.encrypt({ name: "AES-GCM", iv, additionalData: CLOSED }, await storeKey(key), text(s)))) };
+}
+export async function openText(key: Uint8Array, c: Closed): Promise<string> {
+  const k = await storeKey(key);
+  try { return new TextDecoder().decode(await crypto.subtle.decrypt({ name: "AES-GCM", iv: unb64(c.iv), additionalData: CLOSED }, k, unb64(c.ciphertext))); }
+  catch { throw new Error("The stored credentials are not this wallet's."); }
+}
+
 const checksum = async (seed: Uint8Array) => new Uint8Array(await crypto.subtle.digest("SHA-256", new Uint8Array([...text("solana2-backup/v1"), ...seed]))).slice(0, 4);
 
 /** The seed as a person writes it down: 72 hex digits in groups, the last eight a check of the others. */

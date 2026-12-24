@@ -4,8 +4,9 @@
 //
 // The node is not believed: a state counts when the pinned committee signed its header, and an account when it opens under that header.
 // The list of notes is the node's word. One that is made up cannot be spent, and one kept back is missing here.
-import { Node, type NodeBatch, type NodeState, Solana, U64, Unanswered, words } from "./node.ts";
+import { type Contract, Node, type NodeBatch, type NodeState, Solana, U64, Unanswered, words } from "./node.ts";
 import type { Core } from "./core.ts";
+import { type Policy, policyOf } from "./credentials.ts";
 import type { Holding, Network, ShieldedAccount, Store } from "./wallet.ts";
 import { address32, unhex } from "./wire.ts";
 
@@ -248,6 +249,13 @@ export class Ledger {
     return s as NodeState & { of: NonNullable<NodeState["of"]> };
   }
 
+  /** What the shielded account's venue asks beside a spend, on a network where it asks for anything. */
+  async #gate(node: Node): Promise<Policy | undefined> {
+    // A node that has no credentials says so. One that says nothing may have them.
+    const desk = await node.credentials().catch(e => { if (e instanceof Unanswered) throw e; return undefined; });
+    return desk?.venues.pool ? policyOf(desk.issuer, desk.venues.pool) : undefined;
+  }
+
   // --- Shielded notes ---
 
   async quote(sell: boolean, amount: bigint): Promise<string> { return (await (await this.#pinned()).node.quote(sell, amount)).pays; }
@@ -276,9 +284,9 @@ export class Ledger {
     return this.#do("Private swap", async () => {
       const { node, n } = await this.#pinned(), s0 = await this.#shielded(node, n), { of } = s0, until = BigInt(s0.slot) + WAITS;
       const avoid = (await this.activity()).flatMap(a => a.offer ? [a.offer.nullifier] : []);
-      const p = await this.wallet.approve({ shieldedSwap: { of, sell, amount, least, until, to, avoid } });
+      const p = await this.wallet.approve({ shieldedSwap: { of, sell, amount, least, until, to, avoid, gate: await this.#gate(node) } });
       const offer = { intent: String(p.spend).slice(192, 256), nullifier: String(p.nullifier), sell, amount: String(amount), least: String(least), until: String(until) };
-      const done = await node.desk<{ paid: string; left: string; commitment: string } | { waits: true }>("/swap", { offer: p.offer, until, spend: p.spend, payout: p.payout, change: p.change });
+      const done = await node.desk<{ paid: string; left: string; commitment: string } | { waits: true }>("/swap", { offer: p.offer, until, spend: p.spend, payout: p.payout, change: p.change, admission: p.admission });
       const s = await this.#shielded(node, n), seq = this.#checked(n, s)!.seq, proved = `Proved on this device in ${String(p.spend).length / 2} bytes`;
       const [gives, wants] = sell ? ["units of asset " + of.asset, "lamports"] : ["lamports", "units of asset " + of.asset];
       if ("waits" in done) return { offer, detail: `${proved}. The price has not reached your limit, so nothing is spent. The offer waits for it.` };
@@ -294,24 +302,26 @@ export class Ledger {
     });
   }
 
-  /** Take the note of an offer that was not filled back, whatever the node does with the offer. */
-  renew(id: string): Promise<Entry> {
+  /** Take the note of an offer that was not filled back, whatever the node does with the offer. Where a venue asks for credentials, the new note is clean there only
+   *  if the wallet shows its credential with this (`shown`). */
+  renew(id: string, shown = false): Promise<Entry> {
     return this.#do("Offer taken back", async () => {
       const { node, n } = await this.#pinned(), { of } = await this.#shielded(node, n), offer = (await this.activity()).find(a => a.id === id)?.offer;
       if (!offer) throw new Error("There is no such offer.");
-      const p = await this.wallet.approve({ shieldedRenew: { of, nullifier: offer.nullifier } });
-      await node.desk("/renew", { spend: p.spend, kept: p.change });
+      const p = await this.wallet.approve({ shieldedRenew: { of, nullifier: offer.nullifier, gate: shown ? await this.#gate(node) : undefined } });
+      await node.desk("/renew", { spend: p.spend, kept: p.change, admission: p.admission });
       const s = await this.#shielded(node, n);
       return { seq: this.#checked(n, s)!.seq, detail: `Your note of ${offer.amount} ${offer.sell ? "units of asset " + of.asset : "lamports"} or more is a new note, and no batch can fill the offer.` };
     });
   }
 
-  /** Lamports of a note to an address on L1, without a word on whose they were. */
-  exit(to: string, lamports: bigint): Promise<Entry> {
+  /** Lamports of a note to an address on L1, without a word on whose they were. With `shown` what is left of the note stays clean at a venue that asks for
+   *  credentials, and the node sees the credential's tag beside the address. */
+  exit(to: string, lamports: bigint, shown = false): Promise<Entry> {
     return this.#do("Shielded exit", async () => {
       const { node, n } = await this.#pinned(), { of, batches } = await this.#shielded(node, n), at = address32(to);
-      const p = await this.wallet.approve({ shieldedExit: { of, to: at, lamports, fee: FEE } });
-      await node.desk("/exit", { to: at, lamports, fee: FEE, spend: p.spend, change: p.change });
+      const p = await this.wallet.approve({ shieldedExit: { of, to: at, lamports, fee: FEE, gate: shown ? await this.#gate(node) : undefined } });
+      await node.desk("/exit", { to: at, lamports, fee: FEE, spend: p.spend, change: p.change, admission: p.admission });
       return this.#left(node, n, BigInt(batches), at, lamports);
     });
   }
@@ -359,13 +369,13 @@ export class Ledger {
   /** Have the wallet sign an update of its account, whose state is `at`, and hand it in: its batch. `under` is the key of a payee's account that is made with it.
    *  A signature is for one batch. When others closed that batch meanwhile and the node refused it for that, it is signed once more, for the next one.
    *  The same payment tried again is the same message, so a try that was lost on the way uses no key up. */
-  async #update(at: { nonce: string; commitment: string }, lamports: bigint, fee: bigint, what: Record<string, Record<string, unknown>>, under?: string): Promise<bigint> {
+  async #update(at: { nonce: string; commitment: string }, lamports: bigint, fee: bigint, what: Record<string, Record<string, unknown>>, under?: string, of?: Record<string, unknown>): Promise<bigint> {
     const { node, n } = await this.#pinned(), said = JSON.stringify([n.vault, at.nonce, String(lamports), String(fee), what]);
     const salt = [...new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(said)))].map(x => x.toString(16).padStart(2, "0")).join("");
     const sign = async () => await this.wallet.approve({ update: { nonce: at.nonce, commitment: at.commitment, lamports, fee, what, slot: 0n, salt } }) as { auth: string[]; from: string; to: string | null; slot: string };
     let signed = await sign(), again = true;
     const leave = what.leave as { to: string } | undefined, stays = words(PLAIN);
-    const action = { kind: "transfer_or_exit", salt: words(salt), from: words(signed.from), from_new_commitment: stays, to: signed.to === null ? null : words(signed.to),
+    const action: Record<string, unknown> = of ? { ...of, salt: words(salt), auth_hex: signed.auth.join(","), signer_pubkey_hex: null } : { kind: "transfer_or_exit", salt: words(salt), from: words(signed.from), from_new_commitment: stays, to: signed.to === null ? null : words(signed.to),
       to_new_commitment: signed.to === null ? null : stays, to_new_vk: under === undefined ? null : words(under), exit_recipient_hex: leave?.to ?? null,
       lamports: new U64(lamports), asset: new U64(0n), token_amount: new U64(0n), fee: new U64(fee), auth_hex: signed.auth.join(","), signer_pubkey_hex: null };
     const { seq: first } = await node.next(), paying = BigInt((what.take as { link: { nonce: string } } | undefined)?.link.nonce ?? at.nonce);
@@ -388,6 +398,64 @@ export class Ledger {
         if (!(e instanceof Unanswered) || tries > 15 || moved) throw e;
       }
     }
+  }
+
+  // --- Contracts with a bounty ---
+
+  async #contract(address: string): Promise<Contract> {
+    const { n, node } = await this.#pinned(), s = await node.state();
+    this.#checked(n, s);
+    const c = s.contracts?.find(c => c.address === address);
+    if (!c) throw new Error("The network has no such contract.");
+    return c;
+  }
+
+  /** Lamports of the wallet's account into a contract, for its owner to pay out or for whoever makes its circuit cheaper. */
+  fund(contract: string, principal: bigint, bounty: bigint): Promise<Entry> {
+    return this.#do("Paid into a contract", async () => {
+      const a = await this.#mine();
+      const seq = await this.#update(a, principal + bounty, FEE, { fund: { contract } }, undefined,
+        { kind: "bounty_fund", address_hex: contract, principal: new U64(principal), bounty: new U64(bounty), fee: new U64(FEE), from: words((await this.#pinned()).here), from_new_commitment: words(PLAIN) });
+      return { seq: String(seq), moved: String(-(principal + bounty + FEE)), detail: "" };
+    });
+  }
+
+  /** Offer a contract another circuit, with the certificate that it is an improvement, for the prize of the rows it saves. */
+  improve(contract: string, next: { circuit: string; cost: bigint; certificate: string }): Promise<Entry> {
+    return this.#do("Offered a contract a circuit", async () => {
+      const a = await this.#mine(), c = await this.#contract(contract);
+      const saved = BigInt(c.cost) > next.cost ? BigInt(c.cost) - next.cost : 0n, whole = saved * BigInt(c.reward), prize = whole < BigInt(c.bounty) ? whole : BigInt(c.bounty);
+      const action = { kind: "bounty_improve", address_hex: contract, next_circuit_code_hex: next.circuit, zolean_cert_hex: next.certificate, to: words((await this.#pinned()).here), to_new_commitment: words(PLAIN) };
+      // A one-time key signs twice at most, so the network is asked first what it would say.
+      const { why } = await (await this.#pinned()).node.judge(contract, next.circuit, next.certificate);
+      if (why !== null) throw new Error("The contract does not take it: " + why);
+      if (!prize) throw new Error("The contract's bounty is used up.");
+      const seq = await this.#update(a, prize, 0n, { earn: { contract } }, undefined, action);
+      return { seq: String(seq), moved: String(prize), detail: "" };
+    });
+  }
+
+  /** Put another verifier in force in an account that pays for one of fewer steps. `next` is the verifier, the program that checks the change of layout, and
+   * a certificate of each. The account's state is public, and the new root is of the same state in the new layout. */
+  evolve(address: string, next: { bytes: string; steps: bigint; layout: "chain" | "tree"; by: string; certificate: string; carries: string }): Promise<Entry> {
+    return this.#do("Replaced a verifier", async () => {
+      const a = await this.#mine(), { n, node, here } = await this.#pinned(), s = await node.state();
+      this.#checked(n, s);
+      const c = s.cells?.find(c => c.address === address);
+      if (!c) throw new Error("The network has no such account.");
+      const saved = BigInt(c.by.steps) - next.steps, whole = saved > 0n ? saved * BigInt(c.reward) : 0n, prize = whole < BigInt(c.bounty) ? whole : BigInt(c.bounty);
+      if (!prize) throw new Error("It pays nothing for this verifier, so the holder of its key has to sign.");
+      const { why } = await node.judgeVerifier(address, next.bytes, next.certificate);
+      if (why !== null) throw new Error("The account does not take it: " + why);
+      const reads = c.ports.map(p => p.reads!), [x, y, key] = reads as [string, string, string];
+      const le = (v: number, bytes: number) => Array.from({ length: bytes }, (_, i) => (v >>> (8 * i) & 255).toString(16).padStart(2, "0")).join("");
+      const list = (l: string[]) => le(l.length, 2) + l.join(""), blob = (h: string) => le(h.length / 2, 4) + h;
+      // `solana_squared::agile::Move::to_bytes` of a replacement, which nobody but the paid account signs.
+      const move = "02" + next.bytes + next.by + list(next.layout === "chain" ? [x, y, key] : [key, x, y]) + list([list(reads)]) + blob(next.certificate) + blob(next.carries) + list([]);
+      const action = { kind: "agile_move", address_hex: address, move_hex: move, exits: [], fee: new U64(0n), other: words(here), other_new_commitment: words(PLAIN) };
+      const seq = await this.#update(a, prize, 0n, { earn: { contract: address } }, undefined, action);
+      return { seq: String(seq), moved: String(prize), detail: "" };
+    });
   }
 
   /** Lamports in the account that a link's seed opens: `null` when no batch has made it. */

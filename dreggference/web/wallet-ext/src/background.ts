@@ -67,6 +67,8 @@ async function own(m: Record<string, unknown>): Promise<unknown> {
     case "give": return l.give(amount("amount"));
     case "take": return l.take(String(m.seed));
     case "claim": return l.claim(String(m.id));
+    case "credentials": return w.credentials();
+    case "dropCredential": return w.drop(String(m.slot));
     case "crossing": return l.crossing(String(m.address));
     case "recovery": return w.core.call({ recovery: m.recovery });
     case "forget": {

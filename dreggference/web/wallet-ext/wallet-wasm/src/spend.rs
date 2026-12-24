@@ -16,14 +16,17 @@
 use dreggference_wire::pool5::{POOL5_QUAD_DEPTH, SparsePool5Tree};
 use dsig_binfield::BinZkProfile;
 use dsig_field::keccak::digest50_framed as digest50;
+use zeroize::Zeroizing;
 
 use crate::engine::shielded_note::{
-    CIRCUITS, Job, Offer, Owned, PROFILES, ShieldedKey, Spending, exit_binding, exit_notes, intent_notes, note_asset, pay_to, renew_binding, renew_notes, scope, swap_binding,
+    CIRCUITS, Job, Offer, Owned, PROFILES, ShieldedKey, Spending, WayOut, exit_binding, exit_notes, intent_notes, note_asset, pay_to, renew_binding, renew_notes, scope, swap_binding,
 };
+use crate::credentials::{Gate, Gated, Sets};
+use crate::engine::credentials::GatedSpend;
 use crate::engine::step::short;
 use crate::engine::{Digest, solana_key};
 use crate::intent::{Effect, Level, Pins, danger, effect, info, of_asset, pinned, warn};
-use crate::json::{Bytes, Hex, Num, hex};
+use crate::json::{Bytes, Hex, Json, Num, Read, Value, hex};
 use crate::keys::Account;
 use crate::notes::{NoteKeys, Record, address};
 use crate::solana::{account, sol};
@@ -31,18 +34,49 @@ use crate::solana::{account, sol};
 /// Amounts of a step ledger are below this (`step::LIMIT`).
 const LIMIT: u64 = 1 << 62;
 
-choice! {
-    /// The parameters of the ledger's proofs.
-    #[derive(Clone, Copy, Debug)]
-    pub enum Profile {
-        Everyday80,
-        Standard128,
+/// The parameters of a ledger's proofs, or a venue's.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Profile {
+    Everyday80,
+    Standard128,
+}
+
+impl Json for Profile {
+    fn read(v: &Value) -> Read<Self> {
+        match v.as_str() {
+            Some("everyday80") => Ok(Profile::Everyday80),
+            Some("standard128") => Ok(Profile::Standard128),
+            _ => Err("not the parameters of a proof".into()),
+        }
+    }
+
+    fn write(&self) -> Value {
+        Value::Text(["everyday80", "standard128"][*self as usize].into())
     }
 }
 
 impl Profile {
-    fn of(self) -> BinZkProfile {
+    pub fn of(self) -> BinZkProfile {
         PROFILES[self as usize]
+    }
+
+    pub fn effect(self) -> Effect {
+        let level = match self {
+            Profile::Everyday80 => "Everyday80, the receiver's choice: about 80 bits against a quantum attacker",
+            Profile::Standard128 => "Standard128",
+        };
+        info("Proof", format!("made on this device, with parameters {level}"))
+    }
+}
+
+record! {
+    /// How a note leaves the account when its ledger has ended: the verifier program on Solana, the digest it seals the spend circuit's key
+    /// under, and the least tier of a proof.
+    #[derive(Clone, Debug)]
+    pub struct Exit {
+        verifier: Hex<32>,
+        key: Hex<32>,
+        tier: Num,
     }
 }
 
@@ -58,7 +92,8 @@ record! {
         floor: Num,
         /// Slots of a nullifier epoch.
         epoch_slots: Num,
-        profile: Profile,
+        exit: Exit,
+        pub profile: Profile,
         /// Every note's commitment, in order, and every nullifier.
         leaves: Vec<Hex<32>>,
         spent: Vec<Hex<32>>,
@@ -80,6 +115,8 @@ record! {
         to: Option<Bytes>,
         /// The nullifiers of notes that other offers of this wallet are of: they are taken last.
         avoid: Option<Vec<Hex<32>>>,
+        /// What the account's venue asks beside the spend, where it asks for anything.
+        gate: Option<Gate>,
     }
 }
 
@@ -89,6 +126,8 @@ record! {
     pub struct Renew {
         of: Shielded,
         nullifier: Hex<32>,
+        /// With it the new note is as clean at the venue as the old one.
+        gate: Option<Gate>,
     }
 }
 
@@ -99,6 +138,8 @@ record! {
         to: Hex<32>,
         lamports: Num,
         fee: Num,
+        /// With it what is left of the note stays clean at the venue.
+        gate: Option<Gate>,
     }
 }
 
@@ -147,6 +188,7 @@ pub struct Plan {
     pub public: Public,
     profile: BinZkProfile,
     spending: Spending,
+    gate: Option<Gated>,
 }
 
 impl Plan {
@@ -154,20 +196,31 @@ impl Plan {
     pub fn shown(&self) -> Digest {
         let s = &self.spending;
         let made = s.made.map(|n| n.commitment());
-        digest50(b"solana2-wallet.spend/v1", &[&s.scope, &s.binding, &s.root, &s.nullifier(), made.as_flattened(), &s.out.to_le_bytes(), &[self.profile as u8]])
+        digest50(b"solana2-wallet.spend/v1", &[&s.scope, &s.binding, &s.root, &s.nullifier(), made.as_flattened(), &s.out.to_le_bytes(), &[self.profile as u8], &self.asked()])
     }
 
-    pub fn job(self, seed: [u8; 32]) -> (Job, Public) {
-        (Job { profile: self.profile, seed, circuit: CIRCUITS[0], spending: self.spending }, self.public)
+    /// The digest of what a venue is shown beside the spend, or nothing.
+    fn asked(&self) -> Vec<u8> {
+        self.gate.as_ref().map_or(Vec::new(), |g| [&g.policy.digest()[..], &g.credential.leaf(), &g.credential.attestation.cred_root].concat())
+    }
+
+    /// The job for the prover on this device, and what the page gets beside its answer. `None` for parameters that no prover here has.
+    pub fn job(self, seed: [u8; 32]) -> Option<(Zeroizing<Vec<u8>>, Public)> {
+        let spend = Job { profile: self.profile, seed, circuit: CIRCUITS[0], spending: self.spending };
+        let bytes = match self.gate {
+            None => spend.to_bytes(),
+            Some(g) => GatedSpend { policy: g.policy, credential: g.credential, sets: g.sets, spend }.to_bytes(),
+        };
+        Some((bytes?, self.public))
     }
 }
 
 /// One of the wallet's notes, where it is, and its nullifier.
-struct Mine {
-    owned: Owned,
-    at: u32,
-    nullifier: [u8; 32],
-    spent: bool,
+pub struct Mine {
+    pub owned: Owned,
+    pub at: u32,
+    pub nullifier: [u8; 32],
+    pub spent: bool,
 }
 
 impl Shielded {
@@ -178,15 +231,17 @@ impl Shielded {
             slack: self.slack.map(|n| n.0),
             floor: self.floor.0,
             epoch_slots: self.epoch_slots.0,
+            // A tier above a byte is no tier, and so is the key of no ledger.
+            out: WayOut { verifier: self.exit.verifier.0, key: self.exit.key.0, tier: u8::try_from(self.exit.tier.0).unwrap_or(0) },
         };
         k.digest_of(CIRCUITS.each_ref())
     }
 
-    fn scope(&self, pins: &Pins) -> Result<[u8; 32], String> {
+    pub fn scope(&self, pins: &Pins) -> Result<[u8; 32], String> {
         Ok(scope(&short(&pinned(pins.instance, "instance name")?.0), &short(&self.account.0)))
     }
 
-    fn mine(&self, keys: &NoteKeys, scope: &[u8; 32]) -> Vec<Mine> {
+    pub fn mine(&self, keys: &NoteKeys, scope: &[u8; 32]) -> Vec<Mine> {
         let own = |owned: Owned| {
             // Where the tree has it, whatever the record says.
             let cm = owned.note.commitment();
@@ -205,25 +260,26 @@ impl Shielded {
         })).collect())
     }
 
-    /// The least note of this wallet that has `amount` of `asset`.
-    fn pick(&self, keys: &NoteKeys, scope: &[u8; 32], asset: u64, amount: u64, avoid: &[Hex<32>]) -> Result<Mine, String> {
+    /// The least note of this wallet that has `amount` of `asset` and that `sets` take.
+    fn pick(&self, keys: &NoteKeys, scope: &[u8; 32], asset: u64, amount: u64, avoid: &[Hex<32>], sets: Option<&Sets>) -> Result<Mine, String> {
         let enough = |m: &Mine| !m.spent && m.owned.note.asset_id == note_asset(asset) && m.owned.note.amount >= amount;
-        let least = self.mine(keys, scope).into_iter().filter(enough).min_by_key(|m| (avoid.iter().any(|n| n.0 == m.nullifier), m.owned.note.amount, m.at));
-        least.ok_or_else(|| format!("no unspent note of this wallet has {}", of_asset(asset, amount)))
+        let mut there: Vec<Mine> = self.mine(keys, scope).into_iter().filter(enough).collect();
+        if there.is_empty() {
+            return Err(format!("no unspent note of this wallet has {}", of_asset(asset, amount)));
+        }
+        there.retain(|m| sets.is_none_or(|s| s.takes(m.at, &m.owned.note.commitment())));
+        let least = there.into_iter().min_by_key(|m| (avoid.iter().any(|n| n.0 == m.nullifier), m.owned.note.amount, m.at));
+        least.ok_or_else(|| "the notes of this wallet that have as much are not in the venue's clean set, or are in its bad one".into())
     }
 
-    fn tree(&self) -> Option<SparsePool5Tree> {
+    pub fn tree(&self) -> Option<SparsePool5Tree> {
         let mut t = SparsePool5Tree::new(POOL5_QUAD_DEPTH)?;
         self.leaves.iter().try_for_each(|l| t.insert(l.0).map(drop))?;
         Some(t)
     }
 
     fn about(&self, me: &[u8; 32]) -> [Effect; 2] {
-        let level = match self.profile {
-            Profile::Everyday80 => "Everyday80, the ledger's choice: about 80 bits against a quantum attacker",
-            Profile::Standard128 => "Standard128",
-        };
-        [info("Shielded account", account(&solana_key(&self.account.0), me)), info("Proof", format!("made on this device, with parameters {level}"))]
+        [info("Shielded account", account(&solana_key(&self.account.0), me)), self.profile.effect()]
     }
 }
 
@@ -249,6 +305,18 @@ impl Fresh<'_> {
     }
 }
 
+/// The sets that the venue of `gate` holds the note against, if there are any.
+fn sets_of(gate: &Option<Gate>) -> Result<Option<&Sets>, String> {
+    Ok(gate.as_ref().map(Gate::sets).transpose()?.flatten())
+}
+
+/// What the venue gets beside the spend. What that says of the user is added to `effects`.
+fn gated(gate: &Option<Gate>, effects: &mut Vec<Effect>) -> Result<Option<Gated>, String> {
+    let mut g = gate.as_ref().map(Gate::read).transpose()?;
+    effects.extend(g.iter_mut().flat_map(|g| std::mem::take(&mut g.effects)));
+    Ok(g)
+}
+
 fn spends(asset: u64, m: &Mine, gone: u64) -> Effect {
     let (has, left) = (m.owned.note.amount, m.owned.note.amount - gone);
     let back = if left == 0 { "nothing is left of it".into() } else { format!("{} comes back to a new address of this wallet", of_asset(asset, left)) };
@@ -266,7 +334,7 @@ impl Swap {
         }
         let at = self.of.scope(pins)?;
         let binding = swap_binding(&at, &self.of.key(), self.until.0);
-        let mine = self.of.pick(keys, &at, give, self.amount.0, self.avoid.as_deref().unwrap_or(&[]))?;
+        let mine = self.of.pick(keys, &at, give, self.amount.0, self.avoid.as_deref().unwrap_or(&[]), sets_of(&self.gate)?)?;
         let terms = [&[self.sell as u8][..], &self.amount.0.to_le_bytes(), &self.least.0.to_le_bytes(), self.to.as_ref().map_or(&[], |t| &t.0)].concat();
         let fresh = Fresh { keys, of: [&mine.nullifier, &binding, &terms] };
         let payee = self.to.as_ref().map_or_else(|| Ok(fresh.address(b"payout")), |t| address(&t.0))?;
@@ -288,6 +356,7 @@ impl Swap {
             info("Fee", "none for the offer. The rate it is paid at has the pool's fee and the batch's in it; the limit holds after both"),
             warn("Who learns the terms", "this site and the nodes that make and check the batch. The ledger shows neither the terms nor which note paid, and that an offer waits without saying whose"),
         ];
+        let gate = gated(&self.gate, &mut effects)?;
         effects.extend(self.of.about(&me.public_key.0));
         let public = Public {
             offer: Some(Terms {
@@ -295,7 +364,7 @@ impl Swap {
             }),
             until: Some(self.until), payout: Some(record.into()), change: change_record, nullifier: Hex(mine.nullifier), root: Hex(spending.root),
         };
-        Ok(Plan { title: "Swap a shielded note", effects, public, profile: self.of.profile.of(), spending })
+        Ok(Plan { title: "Swap a shielded note", effects, public, profile: self.of.profile.of(), spending, gate })
     }
 }
 
@@ -305,6 +374,9 @@ impl Renew {
         let binding = renew_binding(&at);
         let mine = self.of.mine(keys, &at).into_iter().find(|m| m.nullifier == self.nullifier.0 && !m.spent);
         let mine = mine.ok_or("no unspent note of this wallet has that nullifier: the offer was filled, or taken back before")?;
+        if sets_of(&self.gate)?.is_some_and(|s| !s.takes(mine.at, &mine.owned.note.commitment())) {
+            return Err("the offer's note is not in the venue's clean set, or is in its bad one".into());
+        }
         let asset = [0, self.of.asset.0].into_iter().find(|a| note_asset(*a) == mine.owned.note.asset_id).ok_or("a note of another asset")?;
         let fresh = Fresh { keys, of: [&mine.nullifier, &binding, &[]] };
         let has = mine.owned.note.amount;
@@ -318,9 +390,10 @@ impl Renew {
             info("The offer", "no batch can fill it after this"),
             info("Fee", "none"),
         ];
+        let gate = gated(&self.gate, &mut effects)?;
         effects.extend(self.of.about(&me.public_key.0));
         let public = Public { offer: None, until: None, payout: None, change: kept, nullifier: Hex(mine.nullifier), root: Hex(spending.root) };
-        Ok(Plan { title: "Take back an offer", effects, public, profile: self.of.profile.of(), spending })
+        Ok(Plan { title: "Take back an offer", effects, public, profile: self.of.profile.of(), spending, gate })
     }
 }
 
@@ -329,7 +402,7 @@ impl Exit {
         let out = self.lamports.0.checked_add(self.fee.0).filter(|n| self.lamports.0 != 0 && *n < LIMIT).ok_or("an exit of nothing, or of more than a ledger holds")?;
         let at = self.of.scope(pins)?;
         let binding = exit_binding(&at, &short(&self.to.0), self.lamports.0, self.fee.0);
-        let mine = self.of.pick(keys, &at, 0, out, &[])?;
+        let mine = self.of.pick(keys, &at, 0, out, &[], sets_of(&self.gate)?)?;
         let (change, change_record) = Fresh { keys, of: [&mine.nullifier, &binding, &[]] }.change(0, mine.owned.note.amount - out)?;
         let made = exit_notes(&mine.owned, out, change).ok_or("more than the note has")?;
         let tree = self.of.tree().ok_or("the account's notes are no tree")?;
@@ -340,8 +413,9 @@ impl Exit {
             spends(0, &mine, out),
             warn("Everybody sees", "the amount and the address, but not which note it was"),
         ];
+        let gate = gated(&self.gate, &mut effects)?;
         effects.extend(self.of.about(&me.public_key.0));
         let public = Public { offer: None, until: None, payout: None, change: change_record, nullifier: Hex(mine.nullifier), root: Hex(spending.root) };
-        Ok(Plan { title: "Take a shielded note out", effects, public, profile: self.of.profile.of(), spending })
+        Ok(Plan { title: "Take a shielded note out", effects, public, profile: self.of.profile.of(), spending, gate })
     }
 }

@@ -19,6 +19,8 @@ export const HOME = new URL(import.meta.env.VITE_SOLANA2_NODE as string | undefi
 /** `GET /status` of a node that serves wallets. */
 export type Status = {
   role: string; epoch: number; certified_seq: number | null; l1_slot: number; shows_settled: boolean;
+  /** What Solana takes a batch on: a proof that it checks, or the word of a quorum of the committee. */
+  settled_by?: "proof" | "committee";
   vault: { seq: number; inbox: number; deposits_waiting: number; frozen: boolean; staked: number; bonded: number; convicted: boolean;
     wind_slots_left: number | null; held_lamports: string; owed_lamports: string | null; solvent: boolean | null } | null;
   l1?: { answered_ms_ago: number | null; error: string | null };

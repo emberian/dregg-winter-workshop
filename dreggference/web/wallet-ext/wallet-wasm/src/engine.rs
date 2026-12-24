@@ -22,6 +22,11 @@ pub mod guarded_wallet;
 #[allow(dead_code)]
 pub mod shielded_note;
 
+/// Credentials as their holder keeps them, and what the prover on this device is given.
+#[path = "../../../../../panzk/crates/panzk-zkvm/src/solana_squared/credentials/held.rs"]
+#[allow(dead_code)]
+pub mod credentials;
+
 /// One-time keys, and what that file takes from beside it.
 #[path = "../../../../../panzk/crates/panzk-zkvm/src/solana_squared/step/keys.rs"]
 mod one_time;

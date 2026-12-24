@@ -9,6 +9,7 @@ use dreggference_qwen_verify::claim::Ruling;
 use dsig_field::keccak::digest50_framed as digest50;
 use dsig_solana_wire::wind_out;
 
+use crate::credentials::{Present, Showing};
 use crate::engine::pq_wallet::Keyset;
 use crate::engine::qwen_gate::{Action, Config, Gate, GateKey, Move, Place, Posted, Screens, signer};
 use crate::engine::step::{self, Root, chain, short, wide};
@@ -118,6 +119,8 @@ pub enum Signs {
     Spend(Box<Plan>),
     /// An update of the wallet's account under its one-time keys.
     Update(Box<Update>),
+    /// What a credential shows at a venue: a proof says it.
+    Present(Box<Showing>),
 }
 
 impl Signs {
@@ -127,6 +130,7 @@ impl Signs {
             Signs::Digest { bytes, .. } => <Digest>::try_from(&bytes[..]).unwrap_or_else(|_| digest50(b"solana2-wallet.shown/v1", &[bytes])),
             Signs::Spend(p) => p.shown(),
             Signs::Update(u) => u.shown(),
+            Signs::Present(p) => p.shown(),
         }
     }
 }
@@ -392,6 +396,7 @@ choice! {
         ShieldedExit(Box<spend::Exit>),
         ShieldedRenew(Box<spend::Renew>),
         Update(Box<Update>),
+        Present(Box<Present>),
         /// Where an account's lamports go if its vault is wound out.
         Escape { key: H32, to: H32 },
         /// Where one update of a treasury pays if its vault is wound out: from the count of lamports it has released to the count after.
@@ -818,6 +823,10 @@ fn read(r: &Request, pins: &Pins, me: &Account, notes: &NoteKeys) -> Result<Read
             let (title, effects) = u.read(pins, me)?;
             Ok(Read { title: title.into(), effects, signs: Signs::Update(u.clone()) })
         }
+        Request::Present(p) => {
+            let mut showing = p.read()?;
+            Ok(Read { title: "Show something of a credential".into(), effects: std::mem::take(&mut showing.effects), signs: Signs::Present(Box::new(showing)) })
+        }
         Request::Escape { key, to } => {
             let vault = pinned(pins.vault, "vault")?;
             let digest = wide(&wind_out::consent(&vault.0, &short(&key.0), &to.0));
@@ -849,7 +858,7 @@ pub fn review(r: &Request, pins: &Pins, me: &Account, notes: &NoteKeys) -> Revie
     match read(r, pins, me, notes) {
         Ok(x) => Review { title: x.title, shown: Hex(x.signs.shown()), effects: x.effects, refused: None },
         Err(why) => Review {
-            title: "UNKNOWN PAYLOAD: BLIND SIGNING REFUSED".into(),
+            title: if matches!(r, Request::Present(_)) { "THE CREDENTIAL DOES NOT SHOW THIS" } else { "UNKNOWN PAYLOAD: BLIND SIGNING REFUSED" }.into(),
             effects: Vec::new(),
             shown: Hex([0; 50]),
             refused: Some(why),

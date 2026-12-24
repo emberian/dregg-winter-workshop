@@ -5,6 +5,9 @@
 //! next. A key that signs two messages has shown more than it should, and one that signs a few can be forged. So an answer says which key it used on
 //! what ([`Use`]), and the wallet's `wallet.ts` keeps count before it gives the answer to anybody.
 //!
+//! **A contract with a bounty** has a part in the transaction that nobody signs: the ledger's members check it against the contract's own rules. The wallet
+//! signs its own part, which names the contract and the lamports.
+//!
 //! **A link.** Whoever is paid signs too, for their account's record changes. A payee who is not there cannot. So the wallet pays an account that a
 //! fresh seed opens, whoever has the seed moves it on to their own, and both signatures of either transaction are made here, in one place.
 
@@ -38,6 +41,10 @@ choice! {
         Give { link: Link },
         /// Lamports out of one.
         Take { link: Link },
+        /// Lamports into a contract with a bounty. The node has the contract's part of the transaction, which nobody signs.
+        Fund { contract: H32 },
+        /// Lamports out of one, for a circuit that it takes.
+        Earn { contract: H32 },
     }
 }
 
@@ -123,6 +130,8 @@ impl Update {
             What::Leave { to } => (0u8, to.0),
             What::Give { link } => (1, link.seed.0),
             What::Take { link } => (2, link.seed.0),
+            What::Fund { contract } => (3, contract.0),
+            What::Earn { contract } => (4, contract.0),
         };
         let n = [self.nonce.0, self.lamports.0, self.fee.0].map(u64::to_le_bytes);
         digest50(b"solana2-wallet.update/v1", &[n.as_flattened(), &self.commitment.0, &[kind], &other])
@@ -157,6 +166,14 @@ impl Update {
                 "Take a payment",
                 vec![effect(Level::Receive, "Receives", n), info("From the link's account", account(&solana_key(&address(&link.seed.0)), &me.public_key.0))],
             ),
+            What::Fund { contract } => (
+                "Pay into a contract",
+                vec![effect(Level::Pay, "Pays", n), info("The contract", account(&solana_key(&contract.0), &me.public_key.0)), fee],
+            ),
+            What::Earn { contract } => (
+                "Be paid by a contract",
+                vec![effect(Level::Receive, "Receives", n), info("From the contract", account(&solana_key(&contract.0), &me.public_key.0))],
+            ),
         };
         effects.push(info("Signed with", format!("one-time key {} of {}", self.nonce.0 + 1, 1u64 << KEY_DEPTH)));
         Ok((title, effects))
@@ -166,7 +183,7 @@ impl Update {
         let (all, n, inst) = (self.whole()?, self.lamports.0 as i64, short(&pinned(pins.instance, "instance name")?.0));
         let own = |moves| Leg { address: step::account_at(&mine.vk()), nonce: self.nonce.0, state: short(&self.commitment.0), moves, keys: mine };
         let other: Option<(Keys, &Link)> = match &self.what {
-            What::Leave { .. } => None,
+            What::Leave { .. } | What::Fund { .. } | What::Earn { .. } => None,
             What::Give { link } | What::Take { link } => Some((Keys::new(link.seed.0), link)),
         };
         let of_link = |moves| other.as_ref().map(|(keys, l)| Leg { address: step::account_at(&keys.vk()), nonce: l.nonce.0, state: short(&l.commitment.0), moves, keys });
@@ -174,8 +191,17 @@ impl Update {
             What::Leave { to } => (vec![own(-all)], vec![(short(&to.0), self.lamports.0)]),
             What::Give { .. } => ([Some(own(-all)), of_link(n)].into_iter().flatten().collect(), vec![]),
             What::Take { .. } => ([of_link(-all), Some(own(n))].into_iter().flatten().collect(), vec![]),
+            What::Fund { .. } => (vec![own(-all)], vec![]),
+            What::Earn { .. } => (vec![own(n)], vec![]),
         };
-        let tx = step::tx_of(&short(&self.salt.0), &exits, &legs.iter().map(|g: &Leg<'_>| short(&g.address)).collect::<Vec<_>>());
+        // The accounts of the transaction, the one that pays first.
+        let mut keys: Vec<Root> = legs.iter().map(|g: &Leg<'_>| short(&g.address)).collect();
+        match &self.what {
+            What::Fund { contract } => keys.push(short(&contract.0)),
+            What::Earn { contract } => keys.insert(0, short(&contract.0)),
+            _ => {}
+        }
+        let tx = step::tx_of(&short(&self.salt.0), &exits, &keys);
         let (mut auth, mut uses) = (Vec::new(), Vec::new());
         for g in &legs {
             let digest = chain(&[tx, short(&g.address), g.state, [g.moves as u64, 0, 0, 0], g.state, g.keys.vk(), inst, [1, g.nonce, self.slot.0, 0]]);

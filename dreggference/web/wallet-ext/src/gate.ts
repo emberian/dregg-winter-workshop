@@ -115,7 +115,7 @@ export const isOwnPage = (sender: Sender, windows: Windows, page: string) =>
   && (sender.origin === undefined || windows.url(page).startsWith(sender.origin + "/"));
 
 /** What a site may be allowed, one by one. There is no name for all of them. */
-export const METHODS = ["connect", "signMessage", "signTransaction", "signPqLeg", "spendNotes", "viewNotes", "requestDisclosure", "receive"] as const;
+export const METHODS = ["connect", "signMessage", "signTransaction", "signPqLeg", "spendNotes", "viewNotes", "requestDisclosure", "receive", "credentials"] as const;
 export type Method = (typeof METHODS)[number];
 export const isMethod = (x: unknown): x is Method => (METHODS as readonly unknown[]).includes(x);
 export type Permissions = Record<string, Partial<Record<Method, number>>>;

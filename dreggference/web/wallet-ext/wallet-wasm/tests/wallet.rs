@@ -571,7 +571,7 @@ fn shielded() -> Value {
     let mut leaves: Vec<Value> = (0..6).map(|i| json!(hex(&[i + 1; 32]))).collect();
     leaves.extend(records.iter().map(|r| r["commitment"].clone()));
     json!({ "account": hex(&[0xc5; 32]), "asset": "7", "pool": hex(&[&[0xb0; 32][..], &[0; 18]].concat()), "slack": ["4096", "4096"], "floor": "1000", "epochSlots": "16",
-        "profile": "everyday80", "leaves": leaves, "spent": [], "records": records })
+        "exit": { "verifier": hex(&[0xe5; 32]), "key": hex(&[0xe6; 32]), "tier": "1" }, "profile": "everyday80", "leaves": leaves, "spent": [], "records": records })
 }
 
 fn swap(of: &Value) -> Value {
@@ -602,7 +602,8 @@ fn a_shielded_swap_is_shown_and_then_left_for_the_prover() {
     let x = &job.spending;
     // What the prover gets is what was read, by the receiver's own names.
     let at = scope(&short(&[10; 32]), &short(&[0xc5; 32]));
-    let key = solana2_wallet::engine::shielded_note::ShieldedKey { asset: 7, pool: solana2_wallet::engine::solana_key(&[0xb0; 32]), slack: [4096; 2], floor: 1000, epoch_slots: 16 };
+    let key = solana2_wallet::engine::shielded_note::ShieldedKey { asset: 7, pool: solana2_wallet::engine::solana_key(&[0xb0; 32]), slack: [4096; 2], floor: 1000, epoch_slots: 16,
+        out: solana2_wallet::engine::shielded_note::WayOut { verifier: [0xe5; 32], key: [0xe6; 32], tier: 1 } };
     assert_eq!((x.scope, x.binding, x.out, x.at, job.circuit), (at, swap_binding(&at, &key.digest_of(CIRCUITS.each_ref()), 99), 0, 7, CIRCUITS[0]));
     assert_eq!((x.owned.note.amount, x.owned.note.asset_id), (3_000_000_000, note_asset(0)));
     assert_eq!(quad_path_root(&x.owned.note.commitment(), &x.path), x.root);
@@ -772,30 +773,28 @@ fn one_time_keys_sign_what_was_shown_and_say_which_key_did() {
     assert!(review(&{ let mut o = update(json!({ "give": link("0") })); o["update"]["nonce"] = json!("1024"); o })["refused"].as_str().unwrap().contains("all its one-time keys"));
 }
 
+/// Into a contract with a bounty and out of one: the wallet signs its own part, and what it signs names the contract and which of the two pays.
 #[test]
-fn a_disclosure_says_what_it_says() {
-    use dreggference_wire::pool_spend::{QuadStep, quad_path_root};
-    use dreggference_wire::pool5::DrgPool5Note;
-    use dreggference_wire::pool5_joinsplit::{pool5_assoc_clean_leaf, pool5_assoc_gap_leaf};
-    me();
-    let cm = DrgPool5Note::standard([0; 32], 77, [5; 32], [3; 24]).commitment();
-    let path = |n: u8| -> Vec<QuadStep> { (0..3).map(|i| QuadStep { position: i, siblings: [[n + i; 32]; 3] }).collect() };
-    let written = |p: &[QuadStep]| p.iter().map(|s| json!({ "position": s.position, "siblings": s.siblings.map(|x| hex(&x)) })).collect::<Vec<_>>();
-    let (clean, gap) = (path(10), path(20));
-    let request = json!({ "audience": "https://desk.example", "challenge": hex(&[1; 32]), "expires": "99", "scope": hex(&[2; 32]),
-        "cleanRoot": hex(&quad_path_root(&pool5_assoc_clean_leaf(12, &cm), &clean)), "badGapRoot": hex(&quad_path_root(&pool5_assoc_gap_leaf(12, 20), &gap)),
-        "items": [{ "commitment": hex(&cm), "leafIndex": "12", "innocence": { "cleanPath": written(&clean), "gap": ["12", "20"], "gapPath": written(&gap) }, "opening": null }] });
-    let r = ask1("discloseReview", json!({ "request": request })).unwrap();
-    assert!(!r.to_string().contains("77"), "the amount stays the wallet's");
-    let mut d = ask1("disclose", json!({ "request": request, "shown": r["shown"], "random": hex(&[1; 32]) })).unwrap();
-    assert!(ask1("verifyDisclosure", json!({ "disclosure": d })).is_ok());
-    d["statement"]["audience"] = json!("https://other.example");
-    assert!(ask1("verifyDisclosure", json!({ "disclosure": d })).unwrap_err().contains("not of this disclosure"));
-    // A deposit whose key, 13, is at the end of its gap, is in the bad set.
-    let mut bad = request.clone();
-    bad["badGapRoot"] = json!(hex(&quad_path_root(&pool5_assoc_gap_leaf(13, 20), &gap)));
-    bad["items"][0]["innocence"]["gap"] = json!(["13", "20"]);
-    assert!(ask1("discloseReview", json!({ "request": bad })).unwrap_err().contains("outside the bad set"));
+fn a_contract_is_named_in_what_the_wallet_signs() {
+    let mine = un(&ask(json!("oneTimeKey")).unwrap());
+    let here = ask1("accountAt", json!({ "key": hex(&mine) })).unwrap();
+    let mut digests = Vec::new();
+    for (kind, says) in [("fund", "Pays: 0.000005 SOL"), ("earn", "Receives: 0.000005 SOL")] {
+        for contract in [[5; 32], [7; 32]] {
+            let u = update(json!({ kind: { "contract": hex(&contract) } }));
+            let r = review(&u);
+            assert!(r["refused"].is_null() && text_of(&r).contains(says), "{}", text_of(&r));
+            let s = sign(&u, &r["shown"]).unwrap();
+            assert_eq!((&s["from"], &s["to"], s["uses"].as_array().unwrap().len()), (&here, &Value::Null, 1));
+            let mut other = u.clone();
+            other["update"]["what"][kind]["contract"] = json!(hex(&[9; 32]));
+            assert!(sign(&other, &r["shown"]).unwrap_err().contains("not the one that was shown"));
+            digests.push(s["uses"][0]["digest"].as_str().unwrap().to_owned());
+        }
+    }
+    digests.sort();
+    digests.dedup();
+    assert_eq!(digests.len(), 4);
 }
 
 #[test]

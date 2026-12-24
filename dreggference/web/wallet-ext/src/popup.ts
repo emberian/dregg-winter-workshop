@@ -3,6 +3,7 @@
 // guardian recovery. A browser closes this page when a question's window opens. The work goes on in the background, and the list of
 // what was done says how it ended.
 import type { Account } from "./core.ts";
+import { type Credential, DEMO_SCHEMA } from "./credentials.ts";
 import type { Permissions } from "./gate.ts";
 import type { Crossing, Entry, Overview } from "./ledger.ts";
 import { button, draw, el, field, setup } from "./ui.ts";
@@ -145,6 +146,17 @@ function ledger(account: Account, n: Network): { panel: HTMLElement; refresh: ()
     el("details", "", el("summary", "", n.oneTime ? "Open an account, add SOL, withdraw" : "In the open: deposit, order, withdraw"), opening, deposit, order, withdraw), el("details", "", el("summary", "", "Accounts that cross"), crossing), el("h2", "", "Activity"), list) };
 }
 
+/** What the wallet keeps of each credential. Here it is shown to its holder, whole but for the blinding factor. */
+async function credentials(): Promise<HTMLElement[]> {
+  const all = await send({ do: "credentials" }) as Credential[];
+  if (!all.length) return [];
+  const names = ["Age", "Region", "Person", "Accredited", "Day of issue", "Serial number"];
+  return [el("h2", "", "Credentials"), ...all.map(c => el("details", "", el("summary", "", `Number ${c.slot} in the list of issuer ${c.issuer.slice(0, 16)}`),
+    el("dl", "facts", ...c.attrs.flatMap((a, i) => row(c.schema === DEMO_SCHEMA ? names[i]! : `Attribute ${i + 1}`, a))),
+    el("p", "quiet", "It stays on this device. When a site asks, a window says what of it the site would get."),
+    button("Forget it", "", async () => { await send({ do: "dropCredential", slot: c.slot }); await overview(); })))];
+}
+
 function connect(network: Network | null, done: () => Promise<void>): HTMLElement {
   const url = text("Address of a node, or of your onion gateway", "node", network?.sequencer ?? ""), out = el("p", "outcome");
   return el("section", "act", url[0], el("div", "row", button("Connect", network ? "" : "primary", async () => {
@@ -157,10 +169,10 @@ async function overview(): Promise<void> {
   const s = await send({ do: "state" }) as State;
   if (!s.exists) return setup(root, async v => { await send({ do: "create", ...v }); await overview(); });
   if (!s.account) return draw(root, "unlock", { passkey: s.passkey }, { attempt: x => send({ do: "unlock", ...x as object }), decide: async a => { if (a) await overview(); else window.close(); } });
-  const sites = Object.entries(s.permissions), l = s.network ? ledger(s.account, s.network) : undefined;
+  const held = await credentials(), sites = Object.entries(s.permissions), l = s.network ? ledger(s.account, s.network) : undefined;
   root.replaceChildren(el("h1", "", "Solana² Cipherclerk"), el("p", "quiet", "Solana Devnet and local networks. The keys leave memory after ten minutes, or when the browser stops the wallet."),
     el("h2", "", s.network ? s.network.name : "No network"), ...l ? [l.panel] : [el("p", "", "Connect to a node of a SolanaSquared network. You are shown what is pinned before it is."), connect(null, overview)],
-    el("h2", "", "Solana address"), el("code", "address", s.account.address), el("h2", "", "ML-DSA-65 device"), el("code", "device", s.account.pqDevice),
+    el("h2", "", "Solana address"), el("code", "address", s.account.address), el("h2", "", "ML-DSA-65 device"), el("code", "device", s.account.pqDevice), ...held,
     el("h2", "", sites.length ? "Sites" : "No sites"),
     ...sites.map(([origin, methods]) => el("div", "permission", el("span", "site", origin), el("span", "quiet", Object.keys(methods).join(", ")),
       button("Forget", "", async () => { await send({ do: "forget", site: origin }); await overview(); }))),

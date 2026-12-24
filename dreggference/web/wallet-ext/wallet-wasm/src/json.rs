@@ -307,6 +307,17 @@ impl<T: Json, const N: usize> Json for [T; N] {
     }
 }
 
+impl<A: Json, B: Json> Json for (A, B) {
+    fn read(v: &Value) -> Read<Self> {
+        if let Value::List(l) = v { if let [a, b] = &l[..] { return Ok((A::read(a)?, B::read(b)?)) } }
+        Err("not a pair".into())
+    }
+
+    fn write(&self) -> Value {
+        Value::List(vec![self.0.write(), self.1.write()])
+    }
+}
+
 /// `null`, or no such field.
 impl<T: Json> Json for Option<T> {
     fn read(v: &Value) -> Read<Self> {

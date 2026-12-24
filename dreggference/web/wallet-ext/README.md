@@ -13,6 +13,18 @@ approves, `prover.wasm` is loaded, proves the spend with the engine's own prover
 as a receiver does, and is dropped with its memory. The page gets the proof and the offer's terms. No key, salt or
 amount of the spent note is in them; a site that the user lets see the wallet's notes sees which one becomes spent.
 
+## Credentials
+
+An issuer says something of a person once, and the wallet keeps it (`wallet-wasm/src/credentials.rs`), sealed under a key of the seed. A venue asks
+for some of it: that an attribute is a certain value, or that the first lies within bounds. Before anything is proved the wallet says of each attribute
+whether the venue gets it, gets a bound of it, or gets nothing, and it refuses what the credential does not have. `prover.wasm` then makes
+the engine's own proof (`panzk_zkvm::uniform_blind_vc`) on the device. What leaves is the proof, the attributes that were asked for, and a tag, which is the
+same whenever this credential is used for the same thing (a faucet's day, a poll) and unrelated to its tag for any other.
+
+The issuer's list and a venue's association sets come from the node whole, and the wallet and its prover make the paths themselves, so the node does not learn
+which credential or which note is about to be used. A swap at a venue that gates its pool carries the credential's proof and one that the note is clean, neither of which
+says which it is.
+
 ## With a node
 
 The toolbar's page takes the URL of a node that serves wallets (`/network`, `/state`, `/swap`, …). It shows what it would pin before it pins it. Then
@@ -32,7 +44,7 @@ From `dreggference/web`, after `npm ci`. The module needs the Rust target `wasm3
 `dsig-v2/lean`, and Binaryen (`wasm-opt`, `wasm-metadce`). Nothing built is in Git.
 
     node wallet-ext/build.mjs                                   # dist/chrome, dist/firefox, dist/{wallet,prover}.wasm
-    (cd wallet-ext/wallet-wasm && cargo test --locked)           # the readings, the light client, notes, guardians
+    (cd wallet-ext/wallet-wasm && cargo test --locked)           # the readings, the light client, notes, guardians, credentials and disclosures with their proofs
     (cd wallet-ext/prover-wasm && cargo test --locked)           # spends proved, and jobs that do not add up
     node --test wallet-ext/tests/                                # who may answer a question, permissions, rates, the vault
     NODE_PATH=~/tools/playwright/node_modules node wallet-ext/playwright-check.mjs
@@ -54,11 +66,13 @@ from `pqtr-sched`.
 | File | What |
 |---|---|
 | `wallet-wasm/src/intent.rs`, `solana.rs` | Requests, what each does, and its digest |
-| `wallet-wasm/src/engine.rs` | The files of `panzk-zkvm` the wallet includes: committees, the model gate, guarded accounts |
+| `wallet-wasm/src/engine.rs` | The files of `panzk-zkvm` the wallet includes: committees, the model gate, guarded accounts, a credential's hashes |
 | `wallet-wasm/src/light.rs` | A batch header from the pinned committee, with a sample of its data |
 | `wallet-wasm/src/node.rs` | Accounts and exits under a certified header, and the wallet's own L1 transactions |
 | `wallet-wasm/src/guardian.rs`, `notes.rs`, `disclose.rs` | Recovery, payments to this wallet, what a reader is shown |
 | `wallet-wasm/src/spend.rs`, `prover-wasm` | Swaps and exits of shielded notes: what is shown, and the proof |
+| `wallet-wasm/src/credentials.rs`, `src/credentials.ts` | What a credential shows and what stays; the doors of a node where one acts once |
+| `src/disclosure.ts` | A reader's check of a disclosure |
 | `src/prover.ts` | Loads the prover, one instance a proof |
 | `src/gate.ts` | Who may answer the wallet's questions, permissions, rates |
 | `src/wallet.ts` | The wallet, in the extension and in a page |
@@ -82,7 +96,10 @@ from `pqtr-sched`.
 * In the extension the prover holds the background's one thread until the proof is made, about a second, and the approval window stays in
   sight for it. Without a window in sight Chrome runs an extension at the system's lowest priority: on a busy machine a proof then took half
   a minute, and so did the first `verifyZodaLight`, which opens no window. In a page the prover has a worker.
-* A disclosure of innocence names the deposit it is about. The wallet does not make the pool's association proof, which does not.
+* A disclosure of innocence says that the wallet holds a note of the clean set which is not in the bad set. It does not say whether the note has been
+  spent since. A disclosure that opens a note whole is signed by the wallet's ML-DSA key, which is the same for every reader; one that does not has no key.
+* The issuer knows every attribute and blinding factor it enrolled, so it can tell which credential a tag is of. A venue cannot.
+* The wallet shows the newest credential it has of the issuer that a venue names. It does not choose between two.
 * `verifyZodaLight` shows who signed a header and that its data was published. That the batch was right is the committee's word.
 * A page that embeds the wallet shares memory with the open keys. So the wallet there has no dialogs of its own: what the user pressed in the page is the
   answer. It has no passphrase either. The browser keeps its seed, and whoever uses the browser's profile uses the wallet.

@@ -17,6 +17,17 @@ export function encode(v: unknown): unknown {
   return v;
 }
 
+/** The items of an answer of the prover, each after its length in four bytes. */
+export function framed(b: Uint8Array): Uint8Array[] {
+  const out: Uint8Array[] = [], v = new DataView(b.buffer, b.byteOffset, b.byteLength);
+  for (let at = 0; at < b.length;) {
+    const n = v.getUint32(at, true);
+    if (at + 4 + n > b.length) throw new Error("The prover's answer is cut short.");
+    out.push(b.subarray(at + 4, at += 4 + n));
+  }
+  return out;
+}
+
 const DIGITS = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
 /** The 32 bytes of a Solana address or blockhash, in hex. */
 export function address32(text: string): string {

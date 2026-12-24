@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // A node of a SolanaSquared network, and a Solana RPC, over HTTP. What they answer is data: what it is worth is for `ledger.ts` to
 // find out with the wallet's module. A node that is reached through relays (`solana-squared onion-gateway`) has the gateway's URL here.
+import type { NodeDesk, NodeSets, NodeTree } from "./credentials.ts";
 import { encode } from "./wire.ts";
 
 /** How long a node may take: an action is answered when its batch is certified. */
@@ -40,9 +41,19 @@ export function actionJson(v: unknown): string {
 /** The four words of 32 bytes. */
 export const words = (hex: string): U64[] => [0, 1, 2, 3].map(i => new U64("0x" + hex.slice(16 * i, 16 * i + 16).match(/../g)!.reverse().join("")));
 
-export type NodeState = { batches: string; slot: string; commitment: string; light: string; of: (Record<string, unknown> & { account: string; asset: string; pool: string; records: unknown[]; spent: string[] }) | null; pool: { lamports: string; tokens: string } | null; window: { intent: string; until: string }[]; cleared: Cleared | null };
+export type NodeState = { batches: string; slot: string; commitment: string; light: string; of: (Record<string, unknown> & { account: string; asset: string; pool: string; records: unknown[]; spent: string[] }) | null; pool: { lamports: string; tokens: string } | null; window: { intent: string; until: string }[]; cleared: Cleared | null; contracts?: Contract[]; cells?: Evolving[] };
 /** The last batch of private swaps as everybody sees it: one order to the pool, one rate, how many were filled, and the intents that were not. */
 export type Cleared = { seq: string; sell: boolean; amount: string; paid: string; fee: string; rate: [string, string, string, string]; filled: number; passed: string[]; leftOut: string[] };
+/** A contract that pays whoever makes its circuit cheaper (`solana_squared::bounty`): what it is for good, and as the last batch has it. */
+export type Contract = { address: string; owner: string; unit: string; count: string; reward: string; genesis: string; circuit: string;
+  rows: string; cost: string; steps: string; reads: string; released: string; principal: string; bounty: string };
+/** A verifier: a program of a small word machine, its rounds, and how a state is committed. `name` is of those that the node knows. */
+export type Verifier = { digest: string; name: "chain" | "tree" | "rounds" | null; steps: string; rounds: string; size: number; bytes: string; labels: string[] };
+/** An account whose verifier can be replaced (`solana_squared::agile`): what it is for good, what verifies it now, and its state as each port reads it. */
+export type Evolving = { address: string; ports: { kind: "asset" | "action" | "guard" | "meter" | "none"; cap: string | null; asset: string | null; reads: string | null }[]; exit: string; permitted: string[];
+  reward: string; bounty: string; first: string; identity: string; by: Verifier; root: string; state: string[] };
+/** What a contract says to a circuit offered to it: each thing that the statement asks, and whether the certificate shows it. */
+export type Judged = { taken: boolean; why: string | null; asked: { name: string; holds: boolean | null; shown: string }[] };
 export type Receipt = { seq: number; promised: boolean };
 export type NodeBatch = { seq: string; header_hex: string; settled: boolean; exits: { recipient_hex: string; lamports: string; kind: number; what_hex: string }[] };
 export type NodeAccount = { opening_hex?: string; package_hex: string; owner_hex: string | null; data_hex: string | null; number: string | null; escape: Record<string, string | null> };
@@ -74,8 +85,21 @@ export class Node {
   desk<T>(path: "/faucet" | "/swap" | "/renew" | "/exit", body: Record<string, unknown>): Promise<T> { return this.#ask(path, JSON.stringify(encode(body))); }
   /** Lamports of the network's faucet: into the account at `address` here, and to the address `to` on Solana. */
   lamports(address: string, to: string): Promise<{ signature: string; lamports: string; above: string }> { return this.#ask("/faucet", JSON.stringify({ address, to })); }
+  /** Whether a contract would take a circuit. It signs nothing and changes nothing. */
+  judge(address: string, circuit: string, certificate: string): Promise<Judged> { return this.#ask("/improve/check", JSON.stringify({ address, circuit, certificate })); }
+  /** Whether an account's identity would take a verifier; with no address, whether a wallet's would. It signs nothing and changes nothing. */
+  judgeVerifier(address: string | undefined, verifier: string, certificate: string): Promise<Judged & { verifier: Verifier }> { return this.#ask("/verifier/check", JSON.stringify({ address: address ?? null, verifier, certificate })); }
+  /** What the network's venues ask of a credential, and what is to be had there. */
+  credentials(): Promise<NodeDesk> { return this.#ask("/credentials"); }
+  /** The issuer's list, whole. */
+  issuerList(): Promise<NodeTree> { return this.#ask("/credentials/tree"); }
+  /** The gated pool's association sets, whole. */
+  associationSets(): Promise<NodeSets> { return this.#ask("/credentials/sets"); }
+  enroll(body: { attrs: string[]; blind: string }): Promise<{ slot: string; era: string }> { return this.#ask("/credentials/enroll", JSON.stringify(body)); }
+  claimOnce(body: { kind: string; window: string; to: string; admission: string }): Promise<{ tag: string; paid: Record<string, unknown> }> { return this.#ask("/credentials/claim", JSON.stringify(body)); }
+  vote(body: { poll: string; choice: number; admission: string }): Promise<{ tag: string; tally: number[] }> { return this.#ask("/credentials/vote", JSON.stringify({ ...body, choice: String(body.choice) })); }
   /** One of the node's `MempoolAction`s, answered with a receipt. */
-  submit(action: Record<string, unknown>): Promise<Receipt> { return this.#ask("/submit", actionJson(action)); }
+  submit(action: Record<string, unknown>): Promise<Receipt> { const body = actionJson(action); return this.#ask(body.length > 400_000 ? "/improve" : "/submit", body); }
 }
 
 type Info = { lamports: number; owner: string; data: [string, "base64"] } | null;

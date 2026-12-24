@@ -6,6 +6,7 @@
 // none that it cannot open. When the extension is there it is used instead, and that one asks.
 import { getWallets } from "@wallet-standard/core";
 import { Core } from "./core.ts";
+import type { Credential } from "./credentials.ts";
 import type { Attempt, Kind } from "./gate.ts";
 import { type Prove, fetched, prover } from "./prover.ts";
 import { type SolanaSquaredWallet, WALLET_NAME, createWallet, register } from "./provider.ts";
@@ -25,6 +26,8 @@ export type Keeper = {
   restore(code: string): Promise<void>;
   /** The recovery code. */
   backup(): Promise<string>;
+  /** The credentials it keeps, whole: they are for this page to show their holder, and for nobody else. */
+  credentials(): Promise<Credential[]>;
   /** Take the wallet and all it noted out of this browser. */
   remove(): Promise<void>;
 };
@@ -70,7 +73,7 @@ export function installEmbedded(options: { wasm: BufferSource | string | URL; pr
     const wallet: Wallet = new Wallet(core, {
       get: async key => JSON.parse(localStorage.getItem(PREFIX + key) ?? "null") ?? undefined,
       set: async (key, value) => localStorage.setItem(PREFIX + key, JSON.stringify(value)),
-    }, ask, typeof prove === "function" ? prove : prover(() => fetched(prove)), () => { clearTimeout(timer); timer = setTimeout(() => wallet.lock(), LOCK_MINUTES * 60_000); });
+    }, ask, typeof prove === "function" ? prove : prover(() => fetched(prove)), () => { clearTimeout(timer); timer = setTimeout(() => wallet.lock(), LOCK_MINUTES * 60_000); }, true);
     return wallet;
   })();
 
@@ -80,6 +83,7 @@ export function installEmbedded(options: { wasm: BufferSource | string | URL; pr
     keep: seed => keep(seed ?? crypto.getRandomValues(new Uint8Array(32))),
     restore: async code => keep(await seedOf(code)),
     backup: async () => (await started).backup(),
+    credentials: async () => (await started).credentials(),
     async remove() {
       (await started).lock();
       // How often each one-time key has signed stays: the wallet may come back.

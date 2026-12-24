@@ -18,7 +18,7 @@ const { chromium } = createRequire(import.meta.url)("playwright");
 const here = fileURLToPath(new URL(".", import.meta.url)), arg = n => process.argv.includes(n) ? process.argv[process.argv.indexOf(n) + 1] : undefined;
 const tmp = await mkdtemp(join(tmpdir(), "cipherclerk-")), extension = (await buildExtension(join(tmp, "ext"), arg("--wasm"))).chrome;
 const un = h => Uint8Array.from(Buffer.from(h, "hex")), hex = b => Buffer.from(b).toString("hex"), fill = (n, v) => hex(new Uint8Array(n).fill(v)), le = n => { const b = Buffer.alloc(8); b.writeBigUInt64LE(BigInt(n)); return hex(b); };
-const CTX = new TextEncoder().encode("dregg/pq-wallet/v1"), SHOWS = new TextEncoder().encode("dregg/pq-disclosure/v1");
+const CTX = new TextEncoder().encode("dregg/pq-wallet/v1");
 const light = JSON.parse(await readFile(here + "fixtures/light.json", "utf8"));
 const guardian = Object.fromEntries((await readFile(here + "fixtures/guardian.txt", "utf8")).split("\n").filter(l => l && l[0] !== "#").map(l => l.split(" ")));
 
@@ -73,10 +73,16 @@ const transfer = (payer, lamports) => transaction(payer, fill(32, 0), "02000000"
 const key = fill(32, 2) + fill(18, 0);
 const legOf = device => ({ leg: { ledger: "step", scheme: "ml-dsa-65", under: { devices: { need: 1, devices: [device] } }, key, nonce: "3", slot: "4", state: { same: fill(50, 0) },
   deltas: [{ asset: "0", delta: "-5000" }], tx: { step: { salt: fill(32, 1), exits: [{ to: fill(32, 5), lamports: "5000" }], keys: [fill(32, 2)] } } } });
-const quad = (leaf, path) => path.reduce((x, s) => {
-  const kids = s.siblings.map(un); kids.splice(s.position, 0, x);
-  return turboshake256(Buffer.concat([Buffer.from("DRGPQN1"), ...kids]), { D: 0x1f, dkLen: 32 });
-}, leaf);
+/** The root of a tree of four children a node, of `leaves` and then nothing. */
+const rootOf = (leaves, depth) => {
+  let l = [...leaves], none = fill(32, 0);
+  for (let d = 0; d < depth; d++) {
+    while (l.length === 0 || l.length % 4) l.push(none);
+    l = Array.from({ length: l.length / 4 }, (_, i) => hex(one("DRGPQN1", ...l.slice(4 * i, 4 * i + 4))));
+    none = hex(one("DRGPQN1", none, none, none, none));
+  }
+  return l[0];
+};
 const one = (tag, ...parts) => turboshake256(Buffer.concat([Buffer.from(tag), ...parts.map(un)]), { D: 0x1f, dkLen: 32 });
 
 async function setup(root) {
@@ -280,30 +286,45 @@ try {
     const r = x.ssq_call(p, b.length, x.ssq_alloc(0), 0);
     return JSON.parse(new TextDecoder().decode(new Uint8Array(x.memory.buffer, Number(r >> 32n), Number(r & 0xffffffffn)))).ok;
   }, [address, amount, asset, random]);
-  const record = { ...await pay(to.address, "77123"), leafIndex: "12" }, path = n => [0, 1, 2].map(i => ({ position: i, siblings: [0, 1, 2].map(j => fill(32, n + 4 * i + j)) }));
-  const clean = path(10), gapPath = path(40), about = { challenge: fill(32, 1), expires: String(Math.floor(Date.now() / 1000) + 600), scope: fill(32, 2),
-    cleanRoot: hex(quad(one("DRGPOI/CLN/v1", le(12), record.commitment), clean)), badGapRoot: hex(quad(one("DRGPOI/GAP/v1", le(12), le(20)), gapPath)),
-    candidates: [{ record, innocence: { cleanPath: clean, gap: ["12", "20"], gapPath } }] };
-  const choose = label => async w => {
+  const record = { ...await pay(to.address, "77123"), leafIndex: "0" }, spare = { ...await pay(to.address, "88", "0", "09"), leafIndex: "0" };
+  // An account with two notes of this wallet, at 2 and 3. The one at 3 is in the bad set.
+  const leaves = [fill(32, 1), fill(32, 2), record.commitment, spare.commitment], clean = leaves.map((cm, i) => [String(i), cm]);
+  const roots = { cleanRoot: rootOf(clean.map(([i, cm]) => hex(one("DRGPOI/CLN/v1", le(i), cm))), 6), badGapRoot: rootOf([["0", "4"], ["4", "18446744073709551615"]].map(([lo, hi]) => hex(one("DRGPOI/GAP/v1", le(lo), le(hi)))), 6) };
+  const about = { challenge: fill(32, 1), expires: String(Math.floor(Date.now() / 1000) + 600), sets: { depth: 6, clean, bad: ["3"] }, ...roots,
+    of: { account: fill(32, 0xc5), asset: "7", pool: fill(32, 0xb0) + fill(18, 0), slack: ["4096", "4096"], floor: "1000", epochSlots: "16", exit: { verifier: fill(32, 0xe5), key: fill(32, 0xe6), tier: "1" }, profile: "everyday80", leaves, spent: [], records: [record, spare] } };
+  const choose = (label, says) => async w => {
     assert(await w.getByRole("button", { name: "Show this" }).isDisabled(), "nothing is shown until it is chosen");
-    await w.getByLabel(label).click();
-    await w.getByText("Learns that you hold").waitFor();
+    await w.getByLabel(label).first().click();
+    await w.getByText(says).waitFor();
     await press("Show this")(w);
   };
-  const innocent = await answering(() => ask(page, "disclose", about), press("Allow"), choose("Show it is a clean deposit"));
-  assert.equal(innocent.statement.audience, site);
-  assert(!JSON.stringify(innocent).includes("77123"), "the amount is not in it: " + JSON.stringify(innocent).slice(0, 200));
-  assert.equal(innocent.signature.length, 2 * 3309);
-  assert(said.at(-1).includes("Not its amount, asset or owner"));
-  const whole = await answering(() => ask(page, "disclose", about), choose("Show the whole note"));
-  assert.equal(whole.statement.items[0].opening.amount, "77123");
+  const innocent = await answering(() => ask(page, "disclose", about), press("Allow"), async w => {
+    assert.equal(await w.getByLabel("not which").count(), 1, "the note in the bad set is not shown to be clean");
+    await choose("not which", "that you hold a note of the clean set")(w);
+  });
+  assert.equal(innocent.statement?.audience, site, innocent.error);
+  const shows = JSON.stringify(innocent);
+  assert(!shows.includes(record.commitment) && !shows.includes("77123") && innocent.publicKey === null, "not which note, not its amount, and no key of the wallet");
+  /** A reader's check, by the modules alone. */
+  const holds = d => toolbar.evaluate(async d => {
+    const load = async f => (await WebAssembly.instantiate(await (await fetch(f)).arrayBuffer(), {})).instance.exports, x = await load("wallet.wasm"), y = await load("prover.wasm");
+    const put = (m, b) => { const p = m.ssq_alloc(b.length); new Uint8Array(m.memory.buffer, p, b.length).set(b); return p; }, got = (m, r) => new Uint8Array(m.memory.buffer, Number(r >> 32n), Number(r & 0xffffffffn));
+    const b = new TextEncoder().encode(JSON.stringify({ verifyDisclosure: { disclosure: d } })), v = JSON.parse(new TextDecoder().decode(got(x, x.ssq_call(put(x, b), b.length, x.ssq_alloc(0), 0))));
+    if (v.error) return v.error;
+    return v.ok.checks.every(c => { const b = Uint8Array.from(c.match(/../g), h => parseInt(h, 16)); return got(y, y.ssq_check(put(y, b), b.length))[0] === 0; });
+  }, d);
+  assert.equal(await holds(innocent), true);
+  assert.equal(await holds({ ...innocent, statement: { ...innocent.statement, challenge: fill(32, 2) } }), false, "it is for one challenge");
+  const whole = await answering(() => ask(page, "disclose", about), choose("Show the whole note", "Learns the whole of"));
+  assert.equal(whole.statement.openings[0].amount, "77123");
+  assert.equal(whole.signature.length, 2 * 3309);
   assert.match((await answering(() => ask(page, "disclose", about), press("Decline"))).error, /declined/);
-  assert.match((await ask(page, "disclose", { ...about, candidates: [{ record: { ...record, commitment: fill(32, 1) } }] })).error, /None of these notes/);
+  assert.match((await ask(page, "disclose", { ...about, of: { ...about.of, records: [] } })).error, /None of these notes/);
 
   // --- Shielded notes, spent by a proof made in the extension ---
   step('Shielded notes');
   const mineNotes = [await pay(to.address, "5000000000", "0", "05"), await pay(to.address, "3000000000", "0", "06"), await pay(to.address, "900", "7", "07")];
-  const of = { account: fill(32, 0xc5), asset: "7", pool: fill(32, 0xb0) + fill(18, 0), slack: ["4096", "4096"], floor: "1000", epochSlots: "16", profile: "everyday80",
+  const of = { account: fill(32, 0xc5), asset: "7", pool: fill(32, 0xb0) + fill(18, 0), slack: ["4096", "4096"], floor: "1000", epochSlots: "16", exit: { verifier: fill(32, 0xe5), key: fill(32, 0xe6), tier: "1" }, profile: "everyday80",
     leaves: [fill(32, 1), fill(32, 2), ...mineNotes.map(r => r.commitment)], spent: [], records: mineNotes };
   // From another tab: a tab may ask 30 times a minute.
   const other = await context.newPage();

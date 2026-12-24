@@ -1,64 +1,45 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! Showing something about one's notes to one reader.
+//! Showing something about one's notes to one reader. Of each note, as the user chooses:
 //!
-//! Of each note the reader learns its commitment and place in the pool. Beside that, as the user chooses:
-//!
-//! * **innocence**: paths that show the deposit in a publisher's clean set and outside the sorted gaps of its bad set, under roots
-//!   the reader named (`Pool5AssociationRoots`; the leaves are those `pool5AssociationProofCircuit` opens). It says nothing of
-//!   the amount, the asset or the owner. It does say which deposit it is about: unlike the pool's own association proof, this
-//!   is not in zero knowledge;
+//! * **innocence**: that the wallet holds a note which is in a publisher's clean set and outside its bad set, by the engine's own proof
+//!   (`solana_squared::credentials::Innocence`), made on this device. The reader gets a name of the note, which is good for this
+//!   reader and this challenge alone, and nothing of its commitment, place, amount, asset or owner. (A spent note stays its owner's: the
+//!   proof does not say whether the note was spent, so neither does the wallet);
 //! * **opening**: the note itself, whose commitment the reader computes again.
 //!
-//! The statement names the reader, its challenge and the last second it is good for, and the wallet's device signs it under a context
-//! of its own, so it is no approval of anything.
+//! The statement names the reader, its challenge and the last second it is good for. The proofs' memo is the statement's digest, so the
+//! notes' owner says no other. Where a note is opened the wallet's device signs the statement too, under a context of its own, so it is
+//! no approval of anything. That key is the same for every reader, so a disclosure that opens nothing does not have it.
+//!
+//! This module has no verifier of proofs. [`Disclosure::verify`] checks all the rest and answers what `prover-wasm`'s `check` is to be
+//! asked: the disclosure holds when that does too.
 
-use dreggference_wire::pool_spend::{QuadStep, quad_path_root};
 use dreggference_wire::pool5::DrgPool5Note;
-use dreggference_wire::pool5_joinsplit::{pool5_assoc_clean_leaf, pool5_assoc_gap_leaf};
 use dsig_field::keccak::digest50_framed as digest50;
 use dsig_realcrypto::mldsa65;
+use zeroize::Zeroizing;
 
-use crate::intent::{Effect, Review, info, warn};
-use crate::json::{Bytes, Hex, Num};
+use crate::credentials::Sets;
+use crate::engine::Digest;
+use crate::engine::credentials::{HeldCheck, HeldNotes, Sets as Roots};
+use crate::engine::shielded_note::{CIRCUITS, Job, Spending, note_asset};
+use crate::intent::{Effect, Pins, Review, info, of_asset, warn};
+use crate::json::{Bytes, Hex, Num, hex};
+use crate::notes::NoteKeys;
+use crate::spend::{Mine, Profile, Shielded};
 
 /// The FIPS 204 context of a disclosure.
 pub const CTX: &[u8] = b"dregg/pq-disclosure/v1";
+/// The most notes of a disclosure, and the most of them that are proved innocent: a proof takes seconds.
+const NOTES: usize = 64;
+const PROVED: usize = 8;
 
 record! {
+    /// A note to show: whole, or that it is innocent.
     #[derive(Clone, Debug)]
-    pub struct PathStep {
-        position: u8,
-        siblings: [Hex<32>; 3],
-    }
-}
-
-record! {
-    #[derive(Clone, Debug)]
-    pub struct Innocence {
-        clean_path: Vec<PathStep>,
-        /// The gap of the bad set that the deposit's key, its place and one, is inside.
-        gap: [Num; 2],
-        gap_path: Vec<PathStep>,
-    }
-}
-
-record! {
-    #[derive(Clone, Debug)]
-    pub struct Opening {
-        asset: Hex<32>,
-        amount: Num,
-        owner_root: Hex<32>,
-        salt: Hex<24>,
-    }
-}
-
-record! {
-    #[derive(Clone, Debug)]
-    pub struct Item {
+    pub struct Choice {
         commitment: Hex<32>,
-        leaf_index: Num,
-        innocence: Option<Innocence>,
-        opening: Option<Opening>,
+        opening: bool,
     }
 }
 
@@ -70,112 +51,231 @@ record! {
         challenge: Hex<32>,
         /// Unix seconds.
         expires: Num,
-        scope: Hex<32>,
+        of: Shielded,
+        /// The association sets that the reader goes by, and their roots.
+        sets: Sets,
         clean_root: Hex<32>,
         bad_gap_root: Hex<32>,
-        items: Vec<Item>,
+        choices: Vec<Choice>,
+    }
+}
+
+record! {
+    /// A note of this wallet that can be shown.
+    #[derive(Clone, Debug)]
+    pub struct Disclosable {
+        commitment: Hex<32>,
+        leaf_index: Num,
+        asset: Hex<32>,
+        amount: Num,
+        /// Whether the sets take it, so that its innocence can be proved.
+        innocent: bool,
+    }
+}
+
+record! {
+    #[derive(Clone, Debug)]
+    pub struct Opening {
+        commitment: Hex<32>,
+        leaf_index: Num,
+        asset: Hex<32>,
+        amount: Num,
+        owner_root: Hex<32>,
+        salt: Hex<24>,
+    }
+}
+
+record! {
+    #[derive(Clone, Debug)]
+    pub struct Statement {
+        audience: String,
+        challenge: Hex<32>,
+        expires: Num,
+        /// The root of the account's notes, which the reader compares with one it knows.
+        anchor: Hex<32>,
+        depth: usize,
+        clean_root: Hex<32>,
+        bad_gap_root: Hex<32>,
+        profile: Profile,
+        /// The innocent notes' names for this reader.
+        names: Vec<Hex<32>>,
+        pub openings: Vec<Opening>,
     }
 }
 
 record! {
     #[derive(Clone, Debug)]
     pub struct Disclosure {
-        pub statement: Request,
-        pub public_key: Bytes,
-        pub signature: Bytes,
+        pub statement: Statement,
+        /// Of each name, `Innocence::to_bytes`. The prover makes them.
+        pub proofs: Vec<Bytes>,
+        /// Where a note is opened, the device's key and signature.
+        pub public_key: Option<Bytes>,
+        pub signature: Option<Bytes>,
     }
 }
 
-/// The root over `leaf`. One form for each path: a position is below four.
-fn root(leaf: &[u8; 32], path: &[PathStep]) -> Option<[u8; 32]> {
-    if !(1..=12).contains(&path.len()) || path.iter().any(|s| s.position > 3) {
-        return None;
+record! {
+    /// A disclosure of which everything holds but what `checks` are of.
+    #[derive(Clone, Debug)]
+    pub struct Verified {
+        /// How many innocent notes are shown, and how many whole ones.
+        innocent: usize,
+        opened: usize,
+        /// Each for `prover.wasm`'s `ssq_check`. The disclosure holds when every one of them does.
+        checks: Vec<Bytes>,
     }
-    let path: Vec<_> = path.iter().map(|s| QuadStep { position: s.position, siblings: s.siblings.map(|x| x.0) }).collect();
-    Some(quad_path_root(leaf, &path))
 }
 
-impl Item {
-    fn check(&self, r: &Request) -> Result<(), String> {
-        if let Some(i) = &self.innocence {
-            if root(&pool5_assoc_clean_leaf(self.leaf_index.0, &self.commitment.0), &i.clean_path) != Some(r.clean_root.0) {
-                return Err("The deposit is not in the clean set.".into());
-            }
-            let key = self.leaf_index.0.checked_add(1).ok_or("a place in the pool")?;
-            let outside = i.gap[0].0 < key && key < i.gap[1].0;
-            if !outside || root(&pool5_assoc_gap_leaf(i.gap[0].0, i.gap[1].0), &i.gap_path) != Some(r.bad_gap_root.0) {
-                return Err("The deposit is not shown to be outside the bad set.".into());
-            }
-        }
-        if let Some(o) = &self.opening {
-            if DrgPool5Note::standard(o.asset.0, o.amount.0, o.owner_root.0, o.salt.0).commitment() != self.commitment.0 {
-                return Err("The opening is of another note.".into());
-            }
-        }
-        Ok(())
+/// What a reader's notes have their names under. It is no pool's scope, so a name is no nullifier.
+fn reader_scope(audience: &str, challenge: &[u8; 32]) -> [u8; 32] {
+    digest50(b"solana2-wallet.reader-scope/v1", &[audience.as_bytes(), challenge])[..32].try_into().expect("32 bytes")
+}
+
+fn distinct<T: PartialEq>(l: &[T]) -> bool {
+    l.iter().enumerate().all(|(i, x)| !l[..i].contains(x))
+}
+
+impl Opening {
+    fn holds(&self) -> bool {
+        DrgPool5Note::standard(self.asset.0, self.amount.0, self.owner_root.0, self.salt.0).commitment() == self.commitment.0
+    }
+}
+
+impl Statement {
+    pub fn digest(&self) -> Digest {
+        let numbers = [self.expires.0, self.depth as u64, self.profile as u64, self.names.len() as u64, self.openings.len() as u64].map(u64::to_le_bytes);
+        let roots = [self.challenge.0, self.anchor.0, self.clean_root.0, self.bad_gap_root.0];
+        let names: Vec<u8> = self.names.iter().flat_map(|n| n.0).collect();
+        let one = |o: &Opening| [&o.commitment.0[..], &o.leaf_index.0.to_le_bytes(), &o.asset.0, &o.amount.0.to_le_bytes(), &o.owner_root.0, &o.salt.0].concat();
+        let openings: Vec<u8> = self.openings.iter().flat_map(one).collect();
+        digest50(b"solana2-wallet.disclosure/v2", &[self.audience.as_bytes(), numbers.as_flattened(), roots.as_flattened(), &names, &openings])
     }
 
-    fn bytes(&self) -> Vec<u8> {
-        let mut b = [&self.commitment.0[..], &self.leaf_index.0.to_le_bytes()].concat();
-        let path = |b: &mut Vec<u8>, p: &[PathStep]| {
-            b.push(p.len() as u8);
-            p.iter().for_each(|s| {
-                b.push(s.position);
-                s.siblings.iter().for_each(|x| b.extend(x.0));
-            });
-        };
-        b.push(self.innocence.is_some() as u8);
-        if let Some(i) = &self.innocence {
-            path(&mut b, &i.clean_path);
-            i.gap.iter().for_each(|n| b.extend(n.0.to_le_bytes()));
-            path(&mut b, &i.gap_path);
-        }
-        b.push(self.opening.is_some() as u8);
-        if let Some(o) = &self.opening {
-            b.extend([&o.asset.0[..], &o.amount.0.to_le_bytes(), &o.owner_root.0, &o.salt.0].concat());
-        }
-        b
+    /// What the owner of each innocent note names in its proof.
+    fn memo(&self) -> [u8; 32] {
+        self.digest()[..32].try_into().expect("32 bytes")
     }
+}
+
+/// A disclosure read, before it is made.
+pub struct Reading {
+    pub statement: Statement,
+    effects: Vec<Effect>,
+    sets: Sets,
+    /// The innocent notes, each as a spend under the reader's scope that is never made.
+    held: Vec<Spending>,
+}
+
+/// The unspent notes of the wallet in `of`, and which of them `sets` take.
+pub fn disclosable(of: &Shielded, pins: &Pins, sets: &Sets, keys: &NoteKeys) -> Result<Vec<Disclosable>, String> {
+    let one = |m: Mine| {
+        let commitment = m.owned.note.commitment();
+        Disclosable { commitment: Hex(commitment), leaf_index: Num(m.at.into()), asset: Hex(m.owned.note.asset_id), amount: Num(m.owned.note.amount), innocent: sets.takes(m.at, &commitment) }
+    };
+    Ok(of.mine(keys, &of.scope(pins)?).into_iter().filter(|m| !m.spent).map(one).collect())
 }
 
 impl Request {
-    fn digest(&self) -> [u8; 50] {
-        let items: Vec<Vec<u8>> = self.items.iter().map(Item::bytes).collect();
-        let head = [&self.challenge.0[..], &self.expires.0.to_le_bytes(), &self.scope.0, &self.clean_root.0, &self.bad_gap_root.0].concat();
-        let mut parts: Vec<&[u8]> = vec![self.audience.as_bytes(), &head];
-        parts.extend(items.iter().map(Vec::as_slice));
-        digest50(b"solana2-wallet.disclosure/v1", &parts)
+    /// Make the statement. A note that the sets do not take is refused here: the wallet says nothing it cannot prove.
+    pub fn read(&self, pins: &Pins, keys: &NoteKeys) -> Result<Reading, String> {
+        let commitments: Vec<_> = self.choices.iter().map(|c| c.commitment).collect();
+        if commitments.is_empty() || commitments.len() > NOTES || !distinct(&commitments) {
+            return Err(format!("Choose between one note and {NOTES}."));
+        }
+        if self.choices.iter().filter(|c| !c.opening).count() > PROVED {
+            return Err(format!("At most {PROVED} notes can be shown innocent at once."));
+        }
+        let (mine, scope) = (self.of.mine(keys, &self.of.scope(pins)?), reader_scope(&self.audience, &self.challenge.0));
+        let tree = self.of.tree().ok_or("The account's notes are no tree.")?;
+        let mut effects = vec![info("Reader", self.audience.clone()), info("Good until", format!("{} (Unix time)", self.expires.0))];
+        let (mut held, mut names, mut openings) = (Vec::new(), Vec::new(), Vec::new());
+        for c in &self.choices {
+            let m = mine.iter().find(|m| !m.spent && m.owned.note.commitment() == c.commitment.0).ok_or("One of these notes is not an unspent note of this wallet.")?;
+            let (n, at) = (&m.owned.note, m.at);
+            let has = if n.asset_id == note_asset(0) { of_asset(0, n.amount) } else { format!("{} of asset {}", n.amount, hex(&n.asset_id[..8])) };
+            if c.opening {
+                let o = Opening { commitment: c.commitment, leaf_index: Num(at.into()), asset: Hex(n.asset_id), amount: Num(n.amount), owner_root: Hex(n.owner_root), salt: Hex(n.salt) };
+                if !o.holds() {
+                    return Err("The note is of a kind that this wallet does not open.".into());
+                }
+                effects.push(warn("Learns the whole of", format!("your note of {has}: that it is note {} at place {}, its amount, its asset and its owner root", hex(&c.commitment.0[..8]), at)));
+                openings.push(o);
+            } else {
+                if !self.sets.takes(at, &c.commitment.0) {
+                    return Err("The note is not in the clean set, or it is in the bad set.".into());
+                }
+                let nothing = [DrgPool5Note::standard(n.asset_id, 0, [0; 32], [0; 24]); 3];
+                let s = Spending::new(scope, [0; 32], &m.owned, at, &tree, nothing, 0).ok_or("The note is not in the account's tree.")?;
+                names.push(Hex(s.nullifier()));
+                held.push(s);
+                effects.push(info("Learns", format!("that you hold a note of the clean set which is not in the bad set. It is your note of {has}, and the reader is told neither that, nor its place, nor its owner")));
+            }
+        }
+        if !held.is_empty() {
+            effects.push(warn("Knows such a note by", "a name that is made for this reader and this challenge. Elsewhere the note has another"));
+            effects.push(info("Is not told", "whether the note has been spent since"));
+        }
+        effects.push(if openings.is_empty() {
+            info("Signed by", "no key of this wallet: the proof is the note's owner's")
+        } else {
+            warn("Signed by", "this wallet's ML-DSA key, which is the same for every reader")
+        });
+        let anchor = Hex(tree.root());
+        let statement = Statement {
+            audience: self.audience.clone(), challenge: self.challenge, expires: self.expires, anchor, depth: self.sets.depth(), clean_root: self.clean_root, bad_gap_root: self.bad_gap_root,
+            profile: self.of.profile, names, openings,
+        };
+        let memo = statement.memo();
+        held.iter_mut().for_each(|s| s.binding = memo);
+        Ok(Reading { statement, effects, sets: self.sets.clone(), held })
     }
 
-    /// What the reader learns. An item that does not hold is refused: the wallet vouches for nothing it did not check.
-    pub fn review(&self) -> Result<Review, String> {
-        if self.items.is_empty() || self.items.len() > 64 {
-            return Err("Choose between one note and 64.".into());
+    /// What the reader learns.
+    pub fn review(&self, pins: &Pins, keys: &NoteKeys) -> Result<Review, String> {
+        let r = self.read(pins, keys)?;
+        Ok(Review { title: "Show something about your notes".into(), shown: Hex(r.statement.digest()), effects: r.effects, refused: None })
+    }
+}
+
+impl Reading {
+    /// The prover's job, of the notes in the names' order, each with the randomness `seed` gives. `None` when nothing is to be proved.
+    pub fn job(&self, seed: impl Fn(u8) -> [u8; 32]) -> Result<Option<Zeroizing<Vec<u8>>>, String> {
+        if self.held.is_empty() {
+            return Ok(None);
         }
-        let mut effects: Vec<Effect> = vec![info("Reader", self.audience.clone()), info("Good until", format!("{} (Unix time)", self.expires.0))];
-        for x in &self.items {
-            x.check(self)?;
-            let note = format!("note {} at place {}", crate::json::hex(&x.commitment.0[..8]), x.leaf_index.0);
-            effects.push(warn("Learns that you hold", note.clone()));
-            if x.innocence.is_some() {
-                effects.push(info("Learns", format!("{note} is a deposit of the clean set and not of the bad set. Not its amount, asset or owner")));
-            }
-            if let Some(o) = &x.opening {
-                let asset = if o.asset.0 == [0; 32] { "SOL (lamports)".into() } else { crate::solana::base58(&o.asset.0) };
-                effects.push(warn("Learns the whole of", format!("{note}: {} of {asset}, and its owner root", o.amount.0)));
-            }
-        }
-        Ok(Review { title: "Show something about your notes".into(), effects, shown: Hex(self.digest()), refused: None })
+        let one = |(i, s): (usize, &Spending)| Job { profile: self.statement.profile.of(), seed: seed(i as u8), circuit: CIRCUITS[0], spending: s.clone() };
+        let job = HeldNotes { memo: self.statement.memo(), sets: self.sets.lists(), notes: self.held.iter().enumerate().map(one).collect() };
+        job.to_bytes().map(Some).ok_or_else(|| "The ledger's proofs have parameters this wallet does not know.".into())
     }
 }
 
 impl Disclosure {
-    /// The reader's check, but for its own challenge, name and clock. How many notes it is told of.
-    pub fn verify(&self) -> Result<usize, String> {
-        let digest = self.statement.review()?.shown.0;
-        if !mldsa65::verify(&self.public_key.0, &digest, CTX, &self.signature.0) {
+    /// The reader's check, but for its own challenge, name, clock, sets and anchor, and for the proofs, which are in [`Verified::checks`].
+    pub fn verify(&self) -> Result<Verified, String> {
+        let s = &self.statement;
+        let opened: Vec<_> = s.openings.iter().map(|o| o.commitment).collect();
+        if s.names.len() + opened.len() == 0 || s.names.len() + opened.len() > NOTES || s.names.len() > PROVED {
+            return Err("The disclosure is of no notes, or of too many.".into());
+        }
+        if s.names.len() != self.proofs.len() || !distinct(&s.names) || !distinct(&opened) {
+            return Err("The disclosure does not have one proof for each note.".into());
+        }
+        if !s.openings.iter().all(Opening::holds) {
+            return Err("The opening is of another note.".into());
+        }
+        let signed = match (&self.public_key, &self.signature) {
+            (None, None) => opened.is_empty(),
+            (Some(k), Some(g)) => !opened.is_empty() && mldsa65::verify(&k.0, &s.digest(), CTX, &g.0),
+            _ => false,
+        };
+        if !signed {
             return Err("The signature is not of this disclosure.".into());
         }
-        Ok(self.statement.items.len())
+        let (memo, scope, sets) = (s.memo(), reader_scope(&s.audience, &s.challenge.0), Roots { clean_root: s.clean_root.0, bad_gap_root: s.bad_gap_root.0 });
+        let one = |(name, proof): (&Hex<32>, &Bytes)| {
+            Bytes(HeldCheck { profile: s.profile.of(), depth: s.depth, sets, scope, anchor: s.anchor.0, memo, name: name.0, innocence: proof.0.clone() }.to_bytes())
+        };
+        Ok(Verified { innocent: s.names.len(), opened: opened.len(), checks: s.names.iter().zip(&self.proofs).map(one).collect() })
     }
 }
