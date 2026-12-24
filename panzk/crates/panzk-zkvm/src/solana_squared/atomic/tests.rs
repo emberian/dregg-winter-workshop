@@ -79,8 +79,8 @@ impl Net {
         };
         let supply = |m, supply| (mint(m), Account::Mint { lamports: 0, asset: asset_of(&mint(m)), supply, data: wide(&PLAIN) });
         let accounts = vec![
-            (at(ALICE), holder(ALICE, vec![(asset_of(&mint(DEED)), 1)])),
-            (at(BO), holder(BO, vec![(asset_of(&mint(MONEY)), 1_000)])),
+            (at(ALICE), holder(ALICE, vec![(NATIVE, 0), (asset_of(&mint(DEED)), 1)])),
+            (at(BO), holder(BO, vec![(NATIVE, 0), (asset_of(&mint(MONEY)), 1_000)])),
             supply(DEED, 1),
             supply(MONEY, 1_000),
         ];
