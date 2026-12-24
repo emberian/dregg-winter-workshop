@@ -36,7 +36,7 @@ export function About(p: { chain: Chain }) {
         <li><strong>You sign a payment.</strong> Your account signs with a hash-based one-time key. The sequencer puts the payment into the next batch, usually within 5 seconds.</li>
         <li><strong>The batch is proved.</strong> The prover runs the whole batch and outputs one proof of under 300 KB. It shows that every payment was signed by its account, that deposits were taken in order, that no SOL was created or lost, and that the old state root leads to the new one.</li>
         <li><strong>Solana verifies the proof.</strong> The vault program checks it in about 150 transactions and 65 million compute units, for 0.0008 SOL in fees. A batch with one payment costs the same as a full one of 48 actions.</li>
-        <li><strong>The vault moves to the new state root.</strong> That takes 4 to 6 seconds from the first of those transactions. The withdrawals in the batch are paid out after that.</li>
+        <li><strong>The vault moves to the new state root.</strong> That takes 4 to 6 seconds from the first of those transactions. The network then pays out the withdrawals in the batch, usually within a few seconds more.</li>
       </ol>
       <Here />
     </Show>
