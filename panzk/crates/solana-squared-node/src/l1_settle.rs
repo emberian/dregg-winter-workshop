@@ -239,6 +239,8 @@ pub(super) struct Settling<'a, R> {
     keep: bool,
     /// The settlement's calls so far, for no two are alike.
     calls: u32,
+    /// How often the vault was told to settle in this attempt. One that came too early is sent again as another transaction, a lamport dearer: the same one was answered.
+    told: u64,
     /// What went out before the settlement and may not have landed.
     flying: Vec<VersionedTransaction>,
     units: u64,
@@ -258,7 +260,7 @@ impl<R: L1Rpc> VaultClient<R> {
     pub(super) fn settle(&self, h: &Header, cert: &Warrant, work: Work<'_>, keep: bool) -> Result<u64, String> {
         let by = self.payer()?;
         let keep = keep && matches!(work, Work::Check(_));
-        let mut s = Settling { l1: self, h, cert, by, work, keep, calls: 0, flying: vec![], units: 0, slot: 0, seen: None, hash: None, refused: vec![] };
+        let mut s = Settling { l1: self, h, cert, by, work, keep, calls: 0, told: 0, flying: vec![], units: 0, slot: 0, seen: None, hash: None, refused: vec![] };
         let (begun, mut times) = (Instant::now(), String::new());
         let by_word = matches!(s.work, Work::Vouched);
         let ask = |op: SettlementOp| {
@@ -804,7 +806,8 @@ impl<R: L1Rpc> Settling<'_, R> {
                 return Ok(false);
             }
         }
-        let tx = self.signed(&[Call::new(whole, HEAVY_UNITS)])?.remove(0);
+        let tx = self.signed(&[Call { instructions: whole, units: HEAVY_UNITS, tip: self.told }])?.remove(0);
+        self.told += 1;
         let landed = self.l1.rpc.submit_behind(&tx, &flying);
         if self.took(landed)? {
             // The batch is settled whatever comes of these: what is left is rent, and a check of the same proof finds it.

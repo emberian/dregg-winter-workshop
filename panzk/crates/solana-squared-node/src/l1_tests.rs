@@ -725,6 +725,19 @@ fn a_vault_that_checks_proofs_settles_by_one() {
     calm.deposit(20_000_000, &solana_key(&A), None).unwrap();
     assert_eq!(settles_when_nothing_is_answered(&n, &calm, &by_proof(&h, &proof_words), Loses::Both).0, whole);
     println!("a batch settled by its proof in {whole} transactions, stopped at each");
+    // Where the settlement comes before the check is done, the same attempt settles by another when it is.
+    for keep in [false, true] {
+        let calm = n.open();
+        calm.deposit(20_000_000, &solana_key(&A), None).unwrap();
+        let key = |k: &str| Some(Arc::new(load_solana_keypair(n.keys.join(k)).unwrap()));
+        let rpc = Arc::new(Early { l1: calm.rpc.clone(), seen: Mutex::default(), early: 0.into() });
+        let hasty = VaultClient::new(rpc.clone(), &n.manifest, key("payer.key"), key("operator.key")).unwrap();
+        let L1Action::SettleTrustlessProof { header, cert, vk_words, book_words, proof_words, deposits, exits, shown, .. } = by_proof(&h, &proof_words) else { unreachable!() };
+        hasty.execute_action(&L1Action::SettleTrustlessProof { header, cert, vk_words, book_words, proof_words, deposits, exits, shown, keep }).unwrap();
+        assert_eq!(calm.observe_vault().unwrap().state, after.commitment());
+        assert_eq!(rpc.early.load(Ordering::Relaxed), 1);
+        assert_eq!(calm.account(&calm.check_address().unwrap().0).unwrap().is_some(), keep);
+    }
     // A check that is of another proof is closed, and the batch settles by its own.
     let calm = n.open();
     calm.deposit(20_000_000, &solana_key(&A), None).unwrap();
@@ -1200,6 +1213,47 @@ impl Net {
         let key = |k: &str| Some(Arc::new(load_solana_keypair(self.keys.join(k)).unwrap()));
         let rpc = Silent { l1: l.rpc.clone(), loses, seen: 0.into(), landed: 0.into() };
         VaultClient::new(Arc::new(rpc), &self.manifest, key("payer.key"), key("operator.key")).unwrap()
+    }
+}
+
+/// An L1 whose block has a settlement before the calls that it was sent behind, and which takes no transaction twice.
+struct Early {
+    l1: Arc<LiteSvmRpc>,
+    seen: Mutex<std::collections::BTreeSet<String>>,
+    /// Settlements that were refused.
+    early: AtomicU64,
+}
+
+impl L1Rpc for Early {
+    fn owned(&self, program: &Pubkey, len: usize) -> Result<Vec<(Pubkey, L1Account)>, String> {
+        self.l1.owned(program, len)
+    }
+    fn accounts(&self, keys: &[Pubkey]) -> Result<Vec<Option<L1Account>>, String> {
+        self.l1.accounts(keys)
+    }
+    fn heads(&self, keys: &[Pubkey], len: usize) -> Result<Vec<Option<L1Account>>, String> {
+        self.l1.heads(keys, len)
+    }
+    fn rent_exempt_minimum(&self, len: usize) -> Result<u64, String> {
+        self.l1.rent_exempt_minimum(len)
+    }
+    // Good for as long as a cluster's: transactions that are alike are one.
+    fn latest_blockhash(&self) -> Result<Hash, String> {
+        self.l1.latest_blockhash()
+    }
+    fn submit(&self, tx: &VersionedTransaction) -> Result<u64, Unlanded> {
+        assert!(self.seen.lock().unwrap().insert(tx.signatures[0].to_string()), "a transaction that was answered is sent again");
+        self.l1.submit(tx)
+    }
+    fn submit_all(&self, txs: &[VersionedTransaction], until: Until) -> Result<Landed, Unlanded> {
+        let n = if let Until::Block { ahead, behind } = until { ahead + behind } else { txs.len() };
+        txs[..n].iter().try_for_each(|tx| self.submit(tx).map(drop))?;
+        Ok(Landed::default())
+    }
+    fn submit_behind(&self, last: &VersionedTransaction, before: &[VersionedTransaction]) -> Result<Landed, Unlanded> {
+        let r = self.submit(last);
+        self.early.fetch_add(u64::from(r.is_err() && !before.is_empty()), Ordering::Relaxed);
+        r.map(|units| Landed { units, slot: 0 })
     }
 }
 
