@@ -847,7 +847,11 @@ def resolve(src, commit, g):
         g["pid"] = ws.member[g["crate"]]
     else:
         raise KeyError(f"no crate {g['crate']} in the workspace")
-    ts = ws.pkg[g["pid"]]["targets"]
+    # cargo refuses the whole call when one target in it wants a feature that is not given: on 2026-12-24 one row made 433 gates red.
+    ts, lacks = [], {}
+    for t in ws.pkg[g["pid"]]["targets"]:
+        need = set(t.get("required-features") or []) - set(g["features"].replace(",", " ").split())
+        ts.append(t) if not need else lacks.setdefault(t["name"], need)
     kind, _, name = (g["target"] or "all").partition(":")
 
     def is_kind(t, k):
@@ -856,6 +860,8 @@ def resolve(src, commit, g):
         g["targets"] = [(k, t["name"]) for t in ts if t["test"] for k in ("lib", "bin", "test") if is_kind(t, k)]
     else:
         g["targets"] = [(kind, t["name"]) for t in ts if is_kind(t, kind) and (kind == "lib" or t["name"] == name)]
+    if not g["targets"] and name in lacks:
+        raise KeyError(f"{g['target']} of {g['crate']} wants the feature {', '.join(sorted(lacks[name]))}, which its row does not give")
     if not g["targets"]:
         raise KeyError(f"{g['crate']} has no target {g['target']}")
     g["dir"] = ws.dir(g["pid"])
