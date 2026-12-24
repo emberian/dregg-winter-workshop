@@ -59,16 +59,16 @@ impl L1 {
         let signer = AccountMeta::new(payer, true);
         let init = [&[wire::OP_INIT_STAGE][..], &salt, &proved.statements_root, &1u16.to_le_bytes(), &[TIER], &(proof.len() as u32).to_le_bytes()].concat();
         self.send(&[Self::verifier(vec![signer.clone(), ro(vk), rw(stage), ro(Pubkey::default())], init)], false).unwrap();
-        for (i, chunk) in proof.chunks(CHUNK).enumerate() {
-            let data = [&[wire::OP_WRITE_STAGE][..], &((i * CHUNK) as u32).to_le_bytes(), chunk].concat();
-            self.send(&[Self::verifier(vec![signer.clone(), rw(stage)], data)], false).unwrap();
-        }
-        // The stage has the verifier's scratch after the proof, and grows a step a call.
+        // The stage has the verifier's state before the proof and its scratch after, and grows a step a call.
         let key = banked_sbf_vk(BankedCircuit::Spend, 12).unwrap().0;
         let tail = VkView::parse(key).unwrap().wprg.scratch_tail_bytes_for_tier(TIER);
         let size = wire::slab_stage_size(TIER, 0, proof.len(), tail).unwrap();
         while self.svm.get_account(&stage).unwrap().data.len() < size {
             self.send(&[Self::verifier(vec![signer.clone(), rw(stage)], vec![wire::OP_WRITE_STAGE, 0, 0, 0, 0])], false).unwrap();
+        }
+        for (i, chunk) in proof.chunks(CHUNK).enumerate() {
+            let data = [&[wire::OP_WRITE_STAGE][..], &((i * CHUNK) as u32).to_le_bytes(), chunk].concat();
+            self.send(&[Self::verifier(vec![signer.clone(), rw(stage)], data)], false).unwrap();
         }
         self.send_in(&[Self::verifier(vec![signer, ro(vk), rw(stage)], vec![wire::OP_FREEZE_STAGE])], false, 1_400_000).unwrap();
         let crank = [&[wire::OP_VERIFY_CRANK, u8::MAX][..], &(dsig_solana_wire::meter::METER.budget as u32).to_le_bytes()].concat();
