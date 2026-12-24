@@ -859,16 +859,34 @@ impl<R: L1Rpc> VaultClient<R> {
         self.stake_behind(amount, vrf, &self.operator()?.pubkey().to_bytes())
     }
 
+    /// The entry of the vault's queue by which `from` pays `lamports` into the account at `account`. They come back to `back`, and not to `from`, if no batch can take them in.
+    fn paid_in(&self, from: AccountMeta, index: u64, lamports: u64, account: &Address, back: &Address) -> Instruction {
+        let data = [&[vault::DEPOSIT][..], &lamports.to_le_bytes(), &panzk_zkvm::solana_squared::solana_key(account), back].concat();
+        self.ix(vec![from, rw(self.vault()), rw(self.record(vault::DEPOSIT_SEED, index)), ro(SYSTEM)], data)
+    }
+
+    /// The number that the next entry of the vault's queue has.
+    fn next_entry(&self) -> Result<u64, String> {
+        self.vault_data().and_then(|v| u64_at(&v, vault::V_DEPOSITS))
+    }
+
+    /// A transaction by which `by` pays `lamports` into the account at `account`, for `by` to sign. It is good until somebody else's entry takes the number in the queue that it names.
+    pub fn asks_for(&self, by: &Address, account: &Address, lamports: u64) -> Result<Vec<u8>, String> {
+        let from = Pubkey::new_from_array(*by);
+        let pays = self.paid_in(AccountMeta::new(from, true), self.next_entry()?, lamports, account, by);
+        let message = Message::new_with_blockhash(&[pays], Some(&from), &self.rpc.latest_blockhash()?);
+        let unsigned = VersionedTransaction { signatures: vec![Signature::default()], message: VersionedMessage::Legacy(message) };
+        bincode::serialize(&unsigned).map_err(|e| format!("a transaction: {e}"))
+    }
+
     /// Give lamports to somebody: `here` for their account of the ledger at `account`, and `above` to their address `to`. The transaction's signature.
     pub fn give(&self, account: &Address, to: &Address, here: u64, above: u64) -> Result<String, Unlanded> {
         let payer = self.payer().map_err(Unlanded::Refused)?;
         let who = Pubkey::new_from_array(*to);
-        // It comes back to that address, and not to the payer, if no batch can take it in.
-        let data = [&[vault::DEPOSIT][..], &here.to_le_bytes(), &panzk_zkvm::solana_squared::solana_key(account), to].concat();
-        let next = || -> Result<u64, Unlanded> { self.vault_data().and_then(|v| u64_at(&v, vault::V_DEPOSITS)).map_err(Unlanded::Refused) };
+        let next = || self.next_entry().map_err(Unlanded::Refused);
         let mut index = next()?;
         loop {
-            let deposit = self.ix(vec![signer(payer), rw(self.vault()), rw(self.record(vault::DEPOSIT_SEED, index)), ro(SYSTEM)], data.clone());
+            let deposit = self.paid_in(signer(payer), index, here, account, to);
             let gift = solana_system_interface::instruction::transfer(&payer.pubkey(), &who, above);
             let blockhash = self.rpc.latest_blockhash().map_err(Unlanded::Refused)?;
             let tx = signed_tx(&[gift, deposit], &[payer], CALL_UNITS, blockhash).map_err(Unlanded::Refused)?;

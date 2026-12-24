@@ -73,6 +73,7 @@ One JSON object a message, by its `event`:
 |---|---|---|
 | `POST /submit` | some kinds | Any [action](#actions). Answers with the operator's receipt at once |
 | `POST /faucet` | yes | Test lamports or notes for an address |
+| `GET`, `POST /pay/<account>/<lamports>` | yes | A transaction request of [Solana Pay](https://github.com/solana-foundation/pay/blob/main/typescript/packages/solana-pay/spec/SPEC.md): a wallet that scans `solana:https://<host>/node/pay/…` posts `{account}` and has the deposit to sign, in base 64. The faucet's process answers it |
 | `POST /swap` | yes | A shielded offer. Answers when its batch is certified, or `{waits, until}` when the price does not reach its limit |
 | `POST /exit` | yes | A shielded exit to Solana |
 | `POST /renew` | yes | A shielded note into a new one of its owner. Takes back an offer of the note |

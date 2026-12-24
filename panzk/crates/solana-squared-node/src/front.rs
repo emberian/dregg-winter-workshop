@@ -104,13 +104,14 @@ const MOST_KNOWN: usize = 100_000;
 fn looks(path: &str) -> bool {
     let tail = |head: &str| path.strip_prefix(head);
     matches!(path, "/network" | "/state" | "/status" | "/next" | "/health" | "/faucet" | "/credentials" | "/credentials/tree" | "/credentials/sets")
+        || crate::faucet::asked_for(path).is_some()
         || tail("/light/account/").is_some_and(|k| k.len() == 64 && k.bytes().all(|c| c.is_ascii_hexdigit()))
         || tail("/light/batch/").is_some_and(|n| matches!(n.len(), 1..=19) && n.bytes().all(|c| c.is_ascii_digit()))
 }
 
 /// Whether `POST /node<path>` is passed on, when its body is in order ([`acts`]).
 fn takes(path: &str) -> bool {
-    matches!(path, "/submit" | "/swap" | "/renew" | "/exit" | "/faucet" | "/improve" | "/improve/check" | "/quote" | "/solana" | "/credentials/enroll" | "/credentials/claim" | "/credentials/vote")
+    crate::faucet::asked_for(path).is_some() || matches!(path, "/submit" | "/swap" | "/renew" | "/exit" | "/faucet" | "/improve" | "/improve/check" | "/quote" | "/solana" | "/credentials/enroll" | "/credentials/claim" | "/credentials/vote")
 }
 
 /// Whether `POST /node<path>` with this body is something that strangers do here.
@@ -304,7 +305,7 @@ impl Front {
     }
 
     fn base(&self, path: &str) -> Option<&str> {
-        if matches!(path, "/faucet" | "/solana") { self.faucet.as_deref().or(Some(&self.node)) } else { Some(&self.node) }
+        if matches!(path, "/faucet" | "/solana") || path.starts_with("/pay/") { self.faucet.as_deref().or(Some(&self.node)) } else { Some(&self.node) }
     }
 
     async fn ask(&self, method: Method, path: &str, body: Bytes, wait: Duration) -> (StatusCode, Bytes) {
@@ -413,6 +414,7 @@ impl Front {
                     "/quote" => What::Look,
                     "/credentials/enroll" | "/credentials/claim" => What::Faucet,
                     "/solana" => What::Solana,
+                    p if p.starts_with("/pay/") => What::Solana,
                     "/faucet" => What::Faucet,
                     _ => What::Act,
                 };

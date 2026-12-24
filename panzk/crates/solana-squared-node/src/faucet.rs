@@ -9,6 +9,9 @@
 //! ask the public RPC first and come here when it has no room for them. It costs the provider's account, so a day has [`CALLS_A_DAY`] of them, beside what the front
 //! lets one address have. A wallet that asks here has the operator's word for what Solana says; its transactions are signed, and nobody can change one.
 //!
+//! **A wallet on a phone pays.** `/pay/<account>/<lamports>` is a transaction request of Solana Pay: the wallet that read a code asks who wants to be paid (`GET`), names
+//! its own address (`POST`), and has the deposit to sign. It holds no key of the payer's, and the wallet shows what it signs. Only an account that is there can be paid.
+//!
 //! **Withdrawals arrive.** L1 pays an exit when somebody asks it to, for the fee of a transaction. So that whoever withdraws may close the page, this process asks for
 //! every lamport that a settled batch pays ([`Faucet::pays_out`]). An exit costs its owner as much in the ledger as this costs here. If the process stops, anybody can
 //! still ask, the wallet among them.
@@ -27,6 +30,8 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as BASE64;
 use http_body_util::{BodyExt as _, Limited};
 use hyper::body::Incoming;
 use hyper::{Method, Request, StatusCode};
@@ -67,6 +72,15 @@ fn wallet_call(body: &[u8]) -> Result<(String, Value), &'static str> {
         return Err("not a call that this network makes for wallets");
     }
     Ok((c.method, c.params.into()))
+}
+
+/// The account and the lamports of `/pay/<account>/<lamports>`, the account as Solana writes an address.
+pub(crate) fn asked_for(path: &str) -> Option<([u8; 32], u64)> {
+    let (to, lamports) = path.strip_prefix("/pay/")?.split_once('/')?;
+    if lamports.starts_with('0') || !lamports.bytes().all(|c| c.is_ascii_digit()) || to.len() > 44 {
+        return None;
+    }
+    Some((to.parse::<solana_address::Address>().ok()?.to_bytes(), lamports.parse().ok()?))
 }
 
 pub struct FaucetOptions {
@@ -142,6 +156,8 @@ struct Faucet {
     l1: SolanaRpcL1Client,
     node: String,
     me: [u8; 32],
+    /// The picture that a wallet shows beside a request to pay.
+    icon: String,
     o: FaucetOptions,
     paid: Mutex<Paid>,
     /// One payment at a time.
@@ -217,6 +233,22 @@ impl Faucet {
         Ok(json!({ "signature": signature, "lamports": self.o.here.to_string(), "above": above.to_string() }))
     }
 
+    /// The deposit that `body` asks to sign: `lamports` into the account `to`.
+    fn request(&self, to: [u8; 32], lamports: u64, body: &[u8]) -> Result<Value, String> {
+        #[derive(Deserialize)]
+        struct Payer {
+            account: String,
+        }
+        let by: Payer = serde_json::from_slice(body).map_err(|_| "a request that names no account")?;
+        let by = by.account.parse::<solana_address::Address>().map_err(|_| "an account that is no address")?.to_bytes();
+        if !self.has_account(&to)? {
+            return Err("nobody has this account: ask for a new code".into());
+        }
+        let transaction = self.l1.asks_for(&by, &to, lamports)?;
+        let sol = format!("{}.{:09}", lamports / 1_000_000_000, lamports % 1_000_000_000);
+        Ok(json!({ "transaction": BASE64.encode(transaction), "message": format!("{} SOL into a Solana² account, on Devnet", sol.trim_end_matches('0').trim_end_matches('.')) }))
+    }
+
     /// Have L1 pay what each batch pays, as soon as that has settled, for as long as the process runs.
     fn pays_out(&self) {
         let (mut next, mut tried) = (None, 0);
@@ -285,6 +317,17 @@ impl Faucet {
                     Err(e) => refuse(StatusCode::BAD_REQUEST, &e),
                 }
             }
+            // Solana Pay has its fields at the top of the answer, and an error under `message`.
+            (Method::GET, path) if asked_for(path).is_some() => reply(StatusCode::OK, json!({ "label": "Solana²", "icon": self.icon }).to_string().into_bytes(), true),
+            (Method::POST, path) if let Some((to, lamports)) = asked_for(path) => {
+                let Ok(Ok(body)) = tokio::time::timeout(Duration::from_secs(10), Limited::new(req.into_body(), 1024).collect()).await else {
+                    return refuse(StatusCode::BAD_REQUEST, "a body that is no request");
+                };
+                match tokio::task::spawn_blocking(move || self.request(to, lamports, &body.to_bytes())).await.unwrap_or_else(|e| Err(e.to_string())) {
+                    Ok(v) => reply(StatusCode::OK, v.to_string().into_bytes(), true),
+                    Err(e) => reply(StatusCode::BAD_REQUEST, json!({ "message": e, "error": e }).to_string().into_bytes(), true),
+                }
+            }
             (Method::POST, "/solana") => {
                 let Ok(Ok(body)) = tokio::time::timeout(Duration::from_secs(10), Limited::new(req.into_body(), CALL_BYTES).collect()).await else {
                     return refuse(StatusCode::BAD_REQUEST, "a body that is no request");
@@ -314,11 +357,14 @@ pub async fn run(o: FaucetOptions) -> Result<(), String> {
     let m = NetworkManifest::load(&o.network)?;
     let me = crate::config::load_ed25519_signing_key(&o.key_file)?.verifying_key().to_bytes();
     let paid = Paid::open(&o.ledger)?;
+    // The site is where the node is, without the node's path.
+    let site = m.public_url.as_deref().map_or("", |u| u.trim_end_matches('/').trim_end_matches("/node"));
+    let icon = format!("{site}/solana2.svg");
     let (node, network, key) = (m.light_client_url.trim_end_matches('/').to_string(), m, o.key_file.clone());
     let l1 = tokio::task::spawn_blocking(move || SolanaRpcL1Client::from_manifest(&network, Some(&key), None)).await.map_err(|e| e.to_string())??;
     let listener = tokio::net::TcpListener::bind(&o.bind_addr).await.map_err(|e| format!("{}: {e}", o.bind_addr))?;
     eprintln!("{} pays at http://{}/faucet", solana_address::Address::new_from_array(me), o.bind_addr);
-    let f = Arc::new(Faucet { l1, node, me, o, paid: Mutex::new(paid), pays: Mutex::new(()), calls: Mutex::default() });
+    let f = Arc::new(Faucet { l1, node, me, icon, o, paid: Mutex::new(paid), pays: Mutex::new(()), calls: Mutex::default() });
     let pays = f.clone();
     std::thread::Builder::new().name("pays-out".into()).spawn(move || pays.pays_out()).map_err(|e| e.to_string())?;
     crate::front::listen(listener, 64, move |_, req| f.clone().serve(req)).await;
@@ -336,6 +382,15 @@ mod tests {
         assert!(wallet_call(br#"{"method":"getLatestBlockhash"}"#).is_ok());
         for b in [r#"{"method":"getProgramAccounts","params":["a"]}"#, r#"{"method":"requestAirdrop","params":["a",1]}"#, r#"[{"method":"getBalance"}]"#, r#"{"method":"getBalance","params":[1,2,3]}"#, "x"] {
             assert!(wallet_call(b.as_bytes()).is_err(), "{b}");
+        }
+    }
+
+    #[test]
+    fn a_request_to_pay_names_an_account_and_an_amount() {
+        let at = solana_address::Address::new_from_array([7; 32]).to_string();
+        assert_eq!(asked_for(&format!("/pay/{at}/2000000")), Some(([7; 32], 2_000_000)));
+        for bad in [format!("/pay/{at}"), format!("/pay/{at}/0"), format!("/pay/{at}/01"), format!("/pay/{at}/-1"), format!("/pay/{at}/+1"), format!("/pay/{at}/1/2"), format!("/pay/{at}/99999999999999999999"), "/pay/x/1".into()] {
+            assert_eq!(asked_for(&bad), None, "{bad}");
         }
     }
 

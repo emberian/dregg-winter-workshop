@@ -387,6 +387,27 @@ impl Give for SolanaRpcL1Client {
     }
 }
 
+/// What a wallet on a phone is given to sign: it pays into the account that the code names, once, and nobody else's key can sign it.
+#[test]
+fn a_wallet_signs_the_deposit_that_a_code_asks_for() {
+    use solana_signer::Signer as _;
+    let (n, ..) = step_net(|_| L1ExecutionKind::StepLedgerRun);
+    let l = n.open();
+    let (wallet, other) = (solana_keypair::Keypair::new(), solana_keypair::Keypair::new());
+    let me = wallet.pubkey().to_bytes();
+    l.airdrop(&me, 100_000_000).unwrap();
+    let asked = || bincode::deserialize::<VersionedTransaction>(&l.asks_for(&me, &A, 2_000_000).unwrap()).unwrap();
+    let (held, first) = (l.observe_vault().unwrap().vault_lamports, asked());
+    assert_eq!(first.signatures, [Default::default()]);
+    assert!(VersionedTransaction::try_new(first.message.clone(), &[&other]).is_err());
+    let signed = VersionedTransaction::try_new(first.message, &[&wallet]).unwrap();
+    l.rpc.submit(&signed).unwrap();
+    assert_eq!(l.observe_vault().unwrap().vault_lamports, held + 2_000_000);
+    // The next code's payment takes the next number of the queue.
+    l.rpc.submit(&VersionedTransaction::try_new(asked().message, &[&wallet]).unwrap()).unwrap();
+    assert_eq!(l.observe_vault().unwrap().vault_lamports, held + 4_000_000);
+}
+
 /// L1 runs the batch's items, whatever the quorum signs, and then lets everybody out. Over HTTP.
 #[test]
 fn a_step_ledgers_vault_runs_its_batch_and_winds_out_over_http() {
