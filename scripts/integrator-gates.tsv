@@ -1,5 +1,6 @@
 # Each lane's narrow tests; scripts/integrator.py runs them in batches on origin/main. One per line,
-# tab-separated: lane, crate (or path:<dir> for a standalone workspace), target (lib | test:<name> |
+# tab-separated: lane, crate (or path:<dir> for a standalone workspace, or tree:<dir>[,<dir>...] for tests that are not
+# cargo's, whose target is a runner of integrator.py: node | forge), target (lib | test:<name> |
 # bin:<name> | example:<name> | all), features, filters (space-separated; the narrowest that proves the
 # work), class (light | heavy: over 8 GB or 90 seconds), env (VAR=value ...), test args (--nocapture,
 # --ignored, --exact ...); "-" for none. A gate runs when its executable or its crate's data changed. The env
@@ -658,3 +659,6 @@ semvm-examples	panzk-zkvm	example:hol_call	-	-	light	-	-
 semvm-examples	panzk-zkvm	example:upgrade_publication	-	-	light	-	-
 semvm-examples	panzk-zkvm	example:proof_repository	-	-	light	-	-
 bushel-umem	panzk-zkvm	test:pool5_joinsplit_poi	-	poi_inclusion_exclusion	light	-	-
+evm-contracts	tree:dreggference/evm,dreggference/crates/dreggference-sdk/artifacts/evm	forge	-	DreggFi\w+Test DreggPortalTest PikkuFoldVerifierTest SolanaFillTest BinPcsTerminalTest KeccakSlab\w+Test Zku1SemVmVerifierTest WhirKeccak\w+ EvmShieldedSlabBench TensorTreeTest CohortPrefixTest	light	-	-
+web-wallet	tree:dreggference/web/wallet-ext	node	-	'tests/*.test.mjs'	light	-	-
+census	dsig-piop	test:law1_ast_gate	-	-	light	-	-

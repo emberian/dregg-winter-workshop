@@ -2,7 +2,8 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 """The batch integrator: origin/main built once per batch, with every registered test run in that build.
 
-  scripts/integrator.py deploy [host]   install this file on both machines (or one) and (re)start the loops
+  scripts/integrator.py deploy [host] [now]   install this file on both machines (or one); it takes over when the slow
+                                        gates that run have ended, or, with `now`, at once
   scripts/integrator.py stop [host]     stop them by their PID files, with what they run
   scripts/integrator.py mac             the Mac's side (runs on)
   scripts/integrator.py show            the verdict of both
@@ -44,6 +45,7 @@ import signal
 import socket
 import subprocess
 import sys
+import tarfile
 import threading
 import time
 import traceback
@@ -109,7 +111,7 @@ FEATURE_CHECKS = [
 LOCK = threading.RLock()
 S = {"gates": {}, "arts": {}, "artlog": [], "artseq": 0, "sbf": {}, "good": {}, "lean": {}, "emit": {},
      "emitted": None, "batches": [], "cargo_at": {}, "head": None,
-     "seen": [], "locks": {}, "wide": {}, "stepped": {}, "built": {}, "elsewhere": [], "need": {}, "copied": None, "broken": {}, "fits": {}, "alone": None}
+     "seen": [], "locks": {}, "wide": {}, "stepped": {}, "built": {}, "elsewhere": [], "need": {}, "copied": None, "broken": {}, "fits": {}, "alone": None, "runs": {}, "census": None, "unbuilt": []}
 KIDS = set()                 # process groups of running steps
 NOW = {}                     # thread -> what it is doing
 
@@ -721,6 +723,7 @@ def followed():
     with LOCK:
         for k in [k for k in S["lean"] if k.startswith("lean:") and k not in got]:
             del S["lean"][k]
+        S["unbuilt"] = [p for p in lean_projects(LEAN / "src") if f"lean:{p}" not in got]
 
 
 CHECK_STEPS = ("cargo:standalone", "cargo:wasm", "cargo:features") if FORGE else ("cargo:vulkan",)
@@ -814,8 +817,27 @@ def gate_rows(src, asked=True):
     return rows
 
 
+# What runs the tests of a `tree:` line, by its target: a shell command for the line's filters and arguments, and how many tests its
+# output says passed, and what names one that failed. Each fails by itself when a test does; a run of none is no green either.
+RUNNERS = {
+    "node": (lambda f, a: "node --test " + " ".join(f + a), r"^\S+ pass (\d+)$", r"^✖ ([^\n(]+)"),
+    "forge": (lambda f, a: " ".join(["forge test -j 4", *(["--match-contract", shlex.quote(f"^({'|'.join(f)})$")] if f else []), *a]), r"(\d+) tests? passed", r"^\[FAIL[^\n]*\] (\w+)\("),
+}
+
+
 def resolve(src, commit, g):
-    """The manifest, package and cargo targets a gate names: g['ws'], g['pid'], g['targets']."""
+    """The manifest, package and cargo targets a gate names: g['ws'], g['pid'], g['targets'].
+
+    A line whose crate is `tree:<dir>[,<dir>...]` is not cargo's: its target names one of RUNNERS, which runs in the first directory
+    when a file of any of them has changed."""
+    if g["crate"].startswith("tree:"):
+        dirs = g["crate"][5:].split(",")
+        if g["target"] not in RUNNERS:
+            raise KeyError(f"no runner {g['target']}: {', '.join(RUNNERS)}")
+        if not (src / dirs[0]).is_dir():
+            raise KeyError(f"no directory {dirs[0]}")
+        cmd = RUNNERS[g["target"]][0](g["filters"].split(), g["args"].split())
+        return g | {"manifest": "", "pid": None, "targets": [], "dir": dirs[0], "name": g["target"], "closure": dirs, "sources": [], "cmd": cmd}
     path = g["crate"].startswith("path:")
     g["manifest"] = f"{g['crate'][5:]}/Cargo.toml" if path else "Cargo.toml"
     ws = Workspace.of(src, g["manifest"], commit)
@@ -909,6 +931,8 @@ def build(src, commit, gates, d, crates, ws, last):
     {crate: kinds that failed} for libraries, and the packages that compiled."""
     groups, exe, err, libs, compiled = {}, {}, {}, {}, set()
     for g in gates:
+        if g.get("cmd"):
+            continue
         own = g["features"] or g["manifest"] == "Cargo.toml" and g["crate"] not in crates      # a request for another crate
         groups.setdefault((g["manifest"], g["features"], g["crate"] if own else ""), []).append(g)
 
@@ -1067,6 +1091,37 @@ def heal(src, commit, libs, ws, d, rnd, swaps):
     return did
 
 
+# The programs of RUNNERS, released binaries by their digests, in a directory of the loop's own: (name, digest, address, member).
+TOOLS = [
+    ("node", "382e7f8a496c242fcfa2063d23d7904cb5b0629a6cb059e26548f047511e41ae", "https://nodejs.org/dist/v26.15.1/node-v26.15.1-linux-x64.tar.xz", "node-v26.15.1-linux-x64/bin/node"),
+    ("forge", "cf7e688ed0c4c48adffca788b496076e31060b67ac5afe1e43dbb5499c20c88b",
+     "https://github.com/foundry-rs/foundry/releases/download/v1.7.1/foundry_v1.7.1_linux_amd64.tar.gz", "forge"),
+]
+
+
+def tools():
+    """Fetch what is missing of TOOLS. Without one its gates are red and say that the command is not found."""
+    at = ROOT / "tools"
+    at.mkdir(exist_ok=True)
+    for name, digest, url, member in TOOLS:
+        have = at / f"{name}-{digest[:16]}"
+        try:
+            if not have.exists():
+                got = at / f"{name}.download"
+                subprocess.run(["curl", "-fsSL", "--max-time", "600", "-o", str(got), url], check=True, capture_output=True)
+                if hashlib.sha256(got.read_bytes()).hexdigest() != digest:
+                    raise ValueError(f"{url} has another digest than TOOLS says")
+                with tarfile.open(got) as t:
+                    have.with_suffix(".new").write_bytes(t.extractfile(member).read())
+                got.unlink()
+                have.with_suffix(".new").chmod(0o755)
+                have.with_suffix(".new").replace(have)
+            (at / name).unlink(missing_ok=True)
+            (at / name).symlink_to(have.name)
+        except (OSError, ValueError, KeyError, tarfile.TarError, subprocess.CalledProcessError) as x:
+            log(f"tools: {name}: {x!r}")
+
+
 def sbf_env(at):
     """What tests are told of this machine: the Solana programs, and the directory of the kernel certificates that several
     of them need. One takes minutes and ten gigabytes to prove, and whoever reads one from there checks it first."""
@@ -1166,6 +1221,21 @@ class View:
         shutil.rmtree(self.at, ignore_errors=True)
 
 
+def ran_of(text):
+    """The tests that a run's output says ran, without the ignored ones; None when no test harness printed it."""
+    if not re.search(r"^running \d+ tests?$", text, re.M):
+        return None
+    # Not anchored: a test may print without a newline before its line.
+    return {m[1] for m in re.finditer(r"\btest (\S+)(?: - should panic)? \.\.\. ?(ignored\b)?", text) if not m[2]}
+
+
+def unmet(filters, args, ran):
+    """What a gate's line asks for that did not run: its filters that no test `ran` answers to (renamed, moved, deleted or ignored
+    since), or any test at all. A green with such a filter would be a green of less than the line says."""
+    miss = [f for f in filters.split() if not any(f == n if "--exact" in args.split() else f in n for n in ran)]
+    return f"no test ran for: {' '.join(miss)}" if miss else "" if ran else "no test ran"
+
+
 def run_gate(src, g, exes, mem, limit, lg, who, threads, sbf=SBF / "current", view=None, takes=None):
     env = {"RUST_TEST_THREADS": str(threads), "RAYON_NUM_THREADS": str(threads), "DSIG_THREADS": str(threads),
            "CARGO_MANIFEST_DIR": str(src / g["dir"]), "CARGO_PKG_NAME": g["name"], "RUST_BACKTRACE": "1",
@@ -1175,15 +1245,21 @@ def run_gate(src, g, exes, mem, limit, lg, who, threads, sbf=SBF / "current", vi
     env |= dict(x.split("=", 1) for x in shlex.split(row) if "=" in x)
     cmd = "rc=0; " + "".join(f"echo '==== {Path(e).name}'; {shlex.quote(e)} {' '.join(map(shlex.quote, g['filters'].split() + g['args'].split()))} || rc=$?; "
                              for e in exes) + "exit $rc"
+    if g.get("cmd"):
+        cmd = f"cd {shlex.quote(str(src / g['dir']))} && {g['cmd']}"
     if view:
         cmd = view.inside(cmd, src / g["dir"])
     rc, s, pk, oom = step(who, "gate", cmd, lg, mem, limit, src / g["dir"], env, takes=takes)
     text = lg.read_text(errors="replace")
     st = "oom" if oom else "timeout" if rc == 124 else "red" if rc else "green"
-    if st == "green" and re.search(r"^running \d+ tests?$", text, re.M) and not re.search(r"^running [1-9]", text, re.M):
+    ran = ran_of(text)
+    if g.get("cmd") and st == "green" and not sum(map(int, re.findall(RUNNERS[g["target"]][1], text, re.M))):
         st = "no-test-matched"
-    fails = re.findall(r"^test (\S+) \.\.\. FAILED", text, re.M)
-    note = " ".join(fails[:4]) + (f" and {len(fails) - 4} more" if len(fails) > 4 else "")
+    miss = unmet(g["filters"], g["args"], ran) if st == "green" and ran is not None else ""
+    if miss:
+        st = "no-test-matched"
+    fails = list(dict.fromkeys(re.findall(RUNNERS[g["target"]][2] if g.get("cmd") else r"^test (\S+) \.\.\. FAILED", text, re.M)))
+    note = miss or " ".join(fails[:4]) + (f" and {len(fails) - 4} more" if len(fails) > 4 else "")
     p = re.search(r"panicked at ([^\n]+)\n([^\n]*)", text)
     if st != "green" and p:
         note += f" [{p[1].strip().removeprefix(str(src) + '/')} {p[2].strip()[:160]}]"
@@ -1301,8 +1377,9 @@ def run_merged(src, gs, lg, who, view):
         p = next((m for n in bad if (m := re.search(r"panicked at ([^\n]+)\n([^\n]*)", said.get(n, "")))), None)
         if p:
             note += f" [{p[1].strip().removeprefix(str(src) + '/')} {p[2].strip()[:160]}]"
-        ran = [n for n in mine if end[n] != "ignored"]
-        out[g["id"]] = {"status": "red" if bad else "green" if ran else "no-test-matched", "secs": res["secs"], "peak": res["peak"],
+        miss = "" if bad else unmet(g["filters"], g["args"], {n for n in mine if end[n] != "ignored"})
+        note = note or miss
+        out[g["id"]] = {"status": "red" if bad else "no-test-matched" if miss else "green", "secs": res["secs"], "peak": res["peak"],
                         "log": str(lg), "note": note, "why": why, "long": bool(mine & long)}
     return out
 
@@ -1340,8 +1417,44 @@ def older(g, commit, behind, outputs, swaps):
     return ", ".join(said)
 
 
+CUT = ("oom", "timeout")     # a run with one of these did not come to an end of its own
+
+
+def begins(gid, commit, cap):
+    """A slow gate starts. What became of the start is kept beside the gate's last ended run, over a restart of this loop and
+    over a row that leaves the gates file and comes back: a gate that was tried six times is not one that nobody has tried."""
+    with LOCK:
+        x = S["runs"].setdefault(gid, {"last": None, "cut": []})
+        if x.get("now"):                             # the same run again with more, after its cap ended it
+            x["cut"] = (x["cut"] + [[*x["now"][:2], f"out of memory at {x['now'][2]}"]])[-20:]
+        x["now"] = [time.time(), commit, cap]
+
+
+def ends(gid, commit, res):
+    with LOCK:
+        x = S["runs"].setdefault(gid, {"last": None, "cut": []})
+        at, _, cap = x.pop("now", None) or [time.time(), commit, ""]
+        if res["status"] in CUT:
+            x["cut"] = (x["cut"] + [[at, commit, f"out of memory at {cap or 'its cap'}" if res["status"] == "oom" else f"out of time after {res['secs']} s"]])[-20:]
+        else:
+            x["last"], x["cut"] = {"status": res["status"], "commit": commit, "at": time.time(), "secs": res["secs"], "log": res["log"]}, []
+
+
+def tried(x):
+    """An entry of S["runs"] in words: the starts since the last run that ended, and that run."""
+    n, last = {}, x["last"]
+    for _, _, how in x["cut"]:
+        n[how] = n.get(how, 0) + 1
+    return "; ".join(([f"{len(x['cut'])} starts since {time.strftime('%m-%d %H:%M', time.localtime(x['cut'][0][0]))} came to no end ("
+                       + ", ".join(f"{how}{f' {k} times' if k > 1 else ''}" for how, k in n.items()) + ")"] if x["cut"] else [])
+                     + ([f"runs now with {x['now'][2]}"] if x.get("now") else [])
+                     + [f"last ended {last['status']} at {last['commit'][:9]}, {time.strftime('%m-%d %H:%M', time.localtime(last['at']))}, {last['log']}" if last else "never ended"])
+
+
 def record(g, res, commit, batch, exesha, seq, begun=None):
     with LOCK:
+        if not g.get("request") and res["status"] in ("green", "red", *CUT):
+            ends(g["id"], commit, res)
         old = S["gates"].get(g["id"], {})
         if begun and old.get("begun", 0) > begun:    # a later batch has judged it already
             return
@@ -1567,13 +1680,13 @@ def batch(c, wide=None, asked=False, alone=False):
         for x in used:
             if x not in shas:
                 shas[x] = file_sha(x)
-        g["sha"] = sha("".join(shas[x] for x in used))
+        g["sha"] = sha("".join(shas[x] for x in used) + ("".join(oid(c, x) for x in g["closure"]) if g.get("cmd") else ""))
         old = S["gates"].get(g["id"])
         # One that is not green runs again whatever changed: what was wrong may have been this loop or the machine.
         stale = not old or old.get("exe") != g["sha"] or g.get("request") or old["status"] != "green" and not old.get("queued")
         if not stale:
             diff = changed(old["commit"], c)
-            stale = diff is None or any(under(p, g["closure"]) and not re.search(r"\.(rs|lean|md)$|Cargo\.toml$", p) for p in diff)
+            stale = diff is None or any(under(p, g["closure"]) and (g.get("cmd") or not re.search(r"\.(rs|lean|md)$|Cargo\.toml$", p)) for p in diff)
         if not stale:
             art = {p for n, p in S["artlog"] if n > old["seq"]}
             sb = any(p.startswith("sbf:") for p in art) and any(re.search(r'[A-Z]_SO\b', Path(x).read_text(errors="replace")) for x in g["sources"])
@@ -1611,7 +1724,13 @@ def batch(c, wide=None, asked=False, alone=False):
     # The light gates run in a view, in a thread of their own, which ends the batch: the loop builds for requests meanwhile.
     doing("batch", f"checking the spec locks and the generated files of {c[:9]}")
     note({"lean spec lock": check("spec lock", "python3 scripts/check_lean_spec_lock.py --check", c, src, d / "spec-lock.log", "batch", {}, "1G"),
+          "tests in no gate": check("census", f"python3 scripts/gate_census.py --json > {d}/census.json", c, src, d / "census.log", "batch", {}, "1G"),
           "generated files": check("check-artifacts", f"GIT_DIR={GIT} python3 scripts/check-artifacts {c}", c, src, d / "check-artifacts.log", "batch", {}, "1G")}, c)
+    try:
+        S["census"] = {n: {"tests": x["tests"], "ignored": x["ignored"], "unreached": len(x["unreached"])}
+                       for n, x in json.loads((d / "census.json").read_text())["crates"].items() if x["tests"]}
+    except (OSError, ValueError, KeyError):          # the step above is red then, and names its log
+        pass
     together, alone = {}, []
     for g in light:
         together.setdefault((g["sha"], g["env"]), []).append(g) if mergeable(g) else alone.append([g])
@@ -1650,7 +1769,8 @@ def batch(c, wide=None, asked=False, alone=False):
                     continue
                 if long:
                     S["gates"].setdefault(g["id"], never(g, c, bid))["slow"] = True
-                if res["status"] in ("oom", "timeout") and not g.get("request"):
+                if res["status"] in CUT and not g.get("request"):
+                    ends(g["id"], c, res)
                     S["gates"][g["id"]]["queued"] = queue(g, c, bid, seq, behind, view)
                 else:
                     if g["older"]:
@@ -1727,7 +1847,7 @@ def queue(g, c, bid, seq, behind=None, view=None):
     (HEAVY_BINS / own / "sbf").mkdir()
     for x in (view.at / "sbf" if view else SBF / "current").glob("*.so"):
         os.link(x, HEAVY_BINS / own / "sbf" / x.name)
-    return {k: g[k] for k in ("exes", "sha", "dir", "name", "env", "filters", "args", "lane", "line", "id")} | {k: g.get(k, "") for k in ("crate", "target")} | {"commit": c, "batch": bid, "seq": seq, "own": own, "behind": behind, "late": g.get("late", False), "older": g.get("older", "")}
+    return {k: g[k] for k in ("exes", "sha", "dir", "name", "env", "filters", "args", "lane", "line", "id")} | {k: g.get(k, "") for k in ("crate", "target", "cmd")} | {"commit": c, "batch": bid, "seq": seq, "own": own, "behind": behind, "late": g.get("late", False), "older": g.get("older", "")}
 
 
 def asked_gb(crate, target, filters, rows):
@@ -1784,11 +1904,18 @@ def gate_lean_exes(src):
     return sorted({(m[1], m[2]) for g in gate_rows(src) if not g.get("bad") for m in map(of.fullmatch, on_tank(g["env"])) if m})
 
 
+NEXT = LOOP / "next.py"      # a version of this file that waits to take over
+
+
 def slow_loop(who, heavy):
     """Runs queued gates: those of class heavy, or the others. Each worker has one at a time; what the workers of a machine run beside
     each other fits its memory (MEMORY). A line of the file loop/first is a part of the rows that go before the rest."""
     while True:
         try:
+            if NEXT.exists():
+                doing(who, "begins nothing: a new version of this loop takes over when the gates that run have ended")
+                time.sleep(20)
+                continue
             first = [x for x in (LOOP / "first").read_text().splitlines() if x.strip()] if (LOOP / "first").exists() else []
             with LOCK:                               # not one that still runs from an older build
                 q = [(not any(x in S["gates"][k]["line"] for x in first), S["gates"][k].get("status") != "never-run", S["gates"][k].get("ranat", 0), k) for k in S["gates"] if S["gates"][k].get("queued")
@@ -1819,7 +1946,7 @@ def slow_loop(who, heavy):
                 RUNNING.add(j["own"])
                 BEGUN[:] = BEGUN[-20:] + [(time.time(), own_gb)]
             exes = [str(HEAVY_BINS / j["own"] / Path(x).name) for x in j["exes"]]
-            if not all(map(os.path.exists, exes)) or sha("".join(map(file_sha, exes))) != j["sha"]:
+            if not j.get("cmd") and (not all(map(os.path.exists, exes)) or sha("".join(map(file_sha, exes))) != j["sha"]):
                 with LOCK:
                     RUNNING.discard(j["own"])
                     S["gates"][gid].update(queued=False, exe=None, note="its executable was replaced; the next batch queues it again")
@@ -1827,9 +1954,12 @@ def slow_loop(who, heavy):
             doing(who, f"{j['line'].replace(chr(9), ' ')[:140]} ({len(q)} in the queue)")
             lg = LOOP / "logs/slow" / f"{time.strftime('%m%d-%H%M%S')}-{j['name']}-{gid[:6]}.log"
             def go(cap):
+                begins(gid, j["commit"], cap)
+                save()
                 return run_gate(GATE / "src", j, exes, cap, HEAVY_S if heavy else HEAVY_S // 2, lg, who, 6 if heavy else 4, HEAVY_BINS / j["own"] / "sbf")
             res = MEMORY.run(gid, go, HEAVY_GUESS if heavy else 2300)
             if not FORGE and res["status"] == "oom" and res["peak"] < MEM_SUM * 1000 and S["need"].get(gid, 0) < MEM_SUM * 1024:
+                ends(gid, j["commit"], res)
                 with LOCK:                               # it stays queued, with what it needs now known better
                     RUNNING.discard(j["own"])
                     S["gates"][gid]["ranat"] = time.time()
@@ -1877,27 +2007,24 @@ def repo_git(*a):
 COVER = {}
 
 
-def cover(rev):
-    """What the gate list of a commit leaves out: [(package, its #[test] lines)] of the crates that no gate names, and the rows
-    `#cannot-run`, of tests that are in no gate because no machine of ours can run them, with the reason."""
+def cannot_run(rev):
+    """The rows `#cannot-run` of a commit's gate list, of tests that are in no gate because no machine of ours can run them, with the reason."""
     if rev not in COVER:
         rows = repo_git("show", f"{rev}:{GATES}").splitlines()
         if not rows:
-            return [], []
-        named = {l.split("\t")[1] for l in rows if l.count("\t") > 1}
-        name = {}
-        for l in repo_git("grep", "-E", "^name *= *\"", rev, "--", "*Cargo.toml").splitlines():      # the first of a manifest is its package's
-            p, _, x = l.split(":", 1)[1].partition(":")
-            name.setdefault(str(Path(p).parent), x.split('"')[1])
-        n = {}
-        for l in repo_git("grep", "-c", "-E", r"^[[:space:]]*#\[(tokio::)?test[](]", rev, "--", "*.rs").splitlines():
-            p, k = l.split(":", 1)[1].rsplit(":", 1)
-            d = next((str(d) for d in Path(p).parents if str(d) in name), None)
-            if d and name[d] not in named and f"path:{d}" not in named:
-                n[name[d]] = n.get(name[d], 0) + int(k)
+            return []
         COVER.clear()
-        COVER[rev] = sorted(n.items(), key=lambda x: -x[1]), [l.split("\t")[1:] for l in rows if l.startswith("#cannot-run\t")]
+        COVER[rev] = [l.split("\t")[1:] for l in rows if l.startswith("#cannot-run\t")]
     return COVER[rev]
+
+
+def census_lines(got):
+    """What no gate reaches (scripts/gate_census.py), for the verdict: a green one says nothing about these."""
+    if not got:
+        return []
+    n = {c: x["unreached"] for c, x in got.items() if x["unreached"]}
+    return [f"Tests in no gate: {sum(n.values())} of {sum(x['tests'] for x in got.values())}, and {sum(x['ignored'] for x in got.values())} ignored that no gate asks for (scripts/gate_census.py <crate> names them). "
+            + ", ".join(f"{c} {k} of {got[c]['tests']}" for c, k in sorted(n.items(), key=lambda x: -x[1])[:25]) + (f", and {len(n) - 25} crates with fewer" if len(n) > 25 else "")]
 
 
 def render(states):
@@ -1920,18 +2047,28 @@ def render(states):
             o.append(f"  that batch ended {round((time.time() - b['at']) / 60)} min ago; main has gone {n or '?'} commits further.")
             o += [f"  substituted: {p} from {at[:9]}, because {n} did not compile" for p, at, n in b["swaps"]]
         o.append(f"  {h} now: " + "; ".join(f"{k} (since {v[0]}): {v[1]}" for k, v in sorted(now.items())))
+    # A gate without a verdict that was begun is told from one that nobody has tried.
+    runs = {k: x for st, *_ in states.values() for k, x in st.get("runs", {}).items() if x["cut"] or x["last"] or x.get("now")}
+    for k, x in g.items():
+        if x["status"] == "never-run" and k in runs:
+            x["status"] = "no-end-yet"
     cnt = {}
     for x in g.values():
         k = "green in part on older code or artifacts" if x["status"] == "green" and x.get("older") else x["status"]
         cnt[k] = cnt.get(k, 0) + 1
     o.append(f"Gates: {len(g)}; " + ", ".join(f"{k} {v}" for k, v in sorted(cnt.items())) + f"; {sum(1 for x in g.values() if x.get('queued'))} waiting in the slow loops.")
-    bare, cannot = cover(tip) if tip else ([], [])
-    if bare:
-        o.append(f"Crates with tests and no gate: {len(bare)}, with {sum(n for _, n in bare)} tests: " + ", ".join(f"{c} {n}" for c, n in bare))
-    o += [f"Cannot run anywhere of ours, so unproved: {' '.join(x[1:-1])} ({x[0]}): {x[-1]}" for x in cannot]
+    o += census_lines(next((st["census"] for st, *_ in states.values() if st.get("census")), None))
+    o += [f"Cannot run anywhere of ours, so unproved: {' '.join(x[1:-1])} ({x[0]}): {x[-1]}" for x in (cannot_run(tip) if tip else [])]
+    unbuilt = sorted({p for st, *_ in states.values() for p in st.get("unbuilt", [])})
+    if unbuilt:
+        o.append(f"Lean projects that have not been built whole: {', '.join(unbuilt)}")
     for m, at in sorted(locks.items()):
         o.append(f"Cargo.lock behind its manifests, resolved in the loop's tree only ({at}): {m}")
-    red = [x for x in g.values() if x["status"] not in ("green", "never-run", "no-artifact-yet")]
+    open_ = [(k, x) for k, x in g.items() if x["status"] in ("never-run", "no-end-yet", *CUT)]
+    if open_:
+        o.append("Gates without a verdict on the code they wait to run (lane, crate, target, filters: what became of their starts):")
+        o += [f"  {' '.join(' '.join(f for f in x['line'].split(chr(9))[:5] if f != '-').split())[:150]}: {tried(runs[k]) if k in runs else 'not begun'}" for k, x in sorted(open_, key=lambda kx: (kx[1]["status"] == "never-run", kx[1]["line"]))]
+    red = [x for x in g.values() if x["status"] not in ("green", "never-run", "no-end-yet", "no-artifact-yet")]
     if any(x["status"] == "no-artifact-yet" for x in g.values()):
         o.append(f"{sum(x['status'] == 'no-artifact-yet' for x in g.values())} gates wait for the artifacts of their commit (a file or a pinned digest newer than the last emission), and run again with them.")
     by, late = {}, sum(1 for x in red if x.get("behind"))
@@ -1994,6 +2131,12 @@ def run():
     fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)      # one loop
     if (LOOP / "state.json").exists():
         S.update(json.loads((LOOP / "state.json").read_text()))
+    for x in S["runs"].values():
+        if x.get("now"):
+            at, c, _ = x.pop("now")
+            x["cut"] = (x["cut"] + [[at, c, "stopped with this loop"]])[-20:]
+    for k in [k for k, x in S["runs"].items() if max([a for a, _, _ in x["cut"]] + [(x["last"] or {}).get("at", 0)]) < time.time() - 30 * 86400]:
+        del S["runs"][k]
     mine = [] if FORGE else [d for d in sorted((LEAN / "logs").iterdir())[-30:] if (d / "verdict.tsv").exists() and (d / "rev").read_text().startswith("integrator ")]
     if mine:                                              # a pass the last loop did not live to record
         d = mine[-1]
@@ -2022,7 +2165,8 @@ def run():
         os.environ["TMPDIR"] = str(ROOT / "tmp")           # its /tmp is memory
         subprocess.run(["systemctl", "stop", SLICE], check=True)      # what the last loop left in it; this process is not in it
         subprocess.run(["systemctl", "set-property", "--runtime", SLICE, "MemoryMax=14G", "MemoryHigh=12G", "MemorySwapMax=0"], check=True)
-    os.environ["PATH"] = ":".join(f"{os.environ['HOME']}/{p}" for p in (".cargo/bin", ".elan/bin", ".local/bin", ".foundry/bin",
+    threading.Thread(target=tools, daemon=True).start()
+    os.environ["PATH"] = f"{ROOT}/tools:" + ":".join(f"{os.environ['HOME']}/{p}" for p in (".cargo/bin", ".elan/bin", ".local/bin", ".foundry/bin",
                                   ".local/share/solana/install/active_release/bin")) + ":" + os.environ["PATH"]
 
     def leave(*_):                                        # stopping the loop stops what it started
@@ -2051,6 +2195,11 @@ def run():
     while True:
         for _ in range(120):
             time.sleep(30)
+            if NEXT.exists() and not RUNNING:              # nothing slow is lost; a batch that is cut short begins again within minutes
+                log("a new version takes over")
+                NEXT.replace(LOOP / "integrator.py")
+                subprocess.Popen(["bash", "-c", "sleep 3; " + start_line(LOOP)], start_new_session=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                leave()
             if not FORGE:                                  # an emission takes minutes; the follower's builds end meanwhile
                 try:
                     followed()
@@ -2075,6 +2224,10 @@ def ssh(host, cmd, inp=None, timeout=120):
                           input=inp, capture_output=True, text=True, timeout=timeout)
 
 
+def start_line(lp):
+    return f"cd {lp} && {{ nohup setsid timeout 72h python3 -I {lp}/integrator.py run > {lp}/run.out 2>&1 < /dev/null & echo $! > pid; }}"
+
+
 def stop(*hosts):
     for h in hosts or ROOTS:
         lp = ROOTS[h] / "loop"
@@ -2083,12 +2236,19 @@ def stop(*hosts):
 
 
 def deploy(*hosts):
+    """A loop that runs begins no slow gate any more, ends those it has, and then starts this version: a restart that cut them short lost
+    the longest tests, which are the ones of the vault's money, 27 times on 2026-12-23. With `now` it is stopped at once."""
+    now, hosts = "now" in hosts, [h for h in hosts if h != "now"]
     for h in hosts or ROOTS:
-        stop(h)
         lp = ROOTS[h] / "loop"
-        ssh(h, f"mkdir -p {lp} && cat > {lp}/integrator.py", Path(__file__).read_text())
-        r = ssh(h, f"cd {lp} && {{ nohup setsid timeout 72h python3 -I {lp}/integrator.py run > {lp}/run.out 2>&1 < /dev/null & echo $! > pid; }}; "
-                   f"sleep 3; echo {h}: $(ps -o pid=,args= -p $(cat pid)); cat run.out")
+        text = Path(__file__).read_text()
+        if not now and ssh(h, f"p=$(cat {lp}/pid 2>/dev/null) && ps -o args= -p $p | grep -q 'integrator.py run' && grep -q next.py {lp}/integrator.py").returncode == 0:
+            ssh(h, f"cat > {lp}/next.new && mv {lp}/next.new {lp}/next.py", text)
+            print(f"{h}: takes over when the gates that run have ended (up to {HEAVY_S // 60} min); `deploy {h} now` cuts them short")
+            continue
+        stop(h)
+        ssh(h, f"mkdir -p {lp} && rm -f {lp}/next.py && cat > {lp}/integrator.py", text)
+        r = ssh(h, start_line(lp) + f"; sleep 3; echo {h}: $(ps -o pid=,args= -p $(cat pid)); cat run.out")
         print(r.stdout + r.stderr, end="")
 
 
@@ -2239,7 +2399,7 @@ def mac():
             if b and b["id"] != posted:
                 if posted is not None:
                     gates = [x for st, *_ in states.values() for x in st["gates"].values()]
-                    new = [x for x in gates if x["status"] not in ("green", "never-run", "no-artifact-yet") and x["sincebatch"] == b["id"]]
+                    new = [x for x in gates if x["status"] not in ("green", "never-run", "no-end-yet", "no-artifact-yet") and x["sincebatch"] == b["id"]]
                     head = next(l for l in render(states)[0].splitlines() if l.startswith("Not green:"))
                     if new:
                         bus("send", ME, "all", (f"integrator batch {b['id']} on {b['commit'][:9]}, {b['secs'] // 60} min {b['secs'] % 60} s. {head} {len(new)} gates newly red: "
