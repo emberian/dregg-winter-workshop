@@ -1,6 +1,7 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
 import PanZk.Zkvm.SolanaSquaredBook.Mempool
 import PanZk.Zkvm.SolanaSquaredBook.Sound
+import PanZk.Zkvm.SolanaSquaredShown
 
 /-!
 # A proof of the step book is of a batch of entries alone
@@ -144,10 +145,23 @@ theorem acts_at_least {k : Nat} {c : Cx} {x : Left} {r : Dg} (run : Run H Q k c 
     | bounce _ _ back _ n _ _ idle room => exact entry _ idle room rfl rfl rfl (.inr ⟨⟨back, n, rfl⟩, idle⟩)
     | call _ _ _ _ _ _ _ _ _ _ _ idle room => exact entry _ idle room rfl rfl rfl (.inl ⟨rfl, fun _ => show (1#64 : Word) ≠ 0#64 by decide⟩)
 
-/-- What L1 or a member sees as an entry that does not stay is one: in the state with that root no account can take it, or it is a call that `law` has nothing for. -/
+/-- What L1 or a member sees as an entry that does not stay is one: in the state with that root no account can take it, or it is a call that `law` has nothing for.
+
+Of a backend whose `stuck` checks a succinct proof it is false as written, over every proof: accepted proofs of false statements exist. It is
+taken of the verifiers a run shows, `be.only C`, where it is said of the stuck claims shown and accepted (`honest_only`); with L1's
+backend `stuck` is what the runtime reports of a transaction. -/
 def Honest (H : Comp) (Q : Asked) (cfg : Config) (be : Backend P) (law : Law) : Prop :=
   ∀ (s v : L2State) (d : Deposit) (p : P), Good s → StateIn H Q s → RootIn H Q s → be.stuck (wide (rootOf H s)) d p = true →
     credit cfg s d = some v → ∃ m, d.call = some m ∧ law v m = none
+
+/-- **What `Honest` asks of a run**: of the verifiers asked nothing but `C`, it is said of the stuck claims that were shown and
+accepted. -/
+theorem honest_only {C : List (Question P)} :
+    Honest H Q cfg (be.only C) law ↔ ∀ (s v : L2State) (d : Deposit) (p : P), Good s → StateIn H Q s → RootIn H Q s →
+      Question.stuck (wide (rootOf H s)) d p ∈ C → be.stuck (wide (rootOf H s)) d p = true →
+      credit cfg s d = some v → ∃ m, d.call = some m ∧ law v m = none :=
+  ⟨fun h s v d p g w r m ok c => h s v d p g w r (only_stuck.2 ⟨m, ok⟩) c,
+   fun h s v d p g w r ok c => h s v d p g w r (only_stuck.1 ok).1 (only_stuck.1 ok).2 c⟩
 
 /-- The root of a state is hashed when that of its counters is. -/
 theorem Rel.rootIn {c : Cx} {s : L2State} (h : Rel H Q c s) (h₁ : ChainIn H Q Dg.zero (accBlocks c)) (h₂ : ChainIn H Q Dg.zero (topBlocks H c)) :
