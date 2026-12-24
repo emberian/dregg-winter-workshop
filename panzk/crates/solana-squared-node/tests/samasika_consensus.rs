@@ -708,15 +708,12 @@ fn orders_under_slot_encryption(s: &mut Sim, u: &[SigningKey]) {
 /// Over three epochs: a seed stands still from two thirds of the epoch before, and a stake draws two epochs after L1 has it.
 fn epochs(s: &mut Sim, step: &dyn Fn(&str, &Sim)) {
     let (epoch, cutoff) = (SSQ.slots_per_epoch, SSQ.seed_cutoff);
-    let grow = |s: &mut Sim, what: &str, n: usize| {
-        let to = s.blocks().len() + n;
-        s.until(what, 120_000, |s| s.blocks().len() >= to && s.agree());
-    };
     s.jump(cutoff + 5);
-    grow(s, "blocks after the cutoff", 4);
+    let late = |s: &Sim| s.blocks().iter().filter(|b| b.header.summary.global_slot >= cutoff).count();
+    s.until("blocks after the cutoff", 120_000, |s| late(s) >= 3 && s.agree());
     let (early, late): (Vec<_>, Vec<_>) = s.blocks().iter().map(|b| b.header.summary).partition(|h| h.global_slot < cutoff);
     let gathered = early.last().unwrap().next_seed_eta;
-    assert!(late.len() >= 3 && late.iter().all(|h| (h.epoch, h.next_seed_eta) == (0, gathered)), "a draw after the cutoff moved the next seed");
+    assert!(late.iter().all(|h| (h.epoch, h.next_seed_eta) == (0, gathered)), "a draw after the cutoff moved the next seed");
     // Before epoch 1 begins, producers 0 and 1 take their stakes out of L1's table, and producer 4 doubles its own. Epoch 1 is drawn as before, and epoch 2 with that.
     let first = s.table();
     for i in [0, 1] {
@@ -734,9 +731,10 @@ fn epochs(s: &mut Sim, step: &dyn Fn(&str, &Sim)) {
     assert_eq!((first.total(), later.total()), (STAKES.iter().sum::<u64>() * BOND, (STAKES[2] + STAKES[3] + 2 * STAKES[4] + 90) * BOND));
     for (e, table) in [(1, &first), (2, &later)] {
         s.jump(e * epoch + 3);
-        grow(s, "blocks of the next epoch", 4);
+        // The locked chain is behind: blocks from before the epoch are locked in it too.
+        let of = |s: &Sim| s.blocks().iter().filter(|b| b.header.summary.epoch == e).count();
+        s.until("blocks of the next epoch", 120_000, |s| of(s) >= 4 && s.agree());
         let of: Vec<&Block> = s.blocks().iter().filter(|b| b.header.summary.epoch == e).collect();
-        assert!(of.len() >= 3);
         assert!(of.iter().all(|b| b.header.summary.staking_root == table.commitment()), "epoch {e} is drawn with another table");
         assert!(of.iter().all(|b| table.get(who(s, &b.producer) as u32).is_some()), "somebody without a stake won in epoch {e}");
         if e == 1 {

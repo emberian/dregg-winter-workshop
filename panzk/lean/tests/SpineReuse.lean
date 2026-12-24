@@ -6,12 +6,18 @@ environment admission and certificates. Both roots must survive a single
 cold replay. No reflection cuts or extra trusted constants. -/
 namespace PanZk.SpineReuseTest
 
-open ZkLean ZkLean.ProofCompiler ZkLean.SharedCert ZkLean.LeanExport
+open ZkLean ZkLean.ProofCompiler ZkLean.SharedCert ZkLean.LeanExport ZkLean.ExportFiles
 
 private def requireOk (b : Bool) (label : String) : IO Unit := do
   unless b do throw (IO.userError label)
 
 open ZkLean.SlabEmit ZkLean.SlabEmit.Prover
+
+/-- A certificate of the exported statement; `flatten` checks it, step by step and row by row. -/
+private def certify (x : Exported) : Except String Prover.CertGraph := do
+  let some c := ZkLean.Prover.proveM x.env [] fuel [] x.proof x.goal
+    | throw "no certificate that the proof has the goal's type"
+  return c
 
 /-- The tables of the emitter's certificate satisfy their row programs (`flatten` evaluates them), and
 altered tables and certificates are refused. -/
