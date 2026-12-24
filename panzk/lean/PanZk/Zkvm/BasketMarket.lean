@@ -7,17 +7,23 @@ import Dsig.Tooth
 
 The account `solana_squared::basket_market` of a step ledger, definition by definition. It holds deposits. A deposit is made for a
 batch and carries one order: up to `lots` lots of a basket (one good, a run of consecutive goods, or all of them) at no more than
-`limit` a lot; a seller's basket is one good, and its fill is what it keeps. A batch is resolved once, by a certificate that the
-receiver checks (`CertValid`): prices, a fill for each order listed, the complete sets a venue mints or merges, and what is left over.
-Every deposit listed must hold what its order may cost (`Market.collateral`). Then each owner takes out what its order came to (`owed`), and
-whoever was not listed takes back its own deposit. So does whoever still waits when the batch's deadline is over.
+`limit` a lot, or, of a seller, at no less: its deposit has the lots of every good of the basket, and its fill is what it keeps. A batch is
+resolved once, by a certificate that the receiver checks (`CertValid`): prices, a fill for each order listed, the complete sets a venue mints or
+merges, and what is left over. Every deposit listed must hold what its order may cost (`Market.collateral`). Then each owner takes out what its order
+came to (`owed`), and whoever was not listed takes back its own deposit. So does whoever still waits when the batch's deadline is over.
+
+**What is left over.** Whoever sells two goods together sells both or none, so one of them can find no buyer. Its price is then zero, and its sellers
+have it back beside the price of the bundle (`Fills.fill`). `leftovers_find_their_sellers`: they brought at least as much of it as is left when a venue
+has kept the sets it minted, so there is always somebody to give it to.
 
 * `port_is_claims`: along any run the port has of every asset exactly what the deposits in it may take out. No committee is a
   hypothesis: the receiver checks the certificate.
 * `claim_is_paid`: so any one of them can be paid, whatever the others did before.
 * `filled_within_limit`: a filled order never pays over its limit, never sells under it, and no other quantity were better for it.
 * `cross_is_a_fair_trade`: what crosses the port when a batch is resolved is the venue's sets at the certificate's own prices.
+* `no_venue_no_cross`: without a venue nothing crosses it, whatever was left over.
 * `every_deposit_has_an_exit`: past the deadline of its batch, whatever anybody did.
+* `bundle_run`: two goods sold together to a buyer of one of them.
 * `tooth_dust_listed`: were a deposit listed without its collateral, the port would owe more than it has.
 -/
 
@@ -56,26 +62,30 @@ structure Order where
 /-- The order as the certificate reads it. -/
 def Order.book (o : Order) : UnimodularOrder := ⟨o.basket, if o.sell then .sell else .buy, [⟨o.limit, o.lots⟩]⟩
 
-/-- The asset and the amount an order needs at its worst: a buyer all its lots at its limit, a seller the lots. -/
-def Market.collateral (M : Market) (o : Order) : Option (Nat × Nat) :=
+/-- `n` of each good from `l` to `r`. -/
+def Market.run (M : Market) (l r n : Nat) : List (Nat × Nat) :=
+  ((List.range M.K).filter fun k => decide (l ≤ k ∧ k ≤ r)).map fun k => (M.goods k, n)
+
+/-- What an order needs at its worst, as assets and amounts: a buyer all its lots at its limit, a seller the lots of each good of its basket. -/
+def Market.collateral (M : Market) (o : Order) : Option (List (Nat × Nat)) :=
   match o.basket.span M.K with
   | none => none
-  | some (l, r) => if o.sell then (if l = r then some (M.goods l, M.lot * o.lots) else none) else some (M.money, o.limit * o.lots)
+  | some (l, r) => some (if o.sell then M.run l r (M.lot * o.lots) else [(M.money, o.limit * o.lots)])
 
 structure Deposit where
   batch : Nat
-  asset : Nat
-  amount : Nat
+  /-- Assets and amounts. -/
+  held : List (Nat × Nat)
   order : Order
   owner : Nat
   deriving DecidableEq, Repr
 
-/-- A deposit in the account: as it was paid in; not listed when its batch was resolved; or with the lots its order was filled by
-and the prices. -/
+/-- A deposit in the account: as it was paid in; not listed when its batch was resolved; or with the lots its order was filled by, the prices, and
+the lots of each good that it sold and nobody took. -/
 inductive Entry where
   | waiting (d : Deposit)
   | passed (d : Deposit)
-  | filled (d : Deposit) (x : Nat) (p : Nat → Int)
+  | filled (d : Deposit) (x : Nat) (p : Nat → Int) (g : Nat → Nat)
 
 /-- The lots a seller brought. -/
 def Order.brought (o : Order) : Nat := if o.sell then o.lots else 0
@@ -87,19 +97,24 @@ def Order.gained (o : Order) (x : Nat) : Int := (x : Int) - o.brought
 def Market.worth (M : Market) (m : Int) (n : Nat → Int) (a : Nat) : Int :=
   (if a = M.money then m else 0) + sumGoods M.K fun k => if M.goods k = a then (M.lot : Int) * n k else 0
 
-/-- What a deposit paid in. -/
-def own (d : Deposit) (a : Nat) : Int := if d.asset = a then d.amount else 0
+/-- How much of `a` a list of assets and amounts has. -/
+def amount : List (Nat × Nat) → Nat → Int
+  | [], _ => 0
+  | x :: l, a => (if x.1 = a then (x.2 : Int) else 0) + amount l a
 
-/-- What an order takes out when `x` lots of it are filled at prices `p`: the lots it has then, and the money it did not spend, or was
-paid. -/
-def owed (M : Market) (o : Order) (x : Nat) (p : Nat → Int) : Nat → Int :=
+/-- What a deposit paid in. -/
+def own (d : Deposit) (a : Nat) : Int := amount d.held a
+
+/-- What an order takes out when `x` lots of it are filled at prices `p` and `g` lots of the goods it sold come back: the lots it has then, and the
+money it did not spend, or was paid. -/
+def owed (M : Market) (o : Order) (x : Nat) (p : Nat → Int) (g : Nat → Nat) : Nat → Int :=
   M.worth ((if o.sell then 0 else ((o.limit * o.lots : Nat) : Int)) - basketPrice M.K p o.basket * o.gained x)
-    fun k => (x : Int) * o.basket.indicator M.K k
+    fun k => (x : Int) * o.basket.indicator M.K k + g k
 
 def Entry.claim (M : Market) : Entry → Nat → Int
   | .waiting d => own d
   | .passed d => own d
-  | .filled d x p => owed M d.order x p
+  | .filled d x p g => owed M d.order x p g
 
 def claims (M : Market) : List Entry → Nat → Int
   | [], _ => 0
@@ -116,32 +131,35 @@ def Entry.waitsFor (b : Nat) : Entry → Prop
   | .waiting d => d.batch = b
   | _ => False
 
-/-- `Fills M b p l m os zs`: `m` is `l` with batch `b`'s deposits filled at `p`, those listed, with orders `os`, by `zs` lots, or passed
-over. Each listed one holds its collateral. -/
-inductive Fills (M : Market) (b : Nat) (p : Nat → Int) : List Entry → List Entry → List UnimodularOrder → List Nat → Prop
-  | nil : Fills M b p [] [] [] []
-  | keep {l m : List Entry} {os : List UnimodularOrder} {zs : List Nat} (e : Entry) (other : ¬ e.waitsFor b) (t : Fills M b p l m os zs) :
-      Fills M b p (e :: l) (e :: m) os zs
-  | pass {l m : List Entry} {os : List UnimodularOrder} {zs : List Nat} (d : Deposit) (batch : d.batch = b) (t : Fills M b p l m os zs) :
-      Fills M b p (.waiting d :: l) (.passed d :: m) os zs
-  | fill {l m : List Entry} {os : List UnimodularOrder} {zs : List Nat} (d : Deposit) (x : Nat) (batch : d.batch = b)
-      (backed : M.collateral d.order = some (d.asset, d.amount)) (t : Fills M b p l m os zs) :
-      Fills M b p (.waiting d :: l) (.filled d x p :: m) (d.order.book :: os) (x :: zs)
+/-- The lots of good `k` that an order sold when `x` of it are filled: none, of a buyer. -/
+def Order.sold (o : Order) (K x k : Nat) : Int := ((o.brought - x : Nat) : Int) * o.basket.indicator K k
 
-/-- What comes into the port when a batch is resolved: the venue's sets less what nobody took, and out goes their price. -/
-def cross (M : Market) (c : WalrasianCert) : Nat → Int :=
-  M.worth (-(c.venueSets * sumGoods M.K c.prices)) fun k => c.venueSets - (c.disposal k : Int)
+/-- `Fills M b p l m os zs spare`: `m` is `l` with batch `b`'s deposits filled at `p`, those listed, with orders `os`, by `zs` lots, or passed
+over. Each listed one holds its collateral. Of what they sold, sellers have `spare` lots of each good back, nobody more than it sold. -/
+inductive Fills (M : Market) (b : Nat) (p : Nat → Int) : List Entry → List Entry → List UnimodularOrder → List Nat → (Nat → Nat) → Prop
+  | nil : Fills M b p [] [] [] [] fun _ => 0
+  | keep {l m : List Entry} {os : List UnimodularOrder} {zs : List Nat} {gs : Nat → Nat} (e : Entry) (other : ¬ e.waitsFor b)
+      (t : Fills M b p l m os zs gs) : Fills M b p (e :: l) (e :: m) os zs gs
+  | pass {l m : List Entry} {os : List UnimodularOrder} {zs : List Nat} {gs : Nat → Nat} (d : Deposit) (batch : d.batch = b)
+      (t : Fills M b p l m os zs gs) : Fills M b p (.waiting d :: l) (.passed d :: m) os zs gs
+  | fill {l m : List Entry} {os : List UnimodularOrder} {zs : List Nat} {gs : Nat → Nat} (d : Deposit) (x : Nat) (g : Nat → Nat) (batch : d.batch = b)
+      (backed : M.collateral d.order = some d.held) (back : ∀ k, (g k : Int) ≤ d.order.sold M.K x k) (t : Fills M b p l m os zs gs) :
+      Fills M b p (.waiting d :: l) (.filled d x p g :: m) (d.order.book :: os) (x :: zs) fun k => g k + gs k
+
+/-- What comes into the port when a batch is resolved: the venue's sets less what nobody took and no seller had back, and out goes their price. -/
+def cross (M : Market) (c : WalrasianCert) (spare : Nat → Nat) : Nat → Int :=
+  M.worth (-(c.venueSets * sumGoods M.K c.prices)) fun k => c.venueSets - ((c.disposal k : Int) - spare k)
 
 /-- One act of a leg of the account at slot `now`. -/
 inductive Step (M : Market) (now : Nat) : State → State → Prop
   | payIn (s : State) (d : Deposit) (early : now < M.closes d.batch) :
       Step M now s ⟨s.entries ++ [.waiting d], fun a => s.port a + own d a⟩
-  | resolve (s : State) (b : Nat) (c : WalrasianCert) (after : List Entry) (os : List UnimodularOrder)
-      (closed : M.closes b ≤ now) (intime : now < M.deadline b) (fills : Fills M b c.prices s.entries after os c.alloc)
-      (valid : CertValid M.K os (fun _ => 0) M.facility c) :
-      Step M now s ⟨after, fun a => s.port a + cross M c a⟩
-  | settle (s : State) (l r : List Entry) (d : Deposit) (x : Nat) (p : Nat → Int) (there : s.entries = l ++ .filled d x p :: r) :
-      Step M now s ⟨l ++ r, fun a => s.port a - owed M d.order x p a⟩
+  | resolve (s : State) (b : Nat) (c : WalrasianCert) (after : List Entry) (os : List UnimodularOrder) (spare : Nat → Nat)
+      (closed : M.closes b ≤ now) (intime : now < M.deadline b) (fills : Fills M b c.prices s.entries after os c.alloc spare)
+      (valid : CertValid M.K os (fun _ => 0) M.facility c) (left : ∀ k < M.K, spare k ≤ c.disposal k) :
+      Step M now s ⟨after, fun a => s.port a + cross M c spare a⟩
+  | settle (s : State) (l r : List Entry) (d : Deposit) (x : Nat) (p : Nat → Int) (g : Nat → Nat) (there : s.entries = l ++ .filled d x p g :: r) :
+      Step M now s ⟨l ++ r, fun a => s.port a - owed M d.order x p g a⟩
   | refund (s : State) (l r : List Entry) (e : Entry) (d : Deposit) (there : s.entries = l ++ e :: r)
       (over : e = .passed d ∨ (e = .waiting d ∧ M.deadline d.batch ≤ now)) :
       Step M now s ⟨l ++ r, fun a => s.port a - own d a⟩
@@ -194,45 +212,55 @@ theorem indicator_nonneg (K : Nat) (b : BasketShape) (k : Nat) : 0 ≤ b.indicat
   simp only [BasketShape.indicator]; repeat' split
   all_goals omega
 
+theorem amount_append (a : Nat) : ∀ l m : List (Nat × Nat), amount (l ++ m) a = amount l a + amount m a
+  | [], m => by simp [amount]
+  | x :: l, m => by simp only [List.cons_append, amount, amount_append a l m]; omega
+
+theorem amount_nonneg (a : Nat) : ∀ l : List (Nat × Nat), 0 ≤ amount l a
+  | [] => Int.le_refl 0
+  | x :: l => by have := amount_nonneg a l; simp only [amount]; split <;> omega
+
+/-- A run of goods, good by good. -/
+theorem amount_run (goods : Nat → Nat) (l r n a : Nat) : ∀ K : Nat,
+    amount (((List.range K).filter fun k => decide (l ≤ k ∧ k ≤ r)).map fun k => (goods k, n)) a =
+      sumGoods K fun k => if goods k = a then (n : Int) * (if l ≤ k ∧ k ≤ r then 1 else 0) else 0
+  | 0 => rfl
+  | K + 1 => by
+    rw [List.range_succ, List.filter_append, List.map_append, amount_append, amount_run goods l r n a K]
+    simp only [sumGoods]
+    congr 1
+    by_cases h : l ≤ K ∧ K ≤ r
+    · simp only [List.filter_cons, h, and_self, decide_true, ite_true, List.filter_nil, List.map_cons, List.map_nil, amount, Int.mul_one, Int.add_zero]
+    · simp only [List.filter_cons, h, decide_false, Bool.false_eq_true, ite_false, List.filter_nil, List.map_nil, amount, Int.mul_zero, ite_self]
+
 /-- A deposit with its order's collateral, as money and lots. -/
-theorem own_eq_worth {M : Market} {d : Deposit} (h : M.collateral d.order = some (d.asset, d.amount)) (a : Nat) :
+theorem own_eq_worth {M : Market} {d : Deposit} (h : M.collateral d.order = some d.held) (a : Nat) :
     own d a = M.worth (if d.order.sell then 0 else ((d.order.limit * d.order.lots : Nat) : Int))
       (fun k => (d.order.brought : Int) * d.order.basket.indicator M.K k) a := by
-  obtain ⟨b, asset, amount, ⟨basket, sell, limit, lots⟩, owner⟩ := d
+  obtain ⟨b, held, ⟨basket, sell, limit, lots⟩, owner⟩ := d
   simp only [Market.collateral] at h
   split at h
   · cases h
   rename_i l r sp
   cases sell with
   | false =>
-    simp only [Bool.false_eq_true, ite_false, Option.some.injEq, Prod.mk.injEq] at h
-    obtain ⟨rfl, rfl⟩ := h
-    simp only [own, Market.worth, Order.brought, Bool.false_eq_true, ite_false, Int.ofNat_zero, Int.zero_mul, Int.mul_zero, ite_self,
+    simp only [Bool.false_eq_true, ite_false, Option.some.injEq] at h
+    subst h
+    simp only [own, amount, Market.worth, Order.brought, Bool.false_eq_true, ite_false, Int.ofNat_zero, Int.zero_mul, Int.mul_zero, ite_self,
       sumGoods_zero, Int.add_zero, eq_comm (a := a)]
   | true =>
-    simp only [ite_true] at h
-    split at h
-    · rename_i e
-      simp only [Option.some.injEq, Prod.mk.injEq] at h
-      obtain ⟨rfl, rfl⟩ := h
-      subst e
-      have lt : l < M.K := by
-        cases basket <;> simp only [BasketShape.span] at sp <;> split at sp <;> simp at sp <;> omega
-      have ind : ∀ k, BasketShape.indicator M.K basket k = if k = l then 1 else 0 := fun k => by
-        simp only [BasketShape.indicator, sp]
-        by_cases e : k = l
-        · subst e; simp
-        · rw [ite_eq_right e, ite_eq_right (by omega)]
-      simp only [own, Market.worth, Order.brought, ite_true, ite_self, Int.zero_add]
-      rw [sumGoods_single lt fun k hk ne => by rw [ind, ite_eq_right ne]; simp]
-      rw [ind, ite_eq_left rfl]
-      simp
-    · cases h
+    simp only [ite_true, Option.some.injEq] at h
+    subst h
+    simp only [own, Market.run, amount_run, Market.worth, Order.brought, ite_true, ite_self, Int.zero_add, BasketShape.indicator, sp]
+    refine sumGoods_congr fun k _ => ?_
+    split
+    · rw [Int.natCast_mul, Int.mul_assoc]
+    · rfl
 
-/-- What filling an order changes: it gains lots, and spends their price. -/
-theorem owed_sub_own {M : Market} {d : Deposit} (h : M.collateral d.order = some (d.asset, d.amount)) (x : Nat) (p : Nat → Int)
-    (a : Nat) : owed M d.order x p a = own d a +
-      M.worth (-(basketPrice M.K p d.order.basket * d.order.gained x)) (fun k => d.order.gained x * d.order.basket.indicator M.K k) a := by
+/-- What filling an order changes: it gains lots, spends their price, and has back what nobody took. -/
+theorem owed_sub_own {M : Market} {d : Deposit} (h : M.collateral d.order = some d.held) (x : Nat) (p : Nat → Int) (g : Nat → Nat)
+    (a : Nat) : owed M d.order x p g a = own d a +
+      M.worth (-(basketPrice M.K p d.order.basket * d.order.gained x)) (fun k => d.order.gained x * d.order.basket.indicator M.K k + g k) a := by
   rw [own_eq_worth h, worth_add]
   refine worth_congr M (by omega) (fun k _ => ?_) a
   simp only [Order.gained, Int.sub_mul]; omega
@@ -261,21 +289,21 @@ theorem book_brought (o : Order) (v : Int) :
   obtain ⟨b, sell, limit, lots⟩ := o
   cases sell <;> simp [Order.book, Order.brought, UnimodularOrder.totalLots, tiersLots]
 
-/-- Filling moves the claims by the orders' trades. -/
-theorem fills_claims {M : Market} {b : Nat} {p : Nat → Int} {l m : List Entry} {os : List UnimodularOrder} {zs : List Nat}
-    (h : Fills M b p l m os zs) (a : Nat) : claims M m a = claims M l a +
-      M.worth (-(totalOrderPayment M.K p os zs - broughtAt M.K p os)) (fun k => aggAlloc M.K os zs k - aggSellSupply M.K os k) a := by
+/-- Filling moves the claims by the orders' trades and by what sellers have back. -/
+theorem fills_claims {M : Market} {b : Nat} {p : Nat → Int} {l m : List Entry} {os : List UnimodularOrder} {zs : List Nat} {gs : Nat → Nat}
+    (h : Fills M b p l m os zs gs) (a : Nat) : claims M m a = claims M l a +
+      M.worth (-(totalOrderPayment M.K p os zs - broughtAt M.K p os)) (fun k => aggAlloc M.K os zs k - aggSellSupply M.K os k + gs k) a := by
   induction h with
   | nil => simp [claims, totalOrderPayment, broughtAt, aggAlloc, aggSellSupply, worth_zero]
   | keep e _ _ ih => simp only [claims, ih]; omega
   | pass d _ _ ih => simp only [claims, Entry.claim, ih]; omega
-  | @fill l m os zs d x _ backed _ ih =>
+  | @fill l m os zs gs d x g _ backed _ _ ih =>
     have join := worth_add M (-(basketPrice M.K p d.order.basket * d.order.gained x)) (-(totalOrderPayment M.K p os zs - broughtAt M.K p os))
-      (fun k => d.order.gained x * d.order.basket.indicator M.K k) (fun k => aggAlloc M.K os zs k - aggSellSupply M.K os k) a
+      (fun k => d.order.gained x * d.order.basket.indicator M.K k + g k) (fun k => aggAlloc M.K os zs k - aggSellSupply M.K os k + gs k) a
     have same : M.worth (-(basketPrice M.K p d.order.basket * d.order.gained x) + -(totalOrderPayment M.K p os zs - broughtAt M.K p os))
-        (fun k => d.order.gained x * d.order.basket.indicator M.K k + (aggAlloc M.K os zs k - aggSellSupply M.K os k)) a =
+        (fun k => d.order.gained x * d.order.basket.indicator M.K k + g k + (aggAlloc M.K os zs k - aggSellSupply M.K os k + gs k)) a =
         M.worth (-(totalOrderPayment M.K p (d.order.book :: os) (x :: zs) - broughtAt M.K p (d.order.book :: os)))
-          (fun k => aggAlloc M.K (d.order.book :: os) (x :: zs) k - aggSellSupply M.K (d.order.book :: os) k) a := by
+          (fun k => aggAlloc M.K (d.order.book :: os) (x :: zs) k - aggSellSupply M.K (d.order.book :: os) k + ((g k + gs k : Nat) : Int)) a := by
       refine worth_congr M ?_ (fun k _ => ?_) a
       · simp only [totalOrderPayment, broughtAt, book_brought, Order.gained, Int.mul_sub]
         have e : d.order.book.basket = d.order.basket := rfl
@@ -290,9 +318,9 @@ theorem fills_claims {M : Market} {b : Nat} {p : Nat → Int} {l m : List Entry}
 /-- **What crosses the port when a batch is resolved is a trade at the certificate's prices**: what the orders gained together is the
 venue's sets less what nobody took, and what they paid is the sets' price. Nothing that is left over has a price. -/
 theorem cross_is_a_fair_trade {M : Market} {os : List UnimodularOrder} {c : WalrasianCert}
-    (v : CertValid M.K os (fun _ => 0) M.facility c) (a : Nat) :
+    (v : CertValid M.K os (fun _ => 0) M.facility c) (spare : Nat → Nat) (a : Nat) :
     M.worth (-(totalOrderPayment M.K c.prices os c.alloc - broughtAt M.K c.prices os))
-      (fun k => aggAlloc M.K os c.alloc k - aggSellSupply M.K os k) a = cross M c a := by
+      (fun k => aggAlloc M.K os c.alloc k - aggSellSupply M.K os k + spare k) a = cross M c spare a := by
   refine worth_congr M ?_ (fun k hk => ?_) a
   · have pay := certValid_payment_at v c.prices
     have none : sumGoods M.K (fun k => c.prices k * (c.disposal k : Int)) = 0 := by
@@ -308,18 +336,64 @@ theorem cross_is_a_fair_trade {M : Market} {os : List UnimodularOrder} {c : Walr
     simp only [effectiveSupply] at this
     omega
 
+/-- **Without a venue nothing crosses the port**, when sellers have back all that was left over. -/
+theorem no_venue_no_cross {M : Market} {os : List UnimodularOrder} {c : WalrasianCert} (v : CertValid M.K os (fun _ => 0) M.facility c)
+    (alone : M.facility = none) {spare : Nat → Nat} (all : ∀ k < M.K, spare k = c.disposal k) (a : Nat) : cross M c spare a = 0 := by
+  have none : c.venueSets = 0 := by have := v.facilityOk; rw [alone] at this; exact this
+  rw [← worth_zero M a]
+  exact worth_congr M (by rw [none]; simp) (fun k hk => by rw [none, all k hk]; omega) a
+
+/-- The lots of good `k` that listed orders sold. -/
+def soldOf (K : Nat) : List UnimodularOrder → List Nat → Nat → Int
+  | o :: os, z :: zs, k => (if o.side = .sell then ((o.totalLots - z : Nat) : Int) * o.basket.indicator K k else 0) + soldOf K os zs k
+  | _, _, _ => 0
+
+theorem book_sold (o : Order) (K x k : Nat) :
+    (if o.book.side = .sell then ((o.book.totalLots - x : Nat) : Int) * o.book.basket.indicator K k else 0) = o.sold K x k := by
+  obtain ⟨b, sell, limit, lots⟩ := o
+  cases sell <;> simp [Order.book, Order.sold, Order.brought, UnimodularOrder.totalLots, tiersLots]
+
+theorem sold_nonneg (o : Order) (K x k : Nat) : 0 ≤ o.sold K x k := Int.mul_nonneg (by omega) (indicator_nonneg _ _ _)
+
+theorem fills_sold {M : Market} {b : Nat} {p : Nat → Int} {l m : List Entry} {os : List UnimodularOrder} {zs : List Nat} {gs : Nat → Nat}
+    (h : Fills M b p l m os zs gs) (k : Nat) : 0 ≤ soldOf M.K os zs k ∧ (gs k : Int) ≤ soldOf M.K os zs k ∧
+      aggSellSupply M.K os k - aggAlloc M.K os zs k ≤ soldOf M.K os zs k := by
+  induction h with
+  | nil => simp [soldOf, aggSellSupply, aggAlloc]
+  | keep _ _ _ ih => exact ih
+  | pass _ _ _ ih => exact ih
+  | fill d x g _ _ back _ ih =>
+    have h₁ := back k
+    have h₂ := sold_nonneg d.order M.K x k
+    have h₃ : (d.order.brought : Int) * d.order.basket.indicator M.K k - x * d.order.basket.indicator M.K k ≤ d.order.sold M.K x k := by
+      rw [← Int.sub_mul]
+      exact Int.mul_le_mul_of_nonneg_right (by omega) (indicator_nonneg _ _ _)
+    simp only [soldOf, aggSellSupply, aggAlloc, book_sold, book_brought]
+    have e : d.order.book.basket = d.order.basket := rfl
+    rw [e]; omega
+
+/-- **What is left over was sold by somebody**: of each good, no more than the listed sellers sold, once a venue has kept the sets it minted. -/
+theorem leftovers_find_their_sellers {M : Market} {b : Nat} {l m : List Entry} {os : List UnimodularOrder} {c : WalrasianCert} {gs : Nat → Nat}
+    (h : Fills M b c.prices l m os c.alloc gs) (v : CertValid M.K os (fun _ => 0) M.facility c) {k : Nat} (hk : k < M.K) :
+    ((c.disposal k - c.venueSets.toNat : Nat) : Int) ≤ soldOf M.K os c.alloc k := by
+  have clears := (v.marketClears k hk).2
+  have := fills_sold h k
+  simp only [effectiveSupply] at clears
+  omega
+
 /-! ## Entries stay good -/
 
-/-- A filled order holds its collateral, and its fill is what it wants at the prices. -/
-structure Good (M : Market) (d : Deposit) (x : Nat) (p : Nat → Int) : Prop where
-  backed : M.collateral d.order = some (d.asset, d.amount)
+/-- A filled order holds its collateral, its fill is what it wants at the prices, and it has back no more than it sold. -/
+structure Good (M : Market) (d : Deposit) (x : Nat) (p : Nat → Int) (g : Nat → Nat) : Prop where
+  backed : M.collateral d.order = some d.held
   le : x ≤ d.order.lots
   priced : 0 ≤ basketPrice M.K p d.order.basket
   all : basketPrice M.K p d.order.basket < d.order.limit → x = d.order.lots
   none : (d.order.limit : Int) < basketPrice M.K p d.order.basket → x = 0
+  back : ∀ k, (g k : Int) ≤ d.order.sold M.K x k
 
 def Entry.Good (M : Market) : Entry → Prop
-  | .filled d x p => BasketMarket.Good M d x p
+  | .filled d x p g => BasketMarket.Good M d x p g
   | _ => True
 
 /-- One order's line of a certificate, read. -/
@@ -340,7 +414,7 @@ theorem basketPrice_nonneg {K : Nat} {p : Nat → Int} (h : ∀ k < K, 0 ≤ p k
   sumGoods_nonneg fun k hk => Int.mul_nonneg (h k hk) (indicator_nonneg K b k)
 
 theorem fills_good {M : Market} {b : Nat} {p : Nat → Int} (pos : ∀ k < M.K, 0 ≤ p k) {l m : List Entry} {os : List UnimodularOrder}
-    {zs : List Nat} (h : Fills M b p l m os zs) : ∀ {fs : List Int}, OrdersCertOk M.K p os zs fs → (∀ e ∈ l, e.Good M) →
+    {zs : List Nat} {gs : Nat → Nat} (h : Fills M b p l m os zs gs) : ∀ {fs : List Int}, OrdersCertOk M.K p os zs fs → (∀ e ∈ l, e.Good M) →
       ∀ e ∈ m, e.Good M := by
   induction h with
   | nil => intro _ _ g; exact g
@@ -354,7 +428,7 @@ theorem fills_good {M : Market} {b : Nat} {p : Nat → Int} (pos : ∀ k < M.K, 
     rcases List.mem_cons.1 he with rfl | he
     · exact g _ List.mem_cons_self
     · exact ih ok (fun x hx => g x (List.mem_cons_of_mem _ hx)) e' he
-  | fill d x _ backed _ ih =>
+  | fill d x _ _ backed back _ ih =>
     intro fs ok g e' he
     cases fs with
     | nil => cases ok
@@ -363,13 +437,14 @@ theorem fills_good {M : Market} {b : Nat} {p : Nat → Int} (pos : ∀ k < M.K, 
       rcases List.mem_cons.1 he with rfl | he
       · have le : x ≤ d.order.lots := by simpa [Order.book, UnimodularOrder.totalLots, tiersLots] using le
         have := fill_of_cert (L := d.order.limit) (bp := basketPrice M.K p d.order.basket) le (tight.trans hf)
-        exact ⟨backed, le, basketPrice_nonneg pos _, this.1, this.2⟩
+        exact ⟨backed, le, basketPrice_nonneg pos _, this.1, this.2, back⟩
       · exact ih rest (fun x hx => g x (List.mem_cons_of_mem _ hx)) e' he
 
-theorem owed_nonneg {M : Market} {d : Deposit} {x : Nat} {p : Nat → Int} (g : Good M d x p) (a : Nat) : 0 ≤ owed M d.order x p a := by
-    obtain ⟨_, le, priced, _, none⟩ := g
-    refine worth_nonneg M ?_ (fun k _ => Int.mul_nonneg (by omega) (indicator_nonneg _ _ _)) a
-    obtain ⟨_, _, _, ⟨basket, sell, limit, lots⟩, _⟩ := d
+theorem owed_nonneg {M : Market} {d : Deposit} {x : Nat} {p : Nat → Int} {y : Nat → Nat} (g : Good M d x p y) (a : Nat) :
+    0 ≤ owed M d.order x p y a := by
+    obtain ⟨_, le, priced, _, none, _⟩ := g
+    refine worth_nonneg M ?_ (fun k _ => Int.add_nonneg (Int.mul_nonneg (by omega) (indicator_nonneg _ _ _)) (by omega)) a
+    obtain ⟨_, _, ⟨basket, sell, limit, lots⟩, _⟩ := d
     simp only at le priced none
     cases sell with
     | true =>
@@ -387,9 +462,9 @@ theorem owed_nonneg {M : Market} {d : Deposit} {x : Nat} {p : Nat → Int} (g : 
 
 theorem claim_nonneg {M : Market} {e : Entry} (g : e.Good M) (a : Nat) : 0 ≤ e.claim M a := by
   cases e with
-  | waiting d => simp only [Entry.claim, own]; split <;> omega
-  | passed d => simp only [Entry.claim, own]; split <;> omega
-  | filled d x p => exact owed_nonneg g a
+  | waiting d => exact amount_nonneg a _
+  | passed d => exact amount_nonneg a _
+  | filled d x p y => exact owed_nonneg g a
 
 /-! ## Runs -/
 
@@ -425,10 +500,10 @@ theorem Step.sound {M : Market} {now : Nat} {s t : State} (h : Step M now s t) (
       · exact g.good e he
       · rw [List.mem_singleton.1 he]; trivial
     · simp only [claims_append, claims, Entry.claim, g.covered]; omega
-  | resolve b c after os _ _ fills valid =>
+  | resolve b c after os spare _ _ fills valid _ =>
     exact ⟨fills_good valid.pricesNonNeg fills valid.ordersOk g.good, fun a => by
       rw [fills_claims fills, cross_is_a_fair_trade valid]; exact congrArg (· + _) (g.covered a)⟩
-  | settle l r d x p there => exact ⟨(cut there).1, fun a => ((cut there).2 a).symm⟩
+  | settle l r d x p y there => exact ⟨(cut there).1, fun a => ((cut there).2 a).symm⟩
   | refund l r e d there over =>
     refine ⟨(cut there).1, fun a => ?_⟩
     have := (cut there).2 a
@@ -458,14 +533,14 @@ theorem claim_is_paid {M : Market} {s : State} (h : Runs M .empty s) {e : Entry}
   exact ⟨claim_nonneg (g.good e he) a, by omega⟩
 
 /-- **A filled order is within its limit**: it holds its collateral; it holds lots at no more than its limit and lacks some at no less;
-and at the prices no other quantity it could have had were worth more to it. -/
-theorem filled_within_limit {M : Market} {s : State} (h : Runs M .empty s) {d : Deposit} {x : Nat} {p : Nat → Int}
-    (he : Entry.filled d x p ∈ s.entries) :
-    M.collateral d.order = some (d.asset, d.amount) ∧ x ≤ d.order.lots ∧
+and at the prices no other quantity it could have had were worth more to it. A seller of a bundle is paid for all of it, whatever it has back. -/
+theorem filled_within_limit {M : Market} {s : State} (h : Runs M .empty s) {d : Deposit} {x : Nat} {p : Nat → Int} {g : Nat → Nat}
+    (he : Entry.filled d x p g ∈ s.entries) :
+    M.collateral d.order = some d.held ∧ x ≤ d.order.lots ∧
       (0 < x → basketPrice M.K p d.order.basket ≤ d.order.limit) ∧ (x < d.order.lots → d.order.limit ≤ basketPrice M.K p d.order.basket) ∧
       ∀ y ≤ d.order.lots, ((d.order.limit : Int) - basketPrice M.K p d.order.basket) * y ≤
         ((d.order.limit : Int) - basketPrice M.K p d.order.basket) * x := by
-  obtain ⟨backed, le, _, all, none⟩ : BasketMarket.Good M d x p := (h.sound (empty_sound M)).good _ he
+  obtain ⟨backed, le, _, all, none, _⟩ : BasketMarket.Good M d x p g := (h.sound (empty_sound M)).good _ he
   refine ⟨backed, le, fun hx => Classical.byContradiction fun hn => ?_, fun hx => Classical.byContradiction fun hn => ?_, fun y hy => ?_⟩
   · have := none (by omega); omega
   · have := all (by omega); omega
@@ -484,7 +559,7 @@ theorem every_deposit_has_an_exit {M : Market} {now : Nat} {s : State} {e : Entr
   obtain ⟨l, r, there⟩ := List.append_of_mem he
   refine ⟨l, r, there, ?_⟩
   cases e with
-  | filled d x p => exact .settle s l r d x p there
+  | filled d x p g => exact .settle s l r d x p g there
   | waiting d => exact .refund s l r _ d there (.inr ⟨rfl, late d rfl⟩)
   | passed d => exact .refund s l r _ d there (.inl rfl)
 
@@ -503,12 +578,12 @@ def twoGoods : Market where
   apart := fun k _ => by omega
 
 /-- Both goods together, two lots at up to `10`. -/
-def both : Deposit := ⟨0, 10, 20, ⟨.completeSet, false, 10, 2⟩, 1⟩
+def both : Deposit := ⟨0, [(10, 20)], ⟨.completeSet, false, 10, 2⟩, 1⟩
 /-- One lot of the first good for `3` or more, and one of the second for `4` or more. -/
-def first : Deposit := ⟨0, 20, 5, ⟨.singleGood 0, true, 3, 1⟩, 2⟩
-def second : Deposit := ⟨0, 21, 5, ⟨.singleGood 1, true, 4, 1⟩, 3⟩
+def first : Deposit := ⟨0, [(20, 5)], ⟨.singleGood 0, true, 3, 1⟩, 2⟩
+def second : Deposit := ⟨0, [(21, 5)], ⟨.singleGood 1, true, 4, 1⟩, 3⟩
 /-- One atom behind an order for a thousand lots. -/
-def dust : Deposit := ⟨0, 10, 1, ⟨.singleGood 0, false, 50, 1000⟩, 4⟩
+def dust : Deposit := ⟨0, [(10, 1)], ⟨.singleGood 0, false, 50, 1000⟩, 4⟩
 
 /-- Prices `3` and `6`, the least prefix sums that clear; the buyer has both its lots, one from the sellers and one from a set the venue mints for `9`. -/
 def twoGoodsCert : WalrasianCert := ⟨fun k => if k = 0 then 3 else 6, [2, 0, 0], [2, 0, 0], 1, fun _ => 0⟩
@@ -518,10 +593,11 @@ two lots of each good and two of its twenty back, the sellers the prices, and th
 theorem two_goods_run : ∃ s, Runs twoGoods .empty s ∧ (s.port 10, s.port 20, s.port 21) = (12, 10, 10) ∧
     s.entries.map (fun e => (e.claim twoGoods 10, e.claim twoGoods 20, e.claim twoGoods 21)) =
       [(2, 10, 10), (3, 0, 0), (6, 0, 0), (1, 0, 0)] := by
+  have back : ∀ (o : Order) (x k : Nat), ((0 : Nat) : Int) ≤ o.sold twoGoods.K x k := fun o x k => sold_nonneg o _ x k
   have fills : Fills twoGoods 0 twoGoodsCert.prices [.waiting both, .waiting first, .waiting second, .waiting dust]
-      [.filled both 2 twoGoodsCert.prices, .filled first 0 twoGoodsCert.prices, .filled second 0 twoGoodsCert.prices, .passed dust]
-      [both.order.book, first.order.book, second.order.book] twoGoodsCert.alloc :=
-    .fill _ _ rfl rfl (.fill _ _ rfl rfl (.fill _ _ rfl rfl (.pass _ rfl .nil)))
+      [.filled both 2 twoGoodsCert.prices (fun _ => 0), .filled first 0 twoGoodsCert.prices (fun _ => 0), .filled second 0 twoGoodsCert.prices (fun _ => 0), .passed dust]
+      [both.order.book, first.order.book, second.order.book] twoGoodsCert.alloc fun _ => 0 + (0 + (0 + 0)) :=
+    .fill both 2 (fun _ => 0) rfl (by decide) (back _ _) (.fill first 0 (fun _ => 0) rfl (by decide) (back _ _) (.fill second 0 (fun _ => 0) rfl (by decide) (back _ _) (.pass _ rfl .nil)))
   have valid : CertValid twoGoods.K [both.order.book, first.order.book, second.order.book] (fun _ => 0) twoGoods.facility
       twoGoodsCert := by
     refine ⟨by decide, by decide, by decide, ?_, ?_, by decide⟩
@@ -532,15 +608,43 @@ theorem two_goods_run : ∃ s, Runs twoGoods .empty s ∧ (s.port 10, s.port 20,
       exact ⟨by decide, by decide, by decide, by decide, trivial⟩
   exact ⟨_, .step 1 (.payIn .empty both (by decide)) <| .step 1 (.payIn _ first (by decide)) <|
     .step 1 (.payIn _ second (by decide)) <| .step 1 (.payIn _ dust (by decide)) <|
-    .step 100 (.resolve _ 0 twoGoodsCert _ _ (by decide) (by decide) fills valid) <| .refl _, by decide, by decide⟩
+    .step 100 (.resolve _ 0 twoGoodsCert _ _ _ (by decide) (by decide) fills valid fun _ _ => Nat.zero_le _) <| .refl _, by decide, by decide⟩
 
 /-- **Why a listed deposit must hold its collateral.** The dust's order, filled at the price `3`, would take a thousand lots and `47,000` of
 money out of an account that has one atom. -/
-#tooth tooth_dust_listed : twoGoods.collateral dust.order ≠ some (dust.asset, dust.amount) ∧
-    own dust 10 = 1 ∧ owed twoGoods dust.order 1000 twoGoodsCert.prices 10 = 47000 ∧ owed twoGoods dust.order 1000 twoGoodsCert.prices 20 = 5000 := by
+#tooth tooth_dust_listed : twoGoods.collateral dust.order ≠ some dust.held ∧
+    own dust 10 = 1 ∧ owed twoGoods dust.order 1000 twoGoodsCert.prices (fun _ => 0) 10 = 47000 ∧
+      owed twoGoods dust.order 1000 twoGoodsCert.prices (fun _ => 0) 20 = 5000 := by
   decide
 
-#assert_std_axioms fills_claims cross_is_a_fair_trade Step.sound port_is_claims claim_is_paid filled_within_limit every_deposit_has_an_exit
-  two_goods_run tooth_dust_listed
+/-- The same goods without a venue. -/
+def noVenue : Market := { twoGoods with facility := none }
+/-- Two lots of both goods, together, for `7` or more each. -/
+def pair : Deposit := ⟨0, [(20, 10), (21, 10)], ⟨.completeSet, true, 7, 2⟩, 5⟩
+/-- One lot of the first good for up to `9`. -/
+def single : Deposit := ⟨0, [(10, 9)], ⟨.singleGood 0, false, 9, 1⟩, 6⟩
+/-- The first good has the whole price, and one lot of the second is left over. -/
+def pairCert : WalrasianCert := ⟨fun k => if k = 0 then 7 else 0, [1, 1], [0, 2], 0, fun k => if k = 1 then 1 else 0⟩
+
+/-- **A bundle meets a buyer of a part of it.** One of the two pairs is sold at the seller's limit; the buyer has its good, and `2` of its `9` back. The
+seller has the price, the pair it kept, and the lot of the second good that nobody took: `7`, `5` and `10` atoms. The port has just that, and nothing left it. -/
+theorem bundle_run : ∃ s, Runs noVenue .empty s ∧ (s.port 10, s.port 20, s.port 21) = (9, 10, 10) ∧
+    s.entries.map (fun e => (e.claim noVenue 10, e.claim noVenue 20, e.claim noVenue 21)) = [(7, 5, 10), (2, 5, 0)] := by
+  let g : Nat → Nat := fun k => if k = 1 then 1 else 0
+  have back : ∀ k, (g k : Int) ≤ pair.order.sold noVenue.K 1 k := fun k => by
+    by_cases h : k = 1
+    · subst h; decide
+    · simp only [g, h, ite_false]; exact sold_nonneg _ _ _ _
+  have fills : Fills noVenue 0 pairCert.prices [.waiting pair, .waiting single] [.filled pair 1 pairCert.prices g, .filled single 1 pairCert.prices fun _ => 0]
+      [pair.order.book, single.order.book] pairCert.alloc fun k => g k + (0 + 0) :=
+    .fill _ _ g rfl (by decide) back (.fill _ _ (fun _ => 0) rfl (by decide) (fun k => sold_nonneg _ _ _ k) .nil)
+  have valid : CertValid noVenue.K [pair.order.book, single.order.book] (fun _ => 0) noVenue.facility pairCert := by
+    refine ⟨by decide, by decide, by decide, rfl, ?_, by decide⟩
+    exact ⟨by decide, by decide, by decide, by decide, by decide, by decide, by decide, by decide, trivial⟩
+  exact ⟨_, .step 1 (.payIn .empty pair (by decide)) <| .step 1 (.payIn _ single (by decide)) <|
+    .step 100 (.resolve _ 0 pairCert _ _ _ (by decide) (by decide) fills valid (by decide)) <| .refl _, by decide, by decide⟩
+
+#assert_std_axioms fills_claims cross_is_a_fair_trade no_venue_no_cross leftovers_find_their_sellers Step.sound port_is_claims claim_is_paid
+  filled_within_limit every_deposit_has_an_exit two_goods_run tooth_dust_listed bundle_run
 
 end PanZk.Zkvm.SolanaSquared.BasketMarket

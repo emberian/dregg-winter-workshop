@@ -739,12 +739,12 @@ where
       simp only [aggSellSupply]; split <;> omega
 
 /-- **The hoard is the batch's venue.** When a batch is resolved with `y` sets a lot, what crosses its port is the money of `y` lots of sets, to
-the atom, and of each leg those sets less what nobody took, which has no price. So a split of as many sets, or a merge, settles it in the
-same transaction, and no third party puts anything in. -/
+the atom, and of each leg those sets less what nobody took and no seller had back, which has no price. So a split of as many sets, or a merge, settles
+it in the same transaction, and no third party puts anything in. -/
 theorem batch_settles_against_hoard {M : Market Ω} (B : Batches M) (some_ : 0 < B.book.lot) {orders : List UnimodularOrder} {c : WalrasianCert}
-    (v : CertValid B.book.K orders (fun _ => 0) B.book.facility c) (roomy : B.Roomy orders c.alloc) :
-    BasketMarket.cross B.book c B.book.money = -((B.book.lot : Int) * c.venueSets * M.Q) ∧
-    ∀ k < B.book.K, BasketMarket.cross B.book c (B.book.goods k) = (B.book.lot : Int) * c.venueSets - B.book.lot * c.disposal k ∧
+    (v : CertValid B.book.K orders (fun _ => 0) B.book.facility c) (roomy : B.Roomy orders c.alloc) (spare : Nat → Nat) :
+    BasketMarket.cross B.book c spare B.book.money = -((B.book.lot : Int) * c.venueSets * M.Q) ∧
+    ∀ k < B.book.K, BasketMarket.cross B.book c spare (B.book.goods k) = (B.book.lot : Int) * c.venueSets - B.book.lot * (c.disposal k - spare k) ∧
       (0 < c.disposal k → c.prices k = 0) := by
   have price := (prices_are_a_distribution B some_ v roomy).2
   constructor
