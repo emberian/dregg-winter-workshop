@@ -84,5 +84,6 @@ litesvm-backend = [
     "panzk-zkvm/devnet",
 ]
 vulkan = ["panzk-zkvm/vulkan", "dsig-slab/vulkan"]
-# Settling by a last proof, which does not yet say that a batch's proof is good (`l1::last_proof`). Its vault program is built with the same feature.
+# Settling by a last proof (`l1::last_proof`), whose circuit the vault's key names: of a room's whole circuit it says that the batch's proof is good, of another's nothing.
+# Its vault program is built with the same feature, and the one that is deployed is not.
 last-proof = ["dep:dsig-lastproof", "dep:sha2"]

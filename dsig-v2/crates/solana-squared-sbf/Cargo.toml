@@ -18,8 +18,8 @@ pinocchio = { version = "0.12", default-features = false, features = ["account-r
 pinocchio-system = { version = "0.7.1", default-features = false }
 
 [features]
-# Settling by the state account of the last proof's program (`dsig_solana_wire::semvm::last_proof`), which says less than a check does. Not in the
-# program that is deployed.
+# Settling by the state account of the last proof's program (`dsig_solana_wire::semvm::last_proof`), which says what a check does when the
+# circuit that the vault's key names is a room's whole one. Not in the program that is deployed.
 last-proof = []
 
 [profile.release]

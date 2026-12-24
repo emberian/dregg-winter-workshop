@@ -228,8 +228,8 @@ elements is built with five variables bound. The proof is the same bytes. One ru
 The peak is again what it was without the check, so it is elsewhere in the prover. The message of `e3836b577` says 19.3 GB: that run was swapping, and the figure
 leaves out what was swapped. Parts the change does not touch differ by seconds between the runs, so the check's own time says more than the whole's.
 
-**The measurements of this section before the real batch's are of made-up circuits of the same size.** The real one is above; it has not been
-settled by a vault through the node yet: see the end of this note.
+**The measurements of this section before the real batch's are of made-up circuits of the same size.** The real one is above, and the
+settlement of one through the node is under *A batch settled by it*.
 
 **The emitted steps are twice the machine's.** `large` has 81,832 products as Lean emits them, 66,938 after equal ones are shared; today's on-chain
 machine does 34,297, because its key maker loops and shares them in Rust and compares the result with the steps on random words. The table proves the
@@ -335,9 +335,10 @@ whoever opened it named that key; nothing about the state account has to be trus
 named. Only the opener of the state may take it, since who carries a check is paid for it.
 
 **It is behind the feature `last-proof`, in the program and in the node, and the program that is deployed does not have it.** What an accepted last proof
-says depends on its circuit, and no room's whole circuit has been proved and settled yet: the test of the whole path settles a batch by a circuit of 400
-rows that knows nothing of batches. A vault that names such a key today has its committee's word and no more; one that names the key of a room's whole
-circuit will have the theorem above.
+says depends on its circuit, and the key that a vault names has the circuit's name in it. A vault that names the key of a room's whole circuit has the
+theorem above (`accepted_verifier`): the batch's proof is one that its verifier accepts. A vault that names another circuit's has its committee's word and no
+more. The gate of the whole path settles a batch by a circuit of 400 rows that knows nothing of batches; a real batch by its room's whole circuit was
+settled once, by hand (below), and its test runs in no gate, because it takes a prover of 23 GB and files that are not in the tree.
 
 The node (`solana-squared-node`, `l1::last_proof`) makes the proof, writes it to L1, has it checked in the two calls and settles, by the program made
 from `activities/Settlement.lean`: a settlement stopped after any of its transactions goes on from there, and one that finds another proof's work closes it
@@ -376,10 +377,9 @@ load 50 and 33 GB; the 39 s of one quiet core above are of nearly the same circu
 
 ## What is left for the real one
 
-1. **A real batch settled by it at real size.** A real batch's whole check is proved and accepted on Solana (above): the binary proof made on the
-   native wire with shape files of its own opening, every call of its transcript and trees as rows under the hashing's sum-check, the opening among
-   the emitted programs. What has not run is the vault's settlement by that proof through the node (it runs today with a circuit of 400 rows), and a
-   room's shape directory for the last proof is not in the tree: the runs' transcript and the step book still move, and one test run re-records it.
+1. **A real batch settled by it, by anybody.** A real batch settled through the node in LiteSVM (66 transactions, above). A
+   room's shape directory for the last proof is not in the tree, so nobody can repeat that run from a checkout: the runs' transcript and the step book
+   still move, and one test run re-records it. On a cluster it has not run.
 2. **What is taken, not proved.** `accepted_verifier`: an accepted last proof is of a binary proof that `binPcsVerifyAt` over `GF(2^192)` accepts,
    query phase included, or the coins fell in a counted case. It takes the last proof's own opening as true of the table (WHIR over a prime field),
    that the program computes the checks, and that the commitment a program holds is that of the rows Lean wrote.

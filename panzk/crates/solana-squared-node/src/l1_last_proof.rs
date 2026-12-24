@@ -5,8 +5,8 @@
 //! The work is in three accounts at addresses that the payer and the vault determine: the statement and proof, the state of the other program, and the check.
 //! The transaction that makes the check closes the first two, so a settlement that stopped has either those or the check.
 //!
-//! This is behind the feature `last-proof`, here and in the vault's program. An accepted last proof does not yet say that the binary proof is good; what it does say is
-//! in that module.
+//! This is behind the feature `last-proof`, here and in the vault's program. What an accepted last proof says depends on its circuit, which the
+//! vault's key names; that module has it.
 
 use dsig_lastproof::circuit::Circuit;
 use dsig_lastproof::prover::Plan;

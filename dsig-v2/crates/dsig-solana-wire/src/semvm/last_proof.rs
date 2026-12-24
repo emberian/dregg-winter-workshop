@@ -10,10 +10,10 @@
 //! program, that circuit and those words, and [`take`] need trust nothing: an account of any other program, or with another run's outcome, makes a check
 //! under a key that no vault names.
 //!
-//! **What an accepted last proof says today is less than what a check says.** The circuit has the runs and the claim batch of the binary check
-//! (`PanZk.Zkvm.LastProofSteps`), and not that the words they read are the transcript of a proof, nor that the proof's opening is good. Whoever
-//! makes one can choose those words. Until the circuit has both, a vault that names such a key has its committee's word and no more, and the program
-//! has these instructions only when it is built with the feature `last-proof`.
+//! **What an accepted last proof says is what its circuit says**, and the key names the circuit. That of a room's whole check (the runs, the claim
+//! batch, every hash of the transcript and the trees, and the opening) says that the batch's proof is one its verifier accepts
+//! (`PanZk.Zkvm.TransparentOpeningAcceptedQueries.accepted_verifier`, with what it takes as given). Of any other circuit it says nothing of a batch, and a
+//! vault that names its key has its committee's word and no more. The program has these instructions only when it is built with the feature `last-proof`.
 
 use super::machine::{CHECK_MAGIC, DONE, STATEMENT_WORDS, bytes, c, varies};
 use super::settle;
