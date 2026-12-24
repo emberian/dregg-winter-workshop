@@ -82,6 +82,8 @@ fn appends_log_their_leaves_and_published_frames_hash_to_their_memo() {
     let mut svm = LiteSVM::new();
     let program = Address::new_unique();
     svm.add_program_from_file(program, program_so()).unwrap();
+    // The configuration takes no court that is not a program. This test never calls it: any program stands there.
+    svm.add_program_from_file(Address::new_from_array([0xE8; 32]), program_so()).unwrap();
 
     let authority = Keypair::new();
     let depositor = Keypair::new();
