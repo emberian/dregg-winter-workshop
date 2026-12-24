@@ -53,8 +53,8 @@ def statements : List (String × String × List Lean.Expr) :=
    ("attested", "attested_admitted", [])]
 
 def fuel : Nat := 6000
-/-- For a proof that is not its goal's: the search tries every way there is. -/
-def fuelOfRefusals : Nat := 60
+/-- For the proofs that must be refused: enough to find the certificates of the statements' own. -/
+def fuelOfRefusals : Nat := 200
 
 /-! ## Reading a goal's arguments -/
 
@@ -145,11 +145,12 @@ def run (args : List String) : IO UInt32 := do
   if only.isNone || only == some "refusals" then
     let (direct, own) ← instanceOf lenv ns "direct_admitted" #[noneE]
     let (_, tree) ← instanceOf lenv ns "tree_admitted" #[noneE]
-    -- The search has the room for the statement's own proof.
-    let x ← ok "export direct" (exportTerm lenv iface priv direct own fuelOfRefusals)
-    if (PanZk.ZkLean.Prover.proveM x.env [] fuelOfRefusals [] x.proof x.goal).isNone then throw (IO.userError "no certificate of the chain's own proof")
     refuse lenv iface priv "the proof about the tree offered for the chain" direct tree fuelOfRefusals
     let (caged, dead) ← instanceOf lenv ns "dead_caged" #[noneE]
+    -- At that depth the search finds what there is to find.
+    for (what, goal, pf) in [("the chain", direct, own), ("the verifier that accepts nothing", caged, dead)] do
+      let x ← ok what (exportTerm lenv iface priv goal pf fuelOfRefusals)
+      if (PanZk.ZkLean.Prover.proveM x.env [] fuelOfRefusals [] x.proof x.goal).isNone then throw (IO.userError s!"no certificate of the own proof about {what}")
     let (``AgileVerifier.CagedVerifier, ports :: rest) := headOf caged | throw (IO.userError "dead_caged is not about CagedVerifier")
     refuse lenv iface priv "the proof without a way out offered for the verifier that accepts nothing"
       (Lean.mkAppN (.const ``AgileVerifier.AdmitsVerifier []) (ports :: .const ``Nat.zero [] :: rest).toArray) dead fuelOfRefusals
