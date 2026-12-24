@@ -2194,19 +2194,20 @@ def batch_of(c, wide, asked, alone):
         save()
         return True
     # The light gates run in a view, in a thread of their own, which ends the batch: the loop builds for requests meanwhile.
-    doing("batch", f"checking the spec locks and the generated files of {c[:9]}")
-    past = history()
-    note({"lean spec lock": check("spec lock", "python3 scripts/check_lean_spec_lock.py --check", c, src, d / "spec-lock.log", "batch", {}, "1G"),
-          "tests in no gate": check("census", f"python3 scripts/gate_census.py --json > {d}/census.json", c, src, d / "census.log", "batch", {}, "1G"),
-          "generated files": check("check-artifacts", f"GIT_DIR={GIT} python3 scripts/check-artifacts {c}", c, src, d / "check-artifacts.log", "batch", {}, "1G")}
-         | {name: check(prog, f"GIT_DIR={past} python3 scripts/{prog}.py {c}", c, src, d / f"{prog}.log", "batch", {}, "3G")
-            for name, prog in (("names cited across Lean and Rust", "check_cited_names"), ("what the Manual cites", "check_manual_sources"), ("documentation", "check_docs"))}, c)
-    try:
-        S["census"] = {n: {"tests": x["tests"], "ignored": x["ignored"], "unreached": len(x["unreached"])}
-                       for n, x in json.loads((d / "census.json").read_text())["crates"].items() if x["tests"]}
-    except (OSError, ValueError, KeyError):          # the step above is red then, and names its log
-        pass
-    S["findings"] = dict(Counter(l.split("\t")[-1].partition(":")[0] for f in (src / "scripts/lean_known_findings").glob("*.tsv") for l in f.read_text().splitlines()))
+    if FORGE and not wide and not alone:             # what is read of the sources alone, once, where the newest commit is
+        doing("batch", f"checking the spec locks and the generated files of {c[:9]}")
+        past = history()
+        note({"lean spec lock": check("spec lock", "python3 scripts/check_lean_spec_lock.py --check", c, src, d / "spec-lock.log", "batch", {}, "1G"),
+              "tests in no gate": check("census", f"python3 scripts/gate_census.py --json > {d}/census.json", c, src, d / "census.log", "batch", {}, "1G"),
+              "generated files": check("check-artifacts", f"GIT_DIR={GIT} python3 scripts/check-artifacts {c}", c, src, d / "check-artifacts.log", "batch", {}, "1G")}
+             | {name: check(prog, f"GIT_DIR={past} python3 scripts/{prog}.py {c}", c, src, d / f"{prog}.log", "batch", {}, "3G")
+                for name, prog in (("names cited across Lean and Rust", "check_cited_names"), ("what the Manual cites", "check_manual_sources"), ("documentation", "check_docs"))}, c)
+        try:
+            S["census"] = {n: {"tests": x["tests"], "ignored": x["ignored"], "unreached": len(x["unreached"])}
+                           for n, x in json.loads((d / "census.json").read_text())["crates"].items() if x["tests"]}
+        except (OSError, ValueError, KeyError):          # the step above is red then, and names its log
+            pass
+        S["findings"] = dict(Counter(l.split("\t")[-1].partition(":")[0] for f in (src / "scripts/lean_known_findings").glob("*.tsv") for l in f.read_text().splitlines()))
     together, single = {}, []
     for g in light:
         together.setdefault((g["sha"], g["env"]), []).append(g) if mergeable(g) else single.append([g])
@@ -2827,7 +2828,7 @@ def run():
         c = (d / "rev").read_text().split()[1]
         note({n: g for n, g in steps_of(d, c).items() if S["lean"].get(n, {}).get("log") != g["log"]}, c)
     S["wide"] = S["wide"] or {}
-    for k in [k for k in S["lean"] if not FORGE and re.match(r"cargo:(?!workspace$|vulkan)|wasm:", k)]:      # forge's since 12-23
+    for k in [k for k in S["lean"] if not FORGE and not re.match(r"cargo:(workspace$|vulkan)|lean:|read:", k)]:      # forge's
         del S["lean"][k]
     (LOOP / "rustc-leaf").write_text(LEAF_RUSTC)
     (LOOP / "rustc-leaf").chmod(0o755)
