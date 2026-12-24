@@ -795,7 +795,8 @@ def note(got, c):
 # ---------------------------------------------------------------------------------------------
 # Gates
 # ---------------------------------------------------------------------------------------------
-def gate_rows(src):
+def gate_rows(src, asked=True):
+    """The rows of the gates file and, unless `asked` is false, the requests that wait."""
     rows = []
     for l in (src / GATES).read_text().splitlines():
         if not l.strip() or l.startswith("#"):
@@ -806,7 +807,7 @@ def gate_rows(src):
             continue
         rows.append(dict(zip(("lane", "crate", "target", "features", "filters", "class", "env", "args"),
                              ("" if x == "-" else x for x in f)), id=sha(l), line=l))
-    for p in sorted((LOOP / "requests").glob("*.json")):
+    for p in sorted((LOOP / "requests").glob("*.json")) if asked else []:
         r = json.loads(p.read_text())
         rows.append({"features": "", "env": "", "args": "", "class": "light", **r, "id": f"rq-{p.stem}", "request": str(p),
                      "line": " ".join((r["lane"], r["crate"], r["target"], r["filters"]))})
@@ -1751,7 +1752,7 @@ def answer(j, lg, view):
     try:
         # Beside the sum of the batch's runs (MEMORY): it neither waits for them nor they for it. The slice bounds both.
         res = run_gate(GATE / "src", j, exes, f"{MEM_SUM}G", HEAVY_S // 6, lg, "requests", 4, HEAVY_BINS / j["own"] / "sbf", view,
-                       asked_gb(j["crate"], j["target"], j["filters"], gate_rows(GATE / "src")))
+                       asked_gb(j["crate"], j["target"], j["filters"], gate_rows(GATE / "src", asked=False)))
         if j["behind"] and res["status"] != "green":
             res["note"] = f"(on artifacts of {j['behind'][:9]}) " + res["note"]
     except Exception:
