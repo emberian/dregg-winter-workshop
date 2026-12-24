@@ -100,7 +100,7 @@ FEATURE_CHECKS = [
 LOCK = threading.RLock()
 S = {"gates": {}, "arts": {}, "artlog": [], "artseq": 0, "sbf": {}, "good": {}, "lean": {}, "emit": {},
      "emitted": None, "batches": [], "cargo_at": {}, "head": None,
-     "seen": [], "locks": {}, "wide": {}, "stepped": {}, "built": {}, "elsewhere": [], "need": {}, "copied": None, "broken": {}}
+     "seen": [], "locks": {}, "wide": {}, "stepped": {}, "built": {}, "elsewhere": [], "need": {}, "copied": None, "broken": {}, "alone": None}
 KIDS = set()                 # process groups of running steps
 NOW = {}                     # thread -> what it is doing
 
@@ -1107,15 +1107,20 @@ def batch_loop():
                 continue
             if batch(pick):
                 last = pick
+                # The standalone workspaces after the main one, whose tests do not wait for their builds.
+                diff = changed(S["alone"], pick) if S["alone"] else None
+                if FORGE and (diff is None or any(x.endswith((".rs", ".toml", ".lock")) for x in diff)) and not any((LOOP / "requests").glob("*.json")):
+                    if batch(pick, alone=True):
+                        S["alone"] = pick
         except Exception:
             log("batch: " + traceback.format_exc()[-2500:])
             doing("batch", "failed; see runner.log")
             time.sleep(60)
 
 
-def batch(c, wide=None, asked=False):
+def batch(c, wide=None, asked=False, alone=False):
     src, t0 = GATE / "src", time.time()
-    bid = time.strftime("%m%d-%H%M") + ("f" if wide else "r" if asked else "")
+    bid = time.strftime("%m%d-%H%M") + ("f" if wide else "r" if asked else "s" if alone else "")
     d = LOOP / "logs" / f"{bid}-{c[:9]}"
     d.mkdir(parents=True, exist_ok=True)
     t = {}
@@ -1175,7 +1180,8 @@ def batch(c, wide=None, asked=False):
             del S["gates"][k]
     crates = {g["crate"] for g in good if g["manifest"] == "Cargo.toml" and not g.get("request")}
     good = [g for g in good if g.get("request")] if asked else [
-        g for g in good if (f"{g['crate']} {g['features']}" if g["features"] else None) == wide and not g.get("request")]
+        g for g in good if (f"{g['crate']} {g['features']}" if g["features"] else None) == wide and not g.get("request")
+        and (not FORGE or g["crate"].startswith("path:") == alone)]
     swaps, ws = {}, Workspace.of(src, "Cargo.toml", c)
     rnd = 0
     while True:
@@ -1291,7 +1297,7 @@ def batch(c, wide=None, asked=False):
     t["tests"] = time.time() - t0 - sum(t.values())
     with LOCK:
         S["batches"] = (S["batches"] + [{"id": bid, "commit": c, "arts": arts, "at": time.time(), "secs": round(time.time() - t0),
-                                         "stages": {k: round(v) for k, v in t.items()}, "ran": len(light), "runs": len(work), "slow": len(slow), "wide": wide or asked, "dropped": dropped[0],
+                                         "stages": {k: round(v) for k, v in t.items()}, "ran": len(light), "runs": len(work), "slow": len(slow), "wide": wide or asked or alone, "dropped": dropped[0],
                                          "red": sum(1 for g in light if S["gates"].get(g["id"], {}).get("status") not in ("green", None)),
                                          "swaps": [[p, g_, n] for (p, g_), n in swaps.items()], "dir": str(d)}])[-300:]
     log(f"batch {bid} {c[:9]}: {round(time.time() - t0)}s {t} light {len(light)} slow {len(slow)} swaps {len(swaps)}")
