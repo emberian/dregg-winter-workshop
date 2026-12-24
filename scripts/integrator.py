@@ -596,8 +596,8 @@ def emit(commit, long=False):
     return bool(later) and not long
 
 
-BUSY = set()                 # what hbox's slow loops give way to: a build, which replaces what they have queued, and an emission, for memory
-EMIT_GB = 24                 # GB: what they leave free for an emission
+BUSY = set()                 # what the slow loops give way to: hbox's build, which replaces what they have queued
+EMIT_GB = 24                 # GB: what a second slow gate leaves free on hbox, for an emission
 
 
 def lean_loop():
@@ -613,11 +613,7 @@ def lean_loop():
             c = fetch()
             doing("lean", f"checking out {c[:9]}")
             checkout(src, c)
-            BUSY.add("the emission")
-            try:
-                later = emit(c)
-            finally:
-                BUSY.discard("the emission")
+            later = emit(c)
             if fetch() == c and not cargo_checks(c, "lean") and later:
                 emit(c, long=True)
         except Exception:
@@ -1600,15 +1596,17 @@ def slow_loop(who, heavy):
                 time.sleep(20)
                 continue
             gid = min(q)[-1]
-            # An emission follows another for as long as main moves, so a gate starts beside one when there is memory for both.
-            need = (S["gates"][gid].get("peak") or 16384) // 1024 + EMIT_GB
-            if "the build" in BUSY or BUSY and available_gb() < need:
-                doing(who, f"waiting for {' and '.join(sorted(BUSY))} ({available_gb()} GB of memory available, {need} wanted; {len(q)} in the queue)")
+            # On hbox, whose guard ends compilers when a tenth of the memory is left: the first gate leaves 12 GB for that, a second
+            # beside it the room of an emission too, which follows another for as long as main moves.
+            beside = len(RUNNING)
+            need = (S["gates"][gid].get("peak") or HEAVY_GUESS) // 1024 + (EMIT_GB if beside else 12)
+            if "the build" in BUSY or not FORGE and available_gb() < need:
+                doing(who, f"waiting for {'the build' if 'the build' in BUSY else 'memory'} ({available_gb()} GB available, {need} wanted; {len(q)} in the queue)")
                 time.sleep(10)
                 continue
             with LOCK:
                 j = S["gates"].get(gid, {}).get("queued")
-                if not j or j["own"] in RUNNING:         # another worker took it meanwhile
+                if not j or j["own"] in RUNNING or not FORGE and len(RUNNING) != beside:         # another worker took one meanwhile
                     continue
                 RUNNING.add(j["own"])
             exes = [str(HEAVY_BINS / j["own"] / Path(x).name) for x in j["exes"]]
