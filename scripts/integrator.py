@@ -2184,8 +2184,21 @@ def batch_of(c, wide, asked, alone):
     most = max(BATCH_S, t["build"])
 
     def over():
-        """The newest commit is waiting, or a new version of this loop: what is left leads the next batch. What is not green has five minutes more."""
+        """The batch's time is up and the newest commit is waiting, or a new version of this loop: a green gate that has not run leads the next batch. One
+        that is not green has five minutes more, and then goes to the slow loop: it is never left without a run (queue_up)."""
         return FORGE and not asked and time.time() - begun[0] > most + 300 * getattr(PRESSING, "on", False) and (S["head"] != c or NEXT.exists())
+
+    def queue_up(gs):
+        """Of gates whose turn did not come, those that are not green, to the slow loop. On 2026-12-24 twenty-two that a repaired crate had kept from
+        compiling were built in six batches in a row, and stood as not compiled for three hours."""
+        bad = [g for g in gs if S["gates"].get(g["id"], {}).get("status") != "green"]
+        if bad:
+            keep_tree(f"{bid}-{c[:9]}", view)
+        with LOCK:
+            for g in bad:
+                S["gates"].setdefault(g["id"], never(g, c, bid))["queued"] = queue(g, c, bid, seq, behind, view)
+            left[0] -= len(gs)
+            dropped[0] += len(gs) - len(bad)
 
     def pressing(gs):
         return any(S["gates"].get(g["id"], {}).get("status") != "green" for g in gs)
@@ -2195,9 +2208,7 @@ def batch_of(c, wide, asked, alone):
         got = {}
         PRESSING.on = pressing(gs)
         if over():
-            with LOCK:
-                left[0] -= len(gs)
-                dropped[0] += len(gs)
+            queue_up(gs)
             return
         if len(gs) > 1:
             got = run_shared(src, gs, d / f"run-{i:03d}-{Path(gs[0]['exes'][0]).name}.log", "tests", view)
@@ -2208,9 +2219,7 @@ def batch_of(c, wide, asked, alone):
             except TimeUp:
                 res = None
             if not res:
-                with LOCK:
-                    left[0] -= 1
-                    dropped[0] += 1
+                queue_up([g])
                 continue
             if res["status"] in CUT and not g.get("request") and not (FORGE and res["status"] == "oom"):
                 keep_tree(f"{bid}-{c[:9]}", view)
@@ -2530,7 +2539,7 @@ def slow_loop(who, heavy):
                 continue
             first = [x for x in (LOOP / "first").read_text().splitlines() if x.strip()] if (LOOP / "first").exists() else []
             with LOCK:                               # not one that still runs from an older build
-                q = [(not any(x in S["gates"][k]["line"] for x in first), S["gates"][k].get("status") != "never-run", S["gates"][k].get("ranat", 0), k) for k in S["gates"] if S["gates"][k].get("queued")
+                q = [(not any(x in S["gates"][k]["line"] for x in first), S["gates"][k].get("status") != "never-run", S["gates"][k].get("status") == "green", S["gates"][k].get("ranat", 0), k) for k in S["gates"] if S["gates"][k].get("queued")
                      and not any(r.startswith(f"{k}-") for r in RUNNING) and (S["gates"][k]["line"].split("\t")[5:6] == ["heavy"] and not on_gpu(S["gates"][k]["line"])) == heavy]
             if not q:
                 doing(who, "idle")
@@ -2716,6 +2725,11 @@ def render(states):
         who = sorted({owner(f) for key, f in fixers.items() if key in k or key in w[2] or any(key in t for t in c["tests"])
                       or any(key == f"lane:{n.split()[0]}" for n in c["gates"])})      # who reads all the reds of a lane's gates
         o.append(f"      fixer: {', '.join(who) or 'none yet'}; {w[0] or x['status']}; " + ", ".join(sorted(c["gates"])[:3]) + f"; {x['host']}:{x['log']}")
+    old = min((x for x in red if x.get("ranat")), key=lambda x: x["ranat"], default=None)
+    if old:
+        n = repo_git("rev-list", "--count", f"{old['commit']}..{tip}").strip() if tip and old.get("commit") else ""
+        o.insert(1, f"The oldest result that is not green is {(time.time() - old['ranat']) / 60:.0f} minutes old and {n or '?'} commits behind main: {old['status']}, {' '.join(f for f in old['line'].split(chr(9))[:5] if f != '-')[:120]}"
+                 + f", on {old['host']}{', waiting in its slow loop' if old.get('queued') else ''}. {sum(time.time() - x.get('ranat', 0) > 3600 for x in red)} of {len(red)} are older than an hour.")
     det = ["status\tcommit\tran on older\tsecs\tpeak MiB\tslow\thost\tgate"]
     for x in sorted(g.values(), key=lambda x: -x["secs"]):
         det.append(f"{x['status']}\t{str(x['commit'])[:9]}\t{x.get('older') or '-'}\t{x['secs']}\t{x['peak']}\t{'slow' if x.get('slow') else ''}\t{x['host']}\t" + " ".join(x["line"].split("\t")))
@@ -2813,7 +2827,7 @@ def run():
     loops = [(batch_loop, ()), (slow_loop, ("slow", False))]
     if FORGE:
         threading.Thread(target=guard, daemon=True).start()
-    for f, a in loops if FORGE else loops + [(lean_loop, ())] + [(slow_loop, (f"heavy{i or ''}", True)) for i in (0, 2, 3)] + [(away_loop, (f"away{i or ''}",)) for i in (0, 2)]:
+    for f, a in loops + [(slow_loop, ("slow2", False))] if FORGE else loops + [(lean_loop, ())] + [(slow_loop, (f"heavy{i or ''}", True)) for i in (0, 2, 3)] + [(away_loop, (f"away{i or ''}",)) for i in (0, 2)]:
         threading.Thread(target=f, args=a, daemon=True).start()
     while True:
         for _ in range(120):
