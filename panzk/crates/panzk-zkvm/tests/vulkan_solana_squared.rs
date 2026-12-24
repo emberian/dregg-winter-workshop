@@ -3,7 +3,7 @@
 //!
 //! A proof for L1 (Keccak-256 trees and transcript) has the CPU prover's bytes at both challenge
 //! fields, so what `solana_squared_e2e` shows L1 taking and refusing is of these proofs too. A hiding
-//! proof mixes in fresh randomness, so its receiver's word is what is compared.
+//! proof mixes in fresh randomness; at a fixed seed it has the CPU prover's bytes as well.
 //!
 //! Run with `--features vulkan`. Without a Vulkan GPU every test fails; with
 //! `DSIG_VULKAN_ALLOW_SKIP` set it says so and returns.
@@ -14,11 +14,13 @@ dsig_field::huge_pages_allocator!();
 
 use std::time::Instant;
 
-use dsig_binfield::BinZkProfile;
+use dsig_binfield::{BinZkProfile, Destination};
 use dsig_slab::gpu::{GpuScopeStats, GpuService, try_with_gpu};
-use dsig_solana_wire::ledger_run::Crossing;
+use dsig_slab::zk::ZkSlabOpening;
+use dsig_solana_wire::ledger_run::{Crossing, carried};
+use panzk_zkvm::sem_vm::{SemHidingPolicy, SemProveOptions, SemVmZkProof};
 use panzk_zkvm::solana_squared::step::l1::{L1Proof, Opening1, ROOMS, Room};
-use panzk_zkvm::solana_squared::step::{Auth, Batch, Keys, Ledger, Moves, Root, StepLeg, Transaction, account, tx_of, verify_batch_zk};
+use panzk_zkvm::solana_squared::step::{Auth, Batch, Keys, Ledger, Moves, Root, StepLeg, Transaction, account, step_book, tx_of, verify_batch_zk};
 
 const INST: Root = [1; 4];
 const WHO: [Root; 2] = [[1, 0, 0, 0], [2, 0, 0, 0]];
@@ -63,10 +65,12 @@ fn filled(room: &Room) -> (Root, Batch) {
     (ledger.root(), b)
 }
 
+/// The table's code and trees, the grind and the zero-check of the rows ran on the device, and nothing went back to the host.
+/// The lookups' sum-checks go there from `POINTER_LINK_BATCH_MIN_ELEMS` entries, which a small room's tables do not have.
 fn on_the_device(s: &GpuScopeStats) {
     assert_eq!(s.cpu_fallbacks, 0);
     assert!(s.binpcs_commits >= 1 && s.binpcs_opens >= 1 && s.pow_grinds >= 1, "the table's commitment, opening and grind: {s:?}");
-    assert!(s.dense_sessions_started >= 1, "the sum-checks: {s:?}");
+    assert!(s.zerocheck_regions >= 1, "the rows' zero-check: {s:?}");
 }
 
 fn l1_proofs_agree(gpu: &GpuService, name: &str, opening: Opening1) {
@@ -81,6 +85,9 @@ fn l1_proofs_agree(gpu: &GpuService, name: &str, opening: Opening1) {
     let ((first, cold), stats) = try_with_gpu(&gpu.client(), prove).expect("a GPU scope");
     let ((again, warm), _) = try_with_gpu(&gpu.client(), prove).expect("a GPU scope");
     on_the_device(&stats);
+    if name == "huge" {
+        assert!(stats.pointer_link_batch_sessions >= 1 && stats.pointer_link_row_sessions >= 1, "the lookups' sum-checks: {stats:?}");
+    }
     let words = cpu.words().unwrap();
     for p in [&first, &again] {
         assert_eq!(p.statement, cpu.statement);
@@ -113,14 +120,64 @@ fn a_batch_of_a_hundred_for_l1_has_the_cpu_bytes() {
     }
 }
 
+/// The parts of a hiding proof in the order the prover sends them, but for the opening's commitment, which comes first.
+fn parts(p: &SemVmZkProof) -> Vec<(&'static str, String)> {
+    let ZkSlabOpening::Uniform(o) = &p.opening;
+    vec![
+        ("shape", format!("{:?}", p.trace_shape)),
+        ("commitment", format!("{:?}", o.commitment)),
+        ("regions", format!("{:?}", p.regions)),
+        ("fields", format!("{:?}", p.fields)),
+        ("intmul", format!("{:?}", p.intmul)),
+        ("arena link", format!("{:?}", p.arena_link)),
+        ("hash link", format!("{:?}", p.hash_link)),
+        ("exec links", format!("{:?}", p.exec_links)),
+        ("adjacent", format!("{:?}", p.adjacent)),
+        ("perm", format!("{:?}", p.perm)),
+        ("aligned", format!("{:?}", p.aligned)),
+        ("wiring", format!("{:?}", p.wiring)),
+        ("channels", format!("{:?}", p.channels)),
+        ("twists", format!("{:?}", p.twists)),
+        ("claim batch", format!("{:?}", o.batch)),
+        ("lanes", format!("{:?}", o.pcs.lane_evals)),
+        ("sum-check", format!("{:?}", o.pcs.sumcheck)),
+        ("fold terms", format!("{:?}", o.pcs.fold_terms)),
+        ("inner roots", format!("{:?}", o.pcs.inner_roots)),
+        ("final polynomial", format!("{:?}", o.pcs.final_coeffs)),
+        ("nonce", format!("{:?}", o.pcs.pow_nonce)),
+        ("queries", format!("{:?}", o.pcs.openings)),
+    ]
+}
+
+#[test]
+fn a_hiding_batch_has_the_cpu_bytes_at_a_fixed_seed() {
+    let Some(gpu) = gpu("a_hiding_batch_at_a_fixed_seed") else { return };
+    let exec = filled(&ROOMS[0].1).1.proving_tape().run().unwrap();
+    let policy = || SemHidingPolicy::new(BinZkProfile::Everyday80, Destination::Offchain);
+    let prove = || step_book().prove(&exec, &SemProveOptions::with_fixed_seed_for_testing(policy(), [6; 32])).unwrap();
+    let taken = |p: &SemVmZkProof| step_book().verify(&exec.statement, p, &policy());
+    let cpu = prove();
+    let (made, stats) = try_with_gpu(&gpu.client(), prove).expect("a GPU scope");
+    let differ: Vec<&str> = parts(&cpu).iter().zip(&parts(&made)).filter(|(a, b)| a != b).map(|(a, _)| a.0).collect();
+    eprintln!("the CPU's: {:?}; the GPU's: {:?}; parts that differ: {differ:?}; {stats:?}", taken(&cpu), taken(&made));
+    taken(&cpu).expect("the receiver takes the CPU's proof");
+    assert!(differ.is_empty(), "the GPU's proof differs from the CPU's in {differ:?}");
+    assert!(made.to_bytes() == cpu.to_bytes());
+    on_the_device(&stats);
+    taken(&made).expect("the receiver takes the GPU's proof");
+}
+
 #[test]
 fn a_hiding_batch_made_on_the_gpu_is_taken() {
     let Some(gpu) = gpu("a_hiding_batch") else { return };
     let (from, b) = filled(&ROOMS[0].1);
     let ((z, _), stats) = try_with_gpu(&gpu.client(), || b.prove(BinZkProfile::Everyday80, [6; 32]).unwrap()).expect("a GPU scope");
     on_the_device(&stats);
-    let check = |pre: &Root, deposit: u64| verify_batch_zk(&INST, pre, &[Crossing::value(WHO[0], deposit)], &[], BinZkProfile::Everyday80, &z);
-    check(&from, 1_000_000).expect("the receiver takes the GPU's batch");
-    assert!(check(&from, 1_000_001).is_err(), "another deposit is refused");
-    assert!(check(&[from[0] ^ 1, from[1], from[2], from[3]], 1_000_000).is_err(), "another ledger is refused");
+    // The entry as the vault above records it: it names who has the lamports back.
+    let entry = |n: u64| Crossing { data: carried(&WHO[0], &[0; 4]), ..Crossing::value(WHO[0], n) };
+    let check = |pre: &Root, deposit: Crossing| verify_batch_zk(&INST, pre, &[deposit], &[], BinZkProfile::Everyday80, &z);
+    check(&from, entry(1_000_000)).expect("the receiver takes the GPU's batch");
+    assert!(check(&from, entry(1_000_001)).is_err(), "another deposit is refused");
+    assert!(check(&from, Crossing::value(WHO[0], 1_000_000)).is_err(), "a deposit that names nobody to go back to is refused");
+    assert!(check(&[from[0] ^ 1, from[1], from[2], from[3]], entry(1_000_000)).is_err(), "another ledger is refused");
 }
