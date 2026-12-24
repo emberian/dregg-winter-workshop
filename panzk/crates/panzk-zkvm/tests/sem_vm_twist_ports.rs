@@ -166,8 +166,9 @@ fn the_twist_book_proves_under_the_outerlab_opening() {
     assert!(prog.verify(&exec.statement, &bad, &SemOuterLabPolicy::new(BinTarget::Everyday80)).is_err());
 }
 
-/// A transparent proof from a table whose port cells were edited after the execution is refused
-/// (by the prover's own run or by the receiver): a read value or an increment that is not the
+/// A transparent proof from a table whose port cells were edited after the execution is made, and the receiver refuses it. What a row
+/// of the step reads is refused by the regions' run. The indicators of an address are read by no row: the port's run leaves a claim on
+/// them, which the opening refuses (without that run it takes the table: `hiding_proofs_of_cells_with_other_digits_are_refused`). A read value or an increment that is not the
 /// memory's, a second indicator in a digit, the indicators of another address, and a cell
 /// marked disabled. The same table unedited is accepted.
 #[test]
@@ -180,26 +181,28 @@ fn edited_cells_are_refused() {
         let seg = table.layout.word_range(table.region_seg(STEP).expect("the step region is active"));
         edit(&mut table.words[seg]);
         let input = SemProveInput::PlainTable { statement: &exec.statement, table };
-        let proof = prog.prove(input, &SemProveOptions::with_fixed_seed_for_testing(binpcs(BinTarget::Everyday80), [3; 32]))?;
+        let proof = prog.prove(input, &SemProveOptions::with_fixed_seed_for_testing(binpcs(BinTarget::Everyday80), [3; 32])).unwrap_or_else(|e| panic!("the prover stopped: {e:?}"));
         prog.verify(&exec.statement, &proof, &binpcs(BinTarget::Everyday80))
     };
     from_table(&|_| ()).unwrap_or_else(|e| panic!("the table as executed: {e:?}"));
     // Cell words of lane `l`: `inc, oh, rv, T` at `cell ..= cell + 3`. Cells 8 and 12 are the
     // registers' accesses, cell 16 the RAM's.
     let w = |l: usize, cell: usize, o: usize| l * stride + cell + o;
-    let cases: [(&str, &dyn Fn(&mut [u64])); 7] = [
-        ("a register read value that is not the memory's", &|t| t[w(5, 8, 2)] ^= 1 << 20),
-        ("a register increment that is not the write's", &|t| t[w(5, 12, 0)] ^= 1 << 20),
-        ("a RAM read value that is not the memory's", &|t| t[w(7, 16, 2)] ^= 1),
-        ("two indicators in a register digit", &|t| t[w(5, 8, 1)] |= 0b11),
-        ("register indicators of another address", &|t| t[w(5, 8, 1)] = t[w(5, 8, 1)].rotate_left(1) | u64::from(t[w(5, 8, 1)] == 0)),
-        ("a second indicator in a RAM digit", &|t| t[w(7, 16, 1)] |= 0b11 << 15),
-        ("a register access marked disabled", &|t| t[w(5, 8, 3)] |= 1 << 63),
+    let cases: [(&str, &str, &dyn Fn(&mut [u64])); 7] = [
+        ("regions", "a register read value that is not the memory's", &|t| t[w(5, 8, 2)] ^= 1 << 20),
+        ("regions", "a register increment that is not the write's", &|t| t[w(5, 12, 0)] ^= 1 << 20),
+        ("regions", "a RAM read value that is not the memory's", &|t| t[w(7, 16, 2)] ^= 1),
+        ("opening", "two indicators in a register digit", &|t| t[w(5, 8, 1)] |= 0b11),
+        ("opening", "register indicators of another address", &|t| t[w(5, 8, 1)] = t[w(5, 8, 1)].rotate_left(1) | u64::from(t[w(5, 8, 1)] == 0)),
+        ("opening", "a second indicator in a RAM digit", &|t| t[w(7, 16, 1)] |= 0b11 << 15),
+        ("regions", "a register access marked disabled", &|t| t[w(5, 8, 3)] |= 1 << 63),
     ];
-    for (what, edit) in cases {
-        let verdict = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| from_table(edit)));
-        assert!(!matches!(verdict, Ok(Ok(()))), "{what} was accepted");
-    }
+    let who = cases.map(|(_, what, edit)| match from_table(edit) {
+        Err(SemVmError::Rejected { coprocessor, .. }) => (what, coprocessor),
+        Err(SemVmError::Opening(_)) => (what, "opening".into()),
+        other => panic!("{what}: {other:?}"),
+    });
+    assert_eq!(who, cases.map(|(by, what, _)| (what, by.to_string())));
 }
 
 /// Committed words and time per step of the two books, transparent and hiding at `Everyday80`.
