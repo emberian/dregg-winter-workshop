@@ -1173,7 +1173,7 @@ fn joinsplit_d12_flat() {
 
 #[test]
 fn joinsplit_d12_banked() {
-    exercise_joinsplit(Pool5DepthMode::ProductionD12, Pool5JoinSplitForm::Banked, 29);
+    exercise_joinsplit(Pool5DepthMode::ProductionD12, Pool5JoinSplitForm::Banked, 31);
 }
 
 #[path = "support/funded_pair.rs"]
