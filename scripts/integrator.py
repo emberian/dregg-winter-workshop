@@ -847,7 +847,7 @@ def build(src, commit, gates, d, crates, ws, last):
             cmd = f"cargo test{quick} --locked --no-run --timings --message-format=json-render-diagnostics " + " ".join(map(shlex.quote, sel)) + f" > {lg}.json"
             rc, s, pk, killed = step("batch", "build", cmd, lg, BUILD_MEM, 2 * 3600, src,
                                 BUILD_ENV | {"RUSTC_WRAPPER": str(LOOP / "rustc-leaf"), "CARGO_TARGET_DIR": str(GATE / ("target" if man == "Cargo.toml" else "target-standalone"))},
-                                "integ-build" if man == "Cargo.toml" else "integ-build2", jobs, weight=400 if FORGE else None)
+                                "integ-build" if man == "Cargo.toml" else "integ-build2", jobs, weight=(100 if testing() else 400) if FORGE else None)
             secs, peak = secs + s, max(peak, pk)
             if not Path(f"{lg}.json").exists():
                 raise RuntimeError("cargo did not start: " + lg.read_text(errors="replace")[-300:])
@@ -1177,8 +1177,7 @@ def batch_loop():
             reqs = list((LOOP / "requests").glob("*.json"))
             # While a batch's tests run, requests have builds of their own; the next batch takes with it those that wait then, so
             # that no number of them keeps main from being judged.
-            testing = TESTS[0] and TESTS[0].is_alive()
-            if reqs and (testing or pick == last or not S["emitted"]):
+            if reqs and (testing() or pick == last or not S["emitted"]):
                 batch(pick, asked=True)
                 continue
             # After the workspace's batch, beside its tests: the hourly checks. Then the standalone workspaces' batch.
@@ -1186,7 +1185,7 @@ def batch_loop():
                 then.pop(0)
                 cargo_checks(pick, "batch")
                 continue
-            if testing:
+            if testing():
                 doing("batch", "waiting for requests, or for the tests to end")
                 TESTS[0].join(5)
                 continue
@@ -1449,6 +1448,10 @@ def batch(c, wide=None, asked=False, alone=False):
 
 
 TESTS = [None]               # the thread that tests the last batch
+
+
+def testing():
+    return bool(TESTS[0] and TESTS[0].is_alive())
 
 
 RUNNING = set()              # directories of HEAVY_BINS in use
