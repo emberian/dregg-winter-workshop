@@ -672,7 +672,9 @@ fn seal_and_step(
         };
         (WakeupKind::SelfScheduledWakeup, spend)
     };
-    if attack.is_none() && !use_mail && !lab.agent.state.self_wakeup_pending {
+    // An attack's wakeup is scheduled too, so that the attack is all that is wrong with the step; with its refusal that is undone.
+    let unscheduled = lab.agent.state.clone();
+    if !use_mail && !lab.agent.state.self_wakeup_pending {
         match lab.agent.state.schedule_self_wakeup() {
             Ok(()) => out.events.push("schedule_self_wakeup ok (prior episode schedules this turn)".into()),
             Err(e) => {
@@ -704,6 +706,9 @@ fn seal_and_step(
             return Err(e);
         }
     };
+    if attack.is_some() && turn.result.is_err() {
+        lab.agent.state = unscheduled;
+    }
     let kind = if use_mail { "ExternalMail" } else { "SelfScheduledWakeup" };
     out.events.push(format!(
         "phase 1 sealInboxFrontier: {} mail(s) sealed at slot {} -> {}",
@@ -908,7 +913,7 @@ mod tests {
             assert_eq!(v["accepted"], false, "{attack}: {v}");
             assert_eq!(v["refusal_variant"], variant, "{attack}: {v}");
             let after = &v["state"];
-            for k in ["vault_free", "mail_gas_escrow", "epoch_spent", "episode_seq", "tree_root_hex"] {
+            for k in ["vault_free", "mail_gas_escrow", "epoch_spent", "episode_seq", "tree_root_hex", "self_wakeup_pending"] {
                 assert_eq!(after[k], before[k], "{attack} changed {k}");
             }
             println!("{attack}: {}", v["refusal"]);
