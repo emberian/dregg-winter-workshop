@@ -34,10 +34,10 @@
 //! naming the server and its key, the leaf carrying that key, the chain to the verifier's roots),
 //! so a consumer of a fact names a server and pins roots, never a leaf key.
 //!
-//! Consumers that read a response today read it from the disclosed `SATS_0`
-//! ([`VerifiedReceipt::response`]); the witnessed-call proof (`PanZk.WitnessedCall.Statement`,
-//! whose witness [`witness`] produces) replaces that disclosure with a proof about the hidden
-//! plaintext.
+//! Every consumer of a response reads it from the disclosed `SATS_0` ([`VerifiedReceipt::response`]),
+//! so whoever checks the receipt sees all of it. The witnessed-call proof
+//! (`PanZk.WitnessedCall.Statement`, whose witness [`witness`] produces) is about a plaintext that stays
+//! hidden. It has no consumer: `tests/witnessed_run.rs` of `panzk-zkvm` makes and checks one.
 //!
 //! # Fixtures
 //!

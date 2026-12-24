@@ -8,7 +8,7 @@
 //!    bank confirmation `{"status":"COMPLETED","reference":...,"recipient_iban_hash":...,
 //!    "amount_cents":150000,"currency":"USD",...}` is a `pqtlsn` receipt (the `fiat-payment`
 //!    fixture, notarized by three seats with threshold two) whose response is read from its
-//!    disclosed `SATS_0`. That disclosure is temporary: the witnessed-call proof replaces it.
+//!    disclosed `SATS_0`: whoever checks the payment sees the bank's whole response.
 //! 3. Refusals: another recipient, reference, currency, server, request line or seat set, an
 //!    underpaid amount, an altered receipt, a discharge signed by an unpinned key, a replayed
 //!    session, mid-path onion forward/SURB tagging, and same-tick onion packet replay.

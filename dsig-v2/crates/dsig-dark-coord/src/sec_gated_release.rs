@@ -654,8 +654,8 @@ fn receipt_session_digest(receipt: &[u8]) -> [u8; 32] {
 /// `trust_anchors` at the statement's time, its server is `server`, its one request opens with the
 /// public `request_line`, its statement's `context` (the 32 bytes the session signs for its
 /// caller) is the claimant's `eph_root`, and its response is one HTTP/1.1 `200 OK` with a JSON
-/// body. The response is read from the plaintext opened under the disclosed `SATS_0`; that
-/// disclosure is temporary: the witnessed-call proof replaces it.
+/// body. The response is read from the plaintext opened under the disclosed `SATS_0`:
+/// whoever checks the gate sees the whole response.
 fn read_gate_receipt(
     receipt: &[u8],
     seat_pins: &[[u8; 32]],

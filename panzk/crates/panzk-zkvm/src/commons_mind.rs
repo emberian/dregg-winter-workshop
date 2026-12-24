@@ -104,8 +104,8 @@ pub enum CommonsMindError {
     InsufficientVaultFree { proposed: u64, vault_free: u64 },
     /// `UserVault` does not match the keyless PDA descriptor pinned by `CommonsMindSpec`.
     VaultMismatch(&'static str),
-    /// Cognition receipt is mismatched to `canonical_prompt`, missing 2-phase seed / `temp = 0`
-    /// pin / bonded deferred-decryption lease, or fails `(t, N)` threshold verification.
+    /// Cognition receipt is mismatched to `canonical_prompt`, missing 2-phase seed / positive
+    /// `temperature` / bonded deferred-decryption lease, or fails `(t, N)` threshold verification.
     InvalidCognition(&'static str),
     /// Floor and extension prefixes of a `CommonsMindSpec` are not spatially disjoint.
     InvalidSpecLayout,

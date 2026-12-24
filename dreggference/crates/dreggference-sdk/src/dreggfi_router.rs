@@ -4681,7 +4681,7 @@ impl OnionBlindRelayerIngress {
 // 8. Non-Custodial Private Fiat / Web2 HTTPS -> Shielded `CoReceipt` Settlement (`PqTlsnFact`)
 //
 // A payment is read from a `pqtlsn` receipt's response opened under the disclosed `SATS_0`
-// (`panzk_zktls::pqtlsn_https`); that disclosure is temporary: the witnessed-call proof replaces it.
+// (`panzk_zktls::pqtlsn_https`), so whoever checks the payment sees the bank's whole response.
 // =================================================================================================
 
 /// What a maker's escrow asks of the payer's bank confirmation: a `pqtlsn` receipt of one call to

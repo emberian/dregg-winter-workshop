@@ -5,8 +5,9 @@
 //! document.
 //!
 //! The response is read from the plaintext opened under the disclosed `SATS_0`
-//! ([`VerifiedReceipt::response`]). That disclosure is temporary: the witnessed-call proof
-//! (`PanZk.WitnessedCall.Statement`) replaces it with a proof about the hidden plaintext.
+//! ([`VerifiedReceipt::response`]): whoever checks the receipt sees the whole response. A proof about a
+//! response that stays hidden is `PanZk.WitnessedCall` (`panzk_zkvm::witnessed_call`); nothing that reads a call
+//! through this module takes one.
 
 use crate::http::{check_http11_response_head, response_body_pieces};
 use crate::json::{extract_json_path, JsonKind, JsonPathSegment};

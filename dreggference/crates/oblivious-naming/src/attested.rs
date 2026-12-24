@@ -46,8 +46,8 @@ pub(super) fn hex_decode_32(bytes: &[u8]) -> Option<[u8; 32]> {
 /// pinned notary seats, its certificate chain validates for `domain` to the verifier's roots, the
 /// seats checked the certificate and SNI against `domain`, the request is
 /// `GET <well_known_path>`, and the JSON response states `owner_auth_root`. The response is read
-/// from the plaintext opened under the disclosed `SATS_0` ([`panzk_zktls::pqtlsn_https`]); that
-/// disclosure is temporary: the witnessed-call proof replaces it.
+/// from the plaintext opened under the disclosed `SATS_0` ([`panzk_zktls::pqtlsn_https`]):
+/// whoever checks the attestation sees the whole response.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct VerifiedWebAttestation {
     domain: String,

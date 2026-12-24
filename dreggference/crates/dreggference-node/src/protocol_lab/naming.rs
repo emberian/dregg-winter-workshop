@@ -20,8 +20,8 @@
 //!   `seat_pins_hex`, the DER roots its certificate chain must validate to
 //!   (`trust_anchors_der_b64`), and the `pk_prf_hex` / `owner_cap_commit_hex` whose owner root the
 //!   page states. The record is registered under that owner root. Without a receipt the route answers
-//!   422 with the reason. The page is read from the receipt's disclosed `SATS_0`; that disclosure
-//!   is temporary: the witnessed-call proof replaces it.
+//!   422 with the reason. The page is read from the receipt's disclosed `SATS_0`, so whoever
+//!   checks the receipt sees the whole response.
 //!
 //! `POST /v1/lab/naming/directory` reads what the directory itself publishes and changes nothing:
 //! the finalized roots, the epoch, the count, and for each occupied slot its 50-byte key, record
