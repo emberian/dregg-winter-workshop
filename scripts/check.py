@@ -366,6 +366,21 @@ def answer_of(tid):
         return json.loads((BASE / f"answers/{tid}.json").read_text())
 
 
+def recent(req):
+    """The answer this lane had to exactly this question, files and all, in the last twenty minutes; None for a script,
+    which may read what has changed since."""
+    if req["do"] == "run":
+        return None
+    for f in sorted((BASE / "answers").glob("*.json"), key=lambda f: -f.stat().st_mtime)[:300]:
+        with contextlib.suppress(OSError, ValueError):
+            if time.time() - f.stat().st_mtime > 1200:
+                break
+            a = json.loads(f.read_text())
+            if a.get("sum") == req["sum"] and a.get("lane") == req["lane"] and a["status"] in ("green", "red"):
+                return a | {"id": f.stem}
+    return None
+
+
 def follow_log(tid, over):
     """Copy a check's log to the caller as it grows, until over() is true."""
     f, last = None, False
@@ -461,6 +476,15 @@ def serve():
             print(f"check: this takes the place your lane had since {time.strftime('%H:%M', time.localtime(mine_[1]))}, which a fault of this desk lost", flush=True)
     put(new, req)
     new.rename(v)                                             # seen by others only once it is locked
+    before = None if req["force"] or not req["lane"] else recent(req)
+    if before:
+        print(f"check: you asked exactly this {round((time.time() - before['at']) / 60)} min ago (ticket {before['id']}) and had this answer; --again runs it once more:", flush=True)
+        with contextlib.suppress(OSError):
+            sys.stdout.write((BASE / f"answers/{before['id']}.log").read_text(errors="replace"))
+        sys.stdout.flush()
+        res = finish(req, before | {"secs": 0, "quiet": True}, "again")
+        subprocess.Popen(wipe(v), stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+        return 0 if res["status"] == "green" else res.get("rc") or 1
     half = [x for x in past if x[1] == req["lane"] and time.time() - x[0] < 1800] if req["lane"] else []
     print(f"check: ticket {tid}; `scripts/check.py show {tid}` prints its log again, now or later", flush=True)
     if req["again"] >= 2:
@@ -577,7 +601,7 @@ def wait_turn(v, req, lock):
                 pos = next((i for i, r in enumerate(line) if r["id"] == req["id"]), len(line))
                 avail = int(re.search(r"MemAvailable: +(\d+)", Path("/proc/meminfo").read_text())[1]) / 2**20
                 # As earlyoom counts it: under 12 GB, with swap full, it ends compilers. What ZFS holds is not free to it.
-                room = avail > ({"short": 6, "medium": 7, "long": 8} if SECOND else {"short": 15, "medium": 19, "long": 24})[kind] or bool(os.environ.get("CHECK_TRIAL"))
+                room = avail > max(0, req["mem"] - 14) + ({"short": 6, "medium": 7, "long": 8} if SECOND else {"short": 15, "medium": 19, "long": 24})[kind] or bool(os.environ.get("CHECK_TRIAL"))
                 full = kind == "medium" and sum(1 for _, r in every.values() if r.get("began") and size(r) != "long") >= 14 or kind == "long" and late >= 16 and not req["critical"]
                 why = "soon" if o == "soon" else "line" if pos or sum(1 for r in busy if r["critical"] == req["critical"]) >= (2 if req["critical"] else here) or full else "" if room else "memory"
                 if os.environ.get("CHECK_TRIAL") and time.time() - req["born"] < 8:
@@ -1071,6 +1095,8 @@ def step(name, cmd, cwd, mem, limit_s, weight=300, env=None, share=None):
         time.sleep(60)
     argv = scope(f"dwwfollow-{name}-{os.getpid()}-{int(t0)}", mem, limit_s, weight,
                  as_user(["env", "-i", *(f"{k}={x}" for k, x in e.items()), "bash", "-c", f"cd {shlex.quote(str(cwd))} && {cmd}"]))
+    while not SECOND and int(re.search(r"MemAvailable: +(\d+)", Path("/proc/meminfo").read_text())[1]) / 2**20 < 20:
+        time.sleep(5)                                         # under 12 the machine ends compilers, the lanes' first
     while REPO and emitting():                                # the other repository's builds do not start beside an emission
         time.sleep(10)
     with open(lg, "w") as out:
@@ -1301,9 +1327,16 @@ def lean_loop():
             def share():
                 snapshot("lean", c, {"red": [n for n, x in STATE["lean"].items() if x["status"] != "green"], "projects": I.lean_projects(src), "lean": STATE["lean"]})
             # The project's own step of the whole-tree verdict: every library and program it declares.
-            rc, s, lg = step("lean", f"bash {d}/driver.sh --on-hbox {d} lean:{p}", src, 48, 3 * 3600,
-                             env={"HBV_ROOT": str(W / "lean"), "HBV_EMITTED": "1", "HBV_LEAN_THREADS": "8", "SWARM_BUILD_INNER": "1"}, share=share)
+            for again in (False, True):
+                rc, s, lg = step("lean", f"bash {d}/driver.sh --on-hbox {d} lean:{p}", src, 48, 3 * 3600,
+                                 env={"HBV_ROOT": str(W / "lean"), "HBV_EMITTED": "1", "HBV_LEAN_THREADS": "8", "SWARM_BUILD_INNER": "1"}, share=share)
+                said = "".join(f.read_text(errors="replace") for f in d.glob("lean_*.log"))
+                ended = re.search(r"exited with code (143|137)", said) and not re.search(r"^error: \S+\.lean:\d+", said, re.M)
+                if not ended:
+                    break                                     # else the machine ended a compiler for memory: once more
             got = I.steps_of(d, c).get(f"lean:{p}") or {"status": "red", "secs": s, "peak": 0, "log": str(lg), "commit": c}
+            if ended and got["status"] == "red":
+                got["status"] = "oom"                         # no verdict on the project
             STATE["lean"][p] = got
             share()
             log(f"lean {c[:9]}: {p} {got['status']} {got['secs']} s, {len(todo) - 1} more to build")
@@ -1572,7 +1605,7 @@ def later(argv):
         raise SystemExit("check: --later needs --lane <you>, to know whom to tell")
     d = BUS / "checks"
     d.mkdir(exist_ok=True)
-    lg = d / f"{lane}-{time.strftime('%m%d-%H%M%S')}.log"
+    lg = d / f"{lane}-{time.strftime('%m%d-%H%M%S')}-{os.getpid()}.log"
     tell = ("import subprocess,sys; from pathlib import Path; lg=sys.argv[1]; r=subprocess.run(sys.argv[4:], stdout=open(lg,'w'), stderr=subprocess.STDOUT); "
             "t=[l for l in Path(lg).read_text(errors='replace').splitlines() if l.startswith('check:')][-1:]; "
             "subprocess.run(['node', sys.argv[2], 'send', '--from', 'check-desk', '--to', sys.argv[3], (' '.join(t) or 'check: no answer')[:500] + ' Log: ' + lg])")
@@ -1778,6 +1811,10 @@ def send(req, data):
         if moved.is_set():
             print("check: the second machine is free, so this goes there", flush=True)
             return send(req | {"host": "locke"}, data)
+        if p.returncode == 255 and req.get("tries", 0) < 20:    # the connection, not the check
+            print("check: the connection dropped; asking again, which takes up the same place or its answer", flush=True)
+            time.sleep(20)
+            return send(req | {"tries": req.get("tries", 0) + 1}, data)
         return lost or p.returncode
     except (KeyboardInterrupt, BrokenPipeError):
         p.stdin.close()
