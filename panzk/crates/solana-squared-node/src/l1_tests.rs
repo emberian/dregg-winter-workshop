@@ -15,6 +15,7 @@ use super::*;
 use crate::cli::{KeygenOptions, bootstrap_l1, generate_cluster_configs};
 use crate::config::load_ed25519_signing_key;
 use crate::explorer::solana::{Act, By, News, Part, Reader};
+use crate::ops;
 
 const DENIED: &str = "MissingRequiredSignature";
 const STATE: &str = "InvalidAccountData";
@@ -309,6 +310,47 @@ fn an_operator_that_is_away_keeps_its_stake() {
     assert!(l.staker(&me).unwrap().is_none());
     l.stake(bond, &[7; 4]).unwrap();
     assert_eq!(l.observe_vault().unwrap().staked, bond);
+}
+
+/// A stake comes out of a frozen vault as out of a live one, by the commands that an operator has: nothing before its time, and all of it after. And of a payment that Solana
+/// would refuse, since it leaves an address with less than an account's rent, the commands say before what is missing.
+#[test]
+fn a_stake_leaves_a_frozen_vault() {
+    let n = net();
+    let l = n.open();
+    let (bond, me) = (n.manifest.min_bond, n.manifest.operator_pubkey().unwrap());
+    let tokens = || u64_at(&l.account(&l.operator_tokens).unwrap().unwrap().data, 64).unwrap();
+    let had = tokens();
+    ops::stake(&l, &me, bond, None).unwrap();
+    assert_eq!((l.staker(&me).unwrap().unwrap().bonded, tokens()), (2 * bond, had - bond));
+    let small = 7;
+    l.deposit(small, &solana_key(&B), Some([0xD1; 32])).unwrap();
+    l.warp_slots(n.manifest.lease_slots + n.manifest.wind_slots + 1).unwrap();
+    l.execute_action(&L1Action::WindOut).unwrap();
+
+    assert!(ops::stake(&l, &me, bond, None).is_err(), "a frozen vault takes no stake");
+    assert!(ops::release(&l, &me).unwrap_err().contains("`unstake` first"));
+    assert!(ops::unstake(&l, &me, Some(3 * bond)).unwrap_err().contains("and not"));
+    assert!(ops::unstake(&l, &me, Some(bond + 1)).unwrap_err().contains("the least stake"));
+    ops::unstake(&l, &me, Some(bond)).unwrap();
+    ops::unstake(&l, &me, None).unwrap();
+    assert!(ops::unstake(&l, &me, None).unwrap_err().contains("no stake of this key"));
+    let s = l.observe_vault().unwrap();
+    assert_eq!((s.frozen, s.bonded, s.unbonding), (true, 0, 2 * bond));
+    assert!(ops::release(&l, &me).unwrap_err().contains("at risk until after slot"));
+    l.warp_slots(s.release_slot + 1 - s.slot).unwrap();
+    ops::release(&l, &me).unwrap();
+    assert_eq!(tokens(), had + bond);
+    assert!(ops::release(&l, &me).unwrap_err().contains("has no stake"));
+
+    let back = L1Action::ReclaimDeposit { index: 0, recipient: [0xD1; 32] };
+    let least = l.rpc.rent_exempt_minimum(0).unwrap();
+    assert!(ops::has_room(&l, &[0xD1; 32], small).unwrap_err().contains(&format!("send it {} first", least - small)));
+    assert!(l.execute_action(&back).is_err(), "Solana opened an address with {small} lamports");
+    l.airdrop(&[0xD1; 32], least).unwrap();
+    ops::has_room(&l, &[0xD1; 32], small).unwrap();
+    l.execute_action(&back).unwrap();
+    assert_eq!(l.balance(&[0xD1; 32]).unwrap(), least + small);
 }
 
 /// What a client that is not ours may ask, and what it is told.

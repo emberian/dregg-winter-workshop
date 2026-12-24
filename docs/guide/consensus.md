@@ -52,6 +52,13 @@ A staker that holds the lock of a batch signs that its block is the next final o
 
 A stake that leaves is at risk until the second epoch after is over. At one second a slot that can take 24 days.
 
+```sh
+solana-squared unstake --manifest network.toml --staker-key keys/operator.key     # all of it, or --amount; says the slot it is at risk until
+solana-squared release --manifest network.toml --payer-key <key> --staker <its address>
+```
+
+After that slot anybody can send `release`, which pays the token account that the staker named. Both work in a frozen vault too. `stake --amount` adds to a stake that is there, and `--behind` has it stand behind another staker. The amounts are in the token's least units.
+
 ## Sealed orders
 
 `keygen --slot-orders` has the members register keys of slot encryption. A network of many producers always has them. In a network of one sequencer they end with the first epoch: the committee hands over to itself with new keys for its votes and none for sealed orders, and from then on such an order is refused. The construction is Construction S: one short ciphertext to the whole committee, under lattice keys.

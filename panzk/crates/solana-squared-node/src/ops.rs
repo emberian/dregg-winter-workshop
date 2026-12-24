@@ -2,17 +2,18 @@
 //! What an operator, and a user without a wallet, does by hand: look over a node's configuration before it is started ([`check`]), ask the nodes and the vault
 //! how they stand, read a log, and make the calls on L1 that anybody may make, which are the ones by which everybody is paid out.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::net::{SocketAddr, TcpListener};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use clap::Subcommand;
 use dsig_solana_wire::bridge_vault::{Header, SETTLER};
-use dsig_solana_wire::claim_run::dg;
+use dsig_solana_wire::claim_run::{Reader, dg};
 use dsig_solana_wire::crossing::{SHELL_SEED, name_below};
-use dsig_solana_wire::wind_out;
 use dsig_solana_wire::ledger_run::{ACCOUNT, BACK, CALL, VALUE};
+use dsig_solana_wire::samasika::Staker;
+use dsig_solana_wire::wind_out::{self, Instance};
 use ed25519_dalek::Signer as _;
 use panzk_zkvm::solana_squared::blind_seq::Committee;
 use panzk_zkvm::solana_squared::evidence::{Exit, VkDesc};
@@ -153,6 +154,49 @@ pub enum Ops {
         #[arg(long, requires = "below")]
         below_opening: Option<PathBuf>,
     },
+    /// Add to a stake that is there, or have it stand behind another staker. The amount goes out of the staker's token account, and the stake comes back to that one.
+    Stake {
+        #[command(flatten)]
+        by: Holder,
+        /// In the token's least units. Zero changes only behind whom it stands.
+        #[arg(long)]
+        amount: u64,
+        /// The staker it stands behind from now on (default: as it was).
+        #[arg(long, value_parser = address)]
+        behind: Option<Pubkey>,
+    },
+    /// Take a stake out of the table, of a frozen vault too. It stays at risk for the vault's window, and then `release` pays it back.
+    Unstake {
+        #[command(flatten)]
+        by: Holder,
+        /// In the token's least units (default: all of it). What stays is nothing, or the vault's least bond.
+        #[arg(long)]
+        amount: Option<u64>,
+    },
+    /// Pay back what a staker took out of the table, once its time at risk is over. Anybody may: it goes to the token account that the staker named.
+    Release {
+        #[command(flatten)]
+        by: Payer,
+        #[arg(long, value_parser = address)]
+        staker: Pubkey,
+    },
+}
+
+/// A staker, who signs for its stake and pays the fees.
+#[derive(Debug, clap::Args)]
+pub struct Holder {
+    #[arg(long)]
+    manifest: PathBuf,
+    /// The key that the stake is under: the operator's (`keys/operator.key`), or a producer's.
+    #[arg(long)]
+    staker_key: PathBuf,
+}
+
+impl Holder {
+    fn open(&self) -> Result<(SolanaRpcL1Client, [u8; 32]), String> {
+        let (m, key) = (NetworkManifest::load(&self.manifest)?, Some(self.staker_key.as_path()));
+        Ok((SolanaRpcL1Client::from_manifest(&m, key, key)?, load_solana_keypair(&self.staker_key)?.pubkey().to_bytes()))
+    }
 }
 
 /// Who pays for a call on L1.
@@ -279,11 +323,19 @@ pub fn run(ops: Ops) -> Result<(), String> {
         Ops::Escape { by, address, to, signer_key, one_time_key, number, below, below_opening } => {
             escape(&by, address, to, signer_key.as_deref(), one_time_key.as_deref(), number, below.zip(below_opening.as_deref()))
         }
+        Ops::Stake { by, amount, behind } => said(by.open().and_then(|(l1, me)| stake(&l1, &me, amount, behind.map(|k| k.to_bytes())))?),
+        Ops::Unstake { by, amount } => said(by.open().and_then(|(l1, me)| unstake(&l1, &me, amount))?),
+        Ops::Release { by, staker } => said(by.open().and_then(|(_, l1)| release(&l1, &staker.to_bytes()))?),
     }
 }
 
 fn print_json(v: &Value) -> Result<(), String> {
     println!("{}", serde_json::to_string_pretty(v).map_err(|e| e.to_string())?);
+    Ok(())
+}
+
+fn said(what: String) -> Result<(), String> {
+    println!("{what}");
     Ok(())
 }
 
@@ -611,6 +663,76 @@ pub(crate) fn pay_exits<R: L1Rpc>(l1: &VaultClient<R>, header: &Header, exits: &
     })
 }
 
+/// Solana lets no transaction leave an address with less than an account's rent, and its error names neither the address nor what it lacks. So that is asked before
+/// `lamports` are sent to `to`, and before anybody signs for it. Whoever has the address puts the rest there.
+pub(crate) fn has_room<R: L1Rpc>(l1: &VaultClient<R>, to: &[u8; 32], lamports: u64) -> Result<(), String> {
+    let (has, least) = (l1.balance(to)?, l1.rpc.rent_exempt_minimum(0)?);
+    match least.saturating_sub(has.saturating_add(lamports)) {
+        0 => Ok(()),
+        lacks => Err(format!(
+            "{} has {has} lamports, and Solana opens an address with {least} or more: send it {lacks} first, and then these {lamports} can follow",
+            Pubkey::new_from_array(*to)
+        )),
+    }
+}
+
+// --- Stakes ---
+
+fn staker<R: L1Rpc>(l1: &VaultClient<R>, who: &[u8; 32]) -> Result<Staker, String> {
+    let s = l1.staker(who)?.ok_or_else(|| format!("{} has no stake in this vault", Pubkey::new_from_array(*who)))?;
+    if s.convicted { Err(format!("{} was convicted, and has lost its stake", Pubkey::new_from_array(*who))) } else { Ok(s) }
+}
+
+/// L1 moves no stake that owes for the conviction of one it stood behind. What it owes is taken now, and the stake is as it is then.
+fn nothing_owed<R: L1Rpc>(l1: &VaultClient<R>, who: &[u8; 32]) -> Result<Staker, String> {
+    let mut s = staker(l1, who)?;
+    for guilty in s.stood_behind().map(|b| b.to).collect::<BTreeSet<_>>() {
+        while l1.staker(&guilty)?.is_some_and(|h| s.owes(&h) != 0) {
+            l1.share_conviction(who, &guilty)?;
+            s = staker(l1, who)?;
+        }
+    }
+    Ok(s)
+}
+
+pub(crate) fn stake<R: L1Rpc>(l1: &VaultClient<R>, me: &[u8; 32], amount: u64, behind: Option<[u8; 32]>) -> Result<String, String> {
+    // The first stakes are `bootstrap`'s. One of somebody of whom no node knows a key to vote counts in the total and votes for nothing.
+    let s = nothing_owed(l1, me)?;
+    let to = behind.unwrap_or(s.to);
+    let units = l1.stake_behind(amount, &s.vrf, &to)?;
+    Ok(format!("{} has {} at stake, behind {} ({units} units)", Pubkey::new_from_array(*me), staker(l1, me)?.bonded, Pubkey::new_from_array(to)))
+}
+
+pub(crate) fn unstake<R: L1Rpc>(l1: &VaultClient<R>, me: &[u8; 32], amount: Option<u64>) -> Result<String, String> {
+    let (s, least) = (nothing_owed(l1, me)?, l1.observe_vault()?.min_bond);
+    let amount = amount.unwrap_or(s.bonded);
+    match s.bonded.checked_sub(amount) {
+        _ if amount == 0 => return Err("no stake of this key is in the table".into()),
+        None => return Err(format!("{} is at stake, and not {amount}", s.bonded)),
+        Some(left) if left != 0 && left < least => return Err(format!("{left} would stay, and the least stake is {least}: take out all {}, or at most {}", s.bonded, s.bonded.saturating_sub(least))),
+        Some(_) => {}
+    }
+    let units = l1.unstake(amount)?;
+    let s = staker(l1, me)?;
+    Ok(format!("{} is on its way out, at risk until after slot {}: then `release` pays it to the token account {} ({units} units)", s.unbonding, s.release, Pubkey::new_from_array(s.payout)))
+}
+
+pub(crate) fn release<R: L1Rpc>(l1: &VaultClient<R>, who: &[u8; 32]) -> Result<String, String> {
+    let (s, slot) = (nothing_owed(l1, who)?, l1.observe_vault()?.slot);
+    if s.unbonding == 0 && s.bonded != 0 {
+        return Err(format!("all {} are at stake, and none is on its way out: `unstake` first", s.bonded));
+    }
+    if slot <= s.release {
+        return Err(format!("{} is at risk until after slot {}, and this is slot {slot}", s.unbonding, s.release));
+    }
+    let payout = Pubkey::new_from_array(s.payout);
+    if s.unbonding != 0 && l1.account(&payout)?.is_none() {
+        return Err(format!("the token account {payout}, which the staker named, is closed: it has to be opened again at that address"));
+    }
+    let units = l1.release_stake(who)?;
+    Ok(format!("{} went to the token account {payout} ({units} units)", s.unbonding))
+}
+
 fn reclaim(by: &Payer, only: Option<u64>) -> Result<(), String> {
     let (_, l1) = by.open()?;
     let s = l1.observe_vault()?;
@@ -624,6 +746,9 @@ fn reclaim(by: &Payer, only: Option<u64>) -> Result<(), String> {
     each(waiting, |d| {
         // An account's record names its shell, and the shell has where it was.
         let to = if d.kind == ACCOUNT { l1.shell_address(&d.back_pubkey)? } else { d.back_pubkey };
+        if d.kind != ACCOUNT {
+            has_room(&l1, &to, d.amount).map_err(|e| format!("entry {}: {e}", d.index))?;
+        }
         let units = l1.execute_action(&L1Action::ReclaimDeposit { index: d.index, recipient: to }).map_err(|e| format!("entry {}: {e}", d.index))?;
         Ok(format!("entry {}: {} lamports, back to {} ({units} units)", d.index, d.amount, Pubkey::new_from_array(to)))
     })
@@ -653,6 +778,14 @@ fn escape(
     if by_key && recipient == at {
         return Err("name --to: the address of an account of a key is one where nobody signs on L1".into());
     }
+    // The ledger does not know whether lamports that nobody made an account of wait for a Solana key or for another one, and whoever sends them there sends them for good.
+    if to.is_none() && !by_key && l1.balance(&at)? == 0 {
+        return Err(format!(
+            "Solana has nothing at {address}. If it is the address of an account of a key, nobody can sign there and the lamports would be lost: its holder names --to and --signer-key or --one-time-key. If a Solana key signs there, say so with --to {address}"
+        ));
+    }
+    let lamports: u64 = v["lamports"].as_str().and_then(|n| n.parse().ok()).ok_or("the light client says of no lamports there")?;
+    has_room(&l1, &recipient, lamports)?;
     // Only an account of a key has a nonce. Where there is none, the lamports wait for the account that the key would have made here.
     let unmade = if by_key && v["nonce"].is_null() {
         let vk = match (signer_key, one_time_key) {
@@ -689,7 +822,7 @@ fn escape(
     } else {
         L1Action::EscapeAccount { place, recipient, escape_data, ed25519_consent, onetime_consent_run }
     })?;
-    println!("{} lamports of {address} went to {} ({units} units)", v["lamports"].as_str().unwrap_or("the"), Pubkey::new_from_array(recipient));
+    println!("{lamports} lamports of {address} went to {} ({units} units)", Pubkey::new_from_array(recipient));
     Ok(())
 }
 
@@ -707,6 +840,12 @@ fn escape_below(
     let there = hex_of(&std::fs::read_to_string(opening).map_err(|e| format!("{}: {e}", opening.display()))?)?;
     let kind = *there.get(8).ok_or("the child's opening is cut short")?;
     let recipient = to.unwrap_or(address).to_bytes();
+    // As the last batch left the child. Where proofs moved it since the freeze its opening is of a later state, and L1 alone says what is there.
+    let s = l1.observe_vault()?;
+    let child = Instance::read(&s.state, s.inbox, &mut Reader(above.get(1..).unwrap_or(&[])));
+    if let Ok(e) = child.and_then(|c| c.account(&wind_out::Went::default(), &mut Reader(&there))) {
+        has_room(l1, &recipient, e.lamports)?;
+    }
     let name = name_below(&dg(&m.vault_address()?), instance);
     let (ed25519_consent, onetime_consent_run) = match (kind, signer_key, one_time_key) {
         (wind_out::SIGNER, Some(f), None) => {
