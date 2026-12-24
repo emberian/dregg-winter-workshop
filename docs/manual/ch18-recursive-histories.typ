@@ -84,7 +84,11 @@ The first block starts at genesis. Each successor checks the previous
 proof, key, genesis, height and endpoint inside the recursive relation.
 The issuer supplies the previous count, frontier and proof frame plus
 the new witnesses. The proof serves as witness data without a native
-predecessor verdict or archive of earlier Arenas. Programs that interleave
+predecessor verdict or archive of earlier Arenas. The rows of the relation
+that check it (transcript, leaf hashes, paths, folds) are written in Rust.
+The Lean induction (`CycleSound`) takes what they establish as the six
+fields of `Residual`, and nobody has shown them for this key: that a
+receipt implies its history is tested, and not proved. Programs that interleave
 subcalls and allocation still need a separate lowering.
 
 == Eight issuers and one final verifier
