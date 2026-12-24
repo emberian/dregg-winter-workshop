@@ -103,6 +103,24 @@ node for a lone child at every level and ours carries it up, 70 nodes against
 two systems at their own settings on one task shape; it is not one system
 under two configurations.
 
+## Several threads
+
+No figure for several threads on a quiet machine was obtained. The same
+machine's other cores were shared and oversubscribed during these runs, so the
+two below say what the load allowed and not what the prover does with more
+cores: each used about 2.5 times the CPU time of the one-core run for the same
+work.
+
+| Threads | Load average | Steps, s | Fold, s | Steps and fold, s | CPU time, s (user + system) | Receiver, ms (best, median) |
+|---:|---|---:|---:|---:|---:|---|
+| 1, isolated core | 32 to 37 elsewhere | 180.4 | 324.2 | 506.0 | 436 + 46 | 29.6, 30.5 |
+| 8, shared cores | 26 to 43 | 186.0 | 325.0 | 512.1 | 1,052 + 179 | 45.8, 75.4 |
+| 16, shared cores | 44 to 80 | 650.2 | 674.5 | 1,331.9 | 1,113 + 204 | 61.9, 118.3 |
+
+In the eight-thread run a four-way node took 3.36 s in the mean against 5.36 s
+on the isolated core, and a Join 6.8 s against 4.8 s. The top receipt is 352,328
+bytes in all three runs.
+
 ## Two hash families
 
 `Dsig.Crypto.DualHashCombiner` proves what a two-family hash keeps. Under the
