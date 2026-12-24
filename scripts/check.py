@@ -31,8 +31,8 @@ How a question is answered, the first that fits:
   shared     Somebody's identical question is waiting or running: one run, both read it.
   together   Several lanes wait for a type check of the same crate with changes to different files: one run with all of
              them; only when that is red does each go by itself.
-  run        In a private copy-on-write view of the newest snapshot, in turn: three file and type checks and three tests
-             or commands at once. Short ones first, the lanes ember named critical before others (`critical`), a lane that
+  run        In a private copy-on-write view of the newest snapshot, in turn: three short questions and four long ones
+             at once (two while the integrator emits), by what each took before. The shorter first, the lanes ember named critical before others (`critical`), a lane that
              asks the same thing over and over last, and a minute of waiting counts as a minute less to run, so
              everybody's turn comes. You are told your place and an estimate; if you leave, the place is kept for fifteen
              minutes, and asking the same again takes it up. A newer version of your own question replaces the older one.
@@ -189,12 +189,18 @@ def anon_gb(v):
         return 0.0
 
 
-CAP = {"quick": 3, "long": 3}                                 # at once: file and type checks; tests and commands
+def places(kind):
+    """How many run at once: short ones, long ones; fewer of these while the integrator emits."""
+    return 3 if kind == "quick" else 2 if emitting() else 4
+
+
 KEEP_S = 900                                                  # a question whose caller went away keeps its place this long
 
 
 def kind_of(req):
-    return "quick" if req["do"] in ("lean", "cargo") else "long"
+    """Short or long, by what this question took before; one never asked, by what it is."""
+    quick = req["do"] in ("lean", "cargo")
+    return "quick" if req.get("est", 60 if quick else 300) <= (240 if quick else 90) else "long"
 
 
 def history(hours=24):
@@ -329,12 +335,22 @@ def serve():
         print(f"check: {req['lane']} has asked this {req['again']} times in half an hour ({len(half)} checks in all)" + ("; it goes last now" if req["again"] >= 3 and not req["critical"] else "")
               + ". Every log is kept: read the last one whole and trace the change through before the next run.", flush=True)
 
+    return at_the_desk(v, req, alive.fileno())
+
+
+def resume(v, lock):
+    """A waiting ticket after this file was replaced: the same process, place, caller and lock, with the new rules."""
+    return at_the_desk(Path(v), json.loads((Path(v) / "req.json").read_text()), int(lock))
+
+
+def at_the_desk(v, req, lock):
     def hang_up():
-        while inp.read(4096):
-            pass
-        req["left"] = time.time()
+        with contextlib.suppress(OSError):
+            while os.read(0, 4096):
+                pass
+        req["left"] = req["left"] or time.time()
     threading.Thread(target=hang_up, daemon=True).start()
-    res = wait_turn(v, req)
+    res = wait_turn(v, req, lock)
     if isinstance(res, dict):                                 # answered without a run of its own
         say(req, res)
     else:
@@ -356,10 +372,17 @@ def plain(req, text):
         f.write(text + "\n")
 
 
-def wait_turn(v, req):
+def wait_turn(v, req, lock):
     """Until this ticket may run (None), or has an answer (its result)."""
     kind, said, held, patience, gone = kind_of(req), 0, "", time.time() + 900, False
+    rules = (CODE / "check.py").stat().st_mtime
     while True:
+        if (CODE / "check.py").stat().st_mtime != rules and not req["leader"]:
+            time.sleep(1)                                     # the copy may still be under way
+            put(v, req)
+            sys.stdout.flush()
+            os.set_inheritable(lock, True)
+            os.execv(sys.executable, [sys.executable, "-I", str(CODE / "check.py"), "_resume", REPO, str(v), str(lock)])
         o = observed(req, req["names"]) if time.time() < patience and held in ("", "soon") else None
         if isinstance(o, tuple):
             st, c, when, remark = o
@@ -398,7 +421,7 @@ def wait_turn(v, req):
                 avail = int(re.search(r"MemAvailable: +(\d+)", Path("/proc/meminfo").read_text())[1]) / 2**20
                 arc = int(re.search(r"^size +\d+ +(\d+)", Path("/proc/spl/kstat/zfs/arcstats").read_text(), re.M)[1]) / 2**30
                 room = avail + max(0, arc - 16) > (6 if kind == "quick" else 14)
-                why = "soon" if o == "soon" else "line" if pos or len(busy) >= CAP[kind] else "" if room else "memory"
+                why = "soon" if o == "soon" else "line" if pos or len(busy) >= places(kind) else "" if room else "memory"
                 if not why and req["left"]:
                     why = "nobody listens"
                 if not why:
@@ -424,14 +447,24 @@ def wait_turn(v, req):
             req["why"].append(why)
         if why in ("same", "together"):
             lead = req["leader"]
-            print(f"check: ticket {lead} is asked the same and runs for both; its output:" if why == "same" else f"check: tried together with other lanes' changes to this crate, in ticket {lead}:", flush=True)
-            follow_log(lead, lambda: answer_of(lead) or not any((w / f"dwwcheck-{lead}").exists() for w in VIEWS.parent.iterdir()))
+            def over():
+                return answer_of(lead) or not any((w / f"dwwcheck-{lead}").exists() for w in VIEWS.parent.iterdir())
+            if why == "same":
+                print(f"check: ticket {lead} is asked the same and runs for both; its output:", flush=True)
+                follow_log(lead, over)
+            else:                                             # its output is not shown: a red there may be another lane's
+                print(f"check: being tried together with other lanes' changes to this crate, in ticket {lead}", flush=True)
+                while not over():
+                    time.sleep(0.5)
             res = answer_of(lead)
             if res and res["status"] in ("green", "red", "timeout", "oom") and (why == "same" or res.get("together")):
-                plain(req, f"check: answered by ticket {lead}: {res['status']}")
+                text = f"check: {res['status']} in {res['secs']} s against {res['commit'][:9]}, by ticket {lead}" + ("" if why == "same" else ", with other lanes' files laid beside yours; if yours need theirs, land after them")
+                plain(req, text)
+                if why == "together":
+                    print(text, flush=True)
                 return finish(req, res | {"quiet": True}, "shared" if why == "same" else "together")
             if why == "together":
-                print("check: the run together was red, so this one goes by itself", flush=True)
+                print("check: the run together was red, which says nothing about yours yet: it goes by itself now", flush=True)
             req["leader"], req["alone"], held = None, req["alone"] or why == "together", ""
             put(v, req)
             continue
@@ -443,8 +476,8 @@ def wait_turn(v, req):
                 print("check: this is about main itself, and the follower is building the tip now: the answer comes from that build", flush=True)
             else:
                 left = sum(min(r["est"], 1800) for r in line[:pos]) + sum(max(20, r["est"] - (time.time() - r["began"])) for r in busy)
-                print(f"check: number {pos + 1} of {len(line)} in line ({len(busy)} of {CAP[kind]} running{', the box is short of memory' if why == 'memory' else ''}); about "
-                      f"{max(1, round(left / CAP[kind] / 60))} min, then about {max(1, round(req['est'] / 60))} to run. Keeps its place for {KEEP_S // 60} min if you leave: ask the same again to come back to it", flush=True)
+                print(f"check: number {pos + 1} of {len(line)} in line ({len(busy)} of {places(kind)} running{', the box is short of memory' if why == 'memory' else ''}); about "
+                      f"{max(1, round(left / places(kind) / 60))} min, then about {max(1, round(req['est'] / 60))} to run. Keeps its place for {KEEP_S // 60} min if you leave: ask the same again to come back to it", flush=True)
         time.sleep(1.5)
 
 
@@ -770,7 +803,15 @@ def keep_state():
         (W / "state.json.new").replace(W / "state.json")
 
 
-ONE = threading.Lock()                                        # the follower builds one thing at a time
+ONE = threading.Lock()                                        # the follower builds one thing at a time while the integrator emits
+
+
+def emitting():
+    """The integrator's emission, for which every batch waits, is running."""
+    try:
+        return "emit" in json.loads((I.LOOP / "now.json").read_text())["now"].get("lean", ["", ""])[1]
+    except (OSError, ValueError):
+        return False
 
 
 def step(name, cmd, cwd, mem, limit_s, weight=200, env=None, share=None):
@@ -783,11 +824,11 @@ def step(name, cmd, cwd, mem, limit_s, weight=200, env=None, share=None):
     while min(free_gb("/"), free_gb(W)) < FLOOR_GB:
         log(f"{name}: waiting, {free_gb('/')} GB free on /, {free_gb(W)} in the image")
         time.sleep(60)
-    if LEAVING:
-        time.sleep(3600)
     argv = scope(f"dwwfollow-{name}-{os.getpid()}-{int(t0)}", mem, limit_s, weight,
                  as_user(["env", "-i", *(f"{k}={x}" for k, x in e.items()), "bash", "-c", f"cd {shlex.quote(str(cwd))} && {cmd}"]))
-    with ONE, open(lg, "w") as out:
+    with ONE if emitting() else contextlib.nullcontext(), open(lg, "w") as out:
+        if LEAVING:                                           # one that waited for its turn does not start on the way out
+            time.sleep(3600)
         t0 = time.time()
         p = subprocess.Popen(argv, stdout=out, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, start_new_session=True)
         while True:
@@ -963,11 +1004,7 @@ def follow():
         threading.Thread(target=f, args=a, daemon=True).start()
     last, swept = None, 0
     while True:
-        # Every batch waits for the integrator's emission, so while it runs the service gives way.
-        try:
-            now = "emit" in json.loads((I.LOOP / "now.json").read_text())["now"].get("lean", ["", ""])[1]
-        except (OSError, ValueError):
-            now = False
+        now = emitting()                                      # then the service gives way
         if now != last and not REPO:
             last = now
             subprocess.run(["sudo", "-n", "systemctl", "set-property", "--runtime", SLICE, f"CPUWeight={30 if now else 100}", f"CPUQuota={600 if now else 1200}%"])
@@ -1270,7 +1307,7 @@ if __name__ == "__main__":
         sys.exit(0)
     if cmd == "status":
         sys.exit(max(subprocess.run([*SSH, f"python3 -I {CODE}/check.py _status {r}"]).returncode for r in ("", *OTHERS)))
-    f = {"_serve": serve, "_work": work, "_follow": follow, "_status": status, "_setup": setup, "_show": show, "_log": dispatch_log, "_critical": critical, "deploy": deploy, "stop": stop}.get(cmd)
+    f = {"_serve": serve, "_resume": resume, "_work": work, "_follow": follow, "_status": status, "_setup": setup, "_show": show, "_log": dispatch_log, "_critical": critical, "deploy": deploy, "stop": stop}.get(cmd)
     if f:
         if cmd.startswith("_"):
             serve_repo(more.pop(0) if more and more[0] in ("", *OTHERS) else "")
