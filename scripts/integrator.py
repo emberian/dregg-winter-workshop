@@ -270,7 +270,7 @@ def available_gb():
 STARTING, STARTED = threading.Lock(), []     # (when, GB, scope) of the steps that run on forge
 AHEAD = {}                   # scope -> since when a build or a request waits for memory on forge: nothing else begins there for so long
 AHEAD_S = 90                 # but no longer than this, for other tenants may hold what it waits for
-SMALL_GB = 2                 # and nothing that takes no more than this waits for them: on 2026-12-24 a dozen requests in a row held a batch to ten gates in six minutes
+SMALL_GB = 1                 # and nothing that takes no more than this waits for them: on 2026-12-24 a dozen requests in a row held a batch to ten gates in six minutes
 GAVE_WAY = set()             # scopes the guard ended, not a limit of their own
 LIGHT = set()                # scopes of the batch's own runs that have begun on forge: LIGHT_JOBS at most. One that waits for memory holds no place:
                              # on 2026-12-24 five that wanted 6 GB each stood in all five, with three hundred small gates behind them
@@ -359,7 +359,7 @@ def step_once(who, name, cmd, logf, mem, limit, cwd, env, slot, jobs, weight, un
             else:
                 doing(who, f"waiting: {avail} GB of memory to give on the machine, {want} wanted")
             time.sleep(2 if asked else 10)
-    if was and NOW.get(who) != was and not was[1].startswith("waiting"):      # it waited, and now runs: say again what it does
+    if was and who != "tests" and NOW.get(who) != was and not was[1].startswith("waiting"):      # it waited, and now runs: say again what it does
         doing(who, was[1])
     logf.parent.mkdir(parents=True, exist_ok=True)
     inner = ('cg=/sys/fs/cgroup$(cut -d: -f3 /proc/self/cgroup); '
