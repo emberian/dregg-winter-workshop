@@ -303,9 +303,9 @@ fn what_keys_say_leaves_no_claims() {
     assert_ne!(step.outs[1..5], [0; 4]);
     assert_eq!(s.outs[1..5], [0; 4]);
     assert_eq!((s.pre_root, s.settled_root, s.outs[0], &s.outs[5..]), (step.pre_root, step.settled_root, step.outs[0], &step.outs[5..]));
-    // Both accounts have the next key, and the one of several paid.
+    // Both accounts have the next key and the first nonce of its generation, and the one of several paid.
     let key = |a: &Root| c.ledger().get(a).and_then(Account::as_vk).map(|v| (narrow(&v.vk).unwrap(), v.nonce));
-    assert_eq!((key(&SEVERAL), key(&ONE)), (Some((k.next.vk(), 2)), Some((k.next.vk(), 2))));
+    assert_eq!((key(&SEVERAL), key(&ONE)), (Some((k.next.vk(), 1 << KEY_DEPTH)), Some((k.next.vk(), 1 << KEY_DEPTH))));
 }
 
 /// Such a batch is one proof. Its receiver holds the root before and what the batch took in, and checks nothing else: the step's own proof of it would state four
@@ -415,13 +415,13 @@ fn a_member_does_not_sign_for_all() {
     // The chain alone is a tree: what comes before the last member on the left, the half on the right.
     let before = chain_from([13, 2, 0, 0], &members[..1]);
     let number = 1 << (KEY_DEPTH - 1) | 5;
-    let under = |sib: Root| Signature { path: [&s.path[..KEY_DEPTH - 1], &[sib][..]].concat(), ..s.clone() };
+    let under = |nonce: u64, sib: Root| Signature { nonce, path: [&s.path[..KEY_DEPTH - 1], &[sib][..]].concat(), ..s.clone() };
     assert_eq!(h(before, half), members_digest(2, &members));
-    assert!(sig_ok(&members_digest(2, &members), number, &m, &under(before)));
+    assert!(sig_ok(&members_digest(2, &members), number, &m, &under(number, before)));
     // The key is not, with that sibling or with any of its own.
     let key = key_of_several(2, &members).unwrap();
     for sib in [before, members_digest(2, &members), [15, 0, 0, 0], half] {
-        assert!((0..1 << KEY_DEPTH).all(|n| !sig_ok(&key, n, &m, &under(sib))));
+        assert!((0..1 << KEY_DEPTH).all(|n| !sig_ok(&key, n, &m, &under(n, sib))));
     }
 }
 
