@@ -819,7 +819,7 @@ of `rowsG` (`rowsL`) find known what they read, and what the check found is `Acc
 theorem rows_vals {E : Env} {I : Bytes} {sv : Step → VSt → VSt} (hsv : FlatSV E I sv) (p : Plan) (s : Begun) (dig : List UInt8)
     (β : Ext) (C N : Nat) (σ0 σ : VSt) (hN : RoomA N) (hroom : N + 24 * rowsRooms p ≤ input)
     (hO : RoomA s.one) (hOn : s.one + 24 ≤ N) (hZ : RoomA s.naught) (hZn : s.naught + 24 ≤ N) (hB : RoomA s.beta)
-    (hBn : s.beta + 24 ≤ N) (hC : RoomA C) (hCn : C + 24 ≤ N) (hCO : C ≠ s.one) (hCZ : C ≠ s.naught) (hCB : C ≠ s.beta)
+    (hBn : s.beta + 24 ≤ N) (hC : RoomA C) (hCn : C + 24 ≤ N) (hCO : C ≠ s.one) (hCZ : C ≠ s.naught)
     (hfit : rowsAddr p + 24 * (4 * p.k + 20) ≤ 2 ^ 64)
     (hd : σ0.dig = dig) (vone : σ0.elts s.one = some (natToRing 1)) (vZ : σ0.elts s.naught = some (natToRing 0))
     (vB : σ0.elts s.beta = some β) (hσ : runS sv (rowsL p s proofAt C N) σ0 = σ) : RowsVals p I dig β N C σ0 σ := by
@@ -924,6 +924,355 @@ theorem rows_vals {E : Env} {I : Bytes} {sv : Step → VSt → VSt} (hsv : FlatS
       rw [back _ (by omega), thruC _ (Or.inl hx') h2 (by omega) h3, frB _ (by omega), frA _ (by omega)]
     · rw [back _ (by omega), thruC _ (Or.inr hx') h2 (by omega) h3, frB _ (by omega), frA _ (by omega)]
 
+/-! ## The public rows: the code -/
+
+/-- The section of `mainG` from the public rows at `ξ` and `β` to `pub`: `γ`, the table `eq(ξ, ·)`, the 39 words of the statement into
+three columns, and their combination by `1, β^128, β^256`. It returns the rooms of `γ` and of `pub`. -/
+def pubG (xi powers b128 b256 : Nat) : Gen (Nat × Nat) := do
+  let gamma ← room 1
+  challengeTo gamma
+  let eqxi ← eqTableNew xi 4
+  let columns ← room 3
+  for i in [0:3] do copyTo (columns + 24 * i) (eqxi + 24 * i)
+  let bits ← room 1
+  for j in [0:statementWords] do
+    put (.word bits (statementAt + 8 * j) powers)
+    mulAddTo (columns + 24 * (j % 3)) (eqxi + 24 * (3 + j / 3)) bits
+  let pub ← comb3New b128 b256 columns (columns + 24) (columns + 48)
+  return (gamma, pub)
+
+/-- The loop over the words: word `j` at `β` to `Bt`, then into column `j % 3` by `eq(ξ, 3 + j / 3)`. -/
+def pubLoopL (Cl Ex Bt P m : Nat) : List Step :=
+  (List.range m).flatMap fun j => [.word Bt (statementAt + 8 * j) P, .op .mulAdd (Cl + 24 * (j % 3)) (Ex + 24 * (3 + j / 3)) Bt]
+
+/-- The steps `pubG` makes. -/
+def pubL (X P B128 B256 N : Nat) : List Step :=
+  [.challenge N, .eqTable (N + 24) X 4] ++ (List.range 3).flatMap (fun j => [.copy (N + 408 + 24 * j) (N + 24 + 24 * j)]) ++
+    pubLoopL (N + 408) (N + 24) (N + 480) P statementWords ++
+    [.copy (N + 504) (N + 408), .op .mulAdd (N + 504) B128 (N + 408 + 24), .op .mulAdd (N + 504) B256 (N + 408 + 48)]
+
+theorem pubG_makes (m : Bool) (xi powers b128 b256 N : Nat) :
+    Makes m (pubG xi powers b128 b256) N (N, N + 504) (pubL xi powers b128 b256 N) 22 := by
+  unfold pubG
+  have h16 : (2 : Nat) ^ 4 = 16 := rfl
+  refine makes_congr (
+    makes_bind (N + 24) (makes_room m N 1) (by omega) <|
+    makes_bind0 (makes_put m _ _) <|
+    makes_bind (N + 408) (makes_eqTableNew m (N + 24) xi 4) (by rw [h16]) <|
+    makes_bind (N + 480) (makes_room m (N + 408) 3) (by omega) <|
+    makes_bind0 (makes_forIn_range0 m 0 3 _ (N + 480) (fun j => [.copy (N + 408 + 24 * (0 + j)) (N + 24 + 24 * (0 + j))])
+      (fun j _ => makes_bind0 (makes_put m _ _) (makes_pure m _ _))) <|
+    makes_bind (N + 504) (makes_room m (N + 480) 1) (by omega) <|
+    makes_bind0 (makes_forIn_range0 m 0 statementWords _ (N + 504) (fun j => [.word (N + 480) (statementAt + 8 * (0 + j)) powers,
+        .op .mulAdd (N + 408 + 24 * ((0 + j) % 3)) (N + 24 + 24 * (3 + (0 + j) / 3)) (N + 480)])
+      (fun j _ => makes_bind0 (makes_put m _ _) (makes_bind0 (makes_put m _ _) (makes_pure m _ _)))) <|
+    makes_bind (N + 528) (makes_comb3New m (N + 504) _ _ _ _ _) (by omega) <|
+    makes_pure m _ _) ?_ ?_
+  · simp only [pubL, pubLoopL, Nat.zero_add, Nat.sub_zero, List.append_assoc, List.cons_append, List.nil_append, List.append_nil,
+      List.singleton_append]
+  · rw [h16]
+
+/-! ## The public rows: the values -/
+
+/-- The statement's 39 words, as numbers. -/
+def stmtOf (I : Bytes) : List Nat :=
+  (List.range statementWords).map fun j => (SolanaLift.Asm.get64 I (adr (statementAt + 8 * j))).toNat
+
+/-- Word `j` of the statement at `β`: the sum of the powers of `β` at its set bits. -/
+def wordV (I : Bytes) (β : Ext) (j : Nat) : Ext :=
+  sumTo (fun u => if (SolanaLift.Asm.get64 I (adr (statementAt + 8 * j))).toNat.testBit u then ringPow β u else CommRingOps.zero) 64
+
+/-- The columns after `j` words: column `e` holds `g e` and, for each word `j' < j` in it, `g (3 + j' / 3)` times the word. -/
+def colAcc (g W : Nat → Ext) (e : Nat) : Nat → Ext
+  | 0 => g e
+  | j + 1 => if j % 3 = e then CommRingOps.add (colAcc g W e j) (CommRingOps.mul (g (3 + j / 3)) (W j)) else colAcc g W e j
+
+theorem colAcc_succ (g W : Nat → Ext) (e j : Nat) : colAcc g W e (j + 1) =
+    if j % 3 = e then CommRingOps.add (colAcc g W e j) (CommRingOps.mul (g (3 + j / 3)) (W j)) else colAcc g W e j := rfl
+
+theorem pubLoop_val {E : Env} {I : Bytes} {sv : Step → VSt → VSt} (hsv : FlatSV E I sv) (Cl Ex P : Nat) (β : Ext) (g : Nat → Ext)
+    (hCl : heap + 128 ≤ Cl) (hroom : Cl + 96 ≤ input) (hEx : Ex + 24 * 16 ≤ Cl) (hP : P + 24 * 64 ≤ Cl) :
+    ∀ (m : Nat) (σ σ' : VSt), runS sv (pubLoopL Cl Ex (Cl + 72) P m) σ = σ' → m ≤ 39 →
+      (∀ u, u < 64 → σ.elts (P + 24 * u) = some (ringPow β u)) → (∀ t, t < 16 → σ.elts (Ex + 24 * t) = some (g t)) →
+      (∀ e, e < 3 → σ.elts (Cl + 24 * e) = some (g e)) →
+      (∀ e, e < 3 → σ'.elts (Cl + 24 * e) = some (colAcc g (wordV I β) e m)) ∧
+      (∀ x, x + 24 ≤ Cl ∨ Cl + 96 ≤ x → σ'.elts x = σ.elts x) ∧
+      (σ.ok → σ'.ok) ∧ σ'.facts = σ.facts ∧ σ'.dig = σ.dig ∧ σ'.pool = σ.pool
+  | 0, σ, σ', hσ, _, _, _, hc => by
+    subst hσ
+    exact ⟨hc, fun _ _ => rfl, id, rfl, rfl, rfl⟩
+  | m + 1, σ, σ', hσ, hm, hp, ht, hc => by
+    obtain ⟨c0, x0, o0, f0, d0, p0⟩ := pubLoop_val hsv Cl Ex P β g hCl hroom hEx hP m σ _ rfl (by omega) hp ht hc
+    have hL : pubLoopL Cl Ex (Cl + 72) P (m + 1) = pubLoopL Cl Ex (Cl + 72) P m ++
+        [.word (Cl + 72) (statementAt + 8 * m) P, .op .mulAdd (Cl + 24 * (m % 3)) (Ex + 24 * (3 + m / 3)) (Cl + 72)] := by
+      simp [pubLoopL, List.range_succ, List.flatMap_append]
+    rw [hL, runS_append] at hσ
+    repeat rw [runS_flat hsv _ _ _ rfl] at hσ
+    simp only [runS_nil] at hσ
+    generalize runS sv (pubLoopL Cl Ex (Cl + 72) P m) σ = σ0 at hσ c0 x0 o0 f0 d0 p0
+    have hst : statementAt = input + 160 := rfl
+    have hie := input_eq
+    have pw : ∀ u, u < 64 → σ0.elts (P + 24 * u) = some (ringPow β u) := fun u hu => by rw [x0 _ (by omega)]; exact hp u hu
+    obtain ⟨e1, x1, o1, f1, d1, p1⟩ := word_put E I (Cl + 72) (statementAt + 8 * m) P σ0
+    generalize Step.val1 E I (.word (Cl + 72) (statementAt + 8 * m) P) σ0 = σ1 at hσ e1 x1 o1 f1 d1 p1
+    have hw : sumTo (fun j => if (SolanaLift.Asm.get64 I (adr (statementAt + 8 * m))).toNat.testBit j then σ0.val (P + 24 * j)
+        else CommRingOps.zero) 64 = wordV I β m := by
+      unfold wordV
+      apply sumTo_congr
+      intro u hu
+      rw [VSt.val_of _ (pw u hu)]
+    rw [hw] at e1
+    have hmd : m % 3 < 3 := Nat.mod_lt _ (by omega)
+    have hq : 3 + m / 3 < 16 := by omega
+    have cd : σ1.elts (Cl + 24 * (m % 3)) = some (colAcc g (wordV I β) (m % 3) m) := by
+      rw [x1 _ (by omega)]; exact c0 _ hmd
+    have ta : σ1.elts (Ex + 24 * (3 + m / 3)) = some (g (3 + m / 3)) := by
+      rw [x1 _ (by omega), x0 _ (by omega)]; exact ht _ hq
+    obtain ⟨e2, x2, o2, f2, d2, p2⟩ := op_put E I .mulAdd (Cl + 24 * (m % 3)) (Ex + 24 * (3 + m / 3)) (Cl + 72) σ1
+    rw [hσ] at e2 x2 o2 f2 d2 p2
+    simp only [FOp.val, VSt.val_of _ cd, VSt.val_of _ ta, VSt.val_of _ e1] at e2
+    refine ⟨fun e he => ?_, fun x hx => ?_, fun h => ?_, by rw [f2, f1, f0], by rw [d2, d1, d0], by rw [p2, p1, p0]⟩
+    · rw [colAcc_succ]
+      by_cases hem : m % 3 = e
+      · subst hem
+        rw [e2, if_pos rfl]
+      · rw [if_neg hem, x2 _ (by omega), x1 _ (by omega)]
+        exact c0 e he
+    · rw [x2 _ (by omega), x1 _ (by omega)]
+      exact x0 x hx
+    · have s1 := o1.mpr ⟨o0 h, by unfold Room; omega, by omega, by omega, fun j hj => VSt.has_of _ (pw j hj)⟩
+      exact o2.mpr ⟨s1, by unfold Room; omega, VSt.has_of _ ta, VSt.has_of _ e1, fun _ => VSt.has_of _ cd,
+        Or.inr (by unfold SepN; omega), Or.inr (by unfold SepN; omega)⟩
+
+/-! ## The public rows at `ξ` and `β` are `pubE` -/
+
+theorem sumTo_succ' (f : Nat → Ext) (n : Nat) : sumTo f (n + 1) = CommRingOps.add (sumTo f n) (f n) := rfl
+
+theorem sumTo_split' (f : Nat → Ext) (a : Nat) : ∀ b, sumTo f (a + b) = CommRingOps.add (sumTo f a) (sumTo (fun i => f (a + i)) b)
+  | 0 => (add_zero _).symm
+  | b + 1 => by
+    rw [← Nat.add_assoc, sumTo_succ', sumTo_split' f a b, sumTo_succ', add_assoc]
+
+theorem colAcc_three (g W : Nat → Ext) (e : Nat) (he : e < 3) :
+    ∀ m, colAcc g W e (3 * m) = CommRingOps.add (g e) (sumTo (fun i => CommRingOps.mul (g (3 + i)) (W (3 * i + e))) m)
+  | 0 => (add_zero _).symm
+  | m + 1 => by
+    have ih := colAcc_three g W e he m
+    rw [show 3 * (m + 1) = 3 * m + 2 + 1 by omega, colAcc_succ, colAcc_succ, colAcc_succ, sumTo_succ', ih,
+      show (3 * m + 2) % 3 = 2 by omega, show (3 * m + 1) % 3 = 1 by omega, show (3 * m) % 3 = 0 by omega,
+      show (3 * m + 2) / 3 = m by omega, show (3 * m + 1) / 3 = m by omega, show (3 * m) / 3 = m by omega]
+    rcases (by omega : e = 0 ∨ e = 1 ∨ e = 2) with rfl | rfl | rfl
+    · rw [if_neg (by decide), if_neg (by decide), if_pos rfl, add_assoc]
+      rfl
+    · rw [if_neg (by decide), if_pos rfl, if_neg (by decide), add_assoc]
+    · rw [if_pos rfl, if_neg (by decide), if_neg (by decide), add_assoc]
+
+theorem sum3_lin (g W : Nat → Ext) (c d : Ext) : ∀ n,
+    sumTo (fun i => CommRingOps.mul (g (3 + i)) (CommRingOps.add (W (3 * i + 0))
+      (CommRingOps.add (CommRingOps.mul c (W (3 * i + 1))) (CommRingOps.mul d (W (3 * i + 2)))))) n =
+    CommRingOps.add (sumTo (fun i => CommRingOps.mul (g (3 + i)) (W (3 * i + 0))) n)
+      (CommRingOps.add (CommRingOps.mul c (sumTo (fun i => CommRingOps.mul (g (3 + i)) (W (3 * i + 1))) n))
+        (CommRingOps.mul d (sumTo (fun i => CommRingOps.mul (g (3 + i)) (W (3 * i + 2))) n)))
+  | 0 => by
+    show (CommRingOps.zero : Ext) = CommRingOps.add CommRingOps.zero (CommRingOps.add (CommRingOps.mul c CommRingOps.zero)
+      (CommRingOps.mul d CommRingOps.zero))
+    field_alg
+  | n + 1 => by
+    rw [sumTo_succ', sumTo_succ', sumTo_succ', sumTo_succ', sum3_lin g W c d n]
+    generalize sumTo (fun i => CommRingOps.mul (g (3 + i)) (W (3 * i + 0))) n = A
+    generalize sumTo (fun i => CommRingOps.mul (g (3 + i)) (W (3 * i + 1))) n = B
+    generalize sumTo (fun i => CommRingOps.mul (g (3 + i)) (W (3 * i + 2))) n = C
+    field_alg
+
+theorem bits_evN (β : Ext) (w : Nat) : Dsig.Crypto.DovetailBitLift.evN β (PanZk.Zkvm.LastProofSteps.bitsOf w) =
+    sumTo (fun u => if w.testBit u then ringPow β u else CommRingOps.zero) 64 := by
+  unfold PanZk.Zkvm.LastProofSteps.bitsOf
+  rw [Dsig.LastProof.evN_range]
+  apply sumTo_congr
+  intro u _
+  cases w.testBit u
+  · show CommRingOps.mul (ringPow β u) (natToRing 0) = _
+    exact mul_zero _
+  · show CommRingOps.mul (ringPow β u) (natToRing 1) = _
+    rw [natToRing_one]
+    exact mul_one _
+
+theorem stmt_getD (I : Bytes) (j : Nat) (hj : j < 39) :
+    (stmtOf I).getD j 0 = (SolanaLift.Asm.get64 I (adr (statementAt + 8 * j))).toNat := by
+  simp [stmtOf, statementWords, List.getD_eq_getElem?_getD, hj]
+
+/-- Public row `3 + i` at `β`: the three words of statement row `i`. -/
+theorem pub_row (β : Ext) (I : Bytes) (i : Nat) (hi : i < 13) :
+    Dsig.Crypto.DovetailBitLift.evN β (Dsig.LastProof.kron (PanZk.Zkvm.LastProofSteps.pubOf (stmtOf I) (3 + i)).get) =
+      CommRingOps.add (wordV I β (3 * i + 0)) (CommRingOps.add (CommRingOps.mul (ringPow β 128) (wordV I β (3 * i + 1)))
+        (CommRingOps.mul (ringPow β 256) (wordV I β (3 * i + 2)))) := by
+  rw [show PanZk.Zkvm.LastProofSteps.pubOf (stmtOf I) (3 + i) = ⟨PanZk.Zkvm.LastProofSteps.bitsOf ((stmtOf I).getD (3 * i) 0),
+    PanZk.Zkvm.LastProofSteps.bitsOf ((stmtOf I).getD (3 * i + 1) 0), PanZk.Zkvm.LastProofSteps.bitsOf ((stmtOf I).getD (3 * i + 2) 0)⟩
+    by rw [Nat.add_comm]; rfl]
+  rw [Dsig.LastProof.evN_kron _ _ (by simp [Dsig.LastProof.Limbs.get, PanZk.Zkvm.LastProofSteps.bitsOf])
+    (by simp [Dsig.LastProof.Limbs.get, PanZk.Zkvm.LastProofSteps.bitsOf])]
+  simp only [Dsig.LastProof.Limbs.get]
+  rw [bits_evN, bits_evN, bits_evN, stmt_getD I _ (by omega), stmt_getD I _ (by omega), stmt_getD I _ (by omega)]
+  rfl
+
+theorem sumTo_16 (F : Nat → Ext) : sumTo F 16 = CommRingOps.add (sumTo F 3) (sumTo (fun i => F (3 + i)) 13) :=
+  sumTo_split' F 3 13
+
+/-- **The program's public rows are `pubE`**: the three columns by `1, β^128, β^256`. -/
+theorem pub_eq (β : Ext) (ξs : List Ext) (I : Bytes) :
+    CommRingOps.add (CommRingOps.add (colAcc (eqTab ξs) (wordV I β) 0 39)
+        (CommRingOps.mul (ringPow β 128) (colAcc (eqTab ξs) (wordV I β) 1 39)))
+      (CommRingOps.mul (ringPow β 256) (colAcc (eqTab ξs) (wordV I β) 2 39)) =
+    Dsig.LastProof.pubE β ξs (PanZk.Zkvm.LastProofSteps.pubOf (stmtOf I)) := by
+  rw [show (39 : Nat) = 3 * 13 from rfl, colAcc_three _ _ 0 (by omega), colAcc_three _ _ 1 (by omega),
+    colAcc_three _ _ 2 (by omega)]
+  have hf : ∀ i, i < 13 → CommRingOps.mul (eqTab ξs (3 + i))
+      (Dsig.Crypto.DovetailBitLift.evN β (Dsig.LastProof.kron (PanZk.Zkvm.LastProofSteps.pubOf (stmtOf I) (3 + i)).get)) =
+      CommRingOps.mul (eqTab ξs (3 + i)) (CommRingOps.add (wordV I β (3 * i + 0))
+        (CommRingOps.add (CommRingOps.mul (ringPow β 128) (wordV I β (3 * i + 1)))
+          (CommRingOps.mul (ringPow β 256) (wordV I β (3 * i + 2))))) := fun i hi => by rw [pub_row β I i hi]
+  have e0 : Dsig.Crypto.DovetailBitLift.evN β (Dsig.LastProof.kron (PanZk.Zkvm.LastProofSteps.pubOf (stmtOf I) 0).get) =
+      CommRingOps.add (CommRingOps.add (natToRing 1) (CommRingOps.mul β CommRingOps.zero))
+        (CommRingOps.add (CommRingOps.mul (ringPow β 128) CommRingOps.zero) (CommRingOps.mul (ringPow β 256) CommRingOps.zero)) := by
+    rw [Dsig.LastProof.evN_kron _ _ (by simp [PanZk.Zkvm.LastProofSteps.pubOf, Dsig.LastProof.Limbs.get])
+      (by simp [PanZk.Zkvm.LastProofSteps.pubOf, Dsig.LastProof.Limbs.get])]
+    rfl
+  have e1 : Dsig.Crypto.DovetailBitLift.evN β (Dsig.LastProof.kron (PanZk.Zkvm.LastProofSteps.pubOf (stmtOf I) 1).get) =
+      CommRingOps.add CommRingOps.zero
+        (CommRingOps.add (CommRingOps.mul (ringPow β 128) (CommRingOps.add (natToRing 1) (CommRingOps.mul β CommRingOps.zero)))
+          (CommRingOps.mul (ringPow β 256) CommRingOps.zero)) := by
+    rw [Dsig.LastProof.evN_kron _ _ (by simp [PanZk.Zkvm.LastProofSteps.pubOf, Dsig.LastProof.Limbs.get])
+      (by simp [PanZk.Zkvm.LastProofSteps.pubOf, Dsig.LastProof.Limbs.get])]
+    rfl
+  have e2 : Dsig.Crypto.DovetailBitLift.evN β (Dsig.LastProof.kron (PanZk.Zkvm.LastProofSteps.pubOf (stmtOf I) 2).get) =
+      CommRingOps.add CommRingOps.zero
+        (CommRingOps.add (CommRingOps.mul (ringPow β 128) CommRingOps.zero)
+          (CommRingOps.mul (ringPow β 256) (CommRingOps.add (natToRing 1) (CommRingOps.mul β CommRingOps.zero)))) := by
+    rw [Dsig.LastProof.evN_kron _ _ (by simp [PanZk.Zkvm.LastProofSteps.pubOf, Dsig.LastProof.Limbs.get])
+      (by simp [PanZk.Zkvm.LastProofSteps.pubOf, Dsig.LastProof.Limbs.get])]
+    rfl
+  unfold Dsig.LastProof.pubE
+  rw [sumTo_16, Dsig.LastProof.sumTo_three, sumTo_congr 13 hf, sum3_lin, e0, e1, e2, natToRing_one]
+  generalize sumTo (fun i => CommRingOps.mul (eqTab ξs (3 + i)) (wordV I β (3 * i + 0))) 13 = S0
+  generalize sumTo (fun i => CommRingOps.mul (eqTab ξs (3 + i)) (wordV I β (3 * i + 1))) 13 = S1
+  generalize sumTo (fun i => CommRingOps.mul (eqTab ξs (3 + i)) (wordV I β (3 * i + 2))) 13 = S2
+  generalize ringPow β 128 = A
+  generalize ringPow β 256 = B
+  field_alg
+
+/-- What the values are after the public rows. -/
+structure PubVals (I : Bytes) (dg : List UInt8) (β : Ext) (ξ : Nat → Ext) (N : Nat) (σ0 σ : VSt) : Prop where
+  ok : σ0.ok → σ.ok
+  facts : σ.facts = σ0.facts
+  dig : σ.dig = dg
+  pool : σ.pool = σ0.pool
+  /-- `γ`, from the digest as it is. -/
+  gamma : σ.elts N = some (coinOf dg)
+  /-- The public rows at `ξ` and `β`. -/
+  pub : σ.elts (N + 504) = some (Dsig.LastProof.pubE β ((List.range 4).map ξ) (PanZk.Zkvm.LastProofSteps.pubOf (stmtOf I)))
+  frame : ∀ x, x + 24 ≤ N ∨ N + 528 ≤ x → σ.elts x = σ0.elts x
+
+set_option maxRecDepth 8000 in
+set_option maxHeartbeats 1600000 in
+/-- **The public rows over the values.** From values where `ξ` is at `X`, the powers of `β` below the 64th at `P` and `β^128`, `β^256`
+at `B128`, `B256`, the steps of `pubG` (`pubL`) find known what they read, draw `γ` and leave `pubE β ξ (pubOf (stmtOf I))` at `pub`. -/
+theorem pub_vals {E : Env} {I : Bytes} {sv : Step → VSt → VSt} (hsv : FlatSV E I sv) (X P B128 B256 N : Nat) (β : Ext)
+    (ξ : Nat → Ext) (dg : List UInt8) (σ0 σ : VSt) (hσ : runS sv (pubL X P B128 B256 N) σ0 = σ)
+    (hN : heap + 128 ≤ N) (hroom : N + 528 ≤ input) (hX : X + 96 ≤ N) (hP : P + 1536 ≤ N) (h1 : B128 + 24 ≤ N)
+    (h2 : B256 + 24 ≤ N) (hd : σ0.dig = dg) (vxi : ∀ i, i < 4 → σ0.elts (X + 24 * i) = some (ξ i))
+    (vp : ∀ u, u < 64 → σ0.elts (P + 24 * u) = some (ringPow β u)) (v1 : σ0.elts B128 = some (ringPow β 128))
+    (v2 : σ0.elts B256 = some (ringPow β 256)) : PubVals I dg β ξ N σ0 σ := by
+  have hhe := heap_eq
+  have hie := input_eq
+  have hc3 : (List.range 3).flatMap (fun j => [Step.copy (N + 408 + 24 * j) (N + 24 + 24 * j)]) =
+      [.copy (N + 408) (N + 24), .copy (N + 432) (N + 48), .copy (N + 456) (N + 72)] := rfl
+  unfold pubL at hσ
+  rw [hc3, runS_append, runS_append, runS_append] at hσ
+  repeat rw [runS_flat hsv _ _ _ rfl] at hσ
+  simp only [runS_nil] at hσ
+  -- `γ`
+  obtain ⟨a0, x0, o0, f0, d0, p0⟩ := challenge_put E I N σ0
+  generalize Step.val1 E I (.challenge N) σ0 = σ1 at hσ a0 x0 o0 f0 d0 p0
+  -- `eq(ξ, ·)`
+  obtain ⟨t2, x2, o2, f2, d2, p2⟩ := eqTable_val E I (N + 24) X 4 σ1
+  generalize Step.val1 E I (.eqTable (N + 24) X 4) σ1 = σ2 at hσ t2 x2 o2 f2 d2 p2
+  have h16 : (2 : Nat) ^ 4 = 16 := rfl
+  rw [h16] at t2 x2 o2
+  have xi1 : ∀ i, i < 4 → σ1.elts (X + 24 * i) = some (ξ i) := fun i hi => by rw [x0 _ (by omega)]; exact vxi i hi
+  have hξ : (List.range 4).map (fun j => σ1.val (X + 24 * j)) = (List.range 4).map ξ :=
+    List.map_congr_left fun j hj => VSt.val_of _ (xi1 j (List.mem_range.mp hj))
+  rw [hξ] at t2
+  -- the three columns start as `eq(ξ, 0 .. 2)`
+  obtain ⟨c3, y3, o3, f3, d3, p3⟩ := copy_put E I (N + 408) (N + 24) σ2
+  generalize Step.val1 E I (.copy (N + 408) (N + 24)) σ2 = σ3 at hσ c3 y3 o3 f3 d3 p3
+  obtain ⟨c4, y4, o4, f4, d4, p4⟩ := copy_put E I (N + 432) (N + 48) σ3
+  generalize Step.val1 E I (.copy (N + 432) (N + 48)) σ3 = σ4 at hσ c4 y4 o4 f4 d4 p4
+  obtain ⟨c5, y5, o5, f5, d5, p5⟩ := copy_put E I (N + 456) (N + 72) σ4
+  generalize Step.val1 E I (.copy (N + 456) (N + 72)) σ4 = σ5 at hσ c5 y5 o5 f5 d5 p5
+  have g0 : σ2.elts (N + 24) = some (eqTab ((List.range 4).map ξ) 0) := by
+    have := t2 0 (by omega); rwa [Nat.mul_zero, Nat.add_zero] at this
+  have g1 : σ3.elts (N + 48) = some (eqTab ((List.range 4).map ξ) 1) := by
+    rw [y3 _ (by omega)]; exact t2 1 (by omega)
+  have g2 : σ4.elts (N + 72) = some (eqTab ((List.range 4).map ξ) 2) := by
+    rw [y4 _ (by omega), y3 _ (by omega)]; exact t2 2 (by omega)
+  rw [VSt.val_of _ g0] at c3
+  rw [VSt.val_of _ g1] at c4
+  rw [VSt.val_of _ g2] at c5
+  -- the loop over the words
+  have back5 : ∀ x, x + 24 ≤ N + 408 → σ5.elts x = σ2.elts x := fun x hx => by
+    rw [y5 _ (by omega), y4 _ (by omega), y3 _ (by omega)]
+  obtain ⟨lc, lx, lo, lf, ld, lp⟩ := pubLoop_val hsv (N + 408) (N + 24) P β (eqTab ((List.range 4).map ξ)) (by omega)
+    (by omega) (by omega) (by omega) statementWords σ5 _ rfl (by decide)
+    (fun u hu => by rw [back5 _ (by omega), x2 _ (by omega), x0 _ (by omega)]; exact vp u hu)
+    (fun t ht => by rw [back5 _ (by omega)]; exact t2 t ht)
+    (fun e he => by
+      rcases (by omega : e = 0 ∨ e = 1 ∨ e = 2) with rfl | rfl | rfl
+      · rw [y5 _ (by omega), y4 _ (by omega)]; exact c3
+      · rw [y5 _ (by omega)]; exact c4
+      · exact c5)
+  generalize runS sv (pubLoopL (N + 408) (N + 24) (N + 480) P statementWords) σ5 = σ6 at hσ lc lx lo lf ld lp
+  -- `pub`
+  have q0 := lc 0 (by omega)
+  have q1 := lc 1 (by omega)
+  have q2 := lc 2 (by omega)
+  simp only [Nat.mul_zero, Nat.add_zero, Nat.mul_one, Nat.reduceMul] at q0 q1 q2
+  obtain ⟨c7, y7, o7, f7, d7, p7⟩ := copy_put E I (N + 504) (N + 408) σ6
+  generalize Step.val1 E I (.copy (N + 504) (N + 408)) σ6 = σ7 at hσ c7 y7 o7 f7 d7 p7
+  rw [VSt.val_of _ q0] at c7
+  have b17 : σ7.elts B128 = some (ringPow β 128) := by
+    rw [y7 _ (by omega), lx _ (by omega), back5 _ (by omega), x2 _ (by omega), x0 _ (by omega)]; exact v1
+  have q17 : σ7.elts (N + 408 + 24) = some (colAcc (eqTab ((List.range 4).map ξ)) (wordV I β) 1 statementWords) := by
+    rw [y7 _ (by omega)]; exact q1
+  obtain ⟨c8, y8, o8, f8, d8, p8⟩ := op_put E I .mulAdd (N + 504) B128 (N + 408 + 24) σ7
+  generalize Step.val1 E I (.op .mulAdd (N + 504) B128 (N + 408 + 24)) σ7 = σ8 at hσ c8 y8 o8 f8 d8 p8
+  simp only [FOp.val, VSt.val_of _ c7, VSt.val_of _ b17, VSt.val_of _ q17] at c8
+  have b28 : σ8.elts B256 = some (ringPow β 256) := by
+    rw [y8 _ (by omega), y7 _ (by omega), lx _ (by omega), back5 _ (by omega), x2 _ (by omega), x0 _ (by omega)]; exact v2
+  have q28 : σ8.elts (N + 408 + 48) = some (colAcc (eqTab ((List.range 4).map ξ)) (wordV I β) 2 statementWords) := by
+    rw [y8 _ (by omega), y7 _ (by omega)]; exact q2
+  obtain ⟨c9, y9, o9, f9, d9, p9⟩ := op_put E I .mulAdd (N + 504) B256 (N + 408 + 48) σ8
+  rw [hσ] at c9 y9 o9 f9 d9 p9
+  simp only [FOp.val, VSt.val_of _ c8, VSt.val_of _ b28, VSt.val_of _ q28] at c9
+  refine ⟨fun h => ?_, by rw [f9, f8, f7, lf, f5, f4, f3, f2, f0], by rw [d9, d8, d7, ld, d5, d4, d3, d2, d0, hd],
+    by rw [p9, p8, p7, lp, p5, p4, p3, p2, p0], ?_, ?_, fun x hx => ?_⟩
+  · have s1 := o0.mpr ⟨h, by unfold Room; omega⟩
+    have s2 := o2.mpr ⟨s1, by unfold Room; omega, by omega, by omega, Or.inr (by omega),
+      fun j hj => VSt.has_of _ (xi1 j hj)⟩
+    have s3 := o3.mpr ⟨s2, by unfold Room; omega, VSt.has_of _ g0, Or.inr (by unfold SepN; omega)⟩
+    have s4 := o4.mpr ⟨s3, by unfold Room; omega, VSt.has_of _ g1, Or.inr (by unfold SepN; omega)⟩
+    have s5 := o5.mpr ⟨s4, by unfold Room; omega, VSt.has_of _ g2, Or.inr (by unfold SepN; omega)⟩
+    have s7 := o7.mpr ⟨lo s5, by unfold Room; omega, VSt.has_of _ q0, Or.inr (by unfold SepN; omega)⟩
+    have s8 := o8.mpr ⟨s7, by unfold Room; omega, VSt.has_of _ b17, VSt.has_of _ q17, fun _ => VSt.has_of _ c7,
+      Or.inr (by unfold SepN; omega), Or.inr (by unfold SepN; omega)⟩
+    exact o9.mpr ⟨s8, by unfold Room; omega, VSt.has_of _ b28, VSt.has_of _ q28, fun _ => VSt.has_of _ c8,
+      Or.inr (by unfold SepN; omega), Or.inr (by unfold SepN; omega)⟩
+  · rw [y9 _ (by omega), y8 _ (by omega), y7 _ (by omega), lx _ (by omega), back5 _ (by omega), x2 _ (by omega), a0, hd]
+  · rw [c9]
+    exact congrArg some (pub_eq β ((List.range 4).map ξ) I)
+  · rw [y9 _ (by omega), y8 _ (by omega), y7 _ (by omega), lx _ (by omega), y5 _ (by omega), y4 _ (by omega), y3 _ (by omega),
+      x2 _ (by omega), x0 _ (by omega)]
+
 #assert_std_axioms SolanaLift.LastProof.RowsSpec.straight_val SolanaLift.LastProof.rows_vals SolanaLift.LastProof.rowsG_makes
+  SolanaLift.LastProof.pub_vals SolanaLift.LastProof.pubG_makes SolanaLift.LastProof.pub_eq
 
 end SolanaLift.LastProof
