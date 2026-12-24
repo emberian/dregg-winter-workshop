@@ -136,6 +136,8 @@ try {
   step("browser");
   // A page of the wallet is in sight whenever a site asks: with none, a busy machine leaves the extension's worker waiting for a minute.
   const toolbar = await context.newPage();
+  // The calls of a GPU that a prover's module imports, for the check's own loading of it.
+  await toolbar.addInitScript(() => { window.noGpu = { dregg_gpu: Object.fromEntries(["code_and_tree", "multiply", "factor", "grind"].map(n => [n, () => { throw new Error("There is no GPU here."); }])) }; });
   await toolbar.goto(base + "popup.html");
   const page = await context.newPage();
   await page.goto(site + "/");
@@ -322,7 +324,7 @@ try {
   assert(!shows.includes(record.commitment) && !shows.includes(le(77123)) && !JSON.stringify(innocent.statement).includes("77123") && innocent.publicKey === null, "not which note, not its amount, and no key of the wallet");
   /** A reader's check, by the modules alone. */
   const holds = d => toolbar.evaluate(async d => {
-    const load = async f => (await WebAssembly.instantiate(await (await fetch(f)).arrayBuffer(), {})).instance.exports, x = await load("wallet.wasm"), y = await load("prover.wasm");
+    const load = async f => (await WebAssembly.instantiate(await (await fetch(f)).arrayBuffer(), window.noGpu)).instance.exports, x = await load("wallet.wasm"), y = await load("prover.wasm");
     const put = (m, b) => { const p = m.ssq_alloc(b.length); new Uint8Array(m.memory.buffer, p, b.length).set(b); return p; }, got = (m, r) => new Uint8Array(m.memory.buffer, Number(r >> 32n), Number(r & 0xffffffffn));
     const b = new TextEncoder().encode(JSON.stringify({ verifyDisclosure: { disclosure: d } })), v = JSON.parse(new TextDecoder().decode(got(x, x.ssq_call(put(x, b), b.length, x.ssq_alloc(0), 0))));
     if (v.error) return v.error;
@@ -334,9 +336,9 @@ try {
   assert.equal(whole.statement.openings[0].amount, "77123");
   assert.equal(whole.signature.length, 2 * 3309);
   assert.match((await answering(() => ask(page, "disclose", about), press("Decline"))).error, /declined/);
-  assert.match((await ask(page, "disclose", { ...about, of: { ...about.of, records: [] } })).error, /None of these notes/);
 
   // --- Shielded notes, spent by a proof made in the extension ---
+  const asked = Date.now();
   step('Shielded notes');
   const mineNotes = [await pay(to.address, "5000000000", "0", "05"), await pay(to.address, "3000000000", "0", "06"), await pay(to.address, "900", "7", "07")];
   const of = { account: fill(32, 0xc5), asset: "7", pool: fill(32, 0xb0) + fill(18, 0), slack: ["4096", "4096"], floor: "1000", epochSlots: "16", exit: { verifier: fill(32, 0xe5), key: fill(32, 0xe6), tier: "1" }, profile: "everyday80",
@@ -346,6 +348,7 @@ try {
   await other.goto(site + "/");
   await other.waitForFunction(() => window.found().length === 1);
   await ask(other, "connect");
+  assert.match((await ask(other, "disclose", { ...about, of: { ...about.of, records: [] } })).error, /None of these notes/);
   const notes = await answering(() => ask(other, "notes", of), press("Allow"));
   assert.deepEqual(notes.map(n => [n.leafIndex, n.asset, n.amount, n.spent]), [["2", "0", "5000000000", false], ["3", "0", "3000000000", false], ["4", "7", "900", false]]);
   const swap = { of, sell: false, amount: "2500000000", least: "400" };
@@ -387,7 +390,7 @@ try {
         const { shown } = call({ review: { request, pins } });
         call({ authorize: { request, pins, shown, random: "07".repeat(32) } });
         const j = x.ssq_job(), job = view(Number(j >> 32n), Number(j & 0xffffffffn)).slice();
-        const t = performance.now(), y = (await WebAssembly.instantiate(module, {})).exports, p = y.ssq_alloc(job.length);
+        const t = performance.now(), y = (await WebAssembly.instantiate(module, window.noGpu)).exports, p = y.ssq_alloc(job.length);
         new Uint8Array(y.memory.buffer, p, job.length).set(job);
         const r = y.ssq_prove(p, job.length), n = Number(r & 0xffffffffn);
         times.push(performance.now() - t);
@@ -402,6 +405,8 @@ try {
 
   // --- Lock, unlock and a stopped worker ---
   step('Lock');
+  // The first tab has asked nearly thirty times, which is all that a tab may in a minute.
+  await new Promise(r => setTimeout(r, Math.max(0, asked + 61_000 - Date.now())));
   await toolbar.reload();
   await toolbar.getByRole("button", { name: "Lock" }).click();
   await toolbar.getByRole("heading", { name: "Unlock the wallet" }).waitFor();
