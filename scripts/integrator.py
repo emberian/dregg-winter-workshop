@@ -826,6 +826,10 @@ def gate_rows(src, asked=True):
 RUNNERS = {
     "node": (lambda f, a: "node --test " + " ".join(f + a), r"^\S+ pass (\d+)$", r"^✖ ([^\n(]+)"),
     "forge": (lambda f, a: " ".join(["forge test -j 4", *(["--match-contract", shlex.quote(f"^({'|'.join(f)})$")] if f else []), *a]), r"(\d+) tests? passed", r"^\[FAIL[^\n]*\] (\w+)\("),
+    # The packages of a lock file are fetched once, without running a script of theirs, and kept beside the tools.
+    "tsc": (lambda f, a: 'M=%s/npm-$(sha256sum package-lock.json | cut -c1-16); [ -d "$M" ] || { rm -rf "$M.new"; mkdir "$M.new" && cp package.json package-lock.json "$M.new" && '
+                         '(cd "$M.new" && npm ci --ignore-scripts --no-audit --no-fund) && mv "$M.new" "$M"; } && ln -sfn "$M/node_modules" node_modules && '
+                         "node node_modules/typescript/bin/tsc --noEmit && echo 1 project checked" % shlex.quote(str(ROOT / "tools")), r"^(\d+) project checked$", r"^(\S+\.tsx?\(\d+,\d+\)): error"),
 }
 
 
@@ -1130,11 +1134,11 @@ def heal(src, commit, libs, ws, d, rnd, swaps):
     return did
 
 
-# The programs of RUNNERS, released binaries by their digests, in a directory of the loop's own: (name, digest, address, member).
+# The programs of RUNNERS, released binaries by their digests, in a directory of the loop's own: (names, digest, address, where they are in it).
 TOOLS = [
-    ("node", "382e7f8a496c242fcfa2063d23d7904cb5b0629a6cb059e26548f047511e41ae", "https://nodejs.org/dist/v26.15.1/node-v26.15.1-linux-x64.tar.xz", "node-v26.15.1-linux-x64/bin/node"),
+    ("node npm", "382e7f8a496c242fcfa2063d23d7904cb5b0629a6cb059e26548f047511e41ae", "https://nodejs.org/dist/v26.15.1/node-v26.15.1-linux-x64.tar.xz", "node-v26.15.1-linux-x64/bin"),
     ("forge", "cf7e688ed0c4c48adffca788b496076e31060b67ac5afe1e43dbb5499c20c88b",
-     "https://github.com/foundry-rs/foundry/releases/download/v1.7.1/foundry_v1.7.1_linux_amd64.tar.gz", "forge"),
+     "https://github.com/foundry-rs/foundry/releases/download/v1.7.1/foundry_v1.7.1_linux_amd64.tar.gz", "."),
 ]
 
 
@@ -1142,23 +1146,24 @@ def tools():
     """Fetch what is missing of TOOLS. Without one its gates are red and say that the command is not found."""
     at = ROOT / "tools"
     at.mkdir(exist_ok=True)
-    for name, digest, url, member in TOOLS:
-        have = at / f"{name}-{digest[:16]}"
+    for names, digest, url, where in TOOLS:
+        have = at / f"{names.split()[0]}-{digest[:16]}.d"
         try:
             if not have.exists():
-                got = at / f"{name}.download"
+                got, new = at / f"{have.name}.download", have.with_suffix(".new")
                 subprocess.run(["curl", "-fsSL", "--max-time", "600", "-o", str(got), url], check=True, capture_output=True)
                 if hashlib.sha256(got.read_bytes()).hexdigest() != digest:
                     raise ValueError(f"{url} has another digest than TOOLS says")
+                shutil.rmtree(new, ignore_errors=True)
                 with tarfile.open(got) as t:
-                    have.with_suffix(".new").write_bytes(t.extractfile(member).read())
+                    t.extractall(new, filter="data")
                 got.unlink()
-                have.with_suffix(".new").chmod(0o755)
-                have.with_suffix(".new").replace(have)
-            (at / name).unlink(missing_ok=True)
-            (at / name).symlink_to(have.name)
-        except (OSError, ValueError, KeyError, tarfile.TarError, subprocess.CalledProcessError) as x:
-            log(f"tools: {name}: {x!r}")
+                new.replace(have)
+            for n in names.split():
+                (at / n).unlink(missing_ok=True)
+                (at / n).symlink_to(Path(have.name) / where / n)
+        except (OSError, ValueError, tarfile.TarError, subprocess.CalledProcessError) as x:
+            log(f"tools: {names}: {x!r}")
 
 
 def sbf_env(at):

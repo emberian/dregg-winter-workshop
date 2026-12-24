@@ -1,6 +1,6 @@
 # Each lane's narrow tests; scripts/integrator.py runs them in batches on origin/main. One per line,
 # tab-separated: lane, crate (or path:<dir> for a standalone workspace, or tree:<dir>[,<dir>...] for tests that are not
-# cargo's, whose target is a runner of integrator.py: node | forge), target (lib | test:<name> |
+# cargo's, whose target is a runner of integrator.py: node | forge | tsc), target (lib | test:<name> |
 # bin:<name> | example:<name> | all), features, filters (space-separated; the narrowest that proves the
 # work), class (light | heavy: over 8 GB or 90 seconds), env (VAR=value ...), test args (--nocapture,
 # --ignored, --exact ...); "-" for none. A gate runs when its executable or its crate's data changed. The env
@@ -754,3 +754,4 @@ census	dreggference-sdk	test:pool5_payword102_and_relayer_litesvm	-	joinsplit_d1
 census	dreggference-sdk	test:solana_origin	-	competing_at_deadline finality:: open_solver_or_timeout	light	-	-
 census	dreggference-sdk	test:stage_packets	-	compact_prelude_grows_the_full_stage_before_freezing_only_the_prefix extra_write_uses_packet_slack packets_of_three_proof_sizes stage_boundaries_and_growth verifying_key_packets	light	-	-
 census	dreggference-sdk	test:uniform_meter	-	distinct_rate_and_state_addresses	light	-	-
+web-wallet	tree:dreggference/web	tsc	-	-	light	-	-
