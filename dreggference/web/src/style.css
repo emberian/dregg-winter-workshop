@@ -279,6 +279,6 @@ tr[data-here] td { font-weight: 600; }
   .stacks, .stacks :is(tbody, tr, td) { display: block; } .stacks thead { position: absolute; clip-path: inset(50%); }
   .stacks tr { display: flex; flex-wrap: wrap; gap: 2px 12px; padding: 10px 0; border-top: 1px solid var(--line); } .stacks tr:first-child { border-top: 0; padding-top: 0; }
   .stacks td, .stacks td.n { padding: 0; border: 0; text-align: left; }
-  .stacks td:nth-child(2) { margin-right: auto; } .of-batch::before { content: "Batch "; color: var(--soft); } .batches td:nth-child(3) { flex: 1 0 100%; }
+  .stacks td:nth-child(2) { margin-right: auto; } .stacks td[data-name]::before { content: attr(data-name) " "; color: var(--soft); } .batches td:nth-child(3) { flex: 1 0 100%; }
   .stages li { grid-template-columns: 3.6em minmax(0, 1fr); } .stages li > :last-child { grid-column: 2; }
 }
