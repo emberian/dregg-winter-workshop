@@ -159,16 +159,20 @@ pub fn verify_weight_registry_membership(
     merkle_verify(weight_registry_root, leaf, proof.leaf_index, &proof.path, proof.total_weights)
 }
 
-/// Active bonded worker record gating Sybil-proof 1-pass (`eta == 0`) mining. A worker is bonded
-/// under both an Ed448 key and an `ML-DSA-44` key, and its `DPWT` checkpoints carry a signature
-/// under each, so forging one needs both a classical and a post-quantum break.
+/// A worker that may mine, idle tickets and 1-pass (`eta == 0`) ones. It is registered under both an
+/// Ed448 key and an `ML-DSA-44` key, and its `DPWT` checkpoints carry a signature under each, so
+/// forging one needs both a classical and a post-quantum break.
+///
+/// `bond` is a number that whoever keeps the set writes. The one host there is fills the set from
+/// its genesis file: no operation of its ledger registers a worker, moves units into a bond, or
+/// takes one away. Until one does, this is a list of permitted miners.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct BondedWorkerEntry {
     pub miner_pk: [u8; PUBLIC_KEY_LEN],
     pub miner_id: Digest,
     /// [`mldsa44_pk_digest`] of the worker's `ML-DSA-44` key, fixed at first registration.
     pub mldsa44_pk_hash: Digest,
-    /// Era in which the worker's bond was registered; eligible for 1-pass tickets ONLY once
+    /// Era in which the worker's bond came to `min_bond`; eligible ONLY once
     /// `active_since_era + 1 <= current_era`.
     pub active_since_era: u64,
     pub bond: u64,
@@ -198,7 +202,9 @@ impl BondedWorkerSet {
     }
 
     /// Register a bonded worker at `active_since_era` under its Ed448 key (rejecting non-canonical /
-    /// 4-torsion keys) and its `ML-DSA-44` key. A top-up must name the `ML-DSA-44` key already pinned.
+    /// 4-torsion keys) and its `ML-DSA-44` key. A top-up must name the `ML-DSA-44` key already pinned,
+    /// and the era of a worker whose bond was short of `min_bond` begins with it (Lean
+    /// `ConsensusTicketSound.BondedWorker.add`): keys registered with nothing do not come of age.
     pub fn register_worker(
         &mut self,
         miner_pk: [u8; PUBLIC_KEY_LEN],
@@ -212,6 +218,9 @@ impl BondedWorkerSet {
         if let Some(existing) = self.workers.get_mut(&miner_id) {
             if existing.mldsa44_pk_hash != mldsa44_pk_hash {
                 return Err("ML-DSA-44 key differs from the one bonded with this Ed448 key");
+            }
+            if existing.bond < self.min_bond {
+                existing.active_since_era = active_since_era;
             }
             existing.bond = existing.bond.saturating_add(bond);
             return Ok(miner_id);
@@ -230,18 +239,13 @@ impl BondedWorkerSet {
         self.register_worker(miner_pk, mldsa44_pk, bond, 0)
     }
 
-    pub fn set_bond(&mut self, miner_id: &Digest, bond: u64) {
-        if let Some(entry) = self.workers.get_mut(miner_id) {
-            entry.bond = bond;
-        }
-    }
-
     pub fn entry(&self, miner_id: &Digest) -> Option<&BondedWorkerEntry> {
         self.workers.get(miner_id)
     }
 
-    /// Enforces `bond >= min_bond` AND `active_since_era + 1 <= current_era`: an attacker cannot
-    /// mint ephemeral `miner_pk`s in `current_era` to grind free `eta == 0` passes on one job.
+    /// Enforces `bond >= min_bond` AND `active_since_era + 1 <= current_era`: whoever is eligible had
+    /// `min_bond` registered before `current_era` (Lean `eligible_was_bonded_before`), so nobody
+    /// grinds free `eta == 0` passes on one job with keys that are bonded for it.
     pub fn is_active_at_era(&self, miner_id: &Digest, current_era: u64) -> bool {
         self.workers.get(miner_id).is_some_and(|e| {
             e.bond >= self.min_bond && e.active_since_era.checked_add(1).is_some_and(|elig| elig <= current_era)
@@ -1324,6 +1328,14 @@ mod dpwt_consensus_tests {
         // A top-up cannot swap the ML-DSA-44 key bonded with this Ed448 key, nor bond a malformed one.
         assert!(workers.register_genesis_worker(pk_gen, &pq_eph.0, 1).is_err());
         assert!(workers.register_worker(pk_eph, &pq_eph.0[..MLDSA44_PK_LEN - 1], 1, 0).is_err());
+        // A key registered with too little in era 1 is not of age when its bond is made up in era 5, and
+        // is an era later. More for a worker that had enough does not begin its era again.
+        let mut late = workers.clone();
+        late.register_worker(pk_eph, &pq_eph.0, 1, 1).unwrap();
+        late.register_worker(pk_eph, &pq_eph.0, 200, 5).unwrap();
+        assert!(!late.is_active_at_era(&id_eph, 5) && late.is_active_at_era(&id_eph, 6));
+        late.register_worker(pk_gen, &pq_gen.0, 1, 5).unwrap();
+        assert!(late.is_active_at_era(&id_gen, 5));
         // A worker bonded in era 1 is eligible from era 2.
         workers.register_worker(pk_eph, &pq_eph.0, 200, workers.era_for_height(0)).unwrap();
 

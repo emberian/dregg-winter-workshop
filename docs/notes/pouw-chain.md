@@ -12,7 +12,8 @@ test drives it; not run for this note), **dormant** (code nothing exercises) or 
 * The tree has more of a chain than "Dark-PoUW" suggests. `panzk/crates/panzk-zkvm/src/layerless_spine.rs`
   (6,998 lines) is a running ledger host whose blocks (`CheckpointBlock`, line 2417) carry shielded
   turns, a nullifier batch proof and a Dark-PoUW mining ticket bound to the block's content, with
-  ASERT difficulty, cumulative-work fork choice and PQ-signed bonded miners. `panzk-spined` serves it
+  ASERT difficulty, cumulative-work fork choice and miners with a PQ signature, who are the ones that the
+  genesis file lists: nobody can join, and the bond beside each is a number that no account paid. `panzk-spined` serves it
   over TCP. Its 24 in-file tests build blocks. What it lacks is everything between nodes: no peer
   network, no mempool, no block producer loop, no data availability, and fork tracking that nothing tests.
 * Nockchain no longer uses a proof as its lottery ticket. Since height 147,500 a ZK-lane miner grinds

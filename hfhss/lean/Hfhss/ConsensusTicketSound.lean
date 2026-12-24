@@ -19,13 +19,15 @@ Formalizes the layerless committee-free `DPWT` consensus checkpoint work rule im
    bounty tickets) `eta = 0` + bonded-era eligibility + sigma binding, OR yields an explicit
    hash collision witness.
 3. **Sybil-Proof 1-Pass Ephemeral-`miner_pk` Grinding Prevention (`ephemeral_miner_pk_rejected`,
-   `bonded_one_pass_grinding_cap`, `bonded_grinding_cost_lower_bound`,
+   `bonded_one_pass_grinding_cap`, `bonded_grinding_cost_lower_bound`, `eligible_was_bonded_before`,
    `distinct_sigma_requires_distinct_bonded_pk_or_collision`,
    `rejects_ephemeral_grinding_without_era_gate`)**:
    Enforcing `activeSinceEra + 1 ≤ currentEra ∧ minBond ≤ bond` on `eta = 0` caps the number
    of distinct 1-pass `σ = H(prev || job_id || bonded_miner_pk)` draws at `currentEra` to the
    cardinality of the pre-frozen active bonded set (requiring `≥ K · minBond` prior stake for
-   `K` passes, or a hash collision).
+   `K` passes, or a hash collision). A bond is what `BondedWorker.add` was given. That somebody
+   paid it, and loses it, is a premise: the running host has its set from its genesis file and no
+   operation that takes a bond out of an account.
 4. **ASERT Difficulty-Weighted Cumulative Work & Discounted Idle Weight (`γ < 1`)
    (`asert_halflife_jump_scales_work_down`, `asert_timestamp_jump_no_work_amplification`,
    `asert_chain_timestamp_jump_bound`, `idle_work_strictly_discounted`,
@@ -207,8 +209,9 @@ private theorem sum_ge_length_mul {α : Type} (l : List α) (f : α → Nat) (c 
     omega
 
 /-- **Prior-Era Stake Lower Bound (`bonded_grinding_cost_lower_bound`)**:
-Obtaining `K` distinct accepted 1-pass `miner_pk` draws at era `curEra` requires total prior-era
-bonded stake `≥ K * minBond` locked strictly before `curEra`. -/
+Obtaining `K` distinct accepted 1-pass `miner_pk` draws at era `curEra` requires a total bond of
+`≥ K * minBond` on workers of an earlier era. That each had its `minBond` before `curEra` is
+`eligible_was_bonded_before`. -/
 theorem bonded_grinding_cost_lower_bound {Pk : Type} [DecidableEq Pk]
     (reg : List (BondedWorker Pk)) (minBond curEra : Nat) (cands : List Pk) (hnd : cands.Nodup) :
     (cands.filter (fun pk => acceptOnePass reg minBond curEra pk 0)).length * minBond ≤
@@ -222,6 +225,107 @@ theorem bonded_grinding_cost_lower_bound {Pk : Type} [DecidableEq Pk]
       simp only [workerEligible, decide_eq_true_eq] at helig
       exact helig.2)
   exact Nat.le_trans h1 h2
+
+/-- A bond of `amount` more in `era` (Rust `BondedWorkerSet::register_worker` of a worker that is
+there): while the bond was short of `minBond` the worker's era is this one. -/
+def BondedWorker.add {Pk : Type} (minBond : Nat) (w : BondedWorker Pk) (x : Nat × Nat) :
+    BondedWorker Pk :=
+  { w with
+    activeSinceEra := if w.bond < minBond then x.1 else w.activeSinceEra
+    bond := w.bond + x.2 }
+
+/-- What was bonded before `era`, of a history of `(era, amount)`. -/
+def bondedBefore (era : Nat) : List (Nat × Nat) → Nat
+  | [] => 0
+  | x :: l => (if x.1 < era then x.2 else 0) + bondedBefore era l
+
+/-- All that was bonded. -/
+def bondedAll : List (Nat × Nat) → Nat
+  | [] => 0
+  | x :: l => x.2 + bondedAll l
+
+private theorem bondedBefore_append (era : Nat) (a b : List (Nat × Nat)) :
+    bondedBefore era (a ++ b) = bondedBefore era a + bondedBefore era b := by
+  induction a with
+  | nil => simp [bondedBefore]
+  | cons x l ih => simp only [List.cons_append, bondedBefore, ih]; omega
+
+private theorem bondedAll_append (a b : List (Nat × Nat)) :
+    bondedAll (a ++ b) = bondedAll a + bondedAll b := by
+  induction a with
+  | nil => simp [bondedAll]
+  | cons x l ih => simp only [List.cons_append, bondedAll, ih]; omega
+
+private theorem bondedBefore_mono {e f : Nat} (h : e ≤ f) (l : List (Nat × Nat)) :
+    bondedBefore e l ≤ bondedBefore f l := by
+  induction l with
+  | nil => exact Nat.le_refl _
+  | cons x l ih =>
+    simp only [bondedBefore]
+    split <;> split <;> omega
+
+private theorem bondedBefore_all {era : Nat} :
+    ∀ (l : List (Nat × Nat)), (∀ x ∈ l, x.1 < era) → bondedBefore era l = bondedAll l
+  | [], _ => rfl
+  | x :: l, h => by
+    have hx := h x List.mem_cons_self
+    have hl := bondedBefore_all l (fun y hy => h y (List.mem_cons_of_mem x hy))
+    simp only [bondedBefore, bondedAll, hx, ite_true, hl]
+
+private theorem add_inv {Pk : Type} (minBond : Nat) :
+    ∀ (rest seen : List (Nat × Nat)) (w : BondedWorker Pk),
+      w.bond = bondedAll seen →
+      (minBond ≤ w.bond → minBond ≤ bondedBefore (w.activeSinceEra + 1) seen) →
+      (seen ++ rest).Pairwise (fun a b => a.1 ≤ b.1) →
+      minBond ≤ (rest.foldl (BondedWorker.add minBond) w).bond →
+      minBond ≤ bondedBefore ((rest.foldl (BondedWorker.add minBond) w).activeSinceEra + 1)
+        (seen ++ rest)
+  | [], seen, w, _, hp, _, h => by simpa using hp h
+  | x :: rest, seen, w, hb, hp, hs, h => by
+    have hs' : ((seen ++ [x]) ++ rest).Pairwise (fun a b => a.1 ≤ b.1) := by simpa using hs
+    have hle : ∀ y ∈ seen, y.1 ≤ x.1 := fun y hy =>
+      (List.pairwise_append.mp hs).2.2 y hy x List.mem_cons_self
+    have hb' : (w.add minBond x).bond = bondedAll (seen ++ [x]) := by
+      simp [BondedWorker.add, bondedAll_append, bondedAll, hb]
+    have hp' : minBond ≤ (w.add minBond x).bond →
+        minBond ≤ bondedBefore ((w.add minBond x).activeSinceEra + 1) (seen ++ [x]) := by
+      intro hm
+      by_cases hw : w.bond < minBond
+      · have he : (w.add minBond x).activeSinceEra = x.1 := by simp [BondedWorker.add, hw]
+        rw [he, bondedBefore_all, ← hb']
+        · exact hm
+        · intro y hy
+          rcases List.mem_append.mp hy with hy | hy
+          · exact Nat.lt_succ_of_le (hle y hy)
+          · rw [List.mem_singleton.mp hy]; exact Nat.lt_succ_self _
+      · have he : (w.add minBond x).activeSinceEra = w.activeSinceEra := by
+          simp [BondedWorker.add, hw]
+        rw [he, bondedBefore_append]
+        exact Nat.le_trans (hp (Nat.le_of_not_lt hw)) (Nat.le_add_right _ _)
+    simpa using add_inv minBond rest (seen ++ [x]) (w.add minBond x) hb' hp' hs' h
+
+/-- **Who is eligible had its bond before the era**: a worker registered with `first` and given
+`rest`, in the order of their eras, is eligible at `curEra` only if at least `minBond` of it was
+bonded before `curEra`. -/
+theorem eligible_was_bonded_before {Pk : Type} (minBond curEra : Nat) (pk : Pk)
+    (first : Nat × Nat) (rest : List (Nat × Nat))
+    (order : (first :: rest).Pairwise (fun a b => a.1 ≤ b.1))
+    (h : workerEligible minBond curEra
+      (rest.foldl (BondedWorker.add minBond) ⟨pk, first.1, first.2⟩) = true) :
+    minBond ≤ bondedBefore curEra (first :: rest) := by
+  simp only [workerEligible, decide_eq_true_eq] at h
+  have := add_inv minBond rest [first] ⟨pk, first.1, first.2⟩ (by simp [bondedAll])
+    (by simp [bondedBefore]) (by simpa using order) h.2
+  exact Nat.le_trans this (bondedBefore_mono h.1 _)
+
+/-- A top-up that leaves the era as it was lets a key that was registered with nothing in era 0 be
+eligible in the era in which its bond is paid. -/
+theorem rejects_top_up_that_keeps_the_era :
+    let kept : BondedWorker Nat := ⟨7, 0, 0 + 100⟩
+    let anew : BondedWorker Nat := BondedWorker.add 100 ⟨7, 0, 0⟩ (5, 100)
+    workerEligible 100 5 kept = true ∧ bondedBefore 5 [(0, 0), (5, 100)] = 0 ∧
+      workerEligible 100 5 anew = false ∧ workerEligible 100 6 anew = true := by
+  decide
 
 /-- **Constructive Sigma-Grinding Dichotomy (`distinct_sigma_requires_distinct_bonded_pk_or_collision`)**:
 For fixed `(prev, jobId)` and `eta = 0`, two accepted 1-pass tickets with distinct seeds `σ₁ ≠ σ₂`

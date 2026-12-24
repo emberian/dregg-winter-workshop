@@ -1053,7 +1053,8 @@ impl CallAuthenticator for NodeAuthenticator {
 
 pub type DaemonHost = LayerlessSpineHost<NodeAuthenticator, SharedZkLeanFloors>;
 
-/// A worker eligible to sign the daemon's first DPWT checkpoint.
+/// A worker that may mine the daemon's DPWT checkpoints. Nobody else may: no turn registers one, and
+/// `bond` is a number here that no account pays and nothing takes.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SpinedGenesisWorker {
     pub miner_pk: [u8; 57],

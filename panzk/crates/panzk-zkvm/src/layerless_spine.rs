@@ -15,8 +15,9 @@
 //!    nft_next_free)`) plus a Merkle Mountain Range ([`MmrPeaks`], `PanZk/Layerless/Mmr.lean`) for
 //!    `tct_root`: the node keeps only the peaks, and note owners roll their own [`MmrWitness`]es
 //!    forward from published block commitments.
-//! 4. **Public committee-free `DPWT` useful-inference checkpoints** via `dark-pouw`:
-//!    era-gated [`BondedWorkerSet`] (`active_since_era + 1 <= current_era`, `eta == 0` 1-pass),
+//! 4. **Committee-free `DPWT` useful-inference checkpoints** via `dark-pouw`, which anybody checks
+//!    and the workers of the genesis file make: a [`BondedWorkerSet`] that no turn changes
+//!    (`active_since_era + 1 <= current_era`, `eta == 0` 1-pass),
 //!    canonical [`WeightRegistry`] Merkle membership against `weight_registry_root`, strict Ed448
 //!    verification, exact integer ASERT difficulty-weighted `cum_work` with discounted idle audit
 //!    weight `gamma < 1`, and [`prefers_fork`] fork choice (strictly by `cum_work`, never block
