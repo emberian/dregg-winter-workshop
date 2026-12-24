@@ -1,16 +1,16 @@
 # Parallel child PCS inside the fixed-point book
 
-16 December 2026. The registered production route verifies both q22
+16 December 2026; the book's description is of 24 December. The registered production route verifies both q22
 Qrom148 leaf PCS openings inside each first-level parent of the real
 four-shard RAM fixture. The ordinary 13-region book remains available.
 
 ## Accepted production route
 
-The 48-region Lean book and its q22 plan bytes are pinned under
+The 49-region Lean book and its q22 plan bytes are pinned under
 `panzk/crates/panzk-zkvm/artifacts/sem_vm/fp_parallel_q22/`; `digests.txt`
 records their exact lengths, SHA-256 hashes and the book's 48-byte SemVM
-digest. The same directory retains both verifier-owned 21-run grammars
-used during emission. The receiver selects that book and retains its digest before
+digest. The same directory retains both verifier-owned 10-run grammars
+used during emission (`grammar0.txt`, `grammar3.txt`). The receiver selects that book and retains its digest before
 receiving a proof. `FixedPointRegistration::from_book` checks the pin,
 and the issuer hashes both plan files at registration and checks the
 identical bytes when constructing advice. An absent or changed plan
@@ -18,19 +18,18 @@ fails rather than falling back to a native child PCS decision.
 
 The book has two positional q22 verifier ranges, one per leaf. It
 authenticates the verifier transcript and opening view, checks the
-21-run grammar selected by the authenticated mask count, the exact
-query ordinal `Q = 223`, every registered product-pair bank scale, and
-the 22-round reverse ClaimBatch bank-tail relation. The RAM leaf also
-has a following Twist descriptor; that descriptor is counted and pinned
-separately from the 21 SemVM runs. Native diagnostics on the two leaf
-shapes independently confirmed the per-run scales and final λ²²³.
+10-run grammar selected by the authenticated mask count, the exact
+number of queries before the claim batch (170 for today's RAM leaves,
+from the grammar), every registered product-pair bank scale, and
+the 22-round reverse ClaimBatch bank-tail relation.
 
-A non-test Rust issuer produced a two-level parent from four real RAM
+On 16 December, with the 48-region book of that day (21 runs and a Twist
+descriptor a leaf, 223 queries), a non-test Rust issuer produced a two-level parent from four real RAM
 shards using `fold_leaves_into_closed_fixed_point_zk_registered`. A fresh
 receiver process, given only its own book, retained digest, public
 frontier and the latest receipt, accepted it. The full source tree
-preflight was skipped on this registered route. The accepted bytes and
-logs are in `/tmp/dww-fp-full-accept2.Udxc6mQ4/`.
+preflight was skipped on this registered route. The table and the
+counts after it are of that run; today's book has not been measured so.
 
 | Complete local run | Ordinary 13-region book | Registered full-tail book |
 | --- | ---: | ---: |
