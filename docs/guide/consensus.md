@@ -64,6 +64,8 @@ A stake that leaves is at risk until the second epoch after is over. At one seco
 
 **Whoever makes a batch can leave an order out and read it afterwards.** The keys of the locked batch open every order that was sealed to its round, also one that the batch does not have.
 
+**How hard a sealed order is to open** is an estimate and not a theorem. A member releases its key for the batch that was locked. That its keys for all other batches of the slot stay secret is a lattice assumption made for this scheme (`3-tern-pair`: ring dimension 256, module rank 5, a mask of three ternary vectors). The best attack we know costs 125 bits with up to 128 members, 119 with 512 and 114 with 2,048, by the usual classical count (core-SVP, 0.292 times the block size). The assumption is defined in our own notes, and the argument does not treat an attacker who asks the hash function in superposition.
+
 What is proved for every number of seats: an order that somebody encrypted honestly is never shown void (`honest_never_voided`). The void orders pay exactly for the bytes that show them, and an order that opens gets its reserve back (`void_settle_honest_free_and_spoilers_cover_exact_cost`).
 
 `--seats` is among how many equal seats the keys are shared by stake. More seats follow the stake more closely, and each has 5.4 MB of keys that every node reads. When the stakes have moved too far from the seats, the network stops taking such orders until its members register new keys, and that step is not built.
