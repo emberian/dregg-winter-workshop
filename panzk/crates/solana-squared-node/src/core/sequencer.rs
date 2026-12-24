@@ -222,6 +222,8 @@ struct Turn {
     stirred_ms: u64,
     /// Rounds begun for one block since then without a slot that was won for it.
     again: u32,
+    /// What it could not do in the last tick.
+    trouble: Option<String>,
     /// When this one last asked the others for what it lacks: of the chain, and the body or the state for the next batch it opens.
     asked_ms: u64,
     lacks_ms: u64,
@@ -383,7 +385,7 @@ impl Sequencer {
                 i.filter(|i| k.producers.keys().is_ok_and(|l| l.get(*i as usize) == Some(&me))).ok_or("the key is not the producer's in the manifest")?;
                 let mut draws = Draws::new(&key);
                 k.signed()?.into_iter().for_each(|slot| draws.after(slot));
-                turn = Some(Turn { draws, making: None, asked: None, mine: None, tip: k.tip().root(), stirred_ms: 0, again: 0, asked_ms: 0, lacks_ms: 0 });
+                turn = Some(Turn { draws, making: None, asked: None, mine: None, tip: k.tip().root(), stirred_ms: 0, again: 0, trouble: None, asked_ms: 0, lacks_ms: 0 });
             }
         }
         // The faucet's key is beside the operator's.
@@ -573,6 +575,7 @@ impl Sequencer {
         if self.draft.as_ref().is_some_and(|d| !idle || d.deposits() >= entries.len()) {
             return Ok(());
         }
+        c.know_draw(self.head.seq);
         loop {
             match Draft::new(&mut c.env, &self.head, &entries) {
                 Ok(d) => {
@@ -781,12 +784,30 @@ impl Sequencer {
         if c.l1.as_ref().is_some_and(|l| l.frozen) {
             return Ok(out);
         }
+        if self.turn.is_some() {
+            out.extend(self.catch_up(c));
+            // Whatever is wrong with a batch or a draft, the slots go on, and a block that is won is made: an empty one, if there is nothing else.
+            let done = [self.press(c, wal), self.follow(c, wal), self.in_turn(c), self.push(c)];
+            let mut wrong = None;
+            for d in done {
+                match d {
+                    Ok(o) => out.extend(o),
+                    Err(e) => wrong = wrong.or(Some(e)),
+                }
+            }
+            let t = self.turn.as_mut().expect("a turn");
+            if t.trouble != wrong {
+                out.extend(wrong.iter().map(|e| alert("producer", e.clone())));
+                t.trouble = wrong;
+            }
+            return Ok(out);
+        }
         if self.flight.is_none() {
             if let Some(p) = self.resume.remove(&self.head.seq) {
                 out.extend(self.launch(c, p, vec![])?);
             } else {
                 out.extend(self.take(c)?);
-                if self.turn.is_none() && self.due(c) {
+                if self.due(c) {
                     let p = self.close(c, None)?;
                     let waiting = std::mem::take(&mut self.waiting);
                     self.log(c, wal, &p)?;
@@ -795,11 +816,6 @@ impl Sequencer {
             }
         } else {
             out.extend(self.press(c, wal)?);
-        }
-        if self.turn.is_some() {
-            out.extend(self.catch_up(c));
-            out.extend(self.follow(c, wal)?);
-            out.extend(self.in_turn(c)?);
         }
         out.extend(self.push(c)?);
         Ok(out)
@@ -957,7 +973,8 @@ impl Sequencer {
         let rounds = c.chain.as_ref().is_some_and(|k| k.of_number(self.head.seq) < usize::from(c.manifest.max_rounds));
         let (mut out, mut made) = (vec![], None);
         if self.level(c) && rounds && self.flight.is_none() && self.behind.len() < MOST_UNSETTLED {
-            out.extend(self.take(c)?);
+            // [`Self::follow`] has said what is wrong with a draft that cannot be made.
+            out.extend(self.take(c).unwrap_or_default());
             let some = self.draft.as_ref().is_some_and(|d| !d.is_empty() || d.deposits() > 0) || !self.blind.is_empty();
             if some {
                 let p = self.close(c, Some(slot))?;
@@ -1384,6 +1401,7 @@ impl Sequencer {
         }
         let blind = slots::unsealed(&f.p.blind, opened, slotted);
         let public = PublicPart::from_bytes(&f.p.public)?;
+        c.know_draw(self.head.seq);
         let a = assemble(&mut c.env, &self.head, &public, &blind, true)?;
         self.sequence(c, wal, a, Opened { keys, releases, slot_part_hex: part })
     }
