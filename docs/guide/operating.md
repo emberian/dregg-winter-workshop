@@ -89,7 +89,7 @@ In `sequencer.toml`:
 | `prover_keys` | none | Public keys of [provers outside the network](provers.md) |
 | `[purse]` `burst`, `every_ms`, `settle_lamports` | 50, 240,000, 1,000,000 | Batches that the operator settles for nothing |
 
-**The purse.** A batch costs its settler the same whatever is in it, and a deposit of one lamport asks for one. The sequencer gives away `burst` batches at once and one more every `every_ms`. Strangers can make it settle at most `burst + t / every` batches by time `t` (`SettlingPurse.spent_is_bounded`), and nobody waits longer than `every` (`nobody_waits_longer`). A batch that has `settle_lamports` for its settler is made at once and takes nothing out. With the defaults that is at most 0.06 SOL in the first hour and 0.014 in each later one. `keygen` writes the section for a network whose Solana is not local.
+**The purse.** A batch costs its settler the same whatever is in it, and a deposit of one lamport asks for one. The sequencer gives away `burst` batches at once and one more every `every_ms`. Strangers can make it settle at most `burst + t / every` batches by time `t` (`SettlingPurse.spent_is_bounded`), and there is a batch after `every` at the latest (`nobody_waits_longer`). A batch takes what its proof has room for, in the room `open` four deposits and 20 transactions, so with nothing left to give away whoever comes behind 400 deposits waits for 101 batches, almost seven hours (`waits_for_those_ahead`). After a restart the purse is full again. A batch that has `settle_lamports` for its settler is made at once and takes nothing out. With the defaults that is at most 0.06 SOL in the first hour and 0.014 in each later one. `keygen` writes the section for a network whose Solana is not local.
 
 ## Face strangers
 

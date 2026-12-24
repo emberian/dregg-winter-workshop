@@ -4,7 +4,7 @@
 //! A batch costs its settler the same whatever is in it: some 930,000 lamports on a vault that checks proofs. The fees that the ledger collects cannot be drawn for that, so a batch that nobody
 //! pays for is a gift, and a deposit of one lamport asks for one. The sequencer gives [`PurseToml::burst`] at once, and one more every [`PurseToml::every_ms`]: whoever sends whatever,
 //! by time `t` it has given no more than `burst + t / every` (Lean `spent_is_bounded`). What comes in when nothing is left shares the next batch, which is there after `every` at most
-//! (`nobody_waits_longer`).
+//! (`nobody_waits_longer`), as far as that has room: in the room `open` for four deposits. The rest waits for the batches after it (`waits_for_those_ahead`).
 //!
 //! Who does not want to wait pays for the batch, by a transfer that leaves the ledger for [`SETTLER`]: a batch with [`PurseToml::settle_lamports`] of those is made at once and takes nothing out of the
 //! purse, and L1 pays them to the key that settled it (Lean `settler_is_who_carried`).

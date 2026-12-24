@@ -10,7 +10,9 @@ once, and one more every `every` milliseconds (Rust `core::purse::Purse`). A bat
 it, and is made at once. A batch that nobody pays for waits for the allowance.
 
 * `spent_is_bounded`: whoever sends whatever, by time `t` the operator settled at most `burst + t / every` batches that nobody paid for.
-* `nobody_waits_longer`: what comes in when the allowance is used up is in a batch after at most `every`, whoever else sends what: all that waits is in that batch.
+* `nobody_waits_longer`: a batch is made after at most `every`, whoever else sends what. It takes in as much of what waits as it has room for.
+* `waits_for_those_ahead`: so with a room of `most` and `n` ahead in the queue, a request is in the batch after `n / most + 1` times `every`. A stranger who sends much makes everybody behind it wait, or
+  pay for a batch.
 -/
 
 namespace PanZk.Zkvm.SettlingPurse
@@ -96,7 +98,7 @@ theorem spent_is_bounded (t : Terms) (l : List (Nat × Bool)) (end_ : Nat) (h : 
   have : (run t ⟨t.burst, 0⟩ l).2 ≤ (t.burst * t.every + end_) / t.every := (Nat.le_div_iff_mul_le t.pos).2 (by omega)
   rwa [Nat.mul_comm, Nat.mul_add_div t.pos] at this
 
-/-- **Nobody waits longer than one allowance.** `every` after a purse was reckoned, a batch is made of whatever waits. -/
+/-- **No batch waits longer than one allowance.** `every` after a purse was reckoned, there is one for what waits. How much of that it holds is `waits_for_those_ahead`. -/
 theorem nobody_waits_longer (t : Terms) (some_ : 0 < t.burst) (p : Purse) (now : Nat) (h : p.at_ + t.every ≤ now) : (p.batch t now false).isSome = true := by
   have more : 1 ≤ (now - p.at_) / t.every := (Nat.le_div_iff_mul_le t.pos).2 (by omega)
   have ready : (p.now t now).ready ≠ 0 := by
@@ -104,6 +106,44 @@ theorem nobody_waits_longer (t : Terms) (some_ : 0 < t.burst) (p : Purse) (now :
     simp only
     split <;> dsimp only <;> omega
   simp [Purse.batch, ready]
+
+/-- With nothing paid, the next batch is at the latest `every` after the purse was reckoned, and the purse is reckoned anew then. -/
+theorem next_batch (t : Terms) (some_ : 0 < t.burst) (p : Purse) : ∃ q, p.batch t (p.at_ + t.every) false = some q ∧ q.at_ = p.at_ + t.every := by
+  have more : (p.at_ + t.every - p.at_) / t.every = 1 := by rw [Nat.add_sub_cancel_left, Nat.div_self t.pos]
+  refine ⟨⟨(p.now t (p.at_ + t.every)).ready - 1, (p.now t (p.at_ + t.every)).at_⟩, ?_, ?_⟩
+  · have ready : (p.now t (p.at_ + t.every)).ready ≠ 0 := by
+      unfold Purse.now
+      simp only [more]
+      split <;> dsimp only <;> omega
+    simp [Purse.batch, ready]
+  · unfold Purse.now
+    simp only [more]
+    split <;> dsimp only <;> omega
+
+/-- `n` requests in a queue that is taken in order, and a batch with room for `most` of them each time the allowance has one more: the purse and the queue after `k` batches. Whoever comes later is
+behind these and changes nothing for them. `none` would be a batch that was not there. -/
+def drained (t : Terms) (most : Nat) : Nat → Purse → Nat → Option (Purse × Nat)
+  | 0, p, n => some (p, n)
+  | k + 1, p, n => (p.batch t (p.at_ + t.every) false).bind fun q => drained t most k q (n - most)
+
+/-- **Whoever is in the queue waits for those ahead**: after `k` times `every`, `k * most` of them are in batches, and no fewer. -/
+theorem waits_for_those_ahead (t : Terms) (some_ : 0 < t.burst) (most : Nat) :
+    ∀ (k : Nat) (p : Purse) (n : Nat), ∃ q, drained t most k p n = some (q, n - k * most) ∧ q.at_ = p.at_ + k * t.every
+  | 0, p, n => ⟨p, by simp [drained], by simp⟩
+  | k + 1, p, n => by
+    obtain ⟨q, made, at_⟩ := next_batch t some_ p
+    obtain ⟨r, rest, at'⟩ := waits_for_those_ahead t some_ most k q (n - most)
+    refine ⟨r, ?_, ?_⟩
+    · simp only [drained, made, Option.bind_some, rest]
+      rw [Nat.sub_sub, Nat.succ_mul, Nat.add_comm most]
+    · rw [at', at_, Nat.succ_mul]
+      omega
+
+/-- **An empty purse is a long wait**: with the terms of a public network and four deposits a batch, whoever comes behind 400 deposits is in the batch after 101 times four minutes, 6.7 hours, and in none before. -/
+#tooth tooth_behind_four_hundred_deposits :
+    let after := fun k => (drained ⟨50, 240000, by decide⟩ 4 k ⟨0, 0⟩ 401).map (·.2)
+    after 1 = some 397 ∧ after 100 = some 1 ∧ after 101 = some 0 := by
+  decide +kernel
 
 /-- A payment for the settling is no request of the allowance: with none left the batch is made, and the purse is as it was. -/
 theorem who_pays_does_not_wait (t : Terms) (p : Purse) (now : Nat) : p.batch t now true = some (p.now t now) := by simp [Purse.batch]
@@ -115,6 +155,6 @@ ten at once and one in ten minutes they are eleven. -/
     (run ⟨1, 1, Nat.one_pos⟩ ⟨1, 0⟩ asks).2 = 1000 ∧ (run ⟨10, 600000, by decide⟩ ⟨10, 0⟩ asks).2 = 11 := by
   decide +kernel
 
-#assert_std_axioms now_le run_bound spent_is_bounded nobody_waits_longer who_pays_does_not_wait
+#assert_std_axioms now_le run_bound spent_is_bounded nobody_waits_longer next_batch waits_for_those_ahead who_pays_does_not_wait
 
 end PanZk.Zkvm.SettlingPurse
