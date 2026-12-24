@@ -12,7 +12,10 @@
 //! is `SolanaLift.Cpi.join_sound`. [`record`] is the same code on the caller's whole memory, which
 //! finds the slices.
 //!
-//! The input is one copied buffer (no `virtual_address_space_adjustments`), as the execution book has it.
+//! The input is one copied buffer (no `virtual_address_space_adjustments`), as the execution book has it. What goes
+//! through on Solana today, where each account is a region of its own, goes through here and leaves the same
+//! (`SolanaLift.Layout.instructions_today_are_the_older_ones`, which names what it leaves out); a program that reads
+//! past an account's data goes through here alone (`the_layouts_differ`).
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, OnceLock};
