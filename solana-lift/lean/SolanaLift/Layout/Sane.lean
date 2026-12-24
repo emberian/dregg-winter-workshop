@@ -140,9 +140,9 @@ structure Followed (instr : InstrInfo) (L : Nat → Prop) (U U' : TxnCtx) (o o' 
   sane : Sane o'.txn
 
 /-- **What goes through today goes through in the older layout, and leaves the same**, unless `Out` holds of the instruction. In the older layout the accounts in `L` have older data: they are of programs that wait for this one, and are not
-given to it. -/
+given to it, and none is the runtime's. -/
 def Follows (Out : TxnCtx → InstrInfo → Nat → Prop) (invoke invoke' : Invoker) : Prop :=
-  ∀ (L : Nat → Prop) (instr : InstrInfo) (cu : Nat) (U U' : TxnCtx), Tables L U U' → (∀ j, j < instr.accounts.size → ¬ L (idxOf instr j)) → U.resizeDelta ≤ U'.resizeDelta → U'.resizeDelta ≤ maxAccountDataAllocsPerTxn → Sane U' → Named U' instr →
+  ∀ (L : Nat → Prop) (instr : InstrInfo) (cu : Nat) (U U' : TxnCtx), Tables L U U' → (∀ j, j < instr.accounts.size → ¬ L (idxOf instr j)) → (∀ (k : Nat) (x : Account), L k → U'.accounts[k]? = some x → ¬ Keeper x.owner) → U.resizeDelta ≤ U'.resizeDelta → U'.resizeDelta ≤ maxAccountDataAllocsPerTxn → Sane U' → Named U' instr →
     (invoke' U' instr cu).result = .ok () → Out U' instr cu ∨ Followed instr L U U' (invoke U instr cu) (invoke' U' instr cu)
 
 #assert_std_axioms Sane.tame Worlds.looked Pair.behind

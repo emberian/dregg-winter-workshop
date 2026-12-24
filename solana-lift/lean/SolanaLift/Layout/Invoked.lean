@@ -109,7 +109,7 @@ variable {T₀ : TxnCtx} {instr : InstrInfo} {regions : Array RegionDesc} {metas
 
 /-- **An invocation that goes through today goes through in the older layout.** -/
 theorem invoked {Out : TxnCtx → InstrInfo → Nat → Prop} {invoke invoke' : Invoker} (fo : Follows Out invoke invoke') (C : Caller T₀ instr regions metas f f' s.ctx t.ctx) (r : Rel (planOf regions ch ne) s t) (small : (planOf regions ch ne).end_ ≤ 2 ^ 32)
-    (dep : t.ctx.isDeprecated = false) (gaps : t.memCfg.stackGaps = false) (res : Resolves t.ctx.txn instr) (W : Worlds lag T₀ instr regions amb s.ctx.txn t.ctx.txn s.vm.mem t.vm.mem) (away : ∀ j, j < instr.accounts.size → ¬ amb (idxOf instr j)) (sane : Sane t.ctx.txn)
+    (dep : t.ctx.isDeprecated = false) (gaps : t.memCfg.stackGaps = false) (res : Resolves t.ctx.txn instr) (W : Worlds lag T₀ instr regions amb s.ctx.txn t.ctx.txn s.vm.mem t.vm.mem) (away : ∀ j, j < instr.accounts.size → ¬ amb (idxOf instr j)) (theirs : ∀ (k : Nat) (x : Account), amb k → t.ctx.txn.accounts[k]? = some x → ¬ Keeper x.owner) (sane : Sane t.ctx.txn)
     (room : Roomy regions t.vm.mem) (own : ∀ p, t.ctx.txn.programKey? instr = some p → ¬ Keeper p) {a b c d e : Nat} {t' : SysState} (ok : exec (Sys.invokeSigned .c invoke' a b c d e) t = (.ok (), t')) :
     Litters a b c d e t ∨ (∃ callee U u, Invokes a b c d e t callee U u ∧ Out U callee u) ∨ ∃ s', exec (Sys.invokeSigned .c invoke a b c d e) s = (.ok (), s') ∧ Again lag (planOf regions ch ne) T₀ instr regions amb s t s' t' := by
   have K := C.known
@@ -209,13 +209,24 @@ theorem invoked {Out : TxnCtx → InstrInfo → Nat → Prop} {invoke invoke' : 
         have o2 := (look j' m h d rg x hj' fj' p hr hx).2.trans o
         exact own _ (by rw [← kin1.program instr]; exact owned_key hj' hx (TxnCtx.canDataBeChanged_ok o2).2) kp
     · exact no q e (Array.getElem?_eq_some_iff.1 he).1 he eq.symm
+  -- What it is not given is no account of the runtime's.
+  have theirs1 : ∀ (k : Nat) (x : Account), (Loose amb instr t.ctx.txn k ∧ ∀ (p : Nat) (e : Entry), p < es.size → es[p]? = some e → k ≠ idxOf instr e.j) → U'.accounts[k]? = some x → ¬ Keeper x.owner := fun k x ⟨l, no⟩ hx => by
+    rw [(Y.rest k no).1] at hx
+    rcases l with l | ⟨j, hj, fj, rfl, o⟩
+    · have h0 := Array.getElem?_eq_getElem (xs := t.ctx.txn.accounts) (i := k) (by rw [← kin1.size]; exact (Array.getElem?_eq_some_iff.1 hx).1)
+      have := ((tame1 k _ _ h0 hx).rests own fun ⟨j, hj, _, e⟩ => (away j hj (by rw [e]; exact l)).elim).2.1
+      rw [this]; exact theirs k _ l h0
+    · obtain ⟨m, h, d, p, -⟩ := K.table.placed j hj fj
+      obtain ⟨rg, -, hr, -⟩ := W.region j m h d hj fj p
+      have o2 := (look j m h d rg x hj fj p hr hx).2.trans o
+      exact own _ (by rw [← kin1.program instr]; exact owned_key hj hx (TxnCtx.canDataBeChanged_ok o2).2)
   rw [runs_run] at h6
   have ran : (invoke' (traced U' callee₀) callee₀ c2).result = .ok () := by
     cases hr : (invoke' (traced U' callee₀) callee₀ c2).result with
     | ok u => rfl
     | error h => rw [hr] at h6; cases h6
   rw [ran] at h6
-  rcases fo _ callee₀ c2 _ _ (Y.pair.same.traced callee₀) none_ (show U.resizeDelta ≤ U'.resizeDelta from Y.pair.behind K) Y.pair.cap (saneU.same rfl rfl rfl) named ran with out | F
+  rcases fo _ callee₀ c2 _ _ (Y.pair.same.traced callee₀) none_ theirs1 (show U.resizeDelta ≤ U'.resizeDelta from Y.pair.behind K) Y.pair.cap (saneU.same rfl rfl rfl) named ran with out | F
   · refine .inl ⟨callee₀, _, c2, ⟨cas', t₂, fl, _, h1, h5, rfl, rfl⟩, out⟩
   refine .inr ?_
   generalize ho' : invoke' (traced U' callee₀) callee₀ c2 = o' at *

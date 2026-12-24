@@ -161,7 +161,7 @@ theorem Going.step {P : Plan} (hP : P = planOf regions ch ne) {c c' : InvokeCtx}
 attribute [local irreducible] syscallHandler syscallByKey
 
 /-- **Each call of the program goes through in the older layout when it does today**, or is left out. -/
-theorem call_onward {Out : TxnCtx → InstrInfo → Nat → Prop} {invoke invoke' : Invoker} (fo : Follows Out invoke invoke') (small : (planOf regions ch ne).end_ ≤ 2 ^ 32) (res : Resolves T₀ instr) (away : ∀ j, j < instr.accounts.size → ¬ amb (idxOf instr j))
+theorem call_onward {Out : TxnCtx → InstrInfo → Nat → Prop} {invoke invoke' : Invoker} (fo : Follows Out invoke invoke') (small : (planOf regions ch ne).end_ ≤ 2 ^ 32) (res : Resolves T₀ instr) (away : ∀ j, j < instr.accounts.size → ¬ amb (idxOf instr j)) (theirs : ∀ (k : Nat) (x : Account), amb k → T₀.accounts[k]? = some x → ¬ Keeper x.owner)
     (own : ∀ p, T₀.programKey? instr = some p → ¬ Keeper p) {m m' : MemCfg} (lo : m.lowerRodata = m'.lowerRodata) (ga : m.stackGaps = false) (ga' : m'.stackGaps = false) (ol : m.vasAdjust = false) (k : U32) (s t : VmState) (e e' : InvokeCtx)
     (v : VmSame (planOf regions ch ne) s t) (G : Going lag T T₀ instr regions metas (planOf regions ch ne) amb f f' e e' s t) :
     LeftOut Out f' m' k t e' ∨ Onward (planOf regions ch ne) (Going lag T T₀ instr regions metas (planOf regions ch ne) amb f f') (syscallHandler f m invoke k s e) (syscallHandler f' m' invoke' k t e') := by
@@ -197,7 +197,11 @@ theorem call_onward {Out : TxnCtx → InstrInfo → Nat → Prop} {invoke invoke
           obtain ⟨h1, h2⟩ := res j hj fj
           refine ⟨?_, by rw [G.kin.keys]; exact h2⟩
           rw [Array.getElem?_eq_getElem (by rw [G.kin.size]; exact (Array.getElem?_eq_some_iff.1 (Option.eq_some_of_isSome h1)).1)]; rfl
-        have key := invoked (ch := ch) (ne := ne) fo G.caller r small G.dep ga' res' G.beside.worlds away G.sane G.room (by rw [G.kin.program instr]; exact own) hy
+        have theirs' : ∀ (k : Nat) (x : Account), amb k → e'.txn.accounts[k]? = some x → ¬ Keeper x.owner := fun k x l hx => by
+          have h0 := Array.getElem?_eq_getElem (xs := T₀.accounts) (i := k) (by rw [← G.kin.size]; exact (Array.getElem?_eq_some_iff.1 hx).1)
+          rw [(G.still k (fun ⟨j, hj, _, e⟩ => (away j hj (by rw [e]; exact l)).elim) _ _ h0 hx).2.1]
+          exact theirs k _ l h0
+        have key := invoked (ch := ch) (ne := ne) fo G.caller r small G.dep ga' res' G.beside.worlds away theirs' G.sane G.room (by rw [G.kin.program instr]; exact own) hy
         obtain ⟨s', h1, A⟩ := (key.resolve_left fun h => nl (.inl h)).resolve_left fun h => nl (.inr h)
         rw [h1]
         obtain ⟨⟨c1, V, a, hs⟩, ⟨c2, V', b, ht⟩, cu, W, C, kin, sane, room, still, rest⟩ := A
@@ -261,7 +265,7 @@ theorem short_input {T : TxnCtx} {instr : InstrInfo} (cfg : SerializeCfg) (pk : 
 /-- **A program that goes through today goes through in the older layout, and leaves the same.** The instruction may be one that another program invoked: then `L` is of the accounts whose data the older table has not brought up to date, none of which is given to
 this program. The program has none of the runtime's own keys. -/
 theorem program_follows {Out : TxnCtx → InstrInfo → Nat → Prop} {invoke invoke' : Invoker} (fo : Follows Out invoke invoke') {f' : FeatureSet} {env : ExecEnv} (F : Layouts env.features f') {l : Elf.Loaded} (v : l.version.stackFrameGaps = false)
-    {L : Nat → Prop} {instr : InstrInfo} {cu : Nat} {U U' : TxnCtx} (tb : Tables L U U') (away : ∀ j, j < instr.accounts.size → ¬ L (idxOf instr j)) (behind : U.resizeDelta ≤ U'.resizeDelta) (cap : U'.resizeDelta ≤ maxAccountDataAllocsPerTxn) (sane : Sane U') (named : Named U' instr)
+    {L : Nat → Prop} {instr : InstrInfo} {cu : Nat} {U U' : TxnCtx} (tb : Tables L U U') (away : ∀ j, j < instr.accounts.size → ¬ L (idxOf instr j)) (theirs : ∀ (k : Nat) (x : Account), L k → U'.accounts[k]? = some x → ¬ Keeper x.owner) (behind : U.resizeDelta ≤ U'.resizeDelta) (cap : U'.resizeDelta ≤ maxAccountDataAllocsPerTxn) (sane : Sane U') (named : Named U' instr)
     (own : ∀ p, U'.programKey? instr = some p → ¬ Keeper p) (went : (bpfExecute invoke' { env with features := f' } U' instr cu ⟨l, l.toProgram f'⟩ false).result = .ok ()) :
     Reaches (LeftOut Out f' (l.toProgram f').memCfg) invoke' { env with features := f' } U' instr cu ⟨l, l.toProgram f'⟩ ∨
       Followed instr L U U' (bpfExecute invoke env U instr cu ⟨l, l.toProgram env.features⟩ false) (bpfExecute invoke' { env with features := f' } U' instr cu ⟨l, l.toProgram f'⟩ false) := by
@@ -323,7 +327,7 @@ theorem program_follows {Out : TxnCtx → InstrInfo → Nat → Prop} {invoke in
   have key := run_onward (P := planOf sr₂.regions M.chained M.nonempty) (q := l.toProgram f') v (I := Going lag U U' instr sr₂.regions sr₂.metas (planOf sr₂.regions M.chained M.nonempty) L env.features f')
     (hs := syscallHandler env.features (l.toProgram env.features).memCfg invoke) (ht := syscallHandler f' (l.toProgram f').memCfg invoke') (E := LeftOut Out f' (l.toProgram f').memCfg)
     (fun G v st => G.step rfl v st) (fun _ G => ⟨⟨G.beside.ctx, G.beside.ix, G.beside.regs, G.beside.worlds, G.beside.cut⟩, G.caller, G.dep, G.sane, G.room, G.kin, G.still, G.rest⟩)
-    (fun k s t e e' v G => call_onward (ch := M.chained) (ne := M.nonempty) fo (by rw [en]; exact short_input _ pk count res sane.sizes named.data) res away own (by rw [pr]; rfl) gapless₀ gapless (by rw [pr]; rfl) k s t e e' v G)
+    (fun k s t e e' v G => call_onward (ch := M.chained) (ne := M.nonempty) fo (by rw [en]; exact short_input _ pk count res sane.sizes named.data) res away theirs own (by rw [pr]; rfl) gapless₀ gapless (by rw [pr]; rfl) k s t e e' v G)
     (cu - heapCost env.heapSize + 1) _ _ (startCtx env U instr sr) (startCtx { env with features := f' } U' instr sr₂) s0 ?_
   · rcases key with key | key
     · exact .inl ⟨sr₂, ok', key⟩
