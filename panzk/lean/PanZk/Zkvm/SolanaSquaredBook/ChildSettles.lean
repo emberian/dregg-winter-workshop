@@ -23,6 +23,8 @@ soundness of the proof system and is stated here as the assumption it is.
 * `no_more_out_than_in`: a child pays out, over any number of batches, no more than it took in.
 * `no_ledger_below_has_more`: down any path of ledgers, none has more than the one it began at.
 
+`LedgersAtAnyDepth` has the same of a tower of kernels between settlements, and takes for given that a child's account changes by its settlements alone: that is `child_goes_by_its_batches`.
+
 `LegFits.lands` and `LegFits.value` are about who is paid. Every exit of a child is of lamports. One with the data `landing` is for an account of the ledger above, and the parent's transaction has two
 accounts then, the child's and that one: as what a transaction moves comes to nothing (`balanced`), the one gets what the other gives, less the fee (`landing_is_paid`). The others are the exits of the
 parent's transaction, and the parent's batch pays them (`ups_are_paid`), so they go up from ledger to ledger to L1.
