@@ -125,7 +125,8 @@ cargo-build-sbf --arch v3 --manifest-path crates/dreggference-col-dispute/Cargo.
 
 # 2. Run wire invariants, Dispute58 & program LiteSVM E2E, and node end-to-end tests
 cargo test --release -p dreggference-wire --features std
-cargo test --release --manifest-path crates/dreggference-col-dispute/Cargo.toml --test svm_dispute58
+DISPUTE58_SO=$PWD/target/deploy/dreggference_col_dispute.so \
+  cargo test --release --manifest-path crates/dreggference-col-dispute/Cargo.toml --test svm_dispute58
 cargo test --release -p dreggference-sdk --test svm_e2e
 cargo test --release -p dreggference-node --test total_system
 cargo test --release -p dreggference-node --test http_tab_e2e
