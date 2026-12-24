@@ -60,6 +60,7 @@ ARTS = ROOT / "artifacts"                            # the last emitted artifact
 SBF = ROOT / "sbf"
 HEAVY_BINS = ROOT / "heavy-bins"
 FLOOR_GB = 10 if FORGE else 30                       # no step starts with less free on /
+BUILD_FLOOR_GB = 10 if FORGE else 40                 # nor a build of tests: hbox's last gigabytes are for the emission and other lanes
 LIGHT_JOBS, LIGHT_S, MERGED_S = 8 if FORGE else 4, 300, 240 if FORGE else 1500      # one gate's limit; of one executable for all its gates
 MEM_SUM = 13 if FORGE else 48                        # GB: the most one light run may have; forge has other tenants
 PART = 20                                            # gates of one executable in one run
@@ -245,8 +246,9 @@ def available_gb():
 def step(who, name, cmd, logf, mem, limit, cwd, env=None, slot=None, jobs=8, weight=None):
     """Run a bash command under swarm-build (in a reserved build slot when one is named, at
     another CPU weight than a lane's 50 when one is given). Returns (rc, seconds, peak MiB, killed at its cap)."""
-    while free_gb() < FLOOR_GB:
-        doing(who, f"waiting: {free_gb()} GB free on /, floor {FLOOR_GB}")
+    floor = BUILD_FLOOR_GB if name == "build" else FLOOR_GB
+    while free_gb() < floor:
+        doing(who, f"waiting: {free_gb()} GB free on /, floor {floor}")
         time.sleep(60)
     logf.parent.mkdir(parents=True, exist_ok=True)
     inner = ('cg=/sys/fs/cgroup$(cut -d: -f3 /proc/self/cgroup); '
