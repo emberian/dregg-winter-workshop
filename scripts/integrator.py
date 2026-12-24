@@ -690,6 +690,10 @@ EMITTING = threading.Event()
 def lean_loop():
     while True:
         try:
+            if NEXT.exists():                        # a new version takes over: it begins the emission
+                doing("lean", "begins nothing: a new version of this loop takes over")
+                time.sleep(10)
+                continue
             c = fetch()
             e, src = S["emitted"], LEAN / "src"
             # A job that failed runs again with the next commit's emission, or after a while: it may have been ended for want of memory.
@@ -1533,6 +1537,17 @@ def rev():
     return S["emitted"] and (S["emitted"].get("rev") or S["emitted"]["at"])
 
 
+def lacks(commit):
+    """What the commit declares in scripts/artifacts.tsv and the store does not have, without the jobs that failed: a crate that reads one of
+    these does not compile, and on hbox that is known only after a quarter of an hour of building."""
+    out = []
+    for l in git("show", f"{commit}:scripts/artifacts.tsv").splitlines():
+        f = l.split("\t")
+        if l.strip() and not l.startswith("#") and len(f) > 5 and f[0] != "name" and f[0] not in S["emit"]:
+            out += [o for o in f[5].split() if not (ARTS / o).exists()]
+    return out
+
+
 def batch_loop():
     last, tested, then = S["batches"][-1]["commit"] if S["batches"] else None, None, []
     while True:
@@ -1593,6 +1608,14 @@ def batch_loop():
                 doing("batch", "idle: the heavy gates of the last batch still run")
                 time.sleep(20)
                 continue
+            if not FORGE and not pinned and S["emitted"] and pick and pick != last and (new := lacks(pick)):
+                e = S["emitted"]
+                if not e.get("pending") and e["commit"] != last and not lacks(e["commit"]):
+                    pick = e["commit"]                           # the newest that has all it reads
+                elif time.time() - began < 3 * 3600:
+                    doing("batch", f"waiting for the emission: {len(new)} files that {pick[:9]} declares are not there yet, as {new[0]}")
+                    time.sleep(20)
+                    continue
             if not pick or pick == last:
                 doing("batch", "idle: main has not moved")
                 time.sleep(10)
@@ -2267,7 +2290,7 @@ def run():
     while True:
         for _ in range(120):
             time.sleep(30)
-            if NEXT.exists() and not RUNNING:              # nothing slow is lost; a batch that is cut short begins again within minutes
+            if NEXT.exists() and not RUNNING and not EMITTING.is_set() and "the build" not in BUSY:      # nothing slow is lost
                 log("a new version takes over")
                 NEXT.replace(LOOP / "integrator.py")
                 subprocess.Popen(["bash", "-c", "sleep 3; " + start_line(LOOP)], start_new_session=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
