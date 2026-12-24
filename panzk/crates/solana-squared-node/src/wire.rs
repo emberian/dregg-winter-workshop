@@ -1906,12 +1906,11 @@ pub enum MempoolAction {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         admission_hex: Option<String>,
     },
-    /// Spend a shielded note into others of the account: `kept` and `change` are their records. It takes back an intent of the note.
+    /// Spend a shielded note into a new one of the account, all of it: `kept` is its record, and every renewal has that one. It takes back an intent of the note.
     ShieldedRenew {
         spend_wire_hex: String,
-        kept: Option<ShieldedRecordWire>,
-        change: Option<ShieldedRecordWire>,
-        /// With it both are clean before a gated pool.
+        kept: ShieldedRecordWire,
+        /// With it the new note is clean before a gated pool.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         admission_hex: Option<String>,
     },

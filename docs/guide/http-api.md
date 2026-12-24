@@ -98,11 +98,11 @@ One JSON object a message, by its `event`:
 |---|---|---|
 | `POST /submit` | some kinds | Any [action](#actions). Answers with the operator's receipt at once |
 | `POST /faucet` | yes | Test lamports or notes for an address |
-| `POST /faucet/stake` | yes | The least bond of the network's test token, for `{"to": <a Solana address in hex>}` that has a token account for it: once |
+| `POST /faucet/stake` | yes | The least bond of the network's test token, for `{"to": <a Solana address in hex>}` that has a token account for it: once. None on a network of many producers, whose stakes vote |
 | `GET`, `POST /pay/<account>/<lamports>` | yes | A transaction request of [Solana Pay](https://github.com/solana-foundation/pay/blob/main/typescript/packages/solana-pay/spec/SPEC.md): a wallet that scans `solana:https://<host>/node/pay/…` posts `{account}` and has the deposit to sign, in base 64. The faucet's process answers it, and `GET /faucet` says `pay` where it does |
 | `POST /swap` | yes | A shielded offer. Answers when its batch is certified, or `{waits, until, met}` when no batch filled it yet. `met` is true where the pool alone would have paid its limit and the node found no one price for the whole batch |
 | `POST /exit` | yes | A shielded exit to Solana |
-| `POST /renew` | yes | A shielded note into a new one of its owner. Takes back an offer of the note |
+| `POST /renew` | yes | All of a shielded note into a new one of its owner: `{spend, kept}`, where `kept` is the new note's record. Takes back an offer of the note |
 | `POST /improve` | yes | A `bounty_improve` action, with its certificate of about a megabyte |
 | `POST /improve/check` | yes | What a contract would say to `{address, circuit, certificate}`, with nothing changed |
 | `POST /verifier/check` | yes | What an identity would say to `{address, verifier, certificate}`, with nothing changed |

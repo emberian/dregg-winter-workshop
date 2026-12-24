@@ -1445,14 +1445,6 @@ impl Work {
         if touches(env, action).iter().any(is_names) {
             return Err("the directory's account is nobody's to move".into());
         }
-        // The vault program pays no exit to the vault itself (`bridge::claim`), so whoever sent lamports there would have lost them, and the batch's settler the rent of its record.
-        let out = match action {
-            MempoolAction::TransferOrExit { exit_recipient_hex: Some(to), .. } | MempoolAction::BountyPay { to_hex: to, .. } => Some(to),
-            _ => None,
-        };
-        if out.is_some_and(|to| to.eq_ignore_ascii_case(&hex::encode(env.instance))) {
-            return Err("that is the vault's own address, and nobody could ever have Solana pay it: name an address of yours".into());
-        }
         match action {
             MempoolAction::CreateAccount { vk, commitment, number, signer_pubkey_hex } => {
                 if let Some(pk) = signer_pubkey_hex {
@@ -1514,17 +1506,18 @@ impl Work {
                 self.run(&Transaction { salt, legs, fee: *fee, ..Transaction::default() }, shown.into_iter().chain([Proof::Shielded(Box::new(m.leg))]).collect())?;
                 Ok(json!({ "commitments": cms.iter().map(hex::encode).collect::<Vec<_>>() }))
             }
-            MempoolAction::ShieldedRenew { spend_wire_hex, kept, change, admission_hex } => {
+            MempoolAction::ShieldedRenew { spend_wire_hex, kept, admission_hex } => {
                 let p = env.pool.as_ref().ok_or("no shielded account")?;
                 let spend = Spend::from_bytes(&unhex("a spend", spend_wire_hex)?).ok_or("not a spend")?;
                 let notes = self.state.notes.clone().ok_or("no shielded account")?;
+                recorded(Some(kept), &spend.made[0])?;
                 fresh(env, &self.state, &notes, &spend, 0, &renew_binding(&notes.scope()))?;
                 let clean = self.passes(env, &spend, admission_hex.as_deref(), false)?;
                 let salt = [vk_account(self.batch.ledger(), &p.notes)?.nonce, RENEW_SALT, 0, 0];
                 let (made, nfs) = (spend.made, spend.nullifiers);
                 let m = notes.renewed(spend, salt, self.slot())?;
                 let legs = vec![leg(p.notes, m.after.commitment(), 0, (p.shielded.asset, 0), Auth::Claimed)];
-                self.notes_made(env, m.after, made, [kept, change].into_iter().flatten().cloned().collect(), clean);
+                self.notes_made(env, m.after, made, vec![kept.clone()], clean);
                 self.spent(&p.shielded, nfs);
                 self.run(&Transaction { salt, legs, ..Transaction::default() }, vec![Proof::Shielded(Box::new(m.leg))])?;
                 Ok(json!({ "commitment": hex::encode(made[0]) }))
@@ -1534,7 +1527,7 @@ impl Work {
                 let (to, spend) = (decode_hex_exact::<32>("to_hex", to_hex)?, Spend::from_bytes(&unhex("a spend", spend_wire_hex)?).ok_or("not a spend")?);
                 let out = lamports.checked_add(*fee).filter(|n| *n < LIMIT && *lamports != 0).ok_or("an amount")?;
                 let notes = self.state.notes.clone().ok_or("no shielded account")?;
-                recorded(change, &spend.made[0])?;
+                recorded(change.as_ref(), &spend.made[0])?;
                 fresh(env, &self.state, &notes, &spend, out, &exit_binding(&notes.scope(), &key_of(&to), *lamports, *fee))?;
                 let clean = self.passes(env, &spend, admission_hex.as_deref(), false)?;
                 let salt = [vk_account(self.batch.ledger(), &p.notes)?.nonce, EXIT_SALT, 0, 0];
@@ -2046,7 +2039,7 @@ fn records_of(a: &MempoolAction) -> Vec<&ShieldedRecordWire> {
         MempoolAction::ShieldedSwap { payout, change, .. } => std::iter::once(payout).chain(change).collect(),
         MempoolAction::ShieldedExit { change, .. } => change.iter().collect(),
         MempoolAction::Shield { records, .. } => records.iter().collect(),
-        MempoolAction::ShieldedRenew { kept, change, .. } => kept.iter().chain(change).collect(),
+        MempoolAction::ShieldedRenew { kept, .. } => vec![kept],
         MempoolAction::Market { act: MarketAct::Basket { note: Some(n), .. } } => n.change.iter().collect(),
         _ => vec![],
     }
@@ -2054,8 +2047,8 @@ fn records_of(a: &MempoolAction) -> Vec<&ShieldedRecordWire> {
 
 /// The change of a spend, whose commitment is `cm`, comes with its record, also when nothing is left. Everybody reads the commitments and which of them have a record: a
 /// spend without one would say that its note was of just what it paid.
-pub(crate) fn recorded(change: &Option<ShieldedRecordWire>, cm: &Hash) -> Result<(), String> {
-    let good = change.as_ref().is_some_and(|r| r.commitment_hex.eq_ignore_ascii_case(&hex::encode(cm)));
+pub(crate) fn recorded(change: Option<&ShieldedRecordWire>, cm: &Hash) -> Result<(), String> {
+    let good = change.is_some_and(|r| r.commitment_hex.eq_ignore_ascii_case(&hex::encode(cm)));
     good.then_some(()).ok_or_else(|| "the note's change comes without its record, and everybody would see that nothing is left of the note: send one for a change of nothing too".into())
 }
 
@@ -2399,7 +2392,7 @@ impl Draft {
         if self.w.slot() > *until {
             return Err("an offer past its last slot".into());
         }
-        recorded(change, &spend.made[1])?;
+        recorded(change.as_ref(), &spend.made[1])?;
         fresh(env, &self.w.state, &notes, &spend, 0, &swap_binding(&notes.scope(), &p.shielded.digest(), *until))?;
         self.w.passes(env, &spend, admission_hex.as_deref(), true)?;
         env.takes()?;
@@ -2597,6 +2590,11 @@ fn tried<R>(env: &mut Env, w: &Work, f: impl Fn(&Env, &mut Work) -> Result<R, St
     let alone = |env: &mut Env| {
         let mut alone = Work { batch: Batch::new(env.inst, w.batch.ledger()), proofs: vec![], ..w.clone() };
         f(env, &mut alone)?;
+        // The vault program pays no exit to the vault itself (`bridge::claim`), so whoever sent lamports there would have lost them, and the batch's settler the rent of its record. That is so whatever
+        // kind of action it is that they leave by.
+        if alone.batch.exits().iter().any(|x| x.to == key_of(&env.instance)) {
+            return Err("that is the vault's own address, and nobody could ever have Solana pay it: name an address of yours".into());
+        }
         env.shows(alone.batch.claims(), &alone.proofs)?;
         alone.batch.proving_tape().run().map_err(|e| format!("the ledger refuses it: {e:?}"))?;
         all_shown(env, alone.batch.claims(), &alone.proofs)
@@ -3381,7 +3379,7 @@ mod tests {
             let notes = t.state.notes.as_ref().unwrap();
             let made = notes.renew(owned, owned.note.amount, (note.owner_root, note.salt), (note.owner_root, [m; 24]), [0; 4], t.state.tip.slot + 1, t.member.profile(), [m; 32]);
             let amm::Op::Renew { spend, .. } = made.unwrap().leg.op else { panic!("a renewal") };
-            MempoolAction::ShieldedRenew { spend_wire_hex: hex::encode(spend.to_bytes()), kept: Some(wired(&kept)), change: None, admission_hex: None }
+            MempoolAction::ShieldedRenew { spend_wire_hex: hex::encode(spend.to_bytes()), kept: wired(&kept), admission_hex: None }
         }
     }
 
@@ -3660,9 +3658,12 @@ mod tests {
         let change = amm::Owned { note: made[1], ..o };
         let notes = t.state.notes.clone().unwrap();
         let to = [0x77; 32];
-        let spend = notes.exit(&change, key_of(&to), SOL, 9, [0; 4], [5; 24], slot + 1, t.member.profile(), [6; 32]).unwrap();
-        let amm::Op::Exit { spend, .. } = spend.leg.op else { panic!("an exit") };
-        let exit = MempoolAction::ShieldedExit { to_hex: hex::encode(to), lamports: SOL, fee: 9, spend_wire_hex: hex::encode(spend.to_bytes()), change: Some(record(&spend.made[0])), admission_hex: None };
+        let exits = |to: [u8; 32]| {
+            let spend = notes.exit(&change, key_of(&to), SOL, 9, [0; 4], [5; 24], slot + 1, t.member.profile(), [6; 32]).unwrap();
+            let amm::Op::Exit { spend, .. } = spend.leg.op else { panic!("an exit") };
+            (MempoolAction::ShieldedExit { to_hex: hex::encode(to), lamports: SOL, fee: 9, spend_wire_hex: hex::encode(spend.to_bytes()), change: Some(record(&spend.made[0])), admission_hex: None }, spend)
+        };
+        let ((exit, spend), lost) = (exits(to), exits(t.member.instance).0);
         // One that shows that nothing is left of its note, or has another's record in its place, is refused.
         let bare = |with: Option<ShieldedRecordWire>| {
             let mut e = exit.clone();
@@ -3670,9 +3671,11 @@ mod tests {
             *change = with;
             e
         };
-        let a = t.batch(&[], vec![bare(None), bare(Some(record(&spend.made[1]))), exit.clone(), exit, swap(&x)], &[]);
-        assert_eq!(a.results.iter().map(Result::is_ok).collect::<Vec<_>>(), [false, false, true, false, false]);
+        let a = t.batch(&[], vec![bare(None), bare(Some(record(&spend.made[1]))), lost, exit.clone(), exit, swap(&x)], &[]);
+        assert_eq!(a.results.iter().map(Result::is_ok).collect::<Vec<_>>(), [false, false, false, true, false, false]);
         assert!(a.results[0].as_ref().unwrap_err().contains("without its record"));
+        // By whatever way lamports leave, they do not go to the vault itself.
+        assert!(a.results[2].as_ref().unwrap_err().contains("the vault's own address"));
         assert_eq!(a.exits, [Exit::pay(to, SOL)]);
 
         // A state that says something else than its ledger does not read.

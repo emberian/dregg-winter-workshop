@@ -23,7 +23,7 @@ fn an_admission_goes_where_its_request_has_it() {
     // A trade's comes beside fields that are read without it.
     let renew = |b: &[u8]| {
         assert_eq!(b, br#"{"spend":"77"}"#);
-        Ok(MempoolAction::ShieldedRenew { spend_wire_hex: "77".into(), kept: None, change: None, admission_hex: None })
+        Ok(MempoolAction::ShieldedRenew { spend_wire_hex: "77".into(), kept: crate::book::a_record(&[0; 32]), admission_hex: None })
     };
     let Ok(MempoolAction::ShieldedRenew { admission_hex, .. }) = admitted(br#"{"spend":"77","admission":"abcd"}"#, renew) else { panic!("a renewal") };
     assert_eq!(admission_hex.as_deref(), Some("abcd"));

@@ -646,10 +646,7 @@ struct ExitRequest {
 #[serde(deny_unknown_fields)]
 struct RenewRequest {
     spend: String,
-    #[serde(default)]
-    kept: Option<WalletRecord>,
-    #[serde(default)]
-    change: Option<WalletRecord>,
+    kept: WalletRecord,
 }
 
 #[derive(Deserialize)]
@@ -720,7 +717,7 @@ fn swap_action(r: SwapRequest) -> MempoolAction {
 }
 
 fn renew_action(r: RenewRequest) -> MempoolAction {
-    MempoolAction::ShieldedRenew { spend_wire_hex: r.spend, kept: r.kept.map(Into::into), change: r.change.map(Into::into), admission_hex: None }
+    MempoolAction::ShieldedRenew { spend_wire_hex: r.spend, kept: r.kept.into(), admission_hex: None }
 }
 
 fn exit_action(r: ExitRequest) -> MempoolAction {
