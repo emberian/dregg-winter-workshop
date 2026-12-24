@@ -395,6 +395,8 @@ import Dsig.Compiler.SlabCircuitKat
 import Dsig.Spine.SheetpanObligationDemo
 import Dsig.Prelude.CollisionIn
 import Dsig.Prelude.CountingGame
+import Dsig.Prelude.FinDist
+import Dsig.Prelude.Emulation
 import Dsig.Crypto.FastBoolSumcheck
 import Dsig.Crypto.DovetailBitLift
 import Dsig.Crypto.BinaryGkrDovetail
