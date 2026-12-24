@@ -107,7 +107,7 @@ For RFQ compare two independent parties settling both legs atomically. Record
 who learns the pair and size, who can decline after seeing the quote, the
 deadline, and whether both recipients can recover and spend. SEAL §4.6 keeps
 pair and size off chain but discloses the request to solicited makers.
-Track uniform-price auctions separately in the [workshop](../../docs/WORKSHOP_STATE.md).
+Track uniform-price auctions separately in the [workshop](../../docs/notes/workshop-state-2026-12-15.md).
 
 Local standalone publication follows two deposits. The deposit ABIs and
 recovery data differ. Record the exact prefix, token, payer, prior publication
