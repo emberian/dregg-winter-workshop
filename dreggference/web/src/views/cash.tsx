@@ -144,7 +144,7 @@ function Send(p: { session: Session }) {
   return <div class="form">
     <div class="pair"><Field name="Amount" unit="SOL" value={amount()} set={setAmount} numeric /><To session={p.session} of={to} name="To the Solana address" placeholder="Any address, or @name" /></div>
     <Go of={go} name="Send" busy="Proving on this device…" disabled={!p.session.me()} />
-    <p class="fine">Solana sees the amount and who is paid, and not whose note it was. When its batch has settled, claim it under <a href="#/crossing">Move SOL</a>.</p>
+    <p class="fine">Solana sees the amount and who is paid, and not whose note it was. It pays once the batch has settled and somebody asks it to. Let whoever is paid do that, or the network where it does: if you ask, under <a href="#/crossing">Move SOL</a>, your wallet's address is on Solana beside the payment.</p>
   </div>;
 }
 

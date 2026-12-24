@@ -437,6 +437,15 @@ try {
     await p.locator("input[name=passphrase]").fill(PASS);
     await p.getByRole("button", { name: "Unlock" }).click();
     await p.locator(".address").waitFor();
+    // Removed, it leaves the record of one-time keys and nothing else.
+    await p.evaluate(() => chrome.storage.local.set({ activity: { iv: "", ciphertext: "" }, oneTime: { a: { b: [] } } }));
+    await p.getByText("Remove this wallet").click();
+    await p.getByRole("button", { name: "Remove", exact: true }).click();
+    await p.getByText("Tick the box first.").waitFor();
+    await p.locator("input[name=sure]").check();
+    await p.getByRole("button", { name: "Remove", exact: true }).click();
+    await p.getByRole("button", { name: "I have a recovery code" }).waitFor();
+    assert.deepEqual(await p.evaluate(() => chrome.storage.local.get(null)), { oneTime: { a: { b: [] } } });
   } finally { await restored.close(); }
 
   // --- Embedded ---

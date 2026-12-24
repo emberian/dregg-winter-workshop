@@ -165,6 +165,20 @@ function connect(network: Network | null, done: () => Promise<void>): HTMLElemen
   })), out);
 }
 
+/** Take the wallet out of the browser. `alone`: a passkey makes its keys again, and otherwise only the recovery code does. */
+function remove(alone: boolean, done: () => Promise<void>): HTMLElement {
+  const sure = document.createElement("input"), out = el("p", "outcome"), label = document.createElement("label");
+  sure.type = "checkbox"; sure.name = "sure";
+  label.append(sure, alone ? " I know which passkey opens it" : " I have the recovery code");
+  return el("details", "", el("summary", "", "Remove this wallet"),
+    el("p", "quiet", "This removes the keys, the credentials, the list of what the wallet did and the sites it let in. " + (alone ? "Its passkey opens it again." : "Only its recovery code brings it back, and without that everything it holds is lost.")
+      + " Links and payments to names that nobody has taken can then be taken back by nobody: take them back first. The record of which one-time keys have signed stays, so that none signs twice if you come back."),
+    label, out, el("div", "row", button("Remove", "", async () => {
+      if (!sure.checked) { out.textContent = "Tick the box first."; return; }
+      await send({ do: "remove" }); await done();
+    })));
+}
+
 async function overview(): Promise<void> {
   const s = await send({ do: "state" }) as State;
   if (!s.exists) return setup(root, async v => { await send({ do: "create", ...v }); await overview(); });
@@ -185,6 +199,7 @@ async function overview(): Promise<void> {
         const why = r.refused.flatMap((x, i) => x === null ? [] : [` Release ${i + 1} does not count: ${x}.`]).join("");
         return (r.why === null ? `Anyone may finish this recovery. ${r.devices.need} of ${r.devices.keys.length} new devices then spend: ${r.devices.keys.map(k => k === s.account!.pqDevice ? "this wallet" : k.slice(0, 16)).join(", ")}.` : `The recovery at lane ${r.lane} cannot finish: ${r.why}.`) + why;
       }),
+    remove(false, overview),
     el("div", "row", button("Open in a tab", "", () => chrome.tabs.create({ url: chrome.runtime.getURL("popup.html") })), button("Lock", "primary", async () => { await send({ do: "lock" }); await overview(); })));
   await l?.refresh();
 }

@@ -24,7 +24,8 @@ const windows: Windows = {
 const decisions = new Decisions(windows);
 chrome.windows.onRemoved.addListener(id => decisions.closed(id));
 
-// Firefox has no access levels: content scripts could read the store there. It holds ciphertext, permissions and the network.
+// Firefox has no access levels: content scripts could read the store there. It holds ciphertext, permissions,
+// the network, and how often each one-time key has signed.
 const guarded = chrome.storage.local.setAccessLevel?.({ accessLevel: "TRUSTED_CONTEXTS" });
 const store: Store = {
   async get(key) { await guarded; return (await chrome.storage.local.get(key))[key]; },
@@ -40,6 +41,11 @@ chrome.alarms.onAlarm.addListener(a => { if (a.name === LOCK) void lock(); });
 const pages = new Rate(30, 60_000);
 chrome.tabs.onRemoved.addListener(tab => pages.forget(tab));
 
+/** Tell the pages of `site` that the wallet is gone for them. */
+async function told(site: string): Promise<void> {
+  for (const tab of await chrome.tabs.query({})) if (tab.id !== undefined) chrome.tabs.sendMessage(tab.id, { channel: CHANNEL, event: "disconnect", site }).catch(() => {});
+}
+
 /** What the toolbar's page may do. */
 async function own(m: Record<string, unknown>): Promise<unknown> {
   const w = await wallet, l = await ledger, amount = (k: string) => {
@@ -54,6 +60,14 @@ async function own(m: Record<string, unknown>): Promise<unknown> {
     }
     case "unlock": return w.unlock(String(m.passphrase), m.prf as string | undefined);
     case "lock": return lock();
+    case "remove": {
+      const sites = Object.keys(await w.permissions());
+      await lock();
+      // How often each one-time key has signed stays: the wallet may come back.
+      await chrome.storage.local.remove(Object.keys(await chrome.storage.local.get(null)).filter(k => k !== "oneTime"));
+      for (const site of sites) await told(site);
+      return;
+    }
     case "network": return w.setNetwork(m.network);
     case "connect": return w.connect(String(m.url));
     case "overview": return l.overview();
@@ -75,8 +89,7 @@ async function own(m: Record<string, unknown>): Promise<unknown> {
     case "recovery": return w.core.call({ recovery: m.recovery });
     case "forget": {
       await w.forget(String(m.site));
-      for (const tab of await chrome.tabs.query({})) if (tab.id !== undefined) chrome.tabs.sendMessage(tab.id, { channel: CHANNEL, event: "disconnect", site: m.site }).catch(() => {});
-      return;
+      return told(String(m.site));
     }
     default: throw new Error("Not something the wallet does.");
   }

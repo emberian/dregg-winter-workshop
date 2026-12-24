@@ -7,7 +7,7 @@ import type { Disclosure } from "./disclosure.ts";
 import { type Attempt, type Kind, type Method, type Permissions, allowed, readPermissions } from "./gate.ts";
 import type { Mine } from "./pieces.ts";
 import type { Prove } from "./prover.ts";
-import { type Closed, type Kept, type Sealed, backupOf, open, openHere, openText, seal, sealHere, sealText, seedOf } from "./vault.ts";
+import { type Closed, type Kept, type Sealed, backupOf, open, openHere, openText, seal, sealHere, sealText, sealedIn, seedOf, storeKey } from "./vault.ts";
 import { Node, baseUrl } from "./node.ts";
 import { encode, framed, hex, unhex } from "./wire.ts";
 
@@ -366,10 +366,13 @@ export class Wallet {
   /** The credentials that the wallet keeps, whole. No site gets this. */
   async credentials(): Promise<Credential[]> {
     const closed = await this.store.get("credentials") as Closed | undefined;
-    return closed === undefined ? [] : JSON.parse(await openText(this.#storeKey(), closed)) as Credential[];
+    return closed === undefined ? [] : JSON.parse(await openText(await this.storeKey(), "credentials", closed)) as Credential[];
   }
-  #storeKey(): Uint8Array { return unhex(this.core.call<string>("storeKey")); }
-  async #keep(l: readonly Credential[]): Promise<void> { await this.store.set("credentials", await sealText(this.#storeKey(), JSON.stringify(l))); }
+  /** The key of what the wallet stores beside its vault. Only an open wallet has it. */
+  storeKey(): Promise<CryptoKey> { return storeKey(unhex(this.core.call<string>("storeKey"))); }
+  /** Where its ledger notes what it did: nobody reads it while the wallet is locked. */
+  lists(): Store { return sealedIn(this.store, this.storeKey()); }
+  async #keep(l: readonly Credential[]): Promise<void> { await this.store.set("credentials", await sealText(await this.storeKey(), "credentials", JSON.stringify(l))); }
 
   async #node(): Promise<Node> {
     const n = await this.network();

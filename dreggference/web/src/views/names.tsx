@@ -4,7 +4,7 @@ import { For, type JSX, Match, Show, Switch, createResource, createSignal } from
 import type { Pin } from "../../wallet-ext/src/names";
 import type { Letter } from "../../wallet-ext/src/ledger";
 import type { Chain } from "../chain";
-import { base58, count, size, sol } from "../format";
+import { base58, count, size } from "../format";
 import type { Session } from "../session";
 import { Copy, type Doing, Field, Go, Panel, doing } from "../ui";
 
@@ -54,7 +54,7 @@ export function People(p: { session: Session; pick: (name: string) => void; pay?
 /** A payment that waits for a name of this wallet. */
 export function Waits(p: { session: Session; of: Letter }) {
   const take = doing(async () => { await p.session.act(l => l.take(p.of.seed)); });
-  return <li><strong>{sol(p.of.lamports)}</strong><div><span>Sent to your name</span><small>The sender can take it back until you take it</small></div><Go of={take} name="Take it" busy="Taking it, a few seconds…" /></li>;
+  return <li><strong>A payment</strong><div><span>Sent to your name</span><small>You see how much when you take it. Asking the node before would tell it that this payment is yours. The sender can take it back until then</small></div><Go of={take} name="Take it" busy="Taking it, a few seconds…" /></li>;
 }
 
 /** What `@name` stands for, or an address as it was typed. */

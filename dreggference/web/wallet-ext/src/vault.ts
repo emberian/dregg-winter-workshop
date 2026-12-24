@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // The seed at rest: AES-256-GCM under a key from the passphrase by PBKDF2-SHA256, and from a passkey's PRF where there is one.
-// Whatever is stored is ciphertext, its salts and how to ask for the key.
+// What this file writes is ciphertext, its salts and how to ask for the key. Beside it a wallet stores in the clear which network it is on, which sites it
+// lets in, and how often each one-time key has signed (`Wallet`), which names its account.
+import type { Store } from "./wallet.ts";
 
 export const ITERATIONS = 600_000;
 export const MIN_PASSPHRASE = 10;
@@ -84,18 +86,32 @@ export async function openHere(k: Kept): Promise<Uint8Array> {
 
 /** Text that the open wallet alone reads again, under a key that its module makes of the seed. */
 export type Closed = { iv: string; ciphertext: string };
-const CLOSED = text("solana2-vault/credentials");
-const storeKey = (key: Uint8Array) => crypto.subtle.importKey("raw", key as B, "AES-GCM", false, ["encrypt", "decrypt"]).finally(() => key.fill(0));
-/** `key` is wiped. */
-export async function sealText(key: Uint8Array, s: string): Promise<Closed> {
+/** That key as the browser holds it: no script reads its bytes again. `key` is wiped. */
+export const storeKey = (key: Uint8Array): Promise<CryptoKey> => crypto.subtle.importKey("raw", key as B, "AES-GCM", false, ["encrypt", "decrypt"]).finally(() => key.fill(0));
+/** `what` the text is, which it opens as and as nothing else. */
+export async function sealText(key: CryptoKey, what: string, s: string): Promise<Closed> {
   const iv = random(12);
-  return { iv: b64(iv), ciphertext: b64(new Uint8Array(await crypto.subtle.encrypt({ name: "AES-GCM", iv, additionalData: CLOSED }, await storeKey(key), text(s)))) };
+  return { iv: b64(iv), ciphertext: b64(new Uint8Array(await crypto.subtle.encrypt({ name: "AES-GCM", iv, additionalData: text("solana2-vault/" + what) }, key, text(s)))) };
 }
-export async function openText(key: Uint8Array, c: Closed): Promise<string> {
-  const k = await storeKey(key);
-  try { return new TextDecoder().decode(await crypto.subtle.decrypt({ name: "AES-GCM", iv: unb64(c.iv), additionalData: CLOSED }, k, unb64(c.ciphertext))); }
-  catch { throw new Error("The stored credentials are not this wallet's."); }
+export async function openText(key: CryptoKey, what: string, c: Closed): Promise<string> {
+  try { return new TextDecoder().decode(await crypto.subtle.decrypt({ name: "AES-GCM", iv: unb64(c.iv), additionalData: text("solana2-vault/" + what) }, key, unb64(c.ciphertext))); }
+  catch { throw new Error(`The stored ${what} are not this wallet's.`); }
 }
+
+/** The browser's own key, for what a page notes beside a wallet that is an extension. */
+export const browserKey = async (): Promise<CryptoKey> => (await keyHere(true))!;
+/** `store` with every value sealed. What a wallet did is a list of whom it paid, of the seeds of links that nobody has opened, and of the notes it offered.
+ *  Pages wrote it in the clear until 2026-12-24: what is found so is sealed when it is first read. */
+export const sealedIn = (store: Store, key: Promise<CryptoKey>): Store => {
+  const set = async (name: string, value: unknown) => store.set(name, await sealText(await key, name, JSON.stringify(value)));
+  return { set, async get(name) {
+    const v = await store.get(name) as Partial<Closed> | undefined;
+    if (v === undefined) return undefined;
+    if (typeof v?.iv === "string" && typeof v.ciphertext === "string") return JSON.parse(await openText(await key, name, v as Closed));
+    await set(name, v);
+    return v;
+  } };
+};
 
 const checksum = async (seed: Uint8Array) => new Uint8Array(await crypto.subtle.digest("SHA-256", new Uint8Array([...text("solana2-backup/v1"), ...seed]))).slice(0, 4);
 

@@ -67,7 +67,9 @@ async function person(who, at, key, phone = false) {
   page.on("pageerror", e => errors.push(who + ": " + e));
   const press = (name, in_ = page) => in_.getByRole("button", { name, exact: true }).first().click();
   const shot = async name => { if (shots) await page.screenshot({ path: `${shots}/${who}-${name}.png`, fullPage: true }); };
-  const activity = () => page.evaluate(() => Object.entries(localStorage).filter(([k]) => k.endsWith("/activity")).flatMap(([, v]) => JSON.parse(v)));
+  // What the page shows of it: in the browser's store the list is sealed.
+  const activity = () => page.locator("ul.activity > li").evaluateAll(all => all.map(li => ({ title: li.querySelector("span").textContent, status: li.dataset.is, detail: li.querySelectorAll("small")[1]?.textContent ?? "",
+    seq: li.querySelector('a[href^="#/ledger/"]')?.getAttribute("href").split("/").pop(), signature: li.querySelector('a[href*="/tx/"]')?.href.match(/\/tx\/([1-9A-HJ-NP-Za-km-z]+)/)?.[1] })));
   const did = (title, status = "done", within = PATIENCE) => until(`${who}: ${title}`, async () => { const e = (await activity()).find(e => e.title === title); if (e?.status === "failed" && status === "done") throw new Error(`${who}: ${title}: ${e.detail}`); return e?.status === status && e; }, within);
   const holds = () => page.locator(".balance").innerText({ timeout: 30_000 }).then(t => t.replace(/\s*SOL$/, ""));
   const holding = (n, within = Math.min(PATIENCE, 90_000)) => until(`${who} to hold ${n}`, async () => await holds() === n, within);

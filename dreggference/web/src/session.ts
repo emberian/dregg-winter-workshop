@@ -13,7 +13,8 @@ import { type Found, type Look, Names } from "../wallet-ext/src/names";
 import type { Held, Pieces, Proved, Secret } from "../wallet-ext/src/pieces";
 import { fetched, inWorker } from "../wallet-ext/src/prover";
 import type { SolanaSquaredWallet } from "../wallet-ext/src/provider";
-import type { Network, SeenPiece } from "../wallet-ext/src/wallet";
+import { browserKey, sealedIn } from "../wallet-ext/src/vault";
+import type { Network, SeenPiece, Store } from "../wallet-ext/src/wallet";
 import { encode, hex, unhex } from "../wallet-ext/src/wire";
 import { type Chain, HOME, checker } from "./chain";
 import { plainly, said } from "./format";
@@ -74,7 +75,7 @@ const pinsOf = ({ bridge, vault, chain, instance, solana, programs }: Network) =
 /** The ledger as anybody reads it. */
 function reader(core: Core, network: Network): Ledger {
   const nobody = async () => { throw new Error("Connect the wallet first."); };
-  return new Ledger({ core, account: undefined, store: { get: nobody, set: nobody }, network: async () => network, pins: async () => pinsOf(network), approve: nobody, holdings: nobody, oneTimeKey: nobody, receive: nobody, letters: nobody, pieces: nobody }, names);
+  return new Ledger({ core, account: undefined, lists: () => ({ get: nobody, set: nobody }), network: async () => network, pins: async () => pinsOf(network), approve: nobody, holdings: nobody, oneTimeKey: nobody, receive: nobody, letters: nobody, pieces: nobody }, names);
 }
 
 /** Where this page keeps what a wallet did on a network: the network's vault, and the wallet's address. The seeds of its links are in it. */
@@ -83,12 +84,15 @@ const placeOf = (vault: string, address: string) => `solana2/${vault.slice(0, 16
 /** Take the lists of `address` out of this browser, on every network; or of everybody. */
 function forget(address?: string): void { for (const k of Object.keys(localStorage)) { const m = LISTS.exec(k); if (m && (address === undefined || m[2] === address)) localStorage.removeItem(k); } }
 
-function party(wallet: SolanaSquaredWallet, core: Core, network: Network, me: Me, shows: () => boolean, handed: (admission: string) => void, still: () => boolean): Party {
-  const at = placeOf(network.vault, me.address);
+/** The lists that the page keeps at `at`, sealed under `key`. Nothing is written once the wallet is gone (`still`). */
+function listsAt(at: string, key: CryptoKey, still: () => boolean): Store {
+  return sealedIn({ get: async k => JSON.parse(localStorage.getItem(at + k) ?? "null") ?? undefined, set: async (k, v) => { if (still()) localStorage.setItem(at + k, JSON.stringify(v)); } }, Promise.resolve(key));
+}
+
+function party(wallet: SolanaSquaredWallet, core: Core, network: Network, me: Me, shows: () => boolean, handed: (admission: string) => void, lists: Store): Party {
   let key: Promise<string> | undefined;
   return {
-    core, account: me,
-    store: { get: async k => JSON.parse(localStorage.getItem(at + k) ?? "null") ?? undefined, set: async (k, v) => { if (still()) localStorage.setItem(at + k, JSON.stringify(v)); } },
+    core, account: me, lists: () => lists,
     network: async () => network,
     pins: async () => pinsOf(network),
     approve: async request => {
@@ -112,6 +116,8 @@ export function createSession(chain: Chain) {
   /** The last admission that left the wallet, for a door or beside a spend. */
   const [handed, setHanded] = createSignal<string>();
   const solana = solanaWallets();
+  /** The lists of whoever is here, on the network of a vault. */
+  let listsOf: ((vault: string) => Store) | undefined;
   let keeper: Keeper | undefined, paying = false, looks: ReturnType<typeof setTimeout> | undefined;
   /** Since when each exit could be paid out. */
   const waits = new Map<string, number>();
@@ -133,7 +139,7 @@ export function createSession(chain: Chain) {
     }
     return wallet;
   }
-  function left() { ledger = undefined; setMe(undefined); setView(undefined); setSince(undefined); setShowing(false); setTrouble(undefined); }
+  function left() { ledger = undefined; listsOf = undefined; setMe(undefined); setView(undefined); setSince(undefined); setShowing(false); setTrouble(undefined); }
 
   /** Use the wallet that there is: the extension, which asks the user, or this browser's. Whether there was one. */
   async function connect(silent = false): Promise<boolean> {
@@ -144,8 +150,13 @@ export function createSession(chain: Chain) {
     setTrouble(undefined);
     const pinned = w.features["solanasquared:verifyZodaLight"].network(), of = { address: account.address, publicKey: hex(new Uint8Array(account.publicKey)) };
     setElsewhere(pinned?.vault === network.vault ? undefined : pinned?.name ?? "no network");
-    ledger = elsewhere() ? undefined : new Ledger(party(w, await checker(), network, of, showing, setHanded, () => me()?.address === of.address), names);
+    // The wallet in this page has a key for them. An extension keeps its own list of what it did, and this page's are apart from it, under a key of this browser.
+    const key = await (keeper ? keeper.storeKey() : browserKey()), still = () => me()?.address === of.address;
+    const lists = listsOf = (vault: string) => listsAt(placeOf(vault, of.address) + (keeper ? "" : "beside/"), key, still);
+    ledger = elsewhere() ? undefined : new Ledger(party(w, await checker(), network, of, showing, setHanded, lists(network.vault)), names);
     setMe(of);
+    // Reading them seals what an older page left in the clear, on every network of this site.
+    if (keeper) for (const k of Object.keys(localStorage)) { const m = LISTS.exec(k); if (m?.[2] === of.address && !k.slice(m[0].length).includes("/")) await listsAt(m[0], key, still).get(k.slice(m[0].length)); }
     // The names that this user saved are read before anybody is looked up.
     if (ledger && network.oneTime) void ledger.people().catch(e => setTrouble(said(e)));
     await refresh();
@@ -308,12 +319,12 @@ export function createSession(chain: Chain) {
     backup: () => { if (!keeper) throw new Error("The extension keeps the recovery code."); return keeper.backup(); },
     async show() { setShowing(true); try { await wallet!.features["solanasquared:shielded"].notes(chain.state()!.of!); await refresh(); } catch (e) { setShowing(false); throw e; } },
     /** Links and payments to names that nobody has taken, on the other networks of this site: signing out takes the only way to get them back. */
-    openElsewhere(): { name: string; count: number; lamports: bigint }[] {
-      const mine = me()?.address, here = chain.network()?.vault;
-      return !mine ? [] : chain.networks().filter(n => n.vault !== here).flatMap(n => {
-        const all = JSON.parse(localStorage.getItem(placeOf(n.vault, mine) + "activity") ?? "[]") as Entry[], open = all.filter(e => e.link && !e.link.taken && e.status !== "failed");
+    async openElsewhere(): Promise<{ name: string; count: number; lamports: bigint }[]> {
+      const lists = listsOf, here = chain.network()?.vault;
+      return !lists ? [] : (await Promise.all(chain.networks().filter(n => n.vault !== here).map(async n => {
+        const all = (await lists(n.vault).get("activity") ?? []) as Entry[], open = all.filter(e => e.link && !e.link.taken && e.status !== "failed");
         return open.length ? [{ name: n.name, count: open.length, lamports: open.reduce((s, e) => s + BigInt(e.link!.lamports), 0n) }] : [];
-      });
+      }))).flat();
     },
     /** Take the wallet out of this browser, with all that this page wrote for it. How often each one-time key has signed stays, for the wallet may come back. */
     async disconnect() {

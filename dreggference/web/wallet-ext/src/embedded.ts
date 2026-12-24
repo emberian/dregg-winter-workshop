@@ -30,7 +30,9 @@ export type Keeper = {
   credentials(): Promise<Credential[]>;
   /** What the newest of them would show a venue. Nothing is proved. */
   preview(request: { policy: Policy; act: Act }): Promise<Review>;
-  /** Take the wallet and all it noted out of this browser. */
+  /** The key of what the page notes of the wallet, while it is open. */
+  storeKey(): Promise<CryptoKey>;
+  /** Take the wallet and all it stored out of this browser. What the page noted is the page's to remove. */
   remove(): Promise<void>;
 };
 
@@ -88,6 +90,7 @@ export function installEmbedded(options: { wasm: BufferSource | string | URL; pr
     backup: async () => (await started).backup(),
     credentials: async () => (await started).whole(),
     preview: async request => (await started).preview(request),
+    storeKey: async () => (await started).storeKey(),
     async remove() {
       (await started).lock();
       // How often each one-time key has signed stays: the wallet may come back.

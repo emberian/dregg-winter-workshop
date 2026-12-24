@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { demoAttributes, policyOf, treeOf } from "../src/credentials.ts";
 import { verifyDisclosure } from "../src/disclosure.ts";
-import { backupOf, openText, sealText } from "../src/vault.ts";
+import { backupOf, openText, sealText, sealedIn, storeKey } from "../src/vault.ts";
 import { Wallet } from "../src/wallet.ts";
 import { framed, hex } from "../src/wire.ts";
 
@@ -38,13 +38,26 @@ function played({ own = false, refused = null } = {}) {
   return { wallet, kept, seen };
 }
 test("credentials are sealed to one wallet's key", async () => {
-  const key = () => new Uint8Array(32).fill(7), c = await sealText(key(), "34 years");
-  assert.equal(await openText(key(), c), "34 years");
+  const bytes = new Uint8Array(32).fill(7), key = await storeKey(bytes), c = await sealText(key, "credentials", "34 years");
+  assert(bytes.every(b => b === 0), "the key is wiped");
+  assert.equal(await openText(key, "credentials", c), "34 years");
   assert(!JSON.stringify(c).includes("34 years"));
-  await assert.rejects(openText(new Uint8Array(32).fill(8), c), /not this wallet's/);
-  const wiped = key();
-  await openText(wiped, c);
-  assert(wiped.every(b => b === 0), "the key is wiped");
+  await assert.rejects(openText(await storeKey(new Uint8Array(32).fill(8)), "credentials", c), /not this wallet's/);
+  await assert.rejects(openText(key, "activity", c), /not this wallet's/, "it opens as what it was sealed as");
+});
+
+test("what a wallet did is stored sealed, with the seeds of its links", async () => {
+  const { wallet, kept } = played(), list = [{ id: "1", title: "Sent by link", link: { seed: "5e".repeat(32), lamports: "1000000", taken: false } }], shut = () => assert.deepEqual(Object.keys(kept.get("activity")), ["iv", "ciphertext"]);
+  await wallet.lists().set("activity", list);
+  shut();
+  assert.deepEqual(await wallet.lists().get("activity"), list);
+  assert.equal(await wallet.lists().get("letters"), undefined);
+  // What an older page left in the clear is sealed when it is first read.
+  kept.set("activity", list);
+  assert.deepEqual(await wallet.lists().get("activity"), list);
+  shut();
+  const others = sealedIn({ get: async k => kept.get(k), set: async () => {} }, storeKey(new Uint8Array(32).fill(8)));
+  await assert.rejects(others.get("activity"), /not this wallet's/);
 });
 
 test("the prover's items come apart as they were put together, or not at all", () => {
