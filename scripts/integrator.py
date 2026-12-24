@@ -99,7 +99,7 @@ FEATURE_CHECKS = [
 LOCK = threading.RLock()
 S = {"gates": {}, "arts": {}, "artlog": [], "artseq": 0, "sbf": {}, "good": {}, "lean": {}, "emit": {},
      "emitted": None, "batches": [], "cargo_at": {}, "head": None,
-     "seen": [], "locks": {}, "wide": {}, "stepped": {}, "elsewhere": [], "need": {}, "copied": None}
+     "seen": [], "locks": {}, "wide": {}, "stepped": {}, "built": {}, "elsewhere": [], "need": {}, "copied": None}
 KIDS = set()                 # process groups of running steps
 NOW = {}                     # thread -> what it is doing
 
@@ -461,7 +461,7 @@ def emit(commit, long=False):
     True when a job of LATER_JOBS is stale and was left for a second call with long=True."""
     src, d = LEAN / "src", LOOP / "logs" / f"emit-{time.strftime('%m%d-%H%M%S')}-{commit[:9]}"
     jobs = art_jobs(src)
-    # The emitters of each project that changed since they were last built, one lake call a project.
+    # The emitters of each project that changed since they were last built, or whose list did, one lake call a project.
     prev = S["emitted"] and S["emitted"]["commit"]
     diff = changed(prev, commit)
     exes = {}
@@ -473,12 +473,14 @@ def emit(commit, long=False):
     env = BUILD_ENV | {"CARGO_TARGET_DIR": str(ROOT / "target-head"), "LEAN_NUM_THREADS": "8"}
     broken, secs = set(), 0
     for proj, names in exes.items():
-        if diff is not None and not any(under(p, lean_deps(src, proj)) for p in diff):
+        if S["built"].get(proj) == sorted(names) and diff is not None and not any(under(p, lean_deps(src, proj)) for p in diff):
             continue
         doing("lean", f"building the emitters of {proj} at {commit[:9]}")
         rc, s, _, _ = step("lean", "exes", "lake build -q --log-level=error " + " ".join(names),
                            d / f"build-{proj.replace('/', '_')}.log", "48G", 2 * 3600, src / proj, env, "integ-lean", weight=400)
         secs += s
+        with LOCK:
+            S["built"][proj] = [] if rc else sorted(names)
         if rc:
             for n in names:
                 if subprocess.run(["lake", "build", "--no-build", "-q", n], cwd=src / proj, capture_output=True).returncode:
