@@ -89,7 +89,7 @@ impl Claims {
         let rule = Rule::read(&mut rest).filter(|_| rest.is_empty()).ok_or("a rule that the wallet does not read")?;
         let k = MarketKey {
             basis, q: self.q.0, rule,
-            opens: self.opens.0, deadline: self.deadline.0, epoch_slots: self.epoch_slots.0,
+            opens: self.opens.0, deadline: self.deadline.0, epoch_slots: self.epoch_slots.0, hall: None,
         };
         if k.sound() && k.basis.legs() == self.legs.len() { Ok(k) } else { Err("a market whose legs do not add up".into()) }
     }

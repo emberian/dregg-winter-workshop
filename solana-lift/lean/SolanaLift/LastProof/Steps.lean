@@ -202,7 +202,7 @@ def Step.isPart : Step → Bool
 def Step.Pre (E : Env) : Step → Bytes → Prop
   | .op o d a b, M => Ok24 d ∧ Ok24 a ∧ Ok24 b ∧ canonAt M a ∧ canonAt M b ∧ (o = .mulAdd → canonAt M d) ∧ (a = d ∨ SepN a d) ∧
       ((o = .add ∨ o = .sub) ∧ b = d ∨ SepN b d)
-  | .round _ deg claim cs z, M => 2 ≤ deg ∧ Ok24 claim ∧ Ok24 z ∧ canonAt M claim ∧ canonAt M z ∧ z ≠ claim ∧ SepN z claim ∧
+  | .round _ deg claim cs z, M => 2 ≤ deg ∧ 24 * deg < 2 ^ 31 ∧ Ok24 claim ∧ Ok24 z ∧ canonAt M claim ∧ canonAt M z ∧ z ≠ claim ∧ SepN z claim ∧
       ∀ j, j < deg → Ok24 (cs + 24 * j) ∧ canonAt M (cs + 24 * j) ∧ SepN (cs + 24 * j) claim ∧ (cs + 24 * j = z ∨ SepN (cs + 24 * j) z)
   | .word d a powers, M => Ok24 d ∧ a + 8 ≤ 2 ^ 64 ∧ 0x300000000 ≤ a ∧ ∀ j, j < 64 → Ok24 (powers + 24 * j) ∧ canonAt M (powers + 24 * j)
   | .number d v, _ => Ok24 d ∧ v < prime

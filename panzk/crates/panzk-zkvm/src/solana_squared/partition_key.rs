@@ -183,6 +183,34 @@ pub fn even(k: usize, q: u64) -> Vec<u64> {
     (0..k).map(|i| at(i + 1) - at(i)).collect()
 }
 
+/// Where and when a market's legs trade in its own account ([`super::partition_hall`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HallTerms {
+    /// How many of a leg are a lot, which is what orders and prices are of.
+    pub lot: u64,
+    /// Lamports from one price to the next, and how many prices there are.
+    pub level: u64,
+    pub levels: u32,
+    /// Batch `b` takes orders before slot `start + (b + 1) * open`, and is dead `clear` slots after.
+    pub start: u64,
+    pub open: u64,
+    pub clear: u64,
+    /// The address on Solana that is paid, at the outcome, for the legs that nobody would have.
+    pub rest: Root,
+}
+
+impl HallTerms {
+    fn words(&self) -> [u64; 10] {
+        let r = self.rest;
+        [self.lot, self.level, self.levels.into(), self.start, self.open, self.clear, r[0], r[1], r[2], r[3]]
+    }
+
+    fn read(b: &mut &[u8]) -> Option<Self> {
+        let (lot, level, levels) = (word(b)?, word(b)?, u32::try_from(word(b)?).ok()?);
+        Some(HallTerms { lot, level, levels, start: word(b)?, open: word(b)?, clear: word(b)?, rest: [word(b)?, word(b)?, word(b)?, word(b)?] })
+    }
+}
+
 /// What a market is under, for good.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MarketKey {
@@ -196,6 +224,8 @@ pub struct MarketKey {
     pub deadline: u64,
     /// Slots of a nullifier epoch.
     pub epoch_slots: u64,
+    /// `None`: its legs are not traded in it.
+    pub hall: Option<HallTerms>,
 }
 
 impl MarketKey {
@@ -203,10 +233,16 @@ impl MarketKey {
         digest50(b"solana-squared.vk.partition/v3", &[&CIRCUITS[0], SPLITS.as_flattened(), &self.to_bytes()])
     }
 
+    fn hall_bytes(&self) -> Vec<u8> {
+        self.hall.iter().flat_map(|h| h.words()).flat_map(u64::to_le_bytes).collect()
+    }
+
     pub fn to_bytes(&self) -> Vec<u8> {
         let mut b = self.basis.to_bytes();
         b.extend([self.q, self.opens, self.deadline, self.epoch_slots].map(u64::to_le_bytes).as_flattened());
         self.rule.write(&mut b);
+        b.push(self.hall.is_some().into());
+        b.extend(self.hall_bytes());
         b
     }
 
@@ -215,7 +251,12 @@ impl MarketKey {
         let basis = Basis::read(b)?;
         let (q, opens, deadline, epoch_slots) = (word(b)?, word(b)?, word(b)?, word(b)?);
         let rule = Rule::read(b)?;
-        Some(MarketKey { basis, q, rule, opens, deadline, epoch_slots })
+        let hall = match take::<1>(b)? {
+            [0] => None,
+            [1] => Some(HallTerms::read(b)?),
+            _ => return None,
+        };
+        Some(MarketKey { basis, q, rule, opens, deadline, epoch_slots, hall })
     }
 
     pub fn sound(&self) -> bool {
@@ -264,7 +305,7 @@ fn hash32(tag: &[u8], parts: &[&[u8]]) -> Hash {
     digest50(tag, parts)[..32].try_into().expect("32 bytes")
 }
 
-fn records_salt(kind: &[u8], records: &[NoteRecord], nonce: u64) -> Root {
+pub(super) fn records_salt(kind: &[u8], records: &[NoteRecord], nonce: u64) -> Root {
     let all: Vec<u8> = records.iter().flat_map(|n| [&n.cm[..], &n.body, &n.kem[..]].concat()).collect();
     words(&hash32(b"solana-squared.partition-records/v1", &[kind, &all, &nonce.to_le_bytes()]))
 }

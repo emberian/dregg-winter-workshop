@@ -260,7 +260,7 @@ fn markets_come_to_what_solana_and_their_ledger_say() {
     let commits = |price: u64| compress(&state(price)[0], &state(price)[1]);
     let own = Feed::Ledger { inst: Feed::HERE, key: sells, block: 4, way: vec![true] };
     let least = Path { feed: own.clone(), read: Read::Whole(Bits::word(1)), window: Window { start: 1, every: 1, count: 3 }, stat: Stat::Least };
-    let key = |rule| MarketKey { basis: Basis::Ranges { cuts: vec![800, 900] }, q: 100, rule, opens: 1, deadline: 1_000, epoch_slots: 1_000 };
+    let key = |rule| MarketKey { basis: Basis::Ranges { cuts: vec![800, 900] }, q: 100, rule, opens: 1, deadline: 1_000, epoch_slots: 1_000, hall: None };
     let mut markets = [Market::new(key(Rule::Path(mean)), &inst, &first, 0), Market::new(key(Rule::Path(least)), &inst, &second, 0)];
     let ends = [first, second];
     let market_desc = |m: &Market| VkDesc::Partition(Box::new(m.key.clone()));

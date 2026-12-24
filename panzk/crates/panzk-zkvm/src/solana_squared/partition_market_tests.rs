@@ -16,6 +16,9 @@ use crate::solana_squared::shielded_note::{CIRCUITS, receive};
 use crate::solana_squared::shielded_spend::spend_circuit;
 use crate::solana_squared::step::tx_of;
 
+#[path = "partition_hall_tests.rs"]
+mod hall;
+
 const INST: Root = [7; 4];
 const TO: Root = [9; 4];
 const P: BinZkProfile = BinZkProfile::Everyday80;
@@ -35,7 +38,7 @@ fn price(stat: Stat) -> Path {
 
 /// Lean `loan`: sets of 100 atoms, 50 of which are worth the number; the lender is owed 300. The number is the pool's last price.
 fn loan() -> MarketKey {
-    MarketKey { basis: Basis::Waterfall { unit: 50, owed: vec![300] }, q: 100, rule: Rule::Path(price(Stat::Last)), opens: 1_000, deadline: 2_000, epoch_slots: 100_000 }
+    MarketKey { basis: Basis::Waterfall { unit: 50, owed: vec![300] }, q: 100, rule: Rule::Path(price(Stat::Last)), opens: 1_000, deadline: 2_000, epoch_slots: 100_000, hall: None }
 }
 
 /// The same loan at the word of three keys.

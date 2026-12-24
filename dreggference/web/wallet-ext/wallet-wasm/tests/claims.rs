@@ -67,7 +67,7 @@ fn key() -> MarketKey {
     let feed = Feed::Ledger { inst: Feed::HERE, key: [7; 4], block: 4, way: vec![false, false, true] };
     let read = Read::Square { a: Bits { lo: 0, n: 128 }, cut: 32, shift: 64, unit: 1_000_000 };
     let rule = Rule::Path(Path { feed, read, window: Window { start: 5, every: 1, count: 3 }, stat: Stat::Mean });
-    MarketKey { basis: Basis::Ranges { cuts: vec![100] }, q: Q, rule, opens: 5, deadline: 90, epoch_slots: 1_000 }
+    MarketKey { basis: Basis::Ranges { cuts: vec![100] }, q: Q, rule, opens: 5, deadline: 90, epoch_slots: 1_000, hall: None }
 }
 
 fn market(k: &MarketKey) -> Value {

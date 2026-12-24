@@ -180,7 +180,7 @@ impl ClaimsConfig {
             (Some(_), _) => return Err("a market on condition has ranges".into()),
         };
         let (first, last) = self.asks();
-        let k = MarketKey { basis, q: self.q, rule, opens: first, deadline: self.deadline, epoch_slots: 1_000 };
+        let k = MarketKey { basis, q: self.q, rule, opens: first, deadline: self.deadline, epoch_slots: 1_000, hall: None };
         let named = self.legs.len() == k.basis.legs() && self.legs.iter().chain([&self.name]).all(|n| (1..=48).contains(&n.len()));
         if k.sound() && last.saturating_add(1) < self.deadline && named { Ok(k) } else { Err("not a market of claims".into()) }
     }
