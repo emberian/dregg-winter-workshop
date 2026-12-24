@@ -111,6 +111,7 @@ theorem receive_val (hok : ArxC.wordsOk (Wd env.w) = true) (hs : env.skipPt = (D
     (ArxC.receive (H := Model env) ⟨[], 0, 0, true⟩).ok =
         ((ArxC.outer (H := Model env) ⟨[], 0, 0, true⟩).ok &&
           @decide (posValS pins env A B = zero) (Classical.propDecidable _)) ∧
+      (ArxC.receive (H := Model env) ⟨[], 0, 0, true⟩).d = nOuter env.w + 1 + PP env.w ∧
       ∃ pre : List E, (ArxC.receive (H := Model env) ⟨[], 0, 0, true⟩).s =
         pre ++ ptsL env (nV env.w) (min (nV env.w) 8) ++ rhoL env ++ valsL pins env A B := by
   have hok' : ArxC.wordsOk (Model env) = true := hok
@@ -299,6 +300,7 @@ theorem receive_val (hok : ArxC.wordsOk (Wd env.w) = true) (hs : env.skipPt = (D
   have hs15 : t15.s = t14.s ++ valsL pins env A B := by
     rw [← ht15]; rfl
   have hok15 : t15.ok = ok1 := by rw [← ht15]; exact hok14
+  have hd15 : t15.d = nOuter env.w + 1 + PP env.w := by rw [← ht15]
   have hvl : (valsL pins env A B).length = ArxCPos.per (cfgOf pins env.w A B) * nM env.w := by simp [valsL]
   have hperM : ArxCPos.per (cfgOf pins env.w A B) * nM env.w ≤ 128 := by
     unfold ArxCPos.per; split <;> omega
@@ -323,7 +325,7 @@ theorem receive_val (hok : ArxC.wordsOk (Wd env.w) = true) (hs : env.skipPt = (D
     (fun k hk => by rw [h13, hs15, getD_left _ _ _ (by omega), hs14, getD_mid])
     (fun k => by rw [h14, hs15, getD_mid])
     (by rw [htop, htg2])
-  rw [hok15] at hT
+  rw [hok15, hd15] at hT
   exact hT
 
 end recv

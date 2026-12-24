@@ -214,7 +214,7 @@ theorem positions_model (node pin : Nat → E) (w : UInt64 → UInt64) (P : List
     conv => lhs; rw [← List.take_append_drop (nOuter w) rs]
     rw [List.drop_eq_getElem_cons h, List.getD_eq_getElem?_getD, List.getElem?_eq_getElem h]
     rfl
-  obtain ⟨hv1, pre, hv2⟩ := receive_val (⟨node, skipPt CF, pin, w, P, rs1 ++ γ :: rho ++ R⟩ : Env E) A B hok rfl
+  obtain ⟨hv1, -, pre, hv2⟩ := receive_val (⟨node, skipPt CF, pin, w, P, rs1 ++ γ :: rho ++ R⟩ : Env E) A B hok rfl
     (by show nOuter w + 1 + PP w ≤ (rs1 ++ γ :: rho ++ R).length; simp; omega)
   rw [hv1, Bool.and_eq_true] at hacc
   obtain ⟨hout, hz⟩ := hacc
