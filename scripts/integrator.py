@@ -100,7 +100,7 @@ FEATURE_CHECKS = [
 LOCK = threading.RLock()
 S = {"gates": {}, "arts": {}, "artlog": [], "artseq": 0, "sbf": {}, "good": {}, "lean": {}, "emit": {},
      "emitted": None, "batches": [], "cargo_at": {}, "head": None,
-     "seen": [], "locks": {}, "wide": {}, "stepped": {}, "built": {}, "elsewhere": [], "need": {}, "copied": None, "broken": {}, "alone": None}
+     "seen": [], "locks": {}, "wide": {}, "stepped": {}, "built": {}, "elsewhere": [], "need": {}, "copied": None, "broken": {}, "fits": {}, "alone": None}
 KIDS = set()                 # process groups of running steps
 NOW = {}                     # thread -> what it is doing
 
@@ -928,7 +928,9 @@ def heal(src, commit, libs, ws, d, rnd, swaps):
 
 
 def sbf_env(at):
-    return {v: str(at / (as_ or so)) for v, _, so, as_, _ in SBF_IMAGES}
+    """What tests are told of this machine: the Solana programs, and the directory of the kernel certificates that several
+    of them need. One takes minutes and ten gigabytes to prove, and whoever reads one from there checks it first."""
+    return {v: str(at / (as_ or so)) for v, _, so, as_, _ in SBF_IMAGES} | {"SSQ_ADMISSIONS": str(ROOT / "admissions")}
 
 
 def sbf_build(src, commit, d):
@@ -1056,6 +1058,25 @@ def run_merged(src, gs, lg, who):
         ran = [n for n in mine if end[n] != "ignored"]
         out[g["id"]] = {"status": "red" if bad else "green" if ran else "no-test-matched", "secs": res["secs"], "peak": res["peak"],
                         "log": str(lg), "note": note, "why": why, "long": bool(mine & long)}
+    return out
+
+
+def run_shared(src, gs, lg, who):
+    """run_merged, in halves when the whole run does not fit in memory; the size that fitted is kept."""
+    key = f"{gs[0]['name']} {gs[0]['targets'][0]} {gs[0]['env']}"
+    size = S["fits"].get(key, len(gs))
+    out = {}
+    for n in range(0, len(gs), size):
+        part = gs[n:n + size]
+        if len(part) < 2:
+            continue
+        got = run_merged(src, part, lg.with_name(f"{lg.stem}-{n}{lg.suffix}"), who)
+        if not got and len(part) > 3:
+            S["fits"][key] = max(2, min(S["fits"].get(key, len(part)), len(part)) // 2)
+            half = len(part) // 2
+            for k, h in enumerate((part[:half], part[half:])):
+                got |= run_merged(src, h, lg.with_name(f"{lg.stem}-{n}-{k}{lg.suffix}"), who)
+        out |= got
     return out
 
 
@@ -1273,7 +1294,7 @@ def batch(c, wide=None, asked=False, alone=False):
                 dropped[0] += len(gs)
             return
         if len(gs) > 1:
-            got = run_merged(src, gs, d / f"run-{i:03d}-{Path(gs[0]['exes'][0]).name}.log", "batch")
+            got = run_shared(src, gs, d / f"run-{i:03d}-{Path(gs[0]['exes'][0]).name}.log", "batch")
         for n, g in enumerate(gs):
             if FORGE and not asked and g["id"] not in got and time.time() - t0 > BATCH_S and S["head"] != c:
                 with LOCK:                   # one by one takes minutes; the newest commit's batch goes first
@@ -1478,7 +1499,11 @@ def write_verdict():
 
 
 def prune_logs():
-    """My own logs: batches and slow runs older than two days, except those a red still names."""
+    """My own logs: batches and slow runs older than two days, except those a red still names. And kept certificates after a
+    month, so that each is proved again now and then."""
+    for f in (ROOT / "admissions").glob("*"):
+        if time.time() - f.stat().st_mtime > 30 * 86400:
+            f.unlink(missing_ok=True)
     keep = {x.get("log", "") for x in S["gates"].values()} | {x["log"] for x in S["emit"].values()} | {x["log"] for x in S["sbf"].values()}
     for f in list((LOOP / "logs").glob("*")) + list((LOOP / "logs/slow").glob("*")):
         if f.name != "slow" and time.time() - f.stat().st_mtime > 2 * 86400 and not any(k.startswith(str(f)) for k in keep):
