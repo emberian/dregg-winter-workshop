@@ -10,9 +10,9 @@ the same, the units left are the same, and when it succeeds the whole transactio
 
 * the run stops at an address that is in no region (`Leaves`): past the end of an account's data where nothing may grow, between two accounts, or in the data of an account that the program may not change;
 * the transaction's accounts have grown as much as they may (`maxAccountsDataAllocationsExceeded`);
-* the run comes to one of the calls that are left out (`Meets`): those that invoke another program, and those of curves and big numbers, whose results' sizes are not proved here.
+* the run comes to one of the calls that are left out (`Meets`): those that invoke another program, those that compute on curves, pairings and big numbers, whose results' sizes are not proved here, and two that tell of the runtime.
 
-So a success today is a success in the older layout, without more being asked (`success_is_the_older_success`).
+So a success today is a success in the older layout, without more being asked. `Programs.program_follows` says that of a program with its invocations, and `Transaction` of all instructions of a transaction.
 
 The program has no gaps between the frames of its stack, as sBPF v1 and later have it: v0's frames move with `virtual_address_space_adjustments`, and a program sees where they are.
 -/
@@ -46,14 +46,14 @@ theorem Layouts.program (F : Layouts f f') (l : Elf.Loaded) : l.toProgram f = So
 def alikeNames : List String :=
   ["abort", "sol_panic_", "sol_alloc_free_", "sol_log_", "sol_log_64_", "sol_log_compute_units_", "sol_log_pubkey", "sol_log_data", "sol_memcpy_", "sol_memmove_", "sol_memcmp_", "sol_memset_", "sol_sha256", "sol_keccak256", "sol_sha512",
     "sol_create_program_address", "sol_try_find_program_address", "sol_get_clock_sysvar", "sol_get_epoch_schedule_sysvar", "sol_get_rent_sysvar", "sol_get_last_restart_slot", "sol_get_sysvar", "sol_get_epoch_stake", "sol_get_stack_height",
-    "sol_get_return_data", "sol_set_return_data"]
+    "sol_get_return_data", "sol_set_return_data", "sol_curve_validate_point", "sol_secp256k1_recover", "sol_poseidon"]
 
 /-- The call is one of them. -/
 def alike (f : FeatureSet) (key : U32) : Bool := match syscallByKey f false (UInt32.ofNat key.toNat) with | some n => alikeNames.contains n | none => true
 
 theorem alike_table {n : String} (h : n ∈ alikeNames) : ∃ sc, (∀ invoke, Sys.byName? invoke n = some sc) ∧ Alike sc := by
   simp only [alikeNames, List.mem_cons, List.not_mem_nil, or_false] at h
-  rcases h with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl
+  rcases h with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl
   · exact ⟨_, fun _ => rfl, Alike.abort⟩
   · exact ⟨_, fun _ => rfl, Alike.panic⟩
   · exact ⟨_, fun _ => rfl, Alike.allocFree⟩
@@ -80,6 +80,9 @@ theorem alike_table {n : String} (h : n ∈ alikeNames) : ∃ sc, (∀ invoke, S
   · exact ⟨_, fun _ => rfl, Alike.getStackHeight⟩
   · exact ⟨_, fun _ => rfl, Alike.getReturnData⟩
   · exact ⟨_, fun _ => rfl, Alike.setReturnData⟩
+  · exact ⟨_, fun _ => rfl, Alike.curveValidatePoint⟩
+  · exact ⟨_, fun _ => rfl, Alike.secp256k1Recover⟩
+  · exact ⟨_, fun _ => rfl, Alike.poseidon⟩
 
 /-! ## What goes with the two machines -/
 
@@ -662,35 +665,6 @@ theorem same_outcome_across_layouts {invoke invoke' : Invoker} {env : ExecEnv} (
   · refine ⟨⟨rfl, rfl, rfl, rfl, rfl, F.rest, mets, rfl, rfl, rfl, rfl⟩, rfl, rfl, ?_, s0.mem⟩
     exact start_worlds T M res ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl, fun k a a' h1 h2 => by rw [h1] at h2; cases h2; exact ⟨rfl, rfl, rfl, fun _ => rfl⟩⟩ (fun _ _ => id) (by rw [Int.natCast_zero, Int.add_zero]) grew rfl rfl rfl
 
-/-- **A success today is the same success in the older layout.** -/
-theorem success_is_the_older_success {invoke invoke' : Invoker} {env : ExecEnv} (F : Layouts env.features f') {t : TxnCtx} {instr : InstrInfo} (R : Ready t instr) (cu : Nat) {l : Elf.Loaded} (v : l.version.stackFrameGaps = false)
-    (ok : (bpfExecute invoke' { env with features := f' } t instr cu ⟨l, l.toProgram f'⟩ false).result = .ok ()) :
-    Reaches (fun k _ _ => alike f' k = false) invoke' { env with features := f' } t instr cu ⟨l, l.toProgram f'⟩ ∨
-      bpfExecute invoke env t instr cu ⟨l, l.toProgram env.features⟩ false = bpfExecute invoke' { env with features := f' } t instr cu ⟨l, l.toProgram f'⟩ false := by
-  rcases same_outcome_across_layouts (invoke := invoke) (invoke' := invoke') F R cu v with h | h | h | ⟨h1, h2, h3⟩
-  · obtain ⟨sr, x, vm, c, e, hr, hs⟩ := h
-    rw [execute_eq _ _ _ _ _ _ e] at ok
-    split at ok
-    · cases ok
-    · split at ok
-      · cases ok
-      · rw [hr] at ok
-        cases x with
-        | gap g => cases ok
-        | failed x =>
-          unfold concluded at ok
-          dsimp only at ok
-          split at ok
-          · cases ok
-          · split at ok <;> cases ok
-  · rw [ok] at h; cases h
-  · exact .inl h
-  · refine .inr ?_
-    replace h3 := h3 ok
-    generalize bpfExecute invoke env t instr cu ⟨l, l.toProgram env.features⟩ false = o at *
-    generalize bpfExecute invoke' { env with features := f' } t instr cu ⟨l, l.toProgram f'⟩ false = o' at *
-    cases o; cases o'; simp only at h1 h2 h3; subst h1; subst h2; subst h3; rfl
-
 end
-#assert_std_axioms same_outcome_across_layouts success_is_the_older_success
+#assert_std_axioms same_outcome_across_layouts
 end SolanaLift.Layout

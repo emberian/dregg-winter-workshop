@@ -5,7 +5,7 @@ import SolanaLift.Layout.Invoked
 # A program that goes through today goes through in the older layout
 
 `program_follows`: a run of a program with its invocations, from its accounts to its accounts, whoever invoked it. When it succeeds today it does in the older layout, with the same units left, and leaves the same accounts, unless the run comes to a
-call that is left out (`LeftOut`): one of those of curves, pairings and big numbers, an invocation in Rust's form of the arguments, one of an instruction that is itself left out, or one by a program that leaves bytes behind.
+call that is left out (`LeftOut`): one that computes on curves, pairings or big numbers, or asks for an epoch's rewards or an instruction that ran before, an invocation in Rust's form of the arguments, one of an instruction that is itself left out, or one by a program that leaves bytes behind.
 -/
 
 namespace SolanaLift.Layout

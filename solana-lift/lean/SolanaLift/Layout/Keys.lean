@@ -258,6 +258,81 @@ theorem getSysvar : Alike Sys.getSysvar := fun P id out off n e s t => by
   · exact setR0 _
   · exact Sim.ite (fun _ => setR0 _) fun _ => then_ (writeSlice ((st1.trans st2).ato g) _ (by simp only [ByteArray.size_extract]; omega)) fun _ _ _ _ => setR0 _
 
+/-! ## Curves
+
+What the rewards of an epoch are is told where there are 16 bytes' alignment (`sol_get_epoch_rewards_sysvar`), and the two layouts have the same place of a buffer up to 8 alone. -/
+
+theorem curveGroup {P : Plan} {s t : SysState} (id : Nat) : Sim P s t (Sys.curveGroup id) (Sys.curveGroup id) Eqv := by
+  unfold Sys.curveGroup
+  cases Sys.Curve.decode id with
+  | none => exact fail _
+  | some curve =>
+    dsimp only
+    have last : ∀ {s t : SysState} {o : Option Sys.CurveGroup}, Sim P s t (match o with | some g => Pure.pure g | none => Sys.fail .syscall : SysM Sys.CurveGroup) (match o with | some g => Pure.pure g | none => Sys.fail .syscall) Eqv := fun {_ _ o} => by
+      cases o with
+      | none => exact fail _
+      | some g => exact same _
+    split
+    · refine getCtx_ fun r => ?_
+      rw [r.ctx.features _ (by decide) (by decide)]
+      refine Sim.ite (fun _ => fail_bind _ _ _) fun _ => ?_
+      split
+      · exact same _
+      · exact fail _
+    · split
+      · exact same _
+      · exact fail _
+
+theorem curveBytes {P : Plan} {s t : SysState} (a n : Nat) : Sim P s t (Sys.readCurveBytes a n) (Sys.readCurveBytes a n) Eqv := bind (ld _ _ _ ⟨8, rfl⟩) fun _ _ _ _ _ g => by
+  obtain ⟨rfl, g, -⟩ := g
+  exact readBytes g
+
+theorem curveValidatePoint : Alike Sys.curveValidatePoint := fun _ _ _ _ _ _ _ _ => then_ (curveGroup _) fun _ _ _ _ => then_ (charge _) fun _ _ _ _ => then_ (curveBytes _ _) fun _ _ _ _ => setR0 _
+
+theorem be_size (n v : Nat) : (Bytes.be n v).size = n := by
+  have := le_size n v
+  simp only [Bytes.be, ByteArray.size, Array.size_reverse] at this ⊢; exact this
+
+theorem recovered_size {h g k : ByteArray} {i : Nat} (e : Crypto.secp256k1Recover h g i = some k) : k.size = 64 := by
+  unfold Crypto.secp256k1Recover at e
+  dsimp only at e
+  obtain ⟨r, -, e⟩ := Option.bind_eq_some_iff.1 e
+  obtain ⟨s, -, e⟩ := Option.bind_eq_some_iff.1 e
+  split at e
+  · cases e
+  obtain ⟨x, -, e⟩ := Option.bind_eq_some_iff.1 e
+  obtain ⟨y, -, e⟩ := Option.bind_eq_some_iff.1 e
+  obtain ⟨⟨qx, qy⟩, -, e⟩ := Option.bind_eq_some_iff.1 e
+  have e : Bytes.be 32 qx.val ++ Bytes.be 32 qy.val = k := Option.some.inj e
+  rw [← e, ByteArray.size_append, be_size, be_size]
+
+set_option maxRecDepth 10000 in
+theorem secp256k1Recover : Alike Sys.secp256k1Recover := fun P h i g out e s t => by
+  unfold Sys.secp256k1Recover
+  refine then_ (charge _) fun _ _ _ _ => mut1 _ _ _ _ ⟨8, rfl⟩ (fun h => by cases h) fun a b _ _ _ o => ?_
+  dsimp only
+  refine bind (ld _ _ _ ⟨8, rfl⟩) fun _ _ _ _ st1 g1 => ?_
+  obtain ⟨rfl, g1, -⟩ := g1
+  refine then_ (readBytes g1) fun _ _ _ st2 => bind (ld _ _ _ ⟨8, rfl⟩) fun _ _ _ _ st3 g2 => ?_
+  obtain ⟨rfl, g2, -⟩ := g2
+  have last : ∀ {s' t' : SysState} (x : Option ByteArray), (∀ k, x = some k → k.size = 64) → AtO P true 64 a b t' → Sim P s' t' (match x with | some k => Sys.writeSlice a k >>= fun _ => Sys.setR0 0 | none => Sys.setR0 3) (match x with | some k => Sys.writeSlice b k >>= fun _ => Sys.setR0 0 | none => Sys.setR0 3) Eqv := fun x h o => by
+    cases x with
+    | none => exact setR0 _
+    | some k => exact then_ (writeSlice o _ (by rw [h k rfl]; decide)) fun _ _ _ _ => setR0 _
+  exact then_ (readBytes g2) fun _ _ _ st4 => Sim.ite (fun _ => setR0 _) fun _ => last _ (fun _ hk => recovered_size hk) (st4.ato (st3.ato (st2.ato (st1.ato o))))
+
+set_option maxRecDepth 10000 in
+theorem poseidon : Alike Sys.poseidon := fun P a b c n out s t => by
+  unfold Sys.poseidon
+  refine Sim.ite (fun _ => fail_bind _ _ _) fun _ => Sim.ite (fun _ => fail_bind _ _ _) fun _ => Sim.ite (fun _ => fail_bind _ _ _) fun _ => then_ (charge _) fun _ _ _ _ => mut1 _ _ _ _ ⟨8, rfl⟩ (fun h => by cases h) fun u v _ _ _ o => ?_
+  dsimp only
+  refine Sim.ite (fun _ => setR0 _) fun _ => then_ (readSliceDescs _ _ _) fun _ _ _ st1 => then_ (forIn_array _ _ _ _ fun _ _ _ _ _ => then_ (readDescBytes _) fun _ _ _ _ => same _) fun _ _ _ st2 => ?_
+  have last : ∀ {s' t' : SysState} (x : Option (Crypto.Fp Crypto.Poseidon.q)), AtO P true 32 u v t' → Sim P s' t' (match x with | some h => Sys.writeSlice u (Sys.Bn.ofNat h.val (b = 0)) >>= fun _ => Sys.setR0 0 | none => Sys.setR0 1) (match x with | some h => Sys.writeSlice v (Sys.Bn.ofNat h.val (b = 0)) >>= fun _ => Sys.setR0 0 | none => Sys.setR0 1) Eqv := fun x o => by
+    cases x with
+    | none => exact setR0 _
+    | some h => exact then_ (writeSlice o _ (by unfold Sys.Bn.ofNat Bytes.encodeNat; split <;> simp [be_size, le_size])) fun _ _ _ _ => setR0 _
+  exact last _ (st2.ato (st1.ato o))
+
 theorem getStackHeight : Alike Sys.getStackHeight := fun P a b c d e s t => by
   unfold Sys.getStackHeight
   refine then_ (charge _) fun _ _ _ _ => getCtx_ fun r => ?_
