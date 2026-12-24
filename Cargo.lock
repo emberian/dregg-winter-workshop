@@ -5396,6 +5396,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "panzk-unimodular-clearing"
+version = "0.1.0"
+dependencies = [
+ "dreggference-wire",
+ "dsig-field",
+]
+
+[[package]]
 name = "panzk-voleith"
 version = "0.1.0"
 dependencies = [

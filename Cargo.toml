@@ -34,6 +34,7 @@ members = [
     "panzk/crates/panzk-passkey-vectors",
     "panzk/crates/panzk-voleith",
     "panzk/crates/panzk-xorand",
+    "panzk/crates/panzk-unimodular-clearing",
     "panzk/crates/panzk-zktls",
     "panzk/crates/panzk-zkvm",
     "panzk/crates/solana-squared-node",
@@ -154,6 +155,7 @@ panzk-passkey = { path = "panzk/crates/panzk-passkey" }
 panzk-passkey-vectors = { path = "panzk/crates/panzk-passkey-vectors" }
 panzk-voleith = { path = "panzk/crates/panzk-voleith" }
 panzk-xorand = { path = "panzk/crates/panzk-xorand" }
+panzk-unimodular-clearing = { path = "panzk/crates/panzk-unimodular-clearing" }
 panzk-zktls = { path = "panzk/crates/panzk-zktls" }
 panzk-zkvm = { path = "panzk/crates/panzk-zkvm" }
 solana-squared-node = { path = "panzk/crates/solana-squared-node" }
