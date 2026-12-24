@@ -158,6 +158,19 @@ WantedBy=default.target
 A new build of the app is a new directory and a restart of the front, which reads it once. `dreggference/web/scripts/journey-check.mjs --site <url>` walks the site as two strangers,
 until an exit is claimed on Solana: about 13 minutes, most of it five batches that settle one after another.
 
+## The Playground beside it
+
+The site shows a second network, at `/play` of the same front (`[[also]]`, [several networks on one site](../guide/operating.md#face-strangers)): `localnet up --layers`, one operator, settled by its
+committee, on a Solana runtime beside its nodes. Markets, layers, contracts, names and the studio are there. A genesis pool begins with more lamports than anybody has on a cluster, so it is not on Devnet.
+
+* That Solana is in memory: a restart is a new network, and the page tells whoever comes back. Its memory grows with every batch.
+* `SSQ_FLOOR_DIR` has the tables that certificates are checked by (`scripts/emit-all panzk/zklean-vaultfloor`). A binary that runs elsewhere than it was built does not find them by itself.
+* `solana-squared faucet` beside it passes on the calls of Solana's RPC that wallets make (`solana` in `front.toml`).
+* `solana-squared bounty keep` keeps a contract open to improvements. Its principal is a multiple of what the circuit pays at a time, and the site needs `contracts/` from `bounty offers`.
+* It has no agent. An agent waits for the draws of blocks, which producers make, and a network of producers whose gap between two blocks is longer than the vault's window (100 slots there) while a
+  deposit waits stops settling for good.
+* The wallet's module and the nodes have to be of commits that sign the same: rebuild both together.
+
 ## What it costs
 
 Measured on Devnet on 2026-12-23, at 2,575 lamports a byte of rent.
