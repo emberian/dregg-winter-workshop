@@ -734,9 +734,10 @@ def cargo_checks(c, who, view=None):
     inside = view.inside if view else lambda cmd, cwd: cmd
     src, sel = CHECK_ROOT / "src", []
     for n in CHECK_STEPS:
-        old = S["cargo_at"].get(n, [None, 0])
+        old = S["cargo_at"].get(n, [None, 0])            # the commit, when, and whether it was green
+        wait = 300 if FORGE and not (old + [True])[2] else 3600 if FORGE else 6 * 3600      # one that is red is seen again soon after its fix
         diff = changed(old[0], c)
-        if time.time() - old[1] > (3600 if FORGE else 6 * 3600) and (diff is None or any(re.search(r"\.rs$|Cargo\.(toml|lock)$", x) for x in diff)):
+        if time.time() - old[1] > wait and (diff is None or any(re.search(r"\.rs$|Cargo\.(toml|lock)$", x) for x in diff)):
             sel.append(n)
     if not sel:
         return False
@@ -759,7 +760,7 @@ def cargo_checks(c, who, view=None):
              "8G" if FORGE else BUILD_MEM, 3600, src, env, "integ-checks" if FORGE else "integ-lean", 6 if FORGE else 8)
         got = steps_of(d, c)
     note(got, c)
-    S["cargo_at"][sel[0]] = [c, time.time()]
+    S["cargo_at"][sel[0]] = [c, time.time(), all(g["status"] == "green" for g in got.values())]
     log(f"checks {c[:9]}: " + " ".join(f"{n}={g['status']}/{g['secs']}s" for n, g in got.items()))
     save()
     return True
