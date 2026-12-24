@@ -1,0 +1,179 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//! Accounts where orders on baskets of goods meet, a batch at a time, at one price a good (Lean `PanZk.Zkvm.BasketMarket`).
+//!
+//! The account's key is a [`MarketKey`]: the money, up to 32 goods in an order whose runs are baskets, the windows of the batches, a price
+//! at which a venue may mint or merge complete sets, and a roster. Its commitment is of the deposits in it ([`State`]), and its port
+//! holds just what they may take out. A leg is one [`Move`]:
+//!
+//! * [`Move::PayIn`]: deposits for a batch that has not closed, paid for by the transaction. What each is for stays behind its tag;
+//! * [`Move::Resolve`]: a quorum of the roster names the orders that take part, and they are opened with the prices and their fills. The
+//!   receiver checks that these are the equilibrium with the least prices, and that every deposit listed holds what its order may
+//!   cost. The transaction pays for the sets a venue mints, or takes those it merges;
+//! * [`Move::Leave`]: an owner takes out what its orders came to; or its deposits themselves, when they were passed over or the batch died.
+//!
+//! **Whom to trust for what.** The roster decides who takes part and learns the orders when it opens them. It cannot make the account owe more
+//! than it has, fill an order past its limit or at another price than everybody's, or keep a deposit (Lean `port_is_claims`,
+//! `filled_within_limit`, `every_deposit_has_an_exit`): those are the receiver's checks. How a roster comes to its list, with orders it
+//! holds in shares until the batch closes, is `panzk_unimodular_clearing::slots`.
+//!
+//! **What is seen.** Of a deposit, its batch, asset, amount and owner from the start: a buyer's limit times its lots, and a seller's lots. The
+//! order itself is seen when its batch is resolved, and never if it was passed over.
+//!
+//! In a step ledger an account holds lamports and one other asset, so a market there has one good.
+
+use std::collections::BTreeMap;
+
+use dsig_solana_wire::bridge_vault::Handoff;
+use dsig_solana_wire::keccak::HostKeccak256;
+pub use panzk_unimodular_clearing::account::{Deposit, Listed, Market, Resolution, State};
+pub use panzk_unimodular_clearing::bind::Terms;
+pub use panzk_unimodular_clearing::{ClearingError, Hash};
+
+use super::evidence::{message_accounts, tx_digest};
+use super::operator::{Certificate, certified, signed_by};
+use super::shielded_amm::Opening;
+use super::step::{Root, short};
+use super::{Asset, Delta, Digest, Key, LegStatement};
+use crate::bushel_host::digest50;
+
+/// What such an account is under.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MarketKey {
+    /// `market.committee` is the digest of `roster`.
+    pub market: Market,
+    pub roster: Handoff,
+}
+
+impl MarketKey {
+    pub fn new(mut market: Market, roster: Handoff) -> Self {
+        market.committee = roster.digest(&HostKeccak256);
+        MarketKey { market, roster }
+    }
+
+    pub fn digest(&self) -> Digest {
+        digest50(b"solana-squared.vk.basket-market/v1", &[&self.market.id(), &self.roster.to_bytes()])
+    }
+
+    fn check(&self) -> Result<(), String> {
+        self.market.validate().map_err(|e| format!("a market: {e:?}"))?;
+        if self.market.committee != self.roster.digest(&HostKeccak256) || !self.roster.numbers_sound() {
+            return Err("a market of another roster".into());
+        }
+        Ok(())
+    }
+}
+
+pub fn commitment(s: &State) -> Digest {
+    digest50(b"solana-squared.basket-market/v1", &[&s.to_bytes()])
+}
+
+fn deposits_bytes(l: &[Deposit]) -> Vec<u8> {
+    l.iter().flat_map(|d| [&d.batch.to_le_bytes()[..], &d.asset.to_le_bytes(), &d.amount.to_le_bytes(), &d.owner, &d.tag, &d.salt].concat()).collect()
+}
+
+/// How a transaction names the deposits it pays for: whoever pays signs the transaction, and nobody can put other deposits in their place.
+#[derive(Clone, Debug)]
+pub enum Paid {
+    /// In a step ledger: the transaction's digest is of [`pay_in_salt`].
+    Named { opening: Opening, nonce: u64 },
+    /// The transaction's message, whose first signer owns the deposits and signs [`pay_in_digest`] as well.
+    Signed { message: Vec<u8>, signature: [u8; 64] },
+}
+
+/// The salt of a step ledger's transaction that pays `deposits` into the account `key`.
+pub fn pay_in_salt(key: &Key, deposits: &[Deposit], nonce: u64) -> Root {
+    short(&digest50(b"solana-squared.basket-paid/v1", &[key, &deposits_bytes(deposits), &nonce.to_le_bytes()]))
+}
+
+/// What the owner of `deposits` signs to pay them into the account `key` of `ledger` by the transaction `tx`.
+pub fn pay_in_digest(ledger: &Digest, key: &Key, tx: &Digest, deposits: &[Deposit]) -> Digest {
+    digest50(b"solana-squared.basket-pay-in/v1", &[ledger, key, tx, &deposits_bytes(deposits)])
+}
+
+/// What a quorum of the roster signs to resolve a batch of the account `key` of `ledger`.
+pub fn result_digest(ledger: &Digest, key: &Key, market: &Market, r: &Resolution) -> Digest {
+    digest50(b"solana-squared.basket-result/v1", &[ledger, key, &r.digest(&market.id())])
+}
+
+/// What an owner signs to take its deposits `names` out by the transaction `tx`, which says where to.
+pub fn leave_digest(ledger: &Digest, key: &Key, tx: &Digest, names: &[Hash]) -> Digest {
+    digest50(b"solana-squared.basket-leave/v1", &[ledger, key, tx, names.as_flattened()])
+}
+
+#[derive(Clone, Debug)]
+pub enum Move {
+    PayIn { deposits: Vec<Deposit>, paid: Paid },
+    Resolve { resolution: Resolution, certificate: Certificate },
+    Leave { names: Vec<Hash>, signature: [u8; 64] },
+}
+
+/// A leg of such an account.
+#[derive(Clone, Debug)]
+pub struct MarketLeg {
+    pub key: MarketKey,
+    pub before: State,
+    pub action: Move,
+}
+
+/// A state after a move, and what comes into the account by it.
+pub type Moved = (State, Vec<Delta>);
+
+fn deltas(all: impl IntoIterator<Item = (Asset, i128)>) -> Result<Vec<Delta>, String> {
+    let mut sum: BTreeMap<Asset, i128> = BTreeMap::new();
+    all.into_iter().for_each(|(a, n)| *sum.entry(a).or_default() += n);
+    let some = sum.into_iter().filter(|x| x.1 != 0);
+    some.map(|(asset, n)| Ok(Delta { asset, delta: i64::try_from(n).map_err(|_| "an amount")? })).collect()
+}
+
+/// `action` on `before` at `slot`, signatures aside: what the leg must state.
+pub fn moved(key: &MarketKey, before: &State, action: &Move, slot: u64) -> Result<Moved, String> {
+    key.check()?;
+    let (mut s, m) = (before.clone(), &key.market);
+    let refused = |e: ClearingError| format!("a market's deposits: {e:?}");
+    let d = match action {
+        Move::PayIn { deposits, .. } => {
+            deposits.iter().try_for_each(|d| s.pay_in(m, slot, *d).map(drop)).map_err(refused)?;
+            deltas(deposits.iter().map(|d| (d.asset, d.amount.into())))?
+        }
+        Move::Resolve { resolution, .. } => deltas(s.resolve(m, slot, resolution).map_err(refused)?.into_iter().map(|(a, n)| (a, n.into())))?,
+        Move::Leave { names, .. } => deltas(s.leave(m, slot, names).map_err(refused)?.1.into_iter().map(|(a, n)| (a, -i128::from(n))))?,
+    };
+    Ok((s, d))
+}
+
+impl MarketLeg {
+    /// Check the leg that `st` states in `ledger`; `name` is how the ledger names a digest. The account's key is compared by the caller.
+    pub(super) fn verify(&self, ledger: &Digest, name: &dyn Fn(&Digest) -> Digest, st: &LegStatement) -> Result<(), String> {
+        if name(&commitment(&self.before)) != st.before {
+            return Err("not the market's state".into());
+        }
+        // Signatures first: a certificate of thousands of orders is checked for the roster alone.
+        let ok = match &self.action {
+            Move::PayIn { deposits, paid: Paid::Named { opening, nonce } } => opening.opens(&st.tx, &pay_in_salt(&st.key, deposits, *nonce)),
+            Move::PayIn { deposits, paid: Paid::Signed { message, signature } } => {
+                let payer = *message_accounts(message)?.first().ok_or("a message without a signer")?;
+                tx_digest(message) == st.tx
+                    && deposits.iter().all(|d| d.owner == payer)
+                    && signed_by(&payer, &pay_in_digest(ledger, &st.key, &st.tx, deposits), signature)
+            }
+            Move::Resolve { resolution, certificate } => {
+                certified(&self.key.roster, &result_digest(ledger, &st.key, &self.key.market, resolution), certificate)
+            }
+            Move::Leave { names, signature } => {
+                let first = names.first().and_then(|n| self.before.entries().get(n)).ok_or("no such deposit")?;
+                signed_by(&first.deposit.owner, &leave_digest(ledger, &st.key, &st.tx, names), signature)
+            }
+        };
+        if !ok {
+            return Err("a move of the market that nobody signed".into());
+        }
+        let (after, moves) = moved(&self.key, &self.before, &self.action, st.slot)?;
+        if name(&commitment(&after)) != st.after {
+            return Err("the market's state after".into());
+        }
+        if deltas(st.deltas.iter().map(|d| (d.asset, d.delta.into())))? != moves {
+            return Err("the leg does not move what the deposits do".into());
+        }
+        Ok(())
+    }
+}

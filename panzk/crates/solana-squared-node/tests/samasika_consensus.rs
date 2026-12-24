@@ -31,6 +31,9 @@ use panzk_zkvm::solana_squared::slot_encrypt::{Release, VoidProof};
 use solana_squared_node::slots::{Asks, Given, Payer, SlotSender, decode_part, encode_part, encode_slot_keys, slot_fees};
 use solana_squared_node::wire::{BinWriter, MempoolAction, PeerId, ProverOutput, RpcRequest, RpcResponse, WireMsg, WsEvent, decode_blind_batch, write_sealed_order};
 
+#[path = "samasika/agent.rs"]
+mod agent;
+
 const TICK: u64 = 50;
 /// Milliseconds of one of L1's slots, and L1's slots in one of the producers'. One in forty is won, so there is a batch every four seconds.
 const L1_SLOT: u64 = 100;

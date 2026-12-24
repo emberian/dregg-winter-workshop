@@ -16,7 +16,8 @@ use std::collections::BTreeSet;
 
 use dsig_binfield::{BinDigest, BinZkProfile};
 
-use crate::floor_checker::{CodeTerm, FLOOR_PROFILE, ZkLeanFace, floor_statement_goal_hash};
+use crate::floor_checker::{CodeTerm, FLOOR_PROFILE, ZkLeanFace};
+use crate::zolean_statement::goal_hash;
 use crate::vk_refine::{CircuitDesc, Gate, VkError, VkNames, Wire};
 use crate::vk_registry::{VkAdmitError, check_certificate, id_of};
 use crate::zolean::HolographicEnv;
@@ -86,7 +87,9 @@ impl RatchetInterface {
         if id_of(names, RATCHETS) != Some(parsed.head) {
             return Err(VkAdmitError::Interface("the head of the interface is not Ratchets"));
         }
-        let env = parsed.holographic_env(&BTreeSet::new()).map_err(|_| VkAdmitError::Interface("the interface has no environment root"))?;
+        let env = parsed
+            .genesis_env("ratchet", &BTreeSet::new())
+            .map_err(|_| VkAdmitError::Interface("the interface is not the environment whose root Lean computed"))?;
         let step_mk = id_of(names, STEP_MK).ok_or(VkAdmitError::Interface("no Step.mk"))?;
         Ok(RatchetInterface { face: parsed, env, names: VkNames::parse_circuits(names).map_err(VkAdmitError::Claim)?, step_mk })
     }
@@ -112,7 +115,7 @@ impl RatchetInterface {
     pub fn goal(&self, old: &CircuitDesc, new: &CircuitDesc) -> Result<BinDigest, VkAdmitError> {
         let app = |f, a| CodeTerm::App(Box::new(f), Box::new(a));
         let step = app(app(CodeTerm::Const(self.step_mk, Vec::new()), self.names.encode_circuit(old)), self.names.encode_circuit(new));
-        floor_statement_goal_hash(self.face.head, &step, &BTreeSet::new()).map_err(VkAdmitError::Proof)
+        Ok(goal_hash(self.face.head, &step, &BTreeSet::new()))
     }
 }
 

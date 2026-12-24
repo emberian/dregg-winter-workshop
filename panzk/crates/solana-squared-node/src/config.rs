@@ -88,6 +88,16 @@ pub struct GenesisPoolConfig {
     /// Slots of a nullifier epoch of the shielded account.
     #[serde(default = "default_epoch_slots")]
     pub epoch_slots: u64,
+    /// Where the slab verifier program is on L1, and the least tier of the proof it checks for a note that leaves the vault once it is frozen: 1 or 2.
+    pub exit_verifier_hex: String,
+    pub exit_tier: u8,
+}
+
+impl GenesisPoolConfig {
+    /// How a note of the shielded account leaves when the vault is frozen.
+    pub fn way_out(&self) -> Result<panzk_zkvm::solana_squared::shielded_note::WayOut, String> {
+        Ok(panzk_zkvm::solana_squared::shielded_note::WayOut::by(decode_hex_exact("exit_verifier_hex", &self.exit_verifier_hex)?, self.exit_tier))
+    }
 }
 
 fn default_epoch_slots() -> u64 {
@@ -354,8 +364,8 @@ impl NetworkManifest {
             "solana": self.solana_chain()?.map(|c| hex::encode(c.digest())),
             "programs": self.programs.iter().map(|p| p.address_hex.trim().to_ascii_lowercase()).collect::<Vec<_>>(),
             "anchor": hex::encode(handoff.to_bytes()),
-            // A proof that L1 checks has room for the signatures of one-time keys, and for none of a claim beside it.
-            "oneTime": matches!(self.execution, L1ExecutionKind::L1ZkProof { .. }),
+            // Accounts under one-time keys: where a proof that L1 checks has room for no other signature, and where there are no notes to hold instead.
+            "oneTime": self.genesis_pool.is_none(),
         }))
     }
 }

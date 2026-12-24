@@ -11,7 +11,8 @@
 //! opening `lo < nf < hi` per block of [`cover`]`(L, born, h)` against the closed roots, at most
 //! `2 m` openings for an age below `2^m` (Lean `cover_length_le`). The epochs `[h, c]`, `c <= h + 1`,
 //! are checked against the level-0 value sets of the two active epochs, which the validator holds
-//! ([`RoutedVerifier`]). The open block of every level `0..=L` is held as a root and a next free slot,
+//! ([`RoutedVerifier`]). The block of level 0 of an epoch holds the same values as its set, so whoever has that block's root asks it
+//! instead ([`RoutedVerifier::accept_opened`]): the state's digest is of the sets' digests, not of the sets. The open block of every level `0..=L` is held as a root and a next free slot,
 //! advanced by insertion witnesses ([`verify_insert`], the Rust form of Lean
 //! `SortedGapNft.verifyBatchInsert`) that whoever keeps the full trees ([`RoutedArchive`]) supplies.
 //! A closed block is a value in a [`Trie`] keyed by the block, so a part of the state that answers
@@ -369,22 +370,30 @@ impl RoutedVerifier {
         }
     }
 
+    /// What [`Self::commitment`] is of, in order: the ladder and the epochs, the digests of the two active epochs' values, the open block of
+    /// each level (its number, root and next free slot), and the root of the map of closed blocks. A reader that asks the blocks
+    /// ([`Self::accept_opened`]) needs no more of the state than these.
+    pub fn committed(&self) -> [Vec<u8>; 5] {
+        let head = [self.params.levels as u64, self.params.depth as u64, self.start, self.cur].iter().flat_map(|w| w.to_le_bytes()).collect();
+        let open = self.open.iter().flat_map(|o| [&o.run.to_le_bytes()[..], &o.root, &o.next.to_le_bytes()].concat()).collect();
+        let active = |v: &[Digest50]| digest50(b"solana-squared.routed-active/v1", &[&(v.len() as u64).to_le_bytes(), v.as_flattened()]).to_vec();
+        [head, active(&self.prev), active(&self.current), open, self.closed.root().to_vec()]
+    }
+
     /// One digest of the whole state; a pruned part has the same.
     pub fn commitment(&self) -> Digest50 {
-        let head: Vec<u8> = [self.params.levels as u64, self.params.depth as u64, self.start, self.cur]
-            .iter()
-            .flat_map(|w| w.to_le_bytes())
-            .collect();
-        let open: Vec<u8> = self
-            .open
-            .iter()
-            .flat_map(|o| [&o.run.to_le_bytes()[..], &o.root, &o.next.to_le_bytes()].concat())
-            .collect();
-        let count = |v: &Vec<Digest50>| (v.len() as u64).to_le_bytes();
-        digest50(
-            b"solana-squared.routed-nullifiers/v1",
-            &[&head, &count(&self.prev), self.prev.as_flattened(), &count(&self.current), self.current.as_flattened(), &open, &self.closed.root()],
-        )
+        let parts = self.committed();
+        digest50(b"solana-squared.routed-nullifiers/v2", &parts.each_ref().map(|p| &p[..]))
+    }
+
+    /// The root of the open block of level 0: the tree of the current epoch's values.
+    pub fn open_root(&self) -> &Digest50 {
+        &self.open[0].root
+    }
+
+    /// What shows a closed block's root in the map: the other side of each branch above its leaf, from the leaf up ([`Trie::path`]).
+    pub fn closed_path(&self, b: &Block) -> Option<Vec<[u8; 32]>> {
+        self.closed.path(&b.key())
     }
 
     /// The part of the state that answers for `blocks`: their closed roots, or where a rollover will
@@ -419,6 +428,28 @@ impl RoutedVerifier {
                 return Err(Refusal::ActiveWindow(a));
             }
         }
+        self.covered(tx)
+    }
+
+    /// [`Self::accept`] at the horizon of the current epoch, asked of blocks alone: `now` opens the open block of level 0 where the
+    /// current epoch's set would be searched. A vault that has no more than [`Self::committed`] asks this
+    /// (`dsig_solana_wire::note_out`).
+    pub fn accept_opened(&self, tx: &SpendTx, now: &Opening) -> Result<(), Refusal> {
+        if tx.born != self.start {
+            return Err(Refusal::Born);
+        }
+        if tx.horizon != self.cur {
+            return Err(Refusal::Horizon);
+        }
+        if !now.check(self.params.depth, &self.open[0].root, &routed_nullifier(&tx.nk, 0, self.cur)) {
+            return Err(Refusal::ActiveWindow(self.cur));
+        }
+        self.covered(tx)
+    }
+
+    /// One opening per block of the cover of `[tx.born, tx.horizon)`, against the root the map holds for it.
+    fn covered(&self, tx: &SpendTx) -> Result<(), Refusal> {
+        let h = tx.horizon;
         let blocks = cover(self.params.levels, tx.born, h);
         if blocks.len() != tx.openings.len() || blocks.len() != tx.roots.len() {
             return Err(Refusal::OpeningCount);
@@ -532,6 +563,12 @@ impl RoutedArchive {
 
     pub fn epoch(&self) -> u64 {
         self.cur
+    }
+
+    /// The opening of the current epoch's block of level 0 that shows `nk` is not in it; `None` when it is.
+    pub fn open_now(&mut self, nk: &[u8; 32]) -> Option<Opening> {
+        let b = Block { level: 0, run: self.cur };
+        open_in(self.tree(b), &routed_nullifier(nk, 0, b.run))
     }
 
     pub fn end_epoch(&mut self) {
@@ -881,6 +918,55 @@ mod tests {
             worst.1,
             worst.2,
         );
+    }
+
+    /// The values of a tree, sorted: every gap but the first begins at one.
+    fn values(t: &SortedGapTree) -> Vec<Digest50> {
+        let mut v: Vec<Digest50> = t.live_leaves().iter().map(|l| l.lo).filter(|lo| *lo != [0; 50]).collect();
+        v.sort_by(cmp_digest50);
+        v
+    }
+
+    /// Along a history of 40 epochs, the block of level 0 of each active epoch holds what the validator's set of it holds, under the root the
+    /// validator has for it. So the two ways of asking agree: of a note never spent, one spent in this epoch, in the last one, and long ago,
+    /// [`RoutedVerifier::accept`] by the sets and [`RoutedVerifier::accept_opened`] by the blocks say the same, and where no opening of the
+    /// note's own exists, another note's is not taken for it.
+    #[test]
+    fn the_blocks_of_level_zero_hold_what_the_active_sets_hold() {
+        let mut lg = Ledger::new(5, 10);
+        let mut spent: Vec<(u64, u64)> = Vec::new(); // (note id, epoch)
+        let (mut next, mut taken, mut refused) = (0u64, 0, 0);
+        for c in 0u64..40 {
+            for s in 0..(c * 7 % 5) {
+                // Some at the horizon of the epoch before.
+                let h = if s % 2 == 1 && c > 0 { c - 1 } else { c };
+                let tx = lg.a.spend(&nk(next), 0, h).expect("a note never spent");
+                lg.try_spend(&tx).unwrap();
+                spent.push((next, c));
+                next += 1;
+            }
+            let now = Block { level: 0, run: c };
+            assert_eq!((values(lg.a.tree(now)), lg.a.tree(now).root()), (lg.v.current.clone(), *lg.v.open_root()));
+            if c > 0 {
+                let last = Block { level: 0, run: c - 1 };
+                assert_eq!(values(lg.a.tree(last)), lg.v.prev);
+                assert_eq!(lg.v.closed_value(&last), Some(Some(value_hash(&lg.a.tree(last).root()))));
+            }
+            let fresh = nk(1 << 30 | c);
+            let (other_tx, other_now) = (lg.a.spend(&fresh, 0, c).unwrap(), lg.a.open_now(&fresh).unwrap());
+            let probes = spent.iter().filter(|(_, e)| [c, c.wrapping_sub(1), c / 2].contains(e)).map(|(id, _)| nk(*id)).chain([fresh, nk(1 << 31 | c)]);
+            for k in probes.collect::<Vec<_>>() {
+                // The note's own openings where there are any, another note's under its name where there are none.
+                let tx = lg.a.spend(&k, 0, c).unwrap_or(SpendTx { nk: k, ..other_tx.clone() });
+                let now = lg.a.open_now(&k).unwrap_or(other_now.clone());
+                let (by_sets, by_blocks) = (lg.v.accept(&tx), lg.v.accept_opened(&tx, &now));
+                assert_eq!(by_sets.is_ok(), by_blocks.is_ok(), "epoch {c}: {by_sets:?} by the sets, {by_blocks:?} by the blocks");
+                assert_eq!(by_sets.is_ok(), spent.iter().all(|(id, _)| nk(*id) != k));
+                if by_sets.is_ok() { taken += 1 } else { refused += 1 }
+            }
+            lg.end_epoch();
+        }
+        assert!(taken >= 80 && refused >= 40, "{taken} taken, {refused} refused");
     }
 
     #[test]

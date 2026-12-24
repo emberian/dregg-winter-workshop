@@ -954,6 +954,12 @@ impl Batch {
         a
     }
 
+    /// Whether the program takes the batch, without a proof of it.
+    #[cfg(test)]
+    pub(super) fn runs(&self) -> Result<(), StepError> {
+        self.run().map(drop)
+    }
+
     /// Run the program on the batch.
     fn run(&self) -> Result<SemExecution, StepError> {
         let exec = step_book().execute_with_args(0, 0, 0, &self.inst, FUEL, self.pre, self.arena())?;

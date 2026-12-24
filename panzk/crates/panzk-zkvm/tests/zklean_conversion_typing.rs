@@ -88,10 +88,7 @@ const TWO_PROP_EXPORT: &str = "\
 
 fn load_env() -> HolographicExportEnv {
     let file = LeanExportFile::parse(TWO_PROP_EXPORT).expect("parse the .export");
-    let env = HolographicExportEnv::from_trusted_lean_export(&file).expect("trusted loader");
-    let checked = HolographicExportEnv::from_untrusted_export_checked(&file).expect("checking loader");
-    assert_eq!(env.env_root(), checked.env_root(), "both loaders commit to the same environment");
-    env
+    HolographicExportEnv::from_trusted_lean_export(&file).expect("the environment")
 }
 
 type E = u32;

@@ -1288,7 +1288,7 @@ impl ClosedFixedPointRecursiveProver {
                     {
                         return Err(DagPcdError::StatementMismatch("reflected upgrade leaf"));
                     }
-                    (15, 10, crate::zolean::UpgradeCode::FLOOR_CODE.pack_cmd(true))
+                    (15, 10, 0)
                 } else {
                     expected_entry
                 };

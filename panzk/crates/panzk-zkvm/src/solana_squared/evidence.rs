@@ -44,6 +44,14 @@
 //!   machine. Nobody signs: the circuit that pays says to whom, by the transaction's digest;
 //! * a gate of many withdrawals under a language model ([`qwen_gate`]): a leg shows the gate's state and one move of the
 //!   machine, with a receipt of the model, a quorum's signatures or neither, as the move asks;
+//! * the terms of a contract that pays whoever makes its circuit cheaper ([`bounty`](super::bounty)): the commitment is of its circuit,
+//!   its principal and its bounty, and a leg funds it, pays by the circuit's wires, or puts a cheaper one in force on a `.zolean` proof;
+//! * an agent's terms ([`agent`](super::agent)), in a step ledger: the commitment is of its mind, its letters and its money, and a leg is one of its moves,
+//!   which nobody signs and every receiver makes;
+//! * what a party gives in a step across instances, and the book in which an instance records its word for others ([`atomic`](super::atomic));
+//! * an agent's terms ([`agent`](super::agent)), in a step ledger: the commitment is of its mind, its letters and its money, and a leg is one of its moves,
+//!   which nobody signs and every receiver makes;
+//! * what a party gives in a step across instances, and the book in which an instance records its word for others ([`atomic`](super::atomic));
 //! * a pool's terms ([`fission`]), in a step ledger: one leg is a proof of all the orders a transaction brings to the pool. The
 //!   legs of the orders' owners ([`Proof::Filled`]) show their signed orders, and the orders are the proof's;
 //! * a concentrated-liquidity pool's terms ([`fission_clmm`](super::fission_clmm)) or an order book's, with its ring of makers
@@ -61,7 +69,15 @@ use dsig_binfield::BinZkProfile;
 use dsig_field::rng::XofRng;
 use dsig_slab::SlabCircuitProof;
 
+use super::agent::{self, AgentLeg};
+use super::atomic::{self, BookLeg, LaneKey, LaneLeg};
+use super::agent::{self, AgentLeg};
+use super::atomic::{self, BookLeg, LaneKey, LaneLeg};
 use super::batch::{BatchProof, receive};
+use super::certified::Weights;
+use super::certified::Weights;
+use super::collection::{CollectionKey, CollectionLeg};
+use super::bounty::{BountyLeg, Ratchets, Terms};
 use super::fission::{self, Filled, Limited, PoolKey, PoolLeg};
 use super::fission_clmm::{ClmmKey, ClmmLeg};
 use super::fission_lob::{LobKey, LobLeg, MakerFilled};
@@ -280,14 +296,23 @@ pub enum VkDesc {
     GuardedWallet(Policy),
     House(HouseKey),
     PayWord(Channel),
+    /// An agent without a key.
+    Agent(agent::Terms),
     Gate,
     QwenGate(GateKey),
     FissionedPool(PoolKey),
     FissionedClmm(ClmmKey),
     FissionedOrderbook(LobKey),
     Shielded(ShieldedKey),
+    Collection(CollectionKey),
     /// A child ledger of private programs, by its [`StepChain::code`].
     PrivateStep(Digest),
+    /// What a party gives in a step across instances.
+    Lane(LaneKey),
+    /// What the instance records for others.
+    Book,
+    /// A contract that pays whoever makes its circuit cheaper.
+    Bounty(Terms),
 }
 
 impl VkDesc {
@@ -302,13 +327,18 @@ impl VkDesc {
             VkDesc::GuardedWallet(policy) => policy.digest(),
             VkDesc::House(key) => key.digest(),
             VkDesc::PayWord(channel) => channel.digest(),
+            VkDesc::Agent(terms) => terms.digest(),
             VkDesc::Gate => gate::key_digest(),
             VkDesc::QwenGate(key) => key.digest(),
             VkDesc::FissionedPool(key) => key.digest(),
             VkDesc::FissionedClmm(key) => key.digest(),
             VkDesc::FissionedOrderbook(key) => key.digest(),
             VkDesc::Shielded(key) => key.digest(),
+            VkDesc::Collection(key) => key.digest(),
             VkDesc::PrivateStep(chain) => private_l3::vk_digest(chain),
+            VkDesc::Lane(key) => key.digest(),
+            VkDesc::Book => atomic::book::key_digest(),
+            VkDesc::Bounty(terms) => terms.digest(),
         }
     }
 
@@ -323,13 +353,18 @@ impl VkDesc {
             | VkDesc::GuardedWallet(_)
             | VkDesc::House(_)
             | VkDesc::PayWord(_)
+            | VkDesc::Agent(_)
             | VkDesc::Gate
             | VkDesc::QwenGate(_)
             | VkDesc::FissionedPool(_)
             | VkDesc::FissionedClmm(_)
             | VkDesc::FissionedOrderbook(_)
             | VkDesc::Shielded(_)
-            | VkDesc::PrivateStep(_) => None,
+            | VkDesc::Collection(_)
+            | VkDesc::Lane(_)
+            | VkDesc::Book
+            | VkDesc::PrivateStep(_)
+            | VkDesc::Bounty(_) => None,
         }
     }
 }
@@ -373,6 +408,8 @@ pub enum Proof {
     House(Box<HouseLeg>),
     /// A move of a payment channel.
     PayWord(Box<PayLeg>),
+    /// A move of an agent.
+    Agent(Box<AgentLeg>),
     /// A move of a gate.
     Gate(Box<GateProof>),
     /// A move of a gate under a language model.
@@ -391,8 +428,16 @@ pub enum Proof {
     LobMaker(Box<MakerFilled>),
     /// A leg of an account of shielded notes.
     Shielded(Box<ShieldedLeg>),
+    /// A mint or a move of a collection of generative pieces.
+    Collection(Box<CollectionLeg>),
     /// A batch of a child ledger of private programs.
     PrivateStep(Box<PrivateLeg>),
+    /// A move of what a party gives in a step across instances.
+    Lane(Box<LaneLeg>),
+    /// An entry of the instance's book.
+    Book(Box<BookLeg>),
+    /// A move of a contract with a bounty.
+    Bounty(Box<BountyLeg>),
     /// That a call of the queue does not run.
     Stuck(Box<step::stuck::StuckProof>),
 }
@@ -1267,6 +1312,10 @@ pub struct World {
     pub registry: Option<RefCell<AdmittedVkRegistry>>,
     /// The circuits admitted for treasuries' floors.
     pub floors: Option<RefCell<FloorRegistry>>,
+    /// The statement by which a circuit replaces another in a contract with a bounty.
+    pub ratchets: Option<RefCell<Ratchets>>,
+    /// The draws of blocks that an agent's episode waits for, by the slots of their batches in the ledger.
+    pub draws: agent::Draws,
     /// The checkers of floors that instances name, by their digests.
     pub checkers: BTreeMap<Digest, Checker>,
     /// The instances whose batches are one proof.
@@ -1275,6 +1324,8 @@ pub struct World {
     pub devices: DeviceKeys,
     /// The language models gates ask, by their commitments.
     pub screens: Screens,
+    /// The tables of stakes of the receiver's own instance as L1 has them, by their epochs: what its book may say of them.
+    pub tables: BTreeMap<u64, Weights>,
 }
 
 impl World {
@@ -1567,8 +1618,34 @@ impl<'a> Verifier<'a> {
         }
     }
 
+    /// Whether the first circuit of a contract with these terms is admitted for their floor, on a certificate that is there: one that this
+    /// receiver remembers is not one that all of them do.
+    fn check_first(&self, floor: &Digest, vk: &Digest, terms: &Terms, admission: Option<&(Vec<u64>, Vec<u8>)>) -> Result<(), String> {
+        if self.name(&terms.digest()) != *vk || self.name(&terms.floor_digest()) != *floor {
+            return Err("a proof of another floor or key".into());
+        }
+        if self.world.ratchets.as_ref().ok_or("no interface of improvements")?.borrow().digest() != terms.ratchets {
+            return Err("terms with a statement of improvements that this receiver does not have".into());
+        }
+        let mut floors = self.world.floors.as_ref().ok_or("no registry of floors")?.borrow_mut();
+        let (statement, cert) = admission.ok_or("a contract without the certificate of its first circuit")?;
+        let (of, circuit) = floors.interface().claim_of_statement(statement).map_err(|e| format!("{e:?}"))?;
+        if floors.interface().digest() != terms.admits || of != terms.floor || circuit.digest() != terms.genesis {
+            return Err("a certificate of another circuit or floor".into());
+        }
+        floors.admit(&of, &circuit, cert).map(|_| ()).map_err(|e| format!("{e:?}"))
+    }
+
     fn check_floor(&self, floor: &Digest, vk: &Digest, p: Option<&Proof>) -> Result<(), String> {
         let Some(Proof::Floor { desc, admission }) = p else { return Err("no proof of the floor".into()) };
+        if let VkDesc::Agent(terms) = desc {
+            // Every update is the rule's: there is nothing to prove of a key that is the rule's name and its terms.
+            let same = self.name(&terms.digest()) == *vk && self.name(&terms.floor_digest()) == *floor;
+            return if same && terms.fits() { Ok(()) } else { Err("not the terms of an agent".into()) };
+        }
+        if let VkDesc::Bounty(terms) = desc {
+            return self.check_first(floor, vk, terms, admission.as_ref());
+        }
         let (VkDesc::Program { prog: of, circuit, .. } | VkDesc::Vault { floor: of, circuit, .. }) = desc else {
             return Err("no proof of the floor".into());
         };
@@ -1641,9 +1718,14 @@ impl Backend<Proof> for Verifier<'_> {
             Proof::Shielded(p) if self.name(&p.key.digest()) == *vk => {
                 self.step_ledger().and_then(|of| p.verify(&of.instance(), st, &self.orders, of.profile))
             }
+            Proof::Collection(p) if self.name(&p.key.digest()) == *vk => {
+                self.step_ledger().and_then(|of| p.verify(&|d| self.name(d), st, of.profile))
+            }
             Proof::PrivateStep(p) if self.name(&private_l3::vk_digest(&p.chain)) == *vk => self.step_ledger().and_then(|_| {
                 p.verify(self.world.step_child(&self.child_id(&st.key), &p.chain)?, st, &self.orders)
             }),
+            Proof::Lane(p) if self.name(&p.key.digest()) == *vk => self.step_ledger().and_then(|of| p.check(&of.instance(), st, &self.usage(vk, st))),
+            Proof::Book(p) if self.name(&VkDesc::Book.digest()) == *vk => self.step_ledger().and_then(|of| p.check(&of.instance(), st, &self.world.tables)),
             Proof::Filled(f) if self.name(&VkDesc::Signer(f.signer).digest()) == *vk => {
                 self.step_ledger().and_then(|of| self.orders.filled(&step::wide(&of.instance()), st, f))
             }
@@ -1653,6 +1735,11 @@ impl Backend<Proof> for Verifier<'_> {
             Proof::PqStripped { desc: desc @ VkDesc::PqWallet(keyset), approval } if self.name(&desc.digest()) == *vk => {
                 pq_wallet::claims_of(&self.world.devices, keyset, &self.usage(vk, st), approval).and_then(|c| self.leave(c))
             }
+            Proof::Bounty(p) if self.name(&p.terms.digest()) == *vk => {
+                let mut ratchets = self.world.ratchets.as_ref().map(RefCell::borrow_mut);
+                p.check(ratchets.as_deref_mut(), &|d| self.name(d), st, &self.usage(vk, st))
+            }
+            Proof::Agent(p) if self.name(&p.terms.digest()) == *vk => self.step_ledger().and_then(|_| p.check(&|d| self.name(d), &self.world.draws, st)),
             Proof::PayWord(p) if self.name(&p.channel.digest()) == *vk => p.check(&|d| self.name(d), st, &self.usage(vk, st)),
             Proof::GuardedWallet(p) if self.name(&p.policy.digest()) == *vk => {
                 p.check(&self.world.devices, &|d| self.name(d), st, &self.usage(vk, st)).and_then(|c| self.leave(c))

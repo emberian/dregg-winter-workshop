@@ -94,6 +94,8 @@ pub mod spine_forks;
 pub mod spine_sheetpan;
 #[cfg(feature = "full")]
 pub mod spined;
+#[cfg(feature = "full")]
+pub mod standard_vc;
 #[cfg(feature = "cap-fold")]
 pub mod tab;
 pub mod transparent_child;
@@ -117,6 +119,8 @@ pub mod zkml_oracle;
 pub mod zktls_oracle;
 pub mod zolean;
 pub mod zolean_export;
+#[cfg(feature = "full")]
+pub mod zolean_statement;
 
 pub use dsig_field::drglink::{DOM_DRGLINK_A, DOM_DRGLINK_B, drglink_bus_commit48, ts12_words as ts12};
 

@@ -1244,10 +1244,8 @@ fn zolean_live_composition_2_upgrade_floor_reflection_and_fable_t3_adversarial_r
     let (env_floor, mut wit_floor) =
         ZoleanWitness::from_zlwit(&parsed_floor, &ctors).expect("convert floorCode zlwit");
 
-    // 1. Live In-VM Upgrade Transform + Reflection (`opMode = 1`):
-    // Candidate `FLOOR_CODE` (`spendIter`) is transformed INSIDE `R_15: reflect_upgrade` into
-    // `NEW_CODE` (`spendBatch`, `onExpired = refuse`), reflected into `ZkLeanSemVm` with
-    // `isCtorNF == 1` enforced (Fable `T3`), and proved in hiding ZK!
+    // 1. The command asks for the optimized form of `FLOOR_CODE`: its iterated spend a batched one, an expired tab
+    // refused, which is `NEW_CODE`. The header names the statement about that code, and `R_15` checks that the goal is it.
     let opt_cmd = UpgradeCode::FLOOR_CODE.pack_cmd(true);
     assert_eq!(UpgradeCode::from_cmd_effective(opt_cmd), Some(UpgradeCode::NEW_CODE));
     attach_upgrade_reflection(&mut wit_new, opt_cmd, UPGRADE_FLOOR_HEAD_ID)
@@ -1258,11 +1256,13 @@ fn zolean_live_composition_2_upgrade_floor_reflection_and_fable_t3_adversarial_r
             .expect("prove reflected UpgradeFloor newCode in hiding ZK");
     let cert_new = ZoleanCert::from_bytes(&cert_new.to_bytes()).expect("roundtrip reflected .zolean");
 
-    let mut admitted = BTreeMap::new();
-    admitted.insert(UpgradeCode::NEW_CODE, wit_new.compute_goal_hash().unwrap());
+    let goal = Reflection::of_goal(&wit_new).unwrap();
+    assert_eq!(goal, UpgradeCode::NEW_CODE.statement(UPGRADE_FLOOR_HEAD_ID), "the receiver writes the header from the code");
+    assert_eq!(goal.goal_hash(), wit_new.compute_goal_hash().unwrap());
     let gate = UpgradeFloorGate {
         expected_env_root: env_new.env_root,
-        admitted_goal_hashes: admitted,
+        floor_head_id: UPGRADE_FLOOR_HEAD_ID,
+        admitted: vec![UpgradeCode::NEW_CODE],
     };
 
     // Execute live upgraded `SpendBatch` step gated on the verified `.zolean`!
@@ -1292,7 +1292,7 @@ fn zolean_live_composition_2_upgrade_floor_reflection_and_fable_t3_adversarial_r
         .expect("verify .zolean on expired check");
     assert_eq!(post_expired, None);
 
-    // Raw reflection (`opMode = 0`) on `FLOOR_CODE` also executes cleanly in `sem_vm`:
+    // The floor's own code, named without the optimization, is reflected by its own proof:
     attach_upgrade_reflection(
         &mut wit_floor,
         UpgradeCode::FLOOR_CODE.pack_cmd(false),
@@ -1314,14 +1314,17 @@ fn zolean_live_composition_2_upgrade_floor_reflection_and_fable_t3_adversarial_r
         Some(ZoleanError::ExecutionTrapped(SemOutcome::Trap)),
         "DEAD_CODE reflection against newCode proof must trap in R_15"
     );
-    let mut fake_dead_cert = cert_new.clone();
-    fake_dead_cert.entry_mode = ZoleanEntryMode::ReflectedUpgrade {
-        cmd_word: UpgradeCode::DEAD_CODE.pack_cmd(false),
-    };
-    assert!(
-        gate.verify_and_install(&fake_dead_cert, BinZkProfile::Standard128, BinTarget::Qrom128)
-            .is_err(),
-        "UpgradeFloorGate must refuse DEAD_CODE"
+    let dead_gate = UpgradeFloorGate { admitted: vec![UpgradeCode::DEAD_CODE], ..gate.clone() };
+    assert_eq!(
+        dead_gate.verify_and_install(&cert_new, BinZkProfile::Standard128, BinTarget::Qrom128),
+        Err(ZoleanError::UpgradeRefused("the goal is FloorStatement of no admitted code")),
+        "a gate that admits DEAD_CODE alone takes no proof about other code"
+    );
+    let mut relabelled = cert_new.clone();
+    relabelled.entry_mode = ZoleanEntryMode::Theorem;
+    assert_eq!(
+        gate.verify_and_install(&relabelled, BinZkProfile::Standard128, BinTarget::Qrom128),
+        Err(ZoleanError::StatementMismatch("the certificate does not reflect its goal")),
     );
 
     // 3. Negative: `BAD_CODE` (settles expired tabs!) — EVEN WITH a genuine Lean proof of
@@ -1342,29 +1345,7 @@ fn zolean_live_composition_2_upgrade_floor_reflection_and_fable_t3_adversarial_r
         "BAD_CODE with WeakFloorStatement (54) must trap when R_15 enforces FloorStatement (53)"
     );
 
-    // 4. Negative Fable `T3`: Non-normal `β`-redex `(fun c => c) newCode` (`isCtorNF == 0`) reflected as `code_expr_idx`!
-    let mut beta_wit = wit_new.clone();
-    let orig_ref = beta_wit.reflect.unwrap();
-    let code_ty_dummy = 0u32;
-    let bvar0 = beta_wit.exprs.len() as u32;
-    beta_wit.exprs.push(ZoleanExprKind::Bvar(0));
-    let id_lam = beta_wit.exprs.len() as u32;
-    beta_wit.exprs.push(ZoleanExprKind::Lam(code_ty_dummy, bvar0));
-    let unnorm_code = beta_wit.exprs.len() as u32;
-    beta_wit
-        .exprs
-        .push(ZoleanExprKind::App(id_lam, orig_ref.code_expr_idx));
-    beta_wit.reflect = Some(ReflectUpgradeInput {
-        code_expr_idx: unnorm_code,
-        ..orig_ref
-    });
-    assert_eq!(
-        beta_wit.execute(&env_new).err(),
-        Some(ZoleanError::ExecutionTrapped(SemOutcome::Trap)),
-        "Fable T3: unnormalized beta-redex (isCtorNF == 0) must trap in R_15 reflect_upgrade"
-    );
-
-    // 5. Negative Fable `T3`: `Defn` constant spoofing `is_ctor_nf = true` without `ConstKind.ctor` in `EnvRoot`!
+    // 4. Negative Fable `T3`: `Defn` constant spoofing `is_ctor_nf = true` without `ConstKind.ctor` in `EnvRoot`!
     let spoof_ctor_env = env_new.clone();
     // Corrupt `Code.mk`'s `EnvRoot` entry from `Ctor` to `Defn` so `EnvRoot` changes, or keep `env_new`
     // and point `ctor_env_idx` at a `Defn` entry:
@@ -1387,6 +1368,189 @@ fn zolean_live_composition_2_upgrade_floor_reflection_and_fable_t3_adversarial_r
         Some(ZoleanError::ExecutionTrapped(SemOutcome::Trap)),
         "Fable T3: non-Ctor constant spoofing is_ctor_nf=true must trap in R_6 EnvRoot check"
     );
+}
+
+/// The id of the statement former of [`stated`], a constant that is no constructor.
+const FORMER: u64 = 50;
+/// A constant that [`stated`]'s environment defines as constructor 1 applied to constructor 2.
+const DEFINED: u64 = 51;
+
+/// An environment of twelve constructors `1 ..= 12`, a definition and a theorem of the goal `head a_1 ... a_n`, and the
+/// witness that cites the theorem. `goal` writes the head and the arguments; expression `i` is constructor `i + 1`.
+fn stated(goal: impl FnOnce(&mut Vec<ZoleanExprKind>) -> (u32, Vec<u32>)) -> (HolographicEnv, ZoleanWitness) {
+    const THEOREM: u64 = 60;
+    let constant = |const_id| ZoleanExprKind::Const { const_id, ulst: 0, is_ctor_nf: false, ctor_env_idx: None };
+    let mut exprs: Vec<_> = (0..12)
+        .map(|i| ZoleanExprKind::Const { const_id: i + 1, ulst: 0, is_ctor_nf: true, ctor_env_idx: Some(i as usize) })
+        .collect();
+    let (head, args) = goal(&mut exprs);
+    let push = |exprs: &mut Vec<_>, e| {
+        exprs.push(e);
+        exprs.len() as u32 - 1
+    };
+    let goal_expr_idx = args.into_iter().fold(head, |f, a| push(&mut exprs, ZoleanExprKind::App(f, a)));
+    let proof = push(&mut exprs, constant(THEOREM));
+    let mut wit = ZoleanWitness {
+        levels: vec![ZoleanLevelKind::ListNil, ZoleanLevelKind::Zero, ZoleanLevelKind::ListCons(1, 0)],
+        exprs,
+        facts: Vec::new(),
+        goal_fact_idx: 1,
+        goal_expr_idx,
+        bus_ports: Vec::new(),
+        nat_env_idx: None,
+        reflect: None,
+    };
+    let goal_hash = wit.certify_exprs(&wit.certify_levels().unwrap()).unwrap()[goal_expr_idx as usize].expr_hash;
+    let typed = |const_id, decl_kind, raw_hash| ZoleanEnvEntry::DeclTyping { const_id, num_us: 0, decl_kind, raw_hash };
+    let mut entries: Vec<_> = (1..=12).map(|id| typed(id, ZoleanDeclKind::Ctor, [id, 0, 0, 0])).collect();
+    let value = expr_app_hash(expr_const_hash(1, true), expr_const_hash(2, true), true);
+    entries.push(ZoleanEnvEntry::DeclDelta { const_id: DEFINED, num_us: 0, raw_hash: value });
+    entries.push(typed(THEOREM, ZoleanDeclKind::Defn, goal_hash));
+    wit.facts = ranked(ty_const(0, proof, goal_expr_idx, ZoleanDeclKind::Defn, 13, goal_hash).into());
+    (HolographicEnv::build(entries), wit)
+}
+
+/// The goal `FORMER args` of expressions that are there already.
+fn former_of(args: &[u32]) -> impl FnOnce(&mut Vec<ZoleanExprKind>) -> (u32, Vec<u32>) {
+    let args = args.to_vec();
+    |exprs| {
+        exprs.push(ZoleanExprKind::Const { const_id: FORMER, ulst: 0, is_ctor_nf: false, ctor_env_idx: None });
+        (exprs.len() as u32 - 1, args)
+    }
+}
+
+/// `wit` proves its goal, and the run that also reflects it as `goal` traps: so it is `R_15` that refuses.
+fn refused_by_reflection(env: &HolographicEnv, wit: &ZoleanWitness, goal: Reflection, what: &str) {
+    let plain = ZoleanWitness { reflect: None, ..wit.clone() };
+    assert!(plain.execute(env).is_ok(), "{what}: the root accepts the certificate");
+    let reflected = ZoleanWitness { reflect: Some(goal), ..wit.clone() };
+    assert_eq!(reflected.execute(env).err(), Some(ZoleanError::ExecutionTrapped(SemOutcome::Trap)), "{what}");
+}
+
+/// A goal of one to twelve arguments is reflected, and one certificate in hiding form is taken for the goal the receiver
+/// names and for no other.
+#[test]
+fn reflect_goal_takes_up_to_twelve_arguments() {
+    let digests = |n: u64| Reflection { former: FORMER, args: (1..=n).map(|id| expr_const_hash(id, true)).collect() };
+    for n in 1..=12u32 {
+        let (env, mut wit) = stated(former_of(&(0..n).collect::<Vec<_>>()));
+        let goal = Reflection::of_goal(&wit).unwrap();
+        assert_eq!(goal, digests(u64::from(n)));
+        assert_eq!(goal.goal_hash(), wit.compute_goal_hash().unwrap());
+        wit.reflect = Some(goal);
+        let (exec, _) = wit.execute(&env).unwrap();
+        assert_eq!((exec.activation_counts[15], exec.activation_counts[0]), (1, 1), "{n} arguments");
+    }
+    let (env, mut wit) = stated(former_of(&[0; 12]));
+    wit.reflect = Some(Reflection { former: FORMER, args: vec![expr_const_hash(1, true); 13] });
+    assert!(matches!(wit.execute(&env), Err(ZoleanError::InvalidWitness(_))), "a header has room for twelve");
+
+    let (env, mut wit) = stated(former_of(&[0, 1, 2]));
+    let goal = Reflection::of_goal(&wit).unwrap();
+    wit.reflect = Some(goal.clone());
+    let (profile, target) = (BinZkProfile::Everyday80, BinTarget::Qrom128);
+    let cert = ZoleanCert::prove_zklean_zk(&env, &wit, profile, seed(0x15)).unwrap();
+    let cert = ZoleanCert::from_bytes(&cert.to_bytes()).unwrap();
+    let verify = |goal: &Reflection| cert.verify_reflected(&env.env_root, goal, profile, target);
+    assert_eq!(verify(&goal), Ok(()));
+    let other = Err(ZoleanError::StatementMismatch("goal_expr_hash is not the expected goal"));
+    for i in 0..3 {
+        let mut g = goal.clone();
+        g.args[i][3] ^= 1;
+        assert_eq!(verify(&g), other, "another hash for argument {i}");
+    }
+    assert_eq!(verify(&Reflection { former: FORMER + 1, ..goal.clone() }), other, "another former");
+    assert_eq!(verify(&digests(2)), other, "an argument less");
+    assert_eq!(verify(&digests(4)), other, "an argument more");
+
+    wit.reflect = None;
+    let mut plain = ZoleanCert::prove_zklean_zk(&env, &wit, profile, seed(0x16)).unwrap();
+    assert_eq!(plain.verify_closed(&env.env_root, &goal.goal_hash(), profile, target), Ok(()));
+    let unreflected = Err(ZoleanError::StatementMismatch("the certificate does not reflect its goal"));
+    assert_eq!(plain.verify_reflected(&env.env_root, &goal, profile, target), unreflected);
+    plain.entry_mode = ZoleanEntryMode::Reflected;
+    plain.entry_arg0 = 10;
+    assert!(
+        matches!(plain.verify_reflected(&env.env_root, &goal, profile, target), Err(ZoleanError::SemVm(_))),
+        "a certificate that ran the root alone, relabelled"
+    );
+}
+
+/// The header names the very hash of the argument, and still the run traps: the argument has something to compute in it.
+#[test]
+fn reflect_goal_refuses_an_argument_that_is_not_a_constructor_normal_form() {
+    let id = |exprs: &mut Vec<ZoleanExprKind>| {
+        exprs.extend([ZoleanExprKind::Bvar(0), ZoleanExprKind::Lam(0, exprs.len() as u32)]);
+        exprs.len() as u32 - 1
+    };
+    let push = |exprs: &mut Vec<ZoleanExprKind>, e| {
+        exprs.push(e);
+        exprs.len() as u32 - 1
+    };
+    let bad: [(&str, &dyn Fn(&mut Vec<ZoleanExprKind>) -> u32); 5] = [
+        ("a beta redex", &|es| {
+            let f = id(es);
+            push(es, ZoleanExprKind::App(f, 1))
+        }),
+        ("a redex under a constructor", &|es| {
+            let f = id(es);
+            let r = push(es, ZoleanExprKind::App(f, 1));
+            push(es, ZoleanExprKind::App(0, r))
+        }),
+        ("a constant defined as a constructor term", &|es| {
+            push(es, ZoleanExprKind::Const { const_id: DEFINED, ulst: 0, is_ctor_nf: false, ctor_env_idx: None })
+        }),
+        ("a function", &id),
+        ("a numeral of the kernel", &|es| push(es, ZoleanExprKind::LitNat(5))),
+    ];
+    for (what, arg) in bad {
+        for at in 0..3 {
+            let (env, wit) = stated(|es| {
+                let mut args = vec![0, 1, 2];
+                args[at] = arg(es);
+                former_of(&args)(es)
+            });
+            refused_by_reflection(&env, &wit, Reflection::of_goal(&wit).unwrap(), &format!("{what} as argument {at}"));
+        }
+    }
+    // What the defined constant stands for is taken.
+    let (env, mut wit) = stated(|es| {
+        let value = push(es, ZoleanExprKind::App(0, 1));
+        former_of(&[value, 1, 2])(es)
+    });
+    wit.reflect = Some(Reflection::of_goal(&wit).unwrap());
+    assert!(wit.execute(&env).is_ok());
+}
+
+/// The goal is a certified statement about constructor normal forms, and the header names another one.
+#[test]
+fn reflect_goal_refuses_a_header_that_names_another_goal() {
+    let (env, wit) = stated(former_of(&[0, 1, 2]));
+    let goal = Reflection::of_goal(&wit).unwrap();
+    let accepted = ZoleanWitness { reflect: Some(goal.clone()), ..wit.clone() };
+    assert!(accepted.execute(&env).is_ok());
+    for i in 0..3 {
+        for word in 0..4 {
+            let mut g = goal.clone();
+            g.args[i][word] ^= 1 << 40;
+            refused_by_reflection(&env, &wit, g, &format!("another hash for argument {i}, word {word}"));
+        }
+    }
+    let mut swapped = goal.clone();
+    swapped.args.swap(0, 2);
+    refused_by_reflection(&env, &wit, swapped, "the arguments in another order");
+    refused_by_reflection(&env, &wit, Reflection { former: FORMER + 1, ..goal.clone() }, "another former");
+    let of = |args: &[[u64; 4]]| Reflection { former: FORMER, args: args.to_vec() };
+    refused_by_reflection(&env, &wit, of(&goal.args[1..]), "an argument less, the head still an application");
+    refused_by_reflection(&env, &wit, of(&goal.args[..2]), "an argument less at the end");
+    refused_by_reflection(&env, &wit, of(&[&goal.args[..1], &goal.args].concat()), "an argument more");
+    refused_by_reflection(&env, &wit, of(&[]), "no argument");
+    // The former at a universe level is not the former.
+    let (env, wit) = stated(|es| {
+        es.push(ZoleanExprKind::Const { const_id: FORMER, ulst: 2, is_ctor_nf: false, ctor_env_idx: None });
+        (es.len() as u32 - 1, vec![0, 1, 2])
+    });
+    refused_by_reflection(&env, &wit, Reflection::of_goal(&wit).unwrap(), "the former at a universe level");
 }
 
 #[test]
@@ -1778,11 +1942,10 @@ fn tattler1_c02_circular_import_hyp_rejected_by_verify_closed_and_upgrade_floor_
         "[C-02] verify_closed must reject BusPortDir::ImportHyp assumptions"
     );
 
-    let mut admitted = BTreeMap::new();
-    admitted.insert(UpgradeCode::NEW_CODE, circular_wit.compute_goal_hash().unwrap());
     let gate = UpgradeFloorGate {
         expected_env_root: env_new.env_root,
-        admitted_goal_hashes: admitted,
+        floor_head_id: UPGRADE_FLOOR_HEAD_ID,
+        admitted: vec![UpgradeCode::NEW_CODE],
     };
     assert!(
         gate.verify_and_install(&circular_cert, BinZkProfile::Everyday80, BinTarget::Qrom128)

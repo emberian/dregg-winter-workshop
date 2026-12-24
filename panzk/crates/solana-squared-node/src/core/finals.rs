@@ -3,7 +3,8 @@
 //!
 //! **What a staker signs.** Once a producer holds the lock of a batch and has opened it, it has made the batch's header for L1. It signs the statement that the block and that
 //! header are the next certified ones ([`Named`]). A batch is made only on a locked one, so statement `n + 1` is of batch `n`, and all that hold the lock sign the
-//! same bytes. The signature is on the disk before it is sent, and a number that has one gets no other: a second one of the number costs the bond.
+//! same bytes. The statement is on the disk beside the key before it is signed, and a number that has one gets no other ([`Voter`]): a second one of the number
+//! costs the bond. What a node goes by is changed on the disk first and then in memory, so an error leaves both as they were, and it is done again.
 //!
 //! **What the others do.** The producers gather the signatures by the table of stakes that the statement before leaves
 //! ([`certified_with`](dsig_solana_wire::finality::certified_with)). A quorum's are the
@@ -11,128 +12,24 @@
 //! sign the statements they missed, one after another.
 
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::path::Path;
 
-use dsig_solana_wire::finality::{FINAL_BYTES, Final, Tally, certified, genesis_digest, quorum};
+use dsig_solana_wire::finality::{Final, genesis_digest, quorum};
 use dsig_solana_wire::keccak::HostKeccak256;
-use ed25519_dalek::{Signer as _, SigningKey};
+use ed25519_dalek::SigningKey;
 use panzk_zkvm::solana_squared::Digest;
-use panzk_zkvm::solana_squared::operator::signed_by;
+use panzk_zkvm::solana_squared::certified::{MOST_SIGNERS, NAMED_BYTES, Signature};
+pub use panzk_zkvm::solana_squared::certified::{Certified, Named, Signed, Weights};
 
 use super::KEPT;
+use super::voter::Voter;
+use crate::durable::Records;
 use crate::wire::{BinReader, BinWriter};
 
 type Key = [u8; 32];
-type Signature = [u8; 64];
 
-/// Signers of a certificate, at most.
-const MOST_SIGNERS: usize = 1 << 12;
 /// Statements after the last certified one that a node takes signatures for.
 const AHEAD: u64 = 4 * KEPT as u64;
-
-/// Who may certify in an epoch, with what stake, and all the stake there is.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct Weights {
-    pub total: u64,
-    pub of: BTreeMap<Key, u64>,
-}
-
-/// A statement with the two digests that its own is of: what the block's producer signed, and the header with which its batch settles on L1. The second is a function
-/// of the first and the state before, and whoever has the state says so by signing.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Named {
-    pub statement: Final,
-    pub block: Key,
-    pub header: Key,
-}
-
-const NAMED_BYTES: usize = FINAL_BYTES + 64;
-
-impl Named {
-    fn after(before: &Final, slot: u64, block: Key, header: Key) -> Option<Self> {
-        Some(Named { statement: before.then(&HostKeccak256, slot, certified(&HostKeccak256, &block, &header))?, block, header })
-    }
-
-    pub fn to_bytes(&self) -> [u8; NAMED_BYTES] {
-        [&self.statement.to_bytes()[..], &self.block, &self.header].concat().try_into().expect("its length")
-    }
-
-    pub fn from_bytes(b: &[u8; NAMED_BYTES]) -> Option<Self> {
-        let key = |at: usize| b[at..at + 32].try_into().expect("32 bytes");
-        let n = Named { statement: Final::from_bytes(&b[..FINAL_BYTES])?, block: key(FINAL_BYTES), header: key(FINAL_BYTES + 32) };
-        (n.statement.digest == certified(&HostKeccak256, &n.block, &n.header)).then_some(n)
-    }
-}
-
-/// A staker's signature of a statement.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Signed {
-    pub named: Named,
-    pub staker: Key,
-    pub signature: Signature,
-}
-
-impl Signed {
-    pub fn holds(&self) -> bool {
-        signed_by(&self.staker, &self.named.statement.to_bytes(), &self.signature)
-    }
-
-    pub fn to_bytes(&self) -> Vec<u8> {
-        [&self.named.to_bytes()[..], &self.staker, &self.signature].concat()
-    }
-
-    pub fn from_bytes(b: &[u8]) -> Option<Self> {
-        let mut r = BinReader::new(b);
-        let s = Signed { named: Named::from_bytes(&r.fixed()?)?, staker: r.fixed()?, signature: r.fixed()? };
-        r.is_empty().then_some(s)
-    }
-}
-
-/// A certified statement, its signers in ascending order of their keys.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Certified {
-    pub named: Named,
-    pub signatures: Vec<(Key, Signature)>,
-}
-
-impl Certified {
-    pub fn to_bytes(&self) -> Vec<u8> {
-        let mut w = BinWriter::new();
-        w.fixed(&self.named.to_bytes());
-        w.u32(self.signatures.len() as u32);
-        for (k, s) in &self.signatures {
-            w.fixed(k);
-            w.fixed(s);
-        }
-        w.finish()
-    }
-
-    pub fn from_bytes(b: &[u8]) -> Option<Self> {
-        let mut r = BinReader::new(b);
-        let named = Named::from_bytes(&r.fixed()?)?;
-        let n = r.u32().filter(|n| *n as usize <= MOST_SIGNERS)?;
-        let signatures = (0..n).map(|_| Some((r.fixed()?, r.fixed()?))).collect::<Option<_>>()?;
-        r.is_empty().then_some(Certified { named, signatures })
-    }
-
-    /// Whether it certifies its statement after `before`, by the stakes `by`, which are those that `before` leaves.
-    pub fn check(&self, before: &Final, by: &Weights) -> Result<(), String> {
-        let s = &self.named.statement;
-        if !before.followed_by(&HostKeccak256, s) {
-            return Err("a statement that does not go on from the last certified one".into());
-        }
-        let (mut t, bytes) = (Tally::NONE, s.to_bytes());
-        for (k, sig) in &self.signatures {
-            // Of one that was convicted since, nothing.
-            let stake = by.of.get(k).copied().unwrap_or(0);
-            t = t.add(k, stake).ok_or("a signer out of order")?;
-            if !signed_by(k, &bytes, sig) {
-                return Err("a signature of a statement".into());
-            }
-        }
-        if quorum(t.signed, by.total) { Ok(()) } else { Err(format!("{} of {} is not more than two thirds of the stake", t.signed, by.total)) }
-    }
-}
 
 /// One number of the chain of statements.
 #[derive(Clone, Debug)]
@@ -155,15 +52,13 @@ pub struct News {
 }
 
 pub struct Finals {
-    dir: PathBuf,
+    records: Records,
     /// This node's key, where it is a staker's.
-    key: Option<SigningKey>,
+    voter: Option<Voter>,
     genesis: Final,
     /// The statements this node goes by: certified up to `done`, and after that those of the batches it opened itself.
     line: BTreeMap<u64, Entry>,
     done: u64,
-    /// The last number this node signed.
-    last: u64,
     /// Batches it opened, by their statement's number, while it does not know the statement before: slot, block and header.
     opened: BTreeMap<u64, (u64, Key, Key)>,
     /// The first statement of each number that each staker signed.
@@ -171,41 +66,44 @@ pub struct Finals {
 }
 
 impl Finals {
-    /// The statements this node had, one a file in `dir`.
-    pub fn open(instance: Key, genesis: &Digest, dir: PathBuf) -> Result<Self, String> {
-        std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    /// The statements this node had, one a record in `dir`.
+    pub fn open(instance: Key, genesis: &Digest, dir: &Path) -> Result<Self, String> {
+        let why = |e: std::io::Error| format!("the statements of this node: {e}");
         let mut f = Finals {
-            dir, key: None, genesis: Final::genesis(instance, genesis_digest(&HostKeccak256, genesis)), line: BTreeMap::new(), done: 0, last: 0, opened: BTreeMap::new(), votes: BTreeMap::new(),
+            records: Records::open(dir).map_err(why)?, voter: None, genesis: Final::genesis(instance, genesis_digest(&HostKeccak256, genesis)), line: BTreeMap::new(), done: 0, opened: BTreeMap::new(),
+            votes: BTreeMap::new(),
         };
-        let bad = |what: &std::path::Path| format!("{}: not a statement this node wrote", what.display());
-        for e in std::fs::read_dir(&f.dir).map_err(|e| format!("{}: {e}", f.dir.display()))? {
-            let at = e.map_err(|e| e.to_string())?.path();
-            // One that was being written when the node went down was not sent.
-            let Some(n) = at.file_name().and_then(|n| n.to_str()?.parse::<u64>().ok()) else { continue };
-            let b = std::fs::read(&at).map_err(|e| format!("{}: {e}", at.display()))?;
-            let mut r = BinReader::new(&b);
-            let own = r.opt(|r| r.fixed()).ok_or_else(|| bad(&at))?;
-            let c = Certified::from_bytes(r.slice(1 << 20).ok_or_else(|| bad(&at))?).filter(|c| c.named.statement.number == n).ok_or_else(|| bad(&at))?;
-            f.line.insert(n, Entry { named: c.named, own, signatures: c.signatures });
+        for name in f.records.names().map_err(why)? {
+            let read = || {
+                let b = f.records.get(&name).ok()??;
+                let mut r = BinReader::new(&b);
+                let own = r.opt(|r| r.fixed())?;
+                let c = Certified::from_bytes(r.slice(1 << 20)?)?;
+                let s = &c.named.statement;
+                (r.is_empty() && s.instance == instance && name == s.number.to_string()).then_some((s.number, Entry { named: c.named, own, signatures: c.signatures }))
+            };
+            let (n, e) = read().ok_or_else(|| format!("{}: not a statement this node wrote", dir.join(&name).display()))?;
+            f.line.insert(n, e);
         }
         f.done = f.line.iter().filter(|e| !e.1.signatures.is_empty()).map(|e| *e.0).max().unwrap_or(0);
-        f.last = f.line.iter().filter(|e| e.1.own.is_some()).map(|e| *e.0).max().unwrap_or(0);
         Ok(f)
     }
 
-    /// This node signs with a staker's key. What it signed before a restart counts as what it hears from the others.
-    pub fn sign_with(&mut self, key: SigningKey) {
-        let staker = key.verifying_key().to_bytes();
-        for (n, e) in self.line.range(self.done + 1..) {
-            if let Some(signature) = e.own {
-                self.votes.entry(*n).or_default().insert(staker, Signed { named: e.named, staker, signature });
-            }
+    /// This node signs with a staker's key, of whose statements there is a record in `dir`. What it signed before a restart counts as what it hears from the others.
+    pub fn sign_with(&mut self, key: SigningKey, dir: &Path) -> Result<(), String> {
+        let voter = Voter::open(key, &self.genesis.instance, dir)?;
+        let staker = voter.staker();
+        let own = self.line.range(self.done + 1..).filter_map(|e| Some(Signed { named: e.1.named, staker, signature: e.1.own? }));
+        // The last one may be of a number that this node's records do not have: it went down in between, or they were lost.
+        for s in own.chain(voter.last().filter(|s| s.named.statement.number > self.done)) {
+            self.votes.entry(s.named.statement.number).or_default().insert(staker, s);
         }
-        self.key = Some(key);
+        self.voter = Some(voter);
+        Ok(())
     }
 
     pub fn key(&self) -> Option<Key> {
-        self.key.as_ref().map(|k| k.verifying_key().to_bytes())
+        self.voter.as_ref().map(Voter::staker)
     }
 
     /// What is certified and this node still has, oldest first.
@@ -213,19 +111,14 @@ impl Finals {
         self.line.values().filter(|e| !e.signatures.is_empty()).map(|e| &e.named)
     }
 
-    fn save(&self, n: u64) -> Result<(), String> {
-        let e = &self.line[&n];
-        let mut w = BinWriter::new();
+    /// Go by `e` for its number, once the disk has it.
+    fn put(&mut self, e: Entry) -> Result<(), String> {
+        let (n, mut w) = (e.named.statement.number, BinWriter::new());
         w.opt(e.own.as_ref(), |w, s| w.fixed(s));
         w.bytes(&Certified { named: e.named, signatures: e.signatures.clone() }.to_bytes());
-        let (new, to) = (self.dir.join("new"), self.dir.join(n.to_string()));
-        let write = || {
-            std::fs::write(&new, w.finish())?;
-            std::fs::File::open(&new)?.sync_all()?;
-            std::fs::rename(&new, &to)?;
-            std::fs::File::open(&self.dir)?.sync_all()
-        };
-        write().map_err(|e| format!("{}: {e}", to.display()))
+        self.records.put(&n.to_string(), &w.finish()).map_err(|e| format!("statement {n}: {e}"))?;
+        self.line.insert(n, e);
+        Ok(())
     }
 
     /// The number of the last certified statement: so many blocks are final.
@@ -275,10 +168,8 @@ impl Finals {
 
     /// This node's signatures that no certificate has yet: to be sent again.
     pub fn waiting(&self) -> Vec<Signed> {
-        let Some(k) = &self.key else { return vec![] };
-        let staker = k.verifying_key().to_bytes();
-        let own = |e: &Entry| Some(Signed { named: e.named, staker, signature: e.own? });
-        self.line.range(self.done + 1..).filter_map(|e| own(e.1)).take(8).collect()
+        let Some(staker) = self.key() else { return vec![] };
+        self.votes.range(self.done + 1..).filter_map(|v| v.1.get(&staker)).copied().take(8).collect()
     }
 
     /// This node holds the lock of batch `seq` and has opened it: its block was won in `slot`.
@@ -289,17 +180,14 @@ impl Finals {
                 return Err(format!("another block or state is certified at {seq} than this node has"));
             }
             // Others certified it before. It signs all the same: L1 may lack one of theirs, when that staker is convicted by then.
-            let (named, mut news) = (e.named, News::default());
-            if e.own.is_none() && n > self.last {
-                news.signed.extend(self.sign(named));
-                self.line.get_mut(&n).expect("it is there").own = news.signed.first().map(|s| s.signature);
-                if let Some(s) = news.signed.first() {
-                    self.add(s);
-                }
-                self.save(n)?;
-                self.last = n;
+            let mut e = e.clone();
+            let own = if e.own.is_none() { self.sign(e.named)? } else { None };
+            if let Some(s) = own {
+                e.own = Some(s.signature);
+                add(&mut e, &s);
+                self.put(e)?;
             }
-            return Ok(news);
+            return Ok(News { signed: own.into_iter().collect(), ..News::default() });
         }
         if n > self.done {
             self.opened.insert(n, (slot, block, header));
@@ -307,17 +195,8 @@ impl Finals {
         self.go_on(by)
     }
 
-    /// One signature more on a certificate: when one of its signers is convicted, the others may still be a quorum of the stake that is left. Whether it was new.
-    fn add(&mut self, s: &Signed) -> bool {
-        let e = self.line.get_mut(&s.named.statement.number).filter(|e| !e.signatures.is_empty() && e.named == s.named && e.signatures.len() < MOST_SIGNERS);
-        let Some((e, at)) = e.and_then(|e| Some((e.signatures.binary_search_by_key(&s.staker, |x| x.0).err()?, e))).map(|(at, e)| (e, at)) else { return false };
-        e.signatures.insert(at, (s.staker, s.signature));
-        true
-    }
-
-    fn sign(&self, named: Named) -> Option<Signed> {
-        let k = self.key.as_ref()?;
-        Some(Signed { named, staker: k.verifying_key().to_bytes(), signature: k.sign(&named.statement.to_bytes()).to_bytes() })
+    fn sign(&mut self, named: Named) -> Result<Option<Signed>, String> {
+        self.voter.as_mut().map_or(Ok(None), |v| v.sign(named))
     }
 
     /// Sign what goes on from the last statement, and gather what a quorum signed.
@@ -329,17 +208,10 @@ impl Finals {
             let Some((slot, block, header)) = self.opened.remove(&(at + 1)) else { break };
             let before = self.statement(at).ok_or("the statement before")?;
             let named = Named::after(&before, slot, block, header).ok_or("a block that is not after the last certified one")?;
-            // A number it signed before has the entry that it signed, so it is not here.
-            let own = Some(()).filter(|_| at + 1 > self.last).and_then(|()| self.sign(named));
-            self.line.insert(at + 1, Entry { named, own: own.map(|s| s.signature), signatures: vec![] });
-            if let Err(e) = self.save(at + 1) {
-                // It is not sent, and made again the same.
-                self.line.remove(&(at + 1));
-                self.opened.insert(at + 1, (slot, block, header));
-                return Err(e);
-            }
+            // The key itself knows what it signed of the number, whatever this node's records say. On an error nothing is sent, and the same is made again.
+            let own = self.sign(named).and_then(|own| self.put(Entry { named, own: own.map(|s| s.signature), signatures: vec![] }).map(|()| own));
+            let own = own.inspect_err(|_| drop(self.opened.insert(at + 1, (slot, block, header))))?;
             if let Some(s) = own {
-                self.last = at + 1;
                 self.votes.entry(at + 1).or_default().insert(s.staker, s);
                 news.signed.push(s);
             }
@@ -370,8 +242,7 @@ impl Finals {
             Some(e) if e.named != c.named => return Err(format!("a quorum of the stake certified another block or state at {} than this node has", n - 1)),
             e => e.and_then(|e| e.own),
         };
-        self.line.insert(n, Entry { named: c.named, own, signatures: c.signatures.clone() });
-        self.save(n)?;
+        self.put(Entry { named: c.named, own, signatures: c.signatures.clone() })?;
         self.done = n;
         // A certificate stays: whoever was away goes from one to the next. The other votes stay for a while, to find who signs twice.
         self.votes.retain(|k, _| k + KEPT as u64 > n);
@@ -425,16 +296,29 @@ impl Finals {
         if n + KEPT as u64 > self.done {
             self.votes.entry(n).or_default().insert(s.staker, s);
         }
-        if self.add(&s) {
-            self.save(n)?;
+        if let Some(mut e) = self.line.get(&n).cloned().filter(|e| e.named == s.named) {
+            if add(&mut e, &s) {
+                self.put(e)?;
+            }
         }
         self.go_on(by)
     }
 }
 
+/// One signature more on a certificate: when one of its signers is convicted, the others may still be a quorum of the stake that is left. Whether it was new.
+fn add(e: &mut Entry, s: &Signed) -> bool {
+    let (is, at) = (!e.signatures.is_empty() && e.signatures.len() < MOST_SIGNERS, e.signatures.binary_search_by_key(&s.staker, |x| x.0));
+    let Some(at) = at.err().filter(|_| is) else { return false };
+    e.signatures.insert(at, (s.staker, s.signature));
+    true
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::durable::Step;
+    use ed25519_dalek::Signer as _;
+    use std::path::PathBuf;
 
     fn key(n: u8) -> SigningKey {
         SigningKey::from_bytes(&[n; 32])
@@ -455,11 +339,24 @@ mod tests {
             let dir = tempfile::tempdir().unwrap();
             let keys: Vec<SigningKey> = (1..=stakes.len() as u8).map(key).collect();
             let all = keys.iter().enumerate().map(|(i, k)| {
-                let mut f = Finals::open([7; 32], &[3; 50], dir.path().join(i.to_string())).unwrap();
-                f.sign_with(k.clone());
+                let mut f = Finals::open([7; 32], &[3; 50], &dir.path().join(i.to_string())).unwrap();
+                f.sign_with(k.clone(), &dir.path().join(format!("{i}-signed"))).unwrap();
                 f
             });
             Net { all: all.collect(), by: Weights { total: stakes.iter().sum(), of: keys.iter().map(who).zip(stakes.iter().copied()).collect() }, _dir: dir }
+        }
+
+        /// Node `i` goes down and starts again, with its records or without them.
+        fn restart(&mut self, i: usize, forgets: bool) {
+            let gone = self._dir.path().join("gone");
+            drop(std::mem::replace(&mut self.all[i], Finals::open([7; 32], &[3; 50], &gone).unwrap()));
+            let at: PathBuf = self._dir.path().join(i.to_string());
+            if forgets {
+                std::fs::remove_dir_all(&at).unwrap();
+            }
+            let mut f = Finals::open([7; 32], &[3; 50], &at).unwrap();
+            f.sign_with(key(i as u8 + 1), &self._dir.path().join(format!("{i}-signed"))).unwrap();
+            self.all[i] = f;
         }
 
         /// Those of `who` hold batch `seq`, and the others hear what they sign.
@@ -520,12 +417,73 @@ mod tests {
         let by = n.by.clone();
         let by = |_: &Final| Some(by.clone());
         let was = n.all[0].hold(0, 3, [1; 32], [9; 32], &by).unwrap().signed;
-        let mut again = Finals::open([7; 32], &[3; 50], n._dir.path().join("0")).unwrap();
-        again.sign_with(key(1));
+        n.restart(0, false);
+        let again = &mut n.all[0];
         assert_eq!(again.waiting(), was);
         assert!(again.hold(0, 4, [2; 32], [9; 32], &by).is_err());
         assert!(again.hold(0, 3, [1; 32], [9; 32], &by).unwrap().signed.is_empty());
         assert_eq!(again.waiting(), was);
+    }
+
+    /// A node whose directory is gone, or that went down between the key's record and its own, sends what its key signed last, and signs neither another statement of that
+    /// number nor one of a number before.
+    #[test]
+    fn a_node_that_lost_its_records_signs_nothing_twice() {
+        let mut n = Net::new(&[50, 50]);
+        let by = n.by.clone();
+        let by = |_: &Final| Some(by.clone());
+        let mut said = vec![];
+        for seq in 0..3 {
+            said.extend(n.all[0].hold(seq, 10 * seq + 3, [1; 32], [9; 32], &by).unwrap().signed);
+        }
+        n.restart(0, true);
+        assert_eq!(n.all[0].waiting(), said[2..]);
+        // The same first batch, another second one, and a third that goes on from it.
+        for (seq, slot) in [(0, 3), (1, 14), (2, 23), (3, 33)] {
+            said.extend(n.all[0].hold(seq, slot, [1; 32], [9; 32], &by).unwrap().signed);
+        }
+        assert_eq!(said.iter().map(|s| s.named.statement.number).collect::<Vec<_>>(), [1, 2, 3, 4]);
+        assert!(said.iter().all(|a| said.iter().all(|b| !a.named.statement.conflicts(&b.named.statement))));
+    }
+
+    /// A stop anywhere in either record, with a restart and without: the number is signed in the end, by the same bytes, and nothing left before the disk had it.
+    #[test]
+    fn a_statement_survives_a_stop_at_every_step() {
+        for step in Step::ALL {
+            for (of_the_key, restart) in [(true, true), (true, false), (false, true), (false, false)] {
+                let mut n = Net::new(&[50, 50]);
+                let by = n.by.clone();
+                let by = |_: &Final| Some(by.clone());
+                n.all[0].hold(0, 3, [1; 32], [9; 32], &by).unwrap();
+                if of_the_key { n.all[0].voter.as_mut().unwrap().stop_after(step) } else { n.all[0].records.stop_after(step) }
+                assert!(n.all[0].hold(1, 13, [2; 32], [9; 32], &by).is_err());
+                assert_eq!(n.all[0].waiting().len(), 1, "what failed is not sent");
+                if restart {
+                    n.restart(0, false);
+                }
+                n.all[0].hold(1, 13, [2; 32], [9; 32], &by).unwrap();
+                n.all[0].go_on(&by).unwrap();
+                let sent = n.all[0].waiting();
+                assert_eq!(sent.iter().map(|s| (s.named.statement.number, s.named.block)).collect::<Vec<_>>(), [(1, [1; 32]), (2, [2; 32])], "{step:?}");
+                assert!(sent.iter().all(Signed::holds));
+            }
+        }
+    }
+
+    /// A certificate that the disk did not take is not gone by.
+    #[test]
+    fn a_certificate_is_durable_before_it_counts() {
+        let mut n = Net::new(&[70, 30]);
+        let by = n.by.clone();
+        let by = |_: &Final| Some(by.clone());
+        n.hold(&[0, 1], 0);
+        let c = n.all[0].certified(1).unwrap();
+        n.restart(1, true);
+        n.all[1].records.stop_after(Step::Written);
+        assert!(n.all[1].show(c.clone(), None, &by).is_err());
+        assert!(n.all[1].done() == 0 && n.all[1].statement(1).is_none());
+        n.all[1].show(c, None, &by).unwrap();
+        assert_eq!(n.all[1].done(), 1);
     }
 
     /// A staker with a quorum of its own went down between its signature and the certificate: when it is back it certifies with nobody's help. What is sent for numbers that are
@@ -537,8 +495,8 @@ mod tests {
         let some = |_: &Final| Some(by.clone());
         let dir = n._dir.path().join("alone");
         let open = || {
-            let mut f = Finals::open([7; 32], &[3; 50], dir.clone()).unwrap();
-            f.sign_with(key(1));
+            let mut f = Finals::open([7; 32], &[3; 50], &dir).unwrap();
+            f.sign_with(key(1), &n._dir.path().join("alone-signed")).unwrap();
             f
         };
         // It does not know yet whose stakes certify, so nothing is gathered.

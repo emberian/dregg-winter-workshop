@@ -1,6 +1,11 @@
 //! Search-free, `nanoda`-style DAG-memoized Lean 4 `.export` -> [`ZoleanWitness`] derivation
 //! compiler for scalable `.zolean` proving on `zklean_semvm.sembook`.
 //!
+//! Nothing here is in what a receiver trusts. A certificate is checked against an environment root and a goal hash that the receiver
+//! has from elsewhere: the pinned interfaces' from Lean (`PanZk.ZkLean.HolographicEnv`, `zolean_statement`). A mistake of the parser, the
+//! lowering or the search makes a proof that does not verify against them. Whoever takes a root from [`HolographicExportEnv`] instead
+//! trusts this file for it.
+//!
 //! Architecture:
 //! 1. **Lean 4 text `.export` (`lean4export`) parser** ([`LeanExportFile`]): parses `#NS`/`#NI`
 //!    hierarchical names, `#U0`/`#US`/`#UM`/`#UIM`/`#UP` universe levels, `#EV`/`#EB`/`#ES`/`#EC`/
@@ -768,7 +773,9 @@ impl LeanExportFile {
         for (di, d) in file.decls.iter().enumerate() {
             if let Some(nid) = d.name() {
                 if let Some(s) = file.name_str_cache.get(&nid) {
-                    file.decl_by_name.insert(s.clone(), di);
+                    if file.decl_by_name.insert(s.clone(), di).is_some() {
+                        return Err(ZoleanError::InvalidWitness(format!("'{s}' is declared twice in the .export")));
+                    }
                 }
             }
         }
@@ -2163,9 +2170,10 @@ impl HolographicExportEnv {
     /// [`HolographicExportEnv`] under [`AxiomPolicy::StdOnly`].
     ///
     /// **Trust boundary:** [`AxiomPolicy::StdOnly`] structurally validates explicit `#AX`
-    /// declarations (`propext`, `Classical.choice`, `Quot.sound`) and refuses `sorryAx`, while
-    /// trusting Lean's kernel provenance for `#THM`, `#OPAQUE`, `#DEF`, and `#IND`/`#REC` bodies.
-    /// For untrusted / user-supplied `.export` text, use [`Self::from_untrusted_export_checked`].
+    /// declarations (`propext`, `Classical.choice`, `Quot.sound`) and refuses `sorryAx`. Everything else is taken as
+    /// written: no body is checked against its type, no recursor against its inductive type, and a constant named `Nat.add` or
+    /// `Nat.mul` is taken to compute on literals (`R_14`). So the root is worth what the kernel that checked the file is worth. The
+    /// roots that receivers pin are not made here but by Lean ([`crate::zolean_statement`]); this is a prover's environment.
     pub fn from_trusted_lean_export(file: &LeanExportFile) -> Result<Self, ZoleanError> {
         Self::from_trusted_lean_export_with_config(file, ExportEnvConfig::default())
     }
@@ -2218,252 +2226,6 @@ impl HolographicExportEnv {
                 ..ExportEnvConfig::default()
             },
         )
-    }
-
-    /// Validate and compile an **untrusted** `.export` file declaration-by-declaration before
-    /// admitting any leaf into [`HolographicExportEnv`]:
-    /// - `#AX`: structurally verified against [`AxiomPolicy::StdOnly`];
-    /// - `#THM`, `#OPAQUE`, `#DEF`: proof/definition body `val` is type-checked against `ty` in the
-    ///   strictly preceding verified prefix environment AND executed through `zklean_semvm.sembook`
-    ///   (rejecting forged `#THM evil False bogus` / `#OPAQUE` / `#DEF` injections!);
-    /// - `#IND` / `#CTOR` / `#REC`: validated for safety, strict positivity, universe fit, and
-    ///   canonical recursor rules before admitting leaves.
-    pub fn from_untrusted_export_checked(file: &LeanExportFile) -> Result<Self, ZoleanError> {
-        Self::from_untrusted_export_checked_with_config(file, ExportEnvConfig::default())
-    }
-
-    /// Checked untrusted loader with explicit [`ExportEnvConfig`].
-    pub fn from_untrusted_export_checked_with_config(
-        file: &LeanExportFile,
-        cfg: ExportEnvConfig,
-    ) -> Result<Self, ZoleanError> {
-        let prefix_len = match &cfg.stop_before {
-            None => file.decls.len(),
-            Some(stop_name) => file.decl_index(stop_name).ok_or_else(|| {
-                ZoleanError::InvalidWitness(format!("stop_before declaration '{stop_name}' not found"))
-            })?,
-        };
-        let mut validated_ind_blocks: HashSet<String> = HashSet::new();
-        for (decl_idx, decl) in file.decls[..prefix_len].iter().enumerate() {
-            match decl {
-                ExportDecl::QuotBundle | ExportDecl::QuotPrim { .. } => {}
-                ExportDecl::Axiom { .. } => {
-                    // Validated by `validate_std_axiom` inside `from_trusted_lean_export_with_config`.
-                }
-                ExportDecl::Def { name, ty, val, lparams, .. }
-                | ExportDecl::Thm { name, ty, val, lparams, .. }
-                | ExportDecl::Opaque { name, ty, val, lparams, .. } => {
-                    let decl_name = file.name_str(*name)?;
-                    let closed_lvls = vec![0u64; lparams.len()];
-                    let prefix_env = Self::from_trusted_lean_export_with_config(
-                        file,
-                        ExportEnvConfig {
-                            policy: cfg.policy,
-                            stop_before: Some(decl_name.to_owned()),
-                            opaque_subterms: Vec::new(),
-                            extra_level_insts: cfg.extra_level_insts.clone(),
-                            check_targets: Vec::new(),
-                        },
-                    )?;
-                    // Verify body `val` has type definitionally equal to `ty` against the strictly
-                    // preceding prefix environment (rejecting arbitrary/missing proof injection!).
-                    let is_thm = matches!(decl, ExportDecl::Thm { .. });
-                    let mut staging = prefix_env.arena.clone();
-                    let subst: Vec<LvlId> = closed_lvls
-                        .iter()
-                        .map(|&v| staging.intern_lvl_nat(v))
-                        .collect();
-                    let raw_ty = lower_export_expr(
-                        file,
-                        *ty,
-                        lparams,
-                        &prefix_env.name_to_const_id,
-                        &mut staging,
-                    )?;
-                    let raw_val = lower_export_expr(
-                        file,
-                        *val,
-                        lparams,
-                        &prefix_env.name_to_const_id,
-                        &mut staging,
-                    )?;
-                    let inst_ty = staging.inst_levels_expr(raw_ty, &subst);
-                    let inst_val = staging.inst_levels_expr(raw_val, &subst);
-                    let clean_ty = if expr_contains_proj(&staging, inst_ty) {
-                        desugar_projs_in_expr(&mut staging, &prefix_env.decls, inst_ty, &[])?
-                    } else {
-                        inst_ty
-                    };
-                    let clean_val = if expr_contains_proj(&staging, inst_val) {
-                        desugar_projs_in_expr(&mut staging, &prefix_env.decls, inst_val, &[])?
-                    } else {
-                        inst_val
-                    };
-                    let mut comp = ZoleanDerivationCompiler::new(&prefix_env);
-                    let goal_ty = comp.arena.copy_expr_from(&staging, clean_ty);
-                    let proof_val = comp.arena.copy_expr_from(&staging, clean_val);
-                    let compiled = comp
-                        .compile_checked_term(decl_name, goal_ty, proof_val, is_thm, None)
-                        .map_err(|e| {
-                            ZoleanError::InvalidWitness(format!(
-                                "untrusted declaration '{decl_name}' failed body typecheck: {e:?}"
-                            ))
-                        })?;
-                    compiled.witness.execute(&prefix_env.holo).map_err(|e| {
-                        ZoleanError::InvalidWitness(format!(
-                            "untrusted declaration '{decl_name}' failed SemVM verification: {e:?}"
-                        ))
-                    })?;
-                }
-                ExportDecl::Inductive {
-                    name,
-                    ty,
-                    num_params,
-                    num_indices,
-                    all,
-                    ctors,
-                    is_unsafe,
-                    num_nested,
-                    lparams,
-                    ..
-                } => {
-                    let ind_name = file.name_str(*name)?.to_owned();
-                    if *is_unsafe || *num_nested != 0 || all.len() != 1 {
-                        return Err(ZoleanError::InvalidWitness(format!(
-                            "untrusted #IND '{ind_name}' must be safe, single-type, non-nested"
-                        )));
-                    }
-                    let prefix_env = Self::from_trusted_lean_export_with_config(
-                        file,
-                        ExportEnvConfig {
-                            policy: cfg.policy,
-                            stop_before: Some(ind_name.clone()),
-                            opaque_subterms: Vec::new(),
-                            extra_level_insts: cfg.extra_level_insts.clone(),
-                            check_targets: Vec::new(),
-                        },
-                    )?;
-                    // Build local checking arena with `ind_id` above all prior constants so strict
-                    // positivity rejects any negative occurrence or unapproved alias of `ind_name`.
-                    let ind_id = prefix_env.next_custom_const_id();
-                    let mut sym = prefix_env.name_to_const_id.clone();
-                    sym.insert(ind_name.clone(), ind_id);
-                    let mut arena = prefix_env.arena.clone();
-                    let ind_ty_e = lower_export_expr(file, *ty, lparams, &sym, &mut arena)?;
-                    expr_ind_free_check(&arena, ind_ty_e, ind_id)?;
-                    // Walk params + indices to result sort `u_res`.
-                    let np = *num_params as usize;
-                    let ni = *num_indices as usize;
-                    let mut param_tys = Vec::with_capacity(np);
-                    let mut cur = ind_ty_e;
-                    for _ in 0..np {
-                        let ZoleanExprKind::ForallE(dom, body) = arena.exprs[cur as usize].kind else {
-                            return Err(ZoleanError::InvalidWitness(format!(
-                                "untrusted #IND '{ind_name}' has too few param binders"
-                            )));
-                        };
-                        param_tys.push(dom);
-                        cur = body;
-                    }
-                    for _ in 0..ni {
-                        let ZoleanExprKind::ForallE(_, body) = arena.exprs[cur as usize].kind else {
-                            return Err(ZoleanError::InvalidWitness(format!(
-                                "untrusted #IND '{ind_name}' has too few index binders"
-                            )));
-                        };
-                        cur = body;
-                    }
-                    let ZoleanExprKind::Sort(_) = arena.exprs[cur as usize].kind else {
-                        return Err(ZoleanError::InvalidWitness(format!(
-                            "untrusted #IND '{ind_name}' does not end in a Sort"
-                        )));
-                    };
-                    let ind_param_lvls: Vec<LvlId> = (0..lparams.len())
-                        .map(|p| arena.intern_lvl(ZoleanLevelKind::Param(p as u32)))
-                        .collect();
-                    let ind_ulst = arena.intern_ulst(&ind_param_lvls);
-                    for &cid_nid in ctors {
-                        let cname = file.name_str(cid_nid)?;
-                        let Some(ExportDecl::Ctor {
-                            ty: cty_id,
-                            num_fields,
-                            lparams: clparams,
-                            ..
-                        }) = file.find_decl(cname)
-                        else {
-                            return Err(ZoleanError::InvalidWitness(format!(
-                                "untrusted #IND '{ind_name}' missing #CTOR '{cname}'"
-                            )));
-                        };
-                        let cty = lower_export_expr(file, *cty_id, clparams, &sym, &mut arena)?;
-                        let mut c_cur = cty;
-                        for (p_i, &exp_par) in param_tys.iter().enumerate() {
-                            let ZoleanExprKind::ForallE(dom, body) = arena.exprs[c_cur as usize].kind else {
-                                return Err(ZoleanError::InvalidWitness(format!(
-                                    "untrusted #CTOR '{cname}' missing param {p_i}"
-                                )));
-                            };
-                            if dom != exp_par {
-                                return Err(ZoleanError::InvalidWitness(format!(
-                                    "untrusted #CTOR '{cname}' param {p_i} mismatch"
-                                )));
-                            }
-                            c_cur = body;
-                        }
-                        for j in 0..(*num_fields as usize) {
-                            let ZoleanExprKind::ForallE(dom, body) = arena.exprs[c_cur as usize].kind else {
-                                return Err(ZoleanError::InvalidWitness(format!(
-                                    "untrusted #CTOR '{cname}' missing field {j}"
-                                )));
-                            };
-                            check_strict_pos_field(&arena, dom, ind_id, ind_ulst, np, ni, j)?;
-                            c_cur = body;
-                        }
-                        check_valid_ind_app(
-                            &arena,
-                            c_cur,
-                            ind_id,
-                            ind_ulst,
-                            np,
-                            ni,
-                            *num_fields as usize,
-                        )?;
-                    }
-                    validated_ind_blocks.insert(ind_name);
-                }
-                ExportDecl::Ctor { induct, name, .. } => {
-                    let iname = file.name_str(*induct)?;
-                    if !validated_ind_blocks.contains(iname) {
-                        let cname = file.name_str(*name)?;
-                        return Err(ZoleanError::InvalidWitness(format!(
-                            "untrusted #CTOR '{cname}' references unvalidated #IND '{iname}' (decl #{decl_idx})"
-                        )));
-                    }
-                }
-                ExportDecl::Recursor { name, all, rules, .. } => {
-                    let rname = file.name_str(*name)?;
-                    let Some(&ind_nid) = all.first() else {
-                        return Err(ZoleanError::InvalidWitness(format!(
-                            "untrusted #REC '{rname}' missing parent inductive"
-                        )));
-                    };
-                    let iname = file.name_str(ind_nid)?;
-                    if !validated_ind_blocks.contains(iname) {
-                        return Err(ZoleanError::InvalidWitness(format!(
-                            "untrusted #REC '{rname}' references unvalidated #IND '{iname}'"
-                        )));
-                    }
-                    if let Some(ExportDecl::Inductive { ctors, .. }) = file.find_decl(iname) {
-                        if rules.len() != ctors.len() {
-                            return Err(ZoleanError::InvalidWitness(format!(
-                                "untrusted #REC '{rname}' rule count mismatch"
-                            )));
-                        }
-                    }
-                }
-            }
-        }
-        Self::from_trusted_lean_export_with_config(file, cfg)
     }
 
     pub fn from_trusted_lean_export_with_config(
@@ -11602,93 +11364,19 @@ mod tests {
         assert_eq!(ex_io.statement.outcome, SemOutcome::Trap, "R_20 must trap on forged iota RHS!");
     }
 
+    /// A later declaration of a name would replace the value that earlier theorems were checked against.
     #[test]
-    fn zolean_seal_untrusted_export_checked_rejects_forged_thm_def_ind_and_accepts_valid() {
-        // 1. Valid self-contained prefix of `REAL_LEAN4_CORPUS` (before Lean 4's self-referential
-        //    opaque `Nat.mul` placeholder) MUST pass `from_untrusted_export_checked_with_config`,
-        //    matching the trusted loader's `env_root` bit-for-bit! Meanwhile, the full corpus
-        //    containing the self-referential `#OPAQUE Nat.mul := Nat.mul` MUST be rejected as
-        //    untrusted!
-        let valid_file = LeanExportFile::parse(REAL_LEAN4_CORPUS).expect("parse corpus");
-        let cfg_before_opaque = ExportEnvConfig {
-            stop_before: Some("Nat.mul".into()),
-            ..ExportEnvConfig::default()
-        };
-        let checked = HolographicExportEnv::from_untrusted_export_checked_with_config(
-            &valid_file,
-            cfg_before_opaque.clone(),
-        )
-        .expect("valid self-contained prefix of REAL_LEAN4_CORPUS must pass untrusted checked loader");
-        assert_eq!(
-            checked.holo.env_root,
-            HolographicExportEnv::from_trusted_lean_export_with_config(&valid_file, cfg_before_opaque)
-                .expect("trusted")
-                .holo
-                .env_root,
-            "checked env root must match trusted env root on valid export prefix"
-        );
-        assert!(
-            HolographicExportEnv::from_untrusted_export_checked(&valid_file).is_err(),
-            "from_untrusted_export_checked MUST reject self-referential #OPAQUE Nat.mul := Nat.mul"
-        );
-
-        // Build a valid base prefix (before opaque `Nat.mul`) for testing forged injections below.
-        let valid_prefix_lines: String = REAL_LEAN4_CORPUS
-            .lines()
-            .take(811)
-            .collect::<Vec<_>>()
-            .join("\n");
-
-        // 2. Forged `#THM evil : (0 = 1) := rfl 0` (ill-typed theorem body!) MUST be rejected!
-        let mut b_thm = ExportSnippetBuilder::new(&valid_prefix_lines);
-        let n_evil = b_thm.ns(0, "evil_forged_thm");
-        let lit0 = b_thm.lit_nat(0);
-        let lit1 = b_thm.lit_nat(1);
-        let eq1 = b_thm.cnst(20, &[5]);
-        let rfl1 = b_thm.cnst(26, &[5]);
-        let ty_false_eq = b_thm.apps(eq1, &[65, lit0, lit1]);
-        let pf_bogus = b_thm.apps(rfl1, &[65, lit0]);
-        b_thm.thm(n_evil, ty_false_eq, pf_bogus);
-        let f_thm = LeanExportFile::parse(&b_thm.finish()).expect("parse forged thm");
-        assert!(
-            HolographicExportEnv::from_untrusted_export_checked(&f_thm).is_err(),
-            "from_untrusted_export_checked MUST reject forged #THM claiming 0 = 1"
-        );
-
-        // 3. Forged `#DEF evil : Nat := Prop` (ill-typed definition!) MUST be rejected!
-        let mut b_def = ExportSnippetBuilder::new(&valid_prefix_lines);
-        let n_edef = b_def.ns(0, "evil_forged_def");
-        b_def.defn(n_edef, 65, 29, &[]);
-        let f_def = LeanExportFile::parse(&b_def.finish()).expect("parse forged def");
-        assert!(
-            HolographicExportEnv::from_untrusted_export_checked(&f_def).is_err(),
-            "from_untrusted_export_checked MUST reject ill-typed #DEF"
-        );
-
-        // 4. Forged `#OPAQUE evil : Nat := Prop` MUST be rejected!
-        let mut b_op = ExportSnippetBuilder::new(&valid_prefix_lines);
-        let n_eop = b_op.ns(0, "evil_forged_opaque");
-        b_op.raw_line(&format!("#OPAQUE {n_eop} 65 29"));
-        let f_op = LeanExportFile::parse(&b_op.finish()).expect("parse forged opaque");
-        assert!(
-            HolographicExportEnv::from_untrusted_export_checked(&f_op).is_err(),
-            "from_untrusted_export_checked MUST reject ill-typed #OPAQUE"
-        );
-
-        // 5. Forged non-positive `#IND Bad` (`mk : (Bad -> Nat) -> Bad`) MUST be rejected!
-        let mut b_ind = ExportSnippetBuilder::new(&valid_prefix_lines);
-        let n_bad = b_ind.ns(0, "EvilNonPos");
-        let n_mk = b_ind.ns(n_bad, "mk");
-        let e_bad = b_ind.cnst(n_bad, &[]);
-        let neg = b_ind.pi(5, e_bad, 65);
-        let ty_mk = b_ind.pi(5, neg, e_bad);
-        b_ind.ind(n_bad, 64, 0, 0, &[n_mk], true, &[]);
-        b_ind.ctor(n_mk, ty_mk, n_bad, 0, 0, 1, &[]);
-        let f_ind = LeanExportFile::parse(&b_ind.finish()).expect("parse forged ind");
-        assert!(
-            HolographicExportEnv::from_untrusted_export_checked(&f_ind).is_err(),
-            "from_untrusted_export_checked MUST reject non-positive #IND"
-        );
+    fn an_export_declares_each_name_once() {
+        let mut b = ExportSnippetBuilder::new(REAL_LEAN4_CORPUS);
+        let c = b.ns(0, "twice");
+        let (zero, one) = (b.lit_nat(0), b.lit_nat(1));
+        b.defn(c, 65, zero, &[]);
+        let once = b.buf.clone();
+        assert!(LeanExportFile::parse(&once).is_ok());
+        // The same name under another number.
+        let again = b.ns(0, "twice");
+        b.defn(again, 65, one, &[]);
+        assert!(matches!(LeanExportFile::parse(&b.finish()), Err(ZoleanError::InvalidWitness(e)) if e.contains("twice")));
     }
 
     #[test]

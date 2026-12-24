@@ -130,6 +130,9 @@ impl Ledger {
 }
 
 impl Opening {
+    /// Of [`Self::to_bytes`].
+    pub const BYTES: usize = 4 + 32 * (DEPTH + 2) + 40;
+
     /// The root of the ledger that has the account `a` at `k`; `None` when no ledger does.
     pub fn root(&self, k: &Root, a: &Account) -> Option<Root> {
         if self.siblings.len() != DEPTH {
@@ -140,6 +143,11 @@ impl Opening {
         let acc = self.siblings.iter().enumerate().fold(chain(&record(k, a)?), up);
         let first = chain(&[acc, self.done, [self.fees, self.inbox, 0, 0]]);
         Some(chain(&[first, self.registry, [self.vault, self.slot, self.bond_pool, 0]])).filter(|r| *r != ZERO)
+    }
+
+    /// The slot that the ledger was in.
+    pub fn slot(&self) -> u64 {
+        self.slot
     }
 
     pub fn byte_len(&self) -> usize {

@@ -22,8 +22,8 @@
 //! * Actions are answered when their batch is sequenced, with a [`PreconfReceipt`](crate::wire::PreconfReceipt); one that the ledger
 //!   refuses with an error, and the ledger is as it was. A faucet's payment, a swap and a shielded exit are answered when the batch is
 //!   certified, with the desk's JSON: `{lamports, tokens}`, `{paid, commitment}`, `{lamports}`.
-//! * The [`StepChain`](panzk_zkvm::solana_squared::evidence::StepChain) of a private child has the manifest's profile, and its `id` is of this instance and the
-//!   account's address here ([`child_id`](panzk_zkvm::solana_squared::evidence::child_id), [`crate::book::Env::child_of`]). The account's key names the child's code alone.
+//! * The [`StepChain`](panzk_zkvm::solana_squared::evidence::StepChain) of a private child has the account's key here as its `id` and the
+//!   manifest's profile ([`crate::book::Env::child_of`]).
 
 mod bodies;
 mod committee;
@@ -32,6 +32,7 @@ mod observer;
 mod producers;
 mod sequencer;
 mod shelf;
+mod voter;
 
 use dsig_solana_wire::samasika::{Tip, drawn_with, epoch_of};
 use dsig_solana_wire::ledger_run::Crossing;
@@ -57,8 +58,15 @@ use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
+use panzk_zkvm::solana_squared::atomic::line::Sight;
+use panzk_zkvm::solana_squared::atomic::wire::Wire as _;
+
 use crate::book::{CLEARING_FEE, DeskState, Env, PublicPart, accounts_of, flows_of, unhex};
+use panzk_zkvm::ratchet_floor::Measure;
+use panzk_zkvm::solana_squared::bounty;
+
 use crate::config::{L1ExecutionKind, NetworkManifest, RoleConfig, RoleKind, decode_hex_exact, load_ed25519_signing_key, load_secret_32};
+use crate::handover::Closed;
 use crate::l1::{L1Action, L1VaultSnapshot, Warrant};
 use crate::l1_shown::Shown;
 use crate::slots::{self, SlotKeys};
@@ -78,6 +86,18 @@ use shelf::Shelf;
 pub use bodies::Body;
 pub use finals::{Certified, Finals, Named, Signed};
 pub use producers::{Block, Chain, Making, ProducerEntry, ProducersConfig, Verdict, empty, made_by, signed_block, vrf_pubkey_hex, vrf_secret};
+
+/// A contract with a bounty, as wallets read it.
+fn contract(k: &Root, t: &bounty::Terms, c: &bounty::Contract) -> Value {
+    let dec = crate::book::dec;
+    let m = Measure::of(&c.circuit);
+    json!({
+        "address": hex::encode(crate::book::address_of(k)), "owner": hex::encode(t.owner), "unit": dec(t.floor.unit), "count": dec(t.floor.count),
+        "reward": dec(t.reward), "genesis": hex::encode(t.genesis), "circuit": hex::encode(c.circuit.code()), "rows": dec(c.circuit.rows),
+        "cost": m.cost.to_string(), "steps": m.steps.to_string(), "reads": m.reads.to_string(),
+        "released": dec(c.released), "principal": dec(c.principal), "bounty": dec(c.bounty),
+    })
+}
 
 /// Logical destination for broadcast messages emitted by `NodeCore`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -332,6 +352,12 @@ impl Common {
         self.manifest.operator_pubkey()
     }
 
+    /// Know the draw of the block before batch `seq`, which is to be made.
+    fn know_draw(&mut self, seq: u64) {
+        let last = self.chain.as_ref().and_then(|k| k.header_before(seq).ok());
+        self.env.drawn = last.map(|h| h.summary.last_vrf_out);
+    }
+
     /// Who makes batches here.
     fn makers(&self) -> Result<Vec<[u8; 32]>, String> {
         self.chain.as_ref().map_or_else(|| Ok(vec![self.operator()?]), |c| c.producers.keys())
@@ -347,6 +373,7 @@ impl Common {
     /// they open for every quorum of this one and for no third.
     fn weigh(&mut self) {
         let Some(k) = &self.chain else { return };
+        self.env.world.tables = k.all_weights().clone();
         let (seq, table) = (k.next_seq(), |h: &SlotHeader| drawn_with(epoch_of(h.summary.global_slot)));
         let at = (seq, k.floor(), k.tip().root(), k.weights(table(k.tip())));
         if self.weighed.as_ref() == Some(&at) {
@@ -600,6 +627,7 @@ impl Common {
         let (prev, pair) = self.chain.as_ref().and_then(|k| k.before(b.seq)).ok_or("a block apart")?;
         // Tickets are not given where nobody knows who makes the next batch, so nobody holds one.
         body.blind.check(&self.com, &prev, pair, &[], &body.availability).map_err(why)?;
+        self.has_tables(&said)?;
         self.queued(b.seq, said.inbox, &said)
     }
 
@@ -799,6 +827,21 @@ impl Common {
         }))
     }
 
+    /// Statement `number` with its certificate, and the account at `key` in the state after its batch, for whoever shows them to another instance.
+    fn certified_account(&self, number: u64, key: &Root) -> Result<Value, String> {
+        let c = self.finals.as_ref().and_then(|f| f.certified(number)).ok_or("this node has no such certificate")?;
+        let v = number.checked_sub(1).and_then(|s| self.views.get(&s)).filter(|v| digest_of(&v.header) == c.named.header).ok_or("this node no longer has that state")?;
+        let account = v.state.ledger.get(key).cloned().ok_or("no such account")?;
+        let sight = Sight { header: v.header, opening: v.state.ledger.open(key), key: *key, account };
+        Ok(json!({ "number": number.to_string(), "certified_hex": hex::encode(c.to_bytes()), "sight_hex": hex::encode(sight.to_bytes()) }))
+    }
+
+    /// Whether the tables of stakes in `public` are those that L1 has, as this node sees it.
+    fn has_tables(&self, public: &PublicPart) -> Result<(), String> {
+        let has = |(e, t): (u64, _)| self.chain.as_ref().and_then(|k| k.weights(e)) == Some(t);
+        if public.tables()?.into_iter().all(has) { Ok(()) } else { Err("a table of stakes that this member does not see on L1".into()) }
+    }
+
     /// Answer a member that asks for a circuit's certificate.
     fn admission(&self, to: PeerId, floor: &str, circuit: &str) -> Result<Effects, String> {
         let of = (decode_hex_exact("floor_hex", floor)?, decode_hex_exact("circuit_hex", circuit)?);
@@ -827,6 +870,7 @@ impl Common {
             json!({
                 "account": hex::encode(p.notes_address), "asset": dec(k.asset), "pool": hex::encode(k.pool), "slack": k.slack.map(dec), "floor": dec(k.floor),
                 "epochSlots": dec(k.epoch_slots), "profile": self.manifest.profile.to_ascii_lowercase(),
+                "exit": { "verifier": hex::encode(k.out.verifier), "key": hex::encode(k.out.key), "tier": dec(k.out.tier.into()) },
                 "leaves": hashes(&mut s.leaves.iter()), "spent": hashes(&mut s.spent.iter().map(|x| &x.0)), "records": records,
             })
         });
@@ -841,8 +885,20 @@ impl Common {
             "window": window, "cleared": cleared,
             "batches": dec(s.seq), "slot": dec(s.ledger.slot), "commitment": hex::encode(s.ledger.commitment()),
             "light": self.view().map_or(String::new(), |v| hex::encode(v.package())), "of": of,
+            "agents": s.agents.iter().map(|(k, a)| crate::agent::shown(k, a, s.ledger.slot + 1)).collect::<Vec<_>>(),
             "pool": s.pool.map(|p| json!({ "lamports": dec(p.lamports), "tokens": dec(p.tokens) })),
+            "contracts": s.contracts.iter().map(|(k, (t, c))| contract(k, t, c)).collect::<Vec<_>>(),
         })
+    }
+
+    /// Whether a contract would take another circuit on a certificate, and what of the statement holds.
+    fn judge(&mut self, address: &str, circuit: &str, cert: &str) -> Result<Value, String> {
+        let key = panzk_zkvm::solana_squared::step::claims::key_of(&decode_hex_exact("address_hex", address)?);
+        let (_, now) = self.state().contracts.get(&key).cloned().ok_or("no contract there")?;
+        let next = crate::book::circuit("the circuit", circuit)?;
+        let (asked, not) = self.env.judge(&now.circuit, &next, &crate::book::unhex("a certificate", cert)?)?;
+        let asked: Vec<Value> = asked.iter().map(|o| json!({ "name": o.name, "holds": o.holds, "shown": o.shown })).collect();
+        Ok(json!({ "taken": not.is_none(), "why": not, "asked": asked }))
     }
 
     fn quote(&self, sell: bool, amount: u64) -> Result<Value, String> {
@@ -961,7 +1017,7 @@ impl NodeCore {
             slots,
             bodies: (manifest.producers.is_some() && matches!(cfg.role, RoleKind::Sequencer | RoleKind::Committee)).then(|| Bodies::open(cfg.wal_dir.join("bodies"))).transpose()?,
             bodies_ms: 0,
-            finals: manifest.producers.as_ref().map(|_| Finals::open(handoff.instance, &genesis.ledger.commitment(), cfg.wal_dir.join("statements"))).transpose()?,
+            finals: manifest.producers.as_ref().map(|_| Finals::open(handoff.instance, &genesis.ledger.commitment(), &cfg.wal_dir.join("statements"))).transpose()?,
             finals_ms: 0,
             weighed: None,
             shown: None,
@@ -981,7 +1037,9 @@ impl NodeCore {
             k.checks = common.bodies.is_some();
             f.certificates().try_for_each(|c| k.certify(c.statement.number - 1, c.block))?;
             if cfg.role == RoleKind::Sequencer {
-                f.sign_with(key()?);
+                // Beside the key and not in this node's directory: what the key signed goes where the key goes.
+                let file = cfg.secret_key_file.as_ref().ok_or("this role needs secret_key_file")?;
+                f.sign_with(key()?, &file.with_added_extension("signed"))?;
             }
         }
         common.restore();
@@ -996,10 +1054,15 @@ impl NodeCore {
             }
             RoleKind::Committee => {
                 let i = cfg.member_index.ok_or("committee role requires member_index")?;
-                let secret = load_secret_32(cfg.member_master_seed_file.as_ref().ok_or("committee role requires member_master_seed_file")?)?;
+                let seed = cfg.member_master_seed_file.as_ref().ok_or("committee role requires member_master_seed_file")?;
+                let closed = Closed::open(&cfg.wal_dir)?;
+                if let Some(next) = closed.next(&handoff, Some(seed))? {
+                    return Err(format!("this member's epoch {} is over: it was handed over to the committee of epoch {}", handoff.epoch, next.epoch));
+                }
+                let secret = load_secret_32(seed)?;
                 let m = Member::new(&handoff, i, &secret, 0..manifest.max_seqs_per_epoch, manifest.max_rounds, manifest.ticket_bits).map_err(why)?;
                 let slots = common.slots.as_ref().map(|s| s.secrets(i, &secret)).transpose()?.unwrap_or_default();
-                (PeerId::Committee(i), Role::Committee(Box::new(Seat::open(&common, m, slots, key()?, replay)?)))
+                (PeerId::Committee(i), Role::Committee(Box::new(Seat::open(&common, m, slots, key()?, replay, (closed, seed.clone()))?)))
             }
             RoleKind::Prover => {
                 let id = cfg.prover_id.unwrap_or(0);
@@ -1044,6 +1107,7 @@ impl NodeCore {
                 c.let_go();
                 out.extend(match &mut self.of {
                     Role::Sequencer(s) => s.on_l1(c, wal)?,
+                    Role::Committee(s) => s.on_l1(c)?,
                     Role::Prover(w) => w.tick(c)?,
                     Role::Watchtower(t) => t.look(c)?,
                     _ => vec![],
@@ -1165,7 +1229,9 @@ impl NodeCore {
             RpcRequest::QuoteAmm { sell, amount } => c.quote(sell, amount),
             RpcRequest::GetAccountLightProof { account_key } => c.account_proof(&account_key),
             RpcRequest::GetBatch { seq } => c.batch(seq),
+            RpcRequest::GetCertifiedAccount { number, account_key } => c.certified_account(number, &account_key),
             RpcRequest::GetRoutedNullifierWitness { nk_hex, born, horizon } => c.nullifier_witness(&nk_hex, born, horizon),
+            RpcRequest::JudgeImprovement { address_hex, next_circuit_code_hex, zolean_cert_hex } => c.judge(&address_hex, &next_circuit_code_hex, &zolean_cert_hex),
             RpcRequest::SubmitAction { action } => match &mut self.of {
                 Role::Sequencer(s) => return s.submit(c, req_id, action),
                 _ => Err("the sequencer takes actions".into()),
@@ -1207,7 +1273,7 @@ impl NodeCore {
                 json!({ "length": s.chain_length, "locked": k.locked(), "slot": s.global_slot, "slot_now": slot, "epoch": s.epoch, "min_window_density": s.min_window_density,
                         "tip_hex": hex::encode(&wide(&k.tip().root())[..32]) })
             }),
-            "final_blocks": c.finals.as_ref().map(Finals::done), "vault": c.vault(), "shows_settled": c.last_settled().is_none_or(|s| c.views.contains_key(&s)),
+            "final_blocks": c.finals.as_ref().map(Finals::done), "vault": c.vault(), "settled_by": if c.env.claimless { "proof" } else { "committee" }, "shows_settled": c.last_settled().is_none_or(|s| c.views.contains_key(&s)),
         });
         let more = match &self.of {
             Role::Sequencer(s) => s.status(c),

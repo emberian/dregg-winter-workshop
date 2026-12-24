@@ -16,25 +16,30 @@ use dsig_slab::slab_circuit::SlabCircuitProof;
 use dsig_solana_wire::bridge_vault::{HEADER_BYTES, HANDOFF_BODY, HANDOFF_BYTES, HANDOFF_TAG, Handoff, Header};
 use panzk_zkvm::sem_vm::SemVmZkProof;
 use panzk_zkvm::solana_slot::account_proof::AccountInfoSnapshot;
+use panzk_zkvm::solana_squared::atomic::wire::Wire as _;
+use panzk_zkvm::solana_squared::atomic::{BookLeg, LaneLeg};
 use panzk_zkvm::solana_squared::batch::Availability;
+use panzk_zkvm::solana_squared::agent;
 use panzk_zkvm::solana_squared::blind_seq::{
     self, Ballot, BlindBatch, Lane, Phase, Registration, Reservation, Round, Seal, SealedOrder, Tick, Vote,
 };
+use panzk_zkvm::solana_squared::bounty;
 use panzk_zkvm::solana_squared::evidence::{Aside, Exit, Proof, SolanaProof, VkDesc};
 use panzk_zkvm::solana_squared::fission::{Ask, Filled, Order as FissionOrder, PoolKey, PoolLeg, Rate, Terms as PoolTerms};
 use panzk_zkvm::solana_squared::operator;
 use panzk_zkvm::solana_squared::private_l3::{HiddenCall, HiddenRun, Pays, PrivateLeg};
 use panzk_zkvm::solana_squared::routed_nullifiers::{RoutedVerifier, spend_from_bytes, spend_to_bytes};
 use panzk_zkvm::solana_squared::shielded_amm::{
-    Buy, Frontier, Hash, Op as ShieldedOp, Opening as TxOpening, Routed, SLOTS, ShieldedKey, ShieldedLeg, Spend, Swap as ShieldedSwap, View as ShieldedView,
+    Buy, Frontier, Hash, Op as ShieldedOp, Opening as TxOpening, Routed, SLOTS, ShieldedKey, ShieldedLeg, Spend, Swap as ShieldedSwap, View as ShieldedView, WayOut,
 };
 use panzk_zkvm::solana_squared::step::stuck::StuckProof;
 use panzk_zkvm::solana_squared::step::claims::{Claim, ClaimBundle, EvItem};
 use panzk_zkvm::solana_squared::step::{
     BatchZk, HiddenBatch, Moves, ProvingTape, Root,
 };
-use panzk_zkvm::solana_squared::vault::VaultProof;
+use panzk_zkvm::solana_squared::vault::{FloorSpec, VaultProof};
 use panzk_zkvm::solana_squared::{Account, Deposit};
+use panzk_zkvm::vk_refine::CircuitDesc;
 use pqtr_core::merkle::Path as MerklePath;
 use pqtr_sched::{Commitment, PublishedTicketKey, TicketRelease};
 use serde::{Deserialize, Serialize};
@@ -815,6 +820,9 @@ pub fn write_shielded_key(w: &mut BinWriter, k: &ShieldedKey) {
     w.u64(k.slack[1]);
     w.u64(k.floor);
     w.u64(k.epoch_slots);
+    w.fixed(&k.out.verifier);
+    w.fixed(&k.out.key);
+    w.u8(k.out.tier);
 }
 
 pub fn read_shielded_key(r: &mut BinReader<'_>) -> Option<ShieldedKey> {
@@ -824,8 +832,45 @@ pub fn read_shielded_key(r: &mut BinReader<'_>) -> Option<ShieldedKey> {
         slack: [r.u64()?, r.u64()?],
         floor: r.u64()?,
         epoch_slots: r.u64()?,
+        out: WayOut { verifier: r.fixed::<32>()?, key: r.fixed::<32>()?, tier: r.u8()? },
     })
 }
+
+/// The largest code of a circuit that a contract may have.
+pub const MOST_CIRCUIT: usize = 1 << 14;
+
+pub fn write_bounty_terms(w: &mut BinWriter, t: &bounty::Terms) {
+    w.fixed(&t.owner);
+    [t.floor.unit, t.floor.count, t.reward].into_iter().for_each(|n| w.u64(n));
+    [&t.genesis, &t.admits, &t.ratchets].into_iter().for_each(|d| w.fixed(d));
+}
+
+pub fn read_bounty_terms(r: &mut BinReader<'_>) -> Option<bounty::Terms> {
+    Some(bounty::Terms {
+        owner: r.fixed()?,
+        floor: FloorSpec { unit: r.u64()?, count: r.u64()? },
+        reward: r.u64()?,
+        genesis: r.fixed()?,
+        admits: r.fixed()?,
+        ratchets: r.fixed()?,
+    })
+}
+
+fn read_circuit(r: &mut BinReader<'_>) -> Option<CircuitDesc> {
+    CircuitDesc::from_code(r.slice(MOST_CIRCUIT)?)
+}
+
+pub fn write_contract(w: &mut BinWriter, c: &bounty::Contract) {
+    w.bytes(&c.circuit.code());
+    [c.released, c.principal, c.bounty].into_iter().for_each(|n| w.u64(n));
+}
+
+pub fn read_contract(r: &mut BinReader<'_>) -> Option<bounty::Contract> {
+    Some(bounty::Contract { circuit: read_circuit(r)?, released: r.u64()?, principal: r.u64()?, bounty: r.u64()? })
+}
+
+/// The largest leg of an agent: its mind, 48 letters in the inbox, 48 in the cut and 48 payments, of 64 words each, and a move.
+pub const MOST_AGENT: usize = 1 << 17;
 
 pub fn write_vk_desc(w: &mut BinWriter, d: &VkDesc) -> Result<(), String> {
     match d {
@@ -861,6 +906,14 @@ pub fn write_vk_desc(w: &mut BinWriter, d: &VkDesc) -> Result<(), String> {
             w.u8(6);
             w.fixed(chain);
         }
+        VkDesc::Bounty(t) => {
+            w.u8(7);
+            write_bounty_terms(w, t);
+        }
+        VkDesc::Agent(t) => {
+            w.u8(8);
+            w.bytes(&t.to_bytes());
+        }
         other => return Err(format!("unsupported VkDesc wire variant: {other:?}")),
     }
     Ok(())
@@ -883,6 +936,8 @@ pub fn read_vk_desc(r: &mut BinReader<'_>) -> Option<VkDesc> {
         4 => VkDesc::FissionedPool(read_pool_key(r)?),
         5 => VkDesc::Shielded(read_shielded_key(r)?),
         6 => VkDesc::PrivateStep(r.fixed::<50>()?),
+        8 => VkDesc::Agent(agent::Terms::from_bytes(r.slice(1 << 8)?)?),
+        7 => VkDesc::Bounty(read_bounty_terms(r)?),
         _ => return None,
     })
 }
@@ -1135,6 +1190,14 @@ pub fn write_claim_proof(w: &mut BinWriter, p: &Proof, prior_shielded_leaves: &[
                 w.opt(p.aside.marks.get(&a.pubkey), |w, m| w.u64(*m));
             }
         }
+        Proof::Lane(l) => {
+            w.u8(11);
+            w.bytes(&l.to_bytes());
+        }
+        Proof::Book(l) => {
+            w.u8(12);
+            w.bytes(&l.to_bytes());
+        }
         Proof::Stuck(p) => {
             w.u8(8);
             [&p.data, &p.message].into_iter().for_each(|b| w.bytes(b));
@@ -1143,13 +1206,80 @@ pub fn write_claim_proof(w: &mut BinWriter, p: &Proof, prior_shielded_leaves: &[
             p.paths.iter().for_each(|b| w.bytes(b));
             w.u32(p.input as u32);
         }
+        Proof::Bounty(l) => {
+            w.u8(9);
+            write_bounty_terms(w, &l.terms);
+            write_contract(w, &l.before);
+            match &l.action {
+                bounty::Move::Fund { principal, bounty } => {
+                    w.u8(0);
+                    w.u64(*principal);
+                    w.u64(*bounty);
+                }
+                bounty::Move::Pay { lamports, wires, signature } => {
+                    w.u8(1);
+                    w.u64(*lamports);
+                    w.bytes(wires);
+                    w.fixed(signature);
+                }
+                bounty::Move::Improve { next, cert } => {
+                    w.u8(2);
+                    w.bytes(&next.code());
+                    w.bytes(cert);
+                }
+            }
+        }
+        Proof::Agent(l) => {
+            w.u8(10);
+            w.bytes(&l.to_bytes());
+        }
         other => return Err(format!("unsupported Proof wire variant: {other:?}")),
     }
     Ok(())
 }
 
+/// Bytes of a leg of a step across instances, at most: it has lines of other instances' statements.
+const MOST_ACROSS: usize = 32 << 20;
+
+/// A leg of [`MempoolAction::AcrossInstances`]: what becomes of an account, and what shows that it may.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AcrossLeg {
+    pub account: Root,
+    pub commitment: Root,
+    pub lamports: i64,
+    pub asset: u64,
+    pub amount: i64,
+    pub shown: AcrossProof,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum AcrossProof {
+    /// An account of an Ed25519 key, and its signature of the leg.
+    Signed { signer_pubkey_hex: String, signature_hex: String },
+    /// `atomic::LaneLeg::to_bytes`.
+    Lane(String),
+    /// `atomic::BookLeg::to_bytes`.
+    Book(String),
+}
+
+impl AcrossLeg {
+    pub fn proof(&self) -> Result<Proof, String> {
+        let bytes = |s: &str| crate::book::unhex("a leg", s);
+        Ok(match &self.shown {
+            AcrossProof::Signed { signer_pubkey_hex, signature_hex } => Proof::Signed {
+                desc: VkDesc::Signer(crate::config::decode_hex_exact("signer_pubkey_hex", signer_pubkey_hex)?),
+                signature: crate::config::decode_hex_exact("signature_hex", signature_hex)?,
+            },
+            AcrossProof::Lane(b) => Proof::Lane(Box::new(LaneLeg::from_bytes(&bytes(b)?).ok_or("not a leg of a step's account")?)),
+            AcrossProof::Book(b) => Proof::Book(Box::new(BookLeg::from_bytes(&bytes(b)?).ok_or("not an entry of a book")?)),
+        })
+    }
+}
+
 pub fn read_claim_proof(r: &mut BinReader<'_>) -> Option<Proof> {
     Some(match r.u8()? {
+        11 => Proof::Lane(Box::new(LaneLeg::from_bytes(r.slice(MOST_ACROSS)?)?)),
+        12 => Proof::Book(Box::new(BookLeg::from_bytes(r.slice(MOST_ACROSS)?)?)),
         0 => Proof::Signed {
             desc: read_vk_desc(r)?,
             signature: r.fixed::<64>()?,
@@ -1363,6 +1493,7 @@ pub fn read_claim_proof(r: &mut BinReader<'_>) -> Option<Proof> {
             }
             Proof::Solana(Box::new(SolanaProof { message, signatures, before, aside, runs: BTreeMap::new(), steps: None }))
         }
+        10 => Proof::Agent(Box::new(agent::AgentLeg::from_bytes(r.slice(MOST_AGENT)?)?)),
         8 => {
             let [data, message] = [r.vec(1 << 16)?, r.vec(1 << 16)?];
             let accounts = read_sparse(r)?;
@@ -1373,6 +1504,16 @@ pub fn read_claim_proof(r: &mut BinReader<'_>) -> Option<Proof> {
             }
             Proof::Stuck(Box::new(StuckProof { data, message, accounts, paths, input: Some(r.u32()? as usize).filter(|n| *n <= MOST_SPARSE)? }))
         }
+        9 => Proof::Bounty(Box::new(bounty::BountyLeg {
+            terms: read_bounty_terms(r)?,
+            before: read_contract(r)?,
+            action: match r.u8()? {
+                0 => bounty::Move::Fund { principal: r.u64()?, bounty: r.u64()? },
+                1 => bounty::Move::Pay { lamports: r.u64()?, wires: r.vec(1 << 20)?, signature: r.fixed()? },
+                2 => bounty::Move::Improve { next: read_circuit(r)?, cert: r.vec(16 << 20)? },
+                _ => return None,
+            },
+        })),
         _ => return None,
     })
 }
@@ -1494,6 +1635,13 @@ pub enum MempoolAction {
         auth_hex: String,
         signer_pubkey_hex: Option<String>,
     },
+    /// One transaction of a step across instances (`panzk_zkvm::solana_squared::atomic`): what a party locks, confirms or takes, or an entry of this instance's book, with the
+    /// legs of the accounts that go along. The accounts are made by `CreateAccount` before.
+    AcrossInstances {
+        salt: Root,
+        legs: Vec<AcrossLeg>,
+        fee: u64,
+    },
     /// Reserve a `pqtr-sched` blind ticket for the next sequence number.
     ReserveBlindTicket {
         payer_hex: String,
@@ -1580,12 +1728,103 @@ pub enum MempoolAction {
         statement_words: Option<Vec<u64>>,
         zolean_cert_hex: Option<String>,
     },
+    /// Make a contract that pays whoever makes its circuit cheaper ([`bounty`]), at the address of its terms, on the certificate that its first
+    /// circuit is admitted for the floor in them.
+    BountyCreate {
+        /// [`write_bounty_terms`].
+        terms_hex: String,
+        /// Contracts with the same terms are told apart by it.
+        #[serde(default)]
+        number: u64,
+        circuit_code_hex: String,
+        statement_words: Vec<u64>,
+        zolean_cert_hex: String,
+    },
+    /// Pay `principal` and `bounty` into a contract from the account `from`, which pays the fee too.
+    BountyFund {
+        address_hex: String,
+        salt: Root,
+        principal: u64,
+        bounty: u64,
+        fee: u64,
+        from: Root,
+        from_new_commitment: Root,
+        auth_hex: String,
+        #[serde(default)]
+        signer_pubkey_hex: Option<String>,
+    },
+    /// The owner of a contract releases lamports of its principal to an address on L1. The node finds the circuit's wires where it is given none.
+    BountyPay {
+        address_hex: String,
+        to_hex: String,
+        lamports: u64,
+        #[serde(default)]
+        wires_hex: Option<String>,
+        signature_hex: String,
+    },
+    /// Put a cheaper circuit in force in a contract, on a certificate of `Ratchets` about the one in force and it, and have the prize paid to the
+    /// account `to`, whose holder signs for it.
+    BountyImprove {
+        address_hex: String,
+        salt: Root,
+        next_circuit_code_hex: String,
+        zolean_cert_hex: String,
+        to: Root,
+        to_new_commitment: Root,
+        auth_hex: String,
+        #[serde(default)]
+        signer_pubkey_hex: Option<String>,
+    },
+    /// Make an agent that nobody has the key of ([`agent`]), at the address of its terms and its first mind.
+    AgentCreate {
+        /// [`agent::Terms::to_bytes`] and [`agent::Mind::to_bytes`].
+        terms_hex: String,
+        mind_hex: String,
+        /// Agents that are the same are told apart by it.
+        #[serde(default)]
+        number: u64,
+    },
+    /// One move of an agent. Nobody's word is asked for but that of the other account that it moves lamports of.
+    AgentMove {
+        address_hex: String,
+        what: AgentAct,
+        /// Tells apart equal moves. It is in the transaction's salt, with the move ([`agent::Move::asks`]).
+        number: u64,
+        #[serde(default)]
+        with: Option<AgentParty>,
+    },
     /// Run a legacy Solana message, made for this ledger (`evidence::message`), on the accounts that came down to it.
     Message {
         message_hex: String,
         /// Of the message's signers, in its order.
         signatures_hex: Vec<String>,
     },
+}
+
+/// What is done with an agent ([`agent::Move`]).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "move", rename_all = "snake_case")]
+pub enum AgentAct {
+    /// A letter from the other account, which pays its fee.
+    Mail { words: Vec<u64>, fee: u64 },
+    Fund { lamports: u64 },
+    Cut,
+    /// Make the episode. The other account has the reward.
+    Crank,
+    /// Have the payment at this place leave, for the other account if it is one here.
+    Collect { place: u64 },
+    Lapse { place: u64 },
+    Adopt { mind_hex: String },
+}
+
+/// The other account of an agent's move, and its holder's word for the transaction.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentParty {
+    pub account: Root,
+    pub new_commitment: Root,
+    pub auth_hex: String,
+    #[serde(default)]
+    pub signer_pubkey_hex: Option<String>,
 }
 
 /// Pre-confirmation receipt returned by the Sequencer (`Answer::Promised` vs VaR-throttled `Answer::Sequenced`).
@@ -1922,8 +2161,17 @@ pub enum RpcRequest {
     GetSlotColumns,
     /// Fetch verified `step::settle::LightProof` (handoffs + header + committee cert + 144 B ZODA sample + Merkle `Opening`) for `account_key`.
     GetAccountLightProof { account_key: Root },
+    /// `GET /light/certified/<number>/<account>`: a statement of the stakers with its certificate, and the account in the state that it is of. Whoever is in a step across
+    /// instances keeps these from the step's beginning on: they are what it shows the others.
+    GetCertifiedAccount { number: u64, account_key: Root },
     /// `GET /light/batch/<seq>`: a certified batch with what it pays, for the calls on L1 that claim it.
     GetBatch { seq: u64 },
+    /// What the statement of an improvement asks of a circuit offered to a contract, and whether the certificate shows it. Changes nothing.
+    JudgeImprovement {
+        address_hex: String,
+        next_circuit_code_hex: String,
+        zolean_cert_hex: String,
+    },
     /// Fetch horizon-routed nullifier interval gap openings (`routed_nullifiers::SpendTx`) for `(nk, born, horizon)`.
     GetRoutedNullifierWitness { nk_hex: String, born: u64, horizon: u64 },
     /// Submit an observed `Preconf` directly to a Watchtower.

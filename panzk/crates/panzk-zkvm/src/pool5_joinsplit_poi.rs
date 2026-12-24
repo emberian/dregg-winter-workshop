@@ -27,6 +27,8 @@ use dsig_slab::slab_circuit::{
     prove_slab_circuit, verify_slab_circuit, LoadedSlabCircuit, SlabCircuitError, SlabCircuitProof,
 };
 
+use zeroize::Zeroizing;
+
 use crate::fresh_zk_seed;
 
 /// Lean-emitted compact `SLBC` v2 bytes for `pool5AssociationProofCircuit 2` (`16` leaves,
@@ -727,7 +729,9 @@ pub fn verify_poi_micro_voleith(
 }
 
 /// Prove zero-wait `Pool5AssociationProof` under hiding `UniformPlan` (`ZKU1`)
-/// using OS `/dev/urandom` CSPRNG entropy mixed with optional `caller_entropy`.
+/// under the randomness of `crate::fresh_zk_seed`, bound to the statement and the witness: here OS
+/// `/dev/urandom` entropy mixed with `caller_entropy`; in the browser wallet's prover
+/// (`dreggference/web/wallet-ext/prover-wasm`), which includes this file, the job's WebCrypto bytes.
 pub fn prove_poi_uniform(
     wit: &Pool5PoiWitness,
     profile: BinZkProfile,
@@ -736,8 +740,10 @@ pub fn prove_poi_uniform(
     let circ = loaded_poi_circuit(wit.depth)?;
     let (stmt, trace) = wit.build_statement_and_trace()?;
     let pub_io = stmt.public_words();
+    let trace = Zeroizing::new(trace);
+    let public: Vec<u8> = pub_io.iter().flat_map(|w| w.to_le_bytes()).collect();
     let seed = fresh_zk_seed(POI_MV_CONTEXT, caller_entropy).map_err(|_| Pool5PoiError::OsEntropy)?;
-    let mut rng = XofRng::from_seed(seed);
+    let mut rng = XofRng::bound(seed, b"panzk-zkvm/pool5-poi/proof/v1", &[&public], &[&trace]);
     let proof = prove_slab_circuit(circ, &pub_io, &trace, POI_MV_CONTEXT, profile, dsig_binfield::Destination::Chain, &mut rng)?;
     Ok((stmt, proof))
 }

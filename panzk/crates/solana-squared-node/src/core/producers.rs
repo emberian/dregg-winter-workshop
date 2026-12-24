@@ -500,6 +500,11 @@ impl Chain {
         self.voters.get(&epoch).cloned()
     }
 
+    /// The same of every epoch that L1 remembers.
+    pub fn all_weights(&self) -> &BTreeMap<u64, Weights> {
+        &self.voters
+    }
+
     /// What the votes of `roster` weigh by the table of `epoch`, and what they weighed before each conviction since.
     pub fn votes_of(&self, epoch: u64, roster: &[[u8; 32]]) -> Option<blind_seq::Weights> {
         let of = |w: &Weights| roster.iter().map(|m| w.of.get(m).copied().unwrap_or(0)).collect::<Vec<_>>();

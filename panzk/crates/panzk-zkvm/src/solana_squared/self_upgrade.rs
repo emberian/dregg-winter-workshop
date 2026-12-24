@@ -52,7 +52,7 @@ pub struct Candidates {
     pub dead: Candidate,
 }
 
-fn read(dir: &Path, name: &str) -> Result<String, String> {
+pub(super) fn read(dir: &Path, name: &str) -> Result<String, String> {
     let path = dir.join(name);
     std::fs::read_to_string(&path).map_err(|e| format!("{}: {e} (scripts/emit-all panzk/zklean-vaultfloor)", path.display()))
 }
@@ -64,7 +64,7 @@ pub fn interface(dir: &Path) -> Result<FloorInterface, String> {
 
 /// The certificate of the statement `stem`, whose private Lean proof is in `dir`. Kept in `kept` once made: whoever is given one
 /// checks it, so where it comes from does not matter.
-fn certificate(dir: &Path, kept: Option<&Path>, env: &crate::zolean::HolographicEnv, stem: &str) -> Result<(Vec<u8>, Option<Duration>), String> {
+pub(super) fn certificate(dir: &Path, kept: Option<&Path>, env: &crate::zolean::HolographicEnv, stem: &str) -> Result<(Vec<u8>, Option<Duration>), String> {
     let tables = read(dir, &format!("{stem}.zlwit"))?;
     // A certificate of other tables is another file.
     let name = blake3::hash(&[tables.as_bytes(), &env.env_root[..]].concat()).to_hex();

@@ -138,14 +138,9 @@ pub use dsig_field::drglink::{digest48_to_words, words_to_digest48};
 /// The `exprHash` of the constant `const_id` (no universe levels) applied to the `Nat` literals
 /// `args` in order.
 pub fn zolean_pred_app_hash(const_id: u64, args: &[u64]) -> [u64; 4] {
-    let nil = ts12([DOM_LVL_NODE, 5, 0, 0, 0, 0, 0, 0]);
-    let mut cur = ts12([DOM_EXPR_NODE, 3, const_id, 0, nil[0], nil[1], nil[2], nil[3]]);
-    for &w in args {
-        let lit = ts12([DOM_EXPR_NODE, 8, w, 0, 0, 0, 0, 0]);
-        let pair = ts12([cur[0], cur[1], cur[2], cur[3], lit[0], lit[1], lit[2], lit[3]]);
-        cur = ts12([DOM_EXPR_NODE, 4, pair[0], pair[1], pair[2], pair[3], 0, 0]);
-    }
-    cur
+    args.iter().fold(expr_const_hash(const_id, false), |f, &w| {
+        expr_app_hash(f, ts12([DOM_EXPR_NODE, 8, w, 0, 0, 0, 0, 0]), false)
+    })
 }
 
 fn extend_to_digest48(lo: [u64; 4], ext_dom: u64, aux0: u64, aux1: u64) -> BinDigest {
@@ -918,15 +913,8 @@ impl HolographicEnv {
             };
             env_entries.push(entry);
         }
-        for &cid in ctor_const_ids {
-            if !seen_ctors.contains(&cid) {
-                env_entries.push(ZoleanEnvEntry::DeclTyping {
-                    const_id: cid,
-                    num_us: 0,
-                    decl_kind: ZoleanDeclKind::Ctor,
-                    raw_hash: [0; 4],
-                });
-            }
+        if let Some(c) = ctor_const_ids.difference(&seen_ctors).next() {
+            return Err(ZoleanError::InvalidWitness(format!("constructor {c} is not in the ZLFACE interface")));
         }
         Ok(Self::build(env_entries))
     }
@@ -1700,16 +1688,77 @@ impl CustomInductiveWitness {
     }
 }
 
-/// Optional reflection wrapper (`R_15: reflect_upgrade`) for Composition #2 (`UpgradeFloor`).
-#[derive(Clone, Copy, Debug)]
-pub struct ReflectUpgradeInput {
-    /// `cmd_word = op_mode | (in_s << 8) | (in_e << 16) | (in_n << 24) | (in_x << 32)`.
-    pub cmd_word: u64,
-    pub code_expr_idx: u32,
-    pub goal_expr_idx: u32,
-    pub floor_head_id: u64,
-    pub code_mk_id: u64,
-    pub act_ids: [u64; 5],
+/// How many arguments a goal that `R_15` reflects may have (`SemVmBook.reflectMax`).
+pub const REFLECT_MAX_ARGS: usize = 12;
+
+/// The header of `R_15: reflect_goal`: `(zl_hdr, n, goal_idx, former)` and [`REFLECT_MAX_ARGS`] hashes.
+const REFLECT_HEADER_WORDS: usize = 4 + 4 * REFLECT_MAX_ARGS;
+
+/// A goal `former a_1 ... a_n`, by the constant at its head and the expression hash of each argument.
+///
+/// It is what a prover asks `R_15: reflect_goal` to check of a certificate's goal, and what a receiver holds: the receiver writes one
+/// down from the statement former and the digests it expects, and [`ZoleanCert::verify_reflected`] says whether a certificate
+/// proves that goal, every argument being a closed constructor normal form of the environment (Lean
+/// `zkLeanSemBook_reflect_built_sound`). Neither walks an argument.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Reflection {
+    /// The constant at the head of the goal, at no universe levels.
+    pub former: u64,
+    /// The hash of each argument, first to last.
+    pub args: Vec<[u64; 4]>,
+}
+
+impl Reflection {
+    /// The constant and argument hashes of the goal of `wit`.
+    pub fn of_goal(wit: &ZoleanWitness) -> Result<Self, ZoleanError> {
+        let exprs = wit.certify_exprs(&wit.certify_levels()?)?;
+        let mut args = Vec::new();
+        let mut at = wit.goal_expr_idx;
+        loop {
+            match wit.exprs.get(at as usize) {
+                Some(&ZoleanExprKind::App(f, a)) => {
+                    args.push(exprs[a as usize].expr_hash);
+                    at = f;
+                }
+                Some(&ZoleanExprKind::Const { const_id: former, .. }) => {
+                    args.reverse();
+                    return Ok(Self { former, args });
+                }
+                _ => return Err(ZoleanError::InvalidWitness("the goal is not a constant applied to arguments".into())),
+            }
+        }
+    }
+
+    /// The goal's `.zolean` digest (`SemVmBookSound.reflGoalHash`). The head is hashed as a constant that is no constructor.
+    pub fn goal_hash(&self) -> BinDigest {
+        let head = expr_const_hash(self.former, false);
+        expr_hash_to_digest48(self.args.iter().fold(head, |f, &a| expr_app_hash(f, a, false)))
+    }
+
+    /// The header `R_15` reads: the last argument's hash first.
+    fn header(&self, zl_hdr_ptr: u64, goal_expr_idx: u32) -> Result<[u64; REFLECT_HEADER_WORDS], ZoleanError> {
+        if self.args.len() > REFLECT_MAX_ARGS {
+            return Err(ZoleanError::InvalidWitness(format!("a reflected goal has at most {REFLECT_MAX_ARGS} arguments")));
+        }
+        let mut w = [0; REFLECT_HEADER_WORDS];
+        w[..4].copy_from_slice(&[zl_hdr_ptr, self.args.len() as u64, u64::from(goal_expr_idx), self.former]);
+        for (slot, h) in w[4..].chunks_exact_mut(4).zip(self.args.iter().rev()) {
+            slot.copy_from_slice(h);
+        }
+        Ok(w)
+    }
+}
+
+/// The hash of constant `id` at no universe levels, a constructor of the environment or not.
+pub fn expr_const_hash(id: u64, ctor: bool) -> [u64; 4] {
+    let nil = ts12([DOM_LVL_NODE, 5, 0, 0, 0, 0, 0, 0]);
+    ts12([DOM_EXPR_NODE, 3 | (u64::from(ctor) << 10), id, 0, nil[0], nil[1], nil[2], nil[3]])
+}
+
+/// The hash of the application of two closed expressions without universe parameters, a constructor normal form or not.
+pub fn expr_app_hash(f: [u64; 4], a: [u64; 4], normal: bool) -> [u64; 4] {
+    let p = ts12([f[0], f[1], f[2], f[3], a[0], a[1], a[2], a[3]]);
+    ts12([DOM_EXPR_NODE, 4 | (u64::from(normal) << 10), p[0], p[1], p[2], p[3], 0, 0])
 }
 
 /// Complete `ZkLeanSemVm` prover witness.
@@ -1722,7 +1771,8 @@ pub struct ZoleanWitness {
     pub goal_expr_idx: u32,
     pub bus_ports: Vec<ZoleanBusWitness>,
     pub nat_env_idx: Option<(usize, [u64; 5])>,
-    pub reflect: Option<ReflectUpgradeInput>,
+    /// What `R_15: reflect_goal` checks of the goal before the root does, when it is the entry.
+    pub reflect: Option<Reflection>,
 }
 
 /// Canonical Rust `Level` / `List Level` summary & TurboSHAKE12 hash encoder shared by
@@ -2190,9 +2240,9 @@ impl ZoleanWitness {
     ) -> Result<(SemExecution, BinDigest), ZoleanError> {
         let mut ar = ArenaBuilder::new();
         // Pre-allocate `zlHeaderPtr` (`8` cells = `16` words at fixed cell `2`) and optional
-        // `refPtr` (`11` cells = `22` words at fixed cell `10`) so `entry_arg0` is constant!
+        // reflection header (at fixed cell `10`) so `entry_arg0` is constant!
         let zl_hdr_ptr = ar.alloc_even_words(&[0u64; 16]);
-        let ref_ptr_pre = self.reflect.map(|_| ar.alloc_even_words(&[0u64; 22]));
+        let ref_ptr_pre = self.reflect.as_ref().map(|_| ar.alloc_even_words(&[0u64; REFLECT_HEADER_WORDS]));
         if self.reflect.is_none() && self.goal_fact_idx >= self.facts.len() {
             return Err(ZoleanError::InvalidWitness("goal fact out of bounds".into()));
         }
@@ -2223,39 +2273,14 @@ impl ZoleanWitness {
             packed.open_adv_ptr,
         ]);
 
-        let (entry_reg, arg0, arg1, mode_flag) = match self.reflect {
-            None => (0u64, zl_hdr_ptr, 0u64, 0u64),
-            Some(ref_in) => {
-                // Unpack spine of `code_expr_idx = App(App(App(App(Code.mk, aS), aE), aN), aX)` and `goal_expr_idx = App(head, code)`:
-                let open_adv = packed.open_adv_ptr;
-                let ref_ptr = ref_ptr_pre.expect("pre-allocated ref_ptr");
-                let rf_off = (ref_ptr as usize) * 2;
-                ar.words[rf_off..rf_off + 22].copy_from_slice(&[
-                    zl_hdr_ptr,
-                    ref_in.code_expr_idx as u64,
-                    ref_in.goal_expr_idx as u64,
-                    ref_in.floor_head_id,
-                    ref_in.code_mk_id,
-                    ref_in.act_ids[0],
-                    ref_in.act_ids[1],
-                    ref_in.act_ids[2],
-                    ref_in.act_ids[3],
-                    ref_in.act_ids[4],
-                    open_adv,
-                    open_adv,
-                    open_adv,
-                    open_adv,
-                    open_adv,
-                    open_adv,
-                    open_adv,
-                    open_adv,
-                    open_adv,
-                    open_adv,
-                    open_adv,
-                    0,
-                ]);
-                (15u64, ref_ptr, ref_in.cmd_word, 1u64)
+        let (entry_reg, arg0, mode_flag) = match (&self.reflect, ref_ptr_pre) {
+            (Some(reflection), Some(ref_ptr)) => {
+                let at = (ref_ptr as usize) * 2;
+                ar.words[at..at + REFLECT_HEADER_WORDS]
+                    .copy_from_slice(&reflection.header(zl_hdr_ptr, self.goal_expr_idx)?);
+                (15u64, ref_ptr, 1u64)
             }
+            _ => (0u64, zl_hdr_ptr, 0u64),
         };
 
         let pub_ports: Vec<ZoleanBusPort> = self.bus_ports.iter().map(ZoleanBusWitness::to_public).collect();
@@ -2264,7 +2289,7 @@ impl ZoleanWitness {
             compute_zolean_roots(&env.env_root, bus_acc, &goal_hash48, mode_flag);
 
         let fuel_limit = 1u64 << 30;
-        let exec = prog.execute(entry_reg, arg0, arg1, fuel_limit, pre_root, ar.finish())?;
+        let exec = prog.execute(entry_reg, arg0, 0, fuel_limit, pre_root, ar.finish())?;
         debug_assert!(
             exec.statement.outcome != SemOutcome::Ok || exec.statement.settled_root == expected_settled
         );
@@ -4655,7 +4680,8 @@ pub enum ZoleanDomain {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ZoleanEntryMode {
     Theorem,
-    ReflectedUpgrade { cmd_word: u64 },
+    /// `R_15: reflect_goal` before the root: every argument of the goal is a closed constructor normal form.
+    Reflected,
     /// In-circuit custom user inductive kernel checker + theorem proof (`R_23: custom_ind_root`,
     /// `mode_flag = 2`), authenticating against the verifier's base `EnvRoot` with zero pre-trusted
     /// custom inductive axioms!
@@ -5172,10 +5198,10 @@ impl ZoleanCert {
         if self.book_digest != *prog.book_digest() {
             return Err(ZoleanError::BookDigestMismatch);
         }
-        let (entry_region, expected_entry_arg0, arg1, mode_flag) = match self.entry_mode {
-            ZoleanEntryMode::Theorem => (0u64, 2u64, 0u64, 0u64),
-            ZoleanEntryMode::ReflectedUpgrade { cmd_word } => (15u64, 10u64, cmd_word, 1u64),
-            ZoleanEntryMode::CustomInductive => (23u64, 2u64, 0u64, 2u64),
+        let (entry_region, expected_entry_arg0, mode_flag) = match self.entry_mode {
+            ZoleanEntryMode::Theorem => (0u64, 2u64, 0u64),
+            ZoleanEntryMode::Reflected => (15u64, 10u64, 1u64),
+            ZoleanEntryMode::CustomInductive => (23u64, 2u64, 2u64),
         };
         if self.entry_arg0 != expected_entry_arg0 {
             return Err(ZoleanError::StatementMismatch(
@@ -5188,7 +5214,7 @@ impl ZoleanCert {
         let stmt = SemVmStatement {
             entry_region,
             arg0: self.entry_arg0,
-            arg1,
+            arg1: 0,
             fuel_limit: self.fuel_limit,
             pre_root,
             ret0: self.ret0,
@@ -5252,6 +5278,22 @@ impl ZoleanCert {
         self.verify_with_open_imports(profile, target)
     }
 
+    /// Verify that this certificate proves `goal` in the environment `expected_env_root` as [`Self::verify_closed`] does, and that every
+    /// argument of the goal is a closed constructor normal form there. Both come from the verifier's own knowledge: `goal` names
+    /// the statement former and the digest of each argument it expects.
+    pub fn verify_reflected(
+        &self,
+        expected_env_root: &BinDigest,
+        goal: &Reflection,
+        profile: BinZkProfile,
+        target: BinTarget,
+    ) -> Result<(), ZoleanError> {
+        if self.domain != ZoleanDomain::ZkLean || self.entry_mode != ZoleanEntryMode::Reflected {
+            return Err(ZoleanError::StatementMismatch("the certificate does not reflect its goal"));
+        }
+        self.verify_closed(expected_env_root, &goal.goal_hash(), profile, target)
+    }
+
     /// Encode this `.zolean` certificate onto [`dsig_binfield::wire::Writer`].
     pub fn to_bytes(&self) -> Vec<u8> {
         let mut w = Writer::new();
@@ -5259,10 +5301,7 @@ impl ZoleanCert {
         w.flag(self.domain as u8);
         match self.entry_mode {
             ZoleanEntryMode::Theorem => w.flag(0),
-            ZoleanEntryMode::ReflectedUpgrade { cmd_word } => {
-                w.flag(1);
-                w.word(cmd_word);
-            }
+            ZoleanEntryMode::Reflected => w.flag(1),
             ZoleanEntryMode::CustomInductive => w.flag(2),
         }
         w.digest(&self.book_digest);
@@ -5319,7 +5358,7 @@ impl ZoleanCert {
         };
         let entry_mode = match r.flag()? {
             0 => ZoleanEntryMode::Theorem,
-            1 => ZoleanEntryMode::ReflectedUpgrade { cmd_word: r.word()? },
+            1 => ZoleanEntryMode::Reflected,
             2 => ZoleanEntryMode::CustomInductive,
             _ => return None,
         };
@@ -5397,7 +5436,7 @@ impl ZoleanWitness {
     fn entry_mode(&self) -> ZoleanEntryMode {
         match self.reflect {
             None => ZoleanEntryMode::Theorem,
-            Some(ref_in) => ZoleanEntryMode::ReflectedUpgrade { cmd_word: ref_in.cmd_word },
+            Some(_) => ZoleanEntryMode::Reflected,
         }
     }
 
@@ -5641,14 +5680,17 @@ impl UpgradeCode {
         on_expired: UpgradeAct::Settle,
     };
 
-    pub const fn pack_cmd(self, optimize_in_vm: bool) -> u64 {
-        (if optimize_in_vm { 1u64 } else { 0u64 })
+    /// The command word that names this code (`optimize = false`) or its optimized form ([`Self::from_cmd_effective`]).
+    pub const fn pack_cmd(self, optimize: bool) -> u64 {
+        (if optimize { 1u64 } else { 0u64 })
             | ((self.on_settle as u64) << 8)
             | ((self.on_close as u64) << 16)
             | ((self.on_spend as u64) << 24)
             | ((self.on_expired as u64) << 32)
     }
 
+    /// The code a command word asks for: the one it names, or under mode `1` that one with an iterated spend made a batched
+    /// one and an expired tab refused.
     pub fn from_cmd_effective(cmd_word: u64) -> Option<Self> {
         let op = cmd_word & 0xFF;
         let s = UpgradeAct::from_u8(((cmd_word >> 8) & 0xFF) as u8)?;
@@ -5672,6 +5714,15 @@ impl UpgradeCode {
             }
             _ => None,
         }
+    }
+
+    /// The goal `head (Code.mk aS aE aN aX)` about this code.
+    pub fn statement(self, head: u64) -> Reflection {
+        let acts = [self.on_settle, self.on_close, self.on_spend, self.on_expired];
+        let code = acts.into_iter().fold(expr_const_hash(UPGRADE_CODE_MK_ID, true), |f, act| {
+            expr_app_hash(f, expr_const_hash(UPGRADE_ACT_IDS[act as usize], true), true)
+        });
+        Reflection { former: head, args: vec![code] }
     }
 }
 
@@ -5723,35 +5774,26 @@ pub fn upgrade_ctor_set() -> BTreeSet<u64> {
     s
 }
 
-/// Attach `R_15: reflect_upgrade` to a converted `UpgradeFloor` [`ZoleanWitness`].
+/// Reflect the goal of `wit` as `floor_head_id` applied to the code that `cmd_word` asks for. The run traps when the goal is another.
 pub fn attach_upgrade_reflection(
     wit: &mut ZoleanWitness,
     cmd_word: u64,
     floor_head_id: u64,
 ) -> Result<(), ZoleanError> {
-    let goal_idx = wit.goal_expr_idx;
-    let code_idx = match wit.exprs.get(goal_idx as usize) {
-        Some(ZoleanExprKind::App(_, arg)) => *arg,
-        _ => return Err(ZoleanError::InvalidWitness("goal is not App(FloorStatement, code)".into())),
-    };
-    wit.reflect = Some(ReflectUpgradeInput {
-        cmd_word,
-        code_expr_idx: code_idx,
-        goal_expr_idx: goal_idx,
-        floor_head_id,
-        code_mk_id: UPGRADE_CODE_MK_ID,
-        act_ids: UPGRADE_ACT_IDS,
-    });
+    let code = UpgradeCode::from_cmd_effective(cmd_word)
+        .ok_or_else(|| ZoleanError::InvalidWitness("malformed upgrade command".into()))?;
+    wit.reflect = Some(code.statement(floor_head_id));
     Ok(())
 }
 
-/// Host execution gate for `UpgradeFloor` that ONLY executes synthesized/upgraded `UpgradeCode`
-/// after verifying a hiding `.zolean` reflection certificate against the pinned 48-byte
-/// `expected_env_root` and expected `FloorStatement` goal digest!
+/// Host execution gate for `UpgradeFloor`: it runs an [`UpgradeCode`] only after verifying a reflected certificate of
+/// `FloorStatement` about that code, in the environment it was given.
 #[derive(Clone, Debug)]
 pub struct UpgradeFloorGate {
     pub expected_env_root: BinDigest,
-    pub admitted_goal_hashes: BTreeMap<UpgradeCode, BinDigest>,
+    /// The statement former, and the codes a certificate may be about.
+    pub floor_head_id: u64,
+    pub admitted: Vec<UpgradeCode>,
 }
 
 impl UpgradeFloorGate {
@@ -5761,26 +5803,14 @@ impl UpgradeFloorGate {
         profile: BinZkProfile,
         target: BinTarget,
     ) -> Result<UpgradeCode, ZoleanError> {
-        if cert.domain != ZoleanDomain::ZkLean {
-            return Err(ZoleanError::UpgradeRefused("wrong certificate domain"));
-        }
-        let ZoleanEntryMode::ReflectedUpgrade { cmd_word } = cert.entry_mode else {
-            return Err(ZoleanError::UpgradeRefused("certificate did not run R_15 reflect_upgrade"));
-        };
-        if cert.env_root != self.expected_env_root {
-            return Err(ZoleanError::UpgradeRefused("48B EnvRoot does not match pinned UpgradeFloor"));
-        }
-        let effective_code = UpgradeCode::from_cmd_effective(cmd_word)
-            .ok_or(ZoleanError::UpgradeRefused("malformed reflection cmd_word"))?;
-        let expected_goal = self
-            .admitted_goal_hashes
-            .get(&effective_code)
-            .ok_or(ZoleanError::UpgradeRefused("synthesized code does not inhabit FloorStatement"))?;
-        if cert.goal_expr_hash != *expected_goal {
-            return Err(ZoleanError::UpgradeRefused("goal_expr_hash does not match FloorStatement(effective_code)"));
-        }
-        cert.verify_closed(&self.expected_env_root, expected_goal, profile, target)?;
-        Ok(effective_code)
+        let (code, goal) = self
+            .admitted
+            .iter()
+            .map(|&code| (code, code.statement(self.floor_head_id)))
+            .find(|(_, goal)| goal.goal_hash() == cert.goal_expr_hash)
+            .ok_or(ZoleanError::UpgradeRefused("the goal is FloorStatement of no admitted code"))?;
+        cert.verify_reflected(&self.expected_env_root, &goal, profile, target)?;
+        Ok(code)
     }
 
     pub fn verify_and_execute_step(

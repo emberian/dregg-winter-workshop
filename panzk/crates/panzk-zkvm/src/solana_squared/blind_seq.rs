@@ -770,7 +770,8 @@ pub struct Member {
     master: Master,
     /// Its schedule, which is public.
     epoch: Epoch,
-    key: SigningKey,
+    /// `None` once the epoch is over.
+    key: Option<SigningKey>,
     votes: Vec<u8>,
     stands: BTreeMap<u64, Stand>,
 }
@@ -797,7 +798,7 @@ impl Member {
             rounds,
             master,
             epoch,
-            key,
+            key: Some(key),
             votes: votes.bytes().to_vec(),
             stands: BTreeMap::new(),
         })
@@ -881,9 +882,9 @@ impl Member {
 
     /// Sign everything the member votes on now, for any instances and sequence numbers, by one signature.
     pub fn sign(&self, ballots: &[Ballot]) -> Vec<Vote> {
-        let Some(tree) = Tree::new(ballots.iter().map(Ballot::leaf).collect()) else { return Vec::new() };
+        let (Some(tree), Some(key)) = (Tree::new(ballots.iter().map(Ballot::leaf).collect()), &self.key) else { return Vec::new() };
         let signed = Tick { member: self.index, count: ballots.len() as u32, root: tree.root() };
-        let signature = self.key.sign(VOTE_CTX, &signed.digest());
+        let signature = key.sign(VOTE_CTX, &signed.digest());
         let vote = |(i, b): (usize, &Ballot)| Vote { ballot: *b, signed, path: tree.path(i as u32).expect("a leaf"), signature: signature.clone() };
         ballots.iter().enumerate().map(vote).collect()
     }
@@ -909,6 +910,12 @@ impl Member {
             self.master.puncture_lane(Lane { round, ..batch.lane }.tag()?);
         }
         Ok(r)
+    }
+
+    /// The epoch is over: erase every key of it. The member votes on nothing and releases nothing after this.
+    pub fn close(&mut self) {
+        self.master.puncture_epoch(u64::from_le_bytes(self.instance[..8].try_into().expect("8 bytes")), self.roster_epoch);
+        self.key = None;
     }
 
     /// The member's index in the roster.

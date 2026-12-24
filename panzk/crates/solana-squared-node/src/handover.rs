@@ -1,0 +1,188 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//! The end of a committee member's epoch.
+//!
+//! All that a member keeps secret for an epoch, the key of its votes and the seeds of its tickets and of slot encryption, is made of one seed in one file. A committee hands
+//! a vault over to the next by a quorum's signatures of the next one's entry ([`Handoff`]). A member gives its signature by [`close`] alone, and in this order: the entry it
+//! signs is durable ([`Records`]); the seed is written over and gone; it signs. So of the members whose signatures made the hand-over, none that kept to this can vote, or open
+//! an order, of the epoch that is over: whoever takes their machines afterwards finds nothing. A stop anywhere on the way leaves either the seed and no promise, or a
+//! promise that the next [`Closed::open`] finishes.
+//!
+//! A member signs one entry an epoch. It signs none while L1 may still settle a batch that it signed the header of: then the entry would name another last batch than L1 has,
+//! and the committee would be gone with nobody after it.
+//!
+//! The Ed25519 key by which L1 and the roster know the member stays: it is not of an epoch.
+
+use std::path::Path;
+
+use dsig_solana_wire::bridge_vault::{HANDOFF_BYTES, HANDOFF_TAG, Handoff};
+use dsig_solana_wire::keccak::HostKeccak256;
+use ed25519_dalek::{Signer as _, SigningKey};
+
+use crate::config::{NetworkManifest, RoleConfig, load_ed25519_signing_key};
+use crate::durable::{Records, forget};
+use crate::l1::L1VaultSnapshot;
+use crate::wal::{ReplayState, Wal};
+
+pub fn entry(b: &[u8]) -> Option<Handoff> {
+    let b: &[u8; HANDOFF_BYTES] = b.try_into().ok()?;
+    let rest = b.strip_prefix(HANDOFF_TAG)?;
+    Some(Handoff::from_body(rest[..32].try_into().expect("32 bytes"), rest[32..].try_into().expect("its length")))
+}
+
+/// The epochs of one member that are over.
+pub struct Closed(Records);
+
+fn why(e: std::io::Error) -> String {
+    format!("the end of an epoch: {e}")
+}
+
+impl Closed {
+    /// The records in the directory of a node, whose log is held.
+    pub fn open(dir: &Path) -> Result<Self, String> {
+        Records::open(&dir.join("closed")).map(Closed).map_err(why)
+    }
+
+    fn name(now: &Handoff) -> String {
+        format!("{}-{}", hex::encode(now.instance), now.epoch)
+    }
+
+    /// The entry that the member closed the epoch of `now` with. What a stop left of the epoch's `seed` is gone after this.
+    pub fn next(&self, now: &Handoff, seed: Option<&Path>) -> Result<Option<Handoff>, String> {
+        let Some(b) = self.0.get(&Self::name(now)).map_err(why)? else { return Ok(None) };
+        seed.map_or(Ok(()), forget).map_err(why)?;
+        entry(&b).map(Some).ok_or_else(|| "the end of an epoch: not an entry".into())
+    }
+
+    /// The epoch of `now` is over, and `next` is what came after it. Its seed is gone when this returns.
+    pub fn close(&mut self, now: &Handoff, next: &Handoff, seed: Option<&Path>) -> Result<(), String> {
+        match self.next(now, seed)? {
+            Some(was) if was == *next => Ok(()),
+            Some(_) => Err("this member has closed the epoch with another committee's entry".into()),
+            None => {
+                self.0.put(&Self::name(now), &next.to_bytes()).map_err(why)?;
+                seed.map_or(Ok(()), forget).map_err(why)
+            }
+        }
+    }
+}
+
+/// What a vault on L1 has: its committee, how many batches have settled, and the digest of the last.
+#[derive(Clone, Copy)]
+struct Above {
+    roster: Handoff,
+    seq: u64,
+    last_batch: [u8; 32],
+}
+
+/// Whether a member that said `said` may sign that `next` comes after `now`.
+fn may_close(now: &Handoff, next: &Handoff, l1: &Above, said: &ReplayState) -> Result<(), String> {
+    if l1.roster != *now {
+        return Err("L1 has another committee than this member's".into());
+    }
+    if !now.followed_by(&HostKeccak256, next, &l1.last_batch) {
+        return Err("not an entry that L1 would take after its last settled batch".into());
+    }
+    match said.committee_header_sigs.last_key_value() {
+        Some((seq, _)) if *seq >= l1.seq => Err(format!("this member signed the header of batch {seq}, which L1 may still settle: hand over when it has")),
+        _ => Ok(()),
+    }
+}
+
+/// End the epoch of the member of `cfg`, whose node is down, and sign that `next` comes after it. Asked again it signs the same again.
+pub fn close(cfg: &RoleConfig, m: &NetworkManifest, next: &Handoff, l1: &L1VaultSnapshot) -> Result<[u8; 64], String> {
+    // Who holds the log is the only one that speaks for the member.
+    let (_wal, records) = Wal::open(&cfg.wal_dir).map_err(|e| e.to_string())?;
+    let (now, seed) = (m.handoff()?, cfg.member_master_seed_file.as_deref().ok_or("not a member of a committee: no member_master_seed_file")?);
+    let key = load_ed25519_signing_key(cfg.secret_key_file.as_ref().ok_or("this role needs secret_key_file")?)?;
+    let l1 = Above { roster: l1.roster.to_handoff()?, seq: l1.seq, last_batch: l1.last_batch };
+    sign(&mut Closed::open(&cfg.wal_dir)?, &now, next, &l1, &ReplayState::from_records(&records), seed, &key)
+}
+
+fn sign(closed: &mut Closed, now: &Handoff, next: &Handoff, l1: &Above, said: &ReplayState, seed: &Path, key: &SigningKey) -> Result<[u8; 64], String> {
+    if closed.next(now, Some(seed))?.is_none() {
+        may_close(now, next, l1, said)?;
+    }
+    closed.close(now, next, Some(seed))?;
+    Ok(key.sign(&next.to_bytes()).to_bytes())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::durable::Step;
+    use crate::wal::WalRecord;
+    use dsig_solana_wire::bridge_vault::HEADER_BYTES;
+
+    fn now() -> Handoff {
+        Handoff { instance: [7; 32], epoch: 4, prev_entry: [1; 32], prev_closing_batch: [2; 32], members_root: [3; 32], committee_size: 4, fault_bound: 1, quorum: 3 }
+    }
+
+    fn after(now: &Handoff, members: u8, closing: [u8; 32]) -> Handoff {
+        Handoff { epoch: now.epoch + 1, prev_entry: now.digest(&HostKeccak256), prev_closing_batch: closing, members_root: [members; 32], ..*now }
+    }
+
+    fn vault(roster: &Handoff, seq: u64, last_batch: [u8; 32]) -> Above {
+        Above { roster: *roster, seq, last_batch }
+    }
+
+    fn signed(upto: u64) -> ReplayState {
+        ReplayState::from_records(&(0..upto).map(|seq| WalRecord::CommitteeHeaderSig { seq, header_bytes: [0; HEADER_BYTES], signature: [0; 64] }).collect::<Vec<_>>())
+    }
+
+    /// Wherever the machine stops: no signature of the next entry is out while the seed is there, one entry has the member's signature, and it can be had again.
+    #[test]
+    fn no_signature_while_the_seed_is_there() {
+        let key = SigningKey::from_bytes(&[5; 32]);
+        let (now, l1) = (now(), vault(&now(), 6, [9; 32]));
+        let (next, other) = (after(&now, 8, [9; 32]), after(&now, 6, [9; 32]));
+        for step in Step::ALL {
+            let dir = tempfile::tempdir().unwrap();
+            let seed = dir.path().join("master.key");
+            std::fs::write(&seed, [0x5E; 65]).unwrap();
+            // Another name of the file shows what became of its bytes.
+            let bytes = dir.path().join("bytes");
+            std::fs::hard_link(&seed, &bytes).unwrap();
+            let gone = || !seed.exists() && std::fs::read(&bytes).unwrap() == [0; 65];
+            let mut c = Closed::open(dir.path()).unwrap();
+            c.0.stop_after(step);
+            assert!(sign(&mut c, &now, &next, &l1, &signed(6), &seed, &key).is_err());
+            assert!(!gone(), "it stopped before");
+            drop(c);
+            let mut c = Closed::open(dir.path()).unwrap();
+            let promised = c.next(&now, Some(&seed)).unwrap();
+            let was = ![Step::Written, Step::Linked].contains(&step);
+            assert_eq!((promised.is_some(), gone()), (was, was), "{step:?}");
+            // It may still give its word to another only where it gave none.
+            let to_other = sign(&mut c, &now, &other, &l1, &signed(6), &seed, &key);
+            assert_eq!(to_other.is_ok(), promised.is_none(), "{step:?}");
+            assert!(gone());
+            let to_next = sign(&mut c, &now, &next, &l1, &signed(6), &seed, &key);
+            assert!(to_next.is_ok() != to_other.is_ok());
+            // And again, also when L1 has gone on.
+            let kept = if to_next.is_ok() { next } else { other };
+            let again = sign(&mut c, &now, &kept, &vault(&kept, 7, [4; 32]), &signed(6), &seed, &key).unwrap();
+            assert_eq!(Ok(again), to_next.or(to_other));
+            assert!(panzk_zkvm::solana_squared::operator::signed_by(&key.verifying_key().to_bytes(), &kept.to_bytes(), &again));
+        }
+    }
+
+    #[test]
+    fn a_member_waits_for_what_it_signed() {
+        let (now, key) = (now(), SigningKey::from_bytes(&[5; 32]));
+        let dir = tempfile::tempdir().unwrap();
+        let seed = dir.path().join("master.key");
+        std::fs::write(&seed, [0x5E; 65]).unwrap();
+        let mut c = Closed::open(dir.path()).unwrap();
+        let next = after(&now, 8, [9; 32]);
+        let mut refused = |next: &Handoff, l1: &Above, upto| sign(&mut c, &now, next, l1, &signed(upto), &seed, &key).unwrap_err();
+        assert!(refused(&next, &vault(&now, 6, [9; 32]), 7).contains("batch 6"), "L1 may still settle batch 6");
+        assert!(refused(&next, &vault(&now, 7, [8; 32]), 7).contains("not an entry"), "L1 has settled another batch since");
+        assert!(refused(&Handoff { quorum: 2, ..next }, &vault(&now, 6, [9; 32]), 6).contains("not an entry"));
+        assert!(refused(&next, &vault(&next, 6, [9; 32]), 6).contains("another committee"));
+        assert!(seed.exists());
+        sign(&mut c, &now, &next, &vault(&now, 6, [9; 32]), &signed(6), &seed, &key).unwrap();
+        assert!(!seed.exists() && entry(&next.to_bytes()) == Some(next) && entry(&next.to_bytes()[1..]).is_none());
+        // The epoch after is another one.
+        assert!(c.next(&next, None).unwrap().is_none());
+    }
+}

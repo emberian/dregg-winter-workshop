@@ -7,7 +7,8 @@ use std::collections::BTreeSet;
 
 use dsig_binfield::BinTarget;
 use dsig_field::rng::XofRng;
-use panzk_zkvm::floor_checker::{ZkLeanFace, floor_statement_goal_hash};
+use panzk_zkvm::floor_checker::ZkLeanFace;
+use panzk_zkvm::zolean_statement::goal_hash;
 use panzk_zkvm::ratchet_floor::{Measure, RatchetError, RatchetGate, RatchetInterface};
 use panzk_zkvm::vk_refine::{CircuitDesc, Gate, Wire, compile_circuit};
 use panzk_zkvm::vk_registry::VkAdmitError;
@@ -81,7 +82,7 @@ fn the_way_back_to_more_rows_is_not_taken() {
     let (slow, fast) = interface().step_of_statement(&statement("zklean_ratchet_steps")).unwrap();
     let mut gate = RatchetGate::reduced_for_testing(interface(), fast.clone());
     let cert = prove(&gate, &weak_env, "zklean_ratchet_regress_weak");
-    let goal = floor_statement_goal_hash(weak.head, &weak.statement_code_pub(&words).unwrap(), &BTreeSet::new()).unwrap();
+    let goal = goal_hash(weak.head, &weak.statement_code_pub(&words).unwrap(), &BTreeSet::new());
     ZoleanCert::from_bytes(&cert).unwrap().verify_closed(&weak_env.env_root, &goal, gate.profile(), BinTarget::Qrom128).expect("it is a proof");
 
     assert!(gate.admit_statement(&words, &cert).is_err(), "a statement over another interface");

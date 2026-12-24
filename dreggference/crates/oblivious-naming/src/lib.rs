@@ -3982,7 +3982,13 @@ impl PetnameBook {
 mod tests {
     use super::*;
     use dregg_onion::hornet::{ClientCircuit, RelayNode, HOPS, SURB_E2E_TAG_LEN};
+    #[cfg(feature = "attested")]
+    use dsig_dark_coord::gate_slot::{GateSlot, Tag};
+    #[cfg(feature = "attested")]
+    use dsig_dark_coord::sec_gated_release::{GateCondition, GateReleaseError};
     use panzk_passkey::prf_custody::FaceIdPrfCustody;
+    #[cfg(feature = "attested")]
+    use panzk_passkey::prf_custody::NoteDiscoveryEnvelope;
 
     fn test_onion_surb(seed_byte: u8) -> Vec<u8> {
         let base = 100u32 + (seed_byte as u32) * 10;

@@ -54,6 +54,22 @@ pub struct ShieldedKey {
     pub floor: u64,
     /// Slots of a nullifier epoch (`super::routed_nullifiers`).
     pub epoch_slots: u64,
+    /// How a note leaves once the ledger has ended.
+    pub out: WayOut,
+}
+
+/// How a note leaves an account whose ledger has ended and whose vault on Solana is frozen: its owner shows the vault a spend, proved for
+/// the slab verifier there (`dsig_solana_wire::note_out`, Lean `PanZk.Zkvm.ShieldedFrozenExit`). The vault reads these from the key, and takes
+/// no other program's word. Whoever holds notes under a key checks them: the program is the verifier, and the digest is the spend circuit's
+/// ([`SPEND_KEY_SBF`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WayOut {
+    /// The address of the verifier program.
+    pub verifier: Hash,
+    /// The digest that program seals the spend circuit's key under.
+    pub key: Hash,
+    /// The least tier of a proof, by the verifier's number: 1 for `Everyday80`, 2 for `Standard128`.
+    pub tier: u8,
 }
 
 /// The nullifiers' ladder of every shielded account (`shielded_amm::LADDER`): runs of up to `2^8` epochs, blocks of up to `2^16`
@@ -82,14 +98,32 @@ pub const CIRCUITS: [Digest; 2] = [
     ],
 ];
 
+impl WayOut {
+    /// By the verifier program at `verifier`, under the spend circuit's key, at `tier` or above.
+    pub fn by(verifier: Hash, tier: u8) -> Self {
+        WayOut { verifier, key: SPEND_KEY_SBF, tier }
+    }
+}
+
+/// The digest that the slab verifier on Solana seals the spend circuit's key under ([`WayOut::key`]), for who holds no circuit. The tests of
+/// `shielded_amm` hold it against the circuit.
+pub const SPEND_KEY_SBF: Hash = [0; 32];
+
 impl ShieldedKey {
-    /// The key's digest, for the digests of the spend circuit and the clearing circuit.
-    pub fn digest_of(&self, circuits: [&Digest; 2]) -> Digest {
-        let w: Vec<u8> = [self.asset, self.slack[0], self.slack[1], self.floor, self.epoch_slots, LADDER_LEVELS as u64, LADDER_DEPTH as u64, NEAR, SPREAD]
+    /// What the key's digest is of, in order, for the digests of the spend circuit and the clearing circuit: those two, the pool, nine words,
+    /// and the way out. A frozen vault is shown these (`dsig_solana_wire::note_out::KEY`).
+    pub fn parts(&self, circuits: [&Digest; 2]) -> [Vec<u8>; 5] {
+        let w = [self.asset, self.slack[0], self.slack[1], self.floor, self.epoch_slots, LADDER_LEVELS as u64, LADDER_DEPTH as u64, NEAR, SPREAD]
             .iter()
             .flat_map(|w| w.to_le_bytes())
             .collect();
-        digest50(b"solana-squared.vk.shielded/v3", &[circuits[0], circuits[1], &self.pool, &w])
+        let way = [&self.out.verifier[..], &self.out.key, &[self.out.tier]].concat();
+        [circuits[0].to_vec(), circuits[1].to_vec(), self.pool.to_vec(), w, way]
+    }
+
+    /// The key's digest, for the digests of the spend circuit and the clearing circuit.
+    pub fn digest_of(&self, circuits: [&Digest; 2]) -> Digest {
+        digest50(b"solana-squared.vk.shielded/v4", &self.parts(circuits).each_ref().map(|p| &p[..]))
     }
 
     /// The nullifier epoch of a slot.

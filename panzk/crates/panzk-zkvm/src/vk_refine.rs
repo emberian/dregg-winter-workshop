@@ -208,6 +208,27 @@ const CTORS: [(Ctor, &str, usize); 27] = [
 const NAMESPACE: &str = "PanZk.ZkLean.VkRefinement.";
 const BITS: &str = "PanZk.ZkLean.VaultFloor.";
 
+/// The ids of an interface's constants by name, from its `ZLNAMES` text.
+pub(crate) fn zlnames(text: &str) -> Result<BTreeMap<&str, u64>, VkError> {
+    let mut lines = text.lines();
+    if lines.next() != Some("ZLNAMES 1") {
+        return Err(VkError::Names("header"));
+    }
+    let count: usize = lines.next().and_then(|l| l.parse().ok()).ok_or(VkError::Names("count"))?;
+    let (mut by_name, mut seen) = (BTreeMap::new(), BTreeSet::new());
+    for line in lines {
+        let (name, id) = line.rsplit_once(' ').ok_or(VkError::Names("line"))?;
+        let id: u64 = id.parse().map_err(|_| VkError::Names("id"))?;
+        if by_name.insert(name, id).is_some() || !seen.insert(id) {
+            return Err(VkError::Names("a name or an id twice"));
+        }
+    }
+    if by_name.len() != count {
+        return Err(VkError::Names("count"));
+    }
+    Ok(by_name)
+}
+
 /// The ZkLean ids of the constructors of a claim, from the `ZLNAMES` text of an interface.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct VkNames {
@@ -233,22 +254,7 @@ impl VkNames {
     }
 
     fn read(text: &str, needed: impl Fn(Ctor) -> bool) -> Result<Self, VkError> {
-        let mut lines = text.lines();
-        if lines.next() != Some("ZLNAMES 1") {
-            return Err(VkError::Names("header"));
-        }
-        let count: usize = lines.next().and_then(|l| l.parse().ok()).ok_or(VkError::Names("count"))?;
-        let (mut by_name, mut seen) = (BTreeMap::new(), BTreeSet::new());
-        for line in lines {
-            let (name, id) = line.rsplit_once(' ').ok_or(VkError::Names("line"))?;
-            let id: u64 = id.parse().map_err(|_| VkError::Names("id"))?;
-            if by_name.insert(name, id).is_some() || !seen.insert(id) {
-                return Err(VkError::Names("a name or an id twice"));
-            }
-        }
-        if by_name.len() != count {
-            return Err(VkError::Names("count"));
-        }
+        let by_name = zlnames(text)?;
         let mut ids = [None; CTORS.len()];
         for (slot, (ctor, name, _)) in ids.iter_mut().zip(CTORS) {
             let id = if name.starts_with("Nat.") { by_name.get(name) } else { by_name.get(format!("{NAMESPACE}{name}").as_str()) };
@@ -735,6 +741,31 @@ impl CircuitDesc {
             }
         }
         b
+    }
+
+    /// The circuit whose [`Self::code`] is `b`.
+    pub fn from_code(b: &[u8]) -> Option<Self> {
+        let (rows, gates) = b.split_first_chunk()?;
+        let n = |b: &[u8]| Some(u64::from_le_bytes(b.try_into().ok()?));
+        let wire = |w: &[u8]| {
+            Some(match (w[0], n(&w[1..])?) {
+                (0, 0) => Wire::Inp,
+                (1, 0) => Wire::Out,
+                (2, i) => Wire::Wit(i),
+                (3, n) => Wire::Lit(n),
+                _ => return None,
+            })
+        };
+        let (gates, rest) = gates.as_chunks::<28>();
+        let gate = |g: &[u8; 28]| {
+            let of = (wire(&g[1..10])?, wire(&g[10..19])?, wire(&g[19..])?);
+            match g[0] {
+                0 => Some(Gate::Add(of.0, of.1, of.2)),
+                1 => Some(Gate::Mul(of.0, of.1, of.2)),
+                _ => None,
+            }
+        };
+        rest.is_empty().then(|| Some(CircuitDesc { rows: u64::from_le_bytes(*rows), gates: gates.iter().map(gate).collect::<Option<_>>()? }))?
     }
 
     /// The digest of [`Self::code`].

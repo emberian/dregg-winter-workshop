@@ -14,7 +14,7 @@
 //! **A statement** over the floor is a closed constructor term `code` whose goal is
 //! `FloorStatement code`, identified by its deterministic **code commitment** ([`code_commitment`])
 //! and canonical 48-byte `.zolean` goal digest (`goal_hash`). When the floor enables reflection
-//! (`ZkLeanFloor::upgrade_gate`), proving runs `R_15: reflect_upgrade` enforcing `isCtorNF == 1`
+//! (`ZkLeanFloor::upgrade_gate`), proving runs `R_15: reflect_goal`, which checks that the code is a constructor normal form,
 //! and verification delegates directly to [`UpgradeFloorGate::verify_and_install`].
 //!
 //! **What binds the code to the proof.** Every method of a certified table names the circuit
@@ -24,7 +24,7 @@
 //! code, the regression, a statement of another floor) does not verify against it, and a table
 //! naming code no admitted statement is about is refused.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 
 use crate::bushel_host::{Digest50, FloorChecker, MethodEntry, digest50, table_digest};
 use crate::floor_hol::HolGateStatement;
@@ -33,7 +33,7 @@ use crate::zklean::{ZkLeanError, ZkLeanTables, parse_zlpub};
 use crate::zolean::{
     HolographicEnv, UPGRADE_ACT_IDS, UPGRADE_CODE_MK_ID, UPGRADE_FLOOR_HEAD_ID, UpgradeAct,
     UpgradeCode, UpgradeFloorGate, ZoleanCert, ZoleanDomain, ZoleanEntryMode, ZoleanError,
-    ZoleanExprKind, ZoleanLevelKind, ZoleanProof, ZoleanWitness, attach_upgrade_reflection,
+    ZoleanProof, ZoleanWitness, attach_upgrade_reflection,
     upgrade_ctor_set, zkhol_semvm_program, zklean_semvm_program,
 };
 use dsig_binfield::{BinDigest, BinTarget, BinZkProfile};
@@ -132,87 +132,6 @@ pub fn code_commitment(code: &CodeTerm) -> Digest50 {
     digest50(b"bushel.floor.zklean.code", &[&b])
 }
 
-/// Compute the canonical 48-byte `.zolean` goal digest for `App(Const(head, []), code)`.
-pub fn floor_statement_goal_hash(
-    head: u64,
-    code: &CodeTerm,
-    ctor_const_ids: &BTreeSet<u64>,
-) -> Result<BinDigest, ZoleanError> {
-    fn max_lvl(t: &CodeTerm) -> u64 {
-        match t {
-            CodeTerm::Const(_, us) => us.iter().copied().max().unwrap_or(0),
-            CodeTerm::App(f, a) => max_lvl(f).max(max_lvl(a)),
-        }
-    }
-    let max_v = max_lvl(code) as usize;
-    let mut levels = Vec::with_capacity(max_v + 4);
-    levels.push(ZoleanLevelKind::Zero);
-    for i in 0..max_v {
-        levels.push(ZoleanLevelKind::Succ(i as u32));
-    }
-    let nil_ulst = levels.len() as u32;
-    levels.push(ZoleanLevelKind::ListNil);
-
-    let mut exprs = Vec::new();
-    let head_idx = exprs.len() as u32;
-    exprs.push(ZoleanExprKind::Const {
-        const_id: head,
-        ulst: nil_ulst,
-        is_ctor_nf: ctor_const_ids.contains(&head),
-        ctor_env_idx: None,
-    });
-
-    fn lower(
-        t: &CodeTerm,
-        nil_ulst: u32,
-        ctor_const_ids: &BTreeSet<u64>,
-        levels: &mut Vec<ZoleanLevelKind>,
-        exprs: &mut Vec<ZoleanExprKind>,
-    ) -> u32 {
-        match t {
-            CodeTerm::Const(cid, us) => {
-                let mut ulst = nil_ulst;
-                for &u in us.iter().rev() {
-                    let id = levels.len() as u32;
-                    levels.push(ZoleanLevelKind::ListCons(u as u32, ulst));
-                    ulst = id;
-                }
-                let idx = exprs.len() as u32;
-                exprs.push(ZoleanExprKind::Const {
-                    const_id: *cid,
-                    ulst,
-                    is_ctor_nf: us.is_empty() && ctor_const_ids.contains(cid),
-                    ctor_env_idx: None,
-                });
-                idx
-            }
-            CodeTerm::App(f, a) => {
-                let fi = lower(f, nil_ulst, ctor_const_ids, levels, exprs);
-                let ai = lower(a, nil_ulst, ctor_const_ids, levels, exprs);
-                let idx = exprs.len() as u32;
-                exprs.push(ZoleanExprKind::App(fi, ai));
-                idx
-            }
-        }
-    }
-
-    let code_idx = lower(code, nil_ulst, ctor_const_ids, &mut levels, &mut exprs);
-    let goal_idx = exprs.len() as u32;
-    exprs.push(ZoleanExprKind::App(head_idx, code_idx));
-
-    let wit = ZoleanWitness {
-        levels,
-        exprs,
-        facts: Vec::new(),
-        goal_fact_idx: 0,
-        goal_expr_idx: goal_idx,
-        bus_ports: Vec::new(),
-        nat_env_idx: None,
-        reflect: None,
-    };
-    wit.compute_goal_hash()
-}
-
 /// The term of public expression entry `h` (`ew`: entries of `10` words, `lw`: level entries of
 /// `4` words, the value at word `3`), when it is built from constants and applications only, each
 /// child at a smaller handle.
@@ -277,6 +196,16 @@ impl ZkLeanFace {
     /// Build the canonical 48-byte [`HolographicEnv`] for all declarations in this `ZLFACE`.
     pub fn holographic_env(&self, ctor_const_ids: &BTreeSet<u64>) -> Result<HolographicEnv, ZoleanError> {
         HolographicEnv::from_zlface_tables(&self.l, &self.e, &self.f, ctor_const_ids)
+    }
+
+    /// The environment of this interface, if it is the one whose root Lean computed under `name`
+    /// ([`crate::zolean_statement::GENESIS`]). A receiver pins that root; the table is what a prover opens.
+    pub fn genesis_env(&self, name: &str, ctor_const_ids: &BTreeSet<u64>) -> Result<HolographicEnv, ZoleanError> {
+        let env = self.holographic_env(ctor_const_ids)?;
+        if crate::zolean_statement::env_root(name, ctor_const_ids) != Some(env.env_root) {
+            return Err(ZoleanError::InvalidWitness(crate::zolean_statement::not_genesis(name, ctor_const_ids)));
+        }
+        Ok(env)
     }
 
     /// Decode the code of a statement from its `ZLPUB` public words `pub_io` over this interface
@@ -429,7 +358,7 @@ impl ZkLeanFloor {
     }
 
     /// The floor of the `ZLFACE` interface `face` with explicit constructor constants (for
-    /// `isCtorNF == 1` reflection checks) and optional `R_15: reflect_upgrade` head constant.
+    /// `isCtorNF == 1` reflection checks) and optional `R_15: reflect_goal` head constant.
     pub fn with_ctors(
         face: &str,
         ctor_const_ids: BTreeSet<u64>,
@@ -492,8 +421,7 @@ impl ZkLeanFloor {
         if self.statement(&commitment).is_some() {
             return Err(ZkLeanError::Artifact("a statement about this code is already admitted"));
         }
-        let goal_hash = floor_statement_goal_hash(face.head, &code, &self.ctor_const_ids)
-            .map_err(|_| ZkLeanError::Artifact("cannot hash goal statement"))?;
+        let goal_hash = crate::zolean_statement::goal_hash(face.head, &code, &self.ctor_const_ids);
         let upgrade_code = code.to_upgrade_code();
         self.statements.push(ZkLeanStatement {
             code,
@@ -506,7 +434,7 @@ impl ZkLeanFloor {
     }
 
     /// The pinned floor of `PanZk.ZkLean.UpgradeFloor` on universal `zklean_semvm.sembook` +
-    /// [`UpgradeFloorGate`] (`R_15: reflect_upgrade`), admitting its two pinned statements: the
+    /// [`UpgradeFloorGate`] (`R_15: reflect_goal`), admitting its two pinned statements: the
     /// new code (`floor_upgraded`) and the floor's own code (`floor_self`).
     pub fn upgrade_gate() -> Result<Self, ZkLeanError> {
         use crate::zklean::{
@@ -522,6 +450,9 @@ impl ZkLeanFloor {
             return Err(ZkLeanError::Artifact("the upgrade statement does not match its pin"));
         }
         let mut f = Self::with_ctors(FLOOR_FACE, upgrade_ctor_set(), Some(UPGRADE_FLOOR_HEAD_ID))?;
+        if crate::zolean_statement::env_root("floor", &f.ctor_const_ids) != Some(f.env.env_root) {
+            return Err(ZkLeanError::Artifact("the floor's environment is not the one whose root Lean computed"));
+        }
         f.admit_pub_io(parse_zlpub(UPGRADE_PUB)?)?;
         f.admit_pub_io(parse_zlpub(FLOORREF_PUB)?)?;
         Ok(f)
@@ -529,16 +460,10 @@ impl ZkLeanFloor {
 
     /// Construct the [`UpgradeFloorGate`] corresponding to this floor when reflection is enabled.
     pub fn upgrade_floor_gate(&self) -> Option<UpgradeFloorGate> {
-        self.reflect_floor_head?;
-        let mut admitted_goal_hashes = BTreeMap::new();
-        for s in &self.statements {
-            if let Some(uc) = s.upgrade_code {
-                admitted_goal_hashes.insert(uc, s.goal_hash);
-            }
-        }
         Some(UpgradeFloorGate {
             expected_env_root: self.env.env_root,
-            admitted_goal_hashes,
+            floor_head_id: self.reflect_floor_head?,
+            admitted: self.statements.iter().filter_map(|s| s.upgrade_code).collect(),
         })
     }
 

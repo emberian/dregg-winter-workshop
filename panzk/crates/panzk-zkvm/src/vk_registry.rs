@@ -32,7 +32,8 @@ use dsig_realcrypto::sha256::sha256;
 use dsig_slab::SlabCircuitProof;
 
 use crate::bushel_host::{Digest50, digest50};
-use crate::floor_checker::{CodeTerm, FLOOR_PROFILE, ZkLeanFace, floor_statement_goal_hash};
+use crate::floor_checker::{CodeTerm, FLOOR_PROFILE, ZkLeanFace};
+use crate::zolean_statement::goal_hash;
 use crate::vk_refine::{CanonProg, CircuitDesc, CompiledVk, VkCost, VkError, VkNames, compile_vk};
 use crate::zklean::ZkLeanError;
 use crate::zolean::{HolographicEnv, ZoleanCert, ZoleanDomain, ZoleanEntryMode, ZoleanError, ZoleanProof};
@@ -102,8 +103,8 @@ impl VkInterface {
         }
         let claim_mk = id_of(names, CLAIM_MK).ok_or(VkAdmitError::Interface("no Claim.mk"))?;
         let env = parsed
-            .holographic_env(&BTreeSet::new())
-            .map_err(|_| VkAdmitError::Interface("the interface has no environment root"))?;
+            .genesis_env("vkrefine", &BTreeSet::new())
+            .map_err(|_| VkAdmitError::Interface("the interface is not the environment whose root Lean computed"))?;
         Ok(VkInterface {
             face: parsed,
             env,
@@ -146,7 +147,7 @@ impl VkInterface {
 
     /// The goal digest of `VkAdmits claim`, as every `.zolean` proof of it carries.
     pub fn goal_hash(&self, claim: &CodeTerm) -> Result<BinDigest, VkAdmitError> {
-        floor_statement_goal_hash(self.face.head, claim, &BTreeSet::new()).map_err(VkAdmitError::Proof)
+        Ok(goal_hash(self.face.head, claim, &BTreeSet::new()))
     }
 }
 

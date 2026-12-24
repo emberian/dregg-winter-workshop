@@ -39,6 +39,11 @@ pub struct Cli {
 
 #[derive(Debug, Subcommand)]
 pub enum Commands {
+    /// Agents that nobody has the key of: make one, write to it, and run its episodes.
+    Agent {
+        #[command(subcommand)]
+        what: crate::agent::AgentCmd,
+    },
     /// Generate operator, `(t, N)` committee, `pqtr-sched` epoch schedules, prover & watchtower keys + `network.toml`.
     Keygen {
         #[arg(long)]
@@ -68,6 +73,9 @@ pub enum Commands {
         /// Where the vault program is on L1, if it is there already. Otherwise a key is made for it.
         #[arg(long, value_parser = l1_address)]
         program_id: Option<Pubkey>,
+        /// Where the slab verifier program is on L1, if it is there already: a shielded note leaves a frozen vault by its receipt. Otherwise a key is made for it.
+        #[arg(long, value_parser = l1_address)]
+        exit_verifier: Option<Pubkey>,
         /// Slots past the operator's lease without a settled batch after which anybody may freeze the vault, for good, and everybody leaves by what the
         /// last settled state has of them. Longer than any outage the network is to survive.
         #[arg(long, default_value_t = WIND_SLOTS)]
@@ -204,6 +212,11 @@ pub enum Commands {
         #[arg(long)]
         out_dir: PathBuf,
     },
+    /// Contracts that pay whoever makes their circuit cheaper.
+    Bounty {
+        #[command(subcommand)]
+        what: crate::bounty::BountyCmd,
+    },
     #[command(flatten)]
     Ops(crate::ops::Ops),
     /// Open the vault of a network that `keygen` made on its cluster, where the vault program is already: pay its keys, make its token, seal the key of its
@@ -322,7 +335,7 @@ pub struct NodeDaemonArgs {
 
 pub fn run_cli(cli: Cli) -> Result<(), String> {
     match cli.command {
-        Commands::Keygen { out_dir, committee_size, fault_bound, provers, ticket_bits, base_port, l1_rpc_url, execution, gpu, programs, program_id, wind_slots, no_pool, slot_orders, producers, lease_slots, unbond_slots, slot_len, max_seqs, name, public_url, seats } => {
+        Commands::Keygen { out_dir, committee_size, fault_bound, provers, ticket_bits, base_port, l1_rpc_url, execution, gpu, programs, program_id, exit_verifier, wind_slots, no_pool, slot_orders, producers, lease_slots, unbond_slots, slot_len, max_seqs, name, public_url, seats } => {
             let made = generate_cluster_configs(&KeygenOptions {
                 committee_size,
                 fault_bound,
@@ -334,6 +347,7 @@ pub fn run_cli(cli: Cli) -> Result<(), String> {
                 execution: execution.into(),
                 programs,
                 program_id: program_id.map(|k| k.to_bytes()),
+                exit_verifier: exit_verifier.map(|k| k.to_bytes()),
                 wind_slots,
                 pool: !no_pool,
                 slot_orders,
@@ -447,7 +461,9 @@ pub fn run_cli(cli: Cli) -> Result<(), String> {
             }
             Ok(())
         }
+        Commands::Agent { what } => crate::agent::run(what),
         Commands::Ops(ops) => crate::ops::run(ops),
+        Commands::Bounty { what } => crate::bounty::run(what),
     }
 }
 
@@ -515,6 +531,8 @@ pub struct KeygenOptions {
     pub programs: Vec<ProgramEntry>,
     /// Where the vault program is on L1. `None`: a key is made for it.
     pub program_id: Option<[u8; 32]>,
+    /// Where the slab verifier program is on L1, by which a shielded note leaves a frozen vault. `None`: a key is made for it.
+    pub exit_verifier: Option<[u8; 32]>,
     /// Slots past the lease without a settled batch after which anybody may freeze the vault, for good.
     pub wind_slots: u64,
     /// Slots the operator has for the next batch, and a bond waits.
@@ -553,6 +571,7 @@ impl KeygenOptions {
             max_rounds: 4,
             programs: vec![],
             program_id: None,
+            exit_verifier: None,
             wind_slots: WIND_SLOTS,
             lease_slots: LEASE_SLOTS,
             unbond_slots: UNBOND_SLOTS,
@@ -645,6 +664,7 @@ fn genesis_ledger(pool: &GenesisPoolConfig, faucet: [u8; 32], instance: Root) ->
         slack: pool.shielded_slack,
         floor: pool.shielded_floor,
         epoch_slots: pool.epoch_slots,
+        out: pool.way_out()?,
     };
     let notes = Shielded::new(key, instance, key_of(&NOTES), 0);
     let account = |desc: &VkDesc, commitment: Root, tokens: u64| {
@@ -698,6 +718,7 @@ pub fn generate_cluster_configs(o: &KeygenOptions) -> Result<GeneratedCluster, S
     let faucet = public(&secret("faucet.key")?);
     // The addresses the program and the token are deployed at, where they are not there yet.
     let program_id = o.program_id.map_or_else(|| secret("program.key").map(|s| public(&s)), Ok)?;
+    let exit_verifier = o.exit_verifier.map_or_else(|| secret("verifier.key").map(|s| public(&s)), Ok)?;
     let mint = public(&secret("dregg-mint.key")?);
     secret("payer.key")?;
     (0..o.provers).try_for_each(|j| secret(&format!("prover-{j}.key")).map(|_| ()))?;
@@ -779,6 +800,8 @@ pub fn generate_cluster_configs(o: &KeygenOptions) -> Result<GeneratedCluster, S
         shielded_slack: [1 << 12; 2],
         shielded_floor: 200_000,
         epoch_slots: 16,
+        exit_verifier_hex: hex::encode(exit_verifier),
+        exit_tier: 1,
     };
     let mut manifest = NetworkManifest {
         name: o.name.clone(),

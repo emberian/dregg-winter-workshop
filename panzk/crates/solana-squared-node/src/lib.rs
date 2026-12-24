@@ -9,15 +9,19 @@
 //! * [`front`]: what strangers reach of a network, and the web app; [`faucet`]: test lamports for them;
 //! * [`bootstrap`]: a vault opened on a real cluster; [`journey`]: what a user does, checked on a network that runs.
 
+pub mod agent;
 pub mod book;
+pub mod bounty;
 pub mod bootstrap;
 pub mod cli;
 mod confine;
 pub mod config;
 pub mod core;
 pub mod deploy;
+mod durable;
 pub mod faucet;
 pub mod front;
+pub mod handover;
 pub mod health;
 pub mod journey;
 pub mod keystore;

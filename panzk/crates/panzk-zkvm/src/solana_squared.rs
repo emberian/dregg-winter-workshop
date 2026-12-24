@@ -18,7 +18,9 @@
 //! * [`guarded_wallet`]: accounts of devices that guardians can give other devices, by releases of one event;
 //! * [`home`]: accounts that are an owner's house, of escrows, capabilities and voices whose steps are the program Lean emitted for them;
 //! * [`gate`]: accounts that hold a withdrawal until their key proves a verdict on it, or a review is over;
+//! * [`agent`]: agents that nobody has the key of, whose episodes anybody makes, each with one outcome;
 //! * [`payword`]: accounts a payer streams from, a hash a payment, settled by one leg whatever their number;
+//! * [`atomic`]: one step of several people in instances that know nothing of each other, done whole or not at all by the word of a chain of others;
 //! * [`clock`]: sequential hash steps beside a ledger's slots, for receivers that do not take a proposer's word for time;
 //! * [`qwen_gate`]: accounts that hold many withdrawals and release each on the verdict of a 24-layer language model, by a
 //!   receipt, a matured bond or time;
@@ -26,6 +28,8 @@
 //!   `solanaSquaredStepBook`;
 //! * [`vault`]: treasuries that count what they release, under circuits admitted for a floor;
 //! * [`self_upgrade`]: such a treasury replacing its own key by a proof, batch by batch;
+//! * [`credentials`]: who may come to a venue by a credential that says nothing else of them, a spent note shown innocent without
+//!   saying which, and one act a credential a scope (`CredentialGate.lean`);
 //! * `devnet` and `lifecycle` (feature `devnet`): the L1 vault in LiteSVM, and an instance's life against it, for the
 //!   `solana_squared` program;
 //! * [`blind_seq`]: orders sealed to a round of the committee, ordered as ciphertexts and opened by the batch it locks
@@ -46,9 +50,17 @@
 //! it (Lean `Kids.cons port`). A leg pays out of the port and no more: [`State::apply`] refuses a
 //! port that would go below zero whatever the child's proof says.
 
+pub mod agent;
+pub mod atomic;
+pub mod agent;
+pub mod atomic;
 pub mod batch;
 pub mod blind_seq;
+pub mod bounty;
+pub mod certified;
 pub mod clock;
+pub mod collection;
+pub mod credentials;
 #[cfg(feature = "devnet")]
 pub mod devnet;
 pub mod economics;

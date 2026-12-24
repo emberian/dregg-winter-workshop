@@ -838,6 +838,7 @@ impl Sequencer {
             deposits: deposits.map(|x| Ok(hex::encode(x.to_entry()?.to_bytes()))).collect::<Result<_, String>>()?,
             items: d.items().to_vec(),
             prices: [self.prices.byte, self.prices.bit, self.prices.margin],
+            tables: c.env.tables_in(d.items()),
         }
         .to_bytes();
         let (round, digest, (prev, pair)) = (self.round(c), PublicPart::digest(&public), self.before(c));
@@ -1556,7 +1557,8 @@ impl Sequencer {
                         return Err("a proof of another batch".into());
                     }
                     c.env.prepare(s.batch.claims.iter().zip(&s.claims.proofs))?;
-                    s.verify(&c.env.world, &c.env.of, &q.a.place, q.a.inbox, &q.pre_state)?;
+                    let public = PublicPart::from_bytes(&unhex("a public part", &q.how.public_hex)?)?;
+                    c.env.with_tables(&public, |env| s.verify(&env.world, &env.of, &q.a.place, q.a.inbox, &q.pre_state))?;
                     c.env.keep_admissions(&s.claims.proofs)
                 });
                 if let Err(e) = ok {

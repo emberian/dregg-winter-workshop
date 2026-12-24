@@ -489,6 +489,14 @@ struct QuoteRequest {
     amount: Num,
 }
 
+/// What a contract with a bounty would say to a circuit and its certificate.
+#[derive(Deserialize)]
+struct JudgeRequest {
+    address: String,
+    circuit: String,
+    certificate: String,
+}
+
 #[derive(Deserialize)]
 struct NullifierRequest {
     #[serde(alias = "nk", alias = "nkHex")]
@@ -821,7 +829,7 @@ impl Server {
         }
         let (status, b) = self.forward(Method::POST, path, body).await;
         // A receipt is a promise; the others are answered when their batch is there.
-        if status.is_success() && path != "/submit" {
+        if status.is_success() && !matches!(path, "/submit" | "/improve") {
             self.catch_up().await;
         }
         reply(status, b, true)
@@ -834,6 +842,13 @@ impl Server {
                 return match root_of_hex(key) {
                     Ok(account_key) => self.asked(RpcRequest::GetAccountLightProof { account_key }).await,
                     Err(e) => bad(e),
+                };
+            }
+            if let Some((number, key)) = path.strip_prefix("/light/certified/").and_then(|p| p.split_once('/')) {
+                return match (number.parse(), root_of_hex(key)) {
+                    (Ok(number), Ok(account_key)) => self.asked(RpcRequest::GetCertifiedAccount { number, account_key }).await,
+                    (_, Err(e)) => bad(e),
+                    (Err(_), _) => bad("a statement's number".into()),
                 };
             }
             if let Some(seq) = path.strip_prefix("/light/batch/") {
@@ -883,13 +898,18 @@ impl Server {
                 Ok(r) => self.asked(RpcRequest::QuoteAmm { sell: r.sell, amount: r.amount.0 }).await,
                 Err(e) => bad(e),
             },
-            "/submit" => self.act(path, body, |b| parse(b)).await,
+            // An improvement of a contract has a certificate in it, for which the front has another limit.
+            "/submit" | "/improve" => self.act(path, body, |b| parse(b)).await,
             "/faucet" => self.act(path, body, |b| parse::<FaucetRequest>(b).map(|r| MempoolAction::ShieldedFaucet { payment_address_hex: r.address })).await,
             "/swap" => self.act(path, body, |b| parse(b).map(swap_action)).await,
             "/exit" => self.act(path, body, |b| parse(b).map(exit_action)).await,
             "/renew" => self.act(path, body, |b| parse(b).map(renew_action)).await,
             "/light/routed-nullifier" => match parse::<NullifierRequest>(&body) {
                 Ok(r) => self.asked(RpcRequest::GetRoutedNullifierWitness { nk_hex: r.nk_hex, born: r.born.0, horizon: r.horizon.0 }).await,
+                Err(e) => bad(e),
+            },
+            "/improve/check" => match parse::<JudgeRequest>(&body) {
+                Ok(r) => self.asked(RpcRequest::JudgeImprovement { address_hex: r.address, next_circuit_code_hex: r.circuit, zolean_cert_hex: r.certificate }).await,
                 Err(e) => bad(e),
             },
             "/watchtower/preconf" => match parse::<PromiseRequest>(&body) {

@@ -22,6 +22,20 @@ fn hash(tag: &[u8; 8], parts: [&[u8]; 2]) -> Hash {
     *h.finalize().as_bytes()
 }
 
+/// BLAKE3 as a vault on Solana has it, for whoever reads this map as the vault does (`dsig_solana_wire::note_out`).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct HostBlake3;
+
+impl dsig_solana_wire::note_out::Blake3 for HostBlake3 {
+    fn blake3(&self, parts: &[&[u8]]) -> Hash {
+        let mut h = blake3::Hasher::new();
+        parts.iter().for_each(|p| {
+            h.update(p);
+        });
+        *h.finalize().as_bytes()
+    }
+}
+
 fn place(k: &[u8; 50]) -> Hash {
     hash(b"SSQPLACE", [k, &[]])
 }
@@ -164,6 +178,26 @@ impl Trie {
         }
     }
 
+    /// The other side of each branch above the leaf of `k`, from the leaf up: with the leaf's hash they give the root. `None` where `k` has no
+    /// value, or this part does not reach it.
+    pub fn path(&self, k: &[u8; 50]) -> Option<Vec<Hash>> {
+        let p = place(k);
+        let (mut n, mut out) = (&self.0, Vec::new());
+        loop {
+            match n {
+                Node::Leaf(q, _) if *q == p => break,
+                Node::Branch(_, kids) => {
+                    let side = bit(&p, out.len()) as usize;
+                    out.push(kids[1 - side].hash());
+                    n = &kids[side];
+                }
+                _ => return None,
+            }
+        }
+        out.reverse();
+        Some(out)
+    }
+
     /// Set the value at `k`; `None`, and no change, where this part does not reach it.
     pub fn put(&mut self, k: &[u8; 50], v: Hash) -> Option<()> {
         self.0 = self.0.put(&place(k), v, 0)?;
@@ -220,6 +254,15 @@ mod tests {
         }
         let unseen = (0..200).find(|&i| part.get(&k(i)).is_none()).unwrap();
         assert!(b.put(&k(unseen), [0; 32]).is_none());
+        // A key's path gives the root from its leaf, in the whole and in the part; a key without a value has none.
+        let up = |t: &Trie, key: &[u8; 50], v: Hash| {
+            let p = place(key);
+            let path = t.path(key)?;
+            Some(path.iter().enumerate().fold(leaf_hash(&p, &v), |x, (i, s)| if bit(&p, path.len() - 1 - i) { branch_hash(s, &x) } else { branch_hash(&x, s) }))
+        };
+        assert_eq!((up(&t, &k(7), [7; 32]), up(&part, &k(7), [7; 32])), (Some(t.root()), Some(t.root())));
+        assert_ne!(up(&t, &k(7), [8; 32]), Some(t.root()));
+        assert!(t.path(&k(1000)).is_none() && part.path(&k(unseen)).is_none());
         // Another value, or a stub in place of the answer.
         let mut bytes = part.to_bytes();
         *bytes.last_mut().unwrap() ^= 1;

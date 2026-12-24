@@ -51,9 +51,9 @@ The entry and single SIMD systems require outer and inner checks.
 The ragged system has one outer check and one inner check, whatever its regions.
 A [pointer link](../../dsig-v2/crates/dsig-slab/src/pointer_link.rs)
 with h hosts, d chunks and t target parts has 1 + 2dh products, t + 2h
-claims and 3 + h + t + 1 checks before sealing: the index, two share sums,
-each host row, each lifted target claim and the one sum-check all host and
-pointer segments share; its header is two words. Aligned links check each
+claims and three checks before sealing: the index, the one row sum-check of
+every host and the one claim batch of every target, host and pointer segment;
+its header is two words. Aligned links check each
 claim. The single touched wiring block checks its total and final evaluation.
 
 The guest's schedules assume these particular equations remain hidden. If a

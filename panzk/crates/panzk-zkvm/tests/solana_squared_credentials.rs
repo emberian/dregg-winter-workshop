@@ -1,0 +1,176 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//! `solana_squared::credentials`: a credential opens a venue's door and says nothing else, a spent note is shown innocent without
+//! saying which, and a credential acts once in a scope, from whatever address.
+
+use dreggference_wire::pool5::{DrgPool5Note, POOL5_QUAD_DEPTH, SparsePool5Tree};
+use dsig_binfield::BinZkProfile;
+use panzk_zkvm::pool5_joinsplit_poi::{BadDepositGapTree, CleanAssociationTree};
+use panzk_zkvm::solana_squared::credentials::{
+    Admission, Credential, CredentialPolicy, Issuer, Refused, ScopedActionBook, Sets, Standing, admission_for_spend, admit_spend, claim, door_scope, present,
+    scope_id,
+};
+use panzk_zkvm::solana_squared::shielded_note::{Owned, Spending, note_asset, owner_of};
+use panzk_zkvm::uniform_blind_vc::IssuerEraHeartbeat;
+
+const E80: BinZkProfile = BinZkProfile::Everyday80;
+const SCHEMA: u64 = 7;
+/// The attributes of the schema: age, region, humanity, accreditation, and two the venue never asks for.
+const ADULT_HERE: [u64; 6] = [34, 756, 1, 0, 0xDEAD_BEEF, 0x5EC2_E7];
+
+/// A venue for adults of region 756 who are people.
+fn policy(issuer: &Issuer, association: Option<usize>) -> CredentialPolicy {
+    CredentialPolicy {
+        venue: [0x5A; 32],
+        issuer: issuer.key(),
+        schema_id: SCHEMA,
+        must_show: 0b110,
+        shown: [0, 756, 1, 0, 0, 0],
+        range: (18, 150),
+        association,
+        profile: E80,
+    }
+}
+
+fn enrolled(issuer: &mut Issuer, attrs: [u64; 6], blind: u64) -> Credential {
+    let slot = issuer.enroll(attrs, [blind, blind ^ 0x1111, blind.rotate_left(17)]).unwrap();
+    issuer.credential(slot).unwrap().unwrap()
+}
+
+fn standing<'a>(heartbeats: &'a [IssuerEraHeartbeat], issuer: &'a Issuer, sets: Option<Sets>) -> Standing<'a> {
+    Standing { heartbeats, wheel: Some(issuer.wheel()), era: issuer.era(), slot: 1_000, sets }
+}
+
+fn shown(p: &CredentialPolicy, c: &Credential, kind: &[u8], window: u64, subject: &[u8; 32], seed: u8) -> Admission {
+    let presentation = present(p, c, &scope_id(&p.venue, kind, window), subject, None, [seed; 32]).unwrap();
+    Admission { presentation, innocence: None }
+}
+
+#[test]
+fn a_credential_acts_once_in_a_scope_from_any_address_and_says_nothing_else() {
+    let mut issuer = Issuer::new([3; 32], SCHEMA, 40).unwrap();
+    let p = policy(&issuer, None);
+    let alice = enrolled(&mut issuer, ADULT_HERE, 0xA11CE);
+    let child = enrolled(&mut issuer, [17, 756, 1, 0, 0, 0], 0xC41D);
+    let abroad = enrolled(&mut issuer, [40, 840, 1, 0, 0, 0], 0xAB0AD);
+    // Alice's credential is of the tree as it was before the others came: the issuer's last word is of a later tree.
+    let alice = issuer.credential(alice.slot).unwrap().unwrap();
+    let heartbeats = [issuer.word().unwrap().1];
+    let s = standing(&heartbeats, &issuer, None);
+    let mut book = ScopedActionBook::default();
+    let (to_alice, to_mallory) = ([0xA1; 32], [0xE7; 32]);
+
+    // The faucet of day 9 pays whoever Alice names.
+    let a = shown(&p, &alice, b"faucet", 9, &to_alice, 1);
+    let st = a.presentation.statement;
+    let took = claim(&p, &s, &mut book, b"faucet", 9, &to_alice, &a).unwrap();
+    assert_eq!(took.tag, alice.tag(&scope_id(&p.venue, b"faucet", 9)));
+    // What the receiver saw of her: the region and that she is a person, as the venue asks, and a zero for everything else.
+    assert_eq!((st.disclose_mask, st.disclosed_attrs), (0b110, [0, 756, 1, 0, 0, 0]));
+    assert_eq!((st.range_lo, st.range_hi), p.range);
+    // The same bytes carry it.
+    let again = Admission::from_bytes(&a.to_bytes().unwrap()).unwrap();
+    assert_eq!(again.presentation, a.presentation);
+
+    // A second payment that day, to another address and by another proof, is the same credential's.
+    let b = shown(&p, &alice, b"faucet", 9, &to_mallory, 2);
+    let refused = claim(&p, &s, &mut book, b"faucet", 9, &to_mallory, &b).unwrap_err();
+    assert_eq!((refused.clone(), refused.to_string()), (Refused::AlreadyActed, "This credential has already acted in this scope".to_string()));
+    // Nor does the first proof pay somebody else: it is bound to whom it named.
+    let mut other = ScopedActionBook::default();
+    assert!(matches!(claim(&p, &s, &mut other, b"faucet", 9, &to_mallory, &a), Err(Refused::Credential(_))));
+    // Day 10 and a poll are other scopes: she acts in each, under tags that have nothing in common with the first.
+    let day10 = claim(&p, &s, &mut book, b"faucet", 10, &to_alice, &shown(&p, &alice, b"faucet", 10, &to_alice, 3)).unwrap();
+    let poll = claim(&p, &s, &mut book, b"poll", 1, &[1; 32], &shown(&p, &alice, b"poll", 1, &[1; 32], 4)).unwrap();
+    assert!(took.tag != day10.tag && took.tag != poll.tag && day10.tag != poll.tag);
+    assert_eq!(book.count(&scope_id(&p.venue, b"faucet", 9)), 1);
+    assert_eq!(ScopedActionBook::from_bytes(&book.to_bytes()), Some(book.clone()));
+
+    // A child has no proof of the venue's age, and proving its own is refused.
+    assert!(present(&p, &child, &scope_id(&p.venue, b"faucet", 9), &[0; 32], None, [5; 32]).unwrap_err().contains("first attribute"));
+    let lax = CredentialPolicy { range: (0, 150), ..p.clone() };
+    let c = shown(&lax, &child, b"faucet", 9, &[0xC4; 32], 6);
+    assert_eq!(claim(&p, &s, &mut book, b"faucet", 9, &[0xC4; 32], &c), Err(Refused::Range));
+    // Somebody of another region cannot show this one.
+    let elsewhere = CredentialPolicy { shown: [0, 840, 1, 0, 0, 0], ..p.clone() };
+    let d = shown(&elsewhere, &abroad, b"faucet", 9, &[0xAB; 32], 7);
+    assert_eq!(claim(&p, &s, &mut book, b"faucet", 9, &[0xAB; 32], &d), Err(Refused::Attribute(1)));
+
+    // The issuer revokes Alice for day 11 before she comes.
+    let day11 = scope_id(&p.venue, b"faucet", 11);
+    let e = shown(&p, &alice, b"faucet", 11, &to_alice, 8);
+    issuer.revoke(alice.slot, &[day11]).unwrap();
+    let s = standing(&heartbeats, &issuer, None);
+    assert_eq!(claim(&p, &s, &mut book, b"faucet", 11, &to_alice, &e), Err(Refused::Revoked));
+    // In the next era she is in no tree, and a proof against the old one is stale.
+    issuer.advance(41).unwrap();
+    assert_eq!((issuer.enrolled(), issuer.credential(alice.slot).unwrap()), (2, None));
+    let later = [issuer.word().unwrap().1];
+    let s = standing(&later, &issuer, None);
+    let f = shown(&p, &alice, b"faucet", 12, &to_alice, 9);
+    assert_eq!(claim(&p, &s, &mut book, b"faucet", 12, &to_alice, &f), Err(Refused::Stale));
+}
+
+#[test]
+fn a_gated_spend_shows_its_note_innocent_without_saying_which() {
+    let mut issuer = Issuer::new([4; 32], SCHEMA, 40).unwrap();
+    let p = policy(&issuer, Some(6));
+    let alice = enrolled(&mut issuer, ADULT_HERE, 0xA11CE);
+    let heartbeats = [issuer.word().unwrap().1];
+
+    // A shielded account's tree with notes of several people; Alice's is the fourth.
+    let (pool_scope, asset) = ([0x77; 32], note_asset(0));
+    let (key, guard) = ([0x51; 32], [0x62; 32]);
+    let mine = DrgPool5Note::standard(asset, 5_000, owner_of(&key, &guard), [9; 24]);
+    let mut tree = SparsePool5Tree::new(POOL5_QUAD_DEPTH).unwrap();
+    let (mut clean, mut bad) = (CleanAssociationTree::new(6).unwrap(), BadDepositGapTree::new(6).unwrap());
+    let mut at = 0;
+    for i in 0..6u8 {
+        let cm = if i == 3 { mine.commitment() } else { DrgPool5Note::standard(asset, 100, [i; 32], [i; 24]).commitment() };
+        let (place, _) = tree.insert(cm).unwrap();
+        clean.insert_clean(place.into(), cm).unwrap();
+        if i == 3 {
+            at = place;
+        }
+    }
+    bad.sanction_deposit(1).unwrap();
+    let owned = Owned { note: mine, key, guard };
+    let made = [
+        DrgPool5Note::standard(asset, 4_000, [0xB0; 32], [1; 24]),
+        DrgPool5Note::standard(asset, 1_000, mine.owner_root, [2; 24]),
+        DrgPool5Note::standard(asset, 0, mine.owner_root, [3; 24]),
+    ];
+    let spending = Spending::new(pool_scope, [0xB1; 32], &owned, at, &tree, made, 0).unwrap();
+    let seed = [0x5E; 32];
+    let spend = spending.prove(E80, seed).unwrap();
+
+    let sets = Sets { clean_root: clean.root(), bad_gap_root: bad.root() };
+    let s = standing(&heartbeats, &issuer, Some(sets));
+    let a = admission_for_spend(&p, &alice, 40, &spending, seed, Some((&clean, &bad)), [0xE1; 32]).unwrap();
+    let took = admit_spend(&p, &s, &pool_scope, &spend, &a).unwrap();
+    assert_eq!(took.tag, alice.tag(&door_scope(&p, 40)));
+    assert_ne!(took.port, [0; 32]);
+    // What was handed in has neither the note's place nor its commitment.
+    let bytes = a.to_bytes().unwrap();
+    let has = |needle: &[u8]| bytes.windows(needle.len()).any(|w| w == needle);
+    assert!(!has(&mine.commitment()) && !has(&mine.owner_root) && has(&spend.nullifiers[0]));
+    let again = Admission::from_bytes(&bytes).unwrap();
+    assert_eq!(admit_spend(&p, &s, &pool_scope, &spend, &again), Ok(took));
+
+    // Without the notes' innocence nobody trades here, and another credential's admission is not this spend's.
+    let bare = Admission { innocence: None, ..a.clone() };
+    assert!(matches!(admit_spend(&p, &s, &pool_scope, &spend, &bare), Err(Refused::Innocence(_))));
+    let bob = enrolled(&mut issuer, [50, 756, 1, 0, 0, 0], 0xB0B);
+    let both = [heartbeats[0].clone(), issuer.word().unwrap().1];
+    let s2 = standing(&both, &issuer, Some(sets));
+    let b = admission_for_spend(&p, &bob, 40, &spending, seed, Some((&clean, &bad)), [0xE2; 32]).unwrap();
+    assert!(admit_spend(&p, &s2, &pool_scope, &spend, &b).is_ok(), "a later tree of the era, beside the earlier one");
+    let stolen = Admission { presentation: b.presentation.clone(), innocence: a.innocence.clone() };
+    assert_eq!(admit_spend(&p, &s2, &pool_scope, &spend, &stolen), Err(Refused::Innocence("it does not name this credential")));
+
+    // The publisher finds Alice's deposit bad. What she proved before is by sets that are no longer the venue's, and she has no new proof.
+    bad.sanction_deposit(at.into()).unwrap();
+    let now = Sets { clean_root: clean.root(), bad_gap_root: bad.root() };
+    let s3 = standing(&heartbeats, &issuer, Some(now));
+    assert_eq!(admit_spend(&p, &s3, &pool_scope, &spend, &a), Err(Refused::Innocence("it is by other sets than the venue's are now")));
+    assert!(admission_for_spend(&p, &alice, 40, &spending, seed, Some((&clean, &bad)), [0xE3; 32]).unwrap_err().contains("bad set"));
+}

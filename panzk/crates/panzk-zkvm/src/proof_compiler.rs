@@ -554,10 +554,6 @@ fn remap_witness_expr_and_lvl_handles(wit: &mut ZoleanWitness, l_map: &[u32], e_
     let ml = |idx: u32| -> u32 { l_map.get(idx as usize).copied().unwrap_or(0) };
 
     wit.goal_expr_idx = me(wit.goal_expr_idx);
-    if let Some(ref mut r) = wit.reflect {
-        r.code_expr_idx = me(r.code_expr_idx);
-        r.goal_expr_idx = me(r.goal_expr_idx);
-    }
     for f in &mut wit.facts {
         f.a_expr = me(f.a_expr);
         f.b_expr = me(f.b_expr);
@@ -1492,13 +1488,9 @@ fn prune_unreachable_dag(wit: &mut ZoleanWitness) -> Result<(), ZoleanError> {
     wit.facts = new_facts;
     wit.goal_fact_idx = new_goal_fact;
 
-    // 2. Collect root expression indices referenced by live `facts`, `goal_expr_idx`, and `reflect`:
+    // 2. Collect root expression indices referenced by live `facts` and `goal_expr_idx`:
     let ne = wit.exprs.len();
     let mut root_exprs: Vec<u32> = vec![wit.goal_expr_idx];
-    if let Some(ref r) = wit.reflect {
-        root_exprs.push(r.code_expr_idx);
-        root_exprs.push(r.goal_expr_idx);
-    }
     for f in &wit.facts {
         root_exprs.push(f.a_expr);
         root_exprs.push(f.b_expr);

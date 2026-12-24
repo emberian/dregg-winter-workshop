@@ -1,0 +1,64 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//! What the holder of a credential makes of the JSON under `/credentials`, and of nothing else.
+
+use dsig_binfield::BinZkProfile;
+use panzk_zkvm::solana_squared::credentials::{Admission, Credential, CredentialPolicy, present, scope_id};
+use panzk_zkvm::tab::{PqSignature, PqVerifierKey};
+use panzk_zkvm::uniform_blind_vc::{IssuerRootAttestation, QuadMerkleTree, UNIFORM_CRED_DEPTH};
+use serde_json::Value;
+
+/// What `solana_squared_node::credentials` says of an act that was done before, to the letter.
+pub const ACTED: &str = "This credential has already acted in this scope";
+
+pub fn num(v: &Value) -> u64 {
+    v.as_str().unwrap_or_else(|| panic!("a number in a text: {v}")).parse().unwrap()
+}
+
+pub fn bytes(v: &Value) -> Vec<u8> {
+    hex::decode(v.as_str().unwrap_or_else(|| panic!("hex: {v}"))).unwrap()
+}
+
+pub fn hash(v: &Value) -> [u8; 32] {
+    bytes(v).try_into().unwrap()
+}
+
+/// The policy of a venue. `told` is what `GET /credentials` says.
+pub fn policy(told: &Value, venue: &str) -> CredentialPolicy {
+    let p = &told["venues"][venue];
+    assert_eq!(p["profile"], "everyday80");
+    CredentialPolicy {
+        venue: hash(&p["venue"]),
+        issuer: PqVerifierKey::MlDsa44 { public_key: bytes(&told["issuer"]) },
+        schema_id: num(&p["schema"]),
+        must_show: num(&p["must_show"]),
+        shown: std::array::from_fn(|i| num(&p["shown"][i])),
+        range: (num(&p["range"][0]), num(&p["range"][1])),
+        association: p["association"].as_u64().map(|d| d as usize),
+        profile: BinZkProfile::Everyday80,
+    }
+}
+
+/// The credential in `slot`, with its path in the tree that `GET /credentials/tree` has.
+pub fn credential(told: &Value, tree: &Value, slot: u64, attrs: [u64; 6], blind: [u64; 3]) -> Credential {
+    let mut t = QuadMerkleTree::new(UNIFORM_CRED_DEPTH);
+    for (i, l) in tree["leaves"].as_array().unwrap().iter().enumerate() {
+        t.set_leaf(i, hash(l)).unwrap();
+    }
+    let a = &tree["attestation"];
+    let attestation = IssuerRootAttestation {
+        issuer_vk: PqVerifierKey::MlDsa44 { public_key: bytes(&told["issuer"]) },
+        issuer_epoch: num(&a["issuer_epoch"]),
+        cred_root: hash(&a["cred_root"]),
+        signature: PqSignature::MlDsa44(bytes(&a["signature"])),
+    };
+    let c = Credential { schema_id: num(&told["schema"]), attrs, blind, slot, path: t.path(slot as usize).unwrap(), attestation };
+    assert_eq!(t.root(), c.attestation.cred_root, "the leaves make the issuer's tree");
+    assert_eq!(hash(&tree["leaves"][slot as usize]), c.leaf(), "the leaf is this credential's");
+    c
+}
+
+/// An admission to one act: `kind` in `window`, for `subject`.
+pub fn act(p: &CredentialPolicy, c: &Credential, kind: &[u8], window: u64, subject: &[u8; 32], seed: u8) -> Result<Admission, String> {
+    let presentation = present(p, c, &scope_id(&p.venue, kind, window), subject, None, [seed; 32])?;
+    Ok(Admission { presentation, innocence: None })
+}

@@ -35,7 +35,8 @@ use ed25519_dalek::{Signer as _, SigningKey};
 
 use super::Digest;
 use super::evidence::{Address, Proof, VkDesc, cell_commitment};
-use crate::floor_checker::{CodeTerm, FLOOR_PROFILE, ZkLeanFace, floor_statement_goal_hash};
+use crate::floor_checker::{CodeTerm, FLOOR_PROFILE, ZkLeanFace};
+use crate::zolean_statement::goal_hash;
 use crate::vk_refine::{CircuitDesc, CompiledVk, VkError, VkNames, Witness, compile_circuit};
 use crate::vk_registry::{VkAdmitError, check_certificate, id_of};
 use crate::zolean::{HolographicEnv, digest48_to_words};
@@ -86,7 +87,9 @@ impl FloorInterface {
         if id_of(names, VAULT_ADMITS) != Some(parsed.head) {
             return Err(VkAdmitError::Interface("the head of the interface is not VaultAdmits"));
         }
-        let env = parsed.holographic_env(&BTreeSet::new()).map_err(|_| VkAdmitError::Interface("the interface has no environment root"))?;
+        let env = parsed
+            .genesis_env("vaultfloor", &BTreeSet::new())
+            .map_err(|_| VkAdmitError::Interface("the interface is not the environment whose root Lean computed"))?;
         let claim_mk = id_of(names, CLAIM_MK).ok_or(VkAdmitError::Interface("no Claim.mk"))?;
         let spec_mk = id_of(names, SPEC_MK).ok_or(VkAdmitError::Interface("no FloorSpec.mk"))?;
         let names = VkNames::parse_circuits(names).map_err(VkAdmitError::Claim)?;
@@ -146,7 +149,7 @@ impl FloorInterface {
     }
 
     fn goal_hash(&self, claim: &CodeTerm) -> Result<BinDigest, VkAdmitError> {
-        floor_statement_goal_hash(self.face.head, claim, &BTreeSet::new()).map_err(VkAdmitError::Proof)
+        Ok(goal_hash(self.face.head, claim, &BTreeSet::new()))
     }
 }
 

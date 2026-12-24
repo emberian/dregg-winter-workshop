@@ -340,6 +340,29 @@ whoever sends it. Until then that stake cannot be moved, taken out or paid back:
 table, or came after it, owes nothing, and neither does who stands behind itself. The unbonding window has to be shorter than an epoch, so no account forgets what can still be asked for. This is the
 one rule by which one staker's signature costs another.
 
+**What a node has signed is on a disk before it is sent**, and there it is whole, the old or the new, whenever the machine stops (`durable.rs`). The last statement a staker's key signed is
+beside the key's file (`operator.key.signed/`) and not in the node's directory: a node whose directory is lost or made anew goes on after the last number and sends that statement again, and a
+second node with the same key does not start. Move the two together.
+
+**A committee hands over** by `solana-squared hand-over --config committee-i.toml --entry-hex ...`, with the member's node down. The entry is on the disk, then the member's seed is written over, and
+only then it signs. It refuses while L1 may still settle a batch whose header it signed. Once L1 has another committee, a node of the old one erases its seed by itself. Until the end of its epoch
+that seed is on the member's disk, so whoever takes the disk before then can open what a batch of the epoch left sealed: a node forgets a number's keys in memory alone.
+
+### One step across instances
+
+Two instances that know nothing of each other do one step together, or neither does it (`solana_squared/atomic.rs`, Lean `CrossInstanceAtomicCommit`): Alice's deed in one for Bo's money in another.
+Each moves what it gives into an account under the step's key, and confirms it when shown that the others' are there. A chain of arbiters, which are instances too, records the outcome one
+after another in their books: the first a commit before the deadline or a fail from it on, each other what all before it said. An account pays when shown one outcome of every arbiter.
+
+* **One safe arbiter is enough** (`atomic`), whatever the others do and whoever has their stake by then. The price is that each has to answer (`price`).
+* What is shown is an instance's own certified statements, one after another from the one that the parties signed, and accounts in the states they are of. When the stakes change on the way, the
+  next table is in the book of the statement that ended the last one's term.
+* **An arbiter that says two things** is convicted by two signatures of one number for each of more than a third of its stake (`disagreement_convicts`): `STAKER_SLASH` takes those bonds. Where the parties agreed
+  so, the conviction does for its word and nobody waits for it. The other ways to break one's word (`audit::AuditCase`) convict too, but L1 has no call for their evidence yet.
+* A node takes these legs as `AcrossInstances` and gives a certified account by `GET /light/certified/<number>/<account>`. A table of stakes that a batch writes in the book is in its public part, and
+  a member votes for it only as it sees that table on L1. Nobody but the parties drives a step on: there is no command for it.
+* For vaults that settle by certificate. L1 does not check these legs.
+
 **The numbers of the slot lottery** (Lean `Samasika/Parameters.lean`, with the argument). A slot in forty has a winner when all stake draws; a sub-window is `2^14` slots, a window ten of them, an epoch 63,
 and the seed is gathered in the first 42. They are made for a block that reaches every producer within four slots, its proof made and checked: then the inequalities that Theorem 2 of Ouroboros Samasika
 (ePrint 2020/352) asks of the parameters hold with two thirds of the stake honest while half of it is awake, and with three fifths while all of it is. How long a slot is, the vault says (`slot_len`, in slots of L1; `keygen --slot-len`):

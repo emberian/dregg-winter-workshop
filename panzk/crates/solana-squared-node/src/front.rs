@@ -78,9 +78,13 @@ impl Default for Limits {
 }
 
 /// The kinds of action that strangers may hand in ([`crate::wire::MempoolAction`]).
-const KINDS: [&str; 4] = ["create_account", "transfer_or_exit", "fission_order", "message"];
+const KINDS: [&str; 7] = ["create_account", "transfer_or_exit", "fission_order", "message", "bounty_fund", "agent_create", "agent_move"];
 /// The largest action: a transfer with two one-time signatures in hex is 67 KB, and a spend of notes 210 KB.
 const MOST: usize = 512 << 10;
+/// The largest improvement of a contract: a certificate of 1.2 MB in hex. The sequencer checks one in some seconds.
+const MOST_IMPROVEMENT: usize = 4 << 20;
+/// Improvements at once, of everybody.
+const IMPROVEMENTS: usize = 4;
 /// The largest answer of the node.
 const MOST_ANSWER: usize = 32 << 20;
 /// Requests at once, of everybody.
@@ -111,10 +115,14 @@ fn acts(path: &str, body: &[u8]) -> Result<(), &'static str> {
         kind: String,
     }
     match path {
-        "/faucet" | "/swap" | "/renew" | "/exit" => Ok(()),
+        "/faucet" | "/swap" | "/renew" | "/exit" | "/improve/check" => Ok(()),
         "/submit" => match serde_json::from_slice::<Kind>(body) {
             Ok(k) if KINDS.contains(&k.kind.as_str()) => Ok(()),
             _ => Err("not an action that this network takes from outside"),
+        },
+        "/improve" => match serde_json::from_slice::<Kind>(body) {
+            Ok(k) if k.kind == "bounty_improve" => Ok(()),
+            _ => Err("not an improvement of a contract"),
         },
         _ => Err("no such thing here"),
     }
@@ -254,6 +262,7 @@ struct Front {
     http: reqwest::Client,
     known: Mutex<Known>,
     kept: Mutex<HashMap<String, (Instant, Kept)>>,
+    improving: Arc<Semaphore>,
     events: broadcast::Sender<WsEvent>,
     stop: watch::Receiver<bool>,
 }
@@ -382,7 +391,15 @@ impl Front {
                 Err(r) => r,
             },
             Method::POST if matches!(path, "/submit" | "/swap" | "/renew" | "/exit" | "/faucet" | "/quote" | "/solana") => {
-                let body = match tokio::time::timeout(PATIENCE, Limited::new(req.into_body(), MOST).collect()).await {
+                let (most, _seat) = if path.starts_with("/improve") {
+                    let Ok(seat) = self.improving.clone().try_acquire_owned() else {
+                        return refuse(StatusCode::SERVICE_UNAVAILABLE, "others are sending improvements: try again in a minute");
+                    };
+                    (MOST_IMPROVEMENT, Some(seat))
+                } else {
+                    (MOST, None)
+                };
+                let body = match tokio::time::timeout(PATIENCE, Limited::new(req.into_body(), most).collect()).await {
                     Ok(Ok(b)) => b.to_bytes(),
                     Ok(Err(_)) => return refuse(StatusCode::PAYLOAD_TOO_LARGE, "a body that broke off, or is too large"),
                     Err(_) => return refuse(StatusCode::REQUEST_TIMEOUT, "the body did not come"),
@@ -499,6 +516,7 @@ pub fn run(c: FrontConfig) -> Result<(), String> {
         http,
         known: Mutex::default(),
         kept: Mutex::default(),
+        improving: Arc::new(Semaphore::new(IMPROVEMENTS)),
         events: events.clone(),
         stop,
         node: node.clone(),
@@ -530,6 +548,9 @@ mod tests {
             assert!(!looks(p), "{p}");
         }
         assert!(acts("/submit", br#"{"kind":"transfer_or_exit","lamports":1}"#).is_ok());
+        // A certificate has a way of its own, and nothing else does.
+        assert!(acts("/improve", br#"{"kind":"bounty_improve"}"#).is_ok() && acts("/improve/check", b"{}").is_ok());
+        assert!(acts("/improve", br#"{"kind":"transfer_or_exit"}"#).is_err() && acts("/submit", br#"{"kind":"bounty_improve"}"#).is_err());
         for (p, b) in [("/submit", r#"{"kind":"treasury_create"}"#), ("/submit", r#"{"kind":"shielded_faucet"}"#), ("/submit", "[]"), ("/rpc", "{}"), ("/peer", "{}"), ("/v1/prover/submit", "{}")] {
             assert!(acts(p, b.as_bytes()).is_err(), "{p} {b}");
         }

@@ -39,25 +39,34 @@
 //! younger than `2^m` epochs ([`Routed`]). Every spend names that first epoch as its note's birth: it is a lower bound of every
 //! note's (Lean `bornOk`), so a spend cannot skip the block where its note was spent before (Lean `late_born_double_spend`), and
 //! all spends at one epoch open the same blocks, which says nothing of a note's age.
+//!
+//! **When the ledger has ended** and its vault on Solana is frozen, the account stays as the last settled batch left it, and the owner of a
+//! note leaves with it ([`Shielded::leave`], Lean `PanZk.Zkvm.ShieldedFrozenExit`): it proves a spend once more, for the slab verifier
+//! that the account's key names ([`super::shielded_note::WayOut`]), and shows the vault the key, the notes' state and, for each block of the
+//! nullifiers' ladder, that its two nullifiers are not in it ([`Shielded::shown_unspent`]). The vault reads these as
+//! `dsig_solana_wire::note_out` says, pays what the spend moves out, and keeps the two nullifiers.
 
 use dsig_solana_wire::ledger_run::Crossing;
 use std::collections::BTreeMap;
 use std::sync::OnceLock;
 
-use dreggference_wire::pool_spend::quad_node_hash;
-use dreggference_wire::pool5::{DrgPool5Note, POOL5_QUAD_DEPTH, POOL5_QUAD_ZERO_HASHES, SparsePool5Tree, pool5_nullifier};
+use dreggference_wire::pool_spend::{QuadStep, quad_node_hash};
+use dreggference_wire::pool5::{DrgPool5Note, POOL5_QUAD_DEPTH, POOL5_QUAD_ZERO_HASHES, Pool5InputWitness, Pool5SpendWitness, SparsePool5Tree, pool5_nullifier};
+use dreggference_wire::pool5_banked::{BankedCircuit, prove_banked_sbf};
 use dsig_binfield::{BinZkProfile, Destination};
 use dsig_field::rng::XofRng;
 use dsig_sheetpan::sorted_gap_nft::BatchInsertWitness;
 use dsig_slab::slab_circuit::{LoadedSlabCircuit, SlabCircuitProof, prove_slab_circuit, verify_slab_circuit};
+use dsig_solana_wire::pcs::SolanaSecurityTier;
+use dsig_solana_wire::prover::ProvedSlab;
 
 use super::fission::{self, Ask, Book, Order, Pool, PoolKey};
 use super::fission_clmm::{self, ClmmKey, ClmmPool};
 use super::fission_lob::{self, LobKey, Orderbook};
-use super::routed_nullifiers::{Block, Refusal, RoutedArchive, RoutedParams, RoutedVerifier, SpendTx, closing, cover};
+use super::routed_nullifiers::{self, Block, Refusal, RoutedArchive, RoutedParams, RoutedVerifier, SpendTx, closing, cover};
 use super::shielded_note::{LADDER_DEPTH, LADDER_LEVELS, NEAR, SPREAD, TERMS_TAG, exit_binding, exit_notes, intent_notes, renew_binding, renew_notes, swap_binding};
 pub use super::shielded_note::{
-    Hash, NoteRecord, Offer, Owned, Rate, ShieldedKey, Spending, bytes, note_asset, owner_of, pay_to, receive, scope, words,
+    Hash, NoteRecord, Offer, Owned, Rate, ShieldedKey, Spending, WayOut, bytes, note_asset, owner_of, pay_to, receive, scope, words,
 };
 pub use super::shielded_spend::{Spend, spend_circuit};
 use super::step::{LIMIT, Ledger, Root, short, tx_of, wide};
@@ -182,10 +191,20 @@ impl View {
         View { notes: Frontier::default(), anchors: Vec::new(), nullifiers: RoutedVerifier::starting(LADDER, born) }
     }
 
-    pub fn commitment(&self) -> Root {
+    /// The digest of the notes' tree as it grows: how many notes, and the full nodes left of the next one.
+    fn growing(&self) -> Digest {
         let left: Vec<u8> = (0..POOL5_QUAD_DEPTH).flat_map(|l| self.notes.left[l][..self.notes.digit(l)].concat()).collect();
-        let parts: [&[u8]; 4] = [&self.notes.next.to_le_bytes(), &left, self.anchors.as_flattened(), &self.nullifiers.commitment()];
-        short(&digest50(b"solana-squared.shielded/v2", &parts))
+        digest50(b"solana-squared.shielded-notes/v1", &[&self.notes.next.to_le_bytes(), &left])
+    }
+
+    pub fn commitment(&self) -> Root {
+        short(&digest50(b"solana-squared.shielded/v3", &[&self.growing(), self.anchors.as_flattened(), &self.nullifiers.commitment()]))
+    }
+
+    /// What the commitment is of, as a frozen vault reads it (`dsig_solana_wire::note_out`): the digest of the notes' tree, how many roots
+    /// and each, and of the nullifiers what their digest is of ([`RoutedVerifier::committed`]).
+    pub fn shown(&self) -> Vec<u8> {
+        [&self.growing()[..], &[self.anchors.len() as u8], self.anchors.as_flattened(), &self.nullifiers.committed().concat()].concat()
     }
 
     /// Close every nullifier epoch before `epoch`.
@@ -1185,6 +1204,107 @@ impl Shielded {
         let cm = owned.note.commitment();
         Some(pool5_nullifier(&owned.key, &cm, self.find(&cm)?.into(), &self.scope()))
     }
+
+    /// The key as a frozen vault reads it: what its digest is of (`dsig_solana_wire::note_out::KEY`).
+    pub fn key_shown(&self) -> Vec<u8> {
+        self.key.parts([spend_circuit().digest50(), clear_circuit().digest50()]).concat()
+    }
+
+    /// What shows a frozen vault that neither of `nfs` was spent in this state, which is the settled one: the notes' state, then one item
+    /// for each closed block of the cover of the account's epochs (the block's root, what shows it in the map of closed blocks, and an
+    /// opening for each nullifier), then the two openings of the current epoch's block. `Err` when one of them was spent.
+    pub fn shown_unspent(&self, nfs: &[Hash; 2]) -> Result<Vec<Vec<u8>>, String> {
+        let v = &self.view.nullifiers;
+        let (start, now) = (v.start(), v.epoch());
+        // An archive opens a block it has not seen by making it.
+        let mut a = self.archive.clone();
+        let mut asked = Vec::new();
+        for nf in nfs {
+            let spent = || "a note spent before".to_string();
+            let (tx, open) = (a.spend(nf, start, now).ok_or_else(spent)?, a.open_now(nf).ok_or_else(spent)?);
+            v.accept_opened(&tx, &open).map_err(|e| format!("a note spent before, or its history: {e:?}"))?;
+            asked.push((tx, open));
+        }
+        let opening = |o: &routed_nullifiers::Opening| [&o.idx.to_le_bytes()[..], &o.leaf.lo, &o.leaf.hi, o.siblings.as_flattened()].concat();
+        let mut items = vec![self.view.shown()];
+        for (i, b) in cover(LADDER.levels, start, now).iter().enumerate() {
+            let path = v.closed_path(b).ok_or("a closed block this part of the state does not reach")?;
+            let depth = u8::try_from(path.len()).map_err(|_| "a map deeper than its keys")?;
+            let both = [opening(&asked[0].0.openings[i]), opening(&asked[1].0.openings[i])].concat();
+            items.push([&asked[0].0.roots[i][..], &[depth], path.as_flattened(), &both].concat());
+        }
+        items.push([opening(&asked[0].1), opening(&asked[1].1)].concat());
+        Ok(items)
+    }
+
+    /// What `owned`, a note of lamports of this account, leaves a frozen vault by: a spend of all of it that has `to`, an address on
+    /// Solana, paid `out` lamports. What is left of the note goes into notes under `change_salt` that no tree takes.
+    pub fn leaving(&self, owned: &Owned, to: &Hash, out: u64, change_salt: [u8; 24]) -> Result<Spending, String> {
+        let made = exit_notes(owned, out, (owned.note.owner_root, change_salt)).filter(|_| out != 0 && out < LIMIT).ok_or("more than the note has, or no lamports")?;
+        let at = self.find(&owned.note.commitment()).ok_or("no such note")?;
+        Spending::new(self.scope(), exit_binding(&self.scope(), &words(to), out, 0), owned, at, &self.tree, made, out).ok_or("no such note".into())
+    }
+
+    /// Prove [`Self::leaving`] for the verifier of the account's key, at the key's tier.
+    pub fn leave(&self, owned: &Owned, to: &Hash, out: u64, change_salt: [u8; 24], seed: [u8; 32]) -> Result<Leaving, String> {
+        let tier = SolanaSecurityTier::from_tag(self.key.out.tier).ok_or("a key without a tier")?;
+        Leaving::prove(&self.leaving(owned, to, out, change_salt)?, to, tier, seed)
+    }
+}
+
+/// A note on its way out of a frozen vault: the spend as the vault is told it, and its proof for the slab verifier on Solana.
+#[derive(Clone, Debug)]
+pub struct Leaving {
+    /// Who is paid on Solana, and how much.
+    pub to: Hash,
+    pub out: u64,
+    pub anchor: Hash,
+    pub nullifiers: [Hash; 2],
+    pub made: [Hash; 3],
+    /// The proof, and the statements root that the verifier's receipt is for.
+    pub proof: ProvedSlab,
+}
+
+impl Leaving {
+    /// Prove `s`, a spend bound to `to` ([`Shielded::leaving`]), at `tier`. Made by the note's owner, who keeps its key.
+    pub fn prove(s: &Spending, to: &Hash, tier: SolanaSecurityTier, seed: [u8; 32]) -> Result<Self, String> {
+        let made = s.made.map(|n| n.commitment());
+        let mut rng = XofRng::bound(seed, b"solana-squared/shielded-leave/v1", &[&s.binding, &s.root, made.as_flattened()], &[&words(&s.owned.key)]);
+        let mut fresh = || bytes(&std::array::from_fn(|_| rng.next_u64()));
+        // The second input is of nothing.
+        let (key, guard) = (fresh(), fresh());
+        let dummy = DrgPool5Note::standard(s.owned.note.asset_id, 0, owner_of(&key, &guard), fresh()[..24].try_into().expect("24 bytes"));
+        let empty = QuadStep { position: 0, siblings: [[0; 32]; 3] };
+        let w = Pool5SpendWitness {
+            depth: POOL5_QUAD_DEPTH,
+            pool_root: s.root,
+            pool_scope: s.scope,
+            tx_asset_id: s.owned.note.asset_id,
+            in_notes: [
+                Pool5InputWitness {
+                    note: s.owned.note, is_dummy: false, leaf_idx: s.at.into(), sk_spend: s.owned.key, guardian_policy_root: s.owned.guard, path: s.path.clone(),
+                },
+                Pool5InputWitness { note: dummy, is_dummy: true, leaf_idx: 0, sk_spend: key, guardian_policy_root: guard, path: vec![empty; POOL5_QUAD_DEPTH] },
+            ],
+            out_notes: s.made,
+            pub_out: s.out,
+            binding: s.binding,
+        };
+        let (st, flat) = w.build_statement_and_trace().map_err(|e| format!("{e:?}"))?;
+        let flat = zeroize::Zeroizing::new(flat);
+        let public: Vec<(u16, u64)> = st.public_words().into_iter().enumerate().map(|(i, w)| (i as u16, w)).collect();
+        let proof = prove_banked_sbf(BankedCircuit::Spend, POOL5_QUAD_DEPTH, &[&flat], &[&public], tier, &fresh()).ok_or("a spend's proof for Solana")?;
+        if proof.statements_root != st.statements_root() {
+            return Err("a proof of another statement".into());
+        }
+        Ok(Leaving { to: *to, out: s.out, anchor: s.root, nullifiers: [st.nf0, st.nf1], made: st.cm_out, proof })
+    }
+
+    /// The spend as a run begins with it (`dsig_solana_wire::note_out::SPEND`): whom it pays, how much, its root, its nullifiers and the
+    /// notes it makes. The account's key ([`Shielded::key_shown`]) and its record in the settled state come after.
+    pub fn shown(&self) -> Vec<u8> {
+        [&self.to[..], &self.out.to_le_bytes(), &self.anchor, self.nullifiers.as_flattened(), self.made.as_flattened()].concat()
+    }
 }
 
 /// How much of a leg is proofs, in bytes: the spends', and the clearing's.
@@ -1207,8 +1327,10 @@ pub fn proof_bytes(op: &Op) -> BTreeMap<&'static str, usize> {
 mod tests {
     use super::*;
 
+    const WAY: WayOut = WayOut { verifier: [0xC1; 32], key: [0xC2; 32], tier: 1 };
+
     fn account() -> Shielded {
-        let key = ShieldedKey { asset: 7, pool: [0; 50], slack: [0; 2], floor: 1, epoch_slots: 2 };
+        let key = ShieldedKey { asset: 7, pool: [0; 50], slack: [0; 2], floor: 1, epoch_slots: 2, out: WAY };
         Shielded::new(key, [1, 2, 3, 4], [5, 6, 7, 8], 0)
     }
 
@@ -1224,6 +1346,152 @@ mod tests {
         routed.iter().for_each(|r| drop(next.archive.insert(&r.tx).unwrap()));
         assert_eq!(part.nullifiers.commitment(), next.view.nullifiers.commitment(), "the leg's part ends where the account does");
         next
+    }
+
+    use super::super::shielded_note::{LADDER_DEPTH, LADDER_LEVELS, SPEND_KEY_SBF};
+    use super::super::tree::HostBlake3;
+    use dreggference_wire::pool5::Pool5SpendPublic;
+    use dreggference_wire::pool5_banked::verify_banked_sbf;
+    use dsig_solana_wire::keccak::HostKeccak256;
+    use dsig_solana_wire::ledger_run::{DEPTH, ZERO, chain_from, compress};
+    use dsig_solana_wire::note_out::{self, NoteOut, Refused};
+
+    const VAULT: Hash = [8; 32];
+    const TO: Hash = [0x77; 32];
+
+    /// A settled state whose one account is `s`, with `port` lamports: its digest, and what opens the account's record in it
+    /// (`dsig_solana_wire::wind_out::account`). It took in three entries.
+    fn settled(s: &Shielded, port: u64) -> ([u8; 50], Vec<u8>) {
+        let rec = [s.address, short(&s.key.digest()), [5, 3, 0, 0], ZERO, s.commitment(), [1, port, 0, 0]];
+        let leaf = chain_from(ZERO, &rec);
+        let accounts = (0..DEPTH).fold(leaf, |v, l| if s.address[0] >> l & 1 == 1 { compress(&ZERO, &v) } else { compress(&v, &ZERO) });
+        let a = chain_from(ZERO, &[accounts, [7; 4], [2, 3, 0, 0]]);
+        let blocks = [&[[7; 4], [8; 4], [1, 2, 4, 5]][..], &rec, &[ZERO; DEPTH]].concat();
+        (wide(&chain_from(ZERO, &[a, [8; 4], [1, 4, 5, 0]])), blocks.as_flattened().iter().flat_map(|w| w.to_le_bytes()).collect())
+    }
+
+    fn open(s: &Shielded, state: &[u8; 50], begun: &[u8]) -> Result<NoteOut, Refused> {
+        NoteOut::open(&HostKeccak256, &[1; 32], &VAULT, state, 3, &s.inst, begun)
+    }
+
+    /// An account with notes spent in four epochs, the last of them its current one, shows a frozen vault what the vault reads: two
+    /// nullifiers it never spent are taken, and the statement is the one a proof of that spend is for. Each nullifier it did spend is
+    /// refused where its block has it, a root it does not keep is refused, and no byte of what is shown can be another.
+    #[test]
+    fn a_frozen_vault_reads_what_the_account_shows() {
+        let mut s = account();
+        let old: [Hash; 5] = [[0x11; 32], [0x12; 32], [0x13; 32], [0x14; 32], [0x15; 32]];
+        for (i, (nfs, slot)) in [(&old[..2], 0), (&old[2..3], 3), (&old[3..4], 6), (&old[4..], 23)].into_iter().enumerate() {
+            s = spent(&s, nfs, slot);
+            s.view.add([[0x60 + i as u8; 32]]).unwrap();
+            s.view.close();
+        }
+        assert_eq!((s.view.nullifiers.start(), s.view.nullifiers.epoch(), s.anchors().len()), (0, 11, 5));
+        let (state, record) = settled(&s, 1_000);
+        let (out, made) = (400u64, [[0x31; 32], [0x32; 32], [0x33; 32]]);
+        let anchor = *s.anchors().last().unwrap();
+        let begun = |nfs: &[Hash; 2], anchor: &Hash| [&TO[..], &out.to_le_bytes(), anchor, nfs.as_flattened(), made.as_flattened(), &s.key_shown(), &record].concat();
+        let fresh: [Hash; 2] = [[0x41; 32], [0x42; 32]];
+        let items = s.shown_unspent(&fresh).unwrap();
+        // The epochs 0 to 10 are three closed blocks, of eight, two and one; the open one is the eleventh.
+        assert_eq!(items.len(), 1 + 3 + 1);
+
+        // The run before each item, and after the last.
+        let mut runs = vec![open(&s, &state, &begun(&fresh, &anchor)).unwrap()];
+        for item in &items {
+            let mut run = runs.last().unwrap().clone();
+            assert!(!run.whole());
+            run.items(&HostBlake3, item).unwrap();
+            runs.push(run);
+        }
+        let run = runs.last().unwrap();
+        assert!(run.whole());
+        assert_eq!((run.verifier, run.vk, run.tier, run.port, run.out, run.to), (WAY.verifier, WAY.key, 1, 1_000, out, TO));
+        let scope = s.scope();
+        let public = Pool5SpendPublic {
+            pool_root: anchor, pool_scope: scope, nf0: fresh[0], nf1: fresh[1], cm_out: made, pub_asset: note_asset(NATIVE), pub_out: out,
+            binding: exit_binding(&scope, &words(&TO), out, 0),
+        };
+        assert_eq!(run.statement, public.statements_root());
+
+        // Every root the account keeps, and none it does not.
+        for a in s.anchors() {
+            open(&s, &state, &begun(&fresh, a)).unwrap().items(&HostBlake3, &items[0]).unwrap();
+        }
+        assert_eq!(open(&s, &state, &begun(&fresh, &[0x60; 32])).unwrap().items(&HostBlake3, &items[0]), Err(Refused::Anchor));
+
+        // A spent nullifier, first or second: the account has nothing to show for it, and what an unspent pair shows is not taken for it.
+        for nf in &old {
+            for pair in [[*nf, fresh[1]], [fresh[0], *nf]] {
+                assert!(s.shown_unspent(&pair).unwrap_err().contains("a note spent before"));
+                let mut run = open(&s, &state, &begun(&pair, &anchor)).unwrap();
+                let read = items.iter().try_for_each(|i| run.items(&HostBlake3, i));
+                assert_eq!((read, run.whole()), (Err(Refused::Spent), false));
+            }
+        }
+
+        // One bit of each byte: of what a run begins with, only the spend's can be another, and then it is another statement.
+        let data = begun(&fresh, &anchor);
+        for at in 0..data.len() {
+            let mut other = data.clone();
+            other[at] ^= 1 << (at % 8);
+            if let Ok(r) = open(&s, &state, &other) {
+                assert!(at < note_out::SPEND && r.statement != run.statement, "byte {at} of what a run begins with");
+            }
+        }
+        for (n, item) in items.iter().enumerate() {
+            for at in 0..item.len() {
+                let mut other = item.clone();
+                other[at] ^= 1 << (at % 8);
+                assert!(runs[n].clone().items(&HostBlake3, &other).is_err(), "byte {at} of item {n}");
+            }
+        }
+    }
+
+    /// The vault tiles an account's epochs with the blocks the account opens, and reads a key and a state of the account's sizes.
+    #[test]
+    fn the_vault_tiles_epochs_as_the_account_does() {
+        let same = |born: u64, h: u64| {
+            let blocks = cover(LADDER.levels, born, h);
+            assert_eq!(note_out::cover(note_out::LEVELS, born, h, blocks.len() as u64), (blocks.len() as u64, None));
+            for (i, b) in blocks.iter().enumerate() {
+                assert_eq!(note_out::cover(note_out::LEVELS, born, h, i as u64).1, Some(note_out::Block { level: b.level, run: b.run }), "cover({born}, {h}) at {i}");
+            }
+        };
+        for born in 0..70 {
+            (born..born + 300).for_each(|h| same(born, h));
+        }
+        // Older than the ladder's top level.
+        for (born, age) in [(0, 256), (5, 3_000), (255, 1_025), (4_097, 70_000)] {
+            same(born, born + age);
+        }
+        assert_eq!((note_out::LEVELS, note_out::TREE, note_out::ANCHORS), (LADDER_LEVELS, LADDER_DEPTH, ANCHORS));
+        assert_eq!(account().key_shown().len(), note_out::KEY);
+    }
+
+    /// A note of lamports leaves: its owner's proof for Solana is of the statement the vault computes from what it is shown, under the
+    /// key that a wallet pins, and another recipient or amount is another statement.
+    #[test]
+    fn a_note_is_proved_for_the_verifier_on_solana() {
+        let (sk, guard) = ([0x51; 32], [0x52; 32]);
+        let note = DrgPool5Note::standard(note_asset(NATIVE), 900, owner_of(&sk, &guard), [9; 24]);
+        let owned = Owned { note, key: sk, guard };
+        let s = account().shield(vec![note], 0, Opening { exits: vec![], keys: vec![] }, 1).unwrap().after;
+        let left = s.leave(&owned, &TO, 400, [3; 24], [4; 32]).unwrap();
+        assert_eq!((left.nullifiers[0], left.anchor), (s.nullifier(&owned).unwrap(), *s.anchors().last().unwrap()));
+        assert!(verify_banked_sbf(BankedCircuit::Spend, POOL5_QUAD_DEPTH, SolanaSecurityTier::Everyday80, &left.proof));
+
+        let (state, record) = settled(&s, 900);
+        let mut run = open(&s, &state, &[left.shown(), s.key_shown(), record.clone()].concat()).unwrap();
+        s.shown_unspent(&left.nullifiers).unwrap().iter().for_each(|i| run.items(&HostBlake3, i).unwrap());
+        assert!(run.whole());
+        assert_eq!(run.statement, left.proof.statements_root);
+        for other in [Leaving { to: VAULT, ..left.clone() }, Leaving { out: 401, ..left.clone() }] {
+            assert_ne!(open(&s, &state, &[other.shown(), s.key_shown(), record.clone()].concat()).unwrap().statement, left.proof.statements_root);
+        }
+        // More than the note has, and nothing.
+        assert!(s.leaving(&owned, &TO, 901, [3; 24]).is_err() && s.leaving(&owned, &TO, 0, [3; 24]).is_err());
+        assert_eq!(left.proof.vk_digest, SPEND_KEY_SBF);
     }
 
     /// The receiver refuses a second spend of a nullifier in the active window and in the closed past, a stale history, another

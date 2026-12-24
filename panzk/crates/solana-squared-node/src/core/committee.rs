@@ -6,6 +6,7 @@
 //! because the keys it is of are erased.
 
 use std::collections::BTreeMap;
+use std::path::PathBuf;
 
 use ed25519_dalek::{Signer as _, SigningKey};
 use panzk_zkvm::solana_squared::blind_seq::{Ballot, BlindBatch, Member, Phase, StandSnapshot};
@@ -19,6 +20,7 @@ use super::{
 };
 use crate::book::{PublicPart, assemble};
 use crate::l1_shown::Shown;
+use crate::handover::Closed;
 use crate::slots;
 use crate::wire::{
     Sequencing, decode_availability, decode_blind_batch, decode_blind_cert, decode_settled_step_batch, decode_ticket_key, decode_ticket_release, encode_blind_cert, encode_ticket_key,
@@ -44,6 +46,10 @@ pub(super) struct Seat {
     /// What shows L1 the claims of the batches it signed and has not seen published. It checked them, so it takes nobody else's.
     shows: BTreeMap<u64, Shown>,
     follows: Follower,
+    /// Where the end of its epoch is written, and the file of its seed.
+    closed: (Closed, PathBuf),
+    /// Its epoch is over, and its secrets are gone.
+    over: bool,
     /// The secrets of its seats of slot encryption, by pair. They are taken when their keys are made, and those are written before they are sent.
     slots: Vec<Vec<Secret>>,
     /// Votes it was asked for where there are many producers: another block may still come that everybody takes.
@@ -78,7 +84,7 @@ struct Locked {
 }
 
 impl Seat {
-    pub(super) fn open(c: &Common, mut member: Member, mut slots: Vec<Vec<Secret>>, key: SigningKey, said: ReplayState) -> Result<Self, String> {
+    pub(super) fn open(c: &Common, mut member: Member, mut slots: Vec<Vec<Secret>>, key: SigningKey, said: ReplayState, closed: (Closed, PathBuf)) -> Result<Self, String> {
         if c.roster.get(member.index() as usize) != Some(&key.verifying_key().to_bytes()) {
             return Err("the key is not the member's in the roster".into());
         }
@@ -96,12 +102,36 @@ impl Seat {
             let s = DeskState::from_bytes(&c.env, state)?;
             before.insert(s.seq, s);
         }
-        Ok(Seat { member, key, said, unwritten: BTreeMap::new(), locked: BTreeMap::new(), before, checkpoints: 0, shows: BTreeMap::new(), follows: Follower::default(), slots, calls: vec![], voted: None, ballots: 0 })
+        Ok(Seat { member, key, said, unwritten: BTreeMap::new(), locked: BTreeMap::new(), before, checkpoints: 0, shows: BTreeMap::new(), follows: Follower::default(), closed, over: false, slots, calls: vec![], voted: None, ballots: 0 })
+    }
+
+    /// Once L1 has another committee, this one's epoch is over, whether or not this member signed that: its secrets go, on the disk and here.
+    pub(super) fn on_l1(&mut self, c: &Common) -> Result<Effects, String> {
+        let next = c.l1.as_ref().ok_or("no L1")?.roster.to_handoff()?;
+        if next.instance != c.com.roster.instance || next.epoch <= c.com.roster.epoch {
+            return Ok(vec![]);
+        }
+        let first = !std::mem::replace(&mut self.over, true);
+        if first {
+            self.member.close();
+            self.slots.clear();
+            self.unwritten.clear();
+        }
+        // Until the disk has it, it is tried again. The member may have signed for another committee, which L1 did not take: the seed is gone then too.
+        if self.closed.0.next(&c.com.roster, Some(&self.closed.1))?.is_none() {
+            self.closed.0.close(&c.com.roster, &next, Some(&self.closed.1))?;
+        } else if !first {
+            return Ok(vec![]);
+        }
+        Ok(vec![super::alert("epoch_over", format!("the committee of epoch {} has the vault: this member's secrets of epoch {} are gone", next.epoch, c.com.roster.epoch))])
     }
 
     /// Get the published batches that did not reach this member.
     pub(super) fn tick(&mut self, c: &Common, wal: &mut Wal) -> Result<Effects, String> {
         let mut out = self.follows.tick(c, Some(self.member.index()));
+        if self.over {
+            return Ok(out);
+        }
         out.extend(self.decide(c, wal)?);
         Ok(out)
     }
@@ -408,12 +438,13 @@ impl Seat {
             _ => vec![],
         };
         let blind = slots::unsealed(&batch, opened, slotted);
+        c.know_draw(seq);
         let made = assemble(&mut c.env, &pre, &public, &blind, false)?;
         if made.header != settled.header {
             return Err("the header is not of the batch that was locked".into());
         }
         c.env.prepare(settled.batch.claims.iter().zip(&settled.claims.proofs))?;
-        settled.verify(&c.env.world, &c.env.of, &made.place, made.inbox, &pre.ledger.commitment())?;
+        c.env.with_tables(&public, |env| settled.verify(&env.world, &env.of, &made.place, made.inbox, &pre.ledger.commitment()))?;
         let after = c.state_of(&settled.header, &unhex("a state", &how.after_hex)?)?;
         if !after.agrees(&made.after) {
             return Err("the records or the admitted circuits are not the batch's".into());
@@ -504,6 +535,9 @@ impl Seat {
     }
 
     pub(super) fn on_msg(&mut self, c: &mut Common, wal: &mut Wal, from: PeerId, msg: WireMsg) -> Result<Effects, String> {
+        if self.over && !matches!(msg, WireMsg::PublishDaStrip { .. } | WireMsg::SampleDa { .. } | WireMsg::FetchAdmission { .. } | WireMsg::DaSampleReply { .. }) {
+            return Err("this member's epoch is over".into());
+        }
         match msg {
             WireMsg::FetchTicketKey { lane_hex, ticket } => {
                 let key = self.member.publish(&lane_of_hex(&lane_hex)?, ticket).map_err(why)?;

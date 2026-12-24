@@ -68,15 +68,29 @@ impl Spend {
 }
 
 impl Spending {
+    /// What a proof of this spend from `seed` is made with: its randomness, and the second input, which is of nothing: its key,
+    /// its guard and its note.
+    fn made_with(&self, seed: [u8; 32]) -> (XofRng, Hash, Hash, DrgPool5Note) {
+        let made = self.made.map(|n| n.commitment());
+        let mut rng =
+            XofRng::bound(seed, b"solana-squared/shielded-spend/v1", &[&self.binding, &self.root, made.as_flattened()], &[&words(&self.owned.key)]);
+        let mut fresh = || bytes(&std::array::from_fn(|_| rng.next_u64()));
+        let (key, guard) = (fresh(), fresh());
+        let dummy = DrgPool5Note::standard(self.owned.note.asset_id, 0, owner_of(&key, &guard), fresh()[..24].try_into().expect("24 bytes"));
+        (rng, key, guard, dummy)
+    }
+
+    /// The second input of the spend proved from `seed`: its key, its guard and its note. Another proof about the same spend has the
+    /// same second nullifier by it (`super::credentials::Innocence`).
+    pub fn second_input(&self, seed: [u8; 32]) -> (Hash, Hash, DrgPool5Note) {
+        let (_, key, guard, dummy) = self.made_with(seed);
+        (key, guard, dummy)
+    }
+
     /// Prove it.
     pub fn prove(&self, profile: BinZkProfile, seed: [u8; 32]) -> Result<Spend, String> {
         let (owned, asset) = (&self.owned, self.owned.note.asset_id);
-        let made = self.made.map(|n| n.commitment());
-        let mut rng = XofRng::bound(seed, b"solana-squared/shielded-spend/v1", &[&self.binding, &self.root, made.as_flattened()], &[&words(&owned.key)]);
-        let mut fresh = || bytes(&std::array::from_fn(|_| rng.next_u64()));
-        // The second input is of nothing.
-        let (key, guard) = (fresh(), fresh());
-        let dummy = DrgPool5Note::standard(asset, 0, owner_of(&key, &guard), fresh()[..24].try_into().expect("24 bytes"));
+        let (mut rng, key, guard, dummy) = self.made_with(seed);
         let empty = QuadStep { position: 0, siblings: [[0; 32]; 3] };
         let w = Pool5SpendWitness {
             depth: POOL5_QUAD_DEPTH,

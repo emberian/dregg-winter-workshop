@@ -18,7 +18,8 @@ use std::time::{Duration, Instant};
 
 use dsig_binfield::{BinTarget, BinZkProfile};
 use dsig_field::rng::XofRng;
-use panzk_zkvm::floor_checker::{CodeTerm, ZkLeanFace, floor_statement_goal_hash};
+use panzk_zkvm::floor_checker::{CodeTerm, ZkLeanFace};
+use panzk_zkvm::zolean_statement::goal_hash;
 use panzk_zkvm::vk_refine::{VkNames, compile_vk, exec_canon};
 use panzk_zkvm::vk_registry::{AdmittedVkRegistry, VkAdmitError, VkInterface};
 use panzk_zkvm::zklean::{ZkLeanTables, parse_zlpub};
@@ -247,7 +248,7 @@ fn flow(profile: BinZkProfile) {
     assert_ne!(weak_env.env_root, env_root, "the weakened interface is another interface");
     let weak_pub = pub_io(UNDER_WEAK);
     let weak_claim = weak_face.statement_code_pub(&weak_pub).unwrap();
-    let weak_goal = floor_statement_goal_hash(weak_face.head, &weak_claim, &BTreeSet::new()).unwrap();
+    let weak_goal = goal_hash(weak_face.head, &weak_claim, &BTreeSet::new());
     let weak_cert = admission(&weak_env, UNDER_WEAK, profile);
     ZoleanCert::from_bytes(&weak_cert.bytes)
         .unwrap()
@@ -316,8 +317,8 @@ fn flow(profile: BinZkProfile) {
     assert!(fresh.admit_statement(&stmt, &isqrt_cert.bytes[..isqrt_cert.bytes.len() - 1]).is_err(), "a truncated certificate");
     let cert = ZoleanCert::from_bytes(&isqrt_cert.bytes).unwrap();
     let mut reflected = cert.clone();
-    reflected.entry_mode = ZoleanEntryMode::ReflectedUpgrade { cmd_word: 0 };
-    assert!(matches!(fresh.admit_statement(&stmt, &reflected.to_bytes()), Err(VkAdmitError::Certificate(_))), "relabelled as a reflected upgrade");
+    reflected.entry_mode = ZoleanEntryMode::Reflected;
+    assert!(matches!(fresh.admit_statement(&stmt, &reflected.to_bytes()), Err(VkAdmitError::Certificate(_))), "relabelled as reflecting its goal");
     let mut imported = cert.clone();
     imported.bus_port_commits.push(ZoleanBusPort { direction: BusPortDir::ImportHyp, schema: ZOLEAN_PROP_BUS_SCHEMA, commit: cert.goal_expr_hash });
     assert!(matches!(fresh.admit_statement(&stmt, &imported.to_bytes()), Err(VkAdmitError::Proof(_))), "an imported hypothesis");

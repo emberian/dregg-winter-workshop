@@ -90,7 +90,7 @@ fn wrap() {
     assert_eq!(c.domain, ZoleanDomain::ZkLean);
     assert_eq!(
         c.entry_mode,
-        ZoleanEntryMode::ReflectedUpgrade { cmd_word: CMD }
+        ZoleanEntryMode::Reflected
     );
     assert_eq!(
         (c.env_root, c.goal_expr_hash, c.entry_arg0),
@@ -104,7 +104,7 @@ fn wrap() {
     let stmt = SemVmStatement {
         entry_region: 15,
         arg0: 10,
-        arg1: CMD,
+        arg1: 0,
         pre_root: a,
         fuel_limit: c.fuel_limit,
         ret0: c.ret0,

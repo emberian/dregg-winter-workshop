@@ -68,14 +68,12 @@ impl SemVmProgram {
             (2, $co:expr, $p:expr) => {
                 (1, 2)
             };
-            (3, $co:expr, $p:expr) => {{
-                // Index, two share sums, one row per host, one batch per
-                // lifted target, and one shared batch for every host and
-                // pointer segment, each segment keeping its own claim.
-                let h = ($co).hosts.len();
-                let parts = ($co).target.parts.len();
-                (parts + 2 * h, 3 + h + parts + usize::from(h != 0))
-            }};
+            (3, $co:expr, $p:expr) => {
+                // The index, the hosts' one row sum-check and the one batch of
+                // every segment, a part's, a host's and its pointers', each
+                // segment keeping its own claim.
+                (($co).target.parts.len() + 2 * ($co).hosts.len(), 3)
+            };
             (4, $co:expr, $p:expr) => {{
                 // The hosts of one segment and geometry are one group: a
                 // shift check and a word batch, one claim. A host reading a
@@ -253,12 +251,12 @@ mod tests {
         // ends of the two shared sum-checks.
         assert_eq!(
             runs.iter().map(|r| (r.family, r.claims.len(), r.queries.len())).collect::<Vec<_>>(),
-            [("regions", 3, 8), ("arena_link", 5, 17), ("aligned_link", 2, 2), ("wiring", 2, 3)]
+            [("regions", 3, 8), ("arena_link", 5, 13), ("aligned_link", 2, 2), ("wiring", 2, 3)]
         );
         let end = runs.last().unwrap();
         assert_eq!(
             (end.slots.end, end.claims.end, end.queries.end),
-            (296, 12, 30)
+            (296, 12, 26)
         );
         let mut zeros = vec![BinExt::ZERO; end.slots.end + 2 * 20];
         assert!(check_bank_scales(&runs, 20, BinExt::ZERO, &zeros));

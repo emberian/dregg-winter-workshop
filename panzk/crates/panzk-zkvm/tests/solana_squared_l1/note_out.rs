@@ -1,0 +1,230 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//! A note of a shielded account leaves a vault whose committee is gone (Lean `PanZk.Zkvm.ShieldedFrozenExit`, `Moves.note`): its owner proves a spend for the slab
+//! verifier program that the account's key names, the vault reads the settled state in a run, and pays on that program's receipt. Both programs are the built ones
+//! (`DSIG_SOLANA_SBF_SO` names the verifier's), and the proofs are made here.
+use super::*;
+use dreggference_wire::pool5::DrgPool5Note;
+use dreggference_wire::pool5_banked::{BankedCircuit, banked_sbf_vk};
+use dsig_solana_wire::note_out::{self, Refused as No};
+use dsig_solana_wire::prover::ProvedSlab;
+use dsig_solana_wire::wprg::VkView;
+use panzk_zkvm::solana_squared::shielded_amm::{Leaving, Opening as Named, Owned, Shielded, ShieldedKey, WayOut, note_asset, owner_of};
+
+/// Where the slab verifier program is.
+const VERIFIER: Pubkey = Pubkey::new_from_array([98; 32]);
+const NOTES: Address = [0xC5; 32];
+const TIER: u8 = 1;
+
+/// Whether the program refused for this reason.
+fn no(r: &TransactionResult, why: No) -> bool {
+    r.as_ref().is_err_and(|e| format!("{:?}", e.err).ends_with(&format!("Custom({}))", why as u32)))
+}
+
+fn units(r: TransactionResult) -> u64 {
+    r.unwrap_or_else(|e| panic!("{:?}: {:?}", e.err, e.meta.logs)).compute_units_consumed
+}
+
+impl L1 {
+    fn verifier(accounts: Vec<AccountMeta>, data: Vec<u8>) -> L1Instruction {
+        L1Instruction { program_id: VERIFIER, accounts, data }
+    }
+
+    /// Seal the spend circuit's key in the verifier program: its account, under the digest that a shielded key names.
+    fn seal_spend_key(&mut self) -> Pubkey {
+        let (payload, digest) = banked_sbf_vk(BankedCircuit::Spend, 12).unwrap();
+        let (payer, salt) = (self.payer.pubkey(), [0x5A; 32]);
+        let account = Pubkey::find_program_address(&[wire::VK_SEED, payer.as_ref(), &salt], &VERIFIER).0;
+        let signer = AccountMeta::new(payer, true);
+        let init = [&[wire::OP_INIT_VK][..], &salt, &(payload.len() as u32).to_le_bytes()].concat();
+        self.send(&[Self::verifier(vec![signer.clone(), rw(account), ro(Pubkey::default())], init)], false).unwrap();
+        for (i, chunk) in payload.chunks(CHUNK).enumerate() {
+            let data = [&[wire::OP_WRITE_VK][..], &((i * CHUNK) as u32).to_le_bytes(), chunk].concat();
+            self.send(&[Self::verifier(vec![signer.clone(), rw(account)], data)], false).unwrap();
+        }
+        // The lowering of the circuit is checked a part a call.
+        let mut calls = 0;
+        while self.svm.get_account(&account).unwrap().data[wire::VK_PHASE] != wire::PHASE_FROZEN {
+            self.send_in(&[Self::verifier(vec![signer.clone(), rw(account)], vec![wire::OP_FREEZE_VK])], false, 1_400_000).unwrap();
+            calls += 1;
+        }
+        assert_eq!(self.svm.get_account(&account).unwrap().data[wire::VK_DIGEST..wire::VK_PHASE], digest);
+        println!("the spend circuit's key: {} bytes, sealed in {calls} calls", payload.len());
+        account
+    }
+
+    /// Stage a proof in the verifier program, and have it checked: the stage, which its writer alone can spend.
+    fn stage_proof(&mut self, vk: Pubkey, salt: u8, proved: &ProvedSlab) -> Pubkey {
+        let (payer, salt, proof) = (self.payer.pubkey(), [salt; 32], &proved.proof_bytes);
+        let stage = Pubkey::find_program_address(&[wire::STAGE_SEED, payer.as_ref(), &salt], &VERIFIER).0;
+        let signer = AccountMeta::new(payer, true);
+        let init = [&[wire::OP_INIT_STAGE][..], &salt, &proved.statements_root, &1u16.to_le_bytes(), &[TIER], &(proof.len() as u32).to_le_bytes()].concat();
+        self.send(&[Self::verifier(vec![signer.clone(), ro(vk), rw(stage), ro(Pubkey::default())], init)], false).unwrap();
+        for (i, chunk) in proof.chunks(CHUNK).enumerate() {
+            let data = [&[wire::OP_WRITE_STAGE][..], &((i * CHUNK) as u32).to_le_bytes(), chunk].concat();
+            self.send(&[Self::verifier(vec![signer.clone(), rw(stage)], data)], false).unwrap();
+        }
+        // The stage has the verifier's scratch after the proof, and grows a step a call.
+        let key = banked_sbf_vk(BankedCircuit::Spend, 12).unwrap().0;
+        let tail = VkView::parse(key).unwrap().wprg.scratch_tail_bytes_for_tier(TIER);
+        let size = wire::slab_stage_size(TIER, 0, proof.len(), tail).unwrap();
+        while self.svm.get_account(&stage).unwrap().data.len() < size {
+            self.send(&[Self::verifier(vec![signer.clone(), rw(stage)], vec![wire::OP_WRITE_STAGE, 0, 0, 0, 0])], false).unwrap();
+        }
+        self.send_in(&[Self::verifier(vec![signer, ro(vk), rw(stage)], vec![wire::OP_FREEZE_STAGE])], false, 1_400_000).unwrap();
+        let crank = [&[wire::OP_VERIFY_CRANK, u8::MAX][..], &(dsig_solana_wire::meter::METER.budget as u32).to_le_bytes()].concat();
+        let (mut calls, mut most) = (0, 0);
+        while self.svm.get_account(&stage).unwrap().data[wire::STAGE_PHASE] != wire::PHASE_VERIFIED {
+            most = most.max(units(self.send_in(&[Self::verifier(vec![ro(vk), rw(stage)], crank.clone())], false, 1_400_000)));
+            calls += 1;
+            assert!(calls < 256, "a proof that is not checked");
+        }
+        println!("a spend's proof: {} bytes, checked in {calls} calls of at most {most} CU", proof.len());
+        stage
+    }
+
+    fn note_run(&self, salt: u64) -> Pubkey {
+        Pubkey::find_program_address(&[note_out::RUN_SEED, self.vault.as_ref(), &self.payer.pubkey().to_bytes(), &salt.to_le_bytes()], &PROGRAM).0
+    }
+
+    /// Begin a run with a spend, the account's key and its record.
+    fn note_open(&mut self, salt: u64, begun: &[u8]) -> TransactionResult {
+        let accounts = vec![AccountMeta::new(self.payer.pubkey(), true), ro(self.vault), rw(self.note_run(salt)), ro(Pubkey::default())];
+        self.send_in(&[self.ix(accounts, [&[note_out::OPEN][..], &salt.to_le_bytes(), begun].concat())], false, 1_400_000)
+    }
+
+    fn note_item(&mut self, salt: u64, item: &[u8]) -> TransactionResult {
+        let accounts = vec![AccountMeta::new(self.payer.pubkey(), true), rw(self.note_run(salt))];
+        self.send_in(&[self.ix(accounts, [&[note_out::ITEMS, 0][..], item].concat())], false, 1_400_000)
+    }
+
+    /// A run that reads all of `items`: the units of each call, the first of them the opening.
+    fn note_read(&mut self, salt: u64, begun: &[u8], items: &[Vec<u8>]) -> Vec<u64> {
+        let mut spent = vec![units(self.note_open(salt, begun))];
+        spent.extend(items.iter().map(|i| units(self.note_item(salt, i))));
+        spent
+    }
+
+    /// Pay by the run `salt` and the checked proof in `stage`.
+    fn note_pay(&mut self, salt: u64, place: u32, to: Address, nfs: &[[u8; 32]; 2], stage: Pubkey) -> TransactionResult {
+        let at = |seed: &[u8], last: &[u8]| Pubkey::find_program_address(&[seed, self.vault.as_ref(), &place.to_le_bytes(), last], &PROGRAM).0;
+        let went = Pubkey::find_program_address(&[l1::WENT_SEED, self.vault.as_ref(), &place.to_le_bytes()], &PROGRAM).0;
+        let accounts = vec![
+            AccountMeta::new(self.payer.pubkey(), true), rw(self.vault), ro(self.note_run(salt)), rw(went), rw(Pubkey::new_from_array(to)),
+            rw(at(note_out::MARK_SEED, &nfs[0])), rw(at(note_out::MARK_SEED, &nfs[1])), ro(Pubkey::default()), ro(VERIFIER), rw(stage),
+        ];
+        self.send_in(&[self.ix(accounts, vec![note_out::OUT])], false, 400_000)
+    }
+}
+
+/// Three owners have notes of lamports in a shielded account, one of them spent before the last settlement. The vault is frozen. The first owner leaves with her note,
+/// and nobody leaves by it again; the spent one is refused where its block has it; a proof for one recipient pays no other; and no more leaves than the account's port has.
+#[test]
+fn a_shielded_note_leaves_a_frozen_vault() {
+    let vault = L1::vault_address();
+    let mut chain = step_ledger(solana_key(&vault.to_bytes()));
+    let inst = chain.chain.instance();
+    let key = ShieldedKey { asset: USD, pool: [0; 50], slack: [0; 2], floor: 1, epoch_slots: 2, out: WayOut::by(VERIFIER.to_bytes(), TIER) };
+    let address = root_of(&NOTES);
+    let owner = |n: u8, amount: u64| {
+        let (sk, guard) = ([n; 32], [n ^ 0xFF; 32]);
+        Owned { note: DrgPool5Note::standard(note_asset(NATIVE), amount, owner_of(&sk, &guard), [n; 24]), key: sk, guard }
+    };
+    let (ann, ben, cat) = (owner(1, 1_500_000), owner(2, 3_000_000), owner(3, 700_000));
+    // The port has less than the notes are worth: a ledger never leaves it so, and the vault pays no more all the same.
+    let held = 4_000_000;
+    let made = Shielded::new(key, inst, address, 0).shield(vec![ann.note, ben.note, cat.note], 0, Named { exits: vec![], keys: vec![] }, 1).unwrap().after;
+    let leaves: Vec<[u8; 32]> = [&ann, &ben, &cat].iter().map(|o| o.note.commitment()).collect();
+    // The third note was spent in epoch 2, and somebody's in epoch 5, where the account was when the ledger ended.
+    let spent = made.nullifier(&cat).unwrap();
+    let s = Shielded::restore(key, inst, address, 0, &leaves, made.anchors().to_vec(), &[(spent, 2), ([0x99; 32], 5)], 5).unwrap();
+
+    let mut accounts: Vec<(Root, Account)> = chain.ledger.accounts().map(|(k, a)| (*k, a.clone())).collect();
+    accounts.push((address, step::account(&step::claims::vk_of(&VkDesc::Shielded(key)), &s.commitment())));
+    chain.ledger = StepLedger::genesis(accounts, &[]).unwrap();
+    let genesis = chain.ledger.clone();
+    let name: Vec<u8> = inst.iter().flat_map(|w| w.to_le_bytes()).collect();
+    let mut l = L1::open_with(&genesis.commitment(), name.try_into().unwrap());
+    let so = std::env::var_os("DSIG_SOLANA_SBF_SO").map_or_else(|| root().join("dsig-v2/crates/dsig-solana-sbf/target/deploy/dsig_solana_sbf.so"), Into::into);
+    l.svm.add_program(VERIFIER, &std::fs::read(&so).unwrap_or_else(|e| panic!("{}: {e}", so.display()))).unwrap();
+    l.deposit(held, at(&address));
+    let mut b = chain.batch();
+    b.deposit(address, held).unwrap();
+    let r = l.open_run(1, &genesis).unwrap();
+    l.run_batch(r, &b.l1_items(SHOWN).unwrap()).unwrap();
+    let last = b.ledger().clone();
+    let h = Header { inbox: 1, ..header_of(&l, &genesis.commitment(), last.commitment(), &[]) };
+    l.settle_with(&h, &l.certificate(&h, &[0, 1, 2]), true, &[r]).unwrap();
+
+    // What each owner makes on its own device, and what anybody reads of the settled state.
+    let (place, record) = (address[0] as u32, last.escape(&address, wind_out::ONE_TIME).unwrap()[1..].to_vec());
+    let (bob, eve) = ([0xB0; 32], [0xE0; 32]);
+    let prove = |o: &Owned, n: u64, seed: u8| {
+        let t = std::time::Instant::now();
+        let x = s.leave(o, &bob, n, [seed; 24], [seed; 32]).unwrap();
+        println!("a spend proved for Solana in {:?}", t.elapsed());
+        x
+    };
+    let begun = |x: &Leaving| [x.shown(), s.key_shown(), record.clone()].concat();
+    let ann_out = prove(&ann, 1_500_000, 7);
+    let items = s.shown_unspent(&ann_out.nullifiers).unwrap();
+    let vk = l.seal_spend_key();
+    let stage = l.stage_proof(vk, 1, &ann_out.proof);
+
+    // Not before the freeze.
+    l.warp(LEASE_SLOTS + WIND_SLOTS + 1);
+    assert!(bad_state(l.note_open(1, &begun(&ann_out))));
+    l.wind_out().unwrap();
+
+    // A proof that has bob paid pays nobody else: the run for eve is whole, and the receipt is not its spend's.
+    let to_eve = Leaving { to: eve, ..ann_out.clone() };
+    l.note_read(1, &begun(&to_eve), &items);
+    assert!(no(&l.note_pay(1, place, eve, &ann_out.nullifiers, stage), No::Receipt));
+    assert!(no(&l.note_pay(1, place, bob, &ann_out.nullifiers, stage), No::Order));
+
+    // The owner leaves with her note: a run of five calls, and the payment.
+    let read = l.note_read(2, &begun(&ann_out), &items);
+    // A run that is not whole pays nothing.
+    let early = l.note_run(3);
+    l.note_open(3, &begun(&ann_out)).unwrap();
+    assert!(l.svm.get_account(&early).is_some() && no(&l.note_pay(3, place, bob, &ann_out.nullifiers, stage), No::Order));
+    let had = (l.svm.get_balance(&Pubkey::new_from_array(bob)).unwrap_or(0), l.svm.get_balance(&l.vault).unwrap());
+    let paid = units(l.note_pay(2, place, bob, &ann_out.nullifiers, stage));
+    println!("a note out of a frozen vault: the run {read:?} CU ({} blocks), the payment {paid} CU", items.len() - 1);
+    assert_eq!(l.svm.get_balance(&Pubkey::new_from_array(bob)).unwrap(), had.0 + 1_500_000);
+    assert_eq!(l.svm.get_balance(&l.vault).unwrap(), had.1 - 1_500_000);
+
+    // The same note again: the proof is checked once more, the port has the lamports, and the vault has the nullifiers.
+    let again = l.stage_proof(vk, 2, &ann_out.proof);
+    let r = l.note_pay(2, place, bob, &ann_out.nullifiers, again);
+    assert!(r.as_ref().is_err_and(|e| format!("{:?}", e.err).contains("InvalidSeeds")), "{r:?}");
+
+    // A note that was spent before the freeze: its nullifier is in the block of epoch 2, whatever is shown for it.
+    let gone = Leaving { nullifiers: [spent, ann_out.nullifiers[1]], ..ann_out.clone() };
+    assert!(s.shown_unspent(&gone.nullifiers).is_err());
+    l.note_open(4, &begun(&gone)).unwrap();
+    l.note_item(4, &items[0]).unwrap();
+    assert!(no(&l.note_item(4, &items[1]), No::Spent));
+    // And one spent in the epoch the state was settled in, in the open block.
+    let now = Leaving { nullifiers: [ann_out.nullifiers[0], [0x99; 32]], ..ann_out.clone() };
+    l.note_open(5, &begun(&now)).unwrap();
+    let (last_item, before) = items.split_last().unwrap();
+    before.iter().for_each(|i| drop(units(l.note_item(5, i))));
+    assert!(no(&l.note_item(5, last_item), No::Spent));
+
+    // The port has 2,500,000 left. A spend of 3,000,000 is not paid, and one of what is left is.
+    let much = prove(&ben, 3_000_000, 8);
+    l.note_read(6, &begun(&much), &s.shown_unspent(&much.nullifiers).unwrap());
+    let stage = l.stage_proof(vk, 3, &much.proof);
+    assert!(no(&l.note_pay(6, place, bob, &much.nullifiers, stage), No::Amount));
+    let rest = prove(&ben, 2_500_000, 9);
+    assert_eq!(rest.nullifiers[0], much.nullifiers[0]);
+    l.note_read(7, &begun(&rest), &s.shown_unspent(&rest.nullifiers).unwrap());
+    let stage = l.stage_proof(vk, 4, &rest.proof);
+    units(l.note_pay(7, place, bob, &rest.nullifiers, stage));
+    assert_eq!(l.svm.get_balance(&Pubkey::new_from_array(bob)).unwrap(), had.0 + held);
+    assert_eq!(l.svm.get_balance(&l.vault).unwrap(), had.1 - held);
+    // Its payer closes a run.
+    let accounts = vec![AccountMeta::new(l.payer.pubkey(), true), rw(l.note_run(7))];
+    l.send(&[l.ix(accounts, vec![note_out::CLOSE])], false).unwrap();
+    assert!(l.svm.get_account(&l.note_run(7)).is_none_or(|a| a.lamports == 0));
+}

@@ -92,6 +92,15 @@ pub enum Ops {
         #[arg(long)]
         seq: u64,
     },
+    /// End the epoch of a member of the committee, whose node is down, and sign that the committee of the entry comes after it. The member's seed is written over first:
+    /// it votes on nothing more of the epoch and opens no order of it. A quorum's signatures make the hand-over on L1. Asked again, it signs the same entry again.
+    HandOver {
+        #[arg(long)]
+        config: PathBuf,
+        /// The next committee's entry (`Handoff::to_bytes`), in hex.
+        #[arg(long)]
+        entry_hex: String,
+    },
     /// Freeze a vault whose committee is gone, for good, once L1 allows it.
     WindOut {
         #[command(flatten)]
@@ -224,6 +233,14 @@ pub fn run(ops: Ops) -> Result<(), String> {
             Ok(())
         }
         Ops::Claim { by, seq } => claim(&by, seq),
+        Ops::HandOver { config, entry_hex } => {
+            let c = RoleConfig::load(&config)?;
+            let m = NetworkManifest::load(&c.network_manifest)?;
+            let next = crate::handover::entry(&crate::book::unhex("entry_hex", &entry_hex)?).ok_or("entry_hex: not a committee's entry")?;
+            let l1 = SolanaRpcL1Client::from_manifest(&m, None, None)?.observe_vault()?;
+            println!("{}", hex::encode(crate::handover::close(&c, &m, &next, &l1)?));
+            Ok(())
+        }
         Ops::WindOut { by } => {
             let (_, l1) = by.open()?;
             l1.execute_action(&L1Action::WindOut)?;

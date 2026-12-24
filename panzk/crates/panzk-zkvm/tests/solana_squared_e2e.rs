@@ -2964,6 +2964,8 @@ mod elf;
 use elf::load_elf;
 #[path = "solana_squared_l1/mempool.rs"]
 mod mempool;
+#[path = "solana_squared_l1/note_out.rs"]
+mod note_out_l1;
 #[path = "solana_squared_l1/proved.rs"]
 mod proved;
 #[path = "solana_squared_l1/span.rs"]

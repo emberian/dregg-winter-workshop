@@ -1,6 +1,6 @@
 //! `BushelHost` upgrades gated by floor checkers that verify hiding zero-knowledge `.zolean`
 //! proofs (`ZKU1`): ZkLean proofs of `PanZk.ZkLean.UpgradeFloor.FloorStatement code`
-//! on `zklean_semvm.sembook` + `UpgradeFloorGate` (`R_15: reflect_upgrade`), and universal
+//! on `zklean_semvm.sembook` + `UpgradeFloorGate` (`R_15: reflect_goal`), and universal
 //! rule-hiding zkHOL proofs of the same gate's case table on `zkhol_semvm.sembook`.
 
 use dsig_binfield::BinZkProfile;
@@ -277,7 +277,7 @@ fn upgrade_flow<F: FloorChecker>(checker: F, floor_spec: Digest50, genesis: &Flo
 }
 
 /// The floor's two statements execute cleanly on universal `zklean_semvm.sembook` under ONE shared
-/// 48-byte `HolographicEnv` root (`R_15: reflect_upgrade` + `UpgradeFloorGate`); the regression's
+/// 48-byte `HolographicEnv` root (`R_15: reflect_goal` + `UpgradeFloorGate`); the regression's
 /// tables satisfy only the weakened floor; statements over another interface and damaged witnesses
 /// are refused.
 #[test]

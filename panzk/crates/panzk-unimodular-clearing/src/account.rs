@@ -1,0 +1,385 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//! The account that holds a market's deposits (Lean `PanZk.Zkvm.BasketMarket`, step by step).
+//!
+//! A deposit is a note's commitment, paid for in the open: its batch, asset, amount and owner are seen, and its order is behind the note's
+//! tag. When a batch has closed, the orders listed are opened with the prices and their fills, and [`State::resolve`] takes them when they are
+//! the equilibrium with the least prices of the deposits listed, each of which holds what its order may cost. Then [`State::leave`]
+//! pays: a filled deposit what its order came to; one that was passed over, or still waits at the deadline, itself.
+//!
+//! So who lists the orders decides which take part, and nothing else. What the account holds is what its deposits may take out, whoever that
+//! is (Lean `port_is_claims`).
+
+use std::collections::BTreeMap;
+
+use dreggference_wire::pool5::DrgPool5Note;
+
+use crate::bind::{Terms, hash};
+use crate::order::OrderShape;
+use crate::solver::solve_unimodular_equilibrium;
+use crate::unimodular::{
+    DualOrderWitness, OrderSide, TightArc, UnimodularOrder, VenueSetFacility, WalrasianCertificate, verify_least_prefix_witness,
+    verify_walrasian_certificate,
+};
+use crate::{ClearingError, Hash, MAX_GOODS};
+
+/// The id an asset has in its ledger.
+pub type Asset = u64;
+
+/// Amounts are below this.
+pub const LIMIT: u64 = 1 << 62;
+
+/// What an account is under (Lean `Market`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Market {
+    pub money: Asset,
+    /// In the order whose runs are baskets.
+    pub goods: Vec<Asset>,
+    /// Atoms of a good in a lot.
+    pub lot: u64,
+    /// The money a lot costs at each level. An order's limit is a level.
+    pub table: Vec<u64>,
+    pub shape: OrderShape,
+    /// Who pays complete sets in, or takes them, does so at this price.
+    pub facility: Option<VenueSetFacility>,
+    /// Batch `b` closes at slot `start + (b + 1) * open` and dies `clear` slots after.
+    pub start: u64,
+    pub open: u64,
+    pub clear: u64,
+    /// Who lists the orders: the digest of a roster.
+    pub committee: Hash,
+}
+
+impl Market {
+    pub fn validate(&self) -> Result<(), ClearingError> {
+        self.shape.validate()?;
+        let k = self.goods.len();
+        let named = |i: usize| self.goods[i] == self.money || self.goods[..i].contains(&self.goods[i]);
+        let ok = (1..=MAX_GOODS).contains(&k)
+            && !(0..k).any(named)
+            && self.lot != 0
+            && self.open != 0
+            && self.clear != 0
+            && !self.table.is_empty()
+            && self.table.len() as u64 <= 1 << self.shape.price_bits
+            && self.table.is_sorted();
+        // What a full order may cost, or be paid, in money and in a good.
+        let (top, most) = (self.table.last().copied().unwrap_or(0) as u128, self.shape.max_quantity() as u128);
+        let small = |n: Option<u128>| n.is_some_and(|n| n < LIMIT as u128);
+        let sets = self.facility.is_none_or(|f| f.set_price >= 0 && small((f.set_price as u128).checked_mul(f.max_sets as u128)));
+        if ok && sets && small(top.checked_mul(most)) && small((self.lot as u128).checked_mul(most)) {
+            Ok(())
+        } else {
+            Err(ClearingError::InvalidMarketConfig)
+        }
+    }
+
+    pub fn id(&self) -> Hash {
+        let ints = |l: &[u64]| l.iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<u8>>();
+        let (s, f) = (&self.shape, self.facility.map_or([0; 3], |f| [1, f.set_price as u64, f.max_sets]));
+        let sizes = [self.goods.len() as u64, self.table.len() as u64, self.money, self.lot, self.start, self.open, self.clear];
+        let shape = [u64::from(s.price_bits), u64::from(s.digit_bits), s.qty_bits as u64, u64::from(s.field.p)];
+        hash(&[b"pqtr/settle/market/v2", &ints(&sizes), &ints(&self.goods), &ints(&self.table), &ints(&shape), &ints(&f), &self.committee])
+    }
+
+    /// The id of an asset inside a note.
+    pub fn note_asset(&self, a: Asset) -> Hash {
+        let mut h = [0; 32];
+        h[..8].copy_from_slice(&a.to_le_bytes());
+        h
+    }
+
+    /// The slot from which batch `b` takes no more deposits, and the one from which it is dead.
+    pub fn window(&self, b: u64) -> Option<(u64, u64)> {
+        let closes = b.checked_add(1)?.checked_mul(self.open)?.checked_add(self.start)?;
+        Some((closes, closes.checked_add(self.clear)?))
+    }
+
+    fn limit(&self, t: &Terms) -> Result<u64, ClearingError> {
+        usize::try_from(t.limit).ok().and_then(|l| self.table.get(l)).copied().ok_or(ClearingError::InvalidEncoding)
+    }
+
+    /// The asset and the amount an order needs at its worst (Lean `Market.collateral`).
+    pub fn collateral(&self, t: &Terms) -> Result<(Asset, u64), ClearingError> {
+        let (l, r) = t.shape().span(self.goods.len())?;
+        let limit = self.limit(t)?;
+        if t.lots == 0 || t.lots > self.shape.max_quantity() {
+            return Err(ClearingError::InvalidEncoding);
+        }
+        let (asset, each) = match (t.sell, l == r) {
+            (false, _) => (self.money, limit),
+            (true, true) => (self.goods[l], self.lot),
+            (true, false) => return Err(ClearingError::InvalidBasketRange),
+        };
+        Ok((asset, each.checked_mul(t.lots).ok_or(ClearingError::ArithmeticOutOfBounds)?))
+    }
+
+    /// The order as the certificate reads it (Lean `Order.book`).
+    pub fn order(&self, t: &Terms) -> Result<UnimodularOrder, ClearingError> {
+        let limit = i64::try_from(self.limit(t)?).map_err(|_| ClearingError::ArithmeticOutOfBounds)?;
+        UnimodularOrder::limit(t.shape(), if t.sell { OrderSide::Sell } else { OrderSide::Buy }, limit, t.lots)
+    }
+
+    /// What an order takes out when `fill` lots of it are filled at `prices` (Lean `owed`): the lots it has then, and the money it did not
+    /// spend, or was paid.
+    pub fn owed(&self, t: &Terms, fill: u64, prices: &[i64]) -> Result<Vec<(Asset, u64)>, ClearingError> {
+        let (l, r) = t.shape().span(self.goods.len())?;
+        let price: i128 = prices[l..=r].iter().map(|p| *p as i128).sum();
+        let (had, gained) = if t.sell { (0, fill as i128 - t.lots as i128) } else { (self.limit(t)? as i128 * t.lots as i128, fill as i128) };
+        let amount = |n: i128| u64::try_from(n).ok().filter(|n| *n < LIMIT).ok_or(ClearingError::ArithmeticOutOfBounds);
+        let money = amount(price.checked_mul(gained).and_then(|p| had.checked_sub(p)).ok_or(ClearingError::ArithmeticOutOfBounds)?)?;
+        let lots = amount(self.lot as i128 * fill as i128)?;
+        let all = std::iter::once((self.money, money)).chain(self.goods[l..=r].iter().map(|g| (*g, lots)));
+        Ok(all.filter(|x| x.1 != 0).collect())
+    }
+}
+
+/// A deposit as it is paid in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Deposit {
+    pub batch: u64,
+    pub asset: Asset,
+    pub amount: u64,
+    /// Whose signature takes out what it comes to.
+    pub owner: Hash,
+    /// [`Terms::tag`] of what it is for.
+    pub tag: Hash,
+    pub salt: [u8; 24],
+}
+
+impl Deposit {
+    /// The note's commitment, which is the deposit's name in the account.
+    pub fn commitment(&self, market: &Market) -> Hash {
+        let asset_id = market.note_asset(self.asset);
+        DrgPool5Note { asset_id, amount: self.amount, owner_root: self.owner, app_tag: self.tag, salt: self.salt }.commitment()
+    }
+}
+
+/// Where a deposit is (Lean `Entry`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Stage {
+    Waiting,
+    /// Its batch was resolved without it.
+    Passed,
+    /// Its order was filled, and comes to this.
+    Filled(Vec<(Asset, u64)>),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Entry {
+    pub deposit: Deposit,
+    pub stage: Stage,
+}
+
+/// An order of a batch, opened, with the lots it is filled by: those a buyer gets, or a seller keeps.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Listed {
+    pub deposit: Hash,
+    pub terms: Terms,
+    pub fill: u64,
+}
+
+/// What a batch comes to.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Resolution {
+    pub batch: u64,
+    /// By rising commitments.
+    pub listed: Vec<Listed>,
+    /// Of a lot of each good.
+    pub prices: Vec<i64>,
+    /// Complete sets the venue mints, or merges when below zero.
+    pub sets: i64,
+    /// Lots of each good that nobody took. They have no price, and go to the venue.
+    pub left: Vec<u64>,
+    /// That no lower prices clear the batch.
+    pub least: Vec<TightArc>,
+}
+
+impl Resolution {
+    /// What the committee signs.
+    pub fn digest(&self, market: &Hash) -> Hash {
+        let mut listed = Vec::with_capacity(self.listed.len() * (64 + 8));
+        for l in &self.listed {
+            listed.extend([l.deposit, l.terms.tag()].concat());
+            listed.extend(l.fill.to_le_bytes());
+        }
+        let numbers = [self.batch, self.listed.len() as u64, self.sets as u64].into_iter().chain(self.prices.iter().map(|p| *p as u64));
+        let numbers: Vec<u8> = numbers.chain(self.left.iter().copied()).flat_map(u64::to_le_bytes).collect();
+        hash(&[b"pqtr/settle/result/v2", market, &numbers, &listed])
+    }
+}
+
+/// The deposits in the account, by commitment (Lean `State.entries`). What the account holds of each asset is its port in the ledger.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct State {
+    entries: BTreeMap<Hash, Entry>,
+}
+
+impl State {
+    pub fn entries(&self) -> &BTreeMap<Hash, Entry> {
+        &self.entries
+    }
+
+    pub fn waits(&self, deposit: &Hash, batch: u64) -> bool {
+        self.entries.get(deposit).is_some_and(|e| e.stage == Stage::Waiting && e.deposit.batch == batch)
+    }
+
+    /// Everything the state is, for its commitment.
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut out = (self.entries.len() as u64).to_le_bytes().to_vec();
+        for (name, Entry { deposit: d, stage }) in &self.entries {
+            out.extend([name, &d.owner, &d.tag].iter().flat_map(|h| h.iter()));
+            out.extend(d.salt);
+            [d.batch, d.asset, d.amount].iter().for_each(|w| out.extend(w.to_le_bytes()));
+            let (kind, owed) = match stage {
+                Stage::Waiting => (0u64, &[][..]),
+                Stage::Passed => (1, &[][..]),
+                Stage::Filled(owed) => (2, &owed[..]),
+            };
+            [kind, owed.len() as u64].iter().chain(owed.iter().flat_map(|(a, n)| [a, n])).for_each(|w| out.extend(w.to_le_bytes()));
+        }
+        out
+    }
+
+    /// Lean `Step.payIn`: the deposit's name. The caller sees to it that the account is paid.
+    pub fn pay_in(&mut self, market: &Market, now: u64, d: Deposit) -> Result<Hash, ClearingError> {
+        market.validate()?;
+        if market.window(d.batch).is_none_or(|(closes, _)| now >= closes) {
+            return Err(ClearingError::OutsideWindow);
+        }
+        if d.amount == 0 || d.amount >= LIMIT || (d.asset != market.money && !market.goods.contains(&d.asset)) {
+            return Err(ClearingError::CollateralMismatch);
+        }
+        let name = d.commitment(market);
+        if self.entries.contains_key(&name) {
+            return Err(ClearingError::DuplicateDeposit);
+        }
+        self.entries.insert(name, Entry { deposit: d, stage: Stage::Waiting });
+        Ok(name)
+    }
+
+    /// The orders of a batch, checked against its deposits.
+    fn book(&self, market: &Market, batch: u64, listed: &[Listed]) -> Result<Vec<UnimodularOrder>, ClearingError> {
+        let id = market.id();
+        let mut last = None;
+        listed
+            .iter()
+            .map(|Listed { deposit, terms, .. }| {
+                if last.replace(*deposit).is_some_and(|l| l >= *deposit) || !self.waits(deposit, batch) {
+                    return Err(ClearingError::NoSuchDeposit);
+                }
+                let d = &self.entries[deposit].deposit;
+                if (terms.tag(), terms.market, terms.batch, terms.owner) != (d.tag, id, batch, d.owner) {
+                    return Err(ClearingError::InvalidNoteOpening);
+                }
+                if market.collateral(terms)? != (d.asset, d.amount) {
+                    return Err(ClearingError::CollateralMismatch);
+                }
+                market.order(terms)
+            })
+            .collect()
+    }
+
+    /// Lean `Step.resolve`: what comes into the account of each asset, for the venue's sets. The state is as it was when it is refused.
+    pub fn resolve(&mut self, market: &Market, now: u64, r: &Resolution) -> Result<Vec<(Asset, i64)>, ClearingError> {
+        market.validate()?;
+        if market.window(r.batch).is_none_or(|(closes, dead)| now < closes || now >= dead) {
+            return Err(ClearingError::OutsideWindow);
+        }
+        let k = market.goods.len();
+        if [r.prices.len(), r.left.len()] != [k; 2] {
+            return Err(ClearingError::InvalidDimensions);
+        }
+        // A seller that nobody buys from keeps its lots: only what the venue minted may be left over.
+        if let Some(good) = r.left.iter().position(|n| *n > r.sets.max(0) as u64) {
+            return Err(ClearingError::ComplementarySlacknessViolation { good });
+        }
+        let orders = self.book(market, r.batch, &r.listed)?;
+        let dual = |o: &UnimodularOrder| Ok(DualOrderWitness { indirect_utility: o.evaluate_at_prices(&r.prices)?.0 });
+        let cert = WalrasianCertificate {
+            prices: r.prices.clone(),
+            lot_allocations: r.listed.iter().map(|l| l.fill).collect(),
+            dual_witnesses: orders.iter().map(dual).collect::<Result<_, ClearingError>>()?,
+            venue_minted_sets: r.sets,
+            free_disposal: r.left.clone(),
+        };
+        verify_walrasian_certificate(k, &orders, &vec![0; k], market.facility, &cert, false)?;
+        verify_least_prefix_witness(k, &orders, market.facility, &cert, &r.least)?;
+        let owed = r.listed.iter().map(|l| market.owed(&l.terms, l.fill, &r.prices)).collect::<Result<Vec<_>, _>>()?;
+        let cross = cross(market, r)?;
+        for e in self.entries.values_mut().filter(|e| e.stage == Stage::Waiting && e.deposit.batch == r.batch) {
+            e.stage = Stage::Passed;
+        }
+        for (l, owed) in r.listed.iter().zip(owed) {
+            self.entries.get_mut(&l.deposit).expect("a listed deposit").stage = Stage::Filled(owed);
+        }
+        Ok(cross)
+    }
+
+    /// Lean `Step.settle` and `Step.refund`, of deposits of one owner: the owner, and what they take out.
+    pub fn leave(&mut self, market: &Market, now: u64, names: &[Hash]) -> Result<(Hash, Vec<(Asset, u64)>), ClearingError> {
+        let mut left = self.clone();
+        let mut out: BTreeMap<Asset, u64> = BTreeMap::new();
+        let mut owner = None;
+        for name in names {
+            let Entry { deposit: d, stage } = left.entries.remove(name).ok_or(ClearingError::NoSuchDeposit)?;
+            let dead = market.window(d.batch).is_some_and(|(_, dead)| now >= dead);
+            let takes = match stage {
+                Stage::Filled(owed) => owed,
+                Stage::Passed => vec![(d.asset, d.amount)],
+                Stage::Waiting if dead => vec![(d.asset, d.amount)],
+                Stage::Waiting => return Err(ClearingError::NoExit),
+            };
+            if *owner.get_or_insert(d.owner) != d.owner {
+                return Err(ClearingError::NoExit);
+            }
+            for (a, n) in takes {
+                let sum = out.entry(a).or_default();
+                *sum = sum.checked_add(n).filter(|n| *n < LIMIT).ok_or(ClearingError::ArithmeticOutOfBounds)?;
+            }
+        }
+        *self = left;
+        Ok((owner.ok_or(ClearingError::NoSuchDeposit)?, out.into_iter().collect()))
+    }
+
+    /// What the deposits may take out (Lean `claims`): what the account must hold.
+    pub fn claims(&self) -> BTreeMap<Asset, u128> {
+        let mut all = BTreeMap::new();
+        for Entry { deposit: d, stage } in self.entries.values() {
+            let own = [(d.asset, d.amount)];
+            let claim = if let Stage::Filled(owed) = stage { &owed[..] } else { &own };
+            claim.iter().for_each(|(a, n)| *all.entry(*a).or_default() += *n as u128);
+        }
+        all
+    }
+
+    /// Clear batch `batch` with the orders `opened`, by their deposits' names. Those that are not the deposits' are an error: who lists orders
+    /// leaves them out.
+    pub fn clear(&self, market: &Market, batch: u64, opened: &BTreeMap<Hash, Terms>) -> Result<Resolution, ClearingError> {
+        market.validate()?;
+        let mut listed: Vec<Listed> = opened.iter().map(|(deposit, terms)| Listed { deposit: *deposit, terms: *terms, fill: 0 }).collect();
+        let orders = self.book(market, batch, &listed)?;
+        let k = market.goods.len();
+        let s = solve_unimodular_equilibrium(k, &orders, &vec![0; k], market.facility)?;
+        listed.iter_mut().zip(&s.certificate.lot_allocations).for_each(|(l, z)| l.fill = *z);
+        let c = s.certificate;
+        Ok(Resolution { batch, listed, prices: c.prices, sets: c.venue_minted_sets, left: c.free_disposal, least: s.least_prefix_witness })
+    }
+}
+
+/// What comes into the account when a batch is resolved (Lean `cross`): the venue's sets, less what nobody took, for their price.
+fn cross(market: &Market, r: &Resolution) -> Result<Vec<(Asset, i64)>, ClearingError> {
+    let amount = |n: Option<i128>| {
+        n.and_then(|n| i64::try_from(n).ok()).filter(|n| n.unsigned_abs() < LIMIT).ok_or(ClearingError::ArithmeticOutOfBounds)
+    };
+    let price: i128 = r.prices.iter().map(|p| *p as i128).sum();
+    let mut out = vec![(market.money, amount((r.sets as i128).checked_mul(-price))?)];
+    for (g, left) in market.goods.iter().zip(&r.left) {
+        out.push((*g, amount((r.sets as i128 - *left as i128).checked_mul(market.lot as i128))?));
+    }
+    out.retain(|x| x.1 != 0);
+    Ok(out)
+}
+
+#[cfg(test)]
+#[path = "account_tests.rs"]
+mod tests;

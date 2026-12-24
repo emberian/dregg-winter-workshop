@@ -318,7 +318,12 @@ fn solana_alone_gives_the_state_and_brings_an_account_home() {
     let r = n.resolve(count, &outs, &[0, 2]).unwrap();
     println!("three entries resolved, one opened: {} units, {} B", r.0, r.1);
     // Cat's is nobody's to open in time any more, and then anybody's to void.
-    n.l.warp(KEYS + 1);
+    // The holders' time runs from the slot the entry is counted from, a gap after the one before it and not the slot it was sent in.
+    let record = n.l.svm.get_account(&n.l.record(l1::DEPOSIT_SEED, 5)).unwrap().data;
+    let last = u64::from_le_bytes(record[l1::D_SLOT..l1::DEPOSIT_LEN].try_into().unwrap()) + KEYS;
+    n.l.warp(last - n.l.now());
+    assert_eq!(n.resolve(1, &outcome(Outcome::Expired), &[]).unwrap_err(), "InstructionError(0, InvalidAccountData)");
+    n.l.warp(1);
     let after = n.known.open(&late, &n.pads(&late, &[0, 1])).unwrap();
     assert!(n.resolve(1, &outcome(after.outcome()), &[0, 1, 2]).is_err());
     n.resolve(1, &outcome(Outcome::Expired), &[]).unwrap();
