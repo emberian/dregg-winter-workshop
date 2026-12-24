@@ -1919,6 +1919,18 @@ def relay_loop():
         time.sleep(15)
 
 
+def replies(h):
+    """The state of one machine, and the answers it has for lanes."""
+    (ST / h).mkdir(exist_ok=True)
+    lp = ROOTS[h] / "loop"
+    subprocess.run(["rsync", "-a", "--timeout=20", "-e", "ssh -o ConnectTimeout=10", f"{h}:{lp}/state.json", f"{h}:{lp}/now.json", f"{h}:{lp}/runner.log", f"{ST / h}/"],
+                   capture_output=True, timeout=40, check=True)
+    for n in ssh(h, f"ls {lp}/replies", timeout=30).stdout.split():
+        r = json.loads(ssh(h, f"cat {lp}/replies/{n}", timeout=30).stdout)
+        bus("send", ME, r["lane"], f"integrator: '{r['ask']}' on {r['commit'][:9]}: {r['status']} in {r['secs']}s. {r['note'][:300]} log {h}:{r['log']}")
+        ssh(h, f"rm -f {lp}/replies/{n}", timeout=30)
+
+
 def mac():
     """Every 20 seconds: requests from the bus to forge, artifacts from hbox to forge, replies and one
     verdict of both machines back."""
@@ -1926,7 +1938,9 @@ def mac():
     threading.Thread(target=relay_loop, daemon=True).start()
     busf, off = HOME / ".dww-xbus/xbus.jsonl", ST / "bus-offset"
     pos = int(off.read_text()) if off.exists() and int(off.read_text()) <= busf.stat().st_size else busf.stat().st_size
-    posted, inbox = None, ROOTS["dregg-forge"] / "loop/requests"
+    posted, inbox, away, owed = None, ROOTS["dregg-forge"] / "loop/requests", {}, []
+    if (ST / "owed.json").exists():
+        owed = json.loads((ST / "owed.json").read_text())
     while True:
         try:
             with open(busf, "rb") as f:
@@ -1945,27 +1959,35 @@ def mac():
                         if not rq["filters"] and rq["target"] in ("lib", "all"):
                             bus("send", ME, e["from"], "integrator: name at least one test filter; I do not run a crate's whole suite.")
                             continue
-                        r = ssh("dregg-forge", f"cat > {inbox}/{e['ts']}.new && mv {inbox}/{e['ts']}.new {inbox}/{e['ts']}.json", json.dumps(rq))
-                        if r.returncode:
-                            raise RuntimeError("request not delivered: " + r.stderr[-200:])
+                        owed.append((e["ts"], rq))
                     else:
                         with open(ST / "messages.txt", "a") as g:      # for the lane that runs the integrator to read
                             g.write(f"{e.get('iso')} {e['from']}: {e.get('text')}\n")
             pos += len(data)
             off.write_text(str(pos))
+            (ST / "owed.json").write_text(json.dumps(owed))
+            while owed and time.time() > away.get("dregg-forge", 0):      # kept until forge has them
+                ts, rq = owed[0]
+                try:
+                    if ssh("dregg-forge", f"cat > {inbox}/{ts}.new && mv {inbox}/{ts}.new {inbox}/{ts}.json", json.dumps(rq), timeout=30).returncode:
+                        raise RuntimeError("request not delivered")
+                except Exception:
+                    away["dregg-forge"] = time.time() + 120
+                    break
+                owed.pop(0)
+            (ST / "owed.json").write_text(json.dumps(owed))
             states = {}
             for h in ("dregg-forge", "hbox"):
-                (ST / h).mkdir(exist_ok=True)
-                lp = ROOTS[h] / "loop"
-                subprocess.run(["rsync", "-a", "--timeout=60", f"{h}:{lp}/state.json", f"{h}:{lp}/now.json", f"{h}:{lp}/runner.log", f"{ST / h}/"],
-                               capture_output=True, timeout=120)
+                try:
+                    if time.time() > away.get(h, 0):
+                        replies(h)
+                except Exception as x:                       # one machine that does not answer does not silence the other
+                    away[h] = time.time() + 120
+                    with open(ST / "mac.log", "a") as g:
+                        g.write(time.strftime("%m-%d %H:%M:%S ") + f"{h}: {x!r}"[:300] + "\n")
                 if (ST / h / "state.json").exists() and (ST / h / "now.json").exists():
                     n = json.loads((ST / h / "now.json").read_text())
                     states[h] = (json.loads((ST / h / "state.json").read_text()), n["now"], n["load"], n["free"])
-                for n in ssh(h, f"ls {lp}/replies").stdout.split():
-                    r = json.loads(ssh(h, f"cat {lp}/replies/{n}").stdout)
-                    bus("send", ME, r["lane"], f"integrator: '{r['ask']}' on {r['commit'][:9]}: {r['status']} in {r['secs']}s. {r['note'][:300]} log {h}:{r['log']}")
-                    ssh(h, f"rm -f {lp}/replies/{n}")
             if "dregg-forge" in states:                     # gates that needed more memory than forge has
                 ssh("hbox", f"cat > {ROOTS['hbox']}/loop/extra.json", json.dumps(states["dregg-forge"][0]["elsewhere"]))
             for name, text in zip(("verdict.txt", "verdict-detail.txt"), render(states)):
