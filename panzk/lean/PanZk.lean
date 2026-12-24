@@ -389,6 +389,7 @@ import PanZk.Zkvm.ShieldedFrozenExit
 import PanZk.Zkvm.SolanaSquaredBook.NotesOut
 import PanZk.Zkvm.PrivateRunCircuit
 import PanZk.Zkvm.PrivateL3Svm
+import PanZk.Zkvm.LedgersAtAnyDepth
 import PanZk.Zkvm.BlindSequencing
 import PanZk.Zkvm.SlotEncryption
 import PanZk.Zkvm.SequencerEconomics

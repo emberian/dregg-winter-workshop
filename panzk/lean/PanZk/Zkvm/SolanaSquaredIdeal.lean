@@ -4,8 +4,8 @@ import PanZk.Zkvm.SolanaSquaredL2
 /-!
 # What anybody can do to the ledger, seen from one address
 
-`apply` (`SolanaSquaredL2`) is the kernel: its `Action`s are all that a batch can do, whoever makes it. This file says what a run of them is to those who have accounts, as a run of a machine
-that has nothing but balances (`Ideal`):
+`apply` (`SolanaSquaredL2`) is the kernel: its `Action`s are all that a batch can do, whoever makes it. This file says what a run of them is to those who have accounts: what each step may do to the
+balances (`Ideal`). That is an invariant of the steps of `apply`. `Ideal` has no transition function of its own that `apply` would be shown to follow.
 
 * `nobody_else_debits`: an action takes something from an address only when whoever has the address agreed to that action (`Agreed`): a proof under the account's own key that names this
   transaction, or, for a Solana account, the evidence of a run that wrote it.
@@ -14,7 +14,9 @@ that has nothing but balances (`Ideal`):
 * `payments_arrive`: what is sent to an address from above is there afterwards, and nobody else has less or more.
 * `every_run_is_ideal`: **any actions, by anybody, in any order**: a run of `Ideal`, in which only who agreed is debited, and of each asset nothing is made or lost but by what crosses.
 
-What `Agreed.program` comes to is the runtime's to say: `SolanaSquaredTop.settled_batch_is_the_runtimes` has such a write as one that `Svm.bpfExecute` made.
+**`Agreed.program` is not the word of who holds the account.** It says that a run of Solana's programs was shown, and wrote it. `SolanaSquaredTop.settled_batch_is_the_runtimes` has such a write as one that
+`Svm.bpfExecute` made. Of a message whose signatures L1 checked, a wallet's debit has its key's signature (`SolanaLift.SolanaSquared.Whole.a_debit_is_signed`). Of a message that an entry of the queue ordered,
+the vault asked the signers when it was posted, and no theorem says so yet.
 -/
 
 namespace PanZk.Zkvm.SolanaSquared

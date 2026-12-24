@@ -23,7 +23,8 @@ Lean semantics of the Solana runtime.
   anybody, and then pays every deposit, every exit, and every account whose holder can show what its key asks, a proof under any key among it.
 * `solana_squared`: **safety and liveness meet.** A vault that was opened over an empty ledger and moved by checked batches, and by whatever else it does, has a ledger under its root
   whose accounts it can pay (`WindOut` takes that as given of its last settlement). So when it is frozen everybody is paid.
-* `ledgers_in_ledgers`: a ledger settled in this one makes nothing here, and at any depth of such ledgers nothing is made or lost.
+* `ledgers_in_ledgers`: a ledger settled in this one makes nothing here. Of the kernel at any depth that is `PanZk.Zkvm.LedgersAtAnyDepth.ledgers_at_any_depth`; the last clause here is of a tree of
+  balances (`FractalSolanaSquared.Inst`), in which a child may also report what it likes.
 
 **What is assumed**, as hypotheses and by name: the book's hash has no collision among the blocks it was asked (`Broken`, or `SomeBroken` for a run's own), and that a finished check is of a proof whose run exists
 (`BookStep`, `BookRun`), which is the soundness of the proof system. What L1 reads itself is a function in `Native`, and that the program computes it is not proved here.
@@ -412,8 +413,8 @@ theorem solana_squared (nb : ¬ PanZk.Zkvm.SolanaSquared.Book.Broken H Q) (bc : 
       let ⟨v', m, _, u', _⟩ := every_vk_account_can_escape_frozen_vault nb reached f u here un when at_ moves shown fits; ⟨v', m, u'⟩⟩
 
 /-- **A ledger settled in this one makes nothing here.** The parent's kernel took a transaction with one leg of the child's account, and that leg moves what the child's vault gained by a run of the child's kernel, under any
-verifiers of its own. Then nothing is made in the parent, the child's port stays at or above nothing, and covers what the child holds as it did. And however many ledgers are settled in ledgers, no list of deposits,
-withdrawals and moves makes or loses anything of any asset. -/
+verifiers of its own. Then nothing is made in the parent, the child's port stays at or above nothing, and covers what the child holds as it did. The last clause is of a model of balances and not of the kernel: however
+many ledgers are settled in ledgers there, no list of deposits, withdrawals and moves makes or loses anything of any asset. For the kernel see `LedgersAtAnyDepth.ledgers_at_any_depth`. -/
 theorem ledgers_in_ledgers {P₂ P₃ : Type} {be : Backend P₂} {s s' : L2State} {e : Exec P₂} (parent : PanZk.Zkvm.SolanaSquared.apply cfg be s (.exec e) = some s')
     {g : PanZk.Zkvm.SolanaSquared.Leg P₂} {gs hs : List (PanZk.Zkvm.SolanaSquared.Leg P₂)} (mine : e.legs = gs ++ g :: hs)
     (once : g.key ∉ gs.map (·.key) ∧ g.key ∉ hs.map (·.key)) (plain : e.writes = []) {v : VkAccount} (at_ : get g.key s.accounts = some (.vk v))
