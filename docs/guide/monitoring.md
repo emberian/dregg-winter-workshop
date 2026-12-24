@@ -48,7 +48,23 @@ Every name begins with `solana_squared_` and has the label `role`.
 | `certified_seq` | it stands still while `requests_waiting` is above zero. The committee has no quorum |
 | `headroom_lamports` | near zero. The bond covers no more promises, and receipts come without one |
 | `vault_operator_convicted`, `equivocation_seen` | 1 |
+| `alarms_total` | it rises. The label `kind` says what the node found: the table below |
 | `wal_bytes` | the disk is filling |
+
+An alarm is also a line `ALARM <kind>: …` in the node's log, and `alarms` in `/status` has the last sixteen and how many of each kind there were since the process began.
+
+| Kind of alarm | Raised by | What it means |
+|---|---|---|
+| `equivocation`, `broken_preconf` | the watchtower | The operator signed two promises of one number, or Solana settled another batch than it promised |
+| `two_blocks`, `two_statements` | the watchtower | A producer or a staker signed two of what it may sign one of. The watchtower sends the evidence to Solana |
+| `committee_double_vote`, `committee_bad_release` | a sequencer | A member voted for two batches in one round, or released what does not open the batch. `detail` names the member |
+| `zoda_strip` | the watchtower | The operator signed data that does not open under its header |
+| `batch_late`, `wind_out` | the watchtower | A batch waits for its operator, or none came for so long that the vault is wound out |
+| `batch_unprovable` | a sequencer | A batch was not proposed because nobody could prove it, or a locked one cannot be proved |
+| `hand_over` | a member | It could not sign the next committee's entry. Nothing settles after this epoch until a quorum has |
+| `epoch_over` | a member | It has handed over, and its secrets are gone. This is as it should be |
+| `producer` | a producer | A slot it won made no block, or a tick failed |
+| `statement` | any | It could not keep or sign a statement about final blocks |
 
 Watch the payer's balance too: `payer.key` settles, and lends Solana the account of each check. Also watch `epoch_ends` in `/status`: around that batch the committee hands over, and a quorum of it has to be up.
 
@@ -77,7 +93,7 @@ solana-squared check --config <dir>/committee-1.toml
 solana-squared wal --dir <dir>/wal/committee-1
 ```
 
-A record that was half written when the power went is cut off when the node starts. If `check` says that the log is of another vault, the configuration points at the wrong directory.
+A record that was half written when the power went is cut off when the node starts, also where the filesystem left zeros for it. If `check` says that the log is of another vault, the configuration points at the wrong directory.
 
 **A disk is lost.** A light client or a prover starts empty and asks the others for what it lacks. A committee member must not: without its log it may sign what it already signed differently. Leave it down and hand over.
 

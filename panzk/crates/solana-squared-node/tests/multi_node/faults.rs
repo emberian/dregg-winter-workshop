@@ -436,6 +436,9 @@ fn what_is_bent_is_refused_and_only_who_signed_it_pays() {
     let by_operator = with(&bent, Some(signed(&operator)));
     peer(&n.tower, PeerId::Client(1), &by_operator).unwrap();
     alarms.find("the watchtower to say so", |e| matches!(e, WsEvent::WatchtowerAlert { kind, .. } if kind == "zoda_strip").then_some(()));
+    // Whoever did not listen then finds it afterwards.
+    let said = n.node(&n.tower, "/status").unwrap()["alarms"].clone();
+    assert!(said["counts"]["zoda_strip"].as_u64() >= Some(1) && said["last"].as_array().unwrap().iter().any(|a| a["kind"] == "zoda_strip"), "{said}");
     assert_eq!(n.node(&n.gateway, "/state").unwrap(), state);
     let now = n.see();
     assert_eq!((now.bonded, now.convicted, now.dregg_supply), (begun.bonded, false, begun.dregg_supply), "nobody has paid for any of it");

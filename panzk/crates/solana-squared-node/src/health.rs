@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! What an operator asks a node: whether it can do its work (`GET /ready`), and how it stands (`GET /status` as JSON, `GET /metrics` for Prometheus).
 
+use std::collections::{BTreeMap, VecDeque};
 use std::fmt::Write as _;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -88,6 +89,43 @@ impl L1Watch {
     }
 }
 
+/// How many of the last alarms `/status` has.
+const LAST_ALARMS: usize = 16;
+
+#[derive(Default)]
+struct Raised {
+    counts: BTreeMap<String, u64>,
+    last: VecDeque<(Instant, String, String)>,
+}
+
+/// What a node's state machine found wrong, since the process began: a member that voted twice, a batch that cannot be proved, a hand-over that fails.
+#[derive(Default)]
+pub struct Alarms(Mutex<Raised>);
+
+impl Alarms {
+    /// Count an alarm. Whether it says something else than the last of its kind: one that is raised at each look is one line of the log.
+    pub fn raise(&self, kind: &str, detail: &str) -> bool {
+        let mut r = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        *r.counts.entry(kind.into()).or_default() += 1;
+        let new = r.last.iter().rfind(|l| l.1 == kind).is_none_or(|l| l.2 != detail);
+        if let Some(l) = r.last.iter_mut().rfind(|l| l.1 == kind && l.2 == detail) {
+            l.0 = Instant::now();
+        } else {
+            r.last.push_back((Instant::now(), kind.into(), detail.into()));
+            if r.last.len() > LAST_ALARMS {
+                r.last.pop_front();
+            }
+        }
+        new
+    }
+
+    pub fn to_json(&self) -> Value {
+        let r = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let last: Vec<Value> = r.last.iter().rev().map(|(at, kind, detail)| json!({ "kind": kind, "detail": detail, "ms_ago": at.elapsed().as_millis() as u64 })).collect();
+        json!({ "counts": r.counts, "last": last })
+    }
+}
+
 /// Why a node of `role` with this status cannot do its work; empty when it can.
 pub fn unready(role: RoleKind, l1: &L1Watch, status: &Value) -> Vec<String> {
     let mut why: Vec<String> = l1.trouble().into_iter().collect();
@@ -165,6 +203,13 @@ pub fn metrics(role: RoleKind, unready: &[String], status: &Value) -> String {
         };
         put(name, *grows, help, &n);
     }
+    let counts = status.pointer("/alarms/counts").and_then(Value::as_object).filter(|c| !c.is_empty());
+    if let Some(counts) = counts {
+        out.push_str("# HELP solana_squared_alarms_total Alarms the node raised, by kind; the last are in its status\n# TYPE solana_squared_alarms_total counter\n");
+        for (kind, n) in counts {
+            writeln!(out, "solana_squared_alarms_total{{role=\"{}\",kind=\"{kind}\"}} {n}", role.as_str()).expect("a string takes text");
+        }
+    }
     out
 }
 
@@ -203,6 +248,20 @@ mod tests {
         l1.ends(&Err::<u64, _>("no".to_string()));
         assert!(standing(STANDS_MS + 1, false)[0].contains("L1 last refused SettleBatch: no"));
         assert_eq!((&l1.to_json()["actions_refused"], &l1.to_json()["last_refusal"]), (&json!(1), &json!("SettleBatch: no")));
+    }
+
+    #[test]
+    fn an_alarm_is_counted_kept_and_said_once() {
+        let a = Alarms::default();
+        assert!(a.raise("hand_over", "no disk") && !a.raise("hand_over", "no disk") && a.raise("equivocation", "two promises") && a.raise("hand_over", "no key"));
+        let v = json!({ "alarms": a.to_json() });
+        assert_eq!((&v["alarms"]["counts"]["hand_over"], v["alarms"]["last"].as_array().unwrap().len()), (&json!(3), 3));
+        assert_eq!(v["alarms"]["last"][0]["detail"], "no key");
+        let m = metrics(RoleKind::Committee, &[], &v);
+        assert!(m.contains("\nsolana_squared_alarms_total{role=\"committee\",kind=\"hand_over\"} 3\n"), "{m}");
+        (0..100).for_each(|i| { a.raise("producer", &i.to_string()); });
+        assert_eq!(a.to_json()["last"].as_array().unwrap().len(), LAST_ALARMS);
+        assert!(!metrics(RoleKind::Committee, &[], &json!({ "alarms": Alarms::default().to_json() })).contains("alarms"));
     }
 
     #[test]

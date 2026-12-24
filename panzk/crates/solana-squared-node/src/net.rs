@@ -49,7 +49,7 @@ use tokio_tungstenite::tungstenite::protocol::{Role, WebSocketConfig};
 
 use crate::config::{NetworkManifest, RoleConfig, RoleKind};
 use crate::core::{BroadcastTarget, Making, NodeCore, NodeEffect, NodeIn, execute_prover_job};
-use crate::health::{L1Watch, metrics, unready};
+use crate::health::{Alarms, L1Watch, metrics, unready};
 use crate::l1::{L1Action, L1Adapter as _, SolanaRpcL1Client};
 use crate::names_desk::{Desk, No, private};
 use crate::studio_desk::{Proofs, is_process};
@@ -103,6 +103,7 @@ struct Effects {
     watchtowers: u32,
     outboxes: HashMap<PeerId, mpsc::Sender<WireMsg>>,
     ws: broadcast::Sender<WsEvent>,
+    alarms: Arc<Alarms>,
     l1: std_mpsc::Sender<L1Action>,
     prover: std_mpsc::Sender<ProverJob>,
     slots: std_mpsc::Sender<Box<Making>>,
@@ -147,6 +148,11 @@ impl Effects {
                     }
                 }
                 NodeEffect::WsBroadcast(ev) => {
+                    if let WsEvent::WatchtowerAlert { kind, detail } = &ev {
+                        if self.alarms.raise(kind, detail) {
+                            eprintln!("[{}] ALARM {kind}: {detail}", self.role.as_str());
+                        }
+                    }
                     // An error says that nobody listens.
                     let _ = self.ws.send(ev);
                 }
@@ -613,6 +619,7 @@ pub(crate) struct Server {
     core: mpsc::Sender<CoreCmd>,
     ws: broadcast::Sender<WsEvent>,
     l1: Arc<L1Watch>,
+    alarms: Arc<Alarms>,
     stop: watch::Receiver<bool>,
     names: Arc<Desk>,
     /// [`RoleConfig::private_names_from`].
@@ -679,6 +686,7 @@ impl Server {
         match tokio::time::timeout(STATUS_TIMEOUT, self.ask(RpcRequest::Status)).await.map_err(|_| busy())?? {
             RpcResponse::Ok(mut v) => {
                 v["l1"] = self.l1.to_json();
+                v["alarms"] = self.alarms.to_json();
                 Ok(v)
             }
             RpcResponse::Err(e) => Err(refuse(StatusCode::INTERNAL_SERVER_ERROR, &e)),
@@ -715,7 +723,7 @@ impl Server {
         // One that does not answer in time is not ready, and that is what there is to say of it.
         let (why, v) = match self.status().await {
             Ok(v) => (unready(self.role, &self.l1, &v), v),
-            Err(_) => (vec!["busy".into()], json!({ "l1": self.l1.to_json() })),
+            Err(_) => (vec!["busy".into()], json!({ "l1": self.l1.to_json(), "alarms": self.alarms.to_json() })),
         };
         let mut r = reply(StatusCode::OK, metrics(self.role, &why, &v).into_bytes(), true);
         r.headers_mut().insert(header::CONTENT_TYPE, HeaderValue::from_static("text/plain; version=0.0.4"));
@@ -1473,7 +1481,8 @@ pub async fn spawn_daemon_with_shutdown(cfg: RoleConfig, manifest: NetworkManife
 
     // The state machine, which reads its log first.
     let (ready_tx, ready) = oneshot::channel();
-    let (core_cfg, core_manifest, core_ws) = (cfg.clone(), manifest.clone(), ws.clone());
+    let alarms = Arc::<Alarms>::default();
+    let (core_cfg, core_manifest, core_ws, core_alarms) = (cfg.clone(), manifest.clone(), ws.clone(), alarms.clone());
     let queues: Arc<Mutex<HashMap<PeerId, mpsc::Sender<WireMsg>>>> = Arc::default();
     let core_queues = queues.clone();
     let (go_tx, go) = std_mpsc::channel::<()>();
@@ -1494,6 +1503,7 @@ pub async fn spawn_daemon_with_shutdown(cfg: RoleConfig, manifest: NetworkManife
             watchtowers: core_manifest.watchtower_urls.len() as u32,
             outboxes: std::mem::take(&mut *core_queues.lock().expect("no holder panics")),
             ws: core_ws,
+            alarms: core_alarms,
             l1: l1_tx,
             producers: core_manifest.producers.as_ref().map_or(0, |p| p.list.len() as u32),
             prover: prover_tx,
@@ -1605,7 +1615,7 @@ pub async fn spawn_daemon_with_shutdown(cfg: RoleConfig, manifest: NetworkManife
     };
     let proofs = Arc::new(Proofs::new(cfg.wal_dir.join("pieces")));
     let issuer = credentials.clone();
-    let server = Arc::new(Server { role, token: cfg.auth_token, provers, profile: manifest.profile.clone(), sequencers, layers: manifest.layers_url.clone(), explorer: manifest.explorer_url.clone(), http, core: core_tx.clone(), ws, l1: l1_watch, stop: stopping.clone(), names: Arc::default(), private_from: cfg.private_names_from, proofs, credentials });
+    let server = Arc::new(Server { role, token: cfg.auth_token, provers, profile: manifest.profile.clone(), sequencers, layers: manifest.layers_url.clone(), explorer: manifest.explorer_url.clone(), http, core: core_tx.clone(), ws, l1: l1_watch, alarms, stop: stopping.clone(), names: Arc::default(), private_from: cfg.private_names_from, proofs, credentials });
     if let Some((listener, key)) = onion {
         tasks.spawn(crate::onion::serve(listener, key, server.clone(), stopping.clone()));
     }
