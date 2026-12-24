@@ -14,7 +14,8 @@
 //!    not that the children verify.
 //!
 //! 2. **Horizontal Multi-Shard Megacircuit Continuations ([`MegacircuitSharder`]):**
-//!    Splits a multi-step continuation workload over shared read-only `env_root` (`0` extra
+//!    An example of the boundary product on one fixed step, a hash of the environment's root, a capability id and
+//!    its state ([`ShardCapability::step_transition`]); the sharder takes no other program. Splits many such steps over shared read-only `env_root` (`0` extra
 //!    committed table bits) across `S` parallel `2^k`-row `sem_vm` shards (`megacircuit_shard.sembook`),
 //!    linked associatively by 40-byte `BinExt` multiplicative UFD grand-product boundary
 //!    accumulators (`∏_s Δ_s(α, γ) = 1`, zero inter-shard Merkle re-hashing) and binary-tree
@@ -1473,11 +1474,11 @@ fn build_shard_arena(spec: &MegacircuitShardSpec) -> Vec<u64> {
     arena
 }
 
-/// Horizontal Megacircuit Sharder & Associative Boundary + `CarriedMatrixAccumulator` Stitcher.
+/// Sharder of the fixed step [`ShardCapability::step_transition`] & Associative Boundary + `CarriedMatrixAccumulator` Stitcher.
 pub struct MegacircuitSharder;
 
 impl MegacircuitSharder {
-    /// Partition a long sequence of `total_steps` continuations for `initial_caps` under shared
+    /// Partition `steps_per_cap` repetitions of [`ShardCapability::step_transition`] for each of `initial_caps` under shared
     /// read-only `env_root` into `S = ceil(total_rows / 2^max_row_vars)` horizontal shards, each
     /// bounded by `2^max_row_vars` step activations (`max_row_vars >= 1`).
     pub fn partition_continuations(

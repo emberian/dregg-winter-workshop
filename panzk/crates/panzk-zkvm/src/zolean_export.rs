@@ -10756,7 +10756,7 @@ mod tests {
         assert_eq!(cert_ev80_rt.entry_mode, ZoleanEntryMode::CustomInductive);
         let tv0 = Instant::now();
         cert_ev80_rt
-            .verify_closed(
+            .verify_with_declared_inductive(
                 &base_env.env_root(),
                 &compiled_escrow.goal_expr_hash,
                 BinZkProfile::Everyday80,
@@ -10777,7 +10777,7 @@ mod tests {
         let std128_bytes = cert_std128.to_bytes();
         let tv1 = Instant::now();
         cert_std128
-            .verify_closed(
+            .verify_with_declared_inductive(
                 &base_env.env_root(),
                 &compiled_escrow.goal_expr_hash,
                 BinZkProfile::Standard128,
@@ -10795,7 +10795,7 @@ mod tests {
         )
         .expect("prove padded CustomEscrowState");
         cert_pad
-            .verify_closed(
+            .verify_with_declared_inductive(
                 &base_env.env_root(),
                 &compiled_escrow.goal_expr_hash,
                 BinZkProfile::Everyday80,
@@ -10803,11 +10803,21 @@ mod tests {
             )
             .expect("verify_closed padded CustomEscrowState");
 
+        // No receiver of closed theorems takes it.
+        assert!(matches!(
+            cert_ev80_rt.verify_closed(
+                &base_env.env_root(),
+                &compiled_escrow.goal_expr_hash,
+                BinZkProfile::Everyday80,
+                BinTarget::Qrom128,
+            ),
+            Err(ZoleanError::StatementMismatch(_))
+        ));
         // Wrong goal hash or wrong base env root must be rejected!
         let mut bad_goal = compiled_escrow.goal_expr_hash;
         bad_goal[0] ^= 0xFF;
         assert!(matches!(
-            cert_ev80_rt.verify_closed(&base_env.env_root(), &bad_goal, BinZkProfile::Everyday80, BinTarget::Qrom128),
+            cert_ev80_rt.verify_with_declared_inductive(&base_env.env_root(), &bad_goal, BinZkProfile::Everyday80, BinTarget::Qrom128),
             Err(ZoleanError::StatementMismatch(_))
         ));
 
@@ -10910,7 +10920,7 @@ mod tests {
         )
         .expect("prove CustomMyNat ZK");
         cert_mn
-            .verify_closed(
+            .verify_with_declared_inductive(
                 &base_env.env_root(),
                 &compiled_mynat.goal_expr_hash,
                 BinZkProfile::Everyday80,
@@ -11788,7 +11798,7 @@ mod tests {
         )
         .expect("prove BlockB hiding ZK cert");
         cert_b
-            .verify_closed(
+            .verify_with_declared_inductive(
                 &compiled_a.ext_env_root,
                 &cert_b.goal_expr_hash,
                 BinZkProfile::Standard128,
@@ -11797,7 +11807,7 @@ mod tests {
             .expect("BlockB hiding ZK cert must verify against BlockA's ext_env_root!");
         assert!(
             cert_b
-                .verify_closed(
+                .verify_with_declared_inductive(
                     &base_env.holo.env_root,
                     &cert_b.goal_expr_hash,
                     BinZkProfile::Standard128,

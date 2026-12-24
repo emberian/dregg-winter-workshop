@@ -60,8 +60,8 @@ pub const SCHEMA_PORTAL_BUS_V1: u64 = 0x0000_5052_544C_5631;
 
 /// `.zolean` predicate constant ID `CertifiedMmapProofObj : Nat -> Nat -> Nat -> Nat -> Prop`.
 pub const CERTIFIED_MMAP_OBJ_CONST_ID: u64 = 8101;
-/// `.zolean` theorem constant ID `certified_mmap_proof_obj_axiom_free_thm`.
-pub const CERTIFIED_MMAP_THM_CONST_ID: u64 = 8102;
+/// `.zolean` constant ID of the assumption `CertifiedMmapProofObj d0 d1 d2 d3` for the mapped words' digest.
+pub const CERTIFIED_MMAP_ASSUMED_CONST_ID: u64 = 8102;
 
 /// `log2(16)` = `4` address bits for the 16-word (`128`-byte) `MutableTwistRam` stack/heap frame.
 pub const RV64_TWIST_LOG_K: usize = 4;
@@ -1369,7 +1369,7 @@ pub fn pack_rv64_gpt_initial_arena(
     (boot_cfg_ptr, ap.words)
 }
 
-/// Registered `.zolean` environment certifying `⊢ CertifiedMmapProofObj(dLo)` and exporting its
+/// `.zolean` environment that assumes `CertifiedMmapProofObj(dLo)`, one axiom, and exports its
 /// 48-byte `DRGLINK/BUS/v1` commitment into `rv64im_gpt_mmap.sembook`.
 #[derive(Clone, Debug)]
 pub struct CertifiedMmapZoleanEnv {
@@ -1400,24 +1400,11 @@ fn push_pred_app4(exprs: &mut Vec<ZoleanExprKind>, const_id: u64, ulst_nil: u32,
     cur
 }
 
-impl CertifiedMmapZoleanEnv {
-    /// True iff `self.env` contains zero synthetic `ZoleanDeclKind::Axiom` entries (`REVIEW_05 #8`).
-    pub fn is_synthetic_axiom_free(&self) -> bool {
-        !self.env.entries.iter().any(|e| {
-            matches!(
-                e,
-                ZoleanEnvEntry::DeclTyping {
-                    decl_kind: ZoleanDeclKind::Axiom,
-                    ..
-                }
-            )
-        })
-    }
-}
-
-/// Build the synthetic-axiom-free `.zolean` [`HolographicEnv`] (`ZoleanDeclKind::Defn`, zero
-/// `ZoleanDeclKind::Axiom` entries) for a verified 8-word `MmapVerifiedProofData` object.
-/// Verifiers must pin `expected_zolean_env_root` to a `CertValidator`-checked environment.
+/// Build the `.zolean` [`HolographicEnv`] of a mapped 8-word object: one axiom, that
+/// `CertifiedMmapProofObj` holds of the words' digest. The predicate has no definition and nothing here
+/// looks at the words, so a certificate over this environment links the mapped words to the bus port and
+/// proves nothing else about them. A real one needs a theorem from an environment whose root Lean computed
+/// ([`crate::zolean_statement::GENESIS`]).
 pub fn build_certified_mmap_zolean_env(words8: &[u64; 8]) -> Result<CertifiedMmapZoleanEnv, Rv64GptError> {
     let (d_lo, _) = mmap_obj_digest48(words8);
     let levels = vec![ZoleanLevelKind::ListNil];
@@ -1425,7 +1412,7 @@ pub fn build_certified_mmap_zolean_env(words8: &[u64; 8]) -> Result<CertifiedMma
     let obj_goal_expr_idx = push_pred_app4(&mut exprs, CERTIFIED_MMAP_OBJ_CONST_ID, 0, d_lo);
     let thm_const_expr_idx = exprs.len() as u32;
     exprs.push(ZoleanExprKind::Const {
-        const_id: CERTIFIED_MMAP_THM_CONST_ID,
+        const_id: CERTIFIED_MMAP_ASSUMED_CONST_ID,
         ulst: 0,
         is_ctor_nf: false,
         ctor_env_idx: None,
@@ -1445,9 +1432,9 @@ pub fn build_certified_mmap_zolean_env(words8: &[u64; 8]) -> Result<CertifiedMma
     let goal_hash = tmp.compute_goal_hash()?;
 
     let env = HolographicEnv::build(vec![ZoleanEnvEntry::DeclTyping {
-        const_id: CERTIFIED_MMAP_THM_CONST_ID,
+        const_id: CERTIFIED_MMAP_ASSUMED_CONST_ID,
         num_us: 0,
-        decl_kind: ZoleanDeclKind::Defn,
+        decl_kind: ZoleanDeclKind::Axiom,
         raw_hash: obj_expr_hash,
     }]);
 
@@ -1462,17 +1449,12 @@ pub fn build_certified_mmap_zolean_env(words8: &[u64; 8]) -> Result<CertifiedMma
     })
 }
 
-/// Build the `.zolean` witness exporting `⊢ CertifiedMmapProofObj(dLo)` across salted 48-byte
-/// `DRGLINK/BUS/v1` using non-axiom `ZoleanDeclKind::Defn` (`REVIEW_05 #8`).
+/// Build the `.zolean` witness that cites the assumption `CertifiedMmapProofObj(dLo)` of `zenv` and exports
+/// it across salted 48-byte `DRGLINK/BUS/v1`.
 pub fn build_certified_mmap_zolean_witness(
     zenv: &CertifiedMmapZoleanEnv,
     mmap_salt: [u64; 4],
 ) -> Result<ZoleanWitness, Rv64GptError> {
-    if !zenv.is_synthetic_axiom_free() {
-        return Err(Rv64GptError::ZoleanCertMismatch(
-            "CertifiedMmapZoleanEnv must not contain synthetic ZoleanDeclKind::Axiom entries",
-        ));
-    }
     let bus_ports = vec![ZoleanBusWitness {
         direction: BusPortDir::Export,
         schema: ZOLEAN_PROP_BUS_SCHEMA,
@@ -1494,7 +1476,7 @@ pub fn build_certified_mmap_zolean_witness(
             force_cut: false,
             rule: ZoleanFactRule::CiteEnv {
                 sub: 0,
-                decl_kind: ZoleanDeclKind::Defn,
+                decl_kind: ZoleanDeclKind::Axiom,
                 env_idx: 0,
                 raw_hash: zenv.obj_expr_hash,
                 poly_prem: None,
@@ -1596,7 +1578,7 @@ pub fn commit_rv64_ram(
 
 /// Derive the standard layout's expected digest directly from the requested ELF.
 /// The digest covers the mapped object's length, not its contents or random bus salt.
-/// The verifier authenticates the object separately via the theorem environment and goal.
+/// The environment root and goal the caller names bind the object's digest.
 pub fn rv64_elf_program_gpt_digest(
     elf_bytes: &[u8],
     portal_id: u64,
@@ -1793,7 +1775,7 @@ pub fn prove_rv64_elf_gpt_mmap_zk(
     let sem_seed = os_fresh_seed(SEED_DOM_SEMVM, caller_entropy)?;
     let sem_proof = prog.prove(&sem_exec, &SemProveOptions::new(SemHidingPolicy::new(profile, dsig_binfield::Destination::Offchain), sem_seed))?;
 
-    // 4. Prove hiding `.zolean` certificate exporting `⊢ CertifiedMmapProofObj(dLo)` over `mmap_bus_commit48`:
+    // 4. Prove hiding `.zolean` certificate citing the assumption `CertifiedMmapProofObj(dLo)` over `mmap_bus_commit48`:
     let zenv = build_certified_mmap_zolean_env(&mmap_proof_words8)?;
     let zwit = build_certified_mmap_zolean_witness(&zenv, mmap_salt)?;
     let zseed = os_fresh_seed(SEED_DOM_ZOLEAN, caller_entropy)?;
@@ -2049,7 +2031,11 @@ mod tests {
             [0x77; 32],
         )
         .expect("Standard128 RV64IM + GptCNode + Mmap + Portal + Twist + Zolean must prove");
-        assert!(zenv.is_synthetic_axiom_free(), "REVIEW_05 #8: CertifiedMmapZoleanEnv must be axiom-free");
+        // What the mapped object is said to be is assumed, and the environment shows it.
+        assert!(matches!(
+            zenv.env.entries.as_slice(),
+            [ZoleanEnvEntry::DeclTyping { decl_kind: ZoleanDeclKind::Axiom, .. }]
+        ));
         let expected_boot = Rv64BootRegs {
             init_pc: text_vaddr,
             sp: gpt.slot_vaddr(2, 0, 12),
@@ -2432,16 +2418,5 @@ mod tests {
             SemOutcome::Trap,
             "9-word MmapVerifiedProofData must trap R_0 (mNumW == 8)"
         );
-
-        // 6. REVIEW_05 #8: synthetic ZoleanDeclKind::Axiom env is rejected by witness builder!
-        let mut ax_env = build_certified_mmap_zolean_env(&mmap_words).unwrap();
-        ax_env.env = HolographicEnv::build(vec![ZoleanEnvEntry::DeclTyping {
-            const_id: CERTIFIED_MMAP_THM_CONST_ID,
-            num_us: 0,
-            decl_kind: ZoleanDeclKind::Axiom,
-            raw_hash: ax_env.obj_expr_hash,
-        }]);
-        assert!(!ax_env.is_synthetic_axiom_free());
-        assert!(build_certified_mmap_zolean_witness(&ax_env, mmap_salt).is_err());
     }
 }

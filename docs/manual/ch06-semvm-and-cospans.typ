@@ -72,7 +72,7 @@ Arena and sponge ports also use record lookups. Each enabled hash port links eig
 
 The RV64 experiment runs a small ELF guest through `rv64im_gpt_mmap.sembook`. Guarded page table translation distinguishes mutable Twist RAM, mapped proof data and a `MmapSemanticPortal` entry. A portal invocation takes two arguments and returns two words. The trace builder supports one distinct portal tuple, allowing identical invocations to reuse it. The example accelerator hashes its identifier, arguments and the two halves of their product.
 
-`verify_rv64_elf_gpt_mmap_zk` pins the program and page table digest, input register, initial memory root and proof profile. It checks a Twist continuation, the SemVM result with its ordered event digest, and a mapped `.zolean` theorem against the requested environment, goal and export. A remaining obligation is equality between SemVM's memory event stream and the individual Twist cycles. Matching boundary roots alone cannot authenticate the value of every load.
+`verify_rv64_elf_gpt_mmap_zk` pins the program and page table digest, input register, initial memory root and proof profile. It checks a Twist continuation, the SemVM result with its ordered event digest, and a `.zolean` certificate about the mapped object against the requested environment, goal and export. In the example that environment holds one entry, an axiom about the digest of the mapped words, so the certificate shows the link between the guest's page and a proposition and says nothing else of the words. A remaining obligation is equality between SemVM's memory event stream and the individual Twist cycles. Matching boundary roots alone cannot authenticate the value of every load.
 
 == Hiding an execution
 

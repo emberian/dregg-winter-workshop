@@ -36,7 +36,7 @@ Within a derivation, every premise has a lower rank than its conclusion. A cycle
 
 Some receivers have to know which terms a goal is about. The statement that admits an upgrade is a constant applied to closed terms, such as a program and its key, and the receiver holds a digest of each. A certificate entered at `R_15` answers that. A header names the constant, the number of arguments (up to twelve) and a hash for each. The region takes the arguments off the goal one at a time, reads two fields of each argument's certified row, its normal-form bit and its hash, and calls `R_0` on the same goal in the same run. It opens no argument, so a program of any size costs two table lookups. The bit says that the argument is built from registered constructors alone (`isCtorNF`). A redex, a `let`, a variable or a constant with a definition does not have it, even when it computes to a term that does, and the run stops.
 
-The receiver does not need the header. It computes the goal's hash from the constant and the digests, and an accepted run then gives constructor normal forms with those digests for which the goal has a proof, or one of the events of `zkLeanSemBook_regions_sound` below (`zkLeanSemBook_reflect_built_sound`; in Rust, `ZoleanCert::verify_reflected`). The upgrade gate of `MetaBushel` is the case of one argument. Its host works out the code that a command asks for, hashes it, and installs it when the certificate is about that hash.
+The receiver does not need the header. It computes the goal's hash from the constant and the digests, and an accepted run then gives constructor normal forms with those digests for which the goal has a proof, or one of the events of `zkLeanSemBook_regions_sound` below (`zkLeanSemBook_reflect_built_sound`; in Rust, `ZoleanCert::verify_reflected`). The upgrade gate of `MetaBushel` is the case of one argument. Its host works out the code that a command asks for, hashes it, and installs it when the certificate is about that hash. Any code with a proof will do, in a language of 625 codes: four instructions out of five, for a tab that is a phase and a budget. It is an example of such a statement. The circuits of a treasury have one of their own (`VaultFloor`).
 
 == A typechecker cut into regions
 
@@ -218,6 +218,8 @@ An escrow proof may introduce a new state type. Its recursor can distinguish ope
 
 The canonical recursor takes parameters, motive, minor premises, indices and major premise in order. `R_20` and `R_21` check the submitted rules against the expected $iota$-reductions.
 
+Each of these regions has a theorem about itself. No theorem yet puts them together, as `zkLeanSemBook_regions_sound` does for the other entries of the book, to say what an accepted declaration and a goal over it prove. So `verify_closed` refuses such a certificate, and with it every receiver that installs or pays by one. Whoever wants to look at one calls `verify_with_declared_inductive`.
+
 #example-box([Submitting a custom `MyNat` and computing with it])[
   Consider `CustomMyNat : Type` with constructors `zero` and `succ : CustomMyNat → CustomMyNat`. The field of `succ` has the same sort as the result. Its whole type is the recursive occurrence, so positivity passes. `R_19` checks the result type of each constructor.
 
@@ -263,7 +265,7 @@ The upgrade proofs are too large to walk as trees. `compileShared` visits each s
 
 The Rust `ProofCompiler` in `proof_compiler.rs` works directly on `ZoleanWitness` under a fixed book, `EnvRoot` and goal. It interns equal syntax, replaces eligible arithmetic conversions with `R_14` facts, removes redundant steps and makes up to four passes sharing exact fact tuples and interchangeable proofs at supported uses. It prunes unreachable facts, expressions and levels. A registered `CertCut` can propose an authenticated citation or a bus hypothesis. The latter still requires a matching export. The receiver checks the resulting proof against its own request.
 
-A separate specialization, `OneTimeFutamuraBridge`, compiles an upgrade predicate into a book with 44 `WordAnd` rows and no `IntMul` rows. The demonstration also checks a reusable implication, a per-instance `FastCheckOk` certificate and the linked goal. Its fixture supplies axiom entries for the implication and the fast fact. The 44 rows measure the specialized predicate alone. Deploying that link requires justifying those entries under the receiver's policy.
+A separate specialization, `OneTimeFutamuraBridge`, compiles an upgrade predicate into a book with 20 `WordAnd` rows and no `IntMul` rows. The demonstration also checks a reusable implication, a per-instance `FastCheckOk` certificate and the linked goal. Its fixture supplies axiom entries for the implication and the fast fact. The 20 rows measure the specialized predicate alone. Deploying that link requires justifying those entries under the receiver's policy.
 
 === When a smaller witness changes the circuit
 

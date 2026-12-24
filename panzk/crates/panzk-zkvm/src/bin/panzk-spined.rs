@@ -30,7 +30,7 @@ panzk-spined init --state-file PATH --chain-id HEX64 --controller MLDSA44_PK_HEX
     digits or a file containing raw bytes or hex; its index is the one the key's bytes name, and
     init prints it. --controller enrolls the controller of the meta class the same way.
     --zklean-face adds the floor of a ZLFACE interface that class registrations are checked
-    against.
+    against. The one it takes is artifacts/zklean_floor.zlface, the example floor over tabs.
     Register a Lean word program as a recursive cycle with N applications per block, its
     initial state as unsigned decimal words and optional advice word indices, which each
     application publishes, in the order supplied by each lane.

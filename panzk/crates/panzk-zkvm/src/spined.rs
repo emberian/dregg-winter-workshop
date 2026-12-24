@@ -1080,7 +1080,9 @@ pub struct SpinedGenesis {
     /// index is chosen. The genesis frame is the complete persistent authenticator registry; it
     /// contains no signing or symmetric key material.
     pub principals: Vec<[u8; MLDSA44_PK_LEN]>,
-    /// `ZLFACE` interfaces whose floors class registrations and upgrades are checked against.
+    /// `ZLFACE` interfaces whose floors class registrations and upgrades are checked against. A checker has to
+    /// know which statement a certified table's circuit names, and it knows that for the codes of
+    /// `PanZk.ZkLean.UpgradeFloor` alone: a genesis with another interface is refused ([`Self::floor_checker`]).
     pub zklean_faces: Vec<String>,
     /// Workers bonded at era zero and eligible from the first checkpoint.
     pub genesis_workers: Vec<SpinedGenesisWorker>,
@@ -1302,6 +1304,18 @@ impl SpinedGenesis {
         self.build_at(BinZkProfile::Standard128, |keys| keys)
     }
 
+    /// The checker of [`Self::zklean_faces`].
+    pub fn floor_checker(&self) -> Result<ZkLeanFloorChecker, SpinedError> {
+        let mut floors = ZkLeanFloorChecker::new();
+        for face in &self.zklean_faces {
+            if face != crate::zklean::FLOOR_FACE {
+                return Err(SpinedError::Genesis("ZLFACE: no certificate could be checked against this interface".into()));
+            }
+            floors.add(ZkLeanFloor::upgrade_gate().map_err(|e| SpinedError::Genesis(format!("ZLFACE: {e:?}")))?);
+        }
+        Ok(floors)
+    }
+
     fn build_at<A: CallAuthenticator + Clone>(&self, profile: BinZkProfile, wrap: impl FnOnce(Mldsa44Keyring) -> A)
         -> Result<LayerlessSpineHost<A, SharedZkLeanFloors>, SpinedError> {
         if self.chain_id == crate::bushel_host::UNBOUND_HOST_ID {
@@ -1313,11 +1327,7 @@ impl SpinedGenesis {
                 .enroll_key(*key)
                 .ok_or_else(|| SpinedError::Genesis("two principal keys name one index".into()))?;
         }
-        let mut floors = ZkLeanFloorChecker::new();
-        for face in &self.zklean_faces {
-            let floor = ZkLeanFloor::new(face).map_err(|e| SpinedError::Genesis(format!("ZLFACE: {e:?}")))?;
-            let _ = floors.add(floor);
-        }
+        let floors = self.floor_checker()?;
         let meta = MetaState {
             vk: table_digest(&[]),
             floor_spec: self.meta_floor_spec,

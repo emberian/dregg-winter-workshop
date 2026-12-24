@@ -13,6 +13,7 @@ use panzk_zkvm::co_receipt::HolePredicate;
 use panzk_zkvm::floor_checker::*;
 use panzk_zkvm::floor_hol::{GateStep, HolGateStatement, upgrade_gate_dag};
 use panzk_zkvm::prefix_umem::BitPrefix;
+use panzk_zkvm::spined::SpinedGenesis;
 use panzk_zkvm::zkhol::sample_dag;
 use panzk_zkvm::zklean::{self, ZkLeanTables, parse_zlpub};
 use panzk_zkvm::zolean::{
@@ -289,8 +290,14 @@ fn zklean_upgrade_gate_trace_satisfies_pinned_circuit() {
     assert_ne!(floor.circuit_for(&new), floor.circuit_for(&own));
     assert_eq!(floor.statement(&new).unwrap().upgrade_code, Some(UpgradeCode::NEW_CODE));
     assert_eq!(floor.statement(&own).unwrap().upgrade_code, Some(UpgradeCode::FLOOR_CODE));
+    // Any code has a statement here. The dead code's is false in Lean (`dead_not_floor`), so it has no proof.
     let dead = code_commitment(&dead_code(&floor, &new));
-    assert!(floor.statement(&dead).is_none(), "dead code has no statement");
+    assert_eq!(floor.statement(&dead).unwrap().upgrade_code, Some(UpgradeCode::DEAD_CODE));
+    assert_eq!(floor.statements().len(), 625);
+    for s in floor.statements() {
+        let code = s.upgrade_code.expect("a code of the language");
+        assert_eq!(s.goal_hash, code.statement(UPGRADE_FLOOR_HEAD_ID).goal_hash(), "{code:?}");
+    }
 
     let tab = ZkLeanTables::parse(&text("zklean_upgrade.zlwit")).unwrap();
     let s = floor.statement(&new).unwrap();
@@ -379,6 +386,19 @@ fn zklean_upgrade_gate_trace_satisfies_pinned_circuit() {
     assert!(bad_wit.execute(&floor.env).is_err(), "OpKeep with loose bvar at cutoff must trap");
 }
 
+/// A daemon does not start with an interface that none of its registrations could be checked against.
+#[test]
+fn a_daemon_takes_the_interface_it_can_check_and_no_other() {
+    let mut genesis = SpinedGenesis::new([0x51; 32], ADMIN);
+    genesis.zklean_faces = vec![zklean::FLOOR_FACE.into()];
+    let floor = ZkLeanFloor::upgrade_gate().unwrap();
+    let known = genesis.floor_checker().unwrap();
+    assert_eq!(known.floor(&floor.digest).unwrap().statements(), floor.statements());
+    assert!(genesis.build_host().is_ok());
+    genesis.zklean_faces.push(text("zklean_floor_weak.zlface"));
+    assert!(genesis.build_host().is_err());
+}
+
 /// The full upgrade flow on the real ZkLean gate (`zklean_semvm.sembook` + `UpgradeFloorGate` on
 /// `ZKU1`): a class registered with the floor's own code, upgraded to the new code.
 #[test]
@@ -404,8 +424,10 @@ fn zklean_floor_gates_bushel_upgrades() {
     let rebound = FloorCert { table: upgrade.table.clone(), proof: weak_cert.proof.clone() };
     let dead = table_naming(floor.circuit_for(&code_commitment(&dead_code(&floor, &new))), METHODS);
     let dead_cert = FloorCert { table: dead, proof: upgrade.proof.clone() };
-    let mut checker = ZkLeanFloorChecker::new();
-    checker.add(ZkLeanFloor::upgrade_gate().unwrap());
+    // The checker of a `panzk-spined` started with `--zklean-face artifacts/zklean_floor.zlface`.
+    let mut daemon = SpinedGenesis::new([0x51; 32], ADMIN);
+    daemon.zklean_faces = vec![zklean::FLOOR_FACE.into()];
+    let checker = daemon.floor_checker().unwrap();
     let bytes = upgrade.to_bytes();
     let t1 = Instant::now();
     assert!(checker.check(&table_digest(&upgrade.table), &floor_spec, &bytes));

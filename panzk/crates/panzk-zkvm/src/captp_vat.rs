@@ -1,7 +1,7 @@
 //! Zero-Chain P2P CapTP / OCapN & Project Xanadu Multiverse Vat Mesh.
 //!
-//! Mirrors the mechanized Lean 4 theorems in `PanZk.Bushel.CapTpVatMesh` (`#assert_std_axioms`)
-//! and composes four existing `panzk-zkvm` / `dreggference-wire` primitives with **zero
+//! Written by hand after Lean `PanZk.Bushel.CapTpVatMesh`. The theorems there are of the Lean definitions, and nothing
+//! compares this file with them. It composes four existing `panzk-zkvm` / `dreggference-wire` primitives with **zero
 //! blockchain**:
 //!
 //! 1. **Positional-to-Epistemic Vat Boundary (`Φ`) & Transitive Revocable Membranes:**
@@ -21,8 +21,8 @@
 //!    emits an open-ingress turn to Vat C in the **same 1 RTT**. Once Vat B resolves `C_p1` and
 //!    Vat C executes on the resolved port, [`DagPcdEngine`] under
 //!    [`DagPcdSecurityBudget::ZERO_LOSS_128_1M`] (`Qrom148`, `>= 148`-bit per-node QROM headroom
-//!    for `<= 2^20`-node causal cones) folds the 3-vat causal diamond into **one constant-size
-//!    receipt** ([`PipelinedDiamondReceipt`]) verified locally by any 4th peer in milliseconds.
+//!    for `<= 2^20`-node causal cones) proves each of the diamond's four nodes. A 4th peer checks all
+//!    four proofs and the edges between them ([`PipelinedDiamondReceipt`]); nothing folds them into one.
 //! 3. **Project Xanadu Content-Addressed Transclusion & `TurboSHAKE12` `PayWord` Micro-Royalties:**
 //!    A cell in Vat B transcludes immutable persistent (`PrefixRadixUmem::sensory_core`) subtrees
 //!    authored by Vat A via `50 B` `Digest50` Merkle root sharing, automatically streaming `108 B`
@@ -647,12 +647,14 @@ pub struct PromiseResolutionPacket {
     pub resolver_open: DagPcdPrivateOpening,
 }
 
-/// Constant-size folded 3-vat causal diamond receipt (`v_a -> {v_b, v_c_pre} -> v_c_merge`)
-/// proved under [`DagPcdSecurityBudget::ZERO_LOSS_128_1M`] (`Qrom148`) and verifiable locally by
-/// any 4th peer in milliseconds with **zero blockchain**.
+/// Receipt of a 3-vat causal diamond (`v_a -> {v_b, v_c_pre} -> v_c_merge`): the proofs of its four
+/// nodes under [`DagPcdSecurityBudget::ZERO_LOSS_128_1M`] (`Qrom148`), checked by any 4th peer.
 ///
-/// Carries `folded_open`, `resolved_open`, and `c_pre_open` so [`verify_pipelined_diamond_receipt`]
-/// cryptographically binds `final_output` to `folded_cert`'s `state_tag` (`C-4`).
+/// The merge node's proof is about the merge alone and says nothing of its parents, so the receipt
+/// carries theirs as well.
+///
+/// Carries `merge_open`, `resolved_open`, and `c_pre_open` so [`verify_pipelined_diamond_receipt`]
+/// binds `final_output` to the merge node's `state_tag` (`C-4`).
 #[derive(Clone, Debug)]
 pub struct PipelinedDiamondReceipt {
     pub vk_domain: u64,
@@ -660,21 +662,19 @@ pub struct PipelinedDiamondReceipt {
     pub origin_port: ZoleanBusPort,
     pub resolved_promise_port: ZoleanBusPort,
     pub pipelined_ingress_port: ZoleanBusPort,
-    pub folded_cert: DagPcdCertificate,
-    pub folded_open: DagPcdPrivateOpening,
+    pub merge_open: DagPcdPrivateOpening,
     pub resolved_open: DagPcdPrivateOpening,
     pub c_pre_open: DagPcdPrivateOpening,
     pub final_output: [u64; 4],
-    /// Optional full 4-node linked frontier `[v_a, v_b, v_c_pre, v_c_merge]` for frontier audits.
-    pub diamond_frontier: Option<Vec<DagPcdCertificate>>,
+    /// The certificates of `[v_a, v_b, v_c_pre, v_c_merge]`.
+    pub frontier: [DagPcdCertificate; 4],
 }
 
-/// Local succinct verification of a 3-vat [`PipelinedDiamondReceipt`] by any 4th peer (zero chain!).
+/// Local verification of a 3-vat [`PipelinedDiamondReceipt`] by any 4th peer (zero chain!).
 ///
-/// Enforces `Qrom148` (`ZERO_LOSS_128_1M`), binds `final_output` directly into `folded_cert`'s
-/// verified `DRGLINK/BUS/v1` `state_tag` (`C-4`: mutating `final_output` fails immediately!),
-/// checks exact parent port binding `[resolved_promise_port, pipelined_ingress_port]`, and
-/// (when `diamond_frontier` is attached) verifies the full linked 4-node reconvergent diamond!
+/// Enforces `Qrom148` (`ZERO_LOSS_128_1M`), binds `final_output` into the merge node's `state_tag`
+/// (`C-4`: mutating `final_output` fails immediately!), and verifies the proof of every node and the
+/// edges `0 -> {1, 2} -> 3` between them.
 pub fn verify_pipelined_diamond_receipt(
     receipt: &PipelinedDiamondReceipt,
 ) -> Result<(), CapTpError> {
@@ -686,14 +686,15 @@ pub fn verify_pipelined_diamond_receipt(
             "pipelined diamond receipt must use ZERO_LOSS_128_1M (Qrom148) budget",
         )));
     }
-    if receipt.folded_cert.parent_bus_ports.len() != 2
-        || receipt.folded_cert.parent_bus_ports[0] != receipt.resolved_promise_port
-        || receipt.folded_cert.parent_bus_ports[1] != receipt.pipelined_ingress_port
+    let [origin, resolved, c_pre, merge] = &receipt.frontier;
+    if origin.export_bus_port != receipt.origin_port
+        || resolved.export_bus_port != receipt.resolved_promise_port
+        || c_pre.export_bus_port != receipt.pipelined_ingress_port
     {
         return Err(CapTpError::PromisePortMismatch);
     }
-    // 1. Verify exact `DRGLINK/BUS/v1` openings of `resolved`, `c_pre`, and `folded`, and bind
-    //    `receipt.final_output` into `folded_open.payload.state_tag` (`C-4`)!
+    // 1. Verify exact `DRGLINK/BUS/v1` openings of `resolved`, `c_pre`, and `merge`, and bind
+    //    `receipt.final_output` into `merge_open.payload.state_tag` (`C-4`)!
     let res_com = drglink_commit48(
         DAG_PCD_BUS_SCHEMA,
         receipt.resolved_open.payload.to_words(),
@@ -704,14 +705,14 @@ pub fn verify_pipelined_diamond_receipt(
         receipt.c_pre_open.payload.to_words(),
         receipt.c_pre_open.export_salt,
     );
-    let fold_com = drglink_commit48(
+    let merge_com = drglink_commit48(
         DAG_PCD_BUS_SCHEMA,
-        receipt.folded_open.payload.to_words(),
-        receipt.folded_open.export_salt,
+        receipt.merge_open.payload.to_words(),
+        receipt.merge_open.export_salt,
     );
     if receipt.resolved_promise_port.commit != res_com
         || receipt.pipelined_ingress_port.commit != cpre_com
-        || receipt.folded_cert.export_bus_port.commit != fold_com
+        || merge.export_bus_port.commit != merge_com
     {
         return Err(CapTpError::PromisePortMismatch);
     }
@@ -725,33 +726,16 @@ pub fn verify_pipelined_diamond_receipt(
         &[receipt.resolved_open.payload, receipt.c_pre_open.payload],
         want_final_secret,
     );
-    if receipt.folded_open.payload.state_tag != want_final_tag {
+    if receipt.merge_open.payload.state_tag != want_final_tag {
         return Err(CapTpError::PromiseOutputMismatch);
     }
-    // 2. Succinct O(1) verification of the single constant-size folded `Qrom148` receipt.
-    DagPcdEngine::verify_node_with_budget(
+    // 2. Verify all 4 nodes & reconvergent edges `0 -> {1,2} -> 3`.
+    DagPcdEngine::verify_linked_dag_frontier_with_budget(
         receipt.vk_domain,
         receipt.budget,
-        &receipt.folded_cert,
+        &receipt.frontier,
+        &[vec![], vec![0], vec![0], vec![1, 2]],
     )?;
-    // 3. If full diamond frontier is attached, verify all 4 nodes & reconvergent edges `0 -> {1,2} -> 3`.
-    if let Some(frontier) = &receipt.diamond_frontier {
-        if frontier.len() != 4
-            || frontier[0].export_bus_port != receipt.origin_port
-            || frontier[1].export_bus_port != receipt.resolved_promise_port
-            || frontier[2].export_bus_port != receipt.pipelined_ingress_port
-            || frontier[3].export_bus_port != receipt.folded_cert.export_bus_port
-        {
-            return Err(CapTpError::PromisePortMismatch);
-        }
-        let edges = vec![vec![], vec![0], vec![0], vec![1, 2]];
-        DagPcdEngine::verify_linked_dag_frontier_with_budget(
-            receipt.vk_domain,
-            receipt.budget,
-            frontier,
-            &edges,
-        )?;
-    }
     Ok(())
 }
 
@@ -1861,7 +1845,7 @@ impl CapTpVat {
     /// - Cryptographic authentication of the A->B membrane stack against `origin_open` & recomputed
     ///   union with `target_cap.membrane_stack` (`H-6`: stripping A->B membrane is impossible!),
     /// - Failure-atomic cell staging BEFORE proving (`H-5`),
-    /// - Bound `final_output` inside `folded_cert` (`C-4`)!
+    /// - Bound `final_output` inside the merge node (`C-4`)!
     pub fn settle_pipelined<F>(
         &mut self,
         packet: &PipelinedSendPacket,
@@ -2025,7 +2009,7 @@ impl CapTpVat {
             DagPcdSecurityBudget::ZERO_LOSS_128_1M,
             ent_merge,
         );
-        let (folded_cert, folded_open) = match merge_res {
+        let (merge_cert, merge_open) = match merge_res {
             Ok(pair) => pair,
             Err(e) => {
                 self.cells.insert(cell_id, backup_cell);
@@ -2040,17 +2024,16 @@ impl CapTpVat {
             origin_port: packet.awaited_origin_port.clone(),
             resolved_promise_port: resolution.resolver_cert.export_bus_port.clone(),
             pipelined_ingress_port: c_pre_cert.export_bus_port.clone(),
-            folded_cert: folded_cert.clone(),
-            folded_open,
+            merge_open,
             resolved_open: resolution.resolver_open.clone(),
             c_pre_open,
             final_output,
-            diamond_frontier: Some(vec![
+            frontier: [
                 packet.origin_cert.clone(),
                 resolution.resolver_cert.clone(),
                 c_pre_cert,
-                folded_cert,
-            ]),
+                merge_cert,
+            ],
         })
     }
 
@@ -3409,8 +3392,8 @@ mod tests {
             .unwrap();
         assert_eq!(res_bc.resolved_output[0], 91);
 
-        // Vat C settles `p2` using Vat B's resolved output (`91 + 100 = 191`) and folds the 3-vat
-        // causal diamond into ONE constant-size `Qrom148` receipt!
+        // Vat C settles `p2` using Vat B's resolved output (`91 + 100 = 191`) and proves the merge
+        // node of the 3-vat causal diamond.
         let receipt = vat_c
             .settle_pipelined(&pkt_ac, &res_bc, &reg, [0x65; 32], |_cell, op, from_b| {
                 Ok([from_b[0] + op.args[0], from_b[1], from_b[2], from_b[3]])
@@ -3418,22 +3401,19 @@ mod tests {
             .unwrap();
         assert_eq!(receipt.final_output[0], 191);
 
-        // Any 4th peer (zero chain, never saw A/B/C internals!) verifies BOTH:
-        // (a) the single constant-size folded `Qrom148` receipt (no frontier replay), and
-        // (b) the full 4-node linked reconvergent diamond frontier!
-        let mut succinct_only = receipt.clone();
-        succinct_only.diamond_frontier = None;
-        let t_succ = Instant::now();
-        verify_pipelined_diamond_receipt(&succinct_only).unwrap();
-        let succinct_ms = t_succ.elapsed().as_secs_f64() * 1_000.0;
-
-        let t0 = Instant::now();
+        // Any 4th peer (zero chain, never saw A/B/C internals!) verifies the four linked nodes.
         verify_pipelined_diamond_receipt(&receipt).unwrap();
-        let verify_ms = t0.elapsed().as_secs_f64() * 1_000.0;
-        eprintln!(
-            "[captp_vat] 4th-peer Qrom148 DagPcd verify: succinct={succinct_ms:.2} ms, full-4node-frontier={verify_ms:.2} ms"
-        );
-        assert!(succinct_ms < 5_000.0 && verify_ms < 5_000.0);
+
+        // The merge node's own proof is good whatever its parents are: a receipt in which Vat B's port
+        // comes with a proof of another node is refused.
+        for parent in [0, 1, 2] {
+            let mut unproved = receipt.clone();
+            let port = unproved.frontier[parent].export_bus_port.clone();
+            unproved.frontier[parent] = receipt.frontier[(parent + 1) % 3].clone();
+            unproved.frontier[parent].export_bus_port = port;
+            unproved.frontier[parent].parent_bus_ports = receipt.frontier[parent].parent_bus_ports.clone();
+            assert!(verify_pipelined_diamond_receipt(&unproved).is_err(), "parent {parent}");
+        }
 
         // Tooth 1: Revoking `m_ab` (from leg A->B!) blocks Vat C from settling pipelined `p2`!
         let mut vat_c_rev = CapTpVat::new(vc, pc, signer_c.public_key());

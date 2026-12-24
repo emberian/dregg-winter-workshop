@@ -1,6 +1,11 @@
 //! A Pancake program run on a committed page: one hiding `sem_vm` proof whose region holds the page in
 //! a Twist port, linked over a salted 48-byte `DRGLINK/BUS/v1` commitment to a hiding `.zolean` proof
-//! of the safety of the page after the call.
+//! of a consequence of that run.
+//!
+//! What the `sem_vm` half proves is that the program ran. The `.zolean` half is a demonstration of the link: its
+//! environment *assumes*, as an axiom written for the roots of the one call, that such a run leaves a safe page
+//! ([`build_pancake_hoare_zolean_env`]). The theorem about runs is Lean's `capRingPushStep_preserves_safety`, which no
+//! certificate here cites.
 //!
 //! Lean: `panzk/lean/PanZk/Zkvm/PancakeSemVmWeld.lean`. The book ([`PANCAKE_CAP_RING_SEMBOOK`]) is
 //! emitted from it, and `pancake_semvm_bus_weld_sound` says what an accepted certificate means. The
@@ -57,8 +62,8 @@ pub const PROG_TAG_CAP_RING_V1: u64 = 0x504E_4B52_494E_4731;
 pub const CREP_SPEC_CONST_ID_CAP_RING: u64 = 6;
 /// `.zolean` predicate constant ID for `CapRingSafetyInvariant : Nat -> Nat -> Nat -> Nat -> Prop`.
 pub const SAFETY_INVARIANT_CONST_ID: u64 = 7002;
-/// `.zolean` Hoare implication constant ID `capRingPush_hoare_safety`.
-pub const HOARE_SAFETY_THM_CONST_ID: u64 = 7003;
+/// `.zolean` constant ID `capRingPush_hoare_safety` of the assumed implication from `CrepSpec` to the invariant.
+pub const HOARE_SAFETY_AXIOM_CONST_ID: u64 = 7003;
 
 /// `log2(16)` = `4` address bits for the 16-cell bounded capability ring-buffer RAM page.
 pub const CAP_RING_LOG_K: usize = 4;
@@ -453,7 +458,7 @@ pub fn pack_pancake_initial_arena(
 // 2. `.zolean` Hoare Safety Environment & Linked Witness Builder
 // =================================================================================================
 
-/// Registered `.zolean` environment binding
+/// `.zolean` environment of one axiom,
 /// `capRingPush_hoare_safety : CrepSpec(preMemRoot, postMemRoot, payload) -> SafetyInvariant(postMemRoot)`.
 #[derive(Clone, Debug)]
 pub struct PancakeHoareZoleanEnv {
@@ -488,9 +493,12 @@ fn push_pred_app(exprs: &mut Vec<ZoleanExprKind>, const_id: u64, ulst_nil: u32, 
     cur
 }
 
-/// Build the `.zolean` `HolographicEnv` registering the Hoare safety implication
+/// Build the `.zolean` `HolographicEnv` that assumes the Hoare safety implication
 /// `capRingPush_hoare_safety : CrepSpec(pre_mem_root, post_mem_root, payload) -> CapRingSafetyInvariant(post_mem_root)`.
 /// The program checks the state it starts from, so its specification needs no premise about it.
+///
+/// Neither predicate has a definition in the environment, and whoever builds one may name any roots. A receiver that
+/// takes the root of this environment from the prover learns that the page is safe only if it believes the axiom.
 pub fn build_pancake_hoare_zolean_env(
     pre_mem_root: [u64; 4],
     post_mem_root: [u64; 4],
@@ -504,7 +512,7 @@ pub fn build_pancake_hoare_zolean_env(
     exprs.push(ZoleanExprKind::ForallE(crep_spec_expr_idx, safety_goal_expr_idx));
     let hoare_thm_const_expr_idx = exprs.len() as u32;
     exprs.push(ZoleanExprKind::Const {
-        const_id: HOARE_SAFETY_THM_CONST_ID,
+        const_id: HOARE_SAFETY_AXIOM_CONST_ID,
         ulst: 0,
         is_ctor_nf: false,
         ctor_env_idx: None,
@@ -546,7 +554,7 @@ pub fn build_pancake_hoare_zolean_env(
     let safety_goal_hash = tmp.compute_goal_hash()?;
 
     let env = HolographicEnv::build(vec![ZoleanEnvEntry::DeclTyping {
-        const_id: HOARE_SAFETY_THM_CONST_ID,
+        const_id: HOARE_SAFETY_AXIOM_CONST_ID,
         num_us: 0,
         decl_kind: ZoleanDeclKind::Axiom,
         raw_hash: hoare_imp_expr_hash,
@@ -687,7 +695,7 @@ pub fn build_linked_safety_zolean_witness(
 // =================================================================================================
 
 /// A push on a committed page: the hiding `sem_vm` proof of the book, with its page in a Twist port of
-/// the same table, and the hiding `.zolean` proof that the page after is safe.
+/// the same table, and the hiding `.zolean` proof, from the axiom of [`PancakeHoareZoleanEnv`], that the page after is safe.
 #[derive(Clone, Debug)]
 pub struct PancakeWeldCert {
     pub profile: BinZkProfile,
