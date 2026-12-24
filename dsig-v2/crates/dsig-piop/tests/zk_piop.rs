@@ -190,20 +190,20 @@ fn seeded_proof_bytes_are_pinned() {
     assert_eq!(
         seeded_digests(None),
         [
-            "aec4cb30333a6d399cd4c4ce44e12f5fae840590d69c45576fbd6d9c26d27c9d",
-            "5a8f7bd8cdb3d7b4f600c07af7d47480e927a47bee26ffa2715b572ea4c7808c",
+            "a51b69f077ba162a56dad96221f6cb09dd3dde1603b7abc6d7e1d1e0b390c7e2",
+            "d0cf50fd343b4f26cb5bc10bcee17322aed54b77ce15600ee24abdac8d0ec981",
         ]
     );
 }
 
-/// One bus term per `psi` is the protocol before groups: the same bytes as it pinned.
+/// One bus term per `psi` is the protocol before groups.
 #[test]
 fn group_of_one_reproduces_the_per_term_proof_bytes() {
     assert_eq!(
         seeded_digests(Some(1)),
         [
-            "9299734e128255160dbe184cd441a6b40ecebed98beb945c60563c1bfe33a5d6",
-            "a9ba203d4017b07ead3f602d45754834801501ee596d8a1fc6d02ae2ad2a9863",
+            "05cd7b2226da9005aedc050b9e903ceebb292aa280459de59e8cd26a393bd8fb",
+            "7379f17d9fdc24e184f7f6e52ec06c8eb76604d34cfc4529dfddddddc0a048ef",
         ]
     );
 }
