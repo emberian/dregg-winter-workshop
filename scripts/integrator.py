@@ -1880,7 +1880,7 @@ def batch(c, wide=None, asked=False, alone=False):
     def one(i_gs):
         i, gs = i_gs
         got = {}
-        if FORGE and not asked and time.time() - begun[0] > BATCH_S and S["head"] != c:
+        if FORGE and not asked and time.time() - begun[0] > BATCH_S and (S["head"] != c or NEXT.exists()):
             with LOCK:                       # the newest commit is waiting; these lead its batch
                 left[0] -= len(gs)
                 dropped[0] += len(gs)
@@ -1888,7 +1888,7 @@ def batch(c, wide=None, asked=False, alone=False):
         if len(gs) > 1:
             got = run_shared(src, gs, d / f"run-{i:03d}-{Path(gs[0]['exes'][0]).name}.log", "tests", view)
         for n, g in enumerate(gs):
-            if FORGE and not asked and g["id"] not in got and time.time() - begun[0] > BATCH_S and S["head"] != c:
+            if FORGE and not asked and g["id"] not in got and time.time() - begun[0] > BATCH_S and (S["head"] != c or NEXT.exists()):
                 with LOCK:                   # one by one takes minutes; the newest commit's batch goes first
                     left[0] -= 1
                     dropped[0] += 1
@@ -1921,7 +1921,7 @@ def batch(c, wide=None, asked=False, alone=False):
         doing("tests", f"testing {c[:9]}: {len(light)} light gates in {len(work)} runs")
         try:
             # When its time is up, one() leaves what it is given to the next batch: that needs no memory.
-            in_turn(work, one, LIGHT_JOBS, lambda gs: FORGE and time.time() - begun[0] > BATCH_S and S["head"] != c or room_for(gs))
+            in_turn(work, one, LIGHT_JOBS, lambda gs: FORGE and time.time() - begun[0] > BATCH_S and (S["head"] != c or NEXT.exists()) or room_for(gs))
         finally:
             view and view.drop()
         t["tests"] = time.time() - t0 - sum(t.values())
