@@ -171,8 +171,9 @@ hand over the definitions, and the handlers' by running the program's text on sy
   the claims on notes (`CLAIMS_NOTES`,
   `CLAIMS_NOTES_GO`, `CLAIMS_SPENT`, `CLAIMS_POOL`), `MOVER` and those of tokens. The other `CLAIMS_*` are written (`SolanaLift.Shown`), and all of them but `CLAIMS_PROGRAM` are among
   the instructions of `the_closed_world`: whatever is sent, a run of one, the interpreter of a program's bytecode among them, writes the heap and the claims account behind its name and leaves every other account as it was
-  (`Shown.handled_foot`). That no other instruction writes an account of claims is not said by a theorem. What such an account means is not proved: that its digest is that of what `L1Claims.Call.finds` says is tested against the Rust program.
-  The first piece of that is there: the hash of a framed message that the handlers compute is TurboSHAKE256 of its bytes (`Vault/AbsorbSound`). `STAKER_*` and `CERTIFY` are written (`Vault/Stakers`) and only in `Vault/NodeProgram`, of which no theorem speaks as a whole.
+  (`Shown.handled_foot`). That no other instruction writes an account of claims is not said by a theorem. What such an account means is not proved of the others: that its digest is that of what `L1Claims.Call.finds` says is tested against the Rust program.
+  The first piece of that is there: the hash of a framed message that the handlers compute is TurboSHAKE256 of its bytes (`Vault/AbsorbSound`). And of one instruction it is proved: a run of `CLAIMS_PROVED` chains the claim of the
+  leg that `finds` finds from its data, and only beside a check that came to its end, of that leg's statement, under the sealed key that the account's key is the digest of (`Shown.proved_says`, `proved_finds`). `STAKER_*` and `CERTIFY` are written (`Vault/Stakers`) and only in `Vault/NodeProgram`, of which no theorem speaks as a whole.
 * **The runtime under the emitted program**: that its calls do what `SystemDoes`, `Tidy'` and `Hashes` say, and that what else happens on Solana is what `Life.other` allows. Of a transaction that does not name the
   program the second is a theorem (`Whole.left_alone_laid`, from `Svm.SlotBank.commit_foreign`): its accounts keep their data and owner and have no less. Of what happens in a transaction beside the program's own run, and
   at the end of a slot, it is not proved.

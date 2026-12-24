@@ -49,7 +49,7 @@ A third mode, `step-ledger-run`, has Solana run the batch's items itself. The pu
 
 ### The vault that Lean emits
 
-`solana-lift/lean/SolanaLift/Vault` writes a vault program of 38 instructions as an sBPF file: 24 of the vault, and 14 by which L1 establishes the claims that a proof leaves. Its proofs start from the bytes of that file and a memory that has all the accounts in one copied buffer, and end at the model: whatever anybody sends, a run that succeeds is a move of the model, or none. Of the 14 it is proved that they leave every vault and its records alone, and not yet what a claim that they establish means.
+`solana-lift/lean/SolanaLift/Vault` writes a vault program of 38 instructions as an sBPF file: 24 of the vault, and 14 by which L1 establishes the claims that a proof leaves. Its proofs start from the bytes of that file and a memory that has all the accounts in one copied buffer, and end at the model: whatever anybody sends, a run that succeeds is a move of the model, or none. Of the 14 it is proved that they leave every vault and its records alone, and of one, by which a leg is shown by a proof, that the claim it establishes is that leg's; not yet of the others.
 
 **Solana does not lay accounts out like that any more.** Since `virtual_address_space_adjustments` and `account_data_direct_mapping` are on (Devnet from slot 463,536,000, mainnet from 473,472,000) each account is a region of memory of its own. The program is tested with both on. No theorem yet has a run in the one layout as a run in the other, so the proofs are of the older runtime. What else they take as given is listed in [the note on the closed world](../notes/solana-squared-closed-world.md).
 
