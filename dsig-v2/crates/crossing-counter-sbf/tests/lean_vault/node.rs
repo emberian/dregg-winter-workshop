@@ -51,7 +51,8 @@ fn sent(b: &mut Both, rng: &mut Rng, n: usize, accounts: Vec<AccountMeta>, data:
             5 => {
                 let a = &mut at[rng.below(was.len())];
                 if a.0 != payer && !a.1.data.is_empty() {
-                    let k = rng.below(a.1.data.len().min(if rng.below(2) == 0 { 90 } else { usize::MAX }));
+                    let most = if rng.below(2) == 0 { 90 } else { usize::MAX };
+                    let k = rng.below(a.1.data.len().min(most));
                     a.1.data[k] ^= 1 << rng.below(8);
                 }
             }
@@ -134,7 +135,7 @@ fn sign(m: impl Fn(&Dg) -> Dg) -> (Dg, u64, Vec<Dg>, Vec<Dg>) {
 }
 
 fn words(l: &[Dg]) -> Vec<u8> {
-    l.iter().flat_map(|x| *bytes(x)).collect()
+    l.iter().flat_map(|x| bytes(x)).collect()
 }
 
 #[test]
