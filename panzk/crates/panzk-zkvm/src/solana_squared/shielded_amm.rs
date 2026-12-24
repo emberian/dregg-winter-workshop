@@ -64,7 +64,7 @@ use super::fission::{self, Ask, Book, Order, Pool, PoolKey};
 use super::fission_clmm::{self, ClmmKey, ClmmPool};
 use super::fission_lob::{self, LobKey, Orderbook};
 use super::routed_nullifiers::{self, Block, Refusal, RoutedArchive, RoutedParams, RoutedVerifier, SpendTx, closing, cover};
-use super::shielded_note::{LADDER_DEPTH, LADDER_LEVELS, NEAR, SPREAD, TERMS_TAG, exit_binding, exit_notes, intent_notes, renew_binding, renew_notes, swap_binding};
+use super::shielded_note::{LADDER_DEPTH, LADDER_LEVELS, NEAR, SPREAD, TERMS_TAG, exit_binding, exit_notes, intent_notes, pay_binding, renew_binding, renew_notes, swap_binding};
 pub use super::shielded_note::{
     Hash, NoteRecord, Offer, Owned, Rate, ShieldedKey, Spending, WayOut, bytes, note_asset, owner_of, pay_to, receive, scope, words,
 };
@@ -78,8 +78,8 @@ use crate::bushel_host::digest50;
 pub const SLOTS: usize = 16;
 /// The nullifiers' ladder ([`super::shielded_note::LADDER_LEVELS`], [`super::shielded_note::LADDER_DEPTH`]).
 pub const LADDER: RoutedParams = RoutedParams { levels: LADDER_LEVELS, depth: LADDER_DEPTH };
-/// Roots a note may be spent under: the last ones.
-pub const ANCHORS: usize = 32;
+/// Roots a note may be spent under: the last ones, one a leg. An offer that waits is good while the account keeps its root.
+pub const ANCHORS: usize = 256;
 const NOTE_TAG: &[u8] = b"DRGPN5\x01";
 
 fn salt_words(s: &[u8; 24]) -> [u64; 3] {
@@ -738,6 +738,9 @@ pub enum Op {
     Bought(Vec<(Buy, u64)>),
     /// Lamports to an address above, and a fee.
     Exit { spend: Box<Spend>, to: Root, lamports: u64, fee: u64, salt: Root },
+    /// Lamports to other accounts of the ledger, in the transaction that `opening` opens with `salt`. What of `out` they do not take is the fee: whoever
+    /// makes the salt has it name the amounts, as that of a deposit in a market of baskets does.
+    Pay { spend: Box<Spend>, out: u64, salt: Root, opening: Opening },
     /// A note into others of this account. Nothing moves.
     Renew { spend: Box<Spend>, salt: Root },
 }
@@ -853,6 +856,19 @@ impl Op {
                     return Err("a spend under a root the account does not keep".into());
                 }
                 spend.check(scope, out, &exit_binding(scope, to, *lamports, *fee), profile)?;
+                view.spend(&spend.nullifiers, routed)?;
+                view.add(spend.made)?;
+                [-(out as i64), 0]
+            }
+            Op::Pay { spend, out, salt, opening } => {
+                if !opening.opens(&st.tx, salt) || !opening.exits.is_empty() || !opening.keys.contains(&short(&st.key)) {
+                    return Err("the transaction pays somebody else".into());
+                }
+                let out = Some(*out).filter(|n| *n < LIMIT && *n != 0).ok_or("an amount")?;
+                if !view.anchors.contains(&spend.anchor) {
+                    return Err("a spend under a root the account does not keep".into());
+                }
+                spend.check(scope, out, &pay_binding(scope, &short(&st.tx), out), profile)?;
                 view.spend(&spend.nullifiers, routed)?;
                 view.add(spend.made)?;
                 [-(out as i64), 0]
@@ -1056,7 +1072,7 @@ impl Shielded {
             Op::Shield { notes, .. } => (vec![], notes.iter().map(DrgPool5Note::commitment).collect()),
             Op::Swap(s) => (s.intents.iter().flat_map(|x| x.nullifiers).collect(), s.made()),
             Op::Bought(buys) => (vec![], buys.iter().map(|(b, paid)| b.note(*paid).commitment()).collect()),
-            Op::Exit { spend, .. } | Op::Renew { spend, .. } => (spend.nullifiers.to_vec(), spend.made.to_vec()),
+            Op::Exit { spend, .. } | Op::Pay { spend, .. } | Op::Renew { spend, .. } => (spend.nullifiers.to_vec(), spend.made.to_vec()),
         };
         next.view.spend(&nfs, routed)?;
         for r in routed {
@@ -1199,6 +1215,18 @@ impl Shielded {
         self.made(Op::Exit { spend: Box::new(spend), to, lamports, fee, salt }, &nfs, [-(out as i64), 0], slot)
     }
 
+    /// The payment of `out` lamports to other accounts that the owner proved as `spend`, elsewhere, at `slot`.
+    pub fn paid(&self, spend: Spend, out: u64, salt: Root, opening: Opening, slot: u64) -> Result<Made, String> {
+        let nfs = spend.nullifiers;
+        self.made(Op::Pay { spend: Box::new(spend), out, salt, opening }, &nfs, [-i64::try_from(out).map_err(|_| "an amount")?, 0], slot)
+    }
+
+    /// Prove the payment of `out` lamports of `owned` in the transaction `tx`.
+    pub fn pay_out(&self, owned: &Owned, out: u64, tx: &Root, change_salt: [u8; 24], profile: BinZkProfile, seed: [u8; 32]) -> Result<Spend, String> {
+        let made = exit_notes(owned, out, (owned.note.owner_root, change_salt)).ok_or("more than the note has, or no lamports")?;
+        self.spend(owned, made, out, pay_binding(&self.scope(), tx, out), profile, seed)
+    }
+
     /// The nullifier `owned` is spent under, for its owner to know whether it was.
     pub fn nullifier(&self, owned: &Owned) -> Option<Hash> {
         let cm = owned.note.commitment();
@@ -1315,7 +1343,7 @@ pub fn proof_bytes(op: &Op) -> BTreeMap<&'static str, usize> {
             m.insert("spends", s.intents.iter().map(|x| x.proof.byte_len()).sum());
             m.insert("clearing", s.proof.byte_len());
         }
-        Op::Exit { spend, .. } | Op::Renew { spend, .. } => {
+        Op::Exit { spend, .. } | Op::Pay { spend, .. } | Op::Renew { spend, .. } => {
             m.insert("spends", spend.proof.byte_len());
         }
         Op::Shield { .. } | Op::Bought(_) => {}

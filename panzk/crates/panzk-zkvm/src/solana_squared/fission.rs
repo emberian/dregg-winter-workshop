@@ -18,10 +18,11 @@ use std::sync::OnceLock;
 
 use dsig_binfield::{BinZkProfile, Destination};
 
+use super::basket_market::Store;
 use super::fission_clmm::ClmmLeg;
 use super::fission_lob::{LobLeg, MakerFilled};
 use super::step::{LIMIT, Root, chain, h, narrow, wide};
-use super::{Asset, Digest, Key, LegStatement, NATIVE};
+use super::{Asset, Delta, Digest, Key, LegStatement, NATIVE};
 use crate::bushel_host::digest50;
 use crate::sem_vm::{SemExecution, SemHidingPolicy, SemOutcome, SemProveOptions, SemVmError, SemVmProgram, SemVmStatement, SemVmZkProof, StateAbi};
 
@@ -403,6 +404,8 @@ pub struct Book {
     makers: RefCell<Vec<(Place, u64, Key)>>,
     /// What private children pay for their orders, less what was delivered for them: by transaction and order, the lamports of each.
     owed: RefCell<BTreeMap<(Digest, Root, u64), i64>>,
+    /// What the legs of markets of baskets leave to their stores, less what the stores moved: by transaction, market and asset.
+    stores: RefCell<BTreeMap<Place, i128>>,
     /// The accounts whose legs' proofs sign their transactions, and those whose word a house's calls are ([`super::home`]).
     signed: RefCell<BTreeSet<(Digest, Key)>>,
     called: RefCell<BTreeSet<(Digest, Key)>>,
@@ -472,6 +475,24 @@ impl Book {
         *self.owed.borrow_mut().entry((tx, order, lamports)).or_default() -= 1;
     }
 
+    /// The leg `st` of a market of baskets leaves `rest` to its stores.
+    pub(super) fn stores_owe(&self, st: &LegStatement, rest: &[Delta]) {
+        rest.iter().for_each(|d| *self.stores.borrow_mut().entry((st.tx, st.key, d.asset)).or_default() += i128::from(d.delta));
+    }
+
+    /// Check the leg of a store, but for that its market's leg asks for it.
+    pub(super) fn store(&self, st: &LegStatement, s: &Store) -> Result<(), String> {
+        if st.after != st.before {
+            return Err("a store changes no commitment".into());
+        }
+        let [lamports, amount] = moved(st, s.asset)?;
+        if lamports != 0 {
+            return Err("a store holds one good".into());
+        }
+        *self.stores.borrow_mut().entry((st.tx, s.market, s.asset)).or_default() -= i128::from(amount);
+        Ok(())
+    }
+
     /// Check the leg of a pool's account, and keep what it says of its orders.
     pub(super) fn pool(&self, st: &LegStatement, p: &PoolLeg, profile: BinZkProfile) -> Result<(), String> {
         p.verify_leg(st, profile)?;
@@ -499,13 +520,17 @@ impl Book {
 
     /// Check that the legs by orders are the orders of the venues' proofs, all of them, in the proofs' order (Lean `batch_fills`,
     /// `clmm_batch_fills`, `lob_batch_fills`), and that every quote is of the account its book's ring has under the maker's number.
-    /// Every order a private child pays for is delivered, once. Whoever a house was called by signed the transaction.
-    pub(super) fn settle(&self) -> Result<(), String> {
+    /// Every order a private child pays for is delivered, once. The stores of a market of baskets move what its leg leaves to them (Lean
+    /// `stores_are_the_port`). Whoever a house was called by signed the transaction.
+    pub fn settle(&self) -> Result<(), String> {
         if !self.called.borrow().is_subset(&self.signed.borrow()) {
             return Err("a house's call by an account that does not sign the transaction".into());
         }
         if self.owed.borrow().values().any(|n| *n != 0) {
             return Err("a child's order that is not delivered, or not paid for".into());
+        }
+        if self.stores.borrow().values().any(|n| *n != 0) {
+            return Err("a market's stores do not move what its deposits do".into());
         }
         let (filled, venues) = (self.filled.borrow(), self.venues.borrow());
         let same = |((a, l), (b, p)): ((&Place, &Slips), (&Place, &Proved))| a == b && l.orders == p.orders && chain(&l.blocks) == p.fills;

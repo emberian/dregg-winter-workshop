@@ -9,6 +9,7 @@
 //! * [`bind`]: what a deposit is for ([`bind::Terms`]), and that a slot's masked order is its deposit's own, by the deposit's own holder;
 //! * [`slots`]: a committee's admission of slots to a batch. A slot that names somebody else's deposit is never confirmed and displaces
 //!   nothing;
+//! * [`ticket`]: an order of a market without a committee, and what its owner signs;
 //! * [`account`]: the account that holds the deposits, resolves a batch by a certificate it checks, and pays.
 #![forbid(unsafe_code)]
 
@@ -17,6 +18,7 @@ pub mod bind;
 pub mod order;
 pub mod slots;
 pub mod solver;
+pub mod ticket;
 pub mod unimodular;
 
 /// 32-byte digest, note commitment or asset identifier.

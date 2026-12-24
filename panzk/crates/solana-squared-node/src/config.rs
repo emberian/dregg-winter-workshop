@@ -160,12 +160,18 @@ pub struct NetworkManifest {
     /// Where wallets reach the light client from outside, if that is another address: `<url>/state` and the rest.
     #[serde(default)]
     pub public_url: Option<String>,
+    /// Where a process that shows what goes on between layers listens ([`crate::layers`]), if there is one. The light client passes `/layers` on to it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub layers_url: Option<String>,
     /// Where watchtowers take gossiped promises. They need no address here to watch L1.
     #[serde(default)]
     pub watchtower_urls: Vec<String>,
     pub members: Vec<MemberManifestEntry>,
     #[serde(default)]
     pub genesis_pool: Option<GenesisPoolConfig>,
+    /// The concentrated pool, the first order book and the hall of baskets. `None`: the network began without them.
+    #[serde(default)]
+    pub genesis_markets: Option<crate::markets::MarketsConfig>,
     /// `step::Ledger::to_snapshot_bytes()` in hex.
     pub genesis_ledger_hex: String,
     /// The Solana programs the ledger runs. They are in its name: another list is another instance. Only a ledger whose batches the committee vouches for
@@ -386,6 +392,15 @@ impl NetworkManifest {
             "solana": self.solana_chain()?.map(|c| hex::encode(c.digest())),
             "programs": self.programs.iter().map(|p| p.address_hex.trim().to_ascii_lowercase()).collect::<Vec<_>>(),
             "anchor": hex::encode(handoff.to_bytes()),
+            // What it has beside accounts that pay. A node that does not say has it not.
+            "names": true,
+            "studio": true,
+            "markets": self.genesis_markets.is_some(),
+            // Their legs are claims, which only a committee takes so far.
+            "agents": self.execution == L1ExecutionKind::CommitteeFastPath,
+            "contracts": self.execution == L1ExecutionKind::CommitteeFastPath,
+            "layers": self.layers_url.is_some(),
+            "settledBy": if self.execution == L1ExecutionKind::CommitteeFastPath { "committee" } else { "proof" },
             // Accounts under one-time keys: where a proof that L1 checks has room for no other signature, and where there are no notes to hold instead.
             "oneTime": self.genesis_pool.is_none(),
         }))
@@ -485,6 +500,9 @@ pub struct RoleConfig {
     /// fees there, and requests that come together share one.
     #[serde(default = "default_gather_ms")]
     pub gather_ms: u64,
+    /// How many names a directory has from which on a light client has its readers ask privately; by default, where that takes them fewer bytes than all of it.
+    #[serde(default)]
+    pub private_names_from: Option<usize>,
     #[serde(default)]
     pub auth_token: Option<String>,
     /// The sequencer's: the public keys (hex, or as Solana addresses) of provers outside the network, which have no `auth_token` ([`crate::prove`]).

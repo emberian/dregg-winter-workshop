@@ -1,0 +1,411 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//! Two people on the venues of a network: a sequencer that proves and a member that does not make the same batches, and every claim has its proof.
+
+use super::*;
+use crate::book::{Assembled, DeskState, Draft, Entry, PublicItem, PublicPart, assemble};
+use crate::cli::{KeygenOptions, generate_cluster_configs};
+use crate::config::load_ed25519_signing_key;
+use crate::wire::{MempoolAction, read_claim_proof, write_claim_proof};
+use panzk_zkvm::solana_squared::{Deposit as Inbound, solana_key};
+use panzk_zkvm::solana_squared::step::Batch;
+use panzk_zkvm::solana_squared::step::claims::stripped;
+
+const SOL: u64 = 1_000_000_000;
+
+struct Net {
+    _dir: tempfile::TempDir,
+    sequencer: Env,
+    member: Env,
+    state: DeskState,
+}
+
+struct User(SigningKey);
+
+impl User {
+    fn pk(&self) -> [u8; 32] {
+        self.0.verifying_key().to_bytes()
+    }
+
+    fn hex(&self) -> String {
+        hex::encode(self.pk())
+    }
+
+    fn at(&self, number: u64) -> Root {
+        holding(&self.pk(), number)
+    }
+
+    fn sign(&self, d: &[u8]) -> String {
+        hex::encode(self.0.sign(d).to_bytes())
+    }
+
+    fn create(&self) -> MempoolAction {
+        MempoolAction::CreateAccount { vk: vk_of(&VkDesc::Signer(self.pk())), commitment: PLAIN, number: 0, signer_pubkey_hex: Some(self.hex()) }
+    }
+}
+
+impl Net {
+    fn new() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let made = generate_cluster_configs(&KeygenOptions { max_seqs: 1, max_rounds: 1, ticket_bits: 0, ..KeygenOptions::new(dir.path().join("net")) }).unwrap();
+        let env = |n: u8| Env::new(&made.manifest, [n; 32], None, &dir.path().join(n.to_string())).unwrap();
+        let (mut sequencer, member) = (env(1), env(2));
+        sequencer.faucet = Some(load_ed25519_signing_key(made.keys_dir.join("faucet.key")).unwrap());
+        sequencer.house = Some(load_ed25519_signing_key(made.keys_dir.join("house.key")).unwrap());
+        let state = DeskState::genesis(&member, &made.manifest).unwrap();
+        let mut n = Net { _dir: dir, sequencer, member, state };
+        let first = made.manifest.genesis_markets.as_ref().unwrap().deposits().unwrap();
+        n.batch(&first, vec![]);
+        n
+    }
+
+    fn e(&self) -> &MarketsEnv {
+        self.member.markets.as_ref().unwrap()
+    }
+
+    fn m(&self) -> &Markets {
+        self.state.markets.as_ref().unwrap()
+    }
+
+    fn slot(&self) -> u64 {
+        self.state.ledger.slot + 1
+    }
+
+    /// Lamports, and the asset, of an account.
+    fn has(&self, k: &Root, asset: u64) -> [i128; 2] {
+        self.state.ledger.get(k).map_or([0; 2], |a| [NATIVE, asset].map(|x| net(&a.holds(), x)))
+    }
+
+    /// The ledger as the next batch's actions find it.
+    fn next(&self) -> Ledger {
+        let mut b = Batch::new(self.member.inst, &self.state.ledger);
+        b.tick();
+        b.ledger().clone()
+    }
+
+    fn batch(&mut self, deposits: &[([u8; 32], u64)], actions: Vec<MempoolAction>) -> Assembled {
+        let entries: Vec<Entry> = deposits.iter().map(|(to, n)| Entry { of: Inbound::value(*n, solana_key(to)), brings: vec![] }).collect();
+        let mut d = Draft::new(&mut self.sequencer, &self.state, &entries).unwrap();
+        for action in actions {
+            let hall = matches!(action, MempoolAction::Market { act: MarketAct::Basket { .. } });
+            let seed_hex = matches!(action, MempoolAction::ShieldedFaucet { .. }).then(|| hex::encode([3; 32]));
+            let what = format!("{action:.200?}");
+            d.offer(&mut self.sequencer, PublicItem { action, seed_hex }).unwrap_or_else(|e| panic!("{e}: {what}"));
+            while let Some(action) = d.house_next(&self.sequencer).filter(|_| hall) {
+                d.offer(&mut self.sequencer, PublicItem { action, seed_hex: None }).unwrap();
+            }
+        }
+        let public = PublicPart {
+            slot: self.state.tip.slot + 1,
+            inbox: self.state.ledger.inbox,
+            deposits: entries.iter().map(|e| hex::encode(e.to_bytes())).collect(),
+            items: d.items().to_vec(),
+            prices: [1, 1, 1_000],
+            keys: vec![],
+            tables: vec![],
+        };
+        let a = assemble(&mut self.sequencer, &self.state, &public, &[], true).unwrap();
+        let b = assemble(&mut self.member, &self.state, &PublicPart::from_bytes(&public.to_bytes()).unwrap(), &[], false).unwrap();
+        assert_eq!(a.header, b.header);
+        assert!(a.after.agrees(&b.after));
+        let bytes = a.after.to_bytes();
+        assert_eq!(DeskState::from_bytes(&self.member, &bytes).unwrap().to_bytes(), bytes);
+        // The proofs go to the others as bytes.
+        let proofs: Vec<Proof> = a
+            .proofs
+            .iter()
+            .enumerate()
+            .map(|(i, p)| {
+                let mut w = BinWriter::new();
+                write_claim_proof(&mut w, p, &a.after.leaves[..a.notes_at.get(&i).copied().unwrap_or(0)]).unwrap();
+                read_claim_proof(&mut BinReader::new(&w.finish())).unwrap()
+            })
+            .collect();
+        self.member.prepare(a.batch.claims().iter().zip(&proofs)).unwrap();
+        assert!(stripped(&self.member.world, &self.member.of, a.batch.claims(), &proofs).unwrap().is_empty());
+        self.state = a.after.clone();
+        a
+    }
+
+    fn act(&mut self, acts: Vec<MarketAct>) -> Vec<Value> {
+        let a = self.batch(&[], acts.into_iter().map(|act| MempoolAction::Market { act }).collect());
+        a.results.into_iter().map(Result::unwrap).collect()
+    }
+
+    fn refused(&mut self, act: MarketAct) -> String {
+        let mut d = Draft::new(&mut self.sequencer, &self.state, &[]).unwrap();
+        d.offer(&mut self.sequencer, PublicItem { action: MempoolAction::Market { act }, seed_hex: None }).unwrap_err()
+    }
+
+    fn nonce(&self, k: &Root) -> u64 {
+        self.state.ledger.get(k).unwrap().as_vk().unwrap().nonce
+    }
+
+    fn order(&self, u: &User, venue: Root, sell: bool, amount: u64, least: u64, limit: Option<u128>) -> MarketAct {
+        let (k, until) = (u.at(0), self.slot());
+        let o = Order { pool: wide(&venue), asset: self.e().asset, ask: Ask { sell, amount, least }, fee: 500, until };
+        let d = match limit {
+            Some(p) => o.signed_limited_digest(&self.member.inst, &k, self.nonce(&k), p),
+            None => o.signed_digest(&self.member.inst, &k, self.nonce(&k)),
+        };
+        MarketAct::Order { venue, owner_key: k, signer_pubkey_hex: u.hex(), sell, amount, least, limit: limit.map(|p| p.to_string()), fee: 500, until, signature_hex: u.sign(&d) }
+    }
+
+    fn quote(&self, u: &User, book: Root, ask: bool, price: u64, qty: u64) -> MarketAct {
+        let (k, until) = (u.at(0), self.slot());
+        let q = MakerOrder { book: wide(&book), asset: self.e().asset, maker: 1, quote: Quote { slot: 0, ask, price, qty }, fee: 500, until };
+        let d = q.signed_digest(&self.member.inst, &k, self.nonce(&k));
+        MarketAct::Quote { book, owner_key: k, signer_pubkey_hex: u.hex(), slot: 0, ask, price, qty, fee: 500, until, signature_hex: u.sign(&d) }
+    }
+
+    fn basket(&self, u: &User, sell: bool, basket: [u8; 2], limit: u64, lots: u64) -> MarketAct {
+        let (e, l) = (self.e(), self.next());
+        let t = Ticket { batch: e.batch(l.slot), limit, lots, sell, basket: (basket[0], basket[1]), owner: u.pk(), salt: [7; 24] };
+        let (_, d) = t.open(e.market()).unwrap();
+        let from = u.at(account_number(e.market(), d.asset));
+        let keys = [from, e.hall].into_iter().chain(e.store_of(d.asset));
+        let tx = tx_of(&basket::pay_in_salt(&wide(&e.hall), &[d], t.nonce()), &[], keys);
+        let m = leg_message(&self.member.inst, &l, tx, from, &u.pk(), moves(d.asset, -(d.amount as i64))).unwrap();
+        MarketAct::Basket { note: None, signer_pubkey_hex: u.hex(), batch: t.batch, limit, lots, sell, basket, salt_hex: hex::encode(t.salt), fee: 0, signature_hex: u.sign(&m) }
+    }
+
+    fn collect(&self, u: &User, names: &[Hash]) -> MarketAct {
+        let (e, l) = (self.e(), self.next());
+        let take = |g: Leaving| {
+            let d = ticket::leave(&wide(&self.member.inst), &wide(&e.hall), &wide(&g.tx), names, Some(g.asset));
+            let to = leg_message(&self.member.inst, &l, g.tx, *g.keys.last().unwrap(), &u.pk(), moves(g.asset, g.amount as i64)).unwrap();
+            Take { asset: g.asset, leave_hex: u.sign(&d), to_hex: u.sign(&to) }
+        };
+        let takes = leaving(e, self.m(), l.slot, &u.pk(), names).unwrap().into_iter().map(take).collect();
+        MarketAct::Collect { signer_pubkey_hex: u.hex(), deposits: names.iter().map(hex::encode).collect(), takes }
+    }
+
+    fn fund(&self, u: &User) -> MarketAct {
+        let (to, l) = (u.at(0), self.next());
+        let tx = tx_of(&fund_salt(&to), &[], [holding(&self.e().house, 0), to].into_iter());
+        let m = Moves { lamports: GIVES[0] as i64, asset: self.e().asset, amount: GIVES[1] as i64 };
+        MarketAct::Fund { signer_pubkey_hex: u.hex(), signature_hex: u.sign(&leg_message(&self.member.inst, &l, tx, to, &u.pk(), m).unwrap()) }
+    }
+}
+
+fn name(v: &Value) -> Hash {
+    decode_hex_exact("", v["deposit"].as_str().unwrap()).unwrap()
+}
+
+fn num(v: &Value) -> u64 {
+    v.as_str().unwrap().parse().unwrap()
+}
+
+/// Two accounts with the house's test money.
+fn two() -> (Net, User, User) {
+    let (mut n, a, b) = (Net::new(), User(SigningKey::from_bytes(&[0x61; 32])), User(SigningKey::from_bytes(&[0x62; 32])));
+    n.batch(&[], vec![a.create(), b.create()]);
+    let gifts = [&a, &b].map(|u| n.fund(u)).to_vec();
+    n.act(gifts);
+    let usd = n.e().asset;
+    assert_eq!(n.has(&a.at(0), usd), GIVES.map(i128::from));
+    let again = n.fund(&a);
+    assert!(n.refused(again).contains("has had"));
+    (n, a, b)
+}
+
+/// A shielded note pays for an order: the ledger shows the order, the owner and the amount, and not the note. The spend is good for that order alone.
+#[test]
+fn a_shielded_note_pays_for_an_order_of_the_hall() {
+    use dreggference_wire::pool5::pool5_pk_prf;
+    use dsig_realcrypto::mlkem_diversified::Wallet;
+    use panzk_zkvm::solana_squared::shielded_amm::{self as amm, NoteRecord};
+    let mut n = Net::new();
+    let (e, pool, sk) = (n.e().clone(), n.member.pool.clone().unwrap(), [0x91; 32]);
+    let wallet = Wallet::from_seed(&[0x92; 32], &pool5_pk_prf(&sk));
+    n.batch(&[(pool.faucet, 1 << 44)], vec![]);
+    let pays = MempoolAction::ShieldedFaucet { payment_address_hex: hex::encode(wallet.address(&wallet.index(&[0; 8])).0) };
+    n.batch(&[], vec![pays]);
+    let record = |r: &ShieldedRecordWire| NoteRecord {
+        kem: Box::new(decode_hex_exact("", &r.ciphertext_hex).unwrap()), body: decode_hex_exact("", &r.body_hex).unwrap(), cm: decode_hex_exact("", &r.commitment_hex).unwrap(),
+    };
+    let owned = amm::receive(&wallet, &sk, &n.state.records.iter().map(record).collect::<Vec<_>>())[0].1;
+
+    // The owner has no account yet: it is only whom the goods are for.
+    let u = User(SigningKey::from_bytes(&[0x63; 32]));
+    let l = n.next();
+    let t = Ticket { batch: e.batch(l.slot), limit: 75, lots: 2, sell: false, basket: (0, 2), owner: u.pk(), salt: [5; 24] };
+    let (_, d) = t.open(e.market()).unwrap();
+    let tx = tx_of(&basket::pay_in_salt(&wide(&e.hall), &[d], t.nonce()), &[], [pool.notes, e.hall].into_iter());
+    let spend = n.state.notes.as_ref().unwrap().pay_out(&owned, d.amount + 5_000, &tx, [6; 24], n.member.profile(), [7; 32]).unwrap();
+    let note = Some(Box::new(NotePays { spend_wire_hex: hex::encode(spend.to_bytes()), change: None }));
+    let order = |lots: u64, fee: u64, owner: &User| MarketAct::Basket {
+        note: note.clone(), signer_pubkey_hex: owner.hex(), batch: t.batch, limit: 75, lots, sell: false, basket: [0, 2], salt_hex: hex::encode(t.salt), fee, signature_hex: String::new(),
+    };
+    // Whoever passes it on changes nothing: not the lots, the fee or whom the goods are for.
+    for other in [order(1, 5_000, &u), order(2, 6_000, &u), order(2, 5_000, &User(SigningKey::from_bytes(&[0x64; 32])))] {
+        assert!(!n.refused(other).is_empty());
+    }
+    let had = n.has(&pool.notes, NATIVE)[0];
+    let out = n.act(vec![order(2, 5_000, &u)]);
+    let mine = name(&out[0]);
+    assert_eq!(n.has(&pool.notes, NATIVE)[0], had - i128::from(d.amount + 5_000));
+    assert!(n.refused(order(2, 5_000, &u)).contains("spent") || !n.refused(order(2, 5_000, &u)).is_empty());
+    while n.m().waits(&e, n.slot()) {
+        n.batch(&[], vec![]);
+    }
+    let c = n.collect(&u, &[mine]);
+    n.act(vec![c]);
+    assert_eq!(e.goods.iter().map(|g| n.has(&u.at(g.asset), g.asset)[1]).collect::<Vec<_>>(), [2, 2, 2]);
+}
+
+/// The pool serves its first price to both ends of its liquidity, from what it holds.
+#[test]
+fn the_first_pool_has_what_its_ticks_promise() {
+    let c = MarketsConfig::standard(7, [400_000_000_000, 90_000_000_000], [1; 32]);
+    let (e, p) = (MarketsEnv::of(&c).unwrap(), c.clmm().unwrap());
+    for sell in [false, true] {
+        let paid = |n: u64| fission_clmm::replay(&e.clmm_key, &p, &[Ask { sell, amount: n, least: 1 }.into()]).unwrap().1[0];
+        // The most it takes, to a thousandth: there the price is at the last tick, and past it nothing is filled.
+        let (mut lo, mut hi) = (1_000_000u64, 1 << 45);
+        while hi - lo > lo / 1_000 {
+            let mid = lo + (hi - lo) / 2;
+            if paid(mid) != 0 { lo = mid } else { hi = mid }
+        }
+        let has = if sell { p.reserves.lamports } else { p.reserves.tokens };
+        assert!(paid(lo) > has / 100 * 95 && paid(lo) < has, "{sell}: {} of {has}", paid(lo));
+    }
+    // One SOL at the middle price, less a thousandth and the way it moves the price.
+    let (_, paid) = fission_clmm::replay(&e.clmm_key, &p, &[Ask { sell: false, amount: SOL, least: 1 }.into()]).unwrap();
+    assert!((224_000_000..225_000_000).contains(&paid[0]), "{}", paid[0]);
+    assert!(c.book().ok() && c.book().backed());
+}
+
+#[test]
+fn a_pool_and_books_take_everybodys_orders_in_one_proof_each() {
+    let (mut n, a, b) = two();
+    let (clmm, book, usd) = (n.e().clmm, n.e().book, n.e().asset);
+    // Both on the pool: one buys, one sells more than the price allows it.
+    let out = {
+        let orders = vec![n.order(&a, clmm, false, SOL, 220_000_000, None), n.order(&b, clmm, true, 100_000_000, 1 << 40, None)];
+        n.act(orders)
+    };
+    assert!(num(&out[0]["paid"]) >= 220_000_000 && num(&out[1]["paid"]) == 0);
+    assert_eq!((out[0]["proof"]["orders"].as_u64(), out[1]["filled"].as_bool()), (Some(2), Some(false)));
+    assert_eq!(n.has(&a.at(0), usd)[1], i128::from(GIVES[1] + num(&out[0]["paid"])));
+    assert_eq!(n.has(&b.at(0), usd), [i128::from(GIVES[0] - 500), i128::from(GIVES[1])], "one that is not filled pays its fee alone");
+
+    // The book: a taker within its limit, and one whose limit is under every ask.
+    let ask = n.m().books[&book].book.slots.iter().filter(|s| s.ask).map(|s| s.price).min().unwrap();
+    let out = {
+        let orders = vec![n.order(&a, book, false, SOL / 10, 1, Some(ask.into())), n.order(&b, book, false, SOL / 10, 1, Some(u128::from(ask) - 1))];
+        n.act(orders)
+    };
+    assert!(num(&out[0]["paid"]) > 22_000_000 && num(&out[1]["paid"]) == 0);
+
+    // A book of one's own: an offer rests in it, somebody takes a part, and its maker takes the rest and the money out.
+    let at = key_of(&decode_hex_exact("", n.act(vec![MarketAct::OpenBook { maker: a.at(0) }])[0]["address_hex"].as_str().unwrap()).unwrap());
+    let price = ask - 10_000;
+    let stranger = n.quote(&b, at, true, price, 1_000_000);
+    assert!(n.refused(stranger).contains("another maker"));
+    let before = n.has(&a.at(0), usd);
+    let q = n.quote(&a, at, true, price, 100_000_000);
+    n.act(vec![q]);
+    assert_eq!(n.has(&a.at(0), usd)[1], before[1] - 100_000_000);
+    let t = n.order(&b, at, false, SOL / 10, 1, None);
+    let paid = num(&n.act(vec![t])[0]["paid"]);
+    assert_eq!(u128::from(paid), u128::from(SOL / 10 - SOL / 10_000) * 1_000_000 / u128::from(price));
+    let q = n.quote(&a, at, true, price, 0);
+    n.act(vec![q]);
+    assert_eq!(n.has(&a.at(0), usd), [before[0] - 1_000 + i128::from(SOL / 10 - SOL / 10_000), before[1] - i128::from(paid)]);
+    let v = view(&n.member, &n.state);
+    assert_eq!(v["books"].as_array().unwrap().len(), 2);
+}
+
+#[test]
+fn a_bundle_meets_three_sellers_at_one_price_a_good() {
+    let (mut n, a, b) = two();
+    let e = n.e().clone();
+    let goods: Vec<u64> = e.goods.iter().map(|g| g.asset).collect();
+    // The network says before what it does after.
+    let q = quote(&n.member, &n.state, &MarketQuote::Hall { basket: [0, 2], sell: false, limit: 75, lots: 3 }).unwrap();
+    // One wants all three goods or none; the other the first two, for less than anybody sells them.
+    let orders = vec![n.basket(&a, false, [0, 2], 75, 3), n.basket(&b, false, [0, 1], 30, 2)];
+    let out = n.act(orders);
+    let (mine, theirs) = (name(&out[0]), name(out.iter().skip(1).find(|v| !v["deposit"].is_null() && name(v) != name(&out[0]) && n.m().opened[&name(v)].owner == b.pk()).unwrap()));
+    assert_eq!(n.m().opened.len(), 2 + QUOTES.len(), "the house answers");
+    let paid = n.has(&a.at(0), NATIVE)[0];
+    assert_eq!(paid, i128::from(GIVES[0] - 75 * 3 * e.market().table[1]));
+    // An order is for a batch that takes orders.
+    let late = MarketAct::Basket { note: None, batch: 1_000_000, signer_pubkey_hex: a.hex(), limit: 1, lots: 1, sell: false, basket: [0, 0], salt_hex: hex::encode([1; 24]), fee: 0, signature_hex: hex::encode([0; 64]) };
+    assert!(!n.refused(late).is_empty());
+
+    // The ledger goes on by itself until the batch is over.
+    let (before, opened) = (n.m().hall.clone(), n.m().opened.clone());
+    for _ in 0..e.market().open + 1 {
+        assert!(!Draft::new(&mut n.sequencer, &n.state, &[]).unwrap().is_empty() || !n.m().waits(&e, n.slot()));
+        n.batch(&[], vec![]);
+    }
+    assert!(!n.m().waits(&e, n.slot()) && Draft::new(&mut n.sequencer, &n.state, &[]).unwrap().is_empty());
+    let r = &n.m().resolved[0].of;
+    let level = e.market().table[1] as i64;
+    assert_eq!(r.prices.iter().map(|p| p / level).collect::<Vec<_>>(), [40, 20, 10]);
+    assert_eq!(q["prices"].as_array().unwrap().iter().map(|p| num(p) as i64).collect::<Vec<_>>(), r.prices);
+    let fill = |d: &Hash| r.listed.iter().find(|l| l.deposit == *d).unwrap().fill;
+    assert_eq!((fill(&mine), fill(&theirs)), (3, 0));
+
+    // Whoever resolves it lists everybody, or it is not resolved.
+    let slot = e.market().window(r.batch).unwrap().0;
+    let resolve = |r: Resolution| basket::moved(&e.hall_key, &before, &Move::Resolve { resolution: r, certificate: None }, slot);
+    assert!(resolve(r.clone()).is_ok());
+    let without = opened.iter().filter(|(d, _)| **d != theirs).map(|(d, t)| (*d, *t)).collect();
+    assert!(resolve(before.clear(e.market(), r.batch, &without).unwrap()).unwrap_err().contains("without all"));
+    let mut dear = r.clone();
+    dear.prices[0] += 1;
+    assert!(resolve(dear).is_err());
+
+    // Each takes out what is theirs, the goods into accounts of their own.
+    let acts = vec![n.collect(&a, &[mine]), n.collect(&b, &[theirs])];
+    n.act(acts);
+    assert_eq!(goods.iter().map(|g| n.has(&a.at(*g), *g)[1]).collect::<Vec<_>>(), [3, 3, 3]);
+    assert_eq!(n.has(&a.at(0), NATIVE)[0], i128::from(GIVES[0] - 70 * 3 * e.market().table[1]));
+    assert_eq!(n.has(&b.at(0), NATIVE)[0], i128::from(GIVES[0]));
+
+    // One of the goods goes back to the house's bid.
+    let sells = n.basket(&a, true, [0, 0], 30, 2);
+    let sold = name(&n.act(vec![sells])[0]);
+    assert_eq!(n.has(&a.at(goods[0]), goods[0])[1], 1);
+    while n.m().waits(&e, n.slot()) {
+        n.batch(&[], vec![]);
+    }
+    let got = n.has(&a.at(0), NATIVE)[0];
+    let c = n.collect(&a, &[sold]);
+    n.act(vec![c]);
+    assert!(n.has(&a.at(0), NATIVE)[0] >= got + i128::from(2 * 30 * e.market().table[1]));
+
+    // What the hall and its stores hold is what the deposits may take out.
+    let claims = n.m().hall.claims();
+    assert_eq!(n.has(&e.hall, NATIVE)[0] as u128, claims.get(&NATIVE).copied().unwrap_or(0));
+    for (g, k) in goods.iter().zip(&e.stores) {
+        assert_eq!(n.has(k, *g)[1] as u128, claims.get(g).copied().unwrap_or(0));
+    }
+
+    // A store that pays without its market, and a market whose store pays another amount than its deposits take.
+    let thief = |n: &Net, market: bool| {
+        let mut b = Batch::new(n.member.inst, &n.next());
+        let (store, to) = (e.stores[0], a.at(goods[0]));
+        let mut legs = vec![leg(store, PLAIN, 0, (goods[0], -5), Auth::Claimed), leg(to, PLAIN, 0, (goods[0], 5), Auth::Claimed)];
+        let mut keys = vec![store, to];
+        let hall = n.m().hall.clone();
+        if market {
+            legs.push(leg(e.hall, short(&basket::commitment(&hall)), 0, (NATIVE, 0), Auth::Claimed));
+            keys.push(e.hall);
+        }
+        let salt = [9; 4];
+        let tx = tx_of(&salt, &[], keys.into_iter());
+        let m = leg_message(&n.member.inst, &n.next(), tx, to, &a.pk(), moves(goods[0], 5)).unwrap();
+        b.transaction(&Transaction { salt, legs, ..Transaction::default() }).unwrap();
+        let mut proofs = vec![Proof::BasketStore(e.store(goods[0])), Proof::Signed { desc: VkDesc::Signer(a.pk()), signature: decode_hex_exact("", &a.sign(&m)).unwrap() }];
+        if market {
+            let resolution = Resolution { batch: 0, listed: vec![], prices: vec![0; 3], sets: 0, left: vec![0; 3], least: vec![] };
+            proofs.push(Proof::BasketMarket(Box::new(MarketLeg { key: e.hall_key.clone(), before: hall, action: Move::Resolve { resolution, certificate: None } })));
+        }
+        stripped(&n.member.world, &n.member.of, b.claims(), &proofs).unwrap_err()
+    };
+    assert!(thief(&n, false).contains("stores do not move"), "{}", thief(&n, false));
+    assert!(!thief(&n, true).is_empty());
+}

@@ -26,44 +26,27 @@
 use std::sync::OnceLock;
 
 use dsig_binfield::{BinZkProfile, Destination};
-use dsig_field::keccak::shake256_parts;
 use dsig_field::rng::XofRng;
-use dsig_realcrypto::mlkem_diversified::{Address as Payee, CT_BYTES, Wallet, encapsulate};
+use dsig_realcrypto::mlkem_diversified::Address as Payee;
 use dsig_sheetpan::sorted_gap_nft::{
     BatchInsertStatement, BatchInsertWitness, GapLeaf, GapRun, SlotUpdateWitness, SortedGapTree, hash_merkle_node, merkle_root_from_path, nft_state_digest,
 };
 use dsig_sheetpan::stateless_gap::verify_batch_witness_stateless;
 use dsig_slab::slab_circuit::{LoadedSlabCircuit, SlabCircuitProof, prove_slab_circuit, verify_slab_circuit};
-use dreggference_wire::pool5::pool5_owner_root;
 
 use super::{Digest, Key, LegStatement};
 use crate::bushel_host::digest50;
 
-/// The guests' own picture and hashes.
-#[path = "../../../../../rvlift/guests/src/art.rs"]
-#[allow(dead_code)]
-pub mod art;
-
-pub use art::{CANVAS_WORDS, Secret};
+#[path = "collection/held.rs"]
+mod held;
+pub use held::art::{CANVAS_WORDS, Secret};
+pub use held::{ENVELOPE_BYTES, Envelope, Held, MOVE_JOB, MoveJob, RECORD_BYTES, Record, art, bytes4, digest, pixels, uncovered, words4};
 
 type Hash = [u8; 32];
-type Words4 = [u64; 4];
 /// Bytes a piece's program writes: five digests.
 const WRITTEN: usize = 5 * art::DIGEST_BYTES;
 /// Levels of a collection's two trees: a million pieces.
 pub const DEPTH: usize = 20;
-
-fn words4(b: &Hash) -> Words4 {
-    std::array::from_fn(|i| u64::from_le_bytes(b[8 * i..8 * i + 8].try_into().expect("8 bytes")))
-}
-
-fn bytes4(w: &Words4) -> Hash {
-    std::array::from_fn(|i| w[i / 8].to_le_bytes()[i % 8])
-}
-
-fn digest(d: &art::Digest) -> Digest {
-    std::array::from_fn(|i| d[i / 8].to_le_bytes()[i % 8])
-}
 
 // --- The programs ---
 
@@ -80,6 +63,11 @@ impl Guest {
 
     pub fn digest(&self) -> Digest {
         *self.key.digest50()
+    }
+
+    /// Words of the circuit's own, beside its calls'.
+    pub fn words(&self) -> usize {
+        self.key.num_words()
     }
 
     fn prove(&self, input: &[u64], written: &[u8], binding: &Digest, profile: BinZkProfile, seed: Hash) -> Result<SlabCircuitProof, String> {
@@ -151,6 +139,12 @@ impl CollectionKey {
     }
 }
 
+/// The name of the collection that every ledger's committee keeps (`solana_squared_node::names`), where anybody mints.
+pub const STUDIO: &str = "Solana² studio";
+
+/// The leaf of a number that no piece has.
+const NO_PIECE: Digest = [0; 50];
+
 /// What a collection's commitment is of.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct State {
@@ -167,148 +161,51 @@ impl State {
     }
 }
 
-/// A piece, as its collection has it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Record {
-    /// Of the picture in the clear.
-    pub art: Digest,
-    pub traits: Digest,
-    /// Of the encrypted picture.
-    pub cipher: Digest,
-    /// Of the key it is encrypted under.
-    pub content: Digest,
-    /// The picture was shown at the mint; otherwise its encryption was.
-    pub shown: bool,
-    pub holder: Digest,
-    pub moves: u64,
-}
-
-impl Record {
-    fn write(&self, b: &mut Vec<u8>) {
-        [&self.art, &self.traits, &self.cipher, &self.content].into_iter().for_each(|d| b.extend(d));
-        b.push(self.shown as u8);
-        b.extend(self.holder);
-        b.extend(self.moves.to_le_bytes());
-    }
-
-    pub fn leaf(&self) -> Digest {
-        let tail = [&[self.shown as u8][..], &self.holder, &self.moves.to_le_bytes()].concat();
-        digest50(b"solana-squared.collection.piece/v1", &[&self.art, &self.traits, &self.cipher, &self.content, &tail])
-    }
-}
-
-/// The leaf of a number that no piece has.
-const NO_PIECE: Digest = [0; 50];
-
-/// What a piece's holder is given: the encapsulation to their address, and under its key the content key, the trait word and
-/// the traits' salt.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Envelope {
-    pub kem: Box<[u8; CT_BYTES]>,
-    pub body: [u8; 72],
-}
-
-/// An opened envelope: all that its holder needs to see the piece, to prove a trait of it and to move it.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Held {
-    pub content_key: Words4,
-    pub trait_word: u64,
-    pub trait_salt: Words4,
-    pub guard: Hash,
-    pub blind: Words4,
-}
-
-/// The blind and the pad of the body, from the encapsulated key.
-fn envelope_keys(k: &Hash) -> (Words4, [u8; 72]) {
-    let mut out = [0u8; 104];
-    shake256_parts(&[b"solana-squared.collection.envelope/v1", k], &mut out);
-    (words4(out[..32].try_into().expect("32 bytes")), out[32..].try_into().expect("72 bytes"))
-}
-
-impl Envelope {
-    /// For the address `to`, from the fresh randomness `m`: the envelope and the holder's tag.
-    fn seal(to: &Payee, content_key: &Words4, trait_word: u64, trait_salt: &Words4, m: &Hash) -> Result<(Self, Digest), String> {
-        let (k, kem) = encapsulate(to, m).map_err(|e| format!("an address: {e:?}"))?;
-        let (blind, pad) = envelope_keys(&k);
-        let mut body = [0u8; 72];
-        body[..32].copy_from_slice(&bytes4(content_key));
-        body[32..40].copy_from_slice(&trait_word.to_le_bytes());
-        body[40..].copy_from_slice(&bytes4(trait_salt));
-        body.iter_mut().zip(pad).for_each(|(b, p)| *b ^= p);
-        Ok((Envelope { kem: Box::new(kem), body }, digest(&art::holder(&words4(&to.owner_root()), &blind))))
-    }
-
-    fn digest(&self) -> Digest {
-        digest50(b"solana-squared.collection.envelope/v1", &[&self.kem[..], &self.body])
-    }
-
-    /// What `wallet`, made with `pk_prf`, was given with the piece `of`. `None` when the envelope is not to an address of the wallet, or
-    /// holds anything but what the piece's program committed to.
-    pub fn open(&self, wallet: &Wallet, pk_prf: &Hash, of: &Record) -> Option<Held> {
-        let (d, k) = wallet.decapsulate(&self.kem)?;
-        let (blind, pad) = envelope_keys(&k);
-        let body: [u8; 72] = std::array::from_fn(|i| self.body[i] ^ pad[i]);
-        let part = |at: usize| words4(body[at..at + 32].try_into().expect("32 bytes"));
-        let guard = wallet.guardian_root(&d);
-        let held = Held {
-            content_key: part(0),
-            trait_word: u64::from_le_bytes(body[32..40].try_into().expect("8 bytes")),
-            trait_salt: part(40),
-            guard,
-            blind,
-        };
-        let owner = words4(&pool5_owner_root(pk_prf, &guard));
-        let ok = digest(&art::key_commit(&held.content_key)) == of.content
-            && digest(&art::trait_commit(held.trait_word, &held.trait_salt)) == of.traits
-            && digest(&art::holder(&owner, &blind)) == of.holder;
-        ok.then_some(held)
-    }
-}
-
-impl Held {
-    /// The picture, from the encrypted canvas of the piece `of`.
-    pub fn picture(&self, cipher: &[u64; CANVAS_WORDS], of: &Record) -> Option<Box<[u64; CANVAS_WORDS]>> {
-        if digest(&art::cipher_commit(cipher)) != of.cipher {
-            return None;
-        }
-        let mut canvas = Box::new(*cipher);
-        art::cipher(&self.content_key, &mut canvas);
-        (digest(&art::art_commit(&canvas)) == of.art).then_some(canvas)
-    }
-}
-
-/// A canvas as 64 rows of 64 pixels, `[red, green, blue, 255]` each.
-pub fn pixels(canvas: &[u64; CANVAS_WORDS]) -> Vec<[u8; 4]> {
-    let colour = |i: usize| ((canvas[i / 2] >> (32 * (i % 2))) as u32).to_le_bytes();
-    let plane = |p: usize, y: usize| canvas[art::PALETTE_WORDS + 64 * p + y];
-    (0..64 * 64).map(|at| colour((0..5).map(|p| ((plane(p, at / 64) >> (at % 64)) as usize & 1) << p).sum())).collect()
-}
-
 // --- Legs ---
 
+/// A piece as its artist hands it in.
 #[derive(Clone, Debug)]
-pub struct Mint {
+pub struct NewPiece {
     /// What the piece's program wrote.
     pub written: Box<[u8; WRITTEN]>,
     pub shown: bool,
     pub canvas: Box<[u64; CANVAS_WORDS]>,
     pub holder: Digest,
     pub envelope: Envelope,
-    /// The process goes into the tree of processes.
-    pub process: BatchInsertWitness,
-    /// The siblings of the piece's number in the tree of pieces.
-    pub path: Vec<Digest>,
     pub proof: SlabCircuitProof,
 }
 
+/// A piece as its holder hands it on.
 #[derive(Clone, Debug)]
-pub struct Transfer {
+pub struct Handover {
     pub number: u64,
     pub before: Record,
     pub holder: Digest,
     pub envelope: Envelope,
-    pub path: Vec<Digest>,
     pub proof: SlabCircuitProof,
+}
+
+/// A mint or a move as its maker hands it in. Nothing in it is of the state it meets, so two people can mint at once: whoever keeps the collection
+/// finds its place ([`Book::place`]).
+#[derive(Clone, Debug)]
+pub enum Given {
+    New(Box<NewPiece>),
+    On(Box<Handover>),
+}
+
+#[derive(Clone, Debug)]
+pub struct Mint {
+    pub piece: NewPiece,
+    /// The process goes into the tree of processes.
+    pub process: BatchInsertWitness,
+    /// The siblings of the piece's number in the tree of pieces.
+    pub path: Vec<Digest>,
+}
+
+#[derive(Clone, Debug)]
+pub struct Transfer {
+    pub piece: Handover,
+    pub path: Vec<Digest>,
 }
 
 #[derive(Clone, Debug)]
@@ -349,31 +246,113 @@ fn replaced(root: &Digest, number: u64, path: &[Digest], old: Digest, new: Diges
     Ok(merkle_root_from_path(new, number, path))
 }
 
+impl NewPiece {
+    /// The digest of the seed and rules, which a collection takes once.
+    pub fn process(&self) -> Digest {
+        minted(&self.written, self.shown, self.holder).1
+    }
+
+    /// Make the piece of `secret` for the address `to`, its picture `shown` or encrypted. `m` and `seed` are fresh randomness, for the envelope and the
+    /// proof. `account` is the collection's.
+    #[allow(clippy::too_many_arguments)]
+    pub fn make(key: &CollectionKey, account: &Key, secret: &Secret, shown: bool, to: &Payee, profile: BinZkProfile, m: &Hash, seed: Hash) -> Result<Self, String> {
+        let [program, _] = key.programs()?;
+        if secret.rule & art::RULE_ZERO != 0 {
+            return Err("bits of the rule word that no cell reads are set".into());
+        }
+        let p = art::piece(secret);
+        let mut cipher = Box::new(p.canvas);
+        art::cipher(&p.content_key, &mut cipher);
+        let digests = [
+            art::art_commit(&p.canvas),
+            p.unique,
+            art::trait_commit(p.traits, &p.trait_salt),
+            art::cipher_commit(&cipher),
+            art::key_commit(&p.content_key),
+        ];
+        let written: Box<[u8; WRITTEN]> = Box::new(std::array::from_fn(|i| digest(&digests[i / 50])[i % 50]));
+        let (envelope, holder) = Envelope::seal(to, &p.content_key, p.traits, &p.trait_salt, m)?;
+        let (record, _) = minted(&written, shown, holder);
+        let binding = mint_binding(key, account, &record, &envelope);
+        let [a, b, c, d] = secret.seed;
+        let proof = program.prove(&[a, b, c, d, secret.rule], &written[..], &binding, profile, seed)?;
+        let canvas = if shown { Box::new(p.canvas) } else { cipher };
+        Ok(NewPiece { written, shown, canvas, holder, envelope, proof })
+    }
+
+    /// The piece's record and its process, once the canvas and the proof are checked: that the piece's program, on some private seed and rules, made it.
+    pub fn check(&self, key: &CollectionKey, account: &Key, profile: BinZkProfile) -> Result<(Record, Digest), String> {
+        let [program, _] = key.programs()?;
+        let (record, process) = minted(&self.written, self.shown, self.holder);
+        let of_canvas = if self.shown { digest(&art::art_commit(&self.canvas)) } else { digest(&art::cipher_commit(&self.canvas)) };
+        if of_canvas != if self.shown { record.art } else { record.cipher } {
+            return Err("not the canvas the piece's program made".into());
+        }
+        program.check(&self.written[..], &mint_binding(key, account, &record, &self.envelope), profile, &self.proof)?;
+        Ok((record, process))
+    }
+}
+
+impl Handover {
+    /// Give piece `number`, whose record is `before` and which is `held` under the spend key `sk`, to the address `to` in the transaction `tx`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn make(
+        key: &CollectionKey, account: &Key, tx: &Digest, number: u64, before: &Record, held: &Held, sk: &Hash, to: &Payee, profile: BinZkProfile, m: &Hash, seed: Hash,
+    ) -> Result<Self, String> {
+        let [_, program] = key.programs()?;
+        let (envelope, holder) = Envelope::seal(to, &held.content_key, held.trait_word, &held.trait_salt, m)?;
+        let after = moved(before, holder)?;
+        let binding = move_binding(key, account, tx, number, [before, &after], &envelope);
+        let input = [words4(sk), words4(&held.guard), held.blind].concat();
+        let proof = program.prove(&input, &before.holder, &binding, profile, seed)?;
+        Ok(Handover { number, before: *before, holder, envelope, proof })
+    }
+
+    /// The move of `job`, in the transaction `tx`.
+    pub fn of_job(key: &CollectionKey, tx: &Digest, job: &MoveJob) -> Result<Self, String> {
+        let profile = level(job.level)?;
+        Self::make(key, &job.account, tx, job.number, &job.before, &job.held, &job.sk, &job.to, profile, &job.m, job.seed)
+    }
+
+    /// The record after it, once the proof is checked: that whoever made it has the spend key behind the holder's tag.
+    pub fn check(&self, key: &CollectionKey, account: &Key, tx: &Digest, profile: BinZkProfile) -> Result<Record, String> {
+        let [_, program] = key.programs()?;
+        let after = moved(&self.before, self.holder)?;
+        program.check(&self.before.holder, &move_binding(key, account, tx, self.number, [&self.before, &after], &self.envelope), profile, &self.proof)?;
+        Ok(after)
+    }
+}
+
+/// The profile of proofs by its number in a [`MoveJob`].
+pub fn level(n: u8) -> Result<BinZkProfile, String> {
+    match n {
+        0 => Ok(BinZkProfile::Everyday80),
+        1 => Ok(BinZkProfile::Standard128),
+        _ => Err("no such level of proofs".into()),
+    }
+}
+
+fn moved(before: &Record, holder: Digest) -> Result<Record, String> {
+    Ok(Record { holder, moves: before.moves.checked_add(1).ok_or("a piece that moved too often")?, ..*before })
+}
+
 impl CollectionLeg {
     /// The state the leg leaves, once everything it says is checked. `account` is the collection's, `tx` the transaction's digest.
     pub fn check(&self, account: &Key, tx: &Digest, profile: BinZkProfile) -> Result<State, String> {
-        let [piece, moving] = self.key.programs()?;
         let s = &self.before;
         match &self.action {
             CollectionMove::Mint(m) => {
-                let (record, process) = minted(&m.written, m.shown, m.holder);
-                let of_canvas = if m.shown { digest(&art::art_commit(&m.canvas)) } else { digest(&art::cipher_commit(&m.canvas)) };
-                if of_canvas != if m.shown { record.art } else { record.cipher } {
-                    return Err("not the canvas the piece's program made".into());
-                }
+                let (record, process) = m.piece.check(&self.key, account, profile)?;
                 if m.process.statement.nullifiers != [process] {
                     return Err("another process goes into the tree".into());
                 }
                 verify_batch_witness_stateless(DEPTH, &s.processes, s.count + 1, &m.process).map_err(|e| format!("the process is not new: {e:?}"))?;
                 let pieces = replaced(&s.pieces, s.count, &m.path, NO_PIECE, record.leaf())?;
-                piece.check(&m.written[..], &mint_binding(&self.key, account, &record, &m.envelope), profile, &m.proof)?;
                 Ok(State { processes: m.process.post_root, pieces, count: s.count + 1 })
             }
             CollectionMove::Transfer(t) => {
-                let after = Record { holder: t.holder, moves: t.before.moves.checked_add(1).ok_or("a piece that moved too often")?, ..t.before };
-                let pieces = replaced(&s.pieces, t.number, &t.path, t.before.leaf(), after.leaf())?;
-                let binding = move_binding(&self.key, account, tx, t.number, [&t.before, &after], &t.envelope);
-                moving.check(&t.before.holder, &binding, profile, &t.proof)?;
+                let after = t.piece.check(&self.key, account, tx, profile)?;
+                let pieces = replaced(&s.pieces, t.piece.number, &t.path, t.piece.before.leaf(), after.leaf())?;
                 Ok(State { pieces, ..*s })
             }
         }
@@ -418,7 +397,7 @@ impl<'a> Reader<'a> {
         (0..DEPTH).map(|_| self.take()).collect()
     }
     fn envelope(&mut self) -> Option<Envelope> {
-        Some(Envelope { kem: Box::new(self.take()?), body: self.take()? })
+        self.take().map(|b| Envelope::from_bytes(&b))
     }
     fn key(&mut self) -> Option<CollectionKey> {
         let [n] = self.take()?;
@@ -426,8 +405,7 @@ impl<'a> Reader<'a> {
         Some(CollectionKey { name, piece: self.take()?, moving: self.take()? })
     }
     fn record(&mut self) -> Option<Record> {
-        let [art, traits, cipher, content] = [self.take()?, self.take()?, self.take()?, self.take()?];
-        Some(Record { art, traits, cipher, content, shown: self.flag()?, holder: self.take()?, moves: self.u64()? })
+        Record::from_bytes(&self.take()?)
     }
     fn canvas(&mut self) -> Option<Box<[u64; CANVAS_WORDS]>> {
         let mut canvas = Box::new([0u64; CANVAS_WORDS]);
@@ -470,6 +448,68 @@ fn insertion(s: &State, process: Digest, slot: u64, leaf: GapLeaf, head: Vec<Dig
     }
 }
 
+impl NewPiece {
+    fn body(&self, b: &mut Vec<u8>) {
+        b.extend(&self.written[..]);
+        b.push(self.shown as u8);
+        self.canvas.iter().for_each(|w| b.extend(w.to_le_bytes()));
+        b.extend(self.holder);
+        self.envelope.write(b);
+    }
+}
+
+impl Handover {
+    fn body(&self, b: &mut Vec<u8>) {
+        b.extend(self.number.to_le_bytes());
+        self.before.write(b);
+        b.extend(self.holder);
+        self.envelope.write(b);
+    }
+}
+
+impl Given {
+    /// All of it but the proof: whoever has the collection as it was has it as it is with this.
+    pub fn body(&self) -> Vec<u8> {
+        let mut b = Vec::new();
+        match self {
+            Given::New(p) => {
+                b.push(0);
+                p.body(&mut b);
+            }
+            Given::On(h) => {
+                b.push(1);
+                h.body(&mut b);
+            }
+        }
+        b
+    }
+
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let proof = match self {
+            Given::New(p) => &p.proof,
+            Given::On(h) => &h.proof,
+        };
+        [self.body(), proof.to_wire_bytes()].concat()
+    }
+
+    /// `None` unless the bytes are one mint's or move's.
+    pub fn from_bytes(b: &[u8]) -> Option<Self> {
+        let mut r = Reader(b);
+        let proof = |b: &[u8]| SlabCircuitProof::from_wire_bytes(b).ok();
+        Some(match r.take()? {
+            [0] => {
+                let (written, shown, canvas, holder, envelope) = (Box::new(r.take()?), r.flag()?, r.canvas()?, r.take()?, r.envelope()?);
+                Given::New(Box::new(NewPiece { written, shown, canvas, holder, envelope, proof: proof(r.0)? }))
+            }
+            [1] => {
+                let (number, before, holder, envelope) = (r.u64()?, r.record()?, r.take()?, r.envelope()?);
+                Given::On(Box::new(Handover { number, before, holder, envelope, proof: proof(r.0)? }))
+            }
+            _ => return None,
+        })
+    }
+}
+
 impl CollectionLeg {
     pub fn to_bytes(&self) -> Vec<u8> {
         let mut b = LEG_TAG.to_vec();
@@ -477,34 +517,22 @@ impl CollectionLeg {
         b.extend(self.key.name.as_bytes());
         [&self.key.piece, &self.key.moving, &self.before.processes, &self.before.pieces].into_iter().for_each(|d| b.extend(d));
         b.extend(self.before.count.to_le_bytes());
-        let envelope = |b: &mut Vec<u8>, e: &Envelope| {
-            b.extend(&e.kem[..]);
-            b.extend(e.body);
-        };
-        match &self.action {
+        let given = match &self.action {
             CollectionMove::Mint(m) => {
-                b.push(0);
-                b.extend(&m.written[..]);
-                b.push(m.shown as u8);
-                m.canvas.iter().for_each(|w| b.extend(w.to_le_bytes()));
-                b.extend(m.holder);
-                envelope(&mut b, &m.envelope);
                 let run = &m.process.runs[0];
+                b.push(0);
                 b.extend(run.slot.to_le_bytes());
                 b.extend(run.pre_leaf.to_bytes());
                 m.process.updates.iter().flat_map(|u| &u.siblings).chain(&m.path).for_each(|d| b.extend(d));
-                b.extend(m.proof.to_wire_bytes());
+                Given::New(Box::new(m.piece.clone()))
             }
             CollectionMove::Transfer(t) => {
                 b.push(1);
-                b.extend(t.number.to_le_bytes());
-                t.before.write(&mut b);
-                b.extend(t.holder);
-                envelope(&mut b, &t.envelope);
                 t.path.iter().for_each(|d| b.extend(d));
-                b.extend(t.proof.to_wire_bytes());
+                Given::On(Box::new(t.piece.clone()))
             }
-        }
+        };
+        b.extend(given.to_bytes());
         b
     }
 
@@ -518,23 +546,15 @@ impl CollectionLeg {
         }
         let action = match r.take()? {
             [0] => {
-                let written: Box<[u8; WRITTEN]> = Box::new(r.take()?);
-                let shown = r.flag()?;
-                let canvas = r.canvas()?;
-                let (holder, envelope) = (r.take()?, r.envelope()?);
-                let (_, process) = minted(&written, shown, holder);
-                let (slot, leaf) = (r.u64()?, GapLeaf { lo: r.take()?, hi: r.take()? });
-                let process = insertion(&before, process, slot, leaf, r.path()?, r.path()?);
-                let path = r.path()?;
-                let proof = SlabCircuitProof::from_wire_bytes(r.0).ok()?;
-                CollectionMove::Mint(Box::new(Mint { written, shown, canvas, holder, envelope, process, path, proof }))
+                let (slot, leaf, head, tail, path) = (r.u64()?, GapLeaf { lo: r.take()?, hi: r.take()? }, r.path()?, r.path()?, r.path()?);
+                let Given::New(piece) = Given::from_bytes(r.0)? else { return None };
+                let (_, process) = minted(&piece.written, piece.shown, piece.holder);
+                CollectionMove::Mint(Box::new(Mint { piece: *piece, process: insertion(&before, process, slot, leaf, head, tail), path }))
             }
             [1] => {
-                let number = r.u64()?;
-                let was = r.record()?;
-                let (holder, envelope, path) = (r.take()?, r.envelope()?, r.path()?);
-                let proof = SlabCircuitProof::from_wire_bytes(r.0).ok()?;
-                CollectionMove::Transfer(Box::new(Transfer { number, before: was, holder, envelope, path, proof }))
+                let path = r.path()?;
+                let Given::On(piece) = Given::from_bytes(r.0)? else { return None };
+                CollectionMove::Transfer(Box::new(Transfer { piece: *piece, path }))
             }
             _ => return None,
         };
@@ -575,8 +595,7 @@ impl Book {
             b.extend(process);
             r.write(&mut b);
             canvas.iter().for_each(|w| b.extend(w.to_le_bytes()));
-            b.extend(&e.kem[..]);
-            b.extend(e.body);
+            e.write(&mut b);
         }
         b
     }
@@ -622,14 +641,15 @@ impl Book {
         leg.check(account, tx, profile)?;
         match &leg.action {
             CollectionMove::Mint(m) => {
-                let (record, process) = minted(&m.written, m.shown, m.holder);
+                let (record, process) = minted(&m.piece.written, m.piece.shown, m.piece.holder);
                 self.processes.apply_batch(&[process]).map_err(|e| format!("{e:?}"))?;
                 self.order.push(process);
                 self.records.push(record);
-                self.canvases.push(m.canvas.clone());
-                self.envelopes.push(m.envelope.clone());
+                self.canvases.push(m.piece.canvas.clone());
+                self.envelopes.push(m.piece.envelope.clone());
             }
             CollectionMove::Transfer(t) => {
+                let t = &t.piece;
                 let r = &mut self.records[t.number as usize];
                 (r.holder, r.moves) = (t.holder, r.moves + 1);
                 self.envelopes[t.number as usize] = t.envelope.clone();
@@ -638,48 +658,48 @@ impl Book {
         Ok(())
     }
 
-    /// Mint the piece of `secret` to the address `to`, its picture `shown` or encrypted. `m` and `seed` are fresh randomness, for the
-    /// envelope and the proof.
-    pub fn mint(&self, account: &Key, secret: &Secret, shown: bool, to: &Payee, profile: BinZkProfile, m: &Hash, seed: Hash) -> Result<CollectionLeg, String> {
-        let [program, _] = self.key.programs()?;
-        if secret.rule & art::RULE_ZERO != 0 {
-            return Err("bits of the rule word that no cell reads are set".into());
-        }
-        let p = art::piece(secret);
-        let mut cipher = Box::new(p.canvas);
-        art::cipher(&p.content_key, &mut cipher);
-        let digests = [
-            art::art_commit(&p.canvas),
-            p.unique,
-            art::trait_commit(p.traits, &p.trait_salt),
-            art::cipher_commit(&cipher),
-            art::key_commit(&p.content_key),
-        ];
-        let written: Box<[u8; WRITTEN]> = Box::new(std::array::from_fn(|i| digest(&digests[i / 50])[i % 50]));
-        let process = self.processes.clone().apply_batch(&[digest(&p.unique)]).map_err(|e| format!("the process has a piece: {e:?}"))?;
-        let (envelope, holder) = Envelope::seal(to, &p.content_key, p.traits, &p.trait_salt, m)?;
-        let (record, _) = minted(&written, shown, holder);
-        let binding = mint_binding(&self.key, account, &record, &envelope);
-        let [a, b, c, d] = secret.seed;
-        let proof = program.prove(&[a, b, c, d, secret.rule], &written[..], &binding, profile, seed)?;
-        let canvas = if shown { Box::new(p.canvas) } else { cipher };
-        let path = self.path(self.records.len() as u64).0;
-        let action = CollectionMove::Mint(Box::new(Mint { written, shown, canvas, holder, envelope, process, path, proof }));
+    /// The process of piece `number`.
+    pub fn process(&self, number: u64) -> Option<&Digest> {
+        self.order.get(number as usize)
+    }
+
+    /// Whether a piece of that process is here.
+    pub fn has(&self, process: &Digest) -> bool {
+        self.order.contains(process)
+    }
+
+    /// `given` as a leg of this state.
+    pub fn place(&self, given: Given) -> Result<CollectionLeg, String> {
+        let action = match given {
+            Given::New(piece) => {
+                let (_, process) = minted(&piece.written, piece.shown, piece.holder);
+                let process = self.processes.clone().apply_batch(&[process]).map_err(|e| format!("the process has a piece: {e:?}"))?;
+                CollectionMove::Mint(Box::new(Mint { piece: *piece, process, path: self.path(self.records.len() as u64).0 }))
+            }
+            Given::On(piece) => {
+                if self.records.get(piece.number as usize) != Some(&piece.before) {
+                    return Err("the piece has moved since".into());
+                }
+                CollectionMove::Transfer(Box::new(Transfer { path: self.path(piece.number).0, piece: *piece }))
+            }
+        };
         Ok(CollectionLeg { key: self.key.clone(), before: self.state(), action })
     }
 
-    /// Give piece `number`, `held` under the spend key `sk`, to the address `to` in the transaction `tx`.
+    /// Mint the piece of `secret` ([`NewPiece::make`]).
+    #[allow(clippy::too_many_arguments)]
+    pub fn mint(&self, account: &Key, secret: &Secret, shown: bool, to: &Payee, profile: BinZkProfile, m: &Hash, seed: Hash) -> Result<CollectionLeg, String> {
+        if self.has(&digest(&art::piece(secret).unique)) {
+            return Err("the process has a piece".into());
+        }
+        self.place(Given::New(Box::new(NewPiece::make(&self.key, account, secret, shown, to, profile, m, seed)?)))
+    }
+
+    /// Give piece `number` on ([`Handover::make`]).
     #[allow(clippy::too_many_arguments)]
     pub fn transfer(&self, account: &Key, tx: &Digest, number: u64, held: &Held, sk: &Hash, to: &Payee, profile: BinZkProfile, m: &Hash, seed: Hash) -> Result<CollectionLeg, String> {
-        let [_, program] = self.key.programs()?;
-        let before = *self.records.get(number as usize).ok_or("no piece of that number")?;
-        let (envelope, holder) = Envelope::seal(to, &held.content_key, held.trait_word, &held.trait_salt, m)?;
-        let after = Record { holder, moves: before.moves + 1, ..before };
-        let binding = move_binding(&self.key, account, tx, number, [&before, &after], &envelope);
-        let input = [words4(sk), words4(&held.guard), held.blind].concat();
-        let proof = program.prove(&input, &before.holder, &binding, profile, seed)?;
-        let action = CollectionMove::Transfer(Box::new(Transfer { number, before, holder, envelope, path: self.path(number).0, proof }));
-        Ok(CollectionLeg { key: self.key.clone(), before: self.state(), action })
+        let before = self.records.get(number as usize).ok_or("no piece of that number")?;
+        self.place(Given::On(Box::new(Handover::make(&self.key, account, tx, number, before, held, sk, to, profile, m, seed)?)))
     }
 }
 
@@ -702,12 +722,13 @@ impl TraitProof {
     }
 
     /// `asked` is what the proof is for: a verifier's challenge, so that it is of no use to anybody else.
-    pub fn prove(of: &Record, held: &Held, which: u8, bound: u8, asked: &[u8], profile: BinZkProfile, seed: Hash) -> Result<Self, String> {
-        if which > 3 || (held.trait_word >> (8 * which)) & 0xff < u64::from(bound) {
+    /// `traits` are the trait word and the salt of whoever holds the piece.
+    pub fn prove(of: &Record, traits: (u64, [u64; 4]), which: u8, bound: u8, asked: &[u8], profile: BinZkProfile, seed: Hash) -> Result<Self, String> {
+        let (word, [a, b, c, d]) = traits;
+        if which > 3 || (word >> (8 * which)) & 0xff < u64::from(bound) {
             return Err("the piece's trait is below the bound".into());
         }
-        let [a, b, c, d] = held.trait_salt;
-        let input = [held.trait_word, a, b, c, d, which.into(), bound.into()];
+        let input = [word, a, b, c, d, which.into(), bound.into()];
         let binding = digest50(b"solana-squared.collection.trait/v1", &[asked]);
         let proof = trait_program().prove(&input, &Self::written(of, which, bound), &binding, profile, seed)?;
         Ok(TraitProof { which, bound, proof })

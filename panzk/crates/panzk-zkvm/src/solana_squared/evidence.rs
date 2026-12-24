@@ -44,6 +44,8 @@
 //!   machine. Nobody signs: the circuit that pays says to whom, by the transaction's digest;
 //! * a gate of many withdrawals under a language model ([`qwen_gate`]): a leg shows the gate's state and one move of the
 //!   machine, with a receipt of the model, a quorum's signatures or neither, as the move asks;
+//! * the terms of an account whose verifier can be replaced ([`agile`](super::agile)), in a step ledger: the commitment is of the verifier in force and
+//!   the root of its state, and a leg is a proof that this verifier takes, or puts another in force on two `.zolean` proofs;
 //! * the terms of a contract that pays whoever makes its circuit cheaper ([`bounty`](super::bounty)): the commitment is of its circuit,
 //!   its principal and its bounty, and a leg funds it, pays by the circuit's wires, or puts a cheaper one in force on a `.zolean` proof;
 //! * an agent's terms ([`agent`](super::agent)), in a step ledger: the commitment is of its mind, its letters and its money, and a leg is one of its moves,
@@ -68,10 +70,11 @@ use dsig_slab::SlabCircuitProof;
 
 use super::agent::{self, AgentLeg};
 use super::atomic::{self, BookLeg, LaneKey, LaneLeg};
-use super::basket_market::{MarketKey, MarketLeg};
+use super::basket_market::{MarketKey, MarketLeg, Store};
 use super::batch::{BatchProof, receive};
 use super::certified::Weights;
 use super::collection::{CollectionKey, CollectionLeg};
+use super::agile::{self, AgileLeg, First, Statements};
 use super::bounty::{BountyLeg, Ratchets, Terms};
 use super::fission::{self, Filled, Limited, PoolKey, PoolLeg};
 use super::fission_clmm::{ClmmKey, ClmmLeg};
@@ -293,13 +296,15 @@ pub enum VkDesc {
     GuardedWallet(Policy),
     House(HouseKey),
     PayWord(Channel),
-    BasketMarket(Box<MarketKey>),
     /// A market whose legs divide one hoard.
     Partition(Box<PartitionKey>),
     /// A cell where providers serve a demand together.
     Dispatch(Box<CellKey>),
     /// An agent without a key.
     Agent(agent::Terms),
+    BasketMarket(Box<MarketKey>),
+    /// What a market of baskets holds of one good.
+    BasketStore(Store),
     Gate,
     QwenGate(GateKey),
     FissionedPool(PoolKey),
@@ -315,6 +320,8 @@ pub enum VkDesc {
     Book,
     /// A contract that pays whoever makes its circuit cheaper.
     Bounty(Terms),
+    /// An account whose verifier can be replaced.
+    Agile(Box<agile::Terms>),
 }
 
 impl VkDesc {
@@ -329,10 +336,11 @@ impl VkDesc {
             VkDesc::GuardedWallet(policy) => policy.digest(),
             VkDesc::House(key) => key.digest(),
             VkDesc::PayWord(channel) => channel.digest(),
-            VkDesc::BasketMarket(key) => key.digest(),
             VkDesc::Partition(key) => key.digest(),
             VkDesc::Dispatch(key) => key.digest(),
             VkDesc::Agent(terms) => terms.digest(),
+            VkDesc::BasketMarket(key) => key.digest(),
+            VkDesc::BasketStore(key) => key.digest(),
             VkDesc::Gate => gate::key_digest(),
             VkDesc::QwenGate(key) => key.digest(),
             VkDesc::FissionedPool(key) => key.digest(),
@@ -344,6 +352,7 @@ impl VkDesc {
             VkDesc::Lane(key) => key.digest(),
             VkDesc::Book => atomic::book::key_digest(),
             VkDesc::Bounty(terms) => terms.digest(),
+            VkDesc::Agile(terms) => terms.digest(),
         }
     }
 
@@ -358,10 +367,11 @@ impl VkDesc {
             | VkDesc::GuardedWallet(_)
             | VkDesc::House(_)
             | VkDesc::PayWord(_)
-            | VkDesc::BasketMarket(_)
             | VkDesc::Partition(_)
             | VkDesc::Dispatch(_)
             | VkDesc::Agent(_)
+            | VkDesc::BasketMarket(_)
+            | VkDesc::BasketStore(_)
             | VkDesc::Gate
             | VkDesc::QwenGate(_)
             | VkDesc::FissionedPool(_)
@@ -372,7 +382,8 @@ impl VkDesc {
             | VkDesc::Lane(_)
             | VkDesc::Book
             | VkDesc::PrivateStep(_)
-            | VkDesc::Bounty(_) => None,
+            | VkDesc::Bounty(_)
+            | VkDesc::Agile(_) => None,
         }
     }
 }
@@ -416,13 +427,15 @@ pub enum Proof {
     House(Box<HouseLeg>),
     /// A move of a payment channel.
     PayWord(Box<PayLeg>),
-    /// A move of a market of baskets.
-    BasketMarket(Box<MarketLeg>),
     /// A leg of a market whose legs divide one hoard.
     Partition(Box<partition_market::MarketLeg>),
     Dispatch(Box<CellLeg>),
     /// A move of an agent.
     Agent(Box<AgentLeg>),
+    /// A move of a market of baskets.
+    BasketMarket(Box<MarketLeg>),
+    /// A leg of a store, by the leg of its market in the same transaction.
+    BasketStore(Store),
     /// A move of a gate.
     Gate(Box<GateProof>),
     /// A move of a gate under a language model.
@@ -451,6 +464,9 @@ pub enum Proof {
     Book(Box<BookLeg>),
     /// A move of a contract with a bounty.
     Bounty(Box<BountyLeg>),
+    /// How an account whose verifier can be replaced begins, in place of [`Proof::Floor`]; and a move of one.
+    AgileFirst(Box<First>),
+    Agile(Box<AgileLeg>),
     /// That a call of the queue does not run.
     Stuck(Box<step::stuck::StuckProof>),
 }
@@ -788,7 +804,7 @@ pub fn exit_data(amount: u64, recipient: &Address) -> Vec<u8> {
 }
 
 /// What `message` pays account `child` as deposits, and what it pays out of it.
-pub(super) fn bridged_with(message: &[u8], child: &Address) -> Result<(Vec<Deposit>, Vec<Exit>), String> {
+pub fn bridged_with(message: &[u8], child: &Address) -> Result<(Vec<Deposit>, Vec<Exit>), String> {
     let (mut deposits, mut paid) = (Vec::new(), Vec::new());
     for m in moves(&parse(message)?)? {
         match m {
@@ -1327,8 +1343,10 @@ pub struct World {
     pub floors: Option<RefCell<FloorRegistry>>,
     /// The statement by which a circuit replaces another in a contract with a bounty.
     pub ratchets: Option<RefCell<Ratchets>>,
-    /// The draws of blocks that an agent's episode waits for, by the slots of their batches in the ledger.
-    pub draws: agent::Draws,
+    /// The statements by which a verifier is put in force in an account.
+    pub verifiers: Option<RefCell<Statements>>,
+    /// The draws of blocks that agents' episodes wait for, by the slots of their batches in the ledger, and the brains that agents have.
+    pub agents: agent::Host,
     /// The checkers of floors that instances name, by their digests.
     pub checkers: BTreeMap<Digest, Checker>,
     /// The instances whose batches are one proof.
@@ -1657,7 +1675,21 @@ impl<'a> Verifier<'a> {
         floors.admit(&of, &circuit, cert).map(|_| ()).map_err(|e| format!("{e:?}"))
     }
 
+    /// Whether the account of the leg `st` began with the commitment `first`. An account's address has what it began with in it, and nobody makes one at
+    /// another's, so this is how a leg knows: what is claimed when an account is made is its key and its floor, and not its commitment.
+    fn began(&self, st: &LegStatement, vk: &Digest, floor: &Digest, first: &Digest) -> Result<(), String> {
+        self.step_ledger()?;
+        let home = step::home_of(&step::short(vk), Some(&step::short(floor)), &step::short(first), 0);
+        if st.key == step::wide(&home) { Ok(()) } else { Err("an account that did not begin as its terms say".into()) }
+    }
+
     fn check_floor(&self, floor: &Digest, vk: &Digest, p: Option<&Proof>) -> Result<(), String> {
+        if let Some(Proof::AgileFirst(first)) = p {
+            if self.name(&first.terms.digest()) != *vk || self.name(&first.terms.floor_digest()) != *floor {
+                return Err("a proof of another floor or key".into());
+            }
+            return first.check(&mut self.world.verifiers.as_ref().ok_or("no statements about verifiers")?.borrow_mut());
+        }
         let Some(Proof::Floor { desc, admission }) = p else { return Err("no proof of the floor".into()) };
         if let VkDesc::Agent(terms) = desc {
             // Every update is the rule's: there is nothing to prove of a key that is the rule's name and its terms.
@@ -1756,14 +1788,28 @@ impl Backend<Proof> for Verifier<'_> {
             Proof::PqStripped { desc: desc @ VkDesc::PqWallet(keyset), approval } if self.name(&desc.digest()) == *vk => {
                 pq_wallet::claims_of(&self.world.devices, keyset, &self.usage(vk, st), approval).and_then(|c| self.leave(c))
             }
+            Proof::Agile(p) if self.name(&p.terms.digest()) == *vk => self.began(st, &p.terms.digest(), &p.terms.floor_digest(), &p.terms.first).and_then(|()| {
+                let mut verifiers = self.world.verifiers.as_ref().map(RefCell::borrow_mut);
+                p.check(verifiers.as_deref_mut(), &|d| self.name(d), st, &self.usage(vk, st))
+            }),
             Proof::Bounty(p) if self.name(&p.terms.digest()) == *vk => {
-                let mut ratchets = self.world.ratchets.as_ref().map(RefCell::borrow_mut);
-                p.check(ratchets.as_deref_mut(), &|d| self.name(d), st, &self.usage(vk, st))
+                self.began(st, &p.terms.digest(), &p.terms.floor_digest(), &p.terms.first()).and_then(|()| {
+                    let mut ratchets = self.world.ratchets.as_ref().map(RefCell::borrow_mut);
+                    p.check(ratchets.as_deref_mut(), &|d| self.name(d), st, &self.usage(vk, st))
+                })
             }
-            Proof::Agent(p) if self.name(&p.terms.digest()) == *vk => self.step_ledger().and_then(|_| p.check(&|d| self.name(d), &self.world.draws, st)),
+            Proof::BasketMarket(p) if self.name(&p.key.digest()) == *vk => p.verify(&self.ledger(), &|d| self.name(d), st).and_then(|rest| {
+                // Only a step ledger's receiver looks at a transaction's legs together.
+                match self.form {
+                    Form::Step(_) => Ok(self.orders.stores_owe(st, &rest)),
+                    Form::Kernel(_) if rest.is_empty() => Ok(()),
+                    Form::Kernel(_) => Err("the leg does not move what the deposits do".into()),
+                }
+            }),
+            Proof::BasketStore(s) if self.name(&s.digest()) == *vk => self.step_ledger().and_then(|_| self.orders.store(st, s)),
+            Proof::Agent(p) if self.name(&p.terms.digest()) == *vk => self.step_ledger().and_then(|_| p.check(&|d| self.name(d), &self.world.agents, st)),
             Proof::Partition(p) if self.name(&p.key.digest()) == *vk => self.step_ledger().and_then(|of| p.verify(&of.instance(), st, of.profile)),
             Proof::Dispatch(p) if self.name(&p.key.digest()) == *vk => self.step_ledger().and_then(|of| p.verify(&of.instance(), st, of.profile)),
-            Proof::BasketMarket(p) if self.name(&p.key.digest()) == *vk => p.verify(&self.ledger(), &|d| self.name(d), st),
             Proof::PayWord(p) if self.name(&p.channel.digest()) == *vk => p.check(&|d| self.name(d), st, &self.usage(vk, st)),
             Proof::GuardedWallet(p) if self.name(&p.policy.digest()) == *vk => {
                 p.check(&self.world.devices, &|d| self.name(d), st, &self.usage(vk, st)).and_then(|c| self.leave(c))

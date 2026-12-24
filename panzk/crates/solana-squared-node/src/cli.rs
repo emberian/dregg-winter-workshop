@@ -22,6 +22,7 @@ use serde::{Deserialize, Serialize};
 use solana_address::Address as Pubkey;
 
 use crate::slots::Seating;
+use crate::markets::MarketsConfig;
 use crate::config::{
     load_secret_32,
     ClusterManifest, ClusterNodeSpec, GenesisPoolConfig, L1ExecutionKind, MemberManifestEntry, NetworkManifest, ProgramEntry, RoleConfig, RoleKind, write_secret_0600,
@@ -192,6 +193,17 @@ pub enum Commands {
         #[arg(long, default_value_t = 50)]
         daily: usize,
     },
+    /// Show what goes on between layers: an account's trip into a ledger that settles in this one and home, and orders from another chain.
+    Layers {
+        #[arg(long)]
+        network: PathBuf,
+        /// Holds what travels, and pays for it with test lamports.
+        #[arg(long)]
+        key_file: PathBuf,
+        /// Where the network's manifest has it (`layers_url`).
+        #[arg(long)]
+        bind_addr: String,
+    },
     /// Run the embedded multi-client `LiteSVM` Solana JSON-RPC server loaded with real `solana_squared_sbf.so`.
     L1Server {
         #[arg(long)]
@@ -214,6 +226,11 @@ pub enum Commands {
         manifest: PathBuf,
         #[arg(long)]
         out_dir: PathBuf,
+    },
+    /// Accounts whose verifier can be replaced: certificates for a site, and accounts by hand.
+    Agile {
+        #[command(subcommand)]
+        what: crate::agile::AgileCmd,
     },
     /// Contracts that pay whoever makes their circuit cheaper.
     Bounty {
@@ -281,9 +298,18 @@ pub enum LocalnetAction {
         /// The address of the vault program, for programs that were built to name it.
         #[arg(long, value_parser = l1_address)]
         program_id: Option<Pubkey>,
+        /// `crossing_counter.so`: the ledger runs it, and a process shows an account of it going from layer to layer (`layers`).
+        #[arg(long, conflicts_with_all = ["programs", "program_id", "on_cluster"])]
+        layers: Option<PathBuf>,
         /// L1 is the cluster that the network of `dir` names, where `bootstrap` opened its vault: start the nodes alone. After `down` they go on from their logs.
         #[arg(long)]
         on_cluster: bool,
+        /// Leave out the agent that nobody has the key of, which a new network begins with where its committee checks what is claimed.
+        #[arg(long)]
+        no_agent: bool,
+        /// What a new network calls itself, as `keygen` has it.
+        #[arg(long)]
+        name: Option<String>,
     },
     /// Inspect live PID liveness and `/status` RPC telemetry across all spawned localnet processes.
     Status {
@@ -299,7 +325,7 @@ pub enum LocalnetAction {
 
 /// The room that `keygen` makes a vault for whose batches L1 checks proofs of: the smallest that takes every kind of entry of L1's queue. A vault whose proofs
 /// had no room for one kind would stop for good at the first of it.
-const ROOM: &str = "open";
+pub(crate) const ROOM: &str = "open";
 
 /// The ways of settling that `keygen` makes a vault for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
@@ -416,11 +442,14 @@ pub fn run_cli(cli: Cli) -> Result<(), String> {
         Commands::Faucet { network, key_file, ledger, bind_addr, here, above, daily } => {
             runtime()?.block_on(crate::faucet::run(crate::faucet::FaucetOptions { network, key_file, ledger, bind_addr, here, above, daily }))
         }
+        Commands::Layers { network, key_file, bind_addr } => runtime()?.block_on(crate::layers::run(crate::layers::LayersOptions { network, key_file, bind_addr })),
         Commands::L1Server { bind_addr, program, manifest, bootstrap_keys_dir } => {
             l1_server(&bind_addr, &program, manifest.as_deref(), bootstrap_keys_dir.as_deref())
         }
         Commands::Localnet { action } => match action {
-            LocalnetAction::Up { dir, committee_size, fault_bound, provers, base_port, program, gpu, execution, programs, program_id, on_cluster } => {
+            LocalnetAction::Up { dir, committee_size, fault_bound, provers, base_port, program, gpu, execution, programs, program_id, on_cluster, no_agent, layers, name } => {
+                let execution: L1ExecutionKind = execution.into();
+                let seeds = !no_agent && !on_cluster && execution == L1ExecutionKind::CommitteeFastPath;
                 let net = localnet_up(&LocalnetOptions {
                     committee_size,
                     fault_bound,
@@ -428,16 +457,25 @@ pub fn run_cli(cli: Cli) -> Result<(), String> {
                     base_port,
                     program,
                     gpu,
-                    execution: execution.into(),
+                    execution,
                     programs,
                     program_id: program_id.map(|k| k.to_bytes()),
                     on_cluster,
+                    layers,
+                    name,
                     ..LocalnetOptions::new(dir)
                 })?;
                 for p in &net.processes {
                     println!("{:<14} {}", p.name, p.url);
                 }
                 println!("stop it with: solana-squared localnet down --dir {}", net.dir.display());
+                if seeds {
+                    // The network is good without it.
+                    match crate::journey::seed_agent(&net.dir, &net.dir.join("keys/payer.key"), 2_000_000_000, Duration::from_secs(300)) {
+                        Ok(address) => println!("agent          {address}"),
+                        Err(e) => eprintln!("no agent: {e}"),
+                    }
+                }
                 Ok(())
             }
             LocalnetAction::Status { dir } => {
@@ -473,6 +511,7 @@ pub fn run_cli(cli: Cli) -> Result<(), String> {
         Commands::Agent { what } => crate::agent::run(what),
         Commands::Credentials { what } => crate::credentials::run(what),
         Commands::Ops(ops) => crate::ops::run(ops),
+        Commands::Agile { what } => crate::agile::run(what),
         Commands::Bounty { what } => crate::bounty::run(what),
     }
 }
@@ -562,6 +601,8 @@ pub struct KeygenOptions {
     pub producers: Vec<u64>,
     /// Where wallets outside reach the network.
     pub public_url: Option<String>,
+    /// Whether [`crate::layers`] listens beside it, at [`Ports::layers`].
+    pub layers: bool,
 }
 
 impl KeygenOptions {
@@ -593,6 +634,7 @@ impl KeygenOptions {
             slot_orders: false,
             producers: vec![],
             public_url: None,
+            layers: false,
         }
     }
 }
@@ -613,6 +655,11 @@ impl Ports {
 
     pub fn l1(&self) -> u16 {
         self.0
+    }
+
+    /// Of a network with one producer.
+    pub fn layers(&self) -> u16 {
+        self.0 + 9
     }
 
     pub fn of(&self, role: RoleKind, index: u32) -> u16 {
@@ -668,7 +715,7 @@ pub(crate) fn fresh_secret() -> Result<[u8; 32], String> {
 
 /// The genesis of the public pool, the shielded account that trades with it, and the faucet. Their lamports are L1 deposits, so the
 /// ledger begins without any.
-fn genesis_ledger(pool: &GenesisPoolConfig, faucet: [u8; 32], instance: Root) -> Result<Ledger, String> {
+fn genesis_ledger(pool: &GenesisPoolConfig, markets: &MarketsConfig, faucet: [u8; 32], instance: Root) -> Result<Ledger, String> {
     let terms = Terms { fee: Rate { parts: pool.pool_fee_parts, cap: LIMIT }, transfer: Rate { parts: 0, cap: 0 } };
     let start = Pool { lamports: pool.pool_lamports, tokens: pool.pool_tokens, fees: 0, withheld: 0 };
     let key = ShieldedKey {
@@ -684,11 +731,12 @@ fn genesis_ledger(pool: &GenesisPoolConfig, faucet: [u8; 32], instance: Root) ->
         let port = vec![(NATIVE, 0), (pool.usd_asset, i128::from(tokens))];
         Account::Vk(VkAccount { vk: wide(&vk_of(desc)), floor: None, commitment: wide(&commitment), port, nonce: 0 })
     };
-    let accounts = vec![
+    let mut accounts = vec![
         (key_of(&faucet), account(&VkDesc::Signer(faucet), [1, 0, 0, 0], pool.faucet_tokens)),
         (key_of(&POOL), account(&VkDesc::FissionedPool(PoolKey { terms, asset: pool.usd_asset }), start.commitment(), start.tokens)),
         (key_of(&NOTES), account(&VkDesc::Shielded(key), notes.commitment(), 0)),
     ];
+    accounts.extend(markets.accounts()?);
     Ledger::genesis(accounts, &[]).map_err(|e| format!("the genesis ledger: {e:?}"))
 }
 
@@ -729,6 +777,7 @@ pub fn generate_cluster_configs(o: &KeygenOptions) -> Result<GeneratedCluster, S
     let operator = public(&secret("operator.key")?);
     let finder = public(&secret("finder.key")?);
     let faucet = public(&secret("faucet.key")?);
+    let house = public(&secret("house.key")?);
     // The addresses the program and the token are deployed at, where they are not there yet.
     let program_id = o.program_id.map_or_else(|| secret("program.key").map(|s| public(&s)), Ok)?;
     let exit_verifier = o.exit_verifier.map_or_else(|| secret("verifier.key").map(|s| public(&s)), Ok)?;
@@ -847,6 +896,7 @@ pub fn generate_cluster_configs(o: &KeygenOptions) -> Result<GeneratedCluster, S
         sequencer_url: url(ports.of(RoleKind::Sequencer, 0)),
         light_client_url: url(ports.of(RoleKind::LightClient, 0)),
         public_url: o.public_url.clone(),
+        layers_url: o.layers.then(|| url(ports.layers())),
         watchtower_urls: vec![url(ports.of(RoleKind::Watchtower, 0))],
         members: (0..n)
             .map(|i| MemberManifestEntry {
@@ -857,6 +907,7 @@ pub fn generate_cluster_configs(o: &KeygenOptions) -> Result<GeneratedCluster, S
             })
             .collect(),
         genesis_pool: None,
+        genesis_markets: None,
         genesis_ledger_hex: String::new(),
         programs: o.programs.clone(),
         slot_keys,
@@ -868,12 +919,14 @@ pub fn generate_cluster_configs(o: &KeygenOptions) -> Result<GeneratedCluster, S
     // A vault can be frozen, and then an account leaves by its holder's word. A pool and a shielded account have no holder, so their lamports
     // would stay for good. L1 is shown no claim of theirs by a network either, so only a committee's begins with them, unless it is asked not to.
     let pool = (o.pool && o.execution == L1ExecutionKind::CommitteeFastPath).then_some(pool);
-    let genesis = match &pool {
-        Some(p) => genesis_ledger(p, faucet, chain.instance())?,
+    let markets = pool.as_ref().map(|p| MarketsConfig::standard(p.usd_asset, [p.pool_lamports, p.pool_tokens], house));
+    let genesis = match pool.as_ref().zip(markets.as_ref()) {
+        Some((p, m)) => genesis_ledger(p, m, faucet, chain.instance())?,
         None => Ledger::genesis(Vec::new(), &[]).map_err(|e| format!("the genesis ledger: {e:?}"))?,
     };
     manifest.genesis_ledger_hex = hex::encode(genesis.to_snapshot_bytes());
     manifest.genesis_pool = pool;
+    manifest.genesis_markets = markets;
     if let L1ExecutionKind::L1ZkProof { room, .. } = &o.execution
         && !room.contains(':')
     {
@@ -972,6 +1025,9 @@ pub fn bootstrap_l1(manifest: &NetworkManifest, program: &[u8], keys_dir: &Path)
             l1.deposit(lamports, &solana_key(&decode_hex_exact("genesis_pool address", to)?), None)?;
         }
     }
+    for (to, lamports) in manifest.genesis_markets.as_ref().map(MarketsConfig::deposits).transpose()?.into_iter().flatten() {
+        l1.deposit(lamports, &solana_key(&to), None)?;
+    }
     Ok(l1)
 }
 
@@ -1038,6 +1094,7 @@ fn stop_signal() -> Result<impl Future<Output = ()>, String> {
 const READY_WITHIN: Duration = Duration::from_secs(120);
 const ENDS_WITHIN: Duration = Duration::from_secs(20);
 const L1_SERVER: &str = "l1-server";
+const LAYERS: &str = "layers";
 
 /// What `solana-squared localnet up` starts.
 #[derive(Clone, Debug)]
@@ -1056,6 +1113,9 @@ pub struct LocalnetOptions {
     pub program_id: Option<[u8; 32]>,
     /// L1 is a cluster that runs already, with the vault open, and not a process of this localnet.
     pub on_cluster: bool,
+    /// The counter's program: the ledger runs it, and [`crate::layers`] shows it going from layer to layer.
+    pub layers: Option<PathBuf>,
+    pub name: Option<String>,
     /// `solana_squared_sbf.so`; `$SOLANA_SQUARED_SBF_SO` when it is not named.
     pub program: Option<PathBuf>,
     /// The `solana-squared` binary; `$SOLANA_SQUARED_BIN`, or the one running, when it is not named.
@@ -1076,6 +1136,8 @@ impl LocalnetOptions {
             programs: k.programs,
             program_id: k.program_id,
             on_cluster: false,
+            layers: None,
+            name: None,
             program: None,
             binary: None,
         }
@@ -1143,7 +1205,7 @@ fn ending(args: &str) -> bool {
 
 /// Whether the process with this command line is one that a localnet in `dir` started. A number in an old file may be anybody's by now.
 fn ours(args: &str, dir: &Path) -> bool {
-    args.contains("solana-squared") && [" l1-server ", " node "].iter().any(|w| args.contains(w)) && args.contains(&format!("{}/", dir.display()))
+    args.contains("solana-squared") && [" l1-server ", " node ", " layers "].iter().any(|w| args.contains(w)) && args.contains(&format!("{}/", dir.display()))
 }
 
 fn canonical(dir: &Path) -> Result<PathBuf, String> {
@@ -1310,16 +1372,24 @@ pub fn localnet_up(o: &LocalnetOptions) -> Result<LocalnetHandle, String> {
         if o.on_cluster {
             return Err(format!("{} has no network: `keygen` makes it, and `bootstrap` opens its vault", dir.display()));
         }
+        // The counter's program was built to name the bridge at an address of its own.
+        let (programs, program_id) = match &o.layers {
+            Some(so) => (vec![ProgramEntry { address_hex: hex::encode([0xC0; 32]), elf_hex: hex::encode(fs::read(so).map_err(|e| format!("{}: {e}", so.display()))?) }], Some([97; 32])),
+            None => (o.programs.clone(), o.program_id),
+        };
+        let made = KeygenOptions::new(&dir);
         generate_cluster_configs(&KeygenOptions {
+            name: o.name.clone().unwrap_or(made.name.clone()),
             committee_size: o.committee_size,
             fault_bound: o.fault_bound,
             provers: o.provers,
             base_port: o.base_port,
             gpu: o.gpu,
             execution: o.execution.clone(),
-            programs: o.programs.clone(),
-            program_id: o.program_id,
-            ..KeygenOptions::new(&dir)
+            programs,
+            program_id,
+            layers: o.layers.is_some(),
+            ..made
         })?;
     }
     let manifest = NetworkManifest::load(&network)?;
@@ -1344,6 +1414,14 @@ pub fn localnet_up(o: &LocalnetOptions) -> Result<LocalnetHandle, String> {
         let config = RoleConfig::load(&path)?;
         processes.push(process(name, format!("http://{}", config.bind_addr), vec!["node".into(), "--config".into(), word(&path)]));
     }
+    if let Some(url) = &manifest.layers_url {
+        let key = dir.join("keys").join("layers.key");
+        if !key.exists() {
+            write_secret_0600(&key, &fresh_secret()?)?;
+        }
+        let at = url.trim_start_matches("http://");
+        processes.push(process(LAYERS.into(), url.clone(), ["layers", "--network", &word(&network), "--key-file", &word(&key), "--bind-addr", at].map(String::from).to_vec()));
+    }
     // A port that is taken would answer for the process that wanted it.
     for p in &processes {
         let addr = p.url.trim_start_matches("http://");
@@ -1362,7 +1440,11 @@ pub fn localnet_up(o: &LocalnetOptions) -> Result<LocalnetHandle, String> {
             net.spawn(p)?;
             net.wait_healthy(&[&p.name])?;
         }
-        nodes.into_iter().try_for_each(|p| net.spawn(p))?;
+        // What shows the layers asks the nodes at once.
+        let (last, nodes): (Vec<_>, Vec<_>) = nodes.into_iter().partition(|p| p.name == LAYERS);
+        nodes.iter().try_for_each(|p| net.spawn(p))?;
+        net.wait_healthy(&nodes.iter().map(|p| p.name.as_str()).collect::<Vec<_>>())?;
+        last.into_iter().try_for_each(|p| net.spawn(p))?;
         net.wait_healthy(&net.processes.iter().map(|p| p.name.as_str()).collect::<Vec<_>>())
     })();
     match started {

@@ -65,12 +65,18 @@ mod json;
 #[allow(dead_code)]
 #[path = "../../../../dreggference/web/wallet-ext/wallet-wasm/src/light.rs"]
 mod light;
+#[path = "multi_node/agile.rs"]
+mod agile;
 #[path = "multi_node/bounty.rs"]
 mod bounty;
 #[path = "multi_node/faults.rs"]
 mod faults;
+#[path = "multi_node/names.rs"]
+mod names;
 #[path = "multi_node/outside.rs"]
 mod outside;
+#[path = "multi_node/studio.rs"]
+mod studio;
 #[path = "multi_node/terms.rs"]
 mod terms;
 mod engine {

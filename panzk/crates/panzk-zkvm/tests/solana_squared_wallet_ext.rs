@@ -113,6 +113,31 @@ fn the_browser_wallets_one_time_keys_sign_the_legs_of_the_step_ledger() {
     }
 }
 
+/// What the wallet does with an agent is signed as the transaction that the agent's own rule makes of the move.
+#[test]
+fn the_browser_wallets_letters_are_the_agents_moves() {
+    use panzk_zkvm::solana_squared::agent::{Agent, Due, Letter, Move as Deed, Way};
+    let v = vectors();
+    let root = |b: &[u8]| short(&solana_key(&b.try_into().unwrap()));
+    let (state, agent): (Root, _) = ([1, 0, 0, 0], solana_key(&[7; 32]));
+    let vk = root(&v["update_agent_mail"][1]);
+    let me = home_of(&vk, None, &state, 0);
+    let due = |to| Due { to, lamports: 5000, way: Way::Here, last: 77 };
+    let before = Agent { dues: vec![due([9; 50]), due([9; 50]), due(wide(&me))], ..Agent::default() };
+    let number = u64::from_le_bytes([1; 8]);
+    let letter = Letter { sender: wide(&me), words: vec![1, 500_000_000, u64::from_le_bytes(*b"please?\0")], fee: 5000 };
+    for (name, m, lamports) in [
+        ("update_agent_mail", Deed::Mail(letter), -5000),
+        ("update_agent_fund", Deed::Fund { from: wide(&me), lamports: 5000 }, -5000),
+        ("update_agent_crank", Deed::Crank { keeper: wide(&me), shown: None }, 5000),
+        ("update_agent_collect", Deed::Collect { place: 2 }, 5000),
+    ] {
+        let tx = m.asks(&agent, &before, number).unwrap().tx();
+        let leg = Claim::Leg { tx, key: me, commitment: state, moves: Moves::lamports(lamports), before: state, vk, nonce: 3, slot: 4 };
+        assert_eq!((v[name].len(), &wide(&leg.digest(&root(&[10; 32])).unwrap())[..32]), (3, &v[name][0][..]), "{name}");
+    }
+}
+
 /// The package a page shows the wallet has two hand-offs of 513 bytes, the header, a certificate of 325, and the sample.
 #[test]
 fn the_browser_wallet_samples_a_batch_as_a_light_client_does() {

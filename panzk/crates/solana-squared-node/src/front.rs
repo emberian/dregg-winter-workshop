@@ -3,8 +3,11 @@
 //! serves wallets: to look, to hand in an action, and to ask the faucet. It holds no key and no state, and it is the one process with a public address.
 //!
 //! **Named or not there.** A request is passed on when [`looks`] or [`acts`] names it. `/peer`, `/rpc`, `/metrics`, the provers' paths and what a node
-//! may add later answer 404 here. An action goes on only if it is of a kind in [`KINDS`]: none of them costs the sequencer more than some hashes and one run
-//! of the ledger's program.
+//! may add later answer 404 here. An action goes on only if it is of a kind in [`KINDS`]: none of them costs the sequencer more than some hashes, the check of
+//! one proof and one run of the ledger's program.
+//!
+//! **More networks.** One site can have several ([`FrontConfig::also`]): the first is at `/node`, another at `/<its place>/node`, and `GET /networks` says which there are.
+//! They share nothing but the web app and the address: each has limits of its own.
 //!
 //! **Limits.** Each address (of IPv6, each /64) has a number of looks, actions, sockets and faucet payments. All of them together have a number of actions a
 //! minute, since each batch costs the operator a proof, fees on L1 and one of the committee's keys. A look that many want at once is asked of the node once a
@@ -46,9 +49,31 @@ pub struct FrontConfig {
     pub node: String,
     #[serde(default)]
     pub faucet: Option<String>,
+    /// Who makes the calls of Solana's RPC for wallets, where it is not the faucet: a node with a pool has a faucet of its own.
+    #[serde(default)]
+    pub solana: Option<String>,
     /// Proxies whose word on who asks is taken.
     #[serde(default)]
     pub behind: Vec<IpAddr>,
+    #[serde(default)]
+    pub limits: Limits,
+    /// Other networks that the site shows.
+    #[serde(default)]
+    pub also: Vec<Also>,
+}
+
+/// Another network of the same site.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Also {
+    /// Its place: `/programs` has the network under `/programs/node`.
+    pub at: String,
+    pub node: String,
+    #[serde(default)]
+    pub faucet: Option<String>,
+    /// Who makes the calls of Solana's RPC for wallets, where it is not the faucet: a node with a pool has a faucet of its own.
+    #[serde(default)]
+    pub solana: Option<String>,
     #[serde(default)]
     pub limits: Limits,
 }
@@ -66,6 +91,11 @@ pub struct Limits {
     pub solana: u32,
     /// Faucet payments one address is let ask for in a day.
     pub faucet: u32,
+    /// Keys for private look-ups of names that one address may leave in ten minutes, and all in a minute; and queries under them, each of which reads a whole table.
+    pub keys: u32,
+    pub all_keys: u32,
+    pub queries: u32,
+    pub all_queries: u32,
     /// Open sockets for events of one address, and of all.
     pub sockets: usize,
     pub all_sockets: usize,
@@ -73,16 +103,19 @@ pub struct Limits {
 
 impl Default for Limits {
     fn default() -> Self {
-        Limits { looks: 200, actions: 20, all_actions: 60, solana: 40, faucet: 3, sockets: 4, all_sockets: 500 }
+        Limits { looks: 200, actions: 20, all_actions: 60, solana: 40, faucet: 3, keys: 6, all_keys: 12, queries: 120, all_queries: 240, sockets: 4, all_sockets: 500 }
     }
 }
 
 /// The kinds of action that strangers may hand in ([`crate::wire::MempoolAction`]).
-const KINDS: [&str; 7] = ["create_account", "transfer_or_exit", "fission_order", "message", "bounty_fund", "agent_create", "agent_move"];
-/// The largest action: a transfer with two one-time signatures in hex is 67 KB and a spend of notes 210 KB. A trade in a gated pool is 890 KB: its spend, and the four proofs of its admission.
+const KINDS: [&str; 11] = ["agile_move", "create_account", "transfer_or_exit", "fission_order", "message", "bounty_fund", "agent_create", "agent_move", "name", "name_letter", "piece"];
+/// The largest action: a transfer with two one-time signatures in hex is 67 KB, a spend of notes 210 KB, and the mint of a
+/// piece 0.9 to 1.05 MB. A trade in a gated pool is 890 KB: its spend, and the four proofs of its admission.
 const MOST: usize = 2 << 20;
-/// The largest improvement of a contract: a certificate of 1.2 MB in hex. The sequencer checks one in some seconds.
-const MOST_IMPROVEMENT: usize = 4 << 20;
+/// A reader's key for private look-ups of names, which the node works on for seconds.
+const KEY: &str = "/names/key";
+/// The largest improvement of a contract or replacement of a verifier: two certificates of 1.2 MB in hex. The sequencer checks one in some seconds.
+const MOST_IMPROVEMENT: usize = 8 << 20;
 /// Improvements at once, of everybody.
 const IMPROVEMENTS: usize = 4;
 /// The largest answer of the node.
@@ -100,18 +133,37 @@ const PATIENCE: Duration = Duration::from_secs(30);
 /// Addresses whose limits are remembered at once.
 const MOST_KNOWN: usize = 100_000;
 
+/// What follows `<at>/node` in `path`.
+fn under<'a>(at: &str, path: &'a str) -> Option<&'a str> {
+    path.strip_prefix(at)?.strip_prefix("/node").filter(|p| p.is_empty() || p.starts_with('/'))
+}
+
 /// Whether `GET /node<path>` is somebody's look at the ledger.
 fn looks(path: &str) -> bool {
     let tail = |head: &str| path.strip_prefix(head);
-    matches!(path, "/network" | "/state" | "/status" | "/next" | "/health" | "/faucet" | "/credentials" | "/credentials/tree" | "/credentials/sets")
+    let named = |s: &str| matches!(s.len(), 1..=16) && s.bytes().all(|c| c.is_ascii_hexdigit());
+    matches!(path, "/layers" | "/network" | "/state" | "/markets" | "/agents" | "/status" | "/next" | "/health" | "/faucet" | "/names" | "/names/whole" | "/names/tables" | "/studio" | "/studio/whole" | "/credentials" | "/credentials/tree" | "/credentials/sets")
         || crate::faucet::asked_for(path).is_some()
-        || tail("/light/account/").is_some_and(|k| k.len() == 64 && k.bytes().all(|c| c.is_ascii_hexdigit()))
+        || tail("/studio/proof/").is_some_and(crate::studio_desk::is_process)
+        || tail("/light/account/").or_else(|| tail("/light/agent/")).is_some_and(|k| k.len() == 64 && k.bytes().all(|c| c.is_ascii_hexdigit()))
+        || tail("/names/letters/").is_some_and(|n| matches!(n.len(), 1..=19) && n.bytes().all(|c| c.is_ascii_digit()))
+        || tail("/child/").is_some_and(|n| matches!(n.as_bytes(), [b'0'..=b'9']))
+        || tail("/layers/trips/").or(tail("/layers/orders/")).or(tail("/layers/swaps/")).is_some_and(named)
         || tail("/light/batch/").is_some_and(|n| matches!(n.len(), 1..=19) && n.bytes().all(|c| c.is_ascii_digit()))
 }
 
 /// Whether `POST /node<path>` is passed on, when its body is in order ([`acts`]).
 fn takes(path: &str) -> bool {
-    crate::faucet::asked_for(path).is_some() || matches!(path, "/submit" | "/swap" | "/renew" | "/exit" | "/faucet" | "/improve" | "/improve/check" | "/quote" | "/solana" | "/credentials/enroll" | "/credentials/claim" | "/credentials/vote")
+    crate::faucet::asked_for(path).is_some() || matches!(path, "/submit" | "/swap" | "/renew" | "/exit" | "/faucet" | "/improve" | "/improve/check" | "/verifier/check" | "/market" | "/markets/quote" | "/quote" | "/solana" | KEY | "/names/ask" | "/credentials/enroll" | "/credentials/claim" | "/credentials/vote")
+}
+
+/// Whether `POST /node<path>` is a step of what [`crate::layers`] shows.
+fn shows(path: &str) -> bool {
+    match path.strip_prefix("/layers/").map(|p| p.split('/').collect::<Vec<_>>()).as_deref() {
+        Some(["trips" | "orders" | "swaps"]) => true,
+        Some(["trips", id, "down" | "count" | "touch" | "vanish" | "home"] | ["orders", id, "fill" | "expire"] | ["swaps", id, "next"]) => id.len() == 16 && id.bytes().all(|c| c.is_ascii_hexdigit()),
+        _ => false,
+    }
 }
 
 /// Whether `POST /node<path>` with this body is something that strangers do here.
@@ -119,16 +171,20 @@ fn acts(path: &str, body: &[u8]) -> Result<(), &'static str> {
     #[derive(Deserialize)]
     struct Kind {
         kind: String,
+        /// Every node keeps a brain for good, so whoever runs the network says which.
+        brain: Option<serde::de::IgnoredAny>,
     }
     match path {
-        "/faucet" | "/swap" | "/renew" | "/exit" | "/improve/check" | "/credentials/enroll" | "/credentials/claim" | "/credentials/vote" => Ok(()),
+        "/faucet" | "/swap" | "/renew" | "/exit" | "/improve/check" | "/verifier/check" | "/market" => Ok(()),
+        "/credentials/enroll" | "/credentials/claim" | "/credentials/vote" => Ok(()),
+        p if shows(p) => Ok(()),
         "/submit" => match serde_json::from_slice::<Kind>(body) {
-            Ok(k) if KINDS.contains(&k.kind.as_str()) => Ok(()),
+            Ok(k) if KINDS.contains(&k.kind.as_str()) && k.brain.is_none() => Ok(()),
             _ => Err("not an action that this network takes from outside"),
         },
         "/improve" => match serde_json::from_slice::<Kind>(body) {
-            Ok(k) if k.kind == "bounty_improve" => Ok(()),
-            _ => Err("not an improvement of a contract"),
+            Ok(k) if matches!(k.kind.as_str(), "bounty_improve" | "agile_create" | "agile_move") => Ok(()),
+            _ => Err("nothing here that has a certificate"),
         },
         _ => Err("no such thing here"),
     }
@@ -161,12 +217,14 @@ enum What {
     Solana,
     Act,
     Faucet,
+    Key,
+    Query,
 }
 
 const SPAN: fn(What) -> Duration = |w| match w {
     What::Look => Duration::from_secs(10),
     What::Solana => Duration::from_secs(10),
-    What::Act => Duration::from_secs(600),
+    What::Act | What::Key | What::Query => Duration::from_secs(600),
     What::Faucet => Duration::from_secs(86_400),
 };
 
@@ -174,6 +232,8 @@ const SPAN: fn(What) -> Duration = |w| match w {
 struct Known {
     each: HashMap<(IpAddr, What), Bucket>,
     all: Option<Bucket>,
+    all_keys: Option<Bucket>,
+    all_queries: Option<Bucket>,
     sockets: HashMap<IpAddr, usize>,
 }
 
@@ -189,13 +249,21 @@ impl Known {
             What::Look => (l.looks, "you ask too often: wait some seconds"),
             What::Solana => (l.solana, "you ask Solana too often: wait some seconds"),
             What::Act => (l.actions, "too many actions from your address: wait some minutes"),
+            What::Query => (l.queries, "too many look-ups from your address: wait some minutes"),
+            What::Key => (l.keys, "too many keys for private look-ups from your address: wait some minutes"),
             What::Faucet => (l.faucet, "too many requests to the faucet from your address: come back tomorrow"),
         };
         if !self.each.entry((who, what)).or_insert(Bucket { left: f64::from(most), at: now }).take(most, SPAN(what), now) {
             return Err(no);
         }
-        let all = self.all.get_or_insert(Bucket { left: f64::from(l.all_actions), at: now });
-        if matches!(what, What::Look | What::Solana) || all.take(l.all_actions, Duration::from_secs(60), now) { Ok(()) } else { Err("the network is busy: try again in a minute") }
+        let (all, most) = match what {
+            What::Look | What::Solana => return Ok(()),
+            What::Key => (&mut self.all_keys, l.all_keys),
+            What::Query => (&mut self.all_queries, l.all_queries),
+            What::Act | What::Faucet => (&mut self.all, l.all_actions),
+        };
+        let all = all.get_or_insert(Bucket { left: f64::from(most), at: now });
+        if all.take(most, Duration::from_secs(60), now) { Ok(()) } else { Err("the network is busy: try again in a minute") }
     }
 }
 
@@ -259,10 +327,17 @@ fn site(root: &Path) -> Result<HashMap<String, File>, String> {
 
 type Kept = Arc<tokio::sync::Mutex<Option<(Instant, StatusCode, Bytes)>>>;
 
-struct Front {
+/// The web app, and the networks it shows by their places, of which the first one's is empty.
+struct Site {
     files: HashMap<String, File>,
+    networks: Vec<(String, Arc<Front>)>,
+}
+
+/// One network.
+struct Front {
     node: String,
     faucet: Option<String>,
+    solana: Option<String>,
     behind: Vec<IpAddr>,
     limits: Limits,
     http: reqwest::Client,
@@ -304,13 +379,19 @@ impl Front {
         })
     }
 
-    fn base(&self, path: &str) -> Option<&str> {
-        if matches!(path, "/faucet" | "/solana") || path.starts_with("/pay/") { self.faucet.as_deref().or(Some(&self.node)) } else { Some(&self.node) }
+    fn base(&self, path: &str) -> &str {
+        match path {
+            "/faucet" => self.faucet.as_ref(),
+            p if p.starts_with("/pay/") => self.faucet.as_ref(),
+            "/solana" => self.solana.as_ref().or(self.faucet.as_ref()),
+            _ => None,
+        }
+        .unwrap_or(&self.node)
     }
 
     async fn ask(&self, method: Method, path: &str, body: Bytes, wait: Duration) -> (StatusCode, Bytes) {
         let failed = |why: &str| (StatusCode::BAD_GATEWAY, Bytes::from(serde_json::json!({ "error": why }).to_string()));
-        let Some(base) = self.base(path) else { return failed("no such thing here") };
+        let base = self.base(path);
         let sent = self.http.request(method, format!("{base}{path}")).timeout(wait).header(header::CONTENT_TYPE, "application/json").body(body).send().await;
         let Ok(mut r) = sent else { return failed("the node does not answer") };
         let (status, mut out) = (r.status(), Vec::new());
@@ -345,23 +426,10 @@ impl Front {
         {
             return passed(*status, b.clone());
         }
-        let (status, b) = self.ask(Method::GET, path, Bytes::new(), LOOK).await;
+        // The tables of names take seconds to make after each change.
+        let (status, b) = self.ask(Method::GET, path, Bytes::new(), if path == "/names/tables" { ACT } else { LOOK }).await;
         *at = Some((Instant::now(), status, b.clone()));
         passed(status, b)
-    }
-
-    fn file(&self, path: &str) -> Reply {
-        let Some(f) = self.files.get(if path == "/" { "/index.html" } else { path }) else {
-            let mut r = Response::new(Full::new(Bytes::from_static(b"Not found.\n")));
-            *r.status_mut() = StatusCode::NOT_FOUND;
-            return guarded(r);
-        };
-        let mut r = Response::new(Full::new(f.body.clone()));
-        r.headers_mut().insert(header::CONTENT_TYPE, HeaderValue::from_static(f.mime));
-        // The bundler puts a digest of its bytes into the name of each file there.
-        let cache = if path.starts_with("/assets/") { "public, max-age=31536000, immutable" } else { "no-cache" };
-        r.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static(cache));
-        guarded(r)
     }
 
     fn listen(self: &Arc<Self>, who: IpAddr, req: &mut Request<Incoming>) -> Reply {
@@ -377,14 +445,8 @@ impl Front {
         websocket(req, self.events.subscribe(), self.stop.clone(), seat)
     }
 
-    async fn serve(self: Arc<Self>, peer: IpAddr, mut req: Request<Incoming>) -> Reply {
-        let (path, head) = (req.uri().path().to_string(), req.method() == Method::HEAD);
-        let Some(path) = path.strip_prefix("/node") else {
-            if !head && req.method() != Method::GET {
-                return guarded(refuse(StatusCode::METHOD_NOT_ALLOWED, "GET"));
-            }
-            return self.file(&path);
-        };
+    /// `<place>/node<path>`.
+    async fn serve(self: Arc<Self>, path: &str, peer: IpAddr, mut req: Request<Incoming>) -> Reply {
         let who = who(peer, req.headers(), &self.behind);
         match *req.method() {
             Method::OPTIONS => reply(StatusCode::NO_CONTENT, Vec::new(), true),
@@ -396,14 +458,19 @@ impl Front {
                 Ok(()) => self.look(path).await,
                 Err(r) => r,
             },
-            Method::POST if takes(path) => {
-                let (most, _seat) = if path.starts_with("/improve") {
+            Method::POST if shows(path) || takes(path) => {
+                let (most, _seat) = if path.starts_with("/improve") || path == "/verifier/check" {
                     let Ok(seat) = self.improving.clone().try_acquire_owned() else {
                         return refuse(StatusCode::SERVICE_UNAVAILABLE, "others are sending improvements: try again in a minute");
                     };
                     (MOST_IMPROVEMENT, Some(seat))
                 } else {
-                    (MOST, None)
+                    let most = match path {
+                        KEY => crate::names_desk::MOST_KEY,
+                        "/names/ask" => crate::names_desk::MOST_ASK,
+                        _ => MOST,
+                    };
+                    (most, None)
                 };
                 let body = match tokio::time::timeout(PATIENCE, Limited::new(req.into_body(), most).collect()).await {
                     Ok(Ok(b)) => b.to_bytes(),
@@ -411,7 +478,9 @@ impl Front {
                     Err(_) => return refuse(StatusCode::REQUEST_TIMEOUT, "the body did not come"),
                 };
                 let what = match path {
-                    "/quote" => What::Look,
+                    "/quote" | "/markets/quote" => What::Look,
+                    "/names/ask" => What::Query,
+                    KEY => What::Key,
                     "/credentials/enroll" | "/credentials/claim" => What::Faucet,
                     "/solana" => What::Solana,
                     p if p.starts_with("/pay/") => What::Solana,
@@ -419,7 +488,7 @@ impl Front {
                     _ => What::Act,
                 };
                 // What is not taken here uses up nobody's share.
-                if let Err(why) = if matches!(what, What::Look | What::Solana) { Ok(()) } else { acts(path, &body) } {
+                if let Err(why) = if matches!(what, What::Look | What::Solana | What::Key | What::Query) { Ok(()) } else { acts(path, &body) } {
                     return refuse(StatusCode::BAD_REQUEST, why);
                 }
                 if let Err(r) = self.admit(who, what) {
@@ -433,6 +502,52 @@ impl Front {
     }
 }
 
+impl Site {
+    fn file(&self, path: &str) -> Reply {
+        let Some(f) = self.files.get(if path == "/" { "/index.html" } else { path }) else {
+            let mut r = Response::new(Full::new(Bytes::from_static(b"Not found.\n")));
+            *r.status_mut() = StatusCode::NOT_FOUND;
+            return guarded(r);
+        };
+        let mut r = Response::new(Full::new(f.body.clone()));
+        r.headers_mut().insert(header::CONTENT_TYPE, HeaderValue::from_static(f.mime));
+        // The bundler puts a digest of its bytes into the name of each file there.
+        let cache = if path.starts_with("/assets/") { "public, max-age=31536000, immutable" } else { "no-cache" };
+        r.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static(cache));
+        guarded(r)
+    }
+
+    /// The network that has `path`, and the path there.
+    fn network<'a>(&self, path: &'a str) -> Option<(&Arc<Front>, &'a str)> {
+        self.networks.iter().find_map(|(at, f)| Some((f, under(at, path)?)))
+    }
+
+    /// `GET /networks`: where each is, and what its node says of it at `/network`, which is null while it does not answer.
+    async fn all(&self) -> Reply {
+        let one = |(at, f): &(String, Arc<Front>)| {
+            let (at, f) = (format!("{at}/node"), f.clone());
+            async move {
+                let b = f.look("/network").await.into_body().collect().await.map(|b| b.to_bytes()).unwrap_or_default();
+                let v: serde_json::Value = serde_json::from_slice(&b).unwrap_or_default();
+                serde_json::json!({ "at": at, "network": v["ok"] })
+            }
+        };
+        let all = futures_util::future::join_all(self.networks.iter().map(one)).await;
+        passed(StatusCode::OK, serde_json::json!({ "ok": all }).to_string().into())
+    }
+
+    async fn serve(self: Arc<Self>, peer: IpAddr, req: Request<Incoming>) -> Reply {
+        let path = req.uri().path().to_string();
+        if let Some((front, path)) = self.network(&path) {
+            return front.clone().serve(path, peer, req).await;
+        }
+        if !matches!(*req.method(), Method::GET | Method::HEAD) {
+            return guarded(refuse(StatusCode::METHOD_NOT_ALLOWED, "GET"));
+        }
+        if path == "/networks" { self.all().await } else { self.file(&path) }
+    }
+}
+
 fn passed(status: StatusCode, b: Bytes) -> Reply {
     let mut r = reply(status, Vec::new(), true);
     *r.body_mut() = Full::new(b);
@@ -441,11 +556,13 @@ fn passed(status: StatusCode, b: Bytes) -> Reply {
 
 /// What a browser is told of a page of ours. The page's own policy is in its HTML.
 fn guarded(mut r: Reply) -> Reply {
-    const SAYS: [(HeaderName, &str); 4] = [
+    const SAYS: [(HeaderName, &str); 5] = [
         (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
         (header::REFERRER_POLICY, "no-referrer"),
         (header::CONTENT_SECURITY_POLICY, "frame-ancestors 'none'"),
         (HeaderName::from_static("cross-origin-opener-policy"), "same-origin"),
+        // With the one above, a worker may wait for the GPU (`dreggference/web/webgpu-prover`).
+        (HeaderName::from_static("cross-origin-embedder-policy"), "require-corp"),
     ];
     for (k, v) in SAYS {
         r.headers_mut().insert(k, HeaderValue::from_static(v));
@@ -505,34 +622,53 @@ pub fn run(c: FrontConfig) -> Result<(), String> {
         let u = u.trim_end_matches('/').to_string();
         if u.starts_with("http://") { Ok(u) } else { Err(format!("{u}: a node on this machine or its private network, as http://<host>:<port>")) }
     };
-    let node = plain(&c.node)?;
-    let faucet = c.faucet.as_deref().map(plain).transpose()?;
-    let ports = std::iter::once(&node).chain(&faucet).map(|u| at(u).map(|a| a.port())).collect::<Result<Vec<_>, _>>()?;
-    let (events, _) = broadcast::channel(256);
+    let mut also = vec![Also { at: String::new(), node: c.node, faucet: c.faucet, solana: c.solana, limits: c.limits }];
+    also.extend(c.also);
+    for (n, a) in also.iter_mut().enumerate() {
+        a.node = plain(&a.node)?;
+        for u in a.faucet.iter_mut().chain(&mut a.solana) {
+            *u = plain(u)?;
+        }
+        let name = a.at.strip_prefix('/').unwrap_or("");
+        if n > 0 && (name.is_empty() || matches!(name, "node" | "networks" | "assets") || !name.bytes().all(|b| b.is_ascii_lowercase() || b == b'-')) {
+            return Err(format!("{:?} is no place for a network: a / and a word of small letters", a.at));
+        }
+    }
+    if also.iter().enumerate().any(|(n, a)| also[..n].iter().any(|b| b.at == a.at)) {
+        return Err("two networks at one place".into());
+    }
+    let ports = also.iter().flat_map(|a| std::iter::once(&a.node).chain(&a.faucet).chain(&a.solana)).map(|u| at(u).map(|a| a.port())).collect::<Result<Vec<_>, _>>()?;
     // It stays up for as long as this runs.
     let (_running, stop) = watch::channel(false);
     let files = site(&c.web_root)?;
     let listener = std::net::TcpListener::bind(&c.bind_addr).and_then(|l| l.set_nonblocking(true).map(|()| l)).map_err(|e| format!("{}: {e}", c.bind_addr))?;
     crate::confine::confine(&ports)?;
-    eprintln!("serving {} files and {node} at http://{}", files.len(), c.bind_addr);
+    eprintln!("serving {} files and {} at http://{}", files.len(), also.iter().map(|a| a.node.as_str()).collect::<Vec<_>>().join(" and "), c.bind_addr);
     let http = reqwest::Client::builder().connect_timeout(Duration::from_secs(2)).no_proxy().build().map_err(|e| e.to_string())?;
-    let front = Arc::new(Front {
-        files,
-        faucet,
-        behind: c.behind,
-        limits: c.limits,
-        http,
-        known: Mutex::default(),
-        kept: Mutex::default(),
-        improving: Arc::new(Semaphore::new(IMPROVEMENTS)),
-        events: events.clone(),
-        stop,
-        node: node.clone(),
+    let sockets: usize = also.iter().map(|a| a.limits.all_sockets).sum();
+    let networks = also.into_iter().map(|a| {
+        let front = Front {
+            node: a.node,
+            faucet: a.faucet,
+            solana: a.solana,
+            behind: c.behind.clone(),
+            limits: a.limits,
+            http: http.clone(),
+            known: Mutex::default(),
+            kept: Mutex::default(),
+            improving: Arc::new(Semaphore::new(IMPROVEMENTS)),
+            events: broadcast::channel(256).0,
+            stop: stop.clone(),
+        };
+        (a.at, Arc::new(front))
     });
+    let site = Arc::new(Site { files, networks: networks.collect() });
     tokio::runtime::Builder::new_multi_thread().enable_all().build().map_err(|e| format!("tokio: {e}"))?.block_on(async {
         let listener = TcpListener::from_std(listener).map_err(|e| e.to_string())?;
-        tokio::spawn(relay(node, events));
-        listen(listener, ROOM + front.limits.all_sockets, move |from, req| front.clone().serve(from, req)).await;
+        for (_, f) in &site.networks {
+            tokio::spawn(relay(f.node.clone(), f.events.clone()));
+        }
+        listen(listener, ROOM + sockets, move |from, req| site.clone().serve(from, req)).await;
         Ok(())
     })
 }
@@ -549,13 +685,14 @@ mod tests {
     #[test]
     fn strangers_get_what_is_named_and_nothing_else() {
         let k = "ab".repeat(32);
-        for p in ["/network", "/state", "/status", "/next", "/faucet", "/light/batch/0", &format!("/light/account/{k}")] {
+        for p in ["/network", "/state", "/status", "/next", "/faucet", "/names", "/names/whole", "/names/tables", "/names/letters/0", "/studio", "/studio/whole", &format!("/studio/proof/{}", "ab".repeat(50)), "/child/0", "/layers", "/layers/trips/0123456789abcdef", "/light/batch/0", &format!("/light/account/{k}")] {
             assert!(looks(p), "{p}");
         }
-        for p in ["/peer", "/rpc", "/metrics", "/ready", "/v1/prover/lease", "/ticket-keys", "/", "", "/network/", "//network", "/light/batch/", "/light/batch/-1", "/light/batch/1/../2", "/light/account/zz", &format!("/light/account/{k}/x")] {
+        for p in ["/child/", "/child/00", "/layers/", "/layers/trips/", "/layers/trips/zz", "/peer", "/rpc", "/names/", "/names/key", "/names/letters/x", "/studio/", "/studio/proof/", "/studio/proof/../names", "/metrics", "/ready", "/v1/prover/lease", "/ticket-keys", "/", "", "/network/", "//network", "/light/batch/", "/light/batch/-1", "/light/batch/1/../2", "/light/account/zz", &format!("/light/account/{k}/x")] {
             assert!(!looks(p), "{p}");
         }
-        assert!(acts("/submit", br#"{"kind":"transfer_or_exit","lamports":1}"#).is_ok());
+        assert!(looks("/markets") && !looks("/markets/quote") && acts("/market", b"{}").is_ok());
+        assert!(acts("/submit", br#"{"kind":"transfer_or_exit","lamports":1}"#).is_ok() && acts("/submit", br#"{"kind":"name","tx_hex":""}"#).is_ok() && acts("/submit", br#"{"kind":"piece","given_hex":""}"#).is_ok());
         for p in ["/credentials", "/credentials/tree", "/credentials/sets"] {
             assert!(looks(p) && acts(p, b"{}").is_err(), "{p}");
         }
@@ -567,17 +704,29 @@ mod tests {
             assert!(!looks(p) && acts(p, b"{}").is_err(), "{p}");
         }
         // What the rules name has a way through, and what they do not has none.
-        for p in ["/submit", "/swap", "/renew", "/exit", "/faucet", "/improve", "/improve/check", "/quote", "/solana"] {
+        for p in ["/submit", "/swap", "/renew", "/exit", "/faucet", "/improve", "/improve/check", "/quote", "/solana", "/names/key", "/names/ask"] {
             assert!(takes(p), "{p}");
         }
         for p in ["/rpc", "/peer", "/v1/prover/submit", "/improve/", "/watchtower/preconf", "/light/routed-nullifier"] {
             assert!(!takes(p), "{p}");
         }
+        assert!(["/layers/trips", "/layers/orders", "/layers/trips/0123456789abcdef/vanish", "/layers/orders/0123456789abcdef/fill"].iter().all(|p| acts(p, b"").is_ok()));
         // A certificate has a way of its own, and nothing else does.
         assert!(acts("/improve", br#"{"kind":"bounty_improve"}"#).is_ok() && acts("/improve/check", b"{}").is_ok());
+        assert!(acts("/improve", br#"{"kind":"agile_create"}"#).is_ok() && acts("/verifier/check", b"{}").is_ok() && acts("/submit", br#"{"kind":"agile_create"}"#).is_err());
         assert!(acts("/improve", br#"{"kind":"transfer_or_exit"}"#).is_err() && acts("/submit", br#"{"kind":"bounty_improve"}"#).is_err());
-        for (p, b) in [("/submit", r#"{"kind":"treasury_create"}"#), ("/submit", r#"{"kind":"shielded_faucet"}"#), ("/submit", "[]"), ("/rpc", "{}"), ("/peer", "{}"), ("/v1/prover/submit", "{}")] {
+        assert!(looks("/agents") && looks(&format!("/light/agent/{}", "ab".repeat(32))) && !looks("/light/agent/1"));
+        assert!(acts("/submit", br#"{"kind":"agent_create","mind_hex":"00"}"#).is_ok() && acts("/submit", br#"{"kind":"agent_create","brain":{"slbc_hex":""}}"#).is_err());
+        for (p, b) in [("/submit", r#"{"kind":"treasury_create"}"#), ("/submit", r#"{"kind":"shielded_faucet"}"#), ("/submit", "[]"), ("/rpc", "{}"), ("/peer", "{}"), ("/v1/prover/submit", "{}"), ("/layers", ""), ("/layers/trips/0123456789abcdef", ""), ("/layers/trips/../down", ""), ("/layers/orders/0123456789abcdef/down", "")] {
             assert!(acts(p, b.as_bytes()).is_err(), "{p} {b}");
+        }
+    }
+
+    #[test]
+    fn a_network_has_its_own_place() {
+        assert_eq!((under("", "/node/state"), under("/programs", "/programs/node/state")), (Some("/state"), Some("/state")));
+        for (at, p) in [("", "/programs/node/state"), ("", "/nodes"), ("", "/node.txt"), ("/programs", "/node/state"), ("/programs", "/programs"), ("/programs", "/programsnode/state")] {
+            assert_eq!(under(at, p), None, "{at} {p}");
         }
     }
 

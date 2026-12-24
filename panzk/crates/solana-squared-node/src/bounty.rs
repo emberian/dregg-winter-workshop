@@ -140,27 +140,27 @@ pub struct At {
     node: Option<String>,
 }
 
-struct Desk {
-    inst: Root,
+pub(crate) struct Desk {
+    pub(crate) inst: Root,
     node: String,
 }
 
-fn text<'a>(v: &'a Value, what: &str) -> Result<&'a str, String> {
+pub(crate) fn text<'a>(v: &'a Value, what: &str) -> Result<&'a str, String> {
     v[what].as_str().ok_or_else(|| format!("no {what}"))
 }
 
-fn num(v: &Value, what: &str) -> Result<u64, String> {
+pub(crate) fn num(v: &Value, what: &str) -> Result<u64, String> {
     v[what].as_u64().or_else(|| v[what].as_str()?.parse().ok()).ok_or_else(|| format!("no number {what}"))
 }
 
 impl Desk {
-    fn new(at: &At) -> Result<Self, String> {
+    pub(crate) fn new(at: &At) -> Result<Self, String> {
         let m = NetworkManifest::load(&at.network)?;
         let node = at.node.as_ref().unwrap_or(&m.light_client_url).trim_end_matches('/').to_string();
         Ok(Desk { inst: m.step_chain()?.instance(), node })
     }
 
-    fn ask(&self, path: &str, body: Option<&Value>) -> Result<Value, String> {
+    pub(crate) fn ask(&self, path: &str, body: Option<&Value>) -> Result<Value, String> {
         let url = format!("{}{path}", self.node);
         let r = ureq::request(if body.is_some() { "POST" } else { "GET" }, &url).timeout(Duration::from_secs(300));
         let sent = match body {
@@ -175,7 +175,7 @@ impl Desk {
     }
 
     /// Hand in what `make` makes for the slot of the next batch, again if that batch went without it.
-    fn act(&self, path: &str, make: impl Fn(u64) -> Result<MempoolAction, String>) -> Result<Value, String> {
+    pub(crate) fn act(&self, path: &str, make: impl Fn(u64) -> Result<MempoolAction, String>) -> Result<Value, String> {
         let mut tries = 0;
         loop {
             let slot = num(&self.ask("/next", None)?, "slot")?;
@@ -205,7 +205,7 @@ impl Desk {
     }
 
     /// The signature of the account under `keys`, by which it gains `lamports` in the transaction of `accounts`.
-    fn signed(&self, keys: &Keys, salt: &Root, accounts: [Root; 2], lamports: i64, slot: u64) -> Result<String, String> {
+    pub(crate) fn signed(&self, keys: &Keys, salt: &Root, accounts: [Root; 2], lamports: i64, slot: u64) -> Result<String, String> {
         let key = home_of(&keys.vk(), None, &PLAIN, 0);
         let (before, nonce, _) = self.account(&key)?;
         let tx = tx_of(salt, &[], accounts.into_iter());
@@ -226,18 +226,18 @@ impl Desk {
             genesis: circuit.digest(),
             admits: interface(artifacts)?.digest(),
             ratchets: Ratchets::read(artifacts)?.digest(),
+            number,
         };
         let mut w = BinWriter::new();
         write_bounty_terms(&mut w, &terms);
         let action = MempoolAction::BountyCreate {
             terms_hex: hex::encode(w.finish()),
-            number,
             circuit_code_hex: hex::encode(circuit.code()),
             statement_words: serde_json::from_value(o["genesis"]["statement"].clone()).map_err(|e| e.to_string())?,
             zolean_cert_hex: hex::encode(read(dir, text(&o["genesis"], "certificate")?)?),
         };
         self.act("/submit", |_| Ok(action.clone()))?;
-        let key = home_of(&vk_of(&VkDesc::Bounty(terms)), Some(&short(&terms.floor_digest())), &short(&Contract::new(circuit).commitment()), number);
+        let key = home_of(&vk_of(&VkDesc::Bounty(terms)), Some(&short(&terms.floor_digest())), &short(&terms.first()), 0);
         Ok(hex::encode(address_of(&key)))
     }
 
@@ -282,7 +282,7 @@ impl Desk {
     }
 }
 
-fn salt() -> Result<Root, String> {
+pub(crate) fn salt() -> Result<Root, String> {
     let s = fresh_secret()?;
     Ok(std::array::from_fn(|i| u64::from_le_bytes(s[8 * i..8 * i + 8].try_into().expect("8 bytes"))))
 }
@@ -291,7 +291,7 @@ fn owner(path: &Path) -> Result<SigningKey, String> {
     Ok(SigningKey::from_bytes(&load_secret_32(path)?))
 }
 
-fn read(dir: &Path, name: &str) -> Result<Vec<u8>, String> {
+pub(crate) fn read(dir: &Path, name: &str) -> Result<Vec<u8>, String> {
     std::fs::read(dir.join(name)).map_err(|e| format!("{}: {e}", dir.join(name).display()))
 }
 

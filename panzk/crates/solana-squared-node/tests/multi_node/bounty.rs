@@ -95,7 +95,7 @@ fn a_contract_pays_strangers_for_a_cheaper_circuit() {
     let kept = std::env::var_os("SSQ_ADMISSIONS").map_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../target/solana-squared-certs"), PathBuf::from);
     let o = timed("certificates at hand", || Offers::load(&artifacts(), Some(&kept)).unwrap());
     let (owner, payer, stranger) = (user(0x51), user(0x52), user(0x53));
-    let terms = o.terms(&artifacts(), addr(&owner), REWARD).unwrap();
+    let terms = o.terms(&artifacts(), addr(&owner), REWARD, 0).unwrap();
     let key = home_of(&vk_of(&VkDesc::Bounty(terms)), Some(&step::short(&terms.floor_digest())), &step::short(&Contract::new(o.genesis.circuit.clone()).commitment()), 0);
     let mut c = Known { terms, key, address_hex: hex_of(&key), now: Contract::new(o.genesis.circuit.clone()) };
     let n = Net::with(|o| o.pool = false);
@@ -106,13 +106,13 @@ fn a_contract_pays_strangers_for_a_cheaper_circuit() {
         write_bounty_terms(&mut w, &terms);
         MempoolAction::BountyCreate {
             terms_hex: hex::encode(w.finish()),
-            number: 0,
             circuit_code_hex: hex::encode(circuit.code()),
             statement_words: statement.to_vec(),
             zolean_cert_hex: hex::encode(cert),
         }
     };
     n.refused("a contract on the certificate of an improvement", |_| make(&o.first.cert, &o.genesis.statement, &o.genesis.circuit));
+    n.refused("a contract that begins with another circuit than its certificate is about", |_| make(&o.genesis.cert, &o.genesis.statement, &o.over.new));
     n.act(|_| make(&o.genesis.cert, &o.genesis.statement, &o.genesis.circuit));
     c.stands(&n);
 

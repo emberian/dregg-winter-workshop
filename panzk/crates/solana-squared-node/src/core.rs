@@ -64,7 +64,7 @@ use panzk_zkvm::solana_squared::atomic::wire::Wire as _;
 
 use crate::book::{CLEARING_FEE, DeskState, Env, PublicPart, accounts_of, flows_of, unhex};
 use panzk_zkvm::ratchet_floor::Measure;
-use panzk_zkvm::solana_squared::bounty;
+use panzk_zkvm::solana_squared::{agile, bounty};
 
 use crate::config::{L1ExecutionKind, NetworkManifest, RoleConfig, RoleKind, decode_hex_exact, load_ed25519_signing_key, load_secret_32};
 use crate::l1::{L1Action, L1VaultSnapshot, Warrant};
@@ -87,6 +87,34 @@ use shelf::Shelf;
 pub use bodies::Body;
 pub use finals::{Certified, Finals, Named, Signed};
 pub use producers::{Block, Chain, Making, ProducerEntry, ProducersConfig, Verdict, empty, made_by, signed_block, vrf_pubkey_hex, vrf_secret};
+
+/// A verifier as wallets read it.
+fn verifier(by: &panzk_zkvm::agile_verifier::Impl) -> Value {
+    use agile::{chain, fold, impl_bytes, impl_digest, steps, tree};
+    let name = [("chain", chain()), ("tree", tree()), ("rounds", fold())].into_iter().find(|(_, i)| i == by).map(|n| n.0);
+    let bytes = impl_bytes(by);
+    json!({
+        "digest": hex::encode(impl_digest(by)), "name": name, "steps": steps(&by.code).to_string(), "rounds": crate::book::dec(by.rounds), "size": bytes.len(), "bytes": hex::encode(bytes),
+        "labels": by.labels.iter().map(|l| crate::book::dec(l.0)).collect::<Vec<_>>(),
+    })
+}
+
+/// An account whose verifier can be replaced, as wallets read it.
+fn cell(k: &Root, c: &crate::book::Evolving) -> Value {
+    let (dec, words) = (crate::book::dec, |l: &[panzk_zkvm::agile_verifier::Cell]| l.iter().map(|w| hex::encode(w.to_be_bytes())).collect::<Vec<_>>());
+    let reads = agile::readings(&c.terms, &c.held.by, &c.state).unwrap_or_default();
+    let mut assets = c.terms.assets.iter();
+    let ports: Vec<Value> = c.terms.identity.ports.iter().enumerate().map(|(i, p)| json!({
+        "kind": match p.0 { agile::ASSET => "asset", agile::ACTION => "action", agile::GUARD => "guard", 0 => "none", _ => "meter" },
+        "cap": p.1.value().ok().and_then(|v| v.as_u64()).map(dec), "asset": if p.0 == agile::ASSET { assets.next().copied().map(dec) } else { None },
+        "reads": reads.get(i).map(|w| hex::encode(w.to_be_bytes())),
+    })).collect();
+    json!({
+        "address": hex::encode(crate::book::address_of(k)), "ports": ports, "exit": dec(c.terms.identity.exit), "permitted": c.terms.identity.permitted.iter().map(|l| dec(l.0)).collect::<Vec<_>>(),
+        "reward": dec(c.terms.reward), "bounty": dec(c.held.bounty), "first": hex::encode(c.terms.first), "identity": hex::encode(c.terms.digest()),
+        "by": verifier(&c.held.by), "root": hex::encode(c.held.root.to_be_bytes()), "state": words(&c.state),
+    })
+}
 
 /// A contract with a bounty, as wallets read it.
 fn contract(k: &Root, t: &bounty::Terms, c: &bounty::Contract) -> Value {
@@ -973,6 +1001,14 @@ impl Common {
 
     // --- Answers to wallets ---
 
+    /// A child of this ledger, as the last certified batch left it.
+    fn child(&self, n: u32) -> Result<Value, String> {
+        let (c, s) = (self.env.child(n)?, self.state());
+        let a = s.ledger.get(&c.key).ok_or("nobody has opened this child")?;
+        let none = crate::child::Kept::new();
+        Ok(s.children.get(&n).unwrap_or(&none).told(&c, net(&a.holds(), NATIVE) as u64))
+    }
+
     fn desk_state(&self) -> Value {
         let (s, dec) = (self.state(), |n: u64| Value::String(n.to_string()));
         let hashes = |l: &mut dyn Iterator<Item = &Hash>| l.map(|h| Value::String(hex::encode(h))).collect::<Vec<_>>();
@@ -1006,7 +1042,23 @@ impl Common {
             "agents": s.agents.iter().map(|(k, a)| crate::agent::shown(k, a, s.ledger.slot + 1)).collect::<Vec<_>>(),
             "pool": s.pool.map(|p| json!({ "lamports": dec(p.lamports), "tokens": dec(p.tokens) })),
             "contracts": s.contracts.iter().map(|(k, (t, c))| contract(k, t, c)).collect::<Vec<_>>(),
+            "cells": s.cells.iter().map(|(k, c)| cell(k, c)).collect::<Vec<_>>(),
         })
+    }
+
+    /// Whether an identity would take a verifier on a certificate, and what of the statement holds.
+    fn judge_verifier(&mut self, address: Option<&str>, verifier_hex: &str, cert: &str) -> Result<Value, String> {
+        let terms = match address {
+            Some(a) => {
+                let key = panzk_zkvm::solana_squared::step::claims::key_of(&decode_hex_exact("address_hex", a)?);
+                self.state().cells.get(&key).ok_or("no such account there")?.terms.clone()
+            }
+            None => agile::Terms::new(agile::wallet(), vec![0, 1], 0, self.env.verifier_statements()?, [0; 50], 0).ok_or("a wallet")?,
+        };
+        let by = agile::impl_of(&crate::book::unhex("a verifier", verifier_hex)?).filter(agile::writable).ok_or("not a verifier")?;
+        let (asked, not) = self.env.judge_verifier(&terms, &by, &crate::book::unhex("a certificate", cert)?)?;
+        let asked: Vec<Value> = asked.iter().map(|o| json!({ "name": o.name, "holds": o.holds, "shown": o.shown })).collect();
+        Ok(json!({ "taken": not.is_none(), "why": not, "asked": asked, "verifier": verifier(&by) }))
     }
 
     /// Whether a contract would take another circuit on a certificate, and what of the statement holds.
@@ -1061,6 +1113,42 @@ impl Common {
                 "runs": escape(wind_out::RUNS), "treasury": escape(wind_out::TREASURY),
             },
         }))
+    }
+
+    /// The directory of names that the last certified batch left, with what shows its root. The account is null until a name is registered.
+    fn names(&self, whole: bool) -> Result<Value, String> {
+        let s = self.state();
+        let (_, key) = crate::names::current(&s.ledger).ok_or("the directory's accounts are used up")?;
+        let (chain, sent) = s.names.mail();
+        let mut v = json!({
+            "account": self.account_proof(&key)?, "key_hex": hex::encode(&wide(&key)[..32]), "root_hex": hex::encode(s.names.dir.directory_root().to_bytes()),
+            "letters_chain_hex": hex::encode(chain), "letters": sent.to_string(), "names": s.names.dir.registered_count(),
+            "studio_hex": hex::encode(s.studio.state().commitment()),
+        });
+        if whole {
+            v["whole_hex"] = Value::String(hex::encode(s.names.dir.published()));
+        }
+        Ok(v)
+    }
+
+    /// The studio's pieces after the last certified batch, with what shows their root ([`Self::names`]).
+    fn studio(&self, whole: bool) -> Result<Value, String> {
+        let s = self.state();
+        let (_, key) = crate::names::current(&s.ledger).ok_or("the directory's accounts are used up")?;
+        let at = s.studio.state();
+        let mut v = json!({
+            "account": self.account_proof(&key)?, "key_hex": hex::encode(&wide(&key)[..32]), "names_hex": hex::encode(s.names.digest()),
+            "studio_hex": hex::encode(at.commitment()), "pieces": at.count, "profile": self.manifest.profile.to_ascii_lowercase(),
+        });
+        if whole {
+            v["whole_hex"] = Value::String(hex::encode(s.studio.to_bytes()));
+        }
+        Ok(v)
+    }
+
+    fn letters(&self, from: u64) -> Value {
+        let l = self.state().names.letters().filter(|l| l.number >= from).map(|l| json!({ "number": l.number.to_string(), "envelope_hex": hex::encode(&l.envelope) }));
+        Value::Array(l.collect())
     }
 
     /// That the nullifier `nk` was not spent in the epochs from `born` to `horizon`, by openings against the closed blocks' roots.
@@ -1365,10 +1453,17 @@ impl NodeCore {
             RpcRequest::GetNetwork => c.manifest.cipherclerk_network_json(),
             RpcRequest::GetDeskState => Ok(c.desk_state()),
             RpcRequest::QuoteAmm { sell, amount } => c.quote(sell, amount),
+            RpcRequest::GetMarkets => Ok(crate::markets::view(&c.env, c.state())),
+            RpcRequest::QuoteMarket { of } => crate::markets::quote(&c.env, c.state(), &of),
             RpcRequest::GetAccountLightProof { account_key } => c.account_proof(&account_key),
+            RpcRequest::GetChild { child } => c.child(child),
             RpcRequest::GetBatch { seq } => c.batch(seq),
+            RpcRequest::GetNames { whole } => c.names(whole),
+            RpcRequest::GetLetters { from } => Ok(c.letters(from)),
+            RpcRequest::GetStudio { whole } => c.studio(whole),
             RpcRequest::GetCertifiedAccount { number, account_key } => c.certified_account(number, &account_key),
             RpcRequest::GetRoutedNullifierWitness { nk_hex, born, horizon } => c.nullifier_witness(&nk_hex, born, horizon),
+            RpcRequest::JudgeVerifier { address_hex, verifier_hex, zolean_cert_hex } => c.judge_verifier(address_hex.as_deref(), &verifier_hex, &zolean_cert_hex),
             RpcRequest::JudgeImprovement { address_hex, next_circuit_code_hex, zolean_cert_hex } => c.judge(&address_hex, &next_circuit_code_hex, &zolean_cert_hex),
             RpcRequest::SubmitAction { action } => match &mut self.of {
                 Role::Sequencer(s) => return s.submit(c, req_id, action),

@@ -113,6 +113,17 @@ impl Market {
         Ok((asset, each.checked_mul(t.lots).ok_or(ClearingError::ArithmeticOutOfBounds)?))
     }
 
+    /// Whether `d` is the deposit of the order `t`: under its tag, of its owner, and with what the order may cost.
+    pub fn backs(&self, d: &Deposit, t: &Terms) -> Result<(), ClearingError> {
+        if (t.tag(), t.market, t.batch, t.owner) != (d.tag, self.id(), d.batch, d.owner) {
+            return Err(ClearingError::InvalidNoteOpening);
+        }
+        if self.collateral(t)? != (d.asset, d.amount) {
+            return Err(ClearingError::CollateralMismatch);
+        }
+        Ok(())
+    }
+
     /// The order as the certificate reads it (Lean `Order.book`).
     pub fn order(&self, t: &Terms) -> Result<UnimodularOrder, ClearingError> {
         let limit = i64::try_from(self.limit(t)?).map_err(|_| ClearingError::ArithmeticOutOfBounds)?;
@@ -223,6 +234,11 @@ impl State {
         self.entries.get(deposit).is_some_and(|e| e.stage == Stage::Waiting && e.deposit.batch == batch)
     }
 
+    /// The deposits that wait for batch `b`, by rising commitments.
+    pub fn waiting(&self, b: u64) -> impl Iterator<Item = &Hash> {
+        self.entries.iter().filter(move |(_, e)| e.stage == Stage::Waiting && e.deposit.batch == b).map(|(name, _)| name)
+    }
+
     /// Everything the state is, for its commitment.
     pub fn to_bytes(&self) -> Vec<u8> {
         let mut out = (self.entries.len() as u64).to_le_bytes().to_vec();
@@ -238,6 +254,34 @@ impl State {
             [kind, owed.len() as u64].iter().chain(owed.iter().flat_map(|(a, n)| [a, n])).for_each(|w| out.extend(w.to_le_bytes()));
         }
         out
+    }
+
+    /// Read [`Self::to_bytes`]. Each deposit is under its own name.
+    pub fn from_bytes(market: &Market, mut b: &[u8]) -> Option<Self> {
+        fn take<const N: usize>(b: &mut &[u8]) -> Option<[u8; N]> {
+            let (x, rest) = b.split_first_chunk()?;
+            *b = rest;
+            Some(*x)
+        }
+        let word = |b: &mut &[u8]| take::<8>(b).map(u64::from_le_bytes);
+        let (n, mut entries) = (word(&mut b)?, BTreeMap::new());
+        for _ in 0..n {
+            let (name, owner, tag, salt) = (take::<32>(&mut b)?, take(&mut b)?, take(&mut b)?, take(&mut b)?);
+            let deposit = Deposit { batch: word(&mut b)?, asset: word(&mut b)?, amount: word(&mut b)?, owner, tag, salt };
+            let (kind, owed) = (word(&mut b)?, word(&mut b)?);
+            let owed = (0..owed).map(|_| Some((word(&mut b)?, word(&mut b)?))).collect::<Option<Vec<_>>>()?;
+            let stage = match (kind, owed.is_empty()) {
+                (0, true) => Stage::Waiting,
+                (1, true) => Stage::Passed,
+                (2, _) => Stage::Filled(owed),
+                _ => return None,
+            };
+            if deposit.commitment(market) != name || entries.last_key_value().is_some_and(|(last, _)| *last >= name) {
+                return None;
+            }
+            entries.insert(name, Entry { deposit, stage });
+        }
+        b.is_empty().then_some(State { entries })
     }
 
     /// Lean `Step.payIn`: the deposit's name. The caller sees to it that the account is paid.
@@ -259,7 +303,6 @@ impl State {
 
     /// The orders of a batch, checked against its deposits.
     fn book(&self, market: &Market, batch: u64, listed: &[Listed]) -> Result<Vec<UnimodularOrder>, ClearingError> {
-        let id = market.id();
         let mut last = None;
         listed
             .iter()
@@ -267,13 +310,7 @@ impl State {
                 if last.replace(*deposit).is_some_and(|l| l >= *deposit) || !self.waits(deposit, batch) {
                     return Err(ClearingError::NoSuchDeposit);
                 }
-                let d = &self.entries[deposit].deposit;
-                if (terms.tag(), terms.market, terms.batch, terms.owner) != (d.tag, id, batch, d.owner) {
-                    return Err(ClearingError::InvalidNoteOpening);
-                }
-                if market.collateral(terms)? != (d.asset, d.amount) {
-                    return Err(ClearingError::CollateralMismatch);
-                }
+                market.backs(&self.entries[deposit].deposit, terms)?;
                 market.order(terms)
             })
             .collect()
@@ -312,6 +349,8 @@ impl State {
         for (l, owed) in r.listed.iter().zip(owed) {
             self.entries.get_mut(&l.deposit).expect("a listed deposit").stage = Stage::Filled(owed);
         }
+        // One that comes to nothing has nothing to wait for.
+        self.entries.retain(|_, e| !matches!(&e.stage, Stage::Filled(owed) if owed.is_empty()));
         Ok(cross)
     }
 
@@ -339,6 +378,29 @@ impl State {
         }
         *self = left;
         Ok((owner.ok_or(ClearingError::NoSuchDeposit)?, out.into_iter().collect()))
+    }
+
+    /// The part of [`Self::leave`] that is of `asset`: a ledger whose transactions move one asset beside its money pays a filled order in as many (Lean
+    /// `PartStep`). A deposit is gone with the last of it.
+    pub fn leave_part(&mut self, market: &Market, now: u64, names: &[Hash], asset: Asset) -> Result<(Hash, u64), ClearingError> {
+        let mut left = self.clone();
+        let (owner, all) = self.clone().leave(market, now, names)?;
+        let amount = all.iter().find(|x| x.0 == asset).ok_or(ClearingError::NoSuchDeposit)?.1;
+        for name in names {
+            let e = left.entries.get_mut(name).ok_or(ClearingError::NoSuchDeposit)?;
+            let over = match &mut e.stage {
+                Stage::Filled(owed) => {
+                    owed.retain(|x| x.0 != asset);
+                    owed.is_empty()
+                }
+                Stage::Passed | Stage::Waiting => e.deposit.asset == asset,
+            };
+            if over {
+                left.entries.remove(name);
+            }
+        }
+        *self = left;
+        Ok((owner, amount))
     }
 
     /// What the deposits may take out (Lean `claims`): what the account must hold.

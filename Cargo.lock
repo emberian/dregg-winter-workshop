@@ -8398,6 +8398,8 @@ dependencies = [
  "hyper-util",
  "libc",
  "litesvm",
+ "oblivious-naming",
+ "panzk-unimodular-clearing",
  "panzk-zkvm",
  "pqtr-core",
  "pqtr-sched",

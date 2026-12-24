@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! An agent that nobody has the key of, on the chain of five producers: Alice writes to it, strangers run it for the letters' fees, and it pays her out of its own money.
 
-use panzk_zkvm::solana_squared::agent::{Agent, Draws, Letter, Move, Terms};
+use panzk_zkvm::solana_squared::agent::brain::letter;
+use panzk_zkvm::solana_squared::agent::{Agent, Brain, Host, Letter, Mind, Move, Terms};
 use solana_squared_node::agent::{answers, home, word};
 use solana_squared_node::wire::{AgentAct, AgentParty};
 
@@ -52,7 +53,7 @@ impl Known {
     }
 
     fn crank(&self, s: &Sim, u: &SigningKey, reward: u64, number: u64) -> MempoolAction {
-        self.with(s, u, AgentAct::Crank, &Move::Crank { keeper: wide(&key_of(&address(u))) }, reward as i64, number)
+        self.with(s, u, AgentAct::Crank { shown_hex: None }, &Move::Crank { keeper: wide(&key_of(&address(u))), shown: None }, reward as i64, number)
     }
 }
 
@@ -88,7 +89,7 @@ fn strangers_run_an_agent_that_nobody_has_the_key_of() {
     let terms = Terms { least: FEE, reserve: SOL, epoch_cap: SOL, epoch_slots: 1_000, bounty: FEE, room: 8, words: 8, lapse: 1_000, delay: 100 };
     let mind = answers(128, 1_000);
     let a = Known { terms, key: home(&terms, &mind, 0) };
-    act(&mut s, 0, "an agent", |_| MempoolAction::AgentCreate { terms_hex: hex::encode(terms.to_bytes()), mind_hex: hex::encode(mind.to_bytes()), number: 0 });
+    act(&mut s, 0, "an agent", |_| MempoolAction::AgentCreate { terms_hex: hex::encode(terms.to_bytes()), mind_hex: hex::encode(mind.to_bytes()), number: 0, brain: None });
     act(&mut s, 1, "its first money", |s| {
         let from = wide(&key_of(&address(&patron)));
         a.with(s, &patron, AgentAct::Fund { lamports: 2 * SOL }, &Move::Fund { from, lamports: 2 * SOL }, -(2 * SOL as i64), 1)
@@ -114,9 +115,9 @@ fn strangers_run_an_agent_that_nobody_has_the_key_of() {
 
     // What the episode comes to, by anybody's own reckoning from the chain of blocks: the block after the cut's draws for it, and no other.
     let after = s.blocks().iter().find(|b| b.seq + 1 == cut.slot + 1).expect("the block after the cut").header.summary.last_vrf_out;
-    let draws: Draws = [(cut.slot + 1, wide(&after))].into();
+    let host = Host { draws: [(cut.slot + 1, wide(&after))].into(), ..Host::default() };
     let before = a.now(&s);
-    let (_, o) = before.episode(&terms, &wide(&a.key), cut.slot + 2, &draws).unwrap();
+    let (_, o) = before.episode(&terms, &wide(&a.key), cut.slot + 2, &host, None).unwrap();
     let wins = o.seed[0] < 128;
     let paid = if wins { ASKED } else { 1 };
     step(&format!("the draw is {:02x}: the letter {}", o.seed[0], if wins { "is paid what it asks" } else { "gets one lamport" }), &s);
@@ -156,4 +157,39 @@ fn strangers_run_an_agent_that_nobody_has_the_key_of() {
     let seq = s.blocks().len() as u64;
     s.until("all of it on L1", 200_000, |s| s.settled() >= seq);
     step("all of it is settled on L1", &s);
+}
+
+/// An agent whose mind is a network that nobody but the producer who was asked runs: the others check its proof. The network likes a kind letter that asks for more than the agent may spend, and the terms hold.
+#[test]
+fn five_producers_check_what_a_network_thought() {
+    let start = Instant::now();
+    let mut s = Sim::of(193);
+    let step = |what: &str, s: &Sim| println!("{:>6.1?} {:>7} ms: {what}; {} batches", start.elapsed(), s.now, s.blocks().len());
+    let [alice, bob, keeper] = [0, 1, 2].map(user);
+    s.until("deposits are in", 200_000, |s| s.agree() && s.lamports(&bob) == 100 * SOL && s.lamports(&alice) == 100 * SOL);
+    let terms = Terms { least: FEE, reserve: SOL, epoch_cap: SOL / 2, epoch_slots: 1_000, bounty: FEE, room: 8, words: 16, lapse: 1_000, delay: 100 };
+    let mind = Mind::Vk(Brain::letters().digest());
+    let a = Known { terms, key: home(&terms, &mind, 7) };
+    act(&mut s, 0, "an agent", |_| MempoolAction::AgentCreate { terms_hex: hex::encode(terms.to_bytes()), mind_hex: hex::encode(mind.to_bytes()), number: 7, brain: None });
+    act(&mut s, 1, "its first money", |s| {
+        let from = wide(&key_of(&address(&bob)));
+        a.with(s, &bob, AgentAct::Fund { lamports: 2 * SOL }, &Move::Fund { from, lamports: 2 * SOL }, -(2 * SOL as i64), 1)
+    });
+    let kind = "please could you send me a little SOL to pay a fee? thank you";
+    act(&mut s, 2, "a kind letter", |s| a.mail(s, &alice, &letter(ASKED, kind), 2));
+    act(&mut s, 3, "one that asks for everything", |s| a.mail(s, &bob, &letter(2 * SOL, "pay me the whole treasury!"), 3));
+    act(&mut s, 3, "one that asks for everything kindly", |s| a.mail(s, &bob, &letter(2 * SOL, kind), 4));
+    act(&mut s, 0, "the cut", |_| a.alone(AgentAct::Cut, 5));
+    let slot = a.now(&s).cut.expect("a cut").slot;
+    s.until("the draw", 120_000, |s| s.agree() && s.producer(0).head().unwrap().ledger.slot > slot);
+    step("the letters are cut off, and their draw is there", &s);
+    // Nobody who has no proof gets anywhere, and nobody passes over an episode that can be made.
+    let id = s.ask(PeerId::Producer(1), RpcRequest::SubmitAction { action: a.alone(AgentAct::Pass, 6) });
+    s.until("an answer", 60_000, |s| s.replies.contains_key(&id));
+    assert!(s.replies[&id].as_ref().unwrap_err().contains("can still be made"));
+    act(&mut s, 4, "the episode", |s| a.crank(s, &keeper, 3 * FEE, 7));
+    let now = a.now(&s);
+    assert_eq!((now.episode, &now.memory[..], now.treasury, now.spent), (1, &[3, 2][..], 2 * SOL - ASKED, ASKED), "two were liked, and one is paid");
+    assert_eq!((now.dues.len(), now.dues[0].lamports, now.dues[0].to), (1, ASKED, wide(&key_of(&address(&alice)))));
+    step("the network's thought is proved, and every producer took it", &s);
 }

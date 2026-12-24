@@ -37,7 +37,7 @@ impl RoleKeys {
                 RoleKeys { secret: named(format!("producer-{index}.key")), payer: named(format!("producer-{index}.key")), ..none }
             }
             RoleKind::Sequencer => {
-                RoleKeys { secret: named("operator.key".into()), payer: named("payer.key".into()), beside: named("faucet.key".into()), ..none }
+                RoleKeys { secret: named("operator.key".into()), payer: named("payer.key".into()), beside: named("faucet.key,house.key".into()), ..none }
             }
             RoleKind::Committee => RoleKeys {
                 secret: named(format!("committee-{index}.ed25519.key")),
@@ -76,6 +76,7 @@ pub(crate) fn role_config(role: RoleKind, index: u32, bind_addr: String, keys: &
         poll_interval_ms: 100,
         round_timeout_ms: 1_500,
         gather_ms: 200,
+        private_names_from: None,
         auth_token: None,
         prover_keys: vec![],
         risk: Default::default(),

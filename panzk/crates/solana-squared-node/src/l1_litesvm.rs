@@ -58,6 +58,15 @@ impl Svm {
         self.svm.get_sysvar::<solana_clock::Clock>().slot
     }
 
+    /// The clock says the time it is, as a validator's does; LiteSVM's stands still.
+    fn tell_time(&mut self) {
+        let mut clock = self.svm.get_sysvar::<solana_clock::Clock>();
+        if let Some(now) = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).ok().and_then(|d| i64::try_from(d.as_secs()).ok()) {
+            clock.unix_timestamp = clock.unix_timestamp.max(now);
+            self.svm.set_sysvar(&clock);
+        }
+    }
+
     /// A blockhash nobody was given before.
     fn fresh_blockhash(&mut self) -> Hash {
         self.svm.expire_blockhash();
@@ -345,6 +354,7 @@ impl LiteSvmRpc {
                     None | Some("base58") => bs58::decode(text).into_vec().map_err(|e| bad(format!("not base58: {e}")))?,
                     Some(e) => return Err(bad(format!("no encoding {e}"))),
                 };
+                l.tell_time();
                 let (signature, _) = l.submit(decode_transaction(&bytes).map_err(bad)?).map_err(|e| (FAILED, e))?;
                 Ok(json!(signature.to_string()))
             }

@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 use dsig_solana_wire::bridge_vault::{HEADER_BYTES, Header};
 use dsig_solana_wire::ledger_run::Crossing;
 use ed25519_dalek::SigningKey;
+use panzk_zkvm::solana_squared::agent::{Agent, Brain, Mind, Move, Terms};
 use panzk_zkvm::solana_squared::step::claims::{Claim, key_of};
 use panzk_zkvm::solana_squared::step::settle::{LightProof, Opening, light_verify};
 use panzk_zkvm::solana_squared::step::{Keys, Moves, Root, home_of, narrow, tx_of, wide};
@@ -20,7 +21,7 @@ use crate::book::{address_of, flows_of};
 use crate::cli::fresh_secret;
 use crate::config::{NetworkManifest, RoleConfig, load_secret_32, write_secret_0600};
 use crate::l1::{L1Action, L1Adapter as _, SolanaRpcL1Client};
-use crate::wire::{BinReader, MempoolAction, PeerId, WireMsg, decode_availability, read_op_cert};
+use crate::wire::{AgentAct, AgentParty, BinReader, MempoolAction, PeerId, WireMsg, decode_availability, read_op_cert};
 
 const COMMITMENT: Root = [1, 0, 0, 0];
 /// Lamports paid in, paid on, and taken out.
@@ -57,6 +58,38 @@ impl User {
 }
 
 impl Journey {
+    fn open(dir: &Path, payer_key: &Path, patience: Duration) -> Result<Self, String> {
+        let m = NetworkManifest::load(dir.join("network.toml"))?;
+        let l1 = SolanaRpcL1Client::from_manifest(&m, Some(payer_key), None)?;
+        let token = RoleConfig::load(dir.join("sequencer.toml"))?.auth_token;
+        Ok(Journey { m, l1, token, patience, begun: Instant::now() })
+    }
+
+    /// The user whose key is kept in `dir` under `name`, with an account.
+    fn user(&self, dir: &Path, name: &str) -> Result<User, String> {
+        let path = dir.join("keys").join(format!("user-{name}.key"));
+        if !path.exists() {
+            write_secret_0600(&path, &fresh_secret()?)?;
+        }
+        let seed = load_secret_32(&path)?;
+        let k = User { address: SigningKey::from_bytes(&seed).verifying_key().to_bytes(), keys: Keys::new(seed) };
+        self.certified()?;
+        if self.shown(&k)?.is_none() {
+            let seq = self.act(|_| Ok(MempoolAction::CreateAccount { vk: k.keys.vk(), commitment: COMMITMENT, number: 0, signer_pubkey_hex: None }))?;
+            self.say(format_args!("{name} has an account, in batch {seq}"));
+        }
+        Ok(k)
+    }
+
+    /// Pay `lamports` into the vault for `k`, and wait until they are here.
+    fn pay_in(&self, k: &User, lamports: u64) -> Result<u64, String> {
+        self.certified()?;
+        let had = self.holds(k)?;
+        let units = self.l1.deposit(lamports, &wide(&k.account()), None)?;
+        self.until("the deposit to be taken in", || Ok((self.holds(k)? == had + lamports).then_some(())))?;
+        Ok(units)
+    }
+
     fn ask(&self, base: &str, path: &str, body: Option<&Value>) -> Result<Value, String> {
         let url = format!("{}{path}", base.trim_end_matches('/'));
         let mut r = ureq::request(if body.is_some() { "POST" } else { "GET" }, &url).timeout(Duration::from_secs(60));
@@ -203,36 +236,16 @@ fn is(what: &str, got: u64, want: u64) -> Result<(), String> {
 
 /// Take it on the network whose files are in `dir`. The two users' keys are kept there, so that nothing they hold is lost.
 pub fn journey(dir: &Path, payer_key: &Path, patience: Duration) -> Result<(), String> {
-    let m = NetworkManifest::load(dir.join("network.toml"))?;
-    let l1 = SolanaRpcL1Client::from_manifest(&m, Some(payer_key), None)?;
-    let token = RoleConfig::load(dir.join("sequencer.toml"))?.auth_token;
-    let j = Journey { m, l1, token, patience, begun: Instant::now() };
-    let user = |name: &str| {
-        let path = dir.join("keys").join(name);
-        if !path.exists() {
-            write_secret_0600(&path, &fresh_secret()?)?;
-        }
-        let seed = load_secret_32(&path)?;
-        Ok::<_, String>(User { address: SigningKey::from_bytes(&seed).verifying_key().to_bytes(), keys: Keys::new(seed) })
-    };
-    let (alice, bob) = (user("user-alice.key")?, user("user-bob.key")?);
+    let j = Journey::open(dir, payer_key, patience)?;
+    let (alice, bob) = (j.user(dir, "alice")?, j.user(dir, "bob")?);
     let vault = j.l1.observe_vault()?;
     let salt = |n: u64| Ok::<Root, String>([n, u64::from_le_bytes(fresh_secret()?[..8].try_into().expect("8 bytes")), 0, 0]);
 
-    for (name, k) in [("alice", &alice), ("bob", &bob)] {
-        j.certified()?;
-        if j.shown(k)?.is_none() {
-            let seq = j.act(|_| Ok(MempoolAction::CreateAccount { vk: k.keys.vk(), commitment: COMMITMENT, number: 0, signer_pubkey_hex: None }))?;
-            j.say(format_args!("{name} has an account, in batch {seq}"));
-        }
-    }
     j.certified()?;
     let (a, b) = (j.holds(&alice)?, j.holds(&bob)?);
 
-    let units = j.l1.deposit(IN, &wide(&alice.account()), None)?;
-    j.say(format_args!("{IN} lamports are paid into the vault for alice: {units} units"));
-    j.until("the deposit to be taken in", || Ok((j.holds(&alice)? == a + IN).then_some(())))?;
-    j.say(format_args!("alice has them"));
+    let units = j.pay_in(&alice, IN)?;
+    j.say(format_args!("{IN} lamports are paid into the vault for alice, for {units} units, and she has them"));
 
     let s = salt(1)?;
     let seq = j.act(|slot| j.pays(s, &alice, Some(&bob), ON, slot))?;
@@ -265,4 +278,32 @@ pub fn journey(dir: &Path, payer_key: &Path, patience: Duration) -> Result<(), S
     is("the vault's lamports", end.vault_lamports, vault.vault_lamports + IN - OUT)?;
     println!("{}", json!({ "batches_settled": end.seq, "vault": Pubkey::new_from_array(j.m.vault_address()?).to_string(), "vault_lamports": end.vault_lamports, "seconds": j.begun.elapsed().as_secs() }));
     Ok(())
+}
+
+/// Give the network an agent that nobody has the key of, with lamports of its own: its address. Somebody has to pay them in, and that is a user who is made for it. The agent's mind is
+/// the network that reads letters.
+pub fn seed_agent(dir: &Path, payer_key: &Path, lamports: u64, patience: Duration) -> Result<String, String> {
+    let j = Journey::open(dir, payer_key, patience)?;
+    let patron = j.user(dir, "patron")?;
+    let terms = Terms { least: 5_000, reserve: lamports / 2, epoch_cap: lamports / 20, epoch_slots: 1_800, bounty: 5_000, room: 8, words: 16, lapse: 3_600, delay: 1_800 };
+    let mind = Mind::Vk(Brain::letters().digest());
+    let key = crate::agent::home(&terms, &mind, 0);
+    let made = MempoolAction::AgentCreate { terms_hex: hex::encode(terms.to_bytes()), mind_hex: hex::encode(mind.to_bytes()), number: 0, brain: None };
+    j.act(|_| Ok(made.clone()))?;
+    j.pay_in(&patron, lamports)?;
+    let (from, agent) = (wide(&patron.account()), Agent::new(mind));
+    let number = u64::from_le_bytes(fresh_secret()?[..8].try_into().expect("8 bytes"));
+    let seq = j.act(|slot| {
+        let (account, _) = j.shown(&patron)?.ok_or("no account")?;
+        let a = account.as_vk().ok_or("not an account of a key")?;
+        let at = (narrow(&a.commitment).ok_or("a commitment")?, a.nonce, slot);
+        let m = crate::agent::word(&j.m.step_chain()?.instance(), &key, &agent, &Move::Fund { from, lamports }, number, &patron.account(), -(lamports as i64), at, patron.keys.vk())?;
+        let auth_hex = hex::encode(patron.keys.sign(a.nonce, &m).ok_or("no one-time key is left")?.to_bytes());
+        let with = Some(AgentParty { account: patron.account(), new_commitment: COMMITMENT, auth_hex, signer_pubkey_hex: None });
+        Ok(MempoolAction::AgentMove { address_hex: hex::encode(address_of(&key)), what: AgentAct::Fund { lamports }, number, with })
+    })?;
+    j.certified()?;
+    let address = hex::encode(address_of(&key));
+    j.say(format_args!("the agent {} has {lamports} lamports, in batch {seq}, and nobody has a key of it", Pubkey::new_from_array(address_of(&key))));
+    Ok(address)
 }

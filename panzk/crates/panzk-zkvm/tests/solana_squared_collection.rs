@@ -90,7 +90,7 @@ fn a_piece_is_minted_from_a_secret_seen_by_its_holder_alone_and_moved() {
 
     // One trait, to who asks: at least what it is, and not more.
     let live = (held.trait_word >> 8) as u8;
-    let proof = TraitProof::prove(&book.records[0], &held, 1, live, b"a gallery's question", E80, [31; 32]).unwrap();
+    let proof = TraitProof::prove(&book.records[0], (held.trait_word, held.trait_salt), 1, live, b"a gallery's question", E80, [31; 32]).unwrap();
     proof.check(&book.records[0], b"a gallery's question", E80).unwrap();
     assert!(proof.check(&book.records[0], b"another question", E80).is_err());
     assert!(TraitProof { bound: live + 1, ..proof.clone() }.check(&book.records[0], b"a gallery's question", E80).is_err());
@@ -119,10 +119,10 @@ fn a_piece_is_minted_from_a_secret_seen_by_its_holder_alone_and_moved() {
         check(l).unwrap_err()
     };
     let mint = |f: &dyn Fn(&mut panzk_zkvm::solana_squared::collection::Mint)| changed(0, &|a| if let CollectionMove::Mint(m) = a { f(m) });
-    assert!(mint(&|m| m.holder[0] ^= 1).contains("the program's proof"));
-    assert!(mint(&|m| m.envelope.body[0] ^= 1).contains("the program's proof"));
-    assert!(mint(&|m| m.canvas[100] ^= 1).contains("not the canvas"));
-    assert!(mint(&|m| m.written[0] ^= 1).contains("the program's proof"));
+    assert!(mint(&|m| m.piece.holder[0] ^= 1).contains("the program's proof"));
+    assert!(mint(&|m| m.piece.envelope.body[0] ^= 1).contains("the program's proof"));
+    assert!(mint(&|m| m.piece.canvas[100] ^= 1).contains("not the canvas"));
+    assert!(mint(&|m| m.piece.written[0] ^= 1).contains("the program's proof"));
     let leg = |i: usize| if let Proof::Collection(l) = &proofs[i] { (**l).clone() } else { panic!("a collection's leg") };
     assert!(leg(2).check(&account, &[1; 50], E80).unwrap_err().contains("the program's proof"));
 }

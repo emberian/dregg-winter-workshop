@@ -51,9 +51,12 @@ use crate::config::{NetworkManifest, RoleConfig, RoleKind};
 use crate::core::{BroadcastTarget, Making, NodeCore, NodeEffect, NodeIn, execute_prover_job};
 use crate::health::{L1Watch, metrics, unready};
 use crate::l1::{L1Action, L1Adapter as _, SolanaRpcL1Client};
+use crate::names_desk::{Desk, No, private};
+use crate::studio_desk::{Proofs, is_process};
 use crate::prove::{self, Asker, Lease, Outsiders};
 use crate::terms::KeyJob;
 use crate::wire::{MempoolAction, PeerId, ProverJob, ProverOutput, RpcRequest, RpcResponse, ShieldedRecordWire, WireMsg, WsEvent};
+use oblivious_naming::DirectoryRoot;
 
 /// The largest request body: a `.zolean` certificate or a batch's proofs, in hex.
 pub const MAX_BODY: usize = 16 << 20;
@@ -494,6 +497,15 @@ struct QuoteRequest {
     amount: Num,
 }
 
+/// What an identity would say to a verifier and its certificate. With no address it is a wallet's.
+#[derive(Deserialize)]
+struct VerifierRequest {
+    #[serde(default)]
+    address: Option<String>,
+    verifier: String,
+    certificate: String,
+}
+
 /// What a contract with a bounty would say to a circuit and its certificate.
 #[derive(Deserialize)]
 struct JudgeRequest {
@@ -579,11 +591,17 @@ pub(crate) struct Server {
     profile: String,
     /// Who takes what a gateway passes on: the first that answers.
     sequencers: Vec<String>,
+    /// Who answers for `/layers` ([`crate::layers`]).
+    layers: Option<String>,
     http: reqwest::Client,
     core: mpsc::Sender<CoreCmd>,
     ws: broadcast::Sender<WsEvent>,
     l1: Arc<L1Watch>,
     stop: watch::Receiver<bool>,
+    names: Arc<Desk>,
+    /// [`RoleConfig::private_names_from`].
+    private_from: Option<usize>,
+    proofs: Arc<Proofs>,
     credentials: Option<Arc<crate::credentials::Desk>>,
 }
 
@@ -603,6 +621,17 @@ pub(crate) fn reply(status: StatusCode, body: Vec<u8>, any_origin: bool) -> Repl
 
 pub(crate) fn refuse(status: StatusCode, why: &str) -> Reply {
     reply(status, json!({ "error": why }).to_string().into_bytes(), true)
+}
+
+fn octets(b: Vec<u8>) -> Reply {
+    let mut r = reply(StatusCode::OK, b, true);
+    r.headers_mut().insert(header::CONTENT_TYPE, HeaderValue::from_static("application/octet-stream"));
+    r
+}
+
+/// Run what takes long beside the server's threads.
+async fn aside<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> Result<T, Reply> {
+    tokio::task::spawn_blocking(f).await.map_err(|_| refuse(StatusCode::INTERNAL_SERVER_ERROR, "it broke off"))
 }
 
 fn answer(r: RpcResponse) -> Reply {
@@ -682,8 +711,12 @@ impl Server {
 
     /// Pass a request on to the sequencer as it came.
     async fn forward(&self, method: Method, path: &str, body: Vec<u8>) -> (StatusCode, Vec<u8>) {
+        self.pass(&self.sequencers, method, path, body).await
+    }
+
+    async fn pass(&self, to: &[String], method: Method, path: &str, body: Vec<u8>) -> (StatusCode, Vec<u8>) {
         let mut sent = None;
-        for at in &self.sequencers {
+        for at in to {
             let req = self.http.request(method.clone(), format!("{at}{path}")).timeout(ANSWER_TIMEOUT);
             let r = req.header(header::CONTENT_TYPE, "application/json").body(body.clone()).send().await;
             // One that did not take the connection has not had the request either.
@@ -873,7 +906,15 @@ impl Server {
             }
             return self.asked(RpcRequest::SubmitAction { action }).await;
         }
+        let mint = Proofs::of(&action);
         let (status, b) = self.forward(Method::POST, path, body).await;
+        if status.is_success() && let Some(m) = mint {
+            let proofs = self.proofs.clone();
+            // The piece is minted whether or not this disk takes its proof.
+            if let Ok(Err(e)) = aside(move || proofs.keep(&m)).await {
+                eprintln!("the proof of a piece is not kept: {e}");
+            }
+        }
         // A receipt is a promise; the others are answered when their batch is there.
         if status.is_success() && !matches!(path, "/submit" | "/improve") {
             self.catch_up().await;
@@ -881,8 +922,117 @@ impl Server {
         reply(status, b, true)
     }
 
+    // --- Names ([`crate::names_desk`]) ---
+
+    /// The directory as the last certified batch left it. With `whole`, its bytes too.
+    async fn directory(&self, whole: bool) -> Result<(Value, DirectoryRoot), Reply> {
+        let failed = |e: &str| refuse(StatusCode::INTERNAL_SERVER_ERROR, e);
+        match self.ask(RpcRequest::GetNames { whole }).await? {
+            RpcResponse::Ok(v) => {
+                let root = v["root_hex"].as_str().and_then(|h| DirectoryRoot::from_bytes(&hex::decode(h).ok()?)).ok_or_else(|| failed("no root"))?;
+                Ok((v, root))
+            }
+            RpcResponse::Err(e) => Err(failed(&e)),
+        }
+    }
+
+    async fn agents(&self) -> Result<Vec<Value>, Reply> {
+        match self.ask(RpcRequest::GetDeskState).await? {
+            RpcResponse::Ok(mut v) => Ok(v.get_mut("agents").and_then(Value::as_array_mut).map(std::mem::take).unwrap_or_default()),
+            r => Err(answer(r)),
+        }
+    }
+
+    async fn names(&self, path: &str) -> Result<Reply, Reply> {
+        let failed = |e: String| refuse(StatusCode::INTERNAL_SERVER_ERROR, &e);
+        let whole = |v: &Value| v["whole_hex"].as_str().and_then(|h| hex::decode(h).ok()).ok_or_else(|| "no directory".to_string());
+        match path {
+            "" => {
+                let (mut v, _) = self.directory(false).await?;
+                v["private"] = json!(private(v["names"].as_u64().unwrap_or(0) as usize, self.private_from));
+                Ok(answer(RpcResponse::Ok(v)))
+            }
+            "/whole" => whole(&self.directory(true).await?.0).map(octets).map_err(failed),
+            "/tables" => {
+                let (_, root) = self.directory(false).await?;
+                if let Some(b) = self.names.made(&root) {
+                    return Ok(octets(b));
+                }
+                // The directory may have moved on since: its tables are of the root that comes with it.
+                let (v, root) = self.directory(true).await?;
+                let desk = self.names.clone();
+                aside(move || desk.tables(&root, || whole(&v))).await?.map(octets).map_err(failed)
+            }
+            _ => match path.strip_prefix("/letters/").and_then(|n| n.parse().ok()) {
+                Some(from) => Ok(self.asked(RpcRequest::GetLetters { from }).await),
+                None => Err(refuse(StatusCode::NOT_FOUND, "no such thing here")),
+            },
+        }
+    }
+
+    /// The studio ([`crate::studio_desk`]).
+    async fn studio(&self, path: &str) -> Reply {
+        match path {
+            "" => self.asked(RpcRequest::GetStudio { whole: false }).await,
+            "/whole" => match self.ask(RpcRequest::GetStudio { whole: true }).await {
+                Ok(RpcResponse::Ok(v)) => match v["whole_hex"].as_str().and_then(|h| hex::decode(h).ok()) {
+                    Some(b) => octets(b),
+                    None => refuse(StatusCode::INTERNAL_SERVER_ERROR, "no studio"),
+                },
+                Ok(RpcResponse::Err(e)) => refuse(StatusCode::INTERNAL_SERVER_ERROR, &e),
+                Err(r) => r,
+            },
+            _ => match path.strip_prefix("/proof/").filter(|p| is_process(p)).map(String::from) {
+                Some(p) => {
+                    let proofs = self.proofs.clone();
+                    match aside(move || proofs.get(&p)).await {
+                        Ok(Some(b)) => octets(b),
+                        Ok(None) => refuse(StatusCode::NOT_FOUND, "this node has no proof of that piece"),
+                        Err(r) => r,
+                    }
+                }
+                None => refuse(StatusCode::NOT_FOUND, "no such thing here"),
+            },
+        }
+    }
+
+    /// A reader's key, or a query of one that has left its key.
+    async fn read_names(&self, path: &str, body: Vec<u8>) -> Reply {
+        let (desk, key) = (self.names.clone(), path == "/names/key");
+        let r = aside(move || if key { desk.key(&body).map(|id| id.to_vec()) } else { desk.ask(&body) }).await;
+        match r {
+            Ok(Ok(b)) => octets(b),
+            Ok(Err(No::Again)) => refuse(StatusCode::CONFLICT, "the directory has changed: ask for its tables again"),
+            Ok(Err(No::Bad(e))) => refuse(StatusCode::BAD_REQUEST, &e),
+            Err(r) => r,
+        }
+    }
+
+    /// An agent, with its account as [`RpcRequest::GetAccountLightProof`] has it: whoever asks can check that the commitment there is of this agent and no other.
+    async fn agent(&self, address: &str) -> Reply {
+        let account_key = match root_of_hex(address) {
+            Ok(k) => k,
+            Err(e) => return refuse(StatusCode::BAD_REQUEST, &e),
+        };
+        let found = match self.agents().await {
+            Ok(l) => l.into_iter().find(|a| a["address"] == address),
+            Err(r) => return r,
+        };
+        let Some(agent) = found else { return answer(RpcResponse::Ok(Value::Null)) };
+        match self.ask(RpcRequest::GetAccountLightProof { account_key }).await {
+            Ok(RpcResponse::Ok(account)) => answer(RpcResponse::Ok(json!({ "agent": agent, "account": account }))),
+            Ok(r) => answer(r),
+            Err(r) => r,
+        }
+    }
+
     async fn route(&self, method: &Method, path: &str, q: Option<&str>, headers: &HeaderMap, body: Vec<u8>) -> Reply {
         let bad = |e: String| refuse(StatusCode::BAD_REQUEST, &e);
+        if path == "/layers" || path.starts_with("/layers/") {
+            let Some(at) = &self.layers else { return refuse(StatusCode::NOT_FOUND, "nothing shows the layers of this network") };
+            let (status, b) = self.pass(std::slice::from_ref(at), method.clone(), path, body).await;
+            return reply(status, b, true);
+        }
         if path == "/credentials" || path.starts_with("/credentials/") {
             return self.credentials(method, path, body).await;
         }
@@ -893,6 +1043,12 @@ impl Server {
                     Err(e) => bad(e),
                 };
             }
+            if let Some(n) = path.strip_prefix("/child/") {
+                return match n.parse() {
+                    Ok(child) => self.asked(RpcRequest::GetChild { child }).await,
+                    Err(_) => bad("a child's number".into()),
+                };
+            }
             if let Some((number, key)) = path.strip_prefix("/light/certified/").and_then(|p| p.split_once('/')) {
                 return match (number.parse(), root_of_hex(key)) {
                     (Ok(number), Ok(account_key)) => self.asked(RpcRequest::GetCertifiedAccount { number, account_key }).await,
@@ -900,11 +1056,20 @@ impl Server {
                     (Err(_), _) => bad("a statement's number".into()),
                 };
             }
+            if let Some(address) = path.strip_prefix("/light/agent/") {
+                return self.agent(address).await;
+            }
             if let Some(seq) = path.strip_prefix("/light/batch/") {
                 return match seq.parse() {
                     Ok(seq) => self.asked(RpcRequest::GetBatch { seq }).await,
                     Err(_) => bad("a batch's number".into()),
                 };
+            }
+            if let Some(of) = path.strip_prefix("/names").filter(|p| p.is_empty() || p.starts_with('/')) {
+                return self.names(of).await.unwrap_or_else(|r| r);
+            }
+            if let Some(of) = path.strip_prefix("/studio").filter(|p| p.is_empty() || p.starts_with('/')) {
+                return self.studio(of).await;
             }
             return match path {
                 "/health" if self.core.is_closed() => refuse(StatusCode::SERVICE_UNAVAILABLE, "the node is stopping"),
@@ -915,6 +1080,8 @@ impl Server {
                 "/network" => self.asked(RpcRequest::GetNetwork).await,
                 "/next" => self.next().await,
                 "/state" => self.asked(RpcRequest::GetDeskState).await,
+                "/markets" => self.asked(RpcRequest::GetMarkets).await,
+                "/agents" => self.agents().await.map_or_else(|r| r, |v| answer(RpcResponse::Ok(v.into()))),
                 // As the members' tickets' keys, these are checked by whoever seals to them.
                 "/slot-keys" if self.gateway() => {
                     let (status, b) = self.forward(Method::GET, "/slot-keys", Vec::new()).await;
@@ -943,11 +1110,17 @@ impl Server {
         match path {
             "/rpc" => self.rpc(body).await,
             "/peer" => self.peer(headers, &body).await,
+            "/names/key" | "/names/ask" => self.read_names(path, body).await,
             "/quote" => match parse::<QuoteRequest>(&body) {
                 Ok(r) => self.asked(RpcRequest::QuoteAmm { sell: r.sell, amount: r.amount.0 }).await,
                 Err(e) => bad(e),
             },
             // An improvement of a contract has a certificate in it, for which the front has another limit.
+            "/markets/quote" => match parse(&body) {
+                Ok(of) => self.asked(RpcRequest::QuoteMarket { of }).await,
+                Err(e) => bad(e),
+            },
+            "/market" => self.act(path, body, |b| parse(b).map(|act| MempoolAction::Market { act })).await,
             "/submit" | "/improve" => self.act(path, body, |b| parse(b)).await,
             "/faucet" => self.act(path, body, |b| parse::<FaucetRequest>(b).map(|r| MempoolAction::ShieldedFaucet { payment_address_hex: r.address })).await,
             "/swap" => self.act(path, body, |b| parse(b).map(swap_action)).await,
@@ -955,6 +1128,10 @@ impl Server {
             "/renew" => self.act(path, body, |b| parse(b).map(renew_action)).await,
             "/light/routed-nullifier" => match parse::<NullifierRequest>(&body) {
                 Ok(r) => self.asked(RpcRequest::GetRoutedNullifierWitness { nk_hex: r.nk_hex, born: r.born.0, horizon: r.horizon.0 }).await,
+                Err(e) => bad(e),
+            },
+            "/verifier/check" => match parse::<VerifierRequest>(&body) {
+                Ok(r) => self.asked(RpcRequest::JudgeVerifier { address_hex: r.address, verifier_hex: r.verifier, zolean_cert_hex: r.certificate }).await,
                 Err(e) => bad(e),
             },
             "/improve/check" => match parse::<JudgeRequest>(&body) {
@@ -1331,7 +1508,8 @@ pub async fn spawn_daemon_with_shutdown(cfg: RoleConfig, manifest: NetworkManife
         Some(p) => p.list.iter().map(|e| base_url(&e.endpoint)).collect(),
         None => vec![base_url(&manifest.sequencer_url)],
     };
-    let server = Arc::new(Server { role, token: cfg.auth_token, provers, profile: manifest.profile.clone(), sequencers, http, core: core_tx.clone(), ws, l1: l1_watch, stop: stopping.clone(), credentials });
+    let proofs = Arc::new(Proofs::new(cfg.wal_dir.join("pieces")));
+    let server = Arc::new(Server { role, token: cfg.auth_token, provers, profile: manifest.profile.clone(), sequencers, layers: manifest.layers_url.clone(), http, core: core_tx.clone(), ws, l1: l1_watch, stop: stopping.clone(), names: Arc::default(), private_from: cfg.private_names_from, proofs, credentials });
     if let Some((listener, key)) = onion {
         tasks.spawn(crate::onion::serve(listener, key, server.clone(), stopping.clone()));
     }

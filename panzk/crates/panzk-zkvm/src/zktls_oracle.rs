@@ -640,6 +640,15 @@ impl PqTlsnOracleCaveat {
     /// [`Self::seat_pins`], its chain validated to [`Self::trust_anchors`], its response one
     /// `200 OK` with a JSON body) and check every term against it; returns the verified receipt.
     pub fn verify_transcript_receipt(&self, transcript: &PqTlsnOracleTranscript) -> Result<VerifiedReceipt, ZkTlsOracleError> {
+        let (verified, value) = self.answer(transcript)?;
+        if value != self.expected_value {
+            return Err(ZkTlsOracleError::Proof(ZkTlsError::InvalidStatement("the JSON value at the path is not the caveat's".into())));
+        }
+        Ok(verified)
+    }
+
+    /// Check every term but [`Self::expected_value`], and return the receipt with the value that it has at [`Self::json_path`].
+    pub fn answer(&self, transcript: &PqTlsnOracleTranscript) -> Result<(VerifiedReceipt, Vec<u8>), ZkTlsOracleError> {
         let refuse = |e: ZkTlsError| Err(ZkTlsOracleError::Proof(e));
         if self.request_template.is_some() && self.request_body_reveal.is_some() {
             return refuse(ZkTlsError::InvalidStatement("a JSON request template excludes a separate body disclosure".into()));
@@ -664,10 +673,8 @@ impl PqTlsnOracleCaveat {
         let found = caveat_path(&self.json_path)
             .and_then(|path| extract_json_path(&call.body, &vec![false; call.body.len()], &path))
             .map_err(ZkTlsOracleError::Proof)?;
-        if call.body[found.span] != self.expected_value[..] {
-            return refuse(ZkTlsError::InvalidStatement("the JSON value at the path is not the caveat's".into()));
-        }
-        Ok(call.verified)
+        let value = call.body[found.span].to_vec();
+        Ok((call.verified, value))
     }
 
     /// Accept iff `transcript` satisfies [`Self::verify_transcript_receipt`].
@@ -1423,6 +1430,11 @@ pub(crate) mod tests {
                 expected_value: b"187.42".to_vec(),
                 require_peek_resistant: true,
             }
+        }
+
+        /// The price fixture as a call that an agent of SolanaSquared asks for, and its receipt.
+        pub(crate) fn price_call() -> (crate::solana_squared::agent::call::Call, Vec<u8>) {
+            (crate::solana_squared::agent::call::Call(PqTlsnOracleCaveat { expected_value: vec![], ..price_terms(9, 1) }), PRICE.to_vec())
         }
 
         fn token(caveat_id: u64) -> DischargeToken {

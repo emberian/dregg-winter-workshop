@@ -51,11 +51,13 @@ pub struct Terms {
     /// What the statements `VaultAdmits` and `Ratchets` are here: [`super::vault::FloorInterface::digest`] and [`Ratchets::digest`].
     pub admits: Digest,
     pub ratchets: Digest,
+    /// Contracts with the same terms are told apart by it.
+    pub number: u64,
 }
 
 impl Terms {
     fn digest_as(&self, what: &[u8]) -> Digest {
-        let n = [self.floor.unit, self.floor.count, self.reward].map(u64::to_le_bytes).concat();
+        let n = [self.floor.unit, self.floor.count, self.reward, self.number].map(u64::to_le_bytes).concat();
         digest50(what, &[&self.owner, &n, &self.genesis, &self.admits, &self.ratchets])
     }
 
@@ -66,6 +68,11 @@ impl Terms {
     /// The floor the account is under in the ledger (Lean `contractFloor`): it says what every update does, the improvements too.
     pub fn floor_digest(&self) -> Digest {
         self.digest_as(b"solana-squared.bounty-floor/v1")
+    }
+
+    /// The commitment that a contract with these terms begins with: the first circuit, and nothing paid in. Its address has this in it.
+    pub fn first(&self) -> Digest {
+        commitment(&self.genesis, 0, 0, 0)
     }
 
     /// The digest by which [`super::vault::FloorRegistry`] has the cap on a payment.
@@ -89,6 +96,10 @@ pub struct Contract {
     pub bounty: u64,
 }
 
+fn commitment(circuit: &Digest, released: u64, principal: u64, bounty: u64) -> Digest {
+    digest50(b"solana-squared.bounty/v1", &[circuit, &[released, principal, bounty].map(u64::to_le_bytes).concat()])
+}
+
 impl Contract {
     /// One that nobody has paid into.
     pub fn new(circuit: CircuitDesc) -> Self {
@@ -96,8 +107,7 @@ impl Contract {
     }
 
     pub fn commitment(&self) -> Digest {
-        let n = [self.released, self.principal, self.bounty].map(u64::to_le_bytes).concat();
-        digest50(b"solana-squared.bounty/v1", &[&self.circuit.digest(), &n])
+        commitment(&self.circuit.digest(), self.released, self.principal, self.bounty)
     }
 
     /// The contract after `m`, and the lamports the account gains by it (Lean `Step`, `Move.gain`). What needs a proof or a
@@ -325,7 +335,7 @@ impl Offers {
     }
 
     /// The terms of a contract that starts from [`Offers::genesis`].
-    pub fn terms(&self, dir: &Path, owner: Address, reward: u64) -> Result<Terms, String> {
+    pub fn terms(&self, dir: &Path, owner: Address, reward: u64, number: u64) -> Result<Terms, String> {
         Ok(Terms {
             owner,
             floor: self.genesis.floor,
@@ -333,6 +343,7 @@ impl Offers {
             genesis: self.genesis.circuit.digest(),
             admits: interface(dir)?.digest(),
             ratchets: Ratchets::read(dir)?.digest(),
+            number,
         })
     }
 }
@@ -373,7 +384,7 @@ mod tests {
 
     fn terms(reward: u64) -> Terms {
         let owner = owner().verifying_key().to_bytes();
-        Terms { owner, floor: FloorSpec { unit: UNIT, count: 20 }, reward, genesis: pay(5, 4).digest(), admits: [1; 50], ratchets: [2; 50] }
+        Terms { owner, floor: FloorSpec { unit: UNIT, count: 20 }, reward, genesis: pay(5, 4).digest(), admits: [1; 50], ratchets: [2; 50], number: 0 }
     }
 
     fn full(circuit: CircuitDesc) -> Contract {
@@ -394,6 +405,15 @@ mod tests {
         let mut code = pay(5, 4).code();
         code[8] = 2;
         assert_eq!(CircuitDesc::from_code(&code), None, "a gate of no kind");
+    }
+
+    /// The address of a contract names its first circuit, and terms with another have another.
+    #[test]
+    fn terms_say_how_a_contract_begins() {
+        let t = terms(100);
+        assert_eq!(t.first(), Contract::new(pay(5, 4)).commitment());
+        assert_ne!(t.first(), Contract::new(over()).commitment());
+        assert_ne!(t.digest(), Terms { number: 1, ..t }.digest());
     }
 
     /// Rows saved are paid once, however they are cut, and the principal is not what pays.

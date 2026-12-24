@@ -32,6 +32,7 @@ use super::{
     RoleConfig, RpcResponse, SlotProof, Strip, Value, View, Wal, WalRecord, WireMsg, WsEvent, alert, cert_message, decode_hex_exact, digest_of, digest50_framed, json, keep,
     lane_of_hex, send, signed_by, strip_message, to_all, unhex, why,
 };
+use crate::markets::MarketAct;
 use crate::book::{Assembled, CLAIMLESS, Draft, Entry, PublicItem, PublicPart, account_of, assemble, blind_fee, blind_fee_message, intent_of, spends};
 use crate::config::{L1ExecutionKind, load_ed25519_signing_key};
 use crate::l1::RUN_SHOWN;
@@ -69,7 +70,7 @@ pub(super) fn lease_ms(c: &Common) -> u64 {
 fn desks(a: &MempoolAction) -> bool {
     matches!(
         a,
-        MempoolAction::ShieldedFaucet { .. } | MempoolAction::ShieldedSwap { .. } | MempoolAction::ShieldedExit { .. } | MempoolAction::ShieldedRenew { .. }
+        MempoolAction::ShieldedFaucet { .. } | MempoolAction::ShieldedSwap { .. } | MempoolAction::ShieldedExit { .. } | MempoolAction::ShieldedRenew { .. } | MempoolAction::Market { .. }
     )
 }
 
@@ -291,6 +292,7 @@ pub(super) struct Sequencer {
     /// The intents of the head's window that this node has, in its order, and the pool's reserves at which none of them is filled.
     window: Vec<MempoolAction>,
     tried: Option<[u64; 2]>,
+    thoughts: crate::agent::Thoughts,
     reservations: Vec<Reservation>,
     blind: BTreeMap<u32, SealedOrder>,
     queue: VecDeque<(Option<u64>, MempoolAction)>,
@@ -385,6 +387,8 @@ impl Sequencer {
         if let (Some(p), Some(dir)) = (&c.env.pool, cfg.secret_key_file.as_ref().and_then(|f| f.parent())) {
             let faucet = load_ed25519_signing_key(dir.join("faucet.key")).ok();
             c.env.faucet = faucet.filter(|k| k.verifying_key().to_bytes() == p.faucet);
+            let house = load_ed25519_signing_key(dir.join("house.key")).ok();
+            c.env.house = house.filter(|k| c.env.markets.as_ref().is_some_and(|m| m.house == k.verifying_key().to_bytes()));
         }
         let (mut head, mut last) = (c.genesis.clone(), None);
         if let Some((_, _, _, b)) = &replay.latest_checkpoint {
@@ -424,6 +428,7 @@ impl Sequencer {
             waiting: vec![],
             window: vec![],
             tried: None,
+            thoughts: crate::agent::Thoughts::default(),
             reservations: vec![],
             blind: BTreeMap::new(),
             queue: VecDeque::new(),
@@ -523,9 +528,13 @@ impl Sequencer {
 
     // --- Taking requests ---
 
-    pub(super) fn submit(&mut self, c: &mut Common, req_id: u64, a: MempoolAction) -> Result<Effects, String> {
+    pub(super) fn submit(&mut self, c: &mut Common, req_id: u64, mut a: MempoolAction) -> Result<Effects, String> {
         if self.queue.len() >= MOST_WAITING {
             return Ok(vec![reply(req_id, Err("the desk is full: try again".into()))]);
+        }
+        c.know_draw(self.head.seq);
+        if let Err(e) = self.thoughts.add(&c.env, &self.head, &mut a) {
+            return Ok(vec![reply(req_id, Err(e))]);
         }
         let mut out = vec![];
         // The faucet's payments are made by whoever has its key. All else goes to every producer.
@@ -698,7 +707,17 @@ impl Sequencer {
         let at_risk = draft.at_risk(&action);
         draft.offer(&mut c.env, PublicItem { action: action.clone(), seed_hex })?;
         let promised = self.promise(at_risk);
+        let hall = matches!(action, MempoolAction::Market { act: MarketAct::Basket { .. } });
         self.waiting.push(Waiting { req_id, action, item: Some(item), at_risk, promised, desk });
+        // The house answers the order in the same batch. What it cannot do now it does at the next one.
+        while let Some(action) = self.draft.as_ref().filter(|_| hall).and_then(|d| d.house_next(&c.env)) {
+            let draft = self.draft.as_mut().ok_or("no draft")?;
+            let item = draft.items().len();
+            if draft.offer(&mut c.env, PublicItem { action: action.clone(), seed_hex: None }).is_err() {
+                break;
+            }
+            self.waiting.push(Waiting { req_id: None, action, item: Some(item), at_risk: 0, promised: false, desk: true });
+        }
         Ok(())
     }
 

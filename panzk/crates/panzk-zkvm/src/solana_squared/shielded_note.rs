@@ -154,6 +154,11 @@ pub fn exit_binding(scope: &Hash, to: &Root, lamports: u64, fee: u64) -> Hash {
     hash32(b"solana-squared.shielded-exit/v1", &[scope, &bytes(to), &lamports.to_le_bytes(), &fee.to_le_bytes()])
 }
 
+/// What a payment to other accounts of the ledger is bound to: the transaction, which names them, and all that goes out of the notes.
+pub fn pay_binding(scope: &Hash, tx: &Root, out: u64) -> Hash {
+    hash32(b"solana-squared.shielded-pay/v1", &[scope, &bytes(tx), &out.to_le_bytes()])
+}
+
 // --- Notes ---
 
 /// A note and what spends it.

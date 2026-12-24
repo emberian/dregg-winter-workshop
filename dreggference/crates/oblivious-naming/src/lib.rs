@@ -3710,6 +3710,7 @@ mod attested;
 #[cfg(feature = "attested")]
 pub use attested::*;
 pub mod job;
+pub mod kept;
 pub mod ledger;
 pub mod mail;
 mod persistence;

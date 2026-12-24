@@ -23,14 +23,16 @@ use panzk_zkvm::solana_squared::agent;
 use panzk_zkvm::solana_squared::blind_seq::{
     self, Ballot, BlindBatch, Lane, Phase, Registration, Reservation, Round, Seal, SealedOrder, Tick, Vote,
 };
+use panzk_zkvm::solana_squared::collection::{CollectionKey, CollectionLeg};
+use panzk_zkvm::solana_squared::agile;
 use panzk_zkvm::solana_squared::bounty;
-use panzk_zkvm::solana_squared::evidence::{Aside, Exit, Proof, SolanaProof, VkDesc};
+use panzk_zkvm::solana_squared::evidence::{Aside, Exit, Proof, SolanaProof, StepProof, VkDesc};
 use panzk_zkvm::solana_squared::fission::{Ask, Filled, Order as FissionOrder, PoolKey, PoolLeg, Rate, Terms as PoolTerms};
 use panzk_zkvm::solana_squared::operator;
 use panzk_zkvm::solana_squared::private_l3::{HiddenCall, HiddenRun, Pays, PrivateLeg};
 use panzk_zkvm::solana_squared::routed_nullifiers::{RoutedVerifier, spend_from_bytes, spend_to_bytes};
 use panzk_zkvm::solana_squared::shielded_amm::{
-    Buy, Frontier, Hash, Op as ShieldedOp, Opening as TxOpening, Routed, SLOTS, ShieldedKey, ShieldedLeg, Spend, Swap as ShieldedSwap, View as ShieldedView, WayOut,
+    ANCHORS, Buy, Frontier, Hash, Op as ShieldedOp, Opening as TxOpening, Routed, SLOTS, ShieldedKey, ShieldedLeg, Spend, Swap as ShieldedSwap, View as ShieldedView, WayOut,
 };
 use panzk_zkvm::solana_squared::step::stuck::StuckProof;
 use panzk_zkvm::solana_squared::step::claims::{Claim, ClaimBundle, EvItem};
@@ -838,11 +840,14 @@ pub fn read_shielded_key(r: &mut BinReader<'_>) -> Option<ShieldedKey> {
 
 /// The largest code of a circuit that a contract may have.
 pub const MOST_CIRCUIT: usize = 1 << 14;
+/// The largest move of an account whose verifier can be replaced: two certificates.
+pub const MOST_VERIFIER: usize = 16 << 20;
 
 pub fn write_bounty_terms(w: &mut BinWriter, t: &bounty::Terms) {
     w.fixed(&t.owner);
     [t.floor.unit, t.floor.count, t.reward].into_iter().for_each(|n| w.u64(n));
     [&t.genesis, &t.admits, &t.ratchets].into_iter().for_each(|d| w.fixed(d));
+    w.u64(t.number);
 }
 
 pub fn read_bounty_terms(r: &mut BinReader<'_>) -> Option<bounty::Terms> {
@@ -853,12 +858,16 @@ pub fn read_bounty_terms(r: &mut BinReader<'_>) -> Option<bounty::Terms> {
         genesis: r.fixed()?,
         admits: r.fixed()?,
         ratchets: r.fixed()?,
+        number: r.u64()?,
     })
 }
 
 fn read_circuit(r: &mut BinReader<'_>) -> Option<CircuitDesc> {
     CircuitDesc::from_code(r.slice(MOST_CIRCUIT)?)
 }
+
+/// The largest leg of an agent: its mind, 48 letters in the inbox, 48 in the cut and 48 payments, of 64 words each, and a move with a brain's proof.
+pub const MOST_AGENT: usize = 1 << 20;
 
 pub fn write_contract(w: &mut BinWriter, c: &bounty::Contract) {
     w.bytes(&c.circuit.code());
@@ -869,8 +878,6 @@ pub fn read_contract(r: &mut BinReader<'_>) -> Option<bounty::Contract> {
     Some(bounty::Contract { circuit: read_circuit(r)?, released: r.u64()?, principal: r.u64()?, bounty: r.u64()? })
 }
 
-/// The largest leg of an agent: its mind, 48 letters in the inbox, 48 in the cut and 48 payments, of 64 words each, and a move.
-pub const MOST_AGENT: usize = 1 << 17;
 
 pub fn write_vk_desc(w: &mut BinWriter, d: &VkDesc) -> Result<(), String> {
     match d {
@@ -902,9 +909,21 @@ pub fn write_vk_desc(w: &mut BinWriter, d: &VkDesc) -> Result<(), String> {
             w.u8(5);
             write_shielded_key(w, sk);
         }
+        VkDesc::Collection(key) => {
+            w.u8(20);
+            w.bytes(key.name.as_bytes());
+            w.fixed(&key.piece);
+            w.fixed(&key.moving);
+        }
         VkDesc::PrivateStep(chain) => {
             w.u8(6);
             w.fixed(chain);
+        }
+        VkDesc::Agile(t) => {
+            w.u8(22);
+            let mut b = Vec::new();
+            t.write(&mut b);
+            w.bytes(&b);
         }
         VkDesc::Bounty(t) => {
             w.u8(7);
@@ -936,8 +955,13 @@ pub fn read_vk_desc(r: &mut BinReader<'_>) -> Option<VkDesc> {
         4 => VkDesc::FissionedPool(read_pool_key(r)?),
         5 => VkDesc::Shielded(read_shielded_key(r)?),
         6 => VkDesc::PrivateStep(r.fixed::<50>()?),
+        20 => VkDesc::Collection(CollectionKey { name: String::from_utf8(r.vec(64)?).ok()?, piece: r.fixed()?, moving: r.fixed()? }),
         8 => VkDesc::Agent(agent::Terms::from_bytes(r.slice(1 << 8)?)?),
         7 => VkDesc::Bounty(read_bounty_terms(r)?),
+        22 => {
+            let mut b = r.slice(1 << 14)?;
+            VkDesc::Agile(Box::new(agile::Terms::read(&mut b).filter(|_| b.is_empty())?))
+        }
         _ => return None,
     })
 }
@@ -1017,6 +1041,10 @@ fn read_sparse(r: &mut BinReader<'_>) -> Option<Vec<u8>> {
     }
     Some(b)
 }
+
+/// The tag of a message's evidence, and of what is written before one that brings accounts up out of a child.
+const MESSAGE: u8 = 7;
+const BROUGHT: u8 = 14;
 
 pub fn write_claim_proof(w: &mut BinWriter, p: &Proof, prior_shielded_leaves: &[Hash]) -> Result<(), String> {
     match p {
@@ -1130,6 +1158,17 @@ pub fn write_claim_proof(w: &mut BinWriter, p: &Proof, prior_shielded_leaves: &[
                     w.u64(*fee);
                     w.root(salt);
                 }
+                ShieldedOp::Pay { spend, out, salt, opening } => {
+                    if !opening.exits.is_empty() {
+                        return Err("a payment inside the ledger that leaves it".into());
+                    }
+                    w.u8(5);
+                    w.bytes(&spend.to_bytes());
+                    w.u64(*out);
+                    w.root(salt);
+                    w.u32(opening.keys.len() as u32);
+                    opening.keys.iter().for_each(|k| w.root(k));
+                }
                 ShieldedOp::Renew { spend, salt } => {
                     w.u8(4);
                     w.bytes(&spend.to_bytes());
@@ -1175,9 +1214,18 @@ pub fn write_claim_proof(w: &mut BinWriter, p: &Proof, prior_shielded_leaves: &[
             w.u64(pl.nonce);
             write_tx_opening(w, &pl.opening);
         }
-        // A message with its accounts as they were: whoever reads this runs it.
-        Proof::Solana(p) if p.steps.is_none() && p.runs.is_empty() && p.aside.brought.is_empty() => {
-            w.u8(7);
+        // A message with its accounts as they were: whoever reads this runs it. First what comes up out of a child by it, if anything does.
+        Proof::Solana(p) if p.steps.is_none() && p.runs.is_empty() => {
+            if !p.aside.brought.is_empty() {
+                w.u8(BROUGHT);
+                w.u32(p.aside.brought.len() as u32);
+                for (k, (owner, data)) in &p.aside.brought {
+                    w.fixed(k);
+                    w.fixed(owner);
+                    w.bytes(data);
+                }
+            }
+            w.u8(MESSAGE);
             w.bytes(&p.message);
             w.bytes(p.signatures.as_flattened());
             w.u32(p.before.len() as u32);
@@ -1189,6 +1237,10 @@ pub fn write_claim_proof(w: &mut BinWriter, p: &Proof, prior_shielded_leaves: &[
                 w.bytes(&a.data);
                 w.opt(p.aside.marks.get(&a.pubkey), |w, m| w.u64(*m));
             }
+        }
+        Proof::Collection(l) => {
+            w.u8(20);
+            w.bytes(&l.to_bytes());
         }
         Proof::Lane(l) => {
             w.u8(11);
@@ -1205,6 +1257,33 @@ pub fn write_claim_proof(w: &mut BinWriter, p: &Proof, prior_shielded_leaves: &[
             w.u32(p.paths.len() as u32);
             p.paths.iter().for_each(|b| w.bytes(b));
             w.u32(p.input as u32);
+        }
+        Proof::Agile(l) => {
+            w.u8(22);
+            w.bytes(&l.to_bytes());
+        }
+        Proof::AgileFirst(l) => {
+            w.u8(23);
+            w.bytes(&l.to_bytes());
+        }
+        Proof::Step(p) => {
+            w.u8(13);
+            w.fixed(&p.chain);
+            w.bytes(&p.message);
+            w.u32(p.called.len() as u32);
+            p.called.iter().for_each(|k| w.root(k));
+            write_batch_zk(w, &p.batch);
+            if p.claims.pq.is_some() {
+                return Err("a child's batch with stripped legs".into());
+            }
+            w.u32(p.claims.proofs.len() as u32);
+            for c in &p.claims.proofs {
+                // The child's claims are of its messages alone, so there is nothing of a child in them.
+                if !matches!(c, Proof::Solana(_)) {
+                    return Err("a child's claim that is no message's".into());
+                }
+                write_claim_proof(w, c, &[])?;
+            }
         }
         Proof::Bounty(l) => {
             w.u8(9);
@@ -1233,7 +1312,13 @@ pub fn write_claim_proof(w: &mut BinWriter, p: &Proof, prior_shielded_leaves: &[
             w.u8(10);
             w.bytes(&l.to_bytes());
         }
-        other => return Err(format!("unsupported Proof wire variant: {other:?}")),
+        // The accounts of the other venues.
+        other => {
+            w.u8(40);
+            if !crate::markets::write_proof(w, other) {
+                return Err(format!("unsupported Proof wire variant: {other:?}"));
+            }
+        }
     }
     Ok(())
 }
@@ -1278,6 +1363,15 @@ impl AcrossLeg {
 
 pub fn read_claim_proof(r: &mut BinReader<'_>) -> Option<Proof> {
     Some(match r.u8()? {
+        13 => {
+            let (chain, message) = (r.fixed()?, r.vec(65_536)?);
+            let called = (0..r.u32().filter(|n| *n <= 64)?).map(|_| r.root()).collect::<Option<_>>()?;
+            let batch = read_batch_zk(r)?;
+            // A message's evidence alone, so that nothing nests.
+            let one = |r: &mut BinReader<'_>| if r.0.first() == Some(&MESSAGE) { read_claim_proof(r) } else { None };
+            let proofs = (0..r.u32().filter(|n| *n <= 4_096)?).map(|_| one(r)).collect::<Option<_>>()?;
+            Proof::Step(Box::new(StepProof { chain, message, called, batch, claims: ClaimBundle { proofs, pq: None } }))
+        }
         11 => Proof::Lane(Box::new(LaneLeg::from_bytes(r.slice(MOST_ACROSS)?)?)),
         12 => Proof::Book(Box::new(BookLeg::from_bytes(r.slice(MOST_ACROSS)?)?)),
         0 => Proof::Signed {
@@ -1332,7 +1426,7 @@ pub fn read_claim_proof(r: &mut BinReader<'_>) -> Option<Proof> {
                 notes.push(&r.fixed::<32>()?)?;
             }
             let n_anc = r.u32()? as usize;
-            if n_anc > 128 {
+            if n_anc > ANCHORS {
                 return None;
             }
             let anchors = (0..n_anc).map(|_| r.fixed::<32>()).collect::<Option<Vec<_>>>()?;
@@ -1417,11 +1511,17 @@ pub fn read_claim_proof(r: &mut BinReader<'_>) -> Option<Proof> {
                     fee: r.u64()?,
                     salt: r.root()?,
                 },
+                5 => {
+                    let (spend, out, salt, n) = (Box::new(Spend::from_bytes(r.slice(8 << 20)?)?), r.u64()?, r.root()?, r.u32()?);
+                    let keys = (0..n).map(|_| r.root()).collect::<Option<_>>()?;
+                    ShieldedOp::Pay { spend, out, salt, opening: TxOpening { exits: vec![], keys } }
+                }
                 4 => ShieldedOp::Renew { spend: Box::new(Spend::from_bytes(r.slice(8 << 20)?)?), salt: r.root()? },
                 _ => return None,
             };
             Proof::Shielded(Box::new(ShieldedLeg { key, before, op, routed }))
         }
+        20 => Proof::Collection(Box::new(CollectionLeg::from_bytes(r.slice(4 << 20)?)?)),
         6 => {
             let chain = r.fixed::<50>()?;
             let batch = HiddenBatch {
@@ -1481,7 +1581,17 @@ pub fn read_claim_proof(r: &mut BinReader<'_>) -> Option<Proof> {
                 opening,
             }))
         }
-        7 => {
+        BROUGHT => {
+            let n = r.u32().filter(|n| (1..=64).contains(n))?;
+            let brought: BTreeMap<_, _> = (0..n).map(|_| Some((r.fixed()?, (r.fixed()?, r.vec(16 << 20)?)))).collect::<Option<_>>()?;
+            if brought.len() != n as usize || r.0.first() != Some(&MESSAGE) {
+                return None;
+            }
+            let Proof::Solana(mut p) = read_claim_proof(r)? else { return None };
+            p.aside.brought = brought;
+            Proof::Solana(p)
+        }
+        MESSAGE => {
             let message = r.vec(1 << 16)?;
             let (signatures, rest) = r.slice(1 << 16)?.as_chunks::<64>();
             let signatures = rest.is_empty().then(|| signatures.to_vec())?;
@@ -1504,6 +1614,8 @@ pub fn read_claim_proof(r: &mut BinReader<'_>) -> Option<Proof> {
             }
             Proof::Stuck(Box::new(StuckProof { data, message, accounts, paths, input: Some(r.u32()? as usize).filter(|n| *n <= MOST_SPARSE)? }))
         }
+        22 => Proof::Agile(Box::new(agile::AgileLeg::from_bytes(r.slice(MOST_VERIFIER)?)?)),
+        23 => Proof::AgileFirst(Box::new(agile::First::from_bytes(r.slice(MOST_VERIFIER)?)?)),
         9 => Proof::Bounty(Box::new(bounty::BountyLeg {
             terms: read_bounty_terms(r)?,
             before: read_contract(r)?,
@@ -1514,6 +1626,7 @@ pub fn read_claim_proof(r: &mut BinReader<'_>) -> Option<Proof> {
                 _ => return None,
             },
         })),
+        40 => crate::markets::read_proof(r)?,
         _ => return None,
     })
 }
@@ -1603,6 +1716,20 @@ pub struct ShieldedRecordWire {
     pub sealed_hex: Option<String>,
 }
 
+/// A Solana message with its signatures.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SignedMessage {
+    pub message_hex: String,
+    pub signatures_hex: Vec<String>,
+}
+
+impl SignedMessage {
+    pub fn read(&self) -> Result<(Vec<u8>, Vec<[u8; 64]>), String> {
+        let signatures = self.signatures_hex.iter().map(|s| crate::config::decode_hex_exact("a signature", s)).collect::<Result<_, _>>()?;
+        Ok((crate::book::unhex("a message", &self.message_hex)?, signatures))
+    }
+}
+
 /// Mempool submission accepted by the Sequencer / Desk over HTTP/JSON-RPC or WebSocket.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -1663,6 +1790,12 @@ pub enum MempoolAction {
         until: u64,
         signature_hex: String,
     },
+    /// Register a handle or change what it says: `oblivious_naming::ZeroRevealTx::to_bytes`. Nothing in it says which handle.
+    Name { tx_hex: String },
+    /// Leave a sealed payment link for the holder of a payment address (`oblivious_naming::mail`).
+    NameLetter { envelope_hex: String },
+    /// Mint a generative piece in the ledger's studio, or hand one on: `collection::Given::to_bytes`.
+    Piece { given_hex: String },
     /// Request devnet faucet notes to a diversified ML-KEM payment address (`Cipherclerk`).
     ShieldedFaucet {
         payment_address_hex: String,
@@ -1702,6 +1835,18 @@ pub enum MempoolAction {
         funder_signer_pubkey_hex: Option<String>,
         private_leg_wire_hex: String,
     },
+    /// Settle a batch of a child of this ledger ([`crate::child`]), by a message here that sends accounts down to it or takes them up.
+    SettleChild {
+        child: u32,
+        #[serde(flatten)]
+        above: SignedMessage,
+        /// The accounts that go down, in the message's order: the program of each, and its data.
+        arrivals: Vec<[String; 2]>,
+        /// The child's own messages, which run after those arrive.
+        calls: Vec<SignedMessage>,
+        /// The proof of the child's batch: [`write_batch_zk`].
+        batch_hex: String,
+    },
     /// Create a `.zolean` floor-protected treasury (`VaultFloor`), at the address of its key and its floor.
     TreasuryCreate {
         owner_pubkey_hex: String,
@@ -1728,14 +1873,36 @@ pub enum MempoolAction {
         statement_words: Option<Vec<u64>>,
         zolean_cert_hex: Option<String>,
     },
+    /// Make an account whose verifier can be replaced ([`agile`]), at the address of its terms.
+    AgileCreate {
+        /// [`agile::First::to_bytes`].
+        first_hex: String,
+    },
+    /// Make a move of one. What it gains comes from the account `other`, and what it loses goes to `exits` on L1 and the rest to `other`. Of the
+    /// two legs the one that gives lamports is first.
+    AgileMove {
+        address_hex: String,
+        salt: Root,
+        /// [`agile::Move::to_bytes`].
+        move_hex: String,
+        #[serde(default)]
+        exits: Vec<(String, u64)>,
+        #[serde(default)]
+        fee: u64,
+        #[serde(default)]
+        other: Option<Root>,
+        #[serde(default)]
+        other_new_commitment: Root,
+        #[serde(default)]
+        auth_hex: String,
+        #[serde(default)]
+        signer_pubkey_hex: Option<String>,
+    },
     /// Make a contract that pays whoever makes its circuit cheaper ([`bounty`]), at the address of its terms, on the certificate that its first
     /// circuit is admitted for the floor in them.
     BountyCreate {
         /// [`write_bounty_terms`].
         terms_hex: String,
-        /// Contracts with the same terms are told apart by it.
-        #[serde(default)]
-        number: u64,
         circuit_code_hex: String,
         statement_words: Vec<u64>,
         zolean_cert_hex: String,
@@ -1780,6 +1947,9 @@ pub enum MempoolAction {
         /// [`agent::Terms::to_bytes`] and [`agent::Mind::to_bytes`].
         terms_hex: String,
         mind_hex: String,
+        /// The brain that the mind is the key of, if the network does not know it yet.
+        #[serde(default)]
+        brain: Option<BrainWire>,
         /// Agents that are the same are told apart by it.
         #[serde(default)]
         number: u64,
@@ -1793,6 +1963,8 @@ pub enum MempoolAction {
         #[serde(default)]
         with: Option<AgentParty>,
     },
+    /// Something on the concentrated pool, an order book or the hall of baskets.
+    Market { act: crate::markets::MarketAct },
     /// Run a legacy Solana message, made for this ledger (`evidence::message`), on the accounts that came down to it.
     Message {
         message_hex: String,
@@ -1809,12 +1981,27 @@ pub enum AgentAct {
     Mail { words: Vec<u64>, fee: u64 },
     Fund { lamports: u64 },
     Cut,
-    /// Make the episode. The other account has the reward.
-    Crank,
+    /// Make the episode. The other account has the reward. Of a brain's thought `shown_hex` has the words and the proof ([`agent::Shown::to_bytes`]); a producer that has the brain
+    /// adds them where they are left out.
+    Crank {
+        #[serde(default)]
+        shown_hex: Option<String>,
+    },
+    /// End an episode that nobody proved in time.
+    Pass,
+    /// The call that the payment at this place is for was answered, as this shows ([`agent::call::Call::with`]). The other account is paid.
+    Fulfil { place: u64, words: Vec<u64>, receipt_hex: String },
     /// Have the payment at this place leave, for the other account if it is one here.
     Collect { place: u64 },
     Lapse { place: u64 },
     Adopt { mind_hex: String },
+}
+
+/// A brain of agents ([`agent::Brain::load`]): its circuit, and the order in which a keeper runs it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BrainWire {
+    pub slbc_hex: String,
+    pub slrn_hex: String,
 }
 
 /// The other account of an agent's move, and its holder's word for the transaction.
@@ -2171,6 +2358,9 @@ pub enum RpcRequest {
     GetDeskState,
     /// `POST /quote { sell, amount }`.
     QuoteAmm { sell: bool, amount: u64 },
+    /// The other venues, and what an order there would come to.
+    GetMarkets,
+    QuoteMarket { of: crate::markets::MarketQuote },
     /// Submit any [`MempoolAction`] to the Sequencer / Gateway.
     SubmitAction { action: MempoolAction },
     /// Fetch published ticket keys for `(seq, round, ticket)` across all committee members so clients can `blind_seq::seal`.
@@ -2179,11 +2369,26 @@ pub enum RpcRequest {
     GetSlotColumns,
     /// Fetch verified `step::settle::LightProof` (handoffs + header + committee cert + 144 B ZODA sample + Merkle `Opening`) for `account_key`.
     GetAccountLightProof { account_key: Root },
+    /// `GET /child/<number>`: a child of this ledger with all of its state ([`crate::child::Kept::told`]).
+    GetChild { child: u32 },
     /// `GET /light/certified/<number>/<account>`: a statement of the stakers with its certificate, and the account in the state that it is of. Whoever is in a step across
     /// instances keeps these from the step's beginning on: they are what it shows the others.
     GetCertifiedAccount { number: u64, account_key: Root },
     /// `GET /light/batch/<seq>`: a certified batch with what it pays, for the calls on L1 that claim it.
     GetBatch { seq: u64 },
+    /// `GET /names`: the directory's root and letters' chain, with the account whose state they are, shown as by [`RpcRequest::GetAccountLightProof`].
+    /// With `whole`, the directory too.
+    GetNames { whole: bool },
+    /// `GET /names/letters/<from>`: the letters that are kept, from that number on.
+    GetLetters { from: u64 },
+    /// `GET /studio`: the studio's commitment, with the account whose state it is in. With `whole`, its pieces too.
+    GetStudio { whole: bool },
+    /// What the identity of an account asks of a verifier, and whether the certificate shows it. Changes nothing. With no address the identity is a wallet's.
+    JudgeVerifier {
+        address_hex: Option<String>,
+        verifier_hex: String,
+        zolean_cert_hex: String,
+    },
     /// What the statement of an improvement asks of a circuit offered to a contract, and whether the certificate shows it. Changes nothing.
     JudgeImprovement {
         address_hex: String,
