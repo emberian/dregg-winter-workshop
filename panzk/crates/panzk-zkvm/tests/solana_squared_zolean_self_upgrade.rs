@@ -61,7 +61,7 @@ fn a_treasury_replaces_its_own_key() {
         "claim 1: a proof of another floor or key",
         "claim 1: the circuit is not admitted for the floor",
         "claim 1: Statement(",
-        "claim 1: Proof(",
+        "claim 1: Checked(\"Proof(",
         "claim 1: the circuit is not admitted for the floor",
         "claim 0: a key's consent",
         "claim 0: a proof under another key",
