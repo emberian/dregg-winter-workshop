@@ -55,6 +55,15 @@ frame, solves every witness and checks every hand-off. The columns add one rule 
 | AND rows of the distinct templates | 1,019,221 | 1,195,467 | 1,252,288 | 1,292,549 | 1,536,748 |
 | frames that chain, every witness valid (of 1,642) | 212 | 220 | 220 | 559 | 591 |
 
+The first column is the new emitter's `--basic`. The emitter before it gave 87,403 instances of 27,812 templates with
+1,099,356 public words, 2,857,640 AND rows and 3,311,703 words: it passed over a block whose words are too large to
+read as trees (a 512-bit `mulDiv`), and each node is now read once. By the totals that is 44 instances more. 36 of
+41 sampled transactions are line for line the same in the two; the other five were not looked at one by one.
+
+`evm-census` cuts the runs before any template is made: 60,499 regions by literal jumps alone, 31,480 with guards,
+27,452 with forks, 15,394 with dispatchers. The table has more because a region without a template, or with a large
+one, is cut shorter.
+
 In every column all instances with a template meet `KeyHyp`, and all their hand-offs and memory links hold. 13
 witnesses (14 in the last column) fail, as 13 did before: `EXP` by a word, `BLOCKHASH` and `BLOBHASH` have no circuit.
 
