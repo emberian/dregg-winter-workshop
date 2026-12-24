@@ -678,9 +678,273 @@ theorem weight_closed {k nch : Nat} {cols : Option (Nat × Nat)} {c : CoinsH E} 
     mle (weightH k nch cols c) X.all = combine c.gamma (closedH k nch cols c X S) := by
   rw [mle_weightH hf X.all (by simp [Pt.all, hw, hp, hr]; omega), truthsH_closed hf X hw hp hr S hxi h64]
 
+/-! ## Closed forms as the program has them -/
+
+/-- `Σ_{u < 2^m} β^u eq(l, u) = Π_j ((x_j β^(2^j)) + (1 - x_j))`, the product from the first coordinate. -/
+theorem along_range (β : E) (xv : Nat → E) : ∀ m, sumTo (fun u => mul (ringPow β u) (eqTab ((List.range m).map xv) u)) (2 ^ m) =
+    Dsig.LastProof.prodTo (fun j => add (mul (xv j) (ringPow β (2 ^ j))) (sub one (xv j))) m
+  | 0 => by
+    show add zero (mul one one) = one
+    rw [zero_add, one_mul]
+  | m + 1 => by
+    have hl : ((List.range m).map xv).length = m := by simp
+    have e : ∀ lo hi, lo < 2 ^ m → eqTab ((List.range m).map xv ++ [xv m]) (lo + 2 ^ m * hi) =
+        mul (eqTab ((List.range m).map xv) lo) (eqTab [xv m] hi) := fun lo hi h => by
+      have := eqTab_cat ((List.range m).map xv) [xv m] lo hi (by rw [hl]; exact h)
+      rwa [hl] at this
+    have e0 : ∀ lo, lo < 2 ^ m → eqTab ((List.range m).map xv ++ [xv m]) lo = mul (eqTab ((List.range m).map xv) lo) (sub one (xv m)) :=
+      fun lo h => by
+        have := e lo 0 h
+        rw [Nat.mul_zero, Nat.add_zero] at this
+        rw [this]
+        show mul _ (mul (if 0 % 2 = 1 then _ else _) one) = _
+        rw [mul_one]
+        rfl
+    have e1 : ∀ i, i < 2 ^ m → eqTab ((List.range m).map xv ++ [xv m]) (2 ^ m + i) = mul (eqTab ((List.range m).map xv) i) (xv m) :=
+      fun i h => by
+        have := e i 1 h
+        rw [Nat.mul_one, Nat.add_comm] at this
+        rw [this]
+        show mul _ (mul (if 1 % 2 = 1 then _ else _) one) = _
+        rw [mul_one]
+        rfl
+    have s0 : sumTo (fun lo => mul (ringPow β lo) (eqTab ((List.range m).map xv ++ [xv m]) lo)) (2 ^ m) =
+        mul (sumTo (fun lo => mul (ringPow β lo) (eqTab ((List.range m).map xv) lo)) (2 ^ m)) (sub one (xv m)) := by
+      rw [← sum_mulc]
+      exact sumTo_congr _ fun lo h => by rw [e0 lo h]; field_alg
+    have s1 : sumTo (fun i => mul (ringPow β (2 ^ m + i)) (eqTab ((List.range m).map xv ++ [xv m]) (2 ^ m + i))) (2 ^ m) =
+        mul (sumTo (fun lo => mul (ringPow β lo) (eqTab ((List.range m).map xv) lo)) (2 ^ m)) (mul (xv m) (ringPow β (2 ^ m))) := by
+      rw [← sum_mulc]
+      exact sumTo_congr _ fun i h => by rw [e1 i h, ringPow_add]; field_alg
+    rw [List.range_succ, List.map_append, List.map_singleton, show 2 ^ (m + 1) = 2 ^ m + 2 ^ m by rw [Nat.pow_succ]; omega,
+      sum_split, s0, s1, along_range β xv m]
+    show _ = mul _ (add (mul (xv m) (ringPow β (2 ^ m))) (sub one (xv m)))
+    field_alg
+
+theorem along_prod (β : E) (xv : Nat → E) : along β ((List.range 6).map xv) =
+    Dsig.LastProof.prodTo (fun j => add (mul (xv j) (ringPow β (2 ^ j))) (sub one (xv j))) 6 :=
+  along_range β xv 6
+
+theorem eqPoints_snoc' (a b : E) : ∀ (l l' : List E), l.length = l'.length →
+    eqPoints (l ++ [a]) (l' ++ [b]) = mul (eqPoints l l') (eqBit a b)
+  | [], [], _ => by
+    show mul (eqBit a b) one = mul one (eqBit a b)
+    rw [mul_one, one_mul]
+  | [], _ :: _, h => by simp at h
+  | _ :: _, [], h => by simp at h
+  | x :: xs, y :: ys, h => by
+    show mul (eqBit x y) (eqPoints (xs ++ [a]) (ys ++ [b])) = mul (mul (eqBit x y) (eqPoints xs ys)) (eqBit a b)
+    rw [eqPoints_snoc' a b xs ys (by simpa using h), mul_assoc]
+
+theorem eqPoints_range (f g : Nat → E) : ∀ m, eqPoints ((List.range m).map f) ((List.range m).map g) =
+    Dsig.LastProof.prodTo (fun i => eqBit (f i) (g i)) m
+  | 0 => rfl
+  | m + 1 => by
+    rw [List.range_succ, List.map_append, List.map_append, List.map_singleton, List.map_singleton,
+      eqPoints_snoc' _ _ _ _ (by simp), eqPoints_range f g m]
+    rfl
+
+/-! ## The hashing's reads one by one -/
+
+section Reads
+variable (X : Pt E) (zw zp : List E)
+
+/-- The word's part of a read whose word is `f b`. -/
+def wordW (f : Nat → Nat) : E := mle (fun b => eqTab X.w (f b)) zw
+
+/-- `rho`'s turn of lane `s`. -/
+def rhoT (s : Nat) : Nat := (Dsig.Emit.MlDsa.keccakRho.getD s 0).toNat % 64
+
+/-- Lane `s` of the state after theta, turned by rho, at the point: `eq(xw, s)` by its turned place's part. -/
+def laneG (s : Nat) : E := mul (eqTab X.w s) (turned X.p zp (rhoT s))
+
+/-- Chi's read `i` of the lane `lane b`. -/
+def chiW (i : Nat) (lane : Nat → Nat) : E := mle (fun b => laneG X zp (Dsig.Emit.MlDsa.piSrc (chiLane i (lane b)))) zw
+
+/-- The place's part of a read of word 31 at a place of the word `q b`. -/
+def fixW (q : Nat → Nat) : E := mle (fun b => eqTab X.p (q b)) zw
+
+theorem readWP_sep (m : Move) (A P : Nat → Nat) (hA : ∀ b, m.word b = A b) (hP : ∀ b u, m.place b u = P u) :
+    readWP X zw zp m = mul (wordW X zw A) (placeW X.p zp P) := by
+  rw [readWP_eq]
+  unfold wordW
+  rw [← mle_scale_right]
+  exact mle_congr zw fun b _ => by simp only [hA, hP]; rfl
+
+theorem readWP_fixed (m : Move) (A Q : Nat → Nat) (hA : ∀ b, m.word b = A b) (hP : ∀ b u, m.place b u = Q b) :
+    readWP X zw zp m = mle (fun b => mul (eqTab X.w (A b)) (eqTab X.p (Q b))) zw := by
+  rw [readWP_eq]
+  exact mle_congr zw fun b _ => by simp only [hA, hP]; rw [mle_const]
+
+theorem readWP_chi (hzp : zp.length = 6) (up i : Nat) (lane : Nat → Nat) :
+    readWP X zw zp (chiMove up lane i) = chiW X zw zp i lane := by
+  rw [readWP_eq]
+  unfold chiW laneG
+  refine mle_congr zw fun b _ => ?_
+  show mul (eqTab X.w (Dsig.Emit.MlDsa.piSrc (chiLane i (lane b))))
+    (placeW X.p zp (fun u => (u + 64 - rhoT (Dsig.Emit.MlDsa.piSrc (chiLane i (lane b)))) % 64)) = _
+  rw [placeW_turn X.p zp hzp (rhoT _) (Nat.mod_lt _ (by decide))]
+
+/-- **Each read's word's and place's part**, in closed form. -/
+def readV : Nat → E
+  | 0 => mul (mle (eqTab zw) X.w) (mle (eqTab zp) X.p)
+  | 1 => mul (mle (eqTab zw) X.w) (mle (eqTab zp) X.p)
+  | 2 => mul (mle (eqTab zw) X.w) (mle (eqTab zp) X.p)
+  | 3 => mul (wordW X zw fun b => b % 5 + 5 * 1) (mle (eqTab zp) X.p)
+  | 4 => mul (wordW X zw fun b => b % 5 + 5 * 2) (mle (eqTab zp) X.p)
+  | 5 => mul (wordW X zw fun b => b % 5 + 5 * 3) (mle (eqTab zp) X.p)
+  | 6 => mul (wordW X zw fun b => b % 5 + 5 * 4) (mle (eqTab zp) X.p)
+  | 7 => mul (wordW X zw fun b => b % 5 + 5 * 2) (mle (eqTab zp) X.p)
+  | 8 => mul (wordW X zw fun b => (b + 4) % 5) (mle (eqTab zp) X.p)
+  | 9 => mul (wordW X zw fun b => (b + 1) % 5) (turned X.p zp 1)
+  | 10 => mul (wordW X zw fun b => b % 5 + 5 * 1) (mle (eqTab zp) X.p)
+  | 11 => chiW X zw zp 0 (fun b => b % 25)
+  | 12 => chiW X zw zp 1 (fun b => b % 25)
+  | 13 => chiW X zw zp 2 (fun b => b % 25)
+  | 14 => chiW X zw zp 0 (fun b => b % 5 + 5 * 1)
+  | 15 => chiW X zw zp 1 (fun b => b % 5 + 5 * 1)
+  | 16 => chiW X zw zp 2 (fun b => b % 5 + 5 * 1)
+  | 17 => chiW X zw zp 0 (fun b => b % 5 + 5 * 2)
+  | 18 => chiW X zw zp 1 (fun b => b % 5 + 5 * 2)
+  | 19 => chiW X zw zp 2 (fun b => b % 5 + 5 * 2)
+  | 20 => chiW X zw zp 0 (fun b => b % 5 + 5 * 3)
+  | 21 => chiW X zw zp 1 (fun b => b % 5 + 5 * 3)
+  | 22 => chiW X zw zp 2 (fun b => b % 5 + 5 * 3)
+  | 23 => chiW X zw zp 0 (fun b => b % 5 + 5 * 4)
+  | 24 => chiW X zw zp 1 (fun b => b % 5 + 5 * 4)
+  | 25 => chiW X zw zp 2 (fun b => b % 5 + 5 * 4)
+  | 26 => mul (eqTab X.w 25) (mle (eqTab zp) X.p)
+  | 27 => mul (eqTab X.w 27) (mle (eqTab zp) X.p)
+  | 28 => chiW X zw zp 0 (fun b => b % 25)
+  | 29 => chiW X zw zp 1 (fun b => b % 25)
+  | 30 => chiW X zw zp 2 (fun b => b % 25)
+  | 31 => mul (eqTab X.w 25) (mle (eqTab zp) X.p)
+  | 32 => mul (eqTab X.w 31) (eqTab X.p 25)
+  | 33 => mul (eqTab X.w 31) (fixW X zw fun b => 8 + b)
+  | 34 => mul (eqTab X.w 31) (fixW X zw fun b => 32 + b)
+  | 35 => mul (eqTab X.w 31) (eqTab X.p 3)
+  | 36 => mul (eqTab X.w 31) (eqTab X.p 4)
+  | 37 => mul (eqTab X.w 31) (eqTab X.p 5)
+  | 38 => mul (eqTab X.w 31) (eqTab X.p 6)
+  | 39 => mul (eqTab X.w 31) (eqTab X.p 26)
+  | 40 => mul (eqTab X.w 31) (eqTab X.p 27)
+  | 41 => mul (eqTab X.w 31) (eqTab X.p 28)
+  | _ => zero
+
+theorem wordW_id (hw : X.w.length = 5) (hzw : zw.length = 5) : wordW X zw (fun b => b) = mle (eqTab zw) X.w :=
+  mle_eqTab_comm _ _ (by rw [hw, hzw])
+
+theorem wordW_const (c : Nat) : wordW X zw (fun _ => c) = eqTab X.w c := mle_const _ _
+
+theorem readWP_val (hw : X.w.length = 5) (hp : X.p.length = 6) (hzw : zw.length = 5) (hzp : zp.length = 6) :
+    ∀ j, j < 42 → readWP X zw zp (hashRead j) = readV X zw zp j := by
+  have sid : ∀ (A : Nat → Nat) (m : Move), (∀ b, m.word b = A b) → (∀ b u, m.place b u = u) →
+      readWP X zw zp m = mul (wordW X zw A) (mle (eqTab zp) X.p) := fun A m hA hP => by
+    rw [readWP_sep X zw zp m A (fun u => u) hA hP, placeW_id X.p zp hzp hp]
+  have sfix : ∀ (c : Nat) (m : Move), (∀ b, m.word b = 31) → (∀ b u, m.place b u = c) →
+      readWP X zw zp m = mul (eqTab X.w 31) (eqTab X.p c) := fun c m hA hP => by
+    rw [readWP_fixed X zw zp m (fun _ => 31) (fun _ => c) hA hP, mle_const]
+  have sfixb : ∀ (q : Nat → Nat) (m : Move), (∀ b, m.word b = 31) → (∀ b u, m.place b u = q b) →
+      readWP X zw zp m = mul (eqTab X.w 31) (fixW X zw q) := fun q m hA hP => by
+    rw [readWP_fixed X zw zp m (fun _ => 31) q hA hP]
+    exact mle_scale _ _ _
+  intro j hj
+  exact match j, hj with
+  | 0, _ => by rw [sid (fun b => b) _ (fun _ => rfl) (fun _ _ => rfl), wordW_id X zw hw hzw]; rfl
+  | 1, _ => by rw [sid (fun b => b) _ (fun _ => rfl) (fun _ _ => rfl), wordW_id X zw hw hzw]; rfl
+  | 2, _ => by rw [sid (fun b => b) _ (fun _ => rfl) (fun _ _ => rfl), wordW_id X zw hw hzw]; rfl
+  | 3, _ => sid _ _ (fun _ => rfl) (fun _ _ => rfl)
+  | 4, _ => sid _ _ (fun _ => rfl) (fun _ _ => rfl)
+  | 5, _ => sid _ _ (fun _ => rfl) (fun _ _ => rfl)
+  | 6, _ => sid _ _ (fun _ => rfl) (fun _ _ => rfl)
+  | 7, _ => sid _ _ (fun b => show 10 + b % 5 = b % 5 + 5 * 2 by omega) (fun _ _ => rfl)
+  | 8, _ => sid _ _ (fun _ => rfl) (fun _ _ => rfl)
+  | 9, _ => by rw [readWP_sep X zw zp _ (fun b => (b + 1) % 5) (fun u => (u + 64 - 1) % 64) (fun _ => rfl) (fun _ _ => rfl), placeW_turn X.p zp hzp 1 (by decide)]; rfl
+  | 10, _ => sid _ _ (fun b => show 5 + b % 5 = b % 5 + 5 * 1 by omega) (fun _ _ => rfl)
+  | 11, _ => readWP_chi X zw zp hzp _ _ _
+  | 12, _ => readWP_chi X zw zp hzp _ _ _
+  | 13, _ => readWP_chi X zw zp hzp _ _ _
+  | 14, _ => readWP_chi X zw zp hzp _ _ _
+  | 15, _ => readWP_chi X zw zp hzp _ _ _
+  | 16, _ => readWP_chi X zw zp hzp _ _ _
+  | 17, _ => readWP_chi X zw zp hzp _ _ _
+  | 18, _ => readWP_chi X zw zp hzp _ _ _
+  | 19, _ => readWP_chi X zw zp hzp _ _ _
+  | 20, _ => readWP_chi X zw zp hzp _ _ _
+  | 21, _ => readWP_chi X zw zp hzp _ _ _
+  | 22, _ => readWP_chi X zw zp hzp _ _ _
+  | 23, _ => readWP_chi X zw zp hzp _ _ _
+  | 24, _ => readWP_chi X zw zp hzp _ _ _
+  | 25, _ => readWP_chi X zw zp hzp _ _ _
+  | 26, _ => by rw [sid (fun _ => 25) _ (fun _ => rfl) (fun _ _ => rfl), wordW_const]; rfl
+  | 27, _ => by rw [sid (fun _ => 27) _ (fun _ => rfl) (fun _ _ => rfl), wordW_const]; rfl
+  | 28, _ => readWP_chi X zw zp hzp _ _ _
+  | 29, _ => readWP_chi X zw zp hzp _ _ _
+  | 30, _ => readWP_chi X zw zp hzp _ _ _
+  | 31, _ => by rw [sid (fun _ => 25) _ (fun _ => rfl) (fun _ _ => rfl), wordW_const]; rfl
+  | 32, _ => sfix _ _ (fun _ => rfl) (fun _ _ => rfl)
+  | 33, _ => sfixb _ _ (fun _ => rfl) (fun _ _ => rfl)
+  | 34, _ => sfixb _ _ (fun _ => rfl) (fun _ _ => rfl)
+  | 35, _ => sfix _ _ (fun _ => rfl) (fun _ _ => rfl)
+  | 36, _ => sfix _ _ (fun _ => rfl) (fun _ _ => rfl)
+  | 37, _ => sfix _ _ (fun _ => rfl) (fun _ _ => rfl)
+  | 38, _ => sfix _ _ (fun _ => rfl) (fun _ _ => rfl)
+  | 39, _ => sfix _ _ (fun _ => rfl) (fun _ _ => rfl)
+  | 40, _ => sfix _ _ (fun _ => rfl) (fun _ _ => rfl)
+  | 41, _ => sfix _ _ (fun _ => rfl) (fun _ _ => rfl)
+  | n + 42, h => absurd h (by omega)
+
+/-- Chi's three reads of the lane `lane b`, by `1, γ, γ^2`. -/
+def chiH (γ : E) (lane : Nat → Nat) : E :=
+  add (add (chiW X zw zp 0 lane) (mul (ringPow γ 1) (chiW X zw zp 1 lane))) (mul (ringPow γ 2) (chiW X zw zp 2 lane))
+
+/-- The cells of word 31 the reads of the row itself name, by their powers of `γ`. -/
+def flagsW (γ : E) : E :=
+  let g := ringPow γ
+  add (add (add (add (add (add (add (add (add (mul (g 35) (eqTab X.p 3)) (mul (g 36) (eqTab X.p 4))) (mul (g 37) (eqTab X.p 5)))
+    (mul (g 38) (eqTab X.p 6))) (mul (g 32) (eqTab X.p 25))) (mul (g 39) (eqTab X.p 26))) (mul (g 40) (eqTab X.p 27)))
+    (mul (g 41) (eqTab X.p 28))) (mul (g 33) (fixW X zw fun b => 8 + b))) (mul (g 34) (fixW X zw fun b => 32 + b))
+
+/-- The reads of the row itself, as the program sums them. -/
+def ownW (γ : E) : E :=
+  let g := ringPow γ
+  add (add (mul (add (add (add (add (mul (g 0) (mle (eqTab zw) X.w)) (mul (g 7) (wordW X zw fun b => b % 5 + 5 * 2)))
+      (mul (g 8) (wordW X zw fun b => (b + 4) % 5))) (mul (g 26) (eqTab X.w 25))) (mul (g 27) (eqTab X.w 27)))
+      (mle (eqTab zp) X.p))
+    (mul (g 9) (mul (wordW X zw fun b => (b + 1) % 5) (turned X.p zp 1))))
+    (mul (flagsW X zw γ) (eqTab X.w 31))
+
+/-- The reads of the row above. -/
+def up1W (γ : E) : E :=
+  let g := ringPow γ
+  add (add (add (add (add (mul (add (add (add (add (add (mul (g 1) (mle (eqTab zw) X.w))
+      (mul (add (g 3) (g 10)) (wordW X zw fun b => b % 5 + 5 * 1))) (mul (g 4) (wordW X zw fun b => b % 5 + 5 * 2)))
+      (mul (g 5) (wordW X zw fun b => b % 5 + 5 * 3))) (mul (g 6) (wordW X zw fun b => b % 5 + 5 * 4))) (mul (g 31) (eqTab X.w 25)))
+      (mle (eqTab zp) X.p))
+    (mul (g 11) (chiH X zw zp γ fun b => b % 25)))
+    (mul (g 14) (chiH X zw zp γ fun b => b % 5 + 5 * 1))) (mul (g 17) (chiH X zw zp γ fun b => b % 5 + 5 * 2)))
+    (mul (g 20) (chiH X zw zp γ fun b => b % 5 + 5 * 3))) (mul (g 23) (chiH X zw zp γ fun b => b % 5 + 5 * 4))
+
+/-- The reads of the row two above. -/
+def up2W (γ : E) : E :=
+  add (mul (mul (ringPow γ 2) (mle (eqTab zw) X.w)) (mle (eqTab zp) X.p)) (mul (ringPow γ 28) (chiH X zw zp γ fun b => b % 25))
+
+/-- **The hashing's 42 reads of `eq(x, ·)`, by powers of `γ`**, grouped by the row they read. -/
+theorem hash_group (hw : X.w.length = 5) (hp : X.p.length = 6) (hzw : zw.length = 5) (hzp : zp.length = 6) (γ : E) (xr cr : List E) :
+    combine γ ((List.range nReads).map fun j => mul (readWP X zw zp (hashRead j)) (rowsUp xr cr (hashRead j).up)) =
+      add (add (mul (rowsUp xr cr 0) (ownW X zw zp γ)) (mul (rowsUp xr cr 1) (up1W X zw zp γ))) (mul (rowsUp xr cr 2) (up2W X zw zp γ)) := by
+  rw [combine_range, sumTo_congr nReads fun j hj => by rw [readWP_val X zw zp hw hp hzw hzp j hj]]
+  simp only [nReads, sumTo, readV, show (hashRead 0).up = 0 from rfl, show (hashRead 1).up = 1 from rfl, show (hashRead 2).up = 2 from rfl, show (hashRead 3).up = 1 from rfl, show (hashRead 4).up = 1 from rfl, show (hashRead 5).up = 1 from rfl, show (hashRead 6).up = 1 from rfl, show (hashRead 7).up = 0 from rfl, show (hashRead 8).up = 0 from rfl, show (hashRead 9).up = 0 from rfl, show (hashRead 10).up = 1 from rfl, show (hashRead 11).up = 1 from rfl, show (hashRead 12).up = 1 from rfl, show (hashRead 13).up = 1 from rfl, show (hashRead 14).up = 1 from rfl, show (hashRead 15).up = 1 from rfl, show (hashRead 16).up = 1 from rfl, show (hashRead 17).up = 1 from rfl, show (hashRead 18).up = 1 from rfl, show (hashRead 19).up = 1 from rfl, show (hashRead 20).up = 1 from rfl, show (hashRead 21).up = 1 from rfl, show (hashRead 22).up = 1 from rfl, show (hashRead 23).up = 1 from rfl, show (hashRead 24).up = 1 from rfl, show (hashRead 25).up = 1 from rfl, show (hashRead 26).up = 0 from rfl, show (hashRead 27).up = 0 from rfl, show (hashRead 28).up = 2 from rfl, show (hashRead 29).up = 2 from rfl, show (hashRead 30).up = 2 from rfl, show (hashRead 31).up = 1 from rfl, show (hashRead 32).up = 0 from rfl, show (hashRead 33).up = 0 from rfl, show (hashRead 34).up = 0 from rfl, show (hashRead 35).up = 0 from rfl, show (hashRead 36).up = 0 from rfl, show (hashRead 37).up = 0 from rfl, show (hashRead 38).up = 0 from rfl, show (hashRead 39).up = 0 from rfl, show (hashRead 40).up = 0 from rfl, show (hashRead 41).up = 0 from rfl]
+  unfold ownW up1W up2W flagsW chiH
+  simp only [ringPow]
+  field_alg
+
+end Reads
+
 end Weigh
 
 end SolanaLift.LastProof.Weigh
 
 #assert_std_axioms SolanaLift.LastProof.Weigh.mle_weightH SolanaLift.LastProof.Weigh.hashRead_mle
-  SolanaLift.LastProof.Weigh.truthsH_closed SolanaLift.LastProof.Weigh.weight_closed
+  SolanaLift.LastProof.Weigh.truthsH_closed SolanaLift.LastProof.Weigh.weight_closed SolanaLift.LastProof.Weigh.readWP_val
+  SolanaLift.LastProof.Weigh.hash_group SolanaLift.LastProof.Weigh.along_prod SolanaLift.LastProof.Weigh.eqPoints_range

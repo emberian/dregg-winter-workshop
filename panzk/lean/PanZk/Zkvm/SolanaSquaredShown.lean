@@ -27,9 +27,13 @@ inductive Question (P : Type) where
   | leg (vk : Digest) (st : LegStatement) (p : P)
   | handover (vk tx : Digest) (k : Key) (n : Nat) (next : Digest) (p : P)
   | floor (f vk : Digest) (p : P)
+  /-- That the entry `d` does not stay in the state with the root `r`, with the proof shown of it. The kernel never asks it; a
+  batch that gives an entry back claims it (`Book.Meaning.stuck`), and the book's theorems take it of the claims shown. -/
+  | stuck (r : Digest) (d : Deposit) (p : P)
 
 open Classical in
-/-- The verifiers of `be`, asked nothing but `C`: to every other question the answer is no. The kernel puts no `stuck`. -/
+/-- The verifiers of `be`, asked nothing but `C`: to every other question the answer is no. The kernel puts no `stuck`; a batch
+that gives an entry back does, and it is answered like the rest. -/
 noncomputable def Backend.only (be : Backend P) (C : List (Question P)) : Backend P where
   builtin st p := decide (Question.builtin st p ∈ C) && be.builtin st p
   bytecode st p := decide (Question.bytecode st p ∈ C) && be.bytecode st p
@@ -37,7 +41,7 @@ noncomputable def Backend.only (be : Backend P) (C : List (Question P)) : Backen
   leg vk st p := decide (Question.leg vk st p ∈ C) && be.leg vk st p
   handover vk tx k n next p := decide (Question.handover vk tx k n next p ∈ C) && be.handover vk tx k n next p
   floor f vk p := decide (Question.floor f vk p ∈ C) && be.floor f vk p
-  stuck := be.stuck
+  stuck r d p := decide (Question.stuck r d p ∈ C) && be.stuck r d p
 
 section Only
 variable {be : Backend P} {C : List (Question P)}
@@ -47,6 +51,9 @@ theorem only_leg {vk : Digest} {st : LegStatement} {p : P} :
   simp [Backend.only]
 
 theorem only_floor {f vk : Digest} {p : P} : (be.only C).floor f vk p = true ↔ Question.floor f vk p ∈ C ∧ be.floor f vk p = true := by
+  simp [Backend.only]
+
+theorem only_stuck {r : Digest} {d : Deposit} {p : P} : (be.only C).stuck r d p = true ↔ Question.stuck r d p ∈ C ∧ be.stuck r d p = true := by
   simp [Backend.only]
 
 theorem only_handover {vk tx : Digest} {k : Key} {n : Nat} {next : Digest} {p : P} :
