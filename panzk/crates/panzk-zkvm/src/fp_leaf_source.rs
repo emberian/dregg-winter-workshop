@@ -203,7 +203,7 @@ pub(super) fn build_leaf_source_descriptor(
 /// What `panzk-fp-pcs-emit --positional --parallel` reads of the q22 leaves, as (file name, text): the
 /// source table of the RAM shard book, and the run grammars of the two leaf shapes (shards 0 and 3 of
 /// `q22_registered_fixture`, Qrom148), each from one proof under fixed seeds. The job
-/// `panzk/recorded-shapes` writes them into `artifacts/sem_vm/fp_parallel_q22`.
+/// `panzk/recorded-children` writes them into `artifacts/sem_vm/fp_parallel_q22`.
 pub fn registered_leaf_files() -> Result<Vec<(&'static str, String)>, DagPcdError> {
     let program = crate::gigacircuit_ram::embedded_gigacircuit_shard_program()?;
     let profile = crate::dag_pcd::DagPcdSecurityBudget::ZERO_LOSS_128_1M.node_zk_profile()?;

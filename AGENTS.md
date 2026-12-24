@@ -187,8 +187,8 @@ to copy this checkout's as they are on disk.
   artifact is ignored and `git commit -- <artifact>` refuses it. Run `scripts/emit-all <job>`
   so your builds read the new bytes; the integrator emits its own from `origin/main`.
 * What a Lean emitter reads of a proof (the transcript shapes of the L1 rooms, the fold and the transparent
-  children) is emitted too: the job `panzk/recorded-shapes` proves one statement of each shape in Rust and
-  writes it, and the emitters come after it. A change of the proof format or of a book needs no recording.
+  children) is emitted too: the jobs `panzk/recorded-{shapes,children,rooms}` prove one statement of each shape in Rust and
+  write it, and the emitters come after it. A change of the proof format or of a book needs no recording.
 * `scripts/check-artifacts [<rev>]` (two seconds, reads the commit alone) says whether every generated file
   a commit reads is declared, ignored and written by something. Run it on a commit before you push it.
 * A new artifact gets a line in `scripts/artifacts.tsv` and an exact entry in the emit-all

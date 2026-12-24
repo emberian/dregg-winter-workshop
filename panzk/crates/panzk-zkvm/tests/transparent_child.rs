@@ -334,7 +334,7 @@ fn fixture_files_match(dir: &std::path::Path, child: &TransparentChild<'_>, trac
         let line = committed.lines().zip(text.lines()).position(|(a, b)| a != b);
         assert!(
             committed == text,
-            "{name} differs from the recorder at line {:?}: scripts/emit-all panzk/recorded-shapes",
+            "{name} differs from the recorder at line {:?}: scripts/emit-all panzk/recorded-children",
             line.map(|l| l + 1)
         );
     }

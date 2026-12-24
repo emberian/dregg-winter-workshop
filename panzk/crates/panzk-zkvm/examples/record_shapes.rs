@@ -21,7 +21,7 @@
 //! * `closing-keys` and `closing`: the same two of a closing (`step::closing`), a batch with the proofs of its claims: `verifier/closing-keys.txt`, and `solana_squared_l1/closing`.
 //! * `root-key`: `solana_squared_l1/root/key.words`, the key under which a vault takes such a root. It reads the room's verifier, which is emitted from what `root` writes.
 //!
-//! These but `fold`, `keys` and `root` are the default, and the job `panzk/recorded-shapes` of `scripts/artifacts.tsv`: a change of the proof format or of a
+//! These but `fold`, `keys` and `root` are the default, and the jobs `panzk/recorded-shapes` (`verifier`, `legs`), `-children` (`q22`, `fp`, `static-reads`) and `-rooms` (`l1`) of `scripts/artifacts.tsv`: a change of the proof format or of a
 //! book is followed by the shapes and the programs without anybody recording them. `last` writes the rooms on the last proof's
 //! wire (`solana_squared_l1/<room>-last`), which no job emits.
 
