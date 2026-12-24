@@ -464,6 +464,7 @@ import PanZk.Zkvm.Samasika.Theorem2
 import PanZk.Zkvm.Samasika.Rules
 import PanZk.Zkvm.Samasika.CertifiedGrowth
 import PanZk.Zkvm.Samasika.CertifiedRule
+import PanZk.Zkvm.Samasika.EpochTables
 import PanZk.Zkvm.SolanaSquaredIdeal
 import PanZk.Zkvm.SolanaSquaredPayWord
 import PanZk.Zkvm.UpgradeBridge
