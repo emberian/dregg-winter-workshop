@@ -912,6 +912,9 @@ ssq-fold	panzk-zkvm	lib	-	solana_squared::step::fold::tests::a_child_is_what_its
 ssq-roots	solana-squared-node	lib	-	core::roots:: till::	light	-	--nocapture
 ssq-roots	solana-squared-node	test:multi_node_e2e	-	roots::	heavy	-	--nocapture --test-threads=1
 closed-by-proofs	panzk-zkvm	lib	-	solana_squared::step::orders::tests::owners_get_what_they_signed_for	light	-	-
+closed-by-proofs	panzk-zkvm	lib	-	solana_squared::step::closing::tests::a_markets_leg_closes_with_its_proof solana_squared::step::closing::tests::an_order_closes_with_the_market_that_filled_it	light	-	--nocapture
+closed-by-proofs	panzk-zkvm	lib	-	solana_squared::step::closing::tests::a_closed_swap_is_one_proof	heavy	-	--nocapture
+closed-by-proofs	panzk-zkvm	test:solana_squared_e2e	-	closing::a_market_settles_by_one_proof	heavy	-	--nocapture
 private-l3-runtime	panzk-zkvm	test:solana_squared_private_l3	-	-	light	-	--nocapture
 closed-by-proofs	dsig-slab	lib	-	intmul::tests::a_mask_for_the_wider intmul::tests::the_transparent_shape	light	-	-
 closed-by-proofs	panzk-zkvm	lib	-	solana_squared::fission_child::	light	-	--nocapture

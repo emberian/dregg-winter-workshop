@@ -17,6 +17,8 @@
 //! * `legs`: `verifier/cpmm`, a constant-product pool's proof in its room, which the same verifier reads;
 //! * `keys`: `verifier/keys.txt`, the hash of the names of the descriptors a fold takes children of, which its root has as a constant;
 //! * `root`: `solana_squared_l1/root`, a root of folds as L1 checks it. It reads `solana_squared_root.semstate`.
+//! * `orders`: `verifier/orders`, the orders of a transaction on a market;
+//! * `closing-keys` and `closing`: the same two of a closing (`step::closing`), a batch with the proofs of its claims: `verifier/closing-keys.txt`, and `solana_squared_l1/closing`.
 //! * `root-key`: `solana_squared_l1/root/key.words`, the key under which a vault takes such a root. It reads the room's verifier, which is emitted from what `root` writes.
 //!
 //! These but `fold`, `keys` and `root` are the default, and the job `panzk/recorded-shapes` of `scripts/artifacts.tsv`: a change of the proof format or of a
@@ -29,7 +31,7 @@ use std::time::Instant;
 
 use panzk_zkvm::solana_squared::fission_child;
 use panzk_zkvm::solana_squared::self_upgrade::interface;
-use panzk_zkvm::solana_squared::step::{closed, fold, l1, l1_floor, last_wire::LastOpening};
+use panzk_zkvm::solana_squared::step::{closed, closing, fold, l1, l1_floor, last_wire::LastOpening, orders};
 use panzk_zkvm::transparent_child::{TransparentChild, q22_leaf_child, static_reads_child};
 use panzk_zkvm::verifier_machine::Descriptor;
 use panzk_zkvm::zklean::ZkLeanTables;
@@ -95,6 +97,17 @@ fn run() -> Result<(), Failed> {
                 let keys = fold::Keys::read(&sem_vm.join("verifier"))?;
                 let root = fold::FoldBook::read_root(&sem_vm, &keys)?;
                 write(&format!("solana_squared_l1/{}", fold::ROOT), &mut || Ok(root.root_shape_files(&keys)?))?;
+            }
+            "orders" => write("verifier/orders", &mut || Ok(orders::shape_files()?))?,
+            "closing-keys" => {
+                let dir = artifacts.join("sem_vm/verifier");
+                std::fs::write(dir.join("closing-keys.txt"), closing::ClosingKeys::read(&dir)?.digest().map(|w| w.to_string()).join(" ") + "\n")?;
+            }
+            "closing" => {
+                let sem_vm = artifacts.join("sem_vm");
+                let keys = closing::ClosingKeys::read(&sem_vm.join("verifier"))?;
+                let root = closing::ClosingBook::read_root(&sem_vm, &keys)?;
+                write(&format!("solana_squared_l1/{}", closing::ROOT), &mut || Ok(root.root_shape_files(&keys, &closing::room())?))?;
             }
             "root-key" => {
                 let sem_vm = artifacts.join("sem_vm");

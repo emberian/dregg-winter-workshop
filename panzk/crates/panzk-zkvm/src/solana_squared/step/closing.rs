@@ -21,7 +21,8 @@ use std::sync::OnceLock;
 use dsig_binfield::{BinZkProfile, Destination};
 
 use super::claims::Claim;
-use super::fold::{Child, Flows, Keys};
+use super::fold::{Child, Flows, Keys, ROOMS};
+use super::l1::{L1Proof, Opening1, shape_files_of_run};
 use super::last_wire::{LastOpening, LastWireProof};
 use super::{FUEL, LIMIT, Root, StepError, batch_statement, chain, h};
 use crate::sem_vm::{SemExecution, SemHidingPolicy, SemOutcome, SemProveOptions, SemTileCounts, SemVmError, SemVmProgram, SemVmZkProof, StateAbi};
@@ -33,6 +34,19 @@ const LEFT: u64 = 11;
 const PROVED: u64 = 12;
 const DONE: u64 = 13;
 const TRADED: u64 = 14;
+
+/// The room of L1 whose proofs are a closing's with its keys in the program ([`ClosingBook::prove_l1`]).
+pub const ROOT: &str = "closing";
+
+/// The market whose proofs' shape Lean emits ([`crate::solana_squared::fission_child`]), and the proofs of orders: directories beside those of the rooms.
+pub const MARKET: &str = "cpmm";
+pub const ORDERS: &str = "orders";
+
+/// The counts that a proof in the room [`ROOT`] is padded to: those of four proofs checked, one of them a fold's at most, with a hundred claims. Three of a batch, of its orders and of the
+/// market take about half. The table has `2^32` bits.
+pub fn room() -> SemTileCounts {
+    SemTileCounts { activations: vec![4, 40_960, 4_096, 7_680, 64, 49_152, 229_376, 4_096, 12, 1, 256, 96, 3, 1, 1], arena_words: 3 << 20, hash_ops: 512 }
+}
 
 /// How many times the digest of a [`ProvenKey`] ends in its last block: the levels of a tree of one-time keys (Lean `keyDepth`).
 const TAIL: usize = 10;
@@ -91,15 +105,22 @@ pub struct ClosingKeys {
 }
 
 impl ClosingKeys {
+    /// Those that Lean emitted, from the directory of all (`artifacts/sem_vm/verifier`).
+    pub fn read(dir: &std::path::Path) -> Result<Self, String> {
+        Ok(Self { batches: Keys::read(dir)?, orders: vec![descriptor(dir, ORDERS)?.digest()] })
+    }
+
     /// What the statement has of them.
     pub fn digest(&self) -> Root {
         chain(&[self.batches.digest(), chain(&self.orders)])
     }
 }
 
-/// The program.
+/// The program: with its keys' digest in its statement ([`closing_book`]), or a *root*, which has them in the program ([`ClosingBook::root`]) and states what a span's proof does, word for
+/// word but for where its run starts. So L1 settles by it as it settles a span.
 pub struct ClosingBook {
     program: SemVmProgram,
+    fixed: Option<Root>,
 }
 
 /// A batch, or a span of them, proved with the proofs of its claims.
@@ -119,8 +140,15 @@ pub fn closing_book() -> &'static ClosingBook {
     BOOK.get_or_init(|| {
         let program = SemVmProgram::from_lean_state_book_bytes(include_bytes!("../../../artifacts/sem_vm/solana_squared_closing.semstate")).expect("the emitted book loads");
         assert_eq!(program.state_abi(), Some(StateAbi { nargs: 8, nouts: 13 }));
-        ClosingBook { program }
+        ClosingBook { program, fixed: None }
     })
+}
+
+/// The descriptor that Lean emitted for the shape `name`, in the directory of all (`artifacts/sem_vm/verifier`).
+pub fn descriptor(dir: &std::path::Path, name: &str) -> Result<Descriptor, String> {
+    let path = dir.join(name).join("verifier.desc");
+    let bytes = std::fs::read(&path).map_err(|e| format!("{}: {e} (scripts/emit-all panzk/verifier)", path.display()))?;
+    Descriptor::from_bytes(&bytes).map_err(|e| format!("{}: {e:?}", path.display()))
 }
 
 /// Append `words` at an even cell of `heap`, where a digest or a proof's part may start, and return the cell.
@@ -152,8 +180,25 @@ fn leg(heap: &mut Vec<u64>, claim: &Claim, by: &ProvenLeg) -> Result<Vec<u64>, S
 }
 
 impl ClosingBook {
+    /// The root that Lean emitted for `keys` (`artifacts/sem_vm/solana_squared_closing_root.semstate`). Under other keys a run of it is refused. Proofs refer to their program, so it is
+    /// kept until the process ends.
+    pub fn read_root(sem_vm: &std::path::Path, keys: &ClosingKeys) -> Result<&'static Self, String> {
+        let path = sem_vm.join("solana_squared_closing_root.semstate");
+        let bytes = std::fs::read(&path).map_err(|e| format!("{}: {e} (scripts/emit-all panzk/solana-squared-closing-root)", path.display()))?;
+        let program = SemVmProgram::from_lean_state_book_bytes(&bytes).map_err(|e| format!("{e:?}"))?;
+        if program.state_abi() != Some(StateAbi { nargs: 4, nouts: 13 }) {
+            return Err(format!("{}: not a closing with its keys", path.display()));
+        }
+        Ok(Box::leak(Box::new(ClosingBook { program, fixed: Some(keys.digest()) })))
+    }
+
     pub fn program(&self) -> &SemVmProgram {
         &self.program
+    }
+
+    /// The public arguments of a run for the instance `inst` under `keys`.
+    fn args(&self, inst: &Root, keys: &Root) -> Vec<u64> {
+        if self.fixed.is_some() { inst.to_vec() } else { [*inst, *keys].concat() }
     }
 
     /// The run's heap (Lean `closingProg`): the batch's proof and the number of its key; the claims' records; in cell 4 the batches' keys; and the hashes of the orders' and the
@@ -201,7 +246,7 @@ impl ClosingBook {
     }
 
     fn execute(&self, inst: &Root, keys: &Root, pre: Root, heap: Vec<u64>) -> Result<SemExecution, SemVmError> {
-        self.program.execute_with_args(ENTRY, 0, 0, &[*inst, *keys].concat(), FUEL, pre, heap)
+        self.program.execute_with_args(ENTRY, 0, 0, &self.args(inst, keys), FUEL, pre, heap)
     }
 
     /// The run on the proof of a batch of the instance `inst`, of all whose claims, in order, `shown` says what becomes.
@@ -228,6 +273,25 @@ impl ClosingBook {
         Ok(LastWireProof::of(&self.program, self.run(inst, keys, batch, shown)?, opening, room, entropy)?)
     }
 
+    /// Prove [`Self::run`] for L1, in the room [`ROOT`], whose counts are `room`. Of a root alone, whose statement is a span's.
+    #[allow(clippy::too_many_arguments)]
+    pub fn prove_l1(
+        &'static self, inst: &Root, keys: &ClosingKeys, batch: &Child, shown: &[Shown<'_>], opening: Opening1, room: &SemTileCounts, entropy: [u8; 32],
+    ) -> Result<L1Proof, StepError> {
+        if self.fixed != Some(keys.digest()) {
+            return Err(StepError::Shape("no closing with these keys"));
+        }
+        Ok(L1Proof::of(&self.program, self.run(inst, keys, batch, shown)?, opening, room, entropy)?)
+    }
+
+    /// What `ssq-l1-emit` reads of the room [`ROOT`]. The shape is of the room's counts, so a batch that leaves no claim has it.
+    pub fn root_shape_files(&'static self, keys: &ClosingKeys, room: &SemTileCounts) -> Result<Vec<(&'static str, String)>, StepError> {
+        let batch = super::fold::room(ROOMS[0]).ok_or(StepError::Shape("no room of a fold"))?.full()?;
+        let inst = *batch.instance();
+        let (child, _) = batch.prove_child(ROOMS[0], [1; 32])?;
+        shape_files_of_run(&self.program, self.run(&inst, keys, &child, &[])?, room)
+    }
+
     /// Check that batches of `inst` take the ledger under `pre` to one under `z.post`, have the flows `by`, and leave the claims whose digests are `left`, in
     /// order; `keys` is [`ClosingKeys::digest`]. The claims left are still to be checked; with none, nothing is.
     #[allow(clippy::too_many_arguments)]
@@ -237,7 +301,11 @@ impl ClosingBook {
         }
         let mut statement = batch_statement(inst, pre, &z.post, z.acts, &chain(left), [&by.deposits, &by.exits], [FUEL, z.ret0, z.fuel_out]);
         statement.entry_region = ENTRY;
-        statement.args.extend(keys);
+        statement.args = self.args(inst, keys);
         self.program.verify(&statement, &z.proof, &SemHidingPolicy::new(profile, Destination::Offchain))
     }
 }
+
+#[cfg(test)]
+#[path = "closing_tests.rs"]
+mod tests;
