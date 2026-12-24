@@ -1639,7 +1639,7 @@ def lacks(commit):
 
 
 def batch_loop():
-    last, tested, then = S["batches"][-1]["commit"] if S["batches"] else None, None, []
+    last, tested, then, first = S["batches"][-1]["commit"] if S["batches"] else None, None, [], True
     while True:
         try:
             if NEXT.exists():                        # a new version takes over once the tests of the last batch have ended
@@ -1652,10 +1652,11 @@ def batch_loop():
             if FORGE and (LOOP / "emitted.json").exists():        # the Mac brought hbox's artifacts
                 S["emitted"] = json.loads((LOOP / "emitted.json").read_text())
             reqs = list((LOOP / "requests").glob("*.json"))
-            # While a batch's tests run, requests have builds of their own; the next batch takes with it those that wait then, so
-            # that no number of them keeps main from being judged. (One for a standalone workspace has its round beside the tests: its
-            # build has nothing in common with the batch's.)
-            if reqs and (testing() or pick == last or not S["emitted"]):
+            # While a batch's tests run, requests have builds of their own, and once more before the next batch, which needs what they build and
+            # takes ten minutes more. Those that come then it takes with it, so that no number of them keeps main from being judged. (One for
+            # a standalone workspace has its round beside the tests: its build has nothing in common with the batch's.)
+            if reqs and (testing() or pick == last or not S["emitted"] or FORGE and first):
+                first = testing()
                 batch(pick, asked=True)
                 continue
             # After the workspace's batch, beside its tests: the hourly checks. Then the standalone workspaces' batch.
@@ -1718,6 +1719,7 @@ def batch_loop():
                 doing("batch", "idle: main has not moved")
                 time.sleep(10)
                 continue
+            first = True
             if batch(pick):
                 last = pick
                 then = ["checks", "alone", "features"] if FORGE else []
