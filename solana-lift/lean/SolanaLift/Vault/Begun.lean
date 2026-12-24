@@ -140,9 +140,10 @@ theorem anyone_opens {out : Assembled} (b : build = .ok out) (names : Names S₀
     (full : ∀ x, x = who ∨ x = V ∨ x = bond ∨ x = Dg.zero → Full (W x)) (few : ∀ x, x = who ∨ x = V → ∀ z, (W x).hw aLamports = some z → z.toNat < 2 ^ 62)
     (heard : Heard S Q (inputOf W I (openSlots who V bond) data)) {vm : VmState} (En : Entry vm) (hm : vm.mem = inputOf W I (openSlots who V bond) data) {k : Nat} (pays : Affords out.prog h k vm) :
     ∃ W' P rent more, Life S₀ K Q I Vs out (⟨W, W', now, S, inputOf W I (openSlots who V bond) data⟩ :: rs) now W' ∧ Stands S₀ (WasTold K) K Q Nt I Vs (rs.length + 1) now W' ∧ IsVault (W' V) I ∧ BooksOf S₀ K Q I W' V P [] rent more ∧
-      Since turbo Q Nt V now (Settle.patient P more) ∧ Early (rs.length + 1) now P ∧ (∃ root window gap, P = fresh_ root now (wordIn data .b8 iLease).toNat (wordIn data .b8 iWind).toNat window gap) ∧
+      Since turbo Q Nt V now (Settle.patient P more) ∧ Early (rs.length + 1) now P ∧ (∃ window gap, P = fresh_ (dg4 fun j => wordIn data .b8 (iState + 8 * j)) now (wordIn data .b8 iLease).toNat (wordIn data .b8 iWind).toNat window gap) ∧
       (∀ k, k ≠ who → k ≠ V → k ≠ bond → k ≠ Dg.zero → W' k = W k) ∧
-      (∃ y y', (W V).hw aLamports = some y ∧ (W' V).hw aLamports = some y' ∧ y'.toNat ≤ y.toNat + (vaultCost (perByte rate years)).toNat) ∧ Full (W' V) ∧ ∀ x, x = who ∨ x = bond ∨ x = Dg.zero → (W x).Like (W' x) ∧ Full (W' x) := by
+      (∃ y y', (W V).hw aLamports = some y ∧ (W' V).hw aLamports = some y' ∧ y'.toNat ≤ y.toNat + (vaultCost (perByte rate years)).toNat) ∧ Full (W' V) ∧
+      ∀ x, x = who ∨ x = bond ∨ x = Dg.zero → (W x).Like (W' x) ∧ Full (W' x) ∧ ∃ y y', (W x).hw aLamports = some y ∧ (W' x).hw aLamports = some y' ∧ y'.toNat ≤ y.toNat := by
   have T := host.tidy; have Y := host.system
   have ol : openLen = 370 := rfl
   have d : data.length < 2 ^ 20 := by omega
@@ -174,7 +175,9 @@ theorem anyone_opens {out : Assembled} (b : build = .ok out) (names : Names S₀
   -- The handler goes through, wherever it begins.
   have run : ∀ {m : GuestMem}, Begins W I (openSlots who V bond) data m → Whole m (dataOf W (openSlots who V bond)) data.length → ∃ g', Thru S 1 Life.open_ m g' ∧ Ends m g' ∧
       dw g' (slotAt W (openSlots who V bond) 1) Life.vLease = some (wordIn data .b8 iLease) ∧ dw g' (slotAt W (openSlots who V bond) 1) vWindSlots = some (wordIn data .b8 iWind) ∧ (∃ s, dw g' (slotAt W (openSlots who V bond) 1) vSettled = some s ∧ s.toNat = now) ∧
-        ∃ y y', (W V).hw aLamports = some y ∧ wd g' (slotAt W (openSlots who V bond) 1 + aLamports) = some y' ∧ y'.toNat ≤ y.toNat + (vaultCost (perByte rate years)).toNat := fun {m} B Wm => by
+        (∃ y y', (W V).hw aLamports = some y ∧ wd g' (slotAt W (openSlots who V bond) 1 + aLamports) = some y' ∧ y'.toNat ≤ y.toNat + (vaultCost (perByte rate years)).toNat) ∧
+        (∀ j, j < 4 → dw g' (slotAt W (openSlots who V bond) 1) (vState + 8 * j) = some (wordIn data .b8 (iState + 8 * j))) ∧
+        ∀ i, i < 4 → i ≠ 1 → ∃ y y', wd m (headOf W (openSlots who V bond) i + aLamports) = some y ∧ wd g' (headOf W (openSlots who V bond) i + aLamports) = some y' ∧ y'.toNat ≤ y.toNat := fun {m} B Wm => by
     have prog := began_prog N d B
     have bytes := began_data N d B
     obtain ⟨p0, k0, l0, b0⟩ := began_new N d B s0
@@ -204,7 +207,7 @@ theorem anyone_opens {out : Assembled} (b : build = .ok out) (names : Names S₀
     have name_ : bytesAt m (.ofNat (dataOf W (openSlots who V bond) + iNamespace)) 32 = (data.drop iNamespace).take 32 := by
       have h := data_part (a := data.take iNamespace) (b := (data.drop iNamespace).take 32) (c := (data.drop iNamespace).drop 32) (began_data N d B) (by simp only [List.take_append_drop])
       rwa [List.length_take, List.length_take, List.length_drop, len, show min iNamespace openLen = iNamespace from rfl, show min 32 (openLen - iNamespace) = 32 from rfl] at h
-    obtain ⟨g', t, E, ⟨s, e1, e2⟩, ⟨z, z1, z2⟩, ⟨z', z3, z4⟩, y, y', y1, y2, y3⟩ := open_accepted Sv (by rw [show progOf m _ openLen = I from prog]; exact Py) Rn T Y B' W' (by rw [bytes]; exact terms)
+    obtain ⟨g', t, E, ⟨s, e1, e2⟩, ⟨z, z1, z2⟩, ⟨z', z3, z4⟩, ⟨y, y', y1, y2, y3⟩, sts, lams⟩ := open_accepted Sv (by rw [show progOf m _ openLen = I from prog]; exact Py) Rn T Y B' W' (by rw [bytes]; exact terms)
       { own := fun j w hw => (l2.owner j (by have := (List.getElem?_eq_some_iff.1 hw).1; exact this)).trans (bonds.own j w hw)
         size := l2.len.trans bonds.size
         mint := fun j hj => ⟨_, (l2.data (8 * j) (by omega)).trans (bonds.mint j hj), wdata (by have : iMint = 33 := rfl; omega)⟩
@@ -227,7 +230,10 @@ theorem anyone_opens {out : Assembled} (b : build = .ok out) (names : Names S₀
         · exact few who (.inl rfl) x (b0.symm.trans hx)
         · exact few V (.inr rfl) x (b1.symm.trans hx))
     rw [p1] at e1 z1 z3 y2
-    exact ⟨g', t, E, z1.trans (z2.symm.trans (wdata (by decide))), z3.trans (z4.symm.trans (wdata (by decide))), ⟨s, e1, host.clock _ e2⟩, y, y', b1.symm.trans y1, y2, y3⟩
+    exact ⟨g', t, E, z1.trans (z2.symm.trans (wdata (by decide))), z3.trans (z4.symm.trans (wdata (by decide))), ⟨s, e1, host.clock _ e2⟩, ⟨y, y', b1.symm.trans y1, y2, y3⟩, fun j hj => by
+      obtain ⟨z, h1, h2⟩ := sts j hj
+      rw [p1] at h1
+      exact h1.trans (h2.symm.trans (wdata (by have : iState = 65 := rfl; omega))), lams⟩
   obtain ⟨F, -⟩ := input_laid (I := I) N d
   obtain ⟨u, m, acc, Ed, wk, B, Wm, tag, r⟩ := one_run b host.answers N d (op := Life.opOpen) (s := Life.open_) (by decide) op (fun B Wm => by obtain ⟨g', t, E, -⟩ := run B Wm; exact ⟨g', t, E⟩) En hm pays
   rw [hm] at wk
@@ -328,7 +334,7 @@ theorem anyone_opens {out : Assembled} (b : build = .ok out) (names : Names S₀
     · exact fun e' => ne (e'.symm.trans (a.vault e))
     · subst e; exact ⟨iv', _, [], rent, more, now', Nat.le_refl _, since, early, books⟩
   -- Its terms are the instruction's.
-  obtain ⟨g2, t2, -, e1, e2, ⟨s, e3, e4⟩, y, y', y1, y2, y3⟩ := run B Wm
+  obtain ⟨g2, t2, -, e1, e2, ⟨s, e3, e4⟩, ⟨y, y', y1, y2, y3⟩, sts, lams⟩ := run B Wm
   obtain rfl := t2.one r1
   rw [p1] at held
   have hs : start = now' := by
@@ -336,26 +342,31 @@ theorem anyone_opens {out : Assembled} (b : build = .ok out) (names : Names S₀
     cases z1.symm.trans e3; exact z2.symm.trans e4
   have hle : lease = (wordIn data .b8 iLease).toNat := by obtain ⟨z, z1, z2⟩ := held.lease; cases z1.symm.trans e1; exact z2.symm
   have hwi : wind = (wordIn data .b8 iWind).toNat := by obtain ⟨z, z1, z2⟩ := held.wind; cases z1.symm.trans e2; exact z2.symm
-  subst hs; subst hle; subst hwi
-  refine ⟨_, _, rent, more, next, still, iv', books, since, early, ⟨root, window, gap, rfl⟩, fun k h1 h2 h3 h4 => after_not fun j s w e => ?_, ⟨y, y', y1, by rw [after_at N s1]; exact y2, y3⟩, full_after N d B Ed s1 (by rw [iv'.len]; exact Nat.le_trans (by decide) (Nat.le_add_left _ _)) (by rw [iv'.len]; decide), fun x hx => ?_⟩
+  have hro : root = dg4 fun j => wordIn data .b8 (iState + 8 * j) := by
+    obtain ⟨z, z1, z2⟩ := held.root
+    exact z2.symm.trans (dg4_congr fun j hj => Option.some.inj ((z1 j hj).symm.trans (sts j hj)))
+  subst hs; subst hle; subst hwi; subst hro
+  refine ⟨_, _, rent, more, next, still, iv', books, since, early, ⟨window, gap, rfl⟩, fun k h1 h2 h3 h4 => after_not fun j s w e => ?_, ⟨y, y', y1, by rw [after_at N s1]; exact y2, y3⟩, full_after N d B Ed s1 (by rw [iv'.len]; exact Nat.le_trans (by decide) (Nat.le_add_left _ _)) (by rw [iv'.len]; decide), fun x hx => ?_⟩
   · rcases only e with ⟨-, r⟩ | ⟨⟨-, r⟩ | ⟨-, r⟩ | ⟨-, r⟩, -⟩
     · exact h1 r
     · exact h2 r
     · exact h3 r
     · exact h4 r
   · -- The others are as they were.
-    have other : ∀ {j : Nat} {s w : Bool}, (openSlots who V bond)[j]? = some (Passed.new x s w) → x ≠ V → (W x).Like (afterOf W (openSlots who V bond) u.mem x) ∧ Full (afterOf W (openSlots who V bond) u.mem x) := fun {j s w} hj ne => by
+    have other : ∀ {j : Nat} {s w : Bool}, (openSlots who V bond)[j]? = some (Passed.new x s w) → j ≠ 1 → x ≠ V → (W x).Like (afterOf W (openSlots who V bond) u.mem x) ∧ Full (afterOf W (openSlots who V bond) u.mem x) ∧ ∃ y y', (W x).hw aLamports = some y ∧ (afterOf W (openSlots who V bond) u.mem x).hw aLamports = some y' ∧ y'.toNat ≤ y.toNat := fun {j s w} hj j1 ne => by
       have hjl : j < (openSlots who V bond).length := (List.getElem?_eq_some_iff.1 hj).1
-      obtain ⟨pj, kj, lj, -⟩ := began_new N d B hj
+      obtain ⟨pj, kj, lj, bj⟩ := began_new N d B hj
       have lk : (W x).Like (afterOf W (openSlots who V bond) u.mem x) := by
         rcases rest_ j hjl with e | ⟨a, -⟩
         · exact absurd (kj.symm.trans (key e)) ne
         · rw [after_at N hj, ← pj]; exact lj.trans a
-      exact ⟨lk, full_after N d B Ed hj (by rw [lk.len_]; exact Nat.le_add_right _ _) (by rw [lk.len_]; exact (N.full _ _ _ _ hj).long)⟩
+      exact ⟨lk, full_after N d B Ed hj (by rw [lk.len_]; exact Nat.le_add_right _ _) (by rw [lk.len_]; exact (N.full _ _ _ _ hj).long), by
+        obtain ⟨y, y', h1, h2, h3⟩ := lams j hjl j1
+        exact ⟨y, y', bj.symm.trans h1, by rw [after_at N hj, ← pj]; exact h2, h3⟩⟩
     rcases hx with rfl | rfl | rfl
-    · exact other s0 n1
-    · exact other s2 (Ne.symm n4)
-    · exact other s3 (Ne.symm n5)
+    · exact other s0 (by decide) n1
+    · exact other s2 (by decide) (Ne.symm n4)
+    · exact other s3 (by decide) (Ne.symm n5)
 
 /-! ## An entry is sent -/
 
@@ -395,7 +406,7 @@ theorem anyone_deposits {out : Assembled} (b : build = .ok out) (names : Names S
       BooksOf S₀ K Q I W' V P' Bs' rent' more ∧ P' = P.sends back n.toNat now ∧ (∃ slot', slot' ≤ now ∧ Since turbo Q Nt V slot' (Settle.patient P' more) ∧ Early (rs.length + 1) now P') ∧
       (W' E).own I ∧ (W' E).w dKind = some (.ofNat kValue) ∧ (∃ y : Nat → UInt64, (∀ j, j < 4 → (W' E).w (dPayer + 8 * j) = some (y j)) ∧ dg4 y = who) ∧ (∀ k, k ≠ who → k ≠ V → k ≠ E → k ≠ Dg.zero → W' k = W k) ∧
       Full (W' V) ∧ Full (W' E) ∧ Full (W' who) ∧ (∃ y y', (W V).hw aLamports = some y ∧ (W' V).hw aLamports = some y' ∧ y'.toNat = y.toNat + n.toNat) ∧
-      (∃ y y', (W E).hw aLamports = some y ∧ (W' E).hw aLamports = some y' ∧ y'.toNat ≤ y.toNat + (Life.entryCost (perByte rate years)).toNat) ∧ ∃ y', (W' who).hw aLamports = some y' ∧ y'.toNat ≤ x.toNat := by
+      (∃ y y', (W E).hw aLamports = some y ∧ (W' E).hw aLamports = some y' ∧ y'.toNat ≤ y.toNat + (Life.entryCost (perByte rate years)).toNat) ∧ (∃ y', (W' who).hw aLamports = some y' ∧ y'.toNat ≤ x.toNat) ∧ Full (W' Dg.zero) ∧ (W' Dg.zero).hw aLamports = (W Dg.zero).hw aLamports := by
   have T := host.tidy; have Y := host.system
   have hV := st.begun V iv
   have nz := names.prog
@@ -559,7 +570,7 @@ theorem anyone_deposits {out : Assembled} (b : build = .ok out) (names : Names S
     show (⟨{ P.v with deposits := P.v.deposits ++ [(dg4 yb, _)], lamports := _ }, _, _, _⟩ : Port) = _
     rw [hb', ← a2, x3]; rfl
   obtain ⟨p0, k0, l0, b0⟩ := began_new N d B s0
-  refine ⟨_, P', Bs', rent', next, still, stays, bk', port, on', own, by rw [e2]; exact rc.kind, ?_, fun k h1 h2 h3 h4 => after_not fun j s w e => ?_, full_after N d B Ed s1 (by rw [stays.len, iv.len]; exact Nat.le_add_right _ _) (by rw [stays.len]; decide), ?_, ?_, ?_, ?_, ?_⟩
+  refine ⟨_, P', Bs', rent', next, still, stays, bk', port, on', own, by rw [e2]; exact rc.kind, ?_, fun k h1 h2 h3 h4 => after_not fun j s w e => ?_, full_after N d B Ed s1 (by rw [stays.len, iv.len]; exact Nat.le_add_right _ _) (by rw [stays.len]; decide), ?_, ?_, ?_, ?_, ?_, ?_⟩
   · obtain ⟨y, y1, y2⟩ := words_of (p := headOf W (depositSlots who V E) 2 + (aData + dPayer)) Ed.flat fun j hj => by obtain ⟨x, h1, -⟩ := rc.payer j hj; exact ⟨x, by rw [Nat.add_assoc, Nat.add_assoc]; exact h1⟩
     refine ⟨y, fun j hj => by rw [e2]; have := y1 j hj; rwa [Nat.add_assoc, Nat.add_assoc] at this, y2.trans (Eq.trans ?_ k0)⟩
     exact dg_same Ed.flat B.flat fun j hj => by obtain ⟨x, h1, h2⟩ := rc.payer j hj; exact ⟨x, by rw [Nat.add_assoc, Nat.add_assoc]; exact h1, by rw [Nat.add_assoc]; exact h2⟩
@@ -604,6 +615,32 @@ theorem anyone_deposits {out : Assembled} (b : build = .ok out) (names : Names S
   · have e0 : afterOf W (depositSlots who V E) g' who = ⟨g', headOf W (depositSlots who V E) 0⟩ := after_at N s0
     cases (b0.trans hx).symm.trans x1
     exact ⟨xb, by rw [e0]; exact x2, by omega⟩
+  · -- Nothing was written of the System program's account.
+    obtain ⟨p3, k3, l3, b3⟩ := began_new N d B s3
+    have e3 : afterOf W (depositSlots who V E) g' Dg.zero = ⟨g', headOf W (depositSlots who V E) 3⟩ := after_at N s3
+    have sm := B'.small (i := 3) (by decide)
+    have a4 : aLen = 80 := rfl
+    have a3 : aLamports = 72 := rfl
+    have a5 : aData = 88 := rfl
+    have same : ∀ {o : Nat}, o = 72 ∨ o = 80 → wd g' (headOf W (depositSlots who V E) 3 + o) = wd m (headOf W (depositSlots who V E) 3 + o) := fun {o} ho => by
+      obtain ⟨z, hz⟩ := W'.there B' (i := 3) (by decide) (o := o) (by omega)
+      have r := (load_some B.flat hz).1
+      refine (load_word Ed.flat (by unfold Readable; rw [Ed.rd]; exact r)).trans (Eq.trans (congrArg some (wordOf_congr fun k hk => ?_)) (load_word B.flat r).symm)
+      simp only [size] at hk
+      refine alone _ (by rw [ofNat_add, lit_toNat (by omega)]; omega) fun w hw => ?_
+      rw [ofNat_add, lit_toNat (by omega)]
+      have s0' := B'.small (i := 0) (by decide); have s1' := B'.small (i := 1) (by decide); have s2' := B'.small (i := 2) (by decide)
+      have p0 := B'.walked.walk.apart 3 0 (by decide) (by decide); have p1 := B'.walked.walk.apart 3 1 (by decide) (by decide); have p2 := B'.walked.walk.apart 3 2 (by decide) (by decide)
+      have f0 := four 3 0 (by decide) (by decide) (by decide); have f1 := four 3 1 (by decide) (by decide) (by decide); have f2 := four 3 2 (by decide) (by decide) (by decide)
+      have a1 : aOwner = 40 := rfl
+      have gr : growth = 10240 := rfl
+      have d1 : aData + vDeposits + 48 ≤ 10240 ∧ aData + vResolved + 8 ≤ 10240 ∧ aData + vNext + 8 ≤ 10240 := by decide
+      have d2 : depositLen = 226 := rfl
+      simp only [span] at p0 p1 p2
+      simp only [depositWrites, List.mem_cons, List.not_mem_nil, or_false] at hw
+      rcases hw with rfl | rfl | rfl | rfl | rfl | rfl <;> simp only [Nat.add_one_sub_one, Nat.reduceSub] <;> omega
+    have z : (afterOf W (depositSlots who V E) g' Dg.zero).len = (W Dg.zero).len := by rw [e3]; unfold Acc.len; rw [show (Acc.mk g' (headOf W (depositSlots who V E) 3)).hw aLen = (W Dg.zero).hw aLen from (same (.inr rfl)).trans l3.len]
+    exact ⟨full_after N d B Ed s3 (by rw [z]; exact Nat.le_add_right _ _) (by rw [z]; exact (full _ (.inr (.inr (.inr rfl)))).long), by rw [e3]; exact (same (.inl rfl)).trans b3⟩
 end
 #assert_std_axioms anyone_opens anyone_deposits
 end SolanaLift.Vault

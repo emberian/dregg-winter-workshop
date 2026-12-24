@@ -266,6 +266,11 @@ theorem openA_is : openIs (Life.open_.list.take 2) ⟨begins [0, 1, 2, 3] id, []
 theorem openB_is (c3 c4 : Bool) : openIs [openMakes] (openA.1.bare [c3, c4, c4]) (openB c3 c4) (openNeedB c3 c4) = true := by cases c3 <;> cases c4 <;> decide +kernel
 theorem openC_is (c3 c4 : Bool) : (openIs openTail ((openB c3 c4).1.bare []) (openC c3 c4) (·.isHash (claimU id) (capOf openLen)) && openSays c3 c4 (openC c3 c4).1) = true := by cases c3 <;> cases c4 <;> decide +kernel
 
+/-- Its first root is the instruction's; and who pays has the price less, or nothing less, and the other two have what they had. -/
+def openHas (c3 c4 : Bool) (b : Way) : Bool := (List.range 4).all (fun j => decide (Sym.look .b8 2 (aData + (vState + 8 * j)) b.sym.cells = some (.old .b8 rData (iState + 8 * j)))) &&
+  decide (Sym.look .b8 1 aLamports b.sym.cells = some (if c4 then .bin .sub (lam 1) (payV (.ofNat (vaultLen + 128)) 7 c3 c4 2) else lam 1)) && decide (Sym.look .b8 3 aLamports b.sym.cells = some (lam 3)) && decide (Sym.look .b8 4 aLamports b.sym.cells = some (lam 4))
+theorem openC_has (c3 c4 : Bool) : openHas c3 c4 (openC c3 c4).1 = true := by cases c3 <;> cases c4 <;> decide +kernel
+
 /-- **The bonds' account**: the Token program's, of the mint that the instruction names, and nobody but the vault may move what it holds. -/
 structure BondsOf (g : GuestMem) (a v D : Nat) : Prop where
   own : ∀ (j : Nat) (w : UInt64), tokenKey[j]? = some w → wd g (a + (aOwner + 8 * j)) = some w
@@ -292,7 +297,8 @@ theorem open_accepted (Sv : Serves S) (Py : Pays S (progOf g D openLen)) {rate y
     (signs : g.load .b1 (.ofNat (A 0 + aSigner)) = some 1) (sys : ∀ j, j < 4 → wd g (A 3 + (aKey + 8 * j)) = some 0) (four : ∀ i j, i < 4 → j < 4 → i ≠ j → A i ≠ A j) (cheap : (perByte rate years).toNat < 2 ^ 40)
     {x : UInt64} (hx : wd g (A 0 + aLamports) = some x) (has : (vaultCost (perByte rate years)).toNat ≤ x.toNat) (few : ∀ i, i < 2 → ∀ x, wd g (A i + aLamports) = some x → x.toNat < 2 ^ 62) :
     ∃ g', Thru S 1 Life.open_ g g' ∧ Ends g g' ∧ (∃ s, dw g' (A 1) vSettled = some s ∧ Clock S s.toNat) ∧ (∃ z, dw g' (A 1) Life.vLease = some z ∧ wd g (D + iLease) = some z) ∧
-      (∃ z, dw g' (A 1) vWindSlots = some z ∧ wd g (D + iWind) = some z) ∧ ∃ y y', wd g (A 1 + aLamports) = some y ∧ wd g' (A 1 + aLamports) = some y' ∧ y'.toNat ≤ y.toNat + (vaultCost (perByte rate years)).toNat := by
+      (∃ z, dw g' (A 1) vWindSlots = some z ∧ wd g (D + iWind) = some z) ∧ (∃ y y', wd g (A 1 + aLamports) = some y ∧ wd g' (A 1 + aLamports) = some y' ∧ y'.toNat ≤ y.toNat + (vaultCost (perByte rate years)).toNat) ∧
+      (∀ j, j < 4 → ∃ z, dw g' (A 1) (vState + 8 * j) = some z ∧ wd g (D + (iState + 8 * j)) = some z) ∧ ∀ i, i < 4 → i ≠ 1 → ∃ y y', wd g (A i + aLamports) = some y ∧ wd g' (A i + aLamports) = some y' ∧ y'.toNat ≤ y.toNat := by
   have ol : openLen = 370 := rfl
   have vl : vaultLen + 128 = 9399 := rfl
   have q : SameOf [0, 1, 2, 3] A id := ⟨fun i hi => ⟨hi, rfl, rfl⟩, fun i hi j hj _ _ ne => four i j (by simp at hi; omega) (by simp at hj; omega) ne⟩
@@ -401,6 +407,10 @@ theorem open_accepted (Sv : Serves S) (Py : Pays S (progOf g D openLen)) {rate y
   rw [show ε3.at_ 2 aLamports = .ofNat (A 1 + aLamports) by unfold Env.at_; rw [g3.1]; exact congrArg (fun a => UInt64.ofNat (a + _)) (base_acct (i := 1) (by decide))] at lams
   simp only [Bool.and_eq_true, decide_eq_true_eq, List.any_eq_true] at tg
   obtain ⟨⟨⟨⟨tg, t1⟩, t2⟩, t3⟩, cl, hcl, ⟨⟨n1, n2⟩, n3⟩, n4⟩ := tg
+  have hs := openC_has c3 c4
+  unfold openHas at hs
+  simp only [Bool.and_eq_true, decide_eq_true_eq, List.all_eq_true, List.mem_range] at hs
+  obtain ⟨⟨⟨h1, h2⟩, h2b⟩, h2c⟩ := hs
   have here : ∀ {o : Nat} {v : V}, aData + o + 8 ≤ aData + growth → Sym.look .b8 2 (aData + o) (openC c3 c4).1.sym.cells = some v → dw m3 (A 1) o = some (v.val ε3) := fun {o v} ho hl => by
     have := s3.holds.word s3.reach (w := .b8) (r := 2) (o := aData + o) (by decide) (by exact ho) (by exact ho) hl
     rwa [show ε3.at_ 2 (aData + o) = .ofNat (A 1 + (aData + o)) by unfold Env.at_; rw [g3.1]; exact congrArg (fun a => UInt64.ofNat (a + _)) (base_acct (i := 1) (by decide))] at this
@@ -408,7 +418,34 @@ theorem open_accepted (Sv : Serves S) (Py : Pays S (progOf g D openLen)) {rate y
     have l := load_word B.flat (w := .b8) (a := .ofNat (D + o)) fun k hk => by have := rd (o + k) (by simp only [size] at hk; omega); rwa [ofNat_add, ← Nat.add_assoc, ← ofNat_add] at this
     show g.load .b8 (.ofNat (D + o)) = some ((ε3.g0.load .b8 (.ofNat (ε3.base rData + o))).getD 0)
     rw [g3.1, g3.2, show baseOf A D openLen rData = D from rfl, l]; rfl
-  refine ⟨m3, Thru.of_list ?_, ends_of s3 g3.2 (by decide) rfl tg, ⟨_, here (by decide) t1, ?_⟩, ⟨_, here (by decide) t2, there (by decide)⟩, ⟨_, here (by decide) t3, there (by decide)⟩, _, _, lr1, lams, by rw [← hper]; exact most⟩
+  refine ⟨m3, Thru.of_list ?_, ends_of s3 g3.2 (by decide) rfl tg, ⟨_, here (by decide) t1, ?_⟩, ⟨_, here (by decide) t2, there (by decide)⟩, ⟨_, here (by decide) t3, there (by decide)⟩, ⟨_, _, lr1, lams, by rw [← hper]; exact most⟩, fun j hj => ⟨_, here (by have : vState = 286 := rfl; have : growth = 10240 := rfl; omega) (h1 j hj), there (by have : iState = 65 := rfl; omega)⟩, fun i hi ne => ?_⟩
+  rotate_left
+  rotate_left
+  · -- Lamports of the others.
+    obtain ⟨li, li1⟩ := W.there B hi (o := aLamports) (by decide)
+    have back : ∀ {v : V}, Sym.look .b8 (i + 1) aLamports (openC c3 c4).1.sym.cells = some v → wd m3 (A i + aLamports) = some (v.val ε3) := fun {v} hl => by
+      have := s3.holds.word s3.reach (w := .b8) (r := i + 1) (o := aLamports) (by have : i = 0 ∨ i = 1 ∨ i = 2 ∨ i = 3 := by omega
+                                                                                  rcases this with rfl | rfl | rfl | rfl <;> decide) (by
+        have : i = 0 ∨ i = 1 ∨ i = 2 ∨ i = 3 := by omega
+        rcases this with rfl | rfl | rfl | rfl <;> decide) (by
+        have : i = 0 ∨ i = 1 ∨ i = 2 ∨ i = 3 := by omega
+        rcases this with rfl | rfl | rfl | rfl <;> decide) hl
+      rwa [show ε3.at_ (i + 1) aLamports = .ofNat (A i + aLamports) by unfold Env.at_; rw [g3.1]; exact congrArg (fun a => UInt64.ofNat (a + _)) (base_acct (by omega))] at this
+    have was : (V.old .b8 (i + 1) aLamports).val ε3 = li := old_word (w := .b8) (i := i) g3.1 g3.2 (by omega) li1
+    rcases (by omega : i = 0 ∨ i = 2 ∨ i = 3) with rfl | rfl | rfl
+    · refine ⟨li, _, li1, back h2, ?_⟩
+      cases hx.symm.trans li1
+      have py := pay_told (k := .ofNat (vaultLen + 128)) (r := 7) (t := 2) (c3 := c3) (ε := ε3) h4 (old_word (w := .b8) (i := 1) g3.1 g3.2 (by decide) lr1)
+        (cost_told (k := .ofNat (vaultLen + 128)) (cost := vaultCost per) Rn h3 (rent_in Rn s3.reach (by decide) rfl (by rw [g3.1]; rfl) ri s3.log).1 (by rw [← hper]; rfl))
+      rw [cost] at py
+      split at py
+      · rename_i z
+        rw [ite_eq_left z]
+        show ((V.old .b8 1 aLamports).val ε3 - (payV (.ofNat (vaultLen + 128)) 7 c3 c4 2).val ε3).toNat ≤ _
+        rw [show (V.old .b8 1 aLamports).val ε3 = x from was, UInt64.toNat_sub_of_le _ _ (UInt64.le_iff_toNat_le.2 (by omega))]; omega
+      · rename_i z; rw [ite_eq_right z]; exact Nat.le_of_eq (congrArg UInt64.toNat was)
+    · exact ⟨li, _, li1, back h2b, Nat.le_of_eq (congrArg UInt64.toNat was)⟩
+    · exact ⟨li, _, li1, back h2c, Nat.le_of_eq (congrArg UInt64.toNat was)⟩
   rotate_left
   · -- The slot is the one that was told.
     obtain ⟨u, m', H, e, k⟩ := s3.log cl hcl

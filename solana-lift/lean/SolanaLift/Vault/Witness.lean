@@ -6,7 +6,8 @@ import SolanaLift.Vault.OneRuntime
 # A life with a vault in it
 
 The theorems over `Life` have premises about the runtime, the addresses and the accounts. `a_whole_life` meets them all at once: on one chain, whose runtime is `OneRuntime`'s, from accounts that are written down, a vault is opened, takes
-an entry of five lamports, ends when nobody settled it, and gives them back to whom the entry names. Each of the four is a run of the file that is deployed, and the premises of the next are what the one before left.
+an entry of five lamports, ends when nobody settled it (`a_vault_ends`, over any first state), and gives them back to whom the entry names. Each of the four is a run of the file that is deployed, and the premises of the next are what the
+one before left. `Whole/Witness` has the world after the third for the one statement.
 
 Of the premises one is left standing, `Enough`: that a machine has units enough for a transaction of one of these four instructions.
 -/
@@ -219,10 +220,32 @@ def backK : Dg := ⟨8, 0, 0, 0⟩
 def bondK : Dg := ⟨4, 0, 0, 0⟩
 def tokenK : Dg := ⟨0x93a165d7e1f6dd06, 0xac79ebce46e1cbd9, 0x91375b5fed85b41c, 0xa900ff7e85f58c3a⟩
 
-/-- The terms: a lease and an end of one slot each, a window and a gap of one, a step ledger that is named, and batches of entries alone. -/
-def openTerms : List UInt8 := [.ofNat Life.opOpen] ++ (List.replicate 230 0 ++ (leB 8 1 ++ (leB 8 0 ++ (leB 8 1 ++ (leB 8 1 ++ (leB 8 1 ++ (List.replicate 24 0 ++ (leB 8 1 ++ (List.replicate 42 0 ++ ([1] ++ (leB 8 0 ++ (leB 8 1 ++ leB 8 1))))))))))))
-theorem openTerms_fit : openTerms.length = openLen ∧ termsFit openTerms = true ∧ (wordIn openTerms .b8 iLease).toNat = 1 ∧ (wordIn openTerms .b8 iWind).toNat = 1 ∧ (openTerms.drop iNamespace).take 32 = List.replicate 32 0 ∧
-    ∀ j, j < 4 → wordIn openTerms .b8 (iMint + 8 * j) = 0 := by decide +kernel
+/-- The terms: a lease and an end of one slot each, a window and a gap of one, a step ledger that is named, and batches of entries alone, for a ledger whose first state is `r`. -/
+def openTerms (r : Dg) : List UInt8 :=
+  [.ofNat Life.opOpen] ++ (List.replicate 64 0 ++ (dgB r ++ (List.replicate 134 0 ++ (leB 8 1 ++ (leB 8 0 ++ (leB 8 1 ++ (leB 8 1 ++ (leB 8 1 ++ (List.replicate 24 0 ++ (leB 8 1 ++ (List.replicate 42 0 ++ ([1] ++ (leB 8 0 ++ (leB 8 1 ++ leB 8 1))))))))))))))
+
+/-- `a = b` by the kernel alone: these bytes are a list whose length is known, whatever `r` is, and the elaborator would unfold them one by one. -/
+local elab "kernel_same" : tactic => do
+  let g ← Lean.Elab.Tactic.getMainGoal
+  let some (_, a, _) := (← Lean.instantiateMVars (← g.getType)).eq? | throwError "kernel_same: the goal is no equation"
+  g.assign (← Lean.Meta.mkEqRefl a)
+
+theorem openTerms_length (r : Dg) : (openTerms r).length = openLen := by simp only [openTerms, List.length_append, List.length_replicate, dgB_length, leB_length]; decide
+/-- The program takes them, whatever the first state is: it makes no test of that. -/
+theorem openTerms_fit (r : Dg) : termsFit (openTerms r) = true := by kernel_same
+theorem openTerms_lease (r : Dg) : wordIn (openTerms r) .b8 iLease = 1 := by kernel_same
+theorem openTerms_wind (r : Dg) : wordIn (openTerms r) .b8 iWind = 1 := by kernel_same
+theorem openTerms_name (r : Dg) : ((openTerms r).drop iNamespace).take 32 = List.replicate 32 0 := by kernel_same
+theorem openTerms_mint (r : Dg) : ∀ j, j < 4 → wordIn (openTerms r) .b8 (iMint + 8 * j) = 0 := fun j hj => by
+  rcases (by omega : j = 0 ∨ j = 1 ∨ j = 2 ∨ j = 3) with rfl | rfl | rfl | rfl <;> kernel_same
+theorem openTerms_state (r : Dg) : (dg4 fun j => wordIn (openTerms r) .b8 (iState + 8 * j)) = r := by
+  have e : ∀ x : BitVec 64, (wordIn (leB 8 (.ofBitVec x)) .b8 0).toBitVec = x := fun x => by rw [wordIn_leB (k := 8) (by decide) (UInt64.toNat_lt _)]
+  obtain ⟨a, b, c, d⟩ := r
+  have h0 : wordIn (openTerms ⟨a, b, c, d⟩) .b8 (iState + 8 * 0) = wordIn (leB 8 (.ofBitVec a)) .b8 0 := by kernel_same
+  have h1 : wordIn (openTerms ⟨a, b, c, d⟩) .b8 (iState + 8 * 1) = wordIn (leB 8 (.ofBitVec b)) .b8 0 := by kernel_same
+  have h2 : wordIn (openTerms ⟨a, b, c, d⟩) .b8 (iState + 8 * 2) = wordIn (leB 8 (.ofBitVec c)) .b8 0 := by kernel_same
+  have h3 : wordIn (openTerms ⟨a, b, c, d⟩) .b8 (iState + 8 * 3) = wordIn (leB 8 (.ofBitVec d)) .b8 0 := by kernel_same
+  simp only [dg4, h0, h1, h2, h3, e]
 
 /-- The vault's address. -/
 def vaultK : Dg := ⟨(wordIn (tagB "SSQVAULT") .b8 0).toBitVec, (wordIn (List.replicate 32 0) .b8 0).toBitVec, 7, 7⟩
@@ -273,7 +296,7 @@ theorem host_at (K : List UInt8 → Nat → UInt64) (cost : UInt32 → VmState �
   derives := fun _ _ => ⟨derived_same, derived_same⟩
 
 /-- The bonds' account is as the program asks it. -/
-theorem bonds_hold : Bonds (accWith tokenK 1000 bondData) vaultK openTerms := by
+theorem bonds_hold (r : Dg) : Bonds (accWith tokenK 1000 bondData) vaultK (openTerms r) := by
   have hd : bondData.length < 2 ^ 20 := by rw [bondData_length]; decide
   obtain ⟨-, -, len, ⟨y, y1, y2⟩, there⟩ := accWith_is (o := tokenK) (lam := 1000) hd
   have F := (accWith_is (o := tokenK) (lam := 1000) hd).1.flat
@@ -290,7 +313,7 @@ theorem bonds_hold : Bonds (accWith tokenK 1000 bondData) vaultK openTerms := by
     · exact congrArg some (UInt64.toBitVec_inj.1 h1)
     · exact congrArg some (UInt64.toBitVec_inj.1 h2)
     · exact congrArg some (UInt64.toBitVec_inj.1 h3)
-  · rw [openTerms_fit.2.2.2.2.2 j hj]
+  · rw [openTerms_mint r j hj]
     obtain ⟨x, hx⟩ := there (8 * j) (by omega)
     rw [hx]
     have e : bondData = List.replicate (8 * j) 0 ++ (List.replicate 8 0 ++ (List.replicate (24 - 8 * j) 0 ++ (dgB vaultK ++ (List.replicate 44 0 ++ ([1] ++ List.replicate 56 0))))) := by
@@ -375,13 +398,28 @@ theorem entryK_at (K : List UInt8 → Nat → UInt64) (t : UInt64) : At ((chainA
   have h := there_is (K := K) (t := t) (I := progK) (P := progK) (a := tagB "SSQDEPST") (k := dgB vaultK) (c := leB 8 (.ofNat 0)) (by decide) (by rw [dgB_length]; decide) (by decide)
   rwa [show wordIn (tagB "SSQDEPST") .b8 0 = word "SSQDEPST" from wordIn_leB (k := 8) (by decide) (word "SSQDEPST").toNat_lt, wordIn_leB (k := 8) (by decide) (by decide)] at h
 
+/-- **What there is after three runs**, by which a vault was opened over the state `r`, took five lamports, and ended: the accounts after each, `W1`, `W2` and `W`, and the port that it is. -/
+structure Ended (K : List UInt8 → Nat → UInt64) (Q : Asked) (Nt : Native Unit) (out : Assembled) (r : Dg) (W1 W2 W : World) (P : Port) (Bs : List (List Exit)) (rent more slot : Nat) : Prop where
+  life : Life ((chainAt K 1).run progK) K Q progK (· = vaultK) out [⟨W2, W, 4, (chainAt K 4).run progK, inputOf W2 progK (freezeSlots vaultK) freezeData⟩,
+    ⟨W1, W2, 2, (chainAt K 2).run progK, inputOf W1 progK (depositSlots senderK vaultK entryK) (depositData 5 Dg.zero backK)⟩,
+    ⟨firstDay, W1, 1, (chainAt K 1).run progK, inputOf firstDay progK (openSlots openerK vaultK bondK) (openTerms r)⟩] 4 W
+  stands : Stands ((chainAt K 1).run progK) (WasTold K) K Q Nt progK (· = vaultK) 3 4 W
+  opened : IsVault (W1 vaultK) progK ∧ ∃ window gap rent more, BooksOf ((chainAt K 1).run progK) K Q progK W1 vaultK (fresh_ r 1 1 1 window gap) [] rent more
+  sent : IsVault (W2 vaultK) progK ∧ ∃ P Bs rent more, BooksOf ((chainAt K 1).run progK) K Q progK W2 vaultK P Bs rent more ∧ P.v.settledAt = 1
+  ended : IsVault (W vaultK) progK
+  books : BooksOf ((chainAt K 1).run progK) K Q progK W vaultK P Bs rent more
+  frozen : P.v.frozen = true ∧ P.v.settledAt = 1
+  untaken : P.v.inbox = 0 ∧ P.v.deposits[0]? = some (backK, 5) ∧ P.v.reclaimed = []
+  since : slot ≤ 4 ∧ Since turbo Q Nt vaultK slot (Settle.patient P more) ∧ Early 3 4 P
+  record : (W entryK).own progK ∧ (W entryK).w dKind = some (.ofNat kValue) ∧ ∃ y : Nat → UInt64, (∀ j, j < 4 → (W entryK).w (dPayer + 8 * j) = some (y j)) ∧ dg4 y = senderK
+  back : W backK = firstDay backK
+  all : ∀ k, Full (W k) ∧ ∀ z, (W k).hw aLamports = some z → z.toNat < 2 ^ 62
+
 set_option maxHeartbeats 1600000 in
-/-- **There is a life in which a vault opens, takes five lamports, ends, and gives them back**: by four runs of the emitted file, on one chain, for any hash. So the premises of the theorems over `Life` are met together, and by a
-world that has a vault. `Q` is what the ledger's hash was asked of, for which it is enough that it has what these inputs open. -/
-theorem a_whole_life {out : Assembled} (b : build = .ok out) (K : List UInt8 → Nat → UInt64) (Nt : Native Unit) (cost : UInt32 → VmState → Int64) (enough : Enough out fun t => handlerOf ((chainAt K t).run progK) cost) (Q : Asked)
-    (heard : ∀ (t : UInt64) (W : World) (ns : List Passed) (data : List UInt8), Heard ((chainAt K t).run progK) Q (inputOf W progK ns data)) :
-    ∃ (rs : List Past_) (W : World) (P : Port) (Bs : List (List Exit)) (rent more : Nat), rs.length = 4 ∧ Life ((chainAt K 1).run progK) K Q progK (· = vaultK) out rs 5 W ∧ BooksOf ((chainAt K 1).run progK) K Q progK W vaultK P Bs rent more ∧
-      ∃ y y', (firstDay backK).hw aLamports = some y ∧ (W backK).hw aLamports = some y' ∧ y.toNat + 5 ≤ y'.toNat := by
+/-- **There is one**: a vault opens, takes five lamports and ends, by three runs of the emitted file, on one chain, for any hash and any first state. `Q` is what the ledger's hash was asked of, for which it is enough that it
+has what these inputs open. -/
+theorem a_vault_ends {out : Assembled} (b : build = .ok out) (K : List UInt8 → Nat → UInt64) (Nt : Native Unit) (cost : UInt32 → VmState → Int64) (enough : Enough out fun t => handlerOf ((chainAt K t).run progK) cost) (Q : Asked)
+    (heard : ∀ (t : UInt64) (W : World) (ns : List Passed) (data : List UInt8), Heard ((chainAt K t).run progK) Q (inputOf W progK ns data)) (r : Dg) : ∃ W1 W2 W P Bs rent more slot, Ended K Q Nt out r W1 W2 W P Bs rent more slot := by
   have names := names_hold K 1
   have life0 := firstDay_life K Q out
   have st0 : Stands ((chainAt K 1).run progK) (WasTold K) K Q Nt progK (· = vaultK) ([] : List Past_).length 0 firstDay :=
@@ -395,25 +433,25 @@ theorem a_whole_life {out : Assembled} (b : build = .ok out) (K : List UInt8 →
   have apart : ∀ {k : Dg}, k.c ≠ 7 → Nowhere ((chainAt K 1).run progK) progK (· = vaultK) k := nowhere K 1
   have v7 : vaultK.c = 7 := rfl
   have ne7 : ∀ {k : Dg}, k.c ≠ 7 → k ≠ vaultK := fun h e => h (by rw [e]; rfl)
-  have vo := openTerms_fit
   -- The vault opens, in slot 1.
   have nv : vaultK ≠ bondK := (ne7 (by decide)).symm
-  obtain ⟨vm1, k1, en1, hm1, pay1⟩ := enough 1 firstDay (openSlots openerK vaultK bondK) openTerms Life.opOpen (four_allowed (ne7 (by decide)) (by decide) (by decide) nv (ne7 (by decide)).symm (by decide) (firstDay_full _) (firstDay_full _) (firstDay_full _) (firstDay_full _)) (by decide) (Nat.le_of_eq vo.1) (by decide) rfl
-  obtain ⟨W1, P1, rent1, more1, life1, st1, iv1, bk1, since1, early1, ⟨root, window, gap, eP⟩, same1, ⟨a1, a2, a3, a4, a5⟩, fullV1, others1⟩ := anyone_opens b names (Nt := Nt) life0 st0 (Nat.zero_le _) (host 1) run_serves run_pays run_rents cheap
-    (who := openerK) (V := vaultK) (bond := bondK) (data := openTerms) rfl (fun U hU t n a => by
+  obtain ⟨vm1, k1, en1, hm1, pay1⟩ := enough 1 firstDay (openSlots openerK vaultK bondK) (openTerms r) Life.opOpen (four_allowed (ne7 (by decide)) (by decide) (by decide) nv (ne7 (by decide)).symm (by decide) (firstDay_full _) (firstDay_full _) (firstDay_full _) (firstDay_full _)) (by decide) (Nat.le_of_eq (openTerms_length r)) (by decide) rfl
+  obtain ⟨W1, P1, rent1, more1, life1, st1, iv1, bk1, since1, early1, ⟨window, gap, eP⟩, same1, ⟨a1, a2, a3, a4, a5⟩, fullV1, others1⟩ := anyone_opens b names (Nt := Nt) life0 st0 (Nat.zero_le _) (host 1) run_serves run_pays run_rents cheap
+    (who := openerK) (V := vaultK) (bond := bondK) (data := openTerms r) rfl (fun U hU t n a => by
       have := at_is a; rw [vaultK_is] at this
-      exact names_apart t vaultTag_ (by simp [otherNames]) (UInt64.toBitVec_inj.1 (congrArg Dg.a this)).symm) vo.1 rfl vo.2.1
-    (by rw [vo.2.2.2.2.1]; exact there_is (by decide) (by rw [dgB_length]; decide) (by decide)) ⟨ne7 (by decide), by decide, by decide, nv, (ne7 (by decide)).symm, by decide⟩ (apart (by decide)) (apart (by decide))
-    ⟨(firstDay_plain (by decide)).1, (firstDay_plain (by decide)).2.1⟩ ⟨(firstDay_plain nv).1, (firstDay_plain nv).2.1⟩ (by rw [firstDay_bond]; exact bonds_hold) (firstDay_rich (.inl rfl)) (by rw [big]; exact Nat.le_trans cv (by decide))
+      exact names_apart t vaultTag_ (by simp [otherNames]) (UInt64.toBitVec_inj.1 (congrArg Dg.a this)).symm) (openTerms_length r) rfl (openTerms_fit r)
+    (by rw [openTerms_name]; exact there_is (by decide) (by rw [dgB_length]; decide) (by decide)) ⟨ne7 (by decide), by decide, by decide, nv, (ne7 (by decide)).symm, by decide⟩ (apart (by decide)) (apart (by decide))
+    ⟨(firstDay_plain (by decide)).1, (firstDay_plain (by decide)).2.1⟩ ⟨(firstDay_plain nv).1, (firstDay_plain nv).2.1⟩ (by rw [firstDay_bond]; exact bonds_hold r) (firstDay_rich (.inl rfl)) (by rw [big]; exact Nat.le_trans cv (by decide))
     (fun x _ => firstDay_full x) (fun x hx z hz => by
       obtain ⟨-, -, l, l1, l2⟩ := firstDay_plain (k := x) (hx.elim (fun e => by rw [e]; decide) fun e => by rw [e]; exact nv)
       cases l1.symm.trans hz; omega) (heard 1 _ _ _) en1 hm1 pay1
+  rw [openTerms_state, openTerms_lease, openTerms_wind] at eP
   subst eP
   have e6 : entryK ≠ vaultK := fun e => by rw [vaultK_is] at e; exact absurd (congrArg Dg.a e) (by decide +kernel)
   have untouched : ∀ {k : Dg}, k ≠ openerK → k ≠ vaultK → k ≠ bondK → k ≠ Dg.zero → W1 k = firstDay k := fun h1 h2 h3 h4 => same1 _ h1 h2 h3 h4
   have wE : W1 entryK = firstDay entryK := untouched (by decide +kernel) e6 (by decide +kernel) (by decide +kernel)
   have wS : W1 senderK = firstDay senderK := untouched (by decide) (ne7 (by decide)) (by decide) (by decide)
-  have fz : Full (W1 Dg.zero) := (others1 _ (.inr (.inr rfl))).2
+  have fz : Full (W1 Dg.zero) := (others1 _ (.inr (.inr rfl))).2.1
   have lamV : ∀ z, (W1 vaultK).hw aLamports = some z → z.toNat ≤ 2 ^ 40 + 2 ^ 30 := fun z hz => by
     cases a4.symm.trans hz
     obtain ⟨-, -, l, l1, l2⟩ := firstDay_plain nv
@@ -424,7 +462,7 @@ theorem a_whole_life {out : Assembled} (b : build = .ok out) (K : List UInt8 →
   have ns2 : (senderK ≠ vaultK) := ne7 (by decide)
   obtain ⟨vm2, k2, en2, hm2, pay2⟩ := enough 2 W1 (depositSlots senderK vaultK entryK) (depositData 5 Dg.zero backK) Life.opDeposit (four_allowed ns2 (by decide +kernel) (by decide) e6.symm (ne7 (by decide)).symm (by decide +kernel)
     (wS ▸ firstDay_full _) fullV1 (wE ▸ firstDay_full _) fz) (by decide) (by rw [depositData_length]; decide) (by decide) rfl
-  obtain ⟨W2, P2, Bs2, rent2, life2, st2, iv2, bk2, eP2, ⟨s2, le2, since2, early2⟩, own2, kind2, paid2, same2, fullV2, fullE2, fullS2, ⟨b1, b2, b3, b4, b5⟩, ⟨c1, c2, c3, c4, c5⟩, ⟨d1, d2, d3⟩⟩ :=
+  obtain ⟨W2, P2, Bs2, rent2, life2, st2, iv2, bk2, eP2, ⟨s2, le2, since2, early2⟩, own2, kind2, paid2, same2, fullV2, fullE2, fullS2, ⟨b1, b2, b3, b4, b5⟩, ⟨c1, c2, c3, c4, c5⟩, ⟨d1, d2, d3⟩, fullZ2, lamZ2⟩ :=
     anyone_deposits b names (Nt := Nt) life1 st1 (by show 1 < _; decide) (by decide) (by decide) (host 2) run_serves run_pays run_rents cheap iv1 (Nat.le_refl _) since1 early1 bk1 rfl
       (who := senderK) (E := entryK) (to := Dg.zero) (back := backK) (n := 5) (by decide) (by show 0 + 5 < _; decide) (entryK_at K 1) (by rw [wE]; exact ⟨(firstDay_plain (by decide +kernel)).1, (firstDay_plain (by decide +kernel)).2.1⟩)
       (apart (by decide)) (apart (by decide)) (by decide) (by rw [wS]; exact ⟨(firstDay_plain (by decide)).1, (firstDay_plain (by decide)).2.1⟩) (by rw [wS]; exact firstDay_rich (.inr rfl))
@@ -454,41 +492,83 @@ theorem a_whole_life {out : Assembled} (b : build = .ok out) (K : List UInt8 →
     | zero => cases e; exact fullV2
     | succ i => simp [freezeSlots] at e⟩ (by show 1 ≤ 4; decide) (by decide) (by decide) rfl
   obtain ⟨W3, P3, Bs3, rent3, life3, st3, bk3, eP3, ⟨s3, le3, since3, early3⟩, same3, fullV3, iv3, lam3⟩ := anyone_freezes b names life2 st2 (by show 2 < _; decide) (by decide) (by decide) (host 4) run_serves iv2 fullV2 le2 since2 early2 bk2 rfl
-    (by show (wordIn openTerms .b8 iWind).toNat ≠ 0; rw [vo.2.2.2.1]; decide) (by show 1 + (wordIn openTerms .b8 iLease).toNat + (wordIn openTerms .b8 iWind).toNat < 4; rw [vo.2.2.1, vo.2.2.2.1]; decide) (heard 4 _ _ _) en3 hm3 pay3
+    (by show (1 : UInt64).toNat ≠ 0; decide) (by show 1 + (1 : UInt64).toNat + (1 : UInt64).toNat < 4; decide) (heard 4 _ _ _) en3 hm3 pay3
   have xE : W3 entryK = W2 entryK := same3 _ e6
   have xS : W3 senderK = W2 senderK := same3 _ ns2
   have xB : W3 backK = firstDay backK := (same3 _ (ne7 (by decide))).trans ((same2 _ (by decide) (ne7 (by decide)) (by decide +kernel) (by decide)).trans (untouched (by decide) (ne7 (by decide)) (by decide) (by decide)))
-  -- And in slot 5 the five go back.
-  have se : (reclaimSlots vaultK entryK backK senderK) = [.new vaultK false true, .new entryK false true, .new backK false true, .new senderK false true] := by unfold reclaimSlots; rw [ite_eq_right (by decide)]
-  have whole3 : ∀ x, x = vaultK ∨ x = entryK ∨ x = backK ∨ x = senderK → Full (W3 x) := fun x hx => by
-    rcases hx with rfl | rfl | rfl | rfl
-    · exact fullV3
-    · rw [xE]; exact fullE2
-    · rw [xB]; exact firstDay_full _
-    · rw [xS]; exact fullS2
-  obtain ⟨vm4, k4, en4, hm4, pay4⟩ := enough 5 W3 (reclaimSlots vaultK entryK backK senderK) reclaimData Life.opReclaim (by
-    rw [se]; exact four_allowed e6.symm (ne7 (by decide)).symm (ne7 (by decide)).symm (by decide +kernel) (by decide +kernel) (by decide) (whole3 _ (.inl rfl)) (whole3 _ (.inr (.inl rfl))) (whole3 _ (.inr (.inr (.inl rfl)))) (whole3 _ (.inr (.inr (.inr rfl)))))
-    (by rw [se]; decide) (by decide) (by decide) rfl
-  obtain ⟨yp, yp1, yp2⟩ := paid2
-  obtain ⟨W4, P4, Bs4, rent4, y, y', life4, bk4, hy, hy', le4⟩ := anyone_reclaims b names life3 st3 (by show 3 < _; decide) (by decide) (by decide) (host 5) run_serves iv3 le3 since3 early3 bk3 (by rw [eP3]) (i := 0) (n := 5) (to := backK) (E := entryK) (who := senderK)
-    (by rw [eP3]; rfl) (by rw [eP3]; exact Nat.zero_le _) (by rw [eP3]; exact List.not_mem_nil) (entryK_at K 1) (by rw [xE]; exact own2) (by rw [xE, kind2]; decide) ⟨fun j hj => by rw [xE]; exact yp1 j hj, yp2⟩ ⟨apart (by decide), apart (by decide)⟩ whole3
-    (fun x hx z hz => by
-      rcases hx with rfl | rfl | rfl | rfl
-      · rw [lam3] at hz; cases b4.symm.trans hz
-        have := lamV b1 b3
-        have : (5 : UInt64).toNat = 5 := rfl
-        omega
-      · rw [xE] at hz; cases c4.symm.trans hz
-        rw [wE] at c3
-        obtain ⟨-, -, l, l1, l2⟩ := firstDay_plain (k := entryK) (by decide +kernel)
-        cases l1.symm.trans c3
-        have c5 : c2.toNat ≤ c1.toNat + (Life.entryCost (perByte 3480 0x4000000000000000)).toNat := c5
-        omega
-      · rw [xB] at hz
-        obtain ⟨-, -, l, l1, l2⟩ := firstDay_plain (k := backK) (by decide)
-        cases l1.symm.trans hz; omega
-      · rw [xS] at hz; cases d2.symm.trans hz
-        rw [big] at d3; omega) (heard 5 _ _ _) en4 hm4 pay4
-  exact ⟨_, W4, P4, Bs4, rent4, more1, rfl, life4, bk4, y, y', by rw [← xB]; exact hy, hy', le4⟩
-#assert_std_axioms a_whole_life
+  refine ⟨W1, W2, W3, P3, Bs3, rent3, more1, s3, life3, st3, ⟨iv1, window, gap, rent1, more1, bk1⟩, ⟨iv2, _, Bs2, rent2, more1, bk2, rfl⟩, iv3, bk3, by rw [eP3]; exact ⟨rfl, rfl⟩, by rw [eP3]; exact ⟨rfl, rfl, rfl⟩, ⟨le3, since3, early3⟩, by rw [xE]; exact ⟨own2, kind2, paid2⟩, xB, fun k => ?_⟩
+  -- Each account, by the last run that was given it.
+  have day : ∀ {k : Dg}, k ≠ bondK → ∀ z, (firstDay k).hw aLamports = some z → z.toNat ≤ 2 ^ 40 := fun h z hz => by
+    obtain ⟨-, -, l, l1, l2⟩ := firstDay_plain h
+    cases l1.symm.trans hz; exact l2
+  have still : ∀ {k : Dg}, k ≠ vaultK → k ≠ senderK → k ≠ entryK → k ≠ Dg.zero → W3 k = W1 k := fun h1 h2 h3 h4 => (same3 _ h1).trans (same2 _ h2 h1 h3 h4)
+  by_cases h1 : k = vaultK
+  · subst h1
+    refine ⟨fullV3, fun z hz => ?_⟩
+    rw [lam3] at hz; cases b4.symm.trans hz
+    have := lamV b1 b3
+    have : (5 : UInt64).toNat = 5 := rfl
+    omega
+  by_cases h2 : k = senderK
+  · subst h2
+    refine ⟨by rw [xS]; exact fullS2, fun z hz => ?_⟩
+    rw [xS] at hz; cases d2.symm.trans hz
+    rw [big] at d3; omega
+  by_cases h3 : k = entryK
+  · subst h3
+    refine ⟨by rw [xE]; exact fullE2, fun z hz => ?_⟩
+    rw [xE] at hz; cases c4.symm.trans hz
+    rw [wE] at c3
+    have := day (by decide +kernel) _ c3
+    have c5 : c2.toNat ≤ c1.toNat + (Life.entryCost (perByte 3480 0x4000000000000000)).toNat := c5
+    omega
+  by_cases h4 : k = Dg.zero
+  · subst h4
+    obtain ⟨-, -, y, y', y1, y2, y3⟩ := others1 Dg.zero (.inr (.inr rfl))
+    refine ⟨by rw [same3 _ h1]; exact fullZ2, fun z hz => ?_⟩
+    rw [same3 _ h1, lamZ2] at hz; cases y2.symm.trans hz
+    have := day (by decide) _ y1
+    omega
+  rw [still h1 h2 h3 h4]
+  by_cases h5 : k = openerK
+  · subst h5
+    obtain ⟨-, f, y, y', y1, y2, y3⟩ := others1 openerK (.inl rfl)
+    refine ⟨f, fun z hz => ?_⟩
+    cases y2.symm.trans hz
+    have := day (by decide) _ y1
+    omega
+  by_cases h6 : k = bondK
+  · subst h6
+    obtain ⟨-, f, y, y', y1, y2, y3⟩ := others1 bondK (.inr (.inl rfl))
+    refine ⟨f, fun z hz => ?_⟩
+    cases y2.symm.trans hz
+    rw [firstDay_bond, (accWith_is (o := tokenK) (lam := 1000) (d := bondData) (by rw [bondData_length]; decide)).2.1] at y1
+    cases y1
+    have : (1000 : UInt64).toNat = 1000 := rfl
+    omega
+  rw [untouched h5 h1 h6 h4]
+  exact ⟨firstDay_full _, fun z hz => by have := day h6 z hz; omega⟩
+
+theorem reclaim_slots : reclaimSlots vaultK entryK backK senderK = [.new vaultK false true, .new entryK false true, .new backK false true, .new senderK false true] := by unfold reclaimSlots; rw [ite_eq_right (by decide)]
+theorem reclaim_allowed {W : World} (full : ∀ k, Full (W k)) : Allowed W (reclaimSlots vaultK entryK backK senderK) := by
+  have ne7 : ∀ {k : Dg}, k.c ≠ 7 → vaultK ≠ k := fun h e => h (by rw [← e]; rfl)
+  rw [reclaim_slots]
+  exact four_allowed (fun e => by rw [vaultK_is] at e; exact absurd (congrArg Dg.a e) (by decide +kernel)) (ne7 (by decide)) (ne7 (by decide)) (by decide +kernel) (by decide +kernel) (by decide) (full _) (full _) (full _) (full _)
+
+set_option maxHeartbeats 800000 in
+/-- **And the five lamports go back**: a whole life of a vault, by four runs. So the premises of the theorems over `Life` are met together, and by a world that has a vault. -/
+theorem a_whole_life {out : Assembled} (b : build = .ok out) (K : List UInt8 → Nat → UInt64) (Nt : Native Unit) (cost : UInt32 → VmState → Int64) (enough : Enough out fun t => handlerOf ((chainAt K t).run progK) cost) (Q : Asked)
+    (heard : ∀ (t : UInt64) (W : World) (ns : List Passed) (data : List UInt8), Heard ((chainAt K t).run progK) Q (inputOf W progK ns data)) :
+    ∃ (rs : List Past_) (W : World) (P : Port) (Bs : List (List Exit)) (rent more : Nat), rs.length = 4 ∧ Life ((chainAt K 1).run progK) K Q progK (· = vaultK) out rs 5 W ∧ BooksOf ((chainAt K 1).run progK) K Q progK W vaultK P Bs rent more ∧
+      ∃ y y', (firstDay backK).hw aLamports = some y ∧ (W backK).hw aLamports = some y' ∧ y.toNat + 5 ≤ y'.toNat := by
+  obtain ⟨W1, W2, W3, P3, Bs3, rent3, more1, s3, E⟩ := a_vault_ends b K Nt cost enough Q heard Dg.zero
+  obtain ⟨u1, u2, u3⟩ := E.untaken
+  obtain ⟨le3, since3, early3⟩ := E.since
+  obtain ⟨own, kind, yp, yp1, yp2⟩ := E.record
+  obtain ⟨vm4, k4, en4, hm4, pay4⟩ := enough 5 W3 (reclaimSlots vaultK entryK backK senderK) reclaimData Life.opReclaim (reclaim_allowed fun k => (E.all k).1) (by rw [reclaim_slots]; decide) (by decide) (by decide) rfl
+  obtain ⟨W4, P4, Bs4, rent4, y, y', life4, bk4, hy, hy', le4⟩ := anyone_reclaims b (names_hold K 1) E.life E.stands (by show 3 < _; decide) (by decide) (by decide) (host_at K cost 5) run_serves E.ended le3 since3 early3 E.books E.frozen.1 (i := 0) (n := 5)
+    (to := backK) (E := entryK) (who := senderK) u2 (by rw [u1]; exact Nat.le_refl _) (by rw [u3]; exact List.not_mem_nil) (entryK_at K 1) own (by rw [kind]; decide) ⟨yp1, yp2⟩ ⟨nowhere K 1 (by decide), nowhere K 1 (by decide)⟩
+    (fun x _ => (E.all x).1) (fun x _ => (E.all x).2) (heard 5 _ _ _) en4 hm4 pay4
+  exact ⟨_, W4, P4, Bs4, rent4, more1, rfl, life4, bk4, y, y', by rw [← E.back]; exact hy, hy', le4⟩
+#assert_std_axioms a_vault_ends a_whole_life
 end SolanaLift.Vault

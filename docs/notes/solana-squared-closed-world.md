@@ -47,6 +47,15 @@ has there. An entry's sender knows, when it is sent, the slot by which that is s
 | `Setup.producers` | producers follow the rule, the lottery gives a pivot in every 22,118 slots and enough slots on the rules, and no two of their blocks have one digest | the first is the node's; how likely the second fails is counted in `Samasika/MarginNumbers`, and the two are not joined |
 | `Fits`, of each transaction in `Out` | the transaction's units are enough, and what it hashes is among what `Broken` ranges over | the first by measurement; the second is a choice of what is counted |
 
+**What meets the premises.** All of them together hold of a world that is written down (`Whole/Witness.a_world`): on one chain a vault was opened over the root of a ledger in which nobody has anything, took an entry of
+five lamports, and ended, by three runs of the emitted file. What is counted as hashed there is the first ledger's commitment and what these runs open, and no more; if it were everything, two of it would have one digest
+and the statement would say nothing. The statement then says of that world that the five go back. What stands beside it is that a machine has units enough (`Enough`). That world has no settled batch, for one needs a last
+proof that was taken, and none is in Lean; so of `shown` and `certified` it shows only that they hold where nothing was settled, and of `carried` where nothing was carried out. A batch that is proved, by itself, is in
+`Whole/Fields` (`a_tick_is_proved`), with what several premises fail of.
+
+**Two transactions after one another.** `Whole/Deadline.an_entry_comes_back`: after a vault was ended, what the statement takes for granted holds of the world after it, so the two steps compose. An entry that no batch took
+comes back by two transactions that nobody else has to agree to, at any slot past the end of its window (or the vault's first slot), the lease and the slots after it. Its record has to be there still, which nobody proved.
+
 That the program does not refuse a vault's end, nor a payment, were two more premises until 24 December. They are theorems now (`anyone_freezes`, `anyone_reclaims`, `anyone_claims`, `anyone_escapes` in `Vault/`), and
 `Whole/Leaving` joins the last to the ledger: whoever has the ledger under the root has the bytes that open each account in it.
 
