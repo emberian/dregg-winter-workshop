@@ -5,7 +5,7 @@ import RvLift.Arx.Tier
 # A plan's instances with fewer words, checked
 
 The lifter writes, for a region, every register and store the region leaves, because it does not know
-which of them the rest of the run reads. The expansion does. `optimize` rewrites the instances a plan
+which of them the rest of the run reads. The expansion does. `optimizeWith` rewrites the instances a plan
 expands to:
 
 * an output no link, access, public word or pin names is dropped, with the ops that only it needed and
@@ -15,8 +15,9 @@ expands to:
 * equal ops of a program are one op (`simOps`);
 * the condition registers, which are pinned to `1`, are fields of one word pinned once (`packTs`).
 
-What it writes is not trusted. `Opt.ok` checks each program against its old one (`TOpt.ok`: once per
-program, not per instance) and each instance's links and pins (`Opt.instOk`), and `optimize_sound` is
+`Opt.search` finds the programs' rewritings, one per program, and `Opt.fill` writes the instances from them.
+Neither is trusted. `Opt.ok` checks each program against its old one (`TOpt.ok`: once per
+program, not per instance) and each instance's links and pins (`Opt.instOk`), and `optimizeWith_sound` is
 what the check means: if the new instances hold of some outputs, the old ones hold of some outputs, under
 which the accesses and the public words are what they are under the new.
 -/
@@ -579,9 +580,9 @@ def shrink (p : Prog 64) (np : Nat) (live pinned : Array Bool) : TOpt := Id.run 
     wd := wd.push 64
   return ⟨⟨nin, new.toList, out'.toList⟩, np, keep, μ, reps, named, wd⟩
 
-/-- The rewriting of a plan: which outputs are read is found from the words `roots` and the pins
-back through the instances' links until nothing changes, over all instances of a program together. -/
-def Opt.build (ts : Array (Prog 64 × Nat)) (insts : Array (Inst Nat)) (roots : List AVal) : Opt := Id.run do
+/-- The programs' rewritings, searched for: which outputs are read is found from the words `roots` and the
+pins back through the instances' links until nothing changes, over all instances of a program together. -/
+def Opt.search (ts : Array (Prog 64 × Nat)) (insts : Array (Inst Nat)) (roots : List AVal) : Array TOpt := Id.run do
   let opsOf := ts.map (·.1.ops.toArray)
   let outsOf := ts.map (·.1.outputs.toArray)
   -- a word as the one it is a copy of
@@ -630,28 +631,32 @@ def Opt.build (ts : Array (Prog 64 × Nat)) (insts : Array (Inst Nat)) (roots : 
       if let some (_, is) := need[i]! then
         for q in is do live := mark live src[k]![q]!
     if before == live then break
-  let os := (Array.range ts.size).map fun i => shrink ts[i]!.1 ts[i]!.2 live[i]! pinned[i]!
+  return (Array.range ts.size).map fun i => shrink ts[i]!.1 ts[i]!.2 live[i]! pinned[i]!
+
+/-- The instances under the programs' rewritings `os`: one pass, each instance from those before it. -/
+def Opt.fill (ts : Array (Prog 64 × Nat)) (os : Array TOpt) (insts : List (Inst Nat)) : Opt := Id.run do
   let pins := os.map fun t => (t.packs.toList.map fun g => (g.1, packOnes g.2))
-  let mut O : Opt := ⟨ts, os, Array.emptyWithCapacity insts.size, Array.emptyWithCapacity insts.size⟩
+  let mut O : Opt := ⟨ts, os, #[], #[]⟩
   for x in insts do
     let ls := x.links.toArray.map O.sub
-    let t := os[x.tmpl]!
+    let t := os.getD x.tmpl default
     let own := x.pins.filterMap fun (q, v) => match t.outs.getD q .gone with
       | .kept q' => some (q', v)
       | _ => none
     O := { O with
-      insts := O.insts.push ⟨x.tmpl, t.keep.toList.map fun i => (ls[i]!).getD (.const 0), pins[x.tmpl]! ++ own⟩
+      insts := O.insts.push ⟨x.tmpl, t.keep.toList.map fun i => ((ls[i]?).join).getD (.const 0), pins.getD x.tmpl [] ++ own⟩
       links := O.links.push ls }
   return O
 
 def Opt.subAcc (O : Opt) (x : AAcc) : Option AAcc :=
   (O.sub x.key).bind fun a => (O.sub x.rd).bind fun b => (O.sub x.wr).map fun c => ⟨a, b, c⟩
 
-/-- **The instances with fewer words**: the programs, the instances, and the accesses and public words
-named under them; `none` when the rewriting `Opt.build` wrote does not check. -/
-def optimize (ts : Array (Prog 64 × Nat)) (insts : List (Inst Nat)) (acc : List AAcc) (out : List AVal) :
+/-- **The instances with fewer words**, given the programs' rewritings `os`: the programs, the instances,
+and the accesses and public words named under them; `none` when `os` does not check. Nothing is searched
+for, and `os` is not trusted. -/
+def optimizeWith (os : Array TOpt) (ts : Array (Prog 64 × Nat)) (insts : List (Inst Nat)) (acc : List AAcc) (out : List AVal) :
     Option (Array (Prog 64 × Nat) × List (Inst Nat) × List AAcc × List AVal) :=
-  let O := { Opt.build ts insts.toArray (acc.flatMap AAcc.vals ++ out) with ts := ts }
+  let O := { Opt.fill ts os insts with ts := ts }
   if O.ok insts then
     (acc.mapM O.subAcc).bind fun acc' => (out.mapM O.sub).map fun out' => (O.new, O.insts.toList, acc', out')
   else none
@@ -667,12 +672,12 @@ theorem mapM_eval {α β γ : Type} {f : α → Option β} {g : α → γ} {g' :
     rw [List.map_cons, List.map_cons, h a b hb, mapM_eval h l bs hbs]
 
 /-- **What the smaller instances prove, the old ones prove**, with the same accesses and public words. -/
-theorem optimize_sound {ts ts' : Array (Prog 64 × Nat)} {insts insts' : List (Inst Nat)} {acc acc' : List AAcc}
-    {out out' : List AVal} (h : optimize ts insts acc out = some (ts', insts', acc', out')) {W' : Outs}
+theorem optimizeWith_sound {os : Array TOpt} {ts ts' : Array (Prog 64 × Nat)} {insts insts' : List (Inst Nat)} {acc acc' : List AAcc}
+    {out out' : List AVal} (h : optimizeWith os ts insts acc out = some (ts', insts', acc', out')) {W' : Outs}
     (hok : ∀ k (hk : k < insts'.length), (insts'[k]).Ok (progAt ts') W' k) :
     ∃ W : Outs, (∀ k (hk : k < insts.length), (insts[k]).Ok (progAt ts) W k) ∧
       acc.map (AAcc.eval W) = acc'.map (AAcc.eval W') ∧ out.map (AVal.eval W) = out'.map (AVal.eval W') := by
-  unfold optimize at h
+  unfold optimizeWith at h
   dsimp only at h
   split at h
   case isFalse => cases h
@@ -690,6 +695,6 @@ theorem optimize_sound {ts ts' : Array (Prog 64 × Nat)} {insts insts' : List (I
   obtain ⟨b3, e3, rfl⟩ := Option.map_eq_some_iff.1 hxy
   simp only [AAcc.eval, h2 _ _ e1, h2 _ _ e2, h2 _ _ e3]
 
-#assert_std_axioms TOpt.ok_vals progRel_iff Opt.ok_sound optimize_sound
+#assert_std_axioms TOpt.ok_vals progRel_iff Opt.ok_sound optimizeWith_sound
 
 end RvLift.Arx

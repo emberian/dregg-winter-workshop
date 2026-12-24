@@ -165,12 +165,15 @@ dreggference/web/public/*.wasm
 /panzk/crates/panzk-zkvm/artifacts/rvlift_art/gen_art_nft/plan/
 /panzk/crates/panzk-zkvm/artifacts/rvlift_art/gen_art_nft/guest.slcl
 /panzk/crates/panzk-zkvm/artifacts/rvlift_art/gen_art_nft/guest.slrn
+/panzk/crates/panzk-zkvm/artifacts/rvlift_art/gen_art_nft/guest.cert
 /panzk/crates/panzk-zkvm/artifacts/rvlift_art/gen_art_move/plan/
 /panzk/crates/panzk-zkvm/artifacts/rvlift_art/gen_art_move/guest.slcl
 /panzk/crates/panzk-zkvm/artifacts/rvlift_art/gen_art_move/guest.slrn
+/panzk/crates/panzk-zkvm/artifacts/rvlift_art/gen_art_move/guest.cert
 /panzk/crates/panzk-zkvm/artifacts/rvlift_art/gen_art_trait/plan/
 /panzk/crates/panzk-zkvm/artifacts/rvlift_art/gen_art_trait/guest.slcl
 /panzk/crates/panzk-zkvm/artifacts/rvlift_art/gen_art_trait/guest.slrn
+/panzk/crates/panzk-zkvm/artifacts/rvlift_art/gen_art_trait/guest.cert
 /onion/crates/dregg-onion/descriptors/onion_stamp_d16.slbc
 /solana-lift/artifacts/spl_token_transfer_checked.wprg
 /solana-lift/artifacts/spl_token_transfer_checked_elim.slbc

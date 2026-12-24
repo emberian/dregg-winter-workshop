@@ -30,3 +30,6 @@ import RvLift.Arx.ProgOpt
 import RvLift.Arx.PlanOpt
 import RvLift.Arx.Free
 import RvLift.Arx.Step
+import RvLift.Arx.KeyFile
+import RvLift.Arx.CertifiedKey
+import RvLift.Arx.KeyCertFile

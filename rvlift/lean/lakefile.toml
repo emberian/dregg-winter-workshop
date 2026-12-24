@@ -36,7 +36,9 @@ name = "rv-recv"
 root = "RvRecvMain"
 
 # A guest's key, derived once per program: `rv-key PROGRAM.elf PLANDIR OUTDIR` writes guest.slcl (the
-# key of RvLift.Arx.rvCanon, loaded by dsig_slab::slab_circuit) and guest.slrn (its witness definitions).
+# key of RvLift.Arx.rvCanon, loaded by dsig_slab::slab_circuit), guest.slrn (its witness definitions) and
+# guest.cert, from which `rv-key check PROGRAM.elf PLANDIR KEYDIR` checks the key against the ELF
+# (RvLift.Arx.verifyKeyCert; what the two digests then mean: RvLift.Arx.vk_proof_halts_elf_of_binding_proof).
 [[lean_exe]]
 name = "rv-key"
 root = "RvKeyMain"
