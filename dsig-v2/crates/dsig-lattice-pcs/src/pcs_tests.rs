@@ -22,12 +22,20 @@ use crate::verifier::{
     OuterLab71VerifyError, verify_open, verify_open_linear, verify_open_linear_with_mask,
 };
 
+/// The tests here take turns: `ratio_probe` is one maximum for the process, which some of them read and others raise with
+/// witnesses that are malformed on purpose.
+fn turn() -> std::sync::MutexGuard<'static, ()> {
+    static TURN: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    TURN.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 fn random_point(rng: &mut SplitMix64, n: usize) -> Vec<Ext5> {
     (0..n).map(|_| rng.ext5()).collect()
 }
 
 #[test]
 fn sparse_one_hot_matches_packed_bits_and_opens() {
+    let _turn = turn();
     let params = OuterLab71Params::setup_for_tier(14, SecurityTier::Everyday80, [7u8; 32]).unwrap();
     let ones = [3usize, 1024, 8191, 15_999];
     let mut packed = vec![0u64; params.shape.num_rings()];
@@ -56,6 +64,7 @@ fn sparse_one_hot_matches_packed_bits_and_opens() {
 
 #[test]
 fn general_fp61_simd_commit_matches_ntt_bit_for_bit_and_opens() {
+    let _turn = turn();
     let params = OuterLab71Params::setup_for_tier(13, SecurityTier::Everyday80, [21u8; 32]).unwrap();
     let mut rng = SplitMix64::new(1234);
     let evals: Vec<Fp> = (0..params.shape.num_scalars()).map(|_| rng.fp()).collect();
@@ -81,6 +90,7 @@ fn general_fp61_simd_commit_matches_ntt_bit_for_bit_and_opens() {
 
 #[test]
 fn regression_expected_kind_and_parameters_are_bound() {
+    let _turn = turn();
     let params = OuterLab71Params::setup_for_tier(13, SecurityTier::Everyday80, [55u8; 32]).unwrap();
     let mut rng = SplitMix64::new(2026);
     let packed: Vec<u64> = (0..params.shape.num_rings()).map(|_| rng.next_u64()).collect();
@@ -110,6 +120,7 @@ fn regression_expected_kind_and_parameters_are_bound() {
 
 #[test]
 fn adversarial_mutations_all_rejected() {
+    let _turn = turn();
     let params = OuterLab71Params::setup_for_tier(13, SecurityTier::Everyday80, [55u8; 32]).unwrap();
     let mut rng = SplitMix64::new(2027);
     let packed: Vec<u64> = (0..params.shape.num_rings()).map(|_| rng.next_u64()).collect();
@@ -240,6 +251,7 @@ fn two_point_weights(p0: &[Ext5], p1: &[Ext5], c: Ext5) -> Vec<Ext5> {
 /// ring element: at a point, at a dense form and at a factored one.
 #[test]
 fn a_packed_bit_column_opens_as_its_expanded_one_does() {
+    let _turn = turn();
     struct Split(Vec<Ext5>, Vec<Ext5>);
     /// Another form's weights, all of one slice: two terms that add up to them.
     struct Whole(Vec<Ext5>);
@@ -314,6 +326,7 @@ fn a_packed_bit_column_opens_as_its_expanded_one_does() {
 
 #[test]
 fn linear_form_opening_and_blinded_mask_claim_and_falsifiers() {
+    let _turn = turn();
     let nv = 13;
     let params = OuterLab71Params::setup_norm1_for_tier(nv, SecurityTier::Everyday80, [5u8; 32]).unwrap();
     let mut rng = SplitMix64::new(808);
@@ -364,6 +377,7 @@ fn linear_form_opening_and_blinded_mask_claim_and_falsifiers() {
 
 #[test]
 fn proof_size_report() {
+    let _turn = turn();
     for nv in [13usize, 16] {
         let params = OuterLab71Params::setup_norm1_for_tier(nv, SecurityTier::Everyday80, [3u8; 32]).unwrap();
         let mut rng = SplitMix64::new(nv as u64);
@@ -409,6 +423,7 @@ impl crate::prover::LinearForm for PointEqForm {
 
 #[test]
 fn adversarial_completeness_torture() {
+    let _turn = turn();
     use dsig_field::fp::P;
     use dsig_field::par;
     use crate::jl::ProveError;
@@ -733,6 +748,7 @@ fn adversarial_completeness_torture() {
 
 #[test]
 fn adversarial_completeness_torture_standard128() {
+    let _turn = turn();
     use dsig_field::par;
     use crate::jl::ProveError;
     use crate::outer_lab::ratio_probe;
