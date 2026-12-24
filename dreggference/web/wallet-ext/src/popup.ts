@@ -9,7 +9,7 @@ import type { Crossing, Entry, Overview } from "./ledger.ts";
 import { button, draw, el, field, setup } from "./ui.ts";
 import type { Sealed } from "./vault.ts";
 import type { Network, Recovered } from "./wallet.ts";
-import { CHANNEL, type Reply } from "./wire.ts";
+import { CHANNEL, type Reply, units as amountOf } from "./wire.ts";
 
 type State = { exists: boolean; account: Account | null; permissions: Permissions; network: Network | null; passkey: Sealed["passkey"] | null };
 const root = document.querySelector("main")!;
@@ -34,9 +34,8 @@ function paste(title: string, explain: string, label: string, name: string, star
 
 /** `text` in units of 10^-places. */
 function units(text: string, places: number): string {
-  const m = text.trim().match(/^(\d{1,9})(?:\.(\d+))?$/);
-  if (!m || (m[2]?.length ?? 0) > places) throw new Error("Enter an amount, with at most " + places + " decimals.");
-  const n = BigInt(m[1]!) * 10n ** BigInt(places) + BigInt((m[2] ?? "").padEnd(places, "0") || "0");
+  const n = amountOf(text, places);
+  if (n === undefined) throw new Error("Enter an amount, with at most " + places + " decimals, such as 0.5.");
   if (n === 0n) throw new Error("Enter an amount above zero.");
   return String(n);
 }

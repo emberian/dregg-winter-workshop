@@ -28,6 +28,14 @@ export function framed(b: Uint8Array): Uint8Array[] {
   return out;
 }
 
+/** `text` in units of 10^-places, or nothing when it is no such number. Half of the world writes a comma where the other half writes a point, and a phone's keyboard
+ *  has the one of its region. `1,500` is a thousand and a half to one reader and one and a half to another, so it is neither. */
+export function units(text: string, places: number): bigint | undefined {
+  const m = text.trim().match(/^(\d{1,12})(?:([.,])(\d+))?$/);
+  if (!m || (m[3]?.length ?? 0) > places || (m[2] === "," && m[3]!.length === 3 && !/^0+$/.test(m[1]!))) return;
+  return BigInt(m[1]!) * 10n ** BigInt(places) + BigInt((m[3] ?? "").padEnd(places, "0") || "0");
+}
+
 const DIGITS = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
 /** A Solana address, from its 32 bytes in hex. */
 export function base58(hex: string): string {

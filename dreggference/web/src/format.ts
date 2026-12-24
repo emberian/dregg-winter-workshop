@@ -2,14 +2,8 @@
 // Numbers and bytes as people read them.
 import { unhex } from "../wallet-ext/src/wire";
 
-export { base58 } from "../wallet-ext/src/wire";
+export { base58, units } from "../wallet-ext/src/wire";
 
-/** `text` in units of 10^-places, or nothing when it is no such number. */
-export function units(text: string, places: number): bigint | undefined {
-  const m = text.trim().match(/^(\d{1,12})(?:\.(\d+))?$/);
-  if (!m || (m[2]?.length ?? 0) > places) return;
-  return BigInt(m[1]!) * 10n ** BigInt(places) + BigInt((m[2] ?? "").padEnd(places, "0") || "0");
-}
 export function decimal(n: bigint, places: number): string {
   const digits = (n < 0n ? -n : n).toString().padStart(places + 1, "0"), cut = digits.length - places;
   const part = digits.slice(cut).replace(/0+$/, "");
