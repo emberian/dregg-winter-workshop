@@ -33,12 +33,9 @@ evaluation holds at its end:
   evaluation of a transparent ending that did not fail (their clause is `False`).
 * `pair`, `sndHom`, `run_model`, `OpsSound`, `accepts`: as in the receivers' End modules.
 
-The hiding ending (`2`) has no `OpsSound` here. A hiding run's Rust values are carried, and a
-product of two carried values is the proof's padded wire, while `FlatCHidModel`'s `mul` is the
-product: Rust's carried values are the model's only under a bank at which the product facts hold
-(`FlatCHidModel.products_bind`), so a per-call clause equating them is one nothing satisfies. Its
-End is the receivers' hiding `OpsSound` read under a bank, which none of the receivers' End
-modules has yet (each says so). -/
+The hiding ending (`2`) is `Dsig.Verifier.FlatCHidEnd`. A hiding run's Rust values are carried, and a
+product of two carried values is the proof's padded wire, so its clauses are read under a mask bank
+at which the product facts hold. -/
 
 namespace Dsig.Verifier.FlatCEnd
 

@@ -18,7 +18,7 @@ A lifter does the decoding *before* the proof. The code is public. So cut the ru
   [Reads], [An sBPF `.so`], [Contract bytecode], [An RV64IM ELF, with compressed instructions],
   [Meaning], [`Svm`, the specification of Solana's runtime], [`Jaune.Frame.run`], [A machine tied to the official Sail model],
   [Piece], [From cut point to cut point], [A basic block, or a whole path], [A region, with loop bodies unrolled],
-  [Theorem], [`bpfExecute_of_liftPlan`], [`SymSound.lift_cont`, `SegSound`], [`whole_received`, `registered_received`],
+  [Theorem], [`bpfExecute_of_liftPlan`], [`SymSound.lift_cont`, `SegSound`], [`whole_received`, `registered_received`, `hiding_received`],
   [Where], [`solana-lift/lean`], [`Dreggference/Evm`], [`rvlift/lean`],
 )
 
@@ -52,7 +52,7 @@ Here the program is ours and the *input* is the secret. An artist runs a generat
   + `rv-wit` computes the private words for one input.
   + The prover makes a hiding proof. The receiver checks it with the key, the five digests and nothing else.
 
-  What it learns is `registered_received`: on some private input this program halts with code 0 having written that output.
+  What it learns is `registered_received`: on some private input this program halts with code 0 having written that output. `hiding_received` says it for a proof that hides, with the check of the masked values taken apart.
 ]
 
 The plan is of one *path*. An input that would branch elsewhere has no witness, and trying shows that. So the rules are applied by arithmetic, and the program takes one path for every secret. A programmer of constant-time code has the habit already. Where two ways meet again after a few instructions the lifter can do it instead: it lifts both arms and selects where they meet (`liftFork_lifts`), and the program may branch on its secret.

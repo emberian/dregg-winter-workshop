@@ -92,7 +92,7 @@ A program of your own does the same with `dsig_slab::slab_circuit`: `LoadedSlabC
 
 ## What the receiver knows
 
-It has the digest of the key, the output and the proof. It needs neither the ELF, the plan nor the input. `RvLift.Arx.registered_received` says what follows: on some private input the program halts with code 0 having written that output.
+It has the digest of the key, the output and the proof. It needs neither the ELF, the plan nor the input. `RvLift.Arx.registered_received` says what follows: on some private input the program halts with code 0 having written that output. `RvLift.Arx.hiding_received` is the same for a proof that hides, with the check of the hidden values spelled out: what it still assumes is what a proof that hides nothing assumes, that the operations written in Rust do what their clauses say, and that two of the verifier's random draws did not hit one of a few bad values.
 
 It does not follow that the program is the one whose source you read. Build the guest yourself, derive the key, and compare digests. Or build only the ELF and check the key that somebody gives you, with its plan and `guest.cert`: `$B/rv-key check $ELF plan key` searches for nothing, and `verifyKeyCert_halts` says what a key that passes means. Nobody has made a proof of that check yet, so a receiver who does neither trusts whoever published the key's digest.
 
