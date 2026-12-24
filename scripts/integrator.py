@@ -822,7 +822,16 @@ def gate_rows(src, asked=True):
         rows.append(dict(zip(("lane", "crate", "target", "features", "filters", "class", "env", "args"),
                              ("" if x == "-" else x for x in f)), id=sha(l), line=l))
     for p in sorted((LOOP / "requests").glob("*.json")) if asked else []:
-        r = json.loads(p.read_text())
+        try:
+            r = json.loads(p.read_text())
+            r["lane"], r["crate"], r["target"], r["filters"]
+        except FileNotFoundError:                    # taken this moment by another thread
+            continue
+        except (ValueError, KeyError, TypeError) as x:      # one broken file stopped every batch on 2026-12-24
+            (LOOP / "broken").mkdir(exist_ok=True)
+            p.replace(LOOP / "broken" / p.name)
+            log(f"request {p.name} cannot be read and is set aside: {x}")
+            continue
         rows.append({"features": "", "env": "", "args": "", "class": "light", **r, "id": f"rq-{p.stem}", "request": str(p),
                      "line": " ".join((r["lane"], r["crate"], r["target"], r["filters"]))})
     return rows
@@ -2500,7 +2509,8 @@ def mac():
             while owed and time.time() > away.get("dregg-forge", 0):      # kept until forge has them
                 ts, rq = owed[0]
                 try:
-                    if ssh("dregg-forge", f"cat > {inbox}/{ts}.new && mv {inbox}/{ts}.new {inbox}/{ts}.json", json.dumps(rq), timeout=30).returncode:
+                    name = f"{inbox}/{ts}-{sha(json.dumps(rq))[:8]}"      # two lanes may ask in one millisecond
+                    if ssh("dregg-forge", f"cat > {name}.new && mv {name}.new {name}.json", json.dumps(rq), timeout=30).returncode:
                         raise RuntimeError("request not delivered")
                 except Exception:
                     away["dregg-forge"] = time.time() + 120
