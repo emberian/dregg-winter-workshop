@@ -285,8 +285,8 @@ This closes the tag and leaves another way out. Each epoch the meter also publis
 
 #invariant-box(
   "One attestation for fixed inputs",
-  [For fixed key, host nonce commitment, batch commitment, epoch and meter identity, any two valid co-committed attestations are equal. A contrasting theorem exhibits a randomized signing relation that accepts two distinct signatures on the same message, the one bit of choice from which a Young–Yung channel is built.],
-  src: "Aikwua/AntiKleptoPq.lean (subliminal_channel_capacity_zero, randomized_signing_admits_subliminal_choice)",
+  [For fixed key, host nonce commitment, batch commitment, epoch and meter identity, any two valid co-committed attestations are equal. A second theorem states the channel that is left: a transition that is valid with one salt for the next state is valid with any other.],
+  src: "Aikwua/AntiKleptoPq.lean (attestation_tag_unique) · Aikwua/StateChain.lean (next_salt_is_free)",
 )
 
 === A hiding cumulative state chain

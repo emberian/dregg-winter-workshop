@@ -12,12 +12,12 @@ The telemetry proof system ships with two security tiers, whose opening schedule
 
 ## Construction
 
-### Anti-Kleptographic PQ Enrollment (`lean/Aikwua/AntiKleptoPq.lean`, `crates/aikwua-telemetry/src/pq_meter.rs`)
-A meter that signs with randomized ECDSA (`ES256`) can hide 256 bits a batch in its nonces. Here a meter has a 192-bit secret `sk` and is enrolled by a hash of it (`enrolled_pk_leaf`), and each epoch's attestation is a keyed hash of the batch, the epoch and a host boundary-diode challenge (`host_nonce_commit`). For fixed inputs there is one tag (`subliminal_channel_capacity_zero`).
+### Meter Enrollment and Attestation (`lean/Aikwua/AntiKleptoPq.lean`, `crates/aikwua-telemetry/src/pq_meter.rs`)
+A meter that signs with randomized ECDSA (`ES256`) can hide 256 bits a batch in its nonces. Here a meter has a 192-bit secret `sk` and is enrolled by a hash of it (`enrolled_pk_leaf`), and each epoch's attestation is a keyed hash of the batch, the epoch and a host boundary-diode challenge (`host_nonce_commit`). For fixed inputs there is one tag (`attestation_tag_unique`).
 
 **No signature is made or checked.** The leaf also has twelve words for a static FIPS 204 ML-DSA-65 key, `(tr, Com(A), t_1)`, beside the secret, for a verifier of such signatures that is not built. `enroll_from_seed`, which the tests and the benchmark use, fills the key's bytes from a seed, so nobody has a signing half of it. What enrolling those words would save that verifier is counted: 165 of the 175 Keccak-f permutations of a signature's check depend on the key alone (`staticPk_keccak_reduction`).
 
-**The meter still has a channel.** It chooses the salt of each `next_state_commit`, which is public. A meter that means to leak can choose the salt so that the commitment says something, and nothing here limits that. Closing it takes a salt that the host has a part in.
+**The meter still has a channel.** It chooses the salt of each `next_state_commit`, which is public. A meter that means to leak can choose the salt so that the commitment says something, and nothing here limits that (`next_salt_is_free`). Closing it takes a salt that the host has a part in.
 
 ### Hiding Cumulative ZK State Chain (`lean/Aikwua/StateChain*.lean`, `crates/aikwua-telemetry/src/state_chain.rs`)
 A Lean-emitted word circuit (`crates/aikwua-telemetry/artifacts/state_chain.slbc`, 189,537 B, 4,041 words) proves an epoch transition `S_{e-1} -> S_e` with `dsig-slab`'s hiding prover. `H` is `TurboSHAKE256` over a tag and 64-bit words, 32 bytes out, one block a call:

@@ -152,6 +152,19 @@ structure StateChainSpec (pub : StateChainPublic) (ex : ExtractedTransition) : P
     coCommittedAttest ex.meterKey.sk pub.hostNonceCommit
       (batchCommit pub.meterId pub.epoch ex.samples) pub.epoch pub.meterId = pub.attestationCommit
 
+/-- **The meter chooses the next salt freely**: a transition that is valid with one salt is valid with any
+other, for the same samples, key and totals, and only the published `nextStateCommit` changes with it. So
+the public statement of one batch is not unique: a meter that means to leak can try salts until the
+commitment says something. A salt computed from the key, the host's nonce and the epoch would leave one
+statement for each batch. -/
+theorem next_salt_is_free {pub : StateChainPublic} {ex : ExtractedTransition} (h : StateChainSpec pub ex)
+    (salt : List (BitVec 64)) :
+    StateChainSpec { pub with nextStateCommit := stateCommit { ex.nextState with salt := salt } }
+      { ex with nextState := { ex.nextState with salt := salt } } :=
+  ⟨h.samplesLen, h.withinEnvelope, h.meterIdPrev, h.meterIdNext, h.meterIdKey, h.pkLeafPrev,
+    h.pkLeafNext, h.pkLeafValid, h.epochStep, h.energyStep, h.highLinksStep, h.energyBudget,
+    h.highLinksBudget, h.prevCommitEq, rfl, h.nullifierEq, h.attestationEq⟩
+
 /-- Genesis state at epoch 0 with zero cumulative energy and zero cumulative high-link intervals. -/
 def genesisState (meterId : Nat) (pkLeaf : Digest) (salt : List (BitVec 64)) : MeterState where
   meterId := meterId

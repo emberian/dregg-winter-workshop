@@ -11,7 +11,8 @@ import Dsig.Tactics.StdAxioms
 #assert_std_axioms Aikwua.Envelope.envDescriptor_sound
 #assert_std_axioms Aikwua.Envelope.envDescriptor_complete
 #assert_std_axioms Aikwua.AntiKleptoPq.staticPk_keccak_reduction
-#assert_std_axioms Aikwua.AntiKleptoPq.subliminal_channel_capacity_zero
+#assert_std_axioms Aikwua.AntiKleptoPq.attestation_tag_unique
+#assert_std_axioms Aikwua.StateChain.next_salt_is_free
 #assert_std_axioms Aikwua.SecurityTiers.aikwua_everyday80_sound
 #assert_std_axioms Aikwua.SecurityTiers.aikwua_standard128_sound
 #assert_std_axioms Aikwua.SecurityTiers.aikwua_tiers_distinct

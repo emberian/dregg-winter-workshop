@@ -8,7 +8,7 @@
 //!   meter's leaf (`tr, Com(A), t_1, sk`) are private words of the trace.
 //! * **Attestation**: each epoch's tag is a keyed hash that binds the private batch commitment to the
 //!   host boundary diode's `host_nonce_commit` and the secret under `enrolled_pk_leaf`. There is one tag
-//!   for these inputs (`Aikwua.AntiKleptoPq.subliminal_channel_capacity_zero`); the salt of the next
+//!   for these inputs (`Aikwua.AntiKleptoPq.attestation_tag_unique`); the salt of the next
 //!   state's commitment is the meter's to choose.
 //! * **Two tiers** ([`SecurityTier`]): `Everyday80` by default, `Standard128` as the reference
 //!   (`Aikwua.SecurityTiers`).

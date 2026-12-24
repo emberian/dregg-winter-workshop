@@ -8,7 +8,7 @@
 //! 2. **[`HostBoundaryDiode`] and [`co_committed_attest`]**: the attestation is a keyed hash of
 //!    `(sk, host_nonce_commit, batch_commit, epoch, meter_id)`, in place of a randomized `ES256` signature, whose
 //!    nonce a meter can use to leak (Young and Yung). For fixed inputs there is one tag
-//!    (`subliminal_channel_capacity_zero`). That is of the tag alone: the meter also chooses the salt of the
+//!    (`attestation_tag_unique`). That is of the tag alone: the meter also chooses the salt of the
 //!    public `next_state_commit`, and can leak through it.
 
 use dsig_field::keccak::{keccak_f, shake256_parts, turboshake256};

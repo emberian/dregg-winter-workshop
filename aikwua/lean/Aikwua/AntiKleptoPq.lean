@@ -1,6 +1,6 @@
 import Dsig.Compiler.SlabDsl
 
-/-! # `Aikwua.AntiKleptoPq`: Anti-Kleptographic Post-Quantum Meter Attestation
+/-! # `Aikwua.AntiKleptoPq`: a meter's enrolled key and its deterministic attestation
 
 Formalizes two core mechanisms for treaty telemetry verification:
 
@@ -14,9 +14,9 @@ Formalizes two core mechanisms for treaty telemetry verification:
    Unilateral randomized ECDSA (`ES256`) lets a compromised meter embed arbitrary kleptographic
    subliminal payloads in the per-signature nonce `k` (Young–Yung channel). Replacing randomized
    signing with a deterministic function of `(sk, hostNonceCommit, batchCommit, epoch, meterId)`
-   uniquely determines the attestation tag, giving zero subliminal channel capacity
-   (`subliminal_channel_capacity_zero`), contrasted with a falsifier for randomized signing
-   (`randomized_signing_admits_subliminal_choice`).
+   leaves one tag for fixed inputs (`attestation_tag_unique`). That closes this channel and not the
+   meter's: it still chooses the salt of its next state's commitment, which is public
+   (`Aikwua.StateChain.next_salt_is_free`).
 
 Every hash is one block of `TurboSHAKE256` over a seven-byte tag and 64-bit words, 32 bytes out.
 -/
@@ -107,25 +107,14 @@ def ValidCoCommittedAttest (sk : List (BitVec 64)) (hostNonceCommit batchCommit 
     (epoch meterId : Nat) (tag : Digest) : Prop :=
   tag = coCommittedAttest sk hostNonceCommit batchCommit epoch meterId
 
-/-- **Zero Subliminal Channel Capacity Theorem:**
-For fixed `(sk, hostNonceCommit, batchCommit, epoch, meterId)`, any two valid co-committed
-attestations are identical (`tag₁ = tag₂`), leaving zero bits of unilateral subliminal bandwidth
-for Young–Yung kleptographic exfiltration. -/
-theorem subliminal_channel_capacity_zero (sk : List (BitVec 64))
+/-- **One tag for fixed inputs**: two valid attestations under the same key, host nonce commitment, batch
+commitment, epoch and meter are equal, for the tag is a function of them. It says nothing of what else
+the meter publishes. -/
+theorem attestation_tag_unique (sk : List (BitVec 64))
     (hostNonceCommit batchCommit : Digest) (epoch meterId : Nat) (tag1 tag2 : Digest)
     (h1 : ValidCoCommittedAttest sk hostNonceCommit batchCommit epoch meterId tag1)
     (h2 : ValidCoCommittedAttest sk hostNonceCommit batchCommit epoch meterId tag2) :
     tag1 = tag2 := by
   rw [h1, h2]
-
-/-- Contrast falsifier: a unilateral randomized signing relation `ValidRand msg nonce sig` that
-accepts distinct valid signatures for distinct nonces admits at least 1 bit of subliminal choice on
-the same message (modeling the Young–Yung nonce channel eliminated above). -/
-theorem randomized_signing_admits_subliminal_choice :
-    ∃ (ValidRand : Nat → Nat → Nat → Prop) (msg sig1 sig2 : Nat),
-      (∃ k1, ValidRand msg k1 sig1) ∧
-      (∃ k2, ValidRand msg k2 sig2) ∧
-      sig1 ≠ sig2 := by
-  exact ⟨fun msg k sig => sig = msg + k, 42, 42, 43, ⟨0, rfl⟩, ⟨1, rfl⟩, by decide⟩
 
 end Aikwua.AntiKleptoPq
