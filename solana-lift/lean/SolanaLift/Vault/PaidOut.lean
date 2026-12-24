@@ -125,7 +125,7 @@ theorem anyone_reclaims {out : Assembled} (b : build = .ok out) (names : Names S
   have dv := host.derives
   -- The handler goes through, wherever it begins.
   have run : ∀ {m : GuestMem}, Begins W I (reclaimSlots V E to who) reclaimData m → Whole m (dataOf W (reclaimSlots V E to who)) reclaimData.length →
-      ∃ g' y y', Thru S 1 Life.reclaim m g' ∧ Flat g' ∧ TagSame m g' ∧ (W to).hw aLamports = some y ∧ (Acc.mk g' (slotAt W (reclaimSlots V E to who) 2)).hw aLamports = some y' ∧ y.toNat + n ≤ y'.toNat := fun {m} B Wm => by
+      ∃ g' y y', Thru S 1 Life.reclaim m g' ∧ Ends m g' ∧ (W to).hw aLamports = some y ∧ (Acc.mk g' (slotAt W (reclaimSlots V E to who) 2)).hw aLamports = some y' ∧ y.toNat + n ≤ y'.toNat := fun {m} B Wm => by
     have prog := began_prog N d B
     obtain ⟨p0, k0, l0, b0⟩ := began_new N d B s0
     obtain ⟨p1, k1, l1, b1⟩ := began_new N d B s1
@@ -158,7 +158,7 @@ theorem anyone_reclaims {out : Assembled} (b : build = .ok out) (names : Names S
     have py4 : ∀ j, j < 4 → wd m (headOf W (reclaimSlots V E to who) 3 + (aKey + 8 * j)) = dw m (headOf W (reclaimSlots V E to who) 1) (dPayer + 8 * j) := fun j hj => by
       rw [key_words (i := 3) Wm B' (by decide) (k3.trans paid.2.symm) hj]
       exact ((l1.data (dPayer + 8 * j) (by have : dPayer + 32 ≤ 226 := (by decide); omega)).trans (paid.1 j hj)).symm
-    obtain ⟨g', n2, y, y', t, F', same, is2, hy, hy', le_⟩ := Life.reclaim_accepted Sv T Y B' Wm (by rw [show progOf m _ 1 = I from prog]; exact IsVault.ours Wm B' (by decide) (iv.like l0)) held
+    obtain ⟨g', n2, y, y', t, En', is2, hy, hy', le_⟩ := Life.reclaim_accepted Sv T Y B' Wm (by rw [show progOf m _ 1 = I from prog]; exact IsVault.ours Wm B' (by decide) (iv.like l0)) held
       (by have := reached_kept (port_reached since); exact this) froz a' ri own' waits
       (fun e => kind ((l1.data dKind (by have : dKind + 8 ≤ 226 := (by decide); omega)).symm.trans e)) bk4 py4 (by rw [k2, k0]; exact tV) (by rw [k2, k1]; exact tE) (by rw [k3, k0]; exact wV) (by rw [k3, k1]; exact wE)
       (fun j hj x hx => by
@@ -169,8 +169,8 @@ theorem anyone_reclaims {out : Assembled} (b : build = .ok out) (names : Names S
         · exact few who (.inr (.inr (.inr rfl))) x (b3.symm.trans hx))
     rw [k2] at is2
     obtain rfl : n2 = n := congrArg Prod.snd (Option.some.inj (is2.symm.trans is))
-    exact ⟨g', y, y', t, F', same, b2.symm.trans hy, by rw [← p2]; exact hy', le_⟩
-  obtain ⟨g', m, B, Wm, t, c | ⟨next, P', Bs', rent', ps, -, bk'⟩⟩ := one_more b names life st hn ht on host N d (op := Life.opReclaim) (v := 0) (s := Life.reclaim)
+    exact ⟨g', y, y', t, En', b2.symm.trans hy, by rw [← p2]; exact hy', le_⟩
+  obtain ⟨g', m, B, Wm, t, -, c | ⟨next, still, stays, P', Bs', rent', ps, -, bk', -⟩⟩ := one_more b names life st hn ht on host N d (op := Life.opReclaim) (v := 0) (s := Life.reclaim)
     (by decide +kernel) (by decide) rfl (here := s0) iv (Sure.or (reclaim_sure T Y)) (fun j x w e => by cases (only e).1) heard
     (fun B _ _ _ i hi no _ _ hV' _ _ a => none_made N d (fun j x s w e z => by
       rcases (only e).2 with ⟨-, rfl⟩ | ⟨-, rfl⟩ | ⟨-, rfl⟩ | ⟨-, rfl, -⟩
@@ -178,9 +178,9 @@ theorem anyone_reclaims {out : Assembled} (b : build = .ok out) (names : Names S
       · exact absurd own (z.not_own names.prog)
       · exact apart.1
       · exact apart.2) B hi no hV' a)
-    (fun B Wm => by obtain ⟨g', -, -, t, F', same, -⟩ := run B Wm; exact ⟨g', t, F', same⟩) En hm pays le since early bk
+    (fun B Wm => by obtain ⟨g', -, -, t, En', -⟩ := run B Wm; exact ⟨g', t, En'⟩) En hm pays le since early bk
   · exact c.elim
-  obtain ⟨g2, y, y', t2, -, -, hy, hy', le_⟩ := run B Wm
+  obtain ⟨g2, y, y', t2, -, hy, hy', le_⟩ := run B Wm
   obtain ⟨u, hu⟩ := t2.ok
   obtain rfl := t.one hu
   exact ⟨_, P', Bs', rent', y, y', next, bk', hy, by rw [after_at N s2]; exact hy', le_⟩

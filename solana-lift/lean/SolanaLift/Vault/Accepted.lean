@@ -146,6 +146,14 @@ theorem tag_held {S : Runtime} {U : List Nat} {C : Nat → Nat} {b : Way} {g' : 
   show some ((ε.g0.load .b8 (.ofNat (ε.base 0 + (tagAt - heap)))).getD 0) = _
   rw [st.holds.lay.heap, show heap + (tagAt - heap) = tagAt from rfl, e0, show g.load .b8 (.ofNat tagAt) = some t from ht]; rfl
 
+/-- **What every handler that goes through leaves**: a memory laid out as before, and the number of the instruction. -/
+structure Ends (g g' : GuestMem) : Prop where
+  flat : Flat g'
+  rd : (memOf g').rd = (memOf g).rd
+  tag : TagSame g g'
+theorem ends_of {S : Runtime} {U : List Nat} {C : Nat → Nat} {b : Way} {g' : GuestMem} (st : Stood S ε U C b g') (e0 : ε.g0 = g) (h0 : 0 ∈ U) (c0 : C 0 = 32768) (hl : tagHeld b = true) : Ends g g' :=
+  ⟨st.holds.flat, by rw [← e0]; exact st.holds.frame.rd, tag_held st e0 h0 c0 hl⟩
+
 /-- What a handler asks of the vault in place `r`; and with it, `f`, whether it is frozen. -/
 def oursAsks (r : Nat) : List (List Fact) := eqs r aOwner rProg 0 ++ [[⟨.eq, .old .b8 r aLen, .lit (.ofNat vaultLen), true⟩]] ++ [[⟨.eq, .old .b8 r aData, .lit vaultTag_, true⟩]]
 def vaultAsks (r : Nat) (f : UInt64) : List (List Fact) := oursAsks r ++ [[⟨.eq, .old .b1 r (aData + vFrozen), .lit f, true⟩]]
@@ -183,11 +191,11 @@ def isLate : Need → Bool
   | _ => false
 
 def freezeWay : Option (Way × List Need) := walk (regionsOf [0] id) (capOf 1) 400 1 freeze ⟨begins [0] id, [], [], []⟩
-theorem freeze_way : (match freezeWay with | some x => x.2.all fun x => x.plain freezeAsks || x.isClock || isLate x | none => false) = true := by decide +kernel
+theorem freeze_way : (match freezeWay with | some x => (x.2.all fun x => x.plain freezeAsks || x.isClock || isLate x) && tagHeld x.1 | none => false) = true := by decide +kernel
 
 /-- **A vault whose time is over can be frozen**, by anybody: of the vault, that its lease and the slots after it are past in this slot. -/
 theorem freeze_accepted (Sv : Serves S) (T : Tidy' S) (Y : SystemDoes S) (B : Began g0 g 1 A L D 1) (W : Whole g D 1) (here : OurVault (progOf g D 1) ⟨g, A 0⟩) (hV : Held P rent g (A 0)) (live : P.v.frozen = false)
-    (ends : P.v.wind ≠ 0) {now : Nat} (tells : Tells S now) (late : P.v.settledAt + P.v.lease + P.v.wind < now) : ∃ g', Thru S 1 freeze g g' ∧ Flat g' := by
+    (ends : P.v.wind ≠ 0) {now : Nat} (tells : Tells S now) (late : P.v.settledAt + P.v.lease + P.v.wind < now) : ∃ g', Thru S 1 freeze g g' ∧ Ends g g' := by
   have h := freeze_way
   have small : now < 2 ^ 64 := by
     obtain ⟨u, hu⟩ := Sv.clock B.flat W.heap
@@ -199,7 +207,8 @@ theorem freeze_accepted (Sv : Serves S) (T : Tidy' S) (Y : SystemDoes S) (B : Be
   · rename_i x hx
     obtain ⟨b, ns⟩ := x
     have q : SameOf [0] A id := ⟨fun i hi => ⟨hi, rfl, rfl⟩, fun i hi j hj _ _ ne => absurd ((List.mem_singleton.1 hi).trans (List.mem_singleton.1 hj).symm) ne⟩
-    obtain ⟨_, g', -, -, -, r, st⟩ := begins_goes T Y B W (by decide) q hx fun ε eb ex e0 R x hx => by
+    obtain ⟨h, tagged⟩ := Bool.and_eq_true_iff.1 h
+    obtain ⟨_, g', -, -, e0, r, st⟩ := begins_goes T Y B W (by decide) q hx fun ε eb ex e0 R x hx => by
       have h0 : 0 ∈ regionsOf [0] id := by decide
       obtain ⟨s, s1, s2⟩ := hV.settled
       obtain ⟨le', l1, l2⟩ := hV.lease
@@ -239,7 +248,7 @@ theorem freeze_accepted (Sv : Serves S) (T : Tidy' S) (Y : SystemDoes S) (B : Be
           have := (ε.gave 0).toNat_lt
           show ((was 1 vSettled).val ε + (was 1 vLease).val ε + (was 1 vWindSlots).val ε).toNat < (ε.gave 0).toNat
           rw [vs, vl, vw, UInt64.toNat_add, UInt64.toNat_add]; omega
-    exact ⟨g', r, st.holds.flat⟩
+    exact ⟨g', r, ends_of st e0 (by decide) rfl tagged⟩
   · cases h
 
 /-! ## Accounts that may be one -/
@@ -307,7 +316,7 @@ theorem reclaim_accepted (Sv : Serves S) (T : Tidy' S) (Y : SystemDoes S) (B : B
     (back : ∀ j, j < 4 → wd g (A 2 + (aKey + 8 * j)) = dw g (A 1) (dBack + 8 * j)) (paid : ∀ j, j < 4 → wd g (A 3 + (aKey + 8 * j)) = dw g (A 1) (dPayer + 8 * j))
     (k0 : keyOf_ g A 2 ≠ keyOf_ g A 0) (k1 : keyOf_ g A 2 ≠ keyOf_ g A 1) (k2 : keyOf_ g A 3 ≠ keyOf_ g A 0) (k3 : keyOf_ g A 3 ≠ keyOf_ g A 1)
     (few : ∀ i, i < 4 → ∀ x, wd g (A i + aLamports) = some x → x.toNat < 2 ^ 62) :
-    ∃ g' n y y', Thru S 1 reclaim g g' ∧ Flat g' ∧ TagSame g g' ∧ P.v.deposits[i]? = some (keyOf_ g A 2, n) ∧ wd g (A 2 + aLamports) = some y ∧ wd g' (A 2 + aLamports) = some y' ∧ y.toNat + n ≤ y'.toNat := by
+    ∃ g' n y y', Thru S 1 reclaim g g' ∧ Ends g g' ∧ P.v.deposits[i]? = some (keyOf_ g A 2, n) ∧ wd g (A 2 + aLamports) = some y ∧ wd g' (A 2 + aLamports) = some y' ∧ y.toNat + n ≤ y'.toNat := by
   obtain ⟨tag, E⟩ := r.says at_ own
   have E : EntryRec P ⟨g, A 1⟩ i := E
   have small : i < 2 ^ 64 := at_.1
@@ -415,7 +424,7 @@ theorem reclaim_accepted (Sv : Serves S) (T : Tidy' S) (Y : SystemDoes S) (B : B
     have m3 : 3 ∈ regionsOf [0, 1, 2, 3] who := mem_regionsOf.2 (.inr (.inr (.inr ⟨2, by decide, w2, rfl⟩)))
     have after := st.holds.word st.reach (w := .b8) (r := 3) (o := aLamports) m3 (by decide) (by decide) has
     rw [show ε.at_ 3 aLamports = .ofNat (A 2 + aLamports) by unfold Env.at_; rw [eb]; exact congrArg (fun a => UInt64.ofNat (a + _)) (base_acct (i := 2) (by decide))] at after
-    refine ⟨g', n, lk, _, r, st.holds.flat, tag_held st e0 (mem_regionsOf.2 (.inl rfl)) rfl tagged, by rw [to_]; exact is, lk1, after, ?_⟩
+    refine ⟨g', n, lk, _, r, ends_of st e0 (mem_regionsOf.2 (.inl rfl)) rfl tagged, by rw [to_]; exact is, lk1, after, ?_⟩
     have va : (was 2 dAmount).val ε = ya := old_word eb e0 (i := 1) (by decide) a1
     have vk : (lam 3).val ε = lk := old_word eb e0 (i := 2) (by decide) lk1
     have vc : (lam 2).val ε = lr := old_word eb e0 (i := 1) (by decide) lr1
@@ -543,7 +552,7 @@ def claimFits (who : Nat → Nat) : Bool :=
   points (claimB who).1.sym [(xBatch, 2, 0), (dataAt, rData, 0)] && (claimB who).1.sym.cells.all Cell.inHeap
 def claimPays (who : Nat → Nat) (c : Bool) : Bool :=
   decide (walks (claimU who) claimCap 400 1 (exitTaken.list.drop 3 ++ claim.list.drop 15) ((claimB who).1.loose bitSpan [c]) = some (claimE who c)) &&
-  (claimE who c).2.all (fun x => x.plain ([leftFact c] :: payAsks (who 3)) || x.isWipe 2) && decide (Sym.look .b8 3 aLamports (claimE who c).1.sym.cells = some (claimHas (who 3) c))
+  (claimE who c).2.all (fun x => x.plain ([leftFact c] :: payAsks (who 3)) || x.isWipe 2) && decide (Sym.look .b8 3 aLamports (claimE who c).1.sym.cells = some (claimHas (who 3) c)) && tagHeld (claimE who c).1
 def claimClimbs (who : Nat → Nat) : Bool :=
   pieceFits who (exitRootF.list.take 3) [] (fun x => x.isHash (claimU who) claimCap) &&
   (List.range 8).all fun l => [true, false].all fun c => pieceFits who (levelText l) [c] fun x => x.isHash (claimU who) claimCap || x.plain [[sideFact l c]]
@@ -732,7 +741,7 @@ theorem claim_accepted (Sv : Serves S) (T : Tidy' S) (Y : SystemDoes S) (hK : Ha
     (paid : ∀ j, j < 4 → wd g (A 3 + (aKey + 8 * j)) = dw g (A 1) (bPayer + 8 * j))
     (k0 : keyOf_ g A 2 ≠ keyOf_ g A 0) (k1 : keyOf_ g A 2 ≠ keyOf_ g A 1) (k2 : keyOf_ g A 3 ≠ keyOf_ g A 0) (k3 : keyOf_ g A 3 ≠ keyOf_ g A 1)
     (few : ∀ i, i < 4 → ∀ x, wd g (A i + aLamports) = some x → x.toNat < 2 ^ 62) :
-    ∃ g' y y', Thru S 1 claim g g' ∧ Flat g' ∧ P.v.exits[before Bs s + i]? = some (keyOf_ g A 2, e.n.toNat) ∧ wd g (A 2 + aLamports) = some y ∧ wd g' (A 2 + aLamports) = some y' ∧ y.toNat + e.n.toNat ≤ y'.toNat := by
+    ∃ g' y y', Thru S 1 claim g g' ∧ Ends g g' ∧ P.v.exits[before Bs s + i]? = some (keyOf_ g A 2, e.n.toNat) ∧ wd g (A 2 + aLamports) = some y ∧ wd g' (A 2 + aLamports) = some y' ∧ y.toNat + e.n.toNat ≤ y'.toNat := by
   have h0 : heap = 12884901888 := rfl
   have i0 : input = 17179869184 := rfl
   have F := B.flat
@@ -890,7 +899,7 @@ theorem claim_accepted (Sv : Serves S) (T : Tidy' S) (Y : SystemDoes S) (hK : Ha
   -- What it pays.
   have pays := fp ((xl - e.n) != 0)
   simp only [claimPays, Bool.and_eq_true, decide_eq_true_eq] at pays
-  obtain ⟨⟨eE, nE⟩, has⟩ := pays
+  obtain ⟨⟨⟨eE, nE⟩, has⟩, tagged⟩ := pays
   have st4 := st3.wrote H4 [(xl - e.n) != 0]
   obtain ⟨ε5, m5, G5, -, rP, st5⟩ := walks_goes T Y _ eE st4 fun ε' G x hx => by
     obtain ⟨eb, e0⟩ := grows g3 G
@@ -916,7 +925,7 @@ theorem claim_accepted (Sv : Serves S) (T : Tidy' S) (Y : SystemDoes S) (hK : Ha
   have m3_ : 3 ∈ claimU who := mem_regionsOf.2 (.inr (.inr (.inr ⟨2, by decide, w2, rfl⟩)))
   have after := st5.holds.word st5.reach (w := .b8) (r := 3) (o := aLamports) m3_ (by decide) (by decide) has
   rw [show ε5.at_ 3 aLamports = .ofNat (A 2 + aLamports) by unfold Env.at_; rw [eb]; exact congrArg (fun a => UInt64.ofNat (a + _)) (base_acct (i := 2) (by decide))] at after
-  refine ⟨m5, lk, _, all, st5.holds.flat, run', lk1, after, ?_⟩
+  refine ⟨m5, lk, _, all, ends_of st5 e0 (mem_regionsOf.2 (.inl rfl)) rfl tagged, run', lk1, after, ?_⟩
   have va : Life.asked.val ε5 = e.n := old_data eb e0 shows.amount
   have vk : (lam 3).val ε5 = lk := old_word (w := .b8) eb e0 (i := 2) (by decide) lk1
   have vc : (lam 2).val ε5 = lr := old_word (w := .b8) eb e0 (i := 1) (by decide) lr1
@@ -932,21 +941,21 @@ end
 
 def zeros (r o : Nat) : List (List Fact) := (List.range 4).map fun j => [⟨.eq, .old .b8 r (o + 8 * j), .lit 0, true⟩]
 def ptrsDiffer (l : List (Nat × Nat)) : List (List Fact) := l.map fun x => [⟨.ne, .ptr x.1 0, .ptr x.2 0, true⟩]
-/-- What `createF` asks of the account in place 3 before it is made, and of who pays for it, in place 1. -/
-def makeAsks : List (List Fact) := ptrsDiffer [(1, 3)] ++ [[⟨.eq, .old .b8 1 aLen, .lit 0, true⟩]] ++ [[⟨.ne, .old .b1 1 aSigner, .lit 0, true⟩]] ++ zeros 3 aOwner ++ [[⟨.eq, .old .b8 3 aLen, .lit 0, true⟩]]
+/-- What `createF` asks of the account in place `t` before it is made, and of who pays for it, in place 1. -/
+def makeAsks (t : Nat := 3) : List (List Fact) := ptrsDiffer [(1, t)] ++ [[⟨.eq, .old .b8 1 aLen, .lit 0, true⟩]] ++ [[⟨.ne, .old .b1 1 aSigner, .lit 0, true⟩]] ++ zeros t aOwner ++ [[⟨.eq, .old .b8 t aLen, .lit 0, true⟩]]
 /-- Lamports for an account, by the words `r` and `r + 1` that the rent call gave, where its size and what every account counts for are `k` bytes; `c3`: whether the threshold is one year. -/
 def costV (k : UInt64) (r : Nat) (c3 : Bool) : V := .bin .mul (.lit k) (if c3 then .new r else .bin .add (.new r) (.new r))
-/-- And what is paid for the account in place 3; `c4`: whether it has less already. -/
-def payV (k : UInt64) (r : Nat) (c3 c4 : Bool) : V := if c4 then .bin .sub (costV k r c3) (lam 3) else .bin .sub (lam 3) (lam 3)
-def rentAsks (k : UInt64) (r : Nat) (c3 c4 : Bool) : List (List Fact) :=
-  [[⟨.eq, .new (r + 1), .lit 0x3FF0000000000000, true⟩, ⟨.eq, .new (r + 1), .lit 0x4000000000000000, true⟩]] ++ [[⟨.ne, .new (r + 1), .lit 0x4000000000000000, c3⟩]] ++ [[⟨.lt, lam 3, costV k r c3, c4⟩]] ++
-  [[⟨.ne, payV k r c3 c4, .lit 0, c4⟩]]
+/-- And what is paid for the account in place `t`; `c4`: whether it has less already. -/
+def payV (k : UInt64) (r : Nat) (c3 c4 : Bool) (t : Nat := 3) : V := if c4 then .bin .sub (costV k r c3) (lam t) else .bin .sub (lam t) (lam t)
+def rentAsks (k : UInt64) (r : Nat) (c3 c4 : Bool) (t : Nat := 3) : List (List Fact) :=
+  [[⟨.eq, .new (r + 1), .lit 0x3FF0000000000000, true⟩, ⟨.eq, .new (r + 1), .lit 0x4000000000000000, true⟩]] ++ [[⟨.ne, .new (r + 1), .lit 0x4000000000000000, c3⟩]] ++ [[⟨.lt, lam t, costV k r c3, c4⟩]] ++
+  [[⟨.ne, payV k r c3 c4 t, .lit 0, c4⟩]]
 def rentNotes : List (Nat × Nat) := [(0, rentAt - heap), (0, rentAt - heap + 8)]
 /-- The rent was asked, and gave the words `r` and `r + 1`. -/
 def rentIn (r : Nat) (log : List Call) : Bool := log.any fun c => c.name = sysRent && c.args = [.lit (.ofNat rentAt)] && c.given = r && c.notes = rentNotes
 
 section
-variable {S : Runtime} {ε : Env} {U : List Nat} {C : Nat → Nat} {rate years k cost lr : UInt64} {r : Nat} {c3 c4 : Bool}
+variable {S : Runtime} {ε : Env} {U : List Nat} {C : Nat → Nat} {rate years k cost lr : UInt64} {r t : Nat} {c3 c4 : Bool}
 
 /-- A fact with the side that the test takes. -/
 theorem side_fact {op : JmpCond} {a b : V} {c : Bool} (h : evalJcc64 op (a.val ε) (b.val ε) = c) : ∀ l ∈ [[(⟨op, a, b, c⟩ : Fact)]], ∃ f ∈ l, f.holds ε := one_holds h
@@ -954,8 +963,8 @@ theorem zeros_hold {r o : Nat} (h : ∀ j, j < 4 → (V.old .b8 r (o + 8 * j)).v
   obtain ⟨j, hj, rfl⟩ := List.mem_map.1 hl
   exact ⟨_, List.mem_singleton_self _, eq_fact (h j (List.mem_range.1 hj))⟩
 
-theorem make_facts (ne : (V.ptr 1 0).val ε ≠ (V.ptr 3 0).val ε) (e1 : (V.old .b8 1 aLen).val ε = 0) (sg : (V.old .b1 1 aSigner).val ε = 1) (own : ∀ j, j < 4 → (V.old .b8 3 (aOwner + 8 * j)).val ε = 0) (e3 : (V.old .b8 3 aLen).val ε = 0) :
-    ∀ f ∈ makeAsks, ∃ x ∈ f, x.holds ε := by
+theorem make_facts (ne : (V.ptr 1 0).val ε ≠ (V.ptr t 0).val ε) (e1 : (V.old .b8 1 aLen).val ε = 0) (sg : (V.old .b1 1 aSigner).val ε = 1) (own : ∀ j, j < 4 → (V.old .b8 t (aOwner + 8 * j)).val ε = 0) (e3 : (V.old .b8 t aLen).val ε = 0) :
+    ∀ f ∈ makeAsks t, ∃ x ∈ f, x.holds ε := by
   refine and_facts (and_facts (and_facts (and_facts ?_ (one_holds (eq_fact e1))) (one_holds (ne_fact ?_))) (zeros_hold own)) (one_holds (eq_fact e3))
   · intro f hf
     cases List.mem_singleton.1 hf
@@ -978,35 +987,35 @@ theorem rent_in (Rn : Rents S rate years) (R : Reach ε U C) (h0 : 0 ∈ U) (c0 
   obtain ⟨u, m', H, e, gv⟩ := lg _ hc
   exact rent_gave Rn R h0 c0 b0 H.flat H.frame.rd e gv
 
-theorem pay_told (h4 : decide (lr < cost) = c4) (vr : (lam 3).val ε = lr) (e : (costV k r c3).val ε = cost) :
-    if c4 = true then ((payV k r c3 c4).val ε).toNat = cost.toNat - lr.toNat ∧ lr.toNat < cost.toNat else (payV k r c3 c4).val ε = 0 := by
+theorem pay_told (h4 : decide (lr < cost) = c4) (vr : (lam t).val ε = lr) (e : (costV k r c3).val ε = cost) :
+    if c4 = true then ((payV k r c3 c4 t).val ε).toNat = cost.toNat - lr.toNat ∧ lr.toNat < cost.toNat else (payV k r c3 c4 t).val ε = 0 := by
   cases c4 with
   | true =>
     have lt := of_decide_eq_true h4
     rw [UInt64.lt_iff_toNat_lt] at lt
     refine ⟨?_, lt⟩
-    show ((costV k r c3).val ε - (lam 3).val ε).toNat = _
+    show ((costV k r c3).val ε - (lam t).val ε).toNat = _
     rw [e, vr, UInt64.toNat_sub_of_le _ _ (UInt64.le_iff_toNat_le.2 (by omega))]
   | false => exact UInt64.sub_self _
 
 /-- What the rent call said is so. -/
-theorem rent_facts (Rn : Rents S rate years) (R : Reach ε U C) (h0 : 0 ∈ U) (c0 : C 0 = 32768) (b0 : ε.base 0 = heap) (h3 : (years != 0x4000000000000000) = c3) (h4 : decide (lr < cost) = c4) (vr : (lam 3).val ε = lr)
-    (ec : k * perByte rate years = cost) {x : Need} (h : x.toldBy sysRent [.lit (.ofNat rentAt)] r rentNotes (rentAsks k r c3 c4) = true) : x.met S ε U := by
+theorem rent_facts (Rn : Rents S rate years) (R : Reach ε U C) (h0 : 0 ∈ U) (c0 : C 0 = 32768) (b0 : ε.base 0 = heap) (h3 : (years != 0x4000000000000000) = c3) (h4 : decide (lr < cost) = c4) (vr : (lam t).val ε = lr)
+    (ec : k * perByte rate years = cost) {x : Need} (h : x.toldBy sysRent [.lit (.ofNat rentAt)] r rentNotes (rentAsks k r c3 c4 t) = true) : x.met S ε U := by
   refine told_met (fun u m' F rd e gv => ?_) h
   obtain ⟨t1, t2⟩ := rent_gave Rn R h0 c0 b0 F rd e gv
   have cs := cost_told (k := k) Rn h3 t1 ec
-  have py := pay_told (k := k) (r := r) (c3 := c3) h4 vr cs
+  have py := pay_told (k := k) (r := r) (c3 := c3) (t := t) h4 vr cs
   refine and_facts (and_facts (and_facts (fun f hf => ?_) (side_fact ?_)) (side_fact ?_)) (side_fact ?_)
   · cases List.mem_singleton.1 hf
     rcases Rn.known with z | z
     · exact ⟨_, List.mem_cons_self, eq_fact (t2.trans z)⟩
     · exact ⟨_, List.mem_cons_of_mem _ (List.mem_singleton_self _), eq_fact (t2.trans z)⟩
   · show (ε.gave _ != 0x4000000000000000) = c3; rw [t2]; exact h3
-  · show decide ((lam 3).val ε < (costV k r c3).val ε) = c4; rw [cs, vr]; exact h4
-  · show ((payV k r c3 c4).val ε != 0) = c4
+  · show decide ((lam t).val ε < (costV k r c3).val ε) = c4; rw [cs, vr]; exact h4
+  · show ((payV k r c3 c4 t).val ε != 0) = c4
     cases c4 with
     | true => rw [bne_iff_ne]; intro z; have := py.1; rw [z] at this; have := py.2; have : (0 : UInt64).toNat = 0 := rfl; omega
-    | false => rw [show (payV k r c3 false).val ε = 0 from py]; rfl
+    | false => rw [show (payV k r c3 false t).val ε = 0 from py]; rfl
 end
 
 /-! ## A deposit -/
@@ -1053,6 +1062,9 @@ def sendNeed (c2 c3 c4 c6 c7 : Bool) (x : Need) : Bool :=
   x.isClock || x.isNoCopy || x.toldBy sysClock [.lit (.ofNat clockAt)] (rentAt_ c2 + 6) [(0, clockAt - heap), (0, clockAt + 32 - heap)] (clockAsks (rentAt_ c2 + 6) c6 c7) ||
     x.isSend (claimU id) 1 2 4 (fun log v x y => rentIn (rentAt_ c2) log && v = dAmt && x = (if c4 then .bin .sub (lam 1) (payV 354 (rentAt_ c2) c3 c4) else lam 1) && y = lam 2)
 
+/-- Afterwards the instruction's number is where it was, and the record has its name and its length. -/
+def depSays (b : Way) : Bool := tagHeld b && decide (Sym.look .b8 3 aData b.sym.cells = some (.lit (Kit.word "SSQDEPST"))) && decide (Sym.look .b8 3 aLen b.sym.cells = some (.lit (.ofNat depositLen)))
+
 def depIs (d : Nat) (ss : List Stm) (a : Way) (r : Way × List Need) (ok : Need → Bool) : Bool := decide (walks (claimU id) (capOf 59) 400 d ss a = some r) && r.2.all ok
 
 theorem depZero : ∀ l ∈ [59, 91], ∀ c1 c2, depIs 1 (deposit.list.take 9) ⟨begins [0, 1, 2, 3] id, [], [], []⟩ dep0 (askNeed l c1 c2) = true := by decide +kernel
@@ -1067,7 +1079,7 @@ theorem depMade_is (c2 c3 c4 : Bool) : depIs 2 [.call 4] ((depAsk true c2).1.bar
   cases c2 <;> cases c3 <;> cases c4 <;> decide +kernel
 set_option maxHeartbeats 0 in
 theorem depEnd_is (c2 c3 c4 : Bool) : ∀ c6 c7, depIs 2 (enqueueF.list.drop 13) ((depMade c2 c3 c4).1.bare [c6, c7]) (depSent c2 c3 c4 c6 c7) (sendNeed c2 c3 c4 c6 c7) = true ∧
-    depIs 1 (deposit.list.drop 15) ((depSent c2 c3 c4 c6 c7).1.bare []) (depPaid c2 c3 c4 c6 c7) (sendNeed c2 c3 c4 c6 c7) = true := by
+    depIs 1 (deposit.list.drop 15) ((depSent c2 c3 c4 c6 c7).1.bare []) (depPaid c2 c3 c4 c6 c7) (sendNeed c2 c3 c4 c6 c7) = true ∧ depSays (depPaid c2 c3 c4 c6 c7).1 = true := by
   cases c2 <;> cases c3 <;> cases c4 <;> decide +kernel
 
 section
@@ -1112,7 +1124,7 @@ theorem deposit_accepted (Sv : Serves S) (Py : Pays S (progOf g D l)) {rate year
     (written : g.load .b1 (.ofNat (A 1 + aWritable)) = some 1) (sys : ∀ j, j < 4 → wd g (A 3 + (aKey + 8 * j)) = some 0) (four : ∀ i j, i < 4 → j < 4 → i ≠ j → A i ≠ A j)
     {n : UInt64} (hn : wd g (D + 1) = some n) (some_ : n ≠ 0) (tail : wd g (D + 41) = some 0 ∧ wd g (D + 49) = some 0 ∧ g.load .b2 (.ofNat (D + 57)) = some 0)
     (sum : amt P.v.deposits + n.toNat < 2 ^ 64) (cheap : (perByte rate years).toNat < 2 ^ 40) {x : UInt64} (hx : wd g (A 0 + aLamports) = some x) (has : n.toNat + (entryCost (perByte rate years)).toNat ≤ x.toNat)
-    (few : ∀ i, i < 3 → ∀ x, wd g (A i + aLamports) = some x → x.toNat < 2 ^ 62) : ∃ g', Thru S 1 deposit g g' := by
+    (few : ∀ i, i < 3 → ∀ x, wd g (A i + aLamports) = some x → x.toNat < 2 ^ 62) : ∃ g', Thru S 1 deposit g g' ∧ Ends g g' ∧ wd g' (A 2 + aData) = some (Kit.word "SSQDEPST") ∧ wd g' (A 2 + aLen) = some (.ofNat depositLen) := by
   have l91 : l < 92 := by omega
   have ld : 59 ≤ l := by omega
   have q : SameOf [0, 1, 2, 3] A id := ⟨fun i hi => ⟨hi, rfl, rfl⟩, fun i hi j hj _ _ ne => four i j (by simp at hi; omega) (by simp at hj; omega) ne⟩
@@ -1306,12 +1318,18 @@ theorem deposit_accepted (Sv : Serves S) (Py : Pays S (progOf g D l)) {rate year
   rw [bare_pick] at s4''
   obtain ⟨ε5, m5, g5, r5, s5⟩ := piece (depMade_is c2 c3 c4) (fun _ h => .inr (.inl h)) g4 s4''
   obtain ⟨ε6, m6, g6, r6, s6⟩ := piece (depEnd_is c2 c3 c4 c6 c7).1 (fun _ h => .inr (.inr h)) g5 (bare [c6, c7] s5)
-  obtain ⟨-, m7, -, r7, -⟩ := piece (depEnd_is c2 c3 c4 c6 c7).2 (fun _ h => .inr (.inr h)) g6 (bare [] s6)
+  obtain ⟨ε7, m7, g7, r7, s7⟩ := piece (depEnd_is c2 c3 c4 c6 c7).2.1 (fun _ h => .inr (.inr h)) g6 (bare [] s6)
   obtain ⟨mq, q1, q2⟩ := Thrus.cut (a := enqueueF.list.take 12) (b := createE.list.take 5) r4
   have made : Thru S 2 createE mq m5 := Thru.of_list (by rw [show createE.list = createE.list.take 5 ++ [.call 4] from rfl]; exact q2.append r5)
   have queued : Thru S 2 enqueueF m3 m6 := Thru.of_list (by
     rw [show enqueueF.list = enqueueF.list.take 12 ++ ([createE] ++ enqueueF.list.drop 13) from rfl]; exact q1.append (Thrus.append ⟨_, made, rfl⟩ r6))
-  refine ⟨m7, Thru.of_list ?_⟩
+  obtain ⟨tn7, l7⟩ := Bool.and_eq_true_iff.1 (depEnd_is c2 c3 c4 c6 c7).2.2
+  obtain ⟨t7, n7⟩ := Bool.and_eq_true_iff.1 tn7
+  have name := s7.holds.word s7.reach (w := .b8) (r := 3) (o := aData) (by decide) (by decide) (by decide) (of_decide_eq_true n7)
+  rw [show ε7.at_ 3 aData = .ofNat (A 2 + aData) by unfold Env.at_; rw [g7.1]; exact congrArg (fun a => UInt64.ofNat (a + _)) (base_acct (i := 2) (by decide))] at name
+  have long := s7.holds.word s7.reach (w := .b8) (r := 3) (o := aLen) (by decide) (by decide) (by decide) (of_decide_eq_true l7)
+  rw [show ε7.at_ 3 aLen = .ofNat (A 2 + aLen) by unfold Env.at_; rw [g7.1]; exact congrArg (fun a => UInt64.ofNat (a + _)) (base_acct (i := 2) (by decide))] at long
+  refine ⟨m7, Thru.of_list ?_, ends_of s7 g7.2.1 (by decide) rfl t7, name, long⟩
   rw [show deposit.list = deposit.list.take 9 ++ ([.unless (Kit.ne ixl 91) backS] ++ ((deposit.list.drop 10).take 4 ++ ([.call 5] ++ deposit.list.drop 15))) from rfl]
   exact r1.append (Thrus.append ⟨_, r2, rfl⟩ (r3.append (Thrus.append ⟨_, Thru.called (b := enqueueF) (by decide) rfl queued, rfl⟩ r7)))
 end

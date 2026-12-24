@@ -1493,6 +1493,57 @@ variable {S : Runtime} {ε : Env} {U : List Nat} {C : Nat → Nat} {s : Sym} {g 
 theorem Plain.of {g g0 : GuestMem} {a : Nat} (k : ∀ w o, o + size w ≤ aData → g.load w (.ofNat (a + o)) = g0.load w (.ofNat (a + o))) (h : Plain g0 a) : Plain g a :=
   ⟨fun j hj => (k .b8 (aOwner + 8 * j) (by have : aOwner = 40 := rfl; have : aData = 88 := rfl; simp only [size]; omega)).trans (h.owner j hj), (k .b8 aLen (by decide)).trans h.empty, (k .b1 aWritable (by decide)).trans h.writable⟩
 
+/-- **An account is made**, where what the invocation was given is as `createF` writes it, who pays can, and the seeds sign (`who`). -/
+theorem make_does {I : Dg} (Py : Pays S I) (R : Reach ε U C) (gd : Ground ε U) (h0 : 0 ∈ U) (c0 : C 0 = 32768) {p t z : Nat} (ct : C t = room t) (bt : ε.base t < 2 ^ 41) (bp : ε.base p < 2 ^ 41)
+    (sys : input ≤ ε.base z ∧ ε.base z < 2 ^ 41 ∧ ∀ j, j < 4 → wd ε.g0 (ε.base z + (aKey + 8 * j)) = some 0) (pt : Plain ε.g0 (ε.base t)) (pp : Plain ε.g0 (ε.base p)) (sg : ε.g0.load .b1 (.ofNat (ε.base p + aSigner)) = some 1)
+    {x y : UInt64} (hx : wd ε.g0 (ε.base p + aLamports) = some x) (hy : wd ε.g0 (ε.base t + aLamports) = some y) {pay : V} {len : UInt64} {two : Bool} (hm : toMake U s.cells = some (p, t, pay, len, two))
+    (pay : if two = true then (pay.val ε).toNat ≤ x.toNat ∧ y.toNat + (pay.val ε).toNat < 2 ^ 64 else pay.val ε = 0) (ih : s.cells.all Cell.inHeap = true) (H : Holds ε U s g) (who : SignedBy S I g (ε.base t)) :
+    ∃ m, S sysInvoke [.ofNat ixAt, .ofNat infosAt, if two then 2 else 1, .ofNat signersAt, 1] g = some (0, m) := by
+  have i0 : input = 17179869184 := rfl
+  have ch : heap = 12884901888 := rfl
+  have a5 : aData = 88 := rfl
+  have Kg := H.only_heap ih
+  have kept : ∀ {w : MemWidth} {a : Nat}, input ≤ a → a < 2 ^ 42 → g.load w (.ofNat a) = ε.g0.load w (.ofNat a) := fun h h' => Kg.load H.flat0 (by rw [lit_toNat (by omega)]; exact off_heap h)
+  unfold toMake at hm
+  dsimp only at hm
+  split at hm
+  · rename_i p1' t1' n1 len1 v1 wp wt wn wl wv
+    split at hm
+    · rename_i cd
+      cases hm
+      obtain ⟨ne, p1, p2, t1, t2, small, ⟨u0, ui, upp, ut⟩, hn, lp, lt, words⟩ := cd
+      have lowp := gd.low _ upp p1 p2; have lowt := gd.low _ ut t1 t2
+      have rm : ∀ {a}, 1 ≤ a → a ≤ 32 → room a = 10328 := fun h h' => by unfold room; rw [ite_eq_right (by omega), ite_eq_left (by omega)]; rfl
+      have wdp := H.lay.wide _ upp; have wdt := H.lay.wide _ ut
+      rw [rm p1 p2] at wdp; rw [rm t1 t2] at wdt
+      have apt := H.lay.apart _ upp _ ut ne p2
+      obtain ⟨ins, nt, np, s13, sn, ssp, sow⟩ := make_laid H (n := n1.toNat) h0 upp ut ⟨p1, p2⟩ ⟨t1, t2⟩ lowp lowt (fun x hx => by
+        have := List.all_eq_true.mp words x hx
+        simp only [Bool.and_eq_true, decide_eq_true_eq] at this; exact this) wv lp lt
+      rw [UInt64.ofNat_toNat] at ins
+      have plain : ∀ {a}, input ≤ a → a < 2 ^ 41 → Plain ε.g0 a → Plain g a := fun h h' => Plain.of fun w o ho => kept (by omega) (by omega)
+      have there : SystemThere g := ⟨_, sys.1, by omega, fun j hj => (kept (w := .b8) (by omega) (by have : aKey = 8 := rfl; omega)).trans (sys.2.2 j hj)⟩
+      have ak : aKey = 8 := rfl
+      have hw : ∀ {p : Nat} {v : V}, heap ≤ p → p + 8 ≤ heap + 32768 → Sym.look .b8 0 (p - heap) s.cells = some v → wd g p = some (v.val ε) := fun a b l => H.hword R h0 c0 a b l
+      have whole := R.whole H.lay.heap h0 c0 H.flat H.frame.rd
+      have a3 : aLamports = 72 := rfl
+      have id_ : wd g ixAt = some (.ofNat systemId) := hw (p := ixAt) (v := .lit (.ofNat systemId)) (by decide) (by decide) (by
+        have := List.all_eq_true.mp words (.b8, ixAt, .lit (.ofNat systemId)) (List.mem_of_getElem? (i := 0) rfl)
+        simp only [Bool.and_eq_true, decide_eq_true_eq] at this; exact this.1)
+      have grows : Readable g (.ofNat (ε.base t)) (aData + len.toNat) := by
+        have gr : growth = 10240 := rfl
+        unfold Readable; rw [H.frame.rd]
+        exact R.bytes (r := t) (o := 0) (n := aData + len.toNat) ut (by rw [ct, rm t1 t2]; omega)
+      rcases hn with rfl | rfl
+      · rw [ite_eq_left (by decide)] at pay
+        exact Py.create H.flat whole there id_ ins nt np (by have gr : growth = 10240 := rfl; omega) s13 sn ssp sow small (plain lowt bt pt) who grows (plain lowp bp pp) ((kept (by omega) (by have : aSigner = 1 := rfl; omega)).trans sg)
+          ((kept (w := .b8) (by omega) (by omega)).trans hx) ((kept (w := .b8) (by omega) (by omega)).trans hy) pay.1 pay.2
+      · rw [ite_eq_right (by decide)] at pay
+        rw [pay] at sn
+        exact Py.createFree H.flat whole there id_ ins nt s13 sn ssp sow small (plain lowt bt pt) who grows
+    · cases hm
+  · cases hm
+
 /-- **The account is made**, where it is nobody's at an address of this program's, and who pays has what it costs. -/
 theorem make_met {I : Dg} (Py : Pays S I) (Sv : Serves S) (T : Tidy' S) (R : Reach ε U C) (gd : Ground ε U) (h0 : 0 ∈ U) (c0 : C 0 = 32768) {name : String} {p t z r1 q n : Nat} {v : V} (u1 : r1 ∈ U) (up : rProg ∈ U)
     (k1 : aKey + 32 ≤ C r1) (kp : 32 ≤ C rProg) (ct : C t = room t) (a1 : input ≤ ε.base r1 ∧ ε.base r1 < 2 ^ 41) (ap : input ≤ ε.base rProg ∧ ε.base rProg < 2 ^ 41) (bt : ε.base t < 2 ^ 41) (bp : ε.base p < 2 ^ 41)
@@ -1514,75 +1565,44 @@ theorem make_met {I : Dg} (Py : Pays S I) (Sv : Serves S) (T : Tidy' S) (R : Rea
       have cs : slices = 12884902192 := rfl
       have cb : bumpAt = 12884902896 := rfl
       have cg : signersAt = 12884902800 := rfl
-      have a5 : aData = 88 := rfl
+      have ak : aKey = 8 := rfl
       have Kg := H.only_heap ih
-      have kept : ∀ {w : MemWidth} {a : Nat}, input ≤ a → a < 2 ^ 42 → g.load w (.ofNat a) = ε.g0.load w (.ofNat a) := fun h h' => Kg.load H.flat0 (by rw [lit_toNat (by omega)]; exact off_heap h)
-      unfold toMake at hm
-      dsimp only at hm
-      split at hm
-      · rename_i p1' t1' n1 len1 v1 wp wt wn wl wv
+      have lowt : input ≤ ε.base t' := by
+        unfold toMake at hm; dsimp only at hm
         split at hm
-        · rename_i cd
-          cases hm
-          obtain ⟨ne, p1, p2, t1, t2, small, ⟨u0, ui, upp, ut⟩, hn, lp, lt, words⟩ := cd
-          have lowp := gd.low _ upp p1 p2; have lowt := gd.low _ ut t1 t2
-          have rm : ∀ {a}, 1 ≤ a → a ≤ 32 → room a = 10328 := fun h h' => by unfold room; rw [ite_eq_right (by omega), ite_eq_left (by omega)]; rfl
-          have wdp := H.lay.wide _ upp; have wdt := H.lay.wide _ ut
-          rw [rm p1 p2] at wdp; rw [rm t1 t2] at wdt
-          have apt := H.lay.apart _ upp _ ut ne p2
-          obtain ⟨ins, nt, np, s13, sn, ssp, sow⟩ := make_laid H (n := n1.toNat) h0 upp ut ⟨p1, p2⟩ ⟨t1, t2⟩ lowp lowt (fun x hx => by
-            have := List.all_eq_true.mp words x hx
-            simp only [Bool.and_eq_true, decide_eq_true_eq] at this; exact this) wv lp lt
-          rw [UInt64.ofNat_toNat] at ins
-          have plain : ∀ {a}, input ≤ a → a < 2 ^ 41 → Plain ε.g0 a → Plain g a := fun h h' => Plain.of fun w o ho => kept (by omega) (by omega)
-          have there : SystemThere g := ⟨_, sys.1, by omega, fun j hj => (kept (w := .b8) (by omega) (by have : aKey = 8 := rfl; omega)).trans (sys.2.2 j hj)⟩
-          have ak : aKey = 8 := rfl
-          have dkey : ∀ {a}, input ≤ a → a < 2 ^ 42 → dgOf g (.ofNat a) = dgOf ε.g0 (.ofNat a) := fun h h' => Kg.dg (by rw [lit_toNat (by omega)]; exact off_heap h) (by rw [lit_toNat (by omega)]; omega)
-          have hw : ∀ {p : Nat} {v : V}, heap ≤ p → p + 8 ≤ heap + 32768 → Sym.look .b8 0 (p - heap) s.cells = some v → wd g p = some (v.val ε) := fun a b l => H.hword R h0 c0 a b l
-          have who : SignedBy S I g (ε.base t') := by
-            obtain ⟨-, u, u', l, l3, dp, sl, bs, e1, hx', bump⟩ := word_gave Sv T (lg c hc) R h0 c0 fw u1 up k1 kp a1 ap (by rw [hI]; exact d)
-            obtain ⟨sl', bs'⟩ := seeds_ok H R h0 c0 sw u1 k1 (dkey (by omega) (by omega))
-            have wb := hw (p := bumpAt) (by omega) (by omega) bu
-            obtain ⟨l4, h4⟩ : ∃ l4 : List (UInt64 × UInt64), l4 = [((.ofNat (nameAt 0) : UInt64), (8 : UInt64)), (ε.at_ r1 aKey, 32), (.ofNat q, .ofNat n)] ++ [((.ofNat bumpAt : UInt64), (1 : UInt64))] := ⟨_, rfl⟩
-            have n4 : l4.length = 4 := by rw [h4]; rfl
-            refine ⟨u, u', _, l, l4, dp.trans hI, sl, e1, by rw [hx', dkey (by omega) (by have : aKey = 8 := rfl; omega)], hw (by omega) (by omega) g1, by rw [n4]; exact hw (by omega) (by omega) g2,
-              ⟨fun i y hy => ?_, fun y hy => ?_⟩, ?_⟩
-            · rw [h4] at hy
-              by_cases hi : i < 3
-              · rw [List.getElem?_append_left (by simpa using hi)] at hy; exact sl'.words i y hy
-              · have : i = 3 := by have := (List.getElem?_eq_some_iff.1 hy).1; simp at this; omega
-                subst this
-                cases hy
-                rw [ofNat_add, ofNat_add]
-                exact ⟨hw (p := slices + 48) (by omega) (by omega) b1, hw (p := slices + 56) (by omega) (by omega) b2⟩
-            · rw [h4] at hy
-              rcases List.mem_append.1 hy with hy | hy
-              · exact sl'.bytes y hy
-              · cases List.mem_singleton.1 hy
-                exact heap_there (R.roomy H.lay.heap h0 c0 H.frame.rd) (by rw [lit_toNat (by omega)]; show _ ∧ _ + 1 ≤ _; omega)
-            · rw [h4, List.map_append, bs', bs]
-              refine congrArg _ (congrArg (fun x => [x]) ?_)
-              show bytesAt g (.ofNat bumpAt) 1 = _
-              rw [bytes_take g _ (m := 8) (by decide), bytes_take u' _ (m := 8) (by decide), bytes_word, bytes_word, bump, wAt_load H.flat wb]; rfl
-          have whole := R.whole H.lay.heap h0 c0 H.flat H.frame.rd
-          have a3 : aLamports = 72 := rfl
-          have pay := pays _ _ _ hok lg
-          have id_ : wd g ixAt = some (.ofNat systemId) := hw (p := ixAt) (v := .lit (.ofNat systemId)) (by decide) (by decide) (by
-            have := List.all_eq_true.mp words (.b8, ixAt, .lit (.ofNat systemId)) (List.mem_of_getElem? (i := 0) rfl)
-            simp only [Bool.and_eq_true, decide_eq_true_eq] at this; exact this.1)
-          have grows : Readable g (.ofNat (ε.base t')) (aData + len.toNat) := by
-            have gr : growth = 10240 := rfl
-            unfold Readable; rw [H.frame.rd]
-            exact R.bytes (r := t') (o := 0) (n := aData + len.toNat) ut (by rw [ct, rm t1 t2]; omega)
-          rcases hn with rfl | rfl
-          · rw [ite_eq_left (by decide)] at pay
-            exact Py.create H.flat whole there id_ ins nt np (by have gr : growth = 10240 := rfl; omega) s13 sn ssp sow small (plain lowt bt pt) who grows (plain lowp bp pp) ((kept (by omega) (by have : aSigner = 1 := rfl; omega)).trans sg)
-              ((kept (w := .b8) (by omega) (by omega)).trans hx) ((kept (w := .b8) (by omega) (by omega)).trans hy) pay.1 pay.2
-          · rw [ite_eq_right (by decide)] at pay
-            rw [pay] at sn
-            exact Py.createFree H.flat whole there id_ ins nt s13 sn ssp sow small (plain lowt bt pt) who grows
+        · split at hm
+          · rename_i cd; cases hm; obtain ⟨-, -, -, t1, t2, -, ⟨-, -, -, ut⟩, -⟩ := cd; exact gd.low _ ut t1 t2
+          · cases hm
         · cases hm
-      · cases hm
+      have dkey : ∀ {a}, input ≤ a → a < 2 ^ 42 → dgOf g (.ofNat a) = dgOf ε.g0 (.ofNat a) := fun h h' => Kg.dg (by rw [lit_toNat (by omega)]; exact off_heap h) (by rw [lit_toNat (by omega)]; omega)
+      have hw : ∀ {p : Nat} {v : V}, heap ≤ p → p + 8 ≤ heap + 32768 → Sym.look .b8 0 (p - heap) s.cells = some v → wd g p = some (v.val ε) := fun a b l => H.hword R h0 c0 a b l
+      have who : SignedBy S I g (ε.base t') := by
+        obtain ⟨-, u, u', l, l3, dp, sl, bs, e1, hx', bump⟩ := word_gave Sv T (lg c hc) R h0 c0 fw u1 up k1 kp a1 ap (by rw [hI]; exact d)
+        obtain ⟨sl', bs'⟩ := seeds_ok H R h0 c0 sw u1 k1 (dkey (by omega) (by omega))
+        have wb := hw (p := bumpAt) (by omega) (by omega) bu
+        obtain ⟨l4, h4⟩ : ∃ l4 : List (UInt64 × UInt64), l4 = [((.ofNat (nameAt 0) : UInt64), (8 : UInt64)), (ε.at_ r1 aKey, 32), (.ofNat q, .ofNat n)] ++ [((.ofNat bumpAt : UInt64), (1 : UInt64))] := ⟨_, rfl⟩
+        have n4 : l4.length = 4 := by rw [h4]; rfl
+        refine ⟨u, u', _, l, l4, dp.trans hI, sl, e1, by rw [hx', dkey (by omega) (by have : aKey = 8 := rfl; omega)], hw (by omega) (by omega) g1, by rw [n4]; exact hw (by omega) (by omega) g2,
+          ⟨fun i y hy => ?_, fun y hy => ?_⟩, ?_⟩
+        · rw [h4] at hy
+          by_cases hi : i < 3
+          · rw [List.getElem?_append_left (by simpa using hi)] at hy; exact sl'.words i y hy
+          · have : i = 3 := by have := (List.getElem?_eq_some_iff.1 hy).1; simp at this; omega
+            subst this
+            cases hy
+            rw [ofNat_add, ofNat_add]
+            exact ⟨hw (p := slices + 48) (by omega) (by omega) b1, hw (p := slices + 56) (by omega) (by omega) b2⟩
+        · rw [h4] at hy
+          rcases List.mem_append.1 hy with hy | hy
+          · exact sl'.bytes y hy
+          · cases List.mem_singleton.1 hy
+            exact heap_there (R.roomy H.lay.heap h0 c0 H.frame.rd) (by rw [lit_toNat (by omega)]; show _ ∧ _ + 1 ≤ _; omega)
+        · rw [h4, List.map_append, bs', bs]
+          refine congrArg _ (congrArg (fun x => [x]) ?_)
+          show bytesAt g (.ofNat bumpAt) 1 = _
+          rw [bytes_take g _ (m := 8) (by decide), bytes_take u' _ (m := 8) (by decide), bytes_word, bytes_word, bump, wAt_load H.flat wb]; rfl
+      have := make_does Py R gd h0 c0 ct bt bp sys pt pp sg hx hy hm (pays _ _ _ hok lg) ih H who
+      cases two <;> exact this
     · cases e
 
 /-- The words of a header, where it is as it was. -/
