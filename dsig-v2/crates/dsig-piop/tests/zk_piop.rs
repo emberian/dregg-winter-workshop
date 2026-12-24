@@ -7,7 +7,7 @@ use common::*;
 use dsig_field::fp::P;
 use dsig_field::rng::XofRng;
 use dsig_field::{Ext5, Fp, Transcript};
-use dsig_piop::zk::{prove_zk_grouped, psi_group_size, verify_zk_closed_grouped};
+use dsig_piop::zk::psi_group_size;
 use dsig_piop::{IdealOracle, prove, prove_zk, verify_zk_closed};
 
 const BINS: usize = 16;
@@ -144,8 +144,8 @@ fn distinct_witnesses_for_same_public_statement_produce_indistinguishable_unifor
 
 /// The proof bytes under a seeded rng, pinned by their Keccak-256: the box descriptor (one table
 /// size) and `detvpa_json` (32- and 64-row tables on LogUp buses, so its smaller tables' bus terms
-/// are lifted in the channel sumcheck), with `k` bus terms per committed inverse (`None`: the
-/// public entry points' `psi_group_size`). A prover change that keeps these digests changes
+/// are lifted in the channel sumcheck), with the public entry points' `psi_group_size` of bus terms per
+/// committed inverse. A prover change that keeps these digests changes
 /// nothing a proof carries; one that changes them must say why and re-pin. Re-pinned when every
 /// committed table and the Libra masks moved into one batched commitment and opening, and
 /// (`detvpa_json` only: the box descriptor has one table size, so its `psi` layout did not move)
@@ -155,21 +155,11 @@ fn distinct_witnesses_for_same_public_statement_produce_indistinguishable_unifor
 /// Merkle trees with 16-bit PoW grinding, leaf syndrome compression, and staggered single-tree pairs.
 /// The current pins include the wider blinding faces on short tables and the smaller projection's
 /// coefficient cap in unequal WHIR merges.
-fn seeded_digests(k: Option<usize>) -> [String; 2] {
+fn seeded_digests() -> [String; 2] {
     let hex = |b: &[u8]| b.iter().map(|x| format!("{x:02x}")).collect::<String>();
     let digest = |w: &dsig_piop::Witness<'_>, seed: u8| {
-        let proof = match k {
-            Some(k) => {
-                let (proof, _) = prove_zk_grouped(w, k, &mut XofRng::from_seed([seed; 32]), &mut Transcript::new(PROTOCOL)).unwrap();
-                verify_zk_closed_grouped(&w.public_inputs(), &proof, k, &mut Transcript::new(PROTOCOL)).expect("honest proof verifies");
-                proof
-            }
-            None => {
-                let (proof, _) = prove_zk(w, &mut XofRng::from_seed([seed; 32]), &mut Transcript::new(PROTOCOL)).unwrap();
-                verify_zk_closed(&w.public_inputs(), &proof, &mut Transcript::new(PROTOCOL)).expect("honest proof verifies");
-                proof
-            }
-        };
+        let (proof, _) = prove_zk(w, &mut XofRng::from_seed([seed; 32]), &mut Transcript::new(PROTOCOL)).unwrap();
+        verify_zk_closed(&w.public_inputs(), &proof, &mut Transcript::new(PROTOCOL)).expect("honest proof verifies");
         hex(&dsig_field::keccak::keccak256(&proof.to_bytes()))
     };
     let desc = load(KRIPKE_BOX_CBOR, KRIPKE_BOX_PIN);
@@ -178,7 +168,7 @@ fn seeded_digests(k: Option<usize>) -> [String; 2] {
         digest(&box_witness(&desc, &BOX_EDGES, &[0, 4, 9]), 11),
         digest(&detvpa_witness(&vpa, r#"{"a":"secret"}"#, 6..12), 12),
     ];
-    println!("seeded proof digests at k = {k:?} (psi_group_size: box {}, detvpa {}): {got:?}", psi_group_size(&desc), psi_group_size(&vpa));
+    println!("seeded proof digests (psi_group_size: box {}, detvpa {}): {got:?}", psi_group_size(&desc), psi_group_size(&vpa));
     got
 }
 
@@ -188,22 +178,10 @@ fn seeded_proof_bytes_are_pinned() {
         assert_eq!(psi_group_size(&load(cbor, pin)), 4);
     }
     assert_eq!(
-        seeded_digests(None),
+        seeded_digests(),
         [
             "a51b69f077ba162a56dad96221f6cb09dd3dde1603b7abc6d7e1d1e0b390c7e2",
             "d0cf50fd343b4f26cb5bc10bcee17322aed54b77ce15600ee24abdac8d0ec981",
-        ]
-    );
-}
-
-/// One bus term per `psi` is the protocol before groups.
-#[test]
-fn group_of_one_reproduces_the_per_term_proof_bytes() {
-    assert_eq!(
-        seeded_digests(Some(1)),
-        [
-            "05cd7b2226da9005aedc050b9e903ceebb292aa280459de59e8cd26a393bd8fb",
-            "7379f17d9fdc24e184f7f6e52ec06c8eb76604d34cfc4529dfddddddc0a048ef",
         ]
     );
 }
