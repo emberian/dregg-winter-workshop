@@ -395,7 +395,7 @@ The sparse mode of `pac_grobner` checks $p = sum_i c_i g_i$ in $ZZ[x_0, ..., x_3
 
 A producer searching for a smaller proof starts with a receiver-supplied `Claim`. The search in `zolean/search.rs` accepts padded hiding certificates for ordinary theorem entries with no bus ports. Every candidate must match the domain, root, goal, profile and an allowed public capacity. A new derivation is admissible under that policy. Changing the checker or the theory requires fresh justification.
 
-The following local measurements use `Everyday80` on arm64 macOS with two workers. The Lean example checks $1+1=2$ under a trusted `Init` prefix. In HOL let $P(n)$ mean that a prime at least $n$ exists. The producer specializes an approved result under the pinned prime library and can compose two equalities before transporting the proof or transport it twice.
+The following local measurements were made on 2026-12-15 with `Everyday80` on arm64 macOS with two workers. Conversion became typed a week later, which gives a witness two to three times as many facts, and both books have changed since. The table has not been measured again. The Lean example checks $1+1=2$ under a trusted `Init` prefix. In HOL let $P(n)$ mean that a prime at least $n$ exists. The producer specializes an approved result under the pinned prime library and can compose two equalities before transporting the proof or transport it twice.
 
 #manual-table(
   (1fr, 72pt, 76pt, 80pt),
@@ -407,7 +407,7 @@ The following local measurements use `Everyday80` on arm64 macOS with two worker
   [$P(2026)$, two transports, small], [0.857 s], [14.209 ms], [450,704 B],
 )
 
-Production begins with a prepared derivation and ends with serialization. Checking is the median of five decodes and verifications with the expected statement already loaded. The Lean optimizer removed seven of 715 facts. Changing the capacity affected these times more than eliminating those facts. Fresh proof randomness and timing noise can change the ranking. The measurements in `docs/notes/math-certificates.md` exclude theory loading and report elapsed time on the local host.
+Production begins with a prepared derivation and ends with serialization. Checking is the median of five decodes and verifications with the expected statement already loaded. The Lean optimizer removed seven of the 715 facts that the witness had then. Changing the capacity affected these times more than eliminating those facts. Fresh proof randomness and timing noise can change the ranking. The measurements in `docs/notes/math-certificates.md` exclude theory loading and report elapsed time on the local host.
 
 == Admitting a new verifier <sec-agile>
 
