@@ -12,11 +12,11 @@ Run one if you have something on a network and do not want to depend on its oper
 
 ## A build for the public Devnet network
 
-Its nodes are of 23 December 2026. Since the 24th a batch's header has a field more, so a build of `main` says of its first batch that it is of another version. The commit `bfbc7db51` follows it, and makes the keys to [leave it](#leave-with-what-you-kept). In a clone of the repository:
+Its nodes are of 23 December 2026. Since the 24th a batch's header has a field more, so a build of `main` says of its first batch that it is of another version. The commit `6cb26ac6a` follows it, and makes the keys to [leave it](#leave-with-what-you-kept). In a clone of the repository:
 
 ```sh
 cp scripts/riscv-rustc ~/riscv-rustc                    # that commit has not got it yet
-git checkout bfbc7db51
+git checkout 6cb26ac6a
 rustup toolchain link succinct "$(dirname "$(dirname "$(~/riscv-rustc)")")"
 scripts/emit-all -j 1 --for solana-squared-node
 cargo build --release --locked -p solana-squared-node
@@ -96,7 +96,7 @@ solana-squared escape   --manifest devnet.toml --payer-key solana.json \
   --recovery-code code.txt --kept solana2-way-out.json
 ```
 
-A network keeps the keys it began with, so leave with a build of a version that makes them. For the Devnet vault `BKQRJwBL5KrqEnMewaoLBNQGa1XfFgzNcQiFPTfRycPK` that is the commit `bfbc7db51`; later ones make other one-time keys of a recovery code, and say that the address is not the wallet's.
+A network keeps the keys it began with, so leave with a build of a version that makes them. For the Devnet vault `BKQRJwBL5KrqEnMewaoLBNQGa1XfFgzNcQiFPTfRycPK` that is the commit `6cb26ac6a`; later ones make other one-time keys of a recovery code, and say that the address is not the wallet's.
 
 `--payer-key` is any Solana key with some SOL for fees. `--recovery-code` is a file with the recovery code of your web wallet; for another account name its key with `--signer-key` or `--one-time-key`. A Solana account of the ledger needs no key: it goes to its own address.
 
