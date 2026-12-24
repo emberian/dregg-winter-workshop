@@ -210,8 +210,6 @@ fn settles(a: &L1Action) -> Option<u64> {
         L1Action::SettleBatch { header, .. } | L1Action::SettleLedgerRun { header, .. } | L1Action::SettleTrustlessProof { header, .. } => Some(header.seq),
         #[cfg(feature = "last-proof")]
         L1Action::SettleLastProof { header, .. } => Some(header.seq),
-        #[cfg(feature = "last-proof")]
-        L1Action::SettleLastProof { header, .. } => Some(header.seq),
         _ => None,
     }
 }
