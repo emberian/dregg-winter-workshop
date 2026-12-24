@@ -332,6 +332,10 @@ name = "cycle-journal-emit"
 root = "PanZk.Zkvm.CycleJournalEmit"
 
 [[lean_exe]]
+name = "cycle-hashwork-emit"
+root = "PanZk.Zkvm.CycleHashWorkEmit"
+
+[[lean_exe]]
 name = "cycle-payment-emit"
 root = "PanZk.Zkvm.CyclePaymentEmit"
 

@@ -1117,6 +1117,8 @@ dreggference/web/public/*.wasm
 /dsig-v2/crates/dsig-sheetpan/descriptors/quad_shared_gate.wprg
 /dsig-v2/crates/dsig-sheetpan/descriptors/quad_step_gate.wprg
 /dsig-v2/crates/dsig-sheetpan/descriptors/cycle_counter.wprg
+/dsig-v2/crates/dsig-sheetpan/descriptors/cycle_hashwork_join.ports
+/dsig-v2/crates/dsig-sheetpan/descriptors/cycle_hashwork_join.wprg
 /dsig-v2/crates/dsig-sheetpan/descriptors/cycle_journal.ports
 /dsig-v2/crates/dsig-sheetpan/descriptors/cycle_journal.wprg
 /dsig-v2/crates/dsig-sheetpan/descriptors/cycle_merge.wprg
