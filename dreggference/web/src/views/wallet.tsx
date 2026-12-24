@@ -9,10 +9,11 @@ import { about, ago, base58, decimal, plainly, said, short, sol, some, units } f
 import type { Session } from "../session";
 import { Code2D, Copy, CopyButton, Facts, Field, Go, Panel, bad, doing, good } from "../ui";
 import { Seen, askFor, linkTo } from "./links";
+import { People, To, Waits, Who, YourName, addressed } from "./names";
 import { Connected, DevnetFirst, FEE, PickWallet, payable, rentAt, solanaBalance, solanaRent, toPayIn } from "./outside";
 
-type Way = "send" | "add" | "withdraw" | "request";
-const WAYS: readonly (readonly [Way, string])[] = [["send", "Send"], ["add", "Add SOL"], ["withdraw", "Withdraw"], ["request", "Request"]];
+type Way = "send" | "add" | "withdraw" | "request" | "name";
+const WAYS: readonly (readonly [Way, string])[] = [["send", "Send"], ["add", "Add SOL"], ["withdraw", "Withdraw"], ["request", "Request"], ["name", "Your name"]];
 
 export function Wallet(p: { chain: Chain; session: Session }) {
   const { chain, session } = p, [way, setWay] = createSignal<Way>();
@@ -35,6 +36,7 @@ export function Wallet(p: { chain: Chain; session: Session }) {
           <Match when={way() === "add"}><Add chain={chain} session={session} /></Match>
           <Match when={way() === "withdraw"}><Withdraw chain={chain} session={session} /></Match>
           <Match when={way() === "request"}><Request chain={chain} session={session} /></Match>
+          <Match when={way() === "name"}><YourName chain={chain} session={session} /></Match>
         </Switch>
       </>}</Match>
     </Switch>
@@ -101,14 +103,40 @@ const spendable = (session: Session) => { const n = BigInt(good(session.view()?.
 
 function Send(p: { session: Session }) {
   const [amount, setAmount] = createSignal(""), [made, setMade] = createSignal<string>();
+  const [to, setTo] = createSignal(""), [found, setFound] = createSignal<Awaited<ReturnType<Session["find"]>>>();
+  const write = (v: string) => { setTo(v); setFound(undefined); };
+  const look = async () => {
+    const f = await p.session.find(to());
+    if (!f) throw new Error(f === null ? `Nobody has the name ${to().trim()}.` : "Nobody has taken a name on this network yet.");
+    setFound(f);
+  };
+  const find = doing(look);
+  const pay = doing(async () => {
+    const who = found(), n = amountOf(p.session, amount());
+    if (!who) return;
+    await p.session.act(x => x.pay(who, n));
+    setAmount(""); write("");
+    return `Sent. It waits for @${who.name} to take it.`;
+  });
   const go = doing(async () => {
     const n = amountOf(p.session, amount()), before = new Set(p.session.view()?.links.map(l => l.id));
     await p.session.act(x => x.give(n));
     setMade(p.session.view()?.links.find(l => !before.has(l.id))?.seed);
     setAmount("");
   });
-  return <Panel title="Send by link" note="You get a link and a QR code. Whoever opens it first gets the SOL, and needs no account beforehand. You can take it back until then.">
-    <Show when={made()} fallback={<form class="form" onInput={go.clear} onSubmit={e => { e.preventDefault(); void go.start(); }}><Amount value={amount()} set={setAmount} most={spendable(p.session)} /><Go of={go} name="Make the link" busy="Making it, a few seconds…" /></form>}>
+  const step = () => !to().trim() ? go : found() ? pay : find;
+  return <Panel title="Send" note="To somebody's name, or as a link with a QR code that anybody can open, with or without an account. You can take it back until it is taken.">
+    <Show when={made()} fallback={<><form class="form" onInput={() => { go.clear(); pay.clear(); }} onSubmit={e => { e.preventDefault(); void step().start(); }}>
+      <Field name="To" value={to()} set={write} placeholder="@name, or empty to make a link" help="Looking a name up does not tell the network which one" />
+      <Show when={found()}>{f => <Who session={p.session} of={f()} changed={() => void find.start()} />}</Show>
+      <Show when={!to().trim() || (found()?.payment && !found()?.warning)}><Amount value={amount()} set={setAmount} most={spendable(p.session)} /></Show>
+      <Switch>
+        <Match when={!to().trim()}><Go of={go} name="Make the link" busy="Making it, a few seconds…" /></Match>
+        <Match when={!found()}><Go of={find} name="Look it up" busy="Checking it against the ledger…" /></Match>
+        <Match when={found()?.payment && !found()?.warning}><Go of={pay} name={`Send to @${found()!.name}`} busy="Sending it, a few seconds…" /></Match>
+      </Switch></form>
+      <Show when={pay.state().is === "done" && !to()}><p class="outcome" data-is="done" role="status">{(pay.state() as { text: string }).text}</p></Show>
+      <People session={p.session} pick={n => { write("@" + n); void find.start(); }} /></>}>
       {seed => <div class="form"><Share seed={seed()} /><p class="fine">The link is the money. Send it privately, to one person. It stays in the list below.</p><p class="fine"><button type="button" class="text" onClick={() => setMade(undefined)}>Make another</button></p></div>}</Show>
   </Panel>;
 }
@@ -149,11 +177,12 @@ function Add(p: { chain: Chain; session: Session }) {
 }
 
 function Withdraw(p: { chain: Chain; session: Session }) {
-  const { session, chain } = p, rent = solanaRent(chain), [amount, setAmount] = createSignal(""), [typed, setTyped] = createSignal<string>();
-  const to = () => typed() ?? session.solana.outside()?.address ?? "";
+  const { session, chain } = p, rent = solanaRent(chain), [amount, setAmount] = createSignal(""), [typed, setTyped] = createSignal(false);
+  const who = addressed(session, "solana"), own = () => session.solana.outside()?.address ?? "";
+  const to = () => who.named() ? (who.at() ? base58(who.at()!) : "") : typed() ? who.text() : own();
   const go = doing(async () => {
     const n = amountOf(session, amount());
-    if (!to().trim()) throw new Error("Enter the Solana address to pay.");
+    if (!to().trim()) throw new Error(who.named() ? "Look the name up first." : "Enter the Solana address to pay.");
     const least = rent()?.least;
     if (least !== undefined && n < least) throw new Error(`Withdraw ${sol(least)} or more. Solana does not open an address with less.`);
     await session.act(x => x.withdraw(n, to()));
@@ -163,7 +192,7 @@ function Withdraw(p: { chain: Chain; session: Session }) {
   return <Panel title="Withdraw to Solana" note={<>Solana pays it once it has checked the proof of its batch, {about(chain.settles(Number(chain.state()?.batches ?? 0)).seconds)} from now.</>}>
     <form class="form" onInput={go.clear} onSubmit={e => { e.preventDefault(); void go.start(); }}>
       <Amount value={amount()} set={setAmount} most={spendable(session)} />
-      <Field name="Solana address" value={to()} set={setTyped} placeholder="Any address on Devnet" />
+      <To session={session} of={{ ...who, text: () => typed() ? who.text() : own(), write: v => { setTyped(true); who.write(v); } }} name="Solana address" placeholder="An address on Devnet, or @name" />
       <Show when={!session.solana.outside() && session.solana.found().length}><PickWallet session={session} quiet name={w => `Use my ${w} address`} /></Show>
       <Go of={go} name="Withdraw" busy="Sending it, a few seconds…" />
     </form>
@@ -184,8 +213,9 @@ function Request(p: { chain: Chain; session: Session }) {
 
 /** What has not arrived yet: SOL on its way to Solana, and links that nobody has opened. */
 function Waiting(p: { chain: Chain; session: Session }) {
-  const exits = () => p.session.view()?.exits.filter(x => !x.claimed) ?? [], links = () => p.session.view()?.links.filter(l => !l.taken) ?? [];
-  return <Show when={exits().length + links().length}><Panel title="In progress"><ul class="rows">
+  const exits = () => p.session.view()?.exits.filter(x => !x.claimed) ?? [], links = () => p.session.view()?.links.filter(l => !l.taken) ?? [], letters = () => p.session.view()?.letters ?? [];
+  return <Show when={exits().length + links().length + letters().length}><Panel title="In progress"><ul class="rows">
+    <For each={letters()}>{l => <Waits session={p.session} of={l} />}</For>
     <For each={exits()}>{x => {
       const at = () => p.chain.settles(Number(x.seq)), claim = doing(async () => { await p.session.act(l => l.claim(x.id, p.session.solana.outside())); });
       return <li><strong>{sol(x.lamports)}</strong><div><span>To {short(base58(x.to), 4, 4)} on Solana</span>
@@ -195,8 +225,8 @@ function Waiting(p: { chain: Chain; session: Session }) {
     }}</For>
     <For each={links()}>{x => {
       const back = doing(async () => { await p.session.act(l => l.take(x.seed)); });
-      return <li><strong>{sol(x.lamports)}</strong><div><span>Link not opened yet</span><small>Whoever has the link can take it</small></div>
-        <div class="actions"><CopyButton text={linkTo(x.seed)} name="Copy the link" /><Go of={back} name="Take it back" busy="Taking it back…" quiet /></div></li>;
+      return <li><strong>{sol(x.lamports)}</strong><div><Show when={x.name} fallback={<><span>Link not opened yet</span><small>Whoever has the link can take it</small></>}>{n => <><span>Sent to @{n()}</span><small>Not taken yet</small></>}</Show></div>
+        <div class="actions"><Show when={!x.name}><CopyButton text={linkTo(x.seed)} name="Copy the link" /></Show><Go of={back} name="Take it back" busy="Taking it back…" quiet /></div></li>;
     }}</For>
   </ul></Panel></Show>;
 }

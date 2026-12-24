@@ -1,0 +1,118 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Names and the studio, in Chromium, against a site as it is served (`solana-squared front`):
+//   ana  opens an account and takes a name.
+//   ben  looks her up by it, saves her, makes a piece only its holder sees, checks its proof, proves one trait of it to a gallery, and gives it to her by her name.
+//   eve  has no wallet. She looks names up, sees no picture, and checks the proof of the piece and the gallery's file.
+// Every request that leaves ben's and eve's pages is kept. No name that was looked up, no seed and no rule word is in any of them.
+//   NODE_PATH=~/tools/playwright/node_modules node scripts/studio-check.mjs --site https://HOST [--shots DIR] [--chrome] [--minutes 10]
+// `--chrome` is the installed Chrome, which has the machine's GPU.
+import assert from "node:assert/strict";
+import { mkdir, readFile } from "node:fs/promises";
+import { createRequire } from "node:module";
+
+const { chromium } = createRequire(import.meta.url)("playwright");
+const arg = n => process.argv.includes(n) ? process.argv[process.argv.indexOf(n) + 1] : undefined;
+const SITE = arg("--site")?.replace(/\/$/, ""), shots = arg("--shots"), PATIENCE = Number(arg("--minutes") ?? 10) * 60_000;
+if (!SITE) throw new Error("Name the site with --site.");
+if (shots) await mkdir(shots, { recursive: true });
+const began = Date.now(), step = s => console.log(((Date.now() - began) / 1000).toFixed(1).padStart(7) + " s  " + s);
+const until = async (what, f, within = PATIENCE) => { for (const end = Date.now() + within; Date.now() < end; await new Promise(r => setTimeout(r, 250))) { const x = await f(); if (x) return x; } throw new Error(what + ": not in " + within / 1000 + " s"); };
+
+const browser = await chromium.launch(process.argv.includes("--chrome") ? { channel: "chrome", args: ["--enable-unsafe-webgpu"] } : {}), errors = [];
+async function person(who, at, phone = false) {
+  const context = await browser.newContext({ viewport: phone ? { width: 390, height: 820 } : { width: 1280, height: 900 }, acceptDownloads: true });
+  context.setDefaultTimeout(60_000);
+  await context.addInitScript(() => { if (navigator.clipboard) navigator.clipboard.writeText = async t => { window.copied = t; }; });
+  const page = await context.newPage(), sent = [];
+  // Those of a worker too.
+  context.on("request", r => sent.push({ what: r.method() + " " + new URL(r.url()).pathname, body: r.postDataBuffer() ?? Buffer.alloc(0) }));
+  page.on("console", m => { if (m.type() === "error" || m.type() === "warning") errors.push(who + ": " + m.text()); });
+  page.on("pageerror", e => errors.push(who + ": " + e));
+  const press = (name, in_ = page) => in_.getByRole("button", { name, exact: true }).first().click();
+  const go = path => page.goto(SITE + "/#/" + path);
+  const shot = async name => { if (shots) await page.screenshot({ path: `${shots}/${who}-${name}.png`, fullPage: true }); };
+  /** Until the page shows it, or says why not. */
+  const shows = (locator, what) => until(`${who}: ${what}`, async () => {
+    if (await locator.first().isVisible()) return true;
+    const no = page.locator(".outcome[data-is=failed]:not(:empty)"); if (await no.count()) { await shot("fails"); throw new Error(`${who}: ${what}: the page says: ${await no.first().innerText()}`); }
+  });
+  const opens = async () => { await go(""); await press("Open an account here"); await shows(page.locator(".balance"), "an account"); };
+  return { who, page, sent, press, go, shot, shows, opens };
+}
+/** Neither as text, nor in hex, nor as the bytes themselves. */
+const nowhere = (u, secrets) => { for (const s of secrets) for (const x of [Buffer.from(s), Buffer.from(Buffer.from(s).toString("hex")), /^[0-9a-f]{64}$/.test(s) ? Buffer.from(s, "hex") : Buffer.from(s)]) {
+  const r = u.sent.find(r => r.body.includes(x) || Buffer.from(r.what).includes(x)); assert(!r, `${u.who}'s request ${r?.what} has ${s.slice(0, 12)}`); } };
+const looks = u => u.page.locator(".answer tbody tr").evaluateAll(l => l.map(r => [...r.cells].map(c => c.innerText)));
+
+const name = "ana-" + Date.now().toString(36).slice(-6), other = "zed-" + Date.now().toString(36).slice(-6);
+try {
+  const [ana, ben, eve] = await Promise.all([person("ana", SITE + "/"), person("ben", SITE + "/"), person("eve", SITE + "/", true)]);
+  await Promise.all([ana.opens(), ben.opens()]);
+  step("ana and ben have accounts");
+
+  await ana.go("names");
+  await ana.page.getByLabel("Name").nth(1).fill(name); await ana.press("Take it");
+  await ana.shows(ana.page.getByText("It is yours."), "her name"); await ana.shot("1-has-a-name");
+  step(`ana is @${name}`);
+
+  // --- Looking her up ---
+  await eve.go("names");
+  const ask = async (u, who) => { await u.page.getByLabel("Name").first().fill("@" + who); await u.press("Look it up"); await u.shows(u.page.locator(".answer"), "an answer"); return looks(u); };
+  await ask(eve, name); await eve.shows(eve.page.locator(".who strong", { hasText: "@" + name }), "ana"); await eve.shot("1-finds-ana");
+  // The same requests, for a name that is there and for one that is not.
+  await eve.page.reload(); const there = await ask(eve, name); await eve.page.reload(); const gone = await ask(eve, other);
+  await eve.shows(eve.page.getByText(`Nobody has @${other}`), "that nobody has it"); await eve.shot("2-finds-nobody");
+  assert.deepEqual(there, gone, "the node cannot tell the two look-ups apart");
+  nowhere(eve, [name, other]);
+  step("eve looked two names up, and the node was asked the same both times:\n" + there.map(r => "             " + r.join("  ")).join("\n"));
+  await ben.go("names"); await ask(ben, name); await ben.page.getByLabel("Save as").fill("Ana K"); await ben.press("Save");
+  await ben.shows(ben.page.getByText("Saved as Ana K"), "her in his book"); await ben.shot("1-saved-ana");
+
+  // --- A piece ---
+  await ben.go("studio"); await ben.shows(ben.page.locator(".easel .facts"), "a picture");
+  await ben.press("Show or change it");
+  const seed = await ben.page.getByLabel("Secret seed").inputValue();
+  assert.match(seed, /^[0-9a-f]{64}$/);
+  const drawn = await ben.page.locator(".easel canvas").evaluate(c => c.toDataURL());
+  await ben.page.getByText("Secret rules", { exact: true }).click(); await ben.shot("2-draws");
+  await ben.press("Prove it and mint it");
+  await ben.shows(ben.page.getByText("Minted. It is yours."), "his piece"); await ben.shot("3-minted");
+  const facts = await ben.page.locator(".answer .facts").innerText();
+  step("ben minted a piece:\n" + facts.replace(/^/gm, "             "));
+  await ben.press("Copy the seed and rules");
+  const [copied, rule] = (await ben.page.evaluate(() => window.copied)).split("\n");
+  assert.equal(copied, seed);
+  nowhere(ben, [seed, rule, name]);
+  await ben.press("Yours"); const card = ben.page.locator(".wall li").first(); await ben.shows(card, "his piece on the wall"); await card.click();
+  await ben.shows(ben.page.locator(".picture + .facts"), "his piece's page");
+  await until("the picture", async () => await ben.page.locator("canvas").first().evaluate(c => c.toDataURL()) === drawn);
+  const number = /studio\/(\d+)$/.exec(ben.page.url())[1];
+  await ben.press("Check the proof"); await ben.shows(ben.page.getByText(/^The proof checks/), "the proof");
+  step(`piece ${number}: ` + await ben.page.getByText(/^The proof checks/).innerText());
+
+  // --- One trait of it ---
+  await ben.page.getByLabel("For whom").fill("the gallery on Main Street");
+  const [file] = await Promise.all([ben.page.waitForEvent("download", { timeout: PATIENCE }), ben.press("Prove it")]), claim = await file.path();
+  await ben.shows(ben.page.getByText(/^Proved\. The file/), "the file"); await ben.shot("4-proved-a-trait");
+  const text = await readFile(claim, "utf8"); assert(!text.includes(seed));
+  await eve.go("studio/" + number); await eve.shows(eve.page.getByText("Only its holder sees it"), "no picture");
+  await eve.press("Check the proof"); await eve.shows(eve.page.getByText(/^The proof checks/), "the proof");
+  const choose = body => eve.page.locator("input[type=file]").setInputFiles({ name: "claim.json", mimeType: "application/json", buffer: Buffer.from(body) });
+  await choose(text); await eve.shows(eve.page.getByText(/^It is true/), "the trait"); await eve.shot("3-checked-a-trait");
+  const c = JSON.parse(text); await choose(JSON.stringify({ ...c, atLeast: c.atLeast + 1 })); await eve.page.getByText("The proof does not show that.").waitFor();
+  step("eve sees no picture, and checked its proof and the gallery's file; one more than the trait does not check");
+
+  // --- To ana, by her name ---
+  await ben.page.getByLabel("To", { exact: true }).fill("@" + name); await ben.press("Look it up"); await ben.press(`Give it to @${name}`);
+  await until("the piece to be hers", async () => await ben.page.getByText("Only its holder sees it").count()); await ben.shot("5-gave-it");
+  await ana.go("studio/" + number); await until("ana's picture", async () => await ana.page.locator("canvas").count() && await ana.page.locator("canvas").first().evaluate(c => c.toDataURL()) === drawn); await ana.shot("2-has-the-piece");
+  nowhere(ben, [seed, rule, name]);
+  step(`ana has piece ${number}, and sees the picture that ben drew`);
+  await ana.go("studio"); await ana.shows(ana.page.locator(".wall li"), "the wall"); await ana.shot("3-studio");
+  assert.deepEqual(errors.filter(e => !/WebSocket.*response code: 429|WebGPU|powerPreference/.test(e)), [], "no error in any console");
+  step("done");
+} catch (e) {
+  for (const p of browser.contexts().flatMap(c => c.pages())) console.error("--- " + p.url().slice(0, 90) + "\n" + await p.locator("main").innerText({ timeout: 1000 }).catch(() => ""));
+  console.error(errors.join("\n"));
+  throw e;
+} finally { await browser.close(); }

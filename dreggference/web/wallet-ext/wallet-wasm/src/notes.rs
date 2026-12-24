@@ -8,6 +8,7 @@ use dsig_field::keccak::digest50_framed as digest50;
 use dsig_realcrypto::mlkem_diversified::{ADDRESS_BYTES, Address, CT_BYTES, Wallet};
 use zeroize::Zeroizing;
 
+use crate::engine::held;
 use crate::engine::shielded_note::{NoteRecord, Owned, pay_to};
 use crate::json::{Bytes, Hex, Num};
 
@@ -110,6 +111,21 @@ impl NoteKeys {
     fn read(r: &Record) -> Option<NoteRecord> {
         let kem = <&[u8; CT_BYTES]>::try_from(&r.ciphertext.0[..]).ok()?;
         Some(NoteRecord { kem: Box::new(*kem), body: r.body.0, cm: r.commitment.0 })
+    }
+
+    /// The seed of a payment link that is sealed to an address of this wallet.
+    pub fn opens(&self, envelope: &[u8]) -> Option<Zeroizing<[u8; 32]>> {
+        crate::naming::mail::open(&self.view, envelope)
+    }
+
+    /// What this wallet has of the piece `of` of a collection, if it holds it.
+    pub fn holds(&self, envelope: &held::Envelope, of: &held::Record) -> Option<held::Held> {
+        envelope.open(&self.view, &pool5_pk_prf(&self.spend), of)
+    }
+
+    /// `job` with the key that moves the piece.
+    pub fn moves(&self, job: held::MoveJob) -> held::MoveJob {
+        held::MoveJob { sk: *self.spend, ..job }
     }
 
     pub fn nullifier(&self, commitment: &[u8; 32], at: u64, scope: &[u8; 32]) -> [u8; 32] {

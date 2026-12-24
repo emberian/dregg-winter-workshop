@@ -1,0 +1,44 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Every page of the app on a running site, in Chromium, at the width of a desk and of a phone: it has a heading, says nothing on the console, asks for nothing that is not there,
+// and is no wider than its window.
+//   node scripts/pages-check.mjs <site> [<directory for pictures>] [<name of a network of the site>]
+// Playwright is where $PLAYWRIGHT names it (its index.mjs), or installed.
+import { mkdirSync } from "node:fs";
+
+const [site = "http://127.0.0.1:5173", pictures, network] = process.argv.slice(2);
+const { chromium } = await import(process.env.PLAYWRIGHT ?? "playwright");
+const PAGES = ["", "wallet", "cash", "crossing", "markets", "agents", "layers", "optimize", "studio", "names", "ledger", "build", "about", "docs", "docs/architecture", "node", "gate"];
+if (pictures) mkdirSync(pictures, { recursive: true });
+
+const browser = await chromium.launch(), wrong = [];
+for (const [name, viewport] of [["desk", { width: 1280, height: 900 }], ["phone", { width: 390, height: 844 }]]) {
+  const context = await browser.newContext({ viewport, deviceScaleFactor: 1 }), page = await context.newPage();
+  let at = "";
+  const note = what => wrong.push(`${name} #/${at}: ${what}`);
+  page.on("console", m => { if (m.type() === "error" || m.type() === "warning") note(`console: ${m.text()}`); });
+  page.on("pageerror", e => note(`threw: ${e.message}`));
+  page.on("requestfailed", r => { if (!/ERR_ABORTED/.test(r.failure()?.errorText ?? "")) note(`${r.url()}: ${r.failure()?.errorText}`); });
+  page.on("response", r => { if (r.status() >= 400) note(`${r.status()} ${r.url()}`); });
+  await page.goto(site);
+  if (network) {
+    const which = page.locator(".which select");
+    await which.waitFor({ timeout: 30_000 });
+    const url = await which.locator("option", { hasText: network }).getAttribute("value");
+    await Promise.all([page.waitForEvent("load"), which.selectOption(url)]);
+  }
+  for (at of PAGES) {
+    await page.goto(site + "/#/" + at);
+    const h1 = page.locator("main h1").first();
+    await h1.waitFor({ timeout: 45_000 }).catch(() => note("no heading"));
+    await page.waitForTimeout(1_500);
+    const [title, wide] = await page.evaluate(() => [document.querySelector("main h1")?.textContent ?? "", document.documentElement.scrollWidth - innerWidth]);
+    if (wide > 0) note(`${wide} px wider than the window`);
+    if (pictures) await page.screenshot({ path: `${pictures}/${name}-${at.replace(/\W/g, "-") || "first"}.png`, fullPage: true });
+    console.log(`${name.padEnd(6)} #/${at.padEnd(18)} ${title}`);
+  }
+  await context.close();
+}
+await browser.close();
+for (const w of new Set(wrong)) console.log("WRONG", w);
+console.log(wrong.length ? `${new Set(wrong).size} things wrong` : "nothing wrong");
+process.exit(wrong.length ? 1 : 0);

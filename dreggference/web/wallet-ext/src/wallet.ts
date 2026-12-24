@@ -5,6 +5,7 @@ import type { Account, Core, Review } from "./core.ts";
 import { type Act, type Credential, type CredentialSummary, type Policy, type Presented, type Sets, type Standing, setsOf, treeOf } from "./credentials.ts";
 import type { Disclosure } from "./disclosure.ts";
 import { type Attempt, type Kind, type Method, type Permissions, allowed, readPermissions } from "./gate.ts";
+import type { Mine } from "./pieces.ts";
 import type { Prove } from "./prover.ts";
 import { type Closed, type Kept, type Sealed, backupOf, open, openHere, openText, seal, sealHere, sealText, seedOf } from "./vault.ts";
 import { Node, baseUrl } from "./node.ts";
@@ -53,10 +54,15 @@ export type PageRequest =
   | { method: "oneTimeKey" }
   | { method: "receive"; nonce: string }
   | { method: "notes"; of: ShieldedAccount }
+  | { method: "letters"; letters: readonly { number: string; envelope: string }[] }
+  | { method: "pieces"; pieces: readonly SeenPiece[] }
   | { method: "requestDisclosure"; about: DisclosureRequest }
   | { method: "credentials" }
   | { method: "enroll"; attrs: string[] }
   | { method: "present"; policy: Policy; act: Act };
+
+/** A piece of the studio in bytes: `collection::Record` and `collection::Envelope`. */
+export type SeenPiece = { number: string; record: string; envelope: string };
 
 /** A shielded account as everybody sees it (`wallet-wasm/src/spend.rs` `Shielded`): bytes in hex or as `Uint8Array`, numbers as decimal strings or `bigint`. */
 export type ShieldedAccount = Record<string, unknown>;
@@ -78,7 +84,7 @@ type Use = { account: string; nonce: string; digest: string };
 /** Messages one key may sign. A second is for an update whose batch went without it: it shows secrets, and leaves 128 bits. A third would not. */
 const A_KEY = 2;
 
-const METHOD_OF: Record<string, Method> = { message: "signMessage", transaction: "signTransaction", shieldedSwap: "spendNotes", shieldedExit: "spendNotes", shieldedRenew: "spendNotes", present: "credentials" };
+const METHOD_OF: Record<string, Method> = { message: "signMessage", transaction: "signTransaction", shieldedSwap: "spendNotes", shieldedExit: "spendNotes", shieldedRenew: "spendNotes", present: "credentials", shieldedBasket: "spendNotes" };
 const random = () => crypto.getRandomValues(new Uint8Array(32));
 const OWN = "This wallet";
 const DECLINED = "The request was declined.";
@@ -249,6 +255,15 @@ export class Wallet {
         await this.#allow(origin, "viewNotes");
         await this.#unlocked(origin);
         return this.holdings(r.of);
+      // What is in a link goes to whoever has it, so a site is told of them as it is of notes.
+      case "letters":
+        await this.#allow(origin, "viewNotes");
+        await this.#unlocked(origin);
+        return this.letters(r.letters);
+      case "pieces":
+        await this.#allow(origin, "viewNotes");
+        await this.#unlocked(origin);
+        return this.pieces(r.pieces);
       case "requestDisclosure": return this.#disclose(origin, r.about);
       case "credentials":
         await this.#allow(origin, "credentials");
@@ -288,8 +303,8 @@ export class Wallet {
   async #approved(origin: string, request: Record<string, unknown>): Promise<Record<string, unknown>> {
     const pins = await this.pins(), name = (await this.network())?.name ?? null;
     const review = this.core.call<Review>({ review: { request, pins } });
-    // A proof authorizes a spend of a note, and shows what is shown of a credential. It is made here and now, while the user looks on.
-    const kind = Object.keys(request)[0] ?? "", presents = kind === "present", proves = presents || METHOD_OF[kind] === "spendNotes";
+    // A proof authorizes a spend of a note, the taking of a name and the move of a piece, and shows what is shown of a credential. It is made here and now, while the user looks on.
+    const kind = Object.keys(request)[0] ?? "", presents = kind === "present", proves = presents || METHOD_OF[kind] === "spendNotes" || kind === "name" || kind === "piece";
     const gated = !!(request[kind] as { gate?: unknown } | undefined)?.gate;
     let done!: () => void;
     const work = new Promise<void>(r => { done = r; });
@@ -336,6 +351,12 @@ export class Wallet {
       await this.store.set("oneTime", all);
     });
   }
+
+  /** The payment links among `letters` that are for this wallet. */
+  async letters(letters: readonly { number: string; envelope: string }[]): Promise<{ number: string; seed: string }[]> { return this.core.call({ letters: { letters } }); }
+
+  /** The pieces of the studio among `pieces` that this wallet holds. */
+  async pieces(pieces: readonly SeenPiece[]): Promise<Mine[]> { return this.core.call({ pieces: { pieces: pieces.map(({ number, record, envelope }) => ({ number, record, envelope })) } }); }
 
   async holdings(of: ShieldedAccount): Promise<Holding[]> { return this.core.call({ holdings: { of, pins: await this.pins() } }); }
   async receive(nonce: bigint): Promise<string> { return this.core.call<{ address: string }>({ address: { nonce: String(nonce) } }).address; }

@@ -22,6 +22,10 @@ pub mod guarded_wallet;
 #[allow(dead_code)]
 pub mod shielded_note;
 
+/// A piece of the studio as its holder has it.
+#[path = "../../../../../panzk/crates/panzk-zkvm/src/solana_squared/collection/held.rs"]
+#[allow(dead_code)]
+pub mod held;
 /// Credentials as their holder keeps them, and what the prover on this device is given.
 #[path = "../../../../../panzk/crates/panzk-zkvm/src/solana_squared/credentials/held.rs"]
 #[allow(dead_code)]

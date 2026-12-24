@@ -1,34 +1,39 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // What Solana² is and how it settles, for somebody who knows Solana. The figures of this network were measured on it (2026-12-23, 15 batches); the others are from
-// `docs/notes/proof-size.md` and `docs/notes/last-proof.md`. Each part says whether it runs here: change it when that changes.
+// `docs/notes/proof-size.md` and `docs/notes/last-proof.md`. Whether a part runs here is read from the network (`Chain.runs`), and where it does not the page says which network of this site
+// has it. What no network of this site can have yet says so itself: change it when that changes.
 import { type JSX, Show, createResource } from "solid-js";
-import { type Chain, type Checked, checker } from "../chain";
+import { type Chain, type Checked, type Place, type Runs, checker } from "../chain";
 import { about, base58, count, decimal, short } from "../format";
 import { type Fact, Facts, Panel } from "../ui";
-import { Seen } from "./links";
+import { Go } from "./elsewhere";
+import { Seen, onDevnet } from "./links";
 
 const Here = (p: { children?: JSX.Element }) => <p class="standing">Runs on this network. {p.children}</p>;
-const Tested = (p: { children?: JSX.Element }) => <p class="standing">Built and tested, not active on this Devnet vault. {p.children}</p>;
+const Tested = (p: { children?: JSX.Element }) => <p class="standing">Built and tested, not active on this vault. {p.children}</p>;
+/** Where `need` runs: here, on another network of this site, or in tests alone. */
+const Standing = (p: { chain: Chain; need: keyof Runs; hash: string; there: string }) => <Show when={p.chain.runs()[p.need]} fallback={<Show when={p.chain.other(p.need)} fallback={<Tested />}>{o =>
+  <p class="standing">Runs on {o().name}, the other network of this site. <Go chain={p.chain} need={p.need} hash={p.hash}>{p.there}</Go></p>}</Show>}><Here><a href={p.hash}>{p.there}</a></Here></Show>;
 /** The two ends of a state root, without the zeros that fill it up. */
 const print = (root: string) => <span class="mono">{short(root.replace(/0{36}$/, ""), 8, 8)}</span>;
 
 /** For a network that settles by its committee's signatures. */
-const ByCommittee = (p: { of: { committeeSize: number; quorum: number } | undefined }) => <>
+const ByCommittee = (p: { chain: Chain; of: { committeeSize: number; quorum: number } | undefined; proved: Place | undefined }) => <>
   <p>This network settles by signatures instead of proofs. Each committee member runs every batch again, and the vault accepts a new state root when {p.of ? `${p.of.quorum} of ${p.of.committeeSize}` : "enough"} of them have signed it. Solana checks the signatures, and that no more SOL leaves than came in. It takes the committee's word that the payments were correct.</p>
   <h2>Settling by proof</h2>
   <p>A vault can check a proof of each batch instead, and then needs nobody's word for the payments. The proof shows that every payment was signed by its account, that deposits were taken in order, that no SOL was created or lost, and that the old state root leads to the new one.</p>
-  <p class="standing">Runs on our proof-settled Devnet network, not on this one.</p>
+  <Show when={p.proved}>{to => <p class="standing">Runs on {to().name}, the other network of this site. <button type="button" class="text" onClick={() => p.chain.go(to().url, "#/about")}>Read about it there</button></p>}</Show>
 </>;
 
 export function About(p: { chain: Chain }) {
   const { chain } = p, n = () => chain.network()!, vault = () => chain.status()?.vault;
   const [committee] = createResource(() => chain.network()?.anchor, async a => (await checker()).call<{ committeeSize: number; quorum: number }>({ anchor: { anchor: a } }));
   const last = () => chain.batches().find((b): b is Checked => !("error" in b) && chain.settles(b.seq).done);
-  const proves = () => n().oneTime;
+  const proves = () => chain.status()?.settled_by === "proof";
   return <div class="narrow text">
     <h1>Solana²</h1>
-    <p class="lead">Solana² is a validity rollup on Solana, built so that rollups can settle inside rollups. Your SOL sits in a vault program on Solana. Payments run here, in batches, and every batch settles with a proof that the vault program verifies on-chain.</p>
-    <Show when={proves()} fallback={<ByCommittee of={committee()} />}>
+    <p class="lead">Solana² is a validity rollup on Solana, built so that rollups can settle inside rollups. Your SOL sits in a vault program on Solana. Payments run here, in batches, and every batch settles with {proves() ? "a proof that the vault program verifies on-chain" : "the signatures of a committee, or on another vault with a proof"}.</p>
+    <Show when={proves()} fallback={<ByCommittee chain={chain} of={committee()} proved={chain.networks().find(n => n.url !== chain.url() && n.runs.proved)} />}>
       <p>On this Devnet network you can <a href="#/wallet">open an account and get test SOL</a>, send it by link, deposit from Phantom or any other Solana wallet, and withdraw back to Solana in under a minute. Every batch is in the <a href="#/ledger">Explorer</a>, and any Solana program can <a href="#/build">read a balance from here</a>.</p>
 
       <h2>How a batch settles</h2>
@@ -50,7 +55,7 @@ export function About(p: { chain: Chain }) {
           <div><b>a child network</b>, and so on</div></div></div></div>
     <h3>A child network settles in one payment</h3>
     <p>A child network runs its own batches and settles each by one proof inside a batch of its parent. It can never withdraw more SOL than its account holds, whatever it proves. Solana sees none of it, and pays nothing extra for it.</p>
-    <Tested />
+    <Standing chain={chain} need="layers" hash="#/layers" there="Send an account into a child network" />
     <h3>Many batches share one proof</h3>
     <p>Consecutive batches can be proved as one. The largest proof we have settled this way in tests carries 1,032 actions in 380 KB and costs Solana about 75 million compute units, only a little more than one small batch here.</p>
     <Tested />
@@ -59,7 +64,23 @@ export function About(p: { chain: Chain }) {
     <Tested>The program that verifies two proofs is still too large for the vault to check.</Tested>
     <h3>Program accounts move between layers</h3>
     <p>An account that belongs to a Solana program can move here, be used by the same deployed program bytecode, and move back with its new data. Its address on Solana stays locked meanwhile, so it is never live in two places. It can go on into a child network and return from there.</p>
-    <Tested>This network moves SOL only, and runs no Solana programs.</Tested>
+    <Standing chain={chain} need="layers" hash="#/layers" there="Take a program's account down and home" />
+
+    <h2>What accounts can do</h2>
+    <p>An account here is not always a public key. It can be a rule, and then whoever satisfies the rule moves it.</p>
+    <h3>Markets that match whole baskets</h3>
+    <p>In the bundle hall you say what a bundle of goods is worth to you, and all orders of a batch are matched at once, at one price for each good. The market's account takes the result only with a certificate that no other matching is worth more to the traders. There is a pool with concentrated liquidity and there are order books too, in test tokens.</p>
+    <Standing chain={chain} need="markets" hash="#/markets" there="Trade" />
+    <h3>An agent that nobody has the key of</h3>
+    <p>An agent is an account with a treasury, rules it cannot break and a small neural network that reads its letters. Anybody can have it read them. The proof that the network said what it said is checked before a lamport leaves.</p>
+    <Standing chain={chain} need="agents" hash="#/agents" there="Write to the agent" />
+    <h3>Contracts that take improvements from strangers</h3>
+    <p>A contract can pay for a cheaper circuit, or for a better verifier of its own. Whoever offers one sends a proof, checked by our implementation of Lean's kernel, that it does the same as the one in force. A circuit with a back door has no such proof.</p>
+    <Standing chain={chain} need="contracts" hash="#/optimize" there="See what is on offer" />
+    <h3>Art from a secret, and names</h3>
+    <p>The studio draws a picture from a seed that only you have, by a RISC-V program, and your browser proves that the program made it. You can later show one trait of it and not the seed. A name is an address that people can read, and your browser can look one up without the network learning which.</p>
+    <Standing chain={chain} need="studio" hash="#/studio" there="Draw something" />
+    <Standing chain={chain} need="names" hash="#/names" there="Take a name" />
 
     <h2>What is different about the proofs</h2>
     <ul>
@@ -80,12 +101,12 @@ export function About(p: { chain: Chain }) {
     <p class="standing">In development. A real batch's last proof verifies in three calls, but no vault has settled a batch with one yet. Making it takes over a minute.</p>
 
     <h2>What you trust on this network</h2>
-    <p>This is a test network on Solana Devnet, and its SOL has no value. {proves() ? "The proofs stop anybody, the operator included, from settling a batch that breaks the rules. For the rest you rely on the operator:" : "One operator holds every key of the committee, so you rely on it for everything:"}</p>
+    <p>{onDevnet(chain) ? "This is a test network on Solana Devnet, and its SOL has no value." : "This is a test network whose Solana is a runtime on the operator's machine. It runs the same vault program as on Devnet, its SOL is made up, and it begins anew when it restarts."} {proves() ? "The proofs stop anybody, the operator included, from settling a batch that breaks the rules. For the rest you rely on the operator:" : "One operator holds every key of the committee, so you rely on it for everything:"}</p>
     <ul>
       <li><strong>It chooses what goes into a batch.</strong> It runs the only sequencer. It can delay a payment, leave it out, or stop.</li>
       <li><strong>It can replace the vault program.</strong> It holds the upgrade key, and could use it to take the SOL in the vault.</li>
       <li><strong>It holds all {committee() ? committee()!.committeeSize : 4} committee keys.</strong> {committee() ? committee()!.quorum : 3} of them sign that a batch's data was published. Without that data nobody else can take over.</li>
-      <li><strong>It serves this site,</strong> with the wallet in it. When Solana's public Devnet server is too busy, the wallet also reads Solana through the operator.</li>
+      <li><strong>It serves this site,</strong> with the wallet in it. {onDevnet(chain) ? "When Solana's public Devnet server is too busy, the wallet also reads Solana through the operator." : "The wallet reads this network's Solana through the operator."}</li>
       <li><strong>The security level is a test one.</strong> <Show when={proves()}>The proofs target 80 bits. </Show>There has been no outside audit.</li>
     </ul>
 
@@ -96,7 +117,7 @@ export function About(p: { chain: Chain }) {
       <li><strong>Batches settle one at a time.</strong> Right now a new payment settles on Solana in {about(chain.settles(Number(chain.state()?.batches ?? 0)).seconds)}.</li>
       <Show when={vault()?.wind_slots_left != null}><li><strong>If the operator disappears,</strong> anybody can freeze the vault after about a month without a batch. Accounts can then be withdrawn on Solana from the last settled state, without the operator.</li></Show>
     </ul>
-    <Panel title="On Solana Devnet"><Facts of={[["Vault", <Seen chain={chain} of={base58(n().vault)} is="address"><span class="mono">{base58(n().vault)}</span></Seen>], ["Program", <Seen chain={chain} of={base58(n().bridge)} is="address"><span class="mono">{base58(n().bridge)}</span></Seen>],
+    <Panel title={onDevnet(chain) ? "On Solana Devnet" : "On this network's Solana"}><Facts of={[["Vault", <Seen chain={chain} of={base58(n().vault)} is="address"><span class="mono">{base58(n().vault)}</span></Seen>], ["Program", <Seen chain={chain} of={base58(n().bridge)} is="address"><span class="mono">{base58(n().bridge)}</span></Seen>],
       ...(vault() ? [["SOL held", decimal(BigInt(vault()!.held_lamports), 9)], ["Batches settled", count(vault()!.seq)]] as Fact[] : [])]} /></Panel>
     <h2>Read more</h2>
     <ul>

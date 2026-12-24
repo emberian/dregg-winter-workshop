@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-// The prover (`prover-wasm`): of spends of shielded notes, of what a credential shows, and of notes that are held. It is a module apart,
-// loaded when the user has approved something to prove and never before. A job has the spend key or a credential. The module imports
-// nothing and so can send it nowhere, and each job gets an instance of its own, which goes with all its memory when the proof is made.
+// The provers: of spends of shielded notes, of what a credential shows and of notes that are held (`prover-wasm`), of names (`names-wasm`) and of moves of the studio's pieces
+// (`art-wasm`). Each is a module apart, loaded when the user has approved something to prove and never before. A job has the spend key or a credential. The modules import nothing,
+// but for the last, which can call a GPU and is given none here. So none can send it anywhere, and each job gets an instance of its own, which goes with all its memory when the proof is made.
 
 type Exports = { memory: WebAssembly.Memory; ssq_alloc(n: number): number; ssq_prove(p: number, n: number): bigint; ssq_check(p: number, n: number): bigint };
 
@@ -11,13 +11,23 @@ export type Prove = (job: Uint8Array) => Promise<Uint8Array>;
 /** What a check begins with (`HeldCheck::TAG`). */
 const CHECK = "SSQCHCK1";
 
-/** A prover that runs where it is called and holds the thread until it is done. `load` gets the module, once. */
-export function prover(load: () => Promise<BufferSource>): Prove {
-  let module: Promise<WebAssembly.Module> | undefined;
+/** How the job of a name begins (`oblivious_naming::job`). */
+const NAME = "DRGNJOB1";
+/** And that of a move of a piece (`collection::MoveJob`). */
+const PIECE = "DRGAJOB1";
+const none = () => { throw new Error("There is no GPU here."); };
+/** For a module that can call the GPU, where it is not to. */
+export const NO_GPU = { dregg_gpu: { code_and_tree: none, multiply: none, factor: none, grind: none } };
+
+/** A prover that runs where it is called and holds the thread until it is done. Each of the three gets a module, once. */
+export function prover(spends: () => Promise<BufferSource>, names: () => Promise<BufferSource>, pieces: () => Promise<BufferSource>): Prove {
+  const modules = new Map<typeof spends, Promise<WebAssembly.Module>>();
   return async job => {
     try {
-      module ??= load().then(b => WebAssembly.compile(b));
-      const x = (await WebAssembly.instantiate(await module.catch(e => { module = undefined; throw e; }), {})).exports as unknown as Exports;
+      const kind = new TextDecoder().decode(job.subarray(0, NAME.length)), load = kind === NAME ? names : kind === PIECE ? pieces : spends;
+      const module = modules.get(load) ?? load().then(b => WebAssembly.compile(b));
+      modules.set(load, module);
+      const x = (await WebAssembly.instantiate(await module.catch(e => { modules.delete(load); throw e; }), NO_GPU)).exports as unknown as Exports;
       const p = x.ssq_alloc(job.length);
       new Uint8Array(x.memory.buffer, p, job.length).set(job);
       const n = job.length, checks = new TextDecoder().decode(job.subarray(0, 8)) === CHECK;

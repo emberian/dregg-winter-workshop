@@ -1,19 +1,31 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! The wallet's studio: a private generative piece looked at, minted, opened and moved on its owner's device, with the engine's own code
-//! (`panzk_zkvm::solana_squared::collection`). Each proof is checked as a receiver does before anybody gets it.
+//! The studio of private generative pieces, in a browser, with the engine's own code (`panzk_zkvm::solana_squared::collection`).
 //!
-//! The module is loaded when somebody opens a collection. It imports nothing, so it has no way to send what it is given anywhere. A
-//! request is a byte that says what is asked, then fields; every answer is a byte, zero for one that is good, and then the answer or why
-//! there is none.
+//! A picture is drawn, and a proof made, on the device of whoever has the secret: the seed and the rules go into this module and nothing that has them comes out.
+//! A piece that the node shows is taken when the collection it is in has the state of the ledger's account, which `wallet.wasm` has checked under a certified header;
+//! and a mint's proof is checked here as every member of the committee checks it.
+//!
+//! What moves a piece is the holder's spend key, which the page never has: `wallet.wasm` leaves a [`MoveJob`] when its user has approved, and [`prove`] takes it.
+//!
+//! The module's only imports are four functions of the browser's GPU (`dreggference/web/webgpu-prover`), which take numbers and give numbers, so it has no way to
+//! send what it is given anywhere. Without a GPU it does not call them. A request is JSON beside one blob of bytes, and so is an answer.
 
-use dreggference_wire::pool5::pool5_pk_prf;
-use dsig_binfield::BinZkProfile;
-use dsig_realcrypto::mlkem_diversified::{ADDRESS_BYTES, Address, Wallet};
+use dsig_realcrypto::mlkem_diversified::{ADDRESS_BYTES, Address};
+use dsig_slab::slab_circuit::SlabCircuitProof;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use sha2::{Digest as _, Sha256};
 use zeroize::Zeroize;
 
 #[path = "../../../../../panzk/crates/panzk-zkvm/src/solana_squared/collection.rs"]
 #[allow(dead_code)]
 pub mod collection;
+#[path = "../../../../crates/oblivious-naming/src/kept.rs"]
+#[allow(dead_code)]
+pub mod kept;
+#[cfg(target_arch = "wasm32")]
+#[path = "../../../webgpu-prover/wasm/src/device.rs"]
+mod device;
 
 pub type Digest = [u8; 50];
 type Key = Digest;
@@ -33,7 +45,7 @@ mod bushel_host {
     pub use dsig_field::keccak::digest50_framed as digest50;
 }
 
-use collection::{Book, CANVAS_WORDS, Secret, TraitProof, art, pixels};
+use collection::{Book, CANVAS_WORDS, CollectionKey, Given, Handover, MoveJob, NewPiece, STUDIO, Secret, TraitProof, art, pixels, words4};
 
 // The randomness comes with each request. The crates below link a source for provers this module does not call.
 #[cfg(target_arch = "wasm32")]
@@ -43,167 +55,357 @@ fn no_randomness(_: &mut [u8]) -> Result<(), getrandom_02::Error> {
     Err(getrandom_02::Error::UNSUPPORTED)
 }
 
-struct Fields<'a>(&'a [u8]);
+/// The programs that are proved, as `rvlift/guests` builds them: name, ELF, and the instructions of a run, which are the same for every input.
+pub const PROGRAMS: [(&str, &[u8], u64); 3] = [
+    ("gen_art_nft", include_bytes!("../../../../../rvlift/guests/elf/rv64/gen_art_nft"), 765_324),
+    ("gen_art_move", include_bytes!("../../../../../rvlift/guests/elf/rv64/gen_art_move"), 11_285),
+    ("gen_art_trait", include_bytes!("../../../../../rvlift/guests/elf/rv64/gen_art_trait"), 3_789),
+];
 
-impl<'a> Fields<'a> {
-    fn take<const N: usize>(&mut self) -> Result<[u8; N], String> {
-        let (a, rest) = self.0.split_first_chunk::<N>().ok_or("A request cut short.")?;
-        self.0 = rest;
-        Ok(*a)
-    }
-    fn u64(&mut self) -> Result<u64, String> {
-        self.take().map(u64::from_le_bytes)
-    }
-    fn profile(&mut self) -> Result<BinZkProfile, String> {
-        match self.take()? {
-            [0] => Ok(BinZkProfile::Everyday80),
-            [1] => Ok(BinZkProfile::Standard128),
-            _ => Err("No such level of proofs.".into()),
-        }
-    }
-    fn secret(&mut self) -> Result<Secret, String> {
-        let s = Secret { seed: [self.u64()?, self.u64()?, self.u64()?, self.u64()?], rule: self.u64()? & !art::RULE_ZERO };
-        Ok(s)
-    }
-    fn address(&mut self) -> Result<Address, String> {
-        Ok(Address(self.take::<ADDRESS_BYTES>()?))
-    }
-    fn book(&mut self) -> Result<Book, String> {
-        Book::from_bytes(self.0).ok_or_else(|| "Not a collection.".into())
+fn guest(program: usize) -> &'static collection::Guest {
+    [collection::piece_program, collection::move_program, collection::trait_program][program]()
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", rename_all_fields = "camelCase", deny_unknown_fields)]
+enum Call {
+    /// The programs: their names, digests and sizes.
+    Programs,
+    /// The ELF of program `which`: the answer's blob.
+    Elf { which: usize },
+    /// The picture and the traits of a secret, and the digest that a studio takes once. The answer's blob is 64 rows of 64 pixels, four bytes each.
+    Draw { secret: Drawn },
+    /// Prove the picture and mint it to the payment address `to`, `shown` to everybody or encrypted. The answer's blob is what the node takes.
+    Mint { secret: Drawn, shown: bool, to: String, at: At, random: String, gpu: bool },
+    /// Check such a blob as a member of the committee does.
+    Check { at: At },
+    /// Take the studio: the blob, `names` being the names' part of the state `state` of the account `account`.
+    Studio { names: String, account: String, state: String },
+    /// The picture of piece `number`, for whoever has the key it is encrypted under, or without one where it was shown.
+    Picture { number: u64, content_key: Option<String> },
+    /// Check that the blob, a mint, is that of piece `number`.
+    Provenance { number: u64, at: At },
+    /// Prove that trait `which` of piece `number` is at least `bound`, for whoever asked `asked`. The answer's blob is the proof.
+    Trait { number: u64, trait_word: String, trait_salt: String, which: u8, bound: u8, asked: String, level: u8, random: String, gpu: bool },
+    /// Check such a proof: the blob.
+    CheckTrait { number: u64, which: u8, bound: u8, asked: String, level: u8 },
+}
+
+/// The secret of a piece. The bits of `rule` that no cell reads are dropped.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Drawn {
+    seed: String,
+    rule: String,
+}
+
+/// The ledger, by its instance, and the level of its proofs: 0 for 80 bits, 1 for 128.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct At {
+    instance: String,
+    level: u8,
+}
+
+fn bytes<const N: usize>(what: &str, h: &str) -> Result<[u8; N], String> {
+    hex::decode(h).ok().and_then(|b| b.try_into().ok()).ok_or_else(|| format!("{what} is not {N} bytes in hex"))
+}
+
+fn number(what: &str, s: &str) -> Result<u64, String> {
+    s.parse().map_err(|_| format!("{what} is not a number"))
+}
+
+impl Drawn {
+    fn read(&self) -> Result<Secret, String> {
+        Ok(Secret { seed: words4(&bytes("the seed", &self.seed)?), rule: number("the rule word", &self.rule)? & !art::RULE_ZERO })
     }
 }
 
-/// A wallet of the pool, by its seed and its spend key.
-struct Me {
-    wallet: Wallet,
-    sk: [u8; 32],
-    pk: [u8; 32],
-}
-
-impl Me {
-    fn read(f: &mut Fields<'_>) -> Result<Self, String> {
-        let (seed, sk) = (f.take()?, f.take()?);
-        let pk = pool5_pk_prf(&sk);
-        Ok(Me { wallet: Wallet::from_seed(&seed, &pk), sk, pk })
-    }
-}
-
-impl Drop for Me {
+impl Drop for Drawn {
     fn drop(&mut self) {
-        self.sk.zeroize();
+        self.seed.zeroize();
+        self.rule.zeroize();
     }
+}
+
+impl At {
+    fn account(&self) -> Result<Digest, String> {
+        Ok(kept::studio(&bytes("the instance", &self.instance)?))
+    }
+}
+
+fn studio() -> CollectionKey {
+    CollectionKey::new(STUDIO)
 }
 
 fn rgba(canvas: &[u64; CANVAS_WORDS]) -> Vec<u8> {
     pixels(canvas).into_iter().flatten().collect()
 }
 
-/// Answer a request.
-pub fn answer(request: &[u8]) -> Result<Vec<u8>, String> {
-    let mut f = Fields(request);
-    match f.take()? {
-        // The picture of a seed and a rule word (its bits that no cell reads are dropped), then its traits: 16,384 bytes and four.
-        [0] => {
-            let p = art::piece(&f.secret()?);
-            Ok([rgba(&p.canvas), (p.traits as u32).to_le_bytes().to_vec()].concat())
-        }
-        // A mint: the collection's account, the secret, whether the picture is shown, to whom, two seeds, the level, the collection.
-        [1] => {
-            let (account, secret, [shown]) = (f.take()?, f.secret()?, f.take()?);
-            let (to, m, seed, profile) = (f.address()?, f.take()?, f.take()?, f.profile()?);
-            let mut book = f.book()?;
-            let leg = book.mint(&account, &secret, shown != 0, &to, profile, &m, seed)?;
-            book.take(&account, &[0; 50], &leg, profile)?;
-            Ok(leg.to_bytes())
-        }
-        // What `Me` holds of a collection: for each piece its number, its traits and its picture.
-        [2] => {
-            let me = Me::read(&mut f)?;
-            let book = f.book()?;
-            let mut out = Vec::new();
-            for (i, (r, e)) in book.records.iter().zip(&book.envelopes).enumerate() {
-                let Some(held) = e.open(&me.wallet, &me.pk, r) else { continue };
-                let canvas = if r.shown { Some(book.canvases[i].clone()) } else { held.picture(&book.canvases[i], r) };
-                out.extend((i as u64).to_le_bytes());
-                out.extend((held.trait_word as u32).to_le_bytes());
-                out.extend(rgba(&canvas.ok_or("A piece whose picture is not its own.")?));
+/// Two uses of one randomness.
+fn split(random: &str) -> Result<[[u8; 32]; 2], String> {
+    let r: [u8; 32] = bytes("the randomness", random)?;
+    Ok([1u8, 2].map(|n| bushel_host::digest50(b"solana2-art.random/v1", &[&[n], &r])[..32].try_into().expect("32 bytes")))
+}
+
+/// Run a prover with the browser's GPU, or without.
+fn on<R>(gpu: bool, f: impl FnOnce() -> R) -> R {
+    #[cfg(target_arch = "wasm32")]
+    if gpu {
+        return device::with_webgpu(device::WebGpu { least_code: 1 << 14, least_products: 1 << 22 }, f);
+    }
+    let _ = gpu;
+    f()
+}
+
+/// The move of a [`MoveJob`], checked as a member of the committee checks it: `Given::to_bytes`.
+pub fn prove(job: &[u8]) -> Result<Vec<u8>, String> {
+    let mut job = MoveJob::from_bytes(job).ok_or("Not a move to prove.")?;
+    let moved = Handover::of_job(&studio(), &[0; 50], &job);
+    job.sk.zeroize();
+    job.seed.zeroize();
+    let moved = moved.map_err(|e| format!("The move was not proved: {e}."))?;
+    moved.check(&studio(), &job.account, &[0; 50], collection::level(job.level)?).map_err(|_| "The proof does not check. Nothing was sent.")?;
+    Ok(Given::On(Box::new(moved)).to_bytes())
+}
+
+/// A piece as everybody sees it.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Piece {
+    number: u64,
+    shown: bool,
+    moves: u64,
+    /// Digests of the picture and of the seed and rules.
+    art: String,
+    process: String,
+    /// For the wallet, which finds its own among them.
+    record: String,
+    envelope: String,
+}
+
+type Answer = (Value, Vec<u8>);
+
+#[derive(Default)]
+pub struct Desk {
+    book: Option<Book>,
+}
+
+impl Desk {
+    fn book(&self) -> Result<&Book, String> {
+        self.book.as_ref().ok_or_else(|| "The studio is not here yet.".into())
+    }
+
+    fn at(&self, number: u64) -> Result<(&Book, usize), String> {
+        let b = self.book()?;
+        let at = usize::try_from(number).ok().filter(|i| *i < b.records.len()).ok_or("There is no piece of that number.")?;
+        Ok((b, at))
+    }
+
+    pub fn call(&mut self, request: &[u8], blob: &[u8]) -> Result<Answer, String> {
+        match serde_json::from_slice(request).map_err(|e| format!("Not a request: {e}"))? {
+            Call::Programs => {
+                let of = |(i, (name, elf, steps)): (usize, &(&str, &[u8], u64))| {
+                    json!({ "name": name, "elfBytes": elf.len(), "elfSha256": hex::encode(Sha256::digest(elf)), "instructions": steps, "key": hex::encode(guest(i).digest()), "words": guest(i).words() })
+                };
+                Ok((PROGRAMS.iter().enumerate().map(of).collect(), vec![]))
             }
-            Ok(out)
+            Call::Elf { which } => Ok((Value::Null, PROGRAMS.get(which).ok_or("There is no such program.")?.1.to_vec())),
+            Call::Draw { secret } => {
+                let p = art::piece(&secret.read()?);
+                Ok((json!({ "traits": p.traits.to_string(), "process": hex::encode(collection::digest(&p.unique)) }), rgba(&p.canvas)))
+            }
+            Call::Mint { secret, shown, to, at, random, gpu } => {
+                let ([m, seed], to) = (split(&random)?, Address(bytes::<ADDRESS_BYTES>("the payment address", &to)?));
+                let (secret, account, level) = (secret.read()?, at.account()?, collection::level(at.level)?);
+                let made = on(gpu, || NewPiece::make(&studio(), &account, &secret, shown, &to, level, &m, seed)).map_err(|e| format!("The piece was not proved: {e}."))?;
+                let (process, proof) = (hex::encode(made.process()), made.proof.to_wire_bytes().len());
+                Ok((json!({ "process": process, "proofBytes": proof }), Given::New(Box::new(made)).to_bytes()))
+            }
+            Call::Check { at } => {
+                let (account, level) = (at.account()?, collection::level(at.level)?);
+                let checked = match Given::from_bytes(blob).ok_or("Not a piece.")? {
+                    Given::New(p) => p.check(&studio(), &account, level).map(|_| ()),
+                    Given::On(h) => h.check(&studio(), &account, &[0; 50], level).map(|_| ()),
+                };
+                checked.map(|()| (Value::Null, vec![])).map_err(|e| format!("The proof does not check: {e}."))
+            }
+            Call::Studio { names, account, state } => {
+                let lies = "The node's studio is not the ledger's.";
+                let b = Book::from_bytes(blob).filter(|b| b.key == studio()).ok_or(lies)?;
+                let of = kept::state(&bytes("the names' state", &names)?, &b.state().commitment());
+                if !kept::ACCOUNTS.contains(&bytes("the account", &account)?) || bytes::<32>("the state", &state)? != of {
+                    return Err(lies.into());
+                }
+                let piece = |(i, (r, e)): (usize, (&collection::Record, &collection::Envelope))| {
+                    let (mut record, mut envelope) = (vec![], vec![]);
+                    r.write(&mut record);
+                    e.write(&mut envelope);
+                    let process = hex::encode(b.process(i as u64).expect("a piece has a process"));
+                    Piece { number: i as u64, shown: r.shown, moves: r.moves, art: hex::encode(r.art), process, record: hex::encode(record), envelope: hex::encode(envelope) }
+                };
+                let all: Vec<Piece> = b.records.iter().zip(&b.envelopes).enumerate().map(piece).collect();
+                self.book = Some(b);
+                Ok((json!(all), vec![]))
+            }
+            Call::Picture { number, content_key } => {
+                let (b, at) = self.at(number)?;
+                let (r, canvas) = (&b.records[at], &b.canvases[at]);
+                if r.shown {
+                    return Ok((Value::Null, rgba(canvas)));
+                }
+                let key = words4(&bytes("the key", &content_key.ok_or("The picture is encrypted.")?)?);
+                let open = collection::uncovered(canvas, &key, r).ok_or("That key does not open the picture.")?;
+                Ok((Value::Null, rgba(&open)))
+            }
+            Call::Provenance { number, at } => {
+                let (b, i) = self.at(number)?;
+                let Some(Given::New(p)) = Given::from_bytes(blob) else { return Err("Not the proof of a piece.".into()) };
+                let (made, process) = p.check(&studio(), &at.account()?, collection::level(at.level)?).map_err(|e| format!("The proof does not check: {e}."))?;
+                let r = &b.records[i];
+                let same = (made.art, made.traits, made.cipher, made.content, made.shown) == (r.art, r.traits, r.cipher, r.content, r.shown) && b.process(number) == Some(&process);
+                if same { Ok((json!({ "proofBytes": p.proof.to_wire_bytes().len() }), vec![])) } else { Err("The proof is of another piece.".into()) }
+            }
+            Call::Trait { number: of, trait_word, trait_salt, which, bound, asked, level, random, gpu } => {
+                let (b, at) = self.at(of)?;
+                let traits = (number("the traits", &trait_word)?, words4(&bytes("the salt", &trait_salt)?));
+                let (level, [seed, _]) = (collection::level(level)?, split(&random)?);
+                let p = on(gpu, || TraitProof::prove(&b.records[at], traits, which, bound, asked.as_bytes(), level, seed)).map_err(|e| format!("The trait was not proved: {e}."))?;
+                p.check(&b.records[at], asked.as_bytes(), level).map_err(|_| "The proof does not check.")?;
+                Ok((Value::Null, p.proof.to_wire_bytes()))
+            }
+            Call::CheckTrait { number, which, bound, asked, level } => {
+                let (b, at) = self.at(number)?;
+                let proof = SlabCircuitProof::from_wire_bytes(blob).map_err(|_| "Not a proof.")?;
+                TraitProof { which, bound, proof }.check(&b.records[at], asked.as_bytes(), collection::level(level)?).map_err(|_| "The proof does not show that.")?;
+                Ok((Value::Null, vec![]))
+            }
         }
-        // The pictures that a collection shows everybody: for each its number and its picture.
-        [3] => {
-            let book = f.book()?;
-            let shown = book.records.iter().zip(&book.canvases).enumerate().filter(|(_, (r, _))| r.shown);
-            Ok(shown.flat_map(|(i, (_, c))| [(i as u64).to_le_bytes().to_vec(), rgba(c)].concat()).collect())
-        }
-        // A move: the account, the transaction's digest, who holds the piece, its number, to whom, two seeds, the level, the collection.
-        [4] => {
-            let (account, tx) = (f.take()?, f.take()?);
-            let me = Me::read(&mut f)?;
-            let (number, to, m, seed, profile) = (f.u64()?, f.address()?, f.take()?, f.take()?, f.profile()?);
-            let mut book = f.book()?;
-            let at = number as usize;
-            let (r, e) = book.records.get(at).zip(book.envelopes.get(at)).ok_or("No piece of that number.")?;
-            let held = e.open(&me.wallet, &me.pk, r).ok_or("Somebody else holds that piece.")?;
-            let leg = book.transfer(&account, &tx, number, &held, &me.sk, &to, profile, &m, seed)?;
-            book.take(&account, &tx, &leg, profile)?;
-            Ok(leg.to_bytes())
-        }
-        // That a trait of a held piece is at least a bound, for who asked (32 bytes): the proof's bytes.
-        [5] => {
-            let me = Me::read(&mut f)?;
-            let (number, [which, bound], asked, seed, profile) = (f.u64()?, f.take()?, f.take::<32>()?, f.take()?, f.profile()?);
-            let book = f.book()?;
-            let at = number as usize;
-            let (r, e) = book.records.get(at).zip(book.envelopes.get(at)).ok_or("No piece of that number.")?;
-            let held = e.open(&me.wallet, &me.pk, r).ok_or("Somebody else holds that piece.")?;
-            let p = TraitProof::prove(r, &held, which, bound, &asked, profile, seed)?;
-            p.check(r, &asked, profile)?;
-            Ok(p.proof.to_wire_bytes())
-        }
-        // Whether such a proof holds of a piece: nothing, or why it does not.
-        [6] => {
-            let (number, [which, bound], asked, profile) = (f.u64()?, f.take()?, f.take::<32>()?, f.profile()?);
-            let n = f.u64()? as usize;
-            let (proof, rest) = f.0.split_at_checked(n).ok_or("A request cut short.")?;
-            let proof = dsig_slab::slab_circuit::SlabCircuitProof::from_wire_bytes(proof).map_err(|_| "Not a proof.")?;
-            f.0 = rest;
-            let book = f.book()?;
-            let r = book.records.get(number as usize).ok_or("No piece of that number.")?;
-            TraitProof { which, bound, proof }.check(r, &asked, profile).map(|()| Vec::new())
-        }
-        _ => Err("No such request.".into()),
     }
 }
 
 #[cfg(target_arch = "wasm32")]
 mod exports {
-    /// Room for the `n` bytes of a request.
-    #[unsafe(no_mangle)]
-    extern "C" fn art_alloc(n: usize) -> *mut u8 {
-        Box::into_raw(vec![0u8; n].into_boxed_slice()).cast()
+    use std::cell::RefCell;
+
+    use super::Desk;
+
+    thread_local!(static DESK: RefCell<Desk> = RefCell::default());
+
+    fn take(p: *mut u8, n: usize) -> Box<[u8]> {
+        // SAFETY: `p` is of `ssq_alloc(n)` and is given once; the caller is this module's loader.
+        unsafe { Box::from_raw(std::ptr::slice_from_raw_parts_mut(p, n)) }
     }
 
-    /// Answer the request at `p`, which is wiped: `address << 32 | length` of the answer.
-    #[unsafe(no_mangle)]
-    extern "C" fn art_answer(p: *mut u8, n: usize) -> u64 {
-        // SAFETY: `p` is of `art_alloc(n)` and is given once; the caller is this module's loader.
-        let mut request = unsafe { Box::from_raw(std::ptr::slice_from_raw_parts_mut(p, n)) };
-        let answer = super::answer(&request);
-        zeroize::Zeroize::zeroize(&mut request);
-        let b = match answer {
-            Ok(b) => [&[0][..], &b].concat(),
-            Err(e) => [&[1][..], e.as_bytes()].concat(),
-        }
-        .into_boxed_slice();
+    fn give(b: Vec<u8>) -> u64 {
+        let b = b.into_boxed_slice();
         let n = b.len() as u64;
         (Box::into_raw(b).cast::<u8>() as u64) << 32 | n
     }
 
-    /// Give back an answer.
+    /// Room for `n` bytes, which the call that takes them gives back.
     #[unsafe(no_mangle)]
-    extern "C" fn art_free(p: *mut u8, n: usize) {
-        // SAFETY: `p` and `n` are of an answer of `art_answer`, given back once.
-        drop(unsafe { Box::from_raw(std::ptr::slice_from_raw_parts_mut(p, n)) });
+    extern "C" fn ssq_alloc(n: usize) -> *mut u8 {
+        Box::into_raw(vec![0u8; n].into_boxed_slice()).cast()
+    }
+
+    #[unsafe(no_mangle)]
+    extern "C" fn ssq_free(p: *mut u8, n: usize) {
+        drop(take(p, n));
+    }
+
+    /// Prove the job at `p`, which is wiped: a byte, zero for a move, and then the move or why there is none.
+    #[unsafe(no_mangle)]
+    extern "C" fn ssq_prove(p: *mut u8, n: usize) -> u64 {
+        let mut job = take(p, n);
+        let answer = super::prove(&job);
+        zeroize::Zeroize::zeroize(&mut job);
+        give(match answer {
+            Ok(b) => [&[0][..], &b].concat(),
+            Err(e) => [&[1][..], e.as_bytes()].concat(),
+        })
+    }
+
+    /// The answer to a request, which is wiped, and its blob: the length of the JSON in four bytes, the JSON, and the answer's blob.
+    #[unsafe(no_mangle)]
+    extern "C" fn ssq_call(p: *mut u8, n: usize, blob: *mut u8, blob_n: usize) -> u64 {
+        let (mut request, blob) = (take(p, n), take(blob, blob_n));
+        let r = DESK.with_borrow_mut(|d| d.call(&request, &blob));
+        zeroize::Zeroize::zeroize(&mut request);
+        let (v, b) = match r {
+            Ok((v, b)) => (serde_json::json!({ "ok": v }), b),
+            Err(e) => (serde_json::json!({ "error": e }), vec![]),
+        };
+        let v = v.to_string().into_bytes();
+        give([&(v.len() as u32).to_le_bytes()[..], &v, &b].concat())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use collection::bytes4;
+    use dreggference_wire::pool5::pool5_pk_prf;
+    use dsig_realcrypto::mlkem_diversified::Wallet;
+
+    fn ask(d: &mut Desk, v: Value, blob: &[u8]) -> Answer {
+        d.call(v.to_string().as_bytes(), blob).unwrap()
+    }
+
+    /// An artist mints an encrypted piece for a collector; the collector's page draws it, proves a trait of it, and checks where it is from.
+    #[test]
+    fn a_page_mints_shows_and_proves() {
+        let (mut d, at) = (Desk::default(), json!({ "instance": hex::encode([5; 32]), "level": 0 }));
+        let programs = ask(&mut d, json!("programs"), &[]).0;
+        assert_eq!(programs[0]["key"], hex::encode(studio().piece));
+        assert_eq!(programs[1]["key"], hex::encode(studio().moving));
+        let secret = json!({ "seed": hex::encode([9; 32]), "rule": "187649984473770" });
+        let (traits, picture) = ask(&mut d, json!({ "draw": { "secret": secret } }), &[]);
+        assert_eq!(picture.len(), 4 * 64 * 64);
+        let sk = [3; 32];
+        let (pk, view) = (pool5_pk_prf(&sk), [4; 32]);
+        let wallet = Wallet::from_seed(&view, &pk);
+        let to = wallet.address(&wallet.index(&[1; 8]));
+        let (told, mint) = ask(&mut d, json!({ "mint": { "secret": secret, "shown": false, "to": hex::encode(to.0), "at": at, "random": hex::encode([1; 32]), "gpu": false } }), &[]);
+        ask(&mut d, json!({ "check": { "at": at } }), &mint);
+        // The page asks for the seed in hex and the module gives none of it back.
+        assert!(!mint.windows(32).any(|w| w == [9; 32]) && !told.to_string().contains(&hex::encode([9; 32])));
+
+        let (account, names) = (kept::studio(&[5; 32]), [6; 32]);
+        let mut book = Book::new(studio());
+        let leg = book.place(Given::from_bytes(&mint).unwrap()).unwrap();
+        book.take(&account, &[0; 50], &leg, collection::level(0).unwrap()).unwrap();
+        let state = |b: &Book| hex::encode(kept::state(&names, &b.state().commitment()));
+        let show = |b: &Book| json!({ "studio": { "names": hex::encode(names), "account": hex::encode(kept::ACCOUNTS[0]), "state": state(b) } });
+        assert!(d.call(json!({ "studio": { "names": hex::encode(names), "account": hex::encode([7; 32]), "state": state(&book) } }).to_string().as_bytes(), &book.to_bytes()).is_err());
+        assert!(d.call(show(&Book::new(studio())).to_string().as_bytes(), &book.to_bytes()).is_err());
+        let all = ask(&mut d, show(&book), &book.to_bytes()).0;
+        assert_eq!((all.as_array().unwrap().len(), &all[0]["process"]), (1, &told["process"]));
+        assert_eq!(traits["process"], told["process"]);
+
+        let held = book.envelopes[0].open(&wallet, &pk, &book.records[0]).unwrap();
+        assert!(d.call(json!({ "picture": { "number": 0, "contentKey": null } }).to_string().as_bytes(), &[]).is_err());
+        assert_eq!(ask(&mut d, json!({ "picture": { "number": 0, "contentKey": hex::encode(bytes4(&held.content_key)) } }), &[]).1, picture);
+        assert_eq!(held.trait_word.to_string(), traits["traits"]);
+        ask(&mut d, json!({ "provenance": { "number": 0, "at": at } }), &mint);
+
+        let live = (held.trait_word >> 8) as u8;
+        let salt = hex::encode(bytes4(&held.trait_salt));
+        let proof = ask(&mut d, json!({ "trait": { "number": 0, "traitWord": held.trait_word.to_string(), "traitSalt": salt, "which": 1, "bound": live, "asked": "a gallery", "level": 0, "random": hex::encode([2; 32]), "gpu": false } }), &[]).1;
+        let check = |bound: u8, asked: &str| json!({ "checkTrait": { "number": 0, "which": 1, "bound": bound, "asked": asked, "level": 0 } });
+        ask(&mut d, check(live, "a gallery"), &proof);
+        for v in [check(live + 1, "a gallery"), check(live, "another gallery")] {
+            assert!(d.call(v.to_string().as_bytes(), &proof).is_err());
+        }
+
+        // The wallet's job moves it, and then it is somebody else's.
+        let friend = Wallet::from_seed(&[8; 32], &pool5_pk_prf(&[7; 32]));
+        let job = MoveJob { account, number: 0, before: book.records[0], held, sk, to: friend.address(&friend.index(&[2; 8])), level: 0, m: [1; 32], seed: [2; 32] };
+        let moved = prove(&job.to_bytes()).unwrap();
+        let leg = book.place(Given::from_bytes(&moved).unwrap()).unwrap();
+        book.take(&account, &[0; 50], &leg, collection::level(0).unwrap()).unwrap();
+        assert!(book.envelopes[0].open(&friend, &pool5_pk_prf(&[7; 32]), &book.records[0]).is_some());
+        ask(&mut d, show(&book), &book.to_bytes());
+        ask(&mut d, json!({ "provenance": { "number": 0, "at": at } }), &mint);
     }
 }

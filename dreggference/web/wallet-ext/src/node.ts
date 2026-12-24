@@ -41,7 +41,7 @@ export function actionJson(v: unknown): string {
 /** The four words of 32 bytes. */
 export const words = (hex: string): U64[] => [0, 1, 2, 3].map(i => new U64("0x" + hex.slice(16 * i, 16 * i + 16).match(/../g)!.reverse().join("")));
 
-export type NodeState = { batches: string; slot: string; commitment: string; light: string; of: (Record<string, unknown> & { account: string; asset: string; pool: string; records: unknown[]; spent: string[] }) | null; pool: { lamports: string; tokens: string } | null; window: { intent: string; until: string }[]; cleared: Cleared | null; contracts?: Contract[]; cells?: Evolving[] };
+export type NodeState = { batches: string; slot: string; commitment: string; light: string; of: (Record<string, unknown> & { account: string; asset: string; pool: string; records: unknown[]; spent: string[] }) | null; pool: { lamports: string; tokens: string } | null; window: { intent: string; until: string }[]; cleared: Cleared | null; contracts?: Contract[]; cells?: Evolving[]; agents?: Agent[] };
 /** The last batch of private swaps as everybody sees it: one order to the pool, one rate, how many were filled, and the intents that were not. */
 export type Cleared = { seq: string; sell: boolean; amount: string; paid: string; fee: string; rate: [string, string, string, string]; filled: number; passed: string[]; leftOut: string[] };
 /** A contract that pays whoever makes its circuit cheaper (`solana_squared::bounty`): what it is for good, and as the last batch has it. */
@@ -54,9 +54,43 @@ export type Evolving = { address: string; ports: { kind: "asset" | "action" | "g
   reward: string; bounty: string; first: string; identity: string; by: Verifier; root: string; state: string[] };
 /** What a contract says to a circuit offered to it: each thing that the statement asks, and whether the certificate shows it. */
 export type Judged = { taken: boolean; why: string | null; asked: { name: string; holds: boolean | null; shown: string }[] };
+/** An order that waits in the hall, or the house's word on what it will offer. Prices are lamports for a lot of the whole basket. */
+export type HallOrder = { sell: boolean; basket: [number, number]; limit: string; lots: string };
+export type HallResult = { seq: string; batch: string; prices: string[]; least: [number, number][]; orders: (HallOrder & { deposit: string; fill: string; house: boolean; owner: string })[] };
+/** What there is to trade on beside the constant-product pool. */
+export type Markets = {
+  slot: string; asset: string; house: string; feeParts: string; gives: { lamports: string; tokens: string; to: string[] };
+  clmm: { address: string; reserves: { lamports: string; tokens: string }; sqrtPrice: string; liquidity: string; tick: number; ticks: { sqrtPrice: string; net: string }[] };
+  books: { address: string; house: boolean; makers: string[]; slots: { maker: number; ask: boolean; price: string; qty: string; owed: string; seq: string }[] }[];
+  hall: {
+    address: string; stores: string[]; market: { goods: { asset: string; name: string }[]; level: string; levels: number; most: string; start: string; open: string; clear: string };
+    batch: string; closes: string; quotes: HallOrder[]; waiting: (HallOrder & { deposit: string; batch: string; owner: string; house: boolean })[];
+    ended: { deposit: string; batch: string; owner: string; takes: { asset: string; amount: string }[] }[]; resolved: HallResult[];
+  };
+};
+/** How long the proof of a venue's batch took its maker, and of how many orders it was. */
+export type VenueProof = { orders: number; lanes: number; micros: number; bytes: number };
+export type AgentLetter = { from: string; words: string[]; fee: string };
+/** An agent that nobody has the key of (`solana-squared-node/src/agent.rs`, `shown`). `next` is what anybody can do now to have it go on. */
+export type Agent = { address: string; terms: string; episodes: string; memory: string[]; treasury: string; held: string; reserve: string; spent: string; epoch_cap: string; epoch: string; epoch_slots: string; spent_epoch: string;
+  least_fee: string; bounty: string; room: number; words: number; lapse: string; inbox: AgentLetter[]; next: "cut" | "crank" | "pass" | null; wake_at: string | null;
+  dues: { to: string; lamports: string; way: "here" | "above" | "letter" | "call"; words: number[] | null; last_slot: string }[];
+  cut: { slot: string; letters: AgentLetter[]; reward: string; woke: boolean } | null; next_mind: { mind: string; from_slot: string } | null;
+  mind: { is: "reflex"; digest: string; rules: { tag: string | null; odds: number; times: string; does: string[] }[] } | { is: "brain"; digest: string; key: string; name: "letters" | null };
+  /** The last episode: what was asked, what was done, and what the agent's mind wanted and its terms refused. */
+  last: { episode: string; letters: AgentLetter[]; reward: string; woke: boolean; proof_bytes: number; places: number[]; seed: string; done: AgentAct[]; refused: AgentAct[] } | null };
+export type AgentAct = { is: "pay" | "send" | "write" | "ask" | "wake" | "become" | "tool"; to: string | null; lamports: string };
 export type Receipt = { seq: number; promised: boolean };
 export type NodeBatch = { seq: string; header_hex: string; settled: boolean; exits: { recipient_hex: string; lamports: string; kind: number; what_hex: string }[] };
 export type NodeAccount = { opening_hex?: string; package_hex: string; owner_hex: string | null; data_hex: string | null; number: string | null; escape: Record<string, string | null> };
+
+/** The directory of names after the last certified batch: its root, and the account whose state that is (`solana_squared_node::names`). */
+export type NodeNames = { account: NodeAccount | null; key_hex: string; root_hex: string; letters_chain_hex: string; letters: string; names: number; private: boolean; studio_hex: string };
+/** The studio of generative pieces, whose root is in the same account's state. */
+export type NodeStudio = { account: NodeAccount | null; key_hex: string; names_hex: string; studio_hex: string; pieces: number; profile: string };
+export type NodeLetter = { number: string; envelope_hex: string };
+/** The node has another directory by now than the one it was asked of. */
+export class Changed extends Error {}
 
 export class Node {
   readonly url: string;
@@ -77,10 +111,17 @@ export class Node {
   state(): Promise<NodeState> { return this.#ask("/state"); }
   /** The batch that an action sent now goes into, and its slot. */
   next(): Promise<{ seq: string; slot: string }> { return this.#ask("/next"); }
+  agents(): Promise<Agent[]> { return this.#ask("/agents"); }
   /** `null` where the node says there is none. */
   account(address: string): Promise<NodeAccount | null> { return this.#ask("/light/account/" + address); }
   batch(seq: bigint): Promise<NodeBatch> { return this.#ask("/light/batch/" + seq); }
   quote(sell: boolean, amount: bigint): Promise<{ pays: string }> { return this.#ask("/quote", JSON.stringify(encode({ sell, amount })), LOOK); }
+  /** `null` where the network has no such venues. */
+  markets(): Promise<Markets | null> { return this.#ask("/markets"); }
+  /** What an order would come to now, if nobody else came. */
+  marketQuote<T>(of: Record<string, unknown>): Promise<T> { return this.#ask("/markets/quote", JSON.stringify(of), LOOK); }
+  /** Something on a venue, answered when its batch is certified. */
+  market<T>(act: Record<string, unknown>): Promise<T> { return this.#ask("/market", actionJson(act)); }
   /** `/faucet`, `/swap`, `/renew` and `/exit`, answered when the batch is certified. */
   desk<T>(path: "/faucet" | "/swap" | "/renew" | "/exit", body: Record<string, unknown>): Promise<T> { return this.#ask(path, JSON.stringify(encode(body))); }
   /** Lamports of the network's faucet: into the account at `address` here, and to the address `to` on Solana. */
@@ -98,6 +139,21 @@ export class Node {
   enroll(body: { attrs: string[]; blind: string }): Promise<{ slot: string; era: string }> { return this.#ask("/credentials/enroll", JSON.stringify(body)); }
   claimOnce(body: { kind: string; window: string; to: string; admission: string }): Promise<{ tag: string; paid: Record<string, unknown> }> { return this.#ask("/credentials/claim", JSON.stringify(body)); }
   vote(body: { poll: string; choice: number; admission: string }): Promise<{ tag: string; tally: number[] }> { return this.#ask("/credentials/vote", JSON.stringify({ ...body, choice: String(body.choice) })); }
+  studio(): Promise<NodeStudio> { return this.#ask("/studio"); }
+  names(): Promise<NodeNames> { return this.#ask("/names"); }
+  /** The letters that the node keeps, from number `from` on. */
+  letters(from: bigint): Promise<NodeLetter[]> { return this.#ask("/names/letters/" + from); }
+  /** Bytes of the directory, or the node's answer to bytes. */
+  async octets(path: string, body?: Uint8Array): Promise<Uint8Array> {
+    let r: Response;
+    try {
+      r = await fetch(this.url + path, { cache: "no-store", credentials: "omit", referrerPolicy: "no-referrer", redirect: "error", signal: AbortSignal.timeout(ACT),
+        ...(body === undefined ? {} : { method: "POST", headers: { "content-type": "application/octet-stream" }, body: body as BufferSource }) });
+    } catch { throw new Unanswered("The node does not answer."); }
+    if (r.ok) return new Uint8Array(await r.arrayBuffer());
+    const why = ((await r.json().catch(() => undefined)) as { error?: string } | undefined)?.error ?? "HTTP " + r.status;
+    throw r.status === 409 ? new Changed(why) : new Error("The node: " + why);
+  }
   /** One of the node's `MempoolAction`s, answered with a receipt. */
   submit(action: Record<string, unknown>): Promise<Receipt> { const body = actionJson(action); return this.#ask(body.length > 400_000 ? "/improve" : "/submit", body); }
 }

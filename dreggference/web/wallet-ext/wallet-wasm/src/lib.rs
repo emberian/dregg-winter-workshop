@@ -24,8 +24,11 @@ pub mod guardian;
 pub mod intent;
 pub mod keys;
 pub mod light;
+pub mod naming;
+pub mod market;
 pub mod node;
 pub mod notes;
+pub mod pieces;
 pub mod solana;
 pub mod spend;
 #[path = "../../../../../panzk/crates/panzk-zkvm/src/tab.rs"]
@@ -164,6 +167,12 @@ choice! {
         OneTimeKey,
         /// The address of the account that the wallet makes under `key`, one of the two above.
         AccountAt { key: Hex<32> },
+        /// The address of the account for good number `number` under this wallet's Ed25519 key.
+        Holding { number: json::Num, me: Option<Hex<32>> },
+        /// What the ledger's account of a hall is under.
+        HallKey { hall: market::Hall },
+        /// Check that a batch of a hall was cleared as a node says.
+        VerifyClearing { of: market::Cleared },
         /// The account that the seed of a payment link opens.
         Link { seed: Hex<32> },
         /// What an anchor says, for the user to compare.
@@ -178,6 +187,10 @@ choice! {
         Holdings { of: spend::Shielded, pins: intent::Pins },
         /// A note for the holder of `address`.
         Pay { address: json::Bytes, note: notes::Payment, random: Hex<32> },
+        /// The payment links among `letters` that are sealed to this wallet.
+        Letters { letters: Vec<naming::Letter> },
+        /// The generative pieces among `pieces` that this wallet holds.
+        Pieces { pieces: Vec<pieces::Seen> },
         /// How a credential stands in its issuer's list.
         Standing { credential: credentials::Credential, tree: credentials::Tree },
         /// What the wallet's credentials are sealed under where they are stored. It is for the wallet's own store.
@@ -229,12 +242,17 @@ pub fn call(request: &[u8], blob: &[u8]) -> Result<Value, String> {
         Call::SignerKey { me } => out(Hex(intent::KeyDesc::Signer { key: Hex(asker(me)?) }.digest())),
         Call::OneTimeKey => with_keys(|k| out(Hex(update::key(k.one_time())))),
         Call::AccountAt { key } => out(Hex(engine::step::account_at(&engine::step::short(&key.0)))),
+        Call::Holding { number, me } => out(Hex::<32>(engine::step::wide(&market::holding(&asker(me)?, number.0))[..32].try_into().expect("32 bytes"))),
+        Call::HallKey { hall } => out(Hex::<32>(hall.key()?[..32].try_into().expect("32 bytes"))),
+        Call::VerifyClearing { of } => out(of.check()?),
         Call::Link { seed } => out(update::link(&seed.0)),
         Call::Recovery(r) => out(r.check()?),
         Call::Address { nonce } => with_keys(|k| out(k.notes().address(nonce.0))),
         Call::Scan { records, scope } => with_keys(|k| out(k.notes().scan(&records, &scope.0))),
         Call::Holdings { of, pins } => with_keys(|k| out(of.holdings(&pins, k.notes())?)),
         Call::Pay { address, note, random } => out(notes::pay(&address.0, &note, &random.0)?),
+        Call::Letters { letters } => with_keys(|k| out(naming::open(k, &letters))),
+        Call::Pieces { pieces } => with_keys(|k| out(pieces::held(k.notes(), &pieces))),
         Call::Standing { credential, tree } => out(credential.standing(&tree)?),
         Call::StoreKey => with_keys(|k| out(Hex(*k.store_key()))),
         Call::Disclosable { of, pins, sets } => with_keys(|k| out(disclose::disclosable(&of, &pins, &sets, k.notes())?)),

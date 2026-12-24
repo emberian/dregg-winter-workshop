@@ -34,8 +34,8 @@ export type Keeper = {
 
 export const extension = (): SolanaSquaredWallet | undefined => getWallets().get().find(w => w.name === WALLET_NAME) as SolanaSquaredWallet | undefined;
 
-/** `wasm` is the bytes of `wallet.wasm`, or where they are; `prover` is where `prover.wasm` is, or a prover, as of `inWorker`; `style` the text of `style.css`. */
-export function installEmbedded(options: { wasm: BufferSource | string | URL; prover: string | URL | Prove; style: string; network?: () => Network | undefined }): { wallet: SolanaSquaredWallet; keeper?: Keeper } {
+/** `wasm` is the bytes of `wallet.wasm`, or where they are; `prover` is where `prover.wasm` is, or a prover, as of `inWorker`; `names` and `pieces`, beside the first, are where `names.wasm` and `art.wasm` are, for a page whose users take names or move pieces; `style` the text of `style.css`. */
+export function installEmbedded(options: { wasm: BufferSource | string | URL; prover: string | URL | Prove; names?: string | URL; pieces?: string | URL; style: string; network?: () => Network | undefined }): { wallet: SolanaSquaredWallet; keeper?: Keeper } {
   const other = extension();
   if (other) return { wallet: other };
 
@@ -66,6 +66,7 @@ export function installEmbedded(options: { wasm: BufferSource | string | URL; pr
     return dialog<T>((root, done) => draw(root, kind, details, { attempt: async x => attempt?.(x), decide: async answer => done(answer === null ? undefined : answer as T) }));
   }
 
+  const needed = (at: string | URL | undefined) => async () => { if (!at) throw new Error("This page has no prover of that."); return fetched(at); };
   let timer: ReturnType<typeof setTimeout> | undefined;
   const started = (async () => {
     const at = options.wasm, prove = options.prover;
@@ -73,7 +74,7 @@ export function installEmbedded(options: { wasm: BufferSource | string | URL; pr
     const wallet: Wallet = new Wallet(core, {
       get: async key => JSON.parse(localStorage.getItem(PREFIX + key) ?? "null") ?? undefined,
       set: async (key, value) => localStorage.setItem(PREFIX + key, JSON.stringify(value)),
-    }, ask, typeof prove === "function" ? prove : prover(() => fetched(prove)), () => { clearTimeout(timer); timer = setTimeout(() => wallet.lock(), LOCK_MINUTES * 60_000); }, true);
+    }, ask, typeof prove === "function" ? prove : prover(() => fetched(prove), needed(options.names), needed(options.pieces)), () => { clearTimeout(timer); timer = setTimeout(() => wallet.lock(), LOCK_MINUTES * 60_000); }, true);
     return wallet;
   })();
 

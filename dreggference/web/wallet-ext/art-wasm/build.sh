@@ -15,7 +15,7 @@ LINKED="$CARGO_TARGET_DIR/wasm32-unknown-unknown/release/solana2_art.wasm"
 WORK="$(mktemp -d)"
 trap 'rm -rf "$WORK"' EXIT
 # The linker exports every `no_mangle` function of the crates it links. The module's interface is these.
-for e in memory art_alloc art_answer art_free; do printf '{"name":"%s","export":"%s","root":true}\n' "$e" "$e"; done | paste -sd, - | sed 's/.*/[&]/' > "$WORK/interface.json"
+for e in memory ssq_alloc ssq_free ssq_prove ssq_call; do printf '{"name":"%s","export":"%s","root":true}\n' "$e" "$e"; done | paste -sd, - | sed 's/.*/[&]/' > "$WORK/interface.json"
 # shellcheck disable=SC2086
 wasm-metadce $FEATURES -f "$WORK/interface.json" "$LINKED" -o "$WORK/art.wasm" > /dev/null
 # shellcheck disable=SC2086

@@ -8,6 +8,8 @@ import type { Account } from "./core.ts";
 import type { Act, CredentialSummary, Policy, Standing } from "./credentials.ts";
 import type { Disclosure } from "./disclosure.ts";
 import { CHAINS, type DisclosureRequest, type Holding, type PageRequest, type Recovered, type ShieldedAccount } from "./wallet.ts";
+import type { SeenPiece } from "./wallet.ts";
+import type { Mine } from "./pieces.ts";
 import { unhex } from "./wire.ts";
 
 export const WALLET_NAME = "Solana² Cipherclerk";
@@ -18,7 +20,7 @@ export type Transport = {
 };
 
 export const SignPqLeg = "solanasquared:signPqLeg", VerifyZodaLight = "solanasquared:verifyZodaLight", Disclose = "solanasquared:disclose",
-  Receive = "solanasquared:receive", Shielded = "solanasquared:shielded", OneTime = "solanasquared:oneTime", Credentials = "solanasquared:credentials";
+  Receive = "solanasquared:receive", Shielded = "solanasquared:shielded", OneTime = "solanasquared:oneTime", Credentials = "solanasquared:credentials", Naming = "solanasquared:names", Collecting = "solanasquared:pieces", Several = "solanasquared:signSeveral";
 /** One of `wallet-wasm/src/intent.rs` `Request` but for texts and transactions, as `{ leg: { … } }`: every field that the digest is of, with bytes as `Uint8Array` or hex, 64-bit integers as `bigint` or decimal strings. */
 export type Intent = { [K in "leg" | "handover" | "gate" | "guarded" | "order" | "escape" | "release"]?: Record<string, unknown> };
 export type PqSignature = { scheme: "ml-dsa-65" | "ed25519"; signedDigest: Uint8Array; signature: Uint8Array; publicKey: Uint8Array; device?: Uint8Array };
@@ -65,6 +67,8 @@ export type ProvedSpend = {
   /** What the venue asked for beside it, when the request named the venue's policy as its `gate`. */
   admission?: Uint8Array;
 };
+/** One request that several accounts of the wallet sign, each a digest of its own. */
+export type SeveralFeature = { readonly [Several]: { readonly version: "1.0.0"; readonly sign: (input: { account: WalletAccount; request: Record<string, unknown> }) => Promise<{ signatures: Uint8Array[] }> } };
 export type ShieldedFeature = { readonly [Shielded]: {
   readonly version: "1.0.0";
   /** The wallet's own notes among an account's payments. */
@@ -73,6 +77,8 @@ export type ShieldedFeature = { readonly [Shielded]: {
   readonly swap: (input: { account: WalletAccount; of: ShieldedAccount; sell: boolean; amount: bigint; least: bigint; until: bigint; to?: Uint8Array; avoid?: readonly string[]; gate?: Policy }) => Promise<ProvedSpend>;
   /** Take back an offer that was not filled: the note with this nullifier becomes a new one, and the offer is good for nothing. */
   readonly renew: (input: { account: WalletAccount; of: ShieldedAccount; nullifier: string; gate?: Policy }) => Promise<ProvedSpend>;
+  /** An order of the hall of baskets that a note pays for. */
+  readonly basket: (input: { account: WalletAccount; of: ShieldedAccount; basket: Record<string, unknown> }) => Promise<ProvedSpend>;
   /** Take `lamports` out to the address `to` on L1. */
   readonly exit: (input: { account: WalletAccount; of: ShieldedAccount; to: Uint8Array; lamports: bigint; fee: bigint; gate?: Policy }) => Promise<ProvedSpend>;
 } };
@@ -85,9 +91,26 @@ export type OneTimeFeature = { readonly [OneTime]: {
   /** Sign an update of it: lamports to L1, into a link, or out of one. The wallet keeps count of its keys. */
   readonly sign: (input: { account: WalletAccount; update: Record<string, unknown> }) => Promise<SignedUpdate>;
 } };
+export type NamesFeature = { readonly [Naming]: {
+  readonly version: "1.0.0";
+  /** Take `name` for the wallet's account at `address` in the ledger, or change what it says when `replaces` is the number of its record. The transaction, proved on this device
+   *  (`oblivious_naming::ZeroRevealTx`): it does not say which name. */
+  readonly take: (input: { account: WalletAccount; name: string; address: string; replaces?: string }) => Promise<Uint8Array>;
+  /** The payment links among `letters` that are sealed to this wallet. Whoever has a link's seed can take what is in it. */
+  readonly letters: (letters: readonly { number: string; envelope: string }[]) => Promise<readonly { number: string; seed: string }[]>;
+} };
+
+export type PiecesFeature = { readonly [Collecting]: {
+  readonly version: "1.0.0";
+  /** Which of the studio's pieces this wallet holds, with the key of each one's picture and its traits (`panzk_zkvm::solana_squared::collection`). */
+  readonly held: (pieces: readonly SeenPiece[]) => Promise<readonly Mine[]>;
+  /** Give a piece to the holder of the payment address `to`, by a proof made on this device (`collection::Given`). */
+  readonly give: (input: { account: WalletAccount; piece: SeenPiece; to: string; level: number }) => Promise<Uint8Array>;
+} };
+
 export type SolanaSquaredWallet = Wallet & {
   readonly features: StandardConnectFeature & StandardDisconnectFeature & StandardEventsFeature & SolanaSignMessageFeature
-    & SolanaSignTransactionFeature & PqLegFeature & ZodaLightFeature & DiscloseFeature & ReceiveFeature & ShieldedFeature & OneTimeFeature & CredentialsFeature;
+    & SolanaSignTransactionFeature & PqLegFeature & ZodaLightFeature & DiscloseFeature & ReceiveFeature & ShieldedFeature & SeveralFeature & OneTimeFeature & CredentialsFeature & NamesFeature & PiecesFeature;
 };
 
 const ICON = "data:image/svg+xml;base64," + btoa('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32"><rect width="32" height="32" rx="7" fill="#17231f"/><path d="M8 11h13l3-3H11zM8 17h13l3-3H11zM8 23h13l3-3H11z" fill="#e2b45c"/></svg>') as `data:image/svg+xml;base64,${string}`;
@@ -172,10 +195,23 @@ export function createWallet(transport: Transport): SolanaSquaredWallet {
           const r = await transport.request({ method: "sign", account: own(account).address, request: { update } }) as { auth: string[]; from: string; to: string | null; slot: string };
           return { auth: r.auth.map(unhex), from: r.from, to: r.to, slot: r.slot };
         } },
+      [Naming]: { version: "1.0.0" as const,
+        take: async ({ account, name, address, replaces }) =>
+          unhex((await transport.request({ method: "sign", account: own(account).address, request: { name: { name, account: address, replaces: replaces ?? null } } }) as { spend: string }).spend),
+        letters: async letters => await transport.request({ method: "letters", letters }) as { number: string; seed: string }[] },
+      [Collecting]: { version: "1.0.0" as const,
+        held: async pieces => await transport.request({ method: "pieces", pieces }) as Mine[],
+        give: async ({ account, piece, to, level }) =>
+          unhex((await transport.request({ method: "sign", account: own(account).address, request: { piece: { piece, to, level: String(level) } } }) as { spend: string }).spend) },
+      [Several]: { version: "1.0.0" as const, sign: async ({ account, request }) => {
+        const r = await transport.request({ method: "sign", account: own(account).address, request }) as { signatures: string[] };
+        return { signatures: r.signatures.map(unhex) };
+      } },
       [Shielded]: { version: "1.0.0" as const,
         notes: async of => await transport.request({ method: "notes", of }) as Holding[],
         swap: ({ account, ...swap }) => spent(account, { shieldedSwap: swap }),
         renew: ({ account, ...renew }) => spent(account, { shieldedRenew: renew }),
+        basket: ({ account, ...basket }) => spent(account, { shieldedBasket: basket }),
         exit: ({ account, ...exit }) => spent(account, { shieldedExit: exit }) },
     } satisfies SolanaSquaredWallet["features"]),
   });

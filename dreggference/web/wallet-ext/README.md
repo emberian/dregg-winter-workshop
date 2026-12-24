@@ -13,6 +13,9 @@ approves, `prover.wasm` is loaded, proves the spend with the engine's own prover
 as a receiver does, and is dropped with its memory. The page gets the proof and the offer's terms. No key, salt or
 amount of the spent note is in them; a site that the user lets see the wallet's notes sees which one becomes spent.
 
+A name and a move of a studio's piece are proved the same way, by `names.wasm` and `art.wasm`. The page finds which pieces are the wallet's by asking it, and gets the key of a
+picture and its traits; what moves a piece stays in the wallet.
+
 ## Credentials
 
 An issuer says something of a person once, and the wallet keeps it (`wallet-wasm/src/credentials.rs`), sealed under a key of the seed. A venue asks
@@ -43,9 +46,10 @@ address. The wallet's calls to Solana's RPC do not go that way.
 From `dreggference/web`, after `npm ci`. The module needs the Rust target `wasm32-unknown-unknown`, the Lean toolchain of
 `dsig-v2/lean`, and Binaryen (`wasm-opt`, `wasm-metadce`). Nothing built is in Git.
 
-    node wallet-ext/build.mjs                                   # dist/chrome, dist/firefox, dist/{wallet,prover}.wasm
+    node wallet-ext/build.mjs                                   # dist/chrome, dist/firefox, dist/{wallet,prover,names,art}.wasm
     (cd wallet-ext/wallet-wasm && cargo test --locked)           # the readings, the light client, notes, guardians, credentials and disclosures with their proofs
     (cd wallet-ext/prover-wasm && cargo test --locked)           # spends proved, and jobs that do not add up
+    (cd wallet-ext/art-wasm && cargo test --locked)              # pieces drawn, minted, checked, shown and given on
     node --test wallet-ext/tests/                                # who may answer a question, permissions, rates, the vault
     NODE_PATH=~/tools/playwright/node_modules node wallet-ext/playwright-check.mjs
     cargo test -p panzk-zkvm --test solana_squared_wallet_ext    # the engine's code on what the wallet signed
@@ -70,6 +74,8 @@ from `pqtr-sched`.
 | `wallet-wasm/src/light.rs` | A batch header from the pinned committee, with a sample of its data |
 | `wallet-wasm/src/node.rs` | Accounts and exits under a certified header, and the wallet's own L1 transactions |
 | `wallet-wasm/src/guardian.rs`, `notes.rs`, `disclose.rs` | Recovery, payments to this wallet, what a reader is shown |
+| `wallet-wasm/src/naming.rs`, `names-wasm` | Handles: taking one, looking one up without saying which, and the book of petnames |
+| `wallet-wasm/src/pieces.rs`, `art-wasm` | The studio's pieces: which are the wallet's, and giving one on; drawing, minting and checking them, on the browser's GPU where there is one |
 | `wallet-wasm/src/spend.rs`, `prover-wasm` | Swaps and exits of shielded notes: what is shown, and the proof |
 | `wallet-wasm/src/credentials.rs`, `src/credentials.ts` | What a credential shows and what stays; the doors of a node where one acts once |
 | `src/disclosure.ts` | A reader's check of a disclosure |

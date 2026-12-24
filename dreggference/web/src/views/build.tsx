@@ -49,10 +49,10 @@ export function Build(p: { chain: Chain; session: Session }) {
   return <>
     <h1>Build with Solana²</h1>
     <p class="lead">Your Solana program can read any balance here, checked against the state root in the vault, and can pay SOL into any account here. Solana programs do not run on this network yet. <a href="#/docs">The documentation</a> has all of it, for programs and for operators.</p>
-    <Panel title="Read a balance from Solana" note="The vault program takes an account's Merkle path, checks it against the settled state root, and returns the balance. Try it on Devnet now. You need no wallet, because this only simulates the transaction.">
+    <Panel title="Read a balance from Solana" note="The vault program takes an account's Merkle path, checks it against the settled state root, and returns the balance. Try it now. You need no wallet, because this only simulates the transaction.">
       <form class="form" onSubmit={e => { e.preventDefault(); void read.start(); }}>
         <Field name="Account" value={address()} set={v => { setAddress(v); setFound(undefined); }} placeholder={example() || "An account's address"} />
-        <div class="actions"><Go of={read} name="Ask Solana" busy="Asking Devnet…" disabled={!address().trim() && !example()} /><Show when={session.me()}><button type="button" onClick={() => void session.accountKey().then(k => { setAddress(base58(k)); setFound(undefined); })}>Use my account</button></Show></div></form>
+        <div class="actions"><Go of={read} name="Ask Solana" busy="Asking Solana…" disabled={!address().trim() && !example()} /><Show when={session.me()}><button type="button" onClick={() => void session.accountKey().then(k => { setAddress(base58(k)); setFound(undefined); })}>Use my account</button></Show></div></form>
       <Show when={found()}>{f => <div class="answer"><Facts of={[["Balance", sol(f().lamports)], ["Updates signed", count(f().nonce)], ["As of batch", count(f().batches - 1n)], ["Cost", `${count(f().units)} compute units, ${count(f().path)} bytes of instruction data`]]} /></div>}</Show>
       <h3>From your program</h3>
       <Code text={calls(base58(n().vault), base58(n().bridge), HOME)} what="the call" />

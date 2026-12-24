@@ -1,12 +1,17 @@
-import { defineConfig } from "vite";
+import { type Plugin, defineConfig } from "vite";
 import solid from "vite-plugin-solid";
 
+/** The GPU's shaders, as text (`webgpu-prover/device.js`). */
+const shaders = (): Plugin => ({ name: "wgsl", transform: (code, id) => id.endsWith(".wgsl") ? { code: "export default " + JSON.stringify(code), map: null } : undefined });
+/** As `solana-squared front` serves the page. With these a worker may wait for the GPU. */
+const headers = { "Cross-Origin-Opener-Policy": "same-origin", "Cross-Origin-Embedder-Policy": "require-corp" };
+
 export default defineConfig({
-  plugins: [solid({ hot: false })],
+  plugins: [shaders(), solid({ hot: false })],
   // The documentation is `docs/guide`, above this directory.
-  server: { host: "127.0.0.1", port: 5173, strictPort: true, fs: { allow: [".", "../../docs/guide"] } },
-  preview: { host: "127.0.0.1", port: 4173, strictPort: true },
+  server: { host: "127.0.0.1", port: 5173, strictPort: true, headers, fs: { allow: [".", "../../docs/guide"] } },
+  preview: { host: "127.0.0.1", port: 4173, strictPort: true, headers },
   // The WebAssembly modules get the hash of their bytes in their names.
   build: { target: "es2022", sourcemap: false, assetsInlineLimit: 0 },
-  worker: { format: "es" },
+  worker: { format: "es", plugins: () => [shaders()] },
 });

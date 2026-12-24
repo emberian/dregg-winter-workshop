@@ -16,6 +16,28 @@ export const LOCAL = "http://127.0.0.1:18902";
 /** Where this page's own node is: a path is one of the page's own server. */
 export const HOME = new URL(import.meta.env.VITE_SOLANA2_NODE as string | undefined ?? LOCAL, location.href).href.replace(/\/$/, "");
 
+/** What a network has beside accounts that pay, as its node says in `GET /network`. */
+const PARTS = ["notes", "markets", "agents", "contracts", "layers", "names", "studio", "proved"] as const;
+export type Runs = Record<typeof PARTS[number], boolean>;
+const runsOf = (raw: Record<string, unknown>) => ({ ...Object.fromEntries(PARTS.map(p => [p, raw[p] === true])), notes: raw.notes === true || raw.oneTime === false,
+  proved: raw.settledBy === undefined ? raw.oneTime === true : raw.settledBy === "proof" }) as Runs;
+/** A network that this site shows. */
+export type Place = { url: string; name: string; runs: Runs };
+/** The networks of this site (`solana-squared front`). A server that has one network and no such list says so with anything that is no JSON. */
+async function places(): Promise<Place[]> {
+  const home = new URL(HOME);
+  if (home.origin !== location.origin) return [];
+  const r = await fetch("/networks", { cache: "no-store", credentials: "omit", signal: AbortSignal.timeout(20_000) });
+  if (!r.ok || !r.headers.get("content-type")?.includes("json")) return [];
+  const v = await r.json() as { ok?: { at: string; network: Record<string, unknown> | null }[] };
+  return (v.ok ?? []).flatMap(({ at, network: n }) => n && typeof n.name === "string" ? [{ url: new URL(at, home).href, name: n.name, runs: runsOf(n) }] : []);
+}
+
+/** Whether a URL is of the machine that reads it. */
+const local = (u: string) => URL.canParse(u) && /^(localhost|127\.[\d.]+|\[::1\])$/.test(new URL(u).hostname);
+/** A network whose Solana is a runtime beside its nodes names it by an address that only they reach: whoever is elsewhere asks it by way of the node. */
+const reachable = (rpc: string, node: string) => local(rpc) && !local(node) ? node + "/solana" : rpc;
+
 /** `GET /status` of a node that serves wallets. */
 export type Status = {
   role: string; epoch: number; certified_seq: number | null; l1_slot: number; shows_settled: boolean;
@@ -46,6 +68,7 @@ export function createChain() {
   const [link, setLink] = createSignal<{ is: "connecting" | "up" } | { is: "down"; why: string }>({ is: "connecting" });
   const [network, setNetwork] = createSignal<Network>(), [stranger, setStranger] = createSignal<string>();
   const [status, setStatus] = createSignal<Status>(), [state, setState] = createSignal<NodeState>();
+  const [runs, setRuns] = createSignal<Runs>(runsOf({})), [networks, setNetworks] = createSignal<readonly Place[]>([]);
   const [light, setLight] = createSignal<Light | { error: string }>();
   const [batches, setBatches] = createSignal<readonly (Checked | { seq: number; error: string })[]>([]);
   const [seen, setSeen] = createSignal<readonly Seen[]>([]);
@@ -104,7 +127,7 @@ export function createChain() {
     setLink({ is: "connecting" }); setRestarted(false); setStranger(undefined); setNetwork(undefined); setStatus(undefined); setState(undefined); setLight(undefined); setBatches([]);
     try { node = new Node(at); } catch (e) { setLink({ is: "down", why: said(e) }); return; }
     // Whoever serves this page chooses its node too, so a pin of that one protects nobody from them: a new network there is taken, and said.
-    const ours = node.url === new Node(HOME).url;
+    const ours = node.url === new Node(HOME).url || new URL(node.url).origin === location.origin;
     /** Another network came to this page's own server while the page was open. The page of now goes with it. */
     const replaced = async () => ours && n !== undefined && await node.network().then(v => (v as Partial<Network>).anchor !== undefined && (v as Partial<Network>).anchor !== n!.anchor, () => false);
     const listen = () => {
@@ -122,11 +145,12 @@ export function createChain() {
       try {
         if (!n) {
           // This page and the wallet in it go on asking the address the user gave, which may be a gateway, whatever the node calls itself.
-          const got = readNetwork({ ...await node.network(), sequencer: node.url }), known = pins()[node.url];
+          const raw = await node.network() as Record<string, unknown>, got = readNetwork({ ...raw, rpc: reachable(String(raw.rpc), node.url), sequencer: node.url }), known = pins()[node.url];
           if (mine !== run) return;
           if (known !== undefined && known !== got.anchor && ours) localStorage.setItem(RESTARTED, got.vault);
           else if (known !== undefined && known !== got.anchor) { setStranger(got.anchor); setLink({ is: "down", why: "This address served another network before. Its vault and committee are not the ones this page pinned." }); return; }
           localStorage.setItem(PINS, JSON.stringify({ ...pins(), [node.url]: got.anchor }));
+          setRuns(runsOf(raw));
           setRestarted(ours && localStorage.getItem(RESTARTED) === got.vault);
           setNetwork(n = got);
           listen();
@@ -141,7 +165,14 @@ export function createChain() {
   }
 
   void follow(url());
+  void places().then(setNetworks, () => undefined);
   return {
+    /** What this network has, and the networks of this site. */
+    runs, networks,
+    /** The network of this site, other than this one, that has `what`. */
+    other: (what: keyof Runs) => networks().find(p => p.url !== url() && p.runs[what]),
+    /** Go to another network of this site. The wallet of this page is of one network at a time, so the page begins anew. */
+    go(to: string, hash = location.hash) { localStorage.setItem(NODE, to); location.hash = hash; location.reload(); },
     /** Whether Solana has settled batch `seq`, and about how many seconds are left if not. */
     settles(seq: number): { done: boolean; seconds: number } { const v = status()?.vault?.seq ?? 0; return { done: v > seq, seconds: Math.max(1, seq - v + 1) * pace() }; },
     url, link, network, status, state, light, batches, seen, stranger, restarted, batch,

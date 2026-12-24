@@ -774,6 +774,34 @@ fn one_time_keys_sign_what_was_shown_and_say_which_key_did() {
 }
 
 /// Into a contract with a bounty and out of one: the wallet signs its own part, and what it signs names the contract and which of the two pays.
+/// Something done with the agent at `[7; 32]`.
+fn deed(what: Value) -> Value {
+    json!({ "agent": { "agent": hex(&[7; 32]), "deed": what } })
+}
+/// A letter that asks for 0.5 SOL and says "please?".
+const LETTER: [&str; 3] = ["1", "500000000", "17844469762452592"];
+
+/// Whoever signs a letter to an agent is shown its words, and signs those and no others.
+#[test]
+fn a_letter_to_an_agent_is_shown_and_signed_whole() {
+    me();
+    let of = |what: Value| { let mut u = update(deed(what)); u["update"]["fee"] = json!("0"); u };
+    let u = of(json!({ "mail": { "words": LETTER } }));
+    let r = review(&u);
+    let text = text_of(&r);
+    assert!(text.contains("Pays whoever has it read: 0.000005 SOL") && text.contains("Asks it for: 0.5 SOL") && text.contains("And says: please?"), "{text}");
+    let digest = |u: &Value, shown: &Value| Ok::<_, String>(sign(u, shown)?["uses"][0]["digest"].clone());
+    let signed = digest(&u, &r["shown"]).unwrap();
+    // Another letter was not shown, and is another message when it is.
+    let other = of(json!({ "mail": { "words": ["1", "500000001", LETTER[2]] } }));
+    assert!(digest(&other, &r["shown"]).unwrap_err().contains("not the one that was shown"));
+    assert_ne!(digest(&other, &review(&other)["shown"]).unwrap(), signed);
+    // Words that are no text are shown as they are, and what is earned is no payment.
+    assert!(text_of(&review(&of(json!({ "mail": { "words": ["2", "3"] } })))).contains("Its words: 2 3"));
+    assert!(text_of(&review(&of(json!("crank")))).contains("Receives the letters' fees: 0.000005 SOL"));
+    assert!(review(&update(deed(json!("fund"))))["refused"].as_str().unwrap().contains("no fee of its own"));
+}
+
 #[test]
 fn a_contract_is_named_in_what_the_wallet_signs() {
     let mine = un(&ask(json!("oneTimeKey")).unwrap());
@@ -846,8 +874,13 @@ fn vectors_for_the_receiver() {
     let mine = ask(json!("oneTimeKey")).unwrap();
     let other = ask1("link", json!({ "seed": hex(&[6; 32]) })).unwrap()["key"].clone();
     let here = ask1("accountAt", json!({ "key": mine })).unwrap();
-    for (name, what) in [("update_leave", json!({ "leave": { "to": hex(&[5; 32]) } })), ("update_give", json!({ "give": link("0") })), ("update_take", json!({ "take": link("1") }))] {
-        let u = update(what);
+    for (name, what) in [("update_leave", json!({ "leave": { "to": hex(&[5; 32]) } })), ("update_give", json!({ "give": link("0") })), ("update_take", json!({ "take": link("1") })),
+        ("update_agent_mail", deed(json!({ "mail": { "words": LETTER } }))), ("update_agent_fund", deed(json!("fund"))), ("update_agent_crank", deed(json!("crank"))),
+        ("update_agent_collect", deed(json!({ "collect": { "place": "2", "last": "77" } })))] {
+        let mut u = update(what);
+        if name.starts_with("update_agent") {
+            u["update"]["fee"] = json!("0");
+        }
         let s = sign(&u, &review(&u)["shown"]).unwrap();
         let each = s["uses"].as_array().unwrap().iter().zip(s["auth"].as_array().unwrap()).map(|(u, a)| {
             let key = if u["account"] == here { &mine } else { &other };
@@ -862,4 +895,124 @@ fn vectors_for_the_receiver() {
         std::fs::write(file, &made).unwrap();
     }
     assert!(std::fs::read_to_string(file).unwrap() == made, "fixtures/vectors.txt: run with WRITE_FIXTURES=1");
+}
+
+/// A piece of the studio is opened by its holder's wallet alone; what moves it is proved from a job that is left when the user has approved, and a piece of somebody else is
+/// refused before that.
+#[test]
+fn a_piece_is_its_holders_to_open_and_to_give() {
+    use dreggference_wire::pool5::pool5_pk_prf;
+    use dsig_realcrypto::mlkem_diversified::{Address, Wallet};
+    use solana2_wallet::engine::held::{Envelope, MoveJob, Record, art, bytes4, digest, words4};
+    me();
+    let unhex = |s: &str| -> Vec<u8> { s.as_bytes().chunks(2).map(|c| u8::from_str_radix(std::str::from_utf8(c).unwrap(), 16).unwrap()).collect() };
+    let address = |nonce: &str| -> Address { Address(unhex(ask1("address", json!({ "nonce": nonce })).unwrap()["address"].as_str().unwrap()).try_into().unwrap()) };
+    let (content, traits, salt) = ([1, 2, 3, 4], 0x0304_0501, [5, 6, 7, 8]);
+    let piece = |to: &Address, m: u8| {
+        let (envelope, holder) = Envelope::seal(to, &content, traits, &salt, &[m; 32]).unwrap();
+        let record = Record { art: [1; 50], traits: digest(&art::trait_commit(traits, &salt)), cipher: [2; 50], content: digest(&art::key_commit(&content)), shown: false, holder, moves: 0 };
+        let (mut r, mut e) = (vec![], vec![]);
+        record.write(&mut r);
+        envelope.write(&mut e);
+        json!({ "number": m.to_string(), "record": hex(&r), "envelope": hex(&e) })
+    };
+    let friend = Wallet::from_seed(&[9; 32], &pool5_pk_prf(&[8; 32]));
+    let theirs = friend.address(&friend.index(&[1; 8]));
+    let (mine, other) = (piece(&address("5"), 3), piece(&theirs, 4));
+    let held = ask1("pieces", json!({ "pieces": [other, mine] })).unwrap();
+    assert_eq!(held, json!([{ "number": "3", "contentKey": hex(&bytes4(&content)), "traitWord": traits.to_string(), "traitSalt": hex(&bytes4(&salt)) }]));
+
+    let give = |piece: &Value| json!({ "piece": { "piece": piece, "to": hex(&theirs.0), "level": "0" } });
+    assert!(review(&give(&other))["refused"].as_str().unwrap().contains("does not hold"));
+    let request = give(&mine);
+    let r = review(&request);
+    assert_eq!((&r["refused"], r["title"].as_str().unwrap()), (&Value::Null, "Give a piece away"));
+    assert!(sign(&give(&piece(&address("6"), 3)), &r["shown"]).is_err(), "another piece than the one that was shown");
+    sign(&request, &r["shown"]).unwrap();
+    let job = MoveJob::from_bytes(&take_job().expect("a job")).expect("a move");
+    assert_eq!((job.number, job.before.moves, job.held.content_key, job.to.0 == theirs.0, job.level), (3, 0, content, true, 0));
+    // What `gen_art_move` writes of the job's private input is the holder's tag.
+    let owner = art::owner_root(&words4(&job.sk), &words4(&job.held.guard));
+    assert_eq!(digest(&art::holder(&owner, &job.held.blind)), job.before.holder);
+    assert!(take_job().is_none(), "a job is given once");
+}
+
+/// The hall of three goods as a node tells of it.
+fn hall() -> Value {
+    json!({ "goods": [{ "asset": "9001", "name": "GPU hour" }, { "asset": "9002", "name": "Memory hour" }, { "asset": "9003", "name": "Transfer" }],
+        "level": "1000000", "levels": 256, "most": "255", "start": "0", "open": "3", "clear": "1000" })
+}
+
+fn basket(sell: bool, first: u8, last: u8) -> Value {
+    let at = [&[0xd3u8][..], &[0xd4], &[0xd5], &[0xd6]].map(|b| hex(&[b[0]; 32]));
+    json!({ "basket": { "at": at[0], "stores": at[1..], "hall": hall(), "batch": "4", "limit": "75", "lots": "3", "sell": sell, "first": first, "last": last,
+        "salt": hex(&[7; 24]), "fee": "5000", "nonce": "2", "slot": "13" } })
+}
+
+#[test]
+fn an_order_of_the_hall_shows_what_it_costs_at_its_worst() {
+    me();
+    let g = basket(false, 0, 2);
+    let r = review(&g);
+    assert_eq!(r["refused"], Value::Null, "{r}");
+    let text = text_of(&r);
+    for says in ["3 bundles, each of one GPU hour, Memory hour and Transfer", "never get a part of a bundle", "Costs at most: 0.225 SOL: 0.075 SOL for each bundle", "closes at slot 15", "Everybody sees"] {
+        assert!(text.contains(says), "{says}: {text}");
+    }
+    assert!(sign(&g, &r["shown"]).unwrap()["signature"].is_string());
+    // Every field that the ledger reads is signed.
+    for (at, v) in [
+        ("limit", json!("74")), ("lots", json!("2")), ("last", json!(1)), ("salt", json!(hex(&[8; 24]))), ("fee", json!("0")), ("nonce", json!("3")), ("slot", json!("14")),
+        ("at", json!(hex(&[1; 32]))), ("batch", json!("5")), ("hall/level", json!("1000001")), ("hall/open", json!("4")),
+    ] {
+        let mut other = g.clone();
+        *other.pointer_mut(&format!("/basket/{at}")).unwrap() = v;
+        let o = review(&other);
+        assert!(o["refused"].is_null() && o["shown"] != r["shown"], "{at}: {o}");
+    }
+    // What is no order there: a seller of a bundle, a batch that is over, a price off the table.
+    let refused = |v: Value| review(&v)["refused"].as_str().unwrap_or_else(|| panic!("{v}")).to_string();
+    assert!(refused(basket(true, 0, 2)).contains("does not take"));
+    let with = |at: &str, x: Value| { let mut v = basket(false, 0, 2); v["basket"][at] = x; v };
+    assert!(refused(with("slot", json!("15"))).contains("closed"));
+    assert!(refused(with("limit", json!("256"))).contains("does not take") && refused(with("last", json!(3))).contains("does not take"));
+    assert!(text_of(&review(&basket(true, 1, 1))).contains("Sells up to: 3 of Memory hour"));
+}
+
+#[test]
+fn limits_and_offers_say_their_price() {
+    me();
+    let order = |limit: Value| json!({ "order": { "pool": hex(&[&[0xd1u8; 32][..], &[0; 18]].concat()), "asset": "7777", "sell": false, "amount": "1000000000", "least": "220000000", "fee": "5000",
+        "until": "30", "owner": hex(&[4; 32]), "nonce": "1", "limit": limit } });
+    let plain = review(&order(Value::Null));
+    // Two lamports for a base unit: the root of it in Q64.64.
+    let root = review(&order(json!({ "root": "26087635650665564424" })));
+    assert!(text_of(&root).contains("Not over: 0.001999999 SOL for a million base units") || text_of(&root).contains("Not over: 0.002 SOL"), "{}", text_of(&root));
+    let price = review(&order(json!({ "price": "2000000" })));
+    assert!(text_of(&price).contains("Not over: 0.002 SOL for a million base units"), "{}", text_of(&price));
+    assert!(plain["shown"] != root["shown"] && root["shown"] != price["shown"] && plain["shown"] != price["shown"]);
+    assert!(!review(&order(json!({ "root": "007" })))["refused"].is_null());
+    let quote = |ask: bool, qty: &str| json!({ "quote": { "book": hex(&[2; 50]), "asset": "7777", "maker": "1", "slot": "0", "ask": ask, "price": "4444444", "qty": qty, "fee": "5000", "until": "30",
+        "owner": hex(&[4; 32]), "nonce": "1" } });
+    assert!(text_of(&review(&quote(false, "1500000"))).contains("Holds: 0.006666666 SOL"), "{}", text_of(&review(&quote(false, "1500000"))));
+    assert!(text_of(&review(&quote(true, "0"))).contains("is emptied"));
+}
+
+/// The least prices at which one bundle of two goods meets a seller of each, checked as a page checks it.
+#[test]
+fn a_cleared_batch_is_checked_without_the_node() {
+    let of = json!({ "goods": 2, "prices": ["40", "20"], "least": [{ "kind": 2, "at": 1 }, { "kind": 2, "at": 2 }], "orders": [
+        { "sell": false, "first": 0, "last": 1, "limit": "75", "lots": "3", "fill": "3" },
+        { "sell": true, "first": 0, "last": 0, "limit": "40", "lots": "5", "fill": "2" },
+        { "sell": true, "first": 1, "last": 1, "limit": "20", "lots": "5", "fill": "2" }] });
+    let c = ask1("verifyClearing", json!({ "of": of }));
+    // Which orders hold a price down is for the check to say: these two sellers keep fewer lots than they would at a lower price.
+    let c = c.unwrap();
+    assert_eq!(c["primal"], c["dual"]);
+    assert_eq!(c["gains"][0], "45");
+    for (at, v) in [("/prices/0", json!("41")), ("/orders/0/fill", json!("2")), ("/orders/1/fill", json!("3")), ("/least/0/at", json!(2)), ("/orders/0/limit", json!("59"))] {
+        let mut other = of.clone();
+        *other.pointer_mut(at).unwrap() = v;
+        assert!(ask1("verifyClearing", json!({ "of": other })).is_err(), "{at}");
+    }
 }

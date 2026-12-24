@@ -131,7 +131,16 @@ impl Keys {
                 ("signedDigest", Bytes(bytes).write()),
                 ("publicKey", account.public_key.write()),
             ])),
+            Signs::Several(l) => Ok(answer([("signatures", l.iter().map(|d| Hex(self.ed.sign(d).to_bytes())).collect::<Vec<_>>().write())])),
             Signs::Update(u) => Ok(u.sign(pins, self.one_time())?.write()),
+            Signs::Name(name, _) => {
+                crate::leave_job(Zeroizing::new(name.job(pins, self, random)?.to_bytes()));
+                Ok(answer([("name", Value::Text(name.name.clone()))]))
+            }
+            Signs::Piece(piece, _) => {
+                crate::leave_job(Zeroizing::new(piece.job(pins, self, random)?.to_bytes()));
+                Ok(answer([("piece", piece.piece.number.write())]))
+            }
             Signs::Spend(plan) => {
                 let made = plan.job(self.notes.secret(b"proof", &[random, shown]));
                 let (job, public) = made.ok_or("The ledger's proofs have parameters this wallet does not know.")?;

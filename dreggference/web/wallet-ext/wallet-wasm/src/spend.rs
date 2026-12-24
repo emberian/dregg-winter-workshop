@@ -19,11 +19,11 @@ use dsig_field::keccak::digest50_framed as digest50;
 use zeroize::Zeroizing;
 
 use crate::engine::shielded_note::{
-    CIRCUITS, Job, Offer, Owned, PROFILES, ShieldedKey, Spending, WayOut, exit_binding, exit_notes, intent_notes, note_asset, pay_to, renew_binding, renew_notes, scope, swap_binding,
+    CIRCUITS, Job, Offer, Owned, PROFILES, ShieldedKey, Spending, WayOut, pay_binding, exit_binding, exit_notes, intent_notes, note_asset, pay_to, renew_binding, renew_notes, scope, swap_binding,
 };
 use crate::credentials::{Gate, Gated, Sets};
 use crate::engine::credentials::GatedSpend;
-use crate::engine::step::short;
+use crate::engine::step::{Root, short};
 use crate::engine::{Digest, solana_key};
 use crate::intent::{Effect, Level, Pins, danger, effect, info, of_asset, pinned, warn};
 use crate::json::{Bytes, Hex, Json, Num, Read, Value, hex};
@@ -280,6 +280,28 @@ impl Shielded {
 
     fn about(&self, me: &[u8; 32]) -> [Effect; 2] {
         [info("Shielded account", account(&solana_key(&self.account.0), me)), self.profile.effect()]
+    }
+}
+
+impl Shielded {
+    /// The address of the account of notes, as the ledger's key.
+    pub fn place(&self) -> Root {
+        short(&self.account.0)
+    }
+
+    /// The payment of `out` lamports of a note in the ledger's transaction `tx`, of which `effects` say what it is for.
+    pub fn pay(&self, out: u64, tx: &Root, title: &'static str, mut effects: Vec<Effect>, pins: &Pins, me: &Account, keys: &NoteKeys) -> Result<Plan, String> {
+        let at = self.scope(pins)?;
+        let binding = pay_binding(&at, tx, out);
+        let mine = self.pick(keys, &at, 0, out, &[])?;
+        let (change, change_record) = Fresh { keys, of: [&mine.nullifier, &binding, &[]] }.change(0, mine.owned.note.amount - out)?;
+        let made = exit_notes(&mine.owned, out, change).ok_or("more than the note has")?;
+        let tree = self.tree().ok_or("the account's notes are no tree")?;
+        let spending = Spending::new(at, binding, &mine.owned, mine.at, &tree, made, out).ok_or("the note is not in the tree")?;
+        effects.push(spends(0, &mine, out));
+        effects.extend(self.about(&me.public_key.0));
+        let public = Public { offer: None, until: None, payout: None, change: change_record, nullifier: Hex(mine.nullifier), root: Hex(spending.root) };
+        Ok(Plan { title, effects, public, profile: self.profile.of(), spending })
     }
 }
 

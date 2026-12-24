@@ -2,9 +2,10 @@
 // Shielded notes: what the wallet holds, a private swap, an order in the open, a payment out to Solana, and an address to be paid at.
 import { For, Match, Show, Switch, createEffect, createMemo, createSignal, on } from "solid-js";
 import type { Chain } from "../chain";
-import { TOKEN, ago, dial, money, plainly, size, sol, some, token, units } from "../format";
+import { TOKEN, ago, base58, dial, money, plainly, size, sol, some, token, units } from "../format";
 import type { Session } from "../session";
 import type { Cleared } from "../../wallet-ext/src/node";
+import { To, addressed } from "./names";
 import { Choice, Copy, type Fact, Facts, Field, Go, Panel, bad, doing, good } from "../ui";
 
 type Way = "swap" | "order" | "send" | "receive";
@@ -21,7 +22,7 @@ export function Cash(p: { chain: Chain; session: Session }) {
     <h1>Private balance</h1>
     <Show when={bad(chain.light())}>{e => <p class="banner" role="alert">This page does not accept the node's last state: {e()}</p>}</Show>
     <Show when={shown()}><p class="balance">{dial(held(true), 9)} <span>SOL</span> {dial(held(false), 6)} <span>{TOKEN}</span></p></Show>
-    <Show when={price()}>{x => <p class="fine">The pool trades one SOL for {x().toFixed(2)} {TOKEN}.</p>}</Show>
+    <Show when={price()}>{x => <p class="fine">The pool trades one SOL for {x().toFixed(2)} {TOKEN}. For bundles of goods, a pool with ranges and order books, see <a href="#/markets">Markets</a>.</p>}</Show>
     <div class="columns">
       <Panel title="Trade and pay" class="wide">
         <Choice name="What to do" of={[["swap", "Private swap"], ["order", "Public order"], ["send", "Send to Solana"], ["receive", "Receive"]]} value={way()} set={setWay} />
@@ -88,7 +89,8 @@ export function Activity(p: { session: Session }) {
 
 /** A trade with the public pool: by a shielded note, or by the wallet's public account. */
 function Trade(p: { chain: Chain; session: Session; open: boolean }) {
-  const [sell, setSell] = createSignal(false), [amount, setAmount] = createSignal("1"), [slack, setSlack] = createSignal("1"), [to, setTo] = createSignal(""), [limit, setLimit] = createSignal("");
+  const [sell, setSell] = createSignal(false), [amount, setAmount] = createSignal("1"), [slack, setSlack] = createSignal("1"), [limit, setLimit] = createSignal("");
+  const to = addressed(p.session, "payment");
   const give = createMemo(() => { const n = units(amount(), sell() ? 6 : 9); return n || undefined; }), below = createMemo(() => { const n = units(slack(), 2); return n !== undefined && n < 10_000n ? n : undefined; });
   const [quote, setQuote] = createSignal<{ give: bigint; pays: bigint } | { error: string }>();
   let asked = 0;
@@ -110,10 +112,11 @@ function Trade(p: { chain: Chain; session: Session; open: boolean }) {
   };
   const account = () => good(p.session.view()?.account);
   const go = doing(async () => {
-    const n = give(), l = least(), other = to().trim().toLowerCase();
+    const n = give(), l = least(), other = to.named() ? to.at() : to.text().trim().toLowerCase();
     if (!n) throw new Error("Enter an amount above zero.");
     if (!l && limit().trim() && !p.open) throw new Error("The least you take is an amount above zero.");
     if (!l) throw new Error(bad(quote()) ?? "The limit is zero. Give more.");
+    if (to.named() && !other) throw new Error("Look the name up first.");
     if (other && !/^(?:[0-9a-f]{2})+$/.test(other)) throw new Error("The other wallet's address is bytes in hex.");
     return p.session.act(x => p.open ? x.order(sell(), n, l) : x.swap(sell(), n, l, other || undefined));
   });
@@ -121,9 +124,9 @@ function Trade(p: { chain: Chain; session: Session; open: boolean }) {
     <Choice name="Direction" of={[["buy", "SOL → " + TOKEN], ["sell", TOKEN + " → SOL"]]} value={sell() ? "sell" : "buy"} set={v => setSell(v === "sell")} />
     <div class="pair"><Field name="Give" unit={sell() ? TOKEN : "SOL"} value={amount()} set={setAmount} numeric /><Field name="Accept at most this much less" unit="%" value={slack()} set={setSlack} numeric /></div>
     <Show when={!p.open}><Field name="Or take at least (optional)" unit={sell() ? "SOL" : TOKEN} value={limit()} set={setLimit} numeric help="With more than the pool pays now, your offer waits for its price." /></Show>
-    <Show when={!p.open}><Field name="Pay the result to another wallet (optional)" value={to()} set={setTo} placeholder="Their shielded address" /></Show>
+    <Show when={!p.open}><To session={p.session} of={to} name="Pay the result to somebody else (optional)" placeholder="@name, or their shielded address" /></Show>
     <p class="quote" role="status">{bad(quote()) ?? (pays() === undefined ? "Enter an amount." : <>The pool pays <b>{out(pays()!)}</b> now, {impact()?.toFixed(2)}% off its price with fees. You accept no less than {least() === undefined ? "–" : out(least()!)}.</>)}</p>
-    <Show when={!p.open || account()} fallback={<p class="empty">An order in the open is made by your public account. <a href="#/crossing">Open it and bring SOL from Solana</a>.</p>}>
+    <Show when={!p.open || account()} fallback={<p class="empty">An order in the open is made by your public account. <a href="#/markets">Open it with test money</a>, or <a href="#/crossing">bring SOL from Solana</a>.</p>}>
       <Go of={go} name={p.open ? "Place the order" : "Swap"} busy={p.open ? "Working…" : "Proving on this device…"} disabled={!p.session.me()} />
     </Show>
     <p class="fine">{p.open ? "Everybody sees this order and your public account. It is filled in the next batch or not at all." : "Offers that go opposite ways meet inside the batch, all at one price, and only the difference goes to the pool. The nodes that make the batch see your offer. Everybody else sees the totals. If the price does not reach your limit, nothing is spent and you can take the offer back."}</p>
@@ -131,14 +134,15 @@ function Trade(p: { chain: Chain; session: Session; open: boolean }) {
 }
 
 function Send(p: { session: Session }) {
-  const [amount, setAmount] = createSignal(""), [to, setTo] = createSignal("");
+  const [amount, setAmount] = createSignal(""), to = addressed(p.session, "solana");
   const go = doing(async () => {
     const n = units(amount(), 9);
     if (!n) throw new Error("Enter an amount of SOL above zero.");
-    return p.session.act(x => x.exit(to().trim(), n));
+    if (to.named() && !to.at()) throw new Error("Look the name up first.");
+    return p.session.act(x => x.exit(to.named() ? base58(to.at()!) : to.text().trim(), n));
   });
   return <div class="form">
-    <div class="pair"><Field name="Amount" unit="SOL" value={amount()} set={setAmount} numeric /><Field name="To the Solana address" value={to()} set={setTo} placeholder="Any address" /></div>
+    <div class="pair"><Field name="Amount" unit="SOL" value={amount()} set={setAmount} numeric /><To session={p.session} of={to} name="To the Solana address" placeholder="Any address, or @name" /></div>
     <Go of={go} name="Send" busy="Proving on this device…" disabled={!p.session.me()} />
     <p class="fine">Solana sees the amount and who is paid, and not whose note it was. When its batch has settled, claim it under <a href="#/crossing">Move SOL</a>.</p>
   </div>;

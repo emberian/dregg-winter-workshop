@@ -4,6 +4,8 @@
 import { Core } from "./core.ts";
 import { Decisions, type FromWindow, METHODS, Rate, type Sender, type Windows, isOwnPage } from "./gate.ts";
 import { Ledger } from "./ledger.ts";
+import { Desk } from "./module.ts";
+import { Names } from "./names.ts";
 import { fetched, prover } from "./prover.ts";
 import { LOCK_MINUTES, type PageRequest, type Store, Wallet } from "./wallet.ts";
 import { CHANNEL, type Reply, encode } from "./wire.ts";
@@ -30,8 +32,8 @@ const store: Store = {
 };
 const LOCK = "lock";
 const wallet = (async () => new Wallet(await Core.load(await fetched(chrome.runtime.getURL("wallet.wasm"))), store,
-  (kind, details, attempt, work) => decisions.ask(kind, details, attempt, work), prover(() => fetched(chrome.runtime.getURL("prover.wasm"))), () => { void chrome.alarms.create(LOCK, { delayInMinutes: LOCK_MINUTES }); }))();
-const ledger = wallet.then(w => new Ledger(w));
+  (kind, details, attempt, work) => decisions.ask(kind, details, attempt, work), prover(() => fetched(chrome.runtime.getURL("prover.wasm")), () => fetched(chrome.runtime.getURL("names.wasm")), () => fetched(chrome.runtime.getURL("art.wasm"))), () => { void chrome.alarms.create(LOCK, { delayInMinutes: LOCK_MINUTES }); }))();
+const ledger = wallet.then(w => new Ledger(w, new Names(async () => Desk.load(await fetched(chrome.runtime.getURL("names.wasm"))))));
 async function lock() { (await wallet).lock(); decisions.dismiss(); await chrome.alarms.clear(LOCK); }
 chrome.alarms.onAlarm.addListener(a => { if (a.name === LOCK) void lock(); });
 

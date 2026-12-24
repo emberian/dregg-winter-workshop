@@ -21,6 +21,7 @@ dsig-binfield = { path = "../../../../dsig-v2/crates/dsig-binfield" }
 dsig-mldsa = { path = "../../../../dsig-v2/crates/dsig-mldsa" }
 dsig-realcrypto = { path = "../../../../dsig-v2/crates/dsig-realcrypto" }
 dsig-solana-wire = { path = "../../../../dsig-v2/crates/dsig-solana-wire", default-features = false, features = ["std"] }
+panzk-unimodular-clearing = { path = "../../../../panzk/crates/panzk-unimodular-clearing" }
 dreggference-wire = { path = "../../../crates/dreggference-wire", default-features = false, features = ["alloc"] }
 qwen-verify = { package = "dreggference-qwen-verify", path = "../../../crates/dreggference-qwen-verify" }
 pqtr-sched = { git = "https://github.com/emberian/pqtr", rev = "756c413fcb9c4c6eb1c6316c92536dfdeed498f9" }

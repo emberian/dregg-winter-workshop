@@ -59,11 +59,11 @@ fn said_of_pin(e: &PetnameError) -> String {
 }
 
 #[derive(Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(rename_all = "camelCase", rename_all_fields = "camelCase", deny_unknown_fields)]
 enum Call {
     /// Take the directory's root: `state` is the state of the ledger's account `account`, as the caller has checked it under a header, and beside the root it is of the letters'
-    /// chain and number.
-    Root { root: String, letters_chain: String, letters: String, account: String, state: String, instance: String },
+    /// chain and number, and of the studio's commitment.
+    Root { root: String, letters_chain: String, letters: String, studio: String, account: String, state: String, instance: String },
     /// Take all of the directory in: the blob.
     Whole,
     /// Look a name up in it.
@@ -178,14 +178,14 @@ impl Desk {
     pub fn call(&mut self, request: &[u8], blob: &[u8]) -> Result<Answer, String> {
         let none = Ok((Value::Null, vec![]));
         match serde_json::from_slice(request).map_err(|e| format!("Not a request: {e}"))? {
-            Call::Root { root, letters_chain, letters, account, state, instance } => {
+            Call::Root { root, letters_chain, letters, studio, account, state, instance } => {
                 let lies = "The node's directory of names is not the ledger's.";
                 let r = hex::decode(root).ok().and_then(|b| DirectoryRoot::from_bytes(&b)).filter(|r| r.depth == ledger::DEPTH).ok_or(lies)?;
                 if r.directory_scope != ledger::scope(&bytes("the instance", &instance)?) {
                     return Err("The directory is another ledger's.".into());
                 }
                 let sent = letters.parse::<u64>().map_err(|_| lies)?;
-                let of = ledger::state(&r, &bytes("the letters' chain", &letters_chain)?, sent);
+                let of = ledger::state(&ledger::names(&r, &bytes("the letters' chain", &letters_chain)?, sent), &bytes("the studio's commitment", &studio)?);
                 if !ledger::ACCOUNTS.contains(&bytes("the account", &account)?) || bytes::<32>("the state", &state)? != of {
                     return Err(lies.into());
                 }
