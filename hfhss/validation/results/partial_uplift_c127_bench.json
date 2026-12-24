@@ -27,9 +27,7 @@
       "uplift_max_abs_err": 0.6478670234624326,
       "uplift_cosine_sim": 0.982362641031937,
       "block_max_abs_err": 1.2756467736090742,
-      "block_cosine_sim": 0.983638979351059,
-      "wan_hops_64l_unfused": 256,
-      "wan_hops_64l_cadence4": 16
+      "block_cosine_sim": 0.983638979351059
     },
     {
       "suite": "compact_n256_18p3_h32_3gdn_2rmsnorm",
@@ -56,9 +54,7 @@
       "uplift_max_abs_err": 0.10056386022942443,
       "uplift_cosine_sim": 0.9992527136558417,
       "block_max_abs_err": 0.2459001211794122,
-      "block_cosine_sim": 0.9992112454995263,
-      "wan_hops_64l_unfused": 256,
-      "wan_hops_64l_cadence4": 16
+      "block_cosine_sim": 0.9992112454995263
     }
   ],
   "wire_sizing_comparison": [

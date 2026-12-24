@@ -42,8 +42,7 @@ struct UpliftBenchRow {
     uplift_cosine_sim: f64,
     block_max_abs_err: f64,
     block_cosine_sim: f64,
-    wan_hops_64l_unfused: usize,
-    wan_hops_64l_cadence4: usize,
+    client_round_trips: usize,
 }
 
 #[derive(Serialize)]
@@ -131,8 +130,7 @@ fn row_from_report(
         uplift_cosine_sim: rep.uplift_accuracy.cosine_similarity,
         block_max_abs_err: rep.block_output_accuracy.max_abs_err,
         block_cosine_sim: rep.block_output_accuracy.cosine_similarity,
-        wan_hops_64l_unfused: rep.wan_hops_64l_unfused,
-        wan_hops_64l_cadence4: rep.wan_hops_64l_cadence4,
+        client_round_trips: rep.client_round_trips,
     }
 }
 

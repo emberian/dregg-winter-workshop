@@ -3,7 +3,7 @@ import Hfhss.C127LeveledChain30
 import Dsig.Tactics.StdAxioms
 
 /-!
-# Gap-Rich `ModRaise` Wrap Bound & 3-GDN + 1-Client-Softmax 4-Layer Reset Cadence
+# Gap-Rich `ModRaise` Wrap Bound & the error of three server layers and one client layer in turn
 (`crates/dark-pouw/src/partial_uplift.rs`)
 
 Formalizes the exact integer invariants of per-request `OneShotEphemeral` 1-limb ingress uplift
@@ -22,12 +22,11 @@ and 1-scalar `RMSNorm` refresh over `C_127^(7)` `Fast30`:
 2. **1-Scalar Bottleneck `RMSNorm` Algebra (`rmsnorm_1scalar_blinded_exact`)**:
    Proves exact multiplicative blinding cancellation `alpha * (u_c * r_blind * gamma_c) = u_c * r * gamma_c`
    over any commutative ring when `r_blind * alpha = r`.
-3. **3-GDN + 1-Client-Softmax 4-Layer Reset Cadence (`cadence4_resets_at_softmax_boundary`,
-   `cadence4_periodic_mod4`, `cadence4_envelope_depth_independent`, `unreset_compounds_vs_cadence4`,
-   `cadence4_wan_hops_64L`, `uplift_fast30_limb_budget_n2048`)**:
-   Proves that resetting FHE error to `0` at every `i % 4 == 3` client Softmax boundary holds the
-   worst-case error envelope constant across arbitrary model depth `L` (`64` layers or unbounded),
-   cutting 64-layer WAN hops `256 -> 16` (`16x`), while the 18-limb `n = 2048` `Fast30` chain
+3. **Three server layers and one client layer in turn (`cadence4_envelope_depth_independent`,
+   `cadence4_value_err_grows`, `uplift_fast30_limb_budget_n2048`)**:
+   The client decrypts at every `i % 4 = 3` and encrypts again, so the ciphertext noise is bounded by
+   three layers' worth at any depth. The decrypted values keep the error that they had: the bound on it
+   grows by at least three layers' worth with each block. The 18-limb `n = 2048` `Fast30` chain
    accommodates `ModDown + CoeffToSlot_W (2) + EvalWrapStrip (7) + 3 GDN (6) + 2 RMSNorm (2) = 17`
    limbs leaving `1` limb for egress.
 -/
@@ -295,25 +294,28 @@ theorem rmsnorm_1scalar_blinded_exact (u gamma : Nat → R) (r r_blind alpha : R
 
 end RmsNormAlgebra
 
-/-! ## 3. 3-GDN + 1-Client-Softmax 4-Layer Reset Cadence -/
+/-! ## 3. Three server layers and one client layer in turn -/
 
-/-- Worst-case FHE error envelope after `i` layers under the 3-GDN + 1-Client-Softmax cadence:
-    - Layers `i % 4 ∈ {0, 1, 2}` (server GDN + 1-scalar `RMSNorm`): `e ↦ A * e + B`.
-    - Layer `i % 4 = 3` (client Softmax boundary): decrypt & re-encrypt resets error to `0`. -/
+/-- Bound on the ciphertext noise after `i` layers. A server layer (`i % 4` is 0, 1 or 2) takes `e` to
+`A * e + B`. At `i % 4 = 3` the client decrypts and encrypts again: the new ciphertext has none of it.
+What the noise had done to the decrypted values is in `cadence4ValueErr`. -/
 def cadence4Err (A B : Nat) : Nat → Nat
   | 0 => 0
   | i + 1 => if i % 4 = 3 then 0 else A * cadence4Err A B i + B
+
+/-- Bound on the error of the values themselves after `i` layers, beside the noise of the ciphertext
+that holds them. A server layer multiplies it by `A`. The client reads values with both errors, applies
+its layer, which is `S`-Lipschitz, and encrypts what it has. -/
+def cadence4ValueErr (A B S : Nat) : Nat → Nat
+  | 0 => 0
+  | i + 1 =>
+    if i % 4 = 3 then S * (cadence4Err A B i + cadence4ValueErr A B S i)
+    else A * cadence4ValueErr A B S i
 
 /-- Unreset compounding error envelope across `i` layers without Softmax reset. -/
 def noResetErr (A B : Nat) : Nat → Nat
   | 0 => 0
   | i + 1 => A * noResetErr A B i + B
-
-/-- **`cadence4_resets_at_softmax_boundary`**: error resets strictly to `0` at every `i % 4 = 3`
-    client Softmax boundary (`i = 3, 7, 11, ..., 63`). -/
-theorem cadence4_resets_at_softmax_boundary (A B i : Nat) (h : i % 4 = 3) :
-    cadence4Err A B (i + 1) = 0 := by
-  simp [cadence4Err, h]
 
 /-- **`cadence4_periodic_mod4`**: the error envelope after `i` layers depends ONLY on `i % 4`. -/
 theorem cadence4_periodic_mod4 (A B : Nat) : ∀ i : Nat, cadence4Err A B i = cadence4Err A B (i % 4)
@@ -341,8 +343,8 @@ theorem cadence4_periodic_mod4 (A B : Nat) : ∀ i : Nat, cadence4Err A B i = ca
 def step3Envelope (A B : Nat) : Nat := B + A * B + A * (A * B)
 
 /-- **`cadence4_envelope_depth_independent`**: for ALL `A ≥ 1`, `B`, and EVERY layer index `i`
-    (64 layers, 1000 layers, unbounded depth), `cadence4Err A B i ≤ step3Envelope A B` —
-    error NEVER compounds across 4-layer blocks! -/
+    `cadence4Err A B i ≤ step3Envelope A B`. This is of the ciphertext noise, not of the values
+    (`cadence4_value_err_grows`). -/
 theorem cadence4_envelope_depth_independent (A B : Nat) (i : Nat) :
     cadence4Err A B i ≤ step3Envelope A B := by
   rw [cadence4_periodic_mod4 A B i]
@@ -364,13 +366,36 @@ theorem unreset_compounds_vs_cadence4 :
     step3Envelope 2 1 < noResetErr 2 1 64 := by
   decide
 
-/-- WAN round-trips for a 64-layer model (`4` projections/layer unfused vs `1` Softmax reset per `4` layers). -/
-def wanHopsUnfused (layers : Nat) : Nat := 4 * layers
-def wanHopsCadence4 (layers : Nat) : Nat := layers / 4
+/-- One block: the error of the values at its start, taken through three server layers, and the
+noise of those layers, both through the client's layer. -/
+theorem cadence4_value_err_block (A B S n : Nat) :
+    cadence4ValueErr A B S (4 * (n + 1)) =
+      S * (step3Envelope A B + A * (A * (A * cadence4ValueErr A B S (4 * n)))) := by
+  have m0 : 4 * n % 4 = 0 := by omega
+  have m1 : (4 * n + 1) % 4 = 1 := by omega
+  have m2 : (4 * n + 2) % 4 = 2 := by omega
+  have m3 : (4 * n + 3) % 4 = 3 := by omega
+  have e : cadence4Err A B (4 * n + 3) = step3Envelope A B := by
+    rw [cadence4_periodic_mod4, m3]
+    simp only [cadence4Err, step3Envelope]
+    simp
+    grind
+  show cadence4ValueErr A B S (4 * n + 3 + 1) = _
+  simp [cadence4ValueErr, m0, m1, m2, m3, e]
 
-theorem cadence4_wan_hops_64L :
-    wanHopsUnfused 64 = 256 ∧ wanHopsCadence4 64 = 16 ∧ 16 * wanHopsCadence4 64 = wanHopsUnfused 64 := by
-  decide
+/-- **The bound on the values' error grows with every block**: after `n` blocks of four layers it is at
+least `n` times what one block's noise adds, though the noise itself never passes one block's. -/
+theorem cadence4_value_err_grows (A B S : Nat) (hA : 1 ≤ A) (hS : 1 ≤ S) :
+    ∀ n, n * step3Envelope A B ≤ cadence4ValueErr A B S (4 * n)
+  | 0 => by simp
+  | n + 1 => by
+    have ih := cadence4_value_err_grows A B S hA hS n
+    have up : ∀ x, x ≤ A * x := fun x => Nat.le_mul_of_pos_left x hA
+    have h3 := Nat.le_trans (up _) (Nat.le_trans (up _) (up (A * (A * cadence4ValueErr A B S (4 * n)))))
+    rw [cadence4_value_err_block]
+    refine Nat.le_trans ?_ (Nat.le_mul_of_pos_left _ hS)
+    rw [Nat.succ_mul]
+    omega
 
 /-- Exact 30-bit `Fast30` limb budget on the certified 21-prime (`18` data + `3` special) `n = 2048` chain:
     `CoeffToSlot_W (1) + Chebyshev P_6 + 4 squarings EvalWrapStrip (3 + 4 = 7) + 3 GDN (6) + 2 RMSNorm (2) + 1-limb egress ModSwitch (1) = 17`
@@ -390,3 +415,5 @@ end Hfhss.PartialUplift
 #assert_std_axioms Hfhss.PartialUplift.cadence4_envelope_depth_independent
 
 #assert_std_axioms Hfhss.PartialUplift.unreset_compounds_vs_cadence4
+
+#assert_std_axioms Hfhss.PartialUplift.cadence4_value_err_grows

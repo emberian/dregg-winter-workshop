@@ -29,8 +29,11 @@
 //!        ciphertext, multiplicatively blinded by random `alpha^2 > 0`, consuming ONLY `1` limb on `u`),
 //!      - **0-RTT Server-Side 1-Scalar Refresh** (`inv_sqrt_1scalar_polynomial` Newton-Raphson +
 //!        **ROSETTA** `arXiv:2609.16915` adaptive segmented piecewise-linear LUT `RosettaSegmentedLut`).
-//!    - Unlocks real `RMSNorm` across `[GDN, GDN, GDN] -> Client Softmax` (`256 -> 16` WAN hops for
-//!      64-layer models, resetting FHE noise to `0` at every `i % 4 == 3` Softmax boundary!).
+//!    - Runs `[GDN, GDN, GDN]` with real `RMSNorm` between two client Softmax layers. Where the
+//!      client helps with the two `RMSNorm`s, as in [`run_uplift_gdn_rmsnorm_block`], such a block
+//!      takes three round trips; the server-side refresh would save two of them. Encrypting again
+//!      removes the ciphertext noise. The error that the decrypted values have by then stays in
+//!      them (Lean `cadence4_value_err_grows`), and no run of more than one block exists.
 //!
 //! Formalized with `0 sorry` in `lean/Hfhss/PartialUplift.lean`.
 
@@ -2363,8 +2366,9 @@ pub struct UpliftCadenceReport {
     pub egress_decrypt_ms: f64,
     pub uplift_accuracy: AccuracyMetrics,
     pub block_output_accuracy: AccuracyMetrics,
-    pub wan_hops_64l_unfused: usize,
-    pub wan_hops_64l_cadence4: usize,
+    /// Round trips with the client that this block took: one for its input and output, and one for
+    /// each `RMSNorm` that the client helped with.
+    pub client_round_trips: usize,
 }
 
 /// Cleartext exact `RMSNorm(u) = (u / sqrt(mean(u^2) + eps)) * gamma` on channel-major `[c * sc + s]`.
@@ -2457,6 +2461,7 @@ pub fn run_uplift_gdn_rmsnorm_block(
     // 3. Server `[GDN_0 -> RMSNorm -> GDN_1 -> RMSNorm -> GDN_2]` with real 1-scalar `RMSNorm`!
     let t1 = Instant::now();
     let mut rmsnorm_assist_bytes = 0usize;
+    let mut client_round_trips = 1usize; // the block's input and output
     let mut want_cur = want_slots;
     for (idx, layer) in gdn_layers.iter().enumerate() {
         cur = ffn_eval.eval_ffn_layer(&cur, layer)?;
@@ -2469,6 +2474,7 @@ pub fn run_uplift_gdn_rmsnorm_block(
             let (ct_inv_rms, bytes) =
                 client.assist_rmsnorm_1scalar(&ct_s_blind, cur.level(), eng.default_scale() / 1024.0, seeds)?;
             rmsnorm_assist_bytes += bytes;
+            client_round_trips += 1;
             cur = server.apply_1scalar_inv_rms(&cur, &ct_inv_rms, &gammas[idx], alpha)?;
             want_cur = rmsnorm_clear_channels(&want_cur, d_model, sc, &gammas[idx], eps);
         }
@@ -2505,8 +2511,7 @@ pub fn run_uplift_gdn_rmsnorm_block(
         egress_decrypt_ms,
         uplift_accuracy,
         block_output_accuracy,
-        wan_hops_64l_unfused: 64 * 4,
-        wan_hops_64l_cadence4: 64 / 4,
+        client_round_trips,
     })
 }
 
@@ -2715,8 +2720,8 @@ mod tests {
             rep.block_output_accuracy.cosine_similarity,
             rep.block_output_accuracy.max_abs_err
         );
-        assert_eq!(rep.wan_hops_64l_unfused, 256);
-        assert_eq!(rep.wan_hops_64l_cadence4, 16);
+        // The client helps with each of the two `RMSNorm`s here.
+        assert_eq!(rep.client_round_trips, 3);
     }
 
     #[test]
