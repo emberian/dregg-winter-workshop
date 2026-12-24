@@ -32,7 +32,7 @@ use panzk_zkvm::solana_squared::step::claims::key_of;
 
 use crate::wire::{BinReader, BinWriter};
 
-/// Slots of the ledger that an entry of the forced queue may wait.
+/// Slots of the ledger that an entry of the forced queue may wait. Nothing on this ledger puts one there yet: no action does, and no entry of L1's queue carries a registration.
 const WINDOW: u64 = 16;
 /// Bytes of a piece without its proof, at most.
 const MOST_PIECE: usize = 1 << 13;
