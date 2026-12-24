@@ -885,6 +885,9 @@ impl Batch {
             if g.moves.asset != NATIVE {
                 super::bump(&mut v.port, g.moves.asset, g.moves.amount as i128);
             }
+            if v.port.iter().any(|(_, n)| *n < 0) {
+                return Err(StepError::Shape("more than the account has"));
+            }
             v.commitment = wide(&g.commitment);
             v.nonce = nonce + 1;
             let (sibs, _) = self.ledger.put(g.key, Account::Vk(v))?;

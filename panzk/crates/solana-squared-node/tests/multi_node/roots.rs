@@ -120,7 +120,7 @@ fn many_batches_settle_as_one_while_a_prover_dies() {
     let events = Events::of(&n.sequencer);
     let (alice, bob) = (user(60), user(61));
     [&alice, &bob].into_iter().for_each(|k| n.open_account(k));
-    n.deposit(&addr(&alice), 50_000_000);
+    n.deposit(&address_of(&account_of(&alice)), 50_000_000);
     let dir = tempfile::tempdir().unwrap();
     let f = Follower::of(&[&n.gateway], dir.path());
     let light = settlements(&events);
@@ -132,10 +132,10 @@ fn many_batches_settle_as_one_while_a_prover_dies() {
     let t = Instant::now();
     const PAID: u64 = 240;
     for i in 0..PAID {
-        n.l1.deposit(1_000 + i, &solana_key(&addr(&bob)), None).unwrap();
+        n.l1.deposit(1_000 + i, &wide(&account_of(&bob)), None).unwrap();
     }
     println!("{PAID} entries in L1's queue after {:.1?}", t.elapsed());
-    let (mut killed, mut left, mut paid_in, mut most) = (false, None, false, 0);
+    let (mut killed, mut left, mut paid_in, mut most, mut why) = (false, None, false, 0, String::new());
     let end = Instant::now() + Duration::from_secs(1_500);
     loop {
         let (s, l1) = (n.status(), n.see());
@@ -144,12 +144,15 @@ fn many_batches_settle_as_one_while_a_prover_dies() {
         let folding = num(&together["proofs"]) > 1 || !together["root"].is_null();
         // While its proof is one of many, somebody pays in, and Alice leaves for Solana.
         if folding && !paid_in {
-            n.l1.deposit(7_000_000, &solana_key(&addr(&bob)), None).unwrap();
+            n.l1.deposit(7_000_000, &wide(&account_of(&bob)), None).unwrap();
             paid_in = true;
         }
         if folding && left.is_none() {
             let made = n.transfer([1, 0xe2f, 0, 0], &alice, To::Above([0x77; 32]), 9_000_000, None, num(&s["next_slot"]));
-            left = n.post("/submit", &serde_json::to_value(made).unwrap()).ok().map(|r| num(&r["seq"]));
+            match n.post("/submit", &serde_json::to_value(made).unwrap()) {
+                Ok(r) => left = Some(num(&r["seq"])),
+                Err(e) => why = e,
+            }
         }
         if folding && !killed {
             drop(provers[0].take());
@@ -159,7 +162,7 @@ fn many_batches_settle_as_one_while_a_prover_dies() {
         if left.is_some() && l1.seq == next && l1.inbox == l1.deposits_total_count {
             break;
         }
-        assert!(Instant::now() < end, "batch {} of {next}, {} entries wait: {s}", l1.seq, l1.deposits_total_count - l1.inbox);
+        assert!(Instant::now() < end, "batch {} of {next}, {} entries wait; Alice, who leaves: {left:?} {why}: {s}", l1.seq, l1.deposits_total_count - l1.inbox);
         std::thread::sleep(Duration::from_millis(200));
     }
     let took = t.elapsed();
