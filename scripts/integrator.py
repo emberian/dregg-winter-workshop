@@ -244,7 +244,44 @@ def available_gb():
     return int(re.search(r"MemAvailable: +(\d+)", Path("/proc/meminfo").read_text())[1]) >> 20
 
 
+GAVE_WAY = set()             # scopes the guard ended, not a limit of their own
+
+
+def guard():
+    """forge's other tenants grow after a step of this loop has begun. Every three seconds the slice's soft limit becomes what leaves them
+    FORGE_LEAVE_GB, so that the steps here slow down first; and where less than 3 GB are available twice running, the youngest step ends
+    and waits for its turn again (step)."""
+    cg, short = Path("/sys/fs/cgroup") / SLICE, 0
+    while True:
+        time.sleep(3)
+        try:
+            avail = int(re.search(r"MemAvailable: +(\d+)", Path("/proc/meminfo").read_text())[1]) >> 10       # MiB
+            anon = int(re.search(r"^anon (\d+)", (cg / "memory.stat").read_text(), re.M)[1]) >> 20
+            high = min(12 << 10, max(3 << 10, anon + avail - (FORGE_LEAVE_GB << 10))) >> 8 << 28
+            if (cg / "memory.high").read_text().strip() != str(high):
+                (cg / "memory.high").write_text(str(high))
+            short = short + 1 if avail < 3 << 10 else 0
+            scopes = sorted(cg.glob("dwwinteg-*.scope"), key=lambda x: int(x.stem.rsplit("-", 1)[1]))
+            if short >= 2 and scopes:
+                GAVE_WAY.add(scopes[-1].name)
+                (scopes[-1] / "cgroup.kill").write_text("1")
+                log(f"guard: {avail} MB available on the machine, {anon} in use by this loop: {scopes[-1].name} ends and waits")
+                short = 0
+        except (OSError, TypeError):                 # no slice, or a scope that ended meanwhile
+            pass
+
+
 def step(who, name, cmd, logf, mem, limit, cwd, env=None, slot=None, jobs=8, weight=None):
+    """step_once, again for as long as the guard ended it for other tenants of forge."""
+    while True:
+        unit = f"dwwinteg-{os.getpid()}-{next(UNITS)}.scope"
+        res = step_once(who, name, cmd, logf, mem, limit, cwd, env, slot, jobs, weight, unit)
+        if unit not in GAVE_WAY:
+            return res
+        GAVE_WAY.discard(unit)
+
+
+def step_once(who, name, cmd, logf, mem, limit, cwd, env, slot, jobs, weight, unit):
     """Run a bash command under swarm-build (in a reserved build slot when one is named, at
     another CPU weight than a lane's 50 when one is given). Returns (rc, seconds, peak MiB, killed at its cap)."""
     floor = BUILD_FLOOR_GB if name == "build" else FLOOR_GB
@@ -277,7 +314,6 @@ def step(who, name, cmd, logf, mem, limit, cwd, env=None, slot=None, jobs=8, wei
     if FORGE:
         # swarm-build needs root's user manager, which ends with the last login there. The same scope from the
         # system manager, in a slice of the loop's own whose limit covers all of it (run() sets it).
-        unit = f"dwwinteg-{os.getpid()}-{next(UNITS)}.scope"
         argv = ["systemd-run", "--scope", "--quiet", f"--unit={unit}", f"--slice={SLICE}", "-p", f"MemoryMax={mem}", "-p", "MemorySwapMax=0", "-p", "CPUWeight=50",
                 "--", "nice", "-n", "15"] + argv[1:]
     if slot:
@@ -1814,6 +1850,8 @@ def run():
     signal.signal(signal.SIGTERM, leave)
     log("loop starts")
     loops = [(batch_loop, ()), (slow_loop, ("slow", False))]
+    if FORGE:
+        threading.Thread(target=guard, daemon=True).start()
     for f, a in loops if FORGE else loops + [(lean_loop, ())] + [(slow_loop, (f"heavy{i or ''}", True)) for i in (0, 2, 3)]:
         threading.Thread(target=f, args=a, daemon=True).start()
     while True:
