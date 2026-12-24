@@ -15,6 +15,7 @@ import PanZk.Zkvm.SolanaSquaredBook.Pays
 import PanZk.Zkvm.SolanaSquaredBook.Signature
 import PanZk.Zkvm.SolanaSquaredBook.Rotation
 import PanZk.Zkvm.SolanaSquaredBook.Holder
+import PanZk.Zkvm.SolanaSquaredBook.AgileAtBook
 import PanZk.Zkvm.SolanaSquaredBook.ChildIdentity
 import PanZk.Zkvm.SolanaSquaredBook.OneLedger
 import PanZk.Zkvm.SolanaSquaredBook.ChildSettles

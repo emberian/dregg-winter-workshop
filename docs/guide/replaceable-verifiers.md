@@ -32,7 +32,7 @@ Related statements:
 * `Refines code spec` is about a proof system alone, with no account in it. `admits_of_refines` puts it under any account that admits `spec`.
 * `Migrates` is about a change of layout: the new root opens to a state that reads the same at every port.
 * `ParetoEquiv` is about two verifiers of one message and six programs. The programs take every state and every accepted proof of one to the other, and back, with the signatures of the same holders.
-* `genealogy_chain_sound` is about any number of replacements. The state that opens the last root was reached from the first by steps within the floor, or a bad challenge or a second preimage is named at the step that used it.
+* `genealogy_chain_sound` is about any number of replacements. The state that opens the last root was reached from the first by steps within the floor, or a bad challenge is named at the step that drew it, or two blocks that the run hashed have one digest (`genealogy_chain_sound_at_book`, and `deferred_chain_sound_at_book` with deferrals). That is the theorem at the hash that the ledger computes; for a hash in general its last alternative can only be a second preimage of some block, which nearly every block of a hash that shrinks has.
 
 **What is proved about the proof.** A derivation in the exported environment that types only `Prop`, `Type` and `Type 1` makes the Lean statement true (`agile_admits_consistent_below_three`). It rests on a set model of those three universes and on no hypothesis.
 
@@ -46,7 +46,7 @@ An admission says that the way out *has* a proof. It does not say that anybody c
 | Improvement | Nobody | `AdmitsVerifier`, `ParetoEquiv` | The account's reward for each step saved, out of its bounty |
 | Improvement without the state, of a committed account | Nobody | `AdmitsVerifier`, `ParetoEquiv`, `Migrates` | The same |
 
-An improvement publishes its programs. The ledger runs the first of them on the account's state, and whoever has a proof for the old verifier runs the others to have one for the new (`paretoEquiv_eliminates_ransom`). An improvement to the verifier that asks for the factors would have them in its own programs (`pareto_lock_is_public`). Both verifiers take a proof of one message.
+An improvement publishes its programs. The ledger runs the first of them on the account's state, and whoever has a proof for the old verifier runs the others to have one for the new, or two blocks that the run hashed have one digest (`paretoEquiv_eliminates_ransom_at_book`). An improvement to the verifier that asks for the factors would have them in its own programs (`pareto_lock_is_public`). Both verifiers take a proof of one message.
 
 Lean's statement is about numbers of any size, and a machine has 1,024 bits for each. The ledger bounds every run of a verifier before it takes it, and refuses one that could go past that.
 
