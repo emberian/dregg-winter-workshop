@@ -43,7 +43,7 @@ A third mode, `step-ledger-run`, has Solana run the batch's items itself. The pu
 | Every run by anybody is a run of a ledger that has nothing but balances | `SolanaSquaredIdeal` (`every_run_is_ideal`) | the ledger's rules |
 | An entry sent on Solana is taken in or can be had back, by a slot known when it is sent | `SolanaSquaredBook/Boundary.taken_or_returned` | the vault's model |
 | A frozen vault has the lamports of everybody | `SolanaSquaredBook/WindOut.windout_solvent` | the vault's model |
-| Every instruction of the vault that Lean emits is one of the model's | `SolanaLift/Vault/World` (`every_instruction`, `the_vault_is_the_models`) | the emitted sBPF file |
+| At every moment since its deployment each vault of the program that Lean emits is one that the model reaches, and its records say so | `SolanaLift/Vault/ProgramWorld` (`every_handler`, `the_closed_world`) | the emitted sBPF file |
 
 ### The vault that Lean emits
 

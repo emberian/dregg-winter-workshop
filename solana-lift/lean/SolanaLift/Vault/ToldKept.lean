@@ -1210,11 +1210,7 @@ theorem check_told (T : Tidy' S) (H : Hashes S K) {g : GuestMem} {a : Nat} (life
   | told _ B r ih => exact ih.elim fun _ E => ⟨_, flows_tells T H B r E⟩
   | whole _ B r ih => exact ih.elim fun es E => ⟨es, check_settle_tells T B r E⟩
   | other _ laid ih => exact ih.elim fun es E => ⟨es, E.laid laid⟩
-
-/-- **What a settlement takes for granted of its check** (`Fit.settle`), of an account that has had such a life whenever it is this program's and bears a check's tag. -/
-theorem settles_by_a_check (T : Tidy' S) (H : Hashes S K) {g : GuestMem} {A : Nat → Nat} {D l : Nat} (life : Proof_ g A D l → CheckLife S g (A 7)) : Proof_ g A D l → ∃ es, Told K g (A 7) es := fun p =>
-  (check_told T H (life p)).elim fun es E => ⟨es, E.told⟩
 end
 
-#assert_std_axioms take_tells flows_tells check_settle_tells Telling.laid check_told settles_by_a_check
+#assert_std_axioms take_tells flows_tells check_settle_tells Telling.laid check_told
 end SolanaLift.Vault.Settle

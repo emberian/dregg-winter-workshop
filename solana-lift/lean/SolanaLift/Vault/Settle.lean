@@ -340,7 +340,7 @@ def takenSum : Stm := .all [
   .unless (ne (w8 ixd hInbox) (field vault vInbox)) <| same 625 32 ixd vault hChain (aData + vInboxChain) ++ put zSum (field vault vTaken),
   .unless (eq (w8 ixd hInbox) (field vault vInbox)) <| .all [
     put zUntil (w8 ixd hInbox - 1), putName 0 "SSQDEPST", findPda [(lit (nameAt 0), 8), (vault + lit aKey, 32), (lit zUntil, 8)], isPda 626 (acct 3),
-    must 627 (.mk .ge (w8 (acct 3) aLen) (lit depositLen)), same 628 32 (acct 3) ixd (aData + dChain) hChain, put zSum (w8 (acct 3) (aData + dSum))]]
+    must 627 (.mk .ge (w8 (acct 3) aLen) (lit depositLen)), owned 629 (acct 3), same 628 32 (acct 3) ixd (aData + dChain) hChain, put zSum (w8 (acct 3) (aData + dSum))]]
 
 /-- Data: the header; then the number of the instruction with the signatures and the roster, or in a vault of the stakers the digest of the block, or in one of entries alone nothing. Accounts:
 prover (signer), vault, batch record, the record of the last entry taken, that of the first left behind, instructions sysvar, System program, and the check, when the vault names a step

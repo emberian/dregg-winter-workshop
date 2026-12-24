@@ -5,7 +5,7 @@ import SolanaLift.Vault.Table
 /-!
 # The program's writes keep its records
 
-`Kept v s`: from accounts of which the books are right (`Rec`, `Seat`), a run of the handler `s` leaves the port of its vault, account `v`, as the model says, and accounts of which the books are right for
+`Kept v s` (`KeptWhen`: of some runs): from accounts of which the books are right (`Rec`, `Seat`), a run of the handler `s` leaves the port of its vault, account `v`, as the model says, and accounts of which the books are right for
 that port; and to every account of the transaction it did one of the things that `Did` lists, which is what the books of any other vault need of it. It is asked of every account of the transaction, and of
 every other that there is (`Beside`).
 
@@ -161,13 +161,21 @@ theorem _root_.PanZk.Zkvm.SolanaSquared.Book.Acts.wait {M : Type} {H : Comp} {N 
   | settle i es r live on rec cov tim => exact .settle (Settle.patient P more) i es r live on rec cov fun t h => Nat.le_trans (tim t h) (by show t + P.window ≤ t + (P.window + more); omega)
   | rest ps v' m d i s => exact .rest (Settle.patient P more) ps v' m d i s
 
-/-- **A handler's books**, for the vault as account `v`. An entry may wait `more` slots longer than the vault's window, for its key. -/
+/-- **From right books a run comes to right books**, by one move of the model, for the vault as account `v`. An entry may wait `more` slots longer than the vault's window, for its key. -/
+def BooksKept (H : Comp) (N : Native Unit) (vault : Dg) (S : Runtime) (T : Acc → Prop) (K : List UInt8 → Nat → UInt64) (Q : Asked) (g g' : GuestMem) (c : Nat) (A : Nat → Nat) (D l v : Nat) : Prop :=
+  ∀ {P : Port} {Bs : List (List Exit)} {rent more slot now : Nat}, slot ≤ now → Tells S now → Since H Q N vault slot (Settle.patient P more) → Mine P → Slots S P → Held P rent g (A v) → Seat more P Bs g (A v) → Right S K Q g g c A D l v P Bs →
+    Clash K g c A D v Bs ∨ ∃ P' Bs' ps, (P' = P ∨ Acts H Q N vault now (Settle.patient P more) ps (Settle.patient P' more)) ∧ Mine P' ∧ Held P' rent g' (A v) ∧ Seat more P' Bs' g' (A v) ∧ TagSame g g' ∧ Right S K Q g g' c A D l v P' Bs' ∧ Beside S K Q g c A D l v P P' Bs Bs' ∧
+      Foot S T g g' c A D l v
+
+/-- **A handler's books**, in the runs of which `W` holds. -/
+def KeptWhen (W : GuestMem → Nat → (Nat → Nat) → Nat → Nat → Prop) (H : Comp) (N : Native Unit) (vault : Dg) (S : Runtime) (T : Acc → Prop) (K : List UInt8 → Nat → UInt64) (Q : Asked) (v : Nat) (s : Stm) : Prop :=
+  ∀ {g0 g g' : GuestMem} {c D l n : Nat} {A L : Nat → Nat}, Began g0 g c A L D l → s.eval S statements (n + 1) 1 g = .ok g' → Setting S Q g g' c A D l v → progOf g D l ≠ Dg.zero →
+    (∀ i, i < c → (Acc.mk g (A i)).own (progOf g D l) → (Acc.mk g (A i)).w 0 = some Settle.checkTag → T ⟨g, A i⟩) → W g c A D l → BooksKept H N vault S T K Q g g' c A D l v
+/-- **A handler's books**, in every run. -/
 def Kept (H : Comp) (N : Native Unit) (vault : Dg) (S : Runtime) (T : Acc → Prop) (K : List UInt8 → Nat → UInt64) (Q : Asked) (v : Nat) (s : Stm) : Prop :=
   ∀ {g0 g g' : GuestMem} {c D l n : Nat} {A L : Nat → Nat}, Began g0 g c A L D l → s.eval S statements (n + 1) 1 g = .ok g' → Setting S Q g g' c A D l v → progOf g D l ≠ Dg.zero →
-    (∀ i, i < c → (Acc.mk g (A i)).own (progOf g D l) → (Acc.mk g (A i)).w 0 = some Settle.checkTag → T ⟨g, A i⟩) →
-    ∀ {P : Port} {Bs : List (List Exit)} {rent more slot now : Nat}, slot ≤ now → Tells S now → Since H Q N vault slot (Settle.patient P more) → Mine P → Slots S P → Held P rent g (A v) → Seat more P Bs g (A v) → Right S K Q g g c A D l v P Bs →
-      Clash K g c A D v Bs ∨ ∃ P' Bs' ps, (P' = P ∨ Acts H Q N vault now (Settle.patient P more) ps (Settle.patient P' more)) ∧ Mine P' ∧ Held P' rent g' (A v) ∧ Seat more P' Bs' g' (A v) ∧ TagSame g g' ∧ Right S K Q g g' c A D l v P' Bs' ∧ Beside S K Q g c A D l v P P' Bs Bs' ∧
-        Foot S T g g' c A D l v
+    (∀ i, i < c → (Acc.mk g (A i)).own (progOf g D l) → (Acc.mk g (A i)).w 0 = some Settle.checkTag → T ⟨g, A i⟩) → BooksKept H N vault S T K Q g g' c A D l v
+theorem Kept.when {H : Comp} {N : Native Unit} {vault : Dg} {s : Stm} (h : Kept H N vault S Tx K Q v s) (W : GuestMem → Nat → (Nat → Nat) → Nat → Nat → Prop) : KeptWhen W H N vault S Tx K Q v s := fun B r st nz chk _ => h B r st nz chk
 
 /-- A handler after which the port is what it was, or frozen, and which changes no record of the vault's. The accounts that `spec` names are its own to speak of: they are at no address of the vault's. -/
 theorem quiet_kept (T : Tidy' S) (Y : SystemDoes S) {Ks : List Nat} (nd : Ks.Nodup) {J : (Nat → Nat) → List Join} {s : Stm} {k : Nat} {H : Comp} {N : Native Unit} {vault : Dg} (kv : v ∈ Ks)

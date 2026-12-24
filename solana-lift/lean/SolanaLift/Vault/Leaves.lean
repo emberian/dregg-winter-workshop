@@ -1187,7 +1187,8 @@ theorem escape_acts {M : Type} {Q : Asked} {N : Native M} {vault : Dg} {S : Runt
     (hrec : Derived S (dgOf g (.ofNat (D + l))) [tagB "SSQESCAP", dgB (dgOf g (.ofNat (A 1 + aKey))), leB 4 (.ofNat (i / 2048))] (dgOf g (.ofNat (A 2 + aKey))) →
       ((∀ j, j < 4 → ∀ x, wd g (A 2 + (aOwner + 8 * j)) = some x → ∀ y, wd g (D + l + 8 * j) = some y → x = y) → Places Q P g (A 2) (i / 2048)) ∧
       ((∀ j, j < 4 → wd g (A 2 + (aOwner + 8 * j)) = some 0) → ∀ j, j < 2048 → ¬ paidAt Q P.v (i / 2048 * 2048 + j))) (nb : ¬ Broken turbo Q) :
-    c = 5 ∧ ∃ n, i ∉ placed P.v ∧ Acts turbo Q N vault now P [(dgOf g (.ofNat (A 3 + aKey)), n)] (leftPort P i n) ∧ Held (leftPort P i n) rent g' (A 1) ∧
+    c = 5 ∧ ∃ n, (P.v.frozen = true ∧ i ∉ placed P.v ∧ ¬ KeyAt Q P.v.root i ∧ Derived S (dgOf g (.ofNat (D + l))) [tagB "SSQESCAP", dgB (dgOf g (.ofNat (A 1 + aKey))), leB 4 (.ofNat (i / 2048))] (dgOf g (.ofNat (A 2 + aKey)))) ∧
+      Acts turbo Q N vault now P [(dgOf g (.ofNat (A 3 + aKey)), n)] (leftPort P i n) ∧ Held (leftPort P i n) rent g' (A 1) ∧
       Places Q (leftPort P i n) g' (A 2) (i / 2048) ∧ TagSame g g' ∧
       ∃ y y' z z' : UInt64, wd g (A 3 + aLamports) = some y ∧ wd g' (A 3 + aLamports) = some y' ∧ wd g (A 2 + aLamports) = some z ∧ wd g' (A 2 + aLamports) = some z' ∧ z.toNat ≤ z'.toNat ∧
         y'.toNat + (if A 3 = A 0 then z'.toNat - z.toNat else 0) = y.toNat + n := by
@@ -1215,7 +1216,9 @@ theorem escape_acts {M : Type} {Q : Asked} {N : Native M} {vault : Dg} {S : Runt
     show _ = (dgAt4 g (.ofNat (D + 98))).a.toNat % 2 ^ depth
     unfold dgAt4; rw [hxk]; rfl
   have small : pl.toNat < 2 ^ 32 := by rw [slot_low F hxk Z.place]; exact Nat.mod_lt _ (by decide)
-  have hrec := hrec (by rw [← ip]; exact K.place)
+  have here := K.place
+  rw [ip] at here
+  have hrec := hrec here
   -- The bit.
   have F2 := K.keeps.flat
   obtain ⟨n1, d1, u1, e1, rb⟩ := Runs.cons (k := leavePlace.list.drop 4) (b := must 352 (Kit.eq (.bin .and (.bin .rsh (w1 (at_ xRecord + .bin .rsh (.bin .and (at_ zPlaceOut) 0x7ff) 3) (aData + 8))
@@ -1386,7 +1389,7 @@ theorem escape_acts {M : Type} {Q : Asked} {N : Native M} {vault : Dg} {S : Runt
     .rest P _ _ (.escape P.v i _ _ none _ froz opens takes (Nat.pos_of_ne_zero fun h => n0 (UInt64.toNat_inj.mp h)) (by rw [out_none fresh, worth]; omega) within rich) rfl rfl rfl
   have tag : TagSame g g' := (K.tag.trans (tag_off kb F2 (tag_input fun w hw' => by cases List.mem_singleton.1 hw'; dsimp only; omega))).trans
     (tag_run Kp List.mem_cons_self e0' (by rcases hw with rfl | rfl <;> decide +kernel))
-  refine ⟨ya.toNat, fresh, acts, ?_, fun j hj => ?_, tag, ?_⟩
+  refine ⟨ya.toNat, ⟨froz, fresh, plain, here⟩, acts, ?_, fun j hj => ?_, tag, ?_⟩
   · have kw : ∀ o' ∈ fields.erase vEscaped, ∀ x, dw g (A 1) o' = some x → dw g' (A 1) o' = some x := fun o' ho x e => by
       have small' : ∀ o' ∈ fields.erase vEscaped, aData + o' + 8 ≤ 10328 := by decide
       have := kept_word Kp mem.1 kf ho (x := x) (by rw [B2, e0']; exact (v3 (w := .b8) (small' o' ho)).trans e)
@@ -1500,7 +1503,7 @@ theorem vault_escapes {M : Type} {Q : Asked} {N : Native M} {vault : Dg} {S : Ru
   obtain ⟨g, c, A, L, D, l, B, r⟩ := vault_ran b hS E F e
   refine ⟨g, c, A, L, D, l, B, fun t who hw q P rent now hV kp i hi hQ hrec nb => ?_⟩
   obtain ⟨n, g', r, fin⟩ := r _ escape (by simp only [handlers, List.mem_cons, true_or, or_true]) t
-  obtain ⟨c5, m, fresh, acts, held, places, tag, rest⟩ := escape_acts (Q := Q) (N := N) (vault := vault) (now := now) T Y B r hw q hV kp hi hQ hrec nb
+  obtain ⟨c5, m, ⟨-, fresh, -⟩, acts, held, places, tag, rest⟩ := escape_acts (Q := Q) (N := N) (vault := vault) (now := now) T Y B r hw q hV kp hi hQ hrec nb
   rw [at_val] at t
   rw [fin (by rw [at_val]; exact tag _ t)]
   exact ⟨c5, m, fresh, acts, held, places, rest⟩

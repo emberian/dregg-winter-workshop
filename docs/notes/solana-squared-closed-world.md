@@ -6,31 +6,34 @@ statement is about, and what no statement covers.
 
 ## Three statements
 
-**1. The actions are the program's own.** `SolanaLift.Vault.World`, about the vault program that Lean emits. `handlers` is the program's table, and `the_table_is_whole` is decided over it, so an instruction
-that is added there and nowhere else fails the file. `whatever_anybody_sends`: a vault's account, after any runs of the emitted file by anybody and whatever else happens on Solana, is a port of the model
-(`Boundary.Since`). It takes a proof of `Refines` for each handler. Twenty-one instructions have a vault. `OPEN` begins one, and the other twenty are proved (`every_instruction`): `owed`, which Lean computes, is empty, so `the_vault_is_the_models` has no premise
-about a handler. The last was the escape of an account that crossed. It pays what the account had in an instance further down together with what it had here, for which the model had no move; now `Moves.home`
-charges the second to the instance's own account in the vault's ledger. That could not be proved of the program as it was: the instance's key and the accounts below it had a count each of what is held for
-it, and a frozen vault paid it twice (`750ea41d2`).
+**1. The actions are the program's own.** `SolanaLift.Vault.ProgramWorld`, about the vault program that Lean emits. `Life` is the life of the whole program: all accounts of Solana, from the day that the program is
+deployed and owns none. A step is a successful run of the emitted file, sent by anybody with any accounts, or anything else that happens on Solana. `the_closed_world`: at each moment of such a life every vault of
+the program is a port that the model's instructions led to (`Boundary.Since`), and every account at an address of one of its records says what the port says. The other outcome is a hash collision, or a digest that
+is zero: among the blocks that the ledger's own hash was asked of (`Broken`), or among what was hashed for one claim of that life (`Met`). `every_vault_is_solvent` draws from it that a vault has what it owes and pays
+nothing twice.
 
-**What `the_vault_is_the_models` does not cover.** It has one runtime for a whole life, and each run asks that this runtime tells no other slot. So all runs that read the clock are in one slot: of a vault that lives
-through several slots it says nothing. What is proved of single handlers is not touched by that. The statement that replaces it takes a runtime for each run, and all of the program's accounts from the day that it
-is deployed; it is being written on `Vault/Foot` and `Vault/RecordsKept`.
+`handlers` is the program's table, and `the_table_is_whole` is decided over it, so an instruction that is added there and nowhere else fails the file. Twenty-one instructions have a vault. `OPEN` begins one
+(`open_port`), and each of the other twenty has a theorem (`every_handler`): from true records a run is one move of the model, or none, and leaves all the vault's records true (`Kept`). Three have none
+(`ProgramLife`). Each says what its run did to every account that it was given (`Vault/Foot`, `Did`), and that is enough for the records of every other vault (`did_spares`).
 
-How the later eleven were done is `Vault/Sweep`: a handler is run on symbols to its end, through its loops, writes at an index and accounts of a size that is not known before, and `sweep_sound` says that the
-machine's memory is one of the states that the run comes to. Whoever sends an instruction may give one account twice; the run is made for every way in which those that the handler writes can coincide, so of these
-no premise says that accounts differ. What
-these proofs take for granted of the other accounts they are given is the structure `Fit`: which of them differ, and what the records say.
+Nothing is taken for granted of what a record or a check says. A handler is run on symbols to its end (`Vault/Sweep`), through its loops, writes at an index and accounts of a size that is not known before, and
+`sweep_sound` says that the machine's memory is one of the states that the run comes to. Whoever sends an instruction may give one account twice: the run is made for every way in which those that the handler writes
+can coincide. Some pairs are never one in an honest instruction, as a claim's vault and who paid for the batch's record: the program refuses them by comparing two addresses.
 
-What the records say is being taken out of it. `Vault/Records` says what each account of the program at one of a vault's own addresses has to say of the port (`Rec`), and that an instruction of the model
-changes that for one address at most, or for two when an account comes home. `Vault/RecordsKept` proves of a handler's run that every account there is says the right thing afterwards (`Kept`). That is done for
-fourteen of the twenty: the hand-over, the freeze, the check's flows and its settling, giving back an entry or an account that no batch took, closing the record of one that a batch did take, and
-(`Vault/EntriesKept`) a deposit, a message, a sealed one, an order filled or expired, and both steps of an account down. `unkept` is the list of the others, computed from the program's table: settling, claiming,
-landing, resolving and the two ways out of a frozen vault. For those `Fit` still says it. Each of the fourteen also says what the run did to every account it was given (`Vault/Foot`, `Did`), which is what the books of
-another vault need of it. Some pairs of accounts are never one in an honest instruction, as a claim's vault and who paid for the batch's record: the program refuses them now by comparing two addresses. Beside the records it takes for granted that a check tells the exits it was told (`Told`), and it speaks of batches of a vault of entries alone: how one with a committee settles is not
-covered.
+**What `the_closed_world` takes for granted.**
 
-Two of `Fit`'s premises were false of some real lives until `a563eb1de`, and the theorem said nothing of those: the 2,048 places around an instance's, once an account had come home out of it, and the count of
+* *The runtime* (`Host`, `Turn`). It lays the accounts out as they were, takes them back as the program left them, hashes, tells one slot in one run, and makes an account as the System program does. The runtime of
+  each run is its own, and all derive the same addresses.
+* *Addresses* (`Names`). No two of the vaults that there are, or of their records, have one address, and nobody signs for one. It is asked only of the vaults of that life: of all possible ones it would be false.
+* *What else happens* (`Life.other`). An account of the program that has data and lamports keeps its data and has no less. An account without lamports is gone when its transaction ends, so of those nothing is said.
+* *Lamports of a record* (`kept_paid`). A record that a run makes, or takes lamports from without closing it, has some afterwards, and so has a new vault. That is a fact about the program and is not proved.
+* *The certifier's word* (`Turn.certified`). Where a vault names no step ledger, the header that was certified is of some list of exits. L1 has nothing else to compare its root with.
+* *Time.* The slot is below 2^62, and the program ran fewer than 2^36 times.
+
+The escape of an account that crossed pays what the account had in an instance further down together with what it had here, for which the model had no move; now `Moves.home` charges the second to the instance's own
+account in the vault's ledger. That could not be proved of the program as it was: the instance's key and the accounts below it had a count each of what is held for it, and a frozen vault paid it twice (`750ea41d2`).
+
+Two things that an earlier statement took for granted of the records were false of some real lives until `a563eb1de`, and the theorem said nothing of those: the 2,048 places around an instance's, once an account had come home out of it, and the count of
 what left a place whose own account was paid. The program was right in both.
 
 **2. Safety is refinement to a ledger that has nothing but balances.** `SolanaSquaredIdeal`, about `apply`, the ledger's kernel, whose `Action`s are all that a batch can do. `every_run_is_ideal`: any

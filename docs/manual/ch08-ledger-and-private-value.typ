@@ -66,8 +66,9 @@ Some things stay behind. A public pool's lamports have no holder that the vault 
 A theorem about a model of a program leaves the program. `SolanaLift/Vault` goes the other way. Twenty-four instructions are written in a small language of words and pointers in Lean, and a Lean assembler writes them as an sBPF file. The proofs start at that file:
 
 + When the file's run ends with success, the first byte of the data names a handler, and that handler went through (`vault_ran`).
-+ A handler that went through is a move of the model, for whatever accounts and data it was given. Twenty handlers, twenty proofs (`every_instruction`). The twenty-first with a vault opens one.
-+ So a vault's account, after any runs by anybody, is one that the model reaches (`whatever_anybody_sends`, `the_vault_is_the_models`).
++ A handler that went through is a move of the model, for whatever accounts and data it was given, and leaves every record of its vault true. Twenty handlers, twenty proofs (`every_handler`). The twenty-first with a vault opens one (`open_port`).
++ What a run did to each account that it was given leaves the records of every other vault true (`did_spares`).
++ So from the day the program is deployed, after any runs by anybody, each vault is one that the model reaches and all its records say so, or two inputs hashed in that time have one digest (`the_closed_world`).
 
 A handler is run on symbols to its end, through its loops and for every way in which the accounts it was given can coincide. That last clause has teeth: whoever sends an instruction may name one account twice.
 
@@ -147,5 +148,5 @@ A batch over `DRGPOOL5` notes has a second danger. A committee that lists the de
   outputs: [A new root, exits to claim, and return data that any program can ask for.],
   law: [What the ledger holds changes by what the vault took in less what it paid. An entry is taken or returnable by a slot known when it is sent. A frozen vault has everybody's lamports.],
   refusals: [A batch out of order, a proof under another key, a claim that Solana has not established, a second payment of one exit, any new batch after the freeze.],
-  proof: [PanZk/Zkvm/SolanaSquaredBook/{Sound,Boundary,WindOut,Mempool}.lean · SolanaLift/Vault/World.lean · panzk/docs/SOLANA\_SQUARED.md],
+  proof: [PanZk/Zkvm/SolanaSquaredBook/{Sound,Boundary,WindOut,Mempool}.lean · SolanaLift/Vault/ProgramWorld.lean · panzk/docs/SOLANA\_SQUARED.md],
 )
