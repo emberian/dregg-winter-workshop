@@ -802,7 +802,7 @@ fn escape_consent(id: &Address, a: &mut [AccountView], data: &[u8]) -> ProgramRe
 }
 
 /// Mark the place of a Solana account of the last settled state left, in the record of the places around it, for the first time. `of` is the ledger: the vault's address,
-/// or the name of an instance below it, where the place of an account of any kind is marked.
+/// or the name of an instance below it, where the place of an account of a key is marked.
 pub(super) fn leave_place(id: &Address, payer: &AccountView, of: &[u8; 32], paid: &mut AccountView, place: u32) -> ProgramResult {
     let chunk = (place >> ESCAPE_BITS).to_le_bytes();
     let seeds: [&[u8]; 3] = [ESCAPE_SEED, of, &chunk];
@@ -929,12 +929,12 @@ fn escape(id: &Address, a: &mut [AccountView], data: &[u8]) -> ProgramResult {
     pay(vault, to, &v, V_ESCAPED, lamports, most)
 }
 
-/// Pay an account of an instance below the ledger, whole and once (Lean `Moves.below`): one that was made there, by what [`escape`] asks of its kind, where a holder signs
-/// for the instance ([`Instance::name`]). A treasury there is paid one update, and what that does not release stays. An account that came down from Solana goes home with
-/// its data ([`crate::crossing::ESCAPE`]), which marks its place as this does. Data, in the instruction or in an account ([`brought`]): [`Instance::read`]'s,
-/// [`Instance::account`]'s, and what [`escape`] has after the opening. Accounts: payer (signer), vault, the record of what left the instance ([`Went`]), the record of the
-/// places paid below it, the recipient, system program, the account that has what is not in the instruction; and the run that read a one-time signature, or the
-/// instructions sysvar.
+/// Pay an account of a key of an instance below the ledger, whole and once (Lean `Moves.below`), by what [`escape`] asks of its kind, where the holder signs for the
+/// instance ([`Instance::name`]). A treasury there is paid one update, and what that does not release stays. A Solana account there is not paid by this
+/// ([`Instance::account`]): one that came down goes home with its data ([`crate::crossing::ESCAPE`]). Data, in the instruction or in an account ([`brought`]):
+/// [`Instance::read`]'s, [`Instance::account`]'s, and what [`escape`] has after the opening. Accounts: payer (signer), vault, the record of what left the instance
+/// ([`Went`]), the record of the places paid below it, the recipient, system program, the account that has what is not in the instruction; and the run that read a
+/// one-time signature, or the instructions sysvar.
 #[inline(never)]
 fn escape_below(id: &Address, a: &mut [AccountView], data: &[u8]) -> ProgramResult {
     let [payer, vault, port, places, to, system, from, shown @ ..] = a else { return Err(BAD) };

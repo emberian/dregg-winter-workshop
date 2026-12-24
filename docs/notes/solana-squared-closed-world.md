@@ -67,7 +67,7 @@ function does. There is no model for the search. `Ledger` steps by `apply`. `Vau
 | the Rust vault before `844b0ad46` | eight deposits at once, or one message where the settler does not bring L1 the claim it leaves, and nothing settles any more |
 | both vaults with a gap between entries | the deposits stop nobody, in 6 rounds. A message stopped the Lean one, whose `CHECK_SETTLE` took no claims; it does since `5f4fde76e`, and the search has not been run on it again |
 | both vaults to their end (`ClosedWorld/Ends`), over the kernel's ledger and an instance on it: people send, post, pay and take out, an account crosses, goes on into the instance and comes home by every way; and each of the vault's instructions with each of its accounts another. In each state a copy is frozen and drained, and everybody must have what is due | nothing, in 415 random lives of 7,352 steps in all. Each of three faults planted in the Lean program is found within a minute |
-| an agent without a key (`SovereignAgent.step`), among people who write, pay, cut, crank, collect and wait | nothing in the rule in 5 actions, with either kind of mind; a run for each of six planted faults (`veil/ClosedWorld/SovereignAgent.lean`) |
+| an agent without a key (`SovereignAgent.step`), among people who write, pay, cut, crank, collect, answer its calls and wait | nothing in the rule in 5 actions, with a mind of each kind and with one that asks for a call twice; a run for each of eight planted faults (`veil/ClosedWorld/SovereignAgent.lean`) |
 
 A search finds things. That it found nothing says nothing of what is deeper, or of actions it was not given.
 
@@ -84,9 +84,11 @@ hand over the definitions, and the handlers' by running the program's text on sy
   it is `SolanaLift.WalletSigns`, of the runtime's specification; it is not joined to `Agreed.program` yet.
 * **Accounts that stay in a frozen vault.** The model pays a shielded account's notes, each by a spend of it and once (`WindOut.Moves.note`,
   `NotesOut.a_frozen_vault_pays_every_note`, on `ShieldedFrozenExit`), and the accounts of an instance below that were made there (`Moves.below`); accounts that came
-  down from Solana go home (`Moves.home`). The Rust program pays an account that was made below (`ESCAPE_BELOW`, `bridge.rs` `escape_below`): whole and once, by what
-  its kind asks, where its holder signs for the instance. A treasury there is paid one update, and an account under a book's key there stays. The program that Lean
-  writes has no instruction for an account below, and neither program has those for a note yet, so these stay until it does. No statement
+  down from Solana go home (`Moves.home`). The Rust program pays an account of a key below (`ESCAPE_BELOW`, `bridge.rs` `escape_below`): whole and once, by what
+  its kind asks, where its holder signs for the instance. A treasury there is paid one update, and an account under a book's key there stays. So does a Solana
+  account that was made below: `Moves.home` marks the place of an account that went home, so that it is not paid again as one made there, and neither program's
+  way home leaves that mark yet (the two are tested to write the same bytes). The program that Lean writes has no instruction for an account below, and neither
+  program has those for a note yet, so these stay until it does. No statement
   and no program lets out an account under a keyset of ML-DSA devices or under a guarded wallet: L1 checks neither signature. And lamports sent to an address of a key
   (`Config.home`) whose account was not made yet. While the vault lives they are the key's: anybody can make the account, and `create` gives it what waits there. A frozen vault takes no action of the ledger. The
   record there looks like a Solana account's, so `ESCAPE` pays it at that address, where nobody can sign, and whoever likes can send that. So the rule is: *lamports at an address of a key are the key's, made or

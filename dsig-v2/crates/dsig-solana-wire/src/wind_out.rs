@@ -23,9 +23,11 @@
 //! not deposit to one in a vault that L1 checks.
 //!
 //! **An account of an instance below** ([`Instance`], Lean `Moves.below`): the ledger has an account whose commitment is the root of another ledger of this
-//! shape, and holds lamports for it. An account that was made there leaves whole, once, by what its kind asks above, where what its holder signs names the
+//! shape, and holds lamports for it. An account of a key there leaves whole, once, by what its kind asks above, where what its holder signs names the
 //! instance ([`crate::crossing::name_below`]) and not the vault. It is paid out of what the ledger holds for the instance, as all that leaves the instance is.
-//! A treasury there has one update, and a book's account none. One that came down from Solana goes home ([`crate::crossing::ESCAPE`]).
+//! A treasury there has one update, and a book's account none. A Solana account there that came down goes home ([`crate::crossing::ESCAPE`]); one that was
+//! made there stays for now. The model has the place of an account that went home marked, so that it is not paid again as one made there (`Moves.home`'s
+//! `new`), and the programs' way home leaves no such mark yet.
 
 use crate::claim_run::{Key, Reader, Refused, bytes, canon, canon_digest, cell, dg, program_vk, proves, signer_vk, vault_vk};
 use crate::crossing::name_below;
@@ -218,12 +220,13 @@ impl Instance {
         name_below(of, bytes(&self.key))
     }
 
-    /// An account of its ledger, in the state where `went` says it stands: the settled one, or where proofs moved it since the freeze. Data: how many entries
-    /// it had taken in, then [`Escape::read`]'s. A leg by a proof names the ledger it is of, and an account here is of the one below.
+    /// An account of a key of its ledger, in the state where `went` says it stands: the settled one, or where proofs moved it since the freeze. Data: how many
+    /// entries it had taken in, then [`Escape::read`]'s. A leg by a proof names the ledger it is of, and an account here is of the one below. A Solana account
+    /// is paid at its address, and an address that came down and went home would be paid again.
     pub fn account(&self, went: &Went, r: &mut Reader<'_>) -> Result<Escape, Refused> {
         let inbox = r.u64()?;
         let e = Escape::read(&wide(&went.stands(&self.commitment)), inbox, r)?;
-        if e.by == PROVED { Err(Refused::Rule) } else { Ok(e) }
+        if matches!(e.by, PROVED | SELF) { Err(Refused::Rule) } else { Ok(e) }
     }
 }
 
@@ -407,6 +410,11 @@ mod tests {
         // Another count of entries is another state, and a proof of the account itself would be of the ledger below.
         assert_eq!(open(&Went::default(), 2, &below), Err(Refused::Account));
         assert_eq!(open(&Went::default(), 3, &[&[PROVED][..], &below[1..]].concat()), Err(Refused::Rule));
+        // A Solana account opens under the vault's own state, and not as an account of an instance.
+        let (d, s) = state(SELF, [[9, 1, 1, 1], [2; 4], [1, 50, 0, 0], ZERO, ZERO, ZERO]);
+        let has = Instance { commitment: root(&s), ..inst };
+        assert_eq!(Escape::read(&s, 3, &mut Reader(&d)).map(|e| e.lamports), Ok(50));
+        assert_eq!(has.account(&Went::default(), &mut Reader(&[&3u64.to_le_bytes()[..], &d].concat())), Err(Refused::Rule));
         // Proofs moved the instance on since the freeze: it is where they left it, and not in the settled state any more.
         let went = Went { legs: 1, commitment: root(&moved), ..Went::default() };
         assert_eq!(open(&went, 3, &later).map(|e| e.lamports), Ok(45));

@@ -40,7 +40,7 @@
 //!   has settled for the lease and [`V_WIND_SLOTS`] more, anybody may freeze it, for good. Nothing is deposited or settled after that. The
 //!   deposits no batch took go back ([`RECLAIM`]), the exits of settled batches are claimed as before, and each account's lamports leave
 //!   with a path to it under the settled state ([`ESCAPE`], [`crate::wind_out`]): all at once, but a treasury's by updates its floor allows.
-//!   An account of an instance below the ledger leaves by a path under that instance's state ([`ESCAPE_BELOW`]).
+//!   An account of a key of an instance below the ledger leaves by a path under that instance's state ([`ESCAPE_BELOW`]).
 
 use crate::keccak::{Digest, Keccak256Oracle};
 use crate::ledger_run::{Crossing, Dg, bytes};
@@ -107,7 +107,7 @@ pub const RECLAIM: u8 = 61;
 pub const ESCAPE: u8 = 62;
 /// Begin to read the one-time signature of the holder of an account on where its lamports go.
 pub const ESCAPE_CONSENT: u8 = 63;
-/// Pay an account of an instance below the ledger of a frozen vault ([`crate::wind_out::Instance`]).
+/// Pay an account of a key of an instance below the ledger of a frozen vault ([`crate::wind_out::Instance`]).
 pub const ESCAPE_BELOW: u8 = 83;
 
 /// Close the record of a deposit that a batch took in, for whoever paid for it.
@@ -128,7 +128,7 @@ pub const VAULT_SEED: &[u8; 8] = b"SSQVAULT";
 pub const DEPOSIT_SEED: &[u8; 8] = b"SSQDEPST";
 pub const BATCH_SEED: &[u8; 8] = b"SSQBATCH";
 /// The places of the ledger whose Solana accounts have left a frozen vault, 2,048 to a record, at `[ESCAPE_SEED, vault, place >> 11]`; and the places of an instance
-/// below it whose accounts have, of whatever kind, at `[ESCAPE_SEED, the instance's name, place >> 11]` ([`crate::crossing::name_below`]).
+/// below it whose accounts of keys have ([`ESCAPE_BELOW`]), at `[ESCAPE_SEED, the instance's name, place >> 11]` ([`crate::crossing::name_below`]).
 pub const ESCAPE_SEED: &[u8; 8] = b"SSQESCAP";
 pub const ESCAPE_BITS: u32 = 11;
 pub const ESCAPE_LEN: usize = 8 + (1 << ESCAPE_BITS) / 8;

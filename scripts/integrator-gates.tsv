@@ -465,7 +465,7 @@ fi-demo	solana-squared-node	lib	-	front::tests faucet::tests confine::tests	ligh
 ssq-crossing	panzk-zkvm	test:solana_squared_crossing	-	the_deployed it_gives a_program an_account a_holder_makes the_rent a_search token	light	-	--nocapture
 ssq-lean-vault	path:dsig-v2/crates/crossing-counter-sbf	test:lean_vault	-	life:: lifecycle:: settle:: orders:: sealed:: crossing:: mutants::	light	SOLANA_SQUARED_SBF_SO=/home/ember/mdpool/dww-integ/sbf/current/solana_squared_sbf_last_proof.so	--nocapture
 ssq-crossing	path:dsig-v2/crates/crossing-counter-sbf	test:on_solana	-	tokens:: a_program_that_looks down_and_home a_dead_instance an_instance_is an_address	light	SOLANA_SQUARED_SBF_SO=/home/ember/mdpool/dww-integ/sbf/current/solana_squared_sbf.so	--nocapture
-ssq-below	path:dsig-v2/crates/crossing-counter-sbf	test:on_solana	-	an_account_made_below an_account_that_came_down	light	SOLANA_SQUARED_SBF_SO=/home/ember/mdpool/dww-integ/sbf/current/solana_squared_sbf.so	--nocapture
+ssq-below	path:dsig-v2/crates/crossing-counter-sbf	test:on_solana	-	an_account_of_a_key_below a_solana_account_below	light	SOLANA_SQUARED_SBF_SO=/home/ember/mdpool/dww-integ/sbf/current/solana_squared_sbf.so	--nocapture
 ssq-crossing	dsig-solana-wire	lib	std	crossing::	light	-	-
 fission-venues	panzk-zkvm	lib	-	solana_squared::fission_clmm:: solana_squared::fission_lob::	light	-	-
 fission-venues	panzk-zkvm	test:solana_squared_venues	-	shielded_notes_trade a_quote_is_of	light	-	-
@@ -528,3 +528,4 @@ fable-pool5-notes-out	dsig-solana-wire	lib	std	note_out::	light	-	-
 fable-pool5-notes-out	panzk-zkvm	lib	-	a_frozen_vault_reads_what_the_account_shows the_vault_tiles_epochs_as_the_account_does the_blocks_of_level_zero_hold_what_the_active_sets_hold a_part_answers_and_changes_as_the_whole	light	-	-
 fable-pool5-notes-out	panzk-zkvm	lib	-	a_note_is_proved_for_the_verifier_on_solana	heavy	-	--nocapture
 fable-pool5-notes-out	panzk-zkvm	test:solana_squared_e2e	-	notes_leave_the_frozen_vault	heavy	-	--nocapture
+tachyon-routed	panzk-zkvm	lib	-	solana_squared::routed_nullifiers::hiding	light	-	--nocapture

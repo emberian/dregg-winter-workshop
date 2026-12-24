@@ -246,8 +246,7 @@ impl<'a> System<'a> {
 
 /// Instances below the vault's own that an account is followed into in one transaction, which has units for five openings. The first is an account of the vault's ledger, and what
 /// leaves by it is counted where all that leaves that account is ([`crate::bridge_vault::WENT_SEED`]); what was paid out of one further down since the freeze, at `[PORT_SEED, vault,
-/// its name]` ([`Below`]). The account's place in the first is marked where the places of the accounts that were made there are ([`crate::bridge_vault::ESCAPE_SEED`]): it leaves
-/// that instance once, by going home or as one of those ([`crate::bridge_vault::ESCAPE_BELOW`]).
+/// its name]` ([`Below`]).
 pub const MAX_BELOW: usize = 2;
 pub const PORT_SEED: &[u8; 8] = b"SSQPORTS";
 pub const PORT_LEN: usize = 16;
