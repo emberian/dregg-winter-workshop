@@ -7,12 +7,12 @@
 //!
 //! `<number>.orders` is what became of the batch's sealed orders ([`super::standing`]), which this node checked when it wrote it. It stays.
 
-use std::fs::{self, File};
-use std::io::Write as _;
+use std::fs;
 use std::path::{Path, PathBuf};
 
 use super::Strip;
 use super::standing::Course;
+use crate::durable::replace;
 use crate::l1_shown::Shown;
 #[cfg(test)]
 use crate::l1_shown::Call;
@@ -64,14 +64,7 @@ impl Shelf {
 
     fn write(&self, path: &Path, bytes: &[u8]) -> Result<(), String> {
         let new = path.with_extension("new");
-        let put = || {
-            let mut f = File::create(&new)?;
-            f.write_all(bytes)?;
-            f.sync_all()?;
-            fs::rename(&new, path)?;
-            File::open(&self.dir)?.sync_all()
-        };
-        put().map_err(|e: std::io::Error| format!("{}: {e}", path.display()))
+        replace(path, &new, bytes).map_err(|e| format!("{}: {e}", path.display()))
     }
 
     /// Keep a checked batch, with its state when it has one.

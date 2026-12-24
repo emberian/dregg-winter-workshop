@@ -48,6 +48,7 @@ use super::finals::Weights;
 use super::{KEPT, why};
 use crate::book::PublicPart;
 use crate::config::decode_hex_exact;
+use crate::durable::replace;
 use crate::l1::{EpochTable, L1VaultSnapshot, table_of};
 use crate::wire::{BinReader, BinWriter, decode_blind_cert, encode_blind_cert};
 
@@ -440,13 +441,7 @@ impl Chain {
     }
 
     fn write(&self, to: &Path, bytes: &[u8]) -> Result<(), String> {
-        let tmp = self.dir.join("new");
-        let write = || {
-            std::fs::write(&tmp, bytes)?;
-            std::fs::File::open(&tmp)?.sync_all()?;
-            std::fs::rename(&tmp, to)
-        };
-        write().map_err(|e| format!("{}: {e}", to.display()))
+        replace(to, &self.dir.join("new"), bytes).map_err(|e| format!("{}: {e}", to.display()))
     }
 
     fn push(&mut self, b: Block) {
@@ -630,8 +625,7 @@ impl Chain {
             w.u32(were.len() as u32);
             were.iter().for_each(|v| put(&mut w, v));
         }
-        let new = self.dir.join("new-voters");
-        std::fs::write(&new, w.finish()).and_then(|()| std::fs::rename(&new, self.voters_file())).map_err(|e| format!("{}: {e}", self.voters_file().display()))
+        replace(&self.voters_file(), &self.dir.join("new-voters"), &w.finish()).map_err(|e| format!("{}: {e}", self.voters_file().display()))
     }
 
     fn read_voters(b: &[u8]) -> Option<(BTreeMap<u64, Weights>, BTreeMap<u64, Vec<Weights>>)> {
@@ -665,8 +659,7 @@ impl Chain {
                 w.u64(s);
             }
         }
-        let new = self.dir.join("new-stakes");
-        std::fs::write(&new, w.finish()).and_then(|()| std::fs::rename(&new, self.stakes_file())).map_err(|e| format!("{}: {e}", self.stakes_file().display()))
+        replace(&self.stakes_file(), &self.dir.join("new-stakes"), &w.finish()).map_err(|e| format!("{}: {e}", self.stakes_file().display()))
     }
 
     fn read_stakes(b: &[u8]) -> Option<BTreeMap<u64, Table>> {
@@ -1356,12 +1349,7 @@ impl Chain {
     /// restart, it draws in no slot up to this one again.
     pub fn signs(&self, slot: u64) -> Result<(), String> {
         let (new, to) = (self.dir.join("new-signed"), self.signed_file());
-        let write = || {
-            std::fs::write(&new, slot.to_le_bytes())?;
-            std::fs::File::open(&new)?.sync_all()?;
-            std::fs::rename(&new, &to)
-        };
-        write().map_err(|e| format!("{}: {e}", to.display()))
+        replace(&to, &new, &slot.to_le_bytes()).map_err(|e| format!("{}: {e}", to.display()))
     }
 
     /// The last slot this producer signed a block of.

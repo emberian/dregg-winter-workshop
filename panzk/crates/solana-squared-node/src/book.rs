@@ -454,8 +454,7 @@ impl Env {
                 w.bytes(cert);
                 let tmp = path.with_extension("tmp");
                 std::fs::create_dir_all(&self.admissions)
-                    .and_then(|()| std::fs::write(&tmp, w.finish()))
-                    .and_then(|()| std::fs::rename(&tmp, &path))
+                    .and_then(|()| crate::durable::replace(&path, &tmp, &w.finish()))
                     .map_err(|e| format!("{}: {e}", path.display()))?;
             }
         }

@@ -70,6 +70,16 @@ pub fn forget(path: &Path) -> io::Result<()> {
     sync_dir(path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new(".")))
 }
 
+/// Replace a file that has no secret, or make it: whenever the machine stops it is the old one or the new one, whole, and once this has returned the new one. `new` is a name in the same
+/// directory that nothing else uses.
+pub fn replace(path: &Path, new: &Path, bytes: &[u8]) -> io::Result<()> {
+    let mut f = File::create(new)?;
+    f.write_all(bytes)?;
+    f.sync_all()?;
+    fs::rename(new, path)?;
+    sync_dir(path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new(".")))
+}
+
 /// Get rid of the second name `old` that a `put` which was stopped has left. Where it is still a name of the record itself, writing over it would be writing over the record.
 fn reclaim(live: &Path, old: &Path) -> io::Result<()> {
     let Some(was) = there(fs::metadata(old))? else { return Ok(()) };

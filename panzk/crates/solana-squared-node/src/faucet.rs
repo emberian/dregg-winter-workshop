@@ -118,6 +118,13 @@ impl Paid {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
             Err(e) => return Err(format!("{}: {e}", path.display())),
         };
+        // A line is whole and on the disk before its payment is made. One without its end was being written when the machine stopped, and nobody was paid for it.
+        let whole = text.rfind('\n').map_or(0, |i| i + 1);
+        if whole < text.len() {
+            let cut = || OpenOptions::new().write(true).open(path).and_then(|f| f.set_len(whole as u64).and_then(|()| f.sync_all()));
+            cut().map_err(|e| format!("{}: {e}", path.display()))?;
+        }
+        let text = &text[..whole];
         let mut to = HashMap::new();
         for l in text.lines() {
             let (at, who) = l.split_once(' ').ok_or_else(|| format!("{}: a line that is no payment", path.display()))?;
@@ -453,6 +460,13 @@ mod tests {
         assert_eq!(p.left(2, 1_006), 1);
         p.begin([2; 32], 2, 1_007).unwrap();
         p.begin([3; 32], 2, 1_000 + DAY).unwrap();
+        // The machine stopped while a payment was written down.
+        let kept = std::fs::read(&path).unwrap();
+        for cut in [&b"17 0a0b"[..], &[0; 40]] {
+            std::fs::write(&path, [&kept[..], cut].concat()).unwrap();
+            let mut p = Paid::open(&path).unwrap();
+            assert!(p.begin([1; 32], 9, 1_008 + DAY).is_err() && std::fs::read(&path).unwrap() == kept);
+        }
         std::fs::write(&path, "nonsense\n").unwrap();
         assert!(Paid::open(&path).is_err());
     }

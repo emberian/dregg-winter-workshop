@@ -2,7 +2,8 @@
 //! The write-ahead log of a sequencer or a member of the committee.
 //!
 //! A promise, a vote, a release of ticket keys or a signature is on the disk before it is sent, so a node that starts again never contradicts what it said. What a
-//! crash left of a record at the end is cut off; damage before the end is an error. One process at a time has the log.
+//! crash left of a record at the end is cut off, also where the file has its new length and zeros for what did not arrive; damage before the end is an error. One process at a
+//! time has the log. That it reads whatever a power cut left of the last append, and has every record before it, is `reads_after_a_power_cut` in Lean's `NodeLog`.
 
 use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
@@ -442,6 +443,24 @@ impl ReplayState {
 }
 
 /// The whole records at the start of a log, and where they end: what follows was being written when the node went down.
+/// Whether a whole frame of a later number than `seq` begins somewhere after the first byte of `rem`. Each append is durable before the next begins, so then what is before it was whole
+/// once, and is damaged. It is asked only of what would be an error otherwise: a stranger's bytes are in the frames and the checksum has no key, so somebody can have such a frame inside an
+/// unfinished one.
+fn goes_on(rem: &[u8], seq: u64) -> bool {
+    let whole = |b: &[u8]| {
+        let Some(h) = b.get(..FRAME_HEADER_BYTES) else { return false };
+        let (len, n) = (u32::from_le_bytes(h[4..8].try_into().expect("4 bytes")) as usize, u64::from_le_bytes(h[8..16].try_into().expect("8 bytes")));
+        n > seq && b.get(FRAME_HEADER_BYTES..FRAME_HEADER_BYTES + len).is_some_and(|p| frame_checksum(n, p) == h[16..24])
+    };
+    (1..rem.len()).any(|i| rem[i..].starts_with(&FRAME_MAGIC) && whole(&rem[i..]))
+}
+
+/// Whether the header `h` is one of which a part did not arrive: there are zeros at its beginning or in all of its checksum.
+fn holed(h: &[u8]) -> bool {
+    h[0] == 0 || h[16..FRAME_HEADER_BYTES] == [0; 8]
+}
+
+/// The records of a log, and where the last whole one ends.
 fn scan(raw: &[u8]) -> Result<(Vec<WalRecord>, usize), WalError> {
     let mut records = Vec::new();
     let mut offset = 0usize;
@@ -454,6 +473,9 @@ fn scan(raw: &[u8]) -> Result<(Vec<WalRecord>, usize), WalError> {
             break;
         }
         if rem[..4] != FRAME_MAGIC {
+            if holed(rem) && !goes_on(rem, expected_seq) {
+                break;
+            }
             return Err(WalError::Corrupt {
                 offset: offset as u64,
                 reason: format!("bad frame magic {:02x?}", &rem[..4]),
@@ -477,7 +499,7 @@ fn scan(raw: &[u8]) -> Result<(Vec<WalRecord>, usize), WalError> {
         if frame_checksum(seq, payload) != tag {
             // If this is the very last frame in the file, treat a checksum mismatch at tail as a torn write
             // during crash before `fsync` completed; mid-file corruption is a hard error.
-            if offset + FRAME_HEADER_BYTES + len == raw.len() {
+            if offset + FRAME_HEADER_BYTES + len == raw.len() || holed(rem) && !goes_on(rem, expected_seq) {
                 break;
             }
             return Err(WalError::Corrupt {
@@ -802,5 +824,39 @@ mod tests {
         mid_corrupt[FRAME_HEADER_BYTES + 2] ^= 0x01;
         fs::write(&wal_path, &mid_corrupt).unwrap();
         assert!(matches!(Wal::open(tmp.path()), Err(WalError::Corrupt { .. })));
+    }
+
+    /// A filesystem may give a file its new length before its data: whatever part of the last append did not arrive, the log opens with what was there before it.
+    #[test]
+    fn what_a_power_cut_left_as_zeros_is_cut_off() {
+        let dir = tempfile::tempdir().unwrap();
+        let all = sample_records();
+        let (mut wal, _) = Wal::open(dir.path()).unwrap();
+        all[..5].iter().for_each(|r| drop(wal.append(r).unwrap()));
+        let path = wal.path().to_path_buf();
+        let before = fs::read(&path).unwrap().len();
+        wal.append(&all[5]).unwrap();
+        drop(wal);
+        let whole = fs::read(&path).unwrap();
+        let opens = |b: &[u8]| {
+            fs::write(&path, b).unwrap();
+            Wal::open(dir.path()).map(|w| w.1)
+        };
+        for at in before..whole.len() {
+            // What is before `at` is there and the rest is not; and the other way round.
+            for lost in [at..whole.len(), before..at] {
+                let mut b = whole.clone();
+                b[lost.clone()].fill(0);
+                let want = if b == whole { &all[..] } else { &all[..5] };
+                assert_eq!(opens(&b).unwrap(), want, "{lost:?}");
+            }
+        }
+        assert_eq!(opens(&[&whole[..], &[0; 4_096]].concat()).unwrap(), all);
+        // Zeros in the middle are damage: what was said after them is there.
+        for lost in [0..4, 0..FRAME_HEADER_BYTES, 16..FRAME_HEADER_BYTES, 0..before] {
+            let mut b = whole.clone();
+            b[lost.clone()].fill(0);
+            assert!(matches!(opens(&b), Err(WalError::Corrupt { .. })), "{lost:?}");
+        }
     }
 }

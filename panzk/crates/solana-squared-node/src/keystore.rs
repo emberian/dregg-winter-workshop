@@ -76,12 +76,7 @@ impl Disk for FileDisk {
 
 /// Replace a public file: a temporary beside it, made durable, renamed over it, and the directory made durable.
 fn replace(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    let tmp = path.with_extension("tmp");
-    let mut f = File::create(&tmp)?;
-    io::Write::write_all(&mut f, bytes)?;
-    f.sync_all()?;
-    fs::rename(&tmp, path)?;
-    File::open(path.parent().ok_or_else(|| refused("a file with no directory"))?)?.sync_all()
+    crate::durable::replace(path, &path.with_extension("tmp"), bytes)
 }
 
 fn roots_of(bytes: &[u8]) -> Option<Vec<Root>> {

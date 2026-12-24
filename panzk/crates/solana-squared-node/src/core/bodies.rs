@@ -11,6 +11,7 @@ use panzk_zkvm::solana_squared::batch::Availability;
 use panzk_zkvm::solana_squared::blind_seq::BlindBatch;
 
 use crate::book::unhex;
+use crate::durable::replace;
 use crate::wire::{BinReader, BinWriter, BodyWire, decode_availability, decode_blind_batch, encode_availability, encode_blind_batch};
 
 /// A blind batch with the opening of its ciphertexts and its public part.
@@ -90,12 +91,7 @@ impl Bodies {
             return Ok(());
         }
         let (new, to) = (self.dir.join("new"), self.file(&root));
-        let write = || {
-            std::fs::write(&new, b.to_bytes())?;
-            std::fs::File::open(&new)?.sync_all()?;
-            std::fs::rename(&new, &to)
-        };
-        write().map_err(|e| format!("{}: {e}", to.display()))?;
+        replace(&to, &new, &b.to_bytes()).map_err(|e| format!("{}: {e}", to.display()))?;
         self.of.insert(root, b);
         Ok(())
     }

@@ -39,8 +39,7 @@ impl Proofs {
         let (at, new) = (self.dir.join(process), self.dir.join(format!("{process}.new")));
         let put = || {
             fs::create_dir_all(&self.dir)?;
-            fs::write(&new, bytes)?;
-            fs::rename(&new, &at)
+            crate::durable::replace(&at, &new, bytes)
         };
         put().map_err(|e: std::io::Error| format!("{}: {e}", at.display()))
     }
