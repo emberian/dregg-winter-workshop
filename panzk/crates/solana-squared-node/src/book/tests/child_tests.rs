@@ -69,6 +69,7 @@ fn an_account_goes_into_a_child_and_comes_home_without_its_operator() {
     let sent = |n: u64| vec![(COUNTERS, counted(n))];
     assert!(settles(&t, &kept, down.clone(), sent(6), vec![]).is_err(), "other data than what goes down");
     assert!(settles(&t, &kept, down.clone(), sent(5), vec![signed(message(&chain, 0, &hers, &[count(4)]), &alice)]).is_err(), "a message for the ledger above");
+    assert!(settles(&t, &kept, down.clone(), sent(5), vec![SignedMessage { signatures_hex: down.signatures_hex.clone(), ..four.clone() }]).is_err(), "a signature of another message");
     let (action, kept) = settles(&t, &kept, down.clone(), sent(5), vec![four.clone()]).unwrap();
     // A batch whose messages are not the proof's.
     let MempoolAction::SettleChild { child, above, arrivals, batch_hex, .. } = action.clone() else { unreachable!() };

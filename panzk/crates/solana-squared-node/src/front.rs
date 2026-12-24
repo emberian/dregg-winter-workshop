@@ -183,8 +183,8 @@ fn acts(path: &str, body: &[u8]) -> Result<(), &'static str> {
             _ => Err("not an action that this network takes from outside"),
         },
         "/improve" => match serde_json::from_slice::<Kind>(body) {
-            Ok(k) if matches!(k.kind.as_str(), "bounty_improve" | "agile_create" | "agile_move") => Ok(()),
-            _ => Err("nothing here that has a certificate"),
+            Ok(k) if matches!(k.kind.as_str(), "bounty_improve" | "agile_create" | "agile_move" | "settle_child") => Ok(()),
+            _ => Err("nothing here that has a certificate or a proof"),
         },
         _ => Err("no such thing here"),
     }
@@ -479,6 +479,8 @@ impl Front {
                 };
                 let what = match path {
                     "/quote" | "/markets/quote" => What::Look,
+                    // It costs the network nothing: the two networks of a swap are the demonstration's own.
+                    p if p.starts_with("/layers/swaps") => What::Look,
                     "/names/ask" => What::Query,
                     KEY => What::Key,
                     "/credentials/enroll" | "/credentials/claim" => What::Faucet,
@@ -714,6 +716,8 @@ mod tests {
         assert!(["/layers/trips", "/layers/orders", "/layers/trips/0123456789abcdef/vanish", "/layers/orders/0123456789abcdef/fill"].iter().all(|p| acts(p, b"").is_ok()));
         // A certificate has a way of its own, and nothing else does.
         assert!(acts("/improve", br#"{"kind":"bounty_improve"}"#).is_ok() && acts("/improve/check", b"{}").is_ok());
+        // Anybody may bring an account home out of a child, by a batch with its proof.
+        assert!(acts("/improve", br#"{"kind":"settle_child"}"#).is_ok() && acts("/submit", br#"{"kind":"settle_child"}"#).is_err());
         assert!(acts("/improve", br#"{"kind":"agile_create"}"#).is_ok() && acts("/verifier/check", b"{}").is_ok() && acts("/submit", br#"{"kind":"agile_create"}"#).is_err());
         assert!(acts("/improve", br#"{"kind":"transfer_or_exit"}"#).is_err() && acts("/submit", br#"{"kind":"bounty_improve"}"#).is_err());
         assert!(looks("/agents") && looks(&format!("/light/agent/{}", "ab".repeat(32))) && !looks("/light/agent/1"));

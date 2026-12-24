@@ -18,7 +18,8 @@ use dsig_solana_wire::crossing::marked;
 use dsig_solana_wire::ledger_run::{ACCOUNT, Crossing, VALUE};
 use panzk_zkvm::solana_slot::account_proof::AccountInfoSnapshot;
 use panzk_zkvm::solana_slot::partial_zk::SYSTEM_PROGRAM_ID;
-use panzk_zkvm::solana_squared::evidence::{Aside, Chain, Proof, StepChain, VkDesc, bridged_with, ledger_accounts};
+use panzk_zkvm::solana_squared::evidence::{Aside, Chain, Proof, StepChain, VkDesc, bridged_with, ledger_accounts, message_accounts};
+use panzk_zkvm::solana_squared::operator::signed_by;
 use panzk_zkvm::solana_squared::step::claims::{ClaimBundle, key_of, solana_run, vk_of};
 use panzk_zkvm::solana_squared::step::{Batch, BatchZk, Ledger, Root, home_of, narrow, wide};
 use panzk_zkvm::solana_squared::{Account, Digest, NATIVE, net};
@@ -126,6 +127,14 @@ impl Kept {
     /// Do the messages `calls` of `c`, in the state that `batch` is in.
     fn run(&mut self, c: &Child, batch: &mut Batch, call: &SignedMessage) -> Result<(Proof, BTreeMap<Address, Brought>), String> {
         let (message, signatures) = call.read()?;
+        // Whoever checks the batch asks this again. A collector that did not would put into it what never settles.
+        if !c.chain.names(&message) {
+            return Err("a message for another ledger".into());
+        }
+        let signers = message_accounts(&message)?;
+        if signatures.len() != usize::from(message[0]) || !signers.iter().zip(&signatures).all(|(k, s)| signed_by(k, &message, s)) {
+            return Err("a signature of the message".into());
+        }
         let (mut before, mut aside) = (Vec::new(), Aside::default());
         for k in ledger_accounts(&c.chain, &message, &[])? {
             before.extend(self.image(batch.ledger(), &k)?);
