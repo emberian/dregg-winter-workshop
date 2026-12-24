@@ -705,6 +705,7 @@ tee	dragons-breath-condenser	lib	-	tee_triad::	light	-	-
 tee	dragons-breath-wasm	lib	-	triad	light	-	-
 identity	dregg-id	lib	-	-	light	-	-
 identity	dregg-id	test:kat_and_parity	-	-	light	-	-
+identity	dregg-id	test:adversarial_and_protocol	-	-	light	-	-
 generic-verifier	panzk-zkvm	lib	-	solana_squared::step::last_wire::tests::one_verifier_reads	light	-	--nocapture
 generic-verifier	panzk-zkvm	lib	-	solana_squared::step::last_wire::tests::what_a_verified_proof_costs	heavy	-	--nocapture --ignored
 census	dreggference-node	bin:dreggference-node	-	tests::	light	-	-
