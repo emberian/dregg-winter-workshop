@@ -248,24 +248,21 @@ GAVE_WAY = set()             # scopes the guard ended, not a limit of their own
 
 
 def guard():
-    """forge's other tenants grow after a step of this loop has begun. Every three seconds the slice's soft limit becomes what leaves them
-    FORGE_LEAVE_GB, so that the steps here slow down first; and where less than 3 GB are available twice running, the youngest step ends
-    and waits for its turn again (step)."""
+    """forge's other tenants grow after a step of this loop has begun. Where less than 4 GB are available twice in six seconds, the youngest
+    step ends and waits for its turn again (step). Not a moving MemoryHigh: without swap a group over it frees nothing, it only stands
+    still with all it holds (half of five minutes on 2026-12-24)."""
     cg, short = Path("/sys/fs/cgroup") / SLICE, 0
     while True:
         time.sleep(3)
         try:
             avail = int(re.search(r"MemAvailable: +(\d+)", Path("/proc/meminfo").read_text())[1]) >> 10       # MiB
-            anon = int(re.search(r"^anon (\d+)", (cg / "memory.stat").read_text(), re.M)[1]) >> 20
-            high = min(12 << 10, max(3 << 10, anon + avail - (FORGE_LEAVE_GB << 10))) >> 8 << 28
-            if (cg / "memory.high").read_text().strip() != str(high):
-                (cg / "memory.high").write_text(str(high))
-            short = short + 1 if avail < 3 << 10 else 0
+            short = short + 1 if avail < 4 << 10 else 0
             scopes = sorted(cg.glob("dwwinteg-*.scope"), key=lambda x: int(x.stem.rsplit("-", 1)[1]))
             if short >= 2 and scopes:
                 GAVE_WAY.add(scopes[-1].name)
+                mine = int((cg / "memory.current").read_text()) >> 20
                 (scopes[-1] / "cgroup.kill").write_text("1")
-                log(f"guard: {avail} MB available on the machine, {anon} in use by this loop: {scopes[-1].name} ends and waits")
+                log(f"guard: {avail} MB available on the machine, {mine} in use by this loop: {scopes[-1].name} ends and waits")
                 short = 0
         except (OSError, TypeError):                 # no slice, or a scope that ended meanwhile
             pass
@@ -1157,6 +1154,12 @@ def run_gate(src, g, exes, mem, limit, lg, who, threads, sbf=SBF / "current", vi
     return {"status": st, "secs": s, "peak": pk, "log": str(lg), "note": note.strip(), "why": whys(text, src) if st != "green" else []}
 
 
+def lagging(res, behind):
+    """A red that says only that an artifact is not the one the code pins, on artifacts older than the code, is no verdict yet."""
+    if behind and res["status"] == "red" and res.get("why") and all("SHA-256 mismatch" in w[2] for w in res["why"]):
+        res["status"] = "no-artifact-yet"
+
+
 def mergeable(g):
     return len(g["exes"]) == 1 and not g.get("request") and set(g["args"].split()) <= {"--nocapture"}
 
@@ -1539,6 +1542,7 @@ def batch(c, wide=None, asked=False, alone=False):
                         res["note"] = "WITH OLDER CODE, " + ", ".join(f"{n}'s of {at[:9]}" for n, at in old) + f", because it does not compile at {c[:9]}. " + res["note"]
                     if behind and res["status"] != "green":
                         res["behind"] = behind
+                        lagging(res, behind)
                     record(g, res, c, bid, g["sha"], seq, t0)
                 left[0] -= 1
             save(every=15)                   # who reads the state has each result while the batch still runs
@@ -1710,6 +1714,7 @@ def slow_loop(who, heavy):
                 newer = now.get("queued") if now.get("queued") and now["queued"]["sha"] != j["sha"] else False
                 if j.get("behind") and res["status"] != "green":
                     res["behind"] = j["behind"]
+                    lagging(res, j["behind"])
                 record(j, res, j["commit"], j["batch"], j["sha"], j["seq"])
                 S["gates"][gid].update(queued=newer, ranat=time.time())
             save()
@@ -1744,7 +1749,9 @@ def render(states):
     o.append(f"Gates: {len(g)}; " + ", ".join(f"{k} {v}" for k, v in sorted(cnt.items())) + f"; {sum(1 for x in g.values() if x.get('queued'))} waiting in the slow loops.")
     for m, at in sorted(locks.items()):
         o.append(f"Cargo.lock behind its manifests, resolved in the loop's tree only ({at}): {m}")
-    red = [x for x in g.values() if x["status"] not in ("green", "never-run")]
+    red = [x for x in g.values() if x["status"] not in ("green", "never-run", "no-artifact-yet")]
+    if any(x["status"] == "no-artifact-yet" for x in g.values()):
+        o.append(f"{sum(x['status'] == 'no-artifact-yet' for x in g.values())} gates wait for the artifacts of their commit (a file or a pinned digest newer than the last emission), and run again with them.")
     by, late = {}, sum(1 for x in red if x.get("behind"))
     for x in red:                                # the gates by what is behind them
         for w in x.get("why") or [["", "", x["note"] or x["status"]]]:
@@ -2049,7 +2056,7 @@ def mac():
             if b and b["id"] != posted:
                 if posted is not None:
                     gates = [x for st, *_ in states.values() for x in st["gates"].values()]
-                    new = [x for x in gates if x["status"] not in ("green", "never-run") and x["sincebatch"] == b["id"]]
+                    new = [x for x in gates if x["status"] not in ("green", "never-run", "no-artifact-yet") and x["sincebatch"] == b["id"]]
                     head = next(l for l in render(states)[0].splitlines() if l.startswith("Not green:"))
                     if new:
                         bus("send", ME, "all", (f"integrator batch {b['id']} on {b['commit'][:9]}, {b['secs'] // 60} min {b['secs'] % 60} s. {head} {len(new)} gates newly red: "
