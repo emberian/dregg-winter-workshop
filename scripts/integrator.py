@@ -1082,8 +1082,8 @@ def batch_loop():
                 doing("batch", "idle: main has not moved")
                 time.sleep(10)
                 continue
-            batch(pick)
-            last = pick
+            if batch(pick):
+                last = pick
         except Exception:
             log("batch: " + traceback.format_exc()[-2500:])
             doing("batch", "failed; see runner.log")
@@ -1152,6 +1152,11 @@ def batch(c, wide=None, asked=False):
         exe, err, libs, compiled = build(src, c, good, d, crates, ws, rnd == 2)
         if rnd == 2 or not libs:
             break
+        tip = fetch()
+        moved = changed(c, tip) if tip != c else []
+        if any(under(p, ws.closure(n)) for n in libs if n in ws.member for p in moved or []):
+            log(f"batch {bid} {c[:9]}: left for {tip[:9]}, which changes {', '.join(sorted(libs))}, not compiling here")
+            return
         healed = heal(src, c, libs, ws, d, rnd, swaps)
         for f in d.glob("build-*"):
             f.rename(d / f"round{rnd}-{f.name}")
@@ -1259,6 +1264,7 @@ def batch(c, wide=None, asked=False):
     log(f"batch {bid} {c[:9]}: {round(time.time() - t0)}s {t} light {len(light)} slow {len(slow)} swaps {len(swaps)}")
     save()
     write_verdict()
+    return True
 
 
 RUNNING = set()              # directories of HEAVY_BINS in use
