@@ -357,7 +357,7 @@ def step_once(who, name, cmd, logf, mem, limit, cwd, env, slot, jobs, weight, un
                 STARTED[:] = [x for x in STARTED if time.time() - x[0] < 30]
                 avail, want = available_gb() - sum(gb for _, gb, _ in STARTED), FORGE_LEAVE_GB + own + more
                 top = who in ("batch", "requests")
-                asked = top or who == "tests" and getattr(PRESSING, "on", False)
+                asked = top or getattr(PRESSING, "on", False)
                 if avail >= want and (top or own <= SMALL_GB or not ahead(AHEAD.get(unit, (time.time(),))[0] if asked else None)) and (who != "tests" or len(LIGHT) < LIGHT_JOBS):
                     STARTED.append((time.time(), own, unit))
                     if who == "tests":
@@ -662,7 +662,8 @@ def emit(commit, long=False):
     True when a job of LATER_JOBS is stale and was left for a second call with long=True."""
     src, d = LEAN / "src", LOOP / "logs" / f"emit-{time.strftime('%m%d-%H%M%S')}-{commit[:9]}"
     if tree_gb(ROOT / "target-head") > 8:            # this thread's own target: no cargo works in it now
-        clear_stale(Workspace.of(src, "Cargo.toml", commit).member, [ROOT / "target-head"], 0, 2, 1)
+        ws = Workspace.of(src, "Cargo.toml", commit)
+        clear_stale(ws.member, [ROOT / "target-head"], 0, 2, 1, united=bool(uniting(src, True)), also={t["name"] for i in ws.member.values() for t in ws.pkg[i]["targets"]})
     jobs = art_jobs(src)
     # The emitters of each project that changed since they were last built, or whose list did, one lake call a project.
     prev = S["emitted"] and S["emitted"]["commit"]
@@ -2573,6 +2574,7 @@ def slow_loop(who, heavy):
                 if WANT["gid"] == gid and time.time() < WANT["until"]:
                     WANT["until"] = time.time()
                     (LOOP / "wants.json").unlink(missing_ok=True)
+            PRESSING.on = S["gates"].get(gid, {}).get("status") != "green"
             exes = [str(HEAVY_BINS / j["own"] / Path(x).name) for x in j["exes"]]
             if not j.get("cmd") and (not all(map(os.path.exists, exes)) or sha("".join(map(file_sha, exes))) != j["sha"]):
                 with LOCK:
