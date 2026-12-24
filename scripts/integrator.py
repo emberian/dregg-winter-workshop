@@ -116,8 +116,15 @@ def stored():
         yield
 
 
-def save():
+SAVED = [0.0]
+
+
+def save(every=0):
+    """Write the state, unless that was done less than `every` seconds ago."""
     with LOCK:
+        if time.time() - SAVED[0] < every:
+            return
+        SAVED[0] = time.time()
         t = LOOP / "state.json.new"
         t.write_text(json.dumps(S))
         t.replace(LOOP / "state.json")
@@ -1375,6 +1382,7 @@ def batch(c, wide=None, asked=False, alone=False):
                         res["behind"] = behind
                     record(g, res, c, bid, g["sha"], seq)
                 left[0] -= 1
+            save(every=15)                   # who reads the state has each result while the batch still runs
             doing("batch", f"testing {c[:9]}: {left[0]} of {len(light)} light gates to go, in {len(work)} runs")
     doing("batch", f"testing {c[:9]}: {len(light)} light gates in {len(work)} runs")
     with cf.ThreadPoolExecutor(LIGHT_JOBS) as ex:
