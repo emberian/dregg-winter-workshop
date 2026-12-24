@@ -25,6 +25,7 @@ structure Worlds (T₀ : TxnCtx) (instr : InstrInfo) (regions : Array RegionDesc
   count : T.resizeDelta - tableSum instr regions T = b.resizeDelta - total b
   cap : b.resizeDelta ≤ maxAccountDataAllocsPerTxn
   plain : ∀ (k : Nat) (d : RegionDesc) (r : InputRegion), regions[k]? = some d → b.input[k]? = some r → d.account = none → r.data.size = d.regionSz
+  headers : ∀ (k : Nat) (d : RegionDesc) (r : InputRegion), regions[k]? = some d → b.input[k]? = some r → d.account = none → r.writable = true
   region : ∀ j m h d, j < instr.accounts.size → Fresh instr j → Placed T₀ instr regions j m h d → ∃ (r : InputRegion) (a' : Account), b.input[m + 1]? = some r ∧ T'.accounts[idxOf instr j]? = some a' ∧
     r.writable = (T'.canDataBeChanged instr j).isOk ∧ (r.writable = false → r.data = a'.data) ∧ (acctOf T instr j).data.size ≤ r.data.size
 

@@ -93,7 +93,7 @@ structure Beside (T₀ : TxnCtx) (instr : InstrInfo) (regions : Array RegionDesc
 
 theorem Worlds.step {T₀ T T' : TxnCtx} {instr : InstrInfo} {regions : Array RegionDesc} {metas : Array AccMeta} {amb : Nat → Prop} {a b a' b' : Memory} (K : Known T₀ instr regions metas) {c : Chained regions} {ne : 0 < regions.size}
     (W : Worlds T₀ instr regions amb T T' a b) (g : Grown b b') (d : a'.resizeDelta = a.resizeDelta) (C : Cut (planOf regions c ne) a' b') : Worlds T₀ instr regions amb T T' a' b' := by
-  refine ⟨W.tables, d.trans W.delta, W.count.trans g.tally.symm, ?_, fun k x r' hx hr' no => ?_, fun j m h x hj f p => ?_⟩
+  refine ⟨W.tables, d.trans W.delta, W.count.trans g.tally.symm, ?_, fun k x r' hx hr' no => ?_, fun k x r' hx hr' no => ?_, fun j m h x hj f p => ?_⟩
   · have := g.cap (by have := W.cap; unfold maxAccountDataAllocsPerTxn at this; unfold maxAccountDataGrowthPerTxn accSzMax; omega)
     unfold maxAccountDataGrowthPerTxn accSzMax at this; unfold maxAccountDataAllocsPerTxn; omega
   · have hk : k < b.input.size := by rw [← g.count]; exact (Array.getElem?_eq_some_iff.1 hr').1
@@ -105,6 +105,10 @@ theorem Worlds.step {T₀ T T' : TxnCtx} {instr : InstrInfo} {regions : Array Re
     rcases K.table.of_ k x hx with y | ⟨j, m, h, hj, f, e, p, -⟩
     · rw [y.2.2.2.2] at this; omega
     · rw [p.dataOf.2.1] at no; cases no
+  · have hk : k < b.input.size := by rw [← g.count]; exact (Array.getElem?_eq_some_iff.1 hr').1
+    obtain ⟨r2, e, w, -, -⟩ := g.parts k _ (Array.getElem?_eq_getElem hk)
+    rw [hr'] at e; cases e
+    exact w.trans (W.headers k x _ hx (Array.getElem?_eq_getElem hk) no)
   · obtain ⟨r, x', hr, hx, w, nw, s⟩ := W.region j m h x hj f p
     obtain ⟨r2, e, w2, le, same⟩ := g.parts _ _ hr
     exact ⟨r2, x', e, hx, w2.trans w, fun no => (same (w2.symm.trans no)).trans (nw (w2.symm.trans no)), Nat.le_trans s le⟩
@@ -113,7 +117,7 @@ theorem Tables.returned {L : Nat → Prop} {T T' : TxnCtx} (h : Tables L T T') (
   ⟨h.keys, rfl, h.stack, h.trace, h.current, h.datas, h.size, h.acct⟩
 
 theorem Worlds.returned {T₀ T T' : TxnCtx} {instr : InstrInfo} {regions : Array RegionDesc} {amb : Nat → Prop} {a b : Memory} (W : Worlds T₀ instr regions amb T T' a b) (r : ReturnData) :
-    Worlds T₀ instr regions amb { T with returnData := r } { T' with returnData := r } a b := ⟨W.tables.returned r, W.delta, W.count, W.cap, W.plain, W.region⟩
+    Worlds T₀ instr regions amb { T with returnData := r } { T' with returnData := r } a b := ⟨W.tables.returned r, W.delta, W.count, W.cap, W.plain, W.headers, W.region⟩
 
 /-- **A call that invokes nothing** is the same in both. -/
 theorem call_same {T₀ : TxnCtx} {instr : InstrInfo} {regions : Array RegionDesc} {metas : Array AccMeta} {c : Chained regions} {ne : 0 < regions.size} {amb : Nat → Prop} (K : Known T₀ instr regions metas) (F : Layouts f f') {m m' : MemCfg}
@@ -593,7 +597,7 @@ theorem same_outcome_across_layouts {invoke invoke' : Invoker} {env : ExecEnv} (
       have ia : t.instrAccount? instr j = some x := instrAccount_of hj hx
       refine ⟨_, x, by simp only [Serialized.inputRegions, Array.getElem?_map, p.data, Option.map_some]; rfl, hx, p.dataOf.2.2, ?_⟩
       simp only [p.dataOf.1, p.dataOf.2.1, Option.bind_some, ia, ite_true]
-    refine ⟨⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl, fun k a a' h1 h2 => ?_⟩, rfl, ?_, grew, fun k d r h1 h2 no => ?_, fun j m h d hj f p => ?_⟩
+    refine ⟨⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl, fun k a a' h1 h2 => ?_⟩, rfl, ?_, grew, fun k d r h1 h2 no => ?_, fun k d r h1 h2 no => ?_, fun j m h d hj f p => ?_⟩
     · have h1 : t.accounts[k]? = some a := h1
       have h2 : t.accounts[k]? = some a' := h2
       rw [h1] at h2; cases h2; exact ⟨rfl, rfl, rfl, fun _ => rfl⟩
@@ -625,6 +629,13 @@ theorem same_outcome_across_layouts {invoke invoke' : Invoker} {env : ExecEnv} (
       obtain ⟨hk', e⟩ := Array.getElem?_eq_some_iff.1 h2
       rw [← e, (inputRegions_get sr₂ t instr k hk').2.1, (M.regs k hk).size]
       obtain ⟨_, e⟩ := Array.getElem?_eq_some_iff.1 h1; rw [e]
+    · have h2 : (sr₂.inputRegions t instr)[k]? = some r := h2
+      obtain ⟨hk', e⟩ := Array.getElem?_eq_some_iff.1 h2
+      obtain ⟨_, e'⟩ := Array.getElem?_eq_some_iff.1 h1
+      rw [← e, (inputRegions_get sr₂ t instr k hk').2.2.2, e']
+      rcases T.of_ k d h1 with x | ⟨_, _, _, _, _, _, p, -⟩
+      · exact x.2.2.1
+      · rw [p.dataOf.2.1] at no; cases no
     · obtain ⟨r, a, g1, g2, g3, g4⟩ := there j m h d hj f p
       refine ⟨r, a, g1, g2, g3, fun _ => g4, ?_⟩
       show (acctOf t instr j).data.size ≤ _
