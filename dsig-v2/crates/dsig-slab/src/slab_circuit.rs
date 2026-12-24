@@ -2967,7 +2967,23 @@ pub fn verify_slab_circuit(
     dest: Destination,
     proof: &SlabCircuitProof,
 ) -> Result<(), SlabCircuitError> {
-    verify_slab_circuit_layout(false, circuit, pub_io, context, profile, dest, proof)
+    verify_slab_circuit_layout(false, circuit, pub_io, context, profile, dest, proof, Receivers::Rust)
+}
+
+/// [`verify_slab_circuit`] with its sequence, receivers, product checks, claim batch and bank fold
+/// run by `receivers`. With [`Receivers::Lean`] what runs is `Dsig.Verifier.FlatC.verify` and what it
+/// calls, compiled, which `Dsig.Verifier.FlatCHidEnd.accepts` is about; a plan with lookups or Keccak-f
+/// calls, whose receivers are not compiled Lean, is then refused ([`COMPILED_RECEIVERS`]).
+pub fn verify_slab_circuit_by(
+    circuit: &LoadedSlabCircuit,
+    pub_io: &[u64],
+    context: &[u8],
+    profile: BinZkProfile,
+    dest: Destination,
+    proof: &SlabCircuitProof,
+    receivers: Receivers,
+) -> Result<(), SlabCircuitError> {
+    verify_slab_circuit_layout(false, circuit, pub_io, context, profile, dest, proof, receivers)
 }
 
 /// [`verify_slab_circuit`] over the challenge field `E` ([`prove_slab_circuit_at`]).
@@ -2979,7 +2995,7 @@ pub fn verify_slab_circuit_at<E: MulField>(
     dest: Destination,
     proof: &SlabCircuitProof<E>,
 ) -> Result<(), SlabCircuitError> {
-    verify_slab_circuit_layout(false, circuit, pub_io, context, profile, dest, proof)
+    verify_slab_circuit_layout(false, circuit, pub_io, context, profile, dest, proof, Receivers::Rust)
 }
 
 /// Equivalent to [`verify_slab_circuit`] with [`LoadedSlabCircuit::build_tiled_plan`].
@@ -2992,12 +3008,12 @@ pub fn verify_slab_circuit_tiled(
     dest: Destination,
     proof: &SlabCircuitProof,
 ) -> Result<(), SlabCircuitError> {
-    verify_slab_circuit_layout(true, circuit, pub_io, context, profile, dest, proof)
+    verify_slab_circuit_layout(true, circuit, pub_io, context, profile, dest, proof, Receivers::Rust)
 }
 
 /// [`verify_slab_circuit`] on the instance plan (`tiled` or not). The sequence up to the opening is
-/// the Lean definition `Dsig.Verifier.FlatC.verify` in its hiding ending
-/// ([`verify_hiding_flat`]); a plan with lookups or Keccak-f calls, whose receivers are not
+/// that of the Lean definition `Dsig.Verifier.FlatC.verify` in its hiding ending
+/// ([`verify_hiding_flat`]), run by `receivers`; a plan with lookups or Keccak-f calls, whose receivers are not
 /// compiled Lean, runs the Rust sequence [`verify_hiding_rust`].
 #[allow(clippy::too_many_arguments)]
 fn verify_slab_circuit_layout<E: MulField>(
@@ -3008,6 +3024,7 @@ fn verify_slab_circuit_layout<E: MulField>(
     profile: BinZkProfile,
     dest: Destination,
     proof: &SlabCircuitProof<E>,
+    receivers: Receivers,
 ) -> Result<(), SlabCircuitError> {
     // `DSIG_SLAB_TRACE=1`: the wall time of each stage, by name `verify: <stage>`.
     let mut laps = crate::slab::PhaseTimer::start();
@@ -3021,12 +3038,15 @@ fn verify_slab_circuit_layout<E: MulField>(
     }
     let statement = circuit.statement_bytes(pub_io, context);
     if !plan.shout_cos.is_empty() || !plan.call_cos.is_empty() {
+        if receivers == Receivers::Lean {
+            return Err(SlabCircuitError::Unsupported(COMPILED_RECEIVERS));
+        }
         return verify_hiding_rust(&plan, &statement, profile, dest, proof, None);
     }
     let runs = hiding_runs(&plan, proof)?;
     laps.lap("verify: plan");
-    verify_hiding_flat(&plan.layout, &plan.shapes(), &proof.opening, TRANSCRIPT_TAG, &statement, profile, dest, runs, Receivers::Rust)?;
-    laps.lap("verify: compiled sequence and opening");
+    verify_hiding_flat(&plan.layout, &plan.shapes(), &proof.opening, TRANSCRIPT_TAG, &statement, profile, dest, runs, receivers)?;
+    laps.lap("verify: sequence and opening");
     Ok(())
 }
 
@@ -3398,6 +3418,10 @@ fn prove_transparent_opened(
 /// What a plan at a field other than `GF(2^320)` cannot run yet.
 pub const FIXED_COS: &str = "arx programs, Keccak-f calls and a transparent proof's batched opening run over GF(2^320) only";
 
+/// What a verifier that asks for the compiled receivers cannot take: a plan with receivers that are
+/// not compiled Lean.
+pub const COMPILED_RECEIVERS: &str = "lookups and Keccak-f calls have no receiver compiled from Lean";
+
 /// What a proof with [`ExtraClaims`] cannot have: lookups or Keccak-f calls, whose receivers are
 /// not in the compiled sequence.
 pub const EXTRA_CLAIMS: &str = "extra claims are opened with proofs that have no lookups and no Keccak-f calls";
@@ -3714,7 +3738,7 @@ pub fn verify_slab_circuit_transparent_words_claim(
     dest: Destination,
     proof: &SlabCircuitTransparentProof,
 ) -> Result<crate::slab::Claim, SlabCircuitError> {
-    verify_transparent_at(circuit, pub_io, context, target, dest, proof, true, None)
+    verify_transparent_at(circuit, pub_io, context, target, dest, proof, true, None, Receivers::Rust)
 }
 
 /// [`verify_slab_circuit_transparent`] of a proof finished with `extra`'s claims
@@ -3730,7 +3754,7 @@ pub fn verify_slab_circuit_transparent_with_claims(
     proof: &SlabCircuitTransparentProof,
     extra: Option<&ExtraClaims>,
 ) -> Result<crate::slab::Claim, SlabCircuitError> {
-    verify_transparent_at(circuit, pub_io, context, target, dest, proof, true, extra)
+    verify_transparent_at(circuit, pub_io, context, target, dest, proof, true, extra, Receivers::Rust)
 }
 
 /// [`verify_slab_circuit_transparent`] over the challenge field `E`
@@ -3743,7 +3767,23 @@ pub fn verify_slab_circuit_transparent_at<E: MulField>(
     dest: Destination,
     proof: &SlabCircuitTransparentProof<E>,
 ) -> Result<(), SlabCircuitError> {
-    verify_transparent_at(circuit, pub_io, context, target, dest, proof, true, None).map(|_| ())
+    verify_transparent_at(circuit, pub_io, context, target, dest, proof, true, None, Receivers::Rust).map(|_| ())
+}
+
+/// [`verify_slab_circuit_transparent`] with its sequence and receivers run by `receivers`. With
+/// [`Receivers::Lean`] what runs is `Dsig.Verifier.FlatC.verify` and what it calls, compiled, which
+/// `Dsig.Verifier.FlatCEnd.accepts` is about; a plan with lookups or Keccak-f calls is then refused
+/// ([`COMPILED_RECEIVERS`]).
+pub fn verify_slab_circuit_transparent_by(
+    circuit: &LoadedSlabCircuit,
+    pub_io: &[u64],
+    context: &[u8],
+    target: BinTarget,
+    dest: Destination,
+    proof: &SlabCircuitTransparentProof,
+    receivers: Receivers,
+) -> Result<(), SlabCircuitError> {
+    verify_transparent_at(circuit, pub_io, context, target, dest, proof, true, None, receivers).map(|_| ())
 }
 
 /// [`verify_slab_circuit_transparent`] of a proof whose claims were opened directly (`direct`) or
@@ -3752,8 +3792,8 @@ pub fn verify_slab_circuit_transparent_at<E: MulField>(
 /// coprocessor's receiver in order on one transcript, collects their claims at the
 /// points its statement words describe, and ends with the claim batch (`!direct` with two claims
 /// or more) or the claims as they are; the `BinPcs` opening is then checked on what it hands on.
-/// The sequence, every receiver and the claim batch run in Rust ([`crate::native`],
-/// [`Receivers::Rust`]).
+/// The sequence, every receiver and the claim batch are run by `receivers`: every caller but
+/// [`verify_slab_circuit_transparent_by`]'s runs them in Rust ([`crate::native`], [`Receivers::Rust`]).
 /// A plan with lookups or Keccak-f calls, whose receivers are coprocessors' own, runs the Rust
 /// sequence [`verify_transparent_rust`].
 #[cfg(test)]
@@ -3766,7 +3806,7 @@ fn verify_transparent_opened(
     proof: &SlabCircuitTransparentProof,
     direct: bool,
 ) -> Result<(), SlabCircuitError> {
-    verify_transparent_at(circuit, pub_io, context, target, dest, proof, direct, None).map(|_| ())
+    verify_transparent_at(circuit, pub_io, context, target, dest, proof, direct, None, Receivers::Rust).map(|_| ())
 }
 
 /// [`verify_transparent_opened`] over the challenge field `E`, returning the first claim, the word
@@ -3781,17 +3821,20 @@ fn verify_transparent_at<E: MulField>(
     proof: &SlabCircuitTransparentProof<E>,
     direct: bool,
     extra: Option<&ExtraClaims>,
+    receivers: Receivers,
 ) -> Result<crate::slab::Claim<E>, SlabCircuitError> {
     // `DSIG_SLAB_TRACE=1`: the wall time of each stage, by name `verify: <stage>` (with the
     // `opcount` feature, the field products, permutations and zero checks of each); the opening's
     // parts under `DSIG_PCS_TRACE=1`.
     let mut laps = crate::slab::PhaseTimer::start();
     // The wiring's key is the circuit's: the first verification of a circuit makes it from the whole
-    // plan, a later one needs of the plan only the coprocessors.
+    // plan, a later one needs of the plan only the coprocessors. The compiled receiver reads the
+    // wiring's words, which the key does not hold.
+    let compiled = receivers == Receivers::Lean;
     let cell = &circuit.keys.wiring[usize::from(!crate::hidden::is_320::<E>())];
     let keyed = circuit.shout_batches.is_empty() && circuit.calls.is_empty();
     let map = proof.call_proofs.iter().find_map(CallTransparentProof::page_map);
-    let plan = circuit.build_plan_wired::<E>(pub_io, false, !keyed || cell.get().is_none(), map)?;
+    let plan = circuit.build_plan_wired::<E>(pub_io, false, compiled || !keyed || cell.get().is_none(), map)?;
     if proof.mul_proofs.len() != plan.mul_cos.len()
         || proof.shout_proofs.len() != plan.shout_cos.len()
         || proof.arx_proofs.len() != plan.arx_cos.len()
@@ -3805,20 +3848,27 @@ fn verify_transparent_at<E: MulField>(
         if extra.is_some() {
             return Err(SlabCircuitError::Unsupported(EXTRA_CLAIMS));
         }
+        if compiled {
+            return Err(SlabCircuitError::Unsupported(COMPILED_RECEIVERS));
+        }
         return verify_transparent_rust(&plan, &statement, params, proof, direct);
     }
-    let key = match cell.get() {
-        Some(key) => key.clone(),
-        None => {
-            let key = Arc::new(circuit.wiring_key(&plan)?);
-            cell.get_or_init(|| key).clone()
-        }
+    let wiring = if compiled {
+        plan.wiring.flat_run(true, &plan.layout, &proof.wiring_proof).map_err(SlabCircuitError::Wiring)?
+    } else {
+        let key = match cell.get() {
+            Some(key) => key.clone(),
+            None => {
+                let key = Arc::new(circuit.wiring_key(&plan)?);
+                cell.get_or_init(|| key).clone()
+            }
+        };
+        let public = key.1.iter().copied().zip(pub_io.iter().copied()).collect();
+        key.0.clone().flat_run(&proof.wiring_proof, public, None).map_err(SlabCircuitError::Wiring)?
     };
-    let public = key.1.iter().copied().zip(pub_io.iter().copied()).collect();
-    let wiring = key.0.clone().flat_run(&proof.wiring_proof, public, None).map_err(SlabCircuitError::Wiring)?;
     let flat = transparent_flat(&plan, &statement, &params, proof, wiring, direct)?;
     laps.lap("verify: plan");
-    let (mut t, verdict) = crate::flat_lean::verify(&flat.binding, flat.runs, flat.batch).ok_or(SlabCircuitError::Refused)?;
+    let (mut t, verdict) = crate::flat_lean::verify(&flat.binding, flat.runs, flat.batch, receivers).ok_or(SlabCircuitError::Refused)?;
     laps.lap("verify: sequence");
     let words_claim = verdict.claims.first().cloned().ok_or(SlabCircuitError::Refused)?;
     let mut claims = match verdict.reduced {
@@ -5960,7 +6010,7 @@ mod tests {
             let mut f = transparent_flat(&plan, &statement, &params, &proof, wiring, false).unwrap();
             let at = f.runs.iter_mut().flat_map(|r| &mut r.claims).find(|a| a.m > 0).expect("a claim on a proper segment");
             change(at);
-            crate::flat_lean::verify(&f.binding, f.runs, f.batch).map(|(_, v)| v.reduced.is_some())
+            crate::flat_lean::verify(&f.binding, f.runs, f.batch, Receivers::Rust).map(|(_, v)| v.reduced.is_some())
         };
         assert_eq!(run(&|_| {}), Some(true));
         assert_eq!(run(&|a| a.sel ^= 1), None);

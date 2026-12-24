@@ -809,7 +809,7 @@
       "leaves_to_rust": [
         {
           "source": "dsig-v2/crates/dsig-slab/src/flat_lean.rs",
-          "text": "Every verifier runs [`crate::native`]'s receivers, product check, claim batch and bank fold, and the sequence itself as [`Flat::sequence`], which does what `FlatC.verify` does on the same operations ([`Receivers::Rust`]); [`Receivers::Lean`] runs the compiled sequence and every compiled receiver, the oracle the Rust ones are tested against."
+          "text": "A verifier runs [`crate::native`]'s receivers, product check, claim batch and bank fold, and the sequence itself as [`Flat::sequence`], which does what `FlatC.verify` does on the same operations ([`Receivers::Rust`]), unless its caller asks for [`Receivers::Lean`] (`slab_circuit::verify_slab_circuit_by`): then it runs the compiled sequence and every compiled receiver, which the End theorems are about and the Rust ones are tested against."
         },
         {
           "source": "dsig-v2/crates/dsig-slab/src/flat_lean.rs",

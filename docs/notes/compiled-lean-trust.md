@@ -180,7 +180,7 @@ Every operation at Dsig.Verifier.FlatCModel.model, the transparent mode: the tra
 
 What else the theorems leave to Rust:
 
-* Every verifier runs [`crate::native`]'s receivers, product check, claim batch and bank fold, and the sequence itself as [`Flat::sequence`], which does what `FlatC.verify` does on the same operations ([`Receivers::Rust`]); [`Receivers::Lean`] runs the compiled sequence and every compiled receiver, the oracle the Rust ones are tested against. (`dsig-v2/crates/dsig-slab/src/flat_lean.rs`)
+* A verifier runs [`crate::native`]'s receivers, product check, claim batch and bank fold, and the sequence itself as [`Flat::sequence`], which does what `FlatC.verify` does on the same operations ([`Receivers::Rust`]), unless its caller asks for [`Receivers::Lean`] (`slab_circuit::verify_slab_circuit_by`): then it runs the compiled sequence and every compiled receiver, which the End theorems are about and the Rust ones are tested against. (`dsig-v2/crates/dsig-slab/src/flat_lean.rs`)
 * The flat statement's words are the Rust caller's: the binding words (transparent_binding, zk::uniform_statement_words), each run's header words (its coprocessor's public header in recording mode), its receiver's statement words and proof values, its bank block and shape, and its claims' descriptors (each coprocessor's flat_run). That they are the plan's is a precondition of the caller, as each receiver's header is. (`dsig-v2/crates/dsig-slab/src/flat_lean.rs`)
 
 ## `Dsig.Verifier.IntMulC`

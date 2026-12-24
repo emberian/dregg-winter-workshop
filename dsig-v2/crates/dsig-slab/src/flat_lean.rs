@@ -32,10 +32,11 @@
 //!   bank query kept, in order; its one query, on slots below `nm`, is what the opening proves;
 //! * `fl_fail(t)`.
 //!
-//! Every verifier runs [`crate::native`]'s receivers, product check, claim batch and bank fold, and
+//! A verifier runs [`crate::native`]'s receivers, product check, claim batch and bank fold, and
 //! the sequence itself as [`Flat::sequence`], which does what `FlatC.verify` does on the same
-//! operations ([`Receivers::Rust`]); [`Receivers::Lean`] runs the compiled sequence and every
-//! compiled receiver, the oracle the Rust ones are tested against.
+//! operations ([`Receivers::Rust`]), unless its caller asks for [`Receivers::Lean`]
+//! (`slab_circuit::verify_slab_circuit_by`): then it runs the compiled sequence and every compiled
+//! receiver, which the End theorems are about and the Rust ones are tested against.
 //!
 //! No index is computed here: every count, offset, bank slot and claim descriptor is a word of the
 //! flat statement, read by the compiled code. A failure is a refusal; nothing is retried.
@@ -111,7 +112,7 @@ impl ClaimAt {
 /// Who runs the sequence and the receivers.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Receivers {
-    /// [`crate::native`]: what every verifier runs.
+    /// [`crate::native`]: what a verifier runs unless asked otherwise.
     Rust,
     /// The compiled Lean definitions.
     Lean,
@@ -390,19 +391,20 @@ struct Flat<'p, A: Mode<'p, E>, E: MulField> {
 }
 
 /// Run `FlatC.verify` in the transparent mode on the flat statement of `binding`, `runs` and the
-/// ending (direct, or the claim batch's words and proof values), from a fresh transcript: the
+/// ending (direct, or the claim batch's words and proof values), by `receivers`, from a fresh transcript: the
 /// transcript, aligned where the opening starts, and the verdict; `None` when the evaluation
 /// failed.
 pub(crate) fn verify<E: MulField>(
     binding: &[u64],
     runs: Vec<FlatRun<'_, Plain, E>>,
     batch: Option<(Vec<u64>, Vec<E>)>,
+    receivers: Receivers,
 ) -> Option<(BinTranscript, Verdict<E, E>)> {
     let ending = batch.map_or(Ending::Direct, |(w, s)| Ending::Batch(w, s));
-    verify_with(binding, runs, ending, Receivers::Rust, false).map(|(t, v, _)| (t, v))
+    verify_with(binding, runs, ending, receivers, false).map(|(t, v, _)| (t, v))
 }
 
-/// [`verify`] by `receivers`, with each receiver's run ([`ReceiverRun`]) in the order run (every
+/// [`verify`] with each receiver's run ([`ReceiverRun`]) in the order run (every
 /// run's [`Statement`] with its words).
 pub(crate) fn verify_logged<E: MulField>(
     binding: &[u64],
