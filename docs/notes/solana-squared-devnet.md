@@ -62,7 +62,7 @@ verifier (`dsig-v2/crates/dsig-solana-sbf`), deployed first: it checks the owner
 it moves from the funder to the network's authority. A network that runs already gains no notes: they are in its genesis. No network on Devnet has been made with them yet.
 
 A checkout is where the binary looks for the room's verifier. Elsewhere `SSQ_L1_DIR` names the directory
-(`panzk/crates/panzk-zkvm/artifacts/sem_vm/solana_squared_l1`).
+(`panzk/crates/panzk-zkvm/artifacts/sem_vm/solana_squared_l1`), with `verifier/*/verifier.desc` and `solana_squared_root.semstate` beside it.
 
 ## Open it to strangers
 

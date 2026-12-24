@@ -26,7 +26,7 @@ WORK=${WORK:-$HOME/.cache/solana-squared-release}
 mkdir -p "$WORK/src" "$out"
 git archive "$rev" | tar -xf - -C "$WORK/src"
 echo "$rev" > "$WORK/commit"
-( cd "$WORK/src" && bash scripts/emit-all --for solana-squared-node panzk/solana-squared-l1 )
+( cd "$WORK/src" && bash scripts/emit-all --for solana-squared-node panzk/solana-squared-l1 panzk/solana-squared-root-key )
 docker build -q -t solana-squared-release - <<'D' > /dev/null
 FROM debian:12
 RUN apt-get update -qq && apt-get install -y -qq --no-install-recommends build-essential pkg-config ca-certificates git python3 cmake
@@ -37,7 +37,9 @@ docker run --rm --user "$(id -u):$(id -g)" -e HOME="$HOME" -e PATH="$HOME/.elan/
 name=solana-squared-${rev:0:9}-linux-x86_64
 rm -rf "${WORK:?}/$name" && mkdir -p "$WORK/$name/rooms"
 cp "$WORK/target/release/solana-squared" "$WORK/src/LICENSE" "$WORK/$name/"
-cp "$WORK/src/panzk/crates/panzk-zkvm/artifacts/sem_vm/solana_squared_l1/"* "$WORK/$name/rooms/"
+cp -r "$WORK/src/panzk/crates/panzk-zkvm/artifacts/sem_vm/solana_squared_l1/"* "$WORK/$name/rooms/"
+# What folds are made with is beside the rooms (`fold::files`).
+( cd "$WORK/src/panzk/crates/panzk-zkvm/artifacts/sem_vm" && cp --parents verifier/*/verifier.desc solana_squared_root.semstate "$WORK/$name/" )
 cp "$WORK/src/dreggference/web/ops/network/devnet.toml" "$WORK/$name/"
 cat > "$WORK/$name/README" <<E
 solana-squared, of commit $rev of https://github.com/emberian/dregg-winter-workshop
@@ -45,6 +47,7 @@ solana-squared, of commit $rev of https://github.com/emberian/dregg-winter-works
 Follow the public Devnet network:  ./solana-squared follow --manifest devnet.toml --url https://solsqrd.dregg.pro/node --dir follower
 What that is, and the rest:        docs/guide/following.md there, or https://solsqrd.dregg.pro/#/docs/following
 A prover or a sequencer that settles by proof looks for the rooms' verifiers where SSQ_L1_DIR says:  export SSQ_L1_DIR=\$PWD/rooms
+What it folds the proofs of waiting batches with is in verifier/ and solana_squared_root.semstate: keep both beside rooms/.
 E
 docker run --rm -v "$WORK/$name:/here:ro" debian:12 /here/solana-squared follow --help > /dev/null
 tar -C "$WORK" -czf "$out/$name.tar.gz" "$name"

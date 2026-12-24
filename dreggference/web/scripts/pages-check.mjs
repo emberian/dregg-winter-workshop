@@ -2,15 +2,15 @@
 // Every page of the app on a running site, in Chromium, at the width of a desk and of a phone: it has a heading, says nothing on the console, asks for nothing that is not there,
 // and is no wider than its window.
 //   node scripts/pages-check.mjs <site> [<directory for pictures>] [<name of a network of the site>]
-// Playwright is where $PLAYWRIGHT names it (its index.mjs), or installed.
+// Playwright is where $PLAYWRIGHT names it (its index.mjs), or installed. The browser is Chromium, or the one that $PLAYWRIGHT_BROWSER names (webkit, firefox).
 import { mkdirSync } from "node:fs";
 
 const [site = "http://127.0.0.1:5173", pictures, network] = process.argv.slice(2);
-const { chromium } = await import(process.env.PLAYWRIGHT ?? "playwright");
+const playwright = await import(process.env.PLAYWRIGHT ?? "playwright");
 const PAGES = ["", "wallet", "cash", "crossing", "markets", "agents", "layers", "optimize", "studio", "names", "ledger", "build", "about", "docs", "docs/architecture", "node", "gate"];
 if (pictures) mkdirSync(pictures, { recursive: true });
 
-const browser = await chromium.launch(), wrong = [];
+const browser = await playwright[process.env.PLAYWRIGHT_BROWSER ?? "chromium"].launch(), wrong = [];
 for (const [name, viewport] of [["desk", { width: 1280, height: 900 }], ["phone", { width: 390, height: 844 }]]) {
   const context = await browser.newContext({ viewport, deviceScaleFactor: 1 }), page = await context.newPage();
   let at = "";

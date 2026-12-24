@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-// What strangers do with a site whose network Solana checks by proof, in Chromium, against the site as it is served:
+// What strangers do with a site whose network Solana checks by proof, against the site as it is served, in Chromium or the browser that is named:
 //   ana   has a Solana wallet. She opens an account with its signature, withdraws to it, is paid out, and adds SOL from it. In another browser the
 //         same wallet opens the same account.
 //   dora  has no wallet. She opens an account all the same, sends ben a link, and withdraws to cleo's address.
@@ -8,15 +8,16 @@
 //   eva   has a phone with a passkey authenticator, simulated by DevTools. She takes a link of dora's into an account that her passkey opens, comes back to it after a
 //         reload and after signing out, and nothing that her browser keeps opens it.
 // Each part runs beside the others. What the page says is held against the node and Solana's RPC. The Solana wallet is a stand-in made here that speaks the Wallet Standard as Phantom does.
-//   NODE_PATH=~/tools/playwright/node_modules node scripts/journey-check.mjs --site https://HOST [--shots DIR] [--minutes 40]
+//   NODE_PATH=~/tools/playwright/node_modules node scripts/journey-check.mjs --site https://HOST [--shots DIR] [--minutes 40] [--browser webkit|firefox]
+// Only Chromium lets a script simulate a passkey authenticator, so in the others eva leaves the link that dora made for her.
 import assert from "node:assert/strict";
 import { createPrivateKey, generateKeyPairSync, sign } from "node:crypto";
 import { mkdir } from "node:fs/promises";
 import { createRequire } from "node:module";
 
-const { chromium } = createRequire(import.meta.url)("playwright");
+const playwright = createRequire(import.meta.url)("playwright");
 const arg = n => process.argv.includes(n) ? process.argv[process.argv.indexOf(n) + 1] : undefined;
-const SITE = arg("--site")?.replace(/\/$/, ""), shots = arg("--shots"), PATIENCE = Number(arg("--minutes") ?? 40) * 60_000;
+const BROWSER = arg("--browser") ?? "chromium", SITE = arg("--site")?.replace(/\/$/, ""), shots = arg("--shots"), PATIENCE = Number(arg("--minutes") ?? 40) * 60_000;
 if (!SITE) throw new Error("Name the site with --site.");
 if (shots) await mkdir(shots, { recursive: true });
 const began = Date.now(), step = s => console.log(((Date.now() - began) / 1000).toFixed(1).padStart(7) + " s  " + s);
@@ -53,7 +54,7 @@ function announce({ address, publicKey }) {
   dispatchEvent(new CustomEvent("wallet-standard:register-wallet", { detail: register }));
 }
 
-const browser = await chromium.launch(), errors = [], refused = [];
+const browser = await playwright[BROWSER].launch(), errors = [], refused = [];
 async function person(who, at, key, phone = false) {
   const context = await browser.newContext({ viewport: phone ? { width: 390, height: 820 } : { width: 1280, height: 800 } });
   context.setDefaultTimeout(Math.min(PATIENCE, 60_000));
@@ -73,7 +74,8 @@ async function person(who, at, key, phone = false) {
   const activity = () => page.locator("ul.activity > li").evaluateAll(all => all.map(li => ({ title: li.querySelector("span").textContent, status: li.dataset.is, detail: li.querySelectorAll("small")[1]?.textContent ?? "",
     seq: li.querySelector('a[href^="#/ledger/"]')?.getAttribute("href").split("/").pop(), signature: li.querySelector('a[href*="/tx/"]')?.href.match(/\/tx\/([1-9A-HJ-NP-Za-km-z]+)/)?.[1] })));
   const did = (title, status = "done", within = PATIENCE) => until(`${who}: ${title}`, async () => { const e = (await activity()).find(e => e.title === title); if (e?.status === "failed" && status === "done") throw new Error(`${who}: ${title}: ${e.detail}`); return e?.status === status && e; }, within);
-  const holds = () => page.locator(".balance").innerText({ timeout: 30_000 }).then(t => t.replace(/\s*SOL$/, ""));
+  // Nothing, while there is no account yet: who waits for a balance says how long.
+  const holds = () => page.locator(".balance").innerText({ timeout: 1_000 }).then(t => t.replace(/\s*SOL$/, ""), () => undefined);
   const holding = (n, within = Math.min(PATIENCE, 90_000)) => until(`${who} to hold ${n}`, async () => await holds() === n, within);
   const copied = async name => { await press(name); return until("a copy", () => page.evaluate(() => window.copied)); };
   await page.goto(at);
@@ -199,6 +201,7 @@ async function withNothing() {
 async function withAPasskey(dora) {
   await dora.press("Make another"); await dora.page.getByLabel("Amount").fill("0.002"); await dora.press("Make the link");
   const link = await until("another link", async () => { const l = await dora.copied("Copy the link"); return l !== withAPasskey.last && l; });
+  if (BROWSER !== "chromium") { step(`eva has no passkey in ${BROWSER}, and leaves her link`); return; }
   const eva = await person("eva", "about:blank", undefined, true), cdp = await eva.page.context().newCDPSession(eva.page);
   await cdp.send("WebAuthn.enable", { enableUI: false });
   await cdp.send("WebAuthn.addVirtualAuthenticator", { options: { protocol: "ctap2", ctap2Version: "ctap2_1", transport: "internal", hasResidentKey: true, hasUserVerification: true, isUserVerified: true, automaticPresenceSimulation: true, hasPrf: true } });
@@ -237,6 +240,8 @@ try {
   await ana.page.goto(SITE + "/#/ledger"); await until("every batch to check", async () => await ana.page.locator("table.batches tbody tr").count() > 4 && !(await ana.page.locator("tr[data-bad]").count()));
   await ana.shot("5-explorer");
   for (const [what, s] of did) {
+    // The page links to an explorer of Solana's, and a chain on one machine has none.
+    if (!s && !/devnet/.test(network.rpc)) { console.log("  " + what.padEnd(28) + "no link, on a Solana of one's own"); continue; }
     const [is] = (await rpc("getSignatureStatuses", [s], { searchTransactionHistory: true })).value;
     assert(is && !is.err, what + ": " + s); console.log("  " + what.padEnd(28) + s);
   }

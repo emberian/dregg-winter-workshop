@@ -2173,10 +2173,13 @@ pub(crate) fn folding() -> Result<(&'static fold::Keys, &'static fold::FoldBook)
     if let Some(f) = *read {
         return Ok(f);
     }
-    let dir = rooms_dir();
-    let sem_vm = dir.parent().ok_or("no directory of the programs")?;
-    let keys: &'static fold::Keys = Box::leak(Box::new(fold::Keys::read(&sem_vm.join("verifier"))?));
-    Ok(*read.insert((keys, fold::FoldBook::read_root(sem_vm, keys)?)))
+    Ok(*read.insert(folding_in(rooms_dir().parent().ok_or("no directory of the programs")?)?))
+}
+
+/// The same out of the directory `programs`, which has [`fold::files`].
+fn folding_in(programs: &std::path::Path) -> Result<(&'static fold::Keys, &'static fold::FoldBook), String> {
+    let keys: &'static fold::Keys = Box::leak(Box::new(fold::Keys::read(&programs.join("verifier"))?));
+    Ok((keys, fold::FoldBook::read_root(programs, keys)?))
 }
 
 /// [`l1_key`] in the room that the vault takes proofs in.
@@ -2185,13 +2188,15 @@ pub(crate) fn vault_key(manifest: &NetworkManifest) -> Result<[Vec<u64>; 2], Str
     l1_key(manifest, crate::l1::room_name(room))
 }
 
-/// That proofs made here are of the key that the vault takes them under, where it takes proofs. It makes one to know.
+/// That proofs made here are of the key that the vault takes them under, where it takes proofs, and that this machine has what folds are made with and checked by, where it takes roots: they are asked for
+/// only when batches wait for L1, which may be weeks after a node was started. It makes a proof to know.
 pub fn proves_for(manifest: &NetworkManifest) -> Result<(), String> {
     let L1ExecutionKind::L1ZkProof { room, .. } = &manifest.execution else { return Ok(()) };
     manifest.step_chain()?;
     is_key_of(room, &l1_key(manifest, crate::l1::room_name(room))?[0])?;
     if let L1ExecutionKind::L1ZkProof { root: Some(root), .. } = &manifest.execution {
         is_key_of(&format!("{}:{root}", fold::ROOT), &root_key()?[0])?;
+        folding().map_err(|e| format!("this machine cannot fold the proofs of batches that wait, for which it needs {} beside {}: {e}", fold::files().iter().map(|f| f.display().to_string()).collect::<Vec<_>>().join(", "), rooms_dir().display()))?;
     }
     Ok(())
 }

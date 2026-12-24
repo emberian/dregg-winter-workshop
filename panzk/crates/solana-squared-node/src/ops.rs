@@ -434,8 +434,9 @@ pub fn check(config: &Path, offline: bool) -> Vec<(Found, String)> {
         }
     };
     say(network(&m));
-    if c.role == RoleKind::Prover {
-        say(crate::core::proves_for(&m).map(|()| "its proofs are of the vault's key, if the vault takes proofs".into()));
+    // As it does when it starts.
+    if matches!(c.role, RoleKind::Prover | RoleKind::Sequencer) {
+        say(crate::core::proves_for(&m).map(|()| "it has what the vault's proofs are made with and checked by, if the vault takes proofs".into()));
     }
     say(keys(&c, &m));
     say(c.can_write(&m).map(|()| "it can write where it has to".into()));
