@@ -785,7 +785,8 @@ census	dreggference-lease	lib	-	authority:: capture:: eth:: host::	light	-	-
 census	dreggference-lease	test:absence	-	rehearse_missing_devices	light	-	-
 census	dreggference-moe-verify	test:receipt	-	zero_width_huge_count_is_refused_without_oom	light	-	-
 census	dreggference-wire	example:segmented_payword	-	small_channel	light	-	-
-census	dreggference-wire	lib	-	cohort:: coreceipt_flash:: evm_joinsplit:: pool5:: pool5_joinsplit_evm:: protocol:: solana_fill::	light	-	-
+census	dreggference-wire	lib	-	coreceipt_flash:: pool5:: pool5_joinsplit_evm:: protocol:: solana_fill::	light	-	-
+census	dreggference-wire	lib	evm-proof	cohort:: evm_joinsplit::	light	-	-
 census	dreggference-wire	lib	-	ed25519_strict:: pool5_joinsplit:: pool5_ledger:: pool5_short:: pool_spend:: pq_receipt:: receipt:: spine_outbox:: statement::	light	-	-
 census	dreggference-wire	test:claim_order	-	same_checkpoint_different_recipient_totals	light	-	-
 census	dreggference-wire	test:invariants	-	account_in_place_codecs_roundtrip payment_split_conserves_every_atomic_unit slash_split_and_reputation_weight_invariants zero_alloc_ptq1_inadmissible_matches_hfhss_wire_exactly	light	-	-
@@ -847,7 +848,8 @@ census	dsig-sidecar	lib	-	basefold:: bls12381:: circle:: ecfft:: ed25519:: fp256
 census	dsig-sidecar	test:ed25519_slot_batch	-	ed25519_slot_batch_key_table_proves_and_verifies	light	-	-
 census	dsig-sidecar	test:ed25519_slot_witness	-	run_order_vectors_of_two_mainnet_slots_hold_on_the_circuit	light	-	-
 census	dsig-slab	lib	-	blinded_port:: carried_public:: channel:: intmul:: layout:: word_ops::	light	-	-
-census	dsig-slab	lib	-	aligned_link:: gpu:: micro_voleith:: quad:: streaming_vole:: turboshake_block:: twist:: word_rows_lean::	light	-	-
+census	dsig-slab	lib	-	aligned_link:: micro_voleith:: quad:: streaming_vole:: turboshake_block:: twist:: word_rows_lean::	light	-	-
+census-gpu	dsig-slab	lib	vulkan	gpu::	light	DSIG_VULKAN_REQUIRE_GPU=1	--test-threads=1
 census	dsig-slab	test:conservation_byte_identity	-	lean_conservation_k4_wprog_byte_identity_and_shape lean_conservation_k4_zk_slab_accepts_honest_and_rejects_split_and_wrap_forgeries	light	-	-
 census	dsig-slab	test:no_y_masks	-	controls:: scalar_only_replays_hidden_batch	light	-	-
 census	dsig-slab	test:slbc_codec_kat	-	loader_agrees_with_lean_on_the_codec_vectors pinned_sheetpan_receipt_descriptors_have_the_shape_lean_states	light	-	-
