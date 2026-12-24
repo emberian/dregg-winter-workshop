@@ -270,6 +270,22 @@ theorem openCheck_binds (i cb qb nq : UInt64) (t : Tok F Dg S)
     rw [hleaves] at hcoll
     exact hcoll
 
+/-- `OpenBindsAt` for indices that agree on the opened leaves. -/
+theorem OpenBindsAt.congr {i : UInt64} {q q' : Nat → Nat} {n : Nat} (h : ∀ j, j < n → q j = q' j)
+    (hb : OpenBindsAt W words pf i q n) : OpenBindsAt W words pf i q' n := by
+  intro tree ht hr
+  rcases hb tree ht hr with h1 | h1
+  · left
+    intro j hj
+    rw [← h j hj]
+    exact h1 j hj
+  · right
+    have e : ((List.range n).map fun j => (q j, leafDig W words pf i j))
+        = (List.range n).map fun j => (q' j, leafDig W words pf i j) :=
+      List.map_congr_left fun j hj => by rw [h j (List.mem_range.1 hj)]
+    rw [← e]
+    exact h1
+
 end model
 
 #assert_std_axioms openCheck_binds qsOf_lt

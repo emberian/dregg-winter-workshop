@@ -64,7 +64,10 @@ theorem rnd_roundCheck_cmp
                 ++ [sigmaAfter W words pf E i.toNat σ, wacc]
         ∧ (roundCheck (H := V W words claims pf) c0 w0 ra fb i t).ws = wpre ++ Wd ++ ys'
         ∧ (roundCheck (H := V W words claims pf) c0 w0 ra fb i t).ws.length < cap
-        ∧ (roundCheck (H := V W words claims pf) c0 w0 ra fb i t).s.length < cap := by
+        ∧ (roundCheck (H := V W words claims pf) c0 w0 ra fb i t).s.length < cap
+        ∧ (t.ds.length = t.ws.length →
+          (roundCheck (H := V W words claims pf) c0 w0 ra fb i t).ds.length
+            = (roundCheck (H := V W words claims pf) c0 w0 ra fb i t).ws.length) := by
   have hc : cap < 2 ^ 33 := by decide
   obtain ⟨hpw, he⟩ := rnd_unfold W words claims pf c0 w0 ra fb i t hl
   rw [he] at hl ⊢
@@ -87,8 +90,8 @@ theorem rnd_roundCheck_cmp
     (mt (lay_next W words claims pf i hi54).1 hlast) hi0 hcmp hl
   rw [e] at hl ⊢
   clear e
-  obtain ⟨hl2, _, ⟨xs2, hs3⟩, ⟨ys3, _, hws3, _, _⟩, hwc3⟩ := cmpCheck_frame W words claims pf _ _ _ _ _ _ hlc
-  obtain ⟨hs2, ⟨ys2, hws2⟩, hwc2, _⟩ := rnd_queries W words claims pf Wd hw i _ t
+  obtain ⟨hl2, _, ⟨xs2, hs3⟩, ⟨ys3, zs3, hws3, hds3, hyz3⟩, hwc3⟩ := cmpCheck_frame W words claims pf _ _ _ _ _ _ hlc
+  obtain ⟨hs2, ⟨ys2, hws2⟩, hwc2, hda2, _⟩ := rnd_queries W words claims pf Wd hw i _ t
     (rnd_t1 W words claims pf w0 i t) (rnd_t2 W words claims pf w0 i t) wpre ys hWd hws hwcap hi hwb rfl rfl hl2
   obtain ⟨hp2, hl1, hcap2⟩ := pushM_pushed hl
   obtain ⟨hp1, _, _⟩ := pushM_pushed hl1
@@ -108,7 +111,7 @@ theorem rnd_roundCheck_cmp
   have hwacc : toF (top (H := V W words claims pf) t 1) = wacc :=
     top_one W words claims pf t (pre ++ E ++ rAllOf words E ++ finOf W words pf ++ xs ++ [σ]) wacc
       (by rw [hs]; simp only [List.append_assoc, List.cons_append, List.nil_append]) hcapt
-  refine ⟨hpw0, xs ++ [σ, wacc] ++ xs2, ys ++ (ys2 ++ ys3), ?_, ?_, ?_, hcap2⟩
+  refine ⟨hpw0, xs ++ [σ, wacc] ++ xs2, ys ++ (ys2 ++ ys3), ?_, ?_, ?_, hcap2, fun hd => ?_⟩
   · rw [hp2.s, hp1.s, hs3, hs2, hs, hsig, hwacc]
     simp only [List.append_assoc, List.cons_append, List.nil_append]
   · rw [hp2.ws, hp1.ws, hws3, hws2, hws]; simp only [List.append_assoc]
@@ -116,6 +119,10 @@ theorem rnd_roundCheck_cmp
     rcases hwc3 with h | h
     · exact h
     · rw [h]; exact hwc2
+  · have := hda2 hd
+    rw [hp2.ds, hp1.ds, hds3, hp2.ws, hp1.ws, hws3]
+    simp only [List.length_append]
+    omega
 
 end model
 
