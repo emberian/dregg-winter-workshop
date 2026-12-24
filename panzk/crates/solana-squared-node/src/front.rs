@@ -108,6 +108,11 @@ fn looks(path: &str) -> bool {
         || tail("/light/batch/").is_some_and(|n| matches!(n.len(), 1..=19) && n.bytes().all(|c| c.is_ascii_digit()))
 }
 
+/// Whether `POST /node<path>` is passed on, when its body is in order ([`acts`]).
+fn takes(path: &str) -> bool {
+    matches!(path, "/submit" | "/swap" | "/renew" | "/exit" | "/faucet" | "/improve" | "/improve/check" | "/quote" | "/solana")
+}
+
 /// Whether `POST /node<path>` with this body is something that strangers do here.
 fn acts(path: &str, body: &[u8]) -> Result<(), &'static str> {
     #[derive(Deserialize)]
@@ -390,7 +395,7 @@ impl Front {
                 Ok(()) => self.look(path).await,
                 Err(r) => r,
             },
-            Method::POST if matches!(path, "/submit" | "/swap" | "/renew" | "/exit" | "/faucet" | "/quote" | "/solana") => {
+            Method::POST if takes(path) => {
                 let (most, _seat) = if path.starts_with("/improve") {
                     let Ok(seat) = self.improving.clone().try_acquire_owned() else {
                         return refuse(StatusCode::SERVICE_UNAVAILABLE, "others are sending improvements: try again in a minute");
@@ -548,6 +553,13 @@ mod tests {
             assert!(!looks(p), "{p}");
         }
         assert!(acts("/submit", br#"{"kind":"transfer_or_exit","lamports":1}"#).is_ok());
+        // What the rules name has a way through, and what they do not has none.
+        for p in ["/submit", "/swap", "/renew", "/exit", "/faucet", "/improve", "/improve/check", "/quote", "/solana"] {
+            assert!(takes(p), "{p}");
+        }
+        for p in ["/rpc", "/peer", "/v1/prover/submit", "/improve/", "/watchtower/preconf", "/light/routed-nullifier"] {
+            assert!(!takes(p), "{p}");
+        }
         // A certificate has a way of its own, and nothing else does.
         assert!(acts("/improve", br#"{"kind":"bounty_improve"}"#).is_ok() && acts("/improve/check", b"{}").is_ok());
         assert!(acts("/improve", br#"{"kind":"transfer_or_exit"}"#).is_err() && acts("/submit", br#"{"kind":"bounty_improve"}"#).is_err());
