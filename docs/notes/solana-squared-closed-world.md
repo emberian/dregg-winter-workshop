@@ -113,6 +113,9 @@ hand over the definitions, and the handlers' by running the program's text on sy
 
 ## What no statement covers
 
+* **The program that a node's own L1 runs** (`SolanaLift.Vault.NodeProgram`) is the emitted one with more instructions: stakers, written bytes, consent by a one-time key and the ways out for accounts of
+  keys. Those have no theorem, so none is about that program as a whole. It is tested: beside the Rust program by `node::` and `out::` of `tests/lean_vault`, and under `solana-squared-node`, where a
+  committee's vault is opened, settled, paid out of, handed over and slashed, and five producers certify their chain on it.
 * **The vault program that is deployed** is the Rust one. The Lean one agrees with it on every transaction of `tests/lean_vault`; that is a test. It runs against the build that is deployed for all but `TAKE`, by which a batch settles on a
   last proof: only the Rust program built with `last-proof` has that. How a batch's proof is checked on Devnet (`CHECK_*`) is not compared, for the Lean program does not have it. Its instructions that Lean does not have are `INVOKE`, `READ`, `RUN_*`,
   `CHECK_OPEN`/`WRITE`/`CRANK`, `CLAIMS_*`, `MOVER` and those of tokens. `STAKER_*` and `CERTIFY` are written (`Vault/Stakers`) and only in `Vault/NodeProgram`, of which no theorem speaks as a whole.
