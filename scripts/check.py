@@ -729,10 +729,11 @@ def run_it(v, req):
     ended = []
 
     def over():
-        """The run has ended. One whose caller left goes on when little of it is left or someone else waits for it."""
+        """The run has ended. One whose caller left goes on when little of it is left or someone else waits for it; of one that takes longer
+        than it was thought to, nobody knows how much is left."""
         if p.poll() is not None:
             return True
-        if req["left"] and not ended and time.time() - req["left"] > 20 and req["est"] - (time.time() - req["began"]) > 180 \
+        if req["left"] and not ended and time.time() - req["left"] > 20 and not 0 <= req["est"] - (time.time() - req["began"]) <= 180 \
                 and not any(r["leader"] == req["id"] for w in VIEWS.parent.iterdir() for _, r in running(w) if "leader" in r):
             ended.append(True)
             subprocess.run([*SYSTEMCTL, "stop", f"{v.name}.scope"], capture_output=True)
@@ -1670,6 +1671,27 @@ def lane_here():
     return os.environ.get("SWARM_LANE") or (m[1] if m else "")
 
 
+def lane_ended(argv):
+    """A function that says whether the lane that asks has ended ten minutes ago: its process, by the PID file its launcher keeps, was there when
+    it asked and is not now. The question then answers nobody: on 2026-12-24 six such ran for half an hour each on a machine at load 180."""
+    at, since = Path.home() / ".svm-xbus/fable-lanes", [None]
+    names = [argv[argv.index("--lane") + 1]] if "--lane" in argv[:-1] else []
+    names += [lane_here(), *re.findall(r"/claude-tmp/([\w.-]+)/", " ".join(argv))]
+
+    def alive(f):
+        try:
+            os.kill(int(f.read_text()), 0)
+            return True
+        except (OSError, ValueError):
+            return False
+    f = next((f for n in names if n and alive(f := at / f"{n}.pid")), None)
+
+    def ended():
+        since[0] = None if not f or alive(f) else since[0] or time.time()
+        return bool(since[0]) and time.time() - since[0] > 600
+    return ended
+
+
 def later(argv):
     """Ask in the background; the answer goes to the lane on the bus."""
     lane = argv[argv.index("--lane") + 1] if "--lane" in argv else lane_here()
@@ -1852,7 +1874,15 @@ def send(req, data):
         print(f"check: asked on {host}, where the line is shorter", flush=True)
     req |= {"host": host, "marks": host == "hbox"}
     p = subprocess.Popen([*HOSTS[host][:-1], f"{HOSTS[host][-1]} _serve {req['repo']}"], stdin=subprocess.PIPE, stdout=subprocess.PIPE)
-    lost, waits, moved = None, threading.Event(), threading.Event()
+    lost, waits, moved, gone, ended = None, threading.Event(), threading.Event(), threading.Event(), lane_ended(sys.argv[1:])
+
+    def nobody_reads():
+        while p.poll() is None:
+            if ended():
+                gone.set()
+                p.terminate()
+            time.sleep(30)
+    threading.Thread(target=nobody_reads, daemon=True).start()
 
     def look_elsewhere():
         """While it waits: when the other machine would take it at once, it goes there; its place here lapses by itself."""
@@ -1880,6 +1910,9 @@ def send(req, data):
                 sys.stdout.buffer.write(l)
                 sys.stdout.buffer.flush()
         p.wait()
+        if gone.is_set():
+            print("check: the lane that asked has ended: this is taken back", flush=True)
+            return 1
         if moved.is_set():
             print("check: the second machine is free, so this goes there", flush=True)
             return send(req | {"host": "second"}, data)
