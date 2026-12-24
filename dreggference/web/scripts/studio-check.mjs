@@ -4,7 +4,8 @@
 //   ben  looks her up by it, saves her, makes a piece only its holder sees, checks its proof, proves one trait of it to a gallery, and gives it to her by her name.
 //   eve  has no wallet. She looks names up, sees no picture, and checks the proof of the piece and the gallery's file.
 // Every request that leaves ben's and eve's pages is kept. No name that was looked up, and no seed is in any of them.
-//   NODE_PATH=~/tools/playwright/node_modules node scripts/studio-check.mjs --site https://HOST [--shots DIR] [--chrome] [--minutes 10]
+//   NODE_PATH=~/tools/playwright/node_modules node scripts/studio-check.mjs --site https://HOST [--node https://HOST/play/node] [--shots DIR] [--chrome] [--minutes 10]
+// `--node` is the network that they look at, where the site has several.
 // `--chrome` is the installed Chrome, which has the machine's GPU.
 import assert from "node:assert/strict";
 import { mkdir, readFile } from "node:fs/promises";
@@ -23,6 +24,7 @@ async function person(who, at, phone = false) {
   const context = await browser.newContext({ viewport: phone ? { width: 390, height: 820 } : { width: 1280, height: 900 }, acceptDownloads: true });
   context.setDefaultTimeout(60_000);
   await context.addInitScript(() => { if (navigator.clipboard) navigator.clipboard.writeText = async t => { window.copied = t; }; });
+  if (arg("--node")) await context.addInitScript(n => { if (!localStorage.getItem("solana2/node")) localStorage.setItem("solana2/node", n); }, arg("--node"));
   const page = await context.newPage(), sent = [];
   // Those of a worker too.
   context.on("request", r => sent.push({ what: r.method() + " " + new URL(r.url()).pathname, body: r.postDataBuffer() ?? Buffer.alloc(0) }));
