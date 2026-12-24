@@ -15,8 +15,8 @@ open Trjitt Trjitt.Sbpf SolanaLift.Asm Kit PanZk.Zkvm.SolanaSquared.Book Crossin
 
 set_option autoImplicit false
 
-/-- It is as much this program's as it was, or nobody's. -/
-def batchKept (r : Nat) (o : Trail) : Bool := headKept r o && lenKept r o || gone_ r o
+/-- It is as much this program's as it was, and has the lamports that it had, or it is nobody's. -/
+def batchKept (r : Nat) (o : Trail) : Bool := headKept r o && lenKept r o && lamKept r o || gone_ r o
 /-- The vault's words that a port does not have are as they were, but for what was claimed. -/
 def sitsPaid (r : Nat) (o : Trail) : Bool := keeps o.at_.sym r [vSeq, vResolved, vKeys]
 
@@ -59,10 +59,10 @@ theorem batch_claimed (W : Whole g D l) (B : Began g0 g c A L D l) (ad : Address
     .kept _ own tag (.kind a) told (.inl ⟨ne _ (by simp [otherNames]), z⟩)⟩ : Rec S K Q (progOf g D l) V P' Bs k ⟨g', A j⟩ ∧ Did S Tx (progOf g D l) V k ⟨g, A j⟩ ⟨g', A j⟩)
   rcases after with b | z
   · rcases Bool.or_eq_true_iff.1 kept with h | h
-    · rw [Bool.and_eq_true] at h
-      obtain ⟨own', tag'⟩ := headKept_ok W B H p h.1 own tag
-      have len' := (lenKept_ok W B H p h.2).trans len
-      refine ⟨⟨fun {t m} a' _ => ?_, fun _ no => absurd own' no⟩, .kept _ own tag (.kind a) told (.inr ⟨own', tag', fun e => absurd e (ne _ (by simp [otherNames]))⟩)⟩
+    · rw [Bool.and_eq_true, Bool.and_eq_true] at h
+      obtain ⟨own', tag'⟩ := headKept_ok W B H p h.1.1 own tag
+      have len' := (lenKept_ok W B H p h.1.2).trans len
+      refine ⟨⟨fun {t m} a' _ => ?_, fun _ no => absurd own' no⟩, .kept _ own tag (.kind a) told (.inr ⟨own', tag', fun e => absurd e (ne _ (by simp [otherNames])), fun _ _ => lamKept_ok W B H p h.2⟩)⟩
       obtain ⟨rfl, rfl⟩ := ad.two a a'
       exact ⟨tag', len', es, at_, by rw [UInt64.ofNat_toNat]; exact b⟩
     · exact shut (gone_ok W B H e0 eb p.lt p.there h)
@@ -264,7 +264,7 @@ theorem resolve_kept (T : Tidy' S) (Y : SystemDoes S) : Kept H N vault S Tx K Q 
     · have own := (own_iff W B hi).2 (by rw [v]; exact ours0)
       have tag : (Acc.mk g (A i)).w 0 = some vaultTag_ := tagged hi (by rw [v]; exact tag0)
       have kv : keyOf_ g A i = keyOf_ g A 0 := by unfold keyOf_; rw [v]
-      refine ⟨Rec.elsewhere (right i hi) own (by simp [otherNames, vaultTag_]) tag, .kept vaultTag_ own tag ?_ (fun e => absurd e others_apart.1) (.inr ⟨own' hi own, (head hi (by omega)).trans tag, fun _ => len' hi⟩)⟩
+      refine ⟨Rec.elsewhere (right i hi) own (by simp [otherNames, vaultTag_]) tag, .kept vaultTag_ own tag ?_ (fun e => absurd e others_apart.1) (.inr ⟨own' hi own, (head hi (by omega)).trans tag, fun _ => len' hi, unkind (by simp [otherNames, vaultTag_])⟩)⟩
       rw [kv]; exact AtName.vault_
     · by_cases tn : ∃ j ∈ t, A j = A i
       · obtain ⟨j, hj, e⟩ := tn
@@ -279,7 +279,9 @@ theorem resolve_kept (T : Tidy' S) (Y : SystemDoes S) : Kept H N vault S Tx K Q 
           rw [UInt64.ofNat_toNat]; exact d⟩
         have ne := fun u h => names_apart .entry u h
         exact ⟨Rec.resolved st.addresses a own (own' hi own) (len' hi) (fun p hp => word (p := aData + p) hi (by omega) (fun e => absurd e v) fun _ => by omega) (right i hi),
-          .kept _ own tag (.kind a) (fun e => absurd e (ne _ (by simp [otherNames]))) (.inr ⟨own' hi own, (head hi (by omega)).trans tag, fun e => absurd e (ne _ (by simp [otherNames]))⟩)⟩
+          .kept _ own tag (.kind a) (fun e => absurd e (ne _ (by simp [otherNames]))) (.inr ⟨own' hi own, (head hi (by omega)).trans tag, fun e => absurd e (ne _ (by simp [otherNames])), fun _ _ => by
+            obtain ⟨x, hx⟩ := W.there B hi (o := aLamports) (by decide)
+            exact ⟨x, x, hx, (head hi (by omega)).trans hx, Nat.le_refl _⟩⟩)⟩
       · have ln := B.len_is hi
         have si := B.small hi
         have like : (Acc.mk g (A i)).Like (Acc.mk g' (A i)) := like_of K' B.flat (by rw [ln]; omega) (offs hi (by omega) (fun e => absurd e v) fun e => absurd e tn) (offs hi (by rw [ln]; omega) (fun e => absurd e v) fun e => absurd e tn)

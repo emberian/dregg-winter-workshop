@@ -5,7 +5,7 @@ import SolanaLift.Vault.Accounts
 # What a run did to each account that it was given
 
 `Did` is all that anybody else's books have to know of a handler's run, of one account: it is as it was and has no less, or nothing was in it (`left`); it was this program's under a name, and still is or is
-nobody's now (`kept`); it was nobody's and was made under a name (`made`); or it was given to this program, or by it, and has no data (`given`, `back`); or it became a check (`check`).
+nobody's now (`kept`); it was nobody's and was made under a name (`made`); of these two a vault's record has no less than it had, and one that was made has lamports; or it was given to this program, or by it, and has no data (`given`, `back`); or it became a check (`check`).
 A name of a vault's record comes with the vault: `AtName`.
 
 `foot_after` reads that off the last state of a handler, for all accounts of the transaction, by a check that is decided (`tidy`). `Setting` is what the runtime does for a run.
@@ -26,12 +26,16 @@ structure AtName (u : UInt64) : Prop where
   vault : u = vaultTag_ → k = V
   record : ∀ t : Kind, u = Kit.word t.tag → ∃ n, At S I V t n k
 
+def Funded (x : Acc) : Prop := ∃ n, x.hw aLamports = some n ∧ n ≠ 0
+/-- `y` has no fewer lamports than `x`. -/
+def NoLess (x y : Acc) : Prop := ∃ m n, x.hw aLamports = some m ∧ y.hw aLamports = some n ∧ m.toNat ≤ n.toNat
+
 /-- What became of the account `x` with the address `k`; `T`: it was told some exits. -/
 inductive Did (x y : Acc) : Prop where
-  | left (like : x.Like y) (more : x.len ≠ 0 → ∃ m n, x.hw aLamports = some m ∧ y.hw aLamports = some n ∧ m.toNat ≤ n.toNat)
+  | left (like : x.Like y) (more : x.len ≠ 0 → NoLess x y)
   | kept (u : UInt64) (own : x.own I) (tag : x.w 0 = some u) (here : AtName S I V k u) (told : u = Settle.checkTag → T x → y.own I → T y)
-      (after : u ≠ vaultTag_ ∧ y.nobodys ∨ y.own I ∧ y.w 0 = some u ∧ (u = vaultTag_ → y.len = x.len))
-  | made (u : UInt64) (no : x.nobodys) (own : y.own I) (tag : y.w 0 = some u) (here : AtName S I V k u) (other : u ≠ Settle.checkTag)
+      (after : u ≠ vaultTag_ ∧ y.nobodys ∨ y.own I ∧ y.w 0 = some u ∧ (u = vaultTag_ → y.len = x.len) ∧ ∀ t : Kind, u = Kit.word t.tag → NoLess x y)
+  | made (u : UInt64) (no : x.nobodys) (own : y.own I) (tag : y.w 0 = some u) (here : AtName S I V k u) (other : u ≠ Settle.checkTag) (paid : ∀ t : Kind, u = Kit.word t.tag → Priced S → Funded y)
   | given (signed : ∃ s, x.g.load .b1 (.ofNat (x.a + aSigner)) = some s ∧ s ≠ 0) (none_ : y.len = 0)
   | back (own : x.own I) (none_ : x.len = 0) (after : y.nobodys ∨ y.len = 0)
   | check (own : x.own I) (zero : x.w 0 = some 0) (own' : y.own I) (tag : y.w 0 = some Settle.checkTag) (told : T y)
@@ -73,6 +77,9 @@ theorem tags_apart (t u : Kind) (e : Kit.word t.tag = Kit.word u.tag) : t = u :=
   · exact of_decide_eq_true h
   · exact absurd e (bne_iff_ne.1 h)
 theorem others_apart : vaultTag_ ≠ Settle.checkTag ∧ vaultTag_ ≠ shellTag ∧ Settle.checkTag ≠ shellTag ∧ Kit.word "JSP2REV1" ≠ vaultTag_ ∧ Kit.word "JSP2REV1" ≠ Settle.checkTag := by decide +kernel
+
+/-- Such a name is of no kind of record. -/
+theorem unkind {p : Kind → Prop} {u : UInt64} (h : u ∈ 0 :: otherNames ++ strangeNames) (t : Kind) (e : u = Kit.word t.tag) : p t := absurd e.symm (names_apart t u h)
 
 /-- The name of a kind of record, and where that is. -/
 theorem AtName.kind {I V k : Dg} {t : Kind} {n : Nat} (h : At S I V t n k) : AtName S I V k (Kit.word t.tag) :=
@@ -132,6 +139,14 @@ def ownBy (r : Nat) (e : Ev) (o : Trail) : Bool :=
     | _ => false) &&
   (List.range 4).all fun j => Sym.look .b8 rProg (8 * j) e.cells = some (.old .b8 rProg (8 * j)) && Sym.look .b8 r (aOwner + 8 * j) e.cells = some (.old .b8 r (aOwner + 8 * j)) &&
     Sym.look .b8 r (aOwner + 8 * j) o.at_.sym.cells = some (.new (e.given + 3 + j))
+/-- It was made so, and has the lamports that it was made with. -/
+def fundedBy (r : Nat) (o : Trail) : Bool := o.evs.any fun e => Sym.look .b8 r aLamports o.at_.sym.cells = some (.new e.given) && ownBy r e o
+theorem fundedBy_own {r : Nat} {o : Trail} (h : fundedBy r o = true) : (o.evs.any fun e => ownBy r e o) = true := by
+  obtain ⟨e, he, h⟩ := List.any_eq_true.1 h
+  rw [Bool.and_eq_true] at h
+  exact List.any_eq_true.2 ⟨e, he, h.2⟩
+/-- It has the lamports that it had. -/
+def lamKept (r : Nat) (o : Trail) : Bool := Sym.look .b8 r aLamports o.at_.sym.cells = some (.old .b8 r aLamports)
 /-- And under a name that no vault's address is of. -/
 def strange (r : Nat) (o : Trail) : Bool := (o.evs.any fun e => ownBy r e o) && match Sym.look .b8 r (aData + 0) o.at_.sym.cells with | some (.lit u) => strangeNames.contains u | _ => false
 
@@ -189,18 +204,45 @@ theorem headKept_ok (h : headKept (j + 1) o = true) (own : (Acc.mk g (A j)).own 
 theorem lenKept_ok (h : lenKept (j + 1) o = true) : (Acc.mk g' (A j)).len = (Acc.mk g (A j)).len := by
   unfold Acc.len Acc.hw; rw [p.same W B H (by decide) (of_decide_eq_true h)]
 
+theorem lamKept_ok (h : lamKept (j + 1) o = true) : NoLess ⟨g, A j⟩ ⟨g', A j⟩ := by
+  obtain ⟨x, hx⟩ := W.there B p.lt (o := aLamports) (by decide)
+  exact ⟨x, x, hx, (p.same W B H (by decide) (of_decide_eq_true h)).trans hx, Nat.le_refl _⟩
+
+omit W B H in
+/-- What the event did that made it. -/
+theorem ownBy_made (evs : ∀ e ∈ o.evs, e.holds S ε U) {e : Ev} (he : e ∈ o.evs) (h : ownBy (j + 1) e o = true) : ∃ ge me q ks sz, Holds ε U ⟨e.cells, [], e.given⟩ ge ∧ Created S (ε.base q) (A j) (D + l) ks sz ge me ∧
+    e.notes = createNotes q (j + 1) ∧ ∀ i r p, e.notes[i]? = some (r, p) → ε.gave (e.given + i) = (me.load .b8 (ε.at_ r p)).getD 0 := by
+  simp only [ownBy, Bool.and_eq_true] at h
+  have act := h.1
+  obtain ⟨ge, me, He, does, gave⟩ := evs e he
+  cases ea : e.act with
+  | create q t ks n =>
+    rw [ea] at act does; simp only [Bool.and_eq_true, decide_eq_true_eq] at act; obtain ⟨rfl, nt⟩ := act
+    have cr : Created S (ε.base q) (ε.base (j + 1)) (ε.base rProg) ks n ge me := does
+    rw [p.base, p.prog] at cr; exact ⟨ge, me, q, ks, n, He, cr, nt, gave⟩
+  | grow q t ks n =>
+    rw [ea] at act does; simp only [Bool.and_eq_true, decide_eq_true_eq] at act; obtain ⟨rfl, nt⟩ := act; obtain ⟨sz, -, -, cr⟩ := does
+    rw [p.base, p.prog] at cr; exact ⟨ge, me, q, ks, sz, He, cr, nt, gave⟩
+  | permute | count | piece => rw [ea] at act; cases act
+
+/-- **It has lamports**, where a byte costs some. -/
+theorem fundedBy_ok (evs : ∀ e ∈ o.evs, e.holds S ε U) (h : fundedBy (j + 1) o = true) (P : Priced S) : Funded ⟨g', A j⟩ := by
+  obtain ⟨e, he, h⟩ := List.any_eq_true.1 h
+  simp only [Bool.and_eq_true, decide_eq_true_eq] at h
+  obtain ⟨ge, me, q, ks, sz, -, cr, nts, gave⟩ := ownBy_made p evs he h.2
+  obtain ⟨z, hz, nz⟩ := cr.funds P
+  refine ⟨z, (p.word W B H (o := aLamports) (by decide) h.1).trans (congrArg some ?_), nz⟩
+  show ε.gave e.given = z
+  have := gave 0 (j + 1) aLamports (by rw [nts]; rfl)
+  rw [Nat.add_zero, p.at_, show me.load .b8 _ = _ from hz] at this
+  exact this
+
 /-- **An account that was made is this program's**, and was nobody's. -/
 theorem made_own (hP : rProg ∈ U) (evs : ∀ e ∈ o.evs, e.holds S ε U) (h : (o.evs.any fun e => ownBy (j + 1) e o) = true) : (Acc.mk g (A j)).nobodys ∧ (Acc.mk g' (A j)).own (progOf g D l) := by
   obtain ⟨e, he, h⟩ := List.any_eq_true.1 h
+  obtain ⟨ge, me, q, ks, sz, He, cr, nts, gave⟩ := ownBy_made p evs he h
   simp only [ownBy, Bool.and_eq_true, decide_eq_true_eq, List.all_eq_true, List.mem_range] at h
-  obtain ⟨act, k⟩ := h
-  obtain ⟨ge, me, He, does, gave⟩ := evs e he
-  obtain ⟨q, ks, sz, cr, nts⟩ : ∃ q ks sz, Created S (ε.base q) (ε.base (j + 1)) (ε.base rProg) ks sz ge me ∧ e.notes = createNotes q (j + 1) := by
-    cases ea : e.act with
-    | create q t ks n => rw [ea] at act does; simp only [Bool.and_eq_true, decide_eq_true_eq] at act; obtain ⟨rfl, nt⟩ := act; exact ⟨q, ks, n, does, nt⟩
-    | grow q t ks n => rw [ea] at act does; simp only [Bool.and_eq_true, decide_eq_true_eq] at act; obtain ⟨rfl, nt⟩ := act; obtain ⟨sz, -, -, cr⟩ := does; exact ⟨q, ks, sz, cr, nt⟩
-    | permute | count | piece => rw [ea] at act; cases act
-  rw [p.base, p.prog] at cr
+  obtain ⟨-, k⟩ := h
   have ow : ∀ {i}, i < 4 → aOwner + 8 * i + 8 ≤ 10328 := fun hi => by simp only [aOwner]; omega
   refine ⟨fun i hi => ((p.same W B He (ow hi) (k i hi).1.2).symm.trans (cr.nobody i hi)), ?_⟩
   have ch : ∀ i, ∃ x, i < 4 → wd g (D + l + 8 * i) = some x ∧ wd g' (A j + (aOwner + 8 * i)) = some x := fun i => by
@@ -313,12 +355,12 @@ theorem foot_after (B : Began g0 g c A L D l) (W : Whole g D l) {Ks : List Nat} 
           obtain ⟨own, tag⟩ := named_ok W B H e0 eb p.lt n
           obtain ⟨own', tag'⟩ := headKept_ok W B H p k own tag
           have kv : keyOf_ g A (who v) = keyOf_ g A v := by unfold keyOf_; rw [← (q.first v hv).2.2]
-          exact .kept _ own tag (kv ▸ AtName.vault_) (fun e => absurd e others_apart.1) (.inr ⟨own', tag', fun _ => lenKept_ok W B H p ln⟩)
+          exact .kept _ own tag (kv ▸ AtName.vault_) (fun e => absurd e others_apart.1) (.inr ⟨own', tag', fun _ => lenKept_ok W B H p ln, unkind (by simp [otherNames])⟩)
         · obtain ⟨own, tag⟩ := named_ok W B H e0 eb p.lt n
           refine .kept _ own tag (.other (by simp [otherNames]) others_apart.2.1.symm) (fun e => absurd e others_apart.2.2.1.symm) ?_
           rcases k with k | k
           · obtain ⟨own', tag'⟩ := headKept_ok W B H p k own tag
-            exact .inr ⟨own', tag', fun e => absurd e.symm others_apart.2.1⟩
+            exact .inr ⟨own', tag', fun e => absurd e.symm others_apart.2.1, unkind (by simp [otherNames])⟩
           · exact .inl ⟨others_apart.2.1.symm, gone_ok W B H e0 eb p.lt p.there k⟩
       · obtain ⟨no, own, u, hu, tag⟩ := strange_ok W B H p hP evs s
         have : u ≠ vaultTag_ ∧ u ≠ Settle.checkTag := by
@@ -326,7 +368,8 @@ theorem foot_after (B : Began g0 g c A L D l) (W : Whole g D l) {Ks : List Nat} 
           rcases hu with rfl | rfl
           · exact others_apart.2.2.2
           · exact ⟨others_apart.2.1.symm, others_apart.2.2.1.symm⟩
-        exact .made u no own tag (.other (by simp only [List.mem_append]; exact .inr hu) this.1) this.2
+        have mem : u ∈ 0 :: otherNames ++ strangeNames := by simp only [List.mem_append]; exact .inr hu
+        exact .made u no own tag (.other mem this.1) this.2 (unkind mem)
       · exact h j hj wj s
   by_cases hk : ∃ j ∈ Ks, A i = A j
   · obtain ⟨j', hj', e'⟩ := hk
@@ -357,5 +400,5 @@ theorem foot_after (B : Began g0 g c A L D l) (W : Whole g D l) {Ks : List Nat} 
     · exact absurd ⟨j, hj, e⟩ hk
 
 end
-#assert_std_axioms made_own strange_ok foot_after
+#assert_std_axioms lamKept_ok fundedBy_ok made_own strange_ok foot_after
 end SolanaLift.Vault

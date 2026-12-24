@@ -267,9 +267,9 @@ theorem handed_ok (B : Began g0 g c A L D l) {v : Nat} (st : Setting S Q g g' c 
     rw [p.old st.whole B (o := aLen) (by decide), f]; rfl
   exact ⟨st.signs j p.lt s hs f, .given ⟨s, hs, f⟩ ((lenKept_ok st.whole B H p ln).trans z)⟩
 
-/-- What is asked of every state of a handler that sends: the vault, in place `v`, was sent something, and the account in place `r` is the entry's record. An account may be handed over. -/
+/-- What is asked of every state of a handler that sends: the vault, in place `v`, was sent something, and the account in place `r` is the entry's record, with the lamports that it was made with. An account may be handed over. -/
 def sendSays (Ks : List Nat) (v r : Nat) (who : Nat → Nat) (o : Trail) : Bool :=
-  isSent (who v + 1) o && madeEntry (who v + 1) (who r + 1) o && (o.evs.any fun e => ownBy (who r + 1) e o) && sitsSent (who v + 1) o && tidy (who v + 1) Ks who (fun q o => q == who r + 1 || handed q o) o
+  isSent (who v + 1) o && madeEntry (who v + 1) (who r + 1) o && fundedBy (who r + 1) o && sitsSent (who v + 1) o && tidy (who v + 1) Ks who (fun q o => q == who r + 1 || handed q o) o
 /-- Or it was sent nothing. -/
 def idleSays (Ks : List Nat) (v : Nat) (who : Nat → Nat) (o : Trail) : Bool := untouches o.at_ (who v + 1) && sits (who v + 1) o && tidy (who v + 1) Ks who handed o
 
@@ -289,7 +289,7 @@ theorem sends_kept (T : Tidy' S) (Y : SystemDoes S) {H : Comp} {N : Native Unit}
   have hd : ∀ j ∈ Ks, who j = j → handed (j + 1) o = true → _ := fun j hj wj s => handed_ok (Tx := Tx) B st H' (placeIn (who := who) B e0 eb (lt j hj) hj wj) s
   rcases Bool.or_eq_true_iff.1 says with says | says
   · simp only [sendSays, Bool.and_eq_true] at says
-    obtain ⟨⟨⟨⟨sent, made⟩, ev⟩, si⟩, t⟩ := says
+    obtain ⟨⟨⟨⟨sent, made⟩, fd⟩, si⟩, t⟩ := says
     have ur := mem_regionsOf.2 (.inr (.inr (.inr ⟨who r, h1, h2, rfl⟩)))
     have zp : rProg ∈ regionsOf Ks who := mem_regionsOf.2 (.inr (.inr (.inl rfl)))
     have kv' : keyOf_ g A (who v) = keyOf_ g A v := by unfold keyOf_; rw [← f3]
@@ -305,7 +305,7 @@ theorem sends_kept (T : Tidy' S) (Y : SystemDoes S) {H : Comp} {N : Native Unit}
     -- At its address nothing else is said.
     have new : Rec S K Q (progOf g D l) (keyOf_ g A v) (P.sends (dgOf g' (.ofNat (A (who r) + (aData + dBack)))) m now') Bs (keyOf_ g A (who r)) ⟨g', A (who r)⟩ :=
       ⟨fun {t n} a' _ => by obtain ⟨rfl, rfl⟩ := ad.two a a'; exact ⟨tag, entry⟩, fun _ no => absurd own no⟩
-    have no := (made_own st.whole B H' (placeIn (who := who) B e0 eb cr h1 h2) zp evs ev).1
+    have no := (made_own st.whole B H' (placeIn (who := who) B e0 eb cr h1 h2) zp evs (fundedBy_own fd)).1
     have isr : ∀ {j : Nat}, (j + 1 == who r + 1) = true → j = who r := fun s => by have := eq_of_beq s; omega
     refine .inr ⟨_, Bs, _, .inr (acts.wait more), ⟨some_, mine.2⟩, held, seat.sent H' e0 p0.there ⟨by omega, by omega⟩ p0.base si hV, kept, right_after B st lt q H' e0 eb ex evs t right (fun j hj wj s => ?_) (fun _ _ _ _ r => r.sent ts), fun _ _ _ r => r.sent ts,
       foot_after B st.whole lt q H' e0 eb ex evs kv t fun j hj wj s => ?_⟩
@@ -315,7 +315,7 @@ theorem sends_kept (T : Tidy' S) (Y : SystemDoes S) {H : Comp} {N : Native Unit}
       · exact ⟨fun a => absurd a (hd j hj wj s).1, fun a => absurd a (hd j hj wj s).1⟩
     · rcases Bool.or_eq_true_iff.1 s with s | s
       · obtain rfl := isr s
-        exact .made _ no own tag (.kind a) (names_apart .entry _ (by simp [otherNames]))
+        exact .made _ no own tag (.kind a) (names_apart .entry _ (by simp [otherNames])) fun _ _ => fundedBy_ok st.whole B H' (placeIn (who := who) B e0 eb cr h1 h2) evs fd
       · exact (hd j hj wj s).2
   · simp only [idleSays, Bool.and_eq_true] at says
     obtain ⟨⟨un, si⟩, t⟩ := says

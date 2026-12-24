@@ -26,7 +26,7 @@ can coincide. Some pairs are never one in an honest instruction, as a claim's va
   each run is its own, and all derive the same addresses.
 * *Addresses* (`Names`). No two of the vaults that there are, or of their records, have one address, and nobody signs for one. It is asked only of the vaults of that life: of all possible ones it would be false.
 * *What else happens* (`Life.other`). An account of the program that has data and lamports keeps its data and has no less. An account without lamports is gone when its transaction ends, so of those nothing is said.
-* *Lamports of a record* (`kept_paid`). A record that a run makes, or takes lamports from without closing it, has some afterwards, and so has a new vault. That is a fact about the program and is not proved.
+* *The price of a byte* (`Host.price`). What the runtime says that a byte costs is neither nothing nor more than 2^32 lamports. So an account that the program makes has some, which its records need to stay (`Turn.paid`).
 * *The certifier's word* (`Turn.certified`). Where a vault names no step ledger, the header that was certified is of some list of exits. L1 has nothing else to compare its root with.
 * *Time.* The slot is below 2^62, and the program ran fewer than 2^36 times.
 

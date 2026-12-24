@@ -119,7 +119,7 @@ theorem other_did (W : Whole g D l) (B : Began g0 g c A L D l) {o : Trail} (H : 
   rcases Bool.or_eq_true_iff.1 k with k | k
   · simp only [Bool.and_eq_true, bne_iff_ne] at k
     obtain ⟨own', tag'⟩ := headKept_ok W B H p k.1 own tag
-    exact .kept _ own tag name (fun e => absurd e k.2) (.inr ⟨own', tag', fun e => absurd e ne⟩)
+    exact .kept _ own tag name (fun e => absurd e k.2) (.inr ⟨own', tag', fun e => absurd e ne, unkind (by simp only [List.cons_append, List.mem_cons, List.mem_append]; exact .inr (.inl hu))⟩)
   · have z := gone_ok W B H e0 eb p.lt p.there k
     exact .kept _ own tag name (fun _ _ o' => absurd o' (z.not_own nz)) (.inl ⟨ne, z⟩)
 
@@ -457,13 +457,13 @@ theorem vault_there (T : Tidy' S) (Y : SystemDoes S) (B : Began g0 g c A L D l) 
 
 /-! ## A vault is made -/
 
-/-- The account in place `r` was made in this run under this program, of a vault's length and with a vault's name. -/
+/-- The account in place `r` was made in this run under this program, of a vault's length and with a vault's name, and has the lamports that it was made with. -/
 def newVault (r : Nat) (o : Trail) : Bool := (o.evs.any fun e => ownBy r e o && (match e.act with | .create _ _ _ n => n == vaultLen | _ => false) && Sym.look .b8 r aLen o.at_.sym.cells = some (.new (e.given + 2))) &&
-  Sym.look .b8 r (aData + 0) o.at_.sym.cells = some (.lit vaultTag_)
+  Sym.look .b8 r (aData + 0) o.at_.sym.cells = some (.lit vaultTag_) && fundedBy r o
 
-/-- **What `OPEN` does to each account of its transaction**: account 1 was nobody's and is a vault, and every other is as it was and has no less. -/
+/-- **What `OPEN` does to each account of its transaction**: account 1 was nobody's and is a vault that has lamports, and every other is as it was and has no less. -/
 theorem open_does (T : Tidy' S) (Y : SystemDoes S) (B : Began g0 g c A L D l) (W : Whole g D l) {n : Nat} (r : Life.open_.eval S statements (n + 1) 1 g = .ok g') :
-    TagSame g g' ∧ 1 < c ∧ (Acc.mk g (A 1)).nobodys ∧ IsVault ⟨g', A 1⟩ (progOf g D l) ∧ ∀ i, i < c → A i = A 1 ∨ (Acc.mk g (A i)).Like ⟨g', A i⟩ ∧
+    TagSame g g' ∧ 1 < c ∧ (Acc.mk g (A 1)).nobodys ∧ IsVault ⟨g', A 1⟩ (progOf g D l) ∧ (Priced S → Funded ⟨g', A 1⟩) ∧ ∀ i, i < c → A i = A 1 ∨ (Acc.mk g (A i)).Like ⟨g', A i⟩ ∧
       ((Acc.mk g (A i)).len ≠ 0 → ∃ m n, (Acc.mk g (A i)).hw aLamports = some m ∧ (Acc.mk g' (A i)).hw aLamports = some n ∧ m.toNat ≤ n.toNat) := by
   have c4 : c = 4 := by obtain ⟨m, h1, -⟩ := Res.bind_ok r; exact count_is (by decide +kernel) B h1
   have lt : ∀ i ∈ [0, 1], i < c := by rw [c4]; decide
@@ -474,7 +474,7 @@ theorem open_does (T : Tidy' S) (Y : SystemDoes S) (B : Began g0 g c A L D l) (W
   obtain ⟨f1, f2, f3⟩ := q.first 1 (by decide)
   have p := placeIn (who := who) B e0 eb (lt _ f1) f1 f2
   simp only [newVault, Bool.and_eq_true, decide_eq_true_eq] at made
-  obtain ⟨ev, tag⟩ := made
+  obtain ⟨⟨ev, tag⟩, fund⟩ := made
   obtain ⟨e, he, k⟩ := List.any_eq_true.1 ev
   simp only [Bool.and_eq_true, decide_eq_true_eq] at k
   obtain ⟨⟨by_, act⟩, len⟩ := k
@@ -501,7 +501,7 @@ theorem open_does (T : Tidy' S) (Y : SystemDoes S) (B : Began g0 g c A L D l) (W
     · cases act
   have tg := loose_tag H e0 says
   simp only [loose, Bool.and_eq_true] at says
-  refine ⟨tg, by omega, f3 ▸ no, f3 ▸ ⟨own, p.word W B H (o := aData + 0) (by decide) tag, ln⟩, fun i hi => ?_⟩
+  refine ⟨tg, by omega, f3 ▸ no, f3 ▸ ⟨own, p.word W B H (o := aData + 0) (by decide) tag, ln⟩, f3 ▸ fundedBy_ok W B H p evs fund, fun i hi => ?_⟩
   rcases touched B W lt q H e0 eb ex (spec := fun i => i + 1 == who 1 + 1) says.1.2 says.2 i hi with h | ⟨j, -, -, e, s⟩
   · exact .inr h
   · obtain rfl : j = who 1 := by have := eq_of_beq s; omega

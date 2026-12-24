@@ -150,7 +150,7 @@ def waited (o : Nat) : Stm := addTo zUntil (field vault o)
 def addJ (o : Nat) : Join := { stm := waited o, outs := [heapAt zUntil 8], names := [(0, zUntil - heap)], told := true }
 /-- The making of the new record's account. -/
 def createStm : Stm := create (at_ zProver) (at_ zRecord) [(lit (nameAt 0), 8), (vault + lit aKey, 32), (vault + lit (aData + vSeq), 8)] (lit batchLen)
-def batchNotes : List (Nat × Nat) := (3, aLen) :: (List.range 4).map (fun j => (3, aOwner + 8 * j)) ++ (List.range 4).map fun j => (3, sf bClaimed + 8 * j)
+def batchNotes : List (Nat × Nat) := (3, aLen) :: (List.range 4).map (fun j => (3, aOwner + 8 * j)) ++ (List.range 4).map (fun j => (3, sf bClaimed + 8 * j)) ++ [(3, aLamports)]
 def createJ : Join := { stm := createStm, outs := createOuts 1 3 batchLen, names := batchNotes, told := true }
 def settleJ : List Join := signedJ ++ tipJ ++ rootJ ++ [addJ vWindow, addJ vKeys, createJ]
 
@@ -210,7 +210,7 @@ def makes (U : List Nat) (e : Ev) : Bool := match through U statements [4] 400 2
 /-- The new record, in place 3, was made by the event `e` and has the words of the header. -/
 def recordIs (U : List Nat) (o : Trail) : Bool := o.evs.any fun e =>
   let l (q : Nat) : Option V := Sym.look .b8 3 q o.at_.sym.cells
-  e.act = .piece createStm && e.notes = batchNotes && makes U e && l (aData + 0) = some (.lit (word "SSQBATCH")) && l aLen = some (.new e.given) && l (sf bLeft) = some (hd hTotal) &&
+  e.act = .piece createStm && e.notes = batchNotes && makes U e && l (aData + 0) = some (.lit (word "SSQBATCH")) && l aLen = some (.new e.given) && l (sf bLeft) = some (hd hTotal) && l aLamports = some (.new (e.given + 9)) &&
     (List.range 4).all fun j => l (aOwner + 8 * j) = some (.new (e.given + 1 + j)) && l (sf bClaimed + 8 * j) = some (.new (e.given + 5 + j)) && l (sf bExits + 8 * j) = some (hd (hExits + 8 * j))
 /-- Who pays for an account that is made has no data. -/
 def payerBare : Fact := ⟨.eq, .old .b8 1 aLen, .lit 0, true⟩
@@ -440,6 +440,7 @@ structure NewRec (S : Runtime) (g g' : GuestMem) (A : Nat → Nat) (D l : Nat) :
   left : wd g' (A 2 + sf bLeft) = wd g (D + hTotal)
   bits : ∀ j, j < 256 → Life.taken g' (A 2) j = false
   bare : wd g (A 0 + aLen) = some 0
+  funds : Priced S → Funded ⟨g', A 2⟩
 
 theorem create_ran : createRuns 1 3 3 (.lit (.ofNat 176)) = true := by decide +kernel
 
@@ -471,7 +472,7 @@ theorem Ran.record (T : Tidy' S) (Y : SystemDoes S) (ex : ε.ext = extOf L) (p0 
   have cb : sf bClaimed = 232 := rfl
   obtain ⟨e, he, h⟩ := List.any_eq_true.1 h
   simp only [Bool.and_eq_true, List.all_eq_true, decide_eq_true_eq, List.mem_range] at h
-  obtain ⟨⟨⟨⟨⟨⟨ea, en⟩, mk⟩, tg⟩, ln⟩, lf⟩, ws⟩ := h
+  obtain ⟨⟨⟨⟨⟨⟨⟨ea, en⟩, mk⟩, tg⟩, ln⟩, lf⟩, lm⟩, ws⟩ := h
   obtain ⟨ge, me, He, does, gave⟩ := R.evs e he
   rw [ea] at does
   obtain ⟨n, d, run⟩ := does
@@ -509,7 +510,7 @@ theorem Ran.record (T : Tidy' S) (Y : SystemDoes S) (ex : ε.ext = extOf L) (p0 
       refine congrArg some ((nt (k := 1 + j) (by rcases (by omega : j = 0 ∨ j = 1 ∨ j = 2 ∨ j = 3) with rfl | rfl | rfl | rfl <;> rfl) (made.now.owner j hj)).trans ?_)
       rw [Ku.wd F (by omega) (off_heap (by omega))]
     have sz : (UInt64.ofNat 176).toNat = 176 := rfl
-    refine ⟨?_, fun j hj => ?_, ⟨_, own, (dgOf_load F fun j hj => ?_).symm⟩, p2.word W B R.holds (o := aData + 0) (by decide) tg, ?_, ?_, ?_, fun j hj => ?_, ?_⟩
+    refine ⟨?_, fun j hj => ?_, ⟨_, own, (dgOf_load F fun j hj => ?_).symm⟩, p2.word W B R.holds (o := aData + 0) (by decide) tg, ?_, ?_, ?_, fun j hj => ?_, ?_, fun P => ?_⟩
     · obtain ⟨w, call, addr⟩ := made.address
       have w' : ∀ x ∈ batchWs, wd u x.1 = some (x.2.val ε') := fun x hx => Life.Says.at_ (s1' x hx).2.2 Ru Ku.flat (s1' x hx).1 (s1' x hx).2.1
       have a := derived_at (S := S) (g := u) (m := w) Ku.flat (k1 := A 1 + aKey) (k2 := A 1 + (aData + vSeq)) (pr := D + l) (n2 := 8) (name := "SSQBATCH") (w' _ (List.mem_of_getElem? (i := 1) rfl)) (w' _ (List.mem_of_getElem? (i := 2) rfl))
@@ -549,6 +550,8 @@ theorem Ran.record (T : Tidy' S) (Y : SystemDoes S) (ex : ε.ext = extOf L) (p0 
       unfold Life.taken
       rw [show A 2 + (sf bClaimed + j / 8) = A 2 + (sf bClaimed + 8 * (j / 8 / 8)) + j / 8 % 8 by omega, this]; exact Nat.zero_testBit _
     · exact (Ku.wd F (p := A 0 + aLen) (by omega) (off_heap (by omega))).symm.trans made.bare
+    · obtain ⟨z, hz, nz⟩ := made.funds P
+      exact ⟨z, (p2.word W B R.holds (o := aLamports) (by decide) lm).trans (congrArg some (nt (k := 9) rfl hz)), nz⟩
   · cases mk
 
 /-! ## The entries that were taken, and the first that waits -/
@@ -752,7 +755,7 @@ theorem settled_foot (T : Tidy' S) (Y : SystemDoes S) {Tx : Acc → Prop} {Ks : 
     refine foot_after B W lt q (R.withBare_ p0 nr) R.start R.base ex R.evs k1 td fun j hj wj s => ?_
     obtain rfl : j = 2 := by have := eq_of_beq (show (j + 1 == 3) = true from s); omega
     obtain ⟨x, hx⟩ := W.there B p1.lt (o := aData + vSeq) (by decide)
-    exact .made _ nr.nobody nr.own nr.tag (.kind (nr.at_ B.flat hx)) (names_apart .batch _ (by simp [otherNames]))
+    exact .made _ nr.nobody nr.own nr.tag (.kind (nr.at_ B.flat hx)) (names_apart .batch _ (by simp [otherNames])) fun _ _ => nr.funds
 
 theorem settled_kept (T : Tidy' S) (Y : SystemDoes S) {H : Comp} {N : Native Unit} {vault : Dg} {Tx : Acc → Prop} {Ks : List Nat} {who : Nat → Nat} (kt : ∀ i ∈ K7, i ∈ Ks) (lt : ∀ i ∈ Ks, i < c) (B : Began g0 g c A L D l)
     (st : Setting S Q g g' c A D l 1) (q : SameOf Ks A who) (H' : Holds ε (regionsOf Ks who) o.at_.sym g') (e0 : ε.g0 = g) (eb : ε.base = baseOf A D l) (ex : ε.ext = extOf L)

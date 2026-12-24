@@ -1,5 +1,5 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
-import SolanaLift.Vault.HomeWays
+import SolanaLift.Vault.HomeWaysDeep
 
 /-!
 # The books after an account of the last state was paid
@@ -81,14 +81,14 @@ theorem recAt_ok (hP : rProg ∈ U) (evs : ∀ e ∈ o.evs, e.holds S ε U) {V :
     (Acc.mk g' (A j)).own (progOf g D l) ∧ (Acc.mk g' (A j)).w 0 = some (Kit.word t.tag) ∧ (Acc.mk g' (A j)).len = n ∧ Did S Tx (progOf g D l) V (keyOf_ g A j) ⟨g, A j⟩ ⟨g', A j⟩ := by
   have ne := fun u h => names_apart t u h
   simp only [recAt, Bool.or_eq_true, Bool.and_eq_true, decide_eq_true_eq] at h
-  rcases h with ⟨⟨e, lg⟩, tg⟩ | ⟨⟨x, hk⟩, lk⟩
-  · obtain ⟨no, own⟩ := made_own W B H p hP evs e
+  rcases h with ⟨⟨lg, fd⟩, tg⟩ | ⟨⟨⟨x, hk⟩, lk⟩, lm⟩
+  · obtain ⟨no, own⟩ := made_own W B H p hP evs (fundedBy_own fd)
     have tag := p.word W B H (o := aData + 0) (by decide) tg
-    exact ⟨own, tag, madeLong_ok W B H p evs hn lg, .made _ no own tag (.kind a) (ne _ (by simp [otherNames]))⟩
+    exact ⟨own, tag, madeLong_ok W B H p evs hn lg, .made _ no own tag (.kind a) (ne _ (by simp [otherNames])) fun _ _ => fundedBy_ok W B H p evs fd⟩
   · have own := ownX_own W B H p x
     have tag := (r.says a own).1
     obtain ⟨own', tag'⟩ := headKept_ok W B H p hk own tag
-    exact ⟨own', tag', (lenKept_ok W B H p lk).trans (len own), .kept _ own tag (.kind a) (fun e => absurd e (ne _ (by simp [otherNames]))) (.inr ⟨own', tag', fun e => absurd e (ne _ (by simp [otherNames]))⟩)⟩
+    exact ⟨own', tag', (lenKept_ok W B H p lk).trans (len own), .kept _ own tag (.kind a) (fun e => absurd e (ne _ (by simp [otherNames]))) (.inr ⟨own', tag', fun e => absurd e (ne _ (by simp [otherNames])), fun _ _ => lamKept_ok W B H p lm⟩)⟩
 end
 
 /-! ## A Solana account of the last state -/
@@ -288,14 +288,14 @@ theorem portAt_ok (W : Whole g D l) (B : Began g0 g c A L D l) {o : Trail} (H : 
   rcases h with ⟨e, tg⟩ | ⟨⟨x, tg⟩, hk⟩
   · obtain ⟨no, own⟩ := made_own W B H p hP evs e
     have tag : (Acc.mk g' (A j)).w 0 = some portsTag := p.word W B H (o := aData + 0) (by decide) tg
-    exact ⟨fun {t _} a => ports_apart t (Option.some.inj ((made no own a).symm.trans tag)), .made _ no own tag here ports_other.2⟩
+    exact ⟨fun {t _} a => ports_apart t (Option.some.inj ((made no own a).symm.trans tag)), .made _ no own tag here ports_other.2 fun t e => absurd e.symm (ports_apart t)⟩
   · have own := ownX_own W B H p x
     have tag : (Acc.mk g (A j)).w 0 = some portsTag := by
       have f := H.fact tg
       simp only [Fact.holds, evalJcc64, beq_iff_eq] at f
       exact (p.old W B (o := aData + 0) (by decide)).trans (congrArg some f)
     obtain ⟨own', tag'⟩ := headKept_ok W B H p hk own tag
-    exact ⟨fun {t _} a => ports_apart t (Option.some.inj ((r.says a own).1.symm.trans tag)), .kept _ own tag here (fun e => absurd e ports_other.2) (.inr ⟨own', tag', fun e => absurd e ports_other.1⟩)⟩
+    exact ⟨fun {t _} a => ports_apart t (Option.some.inj ((r.says a own).1.symm.trans tag)), .kept _ own tag here (fun e => absurd e ports_other.2) (.inr ⟨own', tag', fun e => absurd e ports_other.1, fun t e => absurd e.symm (ports_apart t)⟩)⟩
 
 theorem owned_own (W : Whole g D l) (B : Began g0 g c A L D l) {i : Nat} (hi : i < c) (h : OwnedAt g (A i) (D + l)) : (Acc.mk g (A i)).own (progOf g D l) := (own_iff W B hi).2 fun j hj x hx y hy => by
   obtain ⟨z, h1, h2⟩ := h j hj
@@ -348,15 +348,15 @@ theorem home_kept (T : Tidy' S) (Y : SystemDoes S) {N : Native Unit} {vault : Dg
     · exact way_1'
     · exact way_2
     · exact way_2'
-  unfold wayRuns at runs
+  unfold wayRuns wayTo at runs
   split at runs
   case h_2 => cases runs
   rename_i outs ho
   obtain ⟨o, om, ε, eb, ex, e0, H', -, evs⟩ := sweepOf_ran T Y B lt q' ho text
   have says := List.all_eq_true.mp runs o om
   rw [not_absurd H', Bool.false_or] at says
-  simp only [waySays, Bool.and_eq_true] at says
-  obtain ⟨⟨⟨⟨t, si⟩, ra⟩, ra7⟩, ra8⟩ := says
+  simp only [wayKeeps, wayMarks, Bool.and_eq_true] at says
+  obtain ⟨⟨t, si⟩, ⟨ra, ra7⟩, ra8⟩ := says
   have wi : ∀ i, i ≠ 3 → who i = i := fun i h => by rcases hw with rfl | rfl <;> simp [keyToo, h]
   have five : ∀ {i}, i < 5 → i ∈ wayKs dp := fun {i} h => List.mem_append_left _ (List.mem_append_left _ ((by decide : ∀ i, i < 5 → i ∈ [0, 1, 2, 3, 4]) i h))
   have zp : rProg ∈ regionsOf (wayKs dp) who := mem_regionsOf.2 (.inr (.inr (.inl rfl)))

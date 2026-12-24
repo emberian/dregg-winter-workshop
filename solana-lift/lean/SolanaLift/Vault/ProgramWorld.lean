@@ -14,8 +14,8 @@ import SolanaLift.Vault.ToldKept
 anything else happens on Solana. `the_program_is_the_models`: at each moment of such a life every vault of the program is a port that the model's instructions led to, and every account at an address of one of
 its records says what the port says; or a run of that life hashed two things that have one digest.
 
-Nothing is asked of any record, of any check or of any handler, but for `kept_paid`, that a run leaves the records with some lamports, which is a field of the step. What each handler with a vault
-does is `Handled`, one statement for all of them, and `OpenKept.open_port` is what the one that begins a vault leaves.
+Nothing is asked of any record, of any check or of any handler. What each handler with a vault does is `Handled`, one statement for all of them, and `OpenKept.open_port` is what the one that begins a vault
+leaves. That a record keeps some lamports, without which it would be gone when its transaction ends, is `Turn.paid`; it stands on what the runtime says of the rent, `Host.price`.
 -/
 
 namespace SolanaLift.Vault
@@ -40,10 +40,6 @@ structure Sound (x : Acc) : Prop where
   low : input ≤ x.a
   high : x.a < 2 ^ 40
 
-def Funded (x : Acc) : Prop := ∃ n, x.hw aLamports = some n ∧ n ≠ 0
-/-- `y` has no fewer lamports than `x`. -/
-def NoLess (x y : Acc) : Prop := ∃ m n, x.hw aLamports = some m ∧ y.hw aLamports = some n ∧ m.toNat ≤ n.toNat
-
 /-- **The addresses of the vaults that there are in this life**, `Vs`, and of their records: no two are one. `S₀` is the runtime on the day of deployment. -/
 structure Names (S₀ : Runtime) (I : Dg) (Vs : Dg → Prop) : Prop where
   prog : I ≠ Dg.zero
@@ -60,6 +56,8 @@ structure Host (S₀ S : Runtime) (K : List UInt8 → Nat → UInt64) (I : Dg) (
   hashes : Hashes S K
   answers : Answers h S
   clock : Tells S now
+  /-- The rent is that of the chain, a constant: a byte costs some lamports, and at most 2^32. -/
+  price : Priced S
   derives : ∀ seeds x, Derived S I seeds x ↔ Derived S₀ I seeds x
 
 /-- **What the runtime does for one run of the program `I`**: before it, all accounts are `W`, and after it `W'`. The run's `c` accounts are at `A` in the memory `m`. -/
@@ -97,9 +95,7 @@ inductive Life (S₀ : Runtime) (K : List UInt8 → Nat → UInt64) (Q : Asked) 
   | ran {rs : List Past_} {clock now k : Nat} {W W' : World} {S : Runtime} {h : SyscallHandler} {vm v : VmState} (was : Life S₀ K Q I Vs out rs clock W) (on : clock ≤ now) (host : Host S₀ S K I h now)
       (V : Entry vm) (F : Flat vm.mem) (run : Accepts out.prog h k vm v)
       (turn : ∀ {m : GuestMem} {c D l : Nat} {A L : Nat → Nat}, Walks S vm.mem m → Began vm.mem m c A L D l → Turn S₀ S K I Vs Q W W' m v.mem c A D l)
-      (begun : ∀ k, IsVault (W' k) I → Vs k)
-      /- A record that the run made, or that it took lamports from and did not close, has some lamports after it, and so has a vault that it began. -/
-      (kept_paid : ∀ k, (W' k).own I → ¬ ((W k).own I ∧ NoLess (W k) (W' k)) → ((∃ V, Vs V ∧ ∃ (t : Kind) (n : Nat), At S₀ I V t n k) ∨ IsVault (W' k) I ∧ ¬ IsVault (W k) I) → Funded (W' k)) :
+      (begun : ∀ k, IsVault (W' k) I → Vs k) :
       Life S₀ K Q I Vs out (⟨W, S, vm.mem⟩ :: rs) now W'
   /-- Anything else that happened on Solana. An account of the program that has data and lamports keeps its data and has no less: only its owner does otherwise. One without lamports is gone when its transaction
   ends. Whoever else makes an account for the program makes it with zeros; and at the address of a vault or a record nobody does, for nobody signs for it. -/
@@ -192,12 +188,13 @@ theorem Held.funded {rent : Nat} (h : Held P rent x.g x.a) (r : 0 < rent) : Fund
   obtain ⟨z, a, b⟩ := h.lamports
   exact ⟨z, a, fun e => by rw [e] at b; have : (0 : UInt64).toNat = 0 := rfl; omega⟩
 
-theorem says_sized {t : Kind} {n : Nat} (h : Says_ K Q V P Bs x t n) : x.len ≠ 0 := by
+theorem says_long {t : Kind} {n : Nat} (h : Says_ K Q V P Bs x t n) : 8 ≤ x.len := by
   cases t with
   | entry => have := h.size; have : depositLen = 226 := rfl; omega
   | batch => have := h.1; have : batchLen = 176 := rfl; omega
   | places => have := h.2.1; omega
   | went => have := h.2.size; have : wentLen = 64 := rfl; omega
+theorem says_sized {t : Kind} {n : Nat} (h : Says_ K Q V P Bs x t n) : x.len ≠ 0 := by have := says_long h; omega
 
 /-- The runtime of a run and that of the first day have the same records. -/
 theorem at_iff (d : ∀ seeds x, Derived S I seeds x ↔ Derived S₀ I seeds x) {t : Kind} {n : Nat} : At S I V t n k ↔ At S₀ I V t n k := and_congr_right fun _ => d _ _
@@ -267,6 +264,30 @@ theorem did_checks {S' : Runtime} {V' : Dg} (nz : I ≠ Dg.zero) (tl : ∀ {x y 
     · exact absurd own' (n.not_own nz)
     · omega
   | check own zero own'' tag told => exact told
+
+/-- **An account at the address of a record has lamports after a run**, if it had some when it was this program's before. -/
+theorem did_paid {S' : Runtime} {V' : Dg} (nz : I ≠ Dg.zero) (price : Priced S') (d : Did S' Tx I V' k x y) {t : Kind} (was : x.own I → x.w 0 = some (Kit.word t.tag) ∧ x.len ≠ 0 ∧ Funded x)
+    (made : x.nobodys → y.own I → y.w 0 = some (Kit.word t.tag)) (signed : ∀ s, x.g.load .b1 (.ofNat (x.a + aSigner)) = some s → s ≠ 0 → False) (o : y.own I) : Funded y := by
+  have up : x.own I → NoLess x y → Funded y := fun ox ⟨p, q, h1, h2, h3⟩ => by
+    obtain ⟨z, hz, ne⟩ := (was ox).2.2
+    cases (show some p = some z from h1.symm.trans hz)
+    refine ⟨q, h2, fun e => ne (UInt64.toNat_inj.mp ?_)⟩
+    rw [e] at h3
+    have : (0 : UInt64).toNat = 0 := rfl
+    omega
+  cases d with
+  | left like more =>
+    have ox := like.own_.1 o
+    exact up ox (more (was ox).2.1)
+  | kept u own tag here told after =>
+    have e : u = Kit.word t.tag := Option.some.inj (tag.symm.trans (was own).1)
+    rcases after with ⟨-, n⟩ | ⟨-, -, -, l⟩
+    · exact absurd o (n.not_own nz)
+    · exact up own (l t e)
+  | made u no own tag here other paid => exact paid t (Option.some.inj (tag.symm.trans (made no o))) price
+  | given s none_ => obtain ⟨s, h1, h2⟩ := s; exact (signed s h1 h2).elim
+  | back own none_ after => exact absurd none_ (was own).2.1
+  | check own zero own' tag told => exact absurd (Option.some.inj ((was own).1.symm.trans zero)) (names_apart t 0 (by simp))
 
 /-- Less than eight bytes make no name. -/
 theorem no_name {u : UInt64} (h : u.toNat < 2 ^ 56) : u ≠ Settle.checkTag := fun e => by
@@ -408,6 +429,26 @@ theorem Turn.told (tn : Turn S₀ S K I Vs Q W W' m g' c A D l) (st : Stands S�
     rw [e] at own tag long ⊢
     exact st.checks k own tag long
 
+/-- **The records have lamports after a run**, of whatever vault. -/
+theorem Turn.paid (tn : Turn S₀ S K I Vs Q W W' m g' c A D l) (lv : Leaves_ S m g') (st : Stands S₀ Tx K Q N I Vs n clock W) (nz : I ≠ Dg.zero) (price : Priced S)
+    (F : ∀ i, i < c → ∃ V', Did S Tx I V' (keyOf_ m A i) ⟨m, A i⟩ ⟨g', A i⟩) (V : Dg) (hV : Vs V) (t : Kind) (j : Nat) (k : Dg) (a : At S₀ I V t j k) (o : (W' k).own I) : Funded (W' k) := by
+  by_cases h : ∃ i, i < c ∧ k = keyOf_ m A i
+  · obtain ⟨i, hi, rfl⟩ := h
+    obtain ⟨V', d⟩ := F i hi
+    obtain ⟨lk, lam⟩ := tn.given_ i hi
+    rw [tn.after i hi] at o ⊢
+    refine did_paid (t := t) nz price d (fun ox => ?_) (fun no own => tn.made g' lv i hi no own V hV a) (fun s h1 h2 => (tn.signs i hi s h1 h2 V hV).2 t j a) o
+    have ow := lk.own_.1 ox
+    obtain ⟨z, hz, ne⟩ := st.paid V hV t j _ a ow
+    by_cases iv : IsVault (W V) I
+    · obtain ⟨P, Bs, rent, more, slot, -, -, -, b⟩ := st.vaults V iv
+      obtain ⟨tag, says⟩ := (b.recs _).says a ow
+      exact ⟨(lk.data 0 (says_long says)).trans tag, by rw [lk.len_]; exact says_sized says, z, lam.trans hz, ne⟩
+    · exact absurd ow ((st.free V hV iv t j _ a).not_own nz)
+  · have e := tn.rest k fun i hi e => h ⟨i, hi, e⟩
+    rw [e] at o ⊢
+    exact st.paid V hV t j k a o
+
 /-- What a run that has no vault did is far from every vault. -/
 theorem foot_far (F : FootAny Tx m g' c A D l) (e : progOf m D l = I) (V : Dg) (i : Nat) (hi : i < c) :
     ∃ S' V', Did S' Tx I V' (keyOf_ m A i) ⟨m, A i⟩ ⟨g', A i⟩ ∧ ∀ u, AtName S' I V' (keyOf_ m A i) u → (∀ t n, u = Kit.word t.tag → ¬ At S₀ I V t n (keyOf_ m A i)) ∧ (u = vaultTag_ → keyOf_ m A i ≠ V) := by
@@ -428,7 +469,7 @@ theorem vault_stays {S : Runtime} (nz : I ≠ Dg.zero) (d : Did S Tx I V V x y) 
   | left like more => exact iv.like like
   | kept u own tag here told after =>
     obtain rfl : u = vaultTag_ := Option.some.inj (tag.symm.trans iv.tag)
-    rcases after with ⟨n, -⟩ | ⟨o, w, l⟩
+    rcases after with ⟨n, -⟩ | ⟨o, w, l, -⟩
     · exact absurd rfl n
     · exact ⟨o, w, (l rfl).trans iv.len⟩
   | made u no own tag here other => exact absurd iv.own (no.not_own nz)
@@ -455,8 +496,7 @@ theorem sorts : ∀ x ∈ handlers, (∃ v, (x.1, v) ∈ onVault) ∨ x = (Life.
 /-- **One run**: every vault's books are right after it, or it met a clash. -/
 theorem ran_stands {out : Assembled} (b : build = .ok out) (names : Names S₀ I Vs) (hd : Handled Tx K Q N) (ck : Checked_ Tx) {rs : List Past_} {h : SyscallHandler} {vm v : VmState} {k : Nat}
     (st : Stands S₀ Tx K Q N I Vs n clock W) (hn : n < 2 ^ 36) (ht : now < 2 ^ 62) (on : clock ≤ now) (host : Host S₀ S K I h now) (V : Entry vm) (F : Flat vm.mem) (run : Accepts out.prog h k vm v)
-    (turn : ∀ {m : GuestMem} {c D l : Nat} {A L : Nat → Nat}, Walks S vm.mem m → Began vm.mem m c A L D l → Turn S₀ S K I Vs Q W W' m v.mem c A D l) (begun : ∀ k, IsVault (W' k) I → Vs k)
-    (kept_paid : ∀ k, (W' k).own I → ¬ ((W k).own I ∧ NoLess (W k) (W' k)) → ((∃ V, Vs V ∧ ∃ (t : Kind) (n : Nat), At S₀ I V t n k) ∨ IsVault (W' k) I ∧ ¬ IsVault (W k) I) → Funded (W' k)) :
+    (turn : ∀ {m : GuestMem} {c D l : Nat} {A L : Nat → Nat}, Walks S vm.mem m → Began vm.mem m c A L D l → Turn S₀ S K I Vs Q W W' m v.mem c A D l) (begun : ∀ k, IsVault (W' k) I → Vs k) :
     Met S₀ K Q I (⟨W, S, vm.mem⟩ :: rs) ∨ Stands S₀ Tx K Q N I Vs (n + 1) now W' := by
   have T := host.tidy; have Y := host.system
   obtain ⟨i, m0, m, tag, F1, h0, e1, K1, t, x, hx, rfl, g', r, fin⟩ := vault_runs b host.answers V F run
@@ -474,20 +514,11 @@ theorem ran_stands {out : Assembled} (b : build = .ok out) (names : Names S₀ I
   have nz := names.prog
   have eI := tn.prog
   have W0 := tn.whole
-  have pd : ∀ V, Vs V → ∀ (t : Kind) (n : Nat) k, At S₀ I V t n k → (W' k).own I → Funded (W' k) := fun V hV t n k a o => by
-    by_cases h : (W k).own I ∧ NoLess (W k) (W' k)
-    · obtain ⟨own, p, q, h1, h2, h3⟩ := h
-      obtain ⟨z, hz, ne⟩ := st.paid V hV t n k a own
-      cases (show some p = some z from h1.symm.trans hz)
-      refine ⟨q, h2, fun e => ne (UInt64.toNat_inj.mp ?_)⟩
-      rw [e] at h3
-      have : (0 : UInt64).toNat = 0 := rfl
-      omega
-    · exact kept_paid k o h (.inl ⟨V, hV, t, n, a⟩)
   -- Without a vault.
   have plain_ : TagSame m g' ∧ FootAny Tx m g' c A D l → Stands S₀ Tx K Q N I Vs (n + 1) now W' := fun ⟨s, ft⟩ => by
     rw [ends s] at tn
-    refine st.next on tn.sound begun (fun _ => False) (fun V hV _ k => tn.spares B lv nz st.sound hV (fun i hi => foot_far ft eI V i hi) k) (fun _ h => h.elim) (fun k => tn.told st ck.like nz (fun i hi => ?_) k) pd
+    refine st.next on tn.sound begun (fun _ => False) (fun V hV _ k => tn.spares B lv nz st.sound hV (fun i hi => foot_far ft eI V i hi) k) (fun _ h => h.elim) (fun k => tn.told st ck.like nz (fun i hi => ?_) k)
+      (tn.paid lv st nz host.price fun i hi => ⟨Dg.zero, by have := ft S Dg.zero i hi; rwa [eI] at this⟩)
     obtain ⟨S', V', d, -⟩ := foot_far (S₀ := S₀) ft eI Dg.zero i hi
     exact ⟨S', V', d⟩
   rcases sorts x hx with ⟨v', hv'⟩ | rfl | rfl | rfl | rfl
@@ -525,7 +556,7 @@ theorem ran_stands {out : Assembled} (b : build = .ok out) (names : Names S₀ I
     rw [ends same] at tn
     have foot' : ∀ i, i < c → Did S Tx I (keyOf_ m A v') (keyOf_ m A i) ⟨m, A i⟩ ⟨g', A i⟩ := fun i hi => by have := foot i hi; rwa [eI] at this
     refine .inr (st.next on tn.sound begun (· = keyOf_ m A v') (fun U hU ne k => tn.spares B lv nz st.sound hU (fun i hi => ⟨S, _, foot' i hi, fun u a => ⟨fun t n e => ?_, fun e => ?_⟩⟩) k) (fun U e => ?_)
-      (fun k => tn.told st ck.like nz (fun i hi => ⟨S, _, foot' i hi⟩) k) pd)
+      (fun k => tn.told st ck.like nz (fun i hi => ⟨S, _, foot' i hi⟩) k) (tn.paid lv st nz host.price fun i hi => ⟨_, foot' i hi⟩))
     · obtain ⟨n', a'⟩ := a.record t e
       exact fun a2 => ne (names.two hU hV a2 ((at_iff d).1 a')).1
     · exact fun e' => ne (e'.symm.trans (a.vault e))
@@ -548,7 +579,7 @@ theorem ran_stands {out : Assembled} (b : build = .ok out) (names : Names S₀ I
       · exact ⟨slot, Nat.le_trans le on, since, early.later on, books⟩
       · exact ⟨now, Nat.le_refl _, .then_ now (Nat.le_trans le on) since act, early.acts on act, books⟩
   · -- One that begins a vault.
-    obtain ⟨same, lt, no, iv, rest_⟩ := open_does T Y B W0 r
+    obtain ⟨same, lt, no, iv, fund, rest_⟩ := open_does T Y B W0 r
     obtain ⟨root, now', start, lease, wind, window, gap, rent, more, clk, le, small, held, seat⟩ := open_port T Y B W0 r
     obtain rfl := host.clock _ clk
     rw [ends same] at tn
@@ -560,17 +591,16 @@ theorem ran_stands {out : Assembled} (b : build = .ok out) (names : Names S₀ I
     have key : ∀ {i}, A i = A 1 → keyOf_ m A i = keyOf_ m A 1 := fun e => by unfold keyOf_; rw [e]
     have foot : ∀ i, i < c → Did S Tx I (keyOf_ m A 1) (keyOf_ m A i) ⟨m, A i⟩ ⟨g', A i⟩ := fun i hi => by
       rcases rest_ i hi with e | ⟨a, b⟩
-      · rw [key e, e]; exact .made vaultTag_ no iv.own iv.tag AtName.vault_ others_apart.1
+      · rw [key e, e]; exact .made vaultTag_ no iv.own iv.tag AtName.vault_ others_apart.1 (unkind (by simp [otherNames]))
       · exact .left a b
     refine .inr (st.next on tn.sound begun (· = keyOf_ m A 1) (fun U hU ne k => tn.spares B lv nz st.sound hU (fun i hi => ⟨S, _, foot i hi, fun u a => ⟨fun t n e => ?_, fun e => ?_⟩⟩) k) (fun U e => ?_)
-      (fun k => tn.told st ck.like nz (fun i hi => ⟨S, _, foot i hi⟩) k) pd)
+      (fun k => tn.told st ck.like nz (fun i hi => ⟨S, _, foot i hi⟩) k) (tn.paid lv st nz host.price fun i hi => ⟨_, foot i hi⟩))
     · obtain ⟨n', a'⟩ := a.record t e
       exact fun a2 => ne (names.two hU hV a2 ((at_iff host.derives).1 a')).1
     · exact fun e' => ne (e'.symm.trans (a.vault e))
     · subst e
       have rich : 0 < rent := by
-        obtain ⟨z, h1, h2⟩ := kept_paid _ iv'.own (fun h => ((tn.given_ 1 lt).1.nobodys_.1 no).not_own nz h.1) (.inr ⟨iv', was⟩)
-        rw [we] at h1
+        obtain ⟨z, h1, h2⟩ := fund host.price
         obtain ⟨z', h3, h4⟩ := held.lamports
         cases (show some z = some z' from h1.symm.trans h3)
         have h4 : z.toNat = rent + 0 := h4
@@ -657,12 +687,12 @@ theorem life_stands {out : Assembled} (b : build = .ok out) (names : Names S₀ 
   induction life with
   | deployed now sound none_ free =>
     exact fun _ _ => .inr ⟨sound, fun k iv => absurd iv.own (none_ k), fun V iv => absurd iv.own (none_ V), fun V hV _ t n k a => free V hV t n k a, fun k o => absurd o (none_ k), fun _ _ _ _ k _ o => absurd o (none_ k)⟩
-  | ran was on host V F run turn begun kept_paid ih =>
+  | ran was on host V F run turn begun ih =>
     intro hn ht
     rw [List.length_cons] at hn
     rcases ih (by omega) (by omega) with ⟨r, hr, q⟩ | st
     · exact .inl ⟨r, List.mem_cons_of_mem _ hr, q⟩
-    · exact ran_stands b names hd ck st (by omega) ht on host V F run turn begun kept_paid
+    · exact ran_stands b names hd ck st (by omega) ht on host V F run turn begun
   | other was on sound owned made quiet ih =>
     intro hn ht
     exact (ih hn (by omega)).imp id fun st => other_stands names ck st on sound owned made quiet

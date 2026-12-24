@@ -171,6 +171,9 @@ def createTail : Stm := match createF with
 theorem createF_eq : createF = .seq (must 24 (ne (at_ cPayer) (at_ cTarget))) (.seq (must 25 (eq (w8 (at_ cPayer) aLen) 0)) (.seq (signer 20 (at_ cPayer)) (.seq (.sys sysFindPda [lit slices, at_ cSeeds, pid, lit pdaAt, lit bumpAt]) (.seq (isPda 21 (at_ cTarget))
     (.seq (allZero 22 32 (at_ cTarget) aOwner) (.seq (must 23 (eq (w8 (at_ cTarget) aLen) 0)) createTail)))))) := rfl
 
+/-- **What the rent sysvar says a byte costs is neither zero nor above 2^32 lamports.** It is a constant of the chain: 3,480 lamports a year with two years to pay for, or 6,960 with one (SIMD-0194). -/
+def Priced (S : Runtime) : Prop := ∀ (g m : GuestMem) (x : UInt64), Flat g → S sysRent [.ofNat rentAt] g = some (0, m) → wd m rentAt = some x → x ≠ 0 ∧ x.toNat ≤ 2 ^ 32
+
 /-- The account at `t` came to be: it was no one's and empty, its address is the one that the runtime found for the first `k` slices under the program whose address is at `i`, and now it is that
 program's, `len` bytes and all zero. The account at `p` paid what it lacked, if anything. -/
 structure Created (S : Runtime) (p t i k len : Nat) (g m : GuestMem) : Prop where
@@ -182,6 +185,8 @@ structure Created (S : Runtime) (p t i k len : Nat) (g m : GuestMem) : Prop wher
   paid : (∃ n, Moved g m p t n) ∨ (wd m (p + aLamports) = wd g (p + aLamports) ∧ ∃ y, wd g (t + aLamports) = some y ∧ wd m (t + aLamports) = some y)
   /-- Who paid has no data. -/
   bare : wd g (p + aLen) = some 0
+  /-- And it has lamports, for an account costs some. -/
+  funds : Priced S → ∃ z, wd m (t + aLamports) = some z ∧ z ≠ 0
 
 /-- `size` is the word at `cLen`: a constant, or whatever it is. -/
 def cells0 (p t k : Nat) (size : V) : List (Nat × V) :=
@@ -198,10 +203,21 @@ def createWords (p t : Nat) (size : V) (n : Nat) : List (MemWidth × Nat × V) :
     (.b4, ixData, .low .b4 (.lit 13)), (.b8, ixData + 12, size), (.b8, createF.cMetas, .lit (.ofNat n)), (.b8, idAt, .ptr rProg 0)] ++
   (List.range 4).map (fun j => (.b8, systemId + 8 * j, .lit 0)) ++ (List.range 4).map (fun j => (.b8, ixData + (20 + 8 * j), .old .b8 rProg (8 * j))) ++ m 0 t ++ m 1 p
 
+/-- What an account of `size` bytes costs, where a byte costs `per`. -/
+def costV (size per : V) : V := mk .mul (mk .add size (.lit 128)) per
+
+/-- The invocation asks for what the account costs, less what it has; or for nothing, and it has that much. Who has one account in it, and so nobody to pay, asks for nothing. -/
+def asksFor (t : Nat) (size : V) (n : Nat) (o : After) : Bool := o.log.any fun c => c.name = sysRent && c.args = [.lit (.ofNat rentAt)] && c.notes[0]? = some (0, rentAt - heap) &&
+  [V.new c.given, V.bin .add (.new c.given) (.new c.given)].any fun per =>
+    (Sym.look .b8 0 (ixData + 4 - heap) o.sym.cells = some (.bin .sub (costV size per) (.old .b8 t aLamports)) &&
+      (n = 2 || ([⟨.ne, .bin .sub (costV size per) (.old .b8 t aLamports), .lit 0, false⟩] : List Fact) ∈ o.sym.facts)) ||
+    (Sym.look .b8 0 (ixData + 4 - heap) o.sym.cells = some (.bin .sub (.old .b8 t aLamports) (.old .b8 t aLamports)) &&
+      ([⟨.lt, .old .b8 t aLamports, costV size per, false⟩] : List Fact) ∈ o.sym.facts)
+
 /-- A state in which the invocation is laid out, with `n` accounts, and nothing is written but what `createF` has for its own. -/
 def laidOut (p t : Nat) (sz : V) (n : Nat) (o : After) : Bool :=
   o.rest = [invocation] && (createWords p t sz n).all (fun (w, a, v) => Sym.look w 0 (a - heap) o.sym.cells = some v && decide (heap ≤ a ∧ a + size w ≤ heap + 32768)) &&
-  (Sym.look .b8 0 (ixData + 4 - heap) o.sym.cells).isSome &&
+  (Sym.look .b8 0 (ixData + 4 - heap) o.sym.cells).isSome && asksFor t sz n o &&
   o.sym.cells.all fun c => match c with
     | .word w r o _ => r == 0 && ((o == idAt - heap && w = .b8) || (decide (304 ≤ o) && decide (o + size w ≤ 1152)) || (decide (1784 ≤ o) && decide (o + size w ≤ 1832)))
     | .gone r o n => r == 0 && decide (304 ≤ o) && decide (o + n ≤ 1152)
@@ -230,6 +246,62 @@ theorem zeros_held {n d r : Nat} {a : E} {oa : Nat} {m m' : GuestMem} (h : (allZ
   · exact z t2
   · exact z t3
   · exact z t4
+
+/-- A word of the heap that was read shows that the rent can be. -/
+theorem rent_there {m : GuestMem} {y : UInt64} (F : Flat g) (h : wd g cPayer = some y) (F' : Flat m) (rd : (memOf m).rd = (memOf g).rd) : ∃ x, wd m rentAt = some x := by
+  have cP : cPayer = 12884903672 := rfl
+  have cR : rentAt = 12884902976 := rfl
+  have := F.roSize; have := F.stackSize; have := F.inputSize
+  have r := (load_some F h).1 7 (by decide)
+  rw [ofNat_add] at r
+  refine ⟨_, load_word F' fun k hk => ?_⟩
+  simp only [size] at hk
+  rw [rd, ofNat_add]
+  simp only [memOf, inStack, inInput, inHeap, inRo] at r ⊢
+  rw [lit_toNat (by omega)] at r ⊢
+  omega
+
+/-- **What is asked for is what the account lacks**, and an account costs something. -/
+theorem asksFor_ok (T : Tidy' S) (P : Priced S) {o : After} {u : GuestMem} (H : Holds ε U o.sym u) (log : ∀ c ∈ o.log, c.holds S ε U) (read : ∀ m, Flat m → (memOf m).rd = (memOf ε.g0).rd → ∃ x, wd m rentAt = some x)
+    {t len n : Nat} {lv need : V} (hlv : lv.val ε = .ofNat len) (small : len ≤ growth) (h : asksFor t lv n o = true) (hn : Sym.look .b8 0 (ixData + 4 - heap) o.sym.cells = some need) :
+    ∃ cost : UInt64, cost ≠ 0 ∧ ((need.val ε = cost - (V.old .b8 t aLamports).val ε ∧ (n = 2 ∨ cost - (V.old .b8 t aLamports).val ε = 0)) ∨
+      (need.val ε = 0 ∧ cost.toNat ≤ ((V.old .b8 t aLamports).val ε).toNat)) := by
+  have gr : growth = 10240 := rfl
+  simp only [asksFor, List.any_eq_true, Bool.and_eq_true, Bool.or_eq_true, decide_eq_true_eq] at h
+  obtain ⟨c, hc, ⟨⟨c1, c2⟩, c3⟩, per, hp, k⟩ := h
+  obtain ⟨gc, mc, Hc, call, gave⟩ := log c hc
+  rw [c1, c2] at call
+  have call : S sysRent [.ofNat rentAt] gc = some (0, mc) := call
+  have Kc := T.tidy sysRent _ [(0, 24)] gc 0 mc Hc.flat rfl call
+  obtain ⟨x, hx⟩ := read mc Kc.flat (Kc.rd.trans Hc.frame.rd)
+  obtain ⟨x0, xs⟩ := P gc mc x Hc.flat call hx
+  have gv : ε.gave c.given = x := by
+    have := gave 0 0 (rentAt - heap) c3
+    rw [Nat.add_zero, show ε.at_ 0 (rentAt - heap) = .ofNat rentAt from congrArg UInt64.ofNat (by rw [H.lay.heap]; decide), show mc.load .b8 _ = _ from hx] at this
+    exact this
+  obtain ⟨p, ep, p0, ps⟩ : ∃ p, per.val ε = p ∧ p.toNat ≠ 0 ∧ p.toNat ≤ 2 ^ 33 := by
+    have nz : x.toNat ≠ 0 := fun e => x0 (UInt64.toNat_inj.mp e)
+    simp only [List.mem_cons, List.not_mem_nil, or_false] at hp
+    rcases hp with rfl | rfl
+    · exact ⟨x, gv, nz, by omega⟩
+    · refine ⟨x + x, by show ε.gave _ + ε.gave _ = _; rw [gv], ?_, ?_⟩ <;> rw [UInt64.toNat_add] <;> omega
+  have cv : (costV lv per).val ε = (.ofNat len + 128) * p := by unfold costV; rw [mk_val, mk_val, hlv, ep]; rfl
+  refine ⟨(.ofNat len + 128) * p, fun e => ?_, ?_⟩
+  · have e := congrArg UInt64.toNat e
+    have m : (len + 128) * p.toNat ≤ 10368 * 2 ^ 33 := Nat.mul_le_mul (by omega) ps
+    have z : 0 < (len + 128) * p.toNat := Nat.mul_pos (by omega) (by omega)
+    rw [UInt64.toNat_mul, UInt64.toNat_add, lit_toNat (by omega), show (128 : UInt64).toNat = 128 from rfl, Nat.mod_eq_of_lt (a := len + 128) (by omega), Nat.mod_eq_of_lt (by omega), show (0 : UInt64).toNat = 0 from rfl] at e
+    omega
+  · simp only [hn, Option.some.injEq] at k
+    rcases k with ⟨rfl, k⟩ | ⟨rfl, k⟩
+    · refine .inl ⟨by rw [← cv]; rfl, k.imp id fun k => ?_⟩
+      have f := H.fact k
+      simp only [Fact.holds, evalJcc64, bne_eq_false_iff_eq] at f
+      rw [← cv]; exact f
+    · refine .inr ⟨UInt64.sub_self _, ?_⟩
+      have f := H.fact k
+      simp only [Fact.holds, evalJcc64, decide_eq_false_iff_not, UInt64.lt_iff_toNat_lt, cv] at f
+      omega
 
 /-- **`createF` makes the account**, when it goes through. -/
 theorem create_ok (T : Tidy' S) (Y : SystemDoes S) (F : Flat g) {base ext : Nat → Nat} (L : Lay base ext U) {p t k len n d : Nat} (hp : p ∈ U) (ht : t ∈ U) (h0 : 0 ∈ U) (hi : rProg ∈ U)
@@ -269,11 +341,12 @@ theorem create_ok (T : Tidy' S) (Y : SystemDoes S) (F : Flat g) {base ext : Nat 
   obtain ⟨mb, eb, r⟩ := Res.bind_ok r
   obtain ⟨qb, z⟩ := must_ok eb
   replace z := z.symm; subst z
-  have bare : wd g (base p + aLen) = some 0 := by
+  obtain ⟨bare, y0, payer⟩ : wd g (base p + aLen) = some 0 ∧ ∃ y, wd g cPayer = some y := by
     obtain ⟨x, h1, h2⟩ := eq_held qb
     cases h2
     simp only [w8, E.val, at_val, Option.bind_eq_some_iff] at h1
     obtain ⟨y, hy, h1⟩ := h1
+    refine ⟨?_, y, hy⟩
     rw [w2 _ hy, ofNat_off _ (by decide)] at h1; exact h1
   obtain ⟨m0, e0, r⟩ := Res.bind_ok r
   obtain ⟨m1, e1, r⟩ := Res.bind_ok r
@@ -350,7 +423,7 @@ theorem create_ok (T : Tidy' S) (Y : SystemDoes S) (F : Flat g) {base ext : Nat 
   unfold createRuns at ran
   split at ran
   · rename_i l hl
-    obtain ⟨o, ho, ε, u, eb, ex, eg, Hu, -, ru⟩ := through_sound T 20 hl H Lg (fun _ h => by cases h) (Runs.one (n := n + 1) (d := d) r)
+    obtain ⟨o, ho, ε, u, eb, ex, eg, Hu, lg, ru⟩ := through_sound T 20 hl H Lg (fun _ h => by cases h) (Runs.one (n := n + 1) (d := d) r)
     have eb : ε.base = base := eb
     have ex : ε.ext = ext := ex
     have eg : ε.g0 = m1 := eg
@@ -358,7 +431,7 @@ theorem create_ok (T : Tidy' S) (Y : SystemDoes S) (F : Flat g) {base ext : Nat 
         Says g' .b8 idAt (.ofNat (base rProg)) := by
       intro n hn lo
       simp only [laidOut, Bool.and_eq_true, decide_eq_true_eq, List.all_eq_true] at lo
-      obtain ⟨⟨⟨rest, words⟩, lam⟩, cells⟩ := lo
+      obtain ⟨⟨⟨⟨rest, words⟩, lam⟩, asks⟩, cells⟩ := lo
       rw [rest] at ru
       obtain ⟨vs, m, hv, hs, ru⟩ := Runs.sys ru
       cases ru
@@ -477,15 +550,36 @@ theorem create_ok (T : Tidy' S) (Y : SystemDoes S) (F : Flat g) {base ext : Nat 
         have : (w8 (lit pdaAt) (0 + 8 * j)).val m1 = m1.load .b8 (.ofNat pdaAt + off (.ofNat (0 + 8 * j))) := rfl
         rw [this, ofNat_off _ (by omega), Nat.zero_add] at h2; exact h2
       have nob : ∀ j, j < 4 → wd g (base t + (aOwner + 8 * j)) = some 0 := fun j hj => (target (by omega) (own j hj) (by omega)).2
+      -- What it costs, and what it has.
+      have costs := fun P : Priced S => asksFor_ok T P Hu lg (fun m F' rd => rent_there F payer F' (by rw [rd, eg]; exact K1.rd)) (lval (by rw [eb]) eg) small asks hneed
+      have has : ∀ {y : UInt64}, wd u (base t + aLamports) = some y → (V.old .b8 t aLamports).val ε = y := fun {y} h => by
+        have h : wd m1 (base t + aLamports) = some y := by rw [same8 (by omega) (offs (by omega)), ← bef (by omega) (by omega)]; exact h
+        show (wd ε.g0 (ε.base t + aLamports)).getD 0 = y
+        rw [eg, eb, h]; rfl
+      have enough : ∀ {a b : UInt64}, a ≠ 0 → a.toNat ≤ b.toNat → b ≠ 0 := fun ha le e => ha (UInt64.toNat_inj.mp (by rw [e] at le; have : (0 : UInt64).toNat = 0 := rfl; omega))
       rcases hn with rfl | rfl
       · obtain ⟨mv, fr, K⟩ := Y.create Hu.flat (by omega) ins (nam 0 t (.inl ⟨rfl, rfl⟩)) (nam 1 p (.inr ⟨rfl, rfl⟩)) (by unfold Apart; omega) s13 sn ssp sow hs
         obtain ⟨x, y, h1, h2, h3⟩ := mv
-        exact ⟨⟨addr, nob, empty.2, fr, .inl ⟨_, x, y, by rw [← bef (by omega) (by omega)]; exact h1, by rw [← bef (by omega) (by omega)]; exact h2, h3⟩, bare⟩, wide K (by simp)⟩
+        refine ⟨⟨addr, nob, empty.2, fr, .inl ⟨_, x, y, by rw [← bef (by omega) (by omega)]; exact h1, by rw [← bef (by omega) (by omega)]; exact h2, h3⟩, bare, fun P => ?_⟩, wide K (by simp)⟩
+        obtain ⟨cost, c0, k⟩ := costs P
+        rw [has h2] at k
+        refine ⟨_, h3.2.2.2, ?_⟩
+        rcases k with ⟨k, -⟩ | ⟨k, le⟩
+        · rw [k, UInt64.add_comm, UInt64.sub_add_cancel]; exact c0
+        · rw [k, UInt64.add_zero]; exact enough c0 le
       · obtain ⟨⟨y, h1, h2⟩, fr, K⟩ := Y.createFree Hu.flat (by omega) ins (nam 0 t (.inl ⟨rfl, rfl⟩)) s13 sn ssp sow hs
-        refine ⟨⟨addr, nob, empty.2, fr, .inr ⟨?_, y, by rw [← bef (by omega) (by omega)]; exact h1, h2⟩, bare⟩, wide K (by simp)⟩
-        rw [K.wd Hu.flat (by omega) fun w hw => ?_, bef (by omega) (by omega)]
-        simp only [List.mem_cons, List.not_mem_nil, or_false] at hw
-        rcases hw with rfl | rfl <;> simp only <;> omega
+        refine ⟨⟨addr, nob, empty.2, fr, .inr ⟨?_, y, by rw [← bef (by omega) (by omega)]; exact h1, h2⟩, bare, fun P => ⟨y, h2, ?_⟩⟩, wide K (by simp)⟩
+        · rw [K.wd Hu.flat (by omega) fun w hw => ?_, bef (by omega) (by omega)]
+          simp only [List.mem_cons, List.not_mem_nil, or_false] at hw
+          rcases hw with rfl | rfl <;> simp only <;> omega
+        · obtain ⟨cost, c0, k⟩ := costs P
+          rw [has h1] at k
+          rcases k with ⟨-, k⟩ | ⟨-, le⟩
+          · have k := k.resolve_left (by decide)
+            have e := UInt64.sub_add_cancel cost y
+            rw [k, UInt64.zero_add] at e
+            rw [e]; exact c0
+          · exact enough c0 le
     have := List.all_eq_true.mp ran o ho
     rcases (Bool.or_eq_true_iff.1 this) with h | h
     · exact fin 2 (.inl rfl) h
@@ -1004,5 +1098,5 @@ theorem goes_sound (T : Tidy' S) (Y : SystemDoes S) {n : Nat} : ∀ (m : Nat) {a
     · exact ⟨_, h1, ε, u, rfl, rfl, rfl, Hu, l, v, ru⟩
 end
 
-#assert_std_axioms create_ok transfer_ok assign_ok count_ok next_ok goes_sound
+#assert_std_axioms asksFor_ok create_ok transfer_ok assign_ok count_ok next_ok goes_sound
 end SolanaLift.Vault

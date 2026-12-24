@@ -226,7 +226,7 @@ theorem check_own {Ks : List Nat} (k2 : 2 ∈ Ks) (lt : ∀ i ∈ Ks, i < c) (B 
   obtain ⟨own, tag⟩ := named_ok W B H e0 eb (lt _ hj) n
   obtain ⟨own', tag'⟩ := headKept_ok W B H (placeIn (who := who) B e0 eb (lt _ hj) hj wj) k own tag
   rw [(q.first 2 k2).2.2] at tells
-  exact ⟨⟨_, by simp [otherNames], own, tag⟩, .kept _ own tag (.other (by simp [otherNames]) others_apart.1.symm) (fun _ t _ => tells t) (.inr ⟨own', tag', fun e => absurd e.symm others_apart.1⟩)⟩
+  exact ⟨⟨_, by simp [otherNames], own, tag⟩, .kept _ own tag (.other (by simp [otherNames]) others_apart.1.symm) (fun _ t _ => tells t) (.inr ⟨own', tag', fun e => absurd e.symm others_apart.1, unkind (by simp [otherNames])⟩)⟩
 
 theorem hand_off_kept (T : Tidy' S) (Y : SystemDoes S) : Kept H N vault S Tx K Q 0 Life.handOff :=
   quiet_kept T Y (Ks := [0]) (J := fun _ => handOffJ) (k := 2000) (spec := nothing) (own := fun _ _ _ _ _ _ _ _ _ _ s => by cases s) (by decide) (by decide) (fun B r => by rw [count_is (N := 2) (by decide +kernel) B r]; decide) (by decide +kernel) fun B r _ _ _ _ hV =>
