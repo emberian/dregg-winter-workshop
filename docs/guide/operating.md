@@ -255,7 +255,9 @@ A network keeps its ledger for life. The ledger's name, which every account's ow
 
 **Where `check` finds nothing: replace the binary and restart.** Nodes go on from their logs.
 
-**Where it names another ledger or key, and you want only a fix**, build the fix on the network's own commit: check that commit out, apply the fix, run `scripts/emit-all` there, and build. The books, the room's verifier (`SSQ_L1_DIR`) and the binary have to be of that one tree. Write down which commit a network was made with, beside its keys.
+**Where it says that another version wrote the log**, the new build keeps its records in another form, and no node of it goes on from yours. Nothing is damaged. Keep the log and the old build: a node without its log can sign twice.
+
+**Where it names another ledger, key or version, and you want only a fix**, build the fix on the network's own commit: check that commit out, apply the fix, run `scripts/emit-all` there, and build. The books, the room's verifier (`SSQ_L1_DIR`) and the binary have to be of that one tree. Write down which commit a network was made with, beside its keys.
 
 **Where you want the new book, that is a new network.** Nothing moves a vault to another book: its state, its sealed key and its accounts' signatures are the old one's. The two run side by side until everybody has moved:
 

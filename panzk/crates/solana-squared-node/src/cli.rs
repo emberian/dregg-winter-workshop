@@ -1520,7 +1520,7 @@ fn ending(args: &str) -> bool {
 
 /// Whether the process with this command line is one that a localnet in `dir` started. A number in an old file may be anybody's by now.
 fn ours(args: &str, dir: &Path) -> bool {
-    args.contains("solana-squared") && [" l1-server ", " node ", " layers ", " explorer ", " faucet "].iter().any(|w| args.contains(w)) && args.contains(&format!("{}/", dir.display()))
+    [" l1-server ", " node ", " layers ", " explorer ", " faucet "].iter().any(|w| args.contains(w)) && args.contains(&format!("{}/", dir.display()))
 }
 
 fn canonical(dir: &Path) -> Result<PathBuf, String> {

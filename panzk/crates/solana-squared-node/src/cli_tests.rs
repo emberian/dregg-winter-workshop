@@ -149,7 +149,8 @@ fn down_ends_what_a_localnet_started_and_nothing_else() {
     for sub in ["pids", "logs"] {
         fs::create_dir(dir.join(sub)).unwrap();
     }
-    let binary = dir.join("solana-squared");
+    // Whoever keeps two versions gives them names of their own.
+    let binary = dir.join("the-new-one");
     // A process with a child in its group, which says when both are there.
     fs::write(&binary, "#!/bin/sh\nsleep 600 &\necho $! > \"$3.child\"\nwait\n").unwrap();
     fs::set_permissions(&binary, fs::Permissions::from_mode(0o755)).unwrap();

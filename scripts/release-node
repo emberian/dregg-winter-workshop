@@ -31,7 +31,7 @@ docker build -q -t solana-squared-release - <<'D' > /dev/null
 FROM debian:12
 RUN apt-get update -qq && apt-get install -y -qq --no-install-recommends build-essential pkg-config ca-certificates git python3 cmake
 D
-docker run --rm --user "$(id -u):$(id -g)" -e HOME="$HOME" -e PATH="$HOME/.elan/bin:$HOME/.cargo/bin:/usr/bin:/bin" -e CARGO_TARGET_DIR="$WORK/target" \
+docker run --rm --user "$(id -u):$(id -g)" -e HOME="$HOME" -e PATH="$HOME/.elan/bin:$HOME/.cargo/bin:/usr/bin:/bin" -e CARGO_TARGET_DIR="$WORK/target" -e SSQ_COMMIT="$rev" \
   -v "$HOME/.cargo:$HOME/.cargo" -v "$HOME/.rustup:$HOME/.rustup:ro" -v "$HOME/.elan:$HOME/.elan:ro" -v "$WORK:$WORK" -w "$WORK/src" solana-squared-release \
   cargo build --release --locked -j "${JOBS:-8}" -p solana-squared-node --bin solana-squared
 name=solana-squared-${rev:0:9}-linux-x86_64
