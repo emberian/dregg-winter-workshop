@@ -463,8 +463,9 @@ explorer	solana-squared-node	lib	-	explorer:: l1::tests::a_committee_vault_over_
 fi-demo	solana-squared-node	lib	-	front::tests faucet::tests confine::tests	light	-	-
 ssq-crossing	panzk-zkvm	test:solana_squared_crossing	-	the_deployed it_gives a_program an_account a_holder_makes the_rent a_search token	light	-	--nocapture
 ssq-lean-vault	path:dsig-v2/crates/crossing-counter-sbf	test:lean_vault	-	life:: lifecycle:: settle:: orders:: sealed:: crossing:: node:: out:: mutants::	light	SOLANA_SQUARED_SBF_SO=/home/ember/mdpool/dww-integ/sbf/current/solana_squared_sbf_last_proof.so	--nocapture
-ssq-crossing	path:dsig-v2/crates/crossing-counter-sbf	test:on_solana	-	tokens:: a_program_that_looks down_and_home a_dead_instance an_instance_is an_address	light	-	--nocapture
-ssq-below	path:dsig-v2/crates/crossing-counter-sbf	test:on_solana	-	an_account_of_a_key_below a_solana_account_below what_waits	light	-	--nocapture
+ssq-crossing	path:dsig-v2/crates/crossing-counter-sbf	test:on_solana	-	-	light	-	--nocapture
+slab-verifier-l1	path:dsig-v2/crates/dsig-solana-sbf	test:svm_pq_zk_verifier	-	-	light	-	--nocapture
+slab-verifier-l1	path:dsig-v2/crates/dsig-solana-sbf	test:sbpf_zk_settlement_cu	-	-	light	-	--nocapture
 ssq-crossing	dsig-solana-wire	lib	std	crossing::	light	-	-
 fission-venues	panzk-zkvm	lib	-	solana_squared::fission_clmm:: solana_squared::fission_lob::	light	-	-
 fission-venues	panzk-zkvm	test:solana_squared_venues	-	shielded_notes_trade a_quote_is_of	light	-	-
