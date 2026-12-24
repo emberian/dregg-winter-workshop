@@ -1541,12 +1541,12 @@ def rev():
 
 
 def lacks(commit):
-    """What the commit declares in scripts/artifacts.tsv and the store does not have, without the jobs that failed: a crate that reads one of
-    these does not compile, and on hbox that is known only after a quarter of an hour of building."""
+    """What the commit declares in scripts/artifacts.tsv and the store does not have, those of jobs that failed too: a crate that reads one
+    of these does not compile, and on hbox that is known only after a quarter of an hour of building."""
     out = []
     for l in git("show", f"{commit}:scripts/artifacts.tsv").splitlines():
         f = l.split("\t")
-        if l.strip() and not l.startswith("#") and len(f) > 5 and f[0] != "name" and f[0] not in S["emit"]:
+        if l.strip() and not l.startswith("#") and len(f) > 5 and f[0] != "name":
             out += [o for o in f[5].split() if not (ARTS / o).exists()]
     return out
 
@@ -1617,10 +1617,10 @@ def batch_loop():
                 ensure(e["commit"])
                 diff = changed(e["commit"], pick)
                 if e.get("pending") or diff is None or any(x.endswith(".lean") or x.startswith("scripts/artifacts") for x in diff) or lacks(pick):
-                    if not e.get("pending") and e["commit"] != last and not lacks(e["commit"]):
+                    if not e.get("pending") and not S["emit"] and e["commit"] != last and not lacks(e["commit"]):
                         pick = e["commit"]
                     elif time.time() - began < 3 * 3600:
-                        doing("batch", f"waiting for the emission: the artifacts of {pick[:9]} are not there yet ({len(lacks(pick))} files missing)")
+                        doing("batch", f"waiting for the emission: the artifacts of {pick[:9]} are not there yet ({len(lacks(pick))} files missing, {len(S['emit'])} jobs failed in the last one)")
                         time.sleep(20)
                         continue
             if not pick or pick == last:
