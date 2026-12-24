@@ -909,11 +909,12 @@ mod tests {
     fn what_a_power_cut_left_as_zeros_is_cut_off() {
         let dir = tempfile::tempdir().unwrap();
         let all = sample_records();
+        let (last, there) = all.split_last().unwrap();
         let (mut wal, _) = Wal::open(dir.path()).unwrap();
-        all[..5].iter().for_each(|r| drop(wal.append(r).unwrap()));
+        there.iter().for_each(|r| drop(wal.append(r).unwrap()));
         let path = wal.path().to_path_buf();
         let before = fs::read(&path).unwrap().len();
-        wal.append(&all[5]).unwrap();
+        wal.append(last).unwrap();
         drop(wal);
         let whole = fs::read(&path).unwrap();
         let opens = |b: &[u8]| {
@@ -925,7 +926,7 @@ mod tests {
             for lost in [at..whole.len(), before..at] {
                 let mut b = whole.clone();
                 b[lost.clone()].fill(0);
-                let want = if b == whole { &all[..] } else { &all[..5] };
+                let want = if b == whole { &all[..] } else { there };
                 assert_eq!(opens(&b).unwrap(), want, "{lost:?}");
             }
         }
