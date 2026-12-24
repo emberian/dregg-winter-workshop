@@ -914,7 +914,8 @@ def mergeable(g):
 def run_merged(src, gs, lg, who):
     """One run of one executable for all the gates `gs` that name tests of it, so that a test two lanes
     name runs once and setup the tests share is made once. Returns {gate id: result} for each gate all of
-    whose tests came to an end; a gate missing there has to be run by itself."""
+    whose tests came to an end; a gate missing there has to be run by itself. So does one with a failed test
+    whose output is not there: the harness prints that after the last test, and a run killed before it has none."""
     g0 = gs[0]
     names = subprocess.run([g0["exes"][0], "--list", "--format", "terse"], cwd=src / g0["dir"], capture_output=True, text=True, timeout=120,
                            env=dict(os.environ, CARGO_MANIFEST_DIR=str(src / g0["dir"]))).stdout
@@ -932,7 +933,7 @@ def run_merged(src, gs, lg, who):
     out = {}
     for g in gs:
         mine = want[g["id"]]
-        if not mine <= end.keys():
+        if not mine <= end.keys() or any(end[n] == "FAILED" and n not in said for n in mine):
             continue
         bad = sorted(n for n in mine if end[n] == "FAILED")
         note = " ".join(bad[:4]) + (f" and {len(bad) - 4} more" if len(bad) > 4 else "")
