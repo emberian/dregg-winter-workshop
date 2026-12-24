@@ -42,10 +42,10 @@ The same machinery goes the other way. A contract can be written in Lean in a sm
 
 === RISC-V: a private run of a Rust program <sec-rvlift>
 
-Here the program is ours and the *input* is the secret. An artist runs a generative program on a secret seed and a secret table of rules. A buyer should learn that this program made the picture, and nothing of the seed.
+Here the program is ours and the *input* is the secret. An artist runs a generative program on a secret seed and secret settings. A buyer should learn that this program made the picture, and nothing of the seed.
 
 #example-box("From a crate to a key")[
-  The guest `gen_art_nft` is a `no_std` Rust binary. It reads five words of private input and writes five digests: the picture, the process, the traits, the picture encrypted, and the content key.
+  The guest `gen_art_bloom` is a `no_std` Rust binary. It reads five words of private input and writes five digests: the picture, the process, the traits, the picture encrypted, and the content key.
 
   + `rv-arx` runs it once and writes a *plan*: where the run is cut and which loop turns are one piece. No byte of the input is in it.
   + `rv-key` makes the program's key from the ELF and the plan, once. The receiver keeps its digest.

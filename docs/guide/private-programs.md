@@ -32,7 +32,7 @@ entry!(run);
 **One path for every input.** The circuit is made for one path through the program. An input whose run branches another way is refused by `rv-wit`. There are two ways to choose by a secret:
 
 * **Branch, and plan with `--forks`.** `rv-arx whole <ELF> plan --input sample.bin --forks 24` takes a forward branch whose two ways meet again within 24 steps with both of its arms, and selects registers and stores where they meet. One key then serves every input. It costs what the same choice by arithmetic costs, because the circuit computes both arms either way. `gen_art_ship.rs` is written so.
-* **Choose by arithmetic**, as constant-time code does. `gen_art_nft.rs` is an example with a secret rule table.
+* **Choose by arithmetic**, as constant-time code does. `gen_art_bloom.rs` is an example with secret rules. The compiler may make a branch of such arithmetic. A mask that goes through `core::hint::black_box` stays one (`mask` in `rvlift/guests/src/art.rs`), and `rv-run` shows that all inputs take the same number of instructions.
 
 An arm may compute, load what the plan can forward or knows, and store at addresses the plan knows. An arm with a division, a load or store at a secret address, a `write` or a call is not taken so: the branch stays on the sample's path, and `rv-arx` says which and why. Loops need a fixed length in any case.
 
@@ -98,17 +98,19 @@ It does not follow that the program is the one whose source you read. Build the 
 
 ## A picture from a secret seed
 
-`gen_art_show` draws 64 x 64 pixels from a secret seed and a secret rule table and writes the picture, 2,688 bytes: 32 colours and five planes of bits. So the statement of a proof is the picture itself, with no hash in it: on some seed and rules this program halts having written exactly these pixels. The proof's only free words are the seed and the rules.
+`gen_art_show` draws 128 x 128 pixels from a secret seed and secret settings and writes the picture, 2,688 bytes: 32 colours, and one quarter of the picture as five planes of bits. The rest is that quarter mirrored. So the statement of a proof is the picture itself, with no hash in it: on some seed and settings this program halts having written exactly these pixels. The proof's only free words are the seed and the settings.
 
 ## An example that uses it
 
 A collection of generative art whose process stays the artist's (`PanZk`'s ledger account `solana_squared::collection`):
 
-* **Mint.** `gen_art_nft` takes a secret seed and a secret rule table and writes five digests: the picture, the process, the traits, the picture under a content key, and that key. The process's digest goes into a tree that takes a key once, so one seed and rule table is one piece.
+* **Mint.** Three programs draw: `gen_art_agate` folds a smooth random landscape into contour lines, `gen_art_bloom` grows four cells by two rules, and `gen_art_weave` lets noise wind itself into spirals. Each takes a secret seed and two settings, a palette and a detail, and writes five digests: the picture, the process, the traits, the picture under a content key, and that key. Which program it was is public. The process's digest goes into a tree that takes a key once, so one seed with its settings is one piece of a program.
 * **Move.** `gen_art_move` shows that the prover holds the piece's spend key. The holder is a blinded tag, new at each move. That a piece moved is public, and between whom is not.
-* **Trait.** `gen_art_trait` shows that one trait is at least a bound, for whoever asked, and nothing else of the piece.
+* **Trait.** `gen_art_trait` shows that one trait is between two bounds, which may be equal, for whoever asked, and nothing else of the piece.
 * The holder gets the content key and the traits in an encrypted envelope, and checks them against the piece's record. No proof is made of the envelope: open it before you pay.
 
 There are two ways to keep one. On a ledger whose committee checks claims, a collection is an account and its legs are claims, so a payment and a piece can change hands in one transaction. A vault that checks a proof of each batch takes no claim. There the committee keeps one collection beside the ledger, the *studio* of the web app: each member checks every mint and move, and one account's state has the root. Solana's proof does not cover those checks. Anybody can check a mint's proof for themselves, and the app does it in the browser.
 
-The app proves a mint in the browser too: 765,324 instructions in 2.4 s with the GPU of an M2 Max and 2.9 s without, at 80 bits, one run each on a busy machine. The proof is 453 KB.
+The app proves a mint in the browser too. A run is 477,023 instructions for an Agate, 853,073 for a Bloom and 838,815 for a Weave, and a proof at 80 bits is 420 to 470 KB. The page says how long yours took.
+
+The studio of a network has 512 places, for as long as the network lives, and a mint costs nothing.

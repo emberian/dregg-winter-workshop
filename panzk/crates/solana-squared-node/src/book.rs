@@ -2708,7 +2708,7 @@ mod tests {
         let (key, of, profile) = (CollectionKey::new(STUDIO), names::studio_of(&t.member.inst), t.member.of.profile);
         let mint = |k: u8| {
             let to = dsig_realcrypto::mlkem_diversified::Address(payment(k));
-            let p = NewPiece::make(&key, &of, &Secret { seed: [k.into(), 2, 3, 4], rule: 0x68 }, k % 2 == 0, &to, profile, &[k; 32], [k ^ 0x55; 32]).unwrap();
+            let p = NewPiece::make(&key, &of, k % 3, &Secret { seed: [k.into(), 2, 3, 4], settings: 0x68 }, k % 2 == 0, &to, profile, &[k; 32], [k ^ 0x55; 32]).unwrap();
             MempoolAction::Piece { given_hex: hex::encode(Given::New(Box::new(p)).to_bytes()) }
         };
         let job = Job { secret: [1; 32], random: [2; 32], scope: t.state.names.dir.directory_scope(), guardians: [0; 32], replaces: None, account: [1; 32], solana: [1; 32], payment: payment(1), name: "alice".into() };

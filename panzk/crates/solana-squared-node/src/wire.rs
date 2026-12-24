@@ -924,7 +924,7 @@ pub fn write_vk_desc(w: &mut BinWriter, d: &VkDesc) -> Result<(), String> {
         VkDesc::Collection(key) => {
             w.u8(20);
             w.bytes(key.name.as_bytes());
-            w.fixed(&key.piece);
+            key.pieces.iter().for_each(|d| w.fixed(d));
             w.fixed(&key.moving);
         }
         VkDesc::PrivateStep(chain) => {
@@ -967,7 +967,7 @@ pub fn read_vk_desc(r: &mut BinReader<'_>) -> Option<VkDesc> {
         4 => VkDesc::FissionedPool(read_pool_key(r)?),
         5 => VkDesc::Shielded(read_shielded_key(r)?),
         6 => VkDesc::PrivateStep(r.fixed::<50>()?),
-        20 => VkDesc::Collection(CollectionKey { name: String::from_utf8(r.vec(64)?).ok()?, piece: r.fixed()?, moving: r.fixed()? }),
+        20 => VkDesc::Collection(CollectionKey { name: String::from_utf8(r.vec(64)?).ok()?, pieces: [r.fixed()?, r.fixed()?, r.fixed()?], moving: r.fixed()? }),
         8 => VkDesc::Agent(agent::Terms::from_bytes(r.slice(1 << 8)?)?),
         7 => VkDesc::Bounty(read_bounty_terms(r)?),
         22 => {

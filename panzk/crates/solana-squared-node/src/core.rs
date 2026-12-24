@@ -1156,7 +1156,7 @@ impl Common {
         let at = s.studio.state();
         let mut v = json!({
             "account": self.account_proof(&key)?, "key_hex": hex::encode(&wide(&key)[..32]), "names_hex": hex::encode(s.names.digest()),
-            "studio_hex": hex::encode(at.commitment()), "pieces": at.count, "profile": self.manifest.profile.to_ascii_lowercase(),
+            "studio_hex": hex::encode(at.commitment()), "pieces": at.count, "room": crate::names::STUDIO, "profile": self.manifest.profile.to_ascii_lowercase(),
         });
         if whole {
             v["whole_hex"] = Value::String(hex::encode(s.studio.to_bytes()));

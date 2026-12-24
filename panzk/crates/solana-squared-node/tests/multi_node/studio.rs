@@ -2,7 +2,7 @@
 //! Pieces of the studio over sockets: an artist mints two that were proved at once, a stranger checks from what the gateway serves that the collection is the ledger's and
 //! where a piece is from, and the piece is given on. No seed is in anything that was sent or published.
 
-use panzk_zkvm::solana_squared::collection::{Book, CollectionKey, Given, Handover, NewPiece, STUDIO, Secret, art};
+use panzk_zkvm::solana_squared::collection::{Book, CollectionKey, Given, Handover, KINDS, NewPiece, STUDIO, Secret, art};
 use solana_squared_node::book::names_of;
 use solana_squared_node::names;
 
@@ -48,8 +48,8 @@ fn pieces_are_minted_checked_by_a_stranger_and_given_on() {
     let n = Net::made(|o| o.pool = false, |_| ());
     let (key, account, profile) = (CollectionKey::new(STUDIO), names::studio_of(&n.inst), n.chain.profile);
     let (artist, friend) = (Holder::new(3), Holder::new(4));
-    let secret = |k: u64| Secret { seed: [k, 0x5EED, 0x5EED_0000 + k, 7], rule: 0x7c1e_01e0_68 & !art::RULE_ZERO };
-    let made = |k: u64, shown: bool, r: u8| NewPiece::make(&key, &account, &secret(k), shown, &artist.address(r), profile, &[r; 32], [r ^ 0x40; 32]).unwrap();
+    let secret = |k: u64| Secret { seed: [k, 0x5EED, 0x5EED_0000 + k, 7], settings: 0x47 };
+    let made = |k: u64, shown: bool, r: u8| NewPiece::make(&key, &account, k as u8 - 1, &secret(k), shown, &artist.address(r), profile, &[r; 32], [r ^ 0x40; 32]).unwrap();
     let piece = |g: &Given| MempoolAction::Piece { given_hex: hex::encode(g.to_bytes()) };
     assert_eq!(ask("GET", &format!("{}/studio", n.gateway), None).unwrap()["account"], Value::Null);
 
@@ -62,7 +62,7 @@ fn pieces_are_minted_checked_by_a_stranger_and_given_on() {
         assert_eq!(names_of(&data).unwrap().pieces, [g.body()], "whoever has the batch's data has the piece");
         assert!(seeds.iter().all(|s| ![&data, &g.to_bytes()].iter().any(|b| b.windows(16).any(|w| w == &s[..16]))));
     }
-    assert!(n.refused("the same seed and rules again", |_| piece(&Given::New(Box::new(made(1, true, 13))))).contains("the process has a piece"));
+    assert!(n.refused("the same seed and settings again", |_| piece(&Given::New(Box::new(made(1, true, 13))))).contains("the process has a piece"));
     // A new piece whose proof was changed, and one that says another picture's digest than its proof.
     let new = Given::New(Box::new(made(3, true, 14))).to_bytes();
     let bent = |at: usize| {
@@ -71,12 +71,12 @@ fn pieces_are_minted_checked_by_a_stranger_and_given_on() {
         MempoolAction::Piece { given_hex: hex::encode(b) }
     };
     assert!(n.refused("a changed proof", |_| bent(new.len() - 200)).contains("the program's proof"));
-    assert!(n.refused("another trait commitment", |_| bent(1 + 2 * 50)).contains("the program's proof"));
+    assert!(n.refused("another trait commitment", |_| bent(2 + 2 * 50)).contains("the program's proof"));
 
     // A stranger has the gateway's address and the committee.
     let book = seen(&n);
     assert_eq!((book.records.len(), book.records[0].shown, book.records[1].shown), (2, false, true));
-    assert_eq!(*book.canvases[1], art::piece(&secret(2)).canvas);
+    assert_eq!(*book.canvases[1], art::piece(KINDS[1], &secret(2)).canvas);
     let proof = octets(&format!("{}/studio/proof/{}", n.gateway, hex::encode(book.process(0).unwrap())));
     let Some(Given::New(p)) = Given::from_bytes(&proof) else { panic!("not a mint") };
     let (record, process) = p.check(&key, &account, profile).unwrap();
@@ -89,6 +89,6 @@ fn pieces_are_minted_checked_by_a_stranger_and_given_on() {
     n.act(|_| piece(&give(&friend.address(1), 21)));
     let now = seen(&n);
     let theirs = now.envelopes[0].open(&friend.wallet, &friend.pk, &now.records[0]).unwrap();
-    assert_eq!(*theirs.picture(&now.canvases[0], &now.records[0]).unwrap(), art::piece(&secret(1)).canvas);
+    assert_eq!(*theirs.picture(&now.canvases[0], &now.records[0]).unwrap(), art::piece(KINDS[0], &secret(1)).canvas);
     assert!(n.refused("a move of what was given away", |_| piece(&give(&artist.address(2), 22))).contains("the piece has moved since"));
 }

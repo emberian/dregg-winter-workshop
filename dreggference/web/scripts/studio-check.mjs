@@ -3,7 +3,7 @@
 //   ana  opens an account and takes a name.
 //   ben  looks her up by it, saves her, makes a piece only its holder sees, checks its proof, proves one trait of it to a gallery, and gives it to her by her name.
 //   eve  has no wallet. She looks names up, sees no picture, and checks the proof of the piece and the gallery's file.
-// Every request that leaves ben's and eve's pages is kept. No name that was looked up, no seed and no rule word is in any of them.
+// Every request that leaves ben's and eve's pages is kept. No name that was looked up, and no seed is in any of them.
 //   NODE_PATH=~/tools/playwright/node_modules node scripts/studio-check.mjs --site https://HOST [--shots DIR] [--chrome] [--minutes 10]
 // `--chrome` is the installed Chrome, which has the machine's GPU.
 import assert from "node:assert/strict";
@@ -76,44 +76,48 @@ try {
   await ben.shows(ben.page.getByText("Saved as Ana K"), "her in his book"); await ben.shot("1-saved-ana");
 
   // --- A piece ---
-  await ben.go("studio"); await ben.shows(ben.page.locator(".easel .facts"), "a picture");
-  await ben.press("Show or change it");
+  await ben.go("studio"); await until("a picture", async () => await ben.page.locator(".kinds canvas").count() === 3);
+  await ben.press("Bloom"); await ben.press("Reef"); await ben.page.getByRole("slider").fill("9");
+  await ben.page.getByLabel(/^Keep the picture private/).check();
+  await ben.press("Show the seed");
   const seed = await ben.page.getByLabel("Secret seed").inputValue();
   assert.match(seed, /^[0-9a-f]{64}$/);
-  const drawn = await ben.page.locator(".easel canvas").evaluate(c => c.toDataURL());
-  await ben.page.getByText("Secret rules", { exact: true }).click(); await ben.shot("2-draws");
-  await ben.press("Prove it and mint it");
-  await ben.shows(ben.page.getByText("Minted. It is yours."), "his piece"); await ben.shot("3-minted");
-  const facts = await ben.page.locator(".answer .facts").innerText();
-  step("ben minted a piece:\n" + facts.replace(/^/gm, "             "));
-  await ben.press("Copy the seed and rules");
-  const [copied, rule] = (await ben.page.evaluate(() => window.copied)).split("\n");
-  assert.equal(copied, seed);
-  nowhere(ben, [seed, rule, name]);
-  await ben.press("Yours"); const card = ben.page.locator(".wall li").first(); await ben.shows(card, "his piece on the wall"); await card.click();
-  await ben.shows(ben.page.locator(".picture + .facts"), "his piece's page");
-  await until("the picture", async () => await ben.page.locator("canvas").first().evaluate(c => c.toDataURL()) === drawn);
+  await new Promise(r => setTimeout(r, 500));
+  const drawn = await ben.page.locator(".easel-picture canvas").evaluate(c => c.toDataURL());
+  await ben.shot("2-draws");
+  await ben.press("Mint it"); await ben.shows(ben.page.getByText("Waiting for the network"), "the wait"); await ben.shot("3-waits");
+  await ben.shows(ben.page.getByRole("heading", { name: /^Bloom \d+ is yours$/ }), "his piece"); await ben.shot("3-minted");
+  step("ben minted a piece: " + await ben.page.locator(".minted p").first().innerText());
+  await ben.press("Copy them");
+  assert.equal(JSON.parse(await ben.page.evaluate(() => window.copied)).seed, seed);
+  nowhere(ben, [seed, name]);
+  await ben.press("Copy the link"); const link = await ben.page.evaluate(() => window.copied);
+  await ben.page.getByRole("link", { name: "See its page" }).click(); await ben.shows(ben.page.locator(".piece"), "his piece's page");
+  await until("the picture", async () => await ben.page.locator(".piece canvas").evaluate(c => c.toDataURL()) === drawn);
   const number = /studio\/(\d+)$/.exec(ben.page.url())[1];
-  await ben.press("Check the proof"); await ben.shows(ben.page.getByText(/^The proof checks/), "the proof");
-  step(`piece ${number}: ` + await ben.page.getByText(/^The proof checks/).innerText());
+  assert.match(link, new RegExp(`#/studio/${number}/[0-9a-f]{8}$`));
+  await ben.press("Check the proof"); await ben.shows(ben.page.getByRole("heading", { name: "The proof holds" }), "the proof");
+  step(`piece ${number}: ` + await ben.page.locator(".proof h2 + p").innerText());
 
   // --- One trait of it ---
-  await ben.page.getByLabel("For whom").fill("the gallery on Main Street");
+  await ben.page.getByLabel("Its palette is Reef").check(); await ben.page.getByLabel("For whom").fill("the gallery on Main Street");
   const [file] = await Promise.all([ben.page.waitForEvent("download", { timeout: PATIENCE }), ben.press("Prove it")]), claim = await file.path();
-  await ben.shows(ben.page.getByText(/^Proved\. The file/), "the file"); await ben.shot("4-proved-a-trait");
+  await ben.shows(ben.page.getByText(/^Proved in .* Send the file/), "the file"); await ben.shot("4-proved-a-trait");
   const text = await readFile(claim, "utf8"); assert(!text.includes(seed));
-  await eve.go("studio/" + number); await eve.shows(eve.page.getByText("Only its holder sees it"), "no picture");
-  await eve.press("Check the proof"); await eve.shows(eve.page.getByText(/^The proof checks/), "the proof");
+  // Eve has the link that ben copied, on a phone that has looked at the site's first network.
+  await eve.page.evaluate(() => localStorage.clear()); await eve.page.goto("about:blank"); await eve.page.goto(link);
+  await eve.shows(eve.page.getByText("Kept private"), "no picture");
+  await eve.press("Check the proof"); await eve.shows(eve.page.getByRole("heading", { name: "The proof holds" }), "the proof");
   const choose = body => eve.page.locator("input[type=file]").setInputFiles({ name: "claim.json", mimeType: "application/json", buffer: Buffer.from(body) });
-  await choose(text); await eve.shows(eve.page.getByText(/^It is true/), "the trait"); await eve.shot("3-checked-a-trait");
-  const c = JSON.parse(text); await choose(JSON.stringify({ ...c, atLeast: c.atLeast + 1 })); await eve.page.getByText("The proof does not show that.").waitFor();
-  step("eve sees no picture, and checked its proof and the gallery's file; one more than the trait does not check");
+  await choose(text); await eve.shows(eve.page.getByText(/^It is true that its palette is Reef/), "the trait"); await eve.shot("3-checked-a-trait");
+  const c = JSON.parse(text); await choose(JSON.stringify({ ...c, least: 6, most: 6 })); await eve.page.getByText("The proof does not show that.").waitFor();
+  step("eve sees no picture, and checked its proof and the gallery's file; another palette does not check");
 
   // --- To ana, by her name ---
   await ben.page.getByLabel("To", { exact: true }).fill("@" + name); await ben.press("Look it up"); await ben.press(`Give it to @${name}`);
-  await until("the piece to be hers", async () => await ben.page.getByText("Only its holder sees it").count()); await ben.shot("5-gave-it");
+  await until("the piece to be hers", async () => await ben.page.getByText("Kept private").count()); await ben.shot("5-gave-it");
   await ana.go("studio/" + number); await until("ana's picture", async () => await ana.page.locator("canvas").count() && await ana.page.locator("canvas").first().evaluate(c => c.toDataURL()) === drawn); await ana.shot("2-has-the-piece");
-  nowhere(ben, [seed, rule, name]);
+  nowhere(ben, [seed, name]);
   step(`ana has piece ${number}, and sees the picture that ben drew`);
   await ana.go("studio"); await ana.shows(ana.page.locator(".wall li"), "the wall"); await ana.shot("3-studio");
   assert.deepEqual(errors.filter(e => !/WebSocket.*response code: 429|status of 400|WebGPU|powerPreference/.test(e)), [], "no error in any console");

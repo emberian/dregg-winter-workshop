@@ -111,6 +111,7 @@ function App() {
         <Match when={view() === "node"}><NodePage chain={chain} /></Match>
         <Match when={view() === "docs"}><Docs at={route().at} /></Match>
         <Match when={view() === "playground" && chain.networks().length}><Playground chain={chain} pages={beside(chain).map(v => [v, NAMES[v]!, NEEDS[v]!] as const)} /></Match>
+        <Match when={view() === "studio" && chain.network() && /^\d+\/./.test(route().at)}><Tagged chain={chain} tag={route().at.split("/")[1]}><Show when={chain.state()} fallback={<Offline chain={chain} />}><Studio chain={chain} session={session} at={route().at} /></Show></Tagged></Match>
         <Match when={chain.network() && lacks()}>{need => <Elsewhere chain={chain} name={NAMES[view()]!} need={need()} />}</Match>
         <Match when={!chain.state()}><Offline chain={chain} /></Match>
         <Match when={view() === "keys"}><Keys chain={chain} session={session} /></Match>

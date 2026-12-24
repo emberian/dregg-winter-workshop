@@ -627,8 +627,8 @@ Answers are `{"ok": …}` or `{"error": "…"}`. What changes the ledger goes on
 **What the committee keeps beside the ledger.** A directory of handles and the studio's collection of generative pieces are no part of the ledger's program. One account, whose
 keys everybody can compute and which no action may touch, has the digest of both as its state (`names.rs`, `oblivious_naming::kept`). A member that makes a batch again applies each
 registration and each mint by the same rules, their proofs checked, and signs only a batch that leaves the same state. So a wrong root needs a quorum of the committee. L1's proof says that the
-account's state is what the batch made it, and not what the state is of. A mint shows that a RISC-V program (`rvlift/guests`, `gen_art_nft`) drew the picture from some private seed and
-rules; a wallet's browser makes the proof and can check anybody's (`dreggference/web/wallet-ext/art-wasm`). Each piece takes 5 KB of every state, and a studio takes 512.
+account's state is what the batch made it, and not what the state is of. A mint shows that a RISC-V program (`rvlift/guests`, one of three that draw) drew the picture from some private seed and
+settings; a wallet's browser makes the proof and can check anybody's (`dreggference/web/wallet-ext/art-wasm`). Each piece takes 5 KB of every state, and a studio takes 512.
 
 **On several machines**, `solana-squared keygen` writes the keys and a `cluster.toml`. Fill in its hosts, and
 `solana-squared deploy-systemd` writes a systemd user unit for each node and a script that rolls them out over ssh, one at a time. Each

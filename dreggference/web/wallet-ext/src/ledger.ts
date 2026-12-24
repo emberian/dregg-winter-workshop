@@ -1059,7 +1059,7 @@ export class Ledger {
   mint(studio: Pieces, secret: Secret, shown: boolean, to: string | undefined, told: (p: Proved<{ process: string; proofBytes: number }>) => void): Promise<Entry> {
     return this.#do("Minted a piece", async () => {
       const { node, n } = await this.#pinned(), { process } = await studio.draw(secret);
-      if ((await this.pieces(studio, false)).some(p => p.process === process)) throw new Error("This seed with these rules has a piece already. Draw another picture.");
+      if ((await this.pieces(studio, false)).some(p => p.process === process)) throw new Error("This seed with these settings has a piece already. Draw another picture.");
       const made = await studio.mint(secret, shown, to ?? await this.wallet.receive(crypto.getRandomValues(new BigUint64Array(1))[0]!), await studio.at(node, n));
       told(made);
       const seq = await this.#placed(node, n, studio, made.blob, all => all.some(p => p.process === made.ok.process));

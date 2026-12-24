@@ -30,9 +30,14 @@ pub fn digest(d: &art::Digest) -> Digest {
     std::array::from_fn(|i| d[i / 8].to_le_bytes()[i % 8])
 }
 
+/// The programs that draw pieces.
+pub const KINDS: [art::Kind; 3] = [art::Kind::Agate, art::Kind::Bloom, art::Kind::Weave];
+
 /// A piece, as its collection has it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Record {
+    /// Which of the programs drew it: the place in [`KINDS`].
+    pub kind: u8,
     /// Of the picture in the clear.
     pub art: Digest,
     pub traits: Digest,
@@ -47,14 +52,14 @@ pub struct Record {
 }
 
 /// Bytes of a [`Record`] and of an [`Envelope`].
-pub const RECORD_BYTES: usize = 5 * 50 + 9;
+pub const RECORD_BYTES: usize = 5 * 50 + 10;
 pub const ENVELOPE_BYTES: usize = CT_BYTES + 72;
 
 impl Record {
     pub fn from_bytes(b: &[u8; RECORD_BYTES]) -> Option<Self> {
         let d = |at: usize| -> Digest { b[at..at + 50].try_into().expect("50 bytes") };
-        let moves = u64::from_le_bytes(b[251..].try_into().expect("8 bytes"));
-        (b[200] < 2).then(|| Record { art: d(0), traits: d(50), cipher: d(100), content: d(150), shown: b[200] == 1, holder: d(201), moves })
+        let moves = u64::from_le_bytes(b[251..259].try_into().expect("8 bytes"));
+        (b[200] < 2 && usize::from(b[259]) < KINDS.len()).then(|| Record { kind: b[259], art: d(0), traits: d(50), cipher: d(100), content: d(150), shown: b[200] == 1, holder: d(201), moves })
     }
 
     pub fn write(&self, b: &mut Vec<u8>) {
@@ -62,10 +67,11 @@ impl Record {
         b.push(self.shown as u8);
         b.extend(self.holder);
         b.extend(self.moves.to_le_bytes());
+        b.push(self.kind);
     }
 
     pub fn leaf(&self) -> Digest {
-        let tail = [&[self.shown as u8][..], &self.holder, &self.moves.to_le_bytes()].concat();
+        let tail = [&[self.kind, self.shown as u8][..], &self.holder, &self.moves.to_le_bytes()].concat();
         digest50(b"solana-squared.collection.piece/v1", &[&self.art, &self.traits, &self.cipher, &self.content, &tail])
     }
 }
@@ -220,9 +226,14 @@ impl MoveJob {
     }
 }
 
-/// A canvas as 64 rows of 64 pixels, `[red, green, blue, 255]` each.
-pub fn pixels(canvas: &[u64; CANVAS_WORDS]) -> Vec<[u8; 4]> {
+/// The whole picture of a canvas that program `kind` wrote: 128 rows of 128 pixels, `[red, green, blue, 255]` each.
+pub fn pixels(kind: u8, canvas: &[u64; CANVAS_WORDS]) -> Vec<[u8; 4]> {
+    let (kind, side) = (KINDS[usize::from(kind)], art::SIDE);
     let colour = |i: usize| ((canvas[i / 2] >> (32 * (i % 2))) as u32).to_le_bytes();
     let plane = |p: usize, y: usize| canvas[art::PALETTE_WORDS + 64 * p + y];
-    (0..64 * 64).map(|at| colour((0..5).map(|p| ((plane(p, at / 64) >> (at % 64)) as usize & 1) << p).sum())).collect()
+    let of = |at: usize| {
+        let (x, y) = art::unfold(kind, at % side, at / side);
+        colour((0..5).map(|p| ((plane(p, y) >> x) as usize & 1) << p).sum())
+    };
+    (0..side * side).map(of).collect()
 }

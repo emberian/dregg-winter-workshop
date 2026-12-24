@@ -10,6 +10,8 @@ const tagOf = (chain: Chain) => chain.network()!.vault.slice(0, 8);
 export const linkTo = (chain: Chain, seed: string) => page(`take/${seed}/${tagOf(chain)}`);
 /** A request to be paid into the account `key`, by whoever has a Solana wallet. */
 export const askFor = (chain: Chain, key: string, amount = "") => page(`ask/${base58(key)}/${amount}/${tagOf(chain)}`);
+/** The page of piece `number`. */
+export const linkOf = (chain: Chain, number: number) => page(`studio/${number}/${tagOf(chain)}`);
 /** A link of another network than this one goes there, if this site has it. */
 export function Tagged(p: { chain: Chain; tag: string | undefined; children: JSX.Element }) {
   const other = () => p.tag !== undefined && /^[0-9a-f]{8}$/.test(p.tag) && !p.chain.network()?.vault.startsWith(p.tag) ? p.tag : undefined;

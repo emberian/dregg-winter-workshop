@@ -6,7 +6,7 @@
 use dreggference_wire::pool5::pool5_pk_prf;
 use dsig_binfield::BinZkProfile;
 use dsig_realcrypto::mlkem_diversified::{Address, Wallet};
-use panzk_zkvm::solana_squared::collection::{Book, CollectionKey, CollectionLeg, CollectionMove, Secret, TraitProof, art, pixels};
+use panzk_zkvm::solana_squared::collection::{Book, CollectionKey, CollectionLeg, CollectionMove, KINDS, Secret, TraitProof, art, pixels};
 use panzk_zkvm::solana_squared::evidence::{Proof, StepChain, VkDesc, World};
 use panzk_zkvm::solana_squared::step::claims::{ClaimBundle, key_of, vk_of};
 use panzk_zkvm::solana_squared::step::{self, Auth, Batch, Ledger, Moves, StepLeg, Transaction};
@@ -34,10 +34,10 @@ impl Person {
     }
 }
 
-/// Seeds of four words, and rules: thirds of the tables' forty bits, without those no cell reads.
+/// A seed of four words, and settings.
 fn secret(n: u64) -> Secret {
     let w = |k: u64| (n + k).wrapping_mul(0x9e37_79b9_7f4a_7c15).rotate_left(31);
-    Secret { seed: [w(1), w(2), w(3), w(4)], rule: (w(5) | w(6)) & w(7) & !art::RULE_ZERO }
+    Secret { seed: [w(1), w(2), w(3), w(4)], settings: w(5) & !art::SETTINGS_ZERO }
 }
 
 #[test]
@@ -71,29 +71,30 @@ fn a_piece_is_minted_from_a_secret_seen_by_its_holder_alone_and_moved() {
     };
 
     // The first piece is encrypted to the collector, the second shown to everybody.
-    run(&mut book, &|b, _| b.mint(&account, &secret(1), false, &collector.address(1), E80, &[11; 32], [21; 32]).unwrap());
-    run(&mut book, &|b, _| b.mint(&account, &secret(2), true, &collector.address(2), E80, &[12; 32], [22; 32]).unwrap());
-    let shown = art::piece(&secret(2));
+    run(&mut book, &|b, _| b.mint(&account, 0, &secret(1), false, &collector.address(1), E80, &[11; 32], [21; 32]).unwrap());
+    run(&mut book, &|b, _| b.mint(&account, 1, &secret(2), true, &collector.address(2), E80, &[12; 32], [22; 32]).unwrap());
+    run(&mut book, &|b, _| b.mint(&account, 2, &secret(3), true, &collector.address(3), E80, &[16; 32], [26; 32]).unwrap());
+    let shown = art::piece(KINDS[1], &secret(2));
     assert_eq!(*book.canvases[1], shown.canvas);
-    let colours: std::collections::BTreeSet<_> = pixels(&shown.canvas).into_iter().collect();
+    let colours: std::collections::BTreeSet<_> = pixels(1, &shown.canvas).into_iter().collect();
     assert!(colours.len() > 3, "a picture");
 
     // The same process again has no place, whoever it is for and however it is shown.
-    assert!(book.mint(&account, &secret(1), true, &friend.address(1), E80, &[13; 32], [23; 32]).unwrap_err().contains("the process has a piece"));
+    assert!(book.mint(&account, 0, &secret(1), true, &friend.address(1), E80, &[13; 32], [23; 32]).unwrap_err().contains("the process has a piece"));
 
     // The collector has the piece; nobody else's wallet opens it, and the ledger has only its encryption.
     let held = book.envelopes[0].open(&collector.wallet, &collector.pk, &book.records[0]).expect("the holder's");
     assert_eq!(book.envelopes[0].open(&friend.wallet, &friend.pk, &book.records[0]), None);
     let canvas = held.picture(&book.canvases[0], &book.records[0]).expect("the piece's picture");
-    assert_eq!(*canvas, art::piece(&secret(1)).canvas);
+    assert_eq!(*canvas, art::piece(KINDS[0], &secret(1)).canvas);
     assert_ne!(*book.canvases[0], *canvas);
 
-    // One trait, to who asks: at least what it is, and not more.
+    // One trait, to who asks: from what it is up, and not more than it is.
     let live = (held.trait_word >> 8) as u8;
-    let proof = TraitProof::prove(&book.records[0], (held.trait_word, held.trait_salt), 1, live, b"a gallery's question", E80, [31; 32]).unwrap();
+    let proof = TraitProof::prove(&book.records[0], (held.trait_word, held.trait_salt), 1, [live, 255], b"a gallery's question", E80, [31; 32]).unwrap();
     proof.check(&book.records[0], b"a gallery's question", E80).unwrap();
     assert!(proof.check(&book.records[0], b"another question", E80).is_err());
-    assert!(TraitProof { bound: live + 1, ..proof.clone() }.check(&book.records[0], b"a gallery's question", E80).is_err());
+    assert!(TraitProof { least: live + 1, ..proof.clone() }.check(&book.records[0], b"a gallery's question", E80).is_err());
     assert!(proof.check(&book.records[1], b"a gallery's question", E80).is_err());
 
     // It goes to a friend, who sees it, and then the collector cannot move it.
@@ -119,10 +120,11 @@ fn a_piece_is_minted_from_a_secret_seen_by_its_holder_alone_and_moved() {
         check(l).unwrap_err()
     };
     let mint = |f: &dyn Fn(&mut panzk_zkvm::solana_squared::collection::Mint)| changed(0, &|a| if let CollectionMove::Mint(m) = a { f(m) });
+    assert!(mint(&|m| m.piece.kind = 1).contains("the program's proof"));
     assert!(mint(&|m| m.piece.holder[0] ^= 1).contains("the program's proof"));
     assert!(mint(&|m| m.piece.envelope.body[0] ^= 1).contains("the program's proof"));
     assert!(mint(&|m| m.piece.canvas[100] ^= 1).contains("not the canvas"));
     assert!(mint(&|m| m.piece.written[0] ^= 1).contains("the program's proof"));
     let leg = |i: usize| if let Proof::Collection(l) = &proofs[i] { (**l).clone() } else { panic!("a collection's leg") };
-    assert!(leg(2).check(&account, &[1; 50], E80).unwrap_err().contains("the program's proof"));
+    assert!(leg(3).check(&account, &[1; 50], E80).unwrap_err().contains("the program's proof"));
 }

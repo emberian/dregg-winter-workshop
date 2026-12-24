@@ -911,7 +911,7 @@ fn a_piece_is_its_holders_to_open_and_to_give() {
     let (content, traits, salt) = ([1, 2, 3, 4], 0x0304_0501, [5, 6, 7, 8]);
     let piece = |to: &Address, m: u8| {
         let (envelope, holder) = Envelope::seal(to, &content, traits, &salt, &[m; 32]).unwrap();
-        let record = Record { art: [1; 50], traits: digest(&art::trait_commit(traits, &salt)), cipher: [2; 50], content: digest(&art::key_commit(&content)), shown: false, holder, moves: 0 };
+        let record = Record { kind: 1, art: [1; 50], traits: digest(&art::trait_commit(traits, &salt)), cipher: [2; 50], content: digest(&art::key_commit(&content)), shown: false, holder, moves: 0 };
         let (mut r, mut e) = (vec![], vec![]);
         record.write(&mut r);
         envelope.write(&mut e);

@@ -8,16 +8,21 @@ import type { Node, NodeStudio } from "./node.ts";
 import type { Network } from "./wallet.ts";
 import { hex, unhex } from "./wire.ts";
 
-/** A seed of 32 bytes in hex, and a rule word in decimal. */
-export type Secret = { seed: string; rule: string };
+/** The programs that draw, by their numbers. */
+export const KINDS = ["Agate", "Bloom", "Weave"] as const;
+/** Which program draws, a seed of 32 bytes in hex, and a palette and a detail below 16. */
+export type Secret = { kind: number; seed: string; palette: number; detail: number };
+/** 32 colours in hex: 16 from dark to light, and 16 some of the way back. */
+export type Palette = { name: string; colours: string[] };
+/** What a proof of a trait says, in a file that a piece's holder sends to whoever asked: that trait `trait` is from `least` to `most`. */
+export type Claim = { studio: string; piece: number; trait: number; least: number; most: number; for: string; level: number; proof: string };
 export type Program = { name: string; elfBytes: number; elfSha256: string; instructions: number; key: string; words: number };
 /** A piece as everybody sees it. */
-export type Piece = { number: number; shown: boolean; moves: number; art: string; process: string; record: string; envelope: string };
+export type Piece = { number: number; kind: number; shown: boolean; moves: number; art: string; process: string; record: string; envelope: string };
 /** What its holder has of it, as the holder's wallet says. */
 export type Mine = { number: string; contentKey: string; traitWord: string; traitSalt: string };
 export type Held = Piece & { mine: Mine | null };
-/** The traits' names, by their numbers, and the most each can be. */
-export const TRAITS = ["Rarity", "Live cells", "Regions", "Palette"] as const;
+/** The traits by their numbers: the rarity, the light pixels in 256ths, the detail, the palette. */
 export const traitsOf = (word: string): number[] => [0, 8, 16, 24].map(at => Number(BigInt(word) >> BigInt(at) & 0xffn));
 
 /** What a proof was made on: the name of a GPU, or null for the processor alone. */
@@ -37,14 +42,17 @@ const LEVELS: Record<string, number> = { everyday80: 0, standard128: 1 };
 
 export class Pieces {
   readonly run: Runner;
+  /** The most pieces that the network keeps, once it was asked. */
+  room: number | undefined;
   #whole: { state: string; bytes: Uint8Array; request: Record<string, unknown>; all: Piece[] } | undefined;
   constructor(run: Runner) { this.run = run; }
 
   programs(): Promise<Program[]> { return this.run.ask<Program[]>({ request: "programs" }).then(a => a.ok); }
+  palettes(): Promise<Palette[]> { return this.run.ask<Palette[]>({ request: "palettes" }).then(a => a.ok); }
   elf(which: number): Promise<Uint8Array> { return this.run.ask({ request: { elf: { which } } }).then(a => a.blob); }
   /** The picture of a secret, and its traits: nothing of it leaves this device. */
-  async draw(secret: Secret): Promise<{ pixels: Uint8Array; traits: number[]; process: string }> {
-    const a = await this.run.ask<{ traits: string; process: string }>({ request: { draw: { secret } } });
+  async draw({ kind, ...secret }: Secret): Promise<{ pixels: Uint8Array; traits: number[]; process: string }> {
+    const a = await this.run.ask<{ traits: string; process: string }>({ request: { draw: { kind, secret } } });
     return { pixels: a.blob, traits: traitsOf(a.ok.traits), process: a.ok.process };
   }
 
@@ -60,6 +68,7 @@ export class Pieces {
     for (let tries = 1; ; tries++) {
       try {
         const at: NodeStudio = await node.studio(), a = at.account;
+        this.room = at.room;
         // Where nobody has a name or a piece there is no account, which nothing proves.
         if (a === null) { this.#whole = undefined; return []; }
         const opening = a.escape.self ?? a.escape.signer ?? a.escape.one_time ?? a.escape.owner;
@@ -77,8 +86,8 @@ export class Pieces {
   picture(p: Held): Promise<Uint8Array> { return this.run.ask({ request: { picture: { number: p.number, contentKey: p.mine?.contentKey ?? null } } }).then(a => a.blob); }
 
   /** Prove the piece of `secret`, for the payment address `to`: what the node takes. */
-  async mint(secret: Secret, shown: boolean, to: string, at: { instance: string; level: number }): Promise<Proved<{ process: string; proofBytes: number }>> {
-    return this.run.prove({ prove: { request: { mint: { secret, shown, to, at, random: random() } } }, check: { request: { check: { at } } } });
+  async mint({ kind, ...secret }: Secret, shown: boolean, to: string, at: { instance: string; level: number }): Promise<Proved<{ process: string; proofBytes: number }>> {
+    return this.run.prove({ prove: { request: { mint: { kind, secret, shown, to, at, random: random() } } }, check: { request: { check: { at } } } });
   }
 
   /** Check a piece's proof as a member of the committee does, from the node's copy of it. */
@@ -88,14 +97,14 @@ export class Pieces {
     return { ...ok, ms: performance.now() - from };
   }
 
-  /** Prove that trait `which` of a piece is at least `bound`, for `asked`. */
-  async trait(p: Held, which: number, bound: number, asked: string, level: number): Promise<Proved<null>> {
+  /** Prove that trait `which` of a piece is from the one bound to the other, for `asked`. */
+  async trait(p: Held, which: number, [least, most]: readonly [number, number], asked: string, level: number): Promise<Proved<null>> {
     if (!p.mine || !this.#whole) throw new Error("Only the holder of a piece can prove something of it.");
     return this.run.prove({ before: { request: this.#whole.request, blob: this.#whole.bytes },
-      prove: { request: { trait: { number: p.number, traitWord: p.mine.traitWord, traitSalt: p.mine.traitSalt, which, bound, asked, level, random: random() } } },
-      check: { request: { checkTrait: { number: p.number, which, bound, asked, level } } } });
+      prove: { request: { trait: { number: p.number, traitWord: p.mine.traitWord, traitSalt: p.mine.traitSalt, which, least, most, asked, level, random: random() } } },
+      check: { request: { checkTrait: { number: p.number, which, least, most, asked, level } } } });
   }
-  async checkTrait(number: number, which: number, bound: number, asked: string, level: number, proof: Uint8Array): Promise<void> {
-    await this.run.ask({ request: { checkTrait: { number, which, bound, asked, level } }, blob: proof });
+  async checkTrait(number: number, which: number, [least, most]: readonly [number, number], asked: string, level: number, proof: Uint8Array): Promise<void> {
+    await this.run.ask({ request: { checkTrait: { number, which, least, most, asked, level } }, blob: proof });
   }
 }

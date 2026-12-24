@@ -42,7 +42,7 @@ pub const KEPT: usize = 256;
 pub const MOST: usize = 16;
 /// Pieces that one batch mints or moves, and pieces of a studio: each takes 5 KB of every state that a batch leaves.
 pub const MOST_PIECES: usize = 4;
-const STUDIO: u64 = 512;
+pub const STUDIO: u64 = 512;
 /// Accounts one after another ([`ledger::ACCOUNTS`]), each good for [`UPDATES`] batches that change names, one of them for handing on: 16,368 batches in all. An instance has no last batch, so names, letters
 /// and pieces end before it does.
 const GENERATIONS: u64 = 16;
