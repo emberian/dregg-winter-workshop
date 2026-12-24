@@ -465,11 +465,12 @@ mod tests {
         }
         assert!(comes_out(&c, 0, 1, 0).is_err() && comes_out(&c, u64::MAX, most, most).is_err());
 
-        // Four rows at 100 each are all that a bounty can pay, however it comes in.
+        // 100 for each constraint row is all that a bounty can pay, however it comes in.
         let (floor, mut c) = (FloorSpec { unit: 1_000_000, count: 20 }, Contract::new(c));
-        may_fund(&floor, 100, &c, most, 400).unwrap();
-        assert!(may_fund(&floor, 100, &c, most + 1, 0).is_err() && may_fund(&floor, 100, &c, 0, 401).is_err());
-        c.bounty = 300;
+        let all = 100 * u64::try_from(Measure::of(&c.circuit).cost).unwrap();
+        may_fund(&floor, 100, &c, most, all).unwrap();
+        assert!(may_fund(&floor, 100, &c, most + 1, 0).is_err() && may_fund(&floor, 100, &c, 0, all + 1).is_err());
+        c.bounty = all - 100;
         may_fund(&floor, 100, &c, 0, 100).unwrap();
         assert!(may_fund(&floor, 100, &c, 0, 101).unwrap_err().contains("nobody could ever take the rest out"));
     }
