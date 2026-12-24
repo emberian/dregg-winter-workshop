@@ -1013,8 +1013,9 @@ impl Sequencer {
         if !k.has(&root) {
             // The chain went on from another block that was locked meanwhile. What waits for this one goes into the next.
             self.turn.as_mut().expect("a turn").mine = m.body.map(|b| (seq, b.blind.root(), m.waiting));
+            let late = c.chain.as_ref().is_some_and(|k| seq < k.floor());
             let mut out = self.follow(c, wal)?;
-            out.extend(taken.err().map(|e| alert("late_block", e)));
+            out.extend(taken.err().filter(|_| !late).map(|e| alert("producer", format!("its own block is not taken: {e}"))));
             return Ok(out);
         }
         if let Some(b) = m.body.clone() {
