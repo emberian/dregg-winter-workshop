@@ -88,29 +88,34 @@ theorem batchRel_encode :
   | [], _ :: _, h => absurd h id
   | _ :: _, [], h => absurd h id
 
-/-- A proof system for batch statements whose accepted proofs yield decoded quorums. -/
+/-- A proof system for batch statements, whose extractor gives decoded quorums. -/
 structure DecodedBatchProof (Pf : Type) where
   verify : List (Option AuthTx) → Pf → Bool
   extract : List (Option AuthTx) → Pf → List DecApproval
-  sound : ∀ sts π, verify sts π = true → BatchRelDecoded sts (extract sts π)
+
+/-- Knowledge soundness at one proof, as `BatchProof.KnownAt`. -/
+def DecodedBatchProof.KnownAt {Pf : Type} (B : DecodedBatchProof Pf) (sts : List (Option AuthTx)) (π : Pf) : Prop :=
+  B.verify sts π = true → BatchRelDecoded sts (B.extract sts π)
 
 /-- The batch proof over byte signatures: extract, then encode every signature. -/
 def DecodedBatchProof.toBatchProof {Pf : Type} (B : DecodedBatchProof Pf) : BatchProof mldsa65 Pf where
   verify := B.verify
   extract sts π := (B.extract sts π).map DecApproval.encode
-  sound sts π hv := batchRel_encode sts _ (B.sound sts π hv)
+
+theorem DecodedBatchProof.toBatchProof_knownAt {Pf : Type} {B : DecodedBatchProof Pf} {sts : List (Option AuthTx)} {π : Pf} (known : B.KnownAt sts π) :
+    B.toBatchProof.KnownAt sts π := fun hv => batchRel_encode sts _ (known hv)
 
 /-- **A stripped batch with a verified decoded proof ends where some signed batch ends.** The
 approvals are the FIPS 204 encodings of the extracted decoded signatures, each checked as an L1
 receiver checks it under `mldsa65`. -/
 theorem stripped_run_sound_decoded {C : Ctx} (hsv : C.sv = mldsa65) {Pf : Type}
     (B : DecodedBatchProof Pf) {s t : Sys} {cs : List Call} {sts : List (Option AuthTx)} {π : Pf}
-    (hrun : runStripped C s cs = some (t, sts)) (hv : B.verify sts π = true) :
+    (hrun : runStripped C s cs = some (t, sts)) (known : B.KnownAt sts π) (hv : B.verify sts π = true) :
     let aps := (B.extract sts π).map DecApproval.encode
     BatchRel mldsa65 sts aps ∧ aps.length = cs.length ∧
       runSigned C s (List.zipWith Call.withAp cs aps) = some t := by
   intro aps
-  have hrel : BatchRel mldsa65 sts aps := B.toBatchProof.sound sts π hv
+  have hrel : BatchRel mldsa65 sts aps := DecodedBatchProof.toBatchProof_knownAt known hv
   have hrel' : BatchRel C.sv sts aps := by rw [hsv]; exact hrel
   exact ⟨hrel, runSigned_of_rel cs s t sts aps hrun hrel'⟩
 

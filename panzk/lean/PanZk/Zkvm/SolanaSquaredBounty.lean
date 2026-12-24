@@ -1,5 +1,5 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
-import PanZk.Zkvm.SolanaSquaredL2
+import PanZk.Zkvm.SolanaSquaredShown
 import PanZk.ZkLean.ParetoBountyAccount
 
 /-!
@@ -95,13 +95,14 @@ theorem contract_over_batch {cfg : Config} {be : Backend P} {allows : Floors} (s
     obtain ⟨⟨ms, k', r⟩, le⟩ := first
     exact ⟨w, gw, ew, ⟨ms ++ l, k' + n, r.append run⟩, Int.le_trans le more⟩
 
-/-- **What holds of a contract holds after any batch**, whoever sent its moves. If its circuit was admitted for `unit * count` and its
+/-- **What holds of a contract holds after any batch**, whoever sent its moves, if the proofs that the batch shows are true. If its circuit was admitted for `unit * count` and its
 port covered its principal and its bounty, then both are so of what it has become; it accepts the same updates by a circuit that costs
 no more; and while the principal covers the cap, and the count has room for it in 64 bits, there is a payment of a lamport or more whose private
 wires the owner computes from the counts before and after. -/
-theorem contract_keeps {cfg : Config} {be : Backend P} {allows : Floors} (sound : FloorSound be allows)
+theorem contract_keeps {cfg : Config} {be : Backend P} {allows : Floors} {acts : List (Action P)} {s s' : L2State}
+    (sound : FloorSound (be.shownAll cfg s acts) allows)
     {k : Key} {f : Digest} {reward unit count : Nat} {read : Digest → Contract} (floor : allows f = contractFloor reward read)
-    {acts : List (Action P)} {s s' : L2State} (run : applyAll cfg be s acts = some s') (fl : Floored be allows s)
+    (run : applyAll cfg be s acts = some s') (fl : Floored (be.shownAll cfg s acts) allows s)
     {v : VkAccount} (at_ : get k s.accounts = some (.vk v)) (ef : v.floor = some f)
     (adm : VaultAdmits (.mk (.mk unit count) (read v.commitment).circuit)) (open_ : direct (read v.commitment).circuit = true)
     (covered : 0 ≤ surplus read v) :
@@ -113,7 +114,7 @@ theorem contract_keeps {cfg : Config} {be : Backend P} {allows : Floors} (sound 
         ∃ n t, 0 < n ∧ n ≤ unit * count ∧ Step reward (read w.commitment) (.pay n) t ∧
           CircuitSat (read w.commitment).circuit (read w.commitment).released ((read w.commitment).released + n)
             (wires (read w.commitment).circuit (read w.commitment).released ((read w.commitment).released + n))) := by
-  obtain ⟨w, gw, ew, ⟨ms, n, r⟩, le⟩ := contract_over_batch sound floor acts run fl at_ ef
+  obtain ⟨w, gw, ew, ⟨ms, n, r⟩, le⟩ := contract_over_batch sound floor acts (applyAll_shown.trans run) fl at_ ef
   have same := same_updates r
   exact ⟨w, gw, ew, Int.le_trans covered le, keeps_floor r adm, same.1, by omega, fun has room =>
     let ⟨n, t, pos, cap, st, sat, _⟩ := owner_finds_the_way_out r adm open_ has room

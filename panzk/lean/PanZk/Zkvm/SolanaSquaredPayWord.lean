@@ -229,7 +229,7 @@ theorem never_over_cap {C : Ctx} {c : Channel} {s t : State} {paid : Nat} (r : R
 
 /-- **In the kernel an account under a channel's key changes by accepted legs and by deposits alone.** -/
 theorem channel_account {Pf : Type} {cfg : Config} {be : Backend Pf} {K : Digest} {C : Ctx} {c : Channel}
-    (G : Keyed be K fun st => ∃ s m sig, accepts C c st s m sig = true) {s s' : L2State} {act : Action Pf}
+    {s s' : L2State} {act : Action Pf} (G : Keyed (be.shown cfg s act) K fun st => ∃ s m sig, accepts C c st s m sig = true)
     (h : SolanaSquared.apply cfg be s act = some s') {k : Key} {v : VkAccount}
     (g : SolanaSquared.get k s.accounts = some (.vk v)) (hv : v.vk = K) :
     ∃ w, SolanaSquared.get k s'.accounts = some (.vk w) ∧

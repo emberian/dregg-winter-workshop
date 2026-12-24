@@ -6,7 +6,7 @@ import PanZk.Zkvm.InferenceGateCircuit
 
 `fallback_complete`: for every pending cell past its deadline, the statement of its fallback satisfies `fallbackCircuit`,
 whatever the transaction is. With the soundness of `InferenceGateCircuit` and a proof system that is sound and complete
-for the three circuits (`GateBackend`), the kernel theorems of `InferenceActionGate` hold of this gate with no
+for the three circuits (`GateProofs`, of the proofs an action shows), the kernel theorems of `InferenceActionGate` hold of this gate with no
 hypothesis about a circuit:
 
 * `gate_release`: lamports leave a gate only for the recipient of its withdrawal, in a transaction that pays them there,
@@ -639,16 +639,19 @@ open PanZk.Zkvm.InferenceActionGate (GateKey gearA_release fallback_accepted fal
 def Satisfied (S : Setup) (st : LegStatement) (paid : Nat) : Prop :=
   (∃ w, (settleCircuit S).Sat (publicOf st paid) w) ∨ (∃ w, (fallbackCircuit S).Sat (publicOf st paid) w) ∨ ∃ w, releaseCircuit.Sat (publicOf st paid) w
 
-/-- **What is asked of the proof system**, and no more: under the key `vk` an accepted proof has a witness of one of the three
-circuits on the statement's public words, and a witness of the fallback's circuit has a proof. -/
-structure GateBackend {P : Type} (be : Backend P) (S : Setup) (vk : SolanaSquared.Digest) : Prop where
-  sound : ∀ st p, be.leg vk st p = true → ∃ paid, Shape st paid ∧ Satisfied S st paid
-  complete : ∀ st, Shape st 0 → (∃ w, (fallbackCircuit S).Sat (publicOf st 0) w) → ∃ p, be.leg vk st p = true
+/-- Under the key `vk` an accepted proof has a witness of one of the three circuits on the statement's public words. It is asked of
+the proofs that an action shows (`Backend.shown`), and of no others: of every proof there could be it is false of any succinct system. -/
+def GateProofs {P : Type} (be : Backend P) (S : Setup) (vk : SolanaSquared.Digest) : Prop :=
+  ∀ st p, be.leg vk st p = true → ∃ paid, Shape st paid ∧ Satisfied S st paid
+
+/-- Whoever has a witness of the fallback's circuit can prove it under the key `vk`. -/
+def FallbackProves {P : Type} (be : Backend P) (S : Setup) (vk : SolanaSquared.Digest) : Prop :=
+  ∀ st, Shape st 0 → (∃ w, (fallbackCircuit S).Sat (publicOf st 0) w) → ∃ p, be.leg vk st p = true
 
 /-- The key's proofs are moves of the gate. -/
-theorem gate_key {P : Type} {be : Backend P} {S : Setup} {vk : SolanaSquared.Digest} (h : GateBackend be S vk) : GateKey be (cellGate S) vk := by
+theorem gate_key {P : Type} {be : Backend P} {S : Setup} {vk : SolanaSquared.Digest} (h : GateProofs be S vk) : GateKey be (cellGate S) vk := by
   intro st p ok
-  obtain ⟨paid, shape, sat⟩ := h.sound st p ok
+  obtain ⟨paid, shape, sat⟩ := h st p ok
   rcases sat with ⟨w, hw⟩ | ⟨w, hw⟩ | ⟨w, hw⟩
   · exact settle_sound S shape hw
   · exact fallback_sound S shape hw
@@ -658,7 +661,7 @@ theorem gate_key {P : Type} {be : Backend P} {S : Setup} {vk : SolanaSquared.Dig
 lamports, it did so by a leg that paid a withdrawal's amount, in a transaction that transfers that amount from this account
 to that withdrawal's recipient; and if the withdrawal was pending, in time and on the clean verdict of the gate's network. -/
 theorem gate_release {P : Type} {be : Backend P} {S : Setup} {cfg : Config} {s s' : L2State} {act : Action P} (h : apply cfg be s act = some s')
-    {k : SolanaSquared.Key} {v w : VkAccount} (g : get k s.accounts = some (.vk v)) (g' : get k s'.accounts = some (.vk w)) (hb : GateBackend be S v.vk)
+    {k : SolanaSquared.Key} {v w : VkAccount} (g : get k s.accounts = some (.vk v)) (g' : get k s'.accounts = some (.vk w)) (hb : GateProofs (be.shown cfg s act) S v.vk)
     (less : net w.port SolanaSquared.native < net v.port SolanaSquared.native) :
     ∃ e, act = .exec e ∧ ∃ (st : LegStatement) (gs : InferenceGate.View) (id : Nat), (cellGate S).commit gs = st.before ∧
       PanZk.Bushel.DeltaVec.net st.deltas SolanaSquared.native = -((gs.action id).amount : Int) ∧ (gs.action id).released = 0 ∧
@@ -676,7 +679,7 @@ theorem gate_release {P : Type} {be : Backend P} {S : Setup} {cfg : Config} {s s
 /-- **Past the deadline there is always a way out**, with no hypothesis about a circuit: for a gate account that opens to a waiting
 withdrawal, the kernel accepts a fallback that anyone can submit, and the withdrawal is under review after it. -/
 theorem gate_fallback {P : Type} {be : Backend P} {S : Setup} {cfg : Config} {s : L2State} {k : SolanaSquared.Key} {v : VkAccount} (g : get k s.accounts = some (.vk v))
-    (hb : GateBackend be S v.vk) (funds : solvent v.port = true) (vault : solvent s.vault = true) {b : Cell} (open_ : v.commitment = b.digest) (wait : Waiting b)
+    (hb : FallbackProves be S v.vk) (funds : solvent v.port = true) (vault : solvent s.vault = true) {b : Cell} (open_ : v.commitment = b.digest) (wait : Waiting b)
     (late : b.deadline.toNat < s.slot) (hs : s.slot < 2 ^ 62) {tx : SolanaSquared.Digest} (fresh : tx ∉ s.done) {ks : List SolanaSquared.Key} (names : cfg.names tx = some ks)
     (mine : ∀ j ∈ ks, j = k) (ev : Evidence P) :
     ∃ p s', apply cfg be s (.exec ⟨tx, [], ev, [⟨k, (fallenCell S s.slot b).digest, [], p, 0⟩], [], 0⟩) = some s' ∧
@@ -686,7 +689,7 @@ theorem gate_fallback {P : Type} {be : Backend P} {S : Setup} {cfg : Config} {s 
     show (cellGate S).commit (InferenceGate.fallen S.timing s.slot (view S b) 1) = _
     rw [← fall]; exact commit_view S _
   have proof : ∃ p, be.leg v.vk (fallbackLeg (cellGate S) tx k v s.slot (view S b) 1) p = true :=
-    hb.complete _ ⟨rfl, by decide, hs⟩ (fallback_complete S (b := b) wait hs late open_ after)
+    hb _ ⟨rfl, by decide, hs⟩ (fallback_complete S (b := b) wait hs late open_ after)
   obtain ⟨p, s', -, -, -, h1, h2⟩ := fallback_accepted g funds vault (gs := view S b) (id := 1) (by show b.status.toNat = 1; rw [wait.status]; rfl)
     (show b.deadline.toNat < s.slot from late) proof fresh names mine ev
   rw [after] at h1 h2

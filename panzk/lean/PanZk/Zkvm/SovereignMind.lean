@@ -102,13 +102,13 @@ theorem pubOf_range {n : Nat} {ins outs : List Word64} (h : ins.length = n) : Rv
   · intro i h₁ h₂
     simp [List.getElem?_eq_getElem h₂]
 
-/-- **A proof of a compiled region's circuit is of what the region gives**, and of nothing else that a keeper could wish for. `sound` is what is asked of the proof system: that a proof that a receiver takes under the
+/-- **A proof of a compiled region's circuit is of what the region gives**, and of nothing else that a keeper could wish for. `sound` is what is asked of the proof system: that each proof among `xs` that a receiver takes under the
 circuit's key, for the prompt's words and the ones shown, comes with a witness of the circuit for these public words. -/
 theorem circuit_thinks {M : Type} {H : Host M} {d : Digest} {T : List (List Word64)} {r : RvsdgRegion Word64} {c : SlabCircuit} (n : r.numInputs = inCount)
-    (made : RvsdgSlab.ofRegion T (List.range r.numInputs) r = some c)
-    (sound : ∀ p seed x, H.verify d p seed x = true → ∃ i w, inWords p seed = some i ∧ c.Sat (i ++ x.words) w) : H.Thinks d (regionThinks T r) := by
-  intro p seed x h
-  obtain ⟨i, w, hi, sat⟩ := sound p seed x h
+    (made : RvsdgSlab.ofRegion T (List.range r.numInputs) r = some c) {p : Prompt M} {seed : Digest} {xs : List (Option Shown)}
+    (sound : ∀ x, some x ∈ xs → H.verify d p seed x = true → ∃ i w, inWords p seed = some i ∧ c.Sat (i ++ x.words) w) : H.Thinks d (regionThinks T r) p seed xs := by
+  intro x m h
+  obtain ⟨i, w, hi, sat⟩ := sound x m h
   obtain ⟨ins, len, e⟩ := (RvsdgSlab.ofRegion_sat_iff made _).1 ⟨w, sat⟩
   rw [pubOf_range len] at e
   obtain ⟨rfl, e⟩ := List.append_inj e ((inWords_length hi).trans (n.symm.trans len.symm))
@@ -193,13 +193,14 @@ def circuit (w : Weights) : Option SlabCircuit := RvsdgSlab.ofRegion [w.table] (
 end Net
 
 /-- **The network is a brain** in the sense of `episode_output_unique`, whatever was learned. -/
-theorem net_thinks {M : Type} {H : Host M} {d : Digest} {w : Weights} {c : SlabCircuit} (made : Net.circuit w = some c)
-    (sound : ∀ p seed x, H.verify d p seed x = true → ∃ i v, inWords p seed = some i ∧ c.Sat (i ++ x.words) v) : H.Thinks d (regionThinks [w.table] (Net.region w)) :=
+theorem net_thinks {M : Type} {H : Host M} {d : Digest} {w : Weights} {c : SlabCircuit} (made : Net.circuit w = some c) {p : Prompt M} {seed : Digest} {xs : List (Option Shown)}
+    (sound : ∀ x, some x ∈ xs → H.verify d p seed x = true → ∃ i v, inWords p seed = some i ∧ c.Sat (i ++ x.words) v) : H.Thinks d (regionThinks [w.table] (Net.region w)) p seed xs :=
   circuit_thinks (Net.region_inputs w) made sound
 
-theorem net_has_one_thought {M : Type} {H : Host M} {d : Digest} {w : Weights} {c : SlabCircuit} (made : Net.circuit w = some c)
-    (sound : ∀ p seed x, H.verify d p seed x = true → ∃ i v, inWords p seed = some i ∧ c.Sat (i ++ x.words) v) : H.OneThought (.vk d) :=
-  ⟨_, net_thinks made sound⟩
+theorem net_has_one_thought {M : Type} {H : Host M} {d : Digest} {w : Weights} {c : SlabCircuit} (made : Net.circuit w = some c) {p : Prompt M} {seed : Digest} {xs : List (Option Shown)}
+    (sound : ∀ x, some x ∈ xs → H.verify d p seed x = true → ∃ i v, inWords p seed = some i ∧ c.Sat (i ++ x.words) v)  (is : p.mind = .vk d) :
+    H.OneThought (regionThinks [w.table] (Net.region w)) p seed xs := by
+  unfold Host.OneThought; rw [is]; exact net_thinks made sound
 
 #assert_std_axioms inWords_length circuit_thinks circuit_has_thought net_thinks net_has_one_thought
 

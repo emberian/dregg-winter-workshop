@@ -424,17 +424,17 @@ theorem moves_of_updated {tx : Digest} {slot : Nat} {k : Key} {v w : VkAccount} 
     · rw [h2 a]
       simp only [VkAccount.after, net_adjust, net_ofDeltas, List.map_cons, List.sum_cons, VkAccount.states]; omega
 
-/-- **The gate's lamports leave by its moves alone.** If any action of the kernel lowers the lamports of an account whose key takes
-only `VaultMove`s, it was an execution, and one of its legs between two committed states of the gate paid: each payment closed one
+/-- **The gate's lamports leave by its moves alone.** If any action of the kernel lowers the lamports of an account, of whose key it shows
+only proofs of `VaultMove`s, it was an execution, and one of its legs between two committed states of the gate paid: each payment closed one
 withdrawal, on a clean verdict or after the review, or paid the bond away. The transaction gives what was paid to whom the
 moves name. -/
 theorem vault_release {cfg : SolanaSquared.Config} {s s' : L2State} {act : SolanaSquared.Action P} (h : apply cfg be s act = some s') {k : Key} {v w : VkAccount}
-    (g : get k s.accounts = some (.vk v)) (g' : get k s'.accounts = some (.vk w)) (hk : ∀ st p, be.leg v.vk st p = true → VaultMove R commit pays st)
+    (g : get k s.accounts = some (.vk v)) (g' : get k s'.accounts = some (.vk w)) (hk : ∀ st p, (be.shown cfg s act).leg v.vk st p = true → VaultMove R commit pays st)
     (less : net w.port native < net v.port native) :
     ∃ e, act = .exec e ∧ ∃ (sts : List LegStatement) (st : LegStatement) (a b : Vault) (paid : List (Nat × Nat)),
       Linked v.commitment sts w.commitment ∧ st ∈ sts ∧ commit a = st.before ∧ commit b = st.after ∧ a.Good s.slot ∧ paid ≠ [] ∧ pays k e.tx paid ∧
         (∃ taken, Moves R k s.slot a b paid taken) ∧ ∀ e ∈ paid, Accounted R k s.slot e := by
-  obtain ⟨w', gw, -, how⟩ := vkAccount_needs_its_key h g
+  obtain ⟨w', gw, -, how⟩ := vkAccount_needs_its_key (apply_shown.trans h) g
   obtain rfl := Account.vk.inj (Option.some.inj (gw.symm.trans g'))
   rcases how with rfl | ⟨e, rfl, up⟩ | ⟨vk, _, auth, p, rfl, up⟩ | ⟨d, -, -, rfl⟩
   · exact absurd less (Int.lt_irrefl _)

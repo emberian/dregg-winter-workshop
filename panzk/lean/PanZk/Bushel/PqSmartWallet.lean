@@ -1296,14 +1296,17 @@ def BatchRel (sv : Bytes → Bytes → Bytes → Bool) : List (Option AuthTx) �
       | none => True) ∧ BatchRel sv sts aps
   | _, _ => False
 
-/-- A proof system for batch statements whose accepted proofs yield approvals (knowledge
-soundness, with the soundness error left out). For ML-DSA-65 one statement is what
+/-- A proof system for batch statements, with what its extractor gives for a proof. For ML-DSA-65 one statement is what
 `Dsig.Emit.MlDsa65ResidueSound.mlDsa65Residue_sound_witness` extracts a FIPS 204 signature
 for, once per signer. -/
 structure BatchProof (sv : Bytes → Bytes → Bytes → Bool) (Pf : Type) where
   verify : List (Option AuthTx) → Pf → Bool
   extract : List (Option AuthTx) → Pf → List Approval
-  sound : ∀ sts π, verify sts π = true → BatchRel sv sts (extract sts π)
+
+/-- **Knowledge soundness at one proof**: if `π` is accepted for `sts`, the approvals extracted for it satisfy them. It fails for a proof
+with the system's knowledge error, and is asked of the proof in hand: of every `π` there could be, no succinct system has it. -/
+def BatchProof.KnownAt {sv : Bytes → Bytes → Bytes → Bool} {Pf : Type} (B : BatchProof sv Pf) (sts : List (Option AuthTx)) (π : Pf) : Prop :=
+  B.verify sts π = true → BatchRel sv sts (B.extract sts π)
 
 theorem authOk_withAp_of_rel {C : Ctx} {w : Wallet} {c : Call} {ap : Approval}
     (hr : match stmtOf C w c with
@@ -1367,14 +1370,14 @@ theorem runSigned_of_rel {C : Ctx} :
 
 /-- **A stripped batch with a verified proof ends where some signed batch ends.** If the
 calls run without signatures from `s` to `t` collecting statements `sts`, and a proof of
-`sts` verifies, there are approvals, one per call, under which the signed calls run from `s`
+`sts` verifies whose approvals the extractor finds (`known`), there are approvals, one per call, under which the signed calls run from `s`
 to exactly `t`, each checked as an L1 receiver checks it. -/
 theorem stripped_run_sound {C : Ctx} {Pf : Type} (B : BatchProof C.sv Pf) {s t : Sys}
     {cs : List Call} {sts : List (Option AuthTx)} {π : Pf}
-    (hrun : runStripped C s cs = some (t, sts)) (hv : B.verify sts π = true) :
+    (hrun : runStripped C s cs = some (t, sts)) (known : B.KnownAt sts π) (hv : B.verify sts π = true) :
     ∃ aps : List Approval, aps.length = cs.length ∧
       runSigned C s (List.zipWith Call.withAp cs aps) = some t :=
-  ⟨B.extract sts π, runSigned_of_rel cs s t sts _ hrun (B.sound sts π hv)⟩
+  ⟨B.extract sts π, runSigned_of_rel cs s t sts _ hrun (known hv)⟩
 
 /-- **A signed batch is a stripped batch with a true statement.** Signed calls that run from
 `s` to `t` run stripped from `s` to `t`, and their approvals satisfy the collected

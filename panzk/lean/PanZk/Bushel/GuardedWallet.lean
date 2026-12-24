@@ -2,7 +2,7 @@
 import Dsig.Emit.TurboShake
 import Dsig.Tactics.KernelDecide
 import PanZk.Bushel.PqSmartWallet
-import PanZk.Zkvm.SolanaSquaredL2
+import PanZk.Zkvm.SolanaSquaredShown
 
 /-!
 # A wallet of devices and guardians as an account of SolanaSquared
@@ -737,7 +737,8 @@ theorem policy_of_key {D : Bytes → Dsig.Digest50} {P Q : Policy} (hP : P.Fits)
 
 /-! ## In the kernel -/
 
-/-- The backend checks legs under the key `K` as `A` says, and gives such an account no other key. -/
+/-- The backend checks legs under the key `K` as `A` says, and gives such an account no other key. The theorems ask it of the proofs that the
+action shows (`Backend.shown`). -/
 structure Keyed {Pf : Type} (be : Backend Pf) (K : Zkvm.SolanaSquared.Digest) (A : LegStatement → Prop) : Prop where
   leg : ∀ st p, be.leg K st p = true → A st
   handover : ∀ tx k n vk p, be.handover K tx k n vk p = false
@@ -766,12 +767,12 @@ theorem legs_of_updated {Pf : Type} {be : Backend Pf} {K : Zkvm.SolanaSquared.Di
 
 /-- **An account under such a key changes by legs `A` allows and by deposits alone**, whatever the batch does. -/
 theorem keyed_account {Pf : Type} {cfg : Config} {be : Backend Pf} {K : Zkvm.SolanaSquared.Digest} {A : LegStatement → Prop}
-    (G : Keyed be K A) {s s' : L2State} {act : Action Pf} (h : Zkvm.SolanaSquared.apply cfg be s act = some s')
+    {s s' : L2State} {act : Action Pf} (G : Keyed (be.shown cfg s act) K A) (h : Zkvm.SolanaSquared.apply cfg be s act = some s')
     {k : Zkvm.SolanaSquared.Key} {v : VkAccount} (g : Zkvm.SolanaSquared.get k s.accounts = some (.vk v)) (hv : v.vk = K) :
     ∃ w, Zkvm.SolanaSquared.get k s'.accounts = some (.vk w) ∧
       ((∃ tx, Legs A tx s.slot k v w) ∨
         ∃ d, cfg.deposits[s.inbox]? = some d ∧ d.to = k ∧ w = { v with port := Zkvm.SolanaSquared.bump d.asset d.amount v.port }) := by
-  obtain ⟨w, gw, -, r⟩ := Zkvm.SolanaSquared.vkAccount_needs_its_key h g
+  obtain ⟨w, gw, -, r⟩ := Zkvm.SolanaSquared.vkAccount_needs_its_key (Zkvm.SolanaSquared.apply_shown.trans h) g
   refine ⟨w, gw, ?_⟩
   rcases r with rfl | ⟨e, -, u⟩ | ⟨vk, _, auth, p, -, u⟩ | d
   · exact .inl ⟨0, .same _⟩
@@ -783,7 +784,7 @@ theorem keyed_account {Pf : Type} {cfg : Config} {be : Backend Pf} {K : Zkvm.Sol
 
 /-- `keyed_account` for a wallet. -/
 theorem guarded_account {Pf : Type} {cfg : Config} {be : Backend Pf} {K : Zkvm.SolanaSquared.Digest} {C : Ctx} {P : Policy}
-    (G : Keyed be K fun st => ∃ s m ap, accepts C P st s m ap = true) {s s' : L2State} {act : Action Pf}
+    {s s' : L2State} {act : Action Pf} (G : Keyed (be.shown cfg s act) K fun st => ∃ s m ap, accepts C P st s m ap = true)
     (h : Zkvm.SolanaSquared.apply cfg be s act = some s')
     {k : Zkvm.SolanaSquared.Key} {v : VkAccount} (g : Zkvm.SolanaSquared.get k s.accounts = some (.vk v)) (hv : v.vk = K) :
     ∃ w, Zkvm.SolanaSquared.get k s'.accounts = some (.vk w) ∧

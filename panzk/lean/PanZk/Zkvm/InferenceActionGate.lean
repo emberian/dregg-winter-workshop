@@ -1,5 +1,5 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
-import PanZk.Zkvm.SolanaSquaredL2
+import PanZk.Zkvm.SolanaSquaredShown
 import PanZk.Zkvm.FractalSolanaSquared
 import PanZk.Zkvm.InferenceGateModel
 import Dsig.Tooth
@@ -149,7 +149,7 @@ recursion in the leg (gear A), or a matured bond that covers the amount (gear B)
 over. A user's key, a Solana program, another leg or a proposer has no other way to the balance. -/
 theorem gearA_release {cfg : Config} {be : Backend P} {G : Gate} {s s' : L2State} {act : Action P}
     (h : apply cfg be s act = some s') {k : Key} {v w : VkAccount} (g : get k s.accounts = some (.vk v))
-    (g' : get k s'.accounts = some (.vk w)) (hk : GateKey be G v.vk) (less : net w.port G.asset < net v.port G.asset) :
+    (g' : get k s'.accounts = some (.vk w)) (hk : GateKey (be.shown cfg s act) G v.vk) (less : net w.port G.asset < net v.port G.asset) :
     ∃ e, act = .exec e ∧ ∃ (sts : List LegStatement) (st : LegStatement) (gs gt : InferenceGate.View) (id : Nat),
       Linked v.commitment sts w.commitment ∧ st ∈ sts ∧ G.commit gs = st.before ∧ G.commit gt = st.after ∧
       DeltaVec.net st.deltas G.asset = -((gs.action id).amount : Int) ∧ (gs.action id).released = 0 ∧ (gt.action id).released = 1 ∧
@@ -158,7 +158,7 @@ theorem gearA_release {cfg : Config} {be : Backend P} {G : Gate} {s s' : L2State
         (claimOf G k gs id G.clean) cls ∧ cls ≠ 0 ∧ (gs.config (gs.action id).epoch).mask / 2 ^ cls % 2 = 1 ∧
         s.slot ≤ (gs.action id).deadline) ∧
       ((gs.action id).status ≠ 1 → (gs.action id).unlockAt ≠ 0 ∧ (gs.action id).unlockAt ≤ s.slot) := by
-  obtain ⟨w', gw, -, how⟩ := vkAccount_needs_its_key h g
+  obtain ⟨w', gw, -, how⟩ := vkAccount_needs_its_key (apply_shown.trans h) g
   obtain rfl := Account.vk.inj (Option.some.inj (gw.symm.trans g'))
   rcases how with rfl | ⟨e, rfl, up⟩ | ⟨vk, _, auth, p, rfl, up⟩ | ⟨d, -, -, rfl⟩
   · exact absurd less (Int.lt_irrefl _)

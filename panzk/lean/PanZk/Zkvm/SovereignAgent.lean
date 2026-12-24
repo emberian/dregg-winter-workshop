@@ -1,6 +1,6 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
 import PanZk.ToolCall.Episode
-import PanZk.Zkvm.SolanaSquaredL2
+import PanZk.Zkvm.SolanaSquaredShown
 import PanZk.Zkvm.SovereignSpend
 
 /-!
@@ -850,23 +850,25 @@ theorem Meanwhile.keeps {H : Host M} {T : Terms} {s t : Agent M} (r : Meanwhile 
     obtain ⟨a, b, w, n, p⟩ := ih same.1
     exact ⟨a, b.trans same.2.1, w.trans same.2.2.1, n.trans same.2.2.2.1, p.trans same.2.2.2.2⟩
 
-/-- **What a brain's key says**: a proof under `d` is of words that `f` gives on the prompt and the seed. It is what the proof system's soundness and the circuit's theorem come to (`SovereignMind.circuit_thinks`). -/
-def Host.Thinks (H : Host M) (d : Digest) (f : Prompt M → Digest → Option (List (BitVec 64))) : Prop :=
-  ∀ p seed x, H.verify d p seed x = true → f p seed = some x.words
+/-- **What the proofs of a brain say**: each of `xs` that is accepted under `d` for this prompt and seed is of the words that `f` gives there. It is what the soundness of the proof system at these
+proofs and the circuit's theorem come to (`SovereignMind.circuit_thinks`). Of every proof there could be it is false: a succinct system accepts some of other words, which nobody finds. -/
+def Host.Thinks (H : Host M) (d : Digest) (f : Prompt M → Digest → Option (List (BitVec 64))) (p : Prompt M) (seed : Digest) (xs : List (Option Shown)) : Prop :=
+  ∀ x, some x ∈ xs → H.verify d p seed x = true → f p seed = some x.words
 
-/-- A mind that has one thought on one prompt and seed: any reflex, and a brain whose key says so. -/
-def Host.OneThought (H : Host M) : Mind M → Prop
+/-- The mind of the prompt has the thought `f` on it, by what was shown: any reflex, and a brain whose accepted proofs among `xs` say so. -/
+def Host.OneThought (H : Host M) (f : Prompt M → Digest → Option (List (BitVec 64))) (p : Prompt M) (seed : Digest) (xs : List (Option Shown)) : Prop :=
+  match p.mind with
   | .reflex _ => True
-  | .vk d => ∃ f, H.Thinks d f
+  | .vk d => H.Thinks d f p seed xs
 
-theorem Host.OneThought.eq {H : Host M} {p : Prompt M} {seed : Digest} (one : H.OneThought p.mind) {x y : Option Shown} {t u : Thought}
+theorem Host.OneThought.eq {H : Host M} {f : Prompt M → Digest → Option (List (BitVec 64))} {p : Prompt M} {seed : Digest} {x y : Option Shown} (one : H.OneThought f p seed [x, y]) {t u : Thought}
     (ht : H.thought p seed x = some t) (hu : H.thought p seed y = some u) : t = u := by
   unfold Host.thought at ht hu
   cases e : p.mind with
   | reflex r => rw [e] at ht hu; cases x <;> cases y <;> simp_all
   | vk d =>
-    rw [e] at one ht hu
-    obtain ⟨f, hf⟩ := one
+    rw [e] at ht hu
+    have hf : H.Thinks d f p seed [x, y] := by unfold Host.OneThought at one; rw [e] at one; exact one
     cases x with
     | none => cases ht
     | some x =>
@@ -878,14 +880,15 @@ theorem Host.OneThought.eq {H : Host M} {p : Prompt M} {seed : Digest} (one : H.
         · rename_i vx
           split at hu
           · rename_i vy
-            have same := (hf p seed x vx).symm.trans (hf p seed y vy)
+            have same := (hf x List.mem_cons_self vx).symm.trans (hf y (List.mem_cons_of_mem _ List.mem_cons_self) vy)
             rw [← Option.some.inj ht, ← Option.some.inj hu, Option.some.inj same]
           · cases hu
         · cases ht
 
 /-- **One cut has one outcome.** `s` is the agent when its letters were cut off. Two keepers make the episode, each after whatever anybody did in the meantime (`u` and `v`), in a slot of their choice, and each with a
 proof of its own if the mind is a brain. Both have the outcome that `s` and the first draw after the cut determine: the same memory, the same acts, the same payments, the same next mind, for the same reward. -/
-theorem episode_output_unique {H : Host M} {T : Terms} {s u v t w : Agent M} {c : Cut} {i j : Nat} {x y : Option Shown} (one : H.OneThought s.mind) (cut : s.cut = some c)
+theorem episode_output_unique {H : Host M} {T : Terms} {s u v t w : Agent M} {c : Cut} {i j : Nat} {x y : Option Shown} {f : Prompt M → Digest → Option (List (BitVec 64))}
+    (one : ∀ d, H.beacon (c.slot + 1) = some d → H.OneThought f (s.asks c) (H.seed (s.asks c) d) [x, y]) (cut : s.cut = some c)
     (a : Meanwhile H T s u) (b : Meanwhile H T s v) (hu : step H T i u (.crank x) = some t) (hv : step H T j v (.crank y) = some w) :
     ∃ d th, H.beacon (c.slot + 1) = some d ∧ H.thought (s.asks c) (H.seed (s.asks c) d) x = some th ∧ H.thought (s.asks c) (H.seed (s.asks c) d) y = some th ∧
       let o := outcome T (s.asks c) th
@@ -901,7 +904,7 @@ theorem episode_output_unique {H : Host M} {T : Terms} {s u v t w : Agent M} {c 
   obtain rfl := Option.some.inj (hd.symm.trans hd')
   rw [au] at ht ⊢
   rw [av] at ht' ⊢
-  obtain rfl := Host.OneThought.eq (p := s.asks c) one ht ht'
+  obtain rfl := Host.OneThought.eq (p := s.asks c) (one d hd) ht ht'
   have p := au.trans av.symm
   simp only [Agent.asks, Prompt.mk.injEq] at p
   refine ⟨d, th, hd, ht, ht', rfl, rfl, ?_, ⟨_, rfl, by rw [p.1]; rfl⟩, by simp only [Move.gain, cu, cv]⟩
@@ -1168,7 +1171,8 @@ def toolEpisode (H : Host M) (T : Terms) (who : PanZk.Bushel.PrincipalId) (canon
 open PanZk.ToolCall PanZk.WitnessedCall in
 /-- **Whoever carries an agent's calls out of the ledger chooses none of them.** Two carriers, who made or saw the episode of one cut on different runs, and each have a sealed run of its calls, have the same calls with the
 same authorizations, and the same ones refused for the same reasons. -/
-theorem carriers_choose_nothing {H : Host M} {T : Terms} {s u v : Agent M} {c : Cut} {b : Digest} {q q' : Option Shown} {t t' : Thought} (one : H.OneThought s.mind) (cut : s.cut = some c) (x : Meanwhile H T s u) (y : Meanwhile H T s v)
+theorem carriers_choose_nothing {H : Host M} {T : Terms} {s u v : Agent M} {c : Cut} {b : Digest} {q q' : Option Shown} {t t' : Thought} {f : Prompt M → Digest → Option (List (BitVec 64))}
+    (one : H.OneThought f (s.asks c) (H.seed (s.asks c) b) [q, q']) (cut : s.cut = some c) (x : Meanwhile H T s u) (y : Meanwhile H T s v)
     (ht : H.thought (u.asks c) (H.seed (u.asks c) b) q = some t) (ht' : H.thought (v.asks c) (H.seed (v.asks c) b) q' = some t')
     {who : PanZk.Bushel.PrincipalId} {canonical : Prompt M → Bytes} {bytes : Digest → Bytes} {meter : UInt64} {plan : ToolPlan} {P P' : PanZk.WitnessedCall.Primitives} {j j' : List CallRecord}
     {k k' : List PanZk.WitnessedCall.Run.Carry} (h : SealedEpisode P plan (toolEpisode H T who canonical bytes meter (u.asks c) b t) j k)
@@ -1242,13 +1246,14 @@ theorem agent_over_batch {cfg : Config} {be : Backend P} {allows : Floors} (soun
     obtain ⟨w, gw, ew, run, more⟩ := agent_over_batch sound floor acts h fl₁ gu eu (first.1.good good)
     exact ⟨w, gw, ew, first.1.append run, Int.le_trans first.2 more⟩
 
-/-- **What holds of an agent after any batch**: its account covers all that it owes and has, its reserve is there if it was, and the epoch's spending is within its cap. -/
-theorem agent_keeps {cfg : Config} {be : Backend P} {allows : Floors} (sound : FloorSound be allows) {k : Key} {f : Digest} {H : Host M} {T : Terms} {read : Digest → Agent M}
-    (floor : allows f = agentFloor H T read) {acts : List (Action P)} {s s' : L2State} (run : applyAll cfg be s acts = some s') (fl : Floored be allows s) {v : VkAccount}
+/-- **What holds of an agent after any batch**, if the proofs that the batch shows are true: its account covers all that it owes and has, its reserve is there if it was, and the epoch's spending is within its cap. -/
+theorem agent_keeps {cfg : Config} {be : Backend P} {allows : Floors} {acts : List (Action P)} {s s' : L2State} (sound : FloorSound (be.shownAll cfg s acts) allows)
+    {k : Key} {f : Digest} {H : Host M} {T : Terms} {read : Digest → Agent M} (floor : allows f = agentFloor H T read)
+    (run : applyAll cfg be s acts = some s') (fl : Floored (be.shownAll cfg s acts) allows s) {v : VkAccount}
     (at_ : get k s.accounts = some (.vk v)) (ef : v.floor = some f) (good : Good T (read v.commitment)) (covered : 0 ≤ surplus read v) :
     ∃ w, get k s'.accounts = some (.vk w) ∧ 0 ≤ surplus read w ∧ min (read v.commitment).treasury T.reserve ≤ (read w.commitment).treasury ∧
       (read w.commitment).spent ≤ T.epochCap := by
-  obtain ⟨w, gw, _, r, le⟩ := agent_over_batch sound floor acts run fl at_ ef good
+  obtain ⟨w, gw, _, r, le⟩ := agent_over_batch sound floor acts (applyAll_shown.trans run) fl at_ ef good
   exact ⟨w, gw, Int.le_trans covered le, reserve_never_touched r good, (r.good good).cap⟩
 
 /-- **Nobody has its key**: where no consent to replace the key is ever accepted, as none is of `Terms`, the account at `k` stays under it over any batch. -/
