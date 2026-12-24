@@ -683,6 +683,10 @@ pub fn write_proof(w: &mut BinWriter, p: &Proof) -> bool {
                 }
             }
         }
+        Proof::Partition(l) => {
+            b.u8(6);
+            b.bytes(&l.to_bytes());
+        }
         _ => return false,
     }
     w.bytes(&b.finish());
@@ -714,6 +718,7 @@ fn read_one(r: &mut BinReader<'_>) -> Option<Proof> {
             let order = MakerOrder { book, asset, maker, quote: Quote { slot, ask, price, qty }, fee, until };
             Proof::LobMaker(Box::new(MakerFilled { signer, order, signature: r.fixed()?, gained: [r.i64()?, r.i64()?] }))
         }
+        6 => Proof::Partition(Box::new(panzk_zkvm::solana_squared::partition_market::MarketLeg::from_bytes(r.slice(MOST)?)?)),
         4 => Proof::BasketStore(Store { market: r.fixed()?, asset: r.u64()? }),
         5 => {
             let key = read_market_key(r)?;

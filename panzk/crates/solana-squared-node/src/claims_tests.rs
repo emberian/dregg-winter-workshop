@@ -133,7 +133,7 @@ fn a_loan_goes_through_the_node_from_its_set_to_its_last_leg() {
         assert!(n.m().claims[&at].market.state.outcome.is_none());
         n.batch(&[], vec![]);
     }
-    assert_eq!(n.m().claims[&at].shown.len(), 7);
+    assert_eq!(n.m().claims[&at].shown.len(), 8);
     n.batch(&[], vec![]);
     assert!(n.member.house.is_none() && n.m().claims[&at].shown.is_empty());
     let ends = n.m().claims[&at].market.state.outcome;
