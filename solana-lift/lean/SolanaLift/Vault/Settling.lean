@@ -47,7 +47,7 @@ theorem anyone_settles {out : Assembled} (b : build = .ok out) (names : Names S�
     (free : ∀ (j : Nat) k s w, ns[j]? = some (Passed.new k s w) → (W k).nobodys → Nowhere S₀ I Vs k ∨ j = 2 ∧ amt (Life.flows es) ≠ 0 ∧ ∀ U, Vs U → ∀ (t : Kind) (n : Nat), At S₀ I U t n k → t = .batch)
     (heard : Heard S Q (inputOf W I ns data)) {vm : VmState} (En : Entry vm) (hm : vm.mem = inputOf W I ns data) {k : Nat} (pays : Affords out.prog h k vm) :
     ∃ g' m, Begins W I ns data m ∧ Thru S 1 Settle.settle m g' ∧ (Clash K m ns.length (headOf W ns) (dataOf W ns) 1 Bs ∨
-      Life S₀ K Q I Vs out (⟨W, S, inputOf W I ns data⟩ :: rs) now (afterOf W ns g') ∧ Stands S₀ (WasTold K) K Q Nt I Vs (rs.length + 1) now (afterOf W ns g') ∧ IsVault (afterOf W ns g' V) I ∧
+      Life S₀ K Q I Vs out (⟨W, afterOf W ns g', now, S, inputOf W I ns data⟩ :: rs) now (afterOf W ns g') ∧ Stands S₀ (WasTold K) K Q Nt I Vs (rs.length + 1) now (afterOf W ns g') ∧ IsVault (afterOf W ns g' V) I ∧
         ∃ P' Bs' rent' ps, (P' = P ∨ Acts turbo Q Nt V now (Settle.patient P more) ps (Settle.patient P' more)) ∧ BooksOf S₀ K Q I (afterOf W ns g') V P' Bs' rent' more ∧
           ∃ slot', slot' ≤ now ∧ Since turbo Q Nt V slot' (Settle.patient P' more) ∧ Early (rs.length + 1) now P') := by
   have T := host.tidy; have Y := host.system

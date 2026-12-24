@@ -109,7 +109,7 @@ theorem anyone_claims {out : Assembled} (b : build = .ok out) (names : Names S�
     (hdata : data = claimData s i e (treeSibs (nodeH K) 8 (leaves K V (.ofNat s) es) i)) (heard : Heard S Q (inputOf W I (reclaimSlots V R e.to who) data))
     {vm : VmState} (En : Entry vm) (hm : vm.mem = inputOf W I (reclaimSlots V R e.to who) data) {k : Nat} (pays : Affords out.prog h k vm) :
     ∃ g' m, Begins W I (reclaimSlots V R e.to who) data m ∧ (Clash K m 4 (headOf W (reclaimSlots V R e.to who)) (dataOf W (reclaimSlots V R e.to who)) 0 Bs ∨
-      Life S₀ K Q I Vs out (⟨W, S, inputOf W I (reclaimSlots V R e.to who) data⟩ :: rs) now (afterOf W (reclaimSlots V R e.to who) g') ∧ Stands S₀ (WasTold K) K Q Nt I Vs (rs.length + 1) now (afterOf W (reclaimSlots V R e.to who) g') ∧
+      Life S₀ K Q I Vs out (⟨W, afterOf W (reclaimSlots V R e.to who) g', now, S, inputOf W I (reclaimSlots V R e.to who) data⟩ :: rs) now (afterOf W (reclaimSlots V R e.to who) g') ∧ Stands S₀ (WasTold K) K Q Nt I Vs (rs.length + 1) now (afterOf W (reclaimSlots V R e.to who) g') ∧
         IsVault (afterOf W (reclaimSlots V R e.to who) g' V) I ∧
         (∃ P' Bs' rent', BooksOf S₀ K Q I (afterOf W (reclaimSlots V R e.to who) g') V P' Bs' rent' more ∧ ∃ slot', slot' ≤ now ∧ Since turbo Q Nt V slot' (Settle.patient P' more) ∧ Early (rs.length + 1) now P') ∧
         ∃ y y', (W e.to).hw aLamports = some y ∧ (afterOf W (reclaimSlots V R e.to who) g' e.to).hw aLamports = some y' ∧ y.toNat + e.n.toNat ≤ y'.toNat) := by
@@ -357,7 +357,7 @@ theorem anyone_escapes {out : Assembled} (b : build = .ok out) (names : Names S�
     (full : ∀ x, x = who ∨ x = V ∨ x = R ∨ x = key ∨ x = Dg.zero → Full (W x)) (few : ∀ x, x = who ∨ x = V ∨ x = R ∨ x = key ∨ x = Dg.zero → ∀ z, (W x).hw aLamports = some z → z.toNat < 2 ^ 62)
     (heard : Heard S Q (inputOf W I (escapeSlots who V R key) (escapeData O))) {vm : VmState} (En : Entry vm) (hm : vm.mem = inputOf W I (escapeSlots who V R key) (escapeData O)) {k : Nat} (pays : Affords out.prog h k vm) :
     ∃ g' m, Begins W I (escapeSlots who V R key) (escapeData O) m ∧
-      Life S₀ K Q I Vs out (⟨W, S, inputOf W I (escapeSlots who V R key) (escapeData O)⟩ :: rs) now (afterOf W (escapeSlots who V R key) g') ∧ Stands S₀ (WasTold K) K Q Nt I Vs (rs.length + 1) now (afterOf W (escapeSlots who V R key) g') ∧
+      Life S₀ K Q I Vs out (⟨W, afterOf W (escapeSlots who V R key) g', now, S, inputOf W I (escapeSlots who V R key) (escapeData O)⟩ :: rs) now (afterOf W (escapeSlots who V R key) g') ∧ Stands S₀ (WasTold K) K Q Nt I Vs (rs.length + 1) now (afterOf W (escapeSlots who V R key) g') ∧
         IsVault (afterOf W (escapeSlots who V R key) g' V) I ∧
         (∃ P' Bs' rent', BooksOf S₀ K Q I (afterOf W (escapeSlots who V R key) g') V P' Bs' rent' more ∧ ∃ slot', slot' ≤ now ∧ Since turbo Q Nt V slot' (Settle.patient P' more) ∧ Early (rs.length + 1) now P') ∧
         ∃ y y', (W key).hw aLamports = some y ∧ (afterOf W (escapeSlots who V R key) g' key).hw aLamports = some y' ∧ y.toNat + n.toNat ≤ y'.toNat + (open Classical in if key = who then (392 * perByte rate years).toNat else 0) := by

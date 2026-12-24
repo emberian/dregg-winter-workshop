@@ -139,7 +139,7 @@ theorem anyone_opens {out : Assembled} (b : build = .ok out) (names : Names S₀
     (payer : (W who).nobodys ∧ (W who).hw aLen = some 0) (free : (W V).nobodys ∧ (W V).hw aLen = some 0) (bonds : Bonds (W bond) V data) {x : UInt64} (hx : (W who).hw aLamports = some x) (has : (vaultCost (perByte rate years)).toNat ≤ x.toNat)
     (full : ∀ x, x = who ∨ x = V ∨ x = bond ∨ x = Dg.zero → Full (W x)) (few : ∀ x, x = who ∨ x = V → ∀ z, (W x).hw aLamports = some z → z.toNat < 2 ^ 62)
     (heard : Heard S Q (inputOf W I (openSlots who V bond) data)) {vm : VmState} (En : Entry vm) (hm : vm.mem = inputOf W I (openSlots who V bond) data) {k : Nat} (pays : Affords out.prog h k vm) :
-    ∃ W' P rent more, Life S₀ K Q I Vs out (⟨W, S, inputOf W I (openSlots who V bond) data⟩ :: rs) now W' ∧ Stands S₀ (WasTold K) K Q Nt I Vs (rs.length + 1) now W' ∧ IsVault (W' V) I ∧ BooksOf S₀ K Q I W' V P [] rent more ∧
+    ∃ W' P rent more, Life S₀ K Q I Vs out (⟨W, W', now, S, inputOf W I (openSlots who V bond) data⟩ :: rs) now W' ∧ Stands S₀ (WasTold K) K Q Nt I Vs (rs.length + 1) now W' ∧ IsVault (W' V) I ∧ BooksOf S₀ K Q I W' V P [] rent more ∧
       Since turbo Q Nt V now (Settle.patient P more) ∧ Early (rs.length + 1) now P ∧ (∃ root window gap, P = fresh_ root now (wordIn data .b8 iLease).toNat (wordIn data .b8 iWind).toNat window gap) ∧
       (∀ k, k ≠ who → k ≠ V → k ≠ bond → k ≠ Dg.zero → W' k = W k) ∧
       (∃ y y', (W V).hw aLamports = some y ∧ (W' V).hw aLamports = some y' ∧ y'.toNat ≤ y.toNat + (vaultCost (perByte rate years)).toNat) ∧ Full (W' V) ∧ ∀ x, x = who ∨ x = bond ∨ x = Dg.zero → (W x).Like (W' x) ∧ Full (W' x) := by
@@ -291,7 +291,7 @@ theorem anyone_opens {out : Assembled} (b : build = .ok out) (names : Names S₀
       · rw [tn.after i hi] at iv2
         exact st.begun _ ((iv2.like a.symm).like (tn.given_ i hi).1.symm)
     · rw [tn.rest k fun i hi e => q ⟨i, hi, e⟩] at iv2; exact st.begun k iv2
-  have next : Life S₀ K Q I Vs out (⟨W, S, inputOf W I (openSlots who V bond) data⟩ :: rs) now' (afterOf W (openSlots who V bond) u.mem) := by
+  have next : Life S₀ K Q I Vs out (⟨W, afterOf W (openSlots who V bond) u.mem, now', S, inputOf W I (openSlots who V bond) data⟩ :: rs) now' (afterOf W (openSlots who V bond) u.mem) := by
     have := Life.ran life on host En (by rw [hm]; exact F) acc (by rw [hm]; exact fun a b => turn a b) begun
     rwa [hm] at this
   have rich : 0 < rent := by
@@ -391,7 +391,7 @@ theorem anyone_deposits {out : Assembled} (b : build = .ok out) (names : Names S
     (payer : (W who).nobodys ∧ (W who).hw aLen = some 0) {x : UInt64} (hx : (W who).hw aLamports = some x) (has : n.toNat + (Life.entryCost (perByte rate years)).toNat ≤ x.toNat)
     (full : ∀ x, x = who ∨ x = V ∨ x = E ∨ x = Dg.zero → Full (W x)) (few : ∀ x, x = who ∨ x = V ∨ x = E → ∀ z, (W x).hw aLamports = some z → z.toNat < 2 ^ 62)
     (heard : Heard S Q (inputOf W I (depositSlots who V E) (depositData n to back))) {vm : VmState} (En : Entry vm) (hm : vm.mem = inputOf W I (depositSlots who V E) (depositData n to back)) {k : Nat} (pays : Affords out.prog h k vm) :
-    ∃ W' P' Bs' rent', Life S₀ K Q I Vs out (⟨W, S, inputOf W I (depositSlots who V E) (depositData n to back)⟩ :: rs) now W' ∧ Stands S₀ (WasTold K) K Q Nt I Vs (rs.length + 1) now W' ∧ IsVault (W' V) I ∧
+    ∃ W' P' Bs' rent', Life S₀ K Q I Vs out (⟨W, W', now, S, inputOf W I (depositSlots who V E) (depositData n to back)⟩ :: rs) now W' ∧ Stands S₀ (WasTold K) K Q Nt I Vs (rs.length + 1) now W' ∧ IsVault (W' V) I ∧
       BooksOf S₀ K Q I W' V P' Bs' rent' more ∧ P' = P.sends back n.toNat now ∧ (∃ slot', slot' ≤ now ∧ Since turbo Q Nt V slot' (Settle.patient P' more) ∧ Early (rs.length + 1) now P') ∧
       (W' E).own I ∧ (W' E).w dKind = some (.ofNat kValue) ∧ (∃ y : Nat → UInt64, (∀ j, j < 4 → (W' E).w (dPayer + 8 * j) = some (y j)) ∧ dg4 y = who) ∧ (∀ k, k ≠ who → k ≠ V → k ≠ E → k ≠ Dg.zero → W' k = W k) ∧
       Full (W' V) ∧ Full (W' E) ∧ Full (W' who) ∧ (∃ y y', (W V).hw aLamports = some y ∧ (W' V).hw aLamports = some y' ∧ y'.toNat = y.toNat + n.toNat) ∧

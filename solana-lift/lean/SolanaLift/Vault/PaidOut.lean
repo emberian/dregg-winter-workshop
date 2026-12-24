@@ -71,7 +71,7 @@ theorem anyone_reclaims {out : Assembled} (b : build = .ok out) (names : Names S
     (at_ : At S₀ I V .entry i E) (own : (W E).own I) (kind : (W E).w dKind ≠ some (.ofNat kAccount)) {yp : Nat → UInt64} (paid : (∀ j, j < 4 → (W E).w (dPayer + 8 * j) = some (yp j)) ∧ dg4 yp = who)
     (apart : Nowhere S₀ I Vs to ∧ Nowhere S₀ I Vs who) (full : ∀ x, x = V ∨ x = E ∨ x = to ∨ x = who → Full (W x)) (few : ∀ x, x = V ∨ x = E ∨ x = to ∨ x = who → ∀ z, (W x).hw aLamports = some z → z.toNat < 2 ^ 62)
     (heard : Heard S Q (inputOf W I (reclaimSlots V E to who) reclaimData)) {vm : VmState} (En : Entry vm) (hm : vm.mem = inputOf W I (reclaimSlots V E to who) reclaimData) {k : Nat} (pays : Affords out.prog h k vm) :
-    ∃ W' P' Bs' rent' y y', Life S₀ K Q I Vs out (⟨W, S, inputOf W I (reclaimSlots V E to who) reclaimData⟩ :: rs) now W' ∧ BooksOf S₀ K Q I W' V P' Bs' rent' more ∧
+    ∃ W' P' Bs' rent' y y', Life S₀ K Q I Vs out (⟨W, W', now, S, inputOf W I (reclaimSlots V E to who) reclaimData⟩ :: rs) now W' ∧ BooksOf S₀ K Q I W' V P' Bs' rent' more ∧
       (W to).hw aLamports = some y ∧ (W' to).hw aLamports = some y' ∧ y.toNat + n ≤ y'.toNat := by
   have T := host.tidy; have Y := host.system
   have hV := st.begun V iv
