@@ -45,7 +45,7 @@ def entryWords (v r : Nat) (o : Trail) : Bool :=
 def madeEntry (v r : Nat) (o : Trail) : Bool := entryWords v r o && o.evs.any fun e => madeBy v r e o
 
 section
-variable {S : Runtime} {K : List UInt8 → Nat → UInt64} {Q : Asked} {g0 g g' : GuestMem} {c D l : Nat} {A L : Nat → Nat} {who : Nat → Nat} {ε : Env} {U : List Nat} {P : Port} {Bs : List (List Exit)}
+variable {S : Runtime} {Tx : Acc → Prop} {K : List UInt8 → Nat → UInt64} {Q : Asked} {g0 g g' : GuestMem} {c D l : Nat} {A L : Nat → Nat} {who : Nat → Nat} {ε : Env} {U : List Nat} {P : Port} {Bs : List (List Exit)}
 
 theorem made_entry (T : Tidy' S) (W : Whole g D l) (B : Began g0 g c A L D l) {o : Trail} (H : Holds ε U o.at_.sym g') (e0 : ε.g0 = g) (eb : ε.base = baseOf A D l) (h0 : 0 ∈ U) (hP : rProg ∈ U) (evs : ∀ e ∈ o.evs, e.holds S ε U)
     {v r : Nat} (hv : v < c) (hr : r < c) (uv : v + 1 ∈ U) (ur : r + 1 ∈ U) (h : madeEntry (v + 1) (r + 1) o = true) {rent rent' : Nat} (hV : Held P rent g (A v)) (kp : Kept' P.v) (ts : P.sent.length = P.v.deposits.length)
@@ -245,61 +245,125 @@ theorem made_entry (T : Tidy' S) (W : Whole g D l) (B : Began g0 g c A L D l) {o
         rw [← ts, f2, tnow, ← xn2 now]; simp
       · show _ ∉ P.v.reclaimed; rw [(kp.live live).1]; exact List.not_mem_nil
 
-/-- What is asked of every state of a handler that sends: the vault, in place `v`, was sent something, and the account in place `r` is the entry's record. -/
+/-- An account that signs and has no data was given to this program, or to nobody else. -/
+def handed (r : Nat) (o : Trail) : Bool := ([⟨.ne, .old .b1 r aSigner, .lit 0, true⟩] : List Fact) ∈ o.at_.sym.facts && bare r o && lenKept r o
+
+/-- So it is at no address of a record's, and has no data still. -/
+theorem handed_ok (B : Began g0 g c A L D l) {v : Nat} (st : Setting S Q g g' c A D l v) {o : Trail} (H : Holds ε U o.at_.sym g') {j : Nat} (p : Place ε U g A D l c j) (h : handed (j + 1) o = true) :
+    (∀ {t : Kind} {n : Nat}, ¬ At S (progOf g D l) (keyOf_ g A v) t n (keyOf_ g A j)) ∧ Did S Tx (progOf g D l) (keyOf_ g A v) (keyOf_ g A j) ⟨g, A j⟩ ⟨g', A j⟩ := by
+  simp only [handed, Bool.and_eq_true, decide_eq_true_eq] at h
+  obtain ⟨⟨sg, br⟩, ln⟩ := h
+  obtain ⟨x, hx⟩ := st.whole.there B p.lt (o := 0) (by decide)
+  obtain ⟨s, hs⟩ : ∃ s, g.load .b1 (.ofNat (A j + aSigner)) = some s := by
+    obtain ⟨y, hy⟩ := st.whole.input
+    have := B.small p.lt
+    exact load_below B.flat (q := D + l + 24) hy (by omega) (w := .b1) (by simp only [size, aSigner]; omega) (.inl (by omega))
+  have f := H.fact sg
+  simp only [Fact.holds, evalJcc64, V.val, p.start, p.at_, hs, Option.getD_some, bne_iff_ne] at f
+  have z : (Acc.mk g (A j)).len = 0 := by
+    have f := H.fact (of_decide_eq_true br)
+    simp only [Fact.holds, evalJcc64, beq_iff_eq] at f
+    unfold Acc.len Acc.hw
+    rw [p.old st.whole B (o := aLen) (by decide), f]; rfl
+  exact ⟨st.signs j p.lt s hs f, .given ⟨s, hs, f⟩ ((lenKept_ok st.whole B H p ln).trans z)⟩
+
+/-- What is asked of every state of a handler that sends: the vault, in place `v`, was sent something, and the account in place `r` is the entry's record. An account may be handed over. -/
 def sendSays (Ks : List Nat) (v r : Nat) (who : Nat → Nat) (o : Trail) : Bool :=
-  isSent (who v + 1) o && madeEntry (who v + 1) (who r + 1) o && tidy Ks who (fun q _ => q == who r + 1) o
+  isSent (who v + 1) o && madeEntry (who v + 1) (who r + 1) o && (o.evs.any fun e => ownBy (who r + 1) e o) && sitsSent (who v + 1) o && tidy (who v + 1) Ks who (fun q o => q == who r + 1 || handed q o) o
+/-- Or it was sent nothing. -/
+def idleSays (Ks : List Nat) (v : Nat) (who : Nat → Nat) (o : Trail) : Bool := untouches o.at_ (who v + 1) && sits (who v + 1) o && tidy (who v + 1) Ks who handed o
 
 /-- **A handler that sends the vault something keeps its records.** The vault is account `v` and the record account `r`. -/
 theorem sends_kept (T : Tidy' S) (Y : SystemDoes S) {H : Comp} {N : Native Unit} {vault : Dg} {Ks : List Nat} (nd : Ks.Nodup) {v r : Nat} (kv : v ∈ Ks) (kr : r ∈ Ks) {J : (Nat → Nat) → List Join} {s : Stm} {k : Nat}
     (count : ∀ {g0 g g' : GuestMem} {c D l n : Nat} {A L : Nat → Nat}, Began g0 g c A L D l → s.eval S statements (n + 1) 1 g = .ok g' → ∀ i ∈ Ks, i < c)
-    (e : sweepsOf Ks J s k (fun who o => sendSays Ks v r who o) = true) : Kept H N vault S K Q v s := by
-  intro g0 g g' c D l n A L B run st nz P Bs rent slot now _ clk since mine time hV right
+    (e : sweepsOf Ks J s k (fun who o => sendSays Ks v r who o || idleSays Ks v who o) = true) : Kept H N vault S Tx K Q v s := by
+  intro g0 g g' c D l n A L B run st nz _ P Bs rent more slot now _ clk since mine time hV seat right
   have lt := count B run
   obtain ⟨who, o, ε, q, says, eb, ex, e0, H', -, evs⟩ := sweepsOf_ok T Y B nd lt e run
-  simp only [sendSays, Bool.and_eq_true] at says
-  obtain ⟨⟨sent, made⟩, t⟩ := says
   have few := B.walked.few
   obtain ⟨f1, f2, f3⟩ := q.first v kv
   obtain ⟨h1, h2, h3⟩ := q.first r kr
   have cv := lt _ f1; have cr := lt _ h1
-  have uv := mem_regionsOf.2 (.inr (.inr (.inr ⟨who v, f1, f2, rfl⟩))); have ur := mem_regionsOf.2 (.inr (.inr (.inr ⟨who r, h1, h2, rfl⟩)))
   have z0 : 0 ∈ regionsOf Ks who := mem_regionsOf.2 (.inl rfl)
-  have zp : rProg ∈ regionsOf Ks who := mem_regionsOf.2 (.inr (.inr (.inl rfl)))
-  have kv' : keyOf_ g A (who v) = keyOf_ g A v := by unfold keyOf_; rw [← f3]
-  have kp := reached_kept (port_reached since)
-  have ts := (since_timed since).all
-  have ad := st.addresses
-  rw [f3] at hV ⊢
-  obtain ⟨m, now', told, pos, acts, held, some_, kept⟩ := sent_port (H := H) (Q := Q) (N := N) (vault := vault) H' evs e0 z0 uv (by omega) (by rw [eb]; exact base_acct (by omega)) sent hV kp mine.1 time
-    (dgOf g' (.ofNat (A (who r) + (aData + dBack))))
-  obtain rfl := clk _ told
-  obtain ⟨a, own, tag, entry⟩ := made_entry T st.whole B H' e0 eb z0 zp evs cv cr uv ur made hV kp ts clk rfl held
-  rw [kv'] at a
-  -- At its address nothing else is said.
-  have new : Rec S K Q (progOf g D l) (keyOf_ g A v) (P.sends (dgOf g' (.ofNat (A (who r) + (aData + dBack)))) m now') Bs (keyOf_ g A (who r)) ⟨g', A (who r)⟩ :=
-    ⟨fun {t n} a' _ => by obtain ⟨rfl, rfl⟩ := ad.two a a'; exact ⟨tag, entry⟩, fun _ no => absurd own no⟩
-  refine ⟨_, Bs, _, .inr acts, ⟨some_, mine.2⟩, held, kept, right_after B st.whole lt q H' e0 eb ex t right (fun j _ _ s => ?_) (fun _ _ _ _ r => r.sent ts), fun _ _ _ r => r.sent ts⟩
-  obtain rfl : j = who r := by have := eq_of_beq s; omega
-  exact new
+  have p0 := placeIn (who := who) B e0 eb cv f1 f2
+  have hd : ∀ j ∈ Ks, who j = j → handed (j + 1) o = true → _ := fun j hj wj s => handed_ok (Tx := Tx) B st H' (placeIn (who := who) B e0 eb (lt j hj) hj wj) s
+  rcases Bool.or_eq_true_iff.1 says with says | says
+  · simp only [sendSays, Bool.and_eq_true] at says
+    obtain ⟨⟨⟨⟨sent, made⟩, ev⟩, si⟩, t⟩ := says
+    have ur := mem_regionsOf.2 (.inr (.inr (.inr ⟨who r, h1, h2, rfl⟩)))
+    have zp : rProg ∈ regionsOf Ks who := mem_regionsOf.2 (.inr (.inr (.inl rfl)))
+    have kv' : keyOf_ g A (who v) = keyOf_ g A v := by unfold keyOf_; rw [← f3]
+    have kp : Kept' P.v := by have := reached_kept (port_reached since); exact this
+    have ts : P.sent.length = P.v.deposits.length := by have := (since_timed since).all; exact this
+    have ad := st.addresses
+    rw [f3] at hV seat ⊢
+    obtain ⟨m, now', told, pos, acts, held, some_, kept⟩ := sent_port (H := H) (Q := Q) (N := N) (vault := vault) H' evs e0 z0 p0.there (by omega) p0.base sent hV kp mine.1 time
+      (dgOf g' (.ofNat (A (who r) + (aData + dBack))))
+    obtain rfl := clk _ told
+    obtain ⟨a, own, tag, entry⟩ := made_entry T st.whole B H' e0 eb z0 zp evs cv cr p0.there ur made hV kp ts clk rfl held
+    rw [kv'] at a
+    -- At its address nothing else is said.
+    have new : Rec S K Q (progOf g D l) (keyOf_ g A v) (P.sends (dgOf g' (.ofNat (A (who r) + (aData + dBack)))) m now') Bs (keyOf_ g A (who r)) ⟨g', A (who r)⟩ :=
+      ⟨fun {t n} a' _ => by obtain ⟨rfl, rfl⟩ := ad.two a a'; exact ⟨tag, entry⟩, fun _ no => absurd own no⟩
+    have no := (made_own st.whole B H' (placeIn (who := who) B e0 eb cr h1 h2) zp evs ev).1
+    have isr : ∀ {j : Nat}, (j + 1 == who r + 1) = true → j = who r := fun s => by have := eq_of_beq s; omega
+    refine .inr ⟨_, Bs, _, .inr (acts.wait more), ⟨some_, mine.2⟩, held, seat.sent H' e0 p0.there ⟨by omega, by omega⟩ p0.base si hV, kept, right_after B st lt q H' e0 eb ex evs t right (fun j hj wj s => ?_) (fun _ _ _ _ r => r.sent ts), fun _ _ _ r => r.sent ts,
+      foot_after B st.whole lt q H' e0 eb ex evs kv t fun j hj wj s => ?_⟩
+    · rcases Bool.or_eq_true_iff.1 s with s | s
+      · obtain rfl := isr s
+        exact new
+      · exact ⟨fun a => absurd a (hd j hj wj s).1, fun a => absurd a (hd j hj wj s).1⟩
+    · rcases Bool.or_eq_true_iff.1 s with s | s
+      · obtain rfl := isr s
+        exact .made _ no own tag (.kind a) (names_apart .entry _ (by simp [otherNames]))
+      · exact (hd j hj wj s).2
+  · simp only [idleSays, Bool.and_eq_true] at says
+    obtain ⟨⟨un, si⟩, t⟩ := says
+    rw [f3] at hV seat ⊢
+    obtain ⟨held, kept⟩ := untouched H' eb e0 (i := who v) (by omega) z0 p0.there un hV
+    exact .inr ⟨P, Bs, [], .inl rfl, mine, held, Seat.stays (P := P) H' e0 p0.there p0.base si rfl rfl rfl seat, kept, right_after B st lt q H' e0 eb ex evs t right (fun j hj wj s => ⟨fun a => absurd a (hd j hj wj s).1, fun a => absurd a (hd j hj wj s).1⟩)
+      (fun _ _ _ _ r => r), fun _ _ _ r => r, foot_after B st.whole lt q H' e0 eb ex evs kv t fun j hj wj s => (hd j hj wj s).2⟩
 
 section
 variable {H : Comp} {N : Native Unit} {vault : Dg}
-theorem deposit_kept (T : Tidy' S) (Y : SystemDoes S) : Kept H N vault S K Q 1 Life.deposit :=
+/-- Both of an order's handlers ask for their number of accounts first, among other things. -/
+theorem fill_count {g0 g g' : GuestMem} {c D l n : Nat} {A L : Nat → Nat} (B : Began g0 g c A L D l) (r : OrderFill.fill.eval S statements (n + 1) 1 g = .ok g') : ∀ i ∈ [0, 1, 2, 4], i < c := by
+  obtain ⟨m, h1, -⟩ := Res.bind_ok r
+  obtain ⟨m, h1, -⟩ := Res.bind_ok h1
+  rw [count_is (N := 5) (by decide +kernel) B h1]; decide
+theorem expire_count {g0 g g' : GuestMem} {c D l n : Nat} {A L : Nat → Nat} (B : Began g0 g c A L D l) (r : OrderFill.expire.eval S statements (n + 1) 1 g = .ok g') : ∀ i ∈ [0, 1, 3], i < c := by
+  obtain ⟨m, h1, -⟩ := Res.bind_ok r
+  rw [count_is (N := 4) (by decide +kernel) B h1]; decide
+
+theorem deposit_kept (T : Tidy' S) (Y : SystemDoes S) : Kept H N vault S Tx K Q 1 Life.deposit :=
   sends_kept T Y (Ks := [0, 1, 2]) (r := 2) (J := fun _ => []) (k := 4000) (by decide) (by decide) (by decide) (fun B r => by rw [count_is (N := 4) (by decide +kernel) B r]; decide) (by decide +kernel)
-theorem post_kept (T : Tidy' S) (Y : SystemDoes S) : Kept H N vault S K Q 1 Life.post :=
+theorem post_kept (T : Tidy' S) (Y : SystemDoes S) : Kept H N vault S Tx K Q 1 Life.post :=
   sends_kept T Y (Ks := [0, 1, 2]) (r := 2) (J := fun _ => postJ) (k := 4000) (by decide) (by decide) (by decide) (fun B r => below (m := 4) (by decide) (four_first B rfl r)) (by decide +kernel)
-theorem seal_kept (T : Tidy' S) (Y : SystemDoes S) : Kept H N vault S K Q 1 SealedQueue.post :=
+theorem seal_kept (T : Tidy' S) (Y : SystemDoes S) : Kept H N vault S Tx K Q 1 SealedQueue.post :=
   sends_kept T Y (Ks := [0, 1, 2]) (r := 2) (J := fun _ => sealJ) (k := 4000) (by decide) (by decide) (by decide) (fun B r => below (m := 4) (by decide) (four_first B rfl r)) (by decide +kernel)
-theorem crossing_seal_kept (T : Tidy' S) (Y : SystemDoes S) : Kept H N vault S K Q 3 Crossing.seal_ :=
+theorem crossing_seal_kept (T : Tidy' S) (Y : SystemDoes S) : Kept H N vault S Tx K Q 3 Crossing.seal_ :=
   sends_kept T Y (Ks := [0, 1, 2, 3, 4]) (r := 4) (J := fun _ => sealedJ) (k := 4000) (by decide) (by decide) (by decide) (fun B r => by rw [count_is (N := 6) (by decide +kernel) B r]; decide) (by decide +kernel)
+/-- An order is filled: beside the entry's record it has one of its own, under a name of its own. -/
+theorem fill_kept (T : Tidy' S) (Y : SystemDoes S) : Kept H N vault S Tx K Q 1 OrderFill.fill :=
+  sends_kept T Y (Ks := [0, 1, 2, 4]) (r := 2) (J := fun _ => []) (k := 4000) (by decide) (by decide) (by decide) (fun B r => fill_count B r) (by decide +kernel)
+/-- Or it expires, and the vault is sent nothing. -/
+theorem expire_kept (T : Tidy' S) (Y : SystemDoes S) : Kept H N vault S Tx K Q 1 OrderFill.expire :=
+  sends_kept T Y (Ks := [0, 1, 3]) (r := 3) (J := fun _ => []) (k := 4000) (by decide) (by decide) (by decide) (fun B r => expire_count B r) (by decide +kernel)
+theorem take_kept_1 : sweepsIn ((shapes 5).take 1) [0, 2, 3, 4, 5] (fun _ => sealedJ) Crossing.take 4000 (fun who o => sendSays [0, 2, 3, 4, 5] 4 5 who o || idleSays [0, 2, 3, 4, 5] 4 who o) = true := by decide +kernel
+theorem take_kept_2 : sweepsIn (((shapes 5).drop 1).take 4) [0, 2, 3, 4, 5] (fun _ => sealedJ) Crossing.take 4000 (fun who o => sendSays [0, 2, 3, 4, 5] 4 5 who o || idleSays [0, 2, 3, 4, 5] 4 who o) = true := by decide +kernel
+theorem take_kept_3 : sweepsIn (((shapes 5).drop 1).drop 4) [0, 2, 3, 4, 5] (fun _ => sealedJ) Crossing.take 4000 (fun who o => sendSays [0, 2, 3, 4, 5] 4 5 who o || idleSays [0, 2, 3, 4, 5] 4 who o) = true := by decide +kernel
+/-- An account goes down: it has a shell, and an address with nothing at it is handed over at once. -/
+theorem crossing_take_kept (T : Tidy' S) (Y : SystemDoes S) : Kept H N vault S Tx K Q 4 Crossing.take :=
+  sends_kept T Y (Ks := [0, 2, 3, 4, 5]) (r := 5) (J := fun _ => sealedJ) (k := 4000) (by decide) (by decide) (by decide) (fun B r => by rw [count_is (N := 7) (by decide +kernel) B r]; decide)
+    (sweepsIn_cut 1 take_kept_1 (sweepsIn_cut 4 take_kept_2 take_kept_3))
 end
 
 /-- The instructions whose books are proved, in all. -/
-def booked' : List Nat := booked ++ [Life.opDeposit, Life.opPost, SealedQueue.opSeal, Crossing.opSeal]
+def booked' : List Nat := booked ++ [Life.opDeposit, Life.opPost, SealedQueue.opSeal, Crossing.opSeal, OrderFill.opFill, OrderFill.opExpire, Crossing.opTake]
 /-- What is left. -/
 def unkept : List Nat := (onVault.map (·.1)).filter fun op => !booked'.contains op
-example : unkept = [Settle.opSettle, Life.opClaim, Life.opReclaim, Life.opEscape, Life.opDepositClose, OrderFill.opFill, OrderFill.opExpire, SealedQueue.opResolve, Crossing.opTake, Crossing.opLand, Crossing.opEscape] := by decide
+example : unkept = [Settle.opSettle, Life.opClaim, Life.opEscape, SealedQueue.opResolve, Crossing.opLand, Crossing.opEscape] := by decide
 
 end
-#assert_std_axioms made_entry sends_kept deposit_kept post_kept seal_kept crossing_seal_kept
+#assert_std_axioms made_entry sends_kept deposit_kept post_kept seal_kept crossing_seal_kept fill_kept expire_kept crossing_take_kept
 end SolanaLift.Vault

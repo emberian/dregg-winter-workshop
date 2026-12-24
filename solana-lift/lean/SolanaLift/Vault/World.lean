@@ -1,5 +1,6 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
 import SolanaLift.Vault.Crosses
+import SolanaLift.Vault.Table
 import SolanaLift.Vault.Claims
 import SolanaLift.Vault.Home
 import SolanaLift.Vault.Lands
@@ -24,6 +25,9 @@ The instructions of the deployed program are its table, `handlers`: `vault_ran` 
 
 Every handler has its proof here (`every_instruction`): `owed`, which is computed from the table, is empty. So `the_vault_is_the_models` has no premise about any of them.
 
+`Lives` has one runtime `S` for the whole life, and each run asks that it tells no other slot (`Tells`): so all runs that read the clock are in one slot, and of a life that goes on through several this file says
+nothing. `RecordsKept` and what stands on it take a runtime for each run.
+
 `Lives` has two premises that nobody proves here. `Lives.other`: what the runtime does to an account that is not run on. And, in `Lives.ran`, `asks`: what a handler takes for granted of the other accounts
 it is given, that a record of this program is the port's. The stronger the `asks` that a handler's proof needs, the fewer lives this is about, so what has to be shown of it is that the program's own
 writes, and the addresses that it asks for, bring it about.
@@ -34,19 +38,6 @@ open Trjitt Trjitt.Sbpf SolanaLift.Asm Kit PanZk.Zkvm.SolanaSquared.Book
 
 set_option autoImplicit false
 
-/-! ## The table -/
-
-/-- Which account the vault is, for each instruction; none where it takes none. -/
-def vaultAt : List (Nat × Option Nat) := [
-  (Life.opOpen, some 1), (Life.opDeposit, some 1), (Settle.opSettle, some 1), (Life.opClaim, some 0), (Life.opHandOff, some 0),
-  (Settle.opCheckClose, none), (Settle.opFlows, some 1), (Settle.opCheckSettle, some 1),
-  (Life.opFreeze, some 0), (Life.opReclaim, some 0), (Life.opEscape, some 1), (Life.opDepositClose, some 0), (Life.opPost, some 1), (Settle.opTakeCheck, none),
-  (OrderFill.opFill, some 1), (OrderFill.opExpire, some 1), (SealedQueue.opSeal, some 1), (SealedQueue.opResolve, some 0),
-  (Crossing.opTake, some 4), (Crossing.opSeal, some 3), (Crossing.opLand, some 1), (Crossing.opBack, none), (Crossing.opEscape, some 1), (Crossing.opReclaim, some 0)]
-
-/-- **Every instruction of the program is there, and no other.** -/
-theorem the_table_is_whole : vaultAt.map (·.1) = handlers.map (·.1) := by decide
-
 /-! ## One instruction -/
 
 section
@@ -56,28 +47,12 @@ variable {M : Type} (H : Comp) (Q : Asked) (N : Native M) (vault : Dg) (S : Runt
 instruction's data and the program's address are at `D` and `D + l`. -/
 abbrev Asks := Port → GuestMem → Nat → (Nat → Nat) → Nat → Nat → Prop
 
-/-- The runtime tells no other slot than this one. -/
-def Tells (S : Runtime) (now : Nat) : Prop := ∀ t, Clock S t → t = now
-
-/-- What is so of every port that this program's instructions lead to: its entries are of something, and what was shown of an account that holds for others is of accounts that came home. -/
-abbrev Mine (P : Port) : Prop := Some_ P ∧ Crossing.Shown P
-
 /-- **The handler is the model's**: it goes through, as the instruction `op`, from accounts as the runtime gives them, the vault being the port `P`, to which the model's instructions led and whose entries
 are of something each; then the vault's account is such a port after it, to which one more leads from `P` in the slot that the runtime told, or `P`. -/
 def Refines (asks : Asks) (op i : Nat) (s : Stm) : Prop :=
   ∀ {g0 g g' : GuestMem} {c D l n : Nat} {A L : Nat → Nat}, Began g0 g c A L D l → wd g tagAt = some (.ofNat op) → s.eval S statements (n + 1) 1 g = .ok g' → ∀ {P : Port} {rent slot now : Nat},
     slot ≤ now → Tells S now → Since H Q N vault slot P → Mine P → Held P rent g (A i) → asks P g c A D l →
       (∃ P' ps, (P' = P ∨ Acts H Q N vault now P ps P') ∧ Mine P' ∧ Held P' rent g' (A i)) ∧ TagSame g g'
-
-/-- The instructions that have a vault which was open before: all with a vault but `OPEN`. -/
-def onVault : List (Nat × Nat) := vaultAt.filterMap fun (op, i) => if op = Life.opOpen then none else i.map (op, ·)
-
-theorem onVault_there : ∀ x ∈ onVault, ∃ s, (x.1, s) ∈ handlers := by
-  have : onVault.all (fun x => (handlers.map (·.1)).contains x.1) = true := by decide
-  intro x hx
-  have := List.all_eq_true.mp this x hx
-  obtain ⟨y, hy, e⟩ := List.mem_map.1 (List.contains_iff_mem.1 this)
-  exact ⟨y.2, by rw [← e]; exact hy⟩
 
 variable {H Q N vault S}
 
@@ -162,8 +137,6 @@ theorem sending {op i : Nat} {s : Stm} {Ks : List Nat} {J : (Nat → Nat) → Li
     exact ⟨⟨_, _, .inr acts, ⟨some_, pos.2⟩, held⟩, kept⟩
   · exact ⟨⟨_, [], .inl rfl, pos, held⟩, kept⟩
 
-theorem below {c m : Nat} {K : List Nat} (e : K.all (· < m) = true) (h : m ≤ c) : ∀ i ∈ K, i < c := fun i hi => Nat.lt_of_lt_of_le (of_decide_eq_true (List.all_eq_true.mp e i hi)) h
-
 theorem post_refines (T : Tidy' S) (Y : SystemDoes S) : Refines H Q N vault S (Fit Q S K) Life.opPost 1 Life.post :=
   sending T Y (by decide) (by decide) (fun B r => below (m := 4) (by decide) (four_first B rfl r)) post_runs
 
@@ -176,15 +149,6 @@ theorem crossing_take_refines (T : Tidy' S) (Y : SystemDoes S) : Refines H Q N v
 theorem crossing_seal_refines (T : Tidy' S) (Y : SystemDoes S) : Refines H Q N vault S (Fit Q S K) Crossing.opSeal 3 Crossing.seal_ :=
   sending T Y (by decide) (by decide) (fun B r => below (m := 6) (by decide) (Nat.le_of_eq (count_is (by decide +kernel) B r).symm)) crossing_seal_runs
 
-/-- Its notes come before the count. -/
-theorem count_five {S : Runtime} (T : Tidy' S) {g0 g g' : GuestMem} {c D l n : Nat} {A L : Nat → Nat} (B : Began g0 g c A L D l) (r : Crossing.reclaim.eval S statements (n + 1) 1 g = .ok g') : c = 5 := by
-  obtain ⟨m, h1, r⟩ := Res.bind_ok r
-  obtain ⟨u, h2, -⟩ := Res.bind_ok r
-  have h : (Crossing.note Crossing.reclaimNotes ++ Crossing.reclaimTests).eval S statements (n + 1) 1 g = .ok u := by
-    show Res.bind (Stm.evalWith S statements (Stm.eval S statements n) 1 (Crossing.note Crossing.reclaimNotes) g) _ = _
-    rw [h1]; exact h2
-  exact counted (r := 320) (N := 5) T.tidy (by decide +kernel) B h (by decide) (by decide +kernel)
-
 theorem resolve_refines (T : Tidy' S) (Y : SystemDoes S) (asks : Asks) : Refines H Q N vault S asks SealedQueue.opResolve 0 SealedQueue.resolve := fun B _ r _ _ _ _ _ _ _ pos hV _ =>
   have h := resolve_leaves T Y B r hV
   ⟨⟨_, [], .inl rfl, pos, h.1⟩, h.2⟩
@@ -193,21 +157,6 @@ theorem crossing_reclaim_refines (T : Tidy' S) (Y : SystemDoes S) : Refines H Q 
   obtain ⟨hrec, there⟩ := f.crossed t
   obtain ⟨i, to, m, acts, held, kept, -⟩ := crossing_reclaim_acts (H := H) (Q := Q) (N := N) (vault := vault) (now := now) T Y B r (count_five T B r) hV (reached_kept (port_reached since)) hrec there
   exact ⟨⟨_, _, .inr acts, pos, held⟩, kept⟩
-
-/-- A landing asks for eight accounts, after its notes. -/
-theorem land_count (T : Tidy' S) {g0 g g' : GuestMem} {c D l n : Nat} {A L : Nat → Nat} (B : Began g0 g c A L D l) (r : Crossing.land.eval S statements (n + 1) 1 g = .ok g') : 6 ≤ c := by
-  obtain ⟨m, h1, r⟩ := Res.bind_ok r
-  obtain ⟨u, h2, -⟩ := Res.bind_ok r
-  obtain ⟨v, h3, -⟩ := Res.bind_ok h2
-  obtain ⟨x, y, e1, e2, ge⟩ := Test.held (must_ok (n := n) (d := 1) h3).1
-  have K := foot_keeps T.tidy (n + 1) 1 (Crossing.note Crossing.landNotes) (Crossing.landNotes.map fun x => (x.1, 8)) (by decide +kernel) g m B.flat h1
-  have few := B.walked.few
-  rw [show (Test.mk .ge (at_ countAt) 8).a = at_ countAt from rfl, at_val, K.wd B.flat (by decide) (by decide), B.walked.count] at e1
-  cases e1; cases e2
-  have ge : (8 : UInt64) ≤ .ofNat c := by simpa [evalJcc64] using ge
-  rw [UInt64.le_iff_toNat_le, lit_toNat (by omega)] at ge
-  have : (8 : UInt64).toNat = 8 := rfl
-  omega
 
 theorem land_refines (T : Tidy' S) (Y : SystemDoes S) (hK : Hashes S K) : Refines H Q N vault S (Fit Q S K) Crossing.opLand 1 Crossing.land := fun B t r _ _ _ now _ _ since pos hV f => by
   have c6 := land_count T B r
@@ -288,18 +237,6 @@ theorem settle_refines (T : Tidy' S) (Y : SystemDoes S) (hK : Hashes S K) : Refi
   subst e
   exact ⟨⟨_, _, .inr acts, pos, held⟩, kept⟩
 
-/-- An account's way home asks for seven accounts before anything else. -/
-theorem home_count {g0 g g' : GuestMem} {c D l n : Nat} {A L : Nat → Nat} (B : Began g0 g c A L D l) (r : Crossing.escape.eval S statements (n + 1) 1 g = .ok g') : 7 ≤ c := by
-  obtain ⟨m, h, -⟩ := Res.bind_ok r
-  obtain ⟨x, y, e1, e2, ge⟩ := Test.held (must_ok h).1
-  have few := B.walked.few
-  have e1 : (at_ countAt).val g = some x := e1
-  rw [at_val, B.walked.count] at e1
-  cases e1; cases e2
-  have ge : (7 : UInt64) ≤ .ofNat c := by simpa [evalJcc64] using ge
-  rw [UInt64.le_iff_toNat_le, lit_toNat (by omega)] at ge
-  exact ge
-
 /-- **An account that crossed comes home**, with all it has in the vault's ledger and in the instances below it. -/
 theorem home_refines (T : Tidy' S) (Y : SystemDoes S) (nb : ¬ Broken PanZk.Zkvm.HiddenSponge.turbo Q) : Refines PanZk.Zkvm.HiddenSponge.turbo Q N vault S (Fit Q S K) Crossing.opEscape 1 Crossing.escape := fun B t r _ _ _ now _ _ since pos hV f => by
   have c7 := home_count B r
@@ -311,9 +248,6 @@ def shown : List Nat := [Life.opDeposit, Settle.opSettle, Life.opClaim, Life.opF
 /-- What is still a premise of `whatever_anybody_sends`, and all of it: nothing. -/
 def owed : List Nat := (onVault.map (·.1)).filter fun op => !shown.contains op
 theorem nothing_is_owed : owed = [] := by decide
-
-/-- One instruction has its vault in one place. -/
-theorem one_vault : ∀ x ∈ onVault, ∀ y ∈ onVault, x.1 = y.1 → x.2 = y.2 := by decide
 
 /-- **Every instruction of the program that has a vault is the model's**, by the ledger's own hash. One that is added to the table and has no proof fails here. -/
 theorem every_instruction (T : Tidy' S) (Y : SystemDoes S) (hK : Hashes S K) (nb : ¬ Broken PanZk.Zkvm.HiddenSponge.turbo Q) : ∀ op i s, (op, i) ∈ onVault → (op, s) ∈ handlers → Refines PanZk.Zkvm.HiddenSponge.turbo Q N vault S (Fit Q S K) op i s := by
@@ -398,7 +332,7 @@ theorem whatever_anybody_sends {asks : Asks} (all : ∀ op i s, (op, i) ∈ onVa
     (hS : Answers h S) {clock : Nat} {g : GuestMem} {a : Nat} (life : Lives S asks out h clock g a) :
     ∃ P rent slot, slot ≤ clock ∧ Since H Q N vault slot P ∧ Mine P ∧ Held P rent g a := by
   induction life with
-  | opened root now lease wind window gap is => exact ⟨_, _, now, Nat.le_refl _, .opened root now lease wind window gap, ⟨(fun _ h => by cases h), fun _ h => by cases h⟩, is⟩
+  | opened root now lease wind window gap is => exact ⟨_, _, now, Nat.le_refl _, .opened root now now lease wind window gap (Nat.le_refl _), ⟨(fun _ h => by cases h), fun _ h => by cases h⟩, is⟩
   | @ran clock now k g vm v a a' _ on clk V F run accounts_ ih =>
     obtain ⟨P, rent, slot, le, since, pos, held⟩ := ih
     obtain ⟨m, c, A, L, D, l, B, op, -, tag, r⟩ := any_run_is_the_models all b hS V F run
@@ -428,7 +362,7 @@ theorem and_so_it_is_solvent {asks : Asks} (all : ∀ op i s, (op, i) ∈ onVaul
   obtain ⟨P, rent, _, _, since, _, held⟩ := whatever_anybody_sends all b hS life
   exact ⟨P, rent, held, (port_solvent since).1, (port_once since).1, (port_once since).2.1⟩
 
-#assert_std_axioms freeze_refines deposit_close_refines deposit_refines fill_refines reclaim_refines claim_refines escape_refines settle_refines hand_off_refines flows_refines check_settle_refines expire_refines post_refines seal_refines crossing_take_refines crossing_seal_refines resolve_refines crossing_reclaim_refines land_refines home_refines every_instruction the_vault_is_the_models the_table_is_whole any_run_is_the_models whatever_anybody_sends and_so_it_is_solvent
+#assert_std_axioms freeze_refines deposit_close_refines deposit_refines fill_refines reclaim_refines claim_refines escape_refines settle_refines hand_off_refines flows_refines check_settle_refines expire_refines post_refines seal_refines crossing_take_refines crossing_seal_refines resolve_refines crossing_reclaim_refines land_refines home_refines every_instruction the_vault_is_the_models any_run_is_the_models whatever_anybody_sends and_so_it_is_solvent
 
 end
 end SolanaLift.Vault

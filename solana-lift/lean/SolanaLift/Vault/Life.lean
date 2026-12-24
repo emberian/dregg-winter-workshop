@@ -181,7 +181,8 @@ def isEntry : Stm :=
 /-- The record of an entry that a batch took in goes, for who paid for it. Accounts: vault, record, who that is. -/
 def depositClose : Stm := .all [
   must 555 (eq (at_ countAt) 3), must 556 (eq ixl 1), put xVault (acct 0), put xRecord (acct 1), isVault vault, isEntry,
-  must 557 (lt (w8 (at_ xRecord) (aData + dIndex)) (field vault vInbox)), same 558 32 (acct 2) (at_ xRecord) aKey (aData + dPayer), close (at_ xRecord) (acct 2)]
+  -- Who paid is not the vault, so that what it has is what the port says.
+  must 559 (ne (acct 2) vault), must 557 (lt (w8 (at_ xRecord) (aData + dIndex)) (field vault vInbox)), same 558 32 (acct 2) (at_ xRecord) aKey (aData + dPayer), close (at_ xRecord) (acct 2)]
 
 /-! ## Exits -/
 
@@ -191,7 +192,7 @@ def cKeyAt := own + 256
 paid for the record. -/
 def claim : Stm := .all [
   must 560 (eq (at_ countAt) 4), must 561 (eq ixl (lit claimLen)),
-  put xVault (acct 0), put xBatch (acct 1), put xKey (acct 2), put xSponsor (acct 3), otherKey 562 key vault, otherKey 563 key (at_ xBatch),
+  put xVault (acct 0), put xBatch (acct 1), put xKey (acct 2), put xSponsor (acct 3), otherKey 562 key vault, otherKey 563 key (at_ xBatch) ++ apart 569 [(3, 0), (3, 1)],
   need 564 [eq (w8 ixd cKind) (lit kValue), eq (w8 ixd cKind) (lit kBack)],
   -- A departure given back is landed, not paid.
   let d (i : Nat) : E := .bin .xor (w8 key (aOwner + 8 * i)) (w8 pid (8 * i))
@@ -242,7 +243,7 @@ def reclaim : Stm :=
   .all [
     must 590 (eq (at_ countAt) 4), must 591 (eq ixl 1), put xVault (acct 0), put xRecord (acct 1), put xKey (acct 2), put xLander (acct 3), isFrozen vault, isEntry,
     must 592 (le (field vault vInbox) (w8 r (aData + dIndex))), same 593 32 key r aKey (aData + dBack), same 594 32 (at_ xLander) r aKey (aData + dPayer),
-    otherKey 595 key vault, must 596 (ne (w8 r (aData + dKind)) (lit kAccount)), must 597 (le (field vault vTaken) (field vault vDeposited)),
+    otherKey 595 key vault, must 599 (ne (at_ xLander) vault), must 596 (ne (w8 r (aData + dKind)) (lit kAccount)), must 597 (le (field vault vTaken) (field vault vDeposited)),
     put xAmount (w8 r (aData + dAmount)), draw vReclaimed (at_ xAmount) (field vault vDeposited - field vault vTaken), credit 598 key (at_ xAmount), close r (at_ xLander)]
 
 /-- The opening that `escape` reads, after the byte that says how the account asks. -/
@@ -251,7 +252,7 @@ def openingLen := 96 + 192 + 1024
 /-- All the lamports of an account of the last settled state, once. A Solana account of the ledger is paid at its own address, which asks for nothing. Data: 0, and the opening of its
 record. Accounts: payer (signer), vault, the record of the places paid, whom it is, System program. -/
 def escape : Stm := .all [
-  must 600 (eq (at_ countAt) 5), must 601 (eq ixl (lit (2 + openingLen))), must 602 (eq (w1 ixd 1) 0), isSystem 603 (acct 4),
+  must 600 (eq (at_ countAt) 5), must 601 (eq ixl (lit (2 + openingLen))) ++ apart 613 [(0, 1), (0, 2), (1, 2), (0, 4), (1, 4), (2, 4), (3, 4)], must 602 (eq (w1 ixd 1) 0), isSystem 603 (acct 4),
   put xLander (acct 0), put xVault (acct 1), put xRecord (acct 2), put xKey (acct 3), otherKey 604 key vault, otherKey 605 key (at_ xRecord), isFrozen vault,
   copy 32 (lit zState) vault 0 (aData + vState), allZero 606 18 vault (aData + vState + 32), put zInbox (field vault vInbox),
   put xAt (ixd + 2), put xLeft (lit openingLen), .call fAccount,

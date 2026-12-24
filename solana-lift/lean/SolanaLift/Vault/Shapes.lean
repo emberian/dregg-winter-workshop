@@ -69,8 +69,8 @@ def Stm.loops : Stm → List Stm
   | .loop s t => .loop s t :: s.loops
   | _ => []
 
-/-- Two things were found that cannot both be: a word is two constants. -/
-def absurd_ (s : Sym) : Bool := s.facts.any fun l => match l with
+/-- Two things were found that cannot both be: a word is two constants. Or one that cannot: of some words, that one is not itself. -/
+def absurd_ (s : Sym) : Bool := s.facts.any fun l => (l.all fun f => f.op = .ne && f.is && decide (f.a = f.b)) || match l with
   | [⟨.eq, v, .lit x, true⟩] => s.facts.any fun m => match m with
     | [⟨.eq, u, .lit y, true⟩] => decide (u = v ∧ x ≠ y)
     | _ => false
@@ -83,6 +83,14 @@ theorem not_absurd {ε : Env} {U : List Nat} {s : Sym} (H : Holds ε U s g) : ab
   rw [Bool.eq_false_iff]
   intro h
   obtain ⟨l, hl, h⟩ := List.any_eq_true.1 h
+  rcases Bool.or_eq_true_iff.1 h with h | h
+  · obtain ⟨f, hf, k⟩ := H.facts l hl
+    have := List.all_eq_true.mp h f hf
+    simp only [Bool.and_eq_true, decide_eq_true_eq] at this
+    obtain ⟨⟨a, b⟩, e⟩ := this
+    unfold Fact.holds at k
+    rw [a, b, e] at k
+    simp [evalJcc64] at k
   split at h
   · rename_i v x
     obtain ⟨m, hm, h⟩ := List.any_eq_true.1 h

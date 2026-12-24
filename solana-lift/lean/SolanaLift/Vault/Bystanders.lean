@@ -31,7 +31,7 @@ def _root_.SolanaLift.Vault.Stm.branches : Stm → List Stm
 
 /-- One flow after another, an entry or an exit, and in it one level of the exits' tree after another. The check is account 2, or the first of its kind. -/
 def flowsJ (r : Nat) : List Join :=
-  (flows.loops.take 1 ++ flow.branches).map (fun s => { stm := s, outs := [heapAt slices 192, heapAt lanes 448, heapAt names 32, heapAt yI 24, heapAt yFound 168, ⟨r, cw 0, some (8 * checkWords)⟩] }) ++
+  (flows.loops.take 1 ++ flow.branches).map (fun s => { stm := s, outs := [heapAt slices 192, heapAt lanes 448, heapAt names 32, heapAt yI 24, heapAt yFound 168, ⟨r, cw 1, some (8 * (checkWords - 1))⟩] }) ++
   (flows.loops.drop 1).map fun s => { stm := s, outs := [heapAt slices 192, heapAt yI 8, heapAt yFound 40], names := [(0, yI - heap)] }
 
 section

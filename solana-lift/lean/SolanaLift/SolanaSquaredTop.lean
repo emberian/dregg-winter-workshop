@@ -252,13 +252,13 @@ variable {M : Type} {H : Comp} {Q : Asked} {N : Native M} {vault : Dg} {A X C E 
 
 /-- **Nobody can hold it.** Of the vault and its queue after any instructions, `clock` the slot of the last:
 
-* *entries*: number `i`, posted in slot `t₀`, is taken in, was given back, or whoever asks has it back at once, from `window + lease + wind` slots after;
+* *entries*: number `i`, posted in slot `t₀`, is taken in, was given back, or whoever asks has it back at once, from `window + lease + wind` slots after (in a vault whose first slot is still to come: after that slot; `lease_counts_from`);
 * *silence*: where the window is the keys' slots and a margin, then in any slot anybody's calls bring the queue to where a batch settles in every slot of the margin, and the vault cannot be frozen for
   the lease and the slots past it from then;
 * *the end*: when those are over anybody freezes the vault. In a frozen vault, over the ledger `s`, each deposit no batch took goes back, each exit is paid, whoever has what an account's key asks is paid, and
   the holder of any account of a key, by a proof under it, has what the leg proved releases and goes on from there. -/
 theorem nobody_holds_it (nb : ¬ PanZk.Zkvm.SolanaSquared.Book.Broken H Q) {clock : Nat} {m : Mail C E} (h : Running S n t keys says H Q N vault clock m) {now : Nat} (on : clock ≤ now) :
-    (∀ {i t₀ l : Nat} {back : Dg}, m.p.sent[i]? = some t₀ → m.p.v.deposits[i]? = some (back, l) → t₀ + m.p.window + m.p.v.lease + m.p.v.wind < now →
+    (∀ {i t₀ l : Nat} {back : Dg}, m.p.sent[i]? = some t₀ → m.p.v.deposits[i]? = some (back, l) → max (t₀ + m.p.window) m.p.v.settledAt + m.p.v.lease + m.p.v.wind < now →
       i < m.p.v.inbox ∨ i ∈ m.p.v.reclaimed ∨ ∃ v, (m.p.v.frozen = true ∧ v = m.p.v ∨ PanZk.Zkvm.SolanaSquared.Book.Moves H Q N vault now m.p.v [] v) ∧
         ∃ v', PanZk.Zkvm.SolanaSquared.Book.Moves H Q N vault now v [(back, l)] v') ∧
     (m.p.v.frozen = false → ∀ margin, keys + margin ≤ m.p.window → ∃ q', Alone S keys now m.q q' ∧ ∀ later root', now ≤ later → later ≤ now + margin →

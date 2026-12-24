@@ -1,5 +1,5 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
-import SolanaLift.Vault.Posted
+import SolanaLift.Vault.Table
 
 /-!
 # An account that goes down is an entry
@@ -12,13 +12,6 @@ namespace SolanaLift.Vault
 open Trjitt Trjitt.Sbpf SolanaLift.Asm Kit PanZk.Zkvm.SolanaSquared.Book Life Crossing
 
 set_option autoImplicit false
-
-/-- Which of the two costs a byte has is not followed. -/
-def rentJ : List Join := rent.branches.map fun s => { stm := s, outs := [heapAt perByteAt 8] }
-
-/-- Of the hash of an account that is away, no more than that its digest is at `lanes`. -/
-def markedJ (mark owner bytes len : E) : Join := { stm := marked mark owner bytes len, outs := [heapAt lanes 520], names := (List.range 4).map fun j => (0, lanes - heap + 8 * j) }
-def sealedJ : List Join := markedJ (at_ xMark) (shell + lit (sf sOwner)) (shell + lit (sf sData)) (w8 shell aLen - lit sData) :: enqueueJ ++ rentJ
 
 theorem crossing_seal_runs : sweepsOf [0, 1, 2, 3, 4] (fun _ => sealedJ) Crossing.seal_ 4000 (fun who o => isSent (who 3 + 1) o || untouches o.at_ (who 3 + 1)) = true := by decide +kernel
 def takeSays (who : Nat → Nat) (o : Trail) : Bool := isSent (who 4 + 1) o || untouches o.at_ (who 4 + 1)

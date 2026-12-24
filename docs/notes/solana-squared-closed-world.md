@@ -13,6 +13,10 @@ about a handler. The last was the escape of an account that crossed. It pays wha
 charges the second to the instance's own account in the vault's ledger. That could not be proved of the program as it was: the instance's key and the accounts below it had a count each of what is held for
 it, and a frozen vault paid it twice (`750ea41d2`).
 
+**What `the_vault_is_the_models` does not cover.** It has one runtime for a whole life, and each run asks that this runtime tells no other slot. So all runs that read the clock are in one slot: of a vault that lives
+through several slots it says nothing. What is proved of single handlers is not touched by that. The statement that replaces it takes a runtime for each run, and all of the program's accounts from the day that it
+is deployed; it is being written on `Vault/Foot` and `Vault/RecordsKept`.
+
 How the later eleven were done is `Vault/Sweep`: a handler is run on symbols to its end, through its loops, writes at an index and accounts of a size that is not known before, and `sweep_sound` says that the
 machine's memory is one of the states that the run comes to. Whoever sends an instruction may give one account twice; the run is made for every way in which those that the handler writes can coincide, so of these
 no premise says that accounts differ. What
@@ -20,9 +24,10 @@ these proofs take for granted of the other accounts they are given is the struct
 
 What the records say is being taken out of it. `Vault/Records` says what each account of the program at one of a vault's own addresses has to say of the port (`Rec`), and that an instruction of the model
 changes that for one address at most, or for two when an account comes home. `Vault/RecordsKept` proves of a handler's run that every account there is says the right thing afterwards (`Kept`). That is done for
-nine of the twenty: the hand-over, the freeze, the check's flows and its settling, giving back an account that no batch took, and (`Vault/EntriesKept`) a deposit, a message, a sealed one and an account's second
-step down. `unkept` is the list of the others, computed from the program's table. For
-those `Fit` still says it. Beside the records it takes for granted that a check tells the exits it was told (`Told`), and it speaks of batches of a vault of entries alone: how one with a committee settles is not
+fourteen of the twenty: the hand-over, the freeze, the check's flows and its settling, giving back an entry or an account that no batch took, closing the record of one that a batch did take, and
+(`Vault/EntriesKept`) a deposit, a message, a sealed one, an order filled or expired, and both steps of an account down. `unkept` is the list of the others, computed from the program's table: settling, claiming,
+landing, resolving and the two ways out of a frozen vault. For those `Fit` still says it. Each of the fourteen also says what the run did to every account it was given (`Vault/Foot`, `Did`), which is what the books of
+another vault need of it. Some pairs of accounts are never one in an honest instruction, as a claim's vault and who paid for the batch's record: the program refuses them now by comparing two addresses. Beside the records it takes for granted that a check tells the exits it was told (`Told`), and it speaks of batches of a vault of entries alone: how one with a committee settles is not
 covered.
 
 Two of `Fit`'s premises were false of some real lives until `a563eb1de`, and the theorem said nothing of those: the 2,048 places around an instance's, once an account had come home out of it, and the count of
@@ -35,7 +40,8 @@ actions, by anybody, in any order. An address has less after an action only if w
 
 **3. One user with nothing but Solana gets out, and nobody stops the settler.**
 
-* An entry is taken in or returned by a slot that its sender knows when it sends (`Boundary.taken_or_returned`).
+* An entry is taken in or returned by a slot that its sender knows when it sends (`Boundary.taken_or_returned`). A vault may be opened with a first slot that is still to come, up to 2^26 slots; until 2026-12-23 this
+  counted from the entry alone, which is false of an entry made before that slot. It counts from the later of the two now, and `lease_counts_from` says that this does not move away from who waits.
 * Whatever others send, a settler that keeps the pace of the queue is never refused for what it leaves behind (`many_entries_stop_nobody`); nor are the key holders' silence and a late key a reason
   (`MempoolLive.silence_never_freezes`).
 * A frozen vault pays each deposit that no batch took, each exit, and each account whose holder shows what its key asks (`SolanaSquaredTop.nobody_holds_it`), one transaction for each. This is of the model: that the emitted program accepts what the model allows is not proved, only that what it

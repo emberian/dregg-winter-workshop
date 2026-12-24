@@ -313,7 +313,10 @@ def certified : Stm := .all [
 /-- What the header says of the batch, against the vault. -/
 def headerTests : Stm := .all [
   same 490 32 ixd vault hInstance aKey, must 491 (eq (w8 ixd hEpoch) (field vault vCommittee)), must 492 (eq (w8 ixd hSeq) (field vault vSeq)), same 493 50 ixd vault hPre (aData + vState),
-  must 494 (le (field vault vInbox) (w8 ixd hInbox)), must 495 (le (w8 ixd hInbox) (field vault vResolved))]
+  must 494 (le (field vault vInbox) (w8 ixd hInbox)), must 495 (le (w8 ixd hInbox) (field vault vResolved)),
+  -- Who sends this, the vault, the batch's record and the check are four; the two entries may be one.
+  apart 643 [(0, 1), (0, 2), (0, 3), (0, 4), (1, 2), (1, 3), (1, 4), (2, 3), (2, 4)],
+  .unless (lt (at_ countAt) 8) <| apart 643 [(0, 7), (1, 7), (2, 7), (3, 7), (4, 7)]]
 
 /-- The tip is the vault's own, or some blocks lead to it, in no slot that is still to come. The least density after them is at `tLeast`. -/
 def tipTests : Stm := .all [

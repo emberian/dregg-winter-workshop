@@ -20,7 +20,7 @@ def backSays (r q : Nat) (o : Trail) : Bool :=
   keeps o.at_.sym r (fields.erase vReclaimed) && l (aData + vReclaimed) (.bin .add (was r vReclaimed) a) && l aLamports (.bin .sub (lam r) a) &&
   Sym.look .b1 r (aData + vFrozen) o.at_.sym.cells = some (.old .b1 r (aData + vFrozen)) && Sym.look .b8 0 (tagAt - heap) o.at_.sym.cells = some (.old .b8 0 (tagAt - heap)) &&
   [⟨.eq, .old .b1 r (aData + vFrozen), .lit 1, true⟩, ⟨.le, a, .bin .sub most (was r vReclaimed), true⟩, ⟨.le, a, lam r, true⟩].all (fun f : Fact => [f] ∈ o.at_.sym.facts) &&
-  (o.at_.sym.facts.any fun f => match f with
+  (decide (([⟨.le, was r vInbox, was q dIndex, true⟩] : List Fact) ∈ o.at_.sym.facts) || o.at_.sym.facts.any fun f => match f with
     | [⟨.eq, x, m, true⟩] => x = was q dIndex && [⟨.ge, m, was r vInbox, true⟩] ∈ o.at_.sym.facts
     | _ => false) &&
   (List.range 4).all fun j => [⟨.eq, .old .b8 q (aOwner + 8 * j), .old .b8 rProg (8 * j), true⟩] ∈ o.at_.sym.facts
@@ -33,7 +33,7 @@ theorem back_port {o : Trail} (K : Holds ε U o.at_.sym g') (e0 : ε.g0 = g) (h0
     (hrec : (∀ j, j < 4 → ∀ x, wd g (b + (aOwner + 8 * j)) = some x → ∀ y, wd g (I + 8 * j) = some y → x = y) → ∀ i, dw g b dIndex = some i → IsEntry P g b i.toNat) (there : ∃ i, dw g b dIndex = some i) :
     ∃ i to m, Acts H Q N vault now P [(to, m)] ⟨{ P.v with reclaimed := i :: P.v.reclaimed, lamports := P.v.lamports - m }, P.sent, P.window, P.gap⟩ ∧
       Held ⟨{ P.v with reclaimed := i :: P.v.reclaimed, lamports := P.v.lamports - m }, P.sent, P.window, P.gap⟩ rent g' a ∧ TagSame g g' ∧ ∃ x, dw g b dIndex = some x ∧ x.toNat = i := by
-  simp only [backSays, Bool.and_eq_true, decide_eq_true_eq, List.all_cons, List.all_nil, Bool.and_true, List.all_eq_true, List.mem_range, List.any_eq_true] at says
+  simp only [backSays, Bool.and_eq_true, decide_eq_true_eq, List.all_cons, List.all_nil, Bool.and_true, List.all_eq_true, List.mem_range, List.any_eq_true, Bool.or_eq_true] at says
   obtain ⟨⟨⟨⟨⟨⟨⟨kf, lr⟩, ll⟩, lf⟩, lt⟩, f1, f3, f4⟩, f2⟩, fk⟩ := says
   have rr : room r = 10328 := by unfold room; rw [ite_eq_right (by omega), ite_eq_left (by omega)]; rfl
   have old : ∀ {w : MemWidth} {r o a : Nat} {x : UInt64}, ε.base r = a → g.load w (.ofNat (a + o)) = some x → (V.old w r o).val ε = x := fun hb e => by
@@ -58,7 +58,10 @@ theorem back_port {o : Trail} (K : Holds ε U o.at_.sym g') (e0 : ε.g0 = g) (h0
   have big : (0xffffffffffffffff : UInt64).toNat = 2 ^ 64 - 1 := rfl
   have := rc.toNat_lt; have := ya.toNat_lt
   have lo : P.v.inbox ≤ i.toNat := by
-    obtain ⟨f, hf, k⟩ := f2
+    rcases f2 with hf | ⟨f, hf, k⟩
+    · have a2 := K.fact hf
+      simp only [Fact.holds, evalJcc64, decide_eq_true_eq] at a2
+      rw [vi, vl, UInt64.le_iff_toNat_le] at a2; omega
     split at k
     · rename_i x mk
       simp only [Bool.and_eq_true, decide_eq_true_eq] at k

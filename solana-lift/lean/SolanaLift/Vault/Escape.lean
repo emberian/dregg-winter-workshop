@@ -139,7 +139,7 @@ def port (i : Nat) : Stm :=
   let seeds : List (E × E) := [(lit (nameAt 0), 8), (vault + lit aKey, 32), (lit b, if i = 0 then 4 else 32)]
   .all [
     must 355 (le (at_ (b + 40)) (at_ (b + 32))), putName 0 name,
-    ifOwned p (.all [findPda seeds, isPda 353 p]) (.all [create (at_ xLander) p seeds (if i = 0 then lit wentLen else 16), .st .b8 p aData (.lit (word name))]),
+    ifOwned p (.all [findPda seeds, isPda 353 p, must 356 (eq (w8 p aData) (.lit (word name)))]) (.all [create (at_ xLander) p seeds (if i = 0 then lit wentLen else 16), .st .b8 p aData (.lit (word name))]),
     must 354 (le (w8 p (aData + 8)) (.lit 0xffffffffffffffff - at_ (b + 40))), must 355 (le (w8 p (aData + 8) + at_ (b + 40)) (at_ (b + 32))),
     .st .b8 p (aData + 8) (w8 p (aData + 8) + at_ (b + 40)),
     if i = 0 then .st .b8 p wShown (w8 p wShown + 1) else .skip]
@@ -149,7 +149,8 @@ there had given it to the bridge, and to go where; then whose it is and its byte
 account that has what is not in the instruction, for each instance below the record of what was paid out of it, and the record that the accounts of a new owner cross. -/
 def escape : Stm := .all [
   must 360 (.mk .ge (at_ countAt) 7), put xLander (acct 0), put xVault (acct 1), put xRecord (acct 2), put xKey (acct 3), put xShell (acct 4), isSystem 361 (acct 5), put xFrom (acct 6),
-  signer 362 (at_ xLander), fromApart 373 [vault, at_ xRecord, shell], isFrozen vault, isShell, inPhase 363 pAway, ofVault,
+  signer 362 (at_ xLander), fromApart 373 [vault, at_ xRecord, shell] ++ (apart 374 [(0, 1), (0, 2), (0, 4), (1, 2), (1, 3), (1, 4), (2, 3), (2, 4), (3, 4)] ++
+    (.unless (lt (at_ countAt) 8) (apart 374 [(0, 7), (1, 7), (2, 7), (3, 7), (4, 7)]) ++ .unless (lt (at_ countAt) 9) (apart 374 [(0, 8), (1, 8), (2, 8), (3, 8), (4, 8), (7, 8)]))), isFrozen vault, isShell, inPhase 363 pAway, ofVault,
   put xAt (ixd + 1), put xLeft (ixl - 1), brought, put xAt (at_ xBytes), put xLeft (at_ xLen),
   putText belowAt "SolanaSquared account gone below", putText bridgeAt "SolanaSquared bridge program v1.",
   must 364 (ne (at_ xLeft) 0), put zDepth (w1 (at_ xAt)), put xAt (at_ xAt + 1), put xLeft (at_ xLeft - 1), must 365 (le (at_ zDepth) 2),

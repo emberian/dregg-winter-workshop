@@ -92,7 +92,8 @@ def expiry : E := be64 ixd (term 288)
 
 /-- What is asked before anything is written but this handler's own words. -/
 def fillChecks : Stm := .all [common 5 1 (tP + payeeLen) (le timeNow expiry), must 13 (eq (w1 (acct 1) (aData + vFrozen)) 0),
-  nonzero 76 payeeLen ixd tP, names_]
+  -- The order's record is not the entry's.
+  nonzero 76 payeeLen ixd tP ++ must 77 (ne (acct 4) (acct 2)), names_]
 def expireChecks : Stm := common 4 2 tI (lt expiry timeNow)
 
 def fill : Stm := fillChecks ++ (record ++ deposit)

@@ -88,6 +88,9 @@ def tokenKeys : List (List UInt64) := [
   [0x93a165d7e1f6dd06, 0xac79ebce46e1cbd9, 0x91375b5fed85b41c, 0xa900ff7e85f58c3a],
   [0xde8f75eee1f6dd06, 0xdacd6ce4bc5d4218, 0x270db9834dfc1ab6, 0xfc8ba1d828f9bdfe]]
 
+/-- Of each two of these accounts, by their numbers, one is not the other: who sends an instruction may name one twice. -/
+def apart (r : Nat) (ps : List (Nat × Nat)) : Stm := .all <| ps.map fun (i, j) => must r (ne (acct i) (acct j))
+
 /-- Whether the owner in the shell is a token program, as 1 or 0. -/
 def tokens (out : Nat) : Stm := .all <| put out 0 :: tokenKeys.map fun k =>
   let d (i : Nat) : E := .bin .xor (w8 shell (sf sOwner + 8 * i)) (.lit (k.getD i 0))
@@ -117,8 +120,8 @@ def copied : Stm := .all [
 
 /-- The account goes into the vault's queue: its program has given it up. -/
 def sealedIn : Stm := .all [
-  -- Three that are none of them another.
-  must 226 (ne (at_ xPayer) key), must 227 (ne (at_ xRecord) key), isShell, inPhase 220 pTaken, ofVault, owned 221 key, must 222 (eq (w8 key aLen) 0), put xAmount (w8 key aLamports), rent,
+  -- Four that are none of them another.
+  must 226 (ne (at_ xPayer) key), must 227 (ne (at_ xRecord) key), must 228 (ne (at_ xRecord) shell), isShell, inPhase 220 pTaken, ofVault, owned 221 key, must 222 (eq (w8 key aLen) 0), put xAmount (w8 key aLamports), rent,
   -- What it needs here when it is home again.
   .unless (eq (.bin .or (.bin .or (w8 shell (sf sOwner)) (w8 shell (sf sOwner + 8))) (.bin .or (w8 shell (sf sOwner + 16)) (w8 shell (sf sOwner + 24)))) 0) <|
     must 223 (le (least (w8 shell aLen - lit sData)) (at_ xAmount)),
@@ -169,7 +172,8 @@ def landedF : Stm := .all [
     .unless (ne (at_ xTold) 1) <| .all [
       must 256 (le (at_ xLen) (lit maxData)), rent, put xNeed 0,
       .unless (le (least (at_ xLen + lit sData)) (w8 shell aLamports)) <| put xNeed (least (at_ xLen + lit sData) - w8 shell aLamports),
-      .unless (eq (at_ xNeed) 0) <| transfer (at_ xLander) shell (at_ xNeed),
+      -- Who pays has no data, as the System program asks of whoever gives lamports.
+      .unless (eq (at_ xNeed) 0) <| .all [must 257 (eq (w8 (at_ xLander) aLen) 0), transfer (at_ xLander) shell (at_ xNeed)],
       .st .b8 shell aLen (at_ xLen + lit sData),
       copy 32 shell (at_ xOwner) (sf sOwner) 0, copyN (shell + lit (sf sData)) (at_ xBytes) (at_ xLen),
       copy 32 shell (at_ xLander) (sf sLander) aKey, .st .b8 shell (sf sGrowth) (at_ xNeed)],
@@ -256,7 +260,9 @@ def landTests : Stm := .all [
   must 280 (.mk .ge (at_ countAt) 8), must 281 (.mk .ge ixl (lit claimLen)), signer 282 (at_ xLander), fromApart 289 [vault, at_ xBatch, shell], isShell, inPhase 283 pAway, ofVault,
   need 284 [eq (w8 ixd cKind) (lit kAccount), eq (w8 ixd cKind) (lit kBack)],
   -- A departure given back is this shell's.
-  need 287 [ne (w8 ixd cKind) (lit kBack), eq (w8 ixd cWhat) (w8 shell (sf sMark))]]
+  need 287 [ne (w8 ixd cKind) (lit kBack), eq (w8 ixd cWhat) (w8 shell (sf sMark))],
+  -- None of those that give or get lamports is the vault, the batch's record or the shell.
+  apart 292 [(0, 1), (3, 1), (4, 1), (0, 2), (3, 2), (4, 2), (0, 5), (3, 5), (4, 5)]]
 
 /-- Data: a claim, then, unless the exit gives the departure back, the account's owner and its bytes. Accounts: lander (signer), vault, batch record, who paid for it, the account, shell,
 System program, the account that has the bytes, and the record that the accounts of a new owner cross. -/
@@ -293,7 +299,7 @@ def back : Stm :=
     put xTold (w1 shell (sf sPhase)),
     .unless (ne (at_ xTold) (lit pFetched)) closed,
     .unless (ne (at_ xTold) (lit pHome)) <| .all [
-      owned 306 key, rent,
+      owned 306 key, must 309 (eq (w8 key aLen) 0), rent,
       -- What keeping the address cost goes back, but for what the account needs to be kept at its size here.
       put xLen (w8 shell aLen - lit sData), put xNeed 0,
       .unless (le (w8 key aLamports) (least (at_ xLen))) <| put xNeed (w8 key aLamports - least (at_ xLen)),

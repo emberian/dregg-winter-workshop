@@ -70,7 +70,7 @@ structure Paired (S : Sealing K X C E) (n t keys : Nat) (says : Nat → Word_ K 
 
 theorem running_paired {clock : Nat} {m : Mail C E} (h : Running S n t keys says H Q N vault clock m) : Paired S n t keys says H Q N vault clock m := by
   induction h with
-  | opened root lease wind window gap => exact ⟨⟨0, Nat.le_refl _, .opened root 0 lease wind window gap⟩, .start, rfl, Nat.le_refl _⟩
+  | opened root lease wind window gap => exact ⟨⟨0, Nat.le_refl _, .opened root 0 0 lease wind window gap (Nat.le_refl _)⟩, .start, rfl, Nat.le_refl _⟩
   | @then_ clock m m' ps now on _ g ih =>
     obtain ⟨c, le, port⟩ := ih.port
     cases g with
