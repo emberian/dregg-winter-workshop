@@ -10,7 +10,7 @@ Who decides which batch is next, how orders stay sealed until then, and which ke
 | Next batch | the operator's | whoever wins the slot, by stake |
 | Final when | a quorum of the committee signed | stakers with more than two thirds of the stake signed |
 | If the maker is gone | nothing new; provers settle what was certified | the next winner goes on |
-| Status | runs on Devnet | tested, in `samasika_consensus` |
+| Status | runs on Devnet | `localnet up --profile samasika` starts one; tested in `samasika_consensus`. No public network runs it |
 
 With one sequencer the network does not choose another when it is gone.
 

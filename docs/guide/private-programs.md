@@ -36,6 +36,12 @@ entry!(run);
 
 An arm may compute, load what the plan can forward or knows, and store at addresses the plan knows. An arm with a division, a load or store at a secret address, a `write` or a call is not taken so: the branch stays on the sample's path, and `rv-arx` says which and why. Loops need a fixed length in any case.
 
+## What you need
+
+* Lean 4.37.1, by `elan`, for `rvlift/lean`.
+* The Rust toolchain `succinct` of [SP1](https://docs.succinct.xyz/docs/sp1/getting-started/install), which has the target `riscv64im-succinct-zkvm-elf`. `sp1up` installs it under `~/.rustup/toolchains/succinct`. Ours says `rustc 1.93.0-dev`. Another version writes another ELF, and so another key.
+* Rust 1.99.1, from `rust-toolchain.toml`, for the prover and the receiver.
+
 ## Build and run it
 
 ```sh

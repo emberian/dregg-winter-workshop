@@ -6,7 +6,8 @@ A whole network on one machine: Solana, in a process that runs the real vault pr
 
 * Rust 1.99.1, from `rust-toolchain.toml`.
 * Lean 4.37.1, by `elan`.
-* `cargo build-sbf` of the Solana tools, for the vault program.
+* `cargo build-sbf` of the Solana tools (4.0.0, with platform tools 1.53), for the vault program. It has to know `--arch v3`.
+* For the web app: Node with `npm`, the target `wasm32-unknown-unknown` of Rust, and Binaryen (`wasm-opt`).
 
 Git holds none of the generated files. Emit the ones that the node loads:
 
@@ -45,6 +46,9 @@ That starts ten processes:
 |---|---|---|
 | `--committee-size` | 4 | Members |
 | `--fault-bound` | 1 | Members that may be corrupt |
+| `--profile` | `one-sequencer` | Or `samasika`: [many producers](#many-producers) and sealed orders |
+| `--producers` | none | Stakes, as `keygen` has them. The producers are the committee then |
+| `--slot-orders`, `--seats`, `--slot-len`, `--max-seqs`, `--no-pool`, `--program-id` | as `keygen` | They go before what the profile says |
 | `--provers` | 2 | |
 | `--execution` | `committee-fast-path` | Or `step-ledger-run`, `l1-proof`: [the kinds of vault](architecture.md#two-kinds-of-vault) |
 | `--solana-program` | none | `<address>=<its .so>`, once for each Solana program that the ledger runs |
@@ -93,13 +97,20 @@ npm run dev        # http://127.0.0.1:5173
 
 ## Many producers
 
-With `keygen --producers`, each producer stakes and a lottery weighted by stake picks who makes the next block. The numbers are stakes in units of the least bond.
+Each producer stakes, and a lottery weighted by stake picks who makes the next block. This starts a network of four, with stakes of 30, 25, 25 and 20 and sealed orders, any one of whom may be away:
+
+```sh
+target/release/solana-squared localnet up --profile samasika --dir net4 \
+  --program dsig-v2/crates/solana-squared-sbf/target/deploy/solana_squared_sbf.so
+```
+
+It makes a block about every 16 seconds and has keys for 1,024 batches. `--producers 40,25,20,10,5` starts one with other stakes, in units of the least bond. `keygen` takes the same and makes the keys alone, to run on machines of your choice:
 
 ```sh
 target/release/solana-squared keygen --out-dir net5 --producers 40,25,20,10,5
 ```
 
-`localnet up` has no flag for producers. The test `samasika_consensus` runs five of them over three epochs in one process, on a network that loses, repeats and delays messages:
+The test `samasika_consensus` runs five producers over three epochs in one process, on a network that loses, repeats and delays messages:
 
 ```sh
 cargo test --release -p solana-squared-node --test samasika_consensus

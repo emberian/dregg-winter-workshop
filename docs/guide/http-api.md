@@ -34,6 +34,8 @@ What a node answers. A wallet asks a light client, which answers reads itself an
 | `GET /studio`, `/studio/whole` | yes | The studio's generative pieces: their commitment, with the account whose state has it; and all of them |
 | `GET /studio/proof/<100 hex>` | yes | The mint of the piece with that process digest, with its proof, if it went through this node |
 | `GET /child/<number>` | yes | A ledger that settles in this one, with its whole state |
+| `GET /credentials`, `/credentials/tree`, `/credentials/sets` | yes | The [credentials](credentials.md) that the network's faucet, poll and gated pool take: issuer, eras and offers; every leaf of the issuer's tree, from which a holder makes its own path; the clean and the bad set of notes |
+| `GET /layers`, `/layers/trips/<id>`, `/layers/orders/<id>`, `/layers/swaps/<id>` | yes | What a network started with `--layers` shows between ledgers: its child ledger; and how far an account's trip, an order from Ethereum or a swap in two ledgers has come |
 | `GET /ready` | no | 200 or 503 with why |
 | `GET /metrics` | no | Prometheus |
 | `GET /slot-keys` | no | The members' keys of slot encryption for the next batch, each with its path to the root in the manifest |
@@ -96,6 +98,12 @@ One JSON object a message, by its `event`:
 | `POST /improve/check` | yes | What a contract would say to `{address, circuit, certificate}`, with nothing changed |
 | `POST /verifier/check` | yes | What an identity would say to `{address, verifier, certificate}`, with nothing changed |
 | `POST /market`, `/markets/quote` | yes | An act on the markets, and what an order would come to now |
+| `POST /credentials/enroll` | yes | `{attrs, blind}`: the test issuer enrolls whoever asks. Answers `{slot, era}` |
+| `POST /credentials/claim`, `/credentials/vote` | yes | A credential's presentation at the faucet, once a day each, and at the poll, once |
+| `POST /layers/trips`, `/layers/orders`, `/layers/swaps` | yes | Begin one of what `/layers` shows. Answers with its `<id>` |
+| `POST /layers/trips/<id>/<step>` | yes | `down`, `count`, `touch`, `vanish` or `home` |
+| `POST /layers/orders/<id>/<step>`, `/layers/swaps/<id>/next` | yes | `fill` or `expire`; and the swap's next step |
+| `POST /solana` | yes | A wallet's call of Solana's RPC, made by the operator: nine methods, for when the public server refuses them |
 | `POST /watchtower/preconf` | no | At a watchtower: hand in a promise that you hold |
 
 A receipt has `seq`, `promised`, `value_at_risk`, `desk_load_bps`, `preconf_digest_hex` and `operator_signature_hex`. With `promised` true the operator's bond stands behind the header it names. With `promised` false your action is in the batch and nothing stands behind that yet.
@@ -117,6 +125,7 @@ The body of `/submit` is JSON with a `kind`. The type is `MempoolAction` in `pan
 | `bounty_improve` | at `/improve` | See [Paid improvement](replaceable-verifiers.md#paid-improvement) |
 | `name`, `name_letter` | yes | `tx_hex`: a handle registered or changed, with its proof; `envelope_hex`: a sealed payment link |
 | `piece` | yes | `given_hex`: a generative piece minted, or handed on, with its proof (`collection::Given::to_bytes`) |
+| `agile_create`, `agile_move` | at `/improve`; `agile_move` also here | See [Who may replace a verifier](replaceable-verifiers.md) |
 | `bounty_create`, `bounty_pay` | no | |
 | `treasury_create`, `treasury_pay`, `treasury_upgrade` | no | A treasury under a floor |
 | `reserve_blind_ticket`, `submit_blind_order` | no | Sealed orders |

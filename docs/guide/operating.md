@@ -115,6 +115,10 @@ actions = 20        # actions of one address in ten minutes
 all_actions = 60    # actions of everybody in a minute
 solana = 40         # calls of Solana's RPC of one address in ten seconds
 faucet = 3          # faucet requests of one address in a day
+keys = 6            # keys for private look-ups of names of one address in ten minutes
+all_keys = 12       # and of everybody in a minute
+queries = 120       # private look-ups of one address in ten minutes
+all_queries = 240   # and of everybody in a minute
 sockets = 4         # open sockets of one address
 all_sockets = 500
 ```
