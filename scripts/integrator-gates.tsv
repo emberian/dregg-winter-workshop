@@ -288,6 +288,9 @@ circuit-ir-bench	panzk-zkvm	test:checked_lanes	-	sixteen_masked_lanes	light	DSIG
 circuit-ir-bench	panzk-zkvm	test:class_lanes	-	sixteen_escrow_lanes	light	DSIG_THREADS=4 RAYON_NUM_THREADS=4	--nocapture
 semvm-consts	panzk-zkvm	lib	-	lean_ties_match_rust	light	-	-
 semvm-consts	panzk-zkvm	lib	-	entry_product_matches_native_sparse_bank	light	-	-
+fp-stack	panzk-zkvm	lib	-	leaf_ordinals_without_proof adjacent_link_ordinals_match_the_recorder q22_receiver_source_registration_rows	light	-	-
+fp-stack	panzk-zkvm	lib	-	sequential_receipt_survives_prover_exit	light	DWW_FP_BANK=1	--nocapture
+fp-stack	panzk-zkvm	lib	-	registered_book_follows_leaf_source_descriptors	heavy	-	--ignored --nocapture
 profile	dsig-binfield	lib	-	pcs_plan::tests	light	-	-
 lv-wordrows	dsig-slab	lib	-	word_rows_lean::tests::compiled_word_rows_match_the_written_out_sums	light	-	-
 solblock	panzk-zkvm	test:solana_block	-	one_slot_every_part	heavy	DSIG_THREADS=1 SOLANA_STEP_DIR=/tank/lanes/solcons/step:/home/ember/mdpool/solcons/step SOLANA_BLOCK_DIR=/tank/lanes/solblock:/home/ember/mdpool/solblock	--ignored --exact --nocapture
