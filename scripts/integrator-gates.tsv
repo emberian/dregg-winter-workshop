@@ -319,7 +319,7 @@ rvlift-show	dsig-slab	test:rv_key	-	a_picture_is_what_its_proof_states	light	-	-
 rvlift-art	panzk-zkvm	test:solana_squared_collection	-	a_piece_is_minted	light	-	--nocapture
 keccakfloor	dsig-keccak-gkr	test:gkr	-	padded_batch_proof_is_the_padded_provers proof_bytes_of_fixed_inputs_are_pinned	light	-	-
 keccakfloor	dsig-keccak-gkr	lib	-	tail:: octet layer::tests::	light	-	-
-sf-bundle	panzk-zkvm	test:solana_slot	lean-native	slot_receipt_binds_its_parts	heavy	DSIG_THREADS=1 SOLANA_BLOCK_DIR=/tank/lanes/solblock:/home/ember/mdpool/solblock	--ignored --exact --nocapture
+sf-bundle	panzk-zkvm	test:solana_slot	lean-native	slot_receipt_binds_its_parts	heavy	DSIG_THREADS=1 SOLANA_BLOCK_DIR=/tank/lanes/solspan/bank-steps:/tank/lanes/solblock:/home/ember/mdpool/solblock	--ignored --exact --nocapture
 f192-rust	dsig-binfield	lib	-	ext::k192::tests	light	-	-
 f192-rust	dsig-binfield	lib	-	ext::k192::tests	light	DSIG_CLMUL=portable	-
 f192-rust	dsig-binfield	lib	-	pcs::tests::opening_at_192_verifies_and_refuses_a_changed_claim pcs::tests::ring_weight_matches_its_dense_sum_at_192 pcs::tests::ring_switch_dual_bases_at_both_fields	light	-	-
@@ -352,6 +352,7 @@ sbpf-zk-exec	panzk-zkvm	test:sbpf_cpi_join	-	-	light	-	--nocapture
 sbpf-zk-exec	panzk-zkvm	test:sbpf_sparse	-	-	light	-	--nocapture
 fms-span	panzk-zkvm	lib	-	solana_slot::span::tests	light	-	--nocapture
 fms-span	dsig-slab	lib	-	wiring::block_wiring_tests::mark_progression_marks_the_blocks_its_runs_meet	light	-	--exact
+fms-span	panzk-zkvm	test:solana_span	lean-native	span_receipt_binds_its_blocks	heavy	DSIG_THREADS=4 SOLANA_SPAN_ROOT=/tank/lanes/solspan/capture SOLANA_BLOCK_DIR=/tank/lanes/solspan/bank-steps	--ignored --exact --nocapture
 zolean-tactic	panzk-zkvm	lib	-	reflective_tactics::tests:: zolean_book_digests_match_lean_emitter	light	-	-
 rvmem	dsig-slab	lib	-	mem_call:: mem_port::	light	-	-
 semvm-twist	dsig-slab	lib	-	twist::tests::twist_lane	light	-	-
