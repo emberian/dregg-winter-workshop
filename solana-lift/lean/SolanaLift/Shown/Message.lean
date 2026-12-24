@@ -285,7 +285,7 @@ def fBegin := fBase + 15
 
 /-- Accounts: payer (signer), claims, instructions sysvar. Data: the signatures' instruction, or 255 where nobody signed it here, for an entry of the queue ordered it. -/
 def begin_ : Stm := .all [
-  must 812 (eq (at_ countAt) 3), must 813 (lt 1 ixl), SealedQueue.isKey 814 (acct 2) aKey SealedQueue.instructionsKey, opened, idle,
+  opened, must 812 (eq (at_ countAt) 3), must 813 (lt 1 ixl), SealedQueue.isKey 814 (acct 2) aKey SealedQueue.instructionsKey, idle,
   put bSigned 1, when (eq (w1 ixd 1) 0xff) <| put bSigned 0, from_ 2, .call fBegin]
 
 def messageParts : List Stm := [shortF, msgF, instrF, writtenF, planF, contentF, leafF, beginF]

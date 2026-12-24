@@ -869,6 +869,10 @@ def writesOf (name : UInt32) (us : List V) : Option (List (Nat × Option Nat)) :
 structure Tidy' (S : Runtime) : Prop where
   tidy : Tidy S
   moves : ∀ name a b n g r g', name = sysMemset ∨ name = sysMemcpy → Flat g → S name [a, b, n] g = some (r, g') → Keeps [(a.toNat, n.toNat)] g g'
+  /-- `sol_memmove_`, `sol_memcmp_`, `sol_curve_validate_point`. -/
+  slides : ∀ a b n g r g', Flat g → S 0x434371f8 [a, b, n] g = some (r, g') → Keeps [(a.toNat, n.toNat)] g g'
+  compares : ∀ a b n o g r g', Flat g → S 0x5fdcde31 [a, b, n, o] g = some (r, g') → Keeps [(o.toNat, 4)] g g'
+  points : ∀ a b c g r g', Flat g → S 0xaa2607ca [a, b, c] g = some (r, g') → Keeps [] g g'
 
 /-- Which words of what it wrote are noted. -/
 def notesOf (name : UInt32) : List (Nat × Nat) :=

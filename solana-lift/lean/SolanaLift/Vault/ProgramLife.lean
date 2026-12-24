@@ -406,8 +406,8 @@ theorem land_vault (T : Tidy' S) (Y : SystemDoes S) (B : Began g0 g c A L D l) (
 theorem vault_there (T : Tidy' S) (Y : SystemDoes S) (B : Began g0 g c A L D l) (W : Whole g D l) {op v n : Nat} {s : Stm} (hv : (op, v) ∈ onVault) (hs : (op, s) ∈ handlers)
     (r : s.eval S statements (n + 1) 1 g = .ok g') : v < c ∧ IsVault ⟨g, A v⟩ (progOf g D l) := by
   have at_ : ∀ {k : Nat}, (op, k) ∈ onVault → v = k := fun h => one_vault _ hv _ h rfl
-  simp only [handlers, List.mem_cons, Prod.mk.injEq, List.not_mem_nil, or_false] at hs
-  rcases hs with ⟨rfl, rfl⟩ | ⟨rfl, rfl⟩ | ⟨rfl, rfl⟩ | ⟨rfl, rfl⟩ | ⟨rfl, rfl⟩ | ⟨rfl, rfl⟩ | ⟨rfl, rfl⟩ | ⟨rfl, rfl⟩ | ⟨rfl, rfl⟩ | ⟨rfl, rfl⟩ | ⟨rfl, rfl⟩ | ⟨rfl, rfl⟩ | ⟨rfl, rfl⟩ | ⟨rfl, rfl⟩ | ⟨rfl, rfl⟩ | ⟨rfl, rfl⟩ | ⟨rfl, rfl⟩ | ⟨rfl, rfl⟩ | ⟨rfl, rfl⟩ | ⟨rfl, rfl⟩ | ⟨rfl, rfl⟩ | ⟨rfl, rfl⟩ | ⟨rfl, rfl⟩ | ⟨rfl, rfl⟩
+  simp only [handlers, List.mem_cons, Prod.mk.injEq] at hs
+  rcases hs with ⟨rfl, rfl⟩ | ⟨rfl, rfl⟩ | ⟨rfl, rfl⟩ | ⟨rfl, rfl⟩ | ⟨rfl, rfl⟩ | ⟨rfl, rfl⟩ | ⟨rfl, rfl⟩ | ⟨rfl, rfl⟩ | ⟨rfl, rfl⟩ | ⟨rfl, rfl⟩ | ⟨rfl, rfl⟩ | ⟨rfl, rfl⟩ | ⟨rfl, rfl⟩ | ⟨rfl, rfl⟩ | ⟨rfl, rfl⟩ | ⟨rfl, rfl⟩ | ⟨rfl, rfl⟩ | ⟨rfl, rfl⟩ | ⟨rfl, rfl⟩ | ⟨rfl, rfl⟩ | ⟨rfl, rfl⟩ | ⟨rfl, rfl⟩ | ⟨rfl, rfl⟩ | ⟨rfl, rfl⟩ | hs
   · exact absurd rfl ((by decide : ∀ x ∈ onVault, x.1 ≠ Life.opOpen) _ hv)
   · obtain rfl := at_ (k := 1) (by decide)
     exact asksLast_ok T Y B W (Ks := [0, 1, 2]) (J := []) (by decide) (by decide) (by rw [count_is (N := 4) (by decide +kernel) B r]; decide) (by decide +kernel) r
@@ -454,6 +454,7 @@ theorem vault_there (T : Tidy' S) (Y : SystemDoes S) (B : Began g0 g c A L D l) 
     exact asksTaken_ok T Y B W (by have := home_count B r; omega) (J := []) 11 (by decide +kernel) r
   · obtain rfl := at_ (k := 0) (by decide)
     exact asksTaken_ok T Y B W (by rw [count_five T B r]; decide) (J := []) 2 (by decide +kernel) r
+  · exact absurd (List.mem_map_of_mem (f := (·.1)) hs) ((by decide : ∀ x ∈ onVault, x.1 ∉ Shown.handled.map (·.1)) _ hv)
 
 /-! ## A vault is made -/
 

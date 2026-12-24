@@ -109,6 +109,8 @@ def _root_.SolanaLift.Vault.E.ab (T : Slots) : E → Ab
 /-- Where the scratch of handlers begins: before it are the words that the walk of the accounts leaves. -/
 def scratch : Nat := heap + 288
 def heapEnd : Nat := heap + 32768
+/-- The word that says which instruction it is (`tagAt`): no handler writes it. -/
+def kindAt : Nat := heap + 1176
 
 /-- The account's header is at `C`, it has `len` bytes, and each known word is what it is said to be. -/
 structure Known_ (T : Slots) (C len : Nat) (g : GuestMem) : Prop where
@@ -123,8 +125,8 @@ structure Placed (C len head : Nat) : Prop where
   long : head ≤ len
   most : len ≤ maxLen
 
-/-- What a run may write: nothing that is mapped, the scratch, and the account's data from its byte `low` on. -/
-def owns (C len low : Nat) : List (Nat × Nat) := [(0, 2 ^ 32), (scratch, heapEnd - scratch), (C + aData + low, len - low)]
+/-- What a run may write: nothing that is mapped, the scratch but for the word that says which instruction it is, and the account's data from its byte `low` on. -/
+def owns (C len low : Nat) : List (Nat × Nat) := [(0, 2 ^ 32), (scratch, kindAt - scratch), (kindAt + 8, heapEnd - (kindAt + 8)), (C + aData + low, len - low)]
 
 section
 variable {T : Slots} {C len head low : Nat} {g g' : GuestMem}
@@ -212,12 +214,12 @@ theorem ab_ok (K : Known_ T C len g) (hC : C < 2 ^ 40) : ∀ (e : E) {v : UInt64
 
 /-- `n` bytes at the place and `o` are in what a run may write, and none of them is of a word that is known. -/
 def Ab.fine (T : Slots) (head low : Nat) (a : Ab) (o n : Nat) : Bool := match a with
-  | .num lo hi => decide (hi + o + n ≤ 2 ^ 32) || (decide (scratch ≤ lo + o ∧ hi + o + n ≤ heapEnd) && T.all fun x => decide (x.1 + 8 ≤ lo + o ∨ hi + o + n ≤ x.1))
+  | .num lo hi => decide (hi + o + n ≤ 2 ^ 32) || (decide (scratch ≤ lo + o ∧ hi + o + n ≤ heapEnd ∧ (hi + o + n ≤ kindAt ∨ kindAt + 8 ≤ lo + o)) && T.all fun x => decide (x.1 + 8 ≤ lo + o ∨ hi + o + n ≤ x.1))
   | .acc lo hi => decide (aData + low ≤ lo + o ∧ hi + o + n ≤ aData + head)
   | .opt lo hi => decide (hi + o + n ≤ 2 ^ 32 ∧ aData + low ≤ lo + o ∧ hi + o + n ≤ aData + head)
 
-/-- The known words are in the scratch. -/
-def Slots.good (T : Slots) : Bool := T.all fun x => decide (scratch ≤ x.1 ∧ x.1 + 8 ≤ heapEnd)
+/-- The known words are in the scratch, and none is the one that is not written. -/
+def Slots.good (T : Slots) : Bool := T.all fun x => decide (scratch ≤ x.1 ∧ x.1 + 8 ≤ heapEnd ∧ (x.1 + 8 ≤ kindAt ∨ kindAt + 8 ≤ x.1))
 
 /-- After writes to some places that are in what may be written, none of a known word, all is as before. -/
 theorem kept_by (hT : T.good = true) (P : Placed C len head) (K : Known_ T C len g) {W : List (Nat × Nat)} (k : Keeps W g g')
@@ -226,6 +228,7 @@ theorem kept_by (hT : T.good = true) (P : Placed C len head) (K : Known_ T C len
   have ei : input = 0x400000000 := rfl
   have eh : heapEnd = 0x300008000 := rfl
   have es : scratch = 0x300000120 := rfl
+  have ek : kindAt = 0x300000498 := rfl
   have ed : aData = 88 := rfl
   have el : aLen = 80 := rfl
   refine ⟨⟨k.flat, fun t ht => ?_, ?_⟩, k.widen fun x hx => (w x hx).1⟩
@@ -236,7 +239,7 @@ theorem kept_by (hT : T.good = true) (P : Placed C len head) (K : Known_ T C len
   · refine (k.wd K.flat (by omega) fun x hx => ?_).trans K.size
     obtain ⟨y, hy, a, b⟩ := (w x hx).1
     simp only [owns, List.mem_cons, List.not_mem_nil, or_false] at hy
-    rcases hy with rfl | rfl | rfl <;> dsimp only at a b <;> omega
+    rcases hy with rfl | rfl | rfl | rfl <;> dsimp only at a b <;> omega
 
 /-- The bytes of one place. -/
 theorem fine_ok (P : Placed C len head) {a : Ab} {o n : Nat} (ho : o < 32768) (f : a.fine T head low o n = true) {p : UInt64} (is : Is C p a) :
@@ -246,6 +249,7 @@ theorem fine_ok (P : Placed C len head) {a : Ab} {o n : Nat} (ho : o < 32768) (f
   have ei : input = 0x400000000 := rfl
   have eh : heapEnd = 0x300008000 := rfl
   have es : scratch = 0x300000120 := rfl
+  have ek : kindAt = 0x300000498 := rfl
   have ed : aData = 88 := rfl
   have q : (p + off (.ofNat o)).toNat = (p.toNat + o) % 2 ^ 64 := by
     rw [off_nat ho, UInt64.toNat_add, lit_toNat (by omega)]
@@ -256,8 +260,10 @@ theorem fine_ok (P : Placed C len head) {a : Ab} {o n : Nat} (ho : o < 32768) (f
     simp only [Is] at is
     rcases f with f | ⟨f, t⟩
     · exact ⟨⟨(0, 2 ^ 32), by simp [owns], by dsimp only; omega⟩, fun _ _ => .inr (.inr (.inl (by omega)))⟩
-    · refine ⟨⟨(scratch, heapEnd - scratch), by simp [owns], by dsimp only; omega⟩, fun x hx => ?_⟩
-      have := t x hx; omega
+    · refine ⟨?_, fun x hx => by have := t x hx; omega⟩
+      rcases f.2.2 with c | c
+      · exact ⟨(scratch, kindAt - scratch), by simp [owns], by dsimp only; omega⟩
+      · exact ⟨(kindAt + 8, heapEnd - (kindAt + 8)), by simp [owns], by dsimp only; omega⟩
   | acc lo hi =>
     simp only [Ab.fine, decide_eq_true_eq] at f
     obtain ⟨x, is⟩ := is
@@ -280,6 +286,7 @@ theorem wrote (hT : T.good = true) (P : Placed C len head) (K : Known_ T C len g
   have ei : input = 0x400000000 := rfl
   have eh : heapEnd = 0x300008000 := rfl
   have es : scratch = 0x300000120 := rfl
+  have ek : kindAt = 0x300000498 := rfl
   rcases h2 t ht with h | h | h | h <;> dsimp only <;> omega
 
 /-- The known word at this place, if it is one and no other has a byte of it. -/
@@ -293,6 +300,7 @@ theorem slotted (hT : T.good = true) (P : Placed C len head) (K : Known_ T C len
   have ei : input = 0x400000000 := rfl
   have eh : heapEnd = 0x300008000 := rfl
   have es : scratch = 0x300000120 := rfl
+  have ek : kindAt = 0x300000498 := rfl
   have ed : aData = 88 := rfl
   have el : aLen = 80 := rfl
   have k := store_keeps K.flat s
@@ -314,17 +322,12 @@ theorem slotted (hT : T.good = true) (P : Placed C len head) (K : Known_ T C len
         exact ⟨u, (k.wd K.flat (by omega) fun z hz => by cases List.mem_singleton.1 hz; dsimp only [size]; omega).trans hu, iu⟩
     · exact (k.wd K.flat (by omega) fun z hz => by cases List.mem_singleton.1 hz; dsimp only [size]; omega).trans K.size
     · cases List.mem_singleton.1 hz
-      exact ⟨(scratch, heapEnd - scratch), by simp [owns], by dsimp only [size]; omega⟩
+      rcases mx.2.2 with c | c
+      · exact ⟨(scratch, kindAt - scratch), by simp [owns], by dsimp only [size]; omega⟩
+      · exact ⟨(kindAt + 8, heapEnd - (kindAt + 8)), by simp [owns], by dsimp only [size]; omega⟩
   · cases hp
 
 /-! ## What the runtime writes -/
-
-/-- What more is asked of the runtime than `Tidy'`: its other move of bytes, its comparison and its test of a point write no more than they say. -/
-structure Neat (S : Runtime) : Prop where
-  tidy : Tidy' S
-  move : ∀ a b n g r g', Flat g → S sysMemmove [a, b, n] g = some (r, g') → Keeps [(a.toNat, n.toNat)] g g'
-  compare : ∀ a b n o g r g', Flat g → S sysMemcmp [a, b, n, o] g = some (r, g') → Keeps [(o.toNat, 4)] g g'
-  point : ∀ a b c g r g', Flat g → S sysOnCurve_ [a, b, c] g = some (r, g') → Keeps [] g g'
 
 /-- The places that a function writes, with the most bytes of each, by its arguments. -/
 def outsOf (T : Slots) (name : UInt32) (args : List E) : Option (List (E × Nat)) :=
@@ -404,6 +407,7 @@ theorem wrote_all (hT : T.good = true) (P : Placed C len head) (K : Known_ T C l
   have ei : input = 0x400000000 := rfl
   have eh : heapEnd = 0x300008000 := rfl
   have es : scratch = 0x300000120 := rfl
+  have ek : kindAt = 0x300000498 := rfl
   rcases h2 t ht with h | h | h | h <;> omega
 
 theorem vals_at {g : GuestMem} : ∀ {es : List E} {vs : List UInt64}, vals g es = some vs → ∀ {i : Nat} {e : E}, es[i]? = some e → ∃ v, vs[i]? = some v ∧ e.val g = some v
@@ -431,7 +435,7 @@ theorem vals3 {g : GuestMem} {a b c : E} {vs : List UInt64} (h : vals g [a, b, c
   cases e; exact ⟨x, y, z, hx, hy, hz, rfl⟩
 
 /-- **A function of the runtime writes at the places that are read off its arguments.** -/
-theorem outs_ok {S : Runtime} (N : Neat S) (hT : T.good = true) (P : Placed C len head) (K : Known_ T C len g) {name : UInt32} {args : List E} {l : List (E × Nat)} (h : outsOf T name args = some l)
+theorem outs_ok {S : Runtime} (N : Tidy' S) (hT : T.good = true) (P : Placed C len head) (K : Known_ T C len g) {name : UInt32} {args : List E} {l : List (E × Nat)} (h : outsOf T name args = some l)
     (f : (l.all fun (e, n) => (e.ab T).fine T head low 0 n) = true) {vs : List UInt64} (hv : vals g args = some vs) {r : UInt64} (hs : S name vs g = some (r, g')) :
     Known_ T C len g' ∧ Keeps (owns C len low) g g' := by
   have hC : C < 2 ^ 40 := by have := P.high; omega
@@ -451,9 +455,9 @@ by
         rw [en] at im
         have k : Keeps [(p.toNat, m.toNat)] g g' := by
           rcases nm with e | e | e
-          · exact N.tidy.moves name p y m g r g' (.inl e) K.flat hs
-          · exact N.tidy.moves name p y m g r g' (.inr e) K.flat hs
-          · subst e; exact N.move p y m g r g' K.flat hs
+          · exact N.moves name p y m g r g' (.inl e) K.flat hs
+          · exact N.moves name p y m g r g' (.inr e) K.flat hs
+          · subst e; exact N.slides p y m g r g' K.flat hs
         refine wrote_all hT P K (k.widen (W' := [(p.toNat, hi)]) fun w hw => ?_) fun w hw => ?_
         · cases List.mem_singleton.1 hw; exact ⟨_, List.mem_singleton_self _, by dsimp only; have := im.2; omega⟩
         · cases List.mem_singleton.1 hw; exact one (List.mem_singleton_self _) hp
@@ -468,7 +472,7 @@ by
         obtain ⟨p, hp, ws, hw, rfl⟩ : ∃ p, a.val g = some p ∧ ∃ ws, vals g [b, c, o] = some ws ∧ p :: ws = vs := by
           simpa only [vals, Option.bind_eq_some_iff, Option.map_eq_some_iff] using hv
         obtain ⟨y, m, q, hy, hm, hq, rfl⟩ := vals3 hw
-        refine wrote_all hT P K (N.compare p y m q g r g' K.flat hs) fun w hw => ?_
+        refine wrote_all hT P K (N.compares p y m q g r g' K.flat hs) fun w hw => ?_
         cases List.mem_singleton.1 hw; exact one (List.mem_singleton_self _) hq
       · cases h
     · split at h
@@ -481,11 +485,11 @@ by
           obtain ⟨a, b, c, rfl⟩ : ∃ a b c, vs = [a, b, c] := by
             match vs, lv with
             | [a, b, c], _ => exact ⟨a, b, c, rfl⟩
-          exact wrote_all hT P K (N.point a b c g r g' K.flat hs) fun w hw => by cases hw
+          exact wrote_all hT P K (N.points a b c g r g' K.flat hs) fun w hw => by cases hw
         · cases h
       · simp only [Option.bind_eq_some_iff] at h
         obtain ⟨ps, hps, h⟩ := h
-        refine wrote_all hT P K (N.tidy.tidy name vs ps g r g' K.flat hps hs) fun w hw => ?_
+        refine wrote_all hT P K (N.tidy name vs ps g r g' K.flat hps hs) fun w hw => ?_
         obtain ⟨⟨i, n⟩, hi, rfl⟩ := List.mem_map.1 hw
         obtain ⟨⟨e, m⟩, hm, ei⟩ := mapM_mem h _ hi
         simp only [Option.map_eq_some_iff, Prod.mk.injEq] at ei
@@ -623,7 +627,7 @@ theorem within_ok {S : Runtime} {fs : List Stm} (hT : T.good = true) (P : Placed
   | _ => intro h; cases h
 
 /-- **A run of such a text writes where it may**, whatever functions of its kind it calls. -/
-theorem safe_ok {S : Runtime} {fs : List Stm} (N : Neat S) (hT : T.good = true) (P : Placed C len head) {F : Nat → Bool}
+theorem safe_ok {S : Runtime} {fs : List Stm} (N : Tidy' S) (hT : T.good = true) (P : Placed C len head) {F : Nat → Bool}
     (hF : ∀ f, F f = true → ∃ b, fs[f]? = some b ∧ (b.safe T head low F = true ∨
       ∀ n d g g', Known_ T C len g → b.eval S fs n d g = .ok g' → Known_ T C len g' ∧ Keeps (owns C len low) g g')) :
     ∀ (n d : Nat) (s : Stm), s.safe T head low F = true → ∀ {g g' : GuestMem}, Known_ T C len g → s.eval S fs n d g = .ok g' → Known_ T C len g' ∧ Keeps (owns C len low) g g'
@@ -711,9 +715,9 @@ theorem safe_ok {S : Runtime} {fs : List Stm} (N : Neat S) (hT : T.good = true) 
               have eh : heapEnd = 0x300008000 := rfl
               have k : Keeps [((UInt64.ofNat (C + aData + headLen + vo.toNat)).toNat, vn.toNat)] m g' := by
                 rcases nm with e | e | e
-                · exact N.tidy.moves name _ y vn m r g' (.inl e) K.flat hs
-                · exact N.tidy.moves name _ y vn m r g' (.inr e) K.flat hs
-                · subst e; exact N.move _ y vn m r g' K.flat hs
+                · exact N.moves name _ y vn m r g' (.inl e) K.flat hs
+                · exact N.moves name _ y vn m r g' (.inr e) K.flat hs
+                · subst e; exact N.slides _ y vn m r g' K.flat hs
               rw [lit_toNat (by omega)] at k
               refine kept_by hT P K k fun x hx => ?_
               cases List.mem_singleton.1 hx

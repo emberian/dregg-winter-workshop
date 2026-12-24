@@ -422,6 +422,10 @@ theorem run_tidy : Tidy' (c.run I) := by
       · have := (write_ok F h).1
         rwa [bytesAt_length] at this
       · cases h
+  -- This chain has none of these.
+  · intro a b n g r g' _ h; obtain ⟨-, -, h⟩ := run_some h; cases h
+  · intro a b n o g r g' _ h; obtain ⟨-, -, h⟩ := run_some h; cases h
+  · intro a b c' g r g' _ h; obtain ⟨-, -, h⟩ := run_some h; cases h
 
 /-- **Its hash is one function.** -/
 theorem run_hashes : Hashes (c.run I) c.hash := by

@@ -91,7 +91,7 @@ def stops : Stm := .all [stuckBlocks, zero (8 * 19) claims (hw hStuck), setHd hP
 def go : Stm :=
   let p (i : Nat) : Test := eq (at_ gPhase) (lit i)
   .all [
-    need 860 [eq (at_ countAt) 2, eq (at_ countAt) 3], must 861 (eq ixl 5), opened, must 862 (ne (hd hPhase) (lit pIdle)), put pgAt 0,
+    opened, need 860 [eq (at_ countAt) 2, eq (at_ countAt) 3], must 861 (eq ixl 5), must 862 (ne (hd hPhase) (lit pIdle)), put pgAt 0,
     .unless (eq (at_ countAt) 2) <| .all [
       sealedProgram (acct 2), put gFound 0,
       .all ((List.range maxPrograms).map fun i => .unless (le (hd hPrograms) (lit i)) <| .unless (ne (keyDiff (acct 2) claims (aData + vkDigest) (hw (hSealed + 4 * i))) 0) <| put gFound 1), must 863 (eq (at_ gFound) 1)],
@@ -142,7 +142,7 @@ def stuck : Stm :=
   let n (i : Nat) : Nat := kNew + 8 * i
   let is (i : Nat) (s : Stm) : Stm := when (eq (at_ kWhy) (lit i)) s
   .all [
-    must 872 (eq (at_ countAt) 2), must 873 (le 210 ixl), opened, idle,
+    opened, must 872 (eq (at_ countAt) 2), must 873 (le 210 ixl), idle,
     chain0, link_ (dat 1), link_ (dat 33), linkW (d 1) (d 2) 0 0, copy 32 (lit kLeaf) (lit gChain), chain0, link_ (lit kLeaf), link_ (dat 65), linkW (d 0) (d 3) (d 4) 0,
     put kWhy (w1 ixd 209), put kKind 1, is 6 (put kKind 2),
     put (n 0) 0, copy 32 (lit (n 1)) (lit gChain), copy 32 (lit (n 5)) (dat 1), copy 32 (lit (n 9)) (dat 137), copy 32 (lit (n 13)) (dat 177), put (n 17) (w8 ixd 169), put (n 18) (at_ kKind),
@@ -181,7 +181,7 @@ lamports go to the account that pays for the message. -/
 def openedPath : Stm :=
   let p := hp hImage
   .all [
-    must 894 (eq (at_ countAt) 2), must 895 (eq ixl (lit (1 + 32 * depth))), opened, must 896 (eq (hd hPhase) (lit pOpens)), must 897 (lt (hd hAt) (hd hImages)),
+    opened, must 894 (eq (at_ countAt) 2), must 895 (eq ixl (lit (1 + 32 * depth))), must 896 (eq (hd hPhase) (lit pOpens)), must 897 (lt (hd hAt) (hd hImages)),
     put mAt mem, put mLen (hd hMessage), .call fMsg, must 864 (eq (at_ gErr) 0), put eImg (imageAt (hd hAt)), put eKey (mKey (im eImg iIndex)), zero 32 (lit eOut_),
     .unless (ne (im eImg iThere) 1) <| .call fLeaf ++ must 898 (eq (at_ gErr) 0), copy 32 (lit kLeaf) (lit eOut_), put kPlace (w4 (at_ eKey)), from_ 1, climb, same 899 32 (lit kLeaf) (hp hAcc),
     setHd hAt (hd hAt + 1),

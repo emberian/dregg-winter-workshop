@@ -11,7 +11,7 @@ them (`Sponge.soaked`), and writes nothing but its own words. `framed_ok`: after
 its length: `dsig_field::keccak::digest50_framed`, whose rows are `TurboShake50Slab`.
 -/
 
-namespace SolanaLift.Vault
+namespace SolanaLift.Vault.Absorb
 open Trjitt Trjitt.Sbpf SolanaLift.Asm Kit Dsig.Compiler.SlabKeccak PanZk.Keccak.TurboShake50Slab Sponge PanZk.Zkvm PanZk.Zkvm.SolanaSquared.Book PanZk.Zkvm.SemVmRegionsEmit PanZk.Zkvm.HiddenSponge
 
 set_option autoImplicit false
@@ -122,7 +122,7 @@ theorem here_load {p : Nat} (h : wd g sPos = some (.ofNat p)) (w : MemWidth) : (
   rw [show (E.ld w here 0).val g = (here.val g).bind fun a => g.load w (a + off (.ofNat 0)) from rfl, here_val h, Option.bind_some, off_zero, UInt64.add_zero]
 
 /-- A byte is added at the state's byte `p`, which is `o` from where `e'` is. -/
-theorem byte_at {n d p A o : Nat} {pl e : E} {b : UInt8} (F : Flat g) (hp : p < 200) (ho : o < 32768) (at' : pl.val g = some (.ofNat A)) (same : A + o = lanes + p) (he : e.val g = some b.toUInt64)
+theorem byte_set {n d p A o : Nat} {pl e : E} {b : UInt8} (F : Flat g) (hp : p < 200) (ho : o < 32768) (at' : pl.val g = some (.ofNat A)) (same : A + o = lanes + p) (he : e.val g = some b.toUInt64)
     (h : (Stm.st .b1 pl o (.bin .xor (w1 pl o) e)).eval S fs (n + 1) d g = .ok g') : Added p [b] g g' ∧ Keeps [(lanes + p, 1)] g g' := by
   have cl : lanes = 12884903088 := rfl
   have h := Res.of_ok h
@@ -145,7 +145,7 @@ theorem byte_at {n d p A o : Nat} {pl e : E} {b : UInt8} (F : Flat g) (hp : p < 
 /-- A byte of the message is added. -/
 theorem byte_in {n d p : Nat} {e : E} {b : UInt8} (F : Flat g) (hp : p < 200) (pos : wd g sPos = some (.ofNat p)) (he : e.val g = some b.toUInt64)
     (h : (Stm.st .b1 here 0 (.bin .xor (w1 here) e)).eval S fs (n + 1) d g = .ok g') : Added p [b] g g' ∧ Keeps [(lanes + p, 1)] g g' :=
-  byte_at F hp (by decide) (here_val pos) rfl he h
+  byte_set F hp (by decide) (here_val pos) rfl he h
 
 /-- Eight bytes of it, at a multiple of eight. -/
 theorem word_in {n d p : Nat} {e : E} {a : UInt64} (F : Flat g) (hp : p + 8 ≤ 200) (pos : wd g sPos = some (.ofNat p)) (he : ∀ v, e.val g = some v → g.load .b8 a = some v)
@@ -440,6 +440,106 @@ theorem absorb_ok {n d fR fP l : Nat} {a : UInt64} {msg : List UInt8} (hr : fs[f
         exact Nat.pos_of_ne_zero fun e => ne (by rw [e])
       exact rounds_in hr hp (n + 1) F T from_ left this small away h
 
+/-! ### Where it writes, whatever it is given -/
+
+/-- **The function writes its own words alone, and stays in its block**, even where what it takes in is among them. -/
+theorem absorb_foot {d fR fP : Nat} (hr : fs[fR]? = some roundF) (hp : fs[fP]? = some (permuteF fR)) {n : Nat} {p : UInt64} (F : Flat g) (pos : wd g sPos = some p) (lt : p.toNat < 136)
+    (h : (absorbF fP).eval S fs n d g = .ok g') : Keeps hashWords g g' ∧ ∃ q, wd g' sPos = some q ∧ q.toNat < 136 := by
+  have cl : lanes = 12884903088 := rfl
+  have cp : sPos = 12884903536 := rfl
+  have cf : sFrom = 12884903544 := rfl
+  have cL : sLeft = 12884903552 := rfl
+  have cs : absorbF.sStep = 12884903560 := rfl
+  have wide : ∀ {u v : GuestMem} {o c : Nat}, Keeps [(o, c)] u v → lanes ≤ o → o + c ≤ lanes + 480 → Keeps hashWords u v := fun K h1 h2 =>
+    K.widen fun x hx => ⟨_, List.mem_singleton_self _, by cases List.mem_singleton.1 hx; dsimp only; omega⟩
+  have still : ∀ {u v : GuestMem} {q o c : Nat}, Flat u → Keeps [(o, c)] u v → q < 2 ^ 40 → q + 8 ≤ o ∨ o + c ≤ q → wd v q = wd u q := fun Fu K hq o =>
+    K.wd Fu (by omega) fun x hx => by cases List.mem_singleton.1 hx; dsimp only; omega
+  have one : ∀ {n : Nat} {p : UInt64} {g g' : GuestMem}, Flat g → wd g sPos = some p → p.toNat < 136 → (Stm.all (absorbRound fP)).eval S fs (n + 1) d g = .ok g' →
+      Keeps hashWords g g' ∧ ∃ q, wd g' sPos = some q ∧ q.toNat < 136 := fun {n p g g'} F pos lt h => by
+    obtain ⟨m1, h1, h⟩ := all_ok h
+    obtain ⟨m2, h2, h⟩ := all_ok h
+    obtain ⟨m3, h3, h⟩ := all_ok h
+    obtain ⟨m4, h4, h⟩ := all_ok h
+    obtain ⟨m5, h5, h⟩ := all_ok h
+    obtain ⟨m6, h6, h⟩ := all_ok h
+    obtain ⟨m7, h7, h8⟩ := all_ok h
+    have pn : p = .ofNat p.toNat := by simp
+    obtain ⟨K2, k, hk, room⟩ : Keeps [(lanes + 472, 8)] g m2 ∧ ∃ k, wd m2 absorbF.sStep = some (.ofNat k) ∧ (k = 1 ∨ k = 8 ∧ p.toNat % 8 = 0) := by
+      obtain ⟨v, hv, w1_, K1⟩ := put_word (by omega) F h1
+      cases hv
+      rcases unless_ok h2 with ⟨-, rfl⟩ | ⟨t1, h2⟩
+      · exact ⟨K1, 1, w1_, .inl rfl⟩
+      · rcases unless_ok h2 with ⟨-, rfl⟩ | ⟨-, h2⟩
+        · exact ⟨K1, 1, w1_, .inl rfl⟩
+        · obtain ⟨v, hv, w2, K2⟩ := put_word (by omega) K1.flat h2
+          cases hv
+          refine ⟨K1.trans K2, 8, w2, .inr ⟨rfl, ?_⟩⟩
+          obtain ⟨x, e1, e2⟩ := ne_false t1
+          cases e2
+          obtain ⟨a, b, ha, hb, e⟩ := E.bin_some e1
+          rw [at_val, still F K1 (by omega) (by omega), pos, pn] at ha; cases ha; cases hb
+          exact small_and7 (by omega) e.symm
+    have pos2 : wd m2 sPos = some (.ofNat p.toNat) := (still F K2 (by omega) (by omega)).trans (pos.trans (congrArg some pn))
+    have st : ∀ {u v : GuestMem} {w : MemWidth} {e : E}, Flat u → wd u sPos = some (.ofNat p.toNat) → (Stm.st w here 0 e).eval S fs (n + 1) d u = .ok v → Keeps [(lanes + p.toNat, 8)] u v := fun {u v w e} Fu hu h => by
+      have h := Res.of_ok h
+      simp only [here_val hu, Option.bind_some, Option.bind_eq_some_iff] at h
+      obtain ⟨x, -, h⟩ := h
+      rw [off_zero, UInt64.add_zero] at h
+      refine (store_keeps Fu h).widen fun x hx => ⟨_, List.mem_singleton_self _, ?_⟩
+      cases List.mem_singleton.1 hx
+      have := size_pos w
+      rw [lit_toNat (by omega)]; dsimp only; omega
+    have K3 : Keeps [(lanes + p.toNat, 8)] m2 m3 := by
+      rcases unless_ok h3 with ⟨-, rfl⟩ | ⟨-, h3⟩
+      · exact .refl K2.flat
+      · exact st K2.flat pos2 h3
+    have pos3 := (still K2.flat K3 (q := sPos) (by omega) (by omega)).trans pos2
+    have K4 : Keeps [(lanes + p.toNat, 8)] m3 m4 := by
+      rcases unless_ok h4 with ⟨-, rfl⟩ | ⟨-, h4⟩
+      · exact .refl K3.flat
+      · exact st K3.flat pos3 h4
+    obtain ⟨v5, -, -, K5⟩ := put_word (by omega) K4.flat h5
+    obtain ⟨v6, -, -, K6⟩ := put_word (by omega) K5.flat h6
+    have pos6 : wd m6 sPos = some (.ofNat p.toNat) :=
+      (still K5.flat K6 (by omega) (by omega)).trans ((still K4.flat K5 (by omega) (by omega)).trans ((still K3.flat K4 (by omega) (by omega)).trans pos3))
+    have k6 : wd m6 absorbF.sStep = some (.ofNat k) :=
+      (still K5.flat K6 (by omega) (by omega)).trans ((still K4.flat K5 (by omega) (by omega)).trans ((still K3.flat K4 (by omega) (by omega)).trans ((still K2.flat K3 (by omega) (by omega)).trans hk)))
+    obtain ⟨v7, e7, pos7, K7⟩ := put_word (by omega) K6.flat h7
+    obtain ⟨x, y, a1, a2, rfl⟩ := E.bin_some e7
+    rw [at_val, pos6] at a1; rw [at_val, k6] at a2; cases a1; cases a2
+    have pos7 : wd m7 sPos = some (.ofNat (p.toNat + k)) := pos7.trans (congrArg some (ofNat_add _ _))
+    have Kall : Keeps hashWords g m7 := (((((wide K2 (by omega) (by omega)).trans (wide K3 (by omega) (by omega))).trans (wide K4 (by omega) (by omega))).trans (wide K5 (by omega) (by omega))).trans
+      (wide K6 (by omega) (by omega))).trans (wide K7 (by omega) (by omega))
+    rcases unless_ok h8 with ⟨t, rfl⟩ | ⟨-, h8⟩
+    · obtain ⟨x, y, e1, e2, ne⟩ := ne_held t
+      rw [at_val, pos7] at e1; cases e1; cases e2
+      have : p.toNat + k ≠ 136 := fun e => ne (by rw [e]; rfl)
+      exact ⟨Kall, _, pos7, by rw [lit_toNat (by omega)]; omega⟩
+    · obtain ⟨m8, h8, h9⟩ := Res.bind_ok h8
+      obtain ⟨-, K8⟩ := permute_ok hr K7.flat (called_ok hp h8)
+      obtain ⟨v9, e9, pos9, K9⟩ := put_word (by omega) K8.flat h9
+      cases e9
+      exact ⟨(Kall.trans (wide K8 (by omega) (by omega))).trans (wide K9 (by omega) (by omega)), _, pos9, by decide⟩
+  have loop : ∀ (n : Nat) {p : UInt64} {g g' : GuestMem}, Flat g → wd g sPos = some p → p.toNat < 136 → (Stm.loop (.all (absorbRound fP)) (Kit.ne (at_ sLeft) 0)).eval S fs n d g = .ok g' →
+      Keeps hashWords g g' ∧ ∃ q, wd g' sPos = some q ∧ q.toNat < 136 := fun n => by
+    induction n with
+    | zero => intro _ _ _ _ _ _ h; cases h
+    | succ n ih =>
+      intro p g g' F pos lt h
+      obtain ⟨m, h1, h2⟩ := Res.bind_ok h
+      obtain ⟨K1, q, pq, lq⟩ := one F pos lt h1
+      split at h2
+      · cases h2
+      · obtain ⟨K2, r⟩ := ih K1.flat pq lq h2; exact ⟨K1.trans K2, r⟩
+      · cases h2; exact ⟨K1, q, pq, lq⟩
+  cases n with
+  | zero => cases h
+  | succ n =>
+    rw [absorbF_is] at h
+    rcases unless_ok h with ⟨-, rfl⟩ | ⟨-, h⟩
+    · exact ⟨.refl F, p, pos, lt⟩
+    · exact loop (n + 1) F pos lt h
+
 /-! ## A framed hash -/
 
 /-- All words that the hash of a framed message writes: its own, a length, and a name of at most 32 bytes. -/
@@ -619,7 +719,7 @@ theorem finish_ok {n d fR fP : Nat} {msg : List UInt8} (hr : fs[fR]? = some roun
   obtain ⟨m1, h1, h⟩ := all_ok h
   obtain ⟨m2, h2, h3⟩ := all_ok h
   obtain ⟨A1, K1⟩ := byte_in (b := 0x1F) F (by omega) T.pos rfl h1
-  obtain ⟨A2, K2⟩ := byte_at (p := 135) (A := lanes) (o := rate - 1) (pl := lit lanes) (b := 0x80) K1.flat (by decide) (by decide) rfl rfl rfl h2
+  obtain ⟨A2, K2⟩ := byte_set (p := 135) (A := lanes) (o := rate - 1) (pl := lit lanes) (b := 0x80) K1.flat (by decide) (by decide) rfl rfl rfl h2
   obtain ⟨L3, K3⟩ := permute_ok hr K2.flat (called_ok hp h3)
   have wide : ∀ {u v : GuestMem} {o c : Nat}, Keeps [(o, c)] u v → lanes ≤ o → o + c ≤ lanes + 480 → Keeps hashWords u v := fun K h1 h2 =>
     K.widen fun x hx => ⟨_, List.mem_singleton_self _, by cases List.mem_singleton.1 hx; dsimp only; omega⟩
@@ -650,5 +750,5 @@ theorem finish_ok {n d fR fP : Nat} {msg : List UInt8} (hr : fs[fR]? = some roun
   · simp
 
 end
-#assert_std_axioms absorb_ok part_ok begin_ok finish_ok
-end SolanaLift.Vault
+#assert_std_axioms absorb_ok absorb_foot part_ok begin_ok finish_ok
+end SolanaLift.Vault.Absorb

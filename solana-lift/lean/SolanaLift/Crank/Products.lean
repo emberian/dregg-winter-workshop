@@ -1,32 +1,26 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
-import SolanaLift.Crank.Program
+import SolanaLift.Vault.NodeProgram
 import SolanaLift.Asm.Machine
 
 /-!
 # The products of the program in the file
 
-`build_is`: what `build` writes is the program `codes`, and in a machine that has its read-only data the tables are those that a product needs. `product_is`: the function of the product in it leaves the
+The check is a part of the node's program (`Vault.NodeProgram`). `build_is`: what `build` writes is the program `codes`, and in a machine that has its read-only data the tables are those that a product needs. `product_is`: the function of the product in it leaves the
 product in `GF(2^192)`.
 -/
 
 namespace SolanaLift.Crank
-open Trjitt Trjitt.Sbpf SolanaLift.Asm Dsig.BinField Dsig.Piop
+open Trjitt Trjitt.Sbpf SolanaLift.Asm Dsig.BinField Dsig.Piop SolanaLift.Vault.Node
 
 set_option autoImplicit false
 
 theorem at_fn {i : Nat} {f : Fn} (h : functions[i]? = some f) : codes[i]? = some (f.code i) := by
   unfold codes; rw [List.getElem?_mapIdx, h]; rfl
 
-/-- The functions of the check are after the entry and those of the vault. -/
-theorem at_part {j : Nat} {x : Nat × Fn} (h : parts[j]? = some x) : functions[fCook + j]? = some x.2 := by
-  have n : ((main :: before).map Fn.stm).length = fCook := rfl
-  have l : j < (parts.map (·.2)).length := by rw [List.length_map]; exact (List.getElem?_eq_some_iff.1 h).1
-  unfold functions
-  rw [List.append_assoc, List.getElem?_append_right (by omega), n, Nat.add_sub_cancel_left, List.getElem?_append_left l, List.getElem?_map, h]; rfl
-
-theorem at_cook : codes[fCook]? = some Tower.cook := at_fn (f := .asm cookF) (at_part (j := 0) rfl)
-theorem at_mul : codes[fMul]? = some Tower.mul := at_fn (f := .asm mulF) (at_part (j := 1) rfl)
-theorem at_prod : codes[fProd]? = some (Tower.prod fCook fMul) := at_fn (f := .asm prodF) (at_part (j := 2) rfl)
+/-- The functions of a product have the numbers that they are called by. -/
+theorem at_cook : codes[fCook]? = some Tower.cook := at_fn (f := .asm cookF) rfl
+theorem at_mul : codes[fMul]? = some Tower.mul := at_fn (f := .asm mulF) rfl
+theorem at_prod : codes[fProd]? = some (Tower.prod fCook fMul) := at_fn (f := .asm prodF) rfl
 
 /-- The bytes of the first of three. -/
 theorem first_of (x y z : ByteArray) {a : Nat} (h : a < x.size) : (x ++ y ++ z).get! a = x.get! a := by
@@ -65,12 +59,21 @@ theorem build_is {out : Assembled} (h : build = .ok out) :
     out.prog.insns = (text codes).toArray ∧ out.image.rodata.data = tables.data ∧ ∀ g : GuestMem, Flat g → g.rodata.data = tables → Tower.TablesOk (memOf g).byte := by
   unfold build at h
   split at h
-  · rename_i t
-    have tc : Tower.tablesCheck Tower.tables = true := by
-      unfold tested at t
-      exact (Bool.and_eq_true_iff.1 (Bool.and_eq_true_iff.1 (Bool.and_eq_true_iff.1 t).1).1).1
-    exact ⟨(assembled h).1, (assembled h).2, fun g F e => tables_ok tc F e⟩
   · cases h
+  split at h
+  · cases h
+  split at h
+  · cases h
+  rename_i t
+  split at h
+  · cases h
+  split at h
+  · cases h
+  have tc : Tower.tablesCheck Tower.tables = true := by
+    have t : tablesTested = true := by simpa using t
+    unfold tablesTested at t
+    exact (Bool.and_eq_true_iff.1 t).1
+  exact ⟨(assembled h).1, (assembled h).2, fun g F e => tables_ok tc F e⟩
 
 /-- **A product of the check**: the function `fProd` of the program leaves at `r3` the product in `GF(2^192)` of the values at `r1` and `r2`, in at most 787 units, and changes only its frames and those three
 words. -/

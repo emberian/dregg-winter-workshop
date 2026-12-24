@@ -63,7 +63,7 @@ nothing twice.
 
 `handlers` is the program's table, and `the_table_is_whole` is decided over it, so an instruction that is added there and nowhere else fails the file. Twenty-one instructions have a vault. `OPEN` begins one
 (`open_port`), and each of the other twenty has a theorem (`every_handler`): from true records a run is one move of the model, or none, and leaves all the vault's records true (`Kept`). Three have none
-(`ProgramLife`). Each says what its run did to every account that it was given (`Vault/Foot`, `Did`), and that is enough for the records of every other vault (`did_spares`).
+(`ProgramLife`), and fourteen are on an account of claims, in which L1 establishes what a batch's proof leaves to be claimed (`Shown.handled`, `Shown.handled_foot`). Each says what its run did to every account that it was given (`Vault/Foot`, `Did`), and that is enough for the records of every other vault (`did_spares`).
 
 Nothing is taken for granted of what a record or a check says. A handler is run on symbols to its end (`Vault/Sweep`), through its loops, writes at an index and accounts of a size that is not known before, and
 `sweep_sound` says that the machine's memory is one of the states that the run comes to. Whoever sends an instruction may give one account twice: the run is made for every way in which those that the handler writes
@@ -169,9 +169,10 @@ hand over the definitions, and the handlers' by running the program's text on sy
   last proof: only the Rust program built with `last-proof` has that. How a batch's proof is checked on Devnet (`CHECK_OPEN`/`WRITE`/`CRANK`, `SolanaLift.Crank`) is in `Vault/NodeProgram` alone, and is compared there; that a check
   which came to its end says what the key's program says of the proof (`Crank.Meaning.Good`) is a definition and no theorem yet. Its instructions that Lean does not have are `INVOKE`, `READ`, `RUN_*`,
   the claims on notes (`CLAIMS_NOTES`,
-  `CLAIMS_NOTES_GO`, `CLAIMS_SPENT`, `CLAIMS_POOL`), `MOVER` and those of tokens. The other `CLAIMS_*` are written (`SolanaLift.Shown`) and are in `Vault/NodeProgram` too: their functions, the interpreter of a program's
-  bytecode among them, write only the heap and the claims account behind its name (`Shown.parts_safe`, `safe_ok`). That such an account has the digest of what `L1Claims.Call.finds` says is tested against the Rust program
-  and not proved. `STAKER_*` and `CERTIFY` are written (`Vault/Stakers`) and only in `Vault/NodeProgram`, of which no theorem speaks as a whole.
+  `CLAIMS_NOTES_GO`, `CLAIMS_SPENT`, `CLAIMS_POOL`), `MOVER` and those of tokens. The other `CLAIMS_*` are written (`SolanaLift.Shown`), and all of them but `CLAIMS_PROGRAM` are among
+  the instructions of `the_closed_world`: whatever is sent, a run of one, the interpreter of a program's bytecode among them, writes the heap and the claims account behind its name and leaves every other account as it was
+  (`Shown.handled_foot`). That no other instruction writes an account of claims is not said by a theorem. What such an account means is not proved: that its digest is that of what `L1Claims.Call.finds` says is tested against the Rust program.
+  The first piece of that is there: the hash of a framed message that the handlers compute is TurboSHAKE256 of its bytes (`Vault/AbsorbSound`). `STAKER_*` and `CERTIFY` are written (`Vault/Stakers`) and only in `Vault/NodeProgram`, of which no theorem speaks as a whole.
 * **The runtime under the emitted program**: that its calls do what `SystemDoes`, `Tidy'` and `Hashes` say, and that what else happens on Solana is what `Life.other` allows. Of a transaction that does not name the
   program the second is a theorem (`Whole.left_alone_laid`, from `Svm.SlotBank.commit_foreign`): its accounts keep their data and owner and have no less. Of what happens in a transaction beside the program's own run, and
   at the end of a slot, it is not proved.

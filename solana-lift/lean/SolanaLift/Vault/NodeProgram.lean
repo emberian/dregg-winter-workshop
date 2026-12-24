@@ -48,28 +48,32 @@ def renumberedFn (f : Nat → Nat) : Fn → Fn
   | .stm s => .stm (renumbered f s)
   | .asm c => .asm (renumberedCode f c)
 
-/-- Instructions with the functions that they share, which call those numbers from `fHandlers` on, and the vault's own below. -/
+/-- Instructions with the functions that they share, which call those by the numbers from `base` on, and the vault's own below. -/
 structure Module where
+  base : Nat := fShared
   functions : List Fn
   instructions : List (Nat × Stm)
 
 /-- One whose functions are statements. -/
-def Module.of (functions : List Stm) (instructions : List (Nat × Stm)) : Module := ⟨functions.map .stm, instructions⟩
+def Module.of (functions : List Stm) (instructions : List (Nat × Stm)) : Module := ⟨fShared, functions.map .stm, instructions⟩
+/-- Instructions that call the vault's own functions alone, those of the claims among them. -/
+def Module.alone (instructions : List (Nat × Stm)) : Module := ⟨fHandlers, [], instructions⟩
 
 def Module.moved (m : Module) (by_ : Nat) : Module :=
-  let f (n : Nat) : Nat := if n < fHandlers then n else n + by_
-  ⟨m.functions.map (renumberedFn f), m.instructions.map fun (op, s) => (op, renumbered f s)⟩
+  let f (n : Nat) : Nat := if n < m.base then n else fHandlers + by_ + (n - m.base)
+  ⟨fHandlers + by_, m.functions.map (renumberedFn f), m.instructions.map fun (op, s) => (op, renumbered f s)⟩
 
 /-- The modules one after another. Of two instructions with one opcode the later stands. -/
 def joined (l : List Module) : Module :=
   l.foldl (fun all m =>
     let m := m.moved all.functions.length
-    ⟨all.functions ++ m.functions, (all.instructions.filter fun x => !(m.instructions.map (·.1)).contains x.1) ++ m.instructions⟩) ⟨[], []⟩
+    ⟨fHandlers, all.functions ++ m.functions, (all.instructions.filter fun x => !(m.instructions.map (·.1)).contains x.1) ++ m.instructions⟩) (.alone [])
 
-def modules : List Module := [.of [] Vault.handlers, .of Stakers.functions Stakers.instructions, .of Out.parts [(Life.opEscape, Out.escape), (Out.opUnmade, Out.unmade), (Out.opBelow, Out.below)],
-  .of [] Written.instructions, .of [] Consent.instructions, .of Shown.functions Shown.instructions, ⟨Crank.parts.map (·.2), Crank.handlers⟩]
+def modules : List Module := [.alone Vault.handlers, ⟨fHandlers, Crank.parts.map (·.2), Crank.handlers⟩, .of Stakers.functions Stakers.instructions, .of Out.parts [(Life.opEscape, Out.escape), (Out.opUnmade, Out.unmade), (Out.opBelow, Out.below)],
+  .alone Written.instructions, .alone Consent.instructions, .alone Shown.others]
 
-example : Shown.fBase = fHandlers ∧ Crank.fCook = fHandlers := ⟨rfl, rfl⟩
+/-- The check comes first after the vault, so its functions have the numbers that they are written with. -/
+example : Crank.fCook = fHandlers := rfl
 
 def all : Module := joined modules
 

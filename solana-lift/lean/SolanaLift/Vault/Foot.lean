@@ -5,7 +5,8 @@ import SolanaLift.Vault.Accounts
 # What a run did to each account that it was given
 
 `Did` is all that anybody else's books have to know of a handler's run, of one account: it is as it was and has no less, or nothing was in it (`left`); it was this program's under a name, and still is or is
-nobody's now (`kept`); it was nobody's and was made under a name (`made`); of these two a vault's record has no less than it had, and one that was made has lamports; or it was given to this program, or by it, and has no data (`given`, `back`); or it became a check (`check`).
+nobody's now (`kept`); it was nobody's and was made under a name (`made`); of these two a vault's record has no less than it had, and one that was made has lamports; or it was given to this program, or by it, and has no data (`given`, `back`); or it became a check (`check`), or an account of claims
+(`claims`).
 A name of a vault's record comes with the vault: `AtName`.
 
 `foot_after` reads that off the last state of a handler, for all accounts of the transaction, by a check that is decided (`tidy`). `Setting` is what the runtime does for a run.
@@ -39,6 +40,7 @@ inductive Did (x y : Acc) : Prop where
   | given (signed : ∃ s, x.g.load .b1 (.ofNat (x.a + aSigner)) = some s ∧ s ≠ 0) (none_ : y.len = 0)
   | back (own : x.own I) (none_ : x.len = 0) (after : y.nobodys ∨ y.len = 0)
   | check (own : x.own I) (zero : x.w 0 = some 0) (own' : y.own I) (tag : y.w 0 = some Settle.checkTag) (told : T y)
+  | claims (own : x.own I) (zero : x.w 0 = some 0) (own' : y.own I) (tag : y.w 0 = some Settle.claimsTag)
 end
 
 /-- What the runtime does for a run from `g` to `g'`; the vault is account `v`. -/
@@ -64,7 +66,7 @@ def Foot (S : Runtime) (T : Acc → Prop) (g g' : GuestMem) (c : Nat) (A : Nat �
 
 def kinds : List Kind := [.entry, .batch, .places, .went]
 /-- The names of this program's records that are at none of a vault's numbered addresses. -/
-def otherNames : List UInt64 := [vaultTag_, Settle.checkTag, shellTag]
+def otherNames : List UInt64 := [vaultTag_, Settle.checkTag, shellTag, Settle.claimsTag]
 /-- Those that a handler makes at such an address. -/
 def strangeNames : List UInt64 := [Kit.word "JSP2REV1", shellTag]
 
@@ -77,6 +79,8 @@ theorem tags_apart (t u : Kind) (e : Kit.word t.tag = Kit.word u.tag) : t = u :=
   · exact of_decide_eq_true h
   · exact absurd e (bne_iff_ne.1 h)
 theorem others_apart : vaultTag_ ≠ Settle.checkTag ∧ vaultTag_ ≠ shellTag ∧ Settle.checkTag ≠ shellTag ∧ Kit.word "JSP2REV1" ≠ vaultTag_ ∧ Kit.word "JSP2REV1" ≠ Settle.checkTag := by decide +kernel
+
+theorem claims_apart : Settle.claimsTag ≠ vaultTag_ ∧ Settle.claimsTag ≠ Settle.checkTag := by decide +kernel
 
 /-- Such a name is of no kind of record. -/
 theorem unkind {p : Kind → Prop} {u : UInt64} (h : u ∈ 0 :: otherNames ++ strangeNames) (t : Kind) (e : u = Kit.word t.tag) : p t := absurd e.symm (names_apart t u h)

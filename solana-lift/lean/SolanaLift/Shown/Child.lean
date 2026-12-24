@@ -83,7 +83,7 @@ def show_ : Stm :=
   let below : E := acct 3
   let st (j : Nat) : E := check + lit (Settle.bw j)
   .all [
-    need 901 [eq (at_ countAt) 3, eq (at_ countAt) 4], must 902 (eq ixl 5), opened, idle, finished,
+    opened, need 901 [eq (at_ countAt) 3, eq (at_ countAt) 4], must 902 (eq ixl 5), idle, finished,
     .unless (eq (at_ countAt) 3) <| .all [owned 903 below, must 903 (ne below claims), must 904 (.mk .ge (w8 below aLen) (lit headLen))],
     -- The lists, one after another, to the end of what is told.
     put zT mem, put zLen (w4 ixd 1), must 905 (le (at_ zLen) memLen), must 906 (le (lit nLists) (at_ zLen)), must 906 (le 1 (many 0)), must 906 (le (many 0) (lit mostKeys)), must 906 (le 1 (many 1)),

@@ -397,7 +397,7 @@ theorem Stack.keep {s t : St} {F : Nat} (K : Stack s F) (f : t.reg Asm.fp = s.re
 theorem prod_call {d F A B C : Nat} {t : St} {Q : Nat → St → Prop} (K : Stack t F) (h1 : t.reg r1 = .ofNat A) (h2 : t.reg r2 = .ofNat B) (h3 : t.reg r3 = .ofNat C)
     (pa : heap ≤ A ∧ A + 24 < 2 ^ 41 ∧ t.mem.reads (.ofNat A) 24) (pb : heap ≤ B ∧ B + 24 < 2 ^ 41 ∧ t.mem.reads (.ofNat B) 24) (pc : heap ≤ C ∧ C + 24 < 2 ^ 41 ∧ t.mem.writes (.ofNat C) 24)
     (q : ∀ n v, n ≤ 789 → valAt v.mem.byte (.ofNat C) = CommRingOps.mul (valAt t.mem.byte (.ofNat A)) (valAt t.mem.byte (.ofNat B)) → (∀ x : UInt64, heap ≤ x.toNat → ¬ (x - .ofNat C < 24) → v.mem.byte x = t.mem.byte x) →
-      v.mem.rd = t.mem.rd → v.mem.wr = t.mem.wr → (∀ z, 6 ≤ z ∧ z ≤ 10 → v.reg z = t.reg z) → Q n v) : callsOf codes (d + 2) fProd t Q := by
+      v.mem.rd = t.mem.rd → v.mem.wr = t.mem.wr → (∀ z, 6 ≤ z ∧ z ≤ 10 → v.reg z = t.reg z) → Q n v) : callsOf Vault.Node.codes (d + 2) fProd t Q := by
   have room := K.room
   have h0 : heap = 0x300000000 := rfl
   have ef : (t.enter.reg Asm.fp).toNat = F + 4096 := by rw [enter_fp, K.fp, UInt64.toNat_add, lit_toNat (by omega)]; show (F + 4096) % _ = _; omega
@@ -434,7 +434,7 @@ theorem prod_call {d F A B C : Nat} {t : St} {Q : Nat → St → Prop} (K : Stac
       rw [e1]; exact ⟨out1 (by omega), out2 (by omega)⟩
     · have := adds (a := t.enter.reg r2) (n := 24) (by rw [e2, lit_toNat (by omega)]; omega) (l24 hi); rw [e2, lit_toNat (by omega)] at this
       rw [e2]; exact ⟨out1 (by omega), out2 (by omega)⟩
-  obtain ⟨n, v, X, b, hv, rd, wr, kept, -⟩ := Tower.prod_exec codes d fCook fMul at_cook at_mul t.enter P
+  obtain ⟨n, v, X, b, hv, rd, wr, kept, -⟩ := Tower.prod_exec Vault.Node.codes d fCook fMul at_cook at_mul t.enter P
   rw [e1, e2, e3, em] at hv
   rw [e3, em] at kept
   refine ⟨n + 2, t.leave v, .call at_prod X, q _ _ (by omega) (by rw [leave_mem]; exact hv) (fun x hx nc => by rw [leave_mem]; exact kept x (out1 (by omega)) (out2 (by omega)) nc) (by rw [leave_mem, rd, em]) (by rw [leave_mem, wr, em])
@@ -453,7 +453,7 @@ theorem writes_three {m : Mem} {A : Nat} (hA : A + 24 < 2 ^ 63) (h : ∀ k, k < 
 /-- **`MUL`: the register `c` is the product of `a` and `b`**, in at most 826 units of the 1,300 that it charges. -/
 theorem mul_does {d F : Nat} {s : St} {Q : Post} {O E R N L a b c : Nat} (H : Stand s O E R N L) (K : Stack s F) (ha : unitAt s O 2 = .ofNat a) (hb : unitAt s O 3 = .ofNat b) (hc : unitAt s O 1 = .ofNat c)
     (la : a < N) (lb : b < N) (lc : c < N) (fit : O + 2 * 4 ≤ E) (enough : pMul ≤ L)
-    (q : ∀ n t, n ≤ 826 → Left s t O R L 4 pMul c (CommRingOps.mul (val s R a) (val s R b)) → Q n (.on t)) : wp (callsOf codes (d + 2)) (ended mulH) s Q := by
+    (q : ∀ n t, n ≤ 826 → Left s t O R L 4 pMul c (CommRingOps.mul (val s R a) (val s R b)) → Q n (.on t)) : wp (callsOf Vault.Node.codes (d + 2)) (ended mulH) s Q := by
   have few := H.few; have low := H.low
   have i0 : input = 17179869184 := rfl
   have h0 : heap = 12884901888 := rfl

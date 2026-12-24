@@ -52,7 +52,11 @@ def foreign : Stm := setHd hForeign (hd hForeign + 1)
 /-- It is one of claims, of the one who signs. -/
 def isClaims : Stm := .all [
   owned 700 claims, signer 701 (at_ gPayer), must 702 (.mk .ge (w8 claims aLen) (lit (headLen + messageLen))), must 703 (eq (hd 0) (.lit tag)), same 704 32 claims (at_ gPayer) (hw hPayer) aKey]
-def opened : Stm := .all [zero 32 (lit gZero), put gPayer (acct 0), put gClaims (acct 1), isClaims]
+/-- Words that have a place in the head, or none, all the while that a message is carried out (`Kept.pointer`): so far from `g`. They have none yet. -/
+def pointers : List Nat := [4808, 4896, 4496, 5472, 5768, 5376, 5392, 6960, 4688]
+/-- What an instruction on the account begins with: account 0 signs, account 1 is of claims and is that one's. -/
+def opened : Stm := .all [
+  must 706 (le 2 (at_ countAt)), zero 32 (lit gZero), put gPayer (acct 0), put gClaims (acct 1), put sPos 0, .all (pointers.map fun o => put (g + o) 0), isClaims]
 def idle : Stm := must 705 (eq (hd hPhase) (lit pIdle))
 
 /-- Where the data goes on. What is read is inside it. -/
@@ -119,11 +123,9 @@ def beginTerms : Stm := .all <| [
 
 def checkerLen := 8 * (4 + 6 + ids)
 
-/-- Accounts: payer (signer), the vault, the account of claims, new and of any bytes, and the records of the ledger's programs. Data: stack, heap, the step book's digest, then what the ledger is
-(`claim_run::open`). -/
-def open_ : Stm := .all [
-  must 720 (le 3 (at_ countAt)), zero 32 (lit gZero), put gPayer (acct 0), put gClaims (acct 2), signer 721 (at_ gPayer), owned 722 claims, must 723 (.mk .ge (w8 claims aLen) (lit (headLen + messageLen))),
-  must 724 (eq (hd 0) 0), fillZero (hp 0) (lit headLen), put kRecs (at_ countAt - 3),
+/-- What an account of claims is opened with, but its name. -/
+def openBody : Stm := .all [
+  fillZero (hp 0) (lit headLen), put kRecs (at_ countAt - 3),
   from_ 1, has 714 (4 + 4 + 48 + 1), put kStack (w4 (at_ gFrom)), put kHeap (w4 (at_ gFrom) 4), put kBook (at_ gFrom + 8), pass 56,
   must 725 (eq (.bin .and (.bin .or (at_ kStack) (at_ kHeap)) 7) 0), must 725 (le (at_ kStack) (lit maxStack)), must 725 (le (at_ kHeap) (lit maxHeap)),
   must 725 (le (lit messageLen + at_ kStack + at_ kHeap) memLen),
@@ -138,14 +140,21 @@ def open_ : Stm := .all [
     framedTo (lit kId) "solana-squared.step-floors/v1" [(lit kId, 50), (lit gDig, 50)] 50],
   must 714 (eq left_ 0),
   copy 32 claims (at_ gPayer) (hw hPayer) aKey, copy 32 claims (acct 1) (hw hVault) aKey, setHd hStack (at_ kStack), setHd hHeap (at_ kHeap),
-  framedTo (hp hInst) "solana-squared.step-instance/v1" [(lit kId, 50), (at_ kBook, 48)], setHd 0 (.lit tag)]
+  framedTo (hp hInst) "solana-squared.step-instance/v1" [(lit kId, 50), (at_ kBook, 48)]]
+/-- What is asked of the accounts first. -/
+def openStart : Stm := .all [
+  must 720 (le 3 (at_ countAt)), zero 32 (lit gZero), put gPayer (acct 0), put gClaims (acct 2), put sPos 0, .all (pointers.map fun o => put (g + o) 0),
+  signer 721 (at_ gPayer), owned 722 claims, must 723 (.mk .ge (w8 claims aLen) (lit (headLen + messageLen))), must 724 (eq (hd 0) 0)]
+/-- Accounts: payer (signer), the vault, the account of claims, new and of any bytes, and the records of the ledger's programs. Data: stack, heap, the step book's digest, then what the ledger is
+(`claim_run::open`). -/
+def open_ : Stm := .seq (.seq openStart openBody) (setHd 0 (.lit tag))
 
 /-- Data: where in the memory, then bytes. -/
 def write : Stm := .all [
-  must 730 (eq (at_ countAt) 2), must 731 (lt 5 ixl), opened, idle,
+  opened, must 730 (eq (at_ countAt) 2), must 731 (lt 5 ixl), idle,
   intoBy Vault.sysMemcpy (w4 ixd 1) (dat 5) (ixl - 5)]
 
-def close_ : Stm := .all [must 733 (eq (at_ countAt) 2), must 734 (eq ixl 1), opened, close claims (at_ gPayer)]
+def close_ : Stm := .all [opened, must 733 (eq (at_ countAt) 2), must 734 (eq ixl 1), close claims (at_ gPayer)]
 
 /-! ## Signatures -/
 
@@ -342,7 +351,7 @@ def signedChain (owner : E) : Stm := .all [copy 32 (lit lMsg) (lit gChain), zero
 def leg : Stm :=
   let a := dat 35
   .all [
-    must 770 (eq (at_ countAt) 3), must 771 (le 171 ixl), opened, idle, from_ 171, must 772 (le (w1 ixd 2) 2),
+    opened, must 770 (eq (at_ countAt) 3), must 771 (le 171 ixl), idle, from_ 171, must 772 (le (w1 ixd 2) 2),
     when (eq (w1 ixd 2) 0) <| .all [must 773 (eq left_ 32), copy 32 (lit lBefore) (at_ gFrom), copy 32 (lit lCom) a 0 64, signerVk (dat 3)],
     .unless (eq (w1 ixd 2) 0) <| .all [
       has 773 66, put lFrom (w8 (at_ gFrom) 50), put lTo (w8 (at_ gFrom) 58), pass 66, cell (lit lBefore) (lit lFrom), cell (lit lCom) (lit lTo), same 774 32 (lit lCom) a 0 64,
@@ -374,7 +383,7 @@ def finished : Stm := .all [
 def proved : Stm :=
   let a := dat 1
   .all [
-    must 784 (eq (at_ countAt) 3), must 785 (eq ixl 201), opened, idle, finished,
+    opened, must 784 (eq (at_ countAt) 3), must 785 (eq ixl 201), idle, finished,
     legBlocks a (a + 64) (a + 120) (a + 152) (w8 a 184) (w8 a 192),
     same 786 32 check (lit gChain) (Settle.bw Settle.bPre),
     framedTo (lit gVk) "solana-squared.vk.book/v1" [(check + lit (Settle.cw Settle.kKey), 32)], same 787 32 (lit gVk) a 0 152, foreign, holds]
@@ -384,7 +393,7 @@ key is of besides. -/
 def consent : Stm :=
   let a := dat 35
   .all [
-    must 770 (eq (at_ countAt) 3), must 771 (le 107 ixl), opened, idle, from_ 107, must 772 (le (w1 ixd 2) 2),
+    opened, must 770 (eq (at_ countAt) 3), must 771 (le 107 ixl), idle, from_ 107, must 772 (le (w1 ixd 2) 2),
     when (eq (w1 ixd 2) 0) <| must 773 (eq left_ 0) ++ signerVk (dat 3),
     .unless (eq (w1 ixd 2) 0) <| must 773 (eq left_ 100),
     when (eq (w1 ixd 2) 1) <| programVk (dat 107) (dat 157) (dat 3),
@@ -396,7 +405,7 @@ def consent : Stm :=
 
 /-- Data: the digests of the program and the circuit, the owner. -/
 def floor : Stm := .all [
-  must 790 (eq (at_ countAt) 2), must 791 (eq ixl 133), opened, idle, programVk (dat 1) (dat 51) (dat 101), foreign, chain0, link_ (dat 1), link_ (lit gVk), linkW 5 0 0 0, holds]
+  opened, must 790 (eq (at_ countAt) 2), must 791 (eq ixl 133), idle, programVk (dat 1) (dat 51) (dat 101), foreign, chain0, link_ (dat 1), link_ (lit gVk), linkW 5 0 0 0, holds]
 
 /-! ### A treasury's floor
 
@@ -467,7 +476,7 @@ def number_ (n : E) : Stm := put nN n ++ .call fNumber
 
 /-- Keep the digest of a number. -/
 def number : Stm := .all [
-  must 792 (eq (at_ countAt) 2), must 793 (eq ixl 9), opened, idle, must 794 (eq (hd hFloors) 1), put nN (w8 ixd 1), put nIs 0, among (hp hKept) (hd hKeptN),
+  opened, must 792 (eq (at_ countAt) 2), must 793 (eq ixl 9), idle, must 794 (eq (hd hFloors) 1), put nN (w8 ixd 1), put nIs 0, among (hp hKept) (hd hKeptN),
   .unless (eq (at_ nIs) 1) <|
     let e : E := hp hKept + .bin .and (hd hKeptN) 3 * 40
     .all [.call fBits, .st .b8 e 0 (at_ nN), copy 32 e (lit nOut) 8, setHd hKeptN (hd hKeptN + 1)]]
@@ -519,7 +528,7 @@ def admitted : Stm :=
   let e (i : Nat) : E := hd (hEnv + i)
   let depth : E := .bin .and (e 5) 0xff
   .all [
-    must 784 (eq (at_ countAt) 3), must 796 (le 57 ixl), opened, idle, finished, must 794 (eq (hd hFloors) 1), same 797 32 check claims (Settle.cw Settle.kKey) (hw hChecker),
+    opened, must 784 (eq (at_ countAt) 3), must 796 (le 57 ixl), idle, finished, must 794 (eq (hd hFloors) 1), same 797 32 check claims (Settle.cw Settle.kKey) (hw hChecker),
     put tUnit (w8 ixd 33), put tCount (w8 ixd 41), put qCode (dat 49), put qEnd (ixd + ixl), isCircuit, .call fGoal,
     words4 (.lit (goalTag ^^^ 1)) (q 0) (q 1) (q 2), b2 (q 3) 0 0 0, comp (lit tMore) (lit gBlock) (lit aQ),
     words4 (.lit preTag) (e 0) (e 1) (e 2), b2 (e 3) (e 4) (e 5) depth, comp (lit tPre) (lit gBlock) (lit aQ), comp (lit tPre) (lit tPre) (lit gZero),

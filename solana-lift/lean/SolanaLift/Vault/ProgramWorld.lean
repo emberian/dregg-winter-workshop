@@ -5,6 +5,7 @@ import SolanaLift.Vault.OpenKept
 import SolanaLift.Vault.PaidKept
 import SolanaLift.Vault.ProgramLife
 import SolanaLift.Vault.SettledKept
+import SolanaLift.Shown.Foot
 import SolanaLift.Vault.ToldKept
 
 /-!
@@ -265,6 +266,11 @@ theorem did_spares {S' : Runtime} {V' : Dg} (nz : I ≠ Dg.zero) (bx : x.a < 2 ^
     · exact names_apart t 0 (by simp) (Option.some.inj ((r.says a own).1.symm.trans zero))
     · exact absurd (Option.some.inj (zero.symm.trans v.tag)) apart.1
     · exact absurd (Option.some.inj (tag.symm.trans v.tag)) apart.2
+  | claims own zero own' tag =>
+    refine ⟨fun r => void fun t n a => ?_, fun _ n => absurd own (n.not_own nz), fun _ v _ => ?_, fun _ v => ?_⟩
+    · exact names_apart t 0 (by simp) (Option.some.inj ((r.says a own).1.symm.trans zero))
+    · exact absurd (Option.some.inj (zero.symm.trans v.tag)) apart.1
+    · exact absurd (Option.some.inj (tag.symm.trans v.tag)) claims_apart.1
 
 /-- A check that the program has afterwards was told some exits, if that was so before. -/
 theorem did_checks {S' : Runtime} {V' : Dg} (nz : I ≠ Dg.zero) (tl : ∀ {x y : Acc}, x.Like y → Tx x → Tx y) (d : Did S' Tx I V' k x y) (h : x.own I → x.w 0 = some Settle.checkTag → Tx x)
@@ -283,6 +289,7 @@ theorem did_checks {S' : Runtime} {V' : Dg} (nz : I ≠ Dg.zero) (tl : ∀ {x y 
     · exact absurd own' (n.not_own nz)
     · omega
   | check own zero own'' tag told => exact told
+  | claims own zero own'' tag => exact absurd (Option.some.inj (tag.symm.trans tag')) claims_apart.2
 
 /-- **An account at the address of a record has lamports after a run**, if it had some when it was this program's before. -/
 theorem did_paid {S' : Runtime} {V' : Dg} (nz : I ≠ Dg.zero) (price : Priced S') (d : Did S' Tx I V' k x y) {t : Kind} (was : x.own I → x.w 0 = some (Kit.word t.tag) ∧ x.len ≠ 0 ∧ Funded x)
@@ -307,6 +314,7 @@ theorem did_paid {S' : Runtime} {V' : Dg} (nz : I ≠ Dg.zero) (price : Priced S
   | given s none_ => obtain ⟨s, h1, h2⟩ := s; exact (signed s h1 h2).elim
   | back own none_ after => exact absurd none_ (was own).2.1
   | check own zero own' tag told => exact absurd (Option.some.inj ((was own).1.symm.trans zero)) (names_apart t 0 (by simp))
+  | claims own zero own' tag => exact absurd (Option.some.inj ((was own).1.symm.trans zero)) (names_apart t 0 (by simp))
 
 /-- Less than eight bytes make no name. -/
 theorem no_name {u : UInt64} (h : u.toNat < 2 ^ 56) : u ≠ Settle.checkTag := fun e => by
@@ -502,18 +510,20 @@ theorem vault_stays {S : Runtime} (nz : I ≠ Dg.zero) (d : Did S Tx I V V x y) 
   | given s none_ => obtain ⟨s, h1, h2⟩ := s; exact (signed s h1 h2).elim
   | back own none_ after => exact absurd (iv.len.symm.trans none_) (by decide)
   | check own zero own' tag told => exact absurd (Option.some.inj (zero.symm.trans iv.tag)) (by decide +kernel)
+  | claims own zero own' tag => exact absurd (Option.some.inj (zero.symm.trans iv.tag)) (by decide +kernel)
 end
 
-/-- The instructions: with a vault that was open before, the one that begins one, and three without. -/
-theorem sorts : ∀ x ∈ handlers, (∃ v, (x.1, v) ∈ onVault) ∨ x = (Life.opOpen, Life.open_) ∨ x = (Settle.opCheckClose, Settle.checkClose) ∨ x = (Settle.opTakeCheck, Settle.take) ∨ x = (Crossing.opBack, Crossing.back) := by
+/-- The instructions: with a vault that was open before, the one that begins one, three without, and those of the claims, which have none. -/
+theorem sorts : ∀ x ∈ handlers, (∃ v, (x.1, v) ∈ onVault) ∨ x = (Life.opOpen, Life.open_) ∨ x = (Settle.opCheckClose, Settle.checkClose) ∨ x = (Settle.opTakeCheck, Settle.take) ∨ x = (Crossing.opBack, Crossing.back) ∨ x ∈ Shown.handled := by
   intro x hx
-  simp only [handlers, List.mem_cons, List.not_mem_nil, or_false] at hx
-  rcases hx with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl
+  simp only [handlers, List.mem_cons] at hx
+  rcases hx with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | hx
   all_goals first
     | exact .inr (.inl rfl)
     | exact .inr (.inr (.inl rfl))
     | exact .inr (.inr (.inr (.inl rfl)))
-    | exact .inr (.inr (.inr (.inr rfl)))
+    | exact .inr (.inr (.inr (.inr (.inl rfl))))
+    | exact .inr (.inr (.inr (.inr (.inr hx))))
     | exact .inl ⟨0, by decide⟩
     | exact .inl ⟨1, by decide⟩
     | exact .inl ⟨3, by decide⟩
@@ -548,7 +558,7 @@ theorem ran_stands {out : Assembled} (b : build = .ok out) (names : Names S₀ I
       (tn.paid lv st nz host.price fun i hi => ⟨Dg.zero, by have := ft S Dg.zero i hi; rwa [eI] at this⟩)
     obtain ⟨S', V', d, -⟩ := foot_far (S₀ := S₀) ft eI Dg.zero i hi
     exact ⟨S', V', d⟩
-  rcases sorts x hx with ⟨v', hv'⟩ | rfl | rfl | rfl | rfl
+  rcases sorts x hx with ⟨v', hv'⟩ | rfl | rfl | rfl | rfl | ck'
   · -- With a vault, which was one.
     obtain ⟨lt, iv⟩ := vault_there T Y B W0 hv' (show (x.1, x.2) ∈ handlers from hx) r
     rw [eI] at iv
@@ -656,6 +666,7 @@ theorem ran_stands {out : Assembled} (b : build = .ok out) (names : Names S₀ I
   · exact .inr (plain_ (check_close_foot T Y B W0 (by rw [eI]; exact nz) r))
   · exact .inr (plain_ (take_foot T Y B W0 r (ck.taken T B r)))
   · exact .inr (plain_ (back_foot T Y B W0 (by rw [eI]; exact nz) r))
+  · exact .inr (plain_ (Shown.handled_foot T Y B W0 (by rw [eI]; exact nz) ck' r))
 
 /-- **Anything else that happens** leaves the books as they are. -/
 theorem other_stands (names : Names S₀ I Vs) (ck : Checked_ Tx) (st : StandsWith J S₀ Tx K Q I Vs n clock W) (on : clock ≤ now) (sound : ∀ k, Sound (W' k))
@@ -762,8 +773,8 @@ theorem every_handler (nb : ¬ Broken turbo Q) : Handled (WasTold K) K Q N where
   settle T Y hK vault := Settle.settle_kept T Y hK fun _ h => h
   kept {S} T Y hK vault {op v s} hv hs ne := by
     have at_ : ∀ {k : Nat}, (op, k) ∈ onVault → v = k := fun h => one_vault _ hv _ h rfl
-    simp only [handlers, List.mem_cons, Prod.mk.injEq, List.not_mem_nil, or_false] at hs
-    rcases hs with ⟨rfl, rfl⟩ | ⟨rfl, rfl⟩ | ⟨rfl, rfl⟩ | ⟨rfl, rfl⟩ | ⟨rfl, rfl⟩ | ⟨rfl, rfl⟩ | ⟨rfl, rfl⟩ | ⟨rfl, rfl⟩ | ⟨rfl, rfl⟩ | ⟨rfl, rfl⟩ | ⟨rfl, rfl⟩ | ⟨rfl, rfl⟩ | ⟨rfl, rfl⟩ | ⟨rfl, rfl⟩ | ⟨rfl, rfl⟩ | ⟨rfl, rfl⟩ | ⟨rfl, rfl⟩ | ⟨rfl, rfl⟩ | ⟨rfl, rfl⟩ | ⟨rfl, rfl⟩ | ⟨rfl, rfl⟩ | ⟨rfl, rfl⟩ | ⟨rfl, rfl⟩ | ⟨rfl, rfl⟩
+    simp only [handlers, List.mem_cons, Prod.mk.injEq] at hs
+    rcases hs with ⟨rfl, rfl⟩ | ⟨rfl, rfl⟩ | ⟨rfl, rfl⟩ | ⟨rfl, rfl⟩ | ⟨rfl, rfl⟩ | ⟨rfl, rfl⟩ | ⟨rfl, rfl⟩ | ⟨rfl, rfl⟩ | ⟨rfl, rfl⟩ | ⟨rfl, rfl⟩ | ⟨rfl, rfl⟩ | ⟨rfl, rfl⟩ | ⟨rfl, rfl⟩ | ⟨rfl, rfl⟩ | ⟨rfl, rfl⟩ | ⟨rfl, rfl⟩ | ⟨rfl, rfl⟩ | ⟨rfl, rfl⟩ | ⟨rfl, rfl⟩ | ⟨rfl, rfl⟩ | ⟨rfl, rfl⟩ | ⟨rfl, rfl⟩ | ⟨rfl, rfl⟩ | ⟨rfl, rfl⟩ | hs
     · exfalso; exact absurd rfl ((by decide : ∀ x ∈ onVault, x.1 ≠ Life.opOpen) _ hv)
     · obtain rfl := at_ (k := 1) (by decide); handler (deposit_kept T Y)
     · exfalso; exact ne rfl
@@ -788,6 +799,7 @@ theorem every_handler (nb : ¬ Broken turbo Q) : Handled (WasTold K) K Q N where
     · exfalso; exact absurd rfl ((by decide : ∀ x ∈ onVault, x.1 ≠ Crossing.opBack) _ hv)
     · obtain rfl := at_ (k := 1) (by decide); handler (home_kept T Y nb)
     · obtain rfl := at_ (k := 0) (by decide); handler (crossing_reclaim_kept T Y)
+    · exfalso; exact absurd (List.mem_map_of_mem (f := (·.1)) hs) ((by decide : ∀ x ∈ onVault, x.1 ∉ Shown.handled.map (·.1)) _ hv)
 
 /-- **The closed world of the program**, with no premise about a handler. `Q` are the blocks that the ledger's own hash was asked of. The theorem is for every such `Q`, so read it of the finitely many that the
 runs of this life opened (`Turn.asked`): then `Broken turbo Q` says that two of just those have one digest, or that one has the digest zero. -/

@@ -34,7 +34,7 @@ def parts : List (Nat × Fn) := [
   (fEvaluate, .stm evaluateF), (fPoint, .stm pointF), (fFrobPiece, .stm frobPieceF), (fPhases, .stm phasesF), (fSquareM, .asm squareMF), (fRingStep, .asm ringStepF)]
 
 /-- Every function has the number that it is called by. -/
-example : fCook = fHandlers ∧ parts.map (·.1) = List.range' fCook parts.length := by decide
+example : parts.map (·.1) = List.range' fCook parts.length := by decide
 
 /-- What is tested of the tables before they are written. -/
 def tablesTested : Bool := Tower.tablesCheck Tower.tables && mapsCheck

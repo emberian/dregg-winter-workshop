@@ -1,6 +1,7 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
 import SolanaLift.Vault.OrderFill
 import SolanaLift.Vault.Settle
+import SolanaLift.Shown.Program
 
 /-!
 # The program
@@ -13,20 +14,24 @@ open SolanaLift.Asm Kit
 
 set_option autoImplicit false
 
-/-- The instructions, each a function of its own after those they share. -/
-def handlers : List (Nat × Stm) := [
-  (Life.opOpen, Life.open_), (Life.opDeposit, Life.deposit), (Settle.opSettle, Settle.settle), (Life.opClaim, Life.claim), (Life.opHandOff, Life.handOff),
-  (Settle.opCheckClose, Settle.checkClose), (Settle.opFlows, Settle.flows), (Settle.opCheckSettle, Settle.checkSettle),
-  (Life.opFreeze, Life.freeze), (Life.opReclaim, Life.reclaim), (Life.opEscape, Life.escape), (Life.opDepositClose, Life.depositClose), (Life.opPost, Life.post),
-  (Settle.opTakeCheck, Settle.take),
-  (OrderFill.opFill, OrderFill.fill), (OrderFill.opExpire, OrderFill.expire), (SealedQueue.opSeal, SealedQueue.post), (SealedQueue.opResolve, SealedQueue.resolve),
-  (Crossing.opTake, Crossing.take), (Crossing.opSeal, Crossing.seal_), (Crossing.opLand, Crossing.land), (Crossing.opBack, Crossing.back),
-  (Crossing.opEscape, Crossing.escape), (Crossing.opReclaim, Crossing.reclaim)]
+/-- The instructions, each a function of its own after those they share. Those of an account of claims come last (`Shown.handled`). -/
+def handlers : List (Nat × Stm) :=
+  (Life.opOpen, Life.open_) :: (Life.opDeposit, Life.deposit) :: (Settle.opSettle, Settle.settle) :: (Life.opClaim, Life.claim) :: (Life.opHandOff, Life.handOff) ::
+  (Settle.opCheckClose, Settle.checkClose) :: (Settle.opFlows, Settle.flows) :: (Settle.opCheckSettle, Settle.checkSettle) ::
+  (Life.opFreeze, Life.freeze) :: (Life.opReclaim, Life.reclaim) :: (Life.opEscape, Life.escape) :: (Life.opDepositClose, Life.depositClose) :: (Life.opPost, Life.post) ::
+  (Settle.opTakeCheck, Settle.take) ::
+  (OrderFill.opFill, OrderFill.fill) :: (OrderFill.opExpire, OrderFill.expire) :: (SealedQueue.opSeal, SealedQueue.post) :: (SealedQueue.opResolve, SealedQueue.resolve) ::
+  (Crossing.opTake, Crossing.take) :: (Crossing.opSeal, Crossing.seal_) :: (Crossing.opLand, Crossing.land) :: (Crossing.opBack, Crossing.back) ::
+  (Crossing.opEscape, Crossing.escape) :: (Crossing.opReclaim, Crossing.reclaim) ::
+  Shown.handled
 
 /-- What more than one handler calls, or is long. -/
 def parts : List Stm := [Crossing.sealedIn, Crossing.landedF, Crossing.accountF, Crossing.exitRootF, Settle.spanF, countF]
 
-def fHandlers := 12
+/-- How many functions there are before those of the claims, which call theirs by these numbers. -/
+def fShared := 12
+def fHandlers := 51
+example : fShared = Shown.fBase ∧ fHandlers = fShared + Shown.functions.length := by decide
 
 def tagAt := heap + 1176
 
@@ -35,6 +40,6 @@ def main : Stm := .all <| [accounts, must 7 (ne ixl 0), put tagAt (w1 ixd)] ++
   [need 8 (handlers.map fun (op, _) => eq (at_ tagAt) (lit op))]
 
 /-- The functions, by their numbers. -/
-def statements : List Stm := [main, roundF, permuteF fRound, absorbF fPermute, createF, enqueueF] ++ parts ++ handlers.map (·.2)
+def statements : List Stm := [main, roundF, permuteF fRound, absorbF fPermute, createF, enqueueF] ++ parts ++ Shown.functions ++ handlers.map (·.2)
 
 end SolanaLift.Vault

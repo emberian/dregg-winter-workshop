@@ -1,5 +1,5 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
-import SolanaLift.Vault.Settle
+import SolanaLift.Vault.Program
 import SolanaLift.Vault.StmRun
 import SolanaLift.Asm.Tower
 
@@ -299,36 +299,36 @@ def Fn.ok : Fn → Bool
   | .asm _ => true
 
 -- The functions by their numbers. Those before are the vault's.
-def fCook := 12
-def fMul := 13
-def fProd := 14
-def fProdAcc := 15
-def fMulM := 16
-def fMulAccM := 17
-def fScaleM := 18
-def fScaleAccM := 19
-def fToM := 20
-def fFromM := 21
-def fToW := 22
-def fTotal := 23
-def fOpndM := 24
-def fBits := 25
-def fSumAt := 26
-def fBitSum := 27
-def fMarks := 28
-def fHeader := 29
-def fTurn := 30
-def fReach := 31
-def fReachM := 32
-def fRead := 33
-def fLay := 34
-def fCookM := 35
-def fTranspose := 36
-def fSound := 37
-def fLoop := 38
-def fSort := 39
+def fCook := fHandlers
+def fMul := fCook + 1
+def fProd := fCook + 2
+def fProdAcc := fCook + 3
+def fMulM := fCook + 4
+def fMulAccM := fCook + 5
+def fScaleM := fCook + 6
+def fScaleAccM := fCook + 7
+def fToM := fCook + 8
+def fFromM := fCook + 9
+def fToW := fCook + 10
+def fTotal := fCook + 11
+def fOpndM := fCook + 12
+def fBits := fCook + 13
+def fSumAt := fCook + 14
+def fBitSum := fCook + 15
+def fMarks := fCook + 16
+def fHeader := fCook + 17
+def fTurn := fCook + 18
+def fReach := fCook + 19
+def fReachM := fCook + 20
+def fRead := fCook + 21
+def fLay := fCook + 22
+def fCookM := fCook + 23
+def fTranspose := fCook + 24
+def fSound := fCook + 25
+def fLoop := fCook + 26
+def fSort := fCook + 27
 /-- An operation's function is this and its number. -/
-def fOps := 40
+def fOps := fCook + 28
 def ops_ := 37
 def fTableRun := fOps + ops_
 def fHalveRun := fTableRun + 1
