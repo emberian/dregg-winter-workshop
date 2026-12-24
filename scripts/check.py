@@ -349,6 +349,11 @@ def estimate(req, past):
     return min(600, max(20, 2 * min(same)) if same else {"lean": 60, "cargo": 90, "test": 240}[req["do"]])
 
 
+def is_critical(lane):
+    f = BASE / "critical"
+    return bool(lane) and f.exists() and any(lane.startswith(c) for c in f.read_text().split())
+
+
 def urgency(req):
     """Smallest goes first. Short questions before long ones, the lanes ember named critical at a quarter of their cost, a
     lane that keeps asking the same thing last; a minute of waiting takes a minute off, so everyone's turn comes."""
@@ -471,8 +476,7 @@ def serve():
     name_it(req)
     past = history()
     req["again"] = sum(1 for x in past if x[1] == req["lane"] and x[4] == req["question"] and time.time() - x[0] < 1800) if req["lane"] else 0
-    crit = (BASE / "critical").read_text().split() if (BASE / "critical").exists() else []
-    req |= {"est": estimate(req, past), "critical": any(req["lane"].startswith(c) for c in crit) if req["lane"] else False}
+    req |= {"est": estimate(req, past), "critical": is_critical(req["lane"])}
     with open(BASE / "admit.lock", "a") as f, contextlib.suppress(OSError, ValueError):
         fcntl.flock(f, fcntl.LOCK_EX)
         owed = json.loads((BASE / "owed.json").read_text())   # [[lane, when it had come]]: tickets a fault of the desk ended
@@ -583,6 +587,9 @@ def wait_turn(v, req, lock):
                 return finish(req, {"status": "replaced", "secs": 0, "peak": 0, "commit": "", "rc": 3, "quiet": True}, "replaced")
             if req["left"] and not gone:                      # so that the others see it
                 gone = True
+                put(v, req)
+            if req["critical"] != is_critical(req["lane"]):   # the list changed while it waited
+                req["critical"] = not req["critical"]
                 put(v, req)
             others = [r for i, (x, r) in every.items() if i != req["id"]]
             same = [r for r in others if r["sum"] == req["sum"] and r["kind"] == req["kind"] and r.get("repo") == req["repo"] and (r.get("began") or r["came"] < req["came"]) and not r["leader"]]
