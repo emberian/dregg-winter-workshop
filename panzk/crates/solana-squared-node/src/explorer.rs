@@ -95,6 +95,12 @@ struct Index {
     /// The transaction that paid an exit, by its batch and number.
     paid: HashMap<(u64, u32), usize>,
     vault: Vec<VaultTx>,
+    /// Places in it: of a transaction by its signature, of what went in or out by the address on Solana, and of what is neither that nor a settlement.
+    signatures: HashMap<String, usize>,
+    crossed: HashMap<String, Vec<(usize, usize)>>,
+    events: Vec<usize>,
+    /// Transactions of L1, compute units and fees of all settlements.
+    spent: [u64; 3],
     /// Steps of batches by the accounts and the transactions in them.
     accounts: HashMap<String, Vec<(u64, u32)>>,
     digests: HashMap<String, (u64, u32)>,
@@ -120,10 +126,23 @@ impl Index {
                 self.batches.insert(b.seq, b);
             }
             Line::Settled { settlement, .. } => {
-                self.settled.insert(settlement.seq, (settlement, at));
+                let of = |s: &Settlement| [s.transactions, s.units, s.fees];
+                let new = of(&settlement);
+                let old = self.settled.insert(settlement.seq, (settlement, at)).map_or([0; 3], |o| of(&o.0));
+                for (all, (new, old)) in self.spent.iter_mut().zip(new.into_iter().zip(old)) {
+                    *all = *all - old + new;
+                }
             }
             Line::Vault(t) => {
-                for a in &t.acts {
+                let n = self.vault.len();
+                self.signatures.insert(t.signature.clone(), n);
+                if t.acts.iter().any(|a| !matches!(a, Act::Deposit { .. } | Act::Entry { .. } | Act::Settled { .. } | Act::Paid { .. } | Act::Other { .. })) {
+                    self.events.push(n);
+                }
+                for (k, a) in t.acts.iter().enumerate() {
+                    if let Some(by) = crosses(a, &t.payer) {
+                        self.crossed.entry(by.to_string()).or_default().push((n, k));
+                    }
                     let entry = |index: &u64, what: &str, to, lamports, back| Entry { index: *index, what: what.into(), from: t.payer.clone(), to, lamports, back, signature: t.signature.clone(), slot: t.slot, at: t.at };
                     match a {
                         Act::Deposit { index, to, lamports, back } => self.entries.push(entry(index, "lamports", Some(to.clone()), Some(lamports.clone()), Some(back.clone()))),
@@ -204,10 +223,10 @@ impl Index {
 
     fn home(&self, m: &Named) -> Value {
         let settled = self.settled.last_key_value().map(|s| s.0 + 1).unwrap_or(0);
-        let sums = |f: &dyn Fn(&Settlement) -> u64| self.settled.values().map(|s| f(&s.0)).sum::<u64>();
+        let [transactions, units, fees] = self.spent;
         json!({
             "vault": m.vault, "program": m.program, "batches": self.batches.last_key_value().map(|b| b.0 + 1).unwrap_or(0), "settled": settled, "slot_ms": self.slot_ms(),
-            "totals": { "accounts": self.accounts.len(), "transactions": self.digests.len(), "l1_transactions": sums(&|s| s.transactions), "l1_units": sums(&|s| s.units).to_string(), "l1_fees": sums(&|s| s.fees).to_string() },
+            "totals": { "accounts": self.accounts.len(), "transactions": self.digests.len(), "l1_transactions": transactions, "l1_units": units.to_string(), "l1_fees": fees.to_string() },
             "newest": self.list(u64::MAX),
         })
     }
@@ -236,28 +255,29 @@ impl Index {
         };
         // The same 32 bytes may be an address on Solana, which paid in or was paid.
         let address = hex::decode(key).map(|k| bs58::encode(k).into_string()).unwrap_or_default();
-        let moves = |v: &Value| v["from"] == address.as_str() || v["to"] == address.as_str();
-        let crossed: Vec<Value> = self.moves(None).filter(moves).take(PAGE).collect();
+        let crossed: Vec<Value> = self.crossed.get(&address).into_iter().flatten().rev().filter_map(|&(n, k)| self.crossing(n, k)).take(PAGE).collect();
         json!({ "times": of.len(), "history": of.iter().rev().take(HISTORY).filter_map(one).collect::<Vec<_>>(), "crossed": crossed })
     }
 
     /// What went into the ledger from Solana and out of it, the newest first, in transactions on L1 before number `before`.
     fn moves(&self, before: Option<usize>) -> impl Iterator<Item = Value> {
         let end = before.unwrap_or(self.vault.len()).min(self.vault.len());
-        self.vault[..end].iter().enumerate().rev().flat_map(move |(n, t)| {
-            t.acts.iter().rev().filter_map(move |a| {
-                let mut v = match a {
-                    Act::Deposit { index, to, lamports, .. } => json!({ "is": "in", "index": index, "from": t.payer, "account": to, "lamports": lamports, "batch": self.taker(*index) }),
-                    Act::Entry { index, what } => json!({ "is": "in", "index": index, "what": what, "from": t.payer, "batch": self.taker(*index) }),
-                    Act::Paid { seq, to, lamports, .. } => json!({ "is": "out", "batch": seq, "to": to, "lamports": lamports }),
-                    Act::Reclaimed { to } => json!({ "is": "back", "to": to }),
-                    Act::Escaped { to } => json!({ "is": "escaped", "to": to }),
-                    _ => return None,
-                };
-                (v["n"], v["signature"], v["slot"], v["at"]) = (json!(n), json!(t.signature), json!(t.slot), json!(t.at));
-                Some(v)
-            })
-        })
+        (0..end).rev().flat_map(move |n| (0..self.vault[n].acts.len()).rev().filter_map(move |k| self.crossing(n, k)))
+    }
+
+    /// Act `k` of transaction `n` on L1, if something went in or out by it ([`crosses`]).
+    fn crossing(&self, n: usize, k: usize) -> Option<Value> {
+        let t = self.vault.get(n)?;
+        let mut v = match t.acts.get(k)? {
+            Act::Deposit { index, to, lamports, .. } => json!({ "is": "in", "index": index, "from": t.payer, "account": to, "lamports": lamports, "batch": self.taker(*index) }),
+            Act::Entry { index, what } => json!({ "is": "in", "index": index, "what": what, "from": t.payer, "batch": self.taker(*index) }),
+            Act::Paid { seq, to, lamports, .. } => json!({ "is": "out", "batch": seq, "to": to, "lamports": lamports }),
+            Act::Reclaimed { to } => json!({ "is": "back", "to": to }),
+            Act::Escaped { to } => json!({ "is": "escaped", "to": to }),
+            _ => return None,
+        };
+        (v["n"], v["signature"], v["slot"], v["at"]) = (json!(n), json!(t.signature), json!(t.slot), json!(t.at));
+        Some(v)
     }
 
     /// The batch that took in entry `index` of the queue.
@@ -280,11 +300,11 @@ impl Index {
         let same: Vec<&&Batch> = last.iter().filter(|b| newest.is_some_and(|n| n.members == b.members)).collect();
         let members: Vec<Value> = newest.map(|n| n.members.iter().enumerate().map(|(i, k)| json!({ "key": k, "signed": same.iter().filter(|b| b.signers.contains(&(i as u32))).count() })).collect()).unwrap_or_default();
         let roster = s.roster.to_handoff().ok();
-        let said = self.vault.iter().rev().filter(|t| t.acts.iter().any(|a| !matches!(a, Act::Deposit { .. } | Act::Entry { .. } | Act::Settled { .. } | Act::Paid { .. } | Act::Other { .. })));
+        let said = self.events.iter().rev().map(|n| &self.vault[*n]);
         let waiting: Vec<Value> = s.pending_deposits.iter().map(|d| {
             let e = self.entries.get(d.index as usize);
-            // A vault that goes by a window settles no batch that leaves an older entry behind.
-            let due = e.filter(|_| s.lease_slots > 0).map(|e| e.slot + s.lease_slots);
+            // The vault settles no batch after this that leaves the entry behind.
+            let due = d.since + s.window;
             json!({ "index": d.index, "lamports": d.amount.to_string(), "to": d.to_hex.get(..64), "back": bs58::encode(d.back_pubkey).into_string(), "what": e.map(|e| &e.what), "signature": e.map(|e| &e.signature), "slot": e.map(|e| e.slot), "at": e.and_then(|e| e.at), "due_slot": due })
         }).collect();
         let freezes = (s.wind_slots != 0 && !s.frozen).then(|| s.last_settled_slot + s.lease_slots + s.wind_slots);
@@ -314,7 +334,7 @@ impl Index {
         if let Some(k) = key {
             return json!({ "is": "account", "address": bs58::encode(hex::decode(&k).unwrap_or_default()).into_string(), "known": self.accounts.contains_key(&k) });
         }
-        if let Some(t) = self.vault.iter().find(|t| t.signature == q) {
+        if let Some(t) = self.signatures.get(q).map(|n| &self.vault[*n]) {
             let batch = t.acts.iter().find_map(|a| match a {
                 Act::Settled { seq } | Act::Paid { seq, .. } => Some(*seq),
                 Act::Deposit { index, .. } | Act::Entry { index, .. } => self.taker(*index),
@@ -323,6 +343,15 @@ impl Index {
             return json!({ "is": "solana", "signature": q, "seq": batch, "acts": t.acts });
         }
         Value::Null
+    }
+}
+
+/// The address on Solana that act `a` of a transaction paid for by `payer` took something from or paid.
+fn crosses<'a>(a: &'a Act, payer: &'a str) -> Option<&'a str> {
+    match a {
+        Act::Deposit { .. } | Act::Entry { .. } => Some(payer),
+        Act::Paid { to, .. } | Act::Reclaimed { to } | Act::Escaped { to } => Some(to),
+        _ => None,
     }
 }
 
@@ -632,4 +661,48 @@ pub fn run(o: ExplorerOptions) -> Result<(), String> {
         crate::front::listen(listener, 64, move |_, req| e.clone().serve(req)).await;
         Ok(())
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn seen(n: usize, payer: &str, acts: Vec<Act>) -> Line {
+        Line::Vault(VaultTx { signature: format!("s{n}"), slot: n as u64, at: None, payer: payer.into(), units: 1, fee: 1, acts })
+    }
+
+    /// What an address is told is what the list of everything has of it, in the same order, and a settlement that is read again counts once.
+    #[test]
+    fn an_address_has_its_own_crossings() {
+        let (ann, ben) = ([1u8; 32], [2u8; 32]);
+        let text = |k: [u8; 32]| bs58::encode(k).into_string();
+        let mut i = Index::default();
+        let to = |k| text(k);
+        for n in 0..200 {
+            let acts = match n % 5 {
+                0 => vec![Act::Deposit { index: n as u64, to: "00".into(), lamports: "5".into(), back: to(ben) }, Act::Paid { seq: 0, exit: n, to: to(ben), lamports: "7".into() }],
+                1 => vec![Act::Entry { index: n as u64, what: "message".into() }],
+                2 => vec![Act::Paid { seq: 0, exit: n, to: to(ann), lamports: "7".into() }, Act::Paid { seq: 1, exit: n, to: to(ann), lamports: "8".into() }],
+                3 => vec![Act::Frozen, Act::Escaped { to: to(ben) }],
+                _ => vec![Act::Settled { seq: 0 }],
+            };
+            i.put(seen(n as usize, &to(ann), acts), 0);
+        }
+        for k in [ann, ben, [3; 32]] {
+            let all: Vec<Value> = i.moves(None).filter(|v| v["from"] == to(k).as_str() || v["to"] == to(k).as_str()).take(PAGE).collect();
+            assert_eq!(all.len(), if k == [3; 32] { 0 } else { PAGE });
+            assert_eq!(i.account(&hex::encode(k))["crossed"], json!(all));
+        }
+        assert_eq!((i.events.len(), i.find("s7")["signature"].as_str()), (40, Some("s7")));
+        let settled = |seq, units| Line::Settled {
+            settlement: serde_json::from_value(json!({
+                "seq": seq, "signature": "", "slot": 0, "at": null, "settler": "", "by": "proof", "work": null, "key": null, "key_digest": null, "proof_bytes": 0, "first_slot": 0, "first_at": null,
+                "transactions": 2, "units": units, "fees": 3, "header_hex": ""
+            }))
+            .unwrap(),
+            rows: vec![],
+        };
+        [settled(0, 10), settled(1, 20), settled(1, 25)].into_iter().for_each(|l| i.put(l, 0));
+        assert_eq!(i.spent, [4, 35, 6]);
+    }
 }
