@@ -1,11 +1,23 @@
 # Keeping up with Solana: a budget for one real slot
 
-2026-12-17, `svmexec` seat. The question: can proofs be issued at the rate
-blocks arrive (400 ms slots), so that the lag behind the chain is finite?
+2026-12-17 to 19. The question: can proofs be issued at the rate
+blocks arrive, so that the lag behind the chain is finite?
 
-**Short answer.** Yes in structure, not yet in cost. Blocks can be proved in
+**Short answer.** Not today, because execution is not proved, and neither are the
+signatures' challenge hashes, the joins, the proof-of-history roots, the link of
+the signatures to the rest and the BlockId's opening: 31.6 core-seconds a slot by
+estimate, and code that no template covers has no price at all. What is proved of a slot (its certificate, its signatures and the bank step) went
+at 0.487 slots a second on one machine with a Radeon RX 6750 XT, the best of the runs [below](#every-witness-in-the-process-on-the-gpu-and-on-hboxs-cpu). That is 5.2 such machines for a chain of one slot in 400 ms.
+
+**Mainnet makes a slot in 200 ms now** (read on 2026-12-23), with half the units in each. All counts of cores and
+machines here are for the 400 ms of the slots that were captured. At the same traffic the parts that grow with
+transactions cost a second of chain what they did. Those that a slot has once, the certificate first, cost twice that. No slot of 200 ms was captured or proved.
+
+## The first count, on processors alone
+
+As it was written on 17 December. Blocks can be proved in
 parallel, so the lag is finite exactly when (core-seconds per slot) / 0.4 s
-cores are available. At today's measured prices one captured mainnet slot
+cores are available. At the prices measured then one captured mainnet slot
 costs about 135 core-seconds for the parts that have a price (range 129 to
 220), which is about 340 cores (320 to 550) for a slot that is below the
 chain's average size, and two of the parts have no price at all yet. Execution
@@ -332,8 +344,8 @@ instructions of each part (ef5e42127):
 | ... and signatures at half today's price | 60 | 150 |
 
 The GPU factor applies to the binary-field commitment only; the native-field
-prover (signatures, certificates) spends 84% of its time in its own
-commitment and has no GPU path.
+prover (signatures, certificates) spent 84% of its time in its own
+commitment. That was before it had a GPU path, whose times are in the tables above.
 
 ## Are the chain proofs serial?
 
