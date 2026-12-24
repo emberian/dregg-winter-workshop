@@ -2184,11 +2184,9 @@ impl OnionWorkerPool {
             return self.fan_out_epoch_locked(client, &valid, query_id, query, quorum);
         }
 
-        let mut perm_rng = Xof::new(&[
-            b"onion-uplink-shuffle",
-            &context,
-            &os_random_32().unwrap_or([0u8; 32]),
-        ]);
+        // The order of the cells hides which worker is asked what. Without randomness everybody could work it out, so nobody is asked.
+        let Ok(random) = os_random_32() else { return Vec::new() };
+        let mut perm_rng = Xof::new(&[b"onion-uplink-shuffle", &context, &random]);
 
         for chunk in valid.chunks(batch_size) {
             let tick_id = self.inner.next_tick.fetch_add(1, Ordering::Relaxed);
