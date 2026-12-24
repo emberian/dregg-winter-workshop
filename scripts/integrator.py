@@ -1777,6 +1777,13 @@ def first_copies():
                        check=True, capture_output=True, timeout=600)
 
 
+def named_by_format():
+    """main has the reader that takes a kept certificate only when it accepts it, under a name made of all it was made from: one of an
+    older proof format is then never taken for a current one."""
+    return not subprocess.run(["git", "cat-file", "-e", "origin/main:panzk/crates/panzk-zkvm/src/zolean/kept.rs"],
+                              cwd=Path(__file__).resolve().parent, capture_output=True).returncode
+
+
 def admissions():
     """The kernel certificates either machine has proved, to the other: one takes minutes and ten gigabytes, and its reader checks it."""
     keep = ST / "admissions"
@@ -1790,7 +1797,7 @@ def relay_loop():
     at = 0
     while True:
         try:
-            if time.time() - at > 300:
+            if time.time() - at > 300 and named_by_format():
                 at = time.time()
                 admissions()
             relay()
