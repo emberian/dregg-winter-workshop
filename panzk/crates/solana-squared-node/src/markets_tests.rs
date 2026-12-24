@@ -208,6 +208,23 @@ fn two() -> (Net, User, User) {
     (n, a, b)
 }
 
+/// A gift that was signed for the batch before, or by somebody else, is refused when it is handed in: in a batch it would be a claim that nobody can prove.
+#[test]
+fn a_gift_signed_for_another_batch_is_not_taken_in() {
+    let (mut n, a, b) = (Net::new(), User(SigningKey::from_bytes(&[0x61; 32])), User(SigningKey::from_bytes(&[0x62; 32])));
+    n.batch(&[], vec![a.create(), b.create()]);
+    // Two people ask at once, and the other's batch is made first.
+    let (first, late) = (n.fund(&a), n.fund(&b));
+    n.act(vec![first]);
+    assert!(n.refused(late).contains("signature"));
+    let MarketAct::Fund { signature_hex, .. } = n.fund(&a) else { unreachable!() };
+    assert!(n.refused(MarketAct::Fund { signer_pubkey_hex: b.hex(), signature_hex }).contains("signature"));
+    let again = n.fund(&b);
+    n.act(vec![again]);
+    let usd = n.e().asset;
+    assert_eq!(n.has(&b.at(0), usd), GIVES.map(i128::from));
+}
+
 /// A shielded note pays for an order: the ledger shows the order, the owner and the amount, and not the note. The spend is good for that order alone.
 #[test]
 fn a_shielded_note_pays_for_an_order_of_the_hall() {

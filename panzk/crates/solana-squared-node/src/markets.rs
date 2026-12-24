@@ -918,12 +918,19 @@ impl Work {
                 let (salt, coms) = (fund_salt(&to), [com(&from)?, com(&to)?]);
                 let tx = tx_of(&salt, &[], [from, to].into_iter());
                 let [lamports, tokens] = GIVES.map(|n| n as i64);
+                // Who makes the batch again cannot check the house's signature, so nothing else looks at the proofs of a gift before the batch is proved. The visitor's is checked here,
+                // by everybody: one of another slot, or of nothing, would leave a batch that nobody can prove, and none after it.
+                let taken = leg_message(&env.inst, self.batch.ledger(), tx, to, &me, Moves { lamports, asset: e.asset, amount: tokens })?;
+                let signature_of_to = sig(signature_hex)?;
+                if !signed_by(&me, &taken, &signature_of_to) {
+                    return Err("the signature is not of this gift in this batch".into());
+                }
                 let out = Moves { lamports: -lamports, asset: e.asset, amount: -tokens };
                 let digest = leg_message(&env.inst, self.batch.ledger(), tx, from, &e.house, out)?;
                 // Whoever makes the batch again has no key of the house: the claim's proof shows the signature.
                 let signature = env.house.as_ref().map_or([0; 64], |k| k.sign(&digest).to_bytes());
                 let legs = vec![leg(from, coms[0], -lamports, (e.asset, -tokens), Auth::Claimed), leg(to, coms[1], lamports, (e.asset, tokens), Auth::Claimed)];
-                let proofs = vec![Proof::Signed { desc: VkDesc::Signer(e.house), signature }, Proof::Signed { desc: VkDesc::Signer(me), signature: sig(signature_hex)? }];
+                let proofs = vec![Proof::Signed { desc: VkDesc::Signer(e.house), signature }, Proof::Signed { desc: VkDesc::Signer(me), signature: signature_of_to }];
                 self.run(&Transaction { salt, legs, ..Transaction::default() }, proofs)?;
                 json!({ "lamports": dec(GIVES[0]), "tokens": dec(GIVES[1]) })
             }
