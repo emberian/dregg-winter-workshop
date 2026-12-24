@@ -253,7 +253,7 @@ mesh-market	dreggference-node	test:market_pool5	-	market_settles_on_pool5_deposi
 sp-leaf	dsig-sheetpan	test:cycle	-	mixer_cycle_from_stated_leaves	light	DSIG_THREADS=4 RAYON_NUM_THREADS=4	--nocapture
 ethlc	panzk-zkvm	test:eth_light_step	-	recorded_mainnet_bootstraps_and_updates_prove_one_by_one	light	DSIG_THREADS=4	--nocapture
 ethlc	panzk-zkvm	test:eth_light_cycle	-	six_mainnet_periods_fold_into_one_receipt	heavy	DSIG_THREADS=4 RAYON_NUM_THREADS=4	--ignored --nocapture
-authmesh	dreggference-sdk	lib	-	a_scoped_name_is_updated_on_the_authority_of_its_controller	light	-	-
+authmesh	oblivious-naming	lib	-	a_scoped_name_is_updated_on_the_authority_of_its_controller	light	-	-
 authmesh	panzk-zkvm	test:cell_tab	-	-	light	-	-
 zkinfer	panzk-zkvm	test:infer_cycle	-	a_block_of_nano_tokens_folds_into_one_receipt	heavy	DSIG_THREADS=4 RAYON_NUM_THREADS=4	--nocapture
 solana-lift-checked	panzk-zkvm	test:cycle_spl_transfer_checked	-	-	heavy	DSIG_THREADS=4 RAYON_NUM_THREADS=4	--nocapture
