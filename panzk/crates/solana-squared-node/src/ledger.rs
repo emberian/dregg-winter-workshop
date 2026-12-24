@@ -272,7 +272,7 @@ impl Operator {
     pub fn new(o: &Serve) -> Result<Self, String> {
         let m = NetworkManifest::load(&o.at.network)?;
         let L1ExecutionKind::L1ZkProof { room, .. } = &m.execution else { return Err("ledgers settle in a network whose vault checks proofs, and this one's does not".into()) };
-        let env = Env::new(&m, [0; 32], None, &o.dir)?;
+        let env = Env::new(&m, None, &o.dir)?;
         let (net, path) = (Network::new(&m, o.at.node.as_deref(), &env)?, path_of(&o.at.ledger)?);
         let (_, up) = path.split_last().ok_or("--in: which ledger to run, by the accounts that lead to it")?;
         shallow(&path)?;
@@ -668,7 +668,7 @@ pub struct User {
 impl User {
     pub fn new(at: &At, to: Option<&str>, key: &Path) -> Result<Self, String> {
         let m = NetworkManifest::load(&at.network)?;
-        let env = Env::new(&m, [0; 32], None, &std::env::temp_dir())?;
+        let env = Env::new(&m, None, &std::env::temp_dir())?;
         let (net, path) = (Network::new(&m, at.node.as_deref(), &env)?, path_of(&at.ledger)?);
         let to = match (to, path.is_empty()) {
             (Some(u), false) => u.trim_end_matches('/').to_owned(),
@@ -941,7 +941,7 @@ pub fn ledger(c: LedgerCmd) -> Result<(), String> {
         }
         LedgerCmd::Show { at } => {
             let m = NetworkManifest::load(&at.network)?;
-            let env = Env::new(&m, [0; 32], None, &std::env::temp_dir())?;
+            let env = Env::new(&m, None, &std::env::temp_dir())?;
             let mut v = Network::new(&m, at.node.as_deref(), &env)?.told(&path_of(&at.ledger)?)?;
             v.as_object_mut().map(|o| o.remove("state_hex"));
             println!("{}", serde_json::to_string_pretty(&v).map_err(|e| e.to_string())?);

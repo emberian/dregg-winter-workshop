@@ -1026,7 +1026,7 @@ fn members_sign_only_what_they_locked(n: &Net, events: &Events, t: &Treasury, c:
     };
     // The state after the last batch, made as a light client that was away makes it: by each batch's script, from the genesis on.
     let scratch = tempfile::tempdir().unwrap();
-    let mut env = Env::new(m, [9; 32], None, scratch.path()).unwrap();
+    let mut env = Env::new(m, None, scratch.path()).unwrap();
     let mut pre = DeskState::genesis(&env, m).unwrap();
     for at in 0..seq {
         let answer = to_member(0, &WireMsg::SampleDa { seq: at, include_full_data: true }).unwrap();

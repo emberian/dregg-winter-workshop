@@ -655,6 +655,27 @@ fn a_shielded_swap_is_shown_and_then_left_for_the_prover() {
     assert!(text_of(&review(&swap(&after))).contains("a note of 5 SOL"));
 }
 
+/// Everybody sees which of a spend's notes have a record. One that takes a whole note has the same as any other, and the wallet does not count the note of nothing that it makes.
+#[test]
+fn a_spend_of_a_whole_note_looks_like_any_other() {
+    me();
+    let of = shielded();
+    let mut whole = swap(&of);
+    whole["shieldedSwap"]["amount"] = json!("3000000000");
+    let [part, all] = [swap(&of), whole].map(|request| {
+        let s = sign(&request, &review(&request)["shown"]).unwrap();
+        (s, Job::from_bytes(&take_job().expect("a job")).unwrap().spending)
+    });
+    assert_eq!((part.1.made[1].amount, all.1.made[1].amount), (500_000_000, 0));
+    let shape = |s: &Value| s["change"].as_object().unwrap().iter().map(|(k, v)| (k.clone(), v.as_str().map(str::len))).collect::<Vec<_>>();
+    assert_eq!(shape(&part.0), shape(&all.0));
+    let mut after = of.clone();
+    after["leaves"].as_array_mut().unwrap().push(all.0["change"]["commitment"].clone());
+    after["records"].as_array_mut().unwrap().push(all.0["change"].clone());
+    let count = |of: &Value| ask1("holdings", json!({ "of": of, "pins": pins() })).unwrap().as_array().unwrap().len();
+    assert_eq!(count(&after), count(&of));
+}
+
 /// An offer that waits is taken back by its note's nullifier, and the next offer takes another note.
 #[test]
 fn an_offer_is_taken_back_by_its_owner_alone() {

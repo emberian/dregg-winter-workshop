@@ -171,7 +171,7 @@ fn a_shielded_note_pays_for_a_set_and_the_set_comes_back() {
     let proof_hex = hex::encode(s.prove(n.member.profile(), [2; 32]).unwrap().to_bytes());
     let tx = tx_of(&split_salt(&s.records, 9), &[], [pool.notes, at].into_iter());
     let x = n.state.notes.as_ref().unwrap().pay_out(&owned, m.key.q + FEE, &tx, [6; 24], n.member.profile(), [7; 32]).unwrap();
-    let payer = Payer::Note(Box::new(NotePays { spend_wire_hex: hex::encode(x.to_bytes()), change: None, admission_hex: None }));
+    let payer = Payer::Note(Box::new(NotePays { spend_wire_hex: hex::encode(x.to_bytes()), change: Some(crate::book::a_record(&x.made[0])), admission_hex: None }));
     act(&mut n, Act::Split { of: vec![Sets { market: at, sets: 1, records: wired(&s.records), proof_hex, nonce: 9 }], payer, fee: FEE });
     let mut mine = who.finds(&n, &at);
     assert_eq!(mine.len(), m.key.basis.legs());

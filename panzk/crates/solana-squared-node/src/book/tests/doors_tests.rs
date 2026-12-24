@@ -33,7 +33,7 @@ impl Network {
         let dir = tempfile::tempdir().unwrap();
         let options = KeygenOptions { max_seqs: 1, max_rounds: 1, ticket_bits: 0, pool: gated_pool, credentials: true, gated_pool, ..KeygenOptions::new(dir.path().join("net")) };
         let made = generate_cluster_configs(&options).unwrap();
-        let env = |n: u8| Env::new(&made.manifest, [n; 32], None, &dir.path().join(n.to_string())).unwrap();
+        let env = |n: u8| Env::new(&made.manifest, None, &dir.path().join(n.to_string())).unwrap();
         let (mut sequencer, member) = (env(1), env(2));
         sequencer.faucet = Some(load_ed25519_signing_key(made.keys_dir.join("faucet.key")).unwrap());
         let state = DeskState::genesis(&member, &made.manifest).unwrap();

@@ -1135,7 +1135,7 @@ fn a_state_longer_than_any_message_is_followed_and_joined() {
     const EVERY: u64 = 4;
     let c = cluster((4, 1), |m| m.whole_every = EVERY.try_into().unwrap());
     let scratch = tempfile::tempdir().unwrap();
-    let env = Env::new(&c.manifest, [3; 32], None, scratch.path()).unwrap();
+    let env = Env::new(&c.manifest, None, scratch.path()).unwrap();
     let mut genesis = DeskState::genesis(&env, &c.manifest).unwrap();
     // It stays until the next clearing, and there is none here.
     let passed = (0..620_000u64).map(|i| *blake3::hash(&i.to_le_bytes()).as_bytes()).collect();

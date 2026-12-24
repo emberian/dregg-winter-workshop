@@ -35,7 +35,7 @@ fn an_account_goes_into_a_child_and_comes_home_without_its_operator() {
     let programs = vec![crate::config::ProgramEntry { address_hex: hex::encode(COUNTERS), elf_hex: hex::encode(elf) }];
     let options = KeygenOptions { max_seqs: 1, max_rounds: 1, ticket_bits: 0, programs, ..KeygenOptions::new(dir.path().join("net")) };
     let m = generate_cluster_configs(&options).unwrap().manifest;
-    let env = |n: u8| Env::new(&m, [n; 32], None, &dir.path().join(n.to_string())).unwrap();
+    let env = |n: u8| Env::new(&m, None, &dir.path().join(n.to_string())).unwrap();
     let (sequencer, member) = (env(1), env(2));
     let state = DeskState::genesis(&member, &m).unwrap();
     let chain = member.solana.clone().unwrap();

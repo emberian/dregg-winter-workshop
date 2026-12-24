@@ -27,7 +27,7 @@ pub const KEM: usize = 1_088;
 pub const KEM_KEY: usize = 1_184;
 /// A holder's part: the KEM's ciphertext, its share under its pad, the first 16 bytes of the pad's hash.
 pub const PART: usize = KEM + 32 + 16;
-/// The body's length is a multiple of this.
+/// The body's length is a multiple of this. So an entry shows how long its message is, to 32 bytes: that can tell a transfer from a call.
 const BLOCK: usize = 32;
 
 type Bytes32 = [u8; 32];

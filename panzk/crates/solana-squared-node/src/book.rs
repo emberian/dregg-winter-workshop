@@ -190,7 +190,7 @@ pub struct Env {
     pub faucet: Option<SigningKey>,
     /// What is noted of the checks of the batch that is being made.
     checks: RefCell<Checks>,
-    /// What the node's proofs draw their randomness from, beside the operating system's.
+    /// What the node's proofs draw their randomness from: the operating system's, drawn when this was made. Nobody else has it, whichever keys the node has or has not.
     entropy: [u8; 32],
     /// Where the interface of treasuries' floors is, and where this node keeps the certificates it has checked.
     floors: PathBuf,
@@ -220,7 +220,7 @@ pub(crate) fn statements_dir() -> PathBuf {
 }
 
 impl Env {
-    pub fn new(m: &NetworkManifest, entropy: [u8; 32], floors: Option<&Path>, dir: &Path) -> Result<Self, String> {
+    pub fn new(m: &NetworkManifest, floors: Option<&Path>, dir: &Path) -> Result<Self, String> {
         let of = m.step_chain()?;
         let mut world = World::default();
         world.add_step(of);
@@ -260,7 +260,7 @@ impl Env {
             },
             faucet: None,
             checks: RefCell::default(),
-            entropy,
+            entropy: panzk_zkvm::fresh_zk_seed(b"solana-squared/node-entropy/v1", [0; 32]).map_err(|e| format!("the system's randomness: {e}"))?,
             floors: floors.unwrap_or_else(statements_dir),
             admissions: dir.join("admissions"),
         })
@@ -361,7 +361,7 @@ impl Env {
         if SemTileCounts::of(&run).fits(room) { Ok(()) } else { Err("the batch has no room left for it in its proof: send it for the next".into()) }
     }
 
-    /// Randomness for one use, which `parts` name.
+    /// Randomness for one use, which `parts` name. It is the same when it is asked for again: a step that waits for the check of a proof is done once more, and has to make that proof.
     pub fn seed(&self, what: &[u8], parts: &[&[u8]]) -> [u8; 32] {
         let d = digest50_framed(b"solana-squared.node-seed/v1", &[&[&self.entropy[..], what][..], parts].concat());
         d[..32].try_into().expect("32 bytes")
@@ -1458,6 +1458,7 @@ impl Work {
                 let (to, spend) = (decode_hex_exact::<32>("to_hex", to_hex)?, Spend::from_bytes(&unhex("a spend", spend_wire_hex)?).ok_or("not a spend")?);
                 let out = lamports.checked_add(*fee).filter(|n| *n < LIMIT && *lamports != 0).ok_or("an amount")?;
                 let notes = self.state.notes.clone().ok_or("no shielded account")?;
+                recorded(change, &spend.made[0])?;
                 fresh(env, &self.state, &notes, &spend, out, &exit_binding(&notes.scope(), &key_of(&to), *lamports, *fee))?;
                 let clean = self.passes(env, &spend, admission_hex.as_deref(), false)?;
                 let salt = [vk_account(self.batch.ledger(), &p.notes)?.nonce, EXIT_SALT, 0, 0];
@@ -1975,6 +1976,20 @@ fn records_of(a: &MempoolAction) -> Vec<&ShieldedRecordWire> {
     }
 }
 
+/// The change of a spend, whose commitment is `cm`, comes with its record, also when nothing is left. Everybody reads the commitments and which of them have a record: a
+/// spend without one would say that its note was of just what it paid.
+pub(crate) fn recorded(change: &Option<ShieldedRecordWire>, cm: &Hash) -> Result<(), String> {
+    let good = change.as_ref().is_some_and(|r| r.commitment_hex.eq_ignore_ascii_case(&hex::encode(cm)));
+    good.then_some(()).ok_or_else(|| "the note's change comes without its record, and everybody would see that nothing is left of the note: send one for a change of nothing too".into())
+}
+
+/// A record that says nothing, of the note `cm`.
+#[cfg(test)]
+pub(crate) fn a_record(cm: &Hash) -> ShieldedRecordWire {
+    let bytes = dsig_realcrypto::mlkem_diversified::CT_BYTES;
+    ShieldedRecordWire { commitment_hex: hex::encode(cm), leaf_index: 0, ciphertext_hex: "11".repeat(bytes), body_hex: "22".repeat(40), sealed_hex: None }
+}
+
 /// The spend is of notes that are there and not spent, and its proof is of it.
 pub(crate) fn fresh(env: &Env, s: &DeskState, notes: &Shielded, spend: &Spend, out: u64, binding: &Hash) -> Result<(), String> {
     if spend.nullifiers.iter().any(|n| s.spent.iter().any(|x| x.0 == *n)) {
@@ -2300,6 +2315,7 @@ impl Draft {
         if self.w.slot() > *until {
             return Err("an offer past its last slot".into());
         }
+        recorded(change, &spend.made[1])?;
         fresh(env, &self.w.state, &notes, &spend, 0, &swap_binding(&notes.scope(), &p.shielded.digest(), *until))?;
         self.w.passes(env, &spend, admission_hex.as_deref(), true)?;
         env.takes()?;
@@ -2403,7 +2419,7 @@ impl Draft {
             let mut records = Vec::new();
             for (k, (f, cm)) in c.fills.iter().zip(&made).enumerate() {
                 let (s, left) = (&self.swaps[f.at], if k == 0 { c.left } else { 0 });
-                // Everybody reads the record. What was paid, and what came back, is for its owner.
+                // Everybody reads the record. What was paid, and what came back, is for its owner, and for the nodes that had the offer.
                 let sealed = seal_paid(&s.intent.offer.salt_out, told_paid(f.paid, left));
                 records.push(ShieldedRecordWire { commitment_hex: hex::encode(cm), sealed_hex: Some(hex::encode(sealed)), ..s.payout.clone() });
                 records.extend(s.change.clone());
@@ -2803,7 +2819,7 @@ mod tests {
     use crate::cli::{KeygenOptions, generate_cluster_configs};
     use crate::config::load_ed25519_signing_key;
     use dreggference_wire::pool5::pool5_pk_prf;
-    use dsig_realcrypto::mlkem_diversified::{CT_BYTES, Wallet};
+    use dsig_realcrypto::mlkem_diversified::Wallet;
     use panzk_zkvm::solana_squared::shielded_amm::NoteRecord;
 
     use panzk_zkvm::solana_squared::step::{HiddenBatch, Keys};
@@ -2902,7 +2918,7 @@ mod tests {
     fn an_account_is_made_with_the_payment_into_it() {
         let dir = tempfile::tempdir().unwrap();
         let made = generate_cluster_configs(&KeygenOptions { max_seqs: 1, max_rounds: 1, ticket_bits: 0, pool: false, ..KeygenOptions::new(dir.path().join("net")) }).unwrap();
-        let env = |n: u8| Env::new(&made.manifest, [n; 32], None, &dir.path().join(n.to_string())).unwrap();
+        let env = |n: u8| Env::new(&made.manifest, None, &dir.path().join(n.to_string())).unwrap();
         let (sequencer, member) = (env(1), env(2));
         let state = DeskState::genesis(&member, &made.manifest).unwrap();
         let mut t = Two { sequencer, member, state, records: vec![] };
@@ -2959,7 +2975,7 @@ mod tests {
         let execution = L1ExecutionKind::L1ZkProof { room: crate::cli::ROOM.into() };
         let options = KeygenOptions { max_seqs: 4, max_rounds: 1, ticket_bits: 0, pool: false, execution, ..KeygenOptions::new(dir.path().join("net")) };
         let m = generate_cluster_configs(&options).unwrap().manifest;
-        let env = |n: u8| Env::new(&m, [n; 32], None, &dir.path().join(n.to_string())).unwrap();
+        let env = |n: u8| Env::new(&m, None, &dir.path().join(n.to_string())).unwrap();
         let (sequencer, member) = (env(1), env(2));
         let state = DeskState::genesis(&member, &m).unwrap();
         let mut t = Two { sequencer, member, state, records: vec![] };
@@ -3021,7 +3037,7 @@ mod tests {
         let execution = L1ExecutionKind::L1ZkProof { room: crate::cli::ROOM.into() };
         let options = KeygenOptions { max_seqs: 4, max_rounds: 1, ticket_bits: 0, pool: false, execution, ..KeygenOptions::new(dir.path().join("net")) };
         let m = generate_cluster_configs(&options).unwrap().manifest;
-        let env = |n: u8| Env::new(&m, [n; 32], None, &dir.path().join(n.to_string())).unwrap();
+        let env = |n: u8| Env::new(&m, None, &dir.path().join(n.to_string())).unwrap();
         let (sequencer, member) = (env(1), env(2));
         let state = DeskState::genesis(&member, &m).unwrap();
         let mut t = Two { sequencer, member, state, records: vec![] };
@@ -3074,7 +3090,7 @@ mod tests {
         let execution = L1ExecutionKind::L1ZkProof { room: crate::cli::ROOM.into() };
         let options = KeygenOptions { max_seqs: 4, max_rounds: 1, ticket_bits: 0, pool: false, execution, ..KeygenOptions::new(dir.path().join("net")) };
         let m = generate_cluster_configs(&options).unwrap().manifest;
-        let env = |n: u8| Env::new(&m, [n; 32], None, &dir.path().join(n.to_string())).unwrap();
+        let env = |n: u8| Env::new(&m, None, &dir.path().join(n.to_string())).unwrap();
         let (sequencer, member) = (env(1), env(2));
         let state = DeskState::genesis(&member, &m).unwrap();
         let mut t = Two { sequencer, member, state, records: vec![] };
@@ -3116,7 +3132,7 @@ mod tests {
         let programs = vec![crate::config::ProgramEntry { address_hex: hex::encode(COUNTERS), elf_hex: hex::encode(elf) }];
         let options = KeygenOptions { max_seqs: 1, max_rounds: 1, ticket_bits: 0, programs, ..KeygenOptions::new(dir.path().join("net")) };
         let m = generate_cluster_configs(&options).unwrap().manifest;
-        let env = |n: u8| Env::new(&m, [n; 32], None, &dir.path().join(n.to_string())).unwrap();
+        let env = |n: u8| Env::new(&m, None, &dir.path().join(n.to_string())).unwrap();
         let (sequencer, member) = (env(1), env(2));
         let state = DeskState::genesis(&member, &m).unwrap();
         let chain = member.solana.clone().unwrap();
@@ -3297,7 +3313,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let made = generate_cluster_configs(&KeygenOptions { max_seqs: 1, max_rounds: 1, ticket_bits: 0, ..KeygenOptions::new(dir.path().join("net")) }).unwrap();
         let m = &made.manifest;
-        let env = |n: u8| Env::new(m, [n; 32], None, &dir.path().join(n.to_string())).unwrap();
+        let env = |n: u8| Env::new(m, None, &dir.path().join(n.to_string())).unwrap();
         let (mut sequencer, member) = (env(1), env(2));
         sequencer.faucet = Some(load_ed25519_signing_key(made.keys_dir.join("faucet.key")).unwrap());
         let state = DeskState::genesis(&member, m).unwrap();
@@ -3406,7 +3422,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let made = generate_cluster_configs(&KeygenOptions { max_seqs: 1, max_rounds: 1, ticket_bits: 0, ..KeygenOptions::new(dir.path().join("net")) }).unwrap();
         let m = &made.manifest;
-        let env = |n: u8| Env::new(m, [n; 32], None, &dir.path().join(n.to_string())).unwrap();
+        let env = |n: u8| Env::new(m, None, &dir.path().join(n.to_string())).unwrap();
         let (sequencer, member) = (env(1), env(2));
         let state = DeskState::genesis(&member, m).unwrap();
         let mut t = Two { sequencer, member, state, records: vec![] };
@@ -3458,7 +3474,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let made = generate_cluster_configs(&KeygenOptions { max_seqs: 1, max_rounds: 1, ticket_bits: 0, ..KeygenOptions::new(dir.path().join("net")) }).unwrap();
         let m = &made.manifest;
-        let env = |n: u8| Env::new(m, [n; 32], None, &dir.path().join(n.to_string())).unwrap();
+        let env = |n: u8| Env::new(m, None, &dir.path().join(n.to_string())).unwrap();
         let (mut sequencer, member) = (env(1), env(2));
         sequencer.faucet = Some(load_ed25519_signing_key(made.keys_dir.join("faucet.key")).unwrap());
         let state = DeskState::genesis(&member, m).unwrap();
@@ -3499,7 +3515,7 @@ mod tests {
         let (slot, notes) = (t.state.ledger.slot + 1, t.state.notes.clone().unwrap());
         let offer = Offer { sell: false, amount: SOL, least: 1, owner: address.owner_root(), salt_in: [1; 24], salt_out: [2; 24] };
         let x = notes.intend(&owned[0].1, offer, [3; 24], slot + 5, t.member.profile(), [4; 32]).unwrap();
-        let record = |cm: &Hash| ShieldedRecordWire { commitment_hex: hex::encode(cm), leaf_index: 0, ciphertext_hex: "11".repeat(CT_BYTES), body_hex: "22".repeat(40), sealed_hex: None };
+        let record = a_record;
         let swap = |x: &Intent| MempoolAction::ShieldedSwap {
             sell: x.offer.sell,
             amount: x.offer.amount,
@@ -3550,7 +3566,7 @@ mod tests {
         assert_eq!(net(&v.port, NATIVE), i128::from(98 * SOL - 500 - fee));
         assert!(net(&v.port, usd) > 0 && t.state.pool.unwrap() != first.after.pool.unwrap());
         let told: u64 = a.results[0].as_ref().unwrap()["paid"].as_str().unwrap().parse().unwrap();
-        // The record says what was paid to the note's owner alone.
+        // The record says what was paid to whoever had the offer's salt: its owner, and the nodes of the batch.
         let sealed: [u8; 16] = decode_hex_exact("", t.state.records.pool.iter().find_map(|r| r.sealed_hex.as_deref()).unwrap()).unwrap();
         assert!(told > 0 && seal_paid(&offer.salt_out, told_paid(told, 0)) == sealed);
         // The notes are the ledger's.
@@ -3564,9 +3580,17 @@ mod tests {
         let to = [0x77; 32];
         let spend = notes.exit(&change, key_of(&to), SOL, 9, [0; 4], [5; 24], slot + 1, t.member.profile(), [6; 32]).unwrap();
         let amm::Op::Exit { spend, .. } = spend.leg.op else { panic!("an exit") };
-        let exit = MempoolAction::ShieldedExit { to_hex: hex::encode(to), lamports: SOL, fee: 9, spend_wire_hex: hex::encode(spend.to_bytes()), change: None, admission_hex: None };
-        let a = t.batch(&[], vec![exit.clone(), exit, swap(&x)], &[]);
-        assert_eq!(a.results.iter().map(Result::is_ok).collect::<Vec<_>>(), [true, false, false]);
+        let exit = MempoolAction::ShieldedExit { to_hex: hex::encode(to), lamports: SOL, fee: 9, spend_wire_hex: hex::encode(spend.to_bytes()), change: Some(record(&spend.made[0])), admission_hex: None };
+        // One that shows that nothing is left of its note, or has another's record in its place, is refused.
+        let bare = |with: Option<ShieldedRecordWire>| {
+            let mut e = exit.clone();
+            let MempoolAction::ShieldedExit { change, .. } = &mut e else { unreachable!() };
+            *change = with;
+            e
+        };
+        let a = t.batch(&[], vec![bare(None), bare(Some(record(&spend.made[1]))), exit.clone(), exit, swap(&x)], &[]);
+        assert_eq!(a.results.iter().map(Result::is_ok).collect::<Vec<_>>(), [false, false, true, false, false]);
+        assert!(a.results[0].as_ref().unwrap_err().contains("without its record"));
         assert_eq!(a.exits, [Exit::pay(to, SOL)]);
 
         // A state that says something else than its ledger does not read.

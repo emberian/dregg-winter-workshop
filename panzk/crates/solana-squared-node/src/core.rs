@@ -73,7 +73,7 @@ use crate::book::{CLEARING_FEE, DeskState, Env, PublicPart, accounts_of, flows_o
 use panzk_zkvm::ratchet_floor::Measure;
 use panzk_zkvm::solana_squared::{agile, bounty};
 
-use crate::config::{L1ExecutionKind, NetworkManifest, RoleConfig, RoleKind, decode_hex_exact, load_ed25519_signing_key, load_secret_32};
+use crate::config::{L1ExecutionKind, NetworkManifest, RoleConfig, RoleKind, decode_hex_exact, load_ed25519_signing_key};
 use crate::l1::{L1Action, L1VaultSnapshot, Warrant};
 use crate::l1_shown::Shown;
 use crate::terms::{KeyJob, MadeKeys, Terms, read_steps};
@@ -1496,10 +1496,6 @@ impl NodeCore {
         let roster = manifest.member_pubkeys()?;
         let handoff = manifest.handoff()?;
         let mut com = Committee::new(handoff, &roster, manifest.ticket_bits, &manifest.member_registrations()?).map_err(why)?;
-        let entropy = match &cfg.secret_key_file {
-            Some(p) => load_secret_32(p)?,
-            None => handoff.members_root,
-        };
         let slots = slots::load(manifest, &cfg.network_manifest.with_file_name("slot-keys"))?;
         if manifest.producers.is_some() {
             // Nobody is a quorum before L1 has said whose stake it is.
@@ -1507,7 +1503,7 @@ impl NodeCore {
         } else {
             com.slots = slots.as_ref().map(|s| s.com.rules());
         }
-        let mut env = Env::new(manifest, entropy, cfg.certs_dir.as_deref(), &cfg.wal_dir)?;
+        let mut env = Env::new(manifest, cfg.certs_dir.as_deref(), &cfg.wal_dir)?;
         env.key_set = slots.as_ref().map_or(0, |s| s.key_set() as u64);
         let genesis = genesis(&env)?;
         let terms = match &manifest.producers {

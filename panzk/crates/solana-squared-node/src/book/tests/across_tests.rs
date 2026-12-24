@@ -12,7 +12,7 @@ const PLAIN: Root = [1, 0, 0, 0];
 
 fn two(dir: &Path) -> Two {
     let made = generate_cluster_configs(&KeygenOptions { max_seqs: 1, max_rounds: 1, ticket_bits: 0, pool: false, ..KeygenOptions::new(dir.join("net")) }).unwrap();
-    let env = |n: u8| Env { stakers: true, ..Env::new(&made.manifest, [n; 32], None, &dir.join(n.to_string())).unwrap() };
+    let env = |n: u8| Env { stakers: true, ..Env::new(&made.manifest, None, &dir.join(n.to_string())).unwrap() };
     let (sequencer, member) = (env(1), env(2));
     let state = DeskState::genesis(&member, &made.manifest).unwrap();
     Two { sequencer, member, state, records: vec![] }

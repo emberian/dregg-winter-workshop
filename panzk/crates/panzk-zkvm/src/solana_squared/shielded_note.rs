@@ -287,7 +287,8 @@ pub fn back_salt(out: &[u8; 24]) -> [u8; 24] {
     hash32(b"solana-squared.back-salt/v1", &[out])[..24].try_into().expect("24 bytes")
 }
 
-/// What an offer was paid and what is left of it, for its owner alone: under a key made of the payout's salt, which is in no public word.
+/// What an offer was paid and what is left of it, for its owner and for the nodes that had the offer: under a key made of the payout's salt, which is in no public word
+/// and is a term of the offer. So whoever makes or checks the batch reads it, as it reads the offer.
 /// Sealing is opening.
 pub fn seal_paid(salt_out: &[u8; 24], told: [u8; 16]) -> [u8; 16] {
     let pad = hash32(b"solana-squared.paid/v1", &[salt_out]);

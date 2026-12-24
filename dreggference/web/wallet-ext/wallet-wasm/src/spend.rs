@@ -251,7 +251,11 @@ impl Shielded {
     }
 
     pub fn mine(&self, keys: &NoteKeys, scope: &[u8; 32]) -> Vec<Mine> {
+        // What a spend of a whole note leaves is a note of nothing.
         let own = |owned: Owned| {
+            if owned.note.amount == 0 {
+                return None;
+            }
             // Where the tree has it, whatever the record says.
             let cm = owned.note.commitment();
             let at = self.leaves.iter().position(|l| l.0 == cm)?;
@@ -329,10 +333,10 @@ impl Fresh<'_> {
         self.keys.at(u64::from_le_bytes(self.bytes(&[what, b"/address"].concat())[..8].try_into().expect("8 bytes")))
     }
 
-    /// The owner and the salt of the change, and its record.
+    /// The owner and the salt of the change, and its record. There is one also when nothing is left: everybody sees which notes have a record.
     fn change(&self, asset: u64, left: u64) -> Result<(([u8; 32], [u8; 24]), Option<Record>), String> {
         let (note, record) = pay_to(&self.address(b"change"), asset, left, &self.bytes(b"change"))?;
-        Ok(((note.owner_root, note.salt), (left != 0).then(|| record.into())))
+        Ok(((note.owner_root, note.salt), Some(record.into())))
     }
 }
 

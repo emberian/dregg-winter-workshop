@@ -243,7 +243,7 @@ pub async fn run(o: LayersOptions) -> Result<(), String> {
     let m = NetworkManifest::load(&o.network)?;
     let desk = tokio::task::spawn_blocking(move || {
         let key = crate::config::load_ed25519_signing_key(&o.key_file)?;
-        let env = Env::new(&m, [0; 32], None, &std::env::temp_dir())?;
+        let env = Env::new(&m, None, &std::env::temp_dir())?;
         let (chain, child) = (env.solana.clone().ok_or("this network runs no Solana programs, so no account of one travels")?, env.child(0)?);
         let l1 = SolanaRpcL1Client::from_manifest(&m, Some(&o.key_file), None)?;
         let node = m.light_client_url.trim_end_matches('/').to_string();

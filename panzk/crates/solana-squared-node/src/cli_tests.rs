@@ -198,7 +198,7 @@ fn a_batch_has_room_in_its_proof() {
     let words: Vec<u64> = fs::read(dir.path().join("net").join(KEY_FILES[0])).unwrap().chunks_exact(8).map(|w| u64::from_le_bytes(w.try_into().unwrap())).collect();
     assert_eq!(hex::encode(sealed_key_digest(&words)), digest);
 
-    let mut env = Env::new(&m, [1; 32], None, dir.path()).unwrap();
+    let mut env = Env::new(&m, None, dir.path()).unwrap();
     let state = DeskState::genesis(&env, &m).unwrap();
     // To addresses that nobody has here, which is the kind of entry a small room has none of.
     let entries: Vec<Entry> = (0..64u8).map(|i| Entry { of: Deposit::value(1_000, solana_key(&[i + 1; 32])), brings: vec![] }).collect();

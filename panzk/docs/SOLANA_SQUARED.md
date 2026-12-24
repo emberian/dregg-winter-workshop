@@ -304,7 +304,8 @@ run by the tests `solana_squared_e2e` `mempool::`. Solana's order is the order, 
   with anything else in it has more (`MempoolBook.acts_at_least`, `entries_alone`). It settles on that proof, for whoever brings it: no certificate, no staker, no published data.
 * **Nothing is given back that stays.** `BOUNCE` leaves a claim: in the state with this root, this message does not run, or this account cannot be let in (`stuckOf`).
   `claim_run::stuck` establishes it by carrying the message out until it stops. This holds in every vault, not in this kind alone.
-* **Sealed entries** (`SEAL` 84, `RESOLVE` 85). The entry shows who signs it, its lamports, a commitment and an envelope. The vault names `n` key holders, `t` of whom open it together. A
+* **Sealed entries** (`SEAL` 84, `RESOLVE` 85). The entry shows who signs it, its lamports, a commitment and an envelope, and the
+  envelope's length shows that of the message to 32 bytes, which can tell a transfer from a call. The vault names `n` key holders, `t` of whom open it together. A
   holder never gives a key out. Once the entry's place on Solana is final it gives out the 32-byte pad of that one envelope, so there are no tickets, rounds or votes, and an
   order that never landed stays shut (`unplaced_stays_sealed`). L1 takes the key and the message on `t` signatures against the commitment. An envelope that is not sound is refused on
   `t` signatures, and one nobody opened in `V_KEYS` slots is void by anybody's call. Both go back.
