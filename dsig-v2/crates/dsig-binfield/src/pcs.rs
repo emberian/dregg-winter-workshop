@@ -106,10 +106,10 @@ pub enum BinTarget {
     /// 128-bit classical ROM soundness at `t = 2^64` queries: `192` bits of round-by-round
     /// soundness.
     Classical128,
-    /// 148-bit `[CDHZ25]` multi-round QROM soundness at `t = 2^64` queries (`+20`-bit union-bound
-    /// headroom for `<= 2^20`-node recursive `DagPcd` causal cones so the whole tree retains
-    /// `>= 128`-bit QROM knowledge soundness with zero security degradation;
-    /// [`accounting::meets_qrom_bits`]).
+    /// 148-bit `[CDHZ25]` multi-round QROM soundness at `t = 2^64` queries: 20 bits more than
+    /// `Qrom128`, so that the errors of up to `2^20` proofs of a recursion add up to at most `2^-128`
+    /// (Lean `DagPcdQromUnionBound.dag_pcd_error_sum_le`, which is that sum and no theorem about
+    /// extraction across the recursion; [`accounting::meets_qrom_bits`]).
     Qrom148,
     /// The level deployed hash-based proof systems report and the Ethereum Foundation's zkEVM
     /// requirement asks (128-bit provable security as `soundcalc` counts it): every round's
@@ -609,8 +609,14 @@ impl BinPcsParams {
     /// Recompute canonical parameters matching `self`'s `(bit_vars, log_inv_rate, schedule,
     /// final_vars, target, pow_bits)` for verifier validation. A shape that is the plan table's
     /// row for its size and target ([`crate::pcs_plan`]) takes the row's witness and query count;
-    /// any other shape is sized by the accounting's search.
+    /// any other shape is sized by the accounting's search. A digest narrower than the target's
+    /// ([`BinTarget::digest_width`]) has no canonical parameters: the target's accounting charges
+    /// collisions at that width (Lean `Row.soundness`, `Target.digestBytes`), and at 32 bytes that
+    /// term alone, `4 t^2 / 2^256`, is above `2^-128` at `t = 2^64`.
     pub fn canonical(&self) -> Result<Self, BinPcsError> {
+        if self.merkle.width.bytes() < self.target.digest_width().bytes() {
+            return Err(BinPcsError::Shape);
+        }
         if self.uses_keccak_merkle() && self.encoding != OpeningEncoding::Merged {
             return Err(BinPcsError::Shape);
         }
@@ -681,7 +687,8 @@ impl BinPcsParams {
     }
 
     /// These parameters with digests of `width` instead of the tier's
-    /// ([`BinTarget::digest_width`]). The descriptor binds the width.
+    /// ([`BinTarget::digest_width`]). The descriptor binds the width, and no opening is made or
+    /// taken at one narrower than the tier's ([`Self::canonical`]).
     pub fn with_digest_width(mut self, width: DigestWidth) -> Self {
         self.merkle.width = width;
         self
@@ -4329,7 +4336,7 @@ mod tests {
         let claims = vec![(z.clone(), mle_eval_bits(&words, &z))];
         for keccak in [false, true] {
             for width in DigestWidth::ALL {
-                let mut params = BinPcsParams::for_target(n, BinTarget::Classical128).unwrap().with_digest_width(width);
+                let mut params = BinPcsParams::for_destination(n, BinTarget::Everyday80, crate::pcs_plan::Destination::Offchain).unwrap().with_digest_width(width);
                 if keccak {
                     params = params.with_keccak_merkle();
                 }
@@ -4371,14 +4378,21 @@ mod tests {
         }
     }
 
-    /// The tier fixes the width: 32 bytes at `Everyday80` and `Common128`, 48 at the others.
+    /// The tier fixes the least width: 32 bytes at `Everyday80` and `Common128`, 48 at the others,
+    /// where parameters at a narrower one are not canonical.
     #[test]
     fn tiers_take_their_digest_width() {
         assert_eq!(BinTarget::Everyday80.digest_width(), DigestWidth::W32);
         assert_eq!(BinTarget::Common128.digest_width(), DigestWidth::W32);
         for t in [BinTarget::Classical128, BinTarget::Qrom128, BinTarget::Qrom148] {
             assert_eq!(t.digest_width(), DigestWidth::W48);
-            assert_eq!(BinPcsParams::for_target(20, t).unwrap().digest_width(), DigestWidth::W48);
+            let params = BinPcsParams::for_target(20, t).unwrap();
+            assert_eq!(params.digest_width(), DigestWidth::W48);
+            for narrow in [DigestWidth::W32, DigestWidth::W40] {
+                for p in [params.clone(), params.clone().with_keccak_merkle()] {
+                    assert_eq!(p.with_digest_width(narrow).canonical(), Err(BinPcsError::Shape), "{t:?} at {narrow:?}");
+                }
+            }
         }
     }
 

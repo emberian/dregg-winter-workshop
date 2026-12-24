@@ -305,7 +305,8 @@ fn prefix_binpcs_l36_l45_l64_transparent_hiding_and_split_bit_exact_parity() {
                 shipped.log_inv_rate,
                 shipped.fold_schedule.clone(),
                 shipped.final_vars,
-                shipped.target,
+                // A tier admits no digest narrower than its own.
+                if live_rows == 64 { shipped.target } else { BinTarget::Everyday80 },
                 0,
             )
             .unwrap()
@@ -524,11 +525,11 @@ fn forest_opening_bytes_at<E: ChallengeField>(accel: Option<&Rc<GpuBinPcsAcceler
 
 fn transparent_binpcs_matches_cpu<E: ChallengeField>(accel: &Rc<GpuBinPcsAccelerator>, rng: &mut SplitMix64) {
     for (bit_vars, target, encoding, dw) in [
-        (16usize, BinTarget::Classical128, OpeningEncoding::Merged, DigestWidth::W32),
+        (16usize, BinTarget::Everyday80, OpeningEncoding::Merged, DigestWidth::W32),
         (18, BinTarget::Qrom128, OpeningEncoding::CanopyPaths, DigestWidth::W48),
-        (20, BinTarget::Classical128, OpeningEncoding::Merged, DigestWidth::W40),
-        (22, BinTarget::Qrom128, OpeningEncoding::Merged, DigestWidth::W32),
-        (22, BinTarget::Classical128, OpeningEncoding::CanopyPaths, DigestWidth::W32),
+        (20, BinTarget::Everyday80, OpeningEncoding::Merged, DigestWidth::W40),
+        (22, BinTarget::Everyday80, OpeningEncoding::Merged, DigestWidth::W32),
+        (22, BinTarget::Common128, OpeningEncoding::CanopyPaths, DigestWidth::W32),
         (20, BinTarget::Classical128, OpeningEncoding::CanopyPaths, DigestWidth::W48),
     ] {
         let params = BinPcsParams::for_destination(bit_vars, target_at::<E>(target), Destination::Offchain)

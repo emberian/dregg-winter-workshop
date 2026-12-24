@@ -64,7 +64,7 @@ fn opening_time_at_the_calibration_rows() {
     let lines: Vec<&str> =
         source.lines().map(|l| l.trim().trim_start_matches("info: ")).filter(|l| l.starts_with("binpcs ") || l.starts_with("plan ")).collect();
     assert!(!lines.is_empty());
-    // `CALIB_DIGEST=32|40|48` measures every row at that digest width instead of its tier's.
+    // `CALIB_DIGEST=32|40|48` measures every row at that digest width instead of its tier's, which it may not be narrower than.
     let digest = std::env::var("CALIB_DIGEST").ok().map(|s| {
         DigestWidth::of_bytes(s.parse().expect("CALIB_DIGEST bytes")).expect("CALIB_DIGEST is 32, 40 or 48")
     });
