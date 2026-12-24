@@ -58,10 +58,14 @@ export type Judged = { taken: boolean; why: string | null; asked: { name: string
 /** An order that waits in the hall, or the house's word on what it will offer. Prices are lamports for a lot of the whole basket. */
 export type HallOrder = { sell: boolean; basket: [number, number]; limit: string; lots: string };
 export type HallResult = { seq: string; batch: string; prices: string[]; least: [number, number][]; orders: (HallOrder & { deposit: string; fill: string; back: string[]; house: boolean; owner: string })[] };
+/** Liquidity between two square-root prices of the concentrated pool. `is`: what it comes to at the price. `due`: its fees so far and what it is `owed`. `acts`: how often
+ * its owner has signed for it. */
+export type PoolRange = { id: string; owner: string; house: boolean; lower: string; upper: string; liquidity: string; acts: string;
+  is: { lamports: string; tokens: string }; due: { lamports: string; tokens: string }; owed: { lamports: string; tokens: string } };
 /** What there is to trade on beside the constant-product pool. */
 export type Markets = {
   slot: string; asset: string; house: string; feeParts: string; gives: { lamports: string; tokens: string; to: string[] };
-  clmm: { address: string; reserves: { lamports: string; tokens: string }; sqrtPrice: string; liquidity: string; tick: number; ticks: { sqrtPrice: string; net: string }[] };
+  clmm: { address: string; reserves: { lamports: string; tokens: string }; sqrtPrice: string; liquidity: string; tick: number; ticks: { sqrtPrice: string; net: string }[]; ranges: PoolRange[] };
   books: { address: string; house: boolean; makers: string[]; slots: { maker: number; ask: boolean; price: string; qty: string; owed: string; seq: string }[] }[];
   claims: ClaimMarket[];
   hall: {

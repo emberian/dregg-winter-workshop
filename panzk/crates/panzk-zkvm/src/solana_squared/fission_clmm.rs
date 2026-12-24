@@ -6,18 +6,21 @@
 //! whose prices that liquidity changes. An order moves the price along `x * y = L^2` from tick to tick until it is used up, with every
 //! amount rounded for the pool. As with a constant-product pool ([`super::fission`]) the pool's one leg is a proof that some orders
 //! take its one commitment to the other, and the digest of the orders with what each was paid ties them to what their owners signed.
-//! The ticks are opened and hashed once a proof, and an order is a lane for each tick it reaches.
+//! The ticks are opened and hashed once a proof, and an order is a lane for each tick it reaches. Whose the liquidity is, and how it comes and goes,
+//! is in [`ranges`].
 //!
 //! **An order is filled whole or not at all.** It is not when it would be paid less than its owner takes, when the price would pass its
 //! owner's limit, or when the ticks end before it does; whatever ticks it had crossed, the pool is then as it was.
+
+pub mod ranges;
 
 use std::sync::OnceLock;
 
 use dsig_binfield::{BinZkProfile, Destination};
 
 use super::fission::{self, Ask, PARTS, Pool, Terms, fee_of, moved};
-use super::step::{LIMIT, Root, chain, h, narrow};
-use super::{Asset, Digest, LegStatement};
+use super::step::{LIMIT, Root, chain, h};
+use super::{Asset, Digest};
 use crate::bushel_host::digest50;
 use crate::sem_vm::{SemExecution, SemHidingPolicy, SemOutcome, SemProveOptions, SemVmError, SemVmProgram, SemVmStatement, SemVmZkProof, StateAbi};
 
@@ -184,6 +187,8 @@ pub(super) struct Taken {
     paid: u64,
     order: [u64; 8],
     steps: Vec<Root>,
+    /// Where its lanes moved lamports, for the fees of ranges.
+    lanes: Vec<ranges::Lane>,
 }
 
 impl ClmmPool {
@@ -240,7 +245,7 @@ impl ClmmPool {
         let net = amount - fee_in;
         let (mut cur, mut liq, mut tick) = (self.sqrt_price, self.liquidity, self.tick);
         let (mut used, mut gross) = (0u64, 0u64);
-        let mut steps = Vec::new();
+        let (mut steps, mut lanes) = (Vec::new(), Vec::new());
         let filled = loop {
             let rem = net - used;
             let at = self.ticks[if sell { tick } else { tick + 1 }];
@@ -264,6 +269,7 @@ impl ClmmPool {
                 (false, _) => (if cross { need[0] } else { rem }, small(&tokens_between(liq, lo, hi, false))?),
             };
             used += din;
+            lanes.push(ranges::Lane { tick, liquidity: liq, lamports: if sell { out } else { din } });
             gross = gross.checked_add(out).filter(|g| *g < LIMIT && out < LIMIT)?;
             let (raw_out, fee_out) = fee_of(out_of, gross);
             steps.push([words(next)[0], words(next)[1], if sell { din } else { out }, raw_out]);
@@ -300,7 +306,7 @@ impl ClmmPool {
             }
         }
         let l = words(o.limit.unwrap_or(0));
-        Some(Taken { paid, order: [fission::how(&o.ask, o.limit.is_some()), amount, least, raw_in, l[0], l[1], 0, 0], steps })
+        Some(Taken { paid, order: [fission::how(&o.ask, o.limit.is_some()), amount, least, raw_in, l[0], l[1], 0, 0], steps, lanes })
     }
 }
 
@@ -309,7 +315,7 @@ fn tick_words(t: &Tick) -> Root {
     [lo, hi, t.net as u64, 0]
 }
 
-/// A leg of a pool's account: the proof of the orders it took.
+/// The proof of the orders that a pool took.
 #[derive(Clone, Debug)]
 pub struct ClmmLeg {
     pub key: ClmmKey,
@@ -395,13 +401,6 @@ impl ClmmLeg {
     /// account (Lean `clmmFissionBook_sound`).
     pub fn verify(&self, before: &Root, after: &Root, gained: &[i64; 2], profile: BinZkProfile) -> Result<(), SemVmError> {
         crate::checked::vm(book(), &self.statement(before, after, gained), &self.proof, profile, None)
-    }
-
-    /// Check the leg of a pool's account that `st` states. The account's key is compared by the caller.
-    pub fn verify_leg(&self, st: &LegStatement, profile: BinZkProfile) -> Result<(), String> {
-        let root = |d: &Digest| narrow(d).ok_or("a pool's commitment has 32 bytes");
-        let gained = moved(st, self.key.asset)?;
-        self.verify(&root(&st.before)?, &root(&st.after)?, &gained, profile).map_err(|e| format!("a concentrated pool's orders: {e:?}"))
     }
 }
 

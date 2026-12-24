@@ -19,7 +19,7 @@ use std::sync::OnceLock;
 use dsig_binfield::{BinZkProfile, Destination};
 
 use super::basket_market::Store;
-use super::fission_clmm::ClmmLeg;
+use super::fission_clmm::ranges::OrdersLeg;
 use super::fission_lob::{LobLeg, MakerFilled};
 use super::step::{LIMIT, Root, chain, h, narrow, wide};
 use super::{Asset, Delta, Digest, Key, LegStatement, NATIVE};
@@ -502,8 +502,9 @@ impl Book {
     }
 
     /// [`Self::pool`] for a concentrated-liquidity pool.
-    pub(super) fn clmm(&self, st: &LegStatement, p: &ClmmLeg, profile: BinZkProfile) -> Result<(), String> {
+    pub(super) fn clmm(&self, st: &LegStatement, p: &OrdersLeg, profile: BinZkProfile) -> Result<(), String> {
         p.verify_leg(st, profile)?;
+        let p = &p.proof;
         self.venue(st, p.key.asset, Proved { orders: p.orders, fills: p.fills, makers: Vec::new() })
     }
 

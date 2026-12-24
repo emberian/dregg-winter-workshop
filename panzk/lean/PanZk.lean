@@ -180,6 +180,7 @@ import PanZk.Zkvm.SemVmHiddenSolanaSquared
 import PanZk.Zkvm.SolanaSquaredClosingVenue
 import PanZk.Zkvm.ProofFission.Sound
 import PanZk.Zkvm.ProofFission.ClmmSound
+import PanZk.Zkvm.ProofFission.ClmmRangeLeg
 import PanZk.Zkvm.ProofFission.OrderbookSound
 import PanZk.Zkvm.SolanaSquaredVault
 import PanZk.Zkvm.SolanaSquaredBounty

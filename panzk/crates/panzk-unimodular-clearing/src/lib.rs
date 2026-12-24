@@ -16,6 +16,7 @@
 pub mod account;
 pub mod bind;
 pub mod order;
+pub mod range_ticket;
 pub mod slots;
 pub mod solver;
 pub mod ticket;

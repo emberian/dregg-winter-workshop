@@ -865,6 +865,50 @@ export class Ledger {
     });
   }
 
+  /** Liquidity between two square-root prices of the concentrated pool, for these amounts at most. What it does not need is owed to the range. */
+  addRange(of: { lower: string; upper: string; lamports: string; tokens: string }, liquidity: bigint): Promise<Entry> {
+    return this.#do("Liquidity put in the pool", async () => {
+      const { node, n, me, here } = await this.#pinned(), before = await node.state(), number = crypto.getRandomValues(new BigUint64Array(1))[0]!;
+      const got = await this.#venue<{ range: string }>(node, async () => {
+        const a = await this.#mine(), m = await this.#markets(node), { slot } = await node.next();
+        const s = await this.wallet.approve({ rangeMint: { at: m.clmm.address, asset: m.asset, ...of, liquidity, number, fee: FEE, nonce: a.nonce, slot } });
+        return { act: "mint_range", owner_key: words(here), signer_pubkey_hex: me, lower: of.lower, upper: of.upper, liquidity: new U64(liquidity), lamports: new U64(of.lamports), tokens: new U64(of.tokens),
+          nonce: new U64(number), fee: new U64(FEE), signature_hex: s.signature };
+      });
+      const { seq } = await this.#at(node, n, before.slot);
+      return { seq, moved: String(-BigInt(of.lamports) - FEE), detail: `It is range ${got.range} of the pool.` };
+    });
+  }
+
+  /** Take a range out of the concentrated pool, or its fees alone. In one batch what it comes to is set aside for it, and in the next it is paid. */
+  takeRange(id: string, all: boolean): Promise<Entry> {
+    return this.#do(all ? "Liquidity taken out of the pool" : "Fees of a range", async () => {
+      const { node, n, me, here } = await this.#pinned();
+      const mine = async () => {
+        const m = await this.#markets(node), r = m.clmm.ranges.find(r => r.id === id);
+        if (!r || r.owner !== me) throw new Error("The pool has no such range of this wallet.");
+        return { m, r };
+      };
+      const { r: was } = await mine();
+      if (was.liquidity !== "0" && (all || was.due.lamports !== was.owed.lamports)) {
+        await this.#venue(node, async () => {
+          const { m, r } = await mine(), liquidity = all ? r.liquidity : "0";
+          const s = await this.wallet.approve({ rangeBurn: { at: m.clmm.address, range: id, acts: r.acts, liquidity, of: r.liquidity } });
+          return { act: "burn_range", range: new U64(id), liquidity: new U64(liquidity), signature_hex: s.signature };
+        });
+        await this.#appears(async () => BigInt((await mine()).r.acts) > BigInt(was.acts) || null);
+      }
+      const before = await node.state();
+      const { takes } = await this.#venue<{ takes: { lamports: string; tokens: string } }>(node, async () => {
+        const [{ m, r }, a, { slot }] = await Promise.all([mine(), this.#mine(), node.next()]);
+        const { signatures: s } = await this.wallet.approve({ rangeCollect: { at: m.clmm.address, asset: m.asset, range: id, acts: r.acts, lamports: r.owed.lamports, tokens: r.owed.tokens, nonce: a.nonce, slot } }) as { signatures: string[] };
+        return { act: "collect_range", owner_key: words(here), signer_pubkey_hex: me, range: new U64(id), leave_hex: s[0], to_hex: s[1] };
+      });
+      const { seq } = await this.#at(node, n, before.slot), { asset } = await this.#markets(node);
+      return { seq, moved: takes.lamports, detail: `${takes.lamports} lamports and ${takes.tokens} units of asset ${asset}.` };
+    });
+  }
+
   /** The hall as a request names it, once the ledger's account at its address is under the key that these numbers make. */
   async #hall(m: Markets): Promise<{ at: string; stores: string[]; hall: Markets["hall"]["market"] }> {
     const { market: hall, address: at, stores } = m.hall, key = this.wallet.core.call<string>({ hallKey: { hall } }), there = await this.#account(at);

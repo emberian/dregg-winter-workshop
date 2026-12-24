@@ -110,6 +110,8 @@ A swap against a pool looks like a job for a program. Its effect is a few number
 
 `ProofFission.Venue` is such a rule. An accepted proof of a batch says that the pool under the root after is the one that these orders leave, one after another, and that each owner was paid what the pool pays (`cpmmFissionBook_sound`, `batch_fills`). The ledger then sees one leg. It would have come to the same state with a transaction an order (`orders_settle_as_transactions`). Three venues have this proof: a constant-product pool, a pool with concentrated liquidity, and a book of limit orders in which a better price goes first and, at one price, the earlier quote (`orderbook_price_time_priority`).
 
+The liquidity of the concentrated pool is made of _ranges_, each of which has an owner. An order's fee is divided among the ranges that were in force where the order went. A receiver has the pool and the orders, so it walks them itself, and the pool's proof says where that walk ends. What was earned above each tick is in the account's commitment beside the pool, and nobody can show another (`shown_is`, `leg_is_trades`). Every amount is rounded for the pool. So after any run of orders, ranges made and ranges taken out, the account covers all ranges at once, and each owner can leave with its liquidity at the price, its fees and what it was owed, by two acts that need nobody else (`every_range_leaves`).
+
 === Shielded offers and a public pool
 
 Ada offers 5 SOL for dollars and Ben offers dollars for 3 SOL, neither to be seen. Each proves with its own key that a note of theirs becomes an *intent* note, for a price limit and up to a last slot. Whoever clears pairs what can be paired and sends the remaining 2 SOL to the public pool, as one order in the same transaction.
