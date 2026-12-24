@@ -286,7 +286,13 @@ impl<R: L1Rpc> VaultClient<R> {
             let with = if n == 0 { String::new() } else { format!(" and the {n} before it") };
             eprintln!("batch {}{with} settled on L1 in {} ms:{times}", h.seq, begun.elapsed().as_millis());
         }
-        if settled { Ok(s.units) } else { Err(s.refused.join("; ")) }
+        if settled {
+            return Ok(s.units);
+        }
+        // Solana says of a purse that is empty no more than the number 1.
+        let (has, needs) = (self.balance(&by.pubkey().to_bytes())?, if by_word { 0 } else { self.rpc.rent_exempt_minimum(MOST_LENT)? });
+        let short = if has < needs { format!("; {} has {has} lamports now, and settling lends Solana up to {needs}", by.pubkey()) } else { String::new() };
+        Err(s.refused.join("; ") + &short)
     }
 
     /// The payer's account for checks of this vault's proofs, and the seed it has under the payer's key.
@@ -651,14 +657,22 @@ impl<R: L1Rpc> Settling<'_, R> {
             }
             let (first, mut n) = (all.len(), done.unwrap_or(0));
             let mut units = 100_000;
+            // The accounts of the one proof that this transaction has read. They go before another proof has any.
+            let mut read: Vec<Instruction> = vec![];
             while let Some(call) = shown.calls.get(n) {
                 let mut more = Vec::new();
                 let mut accounts = ours.clone();
                 let mut data = call.data.clone();
+                if data[0] == vault::CLAIMS_SPENT && !read.is_empty() {
+                    break;
+                }
+                let mut reads = vec![];
                 if data[0] == vault::CLAIMS_SPENT {
                     let which = shown.calls[..n].iter().filter(|c| c.data[0] == vault::CLAIMS_SPENT).count();
-                    let Some(stage) = self.checked(shown.checks.get(which).ok_or("a proof that nobody gave")?)? else { return Ok(false) };
+                    let check = shown.checks.get(which).ok_or("a proof that nobody gave")?;
+                    let Some(stage) = self.checked(check)? else { return Ok(false) };
                     accounts.push(ro(stage));
+                    reads = self.unchecked(std::slice::from_ref(check))?;
                 }
                 if !call.signed.is_empty() {
                     // The signatures are the instruction before it.
@@ -674,6 +688,7 @@ impl<R: L1Rpc> Settling<'_, R> {
                     break;
                 }
                 (units, n) = (units + more_units, n + 1);
+                read.extend(reads);
             }
             if all.len() == first && done.is_some() {
                 return self.no(format!("claim {n} is longer than a transaction"));
@@ -688,6 +703,10 @@ impl<R: L1Rpc> Settling<'_, R> {
                 return Ok(false);
             }
             done = Some(n);
+            // What the claims' account has read of a proof it keeps. Its rent is lent again for the next, so a batch lends no more for many proofs than for one ([`MOST_LENT`]).
+            if !read.is_empty() && !self.sent_all(&[Call::new(read, CALL_UNITS)], false)? {
+                return Ok(false);
+            }
         }
         Ok(true)
     }
@@ -827,8 +846,11 @@ impl<R: L1Rpc> Settling<'_, R> {
         self.told += 1;
         let landed = self.l1.rpc.submit_behind(&tx, &flying);
         if self.took(landed)? {
-            // The batch is settled whatever comes of these: what is left is rent, and a check of the same proof finds it.
-            for some in checks.chunks(CLOSED_AT_ONCE) {
+            // The batch is settled whatever comes of these: what is left is rent, and a check of the same proof finds it. Most were closed when they had been read, but an attempt can have stopped before that.
+            let at: Vec<Pubkey> = checks.iter().map(|c| c.accounts[1].pubkey).collect();
+            let there = self.l1.rpc.heads(&at, 0).unwrap_or_default();
+            let left: Vec<Instruction> = checks.into_iter().zip(there).filter(|(_, a)| a.is_some()).map(|(c, _)| c).collect();
+            for some in left.chunks(CLOSED_AT_ONCE) {
                 let _ = self.sent_all(&[Call::new(some.to_vec(), CALL_UNITS)], false);
             }
             return Ok(true);

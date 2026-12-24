@@ -68,7 +68,7 @@ solana-squared stake   --manifest https://<host>/node --staker-key <your key>   
 solana-squared unstake --manifest https://<host>/node --staker-key <your key>
 ```
 
-**In a network of one sequencer such a stake decides nothing.** The committee certifies the batches there, and the operator's own bond stands behind the promises. Yours is in the table on Solana, is paid back when you take it out, and earns nothing. In a network of many producers the command refuses, for the reason above.
+**In a network of one sequencer such a stake decides nothing.** The committee certifies the batches there, and the operator's own bond stands behind the promises. Yours is in the table on Solana, is paid back after you take it out, and earns nothing. **Paid back means after some 43 days on Devnet**: a stake stays at risk until the second epoch of the lottery after is over, 15.5 million slots, also in a network that draws no lots. `unstake` prints the slot. In a network of many producers the command refuses, for the reason above.
 
 ## Sealed orders
 

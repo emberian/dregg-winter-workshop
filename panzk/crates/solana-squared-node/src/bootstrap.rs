@@ -114,7 +114,7 @@ pub fn bootstrap(dir: &Path, funder: &Path, payer_lamports: u64, faucet_lamports
 
     // A prover settles when the sequencer is gone, and a producer its own batches.
     let settles = PURSE + l1.needs_to_settle(&m.execution)?;
-    let mut purses = vec![(payer.pubkey(), payer_lamports.checked_add(first).ok_or("more lamports than there are")?), (operator.pubkey(), PURSE), (authority.pubkey(), PURSE + l1.circuits_cost(&m)?), (Pubkey::new_from_array(m.finder_pubkey()?), PURSE)];
+    let mut purses = vec![(payer.pubkey(), payer_lamports.max(settles).checked_add(first).ok_or("more lamports than there are")?), (operator.pubkey(), PURSE), (authority.pubkey(), PURSE + l1.circuits_cost(&m)?), (Pubkey::new_from_array(m.finder_pubkey()?), PURSE)];
     for j in 0.. {
         let name = format!("prover-{j}.key");
         if !keys.join(&name).exists() {

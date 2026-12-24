@@ -1128,6 +1128,37 @@ impl ProvedSlab {
 /// with their trusted pin (for Solana, [`crate::keccak::sbf_vk_digest`]).
 pub fn verify_solana_slab_host(vk_payload: &[u8], proved: &ProvedSlab) -> Result<(), u32> {
     let vk = VkView::parse(vk_payload).ok_or(ERR_INVALID_VK)?;
+    let mut stage = frozen_stage(&vk, proved)?;
+    let mut cranks = 0usize;
+    loop {
+        if verify_crank_step(&HostKeccak256, &vk, &mut stage, 0)? {
+            return Ok(());
+        }
+        cranks += 1;
+        if cranks > 25_000 {
+            return Err(ERR_PROOF_FORMAT);
+        }
+    }
+}
+
+/// The beginning of a stage, from its tier to the check's state, before each counted crank of `budget` that checks `proved`, and after the last: one more than it takes. Each crank goes on from what is
+/// there, so this many can be sent at once, and where a stage is among these says how many it still takes.
+pub fn counted_cranks(vk_payload: &[u8], proved: &ProvedSlab, budget: u64) -> Result<Vec<Vec<u8>>, u32> {
+    let vk = VkView::parse(vk_payload).ok_or(ERR_INVALID_VK)?;
+    let mut stage = frozen_stage(&vk, proved)?;
+    let mut heads = vec![stage[STAGE_TIER..STAGE_STATE_OFF].to_vec()];
+    while heads.len() < 1_000 {
+        let done = verify_crank(&HostKeccak256, &vk, &mut stage, u8::MAX as usize, Crank::Counted { budget })?;
+        heads.push(stage[STAGE_TIER..STAGE_STATE_OFF].to_vec());
+        if done {
+            return Ok(heads);
+        }
+    }
+    Err(ERR_PROOF_FORMAT)
+}
+
+/// The stage of `proved` as the program has it when it is written and frozen.
+fn frozen_stage(vk: &VkView<'_>, proved: &ProvedSlab) -> Result<Vec<u8>, u32> {
     let tier = proved.security_tier;
     let payload_off = stage_payload_off_for_tier(tier).ok_or(ERR_PROOF_FORMAT)?;
     let tail_len = vk.wprg.scratch_tail_bytes_for_tier(tier);
@@ -1142,17 +1173,10 @@ pub fn verify_solana_slab_host(vk_payload: &[u8], proved: &ProvedSlab) -> Result
     stage[STAGE_PROOF_LEN..STAGE_WRITTEN].copy_from_slice(&(p.len() as u32).to_le_bytes());
     stage[STAGE_BATCH_COUNT..STAGE_RESERVED].copy_from_slice(&proved.batch_count.to_le_bytes());
     stage[STAGE_TAIL_LEN..STAGE_MERKLE_LVL].copy_from_slice(&(tail_len as u32).to_le_bytes());
+    stage[STAGE_WRITTEN..STAGE_WRITTEN + 4].copy_from_slice(&(p.len() as u32).to_le_bytes());
+    stage[STAGE_KIND] = STAGE_KIND_SLAB;
     stage[payload_off..payload_off + p.len()].copy_from_slice(p);
-    let mut cranks = 0usize;
-    loop {
-        if verify_crank_step(&HostKeccak256, &vk, &mut stage, 0)? {
-            return Ok(());
-        }
-        cranks += 1;
-        if cranks > 25_000 {
-            return Err(ERR_PROOF_FORMAT);
-        }
-    }
+    Ok(stage)
 }
 
 /// Verify a [`ProvedSlab`] locally while enforcing a minimum [`SolanaSecurityTier`].

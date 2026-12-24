@@ -57,7 +57,9 @@ fn hex_of(k: &Root) -> String {
 }
 
 fn root_of(what: &str, s: &str) -> Result<Root, String> {
-    decode_hex_exact::<32>(what, s).map(|k| key_of(&k))
+    // As `open` prints it, or as Solana's tools and the other commands do.
+    let base58 = || s.parse::<solana_address::Address>().ok().map(|a| a.to_bytes());
+    base58().map_or_else(|| decode_hex_exact::<32>(what, s), Ok).map(|k| key_of(&k))
 }
 
 /// The accounts that lead to a ledger, as `<account>/<account>`; nothing for the network itself.
