@@ -54,7 +54,7 @@ theorem atoms_ok {S : Runtime} {fs : List Stm} (T : Tidy S) {n d : Nat} : ∀ (s
     · obtain ⟨p, p', q, e⟩ := atoms_ok T b v hv m g' k.flat h2 x hx
       exact ⟨p, p', (k.mono fun w hw => List.mem_append_left _ hw).trans (q.mono fun w hw => List.mem_append_right _ hw), e⟩
   | .skip, W, _, g, g', F, h, x, hx | .st .., W, _, g, g', F, h, x, hx | .sys .., W, _, g, g', F, h, x, hx | .refuse _, W, _, g, g', F, h, x, hx
-  | .unless .., W, _, g, g', F, h, x, hx | .loop .., W, _, g, g', F, h, x, hx | .call _, W, _, g, g', F, h, x, hx | .raw _, W, _, g, g', F, h, x, hx => by
+  | .unless .., W, _, g, g', F, h, x, hx | .ite .., W, _, g, g', F, h, x, hx | .loop .., W, _, g, g', F, h, x, hx | .call _, W, _, g, g', F, h, x, hx | .raw _, W, _, g, g', F, h, x, hx | .ask .., W, _, g, g', F, h, x, hx => by
     cases List.mem_singleton.1 hx; exact ⟨g, g', .refl F, h⟩
 
 /-- **Each of the checks held of what the handler was given.** -/

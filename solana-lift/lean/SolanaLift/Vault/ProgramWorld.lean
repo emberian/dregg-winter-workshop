@@ -95,7 +95,7 @@ inductive Life (S₀ : Runtime) (K : List UInt8 → Nat → UInt64) (Q : Asked) 
   | deployed {W : World} (now : Nat) (sound : ∀ k, Sound (W k)) (none_ : ∀ k, ¬ (W k).own I) (free : ∀ V, Vs V → ∀ (t : Kind) (n : Nat) k, At S₀ I V t n k → (W k).nobodys) : Life S₀ K Q I Vs out [] now W
   /-- A transaction ran the file, with success. -/
   | ran {rs : List Past_} {clock now k : Nat} {W W' : World} {S : Runtime} {h : SyscallHandler} {vm v : VmState} (was : Life S₀ K Q I Vs out rs clock W) (on : clock ≤ now) (host : Host S₀ S K I h now)
-      (V : Entry vm) (F : Flat vm.mem) (run : runFuel out.prog h k vm = .halt .ok v)
+      (V : Entry vm) (F : Flat vm.mem) (run : Accepts out.prog h k vm v)
       (turn : ∀ {m : GuestMem} {c D l : Nat} {A L : Nat → Nat}, Walks S vm.mem m → Began vm.mem m c A L D l → Turn S₀ S K I Vs Q W W' m v.mem c A D l)
       (begun : ∀ k, IsVault (W' k) I → Vs k)
       /- A record that the run made, or that it took lamports from and did not close, has some lamports after it, and so has a vault that it began. -/
@@ -454,7 +454,7 @@ theorem sorts : ∀ x ∈ handlers, (∃ v, (x.1, v) ∈ onVault) ∨ x = (Life.
 
 /-- **One run**: every vault's books are right after it, or it met a clash. -/
 theorem ran_stands {out : Assembled} (b : build = .ok out) (names : Names S₀ I Vs) (hd : Handled Tx K Q N) (ck : Checked_ Tx) {rs : List Past_} {h : SyscallHandler} {vm v : VmState} {k : Nat}
-    (st : Stands S₀ Tx K Q N I Vs n clock W) (hn : n < 2 ^ 36) (ht : now < 2 ^ 62) (on : clock ≤ now) (host : Host S₀ S K I h now) (V : Entry vm) (F : Flat vm.mem) (run : runFuel out.prog h k vm = .halt .ok v)
+    (st : Stands S₀ Tx K Q N I Vs n clock W) (hn : n < 2 ^ 36) (ht : now < 2 ^ 62) (on : clock ≤ now) (host : Host S₀ S K I h now) (V : Entry vm) (F : Flat vm.mem) (run : Accepts out.prog h k vm v)
     (turn : ∀ {m : GuestMem} {c D l : Nat} {A L : Nat → Nat}, Walks S vm.mem m → Began vm.mem m c A L D l → Turn S₀ S K I Vs Q W W' m v.mem c A D l) (begun : ∀ k, IsVault (W' k) I → Vs k)
     (kept_paid : ∀ k, (W' k).own I → ¬ ((W k).own I ∧ NoLess (W k) (W' k)) → ((∃ V, Vs V ∧ ∃ (t : Kind) (n : Nat), At S₀ I V t n k) ∨ IsVault (W' k) I ∧ ¬ IsVault (W k) I) → Funded (W' k)) :
     Met S₀ K Q I (⟨W, S, vm.mem⟩ :: rs) ∨ Stands S₀ Tx K Q N I Vs (n + 1) now W' := by

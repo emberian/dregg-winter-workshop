@@ -632,16 +632,16 @@ theorem ne_zero_iff {a : UInt64} {n : Nat} (h : a.toNat = n + 1) : (a - 1).toNat
 
 /-- What the code of an act does. -/
 theorem Act.goes {cs : List Code} (P : Is prog cs) {n f k : Nat} {callee cost} (C : Callee prog cs n f k callee cost) :
-    ∀ (a : Act), a.ok n f = true → a.code.ok = true → ∀ {vm : VmState} {s : St}, Sim vm s → vm.frames.size = k →
-      At prog vm.pc (a.code.emit (start cs)) → Does prog vm (a.costWith callee cost s) (vm.pc + a.code.len) (a.evalWith callee s) := by
+    ∀ (a : Act), a.ok n f = true → a.code.ok = true → ∀ {vm : VmState} {s : St} {o : Outs}, Sim vm s → vm.frames.size = k →
+      At prog vm.pc (a.code.emit (start cs) o) → Does prog vm (a.costWith callee cost s) (vm.pc + a.code.len) (a.evalWith callee s) := by
   intro a
   induction a with
-  | nop => intro _ _ vm s S _ _; exact ⟨fun t e => by cases e; exact Goes.nil S, fun e => by cases e⟩
+  | nop => intro _ _ vm s q S _ _; exact ⟨fun t e => by cases e; exact Goes.nil S, fun e => by cases e⟩
   | seq a b iha ihb =>
-    intro ok ok' vm s S hk A
+    intro ok ok' vm s q S hk A
     simp only [Act.ok, Bool.and_eq_true] at ok
     simp only [Act.code, Code.ok, Bool.and_eq_true] at ok'
-    have A : At prog vm.pc (a.code.emit (start cs) ++ b.code.emit (start cs)) := A
+    have A : At prog vm.pc (a.code.emit (start cs) _ ++ b.code.emit (start cs) _) := A
     obtain ⟨i1, i2⟩ := iha ok.1 ok'.1 S hk A.left
     have A2 := A.right
     rw [Code.emit_length] at A2
@@ -655,7 +655,7 @@ theorem Act.goes {cs : List Code} (P : Is prog cs) {n f k : Nat} {callee cost} (
       · rw [← Nat.add_assoc, ← hp]; exact (ihb ok.2 ok'.2 S' (by rw [hf]; exact hk) (by rw [hp]; exact A2)).1 t e
       · exact (ihb ok.2 ok'.2 S' (by rw [hf]; exact hk) (by rw [hp]; exact A2)).2 e
   | set r e =>
-    intro ok _ vm s S _ A
+    intro ok _ vm s q S _ A
     simp only [Act.ok, Bool.and_eq_true, decide_eq_true_eq] at ok
     have A : At prog vm.pc (flat (e.code 0 ++ [.alu64Reg .mov (rg r) (rg 0)])) := A
     simp only [flat_append, flat_one] at A
@@ -673,7 +673,7 @@ theorem Act.goes {cs : List Code} (P : Is prog cs) {n f k : Nat} {callee cost} (
     · subst h; rw [d]; simp
     · rw [g q h2 h, S'.reg q h1 h2, St.set_reg, Regs.set_ne _ _ (rg_ne h2 (by omega) h)]
   | put a v =>
-    intro ok _ vm s S _ A
+    intro ok _ vm s q S _ A
     simp only [Act.ok, Bool.and_eq_true] at ok
     have A : At prog vm.pc (flat (a.code 0 ++ (v.code 1 ++ [.stx .b8 (rg 0) (rg 1) 0]))) := A
     rw [← List.append_assoc, flat_append, flat_one] at A
@@ -709,7 +709,7 @@ theorem Act.goes {cs : List Code} (P : Is prog cs) {n f k : Nat} {callee cost} (
           rw [e1, off_zero, UInt64.add_zero, S'.mem] at h
           simp [St.wrote, h] at e
   | putAt r o v =>
-    intro ok _ vm s S _ A
+    intro ok _ vm s q S _ A
     simp only [Act.ok, Bool.and_eq_true, decide_eq_true_eq] at ok
     have A : At prog vm.pc (flat (v.code 0 ++ [.stx .b8 (rg r) (rg 0) o])) := A
     simp only [flat_append, flat_one] at A
@@ -741,7 +741,7 @@ theorem Act.goes {cs : List Code} (P : Is prog cs) {n f k : Nat} {callee cost} (
         rw [S'.reg r ok.1.1 ok.1.2, S'.mem] at h
         simp [St.wrote, h] at e
   | need op x y =>
-    intro ok _ vm s S _ A
+    intro ok _ vm s q S _ A
     simp only [Act.ok, Bool.and_eq_true] at ok
     have A : At prog vm.pc (flat (x.code 0 ++ y.code 1) ++ (some ((⟨op, rg 0, .reg (rg 1)⟩ : Cond).jump (Int16.ofNat (Code.ops refuse).len)) :: flat refuse)) := A
     obtain ⟨i1, i2⟩ := two_goes P ok.1 ok.2 S A.left
@@ -772,10 +772,10 @@ theorem Act.goes {cs : List Code} (P : Is prog cs) {n f k : Nat} {callee cost} (
           rw [j w S' e1 e2, ite_eq_right h, hp] at this
           exact this.never fun u ⟨S'', _⟩ hq _ => refuse_never P S'' (by rw [hq]; exact A.right.tail)
   | «unless» op x y b ih =>
-    intro ok ok' vm s S hk A
+    intro ok ok' vm s q S hk A
     simp only [Act.ok, Bool.and_eq_true] at ok
     simp only [Act.code, Code.ok, Bool.and_eq_true, decide_eq_true_eq] at ok'
-    have A : At prog vm.pc (flat (x.code 0 ++ y.code 1) ++ (some ((⟨op, rg 0, .reg (rg 1)⟩ : Cond).jump (Int16.ofNat b.code.len)) :: b.code.emit (start cs))) := A
+    have A : At prog vm.pc (flat (x.code 0 ++ y.code 1) ++ (some ((⟨op, rg 0, .reg (rg 1)⟩ : Cond).jump (Int16.ofNat b.code.len)) :: b.code.emit (start cs) _)) := A
     obtain ⟨i1, i2⟩ := two_goes P ok.1.1 ok.1.2 S A.left
     simp only [Act.evalWith]
     cases ex : x.val s with
@@ -812,12 +812,12 @@ theorem Act.goes {cs : List Code} (P : Is prog cs) {n f k : Nat} {callee cost} (
           have := (i w S' hp hf).1 t e
           rwa [hp, Nat.add_assoc (vm.pc + _), Nat.add_assoc vm.pc] at this
   | loop r b ih =>
-    intro ok ok' vm s S hk A
+    intro ok ok' vm s q S hk A
     simp only [Act.ok, Bool.and_eq_true, decide_eq_true_eq] at ok
     simp only [Act.code, Code.ok, Bool.and_eq_true, decide_eq_true_eq] at ok'
     have hr := rg_lt (show r < 11 by omega)
     let L := b.code.len + 1 + 1
-    have A : At prog vm.pc (some ((⟨.eq, rg r, .imm 0⟩ : Cond).jump (Int16.ofNat (b.code.len + 1 + 1))) :: ((b.code.emit (start cs) ++ slots (.alu64Imm .add (rg r) (-1))) ++
+    have A : At prog vm.pc (some ((⟨.eq, rg r, .imm 0⟩ : Cond).jump (Int16.ofNat (b.code.len + 1 + 1))) :: ((b.code.emit (start cs) _ ++ slots (.alu64Imm .add (rg r) (-1))) ++
       [some ((⟨.ne, rg r, .imm 0⟩ : Cond).jump (Int16.ofInt (-(b.code.len + 1 + 1 : Nat))))])) := A
     have z : sext32To64 0 = 0 := by decide
     have m : sext32To64 (-1) = (0 : UInt64) - 1 := by decide
@@ -906,7 +906,7 @@ theorem Act.goes {cs : List Code} (P : Is prog cs) {n f k : Nat} {callee cost} (
       · exact (inner n S' (by rw [hf]; exact hk) hq hn).1 t e
       · exact (inner n S' (by rw [hf]; exact hk) hq hn).2 e
   | call g =>
-    intro ok _ vm s S hk A
+    intro ok _ vm s q S hk A
     simp only [Act.ok, Bool.and_eq_true, decide_eq_true_eq] at ok
     exact C.does g ok.1 ok.2 S hk A.head
 
@@ -930,7 +930,7 @@ theorem fn_goes {cs : List Code} (P : Is prog cs) {n f k : Nat} {callee cost} (C
   obtain ⟨A, -⟩ := P.at_ hf
   have hb : b.fn.ok = true := List.all_eq_true.mp P.ok _ (List.mem_of_getElem? hf)
   simp only [Act.fn, Code.ok, Bool.and_eq_true] at hb
-  have A : At prog (start cs f) ((b.code.emit (start cs) ++ slots (.alu64Imm .mov 0 0)) ++ [some .exit]) := A
+  have A : At prog (start cs f) ((b.code.emit (start cs) _ ++ slots (.alu64Imm .mov 0 0)) ++ [some .exit]) := A
   have A2 := A.left.right
   have A3 := A.right
   rw [Code.emit_length] at A2
@@ -970,7 +970,7 @@ theorem calls_goes {fs : List Act} (P : Is prog (fs.map Act.fn)) (ok : fine fs =
     · exact ⟨fun t e => ⟨fun h => by omega, fun _ => never_poor poor⟩, fun _ => never_poor poor⟩
     obtain ⟨c0, c1, c2, c3⟩ := step_at P.size hi (by omega)
     obtain ⟨Af, hs⟩ := P.at_ hc
-    obtain ⟨i0, l0, h0⟩ := b.fn.emit_head (start (fs.map Act.fn)) [some .exit] ⟨_, _, rfl⟩
+    obtain ⟨i0, l0, h0⟩ := b.fn.emit_head (start (fs.map Act.fn)) b.fn.out [some .exit] ⟨_, _, rfl⟩
     have hns : prog.insns[start (fs.map Act.fn) f]!.isNone = false := by
       rw [h0] at Af
       rw [Array.getElem!_eq_getD, Array.getD_eq_getD_getElem?, Af.head]; rfl

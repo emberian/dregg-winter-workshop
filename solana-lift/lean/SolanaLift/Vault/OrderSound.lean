@@ -31,7 +31,7 @@ theorem sees_val {g m : GuestMem} (f : Found g m) (F : Flat g) : ∀ {e : E}, Se
     cases e : a.val g with
     | none => rfl
     | some x => exact f.load F (h.2 x e)
-  | .bin op a b, h => by simp only [E.val, sees_val f F h.1, sees_val f F h.2]
+  | .bin op a b, h => by simp only [E.val_bin, sees_val f F h.1, sees_val f F h.2]
 
 /-- A pointer that a table has, into the input. -/
 structure Points (g : GuestMem) (p : Nat) (D : UInt64) : Prop where

@@ -26,6 +26,7 @@ def renumbered (f : Nat → Nat) : Stm → Stm
   | .seq a b => .seq (renumbered f a) (renumbered f b)
   | .unless t s => .unless t (renumbered f s)
   | .loop s t => .loop (renumbered f s) t
+  | .ite t a b => .ite t (renumbered f a) (renumbered f b)
   | s => s
 
 /-- Instructions with the functions that they share, which call those numbers from `fHandlers` on, and the vault's own below. -/
@@ -59,7 +60,7 @@ def statements : List Stm := [main] ++ (Vault.statements.take fHandlers).drop 1 
 /-- The calls that a statement makes. -/
 def calls : Stm → List Nat
   | .call n => [n]
-  | .seq a b => calls a ++ calls b
+  | .seq a b | .ite _ a b => calls a ++ calls b
   | .unless _ s | .loop s _ => calls s
   | _ => []
 

@@ -11,5 +11,5 @@ def main (args : List String) : IO UInt32 := do
   | .error e => IO.eprintln e; return 1
   | .ok made =>
     IO.FS.writeBinFile out made.elf
-    IO.println s!"{out}: {made.elf.size} bytes, functions of {(codes statements).map (·.len)} slots"
+    IO.println s!"{out}: {made.elf.size} bytes, functions of {(codes statements).map (·.size)} slots"
     return 0

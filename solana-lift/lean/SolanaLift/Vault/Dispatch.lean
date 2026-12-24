@@ -20,8 +20,8 @@ variable {S : Runtime}
 
 /-- It stores and compares, and no more. -/
 def Stm.plain : Stm → Bool
-  | .sys .. | .call _ | .raw _ => false
-  | .seq a b => a.plain && b.plain
+  | .sys .. | .ask .. | .call _ | .raw _ => false
+  | .seq a b | .ite _ a b => a.plain && b.plain
   | .unless _ s | .loop s _ => s.plain
   | _ => true
 
@@ -34,7 +34,7 @@ theorem plain_flat {fs : List Stm} : ∀ (n d : Nat) (s : Stm), s.plain = true �
     induction s generalizing g g' with
     | skip => cases h; exact F
     | refuse => cases h
-    | sys | call | raw => cases p
+    | sys | ask | call | raw => cases p
     | st w a o v =>
       have h := Res.of_ok h
       simp only [Option.bind_eq_some_iff] at h
@@ -50,6 +50,13 @@ theorem plain_flat {fs : List Stm} : ∀ (n d : Nat) (s : Stm), s.plain = true �
       · cases h
       · cases h; exact F
       · exact ih p _ _ F h
+    | ite t a b iha ihb =>
+      simp only [Stm.plain, Bool.and_eq_true] at p
+      simp only [Stm.evalWith] at h
+      split at h
+      · cases h
+      · exact iha p.1 _ _ F h
+      · exact ihb p.2 _ _ F h
     | loop s t ih =>
       obtain ⟨m, h1, h2⟩ := Res.bind_ok h
       have k := ih p _ _ F h1
@@ -192,7 +199,7 @@ theorem main_runs {n : Nat} {g g' : GuestMem} (F : Flat g) (h : main.eval S stat
 
 /-- **A success of the deployed program is a handler's.** `m0` is the memory after the walk of the accounts; the handler starts from it, with the first byte of the data written down. -/
 theorem vault_runs {out : Assembled} (b : build = .ok out) {h : SyscallHandler} (hS : Answers h S) {vm v : VmState} (V : Entry vm) (F : Flat vm.mem) {k : Nat}
-    (e : runFuel out.prog h k vm = .halt .ok v) : ∃ n m0 m1 tag, Flat m1 ∧ accounts.eval S statements (n + 1) 0 vm.mem = .ok m0 ∧ (w1 ixd).val m0 = some tag ∧ Keeps [(tagAt, 8)] m0 m1 ∧ (at_ tagAt).val m1 = some tag ∧
+    (e : Accepts out.prog h k vm v) : ∃ n m0 m1 tag, Flat m1 ∧ accounts.eval S statements (n + 1) 0 vm.mem = .ok m0 ∧ (w1 ixd).val m0 = some tag ∧ Keeps [(tagAt, 8)] m0 m1 ∧ (at_ tagAt).val m1 = some tag ∧
       ∃ x ∈ handlers, tag = .ofNat x.1 ∧ ∃ m, x.2.eval S statements n 1 m1 = .ok m ∧ ((at_ tagAt).val m = some tag → v.mem = m) := by
   have r := vault_accepted b hS V e
   cases k with
@@ -230,7 +237,7 @@ structure Began (g0 g : GuestMem) (c : Nat) (A L : Nat → Nat) (D l : Nat) : Pr
 
 /-- A success of the deployed program is a handler's, from the accounts that the runtime gave it. Nothing is asked of its input. -/
 theorem vault_began {out : Assembled} (b : build = .ok out) {h : SyscallHandler} (hS : Answers h S) {vm v : VmState} (V : Entry vm) (F : Flat vm.mem) {k : Nat}
-    (e : runFuel out.prog h k vm = .halt .ok v) : ∃ n m c A L D l, Began vm.mem m c A L D l ∧ ∃ x ∈ handlers, (at_ tagAt).val m = some (.ofNat x.1) ∧ ∃ m', x.2.eval S statements n 1 m = .ok m' ∧ ((at_ tagAt).val m' = some (.ofNat x.1) → v.mem = m') := by
+    (e : Accepts out.prog h k vm v) : ∃ n m c A L D l, Began vm.mem m c A L D l ∧ ∃ x ∈ handlers, (at_ tagAt).val m = some (.ofNat x.1) ∧ ∃ m', x.2.eval S statements n 1 m = .ok m' ∧ ((at_ tagAt).val m' = some (.ofNat x.1) → v.mem = m') := by
   obtain ⟨n, m0, m1, tag, F1, h0, -, K1, t, x, hx, rfl, r⟩ := vault_runs b hS V F e
   obtain ⟨c, A, L, D, l, K0, w⟩ := walked F h0
   have t0 : tagAt = heap + 1176 := rfl
@@ -240,7 +247,7 @@ theorem vault_began {out : Assembled} (b : build = .ok out) {h : SyscallHandler}
 
 /-- The handler of `op` went through, when that is the instruction; and the memory it leaves is the one that the program ends with, if it left the word that says which instruction it is. -/
 theorem vault_ran {out : Assembled} (b : build = .ok out) {h : SyscallHandler} (hS : Answers h S) {vm v : VmState} (V : Entry vm) (F : Flat vm.mem) {k : Nat}
-    (e : runFuel out.prog h k vm = .halt .ok v) : ∃ m c A L D l, Began vm.mem m c A L D l ∧ ∀ op s, (op, s) ∈ handlers → (at_ tagAt).val m = some (.ofNat op) →
+    (e : Accepts out.prog h k vm v) : ∃ m c A L D l, Began vm.mem m c A L D l ∧ ∀ op s, (op, s) ∈ handlers → (at_ tagAt).val m = some (.ofNat op) →
       ∃ n m', s.eval S statements (n + 1) 1 m = .ok m' ∧ ((at_ tagAt).val m' = some (.ofNat op) → v.mem = m') := by
   obtain ⟨n, m, c, A, L, D, l, B, x, hx, t, m', r, fin⟩ := vault_began b hS V F e
   refine ⟨m, c, A, L, D, l, B, fun op s hs t' => ?_⟩
@@ -266,7 +273,7 @@ theorem counted {fs : List Stm} {n d : Nat} (T : Tidy S) {s : Stm} (q : s.quiet 
 /-- **The deployed program fills only orders of its own vault, by the deposit they name, in time.** The instruction's data is at `D`, the vault the second account, and the program's address after the
 data. -/
 theorem vault_fills {K : List UInt8 → Nat → UInt64} (T : Tidy S) (H : Hashes S K) {out : Assembled} (b : build = .ok out) {h : SyscallHandler} (hS : Answers h S) {vm v : VmState}
-    (V : Entry vm) (F : Flat vm.mem) {k : Nat} (e : runFuel out.prog h k vm = .halt .ok v) : ∃ m c A L D l, Began vm.mem m c A L D l ∧
+    (V : Entry vm) (F : Flat vm.mem) {k : Nat} (e : Accepts out.prog h k vm v) : ∃ m c A L D l, Began vm.mem m c A L D l ∧
       ((at_ tagAt).val m = some (.ofNat OrderFill.opFill) → c = 5 ∧ OrderFill.Filled S K m (.ofNat D) (.ofNat (A 1)) (.ofNat (D + l))) := by
   obtain ⟨m, c, A, L, D, l, B, r⟩ := vault_ran b hS V F e
   refine ⟨m, c, A, L, D, l, B, fun t => ?_⟩
@@ -277,7 +284,7 @@ theorem vault_fills {K : List UInt8 → Nat → UInt64} (T : Tidy S) (H : Hashes
 
 /-- **And has only such an order expire whose time is over.** -/
 theorem vault_expires {K : List UInt8 → Nat → UInt64} (T : Tidy S) (H : Hashes S K) {out : Assembled} (b : build = .ok out) {h : SyscallHandler} (hS : Answers h S) {vm v : VmState}
-    (V : Entry vm) (F : Flat vm.mem) {k : Nat} (e : runFuel out.prog h k vm = .halt .ok v) : ∃ m c A L D l, Began vm.mem m c A L D l ∧
+    (V : Entry vm) (F : Flat vm.mem) {k : Nat} (e : Accepts out.prog h k vm v) : ∃ m c A L D l, Began vm.mem m c A L D l ∧
       ((at_ tagAt).val m = some (.ofNat OrderFill.opExpire) → c = 4 ∧ OrderFill.Expired S K m (.ofNat D) (.ofNat (A 1)) (.ofNat (D + l))) := by
   obtain ⟨m, c, A, L, D, l, B, r⟩ := vault_ran b hS V F e
   refine ⟨m, c, A, L, D, l, B, fun t => ?_⟩

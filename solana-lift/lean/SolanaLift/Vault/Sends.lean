@@ -1165,7 +1165,7 @@ theorem fill_orders {S : Runtime} {K : List UInt8 → Nat → UInt64} (T : Tidy'
 /-- **A `DEPOSIT` that the deployed program takes is the model's**: `m` is the memory that the walk of the accounts leaves, in which they are as the runtime gave them (`Began`), and what is said of the
 memory afterwards is of the one that the machine ends with. The premises on the accounts and the port are those of `deposit_acts`. -/
 theorem vault_deposits {S : Runtime} (T : Tidy' S) (Y : SystemDoes S) {out : Assembled} (b : build = .ok out) {h : SyscallHandler} (hS : Answers h S) {vm v : VmState} (E : Entry vm) (F : Flat vm.mem) {k : Nat}
-    (e : runFuel out.prog h k vm = .halt .ok v) : ∃ m c A L D l, Began vm.mem m c A L D l ∧ ((at_ tagAt).val m = some (.ofNat Life.opDeposit) → Whole m D l →
+    (e : Accepts out.prog h k vm v) : ∃ m c A L D l, Began vm.mem m c A L D l ∧ ((at_ tagAt).val m = some (.ofNat Life.opDeposit) → Whole m D l →
       (∀ i j, i < 4 → j < 4 → i ≠ j → A i ≠ A j) → ∀ {P : Port} {rent : Nat}, Held P rent m (A 1) → Kept' P.v → (∀ e ∈ P.v.deposits, 0 < e.2) → Slots S P →
       c = 4 ∧ (l = 59 ∨ l = 91) ∧ ∃ back n now, Sent H Q N vault S m v.mem (A 0) (A 1) (A 2) D (D + l) 1 (if l = 91 then 59 else 9) 9 P rent back n now ∧
         (∃ x, wd m (D + 1) = some x ∧ x.toNat = n) ∧ (∃ x y, wd m (A 0 + aLamports) = some x ∧ wd v.mem (A 0 + aLamports) = some y ∧ y.toNat + n ≤ x.toNat) ∧ Untouched m v.mem A depositWrites) := by
@@ -1179,7 +1179,7 @@ theorem vault_deposits {S : Runtime} (T : Tidy' S) (Y : SystemDoes S) {out : Ass
 
 /-- **A `FILL` that the deployed program takes is the model's fill of that order**, with the deposit, the order's record and all else as `fill_orders` says of the memory that the machine ends with. -/
 theorem vault_fills_orders {S : Runtime} {K : List UInt8 → Nat → UInt64} (T : Tidy' S) (Y : SystemDoes S) (Hs : Hashes S K) {out : Assembled} (b : build = .ok out) {h : SyscallHandler} (hS : Answers h S)
-    {vm v : VmState} (E : Entry vm) (F : Flat vm.mem) {n : Nat} (e : runFuel out.prog h n vm = .halt .ok v) : ∃ g c A L D l, Began vm.mem g c A L D l ∧
+    {vm v : VmState} (E : Entry vm) (F : Flat vm.mem) {n : Nat} (e : Accepts out.prog h n vm v) : ∃ g c A L D l, Began vm.mem g c A L D l ∧
       ((at_ tagAt).val g = some (.ofNat OrderFill.opFill) → Whole g D l → (∀ i j, i < 5 → j < 5 → i ≠ j → A i ≠ A j) → ∀ {P : Port} {rent : Nat}, Held P rent g (A 1) → Kept' P.v →
       (∀ e ∈ P.v.deposits, 0 < e.2) → Slots S P → c = 5 ∧ ∃ (back : Dg) (m now : Nat) (k : Nat → UInt64) (t : UInt64) (here : Dg),
         Sent H Q N vault S g v.mem (A 0) (A 1) (A 2) D (D + l) (tI + 40) (tI + 98) (tI + 48) P rent back m now ∧ (∃ x, wd g (D + (tI + 40)) = some x ∧ x.toNat = m) ∧

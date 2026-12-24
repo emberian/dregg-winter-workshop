@@ -108,7 +108,7 @@ impl Both {
         self.put(self.vault, a.owner, a.lamports, a.data);
     }
 
-    /// Both take it, or neither. What the Lean program took, or which of its checks said no (`SolanaLift.Vault.refuse`; none where the runtime said it).
+    /// Both take it, or neither. What the Lean program took, or which of its checks said no (`SolanaLift.Vault.refusal`; none where the runtime said it).
     fn send(&mut self, before: &[Instruction], accounts: Vec<AccountMeta>, data: Vec<u8>, signers: &[&Keypair]) -> Result<u64, Option<u64>> {
         self.send_to(PROGRAM, before, accounts, data, signers)
     }
@@ -131,13 +131,15 @@ impl Both {
         match lean {
             Ok(m) => {
                 if !self.quiet {
-                    println!("units: rust {}, lean {}", rust.unwrap().compute_units_consumed, m.compute_units_consumed);
+                    println!("units of {}: rust {}, lean {}", ixs.last().unwrap().data[0], rust.unwrap().compute_units_consumed, m.compute_units_consumed);
                 }
                 Ok(m.compute_units_consumed)
             }
             Err(e) => {
                 let log = e.meta.logs.join("\n");
-                let check = log.split("0xdead").nth(1).and_then(|l| u64::from_str_radix(l.split(|c: char| !c.is_ascii_hexdigit()).next()?, 16).ok());
+                // The check's number and one is the program's error; an error of a program that it called is that one's.
+                let ours = format!("Program {program} failed: custom program error: 0x");
+                let check = log.lines().find(|l| l.contains(" failed: ")).and_then(|l| u64::from_str_radix(l.strip_prefix(&ours)?, 16).ok()?.checked_sub(1));
                 assert!(self.quiet || check.is_some() || !log.contains("ccess violation"), "a fault that is no check's: {log}");
                 Err(check)
             }

@@ -233,7 +233,7 @@ theorem V.place_ok (F : Flat ε.g0) (hb : ε.base 0 = heap) (H : ∀ l ∈ fs, �
     show a.val ε + b.val ε = .ofNat (ε.base r' + (o' + (i + (V.val ε b).toNat)))
     rw [e, show ε.base r' + (o' + (i + (V.val ε b).toNat)) = ε.base r' + (o' + i) + (V.val ε b).toNat by omega, ← ofNat_add, UInt64.ofNat_toNat]; rfl
   | .old .., _, _, _, h | .new _, _, _, _, h | .low .., _, _, _, h => by cases h
-  | .bin .sub _ _, _, _, _, h | .bin .mul _ _, _, _, _, h | .bin .and _ _, _, _, _, h | .bin .or _ _, _, _, _, h | .bin .xor _ _, _, _, _, h | .bin .lsh _ _, _, _, _, h | .bin .rsh _ _, _, _, _, h => by cases h
+  | .bin .sub _ _, _, _, _, h | .bin .mul _ _, _, _, _, h | .bin .and _ _, _, _, _, h | .bin .or _ _, _, _, _, h | .bin .xor _ _, _, _, _, h | .bin .lsh _ _, _, _, _, h | .bin .rsh _ _, _, _, _, h | .bin .arsh _ _, _, _, _, h | .bin .div _ _, _, _, _, h | .bin .mod _ _, _, _, _, h => by cases h
 
 /-- The bytes in which `n` bytes at `v + o` are, where that is in a region that a handler may write. -/
 def wide (U : List Nat) (fs : List (List Fact)) (v : V) (o n : Nat) : Option Span :=

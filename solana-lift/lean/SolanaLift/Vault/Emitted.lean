@@ -18,12 +18,12 @@ set_option autoImplicit false
 
 /-- The file of the program of `fs`. -/
 def buildOf (fs : List Stm) : Except String Assembled :=
-  if fs.all Stm.ok && (codes fs).all fun c => c.len < 32767 then assemble (codes fs) ⟨#[]⟩
+  if fs.all Stm.ok && (codes fs).all fun c => c.size < 32767 then assemble (codes fs) ⟨#[]⟩
   else .error "an expression or a jump does not fit"
 
 def build : Except String Assembled := buildOf statements
 
-theorem assembled_loaded {fs : List Stm} {out : Assembled} (ok : fs.all Stm.ok = true) (short : (codes fs).all (fun c => c.len < 32767) = true)
+theorem assembled_loaded {fs : List Stm} {out : Assembled} (ok : fs.all Stm.ok = true) (short : (codes fs).all (fun c => c.size < 32767) = true)
     (h : assemble (codes fs) ⟨#[]⟩ = .ok out) : Loaded out.prog fs := by
   unfold assemble at h
   dsimp only at h
@@ -60,12 +60,12 @@ theorem build_loaded {out : Assembled} (h : build = .ok out) : Loaded out.prog s
 
 /-- **What the deployed program accepts.** -/
 theorem vault_accepted {out : Assembled} (b : build = .ok out) {h : SyscallHandler} {S : Runtime} (hS : Answers h S) {vm v : VmState} (V : Entry vm) {k : Nat}
-    (e : runFuel out.prog h k vm = .halt .ok v) : main.eval S statements k 0 vm.mem = .ok v.mem :=
+    (e : Accepts out.prog h k vm v) : main.eval S statements k 0 vm.mem = .ok v.mem :=
   accepted (build_loaded b) hS rfl V e
 
 theorem vault_taken {out : Assembled} (b : build = .ok out) {h : SyscallHandler} {S : Runtime} (hS : Answers h S) {vm : VmState} (V : Entry vm) {n : Nat} {g : GuestMem}
     (e : main.eval S statements n 0 vm.mem = .ok g) (k : Nat) :
-    (∃ v, runFuel out.prog h k vm = .halt .outOfCompute v) ∨ ∃ v, runFuel out.prog h k vm = .halt .ok v ∧ v.mem = g :=
+    (∃ v, runFuel out.prog h k vm = .halt .outOfCompute v) ∨ ∃ v, Accepts out.prog h k vm v ∧ v.mem = g :=
   taken (build_loaded b) hS rfl V e k
 
 #assert_std_axioms vault_accepted vault_taken

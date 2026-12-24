@@ -6,8 +6,9 @@ import Dsig.Emit.Sha256Bytes
 # What a `Code` does
 
 A state is the registers, a function of their number, and the memory, a function of the address: the byte there, and
-whether a program may read and write it. `Exec fs d c s n s'` says that `c`, a piece of the program `fs`, takes `s`
-to `s'` in `n` compute units, calling at most `d` deep. `SolanaLift.Asm.Run` proves that the machine does so.
+whether a program may read and write it. `Runs fs d c s n o` says that `c`, a piece of the program `fs`, takes `s`
+to `o` in `n` compute units, calling at most `d` deep: `o` is a state and whether the function goes on there or returns.
+`Exec fs d c s n s'` is that it goes on. `SolanaLift.Asm.Run` proves that the machine does so.
 
 A program may make four system calls (`Sys`): `sol_sha256`, whose digest is `Dsig.Sha256.sha256` of the bytes of its
 slices, `sol_memcpy_`, `sol_memset_` and `sol_log_compute_units_`, each with the units the runtime charges for it and
@@ -169,17 +170,115 @@ inductive Sys : UInt32 → St → Nat → St → Prop where
         ((s.put (s.reg r1) (List.replicate (s.reg r3).toNat (s.reg r2).toUInt8)).set r0 0)
   | logUnits (s : St) : Sys sysLogUnits s 100 (s.set r0 0)
 
-inductive Exec (fs : List Code) : Nat → Code → St → Nat → St → Prop where
-  | ops {d is s t} : Ops is s t → Exec fs d (.ops is) s is.length t
-  | seq {d a b s t u n m} : Exec fs d a s n t → Exec fs d b t m u → Exec fs d (.seq a b) s (n + m) u
-  | skip {d c b s} : c.holds s = true → Exec fs d (.unless c b) s 1 s
-  | enter {d c b s t n} : c.holds s = false → Exec fs d b s n t → Exec fs d (.unless c b) s (n + 1) t
-  | done {d c b s t n} : Exec fs d b s n t → c.holds t = false → Exec fs d (.loop b c) s (n + 1) t
-  | again {d c b s t u n m} : Exec fs d b s n t → c.holds t = true → Exec fs d (.loop b c) t m u →
-      Exec fs d (.loop b c) s (n + 1 + m) u
-  | call {d f b s t n} : fs[f]? = some b → Exec fs d b s.enter n t → Exec fs (d + 1) (.call f) s (n + 2) (s.leave t)
+/-- Where a piece of code leaves the machine: at what comes after it, or returning from the function. -/
+inductive Out where
+  | on (s : St)
+  | ret (s : St)
+
+def Out.st : Out → St
+  | .on s | .ret s => s
+
+/-- What a return leaves in `r0`, and the units of that. The `exit` is the function's. -/
+def St.leaving (s : St) : Option Int32 → St
+  | none => s
+  | some v => s.set r0 (sext32To64 v)
+def leavingUnits : Option Int32 → Nat
+  | none => 0
+  | some _ => 1
+
+/-- `c`, a piece of the program `fs`, takes `s` in `n` units to where `Out` says, calling at most `d` deep. -/
+inductive Runs (fs : List Code) : Nat → Code → St → Nat → Out → Prop where
+  | ops {d is s t} : Ops is s t → Runs fs d (.ops is) s is.length (.on t)
+  | seq {d a b s t n m o} : Runs fs d a s n (.on t) → Runs fs d b t m o → Runs fs d (.seq a b) s (n + m) o
+  | seqRet {d a b s t n} : Runs fs d a s n (.ret t) → Runs fs d (.seq a b) s n (.ret t)
+  | skip {d c b s} : c.holds s = true → Runs fs d (.unless c b) s 1 (.on s)
+  | enter {d c b s n o} : c.holds s = false → Runs fs d b s n o → Runs fs d (.unless c b) s (n + 1) o
+  | done {d c b s t n} : Runs fs d b s n (.on t) → c.holds t = false → Runs fs d (.loop b c) s (n + 1) (.on t)
+  | again {d c b s t n m o} : Runs fs d b s n (.on t) → c.holds t = true → Runs fs d (.loop b c) t m o →
+      Runs fs d (.loop b c) s (n + 1 + m) o
+  | loopRet {d c b s t n} : Runs fs d b s n (.ret t) → Runs fs d (.loop b c) s n (.ret t)
+  /-- However the function returns, its caller goes on. -/
+  | call {d f b s n o} : fs[f]? = some b → Runs fs d b s.enter n o → Runs fs (d + 1) (.call f) s (n + 2) (.on (s.leave o.st))
   /-- A system call: its units and the instruction's. -/
-  | sys {d k s n t} : Sys k s n t → Exec fs d (.ops [.callSyscall k]) s (n + 1) t
+  | sys {d k s n t} : Sys k s n t → Runs fs d (.ops [.callSyscall k]) s (n + 1) (.on t)
+  | left {d c a b s n o} : c.holds s = true → Runs fs d a s n o → Runs fs d (.ite c a b) s (n + 1) o
+  | right {d c a b s t n} : c.holds s = false → Runs fs d b s n (.on t) → Runs fs d (.ite c a b) s (n + 2) (.on t)
+  | rightRet {d c a b s t n} : c.holds s = false → Runs fs d b s n (.ret t) → Runs fs d (.ite c a b) s (n + 1) (.ret t)
+  | ret {d v s} : Runs fs d (.ret v) s (leavingUnits v) (.ret (s.leaving v))
+  | out {d c v s} : c.holds s = true → Runs fs d (.guard c v) s (1 + leavingUnits v) (.ret (s.leaving v))
+  | pass {d c v s} : c.holds s = false → Runs fs d (.guard c v) s 1 (.on s)
+
+/-- A run may be allowed to call deeper than it does. -/
+theorem Runs.mono {fs : List Code} {d : Nat} {c : Code} {s : St} {n : Nat} {o : Out} (r : Runs fs d c s n o) : ∀ {d' : Nat}, d ≤ d' → Runs fs d' c s n o := by
+  induction r with
+  | ops h => intro _ _; exact .ops h
+  | seq _ _ iha ihb => intro _ l; exact .seq (iha l) (ihb l)
+  | seqRet _ ih => intro _ l; exact .seqRet (ih l)
+  | skip e => intro _ _; exact .skip e
+  | enter e _ ih => intro _ l; exact .enter e (ih l)
+  | done _ e ih => intro _ l; exact .done (ih l) e
+  | again _ e _ ih ih' => intro _ l; exact .again (ih l) e (ih' l)
+  | loopRet _ ih => intro _ l; exact .loopRet (ih l)
+  | call h _ ih =>
+    intro d' l
+    cases d' with
+    | zero => omega
+    | succ d' => exact .call h (ih (by omega))
+  | sys h => intro _ _; exact .sys h
+  | left e _ ih => intro _ l; exact .left e (ih l)
+  | right e _ ih => intro _ l; exact .right e (ih l)
+  | rightRet e _ ih => intro _ l; exact .rightRet e (ih l)
+  | ret => intro _ _; exact .ret
+  | out e => intro _ _; exact .out e
+  | pass e => intro _ _; exact .pass e
+
+/-- The system call that the instructions are. -/
+def sysOf : List Insn → Option UInt32
+  | [.callSyscall k] => some k
+  | _ => none
+
+theorem sysOf_some {is : List Insn} {k : UInt32} (h : sysOf is = some k) : is = [.callSyscall k] := by
+  unfold sysOf at h
+  split at h
+  · cases h; rfl
+  · cases h
+
+/-- It has no return of its own. -/
+def Code.straight : Code → Bool
+  | .ops _ | .call _ => true
+  | .seq a b | .ite _ a b => a.straight && b.straight
+  | .unless _ b | .loop b _ => b.straight
+  | .ret _ | .guard _ _ => false
+
+/-- And so it goes on. -/
+theorem Runs.straight {fs : List Code} {d : Nat} {c : Code} {s : St} {n : Nat} {o : Out} (r : Runs fs d c s n o) : c.straight = true → ∃ t, o = .on t := by
+  induction r with
+  | ops | skip | sys | pass | call | done => intro _; exact ⟨_, rfl⟩
+  | seq _ _ _ ih => intro h; simp only [Code.straight, Bool.and_eq_true] at h; exact ih h.2
+  | seqRet _ ih => intro h; simp only [Code.straight, Bool.and_eq_true] at h; exact ih h.1
+  | enter _ _ ih => intro h; exact ih h
+  | again _ _ _ _ ih => intro h; exact ih h
+  | loopRet _ ih => intro h; exact ih h
+  | left _ _ ih => intro h; simp only [Code.straight, Bool.and_eq_true] at h; exact ih h.1
+  | right => intro _; exact ⟨_, rfl⟩
+  | rightRet _ _ ih => intro h; simp only [Code.straight, Bool.and_eq_true] at h; exact ih h.2
+  | ret | out => intro h; cases h
+
+/-- `c` goes on from `s` at `t`, in `n` units. -/
+abbrev Exec (fs : List Code) (d : Nat) (c : Code) (s : St) (n : Nat) (t : St) : Prop := Runs fs d c s n (.on t)
+
+namespace Exec
+variable {fs : List Code}
+theorem ops {d is s t} (h : Ops is s t) : Exec fs d (.ops is) s is.length t := Runs.ops h
+theorem seq {d a b s t u n m} (h : Exec fs d a s n t) (k : Exec fs d b t m u) : Exec fs d (.seq a b) s (n + m) u := Runs.seq h k
+theorem skip {d c b s} (h : c.holds s = true) : Exec fs d (.unless c b) s 1 s := Runs.skip h
+theorem enter {d c b s t n} (h : c.holds s = false) (k : Exec fs d b s n t) : Exec fs d (.unless c b) s (n + 1) t := Runs.enter h k
+theorem done {d c b s t n} (h : Exec fs d b s n t) (k : c.holds t = false) : Exec fs d (.loop b c) s (n + 1) t := Runs.done h k
+theorem again {d c b s t u n m} (h : Exec fs d b s n t) (k : c.holds t = true) (l : Exec fs d (.loop b c) t m u) :
+    Exec fs d (.loop b c) s (n + 1 + m) u := Runs.again h k l
+theorem call {d f b s t n} (h : fs[f]? = some b) (k : Exec fs d b s.enter n t) : Exec fs (d + 1) (.call f) s (n + 2) (s.leave t) := Runs.call h k
+theorem sys {d k s n t} (h : Sys k s n t) : Exec fs d (.ops [.callSyscall k]) s (n + 1) t := Runs.sys h
+end Exec
 
 /-! ## Reading what was written -/
 

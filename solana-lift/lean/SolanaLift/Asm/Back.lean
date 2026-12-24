@@ -2,26 +2,26 @@
 import SolanaLift.Asm.System
 
 /-!
-# A run that ends with success is an `Exec`
+# A run that ends with success is a `Runs`
 
-`Exec.run` and `Exec.halts` go from `Exec` to the machine. This file goes back: where trjitt's machine, started at the
-entry of an assembled program, ends with success, there is an `Exec` of the entry function from the state it started
-in to the state it ended in (`Exec.of_ok`, and `Is.accepts_exec` under the handler of `Is.handles`). So what a
-program's `Exec` cannot do, because a check would fail on the way, no successful run does: a soundness argument about a
-program goes by inversion of `Exec`.
+`Runs.run` and `Runs.halts` go from `Runs` to the machine. This file goes back: where trjitt's machine, started at the
+entry of an assembled program, comes to its end, there is a `Runs` of the entry function from the state it started
+in to the state it ended in (`Runs.of_ok`, and `Is.accepts_runs` under the handler of `Is.handles`), and an `Exec` where
+the function has no return of its own (`Exec.of_ok`, `Is.accepts_exec`). So what a program cannot do by its rules,
+because a check would fail on the way, no successful run does: a soundness argument about a program goes by inversion.
 
 Two things are asked of the program and of the handler.
 
 * **Every instruction is one `Op` describes, or a lone system call** (`Code.described`, a `Bool` over the program):
-  `Exec` has no rule for any other, so for any other the converse would be false.
+  `Runs` has no rule for any other, so for any other the converse would be false.
 * **The handler makes no system call but as `Sys` says** (`HandlesBack`): on a key of `sysKeys` it either stops with a
   fault, never with success, or it continues in the state `Sys` gives, with `Sys`'s units. `handlesBack_asm` proves it
   of `Refine.asmHandler` (no stack gaps, alignment checked): every way the handler continues meets `Sys`'s conditions
   (`out_sha`, `out_memcpy`, `out_memset`, `out_log`), and there `handles_asm` says what it does.
 
 The proof (`back`) is by the run's fuel and the code's structure together: a loop that goes round again, and the body
-of a called function, are run with less fuel. Inside a piece of code nothing ends a run with success: the only `exit`
-that does is the one after the entry function's body.
+of a called function, are run with less fuel. Inside a piece of code nothing ends a run with success but a return of the
+entry function.
 
 `abc_back`: the hypotheses hold together, of the program that hashes `abc` (`System.lean`).
 -/
@@ -43,24 +43,14 @@ def Insn.described : Insn → Bool
   | .stx .b4 _ _ _ => true
   | _ => false
 
-/-- The key of a lone system call. -/
-def sysOf : List Insn → Option UInt32
-  | [.callSyscall k] => some k
-  | _ => none
-
-theorem sysOf_some {is : List Insn} {k : UInt32} (h : sysOf is = some k) : is = [.callSyscall k] := by
-  unfold sysOf at h
-  split at h
-  · cases h; rfl
-  · cases h
-
 /-- Every instruction of the code is one `Op` describes, or a lone system call. -/
 def Code.described : Code → Bool
   | .ops is => is.all Insn.described || (sysOf is).isSome
   | .seq a b => a.described && b.described
   | .unless _ b => b.described
   | .loop b _ => b.described
-  | .call _ => true
+  | .call _ | .ret _ | .guard _ _ => true
+  | .ite _ a b => a.described && b.described
 
 /-! ## What is asked of the handler -/
 
@@ -394,10 +384,10 @@ theorem feed_back {cfg : AgaveConfig} (hg : cfg.enableStackFrameGaps = false) {v
 
 /-- What a key of the handler does from `vm`, which is `s`: it stops with a fault, or `Sys` holds of `s` with units that
 `vm` has. -/
-def Out (c : SyscallCfg) (k : UInt32) (s : St) (vm : VmState) : Prop :=
+def AsSys (c : SyscallCfg) (k : UInt32) (s : St) (vm : VmState) : Prop :=
   (∃ code w, Refine.asmHandler c k vm = .halt code w ∧ code ≠ .ok) ∨ ∃ n t, Sys k s n t ∧ (n : Int) ≤ vm.cu.toInt
 
-theorem out_log (c : SyscallCfg) {s : St} {vm : VmState} : Out c sysLogUnits s vm := by
+theorem out_log (c : SyscallCfg) {s : St} {vm : VmState} : AsSys c sysLogUnits s vm := by
   have e0 := asm_ne (c := c) (k := sysLogUnits) (by decide) (by decide) vm
   rw [logUnits_eq] at e0
   cases e : consumeCu vm 100 with
@@ -405,7 +395,7 @@ theorem out_log (c : SyscallCfg) {s : St} {vm : VmState} : Out c sysLogUnits s v
   | some s1 => exact .inr ⟨100, _, .logUnits s, by simpa using (consumed e).1⟩
 
 theorem out_memset (c : SyscallCfg) (hg : c.vm.enableStackFrameGaps = false) {s : St} {vm : VmState} (R : VRel vm s) :
-    Out c sysMemset s vm := by
+    AsSys c sysMemset s vm := by
   have g1 : vm.getReg 1 = s.reg r1 := R.reg 1 (by decide)
   have g3 : vm.getReg 3 = s.reg r3 := R.reg 3 (by decide)
   have hm : memOf vm.mem = s.mem := R.mem
@@ -428,7 +418,7 @@ theorem out_memset (c : SyscallCfg) (hg : c.vm.enableStackFrameGaps = false) {s 
   rw [← hcost]; exact hu
 
 theorem out_memcpy (c : SyscallCfg) (hg : c.vm.enableStackFrameGaps = false) {s : St} {vm : VmState} (R : VRel vm s) :
-    Out c sysMemcpy s vm := by
+    AsSys c sysMemcpy s vm := by
   have g1 : vm.getReg 1 = s.reg r1 := R.reg 1 (by decide)
   have g2 : vm.getReg 2 = s.reg r2 := R.reg 2 (by decide)
   have g3 : vm.getReg 3 = s.reg r3 := R.reg 3 (by decide)
@@ -475,12 +465,12 @@ theorem out_memcpy (c : SyscallCfg) (hg : c.vm.enableStackFrameGaps = false) {s 
   rw [← hcost]; exact hu
 
 theorem out_sha (c : SyscallCfg) (hg : c.vm.enableStackFrameGaps = false) (ha : c.checkAligned = true) {s : St}
-    {vm : VmState} (R : VRel vm s) : Out c sysSha256 s vm := by
+    {vm : VmState} (R : VRel vm s) : AsSys c sysSha256 s vm := by
   have g1 : vm.getReg 1 = s.reg r1 := R.reg 1 (by decide)
   have g2 : vm.getReg 2 = s.reg r2 := R.reg 2 (by decide)
   have g3 : vm.getReg 3 = s.reg r3 := R.reg 3 (by decide)
   have hm : memOf vm.mem = s.mem := R.mem
-  unfold Out
+  unfold AsSys
   generalize ho : Refine.asmHandler c sysSha256 vm = o
   unfold Refine.asmHandler Refine.restrict Refine.hashOnFrame at ho
   rw [ite_eq_left (show sysSha256 ∈ sysKeys by decide)] at ho
@@ -584,7 +574,7 @@ theorem out_sha (c : SyscallCfg) (hg : c.vm.enableStackFrameGaps = false) (ha : 
 
 /-- What the handler does on a key, from what it does on that key at `vm`. -/
 theorem back_of_out {c : SyscallCfg} (hg : c.vm.enableStackFrameGaps = false) {k : UInt32} {s : St} {vm : VmState}
-    (R : VRel vm s) (o : Out c k s vm) :
+    (R : VRel vm s) (o : AsSys c k s vm) :
     (∀ code w, Refine.asmHandler c k vm = .halt code w → code ≠ .ok) ∧
     (∀ vm', Refine.asmHandler c k vm = .cont vm' → ∃ n t, Sys k s n t ∧ (n : Int) ≤ vm.cu.toInt ∧ VRel vm' t ∧
       vm'.pc = vm.pc ∧ vm'.cu.toInt = vm.cu.toInt - n ∧ vm'.frames = vm.frames) := by
@@ -647,21 +637,6 @@ theorem Steps.drop {m : Nat} {vm vm' : VmState} (h : Steps prog m vm vm' sys) {j
   rwa [Nat.add_sub_cancel' hm] at this
 
 end steps
-
-theorem Exec.mono {fs : List Code} {d : Nat} {c : Code} {s : St} {n : Nat} {t : St} (E : Exec fs d c s n t) :
-    ∀ {d'}, d ≤ d' → Exec fs d' c s n t := by
-  induction E with
-  | ops o => intro _ _; exact .ops o
-  | seq _ _ ia ib => intro _ h; exact .seq (ia h) (ib h)
-  | skip h => intro _ _; exact .skip h
-  | enter h _ ih => intro _ hd; exact .enter h (ih hd)
-  | done _ h ih => intro _ hd; exact .done (ih hd) h
-  | again _ h _ ih ih2 => intro _ hd; exact .again (ih hd) h (ih2 hd)
-  | call hf _ ih =>
-    intro d' hd
-    obtain ⟨d'', rfl⟩ : ∃ d'', d' = d'' + 1 := ⟨d' - 1, by omega⟩
-    exact .call hf (ih (by omega))
-  | sys h => intro _ _; exact .sys h
 
 section back
 variable {prog : VerifiedProgram} {fs : List Code}
@@ -770,12 +745,21 @@ theorem ops_back (P : Is prog fs) (sys : SyscallHandler) :
       show (flat (i :: is)).length = (slots i).length + (flat is).length by simp [flat], ← Nat.add_assoc]
     exact this
 
-/-- What a run that ends with success gives of a piece `c` it runs from `vm`, which is `s`: `c`'s `Exec`, the machine at
-its end, and the rest of the run. -/
+/-- What a run that ends with success gives of a piece `c` it runs from `vm`, which is `s`: `c`'s `Runs`, the machine
+where that leaves it, and the rest of the run. -/
 def Back (prog : VerifiedProgram) (sys : SyscallHandler) (fs : List Code) (c : Code) (j : Nat) : Prop :=
-  ∀ {s : St} {vm v : VmState}, VRel vm s → At prog vm.pc (c.emit (start fs)) → runFuel prog sys j vm = .halt .ok v →
-    ∃ d n t m vm', Exec fs d c s n t ∧ EndsIn prog sys vm m n t (vm.pc + c.len) vm' ∧ m ≤ j ∧
+  ∀ {s : St} {vm v : VmState} {q : Outs}, VRel vm s → At prog vm.pc (c.emit (start fs) q) → q.There prog vm.pc c → runFuel prog sys j vm = .halt .ok v →
+    ∃ d n o m vm' p, Runs fs d c s n o ∧ EndsIn prog sys vm m n o.st p vm' ∧ o.Lands prog (vm.pc + c.len) p ∧ m ≤ j ∧
       runFuel prog sys (j - m) vm' = .halt .ok v
+
+/-- A return, back. -/
+theorem leaving_back (P : Is prog fs) (sys : SyscallHandler) (w : Option Int32) {s : St} {vm v : VmState} {j : Nat} (R : VRel vm s) (A : At prog vm.pc (leaving w))
+    (h : runFuel prog sys j vm = .halt .ok v) :
+    ∃ vm' p, Ends prog vm (leavingUnits w) (s.leaving w) p vm' sys ∧ prog.insns[p]? = some (some .exit) ∧ leavingUnits w ≤ j ∧ runFuel prog sys (j - leavingUnits w) vm' = .halt .ok v := by
+  obtain ⟨hj, hc⟩ := ok_pos h
+  have l : leavingUnits w ≤ 1 := by cases w <;> simp [leavingUnits]
+  obtain ⟨vm', p, e, x⟩ := leaving_run P w R A (by omega) sys
+  exact ⟨vm', p, e, x, by omega, (Steps.drop e.steps (by omega)).symm.trans h⟩
 
 theorem back_lt (P : Is prog fs) (hd : fs.all Code.described = true) {sys : SyscallHandler} (H : HandlesBack sys) :
     ∀ k j, j < k → ∀ c : Code, c.ok = true → c.described = true → Back prog sys fs c j := by
@@ -786,7 +770,7 @@ theorem back_lt (P : Is prog fs) (hd : fs.all Code.described = true) {sys : Sysc
     intro j hj c
     induction c generalizing j with
     | ops is =>
-      intro hok hdc s vm v R A h
+      intro hok hdc s vm v q R A _ h
       simp only [Code.described, Bool.or_eq_true] at hdc
       by_cases hs : (sysOf is).isSome = true
       · obtain ⟨key, hk⟩ := Option.isSome_iff_exists.mp hs
@@ -810,28 +794,31 @@ theorem back_lt (P : Is prog fs) (hd : fs.all Code.described = true) {sys : Sysc
           have st : Steps prog 1 vm vm1 sys := Steps.one (by
             simp only [stepInsn, c0, c1, c2, ite_false]
             rw [show Insn.slots (.callSyscall key) = 1 from rfl, e])
-          refine ⟨0, n + 1, t, 1, vm1, .sys S, ⟨st, R2, ?_, ?_, f1⟩, hj0, (Steps.drop st hj0).symm.trans h⟩
-          · rw [p1]; rfl
+          refine ⟨0, n + 1, .on t, 1, vm1, vm.pc + 1, .sys S, ⟨st, R2, ?_, ?_, f1⟩, rfl, hj0, (Steps.drop st hj0).symm.trans h⟩
+          · exact p1
           · rw [u1]; show (vm.cu - 1).toInt - n = _; omega
       · have hall := hdc.resolve_right hs
         obtain ⟨t, vm', O, e, hl⟩ := ops_back P sys hall hok R A h
-        exact ⟨0, is.length, t, is.length, vm', .ops O, e, hl, (Steps.drop e.steps hl).symm.trans h⟩
+        exact ⟨0, is.length, .on t, is.length, vm', _, .ops O, e, rfl, hl, (Steps.drop e.steps hl).symm.trans h⟩
     | seq a b iha ihb =>
-      intro hok hdc s vm v R A h
+      intro hok hdc s vm v q R A T h
       simp only [Code.ok, Code.described, Bool.and_eq_true] at hok hdc
-      have A' : At prog vm.pc (a.emit (start fs) ++ b.emit (start fs)) := A
-      obtain ⟨d1, n1, t1, m1, vm1, X1, e1, l1, r1⟩ := iha j hj hok.1 hdc.1 R A'.left h
-      have A2 := A'.right
-      rw [a.emit_length] at A2
-      obtain ⟨d2, n2, t2, m2, vm2, X2, e2, l2, r2⟩ :=
-        ihb (j - m1) (by omega) hok.2 hdc.2 e1.rel (by rw [e1.pc]; exact A2) r1
-      refine ⟨max d1 d2, n1 + n2, t2, m1 + m2, vm2,
-        .seq (X1.mono (Nat.le_max_left _ _)) (X2.mono (Nat.le_max_right _ _)), ?_, by omega,
-        by rwa [show j - (m1 + m2) = j - m1 - m2 by omega]⟩
-      have := e1.trans e2
-      rwa [e1.pc, Nat.add_assoc] at this
+      have A' : At prog vm.pc (a.emit (start fs) (q.back b.len) ++ b.emit (start fs) q) := A
+      obtain ⟨d1, n1, o1, m1, vm1, p1, X1, e1, L1, l1, r1⟩ := iha j hj hok.1 hdc.1 R A'.left (There.fst T) h
+      cases o1 with
+      | ret t1 => exact ⟨d1, n1, .ret t1, m1, vm1, p1, .seqRet X1, e1, L1, l1, r1⟩
+      | on t1 =>
+        cases L1
+        have A2 := A'.right
+        rw [a.emit_length] at A2
+        obtain ⟨d2, n2, o2, m2, vm2, p2, X2, e2, L2, l2, r2⟩ :=
+          ihb (j - m1) (by omega) hok.2 hdc.2 e1.rel (by rw [e1.pc]; exact A2) (by rw [e1.pc]; exact There.snd T) r1
+        refine ⟨max d1 d2, n1 + n2, o2, m1 + m2, vm2, p2,
+          .seq (X1.mono (Nat.le_max_left _ _)) (X2.mono (Nat.le_max_right _ _)), e1.trans e2, ?_, by omega,
+          by rwa [show j - (m1 + m2) = j - m1 - m2 by omega]⟩
+        rwa [e1.pc, Nat.add_assoc] at L2
     | «unless» cnd b ihb =>
-      intro hok hdc s vm v R A h
+      intro hok hdc s vm v q R A T h
       simp only [Code.ok, Code.described, Bool.and_eq_true, decide_eq_true_eq] at hok hdc
       obtain ⟨hj0, hc⟩ := ok_pos h
       obtain ⟨vm1, e1⟩ := cnd.run P hok.1.1 _ R A.head hc sys
@@ -839,48 +826,113 @@ theorem back_lt (P : Is prog fs) (hd : fs.all Code.described = true) {sys : Sysc
       cases hh : cnd.holds s with
       | true =>
         rw [hh, ite_eq_left rfl, jump_fwd _ _ hok.2, Nat.add_assoc] at e1
-        exact ⟨0, 1, s, 1, vm1, .skip hh, e1, hj0, r1⟩
+        exact ⟨0, 1, .on s, 1, vm1, _, .skip hh, e1, rfl, hj0, r1⟩
       | false =>
         rw [hh] at e1
         simp only [Bool.false_eq_true, ite_false] at e1
-        obtain ⟨d2, n2, t2, m2, vm2, X2, e2, l2, r2⟩ :=
-          ihb (j - 1) (by omega) hok.1.2 hdc e1.rel (by rw [e1.pc]; exact A.tail) r1
-        refine ⟨d2, n2 + 1, t2, 1 + m2, vm2, .enter hh X2, ?_, by omega,
+        obtain ⟨d2, n2, o2, m2, vm2, p2, X2, e2, L2, l2, r2⟩ :=
+          ihb (j - 1) (by omega) hok.1.2 hdc e1.rel (by rw [e1.pc]; exact A.tail) (by rw [e1.pc]; exact There.inner T) r1
+        refine ⟨d2, n2 + 1, o2, 1 + m2, vm2, p2, .enter hh X2, ?_, ?_, by omega,
           by rwa [show j - (1 + m2) = j - 1 - m2 by omega]⟩
-        have := EndsIn.trans e1 e2
-        rw [e1.pc] at this
-        rwa [Nat.add_comm 1 n2, Nat.add_assoc] at this
+        · have := EndsIn.trans e1 e2
+          rwa [Nat.add_comm 1 n2] at this
+        · rwa [e1.pc, Nat.add_assoc] at L2
+    | ite cnd a b iha ihb =>
+      intro hok hdc s vm v q R A T h
+      simp only [Code.ok, Code.described, Bool.and_eq_true, decide_eq_true_eq] at hok hdc
+      obtain ⟨hj0, hc⟩ := ok_pos h
+      have A' : At prog vm.pc ((some (cnd.jump (Int16.ofNat (b.len + 1))) :: b.emit (start fs) (q.back (1 + a.len))) ++
+        (some (.ja (Int16.ofNat a.len)) :: a.emit (start fs) q)) := A
+      obtain ⟨vm1, e1⟩ := cnd.run P hok.1.1.1.1 _ R A'.left.head hc sys
+      have r1 : runFuel prog sys (j - 1) vm1 = .halt .ok v := (Steps.drop e1.steps hj0).symm.trans h
+      have A2 := A'.right
+      simp only [List.length_cons, b.emit_length] at A2
+      cases hh : cnd.holds s with
+      | true =>
+        rw [hh, ite_eq_left rfl, jump_fwd _ _ hok.2] at e1
+        obtain ⟨d2, n2, o2, m2, vm2, p2, X2, e2, L2, l2, r2⟩ :=
+          iha (j - 1) (by omega) hok.1.1.1.2 hdc.1 e1.rel (by rw [e1.pc, show vm.pc + 1 + (b.len + 1) = vm.pc + (b.len + 1) + 1 by omega]; exact A2.tail)
+            (by rw [e1.pc]; exact There.left T) r1
+        refine ⟨d2, n2 + 1, o2, 1 + m2, vm2, p2, .left hh X2, ?_, ?_, by omega,
+          by rwa [show j - (1 + m2) = j - 1 - m2 by omega]⟩
+        · have := EndsIn.trans e1 e2
+          rwa [Nat.add_comm 1 n2] at this
+        · rwa [e1.pc, show vm.pc + 1 + (b.len + 1) + a.len = vm.pc + (1 + b.len + (1 + a.len)) by omega] at L2
+      | false =>
+        rw [hh] at e1
+        simp only [Bool.false_eq_true, ite_false] at e1
+        obtain ⟨d2, n2, o2, m2, vm2, p2, X2, e2, L2, l2, r2⟩ :=
+          ihb (j - 1) (by omega) hok.1.1.2 hdc.2 e1.rel (by rw [e1.pc]; exact A'.left.tail) (by rw [e1.pc]; exact There.right T) r1
+        have e3 := EndsIn.trans e1 e2
+        cases o2 with
+        | ret t2 =>
+          refine ⟨d2, n2 + 1, .ret t2, 1 + m2, vm2, p2, .rightRet hh X2, ?_, L2, by omega,
+            by rwa [show j - (1 + m2) = j - 1 - m2 by omega]⟩
+          rwa [Nat.add_comm 1 n2] at e3
+        | on t2 =>
+          cases L2
+          rw [e1.pc] at e3
+          obtain ⟨hj2, hc2⟩ := ok_pos r2
+          obtain ⟨vm4, e4⟩ := ja_run P _ e3.rel (by rw [e3.pc]; rwa [show vm.pc + 1 + b.len = vm.pc + (b.len + 1) by omega, A2.head]) hc2 sys
+          rw [e3.pc, jump_fwd _ _ hok.1.2] at e4
+          refine ⟨d2, n2 + 2, .on t2, 1 + m2 + 1, vm4, vm.pc + 1 + b.len + 1 + a.len, .right hh X2, ?_, ?_, by omega, ?_⟩
+          · have := EndsIn.trans e3 e4
+            rwa [show 1 + n2 + 1 = n2 + 2 by omega] at this
+          · simp only [Out.Lands, Code.len]; omega
+          · have := (Steps.drop e4.steps hj2).symm.trans r2
+            rwa [show j - 1 - m2 - 1 = j - (1 + m2 + 1) by omega] at this
+    | ret w =>
+      intro _ _ s vm v q R A _ h
+      obtain ⟨vm', p, e, x, l, r⟩ := leaving_back P sys w R A h
+      exact ⟨0, _, .ret (s.leaving w), _, vm', p, .ret, e, x, l, r⟩
+    | guard cnd w =>
+      intro hok _ s vm v q R A T h
+      obtain ⟨hj0, hc⟩ := ok_pos h
+      obtain ⟨vm1, e1⟩ := cnd.run P hok _ R A.head hc sys
+      have r1 : runFuel prog sys (j - 1) vm1 = .halt .ok v := (Steps.drop e1.steps hj0).symm.trans h
+      cases hh : cnd.holds s with
+      | false =>
+        rw [hh] at e1
+        exact ⟨0, 1, .on s, 1, vm1, _, .pass hh, e1, rfl, hj0, r1⟩
+      | true =>
+        obtain ⟨T1, T2⟩ := T w List.mem_cons_self
+        simp only [Code.len] at T1 T2
+        rw [hh, ite_eq_left rfl, jump_fwd _ _ (by omega)] at e1
+        obtain ⟨vm', p, e, x, l, r⟩ := leaving_back P sys w e1.rel (by rw [e1.pc]; exact T1) r1
+        exact ⟨0, _, .ret (s.leaving w), _, vm', p, .out hh, EndsIn.trans e1 e, x, by omega, by rwa [Nat.sub_sub] at r⟩
     | loop b cnd ihb =>
-      intro hok hdc s vm v R A h
+      intro hok hdc s vm v q R A T h
       have hok' := hok
       have hdc' := hdc
       simp only [Code.ok, Code.described, Bool.and_eq_true, decide_eq_true_eq] at hok hdc
-      have A' : At prog vm.pc (b.emit (start fs) ++ [some (cnd.jump (Int16.ofInt (-(b.len + 1 : Nat))))]) := A
-      obtain ⟨d1, n1, t1, m1, vm1, X1, e1, l1, r1⟩ := ihb j hj hok.1.2 hdc R A'.left h
-      have A2 := A'.right
-      rw [b.emit_length] at A2
-      obtain ⟨hj1, hc1⟩ := ok_pos r1
-      obtain ⟨vm2, e2⟩ := cnd.run P hok.1.1 _ e1.rel (by rw [e1.pc]; exact A2.head) hc1 sys
-      have r2 : runFuel prog sys (j - m1 - 1) vm2 = .halt .ok v := (Steps.drop e2.steps hj1).symm.trans r1
-      cases hh : cnd.holds t1 with
-      | false =>
-        rw [hh] at e2
-        simp only [Bool.false_eq_true, ite_false] at e2
-        refine ⟨d1, n1 + 1, t1, m1 + 1, vm2, .done X1 hh, ?_, by omega,
-          by rwa [show j - (m1 + 1) = j - m1 - 1 by omega]⟩
-        have := e1.trans e2
-        rwa [e1.pc, Nat.add_assoc] at this
-      | true =>
-        rw [hh, ite_eq_left rfl, e1.pc, jump_back _ _ hok.2] at e2
-        obtain ⟨d3, n3, t3, m3, vm3, X3, e3, l3, r3⟩ :=
-          IH (j - m1 - 1) (by omega) (.loop b cnd) hok' hdc' e2.rel (by rw [e2.pc]; exact A) r2
-        refine ⟨max d1 d3, n1 + 1 + n3, t3, m1 + 1 + m3, vm3,
-          .again (X1.mono (Nat.le_max_left _ _)) hh (X3.mono (Nat.le_max_right _ _)), ?_, by omega,
-          by rwa [show j - (m1 + 1 + m3) = j - m1 - 1 - m3 by omega]⟩
-        have := (e1.trans e2).trans e3
-        rwa [e2.pc] at this
+      have A' : At prog vm.pc (b.emit (start fs) (q.back 1) ++ [some (cnd.jump (Int16.ofInt (-(b.len + 1 : Nat))))]) := A
+      obtain ⟨d1, n1, o1, m1, vm1, p1, X1, e1, L1, l1, r1⟩ := ihb j hj hok.1.2 hdc R A'.left (There.body T) h
+      cases o1 with
+      | ret t1 => exact ⟨d1, n1, .ret t1, m1, vm1, p1, .loopRet X1, e1, L1, l1, r1⟩
+      | on t1 =>
+        cases L1
+        have A2 := A'.right
+        rw [b.emit_length] at A2
+        obtain ⟨hj1, hc1⟩ := ok_pos r1
+        obtain ⟨vm2, e2⟩ := cnd.run P hok.1.1 _ e1.rel (by rw [e1.pc]; exact A2.head) hc1 sys
+        have r2 : runFuel prog sys (j - m1 - 1) vm2 = .halt .ok v := (Steps.drop e2.steps hj1).symm.trans r1
+        cases hh : cnd.holds t1 with
+        | false =>
+          rw [show cnd.holds (Out.on t1).st = false from hh] at e2
+          simp only [Bool.false_eq_true, ite_false] at e2
+          refine ⟨d1, n1 + 1, .on t1, m1 + 1, vm2, _, .done X1 hh, e1.trans e2, ?_, by omega,
+            by rwa [show j - (m1 + 1) = j - m1 - 1 by omega]⟩
+          simp only [e1.pc, Out.Lands, Code.len, Nat.add_assoc]
+        | true =>
+          rw [show cnd.holds (Out.on t1).st = true from hh, ite_eq_left rfl, e1.pc, jump_back _ _ hok.2] at e2
+          obtain ⟨d3, n3, o3, m3, vm3, p3, X3, e3, L3, l3, r3⟩ :=
+            IH (j - m1 - 1) (by omega) (.loop b cnd) hok' hdc' e2.rel (by rw [e2.pc]; exact A) (by rw [e2.pc]; exact T) r2
+          refine ⟨max d1 d3, n1 + 1 + n3, o3, m1 + 1 + m3, vm3, p3,
+            .again (X1.mono (Nat.le_max_left _ _)) hh (X3.mono (Nat.le_max_right _ _)), (e1.trans e2).trans e3, ?_, by omega,
+            by rwa [show j - (m1 + 1 + m3) = j - m1 - 1 - m3 by omega]⟩
+          rwa [e2.pc] at L3
     | call f =>
-      intro _ _ s vm v R A h
+      intro _ _ s vm v q R A _ h
       have hi : prog.insns[vm.pc]? = some (some (.callImm (start fs f))) := A.head
       obtain ⟨hj0, hc⟩ := ok_pos h
       obtain ⟨c0, c1, c2, c3⟩ := step_at P.size hi hc
@@ -891,7 +943,8 @@ theorem back_lt (P : Is prog fs) (hd : fs.all Code.described = true) {sys : Sysc
           rw [P.slots]
           unfold start
           rw [List.take_of_length_le hlen]
-          simp [text, List.length_flatMap, Code.emit_length]
+          rw [text, List.length_flatMap]
+          exact Nat.le_of_eq (congrArg List.sum (List.map_congr_left fun c _ => Code.whole_length _ c))
         refine (halt_not_ok (c := .invalidCallTarget) ?_ (by decide) h).elim
         simp only [stepInsn, c0, c1, c2, ite_false]
         rw [ite_eq_left (by simp [ht])]
@@ -900,7 +953,7 @@ theorem back_lt (P : Is prog fs) (hd : fs.all Code.described = true) {sys : Sysc
         obtain ⟨Af, hs⟩ := P.at_ hf
         have hb : b.ok = true := List.all_eq_true.mp P.ok b (List.mem_of_getElem? hf)
         have hbd : b.described = true := List.all_eq_true.mp hd b (List.mem_of_getElem? hf)
-        obtain ⟨i0, l0, h0⟩ := b.emit_head (start fs) [some .exit] ⟨_, _, rfl⟩
+        obtain ⟨i0, l0, h0⟩ := b.emit_head (start fs) b.out [some .exit] ⟨_, _, rfl⟩
         have hns : prog.insns[start fs f]!.isNone = false := by
           rw [h0] at Af
           rw [Array.getElem!_eq_getD, Array.getD_eq_getD_getElem?, Af.head]; rfl
@@ -925,13 +978,17 @@ theorem back_lt (P : Is prog fs) (hd : fs.all Code.described = true) {sys : Sysc
           refine VRel.of_eq this ?_ rfl
           show (vm.setReg 10 (vm.getReg 10 + 4096)).regs = _
           rw [R.reg 10 (by decide)]
-        obtain ⟨d2, n2, t2, m2, v2, X2, e2, l2, r2⟩ :=
-          IH (j - 1) (by omega) b hb hbd R1 Af.left ((Steps.drop (Steps.one s1) hj0).symm.trans h)
-        have p2 : v2.pc = start fs f + b.len := e2.pc
+        obtain ⟨d2, n2, o2, m2, v2, p2, X2, e2, L2, l2, r2⟩ :=
+          IH (j - 1) (by omega) b hb hbd R1 Af.left (P.there hf) ((Steps.drop (Steps.one s1) hj0).symm.trans h)
         have A3 := Af.right
         rw [b.emit_length] at A3
+        have x2 : prog.insns[v2.pc]? = some (some .exit) := by
+          rw [e2.pc]
+          cases o2 with
+          | on t => rw [show p2 = start fs f + b.len from L2]; exact A3.head
+          | ret t => exact L2
         obtain ⟨hj2, hc2⟩ := ok_pos r2
-        obtain ⟨k0, k1, k2, k3⟩ := step_at (vm := v2) P.size (by rw [p2]; exact A3.head) hc2
+        obtain ⟨k0, k1, k2, k3⟩ := step_at (vm := v2) P.size x2 hc2
         have fr2 : v2.frames = vm.frames.push fr := e2.frames
         have cu2 : v2.cu.toInt = vm.cu.toInt - 1 - n2 := by rw [e2.cu]; show (vm.cu - 1).toInt - n2 = _; omega
         let v3 : VmState := { (((((v2.setReg 6 fr.savedR6).setReg 7 fr.savedR7).setReg 8 fr.savedR8).setReg 9
@@ -941,7 +998,7 @@ theorem back_lt (P : Is prog fs) (hd : fs.all Code.described = true) {sys : Sysc
           rw [ite_eq_left (by rw [fr2]; simp)]
           simp only [fr2, back!_push, Array.pop_push]
           rfl
-        refine ⟨d2 + 1, n2 + 2, s.leave t2, m2 + 2, v3, .call hf X2, ⟨?_, ?_, rfl, ?_, rfl⟩, by omega, ?_⟩
+        refine ⟨d2 + 1, n2 + 2, .on (s.leave o2.st), m2 + 2, v3, vm.pc + 1, .call hf X2, ⟨?_, ?_, rfl, ?_, rfl⟩, rfl, by omega, ?_⟩
         · have := (Steps.one s1).trans (e2.steps.trans (Steps.one s3))
           rwa [show 1 + (m2 + 1) = m2 + 2 by omega] at this
         · have R3 := ((((e2.rel.set 6 fr.savedR6 (by decide)).set 7 fr.savedR7 (by decide)).set 8 fr.savedR8 (by decide)).set 9
@@ -949,7 +1006,7 @@ theorem back_lt (P : Is prog fs) (hd : fs.all Code.described = true) {sys : Sysc
           have : VRel v3 _ := R3.of_eq rfl rfl
           refine ⟨this.size, fun q hq => ?_, this.flat, this.mem⟩
           rw [this.reg q hq]
-          simp only [St.set_reg, Regs.set_apply, St.leave]
+          simp only [St.set_reg, Regs.set_apply, Out.st, St.leave]
           have r6 := R.reg 6 (by decide); have r7 := R.reg 7 (by decide); have r8 := R.reg 8 (by decide)
           have r9 := R.reg 9 (by decide); have r10 := R.reg 10 (by decide)
           by_cases h10 : q = 10
@@ -979,24 +1036,30 @@ theorem back (P : Is prog fs) (hd : fs.all Code.described = true) {sys : Syscall
     (j : Nat) (c : Code) (hc : c.ok = true) (hdc : c.described = true) : Back prog sys fs c j :=
   back_lt P hd H (j + 1) j (Nat.lt_succ_self j) c hc hdc
 
-/-- **A run that ends with success is an `Exec` of the entry.** Where the machine, started at the entry of an
-assembled program with no frames, in a state that is `s`, ends with success under a handler that makes the system
-calls as `Sys` says and no other way, the entry function's `Exec` takes `s` to a state that the machine's last state
+/-- **A run that ends with success is a `Runs` of the entry.** Where the machine, started at the entry of an
+assembled program with no frames, in a state that is `s`, comes to its end under a handler that makes the system
+calls as `Sys` says and no other way, the entry function's `Runs` takes `s` to a state that the machine's last state
 is, in units the machine had, and the run took one more for the `exit`. -/
-theorem Exec.of_ok (P : Is prog fs) (hd : fs.all Code.described = true) {sys : SyscallHandler} (H : HandlesBack sys)
+theorem Runs.of_ok (P : Is prog fs) (hd : fs.all Code.described = true) {sys : SyscallHandler} (H : HandlesBack sys)
     {c : Code} (hf : fs[0]? = some c) {s : St} {vm : VmState} (R : VRel vm s) (hp : vm.pc = 0) (hfr : vm.frames = #[])
     {k : Nat} {v : VmState} (h : runFuel prog sys k vm = .halt .ok v) :
-    ∃ d n t, Exec fs d c s n t ∧ ((n + 1 : Nat) : Int) ≤ vm.cu.toInt ∧ VRel v t ∧
+    ∃ d n o, Runs fs d c s n o ∧ ((n + 1 : Nat) : Int) ≤ vm.cu.toInt ∧ VRel v o.st ∧
       v.cu.toInt = vm.cu.toInt - (n + 1 : Nat) := by
   obtain ⟨A, -⟩ := P.at_ hf
-  rw [show start fs 0 = vm.pc by rw [hp]; simp [start]] at A
+  have T := P.there hf
+  rw [show start fs 0 = vm.pc by rw [hp]; simp [start]] at A T
   have hc : c.ok = true := List.all_eq_true.mp P.ok c (List.mem_of_getElem? hf)
   have hdc : c.described = true := List.all_eq_true.mp hd c (List.mem_of_getElem? hf)
-  obtain ⟨d, n, t, m, vm', X, e, hm, r⟩ := back P hd H k c hc hdc R A.left h
+  obtain ⟨d, n, o, m, vm', p, X, e, L, hm, r⟩ := back P hd H k c hc hdc R A.left T h
   have A2 := A.right
   rw [c.emit_length] at A2
+  have x : prog.insns[vm'.pc]? = some (some .exit) := by
+    rw [e.pc]
+    cases o with
+    | on t => rw [show p = _ from L]; exact A2.head
+    | ret t => exact L
   obtain ⟨hj, hcu⟩ := ok_pos r
-  obtain ⟨k0, k1, k2, k3⟩ := step_at (vm := vm') P.size (by rw [e.pc]; exact A2.head) hcu
+  obtain ⟨k0, k1, k2, k3⟩ := step_at (vm := vm') P.size x hcu
   have s3 : stepInsn prog sys vm' = .halt .ok { vm' with cu := vm'.cu - 1 } := by
     simp only [stepInsn, k0, k1, k2, ite_false]
     rw [ite_eq_right (by rw [e.frames, hfr]; simp)]
@@ -1006,18 +1069,35 @@ theorem Exec.of_ok (P : Is prog fs) (hd : fs.all Code.described = true) {sys : S
   injection r with _ r
   subst r
   have ecu := e.cu
-  refine ⟨d, n, t, X, by omega, e.rel.of_eq rfl rfl, ?_⟩
+  refine ⟨d, n, o, X, by omega, e.rel.of_eq rfl rfl, ?_⟩
   show (vm'.cu - 1).toInt = _
   rw [k3, ecu]
   omega
 
+/-- **And an `Exec`, where the entry function has no return of its own.** -/
+theorem Exec.of_ok (P : Is prog fs) (hd : fs.all Code.described = true) {sys : SyscallHandler} (H : HandlesBack sys)
+    {c : Code} (hf : fs[0]? = some c) (hs : c.straight = true) {s : St} {vm : VmState} (R : VRel vm s) (hp : vm.pc = 0) (hfr : vm.frames = #[])
+    {k : Nat} {v : VmState} (h : runFuel prog sys k vm = .halt .ok v) :
+    ∃ d n t, Exec fs d c s n t ∧ ((n + 1 : Nat) : Int) ≤ vm.cu.toInt ∧ VRel v t ∧
+      v.cu.toInt = vm.cu.toInt - (n + 1 : Nat) := by
+  obtain ⟨d, n, o, X, r⟩ := Runs.of_ok P hd H hf R hp hfr h
+  obtain ⟨t, rfl⟩ := X.straight hs
+  exact ⟨d, n, t, X, r⟩
+
 /-- **The same under the handler of an assembled program** (`Is.handles`). -/
-theorem Is.accepts_exec (P : Is prog fs) (hd : fs.all Code.described = true) {c : Code} (hf : fs[0]? = some c) {s : St}
+theorem Is.accepts_runs (P : Is prog fs) (hd : fs.all Code.described = true) {c : Code} (hf : fs[0]? = some c) {s : St}
+    {vm : VmState} (R : VRel vm s) (hp : vm.pc = 0) (hfr : vm.frames = #[]) {k : Nat} {v : VmState}
+    (h : runFuel prog (Refine.asmHandler (.ofProgram prog)) k vm = .halt .ok v) :
+    ∃ d n o, Runs fs d c s n o ∧ ((n + 1 : Nat) : Int) ≤ vm.cu.toInt ∧ VRel v o.st ∧
+      v.cu.toInt = vm.cu.toInt - (n + 1 : Nat) :=
+  Runs.of_ok P hd (handlesBack_asm _ P.gaps rfl) hf R hp hfr h
+
+theorem Is.accepts_exec (P : Is prog fs) (hd : fs.all Code.described = true) {c : Code} (hf : fs[0]? = some c) (hs : c.straight = true) {s : St}
     {vm : VmState} (R : VRel vm s) (hp : vm.pc = 0) (hfr : vm.frames = #[]) {k : Nat} {v : VmState}
     (h : runFuel prog (Refine.asmHandler (.ofProgram prog)) k vm = .halt .ok v) :
     ∃ d n t, Exec fs d c s n t ∧ ((n + 1 : Nat) : Int) ≤ vm.cu.toInt ∧ VRel v t ∧
       v.cu.toInt = vm.cu.toInt - (n + 1 : Nat) :=
-  Exec.of_ok P hd (handlesBack_asm _ P.gaps rfl) hf R hp hfr h
+  Exec.of_ok P hd (handlesBack_asm _ P.gaps rfl) hf hs R hp hfr h
 
 end back
 
@@ -1025,11 +1105,11 @@ end back
 as an `Exec`. -/
 theorem abc_back {out : Assembled} (h : assemble hashAbc ByteArray.empty = .ok out) :
     ∃ d n t, Exec hashAbc d (.ops [.callSyscall sysSha256]) abcSt n t := by
-  obtain ⟨P, -⟩ := assemble_is h (by decide +kernel)
+  obtain ⟨P, -⟩ := assemble_is h (by decide +kernel) (by decide +kernel)
   obtain ⟨vm', hr, -⟩ := abc_runs h
-  obtain ⟨d, n, t, X, -⟩ := P.accepts_exec (c := .ops [.callSyscall sysSha256]) (by decide) rfl abc_rel rfl rfl hr
+  obtain ⟨d, n, t, X, -⟩ := P.accepts_exec (c := .ops [.callSyscall sysSha256]) (by decide) rfl rfl abc_rel rfl rfl hr
   exact ⟨d, n, t, X⟩
 
-#assert_std_axioms handlesBack_asm Exec.of_ok Is.accepts_exec abc_back
+#assert_std_axioms handlesBack_asm Runs.of_ok Exec.of_ok Is.accepts_exec abc_back
 
 end SolanaLift.Asm

@@ -46,7 +46,7 @@ def _root_.SolanaLift.Vault.E.spot (ks : Known) : E → Option Spot
     | .b8, .lit p, 0 => (ks.find? fun k => decide (UInt64.ofNat k.1 = p)).map (·.2)
     | _, _, _ => none
   | .bin op x y => (x.spot ks).bind fun u => (y.spot ks).bind fun v =>
-    if v.1 then none else if op = .add then some (u.1, u.2 + v.2) else if u.1 then none else some (false, (op.val (.ofNat u.2) (.ofNat v.2)).toNat)
+    if v.1 ∨ op = .div ∨ op = .mod then none else if op = .add then some (u.1, u.2 + v.2) else if u.1 then none else some (false, (op.val (.ofNat u.2) (.ofNat v.2)).toNat)
 
 /-- Where a statement writes, by the words that are known. -/
 def _root_.SolanaLift.Vault.Stm.spots (ks : Known) : Stm → Option (List Piece)
@@ -56,7 +56,7 @@ def _root_.SolanaLift.Vault.Stm.spots (ks : Known) : Stm → Option (List Piece)
   | .seq p q => (p.spots ks).bind fun x => (q.spots ks).map (x ++ ·)
   | .unless _ s | .loop s _ => s.spots ks
   | .call f => if f = fPermute then some [((false, lanes), 448)] else none
-  | .raw _ => none
+  | .ite .. | .raw _ | .ask .. => none
 
 /-- The bytes of a check. -/
 def checkEnd : Nat := 1160
@@ -187,7 +187,11 @@ theorem spot_ok (h : ks.Holds a g) : ∀ {e : E} {x : Spot}, e.spot ks = some x 
   | .bin op x y, z, q => by
     simp only [E.spot, Option.bind_eq_some_iff] at q
     obtain ⟨s, hs, v, hv, q⟩ := q
-    simp only [E.val, spot_ok h hs, spot_ok h hv, Option.bind_some, Option.map_some]
+    by_cases no : op = .div ∨ op = .mod
+    · rw [ite_eq_left (.inr no)] at q; cases q
+    rw [E.bin_val (not_or.1 no)]
+    simp only [spot_ok h hs, spot_ok h hv, Option.bind_some, Option.map_some]
+    simp only [no, or_false] at q
     obtain ⟨tv, v⟩ := v
     cases tv with
     | true => simp at q
@@ -226,7 +230,7 @@ theorem spots_keep (T : Tidy S) (ha : input ≤ a ∧ a < 2 ^ 41) (kz : ∀ k �
     induction s generalizing W g g' with
     | skip => cases h; exact .refl F
     | refuse => cases h
-    | raw => cases hW
+    | raw | ite | ask => cases hW
     | call f =>
       simp only [Stm.spots] at hW
       split at hW

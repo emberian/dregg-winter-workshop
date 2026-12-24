@@ -775,7 +775,7 @@ with success, the digest of `abc` in the heap. -/
 theorem abc_runs {out : Assembled} (h : assemble hashAbc ByteArray.empty = .ok out) :
     ∃ vm', runFuel out.prog (Refine.asmHandler (.ofProgram out.prog)) (hashUnits abcSt.mem.byte 0x300000000 1 + 1 + 1)
       abcVm = .halt .ok vm' ∧ bytesAt (memOf vm'.mem).byte 0x300000020 32 = Dsig.Sha256.sha256 [0x61, 0x62, 0x63] := by
-  obtain ⟨P, -⟩ := assemble_is h (by decide +kernel)
+  obtain ⟨P, -⟩ := assemble_is h (by decide +kernel) (by decide +kernel)
   obtain ⟨t, E, ht⟩ := abc_exec
   obtain ⟨vm', hr, R', -⟩ := E.halts P P.handles rfl abc_rel rfl rfl (by decide)
     (by rw [show abcVm.cu.toInt = 1000 from rfl]; decide +kernel)

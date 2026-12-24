@@ -49,10 +49,10 @@ theorem call_runs {prog : VerifiedProgram} {fs : List Code} (P : Is prog fs) {f 
     (hc : (n + 2 : Int) ≤ vm.cu.toInt) (hd : vm.frames.size + d < 62) :
     ∃ vm', Ends prog vm (n + 2) ((stOf vm).leave t) (vm.pc + 1) vm' := by
   have X : Exec fs (d + 1) (.call f) (stOf vm) (n + 2) ((stOf vm).leave t) := .call hf E
-  exact X.run_free P _ (.call hf F) rfl A.rel (fun i hi => by
+  exact X.run_free P _ (.call hf F) rfl (q := fun _ => 0) A.rel (fun i hi => by
     have : i = 0 := by simpa [Code.emit] using hi
     subst this
-    exact A.insn) (by exact_mod_cast hc) (by omega)
+    exact A.insn) (fun v hv => by cases hv) (by exact_mod_cast hc) (by omega)
 
 /-- **The product with a prepared factor, on the machine.** -/
 theorem mul_runs {prog : VerifiedProgram} {fs : List Code} (P : Is prog fs) {f : Nat} (hf : fs[f]? = some Tower.mul)
@@ -114,6 +114,7 @@ theorem prod_runs {prog : VerifiedProgram} {fs : List Code} (P : Is prog fs) {f 
 namespace Tower
 
 theorem functions_ok : functions.all Code.ok = true := by decide +kernel
+theorem functions_short : functions.all Code.short = true := by decide +kernel
 
 /-- **What is written.** It is the program `functions`, and in a machine whose read-only data is `tables` the tables
 are those the product needs. -/
@@ -123,7 +124,7 @@ theorem build_is {out : Assembled} (h : build = .ok out) :
   unfold build at h
   split at h
   · rename_i hc
-    obtain ⟨hi, hr⟩ := assemble_is h functions_ok
+    obtain ⟨hi, hr⟩ := assemble_is h functions_ok functions_short
     exact ⟨hi, hr, fun g F e => tablesOk_of_check hc F e⟩
   · cases h
 

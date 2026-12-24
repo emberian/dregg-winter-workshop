@@ -456,7 +456,7 @@ theorem Runs.list : ∀ {s : Stm} {g g' : GuestMem}, Runs S fs [s] g g' → Runs
   | .seq a b, _, _, h => by
     obtain ⟨n, d, m, e, r⟩ := h.seq
     exact ⟨n, d, m, e, Runs.list r⟩
-  | .skip, _, _, h | .st .., _, _, h | .sys .., _, _, h | .refuse _, _, _, h | .unless .., _, _, h | .loop .., _, _, h | .call _, _, _, h | .raw _, _, _, h => h
+  | .skip, _, _, h | .st .., _, _, h | .sys .., _, _, h | .refuse _, _, _, h | .unless .., _, _, h | .ite .., _, _, h | .loop .., _, _, h | .call _, _, _, h | .raw _, _, _, h | .ask .., _, _, h => h
 
 theorem Runs.cut : ∀ {a b : List Stm} {g g' : GuestMem}, Runs S fs (a ++ b) g g' → ∃ m, Runs S fs a g m ∧ Runs S fs b m g'
   | [], _, g, _, h => ⟨g, rfl, h⟩
@@ -780,10 +780,8 @@ theorem settle_is {who : Nat → Nat} (hw : who = id ∨ who = payerToo) :
   · exact ⟨by decide +kernel, by decide +kernel⟩
   · exact ⟨by decide +kernel, by decide +kernel⟩
 
-theorem bin_some {op : Bop} {a b : E} {g : GuestMem} {v : UInt64} (h : (E.bin op a b).val g = some v) : ∃ x y, a.val g = some x ∧ b.val g = some y ∧ v = op.val x y := by
-  simp only [E.val, Option.bind_eq_some_iff, Option.map_eq_some_iff] at h
-  obtain ⟨x, hx, y, hy, rfl⟩ := h
-  exact ⟨x, y, hx, hy, rfl⟩
+theorem bin_some {op : Bop} {a b : E} {g : GuestMem} {v : UInt64} (h : (E.bin op a b).val g = some v) : ∃ x y, a.val g = some x ∧ b.val g = some y ∧ v = op.val x y :=
+  E.bin_some h
 
 theorem zero_or {a b c d x y z w : UInt64} (h : ((a ^^^ x) ||| (b ^^^ y)) ||| ((c ^^^ z) ||| (d ^^^ w)) = 0) : a = x ∧ b = y ∧ c = z ∧ d = w := by
   simp only [UInt64.or_eq_zero_iff, UInt64.xor_eq_zero_iff] at h
@@ -1463,7 +1461,7 @@ theorem claim_acts {M : Type} {H : Comp} {Q : Asked} {N : Native M} {vault : Dg}
 
 /-- **A `CLAIM` that the deployed program takes is the model's**, in the memory that the machine ends with. The premises on the accounts are those of `claim_acts`. -/
 theorem vault_claims {M : Type} {H : Comp} {Q : Asked} {N : Native M} {vault : Dg} {S : Runtime} {K : List UInt8 → Nat → UInt64} (T : Tidy' S) (hK : Hashes S K) {out : Assembled} (b : build = .ok out)
-    {h : SyscallHandler} (hS : Answers h S) {vm v : VmState} (E : Entry vm) (F : Flat vm.mem) {k : Nat} (e : runFuel out.prog h k vm = .halt .ok v) :
+    {h : SyscallHandler} (hS : Answers h S) {vm v : VmState} (E : Entry vm) (F : Flat vm.mem) {k : Nat} (e : Accepts out.prog h k vm v) :
     ∃ g c A L D l, Began vm.mem g c A L D l ∧ ((at_ tagAt).val g = some (.ofNat opClaim) → ∀ {who : Nat → Nat}, who = id ∨ who = payerToo → Same 4 A who →
       ∀ {P : Port} {rent now : Nat}, Held P rent g (A 0) → Paid P g (A 0) → Kept' P.v → ∀ {first : Nat} {es : List Exit},
       ((∀ j, j < 4 → ∀ x, wd g (A 1 + (aOwner + 8 * j)) = some x → ∀ y, wd g (D + l + 8 * j) = some y → x = y) →

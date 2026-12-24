@@ -234,16 +234,20 @@ def Tidy (S : Runtime) : Prop :=
 def E.const? : E → Option UInt64
   | .lit v => some v
   | .ld .. => none
-  | .bin op a b => a.const?.bind fun x => b.const?.map (op.val x)
+  | .bin op a b => if op = .div ∨ op = .mod then none else a.const?.bind fun x => b.const?.map (op.val x)
 
 theorem E.const_val {e : E} {v : UInt64} (h : e.const? = some v) (g : GuestMem) : e.val g = some v := by
   induction e generalizing v with
   | lit => exact h
   | ld => cases h
   | bin op a b iha ihb =>
-    simp only [E.const?, Option.bind_eq_some_iff, Option.map_eq_some_iff] at h
+    unfold E.const? at h
+    split at h
+    · cases h
+    rename_i no
+    simp only [Option.bind_eq_some_iff, Option.map_eq_some_iff] at h
     obtain ⟨x, hx, y, hy, rfl⟩ := h
-    simp [E.val, iha hx, ihb hy]
+    rw [E.bin_val (not_or.1 no), iha hx, ihb hy]; rfl
 
 /-- Where a statement writes, when that can be read off it: stores at constant addresses, functions of `outArgs` with constant addresses to write at, no calls. -/
 def Stm.foot : Stm → Option (List (Nat × Nat))
@@ -251,9 +255,9 @@ def Stm.foot : Stm → Option (List (Nat × Nat))
   | .st w a o _ => a.const?.map fun a => [((a + off (.ofNat o)).toNat, size w)]
   | .sys name args => (outArgs name).bind fun l =>
     if l.all fun (i, _) => ((args[i]?).bind fun e => e.const?).isSome then some (l.map fun (i, n) => ((((args[i]?).bind fun e => e.const?).getD 0).toNat, n)) else none
-  | .seq a b => a.foot.bind fun x => b.foot.map (x ++ ·)
+  | .seq a b | .ite _ a b => a.foot.bind fun x => b.foot.map (x ++ ·)
   | .unless _ s | .loop s _ => s.foot
-  | .call _ | .raw _ => none
+  | .call _ | .raw _ | .ask .. => none
 
 theorem vals_const {g : GuestMem} : ∀ {es : List E} {vs : List UInt64}, vals g es = some vs → ∀ (i : Nat) (e : E) (v : UInt64), es[i]? = some e → E.const? e = some v → vs[i]? = some v
   | [], _, _, i, e, v, h, _ => by simp at h
@@ -284,7 +288,7 @@ theorem foot_keeps {S : Runtime} {fs : List Stm} (T : Tidy S) :
     induction s generalizing W g g' with
     | skip => cases h; exact .refl F
     | refuse => cases h
-    | call | raw => cases hW
+    | call | raw | ask => cases hW
     | st w a o v =>
       simp only [Stm.foot, Option.map_eq_some_iff] at hW
       obtain ⟨x, hx, rfl⟩ := hW
@@ -327,6 +331,14 @@ theorem foot_keeps {S : Runtime} {fs : List Stm} (T : Tidy S) :
       · cases h
       · cases h; exact .refl F
       · exact ih W hW g g' F h
+    | ite t a b iha ihb =>
+      simp only [Stm.foot, Option.bind_eq_some_iff, Option.map_eq_some_iff] at hW
+      obtain ⟨x, hx, y, hy, rfl⟩ := hW
+      simp only [Stm.evalWith] at h
+      split at h
+      · cases h
+      · exact (iha x hx g g' F h).mono fun w hw => List.mem_append_left _ hw
+      · exact (ihb y hy g g' F h).mono fun w hw => List.mem_append_right _ hw
     | loop s t ih =>
       obtain ⟨m, h1, h2⟩ := Res.bind_ok h
       have k := ih W hW g m F h1

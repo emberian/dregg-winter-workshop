@@ -363,7 +363,7 @@ theorem reclaim_acts {S : Runtime} (T : Tidy' S) {g0 g g' : GuestMem} {c D l n d
 
 /-- **A `WIND_OUT` that the deployed program takes is the model's freeze**, and the vault's account in the memory that the machine ends with is the frozen port. -/
 theorem vault_freezes {S : Runtime} (T : Tidy' S) {out : Assembled} (b : build = .ok out) {h : SyscallHandler} (hS : Answers h S) {vm v : VmState} (E : Entry vm) (F : Flat vm.mem) {k : Nat}
-    (e : runFuel out.prog h k vm = .halt .ok v) : ∃ m c A L D l, Began vm.mem m c A L D l ∧ ((at_ tagAt).val m = some (.ofNat opFreeze) → ∀ {P : Port} {rent : Nat}, Held P rent m (A 0) →
+    (e : Accepts out.prog h k vm v) : ∃ m c A L D l, Began vm.mem m c A L D l ∧ ((at_ tagAt).val m = some (.ofNat opFreeze) → ∀ {P : Port} {rent : Nat}, Held P rent m (A 0) →
       ∃ now, Clock S now ∧ Acts H Q N vault now P [] ⟨{ P.v with frozen := true }, P.sent, P.window, P.gap⟩ ∧ Held ⟨{ P.v with frozen := true }, P.sent, P.window, P.gap⟩ rent v.mem (A 0)) := by
   obtain ⟨m, c, A, L, D, l, B, r⟩ := vault_ran b hS E F e
   refine ⟨m, c, A, L, D, l, B, fun t P rent hV => ?_⟩
@@ -376,7 +376,7 @@ theorem vault_freezes {S : Runtime} (T : Tidy' S) {out : Assembled} (b : build =
 /-- **A `RECLAIM` that the deployed program takes is the model's**, with the vault's account and the lamports that arrived in the memory that the machine ends with. The premises on the accounts are
 those of `reclaim_acts`. -/
 theorem vault_reclaims {S : Runtime} (T : Tidy' S) {out : Assembled} (b : build = .ok out) {h : SyscallHandler} (hS : Answers h S) {vm v : VmState} (E : Entry vm) (F : Flat vm.mem) {k : Nat}
-    (e : runFuel out.prog h k vm = .halt .ok v) : ∃ m c A L D l, Began vm.mem m c A L D l ∧ ((at_ tagAt).val m = some (.ofNat opReclaim) → ∀ {who : Nat → Nat}, who = id ∨ who = payerToo → Same 4 A who →
+    (e : Accepts out.prog h k vm v) : ∃ m c A L D l, Began vm.mem m c A L D l ∧ ((at_ tagAt).val m = some (.ofNat opReclaim) → ∀ {who : Nat → Nat}, who = id ∨ who = payerToo → Same 4 A who →
       ∀ {P : Port} {rent now : Nat}, Held P rent m (A 0) → Kept' P.v →
       ((∀ j, j < 4 → ∀ x, wd m (A 1 + (aOwner + 8 * j)) = some x → ∀ y, wd m (D + l + 8 * j) = some y → x = y) → ∀ i, dw m (A 1) dIndex = some i → IsEntry P m (A 1) i.toNat) →
       (∃ i, dw m (A 1) dIndex = some i) → (∃ x : Nat → UInt64, ∀ j, j < 4 → wd m (A 2 + (aKey + 8 * j)) = some (x j)) → (∃ y, wd m (A 2 + aLamports) = some y) →

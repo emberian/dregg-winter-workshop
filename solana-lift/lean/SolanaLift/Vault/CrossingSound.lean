@@ -29,7 +29,7 @@ theorem nil_val {g m : GuestMem} (K : Keeps [] g m) (F : Flat g) : ∀ e : E, e.
     cases a.val g with
     | none => rfl
     | some x => exact K.load F fun _ h => by cases h
-  | .bin op a b => by simp only [E.val, nil_val K F a, nil_val K F b]
+  | .bin op a b => by simp only [E.val_bin, nil_val K F a, nil_val K F b]
 
 theorem nil_test {g m : GuestMem} (K : Keeps [] g m) (F : Flat g) (t : Test) : t.val m = t.val g := by simp only [Test.val, nil_val K F]
 

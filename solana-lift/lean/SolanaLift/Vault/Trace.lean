@@ -324,8 +324,7 @@ theorem E.sym_val (H : Holds ε U s g) : ∀ {e : E} {v : V}, e.sym U s.cells = 
   | .bin op a b, v, h, x, hx => by
     simp only [E.sym, Option.bind_eq_some_iff, Option.map_eq_some_iff] at h
     obtain ⟨u, hu, t, ht, rfl⟩ := h
-    simp only [E.val, Option.bind_eq_some_iff, Option.map_eq_some_iff] at hx
-    obtain ⟨y, hy, z, hz, rfl⟩ := hx
+    obtain ⟨y, z, hy, hz, rfl⟩ := E.bin_some hx
     rw [mk_val, sym_val H hu hy, sym_val H ht hz]
 
 /-- Two places of regions that lie apart, or of one where they have no byte in common. -/
@@ -399,7 +398,7 @@ theorem asks_ok {n d : Nat} : ∀ {b : Stm} {cs : List (List Test)} {g m : Guest
     obtain ⟨rfl, k1⟩ := asks_ok hx e1
     obtain ⟨rfl, k2⟩ := asks_ok hy e2
     exact ⟨rfl, fun c hc => (List.mem_append.1 hc).elim (k1 c) (k2 c)⟩
-  | .st .., _, _, _, h, _ | .sys .., _, _, _, h, _ | .loop .., _, _, _, h, _ | .call _, _, _, _, h, _ | .raw _, _, _, _, h, _ => by cases h
+  | .st .., _, _, _, h, _ | .sys .., _, _, _, h, _ | .ite .., _, _, _, h, _ | .loop .., _, _, _, h, _ | .call _, _, _, _, h, _ | .raw _, _, _, _, h, _ | .ask .., _, _, _, h, _ => by cases h
 
 theorem found_ok (H : Holds ε U s g) : ∀ {c : List Test} {r : Option (List Fact)}, found U s.cells c = some r → (∃ t ∈ c, t.val g = some true) → ∀ l, r = some l → ∃ f ∈ l, f.holds ε
   | [], _, _, h, _, _ => by obtain ⟨_, h, _⟩ := h; cases h
@@ -537,7 +536,7 @@ theorem run_sound {stops : List Nat} : ∀ (n : Nat) (k : List Stm) (s : Sym) {o
         split at e
         · exact run_sound n (b :: k) s h H ⟨_, _, m, e, r⟩
         · cases e
-  | n + 1, .sys .. :: k, s, out, g, h, H, r | n + 1, .loop .. :: k, s, out, g, h, H, r | n + 1, .raw .. :: k, s, out, g, h, H, r => by
+  | n + 1, .sys .. :: k, s, out, g, h, H, r | n + 1, .loop .. :: k, s, out, g, h, H, r | n + 1, .raw .. :: k, s, out, g, h, H, r | n + 1, .ask .. :: k, s, out, g, h, H, r | n + 1, .ite .. :: k, s, out, g, h, H, r => by
     cases h; exact ⟨_, List.mem_singleton_self _, g, H, r⟩
 
 /-! ## A call of the runtime -/

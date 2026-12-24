@@ -167,7 +167,7 @@ theorem main_goes {x : Nat × Stm} (hx : x ∈ handlers) (walk : ∃ N, ∀ n, N
 theorem file_takes {out : Assembled} (b : build = .ok out) {h : SyscallHandler} (hS : Answers h S) {vm : VmState} (V : Entry vm) {x : Nat × Stm} (hx : x ∈ handlers)
     (walk : ∃ N, ∀ n, N ≤ n → accounts.eval S statements n 0 vm.mem = .ok m0) (some_ : (Kit.ne ixl 0).val m0 = some true) (noted : ∀ n, (put tagAt (w1 ixd)).eval S statements (n + 1) 0 m0 = .ok m)
     (tag : (at_ tagAt).val m = some (.ofNat x.1)) (run : ∃ N, ∀ n, N ≤ n → x.2.eval S statements n 1 m = .ok g') (kept : (at_ tagAt).val g' = some (.ofNat x.1)) (k : Nat) :
-    (∃ v, runFuel out.prog h k vm = .halt .outOfCompute v) ∨ ∃ v, runFuel out.prog h k vm = .halt .ok v ∧ v.mem = g' :=
+    (∃ v, runFuel out.prog h k vm = .halt .outOfCompute v) ∨ ∃ v, Accepts out.prog h k vm v ∧ v.mem = g' :=
   let ⟨_, e⟩ := main_goes hx walk some_ noted tag run kept
   vault_taken b hS V e k
 end

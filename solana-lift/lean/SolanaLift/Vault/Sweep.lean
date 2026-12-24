@@ -215,7 +215,7 @@ def sweep (U : List Nat) (J : List Join) : Nat → Trail → Option (List Trail)
       else match next U a with
         | some b => sweep U J n b
         | none => (looseOuts U s name args).bind fun outs => go (s.lose outs) k
-    | .raw _ :: _ => none
+    | .raw _ :: _ | .ask .. :: _ | .ite .. :: _ => none
 
 /-! ## It is sound -/
 
@@ -1301,7 +1301,7 @@ theorem sweep_sound (T : Tidy' S) (Y : SystemDoes S) {J : List Join} : ∀ (n : 
           obtain ⟨vs, m, hv, hs, r⟩ := r.sys
           obtain ⟨fit, K⟩ := looseOuts_ok T H ho hv hs
           exact go h (Nat.le_refl _) (lose_scoped sc) (H.lose fit K) r
-    · cases h
+    all_goals cases h
 end
 
 #assert_std_axioms absorb_ok sweep_sound
