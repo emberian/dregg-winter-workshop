@@ -2,7 +2,7 @@
 
 Code: [`benches/src/qwen35_bridge.rs`](../benches/src/qwen35_bridge.rs) (checkpoint reader, tokenizer, frozen forward,
 addressing, custodian orchestration, epoch proof, experiment) and
-[`benches/src/bin/qwen35_dark_continual.rs`](../benches/src/bin/qwen35_dark_continual.rs) (driver). The JSON reader, `safetensors`
+`qwen35_dark_continual.rs` (its driver, which was never committed). The JSON reader, `safetensors`
 reader (positional `pread`) and byte-level BPE are currently written in-crate. The community `safetensors`
 and `tokenizers` crates are fine to use instead, and the tokenizer limits in section 6 are a reason to.
 
