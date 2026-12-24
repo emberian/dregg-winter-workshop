@@ -78,7 +78,7 @@ open Dreggference.Evm.Weth9Block in
 /-- A transfer's statement is a chain of one link, its call words and gas words the link's. -/
 theorem chain_of_tx (AU : AcctUpdate) (pubIo : List (BitVec 64)) (h : TxRoot AU pubIo) :
     Chain AU (pubBytes pubIo 0) [pubIo.drop 8] (pubBytes pubIo 1) :=
-  .cons ((txRoot_iff AU pubIo).1 h) (.nil _)
+  .cons h (.nil _)
 
 open Dreggference.Evm.Weth9Block in
 /-- Chains whose roots meet are one chain. -/

@@ -3,6 +3,7 @@ import Dreggference.Evm.Weth9Prove
 import Dreggference.Evm.Weth9Trie
 import Dreggference.Evm.TrieKey
 import Dreggference.Evm.Weth9Gas
+import Dreggference.Evm.StateHolds
 
 /-!
 # A WETH9 transfer as one statement about the state root
@@ -16,14 +17,18 @@ pieces share. The circuit names no slot: each write's trie key is Keccak-256 of 
 execution reads, computed in the circuit, so one circuit serves every caller and recipient whose
 storage paths have its shape (depth, present children, value lengths).
 
-`tx_root`: for every state trie in Ethereum's shape whose root is public word 0, either
-Keccak-256 has a collision, or the trie holds at the account's key the account with the kept
-nonce, balance and code hash and some storage root `S0`, and for every storage trie with root
-`S0` and every frame running the deployed WETH9 bytes on `transfer` call data over that
-storage, with the published call words, the run halts exceptionally, or returns `1` having
-written two balances, and the state root after is the root of every state trie holding the
-same accounts with that account's storage root replaced by the root of the storage after the
-writes. The state roots are the only state the statement takes in.
+`tx_root`: the witness spells openings (`TxOpen`: the token's account path under public word 0,
+two storage paths, the two slots and their words), and for every state trie in Ethereum's shape
+whose root is public word 0, either two of the nodes the account path and the trie hash have one
+Keccak-256 digest, or the trie holds at the account's key the account with the kept nonce, balance
+and code hash and some storage root `S0`; and for every storage trie with root `S0` and every
+frame running the deployed WETH9 bytes on `transfer` call data over that storage, with the
+published call words, either two of the byte strings the run's statement hashes have one digest
+(`txSeen`: the storage paths' nodes, the storage trie's, the two slots, the slots of the token's
+storage), or the run returns `1` having written the two balances at the two slots, and the state
+root after is the root of every state trie holding the same accounts with that account's storage
+root replaced by the root of the storage after the writes. The state roots are the only state the
+statement takes in.
 -/
 
 namespace Dreggference.Evm.Weth9Tx
@@ -43,7 +48,8 @@ def cell (v : Nat) : Option Raw := if v = 0 then none else some (rlpBytes (beByt
 /-- `ST` is the storage trie of the storage `st`: every slot with a nonzero word holds it at the
 slot's key, and nothing is held at a key no such slot hashes to. (A slot with a zero word may share
 its key with one that has a word: Keccak-256 is not injective on 32 bytes. What the trie holds at
-its key is then the other slot's word; `storageOf_get` reads it without a collision.) -/
+its key is then the other slot's word; `storageOf_get` reads it when the slot's bytes and those of
+the slots with a word do not collide among a list that holds them.) -/
 def StorageOf (ST : Node) (st : U256 → U256) : Prop :=
   (∀ slot : U256, st slot ≠ 0 → ST.get (slotKey slot.toNat) = some (cell (st slot).toNat)) ∧
     ∀ k, k.length = 64 → (∀ slot : U256, st slot ≠ 0 → slotKey slot.toNat ≠ k) → ST.get k = some none
@@ -51,18 +57,15 @@ def StorageOf (ST : Node) (st : U256 → U256) : Prop :=
 theorem slotKey_len (x : U256) : (slotKey x.toNat).length = 64 := by
   rw [TrieKey.slotKey_eq, TrieKey.keyNibs_length, kec_length]
 
-theorem slot_inj {x y : U256} (h : slotKey x.toNat = slotKey y.toNat) (hc : ¬ Collision) : x = y := by
-  rw [TrieKey.slotKey_eq, TrieKey.slotKey_eq] at h
-  have hk := TrieKey.keyNibs_inj h
-  by_cases hb : x.toBytes = y.toBytes
-  · rw [← U256.toU256_toBytes x, ← U256.toU256_toBytes y, hb]
-  · exact absurd ⟨_, _, hb, hk⟩ hc
-
-/-- What a storage trie holds at a slot's key, without a collision. -/
-theorem storageOf_get {ST : Node} {st : U256 → U256} (hST : StorageOf ST st) (hc : ¬ Collision) (slot : U256) :
+/-- **What a storage trie holds at a slot's key**: the slot's word, when the slot's bytes and the
+bytes of every slot with a word are among `Q` and no two byte strings of `Q` have one digest
+(two slots with one key are then one slot: `StateHolds.slot_eq_of_key`). -/
+theorem storageOf_get {ST : Node} {st : U256 → U256} (hST : StorageOf ST st) {Q : List Raw} (nb : ¬ Clash Q)
+    (hs : ∀ y, st y ≠ 0 → y.toBytes ∈ Q) {slot : U256} (hx : slot.toBytes ∈ Q) :
     ST.get (slotKey slot.toNat) = some (cell (st slot).toNat) := by
   by_cases h0 : st slot = 0
-  · rw [hST.2 _ (slotKey_len slot) fun y hy e => hy (by rw [slot_inj e hc]; exact h0), h0]; rfl
+  · rw [hST.2 _ (slotKey_len slot) fun y hy e => hy (by rw [StateHolds.slot_eq_of_key nb (hs y hy) hx e]; exact h0),
+      h0]; rfl
   · exact hST.1 slot h0
 
 theorem readAfter_one (k : List Nat) (v : Nat) (g : List Nat → Option (Option Raw)) (k' : List Nat) :
@@ -134,17 +137,35 @@ theorem beBytes_inj {a b : Nat} (h : rlpBytes (beBytes a) = rlpBytes (beBytes b)
   have := rlpBytes_inj (by omega) (by omega) h
   rw [← big_beBytes a, ← big_beBytes b, this]
 
-/-- A storage trie holding a nonzero word `x` at a slot's key reads `x` there. -/
-theorem read_of_get {ST : Node} {st : U256 → U256} (hST : StorageOf ST st) (hc : ¬ Collision) (slot : U256)
+/-- A storage trie holding a nonzero word `x` at a slot's key reads `x` there, when the slot's
+bytes and those of every slot with a word do not collide among `Q`. -/
+theorem read_of_get {ST : Node} {st : U256 → U256} (hST : StorageOf ST st) {Q : List Raw} (nb : ¬ Clash Q)
+    (hs : ∀ y, st y ≠ 0 → y.toBytes ∈ Q) {slot : U256} (hq : slot.toBytes ∈ Q)
     {x : Nat} (hx : x < 2 ^ 256) (hg : ST.get (slotKey slot.toNat) = some (some (rlpBytes (beBytes x)))) :
     (st slot).toNat = x := by
-  have h := storageOf_get hST hc slot
+  have h := storageOf_get hST nb hs hq
   rw [hg] at h
   unfold cell at h
   split at h
   · simp at h
   · simp only [Option.some.injEq] at h
     exact beBytes_inj h.symm (U256.toNat_lt _) hx
+
+/-- A single write as `storeAll` is the write itself. -/
+theorem store_of_storeAll {P P' : Node} {k : List Nat} {v : Nat} (h : P.storeAll [(k, v)] = some P') :
+    P.store k v = some P' := by
+  obtain ⟨Q, hQ, hQs⟩ := Option.bind_eq_some_iff.mp h
+  cases hQs
+  exact hQ
+
+/-- **A storage write of a nonzero word changes the trie only along the opened path**
+(`StateTrie.nodes_put`): every node of the trie after is a node of the path after or of the trie
+before. -/
+theorem nodes_store {P T P' T' : Node} (h : Refines P T) {k : List Nat} {v : Nat} (hv : v ≠ 0)
+    (hp : P.store k v = some P') (ht : T.store k v = some T') : ∀ x ∈ T'.nodes, x ∈ P'.nodes ∨ x ∈ T.nodes := by
+  unfold Node.store at hp ht
+  rw [if_neg hv] at hp ht
+  exact nodes_put h hp ht
 
 /-! ## The circuit -/
 
@@ -491,12 +512,64 @@ theorem txM_sound (w : Nat → BitVec 64) (UA UB : UpdateK) (AU : AcctUpdate)
     exact (txBody_sound w UA UB AU hUA hUB hAU pub).step fun _ h =>
       SlabSound.pure w pub (P := fun r : WVec 28 => ∃ rest sr ka kb, TxConcl AU w r rest sr ka kb) h
 
-/-- What an accepted transaction circuit says, for the account update `AU`: the statement of
-`tx_root`. Public words: state root before (digest 0) and after (digest 1), the call's value,
-caller, amount and recipient words (2-5), and the gas the call starts with (word 6). -/
-def TxRoot (AU : AcctUpdate) (pubIo : List (BitVec 64)) : Prop :=
-  ∀ T : Node, CanonRoot 64 T → Vals T → rootOf T = pubBytes pubIo 0 →
-    Collision ∨ ∃ S0 : Raw, T.get AU.key = some (some (acctRLP AU.acct S0)) ∧
+theorem pubNat_drop8 (vs : List (BitVec 64)) (j : Nat) : pubNat (vs.drop 8) j = pubNat vs (j + 2) := by
+  unfold pubNat
+  rw [List.drop_drop]
+  congr 3
+  omega
+
+/-- The openings a transfer's statement names: the token's account path before and after, the two
+storage paths before and after their writes, the two slots, and the words before and after at each. -/
+structure TxWit where
+  Pa : Node
+  Pa' : Node
+  PA : Node
+  PA' : Node
+  PB : Node
+  PB' : Node
+  ka : U256
+  kb : U256
+  x : Nat
+  a : Nat
+  y : Nat
+  b : Nat
+
+/-- **The openings of a transfer between the state roots `r` and `r'`.** The token's account path
+`Pa`, with root `r`, holds at `AU.key` the account with the storage root of `PA`, and replacing that
+storage root by the root of `PB'` gives `Pa'`, with root `r'`. The storage path `PA` holds the word
+`x` at slot `ka`, and writing `a` there gives `PA'`; the storage path `PB` has the root of `PA'`,
+holds `y` at slot `kb`, and writing `b` there gives `PB'`. -/
+structure TxOpen (AU : AcctUpdate) (r r' : Raw) (z : TxWit) : Prop where
+  acct : Wf true z.Pa ∧ z.Pa.isStub = false ∧ z.Pa'.isStub = false ∧ rootOf z.Pa = r ∧ rootOf z.Pa' = r' ∧
+    z.Pa.get AU.key = some (some (acctRLP AU.acct (rootOf z.PA))) ∧
+    z.Pa.put AU.key (acctRLP AU.acct (rootOf z.PB')) = some z.Pa'
+  slotA : Wf true z.PA ∧ z.PA.isStub = false ∧ z.PA.get (slotKey z.ka.toNat) = some (cell z.x) ∧
+    z.PA.store (slotKey z.ka.toNat) z.a = some z.PA'
+  slotB : Wf true z.PB ∧ z.PB.isStub = false ∧ rootOf z.PB = rootOf z.PA' ∧
+    z.PB.get (slotKey z.kb.toNat) = some (cell z.y) ∧ z.PB.store (slotKey z.kb.toNat) z.b = some z.PB'
+
+/-- What the run's part of a transfer's statement hashes: the storage paths' nodes (before each
+write, and after the first, which the trie of the second is made of), the nodes of the storage trie
+`ST`, the two slots' bytes, and the bytes of every slot the token's storage `st` holds a word at. -/
+def txSeen (z : TxWit) (ST : Node) (st : Storage) : List Raw :=
+  z.PA.nodes ++ z.PA'.nodes ++ z.PB.nodes ++ ST.nodes ++ [z.ka.toBytes, z.kb.toBytes] ++ StateHolds.slotBytes st
+
+/-- **A transfer between the state roots `r` and `r'`** for the call words `call` (the sixteen words
+of the call value, caller, amount and recipient, then the four of the gas the call starts with): the
+openings `z` (`TxOpen`), and for every state trie `T` in Ethereum's shape with root `r`, either two of
+the nodes `z.Pa` and `T` hash have one Keccak-256 digest, or `T` holds at `AU.key` the account with
+`AU`'s nonce, balance and code hash and a storage root `S0`; and for every storage trie `ST` with root
+`S0` and every frame running the deployed WETH9 bytes on `transfer` call data with those words over
+the storage `ST` holds, under priced rules with net-metered `SSTORE`, not static, its storage as at
+the transaction's start with none of its slots warm: either two of the byte strings of
+`txSeen z ST` (with the frame's token storage) have one digest, or the run returns `1` having written
+`z.a` at `z.ka` and `z.b` at `z.kb`, with exactly `transferGas` less gas and the refund counter it
+found, and `r'` is the root of every state trie in Ethereum's shape holding `T`'s accounts with the
+account at `AU.key` holding the root of the storage after the two writes. -/
+def TxAt (AU : AcctUpdate) (r r' : Raw) (call : List (BitVec 64)) : Prop :=
+  ∃ z : TxWit, TxOpen AU r r' z ∧
+  ∀ T : Node, CanonRoot 64 T → Vals T → rootOf T = r →
+    Clash (z.Pa.nodes ++ T.nodes) ∨ ∃ S0 : Raw, T.get AU.key = some (some (acctRLP AU.acct S0)) ∧
       ∀ ST : Node, CanonRoot 64 ST → Vals ST → rootOf ST = S0 →
       ∀ ctx : CallContext, ctx.code = code → ∀ args : Bytes, args.length = 64 →
         ctx.calldata = [0xa9, 0x05, 0x9c, 0xbb] ++ args →
@@ -505,34 +578,45 @@ def TxRoot (AU : AcctUpdate) (pubIo : List (BitVec 64)) : Prop :=
       ∀ s : Frame.State, s.machine.stack = [] → s.machine.memory = .empty →
       StorageOf ST (storeOf ctx s) →
       (∀ k, origOf ctx s k = storeOf ctx s k) → (∀ k, (gaugeOf ctx s).warm k = false) →
-      s.machine.gasLeft = pubNat pubIo 6 →
-      pubNat pubIo 2 = ctx.value.toNat → pubNat pubIo 3 = ctx.caller.toU256.toNat →
-      pubNat pubIo 4 = (Bytes.toU256 (ctx.calldata.sliceD 36 32 0)).toNat →
-      pubNat pubIo 5 = (Bytes.toU256 (ctx.calldata.sliceD 4 32 0)).toNat →
-        ∃ e' ka a kb b, Res.of (Frame.run ⟨0, ctx, s⟩) = .finished (Nat.toU256 1).toBytes e' ∧
-          storeOf ctx e' = applyPairs [(ka, a), (kb, b)] (storeOf ctx s) ∧
-          e'.machine.gasLeft = pubNat pubIo 6 - transferGas ∧
+      s.machine.gasLeft = pubNat call 4 →
+      pubNat call 0 = ctx.value.toNat → pubNat call 1 = ctx.caller.toU256.toNat →
+      pubNat call 2 = (Bytes.toU256 (ctx.calldata.sliceD 36 32 0)).toNat →
+      pubNat call 3 = (Bytes.toU256 (ctx.calldata.sliceD 4 32 0)).toNat →
+        Clash (txSeen z ST (Jaune.State.get s.world.state ctx.recipient).storage) ∨
+        ∃ e', Res.of (Frame.run ⟨0, ctx, s⟩) = .finished (Nat.toU256 1).toBytes e' ∧
+          storeOf ctx e' = applyPairs [(z.ka, Nat.toU256 z.a), (z.kb, Nat.toU256 z.b)] (storeOf ctx s) ∧
+          e'.machine.gasLeft = pubNat call 4 - transferGas ∧
           e'.substate.refund = s.substate.refund ∧
           ∀ ST' : Node, CanonRoot 64 ST' →
             (∀ k, k.length = 64 → ST'.get k =
-              readAfter [(slotKey ka.toNat, a.toNat), (slotKey kb.toNat, b.toNat)] ST.get k) →
+              readAfter [(slotKey z.ka.toNat, z.a), (slotKey z.kb.toNat, z.b)] ST.get k) →
           ∀ T' : Node, CanonRoot 64 T' →
             (∀ k, k.length = 64 → T'.get k =
               if k = AU.key then some (some (acctRLP AU.acct (rootOf ST'))) else T.get k) →
-          rootOf T' = pubBytes pubIo 1
+          rootOf T' = r'
+
+/-- What an accepted transaction circuit says, for the account update `AU`: the statement of
+`tx_root`, a transfer (`TxAt`) between public digest 0 (the state root before) and public digest 1
+(after), for the call words after them: the call's value, caller, amount and recipient words (public
+words 2-5), and the gas the call starts with (word 6). -/
+def TxRoot (AU : AcctUpdate) (pubIo : List (BitVec 64)) : Prop :=
+  TxAt AU (pubBytes pubIo 0) (pubBytes pubIo 1) (pubIo.drop 8)
 
 /-- **One transfer between any two holders moves the state root as Ethereum does, and uses
-exactly its gas.** If a witness satisfies `txCircuit UA UB AU` with public words `pubIo`, then for
-every state trie `T` in Ethereum's shape whose root is public digest 0: either Keccak-256 has a
-collision, or `T` holds at `AU.key` the account with `AU`'s nonce, balance and code hash and a
-storage root `S0`, and for every storage trie `ST` in Ethereum's shape with root `S0`, and every
-frame running the deployed WETH9 bytes on `transfer` call data at its first instruction over the
-storage `ST` holds, whose call value, caller, amount and recipient words are public words 2-5 and
-whose gas is public word 6: Jaune's run returns `1` with two slots written (`ka`, `kb`: the circuit
-names no slot), leaves exactly `transferGas` (12,862) less gas and the refund counter it found,
-and public digest 1 is the root of every state trie in Ethereum's shape holding `T`'s accounts
-with the account at `AU.key` holding the root of that storage after the writes. The run does not
-halt exceptionally: the circuit checks the gas word is at least 12,862.
+exactly its gas.** If a witness satisfies `txCircuit UA UB AU` with public words `pubIo`, the witness
+opens the token's account path under public digest 0 and the two storage paths of the transfer
+(`TxOpen`), and for every state trie `T` in Ethereum's shape whose root is public digest 0: either
+two of the nodes the account path and `T` hash have one Keccak-256 digest, or `T` holds at `AU.key`
+the account with `AU`'s nonce, balance and code hash and a storage root `S0`; and for every storage
+trie `ST` in Ethereum's shape with root `S0`, and every frame running the deployed WETH9 bytes on
+`transfer` call data at its first instruction over the storage `ST` holds, whose call value, caller,
+amount and recipient words are public words 2-5 and whose gas is public word 6: either two of the
+byte strings `txSeen` lists (the storage paths' nodes, `ST`'s, the two slots, the slots the token's
+storage holds words at) have one digest, or Jaune's run returns `1` with the two opened slots
+written, leaves exactly `transferGas` (12,862) less gas and the refund counter it found, and public
+digest 1 is the root of every state trie in Ethereum's shape holding `T`'s accounts with the account
+at `AU.key` holding the root of that storage after the writes. The run does not halt exceptionally:
+the circuit checks the gas word is at least 12,862.
 
 Who discharges the hypotheses: `hUA`, `hUB`, `hAU` and the account key's shape are `decide` on
 the shape; `hsat` is the proof's verification; `T` and the facts about it are the chain's state
@@ -549,10 +633,6 @@ theorem tx_root (UA UB : UpdateK) (AU : AcctUpdate)
     (hAk : AU.key.length = 64) (hAn : Nibs AU.key)
     {pubIo : List (BitVec 64)} {w : Nat → BitVec 64} (hsat : (txCircuit UA UB AU).Sat pubIo w) :
     TxRoot AU pubIo := by
-  intro T hT hv hroot
-  by_cases hcol : Collision
-  · exact .inl hcol
-  right
   obtain ⟨hpub, rest, sr, ka, kb, ⟨hpath, hkA, hkB, hsA, hsB, hdiff, hnewA, hnewB, hgasC, hcA, hcB, hcT⟩⟩ :=
     SlabM.run_sound (txM_sound w UA UB AU hUA hUB hAU) hsat
   generalize ((txM UA UB AU).run SlabSt.empty).1 = pub at hpub hpath hkA hkB hsA hsB hnewA hnewB hgasC hcA hcB hcT
@@ -600,12 +680,7 @@ theorem tx_root (UA UB : UpdateK) (AU : AcctUpdate)
     wordBytes_seg w pub.words 0
   have hR1 : wordBytes w ((seg pub.words 4 4).map (·.idx)) = pubBytes (pub.words.map (·.val w)) 1 :=
     wordBytes_seg w pub.words 1
-  rcases put_root hwfa hsta hsta' hT hv ((hra.trans hR0).trans hroot.symm) hAk hAn hga hpa with
-    hcl | ⟨hTget, hTroot⟩
-  · exact absurd hcl.collision hcol
-  refine ⟨_, hTget, fun ST hST hSv hSr ctx hcode args hargs hcd hpr hnet hsen hstat s hs hm hstore horig hcold hG
-    hvalue hcaller hwad hto => ?_⟩
-  -- storage write A, on `ST`
+  -- storage write A
   obtain ⟨PA, PA', hwfA, hstA, hrA, hgA, hwA, hrA', hzA, hzA'⟩ := hcA
   obtain ⟨a0, a1, a2, a3⟩ := vec16_parts (seg sr.words 0 4) (seg sr.words 4 4)
     (seg (exWords pub.words rest.words) 24 4) (seg (exWords pub.words rest.words) 36 4)
@@ -618,15 +693,7 @@ theorem tx_root (UA UB : UpdateK) (AU : AcctUpdate)
   rw [(hexv 9 : linsVal w ((seg (exWords pub.words rest.words) 36 4).map (·.lin)) = _)] at hzA'
   rw [(hexv 6 : linsVal w ((seg (exWords pub.words rest.words) 24 4).map (·.lin)) = _), hKA] at hgA
   rw [(hexv 9 : linsVal w ((seg (exWords pub.words rest.words) 36 4).map (·.lin)) = _), hKA] at hwA
-  rcases write_root hwfA hstA hST hSv (hrA.trans hSr.symm) hla hna hgA hwA with hcl | ⟨hSTa, hrootA⟩
-  · exact absurd hcl.collision hcol
-  -- the trie after write A
-  obtain ⟨T1, hT1s, _, hT1g⟩ := store_shaped (canonRoot_shaped hST) hla hna
-    (pubNat ((exWords pub.words rest.words).map (·.val w)) 9)
-  have hT1c : CanonRoot 64 T1 := store_canonRoot hST hla hna hT1s
-  have hT1v : Vals T1 := vals_store (canonRoot_shaped hST) hSv hla hna (pubNat_lt _ _) hT1s
-  have hT1r : rootOf T1 = rootOf PA' := hrootA T1 hT1c fun k hk => by rw [hT1g k hk, readAfter_one]
-  -- storage write B, on `T1`
+  -- storage write B
   obtain ⟨PB, PB', hwfB, hstB, hrB, hgB, hwB, hrB', hzB, hzB'⟩ := hcB
   obtain ⟨b0, b1, b2, b3⟩ := vec16_parts (seg sr.words 4 4) (seg sr.words 8 4)
     (seg (exWords pub.words rest.words) 28 4) (seg (exWords pub.words rest.words) 44 4)
@@ -639,25 +706,10 @@ theorem tx_root (UA UB : UpdateK) (AU : AcctUpdate)
   rw [(hexv 11 : linsVal w ((seg (exWords pub.words rest.words) 44 4).map (·.lin)) = _)] at hzB'
   rw [(hexv 7 : linsVal w ((seg (exWords pub.words rest.words) 28 4).map (·.lin)) = _), hKB] at hgB
   rw [(hexv 11 : linsVal w ((seg (exWords pub.words rest.words) 44 4).map (·.lin)) = _), hKB] at hwB
-  rcases write_root hwfB hstB hT1c hT1v (hrB.trans (hrA'.symm.trans hT1r.symm)) hlb hnb hgB hwB with
-    hcl | ⟨hT1b, hrootB⟩
-  · exact absurd hcl.collision hcol
-  have hSTb : ST.get (slotKey (pubNat ((exWords pub.words rest.words).map (·.val w)) 5)) = some (some (rlpBytes (beBytes
-      (pubNat ((exWords pub.words rest.words).map (·.val w)) 7)))) := by
-    rw [← hT1b, hT1g _ hlb, if_neg hab]
-  -- the run
-  have hreadA : (storeOf ctx s (Nat.toU256 (pubNat ((exWords pub.words rest.words).map (·.val w)) 4))).toNat =
-      pubNat ((exWords pub.words rest.words).map (·.val w)) 6 := by
-    refine read_of_get hstore hcol _ (pubNat_lt _ _) ?_
-    rw [U256.toNat_toU256_of_lt (pubNat_lt _ _)]; exact hSTa
-  have hreadB : (storeOf ctx s (Nat.toU256 (pubNat ((exWords pub.words rest.words).map (·.val w)) 5))).toNat =
-      pubNat ((exWords pub.words rest.words).map (·.val w)) 7 := by
-    refine read_of_get hstore hcol _ (pubNat_lt _ _) ?_
-    rw [U256.toNat_toU256_of_lt (pubNat_lt _ _)]; exact hSTb
   have hEl : (exWords pub.words rest.words).length = transferSpec.size := by
     rw [transferSpec_size]; exact hexl
   generalize hEV : (exWords pub.words rest.words).map (·.val w) = EV at *
-  -- the values each write changes, and the gas
+  -- the values each write changes, and the keys
   have hne : ∀ i j, i < 13 → j < 13 → ((seg (exWords pub.words rest.words) (4 * i) 4).map (·.lin)).map (·.eval w) ≠
       ((seg (exWords pub.words rest.words) (4 * j) 4).map (·.lin)).map (·.eval w) → pubNat EV i ≠ pubNat EV j := by
     intro i j hi hj hd heq
@@ -671,13 +723,95 @@ theorem tx_root (UA UB : UpdateK) (AU : AcctUpdate)
     rw [seg_val, seg_val, hEV]; exact heq
   have hnA : pubNat EV 9 ≠ pubNat EV 6 := hne 9 6 (by decide) (by decide) hnewA
   have hnB : pubNat EV 11 ≠ pubNat EV 7 := hne 11 7 (by decide) (by decide) hnewB
-  have hgas : 8662 + 2100 + 2100 ≤ s.machine.gasLeft := by
-    rw [hG, ← (linsVal_seg w pub.words 6 : linsVal w ((seg pub.words (4 * 6) 4).map (·.lin)) = _)]
-    exact hgasC
   have hkeys : Nat.toU256 (pubNat EV 5) ≠ Nat.toU256 (pubNat EV 4) := by
     intro h
     apply hab
     rw [← U256.toNat_toU256_of_lt (pubNat_lt EV 5), ← U256.toNat_toU256_of_lt (pubNat_lt EV 4), h]
+  have hka := U256.toNat_toU256_of_lt (pubNat_lt EV 4)
+  have hkb := U256.toNat_toU256_of_lt (pubNat_lt EV 5)
+  have cellA : PA.get (slotKey (Nat.toU256 (pubNat EV 4)).toNat) = some (cell (pubNat EV 6)) := by
+    rw [hka, hgA]; unfold cell; rw [if_neg hzA]
+  have cellB : PB.get (slotKey (Nat.toU256 (pubNat EV 5)).toNat) = some (cell (pubNat EV 7)) := by
+    rw [hkb, hgB]; unfold cell; rw [if_neg hzB]
+  have stA : PA.store (slotKey (Nat.toU256 (pubNat EV 4)).toNat) (pubNat EV 9) = some PA' := by
+    rw [hka]; exact store_of_storeAll hwA
+  have stB : PB.store (slotKey (Nat.toU256 (pubNat EV 5)).toNat) (pubNat EV 11) = some PB' := by
+    rw [hkb]; exact store_of_storeAll hwB
+  have gPa : Pa.get AU.key = some (some (acctRLP AU.acct (rootOf PA))) := by rw [hrA]; exact hga
+  have pPa : Pa.put AU.key (acctRLP AU.acct (rootOf PB')) = some Pa' := by rw [hrB']; exact hpa
+  unfold TxRoot TxAt
+  refine ⟨⟨Pa, Pa', PA, PA', PB, PB', Nat.toU256 (pubNat EV 4), Nat.toU256 (pubNat EV 5), pubNat EV 6, pubNat EV 9,
+      pubNat EV 7, pubNat EV 11⟩,
+    ⟨⟨hwfa, hsta, hsta', hra.trans hR0, hra'.trans hR1, gPa, pPa⟩, ⟨hwfA, hstA, cellA, stA⟩,
+      ⟨hwfB, hstB, hrB.trans hrA'.symm, cellB, stB⟩⟩, fun T hT hv hroot => ?_⟩
+  rcases put_root hwfa hsta hsta' hT hv ((hra.trans hR0).trans hroot.symm) hAk hAn hga hpa with
+    hcl | ⟨hTget, hTroot⟩
+  · exact .inl hcl
+  refine .inr ⟨_, hTget, fun ST hST hSv hSr ctx hcode args hargs hcd hpr hnet hsen hstat s hs hm hstore horig hcold hG
+    hvalue hcaller hwad hto => ?_⟩
+  have d0 : pubNat ((pub.words.map (·.val w)).drop 8) 0 = pubNat (pub.words.map (·.val w)) 2 := pubNat_drop8 _ 0
+  have d1 : pubNat ((pub.words.map (·.val w)).drop 8) 1 = pubNat (pub.words.map (·.val w)) 3 := pubNat_drop8 _ 1
+  have d2 : pubNat ((pub.words.map (·.val w)).drop 8) 2 = pubNat (pub.words.map (·.val w)) 4 := pubNat_drop8 _ 2
+  have d3 : pubNat ((pub.words.map (·.val w)).drop 8) 3 = pubNat (pub.words.map (·.val w)) 5 := pubNat_drop8 _ 3
+  have d4 : pubNat ((pub.words.map (·.val w)).drop 8) 4 = pubNat (pub.words.map (·.val w)) 6 := pubNat_drop8 _ 4
+  rw [d4] at hG; rw [d0] at hvalue; rw [d1] at hcaller; rw [d2] at hwad; rw [d3] at hto
+  by_cases hcol : Clash (PA.nodes ++ PA'.nodes ++ PB.nodes ++ ST.nodes ++
+      [(Nat.toU256 (pubNat EV 4)).toBytes, (Nat.toU256 (pubNat EV 5)).toBytes] ++
+      StateHolds.slotBytes (Jaune.State.get s.world.state ctx.recipient).storage)
+  · exact .inl hcol
+  right
+  have inQ : ∀ x, x ∈ PA.nodes ∨ x ∈ PA'.nodes ∨ x ∈ PB.nodes ∨ x ∈ ST.nodes ∨
+      x = (Nat.toU256 (pubNat EV 4)).toBytes ∨ x = (Nat.toU256 (pubNat EV 5)).toBytes ∨
+      x ∈ StateHolds.slotBytes (Jaune.State.get s.world.state ctx.recipient).storage →
+      x ∈ PA.nodes ++ PA'.nodes ++ PB.nodes ++ ST.nodes ++
+        [(Nat.toU256 (pubNat EV 4)).toBytes, (Nat.toU256 (pubNat EV 5)).toBytes] ++
+        StateHolds.slotBytes (Jaune.State.get s.world.state ctx.recipient).storage := by
+    intro x hx
+    simp only [List.mem_append, List.mem_cons, List.mem_nil_iff, or_false]
+    rcases hx with h | h | h | h | h | h | h <;> simp [h]
+  generalize PA.nodes ++ PA'.nodes ++ PB.nodes ++ ST.nodes ++
+      [(Nat.toU256 (pubNat EV 4)).toBytes, (Nat.toU256 (pubNat EV 5)).toBytes] ++
+      StateHolds.slotBytes (Jaune.State.get s.world.state ctx.recipient).storage = Q at hcol inQ
+  have nodesQ : ∀ A B : Node, (∀ x ∈ A.nodes, x ∈ Q) → (∀ x ∈ B.nodes, x ∈ Q) → ¬ Clash (A.nodes ++ B.nodes) :=
+    fun A B hA hB c => hcol (c.mono fun x hx => (List.mem_append.mp hx).elim (hA x) (hB x))
+  have qPA : ∀ x ∈ PA.nodes, x ∈ Q := fun x hx => inQ x (.inl hx)
+  have qPA' : ∀ x ∈ PA'.nodes, x ∈ Q := fun x hx => inQ x (.inr (.inl hx))
+  have qPB : ∀ x ∈ PB.nodes, x ∈ Q := fun x hx => inQ x (.inr (.inr (.inl hx)))
+  have qST : ∀ x ∈ ST.nodes, x ∈ Q := fun x hx => inQ x (.inr (.inr (.inr (.inl hx))))
+  have qka : (Nat.toU256 (pubNat EV 4)).toBytes ∈ Q := inQ _ (.inr (.inr (.inr (.inr (.inl rfl)))))
+  have qkb : (Nat.toU256 (pubNat EV 5)).toBytes ∈ Q := inQ _ (.inr (.inr (.inr (.inr (.inr (.inl rfl))))))
+  have qslots : ∀ y, storeOf ctx s y ≠ 0 → y.toBytes ∈ Q := fun y hy =>
+    inQ _ (.inr (.inr (.inr (.inr (.inr (.inr
+      (StateHolds.mem_slotBytes (st := (Jaune.State.get s.world.state ctx.recipient).storage) hy)))))))
+  -- storage write A, on `ST`
+  have hrAS : rootOf PA = rootOf ST := hrA.trans hSr.symm
+  rcases write_root hwfA hstA hST hSv hrAS hla hna hgA hwA with hcl | ⟨hSTa, hrootA⟩
+  · exact absurd hcl (nodesQ _ _ qPA qST)
+  have hrefA : Refines PA ST :=
+    (refines_of_root hwfA (canonRoot_wf hST (by decide) hSv) hstA hrAS).resolve_right (nodesQ _ _ qPA qST)
+  -- the trie after write A, made of `PA'`'s nodes and `ST`'s
+  obtain ⟨T1, hT1s, _, hT1g⟩ := store_shaped (canonRoot_shaped hST) hla hna (pubNat EV 9)
+  have hT1c : CanonRoot 64 T1 := store_canonRoot hST hla hna hT1s
+  have hT1v : Vals T1 := vals_store (canonRoot_shaped hST) hSv hla hna (pubNat_lt _ _) hT1s
+  have hT1r : rootOf T1 = rootOf PA' := hrootA T1 hT1c fun k hk => by rw [hT1g k hk, readAfter_one]
+  have qT1 : ∀ x ∈ T1.nodes, x ∈ Q := fun x hx =>
+    (nodes_store hrefA hzA' (store_of_storeAll hwA) hT1s x hx).elim (qPA' x) (qST x)
+  -- storage write B, on `T1`
+  rcases write_root hwfB hstB hT1c hT1v (hrB.trans (hrA'.symm.trans hT1r.symm)) hlb hnb hgB hwB with
+    hcl | ⟨hT1b, hrootB⟩
+  · exact absurd hcl (nodesQ _ _ qPB qT1)
+  have hSTb : ST.get (slotKey (pubNat EV 5)) = some (some (rlpBytes (beBytes (pubNat EV 7)))) := by
+    rw [← hT1b, hT1g _ hlb, if_neg hab]
+  -- the run
+  have hreadA : (storeOf ctx s (Nat.toU256 (pubNat EV 4))).toNat = pubNat EV 6 := by
+    refine read_of_get hstore hcol qslots qka (pubNat_lt _ _) ?_
+    rw [hka]; exact hSTa
+  have hreadB : (storeOf ctx s (Nat.toU256 (pubNat EV 5))).toNat = pubNat EV 7 := by
+    refine read_of_get hstore hcol qslots qkb (pubNat_lt _ _) ?_
+    rw [hkb]; exact hSTb
+  have hgas : 8662 + 2100 + 2100 ≤ s.machine.gasLeft := by
+    rw [hG, ← (linsVal_seg w pub.words 6 : linsVal w ((seg pub.words (4 * 6) 4).map (·.lin)) = _)]
+    exact hgasC
   obtain ⟨e', hrun, hst, hgl, href⟩ := transfer_of_gas (exWords pub.words rest.words) hEl EV hEV hpath ctx hcode args hargs hcd s hs hm
     (by rw [← hEV]; exact (ex_pubNat w pub.words rest.words hpl 0 (by decide)).trans hvalue)
     (by rw [← hEV]; exact (ex_pubNat w pub.words rest.words hpl 1 (by decide)).trans hcaller)
@@ -685,14 +819,10 @@ theorem tx_root (UA UB : UpdateK) (AU : AcctUpdate)
     (by rw [← hEV]; exact (ex_pubNat w pub.words rest.words hpl 3 (by decide)).trans hto) hreadA hreadB
     hpr hnet hsen hstat hkeys k8 k10 (horig _) (horig _) hzA hzB hnA hnB hzA' hzB' 2100 2100
     (by rw [hcold]; rfl) (by rw [hcold]; rfl) hgas
-  refine ⟨e', Nat.toU256 (pubNat EV 4), _, Nat.toU256 (pubNat EV 5), _, hrun,
-    by rw [hst, k8, k10], by rw [hgl, hG]; rfl, href, fun ST' hST' hST'g T' hT' hT'g => ?_⟩
-  have ha := U256.toNat_toU256_of_lt (pubNat_lt EV 9)
-  have hb := U256.toNat_toU256_of_lt (pubNat_lt EV 11)
-  have hka := U256.toNat_toU256_of_lt (pubNat_lt EV 4)
-  have hkb := U256.toNat_toU256_of_lt (pubNat_lt EV 5)
+  refine ⟨e', hrun, by rw [hst, k8, k10], by rw [hgl, hG, d4]; rfl, href, fun ST' hST' hST'g T' hT' hT'g => ?_⟩
+  try dsimp only at hST'g
   have hS2 : rootOf ST' = rootOf PB' := (hrootB ST' hST' fun k hk => by
-    rw [hST'g k hk, readAfter_two, readAfter_one, readAfter_one, readAfter_one, hT1g k hk, ha, hb, hka, hkb])
+    rw [hST'g k hk, readAfter_two, readAfter_one, readAfter_one, readAfter_one, hT1g k hk, hka, hkb])
   rw [hR1.symm, ← hra']
   exact hTroot T' hT' fun k hk => by rw [hT'g k hk, hS2, hrB']
 
