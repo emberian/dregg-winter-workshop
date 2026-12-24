@@ -11,6 +11,8 @@ A whole network on one machine: Solana, in a process that runs the real vault pr
 * A C compiler, bash 4 or later (macOS has 3.2: `brew install bash`), Python 3.11, rsync and Git.
 * For the web app: Node with `npm`, the target `wasm32-unknown-unknown` of Rust, and Binaryen (`wasm-opt`).
 
+A network on one machine runs in 4 GB of memory; emitting and building the files takes up to 12 GB for each job at a time: [what machine it takes](operating.md#what-machine-it-takes).
+
 Git holds none of the generated files. Emit those that the node is compiled from, and the verifiers that it loads:
 
 ```sh

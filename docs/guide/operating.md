@@ -82,6 +82,25 @@ KEYS_DIR=<dir>/keys rollout/rollout.sh committee-2    # only this one
 
 Set the same `auth_token` in every node's file when nodes are on more than one machine. `POST /peer` believes the name a sender gives, and the token keeps strangers from that endpoint. It is sent as it is, so put the nodes on a private network or behind TLS. `check` warns about a node that others can reach and that has no token.
 
+## What machine it takes
+
+Read from the processes of the public Devnet network after six hours and 182 batches, its busiest and its idle hours together:
+
+| Role | Memory, at most | Processor, of one core | Disk |
+|---|---|---|---|
+| A member of the committee | 280 MB | 1.4 minutes | 17 MB of log |
+| The sequencer | 143 MB | 2.4 minutes | 2 MB |
+| The light client | 32 MB | 1.8 minutes | 15 MB |
+| The watchtower | 28 MB | 0.8 minutes | 1 MB |
+| The front | 60 MB | | none |
+| A prover for the room `open` | 880 MB | 15 minutes | 1 MB |
+
+Those batches were nearly empty. A busier network costs its members and its sequencer more, and how much more is not measured: networks that run markets, agents and programs took up to 330 MB a member and 380 MB for the sequencer. A prover needs the same for an empty batch as for a full one; [what each room takes](provers.md#measure-a-machine).
+
+* All of a small network fits one machine with 4 GB of memory to spare. The more cores the prover has, the sooner a batch settles.
+* To build and to emit the files takes more than to run: the emitters use up to 12 GB each, and four run at a time unless `scripts/emit-all -j 1` says otherwise.
+* Certificates for contracts that pay for their improvement take 10 to 14 GB, and those that replace a verifier more than most machines have: [replaceable verifiers](replaceable-verifiers.md).
+
 ## Settings of the sequencer
 
 In `sequencer.toml`:
