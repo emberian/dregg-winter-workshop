@@ -1149,12 +1149,11 @@ unsafe fn additive_fft_chunk_vpclmul(
 /// Reduce a pair of carryless products modulo X^64 + X^4 + X^3 + X + 1.
 #[cfg(target_arch = "aarch64")]
 #[inline]
-#[target_feature(enable = "neon")]
+#[target_feature(enable = "neon,aes")]
 fn reduce_pair_neon(p0: u128, p1: u128) -> core::arch::aarch64::uint64x2_t {
     use core::arch::aarch64::*;
-    // SAFETY: little-endian 128-bit values reinterpret directly as `(lo, hi)` `uint64x2_t`.
-    let v0: uint64x2_t = unsafe { core::mem::transmute(p0) };
-    let v1: uint64x2_t = unsafe { core::mem::transmute(p1) };
+    let v0 = vreinterpretq_u64_p128(p0);
+    let v1 = vreinterpretq_u64_p128(p1);
     let l = vuzp1q_u64(v0, v1);
     let h = vuzp2q_u64(v0, v1);
     let g = veorq_u64(
@@ -1883,10 +1882,10 @@ unsafe fn gf64_mul_add_arm(dst: &mut [crate::gf64::GF2_64], src: &[crate::gf64::
             let p1 = vmull_p64(scalar, *src_ptr.add(i + 1));
             let p2 = vmull_p64(scalar, *src_ptr.add(i + 2));
             let p3 = vmull_p64(scalar, *src_ptr.add(i + 3));
-            let v0: uint64x2_t = core::mem::transmute(p0);
-            let v1: uint64x2_t = core::mem::transmute(p1);
-            let v2: uint64x2_t = core::mem::transmute(p2);
-            let v3: uint64x2_t = core::mem::transmute(p3);
+            let v0 = vreinterpretq_u64_p128(p0);
+            let v1 = vreinterpretq_u64_p128(p1);
+            let v2 = vreinterpretq_u64_p128(p2);
+            let v3 = vreinterpretq_u64_p128(p3);
             let l01 = vuzp1q_u64(v0, v1);
             let h01 = vuzp2q_u64(v0, v1);
             let g01 = veorq_u64(
@@ -1935,10 +1934,10 @@ unsafe fn gf64_scale_arm(dst: &mut [crate::gf64::GF2_64], scalar: u64) {
             let p1 = vmull_p64(scalar, *dst_ptr.add(i + 1));
             let p2 = vmull_p64(scalar, *dst_ptr.add(i + 2));
             let p3 = vmull_p64(scalar, *dst_ptr.add(i + 3));
-            let v0: uint64x2_t = core::mem::transmute(p0);
-            let v1: uint64x2_t = core::mem::transmute(p1);
-            let v2: uint64x2_t = core::mem::transmute(p2);
-            let v3: uint64x2_t = core::mem::transmute(p3);
+            let v0 = vreinterpretq_u64_p128(p0);
+            let v1 = vreinterpretq_u64_p128(p1);
+            let v2 = vreinterpretq_u64_p128(p2);
+            let v3 = vreinterpretq_u64_p128(p3);
             let l01 = vuzp1q_u64(v0, v1);
             let h01 = vuzp2q_u64(v0, v1);
             let g01 = veorq_u64(

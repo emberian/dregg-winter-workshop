@@ -1423,10 +1423,11 @@ mod arm_192 {
     use super::super::arm_simd::reduce_pair_arm;
     use super::{Backend, BinExt192, GF2_64};
 
-    #[inline(always)]
-    unsafe fn v(x: u128) -> uint64x2_t {
-        // SAFETY: a little-endian `u128` has the bit layout of `uint64x2_t` (`(lo, hi)`).
-        unsafe { core::mem::transmute(x) }
+    /// `x` as `(lo, hi)`.
+    #[inline]
+    #[target_feature(enable = "neon,aes")]
+    fn v(x: u128) -> uint64x2_t {
+        vreinterpretq_u64_p128(x)
     }
 
     /// `PMULL` (`vmull_p64`) products in 128-bit vector accumulators, shift reductions.

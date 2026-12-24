@@ -3083,10 +3083,11 @@ mod arm_simd {
 
     use super::{Backend, BinExt, GF2_64};
 
-    #[inline(always)]
-    unsafe fn u128_to_v(x: u128) -> uint64x2_t {
-        // SAFETY: little-endian `u128` has identical bit layout to `uint64x2_t` (`(lo, hi)`).
-        unsafe { core::mem::transmute(x) }
+    /// `x` as `(lo, hi)`.
+    #[inline]
+    #[target_feature(enable = "neon,aes")]
+    fn u128_to_v(x: u128) -> uint64x2_t {
+        vreinterpretq_u64_p128(x)
     }
 
     /// Vectorized `GF(2^64)` reduction of two 128-bit coefficients in ARM64 SIMD registers (zero GP moves).
@@ -3110,22 +3111,22 @@ mod arm_simd {
         let (a0, a1, a2, a3, a4) = (a.0[0].0, a.0[1].0, a.0[2].0, a.0[3].0, a.0[4].0);
         let (b0, b1, b2, b3, b4) = (b.0[0].0, b.0[1].0, b.0[2].0, b.0[3].0, b.0[4].0);
 
-        let d0 = unsafe { u128_to_v(vmull_p64(a0, b0)) };
-        let d1 = unsafe { u128_to_v(vmull_p64(a1, b1)) };
-        let d2 = unsafe { u128_to_v(vmull_p64(a2, b2)) };
-        let d3 = unsafe { u128_to_v(vmull_p64(a3, b3)) };
-        let d4 = unsafe { u128_to_v(vmull_p64(a4, b4)) };
+        let d0 = u128_to_v(vmull_p64(a0, b0));
+        let d1 = u128_to_v(vmull_p64(a1, b1));
+        let d2 = u128_to_v(vmull_p64(a2, b2));
+        let d3 = u128_to_v(vmull_p64(a3, b3));
+        let d4 = u128_to_v(vmull_p64(a4, b4));
 
-        let p01 = unsafe { u128_to_v(vmull_p64(a0 ^ a1, b0 ^ b1)) };
-        let p02 = unsafe { u128_to_v(vmull_p64(a0 ^ a2, b0 ^ b2)) };
-        let p03 = unsafe { u128_to_v(vmull_p64(a0 ^ a3, b0 ^ b3)) };
-        let p04 = unsafe { u128_to_v(vmull_p64(a0 ^ a4, b0 ^ b4)) };
-        let p12 = unsafe { u128_to_v(vmull_p64(a1 ^ a2, b1 ^ b2)) };
-        let p13 = unsafe { u128_to_v(vmull_p64(a1 ^ a3, b1 ^ b3)) };
-        let p14 = unsafe { u128_to_v(vmull_p64(a1 ^ a4, b1 ^ b4)) };
-        let p23 = unsafe { u128_to_v(vmull_p64(a2 ^ a3, b2 ^ b3)) };
-        let p24 = unsafe { u128_to_v(vmull_p64(a2 ^ a4, b2 ^ b4)) };
-        let p34 = unsafe { u128_to_v(vmull_p64(a3 ^ a4, b3 ^ b4)) };
+        let p01 = u128_to_v(vmull_p64(a0 ^ a1, b0 ^ b1));
+        let p02 = u128_to_v(vmull_p64(a0 ^ a2, b0 ^ b2));
+        let p03 = u128_to_v(vmull_p64(a0 ^ a3, b0 ^ b3));
+        let p04 = u128_to_v(vmull_p64(a0 ^ a4, b0 ^ b4));
+        let p12 = u128_to_v(vmull_p64(a1 ^ a2, b1 ^ b2));
+        let p13 = u128_to_v(vmull_p64(a1 ^ a3, b1 ^ b3));
+        let p14 = u128_to_v(vmull_p64(a1 ^ a4, b1 ^ b4));
+        let p23 = u128_to_v(vmull_p64(a2 ^ a3, b2 ^ b3));
+        let p24 = u128_to_v(vmull_p64(a2 ^ a4, b2 ^ b4));
+        let p34 = u128_to_v(vmull_p64(a3 ^ a4, b3 ^ b4));
 
         let d01 = veorq_u64(d0, d1);
         let d23 = veorq_u64(d2, d3);

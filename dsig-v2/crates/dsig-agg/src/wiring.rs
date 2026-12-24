@@ -1506,7 +1506,7 @@ fn prove_layout(
         tr = dsig_binfield::poly::fold(&tr, r);
     }
     let table_eval = tr[0];
-    st.mark(&format!("w.lo_rounds g={}", layout.families()));
+    st.mark_sized("w.lo_rounds g", layout.families());
     debug_assert_eq!(weight[0] * table_eval, claim2);
     t.absorb_ext(b"wiring/table-eval", &[table_eval]);
     let point: Vec<BinExt> = r_lo.into_iter().chain(r_hi).collect();

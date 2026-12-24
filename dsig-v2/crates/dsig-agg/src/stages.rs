@@ -25,6 +25,13 @@ impl Stages {
         }
     }
 
+    /// [`Stages::mark`] of a stage that has a size.
+    pub(crate) fn mark_sized(&self, what: &str, size: usize) {
+        if self.last.get().is_some() {
+            self.mark(&format!("{what}={size}"));
+        }
+    }
+
     /// Mark a stage that contains a sub-stage of `inner_ns`, printed separately.
     pub(crate) fn mark_with(&self, what: &str, inner: &str, inner_ns: u64) {
         if let (Some(last), Some(t0)) = (self.last.get(), self.t0) {

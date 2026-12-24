@@ -22,6 +22,8 @@ use dsig_field::keccak::{DIGEST_BYTES, DOMAIN_GATE_TABLE, turboshake256};
 use dsig_slab::slab_circuit::LoadedSlabCircuit;
 
 const KAT: &str = include_str!("descriptors/slbc_codec_kat.txt");
+/// `TurboSHAKE256(KAT, DOMAIN_GATE_TABLE, 32)`. The file is tracked, so its bytes are held to those Lean wrote.
+const KAT_PIN: &str = "490cb9bb2f9df6494df9f9e07c3e1839ca01c726c9e6e37c82b7c40afe0d2bdc";
 const RECEIPT_SLOT_SLBC: &[u8] = include_bytes!("../../dsig-sheetpan/descriptors/sheetpan_receipt_slot.slbc");
 const RECEIPT_STEP_SLBC: &[u8] = include_bytes!("../../dsig-sheetpan/descriptors/sheetpan_bushel_receipt_step.slbc");
 
@@ -99,6 +101,9 @@ fn parse_kat() -> Vec<Case> {
 
 #[test]
 fn loader_agrees_with_lean_on_the_codec_vectors() {
+    let mut pin = [0u8; 32];
+    turboshake256(KAT.as_bytes(), DOMAIN_GATE_TABLE, &mut pin);
+    assert_eq!(pin.as_slice(), hex(KAT_PIN), "the vectors are not the ones pinned here");
     let cases = parse_kat();
     assert_eq!(
         cases.iter().map(|c| c.name.as_str()).collect::<Vec<_>>(),

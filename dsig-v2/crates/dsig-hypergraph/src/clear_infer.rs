@@ -52,7 +52,6 @@ use crate::shout_lookup::{ShoutParams, ShoutProof};
 /// `descriptors/clear_infer_nano.dsig.cbor`.
 pub const CLEAR_INFER_NANO_PIN: &str = "52f9a1406c50f38df9a499d23a781b411902983c99ac593155d696c27fd424b0";
 
-const PIN_DOMAIN: u8 = 0x21;
 const MAX_MODEL_BYTES: usize = 1 << 30;
 const PROOF_MAGIC: &[u8; 8] = b"DSGCINF1";
 const TRANSCRIPT: &[u8] = b"dsig-hypergraph/clear-infer/v1";
@@ -863,9 +862,7 @@ impl Model {
         {
             return Err(ClearError::Shape);
         }
-        let mut commitment = [0u8; 32];
-        turboshake256(bytes, PIN_DOMAIN, &mut commitment);
-        Ok(Self { program, step, kat, commitment })
+        Ok(Self { program, step, kat, commitment: loader::digest(bytes) })
     }
 
     /// [`Model::load`] of the file with pin `pin_hex`.

@@ -488,8 +488,8 @@ def lean_deps(src, proj):
     return sorted(out)
 
 
-# Tests that read every Rust file of the repository, so that any of them is their data.
-READS_ALL_RUST = {"test:slab_law1_ast_gate"}
+# Tests that read every Rust file of the repository, so that any of them is their data; one reads the table of artifacts too.
+READS_ALL_RUST = {"test:slab_law1_ast_gate", "test:law1_ast_gate"}
 
 
 def lean_projects(src):
@@ -1758,7 +1758,7 @@ def batch(c, wide=None, asked=False, alone=False):
         stale = not old or old.get("exe") != g["sha"] or g.get("request") or old["status"] != "green" and not old.get("queued")
         if not stale:
             diff = changed(old["commit"], c)
-            stale = diff is None or g["target"] in READS_ALL_RUST and any(p.endswith(".rs") for p in diff) or any(under(p, g["closure"]) and (g.get("cmd") or not re.search(r"\.(rs|lean|md)$|Cargo\.toml$", p)) for p in diff)
+            stale = diff is None or g["target"] in READS_ALL_RUST and any(p.endswith(".rs") or p == "scripts/artifacts.tsv" for p in diff) or any(under(p, g["closure"]) and (g.get("cmd") or not re.search(r"\.(rs|lean|md)$|Cargo\.toml$", p)) for p in diff)
         if not stale:
             art = {p for n, p in S["artlog"] if n > old["seq"]}
             sb = any(p.startswith("sbf:") for p in art) and any(re.search(r'[A-Z]_SO\b', Path(x).read_text(errors="replace")) for x in g["sources"])

@@ -51,14 +51,22 @@
 //!   so a translator builds regions and never circuits. The rest of the file is scanned.
 //! * [`ENGINE_TEST_FIXTURES`]: generic engines whose `#[cfg(test)]` modules check random
 //!   relations against brute force; only lines inside those modules are exempt.
+//! * [`NAMED_OTHERWISE`]: types whose name has a word of the IR and whose meaning has not; exempt
+//!   from the name rule alone.
+//! * [`CAPTURES`]: public chain data that tests read.
 //! * [`VALUE_TYPES`]: exact `(file, type)` pairs of generic value trees (the dCBOR value).
 //! * [`FFI_TRANSMUTE_ALLOWLIST`]: the raw Vulkan dynamic loader, whose `dlsym` ABI requires
-//!   converting a data pointer to the function-pointer type named by the Vulkan registry. It is
-//!   exempt only from the `transmute` rule, not from descriptor-pin or IR-construction checks.
+//!   converting a data pointer to the function-pointer type named by the Vulkan registry, and a
+//!   struct of words read as its words. Exempt only from the `transmute` rule, not from
+//!   descriptor or IR-construction checks.
 //!
-//! [`OPEN_MOVES`] is not an exemption: it names the files that still author relations in Rust
+//! [`OPEN_MOVES`] is not an exemption: it names the items that still author relations in Rust
 //! (`notes/law1-inventory.md`) with their pinned site counts, which `open_moves_are_still_open`
-//! reports and checks, so adding a site to an open file fails the gate.
+//! reports and checks, so adding a site to an open item fails the gate.
+//!
+//! A descriptor that a file includes is one that a job of `scripts/artifacts.tsv` writes, so its
+//! bytes are the output of a program of this tree (`scripts/check-artifacts` refuses a commit that
+//! also tracks them); any other needs its hash beside the include (`unpinned-descriptor-include`).
 //!
 //! Known blind spots (the gate is a tripwire over syntax, not a type checker): a relation that
 //! exists only as specialized prover arithmetic, with no expression, row or closure value, has no
@@ -69,7 +77,9 @@
 //! at the call; a row type whose index or coefficient is a type the gate cannot identify as an
 //! integer or a field element is not a sparse form.
 
-use std::path::{Path, PathBuf};
+use std::collections::{HashMap, HashSet};
+use std::path::{Component, Path, PathBuf};
+use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 
 /// Where IR types live. Relative to `crates/`.
 const IR_HOME: &[&str] = &[
@@ -257,8 +267,18 @@ const SCOPED_HOMES: &[(&str, &[&str], &[&str], &[&str], &str)] = &[
 const SCOPED_COLLISIONS: &[(&str, &str, &str)] = &[
     (
         "dsig-hypergraph/src/open_hypergraph.rs",
+        "Build::finish",
+        "the hypergraph `Builder::finish`; the model loader's `Build` is private to clear_infer.rs",
+    ),
+    (
+        "dsig-hypergraph/src/open_hypergraph.rs",
         "RegionBuilder::finish",
         "the hypergraph `Builder::finish`; this file does not import the weld's `RegionBuilder`",
+    ),
+    (
+        "dsig-hypergraph/src/pancake_catena_weld.rs",
+        "Build::finish",
+        "the regions' `RegionBuilder::finish`; the model loader's `Build` is private to clear_infer.rs",
     ),
     (
         "dsig-hypergraph/src/pancake_catena_weld.rs",
@@ -268,27 +288,62 @@ const SCOPED_COLLISIONS: &[(&str, &str, &str)] = &[
 ];
 
 /// Functions allowed to contain fixed constraint polynomials, as (file, functions, reason); the
-/// waiver covers exactly those functions' lines. Relative to `crates/`.
+/// waiver covers exactly those functions' lines. A name with `::` is that of [`TAPE_HOME`]'s
+/// items; one without is every function or type of that name in the file. Relative to `crates/`.
 const AUTHORING_ALLOWLIST: &[(&str, &[&str], &str)] = &[
+    ("dsig-binfield/examples/time_tensor.rs", &["History::prove"], "a measurement: the fixed products of a tensor opening; nothing else calls it"),
+    ("dsig-catena/examples/pin_kernels.rs", &["main"], "writes the bundle of kernels that the Lean compiler lowered"),
     ("dsig-catena/src/bridge.rs", &["catena_to_region"], "loader of Lean-lowered Catena regions from dsigc: builds Region values only via region_of_lean_term"),
+    ("dsig-catena/src/umem_program.rs", &["catena_umem_program", "tests::the_compiled_group_delta_kernel_is_the_pinned_umem_program"], "a Catena definition lowered by the Lean compiler, given to the port checker; and the test that it is the pinned one"),
+    ("dsig-catena/tests/shipped_pins.rs", &["the_shipped_kernels_are_what_the_compiler_gives_now"], "test: the shipped kernels are what the Lean compiler gives"),
     ("dsig-catena/tests/weld_pins.rs", &["edited_region_is_refused", "kernel", "pins", "pipeline"], "test generator: the regions dsig-catena proves, built as its tests build them (catena_to_region, agentic_pipeline), the source of the generated Lean region file; and a falsifier editing one after pinning"),
+    ("dsig-dark-coord/src/prefix_market/circuit.rs", &["prefix_market_lean_tape"], "test: the tape of M20 has the digest of the one Lean builds (`docs/Coordination/Circuit.lean`)"),
     ("dsig-hypergraph/src/chained_training.rs", &["chain_step"], "dynamic Lean-emitted training step and chain link"),
-    ("dsig-hypergraph/src/open_hypergraph/loader.rs", &["bench_circuit", "hypergraph_of", "hypergraph_of_netlist", "link_of", "load_pinned_bundle", "load_pinned_optics", "model_circuit", "op_of", "optic_of", "optic_of_entry", "step_of", "test_circuit", "test_circuits", "test_optic", "test_optics"], "loader of Lean-emitted hypergraphs, optics, training steps and chain links: builds values only from Lean-emitted bytes"),
+    ("dsig-hypergraph/src/clear_infer.rs", &["Build::edge", "Build::finish", "Build::instance", "Build::new", "Build::public", "Circuit::hypergraph", "Code", "Model::load", "Model::load_pinned", "Model::prove_block", "Model::replay_block", "Model::step", "Program::of", "Template::of"], "loader of a Lean-emitted model file: places its templates as `Dsig.Infer.Templated.expand` does, and hands out the circuit"),
+    ("dsig-hypergraph/src/kernel_receipt.rs", &["ChainKernel::new", "RegionKernel::from_lean_term", "RegionKernel::new", "RegionKernel::pinned", "pinned::catena_group_delta", "pinned::lora_memory"], "a region or training step beside the circuit that Lean lowered it to: lookups, which build nothing"),
+    ("dsig-hypergraph/src/open_hypergraph/loader.rs", &["bench_circuit", "hypergraph_of", "hypergraph_of_csr", "hypergraph_of_netlist", "link_of", "load_pinned_bundle", "load_pinned_optics", "model_circuit", "op_of", "optic_of", "optic_of_entry", "step_of", "test_circuit", "test_circuits", "test_optic", "test_optics"], "loader of Lean-emitted hypergraphs, optics, training steps and chain links: builds values only from Lean-emitted bytes"),
+    ("dsig-hypergraph/src/optic_shout.rs", &["OneHotLookup::new", "OneHotLookup::spec", "tests::one_hot_lookup_matches_the_lookup_spec_at_every_address"], "the one-edge hypergraph of a table lookup, which no proof uses, and its test"),
     ("dsig-hypergraph/src/pancake_catena_weld.rs", &["pinned_region", "pinned_region_circuit", "region_of_lean_term", "weld_entry"], "loader of Lean-lowered weld circuits and reader of Lean region terms: builds values only from Lean-emitted bytes"),
     ("dsig-hypergraph/src/reverse_ad_grad.rs", &["hypergraph", "training_step"], "pinned lookups of the Lean-emitted LoRA circuit and training step"),
+    ("dsig-hypergraph/src/umem_ports.rs", &["UmemProgram::new", "tests::program"], "a Lean-lowered kernel with a checked map of its ports to memory cells"),
+    ("dsig-hypergraph/src/veiled_region.rs", &["VeilStatement::new", "prove_region_veiled_claimed", "tests::program", "tests::veiled_zk_lowering_of_a_lookup_is_the_lookup", "verify_region_veiled_zk"], "prover and verifier over the lowering of M18, which writes the rows; these call it"),
     ("dsig-hypergraph/tests/chained_training.rs", &["setup"], "test helper: the pinned lookup of the Lean-emitted chain step"),
+    ("dsig-hypergraph/tests/clear_infer.rs", &["measure", "nano"], "test helper: the pinned model file"),
     ("dsig-hypergraph/tests/common/mod.rs", &["patched"], "test helper: a pinned hypergraph with one encoded field edited, made by the pinned loader from re-pinned bytes (the mutated input of a falsifier)"),
+    ("dsig-hypergraph/tests/unpinned_region.rs", &["a_region_that_is_not_pinned_has_no_kernel_without_the_compiler"], "test: a region that is not pinned has no kernel"),
     ("dsig-hypergraph/tests/weld_regions.rs", &["pan_cases"], "test helper: Pancake programs through the Rust front end `pan_to_region`, the source of the generated Lean region file"),
     ("dsig-keccak-gkr/src/layers.rs", &["ChiGate"], "fixed FIPS 202 Keccak-f[1600] round layers of the GKR coprocessor"),
+    ("dsig-keccak-gkr/src/verifier.rs", &["eq_prefix_1600"], "the equality polynomial summed over the 1600 bits of a Keccak state"),
+    ("dsig-lattice-pcs/src/co_outerlab71.rs", &["eval_schnorr_final_gate_rhs"], "the fixed range relations of a committed-weight protocol (boolean, ternary, bounded): the verifier's last check"),
     ("dsig-piop/src/logup.rs", &["layer_sum", "verify"], "fixed fractional-sum layer (p0 q1 + p1 q0, q0 q1) of the generic LogUp GKR argument"),
     ("dsig-piop/src/protocol.rs", &["gate_combination"], "descriptor interpreter: batches descriptor gates, authors none"),
     ("dsig-piop/src/zk.rs", &["zk_finish"], "descriptor interpreter (zero-knowledge path): evaluates the loaded descriptor's bus terms"),
     ("dsig-ring-switch/src/prover.rs", &["eval_stage2_point", "prove_with_aux_columns"], "fixed relation of the ring-switching protocol"),
+    ("dsig-sheetpan/src/batch_replay.rs", &["BatchReplay::replay_of", "BatchReplay::segment_vars", "replays"], "lookups of Lean-emitted templates"),
+    ("dsig-sheetpan/src/lean_piece.rs", &["Ex", "Reader::ex", "Reader::item", "Reader::lane", "Reader::lin", "Reader::link", "Reader::list", "Reader::many", "Reader::opt", "Reader::pair", "Reader::row", "Reader::wlin", "Reader::wrow", "extend_with", "install_with"], "loader of Lean-emitted row templates (`Dsig.Sheetpan.Gen.Tmpl`): builds values only from their bytes"),
+    ("dsig-sheetpan/src/link_replay.rs", &["LinkReplay::replay_of", "LinkReplay::segment_vars", "Replay::decode", "shapes"], "lookups of Lean-emitted templates"),
+    ("dsig-sheetpan/src/transition/prefix/cycle_key.rs", &["tests::tree_gates_select_among_four_digests_and_add_exactly"], "a test whose name says what the gates of Lean do"),
+    ("dsig-sheetpan/src/transition/prefix/leaf_rows.rs", &["Recorded::new", "install"], "lays out a Lean-emitted template"),
+    ("dsig-sheetpan/src/transition/prefix/line_poly.rs", &["tests::line_quotient_preserves_arbitrary_lift_coordinates", "tests::line_quotient_recovers_full_degree_and_discards_false_endpoints"], "tests of an interpolation on polynomials made up for them"),
+    ("dsig-sheetpan/src/transition/prefix/pin_gate.rs", &["finish"], "lays out a Lean-emitted template"),
+    ("dsig-sheetpan/src/transition/prefix/standard_fft.rs", &["finish"], "lays out a Lean-emitted template"),
+    ("dsig-sheetpan/src/transition/prefix/standard_target.rs", &["finish"], "lays out a Lean-emitted template"),
+    ("dsig-sheetpan/src/transition/prefix/work.rs", &["apply", "base"], "lays out Lean-emitted templates"),
+    ("dsig-sheetpan/src/transition/wrap/sumcheck.rs", &["compile_pool"], "lays out a Lean-emitted template (`Dsig.Sheetpan.Forest`)"),
+    ("dsig-slab/src/adjacent_link.rs", &["AdjacentLinkCo::prove_group"], "fixed inner products of the adjacent-row link argument"),
+    ("dsig-slab/src/arx/tests.rs", &["the_positions_sumcheck_is_the_generic_one_on_padded_tables"], "test: the positions sum-check against the generic one"),
     ("dsig-slab/src/circuit.rs", &["row_poly"], "interpreter of the Lean-emitted binary gate table: weights the per-row selector bits of PanZk.Zkvm.BinaryCircuit.GateRow.rhs, authors no gate"),
-    ("dsig-slab/src/wiring.rs", &["prove_zk"], "fixed product W(x) m(x) of the generic copy/constant wiring argument (zero-knowledge path); the pairs are public statement data"),
-    ("dsig-twist/src/protocol.rs", &["prove_lanes", "prove_with_statement"], "fixed lane-batching and read/write relations of the generic Twist memory argument"),
-    ("dsig-twist/src/zk.rs", &["cycle_tables", "prove_zk_core"], "fixed summands of the zero-knowledge Twist memory argument (notes/twist.md section 8.2: first and second sum-checks, lane reduction)"),
+    ("dsig-slab/src/pointer_link.rs", &["RowProver::end"], "the fixed summand of the pointer link's rows, at the end of its sum-check"),
+    ("dsig-slab/src/pointer_link/tests.rs", &["coin_order::forge", "lane_passes::entries_and_index_sumcheck_are_the_column_definitions"], "tests: the index sum-check of the pointer link, forged and against the generic one"),
+    ("dsig-slab/src/twist/one_hot.rs", &["FrobeniusOneHotCo::prove_in"], "the fixed summand of the one-hot argument by Frobenius twists"),
+    ("dsig-slab/tests/key_table_cost.rs", &["key_lookup_cost"], "a measurement: the closure is a stand-in for a challenge"),
+    ("dsig-solana-wire/src/prover.rs", &["prove_solana_slab_batch_tier"], "the product tree of the generic Shout argument"),
+    ("dsig-twist/src/protocol.rs", &["prove_with_statement_channel"], "fixed read/write relation of the generic Twist memory argument"),
+    ("dsig-twist/src/shared_tests.rs", &["reference_prove"], "test: the Twist argument over explicit tables, against the prover"),
+    ("dsig-twist/src/zk.rs", &["cycle_tables", "prove_zk_continuation_core", "prove_zk_core_mode"], "fixed summands of the zero-knowledge Twist memory argument (notes/twist.md section 8.2: first and second sum-checks, lane reduction)"),
     ("dsig-twist/src/zk_tests.rs", &["first_sumcheck_matches_the_summand_over_explicit_tables"], "test restating the fixed first zero-knowledge Twist summand over explicit tables, checked against the prover's rounds"),
+    ("dsig-vulkan/tests/differential.rs", &["zerocheck_rounds_on_the_gpu_have_the_cpu_sums"], "test: the sums of a zerocheck round, against the GPU's"),
+    ("dsig-vulkan/tests/field_width_differential.rs", &["zerocheck_rounds"], "test: the sums of a zerocheck round, against the GPU's"),
 ];
 
 /// Files whose `#[cfg(test)]` modules may hold relations as test data for a generic engine
@@ -304,11 +359,58 @@ const ENGINE_TEST_FIXTURES: &[(&str, &str)] = &[
 /// `(file, type)` pairs.
 const VALUE_TYPES: &[(&str, &str, &str)] = &[
     ("dsig-field/src/dcbor.rs", "Cbor", "dCBOR codec value: maps and arrays of values"),
+    ("dsig-sidecar/src/run.rs", "Op", "one step of a run order: how the prover computes a witness, read from Lean's bytes; a wrong one fails the circuit"),
+    ("dsig-slab/src/carried_public.rs", "VarSlot", "a variable of a tiling piece: fixed to a bit, free, or paired with another"),
 ];
 
-/// Law #1 violations not yet moved to Lean: now empty (`OPEN_MOVES.is_empty() == true`) after
-/// moving M9 (`dsig-catena` lowering) to `Dsig.Compiler.CatenaLower` + `Dsig.Compiler.WRegion`.
-const OPEN_MOVES: &[(&str, usize, &str)] = &[];
+/// Relations that Rust still writes, as (file, items, sites, row of `notes/law1-inventory.md`):
+/// each waits for its move to Lean. Items are named as in [`TAPE_HOME`]. A site outside the items
+/// fails the gate, and so does one more, or one fewer, inside them.
+const OPEN_MOVES: &[(&str, &[&str], usize, &str)] = &[
+    (
+        "dsig-dark-coord/src/prefix_market.rs",
+        &["Settlement::build_tape", "Tape::and", "Tape::choose", "constrain"],
+        6,
+        "M20: the settlement tape of the prefunded market",
+    ),
+    (
+        "dsig-dark-coord/src/proof.rs",
+        &["Tape::expand_seals", "Tape::mul_w", "Tape::not_and_bit_r", "Tape::xor_bit_r"],
+        7,
+        "M19: the Keccak rows of a seal",
+    ),
+    ("dsig-hypergraph/src/clear_infer.rs", &["Model::block"], 3, "M21: a block of inference steps, wired together"),
+    ("dsig-hypergraph/src/open_hypergraph.rs", &["OpenHypergraph::lower_for_veil"], 13, "M18: lookups and ranges as rows for a hiding proof"),
+];
+
+/// Types with a word of [`AST_WORDS`] in their name that are something else, as (file, type,
+/// what it is). Exempt from the name rule only: what such a type holds is judged by its shape.
+const NAMED_OTHERWISE: &[(&str, &str, &str)] = &[
+    ("dsig-binfield/src/cosnark_zoda.rs", "LinearWordConstraint", "a public linear claim on committed words, which the caller of the opening states"),
+    ("dsig-certs/src/symbolic_bisim_zk.rs", "SymbolicUpgradeGateProof", "a proof for a circuit that Lean emits"),
+    ("dsig-dark-coord/src/authmesh_gate.rs", "AuthmeshGate", "a release condition: who may open a sealed payload"),
+    ("dsig-dark-coord/src/gate_slot.rs", "GateSeat", "a committee member's state for release conditions"),
+    ("dsig-dark-coord/src/gate_slot.rs", "GateSlot", "an encryption slot bound to a release condition"),
+    ("dsig-dark-coord/src/sec_gated_release.rs", "GateCondition", "a release condition"),
+    ("dsig-dark-coord/src/sec_gated_release.rs", "GatePredicateVerifierFn", "a seat's check of a release condition"),
+    ("dsig-dark-coord/src/sec_gated_release.rs", "GatePredicateWitness", "the evidence for a release condition"),
+    ("dsig-dark-coord/src/sec_gated_release.rs", "GateReleaseError", "an error"),
+    ("dsig-hypergraph/src/open_hypergraph.rs", "VeilLookup", "where the veil lowering (M18) put a lookup's witness cells"),
+    ("dsig-hypergraph/src/optic_shout.rs", "OneHotLookup", "a table of 64 values and its one-edge hypergraph"),
+    ("dsig-lastproof/src/circuit.rs", "Gate", "a row read from `lastproof.rows`, which Lean writes"),
+    ("dsig-lastproof/src/hashed/packed.rs", "Lookup", "a table of field elements by digit, in the prover"),
+    ("dsig-sheetpan/src/transition/prefix/cycle_key.rs", "Gate", "which of the Lean-emitted programs a key runs"),
+    ("dsig-sidecar/src/linear_form.rs", "EqLookup", "two half tables of an equality polynomial"),
+    ("dsig-solana-wire/src/vault_floor.rs", "Gate", "a gate read from a circuit's code (Lean `CircuitDesc::code`)"),
+];
+
+/// Captured data that a test or a measurement reads, as (file, end of the path it reads, what it
+/// is): JSON of a public chain, no descriptor. Relative to `crates/`.
+const CAPTURES: &[(&str, &str, &str)] = &[
+    ("dsig-agg/tests/qax_certificate_bench.rs", "consensus/helius/mainnet/block-482658310.footer.json", "the certificate of a mainnet block"),
+    ("dsig-sidecar/src/bls12381.rs", "consensus/research/eth/sepolia-2026-12-17.json", "a light-client update of Sepolia, read by the tests"),
+    ("dsig-vulkan/tests/sidecar_differential.rs", "consensus/helius/mainnet/block-482658310.footer.json", "the certificate of a mainnet block"),
+];
 
 /// Rules about authoring relations. Only these are covered by [`AUTHORING_ALLOWLIST`],
 /// [`ENGINE_TEST_FIXTURES`] and [`OPEN_MOVES`].
@@ -326,11 +428,17 @@ const AUTHORING_RULES: &[&str] = &[
     "constructs-constraint-value",
 ];
 
-/// Files whose platform ABI requires converting dynamic symbols to function pointers.
-const FFI_TRANSMUTE_ALLOWLIST: &[(&str, &str)] = &[(
-    "dsig-vulkan/src/ffi.rs",
-    "POSIX dlsym returns a data pointer; vkGetInstanceProcAddr must be converted to its registry-declared function-pointer type",
-)];
+/// Files whose `transmute`s cannot make a value of the IR: a platform's ABI, or plain words.
+const FFI_TRANSMUTE_ALLOWLIST: &[(&str, &str)] = &[
+    (
+        "dsig-solana-wire/src/ledger_run.rs",
+        "`Counters`, a `repr(C)` struct of `u64`s, to its array of words and back, without a copy on the sBPF stack",
+    ),
+    (
+        "dsig-vulkan/src/ffi.rs",
+        "POSIX dlsym returns a data pointer; vkGetInstanceProcAddr must be converted to its registry-declared function-pointer type",
+    ),
+];
 
 /// Functions that verify a Lean-emitted descriptor against its Lean manifest by deterministically
 /// recompiling expected canonical dCBOR bytes for byte-equality checking only (never loading IR
@@ -366,6 +474,31 @@ struct Line {
     code: String,
     strs: Vec<String>,
     doc: String,
+}
+
+/// The lines and tokens of a source text. The tests scan the same files hundreds of times.
+struct Lexed {
+    lines: Vec<Line>,
+    toks: Vec<Tok>,
+    items: OnceLock<Vec<(String, usize, usize)>>,
+}
+
+impl Lexed {
+    /// [`tape_items`] of the text.
+    fn items(&self) -> &[(String, usize, usize)] {
+        self.items.get_or_init(|| tape_items(&self.toks))
+    }
+}
+
+fn lexed(src: &str) -> Arc<Lexed> {
+    static SEEN: LazyLock<Mutex<HashMap<String, Arc<Lexed>>>> = LazyLock::new(Mutex::default);
+    if let Some(x) = SEEN.lock().unwrap().get(src) {
+        return x.clone();
+    }
+    let lines = lex(src);
+    let x = Arc::new(Lexed { toks: tokens(&lines), lines, items: OnceLock::new() });
+    SEEN.lock().unwrap().insert(src.to_string(), x.clone());
+    x
 }
 
 /// Split source into per-line code (literals replaced by `""`), string contents (at the line
@@ -518,6 +651,72 @@ fn ir_types(files: &[(String, String)]) -> Vec<String> {
     out.sort();
     out.dedup();
     out
+}
+
+/// Per crate, the IR's type names that mean something else in it: names it gives to a type or a
+/// variant of its own (a lookup `Table`, say) while none of its files imports that name, or
+/// everything, from `dsig_piop`. The IR's own crate has none.
+fn own_names(files: &[(String, String)], ir: &[String]) -> HashMap<String, HashSet<String>> {
+    let mut defined: HashMap<String, HashSet<String>> = HashMap::new();
+    let mut imported: HashMap<String, HashSet<String>> = HashMap::new();
+    for (path, text) in files {
+        let krate = path.split('/').next().unwrap_or("");
+        if krate == "dsig-piop" {
+            continue;
+        }
+        let x = lexed(text);
+        let t = &x.toks;
+        let def = defined.entry(krate.to_string()).or_default();
+        for k in 0..t.len().saturating_sub(1) {
+            if ["struct", "enum", "type", "union"].contains(&t[k].s.as_str()) && ir.contains(&t[k + 1].s) {
+                // `type Table = dsig_piop::ir::Table;` is the IR's.
+                let alias = t[k].s == "type" && t[k..].iter().take_while(|x| x.s != ";").any(|x| x.s == "dsig_piop");
+                if !alias {
+                    def.insert(t[k + 1].s.clone());
+                }
+            }
+            if t[k].s == "enum" && is_ident(&t[k + 1].s) {
+                let Some(open) = (k + 2..t.len()).find(|&j| t[j].s == "{" || t[j].s == ";").filter(|&j| t[j].s == "{") else { continue };
+                let end = close(t, open) - 1;
+                for (a, b) in split_top(t, open + 1, end) {
+                    if let Some(v) = t[skip_attrs_vis(t, a, b)..b].first().filter(|v| ir.contains(&v.s)) {
+                        def.insert(v.s.clone());
+                    }
+                }
+            }
+        }
+        let imp = imported.entry(krate.to_string()).or_default();
+        imp.extend(uses(t, krate).into_iter().filter(|(c, _)| c == "dsig-piop").map(|(_, n)| n));
+        // `use dsig_piop::ir::*;` and `use dsig_piop as p;` may bring any of them.
+        for k in (0..t.len()).filter(|&k| t[k].s == "use") {
+            let body: Vec<&str> = t[k + 1..].iter().take_while(|x| x.s != ";").map(|x| x.s.as_str()).collect();
+            if body.contains(&"dsig_piop") && (body.contains(&"*") || body.windows(2).any(|w| w == ["dsig_piop", "as"])) {
+                imp.extend(ir.iter().cloned());
+            }
+        }
+    }
+    let mut own: HashMap<String, HashSet<String>> = defined
+        .into_iter()
+        .map(|(c, names)| {
+            let own = names.into_iter().filter(|n| !imported.get(&c).is_some_and(|i| i.contains(n))).collect();
+            (c, own)
+        })
+        .collect();
+    // A name imported from the crate whose own it is.
+    let mut more = Vec::new();
+    for (path, text) in files {
+        let krate = path.split('/').next().unwrap_or("");
+        for (from, n) in uses(&lexed(text).toks, krate) {
+            let theirs = from != krate && own.get(&from).is_some_and(|o| o.contains(&n));
+            if theirs && krate != "dsig-piop" && !imported.get(krate).is_some_and(|i| i.contains(&n)) {
+                more.push((krate.to_string(), n));
+            }
+        }
+    }
+    for (c, n) in more {
+        own.entry(c).or_default().insert(n);
+    }
+    own
 }
 
 /// The text from `->` to the body of the fn whose signature starts at `lines[at]`.
@@ -723,6 +922,29 @@ fn positions(t: &[Tok], lo: usize, hi: usize, braced: bool) -> Vec<Vec<String>> 
         .collect()
 }
 
+/// `ty` without the parameters of the function types in it: a `Box<dyn FnOnce(&mut Server)>` is
+/// called with a server and holds none.
+fn held(ty: &[String]) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut k = 0;
+    while k < ty.len() {
+        out.push(ty[k].clone());
+        if ["Fn", "FnMut", "FnOnce", "fn"].contains(&ty[k].as_str()) && ty.get(k + 1).is_some_and(|x| x == "(") {
+            let mut depth = 0i32;
+            k += 1;
+            while k < ty.len() {
+                depth += i32::from(ty[k] == "(") - i32::from(ty[k] == ")");
+                if depth == 0 {
+                    break;
+                }
+                k += 1;
+            }
+        }
+        k += 1;
+    }
+    out
+}
+
 fn items(t: &[Tok]) -> Vec<Item> {
     let mut out = Vec::new();
     for i in 0..t.len() {
@@ -809,7 +1031,8 @@ fn field_types(files: &[(String, String)]) -> Vec<String> {
         if !(path.starts_with("dsig-field/src/") || path.starts_with("dsig-binfield/src/")) {
             continue;
         }
-        let t = tokens(&lex(text));
+        let source = lexed(text);
+        let t = &source.toks[..];
         for i in 0..t.len() {
             if t[i].s != "impl" {
                 continue;
@@ -913,14 +1136,14 @@ fn row_triple(ty: &[String], forms: &[String], ctx: &Ctx, generics: &[(String, V
 /// Names of the item types of one file that are constraint-shaped, with the rule each meets.
 fn shaped_items(its: &[Item], ctx: &Ctx) -> Vec<(String, usize, &'static str)> {
     let names: Vec<&str> = its.iter().map(|i| i.name.as_str()).collect();
-    let mentions = |ty: &[String], set: &[&str]| ty.iter().any(|s| set.contains(&s.as_str()) || s == "Self");
+    let mentions = |ty: &[String], set: &[&str]| held(ty).iter().any(|s| set.contains(&s.as_str()) || s == "Self");
     // Type-reference graph restricted to this file's items; `scc(x)` is everything that
     // reaches `x` and is reached from it.
     let edges: Vec<Vec<usize>> = its
         .iter()
         .map(|it| {
             (0..its.len())
-                .filter(|&j| it.variants.iter().flatten().any(|ty| ty.iter().any(|s| *s == its[j].name || (s == "Self" && its[j].name == it.name))))
+                .filter(|&j| it.variants.iter().flatten().any(|ty| held(ty).iter().any(|s| *s == its[j].name || (s == "Self" && its[j].name == it.name))))
                 .collect()
         })
         .collect();
@@ -1312,7 +1535,8 @@ fn shaped_types(files: &[(String, String)], ctx: &Ctx, values: &[(&str, &str)]) 
         if path == SELF || IR_HOME.contains(&path.as_str()) {
             continue;
         }
-        let toks = tokens(&lex(text));
+        let source = lexed(text);
+        let toks = &source.toks[..];
         let its = items(&toks);
         for (name, _, _) in shaped_items(&its, ctx) {
             if !values.contains(&(path.as_str(), name.as_str())) {
@@ -1329,7 +1553,7 @@ fn shaped_types(files: &[(String, String)], ctx: &Ctx, values: &[(&str, &str)]) 
                 // Owned or mutably borrowed fields: a prover holding `&'a Circuit` consumes it, a
                 // sink holding `&'a mut Tape` builds it.
                 let shared = |ty: &Vec<String>| ty.first().is_some_and(|f| f == "&") && !ty.iter().take(3).any(|x| x == "mut");
-                let holds = it.variants.iter().flatten().any(|ty| !shared(ty) && ty.iter().any(|s| seen.contains(s)));
+                let holds = it.variants.iter().flatten().any(|ty| !shared(ty) && held(ty).iter().any(|s| seen.contains(s)));
                 if holds && !out.iter().any(|(p, n)| p == path && *n == it.name) {
                     out.push((path.clone(), it.name.clone()));
                 }
@@ -1404,6 +1628,14 @@ fn fn_ranges(t: &[Tok]) -> Vec<(String, usize, usize)> {
             }
         }
     }
+    out
+}
+
+/// What an entry of [`AUTHORING_ALLOWLIST`] can name: [`fn_ranges`], and by its path every item
+/// of [`tape_items`] that has one.
+fn authoring_ranges(x: &Lexed) -> Vec<(String, usize, usize)> {
+    let mut out = fn_ranges(&x.toks);
+    out.extend(x.items().iter().filter(|(n, _, _)| n.contains("::")).cloned());
     out
 }
 
@@ -1540,9 +1772,9 @@ fn ctor_methods(files: &[(String, String)], krates: &[&str]) -> Vec<(String, Str
         if path == SELF || !krates.contains(&path.split('/').next().unwrap_or("")) || !path.contains("/src/") {
             continue;
         }
-        let lines = lex(text);
-        let toks = tokens(&lines);
-        for (name, a, _) in tape_items(&toks) {
+        let source = lexed(text);
+        let (lines, toks) = (&source.lines[..], &source.toks[..]);
+        for &(ref name, a, _) in source.items() {
             let segs: Vec<&str> = name.split("::").collect();
             let [.., ty, m] = segs[..] else { continue };
             let Some(k) = toks.iter().position(|x| x.line == a && x.s == "fn") else { continue };
@@ -1665,6 +1897,26 @@ struct Exempt<'a> {
     recompile_check: Vec<(&'a str, &'a str)>,
     fixtures: Vec<&'a str>,
     values: Vec<(&'a str, &'a str)>,
+    names: Vec<(&'a str, &'a str)>,
+    captures: Vec<(&'a str, &'a str)>,
+}
+
+impl<'a> Exempt<'a> {
+    /// The entries of one file. A scan of the file sees no others.
+    fn of(&self, path: &str) -> Exempt<'a> {
+        let mut ex = self.clone();
+        ex.authoring.retain(|x| x.0 == path);
+        ex.tape_home.retain(|x| x.0 == path);
+        ex.scoped.retain(|x| x.0 == path);
+        ex.collisions.retain(|x| x.0 == path);
+        ex.ffi_transmute.retain(|x| *x == path);
+        ex.recompile_check.retain(|x| x.0 == path);
+        ex.fixtures.retain(|x| *x == path);
+        ex.values.retain(|x| x.0 == path);
+        ex.names.retain(|x| x.0 == path);
+        ex.captures.retain(|x| x.0 == path);
+        ex
+    }
 }
 
 impl Exempt<'static> {
@@ -1685,6 +1937,8 @@ impl Exempt<'static> {
             recompile_check: RECOMPILE_CHECK_ALLOWLIST.iter().flat_map(|(p, fns, _)| fns.iter().map(move |f| (*p, *f))).collect(),
             fixtures: ENGINE_TEST_FIXTURES.iter().map(|(p, _)| *p).collect(),
             values: VALUE_TYPES.iter().map(|(p, n, _)| (*p, *n)).collect(),
+            names: NAMED_OTHERWISE.iter().map(|(p, n, _)| (*p, *n)).collect(),
+            captures: CAPTURES.iter().map(|(p, n, _)| (*p, *n)).collect(),
         }
     }
 }
@@ -1695,298 +1949,385 @@ pub fn scan(files: &[(String, String)]) -> Vec<Violation> {
     scan_with(files, &Exempt::real())
 }
 
-/// The violations that fail the gate: all of them, except authoring rules in open-move files.
-pub fn law1_violations(v: Vec<Violation>) -> Vec<Violation> {
-    v.into_iter().filter(|x| !(OPEN_MOVES.iter().any(|(p, _, _)| *p == x.path) && AUTHORING_RULES.contains(&x.rule))).collect()
+/// Whether an open move accounts for `x`: an authoring rule, inside one of its items.
+fn in_open_move(files: &[(String, String)], (path, items, _, _): &(&str, &[&str], usize, &str), x: &Violation) -> bool {
+    x.path == *path
+        && AUTHORING_RULES.contains(&x.rule)
+        && files.iter().find(|(p, _)| p == path).is_some_and(|(_, text)| {
+            lexed(text).items().iter().any(|(n, a, b)| items.contains(&n.as_str()) && *a < x.line && x.line <= *b + 1)
+        })
+}
+
+/// The violations that fail the gate: all of them, except the authoring sites of open moves.
+pub fn law1_violations(files: &[(String, String)], v: Vec<Violation>) -> Vec<Violation> {
+    v.into_iter().filter(|x| !OPEN_MOVES.iter().any(|m| in_open_move(files, m, x))).collect()
+}
+
+/// The repository's files, relative to its root, that a job of `scripts/artifacts.tsv` writes: a
+/// program of this repository makes them from its source, Git ignores them, and
+/// `scripts/check-artifacts` refuses a commit in which either fails.
+static EMITTED: LazyLock<HashSet<String>> = LazyLock::new(|| {
+    let table = std::fs::read_to_string(crates_dir().join("../../scripts/artifacts.tsv")).expect("scripts/artifacts.tsv");
+    let mut rows = table.lines().filter(|l| !l.is_empty() && !l.starts_with('#'));
+    assert_eq!(rows.next().and_then(|h| h.split('\t').nth(5)), Some("outputs"), "the columns of scripts/artifacts.tsv");
+    rows.flat_map(|l| l.split('\t').nth(5).expect("outputs").split(' ').map(str::to_string)).collect()
+});
+
+/// Whether the file that `path` (relative to `crates/`) names by `name` is one a job writes: an
+/// include is relative to the file it is in, a read to the crate.
+fn emitted(path: &str, name: &str) -> bool {
+    let dir = Path::new(path).parent().unwrap_or(Path::new(""));
+    let krate = Path::new(path.split('/').next().unwrap_or(""));
+    [dir, krate].iter().any(|from| {
+        let mut out: Vec<String> = Vec::new();
+        for c in Path::new("dsig-v2/crates").join(from).join(name).components() {
+            match c {
+                Component::ParentDir => drop(out.pop()),
+                Component::Normal(x) => out.push(x.to_string_lossy().into_owned()),
+                _ => {}
+            }
+        }
+        EMITTED.contains(&out.join("/"))
+    })
+}
+
+/// The paths that the include or read on line `n` names. In `concat!("a/", $name, ".b")` inside a
+/// `macro_rules!`, `$name` is each literal the file passes to that macro.
+fn paths_read(lines: &[Line], n: usize) -> Vec<String> {
+    let line = &lines[n];
+    if !(line.code.contains("concat!") && line.code.contains('$')) {
+        return line.strs.clone();
+    }
+    let Some(at) = (0..n).rev().find(|&k| lines[k].code.contains("macro_rules!")) else { return line.strs.clone() };
+    let w = words_of(&lines[at].code);
+    let Some(name) = w.iter().position(|x| x.1 == "macro_rules").and_then(|k| w.get(k + 1)) else { return line.strs.clone() };
+    let [head, tail] = &line.strs[..] else { return line.strs.clone() };
+    let call = format!("{}!(\"\")", name.1);
+    let given = lines.iter().filter(|l| l.code.contains(&call)).flat_map(|l| l.strs.first());
+    let paths: Vec<String> = given.map(|x| format!("{head}{x}{tail}")).collect();
+    if paths.is_empty() { line.strs.clone() } else { paths }
+}
+
+/// What the scan of one file needs to know of all of them. Of the exemptions it depends on the
+/// value types and the scoped homes' crates alone.
+struct World {
+    ir: Vec<String>,
+    fields: Vec<String>,
+    shaped: Vec<(String, String)>,
+    ctors: Vec<(String, String, Vec<String>)>,
+    own: HashMap<String, HashSet<String>>,
+}
+
+impl World {
+    fn of(files: &[(String, String)], ex: &Exempt) -> Self {
+        let ir = ir_types(files);
+        let fields = field_types(files);
+        let shaped = shaped_types(files, &Ctx { fields: &fields }, &ex.values);
+        let mut krates: Vec<&str> = SCOPED_HOMES.iter().map(|(p, _, _, _, _)| p.split('/').next().unwrap_or("")).collect();
+        krates.dedup();
+        World { ctors: ctor_methods(files, &krates), own: own_names(files, &ir), ir, fields, shaped }
+    }
 }
 
 fn scan_with(files: &[(String, String)], ex: &Exempt) -> Vec<Violation> {
-    let ir = ir_types(files);
-    let fields = field_types(files);
-    let ctx = Ctx { fields: &fields };
-    let shaped = shaped_types(files, &ctx, &ex.values);
-    let mut krates: Vec<&str> = ex.scoped.iter().map(|(p, _, _, _)| p.split('/').next().unwrap_or("")).collect();
-    krates.dedup();
-    let ctors = ctor_methods(files, &krates);
+    scan_in(files, &World::of(files, ex), ex)
+}
+
+fn scan_in(files: &[(String, String)], world: &World, ex: &Exempt) -> Vec<Violation> {
     let mut out = Vec::new();
     for (path, text) in files {
-        if path == SELF {
-            continue;
+        scan_file(path, text, world, &ex.of(path), &mut out);
+    }
+    out
+}
+
+/// The violations of one file, given its own exemptions ([`Exempt::of`]).
+fn scan_file(path: &String, text: &str, world: &World, ex: &Exempt, out: &mut Vec<Violation>) {
+    let World { ir, fields, shaped, ctors, own } = world;
+    let ctx = Ctx { fields };
+    if path == SELF {
+        return;
+    }
+    let home = IR_HOME.contains(&path.as_str());
+    let transmute_ok = ex.ffi_transmute.contains(&path.as_str());
+    let source = lexed(text);
+    let (lines, toks) = (&source.lines[..], &source.toks[..]);
+    // Line ranges where authoring rules are waived: allowlisted functions and tape-home
+    // items; and, for the gate-polynomial rules only, the test modules of engine fixtures.
+    let mut waived: Vec<(usize, usize)> = Vec::new();
+    let mut recompile_waived: Vec<(usize, usize)> = Vec::new();
+    for (name, a, b) in authoring_ranges(&source) {
+        if ex.authoring.contains(&(path.as_str(), name.as_str())) {
+            waived.push((a, b));
         }
-        let home = IR_HOME.contains(&path.as_str());
-        let transmute_ok = ex.ffi_transmute.contains(&path.as_str());
-        let lines = lex(text);
-        let toks = tokens(&lines);
-        // Line ranges where authoring rules are waived: allowlisted functions and tape-home
-        // items; and, for the gate-polynomial rules only, the test modules of engine fixtures.
-        let mut waived: Vec<(usize, usize)> = Vec::new();
-        let mut recompile_waived: Vec<(usize, usize)> = Vec::new();
-        for (name, a, b) in fn_ranges(&toks) {
-            if ex.authoring.contains(&(path.as_str(), name.as_str())) {
+        if ex.recompile_check.contains(&(path.as_str(), name.as_str())) {
+            recompile_waived.push((a, b));
+        }
+    }
+    // The constraint-shaped types the file can name, aliases included.
+    let seen = if home {
+        Vec::new()
+    } else {
+        let mut seen = visible(&shaped, path, &uses(&toks, path.split('/').next().unwrap_or("")));
+        // `use ..::OpenHypergraph as G;` and `type G = OpenHypergraph;` name a shaped type too.
+        for k in 1..toks.len().saturating_sub(1) {
+            let renamed = toks[k].s == "as" && seen.contains(&toks[k - 1].s);
+            let aliased = toks[k].s == "type"
+                && toks.get(k + 2).is_some_and(|x| x.s == "=")
+                && toks.get(path_end(&toks, k + 3)).is_some_and(|x| seen.contains(&x.s));
+            if let Some(n) = toks.get(k + 1).filter(|x| (renamed || aliased) && is_ident(&x.s) && !seen.contains(&x.s)) {
+                seen.push(n.s.clone());
+            }
+        }
+        seen
+    };
+    // Lines where a scoped-home item names, path-uses or builds a shaped type its entry
+    // does not let it build.
+    let mut foreign: Vec<usize> = Vec::new();
+    for &(ref name, a, b) in source.items() {
+        if ex.tape_home.contains(&(path.as_str(), name.as_str())) {
+            let entry = ex.scoped.iter().find(|(p, i, _, _)| *p == path.as_str() && *i == name.as_str());
+            let excused: Vec<&str> = ex.collisions.iter().filter(|(p, _)| *p == path.as_str()).map(|(_, m)| *m).collect();
+            let outside = entry
+                .map_or_else(Vec::new, |(_, _, builds, names)| scoped_foreign(&toks, a, b, &seen, builds, names, &ctors, &excused));
+            if outside.is_empty() {
                 waived.push((a, b));
             }
-            if ex.recompile_check.contains(&(path.as_str(), name.as_str())) {
-                recompile_waived.push((a, b));
+            foreign.extend(outside);
+        }
+    }
+    let fixture = if ex.fixtures.contains(&path.as_str()) { test_modules(&toks) } else { Vec::new() };
+    let mut flag = |line: usize, rule: &'static str| {
+        let inside = |r: &[(usize, usize)]| r.iter().any(|&(a, b)| a <= line && line <= b);
+        if AUTHORING_RULES.contains(&rule) && (home || inside(&waived)) {
+            return;
+        }
+        if rule == "descriptor-json-in-rust" && inside(&recompile_waived) {
+            return;
+        }
+        if rule.starts_with("gate-polynomial") && inside(&fixture) {
+            return;
+        }
+        let v = Violation { path: path.clone(), line: line + 1, rule };
+        if !out.contains(&v) {
+            out.push(v);
+        }
+    };
+    for line in foreign {
+        flag(line, "scoped-home-foreign-type");
+    }
+    let file_code: String = lines.iter().map(|l| l.code.as_str()).collect::<Vec<_>>().join("\n");
+    // IR aliases (`use ..::ir::Expr as Shape;`, `type Shape = Expr;`) are IR types here too.
+    let mine = own.get(path.split('/').next().unwrap_or(""));
+    let mut ir: Vec<String> = ir.iter().filter(|n| !mine.is_some_and(|m| m.contains(*n))).cloned().collect();
+    loop {
+        let before = ir.len();
+        for k in 0..toks.len() {
+            let renamed = toks[k].s == "as" && k > 0 && ir.contains(&toks[k - 1].s);
+            // `type Y = X;` or `type Y = a::b::X;`
+            let aliased = toks[k].s == "type"
+                && toks.get(k + 2).is_some_and(|x| x.s == "=")
+                && toks.get(path_end(&toks, k + 3)).is_some_and(|x| ir.contains(&x.s));
+            if let Some(n) = toks.get(k + 1).filter(|_| renamed || aliased).filter(|x| is_ident(&x.s) && !ir.contains(&x.s)) {
+                ir.push(n.s.clone());
             }
         }
-        // The constraint-shaped types the file can name, aliases included.
-        let seen = if home {
-            Vec::new()
-        } else {
-            let mut seen = visible(&shaped, path, &uses(&toks, path.split('/').next().unwrap_or("")));
-            // `use ..::OpenHypergraph as G;` and `type G = OpenHypergraph;` name a shaped type too.
-            for k in 1..toks.len().saturating_sub(1) {
-                let renamed = toks[k].s == "as" && seen.contains(&toks[k - 1].s);
-                let aliased = toks[k].s == "type"
-                    && toks.get(k + 2).is_some_and(|x| x.s == "=")
-                    && toks.get(path_end(&toks, k + 3)).is_some_and(|x| seen.contains(&x.s));
-                if let Some(n) = toks.get(k + 1).filter(|x| (renamed || aliased) && is_ident(&x.s) && !seen.contains(&x.s)) {
-                    seen.push(n.s.clone());
-                }
-            }
-            seen
-        };
-        // Lines where a scoped-home item names, path-uses or builds a shaped type its entry
-        // does not let it build.
-        let mut foreign: Vec<usize> = Vec::new();
-        for (name, a, b) in tape_items(&toks) {
-            if ex.tape_home.contains(&(path.as_str(), name.as_str())) {
-                let entry = ex.scoped.iter().find(|(p, i, _, _)| *p == path.as_str() && *i == name.as_str());
-                let excused: Vec<&str> = ex.collisions.iter().filter(|(p, _)| *p == path.as_str()).map(|(_, m)| *m).collect();
-                let outside = entry
-                    .map_or_else(Vec::new, |(_, _, builds, names)| scoped_foreign(&toks, a, b, &seen, builds, names, &ctors, &excused));
-                if outside.is_empty() {
-                    waived.push((a, b));
-                }
-                foreign.extend(outside);
+        if ir.len() == before {
+            break;
+        }
+    }
+    if !home {
+        for (name, line, rule) in shaped_items(&items(&toks), &ctx) {
+            if !ex.values.contains(&(path.as_str(), name.as_str())) {
+                flag(line, rule);
             }
         }
-        let fixture = if ex.fixtures.contains(&path.as_str()) { test_modules(&toks) } else { Vec::new() };
-        let mut flag = |line: usize, rule: &'static str| {
-            let inside = |r: &[(usize, usize)]| r.iter().any(|&(a, b)| a <= line && line <= b);
-            if AUTHORING_RULES.contains(&rule) && (home || inside(&waived)) {
-                return;
+        shaped_code(&toks, &ctx, &seen, &mut flag);
+    }
+    if !home && file_code.contains("from_canonical_dcbor") {
+        // A `Cbor::Map(..)`/`Cbor::Array(..)` value expression (not a pattern) in a file that
+        // loads descriptors: a descriptor assembled in Rust.
+        let mut cbor = vec!["Cbor".to_string()];
+        for k in 1..toks.len() {
+            if let Some(n) = toks.get(k + 1).filter(|_| toks[k].s == "as" && toks[k - 1].s == "Cbor") {
+                cbor.push(n.s.clone());
             }
-            if rule == "descriptor-json-in-rust" && inside(&recompile_waived) {
-                return;
-            }
-            if rule.starts_with("gate-polynomial") && inside(&fixture) {
-                return;
-            }
-            let v = Violation { path: path.clone(), line: line + 1, rule };
-            if !out.contains(&v) {
-                out.push(v);
-            }
-        };
-        for line in foreign {
-            flag(line, "scoped-home-foreign-type");
         }
-        let file_code: String = lines.iter().map(|l| l.code.as_str()).collect::<Vec<_>>().join("\n");
-        // IR aliases (`use ..::ir::Expr as Shape;`, `type Shape = Expr;`) are IR types here too.
-        let mut ir = ir.clone();
-        loop {
-            let before = ir.len();
-            for k in 0..toks.len() {
-                let renamed = toks[k].s == "as" && k > 0 && ir.contains(&toks[k - 1].s);
-                // `type Y = X;` or `type Y = a::b::X;`
-                let aliased = toks[k].s == "type"
-                    && toks.get(k + 2).is_some_and(|x| x.s == "=")
-                    && toks.get(path_end(&toks, k + 3)).is_some_and(|x| ir.contains(&x.s));
-                if let Some(n) = toks.get(k + 1).filter(|_| renamed || aliased).filter(|x| is_ident(&x.s) && !ir.contains(&x.s)) {
-                    ir.push(n.s.clone());
+        let builds = (0..toks.len()).any(|k| {
+            let ctor = cbor.contains(&toks[k].s)
+                && toks.get(k + 1).is_some_and(|x| x.s == "::")
+                && toks.get(k + 2).is_some_and(|x| ["Map", "Array", "Text", "Uint", "Bytes"].contains(&x.s.as_str()))
+                && toks.get(k + 3).is_some_and(|x| x.s == "(");
+            if !ctor {
+                return false;
+            }
+            let after = close(&toks, k + 3);
+            let next = toks.get(after).map_or("", |x| x.s.as_str());
+            let next2 = toks.get(after + 1).map_or("", |x| x.s.as_str());
+            let pattern = next == "=>" || next == "|" || next == "else" || (next == "=" && next2 != "=")
+                || (k > 0 && ["let", "|"].contains(&toks[k - 1].s.as_str()));
+            !pattern
+        });
+        if builds {
+            flag(0, "descriptor-dcbor-built-in-rust");
+        }
+    }
+    let mut in_pub_struct = false;
+    for (n, line) in lines.iter().enumerate() {
+        let code = line.code.as_str();
+        let w = words_of(code);
+        for k in 0..w.len() {
+            let (pos, word) = w[k];
+            let prev = if k > 0 { w[k - 1].1 } else { "" };
+            let next = w.get(k + 1).map_or("", |x| x.1);
+            let rest = code[pos + word.len()..].trim_start();
+            if ["struct", "enum", "union", "trait", "type"].contains(&word)
+                && !home
+                && camel_words(next).iter().any(|cw| AST_WORDS.contains(&cw.as_str()))
+                && !ex.names.contains(&(path.as_str(), next))
+            {
+                flag(n, "ast-type-outside-ir");
+            }
+            if word == "fn" && !home {
+                let parts: Vec<&str> = next.split('_').collect();
+                if parts.iter().any(|p| BUILD_VERBS.contains(p)) && parts.iter().any(|p| BUILD_NOUNS.contains(p)) {
+                    flag(n, "constraint-builder-fn");
+                }
+                let ret = return_type(&lines, n).unwrap_or_default();
+                let doc = preceding_doc(&lines, n);
+                if (ret == "Ext5" || ret == "Fp")
+                    && (parts.iter().any(|p| POLY_NAME_WORDS.contains(p)) || POLY_DOC_WORDS.iter().any(|d| doc.contains(d)))
+                {
+                    flag(n, "hand-written-constraint-polynomial");
                 }
             }
-            if ir.len() == before {
-                break;
+            // The IR's types are structs: `PlanChoice::Table` is a variant of another type.
+            let variant = code[..pos].strip_suffix("::").is_some_and(|b| {
+                words_of(b).last().is_some_and(|(p, x)| p + x.len() == b.len() && x.starts_with(|c: char| c.is_uppercase()))
+            });
+            if !home && !variant && ir.iter().any(|t| t == word) {
+                // A return type (`-> &'a X {`) names the type, it does not build one.
+                let before = &code[..pos];
+                let in_return_type = before.rfind("->").is_some_and(|r| !before[r..].contains(['{', '=', ';']));
+                let decl = ["struct", "enum", "impl", "for", "union", "trait"].contains(&prev) || in_return_type;
+                let ctor = (rest.starts_with('{') || rest.starts_with('(')) && !decl;
+                let path_use = rest.starts_with("::")
+                    && !(word == "PiopDescriptor"
+                        && rest.starts_with("::from_canonical_dcbor"));
+                if ctor || path_use {
+                    flag(n, "ir-constructed-outside-loader");
+                }
+            }
+            if word == "impl" {
+                let tail = &code[pos..];
+                let builds = ["Default", "Clone", "From", "TryFrom", "FromStr", "Deserialize"]
+                    .iter()
+                    .any(|tr| words_of(tail).iter().any(|(_, x)| x == tr));
+                let target = tail.rsplit_once(" for ").map(|(_, t)| t.trim().trim_end_matches('{').trim());
+                if builds && target.is_some_and(|t| ir.iter().any(|x| x == words_of(t).first().map_or("", |w| w.1))) {
+                    flag(n, "ir-builder-impl");
+                }
+            }
+            if word == "transmute" && !transmute_ok {
+                flag(n, "transmute");
+            }
+        }
+        if home {
+            if code.contains("#[derive(") && (code.contains("Default") || code.contains("Clone")) {
+                let decl = lines[n + 1..].iter().map(|l| l.code.trim()).find(|c| !c.is_empty() && !c.starts_with("#["));
+                if decl.is_some_and(|d| d.contains("struct ") || (d.starts_with("enum ") && !d.starts_with("pub"))) {
+                    flag(n, "ir-derives-builder");
+                }
+            }
+            let t = code.trim();
+            if t.starts_with("pub struct ") && t.ends_with('{') {
+                in_pub_struct = true;
+            } else if in_pub_struct && t.starts_with('}') {
+                in_pub_struct = false;
+            } else if in_pub_struct && t.starts_with("pub") {
+                flag(n, "ir-public-field");
+            }
+            if t.starts_with("pub struct ") && t.contains("(pub") {
+                flag(n, "ir-public-field");
+            }
+            if words_of(code).iter().any(|(_, x)| *x == "fn")
+                && t.starts_with("pub")
+                && !code.contains("fn from_canonical_dcbor")
+            {
+                let ret = return_type(&lines, n).unwrap_or_default();
+                let by_value = words_of(&ret).iter().any(|(p, x)| {
+                    (*x == "Self" || ir.iter().any(|t| t == x)) && !ret[..*p].trim_end().trim_end_matches(['[', '(']).ends_with('&')
+                });
+                if by_value {
+                    flag(n, "ir-public-constructor");
+                }
             }
         }
         if !home {
-            for (name, line, rule) in shaped_items(&items(&toks), &ctx) {
-                if !ex.values.contains(&(path.as_str(), name.as_str())) {
-                    flag(line, rule);
+            for s in &line.strs {
+                let s = &s.replace("\\\"", "\"");
+                let key = DESCRIPTOR_KEYS.iter().any(|k| s == k || s.contains(&format!("\"{k}\"")));
+                if key || DESCRIPTOR_OPS.iter().any(|op| s.contains(op)) {
+                    flag(n, "descriptor-json-in-rust");
                 }
-            }
-            shaped_code(&toks, &ctx, &seen, &mut flag);
-        }
-        if !home && file_code.contains("from_canonical_dcbor") {
-            // A `Cbor::Map(..)`/`Cbor::Array(..)` value expression (not a pattern) in a file that
-            // loads descriptors: a descriptor assembled in Rust.
-            let mut cbor = vec!["Cbor".to_string()];
-            for k in 1..toks.len() {
-                if let Some(n) = toks.get(k + 1).filter(|_| toks[k].s == "as" && toks[k - 1].s == "Cbor") {
-                    cbor.push(n.s.clone());
-                }
-            }
-            let builds = (0..toks.len()).any(|k| {
-                let ctor = cbor.contains(&toks[k].s)
-                    && toks.get(k + 1).is_some_and(|x| x.s == "::")
-                    && toks.get(k + 2).is_some_and(|x| ["Map", "Array", "Text", "Uint", "Bytes"].contains(&x.s.as_str()))
-                    && toks.get(k + 3).is_some_and(|x| x.s == "(");
-                if !ctor {
-                    return false;
-                }
-                let after = close(&toks, k + 3);
-                let next = toks.get(after).map_or("", |x| x.s.as_str());
-                let next2 = toks.get(after + 1).map_or("", |x| x.s.as_str());
-                let pattern = next == "=>" || next == "|" || next == "else" || (next == "=" && next2 != "=")
-                    || (k > 0 && ["let", "|"].contains(&toks[k - 1].s.as_str()));
-                !pattern
-            });
-            if builds {
-                flag(0, "descriptor-dcbor-built-in-rust");
             }
         }
-        let mut in_pub_struct = false;
-        for (n, line) in lines.iter().enumerate() {
-            let code = line.code.as_str();
-            let w = words_of(code);
-            for k in 0..w.len() {
-                let (pos, word) = w[k];
-                let prev = if k > 0 { w[k - 1].1 } else { "" };
-                let next = w.get(k + 1).map_or("", |x| x.1);
-                let rest = code[pos + word.len()..].trim_start();
-                if ["struct", "enum", "union", "trait", "type"].contains(&word)
-                    && !home
-                    && camel_words(next).iter().any(|cw| AST_WORDS.contains(&cw.as_str()))
-                {
-                    flag(n, "ast-type-outside-ir");
-                }
-                if word == "fn" && !home {
-                    let parts: Vec<&str> = next.split('_').collect();
-                    if parts.iter().any(|p| BUILD_VERBS.contains(p)) && parts.iter().any(|p| BUILD_NOUNS.contains(p)) {
-                        flag(n, "constraint-builder-fn");
-                    }
-                    let ret = return_type(&lines, n).unwrap_or_default();
-                    let doc = preceding_doc(&lines, n);
-                    if (ret == "Ext5" || ret == "Fp")
-                        && (parts.iter().any(|p| POLY_NAME_WORDS.contains(p)) || POLY_DOC_WORDS.iter().any(|d| doc.contains(d)))
-                    {
-                        flag(n, "hand-written-constraint-polynomial");
-                    }
-                }
-                if !home && ir.iter().any(|t| t == word) {
-                    // A return type (`-> &'a X {`) names the type, it does not build one.
-                    let before = &code[..pos];
-                    let in_return_type = before.rfind("->").is_some_and(|r| !before[r..].contains(['{', '=', ';']));
-                    let decl = ["struct", "enum", "impl", "for", "union", "trait"].contains(&prev) || in_return_type;
-                    let ctor = (rest.starts_with('{') || rest.starts_with('(')) && !decl;
-                    let path_use = rest.starts_with("::")
-                        && !(word == "PiopDescriptor"
-                            && rest.starts_with("::from_canonical_dcbor"));
-                    if ctor || path_use {
-                        flag(n, "ir-constructed-outside-loader");
-                    }
-                }
-                if word == "impl" {
-                    let tail = &code[pos..];
-                    let builds = ["Default", "Clone", "From", "TryFrom", "FromStr", "Deserialize"]
-                        .iter()
-                        .any(|tr| words_of(tail).iter().any(|(_, x)| x == tr));
-                    let target = tail.rsplit_once(" for ").map(|(_, t)| t.trim().trim_end_matches('{').trim());
-                    if builds && target.is_some_and(|t| ir.iter().any(|x| x == words_of(t).first().map_or("", |w| w.1))) {
-                        flag(n, "ir-builder-impl");
-                    }
-                }
-                if word == "transmute" && !transmute_ok {
-                    flag(n, "transmute");
-                }
-            }
-            if home {
-                if code.contains("#[derive(") && (code.contains("Default") || code.contains("Clone")) {
-                    let decl = lines[n + 1..].iter().map(|l| l.code.trim()).find(|c| !c.is_empty() && !c.starts_with("#["));
-                    if decl.is_some_and(|d| d.contains("struct ") || (d.starts_with("enum ") && !d.starts_with("pub"))) {
-                        flag(n, "ir-derives-builder");
-                    }
-                }
-                let t = code.trim();
-                if t.starts_with("pub struct ") && t.ends_with('{') {
-                    in_pub_struct = true;
-                } else if in_pub_struct && t.starts_with('}') {
-                    in_pub_struct = false;
-                } else if in_pub_struct && t.starts_with("pub") {
-                    flag(n, "ir-public-field");
-                }
-                if t.starts_with("pub struct ") && t.contains("(pub") {
-                    flag(n, "ir-public-field");
-                }
-                if words_of(code).iter().any(|(_, x)| *x == "fn")
-                    && t.starts_with("pub")
-                    && !code.contains("fn from_canonical_dcbor")
-                {
-                    let ret = return_type(&lines, n).unwrap_or_default();
-                    let by_value = words_of(&ret).iter().any(|(p, x)| {
-                        (*x == "Self" || ir.iter().any(|t| t == x)) && !ret[..*p].trim_end().trim_end_matches(['[', '(']).ends_with('&')
-                    });
-                    if by_value {
-                        flag(n, "ir-public-constructor");
-                    }
-                }
-            }
-            if !home {
-                for s in &line.strs {
-                    let s = &s.replace("\\\"", "\"");
-                    let key = DESCRIPTOR_KEYS.iter().any(|k| s == k || s.contains(&format!("\"{k}\"")));
-                    if key || DESCRIPTOR_OPS.iter().any(|op| s.contains(op)) {
-                        flag(n, "descriptor-json-in-rust");
-                    }
-                }
-            }
-            let reads = ["include_bytes", "include_str", "read", "read_to_string"].iter().any(|r| {
-                w.iter().any(|(p, x)| x == r && code[p + x.len()..].trim_start().starts_with(['!', '(']))
-            });
-            let descriptor_path = line
-                .strs
+        let reads = ["include_bytes", "include_str", "read", "read_to_string"].iter().any(|r| {
+            w.iter().any(|(p, x)| x == r && code[p + x.len()..].trim_start().starts_with(['!', '(']))
+        });
+        let named: Vec<String> = paths_read(lines, n)
+            .into_iter()
+            .filter(|s| s.ends_with(".json") || s.ends_with(".cbor") || s.contains("descriptors/"))
+            .collect();
+        let descriptor_path = !named.is_empty();
+        let captured = |s: &String| ex.captures.iter().any(|(p, end)| p == path && s.ends_with(end));
+        if reads && !named.iter().all(|s| emitted(path, s) || captured(s)) {
+            let lo = n.saturating_sub(4);
+            let pinned = lines[lo..lines.len().min(n + 5)]
                 .iter()
-                .any(|s| s.ends_with(".json") || s.ends_with(".cbor") || s.contains("descriptors/"));
-            if reads && descriptor_path {
-                let lo = n.saturating_sub(4);
-                let pinned = lines[lo..lines.len().min(n + 5)]
-                    .iter()
-                    .any(|l| l.strs.iter().any(|s| s.len() == 64 && s.bytes().all(|c| c.is_ascii_hexdigit())));
-                if !pinned {
-                    flag(n, "unpinned-descriptor-include");
-                }
+                .any(|l| l.strs.iter().any(|s| s.len() == 64 && s.bytes().all(|c| c.is_ascii_hexdigit())));
+            if !pinned {
+                flag(n, "unpinned-descriptor-include");
             }
-            let writes = ["write", "create"].iter().any(|r| w.iter().any(|(_, x)| x == r));
-            if writes && descriptor_path {
-                flag(n, "descriptor-written-from-rust");
-            }
-            if !home
-                && path != "dsig-field/src/keccak.rs"
-                && w.iter().any(|(_, x)| {
-                    matches!(
-                        *x,
-                        "PIN_DOMAIN"
-                            | "DCBOR_PIN_DOMAIN"
-                            | "IR_CACHE_PIN_DOMAIN"
-                            | "DOMAIN_DESCRIPTOR_PIN"
-                            | "DOMAIN_DESCRIPTOR_DCBOR_PIN"
-                            | "DOMAIN_DESCRIPTOR_IR_CACHE"
-                    )
-                })
-            {
-                flag(n, "pin-recomputed");
-            }
-            if !home
-                && file_code.contains("from_canonical_dcbor")
-                && w.iter().any(|(p, x)| {
-                    (*x == "concat" || *x == "format") && code[p + x.len()..].trim_start().starts_with('!')
-                })
-            {
-                flag(n, "descriptor-json-in-rust");
-            }
+        }
+        let writes = ["write", "create"].iter().any(|r| w.iter().any(|(_, x)| x == r));
+        if writes && descriptor_path {
+            flag(n, "descriptor-written-from-rust");
+        }
+        if !home
+            && path != "dsig-field/src/keccak.rs"
+            && w.iter().any(|(_, x)| {
+                matches!(
+                    *x,
+                    "PIN_DOMAIN"
+                        | "DCBOR_PIN_DOMAIN"
+                        | "IR_CACHE_PIN_DOMAIN"
+                        | "DOMAIN_DESCRIPTOR_PIN"
+                        | "DOMAIN_DESCRIPTOR_DCBOR_PIN"
+                        | "DOMAIN_DESCRIPTOR_IR_CACHE"
+                )
+            })
+        {
+            flag(n, "pin-recomputed");
         }
         if !home
             && file_code.contains("from_canonical_dcbor")
-            && words_of(&file_code).iter().any(|(_, x)| {
-                let x = x.to_ascii_lowercase().replace('_', "");
-                x == "0x21" || x == "0x21u8" || x == "33u8" || x == "0x25" || x == "0x25u8" || x == "37u8"
+            && w.iter().any(|(p, x)| {
+                (*x == "concat" || *x == "format") && code[p + x.len()..].trim_start().starts_with('!')
             })
         {
-            flag(0, "pin-recomputed");
+            flag(n, "descriptor-json-in-rust");
         }
     }
-    out
+    if !home
+        && file_code.contains("from_canonical_dcbor")
+        && words_of(&file_code).iter().any(|(_, x)| {
+            let x = x.to_ascii_lowercase().replace('_', "");
+            x == "0x21" || x == "0x21u8" || x == "33u8" || x == "0x25" || x == "0x25u8" || x == "37u8"
+        })
+    {
+        flag(0, "pin-recomputed");
+    }
 }
 
 fn crates_dir() -> PathBuf {
@@ -2009,10 +2350,13 @@ fn collect(dir: &Path, root: &Path, out: &mut Vec<(String, String)>) {
 }
 
 fn tree() -> Vec<(String, String)> {
-    let root = crates_dir();
-    let mut files = Vec::new();
-    collect(&root, &root, &mut files);
-    files
+    static TREE: LazyLock<Vec<(String, String)>> = LazyLock::new(|| {
+        let root = crates_dir();
+        let mut files = Vec::new();
+        collect(&root, &root, &mut files);
+        files
+    });
+    TREE.clone()
 }
 
 fn show(v: &[Violation]) -> String {
@@ -2023,7 +2367,7 @@ fn show(v: &[Violation]) -> String {
 fn the_tree_passes_the_gate() {
     let files = tree();
     assert!(files.iter().any(|(p, _)| p == "dsig-piop/src/ir.rs"));
-    let v = law1_violations(scan(&files));
+    let v = law1_violations(&files, scan(&files));
     assert!(v.is_empty(), "Law #1 violations:\n{}", show(&v));
 }
 
@@ -2033,12 +2377,17 @@ fn the_tree_passes_the_gate() {
 fn open_moves_are_still_open() {
     let files = tree();
     let v = scan(&files);
-    let paths: Vec<&str> = OPEN_MOVES.iter().map(|(p, _, _)| *p).collect();
+    let paths: Vec<&str> = OPEN_MOVES.iter().map(|(p, ..)| *p).collect();
     assert_sorted_exact(&paths, &files, "OPEN_MOVES");
     let mut report = Vec::new();
     let mut wrong = Vec::new();
-    for (p, pinned, row) in OPEN_MOVES {
-        let n = v.iter().filter(|x| x.path == *p && AUTHORING_RULES.contains(&x.rule)).count();
+    for entry in OPEN_MOVES {
+        let (p, items, pinned, row) = entry;
+        let n = v.iter().filter(|x| in_open_move(&files, entry, x)).count();
+        for item in *items {
+            let alone = (*p, &[*item][..], 0, *row);
+            assert!(v.iter().any(|x| in_open_move(&files, &alone, x)), "{p} {item} ({row}) is in OPEN_MOVES but authors nothing the gate sees");
+        }
         assert!(n > 0, "{p} ({row}) is in OPEN_MOVES but authors nothing the gate sees: delete the entry");
         report.push(format!("  {p}: {n} authoring sites ({row})"));
         if n != *pinned {
@@ -2076,16 +2425,47 @@ fn assert_sorted_exact(paths: &[&str], files: &[(String, String)], what: &str) {
     }
 }
 
-/// What dropping one exemption adds to the real scan.
-fn added(files: &[(String, String)], base: &[Violation], ex: &Exempt) -> Vec<Violation> {
-    scan_with(files, ex).into_iter().filter(|v| !base.contains(v)).collect()
+/// The real tree, scanned with one exemption less at a time.
+struct Without {
+    files: Vec<(String, String)>,
+    world: World,
+    base: Vec<Violation>,
+}
+
+impl Without {
+    /// For each entry of the list that `list` picks: `check(entry, what dropping it adds to the
+    /// real scan)`. An entry is of one file, and the scan of another does not see it
+    /// ([`Exempt::of`]), so that file is scanned again.
+    fn each<T>(
+        &self,
+        list: impl for<'e> Fn(&'e mut Exempt<'static>) -> &'e mut Vec<T>,
+        file: impl Fn(&T) -> &'static str,
+        check: impl Fn(T, Vec<Violation>),
+    ) {
+        for k in 0..list(&mut Exempt::real()).len() {
+            let mut ex = Exempt::real();
+            let entry = list(&mut ex).remove(k);
+            let path = file(&entry).to_string();
+            let mut v = Vec::new();
+            scan_file(&path, self.text(&path), &self.world, &ex.of(&path), &mut v);
+            v.retain(|x| !self.base.contains(x));
+            check(entry, v);
+        }
+    }
+
+    fn text(&self, path: &str) -> &str {
+        &self.files.iter().find(|(f, _)| f == path).unwrap().1
+    }
 }
 
 #[test]
 fn allowlist_entries_exist_are_exact_and_each_is_needed() {
     let files = tree();
     let real = Exempt::real();
-    let base = scan_with(&files, &real);
+    let world = World::of(&files, &real);
+    let base = scan_in(&files, &world, &real);
+    let without = Without { files: files.clone(), world, base };
+    let base = &without.base;
     let allow_paths: Vec<&str> = AUTHORING_ALLOWLIST.iter().map(|(p, _, _)| *p).collect();
     assert_sorted_exact(&allow_paths, &files, "AUTHORING_ALLOWLIST");
     assert_sorted_exact(&real.ffi_transmute, &files, "FFI_TRANSMUTE_ALLOWLIST");
@@ -2113,8 +2493,9 @@ fn allowlist_entries_exist_are_exact_and_each_is_needed() {
         }
         assert!(!TAPE_HOME.iter().any(|(q, _, _)| q == p), "{p} is in TAPE_HOME and SCOPED_HOMES");
         let (_, text) = files.iter().find(|(f, _)| f == p).unwrap();
-        let toks = tokens(&lex(text));
-        let its = tape_items(&toks);
+        let source = lexed(text);
+        let toks = &source.toks[..];
+        let its = source.items();
         // Every type an entry allows is named by one of its items.
         for ty in &tys {
             let named = its
@@ -2133,29 +2514,27 @@ fn allowlist_entries_exist_are_exact_and_each_is_needed() {
     // that entry may build has a method of the same name, and dropping it adds violations.
     let krates: Vec<&str> = SCOPED_HOMES.iter().map(|(p, _, _, _, _)| p.split('/').next().unwrap_or("")).collect();
     let ctors = ctor_methods(&files, &krates);
-    for (k, (p, tm, _)) in SCOPED_COLLISIONS.iter().enumerate() {
+    for (p, tm, _) in SCOPED_COLLISIONS {
         let (ty, m) = tm.split_once("::").unwrap();
         let real_collision = SCOPED_HOMES.iter().filter(|e| e.0 == *p).any(|(_, _, builds, _, _)| {
             ctors.iter().any(|(t, n, held)| t == ty && n == m && held.iter().any(|r| !builds.contains(&r.as_str())))
                 && ctors.iter().any(|(t, n, _)| n == m && builds.contains(&t.as_str()))
         });
         assert!(real_collision, "{p} {tm} is not a constructor colliding with a method of a type the file may build");
-        let mut ex = real.clone();
-        ex.collisions.remove(k);
-        let v = added(&files, &base, &ex);
-        assert!(!v.is_empty() && v.iter().all(|x| x.path == *p), "{p} {tm} is listed but not needed, or reaches other files: {v:?}");
     }
+    without.each(
+        |ex| &mut ex.collisions,
+        |e| e.0,
+        |(p, tm), v| assert!(!v.is_empty() && v.iter().all(|x| x.path == p), "{p} {tm} is listed but not needed, or reaches other files: {v:?}"),
+    );
     assert!(!base.iter().any(|v| v.rule == "scoped-home-foreign-type"), "{:?}", base.iter().filter(|v| v.rule == "scoped-home-foreign-type").collect::<Vec<_>>());
     // A tape-home item waives only the authoring rules, only inside that item, and each needs
     // it: dropping one must add violations, all inside the item.
-    for k in 0..real.tape_home.len() {
-        let mut ex = real.clone();
-        let (path, item) = ex.tape_home.remove(k);
-        let v = added(&files, &base, &ex);
+    without.each(|ex| &mut ex.tape_home, |e| e.0, |(path, item), v| {
         assert!(!v.is_empty(), "{path}::{item} is a tape-home item but needs no exemption");
-        let (_, text) = files.iter().find(|(f, _)| f == path).unwrap();
+        let text = without.text(path);
         let ranges: Vec<(usize, usize)> =
-            tape_items(&tokens(&lex(text))).into_iter().filter(|(n, _, _)| n == item).map(|(_, a, b)| (a, b)).collect();
+            lexed(text).items().iter().cloned().filter(|(n, _, _)| n == item).map(|(_, a, b)| (a, b)).collect();
         // A name shared by two items (a second impl's method on the same type, an item that
         // reuses an allowlisted name in the same scope) would inherit the waiver: refuse it.
         assert_eq!(ranges.len(), 1, "{path}::{item} names {} items; a tape-home item must be unique", ranges.len());
@@ -2163,7 +2542,7 @@ fn allowlist_entries_exist_are_exact_and_each_is_needed() {
             v.iter().all(|x| x.path == path && AUTHORING_RULES.contains(&x.rule) && ranges.iter().any(|&(a, b)| a < x.line && x.line <= b + 1)),
             "{path}::{item} tape-home exemption reaches outside the item: {v:?}"
         );
-    }
+    });
     for p in IR_HOME {
         assert!(files.iter().any(|(f, _)| f == p), "{p} does not exist");
     }
@@ -2171,67 +2550,74 @@ fn allowlist_entries_exist_are_exact_and_each_is_needed() {
     // dead weight and none covers more than itself.
     // An authoring entry waives exactly the named functions: dropping one function must add
     // violations, all inside that function.
-    for k in 0..real.authoring.len() {
-        let mut ex = real.clone();
-        let (path, func) = ex.authoring.remove(k);
-        let v = added(&files, &base, &ex);
+    without.each(|ex| &mut ex.authoring, |e| e.0, |(path, func), v| {
         assert!(!v.is_empty(), "{path}::{func} is on the allowlist but needs no exemption");
-        let (_, text) = files.iter().find(|(f, _)| f == path).unwrap();
+        let text = without.text(path);
         let ranges: Vec<(usize, usize)> =
-            fn_ranges(&tokens(&lex(text))).into_iter().filter(|(n, _, _)| n == func).map(|(_, a, b)| (a, b)).collect();
+            authoring_ranges(&lexed(text)).into_iter().filter(|(n, _, _)| n == func).map(|(_, a, b)| (a, b)).collect();
         assert!(
             v.iter().all(|x| x.path == path && AUTHORING_RULES.contains(&x.rule) && ranges.iter().any(|&(a, b)| a < x.line && x.line <= b + 1)),
             "{path}::{func} exemption reaches outside the function: {v:?}"
         );
-    }
-    for k in 0..real.ffi_transmute.len() {
-        let mut ex = real.clone();
-        let removed = ex.ffi_transmute.remove(k);
-        let v = added(&files, &base, &ex);
+    });
+    without.each(|ex| &mut ex.ffi_transmute, |e| e, |removed, v| {
         assert!(!v.is_empty(), "{removed} is on the FFI allowlist but needs no exemption");
         assert!(v.iter().all(|x| x.path == removed && x.rule == "transmute"), "{removed} exemption hides others: {v:?}");
-    }
+    });
     let recomp_paths: Vec<&str> = RECOMPILE_CHECK_ALLOWLIST.iter().map(|(p, _, _)| *p).collect();
     assert_sorted_exact(&recomp_paths, &files, "RECOMPILE_CHECK_ALLOWLIST");
-    for k in 0..real.recompile_check.len() {
-        let mut ex = real.clone();
-        let (path, func) = ex.recompile_check.remove(k);
-        let v = added(&files, &base, &ex);
+    without.each(|ex| &mut ex.recompile_check, |e| e.0, |(path, func), v| {
         assert!(!v.is_empty(), "{path}::{func} is on RECOMPILE_CHECK_ALLOWLIST but needs no exemption");
-        let (_, text) = files.iter().find(|(f, _)| f == path).unwrap();
+        let text = without.text(path);
         let ranges: Vec<(usize, usize)> =
-            fn_ranges(&tokens(&lex(text))).into_iter().filter(|(n, _, _)| n == func).map(|(_, a, b)| (a, b)).collect();
+            fn_ranges(&lexed(text).toks).into_iter().filter(|(n, _, _)| n == func).map(|(_, a, b)| (a, b)).collect();
         assert!(
             v.iter().all(|x| x.path == path && x.rule == "descriptor-json-in-rust" && ranges.iter().any(|&(a, b)| a < x.line && x.line <= b + 1)),
             "{path}::{func} recompile-check exemption reaches outside the function or hides other rules: {v:?}"
         );
-    }
+    });
     // A fixture entry waives only lines inside that file's `#[cfg(test)]` modules.
-    for k in 0..real.fixtures.len() {
-        let mut ex = real.clone();
-        let removed = ex.fixtures.remove(k);
-        let v = added(&files, &base, &ex);
+    without.each(|ex| &mut ex.fixtures, |e| e, |removed, v| {
         assert!(!v.is_empty(), "{removed} is an engine fixture but needs no exemption");
-        let (_, text) = files.iter().find(|(f, _)| f == removed).unwrap();
-        let mods = test_modules(&tokens(&lex(text)));
+        let text = without.text(removed);
+        let mods = test_modules(&lexed(text).toks);
         assert!(
             v.iter().all(|x| x.path == removed && mods.iter().any(|&(a, b)| a < x.line && x.line <= b + 1)),
             "{removed} fixture exemption reaches outside its test modules: {v:?}"
         );
-    }
+    });
     // A value type is exempt as one (file, type) pair; dropping it flags the type itself (and,
     // through propagation, whatever holds or returns it).
     for k in 0..real.values.len() {
         let mut ex = real.clone();
         let (removed, ty) = ex.values.remove(k);
-        let v = added(&files, &base, &ex);
-        let (_, text) = files.iter().find(|(f, _)| f == removed).unwrap();
-        let at: Vec<usize> = fn_ranges(&tokens(&lex(text))).into_iter().filter(|(n, _, _)| n == ty).map(|(_, a, _)| a + 1).collect();
+        let v = scan_with(&files, &ex);
+        let text = without.text(removed);
+        let at: Vec<usize> = fn_ranges(&lexed(text).toks).into_iter().filter(|(n, _, _)| n == ty).map(|(_, a, _)| a + 1).collect();
         assert!(
-            v.iter().any(|x| x.path == removed && x.rule == "recursive-expression-type" && at.contains(&x.line)),
+            v.iter().any(|x| x.path == removed && ["recursive-expression-type", "index-arena-expression-type"].contains(&x.rule) && at.contains(&x.line)),
             "{removed}::{ty} is a value type but is not constraint-shaped: {v:?}"
         );
     }
+    // A name or a capture is waived for one type, or one path, of one file.
+    for (what, list) in [("NAMED_OTHERWISE", &real.names), ("CAPTURES", &real.captures)] {
+        assert!(list.windows(2).all(|w| w[0] < w[1]), "{what} must be sorted and duplicate-free");
+    }
+    without.each(|ex| &mut ex.names, |e| e.0, |(path, ty), v| {
+        assert!(!v.is_empty(), "{path} {ty} is in NAMED_OTHERWISE but needs no exemption");
+        let named = |x: &Violation| {
+            let line = &lexed(without.text(path)).lines[x.line - 1].code;
+            x.path == path && x.rule == "ast-type-outside-ir" && words_of(line).iter().any(|w| w.1 == ty)
+        };
+        assert!(v.iter().all(named), "{path} {ty} hides others: {v:?}");
+    });
+    without.each(|ex| &mut ex.captures, |e| e.0, |(path, end), v| {
+        assert!(!v.is_empty(), "{path} {end} is in CAPTURES but needs no exemption");
+        assert!(v.iter().all(|x| x.path == path && x.rule == "unpinned-descriptor-include"), "{path} {end} hides others: {v:?}");
+        assert!(end.ends_with(".json") && !end.contains("descriptors/"), "{end} is not a capture");
+        let file = crates_dir().join("../..").join(end);
+        assert!(file.is_file(), "{end} does not exist");
+    });
     assert_eq!(
         one("dsig-vulkan/src/ffi.rs", "use dsig_field::keccak::DOMAIN_DESCRIPTOR_DCBOR_PIN;"),
         ["pin-recomputed"],
@@ -2258,7 +2644,10 @@ fn one_at(path: &str, src: &str) -> Vec<(usize, &'static str)> {
             .into_iter()
             .filter(|(p, _)| p != path && (IR_HOME.contains(&p.as_str()) || context.iter().any(|c| p.starts_with(c)))),
     );
-    scan(&files).into_iter().filter(|v| v.path == path).map(|v| (v.line, v.rule)).collect()
+    let ex = Exempt::real();
+    let mut out = Vec::new();
+    scan_file(&files[0].0, &files[0].1, &World::of(&files, &ex), &ex.of(path), &mut out);
+    out.into_iter().map(|v| (v.line, v.rule)).collect()
 }
 
 const APP: &str = "dsig-agg/src/planted.rs";
@@ -2298,6 +2687,45 @@ fn planted_violations_fire() {
     ];
     for (src, rule) in cases {
         assert!(one(APP, src).contains(rule), "{rule} did not fire on {src:?}: {:?}", one(APP, src));
+    }
+}
+
+/// An include passes when a job of `scripts/artifacts.tsv` writes the file, or its hash is beside
+/// it; a name that is one letter off, or one of a macro's names, does not.
+#[test]
+fn an_include_is_written_by_a_job_or_pinned() {
+    let rule = "unpinned-descriptor-include";
+    let declared = "const A: &[u8] = include_bytes!(\"../descriptors/guardrail_turn.slbc\");\n";
+    let undeclared = "const B: &[u8] = include_bytes!(\"../descriptors/guardrail_turns.slbc\");\n";
+    assert_eq!(one(APP, declared), Vec::<&str>::new());
+    assert_eq!(one_at(APP, &format!("{declared}{undeclared}")), [(2, rule)]);
+    let pin = "const PIN: &str = \"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\";\n";
+    assert_eq!(one(APP, &format!("{undeclared}{pin}")), Vec::<&str>::new());
+    // The file is found from where the include stands, not by its name alone.
+    assert_eq!(one("dsig-agg/src/deep/planted.rs", declared), [rule]);
+    let by_macro = |uses: &str| {
+        format!("macro_rules! gate {{\n    ($name:literal) => {{\n        include_bytes!(concat!(\"../descriptors/\", $name, \".slbc\"))\n    }};\n}}\n{uses}")
+    };
+    let both = "fn f() { gate!(\"guardrail_turn\"); }\nfn g() { gate!(\"guardrail_genesis\"); }\n";
+    assert_eq!(one(APP, &by_macro(both)), Vec::<&str>::new());
+    assert_eq!(one_at(APP, &by_macro(&both.replace("genesis", "genesys"))), [(3, rule)]);
+    assert_eq!(one_at(APP, &by_macro("")), [(3, rule)]);
+    // A capture is one path of one file.
+    let (path, end, _) = CAPTURES[0];
+    let read = format!("fn f() {{ std::fs::read_to_string(root.join(\"{end}\")); }}");
+    assert_eq!(one(path, &read), Vec::<&str>::new());
+    assert_eq!(one(APP, &read), [rule]);
+}
+
+/// A crate's own `Table` is not the IR's, unless the crate can also mean the IR's.
+#[test]
+fn a_crates_own_name_is_not_the_irs() {
+    let rule = "ir-constructed-outside-loader";
+    let own = "enum Plan { Table(u64), Free }\nstruct Column { last: u64 }\nfn f() { let p = (Plan::Table(1), Column { last: 0 }); }\n";
+    assert_eq!(one(APP, own), Vec::<&str>::new());
+    assert_eq!(one_at(APP, &format!("{own}fn g() {{ let t = BusTerm {{ n: 1 }}; }}")), [(4, rule)]);
+    for import in ["use dsig_piop::ir::Column;", "use dsig_piop::ir::*;", "use dsig_piop as p;"] {
+        assert!(one_at(APP, &format!("{own}{import}")).contains(&(3, rule)), "{import}");
     }
 }
 
@@ -2343,7 +2771,15 @@ fn planted_scoped_home_violations_fire() {
     let path = "dsig-hypergraph/src/open_hypergraph.rs";
     let real = tree().into_iter().find(|(p, _)| p == path).unwrap().1;
     let real_v = one_at(path, &real);
-    assert!(!real_v.iter().any(|x| AUTHORING_RULES.contains(&x.1) || x.1 == "scoped-home-foreign-type"), "{real_v:?}");
+    let moves = [(path.to_string(), real.clone())];
+    let excused = |x: &(usize, &'static str)| {
+        let v = Violation { path: path.to_string(), line: x.0, rule: x.1 };
+        OPEN_MOVES.iter().any(|m| in_open_move(&moves, m, &v))
+    };
+    assert!(
+        !real_v.iter().any(|x| (AUTHORING_RULES.contains(&x.1) && !excused(x)) || x.1 == "scoped-home-foreign-type"),
+        "{real_v:?}"
+    );
     let base = real.lines().count();
     let appended: &[(&str, &str)] = &[
         ("pub fn forged_square() -> OpenHypergraph {\n    OpenHypergraph::singleton(Op::Mul, &[])\n}", "returns-constraint-value"),
@@ -2362,13 +2798,21 @@ fn planted_scoped_home_violations_fire() {
     let at = planted.lines().position(|l| l == line).unwrap() + 1;
     let v = one_at(path, &planted);
     assert!(v.contains(&(at, "scoped-home-foreign-type")), "{line}: {v:?}");
-    assert!(v.iter().any(|x| AUTHORING_RULES.contains(&x.1)), "{line}: the IR operation kept its exemption: {v:?}");
+    assert!(v.iter().any(|x| AUTHORING_RULES.contains(&x.1) && x.0 >= at && x.0 < at + 20), "{line}: the IR operation kept its exemption: {v:?}");
 
     // The weld's Region IR and translators.
     let path = "dsig-hypergraph/src/pancake_catena_weld.rs";
     let real = tree().into_iter().find(|(p, _)| p == path).unwrap().1;
     let real_v = one_at(path, &real);
-    assert!(!real_v.iter().any(|x| AUTHORING_RULES.contains(&x.1) || x.1 == "scoped-home-foreign-type"), "{real_v:?}");
+    let moves = [(path.to_string(), real.clone())];
+    let excused = |x: &(usize, &'static str)| {
+        let v = Violation { path: path.to_string(), line: x.0, rule: x.1 };
+        OPEN_MOVES.iter().any(|m| in_open_move(&moves, m, &v))
+    };
+    assert!(
+        !real_v.iter().any(|x| (AUTHORING_RULES.contains(&x.1) && !excused(x)) || x.1 == "scoped-home-foreign-type"),
+        "{real_v:?}"
+    );
     let base = real.lines().count();
     let appended: &[(&str, &str)] = &[
         ("pub fn forged_identity() -> OpenHypergraph {\n    OpenHypergraph::identity(&[Sort::Field])\n}", "returns-constraint-value"),
@@ -2529,6 +2973,8 @@ fn shape_checks_bite_where_names_do_not() {
         ("type Ix = u32;\nenum Node { K(Fp), Plus(Ix, Ix), Times(Ix, Ix) }", "index-arena-expression-type", 2),
         ("type Row<F> where F: Field = (Vec<(usize, F)>, Vec<(usize, F)>, Vec<(usize, F)>);", "sparse-row-type", 1),
         ("use dsig_hypergraph::open_hypergraph::OpenHypergraph as G;\nfn fresh() -> G { todo() }", "returns-constraint-value", 2),
+        // A function's result is held, whatever its parameters are not.
+        ("struct Node { k: Fp, f: fn(u64) -> u64, kids: Vec<Node> }", "recursive-expression-type", 1),
         // A builder used locally, never crossing a signature.
         ("struct Form { t: Vec<(u32, Fp)> }\nstruct Triple { x: Form, y: Form, z: Form }\nfn go() { let r = Triple { x: f(), y: f(), z: f() }; prove(&r); }", "constructs-constraint-value", 3),
         ("use dsig_hypergraph::open_hypergraph::OpenHypergraph;\nfn go() { let h = OpenHypergraph::empty(); prove(&h); }", "constructs-constraint-value", 2),
@@ -2573,6 +3019,8 @@ fn shape_rules_spare_ordinary_code() {
         "enum Re { Set(Box<[bool; 256]>), Cat(Vec<Re>), Alt(Vec<Re>), Star(Box<Re>) }",
         // A list.
         "enum List { Nil, Cons(u64, Box<List>) }",
+        // A queue of jobs that are called with their server: it holds none.
+        "struct Server { n: u64, jobs: Vec<Box<dyn FnOnce(&mut Server) + Send>> }\nfn start() -> Server { todo() }",
         // A generic engine taking a caller's combiner, and loop-indexed products.
         "fn prove(t: Vec<Vec<Ext5>>, g: impl Fn(&[Ext5]) -> Ext5) -> Ext5 { g(&t[0]) }",
         "fn ip(a: &[Fp], b: &[Fp]) -> Fp { (0..a.len()).map(|i| a[i] * b[i]).sum() }",
