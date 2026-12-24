@@ -5,6 +5,7 @@
 //! * a [`Job`]: a spend of a shielded note (`panzk_zkvm::solana_squared::shielded_spend`);
 //! * a [`Presenting`]: what a credential shows at a venue, and nothing else of it (`solana_squared::credentials`);
 //! * a [`GatedSpend`]: a spend with what a venue asks beside it, which is a credential and that the note is innocent;
+//! * a [`ClaimJob`]: a set of a market of claims, and spends of its notes (`solana_squared::partition_split`);
 //! * [`HeldNotes`]: that notes which are held are innocent, for one reader, without saying which notes.
 //!
 //! The module is apart from the wallet's because it is large: it is loaded when a job is approved, and dropped after it. It imports
@@ -19,6 +20,21 @@ pub mod shielded_note;
 #[path = "../../../../../panzk/crates/panzk-zkvm/src/solana_squared/shielded_spend.rs"]
 #[allow(dead_code)]
 pub mod shielded_spend;
+
+/// What a market of claims comes to, as a function of the states of ledgers and chains.
+#[path = "../../../../../panzk/crates/panzk-zkvm/src/solana_squared/market_rule.rs"]
+#[allow(dead_code)]
+pub mod market_rule;
+/// Programs over the claims of several markets.
+#[path = "../../../../../panzk/crates/panzk-zkvm/src/solana_squared/portfolio.rs"]
+#[allow(dead_code)]
+pub mod portfolio;
+#[path = "../../../../../panzk/crates/panzk-zkvm/src/solana_squared/partition_key.rs"]
+#[allow(dead_code)]
+pub mod partition_key;
+#[path = "../../../../../panzk/crates/panzk-zkvm/src/solana_squared/partition_split.rs"]
+#[allow(dead_code)]
+pub mod partition_split;
 
 pub mod credentials;
 #[path = "../../../../../panzk/crates/panzk-zkvm/src/pool5_joinsplit_poi.rs"]
@@ -50,6 +66,7 @@ use credentials::{
     Admission, Credential, CredentialPolicy, GatedSpend, HeldCheck, HeldNotes, Innocence, Presentation, Presenting, Sets, admission_for_spend, context, door, door_scope,
     no_grants, present, trees,
 };
+use partition_key::ClaimJob;
 use shielded_note::{Hash, Job, wide_circuit};
 use shielded_spend::{l1_spend_key, spend_circuit};
 use uniform_blind_vc::{IssuerFreshnessPolicy, UniformBlindVcCircuit, VerificationPolicy};
@@ -77,6 +94,7 @@ pub fn prove(job: &[u8]) -> Result<Vec<u8>, String> {
     match job.first_chunk::<8>() {
         Some(Presenting::TAG) => prove_presentation(Presenting::from_bytes(job).map_err(bad)?),
         Some(GatedSpend::TAG) => prove_gated(GatedSpend::from_bytes(job).map_err(bad)?),
+        Some(ClaimJob::TAG) => prove_claims(ClaimJob::from_bytes(job).ok_or("Not a job this prover knows.")?),
         Some(HeldNotes::TAG) => prove_held(HeldNotes::from_bytes(job).map_err(bad)?),
         _ => {
             let mut job = Job::from_bytes(job).ok_or("Not a spend to prove.")?;
@@ -154,6 +172,23 @@ fn prove_gated(mut g: GatedSpend) -> Result<Vec<u8>, String> {
     })();
     wipe(&mut g.spend);
     forget(&mut g.credential);
+    answer
+}
+
+/// The split's proof, if there is a split, and then each spend.
+fn prove_claims(mut j: ClaimJob) -> Result<Vec<u8>, String> {
+    let split = |s: &partition_key::Splitting| {
+        let cms: Vec<Hash> = s.notes.iter().map(|n| n.commitment()).collect();
+        let proof = s.prove(j.profile, j.seed)?;
+        partition_split::check(&s.scope, &s.of, &cms, &proof, j.profile).map(|()| proof.to_bytes())
+    };
+    let answer = (|| {
+        let first = j.split.as_ref().map(split).transpose()?;
+        let spends = j.spends.iter().map(prove_spend).collect::<Result<Vec<_>, _>>()?;
+        Ok(framed(&first.into_iter().chain(spends).collect::<Vec<_>>()))
+    })();
+    j.seed.zeroize();
+    j.spends.iter_mut().for_each(wipe);
     answer
 }
 

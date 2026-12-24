@@ -17,6 +17,7 @@ use crate::engine::{Digest, solana_key, tx_digest};
 use crate::guardian;
 use crate::json::{Bytes, Hex, Int, Json, Num, Value, hex};
 use crate::keys::Account;
+use crate::claims;
 use crate::market;
 use crate::notes::NoteKeys;
 use crate::solana::{Message, account, base58, plain, sol, split};
@@ -130,6 +131,8 @@ pub enum Signs {
     Piece(Box<Handing>, Digest),
     /// What a credential shows at a venue: a proof says it.
     Present(Box<Showing>),
+    /// An act on a market of claims: proofs, and a signature where an account of the wallet has a part.
+    Claims(Box<claims::Plan>),
 }
 
 impl Signs {
@@ -142,6 +145,7 @@ impl Signs {
             Signs::Update(u) => u.shown(),
             Signs::Name(_, shown) | Signs::Piece(_, shown) => *shown,
             Signs::Present(p) => p.shown(),
+            Signs::Claims(p) => p.shown(),
         }
     }
 }
@@ -410,6 +414,10 @@ choice! {
         ShieldedBasket(Box<market::NoteBasket>),
         Collect(Box<market::Collect>),
         Gift(market::Gift),
+        ClaimsSplit(Box<claims::Split>),
+        ClaimsMerge(Box<claims::Merge>),
+        ClaimsRedeem(Box<claims::Redeem>),
+        ClaimsPay(Box<claims::Hand>),
         ShieldedSwap(Box<spend::Swap>),
         ShieldedExit(Box<spend::Exit>),
         ShieldedRenew(Box<spend::Renew>),
@@ -817,6 +825,10 @@ fn of_plan(mut p: Plan) -> Read {
     Read { title: p.title.into(), effects: std::mem::take(&mut p.effects), signs: Signs::Spend(Box::new(p)) }
 }
 
+fn of_claims(mut p: claims::Plan) -> Read {
+    Read { title: p.title.into(), effects: std::mem::take(&mut p.effects), signs: Signs::Claims(Box::new(p)) }
+}
+
 fn read(r: &Request, pins: &Pins, me: &Account, notes: &NoteKeys) -> Result<Read, String> {
     match r {
         Request::Message { message } => {
@@ -857,6 +869,10 @@ fn read(r: &Request, pins: &Pins, me: &Account, notes: &NoteKeys) -> Result<Read
             let (effects, digest) = g.read(pins, me)?;
             Ok(Read { title: "Take test money".into(), effects, signs: Signs::Digest { bytes: digest.into(), scheme: Scheme::Ed25519 } })
         }
+        Request::ClaimsSplit(x) => x.plan(pins, me, notes).map(of_claims),
+        Request::ClaimsMerge(x) => x.plan(pins, me, notes).map(of_claims),
+        Request::ClaimsRedeem(x) => x.plan(pins, me, notes).map(of_claims),
+        Request::ClaimsPay(x) => x.plan(pins, notes).map(of_claims),
         Request::ShieldedSwap(s) => s.plan(pins, me, notes).map(of_plan),
         Request::ShieldedExit(x) => x.plan(pins, me, notes).map(of_plan),
         Request::ShieldedRenew(x) => x.plan(pins, me, notes).map(of_plan),

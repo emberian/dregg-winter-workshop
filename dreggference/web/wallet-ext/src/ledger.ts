@@ -900,6 +900,64 @@ export class Ledger {
     });
   }
 
+  // --- Claims ---
+
+  /** A market of claims as a request names it, with everybody's notes, once the ledger's account at its address is under the key that these numbers make. */
+  async #claims(node: Node, address: string): Promise<Record<string, unknown>> {
+    const m = (await this.#markets(node)).claims.find(c => c.of.address === address);
+    if (!m) throw new Error("The node has no such market.");
+    const of = { ...m.of, ...await node.marketQuote<Record<string, unknown>>({ venue: "claim_notes", address }) }, there = await this.#account(address);
+    if (there?.under !== this.wallet.core.call<string>({ claimsKey: { of } })) throw new Error("The node tells of another market than the ledger has.");
+    return of;
+  }
+  /** What this wallet has in the market at `address`: its notes, each of one leg. */
+  async claimsIn(address: string): Promise<Claim[]> {
+    const { node } = await this.#pinned();
+    return this.wallet.core.call<Claim[]>({ claimHoldings: { of: await this.#claims(node, address), pins: await this.wallet.pins() } });
+  }
+  /** An act on a market of claims: `ask` is what the wallet shows and proves, and `make` what the node is sent of its answer. */
+  #onClaims(title: string, address: string, ask: (of: Record<string, unknown>, at: { nonce: string; slot: string }) => Promise<Record<string, unknown>>, make: (s: ClaimProofs, me: string) => Record<string, unknown>,
+    detail: (told: { lamports?: string } | null) => string): Promise<Entry> {
+    return this.#do(title, async () => {
+      const { node, n, me } = await this.#pinned(), before = await node.state();
+      const told = await this.#venue<{ lamports?: string } | null>(node, async () => {
+        const of = await this.#claims(node, address), [nonce, { slot }] = await Promise.all([this.#nonce("0"), node.next()]);
+        const s = await this.wallet.approve(await ask(of, { nonce, slot })) as unknown as ClaimProofs;
+        return { act: "claims", of: { market: words(address), ...make(s, me) } };
+      });
+      const { seq } = await this.#at(node, n, before.slot);
+      return { seq, detail: detail(told) };
+    });
+  }
+  /** Pay for sets of claims and have a note of each leg, or let the payment address in its place of `to` have it. `note`: a shielded note pays. */
+  async claimSets(address: string, sets: bigint, to: (string | null)[], note = false): Promise<Entry> {
+    if (!note) await this.#mine();
+    const random = [...crypto.getRandomValues(new Uint8Array(32))].map(x => x.toString(16).padStart(2, "0")).join("");
+    return this.#onClaims("Sets of claims", address, async (of, at) => {
+      const { node, n } = await this.#pinned();
+      return { claimsSplit: { of, sets, to, fee: FEE, random, from: note ? { note: (await this.#shielded(node, n)).of } : { account: at } } };
+    }, (s, me) => ({ do: "split", of: [{ market: words(address), sets: new U64(sets), records: s.records.map(recorded), proof_hex: s.proofs?.[0], nonce: new U64(s.nonce) }], fee: new U64(FEE),
+      payer: note ? { note: { spend_wire_hex: s.proofs?.[1], change: recorded(s.change) } } : { account: { signer_pubkey_hex: me, signature_hex: s.signatures[0] } } }),
+    () => `${sets} of each leg. The ledger does not show whose they are.`);
+  }
+  /** Give back as many of each leg, for what the sets cost. */
+  claimBack(address: string, sets: bigint): Promise<Entry> {
+    return this.#onClaims("Sets given back", address, async (of, at) => ({ claimsMerge: { of, sets, fee: FEE, at } }),
+      (s, me) => ({ do: "merge", sets: new U64(sets), spends_hex: s.proofs, records: s.records.map(recorded), fee: new U64(FEE), to: { account: { signer_pubkey_hex: me, signature_hex: s.signatures[0] } } }),
+      t => `${t?.lamports} lamports came back.`);
+  }
+  /** Redeem some of a leg for what it is paid at the market's number, or at none when nobody said one. */
+  claimPaid(address: string, leg: number, amount: bigint, number: string | null): Promise<Entry> {
+    return this.#onClaims("Claim redeemed", address, async (of, at) => ({ claimsRedeem: { of, leg, amount, number, fee: FEE, at } }),
+      (s, me) => ({ do: "redeem", of: [{ market: words(address), notes: [{ leg, amount: new U64(amount), spend_hex: s.proofs?.[0] }], records: s.records.map(recorded) }], fee: new U64(FEE), to: { account: { signer_pubkey_hex: me, signature_hex: s.signatures[0] } } }),
+      t => `${t?.lamports} lamports.`);
+  }
+  /** Pay some of a leg to somebody's payment address. */
+  claimTo(address: string, leg: number, amount: bigint, to: string): Promise<Entry> {
+    return this.#onClaims("Claim paid on", address, async of => ({ claimsPay: { of, leg, amount, to } }),
+      s => ({ do: "pay", spend_hex: s.proofs?.[0], records: s.records.map(recorded) }), () => "Whoever has the address finds it. The ledger shows neither which leg it was nor how much.");
+  }
+
   /** Lamports of the public account to an address on L1, the wallet's own unless there is another. */
   withdraw(lamports: bigint, address?: string): Promise<Entry> {
     return this.#do("Sent to Solana", async id => {
@@ -1124,6 +1182,10 @@ export class Ledger {
   }
 }
 
+/** A note of this wallet in a market of claims, by the leg's place. */
+export type Claim = { leg: number; amount: string; commitment: string };
+/** What the wallet answers to an act on such a market: the records of what it makes, and the proofs in the order that the act has them. */
+type ClaimProofs = { records: unknown[]; nonce: string; signatures: string[]; change: unknown; proofs?: string[] };
 /** A note's record as the node's own actions have it. */
 const recorded = (r: unknown) => { const x = r as { commitment: string; ciphertext: string; body: string } | null | undefined; return x ? { commitment_hex: x.commitment, leaf_index: 0, ciphertext_hex: x.ciphertext, body_hex: x.body } : null; };
 

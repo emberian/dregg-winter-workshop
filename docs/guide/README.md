@@ -21,6 +21,7 @@ These pages are for people who run a part of a network, write programs against o
 | Prove a private run of a Rust program | [Private RISC-V programs](private-programs.md) |
 | Admit people by a credential | [Credentials](credentials.md) |
 | Trade from a program | [Trade from a program](trading.md) |
+| Hedge, lend or forecast with no liquidation and no oracle | [Markets of claims](markets.md) |
 | Look up a request or an action | [HTTP and wire reference](http-api.md) |
 
 ## How to read a claim

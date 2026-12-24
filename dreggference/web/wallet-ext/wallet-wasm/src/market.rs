@@ -75,7 +75,7 @@ pub fn holding(owner: &[u8; 32], number: u64) -> Root {
 }
 
 /// What the wallet signs of the leg that moves `lamports` and `amount` of `asset` in its account `key`.
-fn leg(pins: &Pins, me: &[u8; 32], tx: Root, key: Root, (nonce, slot): (u64, u64), lamports: i64, (asset, amount): (u64, i64)) -> Result<Digest, String> {
+pub(crate) fn leg(pins: &Pins, me: &[u8; 32], tx: Root, key: Root, (nonce, slot): (u64, u64), lamports: i64, (asset, amount): (u64, i64)) -> Result<Digest, String> {
     let under = short(&KeyDesc::Signer { key: Hex(*me) }.digest());
     let inst = short(&pinned(pins.instance, "instance name")?.0);
     let asset = if amount == 0 { NATIVE } else { asset };
@@ -87,7 +87,7 @@ fn beside(asset: u64, n: i64) -> (i64, (u64, i64)) {
     if asset == NATIVE { (n, (NATIVE, 0)) } else { (0, (asset, n)) }
 }
 
-fn int(n: u64) -> Result<i64, String> {
+pub(crate) fn int(n: u64) -> Result<i64, String> {
     i64::try_from(n).map_err(|_| "an amount".into())
 }
 

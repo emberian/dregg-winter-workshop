@@ -1,0 +1,76 @@
+# Markets of claims
+
+A market of claims takes money in and pays all of it out. Whoever puts in the price of a set gets one claim on each *leg* of the market. When the market has its number, each leg is paid by a rule fixed at the start, and the legs together are paid exactly what the set cost. So nobody owes the market anything, nobody is asked for more, and nobody is liquidated.
+
+| Market | Its legs |
+|---|---|
+| Ranges | one for each range of a number; the one that the number is in is paid all |
+| Tranches | a value paid out from the bottom up |
+| A loan | lenders first, out of the collateral, at the price on the day; the borrower has the rest |
+| A forecast | smooth bumps along a scale; those near the number share the set |
+
+## Nobody says the number
+
+The number of a market is a function of the states of chains, and the function is in the market's key. Whoever can show those states settles the market, and nobody signs for it.
+
+* **What is read.** 256 bits of a state: a block of an account's record in a ledger of this kind, or of what the account commits to; 32 bytes of a Solana account's data; a storage slot of an Ethereum contract. A number is made of these bits: a word, a ratio of two reserves, or the square of the root that a pool keeps.
+* **When.** At a window of slots, evenly apart.
+* **What is asked.** The last value, the mean, the least, the most, whether a level was ever touched, or how often the value was inside a range.
+* **Together.** The median of several such questions; the cell of two of them; or one of them *given* another, with one more leg for when the condition fails.
+
+A receiver checks an opening under a root that it holds because it follows that chain itself: the ledger's settled roots, the bank step of a Solana slot whose receipt it received, or a block under a final head of Ethereum.
+
+What that gives is proved in Lean:
+
+| Theorem | Says |
+|---|---|
+| `PartitionMarket.settlement` | The outcome is the number that the rule makes of the chains' history, or that nobody showed it in time. The legs are paid what a set cost, and the hoard is what the claims are paid, to the atom |
+| `payout_is_of_state` | Two runs settled by people who saw different parts of one history pay every leg the same |
+| `anyone_settles` | Whoever knows enough settles the market, and nobody can say another number after |
+| `touch_needs_one` | That a level was touched takes one slot, before the window is over. That it was not takes all of them |
+| `off_condition_ignores` | When a condition fails, nothing of the other question is asked or waited for |
+| `readings_agree`, `accounts_agree`, `words_agree` | One place of one root has one value, for ledgers, Solana and Ethereum, or two of the strings that were hashed on the way have one hash |
+
+A market can also be under the word of signers. That is a rule of its own kind, and it cannot be mixed with the others. None of the theorems above holds of it: `tooth_signers_choose_the_payout` is a market whose signers pay a leg all or nothing on one and the same history.
+
+## On this network
+
+The markets of the network are about the price of its own concentrated pool. Every node reads that price under the ledger's root after each batch that a market asks for. In the first batch where this is enough, the ledger settles the market by itself. A market whose window did not come about by its deadline pays each leg an even part.
+
+Two of the first markets show what a path can say:
+
+* *Whether SOL falls by a tenth* looks at forty batches, five apart, and ends at the first that is there.
+* *Where it ends if SOL rises by 5%* pays by the price at its end if the level was touched before, and its last leg if not.
+
+A price that somebody can move for one batch is a poor number for a large market. The mean over many batches costs more to move, and the median of several pools more again. How much is for whoever opens the market to judge: the rule says which states are read, not that they are fair.
+
+## Several markets at once
+
+A *program* is what somebody wants to be paid: claims, their sums, differences and multiples, over several markets. It is held as claims alone, over just as many whole sets as its shortest leg needs, so what it can lose is paid in at the start (`Portfolio.held_worth`, `never_below`).
+
+One transaction makes the sets in all of its markets, for one signature. One transaction redeems its claims in all of them, for one payee. The ledger does the whole of a transaction or none of it.
+
+## From a program
+
+`GET /markets` has them under `claims`: each with its shape, its legs, what it asks and what it came to. `of` is what the account's key in the ledger is made of, so a client makes that key itself and compares (`Claims::key` in `dreggference/web/wallet-ext/wallet-wasm/src/claims.rs`).
+
+| `POST /markets/quote` | Answers |
+|---|---|
+| `{"venue": "claims", "address": …, "at": […]}` | what each leg is paid at each of these numbers |
+| `{"venue": "claim_notes", "address": …}` | every commitment, nullifier and sealed record. A wallet finds its own notes in them |
+
+An act is posted to `/market` as `{"act": "claims", "of": {"do": …}}`. It answers when the batch is certified.
+
+| `do` | What it does | What allows it |
+|---|---|---|
+| `split` | Pays for sets of one market or several, and makes a note of each leg | The payer's signature on its leg, or the spend of a shielded note; and a proof for each market that the notes are what was paid for |
+| `pay` | Turns a note into others of the same leg | The note's spend |
+| `merge` | Gives whole sets back for what they cost, before or after there is a number | A spend of a note of every leg, and the signature of the account that is paid |
+| `redeem` | Gives legs of one market or several for what they are paid | A spend of each note, and that signature |
+| `open` | Makes a new market on the pool's price. The first slot that it asks for has to be ahead | Nothing |
+
+The types are `claims::Act` and `ClaimsConfig` in `panzk/crates/solana-squared-node/src/claims.rs`. A network has 64 markets at once. One that is over, and whose sets are all paid, gives its place to the next that somebody opens. A market here looks at 64 batches at most.
+
+## What is seen
+
+How many sets there are, how many of which leg are given back or redeemed and where to, and that something was paid. Not whose claims they are, nor what is paid from one holder to another.

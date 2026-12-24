@@ -25,6 +25,7 @@ pub mod intent;
 pub mod keys;
 pub mod light;
 pub mod naming;
+pub mod claims;
 pub mod market;
 pub mod node;
 pub mod notes;
@@ -173,6 +174,10 @@ choice! {
         Holding { number: json::Num, me: Option<Hex<32>> },
         /// What the ledger's account of a hall is under.
         HallKey { hall: market::Hall },
+        /// What the ledger's account of a market of claims is under.
+        ClaimsKey { of: claims::Claims },
+        /// The notes of this wallet in a market of claims.
+        ClaimHoldings { of: claims::Claims, pins: intent::Pins },
         /// Check that a batch of a hall was cleared as a node says.
         VerifyClearing { of: market::Cleared },
         /// The account that the seed of a payment link opens.
@@ -253,6 +258,8 @@ pub fn call(request: &[u8], blob: &[u8]) -> Result<Value, String> {
         Call::AccountAt { key } => out(Hex(engine::step::account_at(&engine::step::short(&key.0)))),
         Call::Holding { number, me } => out(Hex::<32>(engine::step::wide(&market::holding(&asker(me)?, number.0))[..32].try_into().expect("32 bytes"))),
         Call::HallKey { hall } => out(Hex::<32>(hall.key()?[..32].try_into().expect("32 bytes"))),
+        Call::ClaimsKey { of } => out(Hex::<32>(of.key()?[..32].try_into().expect("32 bytes"))),
+        Call::ClaimHoldings { of, pins } => with_keys(|k| out(of.holdings(&pins, k.notes())?)),
         Call::VerifyClearing { of } => out(of.check()?),
         Call::Link { seed } => out(update::link(&seed.0)),
         Call::Recovery(r) => out(r.check()?),

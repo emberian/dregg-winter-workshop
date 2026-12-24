@@ -63,11 +63,24 @@ export type Markets = {
   slot: string; asset: string; house: string; feeParts: string; gives: { lamports: string; tokens: string; to: string[] };
   clmm: { address: string; reserves: { lamports: string; tokens: string }; sqrtPrice: string; liquidity: string; tick: number; ticks: { sqrtPrice: string; net: string }[] };
   books: { address: string; house: boolean; makers: string[]; slots: { maker: number; ask: boolean; price: string; qty: string; owed: string; seq: string }[] }[];
+  claims: ClaimMarket[];
   hall: {
     address: string; stores: string[]; market: { goods: { asset: string; name: string }[]; level: string; levels: number; most: string; start: string; open: string; clear: string };
     batch: string; closes: string; quotes: HallOrder[]; waiting: (HallOrder & { deposit: string; batch: string; owner: string; house: boolean })[];
     ended: { deposit: string; batch: string; owner: string; takes: { asset: string; amount: string }[] }[]; resolved: HallResult[];
   };
+};
+/** What each leg of a market of claims is paid, by the number it comes to (`solana_squared::partition_key::Basis`). */
+export type ClaimShape = { ranges: { cuts: string[] } } | { tranches: { attach: string[] } } | { loan: { unit: string; owed: string[] } } | { forecast: { cells: number; width: string; degree: number } };
+/** What is asked of a price over some batches (`solana-squared-node/src/outcomes.rs`): at the slots `from`, `from + every`, …, `count` of them, the last at `until`. */
+export type ClaimAsks = { of: "last" | "mean" | "least" | "most" } | { of: "touches"; up: boolean; level: number } | { of: "within"; lo: number; hi: number };
+export type ClaimWatch = { from: string; every: string; count: number; until: string; asks: ClaimAsks };
+/** `taken`: how many of its slots are over. `given`: the market is on condition that another question's answer is in the cell `row` of `cuts`. */
+export type ClaimQuestion = ClaimWatch & { taken: number; given: { watch: ClaimWatch; taken: number; cuts: string[]; row: number } | null };
+/** A market whose claims add up to what a set of them costs. `of` is what its account in the ledger is under. */
+export type ClaimMarket = {
+  name: string; reads: "tokens_for_sol" | "lamports_for_token"; sets: string; now: string; watch: ClaimQuestion; notes: number; outcome: { number: string | null; pays: string[] } | null;
+  of: { address: string; shape: ClaimShape; legs: string[]; q: string; opens: string; deadline: string; epochSlots: string; rule: string; profile: string };
 };
 /** How long the proof of a venue's batch took its maker, and of how many orders it was. */
 export type VenueProof = { orders: number; lanes: number; micros: number; bytes: number };

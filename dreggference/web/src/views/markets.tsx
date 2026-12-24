@@ -8,8 +8,9 @@ import { checkResult } from "../../wallet-ext/src/ledger";
 import type { HallOrder, HallResult, Markets as All, VenueProof } from "../../wallet-ext/src/node";
 import { Bar, Choice, Facts, Field, Go, Lines, Panel, Sum, Tabs, Turn, bad, doing, good } from "../ui";
 import { Activity } from "./cash";
+import { ClaimsView } from "./claims";
 
-type Venue = "hall" | "pool" | "book";
+type Venue = "hall" | "pool" | "book" | "claims";
 type Hall = All["hall"];
 
 /** Lamports for a million base units, which is one token, from a pool's square root in Q64.64. */
@@ -48,10 +49,11 @@ export function Markets(p: { chain: Chain; session: Session }) {
             {a => <Facts of={[["SOL", sol(a().lamports)], [TOKEN, a().asset === x().asset ? token(a().tokens) : token(0n)], ...(goods.latest ?? []).filter(g => g.amount !== "0").map(g => [g.name, count(BigInt(g.amount))] as [string, string])]} />}
           </Show>
         </Panel>
-        <div class="pick-venue"><Tabs name="Market" of={[["hall", "Bundle hall"], ["pool", "Concentrated pool"], ["book", "Order books"]]} value={venue()} set={setVenue} /></div>
+        <div class="pick-venue"><Tabs name="Market" of={[["hall", "Bundle hall"], ["pool", "Concentrated pool"], ["book", "Order books"], ["claims", "Claims and loans"]]} value={venue()} set={setVenue} /></div>
         <Switch>
           <Match when={venue() === "hall"}><HallView chain={chain} session={session} of={x()} ready={ready() !== undefined} /></Match>
           <Match when={venue() === "pool"}><PoolView chain={chain} session={session} of={x()} ready={ready() !== undefined} /></Match>
+          <Match when={venue() === "claims"}><ClaimsView chain={chain} session={session} of={x()} ready={ready() !== undefined} /></Match>
           <Match when={venue() === "book"}><BookView chain={chain} session={session} of={x()} ready={ready() !== undefined} here={here.latest} /></Match>
         </Switch>
       </>}</Match>

@@ -1,6 +1,6 @@
 # Trade from a program
 
-A committee's network can begin with four places to trade. All of them are for test tokens. `GET /network` says `"markets": true` where they are, and `GET /markets` shows them.
+A committee's network can begin with four places to trade, and with [markets of claims](markets.md). All of them are for test tokens. `GET /network` says `"markets": true` where they are, and `GET /markets` shows them.
 
 | Place | How an order is filled | Request |
 |---|---|---|

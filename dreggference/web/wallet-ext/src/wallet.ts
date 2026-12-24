@@ -86,7 +86,8 @@ type Use = { account: string; nonce: string; digest: string };
 /** Messages one key may sign. A second is for an update whose batch went without it: it shows secrets, and leaves 128 bits. A third would not. */
 const A_KEY = 2;
 
-const METHOD_OF: Record<string, Method> = { message: "signMessage", transaction: "signTransaction", shieldedSwap: "spendNotes", shieldedExit: "spendNotes", shieldedRenew: "spendNotes", present: "credentials", shieldedBasket: "spendNotes" };
+const METHOD_OF: Record<string, Method> = { message: "signMessage", transaction: "signTransaction", shieldedSwap: "spendNotes", shieldedExit: "spendNotes", shieldedRenew: "spendNotes", present: "credentials", shieldedBasket: "spendNotes",
+  claimsSplit: "spendNotes", claimsMerge: "spendNotes", claimsRedeem: "spendNotes", claimsPay: "spendNotes" };
 const random = () => crypto.getRandomValues(new Uint8Array(32));
 const OWN = "This wallet";
 const DECLINED = "The request was declined.";
@@ -325,6 +326,7 @@ export class Wallet {
       if (!job) return signed;
       const proved = await this.prove(job);
       if (presents) return { ...signed, admission: hex(proved) };
+      if (kind.startsWith("claims")) return { ...signed, proofs: framed(proved).map(hex) };
       if (!gated) return { ...signed, spend: hex(proved) };
       const [spend, admission] = framed(proved);
       return { ...signed, spend: hex(spend!), admission: hex(admission!) };

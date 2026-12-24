@@ -22,6 +22,18 @@ pub mod guarded_wallet;
 #[allow(dead_code)]
 pub mod shielded_note;
 
+/// What a market of claims comes to, as a function of the states of ledgers and chains.
+#[path = "../../../../../panzk/crates/panzk-zkvm/src/solana_squared/market_rule.rs"]
+#[allow(dead_code)]
+pub mod market_rule;
+/// Programs over the claims of several markets.
+#[path = "../../../../../panzk/crates/panzk-zkvm/src/solana_squared/portfolio.rs"]
+#[allow(dead_code)]
+pub mod portfolio;
+/// Markets of claims: their keys, their legs' notes and what a spend of those is of.
+#[path = "../../../../../panzk/crates/panzk-zkvm/src/solana_squared/partition_key.rs"]
+#[allow(dead_code)]
+pub mod partition_key;
 /// A piece of the studio as its holder has it.
 #[path = "../../../../../panzk/crates/panzk-zkvm/src/solana_squared/collection/held.rs"]
 #[allow(dead_code)]
