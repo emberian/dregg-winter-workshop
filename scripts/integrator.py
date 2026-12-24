@@ -201,6 +201,18 @@ def fetch():
     return c
 
 
+def history():
+    """A second clone with all of main's history, for the checks of what the documentation cites: the first has no commit that no batch was of."""
+    h = ROOT / "history.git"
+    if not h.exists():
+        new = ROOT / "history.new"
+        shutil.rmtree(new, ignore_errors=True)
+        subprocess.run(["git", "clone", "-q", "--bare", "--single-branch", "--branch", "main", git("remote", "get-url", "origin").strip(), str(new)], check=True, capture_output=True, timeout=1200)
+        new.rename(h)
+    subprocess.run(["git", "--git-dir", str(h), "fetch", "-q", "origin", "main:main"], check=True, capture_output=True, timeout=600)
+    return h
+
+
 DIFFS = {}
 
 
@@ -1599,11 +1611,15 @@ def run_gate(src, g, exes, mem, limit, lg, who, threads, sbf=SBF / "current", vi
 
 
 def lagging(g, res, behind):
-    """A red that says only that an artifact is missing or is not the one the code pins, on artifacts older than the code, is no verdict yet.
+    """A red that says only that an artifact is missing or is not the one the code pins, on artifacts older than the code, is no verdict yet. Nor is
+    one of a gate whose row names artifacts, as the vault program that Lean writes, whose sources have changed since they were emitted (`waits`). That
+    is so until an emission of the gate's commit or a later one is here: when it has left them as they were the red `stands` (confirm).
     It is named in the verdict, with since when, and is red as soon as it says so of the artifacts of its own commit."""
     if not behind or res["status"] != "red":
         return
-    if res.get("why") and all(re.search(r"SHA-256 mismatch|digest pin mismatch|is not the book the Lean sources define|artifacts/.*No such file", w[2]) for w in res["why"]):
+    if g.get("waits") and not S["gates"].get(g["id"], {}).get("stands"):
+        res.update(status="no-artifact-yet", waits=g["waits"], note=f"red with {g['waits'][0]} older than its sources. {res['note']}")
+    elif res.get("why") and all(re.search(r"SHA-256 mismatch|digest pin mismatch|is not the book the Lean sources define|artifacts/.*No such file", w[2]) for w in res["why"]):
         res["status"] = "no-artifact-yet"
 
 
@@ -1780,6 +1796,8 @@ def confirm(good):
     with LOCK:
         for g in good:
             x, k = S["gates"].get(g["id"], {}), tuple(g["closure"])
+            if x.get("waits") and when(x["commit"]) <= end and not any(n > x["seq"] and any(p == w or p.startswith(w.rstrip("/") + "/") for w in x["waits"]) for n, p in S["artlog"]):
+                x.update(status="red", stands=True, waits=[])
             if not x.get("claims"):
                 continue
             if k not in last:                            # the last time a file under the crate's directories was new
@@ -1837,6 +1855,8 @@ def record(g, res, commit, batch, exesha, seq, begun=None):
                                "slow": old.get("slow", False), "queued": False, "took": res.get("peak") or old.get("took") or old.get("peak") or 0,      # known also while it does not compile
                                "since": old.get("since", commit) if keep else commit,
                                "sincebatch": old.get("sincebatch", batch) if keep else batch, "ranat": time.time(), "begun": begun or 0, "older": g.get("older", ""), **res}
+        if bad and old.get("stands"):
+            S["gates"][g["id"]]["stands"] = True
         if not bad:
             S["gates"][g["id"]] |= {k: old[k] for k in ("sure", "claims") if old.get(k)}
             vouch(S["gates"][g["id"]], g, commit, seq)
@@ -2100,6 +2120,8 @@ def batch_of(c, wide, asked, alone):
     # directories that are not Rust or Lean, artifacts, SBF programs), or that never ran.
     run, seq, shas = [], S["artseq"], {}
     outputs = [o for j in art_jobs(src) for o in j["outputs"].split()] if behind else []
+    moved = changed(arts, c) or [] if behind else []
+    aged = {o for j in art_jobs(src) for o in j["outputs"].split() if any(under(p, lean_deps(src, j["dir"])) and p.endswith(".lean") for p in moved)} if behind else set()
     for g in good:
         ks = [(g["pid"], g["features"]) + tuple(x) for x in g["targets"]]
         miss = [k for k in ks if k not in exe]
@@ -2114,6 +2136,8 @@ def batch_of(c, wide, asked, alone):
             if x.get("status") == "build-red":
                 x.update(status="compiles-again", why=[], log="", note=f"compiles again since {bid}, and has not run yet")
         g["older"] = older(g, c, behind, outputs, swaps)
+        named = {os.path.normpath(os.path.join(g["dir"], v.split("=", 1)[1])) for v in shlex.split(g["env"]) if "=" in v}
+        g["waits"] = sorted(o for o in aged if o in named or g.get("cmd") and under(o.rstrip("/"), g["closure"]))
         lack = [n for p, n in lean_exes(g["env"]) if FORGE and not (src / lean_exe_path(p, n)).is_file()]
         if lack:
             record(g, {"status": "no-artifact-yet", "secs": 0, "peak": 0, "log": "", "note": f"hbox has not sent the Lean program {', '.join(lack)}"}, c, bid, None, 0)
@@ -2171,10 +2195,11 @@ def batch_of(c, wide, asked, alone):
         return True
     # The light gates run in a view, in a thread of their own, which ends the batch: the loop builds for requests meanwhile.
     doing("batch", f"checking the spec locks and the generated files of {c[:9]}")
+    past = history()
     note({"lean spec lock": check("spec lock", "python3 scripts/check_lean_spec_lock.py --check", c, src, d / "spec-lock.log", "batch", {}, "1G"),
           "tests in no gate": check("census", f"python3 scripts/gate_census.py --json > {d}/census.json", c, src, d / "census.log", "batch", {}, "1G"),
           "generated files": check("check-artifacts", f"GIT_DIR={GIT} python3 scripts/check-artifacts {c}", c, src, d / "check-artifacts.log", "batch", {}, "1G")}
-         | {name: check(prog, f"GIT_DIR={GIT} python3 scripts/{prog}.py {c}", c, src, d / f"{prog}.log", "batch", {}, "3G")
+         | {name: check(prog, f"GIT_DIR={past} python3 scripts/{prog}.py {c}", c, src, d / f"{prog}.log", "batch", {}, "3G")
             for name, prog in (("names cited across Lean and Rust", "check_cited_names"), ("what the Manual cites", "check_manual_sources"), ("documentation", "check_docs"))}, c)
     try:
         S["census"] = {n: {"tests": x["tests"], "ignored": x["ignored"], "unreached": len(x["unreached"])}
@@ -2326,7 +2351,7 @@ def queue(g, c, bid, seq, behind=None, view=None):
         for x in (view.at / "sbf" if view else SBF / "current").glob("*.so"):
             os.link(x, HEAVY_BINS / own / "sbf" / x.name)
         (HEAVY_BINS / own / "tree").write_text(f"{bid}-{c[:9]}")
-    return {"tree": f"{bid}-{c[:9]}"} | {k: g[k] for k in ("exes", "sha", "dir", "name", "env", "filters", "args", "lane", "line", "id")} | {k: g.get(k, "") for k in ("crate", "target", "cmd")} | {"commit": c, "batch": bid, "seq": seq, "own": own, "behind": behind, "older": g.get("older", "")}
+    return {"tree": f"{bid}-{c[:9]}"} | {k: g[k] for k in ("exes", "sha", "dir", "name", "env", "filters", "args", "lane", "line", "id")} | {k: g.get(k, "") for k in ("crate", "target", "cmd")} | {"commit": c, "batch": bid, "seq": seq, "own": own, "behind": behind, "waits": g.get("waits", []), "older": g.get("older", "")}
 
 
 def may_name(rq, f):
