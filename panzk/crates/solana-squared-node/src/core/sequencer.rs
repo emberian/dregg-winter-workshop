@@ -835,17 +835,17 @@ impl Sequencer {
             let r = match &a {
                 MempoolAction::ReserveBlindTicket { payer_hex, signature_hex } => self.reserve(c, payer_hex, signature_hex).map(Some),
                 MempoolAction::SubmitBlindOrder { .. } => self.sealed(c, req_id, a.clone()).map(|()| None),
-                _ if c.beside => {
-                    let (r, jobs) = judged(rounds, || self.act(c, req_id, a.clone()));
-                    if r.is_err() && !jobs.is_empty() {
+                _ if c.beside => match judged(rounds, || self.act(c, req_id, a.clone())) {
+                    // The draft took nothing (`Draft::offer`).
+                    Err(jobs) => {
                         let id = c.next_check();
                         moved.extend(own);
                         self.checking.insert(id, Waits { req_id, action: a, rounds });
                         out.push(NodeEffect::Check { id, jobs: Checks::of(jobs) });
                         continue;
                     }
-                    r.map(|()| None)
-                }
+                    Ok(r) => r.map(|()| None),
+                },
                 _ => self.act(c, req_id, a.clone()).map(|()| None),
             };
             match r {
@@ -2591,12 +2591,10 @@ mod apart {
             };
             let mut rounds = 0;
             let answer = loop {
-                let (r, jobs) = pass(rounds);
-                if jobs.is_empty() {
-                    break r;
+                match pass(rounds) {
+                    Ok(r) => break r,
+                    Err(jobs) => jobs.into_iter().for_each(checked::Job::run),
                 }
-                assert_eq!(r, Err(checked::WAITS.into()));
-                jobs.into_iter().for_each(checked::Job::run);
                 rounds += 1;
             };
             assert_eq!((answer, rounds, made), (r, ROUNDS, ROUNDS + 1));

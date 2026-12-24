@@ -227,10 +227,10 @@ impl Checks {
 /// Times that one message may ask for more checks. One whose proofs are good asks once: a pass comes to all of them. After one that is not, what follows it may be another statement, with a check of its own.
 const ROUNDS: u32 = 64;
 
-/// Judge what somebody sent with `f`: what comes of it and, when it has proofs that nobody has checked, their checks, and then it is to be judged again. After [`ROUNDS`] passes `f` makes its checks itself,
+/// Judge what somebody sent with `f`: what comes of it or, when it has proofs that nobody has checked, their checks, and then it is to be judged again. After [`ROUNDS`] passes `f` makes its checks itself,
 /// so there is an end and an answer whatever it is that asks for another check each time.
-fn judged<R>(rounds: u32, f: impl FnOnce() -> R) -> (R, Vec<Job>) {
-    if rounds < ROUNDS { checked::deferring(f) } else { (checked::here(f), vec![]) }
+fn judged<R>(rounds: u32, f: impl FnOnce() -> R) -> Result<R, Vec<Job>> {
+    if rounds < ROUNDS { checked::deferring(f) } else { Ok(checked::here(f)) }
 }
 
 type Effects = Vec<NodeEffect>;
@@ -1721,20 +1721,19 @@ impl NodeCore {
             return Ok(vec![]);
         }
         let again = input.clone();
-        let (r, jobs) = judged(rounds, || self.step(input));
-        match r {
+        match judged(rounds, || self.step(input)) {
             // Whatever came of it, it is not known yet, and nobody is told.
-            _ if !jobs.is_empty() => {
+            Err(jobs) => {
                 let id = self.common.next_check();
                 self.unchecked.insert(id, (again, rounds + 1));
                 Ok(vec![NodeEffect::Check { id, jobs: Checks::of(jobs) }])
             }
             // Who asked got no error the first time.
-            Err(e) => match again {
+            Ok(Err(e)) => match again {
                 NodeIn::ClientRpc { req_id, .. } => Ok(vec![NodeEffect::RpcReply { req_id, resp: RpcResponse::Err(e) }]),
                 _ => Err(e),
             },
-            r => r,
+            Ok(r) => r,
         }
     }
 
