@@ -664,8 +664,15 @@ def check_constructions(state: dict) -> list[str]:
 
 # Every Lean process this script starts gets this memory cap (megabytes): past it Lean exits with
 # an error instead of growing. The gates import built modules and inspect them; importing panzk's
-# modules maps about 1.4 GB of .olean files.
-LEAN_MEM_CAP = ["-M", "4096"]
+# modules maps about 1.4 GB of .olean files, and Mathlib's more than 4 GB.
+LEAN_MEM_CAP = ["-M", "8000"]
+# What a gate prints when it ended before it looked: a module that is not built, or the cap above.
+DIED = re.compile(r"uncaught exception:|excessive memory consumption|object file .* does not exist")
+
+
+def verdict(out: str, rc: int, said: str) -> str:
+    """``said``, or that the gate did not come to a verdict."""
+    return "NO VERDICT, the gate ended before it had looked at everything (see above)" if DIED.search(out) else f"{said} (rc={rc})"
 
 
 def run_axioms(state: dict, only: list[str]) -> list[str]:
@@ -691,7 +698,7 @@ def run_axioms(state: dict, only: list[str]) -> list[str]:
         out = (proc.stdout + proc.stderr).strip()
         print(out)
         if proc.returncode != 0:
-            errors.append(f"axioms: {r['package']} {r['module']} rc={proc.returncode}")
+            errors.append(f"axioms: {r['package']} {r['module']}: {verdict(out, proc.returncode, 'disallowed axioms')}")
     return errors
 
 
@@ -724,9 +731,10 @@ def run_statements(state: dict, only: list[str], write: bool) -> list[str]:
     for e in entries:
         flag = "--write-baseline" if write else "--baseline"
         cmd = [lake_bin, "exe", "olean-audit", flag, str(REPO / e["known"]), *e["args"]]
-        rc = subprocess.run(cmd, cwd=REPO / e["package"]).returncode
-        if rc != 0 and not write:
-            errors.append(f"statements: {e['package']}: findings not in {e['known']} (rc={rc})")
+        proc = subprocess.run(cmd, cwd=REPO / e["package"], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        print(proc.stdout)
+        if proc.returncode != 0 and not write:
+            errors.append(f"statements: {e['package']}: {verdict(proc.stdout, proc.returncode, 'findings not in ' + e['known'])}")
     return errors
 
 
@@ -815,7 +823,7 @@ def check_artifact_theorems(state: dict, only: list[str] | None = None, read: bo
         if out:
             print(out)
         if proc.returncode != 0:
-            errors.append(f"artifact-gate: {pkg} MetaM verification failed (rc={proc.returncode})")
+            errors.append(f"artifact-gate: {pkg}: {verdict(out, proc.returncode, 'theorems that do not say what the list says')}")
         else:
             checked += len(pkg_entries)
     return errors, checked
