@@ -539,3 +539,5 @@ tachyon-routed	panzk-zkvm	lib	-	solana_squared::routed_nullifiers::hiding	light	
 partition-market	panzk-zkvm	lib	-	solana_squared::partition_market::	light	-	-
 shielded-dispatch	panzk-zkvm	lib	-	solana_squared::shielded_dispatch::	light	-	--nocapture
 whir-receiver	dsig-whir	lib	-	lean_arena::tests	light	-	-
+child-ledgers	solana-squared-node	lib	-	child_tests:: layers::swaps::	light	-	--nocapture
+child-ledgers	solana-squared-node	test:layers	-	an_account_goes_down	heavy	SOLANA_SQUARED_SBF_SO=/home/ember/mdpool/dww-integ/sbf/current/solana_squared_sbf.so	--nocapture
