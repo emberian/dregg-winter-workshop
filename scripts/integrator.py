@@ -12,14 +12,16 @@ Two machines, one script:
 
 * hbox, thread lean: in a Lean tree of the loop's own, for the newest commit, builds the emitters and runs
   the jobs of scripts/artifacts.tsv whose emitter, arguments or inputs changed, and stores the artifacts
-  with their commit. Then, until main moves, one step at a time and each at most once an hour: the checks of the
-  standalone workspaces, the wasm crates, the GPU paths and the odd feature sets. The Lean projects and the check
-  of the whole workspace are built by the follower of scripts/check.py; the verdict reads them there.
+  with their commit. Nothing else runs in that thread, so a commit's emission starts when the last one ends, and no
+  heavy gate starts beside it. When main has not moved: the check of the GPU paths, at most once an hour. The Lean
+  projects and the check of the whole workspace are built by the follower of scripts/check.py; the verdict reads them there.
 * forge, thread batch: checks out the commit the artifacts are of, builds the SBF programs whose sources
   changed and every test the light gates name, in one cargo call for each feature set, and runs each
   executable once for all the gates that name its tests, when it or its data changed. A target that does
   not compile costs its own gates only; for a library, the files its errors name (then its crate's
   directory) come from the last commit in which it compiled, and the verdict names each substitution.
+  After a batch, one of these when it is an hour old: the checks of the standalone workspaces, the wasm crates
+  and the odd feature sets.
 * hbox, thread batch: the same for the gates of class heavy, those that need the GPU or a file of hbox's
   /tank, those of a feature set and those that need more memory than forge has.
 * both, slow workers: gates of over 90 seconds and the heavy ones, one at a time, from hard links to their
@@ -69,9 +71,9 @@ GATES = "scripts/integrator-gates.tsv"
 # among every lane's compilers (a cold build stood still behind other lanes' for minutes).
 # Incremental, so that an edit in a large crate rebuilds the parts it touches; without rustc's
 # crate-local thin LTO, whose promoted symbols incremental objects failed to link against on 2026-12-17
-# ("undefined hidden symbol anon.*.llvm").
-# Not on forge: it compiles the workspace from nothing in under six minutes, and its disk has no room.
-BUILD_ENV = {"CARGO_INCREMENTAL": "0" if FORGE else "1", "RUSTC_WRAPPER": "", "CARGO_TERM_COLOR": "never",
+# ("undefined hidden symbol anon.*.llvm"). On forge only the crates of QUICK are (build() says so for each):
+# its disk has no room for the others, which rarely change.
+BUILD_ENV = {**({} if FORGE else {"CARGO_INCREMENTAL": "1"}), "RUSTC_WRAPPER": "", "CARGO_TERM_COLOR": "never",
              "CARGO_PROFILE_DEV_DEBUG": "0", "CARGO_PROFILE_TEST_DEBUG": "0",
              "CARGO_PROFILE_DEV_LTO": "off", "CARGO_PROFILE_TEST_LTO": "off"}
 
@@ -554,6 +556,9 @@ def emit(commit, long=False):
     return bool(later) and not long
 
 
+EMITTING = threading.Event()                         # the slow loops start nothing while it is set: hbox's memory goes to the emission
+
+
 def lean_loop():
     while True:
         try:
@@ -567,14 +572,14 @@ def lean_loop():
             c = fetch()
             doing("lean", f"checking out {c[:9]}")
             checkout(src, c)
-            later = emit(c)
-            # Then one Lean project or cargo step after another, until main moves: emission goes first.
-            while lean_verdict(c):
-                if fetch() != c:
-                    break
-            else:
-                if later:
-                    emit(c, long=True)
+            EMITTING.set()
+            try:
+                later = emit(c)
+            finally:
+                EMITTING.clear()
+            followed()
+            if fetch() == c and not cargo_checks(c, "lean") and later:
+                emit(c, long=True)
         except Exception:
             log("lean: " + traceback.format_exc()[-1500:])
             doing("lean", "failed; see runner.log")
@@ -597,47 +602,44 @@ def followed():
             del S["lean"][k]
 
 
-def lean_verdict(c):
-    src, sel = LEAN / "src", []
-    followed()
-    for n in ("cargo:standalone", "cargo:wasm", "cargo:vulkan", "cargo:features"):
+CHECK_STEPS = ("cargo:standalone", "cargo:wasm", "cargo:features") if FORGE else ("cargo:vulkan",)
+CHECK_ROOT = GATE if FORGE else LEAN                 # the tree they read: its src is at the commit
+CHECK_TARGET = GATE / "target-checks" if FORGE else ROOT / "target-head"
+
+
+def cargo_checks(c, who):
+    """The step of CHECK_STEPS longest without a result, when one is due. True when one ran."""
+    src, sel = CHECK_ROOT / "src", []
+    for n in CHECK_STEPS:
         old = S["cargo_at"].get(n, [None, 0])
         diff = changed(old[0], c)
         if time.time() - old[1] > 3600 and (diff is None or any(re.search(r"\.rs$|Cargo\.(toml|lock)$", x) for x in diff)):
             sel.append(n)
     if not sel:
-        save()
         return False
     # The step longest without a result goes first, so that a moving main does not starve the later ones.
     sel = sorted(sel, key=lambda n: S["stepped"].get(n, 0))[:1]
     S["stepped"][sel[0]] = time.time()
     run = f"{time.strftime('%Y%m%d-%H%M%S')}-{c[:9]}"
-    d = LEAN / "logs" / run
+    d = LOOP / "logs" / f"checks-{run}" if FORGE else LEAN / "logs" / run
     d.mkdir(parents=True)
     (d / "rev").write_text(f"integrator {c}\n")
-    doing("lean", f"building {sel[0]} at {c[:9]}")
+    doing(who, f"checking {sel[0]} at {c[:9]}")
+    if FORGE:                                        # the batch may have put older files in place of ones that do not compile
+        checkout(src, c)
     if sel == ["cargo:features"]:
-        got = {n: check(n, cmd, c, src, d / f"{re.sub(r'[^a-z0-9]+', '_', n)}.log", "lean", {"CARGO_TARGET_DIR": str(ROOT / "target-head")})
+        got = {n: check(n, cmd, c, src, d / f"{re.sub(r'[^a-z0-9]+', '_', n)}.log", who, {"CARGO_TARGET_DIR": str(CHECK_TARGET)})
                for n, cmd in FEATURE_CHECKS}
     else:
-        # Each step inside takes its own memory cap; the emitted artifacts are already current.
-        env = dict(os.environ, HBV_ROOT=str(LEAN), HBV_TARGET=str(ROOT / "target-head"), CARGO_BUILD_JOBS="4", HBV_LEAN_THREADS="4")
+        # The emitted artifacts are there already. On forge this step's scope holds the whole driver, on hbox each step inside has its own.
+        env = {"HBV_ROOT": str(CHECK_ROOT), "HBV_TARGET": str(CHECK_TARGET), "CARGO_BUILD_JOBS": "12" if FORGE else "4", "HBV_LEAN_THREADS": "4", "HBV_EMITTED": "1"}
         shutil.copyfile(src / "scripts/hbox_verdict.sh", d / "driver.sh")
-        with open(d / "driver.log", "w") as out:
-            p = subprocess.Popen([f"{os.environ['HOME']}/.local/bin/swarm-slot", "--lane", "integrator", "--slot", "integ-lean", "--jobs", "8",
-                                  "env", "-u", "SWARM_BUILD_INNER", "bash", str(d / "driver.sh"), "--on-hbox", str(d), *sel],
-                                 cwd=src, env=env | {"HBV_EMITTED": "1"}, stdout=out, stderr=subprocess.STDOUT, start_new_session=True)
-            KIDS.add(p.pid)
-            try:
-                p.wait(6 * 3600)
-            except subprocess.TimeoutExpired:
-                os.killpg(p.pid, signal.SIGTERM)
-                p.wait()
-            KIDS.discard(p.pid)
+        step(who, "checks", f"{'' if FORGE else 'env -u SWARM_BUILD_INNER '}bash {d}/driver.sh --on-hbox {d} {sel[0]}", d / "driver.log",
+             BUILD_MEM, 3600, src, env, "integ-build" if FORGE else "integ-lean", 12 if FORGE else 8)
         got = steps_of(d, c)
     note(got, c)
     S["cargo_at"][sel[0]] = [c, time.time()]
-    log(f"lean {c[:9]}: " + " ".join(f"{n}={g['status']}/{g['secs']}s" for n, g in got.items()))
+    log(f"checks {c[:9]}: " + " ".join(f"{n}={g['status']}/{g['secs']}s" for n, g in got.items()))
     save()
     return True
 
@@ -663,6 +665,7 @@ def note(got, c):
     with LOCK:
         for n, g in got.items():
             old = S["lean"].get(n, {})
+            g["at"] = time.time()
             g["since"] = old.get("since", c) if g["status"] != "green" and old.get("status", "green") != "green" else c
             S["lean"][n] = g
 
@@ -818,7 +821,9 @@ def build(src, commit, gates, d, crates, ws, last):
             sel += [x for t in sorted(want) if t[0] != "lib" for x in (f"--{t[0]}", t[1])] + (["--features", feat] if feat else [])
             lg = d / f"build-{n}.{k}.log"
             doing("batch", f"building {what}{' with ' + feat if feat else ''} at {commit[:9]}{f', again without {len(said)} that failed' if said else ''}")
-            quick = "" if man != "Cargo.toml" else "".join(f" --config profile.test.package.{c}.opt-level=1" for c in QUICK if c in ws.member)
+            quick = "" if man != "Cargo.toml" else (" --config profile.test.incremental=false" if FORGE else "") + "".join(
+                f" --config profile.test.package.{c}.opt-level=1" + (f" --config profile.test.package.{c}.incremental=true" if FORGE else "")
+                for c in QUICK if c in ws.member)
             cmd = f"cargo test{quick} --locked --no-run --timings --message-format=json-render-diagnostics " + " ".join(map(shlex.quote, sel)) + f" > {lg}.json"
             rc, s, pk, killed = step("batch", "build", cmd, lg, BUILD_MEM, 2 * 3600, src,
                                 BUILD_ENV | {"RUSTC_WRAPPER": str(LOOP / "rustc-leaf"), "CARGO_TARGET_DIR": str(GATE / ("target" if man == "Cargo.toml" else "target-standalone"))},
@@ -1127,7 +1132,7 @@ def batch_loop():
                     S["wide"][sets[0]] = time.time()
                     batch(pick, wide=sets[0])
                     continue
-            if not FORGE and any(g.get("queued") for g in S["gates"].values()) and S["batches"] and time.time() - S["batches"][-1]["at"] < 2 * WIDE_S:
+            if not FORGE and any(g.get("queued") for g in S["gates"].values()) and S["batches"] and time.time() - S["batches"][-1]["at"] < WIDE_S:
                 doing("batch", "idle: the heavy gates of the last batch still run")
                 time.sleep(20)
                 continue
@@ -1142,6 +1147,8 @@ def batch_loop():
                 if FORGE and (diff is None or any(x.endswith((".rs", ".toml", ".lock")) for x in diff)) and not any((LOOP / "requests").glob("*.json")):
                     if batch(pick, alone=True):
                         S["alone"] = pick
+                if FORGE and not any((LOOP / "requests").glob("*.json")):
+                    cargo_checks(pick, "batch")
         except Exception:
             log("batch: " + traceback.format_exc()[-2500:])
             doing("batch", "failed; see runner.log")
@@ -1392,6 +1399,10 @@ def slow_loop(who, heavy):
                 doing(who, "idle")
                 time.sleep(20)
                 continue
+            if EMITTING.is_set():
+                doing(who, f"waiting for the emission to end ({len(q)} in the queue)")
+                time.sleep(10)
+                continue
             gid = min(q)[2]
             with LOCK:
                 j = S["gates"].get(gid, {}).get("queued")
@@ -1436,7 +1447,7 @@ def render(states):
     o.append(f"Written {time.strftime('%m-%d %H:%M:%S %Z')}. origin/main is {(heads or ['?'])[-1][:9]}.")
     for h, (st, now, load, free) in states.items():
         g |= {k: x | {"host": h} for k, x in st["gates"].items()}
-        lean |= {k: x | {"host": h} for k, x in st["lean"].items()}
+        lean |= {k: x | {"host": h} for k, x in st["lean"].items() if x.get("at", 0) >= lean.get(k, {}).get("at", 0)}      # both machines have some
         if h != "dregg-forge":
             emit_, sbf_ = st["emit"], st["sbf"]
         locks |= st["locks"]
@@ -1523,6 +1534,8 @@ def run():
         c = (d / "rev").read_text().split()[1]
         note({n: g for n, g in steps_of(d, c).items() if S["lean"].get(n, {}).get("log") != g["log"]}, c)
     S["wide"] = S["wide"] or {}
+    for k in [k for k in S["lean"] if not FORGE and re.match(r"cargo:(?!workspace$|vulkan)|wasm:", k)]:      # forge's since 12-23
+        del S["lean"][k]
     (LOOP / "rustc-leaf").write_text(LEAF_RUSTC)
     (LOOP / "rustc-leaf").chmod(0o755)
     HEAVY_BINS.mkdir(exist_ok=True)
@@ -1564,7 +1577,8 @@ def run():
 # ---------------------------------------------------------------------------------------------
 HOME = Path(os.path.expanduser("~"))
 ST = HOME / ".dww-xbus/integrator"
-ME = "opus-batch-integrator"
+ME = "opus-integration-cycle"
+NAMES = ("integrator", ME, "opus-batch-integrator")      # what lanes write to
 
 
 def ssh(host, cmd, inp=None, timeout=120):
@@ -1657,7 +1671,7 @@ def mac():
                     e = json.loads(l)
                 except ValueError:
                     continue
-                if e.get("type") in ("msg", "ask") and e.get("to") in ("integrator", ME) and e.get("from") != ME:
+                if e.get("type") in ("msg", "ask") and e.get("to") in NAMES and e.get("from") != ME:
                     m = ASK.match(" ".join(str(e.get("text", "")).split()))
                     if m:
                         rq = {"lane": e["from"], "crate": m[1], "target": m[2] or "lib", "filters": m[3].strip()}
