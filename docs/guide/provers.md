@@ -21,6 +21,7 @@ The key file is made if there is none, and the command prints its public key. Th
 | `--sequencer` | More than once for a network of many producers, which are asked in turn |
 | `--vault` | Base58 or hex |
 | `--gpu` | Prove on a graphics card, in a build with the `vulkan` feature |
+| `--threads` | How many threads to prove on. By default, as many as the machine has cores, and each keeps a core to itself while the prover runs |
 | `--idle-s` | Stop after so many seconds without a job |
 
 ## On a graphics card
@@ -30,28 +31,25 @@ cargo build --release --locked -p solana-squared-node --features vulkan
 target/release/solana-squared prove --gpu --sequencer … --vault … --key-file prover.key
 ```
 
-The build compiles the shaders with the `glslang` release that `dsig-v2/crates/dsig-vulkan/shaders/GLSLANG_VERSION` names, and stops when it does not find it. It looks in `$GLSLANG`, then on `PATH`. The proof has the same bytes whether the processor or the card made it.
+The build compiles the shaders with the `glslang` release that `dsig-v2/crates/dsig-vulkan/shaders/GLSLANG_VERSION` names, and stops when it does not find it. It looks in `$GLSLANG`, then on `PATH`. The card has to offer compute subgroups of 32. A Radeon RX 6750 XT has run it, and no NVIDIA card has yet. The proof has the same bytes whether the processor or the card made it.
 
 ## Measure a machine
 
 ```sh
-target/release/solana-squared prove-bench --room small --runs 3
+target/release/solana-squared prove-bench --room open --threads 8
 target/release/solana-squared prove-bench --room open --gpu
 ```
 
-It times a full batch, once for the committee and once for Solana, checks each proof, and sends nothing anywhere.
+It times a full batch, once for the committee and once for Solana, checks each proof, and sends nothing anywhere. `--profile` is the network's, which its `/status` names; the default is what `keygen` writes, `everyday80`.
 
-A *room* is the shape a proof is made for: how many of each kind of action fit. A vault names one key, so it has one room. Measured on eight threads of a machine that other builds were using, so take the times as upper figures:
+A *room* is the shape a proof is made for: how many of each kind of action fit. A vault names one key, so it has one room. `keygen` makes a vault for the room `open`, since it is the smallest that takes every kind of entry of the queue. It has room for 20 transactions, 8 deposits, 16 exits and 2 new accounts. A full batch of it at `everyday80`, on one core of a Ryzen AI 9 HX 370 held at 4 GHz with nothing else on it (2026-12-24):
 
-| Room | Actions | Proof | Proved in |
-|---|---|---|---|
-| `small` | 4 | 195 KB | 1.1 s |
-| `large` | 28 | 242 KB | 7.8 s |
-| `open` | 20 transactions, 8 deposits, 16 exits, 2 new accounts | 278 KB | 8.2 s |
-| `huge` | 108 | 307 KB | 9.5 s |
-| `span` | 1,032 | 380 KB | 79 s |
+| Room | Proof | Size | Proved in | Memory |
+|---|---|---|---|---|
+| `open` | for Solana | 243 KB | 0.86 s | 0.8 GB |
+| | for the committee | 709 KB | 1.7 s | 0.8 GB |
 
-`docs/notes/proof-size.md` says where the bytes go. `keygen` makes a vault for the room `open`, since it is the smallest that takes every kind of entry of the queue.
+An empty batch takes as long as a full one. How much faster more cores make it was not measured on a quiet machine. The other rooms are `small`, `large`, `huge`, `queue`, `claims` and `span`: `prove-bench` times each. `docs/notes/proof-size.md` says where the bytes of their proofs go, at the profile `standard128`.
 
 ## What a prover can do wrong
 

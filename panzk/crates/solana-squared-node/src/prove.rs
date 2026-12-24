@@ -290,6 +290,17 @@ fn prove_l1(room: &str, tape: &ProvingTape, profile: BinZkProfile, gpu: bool) ->
 mod tests {
     use super::*;
 
+    /// The size that the guide gives an operator is that of the proof for Solana that a network of `keygen`'s asks for, within a twentieth.
+    #[test]
+    fn the_guide_has_the_size_of_the_proof_that_a_network_asks_for() {
+        let guide = include_str!("../../../../docs/guide/provers.md");
+        let row = guide.lines().find(|l| l.starts_with("| `open` | for Solana |")).expect("a row of the room");
+        let said: usize = row.split('|').find_map(|c| c.trim().strip_suffix(" KB")).and_then(|n| n.parse().ok()).expect("a size in KB");
+        let tape = ROOMS.iter().find(|r| r.0 == "open").unwrap().1.full().unwrap().proving_tape();
+        let made = prove_l1("open", &tape, BinZkProfile::Everyday80, false).unwrap();
+        assert!(made.abs_diff(1_000 * said) <= made / 20, "docs/guide/provers.md says {said} KB, and the proof is {made} bytes: `solana-squared prove-bench` has the table");
+    }
+
     #[test]
     fn a_request_is_its_signers_for_one_vault_target_body_and_time() {
         let (key, vault, now) = (SigningKey::from_bytes(&[7; 32]), [3; 32], 1_000_000);
