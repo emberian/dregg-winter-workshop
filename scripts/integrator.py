@@ -99,7 +99,7 @@ FEATURE_CHECKS = [
 LOCK = threading.RLock()
 S = {"gates": {}, "arts": {}, "artlog": [], "artseq": 0, "sbf": {}, "good": {}, "lean": {}, "emit": {},
      "emitted": None, "batches": [], "cargo_at": {}, "head": None,
-     "seen": [], "locks": {}, "wide": {}, "stepped": {}, "built": {}, "elsewhere": [], "need": {}, "copied": None}
+     "seen": [], "locks": {}, "wide": {}, "stepped": {}, "built": {}, "elsewhere": [], "need": {}, "copied": None, "broken": {}}
 KIDS = set()                 # process groups of running steps
 NOW = {}                     # thread -> what it is doing
 
@@ -699,6 +699,49 @@ def resolve(src, commit, g):
 # the test profile's.
 QUICK = ("panzk-zkvm", "dreggference-node", "dreggference-sdk", "solana-squared-node", "dreggference-lease", "dreggference-wire",
          "panzk-spined")
+# The rustc of a batch. cargo starts nothing new after a compile error and has no --keep-going for tests; but
+# nothing is built from a test harness, so when one does not compile, this leaves a file with the errors where
+# its executable would be and lets cargo go on. build() reads and removes it, so that the next build tries again.
+LEAF_MARK = b"#!/bin/false not compiled\n"
+LEAF_RUSTC = """#!/bin/bash
+rustc=$1; shift
+case " $* " in *" --test "*) ;; *) exec "$rustc" "$@" ;; esac
+name= dir= extra= prev=
+for a in "$@"; do
+  case $prev in --crate-name) name=$a ;; --out-dir) dir=$a ;; esac
+  case $a in extra-filename=*) extra=${a#extra-filename=} ;; esac
+  prev=$a
+done
+err=$(mktemp); trap 'rm -f "$err"' EXIT
+"$rustc" "$@" 2> >(tee "$err" >&2); rc=$?
+[ "$rc" = 1 ] && [ -n "$name" ] && [ -n "$dir" ] || exit "$rc"
+wait
+{ echo '#!/bin/false not compiled'; cat "$err"; } > "$dir/$name$extra"; chmod +x "$dir/$name$extra"
+exit 0
+"""
+
+
+def not_compiled(exe):
+    """The errors a harness did not compile with, when `exe` is LEAF_RUSTC's file; which is then removed."""
+    try:
+        with open(exe, "rb") as f:
+            if f.read(len(LEAF_MARK)) != LEAF_MARK:
+                return None
+            lines = f.read().decode(errors="replace").splitlines()
+    except OSError:
+        return "its executable is gone"
+    os.unlink(exe)
+    out = []
+    for l in lines:
+        try:
+            e = json.loads(l)
+        except ValueError:
+            continue
+        if e.get("level") == "error" and e.get("rendered") and "aborting due to" not in e["message"]:
+            out.append(" ".join(e["rendered"].split("\n")[:2]).strip())
+    return " | ".join(out[:2])[:400] + (f" and {len(out) - 2} more" if len(out) > 2 else "") or "rustc failed without an error message"
+
+
 FAILED = re.compile(r"could not compile `([\w-]+)`(?: \((lib test|lib|bin|test|example|build script|bench)(?: \"([^\"]+)\")?(?: test)?\))?")
 
 
@@ -708,9 +751,9 @@ def build(src, commit, gates, d, crates, ws, last):
     because Cargo unites the features of the crates it is called for, and another selection is another
     build of most of the workspace.
 
-    `cargo test --no-run` starts nothing new after its first error. So a test, example or binary that does
-    not compile is left out and the rest built again; for a library the caller first tries other files,
-    and in its `last` round the crate and all that is built from it are left out.
+    A test harness that does not compile costs only its own gates (LEAF_RUSTC). A binary or example that
+    does not is left out and the rest built again; for a library the caller first tries other files, and in
+    its `last` round the crate and all that is built from it are left out.
 
     Returns {(package id, features, kind, name): executable}, what did not compile under the same keys,
     {crate: kinds that failed} for libraries, and the packages that compiled."""
@@ -724,6 +767,28 @@ def build(src, commit, gates, d, crates, ws, last):
         want = {tuple(t) for g in gs for t in g["targets"]}
         pick = [one] if one else sorted(crates) if man == "Cargo.toml" else []
         said, secs, peak, jobs = {}, 0, 0, BUILD_JOBS if man == "Cargo.toml" else 4
+
+        def leave_out(c, kind, name):
+            """Without this target; for a library, without its crate and, unless only its tests fail, what is built from it."""
+            nonlocal pick
+            if kind in ("test", "bin", "example", "bench"):
+                want.discard((kind, name))
+                return
+            gone = {x for x in pick if x == c or c in ws.member and ws.dir(ws.member[c]) in ws.closure(x)} if kind != "lib test" else {c}
+            pick = [x for x in pick if x not in gone]
+            for x in gone:
+                said.setdefault((x, "lib", ""), said[(c, kind, name)])
+
+        # What did not compile before does not now unless something it is built from changed.
+        for key, b in list(S["broken"].items()):
+            c, kind, name = key.split("|")
+            if man == "Cargo.toml" and not one and not feat and c in ws.member:
+                diff = changed(b["commit"], commit)
+                if diff is not None and not any(under(p, ws.closure(c)) for p in diff) and (b["arts"] == S["copied"]):
+                    said[(c, kind, name)] = b["err"]
+                    leave_out(c, kind, name)
+                else:
+                    S["broken"].pop(key, None)
         for k in range(12):
             sel = [x for c in pick for x in ("-p", c)] if man == "Cargo.toml" else ["--manifest-path", man]
             sel += ["--lib"] if any(t[0] == "lib" for t in want) else []
@@ -733,7 +798,7 @@ def build(src, commit, gates, d, crates, ws, last):
             quick = "" if man != "Cargo.toml" else "".join(f" --config profile.test.package.{c}.opt-level=1" for c in QUICK if c in ws.member)
             cmd = f"cargo test{quick} --locked --no-run --timings --message-format=json-render-diagnostics " + " ".join(map(shlex.quote, sel)) + f" > {lg}.json"
             rc, s, pk, killed = step("batch", "build", cmd, lg, BUILD_MEM, 2 * 3600, src,
-                                BUILD_ENV | {"CARGO_TARGET_DIR": str(GATE / ("target" if man == "Cargo.toml" else "target-standalone"))},
+                                BUILD_ENV | {"RUSTC_WRAPPER": str(LOOP / "rustc-leaf"), "CARGO_TARGET_DIR": str(GATE / ("target" if man == "Cargo.toml" else "target-standalone"))},
                                 "integ-build" if man == "Cargo.toml" else "integ-build2", jobs, weight=400 if FORGE else None)
             secs, peak = secs + s, max(peak, pk)
             if not Path(f"{lg}.json").exists():
@@ -747,7 +812,12 @@ def build(src, commit, gates, d, crates, ws, last):
                     kind = "lib" if any("lib" in x or x == "proc-macro" for x in ks) else ks[0]
                     compiled.add(e["package_id"])
                     if e.get("executable") and (e["profile"]["test"] or kind in ("test", "bench")):
-                        exe[(e["package_id"], feat, kind, e["target"]["name"])] = e["executable"]
+                        key = (e["package_id"], feat, kind, e["target"]["name"])
+                        why = not_compiled(e["executable"])
+                        if why:
+                            err[key] = {"log": str(lg), "note": why}
+                        else:
+                            exe[key] = e["executable"]
             if rc == 0:
                 break
             if killed and jobs > 2:           # out of memory: what was compiled stays, the rest with fewer at once
@@ -766,16 +836,15 @@ def build(src, commit, gates, d, crates, ws, last):
                 mine = [b for b in blocks if f"--> {here}/" in b or f"--> {here}/".replace(os.path.dirname(man) + "/", "") in b] or blocks
                 said[(c, kind, name)] = {"log": str(lg), "note": " | ".join(" ".join(b.split("\n")[:2]).strip() for b in mine[:2])[:400]}
                 if kind in ("test", "bin", "example", "bench"):
-                    want.discard((kind, name))
+                    leave_out(c, kind, name)
                 else:
                     libs.setdefault(c, set()).add(kind)
-                    if last and man == "Cargo.toml" and not one:
-                        gone = {x for x in pick if x == c or c in ws.member and ws.dir(ws.member[c]) in ws.closure(x)} if kind != "lib test" else {c}
-                        pick = [x for x in pick if x not in gone]
-                        for x in gone:
-                            said.setdefault((x, "lib", ""), said[(c, kind, name)])
-                    else:
+                    if not last or man != "Cargo.toml" or one:
                         stop = True
+                        continue
+                    leave_out(c, kind, name)
+                if man == "Cargo.toml" and not one and not feat:
+                    S["broken"][f"{c}|{kind}|{name}"] = {"commit": commit, "arts": S["copied"], "err": said[(c, kind, name)]}
             if stop or not want or man == "Cargo.toml" and not pick:
                 break
         with open(d / "times", "a") as f:
@@ -783,7 +852,7 @@ def build(src, commit, gates, d, crates, ws, last):
         for g in gs:
             for t in g["targets"]:
                 key = (g["pid"], feat) + tuple(t)
-                if key not in exe:
+                if key not in exe and key not in err:
                     err[key] = (said.get((g["name"], t[0], t[1])) or said.get((g["name"], "lib test", "")) or said.get((g["name"], "lib", ""))
                                 or next(iter(said.values()), {"log": str(lg), "note": f"not built; cargo exit {rc}"}))
 
@@ -1089,7 +1158,7 @@ def batch(c, wide=None, asked=False):
         rnd = rnd + 1 if healed else 2
     with LOCK:
         for n, i in ws.member.items():
-            if i in compiled and n not in libs and not any(under(p, [ws.dir(i)]) for p, _ in swaps):
+            if i in compiled and n not in libs and not any(k.startswith(n + "|lib") for k in S["broken"]) and not any(under(p, [ws.dir(i)]) for p, _ in swaps):
                 S["good"][n] = c
     t["build"] = time.time() - t0 - sum(t.values())
     # What has to run: gates whose executable changed, or whose data did (files in the crate's
@@ -1368,6 +1437,8 @@ def run():
         c = (d / "rev").read_text().split()[1]
         note({n: g for n, g in steps_of(d, c).items() if S["lean"].get(n, {}).get("log") != g["log"]}, c)
     S["wide"] = S["wide"] or {}
+    (LOOP / "rustc-leaf").write_text(LEAF_RUSTC)
+    (LOOP / "rustc-leaf").chmod(0o755)
     HEAVY_BINS.mkdir(exist_ok=True)
     kept = {g["queued"].get("own") for g in S["gates"].values() if g.get("queued")}
     for f in HEAVY_BINS.iterdir():
