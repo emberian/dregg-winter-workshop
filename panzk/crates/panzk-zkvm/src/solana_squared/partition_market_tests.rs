@@ -7,7 +7,10 @@ use dreggference_wire::pool5::pool5_pk_prf;
 use dsig_realcrypto::mlkem_diversified::Wallet;
 
 use super::*;
+use crate::solana_squared::market_evidence::tests::{feed, history};
+use crate::solana_squared::market_rule::{Bits, Path, Read, Stat, Window};
 use crate::solana_squared::partition_split::split_circuits;
+use crate::solana_squared::portfolio::Prog;
 use crate::solana_squared::shielded_note::{CIRCUITS, receive};
 use crate::solana_squared::step::tx_of;
 
@@ -23,10 +26,23 @@ fn signer(i: u8) -> SigningKey {
     SigningKey::from_bytes(&[i; 32])
 }
 
-/// Lean `loan`: sets of 100 atoms, 50 of which are worth the number; the lender is owed 300.
+/// The price of the pool of [`history`], in units of 50: 50, 200, 450 and 200 over its slots 10 to 13.
+fn price(stat: Stat) -> Path {
+    Path { feed: feed(), read: Read::Square { a: Bits { lo: 0, n: 128 }, cut: 32, shift: 64, unit: 50 }, window: Window { start: 10, every: 1, count: 4 }, stat }
+}
+
+/// Lean `loan`: sets of 100 atoms, 50 of which are worth the number; the lender is owed 300. The number is the pool's last price.
 fn loan() -> MarketKey {
-    let signers = (1..4).map(|i| signer(i).verifying_key().to_bytes()).collect();
-    MarketKey { basis: Basis::Waterfall { unit: 50, owed: vec![300] }, q: 100, signers, quorum: 3, opens: 1_000, deadline: 2_000, epoch_slots: 100_000 }
+    MarketKey { basis: Basis::Waterfall { unit: 50, owed: vec![300] }, q: 100, rule: Rule::Path(price(Stat::Last)), opens: 1_000, deadline: 2_000, epoch_slots: 100_000 }
+}
+
+/// The same loan at the word of three keys.
+fn signed_loan() -> MarketKey {
+    MarketKey { rule: Rule::Signers { signers: (1..4).map(|i| signer(i).verifying_key().to_bytes()).collect(), quorum: 3 }, ..loan() }
+}
+
+fn words(number: u64, words: Vec<Word>) -> Move {
+    Move::Resolve { number, evidence: Evidence::Words(words) }
 }
 
 fn word(m: &Market, i: u16, number: u64) -> Word {
@@ -70,7 +86,7 @@ fn split(m: &Market, sets: u64, nonce: u64) -> (Move, Digest, Vec<Owned>) {
         mine[0]
     });
     let owned = owned.collect();
-    (Move::Split { sets, notes: s.records, proof, nonce, opening: opening() }, tx, owned)
+    (Move::Split { sets, notes: s.records, proof, nonce, opening: opening(), with: vec![] }, tx, owned)
 }
 
 /// The transaction that pays what leaves by `a` to whom it names, `lamports` of it.
@@ -92,7 +108,7 @@ fn go(m: &mut Market, action: Move, tx: Digest, slot: u64) -> i64 {
     let made = m.leg(action, slot).unwrap();
     // A leg goes to its receivers as bytes, and a market to a node that comes late.
     let leg = MarketLeg::from_bytes(&made.leg.to_bytes()).unwrap();
-    leg.verify(&INST, &statement(m, &made, tx, slot), P).unwrap();
+    leg.verify(&INST, &statement(m, &made, tx, slot), &history().0, P).unwrap();
     let back = Market::from_bytes(made.after.key.clone(), &INST, &short(&at()), &made.after.to_bytes()).unwrap();
     assert_eq!((back.state.commitment(), back.to_bytes()), (made.after.state.commitment(), made.after.to_bytes()));
     *m = back;
@@ -154,7 +170,7 @@ fn a_loan_from_its_first_set_to_its_last_note() {
     let again = m.merge(&mine, 10, out, &address(9), P, [1; 32]).unwrap().0;
     assert!(m.leg(again, 7).is_err());
 
-    // The lender sells three of its ten, which nobody sees; then the median of three says the price.
+    // The lender sells three of its ten, which nobody sees; then somebody shows the pool's price, under the roots of the ledger. Nobody signs it.
     let (sale, records) = m.pay(&rest[0], 3, &address(5), &address(9), P, [3; 32]).unwrap();
     let (sold, kept) = (finds(5, &records)[0], finds(9, &records)[0]);
     assert_eq!((sold.note.amount, kept.note.amount), (3, 7));
@@ -163,10 +179,12 @@ fn a_loan_from_its_first_set_to_its_last_note() {
     let Move::Pay { spend, .. } = &sale else { unreachable!() };
     let bare = m.leg(Move::Pay { spend: spend.clone(), salt: spend_salt(&[]) }, 8).unwrap();
     let other = wide(&tx_of(&spend_salt(&[]), &[], [short(&at())].into_iter()));
-    assert!(bare.leg.verify(&INST, &statement(&m, &bare, other, 8), P).is_err());
+    assert!(bare.leg.verify(&INST, &statement(&m, &bare, other, 8), &history().0, P).is_err());
     assert_eq!(go(&mut m, sale, tx, 8), 0);
-    let words = vec![word(&m, 0, 200), word(&m, 1, 90_000), word(&m, 2, 200)];
-    go(&mut m, Move::Resolve { number: 200, words }, [0; 50], 1_500);
+    let (seen, shown) = history();
+    let says = m.resolve(shown[..4].to_vec(), &INST, &seen).unwrap();
+    assert!(matches!(says, Move::Resolve { number: 200, .. }));
+    go(&mut m, says, [0; 50], 1_500);
 
     // The lender's leg is worth 75 of 100 and the borrower's 25: each is paid whenever it comes, above or in an account of the ledger, and the hoard is then empty.
     let mut paid = 0;
@@ -182,7 +200,8 @@ fn a_loan_from_its_first_set_to_its_last_note() {
 
 #[test]
 fn a_receiver_takes_no_more_than_the_rules() {
-    let mut m = Market::new(loan(), &INST, &short(&at()), 0);
+    let mut m = Market::new(signed_loan(), &INST, &short(&at()), 0);
+    let seen = history().0;
     let (a, tx, mine) = split(&m, 4, 1);
 
     // A leg short; one twice; one more of a leg than was paid for; the legs in another order; and another market's: each with the proof its payer can make.
@@ -206,8 +225,8 @@ fn a_receiver_takes_no_more_than_the_rules() {
         let cms: Vec<Hash> = s.records.iter().map(|r| r.cm).collect();
         let proof = Box::new(s.proof(&cms, P, [3; 32])?);
         let tx = tx_of_split(&s.records, 1);
-        let made = m.leg(Move::Split { sets: 4, notes: s.records, proof, nonce: 1, opening: opening() }, 5)?;
-        made.leg.verify(&INST, &statement(&m, &made, tx, 5), P)
+        let made = m.leg(Move::Split { sets: 4, notes: s.records, proof, nonce: 1, opening: opening(), with: vec![] }, 5)?;
+        made.leg.verify(&INST, &statement(&m, &made, tx, 5), &seen, P)
     };
     let good = || m.splitting(4, address, &[1; 32]).unwrap();
     taken(good()).unwrap();
@@ -225,22 +244,22 @@ fn a_receiver_takes_no_more_than_the_rules() {
         let mut b = a.clone();
         if let Move::Split { notes, .. } = &mut b { *notes = other }
         let made = m.leg(b, 5).unwrap();
-        assert!(made.leg.verify(&INST, &statement(&m, &made, tx, 5), P).is_err());
+        assert!(made.leg.verify(&INST, &statement(&m, &made, tx, 5), &seen, P).is_err());
     }
     let made = m.leg(a.clone(), 5).unwrap();
-    assert!(made.leg.verify(&INST, &statement(&m, &made, [8; 50], 5), P).is_err());
+    assert!(made.leg.verify(&INST, &statement(&m, &made, [8; 50], 5), &seen, P).is_err());
     let mut cheap = statement(&m, &made, tx, 5);
     cheap.deltas[0].delta -= 1;
-    assert!(made.leg.verify(&INST, &cheap, P).is_err());
+    assert!(made.leg.verify(&INST, &cheap, &seen, P).is_err());
     go(&mut m, a, tx, 5);
 
     // Words: too few, one signer twice, not the median, another market's, too early and too late.
-    let try_ = |m: &Market, number, words: Vec<Word>, slot| {
-        let made = m.leg(Move::Resolve { number, words }, slot)?;
-        made.leg.verify(&INST, &statement(m, &made, [0; 50], slot), P)
+    let try_ = |m: &Market, number, w: Vec<Word>, slot| {
+        let made = m.leg(words(number, w), slot)?;
+        made.leg.verify(&INST, &statement(m, &made, [0; 50], slot), &seen, P)
     };
     let good = vec![word(&m, 0, 200), word(&m, 1, 210), word(&m, 2, 90_000)];
-    let other = Market::new(loan(), &INST, &[1; 4], 0);
+    let other = Market::new(signed_loan(), &INST, &[1; 4], 0);
     assert!(try_(&m, 200, good[..2].to_vec(), 1_500).is_err());
     assert!(try_(&m, 210, vec![good[0], good[1], good[1]], 1_500).is_err());
     assert!(try_(&m, 200, good.clone(), 1_500).is_err() && try_(&m, 90_000, good.clone(), 1_500).is_err());
@@ -255,12 +274,12 @@ fn a_receiver_takes_no_more_than_the_rules() {
     // No oracle: each leg has half. A note is redeemed as its own leg, for its own amount, to who its owner named, once.
     let out = (To::Above(TO), 0);
     let (r, _) = m.redeem(&mine[0], 0, 4, out, &address(0), P, [2; 32]).unwrap();
-    let Move::Redeem { spend, payout, .. } = &r else { unreachable!() };
+    let Move::Redeem { notes, payout, .. } = &r else { unreachable!() };
     let lie = |leg, amount, payout: Payout, paid| {
-        let action = Move::Redeem { leg, amount, spend: spend.clone(), payout };
+        let action = Move::Redeem { notes: vec![Redeemed { leg, amount, spend: notes[0].spend.clone() }], payout, with: vec![] };
         let tx = tx_out(&action, paid);
         let made = m.leg(action, 2_500)?;
-        made.leg.verify(&INST, &statement(&m, &made, tx, 2_500), P)
+        made.leg.verify(&INST, &statement(&m, &made, tx, 2_500), &seen, P)
     };
     assert!(lie(1, 4, *payout, 200).is_err());
     assert!(lie(0, 5, *payout, 250).is_err());
@@ -274,6 +293,121 @@ fn a_receiver_takes_no_more_than_the_rules() {
     let (r, _) = m.redeem(&mine[1], 1, 4, out, &address(1), P, [4; 32]).unwrap();
     let tx = tx_out(&r, 200);
     assert_eq!(go(&mut m, r, tx, 3_000), -200);
+}
+
+/// What a receiver takes for the number of a market without signers: what the states shown under its own roots say, and no word.
+#[test]
+fn nobody_signs_a_proved_number() {
+    let m = Market::new(loan(), &INST, &short(&at()), 0);
+    let (seen, shown) = history();
+    let take = |m: &Market, action: Move, seen: &Seen| {
+        let made = m.leg(action, 1_500)?;
+        made.leg.verify(&INST, &statement(m, &made, [0; 50], 1_500), seen, P)
+    };
+    let states = |number, s: &[Shown]| Move::Resolve { number, evidence: Evidence::Shown(s.to_vec()) };
+    take(&m, states(200, &shown[..4]), &seen).unwrap();
+    // Another number, fewer states, every signer's word, and a receiver that has not followed the ledger.
+    assert!(take(&m, states(201, &shown[..4]), &seen).is_err());
+    assert!(take(&m, states(200, &shown[3..4]), &seen).is_err());
+    assert!(take(&m, words(200, vec![word(&m, 0, 200), word(&m, 1, 200), word(&m, 2, 200)]), &seen).unwrap_err().contains("another kind"));
+    assert!(take(&m, states(200, &shown[..4]), &Seen::default()).is_err());
+    // And where the rule is of signers no state takes the place of their word.
+    let s = Market::new(signed_loan(), &INST, &short(&at()), 0);
+    assert!(take(&s, states(200, &shown[..4]), &seen).unwrap_err().contains("another kind"));
+    assert!(m.resolve(shown[..2].to_vec(), &INST, &seen).is_err());
+
+    // A barrier pays on the one slot that touched it, though the window's others are not shown; that it was not touched takes all of them.
+    let barrier = |level| Market::new(MarketKey { basis: Basis::Escrow, rule: Rule::Path(price(Stat::Touches { up: true, level })), ..loan() }, &INST, &short(&at()), 0);
+    let (hit, miss) = (barrier(450), barrier(451));
+    take(&hit, states(1, &shown[2..3]), &seen).unwrap();
+    assert!(take(&hit, states(0, &shown[..2]), &seen).is_err() && take(&miss, states(0, &shown[..3]), &seen).is_err());
+    take(&miss, states(0, &shown[..4]), &seen).unwrap();
+}
+
+/// A program over two markets, one of them on condition of the other's number: opened by one transaction and settled by one, whole or not at all.
+#[test]
+fn a_program_over_two_markets_settles_at_once() {
+    let ends = [wide(&[3, 1, 4, 1]), wide(&[2, 7, 1, 8])];
+    let cuts = || vec![100, 300];
+    // The first is in three cells of the mean price, 225. The second is the last price's cell where 450 was touched, and one more cell where not.
+    let cells = |n: u64| Basis::Ranges { cuts: (1..n).collect() };
+    let first = MarketKey { basis: Basis::Ranges { cuts: cuts() }, rule: Rule::Path(price(Stat::Mean)), ..loan() };
+    let touched = Box::new(Rule::Path(price(Stat::Touches { up: true, level: 450 })));
+    let given = Rule::Given { a: touched, cuts: vec![1], row: 1, b: Box::new(Rule::Path(price(Stat::Last))), then: cuts() };
+    let second = MarketKey { basis: cells(4), q: 40, rule: given, ..loan() };
+    let mut ms = [Market::new(first, &INST, &short(&ends[0]), 0), Market::new(second, &INST, &short(&ends[1]), 0)];
+    let (seen, shown) = history();
+
+    // Three claims on the middle cell of the first, less two on the second's middle cell if 450 is touched.
+    let claim = |market, leg| Box::new(Prog::Claim { market, leg });
+    let prog = Prog::Less(Box::new(Prog::Times(3, claim(0, 1))), Box::new(Prog::Times(2, claim(1, 1))));
+    let plan = prog.plan(&[3, 4]).unwrap();
+    assert_eq!((plan.cover.clone(), plan.held.clone()), (vec![0, 2], vec![vec![0, 3, 0], vec![2, 0, 2, 2]]));
+
+    // Sets in both markets, by one payer who signs one digest. What the program does not hold goes to holder 5.
+    let mine = |m: usize, leg: usize| plan.held[m][leg] != 0;
+    let splits: Vec<_> = ms.iter().zip(plan.opens()).enumerate().map(|(m, (k, (sets, _)))| k.splitting(sets, |i| address(if mine(m, i) { 1 } else { 5 }), &[m as u8 + 1; 32]).unwrap()).collect();
+    let each: Vec<Root> = splits.iter().map(|s| split_salt(&s.records, 7)).collect();
+    let opening = Opening { exits: vec![], keys: vec![[5; 4], short(&ends[0]), short(&ends[1])] };
+    let tx = wide(&tx_of(&portfolio::salt(&each), &[], opening.keys.iter().copied()));
+    let state = |i: usize, m: &Market, made: &Made, tx, slot| LegStatement { key: ends[i], ..statement(m, made, tx, slot) };
+    let mut cost = 0;
+    for (i, s) in splits.iter().enumerate() {
+        let proof = Box::new(s.prove(P, [i as u8 + 100; 32]).unwrap());
+        let of = |with: Vec<Root>| Move::Split { sets: s.of[0].1, notes: s.records.clone(), proof: proof.clone(), nonce: 7, opening: opening.clone(), with };
+        // Alone it is another transaction, and so it is beside a split that the payer did not sign.
+        for with in [vec![], vec![each[i]], vec![each[i], [1; 4]], vec![each[1 - i]]] {
+            let made = ms[i].leg(of(with), 5).unwrap();
+            assert!(made.leg.verify(&INST, &state(i, &ms[i], &made, tx, 5), &seen, P).is_err());
+        }
+        let made = ms[i].leg(of(each.clone()), 5).unwrap();
+        MarketLeg::from_bytes(&made.leg.to_bytes()).unwrap().verify(&INST, &state(i, &ms[i], &made, tx, 5), &seen, P).unwrap();
+        cost += made.moved;
+        ms[i] = made.after;
+    }
+    assert_eq!(cost, 3 * 100 + 2 * 40);
+
+    // Each market comes to its number by the same states.
+    for (i, n) in [(0, 225), (1, 1)] {
+        let says = ms[i].resolve(shown[..4].to_vec(), &INST, &seen).unwrap();
+        assert!(matches!(says, Move::Resolve { number, .. } if number == n));
+        let made = ms[i].leg(says, 1_500).unwrap();
+        made.leg.verify(&INST, &state(i, &ms[i], &made, [0; 50], 1_500), &seen, P).unwrap();
+        ms[i] = made.after;
+    }
+    let pays: Vec<Vec<u64>> = ms.iter().map(|m| m.key.pays(&m.state.outcome.unwrap()).unwrap()).collect();
+    // Both middle cells pay: three of 100, and two of 40 that the program owes and had set aside.
+    assert_eq!((prog.worth(&pays), plan.worth(&pays)), (Some(220), 300));
+    // The holder's notes: of the first market's middle cell, and of three cells of the second, of which none pays now. Holder 5 has the leg that pays there.
+    let found = |m: usize, who: usize| finds(who, &splits[m].records);
+    let (a, b) = (found(0, 1)[0], found(1, 5)[0]);
+    let settle = |of: [(Owned, u16, u64); 2]| {
+        let hold: Vec<Holding> = of.iter().zip(&ms).zip(&ends).map(|((n, m), at)| Holding { market: m, at: short(at), notes: vec![*n] }).collect();
+        redeem_together(&hold, (To::Above(TO), 10), &address(9), P, [3; 32])
+    };
+    // Whoever holds one leg in each redeems both at once, for one payee: 300 and 80, less the fee.
+    let moves = settle([(a, 1, 3), (b, 1, 2)]).unwrap();
+    let Move::Redeem { payout, with, .. } = &moves[0].0 else { unreachable!() };
+    assert_eq!(with, &[Part { market: short(&ends[0]), gone: 300 }, Part { market: short(&ends[1]), gone: 80 }]);
+    let tx_of_all = |n, keys: &[Key]| wide(&tx_of(&payout.salt, &[Crossing::value(TO, n)], keys.iter().map(short)));
+    let tx = tx_of_all(370, &ends);
+    for (i, (action, _)) in moves.iter().enumerate() {
+        let made = ms[i].leg(action.clone(), 1_600).unwrap();
+        let taken = |leg: &MarketLeg, tx| leg.verify(&INST, &state(i, &ms[i], &made, tx, 1_600), &seen, P);
+        taken(&MarketLeg::from_bytes(&made.leg.to_bytes()).unwrap(), tx).unwrap();
+        // One without the other, for another sum, or with less said of the other than it pays: no owner proved that.
+        assert!(taken(&made.leg, tx_of_all(370, &ends[i..=i])).is_err() && taken(&made.leg, tx_of_all(371, &ends)).is_err());
+        let mut lie = made.leg.clone();
+        let Move::Redeem { with, .. } = &mut lie.action else { unreachable!() };
+        with[1 - i].gone -= 1;
+        assert!(taken(&lie, tx).is_err() && taken(&lie, tx_of_all(369, &ends)).is_err());
+        with_none(&mut lie);
+        assert!(taken(&lie, tx_of_all(made.moved.unsigned_abs() - 10, &ends[i..=i])).is_err());
+    }
+}
+
+fn with_none(l: &mut MarketLeg) {
+    if let Move::Redeem { with, .. } = &mut l.action { with.clear() }
 }
 
 /// The digests that a wallet has, which holds no circuit.

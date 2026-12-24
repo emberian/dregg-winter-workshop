@@ -1811,7 +1811,7 @@ impl Backend<Proof> for Verifier<'_> {
             }),
             Proof::BasketStore(s) if self.name(&s.digest()) == *vk => self.step_ledger().and_then(|_| self.orders.store(st, s)),
             Proof::Agent(p) if self.name(&p.terms.digest()) == *vk => self.step_ledger().and_then(|_| p.check(&|d| self.name(d), &self.world.agents, st)),
-            Proof::Partition(p) if self.name(&p.key.digest()) == *vk => self.step_ledger().and_then(|of| p.verify(&of.instance(), st, of.profile)),
+            Proof::Partition(p) if self.name(&p.key.digest()) == *vk => self.step_ledger().and_then(|of| p.verify(&of.instance(), st, &self.world.seen, of.profile)),
             Proof::Dispatch(p) if self.name(&p.key.digest()) == *vk => self.step_ledger().and_then(|of| p.verify(&of.instance(), st, of.profile)),
             Proof::PayWord(p) if self.name(&p.channel.digest()) == *vk => p.check(&|d| self.name(d), st, &self.usage(vk, st)),
             Proof::GuardedWallet(p) if self.name(&p.policy.digest()) == *vk => {

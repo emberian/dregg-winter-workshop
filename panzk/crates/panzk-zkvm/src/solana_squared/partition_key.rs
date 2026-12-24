@@ -11,6 +11,8 @@ use dsig_field::keccak::turboshake256;
 use dsig_realcrypto::mlkem_diversified::Address as PayTo;
 
 use super::Digest;
+use super::market_rule::Rule;
+use super::portfolio::Part;
 use super::shielded_note::{CIRCUITS, Hash, Job, NoteRecord, Owned, PROFILES, bytes, pay_of, words};
 use super::step::Root;
 use crate::bushel_host::digest50;
@@ -187,9 +189,8 @@ pub struct MarketKey {
     pub basis: Basis,
     /// Lamports of a set.
     pub q: u64,
-    /// Who says the number: a median of at least `quorum` of them (Lean `Rule.median`).
-    pub signers: Vec<[u8; 32]>,
-    pub quorum: u16,
+    /// How the number is taken from the states of chains.
+    pub rule: Rule,
     /// The slots in which it is taken: from `opens` on, before `deadline`.
     pub opens: u64,
     pub deadline: u64,
@@ -199,32 +200,26 @@ pub struct MarketKey {
 
 impl MarketKey {
     pub fn digest(&self) -> Digest {
-        let n = [self.q, self.quorum.into(), self.opens, self.deadline, self.epoch_slots].map(u64::to_le_bytes).concat();
-        digest50(b"solana-squared.vk.partition/v2", &[&CIRCUITS[0], SPLITS.as_flattened(), &self.basis.to_bytes(), &n, self.signers.as_flattened()])
+        digest50(b"solana-squared.vk.partition/v3", &[&CIRCUITS[0], SPLITS.as_flattened(), &self.to_bytes()])
     }
 
     pub fn to_bytes(&self) -> Vec<u8> {
-        let n = [self.q, self.quorum.into(), self.opens, self.deadline, self.epoch_slots, self.signers.len() as u64].map(u64::to_le_bytes).concat();
-        [&self.basis.to_bytes(), &n, self.signers.as_flattened()].concat()
+        let mut b = self.basis.to_bytes();
+        b.extend([self.q, self.opens, self.deadline, self.epoch_slots].map(u64::to_le_bytes).as_flattened());
+        self.rule.write(&mut b);
+        b
     }
 
     /// Read [`Self::to_bytes`] from the front of `b`.
     pub fn read(b: &mut &[u8]) -> Option<Self> {
         let basis = Basis::read(b)?;
-        let (q, quorum, opens, deadline, epoch_slots, n) = (word(b)?, u16::try_from(word(b)?).ok()?, word(b)?, word(b)?, word(b)?, word(b)?);
-        let signers = (0..n).map(|_| take(b)).collect::<Option<_>>()?;
-        Some(MarketKey { basis, q, signers, quorum, opens, deadline, epoch_slots })
+        let (q, opens, deadline, epoch_slots) = (word(b)?, word(b)?, word(b)?, word(b)?);
+        let rule = Rule::read(b)?;
+        Some(MarketKey { basis, q, rule, opens, deadline, epoch_slots })
     }
 
     pub fn sound(&self) -> bool {
-        let named = |i: usize| self.signers[..i].contains(&self.signers[i]);
-        self.q != 0
-            && self.q < LIMIT
-            && self.basis.sound(self.q)
-            && self.quorum != 0
-            && usize::from(self.quorum) <= self.signers.len()
-            && !(0..self.signers.len()).any(named)
-            && self.epoch_slots != 0
+        self.q != 0 && self.q < LIMIT && self.basis.sound(self.q) && self.rule.sound() && self.epoch_slots != 0
     }
 
     /// What each leg of a set is paid at `outcome`.
@@ -303,13 +298,15 @@ pub struct Payout {
     pub salt: Root,
 }
 
-/// What a spend that leaves is bound to: what of it leaves, to whom, and in which transaction.
-pub fn leave_binding(scope: &Hash, kind: &[u8], sets: u64, p: &Payout) -> Hash {
+/// What a spend that leaves is bound to: what of it leaves, to whom, in which transaction, and what other markets pay in it.
+pub fn leave_binding(scope: &Hash, kind: &[u8], of: &[u64], p: &Payout, with: &[Part]) -> Hash {
+    let of: Vec<u8> = of.iter().flat_map(|n| n.to_le_bytes()).collect();
+    let with: Vec<u8> = with.iter().flat_map(|w| [&bytes(&w.market)[..], &w.gone.to_le_bytes()].concat()).collect();
     let (way, to) = match p.to {
         To::Above(k) => (0u8, k),
         To::Here(k) => (1, k),
     };
-    hash32(b"solana-squared.partition-leave/v2", &[scope, kind, &sets.to_le_bytes(), &[way], &bytes(&to), &p.fee.to_le_bytes(), &bytes(&p.salt)])
+    hash32(b"solana-squared.partition-leave/v3", &[scope, kind, &of, &[way], &bytes(&to), &p.fee.to_le_bytes(), &bytes(&p.salt), &with])
 }
 
 pub fn pay_binding(scope: &Hash, salt: &Root) -> Hash {
