@@ -83,6 +83,7 @@ pub mod market_evidence;
 pub mod market_rule;
 pub mod mempool;
 pub mod operator;
+pub mod partition_hall;
 pub mod partition_key;
 pub mod partition_market;
 pub mod partition_split;
