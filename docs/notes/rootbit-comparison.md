@@ -94,8 +94,9 @@ frozen, or a batch could take in what went back.
 * **Short constants.** Rootbit writes a constant of 32 bits as a `mov` of 8 bytes. Ours were `lddw`, 16 bytes, everywhere, and were loaded before every operation
   and comparison. `Vault/Stm.lean` now makes them immediates, with `Stm.does`, `accepted` and `taken` proved of the new code. The vault's program went from 371,936 to
   **325,864 bytes**, and 147 transactions of its tests from 3,216,085 to **3,163,080 units**, none dearer.
-* **A shared exit for refusals.** Done in the kernels above: a check is one jump of 8 bytes. In the vault a refusal is an access where nothing is, and that costs the caller: a
-  refusal that ran 247 instructions was charged the transaction's whole limit, 200,000 units. An exit with an error code would be charged for what ran.
+* **A shared exit for refusals.** Done in the kernels above: a check is one jump of 8 bytes. In the vault a refusal was an access where nothing is, and a
+  refusal that ran 247 instructions was charged the transaction's whole limit, 200,000 units. It is a return now, with a number that says which check it was
+  (`Stm.refusal`), and is charged for what ran.
 * **A branch with two sides.** `Code` had `unless` and no `else`, so the vault's entry compares its opcode with every handler's in turn. `ite` was added for these kernels, with its
   case of `Exec.run`; it is a prototype and not in this tree.
 

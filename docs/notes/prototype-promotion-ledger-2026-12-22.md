@@ -93,9 +93,11 @@ On dregg-forge (16 vCPU, shared, not an isolated bench core), `measure` profile,
 
 ## Open
 
-* **Slots are the proposer's word.** `Action::Tick` asks for nothing, and every delay in L² (the wallet's, a channel's expiry,
-  the gates') is counted in slots. `clock.rs` prices them for a receiver that keeps a clock; `batch::receive` and the L1
-  program do not ask for one.
+* **The ledger's slots are the proposer's word, on every network.** `Action::Tick` asks for nothing, and every delay in L² (the wallet's recovery,
+  a channel's expiry, the gates') is counted in them. A node puts one tick in each batch, so there a delay is a number of batches, whether they take
+  a second or a day; members make the batch again and refuse one that ticks more often, and the L1 program does not see it. L1's clock bounds another count, the slot of
+  the batch's tip, which the ledger's delays do not read. Only a vault that is wound out has the ledger's slots go on with Solana's. `clock.rs` prices
+  them for a receiver that keeps a clock, and only its test does.
 * The step ledger (`solanaSquaredStepBook`) takes wallet and channel legs as claims, checked beside its proof, not in it.
 * `sequential` has no probability in it, and nobody has measured the fastest hardware for one step.
 * Names on L² go to whoever creates the account first. The zero-reveal registration circuit is not checked there.

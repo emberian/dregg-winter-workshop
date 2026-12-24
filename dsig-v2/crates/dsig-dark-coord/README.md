@@ -22,8 +22,9 @@ and the Lean-emitted circuits loaded by `tape_loader`.
 2. **Commitments (`src/seal.rs`).** Inputs and settlement notes are sealed with domain-separated
    RFC 9861 `TurboSHAKE256` (`Keccak-p[1600, 12]`, `DOMAIN_LEAF = 0x1A`) into a 50-byte digest
    (unpacked as 12 `u32` + 1 `u16` canonical limbs). The seal is checked inside replicated boolean
-   MPC at admission and expanded into 12-round `Keccak-p[1600, 12]` R1CS rows (`expand_seals`)
-   matching Lean (`Dsig.DarkCoord.R1csBuilder.sealWordsNat` / `expandKeccakSealR`).
+   MPC at admission and expanded into 12-round `Keccak-p[1600, 12]` R1CS rows (`expand_seals`).
+   Those rows are written in Rust. Lean proves what a seal says (`Dsig.DarkCoord.R1csBuilder.sealFromR_sound`), not that these rows say it: its
+   `expandKeccakSealR` is the same program without a theorem, and nothing compares the two.
 3. **Dark frequent batch auction (`src/dark_fba.rs`).** Each trader secret-shares a bounded order
    histogram across the custodians next to a sealed input commitment. Local aggregation sends no
    bytes between custodians; the MPC crossing opens only the clearing tuple `(tick*, volume*)` and
