@@ -32,6 +32,11 @@ root = "SatCheck"
 name = "dsig-wiringkat"
 root = "WiringKat"
 
+# The Lean verifier of the Keccak GKR on proofs of crates/dsig-keccak-gkr, for its test `lean_verdicts`.
+[[lean_exe]]
+name = "dsig-gkr-verdicts"
+root = "KeccakGkrVerdicts"
+
 [[lean_exe]]
 name = "dsig-kats"
 root = "KatMain"

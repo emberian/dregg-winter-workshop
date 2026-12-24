@@ -325,6 +325,8 @@ rvlift-forks	dsig-slab	test:rv_key	-	one_key_for_both_ways	light	-	--nocapture
 rvlift-show	dsig-slab	test:rv_key	-	a_picture_is_what_its_proof_states	light	-	--nocapture
 rvlift-art	panzk-zkvm	test:solana_squared_collection	-	a_piece_is_minted	light	-	--nocapture
 keccakfloor	dsig-keccak-gkr	test:gkr	-	padded_batch_proof_is_the_padded_provers proof_bytes_of_fixed_inputs_are_pinned	light	-	-
+keccakfloor	dsig-keccak-gkr	test:lean_verdicts	-	lean_and_rust_say_the_same_of_every_proof	light	-	-
+keccakfloor	dsig-keccak-gkr	test:lean_conformance	-	lean_	light	-	-
 keccakfloor	dsig-keccak-gkr	lib	-	tail:: octet layer::tests::	light	-	-
 sf-bundle	panzk-zkvm	test:solana_slot	lean-native	slot_receipt_binds_its_parts	heavy	DSIG_THREADS=1 SOLANA_BLOCK_DIR=/tank/lanes/solspan/bank-steps:/tank/lanes/solblock:/home/ember/mdpool/solblock	--ignored --exact --nocapture
 f192-rust	dsig-binfield	lib	-	ext::k192::tests	light	-	-

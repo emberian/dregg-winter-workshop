@@ -8,6 +8,7 @@
 //! bound counts one degree per coefficient of each message. These tests tie the two together:
 //! the Lean definitions are transcribed here literally and compared with what the crate computes
 //! and sends.
+//! The transcription is by hand; `lean_verdicts.rs` compares whole verdicts with those of the Lean verifier itself.
 
 use dsig_binfield::poly::eq_table;
 use dsig_binfield::{BinExt, BinTranscript, GF2_64};

@@ -17,6 +17,10 @@ packed mode of a variant without checkpoint (`Keccak24`: 24 layers, `RC[23]` fir
    `c₁ = v + c₂` and `v ← c₀ + x (c₁ + x c₂)`, the prover's `below` value, and the check
    `v = w̃(ρ_row) · μ̃(ρ_pack) · below`; the input claim is at `ρ ++ r'_y`.
 
+The Rust is another program. `KeccakGkrVerify.verifyT_eq` gives `verifyGkr` a form that runs, and `crates/dsig-keccak-gkr/tests/lean_verdicts.rs`
+compares its verdicts and claims with the Rust verifier's on real proofs and on proofs with one word changed. That is a test: no theorem says
+that the Rust computes `verifyGkr` on every input.
+
 It returns the two boundary claims, `(r₀, top)` on the output table and `(ρ ++ r'_y, below)` on
 the input table, which the caller discharges against the committed tables (`BinPcs`).
 
