@@ -164,7 +164,7 @@ export DSIG_THREADS=2 CARGO_BUILD_JOBS=2
 (cd dreggference/crates/dreggference-col-dispute && cargo-build-sbf --arch v3 -j2)
 export DSIG_SOLANA_SBF_SO="$PWD/dsig-v2/crates/dsig-solana-sbf/target/deploy/dsig_solana_sbf.so"
 export DREGG_PROGRAM_SO="$PWD/dreggference/crates/dreggference-program/target/deploy/dreggference_program.so"
-export DISPUTE58_SO="$PWD/dreggference/crates/dreggference-col-dispute/target/deploy/dreggference_col_dispute.so"
+export DREGG_COL_DISPUTE_SO="$PWD/dreggference/crates/dreggference-col-dispute/target/deploy/dreggference_col_dispute.so"
 cargo test --locked -j2 -p dreggference-sdk --test pool5_payword102_and_relayer_litesvm --test pool5_coreceipt_cancel_litesvm --test svm_spine_vault --test row_packets -- --include-ignored --test-threads=1 --nocapture
 (cd dsig-v2/crates/dsig-solana-sbf && cargo test --locked -j2 --test svm_pq_zk_verifier -- --include-ignored --test-threads=1 --nocapture)
 ```

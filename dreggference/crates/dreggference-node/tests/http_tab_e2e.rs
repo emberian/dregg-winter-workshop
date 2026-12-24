@@ -50,6 +50,14 @@ use solana_signer::Signer;
 mod bonsai_column;
 
 fn deploy_so(name: &str) -> PathBuf {
+    let var = match name {
+        "dreggference_program.so" => "DREGG_PROGRAM_SO",
+        "dreggference_col_dispute.so" => "DREGG_COL_DISPUTE_SO",
+        _ => panic!("no variable for {name}"),
+    };
+    if let Some(p) = std::env::var_os(var) {
+        return PathBuf::from(p);
+    }
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("../../target/deploy")
         .join(name)

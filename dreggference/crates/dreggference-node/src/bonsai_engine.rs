@@ -13995,7 +13995,7 @@ pub(crate) mod tests {
             solana_signer::Signer::pubkey(&worker_kp).to_bytes(),
             worker_sk.verifying_key().to_bytes()
         );
-        let sbf_so_path = std::env::var_os("DISPUTE58_SO").map(std::path::PathBuf::from);
+        let sbf_so_path = std::env::var_os("DREGG_COL_DISPUTE_SO").map(std::path::PathBuf::from);
         let boot_sbf_svm = |path: &std::path::Path| -> litesvm::LiteSVM {
             let mut svm = litesvm::LiteSVM::new();
             crate::channel::install_full_ed25519_precompile(&mut svm);
@@ -14104,7 +14104,7 @@ pub(crate) mod tests {
             assert_eq!(&outcome.tombstone[..8], &DISPUTE58_CLOSED_MAGIC);
             assert_eq!(outcome.tombstone[8], Dispute58Status::SlashWorker as u8);
 
-            // When compiled SBPFv3 `dreggference_col_dispute.so` is provided via DISPUTE58_SO,
+            // When compiled SBPFv3 `dreggference_col_dispute.so` is provided via DREGG_COL_DISPUTE_SO,
             // execute the exact same Case B 2-round court live on Solana LiteSVM!
             if let Some(ref so_path) = sbf_so_path {
                 let mut svm = boot_sbf_svm(so_path);

@@ -42,7 +42,7 @@ layout matches the current wire version.
 export DSIG_THREADS=2
 (cd dreggference/crates/dreggference-program && cargo-build-sbf --arch v3 -j2)
 (cd dreggference/crates/dreggference-col-dispute && cargo-build-sbf --arch v3 -j2)
-export DISPUTE58_SO="$PWD/dreggference/crates/dreggference-col-dispute/target/deploy/dreggference_col_dispute.so"
+export DREGG_COL_DISPUTE_SO="$PWD/dreggference/crates/dreggference-col-dispute/target/deploy/dreggference_col_dispute.so"
 export DREGG_PROGRAM_SO="$PWD/dreggference/crates/dreggference-program/target/deploy/dreggference_program.so"
 cargo test --offline -j2 -p dreggference-sdk --test svm_e2e -- mldsa --test-threads=1 --nocapture
 ```

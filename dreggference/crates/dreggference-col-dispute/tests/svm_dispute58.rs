@@ -1,6 +1,6 @@
 //! End-to-end LiteSVM execution of the `Dispute58` court `.so` at worst-case Merkle depths.
 //!
-//! Build the program first (`cargo-build-sbf -- --locked`), or point `DISPUTE58_SO` at a build.
+//! Build the program first (`cargo-build-sbf -- --locked`), or point `DREGG_COL_DISPUTE_SO` at a build.
 //! Every round runs as a real transaction under the default `200,000` CU budget, so a stack-frame
 //! fault or a CU blow-up in any handler fails the test instead of only a host-side unit test.
 use hfhss_wire::col_dispute::dispute58::host::*;
@@ -125,7 +125,7 @@ impl Court {
     fn new() -> Self {
         let mut svm = LiteSVM::new();
         install_ed25519_precompile(&mut svm);
-        let path = std::env::var_os("DISPUTE58_SO")
+        let path = std::env::var_os("DREGG_COL_DISPUTE_SO")
             .map(PathBuf::from)
             .unwrap_or_else(|| {
                 PathBuf::from(env!("CARGO_MANIFEST_DIR"))

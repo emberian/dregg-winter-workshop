@@ -115,7 +115,7 @@ const FIXTURE_HONEST_PTQ1: &[u8] =
 fn deploy_so(name: &str) -> PathBuf {
     let env_key = match name {
         "dreggference_program.so" => Some("DREGG_PROGRAM_SO"),
-        "dreggference_col_dispute.so" => Some("DISPUTE58_SO"),
+        "dreggference_col_dispute.so" => Some("DREGG_COL_DISPUTE_SO"),
         "dsig_solana_sbf.so" => Some("DSIG_SOLANA_SBF_SO"),
         _ => None,
     };
