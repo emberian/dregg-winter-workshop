@@ -28,7 +28,7 @@ cd dregg-winter-workshop
 scripts/emit-all --for solana-squared-node panzk/solana-squared-l1
 ```
 
-The first emission is long, because it builds the Lean projects and their proofs. On 24 December 2026 a fresh clone took two hours and twenty minutes for it, on eight threads of a laptop processor (Ryzen AI 9 HX 370, 83 GB of memory) that other builds were using, and 14 minutes more for the node. The clone then had 31 GB. Some jobs take 12 GB of memory by themselves. Up to four run at a time (`-j`), as many as fit the machine's memory together. Later runs write only what changed.
+The first emission is long, because it builds the Lean projects and their proofs. On 24 December 2026 a fresh clone took an hour and forty minutes for it, on eight threads of a desktop of 2020 (Core i7-10700KF) with other builds beside it, under a limit of 14 GB of memory: 42 minutes for the Lean projects and the rest for the jobs. Some jobs take 12 GB of memory by themselves. Up to four run at a time (`-j`), as many as fit the machine's memory together. Later runs write only what changed.
 
 `--for` finds the jobs from the crate's own sources. `scripts/emit-all` with no name emits everything, which takes far longer. If a build misses a file, `scripts/artifacts.tsv` names the job that writes it.
 
@@ -122,6 +122,7 @@ S=$PWD/target/release/solana-squared
 U=http://127.0.0.1:8899
 
 solana-test-validator --quiet --ledger chain &       # the same command goes on after a stop
+until solana -u $U slot 2> /dev/null; do sleep 1; done
 solana-keygen new -s --no-bip39-passphrase -o deployer.json
 solana-keygen new -s --no-bip39-passphrase -o program.json
 solana -u $U -k deployer.json airdrop 100
