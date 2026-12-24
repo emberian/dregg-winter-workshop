@@ -45,8 +45,8 @@ use dsig_solana_wire::semvm::machine;
 use dsig_solana_wire::wind_out;
 use panzk_zkvm::sem_vm::SemTileCounts;
 use panzk_zkvm::solana_squared::batch::{Availability, Place};
-use panzk_zkvm::solana_squared::blind_seq::{BlindBatch, Certificate as BlindCert, Committee, Lane, Member};
-use panzk_zkvm::solana_squared::operator::{Certificate, certified, signed_by};
+use panzk_zkvm::solana_squared::blind_seq::{BlindBatch, Certificate as BlindCert, Committee, Lane, Registration};
+use panzk_zkvm::solana_squared::operator::{Certificate, Step, certified, signed_by};
 use panzk_zkvm::solana_squared::samasika::{Header as SlotHeader, SlotProof};
 use panzk_zkvm::solana_squared::shielded_amm::{self as amm, Hash, Offer};
 use panzk_zkvm::solana_squared::step::claims::{Claim, ClaimBundle};
@@ -56,6 +56,7 @@ use panzk_zkvm::solana_squared::step::{Batch, BatchZk, Ledger, ProvingTape, Root
 use panzk_zkvm::solana_squared::{Deposit, Digest, NATIVE, net};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use panzk_zkvm::solana_squared::atomic::line::Sight;
@@ -66,9 +67,9 @@ use panzk_zkvm::ratchet_floor::Measure;
 use panzk_zkvm::solana_squared::bounty;
 
 use crate::config::{L1ExecutionKind, NetworkManifest, RoleConfig, RoleKind, decode_hex_exact, load_ed25519_signing_key, load_secret_32};
-use crate::handover::Closed;
 use crate::l1::{L1Action, L1VaultSnapshot, Warrant};
 use crate::l1_shown::Shown;
+use crate::terms::{KeyJob, MadeKeys, Terms, read_steps};
 use crate::slots::{self, SlotKeys};
 use crate::wal::{ReplayState, Wal, WalRecord};
 use crate::wire::{
@@ -123,6 +124,8 @@ pub enum NodeIn {
     ProverCompleted(ProverOutput),
     /// The proof that [`NodeEffect::ProveSlot`] asked for.
     SlotProved { seq: u64, slot: u64, proof: Result<SlotProof, String> },
+    /// The keys that [`NodeEffect::MakeKeys`] asked for.
+    KeysMade(MadeKeys),
     /// Monotonic timer tick (`now_ms`, current observed `l1_slot`).
     Tick { now_ms: u64, l1_slot: u64 },
 }
@@ -142,6 +145,8 @@ pub enum NodeEffect {
     RunProverJob(ProverJob),
     /// Prove a slot this node won, in this process: it has the producer's secret. [`NodeIn::SlotProved`] answers it.
     ProveSlot(Box<Making>),
+    /// Make this member's keys of an epoch, in this process and beside this state machine. [`NodeIn::KeysMade`] answers it.
+    MakeKeys(Box<KeyJob>),
     /// Submit an L1 transaction via `L1Adapter`.
     SubmitL1(L1Action),
 }
@@ -280,20 +285,28 @@ pub struct View {
 }
 
 impl View {
-    /// `Package::to_bytes` of the wallet's light client: no hand-offs, the header, its certificate, and the sample of its data.
-    pub fn package(&self) -> Vec<u8> {
-        let mut out = vec![0];
-        out.extend(self.header.to_bytes());
-        out.extend([self.cert.members.len() as u8, self.cert.signatures.len() as u8]);
-        out.extend(self.cert.members.as_flattened());
-        for (i, s) in &self.cert.signatures {
-            out.push(*i as u8);
-            out.extend(s);
+    /// `Package::to_bytes` of the wallet's light client: the hand-offs from the entry that it pins to the header's, the header, its certificate, and the sample of its data.
+    pub fn package(&self, walk: &[Step]) -> Result<Vec<u8>, String> {
+        let certificate = |out: &mut Vec<u8>, c: &Certificate| {
+            out.extend([c.members.len() as u8, c.signatures.len() as u8]);
+            out.extend(c.members.as_flattened());
+            for (i, s) in &c.signatures {
+                out.push(*i as u8);
+                out.extend(s);
+            }
+        };
+        let mut out = vec![u8::try_from(walk.len()).map_err(|_| "more hand-overs since the manifest than a wallet reads: it needs a newer entry to pin")?];
+        for s in walk {
+            out.extend(s.next.to_bytes());
+            out.extend(s.closing);
+            certificate(&mut out, &s.cert);
         }
+        out.extend(self.header.to_bytes());
+        certificate(&mut out, &self.cert);
         out.push(self.availability.word_vars);
         out.extend(self.availability.published);
         out.extend(self.availability.sample.to_bytes());
-        out
+        Ok(out)
     }
 }
 
@@ -312,7 +325,16 @@ fn keep<T>(m: &mut BTreeMap<u64, T>, seq: u64, v: T) {
 struct Common {
     manifest: NetworkManifest,
     env: Env,
+    /// The committee whose numbers this node works on, and the one before.
     com: Committee,
+    was: Option<Committee>,
+    /// The vault's committees by its hand-overs. `None` where it has none, for there are many producers.
+    terms: Option<Terms>,
+    /// This node's directory.
+    dir: PathBuf,
+    terms_ms: u64,
+    /// Members' keys as they sent them, of this epoch and the next: what a batch may bring.
+    told: BTreeMap<(u64, u32), Registration>,
     /// The committee's keys of slot encryption, in a network that has them.
     slots: Option<Arc<SlotKeys>>,
     /// The chain of blocks, in a network of many producers.
@@ -392,6 +414,92 @@ impl Common {
             self.com.weigh(n, w);
         }
         self.weighed = Some(at);
+    }
+
+    // --- One committee after another ---
+
+    /// Whether batch `seq` is for the committee that this node goes by now.
+    fn numbered(&self, seq: u64) -> bool {
+        if self.terms.is_none() { seq < self.manifest.max_seqs_per_epoch } else { self.env.shares.epoch_of(seq) == self.com.roster.epoch }
+    }
+
+    /// The committee of `epoch`, if it is this one or the last.
+    fn committee_of(&self, epoch: u64) -> Option<&Committee> {
+        std::iter::once(&self.com).chain(&self.was).find(|c| c.roster.epoch == epoch)
+    }
+
+    /// The committee of `epoch` with the keys that its members have registered in `state`.
+    fn committee(&self, epoch: u64, state: &DeskState) -> Result<Committee, String> {
+        let entry = *self.terms.as_ref().and_then(|t| t.entry(epoch)).ok_or("an epoch whose entry this node lacks")?;
+        if epoch == 0 {
+            return Committee::new(entry, &self.roster, self.manifest.ticket_bits, &self.manifest.member_registrations()?).map_err(why);
+        }
+        let mut com = Committee::without_keys(entry, &self.roster, self.manifest.ticket_bits).map_err(why)?;
+        // What nobody could register the state does not have.
+        state.seats.of(epoch).for_each(|(i, r, in_time)| com.register(i, &r, in_time).unwrap_or_default());
+        Ok(com)
+    }
+
+    /// Go by the committee of the batches after `state`, once this node knows its entry.
+    fn advance(&mut self, state: &DeskState) -> Result<(), String> {
+        let Some(t) = &self.terms else { return Ok(()) };
+        let epoch = self.env.shares.epoch_of(state.seq);
+        if epoch > self.com.roster.epoch && t.entry(epoch).is_some() {
+            let (com, was) = (self.committee(epoch, state)?, self.committee(epoch - 1, state)?);
+            (self.com, self.was) = (com, Some(was));
+            // The members' keys of slot encryption are of the first epoch.
+            self.slots = None;
+            self.told.retain(|k, _| k.0 >= epoch);
+        }
+        let epoch = self.com.roster.epoch;
+        // Who was late has a vote once a batch has brought its key. Before that a member could give each node another one, and a quorum with its vote would be one for some of them alone.
+        for (i, r, _) in state.seats.of(epoch) {
+            if !self.com.has(i) {
+                // The state may be one that another node sent. What is wrong in it gives nobody a vote, and stops nothing here.
+                self.com.register(i, &r, false).unwrap_or_default();
+            }
+        }
+        Ok(())
+    }
+
+    /// Hear a member's keys.
+    fn hear_keys(&mut self, registration: &str) -> Result<(), String> {
+        let r = wire::decode_registration(&unhex("a registration", registration)?).ok_or("not a registration")?;
+        let (now, at) = (self.com.roster.epoch, (r.schedule.epoch, r.schedule.member));
+        if self.terms.is_none() || at.0 == 0 || !(now..=now + 1).contains(&at.0) || self.told.contains_key(&at) {
+            return Ok(());
+        }
+        if !self.env.registers(&r) {
+            return Err("a registration that is not its member's".into());
+        }
+        self.told.insert(at, r);
+        Ok(())
+    }
+
+    /// See to it that this node knows the vault's entry: by the members' signatures when an epoch is over, and by asking when L1 is further than this node.
+    fn follow_terms(&mut self) -> Result<Effects, String> {
+        let retry = self.retry_ms();
+        let (Some(t), Some(l1)) = (&mut self.terms, &self.l1) else { return Ok(vec![]) };
+        if let Some(next) = t.due(&self.env.shares, l1) {
+            t.gather(&next)?;
+        }
+        let (has, l1_has) = (t.last().epoch, l1.roster.to_handoff()?.epoch);
+        if l1_has <= has || self.now_ms.saturating_sub(self.terms_ms) < 2 * retry {
+            return Ok(vec![]);
+        }
+        self.terms_ms = self.now_ms;
+        let ask = WireMsg::FetchHandoffs { from: has + 1 };
+        Ok(vec![send(PeerId::Sequencer, ask.clone()), to_all(BroadcastTarget::AllCommittee, ask.clone()), to_all(BroadcastTarget::AllLightClients, ask)])
+    }
+
+    /// The digest of the batch `seq`, if this node has its header with its certificate.
+    fn digest_at(&self, seq: u64) -> Option<[u8; 32]> {
+        let h = self.views.get(&seq).map(|v| v.header).or_else(|| Some(self.shelf.as_ref()?.get(seq)?.header))?;
+        Some(digest_of(&h))
+    }
+
+    fn walk(&self, epoch: u64) -> &[Step] {
+        self.terms.as_ref().map_or(&[], |t| t.walk(epoch))
     }
 
     // --- What the stake certifies ---
@@ -698,10 +806,13 @@ impl Common {
     }
 
     fn certified(&self, h: &Header, cert: &Certificate) -> bool {
-        if (h.instance, h.epoch) != (self.env.instance, self.env.epoch) {
+        if (h.instance, h.epoch) != (self.env.instance, self.env.shares.epoch_of(h.seq)) {
             return false;
         }
-        let (Some(f), digest) = (&self.finals, digest_of(h)) else { return certified(&self.com.roster, &cert_message(&digest_of(h)), cert) };
+        let (Some(f), digest) = (&self.finals, digest_of(h)) else {
+            let entry = self.terms.as_ref().and_then(|t| t.entry(h.epoch));
+            return entry.is_some_and(|e| certified(e, &cert_message(&digest_of(h)), cert));
+        };
         // The stake's certificate of the block has the header of its batch. Before that is here, the members' signatures weigh by their stake.
         if let Some(c) = f.certified(h.seq + 1) {
             return c.named.header == digest;
@@ -884,7 +995,7 @@ impl Common {
         json!({
             "window": window, "cleared": cleared,
             "batches": dec(s.seq), "slot": dec(s.ledger.slot), "commitment": hex::encode(s.ledger.commitment()),
-            "light": self.view().map_or(String::new(), |v| hex::encode(v.package())), "of": of,
+            "light": self.view().and_then(|v| v.package(self.walk(v.header.epoch)).ok()).map_or(String::new(), hex::encode), "of": of,
             "agents": s.agents.iter().map(|(k, a)| crate::agent::shown(k, a, s.ledger.slot + 1)).collect::<Vec<_>>(),
             "pool": s.pool.map(|p| json!({ "lamports": dec(p.lamports), "tokens": dec(p.tokens) })),
             "contracts": s.contracts.iter().map(|(k, (t, c))| contract(k, t, c)).collect::<Vec<_>>(),
@@ -920,7 +1031,7 @@ impl Common {
         // Null says that there is none, which nothing proves.
         let Some((v, account)) = self.view().and_then(|v| Some((v, v.state.ledger.get(key)?))) else { return Ok(Value::Null) };
         let p = LightProof {
-            walk: Vec::new(),
+            walk: self.walk(v.header.epoch).to_vec(),
             header: v.header,
             cert: v.cert.clone(),
             availability: v.availability.clone(),
@@ -932,7 +1043,7 @@ impl Common {
         let (vk, escape) = (account.as_vk(), |by| v.state.ledger.escape(key, by).map(hex::encode));
         Ok(json!({
             "key_hex": hex::encode(&wide(key)[..32]), "seq": v.header.seq.to_string(), "account_hex": hex::encode(account.to_bytes()),
-            "opening_hex": hex::encode(p.opening.to_bytes()), "package_hex": hex::encode(v.package()),
+            "opening_hex": hex::encode(p.opening.to_bytes()), "package_hex": hex::encode(v.package(&p.walk)?), "walk_hex": hex::encode(crate::terms::write_steps(&p.walk)),
             "lamports": net(&account.holds(), NATIVE).to_string(), "nonce": vk.map(|v| v.nonce.to_string()),
             "commitment_hex": vk.map(|v| hex::encode(&v.commitment[..32])),
             "owner_hex": held.map(|h| hex::encode(h.owner)), "data_hex": held.map(|h| hex::encode(&h.data)), "number": held.map(|h| h.mark.to_string()),
@@ -1010,7 +1121,16 @@ impl NodeCore {
         let mut env = Env::new(manifest, entropy, cfg.certs_dir.as_deref(), &cfg.wal_dir)?;
         env.key_set = slots.as_ref().map_or(0, |s| s.key_set() as u64);
         let genesis = DeskState::genesis(&env, manifest)?;
+        let terms = match &manifest.producers {
+            None => Some(Terms::open(&cfg.wal_dir.join("terms"), handoff, roster.clone())?),
+            Some(_) => None,
+        };
         let mut common = Common {
+            was: None,
+            terms,
+            terms_ms: 0,
+            told: BTreeMap::new(),
+            dir: cfg.wal_dir.clone(),
             manifest: manifest.clone(),
             env,
             com,
@@ -1054,15 +1174,7 @@ impl NodeCore {
             }
             RoleKind::Committee => {
                 let i = cfg.member_index.ok_or("committee role requires member_index")?;
-                let seed = cfg.member_master_seed_file.as_ref().ok_or("committee role requires member_master_seed_file")?;
-                let closed = Closed::open(&cfg.wal_dir)?;
-                if let Some(next) = closed.next(&handoff, Some(seed))? {
-                    return Err(format!("this member's epoch {} is over: it was handed over to the committee of epoch {}", handoff.epoch, next.epoch));
-                }
-                let secret = load_secret_32(seed)?;
-                let m = Member::new(&handoff, i, &secret, 0..manifest.max_seqs_per_epoch, manifest.max_rounds, manifest.ticket_bits).map_err(why)?;
-                let slots = common.slots.as_ref().map(|s| s.secrets(i, &secret)).transpose()?.unwrap_or_default();
-                (PeerId::Committee(i), Role::Committee(Box::new(Seat::open(&common, m, slots, key()?, replay, (closed, seed.clone()))?)))
+                (PeerId::Committee(i), Role::Committee(Box::new(Seat::open(&mut common, cfg, i, key()?, replay)?)))
             }
             RoleKind::Prover => {
                 let id = cfg.prover_id.unwrap_or(0);
@@ -1083,6 +1195,7 @@ impl NodeCore {
             NodeIn::Tick { now_ms, l1_slot } => {
                 (c.now_ms, c.l1_slot) = (c.now_ms.max(now_ms), c.l1_slot.max(l1_slot));
                 let mut out = c.statements().unwrap_or_else(|e| vec![alert("statement", e)]);
+                out.extend(c.follow_terms()?);
                 out.extend(c.check_bodies(None));
                 c.weigh();
                 out.extend(match &mut self.of {
@@ -1124,6 +1237,24 @@ impl NodeCore {
                 Role::Sequencer(s) => s.on_slot_proved(c, wal, seq, slot, proof),
                 _ => Ok(vec![]),
             },
+            NodeIn::KeysMade(keys) => match &mut self.of {
+                Role::Committee(s) => s.on_keys(c, &keys).map(|()| vec![]),
+                _ => Ok(vec![]),
+            },
+            NodeIn::Net { msg: WireMsg::MemberKeys { registration_hex }, .. } => c.hear_keys(&registration_hex).map(|()| vec![]),
+            NodeIn::Net { msg: WireMsg::HandoffSignature { epoch, member, signature_hex }, .. } => {
+                let signature = decode_hex_exact("signature_hex", &signature_hex)?;
+                c.terms.as_mut().ok_or("this vault has no committee")?.hear(epoch, member, signature);
+                c.follow_terms()
+            }
+            NodeIn::Net { from, msg: WireMsg::FetchHandoffs { from: first } } => {
+                let has = c.terms.as_ref().filter(|t| t.last().epoch >= first);
+                Ok(has.map(|t| send(from, WireMsg::Handoffs { steps_hex: hex::encode(t.from(first)) })).into_iter().collect())
+            }
+            NodeIn::Net { msg: WireMsg::Handoffs { steps_hex }, .. } => {
+                let steps = read_steps(&unhex("hand-overs", &steps_hex)?).ok_or("not hand-overs")?;
+                c.terms.as_mut().ok_or("this vault has no committee")?.learn(&steps).map(|_| vec![])
+            }
             NodeIn::Net { from, msg: WireMsg::FetchChain { from: first, have } } => {
                 let Some(k) = &c.chain else { return Err("this network has one sequencer".into()) };
                 let (blocks, locks, begins) = k.show(first, &have, KEPT);
@@ -1266,7 +1397,7 @@ impl NodeCore {
     pub fn status(&self) -> Value {
         let c = &self.common;
         let mut v = json!({
-            "role": self.role.as_str(), "peer": self.peer_id, "epoch": c.env.epoch, "certified_seq": c.views.last_key_value().map(|v| *v.0),
+            "role": self.role.as_str(), "peer": self.peer_id, "epoch": c.terms.as_ref().map_or(c.com.roster.epoch, |t| t.last().epoch), "next_entry_signed_by": c.terms.as_ref().map(Terms::signers), "epoch_ends": c.terms.as_ref().map(|t| c.env.shares.numbers(t.last().epoch).end), "certified_seq": c.views.last_key_value().map(|v| *v.0),
             "l1_seq": c.l1.as_ref().map(|l| l.seq), "l1_slot": c.l1_slot, "wal_records": self.wal.next_seq(), "wal_bytes": self.wal.bytes(),
             "chain": c.chain.as_ref().map(|k| {
                 let (s, slot) = (k.tip().summary, k.slot(c.l1_slot));
@@ -1316,6 +1447,11 @@ impl NodeCore {
     /// The public side of the committee.
     pub fn committee(&self) -> &Committee {
         &self.common.com
+    }
+
+    /// Whether the member at place `i` has a vote in the epoch that this node is in.
+    pub fn registered(&self, i: u32) -> bool {
+        self.common.com.has(i)
     }
 
     pub fn env(&self) -> &Env {

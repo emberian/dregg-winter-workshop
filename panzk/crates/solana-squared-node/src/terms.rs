@@ -1,0 +1,308 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//! The committees of a vault, one after another (Lean `PanZk.Zkvm.CommitteeHandover`).
+//!
+//! A committee has the numbers of one epoch, and the manifest says beforehand which those are ([`Shares`]). So nobody decides when a hand-over is: it is after an epoch's last number,
+//! by nodes that need not talk about it.
+//!
+//! * **Ahead of time.** While an epoch runs, each member makes its keys of the next one from a new secret of its own ([`KeyJob`]) and registers them. The sequencer puts registrations in its
+//!   batches, so that everybody who has the state has them ([`crate::book::Seats`]).
+//! * **At the end.** When L1 has settled the epoch's last batch, the next entry is a function of what L1 has ([`next_entry`]). A member records that its epoch is over, loses the secret, and
+//!   signs the entry ([`crate::handover`]). It sends the signature to everybody, and once it has a
+//!   quorum's, which are a [`Step`], it sends that, until L1 has the entry. Whoever settles shows L1 the step.
+//! * **A member that was away.** A quorum hands over without it. When it is back it asks for the steps it missed and checks them from the last entry it has. Of an epoch that it made no keys for in time it makes
+//!   them then: its votes count again once a batch has brought its registration, and it has no part in that epoch's tickets. The secrets of epochs that ended without it are lost then too.
+//!
+//! The members and their numbers are those of the manifest in every epoch. In a network of many producers the vault has no committee, and there is no hand-over.
+
+use std::collections::BTreeMap;
+use std::fmt;
+use std::fs::{self, File, OpenOptions};
+use std::io::Write as _;
+use std::os::unix::fs::OpenOptionsExt as _;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+
+use dsig_solana_wire::bridge_vault::Handoff;
+use dsig_solana_wire::keccak::HostKeccak256;
+use panzk_zkvm::solana_squared::blind_seq::Member;
+use panzk_zkvm::solana_squared::operator::{Certificate, Step, follow, signed_by};
+
+use crate::config::load_secret_32;
+use crate::durable::Records;
+use crate::l1::L1VaultSnapshot;
+use crate::wire::{BinReader, BinWriter, read_handoff_step, write_handoff_step};
+
+/// Steps in one message, at most.
+pub const MOST_STEPS: usize = 64;
+
+/// The numbers of the epochs (Lean `Shares`): `first` for epoch 0, and `each` for every later one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Shares {
+    pub first: u64,
+    pub each: u64,
+}
+
+impl Shares {
+    /// The first number of an epoch.
+    pub fn start(&self, epoch: u64) -> u64 {
+        match epoch {
+            0 => 0,
+            e => self.first.saturating_add((e - 1).saturating_mul(self.each)),
+        }
+    }
+
+    pub fn epoch_of(&self, seq: u64) -> u64 {
+        if seq < self.first { 0 } else { (seq - self.first) / self.each.max(1) + 1 }
+    }
+
+    pub fn numbers(&self, epoch: u64) -> std::ops::Range<u64> {
+        self.start(epoch)..self.start(epoch + 1)
+    }
+}
+
+/// The roster of `now` in the epoch after it, as far as it is known before that one is over: what the keys of that epoch are registered under.
+pub fn coming(now: &Handoff) -> Handoff {
+    Handoff { epoch: now.epoch + 1, prev_entry: [0; 32], prev_closing_batch: [0; 32], ..*now }
+}
+
+/// The entry after `now` when `closing` is the last batch of its epoch (Lean `nextEntry`).
+pub fn next_entry(now: &Handoff, closing: [u8; 32]) -> Handoff {
+    Handoff { prev_entry: now.digest(&HostKeccak256), prev_closing_batch: closing, ..coming(now) }
+}
+
+/// The entries of the vault that this node knows, each with what shows it. They are on its disk.
+pub struct Terms {
+    kept: Records,
+    anchor: Handoff,
+    members: Vec<[u8; 32]>,
+    steps: Vec<Step>,
+    /// Signatures of the entry after the last one, by the signer's place. Some come before this node has seen on L1 what they are of.
+    signed: BTreeMap<u32, [u8; 64]>,
+}
+
+const STEPS: &str = "steps";
+
+impl Terms {
+    pub fn open(dir: &Path, anchor: Handoff, members: Vec<[u8; 32]>) -> Result<Self, String> {
+        let kept = Records::open(dir).map_err(|e| format!("the committees' entries: {e}"))?;
+        let steps = match kept.get(STEPS).map_err(|e| e.to_string())? {
+            Some(b) => read_steps(&b).ok_or("the committees' entries on this node's disk do not read")?,
+            None => vec![],
+        };
+        let t = Terms { kept, anchor, members, steps, signed: BTreeMap::new() };
+        if follow(&t.anchor, &t.steps).is_none() {
+            return Err("the committees' entries on this node's disk do not follow the manifest's".into());
+        }
+        Ok(t)
+    }
+
+    /// The last entry that this node knows.
+    pub fn last(&self) -> &Handoff {
+        self.steps.last().map_or(&self.anchor, |s| &s.next)
+    }
+
+    /// The entry of `epoch`, if this node knows it.
+    pub fn entry(&self, epoch: u64) -> Option<&Handoff> {
+        match epoch.checked_sub(self.anchor.epoch)? {
+            0 => Some(&self.anchor),
+            n => self.steps.get(usize::try_from(n).ok()? - 1).map(|s| &s.next),
+        }
+    }
+
+    /// The steps from the manifest's entry to that of `epoch`: what a light client walks.
+    pub fn walk(&self, epoch: u64) -> &[Step] {
+        let n = usize::try_from(epoch.saturating_sub(self.anchor.epoch)).unwrap_or(usize::MAX);
+        &self.steps[..n.min(self.steps.len())]
+    }
+
+    /// The step to the entry of `epoch`.
+    pub fn step(&self, epoch: u64) -> Option<&Step> {
+        self.walk(epoch).last().filter(|s| s.next.epoch == epoch)
+    }
+
+    /// The steps to the entries of `epoch` and those after it, for a node that lacks them.
+    pub fn from(&self, epoch: u64) -> Vec<u8> {
+        let n = usize::try_from(epoch.saturating_sub(self.anchor.epoch + 1)).unwrap_or(usize::MAX).min(self.steps.len());
+        write_steps(&self.steps[n..][..(self.steps.len() - n).min(MOST_STEPS)])
+    }
+
+    /// Take the steps that follow the last entry here; the others say nothing new. Whether there was one.
+    pub fn learn(&mut self, steps: &[Step]) -> Result<bool, String> {
+        let new: Vec<Step> = steps.iter().filter(|s| s.next.epoch > self.last().epoch).cloned().collect();
+        if new.is_empty() {
+            return Ok(false);
+        }
+        follow(self.last(), &new).ok_or("entries that do not follow the last one here, or without its quorum")?;
+        if new.iter().any(|s| (s.next.members_root, s.next.committee_size, s.next.fault_bound, s.next.quorum) != (self.anchor.members_root, self.anchor.committee_size, self.anchor.fault_bound, self.anchor.quorum)) {
+            return Err("the vault went to another roster than this network's manifest has".into());
+        }
+        let all = [&self.steps[..], &new].concat();
+        self.kept.put(STEPS, &write_steps(&all)).map_err(|e| format!("the committees' entries: {e}"))?;
+        (self.steps, self.signed) = (all, BTreeMap::new());
+        Ok(true)
+    }
+
+    /// The entry that comes next, when L1 has settled the last batch of the last entry's epoch under it.
+    pub fn due(&self, shares: &Shares, l1: &L1VaultSnapshot) -> Option<Handoff> {
+        let now = self.last();
+        (l1.seq == shares.start(now.epoch + 1) && l1.roster.to_handoff().ok()? == *now).then(|| next_entry(now, l1.last_batch))
+    }
+
+    /// The members whose signatures of the next entry are here. Whether they are good is seen when a quorum's are.
+    pub fn signers(&self) -> Vec<u32> {
+        self.signed.keys().copied().collect()
+    }
+
+    /// Hear a member's signature of the entry of `epoch`.
+    pub fn hear(&mut self, epoch: u64, member: u32, signature: [u8; 64]) {
+        if epoch == self.last().epoch + 1 && (member as usize) < self.members.len() {
+            self.signed.insert(member, signature);
+        }
+    }
+
+    /// Take the entry `next` when a quorum's signatures of it are here. Whether it was taken.
+    pub fn gather(&mut self, next: &Handoff) -> Result<bool, String> {
+        let bytes = next.to_bytes();
+        // One that is of something else is dropped, and its member may send another.
+        let members = &self.members;
+        self.signed.retain(|i, s| members.get(*i as usize).is_some_and(|k| signed_by(k, &bytes, s)));
+        let quorum = self.last().quorum as usize;
+        if self.signed.len() < quorum {
+            return Ok(false);
+        }
+        let signatures = self.signed.iter().take(quorum).map(|(i, s)| (*i, *s)).collect();
+        let step = Step { next: *next, closing: next.prev_closing_batch, cert: Certificate { members: self.members.clone(), signatures } };
+        self.learn(&[step])
+    }
+}
+
+pub fn write_steps(steps: &[Step]) -> Vec<u8> {
+    let mut w = BinWriter::new();
+    w.u32(steps.len() as u32);
+    steps.iter().for_each(|s| write_handoff_step(&mut w, s));
+    w.finish()
+}
+
+pub fn read_steps(b: &[u8]) -> Option<Vec<Step>> {
+    let mut r = BinReader::new(b);
+    let steps = (0..r.u32()?).map(|_| read_handoff_step(&mut r)).collect::<Option<_>>()?;
+    r.is_empty().then_some(steps)
+}
+
+// --- A member's keys ---
+
+/// The file of the secret that a member's keys of `epoch` are made of. That of the first epoch is where the member's configuration says.
+pub fn secret_file(dir: &Path, epoch: u64) -> PathBuf {
+    dir.join("epoch-secrets").join(epoch.to_string())
+}
+
+/// Make a member's keys of an epoch: minutes of work for a long one, and beside the state machine.
+#[derive(Clone, Debug)]
+pub struct KeyJob {
+    /// [`coming`], or the entry itself.
+    pub roster: Handoff,
+    pub index: u32,
+    pub secret: PathBuf,
+    pub numbers: std::ops::Range<u64>,
+    pub rounds: u8,
+    pub bits: u8,
+}
+
+/// The keys that a [`KeyJob`] made. Whoever takes them first has them.
+#[derive(Clone)]
+pub struct MadeKeys {
+    pub epoch: u64,
+    member: Arc<Mutex<Option<Member>>>,
+}
+
+impl fmt::Debug for MadeKeys {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "MadeKeys({})", self.epoch)
+    }
+}
+
+impl MadeKeys {
+    pub fn take(&self) -> Option<Member> {
+        self.member.lock().ok()?.take()
+    }
+}
+
+impl KeyJob {
+    /// The secret is there first, and durable: after a stop the same keys are made again.
+    pub fn run(&self) -> Result<MadeKeys, String> {
+        if !self.secret.exists() {
+            keep_secret(&self.secret, &crate::cli::fresh_secret()?).map_err(|e| format!("{}: {e}", self.secret.display()))?;
+        }
+        let secret = load_secret_32(&self.secret)?;
+        let m = Member::new(&self.roster, self.index, &secret, self.numbers.clone(), self.rounds, self.bits).map_err(|e| format!("the keys of epoch {}: {e:?}", self.roster.epoch))?;
+        Ok(MadeKeys { epoch: self.roster.epoch, member: Arc::new(Mutex::new(Some(m))) })
+    }
+}
+
+/// Write a new secret so that it is there whole, for its owner alone, or not at all.
+fn keep_secret(path: &Path, secret: &[u8; 32]) -> std::io::Result<()> {
+    let dir = path.parent().unwrap_or(Path::new("."));
+    fs::create_dir_all(dir)?;
+    let part = path.with_extension("part");
+    let mut f = OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&part)?;
+    f.write_all(hex::encode(secret).as_bytes())?;
+    f.sync_all()?;
+    fs::rename(&part, path)?;
+    File::open(dir)?.sync_all()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use dsig_solana_wire::bridge_vault::members_root;
+    use ed25519_dalek::{Signer as _, SigningKey};
+
+    /// Lean `Shares.epochOf_iff`.
+    #[test]
+    fn every_number_is_of_one_epoch() {
+        for (first, each) in [(1, 1), (3, 5), (64, 7)] {
+            let s = Shares { first, each };
+            for n in 0..200 {
+                let e = s.epoch_of(n);
+                assert!(s.numbers(e).contains(&n) && (0..=200).filter(|e| s.numbers(*e).contains(&n)).count() == 1, "{n} of {s:?}");
+            }
+        }
+    }
+
+    fn keys() -> Vec<SigningKey> {
+        (1..=4).map(|n| SigningKey::from_bytes(&[n; 32])).collect()
+    }
+
+    /// A quorum's signatures of one entry are a step, whoever is away; signatures of another entry are none; and a node that was away learns the steps from another's bytes and has them after a restart.
+    #[test]
+    fn a_quorum_makes_a_step_and_who_was_away_learns_it() {
+        let members: Vec<[u8; 32]> = keys().iter().map(|k| k.verifying_key().to_bytes()).collect();
+        let anchor = Handoff { instance: [7; 32], epoch: 0, prev_entry: [0; 32], prev_closing_batch: [0; 32], members_root: members_root(&HostKeccak256, members.as_flattened()), committee_size: 4, fault_bound: 1, quorum: 3 };
+        let (here, away) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let mut t = Terms::open(here.path(), anchor, members.clone()).unwrap();
+        for epoch in 1..=3u64 {
+            let (next, other) = (next_entry(t.last(), [epoch as u8; 32]), next_entry(t.last(), [0xEE; 32]));
+            assert!(t.last().followed_by(&HostKeccak256, &next, &[epoch as u8; 32]));
+            let sign = |i: usize, e: &Handoff| keys()[i].sign(&e.to_bytes()).to_bytes();
+            t.hear(epoch, 0, sign(0, &next));
+            t.hear(epoch, 1, sign(1, &other));
+            t.hear(epoch, 3, sign(3, &next));
+            t.hear(epoch + 1, 2, sign(2, &next));
+            assert!(!t.gather(&next).unwrap(), "two of four, and one of another entry");
+            t.hear(epoch, 1, sign(1, &next));
+            assert!(t.gather(&next).unwrap());
+            assert_eq!((t.last(), t.entry(epoch), t.walk(epoch).len()), (&next, Some(&next), epoch as usize));
+        }
+        let mut late = Terms::open(away.path(), anchor, members.clone()).unwrap();
+        let mut steps = read_steps(&t.from(1)).unwrap();
+        steps[1].cert.signatures.pop();
+        assert!(late.learn(&steps).is_err(), "a step without its quorum");
+        assert!(late.learn(&read_steps(&t.from(2)).unwrap()).is_err(), "a step is missing");
+        assert_eq!(late.last(), &anchor);
+        assert!(late.learn(&read_steps(&t.from(1)).unwrap()).unwrap());
+        assert!(!late.learn(&read_steps(&t.from(1)).unwrap()).unwrap());
+        drop(late);
+        let late = Terms::open(away.path(), anchor, members).unwrap();
+        assert_eq!((late.last(), late.entry(2), late.entry(4)), (t.last(), t.entry(2), None));
+    }
+}

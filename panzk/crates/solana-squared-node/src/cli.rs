@@ -89,9 +89,12 @@ pub enum Commands {
         /// Slots of L1 in one of the ledger's. A block must reach every producer within four of the ledger's slots, its proof made and checked.
         #[arg(long, default_value_t = SLOT_LEN)]
         slot_len: u64,
-        /// Batches the committee has keys for. The network ends there until its committee hands over.
+        /// Batches of an epoch: the committee makes keys for so many, and then hands over to itself with new ones.
         #[arg(long, default_value_t = MAX_SEQS)]
         max_seqs: u64,
+        /// Batches of the first epoch, if it is to have another number of them.
+        #[arg(long)]
+        first_epoch: Option<u64>,
         #[arg(long)]
         name: Option<String>,
         /// Begin without a public pool, a shielded account and a faucet. What they hold when a vault is frozen has no holder to take it out.
@@ -335,7 +338,7 @@ pub struct NodeDaemonArgs {
 
 pub fn run_cli(cli: Cli) -> Result<(), String> {
     match cli.command {
-        Commands::Keygen { out_dir, committee_size, fault_bound, provers, ticket_bits, base_port, l1_rpc_url, execution, gpu, programs, program_id, exit_verifier, wind_slots, no_pool, slot_orders, producers, lease_slots, unbond_slots, slot_len, max_seqs, name, public_url, seats } => {
+        Commands::Keygen { out_dir, committee_size, fault_bound, provers, ticket_bits, base_port, l1_rpc_url, execution, gpu, programs, program_id, exit_verifier, wind_slots, no_pool, slot_orders, producers, lease_slots, unbond_slots, slot_len, max_seqs, first_epoch, name, public_url, seats } => {
             let made = generate_cluster_configs(&KeygenOptions {
                 committee_size,
                 fault_bound,
@@ -358,6 +361,7 @@ pub fn run_cli(cli: Cli) -> Result<(), String> {
                 unbond_slots,
                 slot_len,
                 max_seqs,
+                first_epoch,
                 name: name.unwrap_or_else(|| NAME.into()),
                 ..KeygenOptions::new(out_dir)
             })?;
@@ -526,6 +530,8 @@ pub struct KeygenOptions {
     pub execution: L1ExecutionKind,
     /// Sequence numbers and rounds of each that the members commit to keys for, an epoch. A member makes them all when it starts.
     pub max_seqs: u64,
+    /// The same of the first epoch, if it is another number.
+    pub first_epoch: Option<u64>,
     pub max_rounds: u8,
     /// The Solana programs that the ledger runs.
     pub programs: Vec<ProgramEntry>,
@@ -568,6 +574,7 @@ impl KeygenOptions {
             gpu: false,
             execution: L1ExecutionKind::CommitteeFastPath,
             max_seqs: MAX_SEQS,
+            first_epoch: None,
             max_rounds: 4,
             programs: vec![],
             program_id: None,
@@ -755,7 +762,7 @@ pub fn generate_cluster_configs(o: &KeygenOptions) -> Result<GeneratedCluster, S
             .map(|(i, (key, master))| {
                 let roster = &roster;
                 s.spawn(move || {
-                    let m = Member::new(roster, i as u32, master, 0..o.max_seqs, o.max_rounds, o.ticket_bits).map_err(|e| format!("member {i}: {e:?}"))?;
+                    let m = Member::new(roster, i as u32, master, 0..o.first_epoch.unwrap_or(o.max_seqs), o.max_rounds, o.ticket_bits).map_err(|e| format!("member {i}: {e:?}"))?;
                     Ok(m.register(roster, |b| key.sign(b).to_bytes()))
                 })
             })
@@ -824,6 +831,7 @@ pub fn generate_cluster_configs(o: &KeygenOptions) -> Result<GeneratedCluster, S
         ticket_bits: o.ticket_bits,
         max_rounds: o.max_rounds,
         max_seqs_per_epoch: o.max_seqs,
+        first_epoch_seqs: o.first_epoch,
         profile: "everyday80".into(),
         execution: o.execution.clone(),
         handoff_hex: hex::encode(roster.to_bytes()),

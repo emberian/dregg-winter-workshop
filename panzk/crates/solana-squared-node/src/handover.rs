@@ -68,10 +68,10 @@ impl Closed {
 
 /// What a vault on L1 has: its committee, how many batches have settled, and the digest of the last.
 #[derive(Clone, Copy)]
-struct Above {
-    roster: Handoff,
-    seq: u64,
-    last_batch: [u8; 32],
+pub(crate) struct Above {
+    pub(crate) roster: Handoff,
+    pub(crate) seq: u64,
+    pub(crate) last_batch: [u8; 32],
 }
 
 /// Whether a member that said `said` may sign that `next` comes after `now`.
@@ -98,7 +98,7 @@ pub fn close(cfg: &RoleConfig, m: &NetworkManifest, next: &Handoff, l1: &L1Vault
     sign(&mut Closed::open(&cfg.wal_dir)?, &now, next, &l1, &ReplayState::from_records(&records), seed, &key)
 }
 
-fn sign(closed: &mut Closed, now: &Handoff, next: &Handoff, l1: &Above, said: &ReplayState, seed: &Path, key: &SigningKey) -> Result<[u8; 64], String> {
+pub(crate) fn sign(closed: &mut Closed, now: &Handoff, next: &Handoff, l1: &Above, said: &ReplayState, seed: &Path, key: &SigningKey) -> Result<[u8; 64], String> {
     if closed.next(now, Some(seed))?.is_none() {
         may_close(now, next, l1, said)?;
     }

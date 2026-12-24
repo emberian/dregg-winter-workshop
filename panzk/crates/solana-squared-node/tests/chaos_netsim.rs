@@ -37,6 +37,7 @@ use solana_squared_node::config::{NetworkManifest, RiskToml, RoleConfig, load_ed
 use solana_squared_node::core::{BroadcastTarget, NodeCore, NodeEffect, NodeIn, execute_prover_job};
 use solana_squared_node::l1::{Evidence, InMemoryLiteSvmL1, L1Action, L1Adapter, L1VaultSnapshot};
 use solana_squared_node::purse::PurseToml;
+use solana_squared_node::terms::{MadeKeys, secret_file};
 use solana_squared_node::wal::Wal;
 use solana_squared_node::wire::{
     MempoolAction, PeerId, PreconfReceipt, ProverJob, ProverOutput, RpcRequest, RpcResponse, WireMsg, WsEvent, decode_blind_batch, decode_ticket_key,
@@ -99,10 +100,15 @@ struct Cluster {
     _dir: tempfile::TempDir,
 }
 
-fn cluster((n, f): (u32, u32), change: impl FnOnce(&mut NetworkManifest)) -> Arc<Cluster> {
+fn cluster(of: (u32, u32), change: impl FnOnce(&mut NetworkManifest)) -> Arc<Cluster> {
+    cluster_with(of, |_| (), change)
+}
+
+fn cluster_with((n, f): (u32, u32), options: impl FnOnce(&mut KeygenOptions), change: impl FnOnce(&mut NetworkManifest)) -> Arc<Cluster> {
     let so = std::env::var_os("SOLANA_SQUARED_SBF_SO").expect("SOLANA_SQUARED_SBF_SO names solana_squared_sbf.so");
     let dir = tempfile::tempdir().unwrap();
-    let o = KeygenOptions { committee_size: n, fault_bound: f, ticket_bits: 2, max_seqs: 24, max_rounds: 6, ..KeygenOptions::new(dir.path().join("net")) };
+    let mut o = KeygenOptions { committee_size: n, fault_bound: f, ticket_bits: 2, max_seqs: 24, max_rounds: 6, ..KeygenOptions::new(dir.path().join("net")) };
+    options(&mut o);
     let made = generate_cluster_configs(&o).unwrap();
     let mut manifest = made.manifest.clone();
     // The users have accounts from the start, with tokens; their lamports are deposits.
@@ -139,7 +145,7 @@ impl Cluster {
     fn member(&self, i: u32) -> Member {
         let m = &self.manifest;
         let secret = load_secret_32(self.key(&format!("committee-{i}.master.key"))).unwrap();
-        Member::new(&m.handoff().unwrap(), i, &secret, 0..m.max_seqs_per_epoch, m.max_rounds, m.ticket_bits).unwrap()
+        Member::new(&m.handoff().unwrap(), i, &secret, m.shares().numbers(0), m.max_rounds, m.ticket_bits).unwrap()
     }
 
     fn committee(&self) -> Committee {
@@ -176,7 +182,10 @@ impl Audit {
                 let b = decode_blind_batch(&raw(batch_wire_hex)).unwrap();
                 if self.locks.iter().all(|l| l.0.root() != b.root()) {
                     let c = solana_squared_node::wire::decode_blind_cert(&raw(lock_cert_hex)).unwrap();
-                    com.locks(&c, &b, &[]).unwrap();
+                    // The auditor has the keys of the first epoch.
+                    if b.lane.epoch == com.roster.epoch {
+                        com.locks(&c, &b, &[]).unwrap();
+                    }
                     self.locks.push((b, c));
                 }
             }
@@ -278,6 +287,7 @@ enum Event {
     Packet { from: PeerId, to: PeerId, msg: WireMsg },
     Proved { by: PeerId, output: ProverOutput },
     Up(PeerId),
+    Keys(PeerId, MadeKeys),
 }
 
 type Cut = Box<dyn Fn(PeerId, PeerId, &WireMsg) -> bool>;
@@ -323,6 +333,7 @@ fn name(by: PeerId, a: &L1Action) -> &'static str {
         L1Action::Slash { evidence: Evidence::Broken(_), .. } => "slash broken promise",
         L1Action::Slash { .. } => "slash equivocation",
         L1Action::WindOut => "wind out",
+        L1Action::HandoffCommittee { .. } => "hand over",
         _ => "other",
     }
 }
@@ -340,10 +351,15 @@ impl Sim {
         let purse = Arc::new(load_solana_keypair(c.key("finder.key")).unwrap());
         let finder = InMemoryLiteSvmL1::new(l1.rpc.clone(), &c.manifest, Some(purse), None).unwrap();
         let n = c.manifest.members.len() as u32;
+        // A member loses its secret when its epoch is over, and other networks of this cluster begin with the same.
+        let dir = tempfile::tempdir().unwrap();
+        for i in 0..n {
+            std::fs::copy(c.key(&format!("committee-{i}.master.key")), dir.path().join(format!("committee-{i}.master.key"))).unwrap();
+        }
         let mut s = Sim {
             com: c.committee(),
             c: c.clone(),
-            dir: tempfile::tempdir().unwrap(),
+            dir,
             l1,
             finder,
             nodes: BTreeMap::new(),
@@ -381,6 +397,9 @@ impl Sim {
         let mut cfg = RoleConfig { wal_dir: self.wal(p), ..self.c.config(p) };
         cfg.risk = self.risk.unwrap_or(cfg.risk);
         cfg.purse = self.purse;
+        if let PeerId::Committee(i) = p {
+            cfg.member_master_seed_file = Some(self.dir.path().join(format!("committee-{i}.master.key")));
+        }
         let node = NodeCore::open(&cfg, &self.c.manifest).unwrap_or_else(|e| panic!("{p:?} does not come up: {e}"));
         assert_eq!(node.peer_id, p);
         self.nodes.insert(p, Some(node));
@@ -480,7 +499,12 @@ impl Sim {
                     };
                     assert!(self.replies.insert(req_id, r).is_none(), "a request answered twice");
                 }
-                NodeEffect::WsBroadcast(WsEvent::WatchtowerAlert { kind, .. }) => self.alerts.push((p, kind)),
+                NodeEffect::WsBroadcast(WsEvent::WatchtowerAlert { kind, detail }) => {
+                    if std::env::var_os("CHAOS_LOG").is_some() {
+                        println!("{:>7} {p:?} says {kind}: {detail}", self.now);
+                    }
+                    self.alerts.push((p, kind));
+                }
                 NodeEffect::WsBroadcast(_) => {}
                 NodeEffect::RunProverJob(job) => {
                     let PeerId::Prover(id) = p else { panic!("{p:?} is no prover") };
@@ -491,6 +515,10 @@ impl Sim {
                         let when = self.now + 100 + self.rng.below(200);
                         self.at(when, Event::Proved { by: p, output });
                     }
+                }
+                NodeEffect::MakeKeys(job) => {
+                    let when = self.now + 500 + self.rng.below(1_000);
+                    self.at(when, Event::Keys(p, job.run().unwrap()));
                 }
                 NodeEffect::ProveSlot(m) => panic!("{p:?} is one sequencer, and draws no slot: {m:?}"),
                 NodeEffect::SubmitL1(a) if matches!(p, PeerId::Watchtower(_)) && name(p, &a).starts_with("slash") && !self.lost.is_empty() => {
@@ -557,6 +585,7 @@ impl Sim {
                     }
                     Event::Proved { by, output } => self.feed(by, NodeIn::ProverCompleted(output)),
                     Event::Up(p) => self.up(p),
+                    Event::Keys(p, keys) => self.feed(p, NodeIn::KeysMade(keys)),
                 }
             }
             self.now = tick;
@@ -996,6 +1025,113 @@ fn a_lamport_at_a_time_spends_no_more_than_the_purse() {
     s.until("a batch that is paid for", 4_000, |s| s.replies.contains_key(&id));
     assert_eq!(s.receipt(id).unwrap().seq, seq);
     assert!(s.now - at < terms.every_ms);
+}
+
+// --- One committee after another ---
+
+/// Epochs of three batches, then of four, on a network that loses, doubles and reorders. A member is away for the first hand-over, and its late keys make the quorum of the second; the sequencer goes down
+/// at the end of an epoch; and then everybody does. No batch is lost, each is of the epoch of its number, and an order sealed to a later epoch's keys opens.
+#[test]
+fn committees_hand_over_on_a_bad_network() {
+    let c = cluster_with((4, 1), |o| (o.first_epoch, o.max_seqs) = (Some(3), 4), |_| ());
+    let only = std::env::var("CHAOS_SEED").ok().map(|s| s.parse::<u64>().unwrap());
+    for seed in (0..6).filter(|s| only.is_none_or(|o| o == *s)) {
+        let mut s = Sim::new(&c, 100 + seed, 0, None);
+        s.faults = Faults { delay: 100, drop: 6, double: 10 };
+        let epoch = |s: &Sim| s.vault().roster.to_handoff().unwrap().epoch;
+        let shares = c.manifest.shares();
+        let mut sealed = None;
+        for n in 0..12u64 {
+            s.until("the draft of a batch", 60_000, |s| s.open() == Some(n));
+            match n {
+                1 => s.down(PeerId::Committee(3), true),
+                4 => s.up(PeerId::Committee(3)),
+                5 => {
+                    // It has its keys, and the others know them. Then a member is gone that the quorum had until now.
+                    s.until("the late member's keys", 60_000, |s| s.sequencer().is_some_and(|q| q.registered(3)));
+                    s.down(PeerId::Committee(0), false);
+                }
+                6 => {
+                    s.down(SEQ, true);
+                    s.run(700);
+                    s.up(SEQ);
+                    s.until("the draft of a batch", 60_000, |s| s.open() == Some(n));
+                }
+                8 => s.up(PeerId::Committee(0)),
+                _ => {}
+            }
+            if let Some((lane, ticket, u)) = sealed.take() {
+                // The keys of a ticket are those of whoever registered in time.
+                let keys = s.keys(n, ticket);
+                let held = s.vault().roster.to_handoff().unwrap();
+                let mut com = Committee::without_keys(held, &c.manifest.member_pubkeys().unwrap(), c.manifest.ticket_bits).unwrap();
+                s.sequencer().unwrap().head().unwrap().seats.of(held.epoch).for_each(|(i, r, in_time)| com.register(i, &r, in_time).unwrap());
+                let lane: Lane = lane;
+                let lane = Lane { epoch: held.epoch, ..lane };
+                let first = std::mem::replace(&mut s.com, com);
+                let o = s.seal(&u, lane, ticket, &keys, &blind_payload(&s.pay(&u, recipient(0x61), SOL, 1)));
+                s.com = first;
+                let id = s.submit(Sim::order_action(&lane, &o));
+                s.until("the sealed order's receipt", 60_000, |s| s.replies.contains_key(&id));
+                assert_eq!(s.account(&u).nonce, 2, "it paid its fee, and ran");
+            } else {
+                let u = user(n as usize);
+                let id = if n == 8 { Some(s.reserve(&user(20))) } else { None };
+                let end = s.now + 120_000;
+                while s.sequencer().and_then(|q| q.head()).is_none_or(|h| h.seq <= n) {
+                    assert!(s.now < end, "seed {seed}: batch {n} is not made: {:#?}", s.nodes.values().flatten().map(|n| n.status()).collect::<Vec<_>>());
+                    if s.open() == Some(n) && s.now % 1_000 == 0 {
+                        let a = s.pay(&u, recipient(0x60), SOL, 0);
+                        s.submit(a);
+                    }
+                    s.run(TICK);
+                }
+                if let Some(id) = id {
+                    s.until("the reservation", 60_000, |s| s.replies.contains_key(&id));
+                    let r = s.replies[&id].clone().unwrap();
+                    assert_eq!(r["seq"], 9);
+                    sealed = Some((s.com.lane(9, 0), r["ticket"].as_u64().unwrap() as u32, user(20)));
+                }
+            }
+            s.until("the batch on L1", 120_000, |s| s.vault().seq == n + 1);
+            assert!(epoch(&s) <= shares.epoch_of(n + 1), "L1 has the entry of an epoch that has not begun");
+            if n == 9 {
+                for p in s.nodes.keys().copied().collect::<Vec<_>>() {
+                    s.down(p, false);
+                }
+                for p in s.nodes.keys().copied().collect::<Vec<_>>() {
+                    s.up(p);
+                }
+            }
+        }
+        s.until("the last hand-over", 60_000, |s| epoch(s) == 3);
+        let v = s.vault();
+        assert_eq!(s.sequencer().unwrap().head().unwrap().ledger.commitment()[..], v.state[..], "seed {seed}");
+        // Every header that a member signed was of its number's epoch, and no number has two.
+        for ((m, seq), h) in &s.audit.headers {
+            assert_eq!(h.len(), 1, "member {m} signed two headers of {seq}");
+            let h = Header::from_bytes(h.first().unwrap()[..].try_into().unwrap());
+            assert_eq!((h.seq, h.epoch), (*seq, shares.epoch_of(*seq)));
+        }
+        let mut votes = BTreeMap::new();
+        for v in &s.audit.votes {
+            let was = votes.insert((v.ballot.lane, v.ballot.phase, v.signed.member), v.ballot.batch);
+            assert!(was.is_none_or(|b| b == v.ballot.batch), "a member voted twice");
+        }
+        s.until("the light client", 60_000, |s| s.nodes[&PeerId::LightClient(0)].as_ref().unwrap().view().is_some_and(|v| v.header.seq == 11));
+        assert_eq!(s.wallet_check(), 11);
+        // Nobody has a secret of an epoch that is over, also not who was away when it ended.
+        s.run(2_000);
+        for i in 0..4 {
+            let p = PeerId::Committee(i);
+            assert!((1..3).all(|e| !secret_file(&s.wal(p), e).exists()) && secret_file(&s.wal(p), 3).exists(), "member {i}");
+            assert!(!s.dir.path().join(format!("committee-{i}.master.key")).exists(), "member {i}");
+        }
+        let hands = s.acts.iter().filter(|a| a.1 == "hand over" && a.2.is_ok()).count();
+        assert_eq!(hands, 3);
+        println!("seed {seed}: 12 batches, 3 hand-overs, {} ms", s.now);
+        assert!(s.acts.iter().all(|a| !a.1.starts_with("slash")));
+    }
 }
 
 // --- The bond, a sequencer that is gone and a backup prover ---

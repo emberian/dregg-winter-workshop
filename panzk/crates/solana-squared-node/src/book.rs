@@ -26,7 +26,7 @@ use dreggference_wire::pool5::DrgPool5Note;
 use dsig_binfield::BinZkProfile;
 use dsig_field::keccak::digest50_framed;
 use dsig_realcrypto::mlkem_diversified::{ADDRESS_BYTES, Address as Payee};
-use dsig_solana_wire::bridge_vault::{Header, message_salt};
+use dsig_solana_wire::bridge_vault::{Handoff, Header, message_salt};
 use ed25519_dalek::{Signer as _, SigningKey};
 use panzk_zkvm::sem_vm::SemTileCounts;
 use panzk_zkvm::solana_slot::account_proof::AccountInfoSnapshot;
@@ -35,7 +35,7 @@ use panzk_zkvm::solana_squared::batch::{Availability, Place, publish};
 use panzk_zkvm::solana_squared::agent::{self, Agent, AgentLeg, Letter, Mind, Move, Way};
 use panzk_zkvm::solana_squared::atomic::BookMove;
 use panzk_zkvm::solana_squared::atomic::wire::Wire as _;
-use panzk_zkvm::solana_squared::blind_seq::{Payload, SealedOrder};
+use panzk_zkvm::solana_squared::blind_seq::{Committee, Payload, Registration, SealedOrder};
 use panzk_zkvm::solana_squared::certified::Weights;
 use panzk_zkvm::solana_squared::bounty::{self, BountyLeg, Contract, Obligation, Ratchets, obligations};
 use panzk_zkvm::solana_squared::economics::{Prices, Usage, quote, trace_bits};
@@ -59,12 +59,11 @@ use serde_json::{Value, json};
 
 use crate::config::{L1ExecutionKind, NetworkManifest, decode_hex_exact};
 use crate::slots::slot_fees;
-use crate::wire::AcrossLeg;
+use crate::terms::Shares;
 use crate::wire::{
-    BinReader, BinWriter, MOST_CIRCUIT, MempoolAction, ShieldedRecordWire, read_bounty_terms, read_claim_proof, read_contract, read_vk_desc, write_bounty_terms, write_contract,
+    AcrossLeg, AgentAct, AgentParty, BinReader, BinWriter, MOST_AGENT, MOST_CIRCUIT, MempoolAction, ShieldedRecordWire, decode_registration, read_bounty_terms, read_claim_proof, read_contract, read_vk_desc,
+    write_bounty_terms, write_contract,
 };
-
-use crate::wire::{AgentAct, AgentParty, MOST_AGENT};
 
 /// Lamports a batch's proposer takes of a clearing of shielded swaps.
 pub const CLEARING_FEE: u64 = 5_000;
@@ -138,9 +137,12 @@ impl PoolEnv {
 pub struct Env {
     pub of: StepChain,
     pub inst: Root,
-    /// The vault's address, and the committee's epoch.
+    /// The vault's address, its first committee, whose members and numbers every later one has, and which batches each has.
     pub instance: [u8; 32],
-    pub epoch: u64,
+    pub roster: Handoff,
+    pub members: Vec<[u8; 32]>,
+    pub ticket_bits: u8,
+    pub shares: Shares,
     /// Whether the members vote for stake.
     stakers: bool,
     pub world: World,
@@ -178,7 +180,10 @@ impl Env {
             inst: of.instance(),
             of,
             instance: m.vault_address()?,
-            epoch: m.handoff()?.epoch,
+            roster: m.handoff()?,
+            members: m.member_pubkeys()?,
+            ticket_bits: m.ticket_bits,
+            shares: m.shares(),
             stakers: m.producers.is_some(),
             world,
             drawn: None,
@@ -199,6 +204,12 @@ impl Env {
 
     pub fn profile(&self) -> BinZkProfile {
         self.of.profile
+    }
+
+    /// Whether `r` is a member's own, of its place and of the epoch it names.
+    pub fn registers(&self, r: &Registration) -> bool {
+        let of = Handoff { epoch: r.schedule.epoch, ..self.roster };
+        Committee::without_keys(of, &self.members, self.ticket_bits).is_ok_and(|mut c| c.register(r.schedule.member, r, true).is_ok())
     }
 
     /// Do `f` with the tables of stakes that `public` has, and no others. Where there is one sequencer nobody votes for stake, and nobody has compared them.
@@ -446,6 +457,41 @@ pub struct DeskState {
     pub window: Vec<Resting>,
     /// What came of the last clearing.
     pub cleared: Option<Cleared>,
+    /// The members' keys of the epochs after the first.
+    pub seats: Seats,
+}
+
+/// The registrations of members that batches have brought, by epoch and place in the roster, each with whether it came before its epoch began. Those of the first epoch are in the manifest. The
+/// members of whom an epoch's tickets are have to be the same for everybody who opens one, so they are the state's.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Seats(BTreeMap<(u64, u32), (Vec<u8>, bool)>);
+
+impl Seats {
+    pub fn has(&self, epoch: u64, member: u32) -> bool {
+        self.0.contains_key(&(epoch, member))
+    }
+
+    /// The members that have registered for `epoch`.
+    pub fn of(&self, epoch: u64) -> impl Iterator<Item = (u32, Registration, bool)> + '_ {
+        self.0.range((epoch, 0)..=(epoch, u32::MAX)).filter_map(|(k, (b, in_time))| Some((k.1, decode_registration(b)?, *in_time)))
+    }
+
+    /// Take what batch `seq` brings: a registration for its own epoch or the next, by a member that has none there. Anything else is passed over, or no batch would follow one that a proposer
+    /// put it in.
+    fn take(&mut self, env: &Env, seq: u64, keys: &[String]) {
+        let now = env.shares.epoch_of(seq);
+        for k in keys.iter().take(2 * env.members.len()) {
+            let Some((b, r)) = hex::decode(k).ok().and_then(|b| decode_registration(&b).map(|r| (b, r))) else { continue };
+            let (epoch, member) = (r.schedule.epoch, r.schedule.member);
+            if epoch == 0 || !(now..=now + 1).contains(&epoch) || self.has(epoch, member) || !env.registers(&r) {
+                continue;
+            }
+            self.0.insert((epoch, member), (b, epoch > now));
+        }
+        // Those of the epoch before stay: a member that was away is shown its last batch.
+        let kept = env.shares.epoch_of(seq + 1).saturating_sub(1);
+        self.0.retain(|k, _| k.0 >= kept);
+    }
 }
 
 /// An intent that waits, and the last slot of a swap that may fill it. Its owner's note is not spent.
@@ -480,7 +526,7 @@ impl DeskState {
             ),
             _ => (None, None),
         };
-        let s = DeskState { seq: 0, inbox_chain: [0; 32], tip: Tip::GENESIS, ledger, pool, notes, leaves: vec![], spent: vec![], records: vec![], admitted: BTreeSet::new(), agents: BTreeMap::new(), svm: BTreeMap::new(), contracts: BTreeMap::new(), window: vec![], cleared: None };
+        let s = DeskState { seq: 0, inbox_chain: [0; 32], tip: Tip::GENESIS, ledger, pool, notes, leaves: vec![], spent: vec![], records: vec![], admitted: BTreeSet::new(), agents: BTreeMap::new(), svm: BTreeMap::new(), contracts: BTreeMap::new(), window: vec![], cleared: None, seats: Seats::default() };
         s.holds(env)?;
         Ok(s)
     }
@@ -528,12 +574,12 @@ impl DeskState {
 
     /// Whether the parts agree that the ledger's root does not have.
     pub fn agrees(&self, o: &DeskState) -> bool {
-        (&self.leaves, &self.spent, &self.records, &self.agents, &self.admitted, &self.contracts) == (&o.leaves, &o.spent, &o.records, &o.agents, &o.admitted, &o.contracts)
+        (&self.leaves, &self.spent, &self.records, &self.agents, &self.admitted, &self.contracts, &self.seats) == (&o.leaves, &o.spent, &o.records, &o.agents, &o.admitted, &o.contracts, &o.seats)
     }
 
     /// Where the next batch settles, whose block is in `slot`; none in a slot that is not a later one.
     pub fn place(&self, env: &Env, slot: u64) -> Option<Place> {
-        Some(Place { instance: env.instance, epoch: env.epoch, seq: self.seq, inbox_chain: self.inbox_chain, tip: self.tip.block(slot)? })
+        Some(Place { instance: env.instance, epoch: env.shares.epoch_of(self.seq), seq: self.seq, inbox_chain: self.inbox_chain, tip: self.tip.block(slot)? })
     }
 
     pub fn to_bytes(&self) -> Vec<u8> {
@@ -578,6 +624,12 @@ impl DeskState {
             write_contract(&mut w, c);
         }
         w.bytes(&serde_json::to_vec(&(&self.window, &self.cleared)).expect("a window is JSON"));
+        w.u32(self.seats.0.len() as u32);
+        for ((epoch, _), (b, in_time)) in &self.seats.0 {
+            w.u64(*epoch);
+            w.u8(u8::from(*in_time));
+            w.bytes(b);
+        }
         w.finish()
     }
 
@@ -605,10 +657,15 @@ impl DeskState {
             let svm = (0..r.u32()?).map(|_| Some((r.fixed()?, Held::read(&mut r)?))).collect::<Option<_>>()?;
             let contracts = (0..r.u32()?).map(|_| Some((r.root()?, (read_bounty_terms(&mut r)?, read_contract(&mut r)?)))).collect::<Option<_>>()?;
             let trades: (Vec<Resting>, Option<Cleared>) = serde_json::from_slice(r.slice(MOST)?).ok()?;
-            r.is_empty().then_some((seq, inbox_chain, tip, ledger, pool, notes, records, admitted, agents, svm, contracts, trades))
+            let seat = |r: &mut BinReader<'_>| {
+                let (epoch, in_time, b) = (r.u64()?, r.u8()? == 1, r.vec(1 << 16)?);
+                Some(((epoch, decode_registration(&b)?.schedule.member), (b, in_time)))
+            };
+            let seats = Seats((0..r.u32()?).map(|_| seat(&mut r)).collect::<Option<_>>()?);
+            r.is_empty().then_some((seq, inbox_chain, tip, ledger, pool, notes, records, admitted, agents, svm, contracts, trades, seats))
         };
-        let (seq, inbox_chain, tip, ledger, pool, parts, records, admitted, agents, svm, contracts, (window, cleared)) = read().ok_or("not a state")?;
-        let mut s = DeskState { seq, inbox_chain, tip, ledger, pool, notes: None, leaves: vec![], spent: vec![], records, admitted, agents, svm, contracts, window, cleared };
+        let (seq, inbox_chain, tip, ledger, pool, parts, records, admitted, agents, svm, contracts, (window, cleared), seats) = read().ok_or("not a state")?;
+        let mut s = DeskState { seq, inbox_chain, tip, ledger, pool, notes: None, leaves: vec![], spent: vec![], records, admitted, agents, svm, contracts, window, cleared, seats };
         if let (Some((epoch, anchors, leaves, spent)), Some(p)) = (parts, &env.pool) {
             s.notes = Some(Shielded::restore(p.shielded, env.inst, p.notes, 0, &leaves, anchors, &spent, epoch)?);
             (s.leaves, s.spent) = (leaves, spent);
@@ -673,6 +730,9 @@ pub struct PublicPart {
     pub items: Vec<PublicItem>,
     /// Prices of a byte, a bit and the margin, by which blind orders pay.
     pub prices: [u64; 3],
+    /// Members' keys of the epoch that comes, and of this one from who was late: [`encode_registration`](crate::wire::encode_registration) in hex.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub keys: Vec<String>,
     /// The tables of stakes that its actions write in the instance's book, each with its epoch (`Weights` in hex). Who votes for the batch compares them with L1 first: once
     /// it is locked everybody takes them from here, or two nodes that see L1 at two moments would make two batches of it.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -1836,6 +1896,7 @@ fn made_of(env: &mut Env, pre: &DeskState, public: &PublicPart, blind: &[Unseale
     let availability = Availability::open(&header, &data, &coded).map_err(why)?;
     state.ledger = batch.ledger().clone();
     (state.seq, state.inbox_chain, state.tip) = (pre.seq + 1, header.inbox_chain, header.tip);
+    state.seats.take(env, pre.seq, &public.keys);
     Ok(Assembled { place, inbox: pre.ledger.inbox, header, batch, tape, data, availability, proofs, notes_at, deposits, exits, after: state, results, ran })
 }
 
@@ -1998,6 +2059,7 @@ mod tests {
                     .map(|action| PublicItem { seed_hex: matches!(action, MempoolAction::ShieldedFaucet { .. }).then(|| hex::encode([3; 32])), action })
                     .collect(),
                 prices: [1, 1, 1_000],
+                keys: vec![],
                 tables: vec![],
             };
             let a = assemble(&mut self.sequencer, &self.state, &public, blind, true).unwrap();
@@ -2068,7 +2130,7 @@ mod tests {
         t.batch(&[], vec![pays(&a, &b, [1, 1], slot, 1_000, false)], &[]);
         assert_eq!([&a, &b].map(|k| holds(&t, &k.0)), [3_000, 6_000]);
         let slot = t.state.ledger.slot + 1;
-        let public = PublicPart { slot: t.state.tip.slot + 1, inbox: t.state.ledger.inbox, deposits: vec![], items: vec![PublicItem { seed_hex: None, action: pays(&a, &b, [2, 2], slot, 1_000, true) }], prices: [1, 1, 1_000], tables: vec![] };
+        let public = PublicPart { slot: t.state.tip.slot + 1, inbox: t.state.ledger.inbox, deposits: vec![], items: vec![PublicItem { seed_hex: None, action: pays(&a, &b, [2, 2], slot, 1_000, true) }], prices: [1, 1, 1_000], tables: vec![], keys: vec![] };
         let refused = assemble(&mut t.sequencer, &t.state, &public, &[], true).map(|a| a.results.iter().all(Result::is_err));
         assert!(refused.unwrap_or(true));
     }

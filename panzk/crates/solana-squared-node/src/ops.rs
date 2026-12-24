@@ -417,7 +417,7 @@ fn on_l1(c: &RoleConfig, m: &NetworkManifest) -> Vec<(Found, String)> {
     if execution_name(m) != Ok(s.execution) {
         out.push((Found::Bad, "the vault asks something else of a batch than the manifest's `execution`".into()));
     }
-    if s.roster.to_handoff().map(|h| h.body()) != m.vault_committee() {
+    if !s.roster.to_handoff().is_ok_and(|h| m.is_with(&h)) {
         out.push((Found::Bad, "the vault is with another committee than the manifest's".into()));
     }
     if s.frozen {

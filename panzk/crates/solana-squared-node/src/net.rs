@@ -50,6 +50,7 @@ use crate::core::{BroadcastTarget, Making, NodeCore, NodeEffect, NodeIn, execute
 use crate::health::{L1Watch, metrics, unready};
 use crate::l1::{L1Action, L1Adapter as _, SolanaRpcL1Client};
 use crate::prove::{self, Asker, Lease, Outsiders};
+use crate::terms::KeyJob;
 use crate::wire::{MempoolAction, PeerId, ProverJob, ProverOutput, RpcRequest, RpcResponse, ShieldedRecordWire, WireMsg, WsEvent};
 
 /// The largest request body: a `.zolean` certificate or a batch's proofs, in hex.
@@ -98,6 +99,7 @@ struct Effects {
     l1: std_mpsc::Sender<L1Action>,
     prover: std_mpsc::Sender<ProverJob>,
     slots: std_mpsc::Sender<Box<Making>>,
+    keys: std_mpsc::Sender<Box<KeyJob>>,
     pending: HashMap<u64, oneshot::Sender<RpcResponse>>,
 }
 
@@ -146,6 +148,9 @@ impl Effects {
                 }
                 NodeEffect::ProveSlot(making) => {
                     let _ = self.slots.send(making);
+                }
+                NodeEffect::MakeKeys(job) => {
+                    let _ = self.keys.send(job);
                 }
                 NodeEffect::SubmitL1(action) => {
                     let _ = self.l1.send(action);
@@ -1139,6 +1144,7 @@ pub async fn spawn_daemon_with_shutdown(cfg: RoleConfig, manifest: NetworkManife
     let (l1_tx, l1_rx) = std_mpsc::channel();
     let (prover_tx, prover_rx) = std_mpsc::channel::<ProverJob>();
     let (slots_tx, slots_rx) = std_mpsc::channel::<Box<Making>>();
+    let (keys_tx, keys_rx) = std_mpsc::channel::<Box<KeyJob>>();
     let slot = Arc::new(watch::Sender::new(0u64));
     let every = Duration::from_millis(cfg.poll_interval_ms.max(10));
 
@@ -1169,6 +1175,7 @@ pub async fn spawn_daemon_with_shutdown(cfg: RoleConfig, manifest: NetworkManife
             producers: core_manifest.producers.as_ref().map_or(0, |p| p.list.len() as u32),
             prover: prover_tx,
             slots: slots_tx,
+            keys: keys_tx,
             pending: HashMap::new(),
         };
         core_loop(&mut core, &mut fx, &mut core_rx);
@@ -1219,6 +1226,27 @@ pub async fn spawn_daemon_with_shutdown(cfg: RoleConfig, manifest: NetworkManife
                 }
                 // Its lease runs out, and the sequencer gives it to another.
                 Err(e) => eprintln!("[{}] a proof was not made: {e}", role.as_str()),
+            }
+        }
+    })?;
+
+    // A member's keys of the epoch that comes.
+    let keys_core = core_tx.clone();
+    thread("ssq-keys".into(), move || {
+        while let Ok(job) = keys_rx.recv() {
+            // It asks once, so an error, of the disk that has the secret, is tried again.
+            let keys = loop {
+                match job.run() {
+                    Ok(keys) => break keys,
+                    Err(e) => eprintln!("[{}] {e}", role.as_str()),
+                }
+                std::thread::sleep(Duration::from_secs(10));
+                if keys_core.is_closed() {
+                    return;
+                }
+            };
+            if keys_core.blocking_send(CoreCmd::Event(NodeIn::KeysMade(keys))).is_err() {
+                return;
             }
         }
     })?;

@@ -22,6 +22,7 @@ use serde::{Deserialize, Serialize};
 use solana_keypair::Keypair;
 
 use crate::purse::PurseToml;
+use crate::terms::Shares;
 
 /// Composable node role selectable via `--role` or `role.toml`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, ValueEnum)]
@@ -140,7 +141,11 @@ pub struct NetworkManifest {
     pub wind_slots: u64,
     pub ticket_bits: u8,
     pub max_rounds: u8,
+    /// Batches of an epoch: a committee has keys for so many, and hands over to the next ([`crate::terms`]).
     pub max_seqs_per_epoch: u64,
+    /// Those of the first epoch, if it has another number of them.
+    #[serde(default)]
+    pub first_epoch_seqs: Option<u64>,
     pub profile: String,
     pub execution: L1ExecutionKind,
     /// Full 156-byte `Handoff::to_bytes()` anchor in hex.
@@ -287,7 +292,24 @@ impl NetworkManifest {
         Ok(h)
     }
 
-    /// The committee that the vault on L1 goes by: none where there are many producers, whose stake certifies the batches there.
+    /// Which batches each epoch has. With many producers the vault has no committee that hands over, and all are of the first.
+    pub fn shares(&self) -> Shares {
+        match &self.producers {
+            Some(_) => Shares { first: u64::MAX, each: 1 },
+            None => Shares { first: self.first_epoch_seqs.unwrap_or(self.max_seqs_per_epoch), each: self.max_seqs_per_epoch },
+        }
+    }
+
+    /// Whether `held`, which the vault on L1 has, is this network's committee, in whatever epoch it is.
+    pub fn is_with(&self, held: &Handoff) -> bool {
+        let first = self.handoff();
+        match &self.producers {
+            Some(_) => held.body() == [0; HANDOFF_BODY],
+            None => first.is_ok_and(|f| Handoff { epoch: f.epoch, prev_entry: f.prev_entry, prev_closing_batch: f.prev_closing_batch, ..*held } == f),
+        }
+    }
+
+    /// The committee that the vault on L1 goes by at first: none where there are many producers, whose stake certifies the batches there.
     pub fn vault_committee(&self) -> Result<[u8; HANDOFF_BODY], String> {
         if self.producers.is_some() { Ok([0; HANDOFF_BODY]) } else { Ok(self.handoff()?.body()) }
     }

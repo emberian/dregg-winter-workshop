@@ -567,7 +567,7 @@ fn a_strangers_message_does_not_stop_a_vault_of_proofs() {
     let batch = |env: &mut Env, l: &InMemoryLiteSvmL1, state: &DeskState| {
         let s = l.observe_vault().unwrap();
         let deposits = s.pending_deposits.iter().map(|d| hex::encode(d.to_entry().unwrap().to_bytes())).collect();
-        let public = PublicPart { slot: s.slot_at(s.slot).unwrap(), inbox: s.inbox, deposits, items: vec![], prices: [1, 1, 1_000], tables: vec![] };
+        let public = PublicPart { slot: s.slot_at(s.slot).unwrap(), inbox: s.inbox, deposits, items: vec![], prices: [1, 1, 1_000], tables: vec![], keys: vec![] };
         let a = assemble(env, state, &public, &[], false).unwrap();
         assert_eq!(a.deposits.len(), s.pending_deposits.len());
         let L1ExecutionKind::L1ZkProof { room, .. } = &n.manifest.execution else { unreachable!() };

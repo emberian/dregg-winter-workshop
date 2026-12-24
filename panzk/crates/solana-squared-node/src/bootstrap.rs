@@ -135,7 +135,7 @@ pub fn bootstrap(dir: &Path, funder: &Path, payer_lamports: u64) -> Result<(), S
     l1.open_and_bond(&m, &authority)?;
     l1.stake_producers(&m, producers)?;
     let s = l1.observe_vault()?;
-    let as_made = !s.convicted && s.slot_len == m.slot_len && s.execution == execution_name(&m)? && s.roster.to_handoff()?.body() == m.vault_committee()?;
+    let as_made = !s.convicted && s.slot_len == m.slot_len && s.execution == execution_name(&m)? && m.is_with(&s.roster.to_handoff()?);
     if !as_made || s.bonded < m.min_bond {
         return Err("the vault there is not as the manifest has it".into());
     }

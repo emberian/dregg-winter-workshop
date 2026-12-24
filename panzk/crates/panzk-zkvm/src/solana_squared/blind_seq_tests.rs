@@ -365,6 +365,44 @@ fn a_roster_needs_its_members_signatures() {
     assert_eq!(new(weak, &regs(&weak), BITS), no("no threshold above the corrupt members and within a quorum's honest ones"));
 }
 
+/// Members register before anybody knows what closes the epoch before. One that comes later has a vote from then on, one registration, and no part in the tickets; a committee without a quorum's votes locks nothing.
+#[test]
+fn a_member_that_comes_late_votes_and_opens_nothing() {
+    let mut f = fix(3);
+    let keys: Vec<Ed> = (1..=4).map(key).collect();
+    let addrs: Vec<Address> = keys.iter().map(addr).collect();
+    let register = |m: &Member, r: &Handoff| m.register(r, |b| keys[m.index() as usize].sign(b).to_bytes());
+    let regs: Vec<_> = f.members.iter().map(|m| register(m, &f.com.roster)).collect();
+    let roster = Handoff { prev_entry: [1; 32], prev_closing_batch: [2; 32], ..f.com.roster };
+    let mut com = Committee::without_keys(roster, &addrs, BITS).unwrap();
+    for i in [0u32, 1] {
+        com.register(i, &regs[i as usize], true).unwrap();
+    }
+    let lane = com.lane(7, 0);
+    let (b, _) = f.batch(lane, vec![]);
+    let votes: Vec<Vote> = [0, 1, 3].iter().map(|i| {
+        let m: &mut Member = &mut f.members[*i];
+        let ballot = m.prevote(&com, lane, &b, None).unwrap();
+        m.sign(&[ballot]).remove(0)
+    }).collect();
+    let ballot = votes[0].ballot;
+    assert!(Certificate::gather(&com, ballot, &votes).is_err(), "two of four have registered");
+    com.register(3, &regs[3], false).unwrap();
+    let c = Certificate::gather(&com, ballot, &votes).unwrap();
+    com.certified(&c).unwrap();
+    assert_eq!((com.sealers().collect::<Vec<_>>(), com.has(2), com.has(3)), (vec![0, 1], false, true));
+    assert!(!com.key_ok(&lane, 0, 3, &f.members[3].publish(&lane, 0).unwrap()));
+    // The tickets are of the two that were there in time, who are as many as open one.
+    let published: Vec<_> = f.members[..2].iter().map(|m| m.publish(&lane, 0).unwrap()).collect();
+    com.access(&lane, 0, &published).unwrap();
+    assert!(com.access(&lane, 0, &published[..1]).is_err());
+    // Its registration again says nothing new, and another one is not taken.
+    com.register(3, &regs[3], false).unwrap();
+    let other = Member::new(&roster, 3, &[99; 32], 7..9, 3, BITS).unwrap();
+    assert!(com.register(3, &register(&other, &roster), false).is_err());
+    assert!(com.register(2, &regs[3], false).is_err());
+}
+
 /// Foreign-epoch, foreign-instance, or out-of-range-round lanes and certificates cannot elicit a vote or poison the member's stand.
 #[test]
 fn foreign_epoch_or_instance_cannot_draw_vote_or_poison_stand() {

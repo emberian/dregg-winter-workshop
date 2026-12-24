@@ -52,6 +52,8 @@ const MOST_UNSETTLED: usize = KEPT;
 const MOST_GATHERED_MS: u64 = 30_000;
 /// Requests that wait for the next draft, at most.
 const MOST_WAITING: usize = 4_096;
+/// Rounds that the last batch of an epoch waits for the members of whom a quorum need not wait.
+const HEIRS_ROUNDS: u64 = 20;
 /// L1's deposits a batch takes, at most.
 const MOST_DEPOSITS: usize = 64;
 /// Checkpoints before the log is cut.
@@ -311,6 +313,9 @@ pub(super) struct Sequencer {
     begun: Option<BTreeSet<u64>>,
     /// What it settles for nothing. `None`: everything.
     purse: Option<Purse>,
+    /// Since when the last batch of an epoch waits for members' keys of the next, and when L1 was last shown a hand-over.
+    heirs_ms: Option<u64>,
+    handed_ms: Option<u64>,
 }
 
 /// What a checkpoint has: the state, the batch before with its lock, and the last certified header for wallets.
@@ -401,6 +406,7 @@ impl Sequencer {
             // The last round of a number has the certificate of the ones before.
             resume.insert(*seq, Proposal::from_bytes(b).ok_or("a proposal in the log that does not read")?);
         }
+        c.advance(&head)?;
         let begun = match &c.chain {
             None => resume.keys().copied().collect(),
             Some(k) => (head.seq..k.locked()).collect(),
@@ -436,6 +442,8 @@ impl Sequencer {
             turn,
             begun: Some(begun),
             purse: cfg.purse.map(Purse::full).transpose()?,
+            heirs_ms: None,
+            handed_ms: None,
         })
     }
 
@@ -697,7 +705,7 @@ impl Sequencer {
     // --- The members' ticket keys ---
 
     pub(super) fn ticket_keys(&mut self, c: &Common, req_id: u64, seq: u64, round: u8, ticket: u32) -> Effects {
-        if ticket >> c.com.bits != 0 || seq >= c.manifest.max_seqs_per_epoch || round >= c.manifest.max_rounds {
+        if ticket >> c.com.bits != 0 || !c.numbered(seq) || round >= c.manifest.max_rounds {
             return vec![reply(req_id, Err("no such ticket".into()))];
         }
         if self.key_asks.len() >= MOST_WAITING {
@@ -713,13 +721,13 @@ impl Sequencer {
 
     fn fetch(&self, c: &Common, seq: u64, round: u8, ticket: u32) -> Effects {
         let have = self.keys.get(&(seq, round, ticket));
-        let missing = (0..c.roster.len() as u32).filter(|i| have.is_none_or(|h| !h.contains_key(i)));
+        let missing = c.com.sealers().filter(|i| have.is_none_or(|h| !h.contains_key(i)));
         let lane_hex = hex::encode(c.com.lane(seq, round).bytes());
         missing.map(|i| send(PeerId::Committee(i), WireMsg::FetchTicketKey { lane_hex: lane_hex.clone(), ticket })).collect()
     }
 
     fn all_keys(&self, c: &Common, at: (u64, u8, u32)) -> Option<Vec<PublishedTicketKey>> {
-        self.keys.get(&at).filter(|k| k.len() == c.roster.len()).map(|k| k.values().cloned().collect())
+        self.keys.get(&at).filter(|k| k.keys().copied().eq(c.com.sealers())).map(|k| k.values().cloned().collect())
     }
 
     fn answer_keys(&mut self, c: &Common) -> Effects {
@@ -762,6 +770,7 @@ impl Sequencer {
     // --- Time ---
 
     pub(super) fn tick(&mut self, c: &mut Common, wal: &mut Wal) -> Result<Effects, String> {
+        c.advance(&self.head)?;
         let mut out = vec![];
         if c.now_ms.saturating_sub(self.keys_ms) >= c.retry_ms() {
             self.keys_ms = c.now_ms;
@@ -806,13 +815,13 @@ impl Sequencer {
             let half = l.lease_slots.saturating_add(l.wind_slots) / 2;
             l.wind_slots != 0 && self.behind.is_empty() && l.seq == self.head.seq && c.l1_slot >= l.last_settled_slot.saturating_add(half)
         });
+        let holders = self.last.as_ref().map_or(0, |l| l.0.next.len());
         let paid = self.purse.as_ref().is_some_and(|p| p.pays(d.items()));
-        let late = self.behind.len() >= MOST_UNSETTLED || self.head.seq >= c.manifest.max_seqs_per_epoch;
+        let late = self.behind.len() >= MOST_UNSETTLED || !c.numbered(self.head.seq) || self.lacks_heirs(c);
         if late || !(some || quiet) || Self::slot(c).is_none_or(|now| now <= self.head.tip.slot) {
             return false;
         }
         let age = c.now_ms - *self.since.get_or_insert(c.now_ms);
-        let holders = self.last.as_ref().map_or(0, |l| l.0.next.len());
         // While L1 is behind, a batch more only waits there: the more that do, the longer this one takes in what comes.
         let gather = c.gather_ms.saturating_mul(1 + self.behind.len() as u64).min(MOST_GATHERED_MS.max(c.gather_ms));
         if age < if holders > self.blind.len() { c.round_ms.max(gather) } else { gather } {
@@ -820,6 +829,19 @@ impl Sequencer {
         }
         // One that keeps the vault from being wound out is this operator's own.
         quiet || self.purse.as_mut().is_none_or(|p| p.batch(c.now_ms, paid))
+    }
+
+    /// Whether this would be the last batch of its epoch, and members whose keys of the next one are not here may still send them. For a quorum it waits, for nobody could go on; for the others for a
+    /// while: who is not among them has no part in the next epoch's tickets.
+    fn lacks_heirs(&mut self, c: &Common) -> bool {
+        let next = c.com.roster.epoch + 1;
+        if c.terms.is_none() || self.head.seq + 1 != c.env.shares.start(next) {
+            self.heirs_ms = None;
+            return false;
+        }
+        let since = *self.heirs_ms.get_or_insert(c.now_ms);
+        let there = (0..c.roster.len() as u32).filter(|i| self.head.seats.has(next, *i) || c.told.contains_key(&(next, *i))).count();
+        there < c.com.roster.quorum as usize || (there < c.roster.len() && c.now_ms < since + HEIRS_ROUNDS * c.round_ms)
     }
 
     /// The ledger's slot, by L1's clock.
@@ -838,6 +860,7 @@ impl Sequencer {
             deposits: deposits.map(|x| Ok(hex::encode(x.to_entry()?.to_bytes()))).collect::<Result<_, String>>()?,
             items: d.items().to_vec(),
             prices: [self.prices.byte, self.prices.bit, self.prices.margin],
+            keys: c.told.iter().filter(|(k, _)| !self.head.seats.has(k.0, k.1)).map(|(_, r)| hex::encode(wire::encode_registration(r))).collect(),
             tables: c.env.tables_in(d.items()),
         }
         .to_bytes();
@@ -925,7 +948,7 @@ impl Sequencer {
     /// Draw in the slot that has begun, and make a block if it is won: on the tip this node holds, locked or not.
     fn in_turn(&mut self, c: &mut Common) -> Result<Effects, String> {
         let (Some(t), Some(k)) = (&mut self.turn, &c.chain) else { return Ok(vec![]) };
-        if t.making.is_some() || k.next_seq() >= c.manifest.max_seqs_per_epoch || c.l1.is_none() || k.first() > self.head.seq {
+        if t.making.is_some() || !c.numbered(k.next_seq()) || c.l1.is_none() || k.first() > self.head.seq {
             return Ok(vec![]);
         }
         let Some(win) = k.draw(&mut t.draws, c.l1_slot) else { return Ok(vec![]) };
@@ -1698,6 +1721,15 @@ impl Sequencer {
         }
         out.extend(c.show_l1(self.me(), standby_ms(c))?);
         let Some(l1) = c.l1.as_ref().filter(|l| !l.frozen) else { return Ok(out) };
+        // L1 takes the first batch of an epoch when it has the epoch's entry.
+        if let Some(s) = c.terms.as_ref().and_then(|t| t.step(l1.roster.to_handoff().ok()?.epoch + 1)).filter(|s| s.closing == l1.last_batch) {
+            if self.handed_ms.is_none_or(|t| c.now_ms.saturating_sub(t) >= 4 * c.round_ms) {
+                self.handed_ms = Some(c.now_ms);
+                out.push(NodeEffect::SubmitL1(L1Action::HandoffCommittee { next: s.next, cert: s.cert.clone() }));
+            }
+            return Ok(out);
+        }
+        self.handed_ms = None;
         // Anybody may settle it. Its maker does, and the other producers when that takes too long.
         let Some(q) = self.behind.get_mut(&l1.seq).filter(|q| q.until_ms.is_none_or(|t| t <= c.now_ms)) else { return Ok(out) };
         let Some(cert) = q.cert.as_ref().and_then(|x| c.warrant(l1.seq, x)) else { return Ok(out) };

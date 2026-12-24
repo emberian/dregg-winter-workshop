@@ -1875,6 +1875,24 @@ pub struct BodyWire {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum WireMsg {
+    /// A member's keys of the epoch that comes, or of this one when it was late with them: [`encode_registration`].
+    MemberKeys {
+        registration_hex: String,
+    },
+    /// A member's signature of the entry of `epoch`, which every node makes for itself of what L1 has ([`crate::terms::next_entry`]).
+    HandoffSignature {
+        epoch: u64,
+        member: u32,
+        signature_hex: String,
+    },
+    /// The hand-overs to the entries of `from` and those after it.
+    FetchHandoffs {
+        from: u64,
+    },
+    /// [`crate::terms::write_steps`].
+    Handoffs {
+        steps_hex: String,
+    },
     /// Request a committee member's published `pqtr-sched` ticket key for `(lane, ticket)`.
     FetchTicketKey {
         lane_hex: String,

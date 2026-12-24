@@ -275,6 +275,7 @@ impl Sim {
 
     fn carry(&mut self, p: PeerId, e: NodeEffect) {
         match e {
+            NodeEffect::MakeKeys(job) => panic!("a vault of stakers has no committee that hands over: {job:?}"),
             NodeEffect::Send { to, msg } => {
                 self.see(&msg);
                 self.send(p, to, msg);

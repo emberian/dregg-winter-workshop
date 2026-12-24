@@ -71,6 +71,8 @@ mod bounty;
 mod faults;
 #[path = "multi_node/outside.rs"]
 mod outside;
+#[path = "multi_node/terms.rs"]
+mod terms;
 mod engine {
     pub use panzk_zkvm::solana_squared::operator;
 }
@@ -320,7 +322,7 @@ impl Net {
         let s = self.served(1, num(&v["seq"]));
         assert_eq!(s.header.post_state, checked.post_state.0);
         let opening = AccountOpening::from_bytes(&unhex(&v["opening_hex"])).expect("an opening");
-        let p = LightProof { walk: vec![], header: s.header, cert: s.cert, availability: s.availability, opening };
+        let p = LightProof { walk: solana_squared_node::terms::read_steps(&unhex(&v["walk_hex"])).expect("hand-overs"), header: s.header, cert: s.cert, availability: s.availability, opening };
         light_verify(&handoff, &p, key, &account).unwrap();
         if let Account::Vk(a) = &account {
             let mut lie = a.clone();
@@ -1068,7 +1070,7 @@ fn members_sign_only_what_they_locked(n: &Net, events: &Events, t: &Treasury, c:
         let v = n.see();
         (v.slot_at(v.slot - 1)? > pre.tip.slot).then_some(())
     });
-    let public = PublicPart { slot: pre.tip.slot + 1, inbox: pre.ledger.inbox, deposits: vec![], items: vec![PublicItem { action, seed_hex: None }], prices: [1, 1, 1_000], tables: vec![] };
+    let public = PublicPart { slot: pre.tip.slot + 1, inbox: pre.ledger.inbox, deposits: vec![], items: vec![PublicItem { action, seed_hex: None }], prices: [1, 1, 1_000], tables: vec![], keys: vec![] };
 
     // Four members lock it in two votes.
     let prev = events.find("the lock before", |e| match e {

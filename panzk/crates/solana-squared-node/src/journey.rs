@@ -149,7 +149,8 @@ impl Journey {
         let account = Account::read(&mut rest).filter(|_| rest.is_empty()).ok_or("not an account")?;
         let (header, (cert, availability), _) = self.served(num(&v["seq"])?)?;
         let opening = Opening::from_bytes(&unhex(&v["opening_hex"])?).ok_or("not an opening")?;
-        light_verify(&handoff, &LightProof { walk: vec![], header, cert, availability, opening }, &key, &account).map_err(|e| format!("the light proof: {e:?}"))?;
+        let walk = crate::terms::read_steps(&unhex(&v["walk_hex"])?).ok_or("not hand-overs")?;
+        light_verify(&handoff, &LightProof { walk, header, cert, availability, opening }, &key, &account).map_err(|e| format!("the light proof: {e:?}"))?;
         let lamports = net(&account.holds(), NATIVE) as u64;
         Ok(Some((account, lamports)))
     }

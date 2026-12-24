@@ -36,7 +36,7 @@ solana -ud -k <deployer.json> program deploy --program-id <program.json> --upgra
 
 # 2. The network's keys and its manifest. Back up <dir>/keys: nothing makes them again.
 solana-squared keygen --out-dir <dir> --l1-rpc-url https://api.devnet.solana.com --program-id <program> \
-  --execution l1-proof --no-pool --provers 1 --lease-slots 216000 --unbond-slots 216000 --wind-slots 6480000 --max-seqs 131072 --ticket-bits 0 \
+  --execution l1-proof --no-pool --provers 1 --lease-slots 216000 --unbond-slots 216000 --wind-slots 6480000 --max-seqs 16384 --first-epoch 64 --ticket-bits 0 \
   --public-url https://<host>/node
 
 # 3. The token, the sealed key, the vault and the bond. It looks before each step, so after an error run it again.
@@ -91,7 +91,7 @@ And it makes a wallet's calls of Solana (`POST /node/solana`) by the operator's 
 name, and has given up all files and all TCP ports but two when it begins to listen (Landlock; it does not start on a kernel without version 4 of it).
 
 **What a stranger can still spoil.** Many addresses together can use up the day's faucet, and keep L1 busy: a batch takes five seconds to settle there, so
-settling falls behind by as much. They can use up the committee's keys, of which each batch takes one. What a batch costs the payer
+settling falls behind by as much. What a batch costs the payer
 they can ask for as often as the sequencer's allowance has it (`[purse]`): 50 batches at once and 15 an hour, which is 0.33 SOL a day, and then deposits share a batch every four minutes. The ledger's tree has 2^32 places and an address is in the one that its first four bytes name. So somebody who sees an address before anything is at it can
 take its place with a deposit of one lamport to an address like it. What is paid to the first address then goes back to its sender, and its owner opens an account under another number. An account that is there,
 or lamports, cannot be moved out of the way.
@@ -114,7 +114,8 @@ while the program stays what it is. The page says all of this.
   vault's own layout, make a new vault.
 * **Money**: `payer.key` settles. It lends L1 the account of the check, and has it back with each batch. `bootstrap` tops it up.
 * **An idle network** settles an empty batch when L1 has waited for half of the time after which anybody may freeze the vault: about every two weeks. The committee has
-  keys for 131,072 batches, made in four minutes. No node hands over to a next committee yet, so when they are used up nothing more settles: that is a week of batches without a pause. With one ticket a round nobody can seal an order ahead, and the front lets none through.
+  keys for the batches of an epoch (`--max-seqs`, and `--first-epoch` for the first), and hands over to itself with new ones when they are used up: each member makes them while the epoch runs, in some 25 seconds for 16,384, and
+  the hand-over takes as long as a settlement and a transaction. With one ticket a round nobody can seal an order ahead, and the front lets none through.
 * **One RPC for all of it**: each node looks at L1 every two seconds, eight nodes at four calls a second. A batch that settles sends some 180 transactions within two
   seconds, 32 requests at a time.
 

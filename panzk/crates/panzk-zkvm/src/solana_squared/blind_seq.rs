@@ -4,7 +4,8 @@
 //!
 //! **Keys.** A member commits, by one Merkle root an epoch, to an ML-KEM-768 key for each ticket of each round
 //! `(instance, seq, round)`, all of them from one 32-byte secret (`pqtr_sched::Master`). Members do not talk to each other
-//! for it: a new roster's members each sign their root ([`Registration`]), and the roster is the hand-off's.
+//! for it: a new roster's members each sign their root ([`Registration`]), and the roster is the hand-off's. They can do that while the epoch before still runs.
+//! A member that did not in time has a vote as soon as it does ([`Committee::register`]), and no key in the epoch's tickets.
 //!
 //! **Orders.** A payer reserves a ticket of a sequence number in the batch before ([`Reservation`]), seals its transaction to
 //! `t` of the `n` members' keys for that ticket ([`seal`]), and signs the ciphertext's digest with the message that pays for
@@ -145,7 +146,10 @@ pub struct Registration {
 }
 
 impl Registration {
+    /// The roster is named by its instance, epoch, members and numbers. What closed the epoch before is not known when the keys are made, and an instance has one entry an epoch
+    /// (Lean `handoff_chain_from_anchor_unique`).
     fn message(roster: &Handoff, bits: u8, c: &Commitment, votes: &[u8]) -> Digest {
+        let roster = Handoff { prev_entry: [0; 32], prev_closing_batch: [0; 32], ..*roster };
         let numbers = [&c.member.to_le_bytes()[..], &c.chain_id.to_le_bytes(), &c.epoch.to_le_bytes(), &c.count.to_le_bytes(), &[bits]].concat();
         digest50(b"solana-squared.committee-keys/v1", &[&roster.digest(&HostKeccak256), &numbers, &c.root, votes])
     }
@@ -154,12 +158,16 @@ impl Registration {
 /// A roster with its members' keys.
 pub struct Committee {
     pub roster: Handoff,
+    /// Its Ed25519 keys, in order.
+    members: Vec<Address>,
     /// How many members open an order. More than the corrupt ones, and no more than a quorum has honest ones.
     pub threshold: usize,
     /// A round has `2^bits` tickets.
     pub bits: u8,
-    schedules: Vec<Commitment>,
-    votes: Vec<(VerifyKey, Arc<KeyData>)>,
+    /// By place in the roster: what each member registered before the epoch began. The epoch's tickets are of these.
+    schedules: Vec<Option<Commitment>>,
+    /// The vote keys of all that have registered.
+    votes: Vec<Option<(VerifyKey, Arc<KeyData>)>>,
     /// What a batch may have of orders under slot encryption. `None`: none.
     pub slots: Option<SlotRules>,
     /// Where the members vote for stake: by the first number that it is of, what each member's vote weighs. `None`: a vote each, and the roster's quorum.
@@ -202,9 +210,19 @@ pub struct SlotRules {
 impl Committee {
     /// Take the members' registrations, in the roster's order.
     pub fn new(roster: Handoff, members: &[Address], bits: u8, registrations: &[Registration]) -> Result<Self, BlindError> {
+        let mut c = Self::without_keys(roster, members, bits)?;
+        if registrations.len() != members.len() {
+            return Err(BlindError::Committee("the roster's numbers"));
+        }
+        (0..).zip(registrations).try_for_each(|(i, r)| c.register(i, r, true))?;
+        Ok(c)
+    }
+
+    /// A roster none of whose members has registered.
+    pub fn without_keys(roster: Handoff, members: &[Address], bits: u8) -> Result<Self, BlindError> {
         let no = |why| Err(BlindError::Committee(why));
         let (n, f, q) = (roster.committee_size as usize, roster.fault_bound as usize, roster.quorum as usize);
-        if !roster.numbers_sound() || members.len() != n || registrations.len() != n {
+        if !roster.numbers_sound() || members.len() != n {
             return no("the roster's numbers");
         }
         if members.iter().collect::<BTreeSet<_>>().len() != n {
@@ -217,23 +235,54 @@ impl Committee {
         if threshold <= f {
             return no("no threshold above the corrupt members and within a quorum's honest ones");
         }
-        let chain_id = u64::from_le_bytes(roster.instance[..8].try_into().expect("8 bytes"));
-        let mut votes = Vec::with_capacity(n);
-        for (i, (k, r)) in members.iter().zip(registrations).enumerate() {
-            let c = &r.schedule;
-            if (c.member, c.chain_id, c.epoch) != (i as u32, chain_id, roster.epoch) {
-                return no("a schedule of another member, instance or epoch");
-            }
-            if !signed_by(k, &Registration::message(&roster, bits, c, &r.votes), &r.signature) {
-                return no("a registration's signature");
-            }
-            let key = r.votes[..].try_into().ok().and_then(VerifyKey::from_bytes).zip(KeyData::new(&r.votes));
-            votes.push(key.ok_or(BlindError::Committee("a vote key"))?);
+        Ok(Committee { roster, members: members.to_vec(), threshold, bits, schedules: vec![None; n], votes: vec![None; n], slots: None, weights: None })
+    }
+
+    /// Take the registration of the member at place `index`, once. `in_time`: the epoch's tickets have its keys. Everybody who opens an order has to know the same members of them,
+    /// so that is for what all agree on. Its votes count from now on.
+    pub fn register(&mut self, index: u32, r: &Registration, in_time: bool) -> Result<(), BlindError> {
+        let no = |why| Err(BlindError::Committee(why));
+        let (i, c) = (index as usize, &r.schedule);
+        let Some(k) = self.members.get(i) else { return no("no such member") };
+        let chain_id = u64::from_le_bytes(self.roster.instance[..8].try_into().expect("8 bytes"));
+        if (c.member, c.chain_id, c.epoch) != (index, chain_id, self.roster.epoch) {
+            return no("a schedule of another member, instance or epoch");
         }
-        if votes.iter().map(|v| &v.1.pk.bytes[..]).collect::<BTreeSet<_>>().len() != n {
+        if !signed_by(k, &Registration::message(&self.roster, self.bits, c, &r.votes), &r.signature) {
+            return no("a registration's signature");
+        }
+        let key = r.votes[..].try_into().ok().and_then(VerifyKey::from_bytes).zip(KeyData::new(&r.votes)).ok_or(BlindError::Committee("a vote key"))?;
+        let same = |v: &Option<(VerifyKey, Arc<KeyData>)>| v.as_ref().is_some_and(|v| v.1.pk.bytes == key.1.pk.bytes);
+        if self.votes.iter().enumerate().any(|(j, v)| j != i && same(v)) {
             return no("a vote key named twice");
         }
-        Ok(Committee { roster, threshold, bits, schedules: registrations.iter().map(|r| r.schedule).collect(), votes, slots: None, weights: None })
+        match &self.votes[i] {
+            Some(_) if !same(&self.votes[i]) => return no("another registration of the member's is taken"),
+            Some(_) => {}
+            None => self.votes[i] = Some(key),
+        }
+        if in_time {
+            self.schedules[i] = Some(*c);
+        }
+        Ok(())
+    }
+
+    /// Whether the member at place `index` has registered.
+    pub fn has(&self, index: u32) -> bool {
+        self.voter(index).is_some()
+    }
+
+    /// The places of the members whose keys the epoch's tickets have.
+    pub fn sealers(&self) -> impl Iterator<Item = u32> + '_ {
+        self.schedules.iter().flatten().map(|c| c.member)
+    }
+
+    fn voter(&self, index: u32) -> Option<&(VerifyKey, Arc<KeyData>)> {
+        self.votes.get(index as usize)?.as_ref()
+    }
+
+    fn schedule(&self, index: u32) -> Option<&Commitment> {
+        self.schedules.get(index as usize)?.as_ref()
     }
 
     pub fn lane(&self, seq: u64, round: u8) -> Lane {
@@ -263,30 +312,25 @@ impl Committee {
         }
     }
 
-    /// The members' committed `pqtr-sched` schedules, in the roster's order.
-    pub fn schedules(&self) -> &[Commitment] {
-        &self.schedules
-    }
-
-    /// The policy of a ticket: `t` of the members, by the keys each published for it. The keys are checked against the
+    /// The policy of a ticket: `t` of the [`sealers`](Self::sealers), by the key each published for it, in their order. The keys are checked against the
     /// members' roots, so whoever serves them is not trusted.
     pub fn access(&self, lane: &Lane, ticket: u32, keys: &[PublishedTicketKey]) -> Result<Access, BlindError> {
-        if keys.len() != self.schedules.len() {
+        if keys.len() != self.sealers().count() || keys.len() < self.threshold {
             return Err(BlindError::Committee("a key of each member"));
         }
-        let members: Vec<_> = self.schedules.iter().copied().zip(keys.iter().cloned()).collect();
+        let members: Vec<_> = self.schedules.iter().flatten().copied().zip(keys.iter().cloned()).collect();
         Ok(Access::ticket_threshold(lane.ticket(self.bits, ticket)?, self.threshold, &members)?)
     }
 
     /// Whether `key` is what `member` committed to for the ticket.
     pub fn key_ok(&self, lane: &Lane, ticket: u32, member: u32, key: &PublishedTicketKey) -> bool {
-        let (Some(c), Ok(t)) = (self.schedules.get(member as usize), lane.ticket(self.bits, ticket)) else { return false };
+        let (Some(c), Ok(t)) = (self.schedule(member), lane.ticket(self.bits, ticket)) else { return false };
         key.member == member && key.verify(c, t).is_ok()
     }
 
     /// Whether a member's release is of the batch's tickets and of no other.
     pub fn release_ok(&self, batch: &BlindBatch, r: &TicketRelease) -> bool {
-        let (Some(c), Ok(tag)) = (self.schedules.get(r.member as usize), batch.lane.tag()) else { return false };
+        let (Some(c), Ok(tag)) = (self.schedule(r.member), batch.lane.tag()) else { return false };
         r.verify_exact(c, tag, self.bits, &batch.tickets()).is_ok()
     }
 
@@ -300,7 +344,7 @@ impl Committee {
             return false;
         }
         let included = if round == batch.lane.round { batch.tickets() } else { Vec::new() };
-        let Some(c) = self.schedules.get(o.member as usize) else { return false };
+        let Some(c) = self.schedule(o.member) else { return false };
         o.ticket.bits == self.bits && ExcludedTicket(o.clone()).verify(c, tag, &included).is_ok()
     }
 
@@ -312,7 +356,7 @@ impl Committee {
 
     /// Whether the vote is its member's. What instance it is of is the ballot's to say.
     fn vote_ok(&self, v: &Vote) -> bool {
-        let key = self.votes.get(v.signed.member as usize);
+        let key = self.voter(v.signed.member);
         v.signed.holds(&v.ballot, &v.path) && key.is_some_and(|k| k.0.verify(VOTE_CTX, &v.signed.digest(), &v.signature))
     }
 
@@ -337,19 +381,19 @@ impl Committee {
             return no("no quorum");
         }
         for (s, path) in &c.votes {
-            if s.member as usize >= self.votes.len() || !s.holds(b, path) {
+            if self.voter(s.member).is_none() || !s.holds(b, path) {
                 return no("a root without the ballot");
             }
         }
         match &c.seal {
             Seal::Signed(sigs) => {
-                let ok = |((s, _), sig): (&(Tick, Path), &Vec<u8>)| self.votes[s.member as usize].0.verify(VOTE_CTX, &s.digest(), sig);
+                let ok = |((s, _), sig): (&(Tick, Path), &Vec<u8>)| self.voter(s.member).is_some_and(|k| k.0.verify(VOTE_CTX, &s.digest(), sig));
                 if sigs.len() != c.votes.len() || !c.votes.iter().zip(sigs).all(ok) {
                     return no("a signature");
                 }
             }
             Seal::Proved(p) => {
-                let records = p.0.iter().zip(&c.votes).map(|(h, (s, _))| record(&self.votes[s.member as usize].1, &s.digest(), VOTE_CTX, *h));
+                let records = p.0.iter().zip(&c.votes).filter_map(|(h, (s, _))| Some(record(&self.voter(s.member)?.1, &s.digest(), VOTE_CTX, *h)));
                 let records = records.collect::<Result<Vec<_>, _>>().map_err(|_| BlindError::Certificate("a challenge hash"))?;
                 if records.len() != c.votes.len() || p.1.verify_records(records).is_err() {
                     return no("the proof of the signatures");
@@ -729,7 +773,7 @@ impl Certificate {
         let Seal::Signed(sigs) = &self.seal else { return None };
         let sigs = sigs.iter().map(|s| Signature::from_bytes(s).filter(|s| mldsa65::sample_in_ball_blocks(&s.c_tilde, 2).is_some())).collect::<Option<Vec<_>>>()?;
         let hashes: Vec<_> = sigs.iter().map(|s| s.c_tilde).collect();
-        let keys = self.votes.iter().map(|v| com.votes.get(v.0.member as usize));
+        let keys = self.votes.iter().map(|v| com.voter(v.0.member));
         let records = keys.zip(&self.votes).zip(&hashes).map(|((k, v), h)| record(&k?.1, &v.0.digest(), VOTE_CTX, *h).ok()).collect::<Option<Vec<_>>>()?;
         let proof = Aggregate::prove_records(records, &sigs, seed).ok()?;
         Some(Certificate { seal: Seal::Proved(Box::new((hashes, proof))), ..self.clone() })
@@ -910,6 +954,11 @@ impl Member {
             self.master.puncture_lane(Lane { round, ..batch.lane }.tag()?);
         }
         Ok(r)
+    }
+
+    /// The epoch its keys are of.
+    pub fn epoch(&self) -> u64 {
+        self.roster_epoch
     }
 
     /// The epoch is over: erase every key of it. The member votes on nothing and releases nothing after this.

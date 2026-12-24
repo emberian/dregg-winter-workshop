@@ -243,7 +243,9 @@ impl Tower {
         if p.instance != c.env.instance || !c.makers()?.iter().any(|k| signed_by(k, &p.to_bytes(), &sig)) {
             return Err("not a promise of this operator".into());
         }
-        if p.seq >= c.manifest.max_seqs_per_epoch {
+        // The last number of the epoch after L1's is further than any batch is made ahead.
+        let end = if c.terms.is_none() { c.manifest.max_seqs_per_epoch } else { c.env.shares.start(c.env.shares.epoch_of(c.l1.as_ref().map_or(0, |l| l.seq)) + 2) };
+        if p.seq >= end {
             return Err("a promise of a number that no batch will have".into());
         }
         if !self.is_news(&p) {
