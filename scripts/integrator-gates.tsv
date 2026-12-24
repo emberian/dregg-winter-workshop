@@ -678,3 +678,8 @@ one-network	panzk-zkvm	lib	-	l1_follows_an_account proofs_for_l1 solana_squared:
 one-network	solana-squared-node	lib	-	accounts_and_private_notes_settle_by_proofs	light	SOLANA_SQUARED_SBF_SO=/home/ember/mdpool/dww-integ/sbf/current/solana_squared_sbf.so DSIG_SOLANA_SBF_SO=/home/ember/mdpool/dww-integ/sbf/current/dsig_solana_sbf.so	--nocapture
 one-network	solana-squared-node	test:multi_node_e2e	-	one_network::	heavy	SOLANA_SQUARED_SBF_SO=/home/ember/mdpool/dww-integ/sbf/current/solana_squared_sbf.so DSIG_SOLANA_SBF_SO=/home/ember/mdpool/dww-integ/sbf/current/dsig_solana_sbf.so	--nocapture --test-threads=1
 names	path:dreggference/web/wallet-ext/names-wasm	test:desk	-	-	light	-	-
+census-gpu	dsig-slab	lib	vulkan	whole_proof::gpu::a_whole_proof_made_on whole_proof::gpu::a_changed_bit claim_batch_on_the_gpu	light	DSIG_VULKAN_REQUIRE_GPU=1	--ignored --nocapture --test-threads=1
+census-gpu	dsig-slab	lib	vulkan	a_bank_step_proof_made_on_the_gpu	heavy	DSIG_VULKAN_REQUIRE_GPU=1 SOLANA_STEP_DIR=/tank/lanes/solcons/step:/home/ember/mdpool/solcons/step	--ignored --nocapture --test-threads=1
+census-gpu	panzk-zkvm	test:sbpf_cpi_join	vulkan	proves_on_the_gpu	light	DSIG_VULKAN_REQUIRE_GPU=1	--ignored --nocapture --test-threads=1
+census	panzk-zkvm	test:slot_receive	lean-native	mainnet_span_is_received	heavy	SOLANA_SPAN_ROOT=/tank/lanes/solspan/capture	--ignored --nocapture
+census	panzk-zkvm	test:solana_fold	-	light_fold_into_one_receipt	heavy	-	--ignored --nocapture

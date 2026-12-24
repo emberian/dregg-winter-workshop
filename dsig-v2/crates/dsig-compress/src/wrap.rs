@@ -61,6 +61,9 @@ pub const DEFAULT_BRIDGE_L2: usize = 2;
 /// `Everyday80` and `~5 KiB` at `Standard128` alongside the `Ring71` `OuterLab71Proof` opening (47,268 B at
 /// 2^18 and 58,023 B at 2^20 bits at `Everyday80`, measured 2026-12-17; 57,761 B and 72,033 B at
 /// `Standard128`, measured 2026-12-23).
+///
+/// When it is the shorter opening: at 128 bits on both sides, from about 2^19 bits on. At 2^18 bits the whole proof is
+/// 62,781 B against 62,040 B for BinPcs at `Qrom128`, and at 2^20 bits 77,213 B against 99,632 B (`tests/wrap.rs`).
 pub const DEFAULT_SLAB_BRIDGE_L2: usize = 0;
 
 /// Canonical 4-byte magic prefix for [`SlabOuterLabProof::to_bytes`].

@@ -355,6 +355,7 @@ fn plan_proved_in_one_proof() {
         }
     }
     eprintln!("{links} of {} result words are published", result.len());
+    assert!(links > 0, "no result word is published, so no proof was asked of another result");
     // A changed lane word: of each template, the first word whose change breaks one of its rows.
     for (k, i) in plan.insts.iter().enumerate() {
         let lane = &ok[k].traces[5];
