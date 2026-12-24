@@ -123,7 +123,7 @@ impl AuthorityLeg {
     }
 
     pub fn leg<P>(self, key: Key, after: Digest, deltas: Vec<Delta>) -> Leg<LedgerProof<P>> {
-        Leg { key, commitment: after, deltas, proof: LedgerProof::Authority(Box::new(self)) }
+        Leg { key, commitment: after, deltas, skip: 0, proof: LedgerProof::Authority(Box::new(self)) }
     }
 }
 
