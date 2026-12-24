@@ -1420,8 +1420,10 @@ printf "\n@@ %s %s %s\n" $rc "$(cat $cg/memory.peak)" "$(grep "^oom_kill " $cg/m
 p=$!
 ( cat <&3 > /dev/null; kill -TERM $p ) 2> /dev/null &
 w=$!
-wait $p
+wait $p; rc=$?
 kill $w 2> /dev/null
+# Out of memory, systemd stops the whole group, with the line above unwritten. 124 and 75 are the slot's own: its time limit, and a full disk.
+case $rc in 0|75|124) ;; *) printf "\n@@ 137 0 1\n" ;; esac
 """
 
 
@@ -2333,6 +2335,8 @@ def away_loop(who):
                 now = S["runs"].get(gid, {}).pop("now", None)
                 if now:
                     S["runs"][gid]["cut"] = (S["runs"][gid]["cut"] + [[*now[:2], f"{AWAY} was lost"]])[-20:]
+                    if sum(how.endswith("was lost") for _, _, how in S["runs"][gid]["cut"]) > 1:
+                        S["home"].append(gid)
             doing(who, f"{AWAY} does not answer, or gave no end: {str(x)[:150]}")
             time.sleep(120)
         except Exception:
