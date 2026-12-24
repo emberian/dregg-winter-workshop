@@ -21,7 +21,6 @@ DepositTerms::encode_184                                     UnimodularPool5Brid
 DepositTerms::terms_tag                                      UnimodularPool5Bridge.lean
 Fft32::layers_portable                                       SparseDealing.lean
 JointRoundParams::round_entry                                ThreeCustodianNoise.lean
-Local::in_step_v                                             DispatchLocal.lean, DispatchLocalSound.lean
 Lower::alloc_ranged                                          WeldGadgets.lean, WeldRegion.lean
 Lower::word_op                                               WeldGadgets.lean, WeldRegion.lean
 Party::auth_open_pair                                        AuthenticatedShares.lean

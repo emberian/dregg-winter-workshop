@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 """What the documentation says, held against the tree, and with --live against the network that runs.
 
-  scripts/check_docs.py                  links of every Markdown page; names and paths in the pages that speak for the project
+  scripts/check_docs.py [<rev>]          links of every Markdown page; names and paths in the pages that speak for the project: of the working tree, or of a commit
   scripts/check_docs.py --live [<url>]   the figures of the public network, against its explorer and Solana (needs the network)
 
 * A relative link leads to a tracked file, or to one that a program here writes. A link into a page of docs/guide leads to a heading of it.
@@ -55,7 +55,18 @@ def git(*args):
     return subprocess.run(["git", "-C", ROOT, *args], capture_output=True, text=True, check=True).stdout
 
 
+REV = None      # the commit that is read, or the working tree
+BLOBS = []      # the Git that reads it: one for its thousands of files
+
+
 def read(path):
+    if REV:
+        if not BLOBS:
+            BLOBS.append(subprocess.Popen(["git", "-C", ROOT, "cat-file", "--batch"], stdin=subprocess.PIPE, stdout=subprocess.PIPE))
+        BLOBS[0].stdin.write(f"{REV}:{path}\n".encode())
+        BLOBS[0].stdin.flush()
+        head = BLOBS[0].stdout.readline().split()
+        return "" if head[-1] == b"missing" else BLOBS[0].stdout.read(int(head[2]) + 1)[:-1].decode("utf-8", "replace")
     if not os.path.isfile(os.path.join(ROOT, path)):
         return ""  # another lane is moving it
     with open(os.path.join(ROOT, path), encoding="utf-8", errors="replace") as f:
@@ -104,7 +115,7 @@ def links(files):
                     red.append(f"{page}:{n}: no heading #{anchor} in {to}")
     # What Git ignores by name is written by a program here (scripts/artifacts.tsv).
     asked = "\n".join(sorted({u[3] for u in unknown}))
-    out = subprocess.run(["git", "-C", ROOT, "check-ignore", "--stdin"], input=asked, capture_output=True, text=True).stdout
+    out = subprocess.run(["git", "-C", ROOT, "check-ignore", "--no-index", "--stdin"], input=asked, capture_output=True, text=True, env=os.environ | {"GIT_WORK_TREE": ROOT}).stdout
     ignored = set(out.split("\n"))
     return red + [f"{p}:{n}: dead link {t}" for p, n, t, to in unknown if to not in ignored]
 
@@ -208,12 +219,17 @@ def live(node):
 
 
 def main():
+    global REV
     if sys.argv[1:2] == ["--live"]:
         red = live((sys.argv[2] if len(sys.argv) > 2 else PUBLIC).rstrip("/"))
-    elif len(sys.argv) > 1:
+    elif len(sys.argv) > 2 or sys.argv[1:2] and sys.argv[1].startswith("-"):
         sys.exit(__doc__)
     else:
-        files = [f for f in git("ls-files").split("\n") if f and os.path.isfile(os.path.join(ROOT, f))]
+        if len(sys.argv) > 1:
+            REV = git("rev-parse", "--verify", sys.argv[1] + "^{commit}").strip()
+            files = [f for f in git("ls-tree", "-r", "--name-only", REV).split("\n") if f]
+        else:
+            files = [f for f in git("ls-files").split("\n") if f and os.path.isfile(os.path.join(ROOT, f))]
         red = links(files) + shown() + names(files)
     print("\n".join(red) if red else "the documentation agrees")
     sys.exit(1 if red else 0)

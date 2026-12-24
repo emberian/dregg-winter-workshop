@@ -128,7 +128,7 @@ theorem another_book_is_another_ledger (nb : ¬ Broken H Q) {vault : D50} {held 
 
 /-! ## A vault that holds no name -/
 
-/-- What a vault's address is made of: `space` makes the namespace of a salt and the ledger's code (`config::namespace_of`), and `address` the address of the authority and the namespace
+/-- What a vault's address is made of: `space` makes the namespace of a salt and the ledger's code (`ledger_name::namespace`), and `address` the address of the authority and the namespace
 (`l1::vault_address`, for one program). -/
 structure Naming (Code Authority Space Address : Type) where
   space : Word → Code → Space
