@@ -143,10 +143,10 @@ def newest(kind):
 # ---------------------------------------------------------------------------------------------
 # hbox: one check
 # ---------------------------------------------------------------------------------------------
-def running():
+def running(views=None):
     """[(directory, its request)] of the checks alive now; what dead ones left is removed."""
     out = []
-    for v in sorted(VIEWS.glob("dwwcheck-*")):
+    for v in sorted((views or VIEWS).glob("dwwcheck-*")):
         try:
             with open(v / "alive") as f:
                 try:
@@ -168,26 +168,44 @@ def anon_gb(v):
         return 0.0
 
 
+CAP = {"quick": 3, "long": 3}                                 # checks at once: a file or a type check; a test or a command
+
+
+def kind_of(req):
+    return "quick" if req["do"] in ("lean", "cargo") else "long"
+
+
+def usual(kind):
+    """The median seconds of the last forty checks of a kind."""
+    with contextlib.suppress(OSError):
+        rows = [l.split("\t") for l in (LOGS / "checks.tsv").read_text().splitlines()[-200:]]
+        t = sorted(int(r[3]) for r in rows if r[2] in ("green", "red") and kind_of({"do": r[7].split()[0]}) == kind)[-40:]
+        return t[len(t) // 2] if t else 60
+    return 60
+
+
 def admit(v, req):
-    """Start when the box has the memory: what is available, with what the ZFS cache would give back, less what
-    the checks of the last minute have yet to grow to (4 GB each), leaves 14 GB. A file or a type check needs only
-    6 GB free now and does not wait behind the others."""
-    quick = req["do"] in ("lean", "cargo")
-    said = False
-    with open(W / f"admit-{quick:d}.lock", "a") as f:
-        fcntl.flock(f, fcntl.LOCK_EX)
-        while True:
-            growing = sum(max(0, 4 - anon_gb(x)) for x, r in running() if x != v and time.time() - r.get("began", 0) < 60)
+    """Wait in line, in the order of arrival, until fewer than CAP checks of this kind run and the box has the memory:
+    what is available, with what the ZFS cache would give back, leaves 14 GB (6 for a quick one)."""
+    kind, came, said = kind_of(req), time.time(), 0
+    req["came"] = came
+    (v / "req.json").write_text(json.dumps(req))
+    while True:
+        with open(BASE / "admit.lock", "a") as f:
+            fcntl.flock(f, fcntl.LOCK_EX)
+            every = [(x, r) for w in VIEWS.parent.iterdir() for x, r in running(w) if kind_of(r) == kind]
+            busy = sum(1 for _, r in every if r.get("began"))
+            ahead = sum(1 for x, r in every if not r.get("began") and r.get("came", came) < came and x != v)
             avail = int(re.search(r"MemAvailable: +(\d+)", Path("/proc/meminfo").read_text())[1]) / 2**20
             arc = int(re.search(r"^size +\d+ +(\d+)", Path("/proc/spl/kstat/zfs/arcstats").read_text(), re.M)[1]) / 2**30
-            if avail + max(0, arc - 16) - (0 if quick else growing) > (6 if quick else 14):
-                break
-            if not said:
-                print("check: waiting for memory (a few other checks have it)", flush=True)
-                said = True
-            time.sleep(1)
-        req["began"] = time.time()
-        (v / "req.json").write_text(json.dumps(req))
+            if not ahead and busy < CAP[kind] and avail + max(0, arc - 16) > (6 if kind == "quick" else 14):
+                req["began"] = time.time()
+                (v / "req.json").write_text(json.dumps(req))
+                return
+        if time.time() - said > 120:
+            said = time.time()
+            print(f"check: number {ahead + 1} in line ({busy} running, {CAP[kind]} at once); about {max(1, round((ahead + 1) * usual(kind) / CAP[kind] / 60))} min", flush=True)
+        time.sleep(1)
 
 
 def serve():
@@ -239,9 +257,7 @@ def serve():
             inner += (f'install -d -o {os.getuid()} -g {os.getgid()} {at}; mount -t overlay overlay -o '
                       + shlex.quote(f"volatile,lowerdir={lean}/src/{d}/.lake,upperdir={v}/lake{i}u,workdir={v}/lake{i}w") + f' {at}; ')
     inner += 'shift 3; exec "$@"'
-    # A file or a type check is short and someone waits for it: before the follower (2000 at most), whose work all
-    # checks share, and that before a test or a command.
-    argv = scope(v.name, req["mem"], req["limit"] * 60 + 60, 5000 if req["do"] in ("lean", "cargo") else 200,
+    argv = scope(v.name, req["mem"], req["limit"] * 60 + 60, 200 if kind_of(req) == "quick" else 50,
                  ["unshare", "-m", "--propagation", "private", "bash", "-c", inner, "_", str(gen), str(v), str(W / req["kind"]),
                   *as_user(["python3", "-I", str(CODE / "check.py"), "_work", REPO, str(v)])])
     p, hung = subprocess.Popen(argv, stdin=subprocess.DEVNULL, cwd="/", start_new_session=True), []
@@ -502,12 +518,15 @@ def keep_state():
         (W / "state.json.new").replace(W / "state.json")
 
 
-def step(name, cmd, cwd, mem, limit_s, weight=1000, env=None, share=None):
+ONE = threading.Lock()                                        # the follower builds one thing at a time
+
+
+def step(name, cmd, cwd, mem, limit_s, weight=20, env=None, share=None):
     """A follower's build in the service's slice. (exit code, seconds, its log). With `share`, that is called every
     two minutes meanwhile, to snapshot what is built so far: cargo and Lake take a tree caught in the middle of a
     build as they take one after a crash, and build again what was not finished."""
     lg = LOGS / f"{name}.log"
-    e = tool_env() | threads(10) | (env or {})
+    e = tool_env() | threads(8) | (env or {})
     t0 = time.time()
     while min(free_gb("/"), free_gb(W)) < FLOOR_GB:
         log(f"{name}: waiting, {free_gb('/')} GB free on /, {free_gb(W)} in the image")
@@ -516,7 +535,8 @@ def step(name, cmd, cwd, mem, limit_s, weight=1000, env=None, share=None):
         time.sleep(3600)
     argv = scope(f"dwwfollow-{name}-{os.getpid()}-{int(t0)}", mem, limit_s, weight,
                  as_user(["env", "-i", *(f"{k}={x}" for k, x in e.items()), "bash", "-c", f"cd {shlex.quote(str(cwd))} && {cmd}"]))
-    with open(lg, "w") as out:
+    with ONE, open(lg, "w") as out:
+        t0 = time.time()
         p = subprocess.Popen(argv, stdout=out, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, start_new_session=True)
         while True:
             try:
@@ -579,7 +599,7 @@ def rust_loop():
                 crates = {g["crate"] for g in I.gate_rows(src) if not g.get("bad") and g["target"] == "lib" and not g["features"] and ":" not in g["crate"]}
                 bad = set()
                 for _ in range(5):
-                    rc, s, lg = step("rust-tests", "cargo test --locked --no-run --lib " + " ".join(f"-p {x}" for x in sorted(crates - bad)), src, 40, 5400, 2000, threads(16), share)      # each check that runs a test starts from this
+                    rc, s, lg = step("rust-tests", "cargo test --locked --no-run --lib " + " ".join(f"-p {x}" for x in sorted(crates - bad)), src, 40, 5400, share=share)      # each check that runs a test starts from this
                     more = {m[1] for m in I.FAILED.finditer(lg.read_text(errors="replace"))} - bad
                     if not rc or not more:
                         break
@@ -609,7 +629,7 @@ def one_project_loop(targets):
             def share():
                 snapshot("lean", c, {"red": ["the whole build"] if STATE["lean"].get(".", {}).get("status") == "red" else [], "projects": ["."]})
             share()
-            rc, s, lg = step("lean", f"timeout 40m lake build {targets}", src, 32, 3000, weight=100, share=share, env=threads(4))
+            rc, s, lg = step("lean", f"timeout 40m lake build {targets}", src, 32, 3000, share=share, env=threads(4))
             STATE["lean"]["."] = {"status": "green" if rc == 0 else "unfinished" if rc == 124 else "red", "secs": s, "peak": 0, "log": str(lg), "commit": c}
             share()
             log(f"lean {c[:9]}: {STATE['lean']['.']['status']} {s} s")
@@ -654,7 +674,7 @@ def lean_loop():
                 snapshot("lean", c, {"red": [n for n, x in STATE["lean"].items() if x["status"] != "green"], "projects": I.lean_projects(src)})
             # The project's own step of the whole-tree verdict: every library and program it declares.
             rc, s, lg = step("lean", f"bash {d}/driver.sh --on-hbox {d} lean:{p}", src, 48, 3 * 3600,
-                             env={"HBV_ROOT": str(W / "lean"), "HBV_EMITTED": "1", "HBV_LEAN_THREADS": "10", "SWARM_BUILD_INNER": "1"}, share=share)
+                             env={"HBV_ROOT": str(W / "lean"), "HBV_EMITTED": "1", "HBV_LEAN_THREADS": "8", "SWARM_BUILD_INNER": "1"}, share=share)
             got = I.steps_of(d, c).get(f"lean:{p}") or {"status": "red", "secs": s, "peak": 0, "log": str(lg), "commit": c}
             STATE["lean"][p] = got
             share()
@@ -671,7 +691,7 @@ def follow():
     if (W / "state.json").exists():
         STATE.update(json.loads((W / "state.json").read_text()))
     os.environ.update({k: x for k, x in tool_env().items() if k in ("PATH", "HOME", "RUSTC")})
-    subprocess.run(["sudo", "-n", "systemctl", "set-property", "--runtime", SLICE, f"MemoryMax={SLICE_GB}G", "MemorySwapMax=0", "CPUWeight=300"], check=True)
+    subprocess.run(["sudo", "-n", "systemctl", "set-property", "--runtime", SLICE, f"MemoryMax={SLICE_GB}G", "MemorySwapMax=0", "CPUWeight=30", "CPUQuota=1000%"], check=True)
 
     def leave(*_):
         LEAVING.append(True)
