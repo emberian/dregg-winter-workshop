@@ -193,7 +193,9 @@ impl FloorRegistry {
     /// Admit `vk` for the floor `spec`, on the proof `cert`.
     pub fn admit(&mut self, spec: &FloorSpec, vk: &CircuitDesc, cert: &[u8]) -> Result<&AdmittedCircuit, VkAdmitError> {
         let goal = self.iface.goal(spec, vk)?;
-        check_certificate(&self.iface.env.env_root, &goal, cert, true, self.profile)?;
+        if !check_certificate(&self.iface.env.env_root, &goal, cert, true, self.profile)? {
+            return Err(VkAdmitError::Checked(crate::checked::WAITS.into()));
+        }
         let (floor, circuit) = (self.iface.floor_digest(spec), vk.digest());
         if let Some(i) = self.admitted.iter().position(|a| a.floor == floor && a.circuit == circuit) {
             return Ok(&self.admitted[i]);

@@ -843,10 +843,14 @@ impl Sequencer {
                 continue;
             }
             let item = draft.items().len();
-            draft.offer(&mut c.env, action.clone().into())?;
+            match draft.offer(&mut c.env, action.clone().into()) {
+                // The ones after it are asked all the same: their proofs are checked together.
+                Err(_) if checked::pending() => continue,
+                r => r?,
+            }
             self.waiting.push(Waiting { req_id: None, action: action.clone(), item: Some(item), own: Some(Own::Window), at_risk: 0, promised: false, desk: true });
         }
-        Ok(())
+        checked::none_waits()
     }
 
     fn reserve(&mut self, c: &Common, payer: &str, signature: &str) -> Result<Value, String> {
@@ -1999,11 +2003,10 @@ impl Sequencer {
                     c.env.prepare(s.batch.claims.iter().zip(&s.claims.proofs))?;
                     let public = PublicPart::from_bytes(&unhex("a public part", &q.how.public_hex)?)?;
                     c.env.with_tables(&public, |env| s.verify(&env.world, &env.of, &q.a.place, q.a.inbox, &q.pre_state))?;
+                    checked::none_waits()?;
                     c.env.keep_admissions(&s.claims.proofs)
                 });
-                if checked::pending() {
-                    return Err(checked::WAITS.into());
-                }
+                checked::none_waits()?;
                 if let Err(e) = ok {
                     q.refused = Some((q.refused.as_ref().map_or(1, |r| r.0 + 1), e.clone()));
                     q.lent[0].passes(by, c.now_ms + lease_ms(c));

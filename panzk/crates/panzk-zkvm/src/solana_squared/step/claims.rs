@@ -25,6 +25,7 @@ use super::super::evidence::{
 use super::super::pq_wallet::{Aggregate, SigClaim};
 use super::super::{Account, Backend, Delta, Digest, Key, LegStatement, NATIVE, SvmStatement, solana_key};
 use super::{Moves, Root, StepLeg, Transaction, chain, narrow, record, short, tx_of, wide};
+use crate::checked;
 use crate::solana_slot::account_proof::AccountInfoSnapshot;
 
 /// One thing a transaction did, as its evidence states it (Lean `EvItem`).
@@ -247,7 +248,8 @@ fn check(v: &Verifier<'_>, solana: Option<&Chain>, claim: &Claim, p: &Proof) -> 
     if ok { Ok(()) } else { Err(v.why.take().unwrap_or_else(|| "a key's consent".into())) }
 }
 
-/// The signatures the stripped legs of a bundle leave to its aggregate, once every claim is shown.
+/// The signatures the stripped legs of a bundle leave to its aggregate, once every claim is shown. While a proof waits for its check that is not known ([`checked::pending`]): a claim that fails then may fail
+/// for want of what the proof admits, and the ones after it are asked all the same, so that whatever waits is found at once.
 pub fn stripped(world: &World, of: &StepChain, claims: &[Claim], proofs: &[Proof]) -> Result<Vec<SigClaim>, String> {
     if claims.len() != proofs.len() {
         return Err(format!("{} proofs of {} claims", proofs.len(), claims.len()));
@@ -268,9 +270,13 @@ pub fn stripped(world: &World, of: &StepChain, claims: &[Claim], proofs: &[Proof
             (Claim::Stuck { .. }, Proof::Stuck(p)) => super::l1_claims::stuck_holds(world, of, c, p),
             _ => check(&v, solana, c, p),
         };
-        shown.map_err(|e| format!("claim {i}: {e}"))?;
+        if let Err(e) = shown && !checked::pending() {
+            return Err(format!("claim {i}: {e}"));
+        }
     }
-    v.orders.settle()?;
+    if !checked::pending() {
+        v.orders.settle()?;
+    }
     let Stripped::Collect(left) = v.stripped else { unreachable!("a collecting verifier") };
     Ok(left.into_inner())
 }

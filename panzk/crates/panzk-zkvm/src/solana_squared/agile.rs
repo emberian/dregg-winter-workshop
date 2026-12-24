@@ -1195,8 +1195,9 @@ impl Statements {
     fn shown(&mut self, goal: &CodeTerm, cert: &[u8], what: &str) -> Result<(), String> {
         let goal = term_hash(goal, &BTreeSet::new());
         let this = digest50(b"solana-squared.agile.checked/v1", &[&goal, cert]);
-        if !self.checked.contains(&this) {
-            check_certificate(&self.env.env_root, &goal, cert, true, FLOOR_PROFILE).map_err(|e| format!("{what}: the certificate is no proof of this statement ({e:?})"))?;
+        if !self.checked.contains(&this)
+            && check_certificate(&self.env.env_root, &goal, cert, true, FLOOR_PROFILE).map_err(|e| format!("{what}: the certificate is no proof of this statement ({e:?})"))?
+        {
             self.checked.insert(this);
         }
         Ok(())

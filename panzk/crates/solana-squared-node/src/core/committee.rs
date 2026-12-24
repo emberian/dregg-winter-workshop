@@ -701,6 +701,8 @@ impl Seat {
         }
         c.env.prepare(settled.batch.claims.iter().zip(&settled.claims.proofs))?;
         c.env.with_tables(&public, |env| settled.verify(&env.world, &env.of, &made.place, made.inbox, &pre.ledger.commitment()))?;
+        // No word is given while a proof waits, and nothing is kept.
+        checked::none_waits()?;
         let (after, whole) = After::of(&made.after, c.manifest.whole_every);
         if after.to_bytes() != unhex("what is signed of the state", &how.after_hex)? {
             return Err("another state after the batch than this member's".into());
@@ -708,10 +710,6 @@ impl Seat {
         // Whoever asks for the state under the root that this member signs has it from here.
         if let (Some(b), Some(states)) = (whole, &mut c.states) {
             states.put(made.after.seq, &b)?;
-        }
-        // No word is given while a proof waits.
-        if checked::pending() {
-            return Err(checked::WAITS.into());
         }
         c.env.keep_admissions(&settled.claims.proofs)?;
         if let Some(s) = c.shown(&settled.batch.claims, &settled.claims.proofs)? {

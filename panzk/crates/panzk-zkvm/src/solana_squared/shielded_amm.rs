@@ -873,20 +873,25 @@ impl Op {
                 // The proofs are apart from each other.
                 let digest = key.digest();
                 let spends = || s.intents.iter().zip(&s.until).map(|(x, until)| (x, swap_binding(scope, &digest, *until)));
-                if checked::is_deferring() {
-                    // Another thread would check them, and this one is to wait for none.
-                    spends().for_each(|(x, b)| drop(x.check_for(scope, 0, &b, profile, key.on_l1())));
-                }
-                std::thread::scope(|sc| {
-                    let spends: Vec<_> = spends().filter(|_| !checked::pending()).map(|(x, b)| sc.spawn(move || x.check_for(scope, 0, &b, profile, key.on_l1()))).collect();
+                let clearing = || {
                     match (&s.proof, key.on_l1()) {
                         (Proven::Here(p), false) => checked::slab(clear_circuit(), &public, &st.digest(), profile, p),
                         (p @ Proven::OnL1(_), true) => p.check_l1(l1_clear_key(), &public, profile),
                         _ => Err("a proof in another form than the account's key asks for".into()),
                     }
-                    .map_err(|e| format!("the clearing: {e}"))?;
-                    spends.into_iter().try_for_each(|h| h.join().map_err(|_| "a spend's verifier".to_string())?)
-                })?;
+                    .map_err(|e| format!("the clearing: {e}"))
+                };
+                if checked::is_deferring() {
+                    // What is put off is put off on this thread. Another one would check it, and this one is to wait for none.
+                    clearing()?;
+                    spends().try_for_each(|(x, b)| x.check_for(scope, 0, &b, profile, key.on_l1()))?;
+                } else {
+                    std::thread::scope(|sc| {
+                        let spends: Vec<_> = spends().map(|(x, b)| sc.spawn(move || x.check_for(scope, 0, &b, profile, key.on_l1()))).collect();
+                        clearing()?;
+                        spends.into_iter().try_for_each(|h| h.join().map_err(|_| "a spend's verifier".to_string())?)
+                    })?;
+                }
                 let nfs: Vec<Hash> = s.intents.iter().flat_map(|x| x.nullifiers).collect();
                 view.spend(&nfs, routed)?;
                 view.add(s.made())?;

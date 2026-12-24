@@ -84,13 +84,13 @@ impl VkAdmitError {
 }
 
 /// Check that `cert` is a hiding proof of the closed ZkLean theorem with the goal digest `goal_hash` in the environment
-/// under `env_root`, padded to its bucket when `padded`.
+/// under `env_root`, padded to its bucket when `padded`. `false`: that is still to be checked, and nothing is admitted by it yet.
 pub(crate) fn check_certificate(
     env_root: &BinDigest, goal_hash: &BinDigest, cert: &[u8], padded: bool, profile: BinZkProfile,
-) -> Result<(), VkAdmitError> {
+) -> Result<bool, VkAdmitError> {
     let of = crate::checked::key("certificate", &[env_root, goal_hash, &[u8::from(padded), profile.id()], cert]);
     let check = move |root: &BinDigest, goal: &BinDigest, cert: &[u8]| check_certificate_here(root, goal, cert, padded, profile).map_err(|e| format!("{e:?}"));
-    crate::checked::once(of, || check(env_root, goal_hash, cert), || {
+    crate::checked::once_to_keep(of, || check(env_root, goal_hash, cert), || {
         let (root, goal, cert) = (*env_root, *goal_hash, cert.to_vec());
         Box::new(move || check(&root, &goal, &cert))
     })
@@ -260,7 +260,9 @@ impl AdmittedVkRegistry {
     fn admit_claim(&mut self, claim: CodeTerm, cert: &[u8]) -> Result<&AdmittedVk, VkAdmitError> {
         let (prog, vk) = self.iface.names.decode_claim(&claim).map_err(VkAdmitError::Claim)?;
         let goal_hash = self.iface.goal_hash(&claim)?;
-        check_certificate(self.iface.env_root(), &goal_hash, cert, self.padded, self.profile)?;
+        if !check_certificate(self.iface.env_root(), &goal_hash, cert, self.padded, self.profile)? {
+            return Err(VkAdmitError::Checked(crate::checked::WAITS.into()));
+        }
         let (prog_digest, vk_digest) = (prog.digest(), vk.digest());
         if let Some(i) = self.admitted.iter().position(|a| a.prog_digest == prog_digest && a.vk_digest == vk_digest) {
             return Ok(&self.admitted[i]);

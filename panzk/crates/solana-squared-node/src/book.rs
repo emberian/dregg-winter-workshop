@@ -330,6 +330,12 @@ impl Env {
         r
     }
 
+    /// Whether what was just tried may be taken. Into a draft nothing is taken while a proof waits for its check. A batch that is noted goes on, so that one pass comes to all of its proofs, and
+    /// [`assemble`] says what is left to whoever asked for it.
+    fn takes(&self) -> Result<(), String> {
+        if matches!(*self.checks.borrow(), Checks::Noted(_)) { Ok(()) } else { checked::none_waits() }
+    }
+
     fn is_told(&self) -> bool {
         matches!(*self.checks.borrow(), Checks::Told(_))
     }
@@ -1898,6 +1904,8 @@ impl Work {
             (false, Some(p), Some(pool)) => {
                 let seed = env.seed(b"child-orders", &[&wide(&l.batch.post)]);
                 let (o, proof) = fission::prove(&p.amm, &pool, &asks, env.profile(), seed).map_err(why)?;
+                // It is this node's, and another one each time that the leg is tried.
+                checked::here(|| proof.verify(&pool.commitment(), &o.after.commitment(), &o.gained, env.profile())).map_err(why)?;
                 let made = buys.iter().zip(&o.paid).map(|(b, n)| (*b, *n)).collect::<Vec<_>>();
                 let cms: Vec<Hash> =
                     made.iter().map(|(b, n)| DrgPool5Note::standard(amm::note_asset(b.asset), *n, b.owner, b.salt).commitment()).collect();
@@ -2160,7 +2168,7 @@ impl Draft {
                 match self.swap(env, &item.action) {
                     Ok(s) => self.swaps.push(s),
                     // One that waited and is good no more leaves the window by this batch.
-                    Err(e) if self.waited(&item.action) => {
+                    Err(e) if self.waited(&item.action) && env.takes().is_ok() => {
                         self.results.push(Err(e));
                         self.items.push(item);
                         return Ok(());
@@ -2294,6 +2302,7 @@ impl Draft {
         }
         fresh(env, &self.w.state, &notes, &spend, 0, &swap_binding(&notes.scope(), &p.shielded.digest(), *until))?;
         self.w.passes(env, &spend, admission_hex.as_deref(), true)?;
+        env.takes()?;
         // The same note again is its owner's change of mind, when it is good for longer. An older one that somebody sends again is not.
         if let Some(at) = self.swaps.iter().position(|s| s.intent.spend.nullifiers.iter().any(|n| spend.nullifiers.contains(n))) {
             if self.swaps[at].intent.until >= *until {
@@ -2494,6 +2503,7 @@ fn tried<R>(env: &mut Env, w: &Work, f: impl Fn(&Env, &mut Work) -> Result<R, St
     };
     let good = if env.is_told() { Ok(()) } else { env.unnoted(alone) };
     env.checked(|| good)?;
+    env.takes()?;
     let mut next = w.clone();
     let r = f(env, &mut next)?;
     next.fits(env)?;
@@ -2547,14 +2557,11 @@ impl Assembled {
     }
 }
 
-/// Make the batch after `pre`. With `prove`, the proposer's proofs of its own legs are made too; the header is the same without.
+/// Make the batch after `pre`. With `prove`, the proposer's proofs of its own legs are made too; the header is the same without. While proofs wait for their checks it is the batch that comes of it if they are
+/// good, and nobody may sign or keep anything of it ([`checked::pending`]).
 pub fn assemble(env: &mut Env, pre: &DeskState, public: &PublicPart, blind: &[Unsealed], prove: bool) -> Result<Assembled, String> {
     *env.checks.get_mut() = Checks::Noted(vec![]);
     let made = env.with_tables(public, |env| run(env, pre, public, blind, prove));
-    if checked::pending() {
-        *env.checks.get_mut() = Checks::Made;
-        return Err(checked::WAITS.into());
-    }
     let Checks::Noted(checks) = std::mem::take(env.checks.get_mut()) else { unreachable!("they are noted") };
     let made = made?;
     let (zoda, coded) = publish(&made.data).map_err(why)?;
@@ -2799,7 +2806,7 @@ mod tests {
     use dsig_realcrypto::mlkem_diversified::{CT_BYTES, Wallet};
     use panzk_zkvm::solana_squared::shielded_amm::NoteRecord;
 
-    use panzk_zkvm::solana_squared::step::Keys;
+    use panzk_zkvm::solana_squared::step::{HiddenBatch, Keys};
 
     const SOL: u64 = 1_000_000_000;
 
@@ -2839,9 +2846,18 @@ mod tests {
                 tables: self.sequencer.tables_in(&items),
                 items,
             };
-            let a = assemble(&mut self.sequencer, &self.state, &public, blind, true).unwrap();
+            // The member has its proofs checked beside it: it comes to all of them in one pass, and makes the batch in the next.
             let read = PublicPart::from_bytes(&public.to_bytes()).unwrap();
-            let b = assemble(&mut self.member, &self.state, &read, blind, false).unwrap();
+            let mut pass = || checked::deferring(|| assemble(&mut self.member, &self.state, &read, blind, false));
+            let (mut b, jobs) = pass();
+            if !jobs.is_empty() {
+                jobs.into_iter().for_each(checked::Job::run);
+                let (again, jobs) = pass();
+                assert_eq!(jobs.len(), 0, "a proof that the first pass did not come to");
+                b = again;
+            }
+            let b = b.unwrap();
+            let a = assemble(&mut self.sequencer, &self.state, &public, blind, true).unwrap();
             assert_eq!(a.header, b.header);
             // The member has the whole state after it, though it proved nothing, and so has whoever is told what the checks came to.
             let told = Script::from_bytes(&a.script.to_bytes()).unwrap();
@@ -3381,6 +3397,60 @@ mod tests {
         notes.nullifiers().accept_opened(&tx, &open).unwrap();
         assert!(t.state.buckets(now + 1, u64::MAX).is_err());
         println!("{} nullifiers in epochs {first} to {now}, {} bytes", t.state.spent.len(), 32 * t.state.spent.len());
+    }
+
+    /// A child's order is bought with a proof of the pool's that each node makes itself, a new one at every try. What waits is the child's proofs and never that one, or the order would wait for ever; and
+    /// nothing is in the draft before they are checked.
+    #[test]
+    fn a_childs_order_waits_for_the_childs_proofs_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let made = generate_cluster_configs(&KeygenOptions { max_seqs: 1, max_rounds: 1, ticket_bits: 0, ..KeygenOptions::new(dir.path().join("net")) }).unwrap();
+        let m = &made.manifest;
+        let env = |n: u8| Env::new(m, [n; 32], None, &dir.path().join(n.to_string())).unwrap();
+        let (sequencer, member) = (env(1), env(2));
+        let state = DeskState::genesis(&member, m).unwrap();
+        let mut t = Two { sequencer, member, state, records: vec![] };
+        let pool = t.member.pool.clone().unwrap();
+        let code = t.member.child_of(&[0; 4]).code(&World::default()).unwrap();
+        let (vk, plain) = (vk_of(&VkDesc::PrivateStep(code)), PLAIN);
+        let child = home_of(&vk, None, &plain, 0);
+        let create = MempoolAction::CreateAccount { vk, commitment: plain, number: 0, signer_pubkey_hex: None };
+        t.batch(&[(address_of(&pool.pool), m.genesis_pool.as_ref().unwrap().pool_lamports)], vec![create], &[]);
+        t.batch(&[(address_of(&child), SOL)], vec![], &[]);
+
+        let buy = Buy {
+            pool: pool.shielded.pool, asset: pool.shielded.asset, lamports: 600_000, least: 1, fee: 5_000, until: t.state.ledger.slot + 5, owner: [9; 32], salt: [3; 24], shielded: pool.notes,
+        };
+        // Proofs of something else, which nobody knows before they are checked.
+        let proof = fission::prove(&pool.amm, &t.state.pool.unwrap(), &[buy.ask()], t.member.profile(), [5; 32]).unwrap().1.proof;
+        let of = |n: u64| private_l3::Hidden { root: [n; 4], proof: proof.clone() };
+        let runs = private_l3::tier::TIERS[0].runs;
+        let leg = PrivateLeg {
+            chain: code,
+            tier: 0,
+            batch: HiddenBatch { post: [8, 0, 0, 0], claims: [0; 4], proof: proof.clone() },
+            runs: (0..runs as u64).map(of).collect(),
+            runtime: of(100),
+            host: of(101),
+            deposits: vec![],
+            pays: vec![Pays::Order(buy)],
+            nonce: 1,
+            opening: Opening { exits: vec![], keys: vec![child, pool.notes, pool.pool] },
+        };
+        let mut w = BinWriter::new();
+        crate::wire::write_claim_proof(&mut w, &Proof::PrivateStep(Box::new(leg))).unwrap();
+        let settle = MempoolAction::PrivateL3Settle {
+            child_account: child, funder_account: None, funder_auth_hex: None, funder_signer_pubkey_hex: None, private_leg_wire_hex: hex::encode(w.finish()),
+        };
+        let mut draft = Draft::new(&mut t.member, &t.state, &[]).unwrap();
+        let (r, jobs) = checked::deferring(|| draft.offer(&mut t.member, settle.clone().into()));
+        // The child's batch, its runs and the runtime. The host's is of other runs than these, which shows without a check.
+        assert_eq!((r, jobs.len(), draft.items().len()), (Err(checked::WAITS.into()), 1 + runs + 1, 0));
+        jobs.into_iter().for_each(checked::Job::run);
+        let (r, jobs) = checked::deferring(|| draft.offer(&mut t.member, settle.into()));
+        assert_eq!((jobs.len(), draft.items().len()), (0, 0));
+        let why = r.unwrap_err();
+        assert!(why.contains("the child's batch"), "{why}");
     }
 
     #[test]

@@ -13,6 +13,7 @@ use dsig_binfield::BinZkProfile;
 use dsig_realcrypto::mlkem_diversified::Wallet;
 use dsig_solana_wire::ledger_run::{Crossing, ZERO, carried};
 use ed25519_dalek::{Signer, SigningKey};
+use panzk_zkvm::checked;
 use panzk_zkvm::solana_squared::evidence::{Proof, StepChain, VkDesc, World};
 use panzk_zkvm::solana_squared::fission::{self, Ask, Filled, Order, Pool, PoolKey, Rate, Terms};
 use panzk_zkvm::solana_squared::private_l3::{self, Pays, PrivateLeg};
@@ -579,9 +580,16 @@ impl Nested {
 #[test]
 fn a_private_child_runs_sbpf_and_buys_from_the_public_pool() {
     let s = nested();
+    // A thread that puts checks off comes to every proof in one pass, and has its answer in the next: the batch's, those of each leg of the child, and the pool's.
+    let (_, jobs) = checked::deferring(|| s.check(&s.bundle));
+    let legs: usize = s.legs.iter().map(|i| if let Proof::PrivateStep(p) = &s.bundle.proofs[*i] { p.runs.len() + 3 } else { panic!("the child's leg") }).sum();
+    assert_eq!(jobs.len(), 1 + legs + 1);
     let t = Instant::now();
-    s.check(&s.bundle).unwrap();
+    jobs.into_iter().for_each(checked::Job::run);
     println!("the parent's batch and its claims checked in {:?}", t.elapsed());
+    let (r, jobs) = checked::deferring(|| s.check(&s.bundle));
+    assert_eq!((r, jobs.len()), (Ok(()), 0));
+    s.check(&s.bundle).unwrap();
 
     // The parent holds for the child what came in less what it paid, and the notes' account what was bought.
     let port = |a: &[u8; 32]| s.after.get(&key_of(a)).unwrap().as_vk().unwrap().port.clone();

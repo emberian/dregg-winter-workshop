@@ -213,7 +213,7 @@ impl Checks {
     }
 }
 
-/// Times that one message may ask for more checks: each time it has come to a proof after the ones that were checked, and a message has only so many.
+/// Times that one message may ask for more checks. One whose proofs are good asks once: a pass comes to all of them. After one that is not, what follows it may be another statement, with a check of its own.
 const ROUNDS: u32 = 64;
 
 type Effects = Vec<NodeEffect>;
@@ -1620,7 +1620,8 @@ impl NodeCore {
         let again = input.clone();
         let (r, jobs) = checked::deferring(|| self.step(input));
         match r {
-            Err(_) if !jobs.is_empty() => {
+            // Whatever came of it, it is not known yet, and nobody is told.
+            _ if !jobs.is_empty() => {
                 let id = self.common.next_check();
                 self.unchecked.insert(id, (again, rounds + 1));
                 Ok(vec![NodeEffect::Check { id, jobs: Checks::of(jobs) }])
@@ -1875,9 +1876,7 @@ impl NodeCore {
             },
             RpcRequest::PeerMessage { .. } => Err("a peer's message".into()),
         };
-        if checked::pending() {
-            return Err(checked::WAITS.into());
-        }
+        checked::none_waits()?;
         Ok(vec![NodeEffect::RpcReply { req_id, resp: answer.map_or_else(RpcResponse::Err, RpcResponse::Ok) }])
     }
 

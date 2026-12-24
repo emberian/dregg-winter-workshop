@@ -6,7 +6,11 @@
 //! asked of the ledger every time.
 //!
 //! **Beside the caller.** A thread that others wait for may not have time for a proof that a stranger sent. Within [`deferring`] a proof that nobody has checked is not checked there: what would check it
-//! comes back as a [`Job`], and to the caller it is a proof that does not hold yet. Whoever ran the job asks again. A proof that is no good is checked once as well.
+//! comes back as a [`Job`], and the caller goes on as if the proof were good, so that one pass comes to every proof there is. What it finds is then of no worth: before it keeps, signs or tells anything it asks
+//! [`none_waits`]. Whoever ran the jobs asks again, and of something whose proofs are all good the second pass puts nothing off. A proof that is no good is checked once as well.
+//!
+//! Two kinds of proof do not go that way. A registry that remembers what a certificate admits asks with [`once_to_keep`], and takes nothing for good that is not. And a proof that the caller has just made is
+//! checked where it is made ([`here`]): each is made with new randomness, so in the next pass there is another one, and it would wait for its check for ever.
 
 use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
@@ -100,10 +104,10 @@ pub fn key(what: &str, of: &[&[u8]]) -> Key {
     h.finalize().into()
 }
 
-/// Whether the check with the key `key` passes. `check` makes it here; `later` has its own copy of what it reads.
-pub fn once(key: Key, check: impl FnOnce() -> Result<(), String>, later: impl FnOnce() -> Box<dyn FnOnce() -> Result<(), String> + Send>) -> Result<(), String> {
+/// What the check with the key `key` comes to, and `None` when it was put off.
+fn ask(key: Key, check: impl FnOnce() -> Result<(), String>, later: impl FnOnce() -> Box<dyn FnOnce() -> Result<(), String> + Send>) -> Option<Result<(), String>> {
     if let Some(r) = known(&key) {
-        return r;
+        return Some(r);
     }
     let put_off = PUT_OFF.with_borrow_mut(|l| {
         let Some(l) = l else { return false };
@@ -113,16 +117,39 @@ pub fn once(key: Key, check: impl FnOnce() -> Result<(), String>, later: impl Fn
         true
     });
     if put_off {
-        return Err(WAITS.into());
+        return None;
     }
     let r = check();
     know(key, &r);
+    Some(r)
+}
+
+/// Whether the check with the key `key` passes. `check` makes it here; `later` has its own copy of what it reads. One that is put off passes until it is made ([`pending`]).
+pub fn once(key: Key, check: impl FnOnce() -> Result<(), String>, later: impl FnOnce() -> Box<dyn FnOnce() -> Result<(), String> + Send>) -> Result<(), String> {
+    ask(key, check, later).unwrap_or(Ok(()))
+}
+
+/// [`once`] for a caller that remembers what was shown: `false` when the check was put off, and then there is nothing to remember yet.
+pub fn once_to_keep(key: Key, check: impl FnOnce() -> Result<(), String>, later: impl FnOnce() -> Box<dyn FnOnce() -> Result<(), String> + Send>) -> Result<bool, String> {
+    ask(key, check, later).map_or(Ok(false), |r| r.map(|()| true))
+}
+
+/// Do `f` with its checks made on this thread, also within [`deferring`]: for a proof that the caller made itself.
+pub fn here<R>(f: impl FnOnce() -> R) -> R {
+    let was = PUT_OFF.take();
+    let r = f();
+    PUT_OFF.set(was);
     r
 }
 
-/// Whether something was put off on this thread since [`deferring`] began. Then nothing that is found may be signed or told: it may be another when the proofs are checked.
+/// Whether something was put off on this thread since [`deferring`] began. Then nothing that is found may be kept, signed or told: it may be another when the proofs are checked.
 pub fn pending() -> bool {
     PUT_OFF.with_borrow(|l| l.as_ref().is_some_and(|l| !l.is_empty()))
+}
+
+/// An error while something waits for its check ([`pending`]).
+pub fn none_waits() -> Result<(), String> {
+    if pending() { Err(WAITS.into()) } else { Ok(()) }
 }
 
 /// Whether this thread puts its checks off.
@@ -177,13 +204,26 @@ mod tests {
         };
         for (name, good) in [("one", true), ("two", false)] {
             let (r, jobs) = deferring(|| (ask(name, good), ask(name, good)));
-            assert_eq!((r, jobs.len(), ran.swap(0, Relaxed)), ((Err(WAITS.into()), Err(WAITS.into())), 1, 0));
+            assert_eq!((r, jobs.len(), ran.swap(0, Relaxed)), ((Ok(()), Ok(())), 1, 0));
             jobs.into_iter().for_each(Job::run);
             assert_eq!(deferring(|| ask(name, good)).1.len(), 0);
             assert_eq!((ask(name, good).is_ok(), ran.swap(0, Relaxed)), (good, 1));
         }
         assert!(ask("three", true).is_ok() && ask("three", true).is_ok());
-        assert_eq!(ran.load(Relaxed), 1);
+        assert_eq!(ran.swap(0, Relaxed), 1);
+        // One pass comes to every proof, and says that it waits.
+        let all = || (ask("four", true).and_then(|()| ask("five", false)).and_then(|()| ask("six", true)), none_waits());
+        let ((_, waits), jobs) = deferring(all);
+        assert_eq!((waits, jobs.len(), ran.swap(0, Relaxed)), (Err(WAITS.into()), 3, 0));
+        jobs.into_iter().for_each(Job::run);
+        let ((r, waits), jobs) = deferring(all);
+        assert_eq!((r, waits, jobs.len(), ran.swap(0, Relaxed)), (Err("no good".into()), Ok(()), 0, 3));
+        // The caller's own is checked at once, and what is put off beside it still waits. What is to be remembered is not shown until it is.
+        let keep = || once_to_keep(key("a test", &[b"eight"]), || Ok(()), || Box::new(|| Ok(())));
+        let ((own, kept, waits), jobs) = deferring(|| (here(|| ask("seven", false)), keep(), pending()));
+        assert_eq!((own, kept, waits, jobs.len(), ran.swap(0, Relaxed)), (Err("no good".into()), Ok(false), true, 1, 1));
+        jobs.into_iter().for_each(Job::run);
+        assert_eq!(deferring(keep).0, Ok(true));
         // The parts of a key do not run into each other.
         assert_ne!(key("a", &[b"bc", b"d"]), key("a", &[b"b", b"cd"]));
     }

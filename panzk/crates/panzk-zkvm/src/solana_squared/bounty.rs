@@ -251,8 +251,9 @@ impl Ratchets {
         if let Some(o) = obligations(old, new).into_iter().find(|o| o.holds == Some(false)) {
             return Err(format!("{}: {}", o.name, o.shown));
         }
-        check_certificate(&self.iface.env().env_root, &goal, cert, true, self.profile()).map_err(|e| format!("the certificate is no proof of this improvement: {e:?}"))?;
-        self.checked.insert(this);
+        if check_certificate(&self.iface.env().env_root, &goal, cert, true, self.profile()).map_err(|e| format!("the certificate is no proof of this improvement: {e:?}"))? {
+            self.checked.insert(this);
+        }
         Ok(())
     }
 }
