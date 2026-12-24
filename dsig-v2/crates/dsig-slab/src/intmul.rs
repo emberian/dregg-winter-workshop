@@ -27,8 +27,8 @@
 //! no word). Everything but each group's own tree leaves and columns is paid once per
 //! coprocessor: one batched tree reduction from the root, one Frobenius sum-check, one batched
 //! tree reduction of the products' bases, one bit sum-check and one gather per segment. The mask
-//! segment holds one field element (`E::WORDS` words) per bit of every `b`, densely
-//! ([`mask_vars_in`]).
+//! segment holds one field element (`E::WORDS` words) per bit of every `b`, densely, from its first
+//! word ([`mask_vars_in`]); words past those of a larger one are read by nothing.
 //!
 //! # Argument
 //!
@@ -1330,7 +1330,8 @@ impl<E: MulField> IntMulCo<E> {
     }
 
     /// The groups `parts`, in this order, over the segments named `seg` and `mask` (the mask
-    /// with [`mask_vars_in`] of the parts' shapes at `E`). Every weight must fit `E`
+    /// with at least [`mask_vars_in`] of the parts' shapes at `E`, of which it takes the first words: so
+    /// a table laid out for one field is one for a narrower field). Every weight must fit `E`
     /// ([`SumShape::fits`]). All groups run over `2^n` rows, `n` for the
     /// largest group; a smaller group's rows past its own are padding, paid for in its trees, so
     /// groups of very different sizes are better put in separate coprocessors.
@@ -1341,7 +1342,7 @@ impl<E: MulField> IntMulCo<E> {
         if parts.is_empty()
             || parts.iter().any(|p| !p.shape.fits(E::BITS))
             || seg_vars < 6
-            || layout.segment(mask).vars != mask_vars_in::<E>(parts.iter().map(|p| &p.shape))
+            || layout.segment(mask).vars < mask_vars_in::<E>(parts.iter().map(|p| &p.shape))
             || parts.iter().any(|p| p.max_word >= 1u64 << (seg_vars - 6))
         {
             return Err(IntMulError::Segment);
@@ -1401,9 +1402,42 @@ impl<E: MulField> IntMulCo<E> {
         }
     }
 
+    /// Variables of the part of the mask segment that the coprocessor reads.
+    fn mask_vars(&self) -> usize {
+        mask_vars_in::<E>(self.shapes())
+    }
+
+    /// The parameters of this run of the transparent verifier as Lean's `PanZk.Zkvm.TransparentIntMul`
+    /// reads them (`intmul`, its docstring), when the rows are one group of [`MulShape::WORD`] products and row `x`
+    /// is the words `4 x .. 4 x + 4` of a segment they fill; `None` for any other:
+    ///
+    /// ```text
+    /// bit_vars seg_vars seg_sel seg mask_vars mask_sel mask row_vars rows_digest[4]
+    /// ```
+    ///
+    /// `mask_vars` are the segment's, of which the verifier's claim fixes to zero those past
+    /// [`mask_vars_in`].
+    pub fn transparent_shape(&self, layout: &Layout) -> Option<Vec<u64>> {
+        let [g] = &self.groups[..] else { return None };
+        let rows = 1usize << self.log_n;
+        let (seg, mask) = (layout.segments().get(self.seg.0)?, layout.segments().get(self.mask.0)?);
+        let whole = g.shape == MulShape::WORD.into() && g.count == rows && seg.vars == 6 + 2 + self.log_n;
+        if !whole || !(0..rows).all(|x| (0..4).all(|k| g.word(x, k) == Some((4 * x + k) as u32))) {
+            return None;
+        }
+        let placed = |s: &crate::layout::Segment| [s.vars as u64, s.offset_bits >> s.vars];
+        let mut out = vec![layout.bit_vars() as u64];
+        out.extend(placed(seg));
+        out.push(self.seg.0 as u64);
+        out.extend(placed(mask));
+        out.extend([self.mask.0 as u64, self.log_n as u64]);
+        out.extend(self.digest.chunks_exact(8).map(|w| u64::from_le_bytes(w.try_into().expect("eight bytes"))));
+        Some(out)
+    }
+
     pub(crate) fn bind(&self, layout: &Layout, t: &mut PublicHeader<'_>) -> Result<(), IntMulError> {
-        let ok = |id: SegId, vars: Option<usize>| layout.segments().get(id.0).is_some_and(|s| vars.is_none_or(|v| s.vars == v));
-        if !ok(self.seg, None) || !ok(self.mask, Some(mask_vars_in::<E>(self.shapes()))) {
+        let ok = |id: SegId, vars: usize| layout.segments().get(id.0).is_some_and(|s| s.vars >= vars);
+        if !ok(self.seg, 6) || !ok(self.mask, self.mask_vars()) {
             return Err(IntMulError::Segment);
         }
         let mut header = vec![self.groups.len() as u64, self.seg.0 as u64, self.mask.0 as u64];
@@ -2500,7 +2534,7 @@ impl<E: MulField> Coprocessor<E> for IntMulCo<E> {
 
     fn hidden_shape(&self, layout: &Layout) -> HiddenShape {
         let n = self.log_n;
-        let (m, mm) = (layout.segment(self.seg).vars - 6, layout.segment(self.mask).vars - 6);
+        let (m, mm) = (layout.segment(self.seg).vars - 6, self.mask_vars() - 6);
         let (d0, d1) = self.depths();
         let (kk, gg) = (self.prods.len(), self.groups.len());
         let sends = gg
@@ -2521,7 +2555,7 @@ impl<E: MulField> Coprocessor<E> for IntMulCo<E> {
     fn prove_in(&self, table: &Bits<'_>, _rng: &mut XofRng, tx: &mut Tx<'_, E>) -> Result<(IntMulProof<E>, Vec<Claim<E>>), IntMulError> {
         tx.bind_public_header(|h| self.bind(table.layout, h))?;
         let seg_words = table.segment(self.seg);
-        let mask_words = table.segment(self.mask);
+        let mask_words = &table.segment(self.mask)[..1 << (self.mask_vars() - 6)];
         let n = self.log_n;
         let rows = 1usize << n;
         let (kk, gg, lb) = (self.prods.len(), self.groups.len(), self.cols.len());
@@ -2793,7 +2827,7 @@ impl<E: MulField> Coprocessor<E> for IntMulCo<E> {
         let mask_val = tx.send(LABEL_MASK_VAL, &[mask_eval])[0];
         crate::slab::trace("intmul bits and gathers", span, format_args!("2^{} words, {} mask words", rho_w.len(), E::WORDS * lb));
 
-        let claims = vec![(table.layout.lift(self.seg, &seg_point), seg_eval), (table.layout.lift(self.mask, &mask_point), mask_eval)];
+        let claims = vec![(table.layout.lift(self.seg, &seg_point), seg_eval), (table.layout.lift_sub(self.mask, &mask_point, 0), mask_eval)];
         Ok((
             IntMulProof {
                 roots,
@@ -2841,10 +2875,10 @@ impl<E: MulField> IntMulCo<E> {
         t: &mut BinTranscript,
     ) -> Result<Vec<(Vec<E>, A::V)>, IntMulError> {
         self.bind(layout, &mut PublicHeader::new(t))?;
-        let (m, mm) = (layout.segment(self.seg).vars - 6, layout.segment(self.mask).vars - 6);
+        let (m, mm) = (layout.segment(self.seg).vars - 6, self.mask_vars() - 6);
         let words = self.statement_words(m);
         let got = intmul_lean::receive(receivers, a, t, LABELS, &words, &proof.received_values(), m, mm).ok_or(IntMulError::Rejected)?;
-        Ok(vec![(layout.lift(self.seg, &got.seg_point), got.seg_val), (layout.lift(self.mask, &got.mask_point), got.mask_val)])
+        Ok(vec![(layout.lift(self.seg, &got.seg_point), got.seg_val), (layout.lift_sub(self.mask, &got.mask_point, 0), got.mask_val)])
     }
 
     /// This coprocessor's run of the flat verifier (`crate::flat_lean`): the header's words and
@@ -2864,9 +2898,13 @@ impl<E: MulField> IntMulCo<E> {
         if h.drew() {
             return Err(IntMulError::Rejected);
         }
-        let (m, mm) = (layout.segment(self.seg).vars - 6, layout.segment(self.mask).vars - 6);
+        let (m, mm) = (layout.segment(self.seg).vars - 6, self.mask_vars() - 6);
         let points = 6 + m + 6 + mm;
         let theta = mm + m + 6;
+        // The variables of the mask's segment past those read are zero: more constants above the point.
+        let mut mask = ClaimAt::lifted(layout, self.mask, points, (theta, 6), (mm, mm));
+        let past = layout.segment(self.mask).vars - self.mask_vars();
+        (mask.sel, mask.m) = (mask.sel << past, mask.m + past as u64);
         Ok(FlatRun {
             kind: Kind::Multiplier,
             receive: intmul_lean::receive_raw::<A, E>,
@@ -2875,7 +2913,7 @@ impl<E: MulField> IntMulCo<E> {
             header,
             claims: vec![
                 ClaimAt::lifted(layout, self.seg, points + 1, (theta, 6 + m), (0, 0)),
-                ClaimAt::lifted(layout, self.mask, points, (theta, 6), (mm, mm)),
+                mask,
             ],
             statement: crate::flat_lean::Statement::Words(self.statement_words(m)),
             labels: LABELS,
@@ -3195,6 +3233,34 @@ mod tests {
         let (proof, _) = prove_direct(&layout, &co, &words).unwrap();
         assert!(IntMulProof::<BinExt>::from_bytes(&proof.to_bytes()).is_none());
         assert!(IntMulCo::<BinExt>::new(&layout, "w", "mask", MulShape::WORD, (0..8).collect()).is_err(), "the mask of 192 is not the mask of 320");
+    }
+
+    /// A table whose mask segment is that of 320 bits proves at 192, over the mask's first words: the claims are true of the
+    /// table, and a proof with a changed message is refused.
+    #[test]
+    fn a_mask_for_the_wider_field_serves_the_narrower() {
+        let (layout, _, words) = instance(MulShape::WORD, 4, 0x46);
+        let co = IntMulCo::<BinExt192>::new(&layout, "w", "mask", MulShape::WORD, (0..16).collect()).unwrap();
+        assert!(layout.segment(co.mask).vars > co.mask_vars());
+        let mut proof = round_trip(&layout, &co, &words, "the wider mask");
+        proof.mask_val ^= BinExt192::ONE;
+        assert!(verify_direct(&layout, &co, &proof, &words).is_err());
+    }
+
+    /// The parameters of a transparent run: of rows that fill their segment in order, and of nothing else.
+    #[test]
+    fn the_transparent_shape_is_of_rows_in_order() {
+        let (layout, co, _) = instance_in::<BinExt192>(MulShape::WORD, 8, 0x47);
+        let shape = co.transparent_shape(&layout).unwrap();
+        let (seg, mask) = (layout.segment(co.seg), layout.segment(co.mask));
+        let at = [layout.bit_vars() as u64, 11, seg.offset_bits >> 11, 0, 14, mask.offset_bits >> 14, 1, 3];
+        assert_eq!((&shape[..8], shape.len()), (&at[..], 12));
+        let of = |shape: MulShape, rows: Vec<u32>| IntMulCo::<BinExt192>::new(&layout, "w", "mask", shape, rows).unwrap().transparent_shape(&layout);
+        assert_eq!(of(MulShape::WORD, (0..32).collect()), Some(shape));
+        assert_eq!(of(MulShape::WORD, (0..16).collect()), None, "a segment not filled");
+        assert_eq!(of(MulShape::WORD, (0..24).collect()), None, "rows not a power of two");
+        assert_eq!(of(MulShape::WORD, (0..32).map(|w| w ^ 1).collect()), None, "another order");
+        assert_eq!(of(MulShape { c_bits: 127, ..MulShape::WORD }, (0..32).collect()), None, "another shape");
     }
 
     /// The shapes each field takes: a row is refused where it is not exact (single products) or

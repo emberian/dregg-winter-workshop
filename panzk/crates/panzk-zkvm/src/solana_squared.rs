@@ -70,6 +70,7 @@ pub mod devnet;
 pub mod economics;
 pub mod evidence;
 pub mod fission;
+pub mod fission_child;
 pub mod fission_clmm;
 pub mod fission_lob;
 #[cfg(test)]

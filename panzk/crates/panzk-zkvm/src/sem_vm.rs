@@ -5468,10 +5468,9 @@ impl SemVmProgram {
     }
 
     /// Run the transparent coprocessors on a committed table, in the one order the `BinPcs` and
-    /// OuterLab71 openings share, over the challenge field `E`. The multiplier, the channels and
-    /// Twist run over `GF(2^320)` only ([`TransparentProver::run_320`]), so a book that has one
-    /// proves there; the others run at either field, the field rows as equations of `E`
-    /// ([`field_over`]).
+    /// OuterLab71 openings share, over the challenge field `E`. The channels and Twist run
+    /// over `GF(2^320)` only ([`TransparentProver::run_320`]), so a book that has one proves there; the
+    /// others run at either field, the field rows as equations of `E` ([`field_over`]).
     fn prove_transparent<E: SemField, P: TransparentProver<E>>(
         &self,
         sp: &mut P,
@@ -5503,8 +5502,7 @@ impl SemVmProgram {
         };
         let intmul = match shape.intmul_log_n {
             Some(lm) => {
-                let mul_co = sem_mul_co(layout, lm)?;
-                Some(sp.run_320("intmul", &mul_co, rng, t)?)
+                Some(sp.run_co("intmul", &sem_mul_co::<E>(layout, lm)?, rng, t)?)
             }
             None => None,
         };
@@ -5621,8 +5619,9 @@ impl SemVmProgram {
             crate::transparent_child::run_shape("pointer_link", || co.transparent_shape(layout));
         }
         if let (Some(lm), Some(p)) = (shape.intmul_log_n, &inner.intmul) {
-            let mul_co = sem_mul_co(layout, lm)?;
-            sv.run_320("intmul", &mul_co, p, t)?;
+            let co = sem_mul_co::<E>(layout, lm)?;
+            sv.run_co("intmul", &co, p, t)?;
+            crate::transparent_child::run_shape("intmul", || co.transparent_shape(layout));
         }
         for (co, p) in exec_cos.iter().zip(&inner.exec_links) {
             sv.run_co("exec_link", co, p, t)?;
@@ -6610,7 +6609,7 @@ impl SemVmProgram {
             sv.run_co("hash_link", co, p, &mut t)?;
         }
         if let (Some(lm), Some(p)) = (shape.intmul_log_n, &proof.inner.intmul) {
-            let mul_co = sem_mul_co(&layout, lm)?;
+            let mul_co = sem_mul_co::<BinExt>(&layout, lm)?;
             sv.run_co("intmul", &mul_co, p, &mut t)?;
         }
         for (co, p) in exec_cos.iter().zip(&proof.inner.exec_links) {
@@ -6748,7 +6747,7 @@ impl SemVmProgram {
             sv.run_co("hash_link", co, p, &mut t)?;
         }
         if let (Some(lm), Some(p)) = (shape.intmul_log_n, &proof.inner.intmul) {
-            let mul_co = sem_mul_co(&layout, lm)?;
+            let mul_co = sem_mul_co::<BinExt>(&layout, lm)?;
             sv.run_co("intmul", &mul_co, p, &mut t)?;
         }
         for (co, p) in exec_cos.iter().zip(&proof.inner.exec_links) {
@@ -7213,8 +7212,9 @@ fn intmul_segment_vars(lm: usize) -> usize {
 
 /// The multiplication coprocessor of a trace with `2^lm` multiplication slots: slot `x` is the
 /// [`MulShape::WORD`] row `[a, b, lo, hi]` of words `4x..4x + 4` of the `intmul` segment, its
-/// mask segment `intmulmask`. Padding slots are zero words (`0 * 0 = 0`).
-fn sem_mul_co(layout: &Layout, lm: usize) -> Result<IntMulCo, SemVmError> {
+/// mask segment `intmulmask`, which is laid out for `GF(2^320)` and of which a narrower field takes
+/// the first words. Padding slots are zero words (`0 * 0 = 0`).
+fn sem_mul_co<E: MulField>(layout: &Layout, lm: usize) -> Result<IntMulCo<E>, SemVmError> {
     IntMulCo::new(layout, "intmul", "intmulmask", MulShape::WORD, (0..4u32 << lm).collect())
         .map_err(|e| SemVmError::Layout(format!("intmul: {e:?}")))
 }
@@ -7234,7 +7234,7 @@ fn fill_intmul_rows(layout: &Layout, rows: &[u64], words: &mut [u64]) -> Result<
 /// Fill the mask segment of the trace's `IntMulCo`, if it has one, from the prover's generator.
 fn fill_intmul_mask(layout: &Layout, shape: &SemTraceShape, words: &mut [u64], rng: &mut XofRng) -> Result<(), SemVmError> {
     if let Some(lm) = shape.intmul_log_n {
-        sem_mul_co(layout, lm)?.fill_mask(layout, words, rng);
+        sem_mul_co::<BinExt>(layout, lm)?.fill_mask(layout, words, rng);
     }
     Ok(())
 }
@@ -7931,7 +7931,7 @@ pub struct SemTransparentInner<E: ChallengeField = BinExt> {
     pub keccak: Option<SpongeProof<E>>,
     /// The sponge lookups of every hash port ([`PointerLinkCo`]).
     pub hash_link: Option<PointerLinkProof<E>>,
-    pub intmul: Option<IntMulProof>,
+    pub intmul: Option<IntMulProof<E>>,
     /// The call/return lookups of every call port ([`PointerLinkCo`]), one link per record
     /// width, in order of width; none in a book without lookup calls.
     pub exec_links: Vec<PointerLinkProof<E>>,
@@ -8027,7 +8027,7 @@ fn decode_opt<T>(opt: Option<&[u8]>, f: fn(&[u8]) -> Option<T>) -> Option<Option
     }
 }
 
-impl<E: ChallengeField> SemTransparentInner<E> {
+impl<E: MulField> SemTransparentInner<E> {
     fn write_to(&self, out: &mut Vec<u8>) {
         write_blob(out, &self.regions.to_bytes());
         out.extend_from_slice(&u32::try_from(self.fields.len()).expect("field proofs fit u32").to_le_bytes());
@@ -8089,7 +8089,7 @@ impl<E: ChallengeField> SemTransparentInner<E> {
         let hash_link = decode_opt(hpb, PointerLinkProof::<E>::decode_shared)?;
         let (mb, rem) = read_opt_blob(rest)?;
         rest = rem;
-        let intmul = decode_opt(mb, IntMulProof::from_bytes)?;
+        let intmul = decode_opt(mb, IntMulProof::<E>::from_bytes)?;
         let count = |rest: &mut &'a [u8]| -> Option<usize> {
             let (nb, rem) = rest.split_at_checked(4)?;
             *rest = rem;
@@ -8173,7 +8173,7 @@ pub struct SemVmBinPcsProof<E: ChallengeField = BinExt> {
     pub inner: SemTransparentInner<E>,
 }
 
-impl<E: ChallengeField> SemVmBinPcsProof<E> {
+impl<E: MulField> SemVmBinPcsProof<E> {
     pub fn to_bytes(&self) -> Vec<u8> {
         let mut out = Vec::new();
         out.extend_from_slice(&SEM_BINPCS_PROOF_MAGIC);

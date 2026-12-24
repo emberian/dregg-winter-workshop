@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! `record_shapes ARTIFACTS [q22|fp|static-reads|verifier|fold|keys|root|l1|last]..`: what Lean's emitters of verifiers read of the proofs those verify.
+//! `record_shapes ARTIFACTS [q22|fp|static-reads|verifier|legs|fold|keys|root|l1|last]..`: what Lean's emitters of verifiers read of the proofs those verify.
 //!
 //! A verifier inside a book, or on L1, is emitted for proofs of one shape: where each run's words are in the transcript, the
 //! sponge's calls, the opening's numbers. This proves one statement of each shape with fixed seeds, records the native verifier,
@@ -13,7 +13,8 @@
 //! * `fold`: `verifier/fold`, a fold in the room of folds. It reads the rooms' descriptors, `verifier/<room>/verifier.desc`, so it is no default;
 //! * `l1`: `solana_squared_l1/<room>`, every room L1 checks proofs in. The room `floor` is recorded from the certificate in
 //!   `ARTIFACTS/zklean_vaultfloor*`.
-//! * `verifier`: `verifier/<room>`, proofs on the last proof's wire in two rooms, whose descriptors the one verifier reads.
+//! * `verifier`: `verifier/<room>`, proofs on the last proof's wire in two rooms, whose descriptors the one verifier reads;
+//! * `legs`: `verifier/cpmm`, a constant-product pool's proof in its room, which the same verifier reads;
 //! * `keys`: `verifier/keys.txt`, the hash of the names of the descriptors a fold takes children of, which its root has as a constant;
 //! * `root`: `solana_squared_l1/root`, a root of folds as L1 checks it. It reads `solana_squared_root.semstate`.
 //!
@@ -25,6 +26,7 @@ use std::fmt::Debug;
 use std::path::Path;
 use std::time::Instant;
 
+use panzk_zkvm::solana_squared::fission_child;
 use panzk_zkvm::solana_squared::self_upgrade::interface;
 use panzk_zkvm::solana_squared::step::{closed, fold, l1, l1_floor, last_wire::LastOpening};
 use panzk_zkvm::transparent_child::{TransparentChild, q22_leaf_child, static_reads_child};
@@ -63,7 +65,7 @@ fn run() -> Result<(), Failed> {
     let artifacts = std::path::PathBuf::from(args.next().ok_or("the artifacts directory")?);
     let mut families: Vec<String> = args.collect();
     if families.is_empty() {
-        families = ["q22", "fp", "static-reads", "verifier", "l1"].map(String::from).into();
+        families = ["q22", "fp", "static-reads", "verifier", "legs", "l1"].map(String::from).into();
     }
     let write = |dir: &str, made: &mut dyn FnMut() -> Result<Files, Failed>| -> Result<(), Failed> {
         let now = Instant::now();
@@ -107,6 +109,7 @@ fn run() -> Result<(), Failed> {
                     write(&format!("verifier/{name}"), &mut || Ok(room.last_wire_files(LastOpening::ROOM)?))?;
                 }
             }
+            "legs" => write("verifier/cpmm", &mut || Ok(fission_child::shape_files()?))?,
             "last" => {
                 for (name, room) in l1::ROOMS.into_iter().filter(|r| ["small", "large"].contains(&r.0)) {
                     write(&format!("solana_squared_l1/{name}-last"), &mut || Ok(room.last_wire_files(LastOpening::ROOM)?))?;

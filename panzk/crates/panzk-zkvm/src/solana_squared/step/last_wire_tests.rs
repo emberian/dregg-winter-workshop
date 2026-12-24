@@ -2,13 +2,15 @@
 use super::super::l1::tests::batch;
 use super::super::l1::{ROOMS, shape_is};
 use super::*;
+use crate::sem_vm::SemOutcome;
+use crate::verifier_machine::{DIGEST_WORDS, Descriptor};
 
 fn room(name: &str) -> Room {
     ROOMS.iter().find(|r| r.0 == name).unwrap().1
 }
 
 /// What the duplex exposes on `absorbed` under the calls `calls`.
-fn drawn(absorbed: &[u64], calls: &[(usize, bool)]) -> Vec<[u64; DUPLEX_RATE]> {
+pub(crate) fn drawn(absorbed: &[u64], calls: &[(usize, bool)]) -> Vec<[u64; DUPLEX_RATE]> {
     let (mut state, mut words) = ([0u64; 25], absorbed.iter());
     let mut out = Vec::new();
     for &(n, exposes) in calls {
@@ -224,69 +226,72 @@ fn verifier(name: &str) -> Vec<u8> {
     std::fs::read(&at).unwrap_or_else(|e| panic!("{}: {e} (scripts/emit-all panzk/verifier)", at.display()))
 }
 
-/// One book, Lean's `TransparentMachine.machineBook`, accepts proofs in two rooms, each by its room's descriptor, the opening with
-/// it: other programs, transcripts, folds and trees. It returns where the descriptor's name and the statement are. It does not
-/// accept when a word of anything it reads is changed.
+/// The descriptor emitted for the shape `name`.
+pub(crate) fn descriptor(name: &str) -> Descriptor {
+    Descriptor::from_bytes(&verifier(&format!("{name}/verifier.desc"))).unwrap()
+}
+
+/// The one verifier, Lean's `TransparentMachine.machineBook`, accepts `p` by the descriptor of the shape `name`, the opening with it,
+/// and returns where the descriptor's name and the statement are. It does not accept when a word of anything it reads is changed.
+pub(crate) fn one_verifier_takes(name: &str, p: &LastWireProof) {
+    let book = SemVmProgram::from_lean_book_bytes(&verifier("verifier.sembook")).unwrap();
+    let descriptor = descriptor(name);
+    let block = descriptor.main_block(&p.streams().unwrap()).unwrap();
+    let run = |heap: Vec<u64>| book.execute(0, 0, 0, 1 << 40, [0; 4], heap);
+    let exec = run(block.clone()).unwrap();
+    for (r, lanes) in book.regions().iter().zip(&exec.activation_counts) {
+        println!("{name} {:<20} {lanes:>6} lanes of {:>4} words, {:>3} reads", r.name, r.system.word_count, r.arena_ports.len());
+    }
+    println!("{name}: a descriptor of {} words, a heap of {}", descriptor.words().len(), block.len());
+    assert_eq!(exec.statement.outcome, SemOutcome::Ok, "{name}");
+    let out = 2 * exec.statement.ret0 as usize;
+    assert_eq!(block[out..out + DIGEST_WORDS], descriptor.digest());
+    // The statement follows the name: the roots, the run's words, the arguments and the outputs.
+    let s = &p.statement;
+    let said = &block[out + DIGEST_WORDS..];
+    assert_eq!((&said[4..8], &said[11..15]), (&s.pre_root[..], &s.settled_root[..]));
+    assert_eq!(said[15..15 + s.args.len()], s.args[..]);
+    assert_eq!(said[15 + s.args.len()..][..s.outs.len()], s.outs[..]);
+
+    let head = |i: usize| block[i] as usize;
+    for (what, at) in [
+        ("a call", head(2) + 3),
+        ("the header", head(4) + 20),
+        ("a message", head(4) + 900),
+        ("a drawn word", head(5) + 40),
+        ("an export", head(10) + 2),
+        ("a tree's block", head(13) + 5),
+        ("a digest", head(13) + 11),
+        ("a column", head(15) + 7),
+        ("a register", 2 * head(8) + 4 * 9),
+        ("a gate", 2 * block[2 * head(6) + 8 + 2] as usize + 5),
+        ("the name", out + 1),
+        ("the statement", out + DIGEST_WORDS + 5),
+    ] {
+        let mut changed = block.clone();
+        changed[at] ^= 1 << 3;
+        assert!(!matches!(run(changed), Ok(e) if e.statement.outcome == SemOutcome::Ok), "{name}: {what} was changed");
+    }
+}
+
+/// One book takes proofs in two rooms, each by its room's descriptor: other programs, transcripts, folds and trees.
 #[test]
 fn one_verifier_reads_the_shape_of_its_proof() {
-    use crate::sem_vm::SemOutcome;
-    use crate::verifier_machine::{DIGEST_WORDS, Descriptor};
-    let book = SemVmProgram::from_lean_book_bytes(&verifier("verifier.sembook")).unwrap();
-    let mut names = Vec::new();
     for (name, n) in [("small", 1), ("large", 10)] {
         let (p, _) = batch(n).prove_last_wire(LastOpening::ROOM, &room(name).counts().unwrap(), [7; 32]).unwrap();
-        let descriptor = Descriptor::from_bytes(&verifier(&format!("{name}/verifier.desc"))).unwrap();
-        let block = descriptor.main_block(&p.streams().unwrap()).unwrap();
-        let run = |heap: Vec<u64>| book.execute(0, 0, 0, 1 << 40, [0; 4], heap);
-        let exec = run(block.clone()).unwrap();
-        for (r, lanes) in book.regions().iter().zip(&exec.activation_counts) {
-            println!("{name} {:<20} {lanes:>6} lanes of {:>4} words, {:>3} reads", r.name, r.system.word_count, r.arena_ports.len());
-        }
-        println!("{name}: a descriptor of {} words, a heap of {}", descriptor.words().len(), block.len());
-        assert_eq!(exec.statement.outcome, SemOutcome::Ok, "{name}");
-        let out = 2 * exec.statement.ret0 as usize;
-        assert_eq!(block[out..out + DIGEST_WORDS], descriptor.digest());
-        // The statement follows the name: the roots, the run's words, the arguments and the outputs.
-        let s = &p.statement;
-        let said = &block[out + DIGEST_WORDS..];
-        assert_eq!((&said[4..8], &said[11..15]), (&s.pre_root[..], &s.settled_root[..]));
-        assert_eq!(said[15..15 + s.args.len()], s.args[..]);
-        assert_eq!(said[15 + s.args.len()..][..s.outs.len()], s.outs[..]);
-        names.push(descriptor.digest());
-
-        let head = |i: usize| block[i] as usize;
-        for (what, at) in [
-            ("a call", head(2) + 3),
-            ("the header", head(4) + 20),
-            ("a message", head(4) + 900),
-            ("a drawn word", head(5) + 40),
-            ("an export", head(10) + 2),
-            ("a tree's block", head(13) + 5),
-            ("a digest", head(13) + 11),
-            ("a column", head(15) + 7),
-            ("a register", 2 * head(8) + 4 * 9),
-            ("a gate", 2 * block[2 * head(6) + 8 + 2] as usize + 5),
-            ("the name", out + 1),
-            ("the statement", out + DIGEST_WORDS + 5),
-        ] {
-            let mut changed = block.clone();
-            changed[at] ^= 1 << 3;
-            assert!(!matches!(run(changed), Ok(e) if e.statement.outcome == SemOutcome::Ok), "{name}: {what} was changed");
-        }
+        one_verifier_takes(name, &p);
     }
-    assert_ne!(names[0], names[1]);
+    assert_ne!(descriptor("small").digest(), descriptor("large").digest());
 }
 
 /// What it costs to prove that the verifier accepted a proof, transparent, and what the proof is.
 #[test]
 #[ignore = "a measurement; prints"]
 fn what_a_verified_proof_costs() {
-    use crate::verifier_machine::Descriptor;
     let name = std::env::var("VERIFIER_ROOM").unwrap_or("large".into());
     let book = SemVmProgram::from_lean_book_bytes(&verifier("verifier.sembook")).unwrap();
     let (p, _) = batch(if name == "small" { 1 } else { 10 }).prove_last_wire(LastOpening::ROOM, &room(&name).counts().unwrap(), [7; 32]).unwrap();
-    let descriptor = Descriptor::from_bytes(&verifier(&format!("{name}/verifier.desc"))).unwrap();
-    let block = descriptor.main_block(&p.streams().unwrap()).unwrap();
+    let block = descriptor(&name).main_block(&p.streams().unwrap()).unwrap();
     let exec = book.execute(0, 0, 0, 1 << 40, [0; 4], block).unwrap();
     let table = book.assemble_plain_table(&exec, false).unwrap();
     println!("{name}: committed {} bits, a table of 2^{}", table.layout.committed_data_bits(), table.layout.committed_vars());

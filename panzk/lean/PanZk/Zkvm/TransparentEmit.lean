@@ -3,6 +3,7 @@ import PanZk.Zkvm.TransparentReplay
 import PanZk.Zkvm.TransparentClosing
 import PanZk.Zkvm.TransparentLinks
 import PanZk.Zkvm.TransparentMults
+import PanZk.Zkvm.TransparentIntMul
 import PanZk.Zkvm.TransparentFlow
 import PanZk.Zkvm.TransparentWords
 import PanZk.Zkvm.TransparentHash
@@ -137,7 +138,7 @@ def families (F : ChallengeField) : List (String × Family F) :=
     ("ragged_word_and", TransparentWords.raggedFamily),
     ("sponge", TransparentHash.spongeFamily), ("perm", TransparentHash.permFamily),
     ("aligned_link", TransparentHash.alignedFamily), ("wiring", TransparentWiring.family),
-    ("field", TransparentMults.family)]
+    ("field", TransparentMults.family), ("intmul", TransparentIntMul.family)]
 
 variable {F : ChallengeField}
 

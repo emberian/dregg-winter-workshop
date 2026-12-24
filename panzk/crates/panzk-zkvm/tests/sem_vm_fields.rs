@@ -121,6 +121,42 @@ fn field_rows_over_gf192() {
     assert!(matches!(&out, Err(SemVmError::Rejected { coprocessor, .. }) if coprocessor == "field"), "{out:?}");
 }
 
+/// A run of the book of dynamic calls, two of whose handlers do arithmetic, one of them a product of integers.
+fn dispatch() -> (SemVmProgram, SemExecution) {
+    let prog = SemVmProgram::embedded_dynamic_dispatch_book().unwrap();
+    // Cells: none, the calls `(handler, argument)` and the list of them.
+    let arena = vec![0, 0, 2, 0x1_0000_0003, 1, 0, 1, 55, 3, 2];
+    let exec = prog.execute(0, 0x9999_AAAA, 4, 50, [3, 4, 5, 6], arena).unwrap();
+    assert_eq!(exec.statement.outcome, SemOutcome::Ok);
+    (prog, exec)
+}
+
+/// Integer products over `GF(2^192)`: the proof, sent through its bytes, verifies, and the multiplier's verifier refuses a table in which
+/// any word of a product's row is changed.
+#[test]
+fn integer_products_over_gf192() {
+    let (prog, exec) = dispatch();
+    let policy = || SemBinPcsPolicy::new(BinTarget::Everyday80, dsig_binfield::Destination::Offchain).over::<BinExt192>();
+    let p = prog.prove(&exec, &SemProveOptions::new(policy(), [0x37; 32])).unwrap();
+    let p = SemVmBinPcsProof::<BinExt192>::decode(&p.to_bytes()).unwrap();
+    assert!(p.inner.intmul.is_some());
+    prog.verify(&exec.statement, &p, &policy()).unwrap();
+
+    let table = prog.assemble_plain_table(&exec, false).unwrap();
+    let rows = table.layout.word_range(table.layout.id("intmul").unwrap());
+    let row = rows.clone().step_by(4).find(|r| table.words[*r] != 0 && table.words[r + 1] != 0).expect("a product of two values");
+    for (k, bit) in [(0, 0), (1, 33), (2, 7), (3, 63)] {
+        let mut table = prog.assemble_plain_table(&exec, false).unwrap();
+        table.words[row + k] ^= 1 << bit;
+        // With debug assertions the multiplier's prover runs its verifier, which refuses the rows there.
+        let refused = match prog.prove(SemProveInput::PlainTable { statement: &exec.statement, table }, &SemProveOptions::new(policy(), [0x38; 32])) {
+            Ok(p) => matches!(prog.verify(&exec.statement, &p, &policy()), Err(SemVmError::Rejected { coprocessor, .. }) if coprocessor == "intmul"),
+            Err(e) => matches!(&e, SemVmError::Prove(why) if why == "intmul: Coprocessor(Rejected)"),
+        };
+        assert!(refused, "word {k}");
+    }
+}
+
 /// Prove a table with one bit of `word` of `lane` flipped, and return the coprocessor that rejects it.
 fn rejected_by(prog: &SemVmProgram, exec: &SemExecution, lane: usize, word: usize, bit: usize) -> String {
     let mut tbl = prog.assemble_plain_table(exec, false).unwrap();

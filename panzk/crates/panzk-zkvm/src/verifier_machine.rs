@@ -17,6 +17,8 @@ const MAGIC: u64 = 0x5356_4431_0000_0000;
 /// Words of a descriptor's block, and of a register's two cells.
 const BLOCK: usize = 16;
 const REGISTER: usize = 4;
+/// Cells of a segment's record.
+const RECORD: usize = 4;
 /// The words of a descriptor's digest that the book states.
 pub const DIGEST_WORDS: usize = 4;
 /// The bit of a load's or a word check's address that says the word there is alone, or is equal to another of the block.
@@ -101,6 +103,21 @@ impl Descriptor {
     /// trees' sponges ([`crate::solana_squared::step::last_wire::LastWireProof::streams`]). The out record is the descriptor's
     /// name and the statement. What a row says of words that do not hold is left to the book.
     pub fn main_block(&self, streams: &[Vec<u64>; 4]) -> Result<Vec<u64>, SemVmError> {
+        self.lay_out(streams, |_, _| ())
+    }
+
+    /// The value of every check on these streams, zero where it holds, for each of the child's programs in their order: the header's, the
+    /// runs', the claim batch's and the opening's.
+    #[cfg(test)]
+    pub(crate) fn checks(&self, streams: &[Vec<u64>; 4]) -> Result<Vec<Vec<BinExt192>>, SemVmError> {
+        // The first record is of the ties, which are no program.
+        let mut out = vec![Vec::new(); (self.head(head::SEGS + 1) - self.head(head::SEGS)) / RECORD - 1];
+        self.lay_out(streams, |record, x| out[record - 1].push(x))?;
+        Ok(out)
+    }
+
+    /// [`Self::main_block`], telling `check` each check's value and the number of its segment's record.
+    fn lay_out(&self, streams: &[Vec<u64>; 4], check: impl FnMut(usize, BinExt192)) -> Result<Vec<u64>, SemVmError> {
         let mut m = self.words.clone();
         m.resize(self.block_words(), 0);
         for (i, stream) in [head::ABSORBED, head::DRAWN, head::EXPORTS, head::TREES].into_iter().zip(streams) {
@@ -119,13 +136,13 @@ impl Descriptor {
         }
         let out = 2 * self.head(head::OUT);
         m[out..out + DIGEST_WORDS].copy_from_slice(&self.digest());
-        self.fill(&mut m)?;
+        self.fill(&mut m, check)?;
         Ok(m)
     }
 
     /// Run the descriptor's segments: each one's loads, then its gates. The first segment's word checks give the packed values
     /// and the out record their words.
-    fn fill(&self, m: &mut [u64]) -> Result<(), SemVmError> {
+    fn fill(&self, m: &mut [u64], mut check: impl FnMut(usize, BinExt192)) -> Result<(), SemVmError> {
         let segs = self.head(head::SEGS)..self.head(head::SEGS + 1);
         let made = self.head(head::PACKS)..2 * self.head(head::FILE);
         for i in m[2 * segs.start + 4] as usize..m[2 * segs.start + 5] as usize {
@@ -136,7 +153,7 @@ impl Descriptor {
             }
         }
         let mut file = 2 * self.head(head::FILE);
-        for s in segs.step_by(4) {
+        for (record, s) in segs.step_by(RECORD).enumerate() {
             let r: [usize; 4] = [0, 1, 2, 3].map(|i| 2 * m[2 * s + i] as usize);
             let mut next = file;
             let mut set = |m: &mut [u64], x: BinExt192| -> Result<(), SemVmError> {
@@ -165,7 +182,9 @@ impl Descriptor {
                 if s {
                     x += y;
                 }
-                if !z {
+                if z {
+                    check(record, x);
+                } else {
                     set(m, x)?;
                 }
             }

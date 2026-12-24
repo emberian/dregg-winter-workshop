@@ -464,4 +464,4 @@ impl Schedule {
 
 #[cfg(test)]
 #[path = "last_wire_tests.rs"]
-mod tests;
+pub(crate) mod tests;
