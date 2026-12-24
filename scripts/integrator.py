@@ -68,7 +68,8 @@ TREES = ROOT / "trees"                               # a batch's tree for each b
 FLOOR_GB = 10 if FORGE else 30                       # no step starts with less free on /
 BUILD_FLOOR_GB = 10 if FORGE else 40                 # nor a build of tests: hbox's last gigabytes are for the emission and other lanes
 LIGHT_JOBS, LIGHT_S, MERGED_S = 5 if FORGE else 4, 300, 240 if FORGE else 1500      # one gate's limit; of one executable for all its gates
-MEM_SUM = 10 if FORGE else 48                        # GB: the most one light run may have; forge has other tenants
+MEM_SUM = 5 if FORGE else 48                         # GB: the most one light run may have; on forge a gate that needs more goes to hbox (`elsewhere`)
+ASKED_GB = 10                                        # and a lane's request, which nothing else can run
 PART = 20                                            # gates of one executable in one run
 # GB: what the light runs beside each other needed last time, together. Not on forge: there each start asks the machine itself (step_once), and a run
 # that held its share while it waited for room kept every smaller one out, with 14 GB free.
@@ -76,6 +77,8 @@ MEM_CHARGE = 1000 if FORGE else 48
 SLICE = "dwwinteg.slice"
 FORGE_SLOW_GB = 5                                    # the most a slow gate may have there, for it runs beside the batches: one with 6 GB kept a build waiting for ten minutes
 FORGE_LEAVE_GB = 8                                   # what stays free on forge, a shared machine with public services, whatever runs here
+FORGE_HAS_GB = 13                                    # what it has when nothing of this loop runs, a little less. A run that waited for 14 could not begin,
+                                                     # and until 2026-12-24 every one that had passed 3 GB did: it stood in line until its batch was over
 BATCH_S = 480                                        # a batch that has tested for so long, and as long as it was built, gives way to the newest commit
 BUILD_MEM, BUILD_JOBS = ("11G", 6) if FORGE else ("48G", 14)
 SLOW_S = 90                                          # a light gate that took longer leaves the batches
@@ -355,7 +358,7 @@ def step_once(who, name, cmd, logf, mem, limit, cwd, env, slot, jobs, weight, un
         while True:
             with STARTING:
                 STARTED[:] = [x for x in STARTED if time.time() - x[0] < 30]
-                avail, want = available_gb() - sum(gb for _, gb, _ in STARTED), FORGE_LEAVE_GB + own + more
+                avail, want = available_gb() - sum(gb for _, gb, _ in STARTED), min(FORGE_HAS_GB, FORGE_LEAVE_GB + own + more)
                 top = who in ("batch", "requests")
                 asked = top or getattr(PRESSING, "on", False)
                 if avail >= want and (top or own <= SMALL_GB or not ahead(AHEAD.get(unit, (time.time(),))[0] if asked else None)) and (who != "tests" or len(LIGHT) < LIGHT_JOBS):
@@ -1610,7 +1613,7 @@ def lagging(g, res, behind):
 
 def likely(gs):
     """MiB that one run of these gates will take: the most that the last run of one of them did."""
-    return max([S["need"].get(g["id"], 0) if len(gs) == 1 else 0 for g in gs] + [S["gates"].get(g["id"], {}).get("peak") or 0 for g in gs]) or 2300
+    return max([S["need"].get(g["id"], 0) if len(gs) == 1 else 0 for g in gs] + [S["gates"].get(g["id"], {}).get("took") or S["gates"].get(g["id"], {}).get("peak") or 0 for g in gs]) or 2300
 
 
 def in_turn(work, one, workers, fits):
@@ -1652,7 +1655,7 @@ def room_for(gs):
         with STARTING:
             if gb > SMALL_GB and ahead() or len(LIGHT) >= LIGHT_JOBS:
                 return False
-            if available_gb() - sum(x for at, x, _ in STARTED if time.time() - at < 30) < FORGE_LEAVE_GB + min(6, gb):
+            if available_gb() - sum(x for at, x, _ in STARTED if time.time() - at < 30) < min(FORGE_HAS_GB, FORGE_LEAVE_GB + gb):
                 return False
     return MEMORY.free >= gb
 
@@ -1835,7 +1838,7 @@ def record(g, res, commit, batch, exesha, seq, begun=None):
         bad = res["status"] != "green"
         keep = bad and old.get("status", "green") != "green"
         S["gates"][g["id"]] = {"line": g["line"], "lane": g["lane"], "commit": commit, "batch": batch, "exe": exesha, "seq": seq,
-                               "slow": old.get("slow", False), "queued": False,
+                               "slow": old.get("slow", False), "queued": False, "took": res.get("peak") or old.get("took") or old.get("peak") or 0,      # known also while it does not compile
                                "since": old.get("since", commit) if keep else commit,
                                "sincebatch": old.get("sincebatch", batch) if keep else batch, "ranat": time.time(), "begun": begun or 0, "older": g.get("older", ""), **res}
         if not bad:
@@ -2343,7 +2346,7 @@ def answer(j, lg, view):
     exes = [str(HEAVY_BINS / j["own"] / Path(x).name) for x in j["exes"]]
     try:
         # Beside the sum of the batch's runs (MEMORY): it neither waits for them nor they for it. The slice bounds both.
-        res = run_gate(GATE / "src", j, exes, f"{MEM_SUM}G", HEAVY_S // 6, lg, "requests", 4, HEAVY_BINS / j["own"] / "sbf", view,
+        res = run_gate(GATE / "src", j, exes, f"{ASKED_GB if FORGE else MEM_SUM}G", HEAVY_S // 6, lg, "requests", 4, HEAVY_BINS / j["own"] / "sbf", view,
                        asked_gb(j, gate_rows(GATE / "src", asked=False)))
         if j["behind"] and res["status"] != "green":
             res["note"] = f"(on artifacts of {j['behind'][:9]}) " + res["note"]
