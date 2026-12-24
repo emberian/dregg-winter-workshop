@@ -2686,9 +2686,9 @@ def run():
 # ---------------------------------------------------------------------------------------------
 HOME = Path(os.path.expanduser("~"))
 ST = HOME / ".dww-xbus/integrator"
-ME = "opus-integration-cycle-3"
+ME = "opus-integration-cycle-4"
 STILL_S = 3600                                       # without a finished batch while main moves: said on the bus, once in as long
-NAMES = ("integrator", ME, "opus-integration-cycle-2", "opus-integration-cycle", "opus-batch-integrator")      # what lanes write to
+NAMES = ("integrator", ME, "opus-integration-cycle-3", "opus-integration-cycle-2", "opus-integration-cycle", "opus-batch-integrator")      # what lanes write to
 
 
 def ssh(host, cmd, inp=None, timeout=120):
