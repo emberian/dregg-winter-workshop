@@ -163,5 +163,24 @@ Set `onion_bind_addr` and `onion_key_file` in the node's file; it needs both or 
 
 ## Upgrade
 
-* **The nodes**: replace the binary and restart. Nodes go on from their logs.
-* **The vault program**: deploy again under the same program key. The sealed key stays good while the layout of the check does. If a change moves the vault's own layout, open a new vault: balances do not carry over.
+A network keeps its ledger for life. The ledger's name, which every account's owner signs, has the digest of the **step book** in it: the program that says what a batch may do. A build with another book makes another ledger of the same vault. Its proofs settle nothing there, and its nodes would refuse every signature that wallets make for the network. So ask the new binary before you stop the old one:
+
+```sh
+<new>/solana-squared check --config <dir>/sequencer.toml
+<new>/solana-squared check --config <dir>/prover-0.toml     # makes a proof, to compare its key with the vault's
+```
+
+`FAIL another ledger than the network's` names both ledgers, and `FAIL another key than the vault's` both keys. A node, a prover, the faucet and `localnet up` compare the same at their start and do not begin where it differs. A node also ends when the vault on Solana turns out to be opened for another ledger. No flag turns this off.
+
+**Where `check` finds nothing: replace the binary and restart.** Nodes go on from their logs.
+
+**Where it names another ledger or key, and you want only a fix**, build the fix on the network's own commit: check that commit out, apply the fix, run `scripts/emit-all` there, and build. The books, the room's verifier (`SSQ_L1_DIR`) and the binary have to be of that one tree. Write down which commit a network was made with, beside its keys.
+
+**Where you want the new book, that is a new network.** Nothing moves a vault to another book: its state, its sealed key and its accounts' signatures are the old one's. The two run side by side until everybody has moved:
+
+1. `keygen` into a new directory with the new build, and `bootstrap`. The new vault may be under the same vault program, if that program is the one the new build is for, and otherwise under a program address of its own. Walk it with `journey`.
+2. Show both at the front: the new one first, the old one under `[[also]]`. Each has nodes, faucet and explorer of its own build. Close the old one's faucet, and say until when its operator settles.
+3. Everybody withdraws from the old ledger to their address on Solana, and deposits in the new one. A name, a note or a contract does not come along: its holder makes it again.
+4. Keep the old nodes running until `held_lamports` in the old `/status` is what you expect to be left. After that stop its sequencer, and keep a light client. Once the lease and the wind time are over anybody freezes the vault, and who is left [leaves without the operator](monitoring.md).
+
+**The vault program**: deploy again under the same program key. The sealed key stays good while the layout of the check does. Every vault under that program changes with it, so do this only for a program that the running nodes' commit can talk to. If a change moves the vault's own layout, open a new vault as above, under a new program address.

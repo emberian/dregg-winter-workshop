@@ -5,7 +5,8 @@
 //! own and nothing else: no log, no address, no L1 and no token. It asks the sequencer for a job over a connection it opens, proves, and
 //! sends the proof back:
 //!
-//! * `GET /v1/prover/lease?wait_ms=N` answers `{"ok": Lease}`, at once when there is a job and otherwise within `N` ms ([`MOST_WAIT`] at most);
+//! * `GET /v1/prover/lease?wait_ms=N&book=B` answers `{"ok": Lease}`, at once when there is a job and otherwise within `N` ms ([`MOST_WAIT`] at most). `B` is the
+//!   digest of the prover's step book in hex: a prover of another book makes no proof of this ledger, and gets no job but an error that names both;
 //! * `POST /v1/prover/submit` takes a [`ProverOutput`] and answers `{"ok": …}` when the proof is accepted, or `{"error": …}` with what is wrong with it.
 //!
 //! A job is leased, and a prover that is gone loses it to the next that asks when the lease is over. Asking again does not make a lease longer.
@@ -23,6 +24,7 @@ use dsig_field::keccak::digest50_framed;
 use ed25519_dalek::{Signer as _, SigningKey};
 use panzk_zkvm::solana_squared::operator::signed_by;
 use panzk_zkvm::solana_squared::step::l1::ROOMS;
+use panzk_zkvm::solana_squared::step::step_book;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -184,7 +186,7 @@ impl Outside {
 
     /// Ask for a job. An error is of the connection or of who this is.
     pub fn lease(&self, wait: Duration) -> Result<Lease, String> {
-        serde_json::from_value(self.ask("GET", &format!("{LEASE_PATH}?wait_ms={}", wait.as_millis()), &[])?).map_err(|e| e.to_string())
+        serde_json::from_value(self.ask("GET", &format!("{LEASE_PATH}?wait_ms={}&book={}", wait.as_millis(), hex::encode(step_book().book_digest())), &[])?).map_err(|e| e.to_string())
     }
 
     pub fn submit(&self, output: &ProverOutput) -> Result<(), String> {

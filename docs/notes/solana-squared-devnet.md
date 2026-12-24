@@ -115,6 +115,8 @@ while the program stays what it is. The page says all of this.
 ## Look after it
 
 * **Restart**: `localnet down`, then `up --on-cluster`. Nodes go on from their logs, and a settlement goes on from what L1 has of it.
+* **Another build**: `solana-squared check --config <dir>/sequencer.toml` with it first. A build whose step book is another makes another ledger of this vault, and does not start: [what to do then](../guide/operating.md#upgrade).
+  A fix for this network is built on the commit that the network was made with.
 * **Upgrade the program**: step 1 again with the same program key. A vault's sealed key stays good while the check's layout does. If a change moves the
   vault's own layout, the ledger's state or the manifest, make a new vault under a program address of its own: the old network goes on beside it until the new one has passed step 5. `program deploy` refuses a program that
   calls what the cluster does not have yet, before it costs anything.

@@ -323,13 +323,43 @@ impl NetworkManifest {
         if self.producers.is_some() { Ok([0; HANDOFF_BODY]) } else { Ok(self.handoff()?.body()) }
     }
 
+    /// The network's ledger. A ledger's name has the digest of its step book in it, so a program with another book makes another ledger of the same vault: one that
+    /// L1 settles no batch of, or, where a committee vouches for the batches, one that has nobody's signatures. This program then has no business here, and whatever
+    /// signs, proves or tells a wallet the ledger's name begins by asking this.
     pub fn step_chain(&self) -> Result<StepChain, String> {
+        let chain = self.chain_here()?;
+        let ([digest, instance], named) = (Self::names_of(&chain), [&self.chain_digest_hex, &self.step_instance_hex].map(|s| s.trim().to_ascii_lowercase()));
+        if named != [&digest[..], &instance[..]] {
+            return Err(format!(
+                "another ledger than the network's: of its vault, profile and programs this program makes the instance {instance} (chain {digest}), and the manifest names {} (chain {}). \
+                 This program's step book is {}. A network keeps the book it began with: run it with a build of its own commit (docs/guide/operating.md, Upgrade)",
+                named[1],
+                named[0],
+                hex::encode(step::step_book().book_digest()),
+            ));
+        }
+        Ok(chain)
+    }
+
+    /// Name the ledger that this program makes of the vault, the profile and the programs: for a network that begins.
+    pub(crate) fn name_ledger(&mut self) -> Result<StepChain, String> {
+        let chain = self.chain_here()?;
+        [self.chain_digest_hex, self.step_instance_hex] = Self::names_of(&chain);
+        Ok(chain)
+    }
+
+    fn chain_here(&self) -> Result<StepChain, String> {
         Ok(StepChain {
             id: solana_key(&self.vault_address()?),
             profile: self.bin_profile(),
             solana: self.solana_chain()?.map(|c| c.digest()),
             floors: None,
         })
+    }
+
+    /// `chain_digest_hex` and `step_instance_hex` of `chain`.
+    fn names_of(chain: &StepChain) -> [String; 2] {
+        [hex::encode(chain.digest()), hex::encode(&wide(&chain.instance())[..32])]
     }
 
     /// The configuration by which the ledger runs Solana programs; `None` when the manifest names none.

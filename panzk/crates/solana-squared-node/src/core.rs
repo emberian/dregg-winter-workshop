@@ -361,6 +361,8 @@ fn keep<T>(m: &mut BTreeMap<u64, T>, seq: u64, v: T) {
 
 struct Common {
     manifest: NetworkManifest,
+    /// What the vault has to have been opened for ([`crate::l1::execution_name`]).
+    execution: [u8; 32],
     env: Env,
     /// The committee whose numbers this node works on, and the one before.
     com: Committee,
@@ -1204,6 +1206,8 @@ pub struct NodeCore {
 impl NodeCore {
     /// Open or recover a `NodeCore` instance from its `RoleConfig` (replaying its disk [`Wal`]) and `NetworkManifest`.
     pub fn open(cfg: &RoleConfig, manifest: &NetworkManifest) -> Result<Self, String> {
+        // Before the log is touched: what is in it is of the network's ledger.
+        manifest.step_chain()?;
         let (wal, records) = Wal::open(&cfg.wal_dir).map_err(|e| e.to_string())?;
         let replay = ReplayState::from_records(&records);
         let key = || load_ed25519_signing_key(cfg.secret_key_file.as_ref().ok_or("this role needs secret_key_file")?);
@@ -1235,6 +1239,7 @@ impl NodeCore {
             told: BTreeMap::new(),
             dir: cfg.wal_dir.clone(),
             manifest: manifest.clone(),
+            execution: crate::l1::execution_name(manifest)?,
             env,
             com,
             slots,
@@ -1316,6 +1321,8 @@ impl NodeCore {
                 Ok(out)
             }
             NodeIn::L1Observed(l1) => {
+                // No header is signed before L1 was seen, so none is for a vault that is another ledger's.
+                crate::l1::is_opened_for(&c.execution, &l1)?;
                 c.l1_slot = c.l1_slot.max(l1.slot);
                 // An observation that another one overtook says nothing new.
                 if c.l1.as_ref().is_some_and(|old| (l1.slot, l1.seq) < (old.slot, old.seq)) {
@@ -1634,6 +1641,25 @@ pub fn l1_key(manifest: &NetworkManifest, name: &str) -> Result<[Vec<u64>; 2], S
     Ok([proof.key(&programs).map_err(why)?, programs.book])
 }
 
+/// That proofs made here are of the key that the vault takes them under, where it takes proofs. It makes one to know.
+pub fn proves_for(manifest: &NetworkManifest) -> Result<(), String> {
+    let L1ExecutionKind::L1ZkProof { room, .. } = &manifest.execution else { return Ok(()) };
+    manifest.step_chain()?;
+    is_key_of(room, &l1_key(manifest, crate::l1::room_name(room))?[0])
+}
+
+/// That `key` is the one that `room`, `<room>:<the key's digest in hex>`, names. A room without one is of no vault.
+fn is_key_of(room: &str, key: &[u64]) -> Result<(), String> {
+    let (Some((name, named)), here) = (room.split_once(':'), hex::encode(crate::l1::sealed_key_digest(key))) else { return Ok(()) };
+    if named.eq_ignore_ascii_case(&here) {
+        return Ok(());
+    }
+    Err(format!(
+        "another key than the vault's: this program's proofs in the room {name} are of the key {here}, and the vault takes them under {named}. \
+         Prove with a build of the network's own commit (docs/guide/operating.md, Upgrade)"
+    ))
+}
+
 fn l1_opening(profile: BinZkProfile, room: &str) -> Opening1 {
     if profile == BinZkProfile::Everyday80 { Opening1::EVERYDAY } else { Opening1::of_room(room) }
 }
@@ -1702,12 +1728,14 @@ pub fn execute_prover_job(job: &ProverJob, profile: BinZkProfile, prover_id: u32
             let (counts, programs) = (room(crate::l1::room_name(room_name))?, room_programs(crate::l1::room_name(room_name))?);
             let seed = l1_seed(&[room_name.as_bytes(), tape_wire_hex.as_bytes()]);
             let p = on_device(gpu, || tape.prove_l1(l1_opening(profile, crate::l1::room_name(room_name)), &counts, seed))?.map_err(why)?;
+            let vk_words = p.key(&programs).map_err(why)?;
+            is_key_of(room_name, &vk_words)?;
             Ok(ProverOutput::L1TransparentSpan {
                 job_id: *job_id,
                 prover_id,
                 first_seq: *first_seq,
                 last_seq: *last_seq,
-                vk_words: p.key(&programs).map_err(why)?,
+                vk_words,
                 book_words: programs.book,
                 proof_words: p.words().map_err(why)?,
                 post_root: tape.post,
@@ -1720,12 +1748,14 @@ pub fn execute_prover_job(job: &ProverJob, profile: BinZkProfile, prover_id: u32
             let seed = l1_seed(&[room_name.as_bytes(), machine::bytes(inst), machine::bytes(pre_root), &data]);
             let made = on_device(gpu, || prove_published_da_l1(inst, pre_root, &data, l1_opening(profile, crate::l1::room_name(room_name)), &counts, seed))?;
             let p = made.map_err(why)?;
+            let vk_words = p.key(&programs).map_err(why)?;
+            is_key_of(room_name, &vk_words)?;
             Ok(ProverOutput::L1TransparentSpan {
                 job_id: *job_id,
                 prover_id,
                 first_seq: *seq,
                 last_seq: *seq,
-                vk_words: p.key(&programs).map_err(why)?,
+                vk_words,
                 book_words: programs.book,
                 proof_words: p.words().map_err(why)?,
                 post_root: p.statement.settled_root,

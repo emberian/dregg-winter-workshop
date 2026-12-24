@@ -26,7 +26,7 @@ use solana_signer::Signer as _;
 
 use crate::book::{PLAIN, accounts_of, flows_of};
 use crate::config::{NetworkManifest, RoleConfig, RoleKind, decode_hex_exact, load_ed25519_signing_key, load_secret_32, load_solana_keypair};
-use crate::l1::{L1Action, L1Adapter as _, L1Rpc as _, SolanaRpcL1Client, execution_name};
+use crate::l1::{L1Action, L1Adapter as _, L1Rpc as _, SolanaRpcL1Client, execution_name, is_opened_for};
 use crate::wal::{Wal, WalRecord};
 
 #[derive(Debug, Subcommand)]
@@ -327,6 +327,9 @@ pub fn check(config: &Path, offline: bool) -> Vec<(Found, String)> {
         }
     };
     say(network(&m));
+    if c.role == RoleKind::Prover {
+        say(crate::core::proves_for(&m).map(|()| "its proofs are of the vault's key, if the vault takes proofs".into()));
+    }
     say(keys(&c, &m));
     say(log(&c));
     let addr = c.bind_addr.parse::<SocketAddr>().map_err(|_| format!("bind_addr {:?} is not <ip>:<port>", c.bind_addr));
@@ -356,10 +359,7 @@ pub fn check(config: &Path, offline: bool) -> Vec<(Found, String)> {
 fn network(m: &NetworkManifest) -> Result<String, String> {
     let h = m.handoff()?;
     Committee::new(h, &m.member_pubkeys()?, m.ticket_bits, &m.member_registrations()?).map_err(|e| format!("the committee: {e:?}"))?;
-    let chain = m.step_chain()?;
-    if m.chain_digest_hex != hex::encode(chain.digest()) || m.step_instance_hex != hex::encode(&wide(&chain.instance())[..32]) {
-        return Err("chain_digest_hex and step_instance_hex are of another vault, profile or list of programs".into());
-    }
+    m.step_chain()?;
     if h.instance != m.vault_address()? {
         return Err("the committee's handoff is for another vault".into());
     }
@@ -429,8 +429,8 @@ fn on_l1(c: &RoleConfig, m: &NetworkManifest) -> Vec<(Found, String)> {
         Err(e) => return vec![(Found::Bad, format!("L1 at {}: {e}", m.l1_rpc_url))],
     };
     let mut out = vec![(Found::Good, format!("L1 at {}: slot {}, the vault is at batch {}", m.l1_rpc_url, s.slot, s.seq))];
-    if execution_name(m) != Ok(s.execution) {
-        out.push((Found::Bad, "the vault asks something else of a batch than the manifest's `execution`".into()));
+    if let Err(e) = execution_name(m).and_then(|name| is_opened_for(&name, &s)) {
+        out.push((Found::Bad, e));
     }
     if !s.roster.to_handoff().is_ok_and(|h| m.is_with(&h)) {
         out.push((Found::Bad, "the vault is with another committee than the manifest's".into()));
@@ -727,6 +727,6 @@ mod tests {
         // A manifest that somebody put another vault in.
         let m = NetworkManifest { vault_address_hex: "07".repeat(32), ..made.manifest };
         m.save(&made.network).unwrap();
-        assert!(bad(&check(&made.light_client, true))[0].contains("another vault"));
+        assert!(bad(&check(&made.light_client, true))[0].contains("another ledger"));
     }
 }

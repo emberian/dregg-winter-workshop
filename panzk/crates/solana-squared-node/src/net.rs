@@ -36,7 +36,7 @@ use hyper::header::{self, HeaderMap, HeaderValue};
 use hyper::service::service_fn;
 use hyper::{Method, Request, Response, StatusCode};
 use hyper_util::rt::{TokioIo, TokioTimer};
-use panzk_zkvm::solana_squared::step::Root;
+use panzk_zkvm::solana_squared::step::{Root, step_book};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::net::TcpListener;
@@ -224,11 +224,11 @@ fn settles(a: &L1Action) -> Option<u64> {
     }
 }
 
-/// Observe the vault every `every`, and after each thing that is done there. What the state machine submits is carried out beside that, one after another: a batch
+/// Observe the vault, which has to have been opened for `name`, every `every`, and after each thing that is done there. What the state machine submits is carried out beside that, one after another: a batch
 /// takes minutes to settle on a real cluster, and meanwhile deposits come in and leases end.
 fn l1_loop(
-    role: RoleKind, client: &SolanaRpcL1Client, every: Duration, actions: std_mpsc::Receiver<L1Action>, core: &mpsc::Sender<CoreCmd>, slot: &watch::Sender<u64>,
-    ws: &broadcast::Sender<WsEvent>, watch: &L1Watch,
+    role: RoleKind, client: &SolanaRpcL1Client, name: &[u8; 32], every: Duration, actions: std_mpsc::Receiver<L1Action>, core: &mpsc::Sender<CoreCmd>,
+    slot: &watch::Sender<u64>, ws: &broadcast::Sender<WsEvent>, watch: &L1Watch,
 ) {
     let (did, done) = std_mpsc::channel();
     std::thread::scope(|s| {
@@ -237,6 +237,12 @@ fn l1_loop(
         loop {
             match client.observe_vault() {
                 Ok(snap) => {
+                    // A vault is opened once, so this will not pass: the node ends.
+                    if let Err(e) = crate::l1::is_opened_for(name, &snap) {
+                        eprintln!("[{}] {e}", role.as_str());
+                        let _ = core.blocking_send(CoreCmd::Stop);
+                        return;
+                    }
                     watch.answered();
                     if down.take().is_some() {
                         eprintln!("[{}] L1 answers again", role.as_str());
@@ -805,6 +811,10 @@ impl Server {
 
     /// `GET` [`prove::LEASE_PATH`]: a job, as soon as there is one.
     async fn lease(&self, by: Asker, q: Option<&str>) -> Reply {
+        let (book, theirs) = (hex::encode(step_book().book_digest()), query(q, "book").unwrap_or("none that it names"));
+        if theirs != book {
+            return refuse(StatusCode::CONFLICT, &format!("this network's ledger is of the step book {book}, and the prover's program has {theirs}: prove with a build of the network's own commit"));
+        }
         let wait = query_num(q, "wait_ms").map_or(Duration::ZERO, Duration::from_millis).min(prove::MOST_WAIT);
         let (end, mut stop) = (Instant::now() + wait, self.stop.clone());
         loop {
@@ -1359,6 +1369,12 @@ impl Drop for Ended {
 /// Start a node. It serves when this returns.
 pub async fn spawn_daemon_with_shutdown(cfg: RoleConfig, manifest: NetworkManifest) -> Result<Daemon, String> {
     let role = cfg.role;
+    // Before anybody can reach it: that this program makes the network's ledger, and the proofs that its vault takes.
+    let name = crate::l1::execution_name(&manifest)?;
+    if role == RoleKind::Prover {
+        let m = manifest.clone();
+        tokio::task::spawn_blocking(move || crate::core::proves_for(&m)).await.map_err(|e| e.to_string())??;
+    }
     let listener = TcpListener::bind(&cfg.bind_addr).await.map_err(|e| format!("{}: {e}", cfg.bind_addr))?;
     let addr = listener.local_addr().map_err(|e| e.to_string())?;
     let onion = match (&cfg.onion_bind_addr, &cfg.onion_key_file) {
@@ -1445,7 +1461,7 @@ pub async fn spawn_daemon_with_shutdown(cfg: RoleConfig, manifest: NetworkManife
         match SolanaRpcL1Client::from_manifest(&l1_manifest, l1_cfg.payer_key_file.as_deref(), operator) {
             Ok(client) => {
                 let _ = made_tx.send(Ok(()));
-                l1_loop(role, &client, looks, l1_rx, &l1_core, &l1_slot, &l1_ws, &watching);
+                l1_loop(role, &client, &name, looks, l1_rx, &l1_core, &l1_slot, &l1_ws, &watching);
             }
             Err(e) => drop(made_tx.send(Err(e))),
         }

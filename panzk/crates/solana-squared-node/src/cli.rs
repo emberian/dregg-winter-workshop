@@ -1016,9 +1016,7 @@ pub fn generate_cluster_configs(o: &KeygenOptions) -> Result<GeneratedCluster, S
         slot_keys,
         producers,
     };
-    let chain = manifest.step_chain()?;
-    manifest.chain_digest_hex = hex::encode(chain.digest());
-    manifest.step_instance_hex = hex::encode(&wide(&chain.instance())[..32]);
+    let chain = manifest.name_ledger()?;
     // A vault can be frozen, and then an account leaves by its holder's word. A pool and a shielded account have no holder, so their lamports
     // would stay for good. L1 is shown no claim of theirs by a network either, so only a committee's begins with them, unless it is asked not to.
     let pool = (o.pool && o.execution == L1ExecutionKind::CommitteeFastPath).then_some(pool);
@@ -1524,6 +1522,8 @@ pub fn localnet_up(o: &LocalnetOptions) -> Result<LocalnetHandle, String> {
         })?;
     }
     let manifest = NetworkManifest::load(&network)?;
+    // Before anything runs: no node of this program would.
+    manifest.step_chain()?;
     let word = |p: &Path| p.to_string_lossy().into_owned();
     let process = |name: String, url: String, args: Vec<String>| LocalProcess { name, url, binary: binary.clone(), args };
     let mut processes = vec![];

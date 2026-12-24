@@ -540,6 +540,18 @@ pub fn execution_name(manifest: &NetworkManifest) -> Result<[u8; 32], String> {
     }
 }
 
+/// That the vault `on_l1` was opened under the [`execution_name`] `name`: for this ledger, and for proofs under this key, where it goes by more than its committee's word.
+pub fn is_opened_for(name: &[u8; 32], on_l1: &L1VaultSnapshot) -> Result<(), String> {
+    if on_l1.execution == *name {
+        return Ok(());
+    }
+    Err(format!(
+        "the vault on L1 is another ledger's: it was opened for {}, and this network's ledger, with the key of its proofs, is {} (zeros: a vault that takes its committee's word)",
+        hex::encode(on_l1.execution),
+        hex::encode(name)
+    ))
+}
+
 /// The Ed25519 precompile's instruction for signatures on messages. A message signed by several keys is carried once.
 pub fn ed25519_ix(signed: &[(Address, [u8; 64], Vec<u8>)]) -> Result<Instruction, String> {
     let start = 2 + 14 * signed.len();

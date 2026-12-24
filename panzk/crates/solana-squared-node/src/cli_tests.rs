@@ -67,6 +67,44 @@ fn committees_that_cannot_open_orders_are_refused() {
     assert_eq!(made.manifest.handoff().unwrap().quorum, 5);
 }
 
+/// A network's directory that a program with another step book made: what stands in its manifest is that book's name of the ledger. No node of this program begins there,
+/// whatever its role, and none leaves a log; nor does the faucet, and no wallet is told a name.
+#[test]
+fn a_program_with_another_book_does_not_begin_on_a_network() {
+    use dsig_field::keccak::digest50_framed as digest50;
+    let tmp = tempfile::tempdir().unwrap();
+    let made = generate_cluster_configs(&small(tmp.path().join("net"))).unwrap();
+    let mine = made.manifest.clone();
+    let (id, mut other) = (solana_key(&mine.vault_address().unwrap()), panzk_zkvm::solana_squared::step::step_book().book_digest().to_vec());
+    let instance = |book: &[u8]| hex::encode(&digest50(b"solana-squared.step-instance/v1", &[&id, book])[..32]);
+    assert_eq!(instance(&other), mine.step_instance_hex, "the name is of the vault and the book");
+    other[0] ^= 1;
+    let theirs = NetworkManifest { step_instance_hex: instance(&other), ..mine.clone() };
+    theirs.save(&made.network).unwrap();
+
+    let names_both = |e: String| assert!(e.contains("another ledger") && e.contains(&mine.step_instance_hex) && e.contains(&theirs.step_instance_hex), "{e}");
+    let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+    for path in made.committee.iter().chain(&made.provers).chain([&made.sequencer, &made.watchtower, &made.light_client]) {
+        let c = RoleConfig::load(path).unwrap();
+        names_both(crate::core::NodeCore::open(&c, &theirs).err().unwrap());
+        assert!(!c.wal_dir.exists(), "{}", c.wal_dir.display());
+        names_both(rt.block_on(crate::net::run_daemon(c, theirs.clone())).unwrap_err());
+    }
+    let faucet = crate::faucet::FaucetOptions {
+        network: made.network.clone(),
+        key_file: made.keys_dir.join("faucet.key"),
+        ledger: tmp.path().join("paid"),
+        bind_addr: "127.0.0.1:0".into(),
+        here: 1,
+        above: 1,
+        daily: 1,
+    };
+    names_both(rt.block_on(crate::faucet::run(faucet)).unwrap_err());
+    names_both(theirs.cipherclerk_network_json().unwrap_err());
+    // The program that made it does begin.
+    crate::core::NodeCore::open(&RoleConfig::load(&made.light_client).unwrap(), &mine).unwrap();
+}
+
 /// A vault that can be frozen begins with nothing that could not leave it.
 #[test]
 fn a_vault_that_winds_out_begins_without_a_pool() {

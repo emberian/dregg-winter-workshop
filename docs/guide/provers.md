@@ -63,7 +63,7 @@ A job holds the batch before it is published. The answers are not encrypted by t
 
 | Request | |
 |---|---|
-| `GET /v1/prover/lease?wait_ms=N` | A job, at once or within `N` ms, 25,000 at most. `{"ok": {"prover_id", "profile", "job"}}`, with `job` null when there is none |
+| `GET /v1/prover/lease?wait_ms=N&book=B` | A job, at once or within `N` ms, 25,000 at most. `B` is the digest of the prover's step book in hex. A prover whose program has another gets 409 and an error that names both: build the prover from the network's own commit. `{"ok": {"prover_id", "profile", "job"}}`, with `job` null when there is none |
 | `POST /v1/prover/submit` | The proof. `{"ok": "accepted"}`, or `{"error": …}` with what is wrong with it |
 
 Both are signed by the prover's key for one vault, method, target, body and time. The two clocks may be a minute apart. `solana-squared-node/src/prove.rs` has the bytes.

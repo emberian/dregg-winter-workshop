@@ -362,7 +362,14 @@ pub async fn run(o: FaucetOptions) -> Result<(), String> {
     let site = m.public_url.as_deref().map_or("", |u| u.trim_end_matches('/').trim_end_matches("/node"));
     let icon = format!("{site}/solana2.svg");
     let (node, network, key) = (m.light_client_url.trim_end_matches('/').to_string(), m, o.key_file.clone());
-    let l1 = tokio::task::spawn_blocking(move || SolanaRpcL1Client::from_manifest(&network, Some(&key), None)).await.map_err(|e| e.to_string())??;
+    // It pays into a vault, so it is of the vault's network or it does not begin.
+    let open = move || {
+        let name = crate::l1::execution_name(&network)?;
+        let l1 = SolanaRpcL1Client::from_manifest(&network, Some(&key), None)?;
+        crate::l1::is_opened_for(&name, &l1.observe_vault()?)?;
+        Ok::<_, String>(l1)
+    };
+    let l1 = tokio::task::spawn_blocking(open).await.map_err(|e| e.to_string())??;
     let listener = tokio::net::TcpListener::bind(&o.bind_addr).await.map_err(|e| format!("{}: {e}", o.bind_addr))?;
     eprintln!("{} pays at http://{}/faucet", solana_address::Address::new_from_array(me), o.bind_addr);
     let f = Arc::new(Faucet { l1, node, me, icon, o, paid: Mutex::new(paid), pays: Mutex::new(()), calls: Mutex::default() });
