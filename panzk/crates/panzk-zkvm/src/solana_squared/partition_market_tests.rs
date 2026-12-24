@@ -151,7 +151,7 @@ fn a_receiver_takes_no_more_than_the_rules() {
 
     // A leg short, a leg twice, more of one than was paid for, and notes the payer did not sign for.
     type Edit = fn(&mut Vec<DrgPool5Note>);
-    let edits: [Edit; 3] = [|n| drop(n.pop()), |n| n[1] = n[0], |n| n[0].amount += 1];
+    let edits: [Edit; 3] = [|n| { n.pop(); }, |n| n[1] = n[0], |n| n[0].amount += 1];
     for edit in edits {
         let (_, _, mut bad) = split(&m, 4, 1);
         edit(&mut bad);
