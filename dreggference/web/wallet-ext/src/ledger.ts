@@ -390,17 +390,27 @@ export class Ledger {
       await this.#make(node, n, await this.wallet.oneTimeKey(), null);
       a = await this.#appears(() => this.#account(at)) ?? null;
     } else if (!a || BigInt(a.lamports) < needs) {
-      const from = await this.#mine(), s = await node.state(), some = BigInt(from.lamports) / 4n, short = needs - BigInt(a?.lamports ?? 0), lamports = some > short ? some : short;
-      this.#checked(n, s);
-      if (!lamports || lamports + FEE > BigInt(from.lamports)) throw new Error("Your public account has not enough SOL for this.");
-      const salt = [...crypto.getRandomValues(new Uint8Array(32))].map(x => x.toString(16).padStart(2, "0")).join("");
-      // Both accounts sign: the new one that it is paid, and the public one that it pays.
-      const paid = await this.wallet.approve({ update: { nonce: a?.nonce ?? "0", commitment: a?.commitment ?? PLAIN_STATE, lamports, fee: 0n, what: { earn: { contract: here } }, slot: 0n, salt } }) as { auth: string[]; slot: string };
-      const signed = await this.wallet.approve({ leg: { ledger: "step", scheme: "ed25519", under: { signer: { key: me } }, key: here + "00".repeat(18), nonce: from.nonce, slot: paid.slot, state: { same: from.commitment },
-        deltas: [{ asset: "0", delta: -(lamports + FEE) }], tx: { step: { salt, exits: [], keys: [here, at] } } } });
-      const { seq } = await node.submit({ kind: "transfer_or_exit", salt: words(salt), from: words(here), from_new_commitment: words(from.commitment.slice(0, 64)), to: words(at), to_new_commitment: words(PLAIN),
-        to_new_vk: a ? null : words(await this.wallet.oneTimeKey()), exit_recipient_hex: null, lamports: new U64(lamports), asset: new U64(0n), token_amount: new U64(0n), fee: new U64(FEE), auth_hex: [signed.signature, ...paid.auth].join(","), signer_pubkey_hex: me });
-      await this.#until(node, n, BigInt(seq));
+      for (let tries = 1; ; tries++) {
+        const from = await this.#mine(), s = await node.state(), some = BigInt(from.lamports) / 4n, short = needs - BigInt(a?.lamports ?? 0), lamports = some > short ? some : short;
+        this.#checked(n, s);
+        if (!lamports || lamports + FEE > BigInt(from.lamports)) throw new Error("Your public account has not enough SOL for this.");
+        const salt = [...crypto.getRandomValues(new Uint8Array(32))].map(x => x.toString(16).padStart(2, "0")).join("");
+        // Both accounts sign: the new one that it is paid, and the public one that it pays.
+        const paid = await this.wallet.approve({ update: { nonce: a?.nonce ?? "0", commitment: a?.commitment ?? PLAIN_STATE, lamports, fee: 0n, what: { earn: { contract: here } }, slot: 0n, salt } }) as { auth: string[]; slot: string };
+        const signed = await this.wallet.approve({ leg: { ledger: "step", scheme: "ed25519", under: { signer: { key: me } }, key: here + "00".repeat(18), nonce: from.nonce, slot: paid.slot, state: { same: from.commitment },
+          deltas: [{ asset: "0", delta: -(lamports + FEE) }], tx: { step: { salt, exits: [], keys: [here, at] } } } });
+        const { slot } = await node.next();
+        try {
+          const { seq } = await node.submit({ kind: "transfer_or_exit", salt: words(salt), from: words(here), from_new_commitment: words(from.commitment.slice(0, 64)), to: words(at), to_new_commitment: words(PLAIN),
+          to_new_vk: a ? null : words(await this.wallet.oneTimeKey()), exit_recipient_hex: null, lamports: new U64(lamports), asset: new U64(0n), token_amount: new U64(0n), fee: new U64(FEE), auth_hex: [signed.signature, ...paid.auth].join(","), signer_pubkey_hex: me });
+          await this.#until(node, n, BigInt(seq));
+          break;
+        } catch (e) {
+          // What was signed is for one batch, and for the public account as it was. The new account's first key signs twice at most.
+          if (tries === 2 || !/signature|Refused|slot/.test((e as Error).message)) throw e;
+          await this.#after(node, slot);
+        }
+      }
       a = await this.#appears(() => this.#account(at)) ?? null;
     }
     if (!a?.mine) throw new Error("The account for contracts and agents is not there, or has another key now.");
@@ -683,18 +693,20 @@ export class Ledger {
         if (e instanceof Unanswered || tries === 4) throw e;
         if (full(e)) { await this.#after(node, slot); continue; }
         // The node shows an account as it was up to a second ago, and what was signed for that is no signature now.
-        if (tries < 3 && /signature/.test((e as Error).message)) { await wait(1_200); continue; }
+        if (tries < 4 && /signature|Refused/.test((e as Error).message)) { if (tries === 1) await wait(1_200); else await this.#after(node, slot).catch(() => undefined); continue; }
         const now = await failing(node.next());
         if (!("slot" in now) || now.slot === slot) throw e;
       }
     }
   }
-  /** The number of the batch after `slot`, once the node shows it. */
+  /** The number of the last batch once the node shows the one that has what it was just answered for: that is under the one that the next action goes into, however many others
+   *  were made since `slot`. */
   async #at(node: Node, n: Network, slot: string): Promise<{ seq: string }> {
-    for (const end = Date.now() + 30_000; ; await wait(300)) {
+    const next = await failing(node.next()), due = "slot" in next && BigInt(next.slot) - 1n > BigInt(slot) ? BigInt(next.slot) - 1n : BigInt(slot) + 1n;
+    for (const end = Date.now() + 60_000; ; await wait(300)) {
       const s = await node.state();
       this.#checked(n, s);
-      if (BigInt(s.slot) > BigInt(slot) || Date.now() > end) return { seq: String(BigInt(s.batches) - 1n) };
+      if (BigInt(s.slot) >= due || Date.now() > end) return { seq: String(BigInt(s.batches) - 1n) };
     }
   }
 

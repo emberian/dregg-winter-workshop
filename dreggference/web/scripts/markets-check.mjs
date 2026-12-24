@@ -27,7 +27,8 @@ try {
   context.setDefaultTimeout(300_000);
   await context.addInitScript(node => { localStorage.setItem("solana2/node", node); }, NODE);
   const page = await context.newPage(), errors = [];
-  page.on("console", m => { if (m.type() === "error") errors.push(m.text()); });
+  // The wallet signs an order again that came a batch too late, and the browser notes the first answer.
+  page.on("console", m => { if (m.type() === "error" && !/status of 400/.test(m.text())) errors.push(m.text()); });
   page.on("pageerror", e => errors.push(String(e)));
   /** What the node refused, and why: the console has only that it did. */
   const refused = [];

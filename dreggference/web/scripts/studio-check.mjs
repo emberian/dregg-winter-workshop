@@ -116,7 +116,7 @@ try {
   nowhere(ben, [seed, rule, name]);
   step(`ana has piece ${number}, and sees the picture that ben drew`);
   await ana.go("studio"); await ana.shows(ana.page.locator(".wall li"), "the wall"); await ana.shot("3-studio");
-  assert.deepEqual(errors.filter(e => !/WebSocket.*response code: 429|WebGPU|powerPreference/.test(e)), [], "no error in any console");
+  assert.deepEqual(errors.filter(e => !/WebSocket.*response code: 429|status of 400|WebGPU|powerPreference/.test(e)), [], "no error in any console");
   step("done");
 } catch (e) {
   for (const p of browser.contexts().flatMap(c => c.pages())) console.error("--- " + p.url().slice(0, 90) + "\n" + await p.locator("main").innerText({ timeout: 1000 }).catch(() => ""));
