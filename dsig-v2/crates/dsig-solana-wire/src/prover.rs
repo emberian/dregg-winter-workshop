@@ -1717,8 +1717,9 @@ fn run_masked_inner_sumcheck_low_ram<P: ProverTier>(
     zk_lambda: P::F,
 ) -> (Vec<P::F>, P::F, P::F) {
     let h = HostKeccak256;
-    /// Rows of a task that makes their terms' products.
+    /// Rows of a task that makes their terms' products, and tasks of which these are held at once.
     const ROWS: usize = 1 << 8;
+    const TASKS: usize = 16;
     let half_words = 1usize << wv_total;
     let mut eq_r_j = [P::F::ZERO; 64];
     fill_eq_table_f(r_j, &mut eq_r_j);
@@ -1916,12 +1917,16 @@ fn run_masked_inner_sumcheck_low_ram<P: ProverTier>(
     }
     drop(id_coeff);
 
-    // The products of the terms, in tasks of some rows; their sums in order.
-    let added = par::map_range(coeffs.len().div_ceil(ROWS), 1, |run| {
-        let rows = run * ROWS..(run * ROWS + ROWS).min(coeffs.len());
-        rows.flat_map(terms).filter(|&(k, ..)| k != 0).map(|(k, w, coeff)| (w, coeff * sb_vals[k])).collect::<Vec<_>>()
-    });
-    added.into_iter().flatten().for_each(|(w, x)| w_tbl[w] ^= x);
+    // The products of the terms, in tasks of some rows, and their sums in order. All at once they would be as large as the tables.
+    let tasks = coeffs.len().div_ceil(ROWS);
+    for first in (0..tasks).step_by(TASKS) {
+        let added = par::map_range(TASKS.min(tasks - first), 1, |i| {
+            let from = (first + i) * ROWS;
+            let rows = from..(from + ROWS).min(coeffs.len());
+            rows.flat_map(terms).filter(|&(k, ..)| k != 0).map(|(k, w, coeff)| (w, coeff * sb_vals[k])).collect::<Vec<_>>()
+        });
+        added.into_iter().flatten().for_each(|(w, x)| w_tbl[w] ^= x);
+    }
 
     // Blinding half (`b = 1`).
     let blind_scale = scale_blind * sb_id;
