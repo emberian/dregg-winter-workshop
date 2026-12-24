@@ -955,11 +955,11 @@ fn fill_streaming_eq<E: ChallengeField>(eq: &StreamingEq<E>, base: usize, w_buf:
     }
 }
 
-/// `log2` of the rows a row sum-check starts with tables of (a table entry a row for each of `en`, `v`
-/// and the two halves of every chunk: `1.25 GiB` for three chunks at `GF(2^320)`). The unit tests'
-/// hosts take both ways.
+/// `log2` of the rows a row sum-check starts with tables of, those of all the hosts that share its rounds
+/// (a table entry a row for each of `en`, `v` and the two halves of every chunk: `1.25 GiB` for three
+/// chunks at `GF(2^320)`). The unit tests' hosts take both ways.
 const ROW_TABLE_VARS: usize = if cfg!(test) { 3 } else { 22 };
-/// Rounds a larger host runs without them at most: a round makes every row again.
+/// Rounds hosts of more rows run without them at most: a round makes every row again.
 const ROW_ROUNDS_WITHOUT_TABLES: usize = 4;
 
 /// A run of a host's rows, by columns.
@@ -1005,9 +1005,10 @@ impl<E: ChallengeField> RowCols<E> {
 /// * uses `0-clmul` `mul_node(u)` for interpolation nodes `u = 2..=d+1` and recovers `Q(1)` from
 ///   the running claim on rounds `1..`, emitting bit-for-bit identical `LABEL_ROW` messages.
 ///
-/// The rows come from `fill(first, cols)`, which writes the rows from `first` on into `cols`. A host
-/// of more than `2^ROW_TABLE_VARS` rows runs its first rounds without tables: a block of a round's
-/// entries is made from its rows and folded by the challenges so far, in cache, each round again.
+/// The rows come from `fill(first, cols)`, which writes the rows from `first` on into `cols`. Where the
+/// hosts that share the rounds have more than `2^ROW_TABLE_VARS` rows together, the first rounds run
+/// without tables: a block of a round's entries is made from its rows and folded by the challenges so
+/// far, in cache, each round again.
 struct RowProver<'a, E: ChallengeField> {
     tau: &'a [E],
     mu: E,
@@ -1055,8 +1056,10 @@ fn row_entries<E: ChallengeField>(
 }
 
 impl<'a, E: ChallengeField> RowProver<'a, E> {
+    /// `rows_together`: the rows of all the hosts whose tables are in memory beside this one's, its own among them.
     #[allow(clippy::too_many_arguments)]
     fn new(
+        rows_together: usize,
         tau: &'a [E],
         mu: E,
         lambda: E,
@@ -1070,7 +1073,8 @@ impl<'a, E: ChallengeField> RowProver<'a, E> {
         let on_device = crate::gpu::takes_table(1 << vars);
         #[cfg(not(feature = "vulkan"))]
         let on_device = false;
-        let without_tables = if on_device { 0 } else { vars.saturating_sub(ROW_TABLE_VARS).min(ROW_ROUNDS_WITHOUT_TABLES) };
+        let over = (rows_together.next_power_of_two().trailing_zeros() as usize).saturating_sub(ROW_TABLE_VARS);
+        let without_tables = if on_device { 0 } else { over.min(ROW_ROUNDS_WITHOUT_TABLES).min(vars) };
         let mut p = Self {
             tau,
             mu,
@@ -1489,7 +1493,7 @@ fn prove_rows_own<E: ChallengeField>(mut p: RowProver<'_, E>, tx: &mut Tx<'_, E>
 /// `prod_j (1 + r_j) (1 + X)` over the rounds since. No host has a coin of its own and none enters
 /// late. Returns the rounds, the point and each host's rows' values at its prefix of the point.
 ///
-/// Every host's row tables are in memory at once.
+/// Every host's row tables are in memory at once: [`RowProver::new`] is told the rows of all of them.
 fn prove_rows_shared<E: ChallengeField>(
     mut hosts: Vec<RowProver<'_, E>>,
     row_deg: usize,
@@ -2564,12 +2568,12 @@ impl<E: ChallengeField> Coprocessor<E> for PointerLinkCo<E> {
             }
         };
         let fills: Vec<_> = self.hosts.iter().map(|h| move |first: usize, cols: &mut RowCols<E>| fill_rows(h, first, cols)).collect();
-        let row_prover = |k: usize| {
+        let row_prover = |k: usize, rows_together: usize| {
             let h = &self.hosts[k];
             let (host_words, lane_words) = (table.segment(h.seg), 1usize << (h.stride_vars - BIT_VARS));
             let en_all_one = h.ports.len() == 1 << h.port_vars()
                 && host_words.chunks_exact(lane_words).all(|lw| h.ports.iter().all(|port| lw[port.en_word] & 1 == 1));
-            RowProver::new(&coins.tau[k], coins.mu[k], coins.lambda, coins.lambda2, &coins.alpha[k], en_all_one, &fills[k])
+            RowProver::new(rows_together, &coins.tau[k], coins.mu[k], coins.lambda, coins.lambda2, &coins.alpha[k], en_all_one, &fills[k])
         };
         let host_proof = |row_rounds: Vec<Vec<E>>, shares: (E, E), sent_vals: &[E], host_batch: ClaimBatchProof<E>, ptr_batch: ClaimBatchProof<E>| HostLinkProof {
             access: shares.0,
@@ -2584,7 +2588,8 @@ impl<E: ChallengeField> Coprocessor<E> for PointerLinkCo<E> {
         };
         let mut hosts = Vec::with_capacity(self.hosts.len());
         if self.shared_batches {
-            let (row, point, finals) = prove_rows_shared((0..self.hosts.len()).map(row_prover).collect(), self.row_degree(), tx);
+            let rows = self.hosts.iter().map(|h| 1usize << h.row_vars()).sum();
+            let (row, point, finals) = prove_rows_shared((0..self.hosts.len()).map(|k| row_prover(k, rows)).collect(), self.row_degree(), tx);
             lap("link/row-sumcheck");
             let mut pending = Vec::with_capacity(self.hosts.len());
             let mut folds = Vec::with_capacity(self.hosts.len());
@@ -2609,7 +2614,7 @@ impl<E: ChallengeField> Coprocessor<E> for PointerLinkCo<E> {
             return Ok((PointerLinkProof { rv: sent_rv, index_rounds, t_vals: sent_t_vals, access: sent_access, target_batches, hosts, shared }, claims));
         }
         for (k, (h, shares)) in self.hosts.iter().zip(shares).enumerate() {
-            let (row_rounds, point, (en_val, v_val, chunk_vals, mirror_vals)) = prove_rows_own(row_prover(k), tx);
+            let (row_rounds, point, (en_val, v_val, chunk_vals, mirror_vals)) = prove_rows_own(row_prover(k, 1 << h.row_vars()), tx);
             // `m` of the host's claim batch. A host of one lane has none: its claim batch reads the
             // words ([`prove_lane_gathers_in`]).
             let rho = &point[h.port_vars()..];
