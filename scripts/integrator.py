@@ -1286,6 +1286,23 @@ def batch(c, wide=None, asked=False, alone=False):
             S["gates"].setdefault(g["id"], never(g, c, bid))
             S["gates"][g["id"]]["queued"] = queue(g, c, bid, seq, behind)
     save()
+    if asked:
+        # From hard links, each in a thread: a request may name a test of many minutes, and the batches go on beside it.
+        runs = []
+        for g in light:
+            with LOCK:
+                j = queue(g, c, bid, seq, behind) | {"request": g["request"]}
+                RUNNING.add(j["own"])
+            Path(g["request"]).replace(Path(g["request"]).with_suffix(".taken"))
+            runs.append(threading.Thread(target=answer, args=(j, d / f"request-{len(runs)}-{g['name']}.log"), daemon=True))
+            runs[-1].start()
+        doing("batch", f"testing {c[:9]}: {len(runs)} requests")
+        until = time.time() + 20
+        for x in runs:
+            x.join(max(0, until - time.time()))
+        log(f"requests {bid} {c[:9]}: {len(runs)} started after {round(time.time() - t0)}s, {sum(x.is_alive() for x in runs)} still running")
+        save()
+        return True
     # The light gates run from the target itself: nothing rebuilds it before this batch ends.
     note({"lean spec lock": check("spec lock", "python3 scripts/check_lean_spec_lock.py --check", c, src, d / "spec-lock.log", "batch", {}),
           "generated files": check("check-artifacts", f"GIT_DIR={GIT} python3 scripts/check-artifacts {c}", c, src, d / "check-artifacts.log", "batch", {})}, c)
@@ -1376,6 +1393,23 @@ def queue(g, c, bid, seq, behind=None):
     for x in (SBF / "current").glob("*.so"):
         os.link(x, HEAVY_BINS / own / "sbf" / x.name)
     return {k: g[k] for k in ("exes", "sha", "dir", "name", "env", "filters", "args", "lane", "line", "id")} | {"commit": c, "batch": bid, "seq": seq, "own": own, "behind": behind}
+
+
+def answer(j, lg):
+    """Run one request, queued as `j`, and leave its reply."""
+    exes = [str(HEAVY_BINS / j["own"] / Path(x).name) for x in j["exes"]]
+    try:
+        res = MEMORY.run(j["line"], lambda cap: run_gate(GATE / "src", j, exes, cap, HEAVY_S // 6, lg, "requests", 4, HEAVY_BINS / j["own"] / "sbf"))
+        if j["behind"] and res["status"] != "green":
+            res["note"] = f"(on artifacts of {j['behind'][:9]}) " + res["note"]
+    except Exception:
+        log("request: " + traceback.format_exc()[-1500:])
+        res = {"status": "not run", "secs": 0, "peak": 0, "log": str(lg), "note": "the loop failed; see its runner.log"}
+    record(j, res, j["commit"], j["batch"], j["sha"], j["seq"])
+    Path(j["request"]).with_suffix(".taken").unlink(missing_ok=True)
+    shutil.rmtree(HEAVY_BINS / j["own"], ignore_errors=True)
+    with LOCK:
+        RUNNING.discard(j["own"])
 
 
 def on_gpu(line):
@@ -1545,6 +1579,8 @@ def run():
         del S["lean"][k]
     (LOOP / "rustc-leaf").write_text(LEAF_RUSTC)
     (LOOP / "rustc-leaf").chmod(0o755)
+    for f in (LOOP / "requests").glob("*.taken"):         # the last loop did not live to answer these
+        f.replace(f.with_suffix(".json"))
     HEAVY_BINS.mkdir(exist_ok=True)
     kept = {g["queued"].get("own") for g in S["gates"].values() if g.get("queued")}
     for f in HEAVY_BINS.iterdir():
