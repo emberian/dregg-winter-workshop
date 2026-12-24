@@ -80,7 +80,8 @@ use super::collection::{CollectionKey, CollectionLeg};
 use super::agile::{self, AgileLeg, First, Statements};
 use super::bounty::{BountyLeg, Ratchets, Terms};
 use super::fission::{self, Filled, Limited, PoolKey, PoolLeg};
-use super::fission_clmm::{ClmmKey, ClmmLeg};
+use super::fission_clmm::ClmmKey;
+use super::fission_clmm::ranges::{OrdersLeg, RangeLeg};
 use super::fission_lob::{LobKey, LobLeg, MakerFilled};
 use super::gate::{self, GateProof};
 use super::guarded_wallet::{Move as WalletMove, Policy, WalletLeg};
@@ -459,7 +460,9 @@ pub enum Proof {
     /// The leg of a signature key's account by an order its owner signed.
     Filled(Box<Filled>),
     /// The orders a concentrated-liquidity pool took.
-    FissionedClmm(Box<ClmmLeg>),
+    FissionedClmm(Box<OrdersLeg>),
+    /// A range of a concentrated pool that is made, or that its owner takes something out of.
+    ClmmRange(Box<RangeLeg>),
     /// The operations an order book took.
     FissionedOrderbook(Box<LobLeg>),
     /// [`Proof::Filled`] by an order with a price limit.
@@ -1794,7 +1797,8 @@ impl Backend<Proof> for Verifier<'_> {
             },
             Proof::QwenGate(p) => self.check_qwen_gate(vk, st, p),
             Proof::FissionedPool(p) if self.name(&p.key.digest()) == *vk => self.step_ledger().and_then(|of| self.orders.pool(st, p, of.profile)),
-            Proof::FissionedClmm(p) if self.name(&p.key.digest()) == *vk => self.step_ledger().and_then(|of| self.orders.clmm(st, p, of.profile)),
+            Proof::FissionedClmm(p) if self.name(&p.proof.key.digest()) == *vk => self.step_ledger().and_then(|of| self.orders.clmm(st, p, of.profile)),
+            Proof::ClmmRange(p) if self.name(&p.key.digest()) == *vk => self.step_ledger().and_then(|of| p.verify(&step::wide(&of.instance()), st)),
             Proof::FissionedOrderbook(p) if self.name(&p.key.digest()) == *vk => {
                 self.step_ledger().and_then(|of| self.orders.orderbook(st, p, of.profile))
             }

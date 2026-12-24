@@ -635,7 +635,7 @@ solana-markets	panzk-zkvm	test:solana_squared_basket_market	-	a_step_ledger an_o
 solana-markets	panzk-unimodular-clearing	lib	-	account::	light	-	-
 passkey-wallet	path:dreggference/web/wallet-ext/wallet-wasm	test:passkey	-	-	light	-	-
 solana-markets	path:dreggference/web/wallet-ext/wallet-wasm	test:claims	-	-	light	-	--nocapture
-solana-markets	path:dreggference/web/wallet-ext/wallet-wasm	test:wallet	-	an_order_of_the_hall limits_and_offers a_cleared_batch	light	-	-
+solana-markets	path:dreggference/web/wallet-ext/wallet-wasm	test:wallet	-	an_order_of_the_hall limits_and_offers a_range_of_the_pool a_cleared_batch	light	-	-
 zerocheck-passes	dsig-slab	lib	-	word_ops::tests::rounds_made word_ops::tests::rows_made	light	-	-
 ssq-standing	solana-squared-node	test:samasika_consensus	-	standing::the_nodes_say	light	-	--nocapture
 ssq-follow	panzk-zkvm	lib	-	solana_squared::step::replay::	light	-	-

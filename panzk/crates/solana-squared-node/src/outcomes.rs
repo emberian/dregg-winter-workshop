@@ -8,7 +8,7 @@
 //!
 //! The price at a slot is known when a later slot is settled, so a market settles one batch after the last slot that it needs. One on whether a level was touched needs the first that did.
 
-use panzk_zkvm::solana_squared::fission_clmm::ClmmPool;
+use panzk_zkvm::solana_squared::fission_clmm::ranges::Ranged;
 use panzk_zkvm::solana_squared::market_evidence::{Settled, Shown, show_ledger};
 use panzk_zkvm::solana_squared::market_rule::{Bits, Feed, Path, Read, Rule, Stat, Window, cell};
 use panzk_zkvm::solana_squared::step::{Ledger, Root};
@@ -69,7 +69,7 @@ pub struct Given {
 }
 
 impl Reads {
-    /// The number in the block that has the root of the price ([`ClmmPool::SPOT`]): lamports for a base unit of the token, the root with 64 bits after the point.
+    /// The number in the block that has the root of the price ([`Ranged::SPOT`]): lamports for a base unit of the token, the root with 64 bits after the point.
     fn read(self) -> Read {
         let a = Bits { lo: 0, n: 128 };
         match self {
@@ -79,8 +79,8 @@ impl Reads {
     }
 
     /// The number at the pool's price now.
-    pub fn of(self, p: &ClmmPool) -> u64 {
-        self.read().of(&[p.sqrt_price as u64, (p.sqrt_price >> 64) as u64, 0, 0])
+    pub fn of(self, p: &Ranged) -> u64 {
+        self.read().of(&[p.pool.sqrt_price as u64, (p.pool.sqrt_price >> 64) as u64, 0, 0])
     }
 }
 
@@ -99,7 +99,7 @@ impl Watch {
             Asks::Touches { up, level } => Stat::Touches { up, level },
             Asks::Within { lo, hi } => Stat::Within { lo, hi },
         };
-        let feed = Feed::Ledger { inst: Feed::HERE, key: pool, block: 4, way: ClmmPool::SPOT.to_vec() };
+        let feed = Feed::Ledger { inst: Feed::HERE, key: pool, block: 4, way: Ranged::SPOT.to_vec() };
         Path { feed, read: reads.read(), window: Window { start: self.from, every: self.every, count: self.count }, stat }
     }
 }
@@ -146,7 +146,7 @@ impl Watched {
 }
 
 /// The pool's price after the slot that `l` is at, for each feed of `rule` that asks for it.
-pub fn sample(rule: &Rule, l: &Ledger, pool: &ClmmPool) -> Vec<Shown> {
+pub fn sample(rule: &Rule, l: &Ledger, pool: &Ranged) -> Vec<Shown> {
     let mut feeds: Vec<&Feed> = rule.paths().into_iter().map(|p| &p.feed).filter(|f| rule.asks(f, l.slot)).collect();
     feeds.sort();
     feeds.dedup();

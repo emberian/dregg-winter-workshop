@@ -28,10 +28,15 @@ Post JSON to `/market` with an `act`. It answers when the batch is certified. Ev
 | `quote` | `book`, `owner_key`, `signer_pubkey_hex`, `slot`, `ask`, `price`, `qty`, `fee`, `until`, `signature_hex` | `solana-squared.quote/v1` of the ledger, the book, your account and nine words: asset, your number among the makers (1), slot, side, price, quantity, fee, last slot, nonce. A `qty` of zero takes the offer out |
 | `basket` | `signer_pubkey_hex`, `batch`, `limit`, `lots`, `sell`, `basket`, `salt_hex`, `fee`, `signature_hex` | The leg of your account that pays for the order. `basket` is the first and the last good, `limit` a level of the hall's prices |
 | `collect` | `signer_pubkey_hex`, `deposits`, `takes` | For each asset, that the deposits leave the hall and that your account takes them |
+| `mint_range` | `owner_key`, `signer_pubkey_hex`, `lower`, `upper`, `liquidity`, `lamports`, `tokens`, `nonce`, `fee`, `signature_hex` | The leg of your account that pays `lamports`, `tokens` and the fee, in the transaction whose salt is `solana-squared.range-mint/v1` of the pool, you, the two prices and the numbers |
+| `burn_range` | `range`, `liquidity`, `signature_hex` | `solana-squared.range-burn-signed/v1` of the ledger, the pool, the transaction, the range, how often you have signed for it, and the liquidity |
+| `collect_range` | `owner_key`, `signer_pubkey_hex`, `range`, `leave_hex`, `to_hex` | That what the range is owed leaves the pool, and that your account takes it |
 
 `venue`, `book` and `owner_key` are roots: 32 bytes as four numbers. `sell` gives the token for SOL. `until` is the last slot that an order is good in, and the account's nonce makes it good once.
 
 **A book of your own.** An offer rests in a book until somebody takes it or you take it out. A book has eight places, for offers of its own maker. Your first offer opens yours: ask `/markets/quote` with `{"venue": "own_book", "maker": "<your account>"}` where it will be, and sign a `quote` for that address. When your last offer is out, the book is closed, and the next offer opens another.
+
+**Liquidity of your own.** The concentrated pool trades against ranges: liquidity between two prices, each of which is somebody's. While the price is in yours, you earn a part of the fee of every order, by your part of the liquidity there. Ask `/markets/quote` with `{"venue": "range", "lower": …, "upper": …, "lamports": …, "tokens": …, "slack": 100}` how much liquidity the two amounts make while the price moves by no more than a hundredth, and sign a `mint_range` for it. The prices are square roots in Q64.64, in decimal. What the range does not need is owed to it. To take it out, sign a `burn_range`, and when that is in a batch a `collect_range` for the amounts that `GET /markets` then shows as `owed`. A `burn_range` of no liquidity sets the fees aside alone. You can leave at any time. What you get back is another mix than you put in when the price has moved, and can be worth less than what you put in. When nobody's range is at the price, the pool takes no orders until somebody makes one there.
 
 **The hall** takes orders for a few slots and is resolved in the first batch after. Its answer in `GET /markets` has the prices, every order with what it got, and the certificate that no lower prices clear. The web app checks that certificate in the browser (`dreggference/web/src/chain.ts`). Its orders are public from the moment they are paid for. What yours came to waits in the hall until you `collect` it.
 
@@ -41,6 +46,7 @@ Post JSON to `/market` with an `act`. It answers when the batch is certified. Ev
 |---|---|
 | Orders at one venue in a batch | 64 |
 | Books with an offer in them | 64 |
+| Ranges of the concentrated pool, the house's among them | 256 |
 | Orders in the hall, with those that nobody has collected | 512 |
 
 What you leave in the hall takes a place from others, so collect it.

@@ -19,6 +19,8 @@
 //! somebody else with orders of its own ([`house_next`]): they are signed and settled as everybody's are. It also gives test money, once an account, from a purse that
 //! nothing else is paid from ([`MarketsEnv::gives`]).
 
+pub mod ranges;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Instant;
 
@@ -32,7 +34,8 @@ use panzk_unimodular_clearing::unimodular::TightArc;
 use panzk_zkvm::solana_squared::basket_market::{self as basket, Deposit, Listed, Market, MarketKey, MarketLeg, Move, Paid, Resolution, State, Store, Terms as Opened};
 use panzk_zkvm::solana_squared::evidence::{Proof, VkDesc};
 use panzk_zkvm::solana_squared::fission::{Ask, Filled, Limited, Order, Pool, Rate, Terms};
-use panzk_zkvm::solana_squared::fission_clmm::{self, ClmmKey, ClmmLeg, ClmmOrder, ClmmPool, Tick};
+use panzk_zkvm::solana_squared::fission_clmm::ranges::Ranged;
+use panzk_zkvm::solana_squared::fission_clmm::{ClmmKey, ClmmLeg, ClmmOrder, ClmmPool, Tick};
 use panzk_zkvm::solana_squared::fission_lob::{self, Answer, LobKey, LobLeg, LobOp, MakerFilled, MakerOrder, Orderbook, Quote, SCALE, SLOTS, Slot};
 use panzk_zkvm::solana_squared::operator::signed_by;
 use panzk_zkvm::solana_squared::shielded_amm::{Hash, Opening};
@@ -135,41 +138,16 @@ impl MarketsConfig {
     pub fn deposits(&self) -> Result<Vec<([u8; 32], u64)>, String> {
         let house = decode_hex_exact("house_pubkey_hex", &self.house_pubkey_hex)?;
         Ok(vec![
-            (decode_hex_exact("clmm_address_hex", &self.clmm_address_hex)?, self.clmm()?.reserves.lamports),
+            (decode_hex_exact("clmm_address_hex", &self.clmm_address_hex)?, self.clmm()?.holds()[0]),
             (decode_hex_exact("book_address_hex", &self.book_address_hex)?, self.book().reserves.lamports),
             (address_of(&holding(&house, 0)), self.house_lamports),
             (address_of(&holding(&house, GIFTS)), self.gift_lamports),
         ])
     }
 
-    /// Liquidity that is thickest at the price and ends a fifth from it.
-    fn clmm(&self) -> Result<ClmmPool, String> {
-        const UNIT: i64 = 500_000_000_000;
-        const PLACES: [(i64, i64); 7] = [(-4, 1), (-2, 2), (-1, 3), (1, -2), (2, -2), (3, -1), (4, -1)];
-        let [lamports, tokens] = self.price.map(u128::from);
-        let root = (lamports << 64).checked_div(tokens).ok_or("a price")?.isqrt() << 32;
-        let at = |k: i64| root / 1_000 * (1_000 + 25 * k) as u128;
-        let ticks: Vec<Tick> = PLACES.iter().map(|(k, n)| Tick { sqrt_price: at(*k), net: n * UNIT }).collect();
-        let below = PLACES.iter().filter(|(k, _)| *k < 0).count();
-        // What the price going to either end takes out, by the segment, and a hundredth more.
-        let (mut held, mut out) = (0i64, [0u128; 2]);
-        for (i, w) in PLACES.windows(2).enumerate() {
-            held += w[0].1;
-            let (l, lo, hi) = ((held * UNIT) as u128, at(w[0].0), at(w[1].0));
-            let (down, up) = (if i + 1 == below { root } else { hi }, if i + 1 == below { root } else { lo });
-            if i < below {
-                out[0] += (l * ((down - lo) >> 32)) >> 32;
-            }
-            if i + 1 >= below {
-                // `l * (hi - up) * 2^64 / (hi * up)`, in two steps.
-                out[1] += ((l * ((hi - up) >> 32)) << 16) / (hi >> 32) * (1 << 32) / (up >> 16);
-            }
-        }
-        let some = |n: u128| u64::try_from(n + n / 100).map_err(|_| "a price that is too far out");
-        let liquidity = PLACES[..below].iter().map(|p| p.1).sum::<i64>() * UNIT;
-        let reserves = Pool { lamports: some(out[0])?, tokens: some(out[1])?, fees: 0, withheld: 0 };
-        let pool = ClmmPool { reserves, sqrt_price: root, liquidity: liquidity as u64, tick: below - 1, ticks };
-        if pool.ok() { Ok(pool) } else { Err("a pool that is none".into()) }
+    /// The house's ranges about the first price.
+    fn clmm(&self) -> Result<Ranged, String> {
+        ranges::first(self.price, decode_hex_exact("house_pubkey_hex", &self.house_pubkey_hex)?)
     }
 
     /// Four quotes of the house on each side.
@@ -199,7 +177,7 @@ impl MarketsConfig {
         let (book, house) = (&m.books[&e.book], VkDesc::Signer(e.house));
         let hall = short(&basket::commitment(&m.hall));
         let mut all = vec![
-            (e.clmm, account(&VkDesc::FissionedClmm(e.clmm_key), m.clmm.commitment(), self.asset, m.clmm.reserves.tokens)),
+            (e.clmm, account(&VkDesc::FissionedClmm(e.clmm_key), m.clmm.commitment(), self.asset, m.clmm.holds()[1])),
             (e.book, account(&VkDesc::FissionedOrderbook(book.key.clone()), book.book.commitment(), self.asset, book.book.reserves.tokens)),
             (e.hall, Account::Vk(VkAccount { vk: wide(&vk_of(&VkDesc::BasketMarket(Box::new(e.hall_key.clone())))), floor: None, commitment: wide(&hall), port: vec![(NATIVE, 0)], nonce: 0 })),
             (holding(&e.house, 0), account(&house, PLAIN, self.asset, self.house_tokens)),
@@ -327,7 +305,7 @@ pub struct Resolved {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Markets {
-    pub clmm: ClmmPool,
+    pub clmm: Ranged,
     pub books: BTreeMap<Root, Listing>,
     pub hall: State,
     /// The orders of the deposits in the hall that wait. Everybody saw them opened.
@@ -368,15 +346,7 @@ impl Markets {
     }
 
     pub fn write(&self, w: &mut BinWriter) {
-        write_pool(w, &self.clmm.reserves);
-        w.fixed(&self.clmm.sqrt_price.to_le_bytes());
-        w.u64(self.clmm.liquidity);
-        w.u64(self.clmm.tick as u64);
-        w.u32(self.clmm.ticks.len() as u32);
-        for t in &self.clmm.ticks {
-            w.fixed(&t.sqrt_price.to_le_bytes());
-            w.i64(t.net);
-        }
+        ranges::write(w, &self.clmm);
         w.u32(self.books.len() as u32);
         for (k, b) in &self.books {
             w.root(k);
@@ -404,10 +374,7 @@ impl Markets {
     }
 
     pub fn read(e: &MarketsEnv, r: &mut BinReader<'_>) -> Option<Self> {
-        let reserves = read_pool(r)?;
-        let (sqrt_price, liquidity, tick) = (u128::from_le_bytes(r.fixed()?), r.u64()?, usize::try_from(r.u64()?).ok()?);
-        let ticks = (0..r.u32()?).map(|_| Some(Tick { sqrt_price: u128::from_le_bytes(r.fixed()?), net: r.i64()? })).collect::<Option<_>>()?;
-        let clmm = ClmmPool { reserves, sqrt_price, liquidity, tick, ticks };
+        let clmm = ranges::read(r)?;
         let slot = |r: &mut BinReader<'_>| Some(Slot { maker: r.u64()?, price: r.u64()?, qty: r.u64()?, seq: r.u64()?, owed: r.u64()?, ask: r.bool()? });
         let book = |r: &mut BinReader<'_>| {
             let (k, key) = (r.root()?, read_lob_key(r)?);
@@ -635,8 +602,14 @@ pub fn write_proof(w: &mut BinWriter, p: &Proof) -> bool {
     match p {
         Proof::FissionedClmm(l) => {
             b.u8(0);
-            write_clmm_key(&mut b, &l.key);
-            venue(&mut b, l.orders, &l.fills, l.ret0, l.fuel_out, &l.proof);
+            let p = &l.proof;
+            write_clmm_key(&mut b, &p.key);
+            venue(&mut b, p.orders, &p.fills, p.ret0, p.fuel_out, &p.proof);
+            ranges::write_orders(&mut b, l);
+        }
+        Proof::ClmmRange(l) => {
+            b.u8(7);
+            ranges::write_leg(&mut b, l);
         }
         Proof::FissionedOrderbook(l) => {
             b.u8(1);
@@ -725,7 +698,8 @@ fn read_one(r: &mut BinReader<'_>) -> Option<Proof> {
     Some(match r.u8()? {
         0 => {
             let key = read_clmm_key(r)?;
-            Proof::FissionedClmm(Box::new(ClmmLeg { key, orders: r.u64()?, fills: r.root()?, ret0: r.u64()?, fuel_out: r.u64()?, proof: proof(r)? }))
+            let l = ClmmLeg { key, orders: r.u64()?, fills: r.root()?, ret0: r.u64()?, fuel_out: r.u64()?, proof: proof(r)? };
+            Proof::FissionedClmm(Box::new(ranges::read_orders(r, l)?))
         }
         1 => {
             let key = read_lob_key(r)?;
@@ -757,6 +731,7 @@ fn read_one(r: &mut BinReader<'_>) -> Option<Proof> {
             };
             Proof::BasketMarket(Box::new(MarketLeg { key, before, action }))
         }
+        7 => Proof::ClmmRange(Box::new(ranges::read_leg(r)?)),
         _ => return None,
     })
 }
@@ -795,6 +770,24 @@ pub enum MarketAct {
     Collect { signer_pubkey_hex: String, deposits: Vec<String>, takes: Vec<Take> },
     /// Test money of the house, once an account. The account signs that it takes it.
     Fund { signer_pubkey_hex: String, signature_hex: String },
+    /// Put liquidity between two square-root prices of the concentrated pool, in decimal, for `lamports` and `tokens` of the account `owner_key` at
+    /// most: what the range does not need is owed to it.
+    MintRange {
+        owner_key: Root,
+        signer_pubkey_hex: String,
+        lower: String,
+        upper: String,
+        liquidity: u64,
+        lamports: u64,
+        tokens: u64,
+        nonce: u64,
+        fee: u64,
+        signature_hex: String,
+    },
+    /// Take liquidity out of a range, which its owner signs: what it comes to and the range's fees are owed to it. None of it takes the fees alone.
+    BurnRange { range: u64, liquidity: u64, signature_hex: String },
+    /// Take out what a range is owed, into the account `owner_key`. The range's owner signs that it leaves, and the account that it takes it.
+    CollectRange { owner_key: Root, signer_pubkey_hex: String, range: u64, leave_hex: String, to_hex: String },
     /// Something with a market of claims.
     Claims { of: claims::Act },
 }
@@ -821,9 +814,9 @@ pub struct NotePays {
 pub fn touches(env: &Env, a: &MarketAct) -> Vec<Root> {
     let signer = |s: &str| decode_hex_exact::<32>("", s).ok();
     match a {
-        MarketAct::Order { owner_key, .. } | MarketAct::Quote { owner_key, .. } => vec![*owner_key],
+        MarketAct::Order { owner_key, .. } | MarketAct::Quote { owner_key, .. } | MarketAct::MintRange { owner_key, .. } | MarketAct::CollectRange { owner_key, .. } => vec![*owner_key],
         MarketAct::Claims { of } => claims::touches(of),
-        MarketAct::Call {} | MarketAct::Basket { note: Some(_), .. } => vec![],
+        MarketAct::BurnRange { .. } | MarketAct::Call {} | MarketAct::Basket { note: Some(_), .. } => vec![],
         MarketAct::Basket { signer_pubkey_hex: s, sell, basket, .. } => {
             let goods = env.markets.as_ref().and_then(|m| m.goods.get(usize::from(basket[0])..=usize::from(basket[1]))).unwrap_or_default();
             let from: Vec<u64> = if *sell { goods.iter().map(|g| g.asset).collect() } else { vec![0] };
@@ -929,6 +922,7 @@ impl Work {
         let sig = |s: &str| decode_hex_exact::<64>("a signature", s);
         let told = match a {
             MarketAct::Order { .. } | MarketAct::Quote { .. } => return Err("trades run together".into()),
+            MarketAct::MintRange { .. } | MarketAct::BurnRange { .. } | MarketAct::CollectRange { .. } => self.range(e, &mut m, a)?,
             MarketAct::Call {} => {
                 let batch = e.batch(self.slot());
                 m.called = Some(batch);
@@ -1147,7 +1141,7 @@ impl Trade {
         }
         // Whether a lane takes it. What it is paid is known when the others are there.
         let alone = match (&t.what, m.books.get(venue)) {
-            (What::Take(o, p), None) => fission_clmm::replay(&e.clmm_key, &m.clmm, &[ClmmOrder { ask: o.ask, limit: *p }]).is_some(),
+            (What::Take(o, p), None) => m.clmm.replay(&e.clmm_key, &[ClmmOrder { ask: o.ask, limit: *p }]).is_some(),
             (what, Some(b)) => fission_lob::replay(&b.key, &b.book, &[op(what)?]).is_some(),
             _ => false,
         };
@@ -1182,14 +1176,15 @@ pub(crate) fn trade(env: &Env, w: &mut Work, venue: Root, trades: &[Trade], prov
             What::Quote(_) => Err("a pool has no makers".to_string()),
         });
         let orders = orders.collect::<Result<Vec<_>, _>>()?;
-        let (o, l) = if prove {
-            let (o, l) = fission_clmm::prove(&e.clmm_key, &m.clmm, &orders, env.profile(), seed).map_err(why)?;
-            (o, Some(l))
+        let (after, o, l) = if prove {
+            let (after, o, l) = m.clmm.prove(&e.clmm_key, &orders, env.profile(), seed).map_err(why)?;
+            (after, o, Some(l))
         } else {
-            (fission_clmm::run(&e.clmm_key, &m.clmm, &orders).map_err(why)?.0, None)
+            let (after, o) = m.clmm.run(&e.clmm_key, &orders).map_err(why)?;
+            (after, o, None)
         };
-        let took = l.as_ref().map(|l| measured(n, o.steps, since, &l.proof));
-        m.clmm = o.after;
+        let took = l.as_ref().map(|l| measured(n, o.steps, since, &l.proof.proof));
+        m.clmm = after;
         (m.clmm.commitment(), o.gained, o.paid.into_iter().map(Answer::Paid).collect(), l.map(|l| Proof::FissionedClmm(Box::new(l))), took)
     } else {
         if let (false, Some(t)) = (m.books.contains_key(&venue), trades.first()) {
@@ -1364,8 +1359,9 @@ pub fn view(env: &Env, state: &crate::book::DeskState) -> Value {
         "slot": dec(state.ledger.slot), "asset": dec(e.asset), "house": hex::encode(e.house), "feeParts": dec(e.terms.fee.parts),
         "gives": { "lamports": dec(gives[0]), "tokens": dec(gives[1]), "to": m.funded.iter().map(|k| at(k)).collect::<Vec<_>>() },
         "clmm": {
-            "address": at(&e.clmm), "reserves": pool(&m.clmm.reserves), "sqrtPrice": m.clmm.sqrt_price.to_string(), "liquidity": dec(m.clmm.liquidity), "tick": m.clmm.tick,
-            "ticks": m.clmm.ticks.iter().map(|t| json!({ "sqrtPrice": t.sqrt_price.to_string(), "net": t.net.to_string() })).collect::<Vec<_>>(),
+            "address": at(&e.clmm), "reserves": pool(&m.clmm.pool.reserves), "sqrtPrice": m.clmm.pool.sqrt_price.to_string(), "liquidity": dec(m.clmm.pool.liquidity), "tick": m.clmm.pool.tick,
+            "ticks": m.clmm.pool.ticks.iter().map(|t| json!({ "sqrtPrice": t.sqrt_price.to_string(), "net": t.net.to_string() })).collect::<Vec<_>>(),
+            "ranges": ranges::view(e, &m.clmm),
         },
         "books": books,
         "hall": {
@@ -1386,6 +1382,8 @@ pub fn view(env: &Env, state: &crate::book::DeskState) -> Value {
 #[serde(tag = "venue", rename_all = "snake_case")]
 pub enum MarketQuote {
     Clmm { sell: bool, amount: String },
+    /// The most liquidity between two square-root prices that these amounts pay for, while the price is no further than `slack` parts of 10,000 from here.
+    Range { lower: String, upper: String, lamports: String, tokens: String, slack: u32 },
     Book { address: String, sell: bool, amount: String },
     /// Where the book is that an account's first offer opens.
     OwnBook { maker: String },
@@ -1415,10 +1413,11 @@ pub fn quote(env: &Env, state: &crate::book::DeskState, q: &MarketQuote) -> Resu
     let unserved = "the venue does not serve this amount";
     match q {
         MarketQuote::Clmm { sell, amount } => {
-            let (after, paid) = fission_clmm::replay(&e.clmm_key, &m.clmm, &[ask(*sell, amount)?.into()]).ok_or(unserved)?;
+            let (after, paid) = m.clmm.replay(&e.clmm_key, &[ask(*sell, amount)?.into()]).ok_or(unserved)?;
             let paid = *paid.first().filter(|n| **n != 0).ok_or(unserved)?;
-            Ok(json!({ "pays": dec(paid), "sqrtPrice": after.sqrt_price.to_string(), "crosses": after.tick.abs_diff(m.clmm.tick) }))
+            Ok(json!({ "pays": dec(paid), "sqrtPrice": after.pool.sqrt_price.to_string(), "crosses": after.pool.tick.abs_diff(m.clmm.pool.tick) }))
         }
+        MarketQuote::Range { lower, upper, lamports, tokens, slack } => ranges::quote(&m.clmm, lower, upper, [lamports, tokens], *slack),
         MarketQuote::OwnBook { maker } => {
             let (at, ..) = own_book(e, &state.ledger, &key_of(&decode_hex_exact("an account", maker)?));
             Ok(json!({ "address": hex::encode(address_of(&at)) }))

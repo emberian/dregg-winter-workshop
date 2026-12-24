@@ -196,7 +196,7 @@ fn a_program_over_two_markets_goes_through_the_node() {
     // What a sale of tokens will make of the price, and a level half the way there.
     let (e, now) = (n.e().clmm, Reads::TokensForSol.of(&n.m().clmm));
     let amount = GIVES[1] / 4;
-    let (after, _) = panzk_zkvm::solana_squared::fission_clmm::replay(&n.e().clmm_key, &n.m().clmm, &[Ask { sell: true, amount, least: 1 }.into()]).unwrap();
+    let (after, _) = n.m().clmm.replay(&n.e().clmm_key, &[Ask { sell: true, amount, least: 1 }.into()]).unwrap();
     let then = Reads::TokensForSol.of(&after);
     let level = now + (then - now) / 2;
     println!("the price goes from {now} to {then}, past {level}");

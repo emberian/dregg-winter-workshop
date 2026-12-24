@@ -8,20 +8,12 @@ import { checkResult } from "../../wallet-ext/src/ledger";
 import type { HallOrder, HallResult, Markets as All, VenueProof } from "../../wallet-ext/src/node";
 import { Bar, Choice, Facts, Field, Go, Lines, Panel, Sum, Tabs, Turn, bad, doing, good } from "../ui";
 import { Activity } from "./cash";
+import { Ranges, priceOf, rootOf } from "./ranges";
 import { ClaimsView } from "./claims";
 
 type Venue = "hall" | "pool" | "book" | "claims";
 type Hall = All["hall"];
 
-/** Lamports for a million base units, which is one token, from a pool's square root in Q64.64. */
-const priceOf = (root: string): bigint => { const r = BigInt(root); return r * r * 1_000_000n >> 128n; };
-/** The square root in Q64.64 of a price in lamports for one token. */
-function rootOf(price: bigint): bigint {
-  const n = (price << 128n) / 1_000_000n;
-  let x = 1n << BigInt(n.toString(2).length + 1 >> 1);
-  for (let y = (x + n / x) >> 1n; y < x; y = (x + n / x) >> 1n) x = y;
-  return x;
-}
 const names = (h: Hall, [a, b]: readonly [number, number]) => h.market.goods.slice(a, b + 1).map(g => g.name);
 const bundle = (h: Hall, b: readonly [number, number]) => names(h, b).join(" + ");
 /** What a price vector makes of a basket. */
@@ -185,14 +177,17 @@ function quoted(chain: Chain, ask: () => { of: Record<string, unknown>; give: bi
 function PoolView(p: { chain: Chain; session: Session; of: All; ready: boolean }) {
   const pool = () => p.of.clmm, now = () => priceOf(pool().sqrtPrice);
   const ranges = () => { let l = 0n; return pool().ticks.slice(0, -1).map((t, i) => { l += BigInt(t.net); return { from: priceOf(t.sqrtPrice), to: priceOf(pool().ticks[i + 1]!.sqrtPrice), liquidity: l, here: i === pool().tick }; }); };
-  const most = () => ranges().reduce((a, r) => r.liquidity > a ? r.liquidity : a, 1n);
+  // The two ends of all prices are ticks too, and beyond the outermost ranges there is nothing.
+  const shown = () => ranges().filter((r, i, l) => r.liquidity > 0n || r.here || (i !== 0 && i !== l.length - 1));
+  const most = () => shown().reduce((a, r) => r.liquidity > a ? r.liquidity : a, 1n);
   return <div class="columns">
     <Panel title="Trade with the pool" class="wide" note={`One SOL is ${decimal(10n ** 15n / now(), 6)} ${TOKEN} here. Most of the pool's money is near that price, so a trade moves it less than in a plain pool of the same size.`}>
       <Order chain={p.chain} session={p.session} ready={p.ready} book={null} of={{ venue: "clmm" }} mid={now()} feeParts={p.of.feeParts} />
     </Panel>
     <div class="stack">
-      <Panel title="Where the liquidity is" note={<>Prices in SOL for one {TOKEN}. The pool holds {sol(pool().reserves.lamports)} and {token(pool().reserves.tokens)}, all from the start of the network. Nobody can add or take out a range yet: the proved program trades against ranges and does not change them.</>}>
-        <div class="scroll"><table><thead><tr><th>From</th><th>To</th><th>Against the thickest</th></tr></thead><tbody><For each={ranges()}>{r => <tr data-here={r.here || undefined}>
+      <Ranges chain={p.chain} session={p.session} of={p.of} ready={p.ready} />
+      <Panel title="Where the liquidity is" note={<>Prices in SOL for one {TOKEN}. The pool holds {sol(pool().reserves.lamports)} and {token(pool().reserves.tokens)} for {pool().ranges.length === 1 ? "one range" : `${pool().ranges.length} ranges`}, the house's and everybody else's. A trade's fee goes to the ranges that the price was in.</>}>
+        <div class="scroll"><table><thead><tr><th>From</th><th>To</th><th>Against the thickest</th></tr></thead><tbody><For each={shown()}>{r => <tr data-here={r.here || undefined}>
           <td>{decimal(r.from, 9)}</td><td>{decimal(r.to, 9)}</td><td>{String(r.liquidity * 100n / most())}%{r.here ? ", the price is here" : ""}</td></tr>}</For></tbody></table></div>
       </Panel>
       <Speed session={p.session} />

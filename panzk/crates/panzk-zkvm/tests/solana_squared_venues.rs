@@ -7,8 +7,9 @@ use dreggference_wire::pool5::DrgPool5Note;
 use dsig_binfield::BinZkProfile;
 use ed25519_dalek::{Signer, SigningKey};
 use panzk_zkvm::solana_squared::evidence::{Proof, StepChain, VkDesc, World};
-use panzk_zkvm::solana_squared::fission::{Ask, Filled, Limited, Order, Pool, Rate, Terms};
-use panzk_zkvm::solana_squared::fission_clmm::{self, ClmmKey, ClmmOrder, ClmmPool, Tick};
+use panzk_zkvm::solana_squared::fission::{Ask, Filled, Limited, Order, Rate, Terms};
+use panzk_zkvm::solana_squared::fission_clmm::ranges::{Act, Ranged, Wanted, amounts};
+use panzk_zkvm::solana_squared::fission_clmm::{ClmmKey, ClmmOrder};
 use panzk_zkvm::solana_squared::fission_lob::{self, Answer, LobKey, LobOp, MakerFilled, MakerOrder, Orderbook, Quote, SCALE};
 use panzk_zkvm::solana_squared::shielded_amm::{self as amm, Clearing, Intent, Offer, Opening, Owned, Shielded, ShieldedKey};
 use panzk_zkvm::solana_squared::step::claims::{self, ClaimBundle, key_of};
@@ -42,12 +43,14 @@ fn lob_key() -> LobKey {
     LobKey { terms: terms(), asset: USD, makers: MAKERS.map(|i| solana_key(&address(i))).to_vec() }
 }
 
-/// About a price of one, with a tick each four million lamports or so.
-fn pool() -> ClmmPool {
-    let net = [1_000_000_000, 3_000_000_000, -500_000_000, -1_500_000_000, -2_000_000_000];
-    let ticks = net.iter().zip(0u128..).map(|(&net, i)| Tick { sqrt_price: ONE - ONE / 1_000 + i * (ONE / 1_000), net }).collect();
-    let reserves = Pool { lamports: 40_000_000, tokens: 90_000_000, fees: 0, withheld: 0 };
-    ClmmPool { reserves, sqrt_price: ONE + 1, liquidity: 4_000_000_000, tick: 1, ticks }
+/// About a price of one, with a tick each four million lamports or so: four ranges.
+fn pool() -> Ranged {
+    let at = |i: u128| ONE - ONE / 1_000 + i * (ONE / 1_000);
+    [(0, 2, 500_000_000), (0, 3, 500_000_000), (1, 3, 1_000_000_000), (1, 4, 2_000_000_000)].into_iter().fold(Ranged::start(ONE + 1).unwrap(), |s, (a, b, liquidity)| {
+        let range = Wanted { owner: address(PUBLIC), lower: at(a), upper: at(b), liquidity };
+        let paid = amounts(liquidity, range.lower, range.upper, ONE + 1, true).unwrap();
+        s.act(&Act::Mint { range, paid, nonce: 0, opening: Opening { exits: vec![], keys: vec![] } }).unwrap().0
+    })
 }
 
 fn owner(i: u8) -> SigningKey {
@@ -79,7 +82,7 @@ struct Settled {
     bundle: ClaimBundle,
     deposits: Vec<Deposit>,
     clearings: [Clearing; 2],
-    pool: ClmmPool,
+    pool: Ranged,
     book: Orderbook,
 }
 
@@ -104,7 +107,7 @@ fn settle() -> Settled {
     };
     let mut accounts: Vec<_> =
         (0..9).map(|i| (key_of(&address(i)), account(claims::vk_of(&VkDesc::Signer(address(i))), com(i), 20_000_000))).collect();
-    accounts.push((key_of(&CLMM), account(claims::vk_of(&VkDesc::FissionedClmm(clmm_key())), pool().commitment(), pool().reserves.tokens)));
+    accounts.push((key_of(&CLMM), account(claims::vk_of(&VkDesc::FissionedClmm(clmm_key())), pool().commitment(), pool().holds()[1])));
     accounts.push((key_of(&BOOK), account(claims::vk_of(&VkDesc::FissionedOrderbook(lob_key())), Orderbook::EMPTY.commitment(), 0)));
     for (k, (a, n)) in keys.iter().zip(NOTES.iter().zip(&notes)) {
         accounts.push((key_of(a), account(claims::vk_of(&VkDesc::Shielded(*k)), n.commitment(), 0)));
@@ -112,7 +115,7 @@ fn settle() -> Settled {
     let before = Ledger::genesis(accounts, &[]).unwrap();
     let mut b = Batch::new(inst, &before);
     let mut deposits = Vec::new();
-    for (to, n) in (0..9).map(|i| (address(i), 20_000_000)).chain([(CLMM, pool().reserves.lamports)]) {
+    for (to, n) in (0..9).map(|i| (address(i), 20_000_000)).chain([(CLMM, pool().holds()[0])]) {
         b.deposit(key_of(&to), n).unwrap();
         deposits.push(Deposit::value(n, solana_key(&to)));
     }
@@ -191,7 +194,7 @@ fn settle() -> Settled {
             .collect();
         let offers: Vec<Offer> = l.iter().map(|x| x.offer).collect();
         clearings.push(match v {
-            0 => amm::clear_clmm(&keys[0], &clmm_key(), &pool(), &offers, FEE).unwrap(),
+            0 => amm::clear_clmm(&keys[0], &clmm_key(), &pool().pool, &offers, FEE).unwrap(),
             _ => amm::clear_lob(&keys[1], &lob_key(), &book, &offers, FEE).unwrap(),
         });
         intents.push(l);
@@ -208,8 +211,8 @@ fn settle() -> Settled {
     // 4. The notes' net order against the concentrated pool, past a tick, and one in the open with a price limit.
     let order = Order { pool: solana_key(&CLMM), asset: USD, ask: Ask { sell: true, amount: 60_000, least: 1 }, fee: FEE, until: 10 };
     let limit = ONE;
-    let (o, leg) = fission_clmm::prove(&clmm_key(), &pool(), &[clearings[0].ask.into(), ClmmOrder { ask: order.ask, limit: Some(limit) }], E80, [22; 32]).unwrap();
-    assert!(o.after.tick > pool().tick && o.steps == 3, "the net order passes a tick");
+    let (after_, o, leg) = pool().prove(&clmm_key(), &[clearings[0].ask.into(), ClmmOrder { ask: order.ask, limit: Some(limit) }], E80, [22; 32]).unwrap();
+    assert!(o.after.tick > pool().pool.tick && o.steps == 3, "the net order passes a tick");
     assert_eq!(o.paid[0], clearings[0].paid);
     let salt = [3, 0, 0, 0];
     let tx = tx_of(&salt, &[], [NOTES[0], address(PUBLIC), CLMM].iter().map(key_of));
@@ -218,10 +221,10 @@ fn settle() -> Settled {
     let who = key_of(&address(PUBLIC));
     let signature = owner(PUBLIC).sign(&order.signed_limited_digest(&inst, &who, nonce(&b, &address(PUBLIC)), limit)).to_bytes();
     let filled = Filled { signer: address(PUBLIC), order, signature, paid: o.paid[1] };
-    let legs = vec![l0, claimed(who, com(PUBLIC), order.moves(o.paid[1]).unwrap()), claimed(key_of(&CLMM), o.after.commitment(), o.gained)];
+    let legs = vec![l0, claimed(who, com(PUBLIC), order.moves(o.paid[1]).unwrap()), claimed(key_of(&CLMM), after_.commitment(), o.gained)];
     proofs.extend([p0, Proof::Limited(Box::new(Limited { filled, limit })), Proof::FissionedClmm(Box::new(leg))]);
     b.transaction(&Transaction { salt, legs, fee: 2 * FEE, ..Transaction::default() }).unwrap();
-    let pool = o.after;
+    let pool = after_;
 
     // 5. The same against the book, past the first quote; one in the open without a limit; and the first maker takes out what it was paid.
     let order = Order { pool: solana_key(&BOOK), asset: USD, ask: Ask { sell: false, amount: 50_000, least: 1 }, fee: FEE, until: 10 };
@@ -298,7 +301,7 @@ fn shielded_notes_trade_with_a_concentrated_pool_and_an_order_book() {
     // Another count, digest, terms or ring.
     s.refused("a concentrated pool's orders", POOL, |p| {
         let Proof::FissionedClmm(l) = p else { panic!() };
-        l.fills[0] ^= 1;
+        l.proof.fills[0] ^= 1;
     });
     s.refused("not a proof under the account's key", LOB, |p| {
         let Proof::FissionedOrderbook(l) = p else { panic!() };

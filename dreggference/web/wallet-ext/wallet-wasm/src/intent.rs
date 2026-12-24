@@ -18,7 +18,7 @@ use crate::guardian;
 use crate::json::{Bytes, Hex, Int, Json, Num, Value, hex};
 use crate::keys::Account;
 use crate::claims;
-use crate::market;
+use crate::{market, ranges};
 use crate::sealed::SealedBasket;
 use crate::notes::NoteKeys;
 use crate::solana::{Message, account, base58, plain, sol, split};
@@ -420,6 +420,9 @@ choice! {
         SealedBasket(Box<SealedBasket>),
         Collect(Box<market::Collect>),
         Gift(market::Gift),
+        RangeMint(Box<ranges::Mint>),
+        RangeBurn(ranges::Burn),
+        RangeCollect(ranges::Collect),
         ClaimsSplit(Box<claims::Split>),
         ClaimsMerge(Box<claims::Merge>),
         ClaimsRedeem(Box<claims::Redeem>),
@@ -876,6 +879,18 @@ fn read(r: &Request, pins: &Pins, me: &Account, notes: &NoteKeys) -> Result<Read
         Request::Collect(c) => {
             let (effects, digests) = c.read(pins, me)?;
             Ok(Read { title: "Take out what orders of the hall came to".into(), effects, signs: Signs::Several(digests) })
+        }
+        Request::RangeMint(r) => {
+            let (effects, digest) = r.read(pins, me)?;
+            Ok(Read { title: "Put liquidity in the pool".into(), effects, signs: Signs::Digest { bytes: digest.into(), scheme: Scheme::Ed25519 } })
+        }
+        Request::RangeBurn(r) => {
+            let (effects, digest) = r.read(pins)?;
+            Ok(Read { title: "Take liquidity out of a range".into(), effects, signs: Signs::Digest { bytes: digest.into(), scheme: Scheme::Ed25519 } })
+        }
+        Request::RangeCollect(r) => {
+            let (effects, digests) = r.read(pins, me)?;
+            Ok(Read { title: "Take out what a range is owed".into(), effects, signs: Signs::Several(digests) })
         }
         Request::Gift(g) => {
             let (effects, digest) = g.read(pins, me)?;

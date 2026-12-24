@@ -1119,6 +1119,26 @@ fn limits_and_offers_say_their_price() {
     assert!(text_of(&review(&quote(true, "0"))).contains("is emptied"));
 }
 
+/// Liquidity between two prices: what goes in, what is set aside, and what comes back, each before it is signed.
+#[test]
+fn a_range_of_the_pool_says_what_it_takes() {
+    me();
+    let at = hex(&[0xd1; 32]);
+    // Between a root of one and one of two in Q64.64: a lamport for a base unit, and four.
+    let mint = |upper: &str, tokens: &str| json!({ "rangeMint": { "at": at, "asset": "7777", "lower": "18446744073709551616", "upper": upper, "liquidity": "1000000", "lamports": "2000000000", "tokens": tokens,
+        "number": "5", "fee": "5000", "nonce": "1", "slot": "30" } });
+    let (one, other) = (review(&mint("36893488147419103232", "300")), review(&mint("36893488147419103232", "301")));
+    for says in ["Puts in: 2 SOL", "Between: 0.001 SOL and 0.004 SOL for a million base units", "What the range does not need: is owed back to it"] {
+        assert!(text_of(&one).contains(says), "{says}: {}", text_of(&one));
+    }
+    assert_ne!(one["shown"], other["shown"]);
+    assert!(!review(&mint("18446744073709551616", "300"))["refused"].is_null(), "a range with no prices in it");
+    let burn = |liquidity: &str| text_of(&review(&json!({ "rangeBurn": { "at": at, "range": "6", "acts": "2", "liquidity": liquidity, "of": "1000" } })));
+    assert!(burn("1000").contains("all of its liquidity") && burn("250").contains("25% of its liquidity") && burn("0").contains("nothing of its liquidity, and the fees"));
+    let taken = review(&json!({ "rangeCollect": { "at": at, "asset": "7777", "range": "6", "acts": "3", "lamports": "1500000000", "tokens": "12", "nonce": "1", "slot": "30" } }));
+    assert!(text_of(&taken).contains("Receives: 1.5 SOL"), "{}", text_of(&taken));
+}
+
 /// Four seats that orders are sealed to, three of which open them, and what a node tells a sender of them.
 struct Seats {
     setup: Setup,

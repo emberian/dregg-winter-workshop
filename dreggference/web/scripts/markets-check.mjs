@@ -110,6 +110,19 @@ try {
   await shot("pool");
   step("an order to the pool");
 
+  // Liquidity of one's own: it goes in at the prices the page offers, others see it, and it comes out again.
+  const put = panel("Put liquidity in"), key = (await ask("/markets")).clmm.ranges.length;
+  await put.getByText(/your range would hold/).waitFor();
+  await said(put, "Put it in", /It is range \d+ of the pool/);
+  const own = panel("Your ranges");
+  await own.getByText("earning").waitFor();
+  assert.equal((await ask("/markets")).clmm.ranges.length, key + 1);
+  await shot("range");
+  await own.getByRole("button", { name: "Take it all out", exact: true }).click();
+  await until("the range is out", async () => (await ask("/markets")).clmm.ranges.length === key);
+  await own.waitFor({ state: "detached" });
+  step("a range of one's own, in and out");
+
   await page.getByRole("button", { name: "Order books", exact: true }).click();
   const take = panel("Take an offer");
   await take.getByLabel("Give").fill("0.1"); await take.getByRole("button", { name: /% less$/ }).click();

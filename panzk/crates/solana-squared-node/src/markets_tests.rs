@@ -14,6 +14,9 @@ use panzk_zkvm::solana_squared::step::claims::stripped;
 
 const SOL: u64 = 1_000_000_000;
 
+#[path = "markets/ranges_tests.rs"]
+mod ranges_tests;
+
 pub(crate) struct Net {
     _dir: tempfile::TempDir,
     pub(crate) sequencer: Env,
@@ -339,18 +342,18 @@ fn the_first_pool_has_what_its_ticks_promise() {
     let c = MarketsConfig::standard(7, [400_000_000_000, 90_000_000_000], [1; 32]);
     let (e, p) = (MarketsEnv::of(&c).unwrap(), c.clmm().unwrap());
     for sell in [false, true] {
-        let paid = |n: u64| fission_clmm::replay(&e.clmm_key, &p, &[Ask { sell, amount: n, least: 1 }.into()]).unwrap().1[0];
+        let paid = |n: u64| p.replay(&e.clmm_key, &[Ask { sell, amount: n, least: 1 }.into()]).unwrap().1[0];
         // The most it takes, to a thousandth: there the price is at the last tick, and past it nothing is filled.
         let (mut lo, mut hi) = (1_000_000u64, 1 << 45);
         while hi - lo > lo / 1_000 {
             let mid = lo + (hi - lo) / 2;
             if paid(mid) != 0 { lo = mid } else { hi = mid }
         }
-        let has = if sell { p.reserves.lamports } else { p.reserves.tokens };
+        let has = p.holds()[usize::from(!sell)];
         assert!(paid(lo) > has / 100 * 95 && paid(lo) < has, "{sell}: {} of {has}", paid(lo));
     }
     // One SOL at the middle price, less a thousandth and the way it moves the price.
-    let (_, paid) = fission_clmm::replay(&e.clmm_key, &p, &[Ask { sell: false, amount: SOL, least: 1 }.into()]).unwrap();
+    let (_, paid) = p.replay(&e.clmm_key, &[Ask { sell: false, amount: SOL, least: 1 }.into()]).unwrap();
     assert!((224_000_000..225_000_000).contains(&paid[0]), "{}", paid[0]);
     assert!(c.book().ok() && c.book().backed());
 }
