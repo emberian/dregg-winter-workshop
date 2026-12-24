@@ -63,11 +63,13 @@ struct World {
     came: Vec<u64>,
     took: Vec<u64>,
     exits: usize,
+    /// No prover can make a root.
+    rootless: bool,
 }
 
 impl World {
     fn new(provers: usize, exits: usize) -> Self {
-        World { roots: Roots::new(MOST_AT_ONCE), now: 0, made: 0, settled: 0, provers: vec![None; provers], alone: BTreeSet::new(), sent: None, settlements: vec![], came: vec![], took: vec![], exits }
+        World { roots: Roots::new(MOST_AT_ONCE), now: 0, made: 0, settled: 0, provers: vec![None; provers], alone: BTreeSet::new(), sent: None, settlements: vec![], came: vec![], took: vec![], exits, rootless: false }
     }
 
     fn come(&mut self) {
@@ -88,6 +90,7 @@ impl World {
             self.provers[i] = None;
             match t {
                 _ if gone(i) => {}
+                Task::Root { .. } if self.rootless => {}
                 Task::Alone(n) => drop(self.alone.insert(n)),
                 Task::Root { .. } => self.roots.take_root(&t, vec![]),
                 t => self.roots.take(&t, child()),
@@ -126,7 +129,7 @@ impl World {
                 self.come();
             }
             self.step(gone);
-            assert!(self.now < 3_600_000, "batch {} of {batches} is not settled in an hour: {:?}", self.settled, self.roots.told());
+            assert!(self.now < 7_200_000, "batch {} of {batches} is not settled in two hours: {:?}", self.settled, self.roots.told());
         }
         self
     }
@@ -163,6 +166,22 @@ fn under_heavy_load_many_settle_as_one() {
 #[test]
 fn provers_that_do_nothing_stop_nobody() {
     World::new(12, 1).run(1_000, 300, |i| i % 2 == 0);
+}
+
+/// Folds can be made and no root can. L1 waits for each that was begun for a while, and the batches settle all the same, one by one, for all but a small part of the time.
+#[test]
+fn a_root_that_nobody_can_make_stops_nobody() {
+    let mut w = World::new(12, 1);
+    w.rootless = true;
+    w.run(1_000, 600, |_| false);
+    let pace = Pace::default();
+    println!("600 batches in {} s without a root", w.now / 1_000);
+    assert_eq!(w.settlements, vec![1; 600]);
+    assert!(w.now < 600 * pace.settles * 5 / 4 + 5 * pace.of(&Task::Root { first: 0, mid: 1, last: 1 }), "{} ms", w.now);
+    // And when there is somebody who can, they are made again.
+    w.rootless = false;
+    w.run(500, 2_400, |_| false);
+    assert!(w.settlements.iter().any(|n| *n > 2), "{:?}", w.settlements);
 }
 
 /// One prover, and batches that come far faster than L1 takes them: whatever it folds is worth it, and nothing is left behind.
