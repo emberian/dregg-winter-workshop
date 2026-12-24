@@ -11,7 +11,8 @@ lamports. `ShieldedFrozenExit` says what such spends do to the notes behind the 
 * `SpendSeen`: what a finished check of a note's exit is of: a spend whose trace opens, under a root that the account's settled notes keep, with the nullifiers the vault is
   shown, which those notes do not have. It is the soundness of the spend's proof and of the vault's reading of the account's state, taken as given here, as that of every
   proof the vault checks is.
-* `a_frozen_vault_pays_every_note`: in a frozen vault, of an account whose notes its lamports covered when the last batch settled, the vault pays every exit a check
+* `a_frozen_vault_pays_every_note`: in a frozen vault, of an account whose notes its lamports covered when the last batch settled and out of which only its notes'
+  exits were paid since (`paid`; a proved leg of the account's key is refused once a note has left, `Moves.leave`'s `unshown`), the vault pays every exit a check
   finished of, with nullifiers it has not been shown. And the same holds after it: what the vault keeps then is behind the notes' ledger again (`Behind`), so the next owner
   is paid as well. At the freeze nothing has left and the settled notes are behind an empty hand (`behind_at_freeze`).
 
@@ -34,7 +35,7 @@ theorem Dg.words_inj {a b : Dg} (h : a.words = b.words) : a = b := by
   obtain ⟨rfl, rfl, rfl, rfl⟩ := h
   rfl
 
-/-- **What a finished check of a note's exit is of**, for the account at `k` under the key `x` whose notes, in the state with the commitment `cm`, are `L₀`: a spend whose
+/-- **What a finished check of a note's exit is of**, for the account at `k` under the key `x` whose notes, in the state with the commitment `cm` that the account stands in, are `L₀`: a spend whose
 trace opens, under a root those notes keep, with the two nullifiers the vault is shown, which the notes do not have, and that moves out the lamports the vault pays. -/
 def SpendSeen (N : Native M) (H : Comp) (P : PanZk.Pool.NoteLedger.Asked) (d : Nat) (scope : List Word) (vault k x cm : Dg) (L₀ : Notes) : Prop :=
   ∀ to nf₀ nf₁ n, N.proves x (noteOut H vault k to cm nf₀ nf₁ n) = true →
@@ -68,7 +69,7 @@ theorem a_frozen_vault_pays_every_note (nb : ¬ Broken H Q) {v : Vault} (h : Rea
   · obtain ⟨rfl, fits⟩ := takes_some t
     rw [en] at fits
     rcases takes_behind behind of h₀ h₁ t with ⟨L', b'⟩ | br
-    · obtain ⟨v', mv, f', u', o', sh₀, sh₁⟩ := every_note_can_leave_frozen_vault nb h f u here (now := now) shown new pos (by rw [paid]; exact fits)
+    · obtain ⟨v', mv, f', u', o', sh₀, sh₁⟩ := every_note_can_leave_frozen_vault nb h f u here (now := now) shown new (fun e => of.two (e₀.trans ((congrArg Dg.words e).trans e₁.symm))) pos (by rw [paid]; exact fits)
       refine .inl ⟨v', _, L', mv, f', u', b', by rw [o', paid, en], fun m hm => ?_⟩
       rcases List.mem_cons.1 hm with rfl | hm
       · exact ⟨nf₁, e₁.symm, sh₁⟩

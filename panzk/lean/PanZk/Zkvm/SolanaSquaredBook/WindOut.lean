@@ -26,7 +26,7 @@ and `ESCAPE`, by their checks. An escape shows a path from the settled root to a
 * `Moves.home`: an account of a program that came down goes home from where it lies (`Lies`), an instance below the ledger or not. What comes out of an instance is charged to the instance's account in the
   ledger, as what its key takes is, so the two together are no more than the ledger holds for it.
 * `Moves.note`, `every_note_can_leave_frozen_vault`: **a note of a shielded account leaves by its spend**, proved under the account's key against its settled notes; the vault
-  keeps the spend's nullifiers, so none leaves twice (`tooth_shown_once`). `Moves.below`, `every_account_below_can_leave_frozen_vault`: an account of an instance below, which
+  keeps the spend's nullifiers, and nothing is shown twice (`shown_nodup`), so none leaves twice. `Moves.below`, `every_account_below_can_leave_frozen_vault`: an account of an instance below, which
   did not come down from Solana, leaves by what its own kind asks, with its record under the instance's state. Both are charged to the account that holds for them.
 * `unread_key_never_moves`: under a key that is none L1 makes, no tree of one-time keys, and that no finished check is under, an account does not move, in the frozen vault or
   the live one. `only_lamports_are_owed`: what else accounts hold is of the ledger's own mints. The vault has none of it.
@@ -268,8 +268,8 @@ inductive Moves {M : Type} (H : Comp) (Q : Asked) (N : Native M) (vault : Dg) (n
   that left had. The vault pays what the spend moves out, out of what the account holds, and keeps the two nullifiers. What the proof and the vault's reading of the notes say
   is `ShieldedFrozenExit`'s. -/
   | note (v : Vault) (k x m fl cm pt to nf₀ nf₁ : Dg) (n : Nat) (frozen : v.frozen = true) (opens : Opens H Q v.root (slotOf k) [k, x, m, fl, cm, pt]) (keyed : Keyed m)
-      (shown : N.proves x (noteOut H vault k to (stand v.went (slotOf k) cm) nf₀ nf₁ n) = true) (new : (slotOf k, nf₀) ∉ v.shown ∧ (slotOf k, nf₁) ∉ v.shown) (some_ : 0 < n)
-      (fits : out v.escaped (slotOf k) + n ≤ lamportsOf [k, x, m, fl, cm, pt]) (within : v.left + n ≤ v.taken - amt v.exits) (rich : n ≤ v.lamports) :
+      (shown : N.proves x (noteOut H vault k to (stand v.went (slotOf k) cm) nf₀ nf₁ n) = true) (new : (slotOf k, nf₀) ∉ v.shown ∧ (slotOf k, nf₁) ∉ v.shown) (two : nf₀ ≠ nf₁)
+      (some_ : 0 < n) (fits : out v.escaped (slotOf k) + n ≤ lamportsOf [k, x, m, fl, cm, pt]) (within : v.left + n ≤ v.taken - amt v.exits) (rich : n ≤ v.lamports) :
       Moves H Q N vault now v [(to, n)]
         { v with escaped := (slotOf k, n) :: v.escaped, shown := (slotOf k, nf₁) :: (slotOf k, nf₀) :: v.shown, lamports := v.lamports - n }
   /-- An account of an instance below the ledger leaves, once: its record under the state the instance stands in, by what its own kind asks of an account of the ledger,
@@ -382,7 +382,7 @@ theorem reached_kept {v : Vault} (h : Reached H Q N vault v) : Kept' v := by
       refine ⟨?_, k.inbox, ?_, fun q => absurd (frozen.symm.trans q) (by decide), k.once, k.untaken, k.exits⟩
       · simp only [Vault.untaken, Vault.left] at hs l ⊢; omega
       · have := k.covered; simp only [Vault.taken, Vault.left] at this within l ⊢; omega
-    | note k' x m fl cm pt to nf₀ nf₁ n frozen opens keyed shown new some_ fits within rich =>
+    | note k' x m fl cm pt to nf₀ nf₁ n frozen opens keyed shown new two some_ fits within rich =>
       have hs := k.sum
       refine ⟨?_, k.inbox, ?_, fun q => absurd (frozen.symm.trans q) (by decide), k.once, k.untaken, k.exits⟩
       · simp only [Vault.untaken, Vault.left, List.map_cons, List.sum_cons] at hs ⊢; omega
@@ -619,7 +619,7 @@ theorem left_is (nb : ¬ Broken H Q) {v : Vault} (h : Reached H Q N vault v) : �
         have w2 : out ((slot f.1, y) :: v.escaped) (slot e.1) + x ≤ lam e.2 := by simp only [out, ne.symm, ite_false]; omega
         refine ⟨?_, out_within sl he w2 b'⟩
         simp only [Vault.left, List.map_cons, List.map_nil, List.cons_append, List.nil_append, List.sum_cons] at l ⊢; omega
-    | note k' x m fl cm pt to nf₀ nf₁ n frozen opens keyed shown new some_ fits within rich =>
+    | note k' x m fl cm pt to nf₀ nf₁ n frozen opens keyed shown new two some_ fits within rich =>
       have u' : Under H Q v s := ⟨u.good, u.within, u.asked, u.root, u.backed, u.vault⟩
       obtain ⟨l, b⟩ := ih u'
       obtain ⟨e, m, pl, q⟩ := opens_account nb u' opens
@@ -982,7 +982,7 @@ paid before, and keeps the nullifiers. Nobody else is asked for anything. That t
 theorem every_note_can_leave_frozen_vault (nb : ¬ Broken H Q) {v : Vault} (h : Reached H Q N vault v) (f : v.frozen = true) {s : L2State}
     (u : Under H Q v s) {k : Key} {w : VkAccount} (here : (k, .vk w) ∈ s.accounts) {now n : Nat} {to nf₀ nf₁ : Dg}
     (shown : N.proves (nar w.vk) (noteOut H vault (nar k) to (stand v.went (slot k) (nar w.commitment)) nf₀ nf₁ n) = true)
-    (new : (slot k, nf₀) ∉ v.shown ∧ (slot k, nf₁) ∉ v.shown) (pos : 0 < n) (fits : out v.escaped (slot k) + n ≤ lam (.vk w)) :
+    (new : (slot k, nf₀) ∉ v.shown ∧ (slot k, nf₁) ∉ v.shown) (two : nf₀ ≠ nf₁) (pos : 0 < n) (fits : out v.escaped (slot k) + n ≤ lam (.vk w)) :
     ∃ v', Moves H Q N vault now v [(to, n)] v' ∧ v'.frozen = true ∧ Under H Q v' s ∧ out v'.escaped (slot k) = out v.escaped (slot k) + n ∧
       (slot k, nf₀) ∈ v'.shown ∧ (slot k, nf₁) ∈ v'.shown := by
   have g := u.good.ledger.accounts _ here
@@ -1000,7 +1000,7 @@ theorem every_note_can_leave_frozen_vault (nb : ¬ Broken H Q) {v : Vault} (h : 
   have pl : slotOf (nar k) = slot k := rfl
   simp only at open_ still_
   rw [e] at open_ all
-  refine ⟨_, .note v (nar k) (nar w.vk) m fl (nar w.commitment) pt to nf₀ nf₁ n f open_ keyed shown new pos (by rw [all]; exact fits) (by omega) (by omega), f,
+  refine ⟨_, .note v (nar k) (nar w.vk) m fl (nar w.commitment) pt to nf₀ nf₁ n f open_ keyed shown new two pos (by rw [all]; exact fits) (by omega) (by omega), f,
     ⟨u.good, u.within, u.asked, u.root, u.backed, u.vault⟩, ?_, List.mem_cons_of_mem _ List.mem_cons_self, List.mem_cons_self⟩
   simp only [out, pl, ite_true]; omega
 
@@ -1031,38 +1031,24 @@ theorem every_account_below_can_leave_frozen_vault (nb : ¬ Broken H Q) {v : Vau
     ⟨u.good, u.within, u.asked, u.root, u.backed, u.vault⟩, ?_, List.mem_cons_self⟩
   simp only [out, pl, ite_true]; omega
 
-/-- **Nothing that was shown leaves again.** A nullifier that the vault has of an account, and a place below it that was paid, are in no later move of that account,
-whatever the vault did between. -/
-#tooth tooth_shown_once : ∀ {now : Nat} {v v' : Vault} {ps : List (Dg × Nat)} {i : Nat} {d : Dg}, (i, d) ∈ v.shown → Moves H Q N vault now v ps v' →
-    ∀ e : Dg, v'.shown ≠ (i, d) :: v.shown ∧ v'.shown ≠ (i, e) :: (i, d) :: v.shown ∧ v'.shown ≠ (i, d) :: (i, e) :: v.shown := by
-  intro now v v' ps i d old m e
-  have self : ∀ {α : Type} (x : α) (l : List α), l ≠ x :: l := fun x l e => by have := congrArg List.length e; simp at this
-  have self2 : ∀ {α : Type} (x y : α) (l : List α), l ≠ x :: y :: l := fun x y l e => by have := congrArg List.length e; simp only [List.length_cons] at this; omega
-  cases m with
-  | note k' x m fl cm pt to nf₀ nf₁ n _ _ _ _ new =>
-    refine ⟨fun q => ?_, fun q => ?_, fun q => ?_⟩
-    · have := congrArg List.length q; simp at this
-    · obtain ⟨a, b⟩ := List.cons.inj q
-      obtain ⟨c, -⟩ := List.cons.inj b
-      exact new.1 (c ▸ old)
-    · obtain ⟨a, -⟩ := List.cons.inj q
-      exact new.2 (a ▸ old)
-  | below i' x m fl cm pt to j R p n _ _ _ _ _ new =>
-    refine ⟨fun q => ?_, fun q => ?_, fun q => ?_⟩
-    · obtain ⟨a, -⟩ := List.cons.inj q
-      exact new (a ▸ old)
-    · have := congrArg List.length q; simp at this
-    · have := congrArg List.length q; simp at this
-  | home k n ds _ lies _ new =>
-    cases lies with
-    | here => exact ⟨self _ _, self2 _ _ _, self2 _ _ _⟩
-    | further =>
-      refine ⟨fun q => ?_, fun q => ?_, fun q => ?_⟩
-      · obtain ⟨a, -⟩ := List.cons.inj q
-        exact new _ (List.mem_singleton_self _) (by rw [← a] at old; exact old)
-      · have := congrArg List.length q; simp at this
-      · have := congrArg List.length q; simp at this
-  | _ => exact ⟨self _ _, self2 _ _ _, self2 _ _ _⟩
+/-- **Nothing is shown twice.** In every vault that instructions led to, a nullifier of an account and a place below an instance are in `shown` once: each move that pays
+by one asks that it is not there yet, and no move takes one out (`shown_stays`). So no note and no account below leaves twice, whatever the vault did between. -/
+theorem shown_nodup {v : Vault} (h : Reached H Q N vault v) : v.shown.Nodup := by
+  induction h with
+  | opened => exact List.nodup_nil
+  | @then_ v v' ps now _ m ih =>
+    cases m with
+    | note k x mt fl cm pt to nf₀ nf₁ n _ _ _ _ new two =>
+      refine List.nodup_cons.2 ⟨fun h => ?_, List.nodup_cons.2 ⟨new.1, ih⟩⟩
+      rcases List.mem_cons.1 h with e | h
+      · exact two (congrArg Prod.snd e).symm
+      · exact new.2 h
+    | below i x mt fl cm pt to j R p n _ _ _ _ _ new => exact List.nodup_cons.2 ⟨new, ih⟩
+    | home k n ds _ lies _ new =>
+      cases lies with
+      | here => exact ih
+      | further => exact List.nodup_cons.2 ⟨new _ List.mem_cons_self, ih⟩
+    | _ => exact ih
 
 /-! ## A treasury to its end -/
 
@@ -1213,7 +1199,7 @@ example (H : Comp) (Q : Asked) (vault k fl to : Dg) (f : Dg) (c o : Digest) :
       omega
     · have := congrArg List.length q
       simp at this
-  | note k' x m fl cm pt to nf₀ nf₁ n' _ opens _ _ _ _ fits =>
+  | note k' x m fl cm pt to nf₀ nf₁ n' _ opens _ _ _ _ _ fits =>
     intro q
     obtain ⟨ei, rfl⟩ := Prod.mk.inj (List.cons.inj q).1
     obtain ⟨y, hy, ps, eq⟩ := opens_account nb u opens
@@ -1259,7 +1245,7 @@ treasury's key: with lamports beyond what the floor lets one update release, no 
   fun nb _ _ u _ _ no h => let ⟨e, m, _, q⟩ := opens_account nb u h; no e m q
 
 #assert_std_axioms reached_kept windout_no_double_claim frozen_for_good opens_account left_is windout_solvent Lies.accounts account_opens
-  escapes_within shown_stays every_note_can_leave_frozen_vault every_account_below_can_leave_frozen_vault tooth_shown_once no_permanent_lock_under_dead_committee taken_as_by_a_leg who_could_move_it_can_leave clock_true proved_leg every_vk_account_can_escape_frozen_vault leaves_whole proved_exit_keeps_the_floor only_lamports_are_owed
+  escapes_within shown_stays every_note_can_leave_frozen_vault every_account_below_can_leave_frozen_vault shown_nodup no_permanent_lock_under_dead_committee taken_as_by_a_leg who_could_move_it_can_leave clock_true proved_leg every_vk_account_can_escape_frozen_vault leaves_whole proved_exit_keeps_the_floor only_lamports_are_owed
   unread_key_never_moves tooth_a_proof_for_one_is_no_proof_for_another
   frozen_treasury_keeps_its_floor evalCircuit_of_sat treasury_has_a_next_update tooth_an_owner_does_not_empty_a_treasury tooth_no_early_freeze tooth_double_escape tooth_reclaim_a_taken_deposit tooth_frozen_takes_nothing
   tooth_forged_escape

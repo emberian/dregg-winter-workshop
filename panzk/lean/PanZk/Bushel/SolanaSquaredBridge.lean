@@ -291,7 +291,7 @@ theorem frozen_kept (nb : ¬ Broken H Q) {v v' : Vault} (f : v.frozen = true) (u
     have b := in_.backed
     simp only [out, ite_eq_right ne]
     omega
-  | leave k' x mt fl cm pt to com n t d0 began slot' _ opens _ _ _ _ moves shown fits =>
+  | leave k' x mt fl cm pt to com n t d0 began slot' _ opens _ _ _ _ _ moves shown fits =>
     refine ⟨f, ?_⟩
     by_cases at_ : slotOf k' = slot k
     · obtain ⟨m0, fl0, pt0, e0, _, _⟩ := keyed_vk k w
