@@ -391,7 +391,7 @@ pub enum LocalnetAction {
         /// L1 is the cluster that the network of `dir` names, where `bootstrap` opened its vault: start the nodes alone. After `down` they go on from their logs.
         #[arg(long)]
         on_cluster: bool,
-        /// Leave out the agent that nobody has the key of, which a new network begins with where its committee checks what is claimed.
+        /// Leave out the agent that nobody has the key of, which a new network with producers begins with where its committee checks what is claimed.
         #[arg(long)]
         no_agent: bool,
         /// As `keygen`'s: an issuer of credentials for tests, with the faucet that pays claims.
@@ -637,6 +637,9 @@ pub fn run_cli(cli: Cli) -> Result<(), String> {
                 let seeds = !no_agent && !on_cluster && *execution == ExecutionArg::CommitteeFastPath;
                 let options = up.options().ok_or("no network to start")?;
                 // An agent waits for the draws of blocks, which producers make.
+                if seeds && options.producers.is_empty() {
+                    println!("this network has no agent: one waits for the draws of blocks, which producers make (--profile samasika)");
+                }
                 let seeds = seeds && !options.producers.is_empty();
                 let net = localnet_up(&options)?;
                 for p in &net.processes {

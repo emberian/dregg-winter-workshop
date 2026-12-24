@@ -4,7 +4,8 @@
 //!
 //! **Named or not there.** A request is passed on when [`looks`] or [`acts`] names it. `/peer`, `/rpc`, `/metrics`, the provers' paths and what a node
 //! may add later answer 404 here. An action goes on only if it is of a kind in [`KINDS`]: none of them costs the sequencer more than some hashes, the check of
-//! one proof and one run of the ledger's program.
+//! one proof and one run of the ledger's program. One costs more: a crank of an agent whose mind is a brain, with no thought shown, has the producer run and prove that brain, once for
+//! each episode ([`crate::agent::Thoughts`]).
 //!
 //! **More networks.** One site can have several ([`FrontConfig::also`]): the first is at `/node`, another at `/<its place>/node`, and `GET /networks` says which there are.
 //! They share nothing but the web app and the address: each has limits of its own.
@@ -121,6 +122,27 @@ impl Default for Limits {
 
 /// The kinds of action that strangers may hand in ([`crate::wire::MempoolAction`]).
 const KINDS: [&str; 14] = ["agile_move", "change_key", "create_account", "transfer_or_exit", "shield", "fission_order", "message", "bounty_fund", "agent_create", "agent_move", "name", "name_letter", "piece", "submit_blind_order"];
+/// The other kinds, and why `/submit` does not take them here. A new kind of action is in one of the two lists, or the test below fails.
+const NOT_HERE: [(&str, &str); 18] = [
+    ("shielded_faucet", "the faucet pays at /faucet"),
+    ("shielded_swap", "a trade of a note goes to /swap"),
+    ("shielded_renew", "a renewal of notes goes to /renew"),
+    ("shielded_exit", "an exit of a note goes to /exit"),
+    ("market", "what a market takes goes to /market"),
+    ("bounty_improve", "an improvement goes to /improve"),
+    ("agile_create", "an account with a verifier goes to /improve"),
+    ("settle_child", "a child's batch goes to /improve"),
+    ("settle_below", "the batch of a ledger below goes to /improve"),
+    ("door", "a claim, a vote and an enrolment go to /credentials"),
+    ("across_instances", "this front does not pass it on: it goes to a node of the network"),
+    ("reserve_blind_ticket", "this front does not pass it on: it goes to a node of the network"),
+    ("private_l3_settle", "no command sends this: it goes to a node of the network"),
+    ("treasury_create", "this front does not pass it on: it goes to a node of the network"),
+    ("treasury_pay", "this front does not pass it on: it goes to a node of the network"),
+    ("treasury_upgrade", "this front does not pass it on: it goes to a node of the network"),
+    ("bounty_create", "this front does not pass it on: it goes to a node of the network"),
+    ("bounty_pay", "this front does not pass it on: it goes to a node of the network"),
+];
 /// The largest action: a transfer with two one-time signatures in hex is 67 KB, a spend of notes 210 KB, and the mint of a
 /// piece 0.9 to 1.05 MB. A trade in a gated pool is 890 KB: its spend, and the four proofs of its admission.
 const MOST: usize = 2 << 20;
@@ -226,7 +248,8 @@ fn acts(path: &str, body: &[u8]) -> Result<(), &'static str> {
         p if shows(p) => Ok(()),
         "/submit" => match serde_json::from_slice::<Kind>(body) {
             Ok(k) if all(&k, |k| KINDS.contains(&k.kind.as_str()) && k.brain.is_none()) => Ok(()),
-            _ => Err("not an action that this network takes from outside"),
+            Ok(k) => Err(NOT_HERE.iter().find(|(n, _)| *n == k.kind).map_or("not an action that this network takes from outside", |(_, why)| *why)),
+            Err(_) => Err("not an action"),
         },
         "/improve" => match serde_json::from_slice::<Kind>(body) {
             Ok(k) if all(&k, |k| matches!(k.kind.as_str(), "bounty_improve" | "agile_create" | "agile_move" | "settle_child" | "settle_below")) => Ok(()),
@@ -961,6 +984,17 @@ mod tests {
             wrong.push(format!("the page has no action {kind}"));
         }
         assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
+    /// Serde names every kind there is when it is given one that is not.
+    #[test]
+    fn every_kind_of_action_is_let_in_or_kept_out_by_name() {
+        let told = serde_json::from_str::<crate::wire::MempoolAction>(r#"{"kind":"none of them"}"#).unwrap_err().to_string();
+        let mut there: Vec<&str> = told.split_once("expected one of").expect("the kinds").1.split('`').skip(1).step_by(2).collect();
+        let mut named: Vec<&str> = KINDS.into_iter().chain(NOT_HERE.iter().map(|(n, _)| *n)).collect();
+        there.sort_unstable();
+        named.sort_unstable();
+        assert_eq!(there, named);
     }
 
     #[test]
