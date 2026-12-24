@@ -50,7 +50,8 @@ own shape.
 
 What the lowering does not take (an atom missing from `ins`, a storage key missing from `L`, a
 memory record missing from `L`, `EXP` by an operand, `BLOCKHASH`, `BLOBHASH`, `MLOAD` of more than
-32 composed bytes, the return data size) emits `failRow`, a row no witness satisfies.
+32 composed bytes) emits `failRow`, a row no witness satisfies. The size of the return data is an
+atom: `LowerPath` plans it as a published word.
 So the decision "everything on the path is lowered" is made during the one memoised lowering
 (`lowered`: the circuit holds no `failRow`), and `compileE_sound` needs no hypothesis about
 which operations occur: when every entry of `ins` and `L` holds in `env`, the returned limbs

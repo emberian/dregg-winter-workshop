@@ -4,10 +4,13 @@ import Dreggference.Finality.Core
 import Dreggference.Finality.History
 
 /-!
-The private Ethereum checkpoint writer's account data, in bytes.
-Rust counterparts: dreggference-eth-checkpoint/src/lib.rs and
-dreggference-fill-adapter/src/lib.rs. The caller must authenticate
-the program, account address and privileges, and check the certificate.
+The account data of an Ethereum checkpoint, in bytes, and what a writer of it may change.
+The writer that this is of was a program built into a private Solana validator
+(`dreggference-eth-checkpoint`, removed with revision bcd571a69). The 212 bytes are still the first
+part of the head that `dreggference-fill-adapter` keeps (`src/light.rs`), which has the network's
+bytes after them and advances by its own instruction 12. No theorem is about that instruction:
+`commit_exact` and `write_slices` say what the removed writer did. The caller must authenticate the
+program, account address and privileges, and check the certificate.
 The final tag is independent of the execution block's value.
 -/
 namespace Dreggference.Finality.HeadBytes

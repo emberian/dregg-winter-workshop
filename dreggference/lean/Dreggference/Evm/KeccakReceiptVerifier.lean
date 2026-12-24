@@ -2,10 +2,15 @@
 import Dreggference.Evm.Elab
 
 /-!
-# A verifier of receipts admitted by batch
+# A registry of receipts that one address admits by batch
 
 `KeccakReceiptVerifier` accepts `(vkDigest, statementsRoot)` when a Keccak-256 Merkle path places it
 in a batch root that the registrar has registered (domains `DRGFI/PQVERF02/{LEAF,NODE}/v1`).
+
+**It verifies no proof.** What it accepts is the registrar's word: a receipt is as good as whoever holds that
+key, and the registrar is the first address that anybody passes to `initialize`. A vault or a bridge that settles
+through it, as those of the Foundry tests do, trusts that address with everything it holds. The verifiers of proofs are
+`WhirKeccakVerifier`, `KeccakSlabVerifier` and `BinPcs`.
 
 ## Storage
 

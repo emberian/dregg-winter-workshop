@@ -4,9 +4,10 @@ import Dreggference.Tactics
 
 /-!
 The SDK's staged Fulu transport, the fill adapter's signed append and
-close path, and the native checkpoint writer's read-only page path.
+close path, and the read-only page path of a native checkpoint writer that
+is removed (revision bcd571a69; see `HeadBytes`).
 See spine_vault/origin/adapter/{ethereum.rs,../adapter.rs},
-dreggference-fill-adapter/src/lib.rs and dreggference-eth-checkpoint/src/lib.rs.
+dreggference-fill-adapter/src/lib.rs.
 
 The ledger supplies fresh distinct page accounts, adapter ownership,
 authenticated privileges, a fixed head address and writer, and atomic

@@ -2,7 +2,7 @@
 import Dreggference.Finality.HeadBytes
 
 /-!
-Replay the SDK's native writer trace. Each publication records two complete
+Replay a trace of the native checkpoint writer, which is removed (see `HeadBytes`). Each publication records two complete
 212-byte ETH_HEAD account data images, before and after the transaction.
 Reconstruction starts at genesis, carries the *previous output* to the next
 record, and requires the adapter to read the resulting execution pin.
