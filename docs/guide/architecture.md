@@ -96,7 +96,7 @@ What you need for an exit is your account's record and its path under the last s
 
 **While batches settle nobody can force a withdrawal of an account under a key.** The queue on Solana takes in deposits, and messages for the ledger's Solana programs, which a vault that settles by proof has none of. A sequencer that leaves a withdrawal out for ever, and settles a batch now and then, keeps that money there.
 
-The lamports of a public pool have no holder that the vault knows, and stay in it. So `keygen` gives a vault that settles by proof neither pool nor notes, and a committee's vault none with `--no-pool`.
+The lamports of a public pool have no holder that the vault knows, and stay in it. Private notes have no way out of a frozen vault yet either (above). `keygen --no-pool` makes a network without both; a vault where Solana runs each batch itself never has them.
 
 ## What you still trust
 
