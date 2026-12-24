@@ -56,7 +56,7 @@ export function Build(p: { chain: Chain; session: Session }) {
       <Show when={found()}>{f => <div class="answer"><Facts of={[["Balance", sol(f().lamports)], ["Updates signed", count(f().nonce)], ["As of batch", count(f().batches - 1n)], ["Cost", `${count(f().units)} compute units, ${count(f().path)} bytes of instruction data`]]} /></div>}</Show>
       <h3>From your program</h3>
       <Code text={calls(base58(n().vault), base58(n().bridge), HOME)} what="the call" />
-      <p class="fine"><a href="#/docs/solana-programs">Every field of the answer, calls into the ledger and out of it, and accounts that cross</a></p>
+      <p class="fine"><a href="#/docs/solana-programs">Every field of the answer, calls into Solana² and out of it, and accounts that cross</a></p>
     </Panel>
     <Panel title="Pay into an account from Solana" note="A deposit is one instruction of about 11,000 compute units. The next batch credits it, usually within 10 seconds. Solana also holds about 0.0009 SOL of rent for the deposit's record, and returns it to the payer after the batch has settled.">
       <Code text={pays(base58(n().vault), base58(n().bridge))} what="the instruction" />
