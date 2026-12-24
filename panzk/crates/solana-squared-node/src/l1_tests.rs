@@ -1346,6 +1346,63 @@ fn settles_when_nothing_is_answered(n: &Net, l: &InMemoryLiteSvmL1, a: &L1Action
     (landed, attempts)
 }
 
+/// The same batch proved in each of `VAULT_ROOMS`, and what its key, its settlement and its exit take by the Rust program and by Lean's: transactions, fees, bytes, and the units of each instruction.
+#[test]
+#[ignore = "VAULT_ROOMS names the rooms; the larger ones take minutes and gigabytes"]
+fn a_batch_of_each_room_by_either_program() {
+    for room in std::env::var("VAULT_ROOMS").expect("VAULT_ROOMS").split(' ') {
+        let programs = Programs::read(&workshop().join("panzk/crates/panzk-zkvm/artifacts/sem_vm/solana_squared_l1"), room).unwrap();
+        let counts = ROOMS.iter().find(|r| r.0 == room).unwrap().1.counts().unwrap();
+        let exits = [Exit::pay([0xE1; 32], 1_000_000)];
+        let (mut n, ledger, keys) = step_net(|m| m.execution.clone());
+        let (proof, after) = batch(&n.manifest, &ledger, &keys, &exits[0].recipient).prove_l1(Opening1::of_room(room), &counts, [5; 32]).unwrap();
+        let (vk_words, proof_words) = (proof.key(&programs).unwrap(), proof.words().unwrap());
+        n.manifest.execution = L1ExecutionKind::in_room(format!("{room}:{}", hex::encode(sealed_key_digest(&vk_words))));
+        println!("{room}: a proof of {} bytes, a key of {}, a book of {}", 8 * (proof_words.len() - machine::written_from(&vk_words)), 8 * vk_words.len(), 8 * programs.book.len());
+        for (name, so) in [("rust", program()), ("lean", crate::vault_program::LEAN.to_vec())] {
+            let l = bootstrap_l1(&n.manifest, &so, &n.keys).unwrap();
+            l.warp_slots(n.manifest.slot_len).unwrap();
+            let purse = || l.balance(&l.payer().unwrap().pubkey().to_bytes()).unwrap();
+            let mut told = 0;
+            let mut tell = |what: &str, before: u64| {
+                let all = l.rpc.spent(&l.program_id);
+                let new = &all[told..];
+                told = all.len();
+                let sum = |f: fn(&super::litesvm_backend::Spent) -> u64| new.iter().map(f).sum::<u64>();
+                println!(
+                    "{room} {name} {what}: {} transactions, {} units, {} lamports of fees, {} bytes, the payer has {} lamports less", new.len(), sum(|t| t.units), sum(|t| t.fee),
+                    sum(|t| t.bytes as u64), i128::from(before) - i128::from(purse())
+                );
+                let mut by_op = std::collections::BTreeMap::<u8, Vec<u64>>::new();
+                new.iter().flat_map(|t| &t.ops).for_each(|(op, units)| by_op.entry(*op).or_default().push(*units));
+                by_op.iter().for_each(|(op, units)| println!("{room} {name} {what} op {op}: {} calls, {} units, {units:?}", units.len(), units.iter().sum::<u64>()));
+            };
+            tell("before", purse());
+            for (what, k) in [("the key sealed", &vk_words), ("the book sealed", &programs.book)] {
+                let before = purse();
+                l.seal_key(k).unwrap();
+                tell(what, before);
+            }
+            let before = purse();
+            l.deposit(20_000_000, &solana_key(&A), None).unwrap();
+            tell("a deposit", before);
+            let before = purse();
+            let h = next(&l, l.vault_address, after.commitment(), &exits);
+            l.execute_action(&L1Action::SettleTrustlessProof {
+                header: h, cert: n.certify(&h, &[0, 1, 2]).into(), between: vec![], vk_words: vk_words.clone(), book_words: programs.book.clone(), proof_words: proof_words.clone(),
+                deposits: vec![panzk_zkvm::solana_squared::Deposit::value(20_000_000, solana_key(&A)).crossing().unwrap()], exits: vec![exits[0].crossing()], shown: None, keep: false,
+            })
+            .unwrap();
+            assert_eq!(l.observe_vault().unwrap().state, after.commitment());
+            tell("settled", before);
+            let before = purse();
+            l.execute_action(&L1Action::ClaimExit { first: h.seq, exits: exits.to_vec(), index: 0 }).unwrap();
+            assert_eq!(l.balance(&exits[0].recipient).unwrap(), 1_000_000);
+            tell("the exit claimed", before);
+        }
+    }
+}
+
 /// Batches settled by a last proof. They need `solana_squared_sbf.so` built with its feature `last-proof` (`SOLANA_SQUARED_LAST_PROOF_SO`, or the program
 /// crate's `target/last-proof`) and the artifacts of `scripts/emit-all solift/last-proof`.
 #[cfg(feature = "last-proof")]

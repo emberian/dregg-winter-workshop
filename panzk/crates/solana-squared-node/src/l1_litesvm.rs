@@ -50,6 +50,15 @@ struct Landed {
     at: i64,
 }
 
+/// What a transaction took ([`LiteSvmRpc::spent`]).
+#[cfg(test)]
+pub(super) struct Spent {
+    pub units: u64,
+    pub fee: u64,
+    pub bytes: usize,
+    pub ops: Vec<(u8, u64)>,
+}
+
 struct Svm {
     svm: LiteSVM,
     recent: VecDeque<Hash>,
@@ -199,6 +208,34 @@ impl LiteSvmRpc {
 
     fn lock(&self) -> Result<MutexGuard<'_, Svm>, String> {
         self.svm.lock().map_err(|_| "the embedded L1 stopped in the middle of a transaction".into())
+    }
+
+    /// What each transaction that went through took, in the order they did, with the units of every call of `program` in it by its first byte.
+    #[cfg(test)]
+    pub(super) fn spent(&self, program: &Address) -> Vec<Spent> {
+        let (l, id) = (self.lock().unwrap(), Pubkey::new_from_array(*program));
+        let (invoked, consumed) = (format!("Program {id} invoke [1]"), format!("Program {id} consumed "));
+        let of = |t: &Landed| {
+            let tx = decode_transaction(&t.tx).unwrap();
+            let mut calls = tx.message.instructions().iter().filter(|i| t.named[i.program_id_index as usize] == id).map(|i| i.data[0]);
+            let (mut ops, mut depth) = (vec![], 0);
+            for line in &t.logs {
+                // A program that this one calls and that calls it back is part of the call.
+                if line.contains(" invoke [") {
+                    depth = line.rsplit('[').next().unwrap().trim_end_matches(']').parse().unwrap();
+                    if *line == invoked {
+                        ops.push((calls.next().unwrap(), 0));
+                    }
+                } else if let Some(n) = line.strip_prefix(&consumed).filter(|_| depth == 1) {
+                    ops.last_mut().unwrap().1 = n.split(' ').next().unwrap().parse().unwrap();
+                } else if line.ends_with(" success") {
+                    depth -= 1;
+                }
+            }
+            assert!(calls.next().is_none(), "the log was cut");
+            Spent { units: t.units, fee: t.fee, bytes: t.tx.len(), ops }
+        };
+        l.order.iter().map(|s| &l.landed[s]).filter(|t| t.err.is_none() && !t.tx.is_empty()).map(of).collect()
     }
 
     /// Move the clock on by `slots`: the slot it is at then.
