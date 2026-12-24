@@ -83,7 +83,8 @@ If no batch settles for the lease and the wind time after it, anybody may freeze
 | A treasury with a floor | updates of its own circuit, none larger than the floor allows | in the program; no command yet |
 | A program's account that came down, up to two ledgers deep | landing it at its old address | in the program (`crossing::ESCAPE`) |
 | A shielded note | a spend of the note against the last settled state (`WindOut` `Moves.note`) | in the program, as instructions 90 to 93 of `note_out.rs`; no command yet, and the vault that Lean emits does not have them |
-| An account made in a child ledger | its opening under the child's last root | proved of the model (`Moves.below`); not in either program |
+| An account of a key in a child ledger | `solana-squared escape --below … --below-opening`: its opening in the child's state, and its key's signature for that child | works; the opening is a file from whoever keeps the child, and no command writes it. The children that this network's nodes keep have no accounts of keys |
+| Lamports at a Solana address in a child ledger | | no way out of a frozen vault: bring them up into the ledger while batches settle. Neither program can tell yet whether an address below has been paid (the model's `Moves.below` can) |
 | An account under ML-DSA device keys or a guarded wallet | | no way out: Solana checks neither signature |
 
 What you need for an exit is your account's record and its path under the last settled root. The light client has both at `GET /light/account/<hex>`, and any member or light client that kept the batches can give them.

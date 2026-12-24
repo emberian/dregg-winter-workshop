@@ -140,7 +140,8 @@ pub enum Ops {
         /// For an account of a key of a child ledger: the child's address in the network, whose account holds what the child's accounts have.
         #[arg(long, value_parser = address, requires = "below_opening")]
         below: Option<Pubkey>,
-        /// A file with what the child's ledger gives for the account, in hex (`Ledger::escape_from_below`): whoever keeps the child has it.
+        /// A file with what the child's ledger gives for the account, in hex (`Ledger::escape_from_below`), from whoever keeps the child. No command writes it, and the children whose state
+        /// `GET /child/<number>` has are of Solana accounts alone, which do not leave by this.
         #[arg(long, requires = "below")]
         below_opening: Option<PathBuf>,
     },
