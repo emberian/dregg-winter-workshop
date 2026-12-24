@@ -903,7 +903,9 @@ def build(src, commit, gates, d, crates, ws, last):
         what = man if man != "Cargo.toml" else one or f"{len(crates)} crates"
         want = {tuple(t) for g in gs for t in g["targets"]}
         pick = [one] if one else sorted(crates) if man == "Cargo.toml" else []
-        said, secs, peak, jobs = {}, 0, 0, BUILD_JOBS if man == "Cargo.toml" else 10 if FORGE else 4
+        said, secs, peak, jobs = {}, 0, 0, BUILD_JOBS if man == "Cargo.toml" else 6 if FORGE else 4
+        if FORGE and testing():                      # six compilers took 11 GB, and the tests beside them stood waiting for memory
+            jobs = 3
 
         def leave_out(c, kind, name):
             """Without this target; for a library, without its crate and, unless only its tests fail, what is built from it."""
