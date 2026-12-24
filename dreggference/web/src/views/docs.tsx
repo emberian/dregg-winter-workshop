@@ -9,7 +9,7 @@ const REPOSITORY = "https://github.com/emberian/dregg-winter-workshop/blob/main/
 /** The pages in the order they are read, under what they are for. A file that is not named here is not shown. */
 const PARTS = [
   ["Protocol", ["README", "architecture", "privacy"]],
-  ["Run a network", ["localnet", "operating", "consensus", "provers", "monitoring"]],
+  ["Run a network", ["localnet", "operating", "consensus", "provers", "ledgers", "monitoring"]],
   ["Build", ["solana-programs", "ethereum-orders", "replaceable-verifiers", "private-programs", "credentials", "trading", "markets", "http-api"]],
 ] as const;
 
