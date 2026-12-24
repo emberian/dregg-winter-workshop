@@ -274,21 +274,22 @@ pub(crate) fn one_verifier_takes(name: &str, p: &LastWireProof) {
     }
 }
 
-/// One book takes proofs in two rooms, each by its room's descriptor: other programs, transcripts, folds and trees.
+/// One book takes proofs in the rooms whose batches are folded, each by its room's descriptor: other programs, transcripts, folds and trees.
 #[test]
 fn one_verifier_reads_the_shape_of_its_proof() {
-    for (name, n) in [("small", 1), ("large", 10)] {
+    let rooms = super::super::fold::ROOMS;
+    for (name, n) in rooms.into_iter().zip([1, 10]) {
         let (p, _) = batch(n).prove_last_wire(LastOpening::ROOM, &room(name).counts().unwrap(), [7; 32]).unwrap();
         one_verifier_takes(name, &p);
     }
-    assert_ne!(descriptor("small").digest(), descriptor("large").digest());
+    assert_ne!(descriptor(rooms[0]).digest(), descriptor(rooms[1]).digest());
 }
 
 /// What it costs to prove that the verifier accepted a proof, transparent, and what the proof is.
 #[test]
 #[ignore = "a measurement; prints"]
 fn what_a_verified_proof_costs() {
-    let name = std::env::var("VERIFIER_ROOM").unwrap_or("large".into());
+    let name = std::env::var("VERIFIER_ROOM").unwrap_or("open".into());
     let book = SemVmProgram::from_lean_book_bytes(&verifier("verifier.sembook")).unwrap();
     let (p, _) = batch(if name == "small" { 1 } else { 10 }).prove_last_wire(LastOpening::ROOM, &room(&name).counts().unwrap(), [7; 32]).unwrap();
     let block = descriptor(&name).main_block(&p.streams().unwrap()).unwrap();
