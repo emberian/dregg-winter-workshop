@@ -21,7 +21,10 @@ later are returned.
   `limit` rounds from the end, a configuration in which an earlier one embeds ends the driving and the rest
   stays a loop; that this happens on every path is Kruskal's theorem (`Wqo.homeoEmbed_wqo`).
 * `supercompile_eval`: the pass on a region that ends in such a loop, its first configuration read off the
-  nodes before the loop.
+  nodes before the loop. Only the carried words the region returns come out of the loop.
+* `driveAt_eval`, `superAll_eval`: the pass on a loop that has nodes after it. It keeps as many results as it has
+  carried words, a copy of a word that is read in place of each that is not (`keepAt`), so those nodes are as they
+  were (`nodes_set`); `superAll` drives every loop that is a node of the region.
 * `compileBest_sat_iff`, `compileBest_rows_le`: the circuit of the driven region where that has no more rows
   of any kind, and otherwise the one of `Slab.compileOpt`. -/
 
@@ -1076,6 +1079,262 @@ theorem supercompile_inputs (limit : Nat) (r : WRegion) : (supercompile limit r)
     split <;> rfl
   · rfl
 
+/-! ## A loop with code after it -/
+
+/-- A node's value is a function of the ports it reads. -/
+theorem evalWNode_congr (ins : List WVal) (st : WExecState) (act : Bool) : ∀ (nd : WNode) (vals vals' : List (List WVal)),
+    (∀ p ∈ Opt.reads nd, getWVal ins vals p = getWVal ins vals' p) → evalWNode nd ins vals st act = evalWNode nd ins vals' st act := by
+  intro nd vals vals' hr
+  have list : ∀ ps : List WPort, (∀ p ∈ ps, p ∈ Opt.reads nd) → ps.mapM (getWVal ins vals) = ps.mapM (getWVal ins vals') :=
+    fun ps hps => mapM_congr' ps fun p hp => hr p (hps p hp)
+  cases nd with
+  | const64 c => simp only [evalWNode]
+  | binOp op a b =>
+    have ha := hr a (by simp [Opt.reads])
+    have hb := hr b (by simp [Opt.reads])
+    simp only [evalWNode, ha, hb]
+  | cmpOp op a b =>
+    have ha := hr a (by simp [Opt.reads])
+    have hb := hr b (by simp [Opt.reads])
+    simp only [evalWNode, ha, hb]
+  | shiftConst op a k =>
+    have ha := hr a (by simp [Opt.reads])
+    simp only [evalWNode, ha]
+  | assertNz c =>
+    have hc := hr c (by simp [Opt.reads])
+    simp only [evalWNode, hc]
+  | gamma p args t e =>
+    have hp := hr p (by simp [Opt.reads])
+    have hargs := list args fun q hq => by simp [Opt.reads, hq]
+    simp only [evalWNode, hp, hargs]
+  | theta n args body =>
+    have hargs := list args fun q hq => by simp [Opt.reads, hq]
+    simp only [evalWNode, hargs]
+  | angelicWitness w g deps =>
+    have hdeps := list deps fun q hq => by simp [Opt.reads, hq]
+    simp only [evalWNode, hdeps]
+  | ramLoad l a =>
+    have hl := hr l (by simp [Opt.reads])
+    have ha := hr a (by simp [Opt.reads])
+    simp only [evalWNode, hl, ha]
+  | ramStore l a v =>
+    have hl := hr l (by simp [Opt.reads])
+    have ha := hr a (by simp [Opt.reads])
+    have hv := hr v (by simp [Opt.reads])
+    simp only [evalWNode, hl, ha, hv]
+  | shoutRead t l i =>
+    have hl := hr l (by simp [Opt.reads])
+    have hi := hr i (by simp [Opt.reads])
+    simp only [evalWNode, hl, hi]
+  | coprocCall k i o =>
+    have ho := hr o (by simp [Opt.reads])
+    simp only [evalWNode, ho]
+
+/-- For each carried word the one returned in its place: itself where it is read, and elsewhere one that is read. -/
+def keepAt (k : Nat) (rs : List Nat) : List Nat := (List.range k).map fun i => if i ∈ rs then i else rs.headD 0
+
+theorem keepAt_get {α : Type} (g : Nat → α) (k : Nat) (rs : List Nat) {l : Nat} (hl : l ∈ rs) :
+    ((keepAt k rs).map g)[l]? = if l < k then some (g l) else none := by
+  unfold keepAt
+  rw [List.getElem?_map, List.getElem?_map]
+  split
+  · rename_i h
+    rw [List.getElem?_range h]
+    simp [hl]
+  · rename_i h
+    rw [List.getElem?_eq_none (by simpa using Nat.le_of_not_lt h)]
+    rfl
+
+/-- Node `j` with other results where nobody reads: the ports that are read say the same. -/
+theorem getWVal_set {ins : List WVal} {vals : List (List WVal)} {j : Nat} {x x' : List WVal} {rs : List Nat}
+    (hx : vals[j]? = some x) (hag : ∀ l ∈ rs, x'[l]? = x[l]?) {p : WPort} (hp : ∀ l, p = .out j l → l ∈ rs) :
+    getWVal ins (vals.set j x') p = getWVal ins vals p := by
+  cases p with
+  | inp i => rfl
+  | out n l =>
+    simp only [getWVal]
+    by_cases hn : n = j
+    · subst hn
+      have hlt : n < vals.length := by
+        rcases Nat.lt_or_ge n vals.length with h | h
+        · exact h
+        · rw [List.getElem?_eq_none h] at hx; cases hx
+      rw [List.getElem?_set_self hlt, hx]
+      exact hag l (hp l rfl)
+    · rw [List.getElem?_set_ne (Ne.symm hn)]
+
+theorem set_last {α : Type} (vals : List α) (o o' : α) {j : Nat} (hj : j = vals.length) : (vals ++ [o]).set j o' = vals ++ [o'] := by
+  subst hj
+  rw [List.set_append_right _ _ (Nat.le_refl _)]
+  simp
+
+/-- Nodes that read of node `j` only the results `rs` run the same when its other results are replaced. -/
+theorem nodes_set (ins : List WVal) (act : Bool) {j : Nat} {x x' : List WVal} {rs : List Nat} (hag : ∀ l ∈ rs, x'[l]? = x[l]?) :
+    ∀ (post : List WNode) (vals : List (List WVal)) (st : WExecState), vals[j]? = some x →
+      (∀ nd ∈ post, ∀ p ∈ Opt.reads nd, ∀ l, p = .out j l → l ∈ rs) →
+      evalWNodes post ins (vals.set j x') st act = (evalWNodes post ins vals st act).map (fun r => (r.1.set j x', r.2)) ∧
+        ∀ r, evalWNodes post ins vals st act = some r → r.1[j]? = some x
+  | [], vals, st, hx, _ => by
+    simp only [evalWNodes, Option.map_some, true_and]
+    intro r h
+    cases h
+    exact hx
+  | nd :: post, vals, st, hx, hr => by
+    have hlt : j < vals.length := by
+      rcases Nat.lt_or_ge j vals.length with h | h
+      · exact h
+      · rw [List.getElem?_eq_none h] at hx; cases hx
+    have e : evalWNode nd ins (vals.set j x') st act = evalWNode nd ins vals st act :=
+      evalWNode_congr ins st act nd _ _ fun p hp => getWVal_set hx hag (hr nd List.mem_cons_self p hp)
+    simp only [evalWNodes, e]
+    cases h : evalWNode nd ins vals st act with
+    | none => simp
+    | some q =>
+      obtain ⟨o, st1⟩ := q
+      have hx' : (vals ++ [o])[j]? = some x := by rw [List.getElem?_append_left hlt]; exact hx
+      have ih := nodes_set ins act hag post (vals ++ [o]) st1 hx' fun n hn => hr n (List.mem_cons_of_mem _ hn)
+      rw [List.set_append_left _ _ hlt] at ih
+      exact ih
+
+/-- Drive the loop at node `j`. It keeps as many results as it has carried words, so the nodes after it are as they
+were: a carried word they read is where it was, and one nobody reads is a copy of one that is read, which costs no
+row. Any other region is returned as it is. -/
+def driveAt (limit j : Nat) : WRegion → WRegion
+  | .mk tys ns outs =>
+    match ns[j]? with
+    | some (.theta n args body) =>
+      match Loop.of? args.length (keepAt args.length (readsOf j ((ns.drop (j + 1)).flatMap Opt.reads ++ outs))) limit body with
+      | some L =>
+        let known := args.map (absPort [] (absNs (ns.take j) [] []))
+        .mk tys (ns.take j ++ .theta 1 args (L.drive n known []) :: ns.drop (j + 1)) outs
+      | none => .mk tys ns outs
+    | _ => .mk tys ns outs
+
+theorem driveAt_eval (limit j : Nat) (r : WRegion) (ws : List Word64) (st : WExecState) (act : Bool) :
+    (driveAt limit j r).eval (ws.map .w64) st act = r.eval (ws.map .w64) st act := by
+  obtain ⟨tys, ns, outs⟩ := r
+  rw [driveAt]
+  split
+  · rename_i n args body hj
+    dsimp only
+    split
+    · rename_i L hL
+      obtain ⟨wf, hk, hkeep, hbody⟩ := Loop.of?_spec hL
+      have hlt : j < ns.length := by
+        rcases Nat.lt_or_ge j ns.length with h | h
+        · exact h
+        · rw [List.getElem?_eq_none h] at hj; cases hj
+      have hns : ns = ns.take j ++ .theta n args body :: ns.drop (j + 1) := by
+        have hget : ns[j] = .theta n args body := by
+          rw [List.getElem?_eq_getElem hlt, Option.some.injEq] at hj; exact hj
+        rw [← hget, List.getElem_cons_drop, List.take_append_drop]
+      have hpl : (ns.take j).length = j := by rw [List.length_take]; omega
+      generalize ns.take j = pre at *
+      generalize ns.drop (j + 1) = post at *
+      subst hpl
+      subst hns
+      have hrd : ∀ p ∈ post.flatMap Opt.reads ++ outs, ∀ l, p = .out pre.length l →
+          l ∈ readsOf pre.length (post.flatMap Opt.reads ++ outs) := fun p hp l e => mem_readsOf (e ▸ hp)
+      generalize readsOf pre.length (post.flatMap Opt.reads ++ outs) = rs at *
+      rw [eval_mk, eval_mk]
+      split
+      · rw [evalWNodes_append, evalWNodes_append]
+        cases h1 : evalWNodes pre (ws.map .w64) [] st act with
+        | none => rfl
+        | some p =>
+          obtain ⟨vals, st1⟩ := p
+          have hlen : vals.length = pre.length := by simpa using nodes_length pre _ _ _ _ _ h1
+          have hsound := absNs_sound pre [] [] (ws.map .w64) [] st act vals st1 (soundE_nil (sound_nil _)) h1
+          simp only [Option.bind_some, evalWNodes, evalWNode]
+          cases h2 : args.mapM (getWVal (ws.map .w64) vals) with
+          | none => rfl
+          | some a =>
+            obtain ⟨us, rfl, hul⟩ := words_mapM (nodes_words pre _ [] (words_nil ws) st act vals st1 h1) args a h2
+            have hfit := fits_sound (sound_ports hsound args _ h2)
+            simp only [iterate_one]
+            rw [Loop.drive_eval wf act n [] _ us st1 hfit (hul.trans hk.symm), Loop.run, hbody, hkeep]
+            cases h3 : iterateW (fun xs s => body.eval xs s act) n (us.map .w64) st1 with
+            | none => rfl
+            | some q =>
+              obtain ⟨o, st2⟩ := q
+              obtain ⟨vs, rfl, hvl⟩ := words_iterate (fun ws st o st' h => region_words body ws st act o st' h) n us st1 o st2 h3
+              have hbl : body.outputs.length = args.length := by
+                unfold Loop.of? at hL
+                split at hL
+                · split at hL
+                  · rename_i hc; exact hc.2.2.1
+                  · cases hL
+                · cases hL
+              have hvk : vs.length = args.length := by
+                rw [hvl]; split
+                · exact hul
+                · exact hbl
+              have hkl : ∀ i ∈ keepAt args.length rs, i < args.length := fun i hi => by
+                have := wf.keep i (hkeep ▸ hi); rwa [hk] at this
+              have hproj : project (keepAt args.length rs) (vs.map .w64) =
+                  some ((keepAt args.length rs).map fun i => .w64 (vs.getD i 0#64)) :=
+                mapM_some _ fun i hi => by
+                  have : i < vs.length := hvk ▸ hkl i hi
+                  simp [List.getD_eq_getElem?_getD, this]
+              simp only [Option.bind_some, hproj, Option.map_some]
+              have hag : ∀ l ∈ rs, ((keepAt args.length rs).map fun i => WVal.w64 (vs.getD i 0#64))[l]? =
+                  (vs.map WVal.w64)[l]? := fun l hl => by
+                rw [keepAt_get _ _ _ hl]
+                split
+                · rename_i h
+                  have : l < vs.length := hvk ▸ h
+                  simp [List.getD_eq_getElem?_getD, this]
+                · rename_i h
+                  rw [List.getElem?_eq_none (by simp; omega)]
+              have hx : (vals ++ [vs.map WVal.w64])[pre.length]? = some (vs.map .w64) := by
+                rw [← hlen]; simp
+              obtain ⟨e1, e2⟩ := nodes_set (ws.map .w64) act hag post (vals ++ [vs.map .w64]) st2 hx
+                fun nd hn p hp => hrd p (List.mem_append_left _ (List.mem_flatMap.mpr ⟨nd, hn, hp⟩))
+              rw [set_last _ _ _ hlen.symm] at e1
+              rw [e1]
+              cases h4 : evalWNodes post (ws.map .w64) (vals ++ [vs.map .w64]) st2 act with
+              | none => rfl
+              | some r =>
+                simp only [Option.map_some, Option.bind_some]
+                rw [mapM_congr' outs fun p hp => getWVal_set (ins := ws.map .w64) (e2 r h4) hag (hrd p (List.mem_append_right _ hp))]
+      · rfl
+    · rfl
+  · rfl
+
+theorem driveAt_inputs (limit j : Nat) (r : WRegion) : (driveAt limit j r).inputs = r.inputs := by
+  obtain ⟨tys, ns, outs⟩ := r
+  rw [driveAt]
+  split
+  · dsimp only
+    split <;> rfl
+  · rfl
+
+/-- Drive every loop of a region that is a node of it: the last one returning only what is read (`supercompile`), the
+others as many words as they carry (`driveAt`). -/
+def superAll (limit : Nat) (r : WRegion) : WRegion :=
+  supercompile limit ((List.range (r.nodes.length - 1)).foldl (fun r j => driveAt limit j r) r)
+
+theorem driveAll_eval (limit : Nat) (ws : List Word64) (st : WExecState) (act : Bool) : ∀ (js : List Nat) (r : WRegion),
+    (js.foldl (fun r j => driveAt limit j r) r).eval (ws.map .w64) st act = r.eval (ws.map .w64) st act
+  | [], _ => rfl
+  | j :: js, r => by
+    simp only [List.foldl_cons]
+    rw [driveAll_eval limit ws st act js, driveAt_eval]
+
+theorem driveAll_inputs (limit : Nat) : ∀ (js : List Nat) (r : WRegion),
+    (js.foldl (fun r j => driveAt limit j r) r).inputs = r.inputs
+  | [], _ => rfl
+  | j :: js, r => by
+    simp only [List.foldl_cons]
+    rw [driveAll_inputs limit js, driveAt_inputs]
+
+theorem superAll_eval (limit : Nat) (r : WRegion) (ws : List Word64) (st : WExecState) (act : Bool) :
+    (superAll limit r).eval (ws.map .w64) st act = r.eval (ws.map .w64) st act := by
+  rw [superAll, supercompile_eval, driveAll_eval]
+
+theorem superAll_inputs (limit : Nat) (r : WRegion) : (superAll limit r).inputs = r.inputs := by
+  rw [superAll, supercompile_inputs, driveAll_inputs]
+
 /-! ## The circuit -/
 
 open Dsig.Compiler.SlabCircuit
@@ -1083,30 +1342,30 @@ open Dsig.Compiler.SlabCircuit
 /-- The rows of a circuit by kind: products of words, of integers, and table reads. -/
 def rowsOf (c : SlabCircuit) : Nat × Nat × Nat := (c.andRows.length, c.mulRows.length, c.shoutReads.length)
 
-/-- The circuit of the driven region when it has no more rows of any kind, else that of the region. -/
+/-- The circuit of the region with its loops driven when it has no more rows of any kind, else that of the region. -/
 def compileBest (limit : Nat) (T : List (List Word64)) (pubIn : List Nat) (r : WRegion) : Option SlabCircuit :=
   match Slab.compileOpt T pubIn r with
-  | none => Slab.compileOpt T pubIn (supercompile limit r)
+  | none => Slab.compileOpt T pubIn (superAll limit r)
   | some a =>
-    match Slab.compileOpt T pubIn (supercompile limit r) with
+    match Slab.compileOpt T pubIn (superAll limit r) with
     | none => some a
     | some b =>
       if b.andRows.length ≤ a.andRows.length ∧ b.mulRows.length ≤ a.mulRows.length ∧ b.shoutReads.length ≤ a.shoutReads.length
       then some b else some a
 
-theorem supercompile_statement (limit : Nat) (T : List (List Word64)) (pubIn : List Nat) (r : WRegion) (ins pub : List Word64) :
-    Slab.Statement T pubIn (supercompile limit r) ins pub ↔ Slab.Statement T pubIn r ins pub := by
+theorem superAll_statement (limit : Nat) (T : List (List Word64)) (pubIn : List Nat) (r : WRegion) (ins pub : List Word64) :
+    Slab.Statement T pubIn (superAll limit r) ins pub ↔ Slab.Statement T pubIn r ins pub := by
   unfold Slab.Statement
-  rw [supercompile_inputs, supercompile_eval]
+  rw [superAll_inputs, superAll_eval]
 
 /-- The circuit has a witness on `pub` exactly when `r` runs on some inputs with the public words `pub`. -/
 theorem compileBest_sat_iff {limit : Nat} {T : List (List Word64)} {pubIn : List Nat} {r : WRegion} {c : SlabCircuit}
     (h : compileBest limit T pubIn r = some c) (pub : List Word64) :
     (∃ w, c.Sat pub w) ↔ ∃ ins, Slab.Statement T pubIn r ins pub := by
-  have driven : ∀ {b}, Slab.compileOpt T pubIn (supercompile limit r) = some b →
+  have driven : ∀ {b}, Slab.compileOpt T pubIn (superAll limit r) = some b →
       ((∃ w, b.Sat pub w) ↔ ∃ ins, Slab.Statement T pubIn r ins pub) := fun hb => by
     rw [Slab.compileOpt_sat_iff hb]
-    exact exists_congr fun ins => supercompile_statement limit T pubIn r ins pub
+    exact exists_congr fun ins => superAll_statement limit T pubIn r ins pub
   unfold compileBest at h
   split at h
   · exact driven h
@@ -1144,7 +1403,7 @@ theorem compileBest_rows_le {limit : Nat} {T : List (List Word64)} {pubIn : List
     · rename_i hc; cases h; exact hc
     · cases h; exact ⟨Nat.le_refl _, Nat.le_refl _, Nat.le_refl _⟩
 
-#assert_std_axioms absR_sound Loop.drive_eval Loop.drive_size_bounded supercompile_eval compileBest_sat_iff compileBest_wf
-  compileBest_rows_le
+#assert_std_axioms absR_sound Loop.drive_eval Loop.drive_size_bounded supercompile_eval driveAt_eval superAll_eval
+  compileBest_sat_iff compileBest_wf compileBest_rows_le
 
 end Dsig.Compiler.WRegion.Loop
