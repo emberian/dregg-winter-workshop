@@ -2167,6 +2167,16 @@ pub struct BodyWire {
     pub public_hex: String,
 }
 
+/// The records of the notes that a batch made, by which their owners find them.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BatchNotes {
+    /// Of the shielded account.
+    pub pool: Vec<ShieldedRecordWire>,
+    /// Of markets of claims, each with its market.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub markets: Vec<(Root, ShieldedRecordWire)>,
+}
+
 /// Peer-to-peer protocol messages exchanged among `NodeCore` instances.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -2343,7 +2353,7 @@ pub enum WireMsg {
         after_hex: String,
         after_cert_hex: String,
         /// Of the notes that the batch made.
-        records: Vec<ShieldedRecordWire>,
+        records: BatchNotes,
         /// [`Script::to_bytes`](crate::again::Script::to_bytes): what makes the state after the batch from the one before it. A member that has let go of it leaves it out.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         script_hex: Option<String>,

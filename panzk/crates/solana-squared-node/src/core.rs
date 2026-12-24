@@ -80,7 +80,7 @@ use crate::terms::{KeyJob, MadeKeys, Terms, read_steps};
 use crate::slots::{self, SlotKeys};
 use crate::wal::{ReplayState, Wal, WalRecord};
 use crate::wire::{
-    self, BinReader, BinWriter, DoorsQuery, PeerId, ProverJob, ProverOutput, RpcRequest, RpcResponse, ShieldedRecordWire, WireMsg, WsEvent, decode_availability, encode_availability,
+    self, BatchNotes, BinReader, BinWriter, DoorsQuery, PeerId, ProverJob, ProverOutput, RpcRequest, RpcResponse, WireMsg, WsEvent, decode_availability, encode_availability,
     read_claim_proof, read_op_cert, write_op_cert,
 };
 
@@ -285,7 +285,7 @@ pub struct Strip {
     pub after: After,
     pub after_cert: Certificate,
     /// The records of the notes that it made.
-    pub records: Vec<ShieldedRecordWire>,
+    pub records: BatchNotes,
     /// What makes that state from the one before. It is there until states that L1 has settled make it needless.
     pub script: Option<Vec<u8>>,
     /// What shows L1 the claims it leaves, for whoever settles it. Nobody signs this: L1 finds out by itself whether it shows them.
@@ -1201,6 +1201,13 @@ impl Common {
         Ok(crate::below::Kept::find(&s.ledger, &s.below, &self.env.of, code, path)?.json(code))
     }
 
+    /// The notes of a market of claims, as everybody sees them.
+    fn claim_notes(&self, address: &str) -> Result<Value, String> {
+        let (s, at) = (self.state(), panzk_zkvm::solana_squared::step::claims::key_of(&decode_hex_exact("a market", address)?));
+        let m = s.markets.as_ref().ok_or("this network has no such markets")?;
+        crate::claims::notes(m, &at, self.notes.iter().flat_map(|n| n.of_market(s.seq, at)), self.notes.as_ref().is_some_and(|n| n.whole(s.seq)))
+    }
+
     /// The state as wallets read it, without the first `leaves` commitments, `spent` nullifiers and `records` payments of the shielded account.
     fn desk_state(&self, [leaves, spent, records]: [usize; 3]) -> Value {
         let (s, dec) = (self.state(), |n: u64| Value::String(n.to_string()));
@@ -1771,6 +1778,8 @@ impl NodeCore {
             RpcRequest::GetDeskStateSince { leaves, spent, records } => Ok(c.desk_state([leaves, spent, records])),
             RpcRequest::QuoteAmm { sell, amount } => c.quote(sell, amount),
             RpcRequest::GetMarkets => Ok(crate::markets::view(&c.env, c.state())),
+            // A market's records are in no state.
+            RpcRequest::QuoteMarket { of: crate::markets::MarketQuote::ClaimNotes { address } } => c.claim_notes(&address),
             RpcRequest::QuoteMarket { of } => crate::markets::quote(&c.env, c.state(), &of),
             RpcRequest::GetAccountLightProof { account_key } => c.account_proof(&account_key),
             RpcRequest::GetChild { child } => c.child(child),

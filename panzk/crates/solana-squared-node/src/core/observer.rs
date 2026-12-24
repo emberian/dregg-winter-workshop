@@ -189,7 +189,7 @@ impl Worker {
             }
             WireMsg::PublishDaStrip { .. } => {
                 // It has no state to go on from.
-                let s = Strip { script: None, records: vec![], ..Strip::read(&msg)? };
+                let s = Strip { script: None, records: Default::default(), ..Strip::read(&msg)? };
                 if self.strips.contains_key(&s.header.seq) {
                     return Ok(vec![]);
                 }

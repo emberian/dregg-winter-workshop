@@ -21,7 +21,7 @@ use panzk_zkvm::solana_squared::blind_seq::Payload;
 use panzk_zkvm::solana_squared::step::Root;
 
 use crate::book::{DeskState, Unsealed};
-use crate::wire::{BinReader, BinWriter, ShieldedRecordWire, read_sealed_order, write_sealed_order};
+use crate::wire::{BatchNotes, BinReader, BinWriter, read_sealed_order, write_sealed_order};
 
 /// The numbers whose states may be had whole are its multiples, if the manifest has no other ([`whole_every`](crate::config::NetworkManifest::whole_every)).
 pub const EVERY: NonZeroU64 = NonZeroU64::new(64).unwrap();
@@ -151,7 +151,7 @@ pub struct After {
 }
 
 /// The digest of a batch's records.
-pub fn records_digest(l: &[ShieldedRecordWire]) -> Digest {
+pub fn records_digest(l: &BatchNotes) -> Digest {
     digest50_framed(b"solana-squared.note-records/v1", &[&serde_json::to_vec(l).expect("records are JSON")])
 }
 

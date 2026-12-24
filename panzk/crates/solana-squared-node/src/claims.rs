@@ -34,7 +34,7 @@ use crate::book::{Env, Work, address_of, dec, fresh, leg, signed, unhex, vk_acco
 use crate::config::decode_hex_exact;
 use crate::outcomes::{self, Asks, Given, Reads, Watch};
 use crate::markets::{Markets, MarketsEnv, NotePays};
-use crate::wire::{BinReader, BinWriter, ShieldedRecordWire};
+use crate::wire::{BatchNotes, BinReader, BinWriter, ShieldedRecordWire};
 
 /// Markets of a network at once.
 const MOST_MARKETS: usize = 64;
@@ -196,15 +196,13 @@ impl ClaimsConfig {
 pub struct Held {
     pub of: ClaimsConfig,
     pub market: Market,
-    /// By which the owners of its notes find them.
-    pub records: Vec<ShieldedRecordWire>,
     /// The pool's price at the slots that its rule has asked for, each opened under the ledger's root, until it has an outcome.
     pub shown: Vec<Shown>,
 }
 
 impl PartialEq for Held {
     fn eq(&self, o: &Self) -> bool {
-        self.of == o.of && self.records == o.records && self.shown == o.shown && self.market.to_bytes() == o.market.to_bytes()
+        self.of == o.of && self.shown == o.shown && self.market.to_bytes() == o.market.to_bytes()
     }
 }
 impl Eq for Held {}
@@ -222,7 +220,7 @@ fn commitment(m: &Market) -> Root {
 pub fn genesis(inst: &Root, pool: Root, all: &[ClaimsConfig]) -> Result<All, String> {
     all.iter().enumerate().map(|(i, c)| {
         let at = ClaimsConfig::address(i);
-        Ok((at, Held { of: c.clone(), market: Market::new(c.key(pool)?, inst, &at, 0), records: vec![], shown: vec![] }))
+        Ok((at, Held { of: c.clone(), market: Market::new(c.key(pool)?, inst, &at, 0), shown: vec![] }))
     }).collect()
 }
 
@@ -243,7 +241,7 @@ pub fn write(w: &mut BinWriter, all: &All) {
     w.u32(all.len() as u32);
     for (k, h) in all {
         w.root(k);
-        w.bytes(&serde_json::to_vec(&(&h.of, &h.records)).expect("a market is JSON"));
+        w.bytes(&serde_json::to_vec(&h.of).expect("a market is JSON"));
         w.bytes(&h.market.to_bytes());
         w.u32(h.shown.len() as u32);
         h.shown.iter().for_each(|s| {
@@ -257,10 +255,10 @@ pub fn write(w: &mut BinWriter, all: &All) {
 pub fn read(inst: &Root, pool: Root, r: &mut BinReader<'_>) -> Option<All> {
     let one = |r: &mut BinReader<'_>| {
         let k = r.root()?;
-        let (of, records): (ClaimsConfig, _) = serde_json::from_slice(r.slice(MOST)?).ok()?;
+        let of: ClaimsConfig = serde_json::from_slice(r.slice(MOST)?).ok()?;
         let market = Market::from_bytes(of.key(pool).ok()?, inst, &k, r.slice(MOST)?)?;
         let shown = (0..r.u32()?).map(|_| Shown::read(&mut r.slice(MOST)?)).collect::<Option<_>>()?;
-        Some((k, Held { of, market, records, shown }))
+        Some((k, Held { of, market, shown }))
     };
     (0..r.u32()?).map(|_| one(r)).collect()
 }
@@ -426,7 +424,7 @@ impl Work {
                 // The commitment of a market without notes says only which epoch it began in; its address comes of that and its key.
                 let first = Market::new(key.clone(), &env.inst, &[0; 4], self.slot());
                 let at = self.batch.create(vk, None, commitment(&first), 0).map_err(why)?;
-                m.claims.insert(at, Held { of: of.clone(), market: Market::new(key, &env.inst, &at, self.slot()), records: vec![], shown: vec![] });
+                m.claims.insert(at, Held { of: of.clone(), market: Market::new(key, &env.inst, &at, self.slot()), shown: vec![] });
                 return Ok(json!({ "address_hex": hex::encode(address_of(&at)) }));
             }
             Act::Split { of, payer, fee } => return self.split_all(env, m, of, payer, *fee),
@@ -498,7 +496,7 @@ impl Work {
             let made = h.market.leg(action, self.slot())?;
             all = u64::try_from(made.moved).ok().and_then(|n| all.checked_add(n)).ok_or("an amount")?;
             legs.push(leg(at, commitment(&made.after), made.moved, (NATIVE, 0), Auth::Claimed));
-            h.take(made.after, told);
+            h.take(at, made.after, told, &mut self.state.records);
             proofs.push(Proof::Partition(Box::new(made.leg)));
         }
         let out = Some(all).filter(|n| *n < LIMIT).ok_or("an amount")?;
@@ -530,7 +528,7 @@ impl Work {
     fn alone(&mut self, at: Root, h: &mut Held, action: Move, salt: Root, told: &[ShieldedRecordWire]) -> Result<Value, String> {
         let made = h.market.leg(action, self.slot())?;
         let legs = vec![leg(at, commitment(&made.after), 0, (NATIVE, 0), Auth::Claimed)];
-        h.take(made.after, told);
+        h.take(at, made.after, told, &mut self.state.records);
         self.run(&Transaction { salt, legs, ..Transaction::default() }, vec![Proof::Partition(Box::new(made.leg))])?;
         Ok(Value::Null)
     }
@@ -543,7 +541,7 @@ impl Work {
             let made = h.market.leg(action, self.slot())?;
             gone = gone.checked_add(made.moved.unsigned_abs()).ok_or("an amount")?;
             legs.push(leg(at, commitment(&made.after), made.moved, (NATIVE, 0), Auth::Claimed));
-            h.take(made.after, told);
+            h.take(at, made.after, told, &mut self.state.records);
             proofs.push(Proof::Partition(Box::new(made.leg)));
         }
         let n = gone.checked_sub(p.fee).filter(|n| *n != 0).ok_or("less than the fee")?;
@@ -578,12 +576,12 @@ impl Work {
 }
 
 impl Held {
-    /// The market after a move, with the records that count: those of its notes.
-    fn take(&mut self, after: Market, told: &[ShieldedRecordWire]) {
+    /// The market at `at` after a move. Of the records those count that are of its notes, and they go with the batch's.
+    fn take(&mut self, at: Root, after: Market, told: &[ShieldedRecordWire], batch: &mut BatchNotes) {
         let old = self.market.leaves().len();
         for r in told {
             if let Some(i) = after.leaves()[old..].iter().position(|l| hex::encode(l) == r.commitment_hex.to_ascii_lowercase()) {
-                self.records.push(ShieldedRecordWire { leaf_index: (old + i) as u64, sealed_hex: None, ..r.clone() });
+                batch.markets.push((at, ShieldedRecordWire { leaf_index: (old + i) as u64, sealed_hex: None, ..r.clone() }));
             }
         }
         self.market = after;
@@ -635,12 +633,12 @@ pub fn pays(m: &Markets, address: &str, at: &[u64]) -> Result<Value, String> {
     Ok(json!({ "pays": at.iter().take(256).map(one).collect::<Result<Vec<_>, String>>()? }))
 }
 
-/// A market's notes as everybody sees them, by which a wallet finds its own.
-pub fn notes(m: &Markets, address: &str) -> Result<Value, String> {
-    let h = m.claims.get(&key_of(&decode_hex_exact("a market", address)?)).ok_or("no such market")?;
+/// A market's notes as everybody sees them, by which a wallet finds its own. `records` are those that this node has, and `whole` whether they are all.
+pub fn notes<'a>(m: &Markets, at: &Root, records: impl Iterator<Item = &'a ShieldedRecordWire>, whole: bool) -> Result<Value, String> {
+    let h = m.claims.get(at).ok_or("no such market")?;
     let record = |r: &ShieldedRecordWire| json!({ "commitment": r.commitment_hex, "leafIndex": dec(r.leaf_index), "ciphertext": r.ciphertext_hex, "body": r.body_hex, "sealed": null });
     let (leaves, spent) = (h.market.leaves().iter().map(hex::encode), h.market.spent().iter().map(|x| hex::encode(x.0)));
-    Ok(json!({ "leaves": leaves.collect::<Vec<_>>(), "spent": spent.collect::<Vec<_>>(), "records": h.records.iter().map(record).collect::<Vec<_>>() }))
+    Ok(json!({ "leaves": leaves.collect::<Vec<_>>(), "spent": spent.collect::<Vec<_>>(), "recordsWhole": whole, "records": records.map(record).collect::<Vec<_>>() }))
 }
 
 #[cfg(all(test, feature = "litesvm-backend"))]

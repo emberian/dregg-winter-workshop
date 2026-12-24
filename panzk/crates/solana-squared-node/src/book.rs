@@ -75,7 +75,7 @@ use crate::below;
 use crate::child::{self, Brought, Kept};
 use crate::terms::Shares;
 use crate::wire::{
-    AcrossLeg, AgentAct, AgentParty, BinReader, BinWriter, MOST_AGENT, MOST_CIRCUIT, MOST_PAID, MOST_VERIFIER, MempoolAction, PaidNote, ShieldedRecordWire, decode_registration, SignedMessage, read_batch_zk, read_bounty_terms, read_claim_proof, read_contract, read_vk_desc,
+    AcrossLeg, AgentAct, AgentParty, BatchNotes, BinReader, BinWriter, MOST_AGENT, MOST_CIRCUIT, MOST_PAID, MOST_VERIFIER, MempoolAction, PaidNote, ShieldedRecordWire, decode_registration, SignedMessage, read_batch_zk, read_bounty_terms, read_claim_proof, read_contract, read_vk_desc,
     write_bounty_terms, write_contract,
 };
 
@@ -605,7 +605,7 @@ pub struct DeskState {
     /// Nullifiers in order, each with its epoch.
     pub spent: Vec<(Hash, u64)>,
     /// The records of the notes that the last batch made. They are published with it, and whoever serves wallets keeps them: no batch asks for an old one.
-    pub records: Vec<ShieldedRecordWire>,
+    pub records: BatchNotes,
     /// The circuits of treasuries admitted so far. Whether a treasury may pay is judged by this and not by what a node happens to have
     /// checked: a batch has to come out the same at all of them.
     pub admitted: BTreeSet<Admission>,
@@ -714,7 +714,7 @@ impl DeskState {
             ),
             _ => (None, None),
         };
-        let s = DeskState { seq: 0, inbox_chain: [0; 32], tip: Tip::GENESIS, made: wide(&env.inst), ledger, pool, notes, leaves: vec![], spent: vec![], records: vec![], admitted: BTreeSet::new(), agents: BTreeMap::new(), brains: BTreeMap::new(), svm: BTreeMap::new(), children: BTreeMap::new(), below: BTreeMap::new(), contracts: BTreeMap::new(), cells: BTreeMap::new(), window: vec![], cleared: None, seats: Seats::default(), names: Arc::new(Names::new(&env.inst)?), studio: Arc::new(names::studio()), doors: env.doors.as_ref().map(Doors::new).transpose()?.map(Arc::new), markets: None };
+        let s = DeskState { seq: 0, inbox_chain: [0; 32], tip: Tip::GENESIS, made: wide(&env.inst), ledger, pool, notes, leaves: vec![], spent: vec![], records: BatchNotes::default(), admitted: BTreeSet::new(), agents: BTreeMap::new(), brains: BTreeMap::new(), svm: BTreeMap::new(), children: BTreeMap::new(), below: BTreeMap::new(), contracts: BTreeMap::new(), cells: BTreeMap::new(), window: vec![], cleared: None, seats: Seats::default(), names: Arc::new(Names::new(&env.inst)?), studio: Arc::new(names::studio()), doors: env.doors.as_ref().map(Doors::new).transpose()?.map(Arc::new), markets: None };
         let s = DeskState { markets: env.markets.as_ref().zip(m.genesis_markets.as_ref()).map(|(e, c)| Markets::genesis(e, c)).transpose()?, ..s };
         s.holds(env)?;
         Ok(s)
@@ -1344,7 +1344,7 @@ impl Work {
             let of = decode_hex_exact::<32>("commitment_hex", &r.commitment_hex).ok();
             if let Some(i) = of.and_then(|c| self.state.leaves[from..].iter().position(|l| *l == c)) {
                 r.leaf_index = (from + i) as u64;
-                self.state.records.push(r);
+                self.state.records.pool.push(r);
             }
         }
         self.state.notes = Some(after);
@@ -2013,7 +2013,7 @@ impl Draft {
         let mut batch = Batch::new(env.inst, &state.ledger);
         batch.tick();
         let mut state = state.clone();
-        state.records.clear();
+        state.records = BatchNotes::default();
         draws(env, &mut state)?;
         if let Some(m) = &mut state.markets {
             crate::claims::follow(env, m, &state.ledger)?;
@@ -2841,7 +2841,7 @@ mod tests {
             self.member.prepare(a.batch.claims().iter().zip(&a.proofs)).unwrap();
             assert!(self.member.with_tables(&read, |env| stripped(&env.world, &env.of, a.batch.claims(), &a.proofs)).unwrap().is_empty());
             self.state = a.after.clone();
-            self.records.extend(a.after.records.clone());
+            self.records.extend(a.after.records.pool.clone());
             a
         }
 
@@ -3329,6 +3329,7 @@ mod tests {
         let records: Vec<NoteRecord> = t
             .state
             .records
+            .pool
             .iter()
             .map(|r| NoteRecord {
                 kem: Box::new(decode_hex_exact("", &r.ciphertext_hex).unwrap()),
@@ -3395,7 +3396,7 @@ mod tests {
         assert!(net(&v.port, usd) > 0 && t.state.pool.unwrap() != first.after.pool.unwrap());
         let told: u64 = a.results[0].as_ref().unwrap()["paid"].as_str().unwrap().parse().unwrap();
         // The record says what was paid to the note's owner alone.
-        let sealed: [u8; 16] = decode_hex_exact("", t.state.records.iter().find_map(|r| r.sealed_hex.as_deref()).unwrap()).unwrap();
+        let sealed: [u8; 16] = decode_hex_exact("", t.state.records.pool.iter().find_map(|r| r.sealed_hex.as_deref()).unwrap()).unwrap();
         assert!(told > 0 && seal_paid(&offer.salt_out, told_paid(told, 0)) == sealed);
         // The notes are the ledger's.
         assert_eq!(t.commitment(&pool.notes), wide(&t.state.notes.as_ref().unwrap().commitment()));

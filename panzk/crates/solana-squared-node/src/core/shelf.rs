@@ -137,7 +137,7 @@ mod tests {
         let cert = Certificate { members: vec![[1; 32], [2; 32]], signatures: vec![(1, [3; 64])] };
         let availability = Availability::open_under(&[7; 50], &data, &publish(&data).unwrap().1).unwrap();
         let after = After { made: [8; 50], records: [9; 50], whole: None };
-        let s = Strip { header, cert: cert.clone(), availability, data, operator_sig: [4; 64], after, after_cert: cert, records: vec![], script: Some(vec![5; 100]), shown: Some(Shown { space: 16, opening: vec![6; 9], calls: vec![Call { data: vec![7], signed: vec![([1; 32], [2; 64], vec![3])] }], checks: vec![], children: vec![] }) };
+        let s = Strip { header, cert: cert.clone(), availability, data, operator_sig: [4; 64], after, after_cert: cert, records: Default::default(), script: Some(vec![5; 100]), shown: Some(Shown { space: 16, opening: vec![6; 9], calls: vec![Call { data: vec![7], signed: vec![([1; 32], [2; 64], vec![3])] }], checks: vec![], children: vec![] }) };
         shelf.put(&s, false).unwrap();
         assert!(shelf.has(12) && !shelf.has(1) && !shelf.has_script(12));
         // A later copy may have what the first one lacked, and one without it does not take it away.

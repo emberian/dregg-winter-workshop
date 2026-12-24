@@ -13,11 +13,12 @@ use std::io::{Read as _, Seek as _, SeekFrom, Write as _};
 use std::path::{Path, PathBuf};
 
 use panzk_zkvm::solana_squared::Digest;
+use panzk_zkvm::solana_squared::step::Root;
 
 use super::{BroadcastTarget, Common, DeskState, Effects, PeerId, Strip, WireMsg, decode_hex_exact, send, to_all, unhex};
 use crate::again::{PART, Parts, Whole};
 use crate::durable::replace;
-use crate::wire::ShieldedRecordWire;
+use crate::wire::{BatchNotes, ShieldedRecordWire};
 
 /// Parts that are asked for and not here, at most.
 const WINDOW: usize = 8;
@@ -279,7 +280,7 @@ impl Common {
 /// also those that made no note: so this node knows whether it has them all.
 pub(super) struct Notes {
     file: File,
-    of: BTreeMap<u64, Vec<ShieldedRecordWire>>,
+    of: BTreeMap<u64, BatchNotes>,
     /// The batches before this number are all here, and these after it.
     next: u64,
     ahead: BTreeSet<u64>,
@@ -302,15 +303,15 @@ impl Notes {
         Ok(n)
     }
 
-    fn one(b: &[u8]) -> Option<(u64, Vec<ShieldedRecordWire>, usize)> {
+    fn one(b: &[u8]) -> Option<(u64, BatchNotes, usize)> {
         let (seq, rest) = b.split_first_chunk::<8>()?;
         let (len, rest) = rest.split_first_chunk::<4>()?;
         let json = rest.get(..u32::from_le_bytes(*len) as usize)?;
         Some((u64::from_le_bytes(*seq), serde_json::from_slice(json).ok()?, 12 + json.len()))
     }
 
-    fn know(&mut self, seq: u64, l: Vec<ShieldedRecordWire>) {
-        if !l.is_empty() {
+    fn know(&mut self, seq: u64, l: BatchNotes) {
+        if l != BatchNotes::default() {
             self.of.insert(seq, l);
         }
         self.ahead.insert(seq);
@@ -328,7 +329,7 @@ impl Notes {
         self.next >= seq
     }
 
-    pub(super) fn put(&mut self, seq: u64, l: &[ShieldedRecordWire]) -> Result<(), String> {
+    pub(super) fn put(&mut self, seq: u64, l: &BatchNotes) -> Result<(), String> {
         if self.has(seq) {
             return Ok(());
         }
@@ -340,13 +341,18 @@ impl Notes {
             let _ = self.file.set_len(at).and_then(|()| self.file.seek(SeekFrom::Start(at)));
             return Err(format!("the notes of batch {seq}: {e}"));
         }
-        self.know(seq, l.to_vec());
+        self.know(seq, l.clone());
         Ok(())
     }
 
-    /// The records of the batches before `seq`, in the order of their notes.
+    /// The shielded account's records of the batches before `seq`, in the order of its notes.
     pub(super) fn before(&self, seq: u64) -> impl Iterator<Item = &ShieldedRecordWire> {
-        self.of.range(..seq).flat_map(|b| b.1)
+        self.of.range(..seq).flat_map(|b| &b.1.pool)
+    }
+
+    /// The same of the market of claims at `at`.
+    pub(super) fn of_market(&self, seq: u64, at: Root) -> impl Iterator<Item = &ShieldedRecordWire> {
+        self.of.range(..seq).flat_map(|b| &b.1.markets).filter(move |r| r.0 == at).map(|r| &r.1)
     }
 }
 
@@ -359,9 +365,11 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("notes");
         let one = |n: u64| ShieldedRecordWire { commitment_hex: format!("{n:064x}"), leaf_index: n, ciphertext_hex: "11".into(), body_hex: "22".into(), sealed_hex: None };
+        // A market's record is beside the account's and not among them.
+        let of = |r: ShieldedRecordWire| BatchNotes { pool: vec![r.clone()], markets: vec![([r.leaf_index; 4], r)] };
         let mut n = Notes::open(&path).unwrap();
         for seq in [0, 3, 1, 3] {
-            n.put(seq, &if seq == 1 { vec![] } else { vec![one(seq)] }).unwrap();
+            n.put(seq, &if seq == 1 { BatchNotes::default() } else { of(one(seq)) }).unwrap();
         }
         let has = |n: &Notes| (n.whole(2), n.whole(3), n.has(3), n.before(9).map(|r| r.leaf_index).collect::<Vec<_>>());
         assert_eq!(has(&n), (true, false, true, vec![0, 3]));
@@ -372,8 +380,9 @@ mod tests {
         fs::write(&path, [&b[..], &b[..len - 1]].concat()).unwrap();
         let mut n = Notes::open(&path).unwrap();
         assert_eq!((has(&n), fs::read(&path).unwrap() == b), ((true, false, true, vec![0, 3]), true));
-        n.put(2, &[one(2)]).unwrap();
+        n.put(2, &of(one(2))).unwrap();
         assert_eq!((n.whole(4), Notes::open(&path).unwrap().whole(4)), (true, true));
         assert_eq!(n.before(3).map(|r| r.leaf_index).collect::<Vec<_>>(), [0, 2]);
+        assert_eq!((n.of_market(4, [3; 4]).count(), n.of_market(3, [3; 4]).count()), (1, 0));
     }
 }

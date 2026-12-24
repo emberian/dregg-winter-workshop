@@ -30,12 +30,12 @@ impl Holder {
 
     /// Its notes in the market at `at` that have something.
     fn finds(&self, n: &Net, at: &Root) -> Vec<Owned> {
-        let told = notes(n.m(), &hex::encode(address_of(at))).unwrap();
-        let all = &n.m().claims[at].records;
+        let all: Vec<_> = n.told.iter().filter(|r| r.0 == *at).map(|r| r.1.clone()).collect();
+        let told = notes(n.m(), at, all.iter(), true).unwrap();
         assert_eq!(told["records"].as_array().unwrap().len(), all.len());
         let spent: Vec<String> = serde_json::from_value(told["spent"].clone()).unwrap();
         let scope = n.m().claims[at].market.scope();
-        let mine = amm::receive(&self.1, &self.0, &records(all).unwrap());
+        let mine = amm::receive(&self.1, &self.0, &records(&all).unwrap());
         let live = |(i, o): (usize, Owned)| {
             let nf = dreggference_wire::pool5::pool5_nullifier(&self.0, &o.note.commitment(), all[i].leaf_index, &scope);
             (o.note.amount != 0 && !spent.contains(&hex::encode(nf))).then_some(o)
@@ -110,7 +110,7 @@ fn a_loan_goes_through_the_node_from_its_set_to_its_last_leg() {
     let (mine, theirs) = (lender.finds(&n, &at), borrower.finds(&n, &at));
     assert_eq!((mine.len(), theirs.len(), buyer.finds(&n, &at).len()), (2, 1, 0));
     // What went to the node, what it keeps and what it tells have no owner and no salt.
-    let seen = [told, view(&n.member, n.m(), n.slot()).to_string(), notes(n.m(), &hex::encode(address_of(&at))).unwrap().to_string(), hex::encode(n.state.to_bytes())].concat();
+    let seen = [told, view(&n.member, n.m(), n.slot()).to_string(), notes(n.m(), &at, n.told.iter().filter(|r| r.0 == at).map(|r| &r.1), true).unwrap().to_string(), hex::encode(n.state.to_bytes())].concat();
     for o in mine.iter().chain(&theirs) {
         assert!(!seen.contains(&hex::encode(o.note.owner_root)) && !seen.contains(&hex::encode(o.note.salt)));
     }
@@ -165,7 +165,7 @@ fn a_shielded_note_pays_for_a_set_and_the_set_comes_back() {
     let (pool, who, at) = (n.member.pool.clone().unwrap(), Holder::new(0x91), named(&n, "A forecast"));
     n.batch(&[(pool.faucet, 1 << 44)], vec![]);
     n.batch(&[], vec![MempoolAction::ShieldedFaucet { payment_address_hex: hex::encode(who.address().0) }]);
-    let owned = amm::receive(&who.1, &who.0, &records(&n.state.records).unwrap())[0].1;
+    let owned = amm::receive(&who.1, &who.0, &records(&n.state.records.pool).unwrap())[0].1;
     let m = n.m().claims[&at].market.clone();
     let s: Splitting = m.splitting(1, |_| who.address(), &[1; 32]).unwrap();
     let proof_hex = hex::encode(s.prove(n.member.profile(), [2; 32]).unwrap().to_bytes());

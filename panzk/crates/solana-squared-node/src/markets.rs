@@ -1359,7 +1359,7 @@ pub fn quote(env: &Env, state: &crate::book::DeskState, q: &MarketQuote) -> Resu
             Ok(json!({ "pays": dec(paid), "crosses": met }))
         }
         MarketQuote::Claims { address, at } => claims::pays(m, address, at),
-        MarketQuote::ClaimNotes { address } => claims::notes(m, address),
+        MarketQuote::ClaimNotes { .. } => Err("whoever keeps the batches has a market's notes".into()),
         MarketQuote::Hall { basket, sell, limit, lots } => {
             let (market, batch) = (e.market(), e.batch(state.ledger.slot + 1));
             let mine = Ticket { batch, limit: *limit, lots: *lots, sell: *sell, basket: (basket[0], basket[1]), owner: [0; 32], salt: [0; 24] };

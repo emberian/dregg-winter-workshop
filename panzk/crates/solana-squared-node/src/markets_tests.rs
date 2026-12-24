@@ -17,6 +17,8 @@ pub(crate) struct Net {
     pub(crate) sequencer: Env,
     pub(crate) member: Env,
     pub(crate) state: DeskState,
+    /// The records of markets of claims so far.
+    pub(crate) told: Vec<(Root, crate::wire::ShieldedRecordWire)>,
 }
 
 pub(crate) struct User(pub(crate) SigningKey);
@@ -52,7 +54,7 @@ impl Net {
         sequencer.faucet = Some(load_ed25519_signing_key(made.keys_dir.join("faucet.key")).unwrap());
         sequencer.house = Some(load_ed25519_signing_key(made.keys_dir.join("house.key")).unwrap());
         let state = DeskState::genesis(&member, &made.manifest).unwrap();
-        let mut n = Net { _dir: dir, sequencer, member, state };
+        let mut n = Net { _dir: dir, sequencer, member, state, told: vec![] };
         let first = made.manifest.genesis_markets.as_ref().unwrap().deposits().unwrap();
         n.batch(&first, vec![]);
         n
@@ -124,6 +126,7 @@ impl Net {
         self.member.prepare(a.batch.claims().iter().zip(&proofs)).unwrap();
         assert!(stripped(&self.member.world, &self.member.of, a.batch.claims(), &proofs).unwrap().is_empty());
         self.state = a.after.clone();
+        self.told.extend(a.after.records.markets.clone());
         a
     }
 
@@ -272,7 +275,7 @@ fn a_shielded_note_pays_for_an_order_of_the_hall() {
     let record = |r: &ShieldedRecordWire| NoteRecord {
         kem: Box::new(decode_hex_exact("", &r.ciphertext_hex).unwrap()), body: decode_hex_exact("", &r.body_hex).unwrap(), cm: decode_hex_exact("", &r.commitment_hex).unwrap(),
     };
-    let owned = amm::receive(&wallet, &sk, &n.state.records.iter().map(record).collect::<Vec<_>>())[0].1;
+    let owned = amm::receive(&wallet, &sk, &n.state.records.pool.iter().map(record).collect::<Vec<_>>())[0].1;
 
     // The owner has no account yet: it is only whom the goods are for.
     let u = User(SigningKey::from_bytes(&[0x63; 32]));
