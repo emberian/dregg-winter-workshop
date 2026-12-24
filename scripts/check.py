@@ -33,7 +33,7 @@ How a question is answered, the first that fits:
              one build with all of them, all their filters, and each lane's verdict from its own tests. When it does not
              compile, those whose files the errors name are taken out and go by themselves.
   run        In a private copy-on-write view of the newest snapshot, in turn. Four places are for questions of up to two
-             minutes, three for up to ten (five when no short one waits), two for longer ones, by what the question took before; one that outgrows its
+             minutes, three for up to ten (four when no short one waits), two for longer ones, by what the question took before; one that outgrows its
              place leaves it to the next and goes on with less of the machine. In each line the shorter go first, the
              lanes named critical before others (`critical`), a lane that asks the same thing over and over last, and a
              minute of waiting counts as a minute less to run, so everybody's turn comes. You are told your place and an
@@ -235,12 +235,11 @@ def size(req):
     return "short" if t <= 120 else "medium" if t <= 600 else "long"
 
 
-def places(kind, late=0, short_waits=False):
-    """How many run at once. Short questions always have two places free, and four when some wait; medium ones use the
-    other two meanwhile. `late`: running ones that are long now."""
+def places(kind, short_waits=False):
+    """How many run at once that have not outgrown their size; one that has holds no place."""
     if SECOND:
         return {"short": 2, "medium": 1 if short_waits else 2, "long": 0}[kind]
-    return {"short": 4, "medium": max(3, (3 if short_waits else 5) - max(0, late - 2)), "long": 2}[kind]
+    return {"short": 4, "medium": 3 if short_waits else 4, "long": 2}[kind]
 
 
 KEEP_S = 900                                                  # a question whose caller went away keeps its place this long
@@ -342,7 +341,7 @@ def estimate(req, past):
     waiting behind scripts. Only a script begins as a long one, when it took long before or its caller allows it to."""
     same = [x[3] for x in past if x[4] == req["question"] and x[2] in ("green", "red", "timeout")][-5:]
     if req["do"] == "run":
-        return max(20, 2 * min(same)) if same else 1200 if req["limit"] >= 45 else 300
+        return max(same + [120]) if same and max(same) > 60 else 1200 if req["limit"] >= 45 or "lake build" in req["cmd"] else 300
     return min(600, max(20, 2 * min(same)) if same else {"lean": 60, "cargo": 90, "test": 240}[req["do"]])
 
 
@@ -563,14 +562,16 @@ def wait_turn(v, req, lock):
             else:
                 line = sorted((r for _, r in every.values() if size(r) == kind and not r.get("began") and not r["leader"] and not r.get("replaced") and "born" in r
                                and not (r["left"] and not any(q["leader"] == r["id"] for _, q in every.values())) and r.get("held") != "soon"), key=urgency)
-                busy = [r for _, r in every.values() if r.get("began") and size(r) == kind]
+                busy = [r for _, r in every.values() if r.get("began") and size(r | {"began": None}) == kind and size(r) == kind]
                 late = sum(1 for _, r in every.values() if r.get("began") and size(r) == "long")
-                here = places(kind, late, any(size(r) == "short" and not r.get("began") and not r["leader"] and not r["left"] for _, r in every.values()))
+                here = places(kind, any(size(r) == "short" and not r.get("began") and not r["leader"] and not r["left"] for _, r in every.values()))
                 pos = next((i for i, r in enumerate(line) if r["id"] == req["id"]), len(line))
                 avail = int(re.search(r"MemAvailable: +(\d+)", Path("/proc/meminfo").read_text())[1]) / 2**20
                 arc = 0 if SECOND else int(re.search(r"^size +\d+ +(\d+)", Path("/proc/spl/kstat/zfs/arcstats").read_text(), re.M)[1]) / 2**30
                 room = avail + max(0, arc - 16) > (6 if kind == "short" or SECOND else 12)
-                why = "soon" if o == "soon" else "line" if pos or len(busy) >= here else "" if room else "memory"
+                # What outgrew its place runs on a sliver of the machine and holds nobody up, except more long ones.
+                full = kind == "medium" and sum(1 for _, r in every.values() if r.get("began") and size(r) != "long") >= 14 or kind == "long" and late >= 10 and not req["critical"]
+                why = "soon" if o == "soon" else "line" if pos or len(busy) >= here or full else "" if room else "memory"
                 if os.environ.get("CHECK_TRIAL") and time.time() - req["born"] < 8:
                     why = "line"
                 if not why and req["left"]:
@@ -1098,7 +1099,7 @@ def rust_loop():
                 continue
             I.checkout(src, c)
             artifacts(src)
-            rc, s, lg = step("rust-lib", "cargo check --locked --workspace --lib --keep-going", src, 24, 3600)
+            rc, s, lg = step("rust-lib", "cargo check --locked --workspace --lib --keep-going", src, 24, 3600, weight=2000)
             red = failed(lg) or (["the workspace"] if rc else [])
             STATE["good"] = STATE["good"] if red else c
             ws = I.Workspace.of(src, "Cargo.toml", c)
@@ -1118,7 +1119,7 @@ def rust_loop():
                 crates = {g["crate"] for g in I.gate_rows(src) if not g.get("bad") and g["target"] == "lib" and not g["features"] and ":" not in g["crate"]}
                 bad = set()
                 for _ in range(5):
-                    rc, s, lg = step("rust-tests", "cargo test --locked --no-run --lib " + " ".join(f"-p {x}" for x in sorted(crates - bad)), src, 40, 5400, share=share)      # each check that runs a test starts from this
+                    rc, s, lg = step("rust-tests", "cargo test --locked --no-run --lib " + " ".join(f"-p {x}" for x in sorted(crates - bad)), src, 40, 5400, weight=1000, share=share)      # each check that runs a test starts from this
                     more = {m[1] for m in I.FAILED.finditer(lg.read_text(errors="replace"))} - bad
                     if not rc or not more:
                         break
@@ -1818,7 +1819,8 @@ def setup():
     # Cargo reads this file above both trees. One crate is resolved with the whole workspace's features, so that
     # `-p <crate>` finds what the follower built; the large crates at the top are compiled with little optimisation.
     (W / ".cargo/config.toml").write_text(f'[build]\nrustc = "{rustc}"\n[unstable]\nfeature-unification = true\n[resolver]\nfeature-unification = "workspace"\n'
-                                          + "".join(f"[profile.test.package.{c}]\nopt-level = 1\n" for c in I.QUICK))
+                                          + "".join(f"[profile.test.package.{c}]\nopt-level = 1\n" for c in I.QUICK)
+                                          + (f'[env]\nGLSLANG = "{W}/tools/g14/glslang:{W}/tools/g16/glslang"\nGLSLC = "{W}/tools/bin/glslc"\n' if SECOND else ""))
 
 
 if __name__ == "__main__":

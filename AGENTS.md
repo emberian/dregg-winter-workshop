@@ -116,8 +116,9 @@ A red on `main` is fixed forward by whoever can.
 
   It is one desk for all lanes. What the integration cycle has already built or run on this code is answered from
   that, a question about main itself from the next build or by the integrator on forge, a question somebody else is
-  asking from their run; the rest runs in turn on hbox, over a warm tree of `origin/main` in a view of its own, short
-  ones first. You get a ticket, your place and an estimate; `--later` returns at once and answers on the bus. The last
+  asking from their run, tests and checks of one crate by several lanes from one build; the rest runs in turn over a
+  warm tree of `origin/main` in a view of its own, on hbox or on a second machine, short ones first. Ask `cargo <crate>`
+  and `test <crate> <filters>` rather than a script around cargo: a script can only wait for a long place. You get a ticket, your place and an estimate; `--later` returns at once and answers on the bus. The last
   line names the verdict and the commit. **Every log is kept: `scripts/check.py show <ticket>`; do not run again to
   read again.** A lane that asks the same thing over and over goes last. `--help` has the rest (`--as` for your
   version of a file that also holds another lane's edits, `--patch`, `--at <rev>`, `--mem`). An artifact you emitted
