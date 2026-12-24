@@ -63,7 +63,7 @@ use std::sync::{Arc, Mutex};
 use panzk_zkvm::solana_squared::atomic::line::Sight;
 use panzk_zkvm::solana_squared::atomic::wire::Wire as _;
 
-use crate::book::{CLEARING_FEE, DeskState, Drawn, Env, PublicPart, accounts_of, flows_of, unhex};
+use crate::book::{CLEARING_FEE, DeskState, Env, PublicPart, accounts_of, flows_of, unhex};
 use panzk_zkvm::ratchet_floor::Measure;
 use panzk_zkvm::solana_squared::{agile, bounty};
 
@@ -415,10 +415,8 @@ impl Common {
 
     /// Know the draw of the block before batch `seq`, which is to be made.
     fn know_draw(&mut self, seq: u64) {
-        self.env.drawn = match &self.chain {
-            None => Drawn::ByNobody,
-            Some(k) => k.header_before(seq).map_or(Drawn::Unknown, |h| Drawn::Block(h.summary.last_vrf_out)),
-        };
+        let last = self.chain.as_ref().and_then(|k| k.header_before(seq).ok());
+        self.env.drawn = last.map(|h| h.summary.last_vrf_out);
     }
 
     /// Who makes batches here.

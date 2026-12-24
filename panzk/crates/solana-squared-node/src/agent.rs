@@ -128,7 +128,7 @@ impl Thoughts {
             let mut host = env.world.agents.clone();
             host.brains.extend(head.brains.iter().map(|(k, b)| (*k, b.clone())));
             // The last block's draw is in the state from the next batch on.
-            if let Some(d) = k.draw.or_else(|| env.draw_after(head).filter(|_| c.slot + 1 == head.ledger.slot)) {
+            if let Some(d) = k.draw.or(env.drawn.filter(|_| c.slot + 1 == head.ledger.slot)) {
                 host.draws.insert(c.slot + 1, wide(&d));
             }
             let made = k.agent.prove(&k.terms, &wide(&key), head.ledger.slot + 1, &host)?.ok_or("a mind without a proof")?;
