@@ -957,22 +957,33 @@ theorem main_of {sig : String} {body : EvmStmt}
   decide
 
 set_option maxRecDepth 200000 in
+/-- Both views are in the vault's table: one proof, so that each selector on the way is computed once. -/
+theorem routes : ∃ L fb, dreggFiVaultProg.main = selectorDispatch L fb ∧
+    firstMatch (selVal "knownRoots(bytes32)") L = some knownRootsBody ∧
+    firstMatch (selVal "rootTimestamp(bytes32)") L = some rootTimestampBody :=
+  ⟨_, _, rfl, rfl, rfl⟩
+
 theorem knownRoots_route : ∃ L fb, dreggFiVaultProg.main = selectorDispatch L fb ∧
     firstMatch (selVal "knownRoots(bytes32)") L = some knownRootsBody :=
-  ⟨_, _, rfl, rfl⟩
+  let ⟨L, fb, m, k, _⟩ := routes; ⟨L, fb, m, k⟩
 
-set_option maxRecDepth 200000 in
 theorem rootTimestamp_route : ∃ L fb, dreggFiVaultProg.main = selectorDispatch L fb ∧
     firstMatch (selVal "rootTimestamp(bytes32)") L = some rootTimestampBody :=
-  ⟨_, _, rfl, rfl⟩
+  let ⟨L, fb, m, _, r⟩ := routes; ⟨L, fb, m, r⟩
 
 set_option maxRecDepth 100000 in
+theorem knownRoots_selector : abiSelector32 "knownRoots(bytes32)" = 0x4e73da7d := by decide
+
+set_option maxRecDepth 100000 in
+theorem rootTimestamp_selector : abiSelector32 "rootTimestamp(bytes32)" = 0xf63f7d8b := by decide
+
 theorem knownRoots_bytes :
-    natToBytesBE 4 (abiSelector32 "knownRoots(bytes32)").toNat = [78, 115, 218, 125] := by decide
+    natToBytesBE 4 (abiSelector32 "knownRoots(bytes32)").toNat = [78, 115, 218, 125] := by
+  rw [knownRoots_selector]; decide
 
-set_option maxRecDepth 100000 in
 theorem rootTimestamp_bytes :
-    natToBytesBE 4 (abiSelector32 "rootTimestamp(bytes32)").toNat = [246, 63, 125, 139] := by decide
+    natToBytesBE 4 (abiSelector32 "rootTimestamp(bytes32)").toNat = [246, 63, 125, 139] := by
+  rw [rootTimestamp_selector]; decide
 
 theorem viewExit_obs {out : Bytes} {w0 : World} (e₁ e₂ : Except Fault Frame.Exit)
     (h : ExitObsEq e₁ e₂) (h2 : ViewExit out w0 e₂) : ViewExit out w0 e₁ := by
@@ -985,15 +996,13 @@ theorem viewExit_obs {out : Bytes} {w0 : World} (e₁ e₂ : Except Fault Frame.
     · exact h2.elim
     · trivial
 
-set_option maxRecDepth 100000 in
 theorem knownRoots_sel :
     (((0, 0), (0, UInt64.ofBytes 0 0 0 0 78 115 218 125)) : U256) = selVal "knownRoots(bytes32)" := by
-  rfl
+  rw [selVal, knownRoots_selector]; rfl
 
-set_option maxRecDepth 100000 in
 theorem rootTimestamp_sel :
     (((0, 0), (0, UInt64.ofBytes 0 0 0 0 246 63 125 139)) : U256) = selVal "rootTimestamp(bytes32)" := by
-  rfl
+  rw [selVal, rootTimestamp_selector]; rfl
 
 /-- **A `knownRoots(bytes32)` call of the emitted vault, from its first byte.**
     Run the bytes `EvmProg.compile` returns for `dreggFiVaultProg` in Jaune from
