@@ -3047,6 +3047,7 @@ impl L1 {
                 spent.add(self.send_in(&[self.ix(accounts, [&[l1::CLAIMS_ADMITTED][..], data].concat())], false, CRANK_LIMIT))?;
             }
             Show::Notes { .. } => return Err("a leg of private notes, whose proofs the slab verifier's program checks: the node's tests show those".into()),
+            Show::Child(_) => return Err("a leg of a child ledger's account, which is shown by its own proof and claims: the node's tests of ledgers show those".into()),
             Show::Stuck(p) => {
                 for (at, bytes) in [(0, &p.message), (claimed::data_at(s.stack, s.heap), &p.accounts)] {
                     for (i, chunk) in bytes.chunks(CHUNK).enumerate() {
