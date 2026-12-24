@@ -1726,7 +1726,7 @@ def madeHas (k : Nat) (c3 c4 : Bool) : V := if k = 1 ∧ c4 = true then .bin .su
 def wayIs (who : Nat → Nat) (ss : List Stm) (a : Way) (r : Way × List Need) (ok : Need → Bool) : Bool := decide (walks (escU who) escCap 400 1 ss a = some r) && r.2.all ok
 def placesHere (a : Way) : Bool := points a.sym [(xRecord, 3, 0)] && decide (Sym.look .b8 0 (zPlaceOut - heap) a.sym.cells = some placeV)
 def paidFits (who : Nat → Nat) (a : Way) (has : V) : Bool := placesHere a && wayIs who (restT.drop 9) (a.loose markSpan []) (escPaid who a) (·.plain (paidAsks has)) &&
-  decide (Sym.look .b8 (who 3 + 1) aLamports (escPaid who a).1.sym.cells = some (.bin .add has leaves_))
+  decide (Sym.look .b8 (who 3 + 1) aLamports (escPaid who a).1.sym.cells = some (.bin .add has leaves_)) && tagHeld (escPaid who a).1
 def thereFits (who : Nat → Nat) : Bool :=
   wayIs who thereT (entered who [false]) (escThere who) (fun x => x.plain (recAsks (who 3 + 1) false) || x.isWordFind 3 "SSQESCAP" 2 zPlace 4 blockV) && (escThere who).1.sym.cells.all Cell.inHeap && paidFits who (escThere who).1 (lam (who 3 + 1))
 def askFits (who : Nat → Nat) : Bool :=
@@ -1736,7 +1736,8 @@ def askFits (who : Nat → Nat) : Bool :=
 def newFits (who : Nat → Nat) (c3 c4 : Bool) : Bool :=
   wayIs who [.call 4] { (escLaid who).1 with picks := [c3, c4, c4] } (escMade who c3 c4) (fun x => x.plain makeAsks || x.isWordFind 3 "SSQESCAP" 2 zPlace 4 blockV || x.isRent || x.toldBy sysRent [.lit (.ofNat rentAt)] 5 rentNotes (rentAsks 392 5 c3 c4) ||
     x.isMake (escU who) 1 3 "SSQESCAP" 2 zPlace 4 blockV (fun log pay two => rentIn 5 log && pay = payV 392 5 c3 c4 && two = c4)) &&
-  points (escMade who c3 c4).1.sym [(xRecord, 3, 0)] && wayIs who [nameStm] (escMade who c3 c4).1 (escNamed who c3 c4) (fun _ => false) && paidFits who (escNamed who c3 c4).1 (madeHas (who 3 + 1) c3 c4)
+  points (escMade who c3 c4).1.sym [(xRecord, 3, 0)] && wayIs who [nameStm] (escMade who c3 c4).1 (escNamed who c3 c4) (fun _ => false) && paidFits who (escNamed who c3 c4).1 (madeHas (who 3 + 1) c3 c4) &&
+  decide (Sym.look .b8 3 aData (escPaid who (escNamed who c3 c4).1).1.sym.cells = some (.lit (Kit.word "SSQESCAP")))
 
 theorem escape_way {who : Nat → Nat} (hw : who = id ∨ who = selfToo) : thereFits who = true ∧ askFits who = true ∧ ∀ c3 c4, newFits who c3 c4 = true := by
   rcases hw with rfl | rfl
@@ -1790,14 +1791,19 @@ theorem mark_step {ε : Env} {X : Way} {m : GuestMem} (st : Stood S ε (escU who
 theorem paid_step (T : Tidy' S) (Y : SystemDoes S) {ε : Env} {X : Way} {has : V} {hv n : UInt64} {m : GuestMem} (h : paidFits who X has = true) (st : Stood S ε (escU who) escCap X m) (b3 : ε.base 3 = A 2) (u3 : 3 ∈ escU who)
     (uk : who 3 + 1 ∈ escU who) (k5 : who 3 < 5) (bk : ε.base (who 3 + 1) = A 3) (low : input ≤ A 2 ∧ A 2 + 10328 < 2 ^ 41) {pl : UInt64} (vp : placeV.val ε = pl) (free : bitOf m (A 2 + (aData + 8)) (pl.toNat % 2048) = false)
     (facts : ∀ ε', ε.Grows ε' X.sym.given → (∀ f ∈ paidAsks has, ∃ x ∈ f, x.holds ε') ∧ has.val ε' = hv ∧ leaves_.val ε' = n) :
-    ∃ ma mb, Thrus S 1 (leavePlace.list.drop 3) m ma ∧ Thrus S 1 (restT.drop 9) ma mb ∧ wd mb (A 3 + aLamports) = some (hv + n) := by
+    ∃ ma mb, Thrus S 1 (leavePlace.list.drop 3) m ma ∧ Thrus S 1 (restT.drop 9) ma mb ∧ wd mb (A 3 + aLamports) = some (hv + n) ∧ Ends ε.g0 mb ∧
+      ∀ v, Sym.look .b8 3 aData (escPaid who X).1.sym.cells = some (.lit v) → wd mb (A 2 + aData) = some v := by
+  obtain ⟨h, h4⟩ := Bool.and_eq_true_iff.1 h
   obtain ⟨h, h3⟩ := Bool.and_eq_true_iff.1 h
   obtain ⟨h1, h2⟩ := Bool.and_eq_true_iff.1 h
   obtain ⟨ma, r1, st1⟩ := mark_step st h1 b3 u3 low vp free
   obtain ⟨e, ok⟩ := way_is h2
   obtain ⟨ε', mb, G, -, r2, st2⟩ := walks_goes T Y _ e st1 fun ε' G x hx => plain_met (facts ε' G).1 (ok x hx)
   obtain ⟨-, f2, f3⟩ := facts ε' G
-  refine ⟨ma, mb, r1, r2, ?_⟩
+  refine ⟨ma, mb, r1, r2, ?_, ends_of st2 G.g0 (mem_regionsOf.2 (.inl rfl)) rfl h4, fun v hv => ?_⟩
+  rotate_left
+  · have := st2.holds.word st2.reach (w := .b8) (r := 3) (o := aData) u3 (by decide) (by decide) hv
+    rwa [show ε'.at_ 3 aData = .ofNat (A 2 + aData) by unfold Env.at_; rw [G.base, b3]] at this
   have rm : room (who 3 + 1) = 10328 := by unfold room; rw [ite_eq_right (by omega), ite_eq_left (by omega)]; rfl
   have cp : escCap (who 3 + 1) = 10328 := by unfold escCap capOf rData rProg; rw [ite_eq_right (by omega), ite_eq_right (by omega), rm]
   have := st2.holds.word st2.reach (w := .b8) (o := aLamports) uk (by rw [rm]; decide) (by rw [cp]; decide) (of_decide_eq_true h3)
@@ -1887,7 +1893,7 @@ theorem escape_accepted (Sv : Serves S) (Py : Pays S (progOf g D 1314)) {rate ye
     (make : ¬ (Acc.mk g (A 2)).own (progOf g D 1314) → MakesRecord g A (perByte rate years)) (sys : ∀ j, j < 4 → wd g (A 4 + (aKey + 8 * j)) = some 0)
     (apart_ : ∀ i j, i < 5 → j < 5 → i ≠ j → ¬ (i = 0 ∧ j = 3) → ¬ (i = 3 ∧ j = 0) → A i ≠ A j) (k0 : keyOf_ g A 3 ≠ keyOf_ g A 1) (k1 : keyOf_ g A 3 ≠ keyOf_ g A 2)
     (few : ∀ i, i < 5 → ∀ x, wd g (A i + aLamports) = some x → x.toNat < 2 ^ 62) :
-    ∃ g' y y', Thru S 1 escape g g' ∧ wd g (A 3 + aLamports) = some y ∧ wd g' (A 3 + aLamports) = some y' ∧ y.toNat + n.toNat ≤ y'.toNat + if A 3 = A 0 then (392 * perByte rate years).toNat else 0 := by
+    ∃ g' y y', Thru S 1 escape g g' ∧ Ends g g' ∧ (¬ (Acc.mk g (A 2)).own (progOf g D 1314) → wd g' (A 2 + aData) = some (Kit.word "SSQESCAP")) ∧ wd g (A 3 + aLamports) = some y ∧ wd g' (A 3 + aLamports) = some y' ∧ y.toNat + n.toNat ≤ y'.toNat + if A 3 = A 0 then (392 * perByte rate years).toNat else 0 := by
   have F := B.flat
   have h0 : heap = 12884901888 := rfl
   have i0 : input = 17179869184 := rfl
@@ -2052,10 +2058,10 @@ theorem escape_accepted (Sv : Serves S) (Py : Pays S (progOf g D 1314)) {rate ye
       cases z : bitOf g (A 2 + (aData + 8)) (pl.toNat % 2048) with
       | false => rfl
       | true => exact absurd (pj ▸ (pls _ jl).1 z) unpaid
-    obtain ⟨ma, mb, r1, r2, last⟩ := paid_step T Y (hv := lk) (n := n) fP st3 (base (i := 2) g3 (by decide)) u3 uk lt3 (by rw [base g3 lt3, ← e3]) (by omega) (pw g3) free fun ε G =>
+    obtain ⟨ma, mb, r1, r2, last, en, name⟩ := paid_step T Y (hv := lk) (n := n) fP st3 (base (i := 2) g3 (by decide)) u3 uk lt3 (by rw [base g3 lt3, ← e3]) (by omega) (pw g3) free fun ε G =>
       ⟨paids (hv := lk) (grows g3 G) (ow (i := who 3) (grows g3 G) lt3 (by rw [← e3]; exact lk1)) (by omega), ow (i := who 3) (grows g3 G) lt3 (by rw [← e3]; exact lk1), nw (grows g3 G)⟩
     obtain ⟨mt, t1', t2'⟩ := Thrus.cut (a := restT.take 8) (b := leavePlace.list.take 3) rT
-    refine ⟨mb, lk, _, done t1' (Thru.of_list (by rw [lparts]; exact t2'.append r1)) r2, lk1, last, ?_⟩
+    refine ⟨mb, lk, _, done t1' (Thru.of_list (by rw [lparts]; exact t2'.append r1)) r2, g3.2 ▸ en, fun no => absurd own no, lk1, last, ?_⟩
     rw [UInt64.toNat_add]; omega
   · -- It is made.
     obtain ⟨free3, payer, signs, x, hx, cov3⟩ := make own
@@ -2072,7 +2078,8 @@ theorem escape_accepted (Sv : Serves S) (Py : Pays S (progOf g D 1314)) {rate ye
     obtain ⟨wN, n4⟩ := Bool.and_eq_true_iff.1 wN
     obtain ⟨wN, n3⟩ := Bool.and_eq_true_iff.1 wN
     obtain ⟨n1, n2⟩ := Bool.and_eq_true_iff.1 wN
-    obtain ⟨wM, m9⟩ := Bool.and_eq_true_iff.1 (wM c3 c4)
+    obtain ⟨wM, m10⟩ := Bool.and_eq_true_iff.1 (wM c3 c4)
+    obtain ⟨wM, m9⟩ := Bool.and_eq_true_iff.1 wM
     obtain ⟨wM, m8⟩ := Bool.and_eq_true_iff.1 wM
     obtain ⟨m6, m7⟩ := Bool.and_eq_true_iff.1 wM
     obtain ⟨eA, nA⟩ := way_is n1
@@ -2159,7 +2166,7 @@ theorem escape_accepted (Sv : Serves S) (Py : Pays S (progOf g D 1314)) {rate ye
         unfold madeHas; rw [ite_eq_right s]
         exact ow (i := who 3) (grows g6 G) lt3 (by rw [← e3]; exact lk1)
     obtain ⟨hv2, hv3⟩ := hv2
-    obtain ⟨ma, mb, r1, r2, last⟩ := paid_step T Y (hv := hv) (n := n) m9 st6 (base (i := 2) g6 (by decide)) u3 uk lt3 (by rw [base g6 lt3, ← e3]) (by omega) (pw g6) free fun ε G =>
+    obtain ⟨ma, mb, r1, r2, last, en, name⟩ := paid_step T Y (hv := hv) (n := n) m9 st6 (base (i := 2) g6 (by decide)) u3 uk lt3 (by rw [base g6 lt3, ← e3]) (by omega) (pw g6) free fun ε G =>
       ⟨paids (hv := hv) (grows g6 G) (hv1 ε G) (by omega), hv1 ε G, nw (grows g6 G)⟩
     obtain ⟨mt, t1', t2'⟩ := Thrus.cut (a := restT.take 8) (b := leavePlace.list.take 2 ++ byOwner.list.take 3) rT
     obtain ⟨mu, t3', t4'⟩ := Thrus.cut (a := leavePlace.list.take 2) (b := byOwner.list.take 3) t2'
@@ -2168,7 +2175,7 @@ theorem escape_accepted (Sv : Serves S) (Py : Pays S (progOf g D 1314)) {rate ye
       rw [show byOwner.list = byOwner.list.take 3 ++ [.unless (Kit.ne (SolanaLift.Vault.at_ zOne) 0) (.seq createS nameStm)] from rfl]
       exact t4'.append ⟨_, Thru.other tst (cr.seq rN), rfl⟩)
     refine ⟨mb, lk, _, done t1' (Thru.of_list (by
-      rw [show leavePlace.list = leavePlace.list.take 2 ++ ([byOwner] ++ leavePlace.list.drop 3) from rfl]; exact t3'.append (Thrus.append ⟨_, owner, rfl⟩ r1))) r2, lk1, last, ?_⟩
+      rw [show leavePlace.list = leavePlace.list.take 2 ++ ([byOwner] ++ leavePlace.list.drop 3) from rfl]; exact t3'.append (Thrus.append ⟨_, owner, rfl⟩ r1))) r2, g6.2 ▸ en, fun _ => name _ (of_decide_eq_true m10), lk1, last, ?_⟩
     rw [UInt64.toNat_add]; omega
 end
 #assert_std_axioms freeze_accepted reclaim_accepted claim_accepted deposit_accepted escape_accepted

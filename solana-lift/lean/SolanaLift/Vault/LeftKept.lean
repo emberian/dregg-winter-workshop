@@ -99,7 +99,7 @@ def placeOne (who : Nat → Nat) (r : Nat) (_ : Trail) : Bool := r == who 2 + 1
 def selfOnly (who : Nat → Nat) : Bool := who 0 = 0 && who 1 = 1 && who 2 = 2 && (who 3 = 3 || who 3 = 0)
 def leftSays (who : Nat → Nat) (o : Trail) : Bool := selfOnly who && tidy (who 1 + 1) [0, 1, 2, 3] who (placeOne who) o && sits (who 1 + 1) o && recAt (who 2 + 1) (Kit.word "SSQESCAP") 264 o
 
-theorem escape_kept (T : Tidy' S) (Y : SystemDoes S) {N : Native Unit} {vault : Dg} (nb : ¬ Broken turbo Q) : Kept turbo N vault S Tx K Q 1 Life.escape := by
+theorem escape_sure (T : Tidy' S) (Y : SystemDoes S) {N : Native Unit} {vault : Dg} (nb : ¬ Broken turbo Q) : Sure turbo N vault S Tx K Q 1 Life.escape := by
   intro g0 g g' c D l n A L B run st nz _ P Bs rent more slot now _ _ since mine _ hV seat right
   have c5 : c = 5 := count_first (N := 5) B (by decide) run
   subst c5
@@ -165,7 +165,7 @@ theorem escape_kept (T : Tidy' S) (Y : SystemDoes S) {N : Native Unit} {vault : 
   have new : Rec S K Q (progOf g D l) (keyOf_ g A 1) (leftPort P (slotOf (dgAt4 g (.ofNat (D + 98)))) x) Bs (keyOf_ g A 2) ⟨g', A 2⟩ :=
     ⟨fun {t n} a' _ => by obtain ⟨rfl, rfl⟩ := ad.two a a'; exact ⟨tag', froz, len', places⟩, fun _ no => absurd own' no⟩
   have is2 : ∀ {j : Nat}, placeOne who (j + 1) o = true → j = 2 := fun s => by have := eq_of_beq s; omega
-  refine .inr ⟨_, Bs, _, .inr (acts.wait more), ⟨mine.1, fun e he => ?_⟩, held, Seat.stays (P := P) (P' := leftPort P _ x) H' e0 p1.there p1.base si rfl rfl rfl seat, tag,
+  refine ⟨_, Bs, _, .inr (acts.wait more), ⟨mine.1, fun e he => ?_⟩, held, Seat.stays (P := P) (P' := leftPort P _ x) H' e0 p1.there p1.base si rfl rfl rfl seat, tag,
     right_after B st lt q H' e0 eb ex evs t right (fun j hj wj s => ?_) (fun i hi ne y r => r.escaped_ plain_ fun a' => ne 2 (by decide) w2 (by simp only [placeOne, w2, beq_self_eq_true]) (st.keys _ _ hi cc (ad.one a' a))),
     fun k y ne r => r.escaped_ plain_ fun a' => ne 2 cc (ad.one a' a), foot_after B st.whole lt q H' e0 eb ex evs (by decide : 1 ∈ [0, 1, 2, 3]) (by rw [w1]; exact t) fun j hj wj s => ?_⟩
   · obtain ⟨p, hp, ep, there⟩ := mine.2 e he
@@ -174,6 +174,7 @@ theorem escape_kept (T : Tidy' S) (Y : SystemDoes S) {N : Native Unit} {vault : 
     exact new
   · obtain rfl := is2 s
     exact did
+theorem escape_kept (T : Tidy' S) (Y : SystemDoes S) {N : Native Unit} {vault : Dg} (nb : ¬ Broken turbo Q) : Kept turbo N vault S Tx K Q 1 Life.escape := Sure.kept (escape_sure T Y nb)
 
 /-! ## An account that comes home -/
 
