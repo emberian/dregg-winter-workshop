@@ -2207,7 +2207,7 @@ def batch_of(c, wide, asked, alone):
               "tests in no gate": check("census", f"python3 scripts/gate_census.py --json > {d}/census.json", c, src, d / "census.log", "batch", {}, "1G"),
               "generated files": check("check-artifacts", f"GIT_DIR={GIT} python3 scripts/check-artifacts {c}", c, src, d / "check-artifacts.log", "batch", {}, "1G")}
              | {name: check(prog, f"GIT_DIR={past} python3 scripts/{prog}.py {c}", c, src, d / f"{prog}.log", "batch", {}, "3G")
-                for name, prog in (("names cited across Lean and Rust", "check_cited_names"), ("what the Manual cites", "check_manual_sources"), ("documentation", "check_docs"))}, c)
+                for name, prog in (("names cited across Lean and Rust", "check_cited_names"), ("names declared twice in a Lean library", "check_lean_names"), ("what the Manual cites", "check_manual_sources"), ("documentation", "check_docs"))}, c)
         try:
             S["census"] = {n: {"tests": x["tests"], "ignored": x["ignored"], "unreached": len(x["unreached"])}
                            for n, x in json.loads((d / "census.json").read_text())["crates"].items() if x["tests"]}

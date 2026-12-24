@@ -1757,6 +1757,19 @@ def of_main(root, crate, target, filters):
     raise SystemExit("check: no answer in 30 minutes; ~/.dww-xbus/integrator/verdict.txt says what forge does. --again runs it on hbox")
 
 
+def clashes(root, own):
+    """Started beside a question about Lean files: does one of these, laid over main, declare a name that another module of its library has, or import
+    a module that nobody has? Each file is green alone then, and what imports both does not build."""
+    p = subprocess.Popen([sys.executable, str(root / "scripts/check_lean_names.py"), "origin/main", "--with", *own], cwd=root, text=True, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) if own else None
+
+    def say():
+        found = [l for l in p.communicate()[0].splitlines() if l.split(": imports ")[0] in own or set(l.partition(": declared in ")[2].split(", ")) & set(own)] if p else []
+        for l in found:
+            print(f"check: red with main: {l}: alone each file is green, and what imports the library does not build", flush=True)
+        return int(bool(found))
+    return say
+
+
 def ask(argv):
     root, here, repo = Path(__file__).resolve().parent.parent, Path.cwd(), ""
     for d in [Path(x).parent for x in argv if x.startswith("/")] + [here]:      # another repository's checkout
@@ -1852,9 +1865,10 @@ def ask(argv):
                 raise SystemExit(f"check: --as: no such file {disk}")
             else:
                 req["gone"].append(p)
+    say = clashes(root, [rel(p) for p, disk in lay_ if req["do"] == "lean" and not repo and not disk and p.endswith(".lean") and (root / rel(p)).is_file()])
     lost = send(req, buf.getvalue())
     if isinstance(lost, int):
-        return lost
+        return lost or say()
     found = [f for f in lost if (root / f).is_file()]
     if len(found) < len(lost):
         print(f"check: neither main's tree nor this checkout has {', '.join(sorted(set(lost) - set(found))[:5])}: scripts/emit-all writes it")
@@ -1864,7 +1878,7 @@ def ask(argv):
     with tarfile.open(fileobj=more, mode="a") as t:
         for f in found:
             t.add(root / f, arcname=f)
-    return send(req | {"found": found, "asked": time.time()}, more.getvalue())
+    return send(req | {"found": found, "asked": time.time()}, more.getvalue()) or say()
 
 
 def send(req, data):
