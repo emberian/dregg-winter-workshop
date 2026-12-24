@@ -245,12 +245,6 @@ impl Desk {
     fn fund(&self, keys: &Keys, contract: &str, principal: u64, bounty: u64) -> Result<Value, String> {
         let (from, to, salt) = (home_of(&keys.vk(), None, &PLAIN, 0), key_of(&decode_hex_exact("a contract's address", contract)?), salt()?);
         let all = i64::try_from(principal as u128 + bounty as u128).map_err(|_| "an amount")?;
-        if principal != 0 {
-            let c = self.contract(contract)?;
-            let circuit = crate::book::circuit("the circuit in force", text(&c, "circuit")?)?;
-            let most = num(&c, "unit")?.saturating_mul(num(&c, "count")?);
-            comes_out(&circuit, num(&c, "released")?, num(&c, "principal")?.saturating_add(principal), most)?;
-        }
         self.act("/submit", |slot| {
             Ok(MempoolAction::BountyFund {
                 address_hex: contract.into(),
@@ -286,6 +280,22 @@ impl Desk {
         self.fund(keys, &at, principal, bounty)?;
         Ok(Some(at))
     }
+}
+
+/// What the ledger asks before it takes `principal` and `bounty` more into `c`: that they can leave it. The owner has no other way to the principal than the circuit's payments, and nobody has
+/// one to the bounty than a prize (Lean `ParetoBountyAccount.surplus_stays`).
+pub(crate) fn may_fund(floor: &FloorSpec, reward: u64, c: &Contract, principal: u64, bounty: u64) -> Result<(), String> {
+    let sum = |a: u64, b: u64| a.checked_add(b).ok_or("more lamports than there are");
+    if principal != 0 {
+        comes_out(&c.circuit, c.released, sum(c.principal, principal)?, floor.unit.saturating_mul(floor.count))?;
+    }
+    if bounty != 0 {
+        let most = u128::from(reward).saturating_mul(Measure::of(&c.circuit).cost);
+        if u128::from(sum(c.bounty, bounty)?) > most {
+            return Err(format!("no improvements of this contract earn more than {most} lamports together, and it has {}: nobody could ever take the rest out", c.bounty));
+        }
+    }
+    Ok(())
 }
 
 /// Whether the owner can take all of `principal` out, by payments of `most` lamports and one of what is then left. A circuit that pays one amount alone
@@ -373,7 +383,8 @@ pub fn run(cmd: BountyCmd) -> Result<(), String> {
         BountyCmd::Keep { at, offers: dir, artifacts, owner_key, key, reward, principal, bounty, most } => {
             let (d, o, by, keys) = (Desk::new(&at)?, offers(&dir)?, owner(&owner_key)?, Keys::new(load_secret_32(&key)?));
             let (mine, first) = (hex::encode(by.verifying_key().to_bytes()), text(&o["genesis"], "circuit")?.to_string());
-            comes_out(&crate::book::circuit("the first circuit", &first)?, 0, principal, num(&o, "unit")?.saturating_mul(num(&o, "count")?))?;
+            let circuit = crate::book::circuit("the first circuit", &first)?;
+            may_fund(&FloorSpec { unit: num(&o, "unit")?, count: num(&o, "count")? }, reward, &Contract::new(circuit), principal, bounty)?;
             loop {
                 match d.kept(&o, &dir, &artifacts, &by, &keys, (&mine, &first), reward, principal, bounty, most) {
                     Ok(Some(made)) => println!("{made} is open to improvements"),
@@ -453,5 +464,13 @@ mod tests {
             assert!(comes_out(&c, 0, n, most).unwrap_err().contains("multiple of 20000000"), "{n}");
         }
         assert!(comes_out(&c, 0, 1, 0).is_err() && comes_out(&c, u64::MAX, most, most).is_err());
+
+        // Four rows at 100 each are all that a bounty can pay, however it comes in.
+        let (floor, mut c) = (FloorSpec { unit: 1_000_000, count: 20 }, Contract::new(c));
+        may_fund(&floor, 100, &c, most, 400).unwrap();
+        assert!(may_fund(&floor, 100, &c, most + 1, 0).is_err() && may_fund(&floor, 100, &c, 0, 401).is_err());
+        c.bounty = 300;
+        may_fund(&floor, 100, &c, 0, 100).unwrap();
+        assert!(may_fund(&floor, 100, &c, 0, 101).unwrap_err().contains("nobody could ever take the rest out"));
     }
 }

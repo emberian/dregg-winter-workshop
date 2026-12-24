@@ -1413,6 +1413,8 @@ impl Work {
             }
             MempoolAction::BountyFund { address_hex, salt, principal, bounty, fee, from, from_new_commitment, auth_hex, signer_pubkey_hex } => {
                 let gone = principal.checked_add(*bounty).and_then(|n| n.checked_add(*fee)).ok_or("an amount")?;
+                let (terms, now) = self.state.contracts.get(&key_of(&decode_hex_exact("address_hex", address_hex)?)).ok_or("no contract there")?;
+                crate::bounty::may_fund(&terms.floor, terms.reward, now, *principal, *bounty)?;
                 let (auth, shown) = authority(auth_hex, signer_pubkey_hex.as_deref())?;
                 let (theirs, proof, _) = self.contract(address_hex, bounty::Move::Fund { principal: *principal, bounty: *bounty })?;
                 let legs = vec![leg(*from, *from_new_commitment, -signed(gone)?, (NATIVE, 0), auth), theirs];

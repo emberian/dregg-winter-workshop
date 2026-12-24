@@ -122,6 +122,11 @@ fn a_contract_pays_strangers_for_a_cheaper_circuit() {
     n.deposit(&address_of(&account_of(&payer)), 1_000_000_000);
     let (principal, bounty) = (5 * PAYS, 8 * REWARD);
     let salt = n.salt();
+    // Neither what no payment of the circuit takes out again, nor a bounty beyond the prizes for all of its rows.
+    let all = REWARD * u64::try_from(Measure::of(&c.now.circuit).cost).unwrap();
+    for (p, b, why) in [(PAYS + 1, 0, "multiple of"), (0, all + 1, "nobody could ever take the rest out")] {
+        assert!(n.refused(why, |slot| c.fund(&n, &payer, p, b, salt, slot)).contains(why));
+    }
     n.act(|slot| c.fund(&n, &payer, principal, bounty, salt, slot));
     (c.now.principal, c.now.bounty) = (principal, bounty);
     c.stands(&n);

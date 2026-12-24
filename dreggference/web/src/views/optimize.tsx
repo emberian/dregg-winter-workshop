@@ -203,7 +203,7 @@ function Circuits(p: { chain: Chain; session: Session; at: string }) {
         <Panel title="The contract" side={<Copy text={base58(c().address)} what="the contract's address" />}>
           <Facts of={[["Bounty left", sol(c().bounty)], ["For each constraint row saved", sol(c().reward)], ["Principal", sol(c().principal)], ["Paid out so far", sol(c().released)],
             ["Limit of one payment", sol(BigInt(c().unit) * BigInt(c().count))], ["Owner", <Copy text={base58(c().owner)} what="the owner's key" />]]} />
-          <p class="fine">Only the owner's signature moves the principal, and only by a payment that the circuit makes. A bounty is never paid out of it.</p>
+          <p class="fine">Only the owner's signature moves the principal, and only by a payment that the circuit makes. A bounty is never paid out of it. What is paid into the bounty leaves only as somebody's prize: nobody can take it back.</p>
         </Panel>
         <Panel title="The circuit in force">
           <Facts of={[["Constraint rows", count(BigInt(c().cost))], ["Gates evaluated", count(BigInt(c().steps))], ["Private wires read", count(BigInt(c().reads))]]} />

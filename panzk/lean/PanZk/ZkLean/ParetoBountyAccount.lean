@@ -21,7 +21,7 @@ A `Contract` has a circuit in force, the count of lamports it has released, a pr
   treasury's identity (`AgileVerifier.vault_admits_agile`);
 * `exit_live`: while the principal covers the cap the owner has a payment of a lamport or more, whoever improved the circuit;
 * `prizes_bounded`: the prizes are at most `reward` for each row by which the circuit is cheaper at the end. Going there in more
-  steps earns nothing more, and `no_bounce`: no circuit is in force again once it was improved on;
+  steps earns nothing more, and `surplus_stays`: a bounty beyond that is nobody's. `no_bounce`: no circuit is in force again once it was improved on;
 * `prizes_exact`: with a bounty that covers the rows there are, they are exactly that, whatever the steps.
 -/
 
@@ -205,6 +205,12 @@ theorem prizes_bounded (h : Run reward s ms n s') : n + reward * cost s'.circuit
       have : prize reward s next ≤ reward * (cost s.circuit - cost next) := Nat.min_le_right _ _
       simp only [Move.won] at *; omega
 
+/-- **What a bounty has beyond the rows there are stays for good**, whatever anybody does: no move but a prize takes from it. So the ledger refuses to take it in (Rust `bounty::may_fund`). -/
+theorem surplus_stays (h : Run reward s ms n s') : s.bounty + sumOf Move.toBounty ms ≤ s'.bounty + reward * cost s.circuit := by
+  have := prizes_bounded h
+  have := (books h).2.2
+  omega
+
 /-- **Exactly that**, when the bounty covers all the rows there are. -/
 theorem prizes_exact (h : Run reward s ms n s') (covers : reward * cost s.circuit ≤ s.bounty) :
     n + reward * cost s'.circuit = reward * cost s.circuit := by
@@ -249,6 +255,6 @@ theorem no_dead {f : FloorSpec} (adm : VaultAdmits (.mk f s.circuit)) :
 end
 
 #assert_std_axioms books principal_conservation_under_any_ratchet_sequence same_updates keeps_floor exit_live exit_live_after
-  pay_capped prizes_bounded prizes_exact no_bounce no_dearer no_other no_dead
+  pay_capped prizes_bounded surplus_stays prizes_exact no_bounce no_dearer no_other no_dead
 
 end PanZk.ZkLean.ParetoBountyAccount

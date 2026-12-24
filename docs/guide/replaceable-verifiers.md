@@ -59,6 +59,7 @@ A contract with a bounty pays whoever makes its circuit cheaper. The certificate
 
 * The floor proof about the first circuit does for all that follow (`ParetoBountyAccount.keeps_floor`).
 * Prizes never come out of the principal (`books`), and going there in more steps earns nothing more (`prizes_bounded`).
+* **What is paid into a bounty comes out as a prize or not at all.** Nobody can take it back, the owner and whoever paid it included. Nodes refuse a bounty of more than the reward for every row that the circuit in force has, since the rest could not leave (`surplus_stays`). What nobody finds an improvement for stays too. They also refuse a principal that the circuit's payments cannot take out.
 * A certificate does not say who found the circuit. Whoever sees it before it is in a batch, the sequencer for one, can hand it in as their own.
 
 ```sh

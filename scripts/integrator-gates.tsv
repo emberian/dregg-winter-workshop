@@ -564,6 +564,7 @@ structured	dsig-catena	test:wregion_exact64	-	-	light	DSIGC_BIN=/tank/lanes/dww-
 structured	dsig-catena	test:device_memory	-	-	light	DSIGC_BIN=/tank/lanes/dww-integ-loop/src/dsig-v2/lean/.lake/build/bin/dsigc	-
 bounty-contract	panzk-zkvm	lib	-	solana_squared::bounty::	light	-	-
 bounty-contract	solana-squared-node	test:multi_node_e2e	-	bounty::a_contract_pays_strangers	heavy	-	--nocapture --test-threads=1
+bounty-contract	solana-squared-node	lib	-	bounty::tests	light	-	-
 liftwhir	dsig-whir	lib	-	lift::	light	-	-
 liftwhir	dsig-whir	lib	-	plans::tests::lift_rows_build	light	-	-
 liftwhir	bonsai-model	lib	-	four_russians_sumcheck::whir::tests	light	-	-
