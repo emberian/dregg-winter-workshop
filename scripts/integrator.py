@@ -248,6 +248,7 @@ def step(who, name, cmd, logf, mem, limit, cwd, env=None, slot=None, jobs=8, wei
     """Run a bash command under swarm-build (in a reserved build slot when one is named, at
     another CPU weight than a lane's 50 when one is given). Returns (rc, seconds, peak MiB, killed at its cap)."""
     floor = BUILD_FLOOR_GB if name == "build" else FLOOR_GB
+    was = NOW.get(who)
     while free_gb() < floor:
         doing(who, f"waiting: {free_gb()} GB free on /, floor {floor}")
         time.sleep(60)
@@ -262,6 +263,8 @@ def step(who, name, cmd, logf, mem, limit, cwd, env=None, slot=None, jobs=8, wei
     while FORGE and available_gb() < FORGE_LEAVE_GB + min(5, int(mem.rstrip("G"))):
         doing(who, f"waiting: {available_gb()} GB of memory available on the machine, {FORGE_LEAVE_GB + min(5, int(mem.rstrip('G')))} wanted")
         time.sleep(10)
+    if was and NOW.get(who) != was and not was[1].startswith("waiting"):      # it waited, and now runs: say again what it does
+        doing(who, was[1])
     logf.parent.mkdir(parents=True, exist_ok=True)
     inner = ('cg=/sys/fs/cgroup$(cut -d: -f3 /proc/self/cgroup); '
              + (f'systemctl {"" if FORGE else "--user "}set-property --runtime "${{cg##*/}}" CPUWeight={weight}; ' if weight else "") + 'bash -c "$1"; rc=$?; '
