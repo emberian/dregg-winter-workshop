@@ -178,6 +178,25 @@ fn chain(old: Digest, message: &[u64], domain: u64) -> Digest {
     })
 }
 
+/// The hash ports Lean emits beside a circuit: twelve little-endian 32-bit word indices for each
+/// port, eight inputs then four outputs.
+fn lean_hash_ports(ports: &[u8]) -> Result<Vec<HashPort>, StepError> {
+    if ports.len() % 48 != 0 {
+        return Err(StepError::Codec);
+    }
+    Ok(ports
+        .chunks_exact(48)
+        .map(|port| {
+            let word =
+                |i: usize| u32::from_le_bytes(port[4 * i..4 * i + 4].try_into().unwrap()) as usize;
+            HashPort {
+                input: (0..8).map(word).collect(),
+                output: (8..12).map(word).collect(),
+            }
+        })
+        .collect())
+}
+
 impl Program {
     /// Use the header convention of a Lean `WPRG`: the declared inputs are
     /// the state followed by this step's public words, and the declared
@@ -190,21 +209,7 @@ impl Program {
     /// circuit: twelve little-endian 32-bit word indices for each port,
     /// eight inputs then four outputs.
     pub fn from_lean_wprg_hashed(bytes: &[u8], ports: &[u8]) -> Result<Self, StepError> {
-        if ports.len() % 48 != 0 {
-            return Err(StepError::Codec);
-        }
-        let hashes: Vec<HashPort> = ports
-            .chunks_exact(48)
-            .map(|port| {
-                let word = |i: usize| {
-                    u32::from_le_bytes(port[4 * i..4 * i + 4].try_into().unwrap()) as usize
-                };
-                HashPort {
-                    input: (0..8).map(word).collect(),
-                    output: (8..12).map(word).collect(),
-                }
-            })
-            .collect();
+        let hashes = lean_hash_ports(ports)?;
         let bundle =
             WordCircuitBundle::from_lean_wprg_bytes(bytes).map_err(|_| StepError::Codec)?;
         let state = bundle.output_words;
@@ -225,6 +230,13 @@ impl Program {
     /// left child's state, the right child's state, then the words the
     /// Join publishes, and the declared outputs are the joined state.
     pub fn join_from_lean_wprg(bytes: &[u8]) -> Result<Self, StepError> {
+        Self::join_from_lean_wprg_hashed(bytes, &[])
+    }
+
+    /// [`Self::join_from_lean_wprg`] with the hash ports Lean emitted beside the circuit, in the
+    /// encoding of [`Self::from_lean_wprg_hashed`].
+    pub fn join_from_lean_wprg_hashed(bytes: &[u8], ports: &[u8]) -> Result<Self, StepError> {
+        let hashes = lean_hash_ports(ports)?;
         let bundle =
             WordCircuitBundle::from_lean_wprg_bytes(bytes).map_err(|_| StepError::Codec)?;
         let state = bundle.output_words;
@@ -237,7 +249,7 @@ impl Program {
             public: (2 * state..bundle.input_words).collect(),
             fixed: vec![],
         };
-        Self::from_bundle(bundle, ports, &[])
+        Self::from_bundle(bundle, ports, &hashes)
     }
 
     /// A Step program from a Lean `SLBC` circuit (`Dsig.Compiler.SlabCircuit`), which unlike a

@@ -135,26 +135,45 @@ pub fn resident() -> [u64; 2] {
 pub fn instructions() -> u64 {
     #[cfg(all(feature = "std", target_os = "linux"))]
     {
-        use std::sync::OnceLock;
-        static FD: OnceLock<i32> = OnceLock::new();
-        let fd = *FD.get_or_init(|| {
-            // `struct perf_event_attr` as its first 64 bytes (`PERF_ATTR_SIZE_VER0`): type
-            // `PERF_TYPE_HARDWARE`, config `PERF_COUNT_HW_INSTRUCTIONS`, flags `inherit`,
-            // `exclude_kernel`, `exclude_hv`.
-            let mut attr = [0u64; 8];
-            attr[0] = 64u64 << 32;
-            attr[1] = 1;
-            attr[5] = (1 << 1) | (1 << 5) | (1 << 6);
-            // SAFETY: `attr` is a valid `perf_event_attr` of the size it declares; the call
-            // returns a descriptor or -1.
-            unsafe { libc::syscall(libc::SYS_perf_event_open, attr.as_ptr(), 0, -1, -1, 0) as i32 }
-        });
-        if fd >= 0 {
-            let mut count = 0u64;
-            // SAFETY: reading one `u64` count from the counter's descriptor into `count`.
-            if unsafe { libc::read(fd, (&mut count as *mut u64).cast(), 8) } == 8 {
-                return count;
-            }
+        static FD: std::sync::OnceLock<i32> = std::sync::OnceLock::new();
+        return hardware_counter(&FD, 1);
+    }
+    #[allow(unreachable_code)]
+    0
+}
+
+/// User-mode CPU cycles so far, counted as [`instructions`] counts: the calling thread's, with
+/// worker threads added when they exit; `0` where no counter opens.
+pub fn cycles() -> u64 {
+    #[cfg(all(feature = "std", target_os = "linux"))]
+    {
+        static FD: std::sync::OnceLock<i32> = std::sync::OnceLock::new();
+        return hardware_counter(&FD, 0);
+    }
+    #[allow(unreachable_code)]
+    0
+}
+
+/// The count of the hardware event `config` (`PERF_COUNT_HW_CPU_CYCLES` is 0,
+/// `PERF_COUNT_HW_INSTRUCTIONS` is 1), from a counter opened once and kept in `fd`.
+#[cfg(all(feature = "std", target_os = "linux"))]
+fn hardware_counter(fd: &std::sync::OnceLock<i32>, config: u64) -> u64 {
+    let fd = *fd.get_or_init(|| {
+        // `struct perf_event_attr` as its first 64 bytes (`PERF_ATTR_SIZE_VER0`): type
+        // `PERF_TYPE_HARDWARE`, the event, flags `inherit`, `exclude_kernel`, `exclude_hv`.
+        let mut attr = [0u64; 8];
+        attr[0] = 64u64 << 32;
+        attr[1] = config;
+        attr[5] = (1 << 1) | (1 << 5) | (1 << 6);
+        // SAFETY: `attr` is a valid `perf_event_attr` of the size it declares; the call
+        // returns a descriptor or -1.
+        unsafe { libc::syscall(libc::SYS_perf_event_open, attr.as_ptr(), 0, -1, -1, 0) as i32 }
+    });
+    if fd >= 0 {
+        let mut count = 0u64;
+        // SAFETY: reading one `u64` count from the counter's descriptor into `count`.
+        if unsafe { libc::read(fd, (&mut count as *mut u64).cast(), 8) } == 8 {
+            return count;
         }
     }
     0

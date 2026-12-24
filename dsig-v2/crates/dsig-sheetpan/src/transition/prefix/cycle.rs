@@ -1428,6 +1428,11 @@ impl Cycle {
         Err("no stable compact schedule".into())
     }
 
+    /// The parameters every key of the registration opens its table under.
+    pub fn opening_params(&self) -> &dsig_binfield::pcs::BinPcsParams {
+        &self.maps.step.pcs
+    }
+
     pub fn program(&self) -> &Program {
         &self.program
     }
