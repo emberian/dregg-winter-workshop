@@ -271,14 +271,35 @@ def extern_site(raw: str, text: str, at: int) -> dict:
     }
 
 
-# `admit` as a tactic: first on its line or after what a tactic follows, and nothing applied to it.
-ADMIT_BEFORE_RX = re.compile(r"(?:^|[;·(]|<;>|=>|(?<![\w.'])by)[ \t]*$", re.M)
-ADMIT_AFTER_RX = re.compile(r"[ \t]*(?:$|[;)\]}]|<;>)", re.M)
+# `admit` as a tactic: it ends a step, and stands at the start of one or after a word that takes a tactic. After any other word, or a closed term, it is
+# an argument (`admitTxn_ok admit`), and after a dot a declaration's name. A constructor or a pattern is followed by what it takes, a field by `:`.
+ADMIT_AFTER_RX = re.compile(r"[ \t]*(?:$|[;)\]}|]|<;>|else\b)", re.M)
+ADMIT_ARGUMENT_RX = re.compile(r"(?:([^\s;·(){}\[\]|<>=,⟨⟩]+)|[)\]}⟩])[ \t]*$")
+TAKES_A_TACTIC = {"by", "try", "all_goals", "any_goals", "repeat", "repeat'", "repeat1", "repeat1'", "focus", "first", "then", "else", "do", "fail_if_success", "success_if_fail_with_msg", "stop"}
+# What the rule has to say of each: `--check` asks.
+ADMIT_FORMS = {
+    True: ["  admit", "by admit", "first | simp | admit", "first | admit | simp", "try admit", "all_goals admit", "any_goals admit", "case h => skip; { admit }", "simp <;> admit", "· admit", "(admit)",
+           "iterate 3 admit", "| zero => admit", "if h : a then admit else admit"],
+    False: ["  | admit (s : State) (o : Order)", "  | admit s o t =>", "  admit : AdmitOk p", "  refine { admit := h, used := u }", "  have hA := ok.admit", "def admit (o : Offer) : Nat :=", "obtain ⟨a, b⟩ := admitTxn_ok admit",
+            "  simp only [verdict, admit, facts] at a", "  unfold admit at h", "if admit then [first] else []"],
+}
 
 
 def is_admit_tactic(text: str, start: int, end: int) -> bool:
-    line = text.rfind("\n", 0, start) + 1
-    return bool(ADMIT_BEFORE_RX.search(text[line:start]) and ADMIT_AFTER_RX.match(text, end))
+    if text[start - 1 : start] == "." or not ADMIT_AFTER_RX.match(text, end):
+        return False
+    before = ADMIT_ARGUMENT_RX.search(text[text.rfind("\n", 0, start) + 1 : start])
+    return before is None or before[1] is not None and (before[1] in TAKES_A_TACTIC or before[1].isdigit())
+
+
+def check_admit_forms() -> list[str]:
+    errors = []
+    for tactic, lines in ADMIT_FORMS.items():
+        for line in lines:
+            m = re.search(r"\badmit\b", line)
+            if is_admit_tactic(line, m.start(), m.end()) != tactic:
+                errors.append(f"anticheat: {line.strip()!r} is {'a' if tactic else 'no'} tactic, and the rule for `admit` says otherwise")
+    return errors
 
 
 def scan(state: dict) -> tuple[Counter, list[dict]]:
@@ -875,7 +896,7 @@ def main() -> int:
     if args.self_test:
         errors += run_artifact_self_test()
     if args.check:
-        errors += check_spec_locks(state)
+        errors += check_spec_locks(state) + check_admit_forms()
         hits, sites = scan(state)
         ac_errors, slack = check_anticheat(state, hits, sites)
         errors += ac_errors
