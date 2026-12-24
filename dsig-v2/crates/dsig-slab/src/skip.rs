@@ -672,7 +672,7 @@ pub fn prove(
 }
 
 mod fold;
-mod rows;
+pub(crate) mod rows;
 
 #[cfg(test)]
 mod tests;

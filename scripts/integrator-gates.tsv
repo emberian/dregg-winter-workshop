@@ -547,3 +547,4 @@ solana-markets	solana-squared-node	lib	-	markets:: front::tests	light	-	--nocapt
 solana-markets	panzk-zkvm	test:solana_squared_basket_market	-	a_step_ledger an_open_market	light	-	-
 solana-markets	panzk-unimodular-clearing	lib	-	account::	light	-	-
 solana-markets	path:dreggference/web/wallet-ext/wallet-wasm	test:wallet	-	an_order_of_the_hall limits_and_offers a_cleared_batch	light	-	-
+zerocheck-passes	dsig-slab	lib	-	word_ops::tests::rounds_made word_ops::tests::rows_made	light	-	-

@@ -26,8 +26,8 @@
 //! `[t0, tinf]` the sums of the folded tables (the same values a pass gives), until the tables
 //! are [`crate::gpu::ZEROCHECK_CPU_TAIL_ROWS`] long and come to the host.
 
-use dsig_binfield::BinExt;
-use dsig_binfield::ext::{dot2_shared_lhs, fold_slice, weighted_pair_products_01inf, weighted_zerocheck_t0_tinf};
+use dsig_binfield::{BinExt, ChallengeField};
+use dsig_binfield::ext::{fold_slice, weighted_pair_products_01inf};
 use dsig_binfield::poly::eq_table;
 use dsig_field::Field as _;
 use dsig_field::arena::Buf;
@@ -37,6 +37,8 @@ use dsig_field::sumcheck::encode_round_evals;
 use super::fold::{BLOCK, WordFold};
 use super::{BITS, WORDS};
 use crate::hidden::Tx;
+/// Quads of a call of [`quad_sums`].
+pub(crate) const QUADS: usize = BLOCK / 4;
 /// `log2` of the low factor of a pass's `eq` weight; a task covers one high index.
 const EQ_LO: usize = 10;
 /// `log2` of the low factor of a GPU round's `eq` weight (at most 4,096 entries).
@@ -57,37 +59,64 @@ pub(crate) struct RowsRegion {
     pub rows: super::Rows,
 }
 
-/// The eight sums of two rounds over `nq` quads of `vals` (positions `4i + u + 2w`), quad `i`
-/// weighed by `w[i]`: `[S(0,0), S(0,1), D(0), D(1), S(1,0), E0, E1, E01]` with `S(u, w) = sum (A B +
+/// The eight sums of two rounds over the quads of `vals` (at most [`QUADS`]; positions `4i + u + 2w`),
+/// quad `i` weighed by `w[i]`: `[S(0,0), S(0,1), D(0), D(1), S(1,0), E0, E1, E01]` with `S(u, w) = sum (A B +
 /// C)` at `(u, w)`, `D(w)` the products of the differences along `u` at `w`, `E0`, `E1` those along
-/// `w` at `u = 0, 1` and `E01` the product of the sums of all four.
-fn quad_sums(w: &[BinExt], vals: &[[BinExt; BLOCK]; 3], nq: usize) -> [BinExt; 8] {
+/// `w` at `u = 0, 1` and `E01` the product of the sums of all four. A quad whose `C` is zero and whose `A` or
+/// `B` is adds nothing and is left out.
+pub(crate) fn quad_sums<E: ChallengeField>(w: &[E], vals: [&[E]; 3]) -> [E; 8] {
     let [a, b, c] = vals;
-    let mut x = [[BinExt::ZERO; BLOCK / 2]; 2];
-    let mut y = [[BinExt::ZERO; BLOCK / 2]; 3];
-    let mut z = [[BinExt::ZERO; BLOCK / 2]; 2];
-    let mut c0 = [BinExt::ZERO; BLOCK / 4];
-    let mut c1 = [BinExt::ZERO; BLOCK / 4];
-    for i in 0..nq {
-        for u in 0..2 {
-            let (p, q) = (4 * i + u, 4 * i + 2 + u);
-            x[0][2 * i + u] = a[p];
-            x[1][2 * i + u] = b[p];
-            y[0][2 * i + u] = a[q];
-            y[1][2 * i + u] = b[q];
-            y[2][2 * i + u] = c[q];
-            z[0][2 * i + u] = a[p] ^ a[q];
-            z[1][2 * i + u] = b[p] ^ b[q];
+    let mut x = [[E::ZERO; 2 * QUADS]; 2];
+    let mut y = [[E::ZERO; 2 * QUADS]; 3];
+    let mut z = [[E::ZERO; 2 * QUADS]; 2];
+    let mut c0 = [E::ZERO; QUADS];
+    let mut c1 = [E::ZERO; QUADS];
+    let mut live = [E::ZERO; QUADS];
+    let mut nq = 0;
+    let zero = |v: &[E]| v.iter().all(|&x| x == E::ZERO);
+    for (q, &weight) in w.iter().enumerate() {
+        let at = 4 * q..4 * q + 4;
+        let (a, b, c) = (&a[at.clone()], &b[at.clone()], &c[at]);
+        if zero(c) && (zero(a) || zero(b)) {
+            continue;
         }
-        c0[i] = c[4 * i];
-        c1[i] = c[4 * i + 1];
+        for u in 0..2 {
+            let (p, q, o) = (u, 2 + u, 2 * nq + u);
+            x[0][o] = a[p];
+            x[1][o] = b[p];
+            y[0][o] = a[q];
+            y[1][o] = b[q];
+            y[2][o] = c[q];
+            z[0][o] = a[p] ^ a[q];
+            z[1][o] = b[p] ^ b[q];
+        }
+        c0[nq] = c[0];
+        c1[nq] = c[1];
+        live[nq] = weight;
+        nq += 1;
     }
-    let (n2, w) = (2 * nq, &w[..nq]);
-    let [x00, x10, d0] = weighted_pair_products_01inf(w, &x[0][..n2], &x[1][..n2]);
-    let [k0, k1] = dot2_shared_lhs(w, &c0[..nq], &c1[..nq]);
-    let [s01, d1] = weighted_zerocheck_t0_tinf(w, &y[0][..n2], &y[1][..n2], &y[2][..n2]);
-    let [e0, e1, e01] = weighted_pair_products_01inf(w, &z[0][..n2], &z[1][..n2]);
+    if nq == 0 {
+        return [E::ZERO; 8];
+    }
+    let (n2, w) = (2 * nq, &live[..nq]);
+    let [x00, x10, d0] = E::weighted_pair_products_01inf(w, &x[0][..n2], &x[1][..n2]);
+    let [k0, k1] = E::dot2_shared_lhs(w, &c0[..nq], &c1[..nq]);
+    let [s01, d1] = E::weighted_zerocheck_t0_tinf(w, &y[0][..n2], &y[1][..n2], &y[2][..n2]);
+    let [e0, e1, e01] = E::weighted_pair_products_01inf(w, &z[0][..n2], &z[1][..n2]);
     [x00 ^ k0, s01, d0, d1, x10 ^ k1, e0, e1, e01]
+}
+
+/// Two rounds from the eight sums of [`quad_sums`]: the first's `[t0, tinf]`, `tn` the coordinate of `tau` of the
+/// second's variable, and the second's as `[S0, S1, S2]` of its `t0`, then of its `tinf` ([`second_round`]).
+pub(crate) fn two_rounds<E: ChallengeField>(s: [E; 8], tn: E) -> ([E; 2], [E; 6]) {
+    let one_tn = E::ONE ^ tn;
+    ([(one_tn * s[0]) ^ (tn * s[1]), (one_tn * s[2]) ^ (tn * s[3])], [s[0], s[4], s[2], s[5], s[6], s[7]])
+}
+
+/// The second round's `[t0, tinf]` once the first's variable is bound to `r`.
+pub(crate) fn second_round<E: ChallengeField>(s: [E; 6], r: E) -> [E; 2] {
+    let (one_r, rr) = (E::ONE ^ r, r * (E::ONE ^ r));
+    [(one_r * s[0]) ^ (r * s[1]) ^ (rr * s[2]), (one_r * s[3]) ^ (r * s[4]) ^ (rr * s[5])]
 }
 
 /// One pass over `n_pos` positions whose values `values(pos0, n, out)` gives: the eight sums of
@@ -115,7 +144,7 @@ fn pass(
             let mut s = [BinExt::ZERO; 8];
             let mut q = 0;
             while q < lo_q {
-                let nq = (lo_q - q).min(BLOCK / 4);
+                let nq = (lo_q - q).min(QUADS);
                 let pos0 = 4 * (h * lo_q + q);
                 values(pos0, 4 * nq, &mut vals);
                 if let Some(d) = &dst {
@@ -127,7 +156,7 @@ fn pass(
                 // A block of padding rows (an operand side zero throughout, so `C` too) adds nothing.
                 let zero = |v: &[BinExt]| v.iter().all(|&x| x == BinExt::ZERO);
                 if !zero(&vals[0][..4 * nq]) && !zero(&vals[1][..4 * nq]) {
-                    let part = quad_sums(&lo[q..q + nq], &vals, nq);
+                    let part = quad_sums(&lo[q..q + nq], [&vals[0][..4 * nq], &vals[1][..4 * nq], &vals[2][..4 * nq]]);
                     for (x, y) in s.iter_mut().zip(part) {
                         *x ^= y;
                     }
@@ -351,10 +380,9 @@ impl Region {
 
     /// The first round of a pass from its eight sums; the second waits for the challenge.
     fn first_of(&mut self, s: [BinExt; 8]) -> (BinExt, Option<BinExt>, BinExt) {
-        let tn = self.tau[self.round + 1];
-        let one_tn = BinExt::ONE ^ tn;
-        self.second = Some([s[0], s[4], s[2], s[5], s[6], s[7]]);
-        ((one_tn * s[0]) ^ (tn * s[1]), None, (one_tn * s[2]) ^ (tn * s[3]))
+        let ([t0, tinf], second) = two_rounds(s, self.tau[self.round + 1]);
+        self.second = Some(second);
+        (t0, None, tinf)
     }
 
     /// The current round's message.
@@ -373,9 +401,8 @@ impl Region {
         let (t0, t1, tinf) = if let Some([t0, tinf]) = on_gpu {
             (t0, None, tinf)
         } else if let Some(s) = self.second.take() {
-            let r = *self.chis.last().expect("the first round of the pass is bound");
-            let (one_r, rr) = (BinExt::ONE ^ r, r * (BinExt::ONE ^ r));
-            ((one_r * s[0]) ^ (r * s[1]) ^ (rr * s[2]), None, (one_r * s[3]) ^ (r * s[4]) ^ (rr * s[5]))
+            let [t0, tinf] = second_round(s, *self.chis.last().expect("the first round of the pass is bound"));
+            (t0, None, tinf)
         } else {
             match core::mem::replace(&mut self.src, Src::Tables(Default::default())) {
                 Src::Words { a, b } => {

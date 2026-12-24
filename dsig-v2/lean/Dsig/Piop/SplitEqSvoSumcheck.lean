@@ -1,5 +1,6 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
 import Dsig.Piop.TwistSharedAlg
+import Dsig.Tactics.FieldAlg
 import Dsig.Tactics.StdAxioms
 
 /-!
@@ -19,6 +20,8 @@ smaller by halves. Index bit zero is bound first, as in `foldLow`.
   digits.
 * `boundTerms_eq`, `rounds_eq`, `rounds_after`: for any sum of products of tables, the rounds made from bound entries are, coefficient
   by coefficient, those of the folded tables, whichever round the tables of elements are built after.
+* `product_at`, `two_rounds`: a sum of products of two tables plus a third, one variable bound to `r`, is a quadratic in `r` whose three
+  coefficients do not know `r`. So one pass over the table answers two rounds (the Rust's `dsig_slab::skip::rows::quad_sums`).
 -/
 
 namespace Dsig.Piop.SplitEqSvo
@@ -179,7 +182,33 @@ theorem foldTermsAll_append : ∀ (xs ys : List R) (ts : List (Term R)), foldTer
 theorem rounds_after (xs ys : List R) (ts : List (Term R)) : foldTermsAll (boundTerms xs ts) ys = foldTermsAll ts (xs ++ ys) := by
   rw [boundTerms_eq, foldTermsAll_append]
 
-#assert_std_axioms bound_eq_sum bound_eq_pairs bin_succ histogram histogram_signed eqTab_append splitSum_eq endAt_eq boundTerms_eq
+/-! ## Two rounds to a pass -/
+
+/-- `A B + C` on the line through two points, from its values there and the product of the differences. -/
+theorem product_at (a₀ a₁ b₀ b₁ c₀ c₁ r : R) :
+    add (mul (add a₀ (mul r (sub a₁ a₀))) (add b₀ (mul r (sub b₁ b₀)))) (add c₀ (mul r (sub c₁ c₀)))
+      = sub (add (mul (sub one r) (add (mul a₀ b₀) c₀)) (mul r (add (mul a₁ b₁) c₁)))
+          (mul (mul r (sub one r)) (mul (sub a₁ a₀) (sub b₁ b₀))) := by
+  field_alg
+
+/-- **The next round's sums, before the challenge `r` of this one is known.** `pick` names the entries summed (those with the next
+variable `0`, or `1`), `w` their weights. The third sum is of products of differences; the next round's own leading coefficient is the
+same statement of the tables of differences, with no `c`. -/
+theorem two_rounds (a b c : Nat → R) (w : Nat → R) (pick : Nat → Nat) (r : R) (n : Nat) :
+    sumTo (fun j => mul (w j) (add (mul (foldLow a r (pick j)) (foldLow b r (pick j))) (foldLow c r (pick j)))) n
+      = sub (add (mul (sub one r) (sumTo (fun j => mul (w j) (add (mul (a (2 * pick j)) (b (2 * pick j))) (c (2 * pick j)))) n))
+            (mul r (sumTo (fun j => mul (w j) (add (mul (a (2 * pick j + 1)) (b (2 * pick j + 1))) (c (2 * pick j + 1)))) n)))
+          (mul (mul r (sub one r))
+            (sumTo (fun j => mul (w j) (mul (sub (a (2 * pick j + 1)) (a (2 * pick j))) (sub (b (2 * pick j + 1)) (b (2 * pick j))))) n)) := by
+  induction n with
+  | zero => show (zero : R) = sub (add (mul _ zero) (mul r zero)) (mul _ zero); field_alg
+  | succ n ih =>
+    show add (sumTo _ n) (mul (w n) (add (mul (add _ (mul r (sub _ _))) (add _ (mul r (sub _ _)))) (add _ (mul r (sub _ _))))) = _
+    rw [ih, product_at]
+    simp only [sumTo]
+    field_alg
+
+#assert_std_axioms product_at two_rounds bound_eq_sum bound_eq_pairs bin_succ histogram histogram_signed eqTab_append splitSum_eq endAt_eq boundTerms_eq
   rounds_eq rounds_after
 
 end Dsig.Piop.SplitEqSvo
