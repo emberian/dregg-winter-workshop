@@ -1229,7 +1229,8 @@ def batch_loop():
             if (LOOP / "pin").exists():      # one batch on a named commit
                 pick = (LOOP / "pin").read_text().strip()
                 (LOOP / "pin").unlink()
-            waits = not FORGE and any(g.get("queued") for g in S["gates"].values()) and S["batches"] and time.time() - S["batches"][-1]["at"] < WIDE_S
+            began = max((b["at"] for b in S["batches"] if not b.get("wide")), default=0)
+            waits = not FORGE and any(g.get("queued") for g in S["gates"].values()) and time.time() - began < WIDE_S
             if not FORGE and (waits or pick == last):
                 # Nothing new, or the heavy gates of the last batch still run: one feature set, the one longest without a build.
                 sets = sorted({f"{g['crate']} {g['features']}" for g in gate_rows(GATE / "src") if g.get("features")}, key=lambda k: S["wide"].get(k, 0))
