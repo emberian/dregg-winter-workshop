@@ -111,7 +111,7 @@ structure HasField (fs : List Code) : Prop where
   sub : fs[fSub]? = some subF
 
 theorem exec_call {fs : List Code} {D f n : Nat} {s u : St} (h : Exec fs D (.call f) s n u) :
-    ∃ d b m t, D = d + 1 ∧ fs[f]? = some b ∧ Exec fs d b s.enter m t ∧ n = m + 2 ∧ u = s.leave t := by
+    ∃ d b m o, D = d + 1 ∧ fs[f]? = some b ∧ Runs fs d b s.enter m o ∧ n = m + 2 ∧ u = s.leave o.st := by
   cases h with
   | call hf hb => exact ⟨_, _, _, _, rfl, hf, hb, rfl, rfl⟩
 
@@ -130,12 +130,12 @@ theorem call_op {fs : List Code} (F : HasField fs) (op : FOp) {D n : Nat} {u v :
     eltAt v.mem.byte (u.reg 1) = op.val (eltAt u.mem.byte (u.reg 1)) (eltAt u.mem.byte (u.reg 2)) (eltAt u.mem.byte (u.reg 3)) ∧
     (∀ z, ¬ (z - u.reg 1 < 24) → v.mem.byte z = u.mem.byte z) ∧ v.mem.rd = u.mem.rd ∧ v.mem.wr = u.mem.wr ∧
     (∀ q : Reg, 6 ≤ q ∧ q ≤ 10 → v.reg q = u.reg q) := by
-  obtain ⟨d, b, m, t, -, hf, hx, -, rfl⟩ := exec_call h
+  obtain ⟨d, b, m, o, -, hf, hb', -, rfl⟩ := exec_call h
   have e1 : u.enter.reg 1 = u.reg 1 := enter_reg u 1 (by decide)
   have e2 : u.enter.reg 2 = u.reg 2 := enter_reg u 2 (by decide)
   have e3 : u.enter.reg 3 = u.reg 3 := enter_reg u 3 (by decide)
   have em : u.enter.mem = u.mem := enter_mem u
-  have hi : ∀ q : Reg, 6 ≤ q ∧ q ≤ 10 → (u.leave t).reg q = u.reg q := fun q hq => leave_hi u t q hq
+  have hi : ∀ q : Reg, 6 ≤ q ∧ q ≤ 10 → (u.leave o.st).reg q = u.reg q := fun q hq => leave_hi u o.st q hq
   have beside (x : UInt64) (hx : x = u.reg 1 ∨ Sep x (u.reg 1)) : Beside x (u.reg 1) := by
     rcases hx with rfl | hs
     · exact .inl rfl
@@ -149,12 +149,18 @@ theorem call_op {fs : List Code} (F : HasField fs) (op : FOp) {D n : Nat} {u v :
       · exact e
     first
     | (rw [show FOp.fn .mul = fMul from rfl, F.mul] at hf; cases hf
+       obtain ⟨t, rfl⟩ := hb'.straight rfl
+       have hx : Exec fs d _ u.enter m t := hb'
+       simp only [Out.st]
        have := productF_spec (plus := false) hx (by rw [e1, e3]; exact hs.apart) (by rw [e2, em]; exact ha)
          (by rw [e3, em]; exact hb) (fun h => by cases h)
        rw [e1, e2, e3, em] at this
        obtain ⟨-, c, v, k, rd, wr, -⟩ := this
        exact ⟨c, v, k, rd, wr, hi⟩)
     | (rw [show FOp.fn .mulAdd = fMulAdd from rfl, F.mulAdd] at hf; cases hf
+       obtain ⟨t, rfl⟩ := hb'.straight rfl
+       have hx : Exec fs d _ u.enter m t := hb'
+       simp only [Out.st]
        have := productF_spec (plus := true) hx (by rw [e1, e3]; exact hs.apart) (by rw [e2, em]; exact ha)
          (by rw [e3, em]; exact hb) (fun _ => by rw [e1, em]; exact hd rfl)
        rw [e1, e2, e3, em] at this
@@ -167,12 +173,18 @@ theorem call_op {fs : List Code} (F : HasField fs) (op : FOp) {D n : Nat} {u v :
       · exact .inr e.apart
     first
     | (rw [show FOp.fn .add = fAdd from rfl, F.add] at hf; cases hf
+       obtain ⟨t, rfl⟩ := hb'.straight rfl
+       have hx : Exec fs d _ u.enter m t := hb'
+       simp only [Out.st]
        have := addSub_spec (minus := false) hx (by rw [e1, e2]; exact beside _ h2) (by rw [e1, e3]; exact b3)
          (by rw [e2, em]; exact ha) (by rw [e3, em]; exact hb)
        rw [e1, e2, e3, em] at this
        obtain ⟨-, c, v, k, rd, wr, -⟩ := this
        exact ⟨c, v, k, rd, wr, hi⟩)
     | (rw [show FOp.fn .sub = fSub from rfl, F.sub] at hf; cases hf
+       obtain ⟨t, rfl⟩ := hb'.straight rfl
+       have hx : Exec fs d _ u.enter m t := hb'
+       simp only [Out.st]
        have := addSub_spec (minus := true) hx (by rw [e1, e2]; exact beside _ h2) (by rw [e1, e3]; exact b3)
          (by rw [e2, em]; exact ha) (by rw [e3, em]; exact hb)
        rw [e1, e2, e3, em] at this
