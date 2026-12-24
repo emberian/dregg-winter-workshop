@@ -7,10 +7,11 @@ import walletStyle from "../wallet-ext/style.css?raw";
 import type { Core, Review } from "../wallet-ext/src/core";
 import { type Act, type Credential, type CredentialSummary, Doors, type Policy, type Presented, type Standing } from "../wallet-ext/src/credentials";
 import { type Keeper, extension, installEmbedded } from "../wallet-ext/src/embedded";
-import { type Crossing, type Entry, Ledger, type Overview, type Party } from "../wallet-ext/src/ledger";
+import { type Crossing, type Entry, Ledger, type Overview, type Party, stillIn } from "../wallet-ext/src/ledger";
 import { Desk } from "../wallet-ext/src/module";
 import { type Found, type Look, Names } from "../wallet-ext/src/names";
 import type { Held, Pieces, Proved, Secret } from "../wallet-ext/src/pieces";
+import { Node } from "../wallet-ext/src/node";
 import { type Support, support } from "../wallet-ext/src/passkey";
 import { inWorker } from "../wallet-ext/src/prover";
 import { type SolanaSquaredWallet, approved } from "../wallet-ext/src/provider";
@@ -176,8 +177,6 @@ export function createSession(chain: Chain) {
     else if (from === "my passkey") await keeper.passkey("mine");
     else if (from === "new") await keeper.keep();
     else await keeper.restore(from.code);
-    // A browser may drop what a site keeps when its disk is full, unless the site has asked it not to.
-    void navigator.storage?.persist?.().catch(() => false);
     // A browser that is short of room, or Safari after a week without a visit, drops what a site stored, and the key with it. Some browsers grant this unasked.
     void navigator.storage?.persist?.().catch(() => false);
     if (from === "solana") localStorage.setItem(SIGNED_FOR, JSON.stringify({ at: chain.url(), vault: chain.network()!.vault })); else localStorage.removeItem(SIGNED_FOR);
@@ -327,12 +326,18 @@ export function createSession(chain: Chain) {
     holds,
     backup: () => { if (!keeper) throw new Error("The extension keeps the recovery code."); return keeper.backup(); },
     async show() { setShowing(true); try { await wallet!.features["solanasquared:shielded"].notes(chain.state()!.of!); await again(); } catch (e) { setShowing(false); throw e; } },
-    /** Links and payments to names that nobody has taken, on the other networks of this site: signing out takes the only way to get them back. */
+    /** Links and payments to names that nobody has taken, on the other networks of this site: signing out takes the only way to get them back. A payment whose letter did not go out is
+     *  one too, though the list has it as failed: the node there says what is in each. */
     async openElsewhere(): Promise<{ name: string; count: number; lamports: bigint }[]> {
       const lists = listsOf, here = chain.network()?.vault;
       return !lists ? [] : (await Promise.all(chain.networks().filter(n => n.vault !== here).map(async n => {
-        const all = (await lists(n.vault).get("activity") ?? []) as Entry[], open = all.filter(e => e.link && !e.link.taken && e.status !== "failed");
-        return open.length ? [{ name: n.name, count: open.length, lamports: open.reduce((s, e) => s + BigInt(e.link!.lamports), 0n) }] : [];
+        const links = ((await lists(n.vault).get("activity") ?? []) as Entry[]).flatMap(e => e.link && !e.link.taken ? [e.link] : []);
+        if (!links.length) return [];
+        const core = await checker(), node = new Node(n.url), payment = async (seed: string) => (await node.account(core.call<{ address: string }>({ link: { vault: n.vault, seed } }).address))?.lamports ?? null;
+        // Nobody waits here for a node that is down.
+        const soon = (seed: string) => Promise.race([payment(seed), new Promise<never>((_, no) => setTimeout(() => no(new Error("The node does not answer.")), 8_000))]);
+        const open = (await Promise.all(links.map(l => stillIn(l, soon)))).filter(x => x);
+        return open.length ? [{ name: n.name, count: open.length, lamports: open.reduce<bigint>((s, x) => s + x!, 0n) }] : [];
       }))).flat();
     },
     /** Take the wallet out of this browser, with all that this page wrote for it. How often each one-time key has signed stays, for the wallet may come back. */

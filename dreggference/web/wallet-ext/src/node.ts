@@ -2,6 +2,7 @@
 // A node of a SolanaSquared network, and a Solana RPC, over HTTP. What they answer is data: what it is worth is for `ledger.ts` to
 // find out with the wallet's module. A node that is reached through relays (`solana-squared onion-gateway`) has the gateway's URL here.
 import type { NodeDesk, NodeSets, NodeTree } from "./credentials.ts";
+import type { Published } from "./tape.ts";
 import { encode } from "./wire.ts";
 
 /** How long a node may take: an action is answered when its batch is certified. */
@@ -109,7 +110,7 @@ export type Agent = { address: string; terms: string; episodes: string; memory: 
   last: { episode: string; letters: AgentLetter[]; reward: string; woke: boolean; proof_bytes: number; places: number[]; seed: string; done: AgentAct[]; refused: AgentAct[] } | null };
 export type AgentAct = { is: "pay" | "send" | "write" | "ask" | "wake" | "become" | "tool"; to: string | null; lamports: string };
 export type Receipt = { seq: number; promised: boolean };
-export type NodeBatch = { seq: string; header_hex: string; settled: boolean; exits: { recipient_hex: string; lamports: string; kind: number; what_hex: string }[] };
+export type NodeBatch = Published & { seq: string; settled: boolean; exits: { recipient_hex: string; lamports: string; kind: number; what_hex: string }[] };
 export type NodeAccount = { seq?: string; lamports?: string; nonce?: string | null; account_hex?: string; opening_hex?: string; package_hex: string; owner_hex: string | null; data_hex: string | null; number: string | null; escape: Record<string, string | null> };
 
 /** The directory of names after the last certified batch: its root, and the account whose state that is (`solana_squared_node::names`). */

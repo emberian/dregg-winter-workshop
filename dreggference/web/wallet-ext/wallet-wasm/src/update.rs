@@ -136,6 +136,8 @@ record! {
         /// Of the account that pays, and of the one that is paid if it is here.
         pub auth: Vec<Bytes>,
         pub uses: Vec<Use>,
+        /// The transaction's digest, as the batch that has it publishes it. Tried again for a later batch it is the same.
+        pub tx: H32,
         pub change: Option<Change>,
         pub from: H32,
         pub to: Option<H32>,
@@ -390,6 +392,6 @@ impl Update {
             auth.push(Bytes(s.to_bytes()));
             uses.push(Use { account: Hex(g.address), nonce: Num(g.nonce), digest: Hex(bytes(&digest)) });
         }
-        Ok(Signed { auth, uses, change, from: Hex(legs[0].address), to: legs.get(1).map(|g| Hex(g.address)), slot: self.slot, paid })
+        Ok(Signed { auth, uses, tx: Hex(bytes(&tx)), change, from: Hex(legs[0].address), to: legs.get(1).map(|g| Hex(g.address)), slot: self.slot, paid })
     }
 }

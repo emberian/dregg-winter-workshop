@@ -801,7 +801,7 @@ fn link(nonce: &str) -> Value {
 
 #[test]
 fn one_time_keys_sign_what_was_shown_and_say_which_key_did() {
-    use solana2_wallet::engine::step::{Signature, sig_ok};
+    use solana2_wallet::engine::step::{Signature, sig_ok, tx_of, wide};
     let me = me();
     let mine = un(&one_time());
     let opens = opens(6);
@@ -830,9 +830,14 @@ fn one_time_keys_sign_what_was_shown_and_say_which_key_did() {
             assert_eq!(sig.to_bytes(), un(a));
             assert!(sig_ok(&word(&of), u["nonce"].as_str().unwrap().parse().unwrap(), &word(&un(&u["digest"])), &sig));
         }
-        // The batch may move on while the user reads. Nothing else may.
+        // The transaction goes by what a batch says of it: its salt, what leaves for Solana, and its accounts, the one that pays first.
+        let accounts: Vec<_> = [Some(&s["from"]), Some(&s["to"])].into_iter().flatten().filter(|a| !a.is_null()).map(|a| word(&un(a))).collect();
+        let leaves: Vec<_> = if accounts.len() == 1 { vec![(word(&[5; 32]), 5_000)] } else { vec![] };
+        assert_eq!(un(&s["tx"]), wide(&tx_of(&word(&un(&u["update"]["salt"])), &leaves, &accounts))[..32]);
+        // The batch may move on while the user reads, and it is the same transaction. Nothing else may.
         let with = |at: &str, v: Value| { let mut o = u.clone(); *o.pointer_mut(at).unwrap() = v; o };
-        assert_ne!(sign(&with("/update/slot", json!("5")), &r["shown"]).unwrap()["uses"][0]["digest"], uses[0]["digest"]);
+        let later = sign(&with("/update/slot", json!("5")), &r["shown"]).unwrap();
+        assert!(later["uses"][0]["digest"] != uses[0]["digest"] && later["tx"] == s["tx"]);
         for (at, v) in [("/update/nonce", json!("4")), ("/update/lamports", json!("5001")), ("/update/fee", json!("8")), ("/update/commitment", json!(hex(&[2; 50])))] {
             assert!(sign(&with(at, v), &r["shown"]).unwrap_err().contains("not the one that was shown"), "{at}");
         }

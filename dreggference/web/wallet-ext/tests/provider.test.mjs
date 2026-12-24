@@ -14,7 +14,7 @@ const ANSWERS = {
   claimsSplit: PROOFS, claimsMerge: PROOFS, claimsRedeem: PROOFS, claimsPay: PROOFS, claimsOrder: PROOFS, claimsTake: PROOFS,
   sealedBasket: { lane: h(50), order: h(200), deposit: h(32) },
   shieldedSwap: { ...spend, offer: { sell: true, amount: "1", least: "1", owner: h(32), saltIn: h(32), saltOut: h(32) } }, shieldedRenew: spend, shieldedExit: { ...spend, admission: h(4) }, shieldedBasket: spend,
-  update: { auth: [h(70), h(71)], from: h(32), to: null, slot: "9", paid: { amount: "1", owner: h(32), salt: h(32), record }, change: { root: h(32) } },
+  update: { auth: [h(70), h(71)], from: h(32), to: null, slot: "9", tx: h(32), paid: { amount: "1", owner: h(32), salt: h(32), record }, change: { root: h(32) } },
   name: { spend: h(3) }, piece: { spend: h(3) },
 };
 const BODIES = { transaction: { transaction: h(80) }, shieldedExit: { to: h(32) }, name: { name: "ana", account: h(32), replaces: null }, piece: { piece: { number: "1", record: h(1), envelope: h(1) }, to: h(1), level: "0" } };

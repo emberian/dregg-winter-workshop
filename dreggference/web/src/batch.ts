@@ -1,9 +1,12 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // A certified batch as a node keeps it: its header, its certificate, and the published data, which is the tape the ledger's
 // program ran on (`solana_squared::step`, `Batch::perform` and its neighbours write it). Read here into what the batch did.
+import { LENGTH } from "../wallet-ext/src/tape";
 import { unhex } from "../wallet-ext/src/wire";
 import type { Made } from "./chain";
-import { Reader, concat } from "./format";
+import { Reader } from "./format";
+
+export { evidence } from "../wallet-ext/src/tape";
 
 /** `GET /light/batch/<seq>`. */
 export type RawBatch = { seq: string; handoffs_hex: string; header_hex: string; cert_hex: string; data_hex: string; availability_hex: string; settled: boolean;
@@ -14,17 +17,6 @@ export type Header = { instance: string; epoch: bigint; seq: bigint; prevState: 
 export function header(hex: string): Header {
   const r = new Reader(hex);
   return { instance: r.hex(32), epoch: r.u64(), seq: r.u64(), prevState: r.hex(50), postState: r.hex(50), zoda: r.hex(144), inbox: r.u64(), inboxChain: r.hex(32), exitsRoot: r.hex(32), exitsTotal: r.u64() };
-}
-
-/** What the wallet's module checks: the hand-overs from the committee it pins to the batch's, the header, its certificate and its sample in the light client's form (`light::Package`), and then the published bytes. */
-export function evidence(b: RawBatch): { package: Uint8Array; data: Uint8Array } {
-  const cert = new Reader(b.cert_hex), av = new Reader(b.availability_hex), out: Uint8Array[] = [unhex(b.handoffs_hex), unhex(b.header_hex)];
-  const members = cert.u32(), keys = cert.take(32 * members), signers = cert.u32();
-  out.push(Uint8Array.of(members, signers), keys);
-  for (let i = 0; i < signers; i++) out.push(Uint8Array.of(cert.u32()), cert.take(64));
-  out.push(av.take(51));
-  out.push(av.take(av.u32()));
-  return { package: concat(out), data: unhex(b.data_hex) };
 }
 
 export type Item =
@@ -43,8 +35,6 @@ export type Holds = { lamports: bigint; asset: string; tokens: bigint } | null;
 export type Step = { digest: string | null; items: Item[] };
 
 const NONE = "0".repeat(64), PLAIN = "01" + "0".repeat(62);
-/** The words of each kind of item after its tag. */
-const LENGTH: Record<number, number> = { 4: 0, 5: 32, 6: 12, 7: 24, 8: 36, 9: 16, 10: 4, 11: 36, 12: 20, 13: 40, 14: 20, 15: 8, 16: 32, 17: 16, 18: 16 };
 
 /** `at` is the address of the account that a wallet makes under a key (`ledger_run::home_of`). Of one made with a floor, another state or another number it is not known here. */
 export function steps(data: string, at: (key: string) => string): Step[] {
