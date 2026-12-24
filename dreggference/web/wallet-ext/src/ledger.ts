@@ -948,7 +948,8 @@ export class Ledger {
     return this.#do(sell ? "Sealed sale in the hall" : "Sealed order in the hall", async () => {
       const { node, n } = await this.#pinned(), m0 = await this.#markets(node), of = await this.#hall(m0), before = await node.state(), { open: every, start } = of.hall;
       await this.#mine();
-      const from = sell ? m0.hall.market.goods.slice(first, last + 1).map(g => g.asset) : [];
+      // The accounts of all goods are looked up whatever the order is: the look-ups come right before it, and would tell the node its side and its bundle.
+      const goods = m0.hall.market.goods.map(g => g.asset);
       const salt = [...crypto.getRandomValues(new Uint8Array(24))].map(x => x.toString(16).padStart(2, "0")).join("");
       const window = (slot: bigint) => { const batch = (slot - BigInt(start)) / BigInt(every); return { batch, closes: (batch + 1n) * BigInt(every) + BigInt(start) }; };
       let called = -1n;
@@ -964,8 +965,8 @@ export class Ledger {
         // Between two batches nobody can say what the next one follows.
         const k = await failing(node.slotKeys());
         if (!("lane_hex" in k) || BigInt(k.slot) + 1n !== window(BigInt(k.slot)).closes) continue;
-        const [paid, nonces] = await Promise.all([this.#nonce("0"), Promise.all(from.map(a => this.#nonce(a)))]), { batch } = window(BigInt(k.slot));
-        const basket = { ...of, batch, limit, lots, sell, first, last, salt, fee: 0n, nonces: sell ? nonces : [String(BigInt(paid) + 1n)], slot: String(k.slot) };
+        const [paid, nonces] = await Promise.all([this.#nonce("0"), Promise.all(goods.map(a => this.#nonce(a)))]), { batch } = window(BigInt(k.slot));
+        const basket = { ...of, batch, limit, lots, sell, first, last, salt, fee: 0n, nonces: sell ? nonces.slice(first, last + 1) : [String(BigInt(paid) + 1n)], slot: String(k.slot) };
         const { byte, bit, margin } = k.prices;
         const s = await this.wallet.approve({ sealedBasket: { basket, sealers: k.sealers, lane: k.lane_hex, anchor: k.anchor_hex, pair: k.pair, columns: k.columns.map(c => ({ member: c.member, key: c.key_hex, path: c.path_hex })),
           prices: { byte: String(byte), bit: String(bit), margin: String(margin) }, bits: String(k.hall_bits), nonce: paid } }) as { lane: string; order: string; deposit: string };

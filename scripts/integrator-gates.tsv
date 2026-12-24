@@ -50,9 +50,7 @@ naming	dreggference-sdk	test:delegated_watch	-	delegated_watch_rechecks_authorit
 naming	dreggference-sdk	test:named_invoice	-	signed_delivery_is_bound_to_contact_lease_and_chain missing_or_stale_directory signed_eth_order signed_invoice_survives_alias_replacement	light	-	-
 onion-authmesh	dregg-onion	lib	-	hornet::	light	-	--test-threads=1
 onion-authmesh	dregg-onion	lib	-	stamps::	light	-	--test-threads=1
-onion-authmesh	dregg-onion	lib	-	blind_stream::	light	-	-
 onion-authmesh	dregg-onion	lib	-	conveyor:: coded:: relay_pay:: descriptor::	light	-	-
-tee-verify	tee-verify-core	all	-	-	light	-	-
 onion-authmesh	dregg-onion	lib	-	blind_stream::	light	-	--test-threads=1
 tee-verify	tee-verify-core	lib	-	tests::	light	-	-
 tee-verify	tee-verify-core	test:real_hardware_vectors	-	real_	light	-	-
