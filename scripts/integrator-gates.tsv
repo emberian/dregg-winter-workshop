@@ -555,7 +555,7 @@ samasika-keys	panzk-zkvm	lib	-	solana_squared::samasika_keys::	light	-	-
 samasika-keys	solana-squared-node	lib	-	keystore::	light	-	-
 samasika-finality	dsig-solana-wire	lib	std	finality::	light	-	-
 samasika-fork	solana-squared-node	test:samasika_consensus	-	an_old_outage	light	-	--nocapture
-ssq-node	solana-squared-node	lib	-	finals:: slots::	light	-	-
+ssq-node	solana-squared-node	lib	-	finals:: slots:: onion::	light	-	-
 durable-voter	solana-squared-node	lib	-	durable:: voter:: handover::	light	-	-
 atomic-step	panzk-zkvm	lib	-	solana_squared::atomic::	light	-	-
 last-proof	panzk-zkvm	lib	-	solana_squared::step::last_wire::tests::the_streams_are	light	-	--nocapture
@@ -573,6 +573,7 @@ structured	dsig-catena	test:slab_kernels	-	-	light	DSIGC_BIN=/tank/lanes/dww-int
 structured	dsig-catena	test:wregion_exact64	-	-	light	DSIGC_BIN=/tank/lanes/dww-integ-loop/src/dsig-v2/lean/.lake/build/bin/dsigc	-
 structured	dsig-catena	test:device_memory	-	-	light	DSIGC_BIN=/tank/lanes/dww-integ-loop/src/dsig-v2/lean/.lake/build/bin/dsigc	-
 bounty-contract	panzk-zkvm	lib	-	solana_squared::bounty::	light	-	-
+agile-account	solana-squared-node	test:multi_node_e2e	-	agile::an_account_outlives	heavy	-	--nocapture --test-threads=1
 bounty-contract	solana-squared-node	test:multi_node_e2e	-	bounty::a_contract_pays_strangers	heavy	-	--nocapture --test-threads=1
 bounty-contract	solana-squared-node	lib	-	bounty::tests	light	-	-
 liftwhir	dsig-whir	lib	-	lift::	light	-	-

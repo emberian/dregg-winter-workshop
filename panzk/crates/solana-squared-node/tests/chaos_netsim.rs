@@ -36,6 +36,7 @@ use solana_squared_node::cli::{GeneratedCluster, KeygenOptions, bootstrap_l1, ge
 use solana_squared_node::config::{NetworkManifest, RiskToml, RoleConfig, load_ed25519_signing_key, load_secret_32, load_solana_keypair};
 use solana_squared_node::core::{BroadcastTarget, NodeCore, NodeEffect, NodeIn, execute_prover_job};
 use solana_squared_node::l1::{Evidence, InMemoryLiteSvmL1, L1Action, L1Adapter, L1VaultSnapshot};
+use solana_squared_node::net::{MAX_PEER_BODY, PeerEnvelope};
 use solana_squared_node::purse::PurseToml;
 use solana_squared_node::terms::{MadeKeys, secret_file};
 use solana_squared_node::wal::Wal;
@@ -60,6 +61,8 @@ const TICK: u64 = 50;
 /// Milliseconds of a slot, and between two observations of L1.
 const SLOT: u64 = 400;
 const SEQ: PeerId = PeerId::Sequencer;
+/// How long a node's ticks may fail for one reason, in milliseconds.
+const STANDS: u64 = 30_000;
 const SOL: u64 = 1_000_000_000;
 /// What every user's account commits to.
 const PLAIN: Root = [7, 0, 0, 0];
@@ -322,6 +325,8 @@ struct Sim {
     audit: Audit,
     replies: BTreeMap<u64, Result<Value, String>>,
     asked: u64,
+    /// Nodes whose last tick failed, since when and why.
+    failing: BTreeMap<PeerId, (u64, String)>,
     alerts: Vec<(PeerId, String)>,
     acts: Vec<(PeerId, &'static str, Result<u64, String>)>,
 }
@@ -381,6 +386,7 @@ impl Sim {
             audit: Audit::default(),
             replies: BTreeMap::new(),
             asked: 0,
+            failing: BTreeMap::new(),
             alerts: vec![],
             acts: vec![],
         };
@@ -419,7 +425,13 @@ impl Sim {
             let mut frame = [&b"SSQW"[..], &900u32.to_le_bytes(), &next.to_le_bytes()].concat();
             frame.extend((0..8 + self.rng.below(800)).map(|i| (i * 7) as u8));
             let cut = 1 + self.rng.below(frame.len() as u64 - 1) as usize;
-            std::fs::OpenOptions::new().append(true).open(path).unwrap().write_all(&frame[..cut]).unwrap();
+            if cut % 2 == 0 {
+                // The file has its new length, and zeros for what did not arrive.
+                frame[cut..].fill(0);
+            } else {
+                frame.truncate(cut);
+            }
+            std::fs::OpenOptions::new().append(true).open(path).unwrap().write_all(&frame).unwrap();
         }
     }
 
@@ -429,6 +441,10 @@ impl Sim {
     }
 
     fn send(&mut self, from: PeerId, to: PeerId, msg: WireMsg) {
+        // As the daemons send it: a message that does not fit, or does not read, arrives nowhere.
+        let body = serde_json::to_vec(&PeerEnvelope { from, msg }).unwrap();
+        assert!(body.len() <= MAX_PEER_BODY, "a message of {from:?} to {to:?} has {} bytes, and no peer takes it", body.len());
+        let msg = serde_json::from_slice::<PeerEnvelope>(&body).unwrap_or_else(|e| panic!("a message of {from:?} to {to:?} does not read: {e}")).msg;
         self.audit.see(&self.com, from, &msg);
         if self.cuts.iter().any(|c| c(from, to, &msg)) || self.rng.percent(self.faults.drop) {
             return;
@@ -441,8 +457,23 @@ impl Sim {
 
     fn feed(&mut self, p: PeerId, input: NodeIn) {
         let Some(node) = self.nodes.get_mut(&p).and_then(Option::as_mut) else { return };
+        let tick = matches!(input, NodeIn::Tick { .. });
         // A node that refuses a message says why, and goes on.
-        let effects = node.handle(input).unwrap_or_else(|e| {
+        let handled = node.handle(input);
+        if tick {
+            // One tick may find something amiss. One after another with the same error is a node that stands, and nobody else would say so.
+            match &handled {
+                Ok(_) => drop(self.failing.remove(&p)),
+                Err(e) => {
+                    let (since, was) = self.failing.entry(p).or_insert_with(|| (self.now, e.clone()));
+                    if *was != *e {
+                        (*since, *was) = (self.now, e.clone());
+                    }
+                    assert!(self.now - *since < STANDS, "{p:?} has done nothing for {STANDS} ms: {e}");
+                }
+            }
+        }
+        let effects = handled.unwrap_or_else(|e| {
             if std::env::var_os("CHAOS_LOG").is_some() {
                 println!("{:>7} {p:?} refused: {e}", self.now);
             }
