@@ -1368,6 +1368,55 @@ fn a_committee_vault_ends_and_accounts_come_home() {
     assert_eq!(l.observe_vault().unwrap().vault_lamports, rent);
 }
 
+/// Two people were sent lamports before they made their accounts, and the committee is gone. What waits at each address goes where its key signs, once, and nobody else's address,
+/// key or number brings it out; the vault has its rent.
+#[test]
+fn what_waits_for_a_key_leaves_a_dead_vault() {
+    use panzk_zkvm::solana_squared::evidence::VkDesc;
+    use panzk_zkvm::solana_squared::step::l1_claims::escape_message;
+    let c = Counting::new();
+    let (n, l) = (&c.n, &c.l);
+    let rent = l.observe_vault().unwrap().rent_exempt_minimum;
+    let (holder, keys) = (SigningKey::from_bytes(&[0x51; 32]), Keys::new([24; 32]));
+    let pk = holder.verifying_key().to_bytes();
+    let unmade = |vk, number| wind_out::Unmade { vk, floor: None, commitment: crate::book::PLAIN, number };
+    let [hers, his] = [unmade(step::claims::vk_of(&VkDesc::Signer(pk)), 0), unmade(keys.vk(), 3)];
+    let mut b = Batch::new(n.manifest.step_chain().unwrap().instance(), &n.manifest.genesis_ledger().unwrap());
+    for of in [hers, his] {
+        l.deposit(HELD, &solana_key(&ledger_run::bytes(&of.address())), None).unwrap();
+        b.deposit(of.address(), HELD).unwrap();
+    }
+    let last = b.ledger();
+    let h = next(l, l.vault_address, last.commitment(), &[]);
+    l.execute_action(&settle(&h, n.certify(&h, &[0, 1, 2]))).unwrap();
+
+    let homes: [Address; 2] = [[0xF4; 32], [0xF5; 32]];
+    let by_key = |of: &wind_out::Unmade, to: Address| {
+        let message = escape_message(&l.vault_address, &hers.address(), &homes[0]).to_vec();
+        let signed = (pk, holder.sign(&message).to_bytes(), message);
+        let escape_data = [last.escape(&hers.address(), wind_out::SIGNER).unwrap(), of.bytes().to_vec()].concat();
+        l.execute_action(&L1Action::EscapeUnmade { place: hers.address()[0] as u32, recipient: to, escape_data, ed25519_consent: Some((signed, vec![])), onetime_consent_run: None })
+    };
+    refused(by_key(&hers, homes[0]), STATE);
+    l.warp_slots(n.manifest.lease_slots + n.manifest.wind_slots + 1).unwrap();
+    l.execute_action(&L1Action::WindOut).unwrap();
+    refused(by_key(&hers, homes[1]), DENIED);
+    refused(by_key(&wind_out::Unmade { number: 1, ..hers }, homes[0]), "Custom(306)");
+    let units = by_key(&hers, homes[0]).unwrap();
+    refused(by_key(&hers, homes[0]), STATE);
+
+    let run = l.record_onetime_escape_consent(60, &his.address(), &keys, homes[1], None).unwrap();
+    let leave = |recipient| {
+        let escape_data = [last.escape(&his.address(), wind_out::ONE_TIME).unwrap(), his.bytes().to_vec()].concat();
+        l.execute_action(&L1Action::EscapeUnmade { place: his.address()[0] as u32, recipient, escape_data, ed25519_consent: None, onetime_consent_run: Some(run) })
+    };
+    refused(leave(homes[0]), DENIED);
+    println!("what waited for an account that was not made: {units} units for an Ed25519 key, {} for one-time keys", leave(homes[1]).unwrap());
+    refused(leave(homes[1]), STATE);
+    assert_eq!(homes.map(|k| l.balance(&k).unwrap()), [HELD; 2]);
+    assert_eq!(l.observe_vault().unwrap().vault_lamports, rent);
+}
+
 /// Who opens a vault says when it may end. One that names its ledger has to say so; one of the committee's that names no time never ends.
 /// A step ledger has keys of 32 bytes. An entry for a longer one would keep every batch after it from settling, and then the vault could be ended.
 #[test]

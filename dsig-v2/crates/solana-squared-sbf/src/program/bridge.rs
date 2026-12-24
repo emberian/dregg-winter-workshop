@@ -929,6 +929,37 @@ fn escape(id: &Address, a: &mut [AccountView], data: &[u8]) -> ProgramResult {
     pay(vault, to, &v, V_ESCAPED, lamports, most)
 }
 
+/// Pay what waits at the address of an account of a key that was not made, as [`escape`] would pay the account (Lean `Takes.unmade`): the data and accounts are at
+/// [`crate::bridge_vault::ESCAPE_UNMADE`]. The record there looks like a Solana account's, so its place is marked where [`ESCAPE`] marks those: what one paid, the other does not.
+/// What a treasury's update leaves there is for its next one, and is counted as an account's is.
+#[inline(never)]
+fn escape_unmade(id: &Address, a: &mut [AccountView], data: &[u8]) -> ProgramResult {
+    let [payer, vault, places, record, to, system, shown @ ..] = a else { return Err(BAD) };
+    if system.address() != &pinocchio_system::ID || [&*vault, &*places, &*record].iter().any(|x| x.address() == to.address()) {
+        return Err(BAD);
+    }
+    let v = frozen(id, vault)?;
+    let refused = |e: Refused| ProgramError::Custom(e as u32);
+    let mut r = Reader(data);
+    let e = Escape::unmade(&v[V_STATE..V_LAST_BATCH], rd_u64(&v, V_INBOX), &mut r).map_err(refused)?;
+    let at = *vault.address().as_array();
+    let before = went(id, vault, record, e.place)?;
+    if before.paid == e.lamports {
+        return Err(STATE);
+    }
+    let lamports = takes(id, vault, &at, &e, to, before.paid, shown, r.0)?;
+    let after = before.less(lamports, e.lamports).map_err(refused)?;
+    // Whoever gives another account for the record finds the place marked.
+    if before.paid == 0 {
+        leave_place(id, payer, &at, places, e.place)?;
+    }
+    if before.paid != 0 || after.paid != e.lamports {
+        has_gone(id, payer, vault, record, e.place, &after)?;
+    }
+    let most = rd_u64(&v, V_TAKEN).checked_sub(rd_u64(&v, V_EXITED)).ok_or(OVERFLOW)?;
+    pay(vault, to, &v, V_ESCAPED, lamports, most)
+}
+
 /// Pay an account of a key of an instance below the ledger, whole and once (Lean `Moves.below`), by what [`escape`] asks of its kind, where the holder signs for the
 /// instance ([`Instance::name`]). A treasury there is paid one update, and what that does not release stays. A Solana account there is not paid by this
 /// ([`Instance::account`]): one that came down goes home with its data ([`crate::crossing::ESCAPE`]). Data, in the instruction or in an account ([`brought`]):
@@ -980,6 +1011,7 @@ pub(super) fn process(id: &Address, a: &mut [AccountView], op: u8, data: &[u8]) 
         ESCAPE => escape(id, a, data),
         ESCAPE_CONSENT => escape_consent(id, a, data),
         ESCAPE_BELOW => escape_below(id, a, data),
+        ESCAPE_UNMADE => escape_unmade(id, a, data),
         _ => Err(BAD),
     }
 }

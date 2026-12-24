@@ -15,7 +15,8 @@ use dsig_solana_wire::wind_out;
 use dsig_solana_wire::ledger_run::{ACCOUNT, BACK, CALL, VALUE};
 use ed25519_dalek::Signer as _;
 use panzk_zkvm::solana_squared::blind_seq::Committee;
-use panzk_zkvm::solana_squared::step::claims::key_of;
+use panzk_zkvm::solana_squared::evidence::VkDesc;
+use panzk_zkvm::solana_squared::step::claims::{key_of, vk_of};
 use panzk_zkvm::solana_squared::step::l1_claims::escape_message;
 use panzk_zkvm::solana_squared::step::{Keys, wide};
 use panzk_zkvm::solana_squared::solana_key;
@@ -23,7 +24,7 @@ use serde_json::{Value, json};
 use solana_address::Address as Pubkey;
 use solana_signer::Signer as _;
 
-use crate::book::{accounts_of, flows_of};
+use crate::book::{PLAIN, accounts_of, flows_of};
 use crate::config::{NetworkManifest, RoleConfig, RoleKind, decode_hex_exact, load_ed25519_signing_key, load_secret_32, load_solana_keypair};
 use crate::l1::{L1Action, L1Adapter as _, L1Rpc as _, SolanaRpcL1Client, execution_name};
 use crate::wal::{Wal, WalRecord};
@@ -116,7 +117,8 @@ pub enum Ops {
         #[arg(long)]
         index: Option<u64>,
     },
-    /// Take an account out of a frozen vault: a Solana account to its address, or lamports to where their holder says.
+    /// Take an account out of a frozen vault: a Solana account to its address, or lamports to where their holder says. Lamports that came to a key's address before its account was made
+    /// go the same way.
     Escape {
         #[command(flatten)]
         by: Payer,
@@ -129,9 +131,12 @@ pub enum Ops {
         /// The Ed25519 key of an account that a key signs for.
         #[arg(long, conflicts_with = "one_time_key")]
         signer_key: Option<PathBuf>,
-        /// The seed of the one-time keys of an account that has those.
+        /// The seed of the one-time keys of an account that has those. Their last key signs this, and may sign it for one address alone.
         #[arg(long)]
         one_time_key: Option<PathBuf>,
+        /// Where the account was not made: the number that its address is of.
+        #[arg(long, default_value_t = 0)]
+        number: u64,
         /// For an account of a key of a child ledger: the child's address in the network, whose account holds what the child's accounts have.
         #[arg(long, value_parser = address, requires = "below_opening")]
         below: Option<Pubkey>,
@@ -256,8 +261,8 @@ pub fn run(ops: Ops) -> Result<(), String> {
             Ok(())
         }
         Ops::Reclaim { by, index } => reclaim(&by, index),
-        Ops::Escape { by, address, to, signer_key, one_time_key, below, below_opening } => {
-            escape(&by, address, to, signer_key.as_deref(), one_time_key.as_deref(), below.zip(below_opening.as_deref()))
+        Ops::Escape { by, address, to, signer_key, one_time_key, number, below, below_opening } => {
+            escape(&by, address, to, signer_key.as_deref(), one_time_key.as_deref(), number, below.zip(below_opening.as_deref()))
         }
     }
 }
@@ -581,7 +586,9 @@ fn reclaim(by: &Payer, only: Option<u64>) -> Result<(), String> {
     })
 }
 
-fn escape(by: &Payer, address: Pubkey, to: Option<Pubkey>, signer_key: Option<&Path>, one_time_key: Option<&Path>, below: Option<(Pubkey, &Path)>) -> Result<(), String> {
+fn escape(
+    by: &Payer, address: Pubkey, to: Option<Pubkey>, signer_key: Option<&Path>, one_time_key: Option<&Path>, number: u64, below: Option<(Pubkey, &Path)>,
+) -> Result<(), String> {
     let (m, l1) = by.open()?;
     if !l1.observe_vault()?.frozen {
         return Err("the vault is not frozen: leave by an exit".into());
@@ -599,7 +606,26 @@ fn escape(by: &Payer, address: Pubkey, to: Option<Pubkey>, signer_key: Option<&P
         return Ok(());
     }
     let recipient = to.unwrap_or(address).to_bytes();
-    let (escape_data, ed25519_consent, onetime_consent_run) = if let Some(f) = signer_key {
+    let by_key = signer_key.is_some() || one_time_key.is_some();
+    if by_key && recipient == at {
+        return Err("name --to: the address of an account of a key is one where nobody signs on L1".into());
+    }
+    // Only an account of a key has a nonce. Where there is none, the lamports wait for the account that the key would have made here.
+    let unmade = if by_key && v["nonce"].is_null() {
+        let vk = match (signer_key, one_time_key) {
+            (Some(f), _) => vk_of(&VkDesc::Signer(load_ed25519_signing_key(f)?.verifying_key().to_bytes())),
+            (_, Some(f)) => Keys::new(load_secret_32(f)?).vk(),
+            _ => unreachable!("a key is named"),
+        };
+        let of = wind_out::Unmade { vk, floor: None, commitment: PLAIN, number };
+        if of.address() != key {
+            return Err(format!("nobody made an account at {address}, and it is not the address of this key's account number {number}"));
+        }
+        Some(of)
+    } else {
+        None
+    };
+    let (mut escape_data, ed25519_consent, onetime_consent_run) = if let Some(f) = signer_key {
         let k = load_ed25519_signing_key(f)?;
         let message = escape_message(&m.vault_address()?, &key, &recipient).to_vec();
         let signed = (k.verifying_key().to_bytes(), k.sign(&message).to_bytes(), message);
@@ -613,7 +639,13 @@ fn escape(by: &Payer, address: Pubkey, to: Option<Pubkey>, signer_key: Option<&P
     } else {
         return Err("only the account's holder sends it elsewhere: name --signer-key or --one-time-key".into());
     };
-    let units = l1.execute_action(&L1Action::EscapeAccount { place: key[0] as u32, recipient, escape_data, ed25519_consent, onetime_consent_run })?;
+    let place = key[0] as u32;
+    let units = l1.execute_action(&if let Some(of) = unmade {
+        escape_data.extend(of.bytes());
+        L1Action::EscapeUnmade { place, recipient, escape_data, ed25519_consent, onetime_consent_run }
+    } else {
+        L1Action::EscapeAccount { place, recipient, escape_data, ed25519_consent, onetime_consent_run }
+    })?;
     println!("{} lamports of {address} went to {} ({units} units)", v["lamports"].as_str().unwrap_or("the"), Pubkey::new_from_array(recipient));
     Ok(())
 }

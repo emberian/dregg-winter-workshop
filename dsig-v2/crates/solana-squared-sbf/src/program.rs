@@ -22,7 +22,7 @@ pub fn process(id: &Address, accounts: &mut [AccountView], ix: &[u8]) -> Program
     let (&op, data) = ix.split_first().ok_or(BAD)?;
     match op {
         op::STAKER_BOND..=op::CERTIFY | op::STAKER_SHARE => staking::process(id, accounts, op, data),
-        op::OPEN..=op::RUN_CLOSE | op::WIND_OUT..=op::ESCAPE_CONSENT | op::DEPOSIT_CLOSE | op::POST..=op::ESCAPE_BELOW => bridge::process(id, accounts, op, data),
+        op::OPEN..=op::RUN_CLOSE | op::WIND_OUT..=op::ESCAPE_CONSENT | op::DEPOSIT_CLOSE | op::POST..=op::ESCAPE_BELOW | op::ESCAPE_UNMADE => bridge::process(id, accounts, op, data),
         op::CHECK_OPEN..=op::CHECK_SETTLE => semvm::process(id, accounts, op, data),
         op::CLAIMS_OPEN..=op::CLAIMS_PROGRAM | op::CLAIMS_ADMITTED | op::CLAIMS_NUMBER | op::CLAIMS_STUCK | op::CLAIMS_OPENED | op::CLAIMS_PROVED => claims::process(id, accounts, op, data),
         crate::vault_order::FILL | crate::vault_order::EXPIRE => order::process(id, accounts, op, data),

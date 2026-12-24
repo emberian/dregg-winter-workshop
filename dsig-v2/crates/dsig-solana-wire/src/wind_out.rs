@@ -29,9 +29,14 @@
 //! made there stays for now. The model has the place of an account that went home marked, so that it is not paid again as one made there (`Moves.home`'s
 //! `new`), and the programs' way home leaves no such mark yet.
 
+//!
+//! **What waits for a key** ([`Unmade`], Lean `Takes.unmade`): an account of a key has its address before it is made, and lamports may be there already. While the vault
+//! lives whoever has the key makes the account, and it has them. In a frozen vault nobody makes one: they are paid as that account's would be, to whoever shows what
+//! the address is made of and what the key's kind asks above. A book's key is not served, as its legs go on from an account that is there.
+
 use crate::claim_run::{Key, Reader, Refused, bytes, canon, canon_digest, cell, dg, program_vk, proves, signer_vk, vault_vk};
 use crate::crossing::name_below;
-use crate::ledger_run::{DEPTH, Dg, LIMIT, ZERO, chain_from, compress, wide};
+use crate::ledger_run::{DEPTH, Dg, EMPTY_DATA, LIMIT, ZERO, chain_from, compress, home_of, wide};
 use crate::vault_floor::{Circuit, satisfied};
 
 /// The record opened, 1 + 96 + 192 + 1,024 bytes of [`Escape::read`]'s data.
@@ -230,11 +235,70 @@ impl Instance {
     }
 }
 
+/// What the address of an account of a key is made of (Lean `homeOf`): enough to say what [`crate::ledger_run`]'s `CREATE` would have made there.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Unmade {
+    pub vk: Dg,
+    pub floor: Option<Dg>,
+    /// The commitment that the account would begin with.
+    pub commitment: Dg,
+    pub number: u64,
+}
+/// Bytes of one: whether it has a floor (one byte, 0 or 1), the key, the floor or zeros, the commitment, the number.
+pub const UNMADE: usize = 1 + 3 * 32 + 8;
+
+impl Unmade {
+    pub fn address(&self) -> Dg {
+        home_of(&self.vk, self.floor.as_ref(), &self.commitment, self.number)
+    }
+
+    pub fn bytes(&self) -> [u8; UNMADE] {
+        let mut out = [0; UNMADE];
+        out[0] = self.floor.is_some() as u8;
+        out[1..33].copy_from_slice(bytes(&self.vk));
+        out[33..65].copy_from_slice(bytes(&self.floor.unwrap_or(ZERO)));
+        out[65..97].copy_from_slice(bytes(&self.commitment));
+        out[97..].copy_from_slice(&self.number.to_le_bytes());
+        out
+    }
+
+    fn read(r: &mut Reader<'_>) -> Result<Self, Refused> {
+        let (floored, vk, floor, commitment, number) = (r.u8()?, r.dg()?, r.dg()?, r.dg()?, r.u64()?);
+        let floor = match floored {
+            0 if floor == ZERO => None,
+            1 => Some(floor),
+            _ => return Err(Refused::Shape),
+        };
+        Ok(Unmade { vk, floor, commitment, number })
+    }
+}
+
 impl Escape {
     /// Open the state `state` of a vault that took in `inbox` deposits. Data: the kind, then [`account`]'s.
     pub fn read(state: &[u8], inbox: u64, r: &mut Reader<'_>) -> Result<Self, Refused> {
         let by = r.u8()?;
-        let ([key, x, m, _, commitment, pt], slot) = account_at(state, inbox, r)?;
+        let (rec, slot) = account_at(state, inbox, r)?;
+        Self::of(by, rec, slot)
+    }
+
+    /// The account of a key that would have been made of the lamports that wait at its address (Lean `Takes.unmade`). Data: [`Self::read`]'s, of the record that is there, which
+    /// is of lamports alone; then [`Unmade::bytes`]. Any other key, floor, commitment or number has another address.
+    pub fn unmade(state: &[u8], inbox: u64, r: &mut Reader<'_>) -> Result<Self, Refused> {
+        let by = r.u8()?;
+        let ([key, x, m, a, b, c], slot) = account_at(state, inbox, r)?;
+        let of = Unmade::read(r)?;
+        if x != EMPTY_DATA || m != [1, m[1], 0, 0] || [a, b, c] != [ZERO; 3] || by == PROVED {
+            return Err(Refused::Rule);
+        }
+        if of.address() != key {
+            return Err(Refused::Account);
+        }
+        let tag = if of.floor.is_some() { 6 } else { 5 };
+        Self::of(by, [key, of.vk, [tag, 0, 0, 0], of.floor.unwrap_or(ZERO), of.commitment, [1, m[1], 0, 0]], slot)
+    }
+
+    /// The account of the record, for a recipient known by `by`.
+    fn of(by: u8, [key, x, m, _, commitment, pt]: [Dg; 6], slot: u64) -> Result<Self, Refused> {
         let place = key[0] as u32;
         let (lamports, vk) = match (m[0], by) {
             (1..=3, SELF) => (m[1], ZERO),
@@ -382,6 +446,45 @@ mod tests {
         // Another number of deposits taken in is another state.
         let (d, s) = state(SELF, sol(1));
         assert_eq!(Escape::read(&s, 2, &mut Reader(&d)), Err(Refused::Account));
+    }
+
+    /// Lean `Takes.unmade`, `tooth_what_waits_is_no_other_keys`: what waits at a key's address is read as the account that would have been made of it, and only when all that the
+    /// address is made of is shown.
+    #[test]
+    fn what_waits_is_read_as_the_account_it_would_be() {
+        let plain = Unmade { vk: [2; 4], floor: None, commitment: [4; 4], number: 3 };
+        let floored = Unmade { floor: Some([3; 4]), ..plain };
+        let waits = |of: &Unmade| [of.address(), EMPTY_DATA, [1, 50, 0, 0], ZERO, ZERO, ZERO];
+        let read = |by, rec: [Dg; 6], of: &[u8]| {
+            let (d, s) = state(by, rec);
+            Escape::unmade(&s, 3, &mut Reader(&[&d[..], of].concat()))
+        };
+        for (of, whole) in [(plain, OWNER), (floored, RUNS)] {
+            for by in [ONE_TIME, SIGNER, TREASURY, whole] {
+                let e = read(by, waits(&of), &of.bytes()).unwrap();
+                assert_eq!(e, Escape { by, key: of.address(), vk: of.vk, commitment: of.commitment, lamports: 50, place: of.address()[0] as u32, nonce: 0, slot: 4 });
+            }
+            // An owner has not the whole of what a floor keeps; a book's legs are of an account that is there; and it is not paid at its address by this.
+            for by in [SELF, PROVED, OWNER + RUNS - whole] {
+                assert_eq!(read(by, waits(&of), &of.bytes()), Err(Refused::Rule));
+            }
+        }
+        let others = [Unmade { vk: [5; 4], ..plain }, floored, Unmade { commitment: [5; 4], ..plain }, Unmade { number: 4, ..plain }];
+        for other in others {
+            assert_eq!(read(SIGNER, waits(&plain), &other.bytes()), Err(Refused::Account));
+        }
+        // A floor of zeros is not no floor, and what is said beside no floor is not passed over.
+        let (mut zeros, mut beside) = (plain.bytes(), floored.bytes());
+        (zeros[0], beside[0]) = (1, 0);
+        assert_eq!(read(SIGNER, waits(&plain), &zeros), Err(Refused::Account));
+        assert_eq!(read(SIGNER, waits(&floored), &beside), Err(Refused::Shape));
+        // The account was made; or something else than lamports is there.
+        let [k, ..] = waits(&plain);
+        let made = [k, plain.vk, [5, 0, 0, 0], ZERO, plain.commitment, [1, 50, 0, 0]];
+        for rec in [made, [k, [8; 4], [1, 50, 0, 0], ZERO, ZERO, ZERO], [k, EMPTY_DATA, [2, 50, 7, 1], ZERO, ZERO, ZERO]] {
+            assert_eq!(read(SIGNER, rec, &plain.bytes()), Err(Refused::Rule));
+        }
+        assert_eq!(read(SIGNER, [k, EMPTY_DATA, [1, 0, 0, 0], ZERO, ZERO, ZERO], &plain.bytes()), Err(Refused::Amount));
     }
 
     const PK: Key = [7; 32];

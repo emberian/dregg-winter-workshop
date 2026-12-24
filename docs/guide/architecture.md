@@ -75,6 +75,7 @@ If no batch settles for the lease and the wind time after it, anybody may freeze
 | An exit of a settled batch | `solana-squared claim`, anybody | works |
 | A Solana account's lamports in the ledger | `solana-squared escape`, nobody's word needed | works |
 | An account under an Ed25519 or one-time key | `solana-squared escape --to … --signer-key` or `--one-time-key` | works |
+| Lamports at a key's address whose account was not made | the same command, with `--number` if the address is of another number than 0 | works, unless somebody sent them to that address on Solana first, where nobody can sign |
 | A treasury with a floor | updates of its own circuit, none larger than the floor allows | in the program; no command yet |
 | A program's account that came down, up to two ledgers deep | landing it at its old address | in the program (`crossing::ESCAPE`) |
 | A shielded note | a spend of the note against the last settled state (`WindOut` `Moves.note`) | in the program, as instructions 90 to 93 of `note_out.rs`; no command yet, and the vault that Lean emits does not have them |

@@ -41,6 +41,7 @@
 //!   deposits no batch took go back ([`RECLAIM`]), the exits of settled batches are claimed as before, and each account's lamports leave
 //!   with a path to it under the settled state ([`ESCAPE`], [`crate::wind_out`]): all at once, but a treasury's by updates its floor allows.
 //!   An account of a key of an instance below the ledger leaves by a path under that instance's state ([`ESCAPE_BELOW`]).
+//!   Lamports at the address of a key whose account was not made leave as that account's would ([`ESCAPE_UNMADE`]).
 
 use crate::keccak::{Digest, Keccak256Oracle};
 use crate::ledger_run::{Crossing, Dg, bytes};
@@ -109,10 +110,15 @@ pub const ESCAPE: u8 = 62;
 pub const ESCAPE_CONSENT: u8 = 63;
 /// Pay an account of a key of an instance below the ledger of a frozen vault ([`crate::wind_out::Instance`]).
 pub const ESCAPE_BELOW: u8 = 83;
+/// Pay the lamports that wait in a frozen vault at the address of an account of a key that was not made ([`crate::wind_out::Unmade`], Lean `Takes.unmade`). Data:
+/// [`crate::wind_out::Escape::unmade`]'s; for an Ed25519 key the index of the signature's instruction, then what [`crate::wind_out::Escape::asks`] reads. Accounts: payer (signer),
+/// vault, the record of the places paid, the record of what left the place ([`WENT_SEED`]; made only if a treasury's update leaves something there), the recipient, system
+/// program; and the run that read a one-time signature ([`ESCAPE_CONSENT`]), or the instructions sysvar. The holder signs what they would for the account.
+pub const ESCAPE_UNMADE: u8 = 94;
 
 /// Close the record of a deposit that a batch took in, for whoever paid for it.
 pub const DEPOSIT_CLOSE: u8 = 66;
-// 67 and 68 are `crate::vault_order`'s, 70 to 76 `crate::crossing`'s, 90 to 93 `crate::note_out`'s.
+// 67 and 68 are `crate::vault_order`'s, 70 to 76 `crate::crossing`'s, 90 to 93 `crate::note_out`'s, 94 [`ESCAPE_UNMADE`].
 
 /// Send a message into the ledger: an entry whose signers sign it by signing this ([`Post`]).
 pub const POST: u8 = 80;

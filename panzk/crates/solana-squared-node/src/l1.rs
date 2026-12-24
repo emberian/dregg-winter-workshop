@@ -376,6 +376,15 @@ pub enum L1Action {
         ed25519_consent: Option<((Address, [u8; 64], Vec<u8>), Vec<u8>)>,
         onetime_consent_run: Option<Address>,
     },
+    /// Pay what waits in a frozen vault at the address of an account of a key that was not made (`ESCAPE_UNMADE`), by what [`Self::EscapeAccount`] shows for the account.
+    /// `escape_data` is `Ledger::escape`'s for the address and the key's kind, then what the address is made of ([`wind_out::Unmade::bytes`]).
+    EscapeUnmade {
+        place: u32,
+        recipient: Address,
+        escape_data: Vec<u8>,
+        ed25519_consent: Option<((Address, [u8; 64], Vec<u8>), Vec<u8>)>,
+        onetime_consent_run: Option<Address>,
+    },
     /// Pay an account of a key of an instance below the vault's ledger out of the frozen vault (`ESCAPE_BELOW`). `instance` is the instance's address in the
     /// ledger, `place` the account's in the instance, and `escape_data` what the two ledgers give for it (`Ledger::escape_below`). The holder's consent names
     /// the instance ([`crossing::name_below`]).
@@ -1502,18 +1511,23 @@ impl<R: L1Rpc> L1Adapter for VaultClient<R> {
                 };
                 self.send(&[self.ix(accounts, vec![op])], &[self.payer()?], CALL_UNITS)
             }
-            L1Action::EscapeAccount { place, recipient, escape_data, ed25519_consent, onetime_consent_run } => {
+            L1Action::EscapeAccount { place, recipient, escape_data, ed25519_consent, onetime_consent_run }
+            | L1Action::EscapeUnmade { place, recipient, escape_data, ed25519_consent, onetime_consent_run } => {
                 let payer = self.payer()?;
-                let chunk = place >> vault::ESCAPE_BITS;
-                // Of a Solana account its place is marked; of one of a key it is written what left it.
-                let paid = if escape_data.first() == Some(&wind_out::SELF) {
-                    self.pda(&[vault::ESCAPE_SEED, &self.vault_address, &chunk.to_le_bytes()])
-                } else {
-                    self.pda(&[vault::WENT_SEED, &self.vault_address, &place.to_le_bytes()])
+                // Of a Solana account its place is marked; of one of a key it is written what left it. What waits for a key is there as a Solana account is, and may leave
+                // in parts as a key's does.
+                let marks = self.pda(&[vault::ESCAPE_SEED, &self.vault_address, &(place >> vault::ESCAPE_BITS).to_le_bytes()]);
+                let went = self.pda(&[vault::WENT_SEED, &self.vault_address, &place.to_le_bytes()]);
+                let (op, records) = match action {
+                    L1Action::EscapeUnmade { .. } => (vault::ESCAPE_UNMADE, vec![marks, went]),
+                    _ if escape_data.first() == Some(&wind_out::SELF) => (vault::ESCAPE, vec![marks]),
+                    _ => (vault::ESCAPE, vec![went]),
                 };
-                let mut accounts = vec![signer(payer), rw(self.vault()), rw(paid), rw(Pubkey::new_from_array(*recipient)), ro(SYSTEM)];
+                let mut accounts = vec![signer(payer), rw(self.vault())];
+                accounts.extend(records.into_iter().map(rw));
+                accounts.extend([rw(Pubkey::new_from_array(*recipient)), ro(SYSTEM)]);
                 accounts.extend(onetime_consent_run.map(|r| ro(Pubkey::new_from_array(r))));
-                let mut data = [&[vault::ESCAPE][..], escape_data].concat();
+                let mut data = [&[op][..], escape_data].concat();
                 let mut all = Vec::new();
                 if let Some((signed, desc)) = ed25519_consent {
                     accounts.push(ro(SYSVAR_INSTRUCTIONS));

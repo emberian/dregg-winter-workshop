@@ -97,11 +97,13 @@ hand over the definitions, and the handlers' by running the program's text on sy
   program has those for a note (`dsig_solana_wire::note_out`, opcodes 90 to 93: a run that reads the settled notes, then the payment on the slab
   verifier's receipt), the program that Lean writes has none. A shielded account whose key names no verifier (`ShieldedKey.out` is `None`) has no way
   out by a proof: its notes stay. No statement
-  and no program lets out an account under a keyset of ML-DSA devices or under a guarded wallet: L1 checks neither signature. And lamports sent to an address of a key
-  (`Config.home`) whose account was not made yet. While the vault lives they are the key's: anybody can make the account, and `create` gives it what waits there. A frozen vault takes no action of the ledger. The
-  record there looks like a Solana account's, so `ESCAPE` pays it at that address, where nobody can sign, and whoever likes can send that. So the rule is: *lamports at an address of a key are the key's, made or
-  not*, and two things follow that are not built. A wallet shows such an address as one to pay to only when a settled batch has its account. And a frozen vault should pay what waits there to whom the key signs
-  for, shown what the address is made of (key, floor, first commitment, number), as it pays an account of that key; for `ESCAPE` cannot tell such an address from a wallet's.
+  and no program lets out an account under a keyset of ML-DSA devices or under a guarded wallet: L1 checks neither signature.
+* **Lamports sent to an address of a key** (`Config.home`) whose account was not made yet. The rule is: *lamports at an address of a key are the key's, whether its account was made or not*. While the vault lives
+  anybody can make the account, and `create` gives it what waits there. A frozen vault takes no action of the ledger, and pays what waits as it would pay the account, shown the key, the floor, the first
+  commitment and the number that the address is of (`WindOut.Takes.unmade`, `whoever_could_make_it_has_what_waits`, `tooth_what_waits_is_no_other_keys`; `ESCAPE_UNMADE`, `bridge.rs` `escape_unmade`). Four things are
+  open. The record there looks like a Solana account's, so `ESCAPE` pays it at that address, where nobody can sign, and whoever sends that first has burned it. What waits for a book's key stays, as
+  its legs go on from an account that is there. So does what waits in an instance below, which the model pays and neither program does. And a wallet does not yet show such an address as one to pay to
+  only when a settled batch has its account. The program that Lean writes has no instruction for a key's consent, so not this one either.
 * **That a claim can always be shown.** A batch that takes an entry in leaves a claim that L1 has to establish within its limits. That it can, for every message that anybody can post, is tested and not proved.
 * **The node**, which has no definition in Lean: what it puts in a batch, when, and what it tells L1. Both defects of the settlement were there or in what it assumed. It also has no hand-over to a next
   committee: the keys of this one end after `max-seqs` batches, and with them the settlement.

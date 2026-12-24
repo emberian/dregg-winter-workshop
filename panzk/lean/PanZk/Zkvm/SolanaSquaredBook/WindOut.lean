@@ -28,11 +28,15 @@ and `ESCAPE`, by their checks. An escape shows a path from the settled root to a
 * `Moves.note`, `every_note_can_leave_frozen_vault`: **a note of a shielded account leaves by its spend**, proved under the account's key against its settled notes; the vault
   keeps the spend's nullifiers, and nothing is shown twice (`shown_nodup`), so none leaves twice. `Moves.below`, `every_account_below_can_leave_frozen_vault`: an account of an instance below, which
   did not come down from Solana, leaves by what its own kind asks, with its record under the instance's state. Both are charged to the account that holds for them.
+* `Takes.unmade`: **lamports at an address of a key are the key's, whether its account was made or not.** An address is of a key, a floor, a first commitment and a number (`homeOf`). Lamports sent there
+  before anybody made the account leave as the account's would if it had been made of them: `what_waits_is_paid_as_if_made`, `whoever_could_make_it_has_what_waits`, `all_that_waits_goes_where_its_key_signs`.
+  Shown any other key, floor, commitment or number, the vault pays nothing (`tooth_what_waits_is_no_other_keys`).
 * `unread_key_never_moves`: under a key that is none L1 makes, no tree of one-time keys, and that no finished check is under, an account does not move, in the frozen vault or
   the live one. `only_lamports_are_owed`: what else accounts hold is of the ledger's own mints. The vault has none of it.
 
 Two things may stay behind. A treasury keeps what is less than any update of its circuit releases. And a Solana account is paid at its own address:
-where that is an address some program of the ledger derives, whoever can move it on L1 is that program there, if it is deployed.
+where that is an address some program of the ledger derives, whoever can move it on L1 is that program there, if it is deployed. Where it is the address of a key whose
+account was not made, nobody can move it on L1, and `Takes.itself` pays it there all the same to whoever asks first: the record does not say whose address it is.
 
 The ledger `s` is the one under the vault's root, and `Under` says what the last settlement left true of it: its vault is what batches
 took in less what they paid out, and backs what it holds (`backed_stays`, `l1_claims_chain_settles`). Whoever escapes needs the records and
@@ -149,6 +153,11 @@ def releaseTo (H : Comp) (vault k to : Dg) (i o : Nat) : Dg := chain H [vault, k
 /-- A record of an account of a key. -/
 def Keyed (m : Dg) : Prop := m.a = tagPlain ∨ m.a = tagFloor
 
+theorem not_keyed (l : Word) : ¬ Keyed ⟨1#64, l, 0#64, 0#64⟩ := by
+  rintro (h | h)
+  · exact absurd (show (1#64 : Word) = tagPlain from h) (by decide)
+  · exact absurd (show (1#64 : Word) = tagFloor from h) (by decide)
+
 /-- `to` may have `n` lamports of the account with the record `R`, of which `paid` have left: it is a Solana account's own address, or L1
 saw `p` (`bridge.rs`'s `escape`). Who has the key takes all that is left. A treasury's updates go on from the count in its record and what it was paid since. -/
 inductive Takes {M : Type} (H : Comp) (Q : Asked) (N : Native M) (vault : Dg) : List Dg → Nat → Option (Seen M) → Dg → Nat → Prop where
@@ -175,6 +184,12 @@ inductive Takes {M : Type} (H : Comp) (Q : Asked) (N : Native M) (vault : Dg) : 
       (signed : N.signs owner (wide (releaseTo H vault k to (c + paid) (c + paid + n))) = true) :
       Takes H Q N vault [k, N.vk (.vault floor circuit owner), m, fl, N.cell c, pt] paid
         (some (.vault floor circuit owner (c + paid) (c + paid + n) ws)) to n
+  /-- **Lamports that wait at the address of an account of a key that was not made** are paid as that account's would be if it had been made of them (`Step.create`): L1 is shown what the
+  address is made of, and then what the key's kind asks. A record of anything but lamports alone is not one that the ledger would have made an account of. -/
+  | unmade (k x fl cm to : Dg) (floored : Bool) (number l : Word) (paid n : Nat) (p : Option (Seen M)) (plain : floored = false → fl = Dg.zero)
+      (hashed : ChainIn H Q Dg.zero (homeOf floored x fl cm number)) (at_ : k = chain H (homeOf floored x fl cm number))
+      (made : Takes H Q N vault [k, x, ⟨if floored then tagFloor else tagPlain, 0#64, 0#64, 0#64⟩, fl, cm, ⟨1#64, l, 0#64, 0#64⟩] paid p to n) :
+      Takes H Q N vault [k, emptyData, ⟨1#64, l, 0#64, 0#64⟩, Dg.zero, Dg.zero, Dg.zero] paid p to n
 
 /-- What left the place `i`. -/
 def out : List (Nat × Nat) → Nat → Nat
@@ -965,6 +980,7 @@ theorem unread_key_never_moves {inst : Dg} {k : Key} {v : VkAccount} (none_ : �
     | owner _ _ _ _ _ _ _ prog c o _ _ _ made => exact none_ _ made rfl
     | runs _ _ _ _ _ _ prog c o _ _ _ made => exact none_ _ made rfl
     | treasury _ _ _ _ _ _ f c o _ _ _ _ made => exact none_ _ made rfl
+    | unmade => exact not_keyed _ keyed
 
 /-! ## What an account holds for others -/
 
@@ -1069,6 +1085,7 @@ theorem frozen_treasury_keeps_its_floor {circuitAt : Digest → CircuitDesc} {fl
   | signer _ _ _ _ _ _ _ pk _ made' => exact absurd (S.keys made made' ex) (by simp)
   | owner _ _ _ _ _ _ _ prog c' o' _ _ _ made' => exact absurd (S.keys made made' ex) (by simp)
   | runs _ _ _ _ _ _ prog c' o' _ _ _ made' => exact absurd (S.keys made made' ex) (by simp)
+  | unmade => exact absurd keyed (not_keyed _)
   | treasury _ _ _ _ _ _ f' c' o' i _ ws _ made' sat =>
     obtain ⟨rfl, rfl, rfl⟩ := KeyOf.vault.inj (S.keys made made' ex)
     obtain ⟨wit, sat⟩ := evalCircuit_sat (S.evaluates sat).1
@@ -1244,10 +1261,199 @@ treasury's key: with lamports beyond what the floor lets one update release, no 
     ¬ Opens H Q v.root i R :=
   fun nb _ _ u _ _ no h => let ⟨e, m, _, q⟩ := opens_account nb u h; no e m q
 
+/-! ## What waits at a key's address
+
+The address of an account of a key is there before the account: `Config.home` of its key, its floor, its first commitment and a number. On the live ledger whoever has these makes the account, and it has what
+waits (`lamports_before_the_account`). A frozen vault makes none, and pays what waits as it would pay the account. -/
+
+variable {cfg : Config} {P : Type}
+
+/-- The address of the account of the key `x`, in the ledger's configuration. -/
+def homeAt (cfg : Config) (floored : Bool) (x fl cm : Dg) (number : Word) : Key :=
+  cfg.home (wide x) (if floored then some (wide fl) else none) (wide cm) number.toNat
+
+/-- The account that `create` makes there of `l` lamports. -/
+def asMade (floored : Bool) (x fl cm : Dg) (l : Nat) : VkAccount :=
+  ⟨wide x, if floored then some (wide fl) else none, wide cm, [(native, (l : Int))], 0⟩
+
+theorem enc_asMade {k : Key} {floored : Bool} {x fl cm : Dg} (plain : floored = false → fl = Dg.zero) (l : Nat) : enc k (.vk (asMade floored x fl cm l)) =
+    [nar k, x, ⟨if floored then tagFloor else tagPlain, 0#64, 0#64, 0#64⟩, fl, cm, ⟨1#64, w64 l, 0#64, 0#64⟩] := by
+  cases floored
+  · obtain rfl := plain rfl
+    simp [asMade, enc, portW, nar_wide, w64]
+  · simp [asMade, enc, portW, nar_wide, w64]
+
+theorem asMade_good (floored : Bool) (x fl cm : Dg) {l : Nat} (h : l < lim) : GoodVk (asMade floored x fl cm l) where
+  vk := narrow_wide x
+  floor f e := by
+    cases floored
+    · simp [asMade] at e
+    · simp only [asMade, ite_true, Option.some.injEq] at e; subst e; exact narrow_wide fl
+  commitment := narrow_wide cm
+  nonce := Nat.two_pow_pos _
+  port := .one l h
+
+theorem lam_asMade (floored : Bool) (x fl cm : Dg) (l : Nat) : lam (.vk (asMade floored x fl cm l)) = l := by simp [lam, asMade, Account.holds, net]
+
+theorem lam_svm (l : Nat) (y : Digest) : lam (.svm l none y) = l := by simp [lam, Account.holds, net]
+
+/-- The hash that L1 computes of what it is shown is the address that the ledger makes accounts at. -/
+theorem homeAt_is (bc : BookCfg H Q cfg) {floored : Bool} {x fl cm : Dg} {number : Word} (plain : floored = false → fl = Dg.zero)
+    (hashed : ChainIn H Q Dg.zero (homeOf floored x fl cm number)) : nar (homeAt cfg floored x fl cm number) = chain H (homeOf floored x fl cm number) := by
+  rw [homeAt, bc.home _ _ _ _ _ plain hashed, nar_wide]
+
+/-- Whatever takes lamports out of the account if it had been made takes them out of what waits. -/
+theorem unmade_takes (bc : BookCfg H Q cfg) {floored : Bool} {x fl cm : Dg} {number : Word} (plain : floored = false → fl = Dg.zero)
+    (hashed : ChainIn H Q Dg.zero (homeOf floored x fl cm number)) {l paid n : Nat} {to : Dg} {p : Option (Seen M)}
+    (t : Takes H Q N vault (enc (homeAt cfg floored x fl cm number) (.vk (asMade floored x fl cm l))) paid p to n) :
+    Takes H Q N vault (enc (homeAt cfg floored x fl cm number) (.svm l none cfg.empty)) paid p to n := by
+  rw [enc_asMade plain] at t
+  have r : enc (homeAt cfg floored x fl cm number) (.svm l none cfg.empty) =
+      [nar (homeAt cfg floored x fl cm number), emptyData, ⟨1#64, w64 l, 0#64, 0#64⟩, Dg.zero, Dg.zero, Dg.zero] := by simp only [enc, bc.empty, nar_wide]
+  rw [r]
+  exact .unmade _ x fl cm to floored number (w64 l) paid n p plain hashed (homeAt_is bc plain hashed) t
+
+/-- **Lamports at an address of a key are the key's, whether its account was made or not.** `l` lamports wait at the address of the key `x`, the floor `fl`, the first commitment `cm` and the number
+`number`, in the settled state of a frozen vault. Whatever would take `n` of them out of the account, had it been made (`Takes` of its record), takes them out of the vault, as long as they are there. -/
+theorem what_waits_is_paid_as_if_made (nb : ¬ Broken H Q) {v : Vault} (h : Reached H Q N vault v) (f : v.frozen = true) {s : L2State} (u : Under H Q v s)
+    (bc : BookCfg H Q cfg) {floored : Bool} {x fl cm : Dg} {number : Word} (plain : floored = false → fl = Dg.zero)
+    (hashed : ChainIn H Q Dg.zero (homeOf floored x fl cm number)) {l : Nat}
+    (waits : get (homeAt cfg floored x fl cm number) s.accounts = some (.svm l none cfg.empty)) {now n : Nat} {to : Dg} {p : Option (Seen M)}
+    (takes : Takes H Q N vault (enc (homeAt cfg floored x fl cm number) (.vk (asMade floored x fl cm l))) (out v.escaped (slot (homeAt cfg floored x fl cm number))) p to n)
+    (pos : 0 < n) (fits : out v.escaped (slot (homeAt cfg floored x fl cm number)) + n ≤ l) :
+    ∃ v', Moves H Q N vault now v [(to, n)] v' ∧ v'.frozen = true ∧ Under H Q v' s ∧
+      out v'.escaped (slot (homeAt cfg floored x fl cm number)) = out v.escaped (slot (homeAt cfg floored x fl cm number)) + n := by
+  have there := unmade_takes bc plain hashed takes
+  generalize homeAt cfg floored x fl cm number = k at waits there fits ⊢
+  have here := mem_of_get_at waits
+  have g := u.good.ledger.accounts _ here
+  have still_ := stays_ge (m := v.escaped) here
+  have open_ := account_opens u here
+  simp only [lam_svm] at still_ open_
+  have all := lamportsOf_enc (k := k) g
+  simp only [lam_svm] at all
+  obtain ⟨le, low⟩ := left_is nb h u
+  have sol := (windout_solvent h u).resolve_left nb
+  have c := outOf_stays u.good.ledger.accounts low
+  have b := u.backed
+  have w := u.vault
+  unfold Backed supply at b
+  simp only [ite_true] at b
+  refine ⟨_, .escape v (slot k) to _ p n f open_ there pos (by rw [all]; exact fits) (by omega) (by omega), f,
+    ⟨u.good, u.within, u.asked, u.root, u.backed, u.vault⟩, ?_⟩
+  simp only [out, ite_true]; omega
+
+/-- What `create` makes of what waits is `asMade`. -/
+theorem create_makes {be : Backend P} {s s' : L2State} {floored : Bool} {x fl cm : Dg} {number : Word} {l : Nat} {y : Digest} {q : P}
+    (waits : get (homeAt cfg floored x fl cm number) s.accounts = some (.svm l none y))
+    (make : apply cfg be s (.create (wide x) (if floored then some (wide fl) else none) (wide cm) number.toNat q) = some s') :
+    y = cfg.empty ∧ get (homeAt cfg floored x fl cm number) s'.accounts = some (.vk (asMade floored x fl cm l)) := by
+  obtain ⟨port, w, _, _, rfl⟩ := create_some make
+  unfold homeAt at waits ⊢
+  rw [waits] at w
+  simp only [waiting] at w
+  split at w
+  · rename_i e
+    obtain rfl := Option.some.inj w
+    exact ⟨e, by simp only [get_put, ite_true]; rfl⟩
+  · cases w
+
+/-- **Whoever could have made the account there has what waits at its address.** In the settled ledger the kernel would still make it (`make`): nobody can now, for the vault is frozen. What L1 would pay
+of the account so made, `a`, by its key's signature, a run of its program or an update of its circuit, it pays of the lamports that wait. -/
+theorem whoever_could_make_it_has_what_waits (nb : ¬ Broken H Q) {v : Vault} (h : Reached H Q N vault v) (f : v.frozen = true) {s s' : L2State} (u : Under H Q v s)
+    (bc : BookCfg H Q cfg) {be : Backend P} {floored : Bool} {x fl cm : Dg} {number : Word} (plain : floored = false → fl = Dg.zero)
+    (hashed : ChainIn H Q Dg.zero (homeOf floored x fl cm number)) {l : Nat} {y : Digest} {q : P} {a : Account}
+    (waits : get (homeAt cfg floored x fl cm number) s.accounts = some (.svm l none y))
+    (make : apply cfg be s (.create (wide x) (if floored then some (wide fl) else none) (wide cm) number.toNat q) = some s')
+    (made : get (homeAt cfg floored x fl cm number) s'.accounts = some a) {now n : Nat} {to : Dg} {p : Option (Seen M)}
+    (takes : Takes H Q N vault (enc (homeAt cfg floored x fl cm number) a) (out v.escaped (slot (homeAt cfg floored x fl cm number))) p to n)
+    (pos : 0 < n) (fits : out v.escaped (slot (homeAt cfg floored x fl cm number)) + n ≤ lam a) :
+    ∃ v', Moves H Q N vault now v [(to, n)] v' ∧ v'.frozen = true ∧ Under H Q v' s ∧
+      out v'.escaped (slot (homeAt cfg floored x fl cm number)) = out v.escaped (slot (homeAt cfg floored x fl cm number)) + n := by
+  obtain ⟨rfl, g⟩ := create_makes waits make
+  obtain rfl := Option.some.inj (g.symm.trans made)
+  rw [lam_asMade] at fits
+  exact what_waits_is_paid_as_if_made nb h f u bc plain hashed waits takes pos fits
+
+/-- **A freeze takes from nobody what came before their account**: whoever could have moved lamports out of the account by a leg on L1, had it been made of what waits, is paid at least as many by the same key.
+It is `who_could_move_it_can_leave` of an account that is not there. -/
+theorem who_could_move_it_if_made_can_leave (nb : ¬ Broken H Q) {v : Vault} (h : Reached H Q N vault v) (now : Nat) (f : v.frozen = true) {s : L2State} (u : Under H Q v s)
+    (bc : BookCfg H Q cfg) {inst : Dg} {floored : Bool} {x fl cm : Dg} {number : Word} (plain : floored = false → fl = Dg.zero)
+    (hashed : ChainIn H Q Dg.zero (homeOf floored x fl cm number)) {l : Nat}
+    (waits : get (homeAt cfg floored x fl cm number) s.accounts = some (.svm l none cfg.empty)) (whole : out v.escaped (slot (homeAt cfg floored x fl cm number)) = 0)
+    {st : LegStatement} {p : Seen M} (leg : (l1Backend H Q N inst).leg (wide x) st p = true) (from_ : st.before = wide cm)
+    (outward : net (ofDeltas st.deltas) native < 0) (rich : -net (ofDeltas st.deltas) native ≤ l) {to : Dg}
+    (agrees : Agrees H Q N vault (nar (homeAt cfg floored x fl cm number)) x to p) :
+    ∃ v' n, Moves H Q N vault now v [(to, n)] v' ∧ -net (ofDeltas st.deltas) native ≤ n := by
+  have small : l < lim := by have g := u.good.ledger.accounts _ (mem_of_get_at waits); cases g; assumption
+  obtain ⟨p', n, takes, pos, most, le⟩ := taken_as_by_a_leg (k := homeAt cfg floored x fl cm number) (asMade_good floored x fl cm small) leg from_ outward
+    (by rw [lam_asMade]; exact rich) (to := to) (by simpa only [asMade, nar_wide] using agrees)
+  rw [lam_asMade] at most
+  obtain ⟨v', m, _⟩ := what_waits_is_paid_as_if_made nb h f u bc plain hashed waits (now := now) (by rw [whole]; exact takes) pos (by omega)
+  exact ⟨v', n, m, le⟩
+
+/-- The key `x` signs `m` as L1 reads signatures: it is an Ed25519 key's, or the root of a tree of one-time keys whose last one signs. -/
+def KeySigns (H : Comp) (Q : Asked) (N : Native M) (x m : Dg) : Prop :=
+  (∃ pk, x = N.vk (.signer pk) ∧ N.made (.signer pk) = true ∧ N.signs pk (wide m) = true) ∨ ∃ ps path, SigOk H Q x lastKey m ps path
+
+/-- **All that waits goes where the key signs, once.** The key signs for the vault, the address and who is paid, and nothing more is asked. Afterwards nothing is left there, and no instruction pays
+anything of it again, by this way or as a Solana account's. -/
+theorem all_that_waits_goes_where_its_key_signs (nb : ¬ Broken H Q) {v : Vault} (h : Reached H Q N vault v) (now : Nat) (f : v.frozen = true) {s : L2State} (u : Under H Q v s)
+    (bc : BookCfg H Q cfg) {floored : Bool} {x fl cm : Dg} {number : Word} (plain : floored = false → fl = Dg.zero)
+    (hashed : ChainIn H Q Dg.zero (homeOf floored x fl cm number)) {l : Nat} (some_ : 0 < l)
+    (waits : get (homeAt cfg floored x fl cm number) s.accounts = some (.svm l none cfg.empty)) (whole : out v.escaped (slot (homeAt cfg floored x fl cm number)) = 0) {to : Dg}
+    (signs : KeySigns H Q N x (consentFor H vault (nar (homeAt cfg floored x fl cm number)) to)) :
+    ∃ v', Moves H Q N vault now v [(to, l)] v' ∧ v'.frozen = true ∧ Under H Q v' s ∧ out v'.escaped (slot (homeAt cfg floored x fl cm number)) = l ∧
+      ∀ {now' : Nat} {ps : List (Dg × Nat)} {v'' : Vault} {n : Nat}, 0 < n → Moves H Q N vault now' v' ps v'' →
+        v''.escaped ≠ (slot (homeAt cfg floored x fl cm number), n) :: v'.escaped := by
+  have here := mem_of_get_at waits
+  have small : l < lim := by have g := u.good.ledger.accounts _ here; cases g; assumption
+  have all := lamportsOf_enc (k := homeAt cfg floored x fl cm number) (.vk _ (asMade_good floored x fl cm small))
+  rw [lam_asMade, enc_asMade plain] at all
+  have keyed : Keyed ⟨if floored then tagFloor else tagPlain, 0#64, 0#64, 0#64⟩ := by cases floored <;> simp [Keyed]
+  have takes : ∃ p, Takes H Q N vault (enc (homeAt cfg floored x fl cm number) (.vk (asMade floored x fl cm l))) 0 p to l := by
+    rw [enc_asMade plain]
+    rcases signs with ⟨pk, rfl, made, signed⟩ | ⟨ps, path, sig⟩
+    · have t := Takes.signer (H := H) (Q := Q) _ _ fl cm ⟨1#64, w64 l, 0#64, 0#64⟩ to 0 pk keyed made signed
+      rw [all] at t; exact ⟨_, t⟩
+    · have t := Takes.oneTime (N := N) _ x _ fl cm ⟨1#64, w64 l, 0#64, 0#64⟩ to 0 ps path keyed sig
+      rw [all] at t; exact ⟨_, t⟩
+  obtain ⟨p, takes⟩ := takes
+  obtain ⟨v', m, f', u', o⟩ := what_waits_is_paid_as_if_made nb h f u bc plain hashed waits (now := now) (by rw [whole]; exact takes) some_ (by omega)
+  have o : out v'.escaped (slot (homeAt cfg floored x fl cm number)) = l := by omega
+  exact ⟨v', m, f', u', o, fun pos m' => tooth_double_escape nb u' here (by rw [lam_svm]; exact o) pos m'⟩
+
+/-- **What waits at an address is no other key's.** The address is of `x`, `fl`, `cm` and `number`, and somebody hashed that. Whatever takes lamports from there either pays the address itself, as a Solana
+account's, or is what the account of `x` with that floor and that commitment asks, had it been made: another key, floor, commitment or number shows nothing. -/
+#tooth tooth_what_waits_is_no_other_keys : ¬ Broken H Q → ∀ {floored : Bool} {x fl cm to : Dg} {number l : Word} {paid n : Nat} {p : Option (Seen M)},
+    ChainIn H Q Dg.zero (homeOf floored x fl cm number) →
+    Takes H Q N vault [chain H (homeOf floored x fl cm number), emptyData, ⟨1#64, l, 0#64, 0#64⟩, Dg.zero, Dg.zero, Dg.zero] paid p to n →
+      (p = none ∧ to = chain H (homeOf floored x fl cm number)) ∨
+        Takes H Q N vault [chain H (homeOf floored x fl cm number), x, ⟨if floored then tagFloor else tagPlain, 0#64, 0#64, 0#64⟩, fl, cm, ⟨1#64, l, 0#64, 0#64⟩] paid p to n := by
+  intro nb floored x fl cm to number l paid n p hashed t
+  generalize e : [chain H (homeOf floored x fl cm number), emptyData, ⟨1#64, l, 0#64, 0#64⟩, Dg.zero, Dg.zero, Dg.zero] = R at t
+  cases t with
+  | itself => exact .inl ⟨rfl, (List.cons.inj e).1.symm⟩
+  | oneTime _ _ _ _ _ _ _ _ _ _ tag => rw [← (List.cons.inj (List.cons.inj (List.cons.inj e).2).2).1] at tag; exact absurd tag (not_keyed l)
+  | signer _ _ _ _ _ _ _ _ tag => rw [← (List.cons.inj (List.cons.inj (List.cons.inj e).2).2).1] at tag; exact absurd tag (not_keyed l)
+  | owner _ _ _ _ _ _ _ _ _ _ _ _ tag => rw [← (List.cons.inj (List.cons.inj (List.cons.inj e).2).2).1] at tag; exact absurd (.inl tag) (not_keyed l)
+  | runs _ _ _ _ _ _ _ _ _ _ _ tag => rw [← (List.cons.inj (List.cons.inj (List.cons.inj e).2).2).1] at tag; exact absurd (.inr tag) (not_keyed l)
+  | treasury _ _ _ _ _ _ _ _ _ _ _ _ tag => rw [← (List.cons.inj (List.cons.inj (List.cons.inj e).2).2).1] at tag; exact absurd tag (not_keyed l)
+  | unmade k' x' fl' cm' _ floored' number' l' _ _ _ plain hashed' at_ made =>
+    simp only [List.cons.injEq, Dg.mk.injEq, and_true, true_and] at e
+    obtain ⟨ek, rfl⟩ := e
+    have t := chain_eq nb hashed hashed' (ek.trans at_)
+    simp only [homeOf, List.cons.injEq, Dg.mk.injEq, and_true] at t
+    obtain ⟨rfl, rfl, rfl, tag, rfl⟩ := t
+    obtain rfl : floored = floored' := by cases floored <;> cases floored' <;> first | rfl | exact absurd tag (by decide)
+    rw [← ek] at made
+    exact .inr made
+
 #assert_std_axioms reached_kept windout_no_double_claim frozen_for_good opens_account left_is windout_solvent Lies.accounts account_opens
   escapes_within shown_stays every_note_can_leave_frozen_vault every_account_below_can_leave_frozen_vault shown_nodup no_permanent_lock_under_dead_committee taken_as_by_a_leg who_could_move_it_can_leave clock_true proved_leg every_vk_account_can_escape_frozen_vault leaves_whole proved_exit_keeps_the_floor only_lamports_are_owed
   unread_key_never_moves tooth_a_proof_for_one_is_no_proof_for_another
   frozen_treasury_keeps_its_floor evalCircuit_of_sat treasury_has_a_next_update tooth_an_owner_does_not_empty_a_treasury tooth_no_early_freeze tooth_double_escape tooth_reclaim_a_taken_deposit tooth_frozen_takes_nothing
   tooth_forged_escape
+  what_waits_is_paid_as_if_made create_makes whoever_could_make_it_has_what_waits who_could_move_it_if_made_can_leave all_that_waits_goes_where_its_key_signs tooth_what_waits_is_no_other_keys
 
 end PanZk.Zkvm.SolanaSquared.Book
