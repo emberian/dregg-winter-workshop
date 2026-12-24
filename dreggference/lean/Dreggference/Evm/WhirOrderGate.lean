@@ -9,17 +9,20 @@ verifier accepted a proof for, and the leaves somebody opened under one of them.
 
 * `admitBatch(bytes32 recordsRoot, uint64 batchSeq, bytes proof)`: anybody. The gate computes the statement
   `keccak256(DRGXC/RECORDS/v1 ‖ program ‖ genesis ‖ batchSeq ‖ recordsRoot)` (five words), asks the verifier
-  `verifyReceipt(vk, statement, proof)`, and on `true` marks the root. `batchSeq` is later than every one admitted before.
+  `verifyReceipt(vk, statement, proof)`, and on `true` marks the root. Batches are admitted in any order, each as often as one likes: a
+  record is for good, so the root of an older bank says nothing false. The gate keeps the highest `batchSeq` it admitted.
 * `proveLeaf(bytes32 recordsRoot, bytes32 leaf, uint256 index, bytes32[16] siblings)`: anybody. The root is marked and the path of
-  Keccak-256 pairs from `leaf` at `index` ends at it; the leaf is marked.
-* `known(bytes32 leaf)`: `1` for a marked leaf, `0` otherwise. `admitted(bytes32)` and `latest()` read the roots and the last sequence number.
+  Keccak-256 pairs from `leaf` at `index`, below `2^16`, ends at it; the leaf is marked.
+* `known(bytes32 leaf)`: `1` for a marked leaf, `0` otherwise. `admitted(bytes32)` and `latest()` read the roots and the highest sequence
+  number.
 
-One storage word a key, the key being the leaf or the root itself: bit 0 says leaf, bit 1 says root, and the word at key 0 holds the last
-sequence number above them. No slot is the hash of a key, so what the storage says needs no assumption about Keccak.
+One storage word a key, the key being the leaf or the root itself: bit 0 says leaf, bit 1 says root, and the word at key 0 holds the
+highest sequence number above them. No slot is the hash of a key, so what the storage says needs no assumption about Keccak.
 
 `whirOrderGate_outcome` is of the compiled bytes as Jaune runs them. `grounded_step` carries `Grounded A` over every finishing call: each
-marked root is in `A` and each marked leaf is sixteen levels under such a root, when `A` holds of every root the verifier accepted a proof
-for. `settled_grounded` joins it to the escrow: an order that the escrow settled showed a record whose hash is under a root in `A`.
+marked root is in `A` and each marked leaf is sixteen levels under a marked root, when `A` holds of every root the verifier accepted a proof
+for; `grounded_reached` carries it from a new gate over its calls and over whatever else leaves its storage alone. `settled_grounded` joins
+it to the escrow: an order that the escrow settled showed a record whose hash is under a root in `A`.
 
 **What `A` is depends on the verifier that is pinned, and only on it.** The gate gives the verifier a key and a statement. A verifier whose
 key fixes a circuit, and whose statement is that circuit's public input, makes `A` what the circuit says of the root. The opening verifier
@@ -64,6 +67,8 @@ end Sel
 def markRoot (k : Exp) : Cmd := .ite (band (shr (.sload k) 1) 1) .skip (.sstore k (.sload k + 2))
 /-- Set bit 0 of the word at `k`. -/
 def markLeaf (k : Exp) : Cmd := .ite (band (.sload k) 1) .skip (.sstore k (.sload k + 1))
+/-- Raise the sequence number in the word at key 0 to `s`, if `s` is higher. -/
+def raise (s : Exp) : Cmd := .ite (lt (shr (.sload 0) 2) s) (.sstore 0 (shl s 2 + field (.sload 0) 0 2)) .skip
 
 /-- One level of the path: `v 5` the running hash, `v 6` the remaining index. -/
 def climb (k : Nat) : List Cmd := [
@@ -86,14 +91,12 @@ def admitC : Cmd := .block [
   .set 1 (.cd 4),
   .set 2 (.cd 36),
   .require (lt (v 2) (.lit (2 ^ 64))) 2,
-  .set 3 (.sload 0),
-  .require (lt (shr (v 3) 2) (v 2)) 2,
   .set 4 (.cd 100),
   .require (lt (v 4) (.lit (2 ^ 32))) 1,
   .require (le (132 + v 4) (.env .cdsize)) 1,
   .call true (.lit p.verifier) Erc8551.Sel.verifyReceipt (.ofList [.lit p.vk, statementE p (v 2) (v 1), 96, v 4]) (some (132, v 4)) [6] 3,
   .require (eq (v 6) 1) 3,
-  .sstore 0 (shl (v 2) 2 + field (v 3) 0 2),
+  raise (v 2),
   markRoot (v 1),
   .stop]
 
@@ -105,13 +108,17 @@ def proveC : Cmd := (([
   .require (band (shr (.sload (v 1)) 1) 1) 4,
   .set 5 (v 8),
   .set 6 (.cd 68)] : List Cmd) ++ (List.range depth).flatMap climb).foldr .seq (.block [
+  .require (.isz (v 6)) 5,
   .require (eq (v 5) (v 1)) 5,
   markLeaf (v 8),
   .stop])
 
-def knownC : Cmd := .ret (.ofList [band (.sload (.cd 4)) 1])
-def admittedC : Cmd := .ret (.ofList [band (shr (.sload (.cd 4)) 1) 1])
-def latestC : Cmd := .ret (.ofList [shr (.sload 0) 2])
+def knownC : Cmd := .block [
+  .require (.isz (.env .value)) 6, .require (eq (.env .cdsize) 36) 1, .ret (.ofList [band (.sload (.cd 4)) 1])]
+def admittedC : Cmd := .block [
+  .require (.isz (.env .value)) 6, .require (eq (.env .cdsize) 36) 1, .ret (.ofList [band (shr (.sload (.cd 4)) 1) 1])]
+def latestC : Cmd := .block [
+  .require (.isz (.env .value)) 6, .require (eq (.env .cdsize) 4) 1, .ret (.ofList [shr (.sload 0) 2])]
 
 def routes : List (Nat × Cmd) := [(Sel.admitBatch, admitC p), (Sel.proveLeaf, proveC), (OrderEscrow.Sel.known, knownC),
   (Sel.admitted, admittedC), (Sel.latest, latestC)]
@@ -149,17 +156,17 @@ variable {ctx : CallContext} {p : Params}
 
 /-- What a finished call of the gate did. -/
 inductive Outcome (p : Params) (ctx : CallContext) (w : World) : List Nat → World → Prop where
-  /-- The root at call data 4 is marked: the verifier accepted a proof of the statement of it and of the sequence number at 36, which is later
-  than the last. No leaf changed, and no other root. -/
-  | admitted (w' : World) (sel : selOf ctx = Sel.admitBatch) (later : latest ctx w < at_ ctx 36) (small : at_ ctx 36 < 2 ^ 64)
+  /-- The root at call data 4 is marked: the verifier accepted a proof of the statement of it and of the sequence number at 36. No leaf
+  changed, and no other root. -/
+  | admitted (w' : World) (sel : selOf ctx = Sel.admitBatch) (small : at_ ctx 36 < 2 ^ 64)
       (proof : Accepted p ctx w (at_ ctx 36) (at_ ctx 4))
-      (now_ : latest ctx w' = at_ ctx 36) (root : isRoot ctx w' (at_ ctx 4))
+      (now_ : latest ctx w' = max (latest ctx w) (at_ ctx 36)) (root : isRoot ctx w' (at_ ctx 4))
       (leaves : ∀ k, k < 2 ^ 256 → (isLeaf ctx w' k ↔ isLeaf ctx w k))
       (roots : ∀ k, k < 2 ^ 256 → k ≠ at_ ctx 4 → (isRoot ctx w' k ↔ isRoot ctx w k)) : Outcome p ctx w [] w'
   /-- The leaf at call data 36 is marked: the root at 4 was, and a path of `depth` siblings from the leaf at the index at 68 ends at it. No
   root changed, no other leaf, and not the sequence number. -/
   | opened (w' : World) (sibs : List Nat) (sel : selOf ctx = Sel.proveLeaf) (was : isRoot ctx w (at_ ctx 4))
-      (deep : sibs.length = depth) (path : climbs (at_ ctx 36) (at_ ctx 68) sibs = at_ ctx 4)
+      (deep : sibs.length = depth) (path : climbs (at_ ctx 36) (at_ ctx 68) sibs = at_ ctx 4) (canon : at_ ctx 68 < 2 ^ depth)
       (now_ : isLeaf ctx w' (at_ ctx 36))
       (leaves : ∀ k, k < 2 ^ 256 → k ≠ at_ ctx 36 → (isLeaf ctx w' k ↔ isLeaf ctx w k))
       (roots : ∀ k, k < 2 ^ 256 → (isRoot ctx w' k ↔ isRoot ctx w k))
@@ -207,9 +214,6 @@ theorem verifyArgs_ev (τ : St) : (Args.ofList [.lit p.vk, statementE p (v 2) (v
 
 theorem sel_ev (σ : St) : (shr (.cd 0) 224).ev ctx σ = selOf ctx := ev_shr (.cd 0) σ (by decide)
 
-theorem seqWord_ev (σ : St) : (shl (v 2) 2 + field (v 3) 0 2).ev ctx σ = (σ.v 2 * 2 ^ 2 % 2 ^ 256 + σ.v 3 / 2 ^ 0 % 2 ^ 2) % 2 ^ 256 :=
-  (ev_add _ _ σ).trans (by rw [ev_shl _ _ (by decide), ev_field _ _ (by decide) (by decide)]; all_goals rfl)
-
 /-! ## Marks -/
 
 theorem markRoot_wp {σ : St} {Q : St → Prop} {d : Cmd} {k : Exp} {K : Nat} (hK : k.ev ctx σ = K) (hlt : K < 2 ^ 256)
@@ -248,6 +252,31 @@ theorem markLeaf_wp {σ : St} {Q : St → Prop} {d : Cmd} {k : Exp} {K : Nat} (h
     refine h _ ?_ ?_ fun j hj ne => slot_write_ne hlt hj (Ne.symm ne)
     all_goals (rw [s]; omega)
 
+theorem raise_wp {σ : St} {Q : St → Prop} {d : Cmd} {s : Exp} {S : Nat} (hS : s.ev ctx σ = S) (small : S < 2 ^ 64)
+    (h : ∀ w', slot ctx w' 0 / 4 = max (slot ctx σ.w 0 / 4) S → slot ctx w' 0 % 4 = slot ctx σ.w 0 % 4 →
+      (∀ j, j < 2 ^ 256 → j ≠ 0 → slot ctx w' j = slot ctx σ.w j) → wp ctx Z True d Q { σ with w := w' }) :
+    wp ctx Z True (.seq (raise s) d) Q σ := by
+  have b0 := slot_lt ctx σ.w 0
+  have c : (lt (shr (.sload 0) 2) s).ev ctx σ = if slot ctx σ.w 0 / 4 < S then 1 else 0 := by
+    rw [ev_lt, ev_shr _ _ (by decide), hS]
+    all_goals rfl
+  refine ⟨fun hc => ?_, fun hc => ?_⟩
+  · rw [c] at hc
+    have hc : slot ctx σ.w 0 / 4 < S := bit_ne.mp hc
+    intro _
+    have e0 : (shl s 2 + field (.sload 0) 0 2).ev ctx σ = (S * 2 ^ 2 % 2 ^ 256 + slot ctx σ.w 0 / 2 ^ 0 % 2 ^ 2) % 2 ^ 256 := by
+      rw [ev_add, ev_shl _ _ (by decide), ev_field _ _ (by decide) (by decide), hS]
+      all_goals rfl
+    have e : (shl s 2 + field (.sload 0) 0 2).ev ctx σ = S * 4 + slot ctx σ.w 0 % 4 := by rw [e0]; omega
+    show wp ctx Z True d Q { σ with w := write ctx σ.w 0 ((shl s 2 + field (.sload 0) 0 2).ev ctx σ) }
+    rw [e]
+    have s1 : slot ctx (write ctx σ.w 0 (S * 4 + slot ctx σ.w 0 % 4)) 0 = S * 4 + slot ctx σ.w 0 % 4 := slot_write_self (by omega)
+    refine h _ ?_ ?_ fun j hj ne => slot_write_ne (by decide) hj (Ne.symm ne)
+    all_goals (rw [s1]; omega)
+  · rw [c] at hc
+    have hc : ¬ slot ctx σ.w 0 / 4 < S := bit_eq.mp hc
+    exact h σ.w (by omega) rfl fun _ _ _ => rfl
+
 /-! ## The path -/
 
 /-- A branch that sets one word either way. -/
@@ -260,17 +289,19 @@ theorem wp_ite_set {Rv : Prop} {c a b : Exp} {i : Fin 48} {d : Cmd} {Q : St → 
   · have t := h _ rfl
     rw [ite_eq_right (fun n => n hc)] at t; exact t
 
+theorem half_pow (x n : Nat) : x / 2 / 2 ^ n = x / 2 ^ (n + 1) := by
+  rw [Nat.div_div_eq_div_mul, Nat.pow_succ, Nat.mul_comm]
+
 theorem climb_wp {Q : St → Prop} {c : Cmd} : ∀ (ks : List Nat) (τ : St),
     (∀ (τ' : St) (sibs : List Nat), τ'.w = τ.w → τ'.v 1 = τ.v 1 → τ'.v 8 = τ.v 8 → sibs.length = ks.length →
-      τ'.v 5 = climbs (τ.v 5) (τ.v 6) sibs → wp ctx Z True c Q τ') →
+      τ'.v 5 = climbs (τ.v 5) (τ.v 6) sibs → τ'.v 6 = τ.v 6 / 2 ^ ks.length → wp ctx Z True c Q τ') →
     wp ctx Z True ((ks.flatMap climb).foldr .seq c) Q τ
-  | [], τ, h => h τ [] rfl rfl rfl rfl rfl
+  | [], τ, h => h τ [] rfl rfl rfl rfl rfl (by simp)
   | k :: ks, τ, h => by
     simp only [List.flatMap_cons, climb, List.cons_append, List.nil_append, List.foldr]
     refine wp_set fun s _ => ?_
     refine wp_ite_set fun n hn => ?_
     refine wp_set fun j hj => ?_
-    refine climb_wp ks _ fun τ' sibs hw h1 h8 hl h5 => h τ' (s :: sibs) hw h1 h8 (by rw [List.length_cons, List.length_cons, hl]) ?_
     have n5 : τ.v 5 = (τ.set 7 s).v 5 := by simp [St.set]
     have n6 : τ.v 6 = (τ.set 7 s).v 6 := by simp [St.set]
     have n7 : s = (τ.set 7 s).v 7 := by simp [St.set]
@@ -287,8 +318,10 @@ theorem climb_wp {Q : St → Prop} {c : Cmd} : ∀ (ks : List Nat) (τ : St),
       simp [St.set]
     have e5 : (((τ.set 7 s).set 5 n).set 6 j).v 5 = n := by simp [St.set]
     have e6 : (((τ.set 7 s).set 5 n).set 6 j).v 6 = j := by simp [St.set]
-    rw [h5, e5, e6, hn, hj]
-    rfl
+    refine climb_wp ks _ fun τ' sibs hw h1 h8 hl h5 h6 => h τ' (s :: sibs) hw h1 h8 (by rw [List.length_cons, List.length_cons, hl]) ?_ ?_
+    · rw [h5, e5, e6, hn, hj]
+      rfl
+    · rw [h6, e6, hj, List.length_cons, half_pow]
 
 /-! ## The entry points -/
 
@@ -301,13 +334,9 @@ theorem admit_wp {σ : St} {Q : St → Prop} (hsel : selOf ctx = Sel.admitBatch)
   refine wp_set fun seq hseq => ?_
   obtain rfl : seq = at_ ctx 36 := hseq
   need h3
-  refine wp_set fun prev hprev => ?_
-  obtain rfl : prev = slot ctx σ.w 0 := hprev
-  need h4
   refine wp_set fun len _ => ?_
   need h5; need h6
   have h3 : at_ ctx 36 < 2 ^ 64 := h3
-  have h4 : slot ctx σ.w 0 / 2 ^ 2 < at_ ctx 36 := h4
   refine ⟨trivial, fun w0 outs hl ran => ?_⟩
   obtain ⟨a, rfl⟩ : ∃ a, outs = [a] := List.length_eq_one_iff.mp hl
   obtain ⟨short, ran⟩ := ran
@@ -319,34 +348,29 @@ theorem admit_wp {σ : St} {Q : St → Prop} (hsel : selOf ctx = Sel.admitBatch)
   obtain rfl : a = 1 := h7
   have acc : Accepted p ctx σ.w (at_ ctx 36) (at_ ctx 4) :=
     ⟨cdRange ctx 132 len, w0, by rw [cdRange_length]; exact short, by rw [cdRange_length]; exact ran⟩
-  refine wp_sstore fun k x hk hx => ?_
-  have hk : k = 0 := hk
-  rw [seqWord_ev] at hx
-  have hx : x = (at_ ctx 36 * 2 ^ 2 % 2 ^ 256 + slot ctx σ.w 0 / 2 ^ 0 % 2 ^ 2) % 2 ^ 256 := hx
-  have hx : x = at_ ctx 36 * 4 + slot ctx σ.w 0 % 4 := by rw [hx]; omega
-  subst hk
-  have s1 : slot ctx (write ctx w0 0 x) 0 = x := slot_write_self (by omega)
-  have s2 : ∀ j, j < 2 ^ 256 → j ≠ 0 → slot ctx (write ctx w0 0 x) j = slot ctx σ.w j := fun j hj ne =>
-    (slot_write_ne (by decide) hj (Ne.symm ne)).trans (st j)
-  have low : ∀ j, j < 2 ^ 256 → slot ctx (write ctx w0 0 x) j % 4 = slot ctx σ.w j % 4 := fun j hj => by
+  refine raise_wp (S := at_ ctx 36) rfl h3 fun w1 c1 c2 c3 => ?_
+  have c1 : slot ctx w1 0 / 4 = max (slot ctx σ.w 0 / 4) (at_ ctx 36) := by rw [← st 0]; exact c1
+  have c2 : slot ctx w1 0 % 4 = slot ctx σ.w 0 % 4 := by rw [← st 0]; exact c2
+  have c3 : ∀ j, j < 2 ^ 256 → j ≠ 0 → slot ctx w1 j = slot ctx σ.w j := fun j hj ne => (c3 j hj ne).trans (st j)
+  have low : ∀ j, j < 2 ^ 256 → slot ctx w1 j % 4 = slot ctx σ.w j % 4 := fun j hj => by
     by_cases e : j = 0
-    · rw [e, s1, hx]; omega
-    · rw [s2 j hj e]
+    · rw [e]; exact c2
+    · rw [c3 j hj e]
   refine markRoot_wp (K := at_ ctx 4) rfl (at_lt 4) fun w2 b1 b2 b3 b4 => ?_
-  have b2 : slot ctx w2 (at_ ctx 4) % 2 = slot ctx (write ctx w0 0 x) (at_ ctx 4) % 2 := b2
-  have b3 : slot ctx w2 (at_ ctx 4) / 4 = slot ctx (write ctx w0 0 x) (at_ ctx 4) / 4 := b3
-  have b4 : ∀ j, j < 2 ^ 256 → j ≠ at_ ctx 4 → slot ctx w2 j = slot ctx (write ctx w0 0 x) j := b4
+  have b2 : slot ctx w2 (at_ ctx 4) % 2 = slot ctx w1 (at_ ctx 4) % 2 := b2
+  have b3 : slot ctx w2 (at_ ctx 4) / 4 = slot ctx w1 (at_ ctx 4) / 4 := b3
+  have b4 : ∀ j, j < 2 ^ 256 → j ≠ at_ ctx 4 → slot ctx w2 j = slot ctx w1 j := b4
   have bit : ∀ j, j < 2 ^ 256 → slot ctx w2 j % 2 = slot ctx σ.w j % 2 := fun j hj => by
     have l := low j hj
     by_cases e : j = at_ ctx 4
     · rw [e] at l ⊢; omega
     · rw [b4 j hj e]; omega
-  refine Outcome.admitted w2 hsel (by unfold latest; omega) h3 acc ?_ b1 (fun j hj => by unfold isLeaf; rw [bit j hj])
+  refine Outcome.admitted w2 hsel h3 acc ?_ b1 (fun j hj => by unfold isLeaf; rw [bit j hj])
     fun j hj ne => by have l := low j hj; unfold isRoot; rw [b4 j hj ne]; omega
   unfold latest
   by_cases e : at_ ctx 4 = 0
-  · rw [e] at b3; rw [b3, s1, hx]; omega
-  · rw [b4 0 (by decide) (Ne.symm e), s1, hx]; omega
+  · rw [e] at b3; rw [b3, c1]
+  · rw [b4 0 (by decide) (Ne.symm e), c1]
 
 theorem prove_wp {σ : St} {Q : St → Prop} (hsel : selOf ctx = Sel.proveLeaf) :
     wp ctx (fun l w' => Outcome p ctx σ.w l w') True proveC Q σ := by
@@ -368,16 +392,22 @@ theorem prove_wp {σ : St} {Q : St → Prop} (hsel : selOf ctx = Sel.proveLeaf) 
   subst hh'
   refine wp_set fun i hi => ?_
   obtain rfl : i = at_ ctx 68 := hi
-  refine climb_wp (List.range depth) _ fun τ' sibs hw h1' h8 hl h5 => ?_
+  refine climb_wp (List.range depth) _ fun τ' sibs hw h1' h8 hl h5 h6 => ?_
   have hw : τ'.w = σ.w := hw
   have h1' : τ'.v 1 = at_ ctx 4 := by rw [h1']; simp [St.set]
   have h8 : τ'.v 8 = at_ ctx 36 := by rw [h8]; simp [St.set]
   have h5 : τ'.v 5 = climbs (at_ ctx 36) (at_ ctx 68) sibs := by rw [h5]; simp [St.set]
+  have h6 : τ'.v 6 = at_ ctx 68 / 2 ^ depth := by rw [h6, List.length_range]; simp [St.set]
+  need r5
   need r6
   have r6 : τ'.v 5 = τ'.v 1 := r6
+  have canon : at_ ctx 68 < 2 ^ depth := by
+    have z : at_ ctx 68 / 2 ^ 16 = 0 := h6.symm.trans r5
+    show at_ ctx 68 < 2 ^ 16
+    omega
   refine markLeaf_wp (K := at_ ctx 36) h8 (at_lt 36) fun w' b1 b2 b3 => ?_
   rw [hw] at b2 b3
-  refine Outcome.opened w' sibs hsel (by unfold isRoot; omega) (hl.trans List.length_range) (h5.symm.trans (r6.trans h1')) b1
+  refine Outcome.opened w' sibs hsel (by unfold isRoot; omega) (hl.trans List.length_range) (h5.symm.trans (r6.trans h1')) canon b1
     (fun j hj ne => by unfold isLeaf; rw [b3 j hj ne]) (fun j hj => ?_) ?_
   · unfold isRoot
     by_cases e : j = at_ ctx 36
@@ -390,16 +420,22 @@ theorem prove_wp {σ : St} {Q : St → Prop} (hsel : selOf ctx = Sel.proveLeaf) 
 
 theorem known_wp {σ : St} {Q : St → Prop} (hsel : selOf ctx = OrderEscrow.Sel.known) :
     wp ctx (fun l w' => Outcome p ctx σ.w l w') True knownC Q σ := by
+  simp only [knownC, Cmd.block]
+  need h0; need h1
   show Outcome p ctx σ.w [(band (.sload (.cd 4)) 1).ev ctx σ] σ.w
   rw [ev_leafBit]; exact .said hsel
 
 theorem admitted_wp {σ : St} {Q : St → Prop} (hsel : selOf ctx = Sel.admitted) :
     wp ctx (fun l w' => Outcome p ctx σ.w l w') True admittedC Q σ := by
+  simp only [admittedC, Cmd.block]
+  need h0; need h1
   show Outcome p ctx σ.w [(band (shr (.sload (.cd 4)) 1) 1).ev ctx σ] σ.w
   rw [ev_rootBit]; exact .saidRoot hsel
 
 theorem latest_wp {σ : St} {Q : St → Prop} (hsel : selOf ctx = Sel.latest) :
     wp ctx (fun l w' => Outcome p ctx σ.w l w') True latestC Q σ := by
+  simp only [latestC, Cmd.block]
+  need h0; need h1
   show Outcome p ctx σ.w [(shr (.sload 0) 2).ev ctx σ] σ.w
   rw [ev_shr _ _ (by decide)]; exact .saidSeq hsel
 
@@ -436,10 +472,11 @@ theorem whirOrderGate_outcome {s t : Frame.State} {o : Bytes} (r : OrderEscrow.R
 
 /-! ## What the marks rest on -/
 
-/-- For a set `A` of roots: every marked root is in `A`, and every marked leaf is `depth` levels under a root in `A`. -/
+/-- For a set `A` of roots: every marked root is in `A`, and every marked leaf is `depth` levels under a marked root. -/
 structure Grounded (A : Nat → Prop) (ctx : CallContext) (w : World) : Prop where
   roots : ∀ k, k < 2 ^ 256 → isRoot ctx w k → A k
-  leaves : ∀ k, k < 2 ^ 256 → isLeaf ctx w k → ∃ root index sibs, A root ∧ List.length sibs = depth ∧ climbs k index sibs = root
+  leaves : ∀ k, k < 2 ^ 256 → isLeaf ctx w k → ∃ root index sibs, root < 2 ^ 256 ∧ isRoot ctx w root ∧ List.length sibs = depth ∧
+    index < 2 ^ depth ∧ climbs k index sibs = root
 
 variable {A : Nat → Prop}
 
@@ -452,16 +489,23 @@ theorem grounded_new {w : World} (h : ∀ k, slot ctx w k = 0) : Grounded A ctx 
 theorem grounded_step {w w' : World} {l : List Nat} (o : Outcome p ctx w l w') (g : Grounded A ctx w)
     (means : ∀ seq root, Accepted p ctx w seq root → A root) : Grounded A ctx w' := by
   cases o with
-  | admitted _ _ _ _ proof _ _ leaves roots =>
-    refine ⟨fun k hk r => ?_, fun k hk r => g.leaves k hk ((leaves k hk).mp r)⟩
-    by_cases e : k = at_ ctx 4
-    · rw [e]; exact means _ _ proof
-    · exact g.roots k hk ((roots k hk e).mp r)
-  | opened _ sibs _ was deep path _ leaves roots _ =>
+  | admitted _ _ _ proof _ root leaves roots =>
+    have stays : ∀ k, k < 2 ^ 256 → isRoot ctx w k → isRoot ctx w' k := fun k hk r => by
+      by_cases e : k = at_ ctx 4
+      · rw [e]; exact root
+      · exact (roots k hk e).mpr r
+    refine ⟨fun k hk r => ?_, fun k hk r => ?_⟩
+    · by_cases e : k = at_ ctx 4
+      · rw [e]; exact means _ _ proof
+      · exact g.roots k hk ((roots k hk e).mp r)
+    · obtain ⟨r0, i, s, a, b, c, d, e⟩ := g.leaves k hk ((leaves k hk).mp r)
+      exact ⟨r0, i, s, a, stays r0 a b, c, d, e⟩
+  | opened _ sibs _ was deep path canon _ leaves roots _ =>
     refine ⟨fun k hk r => g.roots k hk ((roots k hk).mp r), fun k hk r => ?_⟩
     by_cases e : k = at_ ctx 36
-    · rw [e]; exact ⟨_, _, sibs, g.roots _ (at_lt 4) was, deep, path⟩
-    · exact g.leaves k hk ((leaves k hk e).mp r)
+    · rw [e]; exact ⟨_, _, sibs, at_lt 4, (roots _ (at_lt 4)).mpr was, deep, canon, path⟩
+    · obtain ⟨r0, i, s, a, b, c, d, f⟩ := g.leaves k hk ((leaves k hk e).mp r)
+      exact ⟨r0, i, s, a, (roots r0 a).mpr b, c, d, f⟩
   | said _ => exact g
   | saidRoot _ => exact g
   | saidSeq _ => exact g
@@ -469,10 +513,33 @@ theorem grounded_step {w w' : World} {l : List Nat} (o : Outcome p ctx w l w') (
 theorem slot_congr {c c' : CallContext} (h : c.recipient = c'.recipient) (w : World) (k : Nat) : slot c w k = slot c' w k := by
   unfold slot; rw [h]
 
-/-- The marks are the account's, whichever call reads them. -/
+/-- The marks are the storage's, whichever call reads them and in whichever world. -/
+theorem Grounded.of_slots {c c' : CallContext} {w w' : World} (h : ∀ k, slot c' w' k = slot c w k) (g : Grounded A c w) :
+    Grounded A c' w' := by
+  have hr : ∀ k, isRoot c' w' k ↔ isRoot c w k := fun k => by unfold isRoot; rw [h k]
+  have hl : ∀ k, isLeaf c' w' k ↔ isLeaf c w k := fun k => by unfold isLeaf; rw [h k]
+  refine ⟨fun k hk r => g.roots k hk ((hr k).mp r), fun k hk r => ?_⟩
+  obtain ⟨r0, i, s, a, b, c1, d, e⟩ := g.leaves k hk ((hl k).mp r)
+  exact ⟨r0, i, s, a, (hr r0).mpr b, c1, d, e⟩
+
 theorem Grounded.congr {c c' : CallContext} (h : c.recipient = c'.recipient) {w : World} (g : Grounded A c w) : Grounded A c' w :=
-  ⟨fun k hk r => g.roots k hk (by unfold isRoot at r ⊢; rw [slot_congr h]; exact r),
-    fun k hk r => g.leaves k hk (by unfold isLeaf at r ⊢; rw [slot_congr h]; exact r)⟩
+  g.of_slots fun k => (slot_congr h w k).symm
+
+/-- The worlds after `w`: by finishing calls of the gate's bytes at the account of `c`, and by whatever leaves that account's storage as it
+is. -/
+inductive Reached (p : Params) (c : CallContext) (w : World) : World → Prop where
+  | start : Reached p c w w
+  | call {w1 w2 : World} {l : List Nat} (ctx : CallContext) (h : Reached p c w w1) (here : ctx.recipient = c.recipient)
+      (o : Outcome p ctx w1 l w2) : Reached p c w w2
+  | other {w1 w2 : World} (h : Reached p c w w1) (same : ∀ k, slot c w2 k = slot c w1 k) : Reached p c w w2
+
+/-- **The marks of a gate that began grounded stay grounded**, when `A` holds of every root that the verifier accepts a proof for. -/
+theorem grounded_reached {c : CallContext} {w w' : World} (g : Grounded A c w) (h : Reached p c w w')
+    (means : ∀ (ctx : CallContext) (w : World) (seq root : Nat), Accepted p ctx w seq root → A root) : Grounded A c w' := by
+  induction h with
+  | start => exact g
+  | call ctx _ here o ih => exact (grounded_step o (ih.congr here.symm) (means ctx _)).congr here
+  | other _ same ih => exact ih.of_slots same
 
 /-! ## The escrow's question -/
 
@@ -528,7 +595,7 @@ structure Deployed (p : Params) (ctx : CallContext) (w : World) (a : Nat) : Prop
 theorem known_grounded {w w' : World} {a leaf : Nat} (hl : leaf < 2 ^ 256) (d : Deployed p ctx w a) {cG : CallContext}
     (hG : cG.recipient = (Nat.toU256 a).toAddress) (g : Grounded A cG w)
     (h : Ran ctx true w w' a 0 (callInput OrderEscrow.Sel.known [leaf] []) [1]) :
-    ∃ root index sibs, A root ∧ List.length sibs = depth ∧ climbs leaf index sibs = root := by
+    ∃ root index sibs, A root ∧ List.length sibs = depth ∧ index < 2 ^ depth ∧ climbs leaf index sibs = root := by
   have hlen : (callInput OrderEscrow.Sel.known [leaf] []).length < 2 ^ 256 := by
     rw [callInput_length]; unfold pad32; simp only [List.length_cons, List.length_nil]; omega
   obtain ⟨ctxC, sC, o, x, h1, h2, h3, h4, h5, -, -, h8, h9, h10, h11⟩ := h.child d.stateGas hlen (by decide) d.plain d.notPrecompile
@@ -542,18 +609,20 @@ theorem known_grounded {w w' : World} {a leaf : Nat} (hl : leaf < 2 ^ 256) (d : 
   rw [ho, said_of_known out hsel, one_word (by have := slot_lt ctxC sC.world (at_ ctxC 4); omega)] at h8
   have b : 1 = slot ctxC sC.world (at_ ctxC 4) % 2 := (List.cons.inj h8).1
   rw [hask, h4] at b
-  exact (g.congr (hG.trans h9.symm)).leaves leaf hl b.symm
+  have gC := g.congr (hG.trans h9.symm)
+  obtain ⟨r0, i, s, a0, b0, c0, d0, e0⟩ := gC.leaves leaf hl b.symm
+  exact ⟨r0, i, s, gC.roots r0 a0 b0, c0, d0, e0⟩
 
 /-- **A settled order showed a record under a root in `A`.** The escrow's gate runs these bytes and its marks are grounded: the record
 whose bytes the call showed has its hash `depth` levels under a root in `A`. -/
 theorem settled_grounded {pe : OrderEscrow.Params} {w w' : World} (o : OrderEscrow.Outcome pe ctx w w')
     (was : slot ctx w (OrderEscrow.orderId ctx) = 1) (d : Deployed p ctx w pe.gate) {cG : CallContext}
     (hG : cG.recipient = (Nat.toU256 pe.gate).toAddress) (g : Grounded A cG w) :
-    ∃ root index sibs, A root ∧ List.length sibs = depth ∧ climbs (OrderEscrow.leaf ctx) index sibs = root := by
+    ∃ root index sibs, A root ∧ List.length sibs = depth ∧ index < 2 ^ depth ∧ climbs (OrderEscrow.leaf ctx) index sibs = root := by
   cases o with
   | funded _ new => rw [new] at was; exact absurd was (by decide)
   | settled w0 w1 _ to _ known => exact known_grounded (U256.toNat_lt _) d hG g known
 
-#assert_std_axioms whirOrderGate_outcome grounded_new grounded_step Grounded.congr known_grounded settled_grounded
+#assert_std_axioms whirOrderGate_outcome grounded_new grounded_step grounded_reached known_grounded settled_grounded
 
 end Dreggference.Evm.WhirOrderGate
