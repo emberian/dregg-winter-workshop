@@ -79,7 +79,8 @@ pub enum Commands {
         #[arg(long, value_parser = l1_address)]
         exit_verifier: Option<Pubkey>,
         /// Slots past the operator's lease without a settled batch after which anybody may freeze the vault, for good, and everybody leaves by what the
-        /// last settled state has of them. Longer than any outage the network is to survive.
+        /// last settled state has of them. Longer than any outage the network is to survive. With 0 nobody can ever freeze it: once the committee is gone,
+        /// what is in the vault stays there.
         #[arg(long, default_value_t = WIND_SLOTS)]
         wind_slots: u64,
         /// Slots the operator has to settle the next batch, and an idle one's longest time between two. On a cluster a batch settled by its proof takes minutes.
@@ -490,6 +491,9 @@ pub fn run_cli(cli: Cli) -> Result<(), String> {
                 ..KeygenOptions::new(out_dir)
             })?;
             println!("vault     {}", made.manifest.vault_address_hex);
+            if made.manifest.wind_slots == 0 {
+                eprintln!("warning: --wind-slots 0: nobody can ever freeze this vault. If its committee stops, what is in it stays there.");
+            }
             println!("network   {}", made.network.display());
             println!("cluster   {}", made.cluster.display());
             println!("keys      {} (mode 0600: back them up, and give each host only its own)", made.keys_dir.display());
