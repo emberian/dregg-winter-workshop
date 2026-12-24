@@ -11,8 +11,8 @@
 //! Two processes, so each side's instructions and memory are its own (scripts/rv_bench.sh):
 //! `guest_proves` reads `RV_KEY=<rv-key output directory>` and `RV_WIT=<rv-wit output directory>` and
 //! writes `guest.proof` in the latter; `guest_receives` reads the key, the output and the proof. Both
-//! take `RV_MODE=hiding|transparent`, `RV_TARGET`, `RV_DEST=offchain|chain` and `RV_TRIALS=3`, and
-//! print per phase `phase <name> <best seconds>`, then `bytes <proof> <key>`. A hiding proof is
+//! take `RV_MODE=hiding|transparent`, `RV_TARGET`, `RV_DEST=offchain|chain` and `RV_TRIALS=3`;
+//! `guest_receives` takes `RV_RECEIVERS=rust|lean` too ([`Receivers`]). They print per phase `phase <name> <best seconds>`, then `bytes <proof> <key>`. A hiding proof is
 //! [`prove_slab_circuit`]'s (`RV_TARGET=everyday80|standard128|common128`); a transparent one shows the
 //! witness, the private input with it, and is for guests that have none
 //! (`common128|classical128|everyday80`).
@@ -23,8 +23,8 @@ use dsig_binfield::pcs_plan::Destination;
 use dsig_binfield::{BinTarget, BinZkProfile};
 use dsig_field::rng::XofRng;
 use dsig_slab::slab_circuit::{
-    LoadedSlabCircuit, SlabCircuitProof, SlabCircuitTransparentProof, prove_slab_circuit, prove_slab_circuit_transparent, verify_slab_circuit,
-    verify_slab_circuit_transparent,
+    LoadedSlabCircuit, Receivers, SlabCircuitProof, SlabCircuitTransparentProof, prove_slab_circuit, prove_slab_circuit_transparent,
+    verify_slab_circuit_by, verify_slab_circuit_transparent_by,
 };
 
 const CONTEXT: &[u8] = b"rvlift/guest";
@@ -40,6 +40,7 @@ struct Opts {
     mode: Mode,
     dest: Destination,
     trials: usize,
+    receivers: Receivers,
 }
 
 fn opts() -> Opts {
@@ -63,6 +64,11 @@ fn opts() -> Opts {
             Some(x) => panic!("RV_DEST={x}"),
         },
         trials: env("RV_TRIALS").map_or(3, |v| v.parse().expect("RV_TRIALS")),
+        receivers: match env("RV_RECEIVERS").as_deref() {
+            None | Some("rust") => Receivers::Rust,
+            Some("lean") => Receivers::Lean,
+            Some(x) => panic!("RV_RECEIVERS={x}"),
+        },
     }
 }
 
@@ -102,12 +108,16 @@ impl Mode {
     }
 
     fn accepts(&self, key: &LoadedSlabCircuit, io: &[u64], dest: Destination, proof: &[u8]) -> bool {
+        self.accepts_by(key, io, dest, proof, Receivers::Rust)
+    }
+
+    fn accepts_by(&self, key: &LoadedSlabCircuit, io: &[u64], dest: Destination, proof: &[u8], receivers: Receivers) -> bool {
         match self {
             Mode::Hiding(p) => {
-                SlabCircuitProof::from_bytes(proof).is_some_and(|x| verify_slab_circuit(key, io, CONTEXT, *p, dest, &x).is_ok())
+                SlabCircuitProof::from_bytes(proof).is_some_and(|x| verify_slab_circuit_by(key, io, CONTEXT, *p, dest, &x, receivers).is_ok())
             }
             Mode::Transparent(t) => SlabCircuitTransparentProof::from_bytes(proof)
-                .is_some_and(|x| verify_slab_circuit_transparent(key, io, CONTEXT, *t, dest, &x).is_ok()),
+                .is_some_and(|x| verify_slab_circuit_transparent_by(key, io, CONTEXT, *t, dest, &x, receivers).is_ok()),
         }
     }
 }
@@ -201,11 +211,13 @@ fn a_picture_is_what_its_proof_states() {
     let proof = hiding.prove(&key, &picture, &w, Destination::Offchain, fixed());
     println!("{} words, {} proof bytes", key.num_words(), proof.len());
     assert!(hiding.accepts(&key, &picture, Destination::Offchain, &proof));
+    assert!(hiding.accepts_by(&key, &picture, Destination::Offchain, &proof, Receivers::Lean));
     // one colour, then one pixel in each plane
     for at in [0, 128, 128 + 512 + 77, 128 + 1024 + 200, 128 + 1536 + 311, 128 + 2560 - 1] {
         let mut other = picture.clone();
         other[at] ^= 1;
         assert!(!hiding.accepts(&key, &other, Destination::Offchain, &proof), "byte {at} of the picture");
+        assert!(!hiding.accepts_by(&key, &other, Destination::Offchain, &proof, Receivers::Lean), "byte {at}, the compiled receivers");
     }
     assert!(!hiding.accepts(&key, &picture[1..], Destination::Offchain, &proof), "a picture short of a byte");
 }
@@ -236,15 +248,15 @@ fn guest_receives() {
     for trial in 0..o.trials {
         // the key once, then proofs under it: the first check also derives the wiring's program
         let key = timed(&mut load, || LoadedSlabCircuit::from_slcl_bytes(&slcl).expect("a key"));
-        assert!(timed(&mut first, || o.mode.accepts(&key, &io, o.dest, &proof)), "the receiver accepts the proof");
-        assert!(timed(&mut again, || o.mode.accepts(&key, &io, o.dest, &proof)), "and accepts it again");
+        assert!(timed(&mut first, || o.mode.accepts_by(&key, &io, o.dest, &proof, o.receivers)), "the receiver accepts the proof");
+        assert!(timed(&mut again, || o.mode.accepts_by(&key, &io, o.dest, &proof, o.receivers)), "and accepts it again");
         if trial == 0 {
             let digest: String = key.digest50().iter().map(|b| format!("{b:02x}")).collect();
             println!("key {digest} {} words, {} programs", key.num_words(), key.arx_block_count());
             for k in [0, io.len() / 2, io.len() - 1] {
                 let mut other = io.clone();
                 other[k] ^= 1;
-                assert!(!o.mode.accepts(&key, &other, o.dest, &proof), "output byte {k} changed");
+                assert!(!o.mode.accepts_by(&key, &other, o.dest, &proof, o.receivers), "output byte {k} changed");
             }
         }
     }
