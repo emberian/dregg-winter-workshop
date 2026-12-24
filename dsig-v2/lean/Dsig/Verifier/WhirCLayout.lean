@@ -11,7 +11,6 @@ The definitions the kernels of the correspondence share.
   `ood_next`; `maskN`, `grindsN`: `1` in the round with a mask claim, `1` when the schedule grinds.
 * `coinsN`, `offN`, `cbN`, `wbN`: `coinsOf`, `offOf`, `cbOf`, `wbOf` as sums of numbers.
 * `fiberVal`: the value the verifier computes for an opened fiber, on lists.
-* `RootFrame`: `rootCheck`, when it ends live, only pushed words and digests onto a live token.
 -/
 
 namespace Dsig.Verifier.WhirCModel
@@ -79,13 +78,6 @@ def fiberVal (rs : List F) (xi zi : F) (leaf : List F) (mk : Option (F × F)) : 
   match mk with
   | none => (foldLeaf rs xi zi leaf).headD zero
   | some (b, mv) => add ((foldLeaf rs xi zi leaf).headD zero) (mul b mv)
-
-variable (W : World F Dg S) (words : List UInt64) (claims : List (List F × F)) (pf : Proof F Dg)
-
-/-- **`rootCheck`, when it ends live, only pushed words and digests onto a live token.** -/
-def RootFrame : Prop :=
-  ∀ (r h lb m : UInt64) (t : Tok F Dg S), (rootCheck (H := V W words claims pf) r h lb m t).err = 0 →
-    ∃ ys zs, PushedWD t (rootCheck (H := V W words claims pf) r h lb m t) ys zs
 
 end model
 

@@ -418,7 +418,7 @@ theorem cmp_recoverLeaf_grew (r rbase wb width : UInt64) (e : V W words claims p
 
 /-- **An opening of leaves without their pivot values, checked.** When `cmpCheck` ends live, it
 started live, the lengths of the opening are the round's (`cmpShapeOk`), and the lists only grew. -/
-theorem cmpCheck_frame (hrf : RootFrame W words claims pf) (fb i cb qb nq : UInt64) (t : Tok F Dg S)
+theorem cmpCheck_frame (fb i cb qb nq : UInt64) (t : Tok F Dg S)
     (hl : (cmpCheck (H := V W words claims pf) fb i cb qb nq t).err = 0) :
     t.err = 0 ∧ cmpShapeOk (V W words claims pf) i nq = true
       ∧ (∃ xs, (cmpCheck (H := V W words claims pf) fb i cb qb nq t).s = t.s ++ xs)
@@ -431,7 +431,7 @@ theorem cmpCheck_frame (hrf : RootFrame W words claims pf) (fb i cb qb nq : UInt
       unfold cmpCheck at hl ⊢
       rw [ite_eq_left hs] at hl ⊢
       dsimp only at hl ⊢
-      obtain ⟨ys, zs, h2⟩ := hrf _ _ _ _ _ hl
+      obtain ⟨ys, zs, h2⟩ := rootCheck_frame W words claims pf _ _ _ _ _ hl
       refine (cmp_forN_grew _ (fun j t' h => ?_) _ _ _ h2.live).trans (cmp_Grew.of_pushedWD h2)
       have h4 := pushDM_pushedWD h
       have h3 := cmp_recoverLeaf_grew W words claims pf _ _ _ _ _ _ h4.live

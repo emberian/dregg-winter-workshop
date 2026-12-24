@@ -306,20 +306,20 @@ theorem rnd_open_custom (i cb qb nq : UInt64) (t : Tok F Dg S)
     exact absurd hl (failM_dead _ _)
 
 /-- An opening that ends live started live. -/
-theorem rnd_open_live (hrf : RootFrame W words claims pf) (i cb qb nq : UInt64) (t : Tok F Dg S)
+theorem rnd_open_live (i cb qb nq : UInt64) (t : Tok F Dg S)
     (hl : (openCheck (H := V W words claims pf) i cb qb nq t).err = 0) : t.err = 0 := by
   have hnc := rnd_open_custom W words claims pf i cb qb nq t hl
   unfold openCheck at hl
   rw [hnc] at hl
   simp only [Bool.false_eq_true, ↓reduceIte] at hl
   split at hl
-  · obtain ⟨ys2, zs2, h3⟩ := hrf _ _ _ _ _ hl
+  · obtain ⟨ys2, zs2, h3⟩ := rootCheck_frame W words claims pf _ _ _ _ _ hl
     exact forN_live _ (fun _ _ h => (pushM_live h).1) _ _ _
       (forN_live _ (fun _ _ h => (pushDM_live h).1) _ _ _ h3.live)
   · exact absurd hl (failM_dead _ _)
 
 /-- An opening that ends live on a token with room for words ends with room for words. -/
-theorem rnd_open_cap (hrf : RootFrame W words claims pf) (i cb qb nq : UInt64) (t : Tok F Dg S)
+theorem rnd_open_cap (i cb qb nq : UInt64) (t : Tok F Dg S)
     (hc : t.ws.length < cap) (hl : (openCheck (H := V W words claims pf) i cb qb nq t).err = 0) :
     (openCheck (H := V W words claims pf) i cb qb nq t).ws.length < cap := by
   have hnc := rnd_open_custom W words claims pf i cb qb nq t hl
@@ -328,7 +328,7 @@ theorem rnd_open_cap (hrf : RootFrame W words claims pf) (i cb qb nq : UInt64) (
   simp only [Bool.false_eq_true, ↓reduceIte] at hl ⊢
   by_cases hs : openShapeOk (V W words claims pf) i nq = true
   · rw [ite_eq_left hs] at hl ⊢
-    obtain ⟨ys2, zs2, h3⟩ := hrf _ _ _ _ _ hl
+    obtain ⟨ys2, zs2, h3⟩ := rootCheck_frame W words claims pf _ _ _ _ _ hl
     obtain ⟨ys1, zs1, h2⟩ := fib_forN_pushD
       (fun j t' => Ops.getW (H := V W words claims pf) t' (qb + j)) _ _ (fun _ _ => rfl) _ _ _ h3.live
     obtain ⟨h1, _⟩ := forN_pushed (fun j => pextM W pf (if i == 0 then 6 else 5) i j) _
@@ -343,7 +343,7 @@ theorem rnd_open_cap (hrf : RootFrame W words claims pf) (i cb qb nq : UInt64) (
 
 /-- **What a live opening leaves**: the opened values after the scratch list, the word list
 longer and with room. -/
-theorem rnd_open (hrf : RootFrame W words claims pf) (i cb qb nq : UInt64) (t : Tok F Dg S)
+theorem rnd_open (i cb qb nq : UInt64) (t : Tok F Dg S)
     (hi : i.toNat ≤ 54) (hk : kN words i.toNat ≤ 16)
     (hnq : nq.toNat ≤ 1048575) (hqb : qb.toNat + nq.toNat ≤ t.ws.length) (hc : t.ws.length < cap)
     (hl : (openCheck (H := V W words claims pf) i cb qb nq t).err = 0) :
@@ -353,8 +353,8 @@ theorem rnd_open (hrf : RootFrame W words claims pf) (i cb qb nq : UInt64) (t : 
       ∧ (openCheck (H := V W words claims pf) i cb qb nq t).ws.length < cap := by
   have hnc := rnd_open_custom W words claims pf i cb qb nq t hl
   obtain ⟨_, _, hs, ⟨ys, _, hws, _, _⟩, _, _⟩ :=
-    openCheck_model W words claims pf hrf i cb qb nq t hnc hi hk hnq hqb hl
-  refine ⟨hnc, ?_, ⟨ys, hws⟩, rnd_open_cap W words claims pf hrf i cb qb nq t hc hl⟩
+    openCheck_model W words claims pf i cb qb nq t hnc hi hk hnq hqb hl
+  refine ⟨hnc, ?_, ⟨ys, hws⟩, rnd_open_cap W words claims pf i cb qb nq t hc hl⟩
   rw [hs]
   unfold openedOf
   rw [fib_ofNat_toNat]
@@ -453,7 +453,7 @@ theorem rnd_map_getD {α β : Type} (f : α → β) (l : List α) (z : α) :
 
 /-- **A round before the last, from its fiber indices on**: when the opening and the shift
 constraints end live, the claim and the weights' sum have the round's new constraints added. -/
-theorem rnd_next (hW : EmbHom W) (hrf : RootFrame W words claims pf)
+theorem rnd_next (hW : EmbHom W)
     (hw : wordsOk (V W words claims pf) = true)
     (ra fb i cb qb nq : UInt64) (sigma wacc : V W words claims pf) (t : Tok F Dg S) (pre rest : List F)
     (hE : E.length = od0 words + 1 + ((List.range (nR words)).map (coinsN words)).sum)
@@ -489,7 +489,7 @@ theorem rnd_next (hW : EmbHom W) (hrf : RootFrame W words claims pf)
   obtain ⟨_, hr, _, hm64, _, _, _, _, _, _, hk, hsum⟩ := wordsOk_nat W words claims pf hw
   obtain ⟨k1, k2, k3, _, _⟩ := hk i.toNat (by omega)
   have hi54 : i.toNat ≤ 54 := by omega
-  obtain ⟨hnc, hs3, ⟨ys, hws3⟩, hwc3⟩ := rnd_open W words claims pf hrf i cb qb nq t hi54 k1 (by omega) (by omega)
+  obtain ⟨hnc, hs3, ⟨ys, hws3⟩, hwc3⟩ := rnd_open W words claims pf i cb qb nq t hi54 k1 (by omega) (by omega)
     hwc hlo
   have hcap3 := rnd_shift_cap W words claims pf _ _ _ _ _ _ _ _ _ _ _ hl
   generalize openCheck (H := V W words claims pf) i cb qb nq t = t3 at *
@@ -609,7 +609,7 @@ theorem rnd_finalFolds_cap (fb i cb qb nq ob : UInt64) (t : Tok F Dg S)
 /-- **The last round, from its fiber indices on**: when the opening, the fibers' checks and the two
 pushes end live, the claim and the weights' sum are last, and every fiber's value is the final
 polynomial at its point. -/
-theorem rnd_last (hW : EmbHom W) (hrf : RootFrame W words claims pf)
+theorem rnd_last (hW : EmbHom W)
     (hw : wordsOk (V W words claims pf) = true)
     (fb i cb qb nq : UInt64) (sigma wacc : V W words claims pf) (t : Tok F Dg S) (pre rest : List F)
     (hE : E.length = od0 words + 1 + ((List.range (nR words)).map (coinsN words)).sum)
@@ -640,7 +640,7 @@ theorem rnd_last (hW : EmbHom W) (hrf : RootFrame W words claims pf)
   obtain ⟨_, hr, _, _, _, _, _, _, _, _, hk, _⟩ := wordsOk_nat W words claims pf hw
   obtain ⟨k1, k2, k3, _, _⟩ := hk i.toNat hi
   have hi54 : i.toNat ≤ 54 := by omega
-  obtain ⟨hnc, hs3, ⟨ys, hws3⟩, hwc3⟩ := rnd_open W words claims pf hrf i cb qb nq t hi54 k1 (by omega) (by omega)
+  obtain ⟨hnc, hs3, ⟨ys, hws3⟩, hwc3⟩ := rnd_open W words claims pf i cb qb nq t hi54 k1 (by omega) (by omega)
     hwc hlo
   generalize openCheck (H := V W words claims pf) i cb qb nq t = t3 at *
   rw [hnq] at hs3
@@ -737,7 +737,7 @@ theorem rnd_unfold (c0 w0 ra fb i : UInt64) (t : Tok F Dg S)
 
 /-- **`roundCheck_model`, with room**: the word list and the scratch list the round leaves are
 again shorter than `cap`, which is what the next round and the reads of the last entries ask. -/
-theorem rnd_roundCheck (hW : EmbHom W) (hrf : RootFrame W words claims pf)
+theorem rnd_roundCheck (hW : EmbHom W)
     (hw : wordsOk (V W words claims pf) = true)
     (c0 w0 ra fb i : UInt64) (t : Tok F Dg S) (pre xs : List F) (wpre ys : List UInt64) (σ wacc : F)
     (hE : E.length = od0 words + 1 + ((List.range (nR words)).map (coinsN words)).sum)
@@ -810,14 +810,14 @@ theorem rnd_roundCheck (hW : EmbHom W) (hrf : RootFrame W words claims pf)
       exact (rnd_dead W words claims pf _ _ hl).1
     · rw [ite_eq_right (mt hnext.1 h), ite_eq_left (hwhole' h)] at hl
       exact (rnd_dead W words claims pf _ _ hl).1
-  have hl2 := rnd_open_live W words claims pf hrf _ _ _ _ _ hopen
+  have hl2 := rnd_open_live W words claims pf _ _ _ _ _ hopen
   obtain ⟨hs2, ⟨ys2, hws2⟩, hwc2, hqb, hnq, hq5, hq⟩ := rnd_queries W words claims pf Wd hw i _ t
     (rnd_t1 W words claims pf w0 i t) (rnd_t2 W words claims pf w0 i t) wpre ys hWd hws hwcap hi hwb rfl rfl hl2
   generalize rnd_t2 W words claims pf w0 i t = t2 at *
   generalize Ops.lenW (H := V W words claims pf) t2 - Ops.lenW (H := V W words claims pf)
     (rnd_t1 W words claims pf w0 i t) = nq at *
   generalize Ops.lenW (H := V W words claims pf) (rnd_t1 W words claims pf w0 i t) = qb at *
-  obtain ⟨hnc, hs3, _, _⟩ := rnd_open W words claims pf hrf i _ qb nq t2 hi54 k1 (by omega) (by omega) hwc2 hopen
+  obtain ⟨hnc, hs3, _, _⟩ := rnd_open W words claims pf i _ qb nq t2 hi54 k1 (by omega) (by omega) hwc2 hopen
   -- the scratch list had room
   have hcapt : t.s.length < cap := by
     have hle : t.s.length ≤ (openCheck (H := V W words claims pf) i (cbOf (V W words claims pf) c0 i) qb nq t2).s.length := by
@@ -859,7 +859,7 @@ theorem rnd_roundCheck (hW : EmbHom W) (hrf : RootFrame W words claims pf)
     have e := (rnd_dead W words claims pf _ _ hl).2
     rw [e] at hl ⊢
     clear e
-    obtain ⟨xs2, ys3, r1, r2, r4⟩ := rnd_next W words claims pf E Wd hW hrf hw ra fb i cb qb nq sg wa t2 pre _ hE hs2'
+    obtain ⟨xs2, ys3, r1, r2, r4⟩ := rnd_next W words claims pf E Wd hW hw ra fb i cb qb nq sg wa t2 pre _ hE hs2'
       hcb hra hfb h hqb hwc2 hnq hq5 hq hopen hl
     rw [hs2', List.append_assoc _ (xs ++ [σ, wacc]) xs2] at r1
     refine ⟨xs ++ [σ, wacc] ++ xs2, _, _, ys ++ (ys2 ++ ys3), r1, ?_, r4, rnd_shift_cap' W words claims pf _ _ _ _ _ _ _ _ _ _ _ hl, ?_⟩
@@ -873,7 +873,7 @@ theorem rnd_roundCheck (hW : EmbHom W) (hrf : RootFrame W words claims pf)
     have e := (rnd_dead W words claims pf _ _ hl).2
     rw [e] at hl ⊢
     clear e
-    obtain ⟨⟨xs2, ys3, r1, r2, r4⟩, r3⟩ := rnd_last W words claims pf E Wd hW hrf hw fb i cb qb nq sg wa t2 pre _ hE hs2'
+    obtain ⟨⟨xs2, ys3, r1, r2, r4⟩, r3⟩ := rnd_last W words claims pf E Wd hW hw fb i cb qb nq sg wa t2 pre _ hE hs2'
       hcb hfb hi hqb hwc2 hnq hq5 hq hopen hl
     rw [hs2', List.append_assoc _ (xs ++ [σ, wacc]) xs2] at r1
     refine ⟨xs ++ [σ, wacc] ++ xs2, _, _, ys ++ (ys2 ++ ys3), r1, ?_, r4, (pushM_pushed hl).2.2, ?_⟩
@@ -891,7 +891,7 @@ followed by the combination of the next word's out-of-domain answers and the ope
 values, and the old sum plus the weighted sum of the new constraints' terms; in the last round the
 claim after the sum-check and mask steps and the old sum, and every opened fiber's value is the
 final polynomial at the fiber's point. -/
-theorem roundCheck_model (hW : EmbHom W) (hrf : RootFrame W words claims pf)
+theorem roundCheck_model (hW : EmbHom W)
     (hw : wordsOk (V W words claims pf) = true)
     (c0 w0 ra fb i : UInt64) (t : Tok F Dg S) (pre xs : List F) (wpre ys : List UInt64) (σ wacc : F)
     (hE : E.length = od0 words + 1 + ((List.range (nR words)).map (coinsN words)).sum)
@@ -925,7 +925,7 @@ theorem roundCheck_model (hW : EmbHom W) (hrf : RootFrame W words claims pf)
                   fvOf W words claims pf E Wd i.toNat j
                     = UniPoly.evalCoeffs (finOf W words pf)
                         ((paramsW W words claims pf).fiberPoint i.toNat ((qsOf words Wd i.toNat).getD j 0))) := by
-  obtain ⟨h1, h2, xs', σ', w', ys', h3, h4, _, _, h5⟩ := rnd_roundCheck W words claims pf E Wd hW hrf hw c0 w0 ra fb i t
+  obtain ⟨h1, h2, xs', σ', w', ys', h3, h4, _, _, h5⟩ := rnd_roundCheck W words claims pf E Wd hW hw c0 w0 ra fb i t
     pre xs wpre ys σ wacc hE hWd hs hws hwcap hc0 hw0 hra hfb hi hwhole hl
   exact ⟨h1, h2, xs', σ', w', ys', h3, h4, h5⟩
 

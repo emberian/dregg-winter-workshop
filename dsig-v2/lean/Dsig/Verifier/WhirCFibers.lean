@@ -1,5 +1,6 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
 import Dsig.Verifier.WhirCLayout
+import Dsig.Verifier.WhirCMerkle
 
 /-! # The compiled WHIR verifier's opened fibers and their values
 
@@ -241,36 +242,13 @@ theorem fiberPt_model (hW : EmbHom W) (i q : UInt64) (hi : i.toNat ≤ 54)
 
 /-! ## An opening of whole leaves -/
 
-omit [LawfulField F] [DecidableEq F] [DecidableEq Dg] in
-/-- A loop whose steps push one word and its digest, when it ends live, only pushed words and
-digests onto a live token. -/
-theorem fib_forN_pushD (w : UInt64 → Tok F Dg S → UInt64) (d : UInt64 → Tok F Dg S → Dg)
-    (f : UInt64 → Tok F Dg S → Tok F Dg S) (hf : ∀ j t, f j t = pushDM t (w j t) (d j t))
-    (i n : UInt64) (t : Tok F Dg S) (hl : (forN f i n t).err = 0) :
-    ∃ ys zs, PushedWD t (forN f i n t) ys zs := by
-  generalize hk : n.toNat = k
-  induction k generalizing i n t with
-  | zero =>
-    rw [forN_zero f i n t hk] at hl ⊢
-    exact ⟨_, _, PushedWD.refl t hl⟩
-  | succ k ih =>
-    have hn : 0 < n := pos_of_toNat_succ hk
-    rw [forN] at hl ⊢
-    simp only [hn, ↓reduceDIte] at hl ⊢
-    obtain ⟨ys, zs, h⟩ := ih (i + 1) (n - 1) (f i t) hl (by rw [toNat_pred hn]; omega)
-    have h1 := h.live
-    rw [hf] at h1
-    have h2 := pushDM_pushedWD h1
-    rw [← hf] at h2
-    exact ⟨_, _, h2.trans h⟩
-
 set_option linter.unusedVariables false in
 /-- **An opening of whole leaves, checked.** In a round whose opening the code checks itself:
 when `openCheck` ends live on a live token with the round's fiber indices at `qb`, the lengths of
 the opening are the round's (`openShapeOk`), the scratch list grew by exactly the `nq 2^k` opened
 values (the proof's base values of round `0` as elements, its extension values later), and the
 word list only grew. -/
-theorem openCheck_model (hrf : RootFrame W words claims pf) (i cb qb nq : UInt64) (t : Tok F Dg S)
+theorem openCheck_model (i cb qb nq : UInt64) (t : Tok F Dg S)
     (hnc : custom (V W words claims pf) i = false) (hi : i.toNat ≤ 54) (hk : kN words i.toNat ≤ 16)
     (hnq : nq.toNat ≤ 1048575) (hqb : qb.toNat + nq.toNat ≤ t.ws.length)
     (hl : (openCheck (H := V W words claims pf) i cb qb nq t).err = 0) :
@@ -294,7 +272,7 @@ theorem openCheck_model (hrf : RootFrame W words claims pf) (i cb qb nq : UInt64
   simp only [Bool.false_eq_true, ↓reduceIte] at hl ⊢
   by_cases hs : openShapeOk (V W words claims pf) i nq = true
   · rw [ite_eq_left hs] at hl ⊢
-    obtain ⟨ys2, zs2, h3⟩ := hrf _ _ _ _ _ hl
+    obtain ⟨ys2, zs2, h3⟩ := rootCheck_frame W words claims pf _ _ _ _ _ hl
     have hl2 := h3.live
     obtain ⟨ys1, zs1, h2⟩ := fib_forN_pushD
       (fun j t' => Ops.getW (H := V W words claims pf) t' (qb + j)) _ _ (fun _ _ => rfl) _ _ _ hl2

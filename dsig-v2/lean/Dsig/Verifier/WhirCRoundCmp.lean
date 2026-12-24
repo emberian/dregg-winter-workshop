@@ -44,7 +44,7 @@ for the last round after the first in the hash mode that sends the last round's 
 their pivot values: the proof-of-work word's low bits are zero, the lists only grew and have room,
 and the scratch list ends with the claim after the round's sum-check and mask steps and the old
 weights' sum. -/
-theorem rnd_roundCheck_cmp (hrf : RootFrame W words claims pf)
+theorem rnd_roundCheck_cmp
     (hw : wordsOk (V W words claims pf) = true)
     (c0 w0 ra fb i : UInt64) (t : Tok F Dg S) (pre xs : List F) (wpre ys : List UInt64) (σ wacc : F)
     (hE : E.length = od0 words + 1 + ((List.range (nR words)).map (coinsN words)).sum)
@@ -87,7 +87,7 @@ theorem rnd_roundCheck_cmp (hrf : RootFrame W words claims pf)
     (mt (lay_next W words claims pf i hi54).1 hlast) hi0 hcmp hl
   rw [e] at hl ⊢
   clear e
-  obtain ⟨hl2, _, ⟨xs2, hs3⟩, ⟨ys3, _, hws3, _, _⟩, hwc3⟩ := cmpCheck_frame W words claims pf hrf _ _ _ _ _ _ hlc
+  obtain ⟨hl2, _, ⟨xs2, hs3⟩, ⟨ys3, _, hws3, _, _⟩, hwc3⟩ := cmpCheck_frame W words claims pf _ _ _ _ _ _ hlc
   obtain ⟨hs2, ⟨ys2, hws2⟩, hwc2, _⟩ := rnd_queries W words claims pf Wd hw i _ t
     (rnd_t1 W words claims pf w0 i t) (rnd_t2 W words claims pf w0 i t) wpre ys hWd hws hwcap hi hwb rfl rfl hl2
   obtain ⟨hp2, hl1, hcap2⟩ := pushM_pushed hl

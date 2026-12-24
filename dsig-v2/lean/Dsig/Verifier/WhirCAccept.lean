@@ -466,7 +466,7 @@ theorem roundsTok_live (c0 w0 ra fb : UInt64) (t : Tok F Dg S) : ∀ n, n ≤ 54
         (Classical.byContradiction fun h' => hd ((dead_iff W words claims pf _).mpr h'))
 
 /-- **The rounds keep the invariant.** -/
-theorem rounds_inv (hW : EmbHom W) (hrf : RootFrame W words claims pf)
+theorem rounds_inv (hW : EmbHom W)
     (hw : wordsOk (V W words claims pf) = true) (h2 : (add one one : F) ≠ zero)
     (c0 w0 ra fb : UInt64) (pre : List F) (wpre : List UInt64)
     (hE : E.length = od0 words + 1 + ((List.range (nR words)).map (coinsN words)).sum)
@@ -511,7 +511,7 @@ theorem rounds_inv (hW : EmbHom W) (hrf : RootFrame W words claims pf)
           · subst h; exact Or.inr (Or.inl (by simp))
           · exact Or.inr (Or.inr h)
         obtain ⟨_, hpw, xs', σ', w', ys', hs', hws', hwc', hsc', hbr⟩ :=
-          rnd_roundCheck W words claims pf E Wd hW hrf hw c0 w0 ra fb (0 + UInt64.ofNat n) tn pre xs wpre ys σ wacc
+          rnd_roundCheck W words claims pf E Wd hW hw c0 w0 ra fb (0 + UInt64.ofNat n) tn pre xs wpre ys σ wacc
             hE hWd hs hws hwc hc0 hw0 hra hfb (by rw [hin]; omega) hwhole hl
         rw [hin] at hpw hbr
         refine ⟨σ', w', ⟨xs', ys', hs', hws', hwc'⟩, fun _ => hsc', fun g maskW hopen => ?_⟩
@@ -537,7 +537,7 @@ theorem rounds_inv (hW : EmbHom W) (hrf : RootFrame W words claims pf)
           rw [hin] at h'
           exact hnw.2.1 h'
         obtain ⟨hpw, xs', ys', hs', hws', hwc', hsc'⟩ :=
-          rnd_roundCheck_cmp W words claims pf E Wd hrf hw c0 w0 ra fb (0 + UInt64.ofNat n) tn pre xs wpre ys σ wacc
+          rnd_roundCheck_cmp W words claims pf E Wd hw c0 w0 ra fb (0 + UInt64.ofNat n) tn pre xs wpre ys σ wacc
             hE hWd hs hws hwc hc0 hw0 hra hfb (by rw [hin]; omega) (by rw [hin]; exact hnw.1) hi0 hnw.2.2 hl
         rw [hin] at hpw hs'
         refine ⟨_, _, ⟨xs', ys', hs', hws', hwc'⟩, fun _ => hsc', fun g maskW hopen => ?_⟩
@@ -640,7 +640,7 @@ theorem checks_live (hw : wordsOk (V W words claims pf) = true) (c0 w0 : UInt64)
 holds the drawn elements `E` after `pre` and the drawn words `Wd` after `wpre`: when `checks` ends
 live, the protocol's verifier accepts the run the data names, for every choice of round words that
 the openings are values of. -/
-theorem checks_accepts (hW : EmbHom W) (hrf : RootFrame W words claims pf)
+theorem checks_accepts (hW : EmbHom W)
     (hw : wordsOk (V W words claims pf) = true) (hcl : claimsOk (V W words claims pf) = true)
     (hK : claims.length < 2 ^ 64) (hpt : ∀ cl ∈ claims, cl.1.length < 2 ^ 64)
     (h2 : (add one one : F) ≠ zero)
@@ -779,7 +779,7 @@ theorem checks_accepts (hW : EmbHom W) (hrf : RootFrame W words claims pf)
     · intro h; omega
   -- the rounds
   obtain ⟨σ, wacc, ⟨xs4, ys4, hs4, _, _⟩, hsc4, hinv⟩ :=
-    rounds_inv W words claims pf E Wd hW hrf hw h2 (UInt64.ofNat pre.length) (UInt64.ofNat wpre.length)
+    rounds_inv W words claims pf E Wd hW hw h2 (UInt64.ofNat pre.length) (UInt64.ofNat wpre.length)
       (Ops.len (H := V W words claims pf) tc)
       (Ops.len (H := V W words claims pf) (chk1 W words claims pf (UInt64.ofNat pre.length) tc)) pre wpre
       hE hWd hc0 hw0 hra hfb (chk3 W words claims pf (UInt64.ofNat pre.length) tc) _ _ hlaid hinv0
@@ -813,10 +813,9 @@ its transcript's replay drew, the protocol's verifier `whirVerifyAt` accepts, on
 statement's words name and the claims, the run of the proof's messages and those coins, for every
 choice of round words that the proof's openings are values of.
 
-One thing is taken as a premise: that `rootCheck`, when it ends live, only pushed words and
-digests (`RootFrame`). The field has odd characteristic. What an accepted opening says of a
+The field has odd characteristic. What an accepted opening says of a
 committed word, beyond the values it holds, is not part of this statement. -/
-theorem verifyC_accepts (hW : EmbHom W) (hrf : RootFrame W words claims pf)
+theorem verifyC_accepts (hW : EmbHom W)
     (hK : claims.length < 2 ^ 64) (hpt : ∀ cl ∈ claims, cl.1.length < 2 ^ 64)
     (h2 : (add one one : F) ≠ zero)
     (t₀ : Tok F Dg S) (hscap : t₀.s.length < cap)
@@ -851,7 +850,7 @@ theorem verifyC_accepts (hW : EmbHom W) (hrf : RootFrame W words claims pf)
   have hcl2 := checks_live W words claims pf hw _ _ _ hl'
   obtain ⟨_, E, Wd, Zd, hs, hws, _, _, hE, hWd⟩ := coins_shape W words claims pf hw t₀ hcl2
   refine ⟨E, Wd, hs, hws, fun g maskW hopen => ?_⟩
-  exact checks_accepts W words claims pf E Wd hW hrf hw hcl hK hpt h2 _ t₀.s t₀.ws hs hws hscap
+  exact checks_accepts W words claims pf E Wd hW hw hcl hK hpt h2 _ t₀.s t₀.ws hs hws hscap
     (by rw [hws, List.length_append, hWd]; exact hwcap) hE hWd hl' g maskW hopen
 
 end model
