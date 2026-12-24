@@ -86,9 +86,9 @@ $P prove key wit --for "order 17"                # writes wit/guest.proof
 $P check key/guest.slcl <digest> wit/output.bin wit/guest.proof --for "order 17"
 ```
 
-The proof hides the input. `--for` says what it is for, and a proof made for one text is refused for another, so nobody can hand yours in twice. `--bits` is `standard128` unless you say `everyday80` or `common128`; both sides say the same. `check` ends with 0 only where the proof is good.
+The proof hides the input. `--for` says what it is for, and a proof made for one text is refused for another, so nobody can hand yours in twice. `--bits` is `standard128` unless you say `everyday80` or `common128`; both sides say the same. `check` ends with 0 only where the proof is good, and says whether the receivers that ran are the ones compiled from Lean.
 
-A program of your own does the same with `dsig_slab::slab_circuit`: `LoadedSlabCircuit`, `prove_slab_circuit`, `verify_slab_circuit`. `dsig-v2/crates/dsig-slab/src/bin/rv-proof.rs` is all of it.
+A program of your own does the same with `dsig_slab::slab_circuit`: `LoadedSlabCircuit`, `prove_slab_circuit`, `verify_slab_circuit_compiled` (or `verify_slab_circuit`, whose receivers are written in Rust, tested equal, and take a third of the time). `dsig-v2/crates/dsig-slab/src/bin/rv-proof.rs` is all of it.
 
 ## What the receiver knows
 

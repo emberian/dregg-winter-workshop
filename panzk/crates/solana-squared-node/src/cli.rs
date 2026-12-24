@@ -304,12 +304,18 @@ pub enum Commands {
         /// Lamports that whoever settles is brought up to. It lends L1 a few SOL while a proof is checked.
         #[arg(long, default_value_t = 6_000_000_000)]
         payer_lamports: u64,
+        /// Lamports that the key of the network's faucet is brought up to. Zero: it is left as it is, and a faucet under it has nothing to give.
+        #[arg(long, default_value_t = 0)]
+        faucet_lamports: u64,
     },
     /// Do what a user does on a network that runs, and check each step: two accounts, a deposit from L1, a payment, and an exit that L1 pays.
     Journey {
-        /// The directory `keygen` wrote.
+        /// Where the two users' keys are kept, under `keys`: the directory `keygen` wrote, or any other.
         #[arg(long)]
         dir: PathBuf,
+        /// The front of the network (`https://<host>/node`), or its manifest (default: `network.toml` in `--dir`). By its front it goes the way that visitors go.
+        #[arg(long)]
+        manifest: Option<PathBuf>,
         /// Pays for the deposit and the claim on L1.
         #[arg(long)]
         payer_key: PathBuf,
@@ -385,6 +391,9 @@ pub enum LocalnetAction {
         /// What a new network calls itself, as `keygen` has it.
         #[arg(long)]
         name: Option<String>,
+        /// As `keygen`'s: where wallets reach it from outside.
+        #[arg(long)]
+        public_url: Option<String>,
     },
     /// Inspect live PID liveness and `/status` RPC telemetry across all spawned localnet processes.
     Status {
@@ -402,7 +411,7 @@ impl LocalnetAction {
     /// What `up` starts.
     fn options(self) -> Option<LocalnetOptions> {
         let LocalnetAction::Up {
-            dir, committee_size, fault_bound, provers, base_port, program, gpu, execution, profile, producers, slot_orders, seats, slot_len, max_seqs, no_pool, programs, program_id, on_cluster, layers, name, credentials, gated_pool,
+            dir, committee_size, fault_bound, provers, base_port, program, gpu, execution, profile, producers, slot_orders, seats, slot_len, max_seqs, no_pool, programs, program_id, on_cluster, layers, name, public_url, credentials, gated_pool,
             no_agent: _,
         } = self
         else {
@@ -430,6 +439,7 @@ impl LocalnetAction {
             gated_pool,
             layers,
             name,
+            public_url,
             ..named
         })
     }
@@ -655,8 +665,10 @@ pub fn run_cli(cli: Cli) -> Result<(), String> {
                 Ok(())
             }
         },
-        Commands::Bootstrap { dir, funder_key, payer_lamports } => crate::bootstrap::bootstrap(&dir, &funder_key, payer_lamports),
-        Commands::Journey { dir, payer_key, patience_s } => crate::journey::journey(&dir, &payer_key, Duration::from_secs(patience_s)),
+        Commands::Bootstrap { dir, funder_key, payer_lamports, faucet_lamports } => crate::bootstrap::bootstrap(&dir, &funder_key, payer_lamports, faucet_lamports),
+        Commands::Journey { dir, manifest, payer_key, patience_s } => {
+            crate::journey::journey(&manifest.unwrap_or_else(|| dir.join("network.toml")), &dir, &payer_key, Duration::from_secs(patience_s))
+        }
         Commands::DeploySystemd { manifest, out_dir } => {
             for p in crate::deploy::emit_systemd_deployment(&ClusterManifest::load(manifest)?, &out_dir)? {
                 println!("{}", p.display());
@@ -984,7 +996,6 @@ pub fn generate_cluster_configs(o: &KeygenOptions) -> Result<GeneratedCluster, S
     let program_id = o.program_id.map_or_else(|| secret("program.key").map(|s| public(&s)), Ok)?;
     let exit_verifier = o.exit_verifier.map_or_else(|| secret("verifier.key").map(|s| public(&s)), Ok)?;
     let mint = public(&secret("dregg-mint.key")?);
-    secret("payer.key")?;
     (0..o.provers).try_for_each(|j| secret(&format!("prover-{j}.key")).map(|_| ()))?;
     // A producer signs its blocks, its votes and its registration with one key: the one that has the stake on L1.
     let own = |i: u32| match i {
@@ -1083,6 +1094,8 @@ pub fn generate_cluster_configs(o: &KeygenOptions) -> Result<GeneratedCluster, S
         operator_tokens_hex: hex::encode(associated_token_address(&operator, &mint)),
         finder_tokens_hex: hex::encode(associated_token_address(&finder, &mint)),
         finder_pubkey_hex: hex::encode(finder),
+        studio_key_hex: hex::encode(crate::names::studio().key.digest()),
+        sealer_pubkey_hex: hex::encode(public(&secret("payer.key")?)),
         operator_pubkey_hex: hex::encode(operator),
         lease_slots: o.lease_slots,
         unbond_slots: o.unbond_slots,
@@ -1149,6 +1162,7 @@ pub fn generate_cluster_configs(o: &KeygenOptions) -> Result<GeneratedCluster, S
     let me = std::env::var("USER").unwrap_or_else(|_| "solana-squared".into());
     let mut specs = Vec::new();
     let mut configs = BTreeMap::new();
+    let token = hex::encode(fresh_secret()?);
     for (role, index) in nodes(n, o.provers, o.producers.len() as u32) {
         let (name, gpu) = (node_name(role, index), o.gpu && role == RoleKind::Prover);
         let bind_addr = format!("127.0.0.1:{}", ports.of(role, index));
@@ -1161,6 +1175,7 @@ pub fn generate_cluster_configs(o: &KeygenOptions) -> Result<GeneratedCluster, S
                 faucet: Some(url(ports.faucet(o.provers))),
             });
         }
+        config.auth_token = Some(token.clone());
         config.save(&path)?;
         specs.push(ClusterNodeSpec {
             unit_name: name.clone(),
@@ -1347,6 +1362,7 @@ pub struct LocalnetOptions {
     pub credentials: bool,
     pub gated_pool: bool,
     pub name: Option<String>,
+    pub public_url: Option<String>,
     /// `solana_squared_sbf.so`; when it is not named `$SOLANA_SQUARED_SBF_SO`, and without that what [`crate::vault_program`] has.
     pub program: Option<PathBuf>,
     /// The `solana-squared` binary; `$SOLANA_SQUARED_BIN`, or the one running, when it is not named.
@@ -1377,6 +1393,7 @@ impl LocalnetOptions {
             credentials: k.credentials,
             gated_pool: k.gated_pool,
             name: None,
+            public_url: None,
             program: None,
             binary: None,
         }
@@ -1627,6 +1644,7 @@ pub fn localnet_up(o: &LocalnetOptions) -> Result<LocalnetHandle, String> {
         let made = KeygenOptions::new(&dir);
         generate_cluster_configs(&KeygenOptions {
             name: o.name.clone().unwrap_or(made.name.clone()),
+            public_url: o.public_url.clone(),
             committee_size: o.committee_size,
             fault_bound: o.fault_bound,
             provers: o.provers,

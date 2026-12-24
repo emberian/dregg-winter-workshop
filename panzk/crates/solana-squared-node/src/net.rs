@@ -630,6 +630,8 @@ pub(crate) struct Server {
     profile: String,
     /// Who takes what a gateway passes on: the first that answers.
     sequencers: Vec<String>,
+    /// The answer to `GET /manifest`.
+    manifest: Vec<u8>,
     /// Who answers for `/layers` ([`crate::layers`]).
     layers: Option<String>,
     /// Who answers for `/explore` ([`crate::explorer`]).
@@ -1193,6 +1195,7 @@ impl Server {
                 "/ready" => self.ready().await,
                 "/status" => self.status().await.map_or_else(|r| r, |v| answer(RpcResponse::Ok(v))),
                 "/metrics" => self.metrics().await,
+                "/manifest" => reply(StatusCode::OK, self.manifest.clone(), true),
                 "/network" => self.asked(RpcRequest::GetNetwork).await,
                 "/next" => self.next().await,
                 "/state" => self.asked(RpcRequest::GetDeskState).await,
@@ -1630,7 +1633,8 @@ pub async fn spawn_daemon_with_shutdown(cfg: RoleConfig, manifest: NetworkManife
     };
     let proofs = Arc::new(Proofs::new(cfg.wal_dir.join("pieces")));
     let issuer = credentials.clone();
-    let server = Arc::new(Server { role, token: cfg.auth_token, provers, profile: manifest.profile.clone(), sequencers, layers: manifest.layers_url.clone(), explorer: manifest.explorer_url.clone(), http, core: core_tx.clone(), ws, l1: l1_watch, alarms, stop: stopping.clone(), names: Arc::default(), private_from: cfg.private_names_from, proofs, credentials });
+    let shown = serde_json::to_vec(&json!({ "ok": manifest.for_strangers() })).map_err(|e| e.to_string())?;
+    let server = Arc::new(Server { role, token: cfg.auth_token, provers, profile: manifest.profile.clone(), sequencers, manifest: shown, layers: manifest.layers_url.clone(), explorer: manifest.explorer_url.clone(), http, core: core_tx.clone(), ws, l1: l1_watch, alarms, stop: stopping.clone(), names: Arc::default(), private_from: cfg.private_names_from, proofs, credentials });
     if let Some((listener, key)) = onion {
         tasks.spawn(crate::onion::serve(listener, key, server.clone(), stopping.clone()));
     }

@@ -226,3 +226,40 @@ fn a_localnet_has_the_producers_it_is_asked_for() {
     let other = of(&["--profile", "samasika", "--producers", "40,25,20,10,5", "--slot-len", "3", "--seats", "20", "--max-seqs", "64", "--no-pool"]);
     assert_eq!((&other.producers[..], other.slot_len, other.seats, other.max_seqs, other.pool), (&[40, 25, 20, 10, 5][..], 3, 20, 64, false));
 }
+
+/// What strangers are shown is the whole network and nothing of where its nodes are, and it reads back as the manifest that a user needs.
+#[test]
+fn strangers_are_shown_the_network_and_not_its_nodes() {
+    let dir = tempfile::tempdir().unwrap();
+    let made = generate_cluster_configs(&KeygenOptions { max_seqs: 1, max_rounds: 1, ticket_bits: 1, public_url: Some("https://net.example/node".into()), ..KeygenOptions::new(dir.path()) }).unwrap();
+    let shown = NetworkManifest::load(&made.network).unwrap().for_strangers();
+    let text = serde_json::to_string(&shown).unwrap();
+    assert!(!text.contains("127.0.0.1") || shown.l1_rpc_url.contains("127.0.0.1") && text.matches("127.0.0.1").count() == 1, "{text}");
+    // As a front gives it, on a port of this machine.
+    let front = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/node", front.local_addr().unwrap());
+    let says = std::thread::spawn(move || {
+        use std::io::{Read as _, Write as _};
+        let (mut c, _) = front.accept().unwrap();
+        let mut asked = [0; 1 << 10];
+        let n = c.read(&mut asked).unwrap();
+        let body = format!("{{\"ok\":{text}}}");
+        c.write_all(format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes()).unwrap();
+        String::from_utf8_lossy(&asked[..n]).to_string()
+    });
+    let m = NetworkManifest::load(&url).unwrap();
+    assert!(says.join().unwrap().starts_with("GET /node/manifest "));
+    assert_eq!((&m.light_client_url, m.handoff().unwrap(), m.genesis_ledger().unwrap().commitment()), (&url, shown.handoff().unwrap(), shown.genesis_ledger().unwrap().commitment()));
+    m.step_chain().unwrap();
+}
+
+/// A node whose studio has other programs than the network's does not begin, and says which.
+#[test]
+fn a_node_with_other_guests_is_told_so() {
+    let dir = tempfile::tempdir().unwrap();
+    let made = generate_cluster_configs(&KeygenOptions { max_seqs: 1, max_rounds: 1, ticket_bits: 1, ..KeygenOptions::new(dir.path()) }).unwrap();
+    let cfg = RoleConfig::load(&made.light_client).unwrap();
+    let other = NetworkManifest { studio_key_hex: "ab".repeat(50), ..made.manifest.clone() };
+    assert!(crate::core::NodeCore::open(&cfg, &other).err().unwrap().contains("the network's studio is under the key abab"));
+    crate::core::NodeCore::open(&cfg, &made.manifest).unwrap();
+}

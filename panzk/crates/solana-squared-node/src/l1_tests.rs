@@ -623,6 +623,19 @@ fn a_vault_that_checks_proofs_settles_by_one() {
     let payer = load_solana_keypair(n.keys.join("payer.key")).unwrap();
     let operator = load_solana_keypair(n.keys.join("operator.key")).unwrap();
     let l = InMemoryLiteSvmL1::new(l.rpc.clone(), &n.manifest, Some(Arc::new(payer)), Some(Arc::new(operator))).unwrap();
+    // Another who settles goes by the account that the manifest's sealer has, for the price of nothing, and never by one with other bytes.
+    {
+        let prover = Arc::new(Keypair::new());
+        l.airdrop(&prover.pubkey().to_bytes(), l.needs_to_settle(&n.manifest.execution).unwrap()).unwrap();
+        let theirs = InMemoryLiteSvmL1::new(l.rpc.clone(), &n.manifest, Some(prover.clone()), None).unwrap();
+        let had = theirs.balance(&prover.pubkey().to_bytes()).unwrap();
+        for k in [&vk_words, &programs.book] {
+            assert_eq!(theirs.seal_key(k).unwrap(), l.seal_key(k).unwrap());
+        }
+        assert_eq!(theirs.balance(&prover.pubkey().to_bytes()).unwrap(), had);
+        let alone = InMemoryLiteSvmL1::new(l.rpc.clone(), &crate::config::NetworkManifest { sealer_pubkey_hex: String::new(), ..n.manifest.clone() }, Some(prover), None).unwrap();
+        assert!(alone.seal_key(&programs.book).unwrap() != l.seal_key(&programs.book).unwrap());
+    }
     let units = l.execute_action(&by_proof(&h, &proof_words)).unwrap();
     println!("a batch settled by its proof of {} bytes: {units} units", 8 * proof_words.len());
     // Of the settlement L1 itself says how long the proof was, by which key, and in how many transactions it was checked.

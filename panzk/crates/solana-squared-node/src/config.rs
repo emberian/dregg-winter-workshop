@@ -141,6 +141,9 @@ pub struct NetworkManifest {
     /// Who owns the account `finder_tokens_hex`, which a slash's bounty goes to.
     #[serde(default)]
     pub finder_pubkey_hex: String,
+    /// Who sealed the key of the proofs on L1, the first to settle. Whoever else settles goes by that account and need not pay the rent of one. Empty: each seals its own.
+    #[serde(default)]
+    pub sealer_pubkey_hex: String,
     pub operator_pubkey_hex: String,
     /// The key the operator's wins of a slot are drawn with, 32 bytes. Empty for one that draws no slot.
     #[serde(default)]
@@ -191,6 +194,9 @@ pub struct NetworkManifest {
     /// The concentrated pool, the first order book and the hall of baskets. `None`: the network began without them.
     #[serde(default)]
     pub genesis_markets: Option<crate::markets::MarketsConfig>,
+    /// The digest of the studio's key, which is of the RISC-V programs that draw its pieces. A node built with others refuses every state of this network. Empty: a manifest from before it was named.
+    #[serde(default)]
+    pub studio_key_hex: String,
     /// The issuer whose credentials the ledger's doors take, and what they ask. `None`: it has no such doors.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub genesis_credentials: Option<crate::doors::DoorsConfig>,
@@ -252,12 +258,42 @@ impl ProgramEntry {
 }
 
 impl NetworkManifest {
+    /// The manifest in the file `path`, or, where that is a URL, the one that a network shows strangers there ([`Self::for_strangers`]).
     pub fn load(path: impl AsRef<Path>) -> Result<Self, String> {
         let p = path.as_ref();
+        if let Some(url) = p.to_str().filter(|u| u.starts_with("https://") || u.starts_with("http://")) {
+            return Self::shown_at(url.trim_end_matches('/'));
+        }
         let text = fs::read_to_string(p).map_err(|e| format!("{}: {e}", p.display()))?;
         let m: Self = toml::from_str(&text).map_err(|e| format!("{}: {e}", p.display()))?;
         m.shows_no_key().map_err(|e| format!("{}: {e}", p.display()))?;
         Ok(m)
+    }
+
+    /// Ask the front of a network, or its light client, at `url` for its manifest. Whoever goes by it goes by that server's word on which network it is: compare the vault.
+    fn shown_at(url: &str) -> Result<Self, String> {
+        #[derive(Deserialize)]
+        struct Shown {
+            ok: NetworkManifest,
+        }
+        let r = ureq::get(&format!("{url}/manifest")).timeout(std::time::Duration::from_secs(60)).call().map_err(|e| e.to_string())?;
+        let m = r.into_json::<Shown>().map_err(|e| format!("{url}/manifest: {e}"))?.ok;
+        m.shows_no_key()?;
+        Ok(m.reached_at(url))
+    }
+
+    /// The same network for somebody who reaches it at `url` alone.
+    fn reached_at(self, url: &str) -> Self {
+        let members = self.members.into_iter().map(|e| MemberManifestEntry { endpoint: String::new(), ..e }).collect();
+        let mut producers = self.producers;
+        producers.iter_mut().flat_map(|p| &mut p.list).for_each(|e| e.endpoint.clear());
+        NetworkManifest { sequencer_url: url.into(), light_client_url: url.into(), public_url: Some(url.into()), layers_url: None, explorer_url: None, watchtower_urls: vec![], members, producers, ..self }
+    }
+
+    /// What strangers are shown: everything but where the nodes are inside. With it anybody checks the network's batches, and takes what is theirs out of its vault when its operator is gone.
+    pub fn for_strangers(&self) -> Self {
+        let url = self.public_url.clone().unwrap_or_else(|| self.light_client_url.clone());
+        self.clone().reached_at(&url)
     }
 
     /// Everybody reads a manifest, and wallets are given its L1 address.
@@ -312,6 +348,10 @@ impl NetworkManifest {
 
     pub fn finder_pubkey(&self) -> Result<[u8; 32], String> {
         decode_hex_exact("finder_pubkey_hex", &self.finder_pubkey_hex)
+    }
+
+    pub fn sealer(&self) -> Result<Option<[u8; 32]>, String> {
+        if self.sealer_pubkey_hex.is_empty() { Ok(None) } else { decode_hex_exact("sealer_pubkey_hex", &self.sealer_pubkey_hex).map(Some) }
     }
 
     /// Who holds `$DREGG` to stake from the start, and how much: the operator, or every producer.
@@ -427,6 +467,18 @@ impl NetworkManifest {
     /// The configuration by which the ledger runs Solana programs; `None` when the manifest names none.
     pub fn solana_chain(&self) -> Result<Option<Chain>, String> {
         chain_of(solana_key(&self.vault_address()?), &self.execution, self.bin_profile(), &self.programs)
+    }
+
+    /// That this program's studio is the network's. The programs are compiled from Rust, so another compiler makes another studio of the same sources.
+    pub fn has_our_studio(&self) -> Result<(), String> {
+        let ours = hex::encode(crate::names::studio().key.digest());
+        if self.studio_key_hex.is_empty() || self.studio_key_hex.trim().eq_ignore_ascii_case(&ours) {
+            return Ok(());
+        }
+        Err(format!(
+            "the network's studio is under the key {}, and this program's is {ours}: its RISC-V programs (rvlift/guests) were compiled from other sources or by another release of the toolchain",
+            self.studio_key_hex
+        ))
     }
 
     pub fn genesis_ledger(&self) -> Result<step::Ledger, String> {
@@ -629,7 +681,7 @@ fn default_gather_ms() -> u64 {
 impl RoleConfig {
     /// The same for a network whose vault is at `l1_rpc_url`: on a cluster its batches cost lamports, and strangers can ask for them.
     pub fn on_l1(self, l1_rpc_url: &str) -> Self {
-        let purse = (self.role == RoleKind::Sequencer && !crate::l1::is_local(l1_rpc_url)).then(PurseToml::default);
+        let purse = (self.role == RoleKind::Sequencer && !crate::l1::is_local(l1_rpc_url)).then(|| self.purse.unwrap_or_default());
         RoleConfig { purse, ..self }
     }
 
@@ -645,8 +697,49 @@ impl RoleConfig {
             fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
         }
         let text = toml::to_string_pretty(self).map_err(|e| format!("serialize role config: {e}"))?;
-        fs::write(p, text).map_err(|e| format!("{}: {e}", p.display()))
+        fs::write(p, text).map_err(|e| format!("{}: {e}", p.display()))?;
+        for_the_owner(p)
     }
+
+    /// The directories that a node of this configuration writes to while it runs: its own, and that of a key which it erases, or beside which it keeps what the key signed. Whatever starts
+    /// a node has to let it write there: [`crate::deploy`] makes the units by this, and [`Self::can_write`] looks before the node says anything.
+    pub fn writes(&self, m: &NetworkManifest) -> Vec<PathBuf> {
+        let key = match self.role {
+            // Erased when the first epoch is over, and before that the member does not sign the hand-over.
+            RoleKind::Committee => self.member_master_seed_file.as_ref(),
+            RoleKind::Sequencer if m.producers.is_some() => self.secret_key_file.as_ref(),
+            _ => None,
+        };
+        let beside = key.and_then(|k| k.parent()).filter(|p| !p.as_os_str().is_empty());
+        let mut all = vec![self.wal_dir.clone()];
+        all.extend(beside.map(Path::to_path_buf));
+        // An issuer's journal, and what its operator tells it to do.
+        all.extend(self.credentials.iter().map(|c| c.dir.clone()));
+        all
+    }
+
+    /// That it can write where [`Self::writes`] says. One that is not there yet is made by the node.
+    pub fn can_write(&self, m: &NetworkManifest) -> Result<(), String> {
+        self.writes(m).iter().filter(|d| d.exists()).try_for_each(|d| {
+            let path = std::ffi::CString::new(d.as_os_str().as_encoded_bytes()).map_err(|_| format!("{}: not a path", d.display()))?;
+            // SAFETY: `path` ends in a zero, and the call keeps nothing of it.
+            if unsafe { libc::access(path.as_ptr(), libc::W_OK | libc::X_OK) } == 0 {
+                return Ok(());
+            }
+            let e = std::io::Error::last_os_error();
+            Err(format!("{}: {e}: this node has to write there while it runs. In a systemd unit the directory belongs in ReadWritePaths", d.display()))
+        })
+    }
+}
+
+/// Nobody but its owner reads `p`: it has a secret in it.
+pub(crate) fn for_the_owner(p: &Path) -> Result<(), String> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        fs::set_permissions(p, fs::Permissions::from_mode(0o600)).map_err(|e| format!("{}: {e}", p.display()))?;
+    }
+    Ok(())
 }
 
 /// Bare-metal host assignment inside `cluster.toml` for `solana-squared deploy-systemd`.

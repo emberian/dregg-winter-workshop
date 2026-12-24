@@ -4,6 +4,7 @@ import SolanaLift.Vault.Stakers
 import SolanaLift.Vault.OutFrozen
 import SolanaLift.Vault.Written
 import SolanaLift.Vault.Consent
+import SolanaLift.Shown.Program
 
 /-!
 # The vault's program with every instruction that Lean has, for a node's L1
@@ -45,7 +46,9 @@ def joined (l : List Module) : Module :=
     ⟨all.functions ++ m.functions, (all.instructions.filter fun x => !(m.instructions.map (·.1)).contains x.1) ++ m.instructions⟩) ⟨[], []⟩
 
 def modules : List Module := [⟨[], Vault.handlers⟩, ⟨Stakers.functions, Stakers.instructions⟩, ⟨Out.parts, [(Life.opEscape, Out.escape), (Out.opUnmade, Out.unmade), (Out.opBelow, Out.below)]⟩,
-  ⟨[], Written.instructions⟩, ⟨[], Consent.instructions⟩]
+  ⟨[], Written.instructions⟩, ⟨[], Consent.instructions⟩, ⟨Shown.functions, Shown.instructions⟩]
+
+example : Shown.fBase = fHandlers := rfl
 
 def all : Module := joined modules
 

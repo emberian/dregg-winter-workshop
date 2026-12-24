@@ -12,13 +12,15 @@
 //!
 //! A receiver takes the digest from whoever it trusts to have derived the key, and never from the prover: a proof under another key is of another program. What it then
 //! knows is Lean's `RvLift.Arx.registered_received`: on some private input the guest halts with code 0 having written that output.
+//! `check` runs the receivers compiled from Lean, which `RvLift.Arx.hiding_received` is about, and says so; for a key with lookups or
+//! Keccak-f calls it runs the ones written in Rust, and says that.
 
 use std::process::ExitCode;
 
 use dsig_binfield::BinZkProfile;
 use dsig_binfield::pcs_plan::Destination;
 use dsig_field::rng::XofRng;
-use dsig_slab::slab_circuit::{LoadedSlabCircuit, SlabCircuitProof, prove_slab_circuit, verify_slab_circuit};
+use dsig_slab::slab_circuit::{LoadedSlabCircuit, Receivers, SlabCircuitProof, prove_slab_circuit, verify_slab_circuit_compiled};
 
 const USAGE: &str = "rv-proof key <guest.slcl>
 rv-proof prove <key directory> <witness directory> [--bits standard128|common128|everyday80] [--for <text>]
@@ -83,8 +85,13 @@ fn run(mut args: Vec<String>) -> Result<(), String> {
                 return Err(format!("another key than the registered one: {}", digest(&key)));
             }
             let proof = SlabCircuitProof::from_bytes(&read(proof)?).ok_or_else(|| format!("{proof} is no proof"))?;
-            verify_slab_circuit(&key, &public(&read(output)?), &context, profile, Destination::Offchain, &proof).map_err(|e| format!("refused: {e:?}"))?;
+            let ran = verify_slab_circuit_compiled(&key, &public(&read(output)?), &context, profile, Destination::Offchain, &proof)
+                .map_err(|e| format!("refused: {e:?}"))?;
             println!("good: on some input the program of this key wrote {output} and ended with 0");
+            println!("checked by the receivers {}", match ran {
+                Receivers::Lean => "compiled from Lean",
+                Receivers::Rust => "written in Rust: this key has lookups or Keccak-f calls, which have none compiled from Lean",
+            });
         }
         _ => return Err(USAGE.into()),
     }

@@ -144,7 +144,7 @@ fn member_seed(r: &Handoff, seat: u32, secret: &[u8; 32]) -> Hash {
     h.finalize().into()
 }
 
-fn file(dir: &Path, member: usize) -> PathBuf {
+pub(crate) fn file(dir: &Path, member: usize) -> PathBuf {
     dir.join(format!("member-{member}.reg"))
 }
 

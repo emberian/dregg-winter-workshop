@@ -28,7 +28,7 @@ const MAINNET: &str = "5eykt4UsFv8P8NJdTREpY1vzqKqZKvdpKuc147dw2N9d";
 const DECIMALS: u8 = 6;
 const MINT_LEN: usize = 82;
 const UNITS: u32 = 200_000;
-/// What the operator, the authority, the watchtower and each prover are brought up to: fees, and the rent of a batch's record or an answer to a lapsed lease.
+/// What the operator, the authority and the watchtower are brought up to: fees, and the rent of a batch's record or an answer to a lapsed lease. Whoever may have to settle a batch gets what that takes beside it.
 const PURSE: u64 = 200_000_000;
 
 fn token(accounts: Vec<AccountMeta>, data: Vec<u8>) -> Instruction {
@@ -86,7 +86,7 @@ fn words(path: &Path) -> Result<Vec<u64>, String> {
     if rest.is_empty() { Ok(w.iter().map(|w| u64::from_le_bytes(*w)).collect()) } else { Err(format!("{}: not whole words", path.display())) }
 }
 
-pub fn bootstrap(dir: &Path, funder: &Path, payer_lamports: u64) -> Result<(), String> {
+pub fn bootstrap(dir: &Path, funder: &Path, payer_lamports: u64, faucet_lamports: u64) -> Result<(), String> {
     let m = NetworkManifest::load(dir.join("network.toml"))?;
     // What the pool and the faucet begin with is deposited here, by the payer.
     let begins = m.genesis_pool.as_ref().map(|p| p.deposits()).transpose()?.unwrap_or_default();
@@ -112,20 +112,26 @@ pub fn bootstrap(dir: &Path, funder: &Path, payer_lamports: u64) -> Result<(), S
     let opened = l1.observe_vault().ok().map_or(0, |s| s.deposits_total_count);
     let first: u64 = begins.iter().skip(opened as usize).map(|d| d.1).sum();
 
+    // A prover settles when the sequencer is gone, and a producer its own batches.
+    let settles = PURSE + l1.needs_to_settle(&m.execution)?;
     let mut purses = vec![(payer.pubkey(), payer_lamports.checked_add(first).ok_or("more lamports than there are")?), (operator.pubkey(), PURSE), (authority.pubkey(), PURSE + l1.circuits_cost(&m)?), (Pubkey::new_from_array(m.finder_pubkey()?), PURSE)];
     for j in 0.. {
         let name = format!("prover-{j}.key");
         if !keys.join(&name).exists() {
             break;
         }
-        purses.push((key(&name)?.pubkey(), PURSE));
+        purses.push((key(&name)?.pubkey(), settles));
     }
     let producers: Vec<Keypair> = (1..m.producers.as_ref().map_or(0, |p| p.list.len())).map(|i| load_solana_keypair(keys.join(format!("producer-{i}.key")))).collect::<Result<_, _>>()?;
-    purses.extend(producers.iter().map(|k| (k.pubkey(), PURSE)));
+    purses.extend(producers.iter().map(|k| (k.pubkey(), settles)));
+    // What a faucet gives away, which `solana-squared faucet` pays under this key.
+    let faucet = key("faucet.key")?.pubkey();
+    purses.push((faucet, faucet_lamports));
     for (to, lamports) in purses {
         let paid = fund(&l1, &funder, &to, lamports).map_err(|e| format!("paying {to}: {e}"))?;
         println!("purse     {to} +{paid} lamports");
     }
+    println!("faucet    {faucet} has {} lamports", l1.balance(&faucet.to_bytes())?);
     make_token(&l1, &m, &keys, &authority)?;
     println!("token     {}", Pubkey::new_from_array(m.dregg_mint()?));
 

@@ -12,6 +12,7 @@ What a node answers. A wallet asks a light client, which answers reads itself an
 | Request | Front | Answer |
 |---|---|---|
 | `GET /network` | yes | What a client pins: `name`, `rpc` (Solana's), `sequencer`, `bridge` (the vault program), `vault`, `chain`, `instance`, `solana`, `programs`, `anchor`, `oneTime`. Also what it has: `names`, `studio`, `markets`, `agents`, `contracts`, `layers`, and `settledBy`, which is `proof` or `committee`. A node that does not say has it not. Where Solana runs beside the network, as at the Playground, `rpc` is an address of the operator's machine: ask that Solana through `POST /solana` |
+| `GET /manifest` | yes | The network's manifest: the vault, the committee with its registrations, the genesis ledger. Every command with `--manifest` or `--network` takes the front's address in place of a file, and `solana-squared manifest --manifest https://<host>/node --out network.toml` keeps a copy |
 | `GET /networks` | the front itself, without `/node` | The networks of the site: `[{at, network}]`, where `network` is the answer of `GET /network` there |
 | `GET /state` | yes | The last batch's header with its certificate and a sample of its data. With a pool also the notes' account, the pool, the offers that wait and the last clearing |
 | `GET /status` | yes | How the node stands: [fields](#status) |

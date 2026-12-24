@@ -775,7 +775,9 @@ pub struct VaultClient<R> {
     payer: Option<Arc<Keypair>>,
     /// Signs what only a staker may of its own stake.
     operator: Option<Arc<Keypair>>,
-    /// Keys of proofs sealed by the payer, by digest. Held while one is written, so that it is written once.
+    /// [`NetworkManifest::sealer`].
+    sealer: Option<Pubkey>,
+    /// Keys of proofs that are sealed, by digest. Held while one is written, so that it is written once.
     keys: Mutex<BTreeMap<[u8; 32], Pubkey>>,
 }
 
@@ -803,6 +805,7 @@ impl<R: L1Rpc> VaultClient<R> {
             finder_tokens: Pubkey::new_from_array(manifest.finder_tokens()?),
             payer,
             operator,
+            sealer: manifest.sealer()?.map(Pubkey::new_from_array),
             keys: Mutex::new(BTreeMap::new()),
         })
     }
@@ -1152,8 +1155,23 @@ impl<R: L1Rpc> VaultClient<R> {
         Ok(())
     }
 
-    /// The account of the sealed key, or rows of circuits, `vk_words`, written and frozen unless it is there. A key half written by a client that stopped is
-    /// written to its end.
+    /// What whoever settles a batch has to have: fees, and in a vault that checks proofs the rent of the largest check, which it has back afterwards.
+    pub fn needs_to_settle(&self, execution: &crate::config::L1ExecutionKind) -> Result<u64, String> {
+        let lent = if matches!(execution, crate::config::L1ExecutionKind::L1ZkProof { .. }) { self.rpc.rent_exempt_minimum(MOST_CHECK)? } else { 0 };
+        Ok(lent + SETTLING_FEES)
+    }
+
+    /// Whether the account that `by` sealed for `digest` is there and holds `payload`. L1 goes by the digest that it took when the account was frozen and not by whose it is; the bytes are looked at here
+    /// because whoever sealed it is somebody else.
+    fn sealed_by(&self, by: &Pubkey, digest: &[u8; 32], payload: &[u8]) -> Result<Option<Pubkey>, String> {
+        let at = self.pda(&[wire::VK_SEED, by.as_ref(), digest]);
+        let held = self.rpc.accounts(&[at])?.into_iter().next().flatten().filter(|a| a.owner == self.program_id);
+        let good = held.is_some_and(|a| a.data.get(wire::VK_PHASE) == Some(&wire::PHASE_FROZEN) && a.data.get(wire::VK_DIGEST..wire::VK_PHASE) == Some(&digest[..]) && a.data.get(wire::VK_HEADER_BYTES..) == Some(payload));
+        Ok(good.then_some(at))
+    }
+
+    /// The account of the sealed key, or rows of circuits, `vk_words`: the payer's own, or the one that the manifest's sealer has. Where neither is there it is written and frozen. A key half written by
+    /// a client that stopped is written to its end.
     pub fn seal_key(&self, vk_words: &[u64]) -> Result<Pubkey, String> {
         let payer = self.payer()?;
         let (payload, digest) = (sealed(vk_words), sealed_key_digest(vk_words));
@@ -1163,6 +1181,13 @@ impl<R: L1Rpc> VaultClient<R> {
         }
         let account = self.pda(&[wire::VK_SEED, payer.pubkey().as_ref(), &digest]);
         let head = self.rpc.data_prefix(&account, wire::VK_HEADER_BYTES)?.filter(|h| !h.is_empty());
+        if head.is_none()
+            && let Some(by) = self.sealer.filter(|k| *k != payer.pubkey())
+            && let Some(theirs) = self.sealed_by(&by, &digest, &payload)?
+        {
+            keys.insert(digest, theirs);
+            return Ok(theirs);
+        }
         let mut written = 0;
         match &head {
             Some(h) if h.get(wire::VK_PHASE) == Some(&wire::PHASE_FROZEN) => {
@@ -1682,6 +1707,11 @@ const LOOK_AGAIN: Duration = Duration::from_millis(100);
 const ASK_AFTER: Duration = Duration::from_secs(20);
 /// How long an account's least balance is taken to be what it was: the price of a byte changes a few times a year.
 const RENT_FOR: Duration = Duration::from_secs(600);
+
+/// Bytes that the account of a proof's check has at most: the public vault's batches have proofs of 238,000 bytes, and the check's own state is beside them.
+pub const MOST_CHECK: usize = 256 << 10;
+/// Fees of some batches in a row: one has cost 1,750,000 lamports at most.
+const SETTLING_FEES: u64 = 20_000_000;
 
 /// Names the file with the key of an RPC provider that wants one. `~/.helius-key` when it is not set.
 pub const PROVIDER_KEY_FILE: &str = "HELIUS_API_KEY_FILE";

@@ -65,7 +65,8 @@ and strategy (`rows_sequence`). No instance of `BatchCounted`, `hplan` or `hopen
   `FlatCCount.wordRows_counted`, for the wiring `FlatCCountWiring.wiring_counted`, for the multiplier
   `FlatCCountIntMul.intMul_counted` and for the hash prover `FlatCCountArx.arx_counted`: what is left
   to a caller is that its descriptor has the layout those name (`WordRowsRun`, `WiringRun`,
-  `IntMulRun`, `ArxRun`), which Rust writes.
+  `IntMulRun`, `ArxRun`), which Rust writes. `FlatCReceivers.receivers_sound` is `flat_sound`
+  with every run one of the four: `hplan` and `hopen` are what it still assumes.
 * `BatchCounted`. Its count is `ClaimBatchCRun.receive_sound` at the environment the runs'
   challenges fix (`T` the logical table `(decode w).logical W` of the committed `W`); the link is
   that `FlatCModel.batchRun` starts on the collected claims' values and points (it does, by

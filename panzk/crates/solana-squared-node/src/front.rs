@@ -14,6 +14,9 @@
 //! minute, since each batch costs the operator a proof, fees on L1 and one of the committee's keys. What is refused for one of these limits is not counted on the others. A look that many want at once is asked of the node once a
 //! second, and events come from one socket for all.
 //!
+//! **Slow senders.** What a body holds is counted before a byte of it is read: each address has [`BODIES`] at once, each /48 as many as [`NETWORK`] addresses, and all together have [`BYTES`]. An address that
+//! connects by itself has [`CONNECTIONS`]. So nobody keeps the others out by requests that never end, and no request makes this process larger than it may be.
+//!
 //! **Who asks.** The address is the connection's, or, of a connection from one of `behind`, the last that a proxy put into `X-Forwarded-For`. It is kept in
 //! memory for as long as its limits need it, and in no log.
 
@@ -127,6 +130,12 @@ const KEY: &str = "/names/key";
 const MOST_IMPROVEMENT: usize = 8 << 20;
 /// Improvements at once, of everybody.
 const IMPROVEMENTS: usize = 4;
+/// Bodies that one address may be sending at once, a browser having six connections to a host, and together of no more bytes than the largest that is taken.
+const BODIES: usize = 8;
+/// The bytes of all bodies that are being sent, or are here until the node has answered.
+const BYTES: usize = 256 << 20;
+/// Connections of one address that is not a proxy of ours.
+const CONNECTIONS: usize = 32;
 /// The largest answer of the node.
 const MOST_ANSWER: usize = 32 << 20;
 /// Requests at once, of everybody.
@@ -151,7 +160,7 @@ fn under<'a>(at: &str, path: &'a str) -> Option<&'a str> {
 fn looks(path: &str) -> bool {
     let tail = |head: &str| path.strip_prefix(head);
     let named = |s: &str| matches!(s.len(), 1..=16) && s.bytes().all(|c| c.is_ascii_hexdigit());
-    matches!(path, "/layers" | "/network" | "/state" | "/markets" | "/agents" | "/status" | "/next" | "/health" | "/faucet" | "/names" | "/names/whole" | "/names/tables" | "/studio" | "/studio/whole" | "/credentials" | "/credentials/tree" | "/credentials/sets")
+    matches!(path, "/layers" | "/network" | "/manifest" | "/state" | "/markets" | "/agents" | "/status" | "/next" | "/health" | "/faucet" | "/names" | "/names/whole" | "/names/tables" | "/studio" | "/studio/whole" | "/credentials" | "/credentials/tree" | "/credentials/sets")
         || crate::faucet::asked_for(path).is_some()
         || crate::explorer::asked(path)
         || tail("/studio/proof/").is_some_and(crate::studio_desk::is_process)
@@ -245,14 +254,25 @@ struct Known {
     all_keys: Option<Bucket>,
     all_queries: Option<Bucket>,
     sockets: HashMap<IpAddr, usize>,
+    /// Bodies that are being sent, by address and by network as in `each`, and the bytes set aside for all of them.
+    bodies: HashMap<(IpAddr, bool), (usize, usize)>,
+    bytes: usize,
+}
+
+/// When the last share of a bucket of kind `w` is back, so that nothing is lost by forgetting it.
+fn spent_until(w: What, b: &Bucket) -> Instant {
+    b.at + SPAN(w)
 }
 
 impl Known {
     fn admit(&mut self, l: &Limits, who: IpAddr, what: What, now: Instant) -> Result<(), &'static str> {
         if self.each.len() >= MOST_KNOWN {
             self.each.retain(|(_, _, w), b| now.duration_since(b.at) < SPAN(*w));
+            // Whoever comes is counted. Those go whose shares are soonest whole again, many at once, so that this is done once in many requests.
             if self.each.len() >= MOST_KNOWN {
-                return Err("too many ask at once: try again in a while");
+                let mut ends: Vec<Instant> = self.each.iter().map(|((_, _, w), b)| spent_until(*w, b)).collect();
+                let last = *ends.select_nth_unstable(MOST_KNOWN / 8).1;
+                self.each.retain(|(_, _, w), b| spent_until(*w, b) > last);
             }
         }
         let (most, no) = match what {
@@ -291,6 +311,51 @@ impl Known {
             self.each.get_mut(key).expect("looked at above").left -= 1.0;
         }
         Ok(())
+    }
+}
+
+impl Known {
+    /// Set `bytes` aside for a body that `who` is about to send.
+    fn open(&mut self, who: IpAddr, bytes: usize) -> Result<(), &'static str> {
+        let of = [Some(((who, false), 1)), network_of(who).map(|n| ((n, true), NETWORK as usize))];
+        let full = |(k, times): &((IpAddr, bool), usize)| self.bodies.get(k).is_some_and(|(n, b)| n + 1 > times * BODIES || b + bytes > times * MOST_IMPROVEMENT);
+        if of.iter().flatten().any(full) {
+            return Err("you are sending too much at once: wait until some of it is here");
+        }
+        if self.bytes + bytes > BYTES {
+            return Err("too much is being sent here: try again in a minute");
+        }
+        self.bytes += bytes;
+        for (k, _) in of.iter().flatten() {
+            let all = self.bodies.entry(*k).or_default();
+            *all = (all.0 + 1, all.1 + bytes);
+        }
+        Ok(())
+    }
+
+    fn shut(&mut self, who: IpAddr, bytes: usize) {
+        self.bytes -= bytes;
+        for k in [Some((who, false)), network_of(who).map(|n| (n, true))].into_iter().flatten() {
+            if let Some(all) = self.bodies.get_mut(&k) {
+                *all = (all.0 - 1, all.1 - bytes);
+                if all.0 == 0 {
+                    self.bodies.remove(&k);
+                }
+            }
+        }
+    }
+}
+
+/// The room of one body, for as long as it is here.
+struct Body {
+    front: Arc<Front>,
+    who: IpAddr,
+    bytes: usize,
+}
+
+impl Drop for Body {
+    fn drop(&mut self) {
+        self.front.known().shut(self.who, self.bytes);
     }
 }
 
@@ -422,16 +487,29 @@ impl Drop for Seat {
 }
 
 impl Front {
+    fn new(a: &Also, behind: &[IpAddr], http: reqwest::Client, stop: watch::Receiver<bool>) -> Self {
+        Front {
+            node: a.node.clone(),
+            faucet: a.faucet.clone(),
+            solana: a.solana.clone(),
+            explorer: a.explorer.clone(),
+            behind: behind.to_vec(),
+            limits: a.limits,
+            http,
+            known: Mutex::default(),
+            kept: Mutex::default(),
+            improving: Arc::new(Semaphore::new(IMPROVEMENTS)),
+            events: broadcast::channel(256).0,
+            stop,
+        }
+    }
+
     fn known(&self) -> std::sync::MutexGuard<'_, Known> {
         self.known.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     fn admit(&self, who: IpAddr, what: What) -> Result<(), Reply> {
-        self.known().admit(&self.limits, who, what, Instant::now()).map_err(|why| {
-            let mut r = refuse(StatusCode::TOO_MANY_REQUESTS, why);
-            r.headers_mut().insert(header::RETRY_AFTER, HeaderValue::from_static("10"));
-            r
-        })
+        self.known().admit(&self.limits, who, what, Instant::now()).map_err(busy)
     }
 
     fn base(&self, path: &str) -> &str {
@@ -515,19 +593,23 @@ impl Front {
                 Err(r) => r,
             },
             Method::POST if shows(path) || takes(path) => {
-                let (most, _seat) = if path.starts_with("/improve") || path == "/verifier/check" {
-                    let Ok(seat) = self.improving.clone().try_acquire_owned() else {
-                        return refuse(StatusCode::SERVICE_UNAVAILABLE, "others are sending improvements: try again in a minute");
-                    };
-                    (MOST_IMPROVEMENT, Some(seat))
-                } else {
-                    let most = match path {
-                        KEY => crate::names_desk::MOST_KEY,
-                        "/names/ask" => crate::names_desk::MOST_ASK,
-                        _ => MOST,
-                    };
-                    (most, None)
+                let improves = path.starts_with("/improve") || path == "/verifier/check";
+                let most = match path {
+                    _ if improves => MOST_IMPROVEMENT,
+                    KEY => crate::names_desk::MOST_KEY,
+                    "/names/ask" => crate::names_desk::MOST_ASK,
+                    _ => MOST,
                 };
+                // What a sender says of the length holds: hyper reads no more than that. Without it the body may be the longest.
+                let says = req.headers().get(header::CONTENT_LENGTH).map(|v| v.to_str().ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(usize::MAX));
+                let bytes = says.unwrap_or(most);
+                if bytes > most {
+                    return refuse(StatusCode::PAYLOAD_TOO_LARGE, "a body that is too large");
+                }
+                if let Err(why) = self.known().open(who, bytes) {
+                    return busy(why);
+                }
+                let _body = Body { front: self.clone(), who, bytes };
                 let body = match tokio::time::timeout(PATIENCE, Limited::new(req.into_body(), most).collect()).await {
                     Ok(Ok(b)) => b.to_bytes(),
                     Ok(Err(_)) => return refuse(StatusCode::PAYLOAD_TOO_LARGE, "a body that broke off, or is too large"),
@@ -545,6 +627,11 @@ impl Front {
                     p if p.starts_with("/pay/") => What::Solana,
                     "/faucet" => What::Faucet,
                     _ => What::Act,
+                };
+                // The sequencer works on one for seconds. Whoever still sends one keeps nobody from this.
+                let seat = improves.then(|| self.improving.clone().try_acquire_owned()).transpose();
+                let Ok(_seat) = seat else {
+                    return refuse(StatusCode::SERVICE_UNAVAILABLE, "others are sending improvements: try again in a minute");
                 };
                 // What is not taken here uses up nobody's share.
                 if let Err(why) = if matches!(what, What::Look | What::Solana | What::Key | What::Query) { Ok(()) } else { acts(path, &body) } {
@@ -618,6 +705,13 @@ impl Site {
     }
 }
 
+/// Too much is asked for now, and may be asked again.
+fn busy(why: &str) -> Reply {
+    let mut r = refuse(StatusCode::TOO_MANY_REQUESTS, why);
+    r.headers_mut().insert(header::RETRY_AFTER, HeaderValue::from_static("10"));
+    r
+}
+
 fn passed(status: StatusCode, b: Bytes) -> Reply {
     let mut r = reply(status, Vec::new(), true);
     *r.body_mut() = Full::new(b);
@@ -659,21 +753,53 @@ async fn relay(f: Arc<Front>) {
     }
 }
 
-/// Serve HTTP/1.1 on `listener` with `answer`, at most `most` connections at once.
-pub(crate) async fn listen<F>(listener: TcpListener, most: usize, answer: impl Fn(IpAddr, Request<Incoming>) -> F + Clone + Send + Sync + 'static)
+/// The connections of each address, of those that have a number of them.
+#[derive(Clone, Default)]
+struct Connected(Arc<Mutex<HashMap<IpAddr, usize>>>);
+
+struct Connection(Connected, IpAddr);
+
+impl Connected {
+    /// One more of `who`, unless it has `most`.
+    fn one(&self, who: IpAddr, most: usize) -> Option<Connection> {
+        let mut k = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let n = k.entry(who).or_default();
+        (*n < most).then(|| {
+            *n += 1;
+            Connection(self.clone(), who)
+        })
+    }
+}
+
+impl Drop for Connection {
+    fn drop(&mut self) {
+        let mut k = self.0.0.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(n) = k.get_mut(&self.1) {
+            *n -= 1;
+            if *n == 0 {
+                k.remove(&self.1);
+            }
+        }
+    }
+}
+
+/// Serve HTTP/1.1 on `listener` with `answer`, at most `most` connections at once, and of one address no more than `each` says; one over that is closed unanswered.
+async fn listen_to_each<F>(listener: TcpListener, most: usize, each: impl Fn(IpAddr) -> usize, answer: impl Fn(IpAddr, Request<Incoming>) -> F + Clone + Send + Sync + 'static)
 where
     F: Future<Output = Reply> + Send + 'static,
 {
-    let room = Arc::new(Semaphore::new(most));
+    let (room, connected) = (Arc::new(Semaphore::new(most)), Connected::default());
     loop {
         let permit: OwnedSemaphorePermit = room.clone().acquire_owned().await.expect("the semaphore stays open");
         let Ok((conn, from)) = listener.accept().await else {
             tokio::time::sleep(Duration::from_millis(20)).await;
             continue;
         };
+        let who = known_as(from.ip());
+        let Some(one) = connected.one(who, each(who)) else { continue };
         let (answer, from): (_, SocketAddr) = (answer.clone(), from);
         tokio::spawn(async move {
-            let _permit = permit;
+            let _held = (permit, one);
             let _ = conn.set_nodelay(true);
             let service = service_fn(move |req| {
                 let reply = answer(from.ip(), req);
@@ -685,6 +811,14 @@ where
             let _ = http.serve_connection(TokioIo::new(conn), service).with_upgrades().await;
         });
     }
+}
+
+/// The same for a process that only ours connect to.
+pub(crate) async fn listen<F>(listener: TcpListener, most: usize, answer: impl Fn(IpAddr, Request<Incoming>) -> F + Clone + Send + Sync + 'static)
+where
+    F: Future<Output = Reply> + Send + 'static,
+{
+    listen_to_each(listener, most, |_| usize::MAX, answer).await;
 }
 
 /// Serve until the process ends. It reads the web app, takes its address, gives up everything else ([`crate::confine`]), and only then listens to anybody.
@@ -719,20 +853,7 @@ pub fn run(c: FrontConfig) -> Result<(), String> {
     let http = reqwest::Client::builder().connect_timeout(Duration::from_secs(2)).no_proxy().build().map_err(|e| e.to_string())?;
     let sockets: usize = also.iter().map(|a| a.limits.all_sockets).sum();
     let networks = also.into_iter().map(|a| {
-        let front = Front {
-            node: a.node,
-            faucet: a.faucet,
-            solana: a.solana,
-            explorer: a.explorer,
-            behind: c.behind.clone(),
-            limits: a.limits,
-            http: http.clone(),
-            known: Mutex::default(),
-            kept: Mutex::default(),
-            improving: Arc::new(Semaphore::new(IMPROVEMENTS)),
-            events: broadcast::channel(256).0,
-            stop: stop.clone(),
-        };
+        let front = Front::new(&a, &c.behind, http.clone(), stop.clone());
         (a.at, Arc::new(front))
     });
     let site = Arc::new(Site { files, networks: networks.collect() });
@@ -741,7 +862,10 @@ pub fn run(c: FrontConfig) -> Result<(), String> {
         for (_, f) in &site.networks {
             tokio::spawn(relay(f.clone()));
         }
-        listen(listener, ROOM + sockets, move |from, req| site.clone().serve(from, req)).await;
+        // Everybody's connections come from a proxy of ours, if there is one, and the address that asks is known with the request.
+        let behind = c.behind.clone();
+        let each = move |who| if behind.iter().any(|b| known_as(*b) == who) { usize::MAX } else { CONNECTIONS };
+        listen_to_each(listener, ROOM + sockets, each, move |from, req| site.clone().serve(from, req)).await;
         Ok(())
     })
 }
@@ -776,7 +900,7 @@ mod tests {
     #[test]
     fn strangers_get_what_is_named_and_nothing_else() {
         let k = "ab".repeat(32);
-        for p in ["/network", "/state", "/status", "/next", "/faucet", "/names", "/names/whole", "/names/tables", "/names/letters/0", "/studio", "/studio/whole", &format!("/studio/proof/{}", "ab".repeat(50)), "/child/0", "/layers", "/layers/trips/0123456789abcdef", "/light/batch/0", &format!("/light/account/{k}")] {
+        for p in ["/network", "/manifest", "/state", "/status", "/next", "/faucet", "/names", "/names/whole", "/names/tables", "/names/letters/0", "/studio", "/studio/whole", &format!("/studio/proof/{}", "ab".repeat(50)), "/child/0", "/layers", "/layers/trips/0123456789abcdef", "/light/batch/0", &format!("/light/account/{k}")] {
             assert!(looks(p), "{p}");
         }
         for p in ["/child/", "/child/00", "/layers/", "/layers/trips/", "/layers/trips/zz", "/peer", "/rpc", "/names/", "/names/key", "/names/letters/x", "/studio/", "/studio/proof/", "/studio/proof/../names", "/metrics", "/ready", "/v1/prover/lease", "/ticket-keys", "/", "", "/network/", "//network", "/light/batch/", "/light/batch/-1", "/light/batch/1/../2", "/light/account/zz", &format!("/light/account/{k}/x")] {
@@ -856,6 +980,81 @@ mod tests {
         n.admit(&l, six(1, 0), What::Act, now).unwrap();
         k.admit(&l, ip(1), What::Act, now + Duration::from_secs(301)).unwrap();
         assert!(k.admit(&l, ip(1), What::Act, now + Duration::from_secs(302)).is_err());
+    }
+
+    /// An address that has asked little is answered, however many others have come: the table of addresses is kept small by forgetting those whose shares are soonest whole again.
+    #[test]
+    fn a_crowd_keeps_nobody_out() {
+        let (mut k, l, now) = (Known::default(), Limits { all_actions: u32::MAX, ..Limits::default() }, Instant::now());
+        let spent = IpAddr::from([9, 9, 9, 9]);
+        for _ in 0..l.faucet {
+            k.admit(&l, spent, What::Faucet, now).unwrap();
+        }
+        for n in 0..MOST_KNOWN as u32 + 5_000 {
+            k.admit(&l, IpAddr::from((0x0A00_0000 + n).to_be_bytes()), What::Look, now).unwrap();
+            assert!(k.each.len() <= MOST_KNOWN);
+        }
+        k.admit(&l, IpAddr::from([8, 8, 8, 8]), What::Act, now).unwrap();
+        assert!(k.admit(&l, spent, What::Faucet, now).is_err(), "a crowd of looks gives nobody a new day at the faucet");
+    }
+
+    /// Whoever sends slowly, or says that much will come, has its own share of the room and no more; and what it had is there again when it ends.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn slow_senders_leave_room_for_the_others() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        let ours = IpAddr::from([127, 0, 0, 1]);
+        // Nobody listens there: a request that is let through is answered with 502.
+        let a = Also { at: String::new(), node: "http://127.0.0.1:9".into(), faucet: None, solana: None, explorer: None, limits: Limits::default() };
+        let (_running, stop) = watch::channel(false);
+        let front = Arc::new(Front::new(&a, &[ours], reqwest::Client::builder().no_proxy().build().unwrap(), stop));
+        let site = Arc::new(Site { files: HashMap::new(), networks: vec![(String::new(), front.clone())] });
+        let listener = TcpListener::bind((ours, 0)).await.unwrap();
+        let at = listener.local_addr().unwrap();
+        tokio::spawn(listen_to_each(listener, 64, |_| usize::MAX, move |from, req| site.clone().serve(from, req)));
+        let send = async |who: &str, path: &str, says: usize, body: &str| {
+            let mut c = TcpStream::connect(at).await.unwrap();
+            c.write_all(format!("POST /node{path} HTTP/1.1\r\nHost: x\r\nX-Forwarded-For: {who}\r\nContent-Length: {says}\r\n\r\n{body}").as_bytes()).await.unwrap();
+            c
+        };
+        let status = async |mut c: TcpStream| {
+            let mut b = [0; 12];
+            tokio::time::timeout(Duration::from_secs(20), c.read_exact(&mut b)).await.expect("an answer").unwrap();
+            String::from_utf8_lossy(&b[9..]).to_string()
+        };
+        let mut slow = vec![];
+        for _ in 0..BODIES {
+            slow.push(send("1.1.1.1", "/quote", 100, "{").await);
+        }
+        while front.known().bodies.get(&(IpAddr::from([1, 1, 1, 1]), false)).is_none_or(|b| b.0 < BODIES) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(status(send("1.1.1.1", "/quote", 2, "{}").await).await, "429");
+        assert_eq!(status(send("2.2.2.2", "/quote", 2, "{}").await).await, "502");
+        // Four that never send their improvement do not shut that way for a fifth.
+        for n in 0..IMPROVEMENTS {
+            slow.push(send(&format!("3.3.3.{n}"), "/improve", MOST_IMPROVEMENT, "{").await);
+        }
+        while front.known().bytes < IMPROVEMENTS * MOST_IMPROVEMENT {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let bounty = r#"{"kind":"bounty_improve"}"#;
+        assert_eq!(status(send("4.4.4.4", "/improve", bounty.len(), bounty).await).await, "502");
+        assert_eq!(status(send("5.5.5.5", "/quote", MOST + 1, "{").await).await, "413");
+        drop(slow);
+        while front.known().bytes > 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(status(send("1.1.1.1", "/quote", 2, "{}").await).await, "502");
+        assert!(front.known().bodies.is_empty());
+    }
+
+    #[test]
+    fn an_address_has_so_many_connections() {
+        let (c, who) = (Connected::default(), IpAddr::from([1, 1, 1, 1]));
+        let mut held: Vec<Connection> = (0..CONNECTIONS).map(|_| c.one(who, CONNECTIONS).unwrap()).collect();
+        assert!(c.one(who, CONNECTIONS).is_none() && c.one(IpAddr::from([2, 2, 2, 2]), CONNECTIONS).is_some());
+        held.pop();
+        assert!(c.one(who, CONNECTIONS).is_some());
     }
 
     /// One address that asks as fast as it may is done long before the day's calls of all are, and the others go on.

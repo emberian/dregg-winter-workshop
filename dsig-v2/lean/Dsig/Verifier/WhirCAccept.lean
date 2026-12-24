@@ -426,11 +426,11 @@ def roundsTok (c0 w0 ra fb n : UInt64) (t : Tok F Dg S) : Tok F Dg S :=
 
 /-- The token holds, after `pre`, the drawn elements, the sum-check challenges and the final
 coefficients, and ends with the claim and the weights' sum; its words hold the drawn words after
-`wpre`, fewer than `cap` in all. -/
+`wpre`, fewer than `cap` in all, with a digest beside each. -/
 def Laid (pre : List F) (wpre : List UInt64) (t : Tok F Dg S) (σ wacc : F) : Prop :=
   ∃ (xs : List F) (ys : List UInt64),
     t.s = pre ++ E ++ rAllOf words E ++ finOf W words pf ++ xs ++ [σ, wacc]
-    ∧ t.ws = wpre ++ Wd ++ ys ∧ t.ws.length < cap
+    ∧ t.ws = wpre ++ Wd ++ ys ∧ t.ws.length < cap ∧ t.ds.length = t.ws.length
 
 theorem dead_iff (t : Tok F Dg S) : dead (H := V W words claims pf) t = true ↔ t.err ≠ 0 := by
   show (t.err != 0) = true ↔ _
@@ -480,6 +480,8 @@ theorem rounds_inv (hW : EmbHom W)
       (roundsTok W words claims pf c0 w0 ra fb (UInt64.ofNat n) t3).err = 0 →
       ∃ σ wacc, Laid W words pf E Wd pre wpre (roundsTok W words claims pf c0 w0 ra fb (UInt64.ofNat n) t3) σ wacc
         ∧ (1 ≤ n → (roundsTok W words claims pf c0 w0 ra fb (UInt64.ofNat n) t3).s.length < cap)
+        ∧ (∀ i, i < n → wholeB W words claims pf i = true →
+            OpenBindsAt W words pf (UInt64.ofNat i) (fun j => (qsOf words Wd i).getD j 0) (qsOf words Wd i).length)
         ∧ ∀ g maskW, OpensTo W words claims pf E Wd g maskW → RoundsInv W words claims pf E Wd g maskW n σ wacc := by
   obtain ⟨_, hr54, _, _, _, _, _, _, _, _, hrd, _⟩ := wordsOk_nat W words claims pf hw
   intro n
@@ -487,7 +489,7 @@ theorem rounds_inv (hW : EmbHom W)
   | zero =>
     intro _ _
     rw [roundsTok_zero]
-    exact ⟨σ0, w0', hlaid, fun h => absurd h (by omega), hinv0⟩
+    exact ⟨σ0, w0', hlaid, fun h => absurd h (by omega), fun i hi => absurd hi (Nat.not_lt_zero _), hinv0⟩
   | succ n ih =>
     intro hn hl
     rw [roundsTok_succ W words claims pf c0 w0 ra fb t3 n (by omega)] at hl ⊢
@@ -497,7 +499,7 @@ theorem rounds_inv (hW : EmbHom W)
       exact absurd hl ((dead_iff W words claims pf tn).mp hd)
     · rw [ite_eq_right hd] at hl ⊢
       have htl : tn.err = 0 := Classical.byContradiction fun h => hd ((dead_iff W words claims pf tn).mpr h)
-      obtain ⟨σ, wacc, ⟨xs, ys, hs, hws, hwc⟩, _, hinv⟩ := ih (by omega) htl
+      obtain ⟨σ, wacc, ⟨xs, ys, hs, hws, hwc, hda⟩, _, hob, hinv⟩ := ih (by omega) htl
       have hin : ((0 : UInt64) + UInt64.ofNat n).toNat = n := toNat_zero_add_ofNat n (by omega)
       have hkd := (hrd n (by omega)).2.1
       by_cases hwb : wholeB W words claims pf n = true
@@ -510,11 +512,18 @@ theorem rounds_inv (hW : EmbHom W)
           · exact Or.inl (by rw [hin]; exact h)
           · subst h; exact Or.inr (Or.inl (by simp))
           · exact Or.inr (Or.inr h)
-        obtain ⟨_, hpw, xs', σ', w', ys', hs', hws', hwc', hsc', hbr⟩ :=
+        obtain ⟨_, hpw, hbd, xs', σ', w', ys', hs', hws', hwc', hsc', hbr⟩ :=
           rnd_roundCheck W words claims pf E Wd hW hw c0 w0 ra fb (0 + UInt64.ofNat n) tn pre xs wpre ys σ wacc
             hE hWd hs hws hwc hc0 hw0 hra hfb (by rw [hin]; omega) hwhole hl
         rw [hin] at hpw hbr
-        refine ⟨σ', w', ⟨xs', ys', hs', hws', hwc'⟩, fun _ => hsc', fun g maskW hopen => ?_⟩
+        obtain ⟨hob1, hda'⟩ := hbd hda
+        rw [UInt64.zero_add, mrk_ofNat_toNat n (by omega)] at hob1
+        refine ⟨σ', w', ⟨xs', ys', hs', hws', hwc', hda'⟩, fun _ => hsc', fun i hi hwi => ?_, fun g maskW hopen => ?_⟩
+        · by_cases hin' : i < n
+          · exact hob i hin' hwi
+          · have : i = n := by omega
+            subst this
+            exact hob1
         have hopen' : OpensWhole W words pf Wd (g n) maskW n := by
           have h := hopen n (by omega)
           rw [ite_eq_left hwb] at h
@@ -536,11 +545,17 @@ theorem rounds_inv (hW : EmbHom W)
           have h' := congrArg UInt64.toNat h
           rw [hin] at h'
           exact hnw.2.1 h'
-        obtain ⟨hpw, xs', ys', hs', hws', hwc', hsc'⟩ :=
+        obtain ⟨hpw, xs', ys', hs', hws', hwc', hsc', hda'⟩ :=
           rnd_roundCheck_cmp W words claims pf E Wd hw c0 w0 ra fb (0 + UInt64.ofNat n) tn pre xs wpre ys σ wacc
             hE hWd hs hws hwc hc0 hw0 hra hfb (by rw [hin]; omega) (by rw [hin]; exact hnw.1) hi0 hnw.2.2 hl
         rw [hin] at hpw hs'
-        refine ⟨_, _, ⟨xs', ys', hs', hws', hwc'⟩, fun _ => hsc', fun g maskW hopen => ?_⟩
+        refine ⟨_, _, ⟨xs', ys', hs', hws', hwc', hda' hda⟩, fun _ => hsc', fun i hi hwi => ?_,
+          fun g maskW hopen => ?_⟩
+        · by_cases hin' : i < n
+          · exact hob i hin' hwi
+          · have : i = n := by omega
+            subst this
+            exact absurd hwi hwb
         have hopen' : OpensCmp W words claims pf E Wd (g n) n := by
           have h := hopen n (by omega)
           rw [ite_eq_right hwb] at h
@@ -646,11 +661,14 @@ theorem checks_accepts (hW : EmbHom W)
     (h2 : (add one one : F) ≠ zero)
     (tc : Tok F Dg S) (pre : List F) (wpre : List UInt64)
     (hs : tc.s = pre ++ E) (hws : tc.ws = wpre ++ Wd) (hscap : pre.length < cap) (hwcap : tc.ws.length < cap)
+    (hds : tc.ds.length = tc.ws.length)
     (hE : E.length = od0 words + 1 + ((List.range (nR words)).map (coinsN words)).sum)
     (hWd : Wd.length = ((List.range (nR words)).map fun j => grindsN words + tN words j).sum)
-    (hl : (checks (H := V W words claims pf) (UInt64.ofNat pre.length) (UInt64.ofNat wpre.length) tc).err = 0)
-    (g : Nat → Nat → F) (maskW : Nat → F) (hopen : OpensTo W words claims pf E Wd g maskW) :
-    Whir.whirVerifyAt (paramsW W words claims pf) ⟨g 0, maskW, claims⟩ (trOf W words pf E Wd g) = true := by
+    (hl : (checks (H := V W words claims pf) (UInt64.ofNat pre.length) (UInt64.ofNat wpre.length) tc).err = 0) :
+    (∀ i, i < nR words → wholeB W words claims pf i = true →
+      OpenBindsAt W words pf (UInt64.ofNat i) (fun j => (qsOf words Wd i).getD j 0) (qsOf words Wd i).length)
+    ∧ ∀ (g : Nat → Nat → F) (maskW : Nat → F), OpensTo W words claims pf E Wd g maskW →
+      Whir.whirVerifyAt (paramsW W words claims pf) ⟨g 0, maskW, claims⟩ (trOf W words pf E Wd g) = true := by
   obtain ⟨hr1, hr54, hnm, hm64, hfv16, hfd1, _, _, hod, _, hrd, hoff⟩ := wordsOk_nat W words claims pf hw
   have hc : cap < 2 ^ 33 := by decide
   obtain ⟨h4l, h4e⟩ := checks_unfold W words claims pf _ _ tc hl
@@ -742,12 +760,19 @@ theorem checks_accepts (hW : EmbHom W)
         = (chk2 W words claims pf (UInt64.ofNat pre.length) tc).ws := hp3.ws
     have hs3 : (chk3 W words claims pf (UInt64.ofNat pre.length) tc).s
         = (chk2 W words claims pf (UInt64.ofNat pre.length) tc).s ++ (xs ++ [c, _, _]) := hp3.s
-    refine ⟨xs ++ [c], [], ?_, ?_, ?_⟩
+    refine ⟨xs ++ [c], [], ?_, ?_, ?_, ?_⟩
     · rw [hs3, hs2]
       simp only [List.append_assoc, List.cons_append, List.nil_append]
     · rw [hws3, hws2, hws1, hws, List.append_nil]
     · rw [hws3, hws2, hws1]
       exact hwcap
+    · have e3 : (chk3 W words claims pf (UInt64.ofNat pre.length) tc).ds
+          = (chk2 W words claims pf (UInt64.ofNat pre.length) tc).ds := hp3.ds
+      have e2 : (chk2 W words claims pf (UInt64.ofNat pre.length) tc).ds
+          = (chk1 W words claims pf (UInt64.ofNat pre.length) tc).ds := hp2.ds
+      have e1 : (chk1 W words claims pf (UInt64.ofNat pre.length) tc).ds = tc.ds := hp1.ds
+      rw [e3, e2, e1, hws3, hws2, hws1]
+      exact hds
   have hinv0 : ∀ g maskW, OpensTo W words claims pf E Wd g maskW →
       RoundsInv W words claims pf E Wd g maskW 0
         (Whir.combine one (E.getD (od0 words) zero)
@@ -778,7 +803,7 @@ theorem checks_accepts (hW : EmbHom W)
     · intro _; rw [hst]; rfl
     · intro h; omega
   -- the rounds
-  obtain ⟨σ, wacc, ⟨xs4, ys4, hs4, _, _⟩, hsc4, hinv⟩ :=
+  obtain ⟨σ, wacc, ⟨xs4, ys4, hs4, _, _, _⟩, hsc4, hbind, hinv⟩ :=
     rounds_inv W words claims pf E Wd hW hw h2 (UInt64.ofNat pre.length) (UInt64.ofNat wpre.length)
       (Ops.len (H := V W words claims pf) tc)
       (Ops.len (H := V W words claims pf) (chk1 W words claims pf (UInt64.ofNat pre.length) tc)) pre wpre
@@ -789,6 +814,7 @@ theorem checks_accepts (hW : EmbHom W)
   have ht2 := rnd_top_two W words claims pf _ (pre ++ E ++ rAllOf words E ++ finOf W words pf ++ xs4) σ wacc
     hs4 (hsc4 hr1)
   rw [ht1, ht2] at h4e
+  refine ⟨hbind, fun g maskW hopen => ?_⟩
   -- the last check
   have inv := hinv g maskW hopen
   unfold Whir.whirVerifyAt
@@ -811,19 +837,21 @@ base field on words is a subfield through `emb`, claims that fit in memory, and 
 have room: when `verifyC` ends live at the model instance, with `E` and `Wd` the elements and words
 its transcript's replay drew, the protocol's verifier `whirVerifyAt` accepts, on the parameters the
 statement's words name and the claims, the run of the proof's messages and those coins, for every
-choice of round words that the proof's openings are values of.
-
-The field has odd characteristic. What an accepted opening says of a
-committed word, beyond the values it holds, is not part of this statement. -/
+choice of round words that the proof's openings are values of; and, when the token's digest list
+is beside its word list, every round whose leaves are opened whole binds its opened leaves to the
+round's root (`OpenBindsAt`: they are the leaves at the fiber indices of any tree under that root,
+or the node hash collides among named pairs). The field has odd characteristic. -/
 theorem verifyC_accepts (hW : EmbHom W)
     (hK : claims.length < 2 ^ 64) (hpt : ∀ cl ∈ claims, cl.1.length < 2 ^ 64)
     (h2 : (add one one : F) ≠ zero)
-    (t₀ : Tok F Dg S) (hscap : t₀.s.length < cap)
+    (t₀ : Tok F Dg S) (hscap : t₀.s.length < cap) (hdsc : t₀.ds.length = t₀.ws.length)
     (hwcap : t₀.ws.length + ((List.range (nR words)).map fun j => grindsN words + tN words j).sum < cap)
     (hl : (verifyC (H := V W words claims pf) t₀).err = 0) :
     ∃ (E : List F) (Wd : List UInt64),
       (coins (H := V W words claims pf) t₀).s = t₀.s ++ E
       ∧ (coins (H := V W words claims pf) t₀).ws = t₀.ws ++ Wd
+      ∧ (∀ i, i < nR words → wholeB W words claims pf i = true →
+          OpenBindsAt W words pf (UInt64.ofNat i) (fun j => (qsOf words Wd i).getD j 0) (qsOf words Wd i).length)
       ∧ ∀ (g : Nat → Nat → F) (maskW : Nat → F), OpensTo W words claims pf E Wd g maskW →
           Whir.whirVerifyAt (paramsW W words claims pf) ⟨g 0, maskW, claims⟩ (trOf W words pf E Wd g) = true := by
   unfold verifyC at hl
@@ -848,10 +876,11 @@ theorem verifyC_accepts (hW : EmbHom W)
   have hl' : (checks (H := V W words claims pf) (UInt64.ofNat t₀.s.length) (UInt64.ofNat t₀.ws.length)
       (coins (H := V W words claims pf) t₀)).err = 0 := hl
   have hcl2 := checks_live W words claims pf hw _ _ _ hl'
-  obtain ⟨_, E, Wd, Zd, hs, hws, _, _, hE, hWd⟩ := coins_shape W words claims pf hw t₀ hcl2
-  refine ⟨E, Wd, hs, hws, fun g maskW hopen => ?_⟩
-  exact checks_accepts W words claims pf E Wd hW hw hcl hK hpt h2 _ t₀.s t₀.ws hs hws hscap
-    (by rw [hws, List.length_append, hWd]; exact hwcap) hE hWd hl' g maskW hopen
+  obtain ⟨_, E, Wd, Zd, hs, hws, hdz, hzl, hE, hWd⟩ := coins_shape W words claims pf hw t₀ hcl2
+  have hc := checks_accepts W words claims pf E Wd hW hw hcl hK hpt h2 _ t₀.s t₀.ws hs hws hscap
+    (by rw [hws, List.length_append, hWd]; exact hwcap)
+    (by rw [hdz, hws, List.length_append, List.length_append, hzl, hdsc]) hE hWd hl'
+  exact ⟨E, Wd, hs, hws, hc.1, hc.2⟩
 
 end model
 

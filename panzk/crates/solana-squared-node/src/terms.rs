@@ -81,6 +81,13 @@ pub struct Terms {
 }
 
 const STEPS: &str = "steps";
+/// Where they are in a node's own directory.
+pub const DIR: &str = "terms";
+
+/// Whether the entries in `dir` go past the manifest's. It only looks.
+pub fn has_steps(dir: &Path) -> bool {
+    dir.join(STEPS).exists()
+}
 
 impl Terms {
     pub fn open(dir: &Path, anchor: Handoff, members: Vec<[u8; 32]>) -> Result<Self, String> {

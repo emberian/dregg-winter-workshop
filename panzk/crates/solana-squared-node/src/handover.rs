@@ -66,6 +66,12 @@ impl Closed {
     }
 }
 
+/// Whether a member whose own directory is `dir` still needs the seed that its configuration names: that of the first epoch, whose roster is `first`. It needs none once it has given its word that this epoch
+/// is over, or knows the entry after it by a quorum's signatures. It only looks, so the node may be running.
+pub fn needs_seed(dir: &Path, first: &Handoff) -> bool {
+    !dir.join("closed").join(Closed::name(first)).exists() && !crate::terms::has_steps(&dir.join(crate::terms::DIR))
+}
+
 /// What a vault on L1 has: its committee, how many batches have settled, and the digest of the last.
 #[derive(Clone, Copy)]
 pub(crate) struct Above {
