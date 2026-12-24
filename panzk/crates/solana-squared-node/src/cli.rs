@@ -94,7 +94,7 @@ pub enum Commands {
         /// Slots of L1 in one of the ledger's. A block must reach every producer within four of the ledger's slots, its proof made and checked.
         #[arg(long, default_value_t = SLOT_LEN)]
         slot_len: u64,
-        /// Batches of an epoch: the committee makes keys for so many, and then hands over to itself with new ones.
+        /// Batches of an epoch: the committee makes keys for so many, and then hands over to itself with new ones. With many producers it bounds nothing.
         #[arg(long, default_value_t = MAX_SEQS)]
         max_seqs: u64,
         /// Batches of the first epoch, if it is to have another number of them.
@@ -444,11 +444,11 @@ pub enum Profile {
 impl Profile {
     /// `o` as this network has it. Of the four stakes any one may be away: the others are more than two thirds. A slot of the ledger is one of L1's, so
     /// there is a block about every 16 seconds, and it has 1.6 seconds to reach the others, who are on this machine. Five seats leave each producer one key to sealed orders,
-    /// and three of the four open them. The network has keys for 1,024 batches, four and a half hours.
+    /// and three of the four open them. The seats have keys for 256 batches with such orders, and none is taken after those.
     fn of(self, o: LocalnetOptions) -> LocalnetOptions {
         match self {
             Profile::OneSequencer => o,
-            Profile::Samasika => LocalnetOptions { producers: vec![30, 25, 25, 20], slot_orders: true, seats: 5, slot_len: 1, max_seqs: 1_024, ..o },
+            Profile::Samasika => LocalnetOptions { producers: vec![30, 25, 25, 20], slot_orders: true, seats: 5, slot_len: 1, ..o },
         }
     }
 }

@@ -619,6 +619,7 @@ solana-markets	path:dreggference/web/wallet-ext/wallet-wasm	test:claims	-	-	ligh
 solana-markets	path:dreggference/web/wallet-ext/wallet-wasm	test:wallet	-	an_order_of_the_hall limits_and_offers a_cleared_batch	light	-	-
 zerocheck-passes	dsig-slab	lib	-	word_ops::tests::rounds_made word_ops::tests::rows_made	light	-	-
 ssq-standing	solana-squared-node	test:samasika_consensus	-	standing::the_nodes_say	light	-	--nocapture
+ssq-node	solana-squared-node	test:samasika_consensus	-	the_chain_goes_on_past	light	-	--nocapture
 ssq-standing	solana-squared-node	test:multi_node_e2e	-	producers::one_command_starts	heavy	-	--nocapture --test-threads=1
 ssq-standing	solana-squared-node	lib	-	core::standing:: a_localnet_has_the_producers	light	-	-
 fold129	dsig-sheetpan	example:fold129	-	five_steps_fold_into_one_receipt	light	-	-

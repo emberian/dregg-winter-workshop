@@ -108,7 +108,7 @@ target/release/solana-squared localnet up --profile samasika --dir net4 \
   --program dsig-v2/crates/solana-squared-sbf/target/deploy/solana_squared_sbf.so
 ```
 
-It makes a block about every 16 seconds and has keys for 1,024 batches. `--producers 40,25,20,10,5` starts one with other stakes, in units of the least bond. `keygen` takes the same and makes the keys alone, to run on machines of your choice:
+It makes a block about every 16 seconds. Its members have keys for sealed orders for [256 batches](consensus.md#sealed-orders). `--producers 40,25,20,10,5` starts one with other stakes, in units of the least bond. `keygen` takes the same and makes the keys alone, to run on machines of your choice:
 
 ```sh
 target/release/solana-squared keygen --out-dir net5 --producers 40,25,20,10,5

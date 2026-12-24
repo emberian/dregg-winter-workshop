@@ -154,7 +154,8 @@ pub struct NetworkManifest {
     pub wind_slots: u64,
     pub ticket_bits: u8,
     pub max_rounds: u8,
-    /// Batches of an epoch: a committee has keys for so many, and hands over to the next ([`crate::terms`]).
+    /// Batches of an epoch: a committee has keys for so many, and hands over to the next ([`crate::terms`]). With many producers no ticket is reserved and no committee hands over,
+    /// so it bounds nothing ([`Self::shares`]).
     pub max_seqs_per_epoch: u64,
     /// Those of the first epoch, if it has another number of them.
     #[serde(default)]

@@ -472,7 +472,7 @@ impl Common {
 
     /// Whether batch `seq` is for the committee that this node goes by now.
     fn numbered(&self, seq: u64) -> bool {
-        if self.terms.is_none() { seq < self.manifest.max_seqs_per_epoch } else { self.env.shares.epoch_of(seq) == self.com.roster.epoch }
+        self.env.shares.epoch_of(seq) == self.com.roster.epoch
     }
 
     /// The committee of `epoch`, if it is this one or the last.

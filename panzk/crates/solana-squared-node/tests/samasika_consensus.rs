@@ -1285,6 +1285,15 @@ fn the_stake_certifies_blocks() {
     assert!(s.alerts.is_empty() && s.acts.iter().all(|a| !a.1.starts_with("Slash")), "{:?}", s.alerts);
 }
 
+/// `max_seqs` is how many batches a committee that hands over has keys for. Producers have no such committee, and their chain goes on past it and settles.
+#[test]
+fn the_chain_goes_on_past_the_numbers_of_an_epoch() {
+    let mut s = Sim::of(2);
+    s.until("batches past the second", 200_000, |s| s.settled() >= 5 && s.agree());
+    check_chain(&s);
+    assert!(s.alerts.is_empty(), "{:?}", s.alerts);
+}
+
 /// A quorum is away while many slots are won, and whoever has seen the blocks goes down and comes back, one after another and then all at once. The chain is on their disks, and the quorum that is
 /// back locks all of it.
 #[test]

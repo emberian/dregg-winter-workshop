@@ -525,7 +525,8 @@ sealed to a round, over the batch before: 2.3 kB beside what it holds for four m
 nonce: the order's, and that with the price of the batch's key set. The ledger takes the second when nothing makes the ciphertext, so the order that was spoiled pays for the bytes that show
 it, and it costs the others nothing. With many producers the keys are of equal seats, shared out by stake
 (`--seats`, `slots::Seating`): as many open an order as every quorum has, and no third of the stake has them. The seats are those of the stakes at the start. When the stakes have moved so far that this is
-no longer so, the network takes no such orders until its members register keys for new seats, which is not built. Two things to know. An order that was sent, and that the batch of its round leaves out, is opened by the batch's keys all the same: a ticket's own key
+no longer so, the network takes no such orders until its members register keys for new seats, which is not built. Nor are more keys for the same seats: each has 256 (`slot_encrypt::EPOCH_SLOTS`), one for each batch
+with such an order in it, and after those the network takes none. Two things to know. An order that was sent, and that the batch of its round leaves out, is opened by the batch's keys all the same: a ticket's own key
 keeps such an order shut. And with fewer than 85 members, one honest member's key for the locked batch may by chance fit an order sealed to a round that failed
 (`sealed_across_rounds` in `/status` is false); at four members it takes two such chances, about one in 90,000 a failed round.
 
