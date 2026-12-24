@@ -1,8 +1,7 @@
+-- SPDX-License-Identifier: AGPL-3.0-or-later
 import PanZk.Zkvm.SolanaSquaredFold
 
-/-! `ssq-fold-emit <dir> <k>`: `PanZk.Zkvm.SolanaSquared.Fold.emit`, the fold of `k` batches of the room whose shape is in `dir`. -/
+/-! `ssq-fold-emit <dir> <children> [<keys>]`: `PanZk.Zkvm.SolanaSquared.Fold.main`, the fold of batches and folds, and with the hash of
+its keys the root. -/
 
-def main (args : List String) : IO Unit := do
-  let [dir, k] := args | throw (IO.userError "expected the directory of a room's shape and the number of children")
-  let some k := k.toNat? | throw (IO.userError s!"{k} is not a number of children")
-  PanZk.Zkvm.SolanaSquared.Fold.emit dir k
+def main (args : List String) : IO Unit := PanZk.Zkvm.SolanaSquared.Fold.main args

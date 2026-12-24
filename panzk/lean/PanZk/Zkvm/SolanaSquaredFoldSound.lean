@@ -1,7 +1,7 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
 import PanZk.Zkvm.SolanaSquaredFold
 import PanZk.Zkvm.SolanaSquaredBook.BatchSpan
-import PanZk.Zkvm.FpPcsLinkSound
+import PanZk.Zkvm.TransparentMachineIs
 import Dsig.Tactics.StdAxioms
 
 /-!
@@ -19,10 +19,12 @@ statement (`Sound.settles_with_claims`, `BatchSpan.span_settles_on_l1`) is prove
 `folded_is_run`: the same of a tree of folds of any depth whose leaves are batches, by induction on the tree. A fold of folds
 states what the span of all the batches under it states.
 
-Both are of the hash: they hold unless two blocks that were hashed collide (`Broken`). What they take as given of a child is
-that its statement is a run's, which is what the soundness of the child's proof gives; the fold's run gives `Kids`, and of
-each child a record of its verifier that derives in the verifier's own book (`fold_sound`, of a book that passes the
-decidable `foldChecked`).
+`proved_is_run`: the same of a tree of runs of the emitted book (`foldBook`), each of which was over the children below it.
+
+All are of the hash: they hold unless two blocks that were hashed collide (`Broken`). What they take as given of a child is
+that its statement is a run's, which is what the soundness of the child's proof gives; the fold's run gives `Kids`
+(`fold_entry_run`), and of each child that it is a proof of the shape that one of the fold's keys names (`kid_proof`), a fold's
+under the same keys.
 -/
 
 namespace PanZk.Zkvm.SolanaSquared.Fold
@@ -316,36 +318,13 @@ theorem fourM_bwp {n : Nat} {es : ESt} {p : W .u64} (hp : p.id < n) (base i : Na
   exact .pure fun _ _ _ => ⟨by omega, ⟨by olt, by olt, by olt, by olt⟩, by
     simp only [DW.v, dgS, h1, h2, h3, h4, Nat.add_assoc]⟩
 
-theorem wiredM_bwp {p : W .u64} (header : Nat) (l : List (Nat × Nat)) : ∀ (n : Nat) (es : ESt), p.id < n →
-    SemBWP mem sponge CallOk V g true n es (wiredM header p l) (fun _ n' _ => n ≤ n' ∧
-      ∀ x ∈ l, heapStream mem (V p.id) (header + x.1) = heapStream mem (V p.id) x.2) := by
-  induction l with
-  | nil =>
-    intro n es _
-    unfold wiredM
-    exact .pure fun _ _ _ => ⟨Nat.le_refl _, fun _ h => absurd h List.not_mem_nil⟩
-  | cons x rest ih =>
-    obtain ⟨i, w⟩ := x
-    intro n es hp
-    unfold wiredM
-    bfrag wordM_bwp (by omega) _ with a h1
-    bfrag wordM_bwp (by omega) _ with b h2
-    refine (SemBWP.of_semWP (wp_requireEqW (by omega) (by omega))).step ?_
-    intro _ _ _ _ ⟨_, _, h3⟩
-    refine (ih _ _ (by omega)).weaken ?_
-    intro _ _ _ _ ⟨_, hr⟩
-    refine ⟨by omega, fun x hx => ?_⟩
-    rcases List.mem_cons.1 hx with rfl | hx
-    · rw [← h1, ← h2]; exact h3 rfl
-    · exact hr x hx
-
-/-- What `childM` establishes: the base is even and below `2^32`, the verifier at `region` was called on it and returned,
-and the pointer is to the stream the descriptor names. -/
-theorem childM_bwp {n : Nat} {es : ESt} {base desc : W .u64} (hb : base.id < n) (hd : desc.id < n) (region : Nat) :
-    SemBWP mem sponge CallOk V g true n es (childM region base desc) (fun o n' _ => n ≤ n' ∧ o.id < n' ∧
+/-- What `childM` establishes: the base is even and below `2^32`, the verifier was called on it and returned the cell its
+descriptor has of the out record, and the result is that record's cell. -/
+theorem childM_bwp {n : Nat} {es : ESt} {base : W .u64} (hb : base.id < n) :
+    SemBWP mem sponge CallOk V g true n es (childM base) (fun o n' _ => n ≤ n' ∧ o.id < n' ∧
       (V base.id).getLsbD 0 = false ∧ (V base.id).toNat < 2 ^ 32 ∧
-      (∃ f ret f', CallOk ⟨BitVec.ofNat 64 region, V desc.id, 0#64, f, ret, f', 0#64, [V base.id]⟩) ∧
-      V o.id = V base.id + (mem (V base.id + V desc.id)).1) := by
+      (∃ f f', CallOk ⟨0#64, 0#64, V base.id, f, (mem (V base.id + 4#64)).2, f', 0#64, []⟩) ∧
+      V o.id = V base.id + (mem (V base.id + 4#64)).2) := by
   unfold childM
   bstep zero h1
   bstep odd h2
@@ -353,23 +332,65 @@ theorem childM_bwp {n : Nat} {es : ESt} {base desc : W .u64} (hb : base.id < n) 
   bstep u1 h4
   bstep top h5
   bstep u2 h6
-  bstep r h7
-  refine (bwp_callW (by omega) (by omega) (by omega) ?_).step ?_
-  · intro x hx
-    simp only [List.mem_cons, List.not_mem_nil, or_false] at hx
-    subst hx; omega
-  intro ret _ _ _ ⟨_, _, h8, _⟩
-  have h8 := h8 rfl
-  bstep d h9
-  bstep s h10
+  bstep h h7
+  bstep hd h8
+  refine (bwp_callW (by omega) (by omega) (by omega) (by simp)).step ?_
+  intro out _ _ _ ⟨_, _, h9, _⟩
+  have h9 := h9 rfl
+  bstep u3 h10
   refine (SemBWP.of_semWP (wp_addW (by omega) (by wlt))).weaken ?_
   intro o _ _ _ ⟨_, _, _, h11⟩
+  have hr : V out.id = (mem (V base.id + 4#64)).2 := by
+    rw [h10, h8.2]; show (mem (V h.id)).2 = _; rw [h7]
   refine ⟨by omega, by omega, ?_, ?_, ?_, ?_⟩
   · rw [h3, h2, maskOf_not_eq, maskOf_getLsbD_zero] at h4
     simpa using h4
   · rw [h5] at h6; exact h6
-  · rw [h7, h1] at h8; exact ⟨_, _, _, h8⟩
-  · rw [h11, h10.1]; show _ + (mem (V d.id)).1 = _; rw [h9]
+  · rw [h1, hr] at h9; exact ⟨_, _, h9⟩
+  · rw [h11, hr]
+
+/-- What `keyM` establishes: the key's number is one of the list, the record's name is that key, a child of the first key has the
+fold's keys, and the result is the record's cell, two on for such a child. -/
+theorem keyM_bwp {n : Nat} {es : ESt} {p j first cnt : W .u64} {keys : DW} (hp : p.id < n) (hj : j.id < n) (hf : first.id < n)
+    (hn : cnt.id < n) (hk : keys.Lt n) :
+    SemBWP mem sponge CallOk V g true n es (keyM p j first cnt keys) (fun o n' _ => n ≤ n' ∧ o.id < n' ∧
+      (V j.id).toNat < (V cnt.id).toNat ∧
+      dgS (heapStream mem (V p.id)) 0 = recAt mem (V first.id + (V j.id + V j.id)) ∧
+      (V j.id = 0#64 → dgS (heapStream mem (V p.id)) (nameWords + keysAt) = keys.v V) ∧
+      V o.id = V p.id + (if V j.id = 0#64 then 2#64 else 0#64)) := by
+  unfold keyM
+  bstep u1 h1
+  bstep t h2
+  bstep c h3
+  bfrag readD_bwp (by wlt) with want h4
+  bfrag fourM_bwp (by omega) _ _ with name h5
+  refine SemBWP.step (sameD_bwp (by dlt) (by dlt)) ?_
+  intro _ _ _ _ ⟨_, h6⟩
+  have h6 := h6 rfl
+  refine (SemBWP.of_semWP (wp_isZeroW (by omega))).step ?_
+  intro f _ _ _ ⟨_, _, _, h7⟩
+  refine SemBWP.step (fourM_bwp (by omega) nameWords keysAt) ?_
+  intro own _ _ _ ⟨_, ⟨o1, o2, o3, o4⟩, h8⟩
+  obtain ⟨k1, k2, k3, k4⟩ := hk
+  bstep a e1
+  bstep b e2
+  bstep c' e3
+  bstep d e4
+  refine SemBWP.step (sameD_bwp ⟨by olt, by olt, by olt, by olt⟩ ⟨by omega, by omega, by omega, by omega⟩) ?_
+  intro _ _ _ _ ⟨_, h9⟩
+  have h9 := h9 rfl
+  bstep two h10
+  bstep zero h11
+  bstep s h12
+  refine (SemBWP.of_semWP (wp_addW (by omega) (by omega))).weaken ?_
+  intro o _ _ _ ⟨_, _, _, h13⟩
+  have hbit : (V f.id).getLsbD 0 = decide (V j.id = 0#64) := by rw [h7, maskOf_getLsbD_zero]
+  refine ⟨by omega, by omega, h1, ?_, fun hz => ?_, ?_⟩
+  · rw [← Nat.zero_add 0, ← h5, h6, h4, h3, h2]
+  · rw [← h8, ← h9]
+    simp only [DW.v, e1, e2, e3, e4, hbit, hz, decide_true, ite_true]
+  · rw [h13, h12, hbit, h10, h11]
+    simp only [decide_eq_true_eq]
 
 /-- What `itemsM` establishes: the chain's region was called on the cell's list with the digest of nothing and `cur` carried,
 the first digest it returns is `d` and the second is the result. -/
@@ -407,24 +428,21 @@ theorem itemsM_bwp {n : Nat} {es : ESt} {z d cur : DW} (hz : z.Lt n) (hd : d.Lt 
   · rw [← h8, h6, h5.1]; rfl
   · rw [h7, h5.2]; rfl
 
-/-- The wires of a child's statement hold the words of the stream `S` where `header` says the statement is. -/
-structure StatedAt (V : Nat → Word) (S : Nat → Word) (header : Nat) (st : Stated) : Prop where
-  pre : st.pre.v V = dgS S (header + preAt)
-  post : st.post.v V = dgS S (header + settledAt)
-  inst : st.inst.v V = dgS S (header + instAt)
-  acts : V st.acts.id = S (header + outsAt)
-  claims : st.claims.v V = dgS S (header + (outsAt + 1))
-  deposits : st.deposits.v V = dgS S (header + (outsAt + 5))
-  exits : st.exits.v V = dgS S (header + (outsAt + 9))
+/-- The wires of a child's statement hold the words of the streams `S` and `T`, the outputs those of `T`. -/
+structure StatedAt (V : Nat → Word) (S T : Nat → Word) (st : Stated) : Prop where
+  pre : st.pre.v V = dgS S (nameWords + preAt)
+  post : st.post.v V = dgS S (nameWords + settledAt)
+  inst : st.inst.v V = dgS S (nameWords + instAt)
+  acts : V st.acts.id = T (nameWords + outsAt)
+  claims : st.claims.v V = dgS T (nameWords + (outsAt + 1))
+  deposits : st.deposits.v V = dgS T (nameWords + (outsAt + 5))
+  exits : st.exits.v V = dgS T (nameWords + (outsAt + 9))
 
-theorem statementM_bwp {n : Nat} {es : ESt} {p : W .u64} (hp : p.id < n) (at_ : Places) :
-    SemBWP mem sponge CallOk V g true n es (statementM at_ p) (fun o n' _ => n ≤ n' ∧
+theorem statementM_bwp {n : Nat} {es : ESt} {p q : W .u64} (hp : p.id < n) (hq : q.id < n) :
+    SemBWP mem sponge CallOk V g true n es (statementM p q) (fun o n' _ => n ≤ n' ∧
       (o.pre.Lt n' ∧ o.post.Lt n' ∧ o.inst.Lt n' ∧ o.acts.id < n' ∧ o.claims.Lt n' ∧ o.deposits.Lt n' ∧ o.exits.Lt n') ∧
-      (∀ x ∈ at_.wiring, heapStream mem (V p.id) (at_.header + x.1) = heapStream mem (V p.id) x.2) ∧
-      StatedAt V (heapStream mem (V p.id)) at_.header o) := by
+      StatedAt V (heapStream mem (V p.id)) (heapStream mem (V q.id)) o) := by
   unfold statementM
-  refine SemBWP.step (wiredM_bwp at_.header at_.wiring _ _ hp) ?_
-  intro _ _ _ _ ⟨_, hw⟩
   bfrag fourM_bwp (by omega) _ _ with pre h1
   bfrag fourM_bwp (by omega) _ _ with post h2
   bfrag fourM_bwp (by omega) _ _ with ins h3
@@ -432,7 +450,7 @@ theorem statementM_bwp {n : Nat} {es : ESt} {p : W .u64} (hp : p.id < n) (at_ : 
   bfrag fourM_bwp (by omega) _ _ with cl h5
   bfrag fourM_bwp (by omega) _ _ with dp h6
   bfrag fourM_bwp (by omega) _ _ with ex h7
-  exact .pure fun _ _ _ => ⟨by omega, ⟨by dlt, by dlt, by dlt, by olt, by dlt, by dlt, by dlt⟩, hw, ⟨h1, h2, h3, h4, h5, h6, h7⟩⟩
+  exact .pure fun _ _ _ => ⟨by omega, ⟨by dlt, by dlt, by dlt, by olt, by dlt, by dlt, by dlt⟩, ⟨h1, h2, h3, h4, h5, h6, h7⟩⟩
 
 /-- What the fold has of the children so far, as values. -/
 def Sofar.ac (V : Nat → Word) (s : Sofar) : Ac := ⟨s.claims.v V, s.deposits.v V, s.exits.v V, V s.acts.id⟩
@@ -444,30 +462,50 @@ structure Sofar.Lt (s : Sofar) (n : Nat) : Prop where
   deposits : s.deposits.Lt n
   exits : s.exits.Lt n
 
-/-- The stream of the words child `i` absorbed, where a fold's heap has it. -/
-def kidStream (mem : Heap) (i : Nat) : Nat → Word :=
-  heapStream mem ((mem (BitVec.ofNat 64 (kidCells * i))).1 +
-    (mem ((mem (BitVec.ofNat 64 (kidCells * i))).1 + (mem (BitVec.ofNat 64 (kidCells * i))).2)).1)
+/-- Where child `i`'s part of a fold's heap starts, and the number of its key. -/
+def kidBase (mem : Heap) (i : Nat) : Word := (mem (BitVec.ofNat 64 (kidCells * i))).1
+def kidKey (mem : Heap) (i : Nat) : Word := (mem (BitVec.ofNat 64 (kidCells * i))).2
+
+/-- The cell of its out record, from its base. -/
+def kidOut (mem : Heap) (i : Nat) : Word := (mem (kidBase mem i + 4#64)).2
+
+/-- The words of its out record; and the same from where the outputs are at a batch's place. -/
+def kidStream (mem : Heap) (i : Nat) : Nat → Word := heapStream mem (kidBase mem i + kidOut mem i)
+def kidTail (mem : Heap) (i : Nat) : Nat → Word :=
+  heapStream mem (kidBase mem i + kidOut mem i + if kidKey mem i = 0#64 then 2#64 else 0#64)
+
+/-- The outputs of a fold's statement come after four words more than a batch's: those of its keys. -/
+theorem kidTail_eq (mem : Heap) (i w : Nat) :
+    kidTail mem i w = kidStream mem i (w + if kidKey mem i = 0#64 then 4 else 0) := by
+  unfold kidTail kidStream
+  split
+  · unfold heapStream
+    rw [show (w + 4) / 2 = 2 + w / 2 by omega, show (w + 4) % 2 = w % 2 by omega, BitVec.ofNat_add, BitVec.add_assoc]
+  · rw [BitVec.add_zero, Nat.add_zero]
 
 /-- The blocks a fold's heap holds of child `i`: `j` is `1` for its claims, `2` for its entries, `3` for its exits. -/
 def kidBlocks (mem : Heap) (i j : Nat) : List Dg :=
   blocksAt mem (mem (BitVec.ofNat 64 (kidCells * i + j))).1 (mem (BitVec.ofNat 64 (kidCells * i + j))).2.toNat
 
-/-- Child `i` as a fold's heap has it, its statement where `header` says. -/
-def kidAt (mem : Heap) (header i : Nat) : Kid :=
-  ⟨dgS (kidStream mem i) (header + preAt), dgS (kidStream mem i) (header + settledAt), kidStream mem i (header + outsAt),
-    dgS (kidStream mem i) (header + (outsAt + 1)), dgS (kidStream mem i) (header + (outsAt + 5)),
-    dgS (kidStream mem i) (header + (outsAt + 9)), kidBlocks mem i 1, kidBlocks mem i 2, kidBlocks mem i 3⟩
+/-- Child `i` as a fold's heap has it. -/
+def kidAt (mem : Heap) (i : Nat) : Kid :=
+  ⟨dgS (kidStream mem i) (nameWords + preAt), dgS (kidStream mem i) (nameWords + settledAt), kidTail mem i (nameWords + outsAt),
+    dgS (kidTail mem i) (nameWords + (outsAt + 1)), dgS (kidTail mem i) (nameWords + (outsAt + 5)),
+    dgS (kidTail mem i) (nameWords + (outsAt + 9)), kidBlocks mem i 1, kidBlocks mem i 2, kidBlocks mem i 3⟩
 
-/-- What the fold's run did with child `i` besides `Kids`: it called the verifier at `region` on the child's part of the heap,
-from an even base below `2^32`, and the call returned; the statement words it read are the ones the verifier's wiring run
-pins; the statement is of the instance; and its actions are fewer than `actsBound`. -/
-def KidChecked (CallOk : SRec → Prop) (mem : Heap) (at_ : Places) (inst : Dg) (region i : Nat) : Prop :=
-  ((mem (BitVec.ofNat 64 (kidCells * i))).1.getLsbD 0 = false ∧ (mem (BitVec.ofNat 64 (kidCells * i))).1.toNat < 2 ^ 32 ∧
-    ∃ f ret f', CallOk ⟨BitVec.ofNat 64 region, (mem (BitVec.ofNat 64 (kidCells * i))).2, 0#64, f, ret, f', 0#64,
-      [(mem (BitVec.ofNat 64 (kidCells * i))).1]⟩) ∧
-  (∀ x ∈ at_.wiring, kidStream mem i (at_.header + x.1) = kidStream mem i x.2) ∧
-  dgS (kidStream mem i) (at_.header + instAt) = inst ∧ (kidStream mem i (at_.header + outsAt)).toNat < actsBound
+/-- What the fold's run did with child `i` besides `Kids`: it called the verifier on the child's part of the heap, from an even
+base below `2^32`, and the call returned; the name in its out record is that of the key whose number the heap has, of the
+`cnt` keys whose blocks start at `first`; if that is the first, the keys in its statement are `keys`; the statement is of the
+instance; and its actions are fewer than `actsBound`. -/
+structure KidChecked (CallOk : SRec → Prop) (mem : Heap) (inst keys : Dg) (first cnt : Word) (i : Nat) : Prop where
+  even : (kidBase mem i).getLsbD 0 = false
+  low : (kidBase mem i).toNat < 2 ^ 32
+  call : ∃ f f', CallOk ⟨0#64, 0#64, kidBase mem i, f, kidOut mem i, f', 0#64, []⟩
+  number : (kidKey mem i).toNat < cnt.toNat
+  name : dgS (kidStream mem i) 0 = recAt mem (first + (kidKey mem i + kidKey mem i))
+  same : kidKey mem i = 0#64 → dgS (kidStream mem i) (nameWords + keysAt) = keys
+  inst : dgS (kidStream mem i) (nameWords + instAt) = inst
+  acts : (kidTail mem i (nameWords + outsAt)).toNat < actsBound
 
 /-- A list the chain's region ran over: its blocks hash from zero to `d` and from `cur` to `o`, and were asked. -/
 theorem items_of_chained {mem : Heap} {d cur o : Dg} {a0 a1 ret : Word} {cs : List Word} (hc : Chained H Q mem a0 a1 cs ret)
@@ -481,30 +519,47 @@ theorem items_of_chained {mem : Heap} {d cur o : Dg} {a0 a1 ret : Word} {cs : Li
 
 section Kids
 
-variable {at_ : Places} {ch : Nat} {inst z : DW} {bound : W .u64}
+variable {ch : Nat} {k : Common}
+
+/-- The wires of `Common`, in range, the two constants what they are. -/
+structure Common.Ok (V : Nat → Word) (k : Common) (n : Nat) : Prop where
+  inst : k.inst.Lt n
+  z : k.z.Lt n
+  bound : k.bound.id < n
+  keys : k.keys.Lt n
+  first : k.first.id < n
+  count : k.count.id < n
+  zero : k.z.v V = Dg.zero
+  acts : V k.bound.id = BitVec.ofNat 64 actsBound
+
+theorem Common.Ok.mono {n m : Nat} (h : k.Ok V n) (le : n ≤ m) : k.Ok V m :=
+  have ⟨a, b, c, d, e, f, x, y⟩ := h
+  ⟨by dlt, by dlt, by omega, by dlt, by omega, by omega, x, y⟩
 
 /-- One child: what `kidM` establishes of it and of the fold's state after it. -/
 theorem kidM_bwp {n : Nat} {es : ESt} {s : Sofar}
     (hch : ∀ c, CallOk c → c.region = BitVec.ofNat 64 ch → c.status = 0#64 → Chained H Q mem c.arg0 c.arg1 c.carry c.ret)
-    (hi : inst.Lt n) (hz : z.Lt n) (zv : z.v V = Dg.zero) (hb : bound.id < n) (bv : V bound.id = BitVec.ofNat 64 actsBound)
-    (hl : s.Lt n) (region i : Nat) :
-    SemBWP mem sponge CallOk V g true n es (kidM at_ ch inst z bound region i s) (fun o n' _ => n ≤ n' ∧ o.Lt n' ∧
-      KidChecked CallOk mem at_ (inst.v V) region i ∧ (kidAt mem at_.header i).pre = s.root.v V ∧
-      (chain H (kidAt mem at_.header i).cl = (kidAt mem at_.header i).claims ∧ ChainIn H Q Dg.zero (kidAt mem at_.header i).cl ∧
-        ChainIn H Q (s.ac V).claims (kidAt mem at_.header i).cl) ∧
-      (chain H (kidAt mem at_.header i).dp = (kidAt mem at_.header i).deposits ∧ ChainIn H Q Dg.zero (kidAt mem at_.header i).dp ∧
-        ChainIn H Q (s.ac V).deposits (kidAt mem at_.header i).dp) ∧
-      (chain H (kidAt mem at_.header i).ex = (kidAt mem at_.header i).exits ∧ ChainIn H Q Dg.zero (kidAt mem at_.header i).ex ∧
-        ChainIn H Q (s.ac V).exits (kidAt mem at_.header i).ex) ∧
-      o.root.v V = (kidAt mem at_.header i).post ∧ o.ac V = (kidAt mem at_.header i).onto H (s.ac V)) := by
+    (hk : k.Ok V n) (hl : s.Lt n) (i : Nat) :
+    SemBWP mem sponge CallOk V g true n es (kidM ch k i s) (fun o n' _ => n ≤ n' ∧ o.Lt n' ∧
+      KidChecked CallOk mem (k.inst.v V) (k.keys.v V) (V k.first.id) (V k.count.id) i ∧ (kidAt mem i).pre = s.root.v V ∧
+      (chain H (kidAt mem i).cl = (kidAt mem i).claims ∧ ChainIn H Q Dg.zero (kidAt mem i).cl ∧
+        ChainIn H Q (s.ac V).claims (kidAt mem i).cl) ∧
+      (chain H (kidAt mem i).dp = (kidAt mem i).deposits ∧ ChainIn H Q Dg.zero (kidAt mem i).dp ∧
+        ChainIn H Q (s.ac V).deposits (kidAt mem i).dp) ∧
+      (chain H (kidAt mem i).ex = (kidAt mem i).exits ∧ ChainIn H Q Dg.zero (kidAt mem i).ex ∧
+        ChainIn H Q (s.ac V).exits (kidAt mem i).ex) ∧
+      o.root.v V = (kidAt mem i).post ∧ o.ac V = (kidAt mem i).onto H (s.ac V)) := by
   obtain ⟨sr, sa, sc, sd, se⟩ := hl
+  obtain ⟨hi, hz, hb, hky, hf, hn, zv, bv⟩ := hk
   unfold kidM
   bstep c h1
   bstep bd h2
-  refine SemBWP.step (childM_bwp (by omega) (by omega) region) ?_
+  refine SemBWP.step (childM_bwp (by omega)) ?_
   intro p _ _ _ ⟨_, _, ev, lt, call, hp⟩
-  refine SemBWP.step (statementM_bwp (by omega) at_) ?_
-  intro st _ _ _ ⟨_, ⟨l1, l2, l3, l4, l5, l6, l7⟩, wired, sat⟩
+  refine SemBWP.step (keyM_bwp (by omega) (by omega) (by omega) (by omega) (by dlt)) ?_
+  intro q _ _ _ ⟨_, _, num, nam, own, hq⟩
+  refine SemBWP.step (statementM_bwp (by omega) (by omega)) ?_
+  intro st _ _ _ ⟨_, ⟨l1, l2, l3, l4, l5, l6, l7⟩, sat⟩
   refine SemBWP.step (sameD_bwp (by dlt) (by dlt)) ?_
   intro _ _ _ _ ⟨_, e1⟩
   have e1 := e1 rfl
@@ -523,24 +578,26 @@ theorem kidM_bwp {n : Nat} {es : ESt} {s : Sofar}
   intro ex _ _ _ ⟨_, le, f3, r3, g3, cs3, call3, z3, c3, d3, o3⟩
   refine .pure fun _ _ _ => ?_
   -- The child's part of the heap, in the heap's own words.
-  have hbase : V bd.1.id = (mem (BitVec.ofNat 64 (kidCells * i))).1 := by
-    rw [h2.1]; show (mem (V c.id)).1 = _; rw [h1]
-  have hdesc : V bd.2.id = (mem (BitVec.ofNat 64 (kidCells * i))).2 := by
-    rw [h2.2]; show (mem (V c.id)).2 = _; rw [h1]
-  have hS : heapStream mem (V p.id) = kidStream mem i := by
-    rw [hp, hbase, hdesc]; rfl
-  rw [hS] at wired sat
-  rw [hbase] at ev lt
-  rw [hbase, hdesc] at call
+  have hbase : V bd.1.id = kidBase mem i := by
+    rw [h2.1]; show (mem (V c.id)).1 = _; rw [h1]; rfl
+  have hkey : V bd.2.id = kidKey mem i := by
+    rw [h2.2]; show (mem (V c.id)).2 = _; rw [h1]; rfl
+  have hP : V p.id = kidBase mem i + kidOut mem i := by rw [hp, hbase]; rfl
+  have hS : heapStream mem (V p.id) = kidStream mem i := by rw [hP]; rfl
+  have hT : heapStream mem (V q.id) = kidTail mem i := by rw [hq, hP, hkey]; rfl
+  rw [hS, hT] at sat
+  rw [hbase] at ev lt call
+  rw [hkey] at num
+  rw [hS, hkey] at nam own
   obtain ⟨⟨k1, k2, k3⟩, q1⟩ := items_of_chained (hch _ call1 rfl rfl) (z1.trans zv) c1 d1 o1
   obtain ⟨⟨k4, k5, k6⟩, q2⟩ := items_of_chained (hch _ call2 rfl rfl) (z2.trans zv) c2 d2 o2
   obtain ⟨⟨k7, k8, k9⟩, q3⟩ := items_of_chained (hch _ call3 rfl rfl) (z3.trans zv) c3 d3 o3
   rw [bv] at e3
   have hb' : (BitVec.ofNat 64 actsBound).toNat = actsBound := by first | decide | rfl
   rw [hb', sat.acts] at e3
-  refine ⟨by omega, ⟨by dlt, by olt, by dlt, by dlt, by dlt⟩, ⟨⟨ev, lt, call⟩, wired, ?_, e3⟩, ?_, ?_, ?_, ?_, sat.post, ?_⟩
+  refine ⟨by omega, ⟨by dlt, by olt, by dlt, by dlt, by dlt⟩, ⟨ev, lt, call, num, nam, own, ?_, e3⟩, ?_, ?_, ?_, ?_, sat.post, ?_⟩
   · rw [← sat.inst]; exact e2
-  · show dgS (kidStream mem i) (at_.header + preAt) = _
+  · show dgS (kidStream mem i) (nameWords + preAt) = _
     rw [← sat.pre]; exact e1
   · exact ⟨k1.trans sat.claims, k2, k3⟩
   · exact ⟨k4.trans sat.deposits, k5, k6⟩
@@ -553,25 +610,23 @@ theorem kidM_bwp {n : Nat} {es : ESt} {s : Sofar}
 after is the root the last one leaves with the chains and the count after all of them. -/
 theorem kidsM_bwp
     (hch : ∀ c, CallOk c → c.region = BitVec.ofNat 64 ch → c.status = 0#64 → Chained H Q mem c.arg0 c.arg1 c.carry c.ret)
-    (zv : z.v V = Dg.zero) (bv : V bound.id = BitVec.ofNat 64 actsBound) (l : List (Nat × Nat)) :
-    ∀ (n : Nat) (es : ESt) (s : Sofar), inst.Lt n → z.Lt n → bound.id < n → s.Lt n →
-    SemBWP mem sponge CallOk V g true n es (kidsM at_ ch inst z bound l s) (fun o n' _ => n ≤ n' ∧ o.Lt n' ∧
-      (∀ x ∈ l, KidChecked CallOk mem at_ (inst.v V) x.1 x.2) ∧
-      Kids H Q (s.root.v V) (s.ac V) (l.map fun x => kidAt mem at_.header x.2) ∧
-      o.root.v V = endRoot (s.root.v V) (l.map fun x => kidAt mem at_.header x.2) ∧
-      o.ac V = endAc H (s.ac V) (l.map fun x => kidAt mem at_.header x.2)) := by
+    (l : List Nat) : ∀ (n : Nat) (es : ESt) (s : Sofar), k.Ok V n → s.Lt n →
+    SemBWP mem sponge CallOk V g true n es (kidsM ch k l s) (fun o n' _ => n ≤ n' ∧ o.Lt n' ∧
+      (∀ i ∈ l, KidChecked CallOk mem (k.inst.v V) (k.keys.v V) (V k.first.id) (V k.count.id) i) ∧
+      Kids H Q (s.root.v V) (s.ac V) (l.map (kidAt mem)) ∧
+      o.root.v V = endRoot (s.root.v V) (l.map (kidAt mem)) ∧
+      o.ac V = endAc H (s.ac V) (l.map (kidAt mem))) := by
   induction l with
   | nil =>
-    intro n es s _ _ _ hl
+    intro n es s _ hl
     unfold kidsM
     exact .pure fun _ _ _ => ⟨Nat.le_refl _, hl, fun _ h => absurd h List.not_mem_nil, True.intro, rfl, rfl⟩
-  | cons x rest ih =>
-    obtain ⟨region, i⟩ := x
-    intro n es s hi hz hb hl
+  | cons i rest ih =>
+    intro n es s hk hl
     unfold kidsM
-    refine SemBWP.step (kidM_bwp hch hi hz zv hb bv hl region i) ?_
-    intro s' _ _ _ ⟨_, ls', chk, hpre, kc, kd, ke, hroot, hac⟩
-    refine (ih _ _ s' (by dlt) (by dlt) (by omega) ls').weaken ?_
+    refine SemBWP.step (kidM_bwp hch hk hl i) ?_
+    intro s' _ _ _ ⟨le1, ls', chk, hpre, kc, kd, ke, hroot, hac⟩
+    refine (ih _ _ s' (hk.mono (by omega)) (by first | exact ls' | exact ⟨by dlt, by omega, by dlt, by dlt, by dlt⟩)).weaken ?_
     intro o _ _ _ ⟨_, lo, chks, ks, er, ea⟩
     rw [hroot] at ks er
     rw [hac] at ks ea
@@ -585,26 +640,66 @@ theorem kidsM_bwp
 
 end Kids
 
-/-- **What a run of the fold's entry establishes.** Carried are the root before (words 2 to 5) and the instance (6 to 9). Each
-child was checked (`KidChecked`): its verifier's region was called on its part of the heap and returned, and its statement is
-of the instance. The fold's checks hold of the children as the heap has them (`Kids`). And the entry returns a state book's
-result: the root after the last child, and the count and the chains after all of them as its outputs. `hch` is what a call of
-the chain's region gives, which `chain_region` proves. -/
-theorem foldProg_bwp {es : ESt} (at_ : Places) (kids : List Nat) (chain : Nat)
+/-- The first cell of the blocks of a fold's keys, after its `n` children's cells, and how many there are. -/
+def keysFirst (mem : Heap) (n : Nat) : Word := (mem (BitVec.ofNat 64 (kidCells * n))).1
+def keysCount (mem : Heap) (n : Nat) : Word := (mem (BitVec.ofNat 64 (kidCells * n))).2
+
+/-- What a run of the entry of a fold of `n` children establishes, from the root `pre`, for the instance `inst` and the keys that
+hash to `keys`, when it returns the cell `ret`: the names the heap has as keys hash to `keys`; each child was checked
+(`KidChecked`); the fold's checks hold of the children as the heap has them (`Kids`); and the result is a state book's: the root
+after the last child, and the count and the chains after all of them as its outputs. -/
+structure FoldRun (H : Comp) (Q : Asked) (CallOk : SRec → Prop) (mem : Heap) (n : Nat) (pre inst keys : Dg) (ret : Word) : Prop where
+  named : chain H (blocksAt mem (keysFirst mem n) (keysCount mem n).toNat) = keys ∧
+    ChainIn H Q Dg.zero (blocksAt mem (keysFirst mem n) (keysCount mem n).toNat)
+  kids : ∀ i < n, KidChecked CallOk mem inst keys (keysFirst mem n) (keysCount mem n) i
+  linked : Kids H Q pre zeroAc ((List.range n).map (kidAt mem))
+  post : recAt mem (mem ret).1 = endRoot pre ((List.range n).map (kidAt mem))
+  outs : (List.range 13).map (spineWord mem (mem ret).2) = (endAc H zeroAc ((List.range n).map (kidAt mem))).words
+
+/-- The hash of a fold's keys: the one it fixes, or the words carried after the instance. -/
+def keysOf (fixed : Option Dg) (carry : List Word) : Dg := fixed.getD (dgAt carry 8)
+
+theorem keysM_bwp {n : Nat} {es : ESt} (fixed : Option Dg) (hn : 2 + carried fixed ≤ n) :
+    SemBWP mem sponge CallOk V g true n es (keysM fixed) (fun o n' _ => n ≤ n' ∧ o.Lt n' ∧
+      o.v V = fixed.getD ((dwAt 10).v V)) := by
+  cases fixed with
+  | none =>
+    unfold keysM
+    have : 14 ≤ n := hn
+    exact .pure fun _ _ _ => ⟨Nat.le_refl _, by dlt, rfl⟩
+  | some d =>
+    unfold keysM
+    dsimp only
+    bstep a h1
+    bstep b h2
+    bstep c h3
+    bstep e h4
+    exact .pure fun _ _ _ => ⟨by omega, ⟨by olt, by olt, by olt, by olt⟩, by simp only [DW.v, h1, h2, h3, h4]; rfl⟩
+
+/-- **What a run of the fold's entry establishes.** Carried are the root before (words 2 to 5), the instance (6 to 9) and, unless
+it is fixed, the hash of the keys (10 to 13). `hch` is what a call of the chain's region gives, which `chain_region` proves. -/
+theorem foldProg_bwp {es : ESt} (fixed : Option Dg) (n chain : Nat)
     (hch : ∀ c, CallOk c → c.region = BitVec.ofNat 64 chain → c.status = 0#64 → Chained H Q mem c.arg0 c.arg1 c.carry c.ret) :
-    SemBWP mem sponge CallOk V ⟨2 + 8⟩ true (3 + 8) es (foldProg at_ kids chain) (fun r _ _ =>
-      (∀ x ∈ kids.zipIdx, KidChecked CallOk mem at_ ((dwAt 6).v V) x.1 x.2) ∧
-      Kids H Q ((dwAt 2).v V) zeroAc (kids.zipIdx.map fun x => kidAt mem at_.header x.2) ∧
-      recAt mem (mem (V r.id)).1 = endRoot ((dwAt 2).v V) (kids.zipIdx.map fun x => kidAt mem at_.header x.2) ∧
-      (List.range 13).map (spineWord mem (mem (V r.id)).2) =
-        (endAc H zeroAc (kids.zipIdx.map fun x => kidAt mem at_.header x.2)).words) := by
+    SemBWP mem sponge CallOk V ⟨2 + carried fixed⟩ true (3 + carried fixed) es (foldProg fixed n chain) (fun r _ _ =>
+      FoldRun H Q CallOk mem n ((dwAt 2).v V) ((dwAt 6).v V) (fixed.getD ((dwAt 10).v V)) (V r.id)) := by
+  have hc : 8 ≤ carried fixed := by unfold carried; split <;> decide
   unfold foldProg
   dsimp only [W.fromConsPtr, W.fromHashPtr]
+  refine SemBWP.step (keysM_bwp fixed (by omega)) ?_
+  intro keys _ _ _ ⟨_, lk, hkeys⟩
+  rw [← hkeys]
   bstep zero h0
   bstep bound hb
   have zv : DW.v V ⟨zero, zero, zero, zero⟩ = Dg.zero := by simp only [DW.v, h0]; rfl
-  refine SemBWP.step (kidsM_bwp (at_ := at_) (inst := dwAt 6) hch zv hb kids.zipIdx _ _ ⟨dwAt 2, zero, _, _, _⟩
-    (by dlt) (by dlt) (by omega) ⟨by dlt, by olt, by dlt, by dlt, by dlt⟩) ?_
+  refine SemBWP.step (itemsM_bwp (by dlt) (by dlt) (by dlt) chain _) ?_
+  intro kz _ _ _ ⟨_, _, f1, r1, g1, cs1, call1, z1, c1, d1, o1⟩
+  obtain ⟨⟨kk1, kk2, _⟩, _⟩ := items_of_chained (hch _ call1 rfl rfl) (z1.trans zv) c1 d1 o1
+  bstep kc hkc
+  bstep kl hkl
+  have hfirst : V kl.1.id = keysFirst mem n := by rw [hkl.1]; show (mem (V kc.id)).1 = _; rw [hkc]; rfl
+  have hcount : V kl.2.id = keysCount mem n := by rw [hkl.2]; show (mem (V kc.id)).2 = _; rw [hkc]; rfl
+  refine SemBWP.step (kidsM_bwp (k := ⟨dwAt 6, _, bound, keys, kl.1, kl.2⟩) hch (List.range n) _ _
+    ⟨dwAt 2, zero, _, _, _⟩ ⟨by dlt, by dlt, by olt, by dlt, by olt, by olt, zv, hb⟩ ⟨by dlt, by olt, by dlt, by dlt, by dlt⟩) ?_
   intro s _ _ _ ⟨_, ⟨sr, sa, sc, sd, se⟩, chk, ks, er, ea⟩
   have ac0 : Sofar.ac V ⟨dwAt 2, zero, ⟨zero, zero, zero, zero⟩, ⟨zero, zero, zero, zero⟩, ⟨zero, zero, zero, zero⟩⟩ = zeroAc := by
     show (⟨DW.v V ⟨zero, zero, zero, zero⟩, DW.v V ⟨zero, zero, zero, zero⟩, DW.v V ⟨zero, zero, zero, zero⟩, V zero.id⟩ : Ac) = zeroAc
@@ -628,219 +723,190 @@ theorem foldProg_bwp {es : ESt} (at_ : Places) (kids : List Nat) (chain : Nat)
   bstep s1 e1
   bstep s0 e0
   bstep ret er'
-  refine .pure fun _ _ _ => ⟨chk, ks, ?_, ?_⟩
+  refine .pure fun _ _ _ => ⟨⟨kk1, kk2⟩, fun i hi => ?_, ks, ?_, ?_⟩
+  · have := chk i (List.mem_range.mpr hi)
+    dsimp only at this
+    rwa [hfirst, hcount] at this
   · rw [er']; exact h4.trans er
-  · have ea' : Sofar.ac V s = endAc H zeroAc (kids.zipIdx.map fun x => kidAt mem at_.header x.2) := ea
+  · have ea' : Sofar.ac V s = endAc H zeroAc ((List.range n).map (kidAt mem)) := ea
     rw [er', ← ea']
     simp only [List.range, List.range.loop, List.map_cons, List.map_nil, spineWord, spinePtr, e0, e1, e2, e3, e4, e5, e6, e7, e8,
       e9, e10, e11, e12, h0]
     rfl
 
-theorem KidChecked.mono {C C' : SRec → Prop} (h : ∀ c, C c → C' c) {mem : Heap} {at_ : Places} {inst : Dg} {region i : Nat} :
-    KidChecked C mem at_ inst region i → KidChecked C' mem at_ inst region i :=
-  fun ⟨⟨a, b, f, ret, f', c⟩, w, i', l⟩ => ⟨⟨a, b, f, ret, f', h _ c⟩, w, i', l⟩
+theorem KidChecked.mono {C C' : SRec → Prop} (h : ∀ c, C c → C' c) {mem : Heap} {inst keys : Dg} {first cnt : Word} {i : Nat}
+    (k : KidChecked C mem inst keys first cnt i) : KidChecked C' mem inst keys first cnt i :=
+  { k with call := let ⟨f, f', c⟩ := k.call; ⟨f, f', h _ c⟩ }
 
-/-- **What an accepted run of a fold's book establishes.** `book` is any book whose region `0` is the fold's entry over the
-children's verifiers at `kids` and whose region `chain` is the chain's (as `foldBook` is, which the emitter checks of the book it
-writes). A record of region `0` that derives in the book's semantics with status `0`, carrying the root before and the instance:
+theorem FoldRun.mono {C C' : SRec → Prop} (h : ∀ c, C c → C' c) {mem : Heap} {n : Nat} {pre inst keys : Dg} {ret : Word}
+    (r : FoldRun H Q C mem n pre inst keys ret) : FoldRun H Q C' mem n pre inst keys ret :=
+  { r with kids := fun i hi => (r.kids i hi).mono h }
 
-* for each child, a record of its verifier's first region, on the child's part of the heap from an even base below `2^32`,
-  derives in the book's semantics with status `0`, the child's statement is of the instance, and the words the fold read of it
-  are the ones the verifier's wiring run pins (`KidChecked`);
-* the fold's checks hold of the children as the heap has them (`Kids`), so `fold_is_run` applies once each child's statement
-  is a run's;
-* the record returns a state book's result: the root after the last child, and as outputs the count and the three chains. -/
-theorem fold_entry_run (hs : IsComp H Q sponge) (book : SemBook) (at_ : Places) (kids : List Nat) {chain : Nat} (lt : chain < 2 ^ 64)
+/-- **What an accepted run of a fold's book establishes.** `book` is any book whose region `entry` is the fold's entry and whose
+region `ch` is the chain's (`foldBook_has`: `foldBook` is one). A record of the entry that derives in the book's semantics with
+status `0`, carrying the root before, the instance and, unless it is fixed, the hash of the keys, is of a run as `FoldRun` says, each call of a child's
+verifier a record that derives in the book's semantics. -/
+theorem fold_entry_run (hs : IsComp H Q sponge) (book : SemBook) (fixed : Option Dg) (n : Nat) {entry ch : Nat} (lt : ch < 2 ^ 64) (elt : entry < 2 ^ 64)
     (hids : ∀ src ∈ book.srcs, src.regionId < 2 ^ 64)
-    (hentry : ∀ src ∈ book.srcs, src.regionId = 0 → src = SemM.regionC 0 "ssq_fold" 1 8 (foldProg at_ kids chain))
-    (hchain : ∀ src ∈ book.srcs, src.regionId = chain → src = SemM.regionC chain "ssq_fold_chain" 1 8 (chainProg chain))
-    (mem : Heap) (r : SRec) (hder : BookSem book mem sponge r) (hreg : r.region = 0#64) (hst : r.status = 0#64) :
-    (∀ x ∈ kids.zipIdx, KidChecked (fun c => BookSem book mem sponge c) mem at_ (dgAt r.carry 4) x.1 x.2) ∧
-      Kids H Q (dgAt r.carry 0) zeroAc (kids.zipIdx.map fun x => kidAt mem at_.header x.2) ∧
-      recAt mem (mem r.ret).1 = endRoot (dgAt r.carry 0) (kids.zipIdx.map fun x => kidAt mem at_.header x.2) ∧
-      (List.range 13).map (spineWord mem (mem r.ret).2) =
-        (endAc H zeroAc (kids.zipIdx.map fun x => kidAt mem at_.header x.2)).words := by
-  have hRegions : ∀ src ∈ book.srcs, RegionSatisfiesContract book sponge (foldContracts H Q book chain) src := by
+    (hentry : ∀ src ∈ book.srcs, src.regionId = entry → src = SemM.regionC entry "ssq_fold" 1 (carried fixed) (foldProg fixed n ch))
+    (hchain : ∀ src ∈ book.srcs, src.regionId = ch → src = SemM.regionC ch "ssq_fold_chain" 1 8 (chainProg ch))
+    (mem : Heap) (r : SRec) (hder : BookSem book mem sponge r) (hreg : r.region = BitVec.ofNat 64 entry) (hst : r.status = 0#64) :
+    FoldRun H Q (fun c => BookSem book mem sponge c) mem n (dgAt r.carry 0) (dgAt r.carry 4) (keysOf fixed r.carry) r.ret := by
+  have hRegions : ∀ src ∈ book.srcs, RegionSatisfiesContract book sponge (foldContracts H Q book ch) src := by
     intro src hsrc
-    by_cases e : src.regionId = chain
+    by_cases e : src.regionId = ch
     · rw [hchain src hsrc e]; exact chain_region hs book lt
     · intro mem a0 a1 fuelIn cs rs _ _ _
-      show foldContracts H Q book chain src.regionId mem a0 a1 cs _
+      show foldContracts H Q book ch src.regionId mem a0 a1 cs _
       simp [foldContracts, e]
   cases hder with
   | mk _ calls hruns hcalls =>
     obtain ⟨src, hsrc, hid, hclen, rs, hret, _, hstatus, hfilt, hlogOk⟩ := hruns
-    have hz : src.regionId = 0 := by
-      have e : (BitVec.ofNat 64 src.regionId).toNat = 0 := by rw [hid, hreg]; rfl
-      rw [BitVec.toNat_ofNat, Nat.mod_eq_of_lt (hids src hsrc)] at e
-      exact e
+    have hz : src.regionId = entry := by
+      have e := congrArg BitVec.toNat (hid.trans hreg)
+      rwa [BitVec.toNat_ofNat, BitVec.toNat_ofNat, Nat.mod_eq_of_lt (hids src hsrc), Nat.mod_eq_of_lt elt] at e
     have he := hentry src hsrc hz
     subst he
-    obtain ⟨hsrc0, _, _, _⟩ := semRegionC_no_slots 0 "ssq_fold" 1 8 (foldProg at_ kids chain)
-    have hnc : (SemM.regionC 0 "ssq_fold" 1 8 (foldProg at_ kids chain)).ncarry = 8 := by rw [hsrc0]
+    obtain ⟨hsrc0, _, _, _⟩ := semRegionC_no_slots entry "ssq_fold" 1 (carried fixed) (foldProg fixed n ch)
+    have hnc : (SemM.regionC entry "ssq_fold" 1 (carried fixed) (foldProg fixed n ch)).ncarry = carried fixed := by rw [hsrc0]
     rw [hnc] at hclen
-    have hch : ∀ c, (BookSem book mem sponge c ∧ ContractCallOk (foldContracts H Q book chain) mem c) →
-        c.region = BitVec.ofNat 64 chain → c.status = 0#64 → Chained H Q mem c.arg0 c.arg1 c.carry c.ret := by
+    have hch : ∀ c, (BookSem book mem sponge c ∧ ContractCallOk (foldContracts H Q book ch) mem c) →
+        c.region = BitVec.ofNat 64 ch → c.status = 0#64 → Chained H Q mem c.arg0 c.arg1 c.carry c.ret := by
       intro c hc hr hs0
       have h := hc.2 hs0
       rw [hr, BitVec.toNat_ofNat, Nat.mod_eq_of_lt lt] at h
       simpa [foldContracts] using h
-    have hlog : ∀ qr ∈ (evalSrc (SemM.regionC 0 "ssq_fold" 1 8 (foldProg at_ kids chain)) r.arg0 r.arg1 r.fuelIn r.carry rs).log,
-        EnvLogOk mem sponge (fun c => BookSem book mem sponge c ∧ ContractCallOk (foldContracts H Q book chain) mem c) qr := by
+    have hlog : ∀ qr ∈ (evalSrc (SemM.regionC entry "ssq_fold" 1 (carried fixed) (foldProg fixed n ch)) r.arg0 r.arg1 r.fuelIn r.carry rs).log,
+        EnvLogOk mem sponge (fun c => BookSem book mem sponge c ∧ ContractCallOk (foldContracts H Q book ch) mem c) qr := by
       intro qr hqr
       refine ⟨hlogOk qr hqr, fun c hc => ?_⟩
       have hd : BookSem book mem sponge c := hcalls c (by rw [← hfilt]; exact List.mem_filterMap.mpr ⟨qr, hqr, hc⟩)
-      exact ⟨hd, prove_sembook_all_records book hids sponge (foldContracts H Q book chain) hRegions mem c hd⟩
-    have key := (SemM.evalSrcC_wp 0 "ssq_fold" 1 8 (foldProg at_ kids chain) r.arg0 r.arg1 r.fuelIn r.carry hclen rs
+      exact ⟨hd, prove_sembook_all_records book hids sponge (foldContracts H Q book ch) hRegions mem c hd⟩
+    have key := (SemM.evalSrcC_wp entry "ssq_fold" 1 (carried fixed) (foldProg fixed n ch) r.arg0 r.arg1 r.fuelIn r.carry hclen rs
       (fun ret log => (∀ qr ∈ log, EnvLogOk mem sponge
-          (fun c => BookSem book mem sponge c ∧ ContractCallOk (foldContracts H Q book chain) mem c) qr) →
-        (∀ x ∈ kids.zipIdx, KidChecked (fun c => BookSem book mem sponge c) mem at_ (dgAt r.carry 4) x.1 x.2) ∧
-          Kids H Q (dgAt r.carry 0) zeroAc (kids.zipIdx.map fun x => kidAt mem at_.header x.2) ∧
-          recAt mem (mem ret).1 = endRoot (dgAt r.carry 0) (kids.zipIdx.map fun x => kidAt mem at_.header x.2) ∧
-          (List.range 13).map (spineWord mem (mem ret).2) =
-            (endAc H zeroAc (kids.zipIdx.map fun x => kidAt mem at_.header x.2)).words)
+          (fun c => BookSem book mem sponge c ∧ ContractCallOk (foldContracts H Q book ch) mem c) qr) →
+        FoldRun H Q (fun c => BookSem book mem sponge c) mem n (dgAt r.carry 0) (dgAt r.carry 4) (keysOf fixed r.carry) ret)
       (fun V es₁ _ _ hvc _ => ⟨fun hlen₁ hgLt hgBit hAgF hStF hLogF => by
-        have hpre : DW.v V (dwAt 2) = dgAt r.carry 0 :=
-          Dg.ext (hvc 0 (by decide)) (hvc 1 (by decide)) (hvc 2 (by decide)) (hvc 3 (by decide))
-        have hinst : DW.v V (dwAt 6) = dgAt r.carry 4 :=
-          Dg.ext (hvc 4 (by decide)) (hvc 5 (by decide)) (hvc 6 (by decide)) (hvc 7 (by decide))
-        have h := ((foldProg_bwp (H := H) (Q := Q) (es := es₁) at_ kids chain hch).weaken
+        have hd : ∀ j (_ : j + 3 < carried fixed), DW.v V (dwAt (2 + j)) = dgAt r.carry j := fun j hj =>
+          Dg.ext (hvc j (by omega)) (hvc (j + 1) (by omega)) (hvc (j + 2) (by omega)) (hvc (j + 3) (by omega))
+        have hc : 8 ≤ carried fixed := by unfold carried; split <;> decide
+        have hk : fixed.getD (DW.v V (dwAt 10)) = keysOf fixed r.carry := by
+          cases fixed with
+          | none => exact hd 8 (by decide)
+          | some d => rfl
+        have h := ((foldProg_bwp (H := H) (Q := Q) (es := es₁) fixed n ch hch).weaken
           (Q := fun retW _ _ =>
-            (∀ x ∈ kids.zipIdx, KidChecked (fun c => BookSem book mem sponge c) mem at_ (dgAt r.carry 4) x.1 x.2) ∧
-              Kids H Q (dgAt r.carry 0) zeroAc (kids.zipIdx.map fun x => kidAt mem at_.header x.2) ∧
-              recAt mem (mem (V retW.id)).1 = endRoot (dgAt r.carry 0) (kids.zipIdx.map fun x => kidAt mem at_.header x.2) ∧
-              (List.range 13).map (spineWord mem (mem (V retW.id)).2) =
-                (endAc H zeroAc (kids.zipIdx.map fun x => kidAt mem at_.header x.2)).words)
-          (fun _ _ _ _ ⟨a, b, c, d⟩ => by
-            rw [hpre] at b c
-            rw [hinst] at a
-            exact ⟨fun x hx => (a x hx).mono fun _ hc => hc.1, b, c, d⟩)).hold hlen₁ hgLt hgBit hAgF hStF hLogF
+            FoldRun H Q (fun c => BookSem book mem sponge c) mem n (dgAt r.carry 0) (dgAt r.carry 4) (keysOf fixed r.carry) (V retW.id))
+          (fun _ _ _ _ h => by
+            have h := h.mono (C' := fun c => BookSem book mem sponge c) fun _ hc => hc.1
+            rwa [hd 0 (by omega), hd 4 (by omega), hk] at h)).hold hlen₁ hgLt hgBit hAgF hStF hLogF
         exact h⟩)
       (hstatus.trans hst)).2 hlog
     rw [hret] at key
     exact key
 
-/-- **A checked child's verifier accepted, in the verifier's own book.** `big` holds the copy of `child` relocated to `region`
-and no other region numbered there (the emitter decides `relocatable`). Then the record `KidChecked` has of the copy's first
-region is a record of `child`'s region `0` over the child's part of the heap (`FpPcsLink.shifted`), with status `0` and
-selector `0`: what `TransparentDuplex.driver_sound_real` and `TransparentOpeningAccepts.opening_accepts` take of
-`TransparentEmit.book`. -/
-theorem kid_verified {big child : SemBook} {mem : Heap} {at_ : Places} {inst : Dg} {region i : Nat}
-    (hrel : FpPcsLink.relocatable region child = true)
-    (honly : ∀ s ∈ big.srcs, region ≤ s.regionId % 2 ^ 64 → s.regionId % 2 ^ 64 < region + child.srcs.length →
-      s ∈ FpPcsLink.relocate region child)
-    (hsize : region + child.srcs.length < 2 ^ 64) (hne : child.srcs ≠ [])
-    (h : KidChecked (fun c => BookSem big mem sponge c) mem at_ inst region i) :
-    ∃ f ret f', BookSem child (FpPcsLink.shifted mem (mem (BitVec.ofNat 64 (kidCells * i))).1) sponge
-      ⟨0#64, (mem (BitVec.ofNat 64 (kidCells * i))).2, 0#64, f, ret, f', 0#64, []⟩ := by
-  obtain ⟨⟨ev, _, f, ret, f', hc⟩, _⟩ := h
-  exact ⟨f, ret, f', FpPcsLink.relocate_entry child big region hrel honly hsize hne mem sponge _ _ _ _ _ _ _ hc ev⟩
+/-! ### The book -/
 
-/-! ### The book
+open PanZk.Zkvm.TransparentMachine (IsMachine Has has_of machine_sound machineBook ids describes nameOf readBy Ran Child IsProof)
+open PanZk.Zkvm.TransparentRun (Streams)
+open PanZk.Zkvm.TransparentDuplex (realSponge)
 
-One check of the book, which a program decides, in place of the side conditions above. -/
+theorem foldBook_ids (fixed : Option Dg) (n : Nat) : (foldBook fixed n).srcs.map (·.regionId) = List.range 11 := by
+  show (machineBook.srcs ++ _).map (·.regionId) = _
+  rw [List.map_append, ids]
+  obtain ⟨e, _, _, _⟩ := semRegionC_no_slots entryId "ssq_fold" 1 (carried fixed) (foldProg fixed n chainId)
+  obtain ⟨c, _, _, _⟩ := semRegionC_no_slots chainId "ssq_fold_chain" 1 8 (chainProg chainId)
+  simp only [List.map_cons, List.map_nil, e, c]
+  rfl
 
-/-- The fold's entry region and the chain's, as `foldBook` has them. -/
-def entrySrc (k : Nat) (at_ : Places) (child : SemBook) : SemSrc :=
-  SemM.regionC 0 "ssq_fold" 1 8
-    (foldProg at_ ((List.range k).map fun i => 1 + i * child.srcs.length) (1 + k * child.srcs.length))
+/-- The children's verifier in the fold's book is the one verifier. -/
+theorem foldBook_is (fixed : Option Dg) (n : Nat) : IsMachine (foldBook fixed n) := by
+  have key := has_of (foldBook fixed n) 11 (by decide) (foldBook_ids fixed n)
+  exact ⟨key 0 _ rfl, key 1 _ rfl, key 2 _ rfl, key 3 _ rfl, key 4 _ rfl, key 5 _ rfl, key 6 _ rfl, key 7 _ rfl, key 8 _ rfl⟩
 
-def chainSrc (k : Nat) (child : SemBook) : SemSrc :=
-  SemM.regionC (1 + k * child.srcs.length) "ssq_fold_chain" 1 8 (chainProg (1 + k * child.srcs.length))
+/-- **What a proof of a fold's run says of the fold** (`fold_entry_run` for `foldBook`). -/
+theorem foldBook_run (hs : IsComp H Q sponge) (fixed : Option Dg) (n : Nat) (mem : Heap) (r : SRec) (hder : BookSem (foldBook fixed n) mem sponge r)
+    (hreg : r.region = BitVec.ofNat 64 entryId) (hst : r.status = 0#64) :
+    FoldRun H Q (fun c => BookSem (foldBook fixed n) mem sponge c) mem n (dgAt r.carry 0) (dgAt r.carry 4) (keysOf fixed r.carry) r.ret := by
+  have hid := foldBook_ids fixed n
+  have key := has_of (foldBook fixed n) 11 (by decide) hid
+  have at_ : ∀ k src, (foldBook fixed n).srcs[k]? = some src → ∀ s ∈ (foldBook fixed n).srcs, s.regionId = k → s = src :=
+    fun k src hk s hm e => key k src hk s hm (by rw [e])
+  refine fold_entry_run hs (foldBook fixed n) fixed n (entry := entryId) (ch := chainId) (by decide) (by decide) (fun s hm => ?_)
+    (at_ entryId _ rfl) (at_ chainId _ rfl) mem r hder hreg hst
+  have := List.mem_map_of_mem (f := (·.regionId)) hm
+  rw [hid, List.mem_range] at this
+  exact Nat.lt_trans this (by decide)
 
-/-- **What is to be decided of a fold's book**, and all `fold_sound` takes of it: its region numbers are below `2^64`; the
-region numbered `0` is the entry and the one after the children's verifiers is the chain's; and for each child, the
-verifier's copy is a relocation the checker accepts (`FpPcsLink.relocatable`) and the regions numbered where the copy is are
-the copy's. -/
-def foldChecked (k : Nat) (at_ : Places) (child : SemBook) : Bool :=
-  decide (1 + k * child.srcs.length + 1 < 2 ^ 64) && !child.srcs.isEmpty &&
-    (foldBook k at_ child).srcs.all (fun s => decide (s.regionId < 2 ^ 64) && (s.regionId != 0 || s == entrySrc k at_ child) &&
-      (s.regionId != 1 + k * child.srcs.length || s == chainSrc k child)) &&
-    (List.range k).all fun i => FpPcsLink.relocatable (1 + i * child.srcs.length) child &&
-      (foldBook k at_ child).srcs.all fun s =>
-        !(decide (1 + i * child.srcs.length ≤ s.regionId) &&
-            decide (s.regionId < 1 + i * child.srcs.length + child.srcs.length)) ||
-          decide (s ∈ FpPcsLink.relocate (1 + i * child.srcs.length) child)
+/-- What a tree of proofs states, a proof being of a batch, or of a run of a fold's book over whose children the same holds: the
+instance, the roots before and after, and the outputs. The two books are the fold (`none`) and a root (`some` keys). A child is under
+its fold's instance, and is what the soundness of its proof (`kid_proof` says of which shape it is) gives to go on from: this takes
+the tree as given, and `StraightlineTreeReduction` is where one is extracted. -/
+inductive Proved (H : Comp) (Q : Asked) (sponge : SpongeRel) (n : Nat) : Dg → Dg → Dg → List Word → Prop
+  | batch {inst pre post : Dg} {outs : List Word} : IsRun H Q inst pre post outs → Proved H Q sponge n inst pre post outs
+  | fold (fixed : Option Dg) (mem : Heap) (r : SRec) : BookSem (foldBook fixed n) mem sponge r → r.region = BitVec.ofNat 64 entryId →
+      r.status = 0#64 → (∀ i < n, Proved H Q sponge n (dgAt r.carry 4) (kidAt mem i).pre (kidAt mem i).post (kidAt mem i).outs) →
+      Proved H Q sponge n (dgAt r.carry 4) (dgAt r.carry 0) (recAt mem (mem r.ret).1)
+        ((List.range 13).map (spineWord mem (mem r.ret).2))
 
-theorem foldChecked_facts {k : Nat} {at_ : Places} {child : SemBook} (h : foldChecked k at_ child = true) :
-    1 + k * child.srcs.length + 1 < 2 ^ 64 ∧ child.srcs ≠ [] ∧
-    (∀ s ∈ (foldBook k at_ child).srcs, s.regionId < 2 ^ 64) ∧
-    (∀ s ∈ (foldBook k at_ child).srcs, s.regionId = 0 → s = entrySrc k at_ child) ∧
-    (∀ s ∈ (foldBook k at_ child).srcs, s.regionId = 1 + k * child.srcs.length → s = chainSrc k child) ∧
-    ∀ i < k, FpPcsLink.relocatable (1 + i * child.srcs.length) child = true ∧
-      ∀ s ∈ (foldBook k at_ child).srcs, 1 + i * child.srcs.length ≤ s.regionId →
-        s.regionId < 1 + i * child.srcs.length + child.srcs.length →
-        s ∈ FpPcsLink.relocate (1 + i * child.srcs.length) child := by
-  simp only [foldChecked, Bool.and_eq_true, List.all_eq_true, decide_eq_true_eq, Bool.or_eq_true, bne_iff_ne, beq_iff_eq,
-    Bool.not_eq_true', List.isEmpty_eq_false_iff, ne_eq, List.mem_range, Bool.and_eq_false_iff, decide_eq_false_iff_not] at h
-  obtain ⟨⟨⟨h1, h2⟩, h3⟩, h4⟩ := h
-  refine ⟨h1, h2, fun s m => (h3 s m).1.1, fun s m z => ?_, fun s m z => ?_, fun i hi => ⟨(h4 i hi).1, fun s m a b => ?_⟩⟩
-  · rcases (h3 s m).1.2 with n | e
-    · exact absurd z n
-    · exact e
-  · rcases (h3 s m).2 with n | e
-    · exact absurd z n
-    · exact e
-  · rcases (h4 i hi).2 s m with n | e
-    · rcases n with n | n
-      · exact absurd a n
-      · exact absurd b n
-    · exact e
+/-- **What the root of a tree of folds states, one run of the step book states**, at any depth: from the root before the first batch
+to the root after the last, leaving what all of them leave, unless two blocks that were hashed collide. -/
+theorem proved_is_run (hs : IsComp H Q sponge) (nb : ¬ Book.Broken H Q) {n : Nat} (hn : 0 < n) {inst pre post : Dg}
+    {outs : List Word} (h : Proved H Q sponge n inst pre post outs) : IsRun H Q inst pre post outs := by
+  induction h with
+  | batch h => exact h
+  | fold fixed mem r hder hreg hst _ ih =>
+    have run := foldBook_run hs fixed n mem r hder hreg hst
+    rw [run.post, run.outs]
+    refine fold_is_run nb (fun e => ?_) run.linked fun k hk => ?_
+    · have := congrArg List.length e
+      simp at this
+      omega
+    · obtain ⟨i, hi, rfl⟩ := List.mem_map.mp hk
+      exact ih i (List.mem_range.mp hi)
 
-theorem zipIdx_map_range {α : Type} (g : Nat → α) (k : Nat) :
-    ((List.range k).map g).zipIdx = (List.range k).map fun i => (g i, i) := by
-  apply List.ext_getElem
-  · simp
-  · intro i h1 h2
-    simp
+theorem word_stream (mem : Heap) (m i : Nat) : TransparentMachine.word mem (2 * m + i) = heapStream mem (BitVec.ofNat 64 m) i := by
+  unfold TransparentMachine.word heapStream
+  rw [show (2 * m + i) / 2 = m + i / 2 by omega, show (2 * m + i) % 2 = i % 2 by omega, BitVec.zero_add, BitVec.ofNat_add]
 
-/-- **What an accepted run of the fold's book establishes**, of a book that passes `foldChecked`. A record of region `0`
-that derives in the book's semantics with status `0`, carrying the root before (its first four carried words) and the instance
-(the next four):
-
-* the fold's checks hold of the `k` children as the heap has them (`Kids`), and the record returns the root after the last
-  child and, as its outputs, the count and the three chains after all of them: with `fold_is_run`, the statement of the span
-  of the children once each child's statement is a run's;
-* of each child: its statement is of the instance, its actions are fewer than `actsBound`, the words read of it are the ones
-  its verifier's wiring run pins, and a record of region `0` of the verifier's own book derives over the child's part of the
-  heap with status `0` and selector `0`. That is what `TransparentDuplex.driver_sound_real` and
-  `TransparentOpeningAccepts.opening_accepts` take, when `child` is `TransparentEmit.book`. -/
-theorem fold_sound (hs : IsComp H Q sponge) {k : Nat} {at_ : Places} {child : SemBook} (hchk : foldChecked k at_ child = true)
-    (mem : Heap) (r : SRec) (hder : BookSem (foldBook k at_ child) mem sponge r) (hreg : r.region = 0#64)
-    (hst : r.status = 0#64) :
-    Kids H Q (dgAt r.carry 0) zeroAc ((List.range k).map fun i => kidAt mem at_.header i) ∧
-      recAt mem (mem r.ret).1 = endRoot (dgAt r.carry 0) ((List.range k).map fun i => kidAt mem at_.header i) ∧
-      (List.range 13).map (spineWord mem (mem r.ret).2) =
-        (endAc H zeroAc ((List.range k).map fun i => kidAt mem at_.header i)).words ∧
-      ∀ i < k, dgS (kidStream mem i) (at_.header + instAt) = dgAt r.carry 4 ∧
-        (kidStream mem i (at_.header + outsAt)).toNat < actsBound ∧
-        (∀ x ∈ at_.wiring, kidStream mem i (at_.header + x.1) = kidStream mem i x.2) ∧
-        ∃ f ret f', BookSem child (FpPcsLink.shifted mem (mem (BitVec.ofNat 64 (kidCells * i))).1) sponge
-          ⟨0#64, (mem (BitVec.ofNat 64 (kidCells * i))).2, 0#64, f, ret, f', 0#64, []⟩ := by
-  obtain ⟨hlt, hne, hids, hentry, hchain, hrel⟩ := foldChecked_facts hchk
-  obtain ⟨hk, hkids, hroot, houts⟩ := fold_entry_run hs (foldBook k at_ child) at_
-    ((List.range k).map fun i => 1 + i * child.srcs.length) (chain := 1 + k * child.srcs.length) (by omega) hids hentry hchain
-    mem r hder hreg hst
-  rw [zipIdx_map_range, List.map_map] at hkids hroot houts
-  refine ⟨hkids, hroot, houts, fun i hi => ?_⟩
-  have hm : (1 + i * child.srcs.length, i) ∈ ((List.range k).map fun i => 1 + i * child.srcs.length).zipIdx := by
-    rw [zipIdx_map_range]
-    exact List.mem_map.2 ⟨i, List.mem_range.2 hi, rfl⟩
-  have hc := hk _ hm
-  obtain ⟨hr, honly⟩ := hrel i hi
-  have hsize : 1 + i * child.srcs.length + child.srcs.length < 2 ^ 64 := by
-    have := Nat.mul_le_mul_right child.srcs.length (Nat.succ_le_of_lt hi)
-    rw [Nat.succ_mul] at this
+/-- **A checked child is a proof of the shape its key names.** Let `D` be the descriptor of a child `c` whose name is the key of
+the checked child `i`. Then either the fold read other words of the same name, which are given; or the child's part of the heap
+holds the streams of a proof of the shape `c`, whose statement is what the fold read as the child's. -/
+theorem kid_proof (fixed : Option Dg) (n : Nat) {mem : Heap} {dom : UInt8} {inst keys : Dg} {first cnt : Word} {i : Nat}
+    (h : KidChecked (fun c => BookSem (foldBook fixed n) mem (realSponge 12 dom) c) mem inst keys first cnt i)
+    (D : List Word) (c : Child) (hD : describes D c = true)
+    (hname : recAt mem (first + (kidKey mem i + kidKey mem i)) = dgS (fun j => (nameOf 12 D).getD j 0#64) 0) :
+    (readBy mem (kidBase mem i).toNat ≠ D ∧ nameOf 12 (readBy mem (kidBase mem i).toNat) = nameOf 12 D) ∨
+      ∃ S : Streams, IsProof c S ∧ ∀ j w, c.stated[j]? = some w → kidStream mem i (nameWords + j) = S 0 w := by
+  obtain ⟨f, f', hc⟩ := h.call
+  have hb : (kidBase mem i) = BitVec.ofNat 64 (kidBase mem i).toNat := (BitVec.ofNat_toNat ..).symm ▸ (by simp)
+  have hsum : BitVec.ofNat 64 ((kidBase mem i).toNat + (kidOut mem i).toNat) = kidBase mem i + kidOut mem i := by
+    rw [BitVec.ofNat_add, BitVec.ofNat_toNat, BitVec.ofNat_toNat]; simp
+  have hw : ∀ w, TransparentMachine.word mem (2 * ((kidBase mem i).toNat + (kidOut mem i).toNat) + w) = kidStream mem i w :=
+    fun w => by rw [word_stream, hsum]; rfl
+  have h2 : 2 ∣ (kidBase mem i).toNat := by
+    have e := h.even
+    rw [BitVec.getLsbD, Nat.testBit_zero, decide_eq_false_iff_not] at e
     omega
-  have hv := kid_verified (sponge := sponge) hr
-    (fun s m a b => honly s m (by rw [Nat.mod_eq_of_lt (hids s m)] at a; exact a)
-      (by rw [Nat.mod_eq_of_lt (hids s m)] at b; exact b)) hsize hne hc
-  obtain ⟨_, hw, hin, ha⟩ := hc
-  exact ⟨hin, ha, hw, hv⟩
+  have nm := h.name.trans hname
+  simp only [dgS, Dg.mk.injEq] at nm
+  rcases machine_sound (foldBook fixed n) (foldBook_is fixed n) mem dom (kidBase mem i).toNat (Nat.lt_trans h.low (by decide)) h2 _
+      ⟨hc, rfl, rfl, hb, rfl, rfl⟩ D c hD (fun j hj => by
+        rw [hw]
+        have : j = 0 ∨ j = 1 ∨ j = 2 ∨ j = 3 := by omega
+        rcases this with rfl | rfl | rfl | rfl
+        · exact nm.1
+        · exact nm.2.1
+        · exact nm.2.2.1
+        · exact nm.2.2.2) with a | ⟨S, hS, hst⟩
+  · exact Or.inl a
+  · refine Or.inr ⟨S, hS, fun j w hj => ?_⟩
+    rw [← hst j w hj, Nat.add_assoc, hw]
+    rfl
 
 end Regions
 
-#assert_std_axioms kids_linked fold_is_run folded_is_run chain_region wordM_bwp fourM_bwp wiredM_bwp childM_bwp itemsM_bwp
-  statementM_bwp items_of_chained kidM_bwp kidsM_bwp foldProg_bwp fold_entry_run kid_verified foldChecked_facts zipIdx_map_range fold_sound
+#assert_std_axioms kids_linked fold_is_run folded_is_run chain_region childM_bwp keyM_bwp keysM_bwp itemsM_bwp statementM_bwp
+  items_of_chained kidM_bwp kidsM_bwp foldProg_bwp fold_entry_run foldBook_is foldBook_run proved_is_run kid_proof
 
 end PanZk.Zkvm.SolanaSquared.Fold

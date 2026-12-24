@@ -1,14 +1,15 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
 import PanZk.Zkvm.TransparentEmit
 import PanZk.Zkvm.SemVmBookDigest
-import PanZk.Zkvm.FpPcsLink
+import PanZk.Zkvm.TransparentMachineBook
 import PanZk.Zkvm.SolanaSquaredBook.Program
 
 /-!
-# Consecutive batches of a SolanaSquared ledger as one proof
+# Consecutive batches of a SolanaSquared ledger as one proof, at any depth
 
-A state book whose run verifies `k` transparent proofs of the step book, each from the root the one before it left, and ends
-in one statement: from the first's root to the last's, of one instance. The verifier of a proof of it holds no child proof.
+A state book whose run verifies `k` transparent proofs, each of a batch of the step book or of such a fold, each from the root
+the one before it left, and ends in one statement: from the first's root to the last's, of one instance. The verifier of a proof
+of it holds no child proof.
 
 **The statement is a span's** (`SolanaSquaredBook/BatchSpan`): the actions of all the children, and the digests of the
 claims they leave, of the entries they took in and of the exits they paid, each one chain over the children's in order. A
@@ -17,19 +18,13 @@ the blocks: for each child and each of the three digests it hashes them from zer
 into the chain so far (`chainProg`, one lane a block). So a child that leaves claims is carried, not refused; whoever
 checks the fold is told the claims as whoever checks a batch is, and L1 settles a fold as it settles a span.
 
-**The children's verifier** is the transparent child book (`TransparentEmit.book`: every coprocessor run, the replay of the
-duplex, the binding step and the `BinPcs` opening), built for the *shape* of a batch and for any statement. The words of
-the statement that differ between two batches (`varying`) are absorbed unchecked where they occur: in the header, and among
-the constants of the wiring run, whose program recovers their bits (`TransparentWiring.freeBits`). The copies
-of the book are relocated (`FpPcsLink.relocate`), each reading its own part of the heap.
+**The children's verifier** is the one of every shape (`TransparentMachine.machineBook`), once for all children: a child's part of
+the heap starts with the descriptor of its shape, whose name the verifier leaves before the child's statement (its *out record*).
 
-**The fold** (`foldProg`, region 0) calls the copies in order and reads the statements from the words they absorbed. For
-each child the wiring's words are the header's, the instance is the public one, and it starts where the one before it ends.
-
-A child's other header words (the program's digest, the entry, the fuel limit, the outcome, the trace's shape, the
-layout and the opening's parameters) are constants of the book. The shape is that of a *room* (`panzk-zkvm`
-`solana_squared::step::l1::Room`): every batch with no more items of each kind than the room has is proved at it, so a
-fold is of any `k` such batches.
+**The keys** are the names of the descriptors a fold takes children of, a list whose hash is a public word of the fold's
+statement. The first name is of proofs of this book, and a child under it must have the same keys in its statement; the others are
+of the step book's proofs, in each room. So the book names no shape and not itself, and a fold's keys are those of every fold below
+it. Whoever checks the root knows the list.
 -/
 
 namespace PanZk.Zkvm.SolanaSquared.Fold
@@ -37,7 +32,7 @@ namespace PanZk.Zkvm.SolanaSquared.Fold
 open PanZk.Zkvm.SemVmRegionsEmit
 open PanZk.Zkvm.SemDsl
 open PanZk.Zkvm.SemVmState
-open PanZk.Zkvm.SolanaSquared.Book (DW readD allocD sameD hashD dwAt)
+open PanZk.Zkvm.SolanaSquared.Book (Dg DW readD allocD sameD hashD dwAt)
 
 set_option autoImplicit false
 
@@ -60,17 +55,18 @@ limit and the outcome. A state book's statement has its arguments and outputs fr
 another book's ends there. -/
 def varying (n : Nat) : List Nat := (List.range n).filter fun i => preAt ≤ i && i != 10
 
-/-- Where the entry record holds statement word `i`, from the record's first word (`sem_vm.rs` `pin_entry_statement`): the first
-fifteen are where every book's entry has them, and in the step book's each output is beside its list cell. -/
-def entryWord (i : Nat) : Nat :=
+/-- Where the entry record holds statement word `i` of a book with `nargs` public arguments, from the record's first word (`sem_vm.rs`
+`pin_entry_statement`): the first fifteen are where every book's entry has them, and in a state book's the arguments follow the
+entry's own words, and each output is beside its list cell (`SemVmState.sArg`, `sOut`). -/
+def entryWord (nargs i : Nat) : Nat :=
   if i < 4 then i + 1
   else if i < 8 then i - 4 + 8
   else if i = 8 then 5
   else if i = 9 then 6
   else if i = 10 then 7
   else if i < 15 then i - 11 + 16
-  else if i < 19 then i - 15 + 24
-  else 31 + 2 * (i - 19)
+  else if i < 15 + nargs then i - 15 + 24
+  else 27 + nargs + 2 * (i - 15 - nargs)
 
 /-- Where a child's streams hold its statement: the absorbed word of statement word `0` in the header, and of each varying
 word in the wiring run. -/
@@ -93,29 +89,48 @@ def fourM (f : Nat → SemM (W .u64)) (i : Nat) : SemM DW := do
   let d ← f (i + 3)
   pure ⟨a, b, c, d⟩
 
-/-- Verify the child whose part of the heap starts at `base` with the copy of the verifier at region `region`, and
-return where its absorbed words are. The child's own checks are on addresses below `2^32` from an even base. -/
-def childM (region : Nat) (base desc : W .u64) : SemM (W .u64) := do
+/-- The words of an out record before the statement: the descriptor's name. -/
+def nameWords : Nat := 4
+
+/-- The public words of a fold after the instance: the hash of its keys. Its outputs come after them. -/
+def keysAt : Nat := 19
+
+/-- Verify the child whose part of the heap starts at `base`, and return where its out record is. The verifier's own checks are
+on addresses below `2^32` from an even base. Word 9 of a descriptor is the cell of the out record, which the verifier returns. -/
+def childM (base : W .u64) : SemM (W .u64) := do
   let zero ← constW 0#64
   let odd ← bit0W base
   let even ← ~w odd
   requireW even
   let top ← constW 0x100000000#64
   requireLtW base top
-  let r ← constW (BitVec.ofNat 64 region)
-  let _ ← callW r desc zero [base]
-  let d ← base +w desc
-  let s ← consReadW d.toConsPtr
-  base +w s.1
+  let h ← addKW base 4#64
+  let hd ← consReadW h.toConsPtr
+  let out ← callW zero zero base []
+  requireEqW out hd.2
+  base +w out
 
-/-- For each varying word, the wiring's copy is the header's. -/
-def wiredM (header : Nat) (p : W .u64) : List (Nat × Nat) → SemM Unit
-  | [] => pure ()
-  | (i, w) :: rest => do
-    let a ← wordM p (header + i)
-    let b ← wordM p w
-    requireEqW a b
-    wiredM header p rest
+/-- The child with the out record at `p` is of the shape that key `j` names, of the `n` keys whose blocks start at `first`; and if
+that is the first, its keys are `keys`. The result is `p`, or for a fold `p` with the cells of the keys added, so that the
+outputs are at one place from it. -/
+def keyM (p j first n : W .u64) (keys : DW) : SemM (W .u64) := do
+  requireLtW j n
+  let t ← j +w j
+  let c ← first +w t
+  let want ← readD c
+  let name ← fourM (fun i => wordM p (0 + i)) 0
+  sameD name want
+  let f ← isZeroW j
+  let own ← fourM (fun i => wordM p (nameWords + i)) keysAt
+  let a ← muxW f own.a keys.a
+  let b ← muxW f own.b keys.b
+  let c ← muxW f own.c keys.c
+  let d ← muxW f own.d keys.d
+  sameD ⟨a, b, c, d⟩ keys
+  let two ← constW 2#64
+  let zero ← constW 0#64
+  let s ← muxW f two zero
+  p +w s
 
 /-- A child's statement as wires: the roots before and after, the instance, and the step book's outputs: the actions, and the
 digests of the claims, of the entries and of the exits. -/
@@ -128,20 +143,20 @@ structure Stated where
   deposits : DW
   exits : DW
 
-/-- A child's statement, its wiring's words the header's. -/
-def statementM (at_ : Places) (p : W .u64) : SemM Stated := do
-  wiredM at_.header p at_.wiring
-  let pre ← fourM (fun i => wordM p (at_.header + i)) preAt
-  let post ← fourM (fun i => wordM p (at_.header + i)) settledAt
-  let inst ← fourM (fun i => wordM p (at_.header + i)) instAt
-  let acts ← wordM p (at_.header + outsAt)
-  let cl ← fourM (fun i => wordM p (at_.header + i)) (outsAt + 1)
-  let dp ← fourM (fun i => wordM p (at_.header + i)) (outsAt + 5)
-  let ex ← fourM (fun i => wordM p (at_.header + i)) (outsAt + 9)
+/-- A child's statement: the roots and the instance from its out record at `p`, the outputs from `q`. -/
+def statementM (p q : W .u64) : SemM Stated := do
+  let pre ← fourM (fun i => wordM p (nameWords + i)) preAt
+  let post ← fourM (fun i => wordM p (nameWords + i)) settledAt
+  let inst ← fourM (fun i => wordM p (nameWords + i)) instAt
+  let acts ← wordM q (nameWords + outsAt)
+  let cl ← fourM (fun i => wordM q (nameWords + i)) (outsAt + 1)
+  let dp ← fourM (fun i => wordM q (nameWords + i)) (outsAt + 5)
+  let ex ← fourM (fun i => wordM q (nameWords + i)) (outsAt + 9)
   pure ⟨pre, post, inst, acts, cl, dp, ex⟩
 
-/-- The cells a child has at the start of the heap, child `i` from cell `kidCells * i`: its base and descriptor, then of its
-claims, of the entries it took in and of its exits the first cell of their blocks and how many there are. -/
+/-- The cells a child has at the start of the heap, child `i` from cell `kidCells * i`: its base and which key it is of, then of its
+claims, of the entries it took in and of its exits the first cell of their blocks and how many there are. After the children the
+same of the keys. -/
 def kidCells : Nat := 4
 
 /-- Actions a child has fewer than, so that the sum over the children is the number it is. -/
@@ -193,38 +208,66 @@ structure Sofar where
   deposits : DW
   exits : DW
 
-/-- Child `i`, whose verifier is at `region`, after the children `s` is of: it starts where they end and is of the instance, and
-`s` with what it adds. `z` is the digest of nothing and `bound` is `actsBound`. -/
-def kidM (at_ : Places) (chain : Nat) (inst z : DW) (bound : W .u64) (region i : Nat) (s : Sofar) : SemM Sofar := do
+/-- What every child is checked against: the instance, the digest of nothing, `actsBound`, and the keys: their hash, the first
+cell of their blocks and how many there are. -/
+structure Common where
+  inst : DW
+  z : DW
+  bound : W .u64
+  keys : DW
+  first : W .u64
+  count : W .u64
+
+/-- Child `i` after the children `s` is of: it is of one of the keys, starts where they end and is of the instance, and `s` with
+what it adds. -/
+def kidM (chain : Nat) (k : Common) (i : Nat) (s : Sofar) : SemM Sofar := do
   let c ← constW (BitVec.ofNat 64 (kidCells * i))
   let bd ← consReadW c.toConsPtr
-  let p ← childM region bd.1 bd.2
-  let st ← statementM at_ p
+  let p ← childM bd.1
+  let q ← keyM p bd.2 k.first k.count k.keys
+  let st ← statementM p q
   sameD st.pre s.root
-  sameD st.inst inst
-  requireLtW st.acts bound
+  sameD st.inst k.inst
+  requireLtW st.acts k.bound
   let acts ← s.acts +w st.acts
-  let cl ← itemsM chain (kidCells * i + 1) z st.claims s.claims
-  let dp ← itemsM chain (kidCells * i + 2) z st.deposits s.deposits
-  let ex ← itemsM chain (kidCells * i + 3) z st.exits s.exits
+  let cl ← itemsM chain (kidCells * i + 1) k.z st.claims s.claims
+  let dp ← itemsM chain (kidCells * i + 2) k.z st.deposits s.deposits
+  let ex ← itemsM chain (kidCells * i + 3) k.z st.exits s.exits
   pure ⟨st.post, acts, cl, dp, ex⟩
 
-/-- The children in order, each with its verifier's first region and its number. -/
-def kidsM (at_ : Places) (chain : Nat) (inst z : DW) (bound : W .u64) : List (Nat × Nat) → Sofar → SemM Sofar
+/-- The children in order, each by its number. -/
+def kidsM (chain : Nat) (k : Common) : List Nat → Sofar → SemM Sofar
   | [], s => pure s
-  | (region, i) :: rest, s => do
-    let s' ← kidM at_ chain inst z bound region i s
-    kidsM at_ chain inst z bound rest s'
+  | i :: rest, s => do
+    let s' ← kidM chain k i s
+    kidsM chain k rest s'
 
-/-- `0`: carried are the root before and the instance. `kids` are the first regions of the children's verifiers, in the
-children's order, and `chain` is the region of `chainProg`. The outputs are a state book's: a cell each, the last first. -/
-def foldProg (at_ : Places) (kids : List Nat) (chain : Nat) : SemM (W .u64) := do
+/-- The words a fold carries: the root before, the instance and, if it is not `fixed`, the hash of the keys. -/
+def carried (fixed : Option Dg) : Nat := if fixed.isSome then 8 else 12
+
+/-- The hash of the keys: a constant, or carried. -/
+def keysM : Option Dg → SemM DW
+  | none => pure (dwAt 10)
+  | some d => do
+    let a ← constW d.a
+    let b ← constW d.b
+    let c ← constW d.c
+    let d ← constW d.d
+    pure ⟨a, b, c, d⟩
+
+/-- The entry of a fold of `n` children: carried are the root before, the instance and the hash of the keys unless it is `fixed`.
+`chain` is the region of `chainProg`. The outputs are a state book's: a cell each, the last first. -/
+def foldProg (fixed : Option Dg) (n chain : Nat) : SemM (W .u64) := do
   let pre : DW := dwAt 2
   let inst : DW := dwAt 6
+  let keys ← keysM fixed
   let zero ← constW 0#64
   let z : DW := ⟨zero, zero, zero, zero⟩
   let bound ← constW (BitVec.ofNat 64 actsBound)
-  let s ← kidsM at_ chain inst z bound kids.zipIdx ⟨pre, zero, z, z, z⟩
+  let _ ← itemsM chain (kidCells * n) z keys z
+  let kc ← constW (BitVec.ofNat 64 (kidCells * n))
+  let kl ← consReadW kc.toConsPtr
+  let s ← kidsM chain ⟨inst, z, bound, keys, kl.1, kl.2⟩ (List.range n) ⟨pre, zero, z, z, z⟩
   let post ← allocD s.root
   let s12 ← consAllocW s.exits.d zero
   let s11 ← consAllocW s.exits.c s12.fromConsPtr
@@ -242,18 +285,20 @@ def foldProg (at_ : Places) (kids : List Nat) (chain : Nat) : SemM (W .u64) := d
   let ret ← consAllocW post.fromHashPtr s0.fromConsPtr
   pure ret.fromConsPtr
 
-/-- The public words are the step book's: the instance; the actions, then the digests of the claims, of the entries and of
-the exits. -/
-def foldAbi : StateAbi := ⟨4, 13⟩
+/-- The public words: the instance and, unless it is fixed, the hash of the keys; the actions, then the digests of the claims, of the entries and of
+the exits, as the step book has them. -/
+def foldAbi (fixed : Option Dg) : StateAbi := ⟨carried fixed - 4, 13⟩
 
-/-- The fold of `k` children over the children's verifier `child`. -/
-def foldBook (k : Nat) (at_ : Places) (child : SemBook) : SemBook :=
-  let n := child.srcs.length
-  let chain := 1 + k * n
-  { name := "solana_squared_fold_v2", hashKind := .turboShake12, rootMode := .arenaHashPtr,
-    srcs := SemM.regionC 0 "ssq_fold" 1 8 (foldProg at_ ((List.range k).map fun i => 1 + i * n) chain) ::
-      ((List.range k).flatMap fun i => FpPcsLink.relocate (1 + i * n) child) ++
-      [SemM.regionC chain "ssq_fold_chain" 1 8 (chainProg chain)] }
+/-- The fold's own regions come after the verifier's nine: its entry, where a run starts, and the chain. -/
+def entryId : Nat := 9
+def chainId : Nat := 10
+
+/-- The fold of `n` children. With no `fixed` keys their hash is in its statement, so that it can be a child of itself. A *root* has
+them fixed, once the emitter knows the shapes: its statement is a span's, word for word, and is no child of a fold. -/
+def foldBook (fixed : Option Dg) (n : Nat) : SemBook :=
+  { name := if fixed.isSome then "solana_squared_root" else "solana_squared_fold", hashKind := .turboShake12, rootMode := .arenaHashPtr,
+    srcs := TransparentMachine.machineBook.srcs ++
+      [SemM.regionC entryId "ssq_fold" 1 (carried fixed) (foldProg fixed n chainId), SemM.regionC chainId "ssq_fold_chain" 1 8 (chainProg chainId)] }
 
 /-! ## Emission -/
 
@@ -273,7 +318,7 @@ def shape (F : Dsig.BinField.ChallengeField) (dir : String) : IO (Shape F) := do
   let bad {α : Type} (s : String) : IO α := throw (IO.userError s)
   let shape := rows (← IO.FS.readFile s!"{dir}/shape.txt")
   let some [stAt, _] := shapeLine shape ["header", "statement"] | bad "shape.txt: expected header statement <first word> <count>"
-  let some [words] := shapeLine shape ["statement_words"] | bad "shape.txt: expected statement_words <count>"
+  let some [words, nargs] := shapeLine shape ["statement_words"] | bad "shape.txt: expected statement_words <count> <arguments>"
   -- One word of length and eight of the program come first.
   let header := stAt + 9
   let some seg := shape.find? fun r => r.take 2 == ["segment", "entry"] | bad "shape.txt: no entry segment"
@@ -288,7 +333,7 @@ def shape (F : Dsig.BinField.ChallengeField) (dir : String) : IO (Shape F) := do
   -- Each varying word is one constant of the wiring.
   let mut free := []
   for i in varying words do
-    match W.fixedWords.findIdx? (·.1 == entry / 64 + entryWord i) with
+    match W.fixedWords.findIdx? (·.1 == entry / 64 + entryWord nargs i) with
     | some k => free := free ++ [(i, k)]
     | none => bad s!"the wiring does not pin statement word {i}"
   unless W.fixedWords.all (fun (w, _) => (W.fixedWords.filter (·.1 == w)).length == 1) do bad "a word pinned twice"
@@ -298,25 +343,32 @@ def shape (F : Dsig.BinField.ChallengeField) (dir : String) : IO (Shape F) := do
   let at_ : Places := ⟨header, free.map fun (i, k) => (i, run.cur.apos + 2 + W.valuePlace k)⟩
   return { verifier := B, places := at_, bitsAt := close.epos, words }
 
-/-- `ssq-fold-emit <dir> <k>`: from the shape of a batch's transparent proof in `dir`, the state book of the fold of `k` such
-batches, the digest that names it in a statement (`digest.txt`) and the plans of a child's opening. -/
-def emit (dir : String) (k : Nat) : IO Unit := do
-  unless 0 < k && k * actsBound < 2 ^ 64 do throw (IO.userError s!"a fold of {k} children")
-  let { verifier := P, places := at_, bitsAt, words } ← shape Dsig.BinField.bin320 dir
-  unless words == stWords do throw (IO.userError s!"a statement of {words} words is not the step book's")
-  let B ← P.withOpening
-  let (child, _) ← B.checked
-  let book := foldBook k at_ child
+/-- Write the state book of a fold of `n` children to `<dir>/<name>.semstate`, and the digest that names it in a statement to
+`<dir>/<name>.digest`. -/
+def write (dir name : String) (fixed : Option Dg) (n : Nat) : IO Unit := do
+  unless 0 < n && n * actsBound < 2 ^ 64 do throw (IO.userError s!"a fold of {n} children")
+  let book := foldBook fixed n
   let regs := book.regions
   unless regs.all fun r => decide (SemVmLinks.RegionWF book r) do
     throw (IO.userError "the widths of the fold's ports do not agree")
-  let bytes := encodeStateBook book foldAbi
-  IO.FS.writeBinFile s!"{dir}/solana_squared_fold.semstate" bytes
+  let bytes := encodeStateBook book (foldAbi fixed)
+  IO.FS.writeBinFile s!"{dir}/{name}.semstate" bytes
   let digest := Dsig.Emit.turboShake256List bytes.data.toList SemVmBookDigest.bookDomain SemVmBookDigest.digestBytes
-  IO.FS.writeFile s!"{dir}/digest.txt" (String.join (digest.map SemVmBookDigest.hexByte) ++ "\n")
-  B.writePlans dir
-  IO.println s!"fold of {k}: {book.srcs.length} regions, {bytes.size} bytes, {at_.wiring.length} statement words of each child, bits from exports word {bitsAt}"
+  IO.FS.writeFile s!"{dir}/{name}.digest" (String.join (digest.map SemVmBookDigest.hexByte) ++ "\n")
+  IO.println s!"{name}, of {n}: {book.srcs.length} regions, {bytes.size} bytes"
 
-#assert_std_axioms chainProg itemsM kidM kidsM foldProg foldBook shape emit
+/-- `ssq-fold-emit <dir> <n>`: `solana_squared_fold`. `ssq-fold-emit <dir> <n> <four words>`: `solana_squared_root`, whose keys hash to
+the words. -/
+def main (args : List String) : IO Unit := do
+  let bad {α : Type} : IO α := throw (IO.userError "usage: ssq-fold-emit <dir> <children> [<four words of the keys' hash>]")
+  let dir :: n :: keys := args | bad
+  let some n := n.toNat? | bad
+  match keys.mapM String.toNat? with
+  | some [] => write dir "solana_squared_fold" none n
+  | some [a, b, c, d] =>
+    write dir "solana_squared_root" (some ⟨BitVec.ofNat 64 a, BitVec.ofNat 64 b, BitVec.ofNat 64 c, BitVec.ofNat 64 d⟩) n
+  | _ => bad
+
+#assert_std_axioms chainProg itemsM kidM kidsM foldProg foldBook shape write main
 
 end PanZk.Zkvm.SolanaSquared.Fold

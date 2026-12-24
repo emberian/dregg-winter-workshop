@@ -900,6 +900,6 @@ census	panzk-passkey	test:cdj_xorand	-	accepting_a_rejected_text_needs_a_false_t
 census	panzk-voleith	example:sealed_decision	-	equilibrium::	light	-	-
 census	panzk-zktls	lib	-	byte_class_gadgets_decide_every_byte_at_every_position word_record_limits_cover_header_and_circuit_boundaries	light	-	-
 webprover	dsig-solana-wire	lib	std	prover::code_tests prover::lanes prover::hashes	light	-	-
-ssq-fold	panzk-zkvm	lib	-	solana_squared::step::fold::tests::the_shapes_are_the_rooms solana_squared::step::fold::tests::the_program_checks_its_children	light	-	--nocapture
-ssq-fold	panzk-zkvm	lib	-	solana_squared::step::fold::tests::batches_of_a_room_are_one_proof	heavy	-	--nocapture
+ssq-fold	panzk-zkvm	lib	-	solana_squared::step::fold::tests::the_program_checks_its_children	light	-	--nocapture
+ssq-fold	panzk-zkvm	lib	-	solana_squared::step::fold::tests::folds_fold solana_squared::step::fold::tests::a_folds_receiver_holds_one_proof	heavy	-	--nocapture
 private-l3-runtime	panzk-zkvm	test:solana_squared_private_l3	-	-	light	-	--nocapture

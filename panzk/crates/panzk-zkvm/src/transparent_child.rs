@@ -489,7 +489,7 @@ impl Form {
             writeln!(shape[1], "segment {} {} {}", s.name, s.vars, s.offset).unwrap();
         }
         writeln!(shape[2], "trace_shape {trace_shape:?}").unwrap();
-        writeln!(shape[2], "statement_words {}", 15 + statement.args.len() + statement.outs.len()).unwrap();
+        writeln!(shape[2], "statement_words {} {}", 15 + statement.args.len() + statement.outs.len(), statement.args.len()).unwrap();
         Ok(Self { header_parts, header: (header_parts[0].1 + header_parts[1].1, header), shape })
     }
 }

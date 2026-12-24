@@ -10,12 +10,12 @@
 //! * `fp`: `fp_parallel_q22`, the grammars and the source table of the leaves that the registered fixed-point book verifies
 //!   (`source.txt`, `grammar0.txt`, `grammar3.txt`);
 //! * `static-reads`: `transparent_static_reads`, a child whose adjacent link has a group of several hosts;
-//! * `fold`: `solana_squared_fold/<room>`, every room whose batches a fold takes;
+//! * `fold`: `verifier/fold`, a fold in the room of folds. It reads the rooms' descriptors, `verifier/<room>/verifier.desc`, so it is no default;
 //! * `l1`: `solana_squared_l1/<room>`, every room L1 checks proofs in. The room `floor` is recorded from the certificate in
 //!   `ARTIFACTS/zklean_vaultfloor*`.
 //! * `verifier`: `verifier/<room>`, proofs on the last proof's wire in two rooms, whose descriptors the one verifier reads.
 //!
-//! These six are the default, and the job `panzk/recorded-shapes` of `scripts/artifacts.tsv`: a change of the proof format or of a
+//! These but `fold` are the default, and the job `panzk/recorded-shapes` of `scripts/artifacts.tsv`: a change of the proof format or of a
 //! book is followed by the shapes and the programs without anybody recording them. `last` writes the rooms on the last proof's
 //! wire (`solana_squared_l1/<room>-last`), which no job emits.
 
@@ -26,6 +26,7 @@ use std::time::Instant;
 use panzk_zkvm::solana_squared::self_upgrade::interface;
 use panzk_zkvm::solana_squared::step::{closed, fold, l1, l1_floor, last_wire::LastOpening};
 use panzk_zkvm::transparent_child::{TransparentChild, q22_leaf_child, static_reads_child};
+use panzk_zkvm::verifier_machine::Descriptor;
 use panzk_zkvm::zklean::ZkLeanTables;
 use panzk_zkvm::zolean::ZoleanWitness;
 
@@ -60,7 +61,7 @@ fn run() -> Result<(), Failed> {
     let artifacts = std::path::PathBuf::from(args.next().ok_or("the artifacts directory")?);
     let mut families: Vec<String> = args.collect();
     if families.is_empty() {
-        families = ["q22", "fp", "static-reads", "verifier", "fold", "l1"].map(String::from).into();
+        families = ["q22", "fp", "static-reads", "verifier", "l1"].map(String::from).into();
     }
     let write = |dir: &str, made: &mut dyn FnMut() -> Result<Files, Failed>| -> Result<(), Failed> {
         let now = Instant::now();
@@ -79,10 +80,9 @@ fn run() -> Result<(), Failed> {
             "fp" => write("fp_parallel_q22", &mut || Ok(panzk_zkvm::fixed_point_recursion::registered_leaf_files()?))?,
             "static-reads" => write("transparent_static_reads", &mut || child(&static_reads_child()?))?,
             "fold" => {
-                for name in fold::ROOMS {
-                    let room = fold::room(name).ok_or("a fold of no room")?;
-                    write(&format!("solana_squared_fold/{name}"), &mut || Ok(fold::shape_files(&room)?))?;
-                }
+                let of = |name: &str| -> Result<Descriptor, Failed> { Ok(Descriptor::from_bytes(&std::fs::read(artifacts.join("sem_vm/verifier").join(name).join("verifier.desc"))?)?) };
+                let rooms = [of(fold::ROOMS[0])?, of(fold::ROOMS[1])?];
+                write("verifier/fold", &mut || Ok(fold::fold_book().shape_files(rooms.clone())?))?;
             }
             "l1" => {
                 for (name, room) in l1::ROOMS {
