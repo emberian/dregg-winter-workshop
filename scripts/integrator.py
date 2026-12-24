@@ -1484,8 +1484,12 @@ def batch(c, wide=None, asked=False, alone=False):
     t["checkout"] = time.time() - t0
     sbf_build(src, c, d)
     t["sbf"] = time.time() - t0 - sum(t.values())
-    good, bad = [], []
-    for g in gate_rows(src):
+    good, bad, rows = [], [], gate_rows(src)
+    # A file that lost its rows by accident (e5144827f was empty for a quarter of a minute) must not take every gate's history with it.
+    if S.get("rows") and sum(1 for g in rows if not g.get("request")) < S["rows"] // 2:
+        raise RuntimeError(f"{GATES} at {c[:9]} has {len(rows)} rows, and had {S['rows']}: not taken")
+    S["rows"] = sum(1 for g in rows if not g.get("request"))
+    for g in rows:
         if g.get("bad"):
             bad.append((g, g["bad"]))
             continue
@@ -1661,7 +1665,8 @@ def batch(c, wide=None, asked=False, alone=False):
     def finish():
         doing("tests", f"testing {c[:9]}: {len(light)} light gates in {len(work)} runs")
         try:
-            in_turn(work, one, LIGHT_JOBS, room_for)
+            # When its time is up, one() leaves what it is given to the next batch: that needs no memory.
+            in_turn(work, one, LIGHT_JOBS, lambda gs: FORGE and time.time() - begun[0] > BATCH_S and S["head"] != c or room_for(gs))
         finally:
             view and view.drop()
         t["tests"] = time.time() - t0 - sum(t.values())
