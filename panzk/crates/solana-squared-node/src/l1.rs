@@ -879,7 +879,7 @@ impl<R: L1Rpc> VaultClient<R> {
         Pubkey::new_from_array(self.program_id)
     }
 
-    fn vault(&self) -> Pubkey {
+    pub(crate) fn vault(&self) -> Pubkey {
         Pubkey::new_from_array(self.vault_address)
     }
 
@@ -1946,7 +1946,9 @@ impl HttpRpc {
                     let mut reply: Value = r.into_json().map_err(|e| format!("{method}: not a JSON reply: {e}"))?;
                     if let Some(e) = reply.get("error").filter(|e| !e.is_null()) {
                         let text = e["message"].as_str().map_or_else(|| e.to_string(), str::to_owned);
-                        return Err(format!("{method}: {text} ({})", e["code"]));
+                        // A Solana from before the transactions of 4,096 bytes says only that one is too large.
+                        let old = if text.contains("too large") && text.contains("1232") { ". This Solana does not take transactions of 4,096 bytes, which the vault needs: Agave 4.5 does" } else { "" };
+                        return Err(format!("{method}: {text} ({}){old}", e["code"]));
                     }
                     return reply.get_mut("result").map(Value::take).ok_or_else(|| format!("{method}: a reply without a result"));
                 }

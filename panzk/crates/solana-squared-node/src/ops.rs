@@ -31,7 +31,7 @@ use crate::book::{Held, PLAIN, PoolEnv, accounts_of, flows_of};
 use crate::note_history::{self, History, Told};
 use crate::holder::Holder;
 use crate::config::{NetworkManifest, RoleConfig, RoleKind, decode_hex_exact, load_ed25519_signing_key, load_secret_32, load_solana_keypair};
-use crate::l1::{L1Action, L1Adapter as _, L1Rpc, MOST_ACCOUNTS, NoteOut, Payout, SolanaRpcL1Client, VaultClient, execution_name, is_opened_for};
+use crate::l1::{L1Action, L1Adapter as _, L1Rpc, L1VaultSnapshot, MOST_ACCOUNTS, NoteOut, Payout, SolanaRpcL1Client, VaultClient, execution_name, is_opened_for};
 use crate::wal::{Wal, WalRecord};
 
 #[derive(Debug, Subcommand)]
@@ -354,7 +354,14 @@ pub fn run(ops: Ops) -> Result<(), String> {
             let m = NetworkManifest::load(&by.manifest)?;
             let behind = behind.map(|k| k.to_bytes());
             if l1.staker(&me)?.is_none() {
+<<<<<<< /Users/ember/claude-tmp/opus-outsider-fresh-clone/t/panzk/crates/solana-squared-node/src/ops.rs
+                if l1.balance(&me)? == 0 {
+                    return Err(format!("{} has no SOL at {}: a first stake takes some 0.01 for rent and fees", Pubkey::new_from_array(me), m.l1_rpc_url));
+                }
+                println!("{}", to_leave(&l1.observe_vault()?, m.unbond_slots));
+=======
                 not_a_vote(&m)?;
+>>>>>>> /Users/ember/claude-tmp/opus-outsider-fresh-clone/new
                 has_tokens(&l1, &m, &me, amount.unwrap_or(m.min_bond))?;
                 return said(first_stake(&l1, &m, &me, amount, behind)?);
             }
@@ -807,10 +814,22 @@ fn has_tokens<R: L1Rpc>(l1: &VaultClient<R>, m: &NetworkManifest, me: &[u8; 32],
     }
 }
 
+<<<<<<< /Users/ember/claude-tmp/opus-outsider-fresh-clone/t/panzk/crates/solana-squared-node/src/ops.rs
+/// How long slots of L1 are, in days, at the 0.4 s that Solana aims at.
+fn days(slots: u64) -> u64 {
+    slots * 4 / (10 * 86_400)
+}
+
+/// What it takes to have a stake back that is put up now: whoever stakes should know it before.
+fn to_leave(v: &L1VaultSnapshot, window: u64) -> String {
+    let wait = dsig_solana_wire::samasika::released_after(v.genesis, v.slot_len, window, v.slot) - v.slot;
+    format!("a stake that is taken out is held back until nothing can convict it any more: for {wait} slots if it were today, some {} days at 0.4 s a slot", days(wait))
+=======
 /// Stakes are the votes on a network of producers, and no node knows a key that a new one would vote with: it would count in the total and vote for nothing, and with a third of the total nothing is
 /// final any more.
 fn not_a_vote(m: &NetworkManifest) -> Result<(), String> {
     if m.producers.is_some() { Err(crate::faucet::VOTES.into()) } else { Ok(()) }
+>>>>>>> /Users/ember/claude-tmp/opus-outsider-fresh-clone/new
 }
 
 /// The first stake of somebody who has none in this vault.
@@ -838,8 +857,9 @@ pub(crate) fn unstake<R: L1Rpc>(l1: &VaultClient<R>, me: &[u8; 32], amount: Opti
         Some(_) => {}
     }
     let units = l1.unstake(amount)?;
-    let s = staker(l1, me)?;
-    Ok(format!("{} is on its way out, at risk until after slot {}: then `release` pays it to the token account {} ({units} units)", s.unbonding, s.release, Pubkey::new_from_array(s.payout)))
+    let (s, now) = (staker(l1, me)?, l1.observe_vault()?.slot);
+    let wait = days(s.release.saturating_sub(now));
+    Ok(format!("{} is on its way out, at risk until after slot {}, some {wait} days at 0.4 s a slot: then `release` pays it to the token account {} ({units} units)", s.unbonding, s.release, Pubkey::new_from_array(s.payout)))
 }
 
 pub(crate) fn release<R: L1Rpc>(l1: &VaultClient<R>, who: &[u8; 32]) -> Result<String, String> {

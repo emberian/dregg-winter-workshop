@@ -6,14 +6,16 @@ A whole network on one machine: Solana, in a process that runs the real vault pr
 
 * A C compiler, bash 4 or later (macOS has 3.2: `brew install bash`), Python 3.11, rsync, curl and Git. On Ubuntu 24.04: `sudo apt install build-essential python3 rsync curl git`.
 * [rustup](https://rustup.rs) and [elan](https://github.com/leanprover/elan). They fetch the versions of Rust (1.99.1) and Lean (4.37.1) that the repository names, when it is first built.
-* `cargo build-sbf` of the Solana tools (4.0.0, with platform tools 1.53), for the vault program. It has to know `--arch v3`.
-* For the web app: Node with `npm`, the target `wasm32-unknown-unknown` of Rust, and Binaryen (`wasm-opt`).
+* `cargo-build-sbf` 4.0.0, which brings the platform tools 1.53, for the vault program.
+* The Solana tools 4.5.0, if you mean to have [a network that stays](#a-network-that-stays) or [a public one](operating.md). Earlier ones send no transactions of 4,096 bytes, and later ones than 4.0 have no `cargo-build-sbf` in them.
+* For the web app: Node with `npm`; [Binaryen](https://github.com/WebAssembly/binaryen/releases) (`wasm-opt` and `wasm-metadce`, version 133 here); and in the repository `rustup target add wasm32-unknown-unknown wasm32-wasip1-threads`.
 
 ```sh
 curl -sSf https://sh.rustup.rs | sh -s -- -y
 curl -sSf https://elan.lean-lang.org/elan-init.sh | sh -s -- -y
-sh -c "$(curl -sSfL https://release.anza.xyz/v4.0.0/install)"
+sh -c "$(curl -sSfL https://release.anza.xyz/v4.5.0/install)"
 . ~/.profile                    # or open a new terminal: all three add to PATH
+cargo install --locked cargo-build-sbf --version 4.0.0
 ```
 
 A network on one machine runs in 4 GB of memory; emitting and building the files takes up to 12 GB for each job at a time: [what machine it takes](operating.md#what-machine-it-takes).
@@ -26,7 +28,7 @@ cd dregg-winter-workshop
 scripts/emit-all --for solana-squared-node panzk/solana-squared-l1
 ```
 
-The first emission is long, because it builds the Lean projects and their proofs. On 24 December 2026 a fresh clone took two hours and twenty minutes for it, on eight threads of a laptop processor (Ryzen AI 9 HX 370, 83 GB of memory) that other builds were using, and 14 minutes more for the node. The clone then had 31 GB. Some jobs take 12 GB of memory by themselves, and one of the vault's verifier up to 16. Up to four run at a time (`-j`), as many as fit the machine's memory together. Later runs write only what changed.
+The first emission is long, because it builds the Lean projects and their proofs. On 24 December 2026 a fresh clone took two hours and twenty minutes for it, on eight threads of a laptop processor (Ryzen AI 9 HX 370, 83 GB of memory) that other builds were using, and 14 minutes more for the node. The clone then had 31 GB. Some jobs take 12 GB of memory by themselves. Up to four run at a time (`-j`), as many as fit the machine's memory together. Later runs write only what changed.
 
 `--for` finds the jobs from the crate's own sources. `scripts/emit-all` with no name emits everything, which takes far longer. If a build misses a file, `scripts/artifacts.tsv` names the job that writes it.
 
@@ -43,7 +45,7 @@ target/release/solana-squared localnet up --dir net \
 `$SOLANA_SQUARED_SBF_SO` can name the program instead of `--program`. When neither does, the vault runs on the program that Lean writes, if it has every instruction that the network asks for; else the
 command says which are missing and starts nothing. The directory must not hold a network already: keys are never written over.
 
-That starts ten processes:
+That starts eleven processes:
 
 | Process | Port, from `--base-port 18900` |
 |---|---|
@@ -51,6 +53,7 @@ That starts ten processes:
 | `sequencer` | 18901 |
 | `light-client`, which wallets ask | 18902 |
 | `watchtower` | 18903 |
+| `explorer` | 18908 |
 | `committee-0` … `committee-3` | 18910 … 18913 |
 | `prover-0`, `prover-1` | 18974, 18975 |
 
@@ -80,6 +83,8 @@ target/release/solana-squared localnet down --dir net
 
 `status` fails when a process is not healthy. `down` stops exactly the processes whose PID files are in the directory.
 
+**This network ends when you stop it.** Its Solana is in memory, and the nodes' logs are of that one. Start the next in a new directory, or make [one that stays](#a-network-that-stays).
+
 The directory has `network.toml` (the manifest that every node and wallet reads), one TOML file for each node, `keys/` with mode 0600, `wal/` with each node's log, and `cluster.toml` for [several machines](operating.md#several-machines).
 
 ## Use it
@@ -107,6 +112,62 @@ npm ci
 npm run build:wasm
 npm run dev        # http://127.0.0.1:5173
 ```
+
+## A network that stays
+
+Here Solana is `solana-test-validator`, which keeps its ledger on disk, and every batch settles by a proof, as on the public network. You may stop all of it and go on. These are the steps of [a public network](operating.md), which says what each choice means; on a validator of your own they cost nothing and take a minute.
+
+```sh
+S=$PWD/target/release/solana-squared
+U=http://127.0.0.1:8899
+
+solana-test-validator --quiet --ledger chain &       # the same command goes on after a stop
+solana-keygen new -s --no-bip39-passphrase -o deployer.json
+solana-keygen new -s --no-bip39-passphrase -o program.json
+solana -u $U -k deployer.json airdrop 100
+
+solana -u $U -k deployer.json program deploy --program-id program.json \
+  dsig-v2/crates/solana-squared-sbf/target/deploy/solana_squared_sbf.so
+$S keygen --out-dir mine --l1-rpc-url $U --program-id $(solana-keygen pubkey program.json) \
+  --execution l1-proof --no-pool --provers 1 --ticket-bits 0
+$S bootstrap --dir mine --funder-key deployer.json --faucet-lamports 2000000000
+
+$S localnet up --dir mine --on-cluster
+$S journey --dir mine --payer-key mine/keys/payer.key
+```
+
+Solana may go on while the nodes are away: for a day, until a deposit that waits is too old for the vault (`--lease-slots`), and a month more until anybody may close it (`--wind-slots`).
+
+`localnet down` stops the nodes, and `localnet up --on-cluster` starts them again from their logs. If only some have ended, the same command starts those and leaves the others alone.
+
+**Let strangers in.** They reach a network by its [front](operating.md#face-strangers), and the faucet gives them what they need to stake:
+
+```sh
+mkdir -p page && echo 'the built web app goes here' > page/index.html
+cat > front.toml <<T
+bind_addr = "127.0.0.1:18931"
+web_root = "$PWD/page"
+node = "http://127.0.0.1:18902"
+sequencer = "http://127.0.0.1:18901"
+faucet = "http://127.0.0.1:18991"
+T
+$S faucet --network mine/network.toml --key-file mine/keys/faucet.key --ledger faucet-paid.txt --bind-addr 127.0.0.1:18991 &
+$S front --config front.toml &
+```
+
+Each of these needs that address and nothing else of yours, and may run on another machine:
+
+```sh
+N=http://127.0.0.1:18931/node
+$S prove  --sequencer $N --key-file prover.key                    # proves batches, beside your prover or in its place
+$S follow --url $N --dir follower                                 # checks and keeps every batch
+solana-keygen new -s --no-bip39-passphrase -o staker.json && solana -u $U -k staker.json airdrop 1
+$S stake  --manifest $N --staker-key staker.json                  # puts up a stake
+```
+
+[Provers](provers.md), [following](following.md) and [stakes](consensus.md#a-stake-of-your-own) say what each may do and what it gets.
+
+**A new version.** Ask it before you stop the old one: `<new>/solana-squared check --config mine/sequencer.toml`. [What it may say, and what then](operating.md#upgrade).
 
 ## Many producers
 

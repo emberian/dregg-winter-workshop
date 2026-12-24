@@ -20,7 +20,7 @@ each published byte is one the header commits to. Accounts are opened under the 
 ## Run it
 
     npm ci
-    npm run build:wasm        # Rust for wasm32-unknown-unknown, the Lean toolchain of dsig-v2/lean, Binaryen
+    npm run build:wasm        # Rust for wasm32-unknown-unknown and wasm32-wasip1-threads, the Lean toolchain of dsig-v2/lean, Binaryen
     npm run dev               # http://127.0.0.1:5173
 
 A network on this machine, from the repository's root:
