@@ -17,6 +17,7 @@ pub mod finality;
 pub mod keccak;
 pub mod ledger_run;
 pub mod meter;
+pub mod note_out;
 pub mod pcs;
 #[cfg(feature = "std")]
 pub mod prover;

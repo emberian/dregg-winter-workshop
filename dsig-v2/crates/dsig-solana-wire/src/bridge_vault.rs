@@ -109,7 +109,7 @@ pub const ESCAPE_CONSENT: u8 = 63;
 
 /// Close the record of a deposit that a batch took in, for whoever paid for it.
 pub const DEPOSIT_CLOSE: u8 = 66;
-// 67 and 68 are `crate::vault_order`'s, 70 to 76 `crate::crossing`'s.
+// 67 and 68 are `crate::vault_order`'s, 70 to 76 `crate::crossing`'s, 90 to 93 `crate::note_out`'s.
 
 /// Send a message into the ledger: an entry whose signers sign it by signing this ([`Post`]).
 pub const POST: u8 = 80;
