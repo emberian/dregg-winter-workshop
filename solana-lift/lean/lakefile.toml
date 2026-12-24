@@ -146,3 +146,9 @@ rev = "bffb6f1c0c5cd46f56fe13b01987547f898fad33"
 name = "svm"
 git = "https://github.com/emberian/ar-lean-svm"
 rev = "23b1d07a9cd711a4a6f90e971d9ef19cdd4f9dd4"
+
+# Builds the vault's file and has the specification of Solana's runtime (`Svm`) run four instructions of it: a vault
+# opens, takes an entry, ends and gives the entry back. Fails when one is refused: `solana-vault-runs`.
+[[lean_exe]]
+name = "solana-vault-runs"
+root = "SolanaVaultRuns"

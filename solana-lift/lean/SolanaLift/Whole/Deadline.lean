@@ -4,8 +4,8 @@ import SolanaLift.Whole.Witness
 /-!
 # An entry comes back by two transactions, at a slot that its sender knew
 
-`solana_squared_holds` is of one moment, and says of each transaction by itself that it is taken. Here two follow one another. When a vault was ended by the first, what the statement takes for granted holds of the world after it
-(`Assumes.ended`), so the statement holds there too; and `an_entry_comes_back` draws from it what whoever sent an entry has, if no batch takes it: after the end of its window, the lease and the slots after it, one transaction ends
+`holds_of_life` is of one moment, and says of each transaction by itself that it is taken. Here two follow one another. When a vault was ended by the first, what the statement takes for granted holds of the world after it
+(`Supposed.ended`), so the statement holds there too; and `an_entry_comes_back` draws from it what whoever sent an entry has, if no batch takes it: after the end of its window, the lease and the slots after it, one transaction ends
 the vault and one more pays. Nobody else has to do anything, and nobody can put the slot off.
 -/
 
@@ -32,10 +32,10 @@ theorem Broke.next {t : Nat} {ns : List Passed} {data : List UInt8} {W : World} 
   | .inr (.inr c) => .inr (.inr c)
 
 /-- **What is taken for granted still is, after the vault was ended**, at any slot at which it can be. The accounts are the same but for the vault's, and that is the same port, frozen. -/
-theorem Assumes.ended (a : Assumes s) (ok : ¬ Broke s) (one : s.runs.length + 1 < 2 ^ 36) (iv : IsVault (s.world s.vault) s.program) :
+theorem Supposed.ended (a : Supposed s) (ok : ¬ Broke s) (one : s.runs.length + 1 < 2 ^ 36) (iv : IsVault (s.world s.vault) s.program) :
     ∃ P Bs rent more first, s.Books s.world P Bs rent more ∧ s.OpenedAt first ∧ (∀ i sent, P.v.inbox ≤ i → P.sent[i]? = some sent → P.v.settledAt ≤ max (sent + (P.window + more)) first) ∧ (P.v.frozen = false → P.v.reclaimed = []) ∧
       (P.v.frozen = false → P.v.wind ≠ 0 → ∀ t, s.now ≤ t → t < 2 ^ 62 → P.v.settledAt + P.v.lease + P.v.wind < t → s.Fits t (freezeSlots s.vault) freezeData →
-        ∃ W, Assumes (s.next t (freezeSlots s.vault) freezeData W) ∧ IsVault (W s.vault) s.program ∧ (∀ k, k ≠ s.vault → W k = s.world k) ∧ ∃ P' Bs' rent', s.Books W P' Bs' rent' more ∧ P'.v = { P.v with frozen := true }) := by
+        ∃ W, Supposed (s.next t (freezeSlots s.vault) freezeData W) ∧ IsVault (W s.vault) s.program ∧ (∀ k, k ≠ s.vault → W k = s.world k) ∧ ∃ P' Bs' rent', s.Books W P' Bs' rent' more ∧ P'.v = { P.v with frozen := true }) := by
   have st := a.stands ok
   obtain ⟨P, Bs, rent, more, slot, le, ⟨since, story⟩, early, bk⟩ := st.vaults s.vault iv
   obtain ⟨⟨first, opened, waits⟩, -⟩ := story rfl
@@ -86,11 +86,11 @@ theorem Assumes.ended (a : Assumes s) (ok : ¬ Broke s) (one : s.runs.length + 1
 /-- **An entry that no batch took comes back by two transactions that nobody else has to agree to**, from a vault that was opened to end some day. `sent` is the slot that the entry counts from; its sender knew it when it sent, and the
 window, the lease, the slots after it, the key holders' slots `more` and the vault's `first` slot stand in the vault. At any slot `t` past them all, `freezeSlots` ends the vault; at any slot `u` from then on, `reclaimSlots` gives
 the entry's lamports to whom it names. `E` is the address of the entry's record, which is there while no batch took the entry (`an_entry_has_its_record`), and `by_` is who paid for it. Or one of the four things happened that `Broke` says. -/
-theorem an_entry_comes_back (a : Assumes s) (one : s.runs.length + 1 < 2 ^ 36) (iv : IsVault (s.world s.vault) s.program) :
+theorem an_entry_comes_back (a : Supposed s) (one : s.runs.length + 1 < 2 ^ 36) (iv : IsVault (s.world s.vault) s.program) :
     Broke s ∨ ∃ P Bs rent more first, s.Books s.world P Bs rent more ∧ s.OpenedAt first ∧ ∀ (i : Nat) (to : Dg) (n sent : Nat) (E by_ : Dg), P.v.frozen = false → P.v.wind ≠ 0 →
       P.v.inbox ≤ i → P.v.deposits[i]? = some (to, n) → P.sent[i]? = some sent → At s.day s.program s.vault .entry i E → (s.world E).w dKind ≠ some (.ofNat kAccount) → s.PaidBy E dPayer by_ →
       s.Apart to → s.Apart by_ → ∀ t, s.now ≤ t → t < 2 ^ 62 → max (sent + (P.window + more)) first + P.v.lease + P.v.wind < t → s.Fits t (freezeSlots s.vault) freezeData →
-      ∃ W, let s' := s.next t (freezeSlots s.vault) freezeData W; Assumes s' ∧ ∀ u, t ≤ u → u < 2 ^ 62 → s'.Fits u (reclaimSlots s.vault E to by_) reclaimData →
+      ∃ W, let s' := s.next t (freezeSlots s.vault) freezeData W; Supposed s' ∧ ∀ u, t ≤ u → u < 2 ^ 62 → s'.Fits u (reclaimSlots s.vault E to by_) reclaimData →
         Broke s' ∨ s'.Does u (reclaimSlots s.vault E to by_) reclaimData (s'.Gets to n 0) := by
   by_cases ok : Broke s
   · exact .inl ok
@@ -102,7 +102,7 @@ theorem an_entry_comes_back (a : Assumes s) (one : s.runs.length + 1 < 2 ^ 36) (
   have own := an_entry_has_its_record bk at_E un is none_
   obtain ⟨W, a', iv', same, P', Bs', rent', bk', e⟩ := ends live wind t on small (by omega) fits
   refine ⟨W, a', fun u hu small' fits' => ?_⟩
-  rcases solana_squared_holds a' with b | h
+  rcases holds_of_life a' with b | h
   · exact .inl b
   refine .inr ?_
   -- The record is as it was, and says of the port that the statement gives what it said of this one.
@@ -131,4 +131,4 @@ end
 
 end SolanaLift.SolanaSquared.Whole
 
-#assert_std_axioms SolanaLift.SolanaSquared.Whole.Assumes.ended SolanaLift.SolanaSquared.Whole.an_entry_comes_back
+#assert_std_axioms SolanaLift.SolanaSquared.Whole.Supposed.ended SolanaLift.SolanaSquared.Whole.an_entry_comes_back

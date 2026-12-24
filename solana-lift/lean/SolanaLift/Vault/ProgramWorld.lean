@@ -104,10 +104,10 @@ inductive Life (S₀ : Runtime) (K : List UInt8 → Nat → UInt64) (Q : Asked) 
       (begun : ∀ k, IsVault (W' k) I → Vs k) :
       Life S₀ K Q I Vs out (⟨W, W', now, S, vm.mem⟩ :: rs) now W'
   /-- Anything else that happened on Solana. An account of the program that has data and lamports keeps its data and has no less: only its owner does otherwise. One without lamports is gone when its transaction
-  ends. Whoever else makes an account for the program makes it with zeros; and at the address of a vault or a record nobody does, for nobody signs for it. -/
+  ends, and until then it is as it was. Whoever else makes an account for the program makes it with zeros; and at the address of a vault or a record nobody does, for nobody signs for it. -/
   | other {rs : List Past_} {clock now : Nat} {W W' : World} (was : Life S₀ K Q I Vs out rs clock W) (on : clock ≤ now) (sound : ∀ k, Sound (W' k))
       (owned : ∀ k, (W k).own I → (W k).len ≠ 0 → Funded (W k) → (W k).Like (W' k) ∧ NoLess (W k) (W' k))
-      (made : ∀ k, ¬ ((W k).own I ∧ (W k).len ≠ 0 ∧ Funded (W k)) → (W' k).own I → 8 ≤ (W' k).len → (W' k).w 0 = some 0)
+      (made : ∀ k, ¬ ((W k).own I ∧ (W k).len ≠ 0 ∧ Funded (W k)) → (W' k).own I → 8 ≤ (W' k).len → (W' k).w 0 = some 0 ∨ (W k).own I ∧ (W k).Like (W' k))
       (quiet : ∀ k, ¬ Nowhere S₀ I Vs k → (W k).nobodys → (W' k).nobodys) : Life S₀ K Q I Vs out rs now W'
 
 /-! ## What is so at each moment -/
@@ -745,14 +745,16 @@ theorem ran_stands {out : Assembled} (b : build = .ok out) (names : Names S₀ I
 /-- **Anything else that happens** leaves the books as they are. -/
 theorem other_stands (names : Names S₀ I Vs) (ck : Checked_ Tx) (st : StandsWith J S₀ Tx K Q I Vs n clock W) (on : clock ≤ now) (sound : ∀ k, Sound (W' k))
     (owned : ∀ k, (W k).own I → (W k).len ≠ 0 → Funded (W k) → (W k).Like (W' k) ∧ NoLess (W k) (W' k))
-    (made : ∀ k, ¬ ((W k).own I ∧ (W k).len ≠ 0 ∧ Funded (W k)) → (W' k).own I → 8 ≤ (W' k).len → (W' k).w 0 = some 0)
+    (made : ∀ k, ¬ ((W k).own I ∧ (W k).len ≠ 0 ∧ Funded (W k)) → (W' k).own I → 8 ≤ (W' k).len → (W' k).w 0 = some 0 ∨ (W k).own I ∧ (W k).Like (W' k))
     (quiet : ∀ k, ¬ Nowhere S₀ I Vs k → (W k).nobodys → (W' k).nobodys) : StandsWith J S₀ Tx K Q I Vs n now W' := by
   have nz := names.prog
   have apart : (0 : UInt64) ≠ vaultTag_ ∧ (0 : UInt64) ≠ Settle.checkTag := by decide +kernel
   have back : ∀ V, IsVault (W' V) I → IsVault (W V) I := fun V iv => by
     by_cases a : (W V).own I ∧ (W V).len ≠ 0 ∧ Funded (W V)
     · exact iv.like (owned V a.1 a.2.1 a.2.2).1.symm
-    · exact absurd (Option.some.inj ((made V a iv.own (by rw [iv.len]; exact vaultLen_big)).symm.trans iv.tag)) apart.1
+    · rcases made V a iv.own (by rw [iv.len]; exact vaultLen_big) with z | ⟨-, lk⟩
+      · exact absurd (Option.some.inj (z.symm.trans iv.tag)) apart.1
+      · exact iv.like lk.symm
   have forth : ∀ V, IsVault (W V) I → (W V).Like (W' V) ∧ NoLess (W V) (W' V) := fun V iv => by
     obtain ⟨P, Bs, rent, more, slot, -, -, -, b⟩ := st.vaults V iv
     exact owned V iv.own (by rw [iv.len]; decide) (b.held.funded b.rich)
@@ -773,7 +775,9 @@ theorem other_stands (names : Names S₀ I Vs) (ck : Checked_ Tx) (st : StandsWi
   · by_cases a : (W k).own I ∧ (W k).len ≠ 0 ∧ Funded (W k)
     · have lk := (owned k a.1 a.2.1 a.2.2).1
       exact ck.like lk (st.checks k a.1 ((lk.symm.data 0 long).trans w) (by rw [← lk.len_]; exact long))
-    · exact absurd (Option.some.inj ((made k a o long).symm.trans w)) apart.2
+    · rcases made k a o long with z | ⟨o', lk⟩
+      · exact absurd (Option.some.inj (z.symm.trans w)) apart.2
+      · exact ck.like lk (st.checks k o' ((lk.symm.data 0 long).trans w) (by rw [← lk.len_]; exact long))
   · by_cases ow : (W k).own I
     · have sized : (W k).len ≠ 0 := by
         by_cases iv : IsVault (W V) I
@@ -831,14 +835,17 @@ theorem claims_are_of_runs {out : Assembled} (b : build = .ok out) (names : Name
       obtain ⟨o, lk⟩ := stay k own tag long
       obtain ⟨r, hr, w, o', lk'⟩ := old k o ((lk.data 0 (by rw [← lk.len_]; exact long)).symm.trans tag) (by rw [← lk.len_]; exact long)
       exact ⟨r, List.mem_cons_of_mem _ hr, w, o', lk'.trans_ lk⟩
-  | @other _ _ _ U U' was on sound owned made quiet ih =>
+  | @other rs₁ _ _ U U' was on sound owned made quiet ih =>
     intro hn ht
     refine (ih hn (by omega)).imp id fun old k own tag long => ?_
-    by_cases h : (U k).own I ∧ (U k).len ≠ 0 ∧ Funded (U k)
-    · obtain ⟨lk, -⟩ := owned k h.1 h.2.1 h.2.2
-      obtain ⟨r, hr, w, o', lk'⟩ := old k h.1 ((lk.data 0 (by rw [← lk.len_]; exact long)).symm.trans tag) (by rw [← lk.len_]; exact long)
+    have go : (U k).own I → (U k).Like (U' k) → ∃ r ∈ rs₁, (∃ m, Walks r.runtime r.input m ∧ ByClaims m) ∧ (r.after k).own I ∧ (r.after k).Like (U' k) := fun o lk => by
+      obtain ⟨r, hr, w, o', lk'⟩ := old k o ((lk.data 0 (by rw [← lk.len_]; exact long)).symm.trans tag) (by rw [← lk.len_]; exact long)
       exact ⟨r, hr, w, o', lk'.trans_ lk⟩
-    · exact absurd (Option.some.inj ((made k h own long).symm.trans tag)) (by decide +kernel)
+    by_cases h : (U k).own I ∧ (U k).len ≠ 0 ∧ Funded (U k)
+    · exact go h.1 (owned k h.1 h.2.1 h.2.2).1
+    · rcases made k h own long with z | ⟨o, lk⟩
+      · exact absurd (Option.some.inj (z.symm.trans tag)) (by decide +kernel)
+      · exact go o lk
 
 /-- **Whatever anybody sends to the program, and whatever else happens on Solana, every vault of it is the model's.** At each moment of a life that began when the program was deployed, for every address `V` with
 a vault of the program: the account there is a port `P` that the model's instructions led to, the last of them no later than now, and every account there is that is at an address of one of `V`'s records says

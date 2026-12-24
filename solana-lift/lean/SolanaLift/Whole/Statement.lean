@@ -5,10 +5,10 @@ import SolanaLift.Whole.Leaving
 import PanZk.Zkvm.Samasika.CertifiedRule
 
 /-!
-# What a user of SolanaSquared has
+# What a user of SolanaSquared has, of a life of its program
 
-One statement (`solana_squared_holds`). `Setup` is a deployment and what became of it: the program, whose file Lean writes; all accounts of Solana and every run of the program so far, by anybody, with
-anything; one vault of it; the proofs that L1 took for that vault; and the stakers and producers of its chain. `Assumes` is all that is taken for granted, a field for each thing. `Holds` is what then is so:
+`holds_of_life`; `Whole/Solana` says it of what happened on Solana (`solana_squared_holds`), where the life is a theorem. `Setup` is a deployment and what became of it: the program, whose file Lean writes; all accounts of Solana and every run of the program so far, by anybody, with
+anything; one vault of it; the proofs that L1 took for that vault; and the stakers and producers of its chain. `Supposed` is all that is asked: `Grants`, a field for each thing that is taken for granted, and that the runs are a life of the program. `Holds` is what then is so:
 
 * **safe** (`Safe`): the vault's account is a port of the model with every record of it true, it has what it owes, and there is a ledger under its root that actions led to from the empty one, each taking from
   those alone who agreed to it;
@@ -21,7 +21,7 @@ the fifteen counted cases; a binary proof that L1's check accepted is of no run.
 
 The program is the one that Lean writes (`emitted`), and the network that is up today does not run it. What this says is of the day on which it does.
 
-The table in `docs/notes/solana-squared-closed-world.md` has every field of `Assumes`, with where it is proved or what is missing. A field goes when its proof is there. `Whole/Witness.lean` has a world that meets
+The table in `docs/notes/solana-squared-closed-world.md` has every field of `Supposed`, with where it is proved or what is missing. A field goes when its proof is there. `Whole/Witness.lean` has a world that meets
 all of them together, with a vault that ended and an entry that goes back; `Whole/Fields.lean` has what some of them fail of.
 -/
 
@@ -58,7 +58,7 @@ structure Producers where
   pivots : PanZk.Zkvm.Samasika.Pivots (wins.after (PanZk.Zkvm.Samasika.label Block.slot run.cert) run.from_) PanZk.Zkvm.Samasika.designDelay 22118 start upto
   floor : PanZk.Zkvm.Samasika.ForkFloor ssqParams (wins.after (PanZk.Zkvm.Samasika.label Block.slot run.cert) run.from_) PanZk.Zkvm.Samasika.designDelay 22118 start upto
 
-/-- **A deployment of SolanaSquared, and all that happened since.** Data: what is asked of it is `Assumes`. Only the producers come with
+/-- **A deployment of SolanaSquared, and all that happened since.** Data: what is asked of it is `Supposed`. Only the producers come with
 their facts, for the statement about them is of a run that has them. -/
 structure Setup (E ι M : Type) [LawfulIntegralDomain E] where
   /-- The program: its file, its address, and the runtime on the day it was deployed. -/
@@ -175,7 +175,7 @@ def Broke : Prop :=
 program's runs is said unless one of the four things happened, so that it can be proved of the program: two batches with one digest are one batch to it.
 
 `emitted` is false of Devnet today, where the vault is the program written in Rust. -/
-structure Assumes : Prop where
+structure Grants : Prop where
   /-- The program that is deployed is the one that Lean writes. -/
   emitted : build = .ok s.file
   /-- The program has an address of its own. -/
@@ -184,8 +184,6 @@ structure Assumes : Prop where
   one : ∀ V, s.vaults V → ∀ {t : Kind} {n : Nat} {x y : Dg}, At s.day s.program V t n x → At s.day s.program V t n y → x = y
   /-- The System program's is none of these. -/
   system : s.Apart Dg.zero
-  /-- What happened on Solana is a life of the program: its runs, by anybody, with anything, and whatever else the runtime did. -/
-  life : Life s.day s.keccak s.asked s.program s.vaults s.file s.runs s.now s.world
   few : s.runs.length < 2 ^ 36
   soon : s.now < 2 ^ 62
   /-- Accounts are as Solana's are: all their bytes are there, no more than 16 MB of them, and nobody has 2^62 lamports. -/
@@ -206,6 +204,10 @@ structure Assumes : Prop where
   /-- The others vote and sign by the rules. -/
   votes : ∀ h, PanZk.Zkvm.Samasika.Finality.Follows (s.net.table h) s.off (s.votes h)
   signs : SignsAhead s.net s.off s.votes
+
+/-- All this, of a life of the program: its runs, by anybody, with anything, and whatever else the runtime did. -/
+structure Supposed : Prop extends Grants s where
+  life : Life s.day s.keccak s.asked s.program s.vaults s.file s.runs s.now s.world
 
 /-! ## What is so -/
 
@@ -284,12 +286,12 @@ theorem Setup.takes_ : Takes turbo s.asked s.perm s.be s.instance_ := everything
 variable {s}
 
 /-- No two records have one address, unless that is what happened. -/
-theorem Assumes.names (a : Assumes s) (ok : ¬ Broke s) : Names s.day s.program s.vaults where
+theorem Supposed.names (a : Supposed s) (ok : ¬ Broke s) : Names s.day s.program s.vaults where
   prog := a.program_
   one h _ _ _ _ p q := a.one _ h p q
   two h h' _ _ _ _ _ p q := Classical.byContradiction fun no => ok (.inr (.inr (.inr ⟨_, _, _, _, _, _, _, h, h', p, q, no⟩)))
 
-theorem story_carried (a : Assumes s) (ok : ¬ Broke s) : Carries s.Story s.day s.keccak s.asked s.native s.program s.runs := by
+theorem story_carried (a : Supposed s) (ok : ¬ Broke s) : Carries s.Story s.day s.keccak s.asked s.native s.program s.runs := by
   have nb : ¬ Broken turbo s.asked := fun b => ok (.inl b)
   haveI : Nonempty (Evident M) := ⟨.inr none⟩
   refine ⟨And.left, ?_, ?_⟩
@@ -333,12 +335,12 @@ theorem a_claim_has_its_record {W : World} {P : Port} {Bs : List (List Exit)} {r
     omega
 
 /-- All that is so of this life at this moment, unless one of the four things happened. -/
-theorem Assumes.stands (a : Assumes s) (ok : ¬ Broke s) : StandsWith s.Story s.day (WasTold s.keccak) s.keccak s.asked s.program s.vaults s.runs.length s.now s.world :=
+theorem Supposed.stands (a : Supposed s) (ok : ¬ Broke s) : StandsWith s.Story s.day (WasTold s.keccak) s.keccak s.asked s.program s.vaults s.runs.length s.now s.world :=
   ((the_closed_world_stands a.emitted (a.names ok) a.life (story_carried a ok) a.few a.soon).resolve_left fun b => ok (.inl b)).resolve_left fun m => ok (.inr (.inl m))
 
 /-- **What a user of SolanaSquared has**, whoever sent whatever: the vault is safe, what it settled is final, and what is theirs they have out alone; or one of four things happened that nobody is known to be
 able to bring about. -/
-theorem solana_squared_holds (a : Assumes s) : Broke s ∨ Holds s := by
+theorem holds_of_life (a : Supposed s) : Broke s ∨ Holds s := by
   by_cases ok : Broke s
   · exact .inl ok
   refine .inr fun iv => ?_
@@ -387,4 +389,4 @@ end
 
 end SolanaLift.SolanaSquared.Whole
 
-#assert_std_axioms SolanaLift.SolanaSquared.Whole.story_carried SolanaLift.SolanaSquared.Whole.solana_squared_holds
+#assert_std_axioms SolanaLift.SolanaSquared.Whole.story_carried SolanaLift.SolanaSquared.Whole.holds_of_life

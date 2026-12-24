@@ -7,7 +7,7 @@ import Dsig.LastProof.Ext
 # A world that meets all premises of the one statement
 
 A statement whose premises nothing meets says nothing. `a_world`: on one chain, from accounts that are written down, a vault was opened over the root of a ledger in which nobody has anything, took an entry of five
-lamports, and ended, by three runs of the file that Lean writes. Every field of `Assumes` holds of it, and `solana_squared_holds` then says of that world that the five go back, by one transaction.
+lamports, and ended, by three runs of the file that Lean writes. Every field of `Supposed` holds of it, and `holds_of_life` then says of that world that the five go back, by one transaction.
 
 `asked` is what the statement asks for and no more: the blocks of the first ledger's commitment, and what the inputs of these runs open. With every block there is in it the statement would be true for a boring reason,
 since some two have one digest.
@@ -219,10 +219,10 @@ theorem no_port {P : Port} {rent : Nat} : ¬ Held P rent (firstDay vaultK).g (fi
 
 variable [DecidableEq E]
 
-/-- **There is a world that meets every premise of the one statement**, with a vault in it that ended and an entry of five lamports that no batch took. In it `solana_squared_holds` says that the five go back by one transaction
+/-- **There is a world that meets every premise of the one statement**, with a vault in it that ended and an entry of five lamports that no batch took. In it `holds_of_life` says that the five go back by one transaction
 in the next slot; or two inputs among `onlyThese`, or of a claim, have one digest. No proof was taken, so none was lucky. -/
 theorem a_world {out : Assembled} (b : build = .ok out) (K : List UInt8 → Nat → UInt64) (cost : UInt32 → VmState → Int64) (enough : Enough out fun t => handlerOf ((chainAt K t).run progK) cost) (room : Room E) (reading : Reading) :
-    ∃ s : Setup E Nat M, Assumes s ∧ s.file = out ∧ s.runs.length = 3 ∧ s.checks = [] ∧ IsVault (s.world s.vault) s.program ∧
+    ∃ s : Setup E Nat M, Supposed s ∧ s.file = out ∧ s.runs.length = 3 ∧ s.checks = [] ∧ IsVault (s.world s.vault) s.program ∧
       (Broken turbo s.asked ∨ Met s.day s.keccak s.asked s.program s.runs ∨ s.Does 5 (reclaimSlots s.vault entryK backK senderK) reclaimData (s.Gets backK 5 0)) := by
   obtain ⟨W1, W2, W, P, Bs, rent, more, slot, D⟩ := a_vault_ends b K (silent Unit) cost enough (fun _ _ => True) (fun _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ => trivial) (rootOf turbo nobody)
   obtain ⟨rs, ers⟩ : ∃ rs : List Past_, rs = [⟨W2, W, 4, (chainAt K 4).run progK, inputOf W2 progK (freezeSlots vaultK) freezeData⟩,
@@ -250,7 +250,7 @@ theorem a_world {out : Assembled} (b : build = .ok out) (K : List UInt8 → Nat 
       rw [e, at2] at this; exact absurd this (by decide)
     · exact no_port ba.held
   have first := nobodys_in (Q := s.asked) fun b hb => .inl hb
-  have a : Assumes s :=
+  have a : Supposed s :=
     { emitted := b
       program_ := (names_hold K 1).prog
       one := fun _ h => (names_hold K 1).one h
@@ -276,7 +276,7 @@ theorem a_world {out : Assembled} (b : build = .ok out) (K : List UInt8 → Nat 
       votes := fun _ => ⟨fun _ _ _ _ _ h _ => absurd h Bool.false_ne_true, fun _ _ _ _ h => absurd h Bool.false_ne_true, fun _ _ _ _ _ _ _ h _ _ => absurd h Bool.false_ne_true⟩
       signs := fun _ _ _ h => h.elim }
   refine ⟨s, a, rfl, by show rs.length = 3; rw [ers]; rfl, rfl, D.ended, ?_⟩
-  rcases solana_squared_holds a with (h | h | ⟨c, hc, -⟩ | ⟨_, _, _, _, _, _, _, v, v', p, q, no⟩) | h
+  rcases holds_of_life a with (h | h | ⟨c, hc, -⟩ | ⟨_, _, _, _, _, _, _, v, v', p, q, no⟩) | h
   · exact .inl h
   · exact .inr (.inl h)
   · cases hc

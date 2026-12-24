@@ -6,8 +6,9 @@ statement is about, and what no statement covers.
 
 ## The one statement, what it leaves out, and what it takes for granted
 
-`SolanaLift.SolanaSquared.Whole.solana_squared_holds` (`solana-lift/lean/SolanaLift/Whole/Statement.lean`): for a vault of the program that Lean emits, after any runs of it by anybody and whatever else happened on
-Solana, `Assumes s` gives `Broke s ∨ Holds s`.
+`SolanaLift.SolanaSquared.Whole.solana_squared_holds` (`solana-lift/lean/SolanaLift/Whole/Solana.lean`): for a vault of the program that Lean emits, after any runs of it by anybody and whatever else happened on
+Solana, `Assumes d` gives `Broke d.setup ∨ Holds d.setup`. What happened is told in the words of a specification of Solana's runtime (`Svm`), which others can compare with Solana: a list of transactions that `Svm.runInstructions` took
+(`Ran.History`). That the runs of the program in them were runs of the model that its proofs are about is a theorem (`Ran.life_of_history`) and no longer a premise.
 
 **What it leaves out.** It is about one program on Solana, the ledger that the program keeps, and the rule by which blocks become final. It says nothing of:
 
@@ -35,7 +36,8 @@ SHA-256 of the vault, the kind and the number; a proof that Solana took had coin
 | Premise | It says | Who meets it, or what is missing |
 |---|---|---|
 | `emitted` | the deployed program is the one that Lean writes | **False of Devnet today.** The check of a binary proof and most claims are written in Lean since 24 December, in `NodeProgram` and without a theorem of what they mean; the newer ways out have none either. Then a deployment |
-| `life` | what happened on Solana is a `Life` of the program | `Life` has the accounts in one buffer, and Solana hands them over as regions of their own. What succeeds there succeeds in one buffer and leaves the same (`Layout.instructions_today_are_the_older_ones`, but for what it leaves out by name). A transaction that does not name the program leaves its accounts alone (`Whole.left_alone`). Missing: that a run inside a transaction is a `Turn`, that nobody makes an account at a vault's address, the end of a slot, and that the program's file stays |
+| `happened` | what happened on Solana is a `Ran.History`: transactions that the specification of its runtime runs with success, and between them what the runtime does to accounts | bookkeeping of Solana, but for these fields of `Ran.Fair`, asked of each run of the program. `file`, `alike`: its account holds the emitted file, and the specification's loader reads that as the proofs do (a computation, which came out true). `vas`: the accounts were one buffer; for a transaction of today `Ran.History.today` has that from the layout theorem, with what that leaves out. `tokens`, `steady`: a token program changes no owner and no length, and an invocation asked the same twice did the same. `careful`: the program wrote over no address in its input, and gave no program to be written in an invocation. `signs`, and `Quiet` in `Ran.Log`: nobody signs for a vault's or a record's address, or finds a seed for it. `words`: what a run made at a record's address has its name, and a committee's header is of some exits. `clean`: what the runtime keeps of every table |
+| `instructions` | the account of a transaction's own instructions is no vault's and no record's | as `system` |
 | `one`, `system`, `program_` | the runtime derives one address for one record; the System program's address, which is 32 zeros, is no record's, and is not the program's | the first about Agave, and `OneRuntime` does it; the second is open for good: it would be an input of SHA-256 with that digest |
 | `few`, `soon`, `accounts` | fewer than 2^36 runs; a slot below 2^62; accounts have all their bytes, no more than 16 MB, and nobody has 2^62 lamports | bounds on Solana, and stay |
 | `up` | Solana goes on, and its calls do what they are for: they hash, derive addresses, tell the slot and the rent, copy, and make accounts | about Agave. Compared with the source of 4.3.2, and `Vault/OneRuntime` is a runtime that does all of it at once |
@@ -48,7 +50,9 @@ SHA-256 of the vault, the kind and the number; a proof that Solana took had coin
 | `Setup.producers` | producers follow the rule, the lottery gives a pivot in every 22,118 slots and enough slots on the rules, and no two of their blocks have one digest | the first is the node's; how likely the second fails is counted in `Samasika/MarginNumbers`, and the two are not joined |
 | `Fits`, of each transaction in `Out` | the transaction's units are enough, and what it hashes is among what `Broken` ranges over | the first by measurement; the second is a choice of what is counted |
 
-**What meets the premises.** All of them together hold of a world that is written down (`Whole/Witness.a_world`): on one chain a vault was opened over the root of a ledger in which nobody has anything, took an entry of
+**What meets the premises.** On the day of deployment, before any run, they all hold together (`Whole/SolanaWorld.a_first_day`), and there is no vault yet. That the specification does run the emitted file
+is computed and not proved: `solana-vault-runs` has it open a vault, take an entry of five lamports, end and give them back, each taken. A history with those runs is not written down as a proof, for that needs the other direction, that what the
+program accepts the specification takes. With a life of the program's model in place of `happened` (`Supposed`, of which `holds_of_life` says the same), they hold of a world with a vault (`Whole/Witness.a_world`): on one chain a vault was opened over the root of a ledger in which nobody has anything, took an entry of
 five lamports, and ended, by three runs of the emitted file. What is counted as hashed there is the first ledger's commitment and what these runs open, and no more; if it were everything, two of it would have one digest
 and the statement would say nothing. The statement then says of that world that the five go back. What stands beside it is that a machine has units enough (`Enough`). That world has no settled batch, for one needs a last
 proof that was taken, and none is in Lean; so of `shown` and `certified` it shows only that they hold where nothing was settled, and of `carried` where nothing was carried out. A batch that is proved, by itself, is in
@@ -92,7 +96,8 @@ can coincide. Some pairs are never one in an honest instruction, as a claim's va
   of a token program writes, of the accounts that it is given to write, the lamports and the data, and of none the owner or the length (`SystemDoes.token`). The runtime of
   each run is its own, and all derive the same addresses. One function does all of this at once (`Vault/OneRuntime.one_runtime`).
 * *Addresses* (`Names`). No two of the vaults that there are, or of their records, have one address, and nobody signs for one. It is asked only of the vaults of that life: of all possible ones it would be false.
-* *What else happens* (`Life.other`). An account of the program that has data and lamports keeps its data and has no less. An account without lamports is gone when its transaction ends, so of those nothing is said.
+* *What else happens* (`Life.other`). An account of the program that has data and lamports keeps its data and has no less. One without lamports is gone when its transaction ends, or is as it was. Of the other programs of a
+  transaction this is a theorem about the specification (`Ran.others_inv`, `Ran.told_all`).
 * *The price of a byte* (`Host.price`). What the runtime says that a byte costs is neither nothing nor more than 2^32 lamports. So an account that the program makes has some, which its records need to stay (`Turn.paid`).
 * *The layout.* All accounts are in one copied buffer (`Flat`, `Whole`). Solana hands them over as regions of their own since `virtual_address_space_adjustments` and `account_data_direct_mapping` (Devnet from slots
   463,536,000 and 463,968,000, mainnet from 473,472,000 and 473,904,000). `SolanaLift.Layout.instructions_today_are_the_older_ones` has a run in the one layout as a run in the other: when all instructions of a
@@ -222,9 +227,9 @@ name Lean's. A test of `lean_vault` lays the settled state out by hand and gives
   (`Shown.handled_foot`). And no other instruction, and nothing else that happens on Solana, makes such an account or writes one: at each moment of a life its data is what a run of one of these left
   (`ProgramWorld.claims_are_of_runs`). What the instructions put there is proved of one. The first piece of that: the hash of a framed message that the handlers compute is TurboSHAKE256 of its bytes (`Vault/AbsorbSound`). Then: a run of `CLAIMS_PROVED` chains the claim of the
   leg that `finds` finds from its data, and only beside a check that came to its end, of that leg's statement, under the sealed key that the account's key is the digest of (`Shown.proved_says`, `proved_finds`). That the others chain what `finds` finds is tested against the Rust program. `STAKER_*` and `CERTIFY` are in the table (`Vault/Stakers`): each leaves the vault's port and all its records as they were (`Vault/StakersKept`).
-* **The runtime under the emitted program**: that its calls do what `SystemDoes`, `Tidy'` and `Hashes` say, and that what else happens on Solana is what `Life.other` allows. Of a transaction that does not name the
-  program the second is a theorem (`Whole.left_alone_laid`, from `Svm.SlotBank.commit_foreign`): its accounts keep their data and owner and have no less. Of what happens in a transaction beside the program's own run, and
-  at the end of a slot, it is not proved.
+* **The runtime under the emitted program.** That its calls do what `Tidy'`, `Hashes` and `SystemDoes` say, that its input is laid out and written back as `Turn` says, and that the other programs of a transaction leave its accounts alone is
+  proved of the specification (`Ran.plain_answers`, `Ran.system_does`, `Ran.found`, `Ran.written`, `Ran.told_all`). That Solana does what the specification says is not a theorem; it is tested against Firedancer's vectors. What becomes of
+  accounts between transactions (fees, rent, the end of a slot) is asked in `Ran.History.between`.
 * **Whose signature a debit of a Solana wallet needs.** `Agreed.program` says that a run of Solana's programs was shown that wrote the account. Where L1 ran the message, and that run is one of the runtime's
   (`Whole.RunsAsSolana`, a premise), the wallet's key signed (`Whole.a_debit_is_signed`). Of a message that an entry of the queue ordered nothing is said.
 * **Accounts that stay in a frozen vault.** The model pays a shielded account's notes, each by a spend of it and once (`WindOut.Moves.note`,
