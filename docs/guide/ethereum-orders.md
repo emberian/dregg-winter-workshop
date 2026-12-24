@@ -2,7 +2,7 @@
 
 Alice has ETH and wants SOL in an account of the ledger. She locks the ETH in an escrow contract, under terms that name one deposit. A solver makes that deposit and takes the ETH. There is no wrapped token and no pool of bridged funds.
 
-**Status:** the escrow and the vault's side are proved and tested on local chains. No public deployment exists.
+**Status:** nothing is deployed on Ethereum, and nobody can use this yet. The vault's side is in the vault program and runs on local Solana networks. The escrow's bytecode is compiled and proved in Lean, and has run in our model of the EVM on calls made for real records of that program. It has never been on an Ethereum node, public or local. No software for the gate's members or for a solver exists.
 
 ## The way of an order
 
@@ -24,7 +24,22 @@ An order has one record account, so it is filled or expired and never both (`Sol
 
 The escrow asks one question of one contract: `known(leaf)`, selector `0x1f414f7f`, for the hash of those record bytes.
 
-**There is no refund by Ethereum's clock.** An expiry is a record too, so a refund cannot race a fill. The price is that the ETH waits for as long as Solana or the gate does.
+**There is no refund by Ethereum's clock.** An expiry is a record too, so a refund cannot race a fill. The price is that the ETH waits for as long as Solana or the gate does. If the gate's members never speak, or an expiry lies years ahead, the ETH stays where it is: the escrow asks only that the expiry is later than now.
+
+A refused call reverts with four bytes, the number of its reason:
+
+| Code | |
+|---|---|
+| 1 | The call data has another length |
+| 2 | A tag is not the one above |
+| 3 | The terms name another escrow or vault, or the record another program or cluster |
+| 4 | A field that the vault's program does not read, or the record of another order |
+| 5 | `fund`: the caller is not the maker of the terms. `settle`: a fill for nobody |
+| 6 | The ETH sent is none, or not what the terms say |
+| 7 | `fund`: the expiry has passed. `settle`: the record's time does not fit its kind |
+| 8 | `fund`: this order was funded before. `settle`: it is not funded, or settled already |
+| 9 | The gate does not know the record |
+| 10 | The payment failed |
 
 ## The gate
 
@@ -36,7 +51,7 @@ Numbers are big-endian. `dsig-v2/crates/dsig-solana-wire/src/vault_order.rs` par
 
 | Bytes | |
 |---|---|
-| 0..32 | The origin's scope. Not zero, and not the target's |
+| 0..32 | The origin's scope: the name that this escrow was deployed with. Not zero, and not the target's |
 | 32..64 | The target's scope: the Keccak-256 hash of `DRGPOOL5/SCOPE/v1`, the vault program, Solana's genesis hash and the vault |
 | 64..96 | A nullifier of the origin |
 | 96..128 | The origin's asset. Zero for ETH |
@@ -44,9 +59,9 @@ Numbers are big-endian. `dsig-v2/crates/dsig-solana-wire/src/vault_order.rs` par
 | 144..176 | The target's asset. Zero for SOL |
 | 176..192 | What the maker asks, in lamports |
 | 192..224 | The hash of the invoice |
-| 224..256 | The owner's root |
+| 224..256 | **The maker's Ethereum address**, after 12 zero bytes. Only this address can fund the order, and it has the ETH back if the order expires. `dreggference_wire` calls the field `owner_root` |
 | 256..288 | The hash of the invoice again |
-| 288..296 | Expiry, in Unix seconds |
+| 288..296 | Expiry, in Unix **seconds**. Nothing bounds it from above: a time in milliseconds locks the ETH for good unless somebody fills the order |
 | 296..344 | Not read by the vault |
 | 344..376 | A nonce. Not zero |
 
