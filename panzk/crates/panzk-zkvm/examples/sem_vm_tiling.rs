@@ -1,6 +1,8 @@
 //! Where the bits of a `sem_vm` table go (`dsig-v2/notes/tiling.md`, section 1).
 //!
 //! `cargo run --profile test -p panzk-zkvm --example sem_vm_tiling [tree|merkle] [sizes...]`
+//! `cargo run --profile test -p panzk-zkvm --example sem_vm_tiling child [q22|static-reads|fold]...`: the book that verifies a
+//! transparent proof, run on one, region by region.
 //!
 //! For each workload, every segment of the plain table and of the hiding layout
 //! ([`SemVmProgram::zk_layout`]) split into data, padding inside an instance (the unused words of a
@@ -10,8 +12,12 @@
 //! committed table is the dense table of their pieces; the hiding layout is not tiled, so its
 //! axes are read from the segment names, and the size of a tiling of it is an estimate.
 
+use dsig_binfield::{BinTarget, Destination};
 use dsig_slab::{Layout, Pad, SegId};
-use panzk_zkvm::sem_vm::{HashSpongeKind, SemExecution, SemVmProgram};
+use panzk_zkvm::sem_vm::{HashSpongeKind, SemBinPcsPolicy, SemExecution, SemOutcome, SemVmProgram};
+use panzk_zkvm::solana_squared::step::{fold, step_book};
+use panzk_zkvm::verifier_machine::Descriptor;
+use panzk_zkvm::transparent_child::{TransparentChild, q22_leaf_child, static_reads_child};
 
 /// What the entries of an axis past its live extent hold.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -314,8 +320,67 @@ fn merkle_path(arena: &mut Vec<u64>, depth: usize) -> (u64, u64) {
     (leaf_ptr, next)
 }
 
+/// What the verifier of the transparent proof `child` costs, region by region: the book emitted for its shape
+/// (`transparent_runs.sembook` of `dir`, where there is one), and the one that reads the shape from its heap.
+fn child_report(dir: &str, child: &TransparentChild<'_>) {
+    let dir = std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/artifacts/sem_vm")).join(dir);
+    let read = |name: &str| std::fs::read(dir.join(name)).unwrap_or_else(|e| panic!("{}: {e}", dir.join(name).display()));
+    let trace = child.record().expect("the child verifies");
+    let opening = child
+        .opening_arena(&trace, &child.proof.opening.pcs, &read("opening.txplan"), &read("opening.qpplan"))
+        .expect("the opening's arena");
+    let exports = trace.exports().0;
+    let run = |book: &str, (arena, arg0, arg1): (Vec<u64>, u64, u64)| {
+        let prog = SemVmProgram::from_lean_book_bytes(&read(book)).expect("the child's book");
+        let exec = prog.execute(0, arg0, arg1, 1 << 40, [0; 4], arena).expect("execute");
+        println!("\n{} {book}: {:?}", dir.display(), exec.statement.outcome);
+        println!("{:<44} {:>7} {:>7} {:>10} {:>6} {:>6} {:>6} {:>6}", "region", "lanes", "words", "bits", "reads", "calls", "perms", "field");
+        for (r, n) in prog.regions().iter().zip(&exec.activation_counts) {
+            let words = r.system.word_count;
+            println!(
+                "{:<44} {n:>7} {words:>7} {:>10} {:>6} {:>6} {:>6} {:>6}",
+                r.name,
+                mbit((64 * n * words) as u64),
+                r.arena_ports.len(),
+                r.exec_ports.len() + r.adj_ports.len(),
+                r.aligned_ports.len(),
+                r.field.as_ref().map_or(0, |f| f.live_slots),
+            );
+        }
+        report(book, &prog, &exec);
+    };
+    if dir.join("transparent_runs.sembook").exists() {
+        let (arena, descriptor) = trace.arena(&exports, &opening);
+        run("transparent_runs.sembook", (arena, descriptor, 0));
+    }
+    if dir.join("verifier.sembook").exists() {
+        let descriptor = Descriptor::from_bytes(&read("verifier.desc")).expect("the child's descriptor");
+        let block = descriptor.main_block(&trace, &exports, &opening).expect("the child's main block");
+        let mut arena = opening.clone();
+        arena.resize(arena.len().next_multiple_of(8), 0);
+        let main = arena.len() as u64 / 2;
+        arena.extend(block);
+        run("verifier.sembook", (arena, 0, main));
+    }
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.first().is_some_and(|a| a == "child") {
+        for a in &args[1..] {
+            match a.as_str() {
+                "q22" => child_report("transparent_q22", &q22_leaf_child().expect("the q22 leaf")),
+                "fold" => {
+                    let c = fold::form::child().expect("the fold's child");
+                    let child = TransparentChild { program: step_book(), statement: c.statement, policy: SemBinPcsPolicy::new(BinTarget::Everyday80, Destination::Chain), proof: c.proof };
+                    child_report("solana_squared_fold", &child);
+                }
+                "static-reads" => child_report("transparent_static_reads", &static_reads_child().expect("the static-reads child")),
+                other => panic!("no child {other}"),
+            }
+        }
+        return;
+    }
     let which = args.iter().find(|a| matches!(a.as_str(), "tree" | "merkle" | "both")).map_or("both", String::as_str);
     let sizes: Vec<usize> = args.iter().filter_map(|s| s.parse().ok()).collect();
 

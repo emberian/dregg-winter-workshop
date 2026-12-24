@@ -401,7 +401,7 @@ impl<E: ChallengeField> TransparentChildTrace<E> {
 
 /// One duplex call on `state`: xor the next `blk_len` words of `words` into it, pad, permute.
 /// `false` when the block is longer than a duplex block or `words` runs out.
-fn duplex_call<'a>(state: &mut [u64; 25], blk_len: usize, words: &mut impl Iterator<Item = &'a u64>) -> bool {
+pub(crate) fn duplex_call<'a>(state: &mut [u64; 25], blk_len: usize, words: &mut impl Iterator<Item = &'a u64>) -> bool {
     if blk_len > DUPLEX_BLOCK {
         return false;
     }

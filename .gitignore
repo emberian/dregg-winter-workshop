@@ -1082,10 +1082,14 @@ dreggference/web/public/*.wasm
 /panzk/crates/panzk-zkvm/artifacts/sem_vm/transparent_q22/opening.qpplan
 /panzk/crates/panzk-zkvm/artifacts/sem_vm/transparent_q22/opening.txplan
 /panzk/crates/panzk-zkvm/artifacts/sem_vm/transparent_q22/transparent_runs.sembook
+/panzk/crates/panzk-zkvm/artifacts/sem_vm/transparent_q22/verifier.desc
+/panzk/crates/panzk-zkvm/artifacts/sem_vm/transparent_q22/verifier.sembook
 /panzk/crates/panzk-zkvm/artifacts/sem_vm/transparent_static_reads/manifest.txt
 /panzk/crates/panzk-zkvm/artifacts/sem_vm/transparent_static_reads/opening.qpplan
 /panzk/crates/panzk-zkvm/artifacts/sem_vm/transparent_static_reads/opening.txplan
 /panzk/crates/panzk-zkvm/artifacts/sem_vm/transparent_static_reads/transparent_runs.sembook
+/panzk/crates/panzk-zkvm/artifacts/sem_vm/transparent_static_reads/verifier.desc
+/panzk/crates/panzk-zkvm/artifacts/sem_vm/transparent_static_reads/verifier.sembook
 /panzk/crates/panzk-zkvm/artifacts/sem_vm/fp_parallel_q22/fp_with_leaf.sembook
 /panzk/crates/panzk-zkvm/artifacts/sem_vm/fp_parallel_q22/q22.qpplan
 /panzk/crates/panzk-zkvm/artifacts/sem_vm/fp_parallel_q22/q22.txplan
