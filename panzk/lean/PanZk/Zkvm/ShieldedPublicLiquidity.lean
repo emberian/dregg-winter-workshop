@@ -25,7 +25,7 @@ anybody else trade with one pool. The leg also names the intents that the rate d
   ones have, what the pool gained with its fees, what the transaction's other accounts gained, the proposer's fee and the rest.
   `shielded_public_venue_zero_inflation` says it of any `ProofFission.Venue`, `shielded_public_clmm_zero_inflation` of a concentrated-liquidity pool.
 * `notes_always_covered`: over any legs, the account's balances cover its unspent notes.
-* `swap_views_simulated`: the messages of all of a swap's proofs are simulated from the circuits' shapes. The public words
+* `layout_views_simulated`: masked messages with the layout of a swap's proofs are simulated from their shapes, whichever those are. The public words
   (`SwapPub.words`) are the net amounts, the rate, the bounds of the rests, roots, nullifiers and commitments. That a commitment or a nullifier
   says nothing of its note is not proved here: it is the hash's, whose block has a salt of 192 bits.
 
@@ -633,8 +633,8 @@ theorem notes_always_covered {Q : Asked} {ts : List (Act d scope)} {L : Notes} {
 
 /-! ## What an observer sees -/
 
-/-- What a swap shows beside its proofs' messages. Two swaps with the same show are not told apart by it: it has no amount, direction,
-limit or owner of any intent, filled or not; which were filled it has. -/
+/-- What a swap shows beside its proofs' messages: it has no amount, direction, limit or owner of any intent, filled or not; which were filled it has. That is read off this
+definition. No theorem here is about two swaps with the same `seen`. -/
 def seen (s : SwapPub) (token : Asset) (n : Nat) (scope : List Word) (bind : Nat → List Word) : List (List Word) :=
   s.words token n :: s.spends.map fun x => x.words scope (bind x.untilSlot)
 
@@ -643,10 +643,12 @@ open Dsig.Piop Dsig.Piop.Twist Dsig.Crypto.HiddenRun PanZk.Zkvm.HiddenHvzk CommR
 
 variable {R : Type} [LawfulCommRing R]
 
-/-- **The messages of a swap's proofs are simulated from their shapes.** `spendShape` and `clearShape` are the runs of one spend's proof and of
-the clearing's; the masks of the `n` spends and the clearing lie one after another. Whatever the traces and the coins, a test of all the masked
-messages accepts as many banks of the provers' as of the simulator's, which has the shapes and how many spends there are. -/
-theorem swap_views_simulated (h2 : Char2 R) (S : List R) (hS : S.Nodup) (hall : ∀ x, x ∈ S) (spendShape clearShape : List Shape) (n N : Nat)
+/-- **Masked messages with the layout of a swap's proofs are simulated from their shapes**: `views_simulated_of_shapes`, for `n` lists of blocks of one shape and one of
+another, whose masks lie one after another. A test of all the messages accepts as many banks of the masked ones as of the simulator's, which has the shapes and `n`.
+
+`spendShape` and `clearShape` are any lists. That the messages of `swapCircuit`'s and the spends' proofs are such an `rs`, with shapes that the circuits alone fix, is not in
+the statement and is no theorem yet; with it, two swaps with the same `seen` would have one distribution of views. -/
+theorem layout_views_simulated (h2 : Char2 R) (S : List R) (hS : S.Nodup) (hall : ∀ x, x ∈ S) (spendShape clearShape : List Shape) (n N : Nat)
     (hN : next 0 ((List.replicate n spendShape).flatten ++ clearShape) ≤ N) (rs : List (Block × R × Clear R))
     (hb : rs.map (·.1) = blocks 0 ((List.replicate n spendShape).flatten ++ clearShape)) (D : List (View R) → Bool) :
     ((tuples S N).filter fun l => D (rs.map fun r => view r.1 r.2.1 r.2.2 (bankOf l))).length =
@@ -699,7 +701,7 @@ end Example
 
 #assert_std_axioms spend_opens swap_is_an_act every_owner_is_paid whoever_is_passed_over shielded_public_amm_zero_inflation
   shielded_public_venue_zero_inflation shielded_public_clmm_zero_inflation notes_always_covered
-  swap_views_simulated Example.tooth_unbacked_note_mint
+  layout_views_simulated Example.tooth_unbacked_note_mint
   Example.crossed_owners_do_better Example.tooth_price_of_a_dust_order
 
 end PanZk.Zkvm.ShieldedPublicLiquidity
