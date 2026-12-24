@@ -274,6 +274,8 @@ SMALL_GB = 1                 # and nothing that takes no more than this waits fo
 GAVE_WAY = set()             # scopes the guard ended, not a limit of their own
 LIGHT = set()                # scopes of the batch's own runs that have begun on forge: LIGHT_JOBS at most. One that waits for memory holds no place:
                              # on 2026-12-24 five that wanted 6 GB each stood in all five, with three hundred small gates behind them
+PRESSING = threading.local()  # .on in a thread whose run has a gate that is not green: it claims its memory as a request does. Else the small ones always
+                             # find room before it, and what is red is not judged again for hours
 
 
 class TimeUp(Exception):
@@ -344,7 +346,7 @@ def step_once(who, name, cmd, logf, mem, limit, cwd, env, slot, jobs, weight, un
             with STARTING:
                 STARTED[:] = [x for x in STARTED if time.time() - x[0] < 30]
                 avail, want = available_gb() - sum(gb for _, gb, _ in STARTED), FORGE_LEAVE_GB + own + more
-                asked = who in ("batch", "requests")
+                asked = who in ("batch", "requests") or who == "tests" and getattr(PRESSING, "on", False)
                 if avail >= want and (asked or own <= SMALL_GB or not ahead()) and (who != "tests" or len(LIGHT) < LIGHT_JOBS):
                     STARTED.append((time.time(), own, unit))
                     if who == "tests":
@@ -1879,7 +1881,7 @@ def batch(c, wide=None, asked=False, alone=False):
         runs, seen = [], View(f"{bid}-asked")
         for g in asks:
             with LOCK:
-                j = queue(g, c, bid, seq, behind) | {"request": g["request"]}
+                j = queue(g, c, bid, seq, behind) | {"request": g["request"], "known": g.get("known", 0)}
                 RUNNING.add(j["own"])
             Path(g["request"]).replace(Path(g["request"]).with_suffix(".taken"))
             runs.append(threading.Thread(target=answer, args=(j, d / f"request-{len(runs)}-{g['name']}.log", seen), daemon=True))
@@ -1913,12 +1915,16 @@ def batch(c, wide=None, asked=False, alone=False):
     most = max(BATCH_S, t["build"])
 
     def over():
-        """The newest commit is waiting, or a new version of this loop: what is left leads the next batch."""
-        return FORGE and not asked and time.time() - begun[0] > most and (S["head"] != c or NEXT.exists())
+        """The newest commit is waiting, or a new version of this loop: what is left leads the next batch. What is not green has five minutes more."""
+        return FORGE and not asked and time.time() - begun[0] > most + 300 * getattr(PRESSING, "on", False) and (S["head"] != c or NEXT.exists())
+
+    def pressing(gs):
+        return any(S["gates"].get(g["id"], {}).get("status") != "green" for g in gs)
 
     def one(i_gs):
         i, gs = i_gs
         got = {}
+        PRESSING.on = pressing(gs)
         if over():
             with LOCK:
                 left[0] -= len(gs)
@@ -1964,7 +1970,7 @@ def batch(c, wide=None, asked=False, alone=False):
         doing("tests", f"testing {c[:9]}: {len(light)} light gates in {len(work)} runs")
         try:
             # When its time is up, one() leaves what it is given to the next batch: that needs no memory.
-            in_turn(work, one, 4 * LIGHT_JOBS if FORGE else LIGHT_JOBS, lambda gs: over() or room_for(gs))
+            in_turn(work, one, 4 * LIGHT_JOBS if FORGE else LIGHT_JOBS, lambda gs: over() or pressing(gs) and len(LIGHT) < LIGHT_JOBS or room_for(gs))
         finally:
             view and view.drop()
         t["tests"] = time.time() - t0 - sum(t.values())
@@ -2028,18 +2034,23 @@ def queue(g, c, bid, seq, behind=None, view=None):
     return {k: g[k] for k in ("exes", "sha", "dir", "name", "env", "filters", "args", "lane", "line", "id")} | {k: g.get(k, "") for k in ("crate", "target", "cmd")} | {"commit": c, "batch": bid, "seq": seq, "own": own, "behind": behind, "late": g.get("late", False), "older": g.get("older", "")}
 
 
-def asked_gb(crate, target, filters, rows):
-    """GB a request is likely to take: the most that a gate here took whose tests it may name; 6 when one of the gates file's `rows` that it
-    may name is heavy, which forge has never run; or else 3."""
-    want, most = filters.split(), 0
+def may_name(rq, f):
+    """Whether a request names tests of the gate whose line has the fields `f`."""
+    want, has = rq["filters"].split(), [] if f[4] == "-" else f[4].split()
+    return f[1:3] == [rq["crate"], rq["target"]] and (not want or not has or any(a in b or b in a for a in want for b in has))
+
+
+def asked_gb(rq, rows):
+    """GB a request is likely to take: the most that a gate took whose tests it may name, here or on hbox (`known`, which the Mac writes in it);
+    6 when one of the gates file's `rows` that it may name is heavy and has run nowhere; or else 3."""
+    most = rq.get("known") or 0
 
     def same(f):
-        has = [] if f[4] == "-" else f[4].split()
-        return f[1:3] == [crate, target] and (not want or not has or any(a in b or b in a for a in want for b in has))
+        return may_name(rq, f)
     for x in S["gates"].values():
         if same(x["line"].split("\t")):
             most = max(most, x.get("peak") or 0)
-    if any(same(r["line"].split("\t")) and r.get("class") == "heavy" for r in rows if not r.get("request") and not r.get("bad")):
+    if not rq.get("known") and any(same(r["line"].split("\t")) and r.get("class") == "heavy" for r in rows if not r.get("request") and not r.get("bad")):
         most = max(most, 6 << 10)
     return -(-most // 1024) or 3
 
@@ -2050,7 +2061,7 @@ def answer(j, lg, view):
     try:
         # Beside the sum of the batch's runs (MEMORY): it neither waits for them nor they for it. The slice bounds both.
         res = run_gate(GATE / "src", j, exes, f"{MEM_SUM}G", HEAVY_S // 6, lg, "requests", 4, HEAVY_BINS / j["own"] / "sbf", view,
-                       asked_gb(j["crate"], j["target"], j["filters"], gate_rows(GATE / "src", asked=False)))
+                       asked_gb(j, gate_rows(GATE / "src", asked=False)))
         if j["behind"] and res["status"] != "green":
             res["note"] = f"(on artifacts of {j['behind'][:9]}) " + res["note"]
     except Exception:
@@ -2537,6 +2548,15 @@ def replies(h):
         ssh(h, f"rm -f {lp}/replies/{n}", timeout=30)
 
 
+def known(rq):
+    """MiB that the gates of hbox took whose tests a request may name; 0 when they have not run."""
+    try:
+        return max([x.get("peak") or 0 for x in json.loads((ST / "hbox/state.json").read_text())["gates"].values()
+                    if x["status"] in ("green", "red") and may_name(rq, x["line"].split("\t"))], default=0)
+    except (OSError, ValueError):
+        return 0
+
+
 def mac():
     """Every 20 seconds: requests from the bus to forge, artifacts from hbox to forge, replies and one
     verdict of both machines back."""
@@ -2565,6 +2585,7 @@ def mac():
                         if not rq["filters"] and rq["target"] in ("lib", "all"):
                             bus("send", ME, e["from"], "integrator: name at least one test filter; I do not run a crate's whole suite.")
                             continue
+                        rq["known"] = known(rq)
                         owed.append((e["ts"], rq))
                     else:
                         with open(ST / "messages.txt", "a") as g:      # for the lane that runs the integrator to read
