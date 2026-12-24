@@ -86,8 +86,10 @@ pub enum Regime {
     UniqueDecoding,
     Johnson,
     /// Linear-`n` mutual correlated agreement up to Johnson: Dao–Kominers–Thaler
-    /// (`ePrint 2026/2056` Theorem 5.12, extending `[BCHKS25]` STOC 2026, formalized in ArkLib
-    /// `a5aa267` as `ReedSolomon.johnson_lineMCA_probability`):
+    /// (`ePrint 2026/2056`, Theorem 5.12 of its September 2026 version and Theorem 4.4 of that of
+    /// 2 November 2026, extending `[BCHKS25]` STOC 2026; formalized in ArkLib as
+    /// `ReedSolomon.mcaError_affineLine_johnson_le`, at the revision that `lean-proximity` pins;
+    /// `johnson_lineMCA_probability` at `a5aa267`):
     /// `err* <= (8/3) * n * (m + 1/2)^3 / (rho_- * |E|)`, `rho_- = (dim - 1) / n`,
     /// `m = max(ceil(sqrt(rho_-) / (2 eta_0)), 3)` at agreement `sqrt(rho_-) + eta_0`.
     JohnsonLinear,
@@ -109,6 +111,7 @@ impl Regime {
 
     /// Whether the regime's proximity bound is proved: `UniqueDecoding` and `Johnson` by
     /// refereed papers ([BCIKS20] Theorems 1.4 and 1.5), `JohnsonLinear` by a machine-checked proof
+    /// in ArkLib. The WHIR soundness theorems here take the bound as a hypothesis (`CodeBounds`)
     /// (ArkLib `a5aa267`, `ReedSolomon.johnson_lineMCA_probability` with
     /// `johnsonE0_lt_closed`; axioms `propext`, `Classical.choice`, `Quot.sound`). `ChaiFan`
     /// (ePrint 2026/858) is a cited claim only.
