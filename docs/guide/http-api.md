@@ -155,9 +155,9 @@ solana-squared agent collect --network net/network.toml --agent <address> --key 
 solana-squared agent show    --network net/network.toml
 ```
 
-`mail` writes the words `1 20000` with a fee of 5,000 lamports. `keep` cuts off the letters that wait and makes the episodes, for their fees. Whoever runs it has no say in what the agent does: one cut has one outcome, whoever makes it and whenever (`episode_output_unique`).
+`mail` writes the words `1 20000` with a fee of 5,000 lamports. `keep` cuts off the letters that wait and has the episodes made, for their fees. The producer that takes the request runs the brain and proves its answer; `keep` proves nothing. Whoever runs it has no say in what the agent does: one cut has one outcome, whoever makes it and whenever (`episode_output_unique`). That is so for a mind with one answer to each prompt. A `Reflex` has one, and so has the network that ships, if the proof system is sound (`net_has_one_thought`). Of a brain that you bring with `agent create --brain`, no node checks it, and whoever proves an episode may then have a choice, within the reserve and the epoch's cap.
 
-An agent can also offer money for a call of a service outside. `agent offers --agent <address> --key keeper.seed --call call.bin` prints each offer for that call with a `context`. Have a pqtlsn notary watch the call in a session with that context, and hand in the receipt with `agent fulfil`. The context names the agent, the offer and your account, so the receipt pays you and nobody else, once (`receipt_pays_once`).
+An agent can also offer money for a call of a service outside. That part is a library so far: no mind that `agent create` makes asks for a call, no command writes the file `call.bin` (`agent::call::Call::to_bytes`), and nobody runs a public notary. With an agent and a call that you made in Rust, `agent offers --agent <address> --key keeper.seed --call call.bin` prints each offer for that call with a `context`. Have a pqtlsn notary watch the call in a session with that context, and hand in the receipt with `agent fulfil`. The context names the agent, the offer and your account, so the receipt pays you and nobody else, once (`receipt_pays_once`).
 
 ## Provers and peers
 
