@@ -410,6 +410,7 @@ ssq18-l1-proof	panzk-zkvm	test:solana_squared_e2e	-	l1_checks l1_refuses	light	-
 ssq18-l1-proof	panzk-zkvm	test:solana_squared_e2e	-	l1_checks_the_proof_of_a_hundred_actions	heavy	-	--ignored --nocapture
 ssq26-l1-claims	panzk-zkvm	lib	-	solana_squared::step::l1_claims::	light	-	--nocapture
 ssq26-l1-claims	dsig-solana-wire	lib	std	wind_out::	light	-	-
+ssq-child-ledgers	dsig-solana-wire	lib	std	claim_run::child::	light	-	-
 ssq26-l1-claims	panzk-zkvm	test:solana_squared_e2e	-	l1_settles_claims	heavy	-	--nocapture
 ssq26-l1-claims	panzk-zkvm	test:solana_squared_e2e	-	l1_finds_out	heavy	-	--nocapture
 ssq26-l1-claims	panzk-zkvm	test:solana_squared_e2e	-	a_dead_committee	heavy	-	--nocapture
