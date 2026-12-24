@@ -5,7 +5,7 @@ import Dsig.Emit.DcborEmit
 `prim .xor`, with the honest witness of one input pair, for the prove/verify timing example of
 `dsig-piop` (`examples/region_word.rs`).
 
-Usage: `lake env lean --run scripts/regiondescriptor/EmitRegion.lean <dir>` from `lean/`. For each
+Usage: `lake exe emit-region-words <dir>` from `lean/`. For each
 region `<name>` it writes `<dir>/<name>.dsig.cbor` and `<dir>/<name>.cols`: a line `pin <hex>`,
 then one line `p w <column> <v0>,<v1>,…` per public column and one line
 `c <table> <column> <v0>,<v1>,…` per committed column of `regionWitnessColumns`. It prints the

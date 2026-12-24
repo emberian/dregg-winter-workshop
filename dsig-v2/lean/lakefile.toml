@@ -98,6 +98,11 @@ root = "CostMain"
 
 # The plan protocol's key against its compiled form on synthetic plans (Dsig.Compiler.SlabPlanC).
 [[lean_exe]]
+name = "emit-region-words"
+srcDir = "scripts/regiondescriptor"
+root = "EmitRegion"
+
+[[lean_exe]]
 name = "slab-plan-bench"
 root = "PlanBench"
 

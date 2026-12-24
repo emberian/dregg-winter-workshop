@@ -150,7 +150,9 @@ them, and cargo when they are Rust). `--show` prints one line per step:
 green, red, oom or timeout, wall seconds, peak memory. Logs are under
 `/tank/lanes/dww-integ/logs/<run>/` on hbox. One verdict runs at a time.
 
-Every Lean file belongs to a Lake project. A generator or check run by a
+Every Lean file belongs to a Lake project. Outside of every target are four, each for a reason: the readers of
+`consensus/research/epoch` (`Schedule`, `Quorum`, `Captured`) compile against a Solana client in another repository, and
+`hfhss/lean/scripts/cost_gate_control/PlantedBallDecide.lean` is what the cost gate has to refuse. A generator or check run by a
 script is a `lean_exe` (or a `lean_lib` root) in the project it imports, so the
 build covers it; never `lean --run` a file outside a target or hand-build
 oleans with `LEAN_PATH`.

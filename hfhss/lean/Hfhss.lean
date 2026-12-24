@@ -67,6 +67,7 @@ import Hfhss.Phase32
 import Hfhss.PackedWindow
 import Hfhss.FoldedReadout
 import Hfhss.PrefixProduct
+import Hfhss.FaestRelease
 import Hfhss.RepeatedView
 import Hfhss.TrajectoryMargin
 import Hfhss.EquilibriumWinner

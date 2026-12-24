@@ -1,5 +1,5 @@
 //! Prove and verify one region's word descriptor, as emitted by
-//! `lean/scripts/regiondescriptor/EmitRegion.lean`, and print the time of each step.
+//! `lake exe emit-region-words` (`lean/scripts/regiondescriptor/EmitRegion.lean`), and print the time of each step.
 //!
 //! Usage: `cargo run --release -p dsig-piop --example region_word -- <dir> <name>`, where
 //! `<dir>/<name>.dsig.cbor` is the descriptor and `<dir>/<name>.cols` holds its pin, its public
