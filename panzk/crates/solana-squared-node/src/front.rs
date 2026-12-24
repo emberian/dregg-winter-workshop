@@ -848,6 +848,7 @@ pub fn run(c: FrontConfig) -> Result<(), String> {
     for_strangers(&c.bind_addr, cfg!(debug_assertions))?;
     let files = site(&c.web_root)?;
     let listener = std::net::TcpListener::bind(&c.bind_addr).and_then(|l| l.set_nonblocking(true).map(|()| l)).map_err(|e| format!("{}: {e}", c.bind_addr))?;
+    crate::confine::may_listen(listener.local_addr().map_err(|e| e.to_string())?.ip(), &c.behind, cfg!(target_os = "linux"))?;
     crate::confine::confine(&ports)?;
     eprintln!("serving {} files and {} at http://{}", files.len(), also.iter().map(|a| a.node.as_str()).collect::<Vec<_>>().join(" and "), c.bind_addr);
     let http = reqwest::Client::builder().connect_timeout(Duration::from_secs(2)).no_proxy().build().map_err(|e| e.to_string())?;
