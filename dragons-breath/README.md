@@ -24,13 +24,17 @@ A product `Y = X W` is split along two axes.
   (`q = Ramp(X, R) + G^T e`), so a collusion above `T` still faces an LPN instance.
 - **Columns (memory and bandwidth).** The public weight is cut along its output columns into strips and
   coded with a Reed–Solomon fountain. A device holds **one** strip and returns **only that strip's
-  columns**, so the return wire is about 1.5× the clear result instead of the ~30× of splitting the inner
-  dimension. Inner-K sub-sharding remains available for single-row, very-low-RAM devices.
+  columns**. Splitting the inner dimension instead makes every device return a full-width answer, about 30×
+  the clear result at the shape of a 27B model's MLP; the strip code is modelled at 1.5× there. No program
+  measured here comes to 1.5×: they return 2.1× to 15.8× (see Results). Inner-K sub-sharding remains
+  available for single-row, very-low-RAM devices.
 
 Before a response reaches the peeler it passes a secret-free spark check (Freivalds-style probes against
 a public weight hint, about 3 µs per check on a 576×1536 weight). Reed–Solomon decoding
 (Berlekamp–Massey plus erasure interpolation) corrects wrong answers and a `SlashCert` pinpoints the bad
-column; it is the evidence the `PTJ1` single-column fraud court consumes.
+column. A certificate is for the client and its auditors. `dreggference-program` in this tree can take a bond
+for one (`OPEN_ED448_FRAUD_SLASH`), if the query, the strip and the answer fit in a 600-byte witness together,
+which no product measured below does. That program is not deployed.
 
 ## Security presets
 
@@ -60,8 +64,19 @@ Run from this repository with `cargo run --release -p dragons-breath-condenser -
 | 2D PDE stencil, 4 steps | every node equal to the clear run |
 | Biometric batch search plus dead-drop PIR pickup | 8 of 8 identities matched, all pickups correct |
 
-Return wire (signed, all droplets) was 2.8× the clear response for the language model and 2.1× for
-the biometric search. Largest coded strip: 147 KB.
+What went over the wire in the same run, signatures and all droplets included:
+
+| Program | Sent to the fleet | Returned | Returned / clear result | Time, sprayed | Time, clear |
+|---|---:|---:|---:|---:|---:|
+| SmolLM2-135M, two short answers | 14.4 GB | 875 MB | 2.8 | 175 s and 168 s | 0.33 s and 0.35 s |
+| Biometric batch search | 590 KB | 157 KB | 2.1 | 0.055 s | not recorded |
+| 2D PDE stencil, 4 steps | 664 KB | 114 KB | 8.3 | 0.064 s | 0.09 ms |
+| Private LoRA, 6 steps | 2.36 MB | 484 KB | 9.8 | 0.24 s | 0.50 ms |
+| Small MLP classifier | 393 KB | 72.6 KB | 15.8 | 0.041 s | 0.04 ms |
+
+More goes out than comes back in every one of them. The ratio is worst where a result has few columns, since
+each answer carries a signature and the code adds the same number of strips to a narrow product as to a wide
+one. The largest coded strip is 147 KB.
 
 `dragon_chat` answers `What is the capital of France? Answer in one short sentence.` with "The capital
 of France is Paris." The quantized model answers `How many r's are in strawberry?` with "2", which is
@@ -107,7 +122,7 @@ drafter accepts little on short chat answers; the gain here is mostly the batche
 | `crates/dragons-breath-core` | `#![no_std]` + `alloc`: field, `spray`, `column_fountain`, `grid`, `engine`, RAA hint, security tiers, `twisted_pauli`, `cohomology`, `positive_cryptanalysis` |
 | `crates/dragons-breath-condenser` | `TensorProgram` DAG with VJP and fixed-point rescaling, TEE triad verifier, 3-process share condenser, dead-drop PIR and daemon, SmolLM2 runner with `ResidualHook`, `sparse_moe`, `hypergraph_bridge`, PTQ1_0 GGUF loader, `net_pool` (TCP strip pool), `spec_verify`, `dragon_worker`, `dragon_condenser_shard`, `dragon_dead_drop`, `dragon_chat`, `dragon_bench` |
 | `crates/dragons-breath-wasm` | WebAssembly exports behind the Studio (`docs/dragons_breath.wasm`) |
-| `lean/` | Lean 4.36 proofs, no external dependencies |
+| `lean/` | Lean 4.37.1 proofs, no external dependencies |
 
 **Condenser.** Outsourced contractions are interleaved with barriers (`RmsNorm`, `SiLU`, `GelU`,
 `Softmax`, `RoPE`, `Clip`, `SgdUpdate`) that rescale the fixed-point accumulators. A static bound check
@@ -203,10 +218,13 @@ cp target/wasm32-unknown-unknown/release/dragons_breath_wasm.wasm docs/dragons_b
 - The dead drop speaks plain HTTP with no server authentication or posting credential, and assumes one
   poster per epoch.
 
-## On-chain anchors (Solana devnet)
+## Closed Devnet programs
+
+Earlier builds of this workshop ran three programs on Solana's Devnet. They are closed, and nothing in this
+repository calls them:
 
 - `dreggference-program`: `Dn9oFTTPeNFbHBmgBUZPr97NPVv3XkcfAFrKPUN9u3En`
-- `dreggference-col-dispute` (`PTJ1` fraud court): `CRAoVPesiaS7TdLJFNLLfaUFXh4mgnhfcyLiNzYFRuP4`
+- `dreggference-col-dispute` (the retired `PTJ1` fraud court): `CRAoVPesiaS7TdLJFNLLfaUFXh4mgnhfcyLiNzYFRuP4`
 - `qsag-solana-sbf` (`Everyday80-1TX` custody): `9heTwnYuQgmCTGm8oaEavYUBZRMtVqRvYPefrerJkThn`
 
 Licensed under AGPL-3.0-or-later.

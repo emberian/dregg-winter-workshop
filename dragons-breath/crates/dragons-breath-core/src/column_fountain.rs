@@ -1285,11 +1285,11 @@ pub fn query_context(id: u64, query: &Mat) -> [u8; 32] {
 ///
 /// Boundary. The certificate is confidential to the client and auditors: the answers are
 /// `q C_a` for the client's masked query, so releasing them publicly would release material the
-/// row layer's mask is meant to protect. It is the input from which a single-column claim for the
-/// on-chain `PTJ1` fraud court is built; the court recomputes that one column from the public
-/// weight. The guarantee is conditional on the error budget: if more than `max_errors` workers
-/// answer wrongly and collude, the decoder can land on a different codeword and blame workers that
-/// were honest (see `over_radius_miscorrection_blames_honest_workers` in the tests), so
+/// row layer's mask is meant to protect. [`SlashCert::to_onchain_comp_fault_witness`] makes of it
+/// what `dreggference-program` takes against a bond, for products that fit in 600 bytes. The
+/// guarantee is conditional on the error budget: if more than `max_errors` workers answer wrongly
+/// and collude, the decoder can land on a different codeword and blame workers that were honest
+/// (see `over_radius_miscorrection_blames_honest_workers` in the tests), so
 /// [`SlashCert::verify`] alone never justifies a slash.
 ///
 /// Emission. [`crate::grid::Grid2D`] issues a certificate only when it holds the public weight and

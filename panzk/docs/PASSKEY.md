@@ -159,8 +159,8 @@ under the native verifier. `cargo test --release -p panzk-passkey-wasm --test we
   no `credentialId` or `prf` bytes; `DelegationBundle::verify` recomputes the challenge from `(pk_chan, epoch, scope)`,
   never trusting a supplied one, and checks any attached `DVCH0001` PayWord voucher directly against `dregg-tab` (zero
   Ed25519 voucher signing). The voucher layout matches `dreggference-wire`'s `DRGTAB01` `TabEscrow` settlement and
-  `keygate`'s `TAG_RELEASE_TAB_TICK = 4`; `docs/` inspects live `dreggference-program`
-  (`Dn9oFTTPeNFbHBmgBUZPr97NPVv3XkcfAFrKPUN9u3En`) accounts on Solana Devnet read-only.
+  `keygate`'s `TAG_RELEASE_TAB_TICK = 4`; `docs/` reads what the closed `dreggference-program`
+  (`Dn9oFTTPeNFbHBmgBUZPr97NPVv3XkcfAFrKPUN9u3En`) left on Solana Devnet.
 - **A bundle is the classical leg only.** It proves an ES256 (P-256) signature, which a quantum adversary can forge from
   the public key. `keygate` does not let it authorize a root custody action (channel enrollment or epoch move) alone:
   the same delegation `challenge` must also carry a signature by the post-quantum `Baggy` key that was pinned with the

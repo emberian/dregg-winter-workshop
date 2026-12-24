@@ -13,7 +13,7 @@ window.DREGG_FIXTURES = {
       { label: "BOND_OPERATOR", sig: "3F2F8w2VEwcSJFyxLgq4ZniLuiuiBswdkVJw72Xe8RMhH2hMmtwwhDBjJkQYU3SDcUrQreG8T57SRhFb83UWyFoo", cu: 18837, note: "Token-2022 $DREGG operator bond" },
     ],
   },
-  // The binaries deployed at these Devnet addresses; they are not builds of this tree.
+  // The binaries that ran at these Devnet addresses until they were closed; they are not builds of this tree.
   programs: [
     {
       name: "dreggference-program",

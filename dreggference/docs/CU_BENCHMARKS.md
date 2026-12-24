@@ -9,14 +9,14 @@ Every figure on this page names where it comes from. A figure is one of:
 - **Derived**: computed from syscall pricing, not from a transaction.
 - **not yet measured**: no recorded figure exists.
 
-## Devnet Programs
+## Devnet Programs (Closed)
 
 | Program | Devnet Program ID | Size | Rent | SHA-256 |
 |---|---|---:|---:|---|
 | `dreggference-program` | [`Dn9oFTTPeNFbHBmgBUZPr97NPVv3XkcfAFrKPUN9u3En`](https://explorer.solana.com/address/Dn9oFTTPeNFbHBmgBUZPr97NPVv3XkcfAFrKPUN9u3En?cluster=devnet) | `149,624 B` | `0.385727275 SOL` | `86a91a428b3a16a0b6d26ccbf56251279b8a05ac408c74989facbcadcb67c7d7` |
 | `dreggference-col-dispute` | [`CRAoVPesiaS7TdLJFNLLfaUFXh4mgnhfcyLiNzYFRuP4`](https://explorer.solana.com/address/CRAoVPesiaS7TdLJFNLLfaUFXh4mgnhfcyLiNzYFRuP4?cluster=devnet) | `41,824 B` | `0.108142275 SOL` | `5b8370758573ece67b3563d373b01ea3acbd53d5677027e0d1f245c3e51af067` |
 
-The binaries at these addresses are not builds of this tree: they do not contain the `DRGTAB01` instructions (opcodes `26..=29`) or the `Dispute58` court. The size and hash of a build of this tree are printed by `scripts/localnet_validator_smoke.sh` at startup. Both programs are upgradeable-loader programs, so their rent is reclaimable with `solana program close`.
+Both programs are closed: their program data accounts do not exist any more, and their transactions stay readable. The binaries they ran were not builds of this tree: they did not contain the `DRGTAB01` instructions (opcodes `26..=29`) or the `Dispute58` court. The size and hash of a build of this tree are printed by `scripts/localnet_validator_smoke.sh` at startup.
 
 ## Instruction Compute Units
 

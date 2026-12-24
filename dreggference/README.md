@@ -1,6 +1,6 @@
 # dreggference
 
-Dreggference supports encrypted projection queries and independently verified Ternary Bonsai token generation. Start with the [participant guide](../docs/notes/dreggference-journeys.md) for wallet, buyer, operator and recovery flows. See [Authmesh](../docs/notes/authmesh-journeys.md) for named recipients and delegated access.
+Dreggference supports encrypted projection queries and independently verified Ternary Bonsai token generation. Nothing here runs publicly: the Devnet and Sepolia demonstrations were [wound down](../docs/notes/sepolia-winddown-2026-12-22.md) on 2026-12-22, and the commands below run on a local validator. The public network is Solana², whose wallet and node have their own [guide](../docs/guide/README.md).
 
 | What you buy | What the worker sees | When payment can move |
 | --- | --- | --- |
@@ -75,11 +75,11 @@ Over the network, `TcpDarkPouwWorkerBackend` speaks the binary `DPW1` TCP protoc
 
 To keep claims strictly grounded:
 
-### Measured (Verified in Repo Tests & Devnet)
+### Measured
 
 - **Bonsai 2 2B parity (`bonsai_engine.rs`):** On real `Ternary-Bonsai-2-2B-PTQ1_0.gguf` (`24` layers, `H_512`) with prompt `"The capital of France is"` (`[760, 6511, 314, 9338, 369]`), both `ClearFp32Backend` and full 24-layer 58-bit `Everyday80` `StreamReinsPIRe` (`ColMaxNorm7`, `absmax B_act = 10`, `ChunkBufClear(W = 32)`) match independent stock `llama.cpp` greedy decoding across 4 steps (`" Paris.\nThe"` = `[11751, 13, 198, 760]`), achieving `>= 9/10` top-10 overlap and `> 0.9999` full-vocab logit cosine vs FP32.
 - **LiteSVM SBF `Dispute58` + `Ed448` slashing (`svm_dispute58`, `svm_e2e`):** Compiled SBPFv3 `dreggference_col_dispute.so` executes every `Dispute58` round under `50,000 CU` (well below Solana's `200,000 CU` default) and every transaction `<= 1,213 B <= 1,232 B` legacy MTU; on-chain `Ed448` identity registration and fraud slashing execute within `< 1.4M CU/tx` (`<= 1,121,179 CU/tx` measured in `svm_e2e`).
-- **Live Solana Devnet (prior deployment):** The finalized Devnet transaction table below records a `ModelManifest` and a 2-tx `$DREGG` `DRGCHN01` channel lifecycle (`28,284` + `42,264 CU`) from a build that still carried the retired 40-bit `PTJ1` court, which this tree no longer contains.
+- **Solana Devnet (earlier deployment, closed):** The finalized Devnet transaction table below records a `ModelManifest` and a 2-tx `$DREGG` `DRGCHN01` channel lifecycle (`28,284` + `42,264 CU`) from a build that still carried the retired 40-bit `PTJ1` court, which this tree no longer contains.
 
 - **Live Vulkan packed GPU run paid from a `DRGTAB01` escrow (`bonsai-infer --packed-gpu 8 --tab-session`):** client and `llama-dark-pouw-worker` on one host over loopback (AMD Ryzen AI 9 HX PRO 370, Radeon 890M, RADV `STRIX1`, Vulkan `1.4.335`), `Everyday80`, `R = 8`, `act_bits = 10`, local `lm_head`, prompt `"The capital of France is"`. Every number below is from that run; none is a projection to other hardware.
   - **2B tokens:** `[11751, 13, 198, 760]`, identical to `bonsai-reference`; `384` packed queries, `384` Ed448 receipts verified, `0` rejected.
@@ -94,10 +94,10 @@ To keep claims strictly grounded:
 
 - **Client local nonlinearities (`< 15 ms/tok` target):** Client-side `RMSNorm`, `conv1d + SiLU`, `ChunkBufClear(W = 32)` GDN, RoPE, and SwiGLU scale as $O(d)$ per layer in plaintext and are modeled at `< 15 ms/tok` on laptop/mobile CPUs; actual wall-clock latency depends on device CPU and whether `lm_head` (`248,320` vocab) is run locally or streamed (`--stream-lm-head`).
 - **CPU `--in-process-dev` vs. GPU worker:** `--in-process-dev` runs `StreamReinsPIRe` server-side matrix scans and NTT pre-staging on CPU and is intended solely for local development and parity verification, not interactive serving latency. Production confidential throughput requires pointing `bonsai-infer --worker HOST:PORT --worker-pubkey HEX114` at an external GPU `dark-pouw-worker`.
-- **Devnet upgrade status:** The live Devnet addresses below correspond to the prior deployment with the retired `PTJ1` court. The current tree has only the 58-bit `Dispute58` court (`K` any multiple of `128` up to `32,640`, on-chain and in `register-model`) and the `DRGTAB01` escrow; both await Devnet redeployment. `DRGTAB01` compute units are measured on a local validator only (above), not in LiteSVM.
+- **Devnet status:** Neither program is on Devnet now. The addresses below were an earlier deployment with the retired `PTJ1` court, and both programs are closed. The current tree has only the 58-bit `Dispute58` court (`K` any multiple of `128` up to `32,640`, on-chain and in `register-model`) and the `DRGTAB01` escrow; neither has been deployed there. `DRGTAB01` compute units are measured on a local validator only (above), not in LiteSVM.
 - **Scope boundaries:** Model weights are public to workers and watchers (confidentiality protects user prompts and activations, not proprietary weights); request timing and batch sizes remain visible at the network layer unless fronted by padding or an anonymizing transport; `RpcChainClient` strictly refuses Solana Mainnet-Beta.
 
-## Live Solana Devnet Deployment (Prior Build With the Retired `PTJ1` Court, SBPFv3)
+## Earlier Solana Devnet Deployment (Closed; It Had the Retired `PTJ1` Court, SBPFv3)
 
 Finalized Devnet transactions (`4.5.0-rc.1`, `cargo-build-sbf --arch v3`) verifying a 2-layer `ModelManifest`, a 2-tx `$DREGG` `DRGCHN01` channel (`0%` treasury cut, `100%` rent refunded), and a live `PTJ1` 1-trit cheat slash (`50/50` `12,500 / 12,500 $DREGG`):
 
@@ -188,9 +188,9 @@ dreggference-node --rpc-url http://127.0.0.1:8899 --program-id <PROGRAM> query \
 
 - [docs/CHANNELS.md](docs/CHANNELS.md) — the `DRGTAB01` `PayWord` escrow: account layout, funding kinds, claim checkpoints and split, two-phase expiry, and the anonymous-pool opening.
 - [docs/SECURITY_MODEL.md](docs/SECURITY_MODEL.md) — Post-quantum masking, direct-sketch verify-before-decrypt (`ePrint 2026/3039`), indexed zero-weight `DRGSKT04` caches, and `PTQ1_0` admissibility.
-- [docs/CU_BENCHMARKS.md](docs/CU_BENCHMARKS.md) — Compiled SBF sizes, SHA-256 digests, and measured LiteSVM / localnet compute units.
+- [docs/CU_BENCHMARKS.md](docs/CU_BENCHMARKS.md) — Measured LiteSVM compute units, those of the closed Devnet build, and wire sizes.
 - [docs/VALIDATOR_SMOKE.md](docs/VALIDATOR_SMOKE.md) — Localnet validator deployment and live `DRGBIN01` + `--dsketch` cheat-slashing walkthrough.
-- [docs/FORMAL_VERIFICATION.md](docs/FORMAL_VERIFICATION.md) — Lean 4 module inventory and verified invariants.
+- [lean/Dreggference](lean/Dreggference) — the Lean. `scripts/lean_tree_map.sh dreggference/lean/Dreggference` lists its files by the first line of each header.
 - [docs/index.html](docs/index.html) — Static browser explorer backed by compiled Rust `hfhss_wire.wasm`.
 
 Licensed under AGPL-3.0-or-later.
