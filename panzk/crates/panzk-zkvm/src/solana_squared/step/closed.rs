@@ -7,15 +7,23 @@
 //! The statement has the step's form, and L1 checks it by its program for the step's proofs under another key.
 //!
 //! What it checks is an [`Order`]: a message its signer signed above, when it was posted ([`Batch::call`]), of one System transfer, or of one `Transfer` of the SPL Token
-//! program by the owner of the account. The second is the program's deployed bytecode run, by proof (Lean `paid_is_execution`). [`Closed::new`] names the first claim
-//! that is of neither; such a batch is settled with its claims.
+//! program by the owner of the account. The second is the program's deployed bytecode run, by proof (Lean `paid_is_execution`).
+//!
+//! And what a key says (Lean `Says`). The step's own region reads the one-time signature of a leg. Here are a leg under a key of several one-time keys, as many of
+//! which sign as the key asks ([`key_of_several`]); the present key's consent to a change of key, by its signature or by those of its several ([`consent_of`] is what
+//! they sign: the claim with the instance, [`seal`]); and a floor that is a list of the keys an account may have ([`KeyList`]), in which the next key is shown at its
+//! place. [`Closed::of`] names the first claim that is of none of these; such a batch is settled with its claims.
 
 use std::sync::OnceLock;
 
+use dsig_binfield::{BinZkProfile, Destination};
+use dsig_solana_wire::ledger_run::Crossing;
+
 use super::claims::{Claim, EvItem, message_salt};
+use super::keys::Signature;
 use super::l1::{L1Proof, Opening1};
-use super::{Batch, FUEL, Ledger, Root, StepError, ZERO, narrow, tx_of, wide};
-use crate::sem_vm::{SemExecution, SemOutcome, SemTileCounts, SemVmProgram, StateAbi};
+use super::{Batch, FUEL, KEY_DEPTH, LIMIT, Ledger, Root, StepError, ZERO, batch_statement, chain, chain_from, h, narrow, record, tx_of, wide};
+use crate::sem_vm::{SemExecution, SemHidingPolicy, SemOutcome, SemProveOptions, SemTileCounts, SemVmError, SemVmProgram, SemVmZkProof, StateAbi};
 use crate::bushel_host::digest50;
 use crate::solana_slot::account_proof::AccountInfoSnapshot;
 use crate::solana_slot::partial_zk::SPL_TOKEN_PROGRAM_ID;
@@ -36,10 +44,16 @@ pub fn closed_book() -> &'static SemVmProgram {
 
 /// Lean `feeW`.
 pub const FEE: u64 = 5_000;
-/// Lean `rEnd`, `rSent`, `rPaid`.
+/// Lean `rEnd`, `rSent`, `rPaid`, `rConsent`, `rFloor`, `rLeg`, `rAgreed`.
 const END: u64 = 20;
 const SENT: u64 = 21;
 const PAID: u64 = 22;
+const CONSENT: u64 = 23;
+const LISTED: u64 = 24;
+const LEG: u64 = 25;
+const AGREED: u64 = 26;
+/// Lean `listDepth`.
+pub const LIST_DEPTH: usize = 10;
 /// The words of the header that have where the claims' tape is and where the instance's opening: cell `9`.
 const CLAIMS_AT: usize = 18;
 const NAMES_AT: usize = 19;
@@ -143,13 +157,164 @@ impl Opening {
     }
 }
 
+/// What the holder of a key signs of a claim that names no instance (Lean `sealOf`).
+pub fn seal(claim: &Root, inst: &Root) -> Root {
+    chain(&[*claim, *inst, [12, 0, 0, 0]])
+}
+
+/// The digest of a key of several before its tail: the chain of its members' keys from a block of its own, which has how many of them sign.
+fn members_digest(threshold: u64, members: &[Root]) -> Root {
+    chain_from([13, threshold, 0, 0], members)
+}
+
+/// The key of the one-time keys `members`, of which `threshold` sign (Lean `quorumKey`): `None` unless that is one or more and no more than there are, as no
+/// such key says anything. A key that is in the list twice signs for two. Each signs with the number that is the account's count, as a key of one does: so a
+/// member's keys are for one account of one instance, and an account has [`KEY_DEPTH`] bits of counts in all, which a change of key does not start again.
+///
+/// A key of one is the root of a tree of [`KEY_DEPTH`] levels over one-time keys, and the program takes a digest for one wherever a path of that many levels
+/// leads from it to a one-time key. So this digest ends in as many blocks of its own: no member's key is a subtree of it, and none signs for all (Lean
+/// `several_is_not_one`).
+pub fn key_of_several(threshold: u64, members: &[Root]) -> Option<Root> {
+    (1..=members.len() as u64).contains(&threshold).then(|| chain_from(members_digest(threshold, members), &[[15, 0, 0, 0]; KEY_DEPTH]))
+}
+
+/// What the present key of the account at `key` signs for it to have the key `next`, as the ledger of `b` now is: with its one-time key of the account's count.
+pub fn consent_of(b: &Batch, key: &Root, next: &Root) -> Option<Root> {
+    let v = record(key, b.ledger().get(key)?)?;
+    let claim = Claim::Consent { vk: v[1], key: *key, next: *next, nonce: v[2][1] };
+    Some(seal(&claim.digest(&b.inst)?, &b.inst))
+}
+
+/// The keys that an account under a floor may have (Lean `listOf`): a tree of [`LIST_DEPTH`] levels over them.
+#[derive(Clone, Debug)]
+pub struct KeyList {
+    levels: Vec<Vec<Root>>,
+}
+
+impl KeyList {
+    /// `None` for more keys than the tree has places.
+    pub fn new(keys: &[Root]) -> Option<Self> {
+        if keys.len() > 1 << LIST_DEPTH {
+            return None;
+        }
+        let mut level = keys.to_vec();
+        level.resize(1 << LIST_DEPTH, ZERO);
+        let mut levels = Vec::new();
+        while level.len() > 1 {
+            let next = level.chunks_exact(2).map(|c| h(c[0], c[1])).collect();
+            levels.push(std::mem::replace(&mut level, next));
+        }
+        levels.push(level);
+        Some(KeyList { levels })
+    }
+
+    /// The floor of an account that may have these keys and no other.
+    pub fn floor(&self) -> Root {
+        chain(&[self.levels[LIST_DEPTH][0], [14, 0, 0, 0]])
+    }
+
+    /// Where `key` is in the list, with the siblings there.
+    pub fn shows(&self, key: &Root) -> Option<Shown> {
+        let place = self.levels[0].iter().position(|k| k == key)?;
+        let path = (0..LIST_DEPTH).map(|l| self.levels[l][(place >> l) ^ 1]).collect();
+        Some(Shown::Listed { root: self.levels[LIST_DEPTH][0], place: place as u64, path })
+    }
+}
+
+/// What shows a claim to the program.
+#[derive(Clone, Debug)]
+pub enum Shown {
+    /// Evidence of writes: the message that an entry of the queue ordered.
+    Order(Order),
+    /// A change of key: the one-time signature of the account's present key, of [`consent_of`].
+    Signed(Signature),
+    /// A leg or a change of key under a [`key_of_several`]: the threshold, and each member's key with its signature if it signs. As many sign as the threshold, and
+    /// no more: the program counts down, and refuses one more.
+    Several { threshold: u64, members: Vec<(Root, Option<Signature>)> },
+    /// A floor that lists keys: the list's root, the key's place in it and the siblings there ([`KeyList::shows`]).
+    Listed { root: Root, place: u64, path: Vec<Root> },
+}
+
+impl From<Order> for Shown {
+    fn from(o: Order) -> Self {
+        Shown::Order(o)
+    }
+}
+
+/// The claims' tape as it is made: lanes, and the digests that their pointers are to.
+#[derive(Default)]
+struct Lanes {
+    tape: Vec<u64>,
+    far: Vec<Root>,
+    refs: Vec<usize>,
+}
+
+impl Lanes {
+    /// A word of the tape that points to digests kept after it.
+    fn far(&mut self, l: &[Root]) {
+        self.refs.push(self.tape.len());
+        self.tape.push(self.far.len() as u64);
+        self.far.extend(l);
+    }
+
+    fn signature(&mut self, s: &Signature) {
+        self.far(&s.shown);
+        self.far(&s.path);
+    }
+
+    /// The digest of the key before its tail, then a lane a member: its key, whether it signs and the signature's salt, and the signature.
+    fn members(&mut self, threshold: u64, members: &[(Root, Option<Signature>)]) {
+        self.tape.extend(members_digest(threshold, &members.iter().map(|m| m.0).collect::<Vec<_>>()));
+        for (k, s) in members {
+            self.tape.extend(k);
+            match s {
+                Some(s) => {
+                    self.tape.extend([1, s.salt]);
+                    self.signature(s);
+                }
+                None => self.tape.extend([0; 4]),
+            }
+        }
+    }
+
+    /// The lane of `claim`, which `shown` shows. `None` for a claim that the program does not check so.
+    fn claim(&mut self, claim: &Claim, shown: &Shown, names: &Opening) -> Option<()> {
+        match (claim, shown) {
+            (Claim::Evidence { .. }, Shown::Order(o)) => self.tape.extend(sent(claim, &o.message, names).or_else(|| paid(claim, o, names))?),
+            (Claim::Consent { vk, key, next, nonce }, Shown::Signed(s)) => {
+                self.tape.extend([&[CONSENT, 0, 0, 0][..], vk, key, next, &[*nonce, s.salt]].concat());
+                self.signature(s);
+            }
+            (Claim::Consent { vk, key, next, nonce }, Shown::Several { threshold, members }) if (1..=members.len() as u64).contains(threshold) => {
+                self.tape.extend([&[AGREED, 0, 0, 0][..], vk, key, next, &[*nonce, 0, *threshold, members.len() as u64]].concat());
+                self.members(*threshold, members);
+            }
+            (Claim::Leg { tx, key, commitment, moves, before, vk, nonce, slot }, Shown::Several { threshold, members }) if (1..=members.len() as u64).contains(threshold) => {
+                let [lamports, asset, amount, _] = moves.words();
+                let counts = [*nonce, *slot, *threshold, members.len() as u64];
+                self.tape.extend([&[LEG, 0, 0, 0][..], tx, key, commitment, &[lamports, asset, amount, 0], before, vk, &counts].concat());
+                self.members(*threshold, members);
+            }
+            (Claim::Floor { floor, vk }, Shown::Listed { root, place, path }) if path.len() == LIST_DEPTH => {
+                self.tape.extend([&[LISTED, 0, 0, 0][..], floor, vk, root, &[*place]].concat());
+                self.far(path);
+                self.tape.extend([0, 0]);
+            }
+            _ => return None,
+        }
+        Some(())
+    }
+}
+
 /// A batch whose every claim the program checks.
 #[derive(Clone)]
 pub struct Closed {
     batch: Batch,
     names: Opening,
-    /// The claims' tape, for a batch whose own ends at a multiple of two cells.
+    /// The claims' tape, for a batch whose own ends at a multiple of two cells; the digests it points to, which come after it; and its words that point.
     tape: Vec<u64>,
+    far: Vec<Root>,
+    refs: Vec<usize>,
 }
 
 /// Lamports of an account of the System program without data.
@@ -213,19 +378,24 @@ fn paid(claim: &Claim, o: &Order, names: &Opening) -> Option<Vec<u64>> {
 impl Closed {
     /// `orders` has the message of each claim of `batch`, and `names` opens its instance.
     pub fn new(batch: Batch, names: Opening, orders: &[Order]) -> Result<Self, String> {
+        Self::of(batch, names, &orders.iter().cloned().map(Shown::Order).collect::<Vec<_>>())
+    }
+
+    /// `shown` has what shows each claim of `batch`, and `names` opens its instance.
+    pub fn of(batch: Batch, names: Opening, shown: &[Shown]) -> Result<Self, String> {
         if names.instance() != batch.inst {
             return Err("a batch of another instance".into());
         }
-        if batch.claims.len() != orders.len() {
-            return Err(format!("{} orders of {} claims", orders.len(), batch.claims.len()));
+        if batch.claims.len() != shown.len() {
+            return Err(format!("{} shown of {} claims", shown.len(), batch.claims.len()));
         }
-        let mut tape = Vec::new();
-        for (i, (c, o)) in batch.claims.iter().zip(orders).enumerate() {
-            let lane = sent(c, &o.message, &names).or_else(|| paid(c, o, &names));
-            tape.extend(lane.ok_or_else(|| format!("claim {i} is not one that the program checks: a transfer that the queue ordered"))?);
+        let mut lanes = Lanes::default();
+        for (i, (c, s)) in batch.claims.iter().zip(shown).enumerate() {
+            let what = "a transfer that the queue ordered, a leg or a change of key that the key says, or a key that the floor lists";
+            lanes.claim(c, s, &names).ok_or_else(|| format!("claim {i} is not one that the program checks: {what}"))?;
         }
-        tape.extend([END, 0, 0, 0]);
-        Ok(Closed { batch, names, tape })
+        lanes.tape.extend([END, 0, 0, 0]);
+        Ok(Closed { batch, names, tape: lanes.tape, far: lanes.far, refs: lanes.refs })
     }
 
     pub fn ledger(&self) -> &Ledger {
@@ -242,7 +412,12 @@ impl Closed {
         a[NAMES_AT] = a.len() as u64 / 2;
         a.extend(self.names.words());
         a[CLAIMS_AT] = a.len() as u64 / 2;
+        let at = a.len();
         a.extend(&self.tape);
+        // Digests are pairs of cells from an even one: the tape is whole lanes, of four words each.
+        let far = a.len() as u64 / 2;
+        self.refs.iter().for_each(|i| a[at + i] = far + 2 * a[at + i]);
+        a.extend(self.far.as_flattened());
         a
     }
 
@@ -263,9 +438,42 @@ impl Closed {
         Ok(exec)
     }
 
+    /// Close the batch with a hiding proof for whoever holds the ledger's root before, and the ledger after it. The proof names no claim, and what showed each
+    /// of them stays with its maker: the messages, the keys and their signatures.
+    pub fn prove(self, profile: BinZkProfile, entropy: [u8; 32]) -> Result<(ClosedZk, Ledger), StepError> {
+        let exec = self.run()?;
+        let s = &exec.statement;
+        let proof = closed_book().prove(&exec, &SemProveOptions::new(SemHidingPolicy::new(profile, Destination::Offchain), entropy))?;
+        Ok((ClosedZk { post: s.settled_root, acts: s.outs[0], ret0: s.ret0, fuel_out: s.fuel_out, proof }, self.batch.ledger))
+    }
+
     /// Close the batch with a proof for L1 in a room of the counts `room`, and the ledger after it. The proof names no claim.
     pub fn prove_l1(self, opening: Opening1, room: &SemTileCounts, entropy: [u8; 32]) -> Result<(L1Proof, Ledger), StepError> {
         Ok((L1Proof::of(closed_book(), self.run()?, opening, room, entropy)?, self.batch.ledger))
+    }
+}
+
+/// A closed batch, proved ([`Closed::prove`]).
+#[derive(Clone, Debug)]
+pub struct ClosedZk {
+    /// The ledger's root after.
+    pub post: Root,
+    /// How many actions it has.
+    pub acts: u64,
+    pub ret0: u64,
+    pub fuel_out: u64,
+    pub proof: SemVmZkProof,
+}
+
+impl ClosedZk {
+    /// Check that a batch of the instance `inst` takes the ledger under `pre` to one under `self.post`, taking in `deposits` and paying `exits`, in order.
+    /// Nothing is left to be checked (Lean `closed_settles`).
+    pub fn verify(&self, inst: &Root, pre: &Root, deposits: &[Crossing], exits: &[Crossing], profile: BinZkProfile) -> Result<(), SemVmError> {
+        if deposits.iter().chain(exits).any(|x| x.n >= LIMIT) {
+            return Err(SemVmError::InvalidStatement("an amount the program does not take".into()));
+        }
+        let st = batch_statement(inst, pre, &self.post, self.acts, &ZERO, [deposits, exits], [self.ret0, self.fuel_out]);
+        closed_book().verify(&st, &self.proof, &SemHidingPolicy::new(profile, Destination::Offchain))
     }
 }
 

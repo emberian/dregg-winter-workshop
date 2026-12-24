@@ -18,23 +18,23 @@ variable {H : Comp} {Q : Asked} {P : Permutation} {sponge : SpongeRel}
 /-! ## The step book's regions keep their contracts
 
 A region's proof takes its calls to meet the step book's contracts. Here a call to a new region meets that region's; but a new region takes eight carried
-words or eleven, and no call of the step book passes as many. -/
+words, fifteen or twenty-nine, and no call of the step book passes as many. -/
 
-/-- The op makes no call of eight or eleven carried words, and reads no lane. -/
+/-- The op makes no call of eight, fifteen or twenty-nine carried words, and reads no lane. -/
 def oldCall : SOp → Bool
-  | .call _ _ _ _ cs _ | .callRow0 _ _ _ _ cs => cs.length != 8 && cs.length != 11
+  | .call _ _ _ _ cs _ | .callRow0 _ _ _ _ cs => cs.length != 8 && cs.length != 15 && cs.length != 29
   | .look .. | .peek .. => false
   | _ => true
 
-theorem estep_calls {es : ESt} {op : SOp} (h : oldCall op = true) (all : ∀ qr ∈ es.log, ∀ c, callRec qr = some c → (c.carry.length ≠ 8 ∧ c.carry.length ≠ 11)) :
-    ∀ qr ∈ (estep es op).log, ∀ c, callRec qr = some c → (c.carry.length ≠ 8 ∧ c.carry.length ≠ 11) := by
-  have one : ∀ {q : Query} {r : Reply} {l : List (Query × Reply)}, l = es.log ++ [(q, r)] → (∀ c, callRec (q, r) = some c → (c.carry.length ≠ 8 ∧ c.carry.length ≠ 11)) →
-      ∀ qr ∈ l, ∀ c, callRec qr = some c → (c.carry.length ≠ 8 ∧ c.carry.length ≠ 11) := by
+theorem estep_calls {es : ESt} {op : SOp} (h : oldCall op = true) (all : ∀ qr ∈ es.log, ∀ c, callRec qr = some c → ((c.carry.length ≠ 8 ∧ c.carry.length ≠ 15) ∧ c.carry.length ≠ 29)) :
+    ∀ qr ∈ (estep es op).log, ∀ c, callRec qr = some c → ((c.carry.length ≠ 8 ∧ c.carry.length ≠ 15) ∧ c.carry.length ≠ 29) := by
+  have one : ∀ {q : Query} {r : Reply} {l : List (Query × Reply)}, l = es.log ++ [(q, r)] → (∀ c, callRec (q, r) = some c → ((c.carry.length ≠ 8 ∧ c.carry.length ≠ 15) ∧ c.carry.length ≠ 29)) →
+      ∀ qr ∈ l, ∀ c, callRec qr = some c → ((c.carry.length ≠ 8 ∧ c.carry.length ≠ 15) ∧ c.carry.length ≠ 29) := by
     rintro q r l rfl hq qr m
     rcases List.mem_append.1 m with m | m
     · exact all qr m
     · rw [List.mem_singleton.1 m]; exact hq
-  have none_ : ∀ {q : Query} {r : Reply}, callRec (q, r) = none → ∀ c, callRec (q, r) = some c → (c.carry.length ≠ 8 ∧ c.carry.length ≠ 11) := fun e c h => by rw [e] at h; cases h
+  have none_ : ∀ {q : Query} {r : Reply}, callRec (q, r) = none → ∀ c, callRec (q, r) = some c → ((c.carry.length ≠ 8 ∧ c.carry.length ≠ 15) ∧ c.carry.length ≠ 29) := fun e c h => by rw [e] at h; cases h
   cases op <;> simp only [oldCall, Bool.and_eq_true, bne_iff_ne, ne_eq, Bool.false_eq_true] at h
   case call =>
     simp only [estep, callOp]
@@ -72,13 +72,13 @@ theorem estep_calls {es : ESt} {op : SOp} (h : oldCall op = true) (all : ∀ qr 
     · exact all
 
 theorem estepX_calls {p : ESt × List Dsig.BinField.BinExt320} {op : SOp} (h : oldCall op = true)
-    (all : ∀ qr ∈ p.1.log, ∀ c, callRec qr = some c → (c.carry.length ≠ 8 ∧ c.carry.length ≠ 11)) : ∀ qr ∈ (estepX p op).1.log, ∀ c, callRec qr = some c → (c.carry.length ≠ 8 ∧ c.carry.length ≠ 11) := by
+    (all : ∀ qr ∈ p.1.log, ∀ c, callRec qr = some c → ((c.carry.length ≠ 8 ∧ c.carry.length ≠ 15) ∧ c.carry.length ≠ 29)) : ∀ qr ∈ (estepX p op).1.log, ∀ c, callRec qr = some c → ((c.carry.length ≠ 8 ∧ c.carry.length ≠ 15) ∧ c.carry.length ≠ 29) := by
   cases op <;> first | exact all | exact estep_calls h all
 
 theorem evalSrc_calls (src : SemSrc) (h : src.ops.all oldCall = true) (a0 a1 fuel : Word) (cs : List Word) (rs : List Reply) :
-    ∀ qr ∈ (evalSrc src a0 a1 fuel cs rs).log, ∀ c, callRec qr = some c → (c.carry.length ≠ 8 ∧ c.carry.length ≠ 11) := by
-  have go : ∀ (ops : List SOp) (p : ESt × List Dsig.BinField.BinExt320), ops.all oldCall = true → (∀ qr ∈ p.1.log, ∀ c, callRec qr = some c → (c.carry.length ≠ 8 ∧ c.carry.length ≠ 11)) →
-      ∀ qr ∈ (ops.foldl estepX p).1.log, ∀ c, callRec qr = some c → (c.carry.length ≠ 8 ∧ c.carry.length ≠ 11) := by
+    ∀ qr ∈ (evalSrc src a0 a1 fuel cs rs).log, ∀ c, callRec qr = some c → ((c.carry.length ≠ 8 ∧ c.carry.length ≠ 15) ∧ c.carry.length ≠ 29) := by
+  have go : ∀ (ops : List SOp) (p : ESt × List Dsig.BinField.BinExt320), ops.all oldCall = true → (∀ qr ∈ p.1.log, ∀ c, callRec qr = some c → ((c.carry.length ≠ 8 ∧ c.carry.length ≠ 15) ∧ c.carry.length ≠ 29)) →
+      ∀ qr ∈ (ops.foldl estepX p).1.log, ∀ c, callRec qr = some c → ((c.carry.length ≠ 8 ∧ c.carry.length ≠ 15) ∧ c.carry.length ≠ 29) := by
     intro ops
     induction ops with
     | nil => exact fun _ _ a => a
@@ -88,19 +88,21 @@ theorem evalSrc_calls (src : SemSrc) (h : src.ops.all oldCall = true) (a0 a1 fue
       exact ih _ h.2 (estepX_calls h.1 a)
   exact go src.ops _ h fun _ m => absurd m List.not_mem_nil
 
-/-- What the closed book says of a call that passes other than eight words or eleven is what the step book says. -/
-theorem call_lifts {mem : Heap} {c : SRec} (h : ContractCallOk (closedContracts H Q P) mem c) (n : (c.carry.length ≠ 8 ∧ c.carry.length ≠ 11)) :
+/-- What the closed book says of a call that passes other than eight words, fifteen or twenty-nine is what the step book says. -/
+theorem call_lifts {mem : Heap} {c : SRec} (h : ContractCallOk (closedContracts H Q P) mem c) (n : ((c.carry.length ≠ 8 ∧ c.carry.length ≠ 15) ∧ c.carry.length ≠ 29)) :
     ContractCallOk (stepContracts H Q) mem c := by
   intro ok
   have h := h ok
   dsimp only [closedContracts] at h
   split at h
-  · exact absurd h.1 n.1
+  · exact absurd h.1 n.1.1
   split at h
   · exact h
   split at h
-  · exact absurd h.1 n.1
+  · exact absurd h.1 n.1.1
+  split at h
   · exact absurd h.1 n.2
+  · exact absurd h.1 n.1.2
 
 /-- **A region of the step book meets its contract among the closed book's.** -/
 theorem region_lifts {src : SemSrc} (low : 0 < src.regionId ∧ src.regionId < rEntry) (calls : src.ops.all oldCall = true)
@@ -163,8 +165,9 @@ theorem close_region (hperm : IsPerm P sponge) : RegionSatisfiesContract closedS
   bstep t e6
   refine SemBWP.step (hereM_bwp hperm (by wlt) (by dlt) (by wlt) h0) ?_
   intro here _ _ _ ⟨_, ⟨_, _, _⟩, names⟩
-  refine SemBWP.step (nextM_bwp (by wlt) (by dlt) (by dlt) ⟨by wlt, by wlt, by wlt⟩) ?_
-  intro _ _ _ _ ⟨_, rest⟩
+  refine SemBWP.step (nextM_bwp (by wlt) (by dlt) (by dlt) ⟨by wlt, by wlt, by wlt⟩ (by dlt)) ?_
+  intro _ _ _ _ ⟨_, _, rest⟩
+  have rest := rest rfl
   bstep s4 f4
   bstep s3 f3
   bstep s2 f2

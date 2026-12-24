@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
+use super::super::{Auth, Keys, Moves, StepLeg, Transaction, account, sig_ok};
 use super::*;
+use crate::solana_squared::VkAccount;
 use crate::solana_squared::evidence::message_accounts;
 use crate::solana_squared::step::l1::shape_is;
 
@@ -166,7 +168,7 @@ fn the_program_checks_token_accounts() {
         let (own, other) = (words_of(&accounts[0].data), words_of(&accounts[1].data));
         let amounts = [amount, 10_000, 1_000, 7, 5, 7, 0, 0];
         let tape = [&[PAID, 0, 0, 0][..], &ALICE, &src, &dst, &t.life, &amounts, &own[..4], &own[9..], &other[4..8], &other[9..], &[END, 0, 0, 0]].concat();
-        assert_eq!(Closed { batch: b, names: NAMES, tape }.run().is_ok(), what == "as it was", "{what}");
+        assert_eq!(Closed { batch: b, names: NAMES, tape, far: vec![], refs: vec![] }.run().is_ok(), what == "as it was", "{what}");
     }
 }
 
@@ -192,7 +194,7 @@ fn a_message_is_for_one_instance() {
     order(&mut other, &t, 10_000).unwrap();
     assert!(Closed::new(other.clone(), NAMES, &[Order { message: t.message(), accounts: vec![] }]).is_err());
     let tape = [&[SENT, 0, 0, 0][..], &t.src, &t.dst, &t.life, &[5, 1_010_000, 0, 0, 0, 0, 0, 0], &[END, 0, 0, 0]].concat();
-    assert!(Closed { batch: other, names: NAMES, tape }.run().is_err());
+    assert!(Closed { batch: other, names: NAMES, tape, far: vec![], refs: vec![] }.run().is_err());
 }
 
 /// A step whose writes are not what the message does is one of the step book, and has no run here.
@@ -209,12 +211,211 @@ fn a_transfer_that_makes_lamports_is_refused() {
         assert!(Closed::new(b.clone(), NAMES, &[Order { message: t.message(), accounts: vec![] }]).is_err() || (left, more, fee) == (994_900, 100, FEE));
         // Its maker's own checks skipped.
         let tape = [&[SENT, 0, 0, 0][..], &t.src, &t.dst, &t.life, &[t.lamports, 1_000_000, 0, 0, 0, 0, 0, 0], &[END, 0, 0, 0]].concat();
-        Closed { batch: b, names: NAMES, tape }.run().is_ok()
+        Closed { batch: b, names: NAMES, tape, far: vec![], refs: vec![] }.run().is_ok()
     };
     assert!(theft(994_900, 100, FEE));
     // Bob takes all of it; the operator takes a larger fee.
     assert!(!theft(0, 995_000, FEE));
     assert!(!theft(994_800, 100, FEE + 100));
+}
+
+const SEVERAL: Root = [303, 3, 3, 3];
+const ONE: Root = [404, 4, 4, 4];
+
+/// Who holds the keys of a ledger with two accounts: one under a key of three, of which two sign, and under a floor that lists the key it is to have next; and
+/// one under a key of one.
+struct Holders {
+    members: [Keys; 3],
+    one: Keys,
+    next: Keys,
+    list: KeyList,
+}
+
+fn holders() -> (Holders, Ledger) {
+    let members = [11, 12, 13].map(|n| Keys::new([n; 32]));
+    let (one, next) = (Keys::new([14; 32]), Keys::new([15; 32]));
+    let list = KeyList::new(&[[9; 4], next.vk()]).unwrap();
+    let vk = key_of_several(2, &members.each_ref().map(Keys::vk)).unwrap();
+    let floored = Account::Vk(VkAccount { vk: wide(&vk), floor: Some(wide(&list.floor())), commitment: wide(&ZERO), port: Vec::new(), nonce: 0 });
+    let ledger = Ledger::genesis(vec![(SEVERAL, floored), (ONE, account(&one.vk(), &ZERO))], &[next.vk()]).unwrap();
+    (Holders { members, one, next, list }, ledger)
+}
+
+/// What the members `who` of the key of several show of `m`, each signing with its key number `nonce`.
+fn several(k: &Holders, m: &Root, nonce: u64, who: [bool; 3]) -> Shown {
+    let members = k.members.iter().zip(who).map(|(key, signs)| (key.vk(), signs.then(|| key.sign(nonce, m).unwrap()))).collect();
+    Shown::Several { threshold: 2, members }
+}
+
+/// What the claims of [`keyed`] are of, for a test to show them otherwise: the leg's digest, and what each account's key signs of its change.
+struct Said {
+    leg: Root,
+    agreed: Root,
+    signed: Root,
+}
+
+/// A batch in which the account of several pays the other one, and both take the key `next`: a leg under the key of several, its consent and its floor, and the
+/// consent of the key of one. With each claim, what shows it.
+fn keyed(k: &Holders, from: &Ledger) -> (Batch, Vec<Shown>, Said) {
+    let mut b = Batch::new(NAMES.instance(), from);
+    b.deposit(SEVERAL, 1_000).unwrap();
+    let salt = [70, 0, 0, 0];
+    let tx = tx_of(&salt, &[], [SEVERAL, ONE].into_iter());
+    let (pays, gets) = (Moves::lamports(-305), Moves::lamports(300));
+    let leg = b.leg_digest(&tx, &SEVERAL, &[1, 0, 0, 0], &pays).unwrap();
+    let other = k.one.sign(0, &b.leg_digest(&tx, &ONE, &[2, 0, 0, 0], &gets).unwrap()).unwrap();
+    let legs = vec![
+        StepLeg { key: SEVERAL, commitment: [1, 0, 0, 0], moves: pays, auth: Auth::Claimed },
+        StepLeg { key: ONE, commitment: [2, 0, 0, 0], moves: gets, auth: Auth::Signed(other) },
+    ];
+    b.transaction(&Transaction { salt, legs, fee: 5, ..Transaction::default() }).unwrap();
+    let next = k.next.vk();
+    let agreed = consent_of(&b, &SEVERAL, &next).unwrap();
+    b.upgrade(SEVERAL, next).unwrap();
+    let signed = consent_of(&b, &ONE, &next).unwrap();
+    b.upgrade(ONE, next).unwrap();
+    let shown = vec![
+        several(k, &leg, 0, [true, false, true]),
+        several(k, &agreed, 1, [false, true, true]),
+        k.list.shows(&next).unwrap(),
+        Shown::Signed(k.one.sign(1, &signed).unwrap()),
+    ];
+    (b, shown, Said { leg, agreed, signed })
+}
+
+/// A leg under a key of several, a change of key that such a key agrees to, the floor's list, and a change that a key of one signs: the run leaves no claim, and
+/// says what the step says otherwise.
+#[test]
+fn what_keys_say_leaves_no_claims() {
+    let (k, from) = holders();
+    let (b, shown, _) = keyed(&k, &from);
+    assert!(matches!(b.claims(), [Claim::Leg { .. }, Claim::Consent { .. }, Claim::Floor { .. }, Claim::Consent { .. }]));
+    let step = b.run().unwrap().statement;
+    let c = Closed::of(b, NAMES, &shown).unwrap();
+    let s = c.run().unwrap().statement;
+    assert_ne!(step.outs[1..5], [0; 4]);
+    assert_eq!(s.outs[1..5], [0; 4]);
+    assert_eq!((s.pre_root, s.settled_root, s.outs[0], &s.outs[5..]), (step.pre_root, step.settled_root, step.outs[0], &step.outs[5..]));
+    // Both accounts have the next key, and the one of several paid.
+    let key = |a: &Root| c.ledger().get(a).and_then(Account::as_vk).map(|v| (narrow(&v.vk).unwrap(), v.nonce));
+    assert_eq!((key(&SEVERAL), key(&ONE)), (Some((k.next.vk(), 2)), Some((k.next.vk(), 2))));
+}
+
+/// Such a batch is one proof. Its receiver holds the root before and what the batch took in, and checks nothing else: the step's own proof of it would state four
+/// claims, and each would need what shows it.
+#[test]
+fn what_keys_say_is_one_proof() {
+    const E80: BinZkProfile = BinZkProfile::Everyday80;
+    let (k, from) = holders();
+    let (b, shown, _) = keyed(&k, &from);
+    let (inst, pre, deposits) = (NAMES.instance(), from.root(), b.deposits.clone());
+    let t = std::time::Instant::now();
+    let (z, after) = Closed::of(b, NAMES, &shown).unwrap().prove(E80, [9; 32]).unwrap();
+    println!("a closed batch of what keys say: proved in {:?}, {} bytes", t.elapsed(), z.proof.byte_len());
+    let ok = |inst: &Root, pre: &Root, deposits: &[Crossing], z: &ClosedZk| z.verify(inst, pre, deposits, &[], E80).is_ok();
+    assert!(ok(&inst, &pre, &deposits, &z));
+    assert_eq!((z.post, z.acts), (after.root(), 4));
+    // Another instance, start, end or count; a deposit that was not made.
+    assert!(!ok(&[1; 4], &pre, &deposits, &z));
+    assert!(!ok(&inst, &after.root(), &deposits, &z));
+    assert!(!ok(&inst, &pre, &[], &z));
+    assert!(!ok(&inst, &pre, &deposits, &ClosedZk { post: [z.post[0] ^ 1, z.post[1], z.post[2], z.post[3]], ..z.clone() }));
+    assert!(!ok(&inst, &pre, &deposits, &ClosedZk { acts: z.acts + 1, ..z.clone() }));
+}
+
+/// What the program refuses of each kind of claim, when its maker shows something else than what the key said.
+#[test]
+fn the_program_checks_what_keys_say() {
+    let (k, from) = holders();
+    let (b, shown, said) = keyed(&k, &from);
+    let runs = |shown: &[Shown]| Closed::of(b.clone(), NAMES, shown).is_ok_and(|c| c.run().is_ok());
+    assert!(runs(&shown));
+    let with = |i: usize, s: Shown| {
+        let mut l = shown.clone();
+        l[i] = s;
+        l
+    };
+    // The leg. One member signs where two are asked; all three do; two do with another number of their keys; a stranger signs in a member's place, under his own
+    // key and under the member's; the key is said to ask for one.
+    assert!(!runs(&with(0, several(&k, &said.leg, 0, [true, false, false]))));
+    assert!(!runs(&with(0, several(&k, &said.leg, 0, [true, true, true]))));
+    assert!(!runs(&with(0, several(&k, &said.leg, 1, [true, false, true]))));
+    let stranger = Keys::new([99; 32]);
+    let Shown::Several { members, .. } = &shown[0] else { unreachable!() };
+    for key in [stranger.vk(), members[0].0] {
+        let mut members = members.clone();
+        members[0] = (key, Some(stranger.sign(0, &said.leg).unwrap()));
+        assert!(!runs(&with(0, Shown::Several { threshold: 2, members })));
+    }
+    assert!(!runs(&with(0, Shown::Several { threshold: 1, members: members.clone() })));
+    // A signature of another message, and one with a salt whose digits do not add up.
+    assert!(!runs(&with(0, several(&k, &said.agreed, 0, [true, false, true]))));
+    let mut unsalted = members.clone();
+    unsalted[0].1 = Some(k.members[0].show(0, &said.leg, members[0].1.as_ref().unwrap().salt + 1));
+    assert!(!runs(&with(0, Shown::Several { threshold: 2, members: unsalted })));
+    // The change of key of the account of several: signed for another instance, or for the claim alone.
+    let Claim::Consent { vk, key, next, nonce } = b.claims()[1] else { unreachable!() };
+    let claim = Claim::Consent { vk, key, next, nonce }.digest(&NAMES.instance()).unwrap();
+    assert_eq!(said.agreed, seal(&claim, &NAMES.instance()));
+    assert!(!runs(&with(1, several(&k, &seal(&claim, &[7; 4]), 1, [false, true, true]))));
+    assert!(!runs(&with(1, several(&k, &claim, 1, [false, true, true]))));
+    // And of the account of one: signed by another key, with the number it signed its leg with, or for another instance.
+    assert!(!runs(&with(3, Shown::Signed(k.next.sign(1, &said.signed).unwrap()))));
+    assert!(!runs(&with(3, Shown::Signed(k.one.sign(0, &said.signed).unwrap()))));
+    let Claim::Consent { vk, key, next, nonce } = b.claims()[3] else { unreachable!() };
+    let claim = Claim::Consent { vk, key, next, nonce }.digest(&NAMES.instance()).unwrap();
+    assert!(!runs(&with(3, Shown::Signed(k.one.sign(1, &seal(&claim, &[7; 4])).unwrap()))));
+    // The floor: the key at another place, under another root, and a list that has another key there.
+    let Shown::Listed { root, place, path } = &shown[2] else { unreachable!() };
+    assert!(!runs(&with(2, Shown::Listed { root: *root, place: place ^ 1, path: path.clone() })));
+    assert!(!runs(&with(2, Shown::Listed { root: [root[0] ^ 1, root[1], root[2], root[3]], place: *place, path: path.clone() })));
+    let other = KeyList::new(&[[9; 4], [8; 4]]).unwrap();
+    let Some(Shown::Listed { root: r, place: i, path: sibs }) = other.shows(&[8; 4]) else { unreachable!() };
+    assert_ne!(other.floor(), k.list.floor());
+    assert!(!runs(&with(2, Shown::Listed { root: r, place: i, path: sibs })));
+    // Each claim is shown by its own kind, and in its place.
+    assert!(Closed::of(b.clone(), NAMES, &with(2, shown[3].clone())).is_err());
+    assert!(!runs(&[shown[1].clone(), shown[0].clone(), shown[2].clone(), shown[3].clone()]));
+    // The words of the leg's lane that its digest, its key and its counts are made of.
+    let c = Closed::of(b.clone(), NAMES, &shown).unwrap();
+    for i in [4, 9, 14, 16, 17, 18, 20, 21, 22, 26, 28, 29, 30, 31, 33] {
+        let mut tape = c.tape.clone();
+        tape[i] ^= 1;
+        assert!(Closed { tape, ..c.clone() }.run().is_err(), "word {i}");
+    }
+}
+
+/// A key that asks for none, or for more than it has, is no key: nothing would move its account.
+#[test]
+fn a_key_of_several_asks_for_some_of_its_own() {
+    let k = [[1; 4], [2; 4]];
+    assert!(key_of_several(0, &k).is_none() && key_of_several(3, &k).is_none() && key_of_several(1, &[]).is_none());
+    assert!(key_of_several(1, &k).is_some() && key_of_several(2, &k).is_some());
+    assert_ne!(key_of_several(1, &k), key_of_several(2, &k));
+}
+
+/// A member whose key is half a tree of one-time keys. Were the key of several the chain of its members' keys and no more, it would be the root of a tree with that
+/// half on one side, and the member would sign for all under it, with the upper half of the numbers. Under the key's tail no member's key is so near the root.
+#[test]
+fn a_member_does_not_sign_for_all() {
+    let (honest, rogue) = (Keys::new([21; 32]), Keys::new([22; 32]));
+    let m = [5, 6, 7, 8];
+    let s = rogue.sign(5, &m).unwrap();
+    let climb = |v: Root, n: u64, sibs: &[Root]| sibs.iter().enumerate().fold(v, |v, (l, s)| if n >> l & 1 == 1 { h(*s, v) } else { h(v, *s) });
+    // The half of the rogue's tree that its key number 5 is in.
+    let half = climb(s.one_time_key(&m), 5, &s.path[..KEY_DEPTH - 1]);
+    let members = [honest.vk(), half];
+    // The chain alone is a tree: what comes before the last member on the left, the half on the right.
+    let before = chain_from([13, 2, 0, 0], &members[..1]);
+    let number = 1 << (KEY_DEPTH - 1) | 5;
+    let under = |sib: Root| Signature { path: [&s.path[..KEY_DEPTH - 1], &[sib][..]].concat(), ..s.clone() };
+    assert_eq!(h(before, half), members_digest(2, &members));
+    assert!(sig_ok(&members_digest(2, &members), number, &m, &under(before)));
+    // The key is not, with that sibling or with any of its own.
+    let key = key_of_several(2, &members).unwrap();
+    for sib in [before, members_digest(2, &members), [15, 0, 0, 0], half] {
+        assert!((0..1 << KEY_DEPTH).all(|n| !sig_ok(&key, n, &m, &under(sib))));
+    }
 }
 
 /// The shape the emitter reads is the room's.

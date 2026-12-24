@@ -15,8 +15,12 @@ It is one run and one proof. No proof is verified inside another: what a claim's
 **What is checked here**: an `Order`, a message that an entry of the queue ordered (`posted`): one System transfer (`Sent`), or one `Transfer` of the SPL Token
 program by the owner of the account (`Paid`). Its signer signed it above, so it carries no signature. The lane makes the bytes of the message from the transfer,
 its digest by two permutations, the transaction's digest of that, and the claim from what the transfer does to the accounts; of a Token account it opens the
-digest of the data, for the mint, the owner and the state. The message names this instance (`RunsHere`). Any other claim has no region here and the run does not
-end; such a batch is settled with its claims, as before.
+digest of the data, for the mint, the owner and the state. The message names this instance (`RunsHere`).
+
+And what a key says (`Says`): a one-time signature, or as many of them as a key of several asks (`quorumKey`). So a leg under a key of several is checked here, the
+step's own region having checked those of a key of one; and the present key's consent to a change of key, which is signed with the instance, a claim of consent
+naming none (`sealOf`). A floor may be a list of the keys an account may have (`listOf`), and the next key is shown at its place in it. Any other claim has no
+region here and the run does not end; such a batch is settled with its claims, as before.
 -/
 
 namespace PanZk.Zkvm.SolanaSquared.Book
@@ -321,13 +325,74 @@ structure Order.Hashed (H : Comp) (Q : Asked) (P : Permutation) (o : Order) : Pr
   items : ∀ x ∈ o.items H P, x.Hashed H Q (o.tx H P)
   claim : ChainIn H Q Dg.zero (evBlocks H (o.tx H P) o.slot feeW (o.items H P))
 
-/-- The claims this book checks, for the instance that `here` names. -/
-inductive Shown (H : Comp) (Q : Asked) (P : Permutation) (here : Word × Word × Word) : Dg → Prop where
-  | order (o : Order) (runs : o.Runs H) (names : o.here = here) (hashed : o.Hashed H Q P) : Shown H Q P here (o.claim H P)
+/-! ## What a key says -/
+
+/-- What the holder of a key signs of the claim `y`, in the instance `inst`: a claim of consent names no instance. -/
+def sealOf (y inst : Dg) : List Dg := [y, inst, ⟨12#64, 0#64, 0#64, 0#64⟩]
+
+/-- Where the digest of a key of several starts: a block of its own, with how many of its keys sign. -/
+def quorumHead (t : Word) : Dg := ⟨13#64, t, 0#64, 0#64⟩
+
+/-- The block that the digest of a key of several ends with, as many times as a tree of one-time keys has levels. -/
+def tailBlock : Dg := ⟨15#64, 0#64, 0#64, 0#64⟩
+
+/-- **A key of the one-time keys `ks`, of which `t` sign.** A key that is in the list twice signs for two. Each signs with the number that is the account's count,
+as a key of one does, so a member's one-time keys are for one account of one instance, and an account has as many counts in all as a tree has keys: a change of
+key does not start them again. A key of one is the root of a tree of `keyDepth` levels over digests of chains from zero, and a
+digest is read as one wherever a path of that many levels leads from it to such a chain. The path from this one leads down the tail, where each sibling is the
+tail's block, to a chain that starts at `quorumHead`: so no member's key is a subtree of it, and the key is no key of one (`several_is_not_one`). -/
+def quorumKey (H : Comp) (t : Word) (ks : List Dg) : Dg := chainFrom H (quorumHead t) (ks ++ List.replicate keyDepth tailBlock)
+
+/-- The blocks of `quorumKey` were asked. -/
+def QuorumIn (H : Comp) (Q : Asked) (t : Word) (ks : List Dg) : Prop := ChainIn H Q (quorumHead t) (ks ++ List.replicate keyDepth tailBlock)
+
+/-- A floor that lists the keys an account under it may have: `root` is of a tree of `listDepth` levels over them. -/
+def listOf (root : Dg) : List Dg := [root, ⟨14#64, 0#64, 0#64, 0#64⟩]
+
+def listDepth : Nat := 10
+
+/-- `c` of the keys `ks` sign `m`, each with its one-time key number `i`. -/
+inductive Members (H : Comp) (Q : Asked) (i : Nat) (m : Dg) : List Dg → Nat → Prop where
+  | none : Members H Q i m [] 0
+  | signs (k : Dg) (ks : List Dg) (c : Nat) (s : Sig) (path : List Dg) (ok : SigOk H Q k i m s path) (rest : Members H Q i m ks c) :
+      Members H Q i m (k :: ks) (c + 1)
+  | skips (k : Dg) (ks : List Dg) (c : Nat) (rest : Members H Q i m ks c) : Members H Q i m (k :: ks) c
+
+/-- **The key `vk` says `m` with its number `i`**: by a one-time signature, or, a key of several, by as many of theirs as it asks, which is one or more. -/
+inductive Says (H : Comp) (Q : Asked) (vk : Dg) (i : Nat) (m : Dg) : Prop where
+  | one (s : Sig) (path : List Dg) (ok : SigOk H Q vk i m s path)
+  | several (t : Word) (ks : List Dg) (asks : t ≠ 0#64) (key : vk = quorumKey H t ks) (hashed : QuorumIn H Q t ks)
+      (signed : Members H Q i m ks t.toNat)
+
+/-- The claims this book checks, for the instance `inst`, which `here` names. -/
+inductive Shown (H : Comp) (Q : Asked) (P : Permutation) (inst : Dg) (here : Word × Word × Word) : Dg → Prop where
+  | order (o : Order) (runs : o.Runs H) (names : o.here = here) (hashed : o.Hashed H Q P) : Shown H Q P inst here (o.claim H P)
+  /-- A leg that its account's key says, with the account's count. -/
+  | leg (tx key com : Dg) (d0 a d1 : Word) (before vk : Dg) (nonce slot : Word)
+      (hashed : ChainIn H Q Dg.zero (legOf tx key com d0 a d1 before vk inst nonce slot))
+      (says : Says H Q vk nonce.toNat (chain H (legOf tx key com d0 a d1 before vk inst nonce slot))) :
+      Shown H Q P inst here (chain H (legOf tx key com d0 a d1 before vk inst nonce slot))
+  /-- The present key says that the account is to have the key `next`, for this instance. -/
+  | consent (vk key next : Dg) (n : Word) (hu : ChainIn H Q Dg.zero (handoverOf key next n))
+      (hashed : ChainIn H Q Dg.zero (consentOf vk (chain H (handoverOf key next n))))
+      (sealed : ChainIn H Q Dg.zero (sealOf (chain H (consentOf vk (chain H (handoverOf key next n)))) inst))
+      (says : Says H Q vk n.toNat (chain H (sealOf (chain H (consentOf vk (chain H (handoverOf key next n)))) inst))) :
+      Shown H Q P inst here (chain H (consentOf vk (chain H (handoverOf key next n))))
+  /-- The key is one of those the floor lists. -/
+  | floor (root vk : Dg) (i : Nat) (sibs : List Dg) (len : sibs.length = listDepth) (listed : Path H Q sibs i vk root)
+      (list : ChainIn H Q Dg.zero (listOf root)) (hashed : ChainIn H Q Dg.zero (floorOf (chain H (listOf root)) vk)) :
+      Shown H Q P inst here (chain H (floorOf (chain H (listOf root)) vk))
 
 /-- From the chain `acc` to the chain `target` by claims that are checked. -/
-def Rest (H : Comp) (Q : Asked) (P : Permutation) (here : Word × Word × Word) (acc target : Dg) : Prop :=
-  ∃ cl : List Dg, (∀ y ∈ cl, Shown H Q P here y) ∧ ChainIn H Q acc cl ∧ chainFrom H acc cl = target
+def Rest (H : Comp) (Q : Asked) (P : Permutation) (inst : Dg) (here : Word × Word × Word) (acc target : Dg) : Prop :=
+  ∃ cl : List Dg, (∀ y ∈ cl, Shown H Q P inst here y) ∧ ChainIn H Q acc cl ∧ chainFrom H acc cl = target
+
+/-- `n` members of a key are left, a lane each. `qacc` is the chain of the key so far, and ends in `vk`; `need` of those left sign `m` with the number `i`; and then
+the claims go on from `acc`. -/
+def MembersLeft (H : Comp) (Q : Asked) (P : Permutation) (inst : Dg) (here : Word × Word × Word) (n : Nat) (qacc m vk : Dg) (i need : Word)
+    (acc target : Dg) : Prop :=
+  n ≠ 0 → ∃ ks : List Dg, ks.length = n ∧ ChainIn H Q qacc ks ∧ chainFrom H qacc ks = vk ∧ Members H Q i.toNat m ks need.toNat ∧
+    Rest H Q P inst here acc target
 
 /-! ## The regions -/
 
@@ -335,14 +400,20 @@ def rEntry : Nat := 19
 def rEnd : Nat := 20
 def rSent : Nat := 21
 def rPaid : Nat := 22
+def rConsent : Nat := 23
+def rFloor : Nat := 24
+def rLeg : Nat := 25
+def rAgreed : Nat := 26
+def rMember : Nat := 27
 
-/-- Call the region of the next claim, whose tag is the first word of cell `p`. The regions up to `19` check none. -/
-def nextM (p : W .u64) (acc target : DW) (here : W .u64 × W .u64 × W .u64) : SemM (W .u64) := do
+/-- Call the region of the next claim, whose tag is the first word of cell `p`. The regions up to `19` check none. Carried are the chain so far and where it is to
+end, and how the instance is named: by three words in its messages, and by its digest. -/
+def nextM (p : W .u64) (acc target : DW) (here : W .u64 × W .u64 × W .u64) (inst : DW) : SemM (W .u64) := do
   let t ← consReadW p.toConsPtr
   let b ← constW (BitVec.ofNat 64 rEntry)
   requireLtW b t.1
   let q ← addKW p 2#64
-  callW t.1 q q (acc.wires ++ target.wires ++ [here.1, here.2.1, here.2.2])
+  callW t.1 q q (acc.wires ++ target.wires ++ [here.1, here.2.1, here.2.2] ++ inst.wires)
 
 /-- Require that two digests differ. -/
 def apartM (x y : DW) : SemM Unit := do
@@ -516,7 +587,7 @@ def sentProg : SemM (W .u64) := do
   let ev ← chainM z [tx, ⟨ten, zero, zero, zero⟩, ⟨six, zero, zero, zero⟩, u, ⟨six, zero, zero, zero⟩, v, ⟨nine, fee, slot, zero⟩]
   let acc' ← hashD acc ev
   let q ← addKW p 10#64
-  nextM q acc' target here
+  nextM q acc' target here (dwAt 13)
 
 /-- The digest of a Token account's data without its amount, which it requires to be live. -/
 def dataM (mint owner : DW) (r : List (W .u64)) (zero one : W .u64) : SemM DW := do
@@ -667,7 +738,204 @@ def paidProg : SemM (W .u64) := do
   let ev ← chainM z [tx, ⟨ten, zero, zero, zero⟩, ⟨six, zero, zero, zero⟩, u, ⟨six, zero, zero, zero⟩, v, ⟨six, zero, zero, zero⟩, w, ⟨nine, fee, slot, zero⟩]
   let acc' ← hashD acc ev
   let q ← addKW p 28#64
-  nextM q acc' target here
+  nextM q acc' target here (dwAt 13)
+
+/-! ### The lanes of what a key says -/
+
+/-- A signature at `sig`, with the salt `salt`, of the digest `l` by the one-time key number `idx` of `vk`, whose siblings are at `ksib`. -/
+def signedM (l vk : DW) (idx salt sig ksib zero : W .u64) : SemM Unit := do
+  let z : DW := ⟨zero, zero, zero, zero⟩
+  let two ← constW 2#64
+  let lanes ← constW 32#64
+  let msg ← hashD l ⟨salt, zero, zero, zero⟩
+  let o ← callW two sig lanes (msg.wires ++ z.wires ++ [zero])
+  let key ← readD o
+  let x ← climbM ksib idx (BitVec.ofNat 64 keyDepth) key key
+  sameD x.1 vk
+
+/-- The claim that the key `vk` agrees to the account `key` having the key `next`, at the count `nonce`. -/
+def consentM (z vk key next : DW) (nonce zero : W .u64) : SemM DW := do
+  let three ← constW 3#64
+  let four ← constW 4#64
+  let u ← chainM z [key, next, ⟨three, nonce, zero, zero⟩]
+  chainM z [vk, u, ⟨four, zero, zero, zero⟩]
+
+/-- What a key signs of the claim `y`. -/
+def sealM (z y inst : DW) (zero : W .u64) : SemM DW := do
+  let c ← constW 12#64
+  chainM z [y, inst, ⟨c, zero, zero, zero⟩]
+
+/-- The `n` members of the key `vk`, of whom `t` sign `m` with their number `idx`, and `t` is one or more. At `q` is the digest of the key before its tail,
+which is added here; then a lane a member, which those lanes are called for. The last of them goes on to the next claim, with the chain `acc`. -/
+def membersM (q n t : W .u64) (vk m : DW) (idx : W .u64) (acc target : DW) (here : W .u64 × W .u64 × W .u64) (inst : DW) (zero : W .u64) :
+    SemM (W .u64) := do
+  let some_ ← neZeroW n
+  requireW some_
+  let asks ← neZeroW t
+  requireW asks
+  let tag ← constW 13#64
+  let last ← constW 15#64
+  let head : DW := ⟨tag, t, zero, zero⟩
+  let inner ← readD q
+  let key ← chainM inner (List.replicate keyDepth ⟨last, zero, zero, zero⟩)
+  sameD key vk
+  let r ← constW (BitVec.ofNat 64 rMember)
+  let q' ← addKW q 2#64
+  callW r q' n (acc.wires ++ target.wires ++ [here.1, here.2.1, here.2.2] ++ inst.wires ++ head.wires ++ m.wires ++ inner.wires ++ [idx, t])
+
+/-- `23`: the present key of an account signs that it is to have another. At `p`: the present key, the account, the next key, `(count, the signature's salt)`,
+`(signature, siblings of the one-time key)`. -/
+def consentProg : SemM (W .u64) := do
+  let p ← arg0W
+  let acc : DW := dwAt 2
+  let target : DW := dwAt 6
+  let here : W .u64 × W .u64 × W .u64 := (⟨10⟩, ⟨11⟩, ⟨12⟩)
+  let inst : DW := dwAt 13
+  let zero ← constW 0#64
+  let z : DW := ⟨zero, zero, zero, zero⟩
+  let vk ← readD p
+  let p₁ ← addKW p 2#64
+  let key ← readD p₁
+  let p₂ ← addKW p 4#64
+  let next ← readD p₂
+  let p₃ ← addKW p 6#64
+  let (nonce, salt) ← consReadW p₃.toConsPtr
+  let p₄ ← addKW p 7#64
+  let (sig, ksib) ← consReadW p₄.toConsPtr
+  let y ← consentM z vk key next nonce zero
+  let m ← sealM z y inst zero
+  signedM m vk nonce salt sig ksib zero
+  let acc' ← hashD acc y
+  let q ← addKW p 8#64
+  nextM q acc' target here inst
+
+/-- `24`: a key is one of those its floor lists. At `p`: the floor, the key, the root of the list, `(the key's place, its siblings)`. -/
+def floorProg : SemM (W .u64) := do
+  let p ← arg0W
+  let acc : DW := dwAt 2
+  let target : DW := dwAt 6
+  let here : W .u64 × W .u64 × W .u64 := (⟨10⟩, ⟨11⟩, ⟨12⟩)
+  let inst : DW := dwAt 13
+  let zero ← constW 0#64
+  let z : DW := ⟨zero, zero, zero, zero⟩
+  let fl ← readD p
+  let p₁ ← addKW p 2#64
+  let vk ← readD p₁
+  let p₂ ← addKW p 4#64
+  let root ← readD p₂
+  let p₃ ← addKW p 6#64
+  let (idx, sib) ← consReadW p₃.toConsPtr
+  let c ← constW 14#64
+  let five ← constW 5#64
+  let f ← chainM z [root, ⟨c, zero, zero, zero⟩]
+  sameD f fl
+  let x ← climbM sib idx (BitVec.ofNat 64 listDepth) vk vk
+  sameD x.1 root
+  let y ← chainM z [fl, vk, ⟨five, zero, zero, zero⟩]
+  let acc' ← hashD acc y
+  let q ← addKW p 8#64
+  nextM q acc' target here inst
+
+/-- `25`: a leg under a key of several. At `p`: the transaction, the account, the commitment after, `(lamports, asset)`, `(amount, _)`, the commitment before, the
+key, `(count, slot)`, `(how many sign, how many there are)`, the digest of the key before its tail; then a lane a member. -/
+def legClaimProg : SemM (W .u64) := do
+  let p ← arg0W
+  let acc : DW := dwAt 2
+  let target : DW := dwAt 6
+  let here : W .u64 × W .u64 × W .u64 := (⟨10⟩, ⟨11⟩, ⟨12⟩)
+  let inst : DW := dwAt 13
+  let zero ← constW 0#64
+  let one ← constW 1#64
+  let z : DW := ⟨zero, zero, zero, zero⟩
+  let tx ← readD p
+  let p₁ ← addKW p 2#64
+  let key ← readD p₁
+  let p₂ ← addKW p 4#64
+  let com ← readD p₂
+  let p₃ ← addKW p 6#64
+  let (d0, a) ← consReadW p₃.toConsPtr
+  let p₄ ← addKW p 7#64
+  let (d1, _) ← consReadW p₄.toConsPtr
+  let p₅ ← addKW p 8#64
+  let before ← readD p₅
+  let p₆ ← addKW p 10#64
+  let vk ← readD p₆
+  let p₇ ← addKW p 12#64
+  let (nonce, slot) ← consReadW p₇.toConsPtr
+  let p₈ ← addKW p 13#64
+  let (t, n) ← consReadW p₈.toConsPtr
+  let y ← chainM z [tx, key, com, ⟨d0, a, d1, zero⟩, before, vk, inst, ⟨one, nonce, slot, zero⟩]
+  let acc' ← hashD acc y
+  let q ← addKW p 14#64
+  membersM q n t vk y nonce acc' target here inst zero
+
+/-- `26`: a key of several agrees to a change of key. At `p`: the present key, the account, the next key, `(count, _)`, `(how many sign, how many there are)`, the
+digest of the key before its tail; then a lane a member. -/
+def agreedProg : SemM (W .u64) := do
+  let p ← arg0W
+  let acc : DW := dwAt 2
+  let target : DW := dwAt 6
+  let here : W .u64 × W .u64 × W .u64 := (⟨10⟩, ⟨11⟩, ⟨12⟩)
+  let inst : DW := dwAt 13
+  let zero ← constW 0#64
+  let z : DW := ⟨zero, zero, zero, zero⟩
+  let vk ← readD p
+  let p₁ ← addKW p 2#64
+  let key ← readD p₁
+  let p₂ ← addKW p 4#64
+  let next ← readD p₂
+  let p₃ ← addKW p 6#64
+  let (nonce, _) ← consReadW p₃.toConsPtr
+  let p₄ ← addKW p 7#64
+  let (t, n) ← consReadW p₄.toConsPtr
+  let y ← consentM z vk key next nonce zero
+  let m ← sealM z y inst zero
+  let acc' ← hashD acc y
+  let q ← addKW p 8#64
+  membersM q n t vk m nonce acc' target here inst zero
+
+/-- `27`: a member of a key of several, a lane each. At `p`: its one-time keys' root, `(whether it signs, the signature's salt)`, `(signature, siblings of the
+one-time key)`. Carried beside the claims' chain: the chain of the key so far, what is signed, the digest of the key before its tail, the count, and how many
+have still to sign. -/
+def memberProg : SemM (W .u64) := do
+  let p ← arg0W
+  let n ← arg1W
+  let acc : DW := dwAt 2
+  let target : DW := dwAt 6
+  let here : W .u64 × W .u64 × W .u64 := (⟨10⟩, ⟨11⟩, ⟨12⟩)
+  let inst : DW := dwAt 13
+  let qacc : DW := dwAt 17
+  let m : DW := dwAt 21
+  let vk : DW := dwAt 25
+  let idx ← carryInW 27
+  let need ← carryInW 28
+  let zero ← constW 0#64
+  let one ← constW 1#64
+  let k ← readD p
+  let p₁ ← addKW p 2#64
+  let (how, salt) ← consReadW p₁.toConsPtr
+  let p₂ ← addKW p 3#64
+  let (sig, ksib) ← consReadW p₂.toConsPtr
+  let qacc' ← hashD qacc k
+  let signs ← bit0W how
+  let _ ← withGuard signs (do
+    let owed ← neZeroW need
+    requireW owed
+    signedM m k idx salt sig ksib zero)
+  let less ← need -w one
+  let need' ← muxW signs less need
+  let p' ← addKW p 4#64
+  let n' ← n -w one
+  let more ← neZeroW n'
+  let r ← constW (BitVec.ofNat 64 rMember)
+  let o ← withGuard more
+    (callNextW r p' n' (acc.wires ++ target.wires ++ [here.1, here.2.1, here.2.2] ++ inst.wires ++ qacc'.wires ++ m.wires ++ vk.wires ++ [idx, need']))
+  let last ← ~w more
+  let e ← withGuard last (do
+    requireEqW need' zero
+    sameD qacc' vk
+    nextM p' acc target here inst)
+  muxW more o e
 
 /-- `20`: every claim was checked. -/
 def endProg : SemM (W .u64) := do
@@ -690,7 +958,7 @@ def closeProg : SemM (W .u64) := do
   let nine ← constW 9#64
   let (tape, names) ← consReadW nine.toConsPtr
   let here ← hereM names inst zero
-  let _ ← nextM tape ⟨zero, zero, zero, zero⟩ ⟨a, b, c, d⟩ here
+  let _ ← nextM tape ⟨zero, zero, zero, zero⟩ ⟨a, b, c, d⟩ here inst
   let s4 ← consAllocW zero l₅
   let s3 ← consAllocW zero s4.fromConsPtr
   let s2 ← consAllocW zero s3.fromConsPtr
@@ -701,9 +969,14 @@ def closeProg : SemM (W .u64) := do
 
 def closeSrc : SemSrc := SemM.regionC 0 "ssq_close" 1 8 closeProg
 def openSrc : SemSrc := SemM.regionC rEntry "ssq_entry" 1 8 entryProg
-def endSrc : SemSrc := SemM.regionC rEnd "ssq_shown" 1 11 endProg
-def sentSrc : SemSrc := SemM.regionC rSent "ssq_sent" 1 11 sentProg
-def paidSrc : SemSrc := SemM.regionC rPaid "ssq_paid" 1 11 paidProg
+def endSrc : SemSrc := SemM.regionC rEnd "ssq_shown" 1 15 endProg
+def sentSrc : SemSrc := SemM.regionC rSent "ssq_sent" 1 15 sentProg
+def paidSrc : SemSrc := SemM.regionC rPaid "ssq_paid" 1 15 paidProg
+def consentSrc : SemSrc := SemM.regionC rConsent "ssq_consent" 1 15 consentProg
+def floorSrc : SemSrc := SemM.regionC rFloor "ssq_listed" 1 15 floorProg
+def legClaimSrc : SemSrc := SemM.regionC rLeg "ssq_leg_of_several" 1 15 legClaimProg
+def agreedSrc : SemSrc := SemM.regionC rAgreed "ssq_agreed" 1 15 agreedProg
+def memberSrc : SemSrc := SemM.regionC rMember "ssq_member" 1 29 memberProg
 
 /-- The step book's regions but its entry. -/
 def stepSrcs : List SemSrc := [climbSrc, sigSrc, haltSrc, tickSrc, depositSrc, beginSrc, writeSrc, legSrc, exitSrc, finishSrc, upgradeSrc,
@@ -714,7 +987,7 @@ def closedStepBook : SemBook where
   name := "solana_squared_closed_step_v1"
   hashKind := .turboShake12
   rootMode := .arenaHashPtr
-  srcs := closeSrc :: (stepSrcs ++ [openSrc, endSrc, sentSrc, paidSrc])
+  srcs := closeSrc :: (stepSrcs ++ [openSrc, endSrc, sentSrc, paidSrc, consentSrc, floorSrc, legClaimSrc, agreedSrc, memberSrc])
 
 #assert_std_axioms permW_bwp
 

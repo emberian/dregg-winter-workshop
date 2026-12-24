@@ -1,4 +1,5 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
+import PanZk.Zkvm.SolanaSquaredBook.ClosedKeys
 import PanZk.Zkvm.SolanaSquaredBook.ClosedPaid
 import PanZk.Zkvm.SolanaSquaredBook.ClosedSent
 import PanZk.Zkvm.SolanaSquaredBook.ClosedStep
@@ -6,13 +7,17 @@ import PanZk.Zkvm.SolanaSquaredBook.ClosedStep
 /-!
 # What a proof of the closed step book settles
 
-* `closedStepBook_semantics`, `closedStepBook_sound`: an accepted run is a step of the step book, every claim of which is an order that runs
-  (`Shown`), and its public outputs are the step's with zero for the claims.
+* `closedStepBook_semantics`, `closedStepBook_sound`: an accepted run is a step of the step book, every claim of which was checked (`Shown`): an order
+  that runs, a leg or a change of key that the account's key says, or a key that its floor lists. Its public outputs are the step's with zero for the claims.
+* `shown_blocks`: a claim that was checked is of one of those four forms, by its blocks, and what it says holds.
 * `closed_settles`: who compares the outputs with a deposit list and an exit list, and holds nothing else, has a batch of the kernel under any verifiers
-  that take such orders. There is no bundle, and no account of claims that L1 established (`l1_claims_chain_settles` needs either).
-* `closed_batch_is_orders`: under `closedBackend`, which takes those orders and one-time signatures and nothing else, every transaction of that batch
-  that wrote a Solana account is an order that ran at that point of the ledger (`RanAt`), a transfer of lamports or of tokens, and the entry of the queue taken
-  in last carried its message.
+  that take such orders and what keys say (`TakesOrders`, `TakesKeys`). There is no bundle, and no account of claims that L1 established
+  (`l1_claims_chain_settles` needs either).
+* `closed_batch_is_orders`: under `closedBackend`, which takes those and nothing else, every transaction of that batch that wrote a Solana account is an
+  order that ran at that point of the ledger (`RanAt`), a transfer of lamports or of tokens, and the entry of the queue taken in last carried its message.
+* `Members.signed`: of a key of several, as many keys as it asks have signed, each at a place of its own in the key's list.
+* `several_is_not_one`: a one-time signature under a key of several shows a block with the digest of one of the key's own two blocks. That is not `Broken`:
+  it is one more thing that nobody is taken to find, as a block with the zero digest is.
 
 All hold unless the blocks `Q` that were compressed are `Broken`. `P` is the permutation the sponge's aligned rows are of.
 -/
@@ -41,11 +46,16 @@ theorem closedStepBook_regions (hs : IsComp H Q sponge) (hp : IsPerm P sponge) :
   rcases List.mem_append.1 m with m | m
   · exact step_regions hs src m
   simp only [List.mem_cons, List.not_mem_nil, or_false] at m
-  rcases m with m | m | m | m <;> rw [m]
+  rcases m with m | m | m | m | m | m | m | m | m <;> rw [m]
   · exact open_region hs
   · exact end_region
   · exact sent_region hs hp
   · exact paid_region hs hp
+  · exact consent_region hs
+  · exact floor_region hs
+  · exact legClaim_region hs
+  · exact agreed_region hs
+  · exact member_region hs
 
 /-- **An accepted run of the book's semantics** from region `0` with status `0` is a step whose claims were checked. -/
 theorem closedStepBook_semantics (hs : IsComp H Q sponge) (hp : IsPerm P sponge) (mem : Heap) (rec : SRec)
@@ -55,7 +65,7 @@ theorem closedStepBook_semantics (hs : IsComp H Q sponge) (hp : IsPerm P sponge)
 
 /-- What a proof of the closed book says of its public words: roots, instance and outputs. -/
 def ClosedStep (H : Comp) (Q : Asked) (P : Permutation) (pre inst post : Dg) (outs : List Word) : Prop :=
-  ∃ x : Left, BookStep H Q pre inst post x ∧ zeroAc.In H Q x ∧ (∃ here, RunsHere P inst here ∧ Rest H Q P here Dg.zero (chain H x.claims)) ∧
+  ∃ x : Left, BookStep H Q pre inst post x ∧ zeroAc.In H Q x ∧ (∃ here, RunsHere P inst here ∧ Rest H Q P inst here Dg.zero (chain H x.claims)) ∧
     outs = ({ zeroAc.after H x with claims := Dg.zero } : Ac).words
 
 /-- **What an accepted proof of the closed step book says**, under the hypotheses of `solanaSquaredStepBook_sound`. -/
@@ -94,6 +104,21 @@ theorem closedStepBook_sound (hs : IsComp H Q sponge) (hp : IsPerm P sponge) (ob
 /-- The verifiers take an order that runs, of a message for the instance `inst`, as the evidence of what it did. -/
 def TakesOrders (H : Comp) (Q : Asked) (P : Permutation) (be : Backend E) (inst : Dg) : Prop :=
   ∀ o : Order, o.Runs H → RunsHere P inst o.here → o.Hashed H Q P → ∃ p, be.ordered (stOf (o.tx H P) o.slot feeW (o.items H P)) p = true
+
+/-- The verifiers take what a key says (`Says`): of a leg; of a change of key, for the instance; and they take a key that a floor lists. -/
+structure TakesKeys (H : Comp) (Q : Asked) (be : Backend E) (inst : Dg) : Prop where
+  leg : ∀ (tx key com : Dg) (d0 a d1 : Word) (before vk : Dg) (nonce slot : Word),
+    Says H Q vk nonce.toNat (chain H (legOf tx key com d0 a d1 before vk inst nonce slot)) →
+      ∃ p, be.leg (wide vk) (legSt tx key com d0 a d1 before nonce slot) p = true
+  consent : ∀ (vk key next : Dg) (n : Word), ChainIn H Q Dg.zero (handoverOf key next n) →
+    Says H Q vk n.toNat (chain H (sealOf (chain H (consentOf vk (chain H (handoverOf key next n)))) inst)) →
+      ∃ p, be.handover (wide vk) (wide (chain H (handoverOf key next n))) (wide key) n.toNat (wide next) p = true
+  floor : ∀ (root vk : Dg) (i : Nat) (sibs : List Dg), sibs.length = listDepth → Path H Q sibs i vk root →
+    ∃ p, be.floor (wide (chain H (listOf root))) (wide vk) p = true
+
+/-- Such verifiers take the one-time signatures that the step's own region reads. -/
+theorem TakesKeys.sigs {inst : Dg} (keys : TakesKeys H Q be inst) : TakesSigs H Q be inst :=
+  fun tx key com d0 a d1 before vk nonce slot ps path h => keys.leg tx key com d0 a d1 before vk nonce slot (.one ps path h)
 
 theorem wallet_good {n : Word} (h : n.toNat < lim) : goodSol (wallet n) = true := by
   simp only [wallet, goodSol, Bool.and_eq_true, decide_eq_true_eq, nar_wide]
@@ -152,19 +177,153 @@ theorem Order.Runs.shape {o : Order} (r : o.Runs H) :
       exact ⟨trivial, ⟨g₁, wallet_good r.payer⟩, ⟨g₂, tokens_good r.lamports.1 r.asset r.held⟩, g₃, tokens_good r.lamports.2 r.asset r.others⟩
 
 /-- **A claim that was checked holds**, for verifiers that take orders. -/
-theorem Shown.held {inst y : Dg} {here : Word × Word × Word} (takes : TakesOrders H Q P be inst) (names : RunsHere P inst here) (h : Shown H Q P here y) :
-    Held H Q be inst y := by
-  obtain ⟨o, runs, rfl, hashed⟩ := h
-  obtain ⟨p, ok⟩ := takes o runs names hashed
-  have shape := runs.shape (P := P) (E := E)
-  refine Discharge.held (inst := inst) (d := .evidence (o.tx H P) o.slot feeW (o.items H P) (.ordered p)) ?_
-    ⟨hashed.claim, fun _ _ _ _ _ e => (nomatch e), fun _ _ _ _ _ e => by cases e; exact hashed.items⟩
-  simp only [Discharge.ok, evidenceOk, Bool.and_eq_true, decide_eq_true_eq]
-  exact ⟨⟨⟨shape.1, shape.2.1⟩, shape.2.2 p⟩, ok⟩
+theorem Shown.held {inst y : Dg} {here : Word × Word × Word} (takes : TakesOrders H Q P be inst) (keys : TakesKeys H Q be inst)
+    (named : RunsHere P inst here) (h : Shown H Q P inst here y) : Held H Q be inst y := by
+  cases h with
+  | order o runs e hashed =>
+    subst e
+    obtain ⟨p, ok⟩ := takes o runs named hashed
+    have shape := runs.shape (P := P) (E := E)
+    refine Discharge.held (inst := inst) (d := .evidence (o.tx H P) o.slot feeW (o.items H P) (.ordered p)) ?_
+      ⟨hashed.claim, fun _ _ _ _ _ e => (nomatch e), fun _ _ _ _ _ e => by cases e; exact hashed.items⟩
+    simp only [Discharge.ok, evidenceOk, Bool.and_eq_true, decide_eq_true_eq]
+    exact ⟨⟨⟨shape.1, shape.2.1⟩, shape.2.2 p⟩, ok⟩
+  | leg tx key com d0 a d1 before vk nonce slot hashed says =>
+    obtain ⟨p, ok⟩ := keys.leg tx key com d0 a d1 before vk nonce slot says
+    exact ⟨_, .leg tx key com d0 a d1 before vk nonce slot p ok, hashed, rfl⟩
+  | consent vk key next n hu hashed sealed says =>
+    obtain ⟨p, ok⟩ := keys.consent vk key next n hu says
+    exact ⟨_, .consent vk key next n p hu ok, hashed, rfl⟩
+  | floor root vk i sibs len listed list hashed =>
+    obtain ⟨p, ok⟩ := keys.floor root vk i sibs len listed
+    exact ⟨_, .floor _ vk p ok, hashed, rfl⟩
+
+/-- **What was checked of a claim, by its blocks**: it is the evidence of an order that runs, or a leg or a change of key that the key says, or a key that
+the floor lists. -/
+theorem shown_blocks (nb : ¬ Broken H Q) {inst : Dg} {here : Word × Word × Word} {l : List Dg} (hl : ChainIn H Q Dg.zero l)
+    (h : Shown H Q P inst here (chain H l)) :
+    (∃ o : Order, o.Runs H ∧ o.here = here ∧ l = evBlocks H (o.tx H P) o.slot feeW (o.items H P)) ∨
+    (∃ tx key com d0 a d1 before vk nonce slot, l = legOf tx key com d0 a d1 before vk inst nonce slot ∧ Says H Q vk nonce.toNat (chain H l)) ∨
+    (∃ vk key next n, l = consentOf vk (chain H (handoverOf key next n)) ∧ Says H Q vk n.toNat (chain H (sealOf (chain H l) inst))) ∨
+    (∃ root vk i sibs, l = floorOf (chain H (listOf root)) vk ∧ sibs.length = listDepth ∧ Path H Q sibs i vk root) := by
+  generalize e : chain H l = y at h
+  cases h with
+  | order o runs names hashed => exact .inl ⟨o, runs, names, chain_eq nb hl hashed.claim e⟩
+  | leg tx key com d0 a d1 before vk nonce slot hashed says =>
+    have el := chain_eq nb hl hashed e
+    exact .inr (.inl ⟨tx, key, com, d0, a, d1, before, vk, nonce, slot, el, says⟩)
+  | consent vk key next n hu hashed sealed says =>
+    have el := chain_eq nb hl hashed e
+    exact .inr (.inr (.inl ⟨vk, key, next, n, el, says⟩))
+  | floor root vk i sibs len listed list hashed =>
+    exact .inr (.inr (.inr ⟨root, vk, i, sibs, chain_eq nb hl hashed e, len, listed⟩))
+
+/-- **What a key of several says, as many of its keys signed**: `c` keys that are in its list, in their order there, each of which signed with its number `i`. -/
+theorem Members.signed {i : Nat} {m : Dg} : ∀ {ks : List Dg} {c : Nat}, Members H Q i m ks c →
+    ∃ l : List Dg, l.Sublist ks ∧ l.length = c ∧ ∀ k ∈ l, ∃ s path, SigOk H Q k i m s path
+  | _, _, .none => ⟨[], .slnil, rfl, fun _ h => absurd h List.not_mem_nil⟩
+  | _, _, .signs k ks c s path ok rest => by
+    obtain ⟨l, sub, len, all⟩ := Members.signed rest
+    exact ⟨k :: l, sub.cons_cons k, by rw [List.length_cons, len], List.forall_mem_cons.2 ⟨⟨s, path, ok⟩, all⟩⟩
+  | _, _, .skips k ks c rest => by
+    obtain ⟨l, sub, len, all⟩ := Members.signed rest
+    exact ⟨l, sub.cons k, len, all⟩
+
+theorem Members.le {i : Nat} {m : Dg} {ks : List Dg} {c : Nat} (h : Members H Q i m ks c) : c ≤ ks.length := by
+  obtain ⟨l, sub, len, _⟩ := h.signed
+  rw [← len]; exact sub.length_le
+
+/-! ### A key of several is no key of one
+
+A key of one is told by nothing but that a path of `keyDepth` levels leads from it to the digest of a chain from zero; a member of a key that was a subtree of
+it could sign for all. `quorumKey` is made so that the only such path goes down its tail to the chain of its members, which starts at its own block. -/
+
+theorem ends_length : ∀ (xs : List Dg) (m : Nat), (ends H xs m).length = xs.length
+  | [], _ => rfl
+  | _ :: l, m => by rw [ends, List.length_cons, List.length_cons, ends_length l]
+
+/-- Two chains with one digest, from `x` and from `y`: the same blocks from one start, or a block that was asked has the digest of a start. -/
+theorem comb_inj (nb : ¬ Broken H Q) {x y : Dg} : ∀ (n : Nat) {l m : List Dg}, l.length ≤ n → ChainIn H Q x l → ChainIn H Q y m →
+    chainFrom H x l = chainFrom H y m → (x = y ∧ l = m) ∨ ∃ a b, Q a b ∧ (H a b = x ∨ H a b = y) := by
+  intro n
+  induction n with
+  | zero =>
+    intro l m hn hl hm e
+    obtain rfl := List.eq_nil_of_length_eq_zero (Nat.le_zero.1 hn)
+    rcases List.eq_nil_or_concat m with rfl | ⟨m', b, rfl⟩
+    · exact .inl ⟨e, rfl⟩
+    · rw [List.concat_eq_append] at hm e
+      simp only [chainFrom_append] at e
+      exact .inr ⟨_, _, (ChainIn.append.1 hm).2.1, .inl e.symm⟩
+  | succ n ih =>
+    intro l m hn hl hm e
+    rcases List.eq_nil_or_concat l with rfl | ⟨l', a, rfl⟩ <;> rcases List.eq_nil_or_concat m with rfl | ⟨m', b, rfl⟩
+    · exact .inl ⟨e, rfl⟩
+    · rw [List.concat_eq_append] at hm e
+      simp only [chainFrom_append] at e
+      exact .inr ⟨_, _, (ChainIn.append.1 hm).2.1, .inl e.symm⟩
+    · rw [List.concat_eq_append] at hl e
+      simp only [chainFrom_append] at e
+      exact .inr ⟨_, _, (ChainIn.append.1 hl).2.1, .inr e⟩
+    · simp only [List.concat_eq_append] at hl hm hn e ⊢
+      simp only [chainFrom_append] at e
+      obtain ⟨hl₁, hl₂⟩ := ChainIn.append.1 hl
+      obtain ⟨hm₁, hm₂⟩ := ChainIn.append.1 hm
+      obtain ⟨e₁, rfl⟩ := block_inj nb hl₂.1 hm₂.1 e
+      rcases ih (by simp only [List.length_append, List.length_singleton] at hn; omega) hl₁ hm₁ e₁ with ⟨rfl, rfl⟩ | h
+      · exact .inl ⟨rfl, rfl⟩
+      · exact .inr h
+
+/-- A path of as many levels as a tail of the block `T` has, to the tail's end: it starts where the tail does, or at the block `T`, or a block that was asked
+has the digest `T`. -/
+theorem path_in_tail (nb : ¬ Broken H Q) {T : Dg} : ∀ (path : List Dg) {i : Nat} {v x : Dg}, ChainIn H Q x (List.replicate path.length T) →
+    Path H Q path i v (chainFrom H x (List.replicate path.length T)) → v = x ∨ v = T ∨ ∃ a b, Q a b ∧ H a b = T
+  | [], _, _, _, _, h => .inl h.2
+  | s :: l, i, v, x, hc, h => by
+    rw [List.length_cons, List.replicate_succ] at hc h
+    obtain ⟨qx, hc⟩ := hc
+    have e : chainFrom H x (T :: List.replicate l.length T) = chainFrom H (H x T) (List.replicate l.length T) := rfl
+    rw [e] at h
+    simp only [Path] at h
+    split at h
+    · obtain ⟨q, p⟩ := h
+      rcases path_in_tail nb l hc p with e | e | e
+      · exact .inr (.inl (block_inj nb q qx e).2)
+      · exact .inr (.inr ⟨_, _, q, e⟩)
+      · exact .inr (.inr e)
+    · obtain ⟨q, p⟩ := h
+      rcases path_in_tail nb l hc p with e | e | e
+      · exact .inl (block_inj nb q qx e).1
+      · exact .inr (.inr ⟨_, _, q, e⟩)
+      · exact .inr (.inr e)
+
+/-- **A key of several is no key of one.** A one-time signature under it shows a block that was asked whose digest is one of the two blocks that only such a
+key has: the block its chain starts at, or the block of its tail. So nobody signs for the members of a key, a member neither, without finding a block with
+one of those two digests, which a holder of the key has no more reason to know than anybody. -/
+theorem several_is_not_one (nb : ¬ Broken H Q) {t : Word} {ks : List Dg} (hq : QuorumIn H Q t ks) {i : Nat} {m : Dg} {s : Sig} {path : List Dg}
+    (h : SigOk H Q (quorumKey H t ks) i m s path) : ∃ a b, Q a b ∧ (H a b = tailBlock ∨ H a b = quorumHead t) := by
+  obtain ⟨len, plen, _, _, _, hin, up⟩ := h
+  have hE : (ends H s.shown (salted H m s.salt)).length = sigChains := by rw [ends_length, len]
+  generalize ends H s.shown (salted H m s.salt) = E at hin up hE
+  obtain ⟨hk, ht⟩ := ChainIn.append.1 hq
+  rw [quorumKey, chainFrom_append, ← plen] at up
+  rw [← plen] at ht
+  rcases path_in_tail nb path ht up with e | e | ⟨a, b, q, e⟩
+  · rcases comb_inj nb E.length (Nat.le_refl _) hin hk e with ⟨z, _⟩ | ⟨a, b, q, e | e⟩
+    · have z' : (0#64 : Word) = 13#64 := congrArg Dg.a z
+      exact absurd z' (by decide)
+    · exact absurd e (block_ne_zero nb q)
+    · exact ⟨a, b, q, .inr e⟩
+  · rcases List.eq_nil_or_concat E with rfl | ⟨E', x, rfl⟩
+    · exact absurd hE (by decide)
+    · rw [List.concat_eq_append] at hin e
+      simp only [chain, chainFrom_append] at e
+      exact ⟨_, _, (ChainIn.append.1 hin).2.1, .inl e⟩
+  · exact ⟨a, b, q, .inl e⟩
 
 /-- **A closed proof is a batch.** Its receiver compares the outputs with `n` actions, no claims, the deposits `ds` it made and the exits `es` it is asked
 to pay, and looks at nothing else. Some `n` actions of the kernel then take the state under `pre` to one under `post`, or the blocks are broken. -/
-theorem closed_settles [Nonempty E] (bc : BookCfg H Q cfg) {pre inst post : Dg} (sigs : TakesSigs H Q be inst) (takes : TakesOrders H Q P be inst) {n : Word}
+theorem closed_settles [Nonempty E] (bc : BookCfg H Q cfg) {pre inst post : Dg} (keys : TakesKeys H Q be inst) (takes : TakesOrders H Q P be inst) {n : Word}
     {ds es : List Crossing} (hd : ChainIn H Q Dg.zero (inBlocks ds)) (he : ChainIn H Q Dg.zero (outBlocks es))
     (h : ClosedStep H Q P pre inst post (n :: (Dg.zero.words ++ ((chain H (inBlocks ds)).words ++ (chain H (outBlocks es)).words))))
     {s : L2State} (g : Good s) (w : StateIn H Q s) (ri : RootIn H Q s) (e : rootOf H s = pre) (nd : NextDeposits H Q cfg s.inbox ds) :
@@ -183,32 +342,38 @@ theorem closed_settles [Nonempty E] (bc : BookCfg H Q cfg) {pre inst post : Dg} 
   have d0 := inBlocks_inj (chain_eq nb hin.deposits hd (dg_of_words o₂))
   have e0 := outBlocks_inj (chain_eq nb hin.exits he (dg_of_words o₃))
   have n0 : w64 x.acts = n := by rw [← o₀]; simp [Ac.after, zeroAc]
-  have held : ∀ y ∈ x.claims, Held H Q be inst y := fun y m => (all y (claims ▸ m)).held takes names
-  refine (step_refines bc sigs step held g w ri e (by rw [d0]; exact nd)).imp id ?_
+  have held : ∀ y ∈ x.claims, Held H Q be inst y := fun y m => (all y (claims ▸ m)).held takes keys names
+  refine (step_refines bc keys.sigs step held g w ri e (by rw [d0]; exact nd)).imp id ?_
   rintro ⟨acts, s', run, g', w', r', e', len, ex⟩
   exact ⟨acts, s', run, g', w', r', e', by rw [len]; exact n0, by rw [ex, e0]⟩
 
-/-- What shows a transaction or a leg to `closedBackend`: an order, or a one-time signature. -/
-abbrev Seal := Order ⊕ (Sig × List Dg)
+/-- What shows a transaction to `closedBackend`: an order. A leg, a change of key and a floor are shown by nothing but that it is so. -/
+abbrev Seal := Option Order
 
 open Classical in
-/-- **The verifiers a closed proof stands for**: an order that ran, of a message for this instance that the queue carried; and one-time signatures. No other
-evidence is good, and no upgrade or floor. -/
+/-- **The verifiers a closed proof stands for**: an order that ran, of a message for this instance that the queue carried; a leg that the account's key says, by
+its one-time signature or by those of as many of its keys as it asks; a change of key that the present key says, for this instance; and a floor that lists the
+key. No other evidence is good. -/
 noncomputable def closedBackend (H : Comp) (Q : Asked) (P : Permutation) (inst : Dg) : Backend Seal where
   builtin _ _ := false
   bytecode _ _ := false
-  ordered st p := p.elim (fun o => decide (o.Runs H ∧ RunsHere P inst o.here ∧ o.Hashed H Q P ∧ st = stOf (o.tx H P) o.slot feeW (o.items H P))) fun _ => false
-  leg vk st p := p.elim (fun _ => false) ((sigBackend H Q inst).leg vk st)
-  handover _ _ _ _ _ _ := false
-  floor _ _ _ := false
+  ordered st p := p.elim false fun o => decide (o.Runs H ∧ RunsHere P inst o.here ∧ o.Hashed H Q P ∧ st = stOf (o.tx H P) o.slot feeW (o.items H P))
+  leg vk st _ := decide (∃ (tx key com : Dg) (d0 a d1 : Word) (before v : Dg) (nonce slot : Word), vk = wide v ∧
+    st = legSt tx key com d0 a d1 before nonce slot ∧ Says H Q v nonce.toNat (chain H (legOf tx key com d0 a d1 before v inst nonce slot)))
+  handover vk u key n next _ := decide (∃ (v k x : Dg) (m : Word), vk = wide v ∧ key = wide k ∧ next = wide x ∧ n = m.toNat ∧
+    ChainIn H Q Dg.zero (handoverOf k x m) ∧ u = wide (chain H (handoverOf k x m)) ∧
+    Says H Q v m.toNat (chain H (sealOf (chain H (consentOf v (chain H (handoverOf k x m)))) inst)))
+  floor f vk _ := decide (∃ (root v : Dg) (i : Nat) (sibs : List Dg), f = wide (chain H (listOf root)) ∧ vk = wide v ∧ sibs.length = listDepth ∧
+    Path H Q sibs i v root)
 
 theorem closedBackend_orders (inst : Dg) : TakesOrders H Q P (closedBackend H Q P inst) inst :=
-  fun o r c h => ⟨.inl o, by classical exact decide_eq_true ⟨r, c, h, rfl⟩⟩
+  fun o r c h => ⟨some o, by classical exact decide_eq_true ⟨r, c, h, rfl⟩⟩
 
-theorem closedBackend_sigs (inst : Dg) : TakesSigs H Q (closedBackend H Q P inst) inst :=
-  fun tx key com d0 a d1 before vk nonce slot ps path h =>
-    let ⟨p, hp⟩ := sigBackend_ok (H := H) (Q := Q) inst tx key com d0 a d1 before vk nonce slot ps path h
-    ⟨.inr p, hp⟩
+theorem closedBackend_keys (inst : Dg) : TakesKeys H Q (closedBackend H Q P inst) inst where
+  leg tx key com d0 a d1 before vk nonce slot says :=
+    ⟨none, by classical exact decide_eq_true ⟨tx, key, com, d0, a, d1, before, vk, nonce, slot, rfl, rfl, says⟩⟩
+  consent vk key next n hu says := ⟨none, by classical exact decide_eq_true ⟨vk, key, next, n, rfl, rfl, rfl, rfl, hu, rfl, says⟩⟩
+  floor root vk i sibs len listed := ⟨none, by classical exact decide_eq_true ⟨root, vk, i, sibs, rfl, rfl, len, listed⟩⟩
 
 /-- What the ledger `l` held before a transfer of lamports and what the transaction wrote. -/
 def Sent.Did (s : Sent) (l : Ledger) (writes : List (Key × Account)) : Prop :=
@@ -277,8 +442,8 @@ theorem exec_is_order (bc : BookCfg H Q cfg) {inst : Dg} {m m' : L2State} {e : E
   | ordered p =>
     rw [ev] at acc
     cases p with
-    | inr p => cases acc
-    | inl o =>
+    | none => cases acc
+    | some o =>
       obtain ⟨runs, names, hashed, st⟩ := of_decide_eq_true (show decide (o.Runs H ∧ RunsHere P inst o.here ∧ o.Hashed H Q P ∧
         statementOf m e = stOf (o.tx H P) o.slot feeW (o.items H P)) = true from acc)
       have tx : e.tx = wide (o.tx H P) := congrArg SvmStatement.tx st
@@ -314,9 +479,9 @@ theorem closed_batch_is_orders (bc : BookCfg H Q cfg) {inst : Dg} : ∀ {acts : 
       obtain ⟨m, o, run, ran⟩ := closed_batch_is_orders bc h before e after q some_
       exact ⟨m, o, by simp only [applyAll, e₁]; exact run, ran⟩
 
-/-- **L1 settles a closed batch by one proof.** It holds the proof's outputs, in which the claims are zero, and the entries and exits it told itself. With whoever
-signed, or nobody: the state goes where the kernel's own actions take it, and each Solana account written is written by a transfer that ran, whose message its
-queue carried. L1 carries nothing out and hears of no claim. -/
+/-- **L1 settles a closed batch by one proof.** It holds the proof's outputs, in which the claims are zero, and the entries and exits it told itself. The state goes
+where the kernel's own actions take it under `closedBackend`: a key's account moves, and has another key, on what its key says, and each Solana account written is
+written by a transfer that ran, whose message its queue carried. L1 carries nothing out and hears of no claim. -/
 theorem closed_settles_on_l1 (bc : BookCfg H Q cfg) {pre inst post : Dg} {n : Word} {ds es : List Crossing}
     (hd : ChainIn H Q Dg.zero (inBlocks ds)) (he : ChainIn H Q Dg.zero (outBlocks es))
     (h : ClosedStep H Q P pre inst post (n :: (Dg.zero.words ++ ((chain H (inBlocks ds)).words ++ (chain H (outBlocks es)).words))))
@@ -325,8 +490,8 @@ theorem closed_settles_on_l1 (bc : BookCfg H Q cfg) {pre inst post : Dg} {n : Wo
       rootOf H s' = post ∧ w64 acts.length = n ∧ acts.flatMap exitsOf = es.map (fun e => (native, e.n.toNat)) ∧
       ∀ before x after, acts = before ++ .exec x :: after → x.writes ≠ [] →
         ∃ m t, applyAll cfg (closedBackend H Q P inst) s before = some m ∧ RanAt H P cfg inst m x t := by
-  haveI : Nonempty Seal := ⟨.inr (default, [])⟩
-  refine (closed_settles bc (closedBackend_sigs inst) (closedBackend_orders inst) hd he h g w ri e nd).imp id ?_
+  haveI : Nonempty Seal := ⟨none⟩
+  refine (closed_settles bc (closedBackend_keys inst) (closedBackend_orders inst) hd he h g w ri e nd).imp id ?_
   rintro ⟨acts, s', run, _, _, _, e', len, ex⟩
   exact ⟨acts, s', run, e', len, ex, closed_batch_is_orders bc run⟩
 
@@ -344,15 +509,33 @@ theorem aTransfer_runs : aTransfer.Runs := by constructor <;> decide
 
 /-- **A write that no order makes is no claim of a closed run**: whatever is claimed of a transaction, if its blocks are not those of an order that runs, then it
 is not among the claims checked, or the blocks are broken. -/
-#tooth tooth_no_other_claim : ∀ {l : List Dg}, ChainIn H Q Dg.zero l → (∀ o : Order, o.Runs H → l ≠ evBlocks H (o.tx H P) o.slot feeW (o.items H P)) →
-    Broken H Q ∨ ∀ here, ¬ Shown H Q P here (chain H l) := by
-  intro l hl no
+#tooth tooth_no_other_claim : ∀ {tx : Dg} {slot fee : Word} {items : List EvItem}, ChainIn H Q Dg.zero (evBlocks H tx slot fee items) →
+    (∀ o : Order, o.Runs H → evBlocks H tx slot fee items ≠ evBlocks H (o.tx H P) o.slot feeW (o.items H P)) →
+    Broken H Q ∨ ∀ inst here, ¬ Shown H Q P inst here (chain H (evBlocks H tx slot fee items)) := by
+  intro tx slot fee items hl no
   by_cases nb : Broken H Q
   · exact .inl nb
-  refine .inr fun here h => ?_
-  generalize e : chain H l = y at h
-  obtain ⟨o, runs, _, hashed⟩ := h
-  exact no o runs (chain_eq nb hl hashed.claim e)
+  refine .inr fun inst here h => ?_
+  have last := last_ev (H := H) tx slot fee items
+  rcases shown_blocks nb hl h with ⟨o, runs, _, e⟩ | ⟨_, _, _, _, _, _, _, _, _, _, e, _⟩ | ⟨_, _, _, _, e, _⟩ | ⟨_, _, _, _, e, _⟩
+  · exact no o runs e
+  · rw [e] at last; simp [legOf, callOf, evEnd] at last
+  · rw [e] at last; simp [consentOf, evEnd] at last
+  · rw [e] at last; simp [floorOf, evEnd] at last
+
+/-- **What a key signs of a change of key names the instance**: the digest signed for one is that for another only if they are one. -/
+#tooth tooth_consent_names_its_instance : ∀ {y inst other : Dg}, ChainIn H Q Dg.zero (sealOf y inst) → ChainIn H Q Dg.zero (sealOf y other) →
+    chain H (sealOf y inst) = chain H (sealOf y other) → Broken H Q ∨ inst = other := by
+  intro y inst other h₁ h₂ e
+  by_cases nb : Broken H Q
+  · exact .inl nb
+  have := chain_eq nb h₁ h₂ e
+  simp only [sealOf, List.cons.injEq, and_true, true_and] at this
+  exact .inr this
+
+/-- **A key of several that asks for more signatures than it has keys says nothing.** -/
+#tooth tooth_more_than_there_are : ∀ {i : Nat} {m : Dg} {ks : List Dg} {c : Nat}, ks.length < c → ¬ Members H Q i m ks c :=
+  fun lt h => absurd h.le (by omega)
 
 /-- **Tokens go only from the payer's own account, to one of the same mint, and no more than there are.** -/
 #tooth tooth_tokens_that_do_not_go : ∀ {t : Paid}, t.own.owner ≠ t.payer ∨ t.other.mint ≠ t.own.mint ∨ t.a.toNat < t.n.toNat → ¬ t.Runs H := by
@@ -366,7 +549,9 @@ def closedStateBook : ByteArray := encodeStateBook closedStepBook stepAbi
 def closedBookDigest : List UInt8 :=
   Dsig.Emit.turboShake256List closedStateBook.data.toList SemVmBookDigest.bookDomain SemVmBookDigest.digestBytes
 
-#assert_std_axioms closedStepBook_regions closedStepBook_semantics closedStepBook_sound closed_settles closedBackend_orders closedBackend_sigs exec_is_order
-  closed_batch_is_orders closed_settles_on_l1 aTransfer_runs tooth_what_does_not_run tooth_no_other_claim tooth_tokens_that_do_not_go
+#assert_std_axioms closedStepBook_regions closedStepBook_semantics closedStepBook_sound Shown.held shown_blocks Members.signed Members.le comb_inj path_in_tail
+  several_is_not_one closed_settles
+  closedBackend_orders closedBackend_keys exec_is_order closed_batch_is_orders closed_settles_on_l1 aTransfer_runs tooth_what_does_not_run tooth_no_other_claim
+  tooth_tokens_that_do_not_go tooth_consent_names_its_instance tooth_more_than_there_are
 
 end PanZk.Zkvm.SolanaSquared.Book

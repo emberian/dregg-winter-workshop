@@ -23,8 +23,9 @@ import PanZk.Zkvm.SolanaSquaredBook.ChildIdentity
 * `Sound`: what an accepted proof says, for one batch, with the claims it leaves discharged, and for a recursion over batches.
 * `Liveness`: a deposit is an item of the book wherever it goes, so none holds up the queue.
 * `L1Claims`: the claims L1 establishes itself, on nobody's word, and the batches it settles by them.
-* `Closed`, `ClosedRules`, `ClosedSent`, `ClosedStep`, `ClosedSound`: the step book with its claims checked in the same run, so that a proof leaves none:
-  transfers that entries of the queue ordered. L1 settles such a batch by one proof and carries nothing out.
+* `Closed`, `ClosedRules`, `ClosedSent`, `ClosedPaid`, `ClosedKeys`, `ClosedStep`, `ClosedSound`: the step book with its claims checked in the same run, so that a
+  proof leaves none: transfers that entries of the queue ordered, and what a key says, by a one-time signature or as a key of several: a leg, a change of key, and a
+  key that a floor lists. L1 settles such a batch by one proof and carries nothing out.
 * `BatchSpan`: many batches are one run of the book, which L1 settles by one proof; no batch of them is left out.
 * `L1Vault`: a treasury replaces its verifier key in a vault where L1 checks the `.zolean` certificate itself.
 * `Boundary`: what crosses between a ledger and the one above it, either way: taken or returned by a slot, at most once, and read by a path.

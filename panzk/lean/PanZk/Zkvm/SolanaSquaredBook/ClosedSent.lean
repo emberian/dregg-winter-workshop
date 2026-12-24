@@ -32,9 +32,10 @@ theorem sent_region (hs : IsComp H Q sponge) (hp : IsPerm P sponge) :
   have ha : DW.v V (dwAt 2) = dgAt cs 0 := Dg.ext (hvc 0 (by decide)) (hvc 1 (by decide)) (hvc 2 (by decide)) (hvc 3 (by decide))
   have ht : DW.v V (dwAt 6) = dgAt cs 4 := Dg.ext (hvc 4 (by decide)) (hvc 5 (by decide)) (hvc 6 (by decide)) (hvc 7 (by decide))
   have hh : (V 10, V 11, V 12) = hereAt cs := by rw [hereAt, ← hvc 8 (by decide), ← hvc 9 (by decide), ← hvc 10 (by decide)]
+  have hi : DW.v V (dwAt 13) = dgAt cs 11 := Dg.ext (hvc 11 (by decide)) (hvc 12 (by decide)) (hvc 13 (by decide)) (hvc 14 (by decide))
   clear hvc
-  show SemBWP mem sponge _ V _ true _ es₁ sentProg (fun _ _ _ => cs.length = 11 ∧ Rest H Q P (hereAt cs) (dgAt cs 0) (dgAt cs 4))
-  rw [← ha, ← ht, ← hh]
+  show SemBWP mem sponge _ V _ true _ es₁ sentProg (fun _ _ _ => cs.length = 15 ∧ Rest H Q P (dgAt cs 11) (hereAt cs) (dgAt cs 0) (dgAt cs 4))
+  rw [← ha, ← ht, ← hh, ← hi]
   unfold sentProg
   dsimp only
   bstep p hp0
@@ -108,8 +109,9 @@ theorem sent_region (hs : IsComp H Q sponge) (hp : IsPerm P sponge) :
   bfrag chainM_bwp hs _ (by dlt) (by dall) with ev w8
   bfrag hashD_bwp hs (by dlt) (by dlt) with acc' w9
   bstep q hq
-  refine (nextM_bwp (by wlt) (by dlt) (by dlt) ⟨by wlt, by wlt, by wlt⟩).weaken ?_
-  intro _ _ _ _ ⟨_, rest⟩
+  refine (nextM_bwp (by wlt) (by dlt) (by dlt) ⟨by wlt, by wlt, by wlt⟩ (by dlt)).weaken ?_
+  intro _ _ _ _ ⟨_, _, rest⟩
+  have rest := rest rfl
   refine ⟨hcs, ?_⟩
   dsimp only at rest
   rw [w9.1] at rest

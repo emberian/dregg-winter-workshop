@@ -21,19 +21,26 @@ variable {H : Comp} {Q : Asked} {P : Permutation}
 
 /-- What the entry proves: a step of the book, and that what it claims was checked. The outputs are the step's, and of claims none. -/
 def Closes (H : Comp) (Q : Asked) (P : Permutation) (mem : Heap) (pre inst : Dg) (ret : Word) : Prop :=
-  ∃ x : Left, BookStep H Q pre inst (recAt mem (mem ret).1) x ∧ zeroAc.In H Q x ∧ (∃ here, RunsHere P inst here ∧ Rest H Q P here Dg.zero (chain H x.claims)) ∧
+  ∃ x : Left, BookStep H Q pre inst (recAt mem (mem ret).1) x ∧ zeroAc.In H Q x ∧ (∃ here, RunsHere P inst here ∧ Rest H Q P inst here Dg.zero (chain H x.claims)) ∧
     (List.range 13).map (spineWord mem (mem ret).2) = ({ zeroAc.after H x with claims := Dg.zero } : Ac).words
 
 /-- What the lanes of claims are told of the instance. -/
 def hereAt (cs : List Word) : Word × Word × Word := (cs.getD 8 0#64, cs.getD 9 0#64, cs.getD 10 0#64)
 
-/-- The step book's regions have its contracts, but for its entry, which is region `19` here. A region that is new carries eight words or eleven, as no
-region that the step book's call does. -/
+/-- The step book's regions have its contracts, but for its entry, which is region `19` here. A region that is new carries eight words, fifteen or
+twenty-nine, as no region that the step book's call does. -/
 def closedContracts (H : Comp) (Q : Asked) (P : Permutation) : BookContracts closedStepBook := fun k =>
   if k = 0 then fun mem _ _ cs ret => cs.length = 8 ∧ Closes H Q P mem (dgAt cs 0) (dgAt cs 4) ret
   else if k < rEntry then stepContracts H Q k
   else if k = rEntry then fun mem _ _ cs ret => cs.length = 8 ∧ Entry H Q mem (dgAt cs 0) (dgAt cs 4) ret
-  else fun _ _ _ cs _ => cs.length = 11 ∧ Rest H Q P (hereAt cs) (dgAt cs 0) (dgAt cs 4)
+  else if k = rMember then fun _ _ n cs _ => cs.length = 29 ∧
+    MembersLeft H Q P (dgAt cs 11) (hereAt cs) n.toNat (dgAt cs 15) (dgAt cs 19) (dgAt cs 23) (cs.getD 27 0#64) (cs.getD 28 0#64) (dgAt cs 0) (dgAt cs 4)
+  else fun _ _ _ cs _ => cs.length = 15 ∧ Rest H Q P (dgAt cs 11) (hereAt cs) (dgAt cs 0) (dgAt cs 4)
+
+/-- A region of the step book answers a call here as it does there. -/
+theorem closed_low {k : Nat} (pos : 0 < k) (low : k < rEntry) : closedContracts H Q P k = stepContracts H Q k := by
+  dsimp only [closedContracts]
+  rw [ite_eq_right (by omega), ite_eq_left low]
 
 /-! ## Fragments -/
 
@@ -354,37 +361,45 @@ end
 section
 variable {mem : Heap} {sponge : SpongeRel} {V : Nat → Word} {g : W .mask} {n : Nat} {es : ESt}
 
-theorem nextM_bwp {p : W .u64} {acc target : DW} {here : W .u64 × W .u64 × W .u64} (hp : p.id < n) (ha : acc.Lt n) (ht : target.Lt n)
-    (hh : here.1.id < n ∧ here.2.1.id < n ∧ here.2.2.id < n) :
-    SemBWP mem sponge (ContractCallOk (closedContracts H Q P) mem) V g true n es (nextM p acc target here) (fun _ n' _ => n ≤ n' ∧
-      Rest H Q P (V here.1.id, V here.2.1.id, V here.2.2.id) (acc.v V) (target.v V)) := by
+theorem nextM_bwp {gVal : Bool} {p : W .u64} {acc target : DW} {here : W .u64 × W .u64 × W .u64} {inst : DW} (hp : p.id < n) (ha : acc.Lt n)
+    (ht : target.Lt n) (hh : here.1.id < n ∧ here.2.1.id < n ∧ here.2.2.id < n) (hi : inst.Lt n) :
+    SemBWP mem sponge (ContractCallOk (closedContracts H Q P) mem) V g gVal n es (nextM p acc target here inst) (fun o n' _ => n ≤ n' ∧ o.id < n' ∧
+      (gVal = true → Rest H Q P (inst.v V) (V here.1.id, V here.2.1.id, V here.2.2.id) (acc.v V) (target.v V))) := by
   unfold nextM
-  bstep t h1
+  refine (bwp_consReadW (p := p.toConsPtr) hp).step ?_
+  intro t _ _ _ ⟨_, _, _, _, _⟩
   bstep b h2
-  bstep u h3
+  refine (SemBWP.of_semWP (wp_requireLtW (by wlt) (by wlt))).step ?_
+  intro _ _ _ _ ⟨_, _, h3⟩
   bstep q h4
   refine (bwp_callW (by wlt) (by wlt) (by wlt) fun w hw => ?_).weaken ?_
   · rcases List.mem_append.1 hw with h | h
     · rcases List.mem_append.1 h with h | h
-      · exact Nat.lt_of_lt_of_le (wires_lt ha w h) (by omega)
-      · exact Nat.lt_of_lt_of_le (wires_lt ht w h) (by omega)
-    · simp only [List.mem_cons, List.not_mem_nil, or_false] at h
-      rcases h with rfl | rfl | rfl <;> omega
+      · rcases List.mem_append.1 h with h | h
+        · exact Nat.lt_of_lt_of_le (wires_lt ha w h) (by omega)
+        · exact Nat.lt_of_lt_of_le (wires_lt ht w h) (by omega)
+      · simp only [List.mem_cons, List.not_mem_nil, or_false] at h
+        rcases h with rfl | rfl | rfl <;> omega
+    · exact Nat.lt_of_lt_of_le (wires_lt hi w h) (by omega)
   intro o _ _ _ ⟨_, _, h, _⟩
-  refine ⟨by omega, ?_⟩
+  refine ⟨by omega, by omega, fun tt => ?_⟩
+  subst tt
   have h := h rfl rfl
+  have h3 := h3 rfl
   rw [h2] at h3
   have big : rEntry < (V t.1.id).toNat := h3
   dsimp only [closedContracts] at h
   rw [ite_eq_right (by omega), ite_eq_right (by omega), ite_eq_right (by omega)] at h
-  exact h.2
+  split at h
+  · exact absurd h.1 (by simp [DW.wires])
+  · exact h.2
 
 theorem end_region : RegionSatisfiesContract closedStepBook sponge (closedContracts H Q P) endSrc := by
   apply regionSatisfiesContract_of_bwp
   intro mem a0 a1 cs hcs V es₁ _ _ hvc
   have ha : DW.v V (dwAt 2) = dgAt cs 0 := Dg.ext (hvc 0 (by decide)) (hvc 1 (by decide)) (hvc 2 (by decide)) (hvc 3 (by decide))
   have ht : DW.v V (dwAt 6) = dgAt cs 4 := Dg.ext (hvc 4 (by decide)) (hvc 5 (by decide)) (hvc 6 (by decide)) (hvc 7 (by decide))
-  show SemBWP mem sponge _ V _ true _ es₁ endProg (fun _ _ _ => cs.length = 11 ∧ Rest H Q P (hereAt cs) (dgAt cs 0) (dgAt cs 4))
+  show SemBWP mem sponge _ V _ true _ es₁ endProg (fun _ _ _ => cs.length = 15 ∧ Rest H Q P (dgAt cs 11) (hereAt cs) (dgAt cs 0) (dgAt cs 4))
   unfold endProg
   refine SemBWP.step (sameD_bwp (by dlt) (by dlt)) ?_
   intro _ _ _ _ ⟨_, h⟩
@@ -392,8 +407,8 @@ theorem end_region : RegionSatisfiesContract closedStepBook sponge (closedContra
   rw [← ha, ← ht]; exact h rfl
 
 /-- One more claim. -/
-theorem Rest.cons {here : Word × Word × Word} {acc target y : Dg} (hy : Shown H Q P here y) (q : Q acc y) (h : Rest H Q P here (H acc y) target) :
-    Rest H Q P here acc target := by
+theorem Rest.cons {inst : Dg} {here : Word × Word × Word} {acc target y : Dg} (hy : Shown H Q P inst here y) (q : Q acc y)
+    (h : Rest H Q P inst here (H acc y) target) : Rest H Q P inst here acc target := by
   obtain ⟨cl, all, hin, e⟩ := h
   exact ⟨y :: cl, List.forall_mem_cons.2 ⟨hy, all⟩, ⟨q, hin⟩, e⟩
 
