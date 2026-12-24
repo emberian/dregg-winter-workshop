@@ -255,15 +255,15 @@ def ends (w : World) : Option String :=
 /-! ## What anybody does -/
 
 inductive Move where
-  /-- `who` sends an entry of a lamport to `to`: alice (0), mallory (1), nest (2). -/
-  | sends (who to : Nat)
+  /-- `who` sends an entry of `n` lamports to `to`: alice (0), mallory (1), nest (2). -/
+  | sends (who to : Nat) (n : Nat := 1)
   | posts
   /-- `nest` goes down. -/
   | down
-  /-- On the ledger: `who` pays `to` a lamport. -/
-  | pays (who to : Nat)
-  /-- An exit of a lamport. -/
-  | exits (who : Nat)
+  /-- On the ledger: `who` pays `to`. -/
+  | pays (who to : Nat) (n : Nat := 1)
+  /-- An exit. -/
+  | exits (who : Nat) (n : Nat := 1)
   /-- `nest` goes on into the instance; or leaves for home. -/
   | further | homeward
   | round
@@ -309,7 +309,7 @@ def round (t : Terms) (w : World) : Except String World := do
       if e.e.kind = kAccount then
         at_ := .ledger
         mark := inbox + i
-      if e.payer != carrier ∧ e.payer != stranger then given := given + gives e.payer ((Pubkey.ofBytes? e.e.to).getD default)
+      if e.payer != carrier ∧ e.payer != stranger then given := given + e.e.n * gives e.payer ((Pubkey.ofBytes? e.e.to).getD default)
     | none =>
       let some s' := apply cf be s (.refund (depositOf e)) | throw "the ledger neither takes an entry nor gives it back"
       s := s'; backs := backs ++ [⟨e.back.bytes, e.e.n, kBack, small (inbox + i)⟩]
@@ -324,10 +324,10 @@ def round (t : Terms) (w : World) : Except String World := do
 def others : List Pubkey := [vault, alice, mallory, nest, nestShell, placesOf alice, placesOf nest, wentOf instKey, placesBelow nest, entryAt 0, entryAt 1, batchAt 0, batchAt 1, carrier, system, husk]
 
 def step (t : Terms) (w : World) : Move → Option World
-  | .sends a b =>
+  | .sends a b n =>
     let (p, q) := (person a, person b)
-    match deposit p q p 1 w.c with
-    | .ok c => some { w with c, entries := w.entries ++ [⟨⟨q.bytes, 1, kValue, zeros 32⟩, p, p, none⟩] }
+    match deposit p q p n w.c with
+    | .ok c => some { w with c, entries := w.entries ++ [⟨⟨q.bytes, n, kValue, zeros 32⟩, p, p, none⟩] }
     | .error _ => none
   | .posts =>
     let i := field w.c vDeposits
@@ -339,18 +339,18 @@ def step (t : Terms) (w : World) : Move → Option World
     match takeNest w.c with
     | .ok c => some { w with c, entries := w.entries ++ [⟨entryOf c i, nestShell, carrier, some (dgOf (Chain.data c (entryAt i)) depositLen)⟩] }
     | .error _ => none
-  | .pays a b => do
+  | .pays a b n => do
     let (p, q) := (keyOf (person a), keyOf (person b))
-    let .svm n _ x ← get p w.s.accounts | none
-    if n = 0 then none
-    let to := match get q w.s.accounts with | some (.svm m _ y) => Account.svm (m + 1) none y | _ => .svm 1 none emptyX
-    let s ← act w.s [(p, .svm (n - 1) none x), (q, to)] [] 0 (fresh w)
-    return { w with s, given := w.given + gives (person a) (person b) }
-  | .exits a => do
-    let .svm n _ x ← get (keyOf (person a)) w.s.accounts | none
-    if n = 0 then none
-    let s ← act w.s [(keyOf (person a), .svm (n - 1) none x)] [] 1 (fresh w)
-    return { w with s, outs := w.outs ++ [⟨(person a).bytes, 1, kValue, zeros 32⟩] }
+    let .svm had _ x ← get p w.s.accounts | none
+    if n = 0 ∨ had < n then none
+    let to := match get q w.s.accounts with | some (.svm m _ y) => Account.svm (m + n) none y | _ => .svm n none emptyX
+    let s ← act w.s [(p, .svm (had - n) none x), (q, to)] [] 0 (fresh w)
+    return { w with s, given := w.given + n * gives (person a) (person b) }
+  | .exits a n => do
+    let .svm had _ x ← get (keyOf (person a)) w.s.accounts | none
+    if n = 0 ∨ had < n then none
+    let s ← act w.s [(keyOf (person a), .svm (had - n) none x)] [] n (fresh w)
+    return { w with s, outs := w.outs ++ [⟨(person a).bytes, n, kValue, zeros 32⟩] }
   | .further => do
     if w.at_ != .ledger then none
     let .svm n _ x ← get (keyOf nest) w.s.accounts | none
@@ -407,8 +407,8 @@ def start (elf : B) (t : Terms) : Except String World := do
   return ⟨c, c.lamports vault, s, below, [], [], [], (s, below, .nowhere), .nowhere, 0, 0, 0, none⟩
 
 def tell (w : World) : Move → String
-  | .sends a b => s!"{name a} sends {name b} a lamport" | .posts => "a stranger posts a message" | .down => "nest goes down" | .pays a b => s!"{name a} pays {name b} a lamport below"
-  | .exits a => s!"{name a} takes a lamport out" | .further => "nest goes on into the instance" | .homeward => "nest leaves for home" | .round => "the settler's batch"
+  | .sends a b n => s!"{name a} sends {name b} {n}" | .posts => "a stranger posts a message" | .down => "nest goes down" | .pays a b n => s!"{name a} pays {name b} {n} below"
+  | .exits a n => s!"{name a} takes {n} out" | .further => "nest goes on into the instance" | .homeward => "nest leaves for home" | .round => "the settler's batch"
   | .due i => ((dues w)[i]?.map (·.what)).getD "" | .freeze => "the lease is over, and the vault is frozen"
   | .wrong i j k => s!"{((dues w)[i]?.map (·.what)).getD ""}, with account {j} the one of number {k}"
 where name : Nat → String | 0 => "alice" | 1 => "mallory" | _ => "nest"

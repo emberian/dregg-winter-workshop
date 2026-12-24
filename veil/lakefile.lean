@@ -33,6 +33,11 @@ lean_exe «closed-world-vault» where
 lean_exe «closed-world-ends» where
   root := `ClosedWorldEnds
 
+/-- `lake exe closed-world-walks PROGRAM.so|lean|without:CHECK WALKS STEPS SEED [wrongs] [own]`. It has nothing of Veil's. -/
+@[default_target]
+lean_exe «closed-world-walks» where
+  root := `ClosedWorldWalks
+
 /-- `lake exe closed-world-agent [DEPTH]` -/
 @[default_target]
 lean_exe «closed-world-agent» where
