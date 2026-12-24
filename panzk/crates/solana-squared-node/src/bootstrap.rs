@@ -16,8 +16,8 @@ use solana_keypair::Keypair;
 use solana_signer::Signer as _;
 use solana_system_interface::instruction::{create_account, transfer};
 
-use crate::cli::KEY_FILES;
-use crate::config::{L1ExecutionKind, NetworkManifest, decode_hex_exact, load_solana_keypair};
+use crate::cli::{KEY_FILES, ROOT_FILES};
+use crate::config::{NetworkManifest, decode_hex_exact, load_solana_keypair};
 use crate::l1::{associated_token_address, HttpRpc, L1Adapter as _, L1Rpc as _, SolanaRpcL1Client, VaultClient, execution_name, rpc_url, sealed_key_digest};
 
 const TOKEN: Pubkey = Pubkey::new_from_array(SPL_TOKEN_PROGRAM_ID);
@@ -135,13 +135,14 @@ pub fn bootstrap(dir: &Path, funder: &Path, payer_lamports: u64, faucet_lamports
     make_token(&l1, &m, &keys, &authority)?;
     println!("token     {}", Pubkey::new_from_array(m.dregg_mint()?));
 
-    if let L1ExecutionKind::L1ZkProof { room, .. } = &m.execution {
-        let [k, book] = KEY_FILES.map(|f| words(&dir.join(f)));
+    for (digest, files) in m.execution.keys()?.into_iter().zip([KEY_FILES, ROOT_FILES]) {
+        let [k, book] = files.map(|f| words(&dir.join(f)));
         let (k, book) = (k?, book?);
-        if room.split_once(':').map(|r| r.1) != Some(&hex::encode(sealed_key_digest(&k))) {
-            return Err(format!("{} is not the key that the manifest names", KEY_FILES[0]));
+        if digest != sealed_key_digest(&k) {
+            return Err(format!("{} is not the key that the manifest names", files[0]));
         }
-        for (what, w) in [("key", &k), ("circuits", &book)] {
+        let [key, circuits] = if files == ROOT_FILES { ["roots", "of roots"] } else { ["key", "circuits"] };
+        for (what, w) in [(key, &k), (circuits, &book)] {
             println!("{what:<9} {} ({} bytes)", l1.seal_key(w).map_err(|e| format!("sealing the {what}: {e}"))?, 8 * w.len());
         }
     }

@@ -104,7 +104,7 @@ mod tests {
         let has: Vec<u8> = has().collect();
         assert!(has.contains(&v::OPEN) && has.is_sorted_by(|a, b| a < b) && LEAN.starts_with(b"\x7fELF"));
         let plain = manifest(|_| {});
-        let proofs = NetworkManifest { execution: L1ExecutionKind::L1ZkProof { room: "small".into() }, ..plain.clone() };
+        let proofs = NetworkManifest { execution: L1ExecutionKind::in_room("small"), ..plain.clone() };
         for m in [plain, proofs] {
             let missing: Vec<u8> = asks(&m).into_iter().flat_map(|a| a.1).filter(|o| !has.contains(o)).collect();
             println!("{:?}: Lean's program lacks {missing:?}", m.execution);

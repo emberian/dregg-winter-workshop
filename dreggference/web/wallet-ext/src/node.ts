@@ -264,6 +264,11 @@ export class Solana {
     const { value: a } = await this.ask<{ value: Info }>("getAccountInfo", address, { encoding: "base64", commitment: "confirmed" });
     return a ? { owner: a.owner, lamports: BigInt(a.lamports), data: un64(a.data[0]) } : undefined;
   }
+  /** Those at `addresses`, a hundred at most, as they were in one slot. */
+  async accounts(addresses: string[]): Promise<({ owner: string; lamports: bigint; data: Uint8Array } | undefined)[]> {
+    const { value } = await this.ask<{ value: Info[] }>("getMultipleAccounts", addresses, { encoding: "base64", commitment: "confirmed" });
+    return value.map(a => a ? { owner: a.owner, lamports: BigInt(a.lamports), data: un64(a.data[0]) } : undefined);
+  }
   /** The least that an account of so many bytes holds there. */
   async rent(bytes: number): Promise<bigint> { return BigInt(await this.ask<number>("getMinimumBalanceForRentExemption", bytes)); }
   async blockhash(): Promise<string> { return (await this.ask<{ value: { blockhash: string } }>("getLatestBlockhash", { commitment: "confirmed" })).value.blockhash; }

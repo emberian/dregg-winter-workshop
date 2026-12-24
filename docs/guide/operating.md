@@ -117,9 +117,10 @@ In `sequencer.toml`:
 
 | Key | Default | |
 |---|---|---|
-| `gather_ms` | 200 | How long a batch stays open after its first request, and as long again for each batch that waits for Solana. Devnet has 4,000 |
+| `gather_ms` | 200 | How long a batch stays open after its first request, and as long again for each batch that waits for Solana. A batch that has no more room is closed at once. Devnet has 4,000 |
 | `round_timeout_ms` | 1,500 | How long a round of votes may take |
 | `prover_keys` | none | Public keys of provers outside that the network waits for as for its own |
+| `prover_lamports` | 10,000 as `keygen` writes it, 0 without | [What provers outside are paid](provers.md#getting-paid) for the proof by which a batch settles alone. `payer.key` pays it |
 | `[purse]` `burst`, `every_ms`, `settle_lamports` | 50, 240,000, 1,750,000 | Batches that the operator settles for nothing |
 
 `any_prover = true` in `network.toml`, as `keygen` writes it, has the sequencer take proofs from [provers under any key](provers.md).

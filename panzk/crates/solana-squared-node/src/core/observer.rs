@@ -55,7 +55,7 @@ pub(super) struct Worker {
 
 fn job_id(j: &ProverJob) -> u64 {
     match j {
-        ProverJob::OffchainStepBatch { job_id, .. } | ProverJob::L1TransparentSpan { job_id, .. } | ProverJob::PermissionlessDaFallback { job_id, .. } => *job_id,
+        ProverJob::OffchainStepBatch { job_id, .. } | ProverJob::L1TransparentSpan { job_id, .. } | ProverJob::PermissionlessDaFallback { job_id, .. } | ProverJob::Child { job_id, .. } | ProverJob::Fold { job_id, .. } => *job_id,
     }
 }
 
@@ -142,7 +142,7 @@ impl Worker {
 
     pub(super) fn on_output(&mut self, c: &mut Common, o: ProverOutput) -> Result<Effects, String> {
         let id = match &o {
-            ProverOutput::OffchainStepBatch { job_id, .. } | ProverOutput::L1TransparentSpan { job_id, .. } | ProverOutput::PermissionlessSettledOnL1 { job_id, .. } => *job_id,
+            ProverOutput::OffchainStepBatch { job_id, .. } | ProverOutput::L1TransparentSpan { job_id, .. } | ProverOutput::PermissionlessSettledOnL1 { job_id, .. } | ProverOutput::Folded { job_id, .. } => *job_id,
         };
         if self.busy.is_some_and(|b| b.0 == id) {
             self.busy = None;
@@ -152,6 +152,7 @@ impl Worker {
             let [vk_words, book_words] = super::vault_key(&c.manifest)?;
             let action = L1Action::SettleTrustlessProof {
                 header: s.header,
+                between: vec![],
                 cert: c.warrant(*first_seq, &s.cert).ok_or("a batch that the stake has not certified on L1")?,
                 vk_words,
                 book_words,

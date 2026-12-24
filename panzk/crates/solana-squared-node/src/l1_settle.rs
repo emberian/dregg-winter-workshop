@@ -72,10 +72,19 @@ pub(super) struct LastCheck<'a> {
 /// Whether the transaction that settles a batch holds what a committee of `members` says of it: the header, the whole roster and the signatures of `quorum`. Beside them is what the
 /// longest way of settling has ([`Settling::finish`]). A vault whose committee is larger opens and takes deposits, and no batch of it ever settles.
 pub fn word_fits(members: u32, quorum: u32) -> Result<(), String> {
+    word_with(members, quorum, 0)
+}
+
+/// How many batches a vault with such a committee can settle at once: the digests of all but the last are in that transaction too.
+pub fn most_at_once(members: u32, quorum: u32) -> usize {
+    (1..=vault::MOST_AT_ONCE).rev().find(|n| word_with(members, quorum, n - 1).is_ok()).unwrap_or(1)
+}
+
+fn word_with(members: u32, quorum: u32, between: usize) -> Result<(), String> {
     let by = Keypair::new_from_array([1; 32]);
     let key = |n: u32| Pubkey::new_from_array(std::array::from_fn(|i| if i < 4 { n.to_le_bytes()[i] } else { 7 }));
     let signed: Vec<_> = (0..quorum).map(|i| (key(i).to_bytes(), [0; 64], cert_message(&[0; 32]).to_vec())).collect();
-    let data = [&[vault::SETTLE][..], &[0; vault::HEADER_BYTES], &[0], &vec![0; 32 * members as usize]].concat();
+    let data = [&[vault::SETTLE][..], &[0; vault::HEADER_BYTES], &[0], &vec![0; 32 * (members as usize + between)]].concat();
     let (program, vault, check, claims) = (key(1 << 16), key(1 << 17), key(1 << 18), key(1 << 19));
     let accounts = vec![signer(&by), rw(vault), rw(key(1 << 20)), ro(key(1 << 21)), ro(key(1 << 22)), ro(SYSVAR_INSTRUCTIONS), ro(SYSTEM), ro(check)];
     let ix = |accounts, data: &[u8]| Instruction { program_id: program, accounts, data: data.to_vec() };
@@ -87,6 +96,8 @@ pub fn word_fits(members: u32, quorum: u32) -> Result<(), String> {
 /// The check of a proof.
 #[derive(Clone, Copy)]
 pub(super) struct Check<'a> {
+    /// The digests of the batches that settle with the header's, before it. The rest here is of all of them.
+    pub between: &'a [[u8; 32]],
     pub vk_words: &'a [u64],
     /// The rows of the circuits the key runs over.
     pub book_words: &'a [u64],
@@ -169,7 +180,7 @@ impl Check<'_> {
             return Ok(true);
         }
         let b = settle::batch(&mut w).ok_or("a check shorter than its layout")?;
-        Ok(b.told().is_none() || (settle::digest(&b.vault), b.seq) == (h.instance, h.seq))
+        Ok(b.told().is_none() || (settle::digest(&b.vault), b.seq + self.between.len() as u64) == (h.instance, h.seq))
     }
 }
 
@@ -271,7 +282,9 @@ impl<R: L1Rpc> VaultClient<R> {
         };
         let settled = if by_word { vouched(ask) } else if keep { kept(ask) } else { worked(ask) }?;
         if settled {
-            eprintln!("batch {} settled on L1 in {} ms:{times}", h.seq, begun.elapsed().as_millis());
+            let n = s.between().len();
+            let with = if n == 0 { String::new() } else { format!(" and the {n} before it") };
+            eprintln!("batch {}{with} settled on L1 in {} ms:{times}", h.seq, begun.elapsed().as_millis());
         }
         if settled { Ok(s.units) } else { Err(s.refused.join("; ")) }
     }
@@ -466,8 +479,12 @@ impl<R: L1Rpc> Settling<'_, R> {
                     return self.no("the vault is frozen");
                 }
                 let epoch = self.committee(&v)?.epoch;
-                if (h.instance, h.epoch, h.seq) != (l1.vault_address, epoch, seq) || h.prev_state[..] != v[vault::V_STATE..vault::V_LAST_BATCH] {
-                    return self.no(format!("batch {} of epoch {} does not follow the vault, which is at batch {seq} of epoch {epoch}", h.seq, h.epoch));
+                let between = self.between();
+                let trail = between.iter().fold(bytes_at(&v, vault::V_LAST_BATCH)?, |t, d| vault::trail(&HostKeccak256, &t, d));
+                let from = !between.is_empty() || h.prev_state[..] == v[vault::V_STATE..vault::V_LAST_BATCH];
+                if (h.instance, h.epoch, Some(h.seq), h.trail) != (l1.vault_address, epoch, seq.checked_add(between.len() as u64), trail) || !from {
+                    let with = if between.is_empty() { String::new() } else { format!(", with the {} before it,", between.len()) };
+                    return self.no(format!("batch {} of epoch {}{with} does not follow the vault, which is at batch {seq} of epoch {epoch}", h.seq, h.epoch));
                 }
                 Ok(true)
             }
@@ -529,7 +546,7 @@ impl<R: L1Rpc> Settling<'_, R> {
             SettlementOp::Ours => {
                 let v = l1.vault_data()?;
                 let after = h.seq.checked_add(1) == Some(u64_at(&v, vault::V_SEQ)?);
-                Ok(h.instance == l1.vault_address && after && v[vault::V_LAST_BATCH..vault::V_SEQ] == h.digest(&HostKeccak256))
+                Ok(h.instance == l1.vault_address && after && v[vault::V_LAST_BATCH..vault::V_SEQ] == h.leaves(&HostKeccak256))
             }
             // Nothing depends on the answer, and what is left the next batch's settlement finds.
             SettlementOp::Tidy => {
@@ -549,6 +566,10 @@ impl<R: L1Rpc> Settling<'_, R> {
 
     fn signatures(&self, cert: &Certificate, c: &Handoff) -> Result<Instruction, String> {
         signatures_of(cert, &cert_message(&self.h.digest(&HostKeccak256)), c.quorum as usize)
+    }
+
+    fn between(&self) -> &[[u8; 32]] {
+        if let Work::Check(c) = &self.work { c.between } else { &[] }
     }
 
     /// Make the work's account and begin it, in one transaction.
@@ -757,12 +778,13 @@ impl<R: L1Rpc> Settling<'_, R> {
     fn settlement(&self, fresh: bool) -> Result<(Vec<Instruction>, Vec<Instruction>, Vec<Instruction>), String> {
         let (l1, h) = (self.l1, self.h);
         let head = [&[vault::SETTLE][..], &h.to_bytes()].concat();
-        let (signatures, data) = match self.cert {
+        let (signatures, mut data) = match self.cert {
             Warrant::Committee(c) => (Some(self.signatures(c, &self.committee(&self.seen()?.0)?)?), [&head[..], &[0], c.members.as_flattened()].concat()),
             Warrant::Stake { block } => (None, [&head[..], block].concat()),
         };
+        data.extend(self.between().as_flattened());
         let last = if h.inbox == 0 { SYSTEM } else { l1.record(vault::DEPOSIT_SEED, h.inbox - 1) };
-        let (batch, next) = (l1.record(vault::BATCH_SEED, h.seq), l1.record(vault::DEPOSIT_SEED, h.inbox));
+        let (batch, next) = (l1.record(vault::BATCH_SEED, h.seq - self.between().len() as u64), l1.record(vault::DEPOSIT_SEED, h.inbox));
         let mut accounts = vec![signer(self.by), rw(l1.vault()), rw(batch), ro(last), ro(next), ro(SYSVAR_INSTRUCTIONS), ro(SYSTEM)];
         let (mut tells, mut close, mut checks) = (Vec::new(), Vec::new(), Vec::new());
         if !matches!(self.work, Work::Vouched) {
@@ -826,7 +848,7 @@ impl<R: L1Rpc> Settling<'_, R> {
         Ok(false)
     }
 
-    /// What the finished check at `check` is not told yet: what the batch took in and paid, and that the vault settles by its key `key`, beside the account `claims` where
+    /// What the finished check at `check` is not told yet: what the batch took in and paid, and that the vault settles by its key `key`, with the vault's others beside it, beside the account `claims` where
     /// the batch leaves some.
     fn tells(&self, check: Pubkey, flows: [&[Crossing]; 2], key: &[u8; 32], claims: Option<Pubkey>, fresh: bool) -> Result<Vec<Instruction>, String> {
         let l1 = self.l1;
@@ -850,6 +872,7 @@ impl<R: L1Rpc> Settling<'_, R> {
         let accounts = vec![signer(l1.payer()?), ro(l1.vault()), rw(check)];
         let flows = parts.into_iter().map(|(kind, part)| [vault::CHECK_FLOWS, kind].into_iter().chain(part.iter().flat_map(Crossing::to_bytes)).collect());
         let beside = accounts.iter().cloned().chain(claims.map(ro)).collect();
-        Ok(flows.map(|data| l1.ix(accounts.clone(), data)).chain([l1.ix(beside, [&[vault::CHECK_SETTLE][..], key].concat())]).collect())
+        let keys = if l1.proven_by.as_chunks::<32>().0.contains(key) { &l1.proven_by[..] } else { key };
+        Ok(flows.map(|data| l1.ix(accounts.clone(), data)).chain([l1.ix(beside, [&[vault::CHECK_SETTLE][..], keys].concat())]).collect())
     }
 }

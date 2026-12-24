@@ -62,7 +62,7 @@ export type Status = {
 /** Seconds that a batch takes to be checked on Solana, one after another: measured on this Devnet network, until this page has seen for itself. */
 const SETTLES = 6;
 export type Light = { seq: string; signers: number; soundnessBits: number; sampled: [number, number]; postState: string; ms: number; bytes: number };
-export type Checked = { seq: number; raw: RawBatch; header: Header; steps: Step[]; signers: number; ms: number };
+export type Checked = { seq: number; raw: RawBatch; header: Header; digest: string; steps: Step[]; signers: number; ms: number };
 export type Seen = { at: number; text: string; seq?: number };
 
 let module: Promise<ArrayBuffer> | undefined;
@@ -134,10 +134,10 @@ export function createChain() {
     const n = network();
     if (!n) throw new Error("No network yet.");
     const raw = await asked<RawBatch>(new Node(url()), "/light/batch/" + seq), { package: light, data } = evidence(raw), core = await checker(), from = performance.now();
-    const c = core.call<{ seq: string; signers: number }>({ verifyBatch: { anchor: n.anchor, light: light.length } }, concat([light, data]));
+    const c = core.call<{ seq: string; digest: string; signers: number }>({ verifyBatch: { anchor: n.anchor, light: light.length } }, concat([light, data]));
     const took = performance.now() - from, h = header(raw.header_hex);
     if (c.seq !== String(seq)) throw new Error("The node shows another batch.");
-    return { seq, raw, header: h, steps: steps(raw.data_hex, key => core.call<string>({ accountAt: { key } })), signers: c.signers, ms: took };
+    return { seq, raw, header: h, digest: c.digest, steps: steps(raw.data_hex, key => core.call<string>({ accountAt: { key } })), signers: c.signers, ms: took };
   }
 
   async function follow(at: string) {

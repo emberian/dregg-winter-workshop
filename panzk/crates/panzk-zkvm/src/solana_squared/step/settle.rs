@@ -62,9 +62,10 @@ pub fn header_of(
         zoda,
         inbox: inbox + deposits.len() as u64,
         inbox_chain: link,
-        exits_root: exit_tree(at, exits).0,
+        exits_root: exit_tree(&at.instance, at.seq, exits).0,
         exits_total: exits.iter().try_fold(0u64, |s, e| s.checked_add(e.amount)).ok_or(BatchError::Exits)?,
         tip: at.tip,
+        trail: at.trail,
     })
 }
 

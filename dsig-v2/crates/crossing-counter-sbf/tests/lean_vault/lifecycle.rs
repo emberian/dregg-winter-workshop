@@ -30,9 +30,9 @@ fn queued(b: &Both, i: u64) -> Crossing {
     Crossing { to: dg(&r[D_TO..]), n: word(&r, D_AMOUNT), kind: word(&r, D_KIND), data: dg(&r[D_DATA..]) }
 }
 
-/// The data of a claim of exit `i` of batch 0.
-fn claim_of(b: &Both, exits: &[Crossing], i: usize) -> Vec<u8> {
-    let mut row: Vec<Digest> = exits.iter().enumerate().map(|(i, x)| exit_leaf(&H, b.vault.as_array(), 0, i as u32, x)).collect();
+/// The data of a claim of exit `i` of those whose record is at the number `seq`.
+pub fn claim_of(b: &Both, seq: u64, exits: &[Crossing], i: usize) -> Vec<u8> {
+    let mut row: Vec<Digest> = exits.iter().enumerate().map(|(i, x)| exit_leaf(&H, b.vault.as_array(), seq, i as u32, x)).collect();
     let (mut at, mut zero, mut path) = (i, [0; 32], vec![]);
     for _ in 0..EXIT_DEPTH {
         path.push(row.get(at ^ 1).copied().unwrap_or(zero));
@@ -40,7 +40,7 @@ fn claim_of(b: &Both, exits: &[Crossing], i: usize) -> Vec<u8> {
         (at, zero) = (at / 2, exit_node(&H, &zero, &zero));
     }
     let x = &exits[i];
-    [&0u64.to_le_bytes()[..], &(i as u32).to_le_bytes(), &x.n.to_le_bytes(), &x.kind.to_le_bytes(), &bytes(&x.data)[..], path.as_flattened()].concat()
+    [&seq.to_le_bytes()[..], &(i as u32).to_le_bytes(), &x.n.to_le_bytes(), &x.kind.to_le_bytes(), &bytes(&x.data)[..], path.as_flattened()].concat()
 }
 
 /// The proof of the batch's statement, checked by the program that is Lean's too.
@@ -104,11 +104,11 @@ fn a_vaults_whole_life() {
     // The exits: to whom one names, to who carried the check, and the account home to its program.
     let batch = at(&[BATCH_SEED, b.vault.as_ref(), &0u64.to_le_bytes()]);
     for (i, whom) in [(0, who(2)), (1, b.payer.pubkey())] {
-        let (a, d) = (claiming(&b, batch, whom), [&[CLAIM][..], &claim_of(&b, &exits, i)].concat());
+        let (a, d) = (claiming(&b, batch, whom), [&[CLAIM][..], &claim_of(&b, 0, &exits, i)].concat());
         b.send(&[], a.clone(), d.clone(), &[]).unwrap();
         assert_eq!(b.send(&[], a, d, &[]), Err(Some(275)));
     }
-    let (a, d) = (crossing::landing(&b, batch, SYSTEM, &[]), [&[LAND][..], &claim_of(&b, &exits, 2), &crossing::here(crossing::COUNTERS, &nine)].concat());
+    let (a, d) = (crossing::landing(&b, batch, SYSTEM, &[]), [&[LAND][..], &claim_of(&b, 0, &exits, 2), &crossing::here(crossing::COUNTERS, &nine)].concat());
     b.send(&[], a, d, &[]).unwrap();
     crossing::fetch(&mut b).unwrap();
     let home = b.get(&crossing::COUNTER);

@@ -8,6 +8,9 @@ import SolanaLift.Vault.Life
 of that (`dsig_solana_wire::semvm::last_proof`), `flows` is told what the batch took in and paid, whose digests the statement has, `checkSettle` finds that all is told and that the vault names the
 key (`dsig_solana_wire::semvm::settle`), and `settle` compares the check with the batch's header and the vault.
 
+Batches after one another settle at once by one check of all of them. What is certified is the last one's header, which names those before it by their trail (`trailOf`): the settlement brings their
+digests, each goes to its place in the vault's history, and what all of them pay is the check's to say, in one record at the number of the first.
+
 A check may leave claims, as one of a batch does that gives a message back. They are shown in an account of claims (`dsig_solana_wire::claim_run::Head`) of this program: what is in one was left there by a
 run of an instruction of `SolanaLift.Shown`, at each moment of the program's life (`ProgramWorld.claims_are_of_runs`). A check that comes with a run of the ledger in its place is refused.
 -/
@@ -260,7 +263,13 @@ def hChain := 301
 def hExits := 333
 def hTotal := 365
 def hTip := 373
-def headerLen := 410
+/-- Every batch before this one, as the vault has all that it settled (`dsig_solana_wire::bridge_vault::trail`). -/
+def hTrail := 411
+def headerLen := 442
+/-- It is the header's last field, and the header comes after the instruction's number. -/
+example : hTip + 38 = hTrail ∧ hTrail + 32 = 1 + headerLen := by decide
+/-- Batches that one settlement takes, at most. -/
+def mostAtOnce := 64
 
 def zSettler := own + 1808
 def zBatch := own + 1816
@@ -274,6 +283,20 @@ def zNul := own + 1920
 /-- Who sends this, and the new record. -/
 def zProver := own + 1952
 def zRecord := own + 1960
+/-- How many batches there are before the header's that have not settled, and the length of the data without their digests, which come last. -/
+def zMany := own + 1968
+def zLong := own + 1976
+/-- The lamports of the exits that are paid; their root is at `zRoot`. -/
+def zTotal := own + 1984
+/-- Where in the history the next digest goes. -/
+def zAt := own + 1992
+/-- The name of all batches up to one. -/
+def zTrail := own + 2000
+
+/-- Where the vault has the digest of the batch with this number, one of the last 256: the place less an account's header. -/
+def placeOf (number : E) : E := vault + lit (vEntries + 1) + .bin .lsh (.bin .and number 255) 5
+/-- Digest number `i` of those that the settlement brings. -/
+def broughtAt (i : E) : E := ixd + at_ zLong + .bin .lsh i 5
 
 /-- The root over the exits told, of which `yI` levels are done: `zRoot` is of the subtree that has the next exit, `zNul` of one of zeros. -/
 def exitsRoot : Stm :=
@@ -288,34 +311,56 @@ def exitsRoot : Stm :=
         .unless (ne (at_ yFound) 0) <| node (lit zRoot) (lit zNul) (lit zRoot),
         node (lit zNul) (lit zNul) (lit zNul), put yLeft (.bin .rsh (at_ yLeft) 1), put yI (at_ yI + 1)]) (lt (at_ yI) 8)]
 
-/-- The check at `yCheck` is of the batch of the header, from the vault's state. Who carried it is whom the settler's exits are for. -/
+/-- The header's own word on what it pays: its total and its root are those that are paid. -/
+def asTheHeader : Stm := .all [must 478 (eq (at_ zTotal) (w8 ixd hTotal)), same 479 32 (lit zRoot) ixd 0 hExits]
+
+/-- The check at `yCheck` is of the vault's next batch and those after it up to the header's, from the vault's state. What they pay is what it was told; a header says that of its own batch alone. Who carried it
+is whom the settler's exits are for. -/
 def proved : Stm := .all [
   owned 470 check, ofBatch, must 471 (eq (w8 check (cw 0)) (.lit checkTag)), must 472 (eq (w8 check (cw kPhase)) (lit kSettled)),
-  same 473 32 check ixd (bw bVault) hInstance, must 474 (eq (w8 check (bw bSeq)) (w8 ixd hSeq)),
+  same 473 32 check ixd (bw bVault) hInstance, must 474 (eq (w8 check (bw bSeq)) (field vault vSeq)),
   same 475 32 check vault (bw bPre) (aData + vState), allZero 475 18 vault (aData + vState + 32), same 476 32 check ixd (bw bPost) hPost, allZero 476 18 ixd (hPost + 32),
-  must 477 (eq (w8 check (bw bInbox)) (w8 ixd hInbox)), same 477 32 check ixd (bw bChain) hChain, must 478 (eq (w8 check (bw bTotal)) (w8 ixd hTotal)),
-  exitsRoot, same 479 32 (lit zRoot) ixd 0 hExits, put zSettler (check + lit (cw kPayer))]
+  must 477 (eq (w8 check (bw bInbox)) (w8 ixd hInbox)), same 477 32 check ixd (bw bChain) hChain,
+  put zTotal (w8 check (bw bTotal)), exitsRoot, .unless (ne (at_ zMany) 0) asTheHeader, put zSettler (check + lit (cw kPayer))]
 
-/-- The batch is what the stakers certified, whose block is the last 32 bytes of the data; or the committee's quorum signed for it, whose roster follows the number of the instruction with
+/-- The batch is what the stakers certified, whose block is the 32 bytes after the header; or the committee's quorum signed for it, whose roster follows the number of the instruction with
 the signatures. -/
 def certified : Stm := .all [
   put yFound (noBody vault (aData + vCommittee)),
   .unless (ne (at_ yFound) 0) <| .all [
-    must 480 (eq ixl (lit (1 + headerLen + 32))), must 481 (lt (field vault vSeq) (field vault vFinal)),
+    must 480 (eq (at_ zLong) (lit (1 + headerLen + 32))), must 481 (lt (w8 ixd hSeq) (field vault vFinal)),
     putName 0 "SSQCBTC1", hash (lit yNode) [(lit (nameAt 0), 8), (ixd + lit (1 + headerLen), 32), (lit zDigest, 32)], same 482 32 (lit yNode) (at_ zBatch) 0 aData],
   .unless (eq (at_ yFound) 0) <| .all [
-    must 480 (lt (lit (1 + headerLen)) ixl), put wVault vault, put wSys (acct 5),
+    must 480 (lt (lit (1 + headerLen)) (at_ zLong)), put wVault vault, put wSys (acct 5),
     put (wWord) (.lit (word "SSQCERT1")), copy 32 (lit (wWord + 8)) (lit zDigest),
-    put wHolders (ixd + lit (2 + headerLen)), put wN (.bin .rsh (ixl - lit (2 + headerLen)) 5), must 483 (eq (.bin .lsh (at_ wN) 5) (ixl - lit (2 + headerLen))),
+    put wHolders (ixd + lit (2 + headerLen)), put wN (.bin .rsh (at_ zLong - lit (2 + headerLen)) 5), must 483 (eq (.bin .lsh (at_ wN) 5) (at_ zLong - lit (2 + headerLen))),
     vouchedBy "SSQMEMB1" (1 + headerLen) (w4 vault (aData + vCommittee + 104)) (w4 vault (aData + vCommittee + 112)) (aData + vCommittee + 72) 40]]
 
 /-- What the header says of the batch, against the vault. -/
 def headerTests : Stm := .all [
-  same 490 32 ixd vault hInstance aKey, must 491 (eq (w8 ixd hEpoch) (field vault vCommittee)), must 492 (eq (w8 ixd hSeq) (field vault vSeq)), same 493 50 ixd vault hPre (aData + vState),
+  same 490 32 ixd vault hInstance aKey, must 491 (eq (w8 ixd hEpoch) (field vault vCommittee)), must 492 (le (field vault vSeq) (w8 ixd hSeq)), must 492 (lt (w8 ixd hSeq - field vault vSeq) (lit mostAtOnce)),
   must 494 (le (field vault vInbox) (w8 ixd hInbox)), must 495 (le (w8 ixd hInbox) (field vault vResolved)),
   -- Who sends this, the vault, the batch's record and the check are four; the two entries may be one.
   apart 643 [(0, 1), (0, 2), (0, 3), (0, 4), (1, 2), (1, 3), (1, 4), (2, 3), (2, 4)],
   .unless (lt (at_ countAt) 8) <| apart 643 [(0, 7), (1, 7), (2, 7), (3, 7), (4, 7)]]
+
+/-- The vault's trail goes on over the digests that are brought, to `zTrail`. -/
+def rollStep : Stm := .all [hash (lit zTrail) [(lit (nameAt 0), 8), (lit zTrail, 32), (broughtAt (at_ yI), 32)], put yI (at_ yI + 1)]
+def rolled : Stm := .all [
+  copy 32 (lit zTrail) vault 0 (aData + vLastBatch), putName 0 "SSQTRAIL", put yI 0,
+  .unless (eq (at_ zMany) 0) <| .loop rollStep (lt (at_ yI) (at_ zMany))]
+
+/-- The batches before the header's: how many, that the data end with their digests, and that the header names these after all that settled. Where there is none, its state before is the vault's; else the check
+compares its own. -/
+def ahead : Stm := .all [
+  put zMany (w8 ixd hSeq - field vault vSeq), must 496 (lt (lit headerLen + .bin .lsh (at_ zMany) 5) ixl), put zLong (ixl - .bin .lsh (at_ zMany) 5),
+  .unless (ne (at_ zMany) 0) <| same 493 50 ixd vault hPre (aData + vState),
+  rolled, same 497 32 (lit zTrail) ixd 0 hTrail]
+
+/-- Each digest that was brought goes to the place of its number in the vault's history, and the header's to its own. -/
+def historyStep : Stm := .all [put zAt (placeOf (w8 ixd hSeq - at_ zMany + at_ yI)), copy 32 (at_ zAt) (broughtAt (at_ yI)) aData, put yI (at_ yI + 1)]
+def history : Stm := .all [
+  put yI 0, .unless (eq (at_ zMany) 0) <| .loop historyStep (lt (at_ yI) (at_ zMany)), copy 32 (at_ zBatch) (lit zDigest) aData]
 
 /-- The tip is the vault's own, or some blocks lead to it, in no slot that is still to come. The least density after them is at `tLeast`. -/
 def tipTests : Stm := .all [
@@ -341,42 +386,45 @@ def takenSum : Stm := .all [
     put zUntil (w8 ixd hInbox - 1), putName 0 "SSQDEPST", findPda [(lit (nameAt 0), 8), (vault + lit aKey, 32), (lit zUntil, 8)], isPda 626 (acct 3),
     must 627 (.mk .ge (w8 (acct 3) aLen) (lit depositLen)), owned 629 (acct 3), same 628 32 (acct 3) ixd (aData + dChain) hChain, put zSum (w8 (acct 3) (aData + dSum))]]
 
-/-- Data: the header; then the number of the instruction with the signatures and the roster, or in a vault of the stakers the digest of the block, or in one of entries alone nothing. Accounts:
-prover (signer), vault, batch record, the record of the last entry taken, that of the first left behind, instructions sysvar, System program, and the check, when the vault names a step
-ledger. Whoever has these settles the batch. -/
+/-- Data: the header; then the number of the instruction with the signatures and the roster, or in a vault of the stakers the digest of the block, or in one of entries alone nothing; and last the digests of the
+batches before the header's that have not settled, in order. Accounts: prover (signer), vault, batch record, the record of the last entry taken, that of the first left behind, instructions sysvar, System program, and
+the check, when the vault names a step ledger. Whoever has these settles the batches. -/
 def settle : Stm :=
   let v := vault
   .all [
     must 630 (le 7 (at_ countAt)), must 631 (lt (lit headerLen) ixl), put zProver (acct 0), put xVault (acct 1), put zRecord (acct 2), signer 632 (at_ zProver), isSystem 633 (acct 6),
-    isLive v, headerTests,
-    putName 0 "SSQHEAD2", hash (lit zDigest) [(lit (nameAt 0), 8), (ixd + 1, lit headerLen)],
+    isLive v, headerTests, ahead,
+    putName 0 "SSQHEAD3", hash (lit zDigest) [(lit (nameAt 0), 8), (ixd + 1, lit headerLen)],
+    -- The name of all batches up to this one.
+    putName 0 "SSQTRAIL", hash (lit zTrail) [(lit (nameAt 0), 8), (lit zTrail, 32), (lit zDigest, 32)],
     -- Where the digest of this batch goes, and what the stakers certified of it is.
-    put zBatch (v + lit (vEntries + 1) + .bin .lsh (.bin .and (field v vSeq) 255) 5),
+    put zBatch (placeOf (w8 ixd hSeq)),
     .unless (ne (w1 v (aData + vEntries)) 1) <| .all [
       -- Nobody's word: a proof that the batch is of entries alone, and of one at least. What it is of is on this chain, so it publishes nothing.
       must 634 (eq (at_ countAt) 8), must 635 (eq ixl (lit (1 + headerLen))), allZero 636 144 ixd hZoda, put yCheck (acct 7), proved, must 637 (eq (w8 check (bw bEntries)) 1)],
     .unless (eq (w1 v (aData + vEntries)) 1) <| .all [
       certified,
       put yFound (.bin .or (.bin .or (field v vExecution) (field v (vExecution + 8))) (.bin .or (field v (vExecution + 16)) (field v (vExecution + 24)))),
-      .unless (ne (at_ yFound) 0) <| must 638 (eq (at_ countAt) 7) ++ put zSettler (at_ zProver + lit aKey),
+      -- Its committee's word is on what this one header says, and that is not what the others pay.
+      .unless (ne (at_ yFound) 0) <| .all [must 638 (eq (at_ countAt) 7), must 644 (eq (at_ zMany) 0), put zTotal (w8 ixd hTotal), copy 32 (lit zRoot) ixd 0 hExits, put zSettler (at_ zProver + lit aKey)],
       .unless (eq (at_ yFound) 0) <| .all [must 639 (eq (at_ countAt) 8), put yCheck (acct 7), proved]],
     clock, put zNow slotNow, tipTests, waitTests, takenSum,
-    -- What it pays is covered by what batches took in.
-    must 640 (le (w8 ixd hTotal) (.lit 0xffffffffffffffff - field v vExited)), put zSum2 (field v vExited + w8 ixd hTotal), must 641 (le (at_ zSum2) (at_ zSum)),
-    must 642 (ne (field v vSeq) (.lit 0xffffffffffffffff)),
-    -- A batch without exits leaves nothing to claim.
-    .unless (eq (w8 ixd hTotal) 0) <|
+    -- What is paid is covered by what batches took in.
+    must 640 (le (at_ zTotal) (.lit 0xffffffffffffffff - field v vExited)), put zSum2 (field v vExited + at_ zTotal), must 641 (le (at_ zSum2) (at_ zSum)),
+    must 642 (ne (w8 ixd hSeq) (.lit 0xffffffffffffffff)),
+    -- Without exits there is nothing to claim. The record is at the number of the first of the batches.
+    .unless (eq (at_ zTotal) 0) <|
       let b := at_ zRecord
       .all [
         putName 0 "SSQBATCH", create (at_ zProver) b [(lit (nameAt 0), 8), (v + lit aKey, 32), (v + lit (aData + vSeq), 8)] (lit batchLen),
-        .st .b8 b aData (.lit (word "SSQBATCH")), copy 32 b (lit zDigest) (sf 8), copy 32 b ixd (sf bExits) hExits, copy 32 b (at_ zSettler) (sf 72), copy 32 b (at_ zProver) (sf bPayer) aKey,
-        .st .b8 b (sf bLeft) (w8 ixd hTotal)],
-    copy 50 v ixd (aData + vState) hPost, copy 32 v (lit zDigest) (aData + vLastBatch), copy 32 (at_ zBatch) (lit zDigest) aData, .st .b8 v (aData + vSeq) (field v vSeq + 1),
+        .st .b8 b aData (.lit (word "SSQBATCH")), copy 32 b (lit zDigest) (sf 8), copy 32 b (lit zRoot) (sf bExits), copy 32 b (at_ zSettler) (sf 72), copy 32 b (at_ zProver) (sf bPayer) aKey,
+        .st .b8 b (sf bLeft) (at_ zTotal)],
+    copy 50 v ixd (aData + vState) hPost, copy 32 v (lit zTrail) (aData + vLastBatch), .st .b8 v (aData + vSeq) (w8 ixd hSeq + 1),
     .st .b8 v (aData + vInbox) (w8 ixd hInbox), copy 32 v ixd (aData + vInboxChain) hChain, .st .b8 v (aData + vTaken) (at_ zSum), .st .b8 v (aData + vExited) (at_ zSum2),
-    copy 38 v ixd (aData + vTip) hTip, .st .b4 v (aData + vDensity) (at_ tLeast), .st .b8 v (aData + vSettled) (at_ zNow)]
+    copy 38 v ixd (aData + vTip) hTip, .st .b4 v (aData + vDensity) (at_ tLeast), .st .b8 v (aData + vSettled) (at_ zNow), history]
 
 /-- The words of a settlement: the signatures' check has the first of the handler's own (up to `own + 192`, and the word that is signed), of which the vault's place is none, and those of
 `Settle` come after. -/
-example : wWord + 160 ≤ yPayer ∧ zRecord + 8 ≤ heap + 32768 ∧ [wVault, wData, wLen, wI, wEntry, wKey, wK, wFound, wSeen, wHolders, wN, wSys, wCount, wEnd].all (· != xVault) := by decide
+example : wWord + 160 ≤ yPayer ∧ zTrail + 32 ≤ heap + 32768 ∧ [wVault, wData, wLen, wI, wEntry, wKey, wK, wFound, wSeen, wHolders, wN, wSys, wCount, wEnd].all (· != xVault) := by decide
 
 end SolanaLift.Vault.Settle

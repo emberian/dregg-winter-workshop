@@ -9,7 +9,7 @@ import { type Chain, asked } from "./chain";
 import { lasts, some } from "./format";
 
 /** How a batch settled, summed up over its transactions on Solana. Times are in seconds since 1970, and `at` of a slot in milliseconds. */
-export type Settled = { seq: number; signature: string; slot: number; at: number | null; settler: string; by: "proof" | "run" | "word"; work: string | null; key: string | null; key_digest: string | null;
+export type Settled = { first: number; seq: number; signature: string; slot: number; at: number | null; settler: string; by: "proof" | "run" | "word"; work: string | null; key: string | null; key_digest: string | null;
   proof_bytes: number; first_slot: number; first_at: number | null; transactions: number; units: number; fees: number };
 export type Row = { seq: number; bytes: number; made_slot: number | null; made_at: number | null; signers: number; members: number; settled: Settled | null;
   did: { payments: number; deposits: number; opened: number; keys: number; exits: number; returned: number; lamports_in: string; lamports_out: string } };
@@ -71,12 +71,12 @@ export function live<T>(chain: Chain, path: Accessor<string | undefined>) {
   return { value: () => { const g = latest(); return g && "ok" in g ? g.ok : undefined; }, error: () => { const g = latest(); return g && "error" in g ? g.error : undefined; } };
 }
 
-/** Whether Solana itself has a transaction `signature` that succeeded, names the vault's program, and has the header `header` of a batch in it. */
-export async function settledBy(chain: Chain, signature: string, header: string): Promise<boolean> {
+/** Whether Solana itself has a transaction `signature` that succeeded, names the vault's program, and has a batch in it: the header `header`, or its digest `digest` where batches after it settled at once with it. */
+export async function settledBy(chain: Chain, signature: string, header: string, digest: string): Promise<boolean> {
   const n = chain.network()!, t = await new Solana(n.rpc, n.sequencer).ask<{ meta: { err: unknown }; transaction: [string, string] } | null>("getTransaction", signature, { encoding: "base64", maxSupportedTransactionVersion: 1, commitment: "confirmed" });
   if (!t) return false;
   const bytes = hex(Uint8Array.from(atob(t.transaction[0]), c => c.charCodeAt(0)));
-  return t.meta.err === null && bytes.includes(n.bridge) && bytes.includes(header);
+  return t.meta.err === null && bytes.includes(n.bridge) && (bytes.includes(header) || bytes.includes(digest));
 }
 
 /** Milliseconds between two slots of Solana, where it is known how long a slot takes there. */

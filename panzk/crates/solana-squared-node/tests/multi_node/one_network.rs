@@ -9,7 +9,7 @@ use solana_squared_node::wire::{PaidNote, ShieldedRecordWire};
 
 #[test]
 fn accounts_sealed_orders_and_private_notes_settle_by_proofs() {
-    let n = Net::up(L1ExecutionKind::L1ZkProof { room: "open".into() });
+    let n = Net::up(L1ExecutionKind::in_room("open"));
     assert_eq!(n.status()["settled_by"], "proof");
     let network = ask("GET", &format!("{}/network", n.gateway), None).unwrap();
     assert_eq!((&network["oneTime"], &network["notes"]), (&json!(true), &json!(true)));

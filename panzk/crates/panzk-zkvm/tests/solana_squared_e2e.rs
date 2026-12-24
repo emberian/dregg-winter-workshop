@@ -693,6 +693,7 @@ impl L1 {
             seq: self.vault_u64(l1::V_SEQ),
             inbox_chain: self.vault_32(l1::V_INBOX_CHAIN),
             tip: self.next_tip(),
+            trail: self.vault_32(l1::V_LAST_BATCH),
         }
     }
 
@@ -725,7 +726,7 @@ impl L1 {
         let by = if operator { self.operator.pubkey() } else { self.payer.pubkey() };
         let data = [&[l1::SETTLE][..], &h.to_bytes(), shown].concat();
         let last = if h.inbox == 0 { Pubkey::default() } else { self.record(l1::DEPOSIT_SEED, h.inbox - 1) };
-        let batch = self.record(l1::BATCH_SEED, h.seq);
+        let batch = self.record(l1::BATCH_SEED, self.vault_u64(l1::V_SEQ));
         let mut accounts =
             vec![AccountMeta::new(by, true), rw(self.vault), rw(batch), ro(last), ro(self.record(l1::DEPOSIT_SEED, h.inbox)), ro(SYSVAR_INSTRUCTIONS), ro(Pubkey::default())];
         accounts.extend(run.iter().map(|k| ro(*k)));
@@ -737,7 +738,7 @@ impl L1 {
     }
 
     fn claim_to(&mut self, h: &Header, exits: &[Exit], i: usize, amount: u64, to: Address) -> TransactionResult {
-        let mut data = [&[l1::CLAIM][..], &claim_data(h, exits, i)].concat();
+        let mut data = [&[l1::CLAIM][..], &claim_data(&h.instance, h.seq, exits, i)].concat();
         data[13..21].copy_from_slice(&amount.to_le_bytes());
         let record = self.record(l1::BATCH_SEED, h.seq);
         let accounts = vec![rw(self.vault), rw(record), rw(Pubkey::new_from_array(to)), rw(self.paid_for(record, l1::B_PAYER))];
@@ -1884,9 +1885,10 @@ fn l1_runs_a_batch_whatever_the_quorum_signs() {
         zoda: publish(&items.concat()).unwrap().0,
         inbox: 1,
         inbox_chain: l.vault_32(l1::V_CHAIN),
-        exits_root: exit_tree(&at, exits).0,
+        exits_root: exit_tree(&at.instance, at.seq, exits).0,
         exits_total: exits.iter().map(|e| e.amount).sum(),
         tip: at.tip,
+        trail: at.trail,
     };
     let exits = [Exit::pay(bob, 1_200_000)];
     let after = b.ledger().commitment();
@@ -1967,7 +1969,7 @@ fn l1_runs_a_batch_whatever_the_quorum_signs() {
     l.claim(&h, &exits, 0, 1_200_000).unwrap();
     assert_eq!(l.svm.get_balance(&Pubkey::new_from_array(bob)), Some(1_200_000));
     // The run is of that batch alone; its rent goes back.
-    let next = Header { seq: 1, prev_state: after, exits_root: exit_tree(&l.place(), &[]).0, exits_total: 0, ..h };
+    let next = Header { seq: 1, prev_state: after, exits_root: exit_tree(&h.instance, 1, &[]).0, exits_total: 0, trail: h.leaves(&H), ..h };
     assert_eq!(error_of(l.settle_with(&next, &l.certificate(&next, &all), true, &[r])), DENIED);
     let was = l.svm.get_balance(&l.payer.pubkey()).unwrap();
     let close = l.ix(vec![AccountMeta::new(l.payer.pubkey(), true), rw(r)], vec![l1::RUN_CLOSE]);
@@ -2296,9 +2298,10 @@ fn header_of(l: &L1, genesis: &Digest, after: Digest, exits: &[Exit]) -> Header 
         zoda: publish(b"the batch's items").unwrap().0,
         inbox: l.vault_u64(l1::V_DEPOSITS),
         inbox_chain: l.vault_32(l1::V_CHAIN),
-        exits_root: exit_tree(&at, exits).0,
+        exits_root: exit_tree(&at.instance, at.seq, exits).0,
         exits_total: exits.iter().map(|e| e.amount).sum(),
         tip: at.tip,
+        trail: at.trail,
     }
 }
 
@@ -2778,7 +2781,7 @@ fn l1_refuses_a_changed_proof_and_takes_the_header_from_its_key() {
     assert!(denied(l.settle_with(&h, &l.certificate(&h, &[0, 1]), true, &[check])));
     assert!(error_of(l.settle(&h, &l.certificate(&h, &all), true)).contains("InvalidInstructionData"));
     l.settle_with(&h, &l.certificate(&h, &all), true, &[check]).unwrap();
-    let next = Header { seq: 1, prev_state: after.commitment(), exits_root: exit_tree(&l.place(), &[]).0, exits_total: 0, ..h };
+    let next = Header { seq: 1, prev_state: after.commitment(), exits_root: exit_tree(&h.instance, 1, &[]).0, exits_total: 0, trail: h.leaves(&H), ..h };
     assert_eq!(error_of(l.settle_with(&next, &l.certificate(&next, &all), true, &[check])), DENIED);
 }
 

@@ -393,8 +393,8 @@ fn run_close(id: &Address, a: &mut [AccountView]) -> ProgramResult {
 }
 
 /// `run` is this program's of the vault's next batch, it is finished, and what it did is the header's.
-/// Whoever made it, it is not used up: it is of this one step of the vault. Who made it is returned: that key signed all its calls.
-fn executed(id: &Address, v: &[u8; VAULT_LEN], h: &Header, run: &AccountView) -> Result<[u8; 32], ProgramError> {
+/// Whoever made it, it is not used up: it is of this one step of the vault.
+fn executed(id: &Address, v: &[u8; VAULT_LEN], h: &Header, run: &AccountView) -> Result<Paid, ProgramError> {
     if run.owned_by(id) && run.try_borrow()?.get(..8) == Some(&crate::semvm::machine::CHECK_MAGIC.to_le_bytes()[..]) {
         return proved(v, h, run, false);
     }
@@ -410,34 +410,47 @@ fn executed(id: &Address, v: &[u8; VAULT_LEN], h: &Header, run: &AccountView) ->
     {
         return Err(DENIED);
     }
-    Ok(r.payer)
+    Ok(Paid { by: r.payer, total: h.exits_total, root: h.exits_root })
+}
+
+/// What L1 found a settlement to pay, and who had it found: that key signed all the calls.
+struct Paid {
+    by: [u8; 32],
+    total: u64,
+    root: Digest,
 }
 
 /// `check` is of a proof, under a key the vault names, that the vault's next batch does what the header says; with `entries`, that it is of entries of the queue
-/// alone.
-fn proved(v: &[u8; VAULT_LEN], h: &Header, check: &AccountView, entries: bool) -> Result<[u8; 32], ProgramError> {
+/// alone. If the header is of a later batch, that it and those before it do, from the vault's state on, and then what all of them pay is the check's to say.
+fn proved(v: &[u8; VAULT_LEN], h: &Header, check: &AccountView, entries: bool) -> Result<Paid, ProgramError> {
     use crate::semvm::{machine::c, settle::{digest, settled}};
     let d = check.try_borrow()?;
     let w = super::semvm::words(&d)?;
     let b = settled(w).ok_or(DENIED)?;
     if digest(&b.vault) != h.instance
         || (entries && b.entries != 1)
-        || b.seq != h.seq
+        || b.seq != rd_u64(v, V_SEQ)
         || ledger_run::wide(&b.pre)[..] != v[V_STATE..V_LAST_BATCH]
         || ledger_run::wide(&b.post) != h.post_state
         || (b.inbox, digest(&b.inbox_chain)) != (h.inbox, h.inbox_chain)
-        || (b.exits_total, b.exits_root(&H)) != (h.exits_total, h.exits_root)
     {
         return Err(DENIED);
     }
-    Ok(digest(&w[c::PAYER..c::KEY].try_into().expect("a key")))
+    let paid = Paid { by: digest(&w[c::PAYER..c::KEY].try_into().expect("a key")), total: b.exits_total, root: b.exits_root(&H) };
+    if h.seq == b.seq && (paid.total, paid.root) != (h.exits_total, h.exits_root) {
+        return Err(DENIED);
+    }
+    Ok(paid)
 }
 
 /// Data: header; then the signatures' instruction and the roster, or in a vault of the stakers what the block's producer signed of it, with which the batch is what they
-/// certified ([`finality::certified`]). Accounts: prover (signer), vault, batch
+/// certified ([`finality::certified`]); and last, where the header is of a later batch than the vault's next, the digests of those before it, in order. Accounts: prover (signer), vault, batch
 /// record, the record of the last entry taken (any account when the batch takes none), that of the first entry left behind (any account when none is),
 /// instructions sysvar, system program; and the run of the batch, or the check of its proof, when the vault names a step ledger.
 /// Whoever has these settles the batch: nobody has a turn that another waits for.
+///
+/// Batches after one another settle at once by one proof of all of them. The last one's header names those before it ([`trail`]), so whoever certified it certified
+/// them, and each keeps its place among the settled ones. What they pay is in one record, at the number of the first.
 #[inline(never)]
 fn settle(id: &Address, a: &mut [AccountView], data: &[u8]) -> ProgramResult {
     let [prover, vault, batch, last, next, sysvar, system, run @ ..] = a else { return Err(BAD) };
@@ -451,25 +464,30 @@ fn settle(id: &Address, a: &mut [AccountView], data: &[u8]) -> ProgramResult {
     let (seq, taken) = (rd_u64(&v, V_SEQ), rd_u64(&v, V_INBOX));
     if &h.instance != vault.address().as_array()
         || h.epoch != c.epoch
-        || h.seq != seq
-        || h.prev_state[..] != v[V_STATE..V_LAST_BATCH]
+        || h.seq < seq
+        || h.seq - seq >= MOST_AT_ONCE as u64
         || h.inbox < taken
         || h.inbox > rd_u64(&v, V_RESOLVED)
     {
         return Err(STATE);
     }
+    let (rest, between) = rest.len().checked_sub(32 * (h.seq - seq) as usize).and_then(|n| rest.split_at_checked(n)).ok_or(BAD)?;
+    let between = between.as_chunks::<32>().0;
+    if between.iter().fold(digest_at(&v, V_LAST_BATCH), |t, d| trail(&H, &t, d)) != h.trail || between.is_empty() && h.prev_state[..] != v[V_STATE..V_LAST_BATCH] {
+        return Err(STATE);
+    }
     let digest = h.digest(&H);
-    let settler = if v[V_ENTRIES] == 1 {
+    let paid = if v[V_ENTRIES] == 1 {
         // Nobody's word: a proof that the batch is of entries alone, and of one at least. What it is of is on this chain, so it publishes nothing.
         let [check] = run else { return Err(BAD) };
-        if !rest.is_empty() || h.zoda != [0; 144] || !check.owned_by(id) {
+        if !rest.is_empty() || !between.is_empty() || h.zoda != [0; 144] || !check.owned_by(id) {
             return Err(BAD);
         }
         proved(&v, &h, check, true)?
     } else {
         if of_stakers(&v) {
             let block = rest.try_into().map_err(|_| BAD)?;
-            if certified_at(&vault.try_borrow()?, seq) != Some(finality::certified(&H, block, &digest)) {
+            if certified_at(&vault.try_borrow()?, h.seq) != Some(finality::certified(&H, block, &digest)) {
                 return Err(DENIED);
             }
         } else {
@@ -477,7 +495,8 @@ fn settle(id: &Address, a: &mut [AccountView], data: &[u8]) -> ProgramResult {
             certified(&c, roster, sysvar, index, &cert_message(&digest))?;
         }
         match (v[V_EXECUTION..V_WINDOW] == [0; 32], run) {
-            (true, []) => *prover.address().as_array(),
+            // Its committee's word is on what this one header says, and that is not what the others pay.
+            (true, []) if between.is_empty() => Paid { by: *prover.address().as_array(), total: h.exits_total, root: h.exits_root },
             (false, [run]) => executed(id, &v, &h, run)?,
             _ => return Err(BAD),
         }
@@ -521,27 +540,29 @@ fn settle(id: &Address, a: &mut [AccountView], data: &[u8]) -> ProgramResult {
         }
         rd_u64(&r, D_SUM)
     };
-    let exited = rd_u64(&v, V_EXITED).checked_add(h.exits_total).ok_or(OVERFLOW)?;
+    let exited = rd_u64(&v, V_EXITED).checked_add(paid.total).ok_or(OVERFLOW)?;
     if exited > sum {
         return Err(ProgramError::InsufficientFunds);
     }
-    // A batch without exits leaves nothing to claim.
-    if h.exits_total != 0 {
+    // Without exits there is nothing to claim.
+    if paid.total != 0 {
         let at = seq.to_le_bytes();
         create_pda_funded(id, prover, batch, &[BATCH_SEED, vault.address().as_ref(), &at], BATCH_LEN, BATCH_LEN)?;
         let mut b = batch.try_borrow_mut()?;
         b[..8].copy_from_slice(BATCH_SEED);
         b[B_DIGEST..B_EXITS].copy_from_slice(&digest);
-        b[B_EXITS..B_SETTLER].copy_from_slice(&h.exits_root);
-        b[B_SETTLER..B_PAYER].copy_from_slice(&settler);
+        b[B_EXITS..B_SETTLER].copy_from_slice(&paid.root);
+        b[B_SETTLER..B_PAYER].copy_from_slice(&paid.by);
         b[B_PAYER..B_LEFT].copy_from_slice(prover.address().as_ref());
-        wr_u64(&mut b, B_LEFT, h.exits_total);
+        wr_u64(&mut b, B_LEFT, paid.total);
     }
     let mut v = vault.try_borrow_mut()?;
     v[V_STATE..V_LAST_BATCH].copy_from_slice(&h.post_state);
-    v[V_LAST_BATCH..V_SEQ].copy_from_slice(&digest);
-    v[settled_at(seq)..settled_at(seq) + 32].copy_from_slice(&digest);
-    wr_u64(&mut v, V_SEQ, seq.checked_add(1).ok_or(OVERFLOW)?);
+    v[V_LAST_BATCH..V_SEQ].copy_from_slice(&trail(&H, &h.trail, &digest));
+    for (n, d) in (seq..).zip(between.iter().chain([&digest])) {
+        v[settled_at(n)..settled_at(n) + 32].copy_from_slice(d);
+    }
+    wr_u64(&mut v, V_SEQ, h.seq.checked_add(1).ok_or(OVERFLOW)?);
     wr_u64(&mut v, V_INBOX, h.inbox);
     v[V_INBOX_CHAIN..V_TAKEN].copy_from_slice(&h.inbox_chain);
     wr_u64(&mut v, V_TAKEN, sum);

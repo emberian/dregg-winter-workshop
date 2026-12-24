@@ -84,6 +84,8 @@ mod names;
 mod outside;
 #[path = "multi_node/producers.rs"]
 mod producers;
+#[path = "multi_node/roots.rs"]
+mod roots;
 #[path = "multi_node/studio.rs"]
 mod studio;
 #[path = "multi_node/seats.rs"]
@@ -400,7 +402,12 @@ impl Net {
         for (i, (to, n)) in want.iter().enumerate() {
             let has = |l1: &SolanaRpcL1Client| l1.balance(to).unwrap();
             if has(&self.l1) == before[i] {
-                let units = self.l1.execute_action(&L1Action::ClaimExit { header: s.header, exits: exits.clone(), index: i });
+                let of = |n: u64| {
+                    let s = self.served(2, n);
+                    Ok((s.header, flows_of(&s.data).unwrap().1))
+                };
+                let Some(all) = self.l1.settled_with(seq, of).unwrap() else { continue };
+                let units = self.l1.execute_action(&L1Action::ClaimExit { first: all.first, index: all.own.start + i, exits: all.exits });
                 println!("  L1 pays {n} lamports: {units:?} units");
             }
             assert_eq!(has(&self.l1), before[i] + n);
@@ -586,7 +593,7 @@ fn a_sealed_order_is_opened_and_paid(n: &Net, events: &Events, alice: &SigningKe
     let seq = n.act(|slot| n.transfer(salt, alice, To::Account(bob), 1_500_000, None, slot));
     assert_eq!((n.shown(&a).lamports, n.shown(&b).lamports), (48_500_000, 8_500_000));
     events.find("the promise of the transfer", |e| matches!(e, WsEvent::PreconfIssued(r) if r.seq == seq && r.promised).then_some(()));
-    let units = events.find("the transfer's batch on L1", |e| if let WsEvent::BatchSettledOnL1 { seq: s, units, .. } = e { (*s == seq).then_some(*units) } else { None });
+    let units = events.find("the transfer's batch on L1", |e| if let WsEvent::BatchSettledOnL1 { first_seq, seq: s, units, .. } = e { (*first_seq..=*s).contains(&seq).then_some(*units) } else { None });
     println!("a transfer: batch {seq}, settled for {units} units");
     let salt = n.salt();
     let e = n.refused("a transfer that Bob signs for Alice", |slot| {
@@ -1411,7 +1418,7 @@ fn a_counter_crosses_and_comes_home() {
     let (exits, accounts) = (flows_of(&s.data).unwrap().1, accounts_of(&s.data).unwrap());
     let [(key, is)] = &accounts[..] else { panic!("one account: {accounts:?}") };
     assert_eq!((key, &is.data, exits.len()), (&at, &c.counted(10), 1));
-    let landed = n.l1.execute_action(&L1Action::LandAccount { header: s.header, exits, index: 0, owner: is.owner, data: is.data.clone() }).unwrap();
+    let landed = n.l1.execute_action(&L1Action::LandAccount { first: s.header.seq, exits, index: 0, owner: is.owner, data: is.data.clone() }).unwrap();
     println!("on Solana: landed for {landed} units, fetched by its program for {}", c.fetch(k));
     c.is_there(k, 10);
 }

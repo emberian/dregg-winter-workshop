@@ -150,15 +150,18 @@ choice! {
         /// Check that a batch's published bytes are the ones its header commits to, all of them. The blob is the [`light::Package`], of `light`
         /// bytes, and then those.
         VerifyBatch { anchor: Hex<{ light::ANCHOR_BYTES }>, light: usize },
-        /// Where the pinned vault, the record of batch `seq` and the shell of `account` are on L1.
+        /// Where the pinned vault, the record with what batch `seq` pays and the shell of `account` are on L1.
         Places { pins: intent::Pins, seq: Option<json::Num>, account: Option<Hex<32>> },
         /// What the pinned vault's account on L1 says. The blob is its data.
         Vault,
         /// What the shell of `account` says. The blob is its data.
         Shell { pins: intent::Pins, account: Hex<32> },
-        /// The numbers of the exits of a batch that pay `to`, each checked against the header, with those L1 has as claimed. The blob is the
-        /// batch's record, empty where there is none.
+        /// The numbers of the exits of a batch that pay `to`, each checked against the header.
         Exits { pins: intent::Pins, of: node::Exits, to: Hex<32> },
+        /// Whether the record of what L1 pays, which is the blob, is of these batches, which it settled at once, and of no more.
+        Whole { of: node::AtOnce },
+        /// Whether exit `index` of batch `seq` is claimed by that record.
+        Claimed { pins: intent::Pins, of: node::AtOnce, seq: json::Num, index: usize },
         /// An unsigned L1 transaction, for [`Call::Review`]. The blob is the vault's data, or the batch's record.
         Deposit { pins: intent::Pins, deposit: node::Deposit, me: Option<Hex<32>> },
         Claim { pins: intent::Pins, claim: node::Claim, me: Option<Hex<32>> },
@@ -259,7 +262,9 @@ pub fn call(request: &[u8], blob: &[u8]) -> Result<Value, String> {
         Call::Places { pins, seq, account } => out(node::places(&pins, seq, account)?),
         Call::Vault => out(node::vault(blob)?),
         Call::Shell { pins, account } => out(node::shell(&account.0, blob, &pins)?),
-        Call::Exits { pins, of, to } => out(of.paying(&pins, &to.0)?.into_iter().map(|index| node::Mine { index, claimed: node::claimed(blob, index) }).collect::<Vec<_>>()),
+        Call::Exits { pins, of, to } => out(of.paying(&pins, &to.0)?),
+        Call::Whole { of } => out(of.is_whole(blob)?),
+        Call::Claimed { pins, of, seq, index } => out(of.is_claimed(&pins, seq.0, index, blob)?),
         Call::Deposit { pins, deposit, me } => out(deposit.transaction(&pins, &asker(me)?, blob)?),
         Call::Claim { pins, claim, me } => out(claim.transaction(&pins, &asker(me)?, blob)?),
         Call::Home { pins, lamports, nonce, me } => out(node::home(&pins, &asker(me)?, lamports, nonce)?),

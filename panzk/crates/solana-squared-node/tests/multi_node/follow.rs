@@ -79,9 +79,9 @@ impl Front {
 // --- A follower ---
 
 /// `solana-squared follow`, which is killed when this is dropped. What it keeps stays in its directory.
-struct Follower {
+pub(super) struct Follower {
     process: Child,
-    url: String,
+    pub(super) url: String,
     log: PathBuf,
 }
 
@@ -97,7 +97,7 @@ impl Drop for Follower {
 
 impl Follower {
     /// It has the manifest from the first of `urls`, the first time.
-    fn of(urls: &[&str], dir: &Path) -> Follower {
+    pub(super) fn of(urls: &[&str], dir: &Path) -> Follower {
         let at = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().to_string();
         std::fs::create_dir_all(dir).unwrap();
         let log = dir.join("log");
@@ -115,13 +115,13 @@ impl Follower {
         std::fs::read_to_string(&self.log).unwrap_or_default()
     }
 
-    fn get(&self, path: &str) -> Result<Value, String> {
+    pub(super) fn get(&self, path: &str) -> Result<Value, String> {
         ask("GET", &format!("{}{path}", self.url), None)
     }
 
     /// Wait until it has the `n` batches that Solana has settled.
     #[track_caller]
-    fn has(&self, n: u64) {
+    pub(super) fn has(&self, n: u64) {
         until("the follower to have what Solana settled", || {
             let s = self.get("/status").unwrap();
             (s["l1_seq"] == n && s["agreed_seq"] == n && s["behind"].is_null()).then_some(())
@@ -136,11 +136,11 @@ impl Follower {
     }
 }
 
-fn account_at(k: &Root) -> String {
+pub(super) fn account_at(k: &Root) -> String {
     format!("/light/account/{}", hex_of(k))
 }
 
-fn key_file(dir: &Path, k: &SigningKey) -> String {
+pub(super) fn key_file(dir: &Path, k: &SigningKey) -> String {
     let path = dir.join(format!("{}.key", hex::encode(&addr(k)[..4])));
     write_secret_0600(&path, &k.to_bytes()).unwrap();
     path.to_string_lossy().into_owned()
@@ -259,7 +259,7 @@ fn a_network_of_proofs_ends_well_without_its_sequencer() {
     let purse = user(90);
     let n = Net::made(
         |o| {
-            o.execution = L1ExecutionKind::L1ZkProof { room: "open".into() };
+            o.execution = L1ExecutionKind::in_room("open");
             (o.pool, o.first_epoch, o.max_seqs, o.ticket_bits) = (false, Some(2), 64, 0);
         },
         |made| {
@@ -327,7 +327,7 @@ fn a_private_note_leaves_a_dead_network_by_its_recovery_code() {
     let sk = secret("drgpool5-spend");
     let owner = Notes { sk, wallet: Wallet::from_seed(&secret("drgpool5-view"), &pool5_pk_prf(&sk)) };
 
-    let n = Net::up(L1ExecutionKind::L1ZkProof { room: "open".into() });
+    let n = Net::up(L1ExecutionKind::in_room("open"));
     let dir = tempfile::tempdir().unwrap();
     let f = Follower::of(&[&n.gateway], &dir.path().join("follower"));
     let alice = user(60);
@@ -385,7 +385,7 @@ fn a_private_note_leaves_a_dead_network_by_its_recovery_code() {
 impl Net {
     /// What the network's light client answers.
     #[track_caller]
-    fn node_says(&self, path: &str) -> Value {
+    pub(super) fn node_says(&self, path: &str) -> Value {
         ask("GET", &format!("{}{path}", self.gateway), None).unwrap()
     }
 }

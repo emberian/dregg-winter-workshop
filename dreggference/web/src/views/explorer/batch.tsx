@@ -30,7 +30,7 @@ function links(chain: Chain, b: Checked, at: BatchAt | undefined) {
 
 function Settlement(p: { chain: Chain; b: Checked; at: BatchAt }) {
   const { chain } = p, s = () => p.at.settled;
-  const [same] = createResource(() => s()?.signature, sig => settledBy(chain, sig, p.b.raw.header_hex));
+  const [same] = createResource(() => s()?.signature, sig => settledBy(chain, sig, p.b.raw.header_hex, p.b.digest));
   const since = (slot: number) => p.at.made_slot === null ? undefined : between(p.at.made_slot, slot, p.at.slot_ms);
   const rows = (part: OnSolana["part"]) => p.at.solana.filter(r => r.part === part && !r.failed), units = (l: OnSolana[]) => l.reduce((n, r) => n + r.units, 0);
   const last = (l: OnSolana[]) => l.reduce((n, r) => Math.max(n, r.slot), 0), after = (slot: number) => { const t = since(slot); return t === undefined ? "" : "+" + lasts(t); };
@@ -43,11 +43,12 @@ function Settlement(p: { chain: Chain; b: Checked; at: BatchAt }) {
           <Step at={after(s().first_slot)} name="Proof written">{size(s().proof_bytes)} in {some(rows("write").length, "transaction")}</Step>
           <Step at={after(last(rows("check")))} name="Proof checked">{round(units(rows("check")))} compute units in {some(rows("check").length, "transaction")}</Step></Show>
         <Show when={s().by === "run"}><Step at={after(last(rows("check")))} name="Run on Solana">Solana ran the batch itself, in {some(rows("check").length, "transaction")}</Step></Show>
+        <Show when={s().seq > s().first}><Step name="Proved together">One proof of the proofs of batches <a href={"#/ledger/" + s().first}>{count(s().first)}</a> to <a href={"#/ledger/" + s().seq}>{count(s().seq)}</a>, which settled at once</Step></Show>
         <Step at={after(s().slot)} name="Settled"><Sent chain={chain} of={s().signature} /> in slot {count(s().slot)}, <When at={seconds(s().at)} />
-          <small class="under"><Switch fallback="Your browser is asking Solana for this transaction…"><Match when={same.error}>Your browser could not ask Solana: {said(same.error)}</Match><Match when={same() === true}>Your browser read it from Solana: it succeeded, and has this batch's header in it.</Match><Match when={same() === false}><span data-tone="bad">Solana does not have this transaction with this header.</span></Match></Switch></small></Step>
+          <small class="under"><Switch fallback="Your browser is asking Solana for this transaction…"><Match when={same.error}>Your browser could not ask Solana: {said(same.error)}</Match><Match when={same() === true}>Your browser read it from Solana: it succeeded, and names this batch.</Match><Match when={same() === false}><span data-tone="bad">Solana does not have this transaction with this batch.</span></Match></Switch></small></Step>
         <Show when={p.at.exits.length}><Step at={paid().length ? after(last(paid().map(x => x.paid as never))) : undefined} name="Paid out">{paid().length} of {some(p.at.exits.length, "withdrawal")}</Step></Show></>}</Show>
     </ol>
-    <Show when={s()}>{s => <Facts of={[["Settled by", <Above chain={chain} of={s().settler} />], ["Cost", `${sol(BigInt(s().fees))} in fees, ${round(s().units)} compute units`],
+    <Show when={s()}>{s => <Facts of={[["Settled by", <Above chain={chain} of={s().settler} />], ["Cost", `${sol(BigInt(s().fees))} in fees, ${round(s().units)} compute units` + (s().seq > s().first ? `, for ${some(s().seq - s().first + 1, "batch", "batches")}` : "")],
       ...(s().key ? [["Proof's key", <><Key of={s().key_digest!} what="the key's digest" />, held at <Above chain={chain} of={s().key!} /></>]] as Fact[] : [])]} />}</Show>
     <Show when={s()?.by === "proof"}><p class="fine">Whoever settles pays for the check. Solana does not record which machine made the proof, and does not need to: a wrong one fails for everybody.</p></Show>
     <Show when={s()?.by === "word"}><p class="fine">This vault took the signatures for it. A vault can check a proof of each batch instead.</p></Show>

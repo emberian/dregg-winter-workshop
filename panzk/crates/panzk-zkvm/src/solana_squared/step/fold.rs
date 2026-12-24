@@ -415,6 +415,9 @@ impl FoldBook {
     }
 
     /// The key under which L1 checks a root, given its room's programs: read off a proof of two batches' proofs, as every key is off a proof of its room.
+    ///
+    /// It is at [`Opening1::EVERYDAY`], the target of the proofs under it. [`Opening1::COMMON`] would be a fifth smaller and say less: it bounds each round by `2^-128`, counts the grinding whole and grants an
+    /// adversary no queries, which is 58 queries at this rate; 80 bits against `2^40` quantum queries are `2^-168` a round with half of the grinding, and 85.
     pub fn root_key(&'static self, keys: &Keys, programs: &Programs) -> Result<Vec<u64>, StepError> {
         let (inst, one, two) = first_two()?;
         Ok(self.prove_l1(&inst, keys, &[&one, &two], Opening1::EVERYDAY, [4; 32])?.key(programs)?)

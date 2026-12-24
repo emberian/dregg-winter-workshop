@@ -11,9 +11,11 @@ use dsig_solana_wire::keccak::HostKeccak256;
 use dsig_solana_wire::ledger_run::{Crossing, wide};
 use dsig_solana_wire::semvm::machine::{self, CHECK_MAGIC, PROGRAM, Refused, c, k};
 use dsig_solana_wire::semvm::settle::{self, DEPOSIT, EXIT};
+use panzk_zkvm::checked;
+use panzk_zkvm::solana_squared::Digest;
 use panzk_zkvm::solana_squared::batch::Place;
 
-use crate::config::{L1ExecutionKind, NetworkManifest};
+use crate::config::NetworkManifest;
 use crate::l1::{execution_name, sealed_key_digest};
 use crate::l1_shown::Shown;
 
@@ -29,27 +31,63 @@ pub struct Words<'a> {
     pub proof: &'a [u64],
 }
 
-/// The batch a proof is to settle.
+/// What a vault takes proofs by: its name, and the digests of its keys.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Takes {
+    name: [u8; 32],
+    keys: Vec<u8>,
+}
+
+impl Takes {
+    pub fn of(m: &NetworkManifest) -> Result<Self, String> {
+        let keys = m.execution.keys()?.concat();
+        if keys.is_empty() { Err("this vault settles by no proof".into()) } else { Ok(Takes { name: execution_name(m)?, keys }) }
+    }
+}
+
+/// The batch a proof is to settle, or the last of some.
 #[derive(Clone, Copy)]
 pub struct Claimed<'a> {
     pub header: &'a Header,
-    /// Where the vault is before it, and how many deposits it has taken in.
+    /// Where the vault is before it, or before the first of them, and how many deposits it has taken in.
     pub place: &'a Place,
+    pub pre: &'a Digest,
     pub inbox: u64,
+    /// What it took in and paid, or all of them.
     pub deposits: &'a [Crossing],
     pub exits: &'a [Crossing],
-    /// What L1 is shown beside the proof, if the batch leaves claims.
+    /// What L1 is shown beside the proof, if any claims are left.
     pub shown: Option<&'a Shown>,
 }
 
-/// Whether the vault of `m` would settle the batch by the proof `w`; why not, if it would not.
-pub fn check(m: &NetworkManifest, w: Words<'_>, of: &Claimed<'_>) -> Result<(), String> {
+/// Whether the vault that takes proofs by `t` would settle `of` by the proof `w`; why not, if it would not. A check is some hundred milliseconds of work: a proof is checked once, and beside whoever
+/// defers its checks ([`checked`]).
+pub fn check(t: &Takes, w: Words<'_>, of: &Claimed<'_>) -> Result<(), String> {
+    let list = |l: &[Crossing]| l.iter().flat_map(Crossing::to_bytes).collect::<Vec<u8>>();
+    let shown = of.shown.map(|s| s.whole(&of.header.instance)).transpose()?;
+    let p = of.place;
+    let at = [&p.epoch.to_le_bytes()[..], &p.seq.to_le_bytes(), &of.inbox.to_le_bytes(), &p.inbox_chain, of.pre].concat();
+    let key = checked::key("a proof for L1", &[
+        &t.name, &t.keys, machine::bytes(w.key), machine::bytes(w.book), machine::bytes(w.proof), &of.header.to_bytes(), &at, &list(of.deposits), &list(of.exits), &[u8::from(shown.is_some())],
+        shown.as_deref().map_or(&[][..], machine::bytes),
+    ]);
+    checked::once(key, || settles(t, w, of, shown.as_deref()), || {
+        let (t, header, place, pre, inbox) = (t.clone(), *of.header, *of.place, *of.pre, of.inbox);
+        let [key, book, proof] = [w.key, w.book, w.proof].map(<[u64]>::to_vec);
+        let [deposits, exits] = [of.deposits, of.exits].map(<[Crossing]>::to_vec);
+        let shown = shown.clone();
+        Box::new(move || {
+            let of = Claimed { header: &header, place: &place, pre: &pre, inbox, deposits: &deposits, exits: &exits, shown: None };
+            settles(&t, Words { key: &key, book: &book, proof: &proof }, &of, shown.as_deref())
+        })
+    })
+}
+
+fn settles(t: &Takes, w: Words<'_>, of: &Claimed<'_>, claims: Option<&[u64]>) -> Result<(), String> {
     let h = HostKeccak256;
-    let L1ExecutionKind::L1ZkProof { room, .. } = &m.execution else { return Err("this vault settles by no proof".into()) };
-    let (_, named) = room.split_once(':').ok_or("the manifest's room does not name its sealed key")?;
-    let named: [u8; 32] = crate::config::decode_hex_exact("execution.room key digest", named)?;
     // The key first: the rest is read as the key says, and an honest one says nothing that takes long.
-    if sealed_key_digest(w.key) != named {
+    let named = sealed_key_digest(w.key);
+    if !t.keys.as_chunks::<32>().0.contains(&named) {
         return Err("a proof under another key than the vault's".into());
     }
     let state = machine::state_words(w.key).ok_or("the vault's key is none")?;
@@ -73,20 +111,20 @@ pub fn check(m: &NetworkManifest, w: Words<'_>, of: &Claimed<'_>) -> Result<(), 
 
     // It proves something; now whether that is this batch, as `CHECK_FLOWS`, `CHECK_SETTLE` and `SETTLE` read it.
     let b = settle::batch(&mut check).ok_or("a check without a statement")?;
-    b.begin(&of.header.instance, of.header.seq, of.inbox, &of.place.inbox_chain);
+    b.begin(&of.header.instance, of.place.seq, of.inbox, &of.place.inbox_chain);
     for (kind, list) in [(DEPOSIT, of.deposits), (EXIT, of.exits)] {
         let told: Vec<u8> = list.iter().flat_map(Crossing::to_bytes).collect();
         b.flows(&h, kind, &told).map_err(refused)?;
     }
     let key: [u64; 4] = std::array::from_fn(|i| u64::from_le_bytes(named[8 * i..8 * i + 8].try_into().expect("8 bytes")));
-    let claims = of.shown.map(|s| s.whole(&of.header.instance)).transpose()?;
-    let head = claims.as_deref().map(|c| claim_run::head(machine::bytes(c)).ok_or("an account of claims shorter than its head")).transpose()?;
-    b.is_whole(&h, &execution_name(m)?, &key, &named, head).map_err(refused)?;
+    let head = claims.map(|c| claim_run::head(machine::bytes(c)).ok_or("an account of claims shorter than its head")).transpose()?;
+    b.is_whole(&h, &t.name, &key, &t.keys, head).map_err(refused)?;
     let x = of.header;
-    if wide(&b.pre) != x.prev_state
+    let alone = x.seq == of.place.seq;
+    if wide(&b.pre) != *of.pre
         || wide(&b.post) != x.post_state
         || (b.inbox, settle::digest(&b.inbox_chain)) != (x.inbox, x.inbox_chain)
-        || (b.exits_total, b.exits_root(&h)) != (x.exits_total, x.exits_root)
+        || alone && (x.prev_state, b.exits_total, b.exits_root(&h)) != (*of.pre, x.exits_total, x.exits_root)
     {
         return Err("a proof of another batch".into());
     }

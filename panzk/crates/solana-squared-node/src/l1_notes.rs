@@ -28,13 +28,8 @@ pub struct NoteOut<'a> {
 
 /// What the vault of `m` is shown of its ledger's name (`dsig_solana_wire::ledger_name::instance`).
 fn named(m: &NetworkManifest) -> Result<Vec<u8>, String> {
-    let keys = match &m.execution {
-        crate::config::L1ExecutionKind::L1ZkProof { room } => {
-            let digest = room.split_once(':').ok_or("a manifest that does not name its sealed key")?.1;
-            [&[1][..], &crate::config::decode_hex_exact::<32>("execution.room key digest", digest)?].concat()
-        }
-        _ => vec![0],
-    };
+    let keys = m.execution.keys()?;
+    let keys = [&[keys.len() as u8][..], keys.as_flattened()].concat();
     let parts = m.step_chain()?.shown(&panzk_zkvm::solana_squared::evidence::World::default()).ok_or("a ledger of programs that are not here")?;
     Ok([keys, parts].concat())
 }

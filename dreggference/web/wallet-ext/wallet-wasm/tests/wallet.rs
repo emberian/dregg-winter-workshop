@@ -384,7 +384,7 @@ fn package(word_vars: u8) -> (Handoff, Package) {
     let plan = TensorZodaPlan::for_word_table(word_vars as usize, 2, ZodaSecurityTarget::Das128).unwrap();
     let words: Vec<GF2_64> = (0..1u64 << word_vars).map(|i| GF2_64(i.wrapping_mul(0x9e37_79b9_7f4a_7c15))).collect();
     let (com, state) = commit_zoda(&plan, &words).unwrap();
-    let header = Header { instance: [8; 32], epoch: 2, seq: 41, prev_state: [1; 50], post_state: [2; 50], zoda: com.to_bytes(), inbox: 3, inbox_chain: [4; 32], exits_root: [5; 32], exits_total: 6, tip: dsig_solana_wire::samasika::Tip::GENESIS };
+    let header = Header { instance: [8; 32], epoch: 2, seq: 41, prev_state: [1; 50], post_state: [2; 50], zoda: com.to_bytes(), inbox: 3, inbox_chain: [4; 32], exits_root: [5; 32], exits_total: 6, tip: dsig_solana_wire::samasika::Tip::GENESIS, trail: [7; 32] };
     let published = digest50(b"solana-squared.published/v1", &[b"the batch"]);
     let mut t = BinTranscript::new(b"solana-squared/availability/v1");
     t.absorb_header(b"header", &header.to_bytes());
@@ -483,34 +483,66 @@ fn an_account_is_taken_under_a_certified_header() {
 /// What a batch pays is the header's, and a claim is read by the wallet as any page's transaction is.
 #[test]
 fn own_l1_transactions_are_read_like_anybodys() {
-    use dsig_solana_wire::bridge_vault::{B_CLAIMED, B_PAYER, BATCH_LEN, VAULT_SPACE, exit_leaf, exit_node};
+    use dsig_solana_wire::bridge_vault::{B_CLAIMED, B_DIGEST, B_EXITS, B_PAYER, B_SETTLER, BATCH_LEN, VAULT_SPACE, exit_leaf, exit_node};
     use dsig_solana_wire::ledger_run::Crossing;
     let me = me();
     let to = [0x42; 32];
     let exits = json!([{ "to": hex(&[7; 32]), "lamports": "5", "kind": "0", "data": hex(&[0; 32]) }, { "to": hex(&to), "lamports": "30000000", "kind": "0", "data": hex(&[0; 32]) }]);
-    let leaf = |i: u32, a: [u8; 32], n| exit_leaf(&H, &[8; 32], 41, i, &Crossing::value(short(&[&a[..], &[0; 18]].concat()), n));
-    let mut level = vec![[0u8; 32]; 256];
-    (level[0], level[1]) = (leaf(0, [7; 32], 5), leaf(1, to, 30_000_000));
-    while level.len() > 1 {
-        level = level.chunks(2).map(|c| exit_node(&H, &c[0], &c[1])).collect();
-    }
-    let header = Header { exits_root: level[0], ..package(8).1.header };
+    let root = |first: u64, exits: &[([u8; 32], u64)]| {
+        let mut level = vec![[0u8; 32]; 256];
+        for (i, (a, n)) in exits.iter().enumerate() {
+            level[i] = exit_leaf(&H, &[8; 32], first, i as u32, &Crossing::value(short(&[&a[..], &[0; 18]].concat()), *n));
+        }
+        while level.len() > 1 {
+            level = level.chunks(2).map(|c| exit_node(&H, &c[0], &c[1])).collect();
+        }
+        level[0]
+    };
+    let header = Header { exits_root: root(41, &[([7; 32], 5), (to, 30_000_000)]), ..package(8).1.header };
     let of = json!({ "header": hex(&header.to_bytes()), "exits": exits });
-    let mut record = vec![0u8; BATCH_LEN];
-    record[B_PAYER..B_PAYER + 32].fill(0x55);
     let ask_ = |v: Value, blob: &[u8]| call(v.to_string().as_bytes(), blob).map(|v| serde_json::from_str::<Value>(&v.to_string()).unwrap());
-    let paying = |of: &Value, record: &[u8]| ask_(json!({ "exits": { "pins": pins(), "of": of, "to": hex(&to) } }), record);
-    assert_eq!(paying(&of, &record).unwrap(), json!([{ "index": 1, "claimed": false }]));
-    assert_eq!(paying(&of, &[]).unwrap()[0]["claimed"], true, "a record that is closed has nothing left");
+    let paying = |of: &Value| ask_(json!({ "exits": { "pins": pins(), "of": of, "to": hex(&to) } }), &[]);
+    assert_eq!(paying(&of).unwrap(), json!([1]));
     let mut more = of.clone();
     more["exits"][1]["lamports"] = json!("30000001");
-    assert!(paying(&more, &record).unwrap_err().contains("not the ones"));
-    let claim = |record: &[u8]| ask_(json!({ "claim": { "pins": pins(), "claim": { "of": of, "index": 1, "blockhash": hex(&[9; 32]) } } }), record);
-    let tx = claim(&record).unwrap();
+    assert!(paying(&more).unwrap_err().contains("not the ones"));
+
+    // The record of a settlement: the digest of the last header, and the root over what all its batches pay.
+    let record_of = |last: &Header, root: &[u8; 32]| {
+        let mut record = vec![0u8; BATCH_LEN];
+        record[B_DIGEST..B_EXITS].copy_from_slice(&last.digest(&H));
+        record[B_EXITS..B_SETTLER].copy_from_slice(root);
+        record[B_PAYER..B_PAYER + 32].fill(0x55);
+        record
+    };
+    let mut record = record_of(&header, &header.exits_root);
+    let claim = |of: &[&Value], seq: u64, record: &[u8]| ask_(json!({ "claim": { "pins": pins(), "claim": { "of": { "of": of }, "seq": seq.to_string(), "index": 1, "blockhash": hex(&[9; 32]) } } }), record);
+    let claimed = |of: &[&Value], seq: u64, record: &[u8]| ask_(json!({ "claimed": { "pins": pins(), "of": { "of": of }, "seq": seq.to_string(), "index": 1 } }), record);
+    let tx = claim(&[&of], 41, &record).unwrap();
     let r = review(&json!({ "transaction": { "transaction": tx } }));
     assert!(text_of(&r).contains("Claim an exit: 0.03 SOL to") && text_of(&r).contains("exit 1 of batch 41"), "{r}");
+    assert_eq!(claimed(&[&of], 41, &record).unwrap(), json!(false));
     record[B_CLAIMED] = 2;
-    assert!(claim(&record).unwrap_err().contains("claimed already"));
+    assert_eq!(claimed(&[&of], 41, &record).unwrap(), json!(true));
+    assert!(claim(&[&of], 41, &record).unwrap_err().contains("claimed already"));
+
+    // Two batches that settled at once. What the second pays is numbered after what the first does, all of it from the first batch's number on.
+    let next = Header { seq: 42, trail: header.leaves(&H), exits_root: root(42, &[(to, 1_000_000), (to, 2_000_000)]), ..header };
+    let pays = |n: &str| json!({ "to": hex(&to), "lamports": n, "kind": "0", "data": hex(&[0; 32]) });
+    let after = json!({ "header": hex(&next.to_bytes()), "exits": [pays("1000000"), pays("2000000")] });
+    let all = root(41, &[([7; 32], 5), (to, 30_000_000), (to, 1_000_000), (to, 2_000_000)]);
+    let mut record = record_of(&next, &all);
+    let whole = |of: &[&Value], record: &[u8]| ask_(json!({ "whole": { "of": { "of": of } } }), record).unwrap();
+    assert_eq!((whole(&[&of], &record), whole(&[&of, &after], &record)), (json!(false), json!(true)));
+    let r = review(&json!({ "transaction": { "transaction": claim(&[&of, &after], 42, &record).unwrap() } }));
+    assert!(text_of(&r).contains("0.002 SOL") && text_of(&r).contains("exit 3 of batch 41"), "{r}");
+    assert!(claim(&[&of], 41, &record).unwrap_err().contains("not the batches"));
+    assert!(claim(&[&after], 42, &record).unwrap_err().contains("not the ones that Solana has"));
+    let other = Header { trail: [3; 32], ..next };
+    let off = json!({ "header": hex(&other.to_bytes()), "exits": after["exits"] });
+    assert!(claim(&[&of, &off], 42, &record_of(&other, &all)).unwrap_err().contains("not the batches"));
+    record[B_CLAIMED] = 8;
+    assert_eq!((claimed(&[&of, &after], 41, &record).unwrap(), claimed(&[&of, &after], 42, &record).unwrap()), (json!(false), json!(true)));
 
     let mut vault = vec![0u8; VAULT_SPACE];
     vault[..8].copy_from_slice(b"SSQVAULT");

@@ -51,7 +51,8 @@ pub struct L1VaultSnapshot {
     pub rent_exempt_minimum: u64,
     pub roster: BridgeHandoffWire,
     pub state: Vec<u8>, // 50-byte Digest
-    pub last_batch: [u8; 32],
+    /// The batches that it settled ([`vault::trail`]).
+    pub trail: [u8; 32],
     pub seq: u64,
     /// The digests of the last settled batches that the vault keeps, up to that of `seq - 1`.
     pub settled: Vec<[u8; 32]>,
@@ -193,8 +194,19 @@ impl L1VaultSnapshot {
             seq: self.seq,
             inbox_chain: self.inbox_chain,
             tip,
+            trail: self.trail,
         })
     }
+}
+
+/// Batches that L1 settled at once, and what all of them pay, in order.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Payout {
+    pub first: u64,
+    pub last: u64,
+    pub exits: Vec<Exit>,
+    /// Which of them the batch pays that was asked for.
+    pub own: std::ops::Range<usize>,
 }
 
 /// A staker in L1's table.
@@ -310,8 +322,11 @@ pub enum L1Action {
     },
     /// Trustless L1 proof check (`seal_vk` if needed + `CHECK_OPEN`/`WRITE`/`CRANK`/`FLOWS`/`SETTLE`) + `SETTLE`.
     SettleTrustlessProof {
+        /// Of the last batch that it settles.
         header: Header,
         cert: Warrant,
+        /// The digests of the batches before it that settle with it, in order: the proof is a root over them all, and what they took in and paid and the claims are of all of them.
+        between: Vec<[u8; 32]>,
         vk_words: Vec<u64>,
         /// The rows of the circuits the key runs over.
         book_words: Vec<u64>,
@@ -344,16 +359,16 @@ pub enum L1Action {
     /// Close what an attempt that was stopped after its batch settled left on L1: the account of its work, and the records of deposits taken in. Only when this
     /// payer has no settlement to go on with, whose work the account may be.
     Tidy,
-    /// Claim exit `index` from a settled batch (`CLAIM`).
+    /// Claim exit `index` of those that L1 settled at once from batch `first` on (`CLAIM`): most often that one's alone ([`VaultClient::settled_with`]).
     ClaimExit {
-        header: Header,
+        first: u64,
         exits: Vec<Exit>,
         index: usize,
     },
     /// Land exit `index` of a settled batch, an account, at its address on L1 with the owner and the bytes it went home with, which its program can then fetch
     /// (`crossing::LAND`). One that found its place below taken is landed the same way by the exit that gives it back, and L1 has its bytes.
     LandAccount {
-        header: Header,
+        first: u64,
         exits: Vec<Exit>,
         index: usize,
         owner: Address,
@@ -539,20 +554,14 @@ pub fn room_name(room: &str) -> &str {
 }
 
 /// What the vault is opened with as `V_EXECUTION`: zero for one that takes its committee's word, the step ledger's name for one that
-/// runs batches, and the name of that and the room's sealed key for one that checks proofs. A proving vault is named by its key, so
-/// its manifest's `room` is `<room>:<the key's digest in hex>` ([`sealed_key_digest`]).
+/// runs batches, and the name of that and of the sealed keys that it takes proofs under for one that checks proofs ([`L1ExecutionKind::keys`]). A proving vault is named by its keys, so
+/// its manifest has their digests ([`sealed_key_digest`]).
 pub fn execution_name(manifest: &NetworkManifest) -> Result<[u8; 32], String> {
     let instance = manifest.step_chain()?.instance();
     match &manifest.execution {
         L1ExecutionKind::CommitteeFastPath => Ok([0; 32]),
         L1ExecutionKind::StepLedgerRun => Ok(wide(&instance)[..32].try_into().expect("32 bytes")),
-        L1ExecutionKind::L1ZkProof { room, .. } => {
-            let (_, digest) = room.split_once(':').ok_or_else(|| {
-                format!("execution.room {room:?} does not name its sealed key: write `<room>:<64 hex digits of the key's Keccak-256 digest>`")
-            })?;
-            let digest = crate::config::decode_hex_exact::<32>("execution.room key digest", digest)?;
-            Ok(settle::name(&HostKeccak256, &instance, &digest))
-        }
+        of @ L1ExecutionKind::L1ZkProof { .. } => Ok(settle::name(&HostKeccak256, &instance, of.keys()?.as_flattened())),
     }
 }
 
@@ -817,6 +826,8 @@ pub struct VaultClient<R> {
     operator: Option<Arc<Keypair>>,
     /// [`NetworkManifest::sealer`].
     sealer: Option<Pubkey>,
+    /// The digests of the keys that the vault takes proofs under, one after another.
+    proven_by: Vec<u8>,
     /// Keys of proofs that are sealed, by digest. Held while one is written, so that it is written once.
     keys: Mutex<BTreeMap<[u8; 32], Pubkey>>,
 }
@@ -846,6 +857,7 @@ impl<R: L1Rpc> VaultClient<R> {
             payer,
             operator,
             sealer: manifest.sealer()?.map(Pubkey::new_from_array),
+            proven_by: manifest.execution.keys().unwrap_or_default().concat(),
             keys: Mutex::new(BTreeMap::new()),
         })
     }
@@ -1091,6 +1103,13 @@ impl<R: L1Rpc> VaultClient<R> {
         Ok(self.try_send(instructions, by, units)?)
     }
 
+    /// A transaction that pays each of `to` so many lamports.
+    pub(crate) fn payment(&self, to: &[(Address, u64)]) -> Result<VersionedTransaction, String> {
+        let by = self.payer()?;
+        let all: Vec<Instruction> = to.iter().map(|(k, n)| solana_system_interface::instruction::transfer(&by.pubkey(), &Pubkey::new_from_array(*k), *n)).collect();
+        signed_tx(&all, &[by], CALL_UNITS, self.rpc.latest_blockhash()?)
+    }
+
     fn try_send(&self, instructions: &[Instruction], by: &[&Keypair], units: u32) -> Result<u64, Unlanded> {
         let blockhash = self.rpc.latest_blockhash().map_err(Unlanded::Unanswered)?;
         self.rpc.submit(&signed_tx(instructions, by, units, blockhash).map_err(Unlanded::Refused)?)
@@ -1279,7 +1298,35 @@ impl<R: L1Rpc> VaultClient<R> {
         Ok(account)
     }
 
-    /// Which of the `n` exits of batch `seq` nobody has claimed. L1 closes a batch's record when all are.
+    /// The batches that L1 settled at once with batch `seq`, and what they all pay, while any of that is still to be claimed: L1 closes the record when it is not. `batch` gives a batch's header and
+    /// what it pays. The record is at the number of the first of them, and has the digest of the last one's header.
+    pub fn settled_with(&self, seq: u64, mut batch: impl FnMut(u64) -> Result<(Header, Vec<Exit>), String>) -> Result<Option<Payout>, String> {
+        let from = seq.saturating_sub(vault::MOST_AT_ONCE as u64 - 1);
+        let records: Vec<Pubkey> = (from..=seq).rev().map(|n| self.record(vault::BATCH_SEED, n)).collect();
+        // In one slot: a node that is behind has no record yet of a batch that another says is settled.
+        let mut read = self.rpc.accounts(&[&[self.vault()][..], &records].concat())?.into_iter();
+        let next = u64_at(&self.of_vault(read.next().flatten())?, vault::V_SEQ)?;
+        if next <= seq {
+            return Err(format!("batch {seq} is not settled"));
+        }
+        // No two have a batch in common, so it is the last of those at or before it, or none.
+        let Some((first, record)) = (from..=seq).rev().zip(read).find_map(|(n, a)| Some((n, a.map(|a| a.data).filter(|r| r.len() == vault::BATCH_LEN)?))) else { return Ok(None) };
+        let mut all = Payout { first, last: first, exits: vec![], own: 0..0 };
+        for n in first..next.min(first + vault::MOST_AT_ONCE as u64) {
+            let (header, exits) = batch(n)?;
+            if n == seq {
+                all.own = all.exits.len()..all.exits.len() + exits.len();
+            }
+            all.exits.extend(exits);
+            if header.digest(&HostKeccak256)[..] == record[vault::B_DIGEST..vault::B_EXITS] {
+                all.last = n;
+                return if all.exits.len() > vault::MAX_EXITS { Err("more exits than a settlement has".into()) } else { Ok((n >= seq).then_some(all)) };
+            }
+        }
+        Err(format!("L1 settled batch {first} with another one than these"))
+    }
+
+    /// Which of the `n` exits that L1 settled at once from batch `seq` on nobody has claimed. L1 closes their record when all are.
     pub fn unclaimed(&self, seq: u64, n: usize) -> Result<Vec<usize>, String> {
         // In one slot: a node that is behind has no record yet of a batch that another says is settled.
         let mut read = self.rpc.accounts(&[self.vault(), self.record(vault::BATCH_SEED, seq)])?.into_iter();
@@ -1296,7 +1343,7 @@ impl<R: L1Rpc> VaultClient<R> {
         bytes_at(&held.ok_or("no account is away there")?, crossing::S_KEY)
     }
 
-    fn land(&self, header: &Header, exits: &[Exit], index: usize, owner: &Address, data: &[u8]) -> Result<u64, String> {
+    fn land(&self, first: u64, exits: &[Exit], index: usize, owner: &Address, data: &[u8]) -> Result<u64, String> {
         let payer = self.payer()?;
         let exit = exits.get(index).ok_or("no exit of that number")?;
         if exits.len() > vault::MAX_EXITS {
@@ -1310,14 +1357,14 @@ impl<R: L1Rpc> VaultClient<R> {
                 (Pubkey::new_from_array(key), Pubkey::new_from_array(exit.recipient))
             }
         };
-        let batch = self.record(vault::BATCH_SEED, header.seq);
+        let batch = self.record(vault::BATCH_SEED, first);
         let record = self.rpc.data_prefix(&batch, vault::BATCH_LEN)?.ok_or("the batch is not settled, or all it pays is claimed")?;
         let paid = Pubkey::new_from_array(bytes_at(&record, vault::B_PAYER)?);
         let send = |from: Pubkey, brings: Vec<u8>| {
             // The record that the accounts of its owner cross, which one made below needs.
             let mover = self.pda(&[crossing::MOVER_SEED, &self.vault_address, owner]);
             let accounts = vec![signer(payer), rw(self.vault()), rw(batch), rw(paid), rw(key), rw(shell), ro(SYSTEM), ro(from), ro(mover)];
-            let data = [&[crossing::LAND][..], &claim_data(header, exits, index), &brings].concat();
+            let data = [&[crossing::LAND][..], &claim_data(&self.vault_address, first, exits, index), &brings].concat();
             self.send(&[self.ix(accounts, data)], &[payer], CALL_UNITS)
         };
         if exit.kind != ledger_run::ACCOUNT {
@@ -1548,7 +1595,7 @@ impl<R: L1Rpc> L1Adapter for VaultClient<R> {
             rent_exempt_minimum: self.rpc.rent_exempt_minimum(vault::VAULT_SPACE)?,
             roster: BridgeHandoffWire::from_handoff(&Handoff::from_body(self.vault_address, &bytes_at(&v, vault::V_COMMITTEE)?)),
             state: v[vault::V_STATE..vault::V_LAST_BATCH].to_vec(),
-            last_batch: bytes_at(&v, vault::V_LAST_BATCH)?,
+            trail: bytes_at(&v, vault::V_LAST_BATCH)?,
             seq,
             settled: (seq.saturating_sub(vault::HISTORY as u64)..seq).filter_map(|s| vault::settled_digest(&v, s)).collect(),
             deposits_total_count: total,
@@ -1616,8 +1663,8 @@ impl<R: L1Rpc> L1Adapter for VaultClient<R> {
             }
             L1Action::Remeasure => self.send(&[self.ix(vec![rw(self.vault())], vec![vault::CERTIFY])], &[self.payer()?], CALL_UNITS),
             L1Action::SettleBatch { header, cert } => self.settle(header, cert, Work::Vouched, false),
-            L1Action::SettleTrustlessProof { header, cert, vk_words, book_words, proof_words, deposits, exits, shown, keep } => {
-                self.settle(header, cert, Work::Check(Check { vk_words, book_words, proof_words, flows: [deposits, exits], shown: shown.as_ref() }), *keep)
+            L1Action::SettleTrustlessProof { header, cert, between, vk_words, book_words, proof_words, deposits, exits, shown, keep } => {
+                self.settle(header, cert, Work::Check(Check { between, vk_words, book_words, proof_words, flows: [deposits, exits], shown: shown.as_ref() }), *keep)
             }
             #[cfg(feature = "last-proof")]
             L1Action::SettleLastProof { header, cert, proof, deposits, exits } => {
@@ -1627,15 +1674,15 @@ impl<R: L1Rpc> L1Adapter for VaultClient<R> {
                 self.settle(header, cert, Work::Run(Steps { opening, packed: pack_items(items) }), false)
             }
             L1Action::Tidy => self.tidy(),
-            L1Action::ClaimExit { header, exits, index } => {
+            L1Action::ClaimExit { first, exits, index } => {
                 let payer = self.payer()?;
                 let exit = exits.get(*index).ok_or("no exit of that number")?;
                 if exits.len() > vault::MAX_EXITS {
                     return Err("more exits than a batch has".into());
                 }
-                let data = [&[vault::CLAIM][..], &claim_data(header, exits, *index)].concat();
+                let data = [&[vault::CLAIM][..], &claim_data(&self.vault_address, *first, exits, *index)].concat();
                 // One addressed to the batch's settler is paid to the key that the batch's record has.
-                let record = self.record(vault::BATCH_SEED, header.seq);
+                let record = self.record(vault::BATCH_SEED, *first);
                 let batch = self.rpc.data_prefix(&record, vault::BATCH_LEN)?.ok_or("the batch is not settled, or all it pays is claimed")?;
                 let to = vault::paid_to(batch.as_slice().try_into().map_err(|_| "not a batch's record")?, &exit.recipient);
                 let (recipient, paid) = (Pubkey::new_from_array(to), Pubkey::new_from_array(bytes_at(&batch, vault::B_PAYER)?));
@@ -1644,7 +1691,7 @@ impl<R: L1Rpc> L1Adapter for VaultClient<R> {
                 // has enough ([`crate::ops::pay_exits`]).
                 self.send(&[self.ix(accounts, data)], &[payer], CALL_UNITS)
             }
-            L1Action::LandAccount { header, exits, index, owner, data } => self.land(header, exits, *index, owner, data),
+            L1Action::LandAccount { first, exits, index, owner, data } => self.land(*first, exits, *index, owner, data),
             L1Action::LandEscaped { account, escape_data, owner, data } => self.land_escaped(account, escape_data, owner, data),
             L1Action::FetchToken { account } => self.fetch_token(account),
             L1Action::Slash { staker, evidence } => self.slash(staker, evidence),
@@ -1752,7 +1799,7 @@ impl<R: L1Rpc> L1Adapter for VaultClient<R> {
 
 #[path = "l1_settle.rs"]
 mod settling;
-pub use settling::word_fits;
+pub use settling::{most_at_once, word_fits};
 use settling::{Check, Steps, Work};
 
 #[path = "l1_below.rs"]
@@ -1793,9 +1840,9 @@ const ASK_AFTER: Duration = Duration::from_secs(20);
 /// How long an account's least balance is taken to be what it was: the price of a byte changes a few times a year.
 const RENT_FOR: Duration = Duration::from_secs(600);
 
-/// Bytes that the account of a proof's check has rent for at most: it is 383,512 long for the public vault's batches, whose proofs are 238,000 bytes and the check's own state 139,792, and one that stays has
-/// room for a longer proof.
-pub const MOST_CHECK: usize = 400 << 10;
+/// Bytes that the account of a proof's check has rent for at most: the check's own state is 139,792, a full batch's proof 238,000 and a root's, which is as long whatever is under it, 393,000. One that
+/// stays has room for a longer proof, which makes 552,960 for a root.
+pub const MOST_CHECK: usize = 560 << 10;
 /// Fees of some batches in a row: one has cost 1,750,000 lamports at most.
 const SETTLING_FEES: u64 = 20_000_000;
 
@@ -1850,7 +1897,7 @@ fn ran_and_failed(e: &str) -> bool {
     ["(-32002)", "(-32003)", "(-32602)"].iter().any(|code| e.ends_with(code)) && !not_seen(e)
 }
 
-fn landed_before(e: &str) -> bool {
+pub(crate) fn landed_before(e: &str) -> bool {
     e.contains("AlreadyProcessed") || e.contains("already been processed")
 }
 
@@ -2178,7 +2225,7 @@ pub use litesvm_backend::{InMemoryLiteSvmL1, LiteSvmRpc, LiteSvmRpcServer, RpcSe
 
 #[cfg(all(test, feature = "litesvm-backend"))]
 #[path = "l1_tests.rs"]
-mod tests;
+pub(crate) mod tests;
 
 #[cfg(test)]
 #[path = "l1_http_tests.rs"]

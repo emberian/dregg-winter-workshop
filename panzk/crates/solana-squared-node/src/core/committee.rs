@@ -11,6 +11,7 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
+use dsig_solana_wire::keccak::HostKeccak256;
 use dsig_solana_wire::bridge_vault::Handoff;
 use ed25519_dalek::{Signer as _, SigningKey};
 use panzk_zkvm::checked;
@@ -264,14 +265,14 @@ impl Seat {
         let (Some(t), Some(l1), Some(closed)) = (&c.terms, &c.l1, &mut self.closed) else { return Ok(None) };
         let now = *t.last();
         let seq = l1.seq.checked_sub(1).ok_or("an epoch without a batch")?;
-        let own = self.said.committee_header_sigs.get(&seq).map(|h| digest_of(&Header::from_bytes(&h.0)));
-        match own.or_else(|| c.digest_at(seq)) {
-            Some(d) if d == l1.last_batch => {}
+        let own = self.said.committee_header_sigs.get(&seq).map(|h| Header::from_bytes(&h.0));
+        match own.or_else(|| c.header_at(seq)) {
+            Some(h) if h.leaves(&HostKeccak256) == l1.trail => {}
             Some(_) => return Err(format!("L1 says that another batch settled at {seq} than the one this committee certified")),
             None => return Ok(None),
         }
         let secret = if now.epoch == 0 { self.first_secret.clone() } else { secret_file(&c.dir, now.epoch) };
-        let above = Above { roster: now, seq: l1.seq, last_batch: l1.last_batch };
+        let above = Above { roster: now, seq: l1.seq, trail: l1.trail };
         let signature = handover::sign(closed, &now, &next, &above, &self.said, &secret, &self.key)?;
         // Nothing of the epoch is to be said any more.
         if let Some(mut m) = self.members.remove(&now.epoch) {

@@ -119,7 +119,7 @@ impl Net {
         if checked {
             discharge(&World::default(), &self.chain, b.claims(), &ClaimBundle { proofs, pq: None })?;
         }
-        let place = Place { instance: self.vault, epoch: 0, seq: self.line.len() as u64, inbox_chain: [0; 32], tip: Tip::GENESIS };
+        let place = Place { instance: self.vault, epoch: 0, seq: self.line.len() as u64, inbox_chain: [0; 32], tip: Tip::GENESIS, trail: [0; 32] };
         let header = header_of(&place, 0, &self.ledger.commitment(), &b.ledger().commitment(), &[], &[], [0; 144]).map_err(why)?;
         next.ledger = b.ledger().clone();
         let slot = self.last().slot + 5;

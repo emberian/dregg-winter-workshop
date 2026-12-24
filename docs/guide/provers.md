@@ -60,6 +60,24 @@ The sequencer checks a proof as the committee and Solana do. The worst that a pr
 
 A batch of a vault that takes proofs has two to be made: one that the committee checks before it signs, and one for Solana. The sequencer lends both at once, so two provers make them side by side, and the batch settles sooner by the shorter of the two. One prover makes them one after the other, and does not wait for the certificate between them.
 
+## When more batches come than Solana takes one by one
+
+A settlement costs the same whatever is in it, and Solana takes one after another. So while batches wait, provers make one proof of many:
+
+| Job | What it is | Work, by that of the proof of one batch for Solana |
+|---|---|---|
+| a batch to be folded | a proof of one batch, in a form that another proof can check | 2 |
+| a fold | one proof of two such proofs, whose batches follow one another. It has the same form, so it is folded again | 8 |
+| a root | the same as a fold, in the form that Solana checks | 16 |
+
+A root settles all the batches under it, 64 at most, with 256 exits between them, by one transaction and the certificate of the last. The headers name the batches before them, so that certificate is of all.
+
+The sequencer decides by itself, and there is nothing to set. It measures how long a settlement and each kind of proof take. A batch is proved alone if Solana would come to it before it could be under a root, and is folded otherwise. A root is begun when Solana will need it by the time it is made, over the first two proofs that there are then, so that it has as many batches under it as could be folded until that moment. When Solana would wait and nothing is ready, the next batch is proved alone after all: a prover that takes a fold and does nothing holds up the others for its lease, which is twice as long as such a fold has taken here, and for 30 seconds at least.
+
+Any two neighbours can be folded, so provers who know nothing of each other work side by side, and a batch that is late keeps back nobody but itself. A job has all that a fold needs: the two proofs and what they say, about a megabyte. The sequencer checks a fold as it checks any proof.
+
+A network takes roots if its vault was opened with their key, which `keygen --execution l1-proof` does since 24 December 2026. The vault's name has its keys in it, so an older one never does, and settles batch after batch as before.
+
 A job holds the batch before it is published. The answers are not encrypted by this protocol, so an operator who takes provers from outside puts TLS or an SSH tunnel in front of the sequencer.
 
 ## The requests
@@ -73,4 +91,6 @@ Both are signed by the prover's key for one vault, method, target, body and time
 
 ## Getting paid
 
-An exit addressed to the 32 bytes `SSQ exit to whoever settled this` goes to the key that carried the check of the batch on Solana, whoever signs the settlement (`SettlerPay.settler_is_who_carried`). Anybody can pay for a batch that way. No node makes that exit by itself, and the sequencer has no price for a proof.
+The operator pays every prover outside in SOL, one it named and a stranger alike, at the address that the prover's key is: `prover_lamports` in `sequencer.toml` for the proof by which a batch settles alone, and as many times that for another as the table above says (a proof for the committee is 2). `keygen` writes 10,000. A proof earns when the sequencer accepts it, whatever becomes of its batch, and of two provers with one job the first to bring it, so a stranger whose batch one of the network's own took too may have worked for nothing. From 0.001 SOL on it is paid within half a minute. What is owed is on the sequencer's disk before that, and a payment that an outage interrupts is neither lost nor made twice.
+
+An exit addressed to the 32 bytes `SSQ exit to whoever settled this` goes to the key that carried the check of the batch on Solana, whoever signs the settlement (`SettlerPay.settler_is_who_carried`). Anybody can pay for a batch that way. No node makes that exit by itself.

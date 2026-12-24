@@ -193,10 +193,10 @@ fn there_and_back(born: bool, over: i64) {
     let batch = l.record(l1::BATCH_SEED, h.seq);
     let paid = l.paid_for(batch, l1::B_PAYER);
     let accounts = vec![payer.clone(), rw(l.vault), rw(batch), rw(paid), rw(k), rw(shell), ro(system), ro(system), ro(mover)];
-    let old = [&[cross::LAND][..], &claim_data(&h, &above, 0), owner.as_ref(), &[0], &data].concat();
+    let old = [&[cross::LAND][..], &claim_data(&h.instance, h.seq, &above, 0), owner.as_ref(), &[0], &data].concat();
     let ix = l.ix(accounts.clone(), old);
     assert_eq!(error_of(l.send(&[ix], false)), "InstructionError(0, MissingRequiredSignature)", "what it left with is not what it is");
-    let ix = l.ix(accounts, [&[cross::LAND][..], &claim_data(&h, &above, 0), COUNTERS.as_ref(), &[0], &below].concat());
+    let ix = l.ix(accounts, [&[cross::LAND][..], &claim_data(&h.instance, h.seq, &above, 0), COUNTERS.as_ref(), &[0], &below].concat());
     let landed = units(l.send(&[ix], false));
     let me = l.payer.pubkey();
     let fetched = units(l.counter(&signer, vec![rw(k), ro(signs), rw(shell), rw(me), rw(me), ro(PROGRAM)], [&b"SSQcross"[..], &[1, bump]].concat()));
@@ -313,9 +313,9 @@ fn token_accounts_leave_pay_below_and_one_is_home() {
     let record = l.record(l1::BATCH_SEED, h.seq);
     let paid = l.paid_for(record, l1::B_PAYER);
     let accounts = vec![payer, rw(l.vault), rw(record), rw(paid), rw(key(a)), rw(shells[0]), ro(Pubkey::default()), ro(Pubkey::default())];
-    let as_it_left = l.ix(accounts.clone(), [&[cross::LAND][..], &claim_data(&h, &above, 0), &TOKEN, &[0], &was[0].data].concat());
+    let as_it_left = l.ix(accounts.clone(), [&[cross::LAND][..], &claim_data(&h.instance, h.seq, &above, 0), &TOKEN, &[0], &was[0].data].concat());
     assert_eq!(error_of(l.send(&[as_it_left], false)), "InstructionError(0, MissingRequiredSignature)");
-    let ix = l.ix(accounts, [&[cross::LAND][..], &claim_data(&h, &above, 0), &TOKEN, &[0], &now.data].concat());
+    let ix = l.ix(accounts, [&[cross::LAND][..], &claim_data(&h.instance, h.seq, &above, 0), &TOKEN, &[0], &now.data].concat());
     let landed = units(l.send(&[ix], false));
     let ix = l.ix(vec![rw(key(a)), rw(shells[0]), rw(l.payer.pubkey()), rw(l.vault), rw(reserve), ro(token)], vec![cross::FETCH_TOKEN]);
     let fetched = units(l.send(&[ix], false));

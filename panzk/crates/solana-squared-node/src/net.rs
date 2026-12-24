@@ -121,6 +121,10 @@ struct Effects {
     slots: std_mpsc::Sender<Box<Making>>,
     keys: std_mpsc::Sender<Box<KeyJob>>,
     checks: std_mpsc::Sender<(u64, Checks)>,
+    /// The provers outside, what one is paid for the smallest proof, and where that is kept until it is paid.
+    outsiders: prove::Outsiders,
+    pays: u64,
+    till: std_mpsc::Sender<([u8; 32], u64)>,
     /// Peers that wait for the answer to a message whose proofs are being checked, by the number of the checks.
     unchecked: HashMap<u64, (PeerId, PeerReply)>,
     pending: HashMap<u64, oneshot::Sender<RpcResponse>>,
@@ -232,6 +236,12 @@ impl Effects {
                 NodeEffect::SubmitL1(action) => {
                     let _ = self.l1.send(action);
                 }
+                NodeEffect::Proved { by, task } => {
+                    let who = self.outsiders.key_of(by);
+                    if let Some(who) = who.filter(|_| self.pays > 0) {
+                        let _ = self.till.send((who, self.pays.saturating_mul(crate::till::worth(&task))));
+                    }
+                }
             }
         }
         answers
@@ -316,11 +326,13 @@ fn thread(name: &str, ended: &Arc<watch::Sender<bool>>, f: impl FnOnce() + Send 
 /// How often each node looks at an L1 that is not on its machine, at least. A slot takes 0.4 s, and a provider counts the calls.
 const REMOTE_L1: Duration = Duration::from_secs(2);
 
-fn settles(a: &L1Action) -> Option<u64> {
+/// The first and the last batch that `a` settles.
+fn settles(a: &L1Action) -> Option<(u64, u64)> {
     match a {
-        L1Action::SettleBatch { header, .. } | L1Action::SettleLedgerRun { header, .. } | L1Action::SettleTrustlessProof { header, .. } => Some(header.seq),
+        L1Action::SettleBatch { header, .. } | L1Action::SettleLedgerRun { header, .. } => Some((header.seq, header.seq)),
+        L1Action::SettleTrustlessProof { header, between, .. } => Some((header.seq - between.len() as u64, header.seq)),
         #[cfg(feature = "last-proof")]
-        L1Action::SettleLastProof { header, .. } => Some(header.seq),
+        L1Action::SettleLastProof { header, .. } => Some((header.seq, header.seq)),
         _ => None,
     }
 }
@@ -333,7 +345,7 @@ fn l1_loop(
 ) {
     let (did, done) = std_mpsc::channel();
     std::thread::scope(|s| {
-        s.spawn(move || l1_actions(role, client, &actions, slot, ws, watch, &did));
+        s.spawn(move || l1_actions(role, client, &actions, core, slot, ws, watch, &did));
         let mut down: Option<String> = None;
         loop {
             match client.observe_vault() {
@@ -374,8 +386,8 @@ fn l1_loop(
 
 /// Carry out what the state machine submits, until it ends.
 fn l1_actions(
-    role: RoleKind, client: &SolanaRpcL1Client, actions: &std_mpsc::Receiver<L1Action>, slot: &watch::Sender<u64>, ws: &broadcast::Sender<WsEvent>,
-    watch: &L1Watch, did: &std_mpsc::Sender<()>,
+    role: RoleKind, client: &SolanaRpcL1Client, actions: &std_mpsc::Receiver<L1Action>, core: &mpsc::Sender<CoreCmd>, slot: &watch::Sender<u64>,
+    ws: &broadcast::Sender<WsEvent>, watch: &L1Watch, did: &std_mpsc::Sender<()>,
 ) {
     let mut waiting: VecDeque<L1Action> = VecDeque::new();
     while let Some(action) = waiting.pop_front().or_else(|| actions.recv().ok()) {
@@ -385,11 +397,19 @@ fn l1_actions(
         watch.ends(&did_it);
         match did_it {
             Ok(units) => {
-                if let Some(seq) = settled {
-                    let _ = ws.send(WsEvent::BatchSettledOnL1 { seq, l1_slot: *slot.borrow(), units });
+                if let Some((first_seq, seq)) = settled {
+                    let _ = ws.send(WsEvent::BatchSettledOnL1 { first_seq, seq, l1_slot: *slot.borrow(), units });
                 }
             }
-            Err(e) => eprintln!("[{}] L1 did not take {}: {e}", role.as_str(), name_of(&action)),
+            Err(e) => {
+                eprintln!("[{}] L1 did not take {}: {e}", role.as_str(), name_of(&action));
+                // While L1 does not answer it has refused nothing, and what it settled all the same is no refusal.
+                if let Some((first, last)) = settled
+                    && client.observe_vault().is_ok_and(|v| v.seq <= first)
+                {
+                    let _ = core.blocking_send(CoreCmd::Event(NodeIn::L1Refused { first, last }));
+                }
+            }
         }
         // Meanwhile a settlement was asked for again and again. If it is still wanted after the next look, it is once more.
         waiting.extend(actions.try_iter().filter(|a| settled.is_none() || settles(a) != settled));
@@ -1652,6 +1672,8 @@ pub async fn spawn_daemon_with_shutdown(cfg: RoleConfig, manifest: NetworkManife
     let (slots_tx, slots_rx) = std_mpsc::channel::<Box<Making>>();
     let (keys_tx, keys_rx) = std_mpsc::channel::<Box<KeyJob>>();
     let (checks_tx, checks_rx) = std_mpsc::channel::<(u64, Checks)>();
+    let (till_tx, till_rx) = std_mpsc::channel::<([u8; 32], u64)>();
+    let (outsiders, pays) = (provers.clone(), cfg.prover_lamports);
     let slot = Arc::new(watch::Sender::new(0u64));
     let every = Duration::from_millis(cfg.poll_interval_ms.max(10));
 
@@ -1699,6 +1721,9 @@ pub async fn spawn_daemon_with_shutdown(cfg: RoleConfig, manifest: NetworkManife
             slots: slots_tx,
             keys: keys_tx,
             checks: checks_tx,
+            outsiders,
+            pays,
+            till: till_tx,
             unchecked: HashMap::new(),
             pending: HashMap::new(),
         };
@@ -1751,6 +1776,41 @@ pub async fn spawn_daemon_with_shutdown(cfg: RoleConfig, manifest: NetworkManife
             }
         }
     })?;
+
+    // What provers outside have earned, and their pay.
+    if (provers.any || !provers.keys.is_empty()) && cfg.prover_lamports > 0 {
+        let mut till = crate::till::Till::open(&cfg.wal_dir.join("provers"))?;
+        let (payer, m) = (cfg.payer_key_file.clone(), manifest.clone());
+        thread("ssq-till", &ended_tx, move || {
+            let mut client = None;
+            loop {
+                match till_rx.recv_timeout(Duration::from_secs(5)) {
+                    Ok((who, lamports)) => {
+                        // A disk that does not take what somebody has earned ends the node, as it does with the log.
+                        if let Err(e) = till.earns(who, lamports) {
+                            eprintln!("[{}] {e}", role.as_str());
+                            return;
+                        }
+                        continue;
+                    }
+                    Err(std_mpsc::RecvTimeoutError::Disconnected) => return,
+                    Err(std_mpsc::RecvTimeoutError::Timeout) => {}
+                }
+                let paid = match &client {
+                    Some(l1) => till.pay(l1),
+                    None => SolanaRpcL1Client::from_manifest(&m, payer.as_deref(), None).map(|l1| {
+                        client = Some(l1);
+                        0
+                    }),
+                };
+                match paid {
+                    Ok(0) => {}
+                    Ok(n) => println!("provers are paid {n} lamports"),
+                    Err(e) => eprintln!("[{}] {e}", role.as_str()),
+                }
+            }
+        })?;
+    }
 
     // A member's keys of the epoch that comes.
     let keys_core = core_tx.clone();

@@ -16,6 +16,7 @@
 //! the message and the accounts, and runs it. An entry of the queue that cannot be taken in goes back to who sent it, and that it cannot is a claim
 //! like the others ([`stuck`](panzk_zkvm::solana_squared::step::stuck)): who makes a batch does not choose which those are.
 
+use dsig_solana_wire::keccak::HostKeccak256;
 use dsig_solana_wire::samasika::Tip;
 use dsig_solana_wire::crossing::marked;
 use dsig_solana_wire::ledger_run::{ACCOUNT, CALL, Crossing, EMPTY_DATA, VALUE, carried};
@@ -28,7 +29,6 @@ use dreggference_wire::pool5::DrgPool5Note;
 use dsig_binfield::BinZkProfile;
 use dsig_field::keccak::digest50_framed;
 use dsig_realcrypto::mlkem_diversified::{ADDRESS_BYTES, Address as Payee};
-use dsig_solana_wire::keccak::HostKeccak256;
 use dsig_solana_wire::bridge_vault::{Handoff, Header, message_salt, members_root};
 use ed25519_dalek::{Signer as _, SigningKey};
 use panzk_zkvm::checked;
@@ -199,6 +199,9 @@ pub struct Env {
     admissions: PathBuf,
 }
 
+/// How an error begins that says that a draft is full.
+pub(crate) const NO_ROOM: &str = "the batch has no room left";
+
 /// What the checks of a batch came to: of proofs, and of the room that they leave. The rest of a batch is a function of these, its script and the state before it.
 #[derive(Default)]
 enum Checks {
@@ -360,7 +363,7 @@ impl Env {
         let mut tape = batch.proving_tape();
         tape.far.extend(beside);
         let run = tape.run().map_err(|e| format!("the ledger refuses it: {e:?}"))?;
-        if SemTileCounts::of(&run).fits(room) { Ok(()) } else { Err("the batch has no room left for it in its proof: send it for the next".into()) }
+        if SemTileCounts::of(&run).fits(room) { Ok(()) } else { Err(format!("{NO_ROOM} for it in its proof: send it for the next")) }
     }
 
     /// Randomness for one use, which `parts` name. It is the same when it is asked for again: a step that waits for the check of a proof is done once more, and has to make that proof.
@@ -604,6 +607,8 @@ pub struct DeskState {
     pub inbox_chain: [u8; 32],
     /// The chain's tip.
     pub tip: Tip,
+    /// The batches so far, as L1's vault has them once they are settled ([`Header::leaves`]).
+    pub trail: [u8; 32],
     /// The digest of every batch so far: its header, and the script it is made by ([`crate::again::Script`]). With one of them two nodes have one state, also where no commitment of the ledger
     /// has it.
     pub made: Digest,
@@ -765,7 +770,7 @@ impl DeskState {
             ),
             _ => (None, None),
         };
-        let s = DeskState { seq: 0, inbox_chain: [0; 32], tip: Tip::GENESIS, made: wide(&env.inst), ledger, pool, notes, leaves: vec![], spent: vec![], records: BatchNotes::default(), admitted: BTreeSet::new(), agents: BTreeMap::new(), brains: BTreeMap::new(), svm: BTreeMap::new(), children: BTreeMap::new(), below: BTreeMap::new(), contracts: BTreeMap::new(), cells: BTreeMap::new(), window: vec![], cleared: None, seats: Seats::default(), names: Arc::new(Names::new(&env.inst)?), studio: Arc::new(names::studio()), doors: env.doors.as_ref().map(Doors::new).transpose()?.map(Arc::new), markets: None };
+        let s = DeskState { seq: 0, inbox_chain: [0; 32], tip: Tip::GENESIS, trail: [0; 32], made: wide(&env.inst), ledger, pool, notes, leaves: vec![], spent: vec![], records: BatchNotes::default(), admitted: BTreeSet::new(), agents: BTreeMap::new(), brains: BTreeMap::new(), svm: BTreeMap::new(), children: BTreeMap::new(), below: BTreeMap::new(), contracts: BTreeMap::new(), cells: BTreeMap::new(), window: vec![], cleared: None, seats: Seats::default(), names: Arc::new(Names::new(&env.inst)?), studio: Arc::new(names::studio()), doors: env.doors.as_ref().map(Doors::new).transpose()?.map(Arc::new), markets: None };
         let s = DeskState { markets: env.markets.as_ref().zip(m.genesis_markets.as_ref()).map(|(e, c)| Markets::genesis(e, c)).transpose()?, ..s };
         s.holds(env)?;
         Ok(s)
@@ -868,7 +873,7 @@ impl DeskState {
 
     /// Where the next batch settles, whose block is in `slot`; none in a slot that is not a later one.
     pub fn place(&self, env: &Env, slot: u64) -> Option<Place> {
-        Some(Place { instance: env.instance, epoch: env.shares.epoch_of(self.seq), seq: self.seq, inbox_chain: self.inbox_chain, tip: self.tip.block(slot)? })
+        Some(Place { instance: env.instance, epoch: env.shares.epoch_of(self.seq), seq: self.seq, inbox_chain: self.inbox_chain, tip: self.tip.block(slot)?, trail: self.trail })
     }
 
     pub fn to_bytes(&self) -> Vec<u8> {
@@ -876,6 +881,7 @@ impl DeskState {
         w.u64(self.seq);
         w.fixed(&self.inbox_chain);
         w.fixed(&self.tip.to_bytes());
+        w.fixed(&self.trail);
         w.fixed(&self.made);
         w.bytes(&self.ledger.to_snapshot_bytes());
         w.opt(self.pool.as_ref(), |w, p| [p.lamports, p.tokens, p.fees, p.withheld].into_iter().for_each(|v| w.u64(v)));
@@ -964,7 +970,7 @@ impl DeskState {
         let mut r = BinReader::new(b);
         let hashes = |b: &[u8]| b.as_chunks::<32>().0.to_vec();
         let mut read = || {
-            let (seq, inbox_chain, tip, made) = (r.u64()?, r.fixed()?, Tip::from_bytes(&r.fixed()?), r.fixed()?);
+            let (seq, inbox_chain, tip, trail, made) = (r.u64()?, r.fixed()?, Tip::from_bytes(&r.fixed()?), r.fixed()?, r.fixed()?);
             let ledger = Ledger::from_snapshot_bytes(r.slice(MOST)?)?;
             let pool = r.opt(|r| Some(Pool { lamports: r.u64()?, tokens: r.u64()?, fees: r.u64()?, withheld: r.u64()? }))?;
             let notes = r.opt(|r| {
@@ -1006,10 +1012,10 @@ impl DeskState {
             let leaves = notes.as_ref().map_or(&[][..], |n| &n.2);
             let doors = r.opt(|r| Doors::from_bytes(env.doors.as_ref()?, r.slice(MOST)?, leaves).map(Arc::new))?;
             let markets = r.opt(|r| Markets::read(env.markets.as_ref()?, r))?;
-            r.is_empty().then_some((seq, inbox_chain, tip, made, ledger, pool, notes, records, admitted, agents, brains, svm, children, below, contracts, cells, trades, seats, names, studio, doors, markets))
+            r.is_empty().then_some((seq, inbox_chain, tip, trail, made, ledger, pool, notes, records, admitted, agents, brains, svm, children, below, contracts, cells, trades, seats, names, studio, doors, markets))
         };
-        let (seq, inbox_chain, tip, made, ledger, pool, parts, records, admitted, agents, brains, svm, children, below, contracts, cells, (window, cleared), seats, names, studio, doors, markets) = read().ok_or("not a state")?;
-        let mut s = DeskState { seq, inbox_chain, tip, made, ledger, pool, notes: None, leaves: vec![], spent: vec![], records, admitted, agents, brains, svm, children, below, contracts, cells, window, cleared, seats, names, studio, doors, markets };
+        let (seq, inbox_chain, tip, trail, made, ledger, pool, parts, records, admitted, agents, brains, svm, children, below, contracts, cells, (window, cleared), seats, names, studio, doors, markets) = read().ok_or("not a state")?;
+        let mut s = DeskState { seq, inbox_chain, tip, trail, made, ledger, pool, notes: None, leaves: vec![], spent: vec![], records, admitted, agents, brains, svm, children, below, contracts, cells, window, cleared, seats, names, studio, doors, markets };
         if let (Some((epoch, anchors, leaves, spent)), Some(p)) = (parts, &env.pool) {
             s.notes = Some(Shielded::restore(p.shielded, env.inst, p.notes, 0, &leaves, anchors, &spent, epoch)?);
             (s.leaves, s.spent) = (leaves, spent);
@@ -2217,7 +2223,7 @@ impl Draft {
     pub fn offer(&mut self, env: &mut Env, item: PublicItem) -> Result<(), String> {
         let size = serde_json::to_vec(&item).map_err(why)?.len();
         if self.bytes + size > MOST_ITEMS {
-            return Err("the batch has no room left for its bytes: send it for the next".into());
+            return Err(format!("{NO_ROOM} for its bytes: send it for the next"));
         }
         self.take_in(env, item)?;
         self.bytes += size;
@@ -2665,7 +2671,7 @@ pub fn again(env: &mut Env, pre: &DeskState, script: &Script, h: &Header) -> Res
 
 /// The state that a batch leaves, when its header is known.
 fn after(env: &Env, pre: &DeskState, public: &PublicPart, mut state: DeskState, h: &Header, script: &Script) -> DeskState {
-    (state.seq, state.inbox_chain, state.tip) = (pre.seq + 1, h.inbox_chain, h.tip);
+    (state.seq, state.inbox_chain, state.tip, state.trail) = (pre.seq + 1, h.inbox_chain, h.tip, h.leaves(&HostKeccak256));
     state.seats.give(env, pre.seq, &public.seats);
     state.seats.take(env, pre.seq, &public.keys);
     state.made = script.follows(&pre.made, h);
@@ -3032,7 +3038,7 @@ mod tests {
     #[test]
     fn a_change_of_key_goes_with_what_it_signs() {
         let dir = tempfile::tempdir().unwrap();
-        let execution = L1ExecutionKind::L1ZkProof { room: crate::cli::ROOM.into() };
+        let execution = L1ExecutionKind::in_room(crate::cli::ROOM);
         let options = KeygenOptions { max_seqs: 4, max_rounds: 1, ticket_bits: 0, pool: false, execution, ..KeygenOptions::new(dir.path().join("net")) };
         let m = generate_cluster_configs(&options).unwrap().manifest;
         let env = |n: u8| Env::new(&m, None, &dir.path().join(n.to_string())).unwrap();
@@ -3094,7 +3100,7 @@ mod tests {
         use oblivious_naming::job::Job;
         use oblivious_naming::{ZeroRevealProofBackend, ZeroRevealTx};
         let dir = tempfile::tempdir().unwrap();
-        let execution = L1ExecutionKind::L1ZkProof { room: crate::cli::ROOM.into() };
+        let execution = L1ExecutionKind::in_room(crate::cli::ROOM);
         let options = KeygenOptions { max_seqs: 4, max_rounds: 1, ticket_bits: 0, pool: false, execution, ..KeygenOptions::new(dir.path().join("net")) };
         let m = generate_cluster_configs(&options).unwrap().manifest;
         let env = |n: u8| Env::new(&m, None, &dir.path().join(n.to_string())).unwrap();
@@ -3147,7 +3153,7 @@ mod tests {
         use oblivious_naming::{ZeroRevealProofBackend, ZeroRevealTx};
         use panzk_zkvm::solana_squared::collection::{CollectionKey, Given, NewPiece, STUDIO, Secret};
         let dir = tempfile::tempdir().unwrap();
-        let execution = L1ExecutionKind::L1ZkProof { room: crate::cli::ROOM.into() };
+        let execution = L1ExecutionKind::in_room(crate::cli::ROOM);
         let options = KeygenOptions { max_seqs: 4, max_rounds: 1, ticket_bits: 0, pool: false, execution, ..KeygenOptions::new(dir.path().join("net")) };
         let m = generate_cluster_configs(&options).unwrap().manifest;
         let env = |n: u8| Env::new(&m, None, &dir.path().join(n.to_string())).unwrap();

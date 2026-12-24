@@ -118,7 +118,7 @@ impl Net {
                 return Err(e);
             }
         }
-        let place = Place { instance: self.vault, epoch: 0, seq: self.number() as u64, inbox_chain: [0; 32], tip: Tip::GENESIS };
+        let place = Place { instance: self.vault, epoch: 0, seq: self.number() as u64, inbox_chain: [0; 32], tip: Tip::GENESIS, trail: [0; 32] };
         let header = header_of(&place, 0, &self.ledger.commitment(), &b.ledger().commitment(), &[], &[], [0; 144]).map_err(|e| format!("{e:?}"))?;
         self.ledger = b.ledger().clone();
         let by = self.tables[&certified_with(&self.last())].clone();

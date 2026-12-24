@@ -17,6 +17,8 @@
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
+use dsig_solana_wire::keccak::HostKeccak256;
+use dsig_solana_wire::ledger_run::Crossing;
 use dsig_solana_wire::samasika::Preconf;
 use ed25519_dalek::{Signer as _, SigningKey};
 use panzk_zkvm::checked;
@@ -29,6 +31,7 @@ use pqtr_sched::{PublishedTicketKey, TicketRelease};
 use serde_json::to_value;
 
 use super::producers::{Draws, Making, made_by};
+use super::roots::{self, Halves, Roots, Task};
 use super::{
     Body, Digest, opening_of,     BlindBatch, BlindCert, Block, BroadcastTarget, Certificate, Common, DeskState, Effects, KEPT, L1Action, NodeEffect, PeerId, ProverJob, ProverOutput, ReplayState,
     RoleConfig, RpcResponse, SlotProof, Strip, Value, View, Wal, WalRecord, WireMsg, WsEvent, alert, cert_message, decode_hex_exact, digest_of, digest50_framed, json, keep,
@@ -37,11 +40,12 @@ use super::{
 use crate::again::{After, Parts, Script};
 use crate::markets::MarketAct;
 use super::Checks;
-use crate::book::{again, touches, Assembled, Draft, Entry, PublicPart, account_of, assemble, blind_fee, blind_fee_message, intent_of, spends};
+use crate::book::{NO_ROOM, again, touches, Assembled, Draft, Entry, PublicPart, account_of, assemble, blind_fee, blind_fee_message, intent_of, spends};
 use crate::config::{L1ExecutionKind, load_ed25519_signing_key};
+use crate::l1_shown::Shown;
 use crate::l1::RUN_SHOWN;
 use crate::slots::{self, slot_fees};
-use crate::l1_proof::{self, Claimed, Words};
+use crate::l1_proof::{self, Claimed, Takes, Words};
 use crate::wal::RecordedPreconf;
 use crate::prove::is_stranger;
 use crate::purse::Purse;
@@ -49,13 +53,14 @@ use crate::wire::{
     self, BinReader, BinWriter, MempoolAction, PreconfReceipt, Sequencing, decode_settled_step_batch, decode_ticket_key, decode_vote,
     encode_blind_batch, encode_blind_cert, encode_ticket_key, encode_ticket_release,
 };
+use panzk_zkvm::solana_squared::step::fold::{Child, ROOMS as FOLDED};
 use panzk_zkvm::solana_squared::step::{Root, narrow};
 use panzk_zkvm::solana_squared::Account;
 
 /// Actions whose proofs are being checked, at most. The others wait in the queue.
 const MOST_CHECKING: usize = 64;
 /// Batches sequenced and not settled, at most.
-const MOST_UNSETTLED: usize = KEPT;
+const MOST_UNSETTLED: usize = 2 * KEPT;
 /// The longest that batches waiting for L1 keep the next one open.
 const MOST_GATHERED_MS: u64 = 30_000;
 /// Requests that wait for the next draft, at most.
@@ -300,14 +305,21 @@ struct Stuck {
     why: String,
 }
 
-/// A job that provers are given: who has it and until when, and who is passed over for it and until when.
+#[derive(Clone, Copy)]
+struct Lease {
+    to: u32,
+    until: u64,
+    since: u64,
+}
+
+/// A job that provers are given: who has it, until when and since when, and who is passed over for it and until when.
 ///
 /// A stranger ([`is_stranger`]) has a job beside whoever of the network's own provers has it, and never in its way: `own` is lent as if there were no strangers. So whatever strangers do, and however many keys
 /// they come with, a batch waits no longer for the network's own provers than it would without them; and where those are gone strangers go on by themselves.
 #[derive(Default)]
 struct Lent {
-    own: Option<(u32, u64)>,
-    stranger: Option<(u32, u64)>,
+    own: Option<Lease>,
+    stranger: Option<Lease>,
     passed: BTreeMap<u32, u64>,
     /// What strangers sent that was no proof of it, and until when that is counted.
     bad: (u32, u64),
@@ -319,14 +331,19 @@ const TRIES: u32 = 3;
 impl Lent {
     /// Whether `id` has it. That one lost what it had, and its lease goes on as it was.
     fn has(&self, id: u32) -> bool {
-        [self.own, self.stranger].into_iter().flatten().any(|t| t.0 == id)
+        [self.own, self.stranger].into_iter().flatten().any(|t| t.to == id)
+    }
+
+    /// Whether somebody works at it.
+    fn is_lent(&self) -> bool {
+        self.own.or(self.stranger).is_some()
     }
 
     /// Take it from whoever let the lease run out.
     fn expire(&mut self, now: u64, lease: u64) {
         for to in [&mut self.own, &mut self.stranger] {
-            if let Some((p, until)) = to.take_if(|t| t.1 <= now) {
-                self.passed.insert(p, until + lease);
+            if let Some(t) = to.take_if(|t| t.until <= now) {
+                self.passed.insert(t.to, t.until + lease);
             }
         }
         self.passed.retain(|_, until| *until > now);
@@ -341,9 +358,9 @@ impl Lent {
         may && !self.passed.contains_key(&id)
     }
 
-    fn lend(&mut self, id: u32, until: u64) {
+    fn lend(&mut self, id: u32, since: u64, until: u64) {
         if !self.has(id) {
-            *(if is_stranger(id) { &mut self.stranger } else { &mut self.own }) = Some((id, until));
+            *(if is_stranger(id) { &mut self.stranger } else { &mut self.own }) = Some(Lease { to: id, until, since });
         }
     }
 
@@ -354,8 +371,8 @@ impl Lent {
 
     /// What `by` sent is not the job's proof.
     fn passes(&mut self, by: u32, until: u64) {
-        self.own = self.own.filter(|t| t.0 != by);
-        self.stranger = self.stranger.filter(|t| t.0 != by);
+        self.own = self.own.filter(|t| t.to != by);
+        self.stranger = self.stranger.filter(|t| t.to != by);
         self.passed.insert(by, until);
         if is_stranger(by) {
             self.bad = (self.bad.0 + 1, until);
@@ -377,8 +394,6 @@ struct Sequenced {
     var: u64,
     waiting: Vec<Waiting>,
     job: ProverJob,
-    /// Its proof for the committee, and the one for L1 where the vault asks for one. Two provers make them at once: neither waits for the other or for the certificate.
-    lent: [Lent; 2],
     /// Another producer's batch, whose maker sees to it until then.
     until_ms: Option<u64>,
     settled: Option<String>,
@@ -390,10 +405,24 @@ struct Sequenced {
     reached_ms: Option<u64>,
     cert: Option<Certificate>,
     sent_ms: u64,
-    /// Its proof for L1, where the vault asks for one.
+    /// The proof by which L1 settles it alone, where the vault takes proofs.
     l1_proof: Option<Vec<u64>>,
-    l1_ms: Option<u64>,
 }
+
+/// A settlement that this node sent to L1.
+#[derive(Clone, Copy)]
+struct Sent {
+    first: u64,
+    last: u64,
+    /// When it was sent first, and last: it is asked for again in case nobody works at it any more.
+    since_ms: u64,
+    at_ms: u64,
+    /// How often L1 did not take it.
+    refused: u32,
+}
+
+/// So often L1 does not take a root before the batches under it are settled one by one.
+const MOST_REFUSED: u32 = 4;
 
 pub(super) struct Sequencer {
     key: SigningKey,
@@ -423,6 +452,14 @@ pub(super) struct Sequencer {
     checking: BTreeMap<u64, (Option<u64>, MempoolAction)>,
     flight: Option<Flight>,
     behind: BTreeMap<u64, Sequenced>,
+    /// Where the vault takes proofs: which batches settle together.
+    roots: Option<Roots>,
+    /// The jobs that provers have, and when each prover last asked.
+    lent: BTreeMap<Task, Lent>,
+    provers: BTreeMap<u32, u64>,
+    sent: Option<Sent>,
+    /// Something that was sent is not in the draft, for it has no more room: then it is closed.
+    full: bool,
     keys: BTreeMap<(u64, u8, u32), BTreeMap<u32, PublishedTicketKey>>,
     /// Who waits for the members' keys of a ticket: the request, the ticket's batch, round and number, and when it was asked.
     key_asks: Vec<(u64, u64, u8, u32, u64)>,
@@ -583,6 +620,11 @@ impl Sequencer {
             checking: BTreeMap::new(),
             flight: None,
             behind: BTreeMap::new(),
+            roots: matches!(c.manifest.execution, L1ExecutionKind::L1ZkProof { .. }).then(|| Roots::new(c.most_at_once())),
+            lent: BTreeMap::new(),
+            provers: BTreeMap::new(),
+            sent: None,
+            full: false,
             keys: BTreeMap::new(),
             key_asks: vec![],
             keys_ms: 0,
@@ -671,6 +713,10 @@ impl Sequencer {
                 "pairs": s.com.rules().pairs, "key_set_bytes": s.key_set(), "sealed_across_rounds": s.seals_twins(),
             })),
             "prices": { "byte": self.prices.byte, "bit": self.prices.bit, "margin": self.prices.margin },
+            "together": self.roots.as_ref().map(|r| {
+                let (joined, proved, proofs, root) = r.told();
+                json!({ "joined": joined, "proved": proved, "proofs": proofs, "root": root.map(|(first, last, made)| json!({ "first": first, "last": last, "made": made })) })
+            }),
             "purse": self.purse.map(|p| p.left(c.now_ms)).map(|(ready, next_ms)| json!({ "batches": ready, "next_ms": next_ms })),
             "promised_lamports": self.open.to_string(), "load_bps": self.load(),
             "headroom_lamports": self.desk.map_or(0, |d| d.headroom()).to_string(), "sealed_round": c.slots.as_ref().map(|_| self.sealed_round(c)),
@@ -762,6 +808,7 @@ impl Sequencer {
             return Ok(out);
         }
         self.begin(c)?;
+        self.full = false;
         let mut held = VecDeque::new();
         let mut moved: BTreeSet<Root> = self.checking.values().flat_map(|a| touches(&c.env, &a.1)).collect();
         while let Some((req_id, a)) = self.queue.pop_front() {
@@ -790,6 +837,12 @@ impl Sequencer {
             match r {
                 Ok(None) => {}
                 Ok(Some(v)) => out.extend(tell(req_id, Ok(v))),
+                // It is in the next batch, and this one is closed. What has no room in a batch of its own has none in any.
+                Err(e) if e.starts_with(NO_ROOM) && self.draft.as_ref().is_some_and(|d| !d.is_empty()) => {
+                    self.full = true;
+                    moved.extend(own);
+                    held.push_back((req_id, a));
+                }
                 Err(e) => out.extend(tell(req_id, Err(e))),
             }
         }
@@ -1121,7 +1174,7 @@ impl Sequencer {
         let age = c.now_ms - *self.since.get_or_insert(c.now_ms);
         // While L1 is behind, a batch more only waits there: the more that do, the longer this one takes in what comes.
         let gather = c.gather_ms.saturating_mul(1 + self.behind.len() as u64).min(MOST_GATHERED_MS.max(c.gather_ms));
-        if age < if holders > self.blind.len() { c.round_ms.max(gather) } else { gather } {
+        if !self.full && age < if holders > self.blind.len() { c.round_ms.max(gather) } else { gather } {
             return false;
         }
         // One that keeps the vault from being wound out is this operator's own.
@@ -1908,6 +1961,7 @@ impl Sequencer {
             at_epoch: a.place.epoch,
             at_inbox_chain_hex: hex::encode(a.place.inbox_chain),
             at_tip_hex: hex::encode(a.place.tip.to_bytes()),
+            at_trail_hex: hex::encode(a.place.trail),
             inbox: a.inbox,
             pre_state_hex: hex::encode(self.head.ledger.commitment()),
             tape_wire_hex: hex::encode(wire::encode_proving_tape(&a.tape)),
@@ -1940,7 +1994,6 @@ impl Sequencer {
             var: r.value_at_risk * u64::from(r.promised),
             waiting,
             job,
-            lent: Default::default(),
             until_ms: (!mine).then(|| c.now_ms + standby_ms(c)),
             settled: None,
             refused: None,
@@ -1949,7 +2002,6 @@ impl Sequencer {
             cert: None,
             sent_ms: c.now_ms,
             l1_proof: None,
-            l1_ms: None,
         });
         // L1 may have it already, when this is a batch from before a restart.
         out.extend(self.settled(c, wal)?);
@@ -1959,42 +2011,129 @@ impl Sequencer {
 
     // --- Proofs ---
 
-    /// Which of [`Sequenced::lent`] are still to be done.
-    fn wants(q: &Sequenced, execution: &L1ExecutionKind) -> [bool; 2] {
-        [q.settled.is_none() && q.cert.is_none(), q.l1_proof.is_none() && matches!(execution, L1ExecutionKind::L1ZkProof { .. })]
+    /// Where L1 is, past the settlement that is on its way.
+    fn at_l1(&self, c: &Common) -> roots::L1 {
+        let next = c.l1.as_ref().map_or(0, |l| l.seq);
+        let settles = self.roots.as_ref().map_or(0, |r| r.pace.settles);
+        match self.sent.filter(|s| s.first == next) {
+            Some(s) => roots::L1 { next: s.last + 1, busy_ms: settles.saturating_sub(c.now_ms.saturating_sub(s.since_ms)) },
+            None => roots::L1 { next, busy_ms: 0 },
+        }
     }
 
-    /// Job `i` of [`Sequenced::lent`].
-    fn job_of(q: &Sequenced, i: usize, execution: &L1ExecutionKind) -> Option<ProverJob> {
-        if i == 0 {
-            return Some(q.job.clone());
+    /// What is to be proved, the first of it first: the committee signs nothing before its proof, so those come before what is for L1.
+    fn tasks(&mut self, c: &Common) -> Result<Vec<Task>, String> {
+        let (now, at) = (c.now_ms, self.at_l1(c));
+        let mine = |q: &Sequenced| q.until_ms.is_none_or(|t| t <= now);
+        let mut all: Vec<Task> = self.behind.iter().filter(|(_, q)| q.settled.is_none() && q.cert.is_none() && mine(q)).map(|b| Task::Committee(*b.0)).collect();
+        let Some(r) = &mut self.roots else { return Ok(all) };
+        for (seq, q) in self.behind.iter().filter(|(_, q)| mine(q)) {
+            if !r.has(*seq) {
+                r.add(*seq, q.a.header.epoch, q.a.tape.told().map_err(why)?);
+            }
         }
-        let (L1ExecutionKind::L1ZkProof { room, .. }, ProverJob::OffchainStepBatch { job_id, seq, tape_wire_hex, .. }) = (execution, &q.job) else { return None };
-        Some(ProverJob::L1TransparentSpan { job_id: *job_id ^ 1, first_seq: *seq, last_seq: *seq, room_name: room.clone(), tape_wire_hex: tape_wire_hex.clone() })
+        // A stranger counts while it has a job: anybody can ask under any number of keys.
+        let strangers = self.lent.values().filter(|l| l.stranger.is_some()).count();
+        let provers = (self.provers.values().filter(|t| now.saturating_sub(**t) < 2 * lease_ms(c)).count() + strangers) as u64;
+        let ahead: u64 = self.lent.iter().filter(|l| l.1.is_lent()).map(|l| l.0).chain(all.iter().filter(|t| !self.lent.contains_key(t))).map(|t| r.pace.of(t)).sum();
+        let busy: Vec<Task> = self.lent.iter().filter(|l| l.1.is_lent()).map(|l| *l.0).collect();
+        let proved = |seq: u64| self.behind.get(&seq).is_none_or(|q| q.l1_proof.is_some());
+        all.extend(r.plan(now, at, provers, ahead, &busy, proved));
+        Ok(all)
+    }
+
+    /// The job that `t` is for a prover.
+    fn job_of(&self, c: &Common, t: &Task) -> Option<ProverJob> {
+        let (L1ExecutionKind::L1ZkProof { room, root }, q) = (&c.manifest.execution, self.behind.get(&t.first())?) else { return Some(self.behind.get(&t.first())?.job.clone()) };
+        let ProverJob::OffchainStepBatch { job_id, tape_wire_hex, .. } = &q.job else { return None };
+        let (tape_wire_hex, seq) = (tape_wire_hex.clone(), t.first());
+        // Of a batch no two jobs have one number, and a fold is of its first batch and of how far it goes.
+        let id = |n: u64| (job_id ^ n.wrapping_mul(0x9E37_79B9_7F4A_7C15)) >> 1;
+        Some(match *t {
+            Task::Committee(_) => q.job.clone(),
+            Task::Alone(_) => ProverJob::L1TransparentSpan { job_id: job_id ^ 1, first_seq: seq, last_seq: seq, room_name: room.clone(), tape_wire_hex },
+            Task::Child(_) => ProverJob::Child { job_id: id(1), seq, room_name: FOLDED[1].into(), tape_wire_hex },
+            Task::Fold { first, mid, last } | Task::Root { first, mid, last } => {
+                let is_root = matches!(t, Task::Root { .. });
+                let Halves(of) = self.roots.as_ref()?.halves(t)?;
+                let halves = of.map(|(told, child)| (wire::encode_told(told), child.to_bytes()));
+                ProverJob::Fold { job_id: id(2 * (last + 1) * (1 << 20) + 2 * mid + u64::from(is_root)), first_seq: first, mid_seq: mid, last_seq: last, root_key: root.clone().filter(|_| is_root), halves }
+            }
+        })
     }
 
     /// What the prover `id` does next: what it has a lease on, or the first job that nobody has.
-    fn assign(&mut self, c: &Common, from: PeerId, id: u32) -> Effects {
-        let (now, lease, execution) = (c.now_ms, lease_ms(c), &c.manifest.execution);
-        self.behind.values_mut().flat_map(|q| &mut q.lent).for_each(|l| l.expire(now, lease));
-        let mut first = |may: &dyn Fn(&Lent) -> bool| {
-            self.behind.values_mut().filter(|q| q.until_ms.is_none_or(|t| t <= now)).find_map(|q| {
-                let wants = Self::wants(q, execution);
-                let i = (0..2).find(|i| wants[*i] && may(&q.lent[*i]))?;
-                q.lent[i].lend(id, now + lease);
-                Self::job_of(q, i, execution)
-            })
-        };
+    fn assign(&mut self, c: &Common, from: PeerId, id: u32) -> Result<Effects, String> {
+        let now = c.now_ms;
+        if !is_stranger(id) {
+            self.provers.insert(id, now);
+        }
+        let tasks = self.tasks(c)?;
+        self.lent.retain(|t, _| tasks.contains(t));
+        let pace = self.roots.as_ref().map(|r| r.pace);
+        // A fold takes longer than what a lease was for. Whoever has one that is over may still bring it.
+        let lease = |t: &Task| lease_ms(c).max(pace.map_or(0, |p| 2 * p.of(t)));
+        self.lent.iter_mut().for_each(|(t, l)| l.expire(now, lease(t)));
+        let first = |may: &dyn Fn(&Lent) -> bool| tasks.iter().find(|t| self.lent.get(*t).map_or_else(|| may(&Lent::default()), may)).copied();
         // What a stranger works at is taken last.
-        let job = first(&|l| l.has(id)).or_else(|| first(&|l| l.free_for(id) && l.stranger.is_none())).or_else(|| first(&|l| l.free_for(id)));
-        vec![send(from, WireMsg::ProverJobAssigned { job })]
+        let t = first(&|l| l.has(id)).or_else(|| first(&|l| l.free_for(id) && l.stranger.is_none())).or_else(|| first(&|l| l.free_for(id)));
+        let Some(t) = t else { return Ok(vec![send(from, WireMsg::ProverJobAssigned { job: None })]) };
+        self.lent.entry(t).or_default().lend(id, now, now + lease(&t));
+        Ok(vec![send(from, WireMsg::ProverJobAssigned { job: self.job_of(c, &t) })])
+    }
+
+    /// Whether a proof of `t` by `by` is looked at.
+    fn takes_from(&self, t: &Task, by: u32) -> Result<(), String> {
+        self.lent.get(t).map_or_else(|| Lent::default().takes_from(by), |l| l.takes_from(by))
+    }
+
+    /// The proof of `t` is here and good. What it took counts for the next.
+    fn proved(&mut self, c: &Common, t: &Task, by: u32) -> NodeEffect {
+        let since = self.lent.remove(t).and_then(|l| [l.own, l.stranger].into_iter().flatten().find(|l| l.to == by)).map(|l| l.since);
+        if let (Some(r), Some(since)) = (&mut self.roots, since) {
+            r.pace.proved(t, c.now_ms.saturating_sub(since));
+        }
+        NodeEffect::Proved { by, task: *t }
+    }
+
+    /// `by` sent something else than the proof of `t`.
+    fn not_proved(&mut self, c: &Common, t: &Task, by: u32, e: &str) -> String {
+        self.lent.entry(*t).or_default().passes(by, c.now_ms + lease_ms(c));
+        let what = if t.first() == t.last() { format!("batch {}", t.first()) } else { format!("the batches {} to {}", t.first(), t.last()) };
+        format!("prover {by}'s proof of {what}{}: {e}", match t {
+            Task::Committee(_) => " for the committee",
+            Task::Child(_) | Task::Fold { .. } => " that is folded",
+            Task::Alone(_) | Task::Root { .. } => " for L1",
+        })
+    }
+
+    /// Whether L1 would settle the batches `first` to `last`, which did what the tuple says, by the proof `words` under `key`.
+    fn takes(&self, c: &Common, [key, book]: &[Vec<u64>; 2], words: &[u64], first: u64, last: u64, [deposits, exits]: [&[Crossing]; 2]) -> Result<(), String> {
+        let (Some(from), Some(to)) = (self.behind.get(&first), self.behind.get(&last)) else { return Err("batches that are not here".into()) };
+        let shown = self.shown(c, first, last)?;
+        let of = Claimed { header: &to.a.header, place: &from.a.place, pre: &from.a.header.prev_state, inbox: from.a.inbox, deposits, exits, shown: shown.as_ref() };
+        l1_proof::check(&Takes::of(&c.manifest)?, Words { key, book, proof: words }, &of)
+    }
+
+    /// What shows L1 the claims of the batches `first` to `last`.
+    fn shown(&self, c: &Common, first: u64, last: u64) -> Result<Option<Shown>, String> {
+        let (mut claims, mut proofs) = (vec![], vec![]);
+        for q in self.behind.range(first..=last).map(|b| b.1) {
+            claims.extend(q.a.tape.claims.iter().cloned());
+            proofs.extend(q.a.proofs.iter().cloned());
+        }
+        c.shown(&claims, &proofs)
     }
 
     pub(super) fn on_output(&mut self, c: &mut Common, by: u32, o: ProverOutput) -> Result<Effects, String> {
         match o {
             ProverOutput::OffchainStepBatch { seq, settled_wire_hex, .. } => {
-                let Some(q) = self.behind.get_mut(&seq).filter(|q| q.settled.is_none()) else { return Ok(vec![]) };
-                q.lent[0].takes_from(by)?;
+                let t = Task::Committee(seq);
+                if self.behind.get(&seq).is_none_or(|q| q.settled.is_some()) {
+                    return Ok(vec![]);
+                }
+                self.takes_from(&t, by)?;
+                let Some(q) = self.behind.get_mut(&seq) else { return Ok(vec![]) };
                 // A prover is not trusted: what it sends is checked here as the members check it.
                 let s = unhex("a batch", &settled_wire_hex).and_then(|b| decode_settled_step_batch(&b).ok_or_else(|| "not a proved batch".into()));
                 let ok = s.and_then(|s| {
@@ -2010,33 +2149,61 @@ impl Sequencer {
                 checked::none_waits()?;
                 if let Err(e) = ok {
                     q.refused = Some((q.refused.as_ref().map_or(1, |r| r.0 + 1), e.clone()));
-                    q.lent[0].passes(by, c.now_ms + lease_ms(c));
-                    return Err(format!("prover {by}'s batch {seq}: {e}"));
+                    return Err(self.not_proved(c, &t, by, &e));
                 }
                 q.settled = Some(settled_wire_hex);
-                self.certify(seq, c)
+                let mut out = vec![self.proved(c, &t, by)];
+                out.extend(self.certify(seq, c)?);
+                Ok(out)
             }
-            ProverOutput::L1TransparentSpan { first_seq, key_hex, proof_words, .. } => {
-                let Some(q) = self.behind.get_mut(&first_seq).filter(|q| q.l1_proof.is_none()) else { return Ok(vec![]) };
-                q.lent[1].takes_from(by)?;
-                let [key, book] = super::vault_key(&c.manifest)?;
-                let shown = c.shown(&q.a.tape.claims, &q.a.proofs)?;
-                let of = Claimed {
-                    header: &q.a.header,
-                    place: &q.a.place,
-                    inbox: q.a.inbox,
-                    deposits: &q.a.tape.deposits,
-                    exits: &q.a.tape.exits,
-                    shown: shown.as_ref(),
-                };
-                let ours = hex::encode(crate::l1::sealed_key_digest(&key));
-                let good = if key_hex == ours { l1_proof::check(&c.manifest, Words { key: &key, book: &book, proof: &proof_words }, &of) } else { Err(format!("it is under the key {key_hex}, and the vault's is {ours}")) };
-                if let Err(e) = good {
-                    q.lent[1].passes(by, c.now_ms + lease_ms(c));
-                    return Err(format!("prover {by}'s proof of batch {first_seq} for L1: {e}"));
+            ProverOutput::L1TransparentSpan { first_seq: first, last_seq: last, key_hex, proof_words, .. } => {
+                let root = self.roots.as_ref().and_then(|r| r.wants_root(first, last));
+                let t = if first == last { Task::Alone(first) } else if let Some(t) = root { t } else { return Ok(vec![]) };
+                if matches!(t, Task::Alone(_)) && self.behind.get(&first).is_none_or(|q| q.l1_proof.is_some()) {
+                    return Ok(vec![]);
                 }
-                (q.l1_proof, q.l1_ms) = (Some(proof_words), None);
-                self.push(c)
+                self.takes_from(&t, by)?;
+                let keys = if matches!(t, Task::Root { .. }) { super::root_key()? } else { super::vault_key(&c.manifest)? };
+                let ours = hex::encode(crate::l1::sealed_key_digest(&keys[0]));
+                let told = self.roots.as_ref().and_then(|r| r.says(&t));
+                let good = if key_hex != ours {
+                    Err(format!("it is under the key {key_hex}, and the vault's is {ours}"))
+                } else if let Some(told) = &told {
+                    self.takes(c, &keys, &proof_words, first, last, [&told.deposits, &told.exits])
+                } else {
+                    let tape = &self.behind[&first].a.tape;
+                    self.takes(c, &keys, &proof_words, first, last, [&tape.deposits, &tape.exits])
+                };
+                checked::none_waits()?;
+                if let Err(e) = good {
+                    return Err(self.not_proved(c, &t, by, &e));
+                }
+                let mut out = vec![self.proved(c, &t, by)];
+                match (&t, &mut self.roots) {
+                    (Task::Root { .. }, Some(r)) => r.take_root(&t, proof_words),
+                    _ => self.behind.get_mut(&first).ok_or("a batch")?.l1_proof = Some(proof_words),
+                }
+                out.extend(self.push(c)?);
+                Ok(out)
+            }
+            ProverOutput::Folded { first_seq: first, mid_seq: mid, last_seq: last, child, .. } => {
+                let t = if first == last { Task::Child(first) } else { Task::Fold { first, mid, last } };
+                // A proof that came too late is no fault.
+                let Some(told) = self.roots.as_ref().and_then(|r| r.says(&t)) else { return Ok(vec![]) };
+                self.takes_from(&t, by)?;
+                let read = super::folding().and_then(|(keys, _)| Child::read(&child, keys, &told).ok_or_else(|| "not a proof that is folded".into()));
+                let good = read.and_then(|c| c.holds().map(|()| c));
+                checked::none_waits()?;
+                match good {
+                    Err(e) => Err(self.not_proved(c, &t, by, &e)),
+                    Ok(child) => {
+                        let out = vec![self.proved(c, &t, by)];
+                        if let Some(r) = &mut self.roots {
+                            r.take(&t, child);
+                        }
+                        Ok(out)
+                    }
+                }
             }
             ProverOutput::PermissionlessSettledOnL1 { .. } => Ok(vec![]),
         }
@@ -2156,7 +2323,7 @@ impl Sequencer {
         out.extend(c.show_l1(self.me(), standby_ms(c))?);
         let Some(l1) = c.l1.as_ref().filter(|l| !l.frozen) else { return Ok(out) };
         // L1 takes the first batch of an epoch when it has the epoch's entry.
-        if let Some(s) = c.terms.as_ref().and_then(|t| t.step(l1.roster.to_handoff().ok()?.epoch + 1)).filter(|s| s.closing == l1.last_batch) {
+        if let Some(s) = c.terms.as_ref().and_then(|t| t.step(l1.roster.to_handoff().ok()?.epoch + 1)).filter(|s| s.closing == l1.trail) {
             if self.handed_ms.is_none_or(|t| c.now_ms.saturating_sub(t) >= 4 * c.round_ms) {
                 self.handed_ms = Some(c.now_ms);
                 out.push(NodeEffect::SubmitL1(L1Action::HandoffCommittee { next: s.next, cert: s.cert.clone() }));
@@ -2164,13 +2331,47 @@ impl Sequencer {
             return Ok(out);
         }
         self.handed_ms = None;
-        // Anybody may settle it. Its maker does, and the other producers when that takes too long.
-        let Some(q) = self.behind.get_mut(&l1.seq).filter(|q| q.until_ms.is_none_or(|t| t <= c.now_ms)) else { return Ok(out) };
-        let Some(cert) = q.cert.as_ref().and_then(|x| c.warrant(l1.seq, x)) else { return Ok(out) };
-        if q.l1_ms.is_some_and(|t| c.now_ms.saturating_sub(t) < 4 * c.round_ms) {
+        // It has what was sent, or it will soon.
+        let first = l1.seq;
+        let again = self.sent.filter(|s| s.first == first);
+        if again.is_some_and(|s| c.now_ms.saturating_sub(s.at_ms) < 4 * c.round_ms) {
             return Ok(out);
         }
-        let header = q.a.header;
+        if let (Some(s), Some(r)) = (again.filter(|s| s.last > first && s.refused >= MOST_REFUSED), &mut self.roots) {
+            r.give_up(first);
+            out.push(alert("root_refused", format!("L1 did not take the batches {first} to {} by one proof: they settle one by one", s.last)));
+        }
+        let Some((action, last)) = self.next_settlement(c, first)? else { return Ok(out) };
+        let now = c.now_ms;
+        self.sent = Some(again.filter(|s| s.last == last).map_or(Sent { first, last, since_ms: now, at_ms: now, refused: 0 }, |s| Sent { at_ms: now, ..s }));
+        out.push(NodeEffect::SubmitL1(action));
+        Ok(out)
+    }
+
+    /// What settles the batch `first`, or it and those after it, and the number of the last. `None` while something is still to be made. Anybody may settle a batch: its maker does, and the other
+    /// producers when that takes too long.
+    fn next_settlement(&self, c: &Common, first: u64) -> Result<Option<(L1Action, u64)>, String> {
+        let Some(q) = self.behind.get(&first).filter(|q| q.until_ms.is_none_or(|t| t <= c.now_ms)) else { return Ok(None) };
+        let warrant = |seq: u64| self.behind.get(&seq).and_then(|q| c.warrant(seq, q.cert.as_ref()?));
+        if let Some(r) = self.roots.as_ref().and_then(|r| r.ready(first)) {
+            // The last batch's certificate is of those before it.
+            let (Some(last), Some(cert)) = (self.behind.get(&r.last), warrant(r.last)) else { return Ok(None) };
+            let [vk_words, book_words] = super::root_key()?;
+            let action = L1Action::SettleTrustlessProof {
+                header: last.a.header,
+                cert,
+                between: self.behind.range(first..r.last).map(|b| digest_of(&b.1.a.header)).collect(),
+                vk_words,
+                book_words,
+                proof_words: r.words.to_vec(),
+                deposits: r.told.deposits.clone(),
+                exits: r.told.exits.clone(),
+                shown: self.shown(c, first, r.last)?,
+                keep: true,
+            };
+            return Ok(Some((action, r.last)));
+        }
+        let (header, Some(cert)) = (q.a.header, warrant(first)) else { return Ok(None) };
         let action = match &c.manifest.execution {
             L1ExecutionKind::CommitteeFastPath => L1Action::SettleBatch { header, cert },
             L1ExecutionKind::StepLedgerRun => {
@@ -2178,19 +2379,23 @@ impl Sequencer {
                 L1Action::SettleLedgerRun { header, cert, opening: q.opening.clone(), items }
             }
             L1ExecutionKind::L1ZkProof { .. } => {
-                let Some(proof_words) = q.l1_proof.clone() else { return Ok(out) };
+                let Some(proof_words) = q.l1_proof.clone() else { return Ok(None) };
                 let [vk_words, book_words] = super::vault_key(&c.manifest)?;
                 let (deposits, exits) = (q.a.tape.deposits.clone(), q.a.tape.exits.clone());
-                let shown = c.shown(&q.a.tape.claims, &q.a.proofs)?;
-                L1Action::SettleTrustlessProof { header, cert, vk_words, book_words, proof_words, deposits, exits, shown, keep: true }
+                L1Action::SettleTrustlessProof { header, cert, between: vec![], vk_words, book_words, proof_words, deposits, exits, shown: self.shown(c, first, first)?, keep: true }
             }
         };
-        q.l1_ms = Some(c.now_ms);
-        out.push(NodeEffect::SubmitL1(action));
-        Ok(out)
+        Ok(Some((action, first)))
     }
 
     // --- L1 ---
+
+    /// L1 did not take the settlement of the batches `first` to `last`.
+    pub(super) fn on_refused(&mut self, first: u64, last: u64) {
+        if let Some(s) = self.sent.as_mut().filter(|s| (s.first, s.last) == (first, last)) {
+            s.refused += 1;
+        }
+    }
 
     pub(super) fn on_l1(&mut self, c: &mut Common, wal: &mut Wal) -> Result<Effects, String> {
         let l1 = c.l1.as_ref().ok_or("no observation")?;
@@ -2209,8 +2414,14 @@ impl Sequencer {
     /// Let go of the batches L1 has settled: their promises are kept, and the log need not go behind them.
     fn settled(&mut self, c: &mut Common, wal: &mut Wal) -> Result<Effects, String> {
         let Some(l1) = c.l1.clone() else { return Ok(vec![]) };
+        if let Some(r) = &mut self.roots {
+            if let Some(s) = self.sent.take_if(|s| s.first < l1.seq).filter(|s| s.last + 1 == l1.seq) {
+                r.pace.settled(c.now_ms.saturating_sub(s.since_ms));
+            }
+            r.settled(l1.seq);
+        }
         while let Some((&seq, q)) = self.behind.first_key_value().filter(|b| *b.0 < l1.seq) {
-            if seq + 1 == l1.seq && l1.last_batch != digest_of(&q.a.header) {
+            if seq + 1 == l1.seq && l1.trail != q.a.header.leaves(&HostKeccak256) {
                 return Err(format!("L1 settled another batch at {seq}"));
             }
             let light = c.views.get(&seq);
@@ -2293,7 +2504,7 @@ impl Sequencer {
             }
             WireMsg::TicketKeyReply { member, key_wire_hex } => self.on_key(c, wal, from, member, &key_wire_hex),
             WireMsg::HeaderSignatureReply { member, seq, signature_hex, after_signature_hex, .. } => self.on_signature(c, from, member, seq, [&signature_hex, &after_signature_hex]),
-            WireMsg::PollProverJob { prover_id } if from == PeerId::Prover(prover_id) => Ok(self.assign(c, from, prover_id)),
+            WireMsg::PollProverJob { prover_id } if from == PeerId::Prover(prover_id) => self.assign(c, from, prover_id),
             WireMsg::SubmitProverOutput { output } => match from {
                 PeerId::Prover(by) => self.on_output(c, by, output),
                 _ => Err("proofs come from provers".into()),
@@ -2385,14 +2596,14 @@ mod tests {
                 let mut l = Lent::default();
                 for s in 0..strangers {
                     if l.free_for(STRANGE + s) {
-                        l.lend(STRANGE + s, 100);
+                        l.lend(STRANGE + s, 0, 100);
                         if spoil {
                             l.passes(STRANGE + s, 100);
                         }
                     }
                 }
                 assert!(l.free_for(own) && l.free_for(named));
-                l.lend(own, 100);
+                l.lend(own, 0, 100);
                 assert!(l.has(own) && !l.free_for(named) && !l.free_for(STRANGE + 9), "one of the network's own has it, and nobody starts beside it");
             }
         }
@@ -2402,13 +2613,13 @@ mod tests {
             let now = lease * n as u64;
             l.expire(now, lease);
             assert!(l.free_for(s) && l.takes_from(s).is_err());
-            l.lend(s, now + lease);
-            l.lend(s, now + 5 * lease);
+            l.lend(s, now, now + lease);
+            l.lend(s, now, now + 5 * lease);
             assert!(l.takes_from(s).is_ok() && !l.free_for(s + 1), "asking again makes no lease longer");
         }
         // So many of what is no proof in a lease, under however many keys.
         let mut l = Lent::default();
-        let looked = (0..50).filter(|s| l.free_for(STRANGE + s) && { l.lend(STRANGE + s, lease); l.passes(STRANGE + s, lease); true }).count();
+        let looked = (0..50).filter(|s| l.free_for(STRANGE + s) && { l.lend(STRANGE + s, 0, lease); l.passes(STRANGE + s, lease); true }).count();
         assert!(looked == TRIES as usize && l.free_for(own));
         l.expire(lease, lease);
         assert!(l.free_for(STRANGE));

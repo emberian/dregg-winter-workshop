@@ -166,7 +166,7 @@ pub const V_BOND_ACCOUNT: usize = 138;
 /// The current committee: [`Handoff::to_bytes`] without the instance, which is the vault's address.
 pub const V_COMMITTEE: usize = 170;
 pub const V_STATE: usize = V_COMMITTEE + HANDOFF_BODY;
-/// The digest of the last settled batch, zero before the first.
+/// Which batches settled ([`trail`]), up to the last; zero before the first.
 pub const V_LAST_BATCH: usize = V_STATE + 50;
 pub const V_SEQ: usize = V_LAST_BATCH + 32;
 /// Deposits recorded, their chain and their sum.
@@ -434,7 +434,9 @@ pub fn members_root(h: &impl Keccak256Oracle, members: &[u8]) -> Digest {
 
 // --- Batches ---
 
-pub const HEADER_BYTES: usize = 32 + 8 + 8 + 50 + 50 + 144 + 8 + 32 + 32 + 8 + TIP_BYTES;
+pub const HEADER_BYTES: usize = 32 + 8 + 8 + 50 + 50 + 144 + 8 + 32 + 32 + 8 + TIP_BYTES + 32;
+/// Batches that one settlement takes, at most: a check of one proof of all of them. The digests of all but the last are in the settlement's transaction.
+pub const MOST_AT_ONCE: usize = 64;
 pub const CERT_TAG: &[u8; 8] = b"SSQCERT1";
 pub const CERT_BYTES: usize = 40;
 
@@ -456,6 +458,8 @@ pub struct Header {
     pub exits_total: u64,
     /// The chain's tip after the batch's blocks. Of a batch of entries alone, which has no block of a producer: the vault's.
     pub tip: Tip,
+    /// Every batch before this one ([`trail`]). So whoever certifies a header certifies all of them.
+    pub trail: Digest,
 }
 
 impl Header {
@@ -472,6 +476,7 @@ impl Header {
         put(&mut out, &mut at, self.exits_root);
         put(&mut out, &mut at, self.exits_total.to_le_bytes());
         put(&mut out, &mut at, self.tip.to_bytes());
+        put(&mut out, &mut at, self.trail);
         out
     }
 
@@ -489,12 +494,24 @@ impl Header {
             exits_root: get(b, &mut at),
             exits_total: u64::from_le_bytes(get(b, &mut at)),
             tip: Tip::from_bytes(&get(b, &mut at)),
+            trail: get(b, &mut at),
         }
     }
 
     pub fn digest(&self, h: &impl Keccak256Oracle) -> Digest {
-        h.keccak256_slices(&[b"SSQHEAD2", &self.to_bytes()])
+        h.keccak256_slices(&[b"SSQHEAD3", &self.to_bytes()])
     }
+
+    /// The trail of the batch after this one.
+    pub fn leaves(&self, h: &impl Keccak256Oracle) -> Digest {
+        trail(h, &self.trail, &self.digest(h))
+    }
+}
+
+/// The name of all batches up to one: of those before it, `before`, which is zero for the first, and of its header's digest. A vault has that of all that it settled
+/// ([`V_LAST_BATCH`]).
+pub fn trail(h: &impl Keccak256Oracle, before: &Digest, batch: &Digest) -> Digest {
+    h.keccak256_slices(&[b"SSQTRAIL", before, batch])
 }
 
 /// What a member signs of a batch.
@@ -673,8 +690,13 @@ mod tests {
             exits_root: [9; 32],
             exits_total: 10,
             tip: Tip { length: 11, slot: 12, counts: [13; 11] },
+            trail: [14; 32],
         };
         assert_eq!(Header::from_bytes(&h.to_bytes()), h);
+        // What the vault has after a batch names it and all before it.
+        let next = Header { seq: 4, trail: h.leaves(&H), ..h };
+        assert_eq!(next.leaves(&H), trail(&H, &trail(&H, &h.trail, &h.digest(&H)), &next.digest(&H)));
+        assert_ne!(next.leaves(&H), Header { trail: Header { exits_total: 11, ..h }.leaves(&H), ..next }.leaves(&H));
         for s in [0, 9, 10, 99, 100, u64::MAX] {
             let (burn, bounty) = burn_and_bounty(s);
             assert!(burn + bounty == s && 9 * s as u128 <= 10 * burn as u128);

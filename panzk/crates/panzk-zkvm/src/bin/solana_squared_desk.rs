@@ -184,7 +184,7 @@ impl Desk {
             (key_of(&NOTES), account(&VkDesc::Shielded(key), notes.commitment(), 0)),
         ];
         let ledger = Ledger::genesis(accounts, &[]).map_err(why)?;
-        let at = Place { instance: VAULT, epoch: 0, seq: 0, inbox_chain: [0; 32], tip: Tip::GENESIS };
+        let at = Place { instance: VAULT, epoch: 0, seq: 0, inbox_chain: [0; 32], tip: Tip::GENESIS, trail: [0; 32] };
         let now = State { ledger, at, inbox: 0, notes, pool: START, leaves: vec![], spent: vec![], records: vec![], count: 0, light: vec![] };
         let mut d = Desk { world, of, key, committee, roster, faucet, now };
         // The first batch brings the lamports in.
@@ -234,6 +234,7 @@ impl Desk {
         next.inbox += taken;
         next.at.seq += 1;
         next.at.inbox_chain = s.header.inbox_chain;
+        next.at.trail = s.header.leaves(&dsig_solana_wire::keccak::HostKeccak256);
         next.count += 1;
         self.now = next;
         Ok(())

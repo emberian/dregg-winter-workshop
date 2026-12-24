@@ -560,7 +560,7 @@ impl Sim {
                     }
                     self.alerts.push((p, kind));
                 }
-                NodeEffect::WsBroadcast(_) => {}
+                NodeEffect::WsBroadcast(_) | NodeEffect::Proved { .. } => {}
                 NodeEffect::RunProverJob(job) => {
                     let PeerId::Prover(id) = p else { panic!("{p:?} is no prover") };
                     let output = execute_prover_job(&job, self.c.manifest.bin_profile(), id, false).unwrap();
@@ -1422,7 +1422,7 @@ fn one_broken_promise_costs_the_bond_though_the_watchtower_forgets_and_l1_moves_
     // Batch 0 is as it was promised.
     s.until("a first look at L1", 5_000, |s| s.open() == Some(0));
     next(&mut s, 0);
-    assert_eq!(s.audit.promises.iter().map(|p| (p.seq, p.digest)).collect::<Vec<_>>(), [(0, s.vault().last_batch)]);
+    assert_eq!(s.audit.promises.iter().map(|p| (p.seq, p.digest)).collect::<Vec<_>>(), [(0, s.vault().settled[0])]);
     s.until("the watchtower told", 5_000, |s| promises(s) == Some(1));
 
     // Batch 1 is not. What the operator says of it reaches nobody but Alice.
@@ -1445,7 +1445,7 @@ fn one_broken_promise_costs_the_bond_though_the_watchtower_forgets_and_l1_moves_
     next(&mut s, 2);
     next(&mut s, 3);
     let v = s.vault();
-    assert!(v.seq >= 4 && v.last_batch != v.settled[1], "the vault's last batch is another");
+    assert!(v.seq >= 4 && v.settled[3] != v.settled[1], "the vault's last batch is another");
 
     // Of what was settled, no promise convicts, one ahead of L1 neither.
     let kept = (0..v.seq).map(|q| (q, v.settled[q as usize])).chain([(v.seq, [0xA1; 32])]);
@@ -1524,7 +1524,7 @@ fn a_prover_holds_a_job_no_longer_than_its_lease() {
 #[test]
 fn a_batch_s_two_proofs_are_lent_at_once() {
     let room = format!("open:{}", hex::encode([7; 32]));
-    let c = cluster((4, 1), |m| m.execution = L1ExecutionKind::L1ZkProof { room: room.clone() });
+    let c = cluster((4, 1), |m| m.execution = L1ExecutionKind::in_room(room.clone()));
     let mut s = Sim::new(&c, 5, 0, None);
     for p in [0, 1] {
         s.nodes.insert(PeerId::Prover(p), None);

@@ -9,7 +9,7 @@
 //! signs it by [`crate::intent::review`], which knows nothing of where it came from.
 
 use dsig_solana_wire::bridge_vault::{
-    B_CLAIMED, B_PAYER, BATCH_LEN, BATCH_SEED, CLAIM, DEPOSIT, DEPOSIT_SEED, EXIT_DEPTH, HEADER_BYTES, Header, MAX_EXITS, V_DEPOSITS, V_SEQ, VAULT_SEED, VAULT_SPACE,
+    B_CLAIMED, B_DIGEST, B_EXITS, B_PAYER, B_SETTLER, BATCH_LEN, BATCH_SEED, CLAIM, DEPOSIT, DEPOSIT_SEED, EXIT_DEPTH, HEADER_BYTES, Header, MAX_EXITS, MOST_AT_ONCE, V_DEPOSITS, V_SEQ, VAULT_SEED, VAULT_SPACE,
     exit_leaf, exit_node, paid_to,
 };
 use dsig_solana_wire::claim_run::{Reader, dg};
@@ -164,8 +164,8 @@ record! {
     #[derive(Debug)]
     pub struct Places {
         pub vault: String,
-        /// The record of a settled batch, which is closed when all it pays is claimed.
-        pub batch: Option<String>,
+        /// Where the record can be of what the batch pays: at the batch, or at one before it that was settled with it at once, the nearest first. It is closed when all in it is claimed.
+        pub records: Vec<String>,
         /// The shell of an account that crosses.
         pub shell: Option<String>,
     }
@@ -175,7 +175,10 @@ pub fn places(pins: &Pins, seq: Option<Num>, account: Option<Hex<32>>) -> Result
     let bridge = pinned(pins.bridge, "bridge")?.0;
     Ok(Places {
         vault: base58(&pinned(pins.vault, "vault")?.0),
-        batch: seq.map(|s| batch_record(pins, s.0)).transpose()?.map(|a| base58(&a)),
+        records: match seq {
+            Some(s) => (s.0.saturating_sub(MOST_AT_ONCE as u64 - 1)..=s.0).rev().map(|n| Ok(base58(&batch_record(pins, n)?))).collect::<Result<_, String>>()?,
+            None => vec![],
+        },
         shell: account.map(|a| base58(&derived(&[SHELL_SEED, &a.0], &bridge))),
     })
 }
@@ -298,27 +301,35 @@ record! {
     }
 }
 
+/// The root over `exits` where L1 settles them at once from batch `first` on, and the path of each.
+fn tree(exits: &[Paid], vault: &Address, first: u64) -> Result<(Address, Vec<[Address; EXIT_DEPTH]>), String> {
+    if exits.len() > MAX_EXITS {
+        return Err("More exits than a settlement has.".into());
+    }
+    let (k, mut level) = (HostKeccak256, vec![[0; 32]; MAX_EXITS]);
+    for (i, (leaf, x)) in level.iter_mut().zip(exits).enumerate() {
+        let x = Crossing { to: short(&solana_key(&x.to.0)), n: x.lamports.0, kind: x.kind.0, data: dg(&x.data.0) };
+        *leaf = exit_leaf(&k, vault, first, i as u32, &x);
+    }
+    let mut paths = vec![[[0; 32]; EXIT_DEPTH]; exits.len()];
+    for d in 0..EXIT_DEPTH {
+        paths.iter_mut().enumerate().for_each(|(i, p)| p[d] = level[(i >> d) ^ 1]);
+        level = level.chunks(2).map(|c| exit_node(&k, &c[0], &c[1])).collect();
+    }
+    Ok((level[0], paths))
+}
+
 impl Exits {
-    /// The header, and the path of each exit under its root.
-    fn read(&self, pins: &Pins) -> Result<(Header, Vec<[Address; EXIT_DEPTH]>), String> {
-        let (h, k) = (Header::from_bytes(&self.header.0), HostKeccak256);
-        if h.instance != pinned(pins.vault, "vault")?.0 || self.exits.len() > MAX_EXITS {
+    /// The header, whose exits these are.
+    fn read(&self, pins: &Pins) -> Result<Header, String> {
+        let h = Header::from_bytes(&self.header.0);
+        if h.instance != pinned(pins.vault, "vault")?.0 {
             return Err("The batch is of another vault.".into());
         }
-        let mut level = vec![[0; 32]; MAX_EXITS];
-        for (i, (leaf, x)) in level.iter_mut().zip(&self.exits).enumerate() {
-            let x = Crossing { to: short(&solana_key(&x.to.0)), n: x.lamports.0, kind: x.kind.0, data: dg(&x.data.0) };
-            *leaf = exit_leaf(&k, &h.instance, h.seq, i as u32, &x);
-        }
-        let mut paths = vec![[[0; 32]; EXIT_DEPTH]; self.exits.len()];
-        for d in 0..EXIT_DEPTH {
-            paths.iter_mut().enumerate().for_each(|(i, p)| p[d] = level[(i >> d) ^ 1]);
-            level = level.chunks(2).map(|c| exit_node(&k, &c[0], &c[1])).collect();
-        }
-        if level[0] != h.exits_root {
+        if tree(&self.exits, &h.instance, h.seq)?.0 != h.exits_root {
             return Err("The exits are not the ones the batch's header has.".into());
         }
-        Ok((h, paths))
+        Ok(h)
     }
 
     /// Checked against the header: the number of each exit that pays `to` lamports alone.
@@ -328,24 +339,61 @@ impl Exits {
     }
 }
 
-record! {
-    #[derive(Debug)]
-    pub struct Mine {
-        pub index: usize,
-        pub claimed: bool,
-    }
-}
-
 /// Which exits the batch's record has as claimed. The record is closed, and `record` empty, when all are.
 pub fn claimed(record: &[u8], index: usize) -> bool {
     record.get(B_CLAIMED + index / 8).is_none_or(|b| b >> (index % 8) & 1 == 1)
 }
 
 record! {
-    /// L1's payment of exit `index`, which anybody may ask for. The blob is the batch's record.
+    /// Batches after one another that L1 settled at once, most often one. What they all pay is in one record, at the number of the first.
+    #[derive(Clone, Debug)]
+    pub struct AtOnce {
+        of: Vec<Exits>,
+    }
+}
+
+/// What a record says of [`AtOnce`]: the batches' payments in order, their paths, and where those of batch `seq` begin.
+struct Recorded {
+    first: Header,
+    all: Vec<Paid>,
+    paths: Vec<[Address; EXIT_DEPTH]>,
+    from: usize,
+}
+
+impl AtOnce {
+    /// Whether `record` is of these batches and no more: its digest is the last one's.
+    pub fn is_whole(&self, record: &[u8]) -> Result<bool, String> {
+        let last = self.of.last().ok_or("No batch.")?;
+        Ok(record.get(B_DIGEST..B_EXITS) == Some(&Header::from_bytes(&last.header.0).digest(&HostKeccak256)[..]))
+    }
+
+    fn read(&self, pins: &Pins, seq: u64, record: &[u8]) -> Result<Recorded, String> {
+        let headers = self.of.iter().map(|x| x.read(pins)).collect::<Result<Vec<_>, _>>()?;
+        let first = *headers.first().ok_or("No batch.")?;
+        if headers.windows(2).any(|h| h[1].seq != h[0].seq + 1 || h[1].trail != h[0].leaves(&HostKeccak256)) || !self.is_whole(record)? {
+            return Err("These are not the batches that Solana settled at once.".into());
+        }
+        let before = headers.iter().position(|h| h.seq == seq).ok_or("The batch is not among those that Solana settled at once.")?;
+        let all: Vec<Paid> = self.of.iter().flat_map(|x| x.exits.iter().cloned()).collect();
+        let (root, paths) = tree(&all, &first.instance, first.seq)?;
+        if record.get(B_EXITS..B_SETTLER) != Some(&root[..]) {
+            return Err("The exits are not the ones that Solana has.".into());
+        }
+        Ok(Recorded { first, all, paths, from: self.of[..before].iter().map(|x| x.exits.len()).sum() })
+    }
+
+    /// Whether exit `index` of batch `seq` is claimed.
+    pub fn is_claimed(&self, pins: &Pins, seq: u64, index: usize, record: &[u8]) -> Result<bool, String> {
+        Ok(claimed(record, self.read(pins, seq, record)?.from + index))
+    }
+}
+
+record! {
+    /// L1's payment of exit `index` of batch `seq`, which anybody may ask for. The blob is the record of the batches that settled with it.
     #[derive(Clone, Debug)]
     pub struct Claim {
-        of: Exits,
+        of: AtOnce,
+        seq: Num,
         index: usize,
         blockhash: Hex<32>,
     }
@@ -353,13 +401,14 @@ record! {
 
 impl Claim {
     pub fn transaction(&self, pins: &Pins, me: &Address, record: &[u8]) -> Result<Bytes, String> {
-        let (h, paths) = self.of.read(pins)?;
-        let (x, path) = self.of.exits.get(self.index).zip(paths.get(self.index)).ok_or("No exit of that number.")?;
         let record: &[u8; BATCH_LEN] = record.try_into().map_err(|_| "The batch is not settled, or all it pays is claimed.")?;
-        if claimed(record, self.index) {
+        let r = self.of.read(pins, self.seq.0, record)?;
+        let (h, index) = (r.first, r.from + self.index);
+        let (x, path) = r.all.get(index).zip(r.paths.get(index)).ok_or("No exit of that number.")?;
+        if claimed(record, index) {
             return Err("The exit is claimed already.".into());
         }
-        let data = [&[CLAIM][..], &h.seq.to_le_bytes(), &(self.index as u32).to_le_bytes(), &x.lamports.0.to_le_bytes(), &x.kind.0.to_le_bytes(), &x.data.0, path.as_flattened()].concat();
+        let data = [&[CLAIM][..], &h.seq.to_le_bytes(), &(index as u32).to_le_bytes(), &x.lamports.0.to_le_bytes(), &x.kind.0.to_le_bytes(), &x.data.0, path.as_flattened()].concat();
         let payer: Address = record[B_PAYER..B_PAYER + 32].try_into().expect("32 bytes");
         let accounts = [(h.instance, false, true), (batch_record(pins, h.seq)?, false, true), (paid_to(record, &x.to.0), false, true), (payer, false, true)];
         Ok(transaction(me, &self.blockhash.0, Instruction { program: pinned(pins.bridge, "bridge")?.0, accounts: &accounts, data }))

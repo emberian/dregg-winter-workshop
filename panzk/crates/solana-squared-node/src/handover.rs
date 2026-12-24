@@ -72,12 +72,12 @@ pub fn needs_seed(dir: &Path, first: &Handoff) -> bool {
     !dir.join("closed").join(Closed::name(first)).exists() && !crate::terms::has_steps(&dir.join(crate::terms::DIR))
 }
 
-/// What a vault on L1 has: its committee, how many batches have settled, and the digest of the last.
+/// What a vault on L1 has: its committee, how many batches have settled, and which ([`dsig_solana_wire::bridge_vault::trail`]).
 #[derive(Clone, Copy)]
 pub(crate) struct Above {
     pub(crate) roster: Handoff,
     pub(crate) seq: u64,
-    pub(crate) last_batch: [u8; 32],
+    pub(crate) trail: [u8; 32],
 }
 
 /// Whether a member that said `said` may sign that `next` comes after `now`.
@@ -85,7 +85,7 @@ fn may_close(now: &Handoff, next: &Handoff, l1: &Above, said: &ReplayState) -> R
     if l1.roster != *now {
         return Err("L1 has another committee than this member's".into());
     }
-    if !now.followed_by(&HostKeccak256, next, &l1.last_batch) {
+    if !now.followed_by(&HostKeccak256, next, &l1.trail) {
         return Err("not an entry that L1 would take after its last settled batch".into());
     }
     match said.committee_header_sigs.last_key_value() {
@@ -100,7 +100,7 @@ pub fn close(cfg: &RoleConfig, m: &NetworkManifest, next: &Handoff, l1: &L1Vault
     let (_wal, records) = Wal::open(&cfg.wal_dir).map_err(|e| e.to_string())?;
     let (now, seed) = (m.handoff()?, cfg.member_master_seed_file.as_deref().ok_or("not a member of a committee: no member_master_seed_file")?);
     let key = load_ed25519_signing_key(cfg.secret_key_file.as_ref().ok_or("this role needs secret_key_file")?)?;
-    let l1 = Above { roster: l1.roster.to_handoff()?, seq: l1.seq, last_batch: l1.last_batch };
+    let l1 = Above { roster: l1.roster.to_handoff()?, seq: l1.seq, trail: l1.trail };
     sign(&mut Closed::open(&cfg.wal_dir)?, &now, next, &l1, &ReplayState::from_records(&records), seed, &key)
 }
 
@@ -127,8 +127,8 @@ mod tests {
         Handoff { epoch: now.epoch + 1, prev_entry: now.digest(&HostKeccak256), prev_closing_batch: closing, members_root: [members; 32], ..*now }
     }
 
-    fn vault(roster: &Handoff, seq: u64, last_batch: [u8; 32]) -> Above {
-        Above { roster: *roster, seq, last_batch }
+    fn vault(roster: &Handoff, seq: u64, trail: [u8; 32]) -> Above {
+        Above { roster: *roster, seq, trail }
     }
 
     fn signed(upto: u64) -> ReplayState {

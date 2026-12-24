@@ -510,7 +510,7 @@ fn stakers_certify_what_settles() {
     let ix = p.l.settle_ix(&h, &block, false, &[]);
     println!("a batch the stakers certified: {} bytes, {} units", size(&p.l, std::slice::from_ref(&ix)), p.l.send(&[ix], false).unwrap().compute_units_consumed);
     p.n = n;
-    assert_eq!((p.l.vault_u64(l1::V_SEQ), p.l.vault_32(l1::V_LAST_BATCH)), (1, h.digest(&H)));
+    assert_eq!((p.l.vault_u64(l1::V_SEQ), p.l.vault_32(l1::V_LAST_BATCH)), (1, h.leaves(&H)));
     assert_eq!(l1::settled_digest(&p.vault(), 0), Some(h.digest(&H)));
     // The next number was certified for another batch.
     p.l.warp(1);

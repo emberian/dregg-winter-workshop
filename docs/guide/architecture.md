@@ -30,7 +30,7 @@ Whoever opens a vault chooses what it asks of a batch. The choice cannot be chan
 | `keygen --execution` | `committee-fast-path` (the default) | `l1-proof` |
 | Solana checks | the quorum's signatures, the order of batches, that no more SOL leaves than came in | that, and a proof of the whole batch |
 | A dishonest quorum can | settle a false state | stop, delay, or hold back data; not settle a false state |
-| Cost of a batch on Solana | 4,936 to 15,482 units | [59.1 million units in 134 transactions](monitoring.md#what-it-costs) on Devnet, whatever is in it |
+| Cost of a batch on Solana | 4,936 to 15,482 units | [59.1 million units in 134 transactions](monitoring.md#what-it-costs) on Devnet, whatever is in it. [Batches that wait](provers.md#when-more-batches-come-than-solana-takes-one-by-one) share one |
 | Accounts | public accounts, a shielded pool, Solana programs | accounts under one-time keys |
 
 A third mode, `step-ledger-run`, has Solana run the batch's items itself. It needs the Rust vault program: the one that Lean writes has no `RUN_OPEN`, and `keygen` says so. The public Devnet network settles by proof.

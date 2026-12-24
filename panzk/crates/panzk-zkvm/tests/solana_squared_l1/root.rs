@@ -5,9 +5,20 @@ use panzk_zkvm::solana_squared::step::fold::{self, FoldBook, Keys as FoldKeys, f
 
 use super::*;
 
+impl L1 {
+    /// Settle `h` by `check`, and with it the batches with the digests `between` before it.
+    fn settle_all(&mut self, h: &Header, between: &[[u8; 32]], check: Pubkey) -> TransactionResult {
+        self.warp(h.tip.slot.saturating_sub(self.slot()));
+        let cert = self.certificate(h, &[0, 1, 2]);
+        let ix = self.settle_ix(h, &[&[0], cert.members.as_flattened(), between.as_flattened()].concat(), true, &[check]);
+        self.send(&[Self::signed(&cert, &cert_message(&h.digest(&H))), ix], true)
+    }
+}
+
 /// Four batches of two rooms, 27 transactions, each proved by itself; two folds of them; and the root over the two folds, whose proof is
-/// all that L1 is given. The vault goes from the root before the first batch to the root after the last, and every batch's exits are
-/// claimed under the one settlement. A header that stops at a root in the middle is refused, and so is a check that is told one exit less.
+/// all that L1 is given, with the certificate of the last batch and the digests of the others. The vault goes from the root before the first batch to the
+/// root after the last, has the digest of each, and every batch's exits are claimed under the one settlement. What is refused: a header that stops at a root in
+/// the middle, a batch left out, two in another order, another batch than the one that the last header names, and a check that is told one exit less.
 #[test]
 fn a_fold_of_folds_settles() {
     let sem_vm = std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/artifacts/sem_vm"));
@@ -18,20 +29,25 @@ fn a_fold_of_folds_settles() {
     let genesis = step_ledger(id).ledger;
     let mut c = step_ledger(id);
     let inst = c.chain.instance();
-    let (mut kids, mut deposits, mut exits, mut roots) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    let (mut kids, mut deposits, mut exits, mut made) = (Vec::new(), Vec::new(), Vec::new(), Vec::<(Digest, Vec<Crossing>, u64)>::new());
     for (i, (name, n)) in [("small", 1), ("open", 10), ("open", 2), ("small", 1)].into_iter().enumerate() {
         let p = paid(&mut c, n, bob);
         let (kid, after) = p.batch.prove_child(name, [i as u8 + 70; 32]).unwrap();
-        (deposits.extend(p.deposits), exits.extend(p.exits), roots.push(after.commitment()));
+        deposits.extend(p.deposits);
+        made.push((after.commitment(), p.exits.clone(), deposits.len() as u64));
+        exits.extend(p.exits);
         c.ledger = after;
         kids.push(kid);
     }
     let folds: Vec<fold::Child> = kids.chunks(2).zip(80..).map(|(k, seed)| fold_book().prove_child(&inst, &keys, &[&k[0], &k[1]], [seed; 32]).unwrap()).collect();
     let t = Instant::now();
-    let proof = root.prove_l1(&inst, &keys, &[&folds[0], &folds[1]], Opening1::COMMON, [90; 32]).unwrap();
+    let proof = root.prove_l1(&inst, &keys, &[&folds[0], &folds[1]], Opening1::EVERYDAY, [90; 32]).unwrap();
     let proved = t.elapsed();
     let programs = room_programs(fold::ROOT);
-    let digest = H.keccak256(&[&[0xFF; 4][..], machine::bytes(&proof.key(&programs).unwrap())].concat());
+    let of_proof = proof.key(&programs).unwrap();
+    let kept = std::fs::read(sem_vm.join("solana_squared_l1").join(fold::ROOT).join(fold::KEY_FILE)).unwrap();
+    assert!(kept == machine::bytes(&of_proof), "the key that was emitted is another than this proof's");
+    let digest = H.keccak256(&[&[0xFF; 4][..], machine::bytes(&of_proof)].concat());
     let mut l = L1::open_with(&genesis.commitment(), step_name(&c, &[digest]));
     l.svm.airdrop(&l.payer.pubkey(), 1_000_000_000_000).unwrap();
     deposits.iter().for_each(|d| l.deposit(d.n, A));
@@ -47,13 +63,36 @@ fn a_fold_of_folds_settles() {
     let (checked, [program, weight, openings]) = l.check(&key, check, &words).unwrap();
     assert!(checked.most <= CRANK_LIMIT as u64);
     let told = l.tell(check, &deposits, &exits, &[digest]).unwrap();
-    let good = header_of(&l, &genesis.commitment(), *roots.last().unwrap(), &above);
-    let h = Header { post_state: roots[1], ..good };
-    assert_eq!(error_of(l.settle_with(&h, &l.certificate(&h, &[0, 1, 2]), true, &[check])), DENIED);
+    // The headers of the four, each of what its own batch did, as its committee signed it.
+    let mut headers: Vec<Header> = Vec::new();
+    for (i, (post, paid, inbox)) in made.iter().enumerate() {
+        let own: Vec<Exit> = paid.iter().map(|e| Exit::pay(bob, e.n)).collect();
+        let before = headers.last().map_or((genesis.commitment(), l.next_tip(), [0; 32]), |h| (h.post_state, h.tip.block(h.tip.slot + 1).unwrap(), h.leaves(&H)));
+        let inbox_chain = if *inbox == 0 { [0; 32] } else { l.svm.get_account(&l.record(l1::DEPOSIT_SEED, inbox - 1)).unwrap().data[l1::D_CHAIN..l1::D_SUM].try_into().unwrap() };
+        headers.push(Header {
+            seq: i as u64, prev_state: before.0, tip: before.1, trail: before.2, inbox: *inbox, inbox_chain, exits_root: exit_tree(&l.vault.to_bytes(), i as u64, &own).0,
+            ..header_of(&l, &before.0, *post, &own)
+        });
+    }
+    let digests: Vec<[u8; 32]> = headers.iter().map(|h| h.digest(&H)).collect();
+    let good = headers[3];
+    assert_eq!(error_of(l.settle_all(&headers[1], &digests[..1], check)), DENIED);
+    assert!(bad_state(l.settle_all(&good, &[digests[0], digests[2], digests[1]], check)));
+    assert!(bad_state(l.settle_all(&good, &[digests[0], [7; 32], digests[2]], check)));
+    assert!(bad_state(l.settle_all(&Header { seq: 2, ..good }, &[digests[0], digests[2]], check)));
+    assert!(bad_state(l.settle_all(&Header { trail: headers[2].trail, ..good }, &digests[..3], check)));
     let mut settled = Spent::default();
-    settled.add(l.settle_with(&good, &l.certificate(&good, &[0, 1, 2]), true, &[check])).unwrap();
+    settled.add(l.settle_all(&good, &digests[..3], check)).unwrap();
+    assert_eq!((l.vault_u64(l1::V_SEQ), l.vault_32(l1::V_LAST_BATCH)), (4, good.leaves(&H)));
+    // Each is among the settled ones as it was certified, and a promise of any of them is judged by that.
+    let v = l.svm.get_account(&l.vault).unwrap().data;
+    for (seq, digest) in (0..).zip(&digests) {
+        assert_eq!(l1::settled_digest(&v, seq), Some(*digest));
+        let p = dsig_solana_wire::samasika::Preconf { instance: good.instance, slot: good.tip.slot, seq, digest: *digest };
+        assert!(!p.broken(&v) && dsig_solana_wire::samasika::Preconf { digest: [9; 32], ..p }.broken(&v));
+    }
     for i in 0..exits.len() {
-        l.claim(&good, &above, i, 1_000_000).unwrap();
+        l.claim(&headers[0], &above, i, 1_000_000).unwrap();
     }
     assert_eq!(l.svm.get_balance(&Pubkey::new_from_array(bob)), Some(1_000_000 * exits.len() as u64));
     println!(

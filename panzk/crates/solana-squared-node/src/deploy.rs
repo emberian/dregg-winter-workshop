@@ -13,9 +13,13 @@ use std::fs;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 
+use panzk_zkvm::solana_squared::step::{fold, l1::Programs};
 use serde_json::json;
 
 use crate::config::{ClusterManifest, ClusterNodeSpec, L1ExecutionKind, NetworkManifest, RoleConfig, RoleKind, for_the_owner};
+
+/// What a new network pays a prover outside it for the proof by which a batch settles alone: a hundredth and a half of what the settlement costs.
+const PROVER_LAMPORTS: u64 = 10_000;
 
 /// The files under `keys/` that a node of a role holds, as `solana-squared keygen` names them.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -66,6 +70,7 @@ pub(crate) fn role_config(role: RoleKind, index: u32, bind_addr: String, keys: &
         prover_id: (role == RoleKind::Prover).then_some(index),
         producer_index: (role == RoleKind::Sequencer).then_some(index),
         gpu,
+        prover_lamports: PROVER_LAMPORTS,
         ..RoleConfig::bare(role, &bind_addr, wal_dir, network_manifest)
     }
 }
@@ -292,9 +297,17 @@ const PROVIDER_KEY: &str = "provider.key";
 /// vault's room where L1 checks proofs.
 fn artifacts(network: &NetworkManifest, out: &Path, written: &mut Vec<PathBuf>) -> Result<(), String> {
     let mut files: Vec<(PathBuf, PathBuf)> = crate::book::STATEMENTS.iter().map(|f| (crate::book::statements_dir().join(f), f.into())).collect();
-    if let L1ExecutionKind::L1ZkProof { room, .. } = &network.execution {
+    if let L1ExecutionKind::L1ZkProof { room, root } = &network.execution {
         let rooms = crate::core::rooms_dir();
-        files.extend(panzk_zkvm::solana_squared::step::l1::Programs::files(crate::l1::room_name(room)).into_iter().map(|f| (rooms.join(&f), Path::new("rooms").join(f))));
+        let of = |name: &str| Programs::files(name).into_iter().map(|f| (rooms.join(&f), Path::new("rooms").join(f)));
+        files.extend(of(crate::l1::room_name(room)));
+        if root.is_some() {
+            files.extend(of(fold::ROOT));
+            files.push((rooms.join(fold::ROOT).join(fold::KEY_FILE), Path::new("rooms").join(fold::ROOT).join(fold::KEY_FILE)));
+            // What folds are made with is beside the rooms, here as there ([`crate::core::folding`]).
+            let beside = rooms.parent().ok_or("no directory of the programs")?;
+            files.extend(fold::files().into_iter().map(|f| (beside.join(&f), f)));
+        }
     }
     for (from, to) in files {
         copy(&from, out.join("artifacts").join(to), written)?;

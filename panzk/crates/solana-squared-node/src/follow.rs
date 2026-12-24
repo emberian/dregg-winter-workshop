@@ -120,6 +120,8 @@ impl Batch {
 struct At {
     next: u64,
     inbox_chain: [u8; 32],
+    /// The batches before it ([`Header::leaves`]).
+    trail: [u8; 32],
     ledger: Ledger,
     /// The Solana accounts that came down, whose data the ledger has only the digests of.
     held: BTreeMap<[u8; 32], Held>,
@@ -130,6 +132,7 @@ impl At {
         let mut w = BinWriter::new();
         w.u64(self.next);
         w.fixed(&self.inbox_chain);
+        w.fixed(&self.trail);
         w.bytes(&self.ledger.to_snapshot_bytes());
         w.u32(self.held.len() as u32);
         for (k, h) in &self.held {
@@ -141,9 +144,9 @@ impl At {
 
     fn from_bytes(b: &[u8]) -> Option<Self> {
         let mut r = BinReader::new(b);
-        let (next, inbox_chain, ledger) = (r.u64()?, r.fixed()?, Ledger::from_snapshot_bytes(r.slice(MOST as usize)?)?);
+        let (next, inbox_chain, trail, ledger) = (r.u64()?, r.fixed()?, r.fixed()?, Ledger::from_snapshot_bytes(r.slice(MOST as usize)?)?);
         let held = (0..r.u32()?).map(|_| Some((r.fixed()?, Held::read(&mut r)?))).collect::<Option<_>>()?;
-        r.is_empty().then_some(At { next, inbox_chain, ledger, held })
+        r.is_empty().then_some(At { next, inbox_chain, trail, ledger, held })
     }
 
     /// Go on by `b`, which follows from here if its header is what its data makes of this ledger. After an error this is good for nothing.
@@ -155,9 +158,9 @@ impl At {
         let no = "published data that is no batch's";
         let (deposits, exits) = flows_of(&b.data).ok_or(no)?;
         let accounts = accounts_of(&b.data).ok_or(no)?;
-        let at = Place { instance: h.instance, epoch: h.epoch, seq: h.seq, inbox_chain: self.inbox_chain, tip: h.tip };
+        let at = Place { instance: h.instance, epoch: h.epoch, seq: h.seq, inbox_chain: self.inbox_chain, tip: h.tip, trail: self.trail };
         if header_of(&at, self.ledger.inbox, &h.prev_state, &h.post_state, &deposits, &exits, h.zoda).map_err(|e| format!("{e:?}"))? != *h {
-            return Err("its header has other deposits or exits than its data".into());
+            return Err("its header has other deposits or exits than its data, or names other batches before it".into());
         }
         self.ledger.replay(&b.data).map_err(|e| format!("its data makes no ledger: {e:?}"))?;
         if self.ledger.commitment() != h.post_state {
@@ -166,7 +169,7 @@ impl At {
         self.held.extend(accounts);
         let ledger = &self.ledger;
         self.held.retain(|k, h| ledger.data_of(&key_of(k)) == Some(h.digest()));
-        (self.next, self.inbox_chain) = (h.seq + 1, h.inbox_chain);
+        (self.next, self.inbox_chain, self.trail) = (h.seq + 1, h.inbox_chain, h.leaves(&HostKeccak256));
         Ok(())
     }
 }
@@ -218,7 +221,7 @@ impl Follower {
         }
         let (batches, marks) = (Records::open(&dir.join("batches")).map_err(disk)?, Records::open(&dir.join("state")).map_err(disk)?);
         let steps = marks.get(STEPS).ok().flatten().and_then(|b| crate::terms::read_steps(&b)).filter(|s| follow(&anchor, s).is_some()).unwrap_or_default();
-        let at = At { next: 0, inbox_chain: [0; 32], ledger: m.genesis_ledger()?, held: BTreeMap::new() };
+        let at = At { next: 0, inbox_chain: [0; 32], trail: [0; 32], ledger: m.genesis_ledger()?, held: BTreeMap::new() };
         let sources = urls.iter().map(|u| Source { url: u.trim_end_matches('/').into(), trouble: None, lied: 0 }).collect();
         // It goes by no step book, so the name of the ledger is the manifest's.
         let named: [u8; 32] = decode_hex_exact("step_instance_hex", &m.step_instance_hex)?;
@@ -243,8 +246,8 @@ impl Follower {
     fn reload(&mut self, to: u64) -> Result<(), String> {
         let marked = self.marks.get(LEDGER).ok().flatten().and_then(|b| At::from_bytes(&b)).filter(|a| a.next <= to);
         // The root in the file of the last batch before it: a ledger that is not of the batches here begins again.
-        let marked = marked.filter(|a| a.next.checked_sub(1).and_then(|n| self.kept(n)).is_some_and(|b| b.header.post_state == a.ledger.commitment() && b.header.inbox_chain == a.inbox_chain));
-        let begin = |m: &NetworkManifest| Ok::<_, String>(At { next: 0, inbox_chain: [0; 32], ledger: m.genesis_ledger()?, held: BTreeMap::new() });
+        let marked = marked.filter(|a| a.next.checked_sub(1).and_then(|n| self.kept(n)).is_some_and(|b| b.header.post_state == a.ledger.commitment() && b.header.inbox_chain == a.inbox_chain && b.header.leaves(&HostKeccak256) == a.trail));
+        let begin = |m: &NetworkManifest| Ok::<_, String>(At { next: 0, inbox_chain: [0; 32], trail: [0; 32], ledger: m.genesis_ledger()?, held: BTreeMap::new() });
         self.at = match marked {
             // Only a ledger that Solana's vault had is written there.
             Some(a) => {

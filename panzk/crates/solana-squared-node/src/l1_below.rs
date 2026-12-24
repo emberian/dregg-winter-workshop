@@ -36,7 +36,7 @@ impl<R: L1Rpc> Settling<'_, R> {
             }
             all.push(claims);
         }
-        let check = Check { vk_words: own.vk_words, book_words: own.book_words, proof_words: &c.proof, flows: [&[], &[]], shown: None };
+        let check = Check { between: &[], vk_words: own.vk_words, book_words: own.book_words, proof_words: &c.proof, flows: [&[], &[]], shown: None };
         let payer = self.l1.payer()?;
         for _ in 0..3 {
             let next = match self.now(&at, HEAD)? {

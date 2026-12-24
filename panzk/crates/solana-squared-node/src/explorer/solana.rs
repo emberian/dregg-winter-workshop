@@ -34,8 +34,9 @@ pub enum Act {
     Deposit { index: u64, to: String, lamports: String, back: String },
     /// Another entry of the queue: a message, a Solana account, or a token account.
     Entry { index: u64, what: String },
-    Settled { seq: u64 },
-    /// An exit paid.
+    /// The batches from `first` to `seq`, by one settlement.
+    Settled { first: u64, seq: u64 },
+    /// An exit paid, of those that were settled at once from batch `seq` on.
     Paid { seq: u64, exit: u32, to: String, lamports: String },
     HandedOver { epoch: u64, members: Vec<String>, quorum: u32, fault_bound: u32 },
     Staked { staker: String, amount: String },
@@ -100,9 +101,11 @@ pub enum By {
     Word,
 }
 
-/// How a batch settled, summed up over all of its transactions.
+/// How a batch settled, or some at once, summed up over all of its transactions.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Settlement {
+    /// The first of the batches, and the last.
+    pub first: u64,
     pub seq: u64,
     pub signature: String,
     pub slot: u64,
@@ -122,7 +125,7 @@ pub struct Settlement {
     pub transactions: u64,
     pub units: u64,
     pub fees: u64,
-    /// The header that settled, which is what the proof is of.
+    /// The header that settled, the last batch's.
     pub header_hex: String,
 }
 
@@ -208,19 +211,21 @@ pub struct Reader {
     /// The last transaction read that named the vault, and the last settlement beside each account of work.
     last: Option<String>,
     works: HashMap<String, String>,
-    /// Entries that L1's queue has had.
+    /// Entries that L1's queue has had, and batches that settled.
     entries: u64,
+    settled: u64,
 }
 
 impl Reader {
     pub fn new(rpc: HttpRpc, program: Address, vault: Address) -> Self {
-        Reader { rpc, program, vault, last: None, works: HashMap::new(), entries: 0 }
+        Reader { rpc, program, vault, last: None, works: HashMap::new(), entries: 0, settled: 0 }
     }
 
     /// Go on after what was read before.
     pub fn knows(&mut self, n: &News) {
         match n {
             News::Settlement(s, _) => {
+                self.settled = s.seq + 1;
                 self.works.extend(s.work.iter().map(|w| (w.clone(), s.signature.clone())));
             }
             News::Vault(t) => {
@@ -338,7 +343,7 @@ impl Reader {
             vault::POST => entry("message"),
             crossing::TAKE | crossing::SEAL => entry("account"),
             crossing::SEND_TOKEN => entry("token account"),
-            vault::SETTLE => Some(Act::Settled { seq: u64_in(data, 40)? }),
+            vault::SETTLE => Some(Act::Settled { first: self.settled, seq: u64_in(data, 40)? }),
             vault::CLAIM | crossing::LAND | vault::INVOKE => {
                 // Who is paid, the account that lands, or the program that is called.
                 let to = at(if *op == crossing::LAND { 4 } else { 2 })?;
@@ -377,7 +382,7 @@ impl Reader {
                 let mut acts = Vec::new();
                 for c in tx.calls.iter().filter(|_| !tx.failed) {
                     let Some(a) = self.act(c, &mut entries) else { continue };
-                    if let Act::Settled { seq } = a {
+                    if let Act::Settled { seq, .. } = a {
                         settled = Some(self.settlement(seq, c, &tx)?);
                     }
                     acts.push(a);
@@ -392,7 +397,7 @@ impl Reader {
         Ok(())
     }
 
-    /// How batch `seq` settled by the call `c` of `tx`, with all that went before it.
+    /// How the batches up to `seq` settled by the call `c` of `tx`, with all that went before it.
     fn settlement(&self, seq: u64, c: &Call, tx: &Tx) -> Result<(Settlement, Vec<Row>), String> {
         let header = c.data.get(1..1 + HEADER_BYTES).ok_or("a settlement without its header")?;
         // Signer, vault, the batch's record, two of deposits, the instructions, the system program; and the work, where there is any.
@@ -409,6 +414,7 @@ impl Reader {
             None => vec![],
         };
         let mut s = Settlement {
+            first: self.settled,
             seq,
             signature: tx.signature.clone(),
             slot: tx.slot,

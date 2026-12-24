@@ -419,7 +419,8 @@ impl Faucet {
                     late.push_back((at, tried, Instant::now() + Duration::from_secs(u64::from(2 * tried))));
                 }
                 Err(e) => eprintln!("batch {at} is left to whoever it pays: {e}"),
-                Ok(()) => {}
+                // What settled with it is paid with it.
+                Ok(last) => next = next.max(last.map(|l| l + 1)),
             }
         }
     }

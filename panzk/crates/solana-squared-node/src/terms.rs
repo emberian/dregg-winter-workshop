@@ -146,7 +146,7 @@ impl Terms {
     /// The entry that comes next, whose roster has the root `members_root`, when L1 has settled the last batch of the last entry's epoch under it.
     pub fn due(&self, shares: &Shares, l1: &L1VaultSnapshot, members_root: [u8; 32]) -> Option<Handoff> {
         let now = self.last();
-        (l1.seq == shares.start(now.epoch + 1) && l1.roster.to_handoff().ok()? == *now).then(|| next_entry(now, l1.last_batch, members_root))
+        (l1.seq == shares.start(now.epoch + 1) && l1.roster.to_handoff().ok()? == *now).then(|| next_entry(now, l1.trail, members_root))
     }
 
     /// The members whose signatures of the next entry are here. Whether they are good is seen when a quorum's are.

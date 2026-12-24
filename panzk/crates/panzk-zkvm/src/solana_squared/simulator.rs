@@ -430,6 +430,7 @@ struct L1 {
     owed: u64,
     claimed: BTreeSet<(u64, u32)>,
     roster: Handoff,
+    /// The batches settled ([`Header::leaves`]).
     closing: [u8; 32],
 }
 
@@ -441,7 +442,7 @@ impl L1 {
 
     /// What the program checks of `SETTLE`, whoever sends it.
     fn settle(&mut self, h: &Header, cert: &Certificate) -> Result<(), &'static str> {
-        if (h.instance, h.epoch, h.seq, h.prev_state) != (self.roster.instance, self.roster.epoch, self.seq, self.state) {
+        if (h.instance, h.epoch, h.seq, h.prev_state, h.trail) != (self.roster.instance, self.roster.epoch, self.seq, self.state, self.closing) {
             return Err("not the next batch");
         }
         let took = &self.queue.get(self.inbox as usize..h.inbox as usize).ok_or("deposits that were not made")?;
@@ -454,7 +455,7 @@ impl L1 {
         }
         let least = if h.tip.slot > self.slot { None } else { self.tip.span(self.least, &h.tip) }.ok_or("no block of this chain")?;
         (self.tip, self.least) = (h.tip, least);
-        (self.inbox, self.inbox_chain, self.state, self.closing) = (h.inbox, chain, h.post_state, h.digest(&H));
+        (self.inbox, self.inbox_chain, self.state, self.closing) = (h.inbox, chain, h.post_state, h.leaves(&H));
         self.settled.insert(h.seq, h.digest(&H));
         self.owed += h.exits_total;
         self.seq += 1;
@@ -462,7 +463,7 @@ impl L1 {
     }
 
     fn claim(&mut self, h: &Header, exits: &[Exit], i: usize) -> Result<(), &'static str> {
-        let (root, paths) = exit_tree(&Place { instance: h.instance, epoch: h.epoch, seq: h.seq, inbox_chain: h.inbox_chain, tip: h.tip }, exits);
+        let (root, paths) = exit_tree(&h.instance, h.seq, exits);
         let e = exits[i];
         let leaf = l1::exit_leaf(&H, &h.instance, h.seq, i as u32, &e.crossing());
         if root != h.exits_root || l1::exit_root_of_path(&H, leaf, i as u32, &paths[i]) != root {
@@ -1154,7 +1155,7 @@ impl<'a> Sim<'a> {
         let took = acts.deposits.iter().zip(self.l1.inbox..);
         let inbox_chain = took.fold(self.l1.inbox_chain, |c, (d, i)| l1::deposit_link(&H, &c, i, d.amount, &d.to, d.kind, &bytes(&d.data())));
         let tip = self.l1.tip.block(self.l1.slot).ok_or("a slot that has its block")?;
-        let at = Place { instance: self.l1.roster.instance, epoch: self.l1.roster.epoch, seq, inbox_chain, tip };
+        let at = Place { instance: self.l1.roster.instance, epoch: self.l1.roster.epoch, seq, inbox_chain, tip, trail: self.l1.closing };
         let bytes: Vec<u8> = acts.messages.values().flatten().copied().collect();
         let (zoda, state) = publish(&bytes).map_err(text("the published data"))?;
         let h = Header {
@@ -1166,9 +1167,10 @@ impl<'a> Sim<'a> {
             zoda,
             inbox: self.node.state.inbox,
             inbox_chain,
-            exits_root: exit_tree(&at, &exits).0,
+            exits_root: exit_tree(&at.instance, seq, &exits).0,
             exits_total: exits.iter().map(|e| e.amount).sum(),
             tip,
+            trail: at.trail,
         };
         let a = Availability::open(&h, &bytes, &state).map_err(text("the samples"))?;
         Ok((h, exits, (h, a)))

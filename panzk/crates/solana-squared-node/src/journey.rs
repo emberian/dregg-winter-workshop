@@ -8,6 +8,7 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 use dsig_solana_wire::bridge_vault::Header;
+use panzk_zkvm::solana_squared::evidence::Exit;
 use dsig_solana_wire::ledger_run::Crossing;
 use ed25519_dalek::SigningKey;
 use panzk_zkvm::solana_squared::agent::{Agent, Brain, Mind, Move, Terms};
@@ -268,16 +269,23 @@ pub fn journey(manifest: &Path, dir: &Path, payer_key: &Path, patience: Duration
     j.say(format_args!("bob takes {OUT} out to L1, in batch {last}"));
 
     j.until("L1 to settle the batch", || Ok((j.l1.observe_vault()?.seq > last).then_some(())))?;
-    let (header, _, data) = j.served(last)?;
-    let (_, exits) = flows_of(&data).ok_or("published data that is no batch's")?;
-    let index = exits.iter().position(|e| e.recipient == to && e.amount == OUT).ok_or("the batch pays bob nothing")?;
+    let paid = |n: u64| -> Result<_, String> {
+        let (header, _, data) = j.served(n)?;
+        Ok((header, flows_of(&data).ok_or("published data that is no batch's")?.1))
+    };
+    let is_his = |e: &Exit| e.recipient == to && e.amount == OUT;
+    if !paid(last)?.1.iter().any(is_his) {
+        return Err("the batch pays bob nothing".into());
+    }
     j.say(format_args!("L1 settled batch {last}"));
     // Anybody may have L1 pay an exit, and on many networks the faucet does it for everybody.
     j.until("L1 to pay bob", || {
-        if !j.l1.unclaimed(last, exits.len())?.contains(&index) {
+        let Some(all) = j.l1.settled_with(last, paid)? else { return Ok(Some(())) };
+        let index = all.own.clone().find(|i| is_his(&all.exits[*i])).ok_or("the settlement pays bob nothing")?;
+        if !j.l1.unclaimed(all.first, all.exits.len())?.contains(&index) {
             return Ok(Some(()));
         }
-        j.l1.execute_action(&L1Action::ClaimExit { header, exits: exits.clone(), index }).map(|_| None)
+        j.l1.execute_action(&L1Action::ClaimExit { first: all.first, exits: all.exits, index }).map(|_| None)
     })?;
     let now = j.l1.balance(&to)?;
     if now < was + OUT {

@@ -135,11 +135,13 @@ pub fn header(b: &Both, of: &Batch) -> Header {
         instance: *b.vault.as_array(), epoch: word(&v, V_COMMITTEE), seq, prev_state: v[V_STATE..V_LAST_BATCH].try_into().unwrap(), post_state: wide(&of.post), zoda: [0; 144], inbox,
         inbox_chain: inbox_chain.try_into().unwrap(), exits_root: root_of_exits(&H, &frontier, n as usize), exits_total: of.exits.iter().map(|x| x.n).sum(),
         tip: if v[V_ENTRIES] == 1 { was } else { was.block(was.slot + 3).unwrap().block(was.slot + 9).unwrap() },
+        trail: v[V_LAST_BATCH..V_SEQ].try_into().unwrap(),
     }
 }
 
+/// The record that a settlement makes is at the number that the vault has for its next batch.
 pub fn settling(b: &Both, h: &Header) -> Vec<AccountMeta> {
-    let batch = at(&[BATCH_SEED, b.vault.as_ref(), &h.seq.to_le_bytes()]);
+    let batch = at(&[BATCH_SEED, b.vault.as_ref(), &of_vault(b, V_SEQ).to_le_bytes()]);
     let last = sealed::entry(b, h.inbox.saturating_sub(1));
     vec![by(b.payer.pubkey()), rw(b.vault), rw(batch), ro(last), ro(sealed::entry(b, h.inbox)), ro(sealed::INSTRUCTIONS), ro(SYSTEM), ro(CHECK)]
 }
@@ -163,14 +165,30 @@ pub fn settlement(b: &mut Both, h: &Header) -> (Vec<Instruction>, Vec<AccountMet
     (vec![sealed::signed(&[&p, &q, &r], &cert_message(&h.digest(&H)))], a, [&head[..], &[1], &sealed::keys(&members())].concat())
 }
 pub fn settle(b: &mut Both, h: &Header) -> Sent {
+    settle_after(b, h, &[])
+}
+/// With the digests of the batches before the header's that have not settled.
+pub fn settle_after(b: &mut Both, h: &Header, between: &[[u8; 32]]) -> Sent {
     let (before, a, d) = settlement(b, h);
-    b.send(&before, a, d, &[])
+    b.send(&before, a, [&d[..], between.as_flattened()].concat(), &[])
+}
+/// The check is of `n` batches: the digests of those before the last, and the last one's header, which says nothing true of what the check compares by itself.
+pub fn together(b: &Both, of: &Batch, n: u8) -> (Header, Vec<[u8; 32]>) {
+    let between: Vec<[u8; 32]> = (1..n).map(|i| [0xD0 ^ i; 32]).collect();
+    let h = header(b, of);
+    let named = between.iter().fold(h.trail, |t, d| trail(&H, &t, d));
+    (Header { seq: h.seq + between.len() as u64, trail: named, prev_state: [0x77; 50], exits_total: 1, exits_root: [0x99; 32], ..h }, between)
 }
 
 /// A vault with its deposits, and a check of the batch that is told and the vault's.
 pub fn checked(kind: Kind) -> (Both, Batch) {
+    checked_from(kind, 0)
+}
+/// The same, where the vault's next batch has the number `seq`.
+pub fn checked_from(kind: Kind, seq: u64) -> (Both, Batch) {
     let mut b = vault(kind, &CIRCUIT);
     b.clock(200, 1_000);
+    b.vault_put(V_SEQ, &seq.to_le_bytes());
     let of = paid_in(&mut b);
     said(&mut b, &of);
     finished(&mut b);
@@ -188,6 +206,7 @@ fn a_batch_settles_by_its_check() {
         let v = b.get(&b.vault).data;
         assert_eq!((&v[V_STATE..V_LAST_BATCH], word(&v, V_SEQ), word(&v, V_INBOX), word(&v, V_TAKEN), word(&v, V_EXITED), tip(&v)), (&wide(&of.post)[..], 1, 2, 8_000_000, 1_500_000, h.tip));
         assert_eq!(settled_digest(&v, 0), Some(h.digest(&H)));
+        assert_eq!(v[V_LAST_BATCH..V_SEQ], trail(&H, &[0; 32], &h.digest(&H)));
         // Its exits: to whom they name, and to who carried the check.
         let batch = at(&[BATCH_SEED, b.vault.as_ref(), &0u64.to_le_bytes()]);
         let r = b.get(&batch).data;
@@ -212,8 +231,9 @@ fn a_batch_settles_by_its_check() {
 
 #[test]
 fn a_header_is_the_checks() {
-    let no: [(&str, fn(&mut Header), u64); 12] = [
-        ("another vault", |h| h.instance[0] ^= 1, 490), ("another epoch", |h| h.epoch = 1, 491), ("another batch", |h| h.seq = 1, 492), ("another state before", |h| h.prev_state[0] ^= 1, 493),
+    let no: [(&str, fn(&mut Header), u64); 13] = [
+        ("another vault", |h| h.instance[0] ^= 1, 490), ("another epoch", |h| h.epoch = 1, 491), ("a batch far from the next", |h| h.seq = 64, 492), ("another state before", |h| h.prev_state[0] ^= 1, 493),
+        ("other batches before it", |h| h.trail[0] ^= 1, 497),
         ("more entries than were made", |h| h.inbox = 4, 495), ("another state after", |h| h.post_state[0] ^= 1, 476), ("a longer state", |h| h.post_state[40] ^= 1, 476),
         ("another number of entries", |h| h.inbox = 1, 477), ("another chain", |h| h.inbox_chain[0] ^= 1, 477), ("more lamports", |h| h.exits_total += 1, 478), ("other exits", |h| h.exits_root[0] ^= 1, 479),
         ("another tip", |h| h.tip.length += 1, 0),
@@ -239,6 +259,91 @@ fn a_header_is_the_checks() {
         b.clock(last, 1_000);
         settle(&mut b, &good).unwrap();
     }
+}
+
+/// The digests of the batches that a settlement of three, or of as many as there can be, leaves in the history: also where that goes round.
+#[test]
+fn batches_settle_together() {
+    for (kind, first, n) in [(Kind::Committee, 0, 3), (Kind::Stakers, 0, 3), (Kind::Stakers, 254, 3), (Kind::Committee, 200, MOST_AT_ONCE as u8)] {
+        println!("{kind:?}: {n} from {first}");
+        let (mut b, of) = checked_from(kind, first);
+        let (h, between) = together(&b, &of, n);
+        let was = b.get(&b.vault).data;
+        let batch = at(&[BATCH_SEED, b.vault.as_ref(), &first.to_le_bytes()]);
+        settle_after(&mut b, &h, &between).unwrap();
+        let v = b.get(&b.vault).data;
+        let all: Vec<[u8; 32]> = between.iter().copied().chain([h.digest(&H)]).collect();
+        assert_eq!((&v[V_STATE..V_LAST_BATCH], word(&v, V_SEQ), word(&v, V_INBOX), word(&v, V_TAKEN), word(&v, V_EXITED)), (&wide(&of.post)[..], first + n as u64, 2, 8_000_000, 1_500_000));
+        assert_eq!(v[V_LAST_BATCH..V_SEQ], all.iter().fold([0; 32], |t, d| trail(&H, &t, d)));
+        for i in 0..HISTORY as u64 {
+            let at = settled_at(first + i);
+            match all.get(i as usize) {
+                Some(d) => assert_eq!((settled_digest(&v, first + i), &v[at..at + 32]), (Some(*d), &d[..]), "batch {}", first + i),
+                None => assert_eq!(v[at..at + 32], was[at..at + 32]),
+            }
+        }
+        // One record, at the first number, of what the check was told; and the exits are claimed out of it, each once, and nothing else is.
+        let r = b.get(&batch).data;
+        assert_eq!((&r[B_DIGEST..B_EXITS], &r[B_SETTLER..B_PAYER], word(&r, B_LEFT)), (&h.digest(&H)[..], b.payer.pubkey().as_ref(), 1_500_000));
+        assert_eq!(b.get(&at(&[BATCH_SEED, b.vault.as_ref(), &h.seq.to_le_bytes()])).lamports, 0);
+        let mut more = of.exits.clone();
+        more[0].n += 1;
+        let untold = [&[CLAIM][..], &lifecycle::claim_of(&b, first, &more, 0)].concat();
+        let a = claiming(&b, batch, who(1));
+        assert!(b.send(&[], a, untold, &[]).is_err());
+        for (i, whom) in [(0, who(1)), (1, b.payer.pubkey())] {
+            let (a, d) = (claiming(&b, batch, whom), [&[CLAIM][..], &lifecycle::claim_of(&b, first, &of.exits, i)].concat());
+            b.send(&[], a, d, &[]).unwrap();
+        }
+        assert_eq!((b.get(&batch).lamports, b.get(&who(1)).lamports), (0, 1_000_000));
+        // Neither the same batches again, nor by this check any that come after them.
+        assert_eq!(settle_after(&mut b, &h, &between), Err(Some(492)));
+        let (next, between) = together(&b, &Batch { deposits: vec![], ..of }, 2);
+        assert_eq!(settle_after(&mut b, &next, &between), Err(Some(474)));
+    }
+}
+
+#[test]
+fn which_batches_settle_together() {
+    for kind in [Kind::Committee, Kind::Stakers] {
+        let (mut b, of) = checked(kind);
+        let (h, between) = together(&b, &of, 3);
+        let whole = b.get(&b.vault);
+        let vault = b.vault;
+        let mut no = |h: &Header, between: &[[u8; 32]], check: u64| {
+            assert_eq!(settle_after(&mut b, h, between), Err(Some(check)), "{kind:?}: {} of them", between.len());
+            b.put(vault, PROGRAM, whole.lamports, whole.data.clone());
+        };
+        // In another order, another one, one left out; one too many is a longer certificate.
+        no(&h, &[between[1], between[0]], 497);
+        no(&h, &[between[0], [1; 32]], 497);
+        no(&h, &between[..1], 497);
+        no(&h, &[between[0], between[1], between[1]], 497);
+        no(&Header { seq: 1, ..h }, &between[..1], 497);
+        // The state after is the check's, and what the batches took in.
+        no(&Header { post_state: [0x62; 50], ..h }, &between, 476);
+        no(&Header { inbox: 1, ..h }, &between, 477);
+        let (far, between) = together(&b, &of, MOST_AT_ONCE as u8 + 1);
+        assert_eq!(settle_after(&mut b, &far, &between), Err(Some(492)));
+    }
+    // The check of a batch alone has to be of the header's exits.
+    let (mut b, of) = checked(Kind::Committee);
+    let (h, _) = together(&b, &of, 1);
+    let h = Header { prev_state: header(&b, &of).prev_state, ..h };
+    assert_eq!(settle(&mut b, &h), Err(Some(478)));
+
+    // Entries alone, and a vault that names no step ledger, settle one after another.
+    let (mut b, of) = checked(Kind::Entries);
+    let (h, between) = together(&b, &of, 3);
+    assert_eq!(settle_after(&mut b, &h, &between), Err(Some(635)));
+    let (mut b, of) = checked(Kind::Committee);
+    b.vault_put(V_EXECUTION, &[0; 32]);
+    let (h, between) = together(&b, &of, 3);
+    let (before, a, d) = settlement(&mut b, &h);
+    assert_eq!(b.send(&before, a[..7].to_vec(), [&d[..], between.as_flattened()].concat(), &[]), Err(Some(644)));
+    let h = header(&b, &of);
+    let (before, a, d) = settlement(&mut b, &h);
+    b.send(&before, a[..7].to_vec(), d, &[]).unwrap();
 }
 
 #[test]

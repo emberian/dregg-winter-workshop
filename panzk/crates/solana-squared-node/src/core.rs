@@ -33,11 +33,14 @@ mod committee;
 mod finals;
 mod observer;
 mod producers;
+pub(crate) mod roots;
 mod sequencer;
 mod shelf;
 mod standing;
 mod states;
 mod voter;
+
+pub use roots::Task;
 
 use dsig_solana_wire::samasika::{Tip, drawn_with, epoch_of};
 use dsig_solana_wire::ledger_run::Crossing;
@@ -56,6 +59,7 @@ use panzk_zkvm::solana_squared::operator::{Certificate, Step, certified, signed_
 use panzk_zkvm::solana_squared::samasika::{Header as SlotHeader, SlotProof};
 use panzk_zkvm::solana_squared::shielded_amm::{self as amm, Hash, Offer};
 use panzk_zkvm::solana_squared::step::claims::{Claim, ClaimBundle};
+use panzk_zkvm::solana_squared::step::fold::{self, Told};
 use panzk_zkvm::solana_squared::step::l1::{Opening1, Programs, ROOMS};
 use panzk_zkvm::solana_squared::step::settle::{LightProof, Settled, light_verify};
 use panzk_zkvm::solana_squared::step::{Batch, BatchZk, Ledger, ProvingTape, Root, prove_published_da_l1, verify_batch_zk, wide};
@@ -163,6 +167,8 @@ pub enum NodeIn {
     ClientRpc { req_id: u64, req: RpcRequest },
     /// Latest L1 vault state & slot polled from `L1Adapter`.
     L1Observed(L1VaultSnapshot),
+    /// L1 answers, and did not take the settlement of these batches that [`NodeEffect::SubmitL1`] asked for.
+    L1Refused { first: u64, last: u64 },
     /// Prover worker job completion (local worker thread/GPU or remote worker callback).
     ProverCompleted(ProverOutput),
     /// The proof that [`NodeEffect::ProveSlot`] asked for.
@@ -198,6 +204,8 @@ pub enum NodeEffect {
     Check { id: u64, jobs: Checks },
     /// Submit an L1 transaction via `L1Adapter`.
     SubmitL1(L1Action),
+    /// The prover with this number brought the proof of `task`, and it is good.
+    Proved { by: u32, task: Task },
 }
 
 /// Checks of proofs, which whoever comes first makes.
@@ -763,9 +771,8 @@ impl Common {
     }
 
     /// The digest of the batch `seq`, if this node has its header with its certificate.
-    fn digest_at(&self, seq: u64) -> Option<[u8; 32]> {
-        let h = self.views.get(&seq).map(|v| v.header).or_else(|| Some(self.shelf.as_ref()?.get(seq)?.header))?;
-        Some(digest_of(&h))
+    fn header_at(&self, seq: u64) -> Option<Header> {
+        self.views.get(&seq).map(|v| v.header).or_else(|| Some(self.shelf.as_ref()?.get(seq)?.header))
     }
 
     fn walk(&self, epoch: u64) -> &[Step] {
@@ -856,6 +863,15 @@ impl Common {
         };
         self.shown = Some((n, since, if due { Some(self.now_ms) } else { sent }));
         Ok(if due { vec![NodeEffect::SubmitL1(action)] } else { vec![] })
+    }
+
+    /// How many batches this network's vault settles at once.
+    fn most_at_once(&self) -> usize {
+        if !self.manifest.execution.takes_roots() {
+            return 1;
+        }
+        // Where the stake certifies, its word is there before.
+        if self.finals.is_some() { crate::l1::most_at_once(1, 1) } else { crate::l1::most_at_once(self.com.roster.committee_size, self.com.roster.quorum) }
     }
 
     /// What shows L1 the claims of a batch, in a vault that settles by proofs. In the others the committee checks them, and L1 is shown none.
@@ -1125,7 +1141,7 @@ impl Common {
     /// The state after the checked batch `s`, from its bytes: the one that the members signed.
     fn state_of(&self, s: &Strip, bytes: &[u8]) -> Result<DeskState, String> {
         let (h, state) = (&s.header, DeskState::from_bytes(&self.env, bytes)?);
-        if state.ledger.commitment() != h.post_state || (state.seq, state.inbox_chain, state.tip, state.made) != (h.seq + 1, h.inbox_chain, h.tip, s.after.made) {
+        if state.ledger.commitment() != h.post_state || (state.seq, state.inbox_chain, state.tip, state.trail, state.made) != (h.seq + 1, h.inbox_chain, h.tip, h.leaves(&HostKeccak256), s.after.made) {
             return Err("a state that is not the header's".into());
         }
         Ok(state)
@@ -1764,6 +1780,12 @@ impl NodeCore {
                 });
                 Ok(out)
             }
+            NodeIn::L1Refused { first, last } => {
+                if let Role::Sequencer(s) = &mut self.of {
+                    s.on_refused(first, last);
+                }
+                Ok(vec![])
+            }
             NodeIn::ProverCompleted(output) => match &mut self.of {
                 // Of the sequencer's own thread, which has no number among the provers.
                 Role::Sequencer(s) => s.on_output(c, u32::MAX, output),
@@ -2120,6 +2142,38 @@ pub(crate) fn room_key(profile: BinZkProfile, name: &str) -> Result<[Vec<u64>; 2
     Ok(k)
 }
 
+/// The key of roots, and the rows of its circuits: the proofs by which L1 settles many batches at once ([`fold`]). The programs that a root is made with name one another, so the key is of no network. It is
+/// read off a proof of two batches' proofs, which takes a minute, and so is made with the programs and kept beside them.
+pub fn root_key() -> Result<[Vec<u64>; 2], String> {
+    static READ: Mutex<Option<[Vec<u64>; 2]>> = Mutex::new(None);
+    let mut read = READ.lock().map_err(why)?;
+    if let Some(k) = &*read {
+        return Ok(k.clone());
+    }
+    let path = rooms_dir().join(fold::ROOT).join(fold::KEY_FILE);
+    let bytes = std::fs::read(&path).map_err(|e| format!("{}: {e} (scripts/emit-all panzk/solana-squared-root-key)", path.display()))?;
+    let k = [bytes.chunks_exact(8).map(|w| u64::from_le_bytes(w.try_into().expect("8 bytes"))).collect(), room_programs(fold::ROOT)?.book];
+    Ok(read.insert(k).clone())
+}
+
+/// Whether there are roots in a network of `profile`: the proofs under one are made for this one, and L1 would take none for more than they are.
+pub fn has_roots(profile: BinZkProfile) -> bool {
+    profile == BinZkProfile::Everyday80
+}
+
+/// What folds are made with: the keys of the proofs that they take, and the root's program.
+pub(crate) fn folding() -> Result<(&'static fold::Keys, &'static fold::FoldBook), String> {
+    static READ: Mutex<Option<(&'static fold::Keys, &'static fold::FoldBook)>> = Mutex::new(None);
+    let mut read = READ.lock().map_err(why)?;
+    if let Some(f) = *read {
+        return Ok(f);
+    }
+    let dir = rooms_dir();
+    let sem_vm = dir.parent().ok_or("no directory of the programs")?;
+    let keys: &'static fold::Keys = Box::leak(Box::new(fold::Keys::read(&sem_vm.join("verifier"))?));
+    Ok(*read.insert((keys, fold::FoldBook::read_root(sem_vm, keys)?)))
+}
+
 /// [`l1_key`] in the room that the vault takes proofs in.
 pub(crate) fn vault_key(manifest: &NetworkManifest) -> Result<[Vec<u64>; 2], String> {
     let L1ExecutionKind::L1ZkProof { room, .. } = &manifest.execution else { return Err("this vault settles by no proof".into()) };
@@ -2130,7 +2184,11 @@ pub(crate) fn vault_key(manifest: &NetworkManifest) -> Result<[Vec<u64>; 2], Str
 pub fn proves_for(manifest: &NetworkManifest) -> Result<(), String> {
     let L1ExecutionKind::L1ZkProof { room, .. } = &manifest.execution else { return Ok(()) };
     manifest.step_chain()?;
-    is_key_of(room, &l1_key(manifest, crate::l1::room_name(room))?[0])
+    is_key_of(room, &l1_key(manifest, crate::l1::room_name(room))?[0])?;
+    if let L1ExecutionKind::L1ZkProof { root: Some(root), .. } = &manifest.execution {
+        is_key_of(&format!("{}:{root}", fold::ROOT), &root_key()?[0])?;
+    }
+    Ok(())
 }
 
 /// That `key` is the one that `room`, `<room>:<the key's digest in hex>`, names. A room without one is of no vault.
@@ -2172,7 +2230,7 @@ pub fn prove_batch(tape: &ProvingTape, profile: BinZkProfile, gpu: bool) -> Resu
 pub fn execute_prover_job(job: &ProverJob, profile: BinZkProfile, prover_id: u32, gpu: bool) -> Result<ProverOutput, String> {
     match job {
         ProverJob::OffchainStepBatch {
-            job_id, seq, at_instance_hex, at_epoch, at_inbox_chain_hex, at_tip_hex, inbox, pre_state_hex, tape_wire_hex, claim_proofs_wire_hex, deposits_wire, exits_wire, ..
+            job_id, seq, at_instance_hex, at_epoch, at_inbox_chain_hex, at_tip_hex, at_trail_hex, inbox, pre_state_hex, tape_wire_hex, claim_proofs_wire_hex, deposits_wire, exits_wire, ..
         } => {
             let tape = wire::decode_proving_tape(&unhex("a tape", tape_wire_hex)?).ok_or("not a tape")?;
             let pre: Digest = decode_hex_exact("pre_state_hex", pre_state_hex)?;
@@ -2192,6 +2250,7 @@ pub fn execute_prover_job(job: &ProverJob, profile: BinZkProfile, prover_id: u32
                 seq: *seq,
                 inbox_chain: decode_hex_exact("at_inbox_chain_hex", at_inbox_chain_hex)?,
                 tip: Tip::from_bytes(&decode_hex_exact("at_tip_hex", at_tip_hex)?),
+                trail: decode_hex_exact("at_trail_hex", at_trail_hex)?,
             };
             let batch = prove_batch(&tape, profile, gpu)?;
             let settled = Settled::new(&at, *inbox, &pre, batch, ClaimBundle { proofs, pq: None }, deposits, exits, tape.published()).map_err(why)?;
@@ -2214,6 +2273,45 @@ pub fn execute_prover_job(job: &ProverJob, profile: BinZkProfile, prover_id: u32
                 post_root: tape.post,
                 deposits: tape.deposits,
                 exits: tape.exits,
+            })
+        }
+        ProverJob::Child { job_id, seq, room_name, tape_wire_hex } => {
+            let tape = wire::decode_proving_tape(&unhex("a tape", tape_wire_hex)?).ok_or("not a tape")?;
+            let seed = l1_seed(&[b"a child", tape_wire_hex.as_bytes()]);
+            let c = on_device(gpu, || tape.prove_child(room_name, seed))?.map_err(why)?;
+            c.holds()?;
+            Ok(ProverOutput::Folded { job_id: *job_id, prover_id, first_seq: *seq, mid_seq: *seq, last_seq: *seq, child: c.to_bytes() })
+        }
+        ProverJob::Fold { job_id, first_seq, mid_seq, last_seq, root_key: root, halves } => {
+            let (keys, book) = folding()?;
+            let read = |(told, child): &(Vec<u8>, Vec<u8>)| -> Result<(Told, fold::Child), String> {
+                let told = wire::decode_told(told).ok_or("not what a proof says")?;
+                let c = fold::Child::read(child, keys, &told).ok_or("not a proof that a fold takes")?;
+                c.holds()?;
+                Ok((told, c))
+            };
+            let [one, two] = [read(&halves[0])?, read(&halves[1])?];
+            let inst = one.0.inst;
+            let seed = l1_seed(&[b"a fold", &halves[0].1, &halves[1].1]);
+            let Some(root) = root else {
+                let c = on_device(gpu, || fold::fold_book().prove_child(&inst, keys, &[&one.1, &two.1], seed))?.map_err(why)?;
+                c.holds()?;
+                return Ok(ProverOutput::Folded { job_id: *job_id, prover_id, first_seq: *first_seq, mid_seq: *mid_seq, last_seq: *last_seq, child: c.to_bytes() });
+            };
+            let [key, _] = root_key()?;
+            is_key_of(&format!("{}:{root}", fold::ROOT), &key)?;
+            let told = one.0.then(&two.0).ok_or("two proofs that do not go on")?;
+            let p = on_device(gpu, || book.prove_l1(&inst, keys, &[&one.1, &two.1], Opening1::EVERYDAY, seed))?.map_err(why)?;
+            Ok(ProverOutput::L1TransparentSpan {
+                job_id: *job_id,
+                prover_id,
+                first_seq: *first_seq,
+                last_seq: *last_seq,
+                key_hex: hex::encode(crate::l1::sealed_key_digest(&key)),
+                proof_words: p.words().map_err(why)?,
+                post_root: told.post,
+                deposits: told.deposits,
+                exits: told.exits,
             })
         }
         ProverJob::PermissionlessDaFallback { job_id, seq, room_name, inst, pre_root, published_da_hex, deposits, exits, .. } => {

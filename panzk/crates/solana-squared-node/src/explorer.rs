@@ -92,7 +92,7 @@ struct Index {
     /// With where in the file its transactions are.
     settled: BTreeMap<u64, (Settlement, u64)>,
     entries: Vec<Entry>,
-    /// The transaction that paid an exit, by its batch and number.
+    /// The transaction that paid an exit, by the first batch that was settled with its own and its number among what those pay.
     paid: HashMap<(u64, u32), usize>,
     vault: Vec<VaultTx>,
     /// Places in it: of a transaction by its signature, of what went in or out by the address on Solana, and of what is neither that nor a settlement.
@@ -193,9 +193,27 @@ impl Index {
         seq.checked_sub(1).and_then(|s| self.batches.get(&s)).and_then(inbox).unwrap_or(0)
     }
 
+    /// The settlement that batch `seq` is of.
+    fn settlement_of(&self, seq: u64) -> Option<&(Settlement, u64)> {
+        self.settled.range(seq..).next().map(|s| s.1).filter(|s| s.0.first <= seq)
+    }
+
+    /// The number of batch `seq`'s first exit among those that were settled with it.
+    fn exits_before(&self, seq: u64) -> (u64, u32) {
+        let first = self.settlement_of(seq).map_or(seq, |s| s.0.first);
+        let paid = |b: &Batch| b.steps.iter().flat_map(|s| &s.items).filter(|i| i.pays().is_some()).count() as u32;
+        (first, self.batches.range(first..seq).map(|b| paid(b.1)).sum())
+    }
+
+    /// The batch that pays exit `n` of those that were settled at once from batch `first` on.
+    fn payer_of(&self, first: u64, n: u32) -> u64 {
+        let last = self.settlement_of(first).map_or(first, |s| s.0.seq);
+        (first..=last).rev().find(|seq| self.exits_before(*seq).1 <= n && self.batches.contains_key(seq)).unwrap_or(first)
+    }
+
     /// A batch in a list.
     fn row(&self, b: &Batch) -> Value {
-        let s = self.settled.get(&b.seq).map(|s| &s.0);
+        let s = self.settlement_of(b.seq).map(|s| &s.0);
         let count = |f: &dyn Fn(&Item) -> bool| b.steps.iter().flat_map(|s| &s.items).filter(|i| f(i)).count();
         let sum = |f: &dyn Fn(&Item) -> Option<&str>| b.steps.iter().flat_map(|s| &s.items).filter_map(f).filter_map(|n| n.parse::<u128>().ok()).sum::<u128>().to_string();
         let other = |i: &Item| matches!(i, Item::Exit { .. } | Item::Upgrade { .. } | Item::Call { .. });
@@ -238,8 +256,9 @@ impl Index {
         let (from, to) = (self.taken_before(seq), self.taken_before(seq + 1));
         v["entries"] = json!(self.entries.get(from as usize..to.min(self.entries.len() as u64) as usize).unwrap_or_default());
         let exits = b.steps.iter().flat_map(|s| &s.items).filter_map(Item::pays);
+        let (first, before) = self.exits_before(seq);
         v["exits"] = exits.enumerate().map(|(n, (to, lamports))| {
-            let paid = self.paid.get(&(seq, n as u32)).map(|i| &self.vault[*i]);
+            let paid = self.paid.get(&(first, before + n as u32)).map(|i| &self.vault[*i]);
             json!({ "to": to, "lamports": lamports, "paid": paid.map(|t| json!({ "signature": t.signature, "slot": t.slot, "at": t.at, "by": t.payer })) })
         }).collect();
         v["solana"] = json!(rows);
@@ -250,7 +269,7 @@ impl Index {
         let of = self.accounts.get(key).map_or(&[][..], Vec::as_slice);
         let one = |(seq, n): &(u64, u32)| {
             let b = self.batches.get(seq)?;
-            let s = self.settled.get(seq).map(|s| &s.0);
+            let s = self.settlement_of(*seq).map(|s| &s.0);
             Some(json!({ "seq": seq, "made_at": b.made_slot.and_then(|m| self.time_of(m, s.and_then(|s| Some((s.slot, s.at?))))), "settled": s.is_some(), "step": b.steps.get(*n as usize)? }))
         };
         // The same 32 bytes may be an address on Solana, which paid in or was paid.
@@ -271,7 +290,7 @@ impl Index {
         let mut v = match t.acts.get(k)? {
             Act::Deposit { index, to, lamports, .. } => json!({ "is": "in", "index": index, "from": t.payer, "account": to, "lamports": lamports, "batch": self.taker(*index) }),
             Act::Entry { index, what } => json!({ "is": "in", "index": index, "what": what, "from": t.payer, "batch": self.taker(*index) }),
-            Act::Paid { seq, to, lamports, .. } => json!({ "is": "out", "batch": seq, "to": to, "lamports": lamports }),
+            Act::Paid { seq, exit, to, lamports } => json!({ "is": "out", "batch": self.payer_of(*seq, *exit), "to": to, "lamports": lamports }),
             Act::Reclaimed { to } => json!({ "is": "back", "to": to }),
             Act::Escaped { to } => json!({ "is": "escaped", "to": to }),
             _ => return None,
@@ -310,7 +329,7 @@ impl Index {
         let freezes = (s.wind_slots != 0 && !s.frozen).then(|| s.last_settled_slot + s.lease_slots + s.wind_slots);
         json!({
             "read": true, "vault": m.vault, "program": m.program, "settles_by": m.by, "room": m.room,
-            "slot": s.slot, "slot_ms": self.slot_ms(), "at": self.time_of(s.slot, None), "state": hex::encode(&s.state), "next_batch": s.seq, "last_batch": hex::encode(s.last_batch),
+            "slot": s.slot, "slot_ms": self.slot_ms(), "at": self.time_of(s.slot, None), "state": hex::encode(&s.state), "next_batch": s.seq, "last_batch": s.settled.last().map(hex::encode),
             "held_lamports": s.vault_lamports.saturating_sub(s.rent_exempt_minimum).to_string(),
             "deposits": s.deposits_total_count, "taken": s.inbox, "waiting": waiting,
             "last_settled_slot": s.last_settled_slot, "lease_slots": s.lease_slots, "wind_slots": s.wind_slots, "frozen": s.frozen, "freezes_slot": freezes, "freezes_at": freezes.and_then(|f| self.time_of(f, None)),
@@ -336,7 +355,8 @@ impl Index {
         }
         if let Some(t) = self.signatures.get(q).map(|n| &self.vault[*n]) {
             let batch = t.acts.iter().find_map(|a| match a {
-                Act::Settled { seq } | Act::Paid { seq, .. } => Some(*seq),
+                Act::Settled { seq, .. } => Some(*seq),
+                Act::Paid { seq, exit, .. } => Some(self.payer_of(*seq, *exit)),
                 Act::Deposit { index, .. } | Act::Entry { index, .. } => self.taker(*index),
                 _ => None,
             });
@@ -684,7 +704,7 @@ mod tests {
                 1 => vec![Act::Entry { index: n as u64, what: "message".into() }],
                 2 => vec![Act::Paid { seq: 0, exit: n, to: to(ann), lamports: "7".into() }, Act::Paid { seq: 1, exit: n, to: to(ann), lamports: "8".into() }],
                 3 => vec![Act::Frozen, Act::Escaped { to: to(ben) }],
-                _ => vec![Act::Settled { seq: 0 }],
+                _ => vec![Act::Settled { first: 0, seq: 0 }],
             };
             i.put(seen(n as usize, &to(ann), acts), 0);
         }
@@ -696,7 +716,7 @@ mod tests {
         assert_eq!((i.events.len(), i.find("s7")["signature"].as_str()), (40, Some("s7")));
         let settled = |seq, units| Line::Settled {
             settlement: serde_json::from_value(json!({
-                "seq": seq, "signature": "", "slot": 0, "at": null, "settler": "", "by": "proof", "work": null, "key": null, "key_digest": null, "proof_bytes": 0, "first_slot": 0, "first_at": null,
+                "first": seq, "seq": seq, "signature": "", "slot": 0, "at": null, "settler": "", "by": "proof", "work": null, "key": null, "key_digest": null, "proof_bytes": 0, "first_slot": 0, "first_at": null,
                 "transactions": 2, "units": units, "fees": 3, "header_hex": ""
             }))
             .unwrap(),

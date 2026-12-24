@@ -66,6 +66,12 @@ the pieces are there (`accepted_binary`, the soundness of the opening and of the
 
 ## Three statements
 
+**A settlement of many batches is one of these.** A vault with the key of roots takes up to 64 batches by one proof of their proofs. `SolanaSquaredFoldSound.root_settles_on_l1`: if the proof's statement is that of a tree of folds of any
+depth over batches (`Proved`), then L1's settlement by it is what `BatchSpan.span_settles_on_l1` says of one run over all of them, with that theorem's words: some actions of the kernel lead from the vault's root to the one after the last batch, with all their
+entries and all their exits, on what L1 saw itself, and through the root that each batch left. For the vault it is one step of the model, with all the exits in it. What it takes for granted beyond a batch's proof is `Proved`: that a proof which a fold's program
+accepted inside a circuit has a run behind it, also where the verifier's hash is the one computed there. `StraightlineTreeReduction` extracts the tree under the assumption `NodeSound`, which nobody has proved. The certificate that comes with it is the last batch's.
+Its header has a rolling hash over the digests of all batches before it, and the vault asks that the digests it is given come to that, so whoever signed it signed each of them, or two hashed inputs collide.
+
 **1. The actions are the program's own.** `SolanaLift.Vault.ProgramWorld`, about the vault program that Lean emits. `Life` is the life of the whole program: all accounts of Solana, from the day that the program is
 deployed and owns none. A step is a successful run of the emitted file, sent by anybody with any accounts, or anything else that happens on Solana. `the_closed_world`: at each moment of such a life every vault of
 the program is a port that the model's instructions led to (`Boundary.Since`), and every account at an address of one of its records says what the port says. The other outcome is a hash collision, or a digest that

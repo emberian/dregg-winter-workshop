@@ -514,7 +514,7 @@ impl From<ExecutionArg> for L1ExecutionKind {
         match a {
             ExecutionArg::CommitteeFastPath => L1ExecutionKind::CommitteeFastPath,
             ExecutionArg::StepLedgerRun => L1ExecutionKind::StepLedgerRun,
-            ExecutionArg::L1Proof => L1ExecutionKind::L1ZkProof { room: ROOM.into() },
+            ExecutionArg::L1Proof => L1ExecutionKind::in_room(ROOM),
         }
     }
 }
@@ -743,6 +743,8 @@ pub(crate) fn runtime() -> Result<tokio::runtime::Runtime, String> {
 
 /// Beside the manifest of a vault that checks proofs: the words of its key, and of the rows of circuits the key runs over, for [`crate::bootstrap`] to seal.
 pub(crate) const KEY_FILES: [&str; 2] = ["l1-key.words", "l1-circuits.words"];
+/// The same of the key of roots.
+pub(crate) const ROOT_FILES: [&str; 2] = ["l1-root-key.words", "l1-root-circuits.words"];
 
 /// Slots of L1 within which a batch is expected after the last, the window a stake waits out that nothing is drawn with any more, and the slots past the lease after which a vault
 /// that no batch settles in may be frozen for good, by anybody.
@@ -1196,12 +1198,16 @@ pub fn generate_cluster_configs(o: &KeygenOptions) -> Result<GeneratedCluster, S
     if let L1ExecutionKind::L1ZkProof { room, .. } = &o.execution
         && !room.contains(':')
     {
-        let words = crate::core::l1_key(&manifest, room)?;
-        let named = format!("{room}:{}", hex::encode(sealed_key_digest(&words[0])));
-        for (name, w) in KEY_FILES.iter().zip(&words) {
-            fs::write(dir.join(name), w.iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<u8>>()).map_err(|e| format!("{name}: {e}"))?;
-        }
-        manifest.execution = L1ExecutionKind::L1ZkProof { room: named };
+        let write = |files: [&str; 2], words: &[Vec<u64>; 2]| -> Result<String, String> {
+            for (name, w) in files.iter().zip(words) {
+                fs::write(dir.join(name), w.iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<u8>>()).map_err(|e| format!("{name}: {e}"))?;
+            }
+            Ok(hex::encode(sealed_key_digest(&words[0])))
+        };
+        let named = format!("{room}:{}", write(KEY_FILES, &crate::core::l1_key(&manifest, room)?)?);
+        // A vault's keys are in its name, so it takes roots from its beginning on or never.
+        let root = crate::core::has_roots(manifest.bin_profile()).then(|| write(ROOT_FILES, &crate::core::root_key()?)).transpose()?;
+        manifest.execution = L1ExecutionKind::L1ZkProof { room: named, root };
     }
 
     let me = std::env::var("USER").unwrap_or_else(|_| "solana-squared".into());

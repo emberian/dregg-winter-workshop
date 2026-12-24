@@ -373,7 +373,7 @@ impl Sim {
                 assert!(self.replies.insert(req_id, r).is_none(), "a request answered twice");
             }
             NodeEffect::WsBroadcast(WsEvent::WatchtowerAlert { kind, .. }) => self.alerts.push((p, kind)),
-            NodeEffect::WsBroadcast(_) => {}
+            NodeEffect::WsBroadcast(_) | NodeEffect::Proved { .. } => {}
             NodeEffect::RunProverJob(job) => {
                 let output: ProverOutput = execute_prover_job(&job, self.manifest.bin_profile(), 0, false).unwrap();
                 self.at(self.now + 200, Event::Give(p, NodeIn::ProverCompleted(output)));

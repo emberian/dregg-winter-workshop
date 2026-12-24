@@ -452,8 +452,8 @@ export class Ledger {
     const known = new Set((await this.activity()).filter(a => a.exit).map(a => a.seq + "/" + a.exit!.index));
     for (let seq = from; seq < end; seq++) {
       const b = await node.batch(seq), paying = await this.#paying(b, to);
-      const found = paying.find(x => BigInt(b.exits[x.index]!.lamports) === lamports && !known.has(seq + "/" + x.index));
-      if (found) return { seq: String(seq), moved: String(-(lamports + FEE)), exit: { to, lamports: String(lamports), index: found.index, claimed: false, ...(ofNote ? { ofNote } : {}) }, leaving: undefined, detail: "" };
+      const found = paying.find(x => BigInt(b.exits[x]!.lamports) === lamports && !known.has(seq + "/" + x));
+      if (found !== undefined) return { seq: String(seq), moved: String(-(lamports + FEE)), exit: { to, lamports: String(lamports), index: found, claimed: false, ...(ofNote ? { ofNote } : {}) }, leaving: undefined, detail: "" };
     }
     return null;
   }
@@ -1305,17 +1305,24 @@ export class Ledger {
 
   // --- Claims on L1 ---
 
-  async #paying(b: NodeBatch, to: string, record: Uint8Array = new Uint8Array()): Promise<{ index: number; claimed: boolean }[]> {
-    return this.wallet.core.call({ exits: { pins: await this.wallet.pins(), of: this.#exits(b), to } }, record);
+  /** The numbers of the exits of `b` that pay `to`. */
+  async #paying(b: NodeBatch, to: string): Promise<number[]> {
+    return this.wallet.core.call({ exits: { pins: await this.wallet.pins(), of: this.#exits(b), to } });
   }
   #exits(b: NodeBatch) { return { header: b.header_hex, exits: b.exits.map(x => ({ to: x.recipient_hex, lamports: x.lamports, kind: String(x.kind), data: x.what_hex })) }; }
 
-  /** The settled batch of an exit, the batch's record on L1, and whether the exit is claimed. */
-  async #claim(a: Entry): Promise<{ batch: NodeBatch; record: Uint8Array; claimed: boolean }> {
-    const { node, solana } = await this.#pinned(), batch = await node.batch(BigInt(a.seq!));
-    const { batch: at } = this.wallet.core.call<{ batch: string }>({ places: { pins: await this.wallet.pins(), seq: a.seq } });
-    const record = (await solana.account(at))?.data ?? new Uint8Array();
-    return { batch, record, claimed: (await this.#paying(batch, a.exit!.to, record)).find(x => x.index === a.exit!.index)?.claimed ?? false };
+  /** The batches that Solana settled at once with that of an exit, the record of what they pay, and whether the exit is claimed. The record is at the first of them and is closed when all is paid, so where
+   *  the nearest one there is has other batches, or there is none, the exit is. */
+  async #claim(a: Entry): Promise<{ of: unknown[]; record: Uint8Array; claimed: boolean }> {
+    const { node, solana } = await this.#pinned(), pins = await this.wallet.pins(), seq = BigInt(a.seq!);
+    const { records } = this.wallet.core.call<{ records: string[] }>({ places: { pins, seq: a.seq } });
+    const there = await solana.accounts(records), back = there.findIndex(r => r !== undefined), of: unknown[] = [], record = there[back]?.data ?? new Uint8Array();
+    if (back < 0) return { of, record, claimed: true };
+    for (let n = seq - BigInt(back); of.length < records.length; n++) {
+      of.push(this.#exits(await node.batch(n)));
+      if (this.wallet.core.call<boolean>({ whole: { of: { of } } }, record)) return { of, record, claimed: n < seq || this.wallet.core.call<boolean>({ claimed: { pins, of: { of }, seq: a.seq, index: a.exit!.index } }, record) };
+    }
+    throw new Error("The node has other batches than Solana settled.");
   }
 
   /** Have L1 pay an exit to the address that it names. Whoever asks, `by` or the wallet, pays the fee of a transaction and gets nothing by it. */
@@ -1324,12 +1331,12 @@ export class Ledger {
       const a = (await this.activity()).find(e => e.id === id), { n, solana, me } = await this.#pinned();
       if (!a?.exit || a.seq === undefined) throw new Error("There is no such exit.");
       if (BigInt((await this.#settled(n, solana)).settled) <= BigInt(a.seq)) throw new Error("Its batch is not settled on Solana yet.");
-      const { batch, record, claimed } = await this.#claim(a);
+      const { of, record, claimed } = await this.#claim(a);
       if (!claimed) {
         const [has, least] = await Promise.all([solana.balance(base58(a.exit.to)), solana.rent(0)]);
         if (has + BigInt(a.exit.lamports) < least) throw new Error(`Solana opens an address with ${least} lamports or more, and this one has ${has}. Send some to it, and then have the ${a.exit.lamports} paid out: they wait for it.`);
         const blockhash = address32(await solana.blockhash()), payer = by ?? this.#self(me);
-        const signature = await this.#sendL1(solana, this.wallet.core.call<string>({ claim: { pins: await this.wallet.pins(), me: payer.publicKey, claim: { of: this.#exits(batch), index: a.exit.index, blockhash } } }, record), payer);
+        const signature = await this.#sendL1(solana, this.wallet.core.call<string>({ claim: { pins: await this.wallet.pins(), me: payer.publicKey, claim: { of: { of }, seq: a.seq, index: a.exit.index, blockhash } } }, record), payer);
         await this.#note(id, { exit: { ...a.exit, claimed: true } });
         return { seq: a.seq, signature, detail: `${a.exit.lamports} lamports arrived at the address on Solana.` };
       }

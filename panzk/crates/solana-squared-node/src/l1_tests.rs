@@ -31,7 +31,7 @@ fn program() -> Vec<u8> {
     std::fs::read(&so).unwrap_or_else(|e| panic!("{}: {e}", so.display()))
 }
 
-struct Net {
+pub(crate) struct Net {
     _dir: tempfile::TempDir,
     keys: PathBuf,
     manifest: NetworkManifest,
@@ -39,11 +39,16 @@ struct Net {
 }
 
 /// A network without a genesis pool and markets, so that its vault begins without deposits.
-fn net() -> Net {
+pub(crate) fn net() -> Net {
     let dir = tempfile::tempdir().unwrap();
     let made = generate_cluster_configs(&KeygenOptions { max_seqs: 1, max_rounds: 1, ticket_bits: 1, slot_len: 1, pool: false, ..KeygenOptions::new(dir.path().join("net")) }).unwrap();
     let committee = (0..4).map(|i| load_ed25519_signing_key(made.keys_dir.join(format!("committee-{i}.ed25519.key"))).unwrap()).collect();
     Net { _dir: dir, keys: made.keys_dir, manifest: made.manifest, committee }
+}
+
+/// The vault of `n`.
+pub(crate) fn opened(n: &Net) -> InMemoryLiteSvmL1 {
+    n.open()
 }
 
 impl Net {
@@ -100,9 +105,10 @@ fn next(l: &impl L1Adapter, vault: Address, post: Digest, exits: &[Exit]) -> Hea
         zoda: publish(b"the batch's items").unwrap().0,
         inbox: s.deposits_total_count,
         inbox_chain,
-        exits_root: panzk_zkvm::solana_squared::batch::exit_tree(&at, exits).0,
+        exits_root: panzk_zkvm::solana_squared::batch::exit_tree(&vault, at.seq, exits).0,
         exits_total: exits.iter().map(|e| e.amount).sum(),
         tip: at.tip,
+        trail: at.trail,
     }
 }
 
@@ -163,9 +169,9 @@ fn a_committee_vault_over_http() {
     l.execute_action(&settle(&h, cert)).unwrap();
     let s = l.observe_vault().unwrap();
     assert_eq!((s.seq, s.inbox, s.state.clone(), s.pending_deposits.len()), (1, 2, vec![9; 50], 0));
-    assert_eq!(s.last_batch, h.digest(&HostKeccak256));
+    assert_eq!((s.trail, s.settled.last()), (h.leaves(&HostKeccak256), Some(&h.digest(&HostKeccak256))));
 
-    let claim = |index| L1Action::ClaimExit { header: h, exits: exits.to_vec(), index };
+    let claim = |index| L1Action::ClaimExit { first: h.seq, exits: exits.to_vec(), index };
     // Solana opens no address with a hundred lamports, and whoever asks for the claim does not add to them. They wait until something is at the address.
     let payer = l.payer().unwrap().pubkey().to_bytes();
     let had = l.balance(&payer).unwrap();
@@ -195,7 +201,7 @@ fn a_committee_vault_over_http() {
     l.warp_slots_rpc(n.manifest.lease_slots + 1).unwrap();
     refused(l.execute_action(&L1Action::WindOut), STATE);
 
-    let heir = Handoff { epoch: 1, prev_entry: n.manifest.handoff().unwrap().digest(&HostKeccak256), prev_closing_batch: s.last_batch, ..n.manifest.handoff().unwrap() };
+    let heir = Handoff { epoch: 1, prev_entry: n.manifest.handoff().unwrap().digest(&HostKeccak256), prev_closing_batch: s.trail, ..n.manifest.handoff().unwrap() };
     refused(l.execute_action(&L1Action::HandoffCommittee { next: heir, cert: n.sign(&heir.to_bytes(), &[0]) }), "a quorum of 3");
     l.execute_action(&L1Action::HandoffCommittee { next: heir, cert: n.sign(&heir.to_bytes(), &[1, 2, 3]) }).unwrap();
     assert_eq!(l.observe_vault().unwrap().roster.to_handoff().unwrap(), heir);
@@ -237,7 +243,7 @@ fn a_committee_vault_over_http() {
     let flows: Vec<&Act> = said.iter().filter(|a| matches!(a, Act::Deposit { .. } | Act::Settled { .. } | Act::Paid { .. } | Act::HandedOver { .. })).collect();
     let pays = |exit, to: &Address, lamports: &str| Act::Paid { seq: 0, exit, to: text(to), lamports: lamports.into() };
     let members = n.manifest.members.iter().map(|m| m.ed25519_pubkey_hex.clone()).collect();
-    let first = [entry(0, &A, "5000000", &payer), entry(1, &B, "3000000", &[7; 32]), Act::Settled { seq: 0 }, pays(2, &payer, "1000000"), pays(0, &exits[0].recipient, "100"), pays(1, &exits[1].recipient, "2000000"),
+    let first = [entry(0, &A, "5000000", &payer), entry(1, &B, "3000000", &[7; 32]), Act::Settled { first: 0, seq: 0 }, pays(2, &payer, "1000000"), pays(0, &exits[0].recipient, "100"), pays(1, &exits[1].recipient, "2000000"),
         Act::HandedOver { epoch: 1, members, quorum: heir.quorum, fault_bound: heir.fault_bound }];
     assert_eq!(flows[..first.len()], first.iter().collect::<Vec<_>>());
     let Some(News::Settlement(s, rows)) = all.iter().find(|n| matches!(n, News::Settlement(s, _) if s.seq == 0)) else { panic!("no settlement") };
@@ -265,7 +271,7 @@ fn whoever_pays_a_batch_out_adds_nothing_of_its_own() {
     };
     let paid = |h: &Header, exits: &[Exit]| {
         let had = l.balance(&payer).unwrap();
-        crate::ops::pay_exits(&l, h, exits, &BTreeMap::new(), true).unwrap();
+        crate::ops::pay_exits(&l, &Payout { first: h.seq, last: h.seq, exits: exits.to_vec(), own: 0..exits.len() }, &BTreeMap::new(), true).unwrap();
         l.balance(&payer).unwrap() as i64 - had as i64
     };
 
@@ -518,7 +524,7 @@ fn everybody_leaves(n: &Net, l: &(impl L1Adapter + Give), warp: &dyn Fn(u64) -> 
     assert_eq!(l.balance(&[0xD0; 32]).unwrap(), 3_000_000);
     let s = l.observe_vault().unwrap();
     assert_eq!((s.reclaimed, s.pending_deposits.len()), (3_000_000, 0));
-    l.execute_action(&L1Action::ClaimExit { header: *h, exits: exits.to_vec(), index: 0 }).unwrap();
+    l.execute_action(&L1Action::ClaimExit { first: h.seq, exits: exits.to_vec(), index: 0 }).unwrap();
     assert_eq!(l.balance(&exits[0].recipient).unwrap(), 1_000_000);
 
     // `B` is a child ledger, and its account `D` another. The account of that one leaves with its 400 by its holder's signature for that ledger, which one for the vault's own or for the one between is not, and out of what is
@@ -641,9 +647,9 @@ fn a_vault_that_checks_proofs_settles_by_one() {
     let (mut n, ledger, keys) = step_net(|m| m.execution.clone());
     let (proof, after) = batch(&n.manifest, &ledger, &keys, &exits[0].recipient).prove_l1(Opening1::COMMON, &counts, [5; 32]).unwrap();
     let (vk_words, proof_words) = (proof.key(&programs).unwrap(), proof.words().unwrap());
-    n.manifest.execution = L1ExecutionKind::L1ZkProof { room: "small".into() };
+    n.manifest.execution = L1ExecutionKind::in_room("small");
     assert!(execution_name(&n.manifest).unwrap_err().contains("does not name its sealed key"));
-    n.manifest.execution = L1ExecutionKind::L1ZkProof { room: format!("small:{}", hex::encode(sealed_key_digest(&vk_words))) };
+    n.manifest.execution = L1ExecutionKind::in_room(format!("small:{}", hex::encode(sealed_key_digest(&vk_words))));
 
     let L1ExecutionKind::L1ZkProof { room, .. } = &n.manifest.execution else { unreachable!() };
     assert_eq!(room_name(room), ROOMS[0].0);
@@ -654,6 +660,7 @@ fn a_vault_that_checks_proofs_settles_by_one() {
     let by_proof = |h: &Header, proof_words: &[u64]| L1Action::SettleTrustlessProof {
         header: *h,
         cert: n.certify(h, &[0, 1, 2]).into(),
+        between: vec![],
         vk_words: vk_words.clone(),
         book_words: programs.book.clone(),
         proof_words: proof_words.to_vec(),
@@ -664,7 +671,7 @@ fn a_vault_that_checks_proofs_settles_by_one() {
     };
     // What the sequencer says of a proof before it takes it ([`crate::l1_proof`]) is what L1 says below.
     {
-        use crate::l1_proof::{Claimed, Words, check};
+        use crate::l1_proof::{Claimed, Takes, Words, check};
         let s = l.observe_vault().unwrap();
         let place = s.place(l.vault_address, h.tip).unwrap();
         // As the batch has it: with who gets it back.
@@ -672,12 +679,12 @@ fn a_vault_that_checks_proofs_settles_by_one() {
         let deposits = taken(20_000_000);
         let (others, paid) = (taken(20_000_001), [exits[0].crossing()]);
         let good = Words { key: &vk_words, book: &programs.book, proof: &proof_words };
-        let of = Claimed { header: &h, place: &place, inbox: s.inbox, deposits: &deposits, exits: &paid, shown: None };
+        let of = Claimed { header: &h, place: &place, pre: &h.prev_state, inbox: s.inbox, deposits: &deposits, exits: &paid, shown: None };
         let began = std::time::Instant::now();
-        check(&n.manifest, good, &of).unwrap();
+        check(&Takes::of(&n.manifest).unwrap(), good, &of).unwrap();
         println!("a proof is checked as L1 does in {:?}", began.elapsed());
         let no = |w: Words<'_>, of: &Claimed<'_>, why: &str| {
-            let e = check(&n.manifest, w, of).unwrap_err();
+            let e = check(&Takes::of(&n.manifest).unwrap(), w, of).unwrap_err();
             assert!(e.contains(why), "{e}");
         };
         no(good, &Claimed { header: &Header { post_state: [9; 50], ..h }, ..of }, "another batch");
@@ -756,8 +763,8 @@ fn a_vault_that_checks_proofs_settles_by_one() {
         let key = |k: &str| Some(Arc::new(load_solana_keypair(n.keys.join(k)).unwrap()));
         let rpc = Arc::new(Early { l1: calm.rpc.clone(), seen: Mutex::default(), early: 0.into() });
         let hasty = VaultClient::new(rpc.clone(), &n.manifest, key("payer.key"), key("operator.key")).unwrap();
-        let L1Action::SettleTrustlessProof { header, cert, vk_words, book_words, proof_words, deposits, exits, shown, .. } = by_proof(&h, &proof_words) else { unreachable!() };
-        hasty.execute_action(&L1Action::SettleTrustlessProof { header, cert, vk_words, book_words, proof_words, deposits, exits, shown, keep }).unwrap();
+        let L1Action::SettleTrustlessProof { header, cert, between, vk_words, book_words, proof_words, deposits, exits, shown, .. } = by_proof(&h, &proof_words) else { unreachable!() };
+        hasty.execute_action(&L1Action::SettleTrustlessProof { header, cert, between, vk_words, book_words, proof_words, deposits, exits, shown, keep }).unwrap();
         assert_eq!(calm.observe_vault().unwrap().state, after.commitment());
         assert_eq!(rpc.early.load(Ordering::Relaxed), 1);
         assert_eq!(calm.account(&calm.check_address().unwrap().0).unwrap().is_some(), keep);
@@ -811,12 +818,12 @@ fn strangers(l: &InMemoryLiteSvmL1, tokens: (&Address, &Keypair)) {
 #[test]
 fn a_strangers_message_does_not_stop_a_vault_of_proofs() {
     use crate::book::{DeskState, Env, PublicPart, assemble};
-    use crate::l1_proof::{Claimed, Words, check};
+    use crate::l1_proof::{Claimed, Takes, Words, check};
     use crate::l1_shown::Shown;
     use crate::wire::{ProverJob, ProverOutput, encode_proving_tape};
 
     let dir = tempfile::tempdir().unwrap();
-    let execution = L1ExecutionKind::L1ZkProof { room: "open".into() };
+    let execution = L1ExecutionKind::in_room("open");
     let options = KeygenOptions { max_seqs: 8, max_rounds: 1, ticket_bits: 1, slot_len: 1, pool: false, execution, ..KeygenOptions::new(dir.path().join("net")) };
     let made = generate_cluster_configs(&options).unwrap();
     let committee = (0..4).map(|i| load_ed25519_signing_key(made.keys_dir.join(format!("committee-{i}.ed25519.key"))).unwrap()).collect();
@@ -848,6 +855,7 @@ fn a_strangers_message_does_not_stop_a_vault_of_proofs() {
     let action = |a: &crate::book::Assembled, w: &[Vec<u64>; 3], shown: Option<Shown>| L1Action::SettleTrustlessProof {
         header: a.header,
         cert: n.certify(&a.header, &[0, 1, 2]).into(),
+        between: vec![],
         vk_words: w[0].clone(),
         book_words: w[1].clone(),
         proof_words: w[2].clone(),
@@ -857,8 +865,8 @@ fn a_strangers_message_does_not_stop_a_vault_of_proofs() {
         keep: true,
     };
     let once = |a: L1Action| match a {
-        L1Action::SettleTrustlessProof { header, cert, vk_words, book_words, proof_words, deposits, exits, shown, .. } => {
-            L1Action::SettleTrustlessProof { header, cert, vk_words, book_words, proof_words, deposits, exits, shown, keep: false }
+        L1Action::SettleTrustlessProof { header, cert, between, vk_words, book_words, proof_words, deposits, exits, shown, .. } => {
+            L1Action::SettleTrustlessProof { header, cert, between, vk_words, book_words, proof_words, deposits, exits, shown, keep: false }
         }
         a => a,
     };
@@ -872,8 +880,8 @@ fn a_strangers_message_does_not_stop_a_vault_of_proofs() {
     let one = shown.as_ref().map(|s| Shown { calls: s.calls[..1].to_vec(), ..s.clone() });
     let turned = shown.as_ref().map(|s| Shown { calls: s.calls.iter().rev().cloned().collect(), ..s.clone() });
     for (said, may) in [(&None, false), (&one, false), (&turned, false), (&shown, true)] {
-        let of = Claimed { header: &a.header, place: &a.place, inbox: a.inbox, deposits: &a.tape.deposits, exits: &a.tape.exits, shown: said.as_ref() };
-        let r = check(&n.manifest, Words { key: &words[0], book: &words[1], proof: &words[2] }, &of);
+        let of = Claimed { header: &a.header, place: &a.place, pre: &a.header.prev_state, inbox: a.inbox, deposits: &a.tape.deposits, exits: &a.tape.exits, shown: said.as_ref() };
+        let r = check(&Takes::of(&n.manifest).unwrap(), Words { key: &words[0], book: &words[1], proof: &words[2] }, &of);
         assert_eq!(r.is_ok(), may, "{r:?}");
         if !may {
             assert!(r.unwrap_err().contains("Claims"));
@@ -892,9 +900,9 @@ fn a_strangers_message_does_not_stop_a_vault_of_proofs() {
     l.airdrop(&Keypair::new_from_array([0x71; 32]).pubkey().to_bytes(), l.rpc.rent_exempt_minimum(0).unwrap()).unwrap();
     let had = l.balance(&Keypair::new_from_array([0x71; 32]).pubkey().to_bytes()).unwrap();
     assert_eq!(a.exits.len(), 2);
-    l.execute_action(&L1Action::ClaimExit { header: a.header, exits: a.exits.clone(), index: 0 }).unwrap();
+    l.execute_action(&L1Action::ClaimExit { first: a.header.seq, exits: a.exits.clone(), index: 0 }).unwrap();
     assert!(l.balance(&Keypair::new_from_array([0x71; 32]).pubkey().to_bytes()).unwrap() >= had + 50_000);
-    l.execute_action(&L1Action::LandAccount { header: a.header, exits: a.exits.clone(), index: 1, owner: [0; 32], data: vec![] }).unwrap();
+    l.execute_action(&L1Action::LandAccount { first: a.header.seq, exits: a.exits.clone(), index: 1, owner: [0; 32], data: vec![] }).unwrap();
     // The next batch settles, and so does one with a message again.
     l.warp_slots(n.manifest.slot_len).unwrap();
     let ann = Keypair::new_from_array([0x71; 32]);
@@ -939,7 +947,7 @@ fn a_strangers_message_does_not_stop_a_vault_of_proofs() {
 #[test]
 fn accounts_and_private_notes_settle_by_proofs() {
     use crate::book::{Assembled, DeskState, Env, PublicPart, assemble};
-    use crate::l1_proof::{Claimed, Words, check};
+    use crate::l1_proof::{Claimed, Takes, Words, check};
     use crate::l1_shown::Shown;
     use crate::wire::{MempoolAction, PaidNote, ProverJob, ProverOutput, ShieldedRecordWire, encode_proving_tape};
     use panzk_zkvm::solana_squared::shielded_amm::{self as amm, Offer, Owned};
@@ -950,7 +958,7 @@ fn accounts_and_private_notes_settle_by_proofs() {
 
     const SOL: u64 = 1_000_000_000;
     let dir = tempfile::tempdir().unwrap();
-    let execution = L1ExecutionKind::L1ZkProof { room: "open".into() };
+    let execution = L1ExecutionKind::in_room("open");
     let options = KeygenOptions { max_seqs: 8, max_rounds: 1, ticket_bits: 1, slot_len: 1, execution, ..KeygenOptions::new(dir.path().join("net")) };
     let made = generate_cluster_configs(&options).unwrap();
     let committee = (0..4).map(|i| load_ed25519_signing_key(made.keys_dir.join(format!("committee-{i}.ed25519.key"))).unwrap()).collect();
@@ -984,11 +992,11 @@ fn accounts_and_private_notes_settle_by_proofs() {
         let [vk_words, book_words] = crate::core::vault_key(&n.manifest).unwrap();
         let shown = Shown::of(env, a.batch.claims(), &a.proofs).unwrap();
         assert_eq!(shown.as_ref().map(|s| Shown::from_bytes(&s.to_bytes()).unwrap()), shown);
-        let of = Claimed { header: &a.header, place: &a.place, inbox: a.inbox, deposits: &a.tape.deposits, exits: &a.tape.exits, shown: shown.as_ref() };
-        check(&n.manifest, Words { key: &vk_words, book: &book_words, proof: &proof_words }, &of).unwrap();
+        let of = Claimed { header: &a.header, place: &a.place, pre: &a.header.prev_state, inbox: a.inbox, deposits: &a.tape.deposits, exits: &a.tape.exits, shown: shown.as_ref() };
+        check(&Takes::of(&n.manifest).unwrap(), Words { key: &vk_words, book: &book_words, proof: &proof_words }, &of).unwrap();
         let (claims, checks, calls) = (a.batch.claims().len(), shown.as_ref().map_or(0, |s| s.checks.len()), shown.as_ref().map_or(0, |s| s.calls.len()));
         let action = |shown| L1Action::SettleTrustlessProof {
-            header: a.header, cert: n.certify(&a.header, &[0, 1, 2]).into(), vk_words: vk_words.clone(), book_words: book_words.clone(), proof_words: proof_words.clone(),
+            header: a.header, cert: n.certify(&a.header, &[0, 1, 2]).into(), between: vec![], vk_words: vk_words.clone(), book_words: book_words.clone(), proof_words: proof_words.clone(),
             deposits: a.tape.deposits.clone(), exits: a.tape.exits.clone(), shown, keep: true,
         };
         if claims > 0 {
@@ -1067,7 +1075,7 @@ fn accounts_and_private_notes_settle_by_proofs() {
     let exit = MempoolAction::ShieldedExit { to_hex: hex::encode(to), lamports: gone - fee, fee, spend_wire_hex: hex::encode(spend.to_bytes()), change: Some(crate::book::a_record(&spend.made[0])), admission_hex: None };
     // A note is spent once, whatever else is asked for it.
     let a = batch(&mut env, &mut state, vec![exit]);
-    l.execute_action(&L1Action::ClaimExit { header: a.header, exits: a.exits.clone(), index: 0 }).unwrap();
+    l.execute_action(&L1Action::ClaimExit { first: a.header.seq, exits: a.exits.clone(), index: 0 }).unwrap();
     assert_eq!(l.balance(&to).unwrap(), gone - fee);
     assert!(l.observe_vault().unwrap().vault_lamports >= 1);
 }
@@ -1180,7 +1188,7 @@ fn an_account_that_lands_while_it_is_observed_is_no_error() {
             let exits = vec![Exit { recipient: k.pubkey().to_bytes(), amount: HELD, kind: dsig_solana_wire::ledger_run::ACCOUNT, data: crossing::marked(0, COUNTERS.as_array(), &c.at_count(9)) }];
             let h = next(l, l.vault_address, [5; 50], &exits);
             l.execute_action(&settle(&h, n.certify(&h, &[0, 1, 2]))).unwrap();
-            l.execute_action(&L1Action::LandAccount { header: h, exits, index: 0, owner: COUNTERS.to_bytes(), data: c.at_count(9) }).unwrap();
+            l.execute_action(&L1Action::LandAccount { first: h.seq, exits, index: 0, owner: COUNTERS.to_bytes(), data: c.at_count(9) }).unwrap();
             c.is_home(&k, &c.at_count(9));
         }
         l.rpc.accounts(keys).unwrap()
@@ -1352,7 +1360,7 @@ mod by_last_proof {
 
         /// A new L1 in the slot after the vault's first, whose vault names `key`, with the deposit the batch takes in, and the batch's header.
         fn open(&mut self, so: &[u8], key: &[u8; 32]) -> (InMemoryLiteSvmL1, Header) {
-            self.n.manifest.execution = L1ExecutionKind::L1ZkProof { room: format!("small:{}", hex::encode(key)) };
+            self.n.manifest.execution = L1ExecutionKind::in_room(format!("small:{}", hex::encode(key)));
             let l = bootstrap_l1(&self.n.manifest, so, &self.n.keys).unwrap();
             l.warp_slots(self.n.manifest.slot_len).unwrap();
             l.rpc.add_program(&CHECKER, &self.checker).unwrap();
@@ -1536,7 +1544,7 @@ mod by_last_proof {
             l.seal_key(k).unwrap();
         }
         let L1Action::SettleLastProof { cert, deposits, exits, .. } = p.action(&h, &last) else { unreachable!() };
-        let by_check = L1Action::SettleTrustlessProof { header: h, cert, vk_words, book_words: p.programs.book.clone(), proof_words, deposits, exits, shown: None, keep: false };
+        let by_check = L1Action::SettleTrustlessProof { header: h, cert, between: vec![], vk_words, book_words: p.programs.book.clone(), proof_words, deposits, exits, shown: None, keep: false };
         measured("by the check of its proof", &p, &l, &by_check);
     }
 }
@@ -1703,7 +1711,7 @@ fn accounts_leave_and_land() {
     ];
     let h = next(l, l.vault_address, [5; 50], &exits);
     l.execute_action(&settle(&h, n.certify(&h, &[0, 1, 2]))).unwrap();
-    let land = |index: usize, data: &[u8]| l.execute_action(&L1Action::LandAccount { header: h, exits: exits.clone(), index, owner: COUNTERS.to_bytes(), data: data.to_vec() });
+    let land = |index: usize, data: &[u8]| l.execute_action(&L1Action::LandAccount { first: h.seq, exits: exits.clone(), index, owner: COUNTERS.to_bytes(), data: data.to_vec() });
     assert!(land(0, &c.at_count(8)).is_err(), "other bytes than it went home with");
     for (i, k) in keys.iter().enumerate() {
         let units = land(i, &became[i]).unwrap();
@@ -1736,7 +1744,7 @@ fn a_token_account_leaves_and_is_fetched() {
     l.execute_action(&settle(&h, n.certify(&h, &[0, 1, 2]))).unwrap();
     let fetch = L1Action::FetchToken { account: k };
     refused(l.execute_action(&fetch), STATE);
-    let landed = l.execute_action(&L1Action::LandAccount { header: h, exits, index: 0, owner: was.owner, data: now.clone() }).unwrap();
+    let landed = l.execute_action(&L1Action::LandAccount { first: h.seq, exits, index: 0, owner: was.owner, data: now.clone() }).unwrap();
     let fetched = l.execute_action(&fetch).unwrap();
     assert_eq!((l.account(&key).unwrap().unwrap().data, tokens(&l.reserve(&has.mint)).amount), (now, 7));
     println!("a token account leaves for {sent} units, lands for {landed}, is fetched for {fetched}");

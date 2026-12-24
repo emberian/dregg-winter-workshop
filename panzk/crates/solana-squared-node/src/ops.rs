@@ -31,7 +31,7 @@ use crate::book::{Held, PLAIN, PoolEnv, accounts_of, flows_of};
 use crate::note_history::{self, History, Told};
 use crate::holder::Holder;
 use crate::config::{NetworkManifest, RoleConfig, RoleKind, decode_hex_exact, load_ed25519_signing_key, load_secret_32, load_solana_keypair};
-use crate::l1::{L1Action, L1Adapter as _, L1Rpc, MOST_ACCOUNTS, NoteOut, SolanaRpcL1Client, VaultClient, execution_name, is_opened_for};
+use crate::l1::{L1Action, L1Adapter as _, L1Rpc, MOST_ACCOUNTS, NoteOut, Payout, SolanaRpcL1Client, VaultClient, execution_name, is_opened_for};
 use crate::wal::{Wal, WalRecord};
 
 #[derive(Debug, Subcommand)]
@@ -305,7 +305,7 @@ pub fn run(ops: Ops) -> Result<(), String> {
             let waiting: u64 = s.pending_deposits.iter().map(|d| d.amount).sum();
             print_json(&json!({
                 "vault": Pubkey::new_from_array(m.vault_address()?).to_string(), "slot": s.slot, "next_batch": s.seq, "state_hex": hex::encode(&s.state),
-                "last_batch_hex": hex::encode(s.last_batch), "frozen": s.frozen, "lamports": s.vault_lamports, "rent": s.rent_exempt_minimum,
+                "trail_hex": hex::encode(s.trail), "frozen": s.frozen, "lamports": s.vault_lamports, "rent": s.rent_exempt_minimum,
                 "staked": s.staked, "operator": Pubkey::new_from_array(m.operator_pubkey()?).to_string(), "bonded": s.bonded, "unbonding": s.unbonding, "released_at": (s.unbonding != 0).then_some(s.release_slot),
                 "convicted": s.convicted,
                 "last_settled_slot": s.last_settled_slot, "may_be_frozen_after": (s.wind_slots != 0).then(|| s.last_settled_slot.saturating_add(s.lease_slots).saturating_add(s.wind_slots)),
@@ -680,33 +680,46 @@ fn account(m: &NetworkManifest, address: &[u8; 32]) -> Result<Value, String> {
 /// L1 checks all of it against the batch it settled, so a light client that lies about it has the claims refused.
 fn claim(by: &Payer, seq: u64, from: Option<String>) -> Result<(), String> {
     let (m, l1) = by.open()?;
-    pay_out(&l1, base(&asked_at(m, from).light_client_url), seq, false)
+    pay_out(&l1, base(&asked_at(m, from).light_client_url), seq, false).map(drop)
 }
 
-/// Have L1 pay what batch `seq` pays, as the node at `node` shows it ([`pay_exits`]).
-pub(crate) fn pay_out(l1: &SolanaRpcL1Client, node: &str, seq: u64, lamports_only: bool) -> Result<(), String> {
+/// A batch as the node at `node` shows it: its header, what it pays, and the accounts that come out in it.
+pub(crate) fn paid_by(node: &str, seq: u64) -> Result<(Header, Vec<Exit>, Vec<([u8; 32], Held)>), String> {
     let b = ask(&format!("{node}/light/batch/{seq}"), None, LOOK)?;
     let bytes = |name: &str| hex::decode(b[name].as_str().unwrap_or("")).map_err(|e| format!("{name}: {e}"));
     let header = Header::from_bytes(&bytes("header_hex")?.try_into().map_err(|_| "not a header")?);
     let data = bytes("data_hex")?;
-    let exits = flows_of(&data).ok_or("not a batch's data")?.1;
-    let accounts: BTreeMap<_, _> = accounts_of(&data).ok_or("not a batch's data")?.into_iter().collect();
-    if exits.is_empty() {
-        println!("batch {seq} pays nobody");
-        return Ok(());
-    }
-    pay_exits(l1, &header, &exits, &accounts, lamports_only)
+    let no = "not a batch's data";
+    Ok((header, flows_of(&data).ok_or(no)?.1, accounts_of(&data).ok_or(no)?.into_iter().collect()))
 }
 
-/// Have L1 pay `exits`, which are those of the settled batch `header`, with the `accounts` that come out in it. Whoever does this pays the fees and adds nothing to what anybody is paid: Solana opens
+/// Have L1 pay what batch `seq` pays, and what the batches do that settled with it, as the node at `node` shows them ([`pay_exits`]). The number of the last of them, where any is still to be claimed.
+pub(crate) fn pay_out(l1: &SolanaRpcL1Client, node: &str, seq: u64, lamports_only: bool) -> Result<Option<u64>, String> {
+    let mut accounts = BTreeMap::new();
+    let all = l1.settled_with(seq, |n| {
+        let (header, exits, out) = paid_by(node, n)?;
+        accounts.extend(out);
+        Ok((header, exits))
+    })?;
+    let Some(all) = all else {
+        println!("batch {seq} pays nobody, or everybody has it");
+        return Ok(None);
+    };
+    pay_exits(l1, &all, &accounts, lamports_only)?;
+    Ok(Some(all.last))
+}
+
+/// Have L1 pay the exits of `all`, which it settled at once, with the `accounts` that come out in them. Whoever does this pays the fees and adds nothing to what anybody is paid: Solana opens
 /// an address with the rent of an account or more, so an exit of less to an address with nothing at it waits there, for whoever has the address to put something at it. That is no failure.
 /// With `lamports_only` accounts and calls stay where they are too: landing an account costs who does it the account's rent.
-pub(crate) fn pay_exits<R: L1Rpc>(l1: &VaultClient<R>, header: &Header, exits: &[Exit], accounts: &BTreeMap<[u8; 32], Held>, lamports_only: bool) -> Result<(), String> {
-    let mut left = l1.unclaimed(header.seq, exits.len())?;
+pub(crate) fn pay_exits<R: L1Rpc>(l1: &VaultClient<R>, all: &Payout, accounts: &BTreeMap<[u8; 32], Held>, lamports_only: bool) -> Result<(), String> {
+    let (first, exits) = (all.first, &all.exits);
+    let mut left = l1.unclaimed(first, exits.len())?;
     if lamports_only {
         left.retain(|i| matches!(exits[*i].kind, VALUE | BACK));
     }
-    println!("batch {} pays {} and {} of them are still to be claimed", header.seq, exits.len(), left.len());
+    let name = if all.last == first { format!("batch {first} pays") } else { format!("batches {first} to {}, which settled at once, pay", all.last) };
+    println!("{name} {} and {} of them are still to be claimed", exits.len(), left.len());
     // The largest first: it may open an address for the others.
     left.sort_by_key(|i| std::cmp::Reverse(exits[*i].amount));
     let mut there = BTreeMap::new();
@@ -721,15 +734,15 @@ pub(crate) fn pay_exits<R: L1Rpc>(l1: &VaultClient<R>, header: &Header, exits: &
         let to = Pubkey::new_from_array(e.recipient);
         let (has, shell) = there[&to];
         let (action, what) = if let Some(a) = accounts.get(&e.recipient).filter(|_| e.kind == ACCOUNT) {
-            (L1Action::LandAccount { header: *header, exits: exits.to_vec(), index, owner: a.owner, data: a.data.clone() }, "the account")
+            (L1Action::LandAccount { first, exits: exits.clone(), index, owner: a.owner, data: a.data.clone() }, "the account")
         } else if e.kind == CALL {
             return Err(format!("exit {index} is a call for the program {to}: whoever has its accounts makes it"));
         } else if shell {
-            (L1Action::LandAccount { header: *header, exits: exits.to_vec(), index, owner: [0; 32], data: vec![] }, "back, the account in")
+            (L1Action::LandAccount { first, exits: exits.clone(), index, owner: [0; 32], data: vec![] }, "back, the account in")
         } else if e.recipient != SETTLER && has.saturating_add(e.amount) < least {
             return Ok(format!("exit {index}: {} lamports wait for {to}, which has {has}: Solana opens an address with {least} or more", e.amount));
         } else {
-            (L1Action::ClaimExit { header: *header, exits: exits.to_vec(), index }, "to")
+            (L1Action::ClaimExit { first, exits: exits.clone(), index }, "to")
         };
         let units = l1.execute_action(&action).map_err(|err| format!("exit {index}, {} lamports, {what} {to}: {err}", e.amount))?;
         there.insert(to, (has.saturating_add(e.amount), shell));

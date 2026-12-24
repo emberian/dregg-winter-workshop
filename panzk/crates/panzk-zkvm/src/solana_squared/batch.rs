@@ -413,22 +413,23 @@ pub struct Place {
     pub inbox_chain: [u8; 32],
     /// The chain's tip after the batch's blocks.
     pub tip: Tip,
+    /// The batches before it ([`Header::trail`]).
+    pub trail: [u8; 32],
 }
 
-/// The data of L1's `CLAIM` of exit `i` of the batch `h`, whose exits are `exits`, which `INVOKE`'s begins with too.
-pub fn claim_data(h: &Header, exits: &[Exit], i: usize) -> Vec<u8> {
-    let at = Place { instance: h.instance, epoch: h.epoch, seq: h.seq, inbox_chain: [0; 32], tip: h.tip };
-    let (path, x) = (exit_tree(&at, exits).1[i], &exits[i]);
-    [&h.seq.to_le_bytes()[..], &(i as u32).to_le_bytes(), &x.amount.to_le_bytes(), &x.kind.to_le_bytes(), &bytes(&x.data), path.as_flattened()].concat()
+/// The data of L1's `CLAIM` of exit `i` of those that `vault` settled at once from batch `first` on, `exits`, which `INVOKE`'s begins with too.
+pub fn claim_data(vault: &[u8; 32], first: u64, exits: &[Exit], i: usize) -> Vec<u8> {
+    let (path, x) = (exit_tree(vault, first, exits).1[i], &exits[i]);
+    [&first.to_le_bytes()[..], &(i as u32).to_le_bytes(), &x.amount.to_le_bytes(), &x.kind.to_le_bytes(), &bytes(&x.data), path.as_flattened()].concat()
 }
 
-/// The root of a batch's exits, and the path of each.
-pub fn exit_tree(at: &Place, exits: &[Exit]) -> ([u8; 32], Vec<[[u8; 32]; EXIT_DEPTH]>) {
+/// The root of the exits that `vault` settles at once from batch `first` on, most often that one's alone, and the path of each.
+pub fn exit_tree(vault: &[u8; 32], first: u64, exits: &[Exit]) -> ([u8; 32], Vec<[[u8; 32]; EXIT_DEPTH]>) {
     assert!(exits.len() <= MAX_EXITS, "a settlement records at most {MAX_EXITS} exits");
     let h = HostKeccak256;
     let mut level = vec![[0; 32]; MAX_EXITS];
     for (i, (slot, e)) in level.iter_mut().zip(exits).enumerate() {
-        *slot = l1::exit_leaf(&h, &at.instance, at.seq, i as u32, &e.crossing());
+        *slot = l1::exit_leaf(&h, vault, first, i as u32, &e.crossing());
     }
     let mut paths = vec![[[0; 32]; EXIT_DEPTH]; exits.len()];
     for d in 0..EXIT_DEPTH {
@@ -460,9 +461,10 @@ pub fn header_of(at: &Place, b: &BatchProof, got: &Received, zoda: [u8; 144]) ->
         zoda,
         inbox: got.post.inbox,
         inbox_chain: chain,
-        exits_root: exit_tree(at, &got.exits).0,
+        exits_root: exit_tree(&at.instance, at.seq, &got.exits).0,
         exits_total: total,
         tip: at.tip,
+        trail: at.trail,
     })
 }
 

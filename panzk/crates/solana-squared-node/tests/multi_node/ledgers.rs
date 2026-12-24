@@ -70,7 +70,7 @@ use std::net::TcpListener;
 #[test]
 fn a_ledger_in_a_ledger_settles_by_its_own_proof() {
     let n = Net::with(|o| {
-        o.execution = L1ExecutionKind::L1ZkProof { room: "open".into() };
+        o.execution = L1ExecutionKind::in_room("open");
         o.pool = false;
     });
     let h = Hands { n: &n, dir: n.of.dir.join("holders") };

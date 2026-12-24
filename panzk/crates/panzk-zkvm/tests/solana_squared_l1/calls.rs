@@ -85,7 +85,7 @@ impl Desk {
         let batch = self.l.record(l1::BATCH_SEED, h.seq);
         let invoker = Pubkey::find_program_address(&[b"SSQINVOK", self.l.vault.as_ref()], &PROGRAM).0;
         let paid = self.l.paid_for(batch, l1::B_PAYER);
-        let data = [&[l1::INVOKE][..], &claim_data(h, exits, i), self.desk.as_ref(), call].concat();
+        let data = [&[l1::INVOKE][..], &claim_data(&h.instance, h.seq, exits, i), self.desk.as_ref(), call].concat();
         let accounts = vec![
             rw(self.l.vault), rw(batch), rw(Pubkey::new_from_array(exits[i].recipient)), rw(paid), ro(invoker), ro(PROGRAM), ro(DESK_PROGRAM), ro(self.caller), rw(self.desk),
         ];

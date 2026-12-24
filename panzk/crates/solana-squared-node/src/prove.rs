@@ -150,6 +150,14 @@ impl Outsiders {
         Ok(Outsiders { vault, keys: keys.iter().map(one).collect::<Result<_, _>>()?, any, strangers: Arc::default() })
     }
 
+    /// The key of the prover `id`, if it is one outside: its pay goes there.
+    pub fn key_of(&self, id: u32) -> Option<[u8; 32]> {
+        if is_stranger(id) {
+            return self.strangers.lock().unwrap_or_else(|e| e.into_inner()).of.iter().find(|s| *s.1 == id).map(|s| *s.0);
+        }
+        self.keys.get(id.checked_sub(OUTSIDE)? as usize).copied()
+    }
+
     /// Read before the body is: a stranger's is not taken.
     pub fn asker(&self, authorization: Option<&str>, method: &str, target: &str) -> Result<Asker, String> {
         self.asker_at(authorization, method, target, now_ms())
@@ -201,6 +209,8 @@ fn name_of(j: &ProverJob) -> String {
         ProverJob::OffchainStepBatch { seq, .. } => format!("batch {seq}"),
         ProverJob::L1TransparentSpan { first_seq, room_name, .. } => format!("batch {first_seq} for L1 in {}", crate::l1::room_name(room_name)),
         ProverJob::PermissionlessDaFallback { seq, .. } => format!("lapsed batch {seq}"),
+        ProverJob::Child { seq, .. } => format!("batch {seq} to be folded"),
+        ProverJob::Fold { first_seq, last_seq, root_key, .. } => format!("batches {first_seq} to {last_seq} {}", if root_key.is_some() { "for L1, as one" } else { "folded" }),
     }
 }
 
@@ -373,6 +383,9 @@ mod tests {
         let next = open.asker_at(Some(&b), "POST", SUBMIT_PATH, now).unwrap();
         assert!(is_stranger(stranger.id) && is_stranger(next.id) && next.id != stranger.id && !is_stranger(who.id));
         assert_eq!(open.asker_at(Some(&a), "POST", SUBMIT_PATH, now), Ok(stranger));
+        // Each is paid at its own key.
+        assert_eq!([who.id, stranger.id, next.id].map(|n| if n == who.id { all.key_of(n) } else { open.key_of(n) }), [Some(key.verifying_key().to_bytes()), Some(key.verifying_key().to_bytes()), Some(SigningKey::from_bytes(&[8; 32]).verifying_key().to_bytes())]);
+        assert_eq!([0, OUTSIDE + 2, STRANGE + 2].map(|n| open.key_of(n)), [None; 3]);
         assert!(no(&open, Some(&a), "GET", SUBMIT_PATH, now).contains("signature"));
     }
 

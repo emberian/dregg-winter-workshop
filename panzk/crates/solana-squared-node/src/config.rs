@@ -58,8 +58,34 @@ pub enum L1ExecutionKind {
     StepLedgerRun,
     /// L1 verifies transparent `SemVm` proofs over `GF(2^192)` (`CHECK_*`) and establishes claims (`CLAIMS_*`).
     L1ZkProof {
+        /// The room of a batch that settles alone, and the digest of its sealed key in hex: `<room>:<digest>`.
         room: String,
+        /// The digest of the sealed key of roots, under which L1 takes one proof of the proofs of many batches ([`crate::core::root_key`]). A network without one settles batch after batch.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        root: Option<String>,
     },
+}
+
+impl L1ExecutionKind {
+    /// Of a vault that takes proofs in the room `room` alone.
+    pub fn in_room(room: impl Into<String>) -> Self {
+        Self::L1ZkProof { room: room.into(), root: None }
+    }
+
+    /// The digests of the sealed keys that the vault takes proofs under, in the order of its name; none for one that takes no proofs.
+    pub fn keys(&self) -> Result<Vec<[u8; 32]>, String> {
+        let Self::L1ZkProof { room, root } = self else { return Ok(vec![]) };
+        let (_, digest) = room.split_once(':').ok_or_else(|| {
+            format!("execution.room {room:?} does not name its sealed key: write `<room>:<64 hex digits of the key's Keccak-256 digest>`")
+        })?;
+        let room = decode_hex_exact::<32>("execution.room key digest", digest)?;
+        Ok([room].into_iter().chain(root.as_ref().map(|r| decode_hex_exact("execution.root", r)).transpose()?).collect())
+    }
+
+    /// Whether batches settle here by roots too.
+    pub fn takes_roots(&self) -> bool {
+        matches!(self, Self::L1ZkProof { root: Some(_), .. })
+    }
 }
 
 /// One committee member's public identity, network endpoint, and epoch-0 `pqtr-sched` registration.
@@ -671,6 +697,9 @@ pub struct RoleConfig {
     /// The sequencer's: the public keys (hex, or as Solana addresses) of provers outside the network, which have no `auth_token` ([`crate::prove`]).
     #[serde(default)]
     pub prover_keys: Vec<String>,
+    /// The sequencer's: lamports that its payer pays one of those for the proof by which a full batch settles alone. Others are paid by how much longer they take ([`crate::till::worth`]).
+    #[serde(default)]
+    pub prover_lamports: u64,
     #[serde(default)]
     pub risk: RiskToml,
     #[serde(default)]
@@ -729,6 +758,7 @@ impl RoleConfig {
             auth_token: None,
             outside: false,
             prover_keys: vec![],
+            prover_lamports: 0,
             risk: Default::default(),
             prices: Default::default(),
             purse: None,

@@ -55,6 +55,8 @@ record! {
         pub instance: Hex<32>,
         pub epoch: Num,
         pub seq: Num,
+        /// Of the header: what Solana knows the batch by.
+        pub digest: Hex<32>,
         pub prev_state: Hex<50>,
         pub post_state: Hex<50>,
         pub zoda: Hex<144>,
@@ -208,6 +210,7 @@ fn check(anchor: &[u8; ANCHOR_BYTES], p: &Package) -> Result<Checked, String> {
         instance: Hex(h.instance),
         epoch: Num(h.epoch),
         seq: Num(h.seq),
+        digest: Hex(h.digest(&HostKeccak256)),
         prev_state: Hex(h.prev_state),
         post_state: Hex(h.post_state),
         zoda: Hex(h.zoda),

@@ -313,6 +313,6 @@ def takesF : Stm := .all [
 
 def parts : List Stm := [signedF, keyF, runF, satF, takesF]
 
-example : sW + 8 ≤ pStack ∧ pStack + 6400 ≤ pVals ∧ pVals + 800 ≤ heap + 32768 ∧ Settle.zRecord + 8 ≤ oKind := by decide
+example : sW + 8 ≤ pStack ∧ pStack + 6400 ≤ pVals ∧ pVals + 800 ≤ heap + 32768 ∧ Settle.zTrail + 32 ≤ oKind := by decide
 
 end SolanaLift.Vault.Out

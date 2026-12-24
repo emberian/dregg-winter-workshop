@@ -38,6 +38,7 @@ use panzk_zkvm::solana_squared::shielded_amm::{
 use panzk_zkvm::solana_squared::step::stuck::StuckProof;
 use panzk_zkvm::solana_squared::step::child::{ChildLeg, Code, Settles};
 use panzk_zkvm::solana_squared::step::claims::{Claim, ClaimBundle, EvItem};
+use panzk_zkvm::solana_squared::step::fold::Told;
 use panzk_zkvm::solana_squared::step::{
     BatchZk, HiddenBatch, Moves, ProvingTape, Root,
 };
@@ -2435,6 +2436,8 @@ pub enum ProverJob {
         at_inbox_chain_hex: String,
         /// The chain's tip after the batch.
         at_tip_hex: String,
+        /// The batches before it, as its header names them.
+        at_trail_hex: String,
         /// The entries of L1's queue that the ledger had taken in before the batch, and its commitment then.
         inbox: u64,
         pre_state_hex: String,
@@ -2449,6 +2452,25 @@ pub enum ProverJob {
         last_seq: u64,
         room_name: String,
         tape_wire_hex: String,
+    },
+    /// Prove a batch that settles with others, in a room of folds.
+    Child {
+        job_id: u64,
+        seq: u64,
+        room_name: String,
+        tape_wire_hex: String,
+    },
+    /// One proof of two: of the batches from `first_seq` on, and of those from `mid_seq` to `last_seq`. For L1 where it names the key of roots, and else one that is folded further.
+    Fold {
+        job_id: u64,
+        first_seq: u64,
+        mid_seq: u64,
+        last_seq: u64,
+        #[serde(default)]
+        root_key: Option<String>,
+        /// Of each what it says ([`encode_told`]) and the proof ([`panzk_zkvm::solana_squared::step::fold::Child::to_bytes`]).
+        #[serde(with = "packed_halves")]
+        halves: [(Vec<u8>, Vec<u8>); 2],
     },
     PermissionlessDaFallback {
         job_id: u64,
@@ -2486,6 +2508,59 @@ mod packed_words {
     }
 }
 
+/// Bytes as base64: a proof that is folded has 330,000.
+mod packed_bytes {
+    use base64::Engine as _;
+    use base64::engine::general_purpose::STANDARD;
+    use serde::{Deserialize as _, Deserializer, Serializer, de::Error as _};
+
+    pub fn serialize<S: Serializer>(b: &[u8], s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_str(&STANDARD.encode(b))
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<u8>, D::Error> {
+        STANDARD.decode(String::deserialize(d)?).map_err(D::Error::custom)
+    }
+}
+
+mod packed_halves {
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    #[derive(Serialize, Deserialize)]
+    struct Half(#[serde(with = "super::packed_bytes")] Vec<u8>, #[serde(with = "super::packed_bytes")] Vec<u8>);
+
+    pub fn serialize<S: Serializer>(h: &[(Vec<u8>, Vec<u8>); 2], s: S) -> Result<S::Ok, S::Error> {
+        h.clone().map(|(a, b)| Half(a, b)).serialize(s)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<[(Vec<u8>, Vec<u8>); 2], D::Error> {
+        Ok(<[Half; 2]>::deserialize(d)?.map(|h| (h.0, h.1)))
+    }
+}
+
+/// What batches did, for who folds their proofs.
+pub fn encode_told(t: &Told) -> Vec<u8> {
+    let mut w = BinWriter::new();
+    [&t.inst, &t.pre, &t.post].into_iter().for_each(|r| w.root(r));
+    w.u64(t.acts);
+    w.u32(t.claims.len() as u32);
+    t.claims.iter().for_each(|c| w.root(c));
+    for l in [&t.deposits, &t.exits] {
+        w.u32(l.len() as u32);
+        l.iter().for_each(|x| w.fixed(&x.to_bytes()));
+    }
+    w.finish()
+}
+
+pub fn decode_told(b: &[u8]) -> Option<Told> {
+    let mut r = BinReader::new(b);
+    let (inst, pre, post, acts) = (r.root()?, r.root()?, r.root()?, r.u64()?);
+    let claims = (0..r.u32()?).map(|_| r.root()).collect::<Option<_>>()?;
+    let mut list = || (0..r.u32()?).map(|_| Some(Crossing::from_bytes(&r.fixed()?))).collect::<Option<Vec<_>>>();
+    let (deposits, exits) = (list()?, list()?);
+    r.is_empty().then_some(Told { inst, pre, post, acts, claims, deposits, exits })
+}
+
 /// Completed proof returned by a `Prover` worker.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -2510,6 +2585,16 @@ pub enum ProverOutput {
         deposits: Vec<Crossing>,
         #[serde(with = "crossings")]
         exits: Vec<Crossing>,
+    },
+    /// A proof of the batches `first_seq` to `last_seq` that is folded: of one, or of two proofs of which the second begins at `mid_seq`.
+    Folded {
+        job_id: u64,
+        prover_id: u32,
+        first_seq: u64,
+        mid_seq: u64,
+        last_seq: u64,
+        #[serde(with = "packed_bytes")]
+        child: Vec<u8>,
     },
     PermissionlessSettledOnL1 {
         job_id: u64,
@@ -2615,7 +2700,8 @@ pub enum WsEvent {
     PreconfIssued(PreconfReceipt),
     BlindBatchLocked { seq: u64, round: u8, blind_root_hex: String, tickets: Vec<u32> },
     BatchCertified { seq: u64, post_state_hex: String, zoda_hex: String },
-    BatchSettledOnL1 { seq: u64, l1_slot: u64, units: u64 },
+    /// The batches `first_seq` to `seq`, by one settlement.
+    BatchSettledOnL1 { first_seq: u64, seq: u64, l1_slot: u64, units: u64 },
     WatchtowerAlert { kind: String, detail: String },
 }
 

@@ -309,8 +309,9 @@ impl Devnet {
     }
 
     pub fn place(&self) -> Place {
-        let inbox_chain = self.vault_data()[l1::V_INBOX_CHAIN..l1::V_INBOX_CHAIN + 32].try_into().expect("32 bytes");
-        Place { instance: self.vault.to_bytes(), epoch: self.roster.epoch, seq: self.seq(), inbox_chain, tip: self.next_tip() }
+        let v = self.vault_data();
+        let at = |at: usize| v[at..at + 32].try_into().expect("32 bytes");
+        Place { instance: self.vault.to_bytes(), epoch: self.roster.epoch, seq: self.seq(), inbox_chain: at(l1::V_INBOX_CHAIN), tip: self.next_tip(), trail: at(l1::V_LAST_BATCH) }
     }
 
     fn now(&self) -> u64 {
@@ -349,7 +350,7 @@ impl Devnet {
 
     /// Pay exit `i` of a settled batch to its recipient, or to the batch's settler.
     pub fn claim(&mut self, h: &Header, exits: &[Exit], i: usize) -> Result<u64, String> {
-        let data = [&[l1::CLAIM][..], &claim_data(h, exits, i)].concat();
+        let data = [&[l1::CLAIM][..], &claim_data(&h.instance, h.seq, exits, i)].concat();
         let record = self.record(l1::BATCH_SEED, h.seq);
         let batch = self.svm.get_account(&record).ok_or("the batch is not settled")?;
         let to = l1::paid_to(batch.data.as_slice().try_into().map_err(|_| "a batch's record")?, &exits[i].recipient);
