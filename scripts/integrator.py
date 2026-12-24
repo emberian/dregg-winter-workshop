@@ -12,8 +12,9 @@ Two machines, one script:
 
 * hbox, thread lean: in a Lean tree of the loop's own, for the newest commit, builds the emitters and runs
   the jobs of scripts/artifacts.tsv whose emitter, arguments or inputs changed, and stores the artifacts
-  with their commit. Then, until main moves, one step at a time: the Lean projects that changed and, each at
-  most once an hour, the whole-workspace checks of scripts/hbox_verdict.sh.
+  with their commit. Then, until main moves, one step at a time and each at most once an hour: the checks of the
+  standalone workspaces, the wasm crates, the GPU paths and the odd feature sets. The Lean projects and the check
+  of the whole workspace are built by the follower of scripts/check.py; the verdict reads them there.
 * forge, thread batch: checks out the commit the artifacts are of, builds the SBF programs whose sources
   changed and every test the light gates name, in one cargo call for each feature set, and runs each
   executable once for all the gates that name its tests, when it or its data changed. A target that does
@@ -558,8 +559,8 @@ def lean_loop():
         try:
             c = fetch()
             e, src = S["emitted"], LEAN / "src"
-            full = [n for n, s in S["lean"].items() if n.startswith("lean:") and s["commit"] != c]
-            if e and e["commit"] == c and S["lean"] and not full:
+            followed()
+            if e and e["commit"] == c and S["lean"]:
                 doing("lean", "idle")
                 time.sleep(30)
                 continue
@@ -580,19 +581,26 @@ def lean_loop():
             time.sleep(60)
 
 
+CHECKS = Path("/home/hbox/lanes/dww-check")          # the trees scripts/check.py keeps on the tip of main
+
+
+def followed():
+    """What the follower of scripts/check.py last built: each Lean project, and the whole workspace's type check.
+    They are built there once, for the checks and for this verdict."""
+    st = json.loads((CHECKS / "state.json").read_text())
+    got = {f"lean:{p}": x for p, x in st["lean"].items()} | ({"cargo:workspace": st["rust"]} if st["rust"] else {})
+    for n, g in got.items():
+        if S["lean"].get(n, {}).get("log") != g["log"] or S["lean"][n]["commit"] != g["commit"]:
+            note({n: g}, g["commit"])
+    with LOCK:
+        for k in [k for k in S["lean"] if k.startswith("lean:") and k not in got]:
+            del S["lean"][k]
+
+
 def lean_verdict(c):
     src, sel = LEAN / "src", []
-    projs = lean_projects(src)
-    for p in projs:
-        old = S["lean"].get(f"lean:{p}")
-        diff = changed(old and old["commit"], c)
-        if diff is None or any(under(x, lean_deps(src, p)) for x in diff):
-            sel.append(f"lean:{p}")
-        else:
-            old["commit"] = c
-    for k in [k for k in S["lean"] if k.startswith("lean:") and k[5:] not in projs]:
-        del S["lean"][k]
-    for n in ("cargo:workspace", "cargo:standalone", "cargo:wasm", "cargo:vulkan"):
+    followed()
+    for n in ("cargo:standalone", "cargo:wasm", "cargo:vulkan", "cargo:features"):
         old = S["cargo_at"].get(n, [None, 0])
         diff = changed(old[0], c)
         if time.time() - old[1] > 3600 and (diff is None or any(re.search(r"\.rs$|Cargo\.(toml|lock)$", x) for x in diff)):
@@ -601,35 +609,34 @@ def lean_verdict(c):
         save()
         return False
     # The step longest without a result goes first, so that a moving main does not starve the later ones.
-    sel = sorted(sel, key=lambda n: (S["stepped"].get(n, 0), n != "cargo:workspace", not n.startswith("cargo:")))[:1]
+    sel = sorted(sel, key=lambda n: S["stepped"].get(n, 0))[:1]
     S["stepped"][sel[0]] = time.time()
     run = f"{time.strftime('%Y%m%d-%H%M%S')}-{c[:9]}"
     d = LEAN / "logs" / run
     d.mkdir(parents=True)
     (d / "rev").write_text(f"integrator {c}\n")
     doing("lean", f"building {sel[0]} at {c[:9]}")
-    # Each step inside takes its own memory cap; the emitted artifacts are already current.
-    env = dict(os.environ, HBV_ROOT=str(LEAN), HBV_TARGET=str(ROOT / "target-head"), CARGO_BUILD_JOBS="4", HBV_LEAN_THREADS="4")
-    shutil.copyfile(src / "scripts/hbox_verdict.sh", d / "driver.sh")
-    with open(d / "driver.log", "w") as out:
-        p = subprocess.Popen([f"{os.environ['HOME']}/.local/bin/swarm-slot", "--lane", "integrator", "--slot", "integ-lean", "--jobs", "8",
-                              "env", "-u", "SWARM_BUILD_INNER", "bash", str(d / "driver.sh"), "--on-hbox", str(d), *sel],
-                             cwd=src, env=env | {"HBV_EMITTED": "1"}, stdout=out, stderr=subprocess.STDOUT, start_new_session=True)
-        KIDS.add(p.pid)
-        try:
-            p.wait(6 * 3600)
-        except subprocess.TimeoutExpired:
-            os.killpg(p.pid, signal.SIGTERM)
-            p.wait()
-        KIDS.discard(p.pid)
-    got = steps_of(d, c)
-    if "cargo:workspace" in sel:
-        for n, cmd in FEATURE_CHECKS:
-            doing("lean", f"{n} at {c[:9]}")
-            got[n] = check(n, cmd, c, src, d / f"{re.sub(r'[^a-z0-9]+', '_', n)}.log", "lean", {"CARGO_TARGET_DIR": str(ROOT / "target-head")})
+    if sel == ["cargo:features"]:
+        got = {n: check(n, cmd, c, src, d / f"{re.sub(r'[^a-z0-9]+', '_', n)}.log", "lean", {"CARGO_TARGET_DIR": str(ROOT / "target-head")})
+               for n, cmd in FEATURE_CHECKS}
+    else:
+        # Each step inside takes its own memory cap; the emitted artifacts are already current.
+        env = dict(os.environ, HBV_ROOT=str(LEAN), HBV_TARGET=str(ROOT / "target-head"), CARGO_BUILD_JOBS="4", HBV_LEAN_THREADS="4")
+        shutil.copyfile(src / "scripts/hbox_verdict.sh", d / "driver.sh")
+        with open(d / "driver.log", "w") as out:
+            p = subprocess.Popen([f"{os.environ['HOME']}/.local/bin/swarm-slot", "--lane", "integrator", "--slot", "integ-lean", "--jobs", "8",
+                                  "env", "-u", "SWARM_BUILD_INNER", "bash", str(d / "driver.sh"), "--on-hbox", str(d), *sel],
+                                 cwd=src, env=env | {"HBV_EMITTED": "1"}, stdout=out, stderr=subprocess.STDOUT, start_new_session=True)
+            KIDS.add(p.pid)
+            try:
+                p.wait(6 * 3600)
+            except subprocess.TimeoutExpired:
+                os.killpg(p.pid, signal.SIGTERM)
+                p.wait()
+            KIDS.discard(p.pid)
+        got = steps_of(d, c)
     note(got, c)
-    if sel[0].startswith("cargo:"):
-        S["cargo_at"][sel[0]] = [c, time.time()]
+    S["cargo_at"][sel[0]] = [c, time.time()]
     log(f"lean {c[:9]}: " + " ".join(f"{n}={g['status']}/{g['secs']}s" for n, g in got.items()))
     save()
     return True

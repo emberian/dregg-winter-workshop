@@ -457,6 +457,9 @@ def emitted(p):
 STATE = {"good": None, "rust": {}, "lean": {}, "stepped": {}, "tests": 0}
 
 
+LEAVING = []
+
+
 def log(m):
     with I.LOCK, open(LOGS / "follow.log", "a") as f:
         f.write(time.strftime("%m-%d %H:%M:%S ") + m + "\n")
@@ -468,19 +471,30 @@ def keep_state():
         (W / "state.json.new").replace(W / "state.json")
 
 
-def step(name, cmd, cwd, mem, limit_s, weight=50, env=None):
-    """A follower's build in the service's slice. (exit code, seconds, its log)."""
+def step(name, cmd, cwd, mem, limit_s, weight=50, env=None, share=None):
+    """A follower's build in the service's slice. (exit code, seconds, its log). With `share`, that is called every
+    two minutes meanwhile, to snapshot what is built so far: cargo and Lake take a tree caught in the middle of a
+    build as they take one after a crash, and build again what was not finished."""
     lg = LOGS / f"{name}.log"
     e = tool_env() | threads(10) | (env or {})
     t0 = time.time()
     while min(free_gb("/"), free_gb(W)) < FLOOR_GB:
         log(f"{name}: waiting, {free_gb('/')} GB free on /, {free_gb(W)} in the image")
         time.sleep(60)
+    if LEAVING:
+        time.sleep(3600)
     argv = scope(f"dwwfollow-{name}-{os.getpid()}-{int(t0)}", mem, limit_s, weight,
                  as_user(["env", "-i", *(f"{k}={x}" for k, x in e.items()), "bash", "-c", f"cd {shlex.quote(str(cwd))} && {cmd}"]))
     with open(lg, "w") as out:
         p = subprocess.Popen(argv, stdout=out, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, start_new_session=True)
-        rc = p.wait()
+        while True:
+            try:
+                rc = p.wait(120 if share else None)
+                break
+            except subprocess.TimeoutExpired:
+                share()
+    if LEAVING:
+        time.sleep(3600)                                      # stopped with the follower: not a result
     return rc, round(time.time() - t0), lg
 
 
@@ -521,7 +535,9 @@ def rust_loop():
             rc, s, lg = step("rust-lib", "cargo check --locked --workspace --lib --keep-going", src, 24, 3600)
             red = failed(lg) or (["the workspace"] if rc else [])
             STATE["good"] = STATE["good"] if red else c
-            snapshot("rust", c, {"red": red, "good": STATE["good"]})
+            def share():
+                snapshot("rust", c, {"red": red, "good": STATE["good"]})
+            share()
             log(f"rust {c[:9]}: libraries {s} s, red {red}")
             # Then one of the two longer builds, in turn, so that the next commit waits for one alone.
             turn += 1
@@ -532,14 +548,14 @@ def rust_loop():
                 crates = {g["crate"] for g in I.gate_rows(src) if not g.get("bad") and g["target"] == "lib" and not g["features"] and ":" not in g["crate"]}
                 bad = set()
                 for _ in range(5):
-                    rc, s, lg = step("rust-tests", "cargo test --locked --no-run --lib " + " ".join(f"-p {x}" for x in sorted(crates - bad)), src, 40, 5400, 2000, threads(16))      # each check that runs a test starts from this
+                    rc, s, lg = step("rust-tests", "cargo test --locked --no-run --lib " + " ".join(f"-p {x}" for x in sorted(crates - bad)), src, 40, 5400, 2000, threads(16), share)      # each check that runs a test starts from this
                     more = {m[1] for m in I.FAILED.finditer(lg.read_text(errors="replace"))} - bad
                     if not rc or not more:
                         break
                     bad |= more
                 STATE["tests"] = {"secs": s, "left out": sorted(bad), "commit": c}
             log(f"rust {c[:9]}: {lg.stem} exit {rc}, {s} s")
-            snapshot("rust", c, {"red": red, "good": STATE["good"]})
+            share()
             keep_state()
             done = now
         except Exception:
@@ -599,6 +615,7 @@ def follow():
     subprocess.run(["sudo", "-n", "systemctl", "set-property", "--runtime", SLICE, f"MemoryMax={SLICE_GB}G", "MemorySwapMax=0", "CPUWeight=300"], check=True)
 
     def leave(*_):
+        LEAVING.append(True)
         for f in subprocess.run(["systemctl", "list-units", "--plain", "--no-legend", f"dwwfollow-*-{os.getpid()}-*"], capture_output=True, text=True).stdout.splitlines():
             subprocess.run(["sudo", "-n", "systemctl", "stop", f.split()[0]])
         os._exit(0)
@@ -742,7 +759,7 @@ def send(req, data):
 
 
 def stop():
-    r = subprocess.run([*SSH, f"p=$(cat {W}/follow.pid 2>/dev/null) && ps -o args= -p $p | grep -q 'check.py _follow' && kill $p && echo stopped $p; true"], capture_output=True, text=True)
+    r = subprocess.run([*SSH, f"p=$(cat {W}/follow.pid 2>/dev/null) && ps -o args= -p $p | grep -q 'check.py _follow' && kill $p && while kill -0 $p 2>/dev/null; do sleep 0.3; done && echo stopped $p; true"], capture_output=True, text=True)
     print(r.stdout + r.stderr, end="")
 
 
