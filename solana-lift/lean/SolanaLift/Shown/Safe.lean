@@ -361,6 +361,13 @@ def _root_.SolanaLift.Vault.Stm.within (off : E) (n : Nat) : Stm → Bool
   | .seq a b => a.within off n && b.within off n
   | _ => false
 
+/-- Instructions of `Stm.raw` after `r1` has the address `b`: it stays there, and each store is at an offset of it where that is fine. -/
+def rawFine (T : Slots) (head low b : Nat) : List Insn → Bool
+  | [] => true
+  | .alu64Imm _ d _ :: l | .alu64Reg _ d _ :: l | .lddw d _ :: l | .ldx _ d _ _ :: l => decide (d ≠ r1) && rawFine T head low b l
+  | .stx w d _ o :: l | .stImm w d o _ :: l => decide (d = r1 ∧ (off o).toNat < 32768) && (Ab.num b b).fine T head low (off o).toNat (size w) && rawFine T head low b l
+  | _ => false
+
 /-- **The text writes where it may.** `F` are the functions that are such texts themselves. -/
 def _root_.SolanaLift.Vault.Stm.safe (T : Slots) (head low : Nat) (F : Nat → Bool) : Stm → Bool
   | .skip | .refuse _ => true
@@ -385,6 +392,7 @@ def _root_.SolanaLift.Vault.Stm.safe (T : Slots) (head low : Nat) (F : Nat → B
   | .unless _ s | .loop s _ => s.safe T head low F
   | .ite _ a b => a.safe T head low F && b.safe T head low F
   | .call f => F f
+  | .raw (.lddw d b :: l) => decide (d = r1) && rawFine T head low b.toNat l
   | _ => false
 
 /-! ## It is so -/
@@ -626,6 +634,37 @@ theorem within_ok {S : Runtime} {fs : List Stm} (hT : T.good = true) (P : Placed
     exact em.trans h2
   | _ => intro h; cases h
 
+/-- Such a run of instructions. -/
+theorem raw_ok (hT : T.good = true) (P : Placed C len head) {b : UInt64} : ∀ (l : List Insn), rawFine T head low b.toNat l = true → ∀ {R : Regs} {g : GuestMem} {x : Regs × GuestMem}, R r1 = b →
+    Known_ T C len g → rawRun l (R, g) = some x → Known_ T C len x.2 ∧ Keeps (owns C len low) g x.2
+  | [], _, _, _, _, _, K, h => by cases h; exact ⟨K, .refl K.flat⟩
+  | i :: l, ok, R, g, x, e, K, h => by
+    simp only [rawRun, Option.bind_eq_some_iff] at h
+    obtain ⟨⟨R1, g1⟩, h1, h⟩ := h
+    have reg : ∀ {d : Reg} {v : UInt64}, d ≠ r1 → (R.set d v) r1 = b := fun n => by simp [Regs.set, Ne.symm n, e]
+    have stored : ∀ {w : MemWidth} {o : Int16} {v : UInt64} {g1 : GuestMem}, (off o).toNat < 32768 → (Ab.num b.toNat b.toNat).fine T head low (off o).toNat (size w) = true →
+        g.store w (R r1 + off o) v = some g1 → Known_ T C len g1 ∧ Keeps (owns C len low) g g1 := fun {w o v g1} lt f s => by
+      have eo : off (.ofNat (off o).toNat) = off o := by rw [off_nat lt]; exact UInt64.ofNat_toNat
+      refine wrote hT P K lt f (p := b) ⟨Nat.le_refl _, Nat.le_refl _⟩ ?_
+      rw [eo, ← e]; exact store_keeps K.flat s
+    cases i <;> simp only [rawFine, Bool.and_eq_true, decide_eq_true_eq, Bool.false_eq_true] at ok <;> simp only [rawStep, Option.map_eq_some_iff, Option.some.injEq, Prod.mk.injEq] at h1
+    case alu64Imm => obtain ⟨v, -, rfl, rfl⟩ := h1; exact raw_ok hT P l ok.2 (reg ok.1) K h
+    case alu64Reg => obtain ⟨v, -, rfl, rfl⟩ := h1; exact raw_ok hT P l ok.2 (reg ok.1) K h
+    case lddw => obtain ⟨rfl, rfl⟩ := h1; exact raw_ok hT P l ok.2 (reg ok.1) K h
+    case ldx => obtain ⟨v, -, rfl, rfl⟩ := h1; exact raw_ok hT P l ok.2 (reg ok.1) K h
+    case stx =>
+      obtain ⟨m, hs, rfl, rfl⟩ := h1
+      obtain ⟨⟨⟨rfl, lt⟩, f⟩, ok⟩ := ok
+      obtain ⟨K1, k1⟩ := stored lt f hs
+      obtain ⟨K2, k2⟩ := raw_ok hT P l ok e K1 h
+      exact ⟨K2, k1.trans k2⟩
+    case stImm =>
+      obtain ⟨m, hs, rfl, rfl⟩ := h1
+      obtain ⟨⟨⟨rfl, lt⟩, f⟩, ok⟩ := ok
+      obtain ⟨K1, k1⟩ := stored lt f hs
+      obtain ⟨K2, k2⟩ := raw_ok hT P l ok e K1 h
+      exact ⟨K2, k1.trans k2⟩
+
 /-- **A run of such a text writes where it may**, whatever functions of its kind it calls. -/
 theorem safe_ok {S : Runtime} {fs : List Stm} (N : Tidy' S) (hT : T.good = true) (P : Placed C len head) {F : Nat → Bool}
     (hF : ∀ f, F f = true → ∃ b, fs[f]? = some b ∧ (b.safe T head low F = true ∨
@@ -764,7 +803,20 @@ theorem safe_ok {S : Runtime} {fs : List Stm} (N : Tidy' S) (hT : T.good = true)
         · exact again (d + 1) b q K h
         · exact q n (d + 1) g g' K h
       · cases h
-    | _ => cases ok
+    | raw is =>
+      have ran := Res.of_ok h
+      simp only [Option.map_eq_some_iff] at ran
+      obtain ⟨⟨R, m⟩, ran, rfl⟩ := ran
+      clear h
+      cases is with
+      | nil => cases ok
+      | cons i l =>
+        cases i with
+        | lddw d b =>
+          simp only [Stm.safe, Bool.and_eq_true, decide_eq_true_eq] at ok
+          obtain ⟨rfl, ok⟩ := ok
+          exact raw_ok hT P l ok (by simp [Regs.set]) K ran
+        | _ => cases ok
 
 #assert_std_axioms ab_ok outs_ok safe_ok
 end

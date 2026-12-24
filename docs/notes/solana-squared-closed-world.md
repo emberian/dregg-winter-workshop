@@ -74,7 +74,7 @@ nothing twice.
 
 `handlers` is the program's table, and `the_table_is_whole` is decided over it, so an instruction that is added there and nowhere else fails the file. Twenty-four instructions have a vault. `OPEN` begins one
 (`open_port`), and each of the other twenty-three has a theorem (`every_handler`): from true records a run is one move of the model, or none, and leaves all the vault's records true (`Kept`). Three have none
-(`ProgramLife`), and fourteen are on an account of claims, in which L1 establishes what a batch's proof leaves to be claimed (`Shown.handled`, `Shown.handled_foot`). Each says what its run did to every account that it was given (`Vault/Foot`, `Did`), and that is enough for the records of every other vault (`did_spares`).
+(`ProgramLife`), and eighteen are on an account of claims, in which L1 establishes what a batch's proof leaves to be claimed (`Shown.handled`, `Shown.handled_foot`). Each says what its run did to every account that it was given (`Vault/Foot`, `Did`), and that is enough for the records of every other vault (`did_spares`).
 
 Nothing is taken for granted of what a record or a check says. A handler is run on symbols to its end (`Vault/Sweep`), through its loops, writes at an index and accounts of a size that is not known before, and
 `sweep_sound` says that the machine's memory is one of the states that the run comes to. Whoever sends an instruction may give one account twice: the run is made for every way in which those that the handler writes
@@ -179,10 +179,10 @@ hand over the definitions, and the handlers' by running the program's text on sy
   committee's vault is opened, settled, paid out of, handed over and slashed, and five producers certify their chain on it.
 * **The vault program that is deployed** is the Rust one. The Lean one agrees with it on every transaction of `tests/lean_vault`; that is a test. It runs against the build that is deployed for all but `TAKE`, by which a batch settles on a
   last proof: only the Rust program built with `last-proof` has that. How a batch's proof is checked on Devnet (`CHECK_OPEN`/`WRITE`/`CRANK`, `SolanaLift.Crank`) is in `Vault/NodeProgram` alone, and is compared there; that a check
-  which came to its end says what the key's program says of the proof (`Crank.Meaning.Good`) is a definition and no theorem yet. Its instructions that Lean does not have are `INVOKE`, `RUN_*`,
-  the claims on notes (`CLAIMS_NOTES`,
-  `CLAIMS_NOTES_GO`, `CLAIMS_SPENT`, `CLAIMS_POOL`). `SEND_TOKEN` is written (`Vault/Tokens`) and in `Vault/NodeProgram`: the reserve that it makes for a mint is given to the token program, and that nobody but the
-  vault's program makes an account at the address of a record is no premise of `Turn` yet. The other `CLAIMS_*` are written (`SolanaLift.Shown`), and all of them but `CLAIMS_PROGRAM` are among
+  which came to its end says what the key's program says of the proof (`Crank.Meaning.Good`) is a definition and no theorem yet. Its instructions that Lean does not have are `INVOKE`,
+  `RUN_OPEN` and the way out for a note (`note_out`). `SEND_TOKEN` is written (`Vault/Tokens`) and in `Vault/NodeProgram`: the reserve that it makes for a mint is given to the token program, and that nobody but the
+  vault's program makes an account at the address of a record is no premise of `Turn` yet. The `CLAIMS_*` are written (`SolanaLift.Shown`), those on private notes among them (`Shown/Notes`: a leg of an account of notes and
+  of the pool that they are traded with, carried out in the memory of the account of claims), and all of them but `CLAIMS_PROGRAM` are among
   the instructions of `the_closed_world`: whatever is sent, a run of one, the interpreter of a program's bytecode among them, writes the heap and the claims account behind its name and leaves every other account as it was
   (`Shown.handled_foot`). And no other instruction, and nothing else that happens on Solana, makes such an account or writes one: at each moment of a life its data is what a run of one of these left
   (`ProgramWorld.claims_are_of_runs`). What the instructions put there is proved of one. The first piece of that: the hash of a framed message that the handlers compute is TurboSHAKE256 of its bytes (`Vault/AbsorbSound`). Then: a run of `CLAIMS_PROVED` chains the claim of the

@@ -33,7 +33,7 @@ def parts : List Stm := [Crossing.sealedIn, Crossing.landedF, Crossing.accountF,
 
 /-- How many functions there are before those of the claims, which call theirs by these numbers. -/
 def fShared := 12
-def fHandlers := 51
+def fHandlers := 71
 example : fShared = Shown.fBase ∧ fHandlers = fShared + Shown.functions.length := by decide
 
 def tagAt := heap + 1176

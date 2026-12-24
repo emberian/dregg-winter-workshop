@@ -317,15 +317,11 @@ theorem handled_foot (T : Tidy' S) (Y : SystemDoes S) (B : Began g0 g c A L D l)
     (r : x.2.eval S statements (n + 1) 1 g = .ok g') : TagSame g g' ∧ FootAny Tx g g' c A D l := by
   have by_ : ByClaims g := ⟨x, hx, at_x⟩
   by_cases h1 : x.1 = 51
-  · have : x = (51, open_) := by
-      simp only [handled, List.mem_cons, List.not_mem_nil, or_false] at hx
-      rcases hx with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl <;> first | rfl | exact absurd h1 (by decide)
-    subst this; exact open_foot by_ T Y B W r
+  · obtain rfl : x = (51, open_) := (by decide +kernel : ∀ y ∈ handled, y.1 = 51 → y = (51, open_)) x hx h1
+    exact open_foot by_ T Y B W r
   by_cases h2 : x.1 = 58
-  · have : x = (58, close_) := by
-      simp only [handled, List.mem_cons, List.not_mem_nil, or_false] at hx
-      rcases hx with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl <;> first | rfl | exact absurd h2 (by decide)
-    subst this; exact close_foot by_ T Y B W r
+  · obtain rfl : x = (58, close_) := (by decide +kernel : ∀ y ∈ handled, y.1 = 58 → y = (58, close_)) x hx h2
+    exact close_foot by_ T Y B W r
   have safe := List.all_eq_true.mp bodies_safe x (List.mem_filter.2 ⟨hx, by simp [h1, h2]⟩)
   obtain ⟨op, s⟩ := x
   dsimp only at safe r
