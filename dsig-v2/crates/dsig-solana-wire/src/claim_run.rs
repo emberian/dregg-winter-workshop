@@ -22,6 +22,8 @@
 //!   can state, a wallet's of another signature or a pool's, is a key here;
 //! * **a leg of an account of private notes**, and of the pool that its owners trade with: the account's rule carried out here, beside checks of the owners' proofs that
 //!   the program its key names finished ([`shielded`]);
+//! * **a leg of a child ledger's account**: a check of a proof of the child's own batch, and what that batch leaves to be claimed, established for the child as this is
+//!   for its parent ([`child`]);
 //! * **a Solana transaction**: its signatures, and its message carried out here ([`Tx`]): the fee, lamports
 //!   moved by the System program and the ledger's bridge, and the deployed bytecode of every other
 //!   instruction, instruction by instruction. The rules are those of `sbpf_zk_exec` and of the runtime's
@@ -41,6 +43,7 @@ use crate::semvm::machine;
 use crate::vault_floor::{self, CHECKER, Checker, Circuit, Terms};
 
 pub mod shielded;
+pub mod child;
 pub mod stuck;
 
 pub type Key = [u8; 32];
