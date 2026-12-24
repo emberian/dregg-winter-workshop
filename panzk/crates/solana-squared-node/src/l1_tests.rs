@@ -306,7 +306,21 @@ fn step_net(execution: impl FnOnce(&NetworkManifest) -> L1ExecutionKind) -> (Net
     (n, ledger, keys)
 }
 
-/// Take in 20,000,000 for `A`, move 1,000 from it to `B`, and pay 1,000,000 of it to `to`.
+const C: Address = [0xC3; 32];
+
+/// A child ledger and the one-time keys of its one account, `C`, which was made there and has 400.
+fn below() -> &'static (Ledger, Keys) {
+    static BELOW: std::sync::OnceLock<(Ledger, Keys)> = std::sync::OnceLock::new();
+    BELOW.get_or_init(|| {
+        let keys = Keys::new([23; 32]);
+        let first = Ledger::genesis(vec![(root_of(&C), step::account(&keys.vk(), &[1, 0, 0, 0]))], &[]).unwrap();
+        let mut b = Batch::new([9, 9, 9, 9], &first);
+        b.deposit(root_of(&C), 400).unwrap();
+        (b.ledger().clone(), keys)
+    })
+}
+
+/// Take in 20,000,000 for `A`, move 1,000 from it to `B`, and pay 1,000,000 of it to `to`. `B` is then the child ledger [`below`], with those 1,000 held for it.
 fn batch(m: &NetworkManifest, ledger: &Ledger, keys: &[Keys; 2], to: &Address) -> Batch {
     let mut b = Batch::new(m.step_chain().unwrap().instance(), ledger);
     b.deposit(root_of(&A), 20_000_000).unwrap();
@@ -317,7 +331,7 @@ fn batch(m: &NetworkManifest, ledger: &Ledger, keys: &[Keys; 2], to: &Address) -
         let legs = moves
             .iter()
             .map(|&(i, n)| {
-                let (key, moves, commitment) = (key(i), Moves::lamports(n), [salt[0], 1, 0, 0]);
+                let (key, moves, commitment) = (key(i), Moves::lamports(n), if i == 1 { below().0.root() } else { [salt[0], 1, 0, 0] });
                 let nonce = b.ledger().get(&key).unwrap().as_vk().unwrap().nonce;
                 let signature = keys[i].sign(nonce, &b.leg_digest(&tx, &key, &commitment, &moves).unwrap()).unwrap();
                 StepLeg { key, commitment, moves, auth: Auth::Signed(signature) }
@@ -329,7 +343,8 @@ fn batch(m: &NetworkManifest, ledger: &Ledger, keys: &[Keys; 2], to: &Address) -
 }
 
 /// The committee is gone with a settled ledger: the vault is frozen, a deposit no batch took goes back, the settled exit is paid, and
-/// both accounts leave by their holders' one-time signatures. Nothing is left but the vault's rent.
+/// both accounts leave by their holders' one-time signatures, after the account that was made in the child ledger left by its own. Nothing is left but the
+/// vault's rent.
 fn everybody_leaves(n: &Net, l: &(impl L1Adapter + Give), warp: &dyn Fn(u64) -> u64, last: &Ledger, keys: &[Keys; 2], h: &Header, exits: &[Exit]) {
     l.deposit(3_000_000, &solana_key(&B), Some([0xD0; 32])).unwrap();
     let reclaim = L1Action::ReclaimDeposit { index: 1, recipient: [0xD0; 32] };
@@ -350,11 +365,26 @@ fn everybody_leaves(n: &Net, l: &(impl L1Adapter + Give), warp: &dyn Fn(u64) -> 
     l.execute_action(&L1Action::ClaimExit { header: *h, exits: exits.to_vec(), index: 0 }).unwrap();
     assert_eq!(l.balance(&exits[0].recipient).unwrap(), 1_000_000);
 
-    for (i, (k, home, lamports)) in [(A, [0xF1; 32], 18_999_000), (B, [0xF2; 32], 1_000)].into_iter().enumerate() {
+    // `B` is a child ledger. The account made there leaves with its 400 by its holder's signature for that child, which one for the vault's own ledger is not, and
+    // out of what the ledger holds for `B`: the child's key has the 600 that are left.
+    let ((child, child_keys), c, home) = (below(), root_of(&C), [0xF3; 32]);
+    l.give(&home);
+    let was = l.balance(&home).unwrap();
+    let escape_data = last.escape_below(&root_of(&B), child, &c, wind_out::ONE_TIME).unwrap();
+    let leave = |run| L1Action::EscapeAccountBelow { instance: B, place: c[0] as u32, recipient: home, escape_data: escape_data.clone(), ed25519_consent: None, onetime_consent_run: Some(run) };
+    let for_the_vault = l.record_onetime_escape_consent(50, &c, child_keys, home, None).unwrap();
+    refused(l.execute_action(&leave(for_the_vault)), DENIED);
+    let for_the_child = l.record_onetime_escape_consent(51, &c, child_keys, home, Some(&B)).unwrap();
+    let units = l.execute_action(&leave(for_the_child)).unwrap();
+    println!("units: an account of a child ledger out of a frozen vault, with the account that held its openings {units}");
+    assert_eq!(l.balance(&home).unwrap(), was + 400);
+    refused(l.execute_action(&leave(for_the_child)), STATE);
+
+    for (i, (k, home, lamports)) in [(A, [0xF1; 32], 18_999_000), (B, [0xF2; 32], 600)].into_iter().enumerate() {
         // An account that is there takes less than an account's rent; a new one cannot.
         l.give(&home);
         let was = l.balance(&home).unwrap();
-        let run = l.record_onetime_escape_consent(40 + i as u64, &root_of(&k), &keys[i], home).unwrap();
+        let run = l.record_onetime_escape_consent(40 + i as u64, &root_of(&k), &keys[i], home, None).unwrap();
         let escape = |recipient| L1Action::EscapeAccount {
             place: root_of(&k)[0] as u32,
             recipient,

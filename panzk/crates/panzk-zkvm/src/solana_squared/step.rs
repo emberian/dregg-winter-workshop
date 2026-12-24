@@ -307,13 +307,31 @@ impl Ledger {
         words.as_flattened().iter().flat_map(|w| w.to_le_bytes()).collect()
     }
 
-    /// The data with which the account at `k` leaves a frozen vault ([`dsig_solana_wire::wind_out::Escape::read`]), its recipient
-    /// known by `by`.
-    pub fn escape(&self, k: &Root, by: u8) -> Option<Vec<u8>> {
+    /// What opens the record of the account at `k` under the ledger's state ([`dsig_solana_wire::wind_out::account`]).
+    fn opening(&self, k: &Root) -> Option<Vec<u8>> {
         let rec = record(k, self.accounts.get(k)?)?;
         let state = [self.done.root(), self.registry.root(), [self.vault, self.fees, self.slot, self.bond_pool]];
         let words = [&state[..], &rec, &self.acc.siblings(place(k))].concat();
-        Some([by].into_iter().chain(words.as_flattened().iter().flat_map(|w| w.to_le_bytes())).collect())
+        Some(words.as_flattened().iter().flat_map(|w| w.to_le_bytes()).collect())
+    }
+
+    /// The data with which the account at `k` leaves a frozen vault ([`dsig_solana_wire::wind_out::Escape::read`]), its recipient
+    /// known by `by`.
+    pub fn escape(&self, k: &Root, by: u8) -> Option<Vec<u8>> {
+        Some([&[by][..], &self.opening(k)?].concat())
+    }
+
+    /// What this ledger gives, as an instance below a frozen vault's, for its account at `k` to leave: how many entries it has taken in, then
+    /// [`Self::escape`]'s ([`dsig_solana_wire::wind_out::Instance::account`]).
+    pub fn escape_from_below(&self, k: &Root, by: u8) -> Option<Vec<u8>> {
+        Some([&self.inbox.to_le_bytes()[..], &self.escape(k, by)?].concat())
+    }
+
+    /// The data with which the account at `k` of `below` leaves a frozen vault whose ledger this is, and which has `below` as the instance at `instance`
+    /// ([`dsig_solana_wire::wind_out::Instance`], `ESCAPE_BELOW`): `below` is that instance where it stands, in the state its account here commits to or
+    /// where its proofs moved it since the freeze. What a holder below signs names the instance ([`dsig_solana_wire::crossing::name_below`]).
+    pub fn escape_below(&self, instance: &Root, below: &Ledger, k: &Root, by: u8) -> Option<Vec<u8>> {
+        Some([self.opening(instance)?, below.escape_from_below(k, by)?].concat())
     }
 
     /// The root as the engine's commitment.

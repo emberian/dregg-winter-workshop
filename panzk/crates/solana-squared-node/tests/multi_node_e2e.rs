@@ -1508,7 +1508,7 @@ fn a_dead_committee_leaves_nothing_in_the_vault() {
     escape(&h, thief, shows(&h, "signer"), Some(consent), None).unwrap_err();
     escape(&h, homes[0], shows(&h, "signer"), Some(consent), None).unwrap();
     for i in 0..2 {
-        let run = n.l1.record_onetime_escape_consent(40 + i as u64, &at[i], &keys[i], homes[1 + i]).unwrap();
+        let run = n.l1.record_onetime_escape_consent(40 + i as u64, &at[i], &keys[i], homes[1 + i], None).unwrap();
         escape(&at[i], thief, shows(&at[i], "one_time"), None, Some(run)).unwrap_err();
         escape(&at[i], homes[1 + i], shows(&at[i], "one_time"), None, Some(run)).unwrap();
     }
