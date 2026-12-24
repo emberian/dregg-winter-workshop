@@ -168,23 +168,29 @@ fields, and that successful native verification supplies the premises
 of Authorized (including the private descriptor witness). Neither a
 signature nor the byte-class table alone proves extraction of values.
 
+It is said of one receipt, the one a theorem holds. Of every receipt the
+native verifier would accept it would be false: the receipt carries a
+succinct proof of the private layer, and accepted proofs of statements
+with no witness exist whether or not anyone finds one.
+
 The 16-byte call ID does not imply equality of the full form digests. -/
-def VerifierSound : Prop :=
-  ∀ pins signer action context id receipt,
+def VerifierSound (receipt : Bytes) : Prop :=
+  ∀ pins signer action context id,
     c.signedPolicyForm receipt = some context →
     c.receiptId receipt = some id → c.verifyReceipt pins signer action receipt = true →
     ∃ d, Authenticated pins signer context receipt d ∧ Authorized action id d
 
 /-- A result cell receives the digest of the very receipt that entails
 the policy automaton, JSON run, segment openings and outbound template,
-assuming `VerifierSound`. No Lean instance of that hypothesis exists. -/
-theorem authorized_write (sound : VerifierSound c Authenticated)
+assuming `VerifierSound` at that receipt. No Lean instance of that
+hypothesis exists. -/
+theorem authorized_write (sound : VerifierSound c Authenticated r)
     (ok : accept c caps spent f r act now = some o) :
     (∃ d, Authenticated f.spec.pins f.spec.signer (c.formDigest f) r d ∧
       Consequence f.spec.action (callId (c.formDigest f)) d) ∧
     o.cMembrane = f.cMembrane ∧ o.heap = c.write f.heap f.cell (output r) := by
   obtain ⟨context, id, verified, post⟩ := receipt_checked c caps spent f r act now ok
-  obtain ⟨d, signed, policy⟩ := sound _ _ _ _ _ _ context id verified
+  obtain ⟨d, signed, policy⟩ := sound _ _ _ _ _ context id verified
   exact ⟨⟨d, signed, authorized_sound policy⟩, post⟩
 
 theorem observation (ok : accept c caps spent f r none now = some o) :
@@ -256,8 +262,9 @@ theorem confined (ok : accept c caps spent f r (some a) now = some o) :
 /-- A charge accepted at this hop is exactly the DSIG policy amount,
 also bounded by the live capability's remaining slice (see confined).
 The decoded recipient and charge identifier are the ones preauthorized.
-Conditional on `VerifierSound`, which nothing in Lean instantiates. -/
-theorem paid_amount (sound : VerifierSound c Authenticated)
+Conditional on `VerifierSound` at the receipt, which nothing in Lean
+instantiates. -/
+theorem paid_amount (sound : VerifierSound c Authenticated r)
     (ok : accept c caps spent f r (some a) now = some o) :
     ∃ d, Authenticated f.spec.pins f.spec.signer (c.formDigest f) r d ∧
       Consequence f.spec.action (callId (c.formDigest f)) d ∧
@@ -444,7 +451,7 @@ def Decodes : Prop :=
     reader.clear bytes = some d.fields ∧ d.cap = n ∧ d.kinds = .webhookOnly
 
 omit [DecidableEq K] in
-theorem exact_report (sound : VerifierSound c Authenticated)
+theorem exact_report (sound : VerifierSound c Authenticated r)
     (decode : Decodes Authenticated reader) (ok : Checked c r reader h pk) :
     ∃ d, Authenticated (reader.pins h.amount.toNat) pk h.context r d ∧
       Consequence h.action (callId h.context) d ∧
@@ -455,7 +462,7 @@ theorem exact_report (sound : VerifierSound c Authenticated)
       hex h.recipient.toList = d.fields.customer := by
   have hv := ok.verified
   simp only [verifyTool, spec, Bool.and_eq_true, decide_eq_true_eq] at hv
-  obtain ⟨d, auth, allowed⟩ := sound _ _ _ _ _ _ hv.1 hv.2.1 hv.2.2
+  obtain ⟨d, auth, allowed⟩ := sound _ _ _ _ _ hv.1 hv.2.1 hv.2.2
   obtain ⟨fields, cap, kind⟩ := decode _ _ _ _ _ auth
   have raw := ok.raw
   rw [fields, Option.map_some] at raw
@@ -467,7 +474,7 @@ theorem exact_report (sound : VerifierSound c Authenticated)
 omit [DecidableEq K] in
 /-- A receipt has just one accepted decoded header and issuer. No
 collision assumption on the short call ID or the file digest is used. -/
-theorem unique_header (sound : VerifierSound c Authenticated)
+theorem unique_header (sound : VerifierSound c Authenticated r)
     (decode : Decodes Authenticated reader) (ok : Checked c r reader h pk)
     {h' : Header} {pk' : XmssPublicKey} (ok' : Checked c r reader h' pk') :
     h = h' ∧ pk = pk' := by
