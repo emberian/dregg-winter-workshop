@@ -114,6 +114,7 @@ The body of `/submit` is JSON with a `kind`. The type is `MempoolAction` in `pan
 | `bounty_create`, `bounty_pay` | no | |
 | `treasury_create`, `treasury_pay`, `treasury_upgrade` | no | A treasury under a floor |
 | `reserve_blind_ticket`, `submit_blind_order` | no | Sealed orders |
+| `settle_child` | at `/improve` | `child`, `message_hex`, `signatures_hex`: a message of this ledger that sends accounts down or takes them up; `arrivals`, `calls`: the data of those that go down, and the child's own messages; `batch_hex`: the proof. Anybody may send it |
 | `private_l3_settle` | no | A batch of a private child ledger |
 | `across_instances` | no | One step of an exchange between ledgers that do not know each other |
 | `shielded_faucet`, `shielded_swap`, `shielded_exit`, `shielded_renew` | no | What `/faucet`, `/swap`, `/exit` and `/renew` make |
