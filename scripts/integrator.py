@@ -2929,7 +2929,7 @@ def run():
 # ---------------------------------------------------------------------------------------------
 HOME = Path(os.path.expanduser("~"))
 ST = HOME / ".dww-xbus/integrator"
-ME = "opus-integration-cycle-4"
+ME = "integrator"
 STILL_S = 3600                                       # without a finished batch while main moves: said on the bus, once in as long
 NAMES = ("integrator", ME, "opus-integration-cycle-3", "opus-integration-cycle-2", "opus-integration-cycle", "opus-batch-integrator")      # what lanes write to
 
@@ -2969,8 +2969,16 @@ def deploy(*hosts):
         print(r.stdout + r.stderr, end="")
 
 
+def cv_bus(*a):
+    env = {**os.environ, "CLUSTERVISION_HOME": str(HOME / ".clustervision"), "CLUSTERVISION_CACHE": str(HOME / "Library/Caches/clustervision")}
+    return subprocess.run(["cv", "bus", *a], env=env, capture_output=True, text=True, timeout=60)
+
+
 def bus(*a):
-    return subprocess.run(["node", str(HOME / ".dww-xbus/xbus.mjs"), *a], capture_output=True, text=True, timeout=300).stdout
+    if a and a[0] == "send" and len(a) >= 4:
+        _, _, to, text = a[:4]
+        return cv_bus("say", to, text, "--channel", "dww", "--as", ME, "--pid", str(os.getpid())).stdout
+    return cv_bus(*a, "--channel", "dww", "--as", ME, "--pid", str(os.getpid())).stdout
 
 
 ASK = re.compile(r"^test\s+(path:[\w./-]+|[\w-]+)(?:\s+(lib|all|(?:test|bin|example|bench):[\w-]+))?((?:\s+[\w:.-]+)*)\s*$")
@@ -3057,7 +3065,11 @@ def replies(h):
                    capture_output=True, timeout=40, check=True)
     for n in ssh(h, f"ls {lp}/replies", timeout=30).stdout.split():
         r = json.loads(ssh(h, f"cat {lp}/replies/{n}", timeout=30).stdout)
-        bus("send", ME, r["lane"], f"integrator: '{r['ask']}' on {r['commit'][:9]}: {r['status']}{' (in part on ' + r['older'] + ')' if r.get('older') else ''} in {r['secs']}s. {r['note'][:300]} log {h}:{r['log']}")
+        msg = f"integrator: '{r['ask']}' on {r['commit'][:9]}: {r['status']}{' (in part on ' + r['older'] + ')' if r.get('older') else ''} in {r['secs']}s. {r['note'][:300]} log {h}:{r['log']}"
+        if r.get("ask_seq"):
+            cv_bus("reply", str(r["ask_seq"]), msg, "--channel", "dww", "--as", ME, "--pid", str(os.getpid()))
+        else:
+            bus("send", ME, r["lane"], msg)
         ssh(h, f"rm -f {lp}/replies/{n}", timeout=30)
 
 
@@ -3087,37 +3099,35 @@ def mac():
     """Every 20 seconds: requests from the bus to forge, artifacts from hbox to forge, replies and one
     verdict of both machines back."""
     ST.mkdir(parents=True, exist_ok=True)
+    cv_bus("join", ME, "batch integrator on dregg-forge & hbox", "--channel", "dww", "--pid", str(os.getpid()))
     threading.Thread(target=relay_loop, daemon=True).start()
-    busf, off = HOME / ".dww-xbus/xbus.jsonl", ST / "bus-offset"
-    pos = int(off.read_text()) if off.exists() and int(off.read_text()) <= busf.stat().st_size else busf.stat().st_size
     posted, warned, inbox, away, owed = None, 0, ROOTS["dregg-forge"] / "loop/requests", {}, []
     if (ST / "owed.json").exists():
         owed = json.loads((ST / "owed.json").read_text())
     while True:
         try:
-            with open(busf, "rb") as f:
-                f.seek(pos)
-                data = f.read()
-            data = data[: data.rfind(b"\n") + 1]
-            for l in data.splitlines():
-                try:
-                    e = json.loads(l)
-                except ValueError:
-                    continue
-                if e.get("type") in ("msg", "ask") and e.get("to") in NAMES and e.get("from") != ME:
-                    m = ASK.match(" ".join(str(e.get("text", "")).split()))
+            ib = cv_bus("inbox", "--json", "--channel", "dww", "--as", ME, "--pid", str(os.getpid()))
+            msgs = (json.loads(ib.stdout).get("messages") or []) if ib.returncode == 0 and ib.stdout.strip().startswith("{") else []
+            for e in msgs:
+                if e.get("kind") in ("say", "ask") and e.get("from") != ME and (e.get("to") in (None, ME) or e.get("to") in NAMES):
+                    txt = str(e.get("body", ""))
+                    m = ASK.match(" ".join(txt.split()))
                     if m:
-                        rq = {"lane": e["from"], "crate": m[1], "target": m[2] or "lib", "filters": " ".join(x for x in m[3].split() if x != "-")}      # "-" is none, as in the gates file
+                        rq = {"lane": e["from"], "crate": m[1], "target": m[2] or "lib", "filters": " ".join(x for x in m[3].split() if x != "-")}
+                        if e.get("kind") == "ask" and e.get("seq"):
+                            rq["ask_seq"] = e["seq"]
                         if not rq["filters"] and rq["target"] in ("lib", "all"):
-                            bus("send", ME, e["from"], "integrator: name at least one test filter; I do not run a crate's whole suite.")
+                            err_msg = "integrator: name at least one test filter; I do not run a crate's whole suite."
+                            if rq.get("ask_seq"):
+                                cv_bus("reply", str(rq["ask_seq"]), err_msg, "--channel", "dww", "--as", ME, "--pid", str(os.getpid()))
+                            else:
+                                bus("send", ME, e["from"], err_msg)
                             continue
                         rq["known"] = known(rq)
-                        owed.append((e["ts"], rq))
-                    else:
-                        with open(ST / "messages.txt", "a") as g:      # for the lane that runs the integrator to read
-                            g.write(f"{e.get('iso')} {e['from']}: {e.get('text')}\n")
-            pos += len(data)
-            off.write_text(str(pos))
+                        owed.append((int(time.time() * 1000), rq))
+                    elif e.get("to") is not None:
+                        with open(ST / "messages.txt", "a") as g:
+                            g.write(f"{e.get('at')} {e['from']}: {txt}\n")
             (ST / "owed.json").write_text(json.dumps(owed))
             while owed and time.time() > away.get("dregg-forge", 0):      # kept until forge has them
                 ts, rq = owed[0]
@@ -3161,7 +3171,7 @@ def mac():
             tip = states.get("dregg-forge", ({},))[0].get("head")
             if b and tip and b["commit"] != tip and time.time() - b["at"] > STILL_S and time.time() - warned > STILL_S:
                 warned = time.time()
-                bus("send", ME, "fable-coord", f"integrator: forge has ended no batch for {round((time.time() - b['at']) / 60)} minutes and main has moved. The verdict is of {b['commit'][:9]}.")
+                bus("send", ME, "all", f"integrator: forge has ended no batch for {round((time.time() - b['at']) / 60)} minutes and main has moved. The verdict is of {b['commit'][:9]}.")
         except Exception as x:
             with open(ST / "mac.log", "a") as g:
                 g.write(time.strftime("%m-%d %H:%M:%S ") + repr(x)[:400] + "\n")

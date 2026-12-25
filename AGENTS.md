@@ -6,7 +6,7 @@ The constructions: the [Manual](docs/manual/dregg-manual.pdf).
 
 * What is red on `main`, and since when: `~/.dww-xbus/integrator/verdict.txt`.
 * Does my change check: `scripts/check.py` (section "Builds").
-* Who works on what: `node ~/.dww-xbus/xbus.mjs status`, and your inbox there. Lock a shared file before you edit it.
+* Who works on what: `cv bus overview --channel dww`, and `cv bus inbox` there. Lock a shared file (`cv bus lock file:<path> --why "..."`) before you edit it.
 * What lanes left open and what they ask ember: `~/.dww-xbus/root/open.md`.
 * What has landed since you last looked: `git log origin/main`. A note with a date in its name is a record of that day.
 
@@ -119,18 +119,18 @@ windows, and review-only work need no timers or nested rounds of reviewers.
 # Builds: quick check here, everything else in the integrator's batches
 
 A commit does not wait for a test run. Commit and push a piece when its Lean file checks and its crate
-type-checks; the batch integrator (`scripts/integrator.py`, xbus peer `integrator`) takes the newest
+type-checks; the batch integrator (`scripts/integrator.py`, `cv bus` peer `integrator` in channel `dww`) takes the newest
 `origin/main`, emits the artifacts whose emitters changed, builds every registered test once (the light
 ones on dregg-forge, the heavy and GPU ones on hbox), runs those whose executable or data changed, builds
 the Lean projects that changed and checks the whole workspace once an hour, then starts again.
 A red on `main` is fixed forward by whoever can.
 
 * Register your narrow tests in `scripts/integrator-gates.tsv`, one line each, under
-  `xbus lock <you> file:scripts/integrator-gates.tsv`. Class `heavy` (over 8 GB or 90 seconds) runs in a
+  `cv bus lock file:scripts/integrator-gates.tsv --why "register gate"`. Class `heavy` (over 8 GB or 90 seconds) runs in a
   slower loop beside the batches; a light test that passes those limits is moved there by itself. Each filter has to
   name a test that runs, or the line is not green. A crate of `tree:<dir>` with the target `node`, `forge` or `tsc` is for
   tests that are not cargo's. `scripts/gate_census.py [<crate>]` names the tests on main that no line reaches.
-* For one run, a bus message to `integrator`: `test <crate> [lib|all|test:<name>|bin:<name>] <filters...>`.
+* For one run, ask `integrator` on `cv bus` (`--channel dww`): `cv bus ask integrator "test <crate> [lib|all|test:<name>|bin:<name>] <filters...>"`.
   It runs in the next batch, on `origin/main`, and the answer names the commit and the log.
 * The verdict is `~/.dww-xbus/integrator/verdict.txt`: the last batch of each machine and where its time
   went, then what is not green by cause (an error value or a failing line shared by many tests is one
@@ -213,7 +213,7 @@ to copy this checkout's as they are on disk.
 * `scripts/check-artifacts [<rev>]` (two seconds, reads the commit alone) says whether every generated file
   a commit reads is declared, ignored and written by something. Run it on a commit before you push it.
 * A new artifact gets a line in `scripts/artifacts.tsv` and an exact entry in the emit-all
-  blocks of `.gitignore` (`xbus lock <you> file:<path>` for both).
+  blocks of `.gitignore` (`cv bus lock file:<path> --why "new artifact"` for both).
 * Captured data no program here can regenerate (chain captures, browser-made proofs, recorded
   sessions, standards vectors, measurements, external tool exports) stays tracked, as do
   generated source files.

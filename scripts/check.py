@@ -1705,10 +1705,15 @@ def later(argv):
     d = BUS / "checks"
     d.mkdir(exist_ok=True)
     lg = d / f"{lane}-{time.strftime('%m%d-%H%M%S')}-{os.getpid()}.log"
-    tell = ("import subprocess,sys; from pathlib import Path; lg=sys.argv[1]; r=subprocess.run(sys.argv[4:], stdout=open(lg,'w'), stderr=subprocess.STDOUT); "
+    tell = ("import os,subprocess,sys; from pathlib import Path; lg,lane=sys.argv[1],sys.argv[2]; me=f'check-desk-{os.getpid()}'; "
+            "env={**os.environ,'CLUSTERVISION_HOME':os.path.expanduser('~/.clustervision'),'CLUSTERVISION_CACHE':os.path.expanduser('~/Library/Caches/clustervision')}; "
+            "subprocess.run(sys.argv[3:], stdout=open(lg,'w'), stderr=subprocess.STDOUT); "
             "t=[l for l in Path(lg).read_text(errors='replace').splitlines() if l.startswith('check:')][-1:]; "
-            "subprocess.run(['node', sys.argv[2], 'send', '--from', 'check-desk', '--to', sys.argv[3], (' '.join(t) or 'check: no answer')[:500] + ' Log: ' + lg])")
-    subprocess.Popen([sys.executable, "-c", tell, str(lg), str(BUS / "xbus.mjs"), lane, sys.executable, __file__, *argv],
+            "msg=(' '.join(t) or 'check: no answer')[:500] + ' Log: ' + lg; "
+            "subprocess.run(['cv','bus','join',me,'check.py --later notifier','--channel','dww','--pid',str(os.getpid())],env=env,capture_output=True); "
+            "subprocess.run(['cv','bus','say',lane,msg,'--channel','dww','--as',me,'--pid',str(os.getpid())],env=env,capture_output=True); "
+            "subprocess.run(['cv','bus','done','sent','--channel','dww','--as',me,'--pid',str(os.getpid())],env=env,capture_output=True)")
+    subprocess.Popen([sys.executable, "-c", tell, str(lg), lane, sys.executable, __file__, *argv],
                      stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
     print(f"check: asked; the answer comes to {lane} on the bus, the output is in {lg}")
 
@@ -1732,32 +1737,34 @@ def of_main(root, crate, target, filters):
                 if git("cat-file", "-t", g["commit"]).strip() == "commit" and not any(not re.search(r"\.(md|txt|tsv|py|sh)$", x) or x.startswith("scripts/artifacts") for x in moved):
                     print(f"check: green, observed: the integrator ran it on {h} at {g['commit'][:9]} (gate {f[0]}: {f[4]}); no code has changed on main since. Nothing was run. Log {h}:{g['log']}")
                     return 0
-    me, bus = "check-desk", BUS / "xbus.jsonl"                # a peer of the bus, joined once: a reply to a name it does not know goes to all
+    me = f"check-desk-{os.getpid()}"
     asked = f"'{me} {crate} {target} {' '.join(filters)}' on "
-    pos = bus.stat().st_size
+    cv_env = {**os.environ, "CLUSTERVISION_HOME": str(Path.home() / ".clustervision"), "CLUSTERVISION_CACHE": str(Path.home() / "Library/Caches/clustervision")}
+    subprocess.run(["cv", "bus", "join", me, "check.py main request", "--channel", "dww", "--pid", str(os.getpid())], env=cv_env, capture_output=True)
     ts = f"{int(time.time() * 1000)}-{os.getpid()}"           # two lanes asked in one millisecond, and one file had half of each
     d = I.ROOTS["dregg-forge"] / "loop/requests"
     r = subprocess.run([*SSH[:-1], "dregg-forge", f"cat > {d}/{ts}.new && mv {d}/{ts}.new {d}/{ts}.json"], text=True,
                        input=json.dumps((rq := {"lane": me, "crate": crate, "target": target, "filters": " ".join(filters)}) | {"known": I.known(rq)}))
     if r.returncode:
+        subprocess.run(["cv", "bus", "done", "forge unreachable", "--channel", "dww", "--as", me, "--pid", str(os.getpid())], env=cv_env, capture_output=True)
         raise SystemExit("check: the integrator on forge does not answer; --again runs it on hbox")
     print("check: a test of main itself: asked of the integrator, which runs it on forge at the tip with its next batch", flush=True)
     t0 = said = time.time()
-    while time.time() - t0 < 1800:
-        time.sleep(3)
-        with open(bus, "rb") as f:
-            f.seek(pos)
-            data = f.read()
-        for l in data[: data.rfind(b"\n") + 1].splitlines():
-            if asked.encode() in l:
-                with contextlib.suppress(ValueError):
-                    e = json.loads(l)
-                    if e.get("to") == me:
-                        print("check: " + e["text"])
-                        return 0 if re.search(r": green (\(in part on .*?\) )?in \d+s", e["text"]) else 1
-        if time.time() - said > 180:
-            said = time.time()
-            print(f"check: still with the integrator, {round((said - t0) / 60)} min", flush=True)
+    try:
+        while time.time() - t0 < 1800:
+            w = subprocess.run(["cv", "bus", "wait", "--for", "30s", "--direct", "--json", "--channel", "dww", "--as", me, "--pid", str(os.getpid())],
+                               env=cv_env, capture_output=True, text=True)
+            with contextlib.suppress(ValueError, KeyError):
+                for m in json.loads(w.stdout or "{}").get("messages") or []:
+                    body = str(m.get("body", ""))
+                    if asked in body or m.get("from") == "integrator":
+                        print("check: " + body)
+                        return 0 if re.search(r": green (\(in part on .*?\) )?in \d+s", body) else 1
+            if time.time() - said > 180:
+                said = time.time()
+                print(f"check: still with the integrator, {round((said - t0) / 60)} min", flush=True)
+    finally:
+        subprocess.run(["cv", "bus", "done", "closed", "--channel", "dww", "--as", me, "--pid", str(os.getpid())], env=cv_env, capture_output=True)
     raise SystemExit("check: no answer in 30 minutes; ~/.dww-xbus/integrator/verdict.txt says what forge does. --again runs it on hbox")
 
 
