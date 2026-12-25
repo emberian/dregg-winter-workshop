@@ -657,6 +657,23 @@ theorem gate_key {P : Type} {be : Backend P} {S : Setup} {vk : SolanaSquared.Dig
   · exact fallback_sound S shape hw
   · exact release_sound S shape hw
 
+open Classical in
+/-- Ideal witness backend accepting a leg for `paid` iff `Shape st paid ∧ Satisfied S st paid`. -/
+noncomputable def witnessBackend (S : Setup) : Backend Nat where
+  builtin _ _ := false
+  bytecode _ _ := false
+  leg _ st paid := decide (Shape st paid ∧ Satisfied S st paid)
+  handover _ _ _ _ _ _ := false
+  floor _ _ _ := false
+
+theorem witnessBackend_gateProofs (S : Setup) (vk : SolanaSquared.Digest) :
+    GateProofs (witnessBackend S) S vk :=
+  fun _ paid hv => ⟨paid, of_decide_eq_true hv⟩
+
+theorem witnessBackend_fallbackProves (S : Setup) (vk : SolanaSquared.Digest) :
+    FallbackProves (witnessBackend S) S vk :=
+  fun _ hsh hsat => ⟨0, decide_eq_true ⟨hsh, .inr (.inl hsat)⟩⟩
+
 /-- **Lamports leave a gate only to its withdrawal's recipient.** `gearA_release` for this gate: if a kernel action lowers the gate's
 lamports, it did so by a leg that paid a withdrawal's amount, in a transaction that transfers that amount from this account
 to that withdrawal's recipient; and if the withdrawal was pending, in time and on the clean verdict of the gate's network. -/
@@ -695,6 +712,6 @@ theorem gate_fallback {P : Type} {be : Backend P} {S : Setup} {cfg : Config} {s 
   rw [after] at h1 h2
   exact ⟨p, s', h1, h2⟩
 
-#assert_std_axioms fallback_complete substituted_payee gate_key gate_release gate_fallback
+#assert_std_axioms fallback_complete substituted_payee gate_key witnessBackend_gateProofs witnessBackend_fallbackProves gate_release gate_fallback
 
 end PanZk.Zkvm.InferenceGateComplete

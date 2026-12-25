@@ -56,6 +56,11 @@ theorem block_inj (nb : ¬ Broken H Q) {a b c d : Dg} (h₁ : Q a b) (h₂ : Q c
 
 theorem block_ne_zero (nb : ¬ Broken H Q) {a b : Dg} (h : Q a b) : H a b ≠ Dg.zero := fun e => nb (.inr ⟨a, b, h, e⟩)
 
+/-- Any queried block pair hashing to `Dg.zero` breaks `Q` via `ZeroBlock`. -/
+theorem broken_of_zeroBlock (H : Comp) (a b : Dg) (hz : H a b = Dg.zero) :
+    Broken H (fun x y => x = a ∧ y = b) :=
+  .inr ⟨a, b, ⟨rfl, rfl⟩, hz⟩
+
 /-! ## Lists -/
 
 def chainFrom (H : Comp) (x : Dg) (l : List Dg) : Dg := l.foldl H x
@@ -515,7 +520,7 @@ def RootIn (H : Comp) (Q : Asked) (s : L2State) : Prop :=
     ChainIn H Q Dg.zero [nar (header (commit H) s).accountTreeRoot, treeRoot H depth (setLeaf s.registry),
       ⟨vaultW s.vault, w64 s.slot, w64 s.bondPool, 0#64⟩]
 
-#assert_std_axioms chain_inj path_opens nar_wide get_of_leaf accLeaf_put put_slots mem_of_setLeaf fresh_of_setLeaf
+#assert_std_axioms broken_of_zeroBlock chain_inj path_opens nar_wide get_of_leaf accLeaf_put put_slots mem_of_setLeaf fresh_of_setLeaf
   one_mint_an_asset
 
 end PanZk.Zkvm.SolanaSquared.Book

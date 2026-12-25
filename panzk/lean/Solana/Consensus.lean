@@ -97,6 +97,16 @@ theorem Regime.Agree.symm {r : Regime} {held : r.Held} {e e' : r.Evidence} (h : 
     r.Agree held e' e :=
   fun slot x y fx fy => (h slot y x fy fx).symm
 
+/-- A pinned checkpoint regime finalizing `cpHash` at `cpSlot`. -/
+def checkpointRegime (cpSlot : Nat) (cpHash : Bytes) : Regime where
+  Held := Unit
+  Evidence := Unit
+  Finalizes _ _ slot hash := slot = cpSlot ∧ hash = cpHash
+
+theorem checkpointRegime_agree (cpSlot : Nat) (cpHash : Bytes) :
+    (checkpointRegime cpSlot cpHash).Agree () () () :=
+  fun _ _ _ h1 h2 => h1.2.trans h2.2.symm
+
 /-- A chain receipt from the checkpoint (opened with `inner` at `s0`) to a bank hash the
 evidence finalizes at `slot`. -/
 def Finalized (r : Regime) (held : r.Held) (cp : Checkpoint) (inner : Bytes) (s0 : State)

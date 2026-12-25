@@ -40,6 +40,18 @@ number of actions and the digests of the claims, the entries and the exits it le
 def IsRun (H : Comp) (Q : Asked) (inst pre post : Dg) (outs : List Word) : Prop :=
   ∃ x : Left, BookStep H Q pre inst post x ∧ zeroAc.In H Q x ∧ (zeroAc.after H x).words = outs
 
+theorem chainIn_all (H : Comp) : ∀ (x : Dg) (l : List Dg), ChainIn H (fun _ _ => True) x l
+  | _, [] => trivial
+  | x, y :: l => ⟨trivial, chainIn_all H (H x y) l⟩
+
+/-- An idle context `c` (`c.op = 0#64`) has an empty-batch `IsRun` from its root to itself. -/
+theorem idle_is_run (H : Comp) (c : Cx) (hop : c.op = 0#64) :
+    IsRun H (fun _ _ => True) c.inst (chain H (topBlocks H c)) (chain H (topBlocks H c)) zeroAc.words := by
+  have hacc := chainIn_all H Dg.zero (accBlocks c)
+  have htop := chainIn_all H Dg.zero (topBlocks H c)
+  refine ⟨{}, ⟨3, c, hop, rfl, hacc, htop, rfl, .halt c hop hacc htop⟩, ⟨trivial, trivial, trivial⟩, ?_⟩
+  simp [Ac.after, zeroAc, chainFrom, inBlocks, outBlocks, w64]
+
 /-- A child as the fold's run has it: the roots and outputs of its statement, and the blocks the run holds of its claims, of
 the entries it took in and of its exits. -/
 structure Kid where
@@ -894,7 +906,7 @@ theorem kid_proof (fixed : Option Dg) (n : Nat) {mem : Heap} {dom : UInt8} {inst
 
 end Regions
 
-#assert_std_axioms kids_linked fold_is_run folded_is_run chain_region childM_bwp keyM_bwp keysM_bwp itemsM_bwp statementM_bwp
+#assert_std_axioms idle_is_run kids_linked fold_is_run folded_is_run chain_region childM_bwp keyM_bwp keysM_bwp itemsM_bwp statementM_bwp
   items_of_chained kidM_bwp kidsM_bwp foldProg_bwp fold_entry_run foldBook_is foldBook_run called_proof kid_proof
 
 end PanZk.Zkvm.SolanaSquared.Fold

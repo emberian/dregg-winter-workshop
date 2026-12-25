@@ -1325,9 +1325,24 @@ theorem pareto_lock_is_public (n : Bits) (t : Translation) (he : Equivalent wall
   · exact (locked_took (I := ⟨hashInj, alu64, fun _ _ _ _ => 0, fun _ _ => 0⟩) (h zeros (resigned_unsigned _ _ _ _ _ _ _ _ _))).2
   · exact (no_clash _ _ _ (fun _ _ _ _ => hashInj_inj) _ _ c).elim
 
+/-- An unsound 1-round verifier accepting an invalid minting step has `Excused` via `luckyStep`. -/
+theorem luckyStep_excused_witness :
+    let I0 : Interp := ⟨hashInj, alu64, fun _ _ _ _ => 0, fun _ _ => 0⟩
+    let g1 : Impl := ⟨Code.assert Fm.tt, .nil, 1, n0, chainCom, chainView, .tt, .nil⟩
+    Excused I0 wallet g1 zeros
+      ([] ++ [.step (hashInj 5 (hashInj 0 (hashInj 0 0))) zeros zeros noMsgs zeros]) := by
+  intro I0 g1
+  refine .luckyStep .nil (.inl fun hs => ?_)
+  have sg := hs zeros trivial
+  rcases either_iff.1 sg with ⟨s', hpost, hfloor, _⟩ | c
+  · have f0 : (0 : Nat) = s' 0 := hfloor 0
+    have f5 : (5 : Nat) = s' 0 := (hashInj_inj (b' := hashInj (s' 1) (hashInj (s' 2) 0)) hpost).1
+    omega
+  · exact no_clash _ _ _ (fun _ _ _ _ => hashInj_inj) _ _ c
+
 #assert_std_axioms alu64_lawful no_clash dead_verifier_refuted minting_verifier_refuted leaky_auth_refuted
   unpermitted_label_refuted relabelled_refuted dig_binds sound_located bad_few lucky_count run_admits genealogy_chain_sound wins_played way_out
   direct_admits tree_admits fold_admits chain_to_tree tree_to_chain stay_carries replaced_twice asset_conserved
-  chain_tree_equivalent tree_chain_equivalent existential_exit_ransom_counterexample paretoEquiv_eliminates_ransom pareto_lock_is_public
+  chain_tree_equivalent tree_chain_equivalent existential_exit_ransom_counterexample paretoEquiv_eliminates_ransom pareto_lock_is_public luckyStep_excused_witness
 
 end PanZk.ZkLean.AgileVerifier
