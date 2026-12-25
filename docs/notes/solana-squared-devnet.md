@@ -174,7 +174,7 @@ EnvironmentFile=<dir>/node.env
 ExecStart=<bin>/solana-squared node --config <dir>/%i.toml
 Restart=always
 RestartSec=2
-MemoryMax=8G
+MemoryMax=16G      # a prover that folds takes 8.5 GB, and with less it swaps; the others take a few hundred MB
 UMask=0077
 NoNewPrivileges=true
 

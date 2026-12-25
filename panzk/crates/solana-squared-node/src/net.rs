@@ -1640,6 +1640,9 @@ pub async fn spawn_daemon_with_shutdown(cfg: RoleConfig, manifest: NetworkManife
         // Every node checks the proofs of ledgers inside this one, and makes none.
         eprintln!("ledgers inside this one cannot be checked here: {e}");
     }
+    if role == RoleKind::Prover && manifest.execution.takes_roots() {
+        crate::core::folds_slowly().inspect(|s| eprintln!("[prover] {s}"));
+    }
     let listener = TcpListener::bind(&cfg.bind_addr).await.map_err(|e| format!("{}: {e}", cfg.bind_addr))?;
     let addr = listener.local_addr().map_err(|e| e.to_string())?;
     let onion = match (&cfg.onion_bind_addr, &cfg.onion_key_file) {

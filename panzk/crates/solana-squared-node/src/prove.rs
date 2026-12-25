@@ -288,6 +288,8 @@ pub fn run(all: &[Outside], gpu: bool, idle: Option<Duration>) -> Result<(), Str
     // A network that settles by its committee's word asks for no fold, and this does not know yet which kind it is.
     if let Err(e) = crate::core::folding() {
         eprintln!("this prover can fold no proofs, and wastes such a job of a network that settles many batches by one: {e}");
+    } else if let Some(s) = crate::core::folds_slowly() {
+        eprintln!("{s}");
     }
     loop {
         let mut answered = false;

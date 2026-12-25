@@ -2262,6 +2262,25 @@ pub(crate) fn vault_key(manifest: &NetworkManifest) -> Result<[Vec<u64>; 2], Str
     l1_key(manifest, crate::l1::room_name(room))
 }
 
+/// What a fold takes at its most, on eight threads: 8,485 MB were measured.
+const FOLD_MEMORY: u64 = 9 << 30;
+
+/// The least of this machine's memory and of the limits that this process is under, where Linux says them.
+fn memory_here() -> Option<u64> {
+    let read = |p: &std::path::Path| std::fs::read_to_string(p).ok();
+    let kb = read(std::path::Path::new("/proc/meminfo"))?.lines().find_map(|l| l.strip_prefix("MemTotal:")?.trim().strip_suffix(" kB")?.parse::<u64>().ok())?;
+    let group = read(std::path::Path::new("/proc/self/cgroup")).and_then(|g| g.lines().find_map(|l| l.strip_prefix("0::/").map(str::to_owned))).unwrap_or_default();
+    let limits = std::path::Path::new("/sys/fs/cgroup").join(group);
+    Some(limits.ancestors().take_while(|p| p.starts_with("/sys/fs/cgroup")).filter_map(|p| read(&p.join("memory.max"))?.trim().parse().ok()).fold(kb << 10, u64::min))
+}
+
+/// What to tell whoever runs a prover with less memory than a fold takes. It goes on, for it makes the other proofs; but a fold that swaps takes minutes in place of seconds, and Solana comes to nothing
+/// behind it meanwhile.
+pub fn folds_slowly() -> Option<String> {
+    let has = memory_here().filter(|m| *m < FOLD_MEMORY)?;
+    Some(format!("this prover may use {} MB, and a fold takes some 8,500: it will swap or be ended while batches wait for it (docs/guide/provers.md)", has >> 20))
+}
+
 /// That proofs made here are of the key that the vault takes them under, where it takes proofs, and that this machine has what folds are made with and checked by, where it takes roots: they are asked for
 /// only when batches wait for L1, which may be weeks after a node was started. It makes a proof to know.
 pub fn proves_for(manifest: &NetworkManifest) -> Result<(), String> {

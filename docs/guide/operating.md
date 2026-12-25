@@ -102,11 +102,13 @@ Read from the processes of the public Devnet network: memory and processor time 
 | The watchtower | 28 MB | 0.8 minutes | 1 MB |
 | The front | 60 MB | | none |
 | A prover for the room `open` | 880 MB | 15 minutes | 1 MB |
+| The same, where batches are [folded](provers.md#when-more-batches-come-than-solana-takes-one-by-one) | 8.5 GB | | |
 
 Those batches were nearly empty. A busier network costs its members and its sequencer more, and how much more is not measured: networks that run markets, agents and programs took up to 330 MB a member and 380 MB for the sequencer. A prover needs the same for an empty batch as for a full one; [what each room takes](provers.md#measure-a-machine).
 
 * What is on the disk of a node: `node.wal`, its log; `states/`, whole states, of which it keeps the last few; `batches/`, every published batch, with a script beside the newest, in a member and in the light client; `notes`, the records of all notes, in the light client and the sequencer. The batches and the notes grow with the network. A state is as large as the ledger, and a node writes one every 64 batches.
-* All of a small network fits one machine with 4 GB of memory to spare. The more cores the prover has, the sooner a batch settles.
+* **Give a prover 9 GB or more** in a network that settles by proof. It folds when batches wait, and for every batch that has a ledger inside. Under a limit of 8 GB one such proof took 283 seconds in place of 11, and all that everybody was to be paid waited for it. `solana-squared check` says when it has less.
+* The other nodes of a small network fit one machine with 4 GB of memory to spare. The more cores the prover has, the sooner a batch settles.
 * **`threads`** in a node's file is how many threads it proves and verifies on, by default as many as there are cores. A prover keeps the cores it takes until it stops. Two provers on one machine need `threads` in both files, or the first takes every core.
 * To build and to emit the files takes more than to run: an emitter uses up to 16 GB, and `scripts/emit-all` runs as many at once as the memory holds, four at most. All of it was done under a limit of 14 GB.
 * Certificates for contracts that pay for their improvement take 10 to 14 GB, and those that replace a verifier more than most machines have: [replaceable verifiers](replaceable-verifiers.md).
