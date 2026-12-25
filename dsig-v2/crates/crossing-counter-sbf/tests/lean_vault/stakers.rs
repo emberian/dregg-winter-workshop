@@ -4,7 +4,7 @@
 use super::*;
 use dsig_solana_wire::claim_run::TOKEN;
 use dsig_solana_wire::crossing::{MINT_LEN, TOKEN_LEN};
-use dsig_solana_wire::finality::{self, FINAL_BYTES, Final};
+use dsig_solana_wire::finality::{self, Final};
 use dsig_solana_wire::samasika::{self as s, Block, EPOCH_SLOTS, Preconf, Staker, Strip};
 use super::sealed::{INSTRUCTIONS, signed};
 
@@ -30,6 +30,18 @@ pub struct Call {
     pub accounts: Vec<AccountMeta>,
     pub data: Vec<u8>,
     pub signer: Option<Keypair>,
+}
+
+impl Call {
+    fn again(&self) -> Call {
+        Call { before: self.before.clone(), accounts: self.accounts.clone(), data: self.data.clone(), signer: self.signer.as_ref().map(|k| k.insecure_clone()) }
+    }
+    /// The same, with that account to be read only.
+    fn reading(&self, key: Address) -> Call {
+        let mut c = self.again();
+        c.accounts.iter_mut().filter(|a| a.pubkey == key).for_each(|a| a.is_writable = false);
+        c
+    }
 }
 
 pub struct Stakers {
@@ -266,6 +278,34 @@ fn just_two_thirds_are_none() {
     }
 }
 
+/// A page of the table that is not whole, or is not given to be written, is taken by none of the five that write one; nor is such an account of whom a stake stands behind, where nothing is counted either.
+#[test]
+fn what_is_written_is_whole_and_given_to_be_written() {
+    let of = |t: Stakers, c: fn(&Stakers) -> Call| { let c = c(&t); (t, c) };
+    let shared = || { let (mut t, c) = twice(); assert!(t.send(c)); t };
+    let cases = [of(staked(), |t| t.bond(1, 300, 3)), of(staked(), |t| t.unbond(1, 300)), of(left(), |t| t.release(1)), twice(), of(shared(), |t| t.share(1, 0))];
+    for ((mut t, c), n) in cases.into_iter().zip([4, 4, 1, 4, 4]) {
+        let pages: Vec<Address> = c.accounts.iter().map(|a| a.pubkey).filter(|k| t.b.get(k).data.len() == s::PAGE_LEN).collect();
+        assert_eq!(pages.len(), n);
+        for k in pages {
+            let was = t.b.get(&k);
+            let [mut long, mut short, mut other] = [(); 3].map(|()| was.data.clone());
+            long.push(0);
+            short.pop();
+            other[0] ^= 1;
+            for data in [long, short, other] {
+                t.b.put(k, was.owner, was.lamports, data);
+                assert!(!t.send(c.again()), "{:?}", c.data[0]);
+            }
+            t.b.put(k, was.owner, was.lamports, was.data);
+            assert!(!t.send(c.reading(k)), "{:?}", c.data[0]);
+        }
+        assert!(t.send(c));
+    }
+    let (mut t, c) = of(shared(), |t| t.share(1, 0));
+    assert!(!t.send(c.reading(t.holder(1))) && t.send(c));
+}
+
 #[test]
 fn evidence_of_each_kind() {
     let convicts = |said: fn(&Stakers) -> Vec<Vec<u8>>, shown: &[u8]| {
@@ -321,12 +361,22 @@ fn life(seed: u64, steps: usize) -> [usize; 8] {
                 t.slash(i, &[a, b], &[])
             }
             3 | 4 if t.of(i).is_some() && !made.is_empty() => {
-                let (before, f, epoch) = made[made.len() - 1 - draw(made.len().min(3) as u64) as usize];
+                // Mostly one behind whom another stood in the table of that statement, and has something at risk still: a share of the conviction is then taken.
+                let behind = |g: usize, epoch: u64| {
+                    let Some(by) = t.of(g).filter(|x| !x.convicted) else { return false };
+                    (0..N).filter(|k| *k != g).filter_map(|k| t.of(k)).any(|x| x.at_risk() != Some(0) && x.stood_at(epoch).is_some_and(|b| b.stake != 0 && (b.to, b.since) == (by.key, by.since)))
+                };
+                let recent = made.len().saturating_sub(8)..made.len();
+                let led: Vec<(usize, usize)> = recent.flat_map(|m| (0..N).map(move |g| (m, g))).filter(|(m, g)| behind(*g, made[*m].2)).collect();
+                let (m, i) = if led.is_empty() || draw(4) == 0 { (made.len() - 1 - draw(made.len().min(3) as u64) as usize, i) } else { led[draw(led.len() as u64) as usize] };
+                let (before, f, epoch) = made[m];
                 let two = [f, Final { digest: [0xee; 32], ..f }].map(|f| f.to_bytes().to_vec());
                 let c = t.slash(i, &two, &[&before.to_bytes()[..], &epoch.to_le_bytes()].concat());
                 if draw(4) == 0 && t.send(c) {
                     did[4] += 1;
-                    did[5] += (0..N).filter(|k| t.of(*k).is_some()).collect::<Vec<_>>().into_iter().filter(|k| t.send(t.share(*k, i))).count();
+                    let shares = (0..N).filter(|k| t.of(*k).is_some()).collect::<Vec<_>>().into_iter().filter(|k| t.send(t.share(*k, i))).count();
+                    assert!(shares != 0 || !led.contains(&(m, i)), "whoever stood behind it shares its conviction");
+                    did[5] += shares;
                 }
                 continue;
             }
@@ -361,7 +411,11 @@ macro_rules! lives {
         #[test]
         fn $name() {
             let mut all = [0; 8];
-            for seed in $from..$from + 3 {
+            // Three, and on until each instruction went through in one of them.
+            for seed in $from..$from + 10 {
+                if seed >= $from + 3 && all.iter().all(|n| *n != 0) {
+                    break;
+                }
                 all.iter_mut().zip(life(seed, 250)).for_each(|(a, b)| *a += b);
             }
             assert!(all.iter().all(|n| *n != 0), "{all:?}");

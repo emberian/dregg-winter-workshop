@@ -69,6 +69,10 @@ fn stand(id: &Address, vault: &AccountView, holder: &mut AccountView, own: &Addr
     if !holder.owned_by(id) {
         return Ok(false);
     }
+    // It is given to be written, also where nothing is counted.
+    if !holder.is_writable() {
+        return Err(BAD);
+    }
     let mut h = Staker::from_bytes(&holder.try_borrow()?).ok_or(STATE)?;
     if joins {
         (s.to, s.to_since) = (*to, h.since);
@@ -105,17 +109,23 @@ fn owes_nothing(id: &Address, a: &[AccountView]) -> ProgramResult {
     Ok(())
 }
 
-/// That `page` is the one of `layer` above `place`; a staker that is the first below it pays for it.
+/// That `page` is the one of `layer` above `place`, whole and given to be written; a staker that is the first below it pays for it.
 fn page(id: &Address, payer: Option<&AccountView>, vault: &AccountView, page: &mut AccountView, place: u32, layer: usize) -> ProgramResult {
     let n = page_of(place, layer).to_le_bytes();
     let seeds: [&[u8]; 4] = [PAGE_SEED, vault.address().as_ref(), &[layer as u8], &n];
+    if !page.is_writable() {
+        return Err(STATE);
+    }
     match payer {
         Some(payer) if !page.owned_by(id) => {
             create_pda_funded(id, payer, page, &seeds, PAGE_LEN, PAGE_LEN)?;
             page.try_borrow_mut()?[..8].copy_from_slice(PAGE_SEED);
             Ok(())
         }
-        _ if page.owned_by(id) && page.address() == &Address::find_program_address(&seeds, id).0 => Ok(()),
+        _ if page.owned_by(id) && page.address() == &Address::find_program_address(&seeds, id).0 => {
+            let b = page.try_borrow()?;
+            if b.len() == PAGE_LEN && &b[..8] == PAGE_SEED { Ok(()) } else { Err(STATE) }
+        }
         _ => Err(STATE),
     }
 }
@@ -205,8 +215,11 @@ fn bond(id: &Address, a: &mut [AccountView], data: &[u8]) -> ProgramResult {
     if !stand(id, vault, joined, record.address(), &mut s, &to, true, 0, is, at)? {
         return Err(DENIED);
     }
+    // A page is made with those above it: above one that is there no other is to be made.
+    let mut payer = Some(&*staker);
     for (layer, p) in pages.iter_mut().enumerate() {
-        page(id, Some(staker), vault, p, s.place, layer)?;
+        payer = payer.filter(|_| !p.owned_by(id));
+        page(id, payer, vault, p, s.place, layer)?;
     }
     if amount != 0 {
         token(3, from, bonds, staker, amount, &[])?;

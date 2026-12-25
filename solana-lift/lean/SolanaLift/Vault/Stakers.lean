@@ -237,7 +237,8 @@ def standF : Stm :=
   .all [
     stakerAt (at_ kTo), isPda 705 h, put kCounted 0,
     .unless (ne (other32 h pid aOwner 0) 0) <| .all [
-      owned 706 h, shaped 706 h,
+      -- It is given to be written: its words are, also where nothing is counted.
+      owned 706 h, shaped 706 h, must 747 (ne (w1 h aWritable) 0),
       .unless (ne (at_ kJoins) 1) <| copy 32 rec_ (at_ kTo) (sf sTo) ++ .st .b8 rec_ (sf sToSince) (w8 h (sf sSince)),
       put kCounted 1, .unless (eq (w1 h (sf sConvicted)) 0) <| put kCounted 0, .unless (eq (w8 h (sf sSince)) (w8 rec_ (sf sToSince))) <| put kCounted 0,
       .unless (eq (other32 h rec_ (sf sKey) (sf sTo)) 0) <| put kCounted 0,
@@ -278,14 +279,15 @@ def clearF : Stm := .all <| (List.range 5).map fun j =>
 /-! ## The table -/
 
 /-- The account at `kPage` is the page number `kN` of the layer `kLayer`. With `kMake`, who is at `kPayer` pays for one that is not there. A page is made with those above it, so above one that is there no other is to
-be made. -/
+be made. Whichever it is, it is whole and given to be written (`page_whole`). -/
 def pageF : Stm :=
   let p := at_ kPage
   let seeds : List (E × E) := [(lit (nameAt 0), 8), (vlt + lit aKey, 32), (lit kLayer, 1), (lit kN, 4)]
   .all [
     putName 0 "SSQTABLE",
-    Crossing.ifOwned p (.all [owned 711 p, findPda seeds, isPda 711 p, must 712 (eq (w8 p (sf 0)) (.lit pageTag)), put kMake 0])
-      (.all [must 713 (eq (at_ kMake) 1), create (at_ kPayer) p seeds (lit pageLen), must 713 (eq (w8 p aLen) (lit pageLen)), .st .b8 p (sf 0) (.lit pageTag)])]
+    Crossing.ifOwned p (.all [owned 711 p, findPda seeds, isPda 711 p, put kMake 0])
+      (.all [must 713 (eq (at_ kMake) 1), create (at_ kPayer) p seeds (lit pageLen), must 713 (eq (w8 p aLen) (lit pageLen)), .st .b8 p (sf 0) (.lit pageTag)]),
+    must 712 (eq (w8 p aLen) (lit pageLen)), must 712 (eq (w8 p (sf 0)) (.lit pageTag)), must 748 (ne (w1 p aWritable) 0)]
 def page (l : Nat) (p : E) : Stm := .all [put kPage p, put kLayer (lit l), put kN (.bin .rsh (at_ kPlace) (lit (5 * (l + 1)))), .call fPage]
 /-- The four above the place at `kPlace`, which are the accounts from `i` on. -/
 def pages (i : Nat) (make : E) : Stm := put kMake make ++ .all ((List.range 4).map fun l => page l (acct (i + l)))

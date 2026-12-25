@@ -88,6 +88,8 @@ struct Both {
     vault: Address,
     /// Whether to print what each took, and to ask that every fault is a check's: a mutant may have an account end before the field that is read.
     quiet: bool,
+    /// What a mutant has that the transaction it was made from has not.
+    changed: Vec<String>,
 }
 
 impl Both {
@@ -110,6 +112,7 @@ impl Both {
             older: [chain(RUST.0, RUST.1, true), chain(LEAN.0, LEAN.1, true)],
             payer, vault,
             quiet: false,
+            changed: vec![],
         };
         both.put(both.payer.pubkey(), SYSTEM, 10_000_000_000, vec![]);
         let mut b = vec![0; v::VAULT_SPACE];
@@ -177,7 +180,7 @@ impl Both {
         }
         let said = |r: &litesvm::types::TransactionResult| r.as_ref().map_or_else(|e| format!("{:?}\n{}", e.err, e.meta.logs.join("\n")), |m| format!("{} units", m.compute_units_consumed));
         let given = || accounts.iter().enumerate().filter_map(|(i, a)| accounts[..i].iter().position(|b| b.pubkey == a.pubkey).map(|j| (j, i))).collect::<Vec<_>>();
-        assert_eq!(rust.is_ok(), lean.is_ok(), "instruction {:?}\ngiven twice: {:?}\nrust: {}\nlean: {}", ixs.last().unwrap().data, given(), said(&rust), said(&lean));
+        assert_eq!(rust.is_ok(), lean.is_ok(), "instruction {:?}\nchanged: {:?}\ngiven twice: {:?}\nrust: {}\nlean: {}", ixs.last().unwrap().data, self.changed, given(), said(&rust), said(&lean));
         for k in accounts.iter().map(|a| a.pubkey).chain([self.payer.pubkey(), self.vault]) {
             let [x, y] = [&self.rust, &self.lean].map(|svm| svm.get_account(&k).filter(|a| a.lamports != 0));
             assert!(x == y, "{k}: rust {x:?}\nlean {y:?}");

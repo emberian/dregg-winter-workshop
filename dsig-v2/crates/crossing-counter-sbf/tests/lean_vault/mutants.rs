@@ -10,6 +10,7 @@ use dsig_solana_wire::claim_run::dg;
 use dsig_solana_wire::ledger_run::{Crossing, ZERO};
 use dsig_solana_wire::sealed::{Outcome, RESOLVE, SEAL};
 use dsig_solana_wire::vault_order::{EXPIRE, FILL, MAGIC, Order};
+use std::panic::{AssertUnwindSafe, catch_unwind};
 
 /// A transaction that both take, from accounts that are there.
 pub struct Case {
@@ -56,15 +57,17 @@ pub fn mutants(name: &str, make: fn() -> Case, n: usize) {
     // What the transaction may change is laid out afresh for each. The runtime's own accounts stay.
     let own: Vec<(Address, Account)> = keys.iter().filter(|k| ![PROGRAM, SYSTEM, sealed::INSTRUCTIONS, Address::new_from_array(dsig_solana_wire::claim_run::TOKEN)].contains(k)).map(|k| (*k, c.b.get(k))).collect();
     let mut rng = Rng(name.bytes().fold(7u64, |h, b| h.wrapping_mul(31).wrapping_add(b as u64)));
-    let (mut taken, mut refused) = (0, 0);
+    let (mut taken, mut refused, mut differ) = (0, 0, 0);
     for i in 0..n {
         let (mut accounts, mut data, mut at) = (c.accounts.clone(), c.data.clone(), own.clone());
+        c.b.changed.clear();
         // The first is as it was; the others have one change, and some two.
         for _ in 0..if i == 0 { 0 } else { 1 + rng.below(4) / 3 } {
             match rng.below(10) {
                 0 | 1 => {
                     let k = rng.place(data.len());
                     data[k] = rng.byte(data[k]);
+                    c.b.changed.push(format!("byte {k} of the data"));
                 }
                 2 => {
                     if rng.below(2) == 0 {
@@ -72,44 +75,51 @@ pub fn mutants(name: &str, make: fn() -> Case, n: usize) {
                     } else {
                         data.extend((0..1 + rng.below(40)).map(|_| 0));
                     }
+                    c.b.changed.push(format!("the data has {} bytes", data.len()));
                 }
                 3 => {
                     let (x, y) = (rng.below(accounts.len()), rng.below(accounts.len()));
                     accounts[x].pubkey = accounts[y].pubkey;
                     // The runtime has one word on who signs and what is written, for an account given twice.
                     accounts[x].is_signer = accounts[y].is_signer;
+                    c.b.changed.push(format!("account {y} for {x} too"));
                 }
                 4 => {
                     let (x, y) = (rng.below(accounts.len()), rng.below(accounts.len()));
                     accounts.swap(x, y);
+                    c.b.changed.push(format!("accounts {x} and {y} for each other"));
                 }
                 5 => {
                     let x = rng.below(accounts.len());
                     if rng.below(2) == 0 { accounts[x].is_writable ^= true } else { drop(accounts.remove(x)) }
+                    c.b.changed.push(format!("account {x} is gone, or to be written where it was not, or not where it was"));
                     if accounts.is_empty() {
                         accounts = c.accounts.clone();
                     }
                 }
                 6 | 7 => {
-                    let a = &mut at[rng.below(own.len())].1;
+                    let (key, a) = &mut at[rng.below(own.len())];
                     if !a.data.is_empty() {
                         let k = rng.place(a.data.len());
                         a.data[k] = rng.byte(a.data[k]);
+                        c.b.changed.push(format!("byte {k} of {key}"));
                     }
                 }
                 8 => {
-                    let a = &mut at[rng.below(own.len())].1;
+                    let (key, a) = &mut at[rng.below(own.len())];
                     let len = a.data.len();
                     a.data.resize(match rng.below(3) { 0 => rng.below(len + 1), 1 => len + 1 + rng.below(40), _ => 0 }, 0);
+                    c.b.changed.push(format!("{key} has {} bytes, not {len}", a.data.len()));
                 }
                 _ => {
                     let x = rng.below(own.len());
-                    let a = &mut at[x].1;
+                    let (key, a) = &mut at[x];
                     match rng.below(3) {
                         0 => a.owner = [PROGRAM, SYSTEM, crossing::COUNTERS][rng.below(3)],
                         1 => a.lamports = [0, 1, 890_880, a.lamports / 2, a.lamports + 1, u64::MAX / 4][rng.below(6)],
                         _ => a.data.iter_mut().for_each(|b| *b = 0),
                     }
+                    c.b.changed.push(format!("{key} is of {}, with {} lamports, and zero: {}", a.owner, a.lamports, a.data.iter().all(|b| *b == 0)));
                 }
             }
         }
@@ -126,11 +136,16 @@ pub fn mutants(name: &str, make: fn() -> Case, n: usize) {
             c.b.put(k, a.owner, a.lamports, a.data);
         }
         let signers: Vec<Keypair> = c.signers.iter().filter(|k| accounts.iter().any(|a| a.is_signer && a.pubkey == k.pubkey())).map(|k| k.insecure_clone()).collect();
-        let r = c.b.send(&c.before, accounts, data, &signers.iter().collect::<Vec<_>>());
+        // Each on which they do not agree is told, and the next is tried: all are laid out afresh.
+        let Ok(r) = catch_unwind(AssertUnwindSafe(|| c.b.send(&c.before, accounts, data, &signers.iter().collect::<Vec<_>>()))) else {
+            differ += 1;
+            continue;
+        };
         assert!(i != 0 || r.is_ok(), "{name}: as it was: {r:?}");
         if r.is_ok() { taken += 1 } else { refused += 1 }
     }
     println!("{name}: {taken} taken by both, {refused} by neither");
+    assert_eq!(differ, 0, "{name}: on so many they do not agree");
 }
 
 fn filling() -> Case {

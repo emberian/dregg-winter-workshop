@@ -211,6 +211,24 @@ theorem quot_ok {num unit : UInt64} (hu : 0 < unit.toNat ∧ unit.toNat < 2 ^ 63
   · rw [e, Nat.mul_comm, Nat.mul_add_div hu.1, Nat.div_eq_of_lt lt]; omega
   · rw [e, Nat.mul_comm, Nat.mul_add_mod, Nat.mod_eq_of_lt lt]
 
+/-! ## A page of the table -/
+
+/-- **A page that an instruction goes on with is whole**: as long as a page is, under the name of one, and given to be written. So nothing is read past its end, nor written where the runtime would not have it. -/
+theorem page_whole (h : pageF.eval S fs (n + 1) d m = .ok m') : (w8 (at_ kPage) aLen).val m' = some (.ofNat pageLen) ∧ (w8 (at_ kPage) (sf 0)).val m' = some pageTag ∧
+    ∃ x, (w1 (at_ kPage) aWritable).val m' = some x ∧ x ≠ 0 := by
+  obtain ⟨m1, -, h⟩ := Res.bind_ok h
+  obtain ⟨m2, -, h⟩ := Res.bind_ok h
+  obtain ⟨m3, h3, h⟩ := Res.bind_ok h
+  obtain ⟨m4, h4, h5⟩ := Res.bind_ok h
+  obtain ⟨t5, rfl⟩ := must_ok h5
+  obtain ⟨t4, rfl⟩ := must_ok h4
+  obtain ⟨t3, rfl⟩ := must_ok h3
+  obtain ⟨x, a1, a2⟩ := eq_held t3
+  obtain ⟨y, b1, b2⟩ := eq_held t4
+  obtain ⟨z, w, c1, c2, ne⟩ := ne_held t5
+  cases a2; cases b2; cases c2
+  exact ⟨a1, b1, z, c1, ne⟩
+
 /-! ## What a signer weighs -/
 
 /-- The word at a field of the account at `a`. -/
