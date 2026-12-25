@@ -56,6 +56,12 @@ extern "C" fn ssq_gpu() {
     HERE.store(true, Relaxed);
 }
 
+/// Set whether [`public_on_gpu`] dispatches to the host's GPU on this warm instance.
+#[allow(dead_code)]
+pub fn set_gpu_active(on: bool) {
+    HERE.store(on, Relaxed);
+}
+
 /// Run a prover with the jobs of [`WebGpu::PUBLIC`] on the GPU, where the host has one.
 #[allow(dead_code)]
 pub fn public_on_gpu<R>(f: impl FnOnce() -> R) -> R {

@@ -116,7 +116,7 @@ pub fn transparent_plans(bit_vars: usize, target: BinTarget) -> impl Iterator<It
 }
 
 /// Every row there is for `(bit_vars, target)`: [`transparent_plans`] and the hiding plans'.
-fn plans(bit_vars: usize, target: BinTarget) -> impl Iterator<Item = &'static BinPlan> {
+pub(crate) fn plans(bit_vars: usize, target: BinTarget) -> impl Iterator<Item = &'static BinPlan> {
     transparent_plans(bit_vars, target).chain([Destination::Chain, Destination::Offchain].into_iter().flat_map(move |d| hiding_plans(bit_vars, target, d)))
 }
 

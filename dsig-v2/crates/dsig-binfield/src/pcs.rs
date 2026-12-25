@@ -634,7 +634,7 @@ impl BinPcsParams {
             }
             return if self == &row { Ok(row) } else { Err(BinPcsError::Shape) };
         }
-        if let Some(row) = crate::pcs_plan::transparent_plans(self.bit_vars, self.target).find(|row| {
+        if let Some(row) = crate::pcs_plan::plans(self.bit_vars, self.target).find(|row| {
             (row.log_inv_rate, row.folds, row.final_vars, row.pow_bits)
                 == (self.log_inv_rate, self.fold_schedule.as_slice(), self.final_vars, self.pow_bits)
         }) {

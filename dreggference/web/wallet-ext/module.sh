@@ -9,7 +9,7 @@ cd "$(dirname "$0")/$CRATE-wasm"
 ROOT="$(cd ../../../.. && pwd)"
 # The linker exports every `no_mangle` function of the crates it links. The module's interface is these.
 case "$CRATE" in
-  prover) INTERFACE="ssq_alloc ssq_prove ssq_check ssq_gpu" ;;
+  prover) INTERFACE="ssq_alloc ssq_free ssq_prove ssq_check ssq_gpu ssq_prewarm" ;;
   names | art) INTERFACE="ssq_alloc ssq_free ssq_prove ssq_call ssq_gpu" ;;
   *) echo "no such module: $CRATE" >&2; exit 2 ;;
 esac

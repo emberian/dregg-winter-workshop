@@ -6,7 +6,15 @@
 //
 // Here is the prover that runs on the one thread where it is called and has no GPU: the extension's. A page's has the browser's cores and GPU (`webgpu-prover/run.ts`).
 
-export type Exports = { memory: WebAssembly.Memory; ssq_alloc(n: number): number; ssq_prove(p: number, n: number): bigint; ssq_check(p: number, n: number): bigint; ssq_gpu(): void };
+export type Exports = {
+  memory: WebAssembly.Memory;
+  ssq_alloc(n: number): number;
+  ssq_free?(p: number, n: number): void;
+  ssq_prove(p: number, n: number): bigint;
+  ssq_check(p: number, n: number): bigint;
+  ssq_gpu(): void;
+  ssq_prewarm?(): void;
+};
 
 /** Prove `job` and wipe it: what a receiver takes. For something to check, of which nothing is secret, no bytes when it holds. */
 export type Prove = (job: Uint8Array) => Promise<Uint8Array>;
@@ -32,8 +40,10 @@ export function answered(x: Exports, job: Uint8Array): Uint8Array {
   const p = x.ssq_alloc(job.length), n = job.length;
   new Uint8Array(x.memory.buffer, p, n).set(job);
   const at = new TextDecoder().decode(job.subarray(0, 8)) === CHECK ? x.ssq_check(p, n) : x.ssq_prove(p, n);
+  const outPtr = Number(at >> 32n), outLen = Number(at & 0xffffffffn);
   // A copy, for no text is read out of shared memory.
-  const answer = new Uint8Array(x.memory.buffer, Number(at >> 32n), Number(at & 0xffffffffn)).slice();
+  const answer = new Uint8Array(x.memory.buffer, outPtr, outLen).slice();
+  x.ssq_free?.(outPtr, outLen);
   if (answer[0] !== 0) throw new Error(new TextDecoder().decode(answer.subarray(1)));
   return answer.slice(1);
 }

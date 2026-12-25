@@ -239,12 +239,43 @@ pub fn check(asked: &[u8]) -> Result<(), String> {
     if name == c.name { Ok(()) } else { Err("The proof is of a note with another name.".into()) }
 }
 
+/// Warm static circuit descriptors, Solana verification keys, and worker threads before user interaction.
+pub fn prewarm() {
+    let c = spend_circuit();
+    let _ = l1_spend_key();
+    let _ = dreggference_wire::pool5_banked::bank_map(
+        dreggference_wire::pool5_banked::BankedCircuit::Spend,
+        dreggference_wire::pool5::POOL5_QUAD_DEPTH,
+    );
+    let _ = UniformBlindVcCircuit::load();
+    let workers = dsig_field::par::threads().max(1);
+    dsig_field::par::for_each_worker(workers, |_| {});
+    let _ = c.digest50();
+}
+
 #[cfg(target_arch = "wasm32")]
 mod exports {
     /// Room for the `n` bytes of a job.
     #[unsafe(no_mangle)]
     extern "C" fn ssq_alloc(n: usize) -> *mut u8 {
         Box::into_raw(vec![0u8; n].into_boxed_slice()).cast()
+    }
+
+    /// Zeroize and release an `n`-byte slice allocated by this module ([`ssq_prove`] / [`ssq_check`]).
+    #[unsafe(no_mangle)]
+    extern "C" fn ssq_free(p: *mut u8, n: usize) {
+        if p.is_null() {
+            return;
+        }
+        // SAFETY: `p` and `n` come from `Box::into_raw` on a `Box<[u8]>` returned by this module.
+        let mut buf = unsafe { Box::from_raw(std::ptr::slice_from_raw_parts_mut(p, n)) };
+        zeroize::Zeroize::zeroize(&mut buf);
+    }
+
+    /// Warm static circuits, keys, and worker threads ahead of user interaction.
+    #[unsafe(no_mangle)]
+    extern "C" fn ssq_prewarm() {
+        super::prewarm();
     }
 
     fn answered(p: *mut u8, n: usize, of: impl FnOnce(&[u8]) -> Result<Vec<u8>, String>) -> u64 {
@@ -265,7 +296,9 @@ mod exports {
     /// was proved ([`super::prove`]) or why nothing was.
     #[unsafe(no_mangle)]
     extern "C" fn ssq_prove(p: *mut u8, n: usize) -> u64 {
-        answered(p, n, |b| super::device::public_on_gpu(|| super::prove(b)))
+        let out = answered(p, n, |b| super::device::public_on_gpu(|| super::prove(b)));
+        super::device::set_gpu_active(false);
+        out
     }
 
     /// [`super::check`], answered as [`ssq_prove`] is: a byte, zero when the proof holds, and then nothing or why it does not.

@@ -8,6 +8,14 @@ import { withThreads } from "./threads";
 export type Built = { one: string; threads: string };
 export type Compiled = { module: WebAssembly.Module; shared: boolean };
 
+/** Options controlling WebGPU dispatch and warm instance reuse. */
+export type RunOptions = {
+  /** `"auto"` (default): open WebGPU only when `threads <= 2` (on `>= 4` threads CPU SIMD beats WebGPU round-trips by ~20 ms); `true`: force WebGPU; `false`: CPU only. */
+  gpu?: "auto" | boolean;
+  /** Reuse a persistent warm WASM instance and worker pool across proofs (default `true` when `proves` is `true`). */
+  warm?: boolean;
+};
+
 /** More threads than this wait for each other. */
 const MOST = 8;
 type Calls = ReturnType<Gpu["imports"]>;
@@ -17,7 +25,13 @@ const NO_GPU: Calls = { code_and_tree: none, multiply: none, factor: none, grind
 /** Threads need shared memory, which a browser gives a page that is served apart from all others (`solana-squared front`). */
 const cores = () => globalThis.crossOriginIsolated ? Math.min(navigator.hardwareConcurrency || 1, MOST) : 1;
 
-/** Fetched and compiled at once; the browser keeps what it compiled with the file. */
+/** Decide whether to open WebGPU for `threads` worker threads under `policy`. */
+const wantsGpuFor = (threads: number, policy: "auto" | boolean = "auto"): boolean =>
+  policy === "auto" ? threads <= 2 : policy;
+
+/** Fetched and compiled once per URL in this context. */
+const compiledByUrl = new Map<string, Promise<Compiled>>();
+
 async function compile(url: string): Promise<WebAssembly.Module> {
   const r = await fetch(url);
   if (!r.ok) throw new Error("The wallet's module did not load.");
@@ -25,9 +39,28 @@ async function compile(url: string): Promise<WebAssembly.Module> {
 }
 /** The one of the two that this page would run. */
 export const urlOf = (b: Built) => cores() > 1 ? b.threads : b.one;
-export const compiled = async (b: Built): Promise<Compiled> => ({ module: await compile(urlOf(b)), shared: cores() > 1 });
+export const compiled = (b: Built): Promise<Compiled> => {
+  const shared = cores() > 1, url = shared ? b.threads : b.one, key = `${shared ? 1 : 0}:${url}`;
+  let pending = compiledByUrl.get(key);
+  if (!pending) {
+    pending = compile(url).then(module => ({ module, shared }), err => { compiledByUrl.delete(key); throw err; });
+    compiledByUrl.set(key, pending);
+  }
+  return pending;
+};
+
+const isBuilt = (s: Built | Compiled): s is Built => "one" in s;
 
 export type Used = { gpu: Gpu | undefined; threads: number };
+
+export interface WarmProverSession {
+  readonly compiled: Compiled;
+  readonly threads: number;
+  readonly gpu: Gpu | undefined;
+  readonly exports: WebAssembly.Exports;
+  run<T>(stopped: string, f: (exports: WebAssembly.Exports, used: Used) => T): Promise<T>;
+  close(): void;
+}
 
 const single = async (module: WebAssembly.Module, calls: (memory: () => WebAssembly.Memory) => Record<string, unknown>): Promise<WebAssembly.Exports> => {
   let x: WebAssembly.Exports | undefined;
@@ -38,23 +71,187 @@ const single = async (module: WebAssembly.Module, calls: (memory: () => WebAssem
 export const alone = async ({ module, shared }: Compiled): Promise<WebAssembly.Exports> =>
   shared ? (await withThreads(module, 1, () => NO_GPU, "")).exports : single(module, () => NO_GPU);
 
-/** Call `f` with an instance made for it alone, which goes with its memory and its threads. Where the GPU fails, `f` is called again with an instance that has none.
- *  What makes no proof asks for no GPU. */
-export async function run<T>({ module, shared }: Compiled, stopped: string, f: (exports: WebAssembly.Exports, used: Used) => T, proves = true): Promise<T> {
-  // The device opens while the threads start. Its calls are made by `f`, when both are there.
-  const opening = proves ? openGpu(device).catch(() => undefined) : Promise.resolve(undefined);
-  const once = async (opened: Promise<Gpu | undefined>) => {
-    const threads = shared ? cores() : 1;
-    let gpu: Gpu | undefined;
-    const calls = (memory: () => WebAssembly.Memory): Calls => {
-      const of = (name: keyof Calls) => (...a: never[]) => (gpu?.imports(memory) ?? NO_GPU)[name](...a);
-      return { code_and_tree: of("code_and_tree"), multiply: of("multiply"), factor: of("factor"), grind: of("grind") };
-    };
-    const [{ exports, close }, there] = await Promise.all([shared ? withThreads(module, threads, calls, stopped) : single(module, calls).then(exports => ({ exports, close: () => {} })), opened]);
-    gpu = there;
-    try { return there ? there.proving(() => f(exports, { gpu: there, threads })) : f(exports, { gpu: undefined, threads }); } finally { close(); }
+class ManagedSession implements WarmProverSession {
+  readonly compiled: Compiled;
+  readonly threads: number;
+  readonly gpu: Gpu | undefined;
+  readonly exports: WebAssembly.Exports;
+  busy = false;
+  dead = false;
+  readonly #closeWorkers: () => void;
+  readonly #channel: BroadcastChannel | undefined;
+  #callerStopped = "";
+  #tail: Promise<void> = Promise.resolve();
+
+  constructor(
+    c: Compiled,
+    threads: number,
+    gpu: Gpu | undefined,
+    exports: WebAssembly.Exports,
+    closeWorkers: () => void,
+    channel: BroadcastChannel | undefined,
+  ) {
+    this.compiled = c;
+    this.threads = threads;
+    this.gpu = gpu;
+    this.exports = exports;
+    this.#closeWorkers = closeWorkers;
+    this.#channel = channel;
+    if (channel) {
+      channel.onmessage = ({ data }) => {
+        const forward = this.#callerStopped;
+        this.close();
+        if (forward) {
+          const out = new BroadcastChannel(forward);
+          out.postMessage(data);
+          out.close();
+        }
+      };
+    }
+  }
+
+  run<T>(stopped: string, f: (exports: WebAssembly.Exports, used: Used) => T): Promise<T> {
+    const prev = this.#tail;
+    let release!: () => void;
+    this.#tail = new Promise<void>(r => { release = r; });
+    return prev.then(() => {
+      if (this.dead) throw new Error("The warm prover session is closed.");
+      this.busy = true;
+      this.#callerStopped = stopped;
+      try {
+        const used: Used = { gpu: this.gpu, threads: this.threads };
+        return this.gpu ? this.gpu.proving(() => f(this.exports, used)) : f(this.exports, used);
+      } catch (e) {
+        if (e instanceof GpuError || e instanceof WebAssembly.RuntimeError) this.close();
+        throw e;
+      } finally {
+        this.#callerStopped = "";
+        this.busy = false;
+        release();
+      }
+    });
+  }
+
+  close(): void {
+    if (this.dead) return;
+    this.dead = true;
+    this.#channel?.close();
+    this.#closeWorkers();
+    this.gpu?.close();
+  }
+}
+
+const warmSessions = new Map<WebAssembly.Module, Map<string, ManagedSession[]>>();
+const inflightPrewarm = new Map<WebAssembly.Module, Map<string, Promise<ManagedSession>>>();
+
+function poolBucket<V>(map: Map<WebAssembly.Module, Map<string, V>>, m: WebAssembly.Module): Map<string, V> {
+  let b = map.get(m);
+  if (!b) { b = new Map(); map.set(m, b); }
+  return b;
+}
+
+async function makeSession(c: Compiled, useGpu: boolean, externalStopped?: string): Promise<ManagedSession> {
+  const { module, shared } = c;
+  const threads = shared ? cores() : 1;
+  const opening = useGpu ? openGpu(device).catch(() => undefined) : Promise.resolve(undefined);
+  const internalName = externalStopped === undefined ? `dregg-warm-${crypto.randomUUID()}` : externalStopped;
+  const internalChannel = externalStopped === undefined && shared && threads > 1 ? new BroadcastChannel(internalName) : undefined;
+  let gpu: Gpu | undefined;
+  const calls = (memory: () => WebAssembly.Memory): Calls => {
+    const of = (name: keyof Calls) => (...a: never[]) => (gpu?.imports(memory) ?? NO_GPU)[name](...a);
+    return { code_and_tree: of("code_and_tree"), multiply: of("multiply"), factor: of("factor"), grind: of("grind") };
   };
-  try { return await once(opening); }
-  catch (e) { if (!(e instanceof GpuError)) throw e; return await once(Promise.resolve(undefined)); }
-  finally { (await opening)?.close(); }
+  try {
+    const [{ exports, close }, there] = await Promise.all([
+      shared ? withThreads(module, threads, calls, internalName) : single(module, calls).then(exports => ({ exports, close: () => {} })),
+      opening,
+    ]);
+    gpu = there;
+    (exports["ssq_prewarm"] as (() => void) | undefined)?.();
+    return new ManagedSession(c, threads, there, exports, close, internalChannel);
+  } catch (e) {
+    internalChannel?.close();
+    (await opening)?.close();
+    throw e;
+  }
+}
+
+async function acquireWarm(c: Compiled, useGpu: boolean): Promise<ManagedSession> {
+  const threads = c.shared ? cores() : 1;
+  const key = `${threads}:${useGpu ? 1 : 0}`;
+  const bucket = poolBucket(warmSessions, c.module);
+  const list = bucket.get(key) ?? [];
+  const live = list.filter(s => !s.dead);
+  bucket.set(key, live);
+  const idle = live.find(s => !s.busy);
+  if (idle) return idle;
+
+  const pendingBucket = poolBucket(inflightPrewarm, c.module);
+  const inflight = pendingBucket.get(key);
+  if (inflight) {
+    const s = await inflight;
+    if (!s.dead && !s.busy) return s;
+  }
+
+  const creating = makeSession(c, useGpu).then(s => {
+    const cur = (bucket.get(key) ?? []).filter(x => !x.dead);
+    cur.push(s);
+    bucket.set(key, cur);
+    if (pendingBucket.get(key) === creating) pendingBucket.delete(key);
+    return s;
+  }, err => {
+    if (pendingBucket.get(key) === creating) pendingBucket.delete(key);
+    throw err;
+  });
+  pendingBucket.set(key, creating);
+  return creating;
+}
+
+/** Pre-compile, pre-instantiate, spawn worker threads, and warm circuit/opening caches ahead of user interaction. */
+export async function prewarm(source: Built | Compiled, options?: RunOptions): Promise<WarmProverSession> {
+  const c = isBuilt(source) ? await compiled(source) : source;
+  const threads = c.shared ? cores() : 1;
+  return acquireWarm(c, wantsGpuFor(threads, options?.gpu));
+}
+
+/** Call `f` with a warm prover session (or a single-use instance when `proves` is `false` or `options.warm === false`).
+ *  Where the GPU fails, `f` is called again without the GPU. */
+export async function run<T>(
+  c: Compiled,
+  stopped: string,
+  f: (exports: WebAssembly.Exports, used: Used) => T,
+  proves = true,
+  options?: RunOptions,
+): Promise<T> {
+  const threads = c.shared ? cores() : 1;
+  const useGpu = proves && wantsGpuFor(threads, options?.gpu);
+  const useWarm = proves && (options?.warm ?? true);
+
+  if (useWarm) {
+    const tryWarm = async (gpuFlag: boolean): Promise<T> => {
+      const session = await acquireWarm(c, gpuFlag);
+      return session.run(stopped, f);
+    };
+    try {
+      return await tryWarm(useGpu);
+    } catch (e) {
+      if (!(e instanceof GpuError) || !useGpu) throw e;
+      return await tryWarm(false);
+    }
+  }
+
+  const once = async (gpuFlag: boolean): Promise<T> => {
+    const session = await makeSession(c, gpuFlag, stopped);
+    try {
+      return await session.run(stopped, f);
+    } finally {
+      session.close();
+    }
+  };
+  try {
+    return await once(useGpu);
+  } catch (e) {
+    if (!(e instanceof GpuError) || !useGpu) throw e;
+    return await once(false);
+  }
 }
