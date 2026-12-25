@@ -77,6 +77,7 @@ What a node answers. A wallet asks a light client, which answers reads itself an
 | `l1` | When Solana last answered, actions taken and refused, the last refusal, what it is doing |
 | `next_seq`, `next_slot`, `waiting`, `unsettled` | The sequencer's queue |
 | `proving` | The jobs that provers have in hand: `what` (`committee`, `alone`, `child`, `fold` or `root`), the batches `first` to `last`, the numbers of the `provers`, and `for_ms` |
+| `together` | Batches that settle [many at once](provers.md#when-more-batches-come-than-solana-takes-one-by-one), or `null`: how many are `joined`, how many of those are `proved` and in how many `proofs`, the last `root` with its batches and whether it is `made`, and `takes_ms`: how long a `settlement`, a `fold` and a `root` take here |
 | `slot_orders` | What a sender of a sealed order needs, or `null` |
 | `purse` | Batches that it still gives, and when the next one is there |
 | `promised_lamports`, `headroom_lamports`, `load_bps` | What its bond covers |

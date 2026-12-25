@@ -668,7 +668,7 @@ impl Sequencer {
             checking: BTreeMap::new(),
             flight: None,
             behind: BTreeMap::new(),
-            roots: matches!(c.manifest.execution, L1ExecutionKind::L1ZkProof { .. }).then(|| Roots::new(c.most_at_once())),
+            roots: matches!(c.manifest.execution, L1ExecutionKind::L1ZkProof { .. }).then(|| Roots::new(c.most_at_once(), lease_ms(&c))),
             lent: BTreeMap::new(),
             provers: BTreeMap::new(),
             sent: None,
@@ -768,7 +768,8 @@ impl Sequencer {
             }).collect::<Vec<_>>(),
             "together": self.roots.as_ref().map(|r| {
                 let (joined, proved, proofs, root) = r.told();
-                json!({ "joined": joined, "proved": proved, "proofs": proofs, "root": root.map(|(first, last, made)| json!({ "first": first, "last": last, "made": made })) })
+                let [settles, fold, made] = r.pace.told();
+                json!({ "joined": joined, "proved": proved, "proofs": proofs, "takes_ms": { "settlement": settles, "fold": fold, "root": made }, "root": root.map(|(first, last, made)| json!({ "first": first, "last": last, "made": made })) })
             }),
             "purse": self.purse.map(|p| p.left(c.now_ms)).map(|(ready, next_ms)| json!({ "batches": ready, "next_ms": next_ms })),
             "promised_lamports": self.open.to_string(), "load_bps": self.load(),
@@ -2156,15 +2157,20 @@ impl Sequencer {
             // What a stranger works at is taken last.
             first(&|l| l.free_for(id) && l.strangers.is_empty()).or_else(|| first(&|l| l.free_for(id)))
         });
-        let Some(t) = t else { return Ok(vec![send(from, WireMsg::ProverJobAssigned { job: None })]) };
+        let mut out: Effects = self.roots.as_mut().and_then(|r| r.missed.take()).map(|m| alert("root_not_made", format!("nobody made the one proof of the batches {} to {} in {} s: they settle one by one", m.first, m.last, m.lost_ms / 1_000))).into_iter().collect();
+        let Some(t) = t else {
+            out.push(send(from, WireMsg::ProverJobAssigned { job: None }));
+            return Ok(out);
+        };
         self.lent.entry(t).or_default().lend(id, now, now + lease(&t));
-        Ok(vec![send(from, WireMsg::ProverJobAssigned { job: self.job_of(c, &t) })])
+        out.push(send(from, WireMsg::ProverJobAssigned { job: self.job_of(c, &t) }));
+        Ok(out)
     }
 
-    /// For how long a job is given to a prover that says nothing more. A fold takes longer than what a lease was for. Whoever has one that is over may still bring it.
+    /// For how long a job is given to a prover that says nothing more ([`roots::Pace::lease`]). Whoever has one that is over may still bring it.
     fn leases(&self, c: &Common) -> impl Fn(&Task) -> u64 + use<> {
         let (least, pace) = (lease_ms(c), self.roots.as_ref().map(|r| r.pace));
-        move |t| least.max(pace.map_or(0, |p| 2 * p.of(t)))
+        move |t| pace.map_or(least, |p| p.lease(t, least))
     }
 
     /// The prover `id` is still at what it has a lease on, so the lease goes on.

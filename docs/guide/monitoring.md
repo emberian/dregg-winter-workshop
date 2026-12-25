@@ -65,6 +65,7 @@ An alarm is also a line `ALARM <kind>: …` in the node's log, and `alarms` in `
 | `zoda_strip` | the watchtower | The operator signed data that does not open under its header |
 | `batch_late`, `wind_out` | the watchtower | A batch waits for its operator, or none came for so long that the vault is wound out |
 | `batch_unprovable` | a sequencer | A batch was not proposed because nobody could prove it, or a locked one cannot be proved. Of one that was not proposed, the action that spoiled it is refused and the others go into the next |
+| `root_not_made` | a sequencer | No prover made [one proof of many batches](provers.md#when-more-batches-come-than-solana-takes-one-by-one) that it had asked for. They settle one by one, and others for a while. Look at whether the provers have the memory for a root |
 | `root_refused` | a sequencer | Solana did not take [one proof of many batches](provers.md#when-more-batches-come-than-solana-takes-one-by-one) after four attempts. They settle one by one |
 | `queue_entry_unprovable` | a sequencer | No batch can take in this entry of Solana's queue. Batches go on without it and the ones after it, and it is tried again with each |
 | `hand_over` | a member | It could not sign the next committee's entry. Nothing settles after this epoch until a quorum has |

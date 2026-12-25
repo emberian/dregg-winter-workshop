@@ -42,6 +42,9 @@ fn a_machine_has_what_folds_need_or_is_told() {
     }
 }
 
+/// The shortest lease, as a network has it.
+const LEASE: u64 = 30_000;
+
 struct World {
     roots: Roots,
     now: u64,
@@ -71,7 +74,7 @@ struct World {
 
 impl World {
     fn new(provers: usize, exits: usize) -> Self {
-        World { roots: Roots::new(MOST_AT_ONCE), now: 0, made: 0, settled: 0, provers: vec![None; provers], alone: BTreeSet::new(), sent: None, settlements: vec![], came: vec![], took: vec![], exits, rootless: false, queue: None, inbox: vec![], refused: 0, dark: 0..0 }
+        World { roots: Roots::new(MOST_AT_ONCE, LEASE), now: 0, made: 0, settled: 0, provers: vec![None; provers], alone: BTreeSet::new(), sent: None, settlements: vec![], came: vec![], took: vec![], exits, rootless: false, queue: None, inbox: vec![], refused: 0, dark: 0..0 }
     }
 
     fn come(&mut self) {
@@ -88,13 +91,13 @@ impl World {
         queue.map_or(0, |(every, window)| if now > window { (now - window - 1) / every + 1 } else { 0 })
     }
 
-    /// A tenth of a second. A prover for which `gone` says so never gives anything back, and its job is another's after twice the time that it takes.
+    /// A tenth of a second. A prover for which `gone` says so never gives anything back, and its job is another's when its lease is over.
     fn step(&mut self, gone: impl Fn(usize) -> bool) {
         self.now += 100;
         let pace = self.roots.pace;
         for i in 0..self.provers.len() {
             let Some((until, t)) = self.provers[i] else { continue };
-            if self.now < until + if gone(i) { pace.of(&t) } else { 0 } {
+            if self.now < until + if gone(i) { pace.lease(&t, LEASE) - pace.of(&t) } else { 0 } {
                 continue;
             }
             self.provers[i] = None;
@@ -177,6 +180,46 @@ fn under_heavy_load_many_settle_as_one() {
     assert!(w.now < 1_200 * 500 + 6 * pace.together());
 }
 
+/// Whatever the depth, each batch costs a proof of the size of a fold. So two provers who make two in the time that L1 takes for two settlements settle two at a time, and no sooner if they folded more. When L1 takes four times as long, or there are
+/// four times as many of them, many batches settle at once.
+#[test]
+fn as_many_are_under_a_root_as_provers_fold_while_l1_is_busy() {
+    let of = |provers, settles| {
+        let mut w = World::new(provers, 0);
+        w.roots.pace = Pace { proofs: [5_000, 5_000, 6_000, 16_000, 15_000], settles };
+        w.run(5_000, 84, |_| false);
+        println!("{provers} provers, {settles} ms a settlement: {:?} in {} s", w.settlements, w.now / 1_000);
+        *w.settlements.iter().max().unwrap()
+    };
+    assert_eq!(of(2, 7_800), 2);
+    assert!(of(2, 31_000) >= 4);
+    assert!(of(8, 7_800) >= 4);
+}
+
+/// The prover that has a root is gone, and the other is at a fold. It gets the root when the lease is over and it is done, and has as long for it: the root is not given up in its hands. When it does not make it either, it is.
+#[test]
+fn a_root_is_not_given_up_while_the_next_prover_is_at_it() {
+    for proofs in [Pace::default().proofs, [2_500, 2_000, 3_000, 20_000, 12_000], [500, 400, 600, 2_000, 2_000]] {
+        let mut r = Roots::new(MOST_AT_ONCE, LEASE);
+        r.pace.proofs = proofs;
+        (0..6).for_each(|n| r.add(n, 0, told(n, 0), false));
+        r.batches.values_mut().for_each(|b| b.how = How::Joined);
+        (0..6).for_each(|n| r.take(&Task::Child(n), child()));
+        r.take(&Task::Fold { first: 0, mid: 1, last: 1 }, child());
+        // L1 is busy for as long as the root takes, so it is time to begin that.
+        let (root, l1) = (Task::Root { first: 0, last: 1 }, L1 { next: 0, busy_ms: r.pace.root() });
+        let mut plan = |now| r.plan(now, l1, 2, 0, &[], |_| false, |_| 0);
+        assert_eq!(plan(0)[0], root);
+        let pace = Pace { proofs, settles: 2_000 };
+        // The first lease, the fold that the other has begun just before that is over, and the other's own.
+        let last = 2 * pace.lease(&root, LEASE) + pace.fold();
+        assert_eq!(plan(last)[0], root, "{proofs:?}");
+        let after = last + pace.root() + 1;
+        assert_eq!(plan(after), (0..6).map(Task::Alone).collect::<Vec<_>>());
+        assert_eq!(r.missed, Some(Missed { first: 0, last: 1, lost_ms: after }));
+    }
+}
+
 /// Half of the provers take jobs and never do them. Everything settles, later.
 #[test]
 fn provers_that_do_nothing_stop_nobody() {
@@ -224,7 +267,7 @@ fn one_prover_gets_through() {
 #[test]
 fn without_a_key_of_roots_each_settles_alone() {
     let mut w = World::new(8, 1);
-    w.roots = Roots::new(1);
+    w.roots = Roots::new(1, LEASE);
     assert_eq!(w.run(500, 100, |_| false).settlements, vec![1; 100]);
 }
 
@@ -239,7 +282,7 @@ fn a_settlement_has_room_for_what_it_pays() {
 /// What was folded with a batch that settled by itself is there again without it.
 #[test]
 fn a_fold_is_taken_apart() {
-    let mut r = Roots::new(MOST_AT_ONCE);
+    let mut r = Roots::new(MOST_AT_ONCE, LEASE);
     (0..4).for_each(|n| r.add(n, u64::from(n > 2), told(n, 0), false));
     r.batches.values_mut().for_each(|b| b.how = How::Joined);
     (0..4).for_each(|n| r.take(&Task::Child(n), child()));
@@ -257,7 +300,7 @@ fn a_fold_is_taken_apart() {
 /// A batch in which a ledger inside settled has a root of its own when it comes alone, and is never proved for L1 in another way, however long that takes and though L1 refuses it; its neighbours settle as they would.
 #[test]
 fn a_batch_with_a_ledger_inside_settles_by_a_root() {
-    let mut r = Roots::new(MOST_AT_ONCE);
+    let mut r = Roots::new(MOST_AT_ONCE, LEASE);
     let at = |next| L1 { next, busy_ms: 0 };
     r.add(0, 0, told(0, 0), true);
     let never = |r: &mut Roots, now| {

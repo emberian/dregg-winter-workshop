@@ -14,6 +14,10 @@
 //! A root is begun when L1 will need it by the time it is made, so that it has as much under it as could be folded until then. If L1 is about to wait for a batch that nothing is ready for, that one is
 //! proved alone after all: a batch that is late, or a prover that is gone, holds up nobody else for longer than a proof.
 //!
+//! **How deep that goes** is for the provers and for L1 to say. `n` batches under roots of `k` are `n / k` roots and `n - n / k` folds: about `n` proofs of one size, whatever `k` is. So where provers are what is short, a deeper
+//! root settles nothing sooner, and this rule takes two at a time and leaves L1 idle in between. It goes as deep as provers make proofs while L1 takes one settlement: with more of them, or an L1 that is farther away
+//! (`as_many_are_under_a_root_as_provers_fold_while_l1_is_busy`).
+//!
 //! **How far a settlement has to go.** The vault takes no batch that leaves an entry of L1's queue behind which has waited out the vault's window, whenever that batch was made and certified. So a batch
 //! that L1 comes to late may never settle by itself, and nothing after it would. But the vault asks that of the last batch of a settlement alone. So this node, which sees the queue, knows how far the
 //! next settlement has to go (`takes` of [`Roots::plan`]), and what is before that is joined whatever else was decided of it. Nothing is sent that does not go so far. **So as long as the batch that took
@@ -112,9 +116,23 @@ impl Pace {
         self.proofs[4]
     }
 
+    fn fold(&self) -> u64 {
+        self.proofs[3]
+    }
+
+    /// For how long `t` is given to a prover that says nothing more, where a lease is `least` at least. A fold takes longer than what a lease was for.
+    pub fn lease(&self, t: &Task, least: u64) -> u64 {
+        least.max(2 * self.of(t))
+    }
+
+    /// For the status: a settlement, a fold and a root.
+    pub fn told(&self) -> [u64; 3] {
+        [self.settles, self.fold(), self.root()]
+    }
+
     /// From a batch's tape to a root over it and another.
     fn together(&self) -> u64 {
-        self.proofs[2] + self.proofs[3] + self.proofs[4]
+        self.proofs[2] + self.fold() + self.root()
     }
 }
 
@@ -186,12 +204,22 @@ pub struct Roots {
     parts: BTreeMap<u64, Part>,
     /// In order. Of the last alone the proof may still be to be made: so what comes meanwhile is folded, and is under the next.
     roots: Vec<Root>,
-    /// Until when each batch settles alone, because nobody made the last root ([`Roots::missed`]).
+    /// Until when each batch settles alone, because nobody made the last root ([`Roots::miss`]).
     rests_until_ms: u64,
+    /// The shortest lease of a prover.
+    least_lease_ms: u64,
+    /// The last root that nobody made, until somebody is told.
+    pub missed: Option<Missed>,
 }
 
-/// How many times as long as a root takes here one may be to be made. The first prover that has it may be gone, and then its lease is twice as long as that.
-const PATIENCE: u64 = 4;
+/// A root that nobody made in `lost_ms`: its batches, and those that were joined after them, settle alone.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Missed {
+    pub first: u64,
+    pub last: u64,
+    pub lost_ms: u64,
+}
+
 /// For how many times as long as was lost with a root that nobody made none is begun: so roots that cannot be made hold up L1 for a tenth of the time, and no more.
 const REST: u64 = 10;
 /// The longest that a root is thought to take after some that nobody made.
@@ -207,8 +235,14 @@ pub struct L1 {
 }
 
 impl Roots {
-    pub fn new(most: usize) -> Self {
-        Roots { pace: Pace::default(), most: most as u64, batches: BTreeMap::new(), parts: BTreeMap::new(), roots: vec![], rests_until_ms: 0 }
+    pub fn new(most: usize, least_lease_ms: u64) -> Self {
+        Roots { pace: Pace::default(), most: most as u64, batches: BTreeMap::new(), parts: BTreeMap::new(), roots: vec![], rests_until_ms: 0, least_lease_ms, missed: None }
+    }
+
+    /// How long a root may be to be made. The first prover that has it may be gone. Then its lease runs out, whoever is free next has a proof to finish first, and is given as long a lease. With less, one prover that is
+    /// gone would have all that is joined settle alone while another is at the root.
+    fn patience(&self, t: &Task) -> u64 {
+        2 * self.pace.lease(t, self.least_lease_ms) + self.pace.fold().max(self.pace.root())
     }
 
     /// The batch `seq`, of the committee's epoch `epoch`, is to be settled. `told` is what its proof says, and `inside` whether that has taken in what a ledger inside did.
@@ -261,8 +295,9 @@ impl Roots {
     /// Decide what is still open at `now`, when `provers` ask for work and have `ahead_ms` of it before them, and say what is to be proved, the first of it first. `alone`: whether there is the proof
     /// by which a batch settles alone; `busy`: what provers have in hand; `takes`: the least batch that a settlement which L1 has in so many milliseconds goes up to, if L1 is to take it.
     pub fn plan(&mut self, now_ms: u64, l1: L1, provers: u64, ahead_ms: u64, busy: &[Task], alone: impl Fn(u64) -> bool, takes: impl Fn(u64) -> u64) -> Vec<Task> {
-        if let Some((first, lost)) = self.making().map(|r| (r.part.first, now_ms.saturating_sub(r.since_ms))).filter(|r| r.1 > PATIENCE * self.pace.root()) {
-            self.missed(now_ms, first, lost);
+        let making = self.making().map(|r| Missed { first: r.part.first, last: r.part.last, lost_ms: now_ms.saturating_sub(r.since_ms) });
+        if let Some(m) = making.filter(|m| m.lost_ms > self.patience(&Task::Root { first: m.first, last: m.last })) {
+            self.miss(now_ms, m);
         }
         let far = if self.most > 1 { self.reach(l1, alone(l1.next), takes) } else { l1.next };
         let folds = self.most > 1 && now_ms >= self.rests_until_ms;
@@ -343,14 +378,15 @@ impl Roots {
         far
     }
 
-    /// Nobody made the root at the batch `first` in `lost` milliseconds. It may be that nobody can: that no prover has the memory, or that the two proofs do not fit. Whatever it is, L1 waits for that batch, so
+    /// Nobody made the root `m`. It may be that nobody can: that no prover has the memory, or that the two proofs do not fit. Whatever it is, L1 waits for that batch, so
     /// what is joined and under no other root settles alone, and so does what comes for a while. The next root is given longer, in case they are slow here.
-    fn missed(&mut self, now_ms: u64, first: u64, lost: u64) {
-        self.give_up(first);
+    fn miss(&mut self, now_ms: u64, m: Missed) {
+        self.give_up(m.first);
         let left: Vec<u64> = self.batches.iter().filter(|(n, b)| b.how == How::Joined && !self.is_under(**n)).map(|b| *b.0).collect();
         left.into_iter().for_each(|n| self.leave(n));
         self.pace.proofs[4] = (2 * self.pace.root()).min(SLOWEST_ROOT_MS.max(self.pace.root()));
-        self.rests_until_ms = now_ms + REST * lost;
+        self.rests_until_ms = now_ms + REST * m.lost_ms;
+        self.missed = Some(m);
     }
 
     fn making(&self) -> Option<&Root> {

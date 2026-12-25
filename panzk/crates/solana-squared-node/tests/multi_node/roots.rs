@@ -84,7 +84,7 @@ pub(super) fn settlements(e: &Events) -> Vec<(u64, u64, u64)> {
     e.seen.lock().unwrap().iter().filter_map(|e| if let WsEvent::BatchSettledOnL1 { first_seq, seq, units, .. } = e { Some((*first_seq, *seq, *units)) } else { None }).collect()
 }
 
-/// Three provers outside do all the work, one that the operator named and two whom nobody knows. Under a light load each batch settles by itself. Then the queue of L1 fills, L1 is far away, and batches wait: their proofs are folded, the one with a name is killed while
+/// Three provers outside do all the work, one that the operator named and two whom nobody knows. Under a light load each batch settles by itself. Then the queue of L1 fills, L1 is so far away that it takes as long for a settlement as a prover for a fold and a root, and batches wait: their proofs are folded, the one with a name is killed while
 /// it has a fold or a root in hand, somebody pays in and somebody takes out meanwhile, and everything settles, many batches at once. Each exit is claimed, by the settlement that has it. The explorer says
 /// of each batch with which others it settled, and every prover is paid, the one that is gone too. A stranger's follower has it all, and when every machine of the operator's is gone it takes both users out of the frozen
 /// vault, whose last state a root has left.
@@ -135,6 +135,11 @@ fn many_batches_settle_as_one_while_a_prover_dies() {
         n.l1.deposit(1_000 + i, &wide(&account_of(&bob)), None).unwrap();
     }
     println!("{PAID} entries in L1's queue after {:.1?}", t.elapsed());
+    // Two provers are left soon. While L1 takes one settlement they make four such proofs, which is what four batches cost. Nearer, two at a time are as fast, and that is what the sequencer does.
+    let takes = &n.status()["together"]["takes_ms"];
+    let ms = 400 * (num(&takes["fold"]) + num(&takes["root"])) / num(&takes["settlement"]).max(1);
+    far.ms.store(ms.max(400), Ordering::Relaxed);
+    println!("a request to L1 takes {ms} ms longer from here on: {takes}");
     let (mut killed, mut left, mut paid_in, mut most, mut why) = (false, None, false, 0, String::new());
     let end = Instant::now() + Duration::from_secs(1_500);
     loop {
