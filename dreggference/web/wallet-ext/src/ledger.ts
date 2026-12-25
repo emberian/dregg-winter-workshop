@@ -778,17 +778,21 @@ export class Ledger {
     return { seed, seq: String(seq) };
   }
 
-  /** Take what a link holds into the wallet's account, which is made with it when there is none. */
+  /** Take what a link holds into the wallet's account, which is made first when there is none, by an action that nobody signs. The wallet signs for no account that is not there: a payment into one could
+   *  miss its batch, and another device of the same wallet, which knows nothing of it, would sign with the same key. */
   take(seed: string): Promise<Entry> {
     return this.#do("Received by link", async () => {
-      const under = await this.wallet.oneTimeKey(), { address } = this.wallet.core.call<{ address: string }>({ link: { vault: (await this.#pinned()).n.vault, seed } });
-      const from = await this.#account(address), there = await this.#account(await this.dealsAt()), mine = there === null || there.plain ? null : await this.#dealer();
+      const { node, n } = await this.#pinned(), { address } = this.wallet.core.call<{ address: string }>({ link: { vault: n.vault, seed } });
+      const from = await this.#account(address), at = await this.dealsAt(), there = async () => { const a = await this.#account(at); return a && !a.plain ? a : null; };
       if (!from || from.lamports === "0" || from.nonce === null || from.commitment === null) {
         await this.#ended(seed);
         throw new Error("Nothing is in this link. Somebody has taken it, or it was never paid.");
       }
-      const at = mine ?? { nonce: "0", commitment: PLAIN_STATE, under: null }, link = { seed, nonce: from.nonce, commitment: from.commitment };
-      const seq = await this.#update(at, BigInt(from.lamports), 0n, { take: { link } }, mine ? undefined : under);
+      if (!await there()) {
+        await this.#make(node, n, await this.wallet.oneTimeKey(), null);
+        await this.#appears(there);
+      }
+      const seq = await this.#update(await this.#dealer(0n, true), BigInt(from.lamports), 0n, { take: { link: { seed, nonce: from.nonce, commitment: from.commitment } } });
       await this.#ended(seed);
       return { seq: String(seq), moved: from.lamports, detail: "" };
     });

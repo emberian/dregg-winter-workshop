@@ -94,7 +94,7 @@ function network1(vault = h(32)) {
     return say("no such thing here", 404);
   };
   const wallet = (name, at) => {
-    const store = new Map(), n = { ...network, vault, oneTime: true }, reads = [];
+    const store = new Map(), n = { ...network, vault, oneTime: true }, reads = []; let made = false;
     const core = { call(r) {
       if (r.accountAt) return at;
       if (r.link) return { address: LINK(r.link.seed), key: h(32) };
@@ -111,11 +111,11 @@ function network1(vault = h(32)) {
         const tx = Buffer.from(await crypto.subtle.digest("SHA-256", Buffer.from(name + kind + u.salt))).toString("hex");
         net.signed = { tx, from, to, nonce: BigInt(u.nonce) };
         return { auth: ["aa"], change: null, from, to, tx, slot: String(net.batches.length + 1), paid: null }; },
-      holdings: async () => [], claims: async () => [], oneTimeKey: async () => h(32), readsLetters: () => false, letters: async () => [] };
+      holdings: async () => [], claims: async () => [], oneTimeKey: async () => h(32), madeOneTime: async () => { made = true; }, readsLetters: () => false, letters: async () => [] };
     // The played module says of a batch what the node said it was.
     const ledger = new Ledger(party, new Names(async () => { throw new Error("no names"); })), fetched = globalThis.fetch;
     globalThis.fetch = async (url, init) => { const m = /batch\/(\d+)$/.exec(String(url)); if (m) reads.push(m[1]); return fetched(url, init); };
-    return { ledger, store };
+    return { ledger, store, made: () => made };
   };
   /** Do `s`, whose accounts go on by it. */
   const done = (s, lamports) => { for (const [a, by] of [[s.from, -lamports], [s.to, lamports]]) if (a) { const was = net.accounts.get(a) ?? { nonce: 0, lamports: 0 }; net.accounts.set(a, { nonce: was.nonce + 1, lamports: was.lamports + by }); } return make([s.tx]); };
@@ -136,6 +136,25 @@ test("of two who open one link at once, one is told that the other has it", asyn
   net.accounts.set(LINK(SEED), { nonce: 1, lamports: 500 });
   net.takes = () => ({ seq: done(net.signed, 500) });
   assert.deepEqual([(await ben.ledger.take(SEED)).seq, net.accounts.get(BEN).lamports], [String(net.batches.length - 1), 509]);
+});
+
+test("who has no account and opens a link gets one first, and signs for no account that is not there", async () => {
+  const { net, wallet, make, done, LINK } = network1(), ben = wallet("ben", BEN), did = [];
+  net.accounts.set(LINK(SEED), { nonce: 1, lamports: 500 });
+  net.takes = a => {
+    did.push(a.kind);
+    if (a.kind === "create_account") { net.accounts.set(BEN, { nonce: 0, lamports: 0 }); return { seq: make([]) }; }
+    // What was signed is of an account that the ledger has, and brings no key for it.
+    assert(ben.made() && net.accounts.has(BEN) && a.to_new_vk === null);
+    return { seq: done(net.signed, 500) };
+  };
+  await ben.ledger.take(SEED);
+  assert.deepEqual([did, net.accounts.get(BEN).lamports], [["create_account", "transfer_or_exit"], 500]);
+
+  // For an empty link nothing is made.
+  const eva = wallet("eva", "e5".repeat(32)); did.length = 0;
+  await assert.rejects(eva.ledger.take(SEED), /Nothing is in this link/);
+  assert.deepEqual(did, []);
 });
 
 test("a payment whose answer was lost is found by its transaction, and in the batch that has it", async () => {
