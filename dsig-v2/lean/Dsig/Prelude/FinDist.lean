@@ -11,8 +11,6 @@ difference of their probabilities. Proved here: the triangle inequality, that a 
 not increase the distance, that a bijection of the coins which preserves the samples gives distance zero, and that two
 experiments which agree outside a bad event are no further apart than the share of coins on which it happens
 (`tv_le_of_bad`, in the counts of `Dsig.Prelude.CountingGame`).
-
-`Dsig.Prelude.Emulation` measures an environment's advantage with this distance.
 -/
 
 namespace Dsig.Prelude.FinDist
