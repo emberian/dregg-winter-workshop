@@ -187,7 +187,7 @@ pub struct Env {
     /// Bytes of a batch's key set of slot encryption. Zero: the committee has no such keys.
     pub key_set: u64,
     /// What a proof for this vault has room for, where L1 checks proofs. A batch with more would never settle, nor any after it.
-    room: Option<SemTileCounts>,
+    pub(crate) room: Option<SemTileCounts>,
     /// Signs the faucet's payments ([`Draft::item`]).
     pub faucet: Option<SigningKey>,
     /// What is noted of the checks of the batch that is being made.
@@ -2118,9 +2118,17 @@ fn draws(env: &mut Env, state: &mut DeskState) -> Result<(), String> {
     Ok(())
 }
 
+#[cfg(test)]
+thread_local! {
+    /// How many drafts this thread has begun, each a run of a batch.
+    pub(crate) static BEGUN: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 impl Draft {
     /// Begin the batch after `state`, with L1's next `entries`.
     pub fn new(env: &mut Env, state: &DeskState, entries: &[Entry]) -> Result<Self, String> {
+        #[cfg(test)]
+        BEGUN.set(BEGUN.get() + 1);
         let mut batch = Batch::new(env.inst, &state.ledger);
         batch.tick();
         let mut state = state.clone();

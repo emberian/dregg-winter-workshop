@@ -526,6 +526,8 @@ pub(super) struct Sequencer {
     /// How many drafts could not be proved since the start, and what still keeps something out of the next one.
     unprovable: u64,
     held_back: Option<HeldBack>,
+    /// A batch, and how many entries of L1's queue it takes: it has no room for one more.
+    takes_in: Option<(u64, usize)>,
     /// What a test has spoil a batch.
     #[cfg(test)]
     spoils: Option<fn(&PublicPart) -> bool>,
@@ -684,6 +686,7 @@ impl Sequencer {
             stuck: None,
             unprovable: 0,
             held_back: None,
+            takes_in: None,
             #[cfg(test)]
             spoils: None,
             made: None,
@@ -907,6 +910,9 @@ impl Sequencer {
         let bad = self.held_back.as_ref().filter(|u| u.seq == self.head.seq).and_then(|u| u.entry);
         let queue = c.l1.iter().flat_map(|l| &l.pending_deposits).filter(|d| d.index >= first && bad.is_none_or(|n| d.index < n)).take(MOST_DEPOSITS);
         let mut entries: Vec<Entry> = queue.enumerate().take_while(|(i, d)| d.index == first + *i as u64).map(|(_, d)| d.to_entry()).collect::<Result<_, _>>()?;
+        if let Some((_, n)) = self.takes_in.filter(|t| t.0 == self.head.seq) {
+            entries.truncate(n);
+        }
         let idle = self.waiting.is_empty() && self.blind.is_empty();
         if self.draft.as_ref().is_some_and(|d| !idle || d.deposits() >= entries.len()) {
             return Ok(());
@@ -929,9 +935,17 @@ impl Sequencer {
                     }
                     return Ok(());
                 }
-                // Fewer refunds fit a batch than it takes deposits.
                 Err(e) if entries.is_empty() => return Err(e),
-                Err(_) => drop(entries.pop()),
+                // Fewer fit a batch than wait, for as long as the queue is long. Each try runs the whole batch, and this is asked at every message: so how many fit is found by halves, once a batch. Whoever
+                // makes the queue long has this node work no more for it than that.
+                Err(e) => {
+                    let (n, _) = first_bad(entries.len(), e, |n| Draft::new(&mut c.env, &self.head, &entries[..n]).map(drop))?;
+                    entries.truncate(n);
+                    // What waits for a proof to be checked may fit when it has been.
+                    if !checked::pending() {
+                        self.takes_in = Some((self.head.seq, n));
+                    }
+                }
             }
         }
     }
@@ -2809,5 +2823,36 @@ mod tests {
         let Role::Sequencer(s) = &node.of else { panic!("a sequencer") };
         let public = PublicPart::from_bytes(&s.flight.as_ref().unwrap().p.public).unwrap();
         assert_eq!((public.deposits.len(), public.items.len()), (2, 2));
+    }
+
+    /// Somebody makes L1's queue five times as long as a batch takes. The draft has as many of its entries as there is room for, and that is found out once, however many messages come while it is open.
+    #[test]
+    fn a_long_queue_is_measured_once_a_batch() {
+        use crate::book::BEGUN;
+        let built = concat!(env!("CARGO_MANIFEST_DIR"), "/../../../dsig-v2/crates/solana-squared-sbf/target/deploy/solana_squared_sbf.so");
+        let so = std::fs::read(std::env::var_os("SOLANA_SQUARED_SBF_SO").unwrap_or_else(|| built.into())).expect("solana_squared_sbf.so");
+        let dir = tempfile::tempdir().unwrap();
+        let made = generate_cluster_configs(&KeygenOptions { max_seqs: 4, max_rounds: 1, ticket_bits: 0, pool: false, ..KeygenOptions::new(dir.path().join("net")) }).unwrap();
+        let l1 = bootstrap_l1(&made.manifest, &so, &made.keys_dir).unwrap();
+        for n in 1..=40u8 {
+            l1.deposit(1_000 + u64::from(n), &solana_key(&[9; 32]), None).unwrap();
+        }
+        let cfg = RoleConfig { wal_dir: dir.path().join("wal"), ..RoleConfig::load(&made.sequencer).unwrap() };
+        let mut node = NodeCore::open(&cfg, &made.manifest).unwrap();
+        // The room that a vault of proofs has.
+        node.common.env.room = Some(super::super::room("open").unwrap());
+        let seen = l1.observe_vault().unwrap();
+        let at = seen.genesis + 10 * seen.slot_len;
+        assert!(seen.pending_deposits.len() >= 40);
+        let before = BEGUN.get();
+        node.handle(NodeIn::L1Observed(seen)).unwrap();
+        for n in 0..50 {
+            node.handle(NodeIn::Tick { now_ms: n, l1_slot: at }).unwrap();
+        }
+        let Role::Sequencer(s) = &node.of else { panic!("a sequencer") };
+        let (has, runs) = (s.draft.as_ref().expect("a draft").deposits(), BEGUN.get() - before);
+        println!("{has} of 40 entries are in the draft, after {runs} runs");
+        assert_eq!(Some(has), s.takes_in.map(|t| t.1));
+        assert!((4..40).contains(&has) && runs <= 10, "{runs} runs for {has} entries");
     }
 }
