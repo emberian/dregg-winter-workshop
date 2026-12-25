@@ -58,10 +58,10 @@ def Signed.oneTime (key : Dg → Nat → Dg) (x : Signed) : Dg × Nat := (key x.
 /-- The key that a holder has in the instance `i` for the generation `g`, whose one-time key at place `j` has the ends `ends i g j`. -/
 def heldKey (H : Comp) (ends : Dg → Nat → Nat → List Dg) (i : Dg) (g : Nat) : Dg := keyOf H g (ends i g)
 
-/-- **One message a key.** Whoever keeps to the rule, and hashed the keys that it signed with (`made`), signs one message with each one-time key, whatever was lost on the way, tried again or never taken. Two
+/-- **One message a key.** Whoever signed one message a nonce in each instance (`once`), and hashed the keys that it signed with (`made`), signs one message with each one-time key, whatever was lost on the way, tried again or never taken. Two
 generations have two keys, for the number of the generation is in what a key is the digest of. The other outcomes are that the blocks hashed are `Broken`, or that the holder's secrets for two of its instances
 are the same: a wallet draws them from the vault's address and its own secret (`step/keys.rs`, `seed_in`), so two draws came to one. -/
-theorem one_message_a_key {ends : Dg → Nat → Nat → List Dg} {l : List Signed} (h : Signs l) (made : ∀ x ∈ l, x.nonce < 2 ^ 64 ∧ KeyIn H Q (x.nonce / 2 ^ keyDepth) (ends x.inst (x.nonce / 2 ^ keyDepth)))
+theorem one_message_a_key_once {ends : Dg → Nat → Nat → List Dg} {l : List Signed} (once : ∀ x ∈ l, ∀ y ∈ l, x.inst = y.inst → x.nonce = y.nonce → x = y) (made : ∀ x ∈ l, x.nonce < 2 ^ 64 ∧ KeyIn H Q (x.nonce / 2 ^ keyDepth) (ends x.inst (x.nonce / 2 ^ keyDepth)))
     {x y : Signed} (mx : x ∈ l) (my : y ∈ l) (same : x.oneTime (heldKey H ends) = y.oneTime (heldKey H ends)) :
     x.msg = y.msg ∨ Broken H Q ∨ (x.inst ≠ y.inst ∧ x.nonce = y.nonce ∧ ∀ j, j < 2 ^ keyDepth → ends x.inst (x.nonce / 2 ^ keyDepth) j = ends y.inst (x.nonce / 2 ^ keyDepth) j) := by
   by_cases nb : Broken H Q
@@ -77,8 +77,14 @@ theorem one_message_a_key {ends : Dg → Nat → Nat → List Dg} {l : List Sign
   rw [Nat.mul_div_cancel _ (Nat.two_pow_pos _), Nat.mul_div_cancel _ (Nat.two_pow_pos _)] at eg
   have en : x.nonce = y.nonce := by rw [← Nat.div_add_mod x.nonce (2 ^ keyDepth), ← Nat.div_add_mod y.nonce (2 ^ keyDepth), eg, ep]
   by_cases ei : x.inst = y.inst
-  · exact .inl (by rw [h.once x mx y my ei en])
+  · exact .inl (by rw [once x mx y my ei en])
   · exact .inr (.inr ⟨ei, en, fun j hj => by rw [(open_ j hj).2, eg]⟩)
+
+/-- The same of a holder that keeps to `Signs`. What is used of the rule is `Signs.once` alone: that a later signature is for a later nonce is what `the_next_is_taken` is for. -/
+theorem one_message_a_key {ends : Dg → Nat → Nat → List Dg} {l : List Signed} (h : Signs l) (made : ∀ x ∈ l, x.nonce < 2 ^ 64 ∧ KeyIn H Q (x.nonce / 2 ^ keyDepth) (ends x.inst (x.nonce / 2 ^ keyDepth)))
+    {x y : Signed} (mx : x ∈ l) (my : y ∈ l) (same : x.oneTime (heldKey H ends) = y.oneTime (heldKey H ends)) :
+    x.msg = y.msg ∨ Broken H Q ∨ (x.inst ≠ y.inst ∧ x.nonce = y.nonce ∧ ∀ j, j < 2 ^ keyDepth → ends x.inst (x.nonce / 2 ^ keyDepth) j = ends y.inst (x.nonce / 2 ^ keyDepth) j) :=
+  one_message_a_key_once h.once made mx my same
 
 /-- The blocks that are hashed for the keys that `l` was signed with, and no others. -/
 def keysAsked (H : Comp) (ends : Dg → Nat → Nat → List Dg) (l : List Signed) : Queries := l.flatMap fun x =>
