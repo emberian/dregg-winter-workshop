@@ -84,7 +84,7 @@ theorem record_model {a : Svm.Account} (h1 : a.lamports < 2 ^ 64) (h2 : a.data.s
 section
 variable {c : Course} {B : Svm.Pubkey → Svm.Account}
 
-theorem look_at (l : c.Clean) {i : Nat} {k : Svm.Pubkey} {a : Svm.Account} (hk : c.table.keys[i]? = some k) (ha : c.table.accounts[i]? = some a) : look c.table B k = a := by
+private theorem look_at (l : c.Clean) {i : Nat} {k : Svm.Pubkey} {a : Svm.Account} (hk : c.table.keys[i]? = some k) (ha : c.table.accounts[i]? = some a) : look c.table B k = a := by
   unfold look
   cases h : c.table.keys.findIdx? (· = k) with
   | none =>
