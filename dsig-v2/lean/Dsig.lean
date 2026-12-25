@@ -408,6 +408,7 @@ import Dsig.Crypto.RmfeBinExt320
 import Dsig.Crypto.AjtaiVerkleAndVolePsi
 import Dsig.Piop.LinearCapabilityChannel
 import Dsig.Prelude.ProbabilisticRelationalHoare
+import Dsig.Prelude.OracleComp
 import Dsig.Crypto.SecGatedRelease
 import Dsig.Compiler.DarkFbaMembraneEmit
 import Dsig.ConcreteSecurity.DagPcdQromUnionBound
