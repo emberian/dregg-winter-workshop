@@ -119,6 +119,11 @@ def slopExpect : List (String × String) :=
    ("opening_unique_of_no_pair", "shape[unlocated-collision]"),
    ("batch_settles", "inside AuditProbe.Slop.Opens of AuditProbe.Slop.Settles"),
    ("digest_unique", "shape[false-injectivity]"),
+   ("keys_apart", "shape[false-injectivity]"),
+   ("settles_some", "shape[chosen-collision]"),
+   ("settles_given", "-"),
+   ("opens_or_second", "which says only that some block has a second preimage"),
+   ("opens_either_second", "which says only that some block has a second preimage"),
    ("solvent_wit", "-"), ("isZero_wit", "-"), ("isOne_wit", "-"), ("encode_length", "-")]
 
 unsafe def selfTest : IO UInt32 := do

@@ -100,4 +100,24 @@ def CollisionFree (H : Block → BitVec 64) : Prop := ∀ x y, H x = H y → x =
 theorem digest_unique (H : Block → BitVec 64) (h : CollisionFree H) (x y : Block)
     (e : H x = H y) : x.lo = y.lo := by rw [h x y e]
 
+-- (14) a map of two arguments, 128 bits, to 8 bits assumed injective
+theorem keys_apart (key : Nat → Nat → BitVec 8) (apart : ∀ i g j e, key i g = key j e → i = j ∧ g = e) (i j : Nat)
+    (h : key i 0 = key j 0) : i = j := (apart i 0 j 0 h).1
+
+-- (15) a collision among blocks that the conclusion chooses; and the same, chosen as what was given
+def Clash (H : List Nat → Fin 7) (bs : List (List Nat)) : Prop := ∃ a ∈ bs, ∃ b ∈ bs, a ≠ b ∧ H a = H b
+theorem settles_some (H : List Nat → Fin 7) (n : Nat) : ∃ told : List (List Nat), told.length = n ∨ Clash H told :=
+  ⟨List.replicate n [], .inl (by simp)⟩
+theorem settles_given (H : List Nat → Fin 7) (l : List (List Nat)) : ∃ told, told = l ∧ (told.length = l.length ∨ Clash H told) :=
+  ⟨l, rfl, .inl rfl⟩
+
+-- (16) "or some block has a second preimage" inside a recursion, and a disjunction written without `Or`
+def Either (a b : Prop) : Prop := ∀ p : Prop, (a → p) → (b → p) → p
+def Absurd : Prop := Nat.zero = Nat.succ Nat.zero
+def Second (H : Nat → Nat → Nat) (l : List Nat) : Prop :=
+  List.rec (motive := fun _ => Prop) Absurd (fun x _ p => Either p (∃ a b, H x 0 = H a b ∧ (x = a → 0 = b → Absurd))) l
+theorem opens_or_second (H : Nat → Nat → Nat) (l : List Nat) (n : Nat) (h : l.length = n) : l.length = n ∨ Second H l := .inl h
+theorem opens_either_second (H : Nat → Nat → Nat) (l : List Nat) (n : Nat) (h : l.length = n) : Either (l.length = n) (Second H l) :=
+  fun _ f _ => f h
+
 end AuditProbe.Slop
