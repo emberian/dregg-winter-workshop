@@ -49,9 +49,8 @@ theorem keyRel_hashOnFrame {p : Svm.Program} {E : Svm.InvokeCtx → Svm.InvokeCt
 
 /-! ## trjitt's loop over the slices -/
 
-set_option quotPrecheck false
 local notation "sha256FeedSlices" =>
-  private_in% Trjitt.SvmSyscalls.handleMainnetSyscall sha256FeedSlices
+  Trjitt.SvmSyscalls.sha256FeedSlices
 
 theorem sha256FeedSlices_succ (cfg : AgaveConfig) (descs : ByteArray) (dOff k idx : Nat) (st : VmState)
     (sha : Sha256State) :

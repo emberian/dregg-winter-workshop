@@ -321,9 +321,8 @@ theorem consume_ok {st : VmState} {c : UInt64} (h : (c.toNat : Int) ≤ st.cu.to
 
 /-! ## The four calls -/
 
-set_option quotPrecheck false
 local notation "sha256FeedSlices" =>
-  private_in% Trjitt.SvmSyscalls.handleMainnetSyscall sha256FeedSlices
+  Trjitt.SvmSyscalls.sha256FeedSlices
 
 theorem logUnits_eq (c : SyscallCfg) (j : VmState) : solanaBuiltinSyscallHandler c sysLogUnits j =
     match consumeCu j 100 with

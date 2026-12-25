@@ -205,9 +205,8 @@ theorem logData_refines (hok : CfgOk cfg) (hgaps : c.vm.enableStackFrameGaps = c
 
 /-! ## The hash -/
 
-set_option quotPrecheck false in
 local notation "sha256FeedSlices" =>
-  private_in% Trjitt.SvmSyscalls.handleMainnetSyscall sha256FeedSlices
+  Trjitt.SvmSyscalls.sha256FeedSlices
 
 theorem sha256FeedSlices_succ (tcfg : Sbpf.AgaveConfig) (descs : ByteArray) (dOff k idx : Nat)
     (st : Sbpf.VmState) (sha : SvmSyscalls.Sha256State) :

@@ -300,9 +300,8 @@ theorem consumed {st s1 : VmState} {c : UInt64} (h : consumeCu st c = some s1) :
   obtain ⟨e1, hpos, e3⟩ := Decompile.Contract.consume_some h
   exact ⟨by omega, by rw [e1], e3⟩
 
-set_option quotPrecheck false
 local notation "sha256FeedSlices" =>
-  private_in% Trjitt.SvmSyscalls.handleMainnetSyscall sha256FeedSlices
+  Trjitt.SvmSyscalls.sha256FeedSlices
 
 /-- trjitt's loop over the slices stops with a fault, never with success. -/
 theorem feed_err {cfg : AgaveConfig} {descs : ByteArray} {dOff : Nat} :
