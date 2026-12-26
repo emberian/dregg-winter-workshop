@@ -1,0 +1,439 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//! One LiteSVM bank through exchange, conviction, handover, forced progress and wind-out.
+//! As in the quorum test, the registered batch circuit checks the handover schedule.
+//! The pool book and quorum approvals are checked alongside it. Both escape proofs
+//! are checked in full on the bank, without installing any receipt as account data.
+use super::*;
+use crate::anchor::batch_seal;
+use crate::config::L1ExecutionKind;
+use crate::core::{NodeCore, NodeEffect, NodeIn};
+use crate::wire::{PeerId, RpcRequest, WireMsg};
+use dreggference_wire::pool5::DrgPool5Note;
+use dsig_solana_wire::ledger_run::bytes;
+use ed25519_dalek::Signer as _;
+use panzk_zkvm::solana_squared::{
+    fission::{self, Ask, Pool, PoolKey, Rate, Terms},
+    flow_curve::{FlowOrderSpec, FlowSide},
+    flow_keeper::{FlowClear, FlowLadder, FlowPayee, GRAINS, KeeperFillCap},
+    frozen_escape::{self as frozen, EscapeItem, Pins},
+    shielded_amm::{Opening, Shielded},
+    shielded_note::{Owned, ShieldedKey, WayOut, note_asset, owner_of},
+    slot_encrypt::{L1EpochPublicKey, combine_l1_inbox_opening, partial_decrypt_l1_inbox_entry, seal_l1_epoch_envelope},
+    step::{self, Batch, Ledger, short},
+};
+use solana_signer::Signer as _;
+use std::path::Path;
+use std::sync::Arc;
+
+const ESCAPE: Address = [0x5e; 32];
+const NOTES: Root = [5, 6, 7, 8];
+const TOKEN_ID: u64 = 7;
+const NOTE: u64 = 1_500_000;
+const LEG: u64 = 512 * 7_000;
+const PORT: u64 = NOTE + LEG;
+const ANN: Address = [0xb1; 32];
+const BOB: Address = [0xb2; 32];
+
+fn tokens(l: &InMemoryLiteSvmL1, at: Pubkey) -> u64 {
+    u64_at(&l.account(&at).unwrap().unwrap().data, 64).unwrap()
+}
+
+fn convict(l: &InMemoryLiteSvmL1, m: &NetworkManifest, cfg: &RoleConfig, keys: &Path) {
+    let key = load_ed25519_signing_key(keys.join("committee-4.ed25519.key")).unwrap();
+    let voter = key.verifying_key().to_bytes();
+    let finder = load_solana_keypair(cfg.payer_key_file.as_ref().unwrap()).unwrap();
+    let watcher = InMemoryLiteSvmL1::new(l.rpc.clone(), m, Some(Arc::new(finder)), None).unwrap();
+    let was = watcher.observe_vault().unwrap();
+    let msg = |data: &[u8]| {
+        let seal = batch_seal(&l.vault_address, was.seq, data).unwrap();
+        let msg = WireMsg::anchor_signed(&seal, &[(voter, key.sign(&seal.to_bytes()).to_bytes())]);
+        NodeIn::ClientRpc { req_id: 1, req: RpcRequest::PeerMessage { from: PeerId::Producer(1), msg } }
+    };
+    let actions = |effects: Vec<NodeEffect>| effects.into_iter().filter_map(|e| match e {
+        NodeEffect::SubmitL1(a) => Some(a),
+        _ => None,
+    }).collect::<Vec<_>>();
+    let mut tower = NodeCore::open(cfg, m).unwrap();
+    assert!(actions(tower.handle(NodeIn::L1Observed(was.clone())).unwrap()).is_empty());
+    assert!(actions(tower.handle(msg(b"A")).unwrap()).is_empty());
+    let found = actions(tower.handle(msg(b"B")).unwrap());
+    assert!(matches!(found.as_slice(), [L1Action::Slash { staker, evidence: Evidence::DoubleSeal(_) }] if *staker == voter));
+    drop(tower);
+    // Lose every in-flight message. The watchtower must submit from its WAL.
+    let mut tower = NodeCore::open(cfg, m).unwrap();
+    let replay = actions(tower.handle(NodeIn::L1Observed(was.clone())).unwrap());
+    assert!(matches!(replay.as_slice(), [L1Action::Slash { staker, evidence: Evidence::DoubleSeal(_) }] if *staker == voter));
+    let head = l.head().unwrap();
+    watcher.execute_action(&replay[0]).unwrap();
+    let now = watcher.observe_vault().unwrap();
+    let bond = 3 * m.min_bond;
+    assert_eq!((was.staked, now.staked), (25 * m.min_bond, 22 * m.min_bond));
+    assert_eq!(tokens(l, m.bond_account().unwrap().into()), now.staked);
+    assert_eq!(now.finder_dregg - was.finder_dregg, bond / 10);
+    assert_eq!(was.dregg_supply - now.dregg_supply, bond - bond / 10);
+    let p = m.custody.as_ref().unwrap();
+    let pool = p.pool(&l.vault_address, &m.dregg_mint().unwrap());
+    let at = Pubkey::find_program_address(&[b"SSQSTAKR", pool.as_ref(), &voter], &p.stake.into()).0;
+    let record = vault::StakerRecordV3::from_bytes(&l.account(&at).unwrap().unwrap().data).unwrap();
+    assert!(record.convicted && record.bonded_amount == 0 && record.unbonding_amount == 0);
+    assert!(watcher.execute_action(&found[0]).unwrap_err().contains("taken before"));
+    assert_eq!(watcher.observe_vault().unwrap(), now);
+    assert_eq!(l.head().unwrap(), head);
+    tower.handle(NodeIn::L1Observed(now)).unwrap();
+    assert_eq!(tower.anchor_roster().seats[4].stake, 0);
+}
+
+struct Frozen {
+    notes: Shielded,
+    note: Owned,
+    sell: KeeperFillCap,
+    state: Address,
+    opening: Vec<u8>,
+}
+
+fn secret(n: u8) -> (Address, Address) {
+    ([n; 32], [n ^ 0xff; 32])
+}
+
+// A single shielded account in the last batch. Its port covers one note
+// and one still-pending seller's money leg, to the last lamport.
+fn last_batch(pins: &Pins) -> Frozen {
+    let pool = [4; 4];
+    let key = ShieldedKey {
+        asset: TOKEN_ID, pool: wide(&pool), slack: [4096; 2], floor: 1_000, epoch_slots: 2,
+        out: Some(WayOut::by(pins.verifier, pins.tier)),
+    };
+    let owner = |n| owner_of(&secret(n).0, &secret(n).1);
+    let note = Owned {
+        note: DrgPool5Note::standard(note_asset(NATIVE), NOTE, owner(1), [1; 24]),
+        key: secret(1).0, guard: secret(1).1,
+    };
+    let mut notes = Shielded::new(key, pins.instance, NOTES, 0)
+        .shield(vec![note.note], 0, Opening { exits: vec![], keys: vec![] }, 1).unwrap().after;
+    let ladder = FlowLadder { base: 1_000, step: 100, size: 4_096 };
+    let spec = FlowOrderSpec { side: FlowSide::Sell, lot_qty: 2, limit_tick: 50 };
+    let collateral_per_lot = ladder.collateral(spec.side, spec.limit_tick).unwrap();
+    let sell = KeeperFillCap {
+        venue_id: bytes(&pool), spec, collateral_per_lot, amount: 2 * collateral_per_lot + 5,
+        owner: owner(12), salt: [10; 24],
+        to: FlowPayee { money_owner: owner(10), goods_owner: owner(11), salt: [72; 24] },
+    };
+    let escrow = sell.escrow(&note_asset(NATIVE), &note_asset(TOKEN_ID)).commitment();
+    let clear = FlowClear::new(&ladder, 60, 100, GRAINS).unwrap();
+    notes.restore_pending(BTreeMap::from([(escrow, clear)]));
+    // Use the same account encoding, root and path as the ledger that restores a snapshot.
+    let account = step::account(&short(&notes.key.digest()), &notes.commitment());
+    let mut genesis = Ledger::genesis(vec![(NOTES, account)], &[]).unwrap();
+    genesis.inbox = 4;
+    genesis.slot = 3;
+    let mut batch = Batch::new(pins.instance, &genesis);
+    batch.deposit(NOTES, PORT).unwrap();
+    let last = Ledger::from_snapshot_bytes(&batch.ledger().to_snapshot_bytes()).unwrap();
+    assert_eq!((last.inbox, last.vault, last.root()), (5, PORT, batch.ledger().root()));
+    // Ledger::escape prefixes the account opening with the selector of its recipient.
+    let opening = last.escape(&NOTES, 0).unwrap()[1..].to_vec();
+    Frozen { notes, note, sell, state: bytes(&last.root()), opening }
+}
+
+fn take(l: &InMemoryLiteSvmL1, f: &Frozen, pins: &Pins, item: EscapeItem, salt: u64) {
+    let payer = l.payer().unwrap();
+    let run = Pubkey::find_program_address(&[frozen::RUN_SEED, payer.pubkey().as_ref(), &salt.to_le_bytes()], &ESCAPE.into()).0;
+    let send = |accounts, data| l.send(&[Instruction { program_id: ESCAPE.into(), accounts, data }], &[payer], HEAVY_UNITS);
+    let h = l.head().unwrap();
+    assert!(h.frozen && h.state == f.state && h.consumed == 5);
+    let begun = f.notes.escape_begun(&item, &l.vault_address, &h.state, h.consumed, pins, &f.opening);
+    let pieces = f.notes.escape_items(&item).unwrap();
+    let expected = item.statement(&l.vault_address, &h.state);
+    let root = item.proof.statements_root;
+    let stage = l.check_proof(&l1_shown::SlabCheck { verifier: pins.verifier, proof: item.proof }).unwrap();
+    let open = [&[frozen::OPEN][..], &salt.to_le_bytes(), &begun].concat();
+    send(vec![signer(payer), rw(run), ro(SYSTEM)], open).unwrap();
+    for piece in pieces {
+        if piece.len() <= 3_000 {
+            send(vec![signer(payer), rw(run)], [&[frozen::ITEMS, 0][..], &piece].concat()).unwrap();
+        } else {
+            let data = [&[frozen::ITEMS, 1][..], &0u32.to_le_bytes(), &(piece.len() as u32).to_le_bytes()].concat();
+            l.with_written(&piece, |at| send(vec![signer(payer), rw(run), ro(at)], data)).unwrap();
+        }
+    }
+    send(vec![signer(payer), rw(run), ro(pins.verifier.into()), rw(stage)], vec![frozen::CERTIFY]).unwrap();
+    let receipt = l.account(&run).unwrap().unwrap();
+    assert_eq!(receipt.owner, ESCAPE);
+    assert_eq!(receipt.data[..vault::VERIFIED_RECEIPT_V3_MIN_LEN],
+        expected.to_verified_receipt(&pins.circuit_id(), stage.as_array(), &root, payer.pubkey().as_array()));
+    let before = l.balance(&item.to).unwrap();
+    l.escape_frozen(run.to_bytes(), None).unwrap();
+    assert!(l.escape_frozen(run.to_bytes(), None).is_err());
+    assert_eq!(l.balance(&item.to).unwrap() - before, item.amount);
+    assert_eq!(l.head().unwrap().reserve, h.reserve - item.amount);
+    send(vec![signer(payer), rw(run), rw(payer.pubkey())], vec![frozen::CLOSE]).unwrap();
+}
+
+fn envelope(l: &InMemoryLiteSvmL1, pk: &L1EpochPublicKey, seats: &mut [L1EpochSeatShare], msg: &[u8], nonce: u8) -> Vec<u8> {
+    let vault = &l.vault_address;
+    let seq = l.head().unwrap().total;
+    let e = seal_l1_epoch_envelope(pk, vault, msg, &[nonce; 32]).unwrap();
+    l.seal_envelope(0, &e.envelope_hash(), &e.to_bytes(), None).unwrap();
+    let shares: Vec<_> = seats.iter_mut().map(|s| {
+        let hints = s.remaining_hints();
+        let final_entry = l.record_finalized_epoch(seq, s).unwrap();
+        assert_eq!(final_entry, e);
+        assert_eq!(l.record_finalized_epoch(seq, s).unwrap(), e);
+        assert_eq!(s.remaining_hints() + 1, hints);
+        partial_decrypt_l1_inbox_entry(s, vault, seq, &final_entry).unwrap()
+    }).collect();
+    let opened = combine_l1_inbox_opening(pk, vault, seq, &e, &shares).unwrap();
+    assert_eq!(opened, msg);
+    opened.to_vec()
+}
+
+fn open_crossing(l: &InMemoryLiteSvmL1, program: Address, keys: &Path) {
+    l.rpc.add_program(&program, &vault_program::crossing_of(None).unwrap().expect("emit solift/crossing")).unwrap();
+    let authority = load_solana_keypair(keys.join("authority.key")).unwrap();
+    let ticket = Pubkey::find_program_address(&[crossing::TICKET_SEED, &l.vault_address], &program.into()).0;
+    let accounts = vec![signer(&authority), ro(l.vault()), rw(ticket), ro(SYSTEM), ro(TOKEN)];
+    let ix = Instruction { program_id: program.into(), accounts, data: vec![crossing::OPEN] };
+    l.send(&[ix], &[&authority], HEAVY_UNITS).unwrap();
+    let a = l.account(&ticket).unwrap().unwrap();
+    assert_eq!((a.owner, u64_at(&a.data, 36).unwrap()), (TOKEN.to_bytes(), 0));
+}
+
+#[test]
+#[ignore = "heavy custody lifecycle, run by ssq-matrix with the emitted SBF programs"]
+fn exchange_conviction_handover_halt_and_wind_out() {
+    let dir = tempfile::tempdir().unwrap();
+    let made = generate_cluster_configs(&KeygenOptions {
+        drawn: Some([0x37; 32]), pool: false, custody: true, producers: vec![7, 6, 5, 4, 3], seats: 25,
+        execution: L1ExecutionKind::in_room(format!("open:{}", hex::encode([7; 32]))),
+        max_rounds: 1, max_seqs: 2, ticket_bits: 0, tickets: 0, relays: Some(0),
+        ..KeygenOptions::new(dir.path().join("net"))
+    }).unwrap();
+    let mut manifest = made.manifest;
+    let keys = &made.keys_dir;
+    let inst = manifest.step_chain().unwrap().instance();
+    let pins = Pins { instance: inst, verifier: [98; 32], tier: 1 };
+    let quorum = manifest.step_quorum().unwrap().unwrap();
+    assert_eq!((quorum.members.iter().map(|x| x.1).sum::<u64>(), quorum.threshold), (25, 17));
+    let files: Vec<_> = made.committee.iter().map(|c| RoleConfig::load(c).unwrap().step_key_file.unwrap()).collect();
+    let seats = || files.iter().take(4).map(|f| SeatKeys::open(f, &inst).unwrap()).collect::<Vec<_>>();
+    let next = Quorum::by_stake(seats().iter_mut().map(|s| s.vk(1)).collect(), &[7, 6, 5, 4]).unwrap();
+    let (pk, mut old) = L1EpochPublicKey::deal(0, 17, &[7, 6, 5, 4, 3], &[0xa1; 32]).unwrap();
+    let (new_pk, mut new) = L1EpochPublicKey::deal(1, 15, &[7, 6, 5, 4], &[0xa2; 32]).unwrap();
+    let rotation = Rotation { committee: next.root(), epoch_key_hash: new_pk.key_hash() };
+    assert_eq!(rotation.commitment(), HostKeccak256.keccak256_slices(&[b"SSQROT01", &next.root(), &new_pk.key_hash()]));
+    let mut circuit = handover_circuit(rotation.commitment());
+    // Shift the schedule to inbox cursors 3,4,5. Only the middle batch rotates.
+    let [a, b, c] = [3, 4, 5].map(|i| Ext3([i, 0, 0]));
+    circuit.0[2][4 * (2 * 30 + 1) + 1] = a + c;
+    circuit.0[2][1] = (a + b) * (b + c);
+    circuit.0[3][1] = a * c;
+    manifest.lease_slots = 5;
+    manifest.wind_slots = 120;
+    let cross = [0x6f; 32];
+    let p = manifest.custody.as_mut().unwrap();
+    p.force_window = 20;
+    p.crossing = Some(cross);
+    p.batch_circuit = circuit.key_id(|b| Sha256::digest(b).into());
+    p.escape_verifier = Some(ESCAPE);
+    p.escape_circuit = pins.circuit_id();
+    p.epoch_key_hash = pk.key_hash();
+    let m = &manifest;
+    let vault = m.vault_address().unwrap();
+    let mint = m.dregg_mint().unwrap();
+    let verifier = vault_program::decider_of(None).unwrap().expect("emit solift/decider");
+    let boot = || bootstrap_l1_with_verifier(m, vault_program::LEAN, keys, Some(&verifier)).unwrap();
+    let l = boot();
+    let initialized = l.head().unwrap();
+    assert_eq!((initialized.lag, initialized.force, initialized.wind), (5, 20, 120));
+    let rent = l.balance(&vault).unwrap();
+    let trader = |bank: &InMemoryLiteSvmL1| {
+        let owner = load_solana_keypair(keys.join("producer-1.key")).unwrap();
+        InMemoryLiteSvmL1::new(bank.rpc.clone(), m, Some(Arc::new(owner)), None).unwrap()
+    };
+    let user = trader(&l);
+    let who = user.payer().unwrap().pubkey().to_bytes();
+    let source = associated_token_address(&who, &mint);
+    let reserve = l.token(&mint).unwrap().reserve;
+    let stock = tokens(&l, source.into());
+    let check = |sol, spl| {
+        assert_eq!(l.head().unwrap().reserve, sol);
+        assert_eq!(l.balance(&vault).unwrap(), rent + sol);
+        assert_eq!(tokens(&l, reserve), spl);
+    };
+    open_crossing(&l, cross, keys);
+    l.rpc.add_program(&pins.verifier, &std::fs::read(std::env::var_os("DSIG_SOLANA_SBF_SO").unwrap()).unwrap()).unwrap();
+    for a in [ANN, BOB] {
+        l.airdrop(&a, 2_000_000).unwrap();
+    }
+    let fund = |u: &InMemoryLiteSvmL1| {
+        u.enqueue(Kind::Deposit, who, 22_000_000, None, &[], None).unwrap();
+        u.enqueue(Kind::Deposit, who, 22_000, None, &[], Some((mint, source))).unwrap();
+    };
+    fund(&user);
+    check(22_000_000, 22_000);
+    // A confirmed branch disappears before its third record finalizes.
+    let fork = boot();
+    fund(&trader(&fork));
+    assert_eq!(fork.head().unwrap().tip, l.head().unwrap().tip);
+    let lost = seal_l1_epoch_envelope(&pk, &vault, b"obsolete", &[0x27; 32]).unwrap();
+    fork.seal_envelope(0, &lost.envelope_hash(), &lost.to_bytes(), None).unwrap();
+    assert_eq!(fork.inbox_record(2).unwrap().payload, lost.to_bytes());
+    let hints = old[0].remaining_hints();
+    assert!(l.record_finalized_epoch(2, &mut old[0]).is_err());
+    assert_eq!(old[0].remaining_hints(), hints);
+    let orders = [2_000_000u64, 2_000].map(u64::to_le_bytes).concat();
+    let opened = envelope(&l, &pk, &mut old, &orders, 0x28);
+    assert_ne!(l.head().unwrap().tip, fork.head().unwrap().tip);
+    drop(fork);
+    let pool = Pool { lamports: 20_000_000, tokens: 20_000, fees: 0, withheld: 0 };
+    let terms = Terms { fee: Rate { parts: 30, cap: 10_000 }, transfer: Rate { parts: 0, cap: 0 } };
+    let asks = [false, true].map(|sell| Ask { sell, amount: u64_at(&opened, 8 * sell as usize).unwrap(), least: 1 });
+    let (out, _) = fission::run(&PoolKey { terms, asset: TOKEN_ID }, &pool, &asks).unwrap();
+    assert_eq!(out.paid.len(), 2);
+    assert!(out.paid.iter().all(|paid| *paid > 0));
+    let [sol, spl] = out.after.holds();
+    assert_eq!((sol + out.paid[1], spl + out.paid[0]), (22_000_000, 22_000));
+
+    let settle = |to: u64, post: Address, exits: &[ExitLeaf], change: Option<Rotation>| {
+        let before = l.head().unwrap();
+        let frame = if to == 5 {
+            assert!(before.can_self_propose());
+            let frame = l.settlement_frame(post, exits, to, None).unwrap();
+            assert_eq!(frame.statement.proved_committee_root, [0; 32]);
+            frame
+        } else {
+            assert_eq!(before.committee, quorum.root());
+            let frame = l.frame_to_sign(&before, post, exits, to, change).unwrap();
+            let nonce = nonce_of(&m.vault_shares(), before.batch, 0).unwrap();
+            // Publish the actual prefix, including the envelope and both successor names.
+            let deposits = (before.consumed..to).map(|i| {
+                let entry = l.inbox_record(i).unwrap().wire().to_entry().unwrap();
+                hex::encode(entry.to_bytes())
+            }).collect();
+            let public = PublicPart {
+                slot: before.batch + 1, inbox: before.consumed, deposits, prices: [1, 1, 1_000],
+                rotation: change, ..PublicPart::default()
+            };
+            let seal = batch_seal(&vault, before.batch, &public.to_bytes()).unwrap();
+            let word = settlement_word(&frame.statement, &seal.zoda_da_root, nonce, &inst);
+            let votes = seats().iter_mut().enumerate().map(|(i, seat)| (i as u32, seat.sign(nonce, &word).unwrap())).collect();
+            quorum.approval(&votes, nonce).unwrap().check(&before.committee, &word).unwrap();
+            frame
+        };
+        let mut witness = [Ext3::ZERO; 32];
+        if change.is_some() {
+            witness[0] = Ext3::ONE;
+        }
+        let proof = l.prove_decider_settlement(&frame, &circuit, &witness).unwrap();
+        let receipt = l.verify_external(&proof, vault::VERIFIED_RECEIPT_V3_MIN_LEN, false).unwrap();
+        if to == 5 {
+            user.execute_action(&L1Action::SettlePending).unwrap();
+        } else {
+            l.settle_receipt(receipt, &frame).unwrap();
+        }
+        assert!(l.settle_receipt(receipt, &frame).is_err());
+        l.close_receipt(receipt).unwrap();
+        for i in before.consumed..to {
+            l.close_consumed(i).unwrap();
+        }
+        let after = l.head().unwrap();
+        assert_eq!((after.batch, after.consumed, after.state), (before.batch + 1, to, post));
+        assert_eq!(after.last_inbox_progress_slot, after.last_settle);
+        after
+    };
+    let payment = ExitLeaf { amount: out.paid[1], recipient: who, decimals: 0, mint: [0; 32], call_hash: [0; 32] };
+    let goods = ExitLeaf { amount: out.paid[0], mint, decimals: u64::from(l.token(&mint).unwrap().decimals), ..payment };
+    let exits = [payment, goods];
+    let after = settle(3, bytes(&out.after.commitment()), &exits, None);
+    assert_eq!((after.epoch, after.epoch_key_hash), (0, pk.key_hash()));
+    let had = l.balance(&who).unwrap();
+    l.claim_exit(0, &exits, 0, None).unwrap();
+    l.claim_exit(0, &exits, 1, Some(source)).unwrap();
+    assert_eq!(l.balance(&who).unwrap() - had, payment.amount);
+    assert_eq!(tokens(&l, source.into()), stock - spl);
+    check(sol, spl);
+    convict(&l, m, &RoleConfig::load(&made.watchtower).unwrap(), keys);
+    check(sol, spl);
+
+    // The remaining signers name both successors. Withdraw the rest of the
+    // traded SPL mint and send all but the private port via the trampoline.
+    l.enqueue(Kind::Public, who, 0, None, &rotation.commitment(), None).unwrap();
+    let from = [0x33; 32];
+    let tramp = m.trampoline_program_id().unwrap().unwrap();
+    let caller = Pubkey::find_program_address(&[vault::CALLER_SEED, &vault, &from], &tramp.into()).0;
+    l.airdrop(caller.as_array(), 2_000_000).unwrap();
+    let amount = sol.checked_sub(PORT).unwrap();
+    let call = [&[0u8; 32][..], &[0, 2], caller.as_ref(), &[1], &who, &[1], &2u32.to_le_bytes(), &amount.to_le_bytes()].concat();
+    let exits = [
+        ExitLeaf { amount: spl, ..goods },
+        ExitLeaf { recipient: caller.to_bytes(), call_hash: bytes(&vault::call_digest(&from, &call)), amount, ..payment },
+    ];
+    let handed = settle(4, rotation.commitment(), &exits, Some(rotation));
+    assert_eq!((handed.epoch, handed.committee, handed.epoch_key_hash), (1, next.root(), new_pk.key_hash()));
+    let had = l.balance(&who).unwrap();
+    l.claim_exit(1, &exits, 0, Some(source)).unwrap();
+    l.invoke_exit(1, &exits, 1, &from, &call, [0; 32], vec![rw(caller), rw(who.into())]).unwrap();
+    assert_eq!(l.balance(&who).unwrap() - had, amount);
+    assert_eq!(l.balance(caller.as_array()).unwrap(), 2_000_000);
+    assert_eq!(tokens(&l, source.into()), stock);
+    assert!(l.unclaimed(1, 2).unwrap().is_empty());
+    check(PORT, 0);
+
+    let f = last_batch(&pins);
+    envelope(&l, &new_pk, &mut new, &f.state, 0x29);
+    l.warp_slots(handed.force).unwrap();
+    assert!(!l.head().unwrap().can_self_propose());
+    assert_eq!(user.execute_action(&L1Action::SettlePending).unwrap(), 0);
+    l.warp_slots(1).unwrap();
+    let forced = settle(5, f.state, &[], None);
+    assert_eq!((forced.epoch, forced.committee, forced.epoch_key_hash), (1, next.root(), new_pk.key_hash()));
+    assert!(!forced.can_self_propose());
+    check(PORT, 0);
+
+    user.enqueue(Kind::Deposit, who, 4_000_000, Some(who), &[], None).unwrap();
+    user.enqueue(Kind::Deposit, who, 500, Some(who), &[], Some((mint, source))).unwrap();
+    check(PORT + 4_000_000, 500);
+    let rents = [5, 6].map(|seq| l.account(&l.record(INBOX, seq)).unwrap().unwrap().lamports);
+    l.warp_slots(forced.wind).unwrap();
+    assert!(l.reclaim(5, None).is_err());
+    l.warp_slots(1).unwrap();
+    assert!(!l.head().unwrap().frozen);
+    let had = l.balance(&who).unwrap();
+    l.reclaim(5, None).unwrap();
+    assert_eq!(l.balance(&who).unwrap() - had, 4_000_000 + rents[0]);
+    let frozen = l.head().unwrap();
+    assert!(frozen.frozen && !frozen.can_self_propose());
+    assert!(l.reclaim(5, None).is_err());
+    assert!(l.reclaim(4, None).is_err());
+    check(PORT, 500);
+    l.reclaim(6, Some(source)).unwrap();
+    assert!(l.reclaim(6, Some(source)).is_err());
+    assert_eq!(l.balance(&who).unwrap() - had, 4_000_000 + rents[0] + rents[1]);
+    assert_eq!(tokens(&l, source.into()), stock);
+    check(PORT, 0);
+    let note = f.notes.escape_note(&f.note, &ANN, pins.tier, [7; 32]).unwrap();
+    assert_eq!(note.amount, NOTE);
+    take(&l, &f, &pins, note, 1);
+    check(LEG, 0);
+    let (key, guard) = secret(10);
+    let leg = f.notes.escape_leg(&f.sell, (&key, &guard), &BOB, pins.tier, [8; 32]).unwrap();
+    assert_eq!(leg.amount, LEG);
+    take(&l, &f, &pins, leg, 2);
+    assert_eq!((l.balance(&ANN).unwrap(), l.balance(&BOB).unwrap()), (2_000_000 + NOTE, 2_000_000 + LEG));
+    check(0, 0);
+    // Count completed instructions on every emitted program, including the two
+    // owner proofs and the single conviction recovered from the watchtower WAL.
+    let count = |program: &Address, op| l.rpc.spent(program).iter().flat_map(|t| &t.ops).filter(|(code, _)| *code == op).count();
+    assert_eq!(count(&cross, crossing::OPEN), 1);
+    assert_eq!(count(&tramp, vault::TRAMPOLINE_OP), 1);
+    assert_eq!(count(&m.custody.as_ref().unwrap().stake, vault::OP_STAKE_SLASH_EQUIVOCATION), 1);
+    assert_eq!(count(&ESCAPE, frozen::CERTIFY), 2);
+    let spent = l.rpc.spent(&l.program_id);
+    let calls = |op| spent.iter().flat_map(|t| &t.ops).filter(|(code, _)| *code == op).count();
+    assert_eq!(calls(vault::OP_SETTLE), 3);
+    assert_eq!(calls(vault::OP_RECLAIM_UNCONSUMED_INBOX), 2);
+    assert_eq!(calls(vault::OP_ESCAPE_FROZEN), 2);
+    let units = spent.iter().map(|t| t.units).sum::<u64>();
+    let fees = spent.iter().map(|t| t.fee).sum::<u64>();
+    println!("{} successful bank transactions, {units} CU, {fees} lamports in fees, vault rent {rent}, zero reserves", spent.len());
+}

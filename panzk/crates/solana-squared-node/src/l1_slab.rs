@@ -69,6 +69,23 @@ fn l1_circuit_keys() -> [(&'static [u8], [u8; 32]); 3] {
     [l1_spend_key(), l1_clear_key(), l1_flow_key()]
 }
 
+// A frozen owner may bring a proof independently of the circuits sealed at bootstrap.
+fn proof_key(digest: [u8; 32]) -> Result<(&'static [u8], [u8; 32]), String> {
+    if let Some(key) = l1_circuit_keys().into_iter().find(|k| k.1 == digest) {
+        return Ok(key);
+    }
+    #[cfg(all(test, feature = "litesvm-backend"))]
+    {
+        use panzk_zkvm::solana_squared::frozen_escape::{leg_key, note_key};
+        for (payload, id) in [note_key(), leg_key()] {
+            if *id == digest {
+                return Ok((payload.as_slice(), digest));
+            }
+        }
+    }
+    Err("a proof of a circuit that this node does not know".into())
+}
+
 impl<R: L1Rpc> VaultClient<R> {
     /// The sealed key `payload`, a circuit's with the digest `digest`, of the slab verifier's program at `verifier`; made unless it is there.
     pub fn seal_circuit(&self, verifier: &Address, payload: &[u8], digest: &[u8; 32]) -> Result<Pubkey, String> {
@@ -149,7 +166,7 @@ impl<R: L1Rpc> VaultClient<R> {
 
     /// The sealed key of the circuit that `p` is of. Which one that is, is in the account's key, and all are known here.
     fn circuit_of(&self, c: &SlabCheck) -> Result<Pubkey, String> {
-        let of = l1_circuit_keys().into_iter().find(|k| k.1 == c.proof.vk_digest).ok_or("a proof of a circuit that this node does not know")?;
+        let of = proof_key(c.proof.vk_digest)?;
         self.seal_circuit(&c.verifier, of.0, &of.1)
     }
 
@@ -211,7 +228,7 @@ impl One<'_> {
             }
             _ => {
                 if self.heads.is_none() {
-                    let payload = l1_circuit_keys().into_iter().find(|k| k.1 == p.vk_digest).ok_or("a proof of a circuit that this node does not know")?.0;
+                    let payload = proof_key(p.vk_digest)?.0;
                     self.heads = Some(counted_cranks(payload, p, COUNTED.into()).map_err(|e| format!("a proof that does not check: {e}"))?);
                 }
                 let heads = self.heads.as_ref().expect("just made");

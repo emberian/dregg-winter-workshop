@@ -135,3 +135,6 @@ fn the_seats_hand_the_vault_to_their_next_keys() {
         state = batch.after;
     }
 }
+
+#[path = "l1_custody_soak.rs"]
+mod custody_soak;
