@@ -315,3 +315,4 @@ impl Reader {
 
 pub mod active;
 pub mod committee;
+pub mod compact;

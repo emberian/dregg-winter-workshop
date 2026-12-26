@@ -1375,3 +1375,55 @@ mod tests {
         ));
     }
 }
+
+impl ToprfSeat {
+    /// For offline distribution over a confidential channel. Never publish these
+    /// bytes with the public parameters. Each node receives just its own subsets.
+    pub fn export_private(&self) -> Zeroizing<Vec<u8>> {
+        let mut out = Zeroizing::new(self.seat_id.to_le_bytes().to_vec());
+        out.extend(self.epoch.to_le_bytes());
+        for s in &self.subshares {
+            out.extend(s.subset_mask.to_le_bytes());
+            for p in [&s.k0, &s.k1, &s.e_vk] {
+                out.extend(p.iter().map(|x| *x as i8 as u8));
+            }
+        }
+        out
+    }
+
+    /// Check a provisioned seat against independently pinned public parameters.
+    pub fn from_private(public: &ToprfPublicParams, mut input: &[u8]) -> Option<Self> {
+        fn take<const N: usize>(b: &mut &[u8]) -> Option<[u8; N]> {
+            let (head, rest) = b.split_first_chunk()?;
+            *b = rest;
+            Some(*head)
+        }
+        fn short(b: &mut &[u8]) -> Option<Zeroizing<[i64; TOPRF_RING_D]>> {
+            let (head, rest) = b.split_first_chunk::<TOPRF_RING_D>()?;
+            *b = rest;
+            let mut out = Zeroizing::new([0; TOPRF_RING_D]);
+            for (dst, &x) in out.iter_mut().zip(head) {
+                *dst = x as i8 as i64;
+                if dst.abs() > CBD_ETA_SHORT as i64 { return None; }
+            }
+            Some(out)
+        }
+        let seat_id = u16::from_le_bytes(take(&mut input)?);
+        let epoch = u64::from_le_bytes(take(&mut input)?);
+        if seat_id >= public.total_seats || seat_id as usize >= TOPRF_MAX_SEATS || epoch != public.epoch {
+            return None;
+        }
+        let mut subshares = Vec::new();
+        for &(subset_mask, ref expected) in &public.subshare_vks {
+            if subset_mask & (1 << seat_id) == 0 { continue; }
+            if u16::from_le_bytes(take(&mut input)?) != subset_mask { return None; }
+            let (k0, k1, e_vk) = (short(&mut input)?, short(&mut input)?, short(&mut input)?);
+            let actual = public.crs_a0.mul(&RingPoly256::from_signed(&k0))
+                .add(&public.crs_a1.mul(&RingPoly256::from_signed(&k1)))
+                .add(&RingPoly256::from_signed(&e_vk));
+            if &actual != expected { return None; }
+            subshares.push(SecretSubShare { subset_mask, k0, k1, e_vk });
+        }
+        (input.is_empty() && !subshares.is_empty()).then_some(Self { seat_id, epoch, subshares })
+    }
+}
