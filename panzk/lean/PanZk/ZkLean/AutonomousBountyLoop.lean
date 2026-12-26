@@ -61,7 +61,8 @@ def Brain.Accepts (b : Brain) (pub : List Word) : Prop := ∃ w, b.whole.Sat pub
 
 /-- Every word is computed, in the order given, from words of the prompt: the first `n` public words. -/
 def Brain.runs (n : Nat) (b : Brain) : Bool :=
-  b.whole.runOkFast noFns b.inputs b.order && b.inputs.all fun i => (b.circuit.pubIoWords.take n).contains i
+  (b.whole.runOkFast noFns b.inputs b.order && b.inputs.all fun i => (b.circuit.pubIoWords.take n).contains i) &&
+    b.circuit.pubIoWords.all fun i => decide (i < b.circuit.numWords)
 
 def Brain.weight (W : Weights) (b : Brain) : Nat := (costOf b.whole).weigh W
 
@@ -70,8 +71,8 @@ theorem anybody_runs_it {given : Nat} {b : Brain} (h : b.runs given = true) {pub
     (prompt : ∀ k (hk : k < b.circuit.pubIoWords.length), k < given → start (b.circuit.pubIoWords[k]) = pub.getD k 0#64) :
     ∀ k, k < b.circuit.numWords → b.whole.run noFns b.order start k = w k := by
   simp only [Brain.runs, Bool.and_eq_true, List.all_eq_true, List.contains_iff_mem] at h
-  refine b.whole.run_eq noFns (fun _ _ _ hb => by simp [Brain.whole] at hb) b.inputs b.order (Circuit.runOk_of_fast h.1) pub w start hs fun i hi => ?_
-  obtain ⟨k, hk, e⟩ := List.mem_iff_getElem.1 (h.2 i hi)
+  refine b.whole.run_eq noFns (fun _ _ _ hb => by simp [Brain.whole] at hb) b.inputs b.order (Circuit.runOk_of_fast h.1.1) pub w start hs fun i hi => ?_
+  obtain ⟨k, hk, e⟩ := List.mem_iff_getElem.1 (h.1.2 i hi)
   rw [List.length_take] at hk
   rw [List.getElem_take] at e
   have hp : k < pub.length := by rw [hs.1.1]; exact Nat.lt_of_lt_of_le hk (Nat.min_le_right _ _)
@@ -79,7 +80,7 @@ theorem anybody_runs_it {given : Nat} {b : Brain} (h : b.runs given = true) {pub
   exact (hs.1.2.1 k hp (show k < b.circuit.pubIoWords.length by omega)).symm
 
 /-- So a prompt has one thought: two answers that a brain accepts on it are one. -/
-theorem one_thought {given : Nat} {b : Brain} (h : b.runs given = true) (wf : ∀ i ∈ b.circuit.pubIoWords, i < b.circuit.numWords) {p q : List Word}
+theorem one_thought {given : Nat} {b : Brain} (h : b.runs given = true) {p q : List Word}
     (hp : b.Accepts p) (hq : b.Accepts q) (same : ∀ k, k < given → p.getD k 0#64 = q.getD k 0#64) : p = q := by
   obtain ⟨v, hv⟩ := hp
   obtain ⟨w, hw⟩ := hq
@@ -93,7 +94,8 @@ theorem one_thought {given : Nat} {b : Brain} (h : b.runs given = true) (wf : �
   intro k h1 h2
   have hk : k < b.circuit.pubIoWords.length := hv.1.1 ▸ h1
   rw [← hv.1.2.1 k h1 hk, ← hw.1.2.1 k h2 hk]
-  have lt := wf _ (List.getElem_mem hk)
+  simp only [Brain.runs, Bool.and_eq_true, List.all_eq_true, decide_eq_true_eq] at h
+  have lt := h.2 _ (List.getElem_mem hk)
   exact (a _ lt).symm.trans (b' _ lt)
 
 /-! ## Offers -/
@@ -122,8 +124,25 @@ structure Claim.Holds (A : Asks) (c : Claim) : Prop where
 
 /-- A receiver of proofs of claims. -/
 structure Checker (A : Asks) (P : Type) where
-  accepts : Claim → P → Bool
-  sound : ∀ c p, accepts c p = true → c.Holds A
+  goal : P → Claim
+  verify : P → Bool
+  valid : ∀ p, verify p = true → (goal p).Holds A
+
+/-- Match the proof's entire goal before using the verified improvement. -/
+def Checker.accepts {A : Asks} {P : Type} (K : Checker A P) (c : Claim) (p : P) : Bool :=
+  decide (K.goal p = c) && K.verify p
+
+theorem Checker.checked_goal {A : Asks} {P : Type} (K : Checker A P) {c : Claim} {p : P}
+    (ok : K.accepts c p = true) : K.goal p = c := by
+  simp only [Checker.accepts, Bool.and_eq_true, decide_eq_true_eq] at ok
+  exact ok.1
+
+theorem Checker.sound {A : Asks} {P : Type} (K : Checker A P) (c : Claim) (p : P)
+    (ok : K.accepts c p = true) : c.Holds A := by
+  rw [← K.checked_goal ok]
+  unfold Checker.accepts at ok
+  rw [Bool.and_eq_true] at ok
+  exact K.valid p ok.2
 
 /-- An offer as it is sent: whom its envelope names to be paid, the statement and its proof. -/
 structure Offer (P : Type) where
@@ -131,15 +150,22 @@ structure Offer (P : Type) where
   claim : Claim
   proof : P
 
+structure ReplayProof where
+  goal : Claim
+  passes : List Pass
+
 /-- The receiver that replays a list of passes itself. -/
-def replays (A : Asks) : Checker A (List Pass) where
-  accepts c ps :=
+def replays (A : Asks) : Checker A ReplayProof where
+  goal := ReplayProof.goal
+  verify p :=
+    let c := p.goal
     c.old.circuit.blocks.isEmpty && c.new.runs A.given && decide (c.new.weight A.weights < c.old.weight A.weights) &&
       decide (c.new.circuit.numWords ≤ c.old.circuit.numWords) &&
-      match replay c.old.whole ps with
+      match replay c.old.whole p.passes with
       | some d => d.calls.isEmpty && decide (d.base = c.new.circuit)
       | none => false
-  sound c ps h := by
+  valid p h := by
+    obtain ⟨c, ps⟩ := p
     simp only [Bool.and_eq_true, List.isEmpty_iff, decide_eq_true_eq] at h
     obtain ⟨⟨⟨⟨hb, hr⟩, hl⟩, hw⟩, h⟩ := h
     split at h
@@ -365,17 +391,56 @@ theorem Turns.thinks (h : Turns S u v) (t : Thinks S u) : Thinks S v := by
   | nil => exact t
   | cons one _ ih => exact ih (one.thinks t)
 
+/-- A stored nomination comes either from the initial schedule or from a concrete
+episode of this run. Later episodes can keep it, replace it or clear it. -/
+private theorem nomination_source {H : Host M} {T : Terms} {a b : Agent M} {d : Digest} {due : Nat}
+    (run : Sovereign.Run H T a b) (scheduled : b.next = some (d, due)) :
+    a.next = some (d, due) ∨
+    ∃ s t slot c beacon shown th,
+      Sovereign.Run H T a s ∧ step H T slot s (.crank shown) = some t ∧ Sovereign.Run H T t b ∧
+      s.cut = some c ∧ H.beacon (c.slot + 1) = some beacon ∧
+      H.thought (s.asks c) (H.seed (s.asks c) beacon) shown = some th ∧
+      .become d ∈ (outcome T (s.asks c) th).acts ∧ t.next = some (d, due) ∧ due = c.slot + T.delay := by
+  induction run with
+  | nil => exact .inl scheduled
+  | @cons a mid b slot m one rest ih =>
+    rcases ih scheduled with stored | ⟨s, t, atSlot, c, beacon, shown, th, pre, details⟩
+    · rcases (a_mind_is_its_own_choice one).2 with keep | clear |
+        ⟨c, beacon, shown, th, key, cut, draw, crank, think, act, next⟩
+      · exact .inl (keep.symm.trans stored)
+      · rw [clear] at stored; cases stored
+      · subst m
+        obtain ⟨rfl, htime⟩ := Prod.mk.inj (Option.some.inj (stored.symm.trans next))
+        exact .inr ⟨a, mid, slot, c, beacon, shown, th, .nil _, one, rest, cut, draw, think, act, stored, htime⟩
+    · exact .inr ⟨s, t, atSlot, c, beacon, shown, th, .cons one pre, details⟩
+
 /-- **A brain goes in only after its delay in sight of everybody**: it is the brain in force, the agent named it by its own act, and the slot from which it may be put in has come. -/
-theorem adopted_in_its_time {slot : Nat} {x : Mind M} {t : Agent M} (one : step S.host S.terms slot u.agent (.adopt x) = some t)
-    (mind : x = .vk (S.key u.brain)) : t.mind = .vk (S.key u.brain) ∧ ∃ from_, u.agent.next = some (S.key u.brain, from_) ∧ from_ ≤ slot := by
+theorem adopted_in_its_time {slot : Nat} {x : Mind M} {t : Agent M}
+    (history : Turns S v u) (empty : v.agent.next = none)
+    (one : step S.host S.terms slot u.agent (.adopt x) = some t)
+    (mind : x = .vk (S.key u.brain)) :
+    t.mind = .vk (S.key u.brain) ∧
+    ∃ s r atSlot c beacon shown th,
+      Sovereign.Run S.host S.terms v.agent s ∧
+      step S.host S.terms atSlot s (.crank shown) = some r ∧
+      Sovereign.Run S.host S.terms r u.agent ∧
+      s.cut = some c ∧ S.host.beacon (c.slot + 1) = some beacon ∧
+      S.host.thought (s.asks c) (S.host.seed (s.asks c) beacon) shown = some th ∧
+      .become (S.key u.brain) ∈ (outcome S.terms (s.asks c) th).acts ∧
+      r.next = some (S.key u.brain, c.slot + S.terms.delay) ∧
+      u.agent.next = some (S.key u.brain, c.slot + S.terms.delay) ∧
+      c.slot + S.terms.delay ≤ slot := by
   simp only [step] at one
   split at one
-  · rename_i d from_ hn _
+  · rename_i d due hn _
     split at one
     · rename_i ok
       cases one
-      refine ⟨mind, from_, ?_, ok.2⟩
-      rw [hn, ← ok.1, mind, S.names]
+      have stored : u.agent.next = some (S.key u.brain, due) := by rw [hn, ← ok.1, mind, S.names]
+      rcases nomination_source history.agent stored with old |
+        ⟨s, r, atSlot, c, beacon, shown, th, pre, crank, post, cut, draw, thought, act, next, rfl⟩
+      · rw [empty] at old; cases old
+      · exact ⟨mind, s, r, atSlot, c, beacon, shown, th, pre, crank, post, cut, draw, thought, act, next, stored, ok.2⟩
     · cases one
   · cases one
 
@@ -474,8 +539,21 @@ theorem earned_by_an_offer (h : Turn S u v) {k : Key} (more : v.earned k ≠ u.e
     · exact absurd (by simp [World.after, e]) more
 
 /-- **An offer sent under another name is refused**: the same statement and proof in an envelope of somebody else are not taken. -/
-theorem front_run_refused {x : Offer P} {thief : Key} (ne : thief ≠ x.claim.finder) : ¬ Takes S w { x with owner := thief } :=
-  fun t => ne t.owner
+theorem front_run_refused {x : Offer P} (accepted : Takes S w x) :
+    (∀ c, S.checker.accepts c x.proof = true → c = x.claim) ∧
+    (∀ y : Offer P, y.proof = x.proof → Takes S v y → y.owner = x.owner ∧ y.claim.finder = x.claim.finder) ∧
+    (∀ thief, thief ≠ x.claim.finder →
+      ¬ Takes S v { x with owner := thief, claim := { x.claim with finder := thief } }) := by
+  have fixed : ∀ c, S.checker.accepts c x.proof = true → c = x.claim := fun _ check =>
+    (S.checker.checked_goal check).symm.trans (S.checker.checked_goal accepted.proved)
+  refine ⟨fixed, ?_, ?_⟩
+  · intro y same taken
+    have chk := taken.proved
+    rw [same] at chk
+    have hf := congrArg Claim.finder (fixed _ chk)
+    exact ⟨taken.owner.trans (hf.trans accepted.owner.symm), hf⟩
+  · intro thief ne taken
+    exact ne (congrArg Claim.finder (fixed _ taken.proved))
 
 /-- **A brain earns once**: after it was taken, whatever follows, no offer of it, or of any brain as heavy, is accepted under any name. -/
 theorem no_second_prize {next : Brain} {finder : Key} (h : Turns S (w.after S next finder) v) {heavy : Brain} (as_ : next.weight S.asks.weights ≤ heavy.weight S.asks.weights)
@@ -520,12 +598,16 @@ def oneProduct : Brain :=
 /-- A product counts for 16, an AND row for 4, a shifted term for 1, a read for 8, and a unit for 5 lamports. -/
 def demoAsks : Asks := ⟨⟨16, 4, 1, 8⟩, 5, 3⟩
 
-#guard (replays demoAsks).accepts ⟨twoProducts, oneProduct, 7#400⟩ factored
+def demoProof : ReplayProof := ⟨⟨twoProducts, oneProduct, 7#400⟩, factored⟩
+
+#guard (replays demoAsks).accepts ⟨twoProducts, oneProduct, 7#400⟩ demoProof
+#guard !(replays demoAsks).accepts ⟨twoProducts, oneProduct, 8#400⟩ demoProof
 #guard costOf twoProducts.whole == ⟨2, 1, 7, 0⟩ && costOf oneProduct.whole == ⟨1, 1, 7, 0⟩ && oneProduct.circuit.numWords == 6
 -- The way back is refused, and so is a brain that takes its answer as an input.
-#guard !(replays demoAsks).accepts ⟨oneProduct, twoProducts, 7#400⟩ []
+#guard !(replays demoAsks).accepts ⟨oneProduct, twoProducts, 7#400⟩ ⟨⟨oneProduct, twoProducts, 7#400⟩, []⟩
 #guard !({ oneProduct with inputs := [0, 1, 2, 5] } : Brain).runs demoAsks.given
 
+#assert_std_axioms Checker.checked_goal Checker.sound nomination_source Turn.agent Kept.refl Kept.trans Turn.kept Turn.thinks
 #assert_std_axioms anybody_runs_it one_thought Turns.append Turns.agent Turns.kept mind_changes Turns.thinks adopted_in_its_time IsMembrane.of_same IsMembrane.gives
   self_optimizing_agent_ratchet_converges_and_preserves_floor settles finder_is_paid earned_by_an_offer front_run_refused no_second_prize no_ransom
 

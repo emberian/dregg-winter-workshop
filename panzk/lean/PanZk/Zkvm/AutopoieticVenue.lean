@@ -45,7 +45,7 @@ set_option autoImplicit false
 
 open PanZk.Zkvm.SolanaSquared (Key Digest Asset Balances net neg net_append net_neg native subAsset subAssetMsg subAssetMsg_inj subAsset_ne_native)
 open PanZk.Zkvm.DarkLadderVenue (Lot cost)
-open PanZk.ZkLean.AutonomousBountyLoop (Brain Asks Claim Offer Checker replays demoAsks twoProducts oneProduct factored)
+open PanZk.ZkLean.AutonomousBountyLoop (Brain Asks Claim Offer Checker replays demoAsks twoProducts oneProduct ReplayProof demoProof)
 open Dsig.Compiler.SlabSupercompile (Same Pass)
 
 /-! ## Rounding -/
@@ -1209,7 +1209,7 @@ theorem zero_waste_at_healthy_steady_state [DecidableEq Key] {T : Terms P E} {s 
 /-! ## A venue from its first share to its last -/
 
 /-- One bin of lots at 3, a feed whose evidence is `true`, and the circuit of `AutonomousBountyLoop`'s example. -/
-def demo : Terms (List Pass) Bool where
+def demo : Terms ReplayProof Bool where
   home := 9#400
   -- Not `lpSubAsset`, whose hash takes the interpreter too long.
   share := fun e => BitVec.ofNat 64 (2 ^ 63 + e)
@@ -1232,15 +1232,15 @@ def demo : Terms (List Pass) Bool where
   swap := fun cur next fee => cur.getD 0 0 * 3 + cur.getD 1 0 == next.getD 0 0 * 3 + next.getD 1 0 && decide (10 ≤ fee)
   opens := fun n o => o == [n, 0]
 
-def play (T : Terms (List Pass) Bool) (s : Venue) (ms : List (Nat × Move (List Pass) Bool)) : Option (Venue × Balances) :=
+def play (T : Terms ReplayProof Bool) (s : Venue) (ms : List (Nat × Move ReplayProof Bool)) : Option (Venue × Balances) :=
   ms.foldlM (fun (s, d) (slot, m) => (s.step T slot m).map fun (t, e) => (t, d ++ e)) (s, [])
 
 def demoStart : Venue := { vault := { reserves := [0, 0] }, brain := twoProducts, heads := [⟨0, 0⟩] }
 
 /-- Someone endows it; 20 shares are locked at slot 1 and 10 more at slot 3; a trade at a fee of 100; news; a lighter circuit; and all shares are redeemed in the next epoch. -/
-def demoMoves : List (Nat × Move (List Pass) Bool) :=
+def demoMoves : List (Nat × Move ReplayProof Bool) :=
   [(0, .fund 1000), (1, .lock 20 [20, 0]), (3, .lock 10 []), (3, .trade [25, 15] 100), (6, .relay 0 6 true),
-    (6, .compile ⟨7#400, ⟨twoProducts, oneProduct, 7#400⟩, factored⟩), (11, .burn 0 20), (11, .burn 0 10)]
+    (6, .compile ⟨7#400, ⟨twoProducts, oneProduct, 7#400⟩, demoProof⟩), (11, .burn 0 20), (11, .burn 0 10)]
 
 -- 40 of the endowment to the shares by slot 3, 30 more by slot 6 and 50 by slot 11; 40 for news of a feed that was 6 slots old; and what the account took in is what it holds.
 #guard ((play demo demoStart demoMoves).map fun (t, _) => (t.endowment, t.paidOut, t.vault.depth, t.vault.reserves, t.heads)) == some (840, 160, 0, [0, 0], [⟨6, 6⟩])
