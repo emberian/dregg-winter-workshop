@@ -70,16 +70,22 @@ fn l1_circuit_keys() -> [(&'static [u8], [u8; 32]); 3] {
 impl<R: L1Rpc> VaultClient<R> {
     /// The sealed key `payload`, a circuit's with the digest `digest`, of the slab verifier's program at `verifier`; made unless it is there.
     pub fn seal_circuit(&self, verifier: &Address, payload: &[u8], digest: &[u8; 32]) -> Result<Pubkey, String> {
-        let (payer, program) = (self.payer()?, Pubkey::new_from_array(*verifier));
         let mut keys = self.keys.lock().map_err(|_| "a thread stopped while it sealed a key")?;
         if let Some(k) = keys.get(digest) {
             return Ok(*k);
         }
+        let at = self.sealed_circuit(verifier, payload, digest)?;
+        keys.insert(*digest, at);
+        Ok(at)
+    }
+
+    /// The same, for whoever has [`Self::keys`] in hand.
+    fn sealed_circuit(&self, verifier: &Address, payload: &[u8], digest: &[u8; 32]) -> Result<Pubkey, String> {
+        let (payer, program) = (self.payer()?, Pubkey::new_from_array(*verifier));
         let of = |by: &Address| Pubkey::find_program_address(&[wire::VK_SEED, by, digest], &program).0;
         // One that the network's own key has sealed is as good: the program sealed it under the digest of what it is.
         let theirs = of(&self.authority);
         if self.rpc.data_prefix(&theirs, wire::VK_HEADER_BYTES)?.is_some_and(|h| h.get(wire::VK_PHASE) == Some(&wire::PHASE_FROZEN)) {
-            keys.insert(*digest, theirs);
             return Ok(theirs);
         }
         let at = of(&payer.pubkey().to_bytes());
@@ -87,7 +93,7 @@ impl<R: L1Rpc> VaultClient<R> {
         let own = || vec![signer(payer), rw(at)];
         let head = self.rpc.data_prefix(&at, wire::VK_HEADER_BYTES)?.filter(|h| !h.is_empty());
         if head.as_ref().and_then(|h| h.get(wire::VK_PHASE)) != Some(&wire::PHASE_FROZEN) {
-            let mut written = match &head {
+            let written = match &head {
                 Some(h) => u32::from_le_bytes(bytes_at(h, wire::VK_WRITTEN)?) as usize,
                 None => {
                     let data = [&[wire::OP_INIT_VK][..], digest, &(payload.len() as u32).to_le_bytes()].concat();
@@ -95,10 +101,7 @@ impl<R: L1Rpc> VaultClient<R> {
                     0
                 }
             };
-            for piece in payload.get(written..).ok_or("a key that ends before what is written")?.chunks(CHUNK) {
-                self.send(&[ix(own(), [&[wire::OP_WRITE_VK][..], &(written as u32).to_le_bytes(), piece].concat())], &[payer], CALL_UNITS)?;
-                written += piece.len();
-            }
+            self.write_bytes(program, at, payload, written)?;
             // The program checks a key before it seals it, some thousands of its terms a call.
             let mut sealed = false;
             for i in 0..MOST_CALLS as u32 {
@@ -112,7 +115,6 @@ impl<R: L1Rpc> VaultClient<R> {
                 return Err(format!("a circuit's key that is not sealed after {MOST_CALLS} calls"));
             }
         }
-        keys.insert(*digest, at);
         Ok(at)
     }
 
@@ -131,7 +133,17 @@ impl<R: L1Rpc> VaultClient<R> {
     pub fn seal_circuits(&self, m: &NetworkManifest) -> Result<(), String> {
         let Some(v) = m.genesis_pool.as_ref().filter(|p| p.shown_to_l1).map(|p| &p.exit_verifier_hex) else { return Ok(()) };
         let verifier = crate::config::decode_hex_exact("exit_verifier_hex", v)?;
-        l1_circuit_keys().into_iter().try_for_each(|(k, d)| self.seal_circuit(&verifier, k, &d).map(|_| ()))
+        let mut keys = self.keys.lock().map_err(|_| "a thread stopped while it sealed a key")?;
+        // Each is an account that is written from its beginning to its end, a transaction after the other, and none waits for another's.
+        let sealed: Vec<_> = std::thread::scope(|s| {
+            let work = l1_circuit_keys().map(|(k, d)| s.spawn(move || self.sealed_circuit(&verifier, k, &d).map(|at| (d, at))));
+            work.into_iter().map(|w| w.join().unwrap_or_else(|_| Err("a thread that sealed a circuit panicked".into()))).collect()
+        });
+        for r in sealed {
+            let (digest, at) = r?;
+            keys.insert(digest, at);
+        }
+        Ok(())
     }
 
     /// The sealed key of the circuit that `p` is of. Which one that is, is in the account's key, and all are known here.

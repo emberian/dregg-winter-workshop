@@ -499,6 +499,8 @@ const SYSTEM: Pubkey = Pubkey::new_from_array([0; 32]);
 const LEGACY_BYTES: usize = wire::SOLANA_LEGACY_TX_MAX_BYTES;
 /// Bytes of a proof, a key or a run's items in one transaction.
 const CHUNK: usize = 3_600;
+/// How often a piece of those may fail with nothing of it written.
+const STANDS: u32 = 5;
 /// Compute units of an ordinary call, of one that hashes a lot, and of one that checks a proof.
 const CALL_UNITS: u32 = 400_000;
 /// How long before slot 0 a vault of many producers is opened.
@@ -1366,7 +1368,7 @@ impl<R: L1Rpc> VaultClient<R> {
                 self.begin_bytes(account, &digest, payload.len())?;
             }
         }
-        self.write_bytes(account, &payload, written)?;
+        self.write_bytes(self.program(), account, &payload, written)?;
         self.send(&[self.ix(vec![signer(payer), rw(account)], vec![wire::OP_FREEZE_VK])], &[payer], HEAVY_UNITS)?;
         keys.insert(digest, account);
         Ok(account)
@@ -1521,7 +1523,7 @@ impl<R: L1Rpc> VaultClient<R> {
                 0
             }
         };
-        units += self.write_bytes(held, data, written)?;
+        units += self.write_bytes(self.program(), held, data, written)?;
         let done = f(held);
         let closed = self.close_bytes(held).unwrap_or(0);
         Ok(done? + units + closed)
@@ -1534,15 +1536,30 @@ impl<R: L1Rpc> VaultClient<R> {
         self.send(&[self.ix(vec![signer(payer), rw(account), ro(SYSTEM)], data)], &[payer], CALL_UNITS)
     }
 
-    /// Write `bytes` into it from `written` on.
-    fn write_bytes(&self, account: Pubkey, bytes: &[u8], mut written: usize) -> Result<u64, String> {
-        let (payer, mut units) = (self.payer()?, 0);
-        for chunk in bytes.get(written..).ok_or("bytes that end before what is written")?.chunks(CHUNK) {
-            let data = [&[wire::OP_WRITE_VK][..], &(written as u32).to_le_bytes(), chunk].concat();
-            units += self.send(&[self.ix(vec![signer(payer), rw(account)], data)], &[payer], CALL_UNITS)?;
-            written += chunk.len();
+    /// Write `bytes` into it, an account of `program`, from `written` on. The program takes a piece only behind the one before.
+    ///
+    /// Of a piece whose transaction failed the account says whether it is there: one that nobody answered may have landed, and is refused when it is sent again, and an L1 that is a block behind
+    /// refuses one because it lacks the piece before. So this goes on from what is written, and fails when that stays as it was.
+    fn write_bytes(&self, program: Pubkey, account: Pubkey, bytes: &[u8], mut written: usize) -> Result<u64, String> {
+        let (payer, mut units, mut stood) = (self.payer()?, 0, 0);
+        loop {
+            let left = bytes.get(written..).ok_or("bytes that end before what is written")?;
+            let Some(piece) = left.chunks(CHUNK).next() else { return Ok(units) };
+            let data = [&[wire::OP_WRITE_VK][..], &(written as u32).to_le_bytes(), piece].concat();
+            match self.send(&[Instruction { program_id: program, accounts: vec![signer(payer), rw(account)], data }], &[payer], CALL_UNITS) {
+                Ok(u) => (units, written, stood) = (units + u, written + piece.len(), 0),
+                Err(e) => {
+                    let head = self.rpc.data_prefix(&account, wire::VK_HEADER_BYTES)?.filter(|h| !h.is_empty()).ok_or_else(|| e.clone())?;
+                    let has = u32::from_le_bytes(bytes_at(&head, wire::VK_WRITTEN)?) as usize;
+                    stood = if has == written { stood + 1 } else { 0 };
+                    if stood > STANDS {
+                        return Err(e);
+                    }
+                    written = has;
+                    std::thread::sleep(LOOK_EVERY);
+                }
+            }
         }
-        Ok(units)
     }
 
     fn close_bytes(&self, account: Pubkey) -> Result<u64, String> {

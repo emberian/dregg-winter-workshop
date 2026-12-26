@@ -1283,6 +1283,28 @@ impl Net {
     }
 }
 
+/// Bytes are written whole where no transaction is answered and every second one is lost. Where nothing is ever written, that is said and does not go on for ever.
+#[test]
+fn a_key_is_written_over_a_line_that_answers_nothing() {
+    let n = net();
+    let l = n.open();
+    let begun = |salt: u32| {
+        let bytes: Vec<u8> = (0..5 * CHUNK as u32 / 2).map(|i| ((i + salt) % 251) as u8).collect();
+        let digest = HostKeccak256.keccak256(&bytes);
+        let at = l.pda(&[wire::VK_SEED, l.payer().unwrap().pubkey().as_ref(), &digest]);
+        l.begin_bytes(at, &digest, bytes.len()).unwrap();
+        (at, bytes)
+    };
+    let (at, bytes) = begun(0);
+    let cut = n.cutting(&l, Loses::Both);
+    cut.write_bytes(l.program(), at, &bytes, 0).unwrap();
+    assert_eq!(cut.rpc.landed.load(Ordering::Relaxed), 3);
+    assert_eq!(l.account(&at).unwrap().unwrap().data[wire::VK_HEADER_BYTES..], bytes[..]);
+    // Another program refuses every piece.
+    let (at, bytes) = begun(1);
+    l.write_bytes(SYSTEM, at, &bytes, 0).unwrap_err();
+}
+
 /// An L1 whose block has a settlement before the calls that it was sent behind, and which takes no transaction twice.
 struct Early {
     l1: Arc<LiteSvmRpc>,
