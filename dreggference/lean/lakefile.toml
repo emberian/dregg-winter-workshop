@@ -44,6 +44,10 @@ name = "emit-oblivious-name"
 root = "Dreggference.ObliviousNamingEmitMain"
 
 [[lean_exe]]
+name = "emit-naming-policies"
+root = "EmitNamingPolicies"
+
+[[lean_exe]]
 name = "emit-evm-weth9"
 root = "Dreggference.Evm.Weth9Emit"
 
