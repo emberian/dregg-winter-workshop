@@ -152,12 +152,16 @@ theorem epochs_keeps (T : Tidy S) (hq : fs[fQuot]? = some quotF) (F : Flat m) (h
   refine (((K.trans (K4.widen (in_ (by decide)))).trans (K5.widen (in_ (by decide)))).trans (K6.widen ?_)).trans (K7.widen (in_ (by decide)))
   exact (by decide +kernel : ∀ w ∈ (quotF.foot).getD [], ∃ v ∈ epochsW, v.1 ≤ w.1 ∧ w.1 + w.2 ≤ v.1 + v.2)
 
-/-- **Where the signatures are that the program reads**: in the account at `s`, which is the runtime's record of the instructions of this transaction, that of number `k` is one of the Ed25519 program, and has its data
-at `w`. -/
-structure Ed25519At (g : GuestMem) (s k w : Nat) : Prop where
+/-- **Where the signatures are that the program reads**: in the account at `s`, which is the runtime's record of the instructions of this transaction, that of number `k` is below the instruction count, is one of the Ed25519
+program, and has `len` bytes of data at `w` beginning with the count byte `N` (`2 + 14 * N ≤ len`). -/
+structure Ed25519At (g : GuestMem) (s k w len N : Nat) : Prop where
   sysvar : ∀ i, i < 4 → wd g (s + aKey + 8 * i) = instructionsKey[i]?
-  entry : ∃ x y : UInt64, g.load .b2 (.ofNat (s + aData + 2 * k + 2)) = some x ∧ g.load .b2 (.ofNat (s + aData + x.toNat)) = some y ∧ w = s + aData + x.toNat + 2 + 33 * y.toNat + 34 ∧
+  within : ∃ num : UInt64, g.load .b2 (.ofNat (s + aData)) = some num ∧ k < num.toNat
+  entry : ∃ x y : UInt64, g.load .b2 (.ofNat (s + aData + 2 * k + 2)) = some x ∧ g.load .b2 (.ofNat (s + aData + x.toNat)) = some y ∧
+    g.load .b2 (.ofNat (s + aData + x.toNat + 2 + 33 * y.toNat + 32)) = some (.ofNat len) ∧ len < 65536 ∧
+    w = s + aData + x.toNat + 2 + 33 * y.toNat + 34 ∧
     ∀ i, i < 4 → wd g (s + aData + x.toNat + 2 + 33 * y.toNat + 8 * i) = ed25519Key[i]?
+  count : g.load .b1 (.ofNat w) = some (.ofNat N) ∧ N < 256 ∧ 0 < len ∧ 2 + 14 * N ≤ len
 
 /-- What `signatures` writes. -/
 def sigsW : List (Nat × Nat) := [(wData, 32), (wCount, 8)]
@@ -184,16 +188,17 @@ theorem b1_small (F : Flat g) {a x : UInt64} (h : g.load .b1 a = some x) : x.toN
   exact UInt8.toNat_lt _
 
 set_option maxHeartbeats 800000 in
-theorem signatures_ok {s D i : Nat} (T : Tidy S) (F : Flat m) (hs : wd m wSys = some (.ofNat s)) (rs : input ≤ s ∧ s < 2 ^ 40) (hD : wd m dataAt = some (.ofNat D)) (rD : input ≤ D ∧ D < 2 ^ 41) (hi : i < 200)
+theorem signatures_ok {s D i : Nat} (F : Flat m) (hs : wd m wSys = some (.ofNat s)) (rs : input ≤ s ∧ s < 2 ^ 40) (hD : wd m dataAt = some (.ofNat D)) (hi : i < 200)
     (h : (Stm.all (signatures i)).eval S fs (n + 1) d m = .ok m') :
-    ∃ (k : UInt64) (w : Nat) (N : UInt64), m.load .b1 (.ofNat (D + i)) = some k ∧ Ed25519At m s k.toNat w ∧ Keeps sigsW m m' ∧ input ≤ w ∧ w < 2 ^ 41 ∧ wd m' wData = some (.ofNat w) ∧ wd m' wCount = some N ∧ N.toNat < 256 ∧ wd m' wI = some 0 ∧ wd m' wEntry = some (.ofNat (w + 2)) := by
+    ∃ (k : UInt64) (w : Nat) (len N : UInt64), m.load .b1 (.ofNat (D + i)) = some k ∧ Ed25519At m s k.toNat w len.toNat N.toNat ∧ Keeps sigsW m m' ∧ input ≤ w ∧ w < 2 ^ 41 ∧
+      wd m' wData = some (.ofNat w) ∧ wd m' wLen = some (.ofNat len.toNat) ∧ len.toNat < 65536 ∧ wd m' wCount = some N ∧ N.toNat < 256 ∧ wd m' wI = some 0 ∧ wd m' wEntry = some (.ofNat (w + 2)) := by
   have i0 : input = 17179869184 := rfl
   have ak : aKey = 8 := rfl
   have ad : aData = 88 := rfl
   have low : Low sigsW := by decide
   obtain ⟨u, g1, h⟩ := Res.bind_ok h; obtain ⟨eu, sv⟩ := key_held (by decide) g1; rw [eu] at h; clear g1 eu
   obtain ⟨u, g1, h⟩ := Res.bind_ok h; obtain ⟨t, eu⟩ := must_ok g1; rw [eu] at h; clear g1 eu
-  obtain ⟨k, -, hk, -, -⟩ := lt_held t
+  obtain ⟨k, num, hk, hnum, hlt⟩ := lt_held t
   rw [show w1 ixd i = .ld .b1 (at_ dataAt) i from rfl, ld_at hD, ofNat_off _ (by omega)] at hk
   have kb := b1_small F hk
   have in_ : ∀ {p : Nat}, (wData ≤ p ∧ p + 8 ≤ wData + 32 ∨ p = wCount) → ∀ x ∈ [(p, 8)], ∃ v ∈ sigsW, v.1 ≤ x.1 ∧ x.1 + x.2 ≤ v.1 + v.2 := fun {p} a x hx => by
@@ -204,6 +209,9 @@ theorem signatures_ok {s D i : Nat} (T : Tidy S) (F : Flat m) (hs : wd m wSys = 
   -- Where the instruction begins.
   have one : (w1 ixd i).val m = some k := by rw [show w1 ixd i = .ld .b1 (at_ dataAt) i from rfl, ld_at hD, ofNat_off _ (by omega)]; exact hk
   have sysd : (at_ wSys + lit aData).val m = some (.ofNat (s + aData)) := by rw [← ofNat_add]; exact val2 (op := .add) ((at_val m wSys).trans hs) rfl
+  have hnum_ld : m.load .b2 (.ofNat (s + aData)) = some num := by
+    change ((at_ wSys + lit aData).val m).bind (fun y => m.load .b2 (y + off (.ofNat 0))) = some num at hnum
+    rwa [sysd, Option.bind_some, ofNat_off _ (by decide), Nat.add_zero] at hnum
   have twice : (E.bin .lsh (w1 ixd i) 1).val m = some (.ofNat (2 * k.toNat)) := by
     refine (val2 (op := .lsh) (b := 1) one rfl).trans (congrArg some (UInt64.toNat_inj.mp ?_))
     show (k <<< ((1 : UInt64) &&& 63)).toNat = _
@@ -238,7 +246,10 @@ theorem signatures_ok {s D i : Nat} (T : Tidy S) (F : Flat m) (hs : wd m wSys = 
   have K2 := K1.trans (K2.widen (in_ (by decide)))
   obtain ⟨u, g1, h⟩ := Res.bind_ok h; obtain ⟨eu, pk⟩ := key_held (by decide) g1; rw [eu] at h; clear g1 eu
   obtain ⟨m3, h3, h⟩ := Res.bind_ok h
-  obtain ⟨p3, -, -, K3⟩ := put_word (by decide) K2.flat h3
+  obtain ⟨len, v3, w3l, K3⟩ := put_word (by decide) K2.flat h3
+  have hlen_ld : m.load .b2 (.ofNat (s + aData + x.toNat + 2 + 33 * y.toNat + 32)) = some len := by
+    rw [show w2 (at_ wData) 32 = .ld .b2 (at_ wData) 32 from rfl, ld_at w2_, ofNat_off _ (by decide), in_load K2 F low (by omega)] at v3; exact v3
+  have lenb := b2_small F hlen_ld
   have w3_ := (K3.wd K2.flat (p := wData) (by decide) (by decide)).trans w2_
   have K3 := K2.trans (K3.widen (in_ (by decide)))
   obtain ⟨m4, h4, h⟩ := Res.bind_ok h
@@ -246,26 +257,50 @@ theorem signatures_ok {s D i : Nat} (T : Tidy S) (F : Flat m) (hs : wd m wSys = 
   obtain rfl : p4 = .ofNat (s + aData + x.toNat + 2 + 33 * y.toNat + 34) := by
     have := (val2 (op := .add) (b := 34) ((at_val m3 wData).trans w3_) rfl).symm.trans v4
     rw [← Option.some.inj this]; exact ofNat_add _ 34
+  have w4l := (K4.wd K3.flat (p := wLen) (by decide) (by decide)).trans w3l
   have K4 := K3.trans (K4.widen (in_ (by decide)))
-  obtain ⟨u, g1, h⟩ := Res.bind_ok h; obtain ⟨-, eu⟩ := must_ok g1; rw [eu] at h; clear g1 eu
+  obtain ⟨u, g1, h⟩ := Res.bind_ok h; obtain ⟨t125, eu⟩ := must_ok g1; rw [eu] at h; clear g1 eu
+  have len_pos : 0 < len.toNat := by
+    obtain ⟨xl, zl, cl1, cl2, hne⟩ := ne_held t125
+    rw [at_val, w4l] at cl1; cases cl1; cases cl2
+    exact Nat.pos_of_ne_zero fun z => hne (UInt64.toNat_inj.mp z)
   obtain ⟨m5, h5, h⟩ := Res.bind_ok h
   obtain ⟨N, v5, w5, K5⟩ := put_word (by decide) K4.flat h5
-  have Nb : N.toNat < 256 := by
-    rw [show w1 (at_ wData) = .ld .b1 (at_ wData) 0 from rfl, ld_at w4_] at v5; exact b1_small K4.flat v5
+  have hN_ld : m.load .b1 (.ofNat (s + aData + x.toNat + 2 + 33 * y.toNat + 34)) = some N := by
+    rw [show w1 (at_ wData) = .ld .b1 (at_ wData) 0 from rfl, ld_at w4_, ofNat_off _ (by decide), Nat.add_zero, in_load K4 F low (by omega)] at v5; exact v5
+  have Nb := b1_small F hN_ld
   have w5d := (K5.wd K4.flat (p := wData) (by decide) (by decide)).trans w4_
+  have w5l := (K5.wd K4.flat (p := wLen) (by decide) (by decide)).trans w4l
   have K5 := K4.trans (K5.widen (in_ (by decide)))
-  obtain ⟨u, g1, h⟩ := Res.bind_ok h; obtain ⟨-, eu⟩ := must_ok g1; rw [eu] at h; clear g1 eu
+  obtain ⟨u, g1, h⟩ := Res.bind_ok h; obtain ⟨t126, eu⟩ := must_ok g1; rw [eu] at h; clear g1 eu
+  have count_fit : 2 + 14 * N.toNat ≤ len.toNat := by
+    obtain ⟨x126, y126, c126a, c126b, le126⟩ := le_held t126
+    rw [at_val, w5l] at c126b; cases c126b
+    obtain ⟨a126, b126, ca126, cb126, rfl⟩ := E.bin_some c126a; cases ca126
+    obtain ⟨n126, d126, cn126, cd126, rfl⟩ := E.bin_some cb126; cases cd126
+    rw [at_val, w5] at cn126; cases cn126
+    have le126 : ((2 : UInt64) + N * (14 : UInt64)).toNat ≤ len.toNat := le126
+    rw [UInt64.toNat_add, UInt64.toNat_mul, show (2 : UInt64).toNat = 2 from rfl, show (14 : UInt64).toNat = 14 from rfl,
+      Nat.mod_eq_of_lt (by omega), Nat.mod_eq_of_lt (by omega)] at le126
+    omega
   obtain ⟨m6, h6, h7⟩ := Res.bind_ok h
   obtain ⟨z, v6, w6, K6⟩ := put_word (by decide) K5.flat h6
   cases v6
   have w6d := (K6.wd K5.flat (p := wData) (by decide) (by decide)).trans w5d
+  have w6l := (K6.wd K5.flat (p := wLen) (by decide) (by decide)).trans w5l
   have w6c := (K6.wd K5.flat (p := wCount) (by decide) (by decide)).trans w5
   obtain ⟨q, v7, w7, K7⟩ := put_word (by decide) K6.flat h7
   obtain rfl : q = .ofNat (s + aData + x.toNat + 2 + 33 * y.toNat + 34 + 2) := by
     have := (val2 (op := .add) (b := 2) ((at_val m6 wData).trans w6d) rfl).symm.trans v7
     rw [← Option.some.inj this]; exact ofNat_add _ 2
-  refine ⟨k, s + aData + x.toNat + 2 + 33 * y.toNat + 34, N, hk, ⟨fun i hi => ?_, x, y, hx, hy, rfl, fun i hi => ?_⟩, (K5.trans (K6.widen (in_ (by decide)))).trans (K7.widen (in_ (by decide))), by omega, by omega,
-    (K7.wd K6.flat (by decide) (by decide)).trans w6d, (K7.wd K6.flat (by decide) (by decide)).trans w6c, Nb, (K7.wd K6.flat (by decide) (by decide)).trans w6, w7⟩
+  have w7l : wd m' wLen = some (.ofNat len.toNat) := by
+    rw [UInt64.ofNat_toNat]; exact (K7.wd K6.flat (by decide) (by decide)).trans w6l
+  refine ⟨k, s + aData + x.toNat + 2 + 33 * y.toNat + 34, len, N, hk,
+    ⟨fun i hi => ?_, ⟨num, hnum_ld, hlt⟩, ⟨x, y, hx, hy, by rwa [UInt64.ofNat_toNat], lenb, rfl, fun i hi => ?_⟩,
+      ⟨by rwa [UInt64.ofNat_toNat], Nb, len_pos, count_fit⟩⟩,
+    (K5.trans (K6.widen (in_ (by decide)))).trans (K7.widen (in_ (by decide))), by omega, by omega,
+    (K7.wd K6.flat (by decide) (by decide)).trans w6d, w7l, lenb,
+    (K7.wd K6.flat (by decide) (by decide)).trans w6c, Nb, (K7.wd K6.flat (by decide) (by decide)).trans w6, w7⟩
   · obtain ⟨z, a, b⟩ := sv i hi
     rw [show w8 (at_ wSys) (aKey + 8 * i) = .ld .b8 (at_ wSys) (aKey + 8 * i) from rfl, ld_at hs, ofNat_off _ (by omega), ← Nat.add_assoc] at a
     rw [b]; exact a
@@ -275,8 +310,8 @@ theorem signatures_ok {s D i : Nat} (T : Tidy S) (F : Flat m) (hs : wd m wSys = 
 
 /-! ## What was read is what was there -/
 
-theorem in_signed {W : List (Nat × Nat)} (K : Keeps W g m) (F : Flat g) (h : Low W) {w e a f : Nat} (hw : input ≤ w ∧ w < 2 ^ 41) (he : input ≤ e ∧ e < 2 ^ 41 + 1024) (ha : input ≤ a ∧ a < 2 ^ 41) (hf : input ≤ f ∧ f < 2 ^ 41 + 1024)
-    (is : SignedBy m w e a f) : SignedBy g w e a f := by
+theorem in_signed {W : List (Nat × Nat)} (K : Keeps W g m) (F : Flat g) (h : Low W) {w len e a f : Nat} (hw : input ≤ w ∧ w < 2 ^ 41) (he : input ≤ e ∧ e < 2 ^ 41 + 1024) (ha : input ≤ a ∧ a < 2 ^ 41) (hf : input ≤ f ∧ f < 2 ^ 41 + 1024)
+    (is : SignedBy m w len e a f) : SignedBy g w len e a f := by
   have ew : ∀ {k : Nat}, k < 7 → entryWord m e k = entryWord g e k := fun {k} hk => by unfold entryWord; rw [in_load K F h (by omega)]
   have small : ∀ k, entryWord g e k < 65536 := fun k => by
     unfold entryWord
@@ -287,20 +322,23 @@ theorem in_signed {W : List (Nat × Nat)} (K : Keeps W g m) (F : Flat g) (h : Lo
     K.bytes (by rw [lit_toNat (by omega)]; exact h.off a) (by rw [lit_toNat (by omega)]; have : finalLen = 120 := rfl; omega)
   have sk : sf sKey = 96 := rfl
   have s2 := small 2; have s4 := small 4
-  obtain ⟨⟨h1, h3, h6⟩, key, long, said⟩ := is
-  rw [ew (by decide)] at h1 h3 h6 key long said
-  refine ⟨⟨h1, h3, h6⟩, ?_, long, ?_⟩
+  obtain ⟨⟨h1, h3, h6⟩, ⟨b2, b4⟩, key, long, said⟩ := is
+  rw [ew (by decide)] at h1 h3 h6 b2 b4 key long said
+  rw [ew (by decide)] at b4
+  refine ⟨⟨h1, h3, h6⟩, ⟨b2, b4⟩, ?_, long, ?_⟩
   · rwa [in_dg K h (by omega), in_dg K h (by omega)] at key
   · rwa [by_ (by omega) (by omega), by_ (by omega) (by omega)] at said
 
-theorem in_ed {W : List (Nat × Nat)} (K : Keeps W g m) (F : Flat g) (h : Low W) {s k w : Nat} (hs : input ≤ s ∧ s < 2 ^ 40) (hk : k < 256) (is : Ed25519At m s k w) : Ed25519At g s k w := by
+theorem in_ed {W : List (Nat × Nat)} (K : Keeps W g m) (F : Flat g) (h : Low W) {s k w len N : Nat} (hs : input ≤ s ∧ s < 2 ^ 40) (hk : k < 256) (is : Ed25519At m s k w len N) : Ed25519At g s k w len N := by
+  have i0 : input = 17179869184 := rfl
   have ak : aKey = 8 := rfl
   have ad : aData = 88 := rfl
-  obtain ⟨sv, x, y, hx, hy, e, pk⟩ := is
+  obtain ⟨sv, ⟨num, hnum, hlt⟩, ⟨x, y, hx, hy, hlen, lenb, e, pk⟩, ⟨hc, Nb, lpos, fit⟩⟩ := is
   have xb := b2_small K.flat hx
   have yb := b2_small K.flat hy
-  rw [in_load K F h (by omega)] at hx hy
-  refine ⟨fun i hi => ?_, x, y, hx, hy, e, fun i hi => ?_⟩
+  have hw : input ≤ w ∧ w < 2 ^ 42 := by subst e; omega
+  rw [in_load K F h (by omega)] at hnum hx hy hlen hc
+  refine ⟨fun i hi => ?_, ⟨num, hnum, hlt⟩, ⟨x, y, hx, hy, hlen, lenb, e, fun i hi => ?_⟩, ⟨hc, Nb, lpos, fit⟩⟩
   · rw [← sv i hi]; exact (in_load K F h (by omega) .b8).symm
   · rw [← pk i hi]; exact (in_load K F h (by omega) .b8).symm
 
@@ -326,11 +364,11 @@ theorem to_later {W : List (Nat × Nat)} (K : Keeps W m m') (h : ∀ x ∈ W, sl
 structure Certificate (S : Runtime) (g : GuestMem) (c : Nat) (A : Nat → Nat) (D l : Nat) (k w N : Nat) (e : UInt64) : Prop where
   /-- The epoch of the vault's table. -/
   table : e = fw g (A 0) vTableEpoch
-  /-- The signatures are those of one Ed25519 instruction of the transaction. -/
-  sigs : Ed25519At g (A 1) k w
+  /-- The signatures are those of one Ed25519 instruction of the transaction, each over the statement in the data by the key of the next account. -/
+  sigs : ∃ wLen, Ed25519At g (A 1) k w wLen N ∧ ∀ j, j < N → SignedBy g w wLen (w + 2 + 14 * j) (A (j + 2)) (D + 2)
   all : N + 2 = c
-  /-- Each is of the statement in the data, by the key of the next account, which is a staker's of the vault. -/
-  each : ∀ j, j < N → IsStaker S g (A 0) (D + l) (A (j + 2)) ∧ SignedBy g w (w + 2 + 14 * j) (A (j + 2)) (D + 2)
+  /-- Each account after the second is a staker's of the vault, and signed the statement in the data. -/
+  each : ∀ j, j < N → IsStaker S g (A 0) (D + l) (A (j + 2)) ∧ ∃ wLen, Ed25519At g (A 1) k w wLen N ∧ SignedBy g w wLen (w + 2 + 14 * j) (A (j + 2)) (D + 2)
   /-- Their keys ascend, so that nobody is counted twice. -/
   ascend : ∀ j, j + 1 < N → keyAt g (A (j + 2) + sf sKey) < keyAt g (A (j + 3) + sf sKey)
   /-- And they are more than two thirds of what is left. -/
@@ -460,7 +498,7 @@ theorem certify_ok (T : Tidy S) (H : Has fs) (B : Began g0 g c A L D l) (data : 
   rw [show acct 1 = at_ (table + 8 * 1) from rfl, at_val, wk G6 (by decide) (W.walk.table 1 c2)] at a7; cases a7
   have G7 := G6.trans (to_later K7 (by decide))
   obtain ⟨m8, h8, h⟩ := Res.bind_ok h
-  obtain ⟨k, w, N, hk, ed, K8, wl, wh, w8a, w8b, Nb, w8c, w8d⟩ := signatures_ok T K7.flat w7 (rA 1 c2) (wk G7 (by decide) W.data) ⟨rD.1, by omega⟩ (by decide) h8
+  obtain ⟨k, w, len, N, hk, ed, K8, wl, wh, w8a, w8len, lenb, w8b, Nb, w8c, w8d⟩ := signatures_ok K7.flat w7 (rA 1 c2) (wk G7 (by decide) W.data) (by decide) h8
   have ed := in_ed G7 F lo (rA 1 c2) (b1_small K7.flat hk) ed
   have G8 := G7.trans (to_later K8 (by decide))
   have on8 : ∀ {q : Nat} {x : UInt64}, q < 2 ^ 40 → Off [(wSys, 8)] q 8 → Off sigsW q 8 → wd m6 q = some x → wd m8 q = some x := fun hq o1 o2 e =>
@@ -477,13 +515,13 @@ theorem certify_ok (T : Tidy S) (H : Has fs) (B : Began g0 g c A L D l) (data : 
   have G10 := (G8.trans (to_later K9 (by decide))).trans (to_later K10 (by decide))
   have on10 : ∀ {q : Nat} {x : UInt64}, q < 2 ^ 40 → Off [(kSigned, 8)] q 8 → Off [(kPrev, 8)] q 8 → wd m8 q = some x → wd m10 q = some x := fun hq o1 o2 e =>
     (K10.wd K9.flat (by omega) o2).trans ((K9.wd K8.flat (by omega) o1).trans e)
-  have Z : Laid m10 c A (A 0) (D + l) D w e := ⟨K10.flat, few, wk G10 (by decide) W.count, fun i hi => wk G10 (by have : table = 12884901920 := rfl; omega) (W.walk.table i hi), rA, ⟨on10 (by decide) (by decide) (by decide) v8, r0.1, by omega⟩,
-    ⟨wk G10 (by decide) W.prog, by omega, by omega⟩, ⟨wk G10 (by decide) W.data, rD.1, by omega⟩, ⟨on10 (by decide) (by decide) (by decide) w8a, wl, wh⟩, on10 (by decide) (by decide) (by decide) t8⟩
-  have I0 : Counted S m10 m10 c A (A 0) (D + l) D w e 0 := ⟨.refl K10.flat, on10 (by decide) (by decide) (by decide) w8c, on10 (by decide) (by decide) (by decide) w8d, .inl rfl,
+  have Z : Laid m10 c A (A 0) (D + l) D w len.toNat e := ⟨K10.flat, few, wk G10 (by decide) W.count, fun i hi => wk G10 (by have : table = 12884901920 := rfl; omega) (W.walk.table i hi), rA, ⟨on10 (by decide) (by decide) (by decide) v8, r0.1, by omega⟩,
+    ⟨wk G10 (by decide) W.prog, by omega, by omega⟩, ⟨wk G10 (by decide) W.data, rD.1, by omega⟩, ⟨on10 (by decide) (by decide) (by decide) w8a, on10 (by decide) (by decide) (by decide) w8len, lenb, wl, wh⟩, on10 (by decide) (by decide) (by decide) t8⟩
+  have I0 : Counted S m10 m10 c A (A 0) (D + l) D w len.toNat e 0 := ⟨.refl K10.flat, on10 (by decide) (by decide) (by decide) w8c, on10 (by decide) (by decide) (by decide) w8d, .inl rfl,
     ⟨0, (K10.wd K9.flat (by decide) (by decide)).trans w9, rfl⟩, w10, fun _ h => absurd h (Nat.not_lt_zero _), fun _ h => absurd h (Nat.not_lt_zero _)⟩
   have many : wd m10 wCount = some (.ofNat N.toNat) := by rw [UInt64.ofNat_toNat]; exact on10 (by decide) (by decide) (by decide) w8b
   obtain ⟨m11, h11, h⟩ := Res.bind_ok h
-  have I : Counted S m10 m11 c A (A 0) (D + l) D w e N.toNat := by
+  have I : Counted S m10 m11 c A (A 0) (D + l) D w len.toNat e N.toNat := by
     rcases unless_ok h11 with ⟨t, e'⟩ | ⟨t, h11⟩
     · obtain ⟨x, a1, a2⟩ := eq_held t
       rw [at_val, many] at a1
@@ -508,10 +546,12 @@ theorem certify_ok (T : Tidy S) (H : Has fs) (B : Began g0 g c A L D l) (data : 
   obtain ⟨m12, h12, -⟩ := Res.bind_ok h
   have l11 : wd m11 kLeft = some lf := (I.keeps.wd K10.flat (by decide) (by decide)).trans (on10 (by decide) (by decide) (by decide) l8)
   have most := (two_thirds_ok ((at_val m11 kLeft).trans l11) ((at_val m11 kSigned).trans hs) I.keeps.flat h12).1
-  refine ⟨k.toNat, w, N.toNat, e, et, ed, all, fun j hj => ?_, fun j hj => ?_, ?_⟩
+  refine ⟨k.toNat, w, N.toNat, e, et, ⟨len.toNat, ed, fun j hj => ?_⟩, all, fun j hj => ?_, fun j hj => ?_, ?_⟩
+  · have ra := rA (j + 2) (by omega)
+    exact in_signed G10 F lo ⟨wl, wh⟩ ⟨by omega, by omega⟩ ⟨ra.1, by omega⟩ ⟨by omega, by omega⟩ (I.each j hj).2
   · have ra := rA (j + 2) (by omega)
     obtain ⟨a, b⟩ := I.each j hj
-    exact ⟨in_staker G10 F lo ⟨r0.1, by omega⟩ ⟨by omega, by omega⟩ ⟨ra.1, by omega⟩ a, in_signed G10 F lo ⟨wl, wh⟩ ⟨by omega, by omega⟩ ⟨ra.1, by omega⟩ ⟨by omega, by omega⟩ b⟩
+    exact ⟨in_staker G10 F lo ⟨r0.1, by omega⟩ ⟨by omega, by omega⟩ ⟨ra.1, by omega⟩ a, len.toNat, ed, in_signed G10 F lo ⟨wl, wh⟩ ⟨by omega, by omega⟩ ⟨ra.1, by omega⟩ ⟨by omega, by omega⟩ b⟩
   · have ra := rA (j + 2) (by omega); have rb := rA (j + 3) (by omega)
     have sk : sf sKey = 96 := rfl
     have := I.ascend j hj

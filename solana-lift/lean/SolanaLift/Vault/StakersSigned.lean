@@ -90,8 +90,9 @@ def entryWord (g : GuestMem) (e k : Nat) : Nat := ((g.load .b2 (.ofNat (e + 2 * 
 
 /-- **The signature whose entry is at `e`** of the instruction with its data at `w`, is all in that instruction, by the key in the account at `a` and over the bytes at `f`. That it is a signature of those the runtime has
 checked: a transaction with one that is none is not carried out. -/
-structure SignedBy (g : GuestMem) (w e a f : Nat) : Prop where
+structure SignedBy (g : GuestMem) (w len e a f : Nat) : Prop where
   here : entryWord g e 1 = 0xffff ∧ entryWord g e 3 = 0xffff ∧ entryWord g e 6 = 0xffff
+  bounds : entryWord g e 2 + 32 ≤ len ∧ entryWord g e 4 + entryWord g e 5 ≤ len
   key : dgOf g (.ofNat (w + entryWord g e 2)) = dgOf g (.ofNat (a + sf sKey))
   long : entryWord g e 5 = finalLen
   said : bytesAt g (.ofNat (w + entryWord g e 4)) finalLen = bytesAt g (.ofNat f) finalLen
@@ -109,7 +110,7 @@ def signW : List (Nat × Nat) := [(slices, 192), (names, 8), (pdaAt, 32), (bumpA
 theorem signW_low : Low signW := by decide
 
 /-- What the loop reads and does not write: the vault, the program's address, the data, the table of accounts, the signatures' instruction and the epoch. -/
-structure Laid (g : GuestMem) (c : Nat) (A : Nat → Nat) (v p D w : Nat) (e : UInt64) : Prop where
+structure Laid (g : GuestMem) (c : Nat) (A : Nat → Nat) (v p D w len : Nat) (e : UInt64) : Prop where
   flat : Flat g
   few : c ≤ 32
   count : wd g countAt = some (.ofNat c)
@@ -118,18 +119,18 @@ structure Laid (g : GuestMem) (c : Nat) (A : Nat → Nat) (v p D w : Nat) (e : U
   vault : wd g kVault = some (.ofNat v) ∧ input ≤ v ∧ v < 2 ^ 41
   program : wd g idAt = some (.ofNat p) ∧ input ≤ p ∧ p < 2 ^ 41
   data : wd g dataAt = some (.ofNat D) ∧ input ≤ D ∧ D < 2 ^ 41
-  sigs : wd g wData = some (.ofNat w) ∧ input ≤ w ∧ w < 2 ^ 41
+  sigs : wd g wData = some (.ofNat w) ∧ wd g wLen = some (.ofNat len) ∧ len < 65536 ∧ input ≤ w ∧ w < 2 ^ 41
   epoch : wd g kTable = some e
 
 /-- After `i` signatures. -/
-structure Counted (S : Runtime) (g m : GuestMem) (c : Nat) (A : Nat → Nat) (v p D w : Nat) (e : UInt64) (i : Nat) : Prop where
+structure Counted (S : Runtime) (g m : GuestMem) (c : Nat) (A : Nat → Nat) (v p D w len : Nat) (e : UInt64) (i : Nat) : Prop where
   keeps : Keeps signW g m
   num : wd m wI = some (.ofNat i)
   entry : wd m wEntry = some (.ofNat (w + 2 + 14 * i))
   room : i = 0 ∨ i + 1 < c
   signed : ∃ s, wd m kSigned = some s ∧ s.toNat = ((List.range i).map fun j => counts g e (A (j + 2))).sum
   prev : wd m kPrev = some (if i = 0 then 0 else .ofNat (A (i + 1) + sf sKey))
-  each : ∀ j, j < i → IsStaker S g v p (A (j + 2)) ∧ SignedBy g w (w + 2 + 14 * j) (A (j + 2)) (D + 2)
+  each : ∀ j, j < i → IsStaker S g v p (A (j + 2)) ∧ SignedBy g w len (w + 2 + 14 * j) (A (j + 2)) (D + 2)
   ascend : ∀ j, j + 1 < i → keyAt g (A (j + 2) + sf sKey) < keyAt g (A (j + 3) + sf sKey)
 
 /-- What is read at a sum of a pointer and a word. -/
@@ -157,22 +158,24 @@ theorem signer_text : signer_ = .all [
     .unless (Kit.eq (at_ kPrev) 0) ascends, put kPrev (rec_ + lit (sf sKey)),
     weightThen, must 768 (Kit.le (at_ kWeight) (.lit 0xffffffffffffffff - at_ kSigned)), put kSigned (at_ kSigned + at_ kWeight), put wEntry (at_ wEntry + 14), put wI (at_ wI + 1)] := rfl
 
-variable {c v p D w i : Nat} {A : Nat → Nat} {e : UInt64}
+variable {c v p D w len i : Nat} {A : Nat → Nat} {e : UInt64}
 
 set_option maxHeartbeats 1000000 in
 /-- **One signature more.** -/
-theorem signed_one (T : Tidy S) (hf : fs[fStaker]? = some stakerF) (L : Laid g c A v p D w e) (I : Counted S g m c A v p D w e i) (h : signer_.eval S fs (n + 1) d m = .ok m') :
-    i + 2 < c ∧ Counted S g m' c A v p D w e (i + 1) := by
+theorem signed_one (T : Tidy S) (hf : fs[fStaker]? = some stakerF) (L : Laid g c A v p D w len e) (I : Counted S g m c A v p D w len e i) (h : signer_.eval S fs (n + 1) d m = .ok m') :
+    i + 2 < c ∧ Counted S g m' c A v p D w len e (i + 1) := by
   have i0 : input = 17179869184 := rfl
   have sk : sf sKey = 96 := rfl
   have F := I.keeps.flat
   have few := L.few
   have low := signW_low
-  have hiw := L.sigs.2; have hiD := L.data.2
+  have lenb := L.sigs.2.2.1
+  have hiw := L.sigs.2.2.2; have hiD := L.data.2
   have small : i ≤ 32 := by rcases I.room with r | r <;> omega
   -- Words that no step so far has written.
   have at_m : ∀ {q : Nat} {x : UInt64}, q < 2 ^ 40 → Off signW q 8 → wd g q = some x → wd m q = some x := fun hq o e => (I.keeps.wd L.flat (by omega) o).trans e
   have mw := at_m (q := wData) (by decide) (by decide) L.sigs.1
+  have ml := at_m (q := wLen) (by decide) (by decide) L.sigs.2.1
   have mD := at_m (q := dataAt) (by decide) (by decide) L.data.1
   have mc := at_m (q := countAt) (by decide) (by decide) L.count
   have mv := at_m (q := kVault) (by decide) (by decide) L.vault.1
@@ -188,8 +191,8 @@ theorem signed_one (T : Tidy S) (hf : fs[fStaker]? = some stakerF) (L : Laid g c
   obtain ⟨u, h1, h⟩ := Res.bind_ok h; obtain ⟨t1, eu⟩ := must_ok h1; rw [eu] at h; clear h1 eu
   obtain ⟨u, h1, h⟩ := Res.bind_ok h; obtain ⟨t3, eu⟩ := must_ok h1; rw [eu] at h; clear h1 eu
   obtain ⟨u, h1, h⟩ := Res.bind_ok h; obtain ⟨t6, eu⟩ := must_ok h1; rw [eu] at h; clear h1 eu
-  obtain ⟨u, h1, h⟩ := Res.bind_ok h; obtain ⟨-, eu⟩ := must_ok h1; rw [eu] at h; clear h1 eu
-  obtain ⟨u, h1, h⟩ := Res.bind_ok h; obtain ⟨-, eu⟩ := must_ok h1; rw [eu] at h; clear h1 eu
+  obtain ⟨u, h1, h⟩ := Res.bind_ok h; obtain ⟨tb2, eu⟩ := must_ok h1; rw [eu] at h; clear h1 eu
+  obtain ⟨u, h1, h⟩ := Res.bind_ok h; obtain ⟨tb4, eu⟩ := must_ok h1; rw [eu] at h; clear h1 eu
   obtain ⟨u, h1, h⟩ := Res.bind_ok h; obtain ⟨t5, eu⟩ := must_ok h1; rw [eu] at h; clear h1 eu
   obtain ⟨u, h1, h⟩ := Res.bind_ok h
   obtain ⟨eu, text⟩ := same_held (pieces finalLen) h1; rw [eu] at h; clear h1 eu
@@ -202,6 +205,23 @@ theorem signed_one (T : Tidy S) (hf : fs[fStaker]? = some stakerF) (L : Laid g c
   have e3 := word_is (k := 3) (by decide) t3
   have e6 := word_is (k := 6) (by decide) t6
   have e5 := word_is (k := 5) (by decide) t5
+  have bnd2 : entryWord g (w + 2 + 14 * i) 2 + 32 ≤ len := by
+    obtain ⟨x, y, a1, a2, le⟩ := le_held tb2
+    rw [at_val, ml] at a2; cases a2
+    obtain ⟨y2, z2, hy2, hz2, rfl⟩ := E.bin_some a1; cases hz2
+    obtain ⟨n2, l2⟩ := sig (.refl (W := []) F) (by decide) I.entry (k := 2) (by decide) hy2
+    have le : (y2 + (32 : UInt64)).toNat ≤ (UInt64.ofNat len).toNat := le
+    rw [UInt64.toNat_add, n2, show (32 : UInt64).toNat = 32 from rfl, Nat.mod_eq_of_lt (by omega), lit_toNat (by omega)] at le
+    exact le
+  have bnd4 : entryWord g (w + 2 + 14 * i) 4 + entryWord g (w + 2 + 14 * i) 5 ≤ len := by
+    obtain ⟨x, y, a1, a2, le⟩ := le_held tb4
+    rw [at_val, ml] at a2; cases a2
+    obtain ⟨y4, y5, hy4, hy5, rfl⟩ := E.bin_some a1
+    obtain ⟨n4, l4⟩ := sig (.refl (W := []) F) (by decide) I.entry (k := 4) (by decide) hy4
+    obtain ⟨n5, l5⟩ := sig (.refl (W := []) F) (by decide) I.entry (k := 5) (by decide) hy5
+    have le : (y4 + y5).toNat ≤ (UInt64.ofNat len).toNat := le
+    rw [UInt64.toNat_add, n4, n5, Nat.mod_eq_of_lt (by omega), lit_toNat (by omega)] at le
+    exact le
   -- The text that is signed.
   have said : bytesAt g (.ofNat (w + entryWord g (w + 2 + 14 * i) 4)) finalLen = bytesAt g (.ofNat (D + 2)) finalLen := by
     refine bytes_same 15 fun j hj => ?_
@@ -365,7 +385,7 @@ theorem signed_one (T : Tidy S) (hf : fs[fStaker]? = some stakerF) (L : Laid g c
   · intro j hj
     by_cases ej : j = i
     · subst ej
-      exact ⟨in_staker (I.keeps.trans K12) L.flat low L.vault.2 L.program.2 ⟨ra.1, by omega⟩ is, ⟨⟨e1, e3, e6⟩, key, e5, said⟩⟩
+      exact ⟨in_staker (I.keeps.trans K12) L.flat low L.vault.2 L.program.2 ⟨ra.1, by omega⟩ is, ⟨⟨e1, e3, e6⟩, ⟨bnd2, bnd4⟩, key, e5, said⟩⟩
     · exact I.each j (by omega)
   · intro j hj
     by_cases ej : j + 1 = i
@@ -373,8 +393,8 @@ theorem signed_one (T : Tidy S) (hf : fs[fStaker]? = some stakerF) (L : Laid g c
     · exact I.ascend j (by omega)
 
 /-- **All of them.** -/
-theorem signed_all (T : Tidy S) (hf : fs[fStaker]? = some stakerF) (L : Laid g c A v p D w e) {N : Nat} (hN : N < 2 ^ 32) (many : wd g wCount = some (.ofNat N)) : ∀ (n d i : Nat) {m m' : GuestMem}, i < N →
-    Counted S g m c A v p D w e i → (Stm.loop signer_ (Kit.lt (at_ wI) (at_ wCount))).eval S fs n d m = .ok m' → Counted S g m' c A v p D w e N
+theorem signed_all (T : Tidy S) (hf : fs[fStaker]? = some stakerF) (L : Laid g c A v p D w len e) {N : Nat} (hN : N < 2 ^ 32) (many : wd g wCount = some (.ofNat N)) : ∀ (n d i : Nat) {m m' : GuestMem}, i < N →
+    Counted S g m c A v p D w len e i → (Stm.loop signer_ (Kit.lt (at_ wI) (at_ wCount))).eval S fs n d m = .ok m' → Counted S g m' c A v p D w len e N
   | 0, _, _, _, _, _, _, h => by cases h
   | n + 1, d, i, m, m', hi, I, h => by
     obtain ⟨u, h1, h2⟩ := Res.bind_ok h
