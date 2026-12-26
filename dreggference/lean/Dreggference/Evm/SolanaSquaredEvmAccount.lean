@@ -25,7 +25,9 @@ to the reserve goes out by a leg. So the kernel's balance of the account is what
 * `one_refused_none_done`: with one side refused, or short, or not adding up, the kernel does nothing.
 * `gated_note_is_a_credential_holders`: where the pool asks for a credential, the owner of the note that is spent named one that the door takes, in the memo that is its
   `DRGLINK/BUS/v1` port.
-* `holder_leaves_alone`: from a vault that froze a holder takes its balance by two paths of the tries and its own signature, whoever left before.
+* `holder_leaves_alone`: a holder can exit a frozen vault with two trie paths and its own signature,
+  whoever left before. The signed recipient gets all whole units. The theorem accounts for the
+  remainder in base units, including when the balance is smaller than one ledger unit.
 * `Example.atomic_three_substrate_witness`: a transaction with all three that the kernel runs, and three that are off by a unit.
 
 **What these need.** `Checks` addresses the WETH9 circuit branch. The decoder must resolve that branch
@@ -738,7 +740,7 @@ open PanZk.Pool.Pool5Spend (pool5SpendCircuit pool5SpendCircuit_sat_implies_trac
 open PanZk.Pool.Pool5Spend.SlabAt (wordsAt)
 open PanZk.Authmesh.UniformBlindVc (vcBusCommit)
 open PanZk.Pool.Pool5JoinSplitAndPoi (pool5JoinSplitCircuit pool5JoinSplitCircuit_sat_implies_valid mkJoinSplitPubIo ValidPool5JoinSplit joinSplitBinding
-  joinSplitRouteHash jsBindTag ValidJoinSplitInput JsInputAt jsIn1Base jsFlatHash jsPub jsBodyEntry)
+  joinSplitRouteHash jsBindTag poiBusCommit poiBusSchemaV1 ValidJoinSplitInput JsInputAt jsIn1Base jsFlatHash jsPub jsBodyEntry)
 open PanZk.Pool.PoolSpend (TraceCollision)
 open PanZk.Zkvm.ShieldedPublicLiquidity (SpendPub noteAsset)
 open PanZk.Zkvm.CredentialGate (Door Era Presentation DoorAct admitted_holds_credential admitted_holds_standard
@@ -810,33 +812,54 @@ def PoolTerms.words (Z : PoolTerms) (tx : Digest) (x : PoolLeg) : List (BitVec 6
 
 def PoolLeg.made' (x : PoolLeg) : List (List (BitVec 64)) := x.made ++ [x.spend.intent, x.spend.keep₀, x.spend.keep₁]
 
-/-- The holder word named by the presented credential's port. -/
+/-- The public capability holder committed in the port. A venue can share this
+capability among all presenters. Each spend key stays private to the JoinSplit. -/
 def portHolder : Presentation → List (BitVec 64)
   | .uniformBlind s => s.leafHolder
   | .standardSdJwt s => s.leafHolder
   | .standardMdl s => s.leafHolder
 
-/-- This is an extra private comparison by the gate's backend on the JoinSplit assignment.
-A zero mask denotes a real input. The four words after the three flag wires are its secret key. -/
-def HolderAt (p : Presentation) (w : Nat → BitVec 64) (base : Nat) : Prop :=
-  w base = 0#64 → pkPrf5 (wordsAt w (base + 3) 4) = portHolder p
-
+/-- The ownership proof checked by the venue uses both spend nullifiers
+and the spend's anchor. Its memo binds the approved presentation. -/
 def GateTrace (Z : PoolTerms) (x : PoolLeg) (w : Nat → BitVec 64) : Prop :=
-  (pool5JoinSplitCircuit Z.d).Sat (mkJoinSplitPubIo x.shown.root Z.scope x.spend.nf₀ x.spend.nf₁
-    x.shown.cm₀ x.shown.cm₁ x.shown.asset x.shown.withdraw x.shown.fee x.shown.binding x.shown.link₀ x.shown.link₁) w ∧
-  HolderAt x.shown.p w 47 ∧ HolderAt x.shown.p w (jsIn1Base jsFlatHash Z.d jsPub jsBodyEntry)
+  (pool5JoinSplitCircuit Z.d).Sat (mkJoinSplitPubIo x.spend.anchor Z.scope x.spend.nf₀ x.spend.nf₁
+    x.shown.cm₀ x.shown.cm₁ x.shown.asset x.shown.withdraw x.shown.fee x.shown.binding x.shown.link₀ x.shown.link₁) w
+
+/-- The public comparisons performed before opening the JoinSplit. -/
+def checksOwnership (Z : PoolTerms) (x : PoolLeg) : Bool :=
+  decide (x.shown.root = x.spend.anchor ∧ x.shown.nf = x.spend.nf₁ ∧
+    x.shown.p.admitted.busPortCommit ≠ List.replicate 4 0#64 ∧
+    x.shown.recipient = List.replicate 4 0#64 ∧ x.shown.relayer = List.replicate 4 0#64 ∧
+    x.shown.chain = Z.scope ∧ x.shown.withdraw = 0#64 ∧ x.shown.fee = 0#64)
+
+theorem gateTrace_of_checks {Z : PoolTerms} {x : PoolLeg} {w : Nat → BitVec 64}
+    (checked : checksOwnership Z x = true)
+    (sat : (pool5JoinSplitCircuit Z.d).Sat (mkJoinSplitPubIo x.shown.root Z.scope x.spend.nf₀ x.shown.nf
+    x.shown.cm₀ x.shown.cm₁ x.shown.asset x.shown.withdraw x.shown.fee x.shown.binding x.shown.link₀ x.shown.link₁) w) : GateTrace Z x w := by
+  unfold checksOwnership at checked
+  obtain ⟨anchor, second, _⟩ := of_decide_eq_true checked
+  rw [anchor, second] at sat
+  exact sat
+
+#tooth wrong_ownership_nullifier_refused :
+    ∀ (Z : PoolTerms) (x : PoolLeg), x.shown.nf ≠ x.spend.nf₁ → checksOwnership Z x = false := by
+  intro Z x wrong
+  simp [checksOwnership, wrong]
+
+#assert_std_axioms gateTrace_of_checks wrong_ownership_nullifier_refused
 
 /-- What the gate checks beside the spend: a JoinSplit proof of the spend's nullifier whose memo is the `DRGLINK/BUS/v1` port of a presentation that the door
 lets in, with its proofs. No public word of these says who the holder is. -/
 structure GateShown (Z : PoolTerms) (G : Gate) (st : LegStatement) (x : PoolLeg) : Prop where
   admits : G.door.Admits G.era G.scope (BitVec.ofNat 64 st.slot) (G.challenge st.tx) x.shown.p
-  second : x.shown.nf = x.spend.nf₁
+  ownership : checksOwnership Z x = true
   proved : G.door.Proved G.pack x.shown.p
   uniform : ∀ s, x.shown.p = .uniformBlind s → G.door.uniform.port = true
   port : x.shown.p.admitted.busPortCommit.length = 4
   shaped : x.shown.root.length = 4 ∧ x.shown.cm₀.length = 4 ∧ x.shown.cm₁.length = 4 ∧ x.shown.asset.length = 4 ∧
     x.shown.link₀.length = 4 ∧ x.shown.link₁.length = 4
-  sat : ∃ w, GateTrace Z x w
+  sat : ∃ w, (pool5JoinSplitCircuit Z.d).Sat (mkJoinSplitPubIo x.shown.root Z.scope x.spend.nf₀ x.shown.nf
+    x.shown.cm₀ x.shown.cm₁ x.shown.asset x.shown.withdraw x.shown.fee x.shown.binding x.shown.link₀ x.shown.link₁) w
 
 /-- **What the shielded account's verifier checks**: the state before and after, a kept root, new nullifiers, the spend's proof, bound to the transaction, and
 that the account pays what the spend takes out. With a gate, what `GateShown` says too. -/
@@ -905,27 +928,35 @@ theorem gate_port (hG : Dsig.Curves.P256.GroupLaw) {G : Gate} {st : LegStatement
     exact ⟨.standardMdl ⟨_, _, s, hadm.hrequest, hadm.hok, hadm.hreadable, a⟩, ht, rfl, hadm.hunrevoked,
       s.busSchema, s.effBudget, s.effOps, salt, len, pin⟩
 
-/-- The gate checked a trace slot, and the spend names the same nullifier. Equality of
-the decoded indices forces the JoinSplit slot to be real whenever the spend slot is real. -/
+/-- The same private key opens both nullifiers at the same index.
+For a real spend the checked JoinSplit contains that key in its real slot
+and its association link commits to the very note the spend consumed. -/
 theorem gate_owner {d : Nat} {rootS rootJ scope nf txS txJ link : List (BitVec 64)}
-    {eff val : BitVec 64} {p : Presentation} {w : Nat → BitVec 64} {b : Nat}
+    {eff val : BitVec 64} {w : Nat → BitVec 64} {b : Nat}
     (hd : 2 * d < 64) (hs : scope.length = 4)
     (v : ValidInput5 d rootS scope nf txS eff) {j : ValidJoinSplitInput d rootJ scope txJ nf link val}
-    (atSlot : JsInputAt w b j) (owner : HolderAt p w b) :
+    (atSlot : JsInputAt w b j) :
     (v.skSpend = j.skSpend ∧ v.leafIdx = j.leafIdx ∧
-      (v.isDummy = false → j.isDummy = false ∧ pkPrf5 v.skSpend = portHolder p)) ∨
+      (v.isDummy = false → j.isDummy = false ∧ w b = 0#64 ∧
+        v.skSpend = wordsAt w (b + 3) 4 ∧
+        link = poiBusCommit poiBusSchemaV1 v.cm v.leafIdx scope 0#64 j.busSalt)) ∨
       TraceCollision (nullifierCalls v j) := by
-  rcases same_nullifier_same_note hs v j with ⟨sk, _, idx⟩ | c
+  rcases same_nullifier_same_note hs v j with ⟨sk, cm, idx⟩ | c
   · refine .inl ⟨sk, idx, fun real => ?_⟩
     have hj := real_spend_real_joinSplit hd v j real idx
-    exact ⟨hj, by rw [sk, atSlot.2.2.1]; exact owner (atSlot.1 hj)⟩
+    refine ⟨hj, atSlot.1 hj, sk.trans atSlot.2.2.1, ?_⟩
+    rw [cm, idx]
+    simpa [hj] using j.hpoiLink
   · exact .inr c
 
 abbrev GateOpening (Z : PoolTerms) (x : PoolLeg) :=
-  ValidPool5JoinSplit Z.d x.shown.root Z.scope x.spend.nf₀ x.spend.nf₁ x.shown.cm₀ x.shown.cm₁
+  ValidPool5JoinSplit Z.d x.spend.anchor Z.scope x.spend.nf₀ x.spend.nf₁ x.shown.cm₀ x.shown.cm₁
     x.shown.asset x.shown.withdraw x.shown.fee x.shown.binding x.shown.link₀ x.shown.link₁
 
-/-- **Notes of a regulated asset are taken out by who has a credential.** Whoever made the presentation the leg shows holds a credential that the door
+/-- **Each real spend opens in the JoinSplit naming the admitted credential.**
+The capability is the venue's. The private spend keys and note commitments
+occur in the matching slots of the proof bound to the credential port.
+Whoever made the presentation the leg shows holds a credential that the door
 takes, with a tag that is not revoked. The spend has an opening of the note it takes and the JoinSplit has an opening; every opening of the JoinSplit
 has the presentation's port as its own memo, and the key and place of every opening of the spend's note are its input's: so the note's owner named
 that credential. Each exception is a pair of calls of a hash that collide, at those openings and the words the leg shows. -/
@@ -947,23 +978,33 @@ theorem gated_note_is_a_credential_holders (hG : Dsig.Curves.P256.GroupLaw) {Z :
           v.skSpend = V.in0.skSpend ∧ v.leafIdx = V.in0.leafIdx ∨ TraceCollision (nullifierCalls v V.in0)) ∧
         ∀ e (v : ValidInput5 Z.d x.spend.anchor Z.scope x.spend.nf₁ (noteAsset Z.asset) e),
           v.skSpend = V.in1.skSpend ∧ v.leafIdx = V.in1.leafIdx ∨ TraceCollision (nullifierCalls v V.in1)) ∧
-      ∃ (w : Nat → BitVec 64) (V : GateOpening Z x), GateTrace Z x w ∧ JsInputAt w 47 V.in0 ∧
-        JsInputAt w (jsIn1Base jsFlatHash Z.d jsPub jsBodyEntry) V.in1 ∧
+      (∃ (w : Nat → BitVec 64) (V : GateOpening Z x), GateTrace Z x w ∧ JsInputAt w 47 V.in0 ∧
+        JsInputAt w (jsIn1Base jsFlatHash Z.d jsPub jsBodyEntry) V.in1) ∧
+      ∀ (w : Nat → BitVec 64) (V : GateOpening Z x), JsInputAt w 47 V.in0 →
+        JsInputAt w (jsIn1Base jsFlatHash Z.d jsPub jsBodyEntry) V.in1 →
         (∀ e (v : ValidInput5 Z.d x.spend.anchor Z.scope x.spend.nf₀ (noteAsset Z.asset) e),
           (v.skSpend = V.in0.skSpend ∧ v.leafIdx = V.in0.leafIdx ∧
-            (v.isDummy = false → V.in0.isDummy = false ∧ pkPrf5 v.skSpend = portHolder x.shown.p)) ∨
+            (v.isDummy = false → V.in0.isDummy = false ∧ w 47 = 0#64 ∧
+              v.skSpend = wordsAt w (47 + 3) 4 ∧
+              x.shown.link₀ = poiBusCommit poiBusSchemaV1 v.cm v.leafIdx Z.scope 0#64 V.in0.busSalt)) ∨
           TraceCollision (nullifierCalls v V.in0)) ∧
         ∀ e (v : ValidInput5 Z.d x.spend.anchor Z.scope x.spend.nf₁ (noteAsset Z.asset) e),
           (v.skSpend = V.in1.skSpend ∧ v.leafIdx = V.in1.leafIdx ∧
-            (v.isDummy = false → V.in1.isDummy = false ∧ pkPrf5 v.skSpend = portHolder x.shown.p)) ∨
+            (v.isDummy = false → V.in1.isDummy = false ∧ w (jsIn1Base jsFlatHash Z.d jsPub jsBodyEntry) = 0#64 ∧
+              v.skSpend = wordsAt w ((jsIn1Base jsFlatHash Z.d jsPub jsBodyEntry) + 3) 4 ∧
+              x.shown.link₁ = poiBusCommit poiBusSchemaV1 v.cm v.leafIdx Z.scope 0#64 V.in1.busSalt)) ∨
           TraceCollision (nullifierCalls v V.in1) := by
   have g := h.gated G gate
   obtain ⟨a, takes, tag, live, port⟩ := gate_port hG (G := G) (st := st) g.admits g.proved g.uniform
   obtain ⟨_, e₀, e₁, _, _, _, v₀, v₁, _, _, _, _, _, _, _, _, _, bal, _⟩ := pool_leg_pays h
-  obtain ⟨w, hw⟩ := g.sat
+  obtain ⟨w, sat⟩ := g.sat
+  have hw := gateTrace_of_checks g.ownership sat
+  have checked := g.ownership
+  unfold checksOwnership at checked
+  obtain ⟨anchor, second, _⟩ := of_decide_eq_true checked
   obtain ⟨s1, s2, s3, s4, s5, s6⟩ := g.shaped
-  obtain ⟨V, at₀, at₁⟩ := pool5JoinSplitCircuit_sat_implies_valid Z.d Z.shallow x.shown.root Z.scope x.spend.nf₀ x.spend.nf₁ x.shown.cm₀ x.shown.cm₁
-    x.shown.asset x.shown.withdraw x.shown.fee _ x.shown.link₀ x.shown.link₁ s1 Z.scope4 h.shaped.nf₀ h.shaped.nf₁ s2 s3 s4 rfl s5 s6 w hw.1
+  obtain ⟨V, at₀, at₁⟩ := pool5JoinSplitCircuit_sat_implies_valid Z.d Z.shallow x.spend.anchor Z.scope x.spend.nf₀ x.spend.nf₁ x.shown.cm₀ x.shown.cm₁
+    x.shown.asset x.shown.withdraw x.shown.fee _ x.shown.link₀ x.shown.link₁ (anchor ▸ s1) Z.scope4 h.shaped.nf₀ h.shaped.nf₁ s2 s3 s4 rfl s5 s6 w hw
   have contributes : (0 < e₀.toNat ∧ v₀.isDummy = false) ∨ (0 < e₁.toNat ∧ v₁.isDummy = false) := by
     have := h.small.1
     by_cases pos : 0 < e₀.toNat
@@ -976,12 +1017,13 @@ theorem gated_note_is_a_credential_holders (hG : Dsig.Curves.P256.GroupLaw) {Z :
       cases r : v₁.isDummy with
       | false => rfl
       | true => simp [v₁.heff, r] at pos'
-  exact ⟨a, takes, tag, live, port, g.second, ⟨e₀, e₁, v₀, v₁, contributes⟩,
+  exact ⟨a, takes, tag, live, port, second, ⟨e₀, e₁, v₀, v₁, contributes⟩,
     fun U => ⟨joinSplit_names_port U x.shown.recipient x.shown.relayer x.shown.chain _ g.port rfl,
       fun _ v => (same_nullifier_same_note Z.scope4 v U.in0).imp_left fun eq => ⟨eq.1, eq.2.2⟩,
       fun _ v => (same_nullifier_same_note Z.scope4 v U.in1).imp_left fun eq => ⟨eq.1, eq.2.2⟩⟩,
-    w, V, hw, at₀, at₁, fun _ v => gate_owner Z.shallow Z.scope4 v at₀ hw.2.1,
-    fun _ v => gate_owner Z.shallow Z.scope4 v at₁ hw.2.2⟩
+    ⟨w, V, hw, at₀, at₁⟩, fun _ _ left right =>
+    ⟨fun _ v => gate_owner Z.shallow Z.scope4 v left,
+      fun _ v => gate_owner Z.shallow Z.scope4 v right⟩⟩
 
 end
 
@@ -1413,7 +1455,8 @@ theorem holder_can_show {K : Terms} {v : VkAccount} {S : State} {q : BitVec 64} 
   · exact ⟨pathOf_wf w2 _, pathOf_open w2 _⟩
   · exact ⟨(pathOf_get w2 _).trans h1, U256.toNat_lt _⟩
 
-/-- What the vault keeps of an account that froze: the slots whose holders left and what it paid them, in the ledger's asset. -/
+/-- Frozen slots and aggregate payout, as in `Frozen::take`. The credit ledger records the
+units returned to the caller for each signed destination. -/
 structure Left where
   marks : List U256
   paid : Nat
@@ -1423,9 +1466,9 @@ def Left.pay (F : Left) (x : Leaving) (amount : Nat) : Left :=
   ⟨x.slot :: F.marks, F.paid + amount,
     fun recipient => if recipient = x.destination then F.credit recipient + amount else F.credit recipient⟩
 
-/-- The vault pays a holder its balance once, in whole units of the asset, out of the account's port. -/
+/-- Pay the integer quotient, marking the slot even for a zero payout. -/
 def takes (K : Terms) (port : Nat) (F : Left) (x : Leaving) : Option Left :=
-  if x.slot ∉ F.marks ∧ K.unit ∣ x.value ∧ F.paid + x.value / K.unit ≤ port then
+  if x.slot ∉ F.marks ∧ F.paid + x.value / K.unit ≤ port then
     some (F.pay x (x.value / K.unit))
   else none
 
@@ -1435,12 +1478,22 @@ def leaveAll (K : Terms) (port : Nat) : Left → List Leaving → Option Left
 
 /-- The holders who left: each once, none the reserve, and paid together no more than they had. -/
 def Behind (K : Terms) (S : State) (F : Left) : Prop :=
-  ∃ hs : List Address, F.marks = slotsOf hs ∧ (slotsOf hs).Nodup ∧ K.slot ∉ slotsOf hs ∧ K.unit * F.paid = sumOf (tokenStore S K.token) (slotsOf hs)
+  ∃ hs : List Address, F.marks = slotsOf hs ∧ (slotsOf hs).Nodup ∧ K.slot ∉ slotsOf hs ∧ K.unit * F.paid ≤ sumOf (tokenStore S K.token) (slotsOf hs)
+
+/-- Base units left over from the marked slots. This is computed from the frozen state
+and the payout counter, with no additional field in the vault. -/
+def Left.retained (F : Left) (K : Terms) (S : State) : Nat :=
+  sumOf (tokenStore S K.token) F.marks - K.unit * F.paid
+
+theorem Behind.total {K : Terms} {S : State} {F : Left} (b : Behind K S F) :
+    K.unit * F.paid + F.retained K S = sumOf (tokenStore S K.token) F.marks := by
+  obtain ⟨hs, hm, _, _, le⟩ := b
+  rw [Left.retained, hm]
+  exact Nat.add_sub_of_le le
 
 /-- **The vault can pay whoever comes next.** After any holders left, the port has what one more is owed. -/
 theorem takes_next {K : Terms} {v : VkAccount} {S : State} {q : BitVec 64} {T port : Nat} (a : EvmVkAccount K v S q T) (has : net v.port K.asset ≤ port)
-    {F : Left} (b : Behind K S F) {x : Leaving} (other : x.slot ≠ K.slot) (bal : x.value = (tokenStore S K.token x.slot).toNat) (new : x.slot ∉ F.marks)
-    (whole : K.unit ∣ x.value) :
+    {F : Left} (b : Behind K S F) {x : Leaving} (other : x.slot ≠ K.slot) (bal : x.value = (tokenStore S K.token x.slot).toNat) (new : x.slot ∉ F.marks) :
     ∃ G, takes K port F x = some G ∧ Behind K S G := by
   obtain ⟨hs, hm, nd, away, paid⟩ := b
   have nd' : (slotsOf (x.holder :: hs)).Nodup := by
@@ -1452,33 +1505,71 @@ theorem takes_next {K : Terms} {v : VkAccount} {S : State} {q : BitVec 64} {T po
   have total : sumOf (tokenStore S K.token) (slotsOf (x.holder :: hs)) = x.value + sumOf (tokenStore S K.token) (slotsOf hs) := by
     rw [bal]; rfl
   have mono : (K.unit : Int) * net v.port K.asset ≤ K.unit * port := Int.mul_le_mul_of_nonneg_left has (Int.natCast_nonneg _)
-  have div := Nat.mul_div_cancel' whole
-  have step : K.unit * (F.paid + x.value / K.unit) = sumOf (tokenStore S K.token) (slotsOf (x.holder :: hs)) := by
+  have div := Nat.mul_div_le x.value K.unit
+  have step : K.unit * (F.paid + x.value / K.unit) ≤ sumOf (tokenStore S K.token) (slotsOf (x.holder :: hs)) := by
     rw [Nat.mul_add, total]; omega
   have fits : F.paid + x.value / K.unit ≤ port := by
-    refine Nat.le_of_mul_le_mul_left (Nat.le_trans step.le ?_) K.unit_pos
+    refine Nat.le_of_mul_le_mul_left (Nat.le_trans step ?_) K.unit_pos
     have : ((sumOf (tokenStore S K.token) (slotsOf (x.holder :: hs)) : Nat) : Int) ≤ ((K.unit * port : Nat) : Int) := by
       rw [Int.natCast_mul]; exact Int.le_trans cover mono
     exact Int.ofNat_le.1 this
-  exact ⟨_, ite_eq_left ⟨new, whole, fits⟩, x.holder :: hs, by simp only [Left.pay, hm]; rfl, nd', away', step⟩
+  exact ⟨_, ite_eq_left ⟨new, fits⟩, x.holder :: hs, by simp only [Left.pay, hm]; rfl, nd', away', step⟩
 
 theorem takes_some {K : Terms} {port : Nat} {F G : Left} {x : Leaving} (h : takes K port F x = some G) :
-    x.slot ∉ F.marks ∧ K.unit ∣ x.value ∧ G = F.pay x (x.value / K.unit) := by
+    x.slot ∉ F.marks ∧ F.paid + x.value / K.unit ≤ port ∧ G = F.pay x (x.value / K.unit) := by
   unfold takes at h
   split at h
-  · rename_i c; exact ⟨c.1, c.2.1, (Option.some.inj h).symm⟩
+  · rename_i c; exact ⟨c.1, c.2, (Option.some.inj h).symm⟩
   · cases h
 
-/-- The new credit goes only to the signed recipient and accounts for the whole balance. -/
+/-- For the Rust field widths, the floor payout passes `Frozen::take`'s `small` check,
+the conversion of the quotient to u64 and the checked addition. Positivity of `unit`
+is already part of the account terms. -/
+theorem takes_word_bounds {K : Terms} {port : Nat} {F G : Left} {x : Leaving}
+    (t : takes K port F x = some G) (unitFits : K.unit < 2 ^ 64) (portFits : port < 2 ^ 64) :
+    x.value < 2 ^ 128 ∧ x.value / K.unit < 2 ^ 64 ∧ F.paid + x.value / K.unit < 2 ^ 64 := by
+  have total := Nat.lt_of_le_of_lt (takes_some t).2.1 portFits
+  have q : x.value / K.unit < 2 ^ 64 := by omega
+  have bound : x.value < K.unit * (x.value / K.unit + 1) := by
+    rw [Nat.mul_add, Nat.mul_one]
+    have parts := Nat.div_add_mod x.value K.unit
+    have rem := Nat.mod_lt x.value K.unit_pos
+    omega
+  have fits : K.unit * (x.value / K.unit + 1) ≤ 2 ^ 64 * 2 ^ 64 :=
+    Nat.mul_le_mul unitFits.le q
+  exact ⟨Nat.lt_of_lt_of_le bound fits, q, total⟩
+
+/-- Each marked slot adds exactly its own remainder to the retained total. -/
+theorem takes_retained {K : Terms} {port : Nat} {S : State} {F G : Left} {x : Leaving}
+    (before : Behind K S F) (after : Behind K S G) (bal : x.value = (tokenStore S K.token x.slot).toNat)
+    (t : takes K port F x = some G) :
+    G.retained K S = F.retained K S + x.value % K.unit := by
+  obtain ⟨_, _, rfl⟩ := takes_some t
+  have pre := before.total
+  have post := after.total
+  change K.unit * (F.paid + x.value / K.unit) + (F.pay x (x.value / K.unit)).retained K S =
+    (tokenStore S K.token x.slot).toNat + sumOf (tokenStore S K.token) F.marks at post
+  rw [Nat.mul_add, ← bal] at post
+  have parts := Nat.div_add_mod x.value K.unit
+  omega
+
+/-- Only the signed recipient gets the quotient. Its value in base units plus the
+remainder is the full balance, and the remainder is strictly smaller than a unit. -/
 theorem takes_credit {K : Terms} {port : Nat} {F G : Left} {x : Leaving} {frozen to : Digest}
     (shown : LeavingShown K frozen to x) (t : takes K port F x = some G) :
-    G.paid = F.paid + x.value / K.unit ∧ G.credit to = F.credit to + x.value / K.unit ∧
-    K.unit * (G.credit to - F.credit to) = x.value ∧
+    G.paid ≤ port ∧ G.paid = F.paid + x.value / K.unit ∧ G.credit to = F.credit to + x.value / K.unit ∧
+    K.unit * (G.credit to - F.credit to) + x.value % K.unit = x.value ∧ x.value % K.unit < K.unit ∧
+    (K.unit ∣ x.value → K.unit * (G.credit to - F.credit to) = x.value) ∧
     ∀ other, other ≠ to → G.credit other = F.credit other := by
-  obtain ⟨_, whole, rfl⟩ := takes_some t
-  simp [Left.pay, shown.payee, Nat.mul_div_cancel' whole]
-  intro other ne
-  simp [ne]
+  obtain ⟨_, fits, rfl⟩ := takes_some t
+  have credit : (F.pay x (x.value / K.unit)).credit to = F.credit to + x.value / K.unit :=
+    ite_eq_left shown.payee.symm
+  refine ⟨fits, rfl, credit, ?_, Nat.mod_lt _ K.unit_pos, ?_, ?_⟩
+  · rw [credit, Nat.add_sub_cancel_left, Nat.div_add_mod]
+  · rw [credit, Nat.add_sub_cancel_left]
+    exact fun whole => Nat.mul_div_cancel' whole
+  · intro other ne
+    exact ite_eq_right fun eq => ne (eq.trans shown.payee)
 
 theorem leaveAll_behind {K : Terms} {v : VkAccount} {S : State} {q : BitVec 64} {T port : Nat} (a : EvmVkAccount K v S q T)
     (has : net v.port K.asset ≤ port) : ∀ (xs : List Leaving) {F G : Left}, (∀ x ∈ xs, ∃ to, LeavingShown K v.commitment to x) → Behind K S F →
@@ -1491,30 +1582,35 @@ theorem leaveAll_behind {K : Terms} {v : VkAccount} {S : State} {q : BitVec 64} 
     rcases leaving_is_the_balance a sh with bal | br
     rotate_left
     · exact .inr ⟨x, List.mem_cons_self .., br⟩
-    obtain ⟨G', t', b'⟩ := takes_next a has b sh.other bal (takes_some t).1 (takes_some t).2.1
+    obtain ⟨G', t', b'⟩ := takes_next a has b sh.other bal (takes_some t).1
     obtain rfl := Option.some.inj (t.symm.trans t')
     exact (leaveAll_behind a has xs (fun y m => shown y (List.mem_cons_of_mem _ m)) b' h).imp_right
       fun ⟨y, m, br⟩ => ⟨y, List.mem_cons_of_mem _ m, br⟩
 
-/-- **Whoever has a balance leaves with it, and asks nobody.** The vault that froze has the account's commitment and its port. Whichever holders left
-before, a holder who has not makes a showing of its balance from the state and its own key, and the vault takes it and pays it. Otherwise a hash is broken,
-at inputs of a showing that the vault took or at the state's own. The state is what a holder needs beside its key: who has two paths of it has enough. -/
+/-- A holder who has not left can exit after any earlier holders, using two trie paths
+and its own signature. The signed recipient gets the floor of the balance in ledger units.
+The remaining base units stay in the vault, including for a sub-unit balance. The only
+exceptions are hash failures in an earlier showing or the holder's state. -/
 theorem holder_leaves_alone {K : Terms} {v : VkAccount} {S : State} {q : BitVec 64} {T port : Nat} (a : EvmVkAccount K v S q T)
     (has : net v.port K.asset ≤ port) {before : List Leaving} (shown : ∀ x ∈ before, ∃ to, LeavingShown K v.commitment to x) {F : Left}
     (left : leaveAll K port ⟨[], 0, fun _ => 0⟩ before = some F) {to : Digest} {holder : Address} (other : balanceSlot holder.toU256 ≠ K.slot)
     (stays : balanceSlot holder.toU256 ∉ F.marks)
-    (whole : K.unit ∣ (tokenStore S K.token (balanceSlot holder.toU256)).toNat)
     (signed : SignedBy (K.exitMessage v.commitment to (tokenStore S K.token (balanceSlot holder.toU256)).toNat) holder) :
     (∃ x G, LeavingShown K v.commitment to x ∧ x.holder = holder ∧ x.destination = to ∧
       x.value = (tokenStore S K.token (balanceSlot holder.toU256)).toNat ∧
       takes K port F x = some G ∧ Behind K S G ∧ G.marks = balanceSlot holder.toU256 :: F.marks ∧
-      G.paid = F.paid + (tokenStore S K.token (balanceSlot holder.toU256)).toNat / K.unit ∧
+      G.retained K S = F.retained K S + (tokenStore S K.token (balanceSlot holder.toU256)).toNat % K.unit ∧
+      G.paid ≤ port ∧ G.paid = F.paid + (tokenStore S K.token (balanceSlot holder.toU256)).toNat / K.unit ∧
       G.credit to = F.credit to + (tokenStore S K.token (balanceSlot holder.toU256)).toNat / K.unit ∧
-      K.unit * (G.credit to - F.credit to) = (tokenStore S K.token (balanceSlot holder.toU256)).toNat ∧
+      K.unit * (G.credit to - F.credit to) + (tokenStore S K.token (balanceSlot holder.toU256)).toNat % K.unit =
+        (tokenStore S K.token (balanceSlot holder.toU256)).toNat ∧
+      (tokenStore S K.token (balanceSlot holder.toU256)).toNat % K.unit < K.unit ∧
+      (K.unit ∣ (tokenStore S K.token (balanceSlot holder.toU256)).toNat →
+        K.unit * (G.credit to - F.credit to) = (tokenStore S K.token (balanceSlot holder.toU256)).toNat) ∧
       ∀ other, other ≠ to → G.credit other = F.credit other) ∨
     (∃ x ∈ before, LeaveBroken K S q x) ∨ Clash ((balanceSlot holder.toU256).toBytes :: stateBytes S) := by
   have none_left : Behind K S ⟨[], 0, fun _ => 0⟩ :=
-    ⟨[], rfl, List.nodup_nil, List.not_mem_nil, Nat.mul_zero _⟩
+    ⟨[], rfl, List.nodup_nil, List.not_mem_nil, (Nat.mul_zero _).le⟩
   rcases leaveAll_behind a has before shown none_left left with b | br
   rotate_left
   · exact .inr (.inl br)
@@ -1522,13 +1618,15 @@ theorem holder_leaves_alone {K : Terms} {v : VkAccount} {S : State} {q : BitVec 
   rotate_left
   · exact .inr (.inr c)
   have at_ : x.slot = balanceSlot holder.toU256 := by unfold Leaving.slot; rw [who]
-  obtain ⟨G, t, safe⟩ := takes_next a has b (at_ ▸ other) (at_ ▸ val) (at_ ▸ stays) (val.symm ▸ whole)
+  obtain ⟨G, t, safe⟩ := takes_next a has b (at_ ▸ other) (at_ ▸ val) (at_ ▸ stays)
+  have dust := takes_retained b safe (at_ ▸ val) t
+  rw [val] at dust
   have payment := takes_credit sh t
   rw [val] at payment
   have marks : G.marks = balanceSlot holder.toU256 :: F.marks := by
     rw [(takes_some t).2.2, ← at_]
     rfl
-  exact .inl ⟨x, G, sh, who, sh.payee, val, t, safe, marks, payment⟩
+  exact .inl ⟨x, G, sh, who, sh.payee, val, t, safe, marks, dust, payment⟩
 
 theorem leaveAll_marks {K : Terms} {port : Nat} : ∀ (xs : List Leaving) {F G : Left}, leaveAll K port F xs = some G → ∀ y ∈ F.marks, y ∈ G.marks
   | [], _, _, h => by obtain rfl := Option.some.inj h; exact fun _ m => m
@@ -1759,7 +1857,8 @@ end Example
   stepName_spec named_commit_inj commit_inj message_inj admitWeth9_iff admitWeth9_emitted admitWeth9_mismatch no_batch_without_pin EvmShown.provenance
   evm_leg_runs EvmVkAccount.after EvmVkAccount.after_step
   pool_leg_pays gate_port gate_owner gated_note_is_a_credential_holders svm_pays svm_debit legs_at legs_solvent
-  atomic_exec_sound atomic_svm_evm_pool5_exec_sound atomic_to_the_unit one_refused_none_done leaving_is_the_balance holder_can_show takes_next takes_some takes_credit leaveAll_behind
+  atomic_exec_sound atomic_svm_evm_pool5_exec_sound atomic_to_the_unit one_refused_none_done leaving_is_the_balance holder_can_show Behind.total takes_next takes_some
+  takes_word_bounds takes_retained takes_credit leaveAll_behind
   holder_leaves_alone no_balance_leaves_twice Example.svm_ran Example.ts_ran Example.account_is Example.tx_runs Example.tx_refused
   Example.atomic_three_substrate_witness
 
