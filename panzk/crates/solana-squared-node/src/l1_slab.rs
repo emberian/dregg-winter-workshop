@@ -13,7 +13,7 @@ use crate::l1_shown::SlabCheck;
 /// Calls that a check may take. A spend takes some forty.
 const MOST_CALLS: usize = 256;
 /// Steps by which an account grows in one transaction.
-const STEPS_AT_ONCE: usize = 12;
+const STAGE_STEPS: usize = 12;
 /// The same in the one that makes the account. Solana runs 64 instructions in a transaction, those that programs call among them.
 const STEPS_WITH_IT: usize = 48;
 /// What a call works for: its compute units less those that it does not count.
@@ -95,15 +95,14 @@ impl<R: L1Rpc> VaultClient<R> {
         let own = || vec![signer(payer), rw(at)];
         let head = self.rpc.data_prefix(&at, wire::VK_HEADER_BYTES)?.filter(|h| !h.is_empty());
         if head.as_ref().and_then(|h| h.get(wire::VK_PHASE)) != Some(&wire::PHASE_FROZEN) {
-            let written = match &head {
-                Some(h) => u32::from_le_bytes(bytes_at(h, wire::VK_WRITTEN)?) as usize,
-                None => {
-                    let data = [&[wire::OP_INIT_VK][..], digest, &(payload.len() as u32).to_le_bytes()].concat();
-                    self.send(&[ix([own(), vec![ro(SYSTEM)]].concat(), data)], &[payer], CALL_UNITS)?;
-                    0
-                }
-            };
-            self.write_bytes(program, at, payload, written)?;
+            if head.is_none() {
+                let data = [&[wire::OP_INIT_VK][..], digest, &(payload.len() as u32).to_le_bytes()].concat();
+                self.send(&[ix([own(), vec![ro(SYSTEM)]].concat(), data)], &[payer], CALL_UNITS)?;
+            }
+            // One that is being checked has all of it.
+            if head.as_ref().and_then(|h| h.get(wire::VK_PHASE)).is_none_or(|p| *p == wire::PHASE_WRITING) {
+                self.write_bytes(program, at, payload)?;
+            }
             // The program checks a key before it seals it, some thousands of its terms a call.
             let mut sealed = false;
             for i in 0..MOST_CALLS as u32 {
@@ -200,7 +199,7 @@ impl One<'_> {
                 if has.len() < size {
                     // It has its whole size before the first piece.
                     let steps: Vec<Instruction> = (has.len() / wire::MAX_RESIZE_STEP..size.div_ceil(wire::MAX_RESIZE_STEP)).map(grows).collect();
-                    return Ok(steps.chunks(STEPS_AT_ONCE).map(|s| Call::new(s.to_vec(), CALL_UNITS)).collect());
+                    return Ok(steps.chunks(STAGE_STEPS).map(|s| Call::new(s.to_vec(), CALL_UNITS)).collect());
                 }
                 let from = wire::stage_payload_off_for_tier(p.security_tier).ok_or("a proof of no tier")?;
                 let written = u32::from_le_bytes(bytes_at(&h, wire::STAGE_WRITTEN)?) as usize;

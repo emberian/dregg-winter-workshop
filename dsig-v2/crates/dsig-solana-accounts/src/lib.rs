@@ -118,6 +118,8 @@ pub fn wipe_close_and_refund(target: &mut AccountView, refund: &mut AccountView)
 
 // These phases cannot be written to or used as a verifying key. Start
 // hashing only after all source and lowered bytes have been checked.
+// A key whose check takes several calls is not written to from the first of them on.
+const VK_CHECKING: u8 = 6;
 const VK_HASH_LEFT: u8 = 4;
 const VK_HASH_RIGHT: u8 = 5;
 
@@ -184,8 +186,10 @@ pub fn key(
         }
 
         // OP_WRITE_VK: data = [offset: u32][chunk bytes]
+        // In any order, and again, until the first call that checks the key: its digest is of all of it, so a piece that is not there makes another key, which nobody asks for. So all pieces can go out at once.
+        // `VK_WRITTEN` is the end of the last one. Without bytes the account grows by one step.
         // accounts = [writer (signer), vk_pda (mut)]
-        (OP_WRITE_VK, [writer, vk]) if data.len() > 4 && data.len() <= 4 + MAX_CHUNK => {
+        (OP_WRITE_VK, [writer, vk]) if data.len() >= 4 && data.len() <= 4 + MAX_CHUNK => {
             if !writer.is_signer() || !vk.owned_by(id) || vk.data_len() < VK_HEADER_BYTES {
                 return Err(STATE);
             }
@@ -202,7 +206,7 @@ pub fn key(
             let offset = rd_u32(data, 0) as usize;
             let chunk = &data[4..];
             let end = offset.checked_add(chunk.len()).ok_or(BAD)?;
-            if offset != cur_written || end > total_len {
+            if end > total_len && !chunk.is_empty() {
                 return Err(BAD);
             }
             let final_size = VK_HEADER_BYTES + total_len;
@@ -211,9 +215,15 @@ pub fn key(
                 let grow = (cur_len + MAX_RESIZE_STEP).min(final_size);
                 vk.resize(grow)?;
             }
+            if chunk.is_empty() {
+                return Ok(());
+            }
+            if vk.data_len() < VK_HEADER_BYTES + end {
+                return Err(ProgramError::Custom(ERR_INCOMPLETE_UPLOAD));
+            }
             let mut v = vk.try_borrow_mut()?;
             v[VK_HEADER_BYTES + offset..VK_HEADER_BYTES + end].copy_from_slice(chunk);
-            wr_u32(&mut v, VK_WRITTEN, end as u32);
+            wr_u32(&mut v, VK_WRITTEN, end.max(cur_written) as u32);
             Ok(())
         }
 
@@ -228,7 +238,7 @@ pub fn key(
             if &v[0..8] != VK_MAGIC || &v[VK_WRITER..VK_DIGEST] != writer.address().as_ref() {
                 return Err(STATE);
             }
-            if !matches!(v[VK_PHASE], PHASE_WRITING | VK_HASH_LEFT | VK_HASH_RIGHT) {
+            if !matches!(v[VK_PHASE], PHASE_WRITING | VK_CHECKING | VK_HASH_LEFT | VK_HASH_RIGHT) {
                 return Err(ProgramError::Custom(ERR_FROZEN));
             }
             let total_len = rd_u32(&v, VK_TOTAL_LEN) as usize;
@@ -238,8 +248,11 @@ pub fn key(
             }
             let (head, payload) = v.split_at_mut(VK_HEADER_BYTES);
             let payload = &payload[..total_len];
-            if head[VK_PHASE] != PHASE_WRITING || admitted(head, payload)? {
+            if matches!(head[VK_PHASE], VK_HASH_LEFT | VK_HASH_RIGHT) || admitted(head, payload)? {
                 seal_vk(head, payload);
+            } else {
+                // The next call goes on from what this one has checked, so nothing of it changes any more.
+                head[VK_PHASE] = VK_CHECKING;
             }
             Ok(())
         }

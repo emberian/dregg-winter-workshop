@@ -1467,6 +1467,61 @@ fn host_scratch_tail_circuit_roundtrip_and_tamper() {
     );
 }
 
+/// The pieces of a key make the same key in whatever order they come, one that lacks a piece is not that key, and from the first call that checks it on nothing of it changes: a check of several calls
+/// goes on from what the one before has seen.
+#[test]
+fn a_key_is_written_in_any_order_and_not_once_it_is_being_checked() {
+    let (payload, digest, _, _) = build_dense_chain_instance(3_793, 0x5EED_0012);
+    let mut h = SvmHarness::new();
+    h.svm.airdrop(&h.writer.pubkey(), 200_000_000_000).unwrap();
+    let writer = h.writer.pubkey();
+    let write = |at: usize, piece: &[u8]| [&[OP_WRITE_VK][..], &(at as u32).to_le_bytes(), piece].concat();
+    let whole = VK_HEADER_BYTES + payload.len();
+    let begun = |h: &mut SvmHarness, salt: [u8; 32], lacks: Option<usize>| {
+        let at = Address::find_program_address(&[VK_SEED, writer.as_ref(), &salt], &PROGRAM).0;
+        h.send_with_cu(vec![h.signer(), rw(at), ro(SYSTEM)], [&[OP_INIT_VK][..], &salt, &(payload.len() as u32).to_le_bytes()].concat(), None).0.unwrap();
+        // Before the account has its size there is no place for the last piece.
+        let last = payload.len().div_ceil(MAX_CHUNK) - 1;
+        custom(h.send_with_cu(vec![h.signer(), rw(at)], write(last * MAX_CHUNK, &payload[last * MAX_CHUNK..]), None).0.unwrap_err(), ERR_INCOMPLETE_UPLOAD);
+        for i in 0..whole.div_ceil(MAX_RESIZE_STEP) {
+            h.send_with_cu(vec![h.signer(), rw(at)], write(i, &[]), None).0.unwrap();
+        }
+        assert_eq!(h.svm.get_account(&at).unwrap().data.len(), whole);
+        for (i, piece) in payload.chunks(MAX_CHUNK).enumerate().rev().filter(|(i, _)| Some(*i) != lacks) {
+            h.send_with_cu(vec![h.signer(), rw(at)], write(i * MAX_CHUNK, piece), None).0.unwrap();
+        }
+        at
+    };
+    let phase = |h: &SvmHarness, at: &Address| h.svm.get_account(at).unwrap().data[VK_PHASE];
+    let freeze = |h: &mut SvmHarness, at: Address, n: u32| h.send_with_cu(vec![h.signer(), rw(at)], vec![OP_FREEZE_VK], Some(1_400_000 - n)).0;
+
+    let at = begun(&mut h, [61; 32], None);
+    freeze(&mut h, at, 0).unwrap();
+    assert!(![PHASE_WRITING, PHASE_FROZEN].contains(&phase(&h, &at)), "its check takes more than one call");
+    let mut bent = payload[..MAX_CHUNK].to_vec();
+    bent[MAX_CHUNK - 1] ^= 1;
+    for data in [write(0, &bent), write(0, &payload[..MAX_CHUNK]), write(0, &[])] {
+        custom(h.send_with_cu(vec![h.signer(), rw(at)], data, None).0.unwrap_err(), ERR_FROZEN);
+    }
+    for n in 1..64 {
+        if phase(&h, &at) == PHASE_FROZEN {
+            break;
+        }
+        freeze(&mut h, at, n).unwrap();
+    }
+    let a = h.svm.get_account(&at).unwrap();
+    assert_eq!((a.data[VK_PHASE], &a.data[VK_DIGEST..VK_PHASE]), (PHASE_FROZEN, &digest[..]));
+
+    let at = begun(&mut h, [62; 32], Some(1));
+    for n in 0..64 {
+        if phase(&h, &at) == PHASE_FROZEN || freeze(&mut h, at, n).is_err() {
+            break;
+        }
+    }
+    let a = h.svm.get_account(&at).unwrap();
+    assert!(a.data[VK_PHASE] != PHASE_FROZEN || a.data[VK_DIGEST..VK_PHASE] != digest[..]);
+}
+
 #[test]
 fn litesvm_sbfv3_benchmark5_dense_3793_rows_scratch_tail() {
     // The shape of an 11-permutation `TurboSHAKE256` membership circuit: 3,793 rows, 3,813 words,

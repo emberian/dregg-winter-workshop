@@ -501,6 +501,12 @@ const LEGACY_BYTES: usize = wire::SOLANA_LEGACY_TX_MAX_BYTES;
 const CHUNK: usize = 3_600;
 /// How often a piece of those may fail with nothing of it written.
 const STANDS: u32 = 5;
+/// Those of them that go out together: each is waited for, and sent again until a block has it.
+const PIECES_AT_ONCE: usize = 256;
+/// Steps by which an account grows in one transaction. Solana runs 64 instructions in one.
+const STEPS_AT_ONCE: usize = 48;
+/// Compute units of a transaction that writes one piece.
+const PIECE_UNITS: u32 = 30_000;
 /// Compute units of an ordinary call, of one that hashes a lot, and of one that checks a proof.
 const CALL_UNITS: u32 = 400_000;
 /// How long before slot 0 a vault of many producers is opened.
@@ -1366,18 +1372,17 @@ impl<R: L1Rpc> VaultClient<R> {
             keys.insert(digest, theirs);
             return Ok(theirs);
         }
-        let mut written = 0;
         match &head {
             Some(h) if h.get(wire::VK_PHASE) == Some(&wire::PHASE_FROZEN) => {
                 keys.insert(digest, account);
                 return Ok(account);
             }
-            Some(h) => written = u32::from_le_bytes(bytes_at(h, wire::VK_WRITTEN)?) as usize,
+            Some(_) => {}
             None => {
                 self.begin_bytes(account, &digest, payload.len())?;
             }
         }
-        self.write_bytes(self.program(), account, &payload, written)?;
+        self.write_bytes(self.program(), account, &payload)?;
         self.send(&[self.ix(vec![signer(payer), rw(account)], vec![wire::OP_FREEZE_VK])], &[payer], HEAVY_UNITS)?;
         keys.insert(digest, account);
         Ok(account)
@@ -1525,14 +1530,10 @@ impl<R: L1Rpc> VaultClient<R> {
         let digest = HostKeccak256.keccak256(data);
         let held = self.pda(&[wire::VK_SEED, self.payer()?.pubkey().as_ref(), &digest]);
         let mut units = 0;
-        let written = match self.rpc.data_prefix(&held, wire::VK_HEADER_BYTES)?.filter(|h| !h.is_empty()) {
-            Some(h) => u32::from_le_bytes(bytes_at(&h, wire::VK_WRITTEN)?) as usize,
-            None => {
-                units += self.begin_bytes(held, &digest, data.len())?;
-                0
-            }
-        };
-        units += self.write_bytes(self.program(), held, data, written)?;
+        if self.rpc.data_prefix(&held, wire::VK_HEADER_BYTES)?.is_none_or(|h| h.is_empty()) {
+            units += self.begin_bytes(held, &digest, data.len())?;
+        }
+        units += self.write_bytes(self.program(), held, data)?;
         let done = f(held);
         let closed = self.close_bytes(held).unwrap_or(0);
         Ok(done? + units + closed)
@@ -1545,26 +1546,40 @@ impl<R: L1Rpc> VaultClient<R> {
         self.send(&[self.ix(vec![signer(payer), rw(account), ro(SYSTEM)], data)], &[payer], CALL_UNITS)
     }
 
-    /// Write `bytes` into it, an account of `program`, from `written` on. The program takes a piece only behind the one before.
+    /// Write `bytes` into it, an account of `program`: what it does not have of them. The program takes the pieces in any order, so they go out together, some hundreds at a time.
     ///
-    /// Of a piece whose transaction failed the account says whether it is there: one that nobody answered may have landed, and is refused when it is sent again, and an L1 that is a block behind
-    /// refuses one because it lacks the piece before. So this goes on from what is written, and fails when that stays as it was.
-    fn write_bytes(&self, program: Pubkey, account: Pubkey, bytes: &[u8], mut written: usize) -> Result<u64, String> {
-        let (payer, mut units, mut stood) = (self.payer()?, 0, 0);
+    /// Of a piece whose transaction failed the account says whether it is there: one that nobody answered may have landed. So this goes on from what the account has, and fails when that stays as it was.
+    fn write_bytes(&self, program: Pubkey, account: Pubkey, bytes: &[u8]) -> Result<u64, String> {
+        let payer = self.payer()?;
+        let whole = wire::VK_HEADER_BYTES + bytes.len();
+        let write = |at: usize, piece: &[u8]| Instruction { program_id: program, accounts: vec![signer(payer), rw(account)], data: [&[wire::OP_WRITE_VK][..], &(at as u32).to_le_bytes(), piece].concat() };
+        let (mut units, mut slot, mut stood, mut least, mut why) = (0, 0, 0, usize::MAX, String::from("nothing of it is written"));
         loop {
-            let left = bytes.get(written..).ok_or("bytes that end before what is written")?;
-            let Some(piece) = left.chunks(CHUNK).next() else { return Ok(units) };
-            let data = [&[wire::OP_WRITE_VK][..], &(written as u32).to_le_bytes(), piece].concat();
-            match self.send(&[Instruction { program_id: program, accounts: vec![signer(payer), rw(account)], data }], &[payer], CALL_UNITS) {
-                Ok(u) => (units, written, stood) = (units + u, written + piece.len(), 0),
-                Err(e) => {
-                    let head = self.rpc.data_prefix(&account, wire::VK_HEADER_BYTES)?.filter(|h| !h.is_empty()).ok_or_else(|| e.clone())?;
-                    let has = u32::from_le_bytes(bytes_at(&head, wire::VK_WRITTEN)?) as usize;
-                    stood = if has == written { stood + 1 } else { 0 };
-                    if stood > STANDS {
-                        return Err(e);
-                    }
-                    written = has;
+            let has = self.rpc.latest_head(&account, whole, slot)?.map(|a| a.data).filter(|d| d.len() >= wire::VK_HEADER_BYTES).ok_or_else(|| format!("no account at {account} to write into: {why}"))?;
+            // How much is still to be done, and what does some of it. A step by which it grows has a number, so that no two transactions are one.
+            let (left, calls): (usize, Vec<(Vec<Instruction>, u32)>) = if has.len() < whole {
+                let steps: Vec<Instruction> = (has.len() / wire::MAX_RESIZE_STEP..whole.div_ceil(wire::MAX_RESIZE_STEP)).map(|i| write(i, &[])).collect();
+                (bytes.len() + steps.len(), steps.chunks(STEPS_AT_ONCE).map(|s| (s.to_vec(), CALL_UNITS)).collect())
+            } else {
+                let (end, body) = (u32::from_le_bytes(bytes_at(&has, wire::VK_WRITTEN)?) as usize, &has[wire::VK_HEADER_BYTES..]);
+                let last = bytes.len().div_ceil(CHUNK) - 1;
+                let missing: Vec<(usize, &[u8])> = bytes.chunks(CHUNK).enumerate().map(|(i, p)| (i * CHUNK, p)).filter(|(at, p)| body[*at..][..p.len()] != **p || at / CHUNK == last && end < bytes.len()).collect();
+                if missing.is_empty() {
+                    return Ok(units);
+                }
+                (missing.len(), missing.iter().take(PIECES_AT_ONCE).map(|(at, p)| (vec![write(*at, p)], PIECE_UNITS)).collect())
+            };
+            stood = if left < least { 0 } else { stood + 1 };
+            if stood > STANDS {
+                return Err(why);
+            }
+            least = left.min(least);
+            let hash = self.rpc.latest_blockhash()?;
+            let txs = calls.iter().map(|(all, units)| tipped_tx(all, &[payer], *units, 0, hash)).collect::<Result<Vec<_>, _>>()?;
+            match self.rpc.submit_all(&txs, Until::Confirmed) {
+                Ok(l) => (units, slot) = (units + l.units, slot.max(l.slot)),
+                Err(Unlanded::Refused(e) | Unlanded::Unanswered(e) | Unlanded::Expired(e)) => {
+                    why = e;
                     std::thread::sleep(LOOK_EVERY);
                 }
             }

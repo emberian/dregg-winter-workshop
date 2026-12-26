@@ -1353,12 +1353,12 @@ fn a_key_is_written_over_a_line_that_answers_nothing() {
     };
     let (at, bytes) = begun(0);
     let cut = n.cutting(&l, Loses::Both);
-    cut.write_bytes(l.program(), at, &bytes, 0).unwrap();
+    cut.write_bytes(l.program(), at, &bytes).unwrap();
     assert_eq!(cut.rpc.landed.load(Ordering::Relaxed), 3);
     assert_eq!(l.account(&at).unwrap().unwrap().data[wire::VK_HEADER_BYTES..], bytes[..]);
     // Another program refuses every piece.
     let (at, bytes) = begun(1);
-    l.write_bytes(SYSTEM, at, &bytes, 0).unwrap_err();
+    l.write_bytes(SYSTEM, at, &bytes).unwrap_err();
 }
 
 /// An L1 whose block has a settlement before the calls that it was sent behind, and which takes no transaction twice.
