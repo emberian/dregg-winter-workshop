@@ -5274,7 +5274,7 @@ fn run(env: &mut Env, pre: &DeskState, public: &PublicPart, blind: &[Unsealed], 
     book.seal(&mut state.names, &state.studio, &doors, &mut batch, pre.seq)?;
     let mut tape = batch.proving_tape();
     // The run is given them with the rest of its advice, and nothing in the tape points to them.
-    let accounts = accounts_beside(&tape.published(), &state.svm, &gone)?;
+    let accounts = accounts_beside(&tape, &state.svm, &gone)?;
     tape.far.extend(book.published());
     tape.far.extend(accounts);
     let data = tape.published();
@@ -5304,14 +5304,23 @@ struct Told {
 
 fn told_of(data: &[u8]) -> Option<Told> {
     let words: Vec<u64> = data.as_chunks::<8>().0.iter().map(|c| u64::from_le_bytes(*c)).collect();
+    let (told, rest) = told_items(&words)?;
+    // Publication appends a four-word halt block before the advice.
+    (rest.len() >= 4 && rest[0] == 3).then_some(told)
+}
+
+/// The draft ends at the last item. Published data has a halt block and
+/// more words after it. No account or crossing field follows a relocated
+/// pointer, so both representations have the same item reader.
+fn told_items(words: &[u64]) -> Option<(Told, &[u64])> {
     // Past the header's cells, each item is its tag's block and its own words.
     // The header has how many entries the ledger had taken in.
     let (mut t, first) = (words.get(20..)?, *words.get(14)?);
     let (mut deposits, mut exits) = (Vec::new(), Vec::new());
     let (mut there, mut gone) = (BTreeMap::new(), Vec::new());
     let root = |w: &[u64], at: usize| -> Option<Root> { w.get(at..at + 4)?.try_into().ok() };
-    loop {
-        let (tag, w) = (*t.first()?, t.get(4..)?);
+    while let Some(&tag) = t.first() {
+        let w = t.get(4..)?;
         let entry = |to: usize, n: usize, kind: u64, data: Root| Some(Crossing { to: root(w, to)?, n: *w.get(n)?, kind, data });
         let mut back = |x: Crossing, at: usize| {
             let (back, what) = (root(w, at)?, root(w, at + 4)?);
@@ -5320,7 +5329,7 @@ fn told_of(data: &[u8]) -> Option<Told> {
             Some(())
         };
         let len = match tag {
-            3 => return Some(Told { deposits, exits, accounts: there.into_iter().chain(gone).collect() }),
+            3 => break,
             4 => 0,
             5 => {
                 deposits.push(entry(0, 24, VALUE, root(w, 28)?)?);
@@ -5375,21 +5384,28 @@ fn told_of(data: &[u8]) -> Option<Told> {
         };
         t = w.get(len..)?;
     }
+    Some((Told { deposits, exits, accounts: there.into_iter().chain(gone).collect() }, t))
 }
 
 /// What goes after the tape in a batch's published data: the bytes of each account that came down, changed or went home in it, so that whoever has
 /// the data can run the ledger on, or land the account on L1. Nothing for a batch without any. Else they are in blocks of four words, and the last
 /// word of all counts the words before it.
-fn accounts_beside(tape: &[u8], svm: &BTreeMap<[u8; 32], Held>, gone: &[([u8; 32], Held)]) -> Result<Vec<Root>, String> {
-    let told = told_of(tape).ok_or("a tape that does not read")?;
+fn accounts_beside(tape: &ProvingTape, svm: &BTreeMap<[u8; 32], Held>, gone: &[([u8; 32], Held)]) -> Result<Vec<Root>, String> {
+    let (told, []) = told_items(&tape.tape).ok_or("a tape that does not read")? else {
+        return Err("extra words in the item tape".into());
+    };
     if told.accounts.is_empty() {
         return Ok(vec![]);
+    }
+    let mut returned = BTreeMap::new();
+    for (k, h) in gone {
+        returned.entry((*k, h.digest())).or_insert(h);
     }
     let mut w = BinWriter::new();
     w.u32(told.accounts.len() as u32);
     for (k, what) in &told.accounts {
         let k = address_of(k);
-        let h = svm.get(&k).into_iter().chain(gone.iter().filter(|g| g.0 == k).map(|g| &g.1)).find(|h| h.digest() == *what);
+        let h = svm.get(&k).filter(|h| h.digest() == *what).or_else(|| returned.get(&(k, *what)).copied());
         w.fixed(&k);
         h.ok_or("an account whose bytes nobody has")?.write(&mut w);
     }
@@ -6354,6 +6370,37 @@ mod tests {
     fn payment(n: u8) -> [u8; ADDRESS_BYTES] {
         let w = Wallet::from_seed(&[n; 32], &[n; 32]);
         w.address(&w.index(&[0; 8])).0
+    }
+
+    #[test]
+    fn account_blocks_are_read_before_the_tape_is_published() {
+        let mut b = Batch::new([1; 4], &Ledger::default());
+        b.tick();
+        let mut tape = b.proving_tape();
+        let mut svm = BTreeMap::new();
+        assert!(accounts_beside(&tape, &svm, &[]).unwrap().is_empty());
+        assert_eq!(tape.published().len(), 224);
+        let address = [5; 32];
+        let account = Held { owner: [4; 32], data: vec![3, 2, 1], mark: 0 };
+        b.arrive(key_of(&address), 55, [6; 4], account.digest()).unwrap();
+        tape = b.proving_tape();
+        let mut bytes = tape.published();
+        let (items, rest) = told_items(&tape.tape).unwrap();
+        assert!(rest.is_empty());
+        assert_eq!(items.accounts, told_of(&bytes).unwrap().accounts);
+        assert_eq!(items.accounts, [(key_of(&address), account.digest())]);
+        assert_eq!(bytes.len(), 1440);
+        assert!(told_of(&bytes[..8 * tape.tape.len()]).is_none());
+        svm.insert(address, account.clone());
+        let blocks = accounts_beside(&tape, &svm, &[]).unwrap();
+        let gone = [(address, Held { mark: 1, ..account.clone() }), (address, account.clone())];
+        assert_eq!(accounts_beside(&tape, &BTreeMap::new(), &gone).unwrap(), blocks);
+        bytes.extend(blocks.as_flattened().iter().flat_map(|w| w.to_le_bytes()));
+        tape.far.extend(blocks);
+        assert_eq!(tape.published(), bytes);
+        assert_eq!(accounts_of(&bytes).unwrap(), [(address, account)]);
+        assert_eq!(flows_of(&bytes).unwrap(), (tape.deposits, vec![]));
+        assert!(names_of(&bytes).unwrap().entries.is_empty());
     }
 
     #[test]
