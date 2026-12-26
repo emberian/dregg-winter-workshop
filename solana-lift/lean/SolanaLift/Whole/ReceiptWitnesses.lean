@@ -15,9 +15,9 @@ namespace SolanaLift.SolanaSquared.Whole
 open Dsig.LastProof.Ext Dsig.Piop
 open SolanaLift.Asm SolanaLift.LastProof
 open SolanaLift.Vault (Acc aData)
-open PanZk.Zkvm.SolanaSquared (Backend Config)
+open PanZk.Zkvm.SolanaSquared (Backend Config Deposit native)
 open PanZk.Zkvm.SolanaSquared.Book (Comp Asked Dg Discharge NextDeposits chain
-  ChainIn inBlocks outBlocks Vault amt)
+  ChainIn inBlocks outBlocks Vault amt Crossing EntryIs wide carried kValue kCall kAccount)
 
 set_option autoImplicit false
 set_option linter.constructorNameAsVariable false
@@ -119,6 +119,71 @@ theorem MultiExecution.digest (e : MultiExecution R c p I state base) {i : Nat} 
   rw [word i (by omega), word (i+1) (by omega), word (i+2) (by omega), word (i+3) (by omega)]
   rfl
 
+/-- A native queue row carries the crossing and the two preimages read
+from the vault record. Calls put their payload in the message field and
+account deposits put theirs in the account field. -/
+def nativeDeposit (row : Crossing × Dg × Dg) : Deposit :=
+  let x := row.1
+  ⟨native, x.n.toNat, wide x.to,
+    if x.kind = kCall then some (wide row.2.2) else none,
+    if x.kind = kAccount then some (wide row.2.2) else none⟩
+
+theorem entry_of_native {H : Comp} {Q : Asked} {row : Crossing × Dg × Dg}
+    (kind : row.1.kind = kValue ∧ row.2.2 = Dg.zero ∨ row.1.kind = kCall ∨ row.1.kind = kAccount)
+    (asked : Q row.2.1 row.2.2) (digest : row.1.data = H row.2.1 row.2.2) :
+    EntryIs H Q (nativeDeposit row) row.1 ∧
+      (nativeDeposit row).amount = row.1.n.toNat ∧ (nativeDeposit row).to = wide row.1.to ∧
+      (row.1.kind = kValue → row.1.data = H row.2.1 Dg.zero) := by
+  refine ⟨?_, rfl, rfl, ?zeroPayload⟩
+  case zeroPayload =>
+    intro value
+    rcases kind with ⟨_, zero⟩ | call | account
+    · exact digest.trans (congrArg (H row.2.1) zero)
+    · exact absurd (value.symm.trans call) (by decide)
+    · exact absurd (value.symm.trans account) (by decide)
+  rcases kind with ⟨plain, _⟩ | call | account
+  · exact .inl ⟨plain, by simp [nativeDeposit, plain, kValue, kCall, kAccount]⟩
+  · exact .inr (.inl ⟨call, _, _, asked, digest, by simp [nativeDeposit, call, kCall, kAccount]⟩)
+  · have fields : nativeDeposit row =
+        ⟨native, row.1.n.toNat, wide row.1.to, none, some (wide row.2.2)⟩ := by
+      simp [nativeDeposit, account, kCall, kAccount]
+    unfold EntryIs
+    right
+    right
+    have verified : row.1.kind = kAccount ∧ ∃ back a, Q back a ∧ row.1.data = carried H back a ∧
+        nativeDeposit row = ⟨native, row.1.n.toNat, wide row.1.to, none, some (wide a)⟩ :=
+      ⟨account, _, _, asked, digest, fields⟩
+    first | exact verified | exact .inl verified
+
+/-- Compare the entire native-deposit slice at the current cursor. The
+list index fixes each beneficiary, amount and payload in queue order.
+The general presentation below also accepts other verified entry kinds. -/
+theorem next_of_queue {H : Comp} {Q : Asked} {cfg : Config} {first : Nat}
+    {rows : List (Crossing × Dg × Dg)}
+    (slice : (cfg.deposits.drop first).take rows.length = rows.map nativeDeposit)
+    (decoded : ∀ row ∈ rows,
+      (row.1.kind = kValue ∧ row.2.2 = Dg.zero ∨ row.1.kind = kCall ∨ row.1.kind = kAccount) ∧
+      Q row.2.1 row.2.2 ∧ row.1.data = H row.2.1 row.2.2) :
+    NextDeposits H Q cfg first (rows.map Prod.fst) := by
+  intro i hi
+  have bound : i < rows.length := by simpa using hi
+  obtain ⟨kind, asked, digest⟩ := decoded rows[i] (List.getElem_mem bound)
+  refine ⟨nativeDeposit rows[i], ?_, ?_⟩
+  · have found := congrArg (fun xs : List Deposit => xs[i]?) slice
+    simpa only [List.getElem?_take, ite_eq_left bound, List.getElem?_drop,
+      List.getElem?_map, List.getElem?_eq_getElem bound, Option.map_some] using found
+  · rw [List.getElem_map]
+    exact (entry_of_native kind asked digest).1
+
+/-- Omitting the final deposit invalidates an otherwise complete run. -/
+#tooth missing_deposit : ∀ {H : Comp} {Q : Asked} {cfg : Config} {first : Nat} {ds : List Crossing},
+    0 < ds.length → cfg.deposits.length < first + ds.length → ¬ NextDeposits H Q cfg first ds := by
+  intro H Q cfg first ds nonempty short listed
+  obtain ⟨d, atLast, _⟩ := listed (ds.length - 1) (by omega)
+  have := List.getElem?_eq_none (l := cfg.deposits) (i := first + (ds.length - 1)) (by omega)
+  rw [this] at atLast
+  contradiction
+
 /-- Decode all six digests from the verifier account. Counting the actual
 consumed deposit prefix gives the inbox movement, and summing that same
 prefix gives the change in the amount taken. -/
@@ -202,6 +267,6 @@ theorem ReceiptAt.of_bytes {a : Acc} {state : Bytes} {base : UInt64}
   simpa only [byte_of_get64 _ _ (by decide : 7 < 8), eq] using last
 
 #assert_std_axioms KnownInputs.of_instructions missing_copy_source MultiEvidence.receipted
-  MultiExecution.digest Presented.of_receipt wrong_book_post ReceiptAt.of_bytes wrong_last_byte
+  MultiExecution.digest entry_of_native next_of_queue missing_deposit Presented.of_receipt wrong_book_post ReceiptAt.of_bytes wrong_last_byte
 
 end SolanaLift.SolanaSquared.Whole
