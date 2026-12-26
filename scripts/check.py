@@ -1643,7 +1643,9 @@ def choose(req):
     wait, others, _, h = said[0]
     if wait == 0 and (ours(h) or req.get("moving")):          # at once there, whatever place it has here
         return h
-    if ours(h) and wait <= 600 and not req.get("moving"):     # hbox is for what it alone can do: ten minutes of waiting there are better than a check here
+    if ours(h) and wait <= (7200 if req["do"] == "run" else 600) and not req.get("moving"):     # hbox is for what it alone can do: ten minutes of waiting there are
+        if wait > 600:                                        # better than a check here, and a script, which may build for half an hour, waits whatever it takes
+            print(f"check: about {round(wait / 60)} min of waiting for a script; `lb run --lane <you> -- '<command>'` (~/swarm/bin/lb) begins at once", flush=True)
         return h
     if req.get("moving") or a and a["mine"]:
         return "hbox"
