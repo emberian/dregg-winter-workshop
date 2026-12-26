@@ -566,8 +566,8 @@ the transaction's start with none of its slots warm: either two of the byte stri
 `z.a` at `z.ka` and `z.b` at `z.kb`, with exactly `transferGas` less gas and the refund counter it
 found, and `r'` is the root of every state trie in Ethereum's shape holding `T`'s accounts with the
 account at `AU.key` holding the root of the storage after the two writes. -/
-def TxAt (AU : AcctUpdate) (r r' : Raw) (call : List (BitVec 64)) : Prop :=
-  ∃ z : TxWit, TxOpen AU r r' z ∧
+def TxAtWith (AU : AcctUpdate) (r r' : Raw) (call : List (BitVec 64)) (z : TxWit) : Prop :=
+  TxOpen AU r r' z ∧
   ∀ T : Node, CanonRoot 64 T → Vals T → rootOf T = r →
     Clash (z.Pa.nodes ++ T.nodes) ∨ ∃ S0 : Raw, T.get AU.key = some (some (acctRLP AU.acct S0)) ∧
       ∀ ST : Node, CanonRoot 64 ST → Vals ST → rootOf ST = S0 →
@@ -594,6 +594,10 @@ def TxAt (AU : AcctUpdate) (r r' : Raw) (call : List (BitVec 64)) : Prop :=
             (∀ k, k.length = 64 → T'.get k =
               if k = AU.key then some (some (acctRLP AU.acct (rootOf ST'))) else T.get k) →
           rootOf T' = r'
+
+/-- A transfer with some opening. A block retains the particular opening in `TxAtWith`. -/
+def TxAt (AU : AcctUpdate) (r r' : Raw) (call : List (BitVec 64)) : Prop :=
+  ∃ z : TxWit, TxAtWith AU r r' call z
 
 /-- What an accepted transaction circuit says, for the account update `AU`: the statement of
 `tx_root`, a transfer (`TxAt`) between public digest 0 (the state root before) and public digest 1
@@ -739,7 +743,7 @@ theorem tx_root (UA UB : UpdateK) (AU : AcctUpdate)
     rw [hkb]; exact store_of_storeAll hwB
   have gPa : Pa.get AU.key = some (some (acctRLP AU.acct (rootOf PA))) := by rw [hrA]; exact hga
   have pPa : Pa.put AU.key (acctRLP AU.acct (rootOf PB')) = some Pa' := by rw [hrB']; exact hpa
-  unfold TxRoot TxAt
+  unfold TxRoot TxAt TxAtWith
   refine ⟨⟨Pa, Pa', PA, PA', PB, PB', Nat.toU256 (pubNat EV 4), Nat.toU256 (pubNat EV 5), pubNat EV 6, pubNat EV 9,
       pubNat EV 7, pubNat EV 11⟩,
     ⟨⟨hwfa, hsta, hsta', hra.trans hR0, hra'.trans hR1, gPa, pPa⟩, ⟨hwfA, hstA, cellA, stA⟩,
@@ -880,5 +884,11 @@ theorem deepTx_root {pubIo : List (BitVec 64)} {w : Nat → BitVec 64} (hsat : d
   tx_root _ _ _ shapes_ok.2 shapes_ok.2 Weth9Trie.acctDeep_ok acctDeep_facts.1 acctDeep_facts.2 hsat
 
 #assert_std_axioms fixTx_root deepTx_root
+
+#assert_std_axioms slotKey_len storageOf_get readAfter_one readAfter_two shaped_get_length vals_store beBytes_inj read_of_get
+  store_of_storeAll nodes_store seg_length transferSpec_size exWords_length wordBytes_seg chunk_seg linsVal_seg four vec16_parts
+  ex_pubNat seg_val slotKeyW_noPub slotKeyW_sound keysDifferW_noPub wvec4 keysDifferW_sound natLE_inj zip_xor_zero differW_noPub
+  differW_sound linsVal_constLins atLeastW_noPub atLeastW_sound txBody_noPub txBody_sound txM_sound pubNat_drop8 acctShallow_ok
+  acctDeep_facts shapes_ok
 
 end Dreggference.Evm.Weth9Tx

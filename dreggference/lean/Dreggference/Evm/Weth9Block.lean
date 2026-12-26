@@ -1,4 +1,5 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
+import Dsig.Tooth
 import Dreggference.Evm.Weth9Tx
 
 /-!
@@ -29,7 +30,7 @@ the terms of the per-transaction statement.
   between storage roots. `AcctAt`: one opened path of the token's account between the two state
   roots.
 * `chain_of_block`: for the state trie and the token's storage trie at the first roots, those
-  facts give a `Chain` from the block's first state root to its last, one `TxAt` per step, or
+  facts give a `StepChain` with the exact openings and its projection to a `Chain`, or
   two of the byte strings they hash have one Keccak-256 digest (the openings' nodes, the two
   tries', and the nodes of the tries the slot writes make of the storage trie: `storeNodes`).
   The state roots between are those of the tries holding the words each step leaves, and each
@@ -387,6 +388,66 @@ theorem acctRLP_length (A : AcctConst) {s s' : Raw} (hs : s.length = 32) (hs' : 
   simp only [acctRLP, rlpList, List.length_append, List.flatten_cons, List.flatten_nil,
     List.append_nil, rlpBytes_32 hs, rlpBytes_32 hs']
 
+/-- At a step boundary the current words are those in the storage trie. Untouched keys
+and accounts still have the contents of the original tries. -/
+structure AtBoundary (AU : AcctUpdate) (slots : List Slot) (ST0 T0 : Node)
+    (cur : Nat → Nat) (X Tc : Node) : Prop where
+  storage : CanonRoot 64 X
+  storageVals : Vals X
+  state : CanonRoot 64 Tc
+  stateVals : Vals Tc
+  bounded : ∀ j, j < slots.length → cur j < 2 ^ 256
+  reads : ∀ j, j < slots.length → X.get (slotKey (slotAt slots j)) = some (cell (cur j))
+  untouched : ∀ k, k.length = 64 → (∀ s ∈ slots, slotKey s.slot ≠ k) → X.get k = ST0.get k
+  accounts : ∀ k, k.length = 64 → Tc.get k =
+    if k = AU.key then some (some (acctRLP AU.acct (rootOf X))) else T0.get k
+
+/-- The first write ends where the second starts. The slots, inputs and writes are fixed
+by the supplied step and the balances carried through the chain. -/
+def Step.opening (t : Step) (slots : List Slot) (cur : Nat → Nat)
+    (Tc Tc' X X1 X2 : Node) : TxWit :=
+  ⟨Tc, Tc', X, X1, X1, X2, Nat.toU256 (slotAt slots t.a), Nat.toU256 (slotAt slots t.b),
+    cur t.a, t.outA, cur t.b, t.outB⟩
+
+/-- A block with the supplied steps, both tries and the current slot words at every boundary.
+Each execution and its exception sets refer to the same concrete opening. -/
+inductive StepChain (AU : AcctUpdate) (slots : List Slot) (ST0 T0 : Node) (S' r' : Raw) :
+    (Nat → Nat) → Node → Node → List Step → Prop
+  | nil {cur X Tc} : AtBoundary AU slots ST0 T0 cur X Tc →
+      (∀ j, j < slots.length → cur j = (slots.getD j default).last) →
+      rootOf X = S' → rootOf Tc = r' → StepChain AU slots ST0 T0 S' r' cur X Tc []
+  | cons {cur : Nat → Nat} {X Tc X1 X2 Tc' : Node} {t : Step} {ts : List Step} :
+      AtBoundary AU slots ST0 T0 cur X Tc →
+      t.a < slots.length → t.b < slots.length → t.a ≠ t.b →
+      t.outA < 2 ^ 256 → t.outB < 2 ^ 256 →
+      Runs (slotAt slots t.a) (slotAt slots t.b) (cur t.a) (cur t.b) t.outA t.outB t.call →
+      CanonRoot 64 X1 → Vals X1 →
+      TxAtWith AU (rootOf Tc) (rootOf Tc') t.call (t.opening slots cur Tc Tc' X X1 X2) →
+      StepChain AU slots ST0 T0 S' r' (t.apply cur) X2 Tc' ts →
+      StepChain AU slots ST0 T0 S' r' cur X Tc (t :: ts)
+
+/-- Forgetting the openings gives precisely the call-only receipt. -/
+theorem StepChain.chain {AU : AcctUpdate} {slots : List Slot} {ST0 T0 X Tc : Node}
+    {S' r' : Raw} {cur : Nat → Nat} {steps : List Step}
+    (h : StepChain AU slots ST0 T0 S' r' cur X Tc steps) :
+    Chain AU (rootOf Tc) (steps.map (·.call)) r' := by
+  induction h with
+  | nil _ _ _ hr => rw [hr]; exact .nil _
+  | cons _ _ _ _ _ _ _ _ _ link _ ih => exact .cons ⟨_, link⟩ ih
+
+/-- A changed final write is detected even if the call words have been kept unchanged. -/
+#tooth tooth_chain_wrong_last_write :
+    ∀ {AU : AcctUpdate} {slots : List Slot} {ST0 T0 X Tc : Node} {S' r' : Raw}
+      {cur : Nat → Nat} {t : Step}, t.outA ≠ (slots.getD t.a default).last →
+      ¬ StepChain AU slots ST0 T0 S' r' cur X Tc [t] := by
+  intro AU slots ST0 T0 X Tc S' r' cur t changed chain
+  cases chain with
+  | cons _ ha _ hab _ _ _ _ _ _ rest =>
+    cases rest with
+    | nil _ last _ _ => exact changed (by simpa [Step.apply, hab] using last t.a ha)
+
+#assert_std_axioms StepChain.chain tooth_chain_wrong_last_write
+
 /-- The block's steps from the state trie `Tc` and its storage trie `X`: `X` holds each slot's
 current word at the slot's key and the first storage trie's contents elsewhere, `Tc` holds the first
 state trie's accounts with the token's storage root `rootOf X`, and the steps run on the current
@@ -411,10 +472,10 @@ theorem chain_from (AU : AcctUpdate) (hAk : AU.key.length = 64) (hAn : Nibs AU.k
       if k = AU.key then some (some (acctRLP AU.acct (rootOf X))) else T0.get k) →
     StepsRun slots cur steps →
     (∀ j, j < slots.length → after cur steps j = (slots.getD j default).last) →
-    Chain AU (rootOf Tc) (steps.map (·.call)) r' := by
+    StepChain AU slots ST0 T0 S' r' cur X Tc steps := by
   induction steps with
   | nil =>
-    intro cur X Tc hX _ hT _ _ hXk hXo hTg _ hlast
+    intro cur X Tc hX hXv hT hTv hcur hXk hXo hTg _ hlast
     have hXr : rootOf X = S' := hWend X hX fun k hk => by
       by_cases hk' : ∃ j, j < slots.length ∧ slotKey (slotAt slots j) = k
       · obtain ⟨j, hj, rfl⟩ := hk'
@@ -424,8 +485,7 @@ theorem chain_from (AU : AcctUpdate) (hAk : AU.key.length = 64) (hAn : Nibs AU.k
           exact hk' ⟨j, hj, by rw [slotAt, hjs]; exact e⟩
         rw [readAfter_last_skip slots _ k hns, hXo k hk hns]
     have hTr : rootOf Tc = r' := hAend Tc hT fun k hk => by rw [hTg k hk, hXr]
-    show Chain AU (rootOf Tc) [] r'
-    rw [hTr]; exact .nil r'
+    exact .nil ⟨hX, hXv, hT, hTv, hcur, hXk, hXo, hTg⟩ hlast hXr hTr
   | cons t ts ih =>
     intro cur X Tc hX hXv hT hTv hcur hXk hXo hTg hrun hlast
     obtain ⟨ha, hb, hab, hoa, hob, hruns, hrest⟩ := hrun
@@ -477,10 +537,9 @@ theorem chain_from (AU : AcctUpdate) (hAk : AU.key.length = 64) (hAn : Nibs AU.k
       rw [hxb]; exact hX1b
     have sX1 : X1.store (slotKey (Nat.toU256 (slotAt slots t.b)).toNat) t.outB = some X2 := by rw [hxb]; exact hs2
     -- one link, whose openings are the tries between
-    have link : TxAt AU (rootOf Tc) (rootOf Tc') t.call := by
-      refine ⟨⟨Tc, Tc', X, X1, X1, X2, Nat.toU256 (slotAt slots t.a), Nat.toU256 (slotAt slots t.b),
-          cur t.a, t.outA, cur t.b, t.outB⟩,
-        ⟨⟨wf_lift (canonRoot_wf hT (by decide) hTv), canonRoot_not_stub hT, canonRoot_not_stub hT', rfl, rfl,
+    have link : TxAtWith AU (rootOf Tc) (rootOf Tc') t.call (t.opening slots cur Tc Tc' X X1 X2) := by
+      unfold Step.opening
+      refine ⟨⟨⟨wf_lift (canonRoot_wf hT (by decide) hTv), canonRoot_not_stub hT, canonRoot_not_stub hT', rfl, rfl,
             gTc, hp⟩,
           ⟨wf_lift (canonRoot_wf hX (by decide) hXv), canonRoot_not_stub hX, gX, sX⟩,
           ⟨wf_lift (canonRoot_wf hX1 (by decide) hX1v), canonRoot_not_stub hX1, rfl, gX1, sX1⟩⟩,
@@ -516,7 +575,8 @@ theorem chain_from (AU : AcctUpdate) (hAk : AU.key.length = 64) (hAn : Nibs AU.k
       subst e1
       have e2 : T' = Tc' := canonRoot_unique hT'c hT' fun k hk => by rw [hT'g k hk, hgT k hk]
       rw [e2]
-    refine .cons link (ih (t.apply cur) X2 Tc' hX2 hX2v hT' hTv' ?_ ?_ ?_ ?_ hrest hlast)
+    refine .cons ⟨hX, hXv, hT, hTv, hcur, hXk, hXo, hTg⟩ ha hb hab hoa hob hruns hX1 hX1v link
+      (ih (t.apply cur) X2 Tc' hX2 hX2v hT' hTv' ?_ ?_ ?_ ?_ hrest hlast)
     · intro j hj
       unfold Step.apply
       split
@@ -552,8 +612,8 @@ steps before it left (`hrun`), the words after the last step are the slots' last
 its storage root going from `S` to `S'` (`ha`), then for every state trie `T0` in Ethereum's shape
 with root `r` and storage trie `ST0` with root `S`: either two of the byte strings these hash have
 one Keccak-256 digest (the nodes of `Pa`, of `T0`, of the storage paths, and of `ST0` and each trie
-the slot writes make of it), or state roots exist between `r` and `r'`, one per transfer, each link
-the per-transaction statement `TxAt` (`Weth9Tx.TxRoot`) for that transfer's call words.
+the slot writes make of it), or the steps give a chain of the exact openings from the supplied
+tries to the advertised final roots (`StepChain`), with its per-call `Chain` projection.
 
 Who discharges the hypotheses: `hAk`, `hAn` are `decide` on the account update's shape;
 `hslot`, `hdist`, `hrun`, `hlast`, `hw` and `ha` are what the block circuit's rows establish
@@ -571,7 +631,8 @@ theorem chain_of_block (AU : AcctUpdate) (hAk : AU.key.length = 64) (hAn : Nibs 
     (T0 ST0 : Node) (hT0 : CanonRoot 64 T0) (hT0v : Vals T0) (hT0r : rootOf T0 = r)
     (hST0 : CanonRoot 64 ST0) (hST0v : Vals ST0) (hST0r : rootOf ST0 = S) :
     Clash (Pa.nodes ++ T0.nodes ++ ps.flatMap Node.nodes ++ storeNodes ST0 (lastWrites slots)) ∨
-      Chain AU r (steps.map (·.call)) r' := by
+      (StepChain AU slots ST0 T0 S' r' (fun j => (slots.getD j default).first) ST0 T0 steps ∧
+        Chain AU r (steps.map (·.call)) r') := by
   by_cases nb : Clash (Pa.nodes ++ T0.nodes ++ ps.flatMap Node.nodes ++ storeNodes ST0 (lastWrites slots))
   · exact .inl nb
   right
@@ -592,8 +653,12 @@ theorem chain_of_block (AU : AcctUpdate) (hAk : AU.key.length = 64) (hAn : Nibs 
       · next he => subst he; rw [hT0g, hST0r]
       · rfl)
     hrun hlast
-  rwa [hT0r] at this
+  exact ⟨this, by rw [← hT0r]; exact this.chain⟩
 
-#assert_std_axioms write_at acct_at writes_at chain_of_block
+#assert_std_axioms write_at acct_at writes_at chain_from chain_of_block
+
+#assert_std_axioms storeNodes_cons wf_lift slotKey_shape cell_inj read_of_cell canonRoot_not_stub shaped_get_some eq_of_root
+  readAfter_cell readAfter_cons readAfter_skip readAfter_congr slotAt_mem mem_slotAt key_inj readAfter_last readAfter_last_skip
+  acctRLP_length
 
 end Dreggference.Evm.Weth9Block

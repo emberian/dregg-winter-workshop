@@ -1,4 +1,5 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
+import Dsig.Tooth
 import Dreggference.Evm.Weth9Batch
 import Dreggference.Evm.BlockStateKey
 
@@ -96,12 +97,22 @@ def xfer (f : Nat → BitVec 64) (m i : Nat) : Xfer :=
 def xfers (f : Nat → BitVec 64) (m n : Nat) : List Xfer := (List.range' 0 n).map (xfer f m)
 
 /-- Posted words are a batch of `n` transfers among `m` holders: the header says so, every holder is
-an address, and the words past the last transfer are zero. -/
+an address, both indices of each transfer name holders, and chunk padding is zero. -/
 structure Posted (f : Nat → BitVec 64) (m n : Nat) : Prop where
   header : f 0 = BitVec.ofNat 64 (m + n * 2 ^ 32)
   small : m < 2 ^ 32 ∧ n < 2 ^ 32
   holders : ∀ i < m, (f (3 + 3 * i)).toNat < 2 ^ 32
   tail : ∀ k, batchLen m n ≤ k → k < chunkLen * chunksOf m n → f k = 0#64
+  named : ∀ i < n, (f (1 + 3 * m + 5 * i)).toNat % 2 ^ 32 < m ∧
+    (f (1 + 3 * m + 5 * i)).toNat / 2 ^ 32 < m
+
+/-- A header advertising no holders cannot accompany even one transfer. -/
+#tooth tooth_no_holder_no_transfer :
+    ∀ (f : Nat → BitVec 64) (n : Nat), ¬ Posted f 0 (n + 1) := by
+  intro f n h
+  exact Nat.not_lt_zero _ (h.named 0 (Nat.zero_lt_succ n)).1
+
+#assert_std_axioms tooth_no_holder_no_transfer
 
 /-! ## The state after -/
 
@@ -471,6 +482,32 @@ def Moves (f : Nat → BitVec 64) (m : Nat) : Nat → List (Nat × Nat) → (Nat
   | o, (a, b) :: ss, cur, fin => f o = BitVec.ofNat 64 (a + b * 2 ^ 32) ∧
       (u256Of [f (o + 1), f (o + 2), f (o + 3), f (o + 4)]).toNat ≤ cur a ∧
       Moves f m (o + 5) ss (moveAt a b (u256Of [f (o + 1), f (o + 2), f (o + 3), f (o + 4)]).toNat cur) fin
+
+/-- Decode each checked index word at its actual position, advancing five words per transfer. -/
+theorem Moves.named {f : Nat → BitVec 64} {m : Nat} (hm : m < 2 ^ 32)
+    {o : Nat} {ss : List (Nat × Nat)} {cur fin : Nat → Nat}
+    (mv : Moves f m o ss cur fin) (idx : ∀ t ∈ ss, t.1 < m ∧ t.2 < m) :
+    ∀ i < ss.length, (f (o + 5 * i)).toNat % 2 ^ 32 < m ∧ (f (o + 5 * i)).toNat / 2 ^ 32 < m := by
+  induction ss generalizing o cur with
+  | nil => simp
+  | cons t ss ih =>
+    obtain ⟨a, b⟩ := t
+    obtain ⟨ix, _, rest⟩ := mv
+    intro i hi
+    cases i with
+    | zero =>
+      obtain ⟨ha, hb⟩ := idx (a, b) List.mem_cons_self
+      simp only at ha hb
+      have small : a + b * 2 ^ 32 < 2 ^ 64 := by omega
+      rw [Nat.mul_zero, Nat.add_zero, ix, BitVec.toNat_ofNat, Nat.mod_eq_of_lt small,
+        Nat.add_mul_mod_self_right, Nat.mod_eq_of_lt (show a < 2 ^ 32 by omega),
+        Nat.add_mul_div_right _ _ (by decide), Nat.div_eq_of_lt (by omega), Nat.zero_add]
+      exact ⟨ha, hb⟩
+    | succ i =>
+      rw [show o + 5 * (i + 1) = o + 5 + 5 * i by omega]
+      exact ih rest (fun t ht => idx t (List.mem_cons_of_mem _ ht)) i (by simpa using hi)
+
+#assert_std_axioms Moves.named
 
 theorem set2_getD (cur : Array (List SlabLin)) (a b j : Nat) (x y : List SlabLin) (ha : a < cur.size)
     (hb : b < cur.size) :
@@ -885,13 +922,14 @@ theorem batchBody_sound (w : Nat → BitVec 64) (P : Plan) (hP : P.okRest = true
   refine ⟨postedOf w L, P.m, P.n, Lg, Pb, Pa, rfl, rfl, rfl, hLg, hPb, hPa, ?_, ?_, ?_,
     by rw [hpubs 0 (by decide)]; exact ho, hcl,
     by rw [hpubs 1 (by decide)]; exact hr1, hsp, ?_⟩
-  · refine ⟨?_, ⟨hm, hn⟩, fun i hi => ?_, fun k h1 h2 => ?_⟩
+  · refine ⟨?_, ⟨hm, hn⟩, fun i hi => ?_, fun k h1 h2 => ?_, ?_⟩
     · rw [eqLin_sat_iff, WWord.eval_lin, eval_const] at hhead; exact hhead
     · have := (hhold i _ (List.getElem?_eq_getElem (show i < P.held.length from hi))).1
       rwa [Nat.zero_add] at this
     · have := htail _ (List.mem_map.2 ⟨k - batchLen P.m P.n, List.mem_range.2 (by omega), rfl⟩)
       rw [eqLin_sat_iff, WWord.eval_lin, eval_zero, Nat.add_sub_cancel' h1] at this
       exact this
+    · exact Moves.named hm (hmoves _ fun _ _ => rfl) (fun t ht => by simpa using hidx t ht)
   · rw [hdig', hdig]
   · rw [eqLin_sat_iff, WWord.eval_lin, eval_const] at hcount
     rw [← hcount, List.getD_eq_getElem?_getD, List.getElem?_map, List.getElem?_append_right (by omega), hpl,
@@ -1122,5 +1160,10 @@ theorem batch_state (bs : ByteArray) {P : Plan} {L : List Entry} (hr : receive b
     nb (c.mono fun x hx => List.mem_append_left _ (List.mem_append_right _ hx)))⟩
 
 #assert_std_axioms batch_state
+
+#assert_std_axioms run1_store run1_acct run1_other runs_acct runs_other noLane_noPub emitRow_noPub emitRows_noPub chunksW_noPub
+  digestW_noPub holdersW_noPub stepsW_noPub finalW_noPub batchBody_noPub flatMap_range4 chunksW_sound toBytes_inj holderWord_lt
+  holder_toU256 set2_getD amt_val SlabSound.and' look_nodup batchBody_sound batchM_sound receive_ok batchKey_ok code_ne
+  noEmpty_run1 noEmpty_runs
 
 end Dreggference.Evm.Weth9BlockCircuit
