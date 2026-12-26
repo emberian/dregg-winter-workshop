@@ -1494,4 +1494,246 @@ theorem anon_recovery_preserves_veto_bound_and_vault_safety
 #assert_std_axioms accepted_open anonRuns_relaxes_openings
   anon_recovery_preserves_veto_bound_and_vault_safety
 
+/-! ### An opening that exists
+
+`Valid` has a witness for every lane, built without evaluating a hash: the gate asks for one release
+of eight, slot 0 answers, its root is the root of that answer at this wallet's scope and lane, and the
+other seven roots are chosen to differ. `clearProofs` takes the witness itself for the proof, so it
+accepts exactly the valid openings. With them an opening is accepted from any state that has an
+unopened claim, it opens the enrolled policy and not a collision, and the same witness with nobody
+answering is refused. -/
+
+section Honest
+
+def honestResponse : Response :=
+  ⟨0#64, List.replicate 8 0#64, List.replicate 4 0#64, 0#64, fun _ => List.replicate 4 0#64⟩
+
+/-- A root nobody answers for: its first word is the slot, and its last differs from `r`'s. -/
+def unusedRoot (i : Nat) (r : Words) : Words :=
+  [BitVec.ofNat 64 i, 0#64, 0#64, r.getD 3 0#64 + 1#64]
+
+def honestHome : Words := List.replicate 7 0#64
+def honestSalt : Words := List.replicate 4 0#64
+
+def honestRoot (lane : Word) (i : Nat) : Words :=
+  if i = 0 then honestResponse.root (scheduleScope honestHome honestSalt 1#64) lane
+  else unusedRoot i (honestResponse.root (scheduleScope honestHome honestSalt 1#64) lane)
+
+/-- One release of eight is asked for, and slot 0 gives it. -/
+def honestWitness (lane : Word) : Witness where
+  home := honestHome
+  salt := honestSalt
+  gate := 1#64
+  leafSalt _ := honestSalt
+  member _ := 0#64
+  root := honestRoot lane
+  address := honestSalt
+  mask := 1#64
+  responses _ := honestResponse
+
+/-- The same opening with no slot answering. -/
+def absentWitness (lane : Word) : Witness := { honestWitness lane with mask := 0#64 }
+
+def honestStatement (lane : Word) : Statement :=
+  (honestWitness lane).toPolicy.request honestSalt lane
+
+theorem pathRoot_length (index : Word) (siblings : Nat → Words) (leaf : Words) (n : Nat) :
+    (pathRoot index siblings leaf (n + 1)).length = 4 := by
+  simp only [pathRoot]
+  split <;> rfl
+
+theorem honestRoot_length (lane : Word) (i : Nat) : (honestRoot lane i).length = 4 := by
+  unfold honestRoot
+  split
+  · exact pathRoot_length _ _ _ 3
+  · rfl
+
+theorem word_ne_succ (x : Word) : x ≠ x + 1#64 := by
+  intro h
+  have e := congrArg BitVec.toNat h
+  rw [BitVec.toNat_add] at e
+  have hx := x.isLt
+  simp only [BitVec.toNat_ofNat] at e
+  omega
+
+theorem honestRoot_inj (lane : Word) {i j : Nat} (hi : i < 8) (hj : j < 8)
+    (h : honestRoot lane i = honestRoot lane j) : i = j := by
+  unfold honestRoot at h
+  generalize honestResponse.root (scheduleScope honestHome honestSalt 1#64) lane = r at h
+  by_cases hi0 : i = 0 <;> by_cases hj0 : j = 0
+  · rw [hi0, hj0]
+  · rw [ite_eq_left hi0, ite_eq_right hj0] at h
+    have e : r.getD 3 0#64 = r.getD 3 0#64 + 1#64 := congrArg (fun l => l.getD 3 0#64) h
+    exact absurd e (word_ne_succ _)
+  · rw [ite_eq_right hi0, ite_eq_left hj0] at h
+    have e : r.getD 3 0#64 = r.getD 3 0#64 + 1#64 := congrArg (fun l => l.getD 3 0#64) h.symm
+    exact absurd e (word_ne_succ _)
+  · rw [ite_eq_right hi0, ite_eq_right hj0] at h
+    have hw : BitVec.ofNat 64 i = BitVec.ofNat 64 j := (List.cons.inj h).1
+    have e := congrArg BitVec.toNat hw
+    simp only [BitVec.toNat_ofNat] at e
+    omega
+
+theorem pairwiseActiveNeq_of_inj (f : Nat → Words) :
+    ∀ xs : List Nat, xs.Nodup → (∀ i ∈ xs, ∀ j ∈ xs, f i = f j → i = j) →
+      PairwiseActiveNeq (xs.map fun i => (true, f i))
+  | [], _, _ => trivial
+  | x :: xs, nd, inj => by
+    obtain ⟨hx, nd'⟩ := List.nodup_cons.mp nd
+    show (∀ p ∈ xs.map (fun i => (true, f i)), true = true → p.1 = true → f x ≠ p.2) ∧
+      PairwiseActiveNeq (xs.map fun i => (true, f i))
+    refine ⟨fun p hp _ _ he => ?_, pairwiseActiveNeq_of_inj f xs nd'
+      (fun i hi j hj => inj i (List.mem_cons_of_mem _ hi) j (List.mem_cons_of_mem _ hj))⟩
+    obtain ⟨y, hy, rfl⟩ := List.mem_map.mp hp
+    have hxy : x = y := inj x List.mem_cons_self y (List.mem_cons_of_mem _ hy) he
+    exact hx (hxy ▸ hy)
+
+/-- **`Valid` is inhabited at every lane.** -/
+theorem honest_valid (lane : Word) : Valid (honestStatement lane) (honestWitness lane) where
+  salt := rfl
+  home := rfl
+  address := rfl
+  mask := by show (1#64).toNat < 256; decide
+  gate := by show evalGateMask 1#64 1#64 = true; decide
+  distinct := pairwiseActiveNeq_of_inj (honestRoot lane) (List.range 8) List.nodup_range
+    (fun _ hi _ hj => honestRoot_inj lane (List.mem_range.mp hi) (List.mem_range.mp hj))
+  policy := rfl
+  charter := rfl
+  slots := by
+    intro i hi
+    refine ⟨rfl, honestRoot_length lane i, ?_, rfl, rfl, rfl, ?_, fun _ _ => rfl, ?_⟩
+    · show (0#64).toNat < 2 ^ 32
+      decide
+    · show (0#64).toNat < 16
+      decide
+    · intro active
+      have hi0 : i = 0 := by
+        have cases8 : i = 0 ∨ i = 1 ∨ i = 2 ∨ i = 3 ∨ i = 4 ∨ i = 5 ∨ i = 6 ∨ i = 7 := by omega
+        rcases cases8 with h | h | h | h | h | h | h | h
+        · exact h
+        all_goals
+          subst h
+          exact absurd active (by show ¬ activeBit 1#64 _ = true; decide)
+      subst hi0
+      show honestRoot lane 0 = _
+      unfold honestRoot
+      rw [ite_eq_left rfl]
+      rfl
+
+/-- With nobody answering, the gate fails. -/
+theorem absent_not_valid (s : Statement) (lane : Word) : ¬ Valid s (absentWitness lane) := fun hv =>
+  absurd hv.gate (by show ¬ evalGateMask 1#64 0#64 = true; decide)
+
+open Classical in
+/-- Proofs in the clear: the proof of an opening is its witness, accepted exactly when it is valid. -/
+noncomputable def clearProofs (C : Ctx) : ProofSystem C Witness where
+  verify s w := decide (Valid s w)
+  extract _ w := w
+  sound _ _ h := of_decide_eq_true h
+
+open Classical in
+theorem clearProofs_verify (C : Ctx) (s : Statement) (w : Witness) :
+    (clearProofs C).verify s w = true ↔ Valid s w := by
+  show decide (Valid s w) = true ↔ Valid s w
+  exact decide_eq_true_iff
+
+/-- A charter enrolled at the honest policy for the lane word of `lane`. -/
+def honestCharter (lane : Nat) : AnonCharter where
+  walletId := 0
+  charterId := (honestStatement (BitVec.ofNat 64 lane)).charter
+  assets := 1
+  window := 1
+  freezeFor := 0
+  timelock := 1
+  vetoes := 0
+  witnesses := []
+  tWit := 0
+  clocks := []
+  tClock := 0
+  guardianPolicyRoot := (honestStatement (BitVec.ofNat 64 lane)).policy
+  posters := []
+
+theorem honest_enrolled (lane : Nat) :
+    Enrolled (honestCharter lane) (honestWitness (BitVec.ofNat 64 lane)).toPolicy honestSalt where
+  salt := rfl
+  leaves := fun _ _ => rfl
+  home := rfl
+  root := rfl
+  charter := rfl
+
+theorem not_treeCollision_self (a : Nat → Bytes) : ∀ d k, ¬ TreeCollision a a d k
+  | 0, _ => fun h => h.1 rfl
+  | d + 1, k => fun h => by
+    rcases h with h | h | h
+    · exact h.1 rfl
+    · exact not_treeCollision_self a d k h
+    · exact not_treeCollision_self a d (k + 2 ^ d) h
+
+/-- A witness does not collide with its own policy and address. -/
+theorem not_collisionAt_self (w : Witness) : ¬ CollisionAt w w.toPolicy w.address := by
+  rintro (h | h | h)
+  · exact h.1 rfl
+  · exact not_treeCollision_self _ 3 0 h
+  · exact h.1 rfl
+
+/-- **An opening is accepted, and it is the enrolled one.** From any state whose seat `i` holds an
+unopened claim on a lane below `2^64`, the charter enrolled for that lane takes the honest witness:
+
+* the step succeeds, to the state `open_simulates_enrolled` describes;
+* the witness opens the enrolled policy: its one selected slot is a release at the enrolled scope and at
+  this claim's lane, and the collision alternative of the theorems above is false of it;
+* the ghost wallet of the enrollment takes the same step on those releases;
+* the same witness with nobody answering is refused. -/
+theorem honest_opening (C : Ctx) (s : AnonSt) (i n : Nat) (c : WalletAuthority.Claim)
+    (seat : s.inner.seats[i]? = some ⟨n, some c⟩) (fresh : c.ready = none) (small : c.lane < 2 ^ 64) :
+    ∃ t, anonStep (clearProofs C) (honestCharter c.lane) s
+        (.openAnonClaim i (honestWitness (BitVec.ofNat 64 c.lane))) = some t ∧
+      Opens (honestWitness (BitVec.ofNat 64 c.lane)).toPolicy (honestWitness (BitVec.ofNat 64 c.lane)) ∧
+      selected (honestWitness (BitVec.ofNat 64 c.lane)).mask = [0] ∧
+      IsRelease (honestWitness (BitVec.ofNat 64 c.lane)).toPolicy.scope
+        (guardianOf ((honestWitness (BitVec.ofNat 64 c.lane)).toPolicy.commitment 0)) c.lane
+        ((honestWitness (BitVec.ofNat 64 c.lane)).responses 0).release ∧
+      ¬ CollisionAt (honestWitness (BitVec.ofNat 64 c.lane))
+        (honestWitness (BitVec.ofNat 64 c.lane)).toPolicy honestSalt ∧
+      step (enrolledCtx C (honestWitness (BitVec.ofNat 64 c.lane)).toPolicy)
+        (enrolledCharter (honestCharter c.lane) (honestWitness (BitVec.ofNat 64 c.lane)).toPolicy) s.inner
+        (.openClaim i (honestWitness (BitVec.ofNat 64 c.lane)).releases) = some t.inner ∧
+      anonStep (clearProofs C) (honestCharter c.lane) s
+        (.openAnonClaim i (absentWitness (BitVec.ofNat 64 c.lane))) = none := by
+  have valid : Valid ((honestCharter c.lane).statement c.lane) (honestWitness (BitVec.ofNat 64 c.lane)) :=
+    honest_valid (BitVec.ofNat 64 c.lane)
+  have accepted : (clearProofs C).verify ((honestCharter c.lane).statement c.lane)
+      (honestWitness (BitVec.ofNat 64 c.lane)) = true := (clearProofs_verify C _ _).mpr valid
+  have refused : (clearProofs C).verify ((honestCharter c.lane).statement c.lane)
+      (absentWitness (BitVec.ofNat 64 c.lane)) = false :=
+    Bool.eq_false_iff.mpr fun h => absent_not_valid _ _ ((clearProofs_verify C _ _).mp h)
+  have opens : Opens (honestWitness (BitVec.ofNat 64 c.lane)).toPolicy
+      (honestWitness (BitVec.ofNat 64 c.lane)) :=
+    ⟨by show evalGateMask 1#64 1#64 = true; decide, fun _ _ => rfl, rfl⟩
+  have chosen : selected (honestWitness (BitVec.ofNat 64 c.lane)).mask = [0] := by
+    show selected 1#64 = [0]
+    decide
+  have taken : (anonStep (clearProofs C) (honestCharter c.lane) s
+      (.openAnonClaim i (honestWitness (BitVec.ofNat 64 c.lane)))).isSome = true := by
+    simp only [anonStep, seat]
+    rw [ite_eq_left ⟨fresh, small, accepted⟩]
+    rfl
+  obtain ⟨t, hstep⟩ := Option.isSome_iff_exists.mp taken
+  have self : ¬ CollisionAt (honestWitness (BitVec.ofNat 64 c.lane))
+      (honestWitness (BitVec.ofNat 64 c.lane)).toPolicy honestSalt :=
+    not_collisionAt_self (honestWitness (BitVec.ofNat 64 c.lane))
+  refine ⟨t, hstep, opens, chosen, ?_, self, ?_, ?_⟩
+  · exact isRelease_of_selected (P := honestCharter c.lane) small valid opens 0 (by rw [chosen]; exact List.mem_cons_self)
+  · obtain ⟨n', c', he, _, _, _, hopen⟩ := open_simulates_enrolled (honest_enrolled c.lane) hstep
+    rcases hopen with ⟨_, hb⟩ | hc
+    · exact hb
+    · exact absurd hc self
+  · simp only [anonStep, seat]
+    exact ite_eq_right fun h => Bool.false_ne_true (refused.symm.trans h.2.2)
+
+end Honest
+
+#assert_std_axioms pathRoot_length honestRoot_length word_ne_succ honestRoot_inj pairwiseActiveNeq_of_inj
+  honest_valid absent_not_valid clearProofs_verify honest_enrolled not_treeCollision_self not_collisionAt_self honest_opening
+
 end PanZk.Bushel.AnonymousGuardianRecovery

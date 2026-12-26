@@ -1,6 +1,7 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
 import Dsig.Tooth
 import Dsig.Tactics.StdAxioms
+import Dsig.Tactics.KernelDecide
 import Dsig.Prelude.ProbabilisticRelationalHoare
 import Dsig.Emit.TurboShake
 import PanZk.Bushel.PqSmartWallet
@@ -1578,5 +1579,183 @@ theorem graduation_of_send {n : Nat} (schedule : SendSchedule n)
   tooth_graduation_pin_substitution
   unsweptEscrowSum_markSwept
   graduation_conserves_value_and_pins_self_custody
+
+/-! ## A graduation that happens
+
+Every statement above that takes a `ModeECrypto` or a successful `atomicClaimAndGraduate` says
+nothing until one exists. `fixtureCrypto` meets the interface (its release codec is unary and
+self-delimiting, so it reads back), and `fixtureLedger` holds one escrow sent to the name `abc`
+at `example.org`, one seat and a verifier that attests one piece of evidence. Nothing in the
+fixture is secret or binding: it shows that the checks of a graduation can all pass together,
+and which single change makes each of them fail. -/
+
+section GraduationRun
+
+/-- `n` ones and a zero. -/
+def unary (n : Nat) : Bytes := List.replicate n 1 ++ [0]
+
+theorem unary_zero_append (x : Bytes) : unary 0 ++ x = 0 :: x := rfl
+
+theorem unary_succ_append (n : Nat) (x : Bytes) : unary (n + 1) ++ x = 1 :: (unary n ++ x) := by
+  simp [unary, List.replicate_succ]
+
+theorem unary_append_inj : ∀ (n m : Nat) (x y : Bytes), unary n ++ x = unary m ++ y → n = m ∧ x = y
+  | 0, 0, x, y, h => by
+    rw [unary_zero_append, unary_zero_append] at h
+    exact ⟨rfl, (List.cons.inj h).2⟩
+  | 0, m + 1, x, y, h => by
+    rw [unary_zero_append, unary_succ_append] at h
+    exact absurd (List.cons.inj h).1 (by decide)
+  | n + 1, 0, x, y, h => by
+    rw [unary_succ_append, unary_zero_append] at h
+    exact absurd (List.cons.inj h).1 (by decide)
+  | n + 1, m + 1, x, y, h => by
+    rw [unary_succ_append, unary_succ_append] at h
+    obtain ⟨e, r⟩ := unary_append_inj n m x y (List.cons.inj h).2
+    exact ⟨by rw [e], r⟩
+
+theorem unaryList_append_inj : ∀ (a b : List Nat) (x y : Bytes), a.length = b.length →
+    a.flatMap unary ++ x = b.flatMap unary ++ y → a = b ∧ x = y
+  | [], [], _, _, _, h => ⟨rfl, h⟩
+  | [], _ :: _, _, _, hl, _ => by simp at hl
+  | _ :: _, [], _, _, hl, _ => by simp at hl
+  | p :: a, q :: b, x, y, hl, h => by
+    simp only [List.flatMap_cons, List.append_assoc] at h
+    obtain ⟨e, r⟩ := unary_append_inj p q _ _ h
+    obtain ⟨e', r'⟩ := unaryList_append_inj a b x y (by simpa using hl) r
+    exact ⟨by rw [e, e'], r'⟩
+
+/-- A release on the wire: every number in unary, the seed and the path behind their lengths. -/
+def releaseWire (r : Release) : Bytes :=
+  unary r.member ++ (unary r.seed.length ++ (r.seed ++ (unary r.keyHash ++ (unary r.index ++
+    (unary r.path.length ++ (r.path.flatMap unary ++ []))))))
+
+theorem releaseWire_inj {a b : Release} (h : releaseWire a = releaseWire b) : a = b := by
+  obtain ⟨m, s, k, i, p⟩ := a
+  obtain ⟨m', s', k', i', p'⟩ := b
+  simp only [releaseWire] at h
+  obtain ⟨hm, h1⟩ := unary_append_inj _ _ _ _ h
+  obtain ⟨hs, h2⟩ := unary_append_inj _ _ _ _ h1
+  obtain ⟨hseed, h3⟩ := List.append_inj h2 hs
+  obtain ⟨hk, h4⟩ := unary_append_inj _ _ _ _ h3
+  obtain ⟨hi, h5⟩ := unary_append_inj _ _ _ _ h4
+  obtain ⟨hp, h6⟩ := unary_append_inj _ _ _ _ h5
+  obtain ⟨hpath, _⟩ := unaryList_append_inj _ _ _ _ hp h6
+  rw [hm, hseed, hk, hi, hpath]
+
+open Classical in
+/-- The release a wire string is of, when it is of one. -/
+noncomputable def releaseUnwire (b : Bytes) : Option Release :=
+  if h : ∃ r, releaseWire r = b then some (Classical.choose h) else none
+
+open Classical in
+theorem releaseUnwire_wire (r : Release) : releaseUnwire (releaseWire r) = some r := by
+  have h : ∃ r', releaseWire r' = releaseWire r := ⟨r, rfl⟩
+  rw [releaseUnwire, dif_pos h]
+  exact congrArg some (releaseWire_inj (Classical.choose_spec h))
+
+/-- **`ModeECrypto` is inhabited.** Keys are their seeds, sealing is the identity, every signature
+verifies, and a schedule hashes a string to its length. -/
+noncomputable def fixtureCrypto : ModeECrypto where
+  kemEkFromSeed := id
+  kemEncaps _ _ := ([], [])
+  kemDecaps _ _ := some []
+  kemCorrect _ _ := rfl
+  sivSeal _ _ pt := ([], pt)
+  sivOpen _ _ _ body := some body
+  sivCorrect _ _ _ := rfl
+  encodeRelease := releaseWire
+  decodeRelease := releaseUnwire
+  releaseCodecRoundtrip := releaseUnwire_wire
+  schedHash b := b.length
+  kemKeyHashOfSeed _ := 0
+  seatSign _ _ := []
+  seatVerify _ _ _ := true
+  seatSignCorrect _ _ _ _ := rfl
+
+def fixtureOrigin : WebOrigin := .domain "example.org".toUTF8.data.toList
+def fixtureName : Bytes := [97, 98, 99]
+def fixtureHandle : Bytes := paddedGraduationName fixtureName
+def fixtureSalt : Bytes := List.replicate 32 0
+def fixtureEk : Bytes := List.replicate 32 0
+def fixturePin : Bytes := List.replicate 32 1
+def fixtureEvidence : Bytes := [7]
+
+/-- The escrow of `exampleLock 10 100`, sent to `abc` at `example.org`. -/
+def fixtureEscrow : LockedPreOnboardEscrow :=
+  { exampleLock 10 100 with
+    claimPolicyCommit := claimPolicyCommit50 fixtureOrigin 3 fixtureHandle fixtureSalt }
+
+def fixtureRelease : Release := ⟨1, List.replicate 64 0, 0, 0, []⟩
+
+/-- One seat, whose schedule has the single leaf that `fixtureRelease` opens at the escrow's lane. -/
+def fixtureSeat : ScheduleCommit56 :=
+  ⟨1, 42, 7, 1, (GuardedWallet.leafBytes 1 fixtureEscrow.slotTau 64 0).length⟩
+
+def fixtureFact (pin : Bytes) : Bytes :=
+  claimFact32 fixtureOrigin 3 fixtureHandle fixtureSalt fixtureEscrow.nullifier pin fixtureEk
+
+/-- The verifier attests one piece of evidence, for this name, this pin and this fact. A directory
+entry is changed by whoever shows its present pin. -/
+def fixtureLedger : PreOnboardGraduationLedger where
+  threshold := 1
+  seats := [fixtureSeat]
+  escrows := [fixtureEscrow]
+  spentEscrowNullifiers := []
+  pool5Notes := []
+  directory := []
+  verifyGraduation ev :=
+    if ev = fixtureEvidence then some ⟨graduationNameKey fixtureName, fixturePin, fixtureFact fixturePin⟩
+    else none
+  verifyUpdate current _ _ _ auth := auth == current
+
+/-- The claim, with the pin, the releases and the evidence left open. -/
+noncomputable def fixtureClaim (pin : Bytes) (rels : List (Nat × Release)) (evidence : Bytes) :
+    Option PreOnboardGraduationLedger :=
+  atomicClaimAndGraduate fixtureCrypto fixtureLedger 10 fixtureEscrow.slotTau rels fixtureOrigin 3
+    fixtureHandle fixtureSalt fixtureEk (graduationNameKey fixtureName) pin fixtureEscrow.noteCm evidence
+
+/-- **The graduation goes through, and each of its three authorities is needed.** With the seat's
+release, the attested pin and the evidence, the claim succeeds. Without the release the threshold is
+not met; with another pin, or other evidence, the verifier's attestation does not match. -/
+#tooth tooth_graduation_runs :
+    (fixtureClaim fixturePin [(0, fixtureRelease)] fixtureEvidence).isSome = true ∧
+    fixtureClaim fixturePin [] fixtureEvidence = none ∧
+    fixtureClaim (List.replicate 32 2) [(0, fixtureRelease)] fixtureEvidence = none ∧
+    fixtureClaim fixturePin [(0, fixtureRelease)] [8] = none := by
+  refine ⟨?_, ?_, ?_, ?_⟩ <;> kernel_decide
+
+/-- **`graduation_conserves_value_and_pins_self_custody` applies to a run.** Its three hypotheses hold
+of the fixture, and what it concludes is then true of a ledger that exists: the escrow's 50 are a
+note of the attested pin, the name is in the directory under that pin, and the claim cannot be made
+again. -/
+theorem fixture_graduation :
+    ∃ st', fixtureClaim fixturePin [(0, fixtureRelease)] fixtureEvidence = some st' ∧
+      st'.pool5Notes = [⟨fixtureEscrow.noteCm, 50, fixturePin⟩] ∧
+      unsweptEscrowSum st'.escrows + pool5NoteSum st'.pool5Notes = 50 ∧
+      st'.directory.find? (fun d => d.nameKey == graduationNameKey fixtureName) =
+        some ⟨graduationNameKey fixtureName, 1, fixturePin, fixtureOrigin, true⟩ ∧
+      graduationNameKey fixtureName = PanZk.Zkvm.SolanaSquaredPayWord.nameKey fixtureName ∧
+      (∀ pin rels evidence, atomicClaimAndGraduate fixtureCrypto st' 10 fixtureEscrow.slotTau rels
+        fixtureOrigin 3 fixtureHandle fixtureSalt fixtureEk (graduationNameKey fixtureName) pin
+        fixtureEscrow.noteCm evidence = none) := by
+  obtain ⟨st', run⟩ := Option.isSome_iff_exists.mp tooth_graduation_runs.1
+  have nd : (fixtureLedger.escrows.map (·.escrowId)).Nodup := by
+    show ([fixtureEscrow].map (·.escrowId)).Nodup
+    simp
+  have found : findEscrow fixtureLedger.escrows 10 = some fixtureEscrow := by
+    simp [findEscrow, fixtureLedger, fixtureEscrow, exampleLock]
+  obtain ⟨_, _, key, _, _, _, _, _, sum, notes, _, entry, _, again⟩ :=
+    graduation_conserves_value_and_pins_self_custody fixtureCrypto nd found run
+  refine ⟨st', run, notes, ?_, entry, ?_, fun pin rels evidence => again _ _ _ _ _ _ _ _ _ _ _⟩
+  · rw [sum]
+    show (if fixtureEscrow.swept then 0 else fixtureEscrow.value) + 0 + 0 = 50
+    rfl
+  · exact key
+
+end GraduationRun
+
+#assert_std_axioms unary_append_inj unaryList_append_inj releaseWire_inj releaseUnwire_wire
+  tooth_graduation_runs fixture_graduation
 
 end PanZk.Bushel.SilentPreOnboarding
