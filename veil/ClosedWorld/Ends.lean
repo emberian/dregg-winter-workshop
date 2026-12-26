@@ -302,7 +302,7 @@ inductive Move where
   | wrong (i j k : Nat)
   /-- The lease is over, and somebody freezes the vault. -/
   | freeze
-  deriving Repr, Inhabited
+  deriving Repr, Inhabited, BEq
 
 def person : Nat → Pubkey | 0 => alice | 1 => mallory | _ => nest
 
@@ -487,6 +487,9 @@ def moves (wrongs : Bool) (w : World) : List Move :=
 def account (k : Key × Account) : UInt64 := hash (repr k.2).pretty
 instance : Hashable World := ⟨fun w =>
   let chain := w.c.accounts.foldl (fun h (k, a) => if k == carrier || k == program || k == bytesAt_ then h else h + mixHash (hash k.bytes) (mixHash (hash a.lamports) (mixHash (hash a.data) (hash a.owner.bytes)))) 0
+  -- Use the eight-byte slot of the Clock sysvar. A wait changes only this word.
+  -- The search depth bounds the waits, even before the first entry is sent.
+  let chain := mixHash chain (hash w.c.slot.toUInt64)
   mixHash chain (mixHash (hash (w.s.accounts.map account)) (mixHash (hash (w.below.accounts.map account)) (mixHash (hash (w.outs.map (·.words))) (mixHash (hash w.at_) (mixHash (hash (w.given, w.gift)) (hash w.refused))))))⟩
 
 def start (elf : B) (t : Terms) : Except String World := do

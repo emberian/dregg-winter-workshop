@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! `closed-world-adversary` of `veil`: the vault program that Lean writes, run by the Lean semantics of Solana among people who send anything (`ClosedWorld.AdversarialVault`). `CLOSED_WORLD_ADVERSARY` names it.
+//! The vault program that Lean writes, run by the Lean semantics of Solana.
+//! `CLOSED_WORLD_ADVERSARY` and `CLOSED_WORLD_ENDS` name the corresponding Veil executables.
 
 fn ends_well(mode: &str) {
     let exe = std::env::var("CLOSED_WORLD_ADVERSARY").expect("CLOSED_WORLD_ADVERSARY names the program: `lake build closed-world-adversary` in veil");
@@ -21,4 +22,15 @@ fn whatever_is_sent_nobody_else_has_less() {
 #[ignore = "needs the program that lake builds"]
 fn a_check_that_is_missing_is_found() {
     ends_well("faults");
+}
+
+/// Veil must visit the wait-only successors to find the expired call as well as the opened call.
+#[test]
+#[ignore = "needs closed-world-ends and the emitted vault handlers"]
+fn sealed_entry_opens_or_expires() {
+    let exe = std::env::var("CLOSED_WORLD_ENDS").expect("build closed-world-ends in veil and set CLOSED_WORLD_ENDS");
+    let program = concat!(env!("CARGO_MANIFEST_DIR"), "/artifacts/vault_handlers.so");
+    let out = std::process::Command::new(&exe).args([program, "clock"]).output().unwrap_or_else(|e| panic!("{exe}: {e}"));
+    print!("{}", String::from_utf8_lossy(&out.stdout));
+    assert!(out.status.success(), "clock: {}", String::from_utf8_lossy(&out.stderr));
 }
