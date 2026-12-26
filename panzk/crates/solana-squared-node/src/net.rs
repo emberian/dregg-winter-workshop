@@ -321,7 +321,7 @@ fn thread(name: &str, ended: &Arc<watch::Sender<bool>>, f: impl FnOnce() + Send 
 // --- L1 ---
 
 /// How often each node looks at an L1 that is not on its machine, at least. A slot takes 0.4 s, and a provider counts the calls.
-const REMOTE_L1: Duration = Duration::from_secs(2);
+pub(crate) const REMOTE_L1: Duration = Duration::from_secs(2);
 
 /// Entries of the vault's log whose seals a watchtower reads on L1 after one look at it, and how far back it begins.
 const SEALS_AT_ONCE: u64 = 64;

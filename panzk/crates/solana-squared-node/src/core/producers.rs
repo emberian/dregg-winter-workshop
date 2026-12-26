@@ -54,8 +54,9 @@ use crate::wire::{BinReader, BinWriter, decode_blind_cert, encode_blind_cert};
 
 /// Blocks that keep their proofs, for whoever comes late. L1 has settled what is before them, and a node that lacks those begins at one of these.
 const PROVED: u64 = super::KEPT as u64;
-/// Slots by which a block may be ahead of this node's sight of L1's clock.
-const AHEAD: u64 = 1;
+/// Slots of L1's by which this node's sight of its clock may be behind that of the producer who won a slot: a node looks every [`crate::net::REMOTE_L1`], and an answer may take as long again. On a validator
+/// the sights of two nodes were up to seven apart. It is in L1's slots and not in the ledger's, of which one may be shorter than the time between two looks.
+const BEHIND: u64 = 2 * crate::net::REMOTE_L1.as_millis() as u64 / 400;
 /// So many slots back a node still draws. A block has to reach every producer before its slot is four slots old (Lean `designDelay`, `Seen.told`), and its proof, the way and the
 /// others' check take two of those. A later block counts with those off the rules, and a slot that nobody drew counts for nobody.
 const BACK: u64 = 2;
@@ -1093,11 +1094,11 @@ impl Chain {
     pub fn is_won(&self, b: &Block, l1_slot: u64) -> Result<(), String> {
         /// Slots after which nobody begins a block any more.
         const LATE: u64 = 32;
-        let now = self.now(l1_slot)?;
+        let (now, latest) = (self.slot(l1_slot).unwrap_or(0), self.latest(l1_slot)?);
         if b.seq != self.next_seq() || b.parent != self.tip().root() || !self.is_producer(&b.producer) {
             return Err("a slot for another block than the next".into());
         }
-        if b.slot() > now || b.slot() + LATE < now {
+        if b.slot() > latest || b.slot() + LATE < now {
             return Err("a slot that is over, or still to come".into());
         }
         self.goes_after(&self.place(&b.parent).ok_or("a block apart")?, b)?;
@@ -1110,8 +1111,9 @@ impl Chain {
         p.verify(parent, &b.header, self.profile).map(|_| ()).map_err(|e| format!("the proof of a slot that was won: {e:?}"))
     }
 
-    fn now(&self, l1_slot: u64) -> Result<u64, String> {
-        Ok(self.slot(l1_slot).ok_or("this node has not seen L1's clock")? + AHEAD)
+    /// The last slot that somebody may have seen begin, by what this node saw of L1.
+    fn latest(&self, l1_slot: u64) -> Result<u64, String> {
+        Ok(self.slot(l1_slot + BEHIND).ok_or("this node has not seen L1's clock")?)
     }
 
     /// Another node shows a block. It is kept with its proof if it goes on from the last locked block or from one that does, and the chain this node holds is chosen again. Never one
@@ -1121,11 +1123,11 @@ impl Chain {
     }
 
     fn add(&mut self, b: &Block, l1_slot: u64, proved: bool) -> Result<Verdict, String> {
-        let (now, root) = (self.now(l1_slot)?, b.header.root());
+        let (latest, root) = (self.latest(l1_slot)?, b.header.root());
         if self.has(&root) || b.seq < self.first {
             return Ok(Verdict::Known);
         }
-        if b.slot() > now {
+        if b.slot() > latest {
             return Err("a block of a slot to come".into());
         }
         let floor = self.floor();
@@ -1206,13 +1208,14 @@ impl Chain {
         if !std::mem::take(&mut self.stirred) {
             return Ok(false);
         }
-        let (now, was) = (self.now(l1_slot).inspect_err(|_| self.stirred = true)?, self.tip().root());
+        let (latest, was) = (self.latest(l1_slot).inspect_err(|_| self.stirred = true)?, self.tip().root());
+        let now = self.slot(l1_slot).unwrap_or(0) + 1;
         let parents: BTreeSet<Root> = self.side.values().map(|b| b.parent).collect();
         // A chain whose last blocks may not be held yet can still be the best one without them.
         let ends: Vec<Root> = self.side.keys().filter(|r| !parents.contains(*r)).copied().collect();
         for end in ends {
             let Some((fork, mut path)) = self.branch(&end) else { continue };
-            let good = path.iter().take_while(|r| !self.doubt.contains(*r) && self.side[*r].slot() <= now).count();
+            let good = path.iter().take_while(|r| !self.doubt.contains(*r) && self.side[*r].slot() <= latest).count();
             path.truncate(good);
             if !path.is_empty() && self.beats(fork, &path, now)? {
                 self.hold(&path[path.len() - 1])?;
@@ -1479,6 +1482,20 @@ mod tests {
         let (c, mut late) = (chain(dir.path(), &[(1, 1, 1_000)]), Draws::new(&key(1)));
         let won: Vec<(u64, u64)> = (1..2_000).map(|i| 20 * i).filter_map(|now| Some((c.draw(&mut late, now)?.slot, now))).collect();
         assert!(won.len() > 50 && won.iter().all(|(slot, now)| slot + 2 >= *now), "{won:?}");
+    }
+
+    /// The producer has just looked at L1, and another node looked two seconds before and waited for the answer. It takes the block, however long the ledger's slots are, and none of a slot that nobody can have seen.
+    #[test]
+    fn a_block_is_taken_by_who_saw_l1_before_its_producer() {
+        for len in [1, 5, 20] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut c = chain(dir.path(), &[(1, 1, 1_000)]);
+            c.set_clock(0, len);
+            let (slot, seen) = (100, 100 * len);
+            let b = c.unproved(&key(1), slot, [slot, 9, 9, 9], None).unwrap();
+            assert_eq!(c.told(&b, seen - BEHIND - 1), Err("a block of a slot to come".into()), "slots of {len}");
+            assert_eq!(c.told(&b, seen - BEHIND), Ok(Verdict::Taken), "slots of {len}");
+        }
     }
 
     /// A node that began at a later block has no record of the chain before it. Of two short branches after that block it takes the longer one all the same.
