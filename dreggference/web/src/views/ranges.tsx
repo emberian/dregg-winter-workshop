@@ -41,13 +41,20 @@ export function Ranges(p: { chain: Chain; session: Session; of: Markets; ready: 
   });
   const mine = () => p.of.clmm.ranges.filter(r => r.owner === p.session.me()?.publicKey);
   return <>
-    <Panel title="Put liquidity in" note="Choose two prices. While the pool's price is between them you earn a part of its fee on every trade, by your part of the liquidity there. When the price leaves, your range earns nothing until it comes back.">
-      <div class="form">
-        <div class="pair"><Field name="Lower price" unit={`SOL for one ${TOKEN}`} value={low()} set={setLow} numeric /><Field name="Upper price" unit={`SOL for one ${TOKEN}`} value={high()} set={setHigh} numeric help={`The price is ${decimal(now(), 9)} now.`} /></div>
-        <div class="pair"><Field name="Put in at most" unit="SOL" value={coins()} set={setCoins} numeric /><Field name="And at most" unit={TOKEN} value={tokens()} set={setTokens} numeric /></div>
-        <p class="quote" role="status">{!ask() ? "Enter two prices, the lower one first, and the amounts." : <>At this price your range would hold <b>{both(quote()!.takes)}</b>. What it does not need is kept for you, and comes back when you take the range out.{quote()!.in ? "" : " The price is outside it now, so it earns nothing yet."}</>}</p>
-        <Show when={p.ready} fallback={<p class="empty">Get test money first.</p>}><Go of={add} name="Put it in" busy="Waiting for the batch…" /></Show>
-        <p class="fine">You get back another mix than you put in when the price has moved. That can be worth less than keeping the two, even with the fees.</p>
+    <Panel title="Add liquidity" note="Earn a share of trading fees while the price is in your range.">
+      <div class="form" onInput={add.clear}>
+        <p class="fine">Current price <b>{decimal(now(), 9)} SOL per {TOKEN}</b></p>
+        <div class="pair"><Field name="Lower price" unit={`SOL/${TOKEN}`} value={low()} set={setLow} numeric />
+          <Field name="Upper price" unit={`SOL/${TOKEN}`} value={high()} set={setHigh} numeric /></div>
+        <div class="pair"><Field name="Maximum SOL" unit="SOL" value={coins()} set={setCoins} numeric />
+          <Field name={`Maximum ${TOKEN}`} unit={TOKEN} value={tokens()} set={setTokens} numeric /></div>
+        <p class="quote" role="status">
+          {!ask() ? "Enter two prices in ascending order and at least one positive amount." :
+            !quote()?.liquidity ? "These amounts provide no liquidity in this range. Adjust the amounts or prices." :
+              <>Estimated deposit <b>{both(quote()!.takes)}</b>. The pool returns unused funds when you withdraw.{quote()!.in ? "" : " The price is outside this range, so it earns no fees yet."}</>}
+        </p>
+        <p class="fine">Price changes affect your mix of tokens. Even with fees, you may receive less than if you held both tokens.</p>
+        <Show when={p.ready} fallback={<p class="empty">Get test money first.</p>}><Go of={add} name="Add liquidity" busy="Waiting for the batch…" disabled={!quote()?.liquidity} /></Show>
       </div>
     </Panel>
     <Show when={mine().length}><Panel title="Your ranges"><ul class="log"><Rows each={mine()} by={r => r.id}>{r => <Mine session={p.session} of={r} in={BigInt(r.lower) <= BigInt(p.of.clmm.sqrtPrice) && BigInt(p.of.clmm.sqrtPrice) < BigInt(r.upper)} />}</Rows></ul></Panel></Show>
@@ -57,8 +64,8 @@ export function Ranges(p: { chain: Chain; session: Session; of: Markets; ready: 
 function Mine(p: { session: Session; of: PoolRange; in: boolean }) {
   const out = doing(() => p.session.act(x => x.takeRange(p.of.id, true))), fees = doing(() => p.session.act(x => x.takeRange(p.of.id, false)));
   const there = () => p.of.liquidity !== "0";
-  return <li><strong>{decimal(priceOf(p.of.lower), 9)} to {decimal(priceOf(p.of.upper), 9)}</strong><span>{!there() ? "out of the pool" : p.in ? "earning" : "the price is outside"}</span>
-    <Show when={there()}><p>It holds {both(p.of.is)}.</p></Show>
-    <p>Fees and change: {both(p.of.due)}.</p>
-    <Go of={out} name={there() ? "Take it all out" : "Take the rest out"} quiet /><Show when={there() && p.of.due.lamports !== "0"}><Go of={fees} name="Take the fees" quiet /></Show></li>;
+  return <li><strong>{decimal(priceOf(p.of.lower), 9)} to {decimal(priceOf(p.of.upper), 9)} SOL/{TOKEN}</strong><span>{!there() ? "Withdrawn" : p.in ? "Earning fees" : "Out of range"}</span>
+    <Show when={there()}><p>Current position {both(p.of.is)}</p></Show>
+    <p>Fees and unused funds {both(p.of.due)}</p>
+    <Go of={out} name={there() ? "Withdraw all" : "Collect remaining funds"} quiet /><Show when={there() && p.of.due.lamports !== "0"}><Go of={fees} name="Collect fees" quiet /></Show></li>;
 }

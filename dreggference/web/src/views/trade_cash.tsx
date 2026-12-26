@@ -1,23 +1,14 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-// Surface 1 — Trade & Cash:
-// Unified shielded (`DRGPOOL5` + `DRGRIGHT/v1` bearer positions) & public balance bar,
-// plus 4 sub-0.05 ms local-quoting interactive market instruments:
-//   1. Dark Swap / Hint-MLWE Flow Curve
-//   2. DarkLadder LP Tap-Out & Depth Histogram
-//   3. Zero-Liquidation Loans, Collars & Non-Uniform B-Spline Forecasts (deg 0..3, Hull-Projected Q62 LMSR)
-//   4. Combinatorial Root-System Bundles (A_n unimodular interval matrix + 2.2 kB GGM envelopes)
-// and unified Cash / L1 Bridge / @Names desk.
-import { For, Match, Show, Switch, createEffect, createMemo, createResource, createSignal } from "solid-js";
+// Route to an actionable trade first. Advanced tools reuse the same pool and venue data.
+import { For, type JSX, Match, Show, Switch, createMemo, createSignal } from "solid-js";
 import type { Markets as NodeMarkets } from "../../wallet-ext/src/node";
 import type { Chain } from "../chain";
-import { TOKEN, decimal, dial, sol, token, units } from "../format";
-import { lastProof, lastQuoteMs, lens, recordQuoteMs } from "../lens";
+import { TOKEN, count, decimal, said, short, sol, some, token, units } from "../format";
+import { lens, recordQuoteMs } from "../lens";
 import {
   type DarkLadderBin,
   EXP2_NEG_TABLE_Q62,
   buildClampedKnots,
-  quoteCombinatorialHallLocal,
-  quoteConstantProductLocal,
   quoteDarkLadderLocal,
   quoteScoringDealerSpline,
   quoteWaterfallLoanLocal,
@@ -26,203 +17,72 @@ import type { Session } from "../session";
 import {
   AgentIntentHook,
   Badge,
+  Bar,
   ByteFlipperVerifier,
   Choice,
   Facts,
   Field,
   Go,
   Panel,
-  Plate,
-  Plates,
   PrivacyShutter,
   TheoremChip,
   doing,
-  good,
 } from "../ui";
 import { Cash } from "./cash";
 import { Crossing } from "./crossing";
 import { Markets } from "./markets";
-import { Names } from "./names";
 import { Offline } from "./node";
 import { Wallet } from "./wallet";
 
-export type TradeMode = "flow" | "ladder" | "spline" | "bundles" | "bridge";
+type Desk = { chain: Chain; session: Session };
 
-const MODES: readonly (readonly [TradeMode, string])[] = [
-  ["flow", "Dark Swap / Flow Curve"],
-  ["ladder", "DarkLadder LP Tap-Out"],
-  ["spline", "Loans, Collars & B-Spline"],
-  ["bundles", "Combinatorial Bundles"],
-  ["bridge", "Wallet, L1 Bridge & @Names"],
-];
-
-export function modeForView(view: string): TradeMode {
-  if (view === "markets") return "ladder";
-  if (view === "claims") return "spline";
-  if (view === "wallet" || view === "crossing" || view === "names") return "bridge";
-  return "flow";
+// Mount on first use and keep a draft and any pending receipts on collapse.
+function Tool(p: { title: string; children: JSX.Element }) {
+  const [used, setUsed] = createSignal(false);
+  return <details class="chapter" open={lens() !== "trade"} onToggle={e => { if (e.currentTarget.open) setUsed(true); }}>
+    <summary>{p.title}</summary>
+    <Show when={used() || lens() !== "trade"}><div class="stack">{p.children}</div></Show>
+  </details>;
 }
 
-export function TradeCash(p: { chain: Chain; session: Session; subView?: string }) {
-  const [mode, setMode] = createSignal<TradeMode>(modeForView(p.subView ?? ""));
-  const [userPickedBridge, setUserPickedBridge] = createSignal(false);
-  const [bridgeTab, setBridgeTab] = createSignal<"wallet" | "crossing" | "names">(
-    p.subView === "crossing"
-      ? "crossing"
-      : p.subView === "names"
-        ? "names"
-        : p.chain.network()?.oneTime === false
-          ? "crossing"
-          : "wallet",
-  );
-
-  createEffect(() => {
-    const sub = p.subView ?? "";
-    if (sub === "crossing" || sub === "names" || sub === "wallet") {
-      setMode("bridge");
-      setBridgeTab(sub);
-    } else if (sub === "markets") {
-      setMode("ladder");
-    } else if (sub === "claims") {
-      setMode("spline");
-    } else if (sub === "" || sub === "cash") {
-      setMode("flow");
-    }
+export function TradeCash(p: Desk & { subView?: string; at?: string }) {
+  const { chain, session } = p;
+  const reserves = createMemo(() => {
+    const pool = chain.state()?.pool;
+    if (!pool || BigInt(pool.lamports) <= 0n || BigInt(pool.tokens) <= 0n) return;
+    return { lamports: BigInt(pool.lamports), tokens: BigInt(pool.tokens) };
   });
-
-  createEffect(() => {
-    if (p.chain.network()?.oneTime === false && !userPickedBridge() && p.subView !== "names" && p.subView !== "wallet") {
-      setBridgeTab("crossing");
-    }
-  });
-
-  const [marketsRes] = createResource(
-    () => (p.chain.state() && p.chain.runs().markets ? p.chain.state()!.batches : undefined),
-    () => p.chain.node().markets().catch(() => null),
-  );
-  const liveMarkets = createMemo<NodeMarkets | null>(had => marketsRes.latest ?? had ?? null);
-
-  const pickBridgeTab = (next: "wallet" | "crossing" | "names") => {
-    setUserPickedBridge(true);
-    setBridgeTab(next);
-  };
-
-  const liveNotes = createMemo(() => p.session.view()?.notes.filter(n => !n.spent) ?? []);
-  const shieldedSol = () =>
-    liveNotes()
-      .filter(n => n.asset === "0")
-      .reduce((s, n) => s + BigInt(n.amount), 0n);
-  const shieldedToken = () =>
-    liveNotes()
-      .filter(n => n.asset !== "0")
-      .reduce((s, n) => s + BigInt(n.amount), 0n);
-  const bearerRightsCount = () => {
-    const extra = liveNotes().filter(n => n.asset !== "0" && n.asset !== (p.chain.state()?.of?.asset ?? "1")).length;
-    return extra;
-  };
-  const pubAccount = () => good(p.session.view()?.account);
-  const l1Account = () => good(p.session.view()?.solana);
-
-  return (
-    <div class="bn">
-      <div class="lens-head">
-        <div>
-          <h1>Trade &amp; Cash</h1>
-          <Show when={lens() !== "trade"}>
-            <p class="lead">
-              Shielded <code>DRGPOOL5</code> notes and bearer <code>DRGRIGHT/v1</code> positions, quoted in this browser in Q62 integers.
-            </p>
-          </Show>
-        </div>
-        <div class="bn-seg" role="group" aria-label="Trading instrument">
-          <For each={MODES}>
-            {([id, label]) => (
-              <button type="button" aria-pressed={mode() === id} onClick={() => setMode(id)}>
-                {label}
-              </button>
-            )}
-          </For>
-          <a class="button" href="#/interchain">Base &amp; Robinhood Chain</a>
-        </div>
-      </div>
-
-      <Plates label="Unified balances and quoter">
-        <Plate
-          label="Shielded DRGPOOL5"
-          value={p.session.showing() ? `${dial(shieldedSol(), 9)} SOL` : "0 SOL · Sealed"}
-          sub={p.session.showing() ? `${dial(shieldedToken(), 6)} ${TOKEN} (${liveNotes().length} notes)` : "Unlock wallet or click Show balance"}
-        />
-        <Plate
-          label="Bearer DRGRIGHT/v1"
-          value={`${bearerRightsCount()} sub-assets`}
-          sub="2 Td unilateral L1 Pocket Exit"
-        />
-        <Plate
-          label="Public & L1 Solana"
-          value={pubAccount() ? `${dial(BigInt(pubAccount()!.lamports), 9)} SOL` : "0 SOL"}
-          sub={l1Account() ? `L1 Devnet: ${dial(BigInt(l1Account()!.balance), 9)} SOL` : "1-tx DEPOSIT / SEAL ready"}
-        />
-        <Plate
-          label="Local Q62 Quoter"
-          value={lastQuoteMs() === null ? "—" : `${lastQuoteMs()!.toFixed(3)} ms`}
-          sub="Last quote, measured here · no request to a node"
-        />
-      </Plates>
-
-      <Switch>
-        <Match when={mode() === "flow"}>
-          <FlowCurveInstrument chain={p.chain} session={p.session} />
-        </Match>
-        <Match when={mode() === "ladder"}>
-          <DarkLadderInstrument chain={p.chain} session={p.session} markets={liveMarkets()} />
-        </Match>
-        <Match when={mode() === "spline"}>
-          <BSplineDealerInstrument chain={p.chain} session={p.session} markets={liveMarkets()} />
-          <Show when={p.chain.state() && p.chain.runs().markets}>
-            <Markets chain={p.chain} session={p.session} venue="claims" embedded />
-          </Show>
-        </Match>
-        <Match when={mode() === "bundles"}>
-          <CombinatorialMatrixInstrument chain={p.chain} session={p.session} markets={liveMarkets()} />
-        </Match>
-        <Match when={mode() === "bridge"}>
-          <div class="pick-venue">
-            <div class="bn-seg" role="group" aria-label="Custody and bridge view">
-              <button type="button" aria-pressed={bridgeTab() === "wallet"} onClick={() => pickBridgeTab("wallet")}>
-                Public Account &amp; Links
-              </button>
-              <button type="button" aria-pressed={bridgeTab() === "crossing"} onClick={() => pickBridgeTab("crossing")}>
-                Solana L1 Bridge
-              </button>
-              <button type="button" aria-pressed={bridgeTab() === "names"} onClick={() => pickBridgeTab("names")}>
-                Oblivious @Names
-              </button>
-            </div>
-          </div>
-          <Switch>
-            <Match when={!p.chain.state()}>
-              <Offline chain={p.chain} embedded />
-            </Match>
-            <Match when={bridgeTab() === "crossing"}>
-              <Crossing chain={p.chain} session={p.session} embedded />
-            </Match>
-            <Match when={bridgeTab() === "names"}>
-              <Show when={p.chain.runs().names} fallback={<p class="empty" role="status">{p.chain.network()?.name} has no names.</p>}>
-                <Names chain={p.chain} session={p.session} embedded />
-              </Show>
-            </Match>
-            <Match when={true}>
-              <Wallet chain={p.chain} session={p.session} embedded />
-            </Match>
-          </Switch>
-        </Match>
-      </Switch>
-    </div>
-  );
+  const payments = () => !p.subView && chain.network()?.oneTime && (!chain.runs().notes || !chain.state()?.pool);
+  return <Switch>
+    <Match when={!chain.state()}><Offline chain={chain} /></Match>
+    <Match when={p.subView === "wallet" || payments()}><Wallet chain={chain} session={session} /></Match>
+    <Match when={p.subView === "crossing"}><Crossing chain={chain} session={session} /></Match>
+    <Match when={p.subView === "markets" || p.subView === "claims"}>
+      <Markets chain={chain} session={session} at={p.at ?? ""} venue={p.subView === "claims" ? "claims" : "hall"}
+        tools={(venue, data) => {
+          switch (venue) {
+            case "book": return <Tool title="Model a trade across order books"><DarkLadderInstrument chain={chain} markets={data()} /></Tool>;
+            case "claims": return <Tool title="Model forecast and loan payouts"><BSplineDealerInstrument chain={chain} markets={data()} /></Tool>;
+          }
+        }} />
+    </Match>
+    <Match when={chain.runs().notes}>
+      <Cash chain={chain} session={session} />
+      <Show when={reserves()}>{pool =>
+        <Tool title="Split a private order across prices">
+          <FlowCurveInstrument chain={chain} session={session} pool={pool()} />
+        </Tool>
+      }</Show>
+    </Match>
+    <Match when={true}>
+      <h1>Swap</h1>
+      <p class="empty" role="status">{chain.network()?.name} has no private pool.
+        {" "}<a href="#/wallet">Send or receive SOL</a> or <a href="#/node">choose another node</a>.</p>
+    </Match>
+  </Switch>;
 }
 
-// --- 1. Dark Swap & Hint-MLWE Homomorphic Flow-Curve Instrument ---
-
+// Set limits relative to the pool price. Only the network can say what clears.
 const FLOW_TICK_NUM = [15n, 16n, 17n, 18n, 19n, 20n, 21n, 22n] as const;
 const FLOW_TICK_DEN = 18n;
 const FLOW_SINGLE_PRESET: readonly number[] = [100, 100, 100, 100, 0, 0, 0, 0];
@@ -240,18 +100,16 @@ type FlowTranche = {
   leastAtoms: bigint;
 };
 
-function FlowCurveInstrument(p: { chain: Chain; session: Session }) {
-  const [amountSol, setAmountSol] = createSignal("2.5");
+function FlowCurveInstrument(p: Desk & { pool: { lamports: bigint; tokens: bigint } }) {
+  const [amount, setAmount] = createSignal("1");
   const [sellTokens, setSellTokens] = createSignal(false);
   const [curveMode, setCurveMode] = createSignal<"single" | "ladder">("single");
-  // 8 step-demand weights (0..100%) across price ticks for Hint-MLWE R_q = Z_q[X]/(X^256 + 1) flow curve.
   const [stepsPct, setStepsPct] = createSignal<readonly number[]>(FLOW_SINGLE_PRESET);
 
   const setModeKind = (nextMode: "single" | "ladder") => {
     setCurveMode(nextMode);
     if (nextMode === "single") {
-      // Collapse to a single-limit step function at the current clearing tick (1 FlowCurveOrder).
-      const idx = clearing().clearIdx;
+      const idx = flowTranches()[0]?.tickIdx ?? 3;
       setStepsPct(FLOW_TICK_NUM.map((_, i) => (i <= idx ? 100 : 0)));
     } else if (flowTranches().length <= 1) {
       // Populate a multi-step ladder so the user can shape and submit K separate FlowCurveOrder tranches.
@@ -259,48 +117,16 @@ function FlowCurveInstrument(p: { chain: Chain; session: Session }) {
     }
   };
 
-  const hasLivePool = () => {
-    const live = p.chain.state()?.pool;
-    return Boolean(live && BigInt(live.lamports) > 0n);
-  };
   const hasLiveFlow = () => Boolean(p.chain.state()?.of && p.chain.network()?.flow);
-  const proofBadge = () => {
-    const lp = lastProof();
-    const timing = lp ? `Last proof ${lp.ms < 1000 ? lp.ms.toFixed(0) + " ms" : (lp.ms / 1000).toFixed(1) + " s"}` : "Warm WASM SIMD";
-    if (hasLivePool() && hasLiveFlow()) return { kind: "live" as const, text: `Live Flow · ${timing}` };
-    if (hasLivePool()) return { kind: "browser" as const, text: `Live Pool · ${timing}` };
-    return { kind: "local" as const, text: `Local Quoting Preview · ${timing}` };
-  };
-
-  const poolReserves = createMemo(() => {
-    const live = p.chain.state()?.pool;
-    return live && BigInt(live.lamports) > 0n
-      ? { lamports: BigInt(live.lamports), tokens: BigInt(live.tokens) }
-      : { lamports: 1_250_000_000_000n, tokens: 225_000_000_000n }; // Sample reserves: 1,250 SOL / 225,000 tUSD (180 tUSD/SOL)
-  });
-
-  // 8 price ticks centered around the pool's actual spot ratio ([15..22] / 18 of spot = [150..220] on 180 tUSD/SOL).
-  const flowPrices = createMemo(() => {
-    const r = poolReserves();
-    const spot = r.lamports > 0n ? (Number(r.tokens) / 1e6) / (Number(r.lamports) / 1e9) : 180;
-    return FLOW_TICK_NUM.map(num => {
-      const px = (spot * Number(num)) / Number(FLOW_TICK_DEN);
-      return spot >= 10 ? String(Math.round(px)) : px.toFixed(2);
-    });
-  });
-
-  const giveAtoms = createMemo(() => units(amountSol(), sellTokens() ? 6 : 9) ?? 1_000_000_000n);
-  const swapQuote = createMemo(() => {
-    const r = poolReserves();
-    const res = quoteConstantProductLocal(r.lamports, r.tokens, sellTokens(), giveAtoms(), 30n);
-    recordQuoteMs(res.quoteMs);
-    return res;
-  });
+  const flowPrices = createMemo(() => FLOW_TICK_NUM.map(num =>
+    (Number(p.pool.tokens * num * 1000n) / Number(p.pool.lamports * FLOW_TICK_DEN)).toLocaleString("en-US", { maximumSignificantDigits: 5, useGrouping: false })
+  ));
+  const giveAtoms = createMemo(() => units(amount(), sellTokens() ? 6 : 9) ?? 0n);
 
   // Decompose the drawn monotone step curve into exact non-zero `FlowCurveOrder` tranches (`Δpct_i * giveAtoms`).
   const flowTranches = createMemo<readonly FlowTranche[]>(() => {
     const s = stepsPct();
-    const r = poolReserves();
+    const r = p.pool;
     const prices = flowPrices();
     const totalGive = giveAtoms();
     const isSellTokens = sellTokens();
@@ -312,7 +138,7 @@ function FlowCurveInstrument(p: { chain: Chain; session: Session }) {
       if (deltaPct > 0) raw.push({ tickIdx: i, priceLabel: prices[i]!, deltaPct });
     }
     if (!raw.length || totalGive <= 0n || r.lamports <= 0n || r.tokens <= 0n) return [];
-    const targetTotal = (s[0] ?? 0) >= 100 ? totalGive : (totalGive * BigInt(s[0] ?? 0)) / 100n;
+    const targetTotal = (totalGive * BigInt(s[0] ?? 0)) / 100n;
     const amounts = raw.map(item => (totalGive * BigInt(item.deltaPct)) / 100n);
     let allocated = 0n;
     let largestIdx = 0;
@@ -326,7 +152,7 @@ function FlowCurveInstrument(p: { chain: Chain; session: Session }) {
     const out: FlowTranche[] = [];
     for (let i = 0; i < raw.length; i++) {
       const amountAtoms = amounts[i]!;
-      if (amountAtoms <= 0n) continue;
+      if (amountAtoms <= 0n) return [];
       const num = FLOW_TICK_NUM[raw[i]!.tickIdx]!;
       // Exact pool-anchored limit in integer atoms:
       // `!isSellTokens`: give SOL -> receive tUSD => `amount * (tokens / lamports) * (num / 18)`
@@ -334,43 +160,29 @@ function FlowCurveInstrument(p: { chain: Chain; session: Session }) {
       const rawLeast = isSellTokens
         ? (amountAtoms * r.lamports * FLOW_TICK_DEN) / (r.tokens * num)
         : (amountAtoms * r.tokens * num) / (r.lamports * FLOW_TICK_DEN);
-      out.push({
-        ...raw[i]!,
-        amountAtoms,
-        leastAtoms: rawLeast > 0n ? rawLeast : 1n,
-      });
+      if (rawLeast <= 0n) return [];
+      out.push({ ...raw[i]!, amountAtoms, leastAtoms: rawLeast });
     }
     return out;
   });
 
+  const total = () => flowTranches().reduce((n, t) => n + t.amountAtoms, 0n);
   const submitFlow = doing(async () => {
-    if (!hasLiveFlow()) throw new Error("Connect to a flow-enabled node with a pinned epoch key to submit FlowCurveOrder tranches.");
-    const tranches = flowTranches();
-    if (!tranches.length) throw new Error("Draw at least one non-zero step tranche above 0%.");
+    if (!hasLiveFlow()) throw new Error("This network cannot take private orders.");
+    const tranches = flowTranches(), sell = sellTokens();
+    if (!tranches.length) throw new Error("Enter an amount and set a limit.");
     if (!p.session.me()) await p.session.start("new");
     const receipts: string[] = [];
     for (const t of tranches) {
-      const msg = await p.session.act(l => l.swap(sellTokens(), t.amountAtoms, t.leastAtoms));
-      receipts.push(`@${t.priceLabel} ${TOKEN}/SOL (${t.deltaPct}%): ${msg}`);
+      try {
+        const msg = await p.session.act(l => l.swap(sell, t.amountAtoms, t.leastAtoms));
+        receipts.push(`${sell ? token(t.amountAtoms) : sol(t.amountAtoms)} at ${t.priceLabel} ${TOKEN}/SOL. ${msg}`);
+      } catch (e) {
+        if (!receipts.length) throw e;
+        throw new Error(`${receipts.length} of ${tranches.length} orders sent. Check activity before retrying. ${said(e)}`);
+      }
     }
-    return tranches.length === 1
-      ? receipts[0]!
-      : `Submitted ${tranches.length} encrypted FlowCurveOrder tranches (${(tranches.length * FLOW_ORDER_WIRE_BYTES).toLocaleString("en-US")} B total): ${receipts.join(" · ")}`;
-  });
-
-  // Clearing price intersection against aggregate batch excess demand
-  const clearing = createMemo(() => {
-    const s = stepsPct();
-    const prices = flowPrices();
-    // Aggregate supply rises across ticks while trader demand steps follow `s`.
-    let clearIdx = 3;
-    for (let i = 0; i < FLOW_TICK_NUM.length; i++) {
-      const supplyPct = (i * 100) / (FLOW_TICK_NUM.length - 1);
-      if ((s[i] ?? 0) >= supplyPct) clearIdx = i;
-    }
-    const price = prices[clearIdx]!;
-    const fillRatio = (s[clearIdx] ?? 0) / 100;
-    return { clearIdx, price, fillRatio };
+    return receipts.join(" ");
   });
 
   const setTickStep = (idx: number, pct: number) => {
@@ -414,35 +226,35 @@ function FlowCurveInstrument(p: { chain: Chain; session: Session }) {
     <>
       <div class="columns">
         <Panel
-          title="Dark Swap & Hint-MLWE Flow Curve"
+          title="Price limits"
           class="wide"
-          side={<Badge kind={proofBadge().kind}>{proofBadge().text}</Badge>}
+          note="Each step sets a limit relative to the pool price. The batch determines the final price."
         >
           <div class="form">
             <div class="pair">
               <Choice
                 name="Direction"
                 of={[
-                  ["buy", `Give SOL → ${TOKEN}`],
-                  ["sell", `Give ${TOKEN} → SOL`],
+                  ["buy", "Give SOL"],
+                  ["sell", `Give ${TOKEN}`],
                 ]}
                 value={sellTokens() ? "sell" : "buy"}
                 set={v => setSellTokens(v === "sell")}
               />
               <Field
-                name="Escrowed note size"
+                name="Amount to split"
                 unit={sellTokens() ? TOKEN : "SOL"}
-                value={amountSol()}
-                set={setAmountSol}
+                value={amount()}
+                set={setAmount}
                 numeric
               />
             </div>
 
             <Choice
-              name="Order curve submission"
+              name="How to split the order"
               of={[
-                ["single", "Single-Limit Step (1 order)"],
-                ["ladder", `Multi-Tranche Ladder (${curveMode() === "ladder" ? flowTranches().length : 6} orders)`],
+                ["single", "One price"],
+                ["ladder", "Multiple prices"],
               ]}
               value={curveMode()}
               set={setModeKind}
@@ -450,35 +262,25 @@ function FlowCurveInstrument(p: { chain: Chain; session: Session }) {
 
             <div class="viz-box">
               <div class="lens-head">
-                <strong>
-                  {curveMode() === "single"
-                    ? "Single-Limit Step Order (click a price tick to move limit)"
-                    : "Encrypted Step-Demand Flow Curve (click any price tick to shape tranches)"}
-                </strong>
-                <small class="mono">
-                  Batch clear: {clearing().price} {TOKEN}/SOL · {(clearing().fillRatio * 100).toFixed(0)}% filled ·{" "}
-                  {flowTranches().length} tranche{flowTranches().length === 1 ? "" : "s"}
-                </small>
+                <strong>Limit price in {TOKEN} per SOL</strong>
+                <small>Choose a price{curveMode() === "ladder" ? " and a cumulative percentage" : ""}.</small>
               </div>
-              <svg class="viz-svg" viewBox="0 0 520 156" role="img" aria-label="Hint-MLWE encrypted flow curve">
-                <line x1="38" y1="12" x2="38" y2="134" class="viz-axis" />
-                <line x1="38" y1="134" x2="506" y2="134" class="viz-axis" />
+              <svg class="viz-svg" viewBox="0 0 520 156" role="group" aria-label="Order limits by price">
+                <line x1="38" y1="12" x2="38" y2="128" class="viz-axis" />
+                <line x1="38" y1="128" x2="506" y2="128" class="viz-axis" />
                 <line x1="38" y1="73" x2="506" y2="73" class="viz-grid" />
-                {/* Aggregate batch supply diagonal */}
-                <path d="M38 134 L506 12" class="viz-curve-before" />
-                {/* Trader encrypted monotone step curve */}
                 <path d={flowPath().d} class="viz-curve-after" />
                 <For each={flowPrices()}>
                   {(price, idx) => {
                     const x = () => 38 + (idx() / (FLOW_TICK_NUM.length - 1)) * 468;
-                    const y = () => 12 + (1 - (stepsPct()[idx()] ?? 0) / 100) * 122;
+                    const y = () => 12 + (1 - (stepsPct()[idx()] ?? 0) / 100) * flowPath().plotH;
                     return (
                       <g>
                         <rect
                           x={x() - 22}
-                          y="10"
+                          y="12"
                           width="44"
-                          height="126"
+                          height="116"
                           fill="transparent"
                           onClick={e => {
                             const rect = (e.currentTarget as SVGRectElement).getBoundingClientRect();
@@ -489,7 +291,18 @@ function FlowCurveInstrument(p: { chain: Chain; session: Session }) {
                         <circle
                           cx={x()}
                           cy={y()}
-                          r={clearing().clearIdx === idx() ? 6 : 4.5}
+                          r="6"
+                          tabindex="0"
+                          role={curveMode() === "ladder" ? "slider" : "button"}
+                          aria-label={`${price} ${TOKEN} per SOL`}
+                          aria-valuenow={curveMode() === "ladder" ? stepsPct()[idx()] : undefined}
+                          aria-pressed={curveMode() === "single" ? flowTranches()[0]?.tickIdx === idx() : undefined}
+                          onKeyDown={e => {
+                            const delta: Record<string, number> = { ArrowUp: 1, ArrowRight: 1, ArrowDown: -1, ArrowLeft: -1, Home: -100, End: 100 };
+                            if (curveMode() === "single" ? e.key !== "Enter" && e.key !== " " : delta[e.key] === undefined) return;
+                            e.preventDefault();
+                            setTickStep(idx(), (stepsPct()[idx()] ?? 0) + (delta[e.key] ?? 0));
+                          }}
                           class="viz-knot"
                           onClick={() => setTickStep(idx(), ((stepsPct()[idx()] ?? 0) + 25) % 125)}
                         />
@@ -509,71 +322,30 @@ function FlowCurveInstrument(p: { chain: Chain; session: Session }) {
               </svg>
             </div>
 
-            <Plates label="Instant local dark swap quote">
-              <Plate
-                label="Pool Output"
-                value={sellTokens() ? sol(swapQuote().paysAtoms) : token(swapQuote().paysAtoms)}
-                sub={`Fee: ${sellTokens() ? token(swapQuote().feeAtoms) : sol(swapQuote().feeAtoms)} (30 bps)`}
-              />
-              <Plate
-                label="Flow-Curve Fill"
-                value={`${(clearing().fillRatio * 100).toFixed(0)}% @ ${clearing().price} ${TOKEN}`}
-                sub="Uniform batch clearing price"
-              />
-              <Plate
-                label="Slippage / Impact"
-                value={`${swapQuote().impactPct.toFixed(3)}%`}
-                sub={`Quoted locally in ${swapQuote().quoteMs.toFixed(3)} ms`}
-              />
-            </Plates>
-
-            <Go
-              of={submitFlow}
-              name={
-                hasLiveFlow()
-                  ? flowTranches().length === 1
-                    ? "Submit Flow Order"
-                    : `Submit ${flowTranches().length} Flow Orders (${(flowTranches().length * FLOW_ORDER_WIRE_BYTES).toLocaleString("en-US")} B)`
-                  : flowTranches().length === 1
-                    ? "Submit Flow Order (connect flow node)"
-                    : `Submit ${flowTranches().length} Flow Orders (connect flow node)`
-              }
-              busy={`Proving spend & encrypting ${flowTranches().length} FlowCurveOrder tranche${flowTranches().length === 1 ? "" : "s"}…`}
-              disabled={!hasLiveFlow() || flowTranches().length === 0}
-            />
-            <p class="fine">
-              Submits {flowTranches().length} encrypted <code>FlowCurveOrder</code> tranche{flowTranches().length === 1 ? "" : "s"} (
-              <code>{FLOW_ORDER_WIRE_BYTES.toLocaleString("en-US")} B</code> <code>FlowOrderCiphertext</code> each):{" "}
-              {flowTranches()
-                .map(
-                  t =>
-                    `${t.deltaPct}% (${sellTokens() ? token(t.amountAtoms) : sol(t.amountAtoms)}) @ ${t.priceLabel} ${TOKEN}/SOL`,
-                )
-                .join(" · ") || "none (all ticks 0%)"}
-              .
-            </p>
-            <Show when={!hasLivePool()}>
-              <p class="fine">Local quoting preview over sample reserves (1,250 SOL / 225,000 {TOKEN}) — connect a flow-enabled node to submit live <code>FlowCurveOrder</code> swaps.</p>
-            </Show>
-            <Show when={hasLivePool() && !hasLiveFlow()}>
-              <p class="fine">Connected pool reserves are live, but this node advertises no pinned <code>flow</code> epoch key; live shielded swaps require <code>GET /network</code> to include <code>flow</code>.</p>
-            </Show>
           </div>
         </Panel>
-
         <div class="stack">
-          <Panel title="DRGRIGHT/v1 Unilateral Pocket Exit" side={<Badge kind="ok">Constructive 2 Td</Badge>}>
-            <Facts
-              of={[
-                ["Custody format", <code>subAsset(home_key, kind)</code>],
-                ["Note container", "DRGPOOL5 Diamond-masked (ε_zk = 0)"],
-                ["Exit liveness", "100% public compact issuer state; 0 sibling coordination"],
-                ["L1 forced window", "DEPOSIT / POST / 2.2 kB SEAL direct vault_node.so log"],
-              ]}
-            />
+          <Panel title="Order breakdown" side={<small>{some(flowTranches().length, "order")}</small>}>
+            <Show when={flowTranches().length} fallback={<p class="empty" role="status">
+              {giveAtoms() ? "Increase the amount or set a larger percentage." : "Enter a positive amount to split."}
+            </p>}>
+              <div class="scroll"><table>
+                <thead><tr><th>You give</th><th class="n">Minimum return</th></tr></thead>
+                <tbody><For each={flowTranches()}>{t => <tr>
+                  <td>{sellTokens() ? token(t.amountAtoms) : sol(t.amountAtoms)}</td>
+                  <td class="n">{sellTokens() ? sol(t.leastAtoms) : token(t.leastAtoms)}</td>
+                </tr>}</For></tbody>
+              </table></div>
+              <p class="note">Total to send <strong>{sellTokens() ? token(total()) : sol(total())}</strong></p>
+            </Show>
+            <Show when={hasLiveFlow()} fallback={<p class="notice">This node cannot take private orders. <a href="#/node">Choose another node</a></p>}>
+              <p class="fine">The sequencer sees the side, size and limit. Each order goes separately and may fill independently.</p>
+              <Go of={submitFlow} name={flowTranches().length > 1 ? `Submit ${flowTranches().length} orders` : "Submit private order"}
+                busy="Sending orders…" disabled={!flowTranches().length} />
+            </Show>
           </Panel>
           <Show when={lens() === "verify"}>
-            <Panel title="Mechanized Soundness & Row Profile" side={<Badge kind="browser">Verify / Math</Badge>}>
+            <Panel title="Private order proof" side={<Badge kind="browser">Verify / Math</Badge>}>
               <div class="theorem-chips">
                 <TheoremChip name="exits_pay_no_more_than_the_notes" path="panzk/lean/PanZk/Zkvm/ShieldedFrozenExit.lean" />
               </div>
@@ -591,20 +363,21 @@ function FlowCurveInstrument(p: { chain: Chain; session: Session }) {
       </div>
 
       <Show when={lens() === "verify"}>
-        <Panel title="Inline Proof Byte-Flipper Refuter (MosaicPCS / Π_GBF2)" side={<Badge kind="browser">Browser Specimen Verifier</Badge>}>
+        <Panel title="Inspect a sample proof">
           <ByteFlipperVerifier initialKind="mosaic_gbf2" compact />
         </Panel>
       </Show>
 
       <Show when={lens() === "wire"}>
         <PrivacyShutter
+          yourTitle="Your order" wireTitle="What leaves your wallet"
           yourFacts={[
             ["Escrow", "the shielded note you fund the order with"],
             ["Private step ticks", stepsPct().map((v, i) => `${flowPrices()[i]}:${v}%`).join(" · ")],
-            ["Exact size", sellTokens() ? token(giveAtoms()) : sol(giveAtoms())],
+            ["Total", sellTokens() ? token(total()) : sol(total())],
           ]}
           wireFacts={[
-            ["Individual order decrypted?", "NEVER (0 individual decryptions)"],
+            ["Sequencer", "Reads each order’s side, size and limit"],
             [
               "FlowOrderCiphertext",
               `${FLOW_ORDER_WIRE_BYTES.toLocaleString("en-US")} B each (FLOWORD1: 84,800 B u + 3,328 B w + 72 B hdr) × ${flowTranches().length} tranche${flowTranches().length === 1 ? "" : "s"} + Pool5Spend proof`,
@@ -616,7 +389,7 @@ function FlowCurveInstrument(p: { chain: Chain; session: Session }) {
           ]}
           wireHexPreview={`FLOWORD1 (${FLOW_ORDER_WIRE_BYTES.toLocaleString("en-US")} B) | escrow_note_cm (32 B) | venue_id (32 B) | u_comp (84,800 B) | w_comp (3,328 B) + Pool5Spend`}
         />
-        <AgentIntentHook
+        <Show when={flowTranches().length}><AgentIntentHook
           intent="solana2.dark_swap.submit_flow_order"
           schema={{
             type: "object",
@@ -633,54 +406,50 @@ function FlowCurveInstrument(p: { chain: Chain; session: Session }) {
                   least: String(t.leastAtoms),
                 })),
               },
-              sealedEnvelopeEndpoint: { type: "string", const: "POST /submit (kind: sealed_gg_envelope)" },
             },
           }}
           cli={`curl -sS -X POST "${p.chain.url()}/swap" -H "content-type: application/json" -d '{"venueId":"<pool>","flowCiphertext":"<88200-byte FLOWORD1 hex>","until":"<slot>","spend":"<hex>","epochKey":"<hex>","keeperCap":"<hex>"}'`}
           sdk={
             flowTranches().length <= 1
-              ? `// Wallet request: submitFlowOrder (88,200 B FlowOrderCiphertext; 4,096 B validator partial share)\nawait session.act(l => l.swap(${sellTokens()}, ${flowTranches()[0]?.amountAtoms ?? giveAtoms()}n, ${flowTranches()[0]?.leastAtoms ?? 1n}n));`
+              ? `// Wallet request: submitFlowOrder (88,200 B FlowOrderCiphertext; 4,096 B validator partial share)\nawait session.act(l => l.swap(${sellTokens()}, ${flowTranches()[0]!.amountAtoms}n, ${flowTranches()[0]!.leastAtoms}n));`
               : `// Submits ${flowTranches().length} encrypted FlowCurveOrder tranches (${FLOW_ORDER_WIRE_BYTES.toLocaleString("en-US")} B FlowOrderCiphertext each)\nfor (const [amount, least] of [${flowTranches().map(t => `[${t.amountAtoms}n, ${t.leastAtoms}n]`).join(", ")}]) {\n  await session.act(l => l.swap(${sellTokens()}, amount, least));\n}`
           }
-        />
-      </Show>
-
-      <Show when={p.chain.state() && p.chain.runs().notes}>
-        <Cash chain={p.chain} session={p.session} embedded />
+        /></Show>
       </Show>
     </>
   );
 }
 
-// --- 2. DarkLadder Reversible LP Tap-Out & Depth Histogram ---
-
-const INITIAL_LADDER_BINS: readonly DarkLadderBin[] = [
-  { binIndex: 0, owner: 0, ownerLabel: "LP Alpha", priceLamports: 4_800_000n, lots: 4 },
-  { binIndex: 1, owner: 1, ownerLabel: "LP Beta", priceLamports: 5_000_000n, lots: 6 },
-  { binIndex: 2, owner: 0, ownerLabel: "LP Alpha", priceLamports: 5_200_000n, lots: 8 },
-  { binIndex: 3, owner: 2, ownerLabel: "LP Gamma", priceLamports: 5_400_000n, lots: 10 },
-  { binIndex: 4, owner: 1, ownerLabel: "LP Beta", priceLamports: 5_600_000n, lots: 9 },
-  { binIndex: 5, owner: 0, ownerLabel: "LP Alpha", priceLamports: 5_800_000n, lots: 7 },
-  { binIndex: 6, owner: 2, ownerLabel: "LP Gamma", priceLamports: 6_100_000n, lots: 5 },
-  { binIndex: 7, owner: 1, ownerLabel: "LP Beta", priceLamports: 6_400_000n, lots: 4 },
-];
-
-function DarkLadderInstrument(p: { chain: Chain; session: Session; markets: NodeMarkets | null }) {
-  const [cursorBefore, setCursorBefore] = createSignal(18);
-  const [deltaLots, setDeltaLots] = createSignal(6);
-  const [tappedOut, setTappedOut] = createSignal<ReadonlySet<number>>(new Set());
-
-  const liveBooksCount = () => p.markets?.books.length ?? 0;
-  const liveBookOffers = () =>
-    (p.markets?.books ?? []).reduce((n, b) => n + b.slots.filter(s => s.maker !== 0 && s.qty !== "0").length, 0);
-
+// Use only whole test dollars from actual asks. This cross-book comparison
+// omits fees and is not one executable order.
+type MarketTool = { chain: Chain; markets: NodeMarkets };
+function DarkLadderInstrument(p: MarketTool) {
+  const [cursorBefore, setCursorBefore] = createSignal(0);
+  const [deltaLots, setDeltaLots] = createSignal(1);
+  const [tappedOut, setTappedOut] = createSignal<ReadonlySet<string>>(new Set());
+  const bins = createMemo(() => {
+    const inputs: DarkLadderBin[] = [];
+    let total = 0;
+    p.markets.books.forEach((book, owner) => {
+      for (const s of book.slots) {
+        if (!s.maker || !s.ask) continue;
+        const lots = Number(BigInt(s.qty) / 1_000_000n);
+        if (lots <= 0) continue;
+        total += lots;
+        inputs.push({ owner, binIndex: inputs.length, ownerLabel: short(book.address), lots, priceLamports: BigInt(s.price) });
+      }
+    });
+    return Number.isSafeInteger(total) ? inputs : [];
+  });
+  const owners = createMemo(() => [...new Set(bins().map(b => p.markets.books[b.owner]!.address))]);
+  const excluded = () => new Set(bins().filter(b => tappedOut().has(p.markets.books[b.owner]!.address)).map(b => b.owner));
   const quote = createMemo(() => {
-    const q = quoteDarkLadderLocal(INITIAL_LADDER_BINS, cursorBefore(), deltaLots(), tappedOut());
+    const q = quoteDarkLadderLocal(bins(), cursorBefore(), deltaLots(), excluded());
     recordQuoteMs(q.quoteMs);
     return q;
   });
 
-  const toggleOwnerTapOut = (owner: number) => {
+  const toggleOwnerTapOut = (owner: string) => {
     setTappedOut(prev => {
       const next = new Set(prev);
       if (next.has(owner)) next.delete(owner);
@@ -689,181 +458,77 @@ function DarkLadderInstrument(p: { chain: Chain; session: Session; markets: Node
     });
   };
 
-  const maxLotsInBin = () => Math.max(1, ...quote().binsAfterTapOut.map(b => b.lots));
+  const delta = () => quote().cursorAfter - quote().cursorBefore;
+  const offered = createMemo(() => {
+    let end = 0;
+    return quote().binsAfterTapOut.map(b => { end += b.lots; return { ...b, end }; });
+  });
+  const max = createMemo(() => Math.max(1, ...offered().map(b => b.lots)));
 
-  return (
-    <>
-      <div class="columns">
-        <Panel
-          title="DarkLadder Reversible Bins & LP Tap-Out"
-          class="wide"
-          side={<Badge kind="local">Interactive Mechanism &amp; Quoting Simulator</Badge>}
-          note={
-            liveBooksCount() > 0
-              ? `Zero per-fill reports (prefix_optimal) simulated locally. Connected node has ${liveBooksCount()} live orderbook${liveBooksCount() === 1 ? "" : "s"} (${liveBookOffers()} resting offers) and a CLMM pool in the Markets desk below.`
-              : "Zero per-fill reports (prefix_optimal) simulated locally in Q62/BigInt — no orders are sent from this simulator."
-          }
-        >
-          <div class="form">
-            <div class="viz-box">
-              <div class="lens-head">
-                <strong>Clickable Depth Ladder &amp; Reversible Bin Histogram</strong>
-                <small class="mono">
-                  Cursor k: {quote().cursorBefore} → {quote().cursorAfter} / {quote().totalLots} lots · Boundary p ={" "}
-                  {sol(quote().boundaryPriceLamports)}
-                </small>
-              </div>
-              <svg class="viz-svg" viewBox="0 0 520 164" role="img" aria-label="DarkLadder bin histogram">
-                <line x1="32" y1="136" x2="508" y2="136" class="viz-axis" />
-                {(() => {
-                  const bins = quote().binsAfterTapOut;
-                  const countBins = Math.max(1, bins.length);
-                  const colW = 460 / countBins;
-                  let runningLots = 0;
-                  return (
-                    <For each={bins}>
-                      {b => {
-                        const startLot = runningLots;
-                        runningLots += b.lots;
-                        const endLot = runningLots;
-                        const barH = (b.lots / maxLotsInBin()) * 112;
-                        const idx = bins.indexOf(b);
-                        const x = 38 + idx * colW;
-                        const y = 136 - barH;
-                        const filled = endLot <= quote().cursorAfter;
-                        return (
-                          <g>
-                            <rect
-                              x={x}
-                              y={y}
-                              width={Math.max(14, colW - 8)}
-                              height={barH}
-                              rx="3"
-                              class="viz-bin"
-                              data-filled={filled || undefined}
-                              onClick={() => setDeltaLots(endLot - quote().cursorBefore)}
-                            >
-                              <title>
-                                {b.ownerLabel}: {b.lots} lots @ {sol(b.priceLamports)} (click to sweep cursor to {endLot})
-                              </title>
-                            </rect>
-                            <text x={x + (colW - 8) / 2} y={y - 4} text-anchor="middle" class="viz-label">
-                              {b.lots}
-                            </text>
-                            <text x={x + (colW - 8) / 2} y="151" text-anchor="middle" class="viz-label">
-                              {(Number(b.priceLamports) / 1e6).toFixed(1)}m
-                            </text>
-                            <Show when={quote().cursorAfter > startLot && quote().cursorAfter <= endLot}>
-                              <line
-                                x1={x + ((quote().cursorAfter - startLot) / b.lots) * (colW - 8)}
-                                y1="12"
-                                x2={x + ((quote().cursorAfter - startLot) / b.lots) * (colW - 8)}
-                                y2="140"
-                                class="viz-cursor"
-                              />
-                            </Show>
-                          </g>
-                        );
-                      }}
-                    </For>
-                  );
-                })()}
-              </svg>
-            </div>
-
-            <div class="pair">
-              <label class="field">
-                <span>Opening cursor k₀ ({quote().cursorBefore} lots)</span>
-                <input
-                  type="range"
-                  min="0"
-                  max={quote().totalLots}
-                  value={quote().cursorBefore}
-                  onInput={e => setCursorBefore(Number(e.currentTarget.value))}
-                />
-              </label>
-              <label class="field">
-                <span>Signed trade Δk ({deltaLots() >= 0 ? `+${deltaLots()}` : deltaLots()} lots)</span>
-                <input
-                  type="range"
-                  min={-quote().cursorBefore}
-                  max={quote().totalLots - quote().cursorBefore}
-                  value={deltaLots()}
-                  onInput={e => setDeltaLots(Number(e.currentTarget.value))}
-                />
-              </label>
-            </div>
-
-            <Plates label="DarkLadder reversible execution readout">
-              <Plate
-                label="Signed Quote ΔY"
-                value={`${quote().tradePaymentLamports >= 0n ? "+" : "−"}${sol(
-                  quote().tradePaymentLamports >= 0n ? quote().tradePaymentLamports : -quote().tradePaymentLamports,
-                )}`}
-                sub="Telescope-exact reversible potential"
-              />
-              <Plate
-                label="Vault Backing (X, Y)"
-                value={`${quote().vaultBaseLots} lots · ${sol(quote().vaultQuoteLamports)}`}
-                sub={`Local quote: ${quote().quoteMs.toFixed(3)} ms`}
-              />
-              <Plate
-                label="Dual Certificate"
-                value={quote().prefixOptimalHolds ? "p·k = cost + disc ✓" : "Violation"}
-                sub={`discount(p) = ${sol(quote().dualDiscountLamports)}`}
-              />
-            </Plates>
+  return <Show when={bins().length} fallback={<p class="empty">No sell offers to compare in whole {TOKEN}.</p>}>
+    <div class="columns">
+      <Panel title="Sell offers" class="wide" side={<Badge kind="local">Calculator</Badge>}
+        note={<>Compare whole {TOKEN} at current asking prices, before fees. Choose an offer to include it and all cheaper offers. Each book takes orders separately.</>}>
+        <div class="form">
+          <div class="scroll">
+            <table>
+              <thead><tr><th>Book</th><th class="n">Per {TOKEN}</th><th class="n">For sale</th><th>Cumulative</th></tr></thead>
+              <tbody><For each={offered()} fallback={<tr><td colspan="4">Include a book to see offers.</td></tr>}>
+                {b => <tr>
+                  <td class="mono">{b.ownerLabel}</td>
+                  <td class="n">{sol(b.priceLamports)}</td>
+                  <td class="n">{count(b.lots)} {TOKEN}<Bar of={b.lots / max()} tone="bad" /></td>
+                  <td><button type="button" aria-pressed={quote().cursorAfter === b.end}
+                    onClick={() => setDeltaLots(b.end - quote().cursorBefore)}>{count(b.end)} {TOKEN}</button></td>
+                </tr>}
+              </For></tbody>
+            </table>
+          </div>
+          <div class="pair">
+            <label class="field">
+              <span>Already taken ({count(quote().cursorBefore)} {TOKEN})</span>
+              <input type="range" min="0" max={quote().totalLots} value={quote().cursorBefore}
+                onInput={e => setCursorBefore(Number(e.currentTarget.value))} />
+            </label>
+            <label class="field">
+              <span>Change ({delta() > 0 ? "+" : ""}{count(delta())} {TOKEN})</span>
+              <input type="range" min={-quote().cursorBefore} max={quote().totalLots - quote().cursorBefore}
+                value={delta()} onInput={e => setDeltaLots(Number(e.currentTarget.value))} />
+            </label>
+          </div>
+          <Facts of={[
+            ["Total taken", `${count(quote().cursorAfter)} of ${count(quote().totalLots)} ${TOKEN}`],
+            ["Change in cost", sol(quote().tradePaymentLamports)],
+            ["Remaining", `${count(quote().vaultBaseLots)} ${TOKEN}`],
+            ["Next price", quote().vaultBaseLots ? sol(quote().boundaryPriceLamports) : "No more offers"],
+          ]} />
+        </div>
+      </Panel>
+      <div class="stack">
+        <Panel title="Included books" note="Exclude a book to recalculate the cost and proceeds for the others.">
+          <div class="actions">
+            <For each={owners()}>{owner =>
+              <button type="button" aria-pressed={!tappedOut().has(owner)}
+                title={owner} onClick={() => toggleOwnerTapOut(owner)}>{tappedOut().has(owner) ? "Include" : "Exclude"} {short(owner)}</button>
+            }</For>
+          </div>
+          <div class="scroll more">
+            <table>
+              <thead><tr><th>Book</th><th class="n">Remaining</th><th class="n">Proceeds</th></tr></thead>
+              <tbody><For each={quote().ownerPayouts}>{o => <tr>
+                <td class="mono">{o.ownerLabel}</td>
+                <td class="n">{count(o.baseLots)} {TOKEN}</td>
+                <td class="n">{sol(o.quoteLamports)}</td>
+              </tr>}</For></tbody>
+            </table>
           </div>
         </Panel>
-
-        <div class="stack">
-          <Panel
-            title="Irrevocable LP Tap-Out (DarkLadder.tap_out)"
-            note="Toggle any LP leaving: their lots vanish on BOTH sides of cursor k, while every remaining LP's (X, Y) payout stays invariant."
-          >
-            <div class="actions">
-              <For each={[0, 1, 2]}>
-                {owner => {
-                  const label = ["LP Alpha", "LP Beta", "LP Gamma"][owner]!;
-                  const out = () => tappedOut().has(owner);
-                  return (
-                    <button
-                      type="button"
-                      classList={{ primary: out() }}
-                      aria-pressed={out()}
-                      onClick={() => toggleOwnerTapOut(owner)}
-                    >
-                      {out() ? `Restore ${label}` : `Tap Out ${label}`}
-                    </button>
-                  );
-                }}
-              </For>
-            </div>
-            <div class="scroll more">
-              <table>
-                <thead>
-                  <tr>
-                    <th>LP Owner</th>
-                    <th class="n">Base X (drop k)</th>
-                    <th class="n">Quote Y (take k)</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  <For each={quote().ownerPayouts}>
-                    {o => (
-                      <tr>
-                        <td>{o.ownerLabel}</td>
-                        <td class="n">{o.baseLots} lots</td>
-                        <td class="n">{sol(o.quoteLamports)}</td>
-                      </tr>
-                    )}
-                  </For>
-                </tbody>
-              </table>
-            </div>
-          </Panel>
-
-          <Show when={lens() === "verify"}>
+        <Show when={lens() === "verify"}>
+          <Facts of={[
+            ["Optimal prefix", quote().prefixOptimalHolds ? "Verified" : "Failed"],
+            ["Discount at the boundary", sol(quote().dualDiscountLamports)],
+            ["Total proceeds", sol(quote().vaultQuoteLamports)],
+          ]} />
             <Panel title="DarkLadder Mechanized Theorems" side={<Badge kind="browser">Verify / Math</Badge>}>
               <div class="theorem-chips">
                 <TheoremChip name="DarkLadder.prefix_optimal" path="docs/notes/DarkLadder.lean" />
@@ -882,56 +547,43 @@ function DarkLadderInstrument(p: { chain: Chain; session: Session; markets: Node
           intent="solana2.markets.order_or_ladder_quote"
           schema={{
             type: "object",
-            required: ["cursorBefore", "deltaLots", "tappedOutOwners"],
+            required: ["cursorBefore", "deltaLots", "excludedBooks"],
             properties: {
               cursorBefore: { type: "integer", const: quote().cursorBefore },
-              deltaLots: { type: "integer", const: deltaLots() },
-              tappedOutOwners: { type: "array", items: { type: "integer" } },
+              deltaLots: { type: "integer", const: delta() },
+              excludedBooks: { type: "array", const: [...tappedOut()] },
             },
           }}
-          cli={`curl -sS -X POST "${p.chain.url()}/market" -H "content-type: application/json" -d '{"act":"order","venue":[0,0,0,0],"sell":false,"amount":1000000000,"least":1}'`}
-          sdk={`// Local DarkLadder exact simulator:\nconst q = quoteDarkLadderLocal(bins, ${quote().cursorBefore}, ${deltaLots()}, new Set([${[...tappedOut()].join(", ")}]));\n// Live CLMM / Orderbook execution:\nawait session.act(l => l.trade(${p.markets?.books[0] ? JSON.stringify(p.markets.books[0].address) : "null"}, false, 1_000_000_000n, 1n));`}
+          cli={`curl -sS "${p.chain.url()}/markets"`}
+          sdk={`// Whole-token asks, by book index, without fees.\nconst q = quoteDarkLadderLocal(bins, ${quote().cursorBefore}, ${delta()}, new Set([${[...excluded()].join(", ")}]));`}
         />
       </Show>
-
-      <Show when={p.chain.state() && p.chain.runs().markets}>
-        <Markets chain={p.chain} session={p.session} embedded />
-      </Show>
-    </>
-  );
+    </Show>;
 }
 
-// --- 3. Zero-Liquidation Loans, Collars & Non-Uniform B-Spline Forecasts (Hull-Projected Q62 LMSR) ---
-
-function BSplineDealerInstrument(p: { chain: Chain; session: Session; markets: NodeMarkets | null }) {
-  const DOMAIN_MIN = 100n;
-  const DOMAIN_MAX = 260n;
-  const SET_UNIT = 1_000_000_000n; // 1 SOL per complete set
-  const B_LIQUIDITY = 25_000_000_000n; // 25 SOL Base-2 LMSR depth
-
+// A hypothetical payout curve around the pool price, starting at zero inventory.
+// Freeze the reference price while editing so that a refresh never moves a knot.
+function BSplineDealerInstrument(p: MarketTool) {
+  const sqrt = BigInt(p.markets.clmm.sqrtPrice);
+  if (!sqrt) return <p class="empty">The pool has no price for a payout comparison.</p>;
+  const spot = (1_000_000_000n << 128n) / (sqrt * sqrt);
+  if (spot < 20n) return <p class="empty">The pool price is too small for a payout comparison.</p>;
+  const DOMAIN_MIN = spot / 2n;
+  const DOMAIN_MAX = spot + spot / 2n;
+  const SET_UNIT = 1_000_000_000n;
+  const [depth, setDepth] = createSignal(25);
+  const liquidity = () => BigInt(depth()) * SET_UNIT;
+  const price = (n: bigint) => decimal(n, 6).replaceAll(",", "");
   const [degree, setDegree] = createSignal<number>(2);
-  const [interiorKnots, setInteriorKnots] = createSignal<readonly bigint[]>([145n, 180n, 215n]);
+  const [interiorKnots, setInteriorKnots] = createSignal<readonly bigint[]>([spot * 3n / 4n, spot, spot * 5n / 4n]);
   const [selectedLeg, setSelectedLeg] = createSignal<number>(2);
   const [buyShares, setBuyShares] = createSignal<number>(5);
   const [washMode, setWashMode] = createSignal<boolean>(false);
-  const [loanDebtUsd, setLoanDebtUsd] = createSignal<string>("145");
+  const [loanDebtUsd, setLoanDebtUsd] = createSignal(price(spot));
   const [draggingKnot, setDraggingKnot] = createSignal<number | null>(null);
-
-  const liveClaims = () => p.markets?.claims ?? [];
-  const liveCurveMarket = () => liveClaims().find(c => "curve" in c.of.shape);
-  const liveLoanMarket = () => liveClaims().find(c => "loan" in c.of.shape);
 
   const knots = createMemo(() => buildClampedKnots(DOMAIN_MIN, DOMAIN_MAX, interiorKnots(), degree()));
   const legsCount = createMemo(() => knots().length - degree() - 1);
-
-  const netDemand = createMemo(() =>
-    Array.from({ length: legsCount() }, (_, i) => {
-      // Gentle market demand centered around middle leg (`inv_i = max(q_sold) - q_sold_i` in `ScoringRuleV1`)
-      const mid = Math.floor(legsCount() / 2);
-      const dist = BigInt(Math.abs(i - mid));
-      return (8n - (dist < 8n ? dist : 8n)) * 1_500_000_000n;
-    }),
-  );
 
   const deltaVector = createMemo(() => {
     const k = legsCount();
@@ -947,8 +599,7 @@ function BSplineDealerInstrument(p: { chain: Chain; session: Session; markets: N
     const q = quoteScoringDealerSpline({
       knots: knots(),
       degree: degree(),
-      netDemandAtoms: netDemand(),
-      bAtoms: B_LIQUIDITY,
+      bAtoms: liquidity(),
       deltaLegsAtoms: deltaVector(),
       setUnitAtoms: SET_UNIT,
       kappaBps: 12n,
@@ -960,12 +611,10 @@ function BSplineDealerInstrument(p: { chain: Chain; session: Session; markets: N
   });
 
   const updateKnotAt = (idx: number, val: bigint) => {
-    const clamped = val < DOMAIN_MIN + 5n ? DOMAIN_MIN + 5n : val > DOMAIN_MAX - 5n ? DOMAIN_MAX - 5n : val;
     setInteriorKnots(prev => {
-      const next = [...prev];
-      next[idx] = clamped;
-      next.sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
-      return next;
+      const lo = (prev[idx - 1] ?? DOMAIN_MIN) + 1n;
+      const hi = (prev[idx + 1] ?? DOMAIN_MAX) - 1n;
+      return prev.map((v, i) => i !== idx ? v : val < lo ? lo : val > hi ? hi : val);
     });
   };
 
@@ -1004,71 +653,50 @@ function BSplineDealerInstrument(p: { chain: Chain; session: Session; markets: N
     return { before: beforePts, after: afterPts, area: areaPts, payoff: payoffPts };
   });
 
-  // Zero-liquidation Waterfall loan payoff preview using exact BigInt integer arithmetic (`quoting.ts`).
   const loanPreview = createMemo(() => {
-    const debtUnits = units(loanDebtUsd(), 6) ?? 145_000_000n;
-    return [100n, 130n, 145n, 180n, 240n].map(spotWhole => {
-      const split = quoteWaterfallLoanLocal(SET_UNIT, debtUnits, spotWhole * 1_000_000n);
-      return { spot: spotWhole, ...split };
-    });
+    const debtUnits = units(loanDebtUsd(), 6);
+    if (!debtUnits) return [];
+    return [DOMAIN_MIN, ...interiorKnots(), DOMAIN_MAX].map(at =>
+      ({ spot: at, ...quoteWaterfallLoanLocal(SET_UNIT, debtUnits, at) }));
   });
+  const tickLabel = (n: bigint) => (Number(n) / 1e6).toLocaleString("en-US", { maximumSignificantDigits: 4 });
 
   return (
     <>
       <div class="columns">
-        <Panel
-          title="Non-Uniform B-Spline Forecast & Hull-Projected Q62 ScoringDealer"
-          class="wide"
-          side={
-            <Badge kind={splineQuote().certAfter.valid ? (liveCurveMarket() ? "ok" : "local") : "bad"}>
-              {splineQuote().certAfter.valid
-                ? liveCurveMarket()
-                  ? "Live Claim Venue · Price in the hull"
-                  : "Simulator · Price in the hull"
-                : "Price outside the hull"}
-            </Badge>
-          }
-          note={
-            liveClaims().length > 0
-              ? `Interactive Q62 hull-projected quoter. Connected node exposes ${liveClaims().length} live claim market${liveClaims().length === 1 ? "" : "s"} in the Claims desk below.`
-              : "Interactive mechanism & quoting simulator (Q62 integers in this browser; connect a node with markets to trade live claims)."
-          }
-        >
+        <Panel title="Forecast payout" class="wide" side={<Badge kind="local">Calculator</Badge>}
+          note={<>Start from the pool price of {token(spot)} per SOL when you opened this calculator. Model a 1 SOL set with no existing orders. No order is sent.</>}>
           <div class="form">
             <div class="lens-head">
-              <div class="bn-seg" role="group" aria-label="B-Spline degree">
+              <div class="choice" role="group" aria-label="B-Spline degree">
                 <For each={[0, 1, 2, 3]}>
                   {d => (
                     <button type="button" aria-pressed={degree() === d} onClick={() => setDegree(d)}>
-                      deg {d} ({["Step", "Linear", "Quadratic", "Cubic"][d]})
+                      {["Step", "Linear", "Quadratic", "Cubic"][d]}
                     </button>
                   )}
                 </For>
               </div>
-              <button
-                type="button"
-                aria-pressed={washMode()}
-                onClick={() => setWashMode(!washMode())}
-              >
-                {washMode() ? "Complete-Set Wash (G=0, R=0 ⇒ Fee=0)" : `Single Leg B_${Math.min(legsCount() - 1, selectedLeg())},${degree()}`}
-              </button>
+              <Choice name="What to model" of={[["leg", "Single leg"], ["set", "Complete set"]]}
+                value={washMode() ? "set" : "leg"} set={v => setWashMode(v === "set")} />
             </div>
 
             <div class="viz-box">
               <div class="lens-head">
-                <strong>Implied Density (blue) &amp; Payoff-at-Expiry (green) — drag amber knot handles</strong>
+                <strong>Implied density (blue) and payout (green)</strong>
                 <small class="mono">
-                  Knots: [{interiorKnots().map(String).join(", ")}] {TOKEN}/SOL · {legsCount()} spline legs
+                  Move a knot to change its price in {TOKEN} per SOL.
                 </small>
               </div>
               <svg
                 ref={svgRef}
                 class="viz-svg"
                 viewBox="0 0 540 162"
-                role="img"
+                role="group"
                 aria-label="Non-uniform B-spline probability density and payoff curves"
                 onPointerMove={onPointerMoveSvg}
                 onPointerUp={() => setDraggingKnot(null)}
+                onPointerCancel={() => setDraggingKnot(null)}
                 onPointerLeave={() => setDraggingKnot(null)}
               >
                 <line x1="36" y1="12" x2="36" y2="140" class="viz-axis" />
@@ -1077,9 +705,10 @@ function BSplineDealerInstrument(p: { chain: Chain; session: Session; markets: N
                 <path d={chartPaths().before} class="viz-curve-before" />
                 <path d={chartPaths().after} class="viz-curve-after" />
                 <path d={chartPaths().payoff} class="viz-payoff" />
-                <For each={interiorKnots()}>
-                  {(kVal, idx) => {
-                    const x = () => 36 + (Number(kVal - DOMAIN_MIN) / Number(DOMAIN_MAX - DOMAIN_MIN)) * 490;
+                <For each={[0, 1, 2]}>
+                  {(_, idx) => {
+                    const kVal = () => interiorKnots()[idx()]!;
+                    const x = () => 36 + (Number(kVal() - DOMAIN_MIN) / Number(DOMAIN_MAX - DOMAIN_MIN)) * 490;
                     return (
                       <g>
                         <line x1={x()} y1="12" x2={x()} y2="140" class="viz-grid" />
@@ -1088,33 +717,45 @@ function BSplineDealerInstrument(p: { chain: Chain; session: Session; markets: N
                           cy="140"
                           r="6"
                           class="viz-knot"
+                          role="slider"
+                          aria-label={`Knot ${idx() + 1}`}
+                          tabindex="0"
+                          aria-valuenow={Number(kVal()) / 1e6}
+                          aria-valuetext={token(kVal())}
+                          aria-valuemin={Number((interiorKnots()[idx() - 1] ?? DOMAIN_MIN) + 1n) / 1e6}
+                          aria-valuemax={Number((interiorKnots()[idx() + 1] ?? DOMAIN_MAX) - 1n) / 1e6}
+                          onKeyDown={e => {
+                            const step = (spot + 99n) / 100n;
+                            const move: Record<string, bigint> = { ArrowUp: step, ArrowRight: step, ArrowDown: -step, ArrowLeft: -step, Home: -spot, End: spot };
+                            if (move[e.key] === undefined) return;
+                            e.preventDefault();
+                            updateKnotAt(idx(), kVal() + move[e.key]!);
+                          }}
                           onPointerDown={e => {
                             (e.currentTarget as SVGCircleElement).setPointerCapture?.(e.pointerId);
                             setDraggingKnot(idx());
                           }}
                         >
-                          <title>Drag interior knot #{idx() + 1} ({String(kVal)})</title>
+                          <title>Knot {idx() + 1} at {token(kVal())}</title>
                         </circle>
-                        <text x={x()} y="155" text-anchor="middle" class="viz-label">
-                          {String(kVal)}
-                        </text>
                       </g>
                     );
                   }}
                 </For>
                 <text x="36" y="155" text-anchor="middle" class="viz-label">
-                  {String(DOMAIN_MIN)}
+                  {tickLabel(DOMAIN_MIN)}
                 </text>
                 <text x="526" y="155" text-anchor="middle" class="viz-label">
-                  {String(DOMAIN_MAX)}
+                  {tickLabel(DOMAIN_MAX)}
                 </text>
               </svg>
+              <small>Knots at {interiorKnots().map(token).join(", ")}</small>
             </div>
 
             <div class="pair">
               <label class="field">
                 <span>
-                  Active B-Spline Leg ({Math.min(legsCount() - 1, selectedLeg())} of {legsCount() - 1})
+                  Selected leg ({Math.min(legsCount(), selectedLeg() + 1)} of {legsCount()})
                 </span>
                 <input
                   type="range"
@@ -1126,7 +767,7 @@ function BSplineDealerInstrument(p: { chain: Chain; session: Session; markets: N
                 />
               </label>
               <label class="field">
-                <span>Order Size ({buyShares()} sets)</span>
+                <span>Size ({some(buyShares(), "set")})</span>
                 <input
                   type="range"
                   min="1"
@@ -1137,57 +778,40 @@ function BSplineDealerInstrument(p: { chain: Chain; session: Session; markets: N
               </label>
             </div>
 
-            <Plates label="Q62 Hull-projected ScoringDealer quote">
-              <Plate
-                label="Principal Cost"
-                value={sol(splineQuote().principalCostAtoms)}
-                sub={`Max expiry payout: ${sol(splineQuote().maxExpiryPayoutAtoms)}`}
-              />
-              <Plate
-                label="κG + κ'R Wash-Inv Fee"
-                value={sol(splineQuote().fee.feeAtoms)}
-                sub={`G=${decimal(splineQuote().fee.grossDispersionAtoms, 9)} · R=${decimal(splineQuote().fee.residualSpanAtoms, 9)}`}
-              />
-              <Plate
-                label="Carathéodory Cert"
-                value={`Rank ${splineQuote().certAfter.caratheodoryRank} ≤ ${splineQuote().certAfter.maxAllowedRank} · Gap ${String(splineQuote().certAfter.kktDualGapQ62)}`}
-                sub={`Loss ≤ ${sol(splineQuote().boundedLossAtoms)} over ${splineQuote().stateCount} states · ${splineQuote().quoteMs.toFixed(3)} ms`}
-              />
-            </Plates>
+            <label class="field">
+              <span>Model liquidity ({depth()} SOL)</span>
+              <input type="range" min="1" max="100" value={depth()} onInput={e => setDepth(Number(e.currentTarget.value))} />
+            </label>
+            <Facts of={[
+              ["Cost before fees", sol(splineQuote().principalCostAtoms)],
+              ["Model fee", sol(splineQuote().fee.feeAtoms)],
+              ["Maximum payout", sol(splineQuote().maxExpiryPayoutAtoms)],
+            ]} />
           </div>
         </Panel>
 
         <div class="stack">
-          <Panel
-            title="Zero-Liquidation Waterfall Loan & Collar"
-            side={
-              <Badge kind={liveLoanMarket() ? "live" : "local"}>
-                {liveLoanMarket() ? `Live Loan · ${liveLoanMarket()!.name}` : "Interactive Mechanism & Quoting Simulator"}
-              </Badge>
-            }
-            note="1 SOL collateral split into Senior Lender + Borrower bearer DRGRIGHT/v1 legs using exact BigInt division (lender + borrower = 1 SOL identically)."
-          >
-            <Field name="Senior debt cap per 1 SOL set" unit={TOKEN} value={loanDebtUsd()} set={setLoanDebtUsd} numeric />
+          <Panel title="Loan payout" side={<Badge kind="local">Calculator</Badge>}
+            note="Compare how the lender and borrower would split 1 SOL at the prices on the chart.">
+            <Field name="Amount owed to the lender" unit={TOKEN} value={loanDebtUsd()} set={setLoanDebtUsd} numeric />
             <div class="scroll more">
               <table>
                 <thead>
                   <tr>
-                    <th>Terminal Price</th>
-                    <th class="n">Lender Leg</th>
-                    <th class="n">Borrower Leg</th>
-                    <th class="n">Sum</th>
+                    <th>Final price</th>
+                    <th class="n">Lender</th>
+                    <th class="n">Borrower</th>
                   </tr>
                 </thead>
                 <tbody>
-                  <For each={loanPreview()}>
+                  <For each={loanPreview()} fallback={<tr><td colspan="3">Enter a positive debt amount.</td></tr>}>
                     {row => (
                       <tr>
                         <td>
-                          {String(row.spot)} {TOKEN}
+                          {token(row.spot)}
                         </td>
-                        <td class="n">{dial(row.lenderAtoms, 9)} SOL</td>
-                        <td class="n">{dial(row.borrowerAtoms, 9)} SOL</td>
-                        <td class="n">{dial(row.totalAtoms, 9)} SOL</td>
+                        <td class="n">{sol(row.lenderAtoms)}</td>
+                        <td class="n">{sol(row.borrowerAtoms)}</td>
                       </tr>
                     )}
                   </For>
@@ -1207,6 +831,8 @@ function BSplineDealerInstrument(p: { chain: Chain; session: Session; markets: N
               </div>
               <Facts
                 of={[
+                  ["Hull certificate", splineQuote().certAfter.valid ? "Verified" : "Failed"],
+                  ["Rank", `${splineQuote().certAfter.caratheodoryRank} of ${splineQuote().certAfter.maxAllowedRank}`],
                   ["63-entry isqrt table", `table[0] = ${String(EXP2_NEG_TABLE_Q62[0])} (2^61), table[1] = ${String(EXP2_NEG_TABLE_Q62[1])}`],
                   ["Dealer potential Ŵ(inv)", `${sol(splineQuote().potentialBeforeAtoms)} → ${sol(splineQuote().potentialAfterAtoms)} (sets minted: ${sol(splineQuote().completeSetsMintedAtoms)})`],
                   ["Hull weights ∑ λ_r", `${String(splineQuote().certAfter.weightsSumQ62)} === 2^62 (${splineQuote().certAfter.dutchBookFree ? "Dutch-book free ✓" : "bad"})`],
@@ -1233,273 +859,10 @@ function BSplineDealerInstrument(p: { chain: Chain; session: Session; markets: N
               sets: { type: "integer", const: buyShares() },
             },
           }}
-          cli={`curl -sS -X POST "${p.chain.url()}/market" -H "content-type: application/json" -d '{"act":"claims","of":{"market":[0,0,0,0],"do":"bid","basket":[${Math.min(legsCount() - 1, selectedLeg())},${Math.min(legsCount() - 1, selectedLeg())}],"lots":${buyShares()}}}'`}
-          sdk={`await session.act(l => l.claimOrder(${JSON.stringify(liveCurveMarket()?.of.address ?? liveClaims()[0]?.of.address ?? "<claim_market_address>")}, false, [${Math.min(legsCount() - 1, selectedLeg())}, ${Math.min(legsCount() - 1, selectedLeg())}], 50n, ${buyShares()}n, true));`}
+          cli={`curl -sS "${p.chain.url()}/markets"`}
+          sdk={`const knots = [${knots().map(x => x + "n").join(", ")}];\nconst q = quoteScoringDealerSpline({ knots, degree: ${degree()}, bAtoms: ${liquidity()}n, deltaLegsAtoms: [${deltaVector().map(x => x + "n").join(", ")}], setUnitAtoms: ${SET_UNIT}n });`}
         />
       </Show>
     </>
-  );
-}
-
-// --- 4. Combinatorial Root-System (A_n) Unimodular Bundle Matrix ---
-
-const ROOT_GOODS = ["GPU hour", "Memory hour", "NVMe IOPS", "Bandwidth"] as const;
-
-const HOUSE_ROOT_ORDERS = [
-  { sell: true, basket: [0, 0] as const, limitLamports: 38_000_000n, lots: 12n },
-  { sell: true, basket: [1, 1] as const, limitLamports: 21_000_000n, lots: 12n },
-  { sell: true, basket: [2, 2] as const, limitLamports: 14_000_000n, lots: 12n },
-  { sell: true, basket: [3, 3] as const, limitLamports: 9_000_000n, lots: 12n },
-  { sell: true, basket: [0, 2] as const, limitLamports: 69_000_000n, lots: 8n },
-  { sell: false, basket: [0, 1] as const, limitLamports: 56_000_000n, lots: 6n },
-  { sell: false, basket: [1, 3] as const, limitLamports: 42_000_000n, lots: 6n },
-];
-
-function CombinatorialMatrixInstrument(p: { chain: Chain; session: Session; markets: NodeMarkets | null }) {
-  const [range, setRange] = createSignal<readonly [number, number]>([0, 2]);
-  const [sell, setSell] = createSignal(false);
-  const [lotsText, setLotsText] = createSignal("4");
-  const [limitSol, setLimitSol] = createSignal("0.074");
-  const [ggmSealed, setGgmSealed] = createSignal(true);
-
-  const liveHall = () => p.markets?.hall ?? null;
-  const goodsList = createMemo(() => {
-    const h = liveHall();
-    return h && h.market.goods.length > 0 ? h.market.goods.map(g => g.name) : [...ROOT_GOODS];
-  });
-  const clampedRange = createMemo<readonly [number, number]>(() => {
-    const maxIdx = Math.max(0, goodsList().length - 1);
-    const [a, b] = range();
-    const lo = Math.max(0, Math.min(maxIdx, a));
-    const hi = Math.max(lo, Math.min(maxIdx, b));
-    return [lo, hi];
-  });
-
-  const restingOrders = createMemo(() => {
-    const h = liveHall();
-    if (!h) return HOUSE_ROOT_ORDERS;
-    const src = h.waiting.length ? h.waiting : h.quotes;
-    return src.map(o => ({
-      sell: o.sell,
-      basket: o.basket,
-      limitLamports: BigInt(o.limit),
-      lots: BigInt(o.lots),
-    }));
-  });
-
-  const lotsVal = () => units(lotsText(), 0) ?? 1n;
-  const limitLamports = () => units(limitSol(), 9) ?? 70_000_000n;
-  const hallLevel = () => (liveHall() ? BigInt(liveHall()!.market.level) : 1_000_000n);
-  const limitLevels = () => {
-    const step = hallLevel();
-    return step > 0n ? limitLamports() / step : 0n;
-  };
-
-  const hallQuote = createMemo(() => {
-    const q = quoteCombinatorialHallLocal(
-      goodsList().length,
-      [
-        ...restingOrders(),
-        { sell: sell(), basket: clampedRange(), limitLamports: limitLamports(), lots: lotsVal(), isCandidate: true },
-      ],
-    );
-    recordQuoteMs(q.quoteMs);
-    return q;
-  });
-
-  const submitHallOrder = doing(async () => {
-    const h = liveHall();
-    if (!h) throw new Error("Connect to a node with an active bundle hall to submit live orders.");
-    const lots = lotsVal();
-    const step = BigInt(h.market.level);
-    const rawLimit = limitLamports();
-    if (lots <= 0n || lots > BigInt(h.market.most)) throw new Error(`Enter whole lots from 1 to ${h.market.most}.`);
-    if (rawLimit <= 0n || rawLimit % step !== 0n || rawLimit / step >= BigInt(h.market.levels)) {
-      throw new Error(`Prices must be a multiple of ${sol(step)} below ${sol(step * BigInt(h.market.levels))}.`);
-    }
-    const [a, b] = clampedRange();
-    const lvl = rawLimit / step;
-    if (!p.session.me()) await p.session.start("new");
-    const useSealed = ggmSealed() && p.chain.network()?.sealers != null;
-    return p.session.act(l => (useSealed ? l.sealedBasket(sell(), [a, b], lvl, lots) : l.basket(sell(), [a, b], lvl, lots, false)));
-  });
-
-  const bundleLabel = ([a, b]: readonly [number, number]) => goodsList().slice(a, b + 1).join(" + ");
-
-  return (
-    <div class="columns">
-      <Panel
-        title={`Combinatorial Root-System (A${goodsList().length}) Incidence Matrix`}
-        class="wide"
-        side={
-          <Badge kind={liveHall() ? "live" : "local"}>
-            {liveHall()
-              ? `Live Bundle Hall · Batch ${liveHall()!.batch}`
-              : "Interactive Mechanism & Quoting Simulator"}
-          </Badge>
-        }
-        note={
-          liveHall()
-            ? `Live goods and resting quotes from node batch ${liveHall()!.batch} (step ${sol(hallLevel())}).`
-            : "Local unimodular circulation solver over sample A₄ goods — connect a node with markets to submit live hall orders."
-        }
-      >
-        <div class="form">
-          <div class="matrix-grid">
-            <table class="matrix-table" aria-label="Combinatorial root-system bundle matrix">
-              <thead>
-                <tr>
-                  <th>From \ To</th>
-                  <For each={goodsList()}>{g => <th>{g}</th>}</For>
-                </tr>
-              </thead>
-              <tbody>
-                <For each={goodsList()}>
-                  {(fromName, rIdx) => (
-                    <tr>
-                      <th>{fromName}</th>
-                      <For each={goodsList()}>
-                        {(_, cIdx) => (
-                          <td>
-                            <Show
-                              when={cIdx() >= rIdx()}
-                              fallback={<span class="quiet">·</span>}
-                            >
-                              {(() => {
-                                const sumPrice = () =>
-                                  hallQuote()
-                                    .pricesLamports.slice(rIdx(), cIdx() + 1)
-                                    .reduce((a, b) => a + b, 0n);
-                                const active = () => clampedRange()[0] === rIdx() && clampedRange()[1] === cIdx();
-                                return (
-                                  <button
-                                    type="button"
-                                    class="matrix-cell"
-                                    aria-pressed={active()}
-                                    onClick={() => setRange([rIdx(), cIdx()])}
-                                  >
-                                    <strong>{rIdx() === cIdx() ? goodsList()[rIdx()] : `[${rIdx()}..${cIdx()}] (${cIdx() - rIdx() + 1})`}</strong>
-                                    <small>{decimal(sumPrice(), 9)} SOL</small>
-                                  </button>
-                                );
-                              })()}
-                            </Show>
-                          </td>
-                        )}
-                      </For>
-                    </tr>
-                  )}
-                </For>
-              </tbody>
-            </table>
-          </div>
-
-          <div class="pair">
-            <Choice
-              name="Side"
-              of={[
-                ["buy", `Buy (${bundleLabel(clampedRange())})`],
-                ["sell", `Sell (${bundleLabel(clampedRange())})`],
-              ]}
-              value={sell() ? "sell" : "buy"}
-              set={v => setSell(v === "sell")}
-            />
-            <Choice
-              name="Envelope privacy"
-              of={[
-                ["ggm", p.chain.network()?.sealers ? "Sealed Batch Order (Slot-Encrypted)" : "Sealed Envelope Preview"],
-                ["open", "Public Hall Order"],
-              ]}
-              value={ggmSealed() ? "ggm" : "open"}
-              set={v => setGgmSealed(v === "ggm")}
-            />
-          </div>
-
-          <div class="pair">
-            <Field name="Bundle lots" value={lotsText()} set={setLotsText} numeric />
-            <Field name={sell() ? "Minimum bundle price" : "Maximum bundle price"} unit="SOL" value={limitSol()} set={setLimitSol} numeric />
-          </div>
-
-          <Plates label="Unimodular clearing readout">
-            <Plate
-              label="Candidate Fill"
-              value={`${String(hallQuote().candidateFilledLots)} / ${String(lotsVal())} lots`}
-              sub={`@ ${sol(hallQuote().candidateBundlePriceLamports)} per bundle`}
-            />
-            <Plate
-              label="Welfare Certificate"
-              value={`Primal ${sol(hallQuote().primalSurplusLamports)}`}
-              sub={`Dual ${sol(hallQuote().dualUpperBoundLamports)} · Gap ${String(hallQuote().kktGapLamports)}`}
-            />
-            <Plate
-              label="StrandResidual"
-              value={`[${hallQuote().strandResiduals.map(String).join(", ")}]`}
-              sub={`Solved in ${hallQuote().quoteMs.toFixed(3)} ms`}
-            />
-          </Plates>
-
-          <Show when={liveHall()}>
-            <Go
-              of={submitHallOrder}
-              name={ggmSealed() && p.chain.network()?.sealers ? "Submit Sealed Hall Order" : "Submit Public Hall Order"}
-              busy={ggmSealed() && p.chain.network()?.sealers ? "Sealing for batch close…" : "Placing hall order…"}
-            />
-          </Show>
-        </div>
-      </Panel>
-
-      <div class="stack">
-        <Panel
-          title="Uniform Per-Good Clearing Vector"
-          side={
-            <Badge kind={liveHall() ? "live" : "local"}>
-              {liveHall() ? "Live Hall · All-or-Nothing" : "Local Preview · Atomic"}
-            </Badge>
-          }
-        >
-          <Facts
-            of={goodsList().map((name, i) => [
-              name,
-              `${sol(hallQuote().pricesLamports[i] ?? 0n)} (residual ${String(hallQuote().strandResiduals[i] ?? 0n)})`,
-            ])}
-          />
-        </Panel>
-        <Show when={lens() === "verify"}>
-          <Panel title="Total Unimodularity & KKT Optimality" side={<Badge kind="browser">Verify / Math</Badge>}>
-            <div class="theorem-chips">
-              <TheoremChip name="walrasian_certificate_sound" path="panzk/lean/PanZk/Bushel/UnimodularClearing.lean" />
-              <TheoremChip name="orders_weak_duality_le" path="panzk/lean/PanZk/Bushel/UnimodularClearing.lean" />
-              <TheoremChip name="interval_complete_set_tu" path="panzk/lean/PanZk/Bushel/UnimodularClearing.lean" />
-            </div>
-          </Panel>
-        </Show>
-        <Show when={lens() === "wire"}>
-          <AgentIntentHook
-            intent="solana2.combinatorial_hall.basket_order"
-            schema={{
-              type: "object",
-              required: ["sell", "basket", "lots", "limitLevels", "sealed"],
-              properties: {
-                sell: { type: "boolean", const: sell() },
-                basket: { type: "array", items: { type: "integer" } },
-                lots: { type: "string", const: String(lotsVal()) },
-                limitLevels: { type: "string", const: String(limitLevels()) },
-                sealed: { type: "boolean", const: ggmSealed() },
-              },
-            }}
-            cli={
-              ggmSealed()
-                ? `curl -sS -X POST "${p.chain.url()}/submit" -H "content-type: application/json" -d '{"kind":"submit_blind_order","lane_hex":"<lane>","order_wire_hex":"<hex>"}'`
-                : `curl -sS -X POST "${p.chain.url()}/market" -H "content-type: application/json" -d '{"act":"basket","sell":${sell()},"basket":[${clampedRange()[0]},${clampedRange()[1]}],"limit":${String(limitLevels())},"lots":${String(lotsVal())}}'`
-            }
-            sdk={
-              ggmSealed()
-                ? `await session.act(l => l.sealedBasket(${sell()}, [${clampedRange()[0]}, ${clampedRange()[1]}], ${limitLevels()}n, ${lotsVal()}n));`
-                : `await session.act(l => l.basket(${sell()}, [${clampedRange()[0]}, ${clampedRange()[1]}], ${limitLevels()}n, ${lotsVal()}n, false));`
-            }
-          />
-        </Show>
-      </div>
-    </div>
   );
 }

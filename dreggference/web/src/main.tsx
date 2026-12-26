@@ -1,13 +1,11 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-// Solana² in a browser, as one terminal of four surfaces: trading and cash, bounties, agents and credentials, and the studio with the explorer.
-// The same page is read through one of three lenses, which the header switches.
 import { For, Match, Show, Switch, createEffect, createSignal, lazy, on } from "solid-js";
 import { render } from "solid-js/web";
 import { type Chain, PLACE, type Runs, createChain } from "./chain";
 import { count, short } from "./format";
-import { LENSES, PROVER_STAGES, THEMES, type ThemePref, lastProof, lastQuoteMs, lens, proverPhase, proverPlan, provesOn, setLens, setTheme, theme } from "./lens";
+import { LENSES, THEMES, type ThemePref, lastProof, lens, proverPhase, provesOn, setLens, setTheme, theme } from "./lens";
 import { createSession } from "./session";
-import { Outcome, doing } from "./ui";
+import { Choice, Outcome, Sheet, doing } from "./ui";
 import { Keys } from "./views/keys";
 import { Names } from "./views/names";
 import { Tagged } from "./views/links";
@@ -45,56 +43,54 @@ const About = part(() => import("./views/about").then(m => ({ default: m.About }
 const Interchain = part(() => import("./views/interchain_atomic").then(m => ({ default: m.InterchainAtomic })));
 const Build = part(() => import("./views/build").then(m => ({ default: m.Build })));
 
-/** The four surfaces, each with the pages that are its own. The first page of a surface is where its name in the header leads. */
-const SURFACES = [
-  { name: "Trade & Cash", pages: ["", "wallet", "cash", "markets", "claims", "crossing", "interchain"] },
-  { name: "Bounties", pages: ["optimize"] },
-  { name: "Agents & Credentials", pages: ["credentials", "agents", "names"] },
-  { name: "Studio & Explorer", pages: ["studio", "ledger", "node", "docs", "build", "about"] },
-] as const;
-const NAMES: Record<string, string> = { "": "Trade & Cash", wallet: "Wallet", cash: "Swap", markets: "Markets", claims: "Claims and loans", crossing: "Move SOL", interchain: "Interchain", optimize: "Bounties", credentials: "Credentials", agents: "Agents",
-  names: "Names", studio: "Studio", ledger: "Explorer", node: "Node", docs: "Docs", build: "Build", about: "How it works", layers: "Layers", gate: "Withdrawals that a model approves", keys: "Your wallet", take: "A payment for you", ask: "A request for SOL" };
+const TRADE: readonly string[] = ["cash", "markets", "claims", "wallet", "crossing", "interchain"];
+const PRIMARY = ["", "ledger", "studio", "optimize", "docs"];
+const MENU = [TRADE, ["ledger", "studio", "optimize", "names", "agents", "credentials"], ["node", "about", "docs", "build", "layers", "keys"]];
+const NAMES: Record<string, string> = { "": "Trade", wallet: "Wallet", cash: "Swap", markets: "Markets", claims: "Claims", crossing: "Move SOL", interchain: "Interchain", optimize: "Bounties", credentials: "Credentials", agents: "Agents",
+  names: "Names", studio: "Studio", ledger: "Explorer", node: "Node", docs: "Docs", build: "Build", about: "How it works", layers: "Layers", gate: "Withdrawals that a model approves", keys: "Wallet keys", take: "A payment for you", ask: "A request for SOL" };
 /** What a page needs its network to have. Trading and cash say for themselves what is not there. */
-const NEEDS: Partial<Record<string, keyof Runs>> = { agents: "agents", layers: "layers", optimize: "contracts", studio: "studio", names: "names", credentials: "credentials" };
-const TRADE: readonly string[] = SURFACES[0].pages;
-const surfaceOf = (view: string) => SURFACES.find(s => (s.pages as readonly string[]).includes(view));
-
+const NEEDS: Partial<Record<string, keyof Runs>> = { agents: "agents", layers: "layers", optimize: "contracts", studio: "studio", names: "names" };
 // A page that the server made for a path, such as `/studio/<id>`, says in its head which part of the site it is. From there on the site is one page again, at its own place,
 // and what comes after # says which part of it.
 const made = document.querySelector('meta[name="solana2-route"]')?.getAttribute("content");
 if (made && !location.hash && /^[\w/-]+$/.test(made)) history.replaceState(null, "", PLACE + "#/" + made);
 const read = () => { const [view = "", ...rest] = location.hash.replace(/^#\/?/, "").split("/"); return { view, at: rest.join("/") }; };
 
-/** The lens and the theme, which are the whole page's. */
-function Controls() {
-  return <div class="df-controls">
-    <div class="df-lens" role="group" aria-label="Lens"><For each={LENSES}>{([id, name]) => <button type="button" aria-pressed={lens() === id} onClick={() => setLens(id)}>{name}</button>}</For></div>
-    <label class="df-theme"><span class="unseen">Theme</span><select aria-label="Theme" onChange={e => setTheme(e.currentTarget.value as ThemePref)}>
-      <For each={THEMES}>{([id, name]) => <option value={id} selected={theme() === id}>{name}</option>}</For></select></label>
-  </div>;
+function Menu(p: { current: string; chain: Chain }) {
+  const [open, setOpen] = createSignal(false);
+  return <>
+    <button class="menu-trigger" type="button" aria-label="Menu" aria-haspopup="dialog" aria-expanded={open()} onClick={() => setOpen(true)}>
+      <svg viewBox="0 0 20 20" width="20" height="20" aria-hidden="true"><path d="M2 5h16M2 10h16M2 15h16" stroke="currentColor" stroke-width="1.6" /></svg>
+    </button>
+    <Sheet open={open()} close={() => setOpen(false)} title="Menu">
+      <nav class="directory" aria-label="All pages">
+        <For each={MENU}>{pages => <div><For each={pages}>{id =>
+          <a href={"#/" + id} aria-current={id === p.current ? "page" : undefined} onClick={() => setOpen(false)}>{NAMES[id]}</a>
+        }</For></div>}</For>
+      </nav>
+      <div class="preferences">
+        <label>Theme<select aria-label="Theme" onChange={e => setTheme(e.currentTarget.value as ThemePref)}>
+          <For each={THEMES}>{([id, name]) => <option value={id} selected={theme() === id}>{name}</option>}</For>
+        </select></label>
+        <span>Lens</span>
+        <Choice name="Lens" of={LENSES} value={lens()} set={setLens} />
+        <Show when={lastProof()}>{proof => <small>Last proof on this device took {(proof().ms / 1000).toFixed(2)} s using {provesOn(proof())}.</small>}</Show>
+        <Show when={p.chain.status()}>{s => <small>Solana slot {count(s().l1_slot)}{s().certified_seq !== null && `, certified batch ${s().certified_seq}`}</small>}</Show>
+      </div>
+    </Sheet>
+  </>;
 }
 
-/** Under the header: what the network last made final, and what this browser quotes and proves with. Every number is one that was read or measured. */
-function Telemetry(p: { chain: Chain }) {
-  const { chain } = p, s = () => chain.status(), plan = proverPlan();
-  const batch = () => { const l = chain.state()?.batches; return l && l !== "0" ? "batch " + count(BigInt(l) - 1n) : "no batch yet"; };
-  /** By whose stake the last batch is final, where producers vote on it. */
-  const stake = () => { const f = s()?.producers?.final; return f?.signed && f.total ? `final by ${f.signed} of ${f.total} stake` : undefined; };
-  return <div class="bn-telemetry" role="status" aria-label="Network and prover">
-    <div class="bn-telemetry-inner">
-      <a class="bn-metronome" href="#/node" data-link={chain.link().is}><i class="bn-pulse" data-link={chain.link().is} aria-hidden="true" />
-        <Show when={chain.link().is !== "down"} fallback="No connection"><Show when={chain.network()} fallback="Connecting…">{n => <>
-          <span>{n().name}</span><span>{batch()}</span>
-          <Show when={s()}>{st => <><span>{st().certified_seq === null ? "none certified" : `certified ${st().certified_seq}`}</span><span>Solana slot {count(st().l1_slot)}</span>
-            <span>{stake() ?? (st().settled_by === "proof" ? "settled by proof" : st().settled_by === "committee" ? "settled by committee" : "")}</span></>}</Show></>}</Show></Show></a>
-      <span class="bn-prover-strip" data-phase={proverPhase()}>
-        <span title="What a proof runs on in this browser">{provesOn(lastProof() ?? plan)}</span>
-        <For each={PROVER_STAGES}>{(stage, i) => <><Show when={i() > 0}><span aria-hidden="true">→</span></Show><span class="bn-phase" data-active={proverPhase() === "proving"}>{stage}</span></>}</For>
-        <Show when={proverPhase() === "proving"} fallback={<Show when={lastProof()?.ms}>{ms => <span>last proof {ms() < 1000 ? ms().toFixed(0) + " ms" : (ms() / 1000).toFixed(1) + " s"}</span>}</Show>}><span>proving…</span></Show>
-        <Show when={lastQuoteMs()}>{ms => <span class="bn-quote-pill" title="How long the last quote took in this browser">quote {ms().toFixed(3)} ms</span>}</Show>
-      </span>
-    </div>
-  </div>;
+function Network(p: { chain: Chain }) {
+  const batch = () => p.chain.state()?.batches;
+  return <a class="network" href="#/node" data-link={p.chain.link().is}>
+    <Show when={p.chain.link().is !== "down"} fallback="Offline">
+      <Show when={p.chain.network()} fallback="Connecting…">{n => <>
+        <span>{n().name}</span>
+        <Show when={batch() && batch() !== "0"}><span>Batch {count(BigInt(batch()!) - 1n)}</span></Show>
+      </>}</Show>
+    </Show>
+  </a>;
 }
 
 function App() {
@@ -102,7 +98,8 @@ function App() {
   /** An address that no page has. */
   const nowhere = () => NAMES[route().view] === undefined;
   const view = () => nowhere() ? "" : route().view;
-  const surface = () => surfaceOf(view());
+  const current = () => view() || (chain.network()?.oneTime && (!chain.runs().notes || !chain.state()?.pool) ? "wallet" : "cash");
+  const trading = () => !nowhere() && TRADE.includes(current());
   /** What this page needs and the network does not have. */
   const lacks = () => { const need = NEEDS[view()]; return need && chain.network() && !chain.runs()[need] ? need : undefined; };
   addEventListener("hashchange", () => { setRoute(read()); scrollTo(0, 0); });
@@ -110,39 +107,46 @@ function App() {
   // Whoever has been here before finds their wallet open.
   createEffect(on(() => chain.network()?.vault, v => { if (v) void session.resume(); }));
   // A page of the documentation has a title of its own.
-  createEffect(() => { if (view() !== "docs") document.title = (nowhere() ? "No such page" : NAMES[view()]) + " - Solana²"; });
+  createEffect(() => { if (view() !== "docs") document.title = (nowhere() ? "No such page" : NAMES[current()]) + " - Solana²"; });
   const open = doing(() => session.start("new"));
   return <>
     <a class="skip" href="#main" onClick={e => { e.preventDefault(); document.getElementById("main")!.focus(); }}>Skip to content</a>
     <header class="top">
       <div class="top-inner">
         <a class="brand" href="#/"><img src="solana2.svg" width="28" height="28" alt="" /><span>Solana²</span></a>
-        <nav aria-label="Main"><For each={SURFACES}>{s => <a href={"#/" + s.pages[0]} aria-current={!nowhere() && surface() === s ? "page" : undefined}>{s.name}</a>}</For></nav>
-        <Controls />
+        <nav aria-label="Main"><For each={PRIMARY}>{id =>
+          <a href={"#/" + id} aria-current={(id === "" ? trading() : id === view()) ? "page" : undefined}>{NAMES[id]}</a>
+        }</For></nav>
+        <Network chain={chain} />
         <Show when={session.me()} fallback={<Show when={chain.network()?.oneTime === false} fallback={<Show when={chain.network() && view() !== "wallet" && !session.opening()}><a class="button primary" href="#/wallet">Open wallet</a></Show>}>
           <button type="button" class="primary top-btn" disabled={open.state().is === "busy"} onClick={() => void open.start()}>Open wallet</button></Show>}>
-          {me => <a class="button pill" href="#/keys" title={me().address} aria-label="Your wallet">{session.hasExtension() ? "Cipherclerk " : ""}<i aria-hidden="true" />{short(me().address, 4, 4)}</a>}</Show>
+          {me => <a class="button account-link" href="#/keys" title={me().address} aria-label="Your wallet"><Show when={session.hasExtension()}><span>Cipherclerk</span></Show>{short(me().address, 4, 4)}</a>}</Show>
+        <Menu current={current()} chain={chain} />
       </div>
     </header>
-    <Telemetry chain={chain} />
-    <main id="main" tabindex="-1" data-surface={surface()?.name}>
+    <main id="main" tabindex="-1">
+      <Show when={trading()}>
+        <nav class="subnav" aria-label="Trade"><For each={TRADE}>{id =>
+          <a href={"#/" + id} aria-current={current() === id ? "page" : undefined}>{NAMES[id]}</a>
+        }</For></nav>
+      </Show>
+      <Show when={proverPhase() === "proving"}><p role="status" class="banner news">Creating a proof on this device…</p></Show>
       <Outcome of={open} />
       <Show when={missing()}><p class="banner" role="alert">A part of this page did not load, because the server did not answer. It is asked for again. If nothing happens, reload the page.</p></Show>
       <Show when={chain.link().is === "down" && chain.state()}><p class="banner" role="status">The network does not answer at the moment. This page keeps trying, and shows what it read last.</p></Show>
       <Show when={session.elsewhere()}>{name => <p class="banner" role="alert">Your wallet is set to {name()}, and this page reads {chain.network()?.name}. Open the wallet, choose “Another node”, and enter {chain.url()}.</p>}</Show>
       <Show when={chain.restarted()}><div class="banner news" role="status">{chain.network()?.name} has a new vault since you were here. What you had under the old one, balances, names and pieces, is not on it. Your wallet is still in this browser. <button type="button" class="text" onClick={() => chain.arrived()}>All right</button></div></Show>
       <Show when={chain.status()?.vault?.frozen}><p class="banner" role="alert">This vault is closed for good, because no batch settled for too long. Nothing more can be sent here. {chain.network()?.oneTime ? <>Your account still has what the last settled batch says, but this wallet cannot take it out to Solana yet. Keep your wallet or its recovery code.</> : <>An account under a Solana or Ed25519 key can leave for Solana as the last settled batch has it, with the command <code>solana-squared escape</code>.</>} <a href="#/docs/architecture">What leaves, and how</a></p></Show>
-      <Show when={!nowhere() && surface() && surface()!.pages.length > 1 && surface() !== SURFACES[0]}>
-        <nav class="subnav" aria-label={surface()!.name}><For each={surface()!.pages}>{id => <a href={"#/" + id} aria-current={view() === id ? "page" : undefined}>{NAMES[id]}</a>}</For></nav></Show>
       <Switch>
-        <Match when={nowhere()}><h1>There is no such page</h1><p class="lead">The site has changed, or part of the address is missing. The header has every surface.</p></Match>
+        <Match when={nowhere()}><h1>There is no such page</h1><p class="lead">Check the address or <a href="#/">return to Trade</a>.</p></Match>
         <Match when={view() === "gate"}><Gate /></Match>
         <Match when={view() === "node"}><NodePage chain={chain} /></Match>
         <Match when={view() === "docs"}><Docs at={route().at} /></Match>
         <Match when={view() === "interchain"}><Interchain at={route().at} chain={chain} session={session} /></Match>
-        <Match when={TRADE.includes(view())}><TradeCash chain={chain} session={session} subView={view()} /></Match>
+        <Match when={trading()}><TradeCash chain={chain} session={session} subView={view()} at={route().at} /></Match>
         <Match when={view() === "studio" && chain.network() && /^\d+\/./.test(route().at)}><Tagged chain={chain} tag={route().at.split("/")[1]}><Show when={chain.state()} fallback={<Offline chain={chain} />}><Studio chain={chain} session={session} at={route().at} /></Show></Tagged></Match>
-        <Match when={lacks()}><h1>{NAMES[view()]}</h1><p class="empty" role="status">{chain.network()?.name} does not run this part.</p></Match>
+        <Match when={lacks()}><h1>{NAMES[view()]}</h1><p class="empty" role="status">{chain.network()?.name} does not support {NAMES[view()]?.toLowerCase()}.</p>
+          <a href="#/node">Choose another node</a></Match>
         <Match when={view() === "optimize"}><Optimize chain={chain} session={session} at={route().at} /></Match>
         <Match when={view() === "agents"}><Agents chain={chain} session={session} at={route().at} /></Match>
         <Match when={view() === "credentials"}><Credentials chain={chain} session={session} /></Match>
@@ -160,7 +164,7 @@ function App() {
       </Switch>
     </main>
     <Toasts chain={chain} session={session} />
-    <footer><a href="#/docs">Documentation</a><a href="https://github.com/emberian/dregg-winter-workshop" target="_blank" rel="noopener">Source code</a></footer>
+    <footer><nav><a href="#/about">How it works</a><a href="#/docs">Documentation</a><a href="#/build">Build</a></nav><a href="https://github.com/emberian/dregg-winter-workshop" target="_blank" rel="noopener">Source code</a></footer>
   </>;
 }
 render(() => <App />, document.getElementById("app")!);

@@ -13,7 +13,8 @@ const Networks = (p: { chain: Chain }) => <>{p.chain.networks().length > 1 ? p.c
 export function RecoveryCode(p: { session: Session }) {
   const [code, setCode] = createSignal<string>(), show = doing(async () => { setCode(await p.session.backup()); });
   return <><h3>Recovery code</h3>
-    <Show when={code()} fallback={<><p class="fine">It opens this wallet in any browser. Without it, clearing this site's data loses the wallet, unless you opened it with a Solana wallet. Safari clears the data of a site by itself when you have not used the site for seven days. It does not bring back payments that you sent and nobody has taken: only this browser can take those back.</p><Go of={show} name="Show the recovery code" quiet /></>}>
+    <Show when={code()} fallback={<><p class="fine">Keep this code private. Anyone with it can spend your balance. If the browser clears its data, you’ll need the code or the Solana wallet you signed in with.</p>
+      <p class="fine">The code does not restore payment links. Reclaim any unclaimed payments here before clearing your data.</p><Go of={show} name="Show the recovery code" quiet /></>}>
       {c => <><p class="code">{c()}</p><div class="actions"><CopyButton text={c()} name="Copy" /><button type="button" onClick={() => setCode(undefined)}>Hide</button></div><p class="fine">Whoever has it can spend what this wallet holds.</p></>}</Show></>;
 }
 
@@ -22,8 +23,8 @@ export function Unsaved(p: { session: Session; holds: boolean }) {
   const [open, setOpen] = createSignal(false), [code, setCode] = createSignal<string>();
   const show = doing(async () => { setCode(await p.session.backup()); setOpen(true); });
   const shut = () => { setOpen(false); setCode(undefined); };
-  return <Show when={p.holds && p.session.unsaved()}><section class="panel unsaved" aria-label="Save your account"><div><strong>Only this browser has your account</strong><p class="fine">Clearing this site's data would lose it, and what it holds.</p></div><Go of={show} name="Save it" quiet />
-    <Sheet title="Your recovery code" open={open()} close={shut}><p class="fine">It opens this wallet in any browser. Put it where you keep passwords. Whoever has it can spend what the wallet holds.</p>
+  return <Show when={p.holds && p.session.unsaved()}><section class="panel unsaved" aria-label="Save your account"><div><strong>Back up your wallet</strong><p class="fine">Save your recovery code before this browser clears its data.</p></div><Go of={show} name="Show code" quiet />
+    <Sheet title="Your recovery code" open={open()} close={shut}><p class="fine">Store this code with your passwords. Anyone with the code can open your wallet and spend your balance.</p>
       <p class="code">{code()}</p><CopyButton text={code() ?? ""} name="Copy it" /><div class="go"><button type="button" class="primary" onClick={() => { p.session.codeSaved(); shut(); }}>I have saved it</button></div></Sheet></section></Show>;
 }
 
@@ -39,7 +40,7 @@ export function SignOut(p: { chain: Chain; session: Session }) {
   return <><h3>Sign out</h3>
     <Show when={leaving()} fallback={<button type="button" onClick={() => setLeaving(true)}>Sign out of this browser</button>}>
       <Show when={!session.hasExtension()} fallback={<p class="fine">This site forgets the extension's account until you connect it again. The keys stay in the extension.</p>}>
-        <p class="fine">This removes the wallet's key, its activity lists and the links in them from this browser, for <Networks chain={chain} />. What stays is the record of which one-time keys have signed, so that none signs twice if you come back. It has the address of your account here, and no key.</p>
+        <p class="fine">Signing out removes your wallet key, activity and payment links from this browser for <Networks chain={chain} />. The browser keeps your account address and a record of used one-time keys to prevent signing twice.</p>
         <Show when={needs()} fallback={<p class="fine">{passkey() ? "Your passkey opens it again." : "Continue with the same Solana wallet to come back."}</p>}>
           <p class="fine">The recovery code is the only way back. Without it, everything this wallet holds is lost.</p>
           <Show when={code.state === "ready" && code()} fallback={<p class="outcome" data-is={code.error ? "failed" : "busy"} role="status">{code.error ? "The code cannot be read, so this page does not sign you out." : "Reading the code…"}</p>}>
@@ -59,24 +60,44 @@ function IfItStops(p: { session: Session }) {
     const at = URL.createObjectURL(new Blob([JSON.stringify(w, null, 1)], { type: "application/json" })), a = document.createElement("a");
     a.href = at; a.download = "solana2-way-out.json"; a.click(); setTimeout(() => URL.revokeObjectURL(at), 10_000);
   };
-  return <Show when={kept.state === "ready" && kept()}>{w => <Panel title="If the network stops" note="When no batch has settled for long enough, anybody can close the vault for good, and Solana pays each account to its holder. It has to be shown the account's record, and this file has it.">
+  return <Show when={kept.state === "ready" && kept()}>{w => <Panel title="If the network stops" note="If the vault freezes after a prolonged outage, claiming your balance on Solana requires a record of your account at the last settled batch.">
     <Facts of={[["Kept up to batch", Number(w().kept[0]!.seq).toLocaleString("en")], ["Your account then", sol(BigInt(w().kept[0]!.lamports))]]} />
-    <p class="fine">Save it beside your recovery code; without the code nobody can use it. It is good until a later batch settles. This browser keeps a new one each time it reads your account, and <a href="#/docs/following">a follower</a>, which anybody can run, always has the last.{passkey() ? " A wallet that a passkey opens has no recovery code, and there is no command yet that takes its account out." : ""}</p>
-    <div class="actions"><button type="button" onClick={save}>Save the file</button><a href="#/docs/following/leave-with-what-you-kept">How to leave with it</a></div></Panel>}</Show>;
+    <p class="fine">This file expires when the next batch settles. For a current copy, run <a href="#/docs/following">a follower</a>.</p>
+    <p class="fine">{passkey() ? "Passkey accounts have no recovery code. The withdrawal command cannot recover them yet." : "Keep this file and your wallet recovery code."}</p>
+    <div class="actions"><button type="button" onClick={save}>Save account record</button><a href="#/docs/following/leave-with-what-you-kept">Withdrawal instructions</a></div></Panel>}</Show>;
 }
 
 /** The page of the wallet, where the money has pages of its own. */
 export function Keys(p: { chain: Chain; session: Session }) {
   const { chain, session } = p, [code, setCode] = createSignal(""), again = doing(async () => { await session.start({ code: code() }); setCode(""); });
+  const [passkey] = createResource(() => session.me()?.address, () => session.ofPasskey());
   return <div class="narrow">
     <h1>Your wallet</h1>
-    <Show when={session.me()} fallback={<Show when={!session.opening()} fallback={<p class="lead">Reading your wallet…</p>}><p class="lead">No wallet is open in this browser.</p>
-      <Show when={!session.hasExtension()}><Panel title="Open your wallet" note="Its recovery code opens it here, with what it holds on each network. The code is 12 groups of 6 letters and digits.">
-        <form class="form" onInput={again.clear} onSubmit={e => { e.preventDefault(); void again.start(); }}><Field name="Recovery code" value={code()} set={setCode} area /><Go of={again} name="Open it" busy="Opening it…" /></form></Panel></Show></Show>}>{me => <>
-      <p class="lead">One wallet, good on <Networks chain={chain} />. What it holds on each stays there.</p>
-      <Panel title="Keys"><Facts of={[["Address on Solana", <Copy text={me().address} what="this wallet's Solana address" head={12} tail={8} />]]} />
-        <Show when={!session.hasExtension()} fallback={<p class="fine">The keys and the recovery code are with the Solana² Cipherclerk extension.</p>}><RecoveryCode session={session} /></Show>
-        <SignOut chain={chain} session={session} /></Panel>
-      <IfItStops session={session} /></>}</Show>
+    <Show when={session.me()} fallback={
+      <Show when={!session.opening()} fallback={<p class="lead" role="status">Reading your wallet…</p>}>
+        <p class="lead">No wallet is open in this browser. <a href="#/wallet">Go to Wallet</a> to open an account.</p>
+        <Show when={!session.hasExtension()} fallback={<p class="fine">Connect the Cipherclerk extension from Wallet to access your keys.</p>}>
+          <Panel title="Restore a wallet" note="Enter all 12 groups of six letters and digits. Never share this code.">
+            <form class="form" onInput={again.clear} onSubmit={e => { e.preventDefault(); void again.start(); }}>
+              <Field name="Recovery code" value={code()} set={setCode} area />
+              <Go of={again} name="Restore wallet" busy="Restoring…" />
+            </form>
+          </Panel>
+        </Show>
+      </Show>
+    }>{me => <>
+      <Panel title="Keys" side={<a href="#/wallet">View balance</a>}>
+        <Facts of={[["Address on Solana", <Copy text={me().address} what="this wallet's Solana address" head={12} tail={8} />]]} />
+        <Show when={!session.hasExtension()} fallback={<p class="fine">Cipherclerk manages your keys and recovery code.</p>}>
+          <Show when={passkey() !== undefined}>
+            <Show when={!passkey()} fallback={<p class="fine">Your passkey opens this wallet. There is no recovery code. Keep the passkey as long as you hold a balance.</p>}>
+              <RecoveryCode session={session} />
+            </Show>
+          </Show>
+        </Show>
+        <SignOut chain={chain} session={session} />
+      </Panel>
+      <IfItStops session={session} />
+    </>}</Show>
   </div>;
 }

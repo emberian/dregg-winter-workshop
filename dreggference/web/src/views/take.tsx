@@ -3,10 +3,10 @@
 import { Match, Show, Switch, createEffect, createResource, createSignal, on } from "solid-js";
 import { address32 } from "../../wallet-ext/src/wire";
 import { type Chain, asked, checker } from "../chain";
-import { about, said, short, sol, units } from "../format";
+import { said, short, sol, units } from "../format";
 import type { Session } from "../session";
-import { Code2D, Field, Go, doing } from "../ui";
-import { Seen, askedFor, payCode } from "./links";
+import { Code2D, Facts, Field, Go, doing } from "../ui";
+import { Seen, askedFor, onDevnet, payCode } from "./links";
 import { ByPasskey } from "./passkey";
 import { Connected, DevnetFirst, PickWallet, onPhone, payable, rentAt, solanaBalance, solanaRent, toPayIn } from "./outside";
 
@@ -30,21 +30,21 @@ export function Take(p: { chain: Chain; session: Session; seed: string }) {
   const [ofPasskey] = createResource(() => session.me()?.address, () => session.ofPasskey());
   return <div class="narrow alone">
     <Switch fallback={<><h1>A payment for you</h1><p class="empty" role="status">Looking it up…</p></>}>
-      <Match when={!ok()}><h1>This link is incomplete</h1><p class="lead">Part of it is missing. Ask whoever sent it to copy it again.</p></Match>
-      <Match when={taken()}>{n => <><h1>You received {sol(n())}</h1><p class="lead">It is in your account, and you can send it on or withdraw it to Solana.</p><p><a class="button primary" href="#/">Open your account</a></p>
-        <Show when={!session.hasExtension() && ofPasskey() !== undefined}><p class="fine">{ofPasskey() ? "Your passkey opens the account, here and wherever else you have it. There is nothing to write down." : "The account's keys are in this browser. Copy the recovery code from Wallet settings if you want to keep it."}</p></Show></>}</Match>
+      <Match when={!ok()}><h1>This link is incomplete</h1><p class="lead">Ask the sender for the complete link.</p></Match>
+      <Match when={taken()}>{n => <><h1>You received {sol(n())}</h1><p class="lead">{chain.network()?.oneTime ? "You can send it on or withdraw it to Solana." : "This payment went to your wallet’s separate account for links. See Activity for the batch."}</p><p><a class="button primary" href="#/wallet">Open your account</a></p>
+        <Show when={!session.hasExtension() && ofPasskey() !== undefined}><p class="fine">{ofPasskey() ? "Use the same passkey to reopen your account." : "Save the recovery code in Wallet settings before clearing this browser’s data."}</p></Show></>}</Match>
       <Match when={there()}>{n => <><h1>Somebody sent you {sol(n())}</h1>
-        <p class="lead">{session.me() || session.waits() ? "It goes into your account." : "You need no account or wallet to take it. One is opened for you."}</p>
-        <Show when={first()}><ByPasskey session={session} name={`Take ${sol(n())} with ${session.waits() ? "your" : "a"} passkey`} busy="Taking it, a few seconds…" then={take} />
-          <p class="or">Or without a passkey, into a new account whose keys this browser keeps:</p></Show>
-        <Go of={go} name={`Take ${sol(n())}`} busy="Taking it, a few seconds…" disabled={session.opening()} quiet={first()} />
-        <Show when={byPasskey() && !first()}><p class="or">Or into an account that a passkey opens:</p><ByPasskey session={session} name={`Take ${sol(n())} with a passkey`} busy="Taking it, a few seconds…" quiet then={take} /></Show>
-        <Show when={!session.me() && !session.opening() && !session.hasExtension() && session.solana.found().length}><p class="or">Or put it into the account of your Solana wallet:</p><PickWallet session={session} quiet then={() => take("solana")} /></Show></>}</Match>
+        <p class="lead">{session.me() || session.waits() ? `Claim this payment on ${chain.network()?.name}.` : "You can claim this payment without a wallet. Choose how to open your account."}</p>
+        <Show when={first()}><ByPasskey session={session} name={`Take ${sol(n())} with ${session.waits() ? "your" : "a"} passkey`} busy="Claiming payment…" then={take} />
+          <p class="or">Or store the keys in this browser and save a recovery code.</p></Show>
+        <Go of={go} name={`Take ${sol(n())}`} busy="Claiming payment…" disabled={session.opening()} quiet={first()} />
+        <Show when={byPasskey() && !first()}><p class="or">Or use a passkey to reopen your account later.</p><ByPasskey session={session} name={`Take ${sol(n())} with a passkey`} busy="Claiming payment…" quiet then={take} /></Show>
+        <Show when={!session.me() && !session.opening() && !session.hasExtension() && session.solana.found().length}><p class="or">Or sign in with your Solana wallet.</p><PickWallet session={session} quiet then={() => take("solana")} /></Show></>}</Match>
       <Match when={holds.latest && "error" in holds.latest && holds.latest.error}>{e => <><h1>This payment cannot be looked up</h1><p class="banner" role="alert">{e()}</p><p><button type="button" onClick={() => void refetch()}>Try again</button></p></>}</Match>
-      <Match when={holds.latest && "n" in holds.latest && holds.latest.n === null}><h1>Nothing is at this link</h1><p class="lead">No batch of {chain.network()?.name} has a payment for it. If it was made a moment ago, it appears here by itself. It may also be of <Show when={elsewhere()} fallback="a network that was restarted since.">{to => <>another network: <button type="button" class="text" onClick={() => chain.go(to().url)}>look on {to().name}</button>.</>}</Show></p><p><a class="button" href="#/">Open your account</a></p></Match>
-      <Match when={holds.latest}><h1>This link is empty</h1><p class="lead">Somebody has taken the SOL already, or the sender took it back.</p><p><a class="button" href="#/">Open your account</a></p></Match>
+      <Match when={holds.latest && "n" in holds.latest && holds.latest.n === null}><h1>Nothing is at this link</h1><p class="lead">No payment found on {chain.network()?.name}. New payments appear automatically. <Show when={elsewhere()} fallback="Old links expire when a test network restarts.">{to => <button type="button" class="text" onClick={() => chain.go(to().url)}>Check {to().name}</button>}</Show></p><p><a class="button" href="#/wallet">Open your account</a></p></Match>
+      <Match when={holds.latest}><h1>This link is empty</h1><p class="lead">Somebody has taken the SOL already, or the sender took it back.</p><p><a class="button" href="#/wallet">Open your account</a></p></Match>
     </Switch>
-    <p class="notice">This is SOL on a test network and has no value. <a href="#/about">How it works</a></p>
+    <p class="notice">Test SOL has no monetary value. <a href="#/about">How it works</a></p>
   </div>;
 }
 
@@ -59,9 +59,9 @@ function ByPhone(p: { chain: Chain; session: Session; address: string; lamports:
   createEffect(on(() => p.chain.state()?.batches, () => { if (answers.latest) void refetch(); }, { defer: true }));
   const came = () => { const n = holds.latest, f = first(); return n !== undefined && f !== undefined && n > f ? n - f : undefined; };
   return <Show when={answers.latest && at()}>{x => <>
-    <Show when={onPhone()} fallback={<><p class="or">Or scan this with the wallet app on your phone. It has to be set to Devnet.</p><Code2D text={x().code} what="The request as a Solana Pay code" /></>}>
-      <p class="or">Or pay in the wallet app that this phone opens. It has to be set to Devnet.</p><p><a class="button" href={x().code}>Open my wallet app</a></p></Show>
-    <Show when={came()}>{n => <p class="outcome" data-is="done" role="status">{sol(n())} has arrived in their account.</p>}</Show></>}</Show>;
+    <Show when={onPhone()} fallback={<><p class="or">Or scan with your phone’s wallet app. Set the wallet to {onDevnet(p.chain) ? "Devnet" : "the Solana network used by " + p.chain.network()?.name} first.</p><Code2D text={x().code} what="The request as a Solana Pay code" /></>}>
+      <p class="or">Or open your wallet app. Set it to {onDevnet(p.chain) ? "Devnet" : "the Solana network used by " + p.chain.network()?.name} first.</p><p><a class="button" href={x().code}>Open my wallet app</a></p></Show>
+    <Show when={came()}>{n => <p class="outcome" data-is="done" role="status">The recipient’s balance increased by {sol(n())}. Check your wallet for confirmation.</p>}</Show></>}</Show>;
 }
 
 /** Somebody is asked to pay from their Solana wallet into an account here. */
@@ -70,7 +70,7 @@ export function Ask(p: { chain: Chain; session: Session; at: string }) {
   const { balance, now, refetch } = solanaBalance(chain, session), lamports = () => asked()?.lamports;
   const rent = solanaRent(chain), most = () => { const b = balance(), r = rent(); return b !== undefined && r ? payable(b, r) : undefined; };
   // The page checks for itself that somebody has the account, before anybody pays into it.
-  const [there] = createResource(() => asked() && chain.state() ? asked()!.address : undefined, async address => {
+  const [there, { refetch: retry }] = createResource(() => asked() && chain.state() ? asked()!.address : undefined, async address => {
     try { address32(address); await checker(); return { ok: (await chain.node().account(address32(address))) !== null }; } catch (e) { return { error: said(e) }; }
   });
   const go = doing(async () => {
@@ -79,13 +79,17 @@ export function Ask(p: { chain: Chain; session: Session; at: string }) {
   });
   return <div class="narrow alone">
     <Switch fallback={<><h1>A request for SOL</h1><p class="empty" role="status">Looking up the account…</p></>}>
-      <Match when={!asked()}><h1>This link is incomplete</h1><p class="lead">Part of it is missing. Ask whoever sent it to copy it again.</p></Match>
-      <Match when={paid()}>{x => <><h1>You paid {sol(x().n)}</h1><p class="lead">Solana has it, and it reaches their account within a few seconds. <Seen chain={chain} of={x().signature} is="tx">See the transaction</Seen></p></>}</Match>
-      <Match when={there.latest && "error" in there.latest && there.latest.error}>{e => <><h1>The account cannot be looked up</h1><p class="banner" role="alert">{e()}</p></>}</Match>
+      <Match when={!asked()}><h1>This link is incomplete</h1><p class="lead">Ask the sender for the complete link.</p></Match>
+      <Match when={paid()}>{x => <><h1>You paid {sol(x().n)}</h1><p class="lead">Your deposit is on Solana. A batch credits the recipient’s account. <Show when={onDevnet(chain)}><Seen chain={chain} of={x().signature} is="tx">See the transaction</Seen></Show></p></>}</Match>
+      <Match when={there.latest && "error" in there.latest && there.latest.error}>{e => <><h1>Couldn’t check the account</h1><p class="banner" role="alert">{e()}</p><button type="button" onClick={() => void retry()}>Try again</button></>}</Match>
       <Match when={there.latest && "ok" in there.latest && !there.latest.ok}><h1>Nobody has this account on {chain.network()?.name}</h1><p class="lead">SOL sent to it would be lost, so this page does not send any. Ask for a new link.</p></Match>
       <Match when={there.latest}>
         <h1>Pay {lamports() ? sol(lamports()!) : "SOL"} to {short(asked()!.address, 4, 4)}</h1>
-        <p class="lead">You pay with an ordinary transaction from your Solana wallet, on Devnet. It arrives in their Solana² account.</p>
+        <p class="lead">Check the recipient before paying from your Solana wallet.</p>
+        <Facts of={[
+          ["Network", chain.network()?.name],
+          ["Solana² account", <code>{asked()!.address}</code>],
+        ]} />
         <Show when={session.solana.outside()} fallback={<><PickWallet session={session} name={w => "Connect " + w} /><Show when={lamports()}>{n => <ByPhone chain={chain} session={session} address={asked()!.address} lamports={n()} />}</Show></>}>
           <form class="form" onInput={go.clear} onSubmit={e => { e.preventDefault(); void go.start(); }}><Connected session={session} />
             <Show when={!lamports()}><Field name="Amount" unit="SOL" value={typed()} set={setTyped} numeric help={most() !== undefined ? `Up to ${sol(most()!)}` : undefined} /></Show>
@@ -93,6 +97,6 @@ export function Ask(p: { chain: Chain; session: Session; at: string }) {
             <Go of={go} name={lamports() ? `Pay ${sol(lamports()!)}` : "Pay"} busy="Waiting for your wallet and Solana…" /></form></Show>
       </Match>
     </Switch>
-    <p class="notice">This is SOL on a test network and has no value. Solana settles what is done here in {about(chain.settles(Number(chain.state()?.batches ?? 0)).seconds)}. <a href="#/about">How it works</a></p>
+    <p class="notice">Test SOL has no monetary value. <a href="#/about">How it works</a></p>
   </div>;
 }

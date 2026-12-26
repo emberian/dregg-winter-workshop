@@ -2,7 +2,7 @@
 // Markets whose claims add up: a loan nobody can be liquidated of, a price in tranches, ranges, and a forecast.
 import { For, Show, createMemo, createResource, createSignal } from "solid-js";
 import type { Chain } from "../chain";
-import { TOKEN, TOKEN_PLACES, count, decimal, sol, some, token, units } from "../format";
+import { TOKEN, TOKEN_PLACES, base58, count, decimal, sol, some, token, units } from "../format";
 import { recordQuoteMs } from "../lens";
 import { quoteCombinatorialHallLocal } from "../quoting";
 import type { Session } from "../session";
@@ -16,10 +16,10 @@ const number = (m: ClaimMarket, n: string | bigint) => m.reads === "rule" ? coun
 /** What kind of market it is, in a sentence. */
 const about = (m: ClaimMarket) => {
   const s = m.of.shape;
-  if ("loan" in s) return `Each set is ${sol(m.of.q)} of collateral. At the end the lenders are paid first, out of it, up to ${s.loan.owed.map(o => token(o)).join(" and ")} together, and the borrower has the rest. Nobody is asked for more before that, whatever the price does.`;
-  if ("tranches" in s) return `At the end each set pays out the price. The first leg has it up to ${sol(s.tranches.attach[0]!)}, the next what is over that, and the last what is left of the ${sol(m.of.q)}.`;
-  if ("ranges" in s) return `One leg is paid all of a set: the one whose range the number is in.`;
-  return `The legs near the number share a set, the nearest most. Hold those around what you expect.`;
+  if ("loan" in s) return `Lenders are paid first from each set’s ${sol(m.of.q)} collateral, up to ${token(s.loan.owed.at(-1)!)} in total. The borrower gets the remainder.`;
+  if ("tranches" in s) return "Legs pay in order, starting with the lowest tranche.";
+  if ("ranges" in s) return "The leg matching the outcome receives the whole set price.";
+  return "The legs nearest the final value share the payout.";
 };
 /** Numbers to show the legs at: around the one now, and where the market's own points are. */
 const points = (m: ClaimMarket) => {
@@ -31,26 +31,43 @@ const points = (m: ClaimMarket) => {
 };
 
 /** What a market's number says: a price, an answer, how often, or on condition of another question the leg that is paid. */
-const came = (m: ClaimMarket, n: string | bigint) => m.watch.given ? m.of.legs[Number(n)] ?? "" : m.watch.asks.of === "touches" ? (BigInt(n) ? "it was" : "it was not") : m.watch.asks.of === "within" ? `${n} times` : number(m, n);
+const came = (m: ClaimMarket, n: string | bigint) => m.watch.given ? m.of.legs[Number(n)] ?? "" : m.watch.asks.of === "touches" ? (BigInt(n) ? "Reached" : "Missed") : m.watch.asks.of === "within" ? `${n} times` : number(m, n);
 /** A question about the price, in words. */
 function asks(m: ClaimMarket, w: ClaimWatch): string {
-  const when = w.count === 1 ? `after slot ${w.from}` : `over ${w.count} batches, ${w.every === "1" ? "one after another" : `every ${w.every} slots`}, from slot ${w.from} to ${w.until}`, a = w.asks;
-  return a.of === "touches" ? `whether the price is ever at ${number(m, BigInt(a.level))} or ${a.up ? "over" : "under"} it, ${when}`
-    : a.of === "within" ? `how often the price is from ${number(m, BigInt(a.lo))} to ${number(m, BigInt(a.hi))}, ${when}`
-    : m.reads === "rule" ? `what its rule reads, ${when}`
-    : `${{ last: "the price", mean: "the mean price", least: "the lowest price", most: "the highest price" }[a.of]} ${when}`;
+  const when = w.count === 1 ? `at slot ${w.from}` : `from slot ${w.from} to ${w.until}, ${w.every === "1" ? "every slot" : `every ${w.every} slots`}`, a = w.asks;
+  return a.of === "touches" ? `Price ${a.up ? "at or above" : "at or below"} ${number(m, BigInt(a.level))} ${when}`
+    : a.of === "within" ? `Number of prices between ${number(m, BigInt(a.lo))} and ${number(m, BigInt(a.hi))} ${when}`
+    : m.reads === "rule" ? `Value of the market rule ${when}`
+    : `${{ last: "Last price", mean: "Average price", least: "Lowest price", most: "Highest price" }[a.of]} ${when}`;
 }
 
-export function ClaimsView(p: { chain: Chain; session: Session; of: Markets; ready: boolean }) {
-  const [at, setAt] = createSignal((p.of.claims.find(c => c.outcome === null) ?? p.of.claims[0])?.of.address ?? ""), m = () => p.of.claims.find(c => c.of.address === at()) ?? p.of.claims[0];
-  const [opens, setOpens] = createSignal(false), [past, setPast] = createSignal(false);
-  // Those that are over are behind a button, but for the one that is looked at.
-  const list = createMemo(() => p.of.claims.filter(c => past() || c.outcome === null || c.of.address === m()?.of.address).sort((a, b) => Number(a.outcome !== null) - Number(b.outcome !== null) || a.name.localeCompare(b.name)));
-  const hidden = () => p.of.claims.length - list().length;
+export function ClaimsView(p: { chain: Chain; session: Session; of: Markets; ready: boolean; at: string }) {
+  // Keep the initial market selected when it settles, so its holders can redeem.
+  const initial = (p.of.claims.find(c => c.outcome === null) ?? p.of.claims[0])?.of.address;
+  const market = () => p.of.claims.find(c => c.of.address === (p.at || initial));
+  const select = (address: string) => { location.hash = "#/claims/" + address; };
   return <>
-    <div class="pick-venue"><Choice name="Claims" of={[...list().map(c => [c.of.address, c.outcome ? `${c.name} (over)` : c.name] as const), ["", "Open your own"] as const]} value={opens() || !m() ? "" : m()!.of.address} set={v => { setOpens(v === ""); if (v) setAt(v); }} />
-      <Show when={past() || hidden()}><p class="fine"><button type="button" class="text" onClick={() => setPast(!past())}>{past() ? "Hide those that are over" : `Show ${some(hidden(), "market")} that ${hidden() === 1 ? "is" : "are"} over`}</button></p></Show></div>
-    <Show when={!opens() && m()} fallback={<Open session={p.session} of={p.of} opened={a => { setAt(a); setOpens(false); }} />}>{m => <One chain={p.chain} session={p.session} of={m()} ready={p.ready} slot={BigInt(p.of.slot)} />}</Show>
+    <div class="claim-picker">
+      <Show when={p.of.claims.length}>
+        <label class="field market-select">Market
+          <select onChange={e => select(e.currentTarget.value)}>
+            <Show when={!market()}><option selected disabled>Choose a market</option></Show>
+            <For each={[false, true]}>{settled => {
+              const list = createMemo(() => p.of.claims.filter(c => !!c.outcome === settled).sort((a, b) => a.name.localeCompare(b.name)));
+              return <Show when={list().length}><optgroup label={settled ? "Settled" : "Open"}>
+                <For each={list()}>{c => <option value={c.of.address} selected={market()?.of.address === c.of.address}>{c.name}</option>}</For>
+              </optgroup></Show>;
+            }}</For>
+          </select>
+        </label>
+      </Show>
+      <Show when={p.at !== "new"}><a class="button" href="#/claims/new">Open a market</a></Show>
+    </div>
+    <Show when={p.at !== "new"} fallback={<Open session={p.session} of={p.of} opened={select} />}>
+      <Show when={market()?.of.address} keyed fallback={<p class="empty" role="status">{p.at ? "This market is unavailable on this network." : "No claims markets yet."}</p>}>
+        {address => <One chain={p.chain} session={p.session} of={p.of.claims.find(c => c.of.address === address)!} ready={p.ready} slot={BigInt(p.of.slot)} />}
+      </Show>
+    </Show>
   </>;
 }
 
@@ -70,15 +87,15 @@ function Open(p: { session: Session; of: Markets; opened: (address: string) => v
   };
   const made = (): ClaimsToOpen => {
     const q = units(price(), 9), watch = { every: whole(every(), "Slots between", 1n, 1_000n), count: Number(whole(times(), "How many batches", 1n, 64n)) };
-    if (!q || q > 100_000_000_000n) throw new Error("A set costs more than nothing, and 100 SOL at most.");
+    if (!q || q > 100_000_000_000n) throw new Error("Enter a set price above zero and up to 100 SOL.");
     const of = (title: string, legs: string[], shape: ClaimsToOpen["shape"], asks: ClaimsToOpen["watch"]["asks"]): ClaimsToOpen => {
       const named = name().trim() || title;
-      if (new TextEncoder().encode(named).length > 48) throw new Error("The name is too long: 48 letters at most.");
+      if (new TextEncoder().encode(named).length > 48) throw new Error("Use a shorter name (48 UTF-8 bytes at most).");
       return { name: named, reads: "tokens_for_sol", legs, q, shape, watch: { ...watch, asks } };
     };
     if (kind() === "touch") {
       const at = units(level(), TOKEN_PLACES);
-      if (!at || at === now()) throw new Error("Enter a price that is not the one now.");
+      if (!at || at === now()) throw new Error("Choose a positive price above or below the current price.");
       return of(`Whether SOL is ever at ${token(at)}`, ["It is not", "It is"], { kind: "ranges", cuts: [new U64(1n)] }, { of: "touches", up: at > now(), level: new U64(at) });
     }
     if (kind() === "ranges") {
@@ -95,19 +112,32 @@ function Open(p: { session: Session; of: Markets; opened: (address: string) => v
     if (at) p.opened(at);
     return said;
   });
-  return <div class="columns"><div class="wide"><Panel title="Open a market" note="It is on the price of the concentrated pool, which every node reads in the ledger's own state. Nobody can say another number, and you neither: once it is open it is everybody's. It costs nothing to open.">
-    <div class="form">
-      <Choice name="What it asks" of={[["touch", "Whether a price is reached"], ["ranges", "Where the price is"], ["loan", "A loan on SOL"]]} value={kind()} set={setKind} />
-      <Show when={kind() === "touch"}><Field name={`The price of one SOL. It is ${token(now())} now`} unit={TOKEN} value={level()} set={setLevel} numeric /></Show>
-      <Show when={kind() === "ranges"}><Field name={`Prices of one SOL between the ranges. It is ${token(now())} now`} unit={TOKEN} value={cuts()} set={setCuts} /></Show>
-      <Show when={kind() === "loan"}><Field name="What the lenders of a set are owed: the first, the first two, and so on" unit={TOKEN} value={owed()} set={setOwed} help={`A set is the collateral. ${price() || "0"} SOL is ${token(now() * (units(price(), 9) ?? 0n) / 1_000_000_000n)} now. What is over goes to the borrower.`} /></Show>
-      <Field name="A set costs" unit="SOL" value={price()} set={setPrice} numeric />
-      <div class="pair"><Field name="Begins after" unit="batches" value={ahead()} set={setAhead} numeric /><Field name="Looks at" unit="batches" value={times()} set={setTimes} numeric /></div>
-      <Field name="Slots from one look to the next" value={every()} set={setEvery} numeric help={kind() === "touch" ? "It ends at the first look that finds the price there." : "Its number is the mean of all of them, so whoever moves the pool for one batch moves it by a part."} />
-      <Field name="Its name, if you want another" value={name()} set={setName} />
-      <Show when={p.session.me()} fallback={<p class="empty">Open a wallet first.</p>}><Go of={open} name="Open it" busy="Waiting for its batch…" /></Show>
-    </div></Panel></div>
-    <div class="stack"><Activity session={p.session} /></div></div>;
+  return <div class="columns">
+    <Panel title="Open a market" note="Anyone can trade in the market you create. Opening it is free.">
+      <div class="form" onInput={open.clear}>
+        <Choice name="Market type" of={[["touch", "Price target"], ["ranges", "Price ranges"], ["loan", "Loan on SOL"]]} value={kind()} set={setKind} />
+        <Show when={kind() === "touch"}><Field name="Target price of SOL" unit={TOKEN} value={level()} set={setLevel} numeric help="Choose a target above or below the current price." /></Show>
+        <Show when={kind() === "ranges"}><Field name="Price boundaries" unit={TOKEN} value={cuts()} set={setCuts} help="Separate prices with commas, lowest to highest." /></Show>
+        <Show when={kind() === "loan"}><Field name="Cumulative debt per set" unit={TOKEN} value={owed()} set={setOwed} help="Enter the debt to the first lender, then the first two together, and so on. Separate amounts with commas." /></Show>
+        <Field name="Set price" unit="SOL" value={price()} set={setPrice} numeric />
+        <div class="pair"><Field name="Start after" unit="batches" value={ahead()} set={setAhead} numeric /><Field name="Observations" unit="batches" value={times()} set={setTimes} numeric /></div>
+        <Field name="Slots between observations" value={every()} set={setEvery} numeric help={kind() === "touch" ? "The market ends as soon as an observation reaches or passes the target." : "The market settles at the average of all observed prices."} />
+        <Field name="Market name (optional)" value={name()} set={setName} />
+        <Show when={p.session.me()} fallback={<p class="empty"><a href="#/wallet">Open a wallet</a> to create this market.</p>}><Go of={open} name="Open market" busy="Opening market…" /></Show>
+      </div>
+    </Panel>
+    <div class="stack">
+      <Panel title="Settlement" note="Each node reads the concentrated pool’s price from the ledger at the slots you choose. A single trade can move that price.">
+        <Facts of={[
+          ["Price source", <a href="#/markets/pool">Concentrated pool</a>],
+          ["Current price", now() ? token(now()) + " per SOL" : "Unavailable"],
+          ["Price per set", units(price(), 9) ? sol(units(price(), 9)!) : "Enter a price"],
+        ]} />
+        <p class="fine">{kind() === "loan" ? "The set backs the loan. Lenders are paid first, then the borrower receives any remaining collateral." : "A set includes one claim on every outcome. The winning claim receives the whole set price."} <a href="#/docs/markets">Settlement rules</a></p>
+      </Panel>
+      <Activity session={p.session} />
+    </div>
+  </div>;
 }
 
 function One(p: { chain: Chain; session: Session; of: ClaimMarket; ready: boolean; slot: bigint }) {
@@ -120,7 +150,7 @@ function One(p: { chain: Chain; session: Session; of: ClaimMarket; ready: boolea
   const most = (l: readonly bigint[]) => l.reduce((a, b) => b > a ? b : a, 0n), sum = (l: readonly bigint[]) => l.reduce((a, b) => a + b, 0n);
   // A whole set comes of one note of each leg.
   const whole = () => legs().reduce<bigint | undefined>((a, l) => { const n = most(l.notes); return a === undefined || n < a ? n : a; }, undefined) ?? 0n;
-  const [table] = createResource(() => ({ address: address(), at: points(m()) }), q => p.chain.node().marketQuote<{ pays: string[][] }>({ venue: "claims", address: q.address, at: q.at.map(Number) }).then(r => ({ at: q.at, pays: r.pays })).catch(e => ({ error: (e as Error).message })));
+  const [table, { refetch: retryPayouts }] = createResource(() => ({ address: address(), at: points(m()) }), q => p.chain.node().marketQuote<{ pays: string[][] }>({ venue: "claims", address: q.address, at: q.at.map(Number) }).then(r => ({ at: q.at, pays: r.pays })).catch(e => ({ error: (e as Error).message })));
 
   const [sets, setSets] = createSignal("1"), [from, setFrom] = createSignal<"open" | "note">("open");
   const many = () => { const n = units(sets(), 0); return n && n < 1_000_000n ? n : undefined; };
@@ -141,43 +171,58 @@ function One(p: { chain: Chain; session: Session; of: ClaimMarket; ready: boolea
   });
 
   return <div class="columns">
-    <div class="wide">
-      <Panel title={m().name} note={about(m())}>
+    <div class="stack">
+      <Panel title={m().name} side={<a class="fine" href={"#/ledger/account/" + base58(address())}>View in Explorer</a>}>
         <Facts of={[
-          ["The number", m().reads === "rule" ? "what the market's rule reads in the ledger's own state" : m().reads === "tokens_for_sol" ? `${TOKEN} for one SOL in the concentrated pool` : `SOL for one ${TOKEN} in the concentrated pool`],
-          ["Now", m().now === null ? "not known before it is settled" : number(m(), m().now!)],
-          ["It is", asks(m(), m().watch)],
-          ...(m().watch.given ? [["If", `${asks(m(), m().watch.given!.watch)}. When not, the last leg is paid all`] as [string, string]] : []),
-          ["Batches looked at", over() ? "all that it needed" : `${m().watch.taken} of ${m().watch.count}${m().watch.given ? `, and ${m().watch.given!.taken} of ${m().watch.given!.watch.count} for the condition` : ""}. This is slot ${p.slot}`],
-          ["Who says it", "nobody. Every node reads the pool's price in the ledger's own state after each of those batches, and settles the market in the first batch where that is enough"],
-          ["Sets made", `${count(BigInt(m().sets))}, for ${sol(BigInt(m().sets) * BigInt(m().of.q))}`],
-          ...(m().outcome ? [["It came to", m().outcome!.number === null ? "nothing: its batches were not made in time, and each leg is paid an even part" : came(m(), m().outcome!.number!)] as [string, string]] : []),
+          ["Status", over() ? "Settled" : "Open", over() ? "quiet" : "good"],
+          ["Rule", asks(m(), m().watch)],
+          ...(m().watch.given ? [["Condition", `${asks(m(), m().watch.given!.watch)}. Otherwise the last leg receives the set price.`] as [string, string]] : []),
+          ...(m().outcome ? [["Outcome", m().outcome!.number === null ? "Deadline missed. Each leg gets an equal share." : came(m(), m().outcome!.number!)] as [string, string]] : []),
+          ["Current value", m().now === null ? "Unknown until settlement" : number(m(), m().now!)],
+          ["Observations", `${m().watch.taken} of ${m().watch.count}${m().watch.given ? `, plus ${m().watch.given!.taken} of ${m().watch.given!.watch.count} for the condition` : ""}`],
+          ["Price per set", sol(m().of.q)],
+          ["Sets outstanding", count(BigInt(m().sets))],
         ]} />
-        <Show when={!over()}><p class="standing">{left() === 0n ? "It ends with one of the next batches." : <>It ends after {some(Number(left()), "more batch", "more batches")}{early() ? ", or sooner if the price gets there" : ""}.</>} The network makes a batch when somebody sends something, so while nobody does, this market stands still. Anything you do here, such as making or giving back one set, takes it one batch on.</p></Show>
+        <Show when={!over()}><p class="fine">
+          {left() === 0n ? "Waiting for settlement." : <>Last observation in {some(Number(left()), "batch", "batches")}{early() ? ", sooner if the target is reached" : ""}. Batches advance with activity.</>}
+          {" "}<a href="#/docs/markets">How settlement works</a>
+        </p></Show>
       </Panel>
-      <Panel title="What one of each leg is paid" note={`Every row adds up to ${sol(m().of.q)}, the price of a set. That much is there from the start, so whoever is owed is paid.`}>
-        <Show when={!bad(table.latest)} fallback={<p class="empty">{bad(table.latest)}</p>}>
-          <div class="scroll"><table><thead><tr><th>At</th><For each={m().of.legs}>{l => <th class="n">{l}</th>}</For></tr></thead><tbody>
-            <Show when={m().outcome}>{o => <tr data-here><td>The outcome</td><For each={o().pays}>{x => <td class="n">{sol(x)}</td>}</For></tr>}</Show>
-            <For each={good(table.latest)?.pays}>{(row, i) => <tr><td>{came(m(), good(table.latest)!.at[i()]!)}</td><For each={row}>{x => <td class="n">{sol(x)}</td>}</For></tr>}</For></tbody></table></div>
+      <Panel title="Payout per leg" note={about(m())}>
+        <Show when={bad(table.latest)}>{e => <p class="outcome" data-is="failed" role="alert">
+          Could not load payout scenarios. {e()} <button type="button" class="text" disabled={table.loading} onClick={() => void retryPayouts()}>Try again</button>
+        </p>}</Show>
+        <Show when={table.loading && !table.latest && !over()}><p class="empty" role="status">Loading payouts…</p></Show>
+        <Show when={m().outcome || good(table.latest)}>
+          <div class="scroll"><table classList={{ stacks: m().of.legs.length > 2 }}>
+            <thead><tr><th>Outcome</th><For each={m().of.legs}>{l => <th class="n">{l}</th>}</For></tr></thead>
+            <tbody>
+              <Show when={m().outcome}>{o => <tr data-here>
+                <td data-name="Outcome">Actual</td><For each={o().pays}>{(x, i) => <td data-name={m().of.legs[i()]} class="n">{sol(x)}</td>}</For>
+              </tr>}</Show>
+              <For each={good(table.latest)?.pays}>{(row, i) => <tr>
+                <td data-name="Outcome">{came(m(), good(table.latest)!.at[i()]!)}</td><For each={row}>{(x, j) => <td data-name={m().of.legs[j()]} class="n">{sol(x)}</td>}</For>
+              </tr>}</For>
+            </tbody>
+          </table></div>
         </Show>
       </Panel>
     </div>
     <div class="stack">
       <Show when={m().of.hall && m().hall}><Trade chain={p.chain} session={p.session} of={m()} ready={p.ready} over={over()} done={() => void refetch()} /></Show>
-      <Show when={!over()}><Panel title="Make sets" note="You pay for whole sets and get one of every leg. Keep what you want of it and pay the rest on.">
+      <Show when={!over()}><Panel title="Make sets" note="Each set gives you one claim on every leg. Return a complete set for its original price, even after settlement.">
         <div class="form">
-          <Field name="How many sets" value={sets()} set={setSets} numeric />
+          <Field name="Number of sets" value={sets()} set={setSets} numeric />
           <Choice name="Pay from" of={[["open", "Your account"], ["note", "A private note"]]} value={from()} set={setFrom} />
           <p class="fine">{from() === "note" ? "Everybody sees that sets were made, and neither who paid nor who has the legs." : "Everybody sees that your account paid for sets, and not who has the legs."} The proof is made on this device.</p>
-          <Show when={many()}>{n => <p class="quote">It costs <b>{sol(n() * BigInt(m().of.q))}</b> and a fee of 0.000005 SOL. All legs of a set can be given back for the same at any time.</p>}</Show>
-          <Show when={p.ready || (from() === "note" && p.session.me())} fallback={<p class="empty">Get test money first.</p>}><Go of={make} name={short() ? "Not enough SOL" : "Make them"} busy="Proving on this device…" disabled={short()} /></Show>
+          <Show when={many()}>{n => <p class="quote">Total <b>{sol(n() * BigInt(m().of.q))}</b> plus a 0.000005 SOL fee.</p>}</Show>
+          <Show when={p.ready || (from() === "note" && p.session.me())} fallback={<p class="empty">Get test money first.</p>}><Go of={make} name={short() ? "Not enough SOL" : "Make sets"} busy="Proving on this device…" disabled={short()} /></Show>
         </div>
       </Panel></Show>
       <Panel title="Your claims" note="Only this wallet can read whose they are, until you redeem one.">
-        <Show when={p.session.me()} fallback={<p class="empty">Open a wallet to have claims.</p>}>
-          <Show when={!bad(mine.latest)} fallback={<p class="empty">{bad(mine.latest)}</p>}>
-            <Show when={legs().some(l => l.notes.length)} fallback={<p class="empty">{mine.loading ? "Looking through the notes…" : "You have none here."}</p>}>
+        <Show when={p.session.me()} fallback={<p class="empty"><a href="#/wallet">Open your wallet</a> to see your claims.</p>}>
+          <Show when={!bad(mine.latest)} fallback={<p class="outcome" data-is="failed" role="alert">{bad(mine.latest)} <button type="button" class="text" disabled={mine.loading} onClick={() => void refetch()}>Try again</button></p>}>
+            <Show when={legs().some(l => l.notes.length)} fallback={<p class="empty">{mine.loading ? "Looking through the notes…" : "No claims in this market."}</p>}>
               <ul class="log"><Rows each={legs().filter(l => l.notes.length)} by={l => String(l.leg)}>{l => <Leg session={p.session} of={m()} leg={l.leg} name={l.name} has={sum(l.notes)} most={most(l.notes)} reading={mine.loading || giveBack.state().is === "busy"} done={() => void refetch()} />}</Rows></ul>
               <Show when={!over()}><p class="fine">The ledger ends the market {left() === 0n ? "with one of the next batches" : `after ${some(Number(left()), "more batch", "more batches")}`}. Then you can redeem them here.</p></Show>
               <Show when={whole() > 0n}><div class="form"><Field name={`Give sets back, up to ${count(whole())}`} value={back()} set={setBack} numeric /><Go of={giveBack} name={`Give back for ${sol(m().of.q)} each`} busy="Proving on this device…" quiet /></div></Show>
@@ -228,29 +273,40 @@ function Trade(p: { chain: Chain; session: Session; of: ClaimMarket; ready: bool
   const mine = () => hall().ended.filter(d => d.owner === me());
   const say = () => {
     const got = localClaimQuote();
-    if (!got) return "Enter how many, and your limit.";
-    const each = got.candidateBundlePriceLamports;
-    return got.candidateFilledLots === 0n ? "With what is in the hall now, this order would get nothing."
-      : <>With what is in the hall now, {got.candidateFilledLots === many() ? "all" : `${got.candidateFilledLots} of ${many()}`} would {sell() ? "sell" : "be filled"} at <b>{sol(each)}</b> each ({got.quoteMs.toFixed(3)} ms local).</>;
+    if (!many()) return `Enter a quantity from 1 to ${hall().most}.`;
+    if (!at()) return `Enter a whole percentage from 1 to ${terms().levels - 1}.`;
+    if (!got) return "Quote unavailable.";
+    return got.candidateFilledLots === 0n ? "No fill at this limit with the current orders."
+      : <>Estimated fill <b>{count(got.candidateFilledLots)} of {count(many()!)}</b> at <b>{sol(got.candidateBundlePriceLamports)}</b> each</>;
   };
-  return <Panel title="Buy and sell legs" side={<Show when={!p.over}><small>batch {hall().batch}, closes at slot {hall().closes}</small></Show>}
-    note={`All orders of a batch meet at one price a leg, and the legs' prices add up to ${sol(p.of.of.q)}. What buyers of different legs pay together makes new sets, so a leg can be bought when nobody sells it.`}>
-    <Show when={!p.over} fallback={<p class="empty">The market has its outcome, and its legs are no longer traded.</p>}>
-      <div class="form">
+  return <Panel title={p.over ? "Final orders" : "Trade claims"} side={<Show when={!p.over}><small>Batch {hall().batch} closes at slot {hall().closes}</small></Show>}
+    note={p.over ? "Trading has closed." : `One price per leg clears the batch. The prices add up to ${sol(p.of.of.q)} per set.`}>
+    <Show when={!p.over}>
+      <div class="form" onInput={place.clear}>
         <Choice name="Side" of={[["buy", "Buy"], ["sell", "Sell"]]} value={sell() ? "sell" : "buy"} set={v => setSell(v === "sell")} />
-        <Choice name="What" of={runs().map(r => [r.join("-"), named(r)] as const)} value={what()} set={setWhat} />
-        <div class="pair"><Field name="How many" value={lots()} set={setLots} numeric /><Field name={sell() ? "At least, for each" : "At most, for each"} unit="% of a set" value={limit()} set={setLimit} numeric /></div>
+        <Show when={legs().length > 3} fallback={<Choice name="Legs" of={runs().map(r => [r.join("-"), named(r)] as const)} value={what()} set={setWhat} />}>
+          <label class="field">Legs
+            <select onChange={e => setWhat(e.currentTarget.value)}>
+              <For each={runs()}>{r => <option value={r.join("-")} selected={what() === r.join("-")}>{named(r)}</option>}</For>
+            </select>
+          </label>
+        </Show>
+        <div class="pair"><Field name="Quantity" value={lots()} set={setLots} numeric /><Field name={sell() ? "Minimum price each" : "Maximum price each"} unit="% of set" value={limit()} set={setLimit} numeric /></div>
         <Show when={!sell()}><Choice name="Pay from" of={[["open", "Your account"], ["note", "A private note"]]} value={note() ? "note" : "open"} set={v => setNote(v === "note")} /></Show>
-        <Show when={many() && at()}><p class="quote" role="status">{say()}</p>
-          <p class="fine">{sell() ? <>You get <b>{sol(at()! * level())}</b> or more for each that is sold. What is not comes back.</> : <>It costs at most <b>{sol(many()! * at()! * level())}</b> and a fee of 0.000005 SOL. What the prices leave comes back.</>}
-            {" "}<Show when={!sell() && at()! > 100n}>The price is never over a whole set's, so you have it for certain. Making sets costs as much and gives you the other legs too. </Show>Everybody sees the order and that it is this wallet's, and not {sell() ? "which notes it sells" : note() ? "which note paid" : "where the claims go after"}.</p></Show>
-        <Show when={p.ready || (noted() && me())} fallback={<p class="empty">Get test money first.</p>}><Go of={place} name="Place the order" busy={sell() || note() ? "Proving on this device…" : "Placing your order…"} /></Show>
+        <p class="quote" role="status">{say()}</p>
+        <Show when={many() && at()}><p class="fine">
+          {sell() ? <>Minimum <b>{sol(at()! * level())}</b> per fill. Collect unsold claims after clearing.</>
+            : <>Maximum <b>{sol(many()! * at()! * level())}</b> plus a 0.000005 SOL fee. Collect unused funds after clearing.</>}
+          <Show when={!sell() && at()! > 100n}> A whole set costs less than your limit and includes every leg.</Show>
+        </p></Show>
+        <p class="fine">Your order and wallet key are public. {sell() ? "The notes you sell stay private." : note() ? "Others cannot see which note paid." : "Who holds the resulting notes stays private."}</p>
+        <Show when={p.ready || (noted() && me())} fallback={<p class="empty">Get test money first.</p>}><Go of={place} name="Place the order" disabled={!many() || !at()} busy={sell() || note() ? "Proving on this device…" : "Placing your order…"} /></Show>
       </div>
     </Show>
     <Show when={hall().waiting.length}><h3>Waiting</h3><ul class="log"><For each={hall().waiting}>{w => <li><strong>{order(w)}</strong><span>{w.owner === me() ? "yours, " : ""}{p.over ? `goes back from slot ${w.late}` : `batch ${w.batch}`}</span></li>}</For></ul></Show>
     <Show when={mine().length}><h3>Yours to take out</h3><ul class="log"><Rows each={mine()} by={d => d.deposit}>{d => <Ended session={p.session} of={p.of} end={d} done={p.done} />}</Rows></ul></Show>
-    <Show when={hall().last}>{r => <><h3>Last prices, batch {r().batch}</h3><Facts of={legs().map((name, i) => [name, `${sol(r().prices[i] ?? "0")}, ${(Number(r().prices[i] ?? 0) * 100 / Number(p.of.of.q)).toFixed(0)}%`] as [string, string])} />
-      <p class="fine">{r().sets === "0" ? "No sets were made for it." : r().sets.startsWith("-") ? `${some(-Number(r().sets), "set")} went back to the market.` : `${some(Number(r().sets), "set")} made for it.`}</p></>}</Show>
+    <Show when={hall().last}>{r => <><h3>Last prices in <a href={"#/ledger/" + r().seq}>batch {r().batch}</a></h3><Facts of={legs().map((name, i) => [name, `${sol(r().prices[i] ?? "0")}, ${(Number(r().prices[i] ?? 0) * 100 / Number(p.of.of.q)).toFixed(0)}%`] as [string, string])} />
+      <p class="fine">{r().sets === "0" ? "No new sets in this batch." : r().sets.startsWith("-") ? `${some(-Number(r().sets), "set")} went back to the market.` : `${some(Number(r().sets), "set")} made for it.`}</p></>}</Show>
   </Panel>;
 }
 
@@ -275,6 +331,6 @@ function Leg(p: { session: Session; of: ClaimMarket; leg: number; name: string; 
   return <li><strong>{count(p.has)} of {p.name}</strong>
     <Show when={each() !== undefined}><span>{each() ? `worth ${sol(p.has * each()!)}` : "paid nothing"}</span>
       <Show when={each()}><Go of={redeem} name={`Redeem ${count(p.most)}`} busy="Proving on this device…" disabled={p.reading} /><p class="fine">Redeeming pays your account, so everybody sees that it held {count(p.most)} of {p.name}.</p></Show></Show>
-    <details><summary>Pay some of it on</summary><div class="form"><Field name="How many" value={amount()} set={setAmount} numeric /><Field name="Payment address" value={to()} set={setTo} area />
-      <Go of={pay} name="Pay it on" busy="Proving on this device…" quiet /><p class="fine">The ledger shows neither which leg it was, how many, nor to whom.</p></div></details></li>;
+    <details><summary>Send claims</summary><div class="form"><Field name="How many" value={amount()} set={setAmount} numeric /><Field name="Payment address" value={to()} set={setTo} area />
+      <Go of={pay} name="Send claims" busy="Proving on this device…" quiet /><p class="fine">The ledger shows neither which leg it was, how many, nor to whom.</p></div></details></li>;
 }

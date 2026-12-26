@@ -21,13 +21,13 @@ const WAYS: readonly (readonly [Way, string])[] = [["swap", "Swap"], ["limit", "
 /** Where Solana checks the proofs a public account pays into notes, and the pool takes the orders of notes alone. */
 const PROVED: typeof WAYS = [["swap", "Swap"], ["limit", "Limit"], ["add", "Add"], ["send", "Send"], ["receive", "Receive"]];
 
-export function Cash(p: { chain: Chain; session: Session; embedded?: boolean }) {
-  const { chain, session } = p, proved = () => chain.network()?.oneTime === true, [way, setWay] = createSignal<Way>("swap"), [eyes, setEyes] = createSignal<"mine" | "all">("mine");
+export function Cash(p: { chain: Chain; session: Session }) {
+  const { chain, session } = p, proved = () => chain.network()?.oneTime === true, [way, setWay] = createSignal<Way>(!proved() && !chain.network()?.flow ? "order" : "swap"), [eyes, setEyes] = createSignal<"mine" | "all">("mine");
   const pool = () => chain.state()?.pool, asset = () => chain.state()?.of?.asset ?? null;
   const live = createMemo(() => session.view()?.notes.filter(n => !n.spent) ?? []);
   const held = (native: boolean) => live().filter(n => (n.asset === "0") === native).reduce((s, n) => s + BigInt(n.amount), 0n);
   const shown = () => session.showing() && session.view() !== undefined;
-  const price = () => { const l = pool(); return l && BigInt(l.lamports) > 0n ? Number(l.tokens) / 1e6 / (Number(l.lamports) / 1e9) : undefined; };
+  const price = () => { const l = pool(); return l && BigInt(l.lamports) > 0n && BigInt(l.tokens) > 0n ? Number(l.tokens) / 1e6 / (Number(l.lamports) / 1e9) : undefined; };
   const show = doing(session.show);
   const test = doing(async () => { const e = await session.act(x => x.faucet()); if (!session.showing()) await session.show(); return e; });
   // The wallet in this page is this page. The extension shows its notes to no site that its user has not let see them.
@@ -35,16 +35,24 @@ export function Cash(p: { chain: Chain; session: Session; embedded?: boolean }) 
   const hand: Hand = { held: native => shown() ? held(native) : undefined, show, test, add: () => proved() ? () => setWay("add") : undefined };
   return <div class="stage">
     <div class="stage-head">
-      <Show when={shown() && live().length} fallback={<><Show when={p.embedded} fallback={<h1>Swap in private</h1>}><h2>Swap in private</h2></Show>
-        <p class="lead">Swap SOL and test dollars out of notes that only your wallet can read. It proves each swap on this device, and everybody else sees the batch's totals.</p></>}>
-        <Show when={p.embedded} fallback={<h1 class="balance-of">Private balance</h1>}><h2 class="balance-of">Private balance</h2></Show><p class="balance">{dial(held(true), 9)} <span>SOL</span> {dial(held(false), 6)} <span>{TOKEN}</span></p></Show>
+      <h1>{({ swap: "Swap", limit: "Limit order", order: "Public swap", receive: "Receive private notes", send: "Send to Solana", add: "Add private funds" })[way()]}</h1>
+      <Show when={shown() && live().length}>
+        <p class="balance-of">Private balance</p>
+        <p class="balance">{dial(held(true), 9)} <span>SOL</span> {dial(held(false), 6)} <span>{TOKEN}</span></p>
+      </Show>
       <Locked session={session} />
-      <Show when={bad(chain.light())}>{e => <p class="banner" role="alert">This page does not accept the node's last state: {e()}</p>}</Show>
+      <Show when={bad(chain.light())}>{e => <p class="banner" role="alert">Could not verify the latest state. {e()} <a href="#/node">Check node</a></p>}</Show>
     </div>
     <section class="card" aria-label="Trade and pay">
       <Tabs name="What to do" of={proved() ? PROVED : WAYS} value={way()} set={setWay} />
-      <Show when={pool() || way() === "receive" || way() === "send" || way() === "add"} fallback={<p class="empty">This network has no pool.</p>}>
+      <Show when={price() || way() === "receive" || way() === "send" || way() === "add"} fallback={<p class="empty">{pool() ? "This pool has no liquidity." : "This network has no pool."} <a href="#/markets">Browse markets</a></p>}>
         <Switch>
+          <Match when={!chain.network()?.flow && (way() === "swap" || way() === "limit")}>
+            <p class="empty">Private orders are unavailable on {chain.network()?.name}.</p>
+            <Show when={!proved()} fallback={<a href="#/node">Choose another node</a>}>
+              <button type="button" onClick={() => setWay("order")}>Use a public order</button>
+            </Show>
+          </Match>
           <Match when={way() === "swap"}><Trade chain={chain} session={session} hand={hand} is="swap" /></Match>
           <Match when={way() === "limit"}><Trade chain={chain} session={session} hand={hand} is="limit" /></Match>
           <Match when={way() === "order"}><Trade chain={chain} session={session} hand={hand} is="order" /></Match>
@@ -68,8 +76,8 @@ export function Cash(p: { chain: Chain; session: Session; embedded?: boolean }) 
         <Show when={session.trouble()}><p class="outcome" data-is="failed" role="alert">{session.trouble()}</p></Show>
       </Panel></Show>
       <Show when={session.elsewhere()}><p class="empty">The wallet is on another network.</p></Show>
-      <Show when={price()}>{x => <Panel title="The pool"><Facts of={[["Price", <>{x().toFixed(2)} {TOKEN} for one SOL</>], ["Holds", <>{dial(BigInt(pool()!.lamports), 9)} SOL and {dial(BigInt(pool()!.tokens), 6)} {TOKEN}</>]]} />
-        <Show when={chain.runs().markets}><p class="fine">Bundles of goods, a pool with ranges and order books are under <a href="#/markets">Markets</a>.</p></Show></Panel>}</Show>
+      <Show when={price()}>{x => <Panel title="SOL / tUSD pool" side={<a href="#/ledger/objects/pool">View in Explorer</a>}><Facts of={[["Spot price", <>1 SOL = {x().toFixed(2)} {TOKEN}</>], ["SOL reserve", sol(pool()!.lamports)], ["Token reserve", token(pool()!.tokens)]]} />
+        <Show when={chain.runs().markets}><p class="fine"><a href="#/markets/pool">Concentrated pool</a> or <a href="#/markets/book">order books</a></p></Show></Panel>}</Show>
       <Show when={chain.state()?.cleared}>{c => <LastClearing of={c()} />}</Show>
       <Activity session={session} />
     </div>
@@ -87,7 +95,7 @@ function Do(p: { session: Session; hand: Hand; needs?: boolean; children: JSX.El
   return <Switch fallback={p.children}>
     <Match when={p.session.opening()}><div class="go"><button type="button" class="primary" disabled>Reading your wallet…</button></div></Match>
     <Match when={!p.session.me()}><Go of={open} name="Open a wallet to start" busy="Making your keys…" quiet={p.session.waits()} />
-      <Show when={!p.session.hasExtension() && p.session.passkeys() !== "no"}><ByPasskey session={p.session} name={p.session.waits() ? "Open my wallet" : "Open a wallet with a passkey"} quiet={!p.session.waits()} then={from => p.session.start(from)} /></Show></Match>
+      <Show when={!p.session.hasExtension() && p.session.passkeys() !== "no"}><details open={p.session.waits()}><summary>Use a passkey</summary><ByPasskey session={p.session} name={p.session.waits() ? "Open my wallet" : "Open a wallet with a passkey"} quiet={!p.session.waits()} then={from => p.session.start(from)} /></details></Show></Match>
     <Match when={p.needs !== false && p.hand.held(true) === undefined}><Go of={p.hand.show} name="Show my balance" busy="Looking for your notes…" /></Match>
     <Match when={empty() && p.hand.add()}>{add => <div class="go"><button type="button" class="primary" onClick={() => add()()}>Add SOL first</button></div>}</Match>
     <Match when={empty()}><Go of={p.hand.test} name={`Get test SOL and ${TOKEN}`} busy="Paying them to you, a few seconds…" /></Match>
@@ -177,22 +185,22 @@ function Trade(p: { chain: Chain; session: Session; hand: Hand; is: "swap" | "li
   return <><div class="form" onInput={go.clear}>
     <div class="sums"><Sum name="You give" label="Give" of={gives()} value={amount()} set={setAmount} places={sell() ? 6 : 9} most={has()} has={has() === undefined ? undefined : dial(has()!, sell() ? 6 : 9) + " " + gives()} />
       <Turn turn={turn} />
-      <Show when={p.is === "limit"} fallback={<Sum name="You get" of={gets()} value={pays() === undefined ? "" : decimal(pays()!, sell() ? 9 : 6)} />}>
+      <Show when={p.is === "limit"} fallback={<Sum name="Estimated return" of={gets()} value={pays() === undefined ? "" : decimal(pays()!, sell() ? 9 : 6)} />}>
         <Sum name="You want at least" of={gets()} value={limit()} set={setLimit} has={pays() === undefined ? undefined : `The pool pays ${out(pays()!)} now`} /></Show></div>
+    <p class="fine">{open ? "Your order and account are public. The order must fill in the next batch." : <>Your wallet spends private notes. The sequencer can see your order, including the limit. <a href="#/docs/user-manual">Who can see what</a></>}</p>
     <Show when={orderError()}>{e => <p class="outcome" data-is="failed" role="alert">{e()}</p>}</Show>
     <Lines of={[
       rate() !== undefined && p.is !== "limit" && ["Price", `1 SOL = ${rate()!.toFixed(2)} ${TOKEN}`],
-      impact() !== undefined && p.is !== "limit" && ["Off the pool's price, with fees", `${impact()!.toFixed(2)}%`, impact()! > 5 ? "bad" : "quiet"],
-      p.is !== "limit" && ["You get at least", <>{least() === undefined ? "–" : out(least()!)} <button type="button" class="text" aria-expanded={setting()} onClick={() => setSetting(!setting())}>{slack() || "0"}% less</button></>],
+      impact() !== undefined && p.is !== "limit" && ["Price impact incl. fees", `${impact()!.toFixed(2)}%`, impact()! > 5 ? "bad" : "quiet"],
+      p.is !== "limit" && ["Minimum received", <>{least() === undefined ? "–" : out(least()!)} <button type="button" class="text" aria-expanded={setting()} onClick={() => setSetting(!setting())}>{slack() || "0"}% less</button></>],
       p.is === "limit" && ["Until the price comes", "your note stays yours, and you can take the offer back"]]} />
     <Show when={setting() && p.is !== "limit"}><div class="slack"><Choice name="Accept at most this much less" of={[["0.1", "0.1%"], ["0.5", "0.5%"], ["1", "1%"], ["3", "3%"]]} value={slack()} set={setSlack} /><Field name="Accept at most this much less" unit="%" value={slack()} set={setSlack} numeric /></div></Show>
-    <Show when={!open}><Show when={else_()} fallback={<p class="fine"><button type="button" class="text" onClick={() => setElse(true)}>Pay the result to somebody else</button></p>}>
+    <Show when={!open}><Show when={else_()} fallback={<p class="fine"><button type="button" class="text" onClick={() => setElse(true)}>Send proceeds to another wallet</button></p>}>
       <To session={p.session} of={to} name="Pay the result to" placeholder="@name, or their shielded address" /></Show></Show>
     <Show when={open} fallback={<Do session={p.session} hand={p.hand}><Go of={go} name={short() ? `Not enough ${gives()}` : p.is === "limit" ? "Leave the offer" : "Swap"} busy="Proving on this device…" disabled={short() || !!orderError()} /></Do>}>
       <Do session={p.session} hand={p.hand} needs={false}><Show when={account()} fallback={<p class="empty">An order in the open is made by your public account. <a href="#/markets">Open it with test money</a>, or <a href="#/crossing">bring SOL from Solana</a>.</p>}>
         <Go of={go} name={short() ? `Not enough ${gives()}` : "Place the order"} busy="Placing it…" disabled={short() || !!orderError()} /></Show></Do></Show>
-  </div>
-    <p class="fine">{open ? "Everybody sees this order and your public account. It is filled in the next batch or not at all." : "All swaps of a batch get one price. The nodes that make the batch see your offer, and everybody else sees the totals. An offer that a batch does not fill spends nothing and waits."}</p></>;
+  </div></>;
 }
 
 /** SOL of the public account into a private note. */

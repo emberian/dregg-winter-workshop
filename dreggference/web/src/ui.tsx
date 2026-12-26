@@ -63,26 +63,18 @@ export const Facts = (p: { of: readonly Fact[] }) => (
   </dl>
 );
 
-/** Dark LCD readout plates with phosphor tick flash when `value` changes. */
+/** Related readings with optional context below each value. */
 export function Plates(p: { children: JSX.Element; label?: string }) {
   return (
-    <div class="bn-plates" role="region" aria-label={p.label ?? "Instrument readouts"}>
+    <div class="bn-plates" role="region" aria-label={p.label ?? "Summary"}>
       {p.children}
     </div>
   );
 }
 
 export function Plate(p: { label: string; value: string; sub?: JSX.Element; state?: "ok" | "wait" | "down" }) {
-  const [tick, setTick] = createSignal<"" | "a" | "b">("");
-  createEffect(
-    on(
-      () => p.value,
-      () => setTick(prev => (prev === "a" ? "b" : "a")),
-      { defer: true },
-    ),
-  );
   return (
-    <div class="bn-plate" data-state={p.state} data-tick={tick() || undefined}>
+    <div class="bn-plate" data-state={p.state}>
       <span>{p.label}</span>
       <strong>{p.value}</strong>
       <Show when={p.sub !== undefined}>
@@ -103,16 +95,16 @@ export function Badge(p: { kind?: "live" | "ok" | "local" | "wait" | "browser" |
 /** CSP-safe SVG budget/reserve meter (`0..1` fill + optional floor tick). */
 export function Meter(p: { label: string; reading: string; fill: number; floor?: number; tone?: "ok" | "wait" | "bad" }) {
   const pct = () => Math.max(0, Math.min(100, p.fill * 100));
-  const color = () => (p.tone === "bad" ? "#d95c3f" : p.tone === "wait" ? "#e0922f" : "#229c7a");
+  const color = () => (p.tone === "bad" ? "var(--bad)" : p.tone === "wait" ? "var(--wait)" : "var(--good)");
   return (
     <div class="bn-meter">
       <span>{p.label}</span>
       <span>{p.reading}</span>
       <svg viewBox="0 0 100 9" preserveAspectRatio="none" aria-hidden="true">
-        <rect x="0" y="0" width="100" height="9" fill="#0d1c2a" opacity="0.24" />
+        <rect x="0" y="0" width="100" height="9" fill="var(--line)" />
         <rect x="0" y="0" width={pct()} height="9" fill={color()} rx="2" />
         <Show when={p.floor !== undefined}>
-          <rect x={Math.max(0, Math.min(99, (p.floor ?? 0) * 100))} y="0" width="1.4" height="9" fill="#ffcb5f" />
+          <rect x={Math.max(0, Math.min(99, (p.floor ?? 0) * 100))} y="0" width="1.4" height="9" fill="var(--ink)" />
         </Show>
       </svg>
     </div>
@@ -335,10 +327,10 @@ export function AgentIntentHook(p: {
   );
 }
 
-const done = (text: string) => navigator.clipboard.writeText(text);
+const done = async (text: string) => navigator.clipboard.writeText(text);
 /** Bytes or an address, cut to fit. A press copies all of it. */
 export function Copy(p: { text: string; head?: number; tail?: number; what: string }) {
-  const [copied, setCopied] = createSignal(false);
+  const [feedback, set] = createSignal("");
   return (
     <button
       type="button"
@@ -348,14 +340,17 @@ export function Copy(p: { text: string; head?: number; tail?: number; what: stri
       onClick={() =>
         void done(p.text).then(
           () => {
-            setCopied(true);
-            setTimeout(() => setCopied(false), 1200);
+            set("Copied");
+            setTimeout(() => set(""), 1200);
           },
-          () => {},
+          () => { set("Copy failed"); setTimeout(() => set(""), 1800); },
         )
       }
     >
-      {copied() ? "Copied" : short(p.text, p.head ?? 6, p.tail ?? 4)}
+      <span aria-live="polite">{feedback() || short(p.text, p.head ?? 6, p.tail ?? 4)}</span>
+      <svg aria-hidden="true" width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.3">
+        <rect x="5" y="5" width="9" height="9" rx="1.5" /><path d="M3 11H2V2h9v1" />
+      </svg>
     </button>
   );
 }
@@ -513,7 +508,7 @@ export function Sum(p: {
           fallback={
             <output aria-label={p.label ?? p.name}>
               <Show when={!p.coming} fallback={<span class="skeleton" aria-label="Quoting locally" />}>
-                {p.value || "0"}
+                {p.value || "–"}
               </Show>
             </output>
           }
