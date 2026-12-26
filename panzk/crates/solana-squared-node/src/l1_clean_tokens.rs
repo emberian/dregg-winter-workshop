@@ -34,8 +34,8 @@ fn next(env: &mut Env, l: &InMemoryLiteSvmL1, pre: &DeskState, slot: u64, bend: 
     assemble(env, pre, &public, &[], false).unwrap()
 }
 
-#[test]
-fn tokens_in_the_queue_go_back_and_the_queue_goes_on() {
+/// A vault beside a verifier, with nothing in its queue.
+fn opened() -> (tempfile::TempDir, crate::cli::GeneratedCluster, InMemoryLiteSvmL1) {
     let dir = tempfile::tempdir().unwrap();
     let mut made = generate_cluster_configs(&KeygenOptions {
         pool: false,
@@ -50,12 +50,63 @@ fn tokens_in_the_queue_go_back_and_the_queue_goes_on() {
         ..KeygenOptions::new(dir.path().join("net"))
     })
     .unwrap();
-    let m = &mut made.manifest;
-    let p = m.custody.as_mut().unwrap();
+    let p = made.manifest.custody.as_mut().unwrap();
     (p.batch_circuit, p.escape_circuit) = ([1; 32], [2; 32]);
-    let p = p.clone();
     // Nothing here calls the verifier, whose account has only to be a program's.
-    let l = bootstrap_l1_with_verifier(m, vault_program::LEAN, &made.keys_dir, Some(vault_program::LEAN)).unwrap();
+    let l = bootstrap_l1_with_verifier(&made.manifest, vault_program::LEAN, &made.keys_dir, Some(vault_program::LEAN)).unwrap();
+    (dir, made, l)
+}
+
+/// What a node says of the vault's clocks is what the program goes by: to the last slot of the wind time it gives nothing back, and in the next the first entry that goes back freezes it. The
+/// lease, which other vaults count before the wind time, is no part of it.
+#[test]
+fn past_the_wind_time_the_first_entry_that_goes_back_freezes_the_vault() {
+    let (_dir, made, l) = opened();
+    let (m, payer) = (&made.manifest, l.payer().unwrap().pubkey().to_bytes());
+    let force = m.custody.as_ref().unwrap().force_window;
+    let s = l.observe_vault().unwrap();
+    assert!(m.lease_slots > 0 && force > 0);
+    assert_eq!((s.freezes_after(), s.forced_after(), s.gives_back()), (Some(s.last_settled_slot + m.wind_slots), None, false));
+
+    l.enqueue(Kind::Deposit, WHO, 12_000_000, None, &[], None).unwrap();
+    let s = l.observe_vault().unwrap();
+    assert_eq!(s.forced_after(), Some(s.last_inbox_progress_slot + force));
+    let says = |s: &L1VaultSnapshot| {
+        let v = crate::core::vault_json(s, s.slot, None);
+        (v["force_slots_left"].as_u64(), v["wind_slots_left"].as_u64(), v["deposits_waiting"].as_u64())
+    };
+    let of = |at: u64| Some(at - s.slot);
+    assert_eq!(says(&s), (of(s.forced_after().unwrap()), of(s.freezes_after().unwrap()), Some(1)));
+
+    // The program itself is asked, and not only what this node thinks of it.
+    let give = || {
+        let accounts = vault::reclaim_unconsumed_sol_v3_accounts(l.vault_address, l.record(INBOX, 0).to_bytes(), payer);
+        l.send(&[l.ix(metas(accounts), vault::encode_reclaim_unconsumed_inbox_v3().to_vec())], &[l.payer().unwrap()], HEAVY_UNITS)
+    };
+    l.warp_slots(s.freezes_after().unwrap() - s.slot).unwrap();
+    let last = l.observe_vault().unwrap();
+    assert_eq!((says(&last), last.gives_back()), ((Some(0), Some(0), Some(1)), false));
+    assert!(give().is_err() && l.execute_action(&L1Action::WindOut).unwrap_err().contains("nobody may freeze"));
+    l.warp_slots(1).unwrap();
+    let late = l.observe_vault().unwrap();
+    assert!(late.gives_back() && !late.frozen);
+    l.execute_action(&L1Action::WindOut).unwrap();
+    let end = l.observe_vault().unwrap();
+    assert!(end.frozen && end.gives_back() && end.pending_deposits.is_empty());
+    assert_eq!((says(&end), l.head().unwrap().reserve), ((None, None, Some(0)), 0));
+    assert_eq!(l.execute_action(&L1Action::WindOut), Ok(0), "it is frozen");
+
+    // With nothing in the queue there is nothing to freeze it by but an account that leaves.
+    let (_dir, made, l) = opened();
+    l.warp_slots(made.manifest.wind_slots + 1).unwrap();
+    assert!(l.execute_action(&L1Action::WindOut).unwrap_err().contains("the first account that leaves"));
+}
+
+#[test]
+fn tokens_in_the_queue_go_back_and_the_queue_goes_on() {
+    let (_dir, made, l) = opened();
+    let m = &made.manifest;
+    let p = m.custody.clone().unwrap();
     let v = l.vault_address;
     let payer = l.payer().unwrap().pubkey().to_bytes();
     let tokens = |at: Address| u64_at(&l.account(&at.into()).unwrap().unwrap().data, 64).unwrap();
@@ -156,4 +207,26 @@ fn tokens_in_the_queue_go_back_and_the_queue_goes_on() {
     send(Kind::Deposit, WHO, 1_000_000, &[], None);
     let b = next(&mut env, &l, &a.after, 2, |_| ());
     assert_eq!((b.deposits.len(), b.after.ledger.vault, b.root_public_frame(&l, None).unwrap().batch), (1, 16_000_000, 1));
+}
+
+/// Who may replace a program is read of its data as Solana's loader writes it. What is not read is never "nobody".
+#[test]
+fn who_may_replace_a_program_is_said_or_is_not_known() {
+    let of = |tail: &[u8]| [&3u32.to_le_bytes()[..], &7u64.to_le_bytes(), tail].concat();
+    let up = super::super::UPGRADEABLE.to_bytes();
+    let asks = |loader: &Address, held: Option<&[u8]>| super::super::authority_of(loader, held);
+    assert_eq!(asks(&up, Some(&of(&[&[1][..], &WHO, &[0x7f; 9]].concat()))), Ok(Some(WHO.into())));
+    assert_eq!(asks(&up, Some(&of(&[0; 40]))), Ok(None));
+    assert_eq!(asks(&super::super::FINAL[1].to_bytes(), None), Ok(None));
+    for held in [None, Some(&of(&[1; 5])[..]), Some(&of(&[2; 40])[..]), Some(&[0; 60][..])] {
+        assert!(asks(&up, held).is_err(), "{held:?}");
+    }
+    assert!(asks(&WHO, Some(&of(&[0; 40]))).is_err(), "a loader that nobody here knows");
+
+    // The five of a network, asked on the L1 inside this process, whose loader has them as it likes: each has an answer that is one of the three.
+    let (_dir, made, l) = opened();
+    for b in crate::vault_program::beside(&made.manifest).unwrap() {
+        l.replaced_by(&b.id.into()).unwrap_or_else(|e| panic!("{}: {e}", b.so));
+    }
+    assert!(l.replaced_by(&WHO.into()).unwrap_err().contains("no program"));
 }

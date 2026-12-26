@@ -38,7 +38,7 @@ const REPOSITORY = "https://github.com/emberian/dregg-winter-workshop/blob/main/
 const PARTS = [
   ["Get started", ["README", "user-manual"]],
   ["Protocol", ["architecture", "privacy"]],
-  ["Run a network", ["localnet", "operating", "consensus", "provers", "ledgers", "following", "monitoring"]],
+  ["Run a network", ["localnet", "operating", "consensus", "provers", "ledgers", "following", "monitoring", "runbook", "key-handling", "upgrades", "mainnet-evaluation"]],
   ["Developer reference", ["solana-programs", "ethereum-orders", "replaceable-verifiers", "private-programs", "credentials", "trading", "markets", "http-api"]],
 ] as const;
 

@@ -884,6 +884,13 @@ impl Stock {
         here.chain(of(epoch)).take(n).chain(of(epoch + 1).take(n)).collect()
     }
 
+    /// How many tickets of `epoch` it can still give, of the slabs that there are: at none it gives no more until the members have registered another.
+    pub fn left(&self, t: &Tickets, epoch: u64) -> u64 {
+        let here = self.at.filter(|a| t.slab_of(a.0).is_some_and(|s| s.epoch == epoch && t.gives(s))).map_or(0, |a| u64::from(a.2 - a.1));
+        let runs = t.given(epoch).filter(|s| t.gives(s)).flat_map(|s| (self.taken_of(s.slab_id)..).map_while(|r| self.run(r, s.tickets)));
+        here + runs.map(|r| u64::from(r.1 - r.0) + 1).sum::<u64>()
+    }
+
     /// All that were taken, for a log that is written anew.
     pub fn taken(&self, t: &Tickets) -> Vec<(u32, u32, u32)> {
         self.runs.iter().flat_map(|(slab, n)| (0..*n).filter_map(|r| self.run(r, t.slab.tickets)).map(|r| (*slab, r.0, r.1))).collect()
@@ -1230,9 +1237,12 @@ mod tests {
         let t = t.with(vec![short.clone(), whole]).unwrap().unwrap();
         assert!(t.gives(&t.slab) && !t.gives(&short.slab) && t.gives(t.slab_of(2).unwrap()));
         assert_eq!(stock.ahead(&t, 0, 3), [(2, 0), (2, 1), (2, 2)]);
+        assert_eq!((stock.left(&t, 0), stock.left(&t, 1)), (8, 0), "what is left of the slab without a member is not counted");
         assert_eq!((next(&mut stock, &t, 10), next(&mut stock, &t, 11), stock.given(&t, 0)), ((2, 0), (2, 1), Some((2, 2))));
+        assert_eq!(stock.left(&t, 0), 6);
         let log: BTreeSet<Ticket> = stock.taken(&t).into_iter().flat_map(|(slab, a, b)| (a..=b).map(move |j| (slab, j))).collect();
         let again = Stock::after(Some(&t), (0, 1), &log);
+        assert_eq!(again.left(&t, 0), 0, "after a restart the run that was begun is given to nobody");
         assert!(again.wants(&t, 0).is_err() && again.given(&t, 0) == Some((2, 8)) && again.ahead(&t, 0, 3).is_empty());
         // What was sealed under the slab of three before is still theirs to open.
         let late = sealed(&t, &keys, (1, 5), b"before");

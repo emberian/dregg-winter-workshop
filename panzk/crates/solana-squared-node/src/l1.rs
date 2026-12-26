@@ -100,6 +100,9 @@ pub struct L1VaultSnapshot {
     /// The slot of L1 that a custody vault's last settlement was of. The next is of no earlier one.
     #[serde(default)]
     pub last_ref: u64,
+    /// So many slots after that anybody may settle a batch that takes an entry in. Zero: the vault is not the one beside a verifier, and has no such window.
+    #[serde(default)]
+    pub force_slots: u64,
     pub frozen: bool,
     pub reclaimed: u64,
     pub escaped: u64,
@@ -184,6 +187,26 @@ impl L1DepositWire {
     }
 }
 
+/// The loaders of Solana's programs: the first two never replace one, and the third does on the word of the authority in the program's data.
+const FINAL: [Pubkey; 2] = [Pubkey::from_str_const("BPFLoader1111111111111111111111111111111111"), Pubkey::from_str_const("BPFLoader2111111111111111111111111111111111")];
+const UPGRADEABLE: Pubkey = Pubkey::from_str_const("BPFLoaderUpgradeab1e11111111111111111111111");
+
+/// Who may replace a program that `loader` owns, by its program data. What this cannot read is an error, and never nobody.
+fn authority_of(loader: &Address, held: Option<&[u8]>) -> Result<Option<Pubkey>, String> {
+    if FINAL.iter().any(|l| l.to_bytes() == *loader) {
+        return Ok(None);
+    }
+    if *loader != UPGRADEABLE.to_bytes() {
+        return Err(format!("its loader {} is not one that this program knows, so who may replace it is not known", Pubkey::new_from_array(*loader)));
+    }
+    // The tag of program data, the slot of the last deployment, and then the authority if there is one.
+    match held.and_then(|d| d.strip_prefix(&3u32.to_le_bytes())).and_then(|d| d.get(8..41)) {
+        Some([0, ..]) => Ok(None),
+        Some([1, key @ ..]) => Ok(Some(Pubkey::new_from_array(key.try_into().expect("32 bytes")))),
+        _ => Err("its program data does not read".into()),
+    }
+}
+
 impl L1VaultSnapshot {
     /// The numbers of the batches in `settled`.
     pub fn kept(&self) -> std::ops::Range<u64> {
@@ -193,6 +216,23 @@ impl L1VaultSnapshot {
     /// Whether L1 settled another batch than `p` promises, and still has its digest.
     pub fn breaks(&self, p: &Preconf) -> bool {
         self.kept().contains(&p.seq) && self.settled[(p.seq - self.kept().start) as usize] != p.digest
+    }
+
+    /// The last slot in which nobody may freeze the vault, however it goes on without a batch; none where nobody ever may. The vault beside a verifier counts the wind time from its last batch
+    /// (Lean `Clean.checkFrozenOrPastWind`), and every other one the lease and then the wind time (`Vault.windOut`).
+    pub fn freezes_after(&self) -> Option<u64> {
+        let lease = if self.force_slots == 0 { self.lease_slots } else { 0 };
+        (self.wind_slots != 0).then(|| self.last_settled_slot.saturating_add(lease).saturating_add(self.wind_slots))
+    }
+
+    /// Whether an entry that no batch took can be had back now. The vault beside a verifier has no instruction that only freezes it: the first entry or account that leaves it past its time does.
+    pub fn gives_back(&self) -> bool {
+        self.frozen || self.force_slots != 0 && self.freezes_after().is_some_and(|at| self.slot > at)
+    }
+
+    /// The last slot in which only the committee's word settles a batch, where entries wait and the vault has such a window.
+    pub fn forced_after(&self) -> Option<u64> {
+        (self.force_slots != 0 && !self.frozen && self.inbox < self.deposits_total_count).then(|| self.last_inbox_progress_slot.saturating_add(self.force_slots))
     }
 
     /// How many slots the oldest entry from number `inbox` on has waited by the slot `now`, which is less than nothing for one that is counted from a later slot; none where nothing waits.
@@ -1312,6 +1352,16 @@ impl<R: L1Rpc> VaultClient<R> {
         if frozen { Err("the vault is frozen".into()) } else { Ok(()) }
     }
 
+    /// Whose signature replaces the program at `id`: `None` is nobody's, for good.
+    pub(crate) fn replaced_by(&self, id: &Pubkey) -> Result<Option<Pubkey>, String> {
+        let a = self.account(id)?.filter(|a| a.executable).ok_or_else(|| format!("there is no program at {id}"))?;
+        let held = match a.data.strip_prefix(&2u32.to_le_bytes()).and_then(|at| <[u8; 32]>::try_from(at).ok()) {
+            Some(at) if a.owner == UPGRADEABLE.to_bytes() => self.account(&Pubkey::new_from_array(at))?.map(|p| p.data),
+            _ => None,
+        };
+        authority_of(&a.owner, held.as_deref()).map_err(|e| format!("{id}: {e}"))
+    }
+
     fn vault_data(&self) -> Result<Vec<u8>, String> {
         self.of_vault(self.account(&self.vault())?)
     }
@@ -2058,6 +2108,7 @@ impl<R: L1Rpc> L1Adapter for VaultClient<R> {
             last_settled_slot: word(vault::V_SETTLED)?,
             last_inbox_progress_slot: word(vault::V_SETTLED)?,
             last_ref: 0,
+            force_slots: 0,
             frozen,
             reclaimed: word(vault::V_RECLAIMED)?,
             escaped: word(vault::V_ESCAPED)?,
@@ -2103,6 +2154,7 @@ impl<R: L1Rpc> L1Adapter for VaultClient<R> {
                 }
                 L1Action::SettlePending => return self.settle_pending(),
                 L1Action::Tidy => return self.tidy_inbox(),
+                L1Action::WindOut => return self.wind_out(),
                 L1Action::Slash { .. } | L1Action::SettleTrustlessProof { .. }
                     | L1Action::SettleExternal { .. } | L1Action::SettleReceipt { .. } | L1Action::EscapeFrozen { .. } => {}
                 #[cfg(feature = "last-proof")]

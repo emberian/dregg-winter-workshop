@@ -1,5 +1,7 @@
 # Monitoring and recovery
 
+What to do when one of these goes off is in the [Runbook](runbook.md).
+
 ## Ask a network
 
 ```sh
@@ -40,7 +42,10 @@ Every name begins with `solana_squared_` and has the label `role`.
 | `ready` | 0 |
 | `vault_solvent` | 0. Stop and find out why before anything else |
 | `vault_queue_slots_left` | below half of the vault's window, which is its lease: the sequencer takes what waits by then, whatever its purse has. At zero the next batch does not settle by itself any more, and settles under a root with the batch that took that deposit in, if that is among the next 64: see that there are provers. A vault that has no key of roots settles nothing any more |
-| `vault_wind_slots_left` | below a few days. At zero anybody may freeze the vault for good |
+| `vault_deposits_waiting` | it stays above zero for longer than your batches take |
+| `vault_force_slots_left` | below half of the force window, which `keygen` makes as long as the lease. Only the vault beside a verifier has it, and only while entries wait. At zero a proof settles without the committee's word |
+| `vault_wind_slots_left` | below a few days. At zero anybody may freeze the vault for good. The vault beside a verifier counts its wind time from the last batch, and every other one the lease before it |
+| `batches_certified_unsettled` | it grows. Every node has it, so it still speaks when whoever makes the batches is down |
 | `batches_unsettled` | it grows. Solana takes batches slower than they are made |
 | `batch_standing_milliseconds` | above 180,000. `standing` in `/status` names the batch and says what it waits for |
 | `queue_entry_held_back` | it is there at all. A deposit or a message on Solana waits, and so does all after it |
@@ -51,9 +56,30 @@ Every name begins with `solana_squared_` and has the label `role`.
 | `certified_seq` | it stands still while `requests_waiting` is above zero. The committee has no quorum |
 | `headroom_lamports` | near zero. The bond covers no more promises, and receipts come without one |
 | `vault_operator_convicted`, `equivocation_seen` | 1 |
+| `faults_open` | above zero for more than some minutes: the watchtower holds two signatures of one staker, and Solana has not taken the stake for them. See `last_refusal` and the watchtower's purse |
+| `tickets_left` | near zero: the members have not registered their next slab, and soon no envelope can be sealed |
+| `flow_reserve_lamports`, `flow_reserve_tokens` | they fall over days. Private orders' crossings fill and draw on them |
+| `till_owed_lamports` | it grows while `payer_lamports` is high: payments to provers fail |
+| `till_unsettled_proofs`, `till_log_frames` | the first grows with `batches_unsettled`. The second is cut when more than half of it is about settled proofs, and grows without end only if that fails |
 | `alarms_total` | it rises. The label `kind` says what the node found: the table below |
 | `payer_lamports` | near what a day of batches costs (below). This account pays for the transactions, and lends Solana the account of each check. A sequencer is not ready under 20,000,000 |
 | `wal_bytes` | the disk is filling |
+
+### What to be woken by
+
+These are goals to start from, and not measured ones. Set your own after a [rehearsal](rehearsal.md) with your machines.
+
+| Goal | As a rule |
+|---|---|
+| Every node is ready | `solana_squared_ready == 0` for 5 minutes |
+| The vault holds what it owes | `solana_squared_vault_solvent == 0`, at once |
+| Batches settle | `solana_squared_batch_standing_milliseconds > 600000` |
+| No entry of the queue waits for half of its window | `vault_queue_slots_left` below half of `lease_slots` |
+| The end is far | `solana_squared_vault_wind_slots_left < 1512000`, a week at 0.4 seconds a slot |
+| Nobody signs twice | `increase(solana_squared_alarms_total{kind=~"two_seals|two_blocks|two_statements|equivocation|broken_preconf"}[1h]) > 0` |
+| Settling is paid for | `solana_squared_payer_lamports < 100000000` |
+
+A metric that a node has nothing to say of is left out, and an alert on a missing one is another rule: `absent(solana_squared_ready{role="sequencer"})`. A node starts its count of alarms anew when it restarts. Scrape `/metrics` on the private network, a few times a minute: each asks the node's state machine.
 
 An alarm is also a line `ALARM <kind>: …` in the node's log, and `alarms` in `/status` has the last sixteen and how many of each kind there were since the process began.
 
@@ -73,6 +99,7 @@ An alarm is also a line `ALARM <kind>: …` in the node's log, and `alarms` in `
 | `batch_not_voted` | a member | Where there are many producers: it does not vote for a block whose batch has a set of orders or an envelope that it would not open. Another producer's block takes the number |
 | `flow_not_paid` | a producer | Another producer said how the private orders of a locked batch are paid, and they are not by that. It asks the others again |
 | `committee_bad_opening` | a sequencer or producer | What a member gave for a locked batch counts for nothing: no signature of the batch's inputs with it, another member's share, or keys of other tickets |
+| `settlement_not_signed` | a member of a custody network | It has not signed what a batch settles as, and `detail` says why. See whether it has [its one-time keys and their record](key-handling.md#what-a-key-must-never-be-without) |
 | `hand_over` | a member | It could not sign the next committee's entry. Nothing settles after this epoch until a quorum has |
 | `epoch_over` | a member | It has handed over, and its secrets are gone. This is as it should be |
 | `producer` | a producer | A slot it won made no block, or a tick failed |
@@ -158,7 +185,7 @@ solana-squared claim    --manifest network.toml --payer-key <key> --seq <batch>
 solana-squared escape   --manifest network.toml --payer-key <key> --address <account>
 ```
 
-* `wind-out` freezes the vault. Anybody may, once the lease and the wind time are over, and the watchtower does. It cannot be undone.
+* `wind-out` freezes the vault. Anybody may, once the lease and the wind time are over, and the watchtower does. It cannot be undone. The vault beside a verifier counts the wind time alone, and has no instruction that only freezes it: there `wind-out` gives the oldest entry back that no batch took, which freezes the vault with it, and `reclaim` does the same.
 * `reclaim` gives back the entries that no batch took, all of them or one with `--index`.
 * A stake comes out with `unstake` and `release`, [as from a live vault](consensus.md). `stake` does not work any more.
 * `claim` pays what a settled batch paid out.

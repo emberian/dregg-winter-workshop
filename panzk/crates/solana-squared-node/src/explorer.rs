@@ -326,7 +326,7 @@ impl Index {
             let due = d.since + s.window;
             json!({ "index": d.index, "lamports": d.lamports().to_string(), "mint": d.is_token().then(|| bs58::encode(d.mint).into_string()), "tokens": d.is_token().then(|| d.amount.to_string()), "decimals": d.decimals, "to": d.to_hex.get(..64), "back": bs58::encode(d.back_pubkey).into_string(), "what": e.map(|e| &e.what), "signature": e.map(|e| &e.signature), "slot": e.map(|e| e.slot), "at": e.and_then(|e| e.at), "due_slot": due })
         }).collect();
-        let freezes = (s.wind_slots != 0 && !s.frozen).then(|| s.last_settled_slot + s.lease_slots + s.wind_slots);
+        let freezes = s.freezes_after().filter(|_| !s.frozen);
         json!({
             "read": true, "vault": m.vault, "program": m.program, "settles_by": m.by, "room": m.room,
             "slot": s.slot, "slot_ms": self.slot_ms(), "at": self.time_of(s.slot, None), "state": hex::encode(&s.state), "next_batch": s.seq, "last_batch": s.settled.last().map(hex::encode),

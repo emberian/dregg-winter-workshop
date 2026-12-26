@@ -19,6 +19,10 @@ Solana² is a validity rollup on Solana, built so that rollups can settle inside
 | Run a ledger of your own inside a network | [Ledgers inside ledgers](ledgers.md) |
 | Keep a network's data yourself, and leave it without its operator | [Follow a network from outside](following.md) |
 | Watch a network, and get it back after a fault | [Monitoring and recovery](monitoring.md) |
+| Know what to do when something fails, step by step | [Operator's runbook](runbook.md) |
+| Know which keys there are, where each belongs and how to move or lose one | [Keys](key-handling.md) |
+| Change a binary, a committee, a circuit or a program | [Upgrades](upgrades.md) |
+| Judge whether it is fit to hold value | [Mainnet evaluation](mainnet-evaluation.md) |
 | Read or call Solana² from a Solana program | [Solana programs](solana-programs.md) |
 | Sell ETH for SOL here without a bridge | [Orders from Ethereum](ethereum-orders.md) |
 | Replace a verifier by a proof | [Replaceable verifiers](replaceable-verifiers.md) |

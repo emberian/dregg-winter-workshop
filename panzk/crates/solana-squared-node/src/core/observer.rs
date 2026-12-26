@@ -4,7 +4,7 @@
 use std::collections::BTreeMap;
 use std::path::Path;
 
-use dsig_solana_wire::bridge_vault::{ANCHOR_SEAL_BYTES, abandoned};
+use dsig_solana_wire::bridge_vault::ANCHOR_SEAL_BYTES;
 use dsig_solana_wire::finality::AnchorSeal;
 use dsig_solana_wire::samasika::{Block as SignedBlock, Preconf};
 
@@ -371,6 +371,8 @@ impl Tower {
     pub(super) fn status(&self) -> Value {
         json!({
             "promises": self.seen.len(), "equivocation": self.equivocation.is_some(), "broken_promise": self.broken,
+            // Double signatures that L1 takes a stake for, and has not taken it yet as far as this node sees.
+            "faults_open": self.faults.values().filter(|f| !f.over).count(),
         })
     }
 
@@ -440,7 +442,7 @@ impl Tower {
             out.push(NodeEffect::SubmitL1(a));
             return Ok(out);
         }
-        if !l1.frozen && abandoned(l1.last_settled_slot, l1.lease_slots, l1.wind_slots, now) && self.wound.is_none_or(|at| now > at + 16) {
+        if !l1.frozen && l1.freezes_after().is_some_and(|at| now > at) && self.wound.is_none_or(|at| now > at + 16) {
             self.wound = Some(now);
             out.push(NodeEffect::SubmitL1(L1Action::WindOut));
             out.push(alert("wind_out", format!("no batch since slot {}", l1.last_settled_slot)));

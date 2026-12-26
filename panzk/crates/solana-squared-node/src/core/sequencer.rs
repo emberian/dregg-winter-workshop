@@ -1064,6 +1064,8 @@ impl Sequencer {
             "next_seq": next, "next_slot": self.head.ledger.slot + 1 + (next - self.head.seq), "reservation_seq": next + 1,
             "tickets": self.last.as_ref().filter(|_| self.flight.is_none()).map(|l| l.0.next.iter().map(|r| hex::encode(r.payer)).collect::<Vec<_>>()),
             "settlements_signed": self.behind.iter().filter(|(_, q)| q.settles.is_some()).map(|(seq, q)| json!({ "seq": seq, "members": q.words.len(), "enough": self.approval(c, *seq).is_some() })).collect::<Vec<_>>(),
+            // Single-use tickets that this node can still give in the epoch that runs, of the slabs that the members have registered.
+            "tickets_left": c.tickets.as_ref().map(|t| self.stock.left(t, c.env.shares.epoch_of(next))),
             "round": self.flight.as_ref().map(|f| f.p.round), "unsettled": self.behind.len(), "waiting": self.queue.len(), "standing": self.standing(c),
             "unprovable": json!({ "count": self.unprovable, "held_back": self.held_back.as_ref().map(|u| json!({ "seq": u.seq, "entry": u.entry, "for_ms": c.now_ms.saturating_sub(u.since_ms), "why": u.why })) }),
             "slot_orders": c.slots.as_ref().filter(|_| self.open_round(c)).map(|s| json!({
@@ -2027,8 +2029,8 @@ impl Sequencer {
         let Some(d) = &self.draft else { return false };
         let some = !d.is_empty() || !self.reservations.is_empty() || !self.blind.is_empty() || c.gifts_for(&self.head).next().is_some() || self.restocks(c);
         let quiet = c.l1.as_ref().is_some_and(|l| {
-            let half = l.lease_slots.saturating_add(l.wind_slots) / 2;
-            l.wind_slots != 0 && self.behind.is_empty() && l.seq == self.head.seq && c.l1_slot >= l.last_settled_slot.saturating_add(half)
+            let half = l.freezes_after().map(|at| l.last_settled_slot + (at - l.last_settled_slot) / 2);
+            half.is_some_and(|at| c.l1_slot >= at) && self.behind.is_empty() && l.seq == self.head.seq
         });
         let holders = self.last.as_ref().map_or(0, |l| l.0.next.len());
         let paid = self.purse.as_ref().is_some_and(|p| p.pays(d.items()));

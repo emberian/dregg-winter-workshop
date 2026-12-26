@@ -16,6 +16,9 @@ fn metas<const N: usize>(a: [V3AccountMeta; N]) -> Vec<AccountMeta> {
     a.map(|m| AccountMeta { pubkey: m.pubkey.into(), is_signer: m.is_signer, is_writable: m.is_writable }).into()
 }
 
+/// Entries that are tried, at most, to find one that goes back and freezes the vault.
+const FREEZE_TRIES: usize = 16;
+
 /// Program addresses and circuit names for a proof network. A circuit name is
 /// the 32 bytes the verifier writes at offset 8, before domain separation.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -831,6 +834,26 @@ impl<R: L1Rpc> VaultClient<R> {
         self.send(&[ix], &[self.payer()?], CALL_UNITS)
     }
 
+    /// Freeze the vault once its wind time is over. It has no instruction that does only that: the first entry or account to leave does it. So an entry that no batch took goes back to whoever
+    /// paid it in, and the vault is frozen with it. One that cannot go back, whose owner has closed the account that it goes to, stands in nobody's way.
+    pub(super) fn wind_out(&self) -> Result<u64, String> {
+        let h = self.head()?;
+        if h.frozen {
+            return Ok(0);
+        }
+        if !h.can_wind_out() {
+            return Err(format!("nobody may freeze the vault up to slot {}, and it is {}", h.last_settle.saturating_add(h.wind), h.slot));
+        }
+        let mut why = "no entry waits in the vault's queue: the first account that leaves by a proof of the last state freezes it".to_string();
+        for seq in (h.consumed..h.total).take(FREEZE_TRIES) {
+            match self.reclaim(seq, None) {
+                Ok(units) => return Ok(units),
+                Err(e) => why = format!("entry {seq} does not go back: {e}"),
+            }
+        }
+        Err(why)
+    }
+
     pub fn reclaim(&self, seq: u64, destination: Option<Address>) -> Result<u64, String> {
         let h = self.head()?;
         if !h.can_wind_out() || !(h.consumed..h.total).contains(&seq) {
@@ -1210,6 +1233,7 @@ impl<R: L1Rpc> VaultClient<R> {
                 last_settled_slot: h.last_settle,
                 last_inbox_progress_slot: h.last_inbox_progress_slot,
                 last_ref: h.last_ref,
+                force_slots: h.force,
                 frozen: h.frozen,
                 reclaimed: 0,
                 escaped: 0,

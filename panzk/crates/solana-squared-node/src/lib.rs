@@ -10,7 +10,7 @@
 //! * [`l1`]: the vault on Solana, over JSON-RPC or in this process; [`l1_proof`]: its check of a proof, here; [`prove`]: provers outside the network, and [`till`]: what they are paid;
 //! * [`vault_program`]: the program that the vault runs on, Lean's where that is enough;
 //! * [`purse`]: what the operator settles for nothing;
-//! * [`config`], [`cli`], [`deploy`]: configurations, keys, networks on one machine, `systemd` units; [`ops`]: what an operator does by hand;
+//! * [`config`], [`cli`], [`deploy`]: configurations, keys, networks on one machine, `systemd` units; [`ops`]: what an operator does by hand; [`keys`]: which keys there are, and whether each is as it has to be;
 //! * [`markets`]: a pool with concentrated liquidity, order books, and a hall where orders on baskets of goods meet;
 //! * [`front`]: what strangers reach of a network, and the web app; [`faucet`]: test lamports for them;
 //! * [`chains`]: the chains beside its ledger that a network follows, [`chain_heads`]: what makes a block of one final, and [`chain_relayer`]: who brings that;
@@ -61,6 +61,7 @@ pub mod quorum_seat;
 pub mod inclusion;
 pub mod inputs;
 pub mod journey;
+pub mod keys;
 pub mod keystore;
 pub mod l1;
 mod l1_snapshot;

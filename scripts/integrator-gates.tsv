@@ -530,7 +530,7 @@ webgpu	dsig-binfield	lib	-	pcs::code_device::tests	light	-	-
 ssq33-routed-spends	panzk-zkvm	lib	-	solana_squared::routed_nullifiers solana_squared::shielded_amm::tests	light	-	--nocapture
 ssq-doctor	solana-squared-node	lib	-	ops::doctor::tests	light	-	--nocapture
 ssq-doctor	solana-squared-node	test:doctor	-	doctor_checks_the_deployment	light	-	--nocapture
-ssq-node	solana-squared-node	lib	-	l1::tests deploy::tests cli::tests ops::tests config::profile_tests health::tests net::tests inputs::flow_admission prove::tests	light	-	--nocapture
+ssq-node	solana-squared-node	lib	-	l1::tests deploy::tests cli::tests ops::tests keys::tests config::profile_tests health::tests net::tests inputs::flow_admission prove::tests	light	-	--nocapture
 ssq-node	solana-squared-node	lib	-	net::tests::success_envelopes_preserve_the_wire_values	light	-	--exact
 ssq-node	solana-squared-node	test:multi_node_e2e	-	nine_processes a_dead_committee a_counter_crosses faults:: outside:: terms::	heavy	-	--nocapture --test-threads=1
 ssq-node	solana-squared-node	lib	-	book::tests core::sequencer:: core::bodies::tests core::committee::tests core::shelf::tests core::finals::tests core::producers::tests core::observer::tests wal::tests purse::tests terms::tests	light	-	--nocapture

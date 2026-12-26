@@ -5,3 +5,5 @@ response_bound|peek_resistant
 billing_cap|stats_cap
 # A variable of a formula in the Manual's appendix D:
 minor_j
+# What a rehearsal writes into its results
+memory\.tsv

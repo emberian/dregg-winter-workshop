@@ -41,7 +41,7 @@ This page describes a fresh proof network on Solana Devnet. Before applying it t
 
 Read the next unconsumed record and the vault header together. The settled prefix can only grow, with `consumed_seq <= consumed_to <= inbox_seq`. The proof's reference slot must satisfy `last_l1_ref_slot <= l1_ref_slot <= Clock.slot`. With a tail still waiting, the next entry imposes `l1_ref_slot < next.posted_slot + lag_slots`. This comparison uses the batch reference slot. An old entry limits reference time until it is taken, so an outage alone cannot make catch-up impossible. Include old entries in order before advancing that clock.
 
-Permissionless self-proposal opens strictly after `last_settle_slot + force_window`. Only a batch that consumes at least one new record can then use a zero proved committee root. All other proof and prefix checks still apply. Strictly after `last_settle_slot + wind_slots`, a successful reclaim or escape latches a permanent freeze. Monitor actual slots and leave time to prove and land the batch.
+Permissionless self-proposal opens strictly after `last_inbox_progress_slot + force_window`, which counts from the last settlement that took an entry in or left none, so a committee that goes on settling and leaves the queue does not put it off. Only a batch that consumes at least one new record can then use a zero proved committee root. All other proof and prefix checks still apply. Strictly after `last_settle_slot + wind_slots`, a successful reclaim or escape latches a permanent freeze. `solana-squared vault` has these slots, and [the metrics](monitoring.md#what-to-watch) how far each is. Leave time to prove and land the batch.
 
 **Commit-with-Vote** is the zero-stall opening protocol. Each vote commits to opening material bound to the vault, sequence, inputs root and data-availability root. Escrowed shares let a quorum open the selected batch without waiting for another round of releases from the same voters. A quorum, data availability, proof generation and L1 confirmation still take time. Verify support in the running producers before relying on that latency.
 
@@ -117,7 +117,7 @@ solana-squared flow-ceremony join --relay 10.0.0.1:7040 --attempt genesis-1 \
   --network network.toml --identity keys/committee-2.ed25519.key --out-dir first
 ```
 
-Compare the printed digest across operators through an independent channel. Only on agreement, install the resulting `first/network.toml` on every host at the configured `network_manifest`. Each operator installs just its own `first/keys/committee-2.flow.key` at its `flow_secret_file` with mode 0600. Keep `flow.public` and the agreed `flow.digest` for the next epoch. With keys already on the hosts, leave `KEYS_DIR` unset for rollout. If any step fails, keep the previous configuration and restart with a new attempt and output directory.
+Compare the printed digest across operators through an independent channel. Only on agreement, install the resulting `network.toml` in the directory `first` on every host at the configured `network_manifest`. Each operator installs just its own `first/keys/committee-2.flow.key` at its `flow_secret_file` with mode 0600. Keep `flow.public` and the agreed `flow.digest` for the next epoch. With keys already on the hosts, leave `KEYS_DIR` unset for rollout. If any step fails, keep the previous configuration and restart with a new attempt and output directory.
 
 ### Reshare to the next committee
 

@@ -44,6 +44,11 @@ pub enum Ops {
         #[arg(long)]
         offline: bool,
     },
+    /// The keys of a deployment: what each can do, and whether its file and what has to be with it are as they have to be.
+    Keys {
+        #[command(subcommand)]
+        what: crate::keys::KeysCmd,
+    },
     /// Whether the nodes of a network, or the one at a URL, can do their work, and how they stand. Fails when one cannot.
     Status {
         #[arg(long, required_unless_present = "url", conflicts_with = "url")]
@@ -73,7 +78,7 @@ pub enum Ops {
         #[arg(long)]
         out: PathBuf,
     },
-    /// The vault as L1 has it now.
+    /// The vault as L1 has it now, and who may replace each of its programs.
     Vault {
         #[arg(long)]
         manifest: PathBuf,
@@ -291,6 +296,7 @@ fn report(found: &[(Found, String)]) -> Result<(), String> {
 pub fn run(ops: Ops) -> Result<(), String> {
     match ops {
         Ops::Check { config, offline } => report(&check(&config, offline)),
+        Ops::Keys { what } => crate::keys::run(&what),
         Ops::Status { manifest, url, json } => status(manifest.as_deref(), url, json),
         Ops::Watch(o) => crate::watch::run(&o),
         Ops::Wal { dir, records } => {
@@ -309,16 +315,18 @@ pub fn run(ops: Ops) -> Result<(), String> {
         }
         Ops::Vault { manifest } => {
             let m = NetworkManifest::load(manifest)?;
-            let s = SolanaRpcL1Client::from_manifest(&m, None, None)?.observe_vault()?;
+            let l1 = SolanaRpcL1Client::from_manifest(&m, None, None)?;
+            let s = l1.observe_vault()?;
             let waiting: u64 = s.pending_deposits.iter().map(|d| d.lamports()).sum();
             print_json(&json!({
                 "vault": Pubkey::new_from_array(m.vault_address()?).to_string(), "slot": s.slot, "next_batch": s.seq, "state_hex": hex::encode(&s.state),
                 "trail_hex": hex::encode(s.trail), "frozen": s.frozen, "lamports": s.vault_lamports, "rent": s.rent_exempt_minimum,
                 "staked": s.staked, "operator": Pubkey::new_from_array(m.operator_pubkey()?).to_string(), "bonded": s.bonded, "unbonding": s.unbonding, "released_at": (s.unbonding != 0).then_some(s.release_slot),
                 "convicted": s.convicted,
-                "last_settled_slot": s.last_settled_slot, "may_be_frozen_after": (s.wind_slots != 0).then(|| s.last_settled_slot.saturating_add(s.lease_slots).saturating_add(s.wind_slots)),
+                "last_settled_slot": s.last_settled_slot, "may_be_frozen_after": s.freezes_after(),
+                "last_inbox_progress_slot": (s.force_slots != 0).then_some(s.last_inbox_progress_slot), "anybody_may_settle_after": s.forced_after(),
                 "entries": s.deposits_total_count, "entries_taken_in": s.inbox, "entries_waiting": s.pending_deposits.len(), "lamports_waiting": waiting,
-                "escaped": s.escaped, "reclaimed": s.reclaimed,
+                "escaped": s.escaped, "reclaimed": s.reclaimed, "programs": programs(&m, &l1)?,
             }))
         }
         Ops::Submit { manifest, action } => {
@@ -377,6 +385,24 @@ pub fn run(ops: Ops) -> Result<(), String> {
     }
 }
 
+/// The programs that the network's money goes by, and whose word replaces each: whoever that is can change every rule of it.
+fn programs<R: L1Rpc>(m: &NetworkManifest, l1: &VaultClient<R>) -> Result<Vec<Value>, String> {
+    let mut all = vec![("vault", m.program_id()?)];
+    all.extend(crate::vault_program::beside(m)?.iter().map(|b| (b.name(), b.id)));
+    if m.custody.is_none() {
+        all.extend(m.trampoline_program_id()?.map(|id| ("trampoline", id)));
+        let shown = m.genesis_pool.as_ref().filter(|p| p.shown_to_l1);
+        all.extend(shown.map(|p| decode_hex_exact("exit_verifier_hex", &p.exit_verifier_hex)).transpose()?.map(|id| ("private notes' verifier", id)));
+    }
+    Ok(all.into_iter().map(|(name, id)| {
+        let id = Pubkey::new_from_array(id);
+        match l1.replaced_by(&id) {
+            Ok(by) => json!({ "program": name, "address": id.to_string(), "replaced_by": by.map_or("nobody".to_string(), |k| k.to_string()) }),
+            Err(e) => json!({ "program": name, "address": id.to_string(), "replaced_by": null, "why": e }),
+        }
+    }).collect())
+}
+
 fn print_json(v: &Value) -> Result<(), String> {
     println!("{}", serde_json::to_string_pretty(v).map_err(|e| e.to_string())?);
     Ok(())
@@ -413,7 +439,7 @@ pub enum Found {
 }
 
 impl Found {
-    fn word(self) -> &'static str {
+    pub(crate) fn word(self) -> &'static str {
         match self {
             Found::Good => "ok",
             Found::Odd => "warn",
@@ -451,6 +477,15 @@ pub fn check(config: &Path, offline: bool) -> Vec<(Found, String)> {
     }
     let mut say = |r: Result<String, String>| out.push(r.map_or_else(|e| (Found::Bad, e), |s| (Found::Good, s)));
     say(keys(&c, &m));
+    // What `keys inspect` finds beside that: a key without the record of what it signed, a secret whose epoch is over.
+    match crate::keys::of_node(&c, &m) {
+        Err(e) => say(Err(e)),
+        Ok(rows) => {
+            let said: BTreeSet<String> = out.iter().map(|f| f.1.clone()).collect();
+            out.extend(rows.into_iter().flat_map(|r| r.found).filter(|f| f.0 == Found::Bad && !said.contains(&f.1)));
+        }
+    }
+    let mut say = |r: Result<String, String>| out.push(r.map_or_else(|e| (Found::Bad, e), |s| (Found::Good, s)));
     say(c.can_write(&m).map(|()| "it can write where it has to".into()));
     say(log(&c));
     let addr = c.bind_addr.parse::<SocketAddr>().map_err(|_| format!("bind_addr {:?} is not <ip>:<port>", c.bind_addr));
@@ -498,14 +533,7 @@ fn keys(c: &RoleConfig, m: &NetworkManifest) -> Result<String, String> {
     let files: Vec<&PathBuf> = [c.secret_key_file.as_ref(), c.payer_key_file.as_ref(), seed, c.onion_key_file.as_ref()].into_iter().flatten().collect();
     for f in &files {
         load_secret_32(f)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt as _;
-            let mode = std::fs::metadata(f).map_err(|e| format!("{}: {e}", f.display()))?.permissions().mode() & 0o777;
-            if mode & 0o077 != 0 {
-                return Err(format!("{} can be read by others (mode {mode:o}): chmod 600", f.display()));
-            }
-        }
+        crate::keys::is_private(f)?;
     }
     let is = |want: [u8; 32], whose: &str| {
         let f = c.secret_key_file.as_ref().ok_or(format!("secret_key_file is missing: {whose} key"))?;
@@ -961,7 +989,7 @@ pub(crate) fn release<R: L1Rpc>(l1: &VaultClient<R>, who: &[u8; 32]) -> Result<S
 fn reclaim(by: &Payer, only: Option<u64>) -> Result<(), String> {
     let (_, l1) = by.open()?;
     let s = l1.observe_vault()?;
-    if !s.frozen {
+    if !s.gives_back() {
         return Err("the vault is not frozen: the next batches take its queue in".into());
     }
     let waiting: Vec<_> = s.pending_deposits.iter().filter(|d| only.is_none_or(|i| i == d.index)).collect();

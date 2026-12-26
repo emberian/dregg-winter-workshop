@@ -1047,6 +1047,8 @@ pub(crate) struct Server {
     ws: broadcast::Sender<WsEvent>,
     l1: Arc<L1Watch>,
     alarms: Arc<Alarms>,
+    /// What provers outside have earned, where the node pays them.
+    earned: Option<Arc<crate::till::Standing>>,
     stop: watch::Receiver<bool>,
     names: Arc<Desk>,
     local_names: Option<Arc<crate::names_desk::v2::Local>>,
@@ -1134,6 +1136,7 @@ impl Server {
             RpcResponse::Ok(mut v) => {
                 v["l1"] = self.l1.to_json();
                 v["alarms"] = self.alarms.to_json();
+                v["till"] = self.earned.as_ref().map_or(Value::Null, |t| t.to_json());
                 v["unix_us"] = json!(crate::peers::now());
                 Ok(v)
             }
@@ -2283,9 +2286,11 @@ async fn start_daemon(
     let (keys_tx, keys_rx) = std_mpsc::channel::<Box<KeyJob>>();
     let (slabs_tx, slabs_rx) = std_mpsc::channel::<Box<KeyJob>>();
     let (checks_tx, checks_rx) = std_mpsc::channel::<(u64, Checks)>();
+    let mut earned = None;
     let (recorder, payments) = if (provers.any || !provers.keys.is_empty()) && cfg.prover_lamports > 0 {
         let till = crate::till::Till::open(&cfg.wal_dir.join("provers"))?;
         let (mut writer, wake) = till.recorder(cfg.prover_lamports);
+        earned = Some(till.standing());
         writer.roots = manifest.custody.is_none() && manifest.execution.takes_roots();
         (Some(writer), Some((till, wake)))
     } else {
@@ -2498,7 +2503,7 @@ async fn start_daemon(
     let proofs = Arc::new(Proofs::new(cfg.wal_dir.join("pieces")));
     let issuer = credentials.clone();
     let shown = serde_json::to_vec(&Success { ok: manifest.for_strangers() }).map_err(|e| e.to_string())?;
-    let server = Arc::new(Server { heard, door: MemberDoor::default(), role, me, vault: manifest.vault_address()?, token: cfg.auth_token, outside: cfg.outside, known, provers, profile: manifest.profile.clone(), sequencers, manifest: shown, layers: manifest.layers_url.clone(), explorer: manifest.explorer_url.clone(), http, core: core_tx.clone(), ws, l1: l1_watch, alarms, stop: stopping.clone(), names: Arc::default(), local_names, private_from: cfg.private_names_from, proofs, studio, credentials, relay: Default::default(), solana: Arc::new(L1Desk::new(manifest.clone(), witness)) });
+    let server = Arc::new(Server { heard, door: MemberDoor::default(), role, me, vault: manifest.vault_address()?, token: cfg.auth_token, outside: cfg.outside, known, provers, profile: manifest.profile.clone(), sequencers, manifest: shown, layers: manifest.layers_url.clone(), explorer: manifest.explorer_url.clone(), http, core: core_tx.clone(), ws, l1: l1_watch, alarms, earned, stop: stopping.clone(), names: Arc::default(), local_names, private_from: cfg.private_names_from, proofs, studio, credentials, relay: Default::default(), solana: Arc::new(L1Desk::new(manifest.clone(), witness)) });
     if let Some((listener, key)) = onion {
         tasks.spawn(crate::onion::serve(listener, key, server.clone(), stopping.clone()));
     }

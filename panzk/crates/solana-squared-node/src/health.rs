@@ -209,12 +209,16 @@ const METRICS: &[(&str, bool, &str, &str)] = &[
     ("vault_staked", false, "All that is staked, in the token's smallest unit", "/vault/staked"),
     ("vault_operator_convicted", false, "1 when the operator's stake was taken for a fault", "/vault/convicted"),
     ("vault_queue_slots_left", false, "Slots until no batch settles that leaves the oldest entry of L1's queue behind; absent when none waits", "/vault/queue_slots_left"),
+    ("vault_force_slots_left", false, "Slots until anybody's proof settles a batch that takes L1's queue in, without the committee; absent when none waits or the vault has no such window", "/vault/force_slots_left"),
     ("vault_wind_slots_left", false, "Slots until anybody may freeze the vault", "/vault/wind_slots_left"),
     ("vault_bonded", false, "The operator's bond, in the token's smallest unit", "/vault/bonded"),
     ("vault_held_lamports", false, "Lamports in the vault beyond its rent", "/vault/held_lamports"),
     ("vault_owed_lamports", false, "Lamports of the settled ledger and of the entries that wait", "/vault/owed_lamports"),
     ("vault_solvent", false, "1 when the vault holds what it owes", "/vault/solvent"),
     ("certified_seq", false, "Newest certified batch the node has checked", "/certified_seq"),
+    ("batches_certified_unsettled", false, "Batches that a quorum certified, as far as the node has them, and L1 has not settled", "/certified_unsettled"),
+    ("flow_reserve_lamports", false, "Lamports that private orders' crossings left in the shielded account beyond its notes, and draw on", "/flow_reserve/lamports"),
+    ("flow_reserve_tokens", false, "The same of the pool's token, in its smallest unit", "/flow_reserve/tokens"),
     ("wal_records", false, "Records in the write-ahead log since it was last cut", "/wal_records"),
     ("wal_bytes", false, "Size of the write-ahead log", "/wal_bytes"),
     ("next_seq", false, "Number of the batch that takes what is sent now", "/next_seq"),
@@ -223,11 +227,16 @@ const METRICS: &[(&str, bool, &str, &str)] = &[
     ("batch_stuck", false, "1 when a locked batch cannot be proved, and nothing goes on", "/standing/stuck"),
     ("batches_unprovable_total", true, "Drafts that could not be proved, and were made again without what spoiled them", "/unprovable/count"),
     ("queue_entry_held_back", false, "Entry of L1's queue with which no batch can be proved; absent when there is none", "/unprovable/held_back/entry"),
+    ("tickets_left", false, "Single-use tickets that this node can still give in the epoch that runs", "/tickets_left"),
+    ("till_unsettled_proofs", false, "Proofs of provers outside that are taken and whose batches L1 has not settled, with the batches whose fees wait to be shared", "/till/unsettled_proofs"),
+    ("till_log_frames", false, "Frames in the log of what provers outside have made", "/till/log_frames"),
+    ("till_owed_lamports", false, "Lamports earned by provers outside and not paid yet", "/till/owed_lamports"),
     ("requests_waiting", false, "Requests that wait for the next batch", "/waiting"),
     ("promised_lamports", false, "Lamports promised and not settled", "/promised_lamports"),
     ("headroom_lamports", false, "Lamports the bond still covers promises of", "/headroom_lamports"),
     ("load_bps", false, "Share of the bond that is at risk, in basis points", "/load_bps"),
     ("headers_signed", false, "Headers this member has signed", "/headers_signed"),
+    ("faults_open", false, "Double signatures the watchtower holds for which L1 has not taken the stake yet", "/faults_open"),
     ("equivocation_seen", false, "1 when the watchtower holds two promises of one number", "/equivocation"),
 ];
 
@@ -347,6 +356,19 @@ mod tests {
             assert!(m.lines().any(|l| l == line), "{line} in\n{m}");
         }
         assert!(!m.contains("certified_seq"));
+        // What an operator of a vault beside a verifier is woken by. What is null in the status is no line at all.
+        let s = json!({
+            "vault": { "deposits_waiting": 2, "force_slots_left": 90, "wind_slots_left": 6_400_000 }, "certified_unsettled": 3, "unsettled": 4, "tickets_left": 512, "faults_open": 1,
+            "till": { "unsettled_proofs": 5, "log_frames": 9, "owed_lamports": "70000" }, "flow_reserve": { "lamports": "11", "tokens": "12" }, "alarms": { "counts": { "two_seals": 1 } },
+        });
+        let m = metrics(RoleKind::Sequencer, &[], &s);
+        for line in ["vault_deposits_waiting{role=\"sequencer\"} 2", "vault_force_slots_left{role=\"sequencer\"} 90", "vault_wind_slots_left{role=\"sequencer\"} 6400000", "batches_certified_unsettled{role=\"sequencer\"} 3",
+            "batches_unsettled{role=\"sequencer\"} 4", "tickets_left{role=\"sequencer\"} 512", "faults_open{role=\"sequencer\"} 1", "till_unsettled_proofs{role=\"sequencer\"} 5", "till_log_frames{role=\"sequencer\"} 9",
+            "till_owed_lamports{role=\"sequencer\"} 70000", "flow_reserve_lamports{role=\"sequencer\"} 11", "flow_reserve_tokens{role=\"sequencer\"} 12", "alarms_total{role=\"sequencer\",kind=\"two_seals\"} 1"] {
+            assert!(m.lines().any(|l| l.strip_prefix("solana_squared_") == Some(line)), "{line} in\n{m}");
+        }
+        let quiet = metrics(RoleKind::Watchtower, &[], &json!({ "vault": { "force_slots_left": null }, "till": null }));
+        assert!(!quiet.contains("force_slots") && !quiet.contains("till_"));
         let names: std::collections::BTreeSet<_> = METRICS.iter().map(|m| m.0).collect();
         assert_eq!(names.len(), METRICS.len());
     }

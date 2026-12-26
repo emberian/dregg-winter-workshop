@@ -47,7 +47,11 @@ impl Closed {
     }
 
     fn name(now: &Handoff) -> String {
-        format!("{}-{}", hex::encode(now.instance), now.epoch)
+        Self::named(&now.instance, now.epoch)
+    }
+
+    fn named(instance: &[u8; 32], epoch: u64) -> String {
+        format!("{}-{epoch}", hex::encode(instance))
     }
 
     /// The entry that the member closed the epoch of `now` with. What a stop left of the epoch's `seed` is gone after this.
@@ -73,7 +77,12 @@ impl Closed {
 /// Whether a member whose own directory is `dir` still needs the seed that its configuration names: that of the first epoch, whose roster is `first`. It needs none once it has given its word that this epoch
 /// is over, or knows the entry after it by a quorum's signatures. It only looks, so the node may be running.
 pub fn needs_seed(dir: &Path, first: &Handoff) -> bool {
-    !dir.join("closed").join(Closed::name(first)).exists() && !crate::terms::has_steps(&dir.join(crate::terms::DIR))
+    !is_closed(dir, &first.instance, first.epoch) && !crate::terms::has_steps(&dir.join(crate::terms::DIR))
+}
+
+/// Whether the member whose own directory is `dir` has given its word that `epoch` of the vault `instance` is over. It only looks.
+pub fn is_closed(dir: &Path, instance: &[u8; 32], epoch: u64) -> bool {
+    dir.join("closed").join(Closed::named(instance, epoch)).exists()
 }
 
 /// What a vault on L1 has: its committee, how many batches have settled, and which ([`dsig_solana_wire::bridge_vault::trail`]).

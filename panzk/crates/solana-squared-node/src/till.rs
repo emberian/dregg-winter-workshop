@@ -21,6 +21,7 @@
 use std::collections::BTreeMap;
 use std::ops::Bound;
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender};
 use std::time::{Duration, Instant};
@@ -97,6 +98,21 @@ pub struct Till {
     after: Option<Address>,
 }
 
+/// How the till stands, for the node's status: it is read without waiting for a write to the disk.
+#[derive(Default)]
+pub struct Standing {
+    waiting: AtomicU64,
+    frames: AtomicU64,
+    owed: AtomicU64,
+}
+
+impl Standing {
+    pub fn to_json(&self) -> serde_json::Value {
+        let n = |x: &AtomicU64| x.load(Ordering::Relaxed);
+        serde_json::json!({ "unsettled_proofs": n(&self.waiting), "log_frames": n(&self.frames), "owed_lamports": n(&self.owed).to_string() })
+    }
+}
+
 /// Shared only while reading or committing local state. Payment RPCs never
 /// hold this lock, so a slow submission cannot delay the next proof.
 struct Journal {
@@ -105,6 +121,7 @@ struct Journal {
     of: BTreeMap<Address, Account>,
     made: Attribution,
     failed: bool,
+    standing: Arc<Standing>,
 }
 
 /// The sequencer writes through this handle before replying to the prover.
@@ -203,7 +220,7 @@ impl Till {
             of.insert(who, a);
         }
         let (log, frames) = records.log(MADE, &FRAMES).map_err(disk)?;
-        let mut journal = Journal { records, log, of, made: Attribution::default(), failed: false };
+        let mut journal = Journal { records, log, of, made: Attribution::default(), failed: false, standing: Arc::default() };
         match made.as_deref() {
             Some(before) if before != LOGGED => {
                 // This disk is from before there was a log. A stop may have come between that record and the accounts; one in here leaves the record, and this is done again.
@@ -226,7 +243,12 @@ impl Till {
                 }
             }
         }
+        journal.stands();
         Ok(Till { journal: Arc::new(Mutex::new(journal)), sent, looked: None, most: AT_ONCE, after: None })
+    }
+
+    pub fn standing(&self) -> Arc<Standing> {
+        self.journal.lock().expect("prover journal").standing.clone()
     }
 
     pub(crate) fn recorder(&self, price: u64) -> (Recorder, Receiver<()>) {
@@ -239,7 +261,14 @@ impl Journal {
     fn has(&mut self, who: Address, a: Account) -> Result<(), String> {
         self.records.put(&hex::encode(who), &[a.earned.to_le_bytes(), a.paid.to_le_bytes()].concat()).map_err(disk)?;
         self.of.insert(who, a);
+        self.stands();
         Ok(())
+    }
+
+    fn stands(&self) {
+        let owed = self.of.values().fold(0u64, |n, a| n.saturating_add(a.owed()));
+        let says = [(&self.standing.waiting, self.made.len() as u64), (&self.standing.frames, self.log.frames()), (&self.standing.owed, owed)];
+        says.into_iter().for_each(|(at, n)| at.store(n, Ordering::Relaxed));
     }
 
     fn account(&self, who: &Address) -> Account {
@@ -279,6 +308,7 @@ impl Journal {
             self.anew()?;
         }
         self.failed = false;
+        self.stands();
         Ok(())
     }
 
@@ -441,7 +471,11 @@ mod tests {
         // No worker is running. Read the file through the framing check,
         // independently of the in-memory attribution.
         assert_eq!(on_disk(dir.path()), [(Event::Proved { task, by: Some(who.key) }, vec![])]);
+        let standing = t.standing();
+        let says = |waiting: u64, frames: u64, owed: &str| assert_eq!(standing.to_json(), serde_json::json!({ "unsettled_proofs": waiting, "log_frames": frames, "owed_lamports": owed }));
+        says(1, 1, "0");
         writer.record(Event::Settled { next: 1 }, None).unwrap();
+        says(0, 2, "17");
         assert_eq!(on_disk(dir.path())[1], (Event::Settled { next: 1 }, vec![(who.key, 17)]));
         drop((writer, t));
         assert_eq!(Till::open(dir.path()).unwrap().owes(&who.key), 17);

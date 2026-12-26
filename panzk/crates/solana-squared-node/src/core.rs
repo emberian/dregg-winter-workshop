@@ -516,7 +516,9 @@ pub(crate) fn vault_json(l: &L1VaultSnapshot, now: u64, settled: Option<&Ledger>
     let left = |at: u64| at.saturating_sub(now);
     json!({
         "seq": l.seq, "inbox": l.inbox, "deposits_waiting": l.pending_deposits.len(), "frozen": l.frozen, "staked": l.staked, "bonded": l.bonded, "convicted": l.convicted,
-        "wind_slots_left": (l.wind_slots != 0 && !l.frozen).then(|| left(l.last_settled_slot.saturating_add(l.lease_slots).saturating_add(l.wind_slots))),
+        "wind_slots_left": l.freezes_after().filter(|_| !l.frozen).map(left),
+        // At zero anybody's proof settles a batch that takes the oldest entry in, without the committee's word.
+        "force_slots_left": l.forced_after().map(left),
         // At zero no batch settles that leaves the oldest entry behind.
         "queue_slots_left": l.waited(l.inbox, now).filter(|_| !l.frozen).map(|w| (l.window as i64 - w).max(0)),
         "held_lamports": held.to_string(), "owed_lamports": owed.map(|o| o.to_string()), "solvent": owed.map(|o| held >= o),
@@ -2401,6 +2403,10 @@ impl NodeCore {
         let c = &self.common;
         let mut v = json!({
             "role": self.role.as_str(), "build": crate::BUILD, "peer": self.peer_id, "epoch": c.terms.as_ref().map_or(c.com.roster.epoch, |t| t.last().epoch), "next_entry_signed_by": c.terms.as_ref().map(Terms::signers), "epoch_ends": c.terms.as_ref().map(|t| c.env.shares.numbers(t.last().epoch).end), "certified_seq": c.views.last_key_value().map(|v| *v.0),
+            // Batches that a quorum certified, as far as this node has them, and L1 has not settled: every node says it, also when who makes the batches is down.
+            "certified_unsettled": c.views.last_key_value().zip(c.l1.as_ref()).map(|(v, l)| (*v.0 + 1).saturating_sub(l.seq)),
+            // What the crossings of private orders have put into the shielded account beyond its notes, and draw on.
+            "flow_reserve": c.state().notes.as_ref().map(|n| n.reserve()).map(|[lamports, tokens]| json!({ "lamports": lamports.to_string(), "tokens": tokens.to_string() })),
             "l1_seq": c.l1.as_ref().map(|l| l.seq), "l1_slot": c.l1_slot, "wal_records": self.wal.next_seq(), "wal_bytes": self.wal.bytes(),
             "chain": c.chain.as_ref().map(|k| {
                 let (s, slot) = (k.tip().summary, k.slot(c.l1_slot));

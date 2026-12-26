@@ -73,7 +73,7 @@ What a node answers. A wallet asks a light client, which answers reads itself an
 | `profile`, `l1_proofs` | The security profile that the network was made with, and of the proofs that Solana checks the room, the target and the rate of the code (`log_inv_rate` 4 is a rate of 1/16) |
 | `certified_seq` | The newest certified batch it has checked |
 | `l1_seq`, `l1_slot` | The batch that Solana settles next, and the newest slot seen |
-| `vault` | `seq`, `inbox`, `deposits_waiting`, `frozen`, `staked`, `bonded`, `convicted`, `wind_slots_left`, `queue_slots_left`, `held_lamports`, `owed_lamports`, `solvent` |
+| `vault` | `seq`, `inbox`, `deposits_waiting`, `frozen`, `staked`, `bonded`, `convicted`, `wind_slots_left`, `queue_slots_left`, `force_slots_left`, `held_lamports`, `owed_lamports`, `solvent` |
 | `shows_settled` | Whether it has the last settled state |
 | `notes_whole` | Whether it has the notes of every batch up to its state. `recordsWhole` in `/state` says the same to a wallet |
 | `chain`, `final_blocks` | With many producers: length, slot, epoch, density, tip, and how many blocks are final |

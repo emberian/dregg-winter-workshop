@@ -1,0 +1,92 @@
+# Keys
+
+Every key of a deployment, what whoever has it can do, where it belongs, and what to do when it is lost or taken.
+
+```sh
+solana-squared keys inspect --config <dir>/committee-0.toml     # one node: its keys, and what it keeps of them
+solana-squared keys inspect --dir <dir>                         # all that keygen wrote
+solana-squared keys inspect --dir <dir> --json
+```
+
+`keys inspect` reads and changes nothing, prints public keys and no secret, and fails when something is not as it has to be: a file that others can read, a key that has come without the record of what it signed, a secret whose epoch is over and that is still there. Run it before a node's first start on any machine, and after every hand-over. `check` has the same findings.
+
+## Three rules
+
+1. **A key that signs is on one machine.** The directory with what it signed goes with it. A copy that is older than the last signature is worse than none.
+2. **What is erased must have no copy.** No backup, no snapshot of the disk, no image of the virtual machine.
+3. **A key that replaces a program is on no machine that runs.** It can change every rule that the others are held to.
+
+## Cold keys
+
+| Key | What it can do | Keep it |
+|---|---|---|
+| The programs' upgrade authority. No file of `keygen` | Replace the vault's program, and so take everything | A multisig, or give it up: [who may replace the programs](upgrades.md#who-may-replace-the-programs). The staging script leaves it with the *funder's* key |
+| `authority.key` | Opens the vault and its stake pool. The vault's address is made of it. Afterwards no instruction asks for it, so it cannot freeze, pay or change anything | Offline. There is nothing to rotate |
+| `program.key`, `stake.key`, `trampoline.key`, `decider.key`, `escape.key`, `crossing.key`, `verifier.key` | The address of a program, for its first deployment | Offline once deployed. They do not replace a program |
+| `dregg-mint.key` | The address of the bond's token, when it is made. `bootstrap` closes the supply | Offline |
+| The funder's key | Pays for everything at the beginning | Offline, and with no authority left on it |
+
+## Hot keys
+
+| Key | What whoever has it can do | If it is taken |
+|---|---|---|
+| `operator.key`, `producer-<i>.key` | Sign blocks and promises, and **take the whole stake out to an account of their own** | Send `unstake` at once. The thief can too, so it is a race. The network has no way to give a producer another key |
+| `committee-<i>.ed25519.key` | Sign headers that Solana takes, seal inputs, give the seat away. In a network of producers it is the same key as the producer's, and `keys inspect` says so | One sequencer: `seat give` to a new key at once. It counts in one to two epochs |
+| `committee-<i>.master.key` | Vote and open sealed orders in the first epoch | Hand over. Erased when the epoch ends. In a network of many producers there is no hand-over yet, so it stays, and is as precious as the key above |
+| `epoch-secrets/<n>` in the node's directory | The same for epoch *n*. The node makes them itself | The same |
+| `committee-<i>.step.key` | A member's one-time keys, which sign each settlement of the vault beside a verifier together with the batch's header | The vault goes to every member's next key at the end of an epoch, which the same secret makes. So a new secret is a new seat |
+| `committee-<i>.flow.key` | One share of the key that private orders are encrypted to, **in every epoch**. It is not erased, and a hand-over does not change it. Members can [deal new shares among themselves](operating.md#reshare-to-the-next-committee), and the key that orders are encrypted to stays | With as many shares of one deal as open a sum, all private orders to that key can be read, earlier and later ones, also after a new deal. The mend is a new key, and so a new network |
+| `payer.key`, `prover-<i>.key`, `finder.key` | Spend what is on them | Fill a new key and name it in `payer_key_file`. Keep on them what days of settling cost, and no more |
+| `faucet.key`, `house.key`, `issuer.key` | Give away what the test network gives away | Not for a network with value |
+| `relay-first.key`, `relay-second.key`, `onion.key` | One alone: nothing. Both relays': who asks what | [Relays](runbook.md#relays) |
+| `auth_token` in each node's file | Speak for any of your nodes at `POST /peer` | Set another in every file and restart. Only your own machines have it |
+
+**Custody by tiers is half there.** `stake.so` keeps apart who pays for a bond and has it back, and whose signatures it answers for, and `bond_for` in the node's library makes such a bond, with both signing. No command does yet: `keygen`, `bootstrap` and `stake` use one key for both. So the key on a producer's machine is its whole stake, and an operator with a hardware wallet cannot put it to use there.
+
+## What a key must never be without
+
+| State | Where | What a copy costs |
+|---|---|---|
+| Votes, seals, promises, signed headers (`SignsOnce`) | `node.wal` in the node's directory | A second signature for one number. The bond, where the stake program holds it |
+| Which tickets' keys were given, and to whom each ticket is leased (`GgmTicketRelease`, `GgmTicketOwners`) | the same log | A ticket's key given for a second envelope: somebody's sealed order is read |
+| Which private orders were opened, under which number (`FlowOrdersOpened`) | the same log | Two sums with one order apart: that order is read |
+| What a producer's slot key drew and signed | `blocks` in the node's directory | Two blocks for one slot |
+| What one-time keys signed | `<file>.signed` beside the key | A one-time key that signs two messages can be forged with |
+| What provers have earned | `provers` in the sequencer's directory | Provers paid twice or not at all |
+
+The node's own guard is a lock on the log, and it holds on one machine only. Nothing tells a node that its twin runs elsewhere.
+
+**State that is written and that no running node has yet** (`custody_epoch.rs`): `RoundBook`, by which a member gives each round's pad once, and the window keys of `GgmTicketMaster` for entries that are sealed on Solana to a window of its clock. Lean has their rules (`released_once`, `opened_layer_fixes_the_lock`). When a node calls them, their state belongs in this table.
+
+## Move a node to another machine
+
+The same key, the whole directory, one machine at a time:
+
+1. Stop the node and disable its unit, so that a reboot does not start it. `systemctl --user disable --now <unit>`.
+2. Wait until its process is gone, and only then copy the *whole* `wal` directory and the keys, with `<file>.signed` beside a one-time key.
+3. **Make the old copy unusable now**: remove its keys, or the machine.
+4. On the new machine, and before anything starts:
+
+```sh
+solana-squared keys inspect --config etc/committee-1.toml
+solana-squared check --config etc/committee-1.toml
+```
+
+`this node has signed and … has no node.wal` means that the directory did not come along. Do not start it.
+
+5. Start it. It is ready when it has caught up.
+
+`rollout.sh` does not move state. It sends a member's first seed and its record only to a host on which that node has never run, so a plain rollout to a new host makes a member that knows nothing of what it signed.
+
+**If the old directory is lost or you are not sure that it is the last one, do not move the key: change it.** In a network of one sequencer `seat give` to a new key, whose holder notes that nothing was signed before it. An account under one-time keys does the same by itself: whoever makes it writes `opened` into `<file>.signed`, and where the file has neither that nor the account's last number, the account changes its key before it signs anything else (`holder_plan`).
+
+## See that erased means erased
+
+After each hand-over:
+
+1. `epoch` in the member's `/status` has gone up, and the alarm `epoch_over` was raised.
+2. `keys inspect` shows the first seed as erased, and in `epoch-secrets` no secret of an epoch that is over.
+3. The file is on a filesystem that writes in place, or on an encrypted volume whose key goes with it. The node writes zeros over the file and removes it. On one that copies on write, or on flash, the old bytes can stay, and no program sees that.
+4. There is no snapshot from before the hand-over. Ask your host's provider: many make them daily.
+
+**What is not forgotten today.** In a network of many producers the first seed is never erased: such a network does not hand over. A producer's slot key does not change from slot to slot: the store of keys that do (`keystore.rs`) is not used by the node. A member's share of the flow key stays for the life of the network.
