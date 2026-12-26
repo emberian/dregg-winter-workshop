@@ -217,11 +217,11 @@ Use a direct node for all five actions. The public front refuses them. A direct 
 
 ### EVM accounts
 
-The front accepts creation and steps on their dedicated paths. Omit the action tag. Creation takes canonical terms, a number, an optional initial supply or state root, and an optional pinned circuit. A step takes the account and salt as roots, fee, signed movement, resulting state root and proof. Include any signed payer and shielded spend in that same request.
+The front accepts creation and steps on their dedicated paths. Omit the action tag. Creation takes canonical terms, a number, an optional initial supply or state root, and an optional pinned circuit. The node refuses terms of a token whose code it has no law for (`panzk/crates/panzk-zkvm/src/solana_squared/evm_vk_account/law.rs`). It has three: WETH9, USDC on Base and the stock tokens of Robinhood Chain. `GET /evm` names the one of each account in `law`. A receiver of a stock token shows a credential at the venue its terms name. A step takes the account and salt as roots, fee, signed movement, resulting state root and proof. Include any signed payer and shielded spend in that same request. A shielded spend pays lamports, so with an account of another asset the payer takes them.
 
 The account sequence counts steps. The submission receipt's sequence identifies a ledger batch. Read the resulting state root from `GET /evm`. An Ethereum account proof against that root opens the token's storage root and code hash. The node does not publish transaction gas here.
 
-For an accepted WETH9 plan with a satisfying witness and matching starting state without empty accounts, the batch gives the final state root subject to the hash assumption (`batch_state` in `dreggference/lean/Dreggference/Evm/Weth9BlockCircuit.lean`). This statement covers the token transfers. It leaves transaction signatures and fees to the caller.
+For an accepted WETH9 plan with a satisfying witness and matching starting state without empty accounts, the batch gives the final state root subject to the hash assumption (`batch_state` in `dreggference/lean/Dreggference/Evm/Weth9BlockCircuit.lean`). This statement covers the token transfers. It leaves transaction signatures and fees to the caller. `batch_state` in `dreggference/lean/Dreggference/Evm/TokenBlockSound.lean` says the same for the other two tokens. The node checks a proof against the circuit whose digest the terms pin. It does not check how that circuit was made, so whoever relies on an account compares the digest with what `emit-evm-token-batch` gives for the batch.
 
 ### Agents
 

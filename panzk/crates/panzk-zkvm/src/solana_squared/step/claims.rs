@@ -22,7 +22,7 @@ use super::super::evidence::{
     Aside, Chain, Exit, Form, Marks, Proof, SolanaProof, StepChain, Stripped, Verifier, Walked, World, exits_of, ledger_accounts, message_accounts, signers_of, step_account_of,
     step_consent, tx_digest,
 };
-use super::super::evm_vk_account::Weth9Memo;
+use super::super::evm_vk_account::BatchMemo;
 use super::super::pq_wallet::{Aggregate, SigClaim};
 use super::super::shielded_amm::hiding::HidingAccounts;
 use super::super::{Account, Backend, Delta, Digest, Key, LegStatement, NATIVE, SvmStatement, solana_key};
@@ -273,12 +273,12 @@ pub fn stripped(world: &World, of: &StepChain, claims: &[Claim], proofs: &[Proof
 /// [`stripped`] with the draft's cache of pure WETH9 slab checks. All claims,
 /// including the surrounding EVM leg, still pass through the normal verifier.
 pub fn stripped_in_draft(
-    world: &World, of: &StepChain, claims: &[Claim], proofs: &[Proof], memo: Option<&Weth9Memo>,
+    world: &World, of: &StepChain, claims: &[Claim], proofs: &[Proof], memo: Option<&BatchMemo>,
 ) -> Result<Vec<SigClaim>, String> {
     collect_claims(world, of, claims, proofs, memo).map(|(left, _)| left)
 }
 
-fn collect_claims(world: &World, of: &StepChain, claims: &[Claim], proofs: &[Proof], memo: Option<&Weth9Memo>) -> Result<(Vec<SigClaim>, HidingAccounts), String> {
+fn collect_claims(world: &World, of: &StepChain, claims: &[Claim], proofs: &[Proof], memo: Option<&BatchMemo>) -> Result<(Vec<SigClaim>, HidingAccounts), String> {
     if claims.len() != proofs.len() {
         return Err(format!("{} proofs of {} claims", proofs.len(), claims.len()));
     }
@@ -293,7 +293,7 @@ fn collect_claims(world: &World, of: &StepChain, claims: &[Claim], proofs: &[Pro
         }
     }
     let mut v = Verifier::of(world, Form::Step(of), Stripped::Collect(Default::default()));
-    v.weth9 = memo;
+    v.batches = memo;
     let rights = super::rights::checked(solana, claims, proofs)?;
     let mut fill_end = 0;
     for (i, (c, p)) in claims.iter().zip(proofs).enumerate() {

@@ -366,7 +366,7 @@ pub enum VkDesc {
     /// A venue that notes hold shares of, and that pays for what it depends on.
     AutopoieticVenue(Box<VenueKey>),
     /// An account whose state is an Ethereum token MPT root (`evm_vk_account::Terms`), settled
-    /// via `Weth9BlockCircuit` zero-knowledge proofs or direct MPT transition steps.
+    /// by the proof of a batch's circuit or by the nodes of its tries.
     EvmAccount(Box<evm_vk_account::Terms>),
     /// An account whose verifier can be replaced.
     Agile(Box<agile::Terms>),
@@ -612,7 +612,7 @@ pub enum Proof {
     DarkLadder(Box<DarkLadderLeg>),
     /// A move of a venue that notes hold shares of.
     AutopoieticVenue(Box<AutopoieticLeg>),
-    /// A transition of an Ethereum-state account (`Weth9BlockCircuit` ZK proof or MPT step).
+    /// A transition of an Ethereum-state account (a batch's proof, or its nodes).
     EvmAccount(Box<EvmAccountLeg>),
     /// How an account whose verifier can be replaced begins, in place of [`Proof::Floor`]; and a move of one.
     AgileFirst(Box<First>),
@@ -1571,9 +1571,26 @@ pub struct World {
     pub tables: BTreeMap<u64, Weights>,
     /// The chains that the receiver follows, by which it reads what a market's number is.
     pub seen: super::market_evidence::Seen,
-    /// Admitted Lean-emitted `Weth9BlockCircuit` circuits keyed by `LoadedSlabCircuit::digest50`
-    /// for zero-knowledge [`Proof::EvmAccount`] settlement.
+    /// The circuits of batches admitted for [`Proof::EvmAccount`], by `LoadedSlabCircuit::digest50`.
     pub evm_circuits: BTreeMap<Digest, Arc<LoadedSlabCircuit>>,
+    /// The doors at which receivers of an Ethereum-state account's token come in, by their venues' digests.
+    pub doors: BTreeMap<Digest, OpenDoor>,
+}
+
+/// A venue, with its issuer's words for the era.
+#[derive(Clone, Debug)]
+pub struct OpenDoor {
+    pub venue: super::credentials::Venue,
+    pub heartbeats: Vec<crate::uniform_blind_vc::IssuerEraHeartbeat>,
+    pub era: u64,
+}
+
+impl OpenDoor {
+    /// The door as whoever checks a leg of `slot` has it.
+    pub fn at(&self, slot: u64) -> evm_vk_account::Door<'_> {
+        let standing = super::credentials::Standing { heartbeats: &self.heartbeats, wheel: None, era: self.era, slot, sets: None };
+        evm_vk_account::Door { venue: &self.venue, standing }
+    }
 }
 
 impl World {
@@ -1590,7 +1607,14 @@ impl World {
         Ok(a)
     }
 
-    /// Admit a Lean-emitted `Weth9BlockCircuit` for [`Proof::EvmAccount`] zero-knowledge settlement.
+    /// Know the door `d`, and return the digest its venue goes by.
+    pub fn add_door(&mut self, d: OpenDoor) -> Digest {
+        let of = d.venue.digest();
+        self.doors.insert(of, d);
+        of
+    }
+
+    /// Admit the circuit of a batch for [`Proof::EvmAccount`].
     pub fn add_evm_circuit(&mut self, circuit: LoadedSlabCircuit) -> Digest {
         let d = *circuit.digest50();
         self.evm_circuits.insert(d, Arc::new(circuit));
@@ -1631,7 +1655,7 @@ impl World {
 
 /// The verifiers of one instance's kernel.
 pub struct Verifier<'a> {
-    pub(super) weth9: Option<&'a evm_vk_account::Weth9Memo>,
+    pub(super) batches: Option<&'a evm_vk_account::BatchMemo>,
     /// Successive legs in this batch see the preceding verified state.
     pub(super) hiding: RefCell<HidingAccounts>,
     pub world: &'a World,
@@ -1675,7 +1699,7 @@ impl<'a> Verifier<'a> {
     pub fn of(world: &'a World, form: Form<'a>, stripped: Stripped) -> Self {
         let mut orders = fission::Book::default();
         orders.flow = RefCell::new(world.flow.clone());
-        Verifier { weth9: None, hiding: RefCell::new(world.hiding.clone()), world, form, why: RefCell::default(), stripped, orders }
+        Verifier { batches: None, hiding: RefCell::new(world.hiding.clone()), world, form, why: RefCell::default(), stripped, orders }
     }
 
     /// A digest of the engine as the ledger names it.
@@ -2083,7 +2107,8 @@ impl Backend<Proof> for Verifier<'_> {
                 Form::Kernel(chain) => p.check_kernel(st, &step::short(&chain.digest()), &self.world.seen),
             },
             Proof::EvmAccount(p) if self.name(&p.terms.vk()) == *vk => {
-                p.proof.check_in_draft(&p.terms, st, None, &self.world.evm_circuits, &|d| self.name(d), self.weth9)
+                let door = p.terms.venue.and_then(|v| self.world.doors.get(&v)).map(|d| d.at(st.slot));
+                p.proof.check_in_draft(&p.terms, st, door, &self.world.evm_circuits, &|d| self.name(d), self.batches)
                     .map(|_| ())
                     .map_err(|e| format!("evm account leg: {e:?}"))
             }

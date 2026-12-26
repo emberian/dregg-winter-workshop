@@ -58,6 +58,7 @@ use panzk_zkvm::solana_squared::bounty::{self, BountyLeg, Contract, KernelContra
 use panzk_zkvm::solana_squared::dark_ladder::vault_commitment;
 use panzk_zkvm::solana_squared::economics::{Prices, sealed_fee, trace_bits};
 use panzk_zkvm::solana_squared::evm_vk_account::{self, EvmAccountLeg, EvmProof, Vault as EvmVault};
+use panzk_zkvm::solana_squared::evidence::OpenDoor;
 use panzk_zkvm::solana_squared::evidence::{Aside, Chain, Exit, Proof, StepChain, StepProof, VkDesc, World, ledger_accounts, message_accounts};
 use panzk_zkvm::solana_squared::fission::{self, Ask, Filled, Order, Pool, PoolKey, Rate, Terms};
 use panzk_zkvm::solana_squared::fission_child::{self, ProvedPool};
@@ -841,7 +842,7 @@ impl EvmAccountKept {
             "reserve": hex::encode(self.terms.reserve),
             "asset": dec(self.terms.asset),
             "unit": dec(self.terms.unit),
-            "verifiedWeth9": self.terms.is_verified_weth9(),
+            "law": self.terms.law().map(|l| l.name()),
             "vk": hex::encode(self.terms.vk()),
             "root": hex::encode(self.root),
             "seq": dec(self.seq),
@@ -1390,6 +1391,19 @@ impl DeskState {
         Ok(())
     }
 
+    /// The doors as they are open now.
+    fn open_doors(&self, env: &Env) -> Vec<OpenDoor> {
+        self.doors.as_ref().zip(env.doors.as_ref()).map_or(vec![], |(d, e)| d.open(e))
+    }
+
+    /// Whoever checks legs of Ethereum-state accounts has their circuits and the doors of this era.
+    fn shown_to(&self, env: &mut Env) {
+        for (k, c) in &self.evm_circuits {
+            env.world.evm_circuits.entry(*k).or_insert_with(|| c.clone());
+        }
+        env.world.doors = self.open_doors(env).into_iter().map(|d| (d.venue.digest(), d)).collect();
+    }
+
     /// What the directory's account has of the doors.
     pub(crate) fn doors_digest(&self, env: &Env) -> [u8; 32] {
         self.doors.as_ref().zip(env.doors.as_ref()).map_or(doors::NONE, |(d, e)| d.digest(e))
@@ -1431,7 +1445,7 @@ impl DeskState {
         Some(Place { instance: env.instance, epoch: env.shares.epoch_of(self.seq), seq: self.seq, inbox_chain: self.inbox_chain, tip: self.tip.block(slot)?, trail: self.trail })
     }
 
-    /// JSON view of live `VkDesc::EvmAccount` Ethereum-state accounts and admitted `Weth9BlockCircuit` digests.
+    /// JSON view of live `VkDesc::EvmAccount` Ethereum-state accounts and the digests of the circuits admitted for them.
     pub fn evm_view(&self) -> Value {
         json!({
             "slot": dec(self.ledger.slot),
@@ -2007,7 +2021,7 @@ impl DraftHistory {
 #[derive(Clone)]
 pub(crate) struct Work {
     // Survives the isolated trial, but never enters DeskState or an assembled batch.
-    weth9: evm_vk_account::Weth9Memo,
+    batches: evm_vk_account::BatchMemo,
     history: DraftHistory,
     pub(crate) batch: Batch,
     proofs: Vec<Proof>,
@@ -2983,6 +2997,7 @@ impl Work {
             }
             MempoolAction::EvmAccountCreate { terms_hex, initial_supply_hex, initial_root_hex, circuit_slcl_hex, number } => {
                 let terms = evm_vk_account::Terms::from_bytes(&unhex("terms_hex", terms_hex)?).ok_or("not valid EVM account terms")?;
+                terms.law().ok_or("nothing is proved of this token's code")?;
                 let mut admitted_digest: Option<Digest> = None;
                 if let Some(slcl_hex) = circuit_slcl_hex {
                     if self.state.evm_circuits.len() >= MOST_EVM_CIRCUITS {
@@ -2990,7 +3005,7 @@ impl Work {
                     }
                     let circuit = load_evm_circuit(&unhex("circuit_slcl_hex", slcl_hex)?)?;
                     if circuit.pub_io_len() != 17 {
-                        return Err("Weth9BlockCircuit must expose exactly 17 public words".into());
+                        return Err("the circuit of a batch has exactly 17 public words".into());
                     }
                     let d = *circuit.digest50();
                     if terms.circuit != Some(d) {
@@ -3066,8 +3081,10 @@ impl Work {
                 for (k, c) in &self.state.evm_circuits {
                     circuits.entry(*k).or_insert_with(|| c.clone());
                 }
+                let doors = self.state.open_doors(env);
+                let door = kept.terms.venue.and_then(|v| doors.iter().find(|d| d.venue.digest() == v)).map(|d| d.at(evm_leg_st.slot));
                 let ran = evm_proof
-                    .check_in_draft(&kept.terms, &evm_leg_st, None, &circuits, &|d| wide(&short(d)), Some(&self.weth9))
+                    .check_in_draft(&kept.terms, &evm_leg_st, door, &circuits, &|d| wide(&short(d)), Some(&self.batches))
                     .map_err(|e| format!("evm account proof refused: {e:?}"))?;
                 if ran.root != after_root {
                     return Err("after_root_hex does not match verified EVM state root".into());
@@ -3076,9 +3093,6 @@ impl Work {
                 legs.push(leg(*account, after_com, evm_l, evm_tok, Auth::Claimed));
                 proofs.push(Proof::EvmAccount(Box::new(EvmAccountLeg { terms: kept.terms, proof: evm_proof.clone() })));
                 if let Some(ps) = pool_spend {
-                    if kept.terms.asset != NATIVE {
-                        return Err("DRGPOOL5 Op::Pay leg settles NATIVE lamports".into());
-                    }
                     let pool = env.pool.as_ref().ok_or("no shielded account")?;
                     let note_pays = NotePays {
                         spend_wire_hex: ps.spend_wire_hex.clone(),
@@ -3747,9 +3761,7 @@ fn draws(env: &mut Env, state: &mut DeskState) -> Result<(), String> {
     for (key, b) in &state.brains {
         env.world.agents.brains.entry(*key).or_insert_with(|| b.clone());
     }
-    for (key, c) in &state.evm_circuits {
-        env.world.evm_circuits.entry(*key).or_insert_with(|| c.clone());
-    }
+    state.shown_to(env);
     Ok(())
 }
 
@@ -3785,7 +3797,7 @@ impl Draft {
             crate::claims::follow(env, m, &state.contracts, &state.ledger)?;
         }
         let inbox = state.ledger.inbox;
-        let mut w = Work { weth9: Default::default(), history: DraftHistory::default(), batch, proofs: vec![], state, gone: vec![], svm_undo: vec![], book: names::Book::default(), unsigned: None };
+        let mut w = Work { batches: Default::default(), history: DraftHistory::default(), batch, proofs: vec![], state, gone: vec![], svm_undo: vec![], book: names::Book::default(), unsigned: None };
         let slot = w.slot();
         w.book.unfinished(&mut w.state.names, inbox);
         w.book.expire(&w.state.names, slot);
@@ -4804,20 +4816,16 @@ fn tried_with<R>(
             return Err("that is the vault's own address, and nobody could ever have Solana pay it: name an address of yours".into());
         }
         env.shows(alone.batch.claims(), &alone.proofs)?;
-        for (k, c) in &alone.state.evm_circuits {
-            env.world.evm_circuits.entry(*k).or_insert_with(|| c.clone());
-        }
+        alone.state.shown_to(env);
         alone.batch.proving_tape().run().map_err(|e| alone.unsigned.take().unwrap_or_else(|| format!("the ledger refuses it: {e:?}")))?;
-        all_shown(env, alone.batch.claims(), &alone.proofs, Some(&alone.weth9))
+        all_shown(env, alone.batch.claims(), &alone.proofs, Some(&alone.batches))
     });
     let good = if env.is_told() { Ok(()) } else { env.unnoted(alone) };
     env.checked(|| good)?;
     env.takes()?;
     w.try_append(|next| {
         let r = f(env, next)?;
-        for (k, c) in &next.state.evm_circuits {
-            env.world.evm_circuits.entry(*k).or_insert_with(|| c.clone());
-        }
+        next.state.shown_to(env);
         next.fits(env)?;
         finish(env)?;
         Ok(r)
@@ -4825,7 +4833,7 @@ fn tried_with<R>(
 }
 
 /// Whether `proofs` show the claims, as whoever receives the proved batch asks it: from the bytes that go to the others.
-fn all_shown(env: &mut Env, claims: &[Claim], proofs: &[Proof], memo: Option<&evm_vk_account::Weth9Memo>) -> Result<(), String> {
+fn all_shown(env: &mut Env, claims: &[Claim], proofs: &[Proof], memo: Option<&evm_vk_account::BatchMemo>) -> Result<(), String> {
     let read = |p: &Proof| {
         let mut w = BinWriter::new();
         crate::wire::write_claim_proof(&mut w, p)?;
@@ -7697,7 +7705,7 @@ mod tests {
     #[test]
     fn atomic_zksvm_zkevm_drgpool5_transaction_settles_and_refuses_imbalance_or_spoofed_token() {
         use panzk_zkvm::solana_squared::evm_vk_account::{
-            EvmProof, Terms as EvmTerms, Transfer as EvmTransfer, Vault as EvmVault, Weth9ZkProof, posted as evm_posted,
+            EvmProof, Terms as EvmTerms, Transfer as EvmTransfer, Vault as EvmVault, BatchZkProof, posted as evm_posted,
         };
         use panzk_zkvm::solana_squared::shielded_note::{Owned as OwnedNote, note_asset, owner_of};
 
@@ -7816,7 +7824,7 @@ mod tests {
         assert_eq!(v0.commitment(), before);
         assert_eq!(wide(&short(&before)), named_before);
         assert_eq!(t.commitment(&evm_key), named_before);
-        let zk = Weth9ZkProof::prove(&circuit, pub_io, &witness, posted, 0, t.member.profile(), [0x44; 32]).unwrap();
+        let zk = BatchZkProof::prove(&circuit, pub_io, &witness, posted, 0, t.member.profile(), [0x44; 32]).unwrap();
         let evm_proof = EvmProof::from_zk(zk.clone(), vec![], vec![]);
 
         let atomic_salt = [0xAA, 0xBB, 0xCC, 0xDD];
@@ -7912,7 +7920,7 @@ mod tests {
         assert!(proofs.iter().any(|p| matches!(p, Proof::EvmAccount(_))));
         assert!(stripped(&t.member.world, &t.member.of, a.batch.claims(), &proofs).unwrap().is_empty());
 
-        // Refusal: a non-WETH9 EvmAccount MUST NOT settle with a Weth9BlockCircuit ZK proof.
+        // No account is of a code that nothing is proved of, and an account of USDC does not move by a proof of WETH9's.
         t.state = a.after;
         let spoof_terms = EvmTerms { code: [0xEE; 32], ..evm_terms };
         let spoof_create = MempoolAction::EvmAccountCreate {
@@ -7922,9 +7930,17 @@ mod tests {
             circuit_slcl_hex: None,
             number: 1,
         };
-        let b4 = t.batch(&[], vec![spoof_create], &[]);
-        assert!(b4.results[0].is_ok(), "{:?}", b4.results);
-        let spoof_key: Root = serde_json::from_value(b4.results[0].as_ref().unwrap()["account"].clone()).unwrap();
+        let usdc_create = MempoolAction::EvmAccountCreate {
+            terms_hex: hex::encode(EvmTerms { circuit: Some(pin), ..EvmTerms::usdc_on_base(reserve, NATIVE, [0xAD; 20]) }.to_bytes()),
+            initial_supply_hex: None,
+            initial_root_hex: Some(hex::encode(v0.root())),
+            circuit_slcl_hex: None,
+            number: 1,
+        };
+        let b4 = t.batch(&[], vec![spoof_create, usdc_create], &[]);
+        assert!(b4.results[0].as_ref().is_err_and(|e| e.contains("nothing is proved")), "{:?}", b4.results);
+        assert!(b4.results[1].is_ok(), "{:?}", b4.results);
+        let spoof_key: Root = serde_json::from_value(b4.results[1].as_ref().unwrap()["account"].clone()).unwrap();
         let spoof_step = MempoolAction::EvmAccountStep {
             account: spoof_key,
             salt: [1, 1, 1, 1],
@@ -7938,9 +7954,176 @@ mod tests {
         let b5 = t.batch(&[], vec![spoof_step], &[]);
         assert!(
             b5.results[0].as_ref().is_err_and(|e| e.contains("evm account proof refused")),
-            "non-WETH9 account must refuse Weth9BlockCircuit proof: {:?}",
+            "{:?}",
             b5.results[0]
         );
+    }
+
+    /// USDC on Base, from the state that Base's settlement contract had confirmed: an account here pays the network's dollars, a shielded note pays lamports to
+    /// that account, and the reserve's USDC moves on Base's state by the proof of a circuit that Lean made of the token's deployed bytes. The three are one
+    /// transaction: with any part of it off, no account, note or root of any of them changes.
+    #[test]
+    fn dollars_a_shielded_note_and_usdc_on_base_move_in_one_transaction() {
+        use panzk_zkvm::solana_squared::evm_vk_account::{BatchZkProof, Terms as EvmTerms};
+        use panzk_zkvm::solana_squared::shielded_note::{Owned as OwnedNote, note_asset, owner_of};
+
+        let artifact = |ext: &str| {
+            let path = format!("{}/../../../dreggference/crates/dreggference-sdk/artifacts/evm/usdc_base.{ext}", env!("CARGO_MANIFEST_DIR"));
+            std::fs::read(&path).unwrap_or_else(|e| panic!("{path}: {e} (run scripts/emit-all dregg/usdc-base)"))
+        };
+        let slcl = artifact("slcl");
+        let circuit = load_evm_circuit(&slcl).unwrap();
+        let public: [u64; 17] = weth9_node_words(&artifact("pub")).try_into().unwrap();
+        let (witness, posted) = (weth9_node_words(&artifact("wit")), weth9_node_words(&artifact("posted")));
+        circuit.check_witness(&public, &witness).unwrap();
+        let fixture: Value = serde_json::from_str(include_str!("../../../../dreggference/fixtures/evm/base-usdc-transfer.json")).unwrap();
+        let bytes = |v: &Value| hex::decode(format!("{:0>40}", v.as_str().unwrap().trim_start_matches("0x"))).unwrap();
+        let address = |v: &Value| -> [u8; 20] { bytes(v).try_into().unwrap() };
+        let root: [u8; 32] = bytes(&fixture["stateRoot"]).try_into().unwrap();
+        let after_root: [u8; 32] = public[4..8].iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<_>>().try_into().unwrap();
+        assert_eq!(public[..4].iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<_>>(), root);
+        let admin = address(&fixture["accounts"][0]["storageProof"][0]["value"]);
+
+        let dir = tempfile::tempdir().unwrap();
+        let made = generate_cluster_configs(&KeygenOptions { max_seqs: 1, max_rounds: 1, ticket_bits: 0, ..KeygenOptions::new(dir.path().join("net")) }).unwrap();
+        let m = &made.manifest;
+        let env = |n: u8| Env::new(m, None, &dir.path().join(n.to_string())).unwrap();
+        let (sequencer, member) = (env(1), env(2));
+        let state = DeskState::genesis(&member, m).unwrap();
+        let mut t = Two::new(sequencer, member, state);
+        let pool = t.member.pool.clone().unwrap();
+        let dollars = pool.shielded.asset;
+        let terms = EvmTerms { circuit: Some(*circuit.digest50()), ..EvmTerms::usdc_on_base(address(&fixture["sender"]), dollars, admin) };
+
+        // The payer has lamports, changes some for dollars and shields a note.
+        let payer = SigningKey::from_bytes(&[0x31; 32]);
+        let pk = payer.verifying_key().to_bytes();
+        let vk = vk_of(&VkDesc::Signer(pk));
+        let me = home_of(&vk, None, &PLAIN, 0);
+        let create = MempoolAction::CreateAccount { vk, commitment: PLAIN, number: 0, signer_pubkey_hex: Some(hex::encode(pk)) };
+        let create_evm = MempoolAction::EvmAccountCreate {
+            terms_hex: hex::encode(terms.to_bytes()),
+            initial_supply_hex: None,
+            initial_root_hex: Some(hex::encode(root)),
+            circuit_slcl_hex: Some(hex::encode(&slcl)),
+            number: 0,
+        };
+        let lamports = m.genesis_pool.as_ref().unwrap().pool_lamports;
+        let b = t.batch(&[(address_of(&pool.pool), lamports), (address_of(&me), 20 * SOL)], vec![create, create_evm], &[]);
+        assert!(b.results.iter().all(Result::is_ok), "{:?}", b.results);
+        let base: Root = serde_json::from_value(b.results[1].as_ref().unwrap()["account"].clone()).unwrap();
+        assert_eq!(t.commitment(&base), wide(&short(&terms.commit(&root, 0))));
+
+        let until = t.state.ledger.slot + 1;
+        let order = Order { pool: wide(&pool.pool), asset: dollars, ask: Ask { sell: false, amount: 2 * SOL, least: 1_250_000 }, fee: 500, until };
+        let trade = MempoolAction::FissionOrder {
+            owner_key: me, signer_pubkey_hex: hex::encode(pk), sell: false, amount: 2 * SOL, least: 1_250_000, fee: 500, until,
+            signature_hex: hex::encode(payer.sign(&order.signed_digest(&t.member.inst, &me, 0)).to_bytes()),
+        };
+        let b = t.batch(&[], vec![trade], &[]);
+        assert!(b.results[0].is_ok(), "{:?}", b.results);
+
+        let sign = |t: &Two, tx: Root, moves: Moves| {
+            let nonce = t.state.ledger.get(&me).unwrap().as_vk().unwrap().nonce;
+            let leg = Claim::Leg { tx, key: me, commitment: PLAIN, moves, before: PLAIN, vk, nonce, slot: t.state.tip.slot + 1 };
+            hex::encode(payer.sign(&wide(&leg.digest(&t.member.inst).unwrap())).to_bytes())
+        };
+        let (sk, guard) = ([0x51; 32], [0x62; 32]);
+        let note = DrgPool5Note::standard(note_asset(NATIVE), 1_000, owner_of(&sk, &guard), [0x09; 24]);
+        let shield = MempoolAction::Shield {
+            from: me,
+            from_new_commitment: PLAIN,
+            notes: vec![PaidNote { asset: NATIVE, amount: 1_000, owner_hex: hex::encode(owner_of(&sk, &guard)), salt_hex: hex::encode([0x09; 24]) }],
+            records: vec![a_record(&note.commitment())],
+            fee: 0,
+            auth_hex: sign(&t, tx_of(&amm::shield_salt(&[note], 1), &[], [me, pool.notes].into_iter()), Moves::lamports(-1_000)),
+            signer_pubkey_hex: Some(hex::encode(pk)),
+        };
+        let b = t.batch(&[], vec![shield], &[]);
+        assert!(b.results[0].is_ok(), "{:?}", b.results);
+
+        // 1.25 dollars to the reserve's holder on Base, 530 lamports out of the note to the payer, and 5 for the ledger.
+        let (salt, slot) = ([0xAA, 0xBB, 0xCC, 0xDD], t.state.tip.slot + 1);
+        let tx = tx_of(&salt, &[], [me, base, pool.notes].into_iter());
+        let owned = OwnedNote { note, key: sk, guard };
+        let spend = t.state.notes.as_ref().unwrap().pay_out(&owned, 530, &tx, [0x33; 24], t.member.profile(), [0x88; 32]).unwrap();
+        let zk = BatchZkProof::prove(&circuit, public, &witness, posted, 0, t.member.profile(), [0x44; 32]).unwrap();
+        // The parts that a transaction may get wrong.
+        #[derive(Clone)]
+        struct Parts { zk: BatchZkProof, spend: amm::Spend, paid: i64, lamports: i64, out: u64, moved: i64, after: [u8; 32], signature: String }
+        let good = Parts {
+            signature: sign(&t, tx, Moves { lamports: 525, asset: dollars, amount: -1_250_000 }),
+            zk, spend, paid: -1_250_000, lamports: 530, out: 530, moved: 1_250_000, after: after_root,
+        };
+        let action = |p: &Parts| MempoolAction::EvmAccountStep {
+            account: base,
+            salt,
+            fee: 5,
+            moved: p.moved,
+            after_root_hex: hex::encode(p.after),
+            evm_proof_hex: hex::encode(EvmProof::from_zk(p.zk.clone(), vec![], vec![]).to_bytes()),
+            payer: Some(EvmPayerWire {
+                account: me, new_commitment: PLAIN, amount_delta: p.paid, lamports_delta: p.lamports, signer_pubkey_hex: hex::encode(pk), signature_hex: p.signature.clone(),
+            }),
+            pool_spend: Some(EvmPoolSpendWire { spend_wire_hex: hex::encode(p.spend.to_bytes()), out: p.out, change: Some(a_record(&p.spend.made[0])), admission_hex: None }),
+        };
+
+        // One part wrong at a time, each signed for what it says where the payer's part is.
+        let signed = |mut p: Parts| {
+            p.signature = sign(&t, tx, Moves { lamports: p.lamports - 5, asset: dollars, amount: p.paid });
+            p
+        };
+        let mut wrong = vec![
+            signed(Parts { paid: -1_249_999, ..good.clone() }),
+            signed(Parts { lamports: 531, ..good.clone() }),
+            Parts { signature: sign(&t, tx, Moves::lamports(525)), ..good.clone() },
+            Parts { out: 531, ..good.clone() },
+            Parts { moved: 1_250_001, ..good.clone() },
+            Parts { after: root, ..good.clone() },
+        ];
+        let mut p = good.clone();
+        p.spend.nullifiers.swap(0, 1);
+        wrong.push(p);
+        let mut p = good.clone();
+        p.zk.pub_io[4] ^= 1;
+        p.after[0] ^= 1;
+        wrong.push(p);
+        let mut p = good.clone();
+        *p.zk.posted.last_mut().unwrap() ^= 1;
+        wrong.push(p);
+        let public = |items: Vec<MempoolAction>| PublicPart {
+            slot, inbox: t.state.ledger.inbox, prices: [1, 1, 1_000], items: items.into_iter().map(Into::into).collect(), ..PublicPart::default()
+        };
+        let nothing = assemble(&mut t.sequencer, &t.state, &public(vec![]), &[], true).unwrap();
+        let bad = assemble(&mut t.sequencer, &t.state, &public(wrong.iter().map(action).collect()), &[], true).unwrap();
+        for (i, r) in bad.results.iter().enumerate() {
+            println!("part {i}: {}", r.as_ref().expect_err("a transaction with a part that is wrong"));
+        }
+        assert_eq!(bad.results.len(), wrong.len());
+        // The state is that of a batch that nobody asked anything of, so no leg of any was done.
+        for k in [me, base, pool.notes] {
+            assert_eq!(bad.after.ledger.get(&k), t.state.ledger.get(&k));
+        }
+        assert_eq!((bad.after.evm_accounts[&base].root, bad.after.evm_accounts[&base].seq), (root, 0));
+        assert_eq!(bad.after.ledger.commitment(), nothing.after.ledger.commitment());
+        assert_eq!(bad.after.notes.as_ref().unwrap().commitment(), t.state.notes.as_ref().unwrap().commitment());
+
+        // The whole of it is done, by whoever makes the batch again and whoever reads its proofs too.
+        let held = |s: &DeskState, k: &Root, a| net(&s.ledger.get(k).unwrap().holds(), a);
+        let before = t.state.clone();
+        let b = t.batch(&[], vec![action(&good)], &[]);
+        assert_eq!(b.results[0].as_ref().unwrap()["zk"], json!(true));
+        let change = |k: &Root, a| held(&t.state, k, a) - held(&before, k, a);
+        assert_eq!((change(&me, dollars), change(&me, NATIVE)), (-1_250_000, 525));
+        assert_eq!((change(&base, dollars), change(&base, NATIVE)), (1_250_000, 0));
+        assert_eq!((change(&pool.notes, dollars), change(&pool.notes, NATIVE)), (0, -530));
+        assert_eq!((t.state.evm_accounts[&base].root, t.state.evm_accounts[&base].seq), (after_root, 1));
+        assert_eq!(t.commitment(&base), wide(&short(&terms.commit(&after_root, 1))));
+        assert_eq!(t.state.evm_view()["accounts"][0]["law"], json!("usdc"));
+        // And once.
+        let b = t.batch(&[], vec![action(&good)], &[]);
+        assert!(b.results[0].is_err());
+        assert_eq!(held(&t.state, &base, dollars), 1_250_000);
     }
 
     /// `MempoolAction::ShieldedConsolidate` merges fragmented diversified notes across `sequencer` +

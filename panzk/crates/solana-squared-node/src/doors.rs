@@ -26,6 +26,7 @@ use panzk_zkvm::solana_squared::credentials::{
     Admission, CredentialPolicy, Innocence, Issuer, MergeAdmission, ScopedActionBook, Sets, Standing, Venue, admit_merge, admit_spend, claim, claim_subject, no_grants, scope_id,
     vote_subject,
 };
+use panzk_zkvm::solana_squared::evidence::OpenDoor;
 use panzk_zkvm::solana_squared::shielded_amm::{Consolidation, Spend};
 use panzk_zkvm::solana_squared::shielded_note;
 use panzk_zkvm::solana_squared::step::Root;
@@ -462,6 +463,12 @@ impl Doors {
     }
 
     // --- The rules ---
+
+    /// The doors, open for this era, by which the ledger's other accounts can ask for a credential.
+    pub fn open(&self, env: &DoorsEnv) -> Vec<OpenDoor> {
+        let venues = [&env.faucet, &env.polls].into_iter().chain(env.pool.as_ref().map(|p| &p.0));
+        venues.map(|v| OpenDoor { venue: v.clone(), heartbeats: self.heartbeats(env), era: self.era }).collect()
+    }
 
     fn heartbeats(&self, env: &DoorsEnv) -> Vec<IssuerEraHeartbeat> {
         let (issuer, none) = (issuer_pk_digest(&env.issuer), no_grants());

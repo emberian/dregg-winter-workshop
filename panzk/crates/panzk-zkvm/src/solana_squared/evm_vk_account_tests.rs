@@ -2,7 +2,8 @@
 use dreggference_wire::pool5::DrgPool5Note;
 use ed25519_dalek::Signer as _;
 
-use super::super::credentials::{CredentialPolicy, Issuer, Presentation, present};
+use super::super::credentials::{Credential, CredentialPolicy, Issuer, Presentation, present};
+use super::super::evidence::OpenDoor;
 use super::super::shielded_amm::Shielded;
 use super::super::shielded_note::{Owned, ShieldedKey, note_asset, owner_of};
 use super::super::{Action, Refused as Kernel, Rules, VkAccount};
@@ -12,6 +13,8 @@ use crate::uniform_blind_vc::vc_hold;
 const E80: BinZkProfile = BinZkProfile::Everyday80;
 const TOKEN: Address = [0x70; 20];
 const RESERVE: Address = [0x10; 20];
+/// The administrator of a proxy.
+const ADMIN: Address = [0xAD; 20];
 const PROGRAM: Word = [0x5B; 32];
 /// Base units of a token of 18 decimals that a lamport is.
 const GWEI: u64 = 1_000_000_000;
@@ -204,19 +207,85 @@ fn a_leg_is_what_it_says() {
 /// USDC's word of a balance has the issuer's hold in its top bit, and an account that is held neither pays nor receives.
 #[test]
 fn a_held_balance_does_not_move() {
-    let terms = Terms::usdc_on_base(RESERVE, 7, [0xCC; 32]);
+    let terms = Terms::usdc_on_base(RESERVE, 7, ADMIN);
     let (alice, bob) = ([0xA1; 20], [0xB0; 20]);
     let mut v = Vault::new(terms, word(1_000)).unwrap().follow(&[pay(RESERVE, alice, 100), pay(RESERVE, bob, 50)]).unwrap();
     let mut held = word(50);
     held[0] |= 0x80;
-    v.storage = v.storage.clone().store(&terms.slot(&bob), &held).unwrap();
-    let at = nibbles(&keccak(&[&terms.token]));
-    let token = Held { storage: v.storage.root(), ..Held::read(v.state.get(&at).unwrap().unwrap()).unwrap() };
-    v.state = v.state.clone().put(&at, token.encoded()).unwrap();
+    set(&mut v, &terms.token, &terms.slot(&bob), &held);
     assert_eq!(v.step(vec![pay(bob, alice, 1)]).run(&terms), Err(Refused::Held));
     assert_eq!(v.step(vec![pay(alice, bob, 1)]).run(&terms), Err(Refused::Held));
     assert!(v.step(vec![pay(alice, RESERVE, 1)]).run(&terms).is_ok());
-    assert_eq!(v.step(vec![pay(alice, RESERVE, 1)]).run(&Terms { balances: 3, ..terms }), Err(Refused::Funds));
+    assert_eq!(v.step(vec![pay(alice, RESERVE, 1)]).run(&Terms { balances: word(3), ..terms }), Err(Refused::Token));
+}
+
+/// Store `w` at `slot` of an account of the state, as the chain's own transactions would.
+fn set(v: &mut Vault, account: &Address, slot: &Word, w: &Word) {
+    let s = if *account == v.terms.token { &mut v.storage } else { v.others.get_mut(account).unwrap() };
+    *s = s.clone().store(slot, w).unwrap();
+    let (root, at) = (s.root(), nibbles(&keccak(&[account])));
+    let held = Held { storage: root, ..Held::read(v.state.get(&at).unwrap().unwrap()).unwrap() };
+    v.state = v.state.clone().put(&at, held.encoded()).unwrap();
+}
+
+/// What the code asks of other words than the balances: the pause, who is blocked, and which implementation the proxy runs.
+#[test]
+fn a_token_moves_only_as_its_code_lets_it() {
+    let (alice, bob) = ([0xA1; 20], [0xB0; 20]);
+    let run = |v: &Vault, t: Transfer| v.step(vec![t]).run(&v.terms);
+    let full = |terms: Terms| Vault::new(terms, word(1_000)).unwrap().follow(&[pay(RESERVE, alice, 100)]).unwrap();
+    let refused = |v: &Vault, t| assert_eq!(run(v, t), Err(Refused::Law));
+
+    let usdc = full(Terms::usdc_on_base(RESERVE, 7, ADMIN));
+    assert_eq!(Vault::from_bytes(&usdc.to_bytes()).map(|v| v.to_bytes()), Some(usdc.to_bytes()));
+    // The pauser's address is any, and the bit over it is the pause.
+    let mut v = usdc.clone();
+    let mut pauser = word(0);
+    pauser[12..].fill(0x77);
+    set(&mut v, &BASE_USDC, &word(1), &pauser);
+    assert!(run(&v, pay(alice, bob, 1)).is_ok());
+    pauser[11] = 1;
+    set(&mut v, &BASE_USDC, &word(1), &pauser);
+    refused(&v, pay(alice, bob, 1));
+    // The proxy does not run the implementation for its administrator, and the implementation knows no address zero.
+    refused(&usdc, pay(ADMIN, bob, 0));
+    refused(&usdc, pay(alice, [0; 20], 1));
+    assert_eq!(usdc.step(vec![pay(alice, bob, 1)]).run(&Terms { admin: Some(bob), ..usdc.terms }), Err(Refused::Law));
+    assert_eq!(usdc.step(vec![pay(alice, bob, 1)]).run(&Terms { admin: None, ..usdc.terms }), Err(Refused::Token));
+
+    let stock = full(Terms::equity(TOKEN, RESERVE, 7, 1, [0x33; 50]));
+    assert_eq!(Vault::from_bytes(&stock.to_bytes()).map(|v| v.to_bytes()), Some(stock.to_bytes()));
+    assert!(run(&stock, pay(alice, bob, 1)).is_ok());
+    // Whom the beacon blocks neither pays nor receives.
+    let mut v = stock.clone();
+    set(&mut v, &EQUITY_BEACON, &mapped(&word(2), &bob), &word(1));
+    refused(&v, pay(alice, bob, 1));
+    refused(&v, pay(bob, alice, 0));
+    assert!(run(&v, pay(alice, RESERVE, 1)).is_ok());
+    // An implementation that nothing is proved of.
+    let mut v = stock;
+    set(&mut v, &EQUITY_BEACON, &word(1), &word(0xBAD));
+    refused(&v, pay(alice, bob, 1));
+}
+
+/// A venue whose policy asks for whether somebody is a person, a credential that says so, and the venue's door in the issuer's era.
+fn a_door() -> (CredentialPolicy, Credential, OpenDoor) {
+    let mut issuer = Issuer::new([3; 32], 7, 40).unwrap();
+    let policy = CredentialPolicy {
+        venue: [0x5A; 32],
+        issuer: issuer.key(),
+        schema_id: 7,
+        must_show: 0b100,
+        shown: [0, 0, 1, 0, 0, 0],
+        range: (18, 150),
+        association: None,
+        profile: E80,
+    };
+    let blind = [1, 2, 3];
+    let place = issuer.enroll([34, 756, 1, 0, 0, 0], vc_hold(&blind)).unwrap();
+    let credential = issuer.credential(place, blind).unwrap().unwrap();
+    let open = OpenDoor { venue: Venue::from(policy.clone()), heartbeats: vec![issuer.word().unwrap().1], era: issuer.era() };
+    (policy, credential, open)
 }
 
 fn rules<R>(names: &dyn Fn(&Digest) -> Option<Vec<Key>>, f: impl FnOnce(&Rules<'_>) -> R) -> R {
@@ -320,28 +389,13 @@ fn three_sides_in_one_transaction() {
 /// asks. Without it, or with somebody else's, nothing is done.
 #[test]
 fn an_equity_is_received_with_a_credential() {
-    let mut issuer = Issuer::new([3; 32], 7, 40).unwrap();
-    let policy = CredentialPolicy {
-        venue: [0x5A; 32],
-        issuer: issuer.key(),
-        schema_id: 7,
-        must_show: 0b100,
-        shown: [0, 0, 1, 0, 0, 0],
-        range: (18, 150),
-        association: None,
-        profile: E80,
-    };
-    let blind = [1, 2, 3];
-    let place = issuer.enroll([34, 756, 1, 0, 0, 0], vc_hold(&blind)).unwrap();
-    let credential = issuer.credential(place, blind).unwrap().unwrap();
-    let heartbeats = [issuer.word().unwrap().1];
-    let venue = Venue::from(policy.clone());
-    let door = Door { venue: &venue, standing: Standing { heartbeats: &heartbeats, wheel: None, era: issuer.era(), slot: 1_000, sets: None } };
+    let (policy, credential, open) = a_door();
+    let door = open.at(1_000);
 
     let payer = ed25519_dalek::SigningKey::from_bytes(&[5; 32]);
     let (address, account, evm) = (payer.verifying_key().to_bytes(), [0x22; 32], [2; 50]);
     let alice = Holder::new(1).address();
-    let terms = Terms::equity(TOKEN, RESERVE, 7, 1, [0xEE; 32], 0, venue.digest());
+    let terms = Terms::equity(TOKEN, RESERVE, 7, 1, open.venue.digest());
     assert_eq!(terms.chain, 4663);
     let v = Vault::new(terms, word(1_000)).unwrap();
     let transfers = vec![pay(RESERVE, alice, 7)];
@@ -489,7 +543,7 @@ fn weth9_zk_proof_settles_through_evidence_verifier_and_refuses_spoofed_token() 
     let pub_io: [u64; 17] = step.public_words(&terms, &ran).try_into().expect("17 public words");
     let mut witness = pub_io.to_vec();
     witness.push(pub_io[0] & pub_io[1]);
-    let zk = Weth9ZkProof::prove(&circuit, pub_io, &witness, posted_words, v1.seq, E80, [0x42; 32]).expect("prove");
+    let zk = BatchZkProof::prove(&circuit, pub_io, &witness, posted_words, v1.seq, E80, [0x42; 32]).expect("prove");
 
     // Verify through `evidence::Verifier` in Form::Kernel (50-byte commitments).
     let mut world = World::default();
@@ -532,7 +586,7 @@ fn weth9_zk_proof_settles_through_evidence_verifier_and_refuses_spoofed_token() 
     let st = LegStatement { tx: wide(&short(&st_step.tx)), key: wide(&short(&st_step.key)), ..st_step };
     let sig = alice.sign(&terms.message(&st, 100, &ran.batch));
     let trial = EvmProof::from_zk(zk.clone(), vec![sig], vec![]);
-    let memo = Weth9Memo::default();
+    let memo = BatchMemo::default();
     let run = |p: &EvmProof, st: &LegStatement| {
         p.check_in_draft(&terms, st, None, &world.evm_circuits, &|d| wide(&short(d)), Some(&memo))
     };
@@ -561,7 +615,7 @@ fn weth9_zk_proof_settles_through_evidence_verifier_and_refuses_spoofed_token() 
     changed = zk.clone();
     changed.profile = BinZkProfile::Standard128;
     assert_eq!(changed.verify_run_in(&terms, &world.evm_circuits, Some(&memo)), Err(Refused::Proof));
-    let other = Weth9ZkProof::prove(
+    let other = BatchZkProof::prove(
         &world.evm_circuits[&zk.circuit_digest], pub_io, &witness, zk.posted.clone(), zk.seq, E80, [0x43; 32],
     ).unwrap();
     assert_ne!(other.proof, zk.proof);
@@ -570,13 +624,13 @@ fn weth9_zk_proof_settles_through_evidence_verifier_and_refuses_spoofed_token() 
     other.verify_run_in(&terms, &replaced, Some(&memo)).unwrap();
     assert_eq!(memo.checks.get(), 5);
 
-    // Refusal 1: Non-WETH9 token terms (arbitrary caller-claimed code hash / slot / holds / venue) MUST be refused.
+    // Refusal 1: a code that nothing is proved of, or a proved one that is another token's.
     for spoofed in [
         Terms { code: [0xAB; 32], ..terms },
-        Terms { balances: 9, ..terms },
+        Terms { balances: word(9), ..terms },
         Terms { holds: true, ..terms },
         Terms { venue: Some([0x33; 50]), ..terms },
-        Terms::usdc_on_base(RESERVE, NATIVE, WETH9_CODE),
+        Terms { circuit: terms.circuit, ..Terms::usdc_on_base(RESERVE, NATIVE, ADMIN) },
     ] {
         assert!(!spoofed.is_verified_weth9());
         assert_eq!(zk.verify_run(&spoofed, &world.evm_circuits), Err(Refused::Token));
@@ -620,7 +674,7 @@ fn weth9_zk_proof_settles_through_evidence_verifier_and_refuses_spoofed_token() 
         let real_posted = le_words(&std::fs::read(format!("{base}.posted")).unwrap());
         let weth_token: Address = unhex("C02aaA39b223FE8D0A0e5C4F27eAD9083C756Cc2").try_into().unwrap();
         let real_terms = Terms { circuit: Some(*real_circuit.digest50()), ..Terms::weth9(1, weth_token, RESERVE, NATIVE, 1) };
-        let real_zk = Weth9ZkProof::prove(&real_circuit, real_pub, &real_wit, real_posted, 0, E80, [0x77; 32]).expect("prove weth9_batch24");
+        let real_zk = BatchZkProof::prove(&real_circuit, real_pub, &real_wit, real_posted, 0, E80, [0x77; 32]).expect("prove weth9_batch24");
         let mut real_world = World::default();
         real_world.add_evm_circuit(real_circuit);
         let (_, ran, xfers) = real_zk.verify_run(&real_terms, &real_world.evm_circuits).expect("verify real weth9_batch24");
@@ -628,4 +682,127 @@ fn weth9_zk_proof_settles_through_evidence_verifier_and_refuses_spoofed_token() 
         assert_eq!(ran.root, words_to_word_le(&real_pub[4..8]));
         assert_eq!(real_zk.verify_run(&Terms { code: [0x11; 32], ..real_terms }, &real_world.evm_circuits), Err(Refused::Token));
     }
+}
+
+/// A transfer on a chain's own state: what `eth_getProof` gave at a block (`dreggference/fixtures/evm`), and the circuit that Lean made of it.
+struct Captured {
+    sender: Address,
+    recipient: Address,
+    /// The word of a slot, as the capture has it.
+    words: BTreeMap<Word, Word>,
+    step: Step,
+    circuit: LoadedSlabCircuit,
+    public: [u64; 17],
+    witness: Vec<u64>,
+    posted: Vec<u64>,
+}
+
+impl Captured {
+    fn read(file: &str, name: &str, amounts: &[u128]) -> Self {
+        let strings: Vec<&str> = file.split('"').skip(1).step_by(2).collect();
+        let after = |k: &str| strings[strings.iter().position(|s| *s == k).unwrap() + 1];
+        let address = |k: &str| -> Address { unhex(after(k)).try_into().unwrap() };
+        let wide = |s: &str| -> Word { std::array::from_fn(|i| [vec![0; 32 - unhex(s).len()], unhex(s)].concat()[i]) };
+        let words = strings.windows(4).filter(|w| w[0] == "key" && w[2] == "value").map(|w| (wide(w[1]), wide(w[3]))).collect();
+        // Whatever is long enough for a node, for a node is found by its hash. A leaf with a word of one byte may have 32 bytes.
+        let nodes = strings.iter().filter(|s| s.starts_with("0x") && s.len() >= 66).map(|s| unhex(s)).collect();
+        let (sender, recipient) = (address("sender"), address("recipient"));
+        let step = Step { root: hash(after("stateRoot")), seq: 0, nodes, transfers: amounts.iter().map(|n| pay(sender, recipient, *n)).collect() };
+        let emitted = |ext: &str| {
+            let path = format!("{}/../../../dreggference/crates/dreggference-sdk/artifacts/evm/{name}.{ext}", env!("CARGO_MANIFEST_DIR"));
+            std::fs::read(&path).unwrap_or_else(|e| panic!("{path}: {e} (run scripts/emit-all dregg/usdc-base dregg/equity-robinhood)"))
+        };
+        let le = |ext: &str| emitted(ext).chunks_exact(8).map(|c| u64::from_le_bytes(c.try_into().unwrap())).collect::<Vec<u64>>();
+        Captured {
+            sender,
+            recipient,
+            words,
+            step,
+            circuit: LoadedSlabCircuit::from_slcl_bytes(&emitted("slcl")).unwrap(),
+            public: le("pub").try_into().unwrap(),
+            witness: le("wit"),
+            posted: le("posted"),
+        }
+    }
+}
+
+/// USDC on Base and a stock token on Robinhood Chain move from the state their chains have, by a proof of the circuit that Lean made of the token's deployed
+/// bytes or by the nodes themselves, and either is a leg of a step ledger.
+#[test]
+fn tokens_move_from_the_states_of_base_and_robinhood_chain() {
+    use super::super::evidence::{self, Form, StepChain, Stripped, Verifier, VkDesc, World};
+    use super::super::step::{short, wide};
+
+    let usdc = Captured::read(include_str!("../../../../../dreggference/fixtures/evm/base-usdc-transfer.json"), "usdc_base", &[1_000_000, 250_000]);
+    let stock = Captured::read(include_str!("../../../../../dreggference/fixtures/evm/robinhood-tsla-transfer.json"), "equity_robinhood", &[600_000_000_000_000_000]);
+    // The root is of the header that Base's settlement contract on Ethereum had confirmed (`l2_rollup_finality_tests`).
+    let header = include_str!("../../tests/data/rollup_anchors.txt").lines().find(|l| l.starts_with("base_header ")).unwrap();
+    assert!(header.contains(&usdc.step.root.iter().map(|b| format!("{b:02x}")).collect::<String>()));
+
+    let (policy, credential, open) = a_door();
+    let (key, tx) = (wide(&[2, 0, 0, 0]), wide(&[9, 0, 0, 0]));
+    let mut world = World::default();
+    let venue = world.add_door(open);
+    let admin = usdc.words.iter().find(|(k, _)| k[..4] == [0x10, 0xd6, 0xa5, 0x4a]).unwrap().1[12..].try_into().unwrap();
+    let mut cases = [
+        (Terms::usdc_on_base(usdc.sender, 7, admin), usdc, 1_250_000),
+        (Terms::equity(hex_address("322f0929c4625ed5bad873c95208d54e1c003b2d"), stock.sender, 8, 1_000_000_000_000, venue), stock, 600_000),
+    ];
+    for (terms, c, _) in &mut cases {
+        terms.circuit = Some(world.add_evm_circuit(c.circuit.clone()));
+    }
+    let chain = StepChain { id: [2; 50], solana: None, floors: None, profile: E80 };
+    for (i, (terms, c, moved)) in cases.iter().enumerate() {
+        // The verifier's own run of the transfers comes to what the circuit says.
+        let ran = c.step.run(terms).unwrap();
+        assert_eq!(ran.moved, *moved);
+        assert_eq!(c.step.public_words(terms, &ran), c.public);
+        assert_eq!(posted(&c.step.transfers).unwrap(), c.posted);
+
+        let named = |root: &Word, seq| wide(&short(&terms.commit(root, seq)));
+        let st = LegStatement { tx, key, nonce: 0, slot: SLOT, before: named(&c.step.root, 0), after: named(&ran.root, 1), deltas: vec![] };
+        // As a step ledger says it: the lamports first, which are none.
+        let st = LegStatement { deltas: vec![Delta { asset: NATIVE, delta: 0 }, Delta { asset: terms.asset, delta: *moved }], ..st };
+        let admissions: Vec<_> = terms.venue.iter().map(|_| {
+            let p = present(&policy, &credential, &terms.scope(&key), &receiver(&c.recipient, &tx), None, [6; 32]).unwrap();
+            (c.recipient, Admission { presentation: Presentation::UniformBlind(p), innocence: None })
+        }).collect();
+        let zk = BatchZkProof::prove(&c.circuit, c.public, &c.witness, c.posted.clone(), 0, E80, [0x42; 32]).unwrap();
+        let vk = wide(&short(&VkDesc::EvmAccount(Box::new(*terms)).digest()));
+        let takes = |world: &World, st: &LegStatement, proof: EvmProof| {
+            let leg = EvmAccountLeg::from_bytes(&EvmAccountLeg { terms: *terms, proof }.to_bytes()).unwrap();
+            Verifier::of(world, Form::Step(&chain), Stripped::Refuse).leg(&vk, st, &evidence::Proof::EvmAccount(Box::new(leg)))
+        };
+        let proved = EvmProof::from_zk(zk.clone(), vec![], admissions.clone());
+        assert!(takes(&world, &st, proved.clone()));
+        assert!(takes(&world, &st, EvmProof::from_step(c.step.clone(), vec![], admissions)));
+
+        // Another amount for the port, another state after, and a circuit that is another account's.
+        for deltas in [
+            vec![Delta { asset: NATIVE, delta: 0 }, Delta { asset: terms.asset, delta: moved + 1 }],
+            vec![Delta { asset: NATIVE, delta: 1 }, Delta { asset: terms.asset, delta: *moved }],
+            vec![Delta { asset: NATIVE, delta: *moved }],
+            vec![Delta { asset: NATIVE, delta: 0 }],
+        ] {
+            assert!(!takes(&world, &LegStatement { deltas, ..st.clone() }, proved.clone()));
+        }
+        assert!(!takes(&world, &LegStatement { after: named(&c.step.root, 1), ..st.clone() }, proved.clone()));
+        assert_eq!(zk.verify_run(&Terms { circuit: cases[1 - i].0.circuit, ..*terms }, &world.evm_circuits), Err(Refused::Proof));
+        // The code of another token, though the account's circuit is the same.
+        assert_eq!(zk.verify_run(&Terms { circuit: terms.circuit, ..cases[1 - i].0 }, &world.evm_circuits), Err(Refused::Token));
+        // A sender that is not the reserve has to sign.
+        let other = Terms { reserve: RESERVE, ..*terms };
+        assert_eq!(EvmProof::from_zk(zk, vec![], vec![]).check_in_draft(&other, &LegStatement {
+            before: other.commit(&c.step.root, 0), after: other.commit(&ran.root, 1), deltas: vec![Delta { asset: other.asset, delta: 0 }], ..st.clone()
+        }, None, &world.evm_circuits, &|d| *d, None), Err(Refused::Signature));
+        if terms.venue.is_some() {
+            // No credential, and no door at which one could be shown.
+            assert!(!takes(&world, &st, EvmProof { admissions: vec![], ..proved.clone() }));
+            assert!(!takes(&World { evm_circuits: world.evm_circuits.clone(), ..World::default() }, &st, proved));
+        }
+    }
+}
+
+fn hex_address(s: &str) -> Address {
+    unhex(s).try_into().unwrap()
 }

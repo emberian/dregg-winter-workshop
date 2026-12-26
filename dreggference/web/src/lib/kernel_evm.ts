@@ -7,9 +7,11 @@ import type { KernelContract } from "../objects";
 
 export type EvmAccount = {
   address: string; chain: string; token: string; reserve: string; asset: string; unit: string;
-  verifiedWeth9: boolean; vk: string; root: string; seq: string; hasLocalVault: boolean;
+  law: "weth9" | "usdc" | "equity"; vk: string; root: string; seq: string; hasLocalVault: boolean;
   port: { asset: string; amount: string }[];
 };
+/** What each law is of: the tokens whose deployed code the node knows the transfers of (`Law` in evm_vk_account/law.rs). */
+export const LAWS: Record<EvmAccount["law"], string> = { weth9: "WETH9", usdc: "USDC on Base", equity: "Robinhood Chain stock token" };
 export type EvmView = { slot: string; seq: string; accounts: EvmAccount[]; admittedCircuits: string[] };
 
 export const value = (f: FormData, key: string) => String(f.get(key) ?? "").trim();
@@ -95,9 +97,9 @@ export function evmTerms(terms: string) {
   const r = new Reader(terms);
   const flag = () => { const tag = r.u8(); if (tag > 1) throw new Error("Invalid flag in the EVM terms."); return !!tag; };
   const chain = r.u64(), token = r.hex(20), reserve = r.hex(20), asset = r.u64(), unit = r.u64(), code = r.hex(32);
-  const balances = r.u64(), holds = flag(), venue = flag() ? r.hex(50) : null, circuit = flag() ? r.hex(50) : null;
+  const balances = r.hex(32), holds = flag(), admin = flag() ? r.hex(20) : null, venue = flag() ? r.hex(50) : null, circuit = flag() ? r.hex(50) : null;
   if (r.left || !unit) throw new Error("Check the EVM terms and asset unit.");
-  return { chain, token, reserve, asset, unit, code, balances, holds, venue, circuit };
+  return { chain, token, reserve, asset, unit, code, balances, holds, admin, venue, circuit };
 }
 export function evmCreate(f: FormData) {
   const terms_hex = bytes(f, "terms_hex"), terms = evmTerms(terms_hex);
@@ -109,16 +111,16 @@ export function evmCreate(f: FormData) {
 }
 export function evmStep(a: EvmAccount, f: FormData) {
   const after_root_hex = bytes(f, "after_root_hex", 32), evm_proof_hex = bytes(f, "evm_proof_hex");
-  // EvmProof begins with a Step, or a digest and the 17 public words of Weth9ZkProof.
+  // EvmProof begins with a Step, or a digest and the 17 public words of BatchZkProof.
   const r = new Reader(evm_proof_hex.slice(0, 390)), mode = r.u8();
   if (mode > 1) throw new Error("Unknown EVM proof format.");
   if (mode) r.take(50);
   if (r.hex(32) !== a.root) throw new Error("The proof starts at another state root.");
   if (mode) {
     if (r.hex(32) !== after_root_hex) throw new Error("The proof ends at another state root.");
-    // Weth9ZkProof.pub_io[8..12] uses little-endian limbs of the padded address.
-    if (!a.verifiedWeth9 || hex(r.take(32).reverse()) !== a.token.padStart(64, "0"))
-      throw new Error("This circuit proof requires the account’s verified WETH9 token.");
+    // BatchZkProof.pub_io[8..12] uses little-endian limbs of the padded address.
+    if (hex(r.take(32).reverse()) !== a.token.padStart(64, "0"))
+      throw new Error("This circuit proof is of another token.");
     r.take(40);
   }
   if (r.u64().toString() !== a.seq) throw new Error("The proof is for another step.");
@@ -126,7 +128,6 @@ export function evmStep(a: EvmAccount, f: FormData) {
     account: root(f, "payer_account"), new_commitment: root(f, "new_commitment"), amount_delta: signed(f, "amount_delta"),
     lamports_delta: signed(f, "lamports_delta"), signer_pubkey_hex: bytes(f, "signer_pubkey_hex", 32), signature_hex: bytes(f, "signature_hex", 64),
   } : null;
-  if (f.has("pool_spend") && a.asset !== "0") throw new Error("The pool can only pay native lamports.");
   const pool_spend = f.has("pool_spend") ? {
     spend_wire_hex: bytes(f, "spend_wire_hex"), out: positive(f, "out"), admission_hex: optional(f, "admission_hex"),
     change: f.has("change") ? { commitment_hex: bytes(f, "commitment_hex"), leaf_index: amount(f, "leaf_index"),

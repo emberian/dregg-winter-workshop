@@ -4,7 +4,7 @@ import { hex, unhex } from "../../wallet-ext/src/wire";
 import type { Chain } from "../chain";
 import { base58, said, size, sol } from "../format";
 import { accountKey, decodeAccount, mptLookup, type Executed, type Trust, type State } from "../interchain_atomic";
-import { type EvmAccount, type KernelAct, evmCreate, evmStep, evmTerms, kernelAction, kernelCreate, kernelTerms, refundLimit } from "../lib/kernel_evm";
+import { type EvmAccount, type KernelAct, LAWS, evmCreate, evmStep, evmTerms, kernelAction, kernelCreate, kernelTerms, refundLimit } from "../lib/kernel_evm";
 import { type KernelContract, directory } from "../objects";
 import { Choice, Copy, Facts, Panel, type Fact } from "../ui";
 import { KernelDesk, KernelPreview } from "./optimize";
@@ -98,7 +98,7 @@ function Create(p: { chain: Chain; evm: boolean }) {
         <Dispatch chain={p.chain} name="EVM account" scope="evm" prepare={f => {
           const request = evmCreate(f), t = evmTerms(request.terms_hex);
           return { request, facts: [["Chain", String(t.chain)], ["Token", key(t.token)], ["Reserve", key(t.reserve)],
-            ["Code hash", key(t.code)], ["Balances slot", String(t.balances)], ["Asset", String(t.asset)], ["Units", String(t.unit)],
+            ["Code hash", key(t.code)], ["Balances slot", key(t.balances)], ["Asset", String(t.asset)], ["Units", String(t.unit)],
             ["Initial state", request.initial_root_hex ? key(request.initial_root_hex) : "Local vault"]] };
         }}>
           <Input name="terms_hex" label="EVM terms in hex" area help="Canonical evm_vk_account terms" />
@@ -155,7 +155,7 @@ export function LiftedTransition(p: { before: State; result: Executed; trust: Tr
       ["Transfer digest", key(hex(p.result.publicWords.slice(96, 128)))],
       ["Public words", String(p.result.publicWords.length / 8)],
     ]} />
-    <p class="fine">This local EvmVkAccount uses the captured token code hash and transfer layout. A connected account needs a trie witness or an admitted WETH9 circuit proof.</p>
+    <p class="fine">This local EvmVkAccount uses the captured token code hash and transfer layout. A connected account needs a trie witness or a proof of the circuit its terms pin.</p>
     <a href="#/apps/evm/new">Open EVM accounts</a>
   </details>;
 }
@@ -167,7 +167,7 @@ function Step(p: { chain: Chain; account: EvmAccount }) {
     <Panel title="Lifted EVM account" class="ia-account" side={<small>Connected node</small>}>
       <Facts of={[["State root", key(a().root)], ["Step sequence", a().seq], ["Chain ID", a().chain],
         ["Token", key(a().token)], ["Reserve", key(a().reserve)], ["Units per asset", a().unit],
-        ["SSQMOSVK1 key", key(a().vk)], ["Witness", a().verifiedWeth9 ? "Trie or verified WETH9 circuit" : "Token storage trie"],
+        ["SSQMOSVK1 key", key(a().vk)], ["Token code", LAWS[a().law]], ["Witness", "Trie or the pinned circuit"],
         ["Gas used", "Not published by this node"]]} />
       <For each={a().port}>{v => <p>{v.amount} units of asset {v.asset}</p>}</For>
       <TokenProof account={a()} />
@@ -180,7 +180,7 @@ function Step(p: { chain: Chain; account: EvmAccount }) {
         const request = evmStep(a(), f);
         return { request, facts: [["Account", address(a().address)], ["Next step", String(BigInt(a().seq) + 1n)],
           ["Current root", key(a().root)], ["Proposed root", key(request.after_root_hex)], ["Signed movement", String(request.moved.n)],
-          ["Fee", sol(request.fee.n)], ["Proof", request.evm_proof_hex.startsWith("01") ? "WETH9 circuit" : "Trie witness"]] };
+          ["Fee", sol(request.fee.n)], ["Proof", request.evm_proof_hex.startsWith("01") ? "Batch circuit" : "Trie witness"]] };
       }}>
         <Input name="moved" label="Signed movement in asset units" />
         <Input name="after_root_hex" label="Resulting state root in hex" />
@@ -193,17 +193,15 @@ function Step(p: { chain: Chain; account: EvmAccount }) {
           <Input name="lamports_delta" label="Additional lamport change" initial="0" />
           <Input name="signer_pubkey_hex" label="Payer public key in hex" /><Input name="signature_hex" label="Payer signature in hex" area />
         </Show>
-        <Show when={a().asset === "0"}>
-          <label><input name="pool_spend" type="checkbox" onChange={e => setPool(e.currentTarget.checked)} /> Include a shielded pool spend</label>
-          <Show when={pool()}>
-            <Input name="out" label="Pool payout in lamports" /><Input name="spend_wire_hex" label="Spend proof in hex" area />
-            <Input name="admission_hex" label="Credential admission in hex (optional)" area />
-            <label><input name="change" type="checkbox" checked={change()} onChange={e => setChange(e.currentTarget.checked)} /> Include change</label>
-            <Show when={change()}>
-              <Input name="commitment_hex" label="Note commitment in hex" /><Input name="leaf_index" label="Leaf index" />
-              <Input name="ciphertext_hex" label="Ciphertext in hex" area /><Input name="body_hex" label="Note body in hex" area />
-              <Input name="sealed_hex" label="Sealed data in hex (optional)" area />
-            </Show>
+        <label><input name="pool_spend" type="checkbox" onChange={e => setPool(e.currentTarget.checked)} /> Include a shielded pool spend</label>
+        <Show when={pool()}>
+          <Input name="out" label="Pool payout in lamports" /><Input name="spend_wire_hex" label="Spend proof in hex" area />
+          <Input name="admission_hex" label="Credential admission in hex (optional)" area />
+          <label><input name="change" type="checkbox" checked={change()} onChange={e => setChange(e.currentTarget.checked)} /> Include change</label>
+          <Show when={change()}>
+            <Input name="commitment_hex" label="Note commitment in hex" /><Input name="leaf_index" label="Leaf index" />
+            <Input name="ciphertext_hex" label="Ciphertext in hex" area /><Input name="body_hex" label="Note body in hex" area />
+            <Input name="sealed_hex" label="Sealed data in hex (optional)" area />
           </Show>
         </Show>
       </Dispatch>

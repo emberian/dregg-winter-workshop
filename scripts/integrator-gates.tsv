@@ -1022,6 +1022,8 @@ studio	panzk-zkvm	lib	-	solana_squared::collection::store::tests::	light	-	--noc
 bounty-contract	panzk-zkvm	lib	-	bounty_hunter_shift_batch bounty_hunter_compaction bounty_hunter_multiport bounty_hunter_respects bounty_hunter_factors bounty_hunter_leaves bounty_hunter_folds bounty_hunter_makes	light	-	--nocapture
 pool5-consolidate-widths	panzk-zkvm	lib	-	all_widths_preserve_the_statement_and_reject_mutations	light	-	--nocapture
 evmlift	panzk-zkvm	lib	-	weth9_zk_proof_settles_through_evidence_verifier_and_refuses_spoofed_token	light	-	--nocapture
+evmlift	panzk-zkvm	lib	-	tokens_move_from_the_states_of_base_and_robinhood_chain a_token_moves_only_as_its_code_lets_it a_held_balance_does_not_move an_equity_is_received_with_a_credential	light	-	--nocapture
+evmlift	solana-squared-node	lib	-	dollars_a_shielded_note_and_usdc_on_base_move_in_one_transaction atomic_zksvm_zkevm_drgpool5	light	-	--nocapture
 ssq-fold	panzk-zkvm	lib	-	solana_squared::step::fold::tests::the_program_checks_its_children	light	-	--nocapture
 ssq-fold	panzk-zkvm	lib	-	solana_squared::step::fold::tests::folds_fold solana_squared::step::fold::tests::a_folds_receiver_holds_one_proof	heavy	-	--nocapture
 ssq-fold	panzk-zkvm	test:solana_squared_e2e	-	root::a_fold_of_folds_settles	heavy	-	--nocapture

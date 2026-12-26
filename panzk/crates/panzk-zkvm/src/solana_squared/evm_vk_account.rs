@@ -6,21 +6,15 @@
 //! ledger is as a chain has it, its balances words of a Merkle-Patricia trie. What holders have there the ledger keeps in the account's port: a token whose
 //! supply is all the `reserve`'s at first gives its holders what comes in by a leg, and takes back what goes out ([`Vault`], Lean `Backed`).
 //!
-//! **A leg is transfers of the token** ([`EvmProof`]). A leg may be settled either by a real
-//! `Weth9BlockCircuit` zero-knowledge [`SlabCircuitProof`] ([`Weth9ZkProof`], Lean
-//! `Weth9BlockCircuit.batch_sound`) verified against an admitted [`LoadedSlabCircuit`] with
-//! strict [`WETH9_CODE`] enforcement, or by opening the two tries directly and executing
-//! [`Step::run`]. In both modes the verifier checks that the port moves by what the reserve
-//! gave out, that whoever else pays signed the leg with its Ethereum key ([`Terms::message`]),
-//! and (with a venue) that every receiver shows an admitted credential at its door.
+//! **A leg is transfers of the token** ([`EvmProof`]). It is shown by a zero-knowledge proof of the batch's circuit
+//! ([`BatchZkProof`], Lean `Weth9BlockCircuit.batch_sound`, `TokenBlockCircuit.batch_state`), or by the nodes of the
+//! two tries, on which the verifier runs the transfers itself ([`Step::run`]). Either way it checks that the port moves
+//! by what the reserve gave out, that whoever else pays signed the leg with its Ethereum key ([`Terms::message`]), and
+//! (with a venue) that every receiver shows an admitted credential at its door.
 //!
-//! **What the token's code does**: for WETH9's deployed bytes ([`Terms::weth9`], [`WETH9_CODE`],
-//! slot 3, no holds, no venue), `transfer` is a theorem of the deployed bytecode run in Jaune
-//! (Lean `Weth9.transfer_ran`, `Weth9BlockCircuit.batch_sound`). Zero-knowledge settlement via
-//! [`Weth9ZkProof`] enforces [`Terms::is_verified_weth9`] and refuses caller-claimed non-WETH9
-//! token semantics. For custom tokens ([`Terms::usdc_on_base`], [`Terms::equity`]), direct MPT
-//! execution ([`Step::run`]) verifies the account's code hash against `terms.code` on the opened
-//! state trie.
+//! **What the token's code does** is a theorem of its deployed bytes, or the account is not taken ([`Law`]): WETH9,
+//! USDC on Base and the stock tokens on Robinhood Chain. The last two are proxies. Their code runs an implementation,
+//! asks whether it is paused and who is blocked, and those words are checked where the balances are.
 //!
 //! **Ledger and node integration**: [`EvmAccountLeg`] binds [`Terms`] and [`EvmProof`] into
 //! [`super::evidence::VkDesc::EvmAccount`] / [`super::evidence::Proof::EvmAccount`] so a single
@@ -44,6 +38,10 @@ use dsig_field::rng::XofRng;
 use dsig_slab::slab_circuit::{LoadedSlabCircuit, SlabCircuitProof, prove_slab_circuit, verify_slab_circuit};
 use dsig_solana_wire::keccak::{HostKeccak256, Keccak256Oracle as _};
 
+mod law;
+
+pub use law::*;
+
 use super::credentials::{Admission, Standing, Venue, admit};
 use super::fission::Book;
 use super::operator::signed_by;
@@ -63,8 +61,10 @@ pub enum Refused {
     Node,
     /// A node that the transfers need was not sent.
     Unopened,
-    /// The token's account is not there, or has another code.
+    /// The token's account is not there, has another code, or one that nothing is proved of.
     Token,
+    /// The token's code does not take the transfer: it is paused, a party is blocked, or it runs another implementation.
+    Law,
     /// A sender has less than it sends.
     Funds,
     /// A balance that the token's issuer froze.
@@ -83,7 +83,7 @@ pub enum Refused {
     Credential,
     /// It left before, or the vault does not have what it is owed.
     Left,
-    /// The `Weth9BlockCircuit` zero-knowledge proof did not verify or its circuit was not admitted.
+    /// The batch's zero-knowledge proof did not verify or its circuit was not admitted.
     Proof,
 }
 
@@ -543,6 +543,19 @@ fn take_arr<const N: usize>(b: &mut &[u8]) -> Option<[u8; N]> {
     Some(*head)
 }
 
+/// Whether there is one, then it.
+fn option<const N: usize>(x: &Option<[u8; N]>) -> Vec<u8> {
+    x.as_ref().map_or(vec![0], |x| [&[1], &x[..]].concat())
+}
+
+fn take_option<const N: usize>(b: &mut &[u8]) -> Option<Option<[u8; N]>> {
+    match take_u8(b)? {
+        0 => Some(None),
+        1 => Some(Some(take_arr(b)?)),
+        _ => None,
+    }
+}
+
 fn take_u32(b: &mut &[u8]) -> Option<usize> {
     usize::try_from(u32::from_le_bytes(take_arr::<4>(b)?)).ok()
 }
@@ -636,9 +649,11 @@ pub struct Terms {
     pub unit: u64,
     pub code: Word,
     /// The storage slot of the mapping of balances.
-    pub balances: u64,
+    pub balances: Word,
     /// Whether the top bit of a balance's word is the issuer's hold on it, as in Circle's `FiatTokenV2_2`.
     pub holds: bool,
+    /// The administrator of the token's proxy, for whom the proxy does not transfer.
+    pub admin: Option<Address>,
     /// The [`Venue::digest`] that whoever receives shows a credential for.
     pub venue: Option<Digest>,
     /// The one admitted circuit for this account. None permits only direct transitions.
@@ -648,25 +663,51 @@ pub struct Terms {
 impl Terms {
     /// A token with WETH9's deployed bytes: the terms of Lean's theorems.
     pub fn weth9(chain: u64, token: Address, reserve: Address, asset: Asset, unit: u64) -> Self {
-        Terms { chain, token, reserve, asset, unit, code: WETH9_CODE, balances: 3, holds: false, venue: None, circuit: None }
+        Terms { chain, token, reserve, asset, unit, code: WETH9_CODE, balances: word(3), holds: false, admin: None, venue: None, circuit: None }
     }
 
-    /// USDC as Base has it. `code` is the hash of the contract's bytes in the account's state.
-    pub fn usdc_on_base(reserve: Address, asset: Asset, code: Word) -> Self {
-        Terms { chain: BASE, token: BASE_USDC, reserve, asset, unit: 1, code, balances: 9, holds: true, venue: None, circuit: None }
+    /// USDC as Base has it, with its proxy's administrator.
+    pub fn usdc_on_base(reserve: Address, asset: Asset, admin: Address) -> Self {
+        Terms {
+            chain: BASE,
+            token: BASE_USDC,
+            reserve,
+            asset,
+            unit: 1,
+            code: USDC_PROXY_CODE,
+            balances: word(9),
+            holds: true,
+            admin: Some(admin),
+            venue: None,
+            circuit: None,
+        }
     }
 
-    /// A tokenized equity on Robinhood Chain, which nobody receives without a credential at `venue`. Where its balances are is of the contract's code.
-    pub fn equity(token: Address, reserve: Address, asset: Asset, unit: u64, code: Word, balances: u64, venue: Digest) -> Self {
-        Terms { chain: ROBINHOOD, token, reserve, asset, unit, code, balances, holds: false, venue: Some(venue), circuit: None }
+    /// A stock token on Robinhood Chain, which nobody receives without a credential at `venue`.
+    pub fn equity(token: Address, reserve: Address, asset: Asset, unit: u64, venue: Digest) -> Self {
+        Terms {
+            chain: ROBINHOOD,
+            token,
+            reserve,
+            asset,
+            unit,
+            code: EQUITY_CODE,
+            balances: EQUITY_BALANCES,
+            holds: false,
+            admin: None,
+            venue: Some(venue),
+            circuit: None,
+        }
     }
 
-    /// Whether these terms describe the formally verified WETH9 token contract
-    /// (Lean `Weth9.code`, storage mapping slot 3, no issuer holds, no venue door).
-    /// Zero-knowledge `Weth9BlockCircuit` settlement requires this exact predicate so
-    /// caller-claimed non-WETH9 contracts cannot reuse a WETH9 circuit proof.
+    /// What is proved of the token's code, where something is.
+    pub fn law(&self) -> Option<Law> {
+        Law::of(self)
+    }
+
+    /// Whether these terms are of Lean's `Terms`: WETH9's deployed bytes, balances at slot 3, no holds and no venue.
     pub fn is_verified_weth9(&self) -> bool {
-        (self.code, self.balances, self.holds, self.venue) == (WETH9_CODE, 3, false, None)
+        (self.code, self.balances, self.holds, self.admin, self.venue) == (WETH9_CODE, word(3), false, None, None)
     }
 
     /// The account's key: `SSQMOSVK1` over the terms and the rule that gives the circuit of a leg (Lean `Terms.vk`). Terms that are not WETH9's are
@@ -677,8 +718,8 @@ impl Terms {
         let mut rule = if self.is_verified_weth9() {
             [framed(b"Weth9BlockCircuit.batchKey/v1"), framed(&self.code)].concat()
         } else {
-            let more = [&self.balances.to_le_bytes()[..], &[self.holds as u8], self.venue.as_ref().map_or(&[][..], |v| v)].concat();
-            [framed(b"solana-squared.evm-token/v1"), framed(&self.code), framed(&more)].concat()
+            let more = [&self.balances[..], &[self.holds as u8], &option(&self.admin), &option(&self.venue)].concat();
+            [framed(b"solana-squared.evm-token/v2"), framed(&self.code), framed(&more)].concat()
         };
         let mut root = [0; 32];
         if let Some(pin) = self.circuit {
@@ -690,7 +731,7 @@ impl Terms {
 
     /// Canonical wire encoding of [`Terms`].
     pub fn to_bytes(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(107 + 50 * (self.venue.iter().count() + self.circuit.iter().count()));
+        let mut out = Vec::with_capacity(252);
         self.write_bytes(&mut out);
         out
     }
@@ -702,14 +743,11 @@ impl Terms {
         out.extend_from_slice(&self.asset.to_le_bytes());
         out.extend_from_slice(&self.unit.to_le_bytes());
         out.extend_from_slice(&self.code);
-        out.extend_from_slice(&self.balances.to_le_bytes());
+        out.extend_from_slice(&self.balances);
         out.push(u8::from(self.holds));
-        for digest in [self.venue, self.circuit] {
-            out.push(u8::from(digest.is_some()));
-            if let Some(v) = digest {
-                out.extend_from_slice(&v);
-            }
-        }
+        out.extend(option(&self.admin));
+        out.extend(option(&self.venue));
+        out.extend(option(&self.circuit));
     }
 
     /// Parse canonical bytes written by [`Self::to_bytes`].
@@ -725,23 +763,16 @@ impl Terms {
         let asset = take_u64(b)?;
         let unit = take_u64(b)?;
         let code = take_arr::<32>(b)?;
-        let balances = take_u64(b)?;
+        let balances = take_arr::<32>(b)?;
         let holds = match take_u8(b)? {
             0 => false,
             1 => true,
             _ => return None,
         };
-        let venue = match take_u8(b)? {
-            0 => None,
-            1 => Some(take_arr::<50>(b)?),
-            _ => return None,
-        };
-        let circuit = match take_u8(b)? {
-            0 => None,
-            1 => Some(take_arr::<50>(b)?),
-            _ => return None,
-        };
-        Some(Terms { chain, token, reserve, asset, unit, code, balances, holds, venue, circuit })
+        let admin = take_option::<20>(b)?;
+        let venue = take_option::<50>(b)?;
+        let circuit = take_option::<50>(b)?;
+        Some(Terms { chain, token, reserve, asset, unit, code, balances, holds, admin, venue, circuit })
     }
 
     /// The account's commitment to a state's root after `seq` batches (Lean `Terms.commit`).
@@ -768,7 +799,7 @@ impl Terms {
 
     /// The slot of `a`'s balance.
     pub fn slot(&self, a: &Address) -> Word {
-        keccak(&[&[0; 12], a, &word(self.balances.into())])
+        mapped(&self.balances, a)
     }
 
     /// A balance out of its word.
@@ -828,8 +859,8 @@ pub struct Transfer {
 /// Words of a chunk of the posted batch (Lean `chunkLen`).
 const CHUNK: usize = 84;
 
-/// Fiat-Shamir domain context for `Weth9BlockCircuit.batchCircuit` proofs.
-pub const WETH9_BATCH_CONTEXT: &[u8] = b"weth9-batch";
+/// Fiat-Shamir domain context for the proofs of batches.
+pub const BATCH_CONTEXT: &[u8] = b"evm-token-batch";
 
 /// The batch as it is posted (Lean `Posted`): the numbers of holders and of transfers, the holders, and each transfer by the places of its two.
 pub fn posted(transfers: &[Transfer]) -> Check<Vec<u64>> {
@@ -966,12 +997,11 @@ fn reserve_moved(terms: &Terms, transfers: &[Transfer]) -> Check<i64> {
     moved.ok_or(Refused::Port)
 }
 
-/// A real `Weth9BlockCircuit.batchCircuit` zero-knowledge [`SlabCircuitProof`] settling a batch
-/// of WETH9 transfers between two Ethereum state roots without opening MPT witness nodes on the
-/// verifier (Lean `Weth9BlockCircuit.batch_sound`).
+/// A zero-knowledge proof of a batch's circuit (Lean `Weth9BlockCircuit.batchCircuit`, `TokenBlockCircuit.batchCircuit`): the transfers take one state root
+/// to the other by the token's code, and no node of either trie is sent.
 #[derive(Clone, Debug)]
-pub struct Weth9ZkProof {
-    /// 50-byte [`LoadedSlabCircuit::digest50`] of the Lean-emitted `Weth9BlockCircuit`.
+pub struct BatchZkProof {
+    /// [`LoadedSlabCircuit::digest50`] of the circuit.
     pub circuit_digest: Digest,
     /// Seventeen public words: `[before_root(4 LE), after_root(4 LE), token_addr(4), batch_digest(4 LE), n_transfers(1)]`.
     pub pub_io: [u64; 17],
@@ -981,7 +1011,6 @@ pub struct Weth9ZkProof {
     pub seq: u64,
     /// Security profile verified by [`verify_slab_circuit`].
     pub profile: BinZkProfile,
-    /// Zero-knowledge proof for the admitted `Weth9BlockCircuit`.
     pub proof: SlabCircuitProof,
 }
 
@@ -989,7 +1018,7 @@ pub struct Weth9ZkProof {
 /// consecutive, so retaining just one proof bounds memory even for refused actions.
 /// Cloning a draft shares immutable evidence without sharing mutable state.
 #[derive(Clone, Default)]
-pub struct Weth9Memo {
+pub struct BatchMemo {
     last: std::cell::RefCell<Option<Arc<VerifiedSlab>>>,
     #[cfg(test)]
     checks: std::cell::Cell<usize>,
@@ -1002,10 +1031,10 @@ struct VerifiedSlab {
     proof: SlabCircuitProof,
 }
 
-impl Weth9ZkProof {
+impl BatchZkProof {
     // Domain and destination are constants here. The other arguments must
     // match exactly, including the proof read back from the wire.
-    fn check_slab(&self, circuit: &Arc<LoadedSlabCircuit>, memo: Option<&Weth9Memo>) -> Check<()> {
+    fn check_slab(&self, circuit: &Arc<LoadedSlabCircuit>, memo: Option<&BatchMemo>) -> Check<()> {
         if let Some(memo) = memo {
             if memo.last.borrow().as_ref().is_some_and(|ok| {
                 Arc::ptr_eq(&ok.circuit, circuit) && ok.words == self.pub_io
@@ -1017,7 +1046,7 @@ impl Weth9ZkProof {
             memo.checks.set(memo.checks.get() + 1);
         }
         verify_slab_circuit(
-            circuit, &self.pub_io, WETH9_BATCH_CONTEXT, self.profile, Destination::Offchain, &self.proof,
+            circuit, &self.pub_io, BATCH_CONTEXT, self.profile, Destination::Offchain, &self.proof,
         ).map_err(|_| Refused::Proof)?;
         if let Some(memo) = memo {
             memo.last.replace(Some(Arc::new(VerifiedSlab {
@@ -1027,7 +1056,7 @@ impl Weth9ZkProof {
         Ok(())
     }
 
-    /// Prove a `Weth9BlockCircuit` batch with [`prove_slab_circuit`] under [`WETH9_BATCH_CONTEXT`].
+    /// Prove a batch with [`prove_slab_circuit`] under [`BATCH_CONTEXT`].
     pub fn prove(
         circuit: &LoadedSlabCircuit,
         pub_io: [u64; 17],
@@ -1041,12 +1070,12 @@ impl Weth9ZkProof {
             circuit,
             &pub_io,
             witness,
-            WETH9_BATCH_CONTEXT,
+            BATCH_CONTEXT,
             profile,
             Destination::Offchain,
             &mut XofRng::from_seed(seed),
         )
-        .map_err(|e| format!("weth9 batch prove: {e:?}"))?;
+        .map_err(|e| format!("batch prove: {e:?}"))?;
         Ok(Self {
             circuit_digest: *circuit.digest50(),
             pub_io,
@@ -1057,11 +1086,8 @@ impl Weth9ZkProof {
         })
     }
 
-    /// Verify the `Weth9BlockCircuit` proof against `terms` and the verifier's admitted circuit table.
-    ///
-    /// Strictly requires [`Terms::is_verified_weth9`] (`WETH9_CODE`, slot 3, no holds, no venue),
-    /// an admitted circuit matching `circuit_digest` with 17 public words, exact token address and
-    /// posted batch digest binding, and a valid [`verify_slab_circuit`] proof.
+    /// Verify the proof against `terms` and the circuits the verifier admitted: a token whose code has a [`Law`], which takes every posted transfer, the one
+    /// circuit that the terms pin, with 17 public words, the token's address and the posted batch's digest among them.
     pub fn verify_run(
         &self,
         terms: &Terms,
@@ -1074,11 +1100,9 @@ impl Weth9ZkProof {
         &self,
         terms: &Terms,
         circuits: &BTreeMap<Digest, Arc<LoadedSlabCircuit>>,
-        memo: Option<&Weth9Memo>,
+        memo: Option<&BatchMemo>,
     ) -> Check<(Word, Ran, Vec<Transfer>)> {
-        if !terms.is_verified_weth9() {
-            return Err(Refused::Token);
-        }
+        let law = terms.law().ok_or(Refused::Token)?;
         if terms.circuit != Some(self.circuit_digest) {
             return Err(Refused::Proof);
         }
@@ -1092,6 +1116,9 @@ impl Weth9ZkProof {
         let transfers = decode_posted(&self.posted)?;
         if transfers.len() as u64 != self.pub_io[16] {
             return Err(Refused::Batch);
+        }
+        if !transfers.iter().all(|t| law.takes(t)) {
+            return Err(Refused::Law);
         }
         let batch = batch_digest(&self.posted);
         if batch != words_to_word_le(&self.pub_io[12..16]) {
@@ -1151,13 +1178,18 @@ impl Weth9ZkProof {
     }
 }
 
+/// Everybody who sends or receives, once.
+fn parties(transfers: &[Transfer]) -> Vec<Address> {
+    transfers.iter().flat_map(|t| [t.from, t.to]).collect::<BTreeSet<_>>().into_iter().collect()
+}
+
 /// Transfers from one state to another, with the nodes that show them.
 #[derive(Clone, Debug)]
 pub struct Step {
     /// The root before, and how many batches there were.
     pub root: Word,
     pub seq: u64,
-    /// Nodes of the state's trie and of the token's storage, in any order.
+    /// Nodes of the state's trie and of the accounts' storage, in any order.
     pub nodes: Vec<Vec<u8>>,
     pub transfers: Vec<Transfer>,
 }
@@ -1172,13 +1204,14 @@ pub struct Ran {
 }
 
 impl Step {
-    /// An empty step placeholder used when an [`EvmProof`] settles via [`Weth9ZkProof`].
+    /// An empty step placeholder used when an [`EvmProof`] settles by a [`BatchZkProof`].
     pub fn empty() -> Self {
         Self { root: [0; 32], seq: 0, nodes: Vec::new(), transfers: Vec::new() }
     }
 
-    /// Run the transfers on the opened state. The root after is of the whole state: what is not opened is as it was.
+    /// Run the transfers on the opened state, where the token's code runs them. The root after is of the whole state: what is not opened is as it was.
     pub fn run(&self, terms: &Terms) -> Check<Ran> {
+        let law = terms.law().ok_or(Refused::Token)?;
         let batch = batch_digest(&posted(&self.transfers)?);
         let nodes: BTreeMap<Word, &[u8]> = self.nodes.iter().map(|n| (keccak(&[n]), &n[..])).collect();
         let state = Node::open(&self.root, &nodes)?;
@@ -1188,6 +1221,10 @@ impl Step {
             return Err(Refused::Token);
         }
         let mut storage = Node::open(&token.storage, &nodes)?;
+        law.ready(&state, &storage, &nodes, &parties(&self.transfers))?;
+        if !self.transfers.iter().all(|t| law.takes(t)) {
+            return Err(Refused::Law);
+        }
         for t in &self.transfers {
             let (a, b) = (terms.slot(&t.from), terms.slot(&t.to));
             // The debit, then the credit on what the debit left: a transfer to oneself moves nothing.
@@ -1260,13 +1297,12 @@ impl Step {
     }
 }
 
-/// A leg's proof: either a real `Weth9BlockCircuit` zero-knowledge proof (`zk: Some(...)`) or
-/// MPT witness nodes + transfers (`step`), together with payer Ethereum signatures and optional
-/// venue receiver credentials.
+/// A leg's proof: the batch's circuit (`zk`), or the nodes and the transfers (`step`), with the Ethereum signatures of whoever pays and, with a venue, the
+/// credentials of whoever receives.
 #[derive(Clone, Debug)]
 pub struct EvmProof {
     pub step: Step,
-    pub zk: Option<Box<Weth9ZkProof>>,
+    pub zk: Option<Box<BatchZkProof>>,
     pub signatures: Vec<Signature>,
     pub admissions: Vec<(Address, Admission)>,
 }
@@ -1279,13 +1315,13 @@ pub struct Door<'a> {
 }
 
 impl EvmProof {
-    /// Construct a direct MPT-witnessed proof (for non-ZK execution or custom token rules).
+    /// Construct a direct MPT-witnessed proof that the verifier runs itself.
     pub fn from_step(step: Step, signatures: Vec<Signature>, admissions: Vec<(Address, Admission)>) -> Self {
         Self { step, zk: None, signatures, admissions }
     }
 
-    /// Construct a `Weth9BlockCircuit` zero-knowledge proof leg.
-    pub fn from_zk(zk: Weth9ZkProof, signatures: Vec<Signature>, admissions: Vec<(Address, Admission)>) -> Self {
+    /// Construct a leg of a batch's zero-knowledge proof.
+    pub fn from_zk(zk: BatchZkProof, signatures: Vec<Signature>, admissions: Vec<(Address, Admission)>) -> Self {
         Self { step: Step::empty(), zk: Some(Box::new(zk)), signatures, admissions }
     }
 
@@ -1296,8 +1332,7 @@ impl EvmProof {
         self.check_with_circuits(terms, st, door, &empty, &|d| *d)
     }
 
-    /// Full verifier for both `Weth9BlockCircuit` ZK proofs (`self.zk = Some(..)`) and direct MPT
-    /// execution (`self.zk = None`). `name` projects a 50-byte [`Terms::commit`] digest into the
+    /// Full verifier, of a batch's proof (`self.zk = Some(..)`) and of nodes (`self.zk = None`). `name` projects a 50-byte [`Terms::commit`] digest into the
     /// ledger form's commitment space (identity for `Form::Kernel`, `wide(&short(d))` for `Form::Step`).
     pub fn check_with_circuits(
         &self,
@@ -1319,7 +1354,7 @@ impl EvmProof {
         door: Option<Door<'_>>,
         circuits: &BTreeMap<Digest, Arc<LoadedSlabCircuit>>,
         name: &dyn Fn(&Digest) -> Digest,
-        memo: Option<&Weth9Memo>,
+        memo: Option<&BatchMemo>,
     ) -> Check<Ran> {
         let (before_root, seq, ran, decoded_transfers);
         let transfers: &[Transfer] = if let Some(zk) = &self.zk {
@@ -1344,7 +1379,9 @@ impl EvmProof {
         if seq.checked_add(1).is_none_or(|next| name(&terms.commit(&ran.root, next)) != st.after) {
             return Err(Refused::After);
         }
-        if st.deltas != [Delta { asset: terms.asset, delta: ran.moved }] {
+        // A step ledger names lamports in every leg, and the other asset only where some of it moves.
+        let moves = |d: &&Delta| d.delta != 0;
+        if !st.deltas.iter().filter(moves).eq([Delta { asset: terms.asset, delta: ran.moved }].iter().filter(moves)) {
             return Err(Refused::Port);
         }
         let message = terms.message(st, ran.moved, &ran.batch);
@@ -1404,7 +1441,7 @@ impl EvmProof {
     fn read_bytes(b: &mut &[u8]) -> Option<Self> {
         let (step, zk) = match take_u8(b)? {
             0 => (Step::read_bytes(b)?, None),
-            1 => (Step::empty(), Some(Box::new(Weth9ZkProof::read_bytes(b)?))),
+            1 => (Step::empty(), Some(Box::new(BatchZkProof::read_bytes(b)?))),
             _ => return None,
         };
         let n_sigs = take_u32(b)?;
@@ -1431,7 +1468,7 @@ impl EvmProof {
 
 /// A self-contained leg evidence value for [`super::evidence::Proof::EvmAccount`], carrying the
 /// account's [`Terms`] (checked against the account's registered `vk = terms.vk()`) and its
-/// [`EvmProof`] (either a `Weth9BlockCircuit` ZK proof or an MPT-witnessed step).
+/// [`EvmProof`].
 #[derive(Clone, Debug)]
 pub struct EvmAccountLeg {
     pub terms: Terms,
@@ -1475,15 +1512,28 @@ pub struct Vault {
     pub seq: u64,
     state: Node,
     storage: Node,
+    /// The storage of the other accounts of the token's [`Law`].
+    others: BTreeMap<Address, Node>,
 }
 
 impl Vault {
-    /// A state with the token's account alone, whose supply is the reserve's.
+    /// A state with the token's account and those its code needs, open for everybody, whose supply is the reserve's.
     pub fn new(terms: Terms, supply: Word) -> Check<Self> {
-        let storage = Node::Empty.store(&terms.slot(&terms.reserve), &terms.free(supply)?)?;
-        let token = Held { nonce: vec![1], balance: vec![], storage: storage.root(), code: terms.code };
-        let state = Node::Empty.put(&nibbles(&keccak(&[&terms.token])), token.encoded())?;
-        Ok(Vault { terms, seq: 0, state, storage })
+        let law = terms.law().ok_or(Refused::Token)?;
+        let fill = |s: Node, words: Vec<(Word, Need)>| words.into_iter().try_fold(s, |s, (k, need)| s.store(&k, &need.first()));
+        let storage = fill(Node::Empty.store(&terms.slot(&terms.reserve), &terms.free(supply)?)?, law.fixed())?;
+        let account = |state: Node, a: &Address, storage: &Node, code| {
+            let held = Held { nonce: vec![1], balance: vec![], storage: storage.root(), code };
+            state.put(&nibbles(&keccak(&[a])), held.encoded())
+        };
+        let mut state = account(Node::Empty, &terms.token, &storage, terms.code)?;
+        let mut others = BTreeMap::new();
+        for o in law.others() {
+            let s = fill(Node::Empty, o.fixed)?;
+            state = account(state, &o.address, &s, o.code)?;
+            others.insert(o.address, s);
+        }
+        Ok(Vault { terms, seq: 0, state, storage, others })
     }
 
     pub fn root(&self) -> Word {
@@ -1500,12 +1550,23 @@ impl Vault {
 
     /// The transfers with the nodes that show them.
     pub fn step(&self, transfers: Vec<Transfer>) -> Step {
-        let mut nodes: BTreeSet<Vec<u8>> = self.state.proof(&nibbles(&keccak(&[&self.terms.token])), 0).into_iter().collect();
-        let keys: BTreeSet<_> = transfers.iter().flat_map(|t| [t.from, t.to])
-            .map(|a| nibbles(&keccak(&[&self.terms.slot(&a)]))).collect();
-        if !keys.is_empty() {
-            let few = transfers.len().saturating_mul(2).saturating_add(1);
-            self.storage.gather(keys.iter().map(Vec::as_slice).collect(), few, true, &mut nodes);
+        let mut nodes = BTreeSet::new();
+        let others = self.terms.law().map_or(vec![], |l| l.others());
+        let fixed = self.terms.law().map_or(vec![], |l| l.fixed());
+        let accounts: Vec<_> = others.iter().map(|o| o.address).chain([self.terms.token]).map(|a| nibbles(&keccak(&[&a]))).collect();
+        self.state.gather(accounts.iter().map(Vec::as_slice).collect(), 0, true, &mut nodes);
+        let parties = parties(&transfers);
+        let mut open = |storage: &Node, slots: Vec<Word>, few| {
+            let keys: BTreeSet<_> = slots.iter().map(|k| nibbles(&keccak(&[k]))).collect();
+            if !keys.is_empty() && *storage != Node::Empty {
+                storage.gather(keys.iter().map(Vec::as_slice).collect(), few, true, &mut nodes);
+            }
+        };
+        let balances = parties.iter().map(|a| self.terms.slot(a)).chain(fixed.iter().map(|f| f.0)).collect();
+        open(&self.storage, balances, transfers.len().saturating_mul(2).saturating_add(1));
+        for o in &others {
+            let clear = o.clear.iter().flat_map(|b| parties.iter().map(|a| mapped(&word((*b).into()), a)));
+            open(&self.others[&o.address], o.fixed.iter().map(|f| f.0).chain(clear).collect(), 0);
         }
         Step { root: self.root(), seq: self.seq, nodes: nodes.into_iter().collect(), transfers }
     }
@@ -1513,6 +1574,10 @@ impl Vault {
     /// The state after transfers that were taken.
     pub fn follow(&self, transfers: &[Transfer]) -> Check<Self> {
         let (mut v, terms) = (self.clone(), &self.terms);
+        let law = terms.law().ok_or(Refused::Token)?;
+        if !transfers.iter().all(|t| law.takes(t)) {
+            return Err(Refused::Law);
+        }
         for t in transfers {
             let (a, b) = (terms.slot(&t.from), terms.slot(&t.to));
             let left = sub(&terms.free(v.storage.word(&a)?)?, &t.amount).ok_or(Refused::Funds)?;
@@ -1546,6 +1611,7 @@ impl Vault {
         out.extend_from_slice(&self.seq.to_le_bytes());
         self.state.write_bytes(&mut out);
         self.storage.write_bytes(&mut out);
+        self.others.values().for_each(|s| s.write_bytes(&mut out));
         out
     }
 
@@ -1554,7 +1620,10 @@ impl Vault {
         let seq = take_u64(&mut b)?;
         let state = Node::read_bytes(&mut b, 0)?;
         let storage = Node::read_bytes(&mut b, 0)?;
-        b.is_empty().then_some(Vault { terms, seq, state, storage })
+        let mut others = terms.law()?.others();
+        others.sort_by_key(|o| o.address);
+        let others = others.iter().map(|o| Some((o.address, Node::read_bytes(&mut b, 0)?))).collect::<Option<_>>()?;
+        b.is_empty().then_some(Vault { terms, seq, state, storage, others })
     }
 }
 
@@ -1763,7 +1832,7 @@ pub struct Atomic<'a> {
     pub instance: Root,
     pub terms: &'a [Terms],
     pub door: Option<Door<'a>>,
-    /// Admitted `Weth9BlockCircuit` circuits keyed by [`LoadedSlabCircuit::digest50`].
+    /// Admitted circuits by [`LoadedSlabCircuit::digest50`].
     pub circuits: &'a BTreeMap<Digest, Arc<LoadedSlabCircuit>>,
     /// The program that has the token's accounts on Solana.
     pub program: Word,

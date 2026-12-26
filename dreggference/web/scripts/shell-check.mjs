@@ -113,7 +113,7 @@ async function clearingChecks() {
     const hash = h => Buffer.from(keccak_256(Buffer.from(h, "hex"))).toString("hex");
     const leaf = "f86aa120" + hash("ab".repeat(20)) + "b846f8448080a0" + word(20) + "a0" + word(21);
     data["/evm"].accounts.push({ address: word(255), root: hash(leaf), asset: "0", seq: "0", chain: "1", token: "ab".repeat(20),
-      reserve: "12".repeat(20), vk: "cd".repeat(50), port: [], unit: "1", verifiedWeth9: false, hasLocalVault: true });
+      reserve: "12".repeat(20), vk: "cd".repeat(50), port: [], unit: "1", law: "weth9", hasLocalVault: true });
     data["/markets"] = { slot: "1", asset: "1", books: [], clmm: { address: word(13), ranges: [], sqrtPrice: "18446744073709551616" },
       hall: { address: word(14), market: { goods: [] }, waiting: [], ended: [], resolved: [] },
       darkLadder: { address: word(4), asset: "1", lotSize: "10", cursor: 1, totalLots: 2, baseLots: "1", quoteLamports: "80",

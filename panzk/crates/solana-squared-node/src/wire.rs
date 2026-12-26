@@ -2789,8 +2789,8 @@ pub enum MempoolAction {
         signer_pubkey_hex: Option<String>,
     },
     /// Create an Ethereum-state account (`VkDesc::EvmAccount`) initialized from canonical
-    /// [`evm_vk_account::Terms`], with optional local MPT reserve supply and optional Lean-emitted
-    /// `Weth9BlockCircuit` (`SLCL`/`SLBC`) admission.
+    /// [`evm_vk_account::Terms`] of a token whose code something is proved of ([`evm_vk_account::Law`]),
+    /// with an optional local supply of the reserve's and the optional circuit (`SLCL`/`SLBC`) that the terms pin.
     EvmAccountCreate {
         terms_hex: String,
         #[serde(default)]
@@ -2802,10 +2802,10 @@ pub enum MempoolAction {
         #[serde(default)]
         number: u64,
     },
-    /// Atomically execute an `EvmAccount` transition (`Proof::EvmAccount` — either a real
-    /// `Weth9BlockCircuit` `SlabCircuitProof` or an MPT-witnessed step) composed in ONE ledger
-    /// transaction with an optional zkSVM signed payer leg and an optional `DRGPOOL5` shielded
-    /// pool `Op::Pay` leg.
+    /// A batch of a token's transfers on an Ethereum-state account (`Proof::EvmAccount`: the proof of
+    /// its circuit, or the nodes of its tries), in one transaction with an optional signed payer and
+    /// an optional payment of lamports out of shielded notes. The ledger balances each asset over the
+    /// legs, and none of them is done without the others.
     EvmAccountStep {
         account: Root,
         salt: Root,
@@ -3574,7 +3574,7 @@ pub enum RpcRequest {
     GetAgentBrain { key_hex: String },
     /// `GET /claims`: live claims markets, keyless `ScoringDealer` Q62 hull quotes & NURBS density, and polytope margin covers.
     GetClaims,
-    /// `GET /evm`: live `VkDesc::EvmAccount` Ethereum-state accounts and admitted `Weth9BlockCircuit` digests.
+    /// `GET /evm`: live `VkDesc::EvmAccount` Ethereum-state accounts and the digests of the circuits admitted for them.
     GetEvmAccounts,
     /// `GET /chains`: what the network follows of other chains.
     GetChains,
