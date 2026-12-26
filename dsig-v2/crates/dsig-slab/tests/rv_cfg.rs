@@ -121,7 +121,7 @@ fn key() -> (Vec<u8>, MosaicVkArtifact) {
             u32s(&mut b, &[0, 1, 0, 36, 83]);
         }
     }
-    let desc = MosaicSubcubeDesc::pack_layout(&[(0, 13), (1, 13), (2, 13)]);
+    let desc = MosaicSubcubeDesc::pack_layout(&[(0, 13), (1, 13), (2, 13), (3, 11), (4, 9)]);
     let gbf_structure_root = derive_gbf_root_from_bytes(&b);
     let vk = derive_mosaic_vk(&desc, &gbf_structure_root);
     (
@@ -230,6 +230,13 @@ fn rv_cfg_ragged_roundtrip() {
 fn rv_cfg_rejects_bad_files_and_lanes() {
     let (mut b, m) = key();
     let vk = RvCfgVerifyingKey::from_bytes(&b, &m.to_mosvk_bytes()).unwrap();
+    let desc = MosaicSubcubeDesc::pack_layout(&[(0, 13)]);
+    let other = MosaicVkArtifact {
+        vk: derive_mosaic_vk(&desc, &m.gbf_structure_root),
+        desc,
+        gbf_structure_root: m.gbf_structure_root,
+    };
+    assert!(RvCfgVerifyingKey::from_bytes(&b, &other.to_mosvk_bytes()).is_err());
     b[8] ^= 1;
     assert!(RvCfgVerifyingKey::from_bytes(&b, &m.to_mosvk_bytes()).is_err());
     let mut rng = XofRng::from_os().unwrap();

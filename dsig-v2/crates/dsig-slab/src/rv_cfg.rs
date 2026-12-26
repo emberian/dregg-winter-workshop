@@ -17,9 +17,10 @@
 mod plan;
 mod proof;
 
-use crate::mosaic_vk::{MosaicVkArtifact, derive_gbf_root_from_bytes};
+use crate::mosaic_vk::{MosaicVkArtifact, derive_gbf_root_from_bytes, subcube_log_bits};
 use crate::twist::mem_port::{MemImage, PageMap};
 use crate::{LinkPort, LoadedSlabCircuit};
+use dsig_binfield::mosaic_gbf2::MosaicSubcubeDesc;
 use dsig_field::keccak::{DOMAIN_IDEAL_ORACLE, turboshake256};
 
 pub use proof::RvCfgMode;
@@ -220,7 +221,16 @@ impl RvCfgVerifyingKey {
                 ports,
             });
         }
-        if !c.0.is_empty() {
+        // Match RvLift.Cfg.staticLayout? exactly. A different descriptor
+        // with a correctly recomputed SSQMOSVK1 is still not this book.
+        let mut specs: Vec<_> = regions
+            .iter()
+            .enumerate()
+            .map(|(i, r)| (i as u32, subcube_log_bits(r.circuit.num_words())))
+            .collect();
+        specs.push((n as u32, subcube_log_bits(text.len())));
+        specs.push((n as u32 + 1, subcube_log_bits(rom.len())));
+        if !c.0.is_empty() || artifact.desc != MosaicSubcubeDesc::pack_layout(&specs) {
             return None;
         }
         let mut digest = [0; 32];
