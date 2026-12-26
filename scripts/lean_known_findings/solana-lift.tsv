@@ -112,4 +112,5 @@ proof[unused-hypothesis]	SolanaLift.Vault.Rec.settled	excess: ex
 proof[unused-hypothesis]	SolanaLift.Vault.Stakers.signatures_ok	excess: T, rD
 proof[unused-hypothesis]	SolanaLift.Vault.anyone_reclaims	excess: fresh
 proof[unused-hypothesis]	SolanaLift.Vault.round_ends	excess: hy
+proof[unused-hypothesis]	SolanaLift.Vault.wordIn_leB	excess: hk
 shape[constant-checker]	SolanaLift.Vault.nothing	meant: the empty spec of quiet_kept, for handlers that say nothing of the accounts themselves
