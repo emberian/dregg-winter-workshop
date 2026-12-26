@@ -1,4 +1,5 @@
 import PanZk.Passkey.StandardVc
+import Dsig.Tooth
 
 /-!
 # What the credential circuit establishes
@@ -244,10 +245,43 @@ def textLen (b64 : Bool) (L : Nat) : Nat := if b64 then (4 * L + 2) / 3 else L
 def Written (b64 : Bool) (v : List UInt8) (text : Nat → UInt8) : Prop :=
   encode b64 v = take text (if b64 then 43 else 32)
 
-/-- A number read from a document lies in its range. -/
+/-- The public mask check in `standard_vc.rs` counts active positions in the twenty-byte
+window. Inactive bytes, including separators in dates, contribute no decimal place. -/
+def Num.active (n : Num) : Nat := (List.range 20).countP n.act
+
+theorem digits_lt_pow (act : Nat → Bool) (f : Nat → UInt8) (k : Nat)
+    (valid : ∀ p, p < k → act p = true → 48 ≤ (f p).toNat ∧ (f p).toNat ≤ 57) :
+    digits act f k < 10 ^ (List.range k).countP act := by
+  induction k with
+  | zero => simp [digits]
+  | succ k ih =>
+    have prev := ih fun p hp => valid p (by omega)
+    rw [digits, List.range_succ, List.countP_append, List.countP_singleton]
+    cases ha : act k with
+    | false => simpa using prev
+    | true =>
+      have hi := (valid k (by omega) ha).2
+      simp only [ite_true, Nat.pow_succ]
+      omega
+
+/-- A number read from a document is exactly its decimal value and lies in its range. -/
 def NumHolds (n : Num) (doc : Nat → UInt8) (v : BitVec 64) : Prop :=
   (∀ p, p < 20 → n.act p = true → 48 ≤ (doc (n.off + p)).toNat ∧ (doc (n.off + p)).toNat ≤ 57) ∧
-  v.toNat = digits n.act (fun p => doc (n.off + p)) 20 % 2 ^ 64 ∧ n.lo ≤ v.toNat ∧ v.toNat ≤ n.hi
+  v.toNat = digits n.act (fun p => doc (n.off + p)) 20 ∧ n.lo ≤ v.toNat ∧ v.toNat ≤ n.hi
+
+theorem NumHolds.decimal_bounds {n : Num} {doc : Nat → UInt8} {v : BitVec 64} (h : NumHolds n doc v) :
+    n.lo ≤ digits n.act (fun p => doc (n.off + p)) 20 ∧ digits n.act (fun p => doc (n.off + p)) 20 ≤ n.hi := by
+  rw [← h.2.1]
+  exact h.2.2
+
+/-- Twenty nines would pass a range check on the residue alone. -/
+#tooth tooth_decimal_wrap :
+    let n : Num := ⟨0, fun _ => true, 7766279631452241919, 7766279631452241919⟩
+    let doc : Nat → UInt8 := fun _ => 57
+    n.active > 19 ∧ digits n.act doc 20 % 2 ^ 64 = n.hi ∧
+      ¬NumHolds n doc (BitVec.ofNat 64 n.hi) := by
+  refine ⟨by decide, by decide, fun h => ?_⟩
+  exact absurd h.2.1 (by decide)
 
 /-! ## The gadgets of the circuit -/
 
@@ -289,7 +323,7 @@ theorem field_sound (z : Size) (J : Src) (o : Nat) (hT : T[0]? = some (byteTable
     rw [hC p (by omega), ite_eq_left (by simp; omega), hV p (by omega), hov, Nat.add_comm]
 
 theorem numIn_sound (X : Src) (r d bits : Nat) (n : Num) (hT : T[1]? = some (byteTable digVal))
-    (hbits : bits ≤ 64) (hoff : n.off < 2 ^ bits) (hlo : n.lo < 2 ^ 64) (hhi : n.hi < 2 ^ 64)
+    (hbits : bits ≤ 64) (hoff : n.off < 2 ^ bits) (hlo : n.lo < 2 ^ 64) (hhi : n.hi < 2 ^ 64) (cap : n.active ≤ 19)
     (hr : ∀ j, j < 3 → w (r + j) = numWords n j) (hd : ∀ j, j < 5 → w (d + j) = packMask n.act j) :
     Sound T w (numIn X r d bits) fun v => NumHolds n (B w X) (w v) := by
   have hov : (w r).toNat % 2 ^ bits = n.off := by
@@ -315,7 +349,10 @@ theorem numIn_sound (X : Src) (r d bits : Nat) (n : Num) (hT : T[1]? = some (byt
       induction k with
       | zero => intro _; rfl
       | succ k ih => intro hk; simp only [digits, ih (by omega), hVB k (by omega)]
-    rw [hv.2, show 4 * 5 = 20 from rfl, this 20 (Nat.le_refl _)]
+    have bound : digits n.act (B w V) 20 < 2 ^ 64 :=
+      Nat.lt_trans (Nat.lt_of_lt_of_le (digits_lt_pow n.act (B w V) 20 hv.1)
+        (Nat.pow_le_pow_right (by decide) (show (List.range 20).countP n.act ≤ 19 from cap))) (by decide)
+    rw [hv.2, show 4 * 5 = 20 from rfl, Nat.mod_eq_of_lt bound, this 20 (Nat.le_refl _)]
 
 /-! ## A text without its fillers -/
 
@@ -914,6 +951,7 @@ structure ItemOk (z : Size) (i : Item) : Prop where
   off : i.num.off < 2 ^ itemOffBits
   lo : i.num.lo < 2 ^ 64
   hi : i.num.hi < 2 ^ 64
+  cap : i.num.active ≤ 19
   cbor : z.b64 = false → CborOk z.item i.form ∧ 0 < z.item.W
 
 set_option maxRecDepth 20000 in
@@ -942,7 +980,7 @@ theorem openItem_sound (z : Size) (doc : Src) (h0 r : Nat) (i : Item) (slots : N
   rw [hs1] at hv0
   refine (field_sound z doc (p + 1) hT0 _ hv0 hs2).bind fun D hD => ?_
   refine (emit_sound _).bind fun _ heq => ?_
-  refine (numIn_sound _ _ _ _ i.num hT1 (by decide) hok.off hok.lo hok.hi
+  refine (numIn_sound _ _ _ _ i.num hT1 (by decide) hok.off hok.lo hok.hi hok.cap
     (fun j hj => hreg 5 j _ rfl hj) (fun j hj => hreg 6 j _ rfl hj)).bind fun v hn => ?_
   have hc : Sound T w (lengthsOf z.b64 t (R z (r + 7))) fun _ =>
       z.b64 = false → CborLens i.form (squeeze (i.form.fillers g z.item.V) (B w (at' t.P z.item.W))) g L := by
@@ -1158,7 +1196,7 @@ structure StmtOk (z : Size) (s : Stmt) : Prop where
   xOff : s.xOff < 2 ^ offBits
   yOff : s.yOff < 2 ^ offBits
   slots : ∀ j, j < 2 ^ slotBits → s.slots j < 2 ^ offBits
-  nums : ∀ k, k < docNums → (s.nums k).off < 2 ^ offBits ∧ (s.nums k).lo < 2 ^ 64 ∧ (s.nums k).hi < 2 ^ 64
+  nums : ∀ k, k < docNums → (s.nums k).off < 2 ^ offBits ∧ (s.nums k).lo < 2 ^ 64 ∧ (s.nums k).hi < 2 ^ 64 ∧ (s.nums k).active ≤ 19
   item0 : ItemOk z (s.items 0)
   item1 : ItemOk z (s.items 1)
   cred : CredOk s
@@ -1244,7 +1282,7 @@ theorem core_sound (z : Size) (s : Stmt) (hT0 : T[0]? = some (byteTable b64Val))
       (∀ j, j < 5 → w (d + j) = packMask (s.nums k).act j) →
       Sound T w (numIn (at' t.P z.doc.W) r d offBits) fun v => NumHolds (s.nums k) (B w (at' t.P z.doc.W)) (w v) :=
     fun k hk r d h1 h2 =>
-      numIn_sound _ r d offBits _ hT1 (by decide) (hok.nums k hk).1 (hok.nums k hk).2.1 (hok.nums k hk).2.2 h1 h2
+      numIn_sound _ r d offBits _ hT1 (by decide) (hok.nums k hk).1 (hok.nums k hk).2.1 (hok.nums k hk).2.2.1 (hok.nums k hk).2.2.2 h1 h2
   refine (num 0 (by decide) _ _ (fun j hj => hpub.region 9 j _ rfl hj) (fun j hj => hpub.region 10 j _ rfl hj)).bind
     fun m0 h0 => ?_
   refine (num 1 (by decide) _ _ (fun j hj => hpub.region 11 j _ rfl hj) (fun j hj => hpub.region 12 j _ rfl hj)).bind
@@ -1302,6 +1340,6 @@ theorem core_sound (z : Size) (s : Stmt) (hT0 : T[0]? = some (byteTable b64Val))
 
 end
 
-#assert_std_axioms core_sound
+#assert_std_axioms digits_lt_pow NumHolds.decimal_bounds tooth_decimal_wrap numIn_sound openItem_sound core_sound
 
 end PanZk.Passkey.StandardVc

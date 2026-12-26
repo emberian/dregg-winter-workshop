@@ -1,4 +1,5 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
+import Dsig.Tooth
 import PanZk.ZkLean.DirectCircuit
 
 /-!
@@ -24,8 +25,8 @@ number (`DirectCircuit.locked_ratchets`), and only its author has the wires of a
   treasury's identity (`AgileVerifier.vault_admits_agile`);
 * `exit_live`: while the principal covers the cap there is a payment of a lamport or more, whoever improved the circuit;
 * `owner_finds_the_way_out`: and the owner has it. The private wires of that payment are the ones that `DirectCircuit.wires` computes from the
-  counts before and after, and each of them fits in 64 bits. `found_by_trying`: so the owner sees by one evaluation of the gates whether
-  an amount can be paid;
+  counts before and after, and each of them fits in 64 bits. For a count that fits, `found_by_trying` decides whether an amount can
+  be paid by comparing it with the remaining principal and checking the gates once;
 * `prizes_bounded`: the prizes are at most `reward` for each row by which the circuit is cheaper at the end. Going there in more
   steps earns nothing more, and `surplus_stays`: a bounty beyond that is nobody's. `no_bounce`: no circuit is in force again once it was improved on;
 * `prizes_exact`: with a bounty that covers the rows there are, they are exactly that, whatever the steps.
@@ -210,11 +211,32 @@ theorem owner_finds_the_way_out {unit count : Nat} (h : Run reward s ms n s') (a
   have a : Accepts s'.circuit s'.released (s'.released + w) := by cases st with | pay _ sat _ => exact sat
   exact ⟨w, t, pos, cap, st, direct_wires (keeps_direct h d) (by omega) (by omega) a⟩
 
-/-- **An amount can be paid if the wires computed for it satisfy the circuit**, and only then. -/
+/-- After any run, payment is possible exactly when the remaining principal covers it
+and the wires computed from the two counts satisfy the circuit. -/
 theorem found_by_trying (h : Run reward s ms n s') (d : direct s.circuit = true) {w : Nat} (room : s'.released + w < 2 ^ 64) :
-    Accepts s'.circuit s'.released (s'.released + w) ↔
-      CircuitSat s'.circuit s'.released (s'.released + w) (wires s'.circuit s'.released (s'.released + w)) :=
-  accepts_iff_wires (keeps_direct h d) (by omega) room
+    (∃ t, Step reward s' (.pay w) t) ↔ w ≤ s'.principal ∧
+      CircuitSat s'.circuit s'.released (s'.released + w) (wires s'.circuit s'.released (s'.released + w)) := by
+  have test := accepts_iff_wires (i := s'.released) (keeps_direct h d) (by omega) room
+  constructor
+  · rintro ⟨t, st⟩
+    cases st with
+    | pay _ sat has => exact ⟨has, test.mp sat⟩
+  · rintro ⟨has, sat⟩
+    exact ⟨_, .pay w (test.mpr sat) has⟩
+
+/-- The same valid wires permit payment only after one more lamport is funded.
+Even a bounty of twenty cannot make up the missing lamport of principal. -/
+#tooth tooth_bounty_cannot_fund_payment :
+    let a : Contract := ⟨DirectCircuit.fourPays, 0, 19, 20⟩
+    CircuitSat a.circuit 0 20 (wires a.circuit 0 20) ∧
+      (¬ ∃ t, Step 1 a (.pay 20) t) ∧ ∃ t, Run 1 a [.fund 1 0, .pay 20] 0 t := by
+  intro a
+  have sat := (DirectCircuit.fourPays_accepts 0 20).mpr rfl
+  refine ⟨(accepts_iff_wires (i := 0) (o := 20) DirectCircuit.fourPays_direct (by decide) (by decide)).mp sat, ?_,
+    ⟨_, .cons (.fund 1 0) (.cons (.pay 20 sat (by decide : 20 ≤ 19 + 1)) (.nil _))⟩⟩
+  rintro ⟨_, st⟩
+  cases st with
+  | pay _ _ has => exact (by decide : ¬ 20 ≤ 19) has
 
 theorem pay_capped {unit count w : Nat} (adm : VaultAdmits (.mk (.mk unit count) s.circuit)) (h : Step reward s (.pay w) s') :
     w ≤ unit * count := by
@@ -293,6 +315,6 @@ theorem no_dead {f : FloorSpec} (adm : VaultAdmits (.mk f s.circuit)) :
 end
 
 #assert_std_axioms books principal_conservation_under_any_ratchet_sequence same_updates keeps_floor exit_live exit_live_after
-  keeps_direct owner_finds_the_way_out found_by_trying no_locked pay_capped prizes_bounded surplus_stays prizes_exact no_bounce no_dearer no_other no_dead
+  keeps_direct owner_finds_the_way_out found_by_trying tooth_bounty_cannot_fund_payment no_locked pay_capped prizes_bounded surplus_stays prizes_exact no_bounce no_dearer no_other no_dead
 
 end PanZk.ZkLean.ParetoBountyAccount

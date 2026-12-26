@@ -85,7 +85,7 @@ theorem fits_of : ∀ (F : Form) (vs : List (List UInt8)), fitsCheck F vs = true
 /-- `NumHolds`, checked. -/
 def numCheck (n : Num) (doc : Nat → UInt8) (v : BitVec 64) : Bool :=
   ((List.range 20).all fun p => !n.act p || decide (48 ≤ (doc (n.off + p)).toNat ∧ (doc (n.off + p)).toNat ≤ 57)) &&
-    decide (v.toNat = digits n.act (fun p => doc (n.off + p)) 20 % 2 ^ 64) && decide (n.lo ≤ v.toNat) && decide (v.toNat ≤ n.hi)
+    decide (v.toNat = digits n.act (fun p => doc (n.off + p)) 20) && decide (n.lo ≤ v.toNat) && decide (v.toNat ≤ n.hi)
 
 theorem num_of (n : Num) (doc : Nat → UInt8) (v : BitVec 64) (h : numCheck n doc v = true) : NumHolds n doc v := by
   simp only [numCheck, Bool.and_eq_true, List.all_eq_true, List.mem_range, Bool.or_eq_true, Bool.not_eq_true', decide_eq_true_eq] at h
@@ -237,8 +237,8 @@ theorem jwt_ok : StmtOk sdJwtSize jwtStmt where
   yOff := by decide
   slots := jwt_slots
   nums := three (by decide) (by decide) (by decide)
-  item0 := ⟨formOk_of (by decide +kernel), by decide, by decide, by decide, fun h => by cases h⟩
-  item1 := ⟨formOk_of (by decide +kernel), by decide, by decide, by decide, fun h => by cases h⟩
+  item0 := ⟨formOk_of (by decide +kernel), by decide, by decide, by decide, by decide, fun h => by cases h⟩
+  item1 := ⟨formOk_of (by decide +kernel), by decide, by decide, by decide, by decide, fun h => by cases h⟩
   cred := ⟨rfl, rfl, rfl, rfl, rfl, by decide⟩
 
 theorem jwt_json : JsonOk jwtStmt.form [jwtStmt.nums 0, jwtStmt.nums 1, jwtStmt.nums 2] ∧
@@ -327,7 +327,7 @@ theorem mdl_items : ∀ i, i < itemCount → (mdlStmt.items i).form.Cbor ∧ ∃
     | _ => left; simpa using this
 
 theorem mdl_itemOk (B : Form) (n : Num) (hF : formCheck false mdlSize.item (signedItem B) 0 0 false = true)
-    (hn : n.off < 2 ^ itemOffBits ∧ n.lo < 2 ^ 64 ∧ n.hi < 2 ^ 64)
+    (hn : n.off < 2 ^ itemOffBits ∧ n.lo < 2 ^ 64 ∧ n.hi < 2 ^ 64 ∧ n.active ≤ 19)
     (hmin : 4 + ((signedItem B).gap 0).most ≤ (signedItem B).len)
     (hcell : (match (signedItem B).cborCell with
       | some (o, n) => decide ((signedItem B).gap 0 = ⟨o, n - 1⟩ ∧ 0 < n ∧ n < 256 ∧ o + n ≤ (signedItem B).len)
@@ -335,7 +335,8 @@ theorem mdl_itemOk (B : Form) (n : Num) (hF : formCheck false mdlSize.item (sign
   form := formOk_of hF
   off := hn.1
   lo := hn.2.1
-  hi := hn.2.2
+  hi := hn.2.2.1
+  cap := hn.2.2.2
   cbor := fun _ => ⟨⟨by decide, fun g hg => by
     have : g 0 ≤ ((signedItem B).gap 0).most := hg 0 (by decide)
     show 4 + (0 + g 0) ≤ (signedItem B).len
