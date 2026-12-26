@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Shielded notes: what the wallet holds, a private swap, an order in the open, a payment out to Solana, and an address to be paid at.
-import { For, type JSX, Match, Show, Switch, createEffect, createMemo, createSignal, on, onCleanup } from "solid-js";
+import { For, type JSX, Match, Show, Switch, createEffect, createMemo, createResource, createSignal, on, onCleanup } from "solid-js";
 import type { Chain } from "../chain";
 import { TOKEN, ago, base58, decimal, dial, money, plainly, said, size, sol, some, token, units } from "../format";
 import type { Session } from "../session";
@@ -50,6 +50,13 @@ export function Cash(p: { chain: Chain; session: Session; kind: "notes" | "pool"
     if (!session.me()) await session.start("new");
     return session.act(l => l.gift());
   });
+  // The house gives an account test funds once, and the node lists who had them. Until it has said so nothing is offered.
+  const opened = () => kind === "pool" && !proved() && chain.runs().markets && !session.elsewhere() && good(session.view()?.account)?.mine ? session.me()?.address : undefined;
+  const [gives] = createResource(() => { const owner = opened(); return owner ? { owner, batches: chain.state()?.batches } : undefined; },
+    async ({ owner }) => {
+      const [here, m] = await Promise.all([session.accountKey(), chain.node().markets()]).catch(() => [undefined, null] as const);
+      return here && m && !m.gives.to.includes(here) ? owner : undefined;
+    });
   const notesURL = () => "#/markets/notes/" + base58(chain.state()!.of!.account);
   const publicURL = () => "#/markets/pool/" + base58(chain.state()!.of!.pool.slice(0, 64));
   return <div class="stage">
@@ -122,6 +129,9 @@ export function Cash(p: { chain: Chain; session: Session; kind: "notes" | "pool"
           </Show>
           <Show when={chain.runs().markets && !session.elsewhere() && (!session.me() || session.view()?.account === null)}>
             <Go of={fund} name="Open account and get test funds" busy="Opening account…" />
+          </Show>
+          <Show when={opened() !== undefined && (fund.state().is === "busy" || gives.latest === opened())}>
+            <Go of={fund} name="Get test funds" busy="Getting test funds…" />
           </Show>
         </Panel>
         <Show when={chain.network()?.flow}><p><a href={notesURL()}>Swap with private notes</a></p></Show>

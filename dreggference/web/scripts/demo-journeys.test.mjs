@@ -413,8 +413,13 @@ row("crossing: SOL of the wallet's own address on Solana moved in, and moved bac
 row("pool: an order by hand to the public pool, at the price the page quoted or better", async (t, visitor) => {
   if (!net.markets || net.oneTime) return t.skip("this network's pool takes private orders alone");
   const v = await visitor("trader"), { page } = v, at = base58((await ask("/state")).of.pool.slice(0, 64));
-  await v.account(); await v.money();
+  // A visitor who opened an account elsewhere and comes here with nothing gets the funds here, once.
+  await v.account();
   await v.go("markets/pool/" + at);
+  const funds = page.getByRole("button", { name: "Get test funds", exact: true });
+  await funds.click();
+  await until("the account has the test funds", async () => { await v.noFailure(); return /^3 SOL$/.test(await v.panel("Your public account").locator("dd").first().innerText().catch(() => "")); });
+  await until("they are offered once", async () => await funds.count() === 0);
   const mine = v.panel("Your public account").locator("dd").nth(1), held = async () => Number((await mine.innerText()).replace(/[^\d.]/g, ""));
   await mine.waitFor();
   const had = await held();

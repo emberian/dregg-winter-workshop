@@ -195,7 +195,7 @@ async function clearingChecks() {
     await fill({ terms_hex: "01".repeat(136), slbc_hex: "01", slrn_hex: "02" });
     check("create kernel", (await dispatch("kernel bounty")).body.kind === "kernel_bounty_create");
     await go("apps/evm/new", "Create EVM account");
-    await fill({ terms_hex: "01".repeat(104) + "000000" });
+    await fill({ terms_hex: "01".repeat(128) + "00000000" });
     const create = await dispatch("EVM account");
     check("EVM create uses the front route", create.path === "/evm/create" && !("kind" in create.body));
     await go("apps/evm", "EVM account");

@@ -161,6 +161,9 @@ export class NamingBook {
         // Never reopen them or replace an initialized root.
         if (root && imports.some(source => !root!.sources.includes(source))) throw new Error(rollback);
         saved = root ? root.saved : await restore(custody, storage);
+        // A wallet that never kept anybody has no book to open: every page with an account asks, and the module that reads books is megabytes.
+        // The floors above have refused a book that is gone. The first turn that needs the module makes the first root.
+        if (op.kind === "contacts" && !root && !saved) return { result: { kind: "contacts", contacts: [] } };
       }
       pins = custody ? (await desk.open(saved?.book)).pins : [];
     } catch (error) {

@@ -246,6 +246,17 @@ test("A restarted naming worker refuses a root below the Cipherclerk worker's wi
   assert.equal((await again(r.roots.value)).witness.length > 0, true);
 });
 
+test("A wallet that never kept anybody lists nobody without opening a book, and a lost book is still refused", async () => {
+  const c = await custody(), never = new Proxy({}, { get() { throw new Error("the module was asked for"); } }), kept = roots();
+  const worker = new NamingBook(never, async () => { throw new Error("a lookup"); }, c, undefined, kept), ask = (storage = empty, seen) => worker.handle({ op: { kind: "contacts" }, storage, ...(seen ? { seen } : {}) });
+  assert.deepEqual(await ask(), { result: { kind: "contacts", contacts: [] } });
+  assert.equal(kept.value, undefined);
+  const r = reader(c), { witness } = await r.lookup("@robert");
+  for (const lost of [ask({ ...empty, witness }), ask(empty, witness)]) await assert.rejects(lost, /ContactsRolledBack/);
+  // With a book there the module is asked for.
+  await assert.rejects(new NamingBook(never, async () => null, c, undefined, r.roots).handle({ op: { kind: "contacts" }, storage: { ...empty, witness } }), /could not be opened/);
+});
+
 test("Signing out takes the wallet's contacts on every network and nothing else", async t => {
   const rows = new Map([["seed", "key"]]);
   installDatabase(t, memoryDatabase(rows));
