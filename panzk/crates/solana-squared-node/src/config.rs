@@ -336,7 +336,9 @@ impl NetworkManifest {
         let members = self.members.into_iter().map(|e| MemberManifestEntry { endpoint: String::new(), ..e }).collect();
         let mut producers = self.producers;
         producers.iter_mut().flat_map(|p| &mut p.list).for_each(|e| e.endpoint.clear());
-        NetworkManifest { sequencer_url: url.into(), light_client_url: url.into(), public_url: Some(url.into()), layers_url: None, explorer_url: None, watchtower_urls: vec![], members, producers, ..self }
+        // Relays on the machine that the network is made on are no way in for anybody elsewhere.
+        let relays = self.relays.filter(|p| crate::l1::is_local(url) || !p.is_local());
+        NetworkManifest { sequencer_url: url.into(), light_client_url: url.into(), public_url: Some(url.into()), layers_url: None, explorer_url: None, relays, watchtower_urls: vec![], members, producers, ..self }
     }
 
     /// What strangers are shown: everything but where the nodes are inside. With it anybody checks the network's batches, and takes what is theirs out of its vault when its operator is gone.

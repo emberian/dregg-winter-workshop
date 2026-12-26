@@ -2804,8 +2804,11 @@ mod tests {
         let trade = FlowStepSchedule::from_limit_order(FlowOrderSpec { side: FlowSide::Buy, lot_qty: 300, limit_tick: 70 }).unwrap();
         let cover = ambient_cover(&[7; 32], &venue, seq, bound).unwrap();
         let sent = |s: &FlowStepSchedule, lots: u64, seed: u8| {
-            let note = make_escrow_note(venue, s, 2, 2 * lots, seed);
-            let (ct, wit) = encrypt_flow_order(&deal.epoch_key, venue, s.clone(), 2, note, &[seed; 32]).unwrap();
+            // A cover has many ticks, and so nobody that it names to be paid.
+            let payee = s.as_limit_order().map(|_| PAYEE);
+            let app_tag = flow_escrow_app_tag(&venue, &escrow_terms(s, payee.as_ref()).unwrap(), 2);
+            let note = DrgPool5Note { asset_id: [0x11; 32], amount: 2 * lots, owner_root: [seed; 32], app_tag, salt: [seed; 24] };
+            let (ct, wit) = encrypt_flow_order(&deal.epoch_key, venue, s.clone(), 2, note, payee, &[seed; 32]).unwrap();
             verify_flow_order_ntt_relation(&deal.epoch_key, &ct, &wit).unwrap();
             ct
         };

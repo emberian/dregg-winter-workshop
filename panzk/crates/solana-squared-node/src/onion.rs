@@ -208,6 +208,13 @@ pub struct RelayPath {
     pub door: Door,
 }
 
+impl RelayPath {
+    /// Whether some of it is where only its own machine reaches.
+    pub fn is_local(&self) -> bool {
+        [&self.first.addr, &self.second.addr, &self.door.addr].iter().any(|a| host(a).1)
+    }
+}
+
 /// A key's place on the way.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Place {
@@ -549,6 +556,7 @@ mod tests {
         for (name, producers) in [("one", vec![]), ("many", vec![30, 25, 25, 20])] {
             let made = of(name, 4, 1, producers);
             let shown = made.manifest.for_strangers();
+            assert!(NetworkManifest { public_url: Some("https://net.example/node".into()), ..made.manifest.clone() }.for_strangers().relays.is_none(), "all of it is on this machine");
             let route = OnionRoute::of(&shown).unwrap();
             OnionClient::new(route.clone()).unwrap();
             let c = crate::config::RoleConfig::load(&made.light_client).unwrap();
