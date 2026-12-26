@@ -1203,7 +1203,13 @@ def rust_loop():
             share()
             log(f"rust {c[:9]}: libraries {s} s, red {red}")
             # Then the tests' build, which checks start from; every 45 minutes the check of all targets instead, for the verdict.
-            if time.time() - STATE["all_at"] > 2700 and STATE["tests"]:
+            # Both are the second machine's when it is there: most tests are asked of it, and the verdict reads its check. Here then once in 45 minutes
+            # the tests' build, 16 minutes of most of these cores, so that what is asked here does not start from an old one.
+            if heard_of() and time.time() - STATE.get("tests_at", 0) < 2700:
+                keep_state()
+                done = now
+                continue
+            if not heard_of() and time.time() - STATE["all_at"] > 2700 and STATE["tests"]:
                 STATE["all_at"] = time.time()
                 rc, s, lg = step("rust-all", "cargo check --locked --workspace --all-targets --keep-going", src, 32, 3600, weight=50)
                 STATE["rust"] = {"status": "no-artifact-yet" if rc and I.only_lacks(lg) else "red" if rc else "green", "secs": s, "peak": 0, "log": str(lg), "commit": c, "red": failed(lg)}
@@ -1216,7 +1222,7 @@ def rust_loop():
                     if not rc or not more:
                         break
                     bad |= more
-                STATE["tests"] = {"secs": s, "left out": sorted(bad), "commit": c}
+                STATE["tests"], STATE["tests_at"] = {"secs": s, "left out": sorted(bad), "commit": c}, time.time()
             log(f"rust {c[:9]}: {lg.stem} exit {rc}, {s} s")
             # Nothing had cleared this target: on 2026-12-24 it held 2,377 incremental states, 24 of one crate, and the image had grown to 112 GB.
             if time.time() - STATE.get("cleared", 0) > 3600:
@@ -1342,12 +1348,19 @@ def one_project_loop(targets):
 LEAN_GB = HERE.get("lean_gb", 48)                            # of one project's build
 
 
+def heard_of():
+    """The desk's second machine is a server of ours that has both trees, and hbox has had its state in the last ten minutes (push)."""
+    with contextlib.suppress(OSError):
+        return not SECOND and not REPO and time.time() - (BASE / "second-state.json").stat().st_mtime < 600
+    return False
+
+
 def built_there():
     """The Lean projects that the desk's second machine has built, while questions wait here: hbox does not build those beside them (one takes up to
     48 GB, for which the questions stand in line). None when nothing waits, or when that machine has not been heard of for ten minutes (push)."""
     f = BASE / "second-state.json"
     with contextlib.suppress(OSError, ValueError, KeyError):
-        if not SECOND and time.time() - f.stat().st_mtime < 600 and any("born" in r and not r.get("began") and not r.get("leader") for w in VIEWS.parent.iterdir() for _, r in running(w)):
+        if heard_of() and any("born" in r and not r.get("began") and not r.get("leader") for w in VIEWS.parent.iterdir() for _, r in running(w)):
             return set(json.loads(f.read_text())["lean"])
     return set()
 

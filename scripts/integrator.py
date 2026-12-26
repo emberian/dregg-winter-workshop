@@ -1547,6 +1547,7 @@ def unmet(filters, args, ran):
 # persvati's slice for all lanes has 41 GB.
 AT_AWAY = {"ssh": "persvati", "at": "/home/ember/mdpool/dww-heavy", "gb": 36, "loops": 2, "threads": 8} | (json.loads((LOOP / "away.json").read_text()) if (LOOP / "away.json").exists() else {})
 AWAY, AWAY_AT, AWAY_GB = AT_AWAY["ssh"], AT_AWAY["at"], AT_AWAY["gb"]
+AWAY_LOST = [0.0]            # when it last did not answer
 AWAY_OWN = {}                # what runs there: directory of HEAVY_BINS -> GB
 AWAY_TREE = threading.Lock()   # held while a tree is sent
 # A run there takes one of the machine's build slots, in turn with the lanes, and ends when this loop's connection does: its input is held open.
@@ -1582,7 +1583,7 @@ def away(cmd, inp=None, timeout=60):
 
 
 def to_away(*a):
-    r = subprocess.run(["rsync", "-az", "--timeout=300", *map(str, a)], capture_output=True, text=True)
+    r = subprocess.run(["rsync", "-az", "--compress-choice=zstd", "--compress-level=1", "--timeout=300", *map(str, a)], capture_output=True, text=True)
     if r.returncode not in (0, 24):                  # 24: a file went away while it was sent
         raise Lost(f"rsync {a[-1]}: {r.stderr.strip()[-200:]}")
 
@@ -2506,13 +2507,14 @@ def for_away(gid):
     """A slow gate that another machine can run: without the GPU and without data of hbox's /tank, of crates whose tests start no program but the
     workspace's own, which go there with the tree. Where the other machine is no larger than persvati, only what is of class heavy."""
     f = S["gates"][gid]["line"].split("\t")
-    return (f[1] in ("panzk-zkvm", "solana-squared-node") or f[1].startswith("dsig-")) and (f[5] == "heavy" or AWAY_GB > MEM_SUM) and "vulkan" not in f[3] \
+    return (f[1] in ("panzk-zkvm", "solana-squared-node", "dreggference-sdk", "dreggference-node") or f[1].startswith("dsig-")) and (f[5] == "heavy" or AWAY_GB > MEM_SUM) and "vulkan" not in f[3] \
         and not on_gpu(S["gates"][gid]["line"]) and "/tank/" not in f[6] and gid not in S["home"]
 
 
 def only_away(gid):
-    """Its row says that it needs more than any run may have here: it waits for a machine that has it, and claims nothing here."""
-    return says(S["gates"][gid]["line"], 0) > MEM_SUM << 10
+    """It is not for this machine's slow loops: its row says that it needs more than any run may have here, or the other machine is larger and has
+    answered for the last quarter of an hour. Both once took from the same line, and a proof held five of hbox's cores beside an idle place there."""
+    return says(S["gates"][gid]["line"], 0) > MEM_SUM << 10 or not FORGE and AWAY_GB > MEM_SUM and time.time() - AWAY_LOST[0] > 900 and for_away(gid)
 
 
 def away_loop(who):
@@ -2592,6 +2594,8 @@ def away_loop(who):
                 settled(gid, j, res | {"on": AWAY})
         except Lost as x:
             log(f"{AWAY}: {x}")
+            if "no end of the run" not in str(x):        # else it answers, and that one run was lost
+                AWAY_LOST[0] = time.time()
             with LOCK:
                 now = S["runs"].get(gid, {}).pop("now", None)
                 if now:
