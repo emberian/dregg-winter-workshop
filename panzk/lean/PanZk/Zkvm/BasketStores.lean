@@ -19,7 +19,7 @@ that brings more takes the place of one that brings less in one step (`OpenStep.
 * `OpenStep.step`: whatever an open market does, a market does. So all that is proved of a market holds of it.
 * `passed_over_for_more_alone`: along any run every deposit that waits holds what its order may cost, and one that is passed over made room for one of its side and batch that brought more.
 * `room_for_more`: so whatever anybody left there, an order comes into a batch that has not closed unless `mostWaiting` others wait on its side, each with as much or more. And everybody who was there
-  waits on, or may leave at once.
+  waits on with a refund from the deadline, or may leave at once.
 * `resolved_waits_for_nobody`: once a batch is resolved nobody waits for it.
 * `a_cleared_batch_resolves`: whatever is left over, there are sellers to have it back, so a batch that has a certificate has its step. Without a venue
   that step moves nothing (`open_resolve_is_still`).
@@ -330,20 +330,28 @@ theorem never_more_than_most {M : Market} {s : State} {log : OpenHistory} (r : O
     | refundPassed l r _ there => exact Nat.le_trans (cut l r _) (there ▸ ih)
 
 /-- **There is room for whoever brings more.** Whatever strangers did in an open market, and however much they left there: until its batch closes a deposit that holds what its order may cost comes in, unless
-as many as a batch takes wait on its side, each with as much or more. Everybody who was there still is, and whoever made room may leave at once. -/
+as many as a batch takes wait on its side, each with as much or more. Whoever made room may leave at once. Every deposit still
+waiting, including the new one, has an open refund step from its deadline. -/
 theorem room_for_more {M : Market} {now : Nat} {s : State} {log : OpenHistory} (r : OpenRuns M s log) {d : Deposit} (early : now < M.closes d.batch) (backed : M.collateral d.order = some d.held)
     (brings : besideOf d s.entries < mostWaiting ∨ ∃ o, .waiting o ∈ s.entries ∧ Entry.beside d (.waiting o) = true ∧ o.each < d.each) :
     ∃ u, OpenStep M now s u ∧ OpenRuns M u ((now, s, u) :: log) ∧ .waiting d ∈ u.entries ∧
       (∀ a, u.port a = s.port a + own d a) ∧
+      (∀ o, .waiting o ∈ u.entries → ∀ later, M.deadline o.batch ≤ later →
+        ∃ l r, u.entries = l ++ .waiting o :: r ∧ OpenStep M later u ⟨l ++ r, fun a => u.port a - own o a⟩) ∧
       ∀ e ∈ s.entries, e ∈ u.entries ∨ ∃ o l r, e = .waiting o ∧ u.entries = l ++ .passed o :: r ∧
         OpenStep M now u ⟨l ++ r, fun a => u.port a - own o a⟩ := by
+  have refund : ∀ (u : State) o, .waiting o ∈ u.entries → ∀ later, M.deadline o.batch ≤ later →
+      ∃ l r, u.entries = l ++ .waiting o :: r ∧ OpenStep M later u ⟨l ++ r, fun a => u.port a - own o a⟩ := by
+    intro u o waiting later over
+    obtain ⟨l, r, there⟩ := List.append_of_mem waiting
+    exact ⟨l, r, there, .refund u l r o there over⟩
   by_cases room : besideOf d s.entries < mostWaiting
   · have x := OpenStep.payIn s d early backed room
-    exact ⟨_, x, .next now r x, List.mem_append_right _ List.mem_cons_self, fun _ => rfl, fun e he => .inl (List.mem_append_left _ he)⟩
+    exact ⟨_, x, .next now r x, List.mem_append_right _ List.mem_cons_self, fun _ => rfl, refund _, fun e he => .inl (List.mem_append_left _ he)⟩
   · obtain ⟨o, mem, same, more⟩ := brings.resolve_left room
     obtain ⟨l, r', there⟩ := List.append_of_mem mem
     have x := OpenStep.makeRoom s l r' o d there early backed (by simpa only [Entry.beside, decide_eq_true_eq] using same) more
-    refine ⟨_, x, .next now r x, List.mem_append_right _ List.mem_cons_self, fun _ => rfl, fun e he => ?_⟩
+    refine ⟨_, x, .next now r x, List.mem_append_right _ List.mem_cons_self, fun _ => rfl, refund _, fun e he => ?_⟩
     rw [there] at he
     rcases List.mem_append.1 he with he | he
     · exact .inl (List.mem_append_left _ (List.mem_append_left _ he))
