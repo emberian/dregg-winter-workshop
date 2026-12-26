@@ -234,14 +234,12 @@ theorem hashOf_goal_iff {H : Sponge64} {Q : Block64 → Prop} (hH : SpongeInjOn 
 
 /-! ## An accepted run -/
 
-/-- The root region's facts about an accepted run, over the blocks the run hashed and any others. -/
-theorem root_of_accepted {H : Sponge64} {mem : Heap} {rec : SRec} (hsem : BookSem zkLeanSemBook mem (SemSponge H) rec)
-    (hentry : rec.region = 0#64) (hok : rec.status = 0#64) :
-    ∃ blocks : List Block64, (∀ x ∈ blocks, TraceQueriedSponge zkLeanSemBook mem H x rec) ∧
-      ∀ stmt : List Block64, let Q := fun x => x ∈ blocks ∨ x ∈ stmt
-        RootSpec H Q (Ran H Q mem) mem rec.arg0 rec.arg1 rec.ret := by
-  obtain ⟨blocks, hqd, hscoped⟩ := bookSem_extract_spongeQueries hsem
-  refine ⟨blocks, hqd, fun stmt => ?_⟩
+/-- Read the root facts with a specified list covering the run's hash queries. -/
+private theorem root_of_scoped {H : Sponge64} {mem : Heap} {rec : SRec} {blocks : List Block64}
+    (hscoped : BookSem zkLeanSemBook mem (ScopedSemSponge H (· ∈ blocks)) rec)
+    (hentry : rec.region = 0#64) (hok : rec.status = 0#64) (stmt : List Block64) :
+    let Q := fun x => x ∈ blocks ∨ x ∈ stmt
+    RootSpec H Q (Ran H Q mem) mem rec.arg0 rec.arg1 rec.ret := by
   intro Q
   have hran : Ran H Q mem rec := bookSem_mono_sponge (fun w hw => by
     rcases w with _ | ⟨i0, _ | ⟨i1, _ | ⟨i2, _ | ⟨i3, _ | ⟨i4, _ | ⟨i5, _ | ⟨i6, _ | ⟨i7, _ | ⟨o0, _ | ⟨o1, _ | ⟨o2, _ | ⟨o3, rest⟩⟩⟩⟩⟩⟩⟩⟩⟩⟩⟩⟩ <;>
@@ -253,6 +251,15 @@ theorem root_of_accepted {H : Sponge64} {mem : Heap} {rec : SRec} (hsem : BookSe
   rw [hentry] at hcall
   exact ran_region (k := 0) rfl (by decide) (Spec := fun a0 a1 ret => RootSpec H Q (Ran H Q mem) mem a0 a1 ret)
     (zlRootSrc_eval_sound H Q mem _) hcall
+
+/-- The root region's facts about an accepted run, over the blocks the run hashed and any others. -/
+theorem root_of_accepted {H : Sponge64} {mem : Heap} {rec : SRec} (hsem : BookSem zkLeanSemBook mem (SemSponge H) rec)
+    (hentry : rec.region = 0#64) (hok : rec.status = 0#64) :
+    ∃ blocks : List Block64, (∀ x ∈ blocks, TraceQueriedSponge zkLeanSemBook mem H x rec) ∧
+      ∀ stmt : List Block64, let Q := fun x => x ∈ blocks ∨ x ∈ stmt
+        RootSpec H Q (Ran H Q mem) mem rec.arg0 rec.arg1 rec.ret := by
+  obtain ⟨blocks, hqd, hscoped⟩ := bookSem_extract_spongeQueries hsem
+  exact ⟨blocks, hqd, root_of_scoped hscoped hentry hok⟩
 
 /-- **The header of an accepted run carries the root of `entries` exactly when the table it opens is theirs**, or two blocks collide. -/
 theorem holographicEnvRoot_eq_book_envRoot {H : Sponge64} {mem : Heap} {rec : SRec} (hsem : BookSem zkLeanSemBook mem (SemSponge H) rec)
@@ -314,21 +321,15 @@ def statementBlocks (H : Sponge64) (env₀ env₁ : Env) (entries : List EnvEntr
   envStatementBlocks H env₀ (tableDepth entries.length) entries (BitVec.ofNat 64 entries.length) ++ exprHashBlocks H env₁ goal ++
     zlSettledBlocks H er.lo er.w4 er.w5 (BitVec.ofNat 64 (tableDepth entries.length)) zeroAcc gh.lo gh.w4 gh.w5 mode
 
-/-- **What a receiver learns from a settled root it computed itself.** Its entries pass its check against `env`; the public output of an
-accepted run is the settled root of their environment root and the hash of `goal`, with the bus accumulator of no ports. Then `goal` has a
-closed term over `env`, or the blocks of the run and of the receiver's own computation exhibit a hash event. Nothing is assumed of the run's
-memory: the settled root fixes the header, and a run with a port has an accumulator that is a hash, which is zero only by an event. -/
-theorem receiver_sound {H : Sponge64} {mem : Heap} {rec : SRec} (hsem : BookSem zkLeanSemBook mem (SemSponge H) rec)
+private theorem receiver_scoped {H : Sponge64} {mem : Heap} {rec : SRec}
+    {blocks : List Block64} (hsem : BookSem zkLeanSemBook mem (ScopedSemSponge H (· ∈ blocks)) rec)
     (hentry : rec.region = 0#64) (hok : rec.status = 0#64) (env env₀ env₁ : Env) (entries : List EnvEntry) (hE : entriesOk env entries = true)
     (goal : Expr) (hb : exprBounded64 goal)
     (hS : readHash4 mem rec.ret =
       settledRoot H (holographicEnvRoot H env₀ entries) (tableDepth entries.length) (holographicGoalHash H env₁ goal) rec.arg1) :
-    ∃ blocks : List Block64, (∀ x ∈ blocks, TraceQueriedSponge zkLeanSemBook mem H x rec) ∧
-      (HashEvent H (fun x => x ∈ blocks ∨ x ∈ statementBlocks H env₀ env₁ entries goal rec.arg1) ∨
-        ∃ pf : Expr, LowTyped ⟨env, []⟩ [] pf goal) := by
-  obtain ⟨blocks, hq, hR⟩ := root_of_accepted hsem hentry hok
-  refine ⟨blocks, hq, ?_⟩
-  have hR := hR (statementBlocks H env₀ env₁ entries goal rec.arg1)
+    HashEvent H (fun x => x ∈ blocks ∨ x ∈ statementBlocks H env₀ env₁ entries goal rec.arg1) ∨
+      ∃ pf : Expr, LowTyped ⟨env, []⟩ [] pf goal := by
+  have hR := root_of_scoped hsem hentry hok (statementBlocks H env₀ env₁ entries goal rec.arg1)
   obtain ⟨hsays, hd⟩ := entriesOk_says hE
   rcases collisionAmong_or_injOn H _ with hC | hH
   · exact Or.inl (Or.inl hC)
@@ -367,6 +368,65 @@ theorem receiver_sound {H : Sponge64} {mem : Heap} {rec : SRec} (hsem : BookSem 
   rw [show readHash4 mem (rec.arg0 + 4#64) = exprHash H env₁ goal from pins.2.2.1] at hh
   exact ⟨pf, (hashOf_goal_iff hH hb (fun x hx => Or.inr (List.mem_append_left _ (List.mem_append_right _ hx))) g).mp hh ▸ ht⟩
 
+/-- **What a receiver learns from a settled root it computed itself.** Its entries pass its check against `env`; the public output of an
+accepted run is the settled root of their environment root and the hash of `goal`, with the bus accumulator of no ports. Then `goal` has a
+closed term over `env`, or the blocks of the run and of the receiver's own computation exhibit a hash event. Nothing is assumed of the run's
+memory: the settled root fixes the header, and a run with a port has an accumulator that is a hash, which is zero only by an event. -/
+theorem receiver_sound {H : Sponge64} {mem : Heap} {rec : SRec} (hsem : BookSem zkLeanSemBook mem (SemSponge H) rec)
+    (hentry : rec.region = 0#64) (hok : rec.status = 0#64) (env env₀ env₁ : Env) (entries : List EnvEntry) (hE : entriesOk env entries = true)
+    (goal : Expr) (hb : exprBounded64 goal)
+    (hS : readHash4 mem rec.ret =
+      settledRoot H (holographicEnvRoot H env₀ entries) (tableDepth entries.length) (holographicGoalHash H env₁ goal) rec.arg1) :
+    ∃ blocks : List Block64, (∀ x ∈ blocks, TraceQueriedSponge zkLeanSemBook mem H x rec) ∧
+      (HashEvent H (fun x => x ∈ blocks ∨ x ∈ statementBlocks H env₀ env₁ entries goal rec.arg1) ∨
+        ∃ pf : Expr, LowTyped ⟨env, []⟩ [] pf goal) := by
+  obtain ⟨blocks, hq, hscoped⟩ := bookSem_extract_spongeQueries hsem
+  exact ⟨blocks, hq, receiver_scoped hscoped hentry hok env env₀ env₁ entries hE goal hb hS⟩
+
+set_option synthInstance.maxSize 512 in
+/-- A receiver with the query log can check a single digest-indexed record for
+both the run and its statement. Check the reserved output forms at the same time. -/
+def blockLogChecks (H : Sponge64) (record : Hash256 → Option Block64) (blocks : List Block64) : Bool :=
+  blocks.all fun x =>
+    let h := H x
+    decide (record h = some x) &&
+      (decide (h ≠ zeroHash256) && decide (¬ (h.1 = domExprNode ∧ h.2.1.toNat < 2 ^ 32)))
+
+theorem blockLogChecks_sound {H : Sponge64} {record : Hash256 → Option Block64} {run stmt : List Block64}
+    (h : blockLogChecks H record (run ++ stmt) = true) :
+    ¬ HashEvent H (fun x => x ∈ run ∨ x ∈ stmt) := by
+  simp only [blockLogChecks, List.all_eq_true, List.mem_append, Bool.and_eq_true, decide_eq_true_eq] at h
+  rintro (⟨x, y, hx, hy, ne, eq⟩ | ⟨x, hx, zero⟩ | ⟨x, hx, tag⟩)
+  · exact ne (Option.some.inj ((h x hx).1.symm.trans ((congrArg record eq).trans (h y hy).1)))
+  · exact (h x hx).2.1 zero
+  · exact (h x hx).2.2 tag
+
+/-- With the run scoped to the supplied blocks and the combined record checked,
+the settled root gives an inhabitant with no remaining hash alternative. -/
+theorem receiver_of_checked_log {H : Sponge64} {mem : Heap} {rec : SRec}
+    {blocks : List Block64} (hsem : BookSem zkLeanSemBook mem (ScopedSemSponge H (· ∈ blocks)) rec)
+    (hentry : rec.region = 0#64) (hok : rec.status = 0#64) (env env₀ env₁ : Env) (entries : List EnvEntry) (hE : entriesOk env entries = true)
+    (goal : Expr) (hb : exprBounded64 goal)
+    (hS : readHash4 mem rec.ret =
+      settledRoot H (holographicEnvRoot H env₀ entries) (tableDepth entries.length) (holographicGoalHash H env₁ goal) rec.arg1)
+    {record : Hash256 → Option Block64}
+    (ok : blockLogChecks H record (blocks ++ statementBlocks H env₀ env₁ entries goal rec.arg1) = true) :
+    ∃ pf : Expr, LowTyped ⟨env, []⟩ [] pf goal :=
+  (receiver_scoped hsem hentry hok env env₀ env₁ entries hE goal hb hS).resolve_left
+    (blockLogChecks_sound ok)
+
+/-- A repeated block in a two-entry environment log may be read again. An
+incomplete record or a reserved output fails even with the right input recorded. -/
+theorem blockLogChecks_examples :
+    let x := envRootBlock 1 2#64 zeroHash256
+    let y := envRootBlock 2 3#64 zeroHash256
+    let H : Sponge64 := fun b => (1#64, b.2.1, 0#64, 0#64)
+    let record := fun h : Hash256 => if h.2.1 = 1#64 then some x else some y
+    blockLogChecks H record [x, y, x] = true ∧
+      blockLogChecks H (fun _ => some x) [x, y] = false ∧
+      blockLogChecks (fun _ => zeroHash256) (fun _ => some x) [x] = false ∧
+      blockLogChecks (fun _ => (domExprNode, 1#64, 0#64, 0#64)) (fun _ => some x) [x] = false := by decide
+
 end PanZk.ZkLean.HolographicEnv
 
 #assert_std_axioms
@@ -376,3 +436,6 @@ end PanZk.ZkLean.HolographicEnv
   PanZk.ZkLean.HolographicEnv.holographicGoalHash_eq_exprTable_hash
   PanZk.ZkLean.HolographicEnv.settled_inj
   PanZk.ZkLean.HolographicEnv.receiver_sound
+  PanZk.ZkLean.HolographicEnv.blockLogChecks_sound
+  PanZk.ZkLean.HolographicEnv.receiver_of_checked_log
+  PanZk.ZkLean.HolographicEnv.blockLogChecks_examples
