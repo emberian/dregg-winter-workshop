@@ -268,10 +268,10 @@ impl Scalar for Ext5 {
 }
 
 /// A polynomial over the columns of one table.
-#[derive(Debug, PartialEq)]
+#[derive(Debug, PartialEq, Eq, Hash)]
 pub struct Expr(Node);
 
-#[derive(Debug, PartialEq)]
+#[derive(Debug, PartialEq, Eq, Hash)]
 enum Node {
     Col(usize),
     Const(Fp),
@@ -342,16 +342,16 @@ impl Node {
         pair(a, b).or_else(|| pair(b, a))
     }
 
-    fn collect_columns(&self, out: &mut Vec<usize>) {
+    fn visit_columns(&self, visit: &mut impl FnMut(usize)) {
         match self {
-            Node::Col(c) => out.push(*c),
+            Node::Col(c) => visit(*c),
             Node::Const(_) => {}
-            Node::Add(xs) | Node::Mul(xs) => xs.iter().for_each(|x| x.collect_columns(out)),
+            Node::Add(xs) | Node::Mul(xs) => xs.iter().for_each(|x| x.visit_columns(visit)),
             Node::Sub(a, b) => {
-                a.collect_columns(out);
-                b.collect_columns(out);
+                a.visit_columns(visit);
+                b.visit_columns(visit);
             }
-            Node::Neg(a) | Node::Pow(a, _) => a.collect_columns(out),
+            Node::Neg(a) | Node::Pow(a, _) => a.visit_columns(visit),
         }
     }
 }
@@ -673,10 +673,15 @@ impl Expr {
     /// The columns referenced, sorted and deduplicated.
     pub fn columns(&self) -> Vec<usize> {
         let mut out = Vec::new();
-        self.0.collect_columns(&mut out);
+        self.0.visit_columns(&mut |c| out.push(c));
         out.sort_unstable();
         out.dedup();
         out
+    }
+
+    /// Mark references in a table-wide mask without allocating per expression.
+    pub(crate) fn mark_columns(&self, used: &mut [bool]) {
+        self.0.visit_columns(&mut |c| used[c] = true);
     }
 }
 

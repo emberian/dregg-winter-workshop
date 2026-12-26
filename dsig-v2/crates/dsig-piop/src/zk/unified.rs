@@ -580,8 +580,38 @@ fn table_row_selector(tb: &Table, r_x: &[Ext5], zeta: &[Ext5]) -> Ext5 {
     acc
 }
 
+/// The first four limbs of each group share a block. The last limb has
+/// its own block, which packing by width can place anywhere in the stack.
+fn linked_psi_starts(layout: &BatchLayout, group: usize, cells: usize) -> [usize; 5] {
+    let lo = layout.range(2 * group);
+    let hi = layout.range(2 * group + 1);
+    assert_eq!(lo.len(), 4 * cells);
+    assert_eq!(hi.len(), cells);
+    [lo.start, lo.start + cells, lo.start + 2 * cells, lo.start + 3 * cells, hi.start]
+}
+
+#[test]
+fn linked_limb_folds_match_owned_cells_across_block_widths() {
+    let widths = [4, 8, 5, 4];
+    let layout = BatchLayout::new(&widths.iter().flat_map(|&w| [w + 2, w]).collect::<Vec<_>>());
+    let mut rng = XofRng::from_seed([0x41; 32]);
+    let stack: Vec<Fp> = (0..1 << layout.vars).map(|_| rng.fp()).collect();
+    for (j, width) in widths.into_iter().enumerate() {
+        let len = 1 << width;
+        let lo = &stack[layout.range(2 * j)];
+        let hi = &stack[layout.range(2 * j + 1)];
+        let ext: Vec<_> = (0..len).map(|i| Ext5([lo[i], lo[len + i], lo[2 * len + i], lo[3 * len + i], hi[i]])).collect();
+        let starts = linked_psi_starts(&layout, j, len);
+        let mut table = SumTable::plain(Cells::Limbs { stack: &stack, starts, len });
+        let point: Vec<_> = (0..width).map(|_| rng.ext5()).collect();
+        for &r in &point {
+            table.fold(r);
+        }
+        assert_eq!(table.last(), poly::mle_eval(&ext, &point));
+    }
+}
+
 /// Commit Round-2 blinded `psi` inverses into `linked_psi_layout`.
-#[allow(clippy::type_complexity)]
 fn commit_linked_psi(
     desc: &PiopDescriptor,
     plan: &Schedule,
@@ -593,53 +623,39 @@ fn commit_linked_psi(
     bpows: &[Ext5],
     rng: &mut XofRng,
     t: &mut Transcript,
-) -> Result<(Vec<Fp>, Vec<Vec<Vec<Ext5>>>, WhirCommitment, dsig_whir::ProverState), WitnessError> {
+) -> Result<(Vec<Fp>, WhirCommitment, dsig_whir::ProverState), WitnessError> {
     let mut psi_stack = vec![Fp::ZERO; 1 << psi_lay.vars];
-    let mut psi_ext_tables: Vec<Vec<Vec<Ext5>>> = Vec::with_capacity(plan.gkrs.len());
-    let mut blk = 0usize;
-    for (g, gs) in plan.gkrs.iter().zip(&groups.tables) {
+    for (gi, (g, gs)) in plan.gkrs.iter().zip(&groups.tables).enumerate() {
         let tb = &desc.tables()[g.table];
         let rows = tb.rows();
         let cells = 1usize << block_vars(tb);
         let tc = &raw_cols[g.table];
-        let mut g_psis = Vec::with_capacity(gs.len());
-        for r in gs {
-            let mut psi = vec![Ext5::ONE; cells];
+        for (j, r) in gs.iter().enumerate() {
+            let mut psi = vec![Ext5::ONE; rows];
             for &(b, k) in &g.terms[r.clone()] {
                 let term = &desc.buses()[b].terms()[k];
-                for (x, d) in psi[..rows].iter_mut().enumerate() {
+                for (x, d) in psi.iter_mut().enumerate() {
                     *d *= protocol::leaf_base(term, alpha, bpows, |c| tc[c][x]).1;
                 }
             }
-            if let Some(row) = psi[..rows].iter().position(|&d| d == Ext5::ZERO) {
+            if let Some(row) = psi.iter().position(|&d| d == Ext5::ZERO) {
                 return Err(WitnessError::BusDenominatorZero { table: tb.name().into(), row });
             }
-            batch_inverse(&mut psi[..rows]);
-            for slot in &mut psi[rows..] {
-                *slot = rng.ext5();
-            }
-            let r03 = psi_lay.range(blk);
-            assert_eq!(r03.len(), 4 * cells);
-            for limb in 0..4 {
-                let dst = &mut psi_stack[r03.start + limb * cells..r03.start + (limb + 1) * cells];
-                for (cell, val) in dst.iter_mut().zip(&psi) {
-                    *cell = val.0[limb];
+            batch_inverse(&mut psi);
+            let starts = linked_psi_starts(psi_lay, groups.first[gi] + j, cells);
+            // Draw one blinder per padded row, in the original row order.
+            let blinders = (rows..cells).map(|_| rng.ext5());
+            for (x, val) in psi.into_iter().chain(blinders).enumerate() {
+                for (start, limb) in starts.into_iter().zip(val.0) {
+                    psi_stack[start + x] = limb;
                 }
             }
-            let r4 = psi_lay.range(blk + 1);
-            assert_eq!(r4.len(), cells);
-            for (cell, val) in psi_stack[r4].iter_mut().zip(&psi) {
-                *cell = val.0[4];
-            }
-            blk += 2;
-            g_psis.push(psi);
         }
-        psi_ext_tables.push(g_psis);
     }
     let params = whir_plan.psi().expect("linked psi params");
     let (comm, state) = dsig_whir::commit(&params, &psi_stack, rng);
     t.absorb(b"dsig-piop/zk/psi-commit", &comm.to_bytes());
-    Ok((psi_stack, psi_ext_tables, comm, state))
+    Ok((psi_stack, comm, state))
 }
 
 struct TableFoldState<'a> {
@@ -875,7 +891,7 @@ fn collect_collapsed_forms(
     psi_vals_by_gkr: &[Vec<Ext5>],
     zc_challenges: &[(Vec<Ext5>, Vec<Ext5>)],
     inv_challenges: &[(Vec<Ext5>, Vec<Ext5>)],
-    eval_w: &[Vec<Vec<Ext5>>],
+    eval_weights_at_point: &[Vec<Ext5>],
     alpha: Ext5,
     bpows: &[Ext5],
     lpows: &[Ext5],
@@ -918,7 +934,7 @@ fn collect_collapsed_forms(
         };
 
         // Zerocheck gates (`deg <= 3`).
-        if let Some((zi, zc)) = plan.zerochecks.iter().enumerate().find(|(_, z)| z.table == ti) {
+        if let Some((zi, zc)) = plan.zerocheck(ti) {
             let (ref gpows, ref zc_tau) = zc_challenges[zi];
             let zc_sc = thetas[zi] * poly::eq_eval(zc_tau, &r_x[..lr]) * table_scale;
             let start_len = joint_prods.len();
@@ -936,7 +952,7 @@ fn collect_collapsed_forms(
 
         // Bus inverse & channel terms.
         let ch_sc = thetas[n_zc + n_inv] * table_scale;
-        if let Some((gi, gkr)) = plan.gkrs.iter().enumerate().find(|(_, g)| g.table == ti) {
+        if let Some((gi, gkr)) = plan.gkr(ti) {
             let (ref ipows, ref inv_tau) = inv_challenges[gi];
             let inv_sc = thetas[n_zc + gi] * poly::eq_eval(inv_tau, &r_x[..lr]) * table_scale;
             for (j, r) in groups.tables[gi].iter().enumerate() {
@@ -987,9 +1003,8 @@ fn collect_collapsed_forms(
         }
 
         // Eval-check linear forms.
-        if let Some((ei, et)) = plan.evals.iter().enumerate().find(|(_, e)| e.table == ti) {
-            for (grp, wg) in et.groups.iter().zip(&eval_w[ei]) {
-                let w_v = poly::mle_eval(wg, &r_x[..lr]);
+        if let Some((ei, et)) = plan.eval(ti) {
+            for (grp, &w_v) in et.groups.iter().zip(&eval_weights_at_point[ei]) {
                 let start_len = joint_prods.len();
                 protocol::eval_value(desc, grp[0]).append_flat_products(
                     ch_sc * w_v,
@@ -1328,7 +1343,7 @@ pub(super) fn zk_finish_linked(
 
     let alpha = t.challenge_ext();
     let bpows = protocol::powers(t.challenge_ext(), protocol::max_arity(desc));
-    let (psi_stack, mut psi_ext_tables, psi_comm, psi_state) = commit_linked_psi(
+    let (psi_stack, psi_comm, psi_state) = commit_linked_psi(
         desc, &plan, &groups, &psi_lay, &whir_plan, raw_cols, alpha, &bpows, rng, t,
     )?;
 
@@ -1352,7 +1367,7 @@ pub(super) fn zk_finish_linked(
         })
         .collect();
     let lpows = protocol::powers(t.challenge_ext(), desc.buses().len());
-    let eval_w = eval_channel_weights(desc, raw_cols, &plan, t);
+    let mut eval_w = eval_channel_weights(desc, raw_cols, &plan, t);
     let n_zc = plan.zerochecks.len();
     let n_inv = plan.gkrs.len();
     let thetas = protocol::powers(t.challenge_ext(), n_zc + n_inv + 1);
@@ -1380,27 +1395,29 @@ pub(super) fn zk_finish_linked(
             })
             .collect();
 
-        let zc = plan.zerochecks.iter().enumerate().find(|(_, z)| z.table == ti).map(|(zi, z)| {
+        let zc = plan.zerocheck(ti).map(|(zi, z)| {
             let (ref gp, ref tau) = zc_challenges[zi];
             let eq = SumTable::lifted(Cells::Owned(poly::eq_table(tau)), rows_t, row_copies);
             (zi, z, gp.clone(), eq)
         });
 
-        let gkr = plan.gkrs.iter().enumerate().find(|(_, g)| g.table == ti).map(|(gi, g)| {
+        let gkr = plan.gkr(ti).map(|(gi, g)| {
             let (ref ip, ref tau) = inv_challenges[gi];
             let eq = SumTable::lifted(Cells::Owned(poly::eq_table(tau)), rows_t, row_copies);
-            // Each GKR belongs to one table. Only the packed stack is needed again.
-            let psis = core::mem::take(&mut psi_ext_tables[gi])
-                .into_iter()
-                .map(|p| SumTable::plain(Cells::Owned(p)))
+            // Borrow the committed limbs until the first fold owns half as many cells.
+            let psis = (0..groups.tables[gi].len())
+                .map(|j| {
+                    let starts = linked_psi_starts(&psi_lay, groups.first[gi] + j, cells_t);
+                    SumTable::plain(Cells::Limbs { stack: &psi_stack, starts, len: cells_t })
+                })
                 .collect();
             (gi, g, ip.clone(), eq, psis)
         });
 
-        let eval_et = plan.evals.iter().enumerate().find(|(_, e)| e.table == ti).map(|(ei, e)| {
-            let ws = eval_w[ei]
-                .iter()
-                .map(|wg| SumTable::lifted(Cells::Owned(wg.clone()), rows_t, row_copies))
+        let eval_et = plan.eval(ti).map(|(ei, e)| {
+            let ws = core::mem::take(&mut eval_w[ei])
+                .into_iter()
+                .map(|wg| SumTable::lifted(Cells::Owned(wg), rows_t, row_copies))
                 .collect();
             (e, ws)
         });
@@ -1571,7 +1588,6 @@ pub(super) fn zk_finish_linked(
         }
         psi_vals_by_gkr.push(g_vals);
     }
-    drop(psi_stack);
     t.absorb_ext(b"dsig-piop/zk/unified-psi", &psi_evals);
 
     // Direct evaluations for all non-collapsed tables.
@@ -1593,6 +1609,25 @@ pub(super) fn zk_finish_linked(
     }
     t.absorb_ext(b"dsig-piop/zk/unified-small-cols", &small_col_evals);
 
+    // The lifted weights are constant above the real rows. Their final cells
+    // are exactly the MLEs at r_x[..log_rows] that the verifier computes.
+    let eval_weights_at_point: Vec<Vec<Ext5>> = plan.evals.iter().map(|et| {
+        let (_, weights) = states[et.table].eval_et.as_ref().expect("eval table");
+        weights.iter().map(SumTable::last).collect()
+    }).collect();
+    let mut v_collapsed = vec![Ext5::ZERO; schema.total_collapsed_cols];
+    for &ti in &schema.collapsed_tables {
+        for (ci, slot) in schema.col_global_idx[ti].iter().enumerate() {
+            if let Some(g_idx) = *slot {
+                v_collapsed[g_idx] = states[ti].cols[ci].last();
+            }
+        }
+    }
+    drop(states);
+    drop(psi_stack);
+    drop(ones_by_t);
+    drop(batch);
+
     // Schema-general nested `EvalCollapse` over all wide phase-1 tables.
     let mut extra_batch_claims = Vec::with_capacity(schema.chunks.len());
     let collapse = if schema.total_collapsed_cols > 0 {
@@ -1607,7 +1642,7 @@ pub(super) fn zk_finish_linked(
             &psi_vals_by_gkr,
             &zc_challenges,
             &inv_challenges,
-            &eval_w,
+            &eval_weights_at_point,
             alpha,
             &bpows,
             &lpows,
@@ -1616,15 +1651,6 @@ pub(super) fn zk_finish_linked(
         let has_main = !joint_prods.is_empty();
         let has_bus = !high_deg_groups.is_empty();
         if has_main || has_bus {
-            let mut v_collapsed = vec![Ext5::ZERO; schema.total_collapsed_cols];
-            for &ti in &schema.collapsed_tables {
-                for (ci, slot) in schema.col_global_idx[ti].iter().enumerate() {
-                    if let Some(g_idx) = *slot {
-                        v_collapsed[g_idx] = states[ti].cols[ci].last();
-                    }
-                }
-            }
-
             let main_sum = if has_main && has_bus {
                 let ms: Ext5 = joint_prods
                     .iter()
@@ -1717,9 +1743,6 @@ pub(super) fn zk_finish_linked(
     } else {
         None
     };
-
-    drop(states);
-    drop(batch);
 
     let (mut batch_claims, hi_anchor, _, _) =
         super::batched_claims(&layout, col_claims.batch, libra_whir_claims);
@@ -1918,6 +1941,10 @@ pub(super) fn verify_zk_piop_linked<'d>(
     let mut col_claims = ColClaims::new(&layout, Some(&late_lay));
     let mut small_iter = u.small_col_evals.iter().copied();
     let mut small_sum = Ext5::ZERO;
+    let eval_weights_at_point: Vec<Vec<Ext5>> = plan.evals.iter().zip(eval_w).map(|(et, weights)| {
+        let lr = desc.tables()[et.table].log_rows();
+        weights.into_iter().map(|wg| poly::mle_eval(&wg, &r_x[..lr])).collect()
+    }).collect();
 
     for &ti in &schema.direct_tables {
         let tb = &desc.tables()[ti];
@@ -1943,12 +1970,12 @@ pub(super) fn verify_zk_piop_linked<'d>(
             col_vals.push(v);
         }
 
-        if let Some((zi, zc)) = plan.zerochecks.iter().enumerate().find(|(_, z)| z.table == ti) {
+        if let Some((zi, zc)) = plan.zerocheck(ti) {
             let (ref gp, ref tau) = zc_challenges[zi];
             let g_val = protocol::gate_combination(desc, &zc.gates, gp, |c| col_vals[c]);
             small_sum += thetas[zi] * poly::eq_eval(tau, &r_x[..lr]) * table_scale * g_val;
         }
-        if let Some((gi, g)) = plan.gkrs.iter().enumerate().find(|(_, g)| g.table == ti) {
+        if let Some((gi, g)) = plan.gkr(ti) {
             let (ref ip, ref tau) = inv_challenges[gi];
             let gs = &groups.tables[gi];
             let mut inv_part = Ext5::ZERO;
@@ -1965,9 +1992,8 @@ pub(super) fn verify_zk_piop_linked<'d>(
             small_sum += thetas[n_zc + gi] * poly::eq_eval(tau, &r_x[..lr]) * table_scale * inv_part
                 + thetas[n_zc + n_inv] * table_scale * ch_part;
         }
-        if let Some((ei, et)) = plan.evals.iter().enumerate().find(|(_, e)| e.table == ti) {
-            for (grp, wg) in et.groups.iter().zip(&eval_w[ei]) {
-                let w_v = poly::mle_eval(wg, &r_x[..lr]);
+        if let Some((ei, et)) = plan.eval(ti) {
+            for (grp, &w_v) in et.groups.iter().zip(&eval_weights_at_point[ei]) {
                 let val_v = protocol::eval_value(desc, grp[0]).eval(|c| col_vals[c]);
                 small_sum += thetas[n_zc + n_inv] * table_scale * val_v * w_v;
             }
@@ -1990,7 +2016,7 @@ pub(super) fn verify_zk_piop_linked<'d>(
             &psi_vals_by_gkr,
             &zc_challenges,
             &inv_challenges,
-            &eval_w,
+            &eval_weights_at_point,
             alpha,
             &bpows,
             &lpows,

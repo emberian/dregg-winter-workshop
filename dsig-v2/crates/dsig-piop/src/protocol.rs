@@ -2,7 +2,9 @@
 //! zerocheck, which run a GKR, which columns each phase evaluates, and the leaf and gate
 //! formulas both sides apply.
 
-use crate::ir::{BusTerm, ColumnKind, Cubic, EvalPoly, PiopDescriptor, Table};
+use std::collections::HashMap;
+
+use crate::ir::{BusTerm, ColumnKind, Cubic, EvalPoly, Expr, PiopDescriptor, Table};
 use dsig_field::{Ext5, Fp, Transcript, WordChannel};
 
 pub(crate) const LABEL_STATEMENT: &[u8] = b"dsig-piop/v1/statement";
@@ -36,69 +38,111 @@ pub(crate) struct EvalTable {
     pub(crate) refs: Vec<usize>,
 }
 
+#[derive(Default)]
+struct TableSchedule {
+    zerocheck: Option<usize>,
+    gkr: Option<usize>,
+    eval: Option<usize>,
+}
+
 pub(crate) struct Schedule {
     pub(crate) committed: Vec<usize>,
     pub(crate) zerochecks: Vec<Zerocheck>,
     pub(crate) gkrs: Vec<Gkr>,
     pub(crate) evals: Vec<EvalTable>,
+    by_table: Vec<TableSchedule>,
+}
+
+/// Column ids are dense within a validated table. Scanning a mask preserves
+/// the sorted, duplicate-free order of the opening claims.
+fn references<'a>(table: &Table, exprs: impl Iterator<Item = &'a Expr>) -> Vec<usize> {
+    let mut used = vec![false; table.columns().len()];
+    for expr in exprs {
+        expr.mark_columns(&mut used);
+    }
+    used.into_iter().enumerate().filter_map(|(i, seen)| seen.then_some(i)).collect()
 }
 
 impl Schedule {
     pub(crate) fn new(desc: &PiopDescriptor) -> Self {
+        #[derive(Default)]
+        struct Bucket {
+            gates: Vec<usize>,
+            terms: Vec<(usize, usize)>,
+            groups: Vec<Vec<(usize, usize)>>,
+        }
+
+        let mut buckets: Vec<_> = desc.tables().iter().map(|_| Bucket::default()).collect();
+        for (i, gate) in desc.poly_gates().iter().enumerate() {
+            buckets[gate.table()].gates.push(i);
+        }
+        for (b, bus) in desc.buses().iter().enumerate() {
+            for (k, term) in bus.terms().iter().enumerate() {
+                buckets[term.table()].terms.push((b, k));
+            }
+        }
+        // Intern by structural equality within each table. Only the vectors
+        // determine transcript order, including the first occurrence of a value.
+        let mut ids = HashMap::new();
+        for (c, check) in desc.eval_checks().iter().enumerate() {
+            for (k, term) in check.terms().iter().enumerate() {
+                let p = term.poly();
+                let groups = &mut buckets[p.table()].groups;
+                let id = ids.entry((p.table(), p.value())).or_insert_with(|| {
+                    groups.push(Vec::new());
+                    groups.len() - 1
+                });
+                groups[*id].push((c, k));
+            }
+        }
+        drop(ids);
+
         let mut committed = Vec::new();
         let mut zerochecks = Vec::new();
         let mut gkrs = Vec::new();
-        for (ti, table) in desc.tables().iter().enumerate() {
+        let mut evals = Vec::new();
+        let mut by_table = Vec::with_capacity(buckets.len());
+        for (ti, Bucket { gates, terms, groups }) in buckets.into_iter().enumerate() {
+            let table = &desc.tables()[ti];
+            let mut index = TableSchedule::default();
             if table.columns().iter().any(|c| c.kind() == ColumnKind::Committed) {
                 committed.push(ti);
             }
-            let gates: Vec<usize> =
-                desc.poly_gates().iter().enumerate().filter(|(_, g)| g.table() == ti).map(|(i, _)| i).collect();
             if !gates.is_empty() {
-                let mut refs: Vec<usize> = gates.iter().flat_map(|&g| desc.poly_gates()[g].expr().columns()).collect();
-                refs.sort_unstable();
-                refs.dedup();
+                let refs = references(table, gates.iter().map(|&g| desc.poly_gates()[g].expr()));
                 let degree = gates.iter().map(|&g| desc.poly_gates()[g].expr().degree()).max().unwrap() + 1;
                 let cubic = gates.iter().map(|&g| desc.poly_gates()[g].expr().cubic_affine()).collect();
+                index.zerocheck = Some(zerochecks.len());
                 zerochecks.push(Zerocheck { table: ti, gates, cubic, refs, degree });
             }
-            let terms: Vec<(usize, usize)> = desc
-                .buses()
-                .iter()
-                .enumerate()
-                .flat_map(|(b, bus)| bus.terms().iter().enumerate().filter(|(_, t)| t.table() == ti).map(move |(k, _)| (b, k)))
-                .collect();
             if !terms.is_empty() {
-                let mut refs: Vec<usize> = terms.iter().flat_map(|&(b, k)| desc.buses()[b].terms()[k].columns()).collect();
-                refs.sort_unstable();
-                refs.dedup();
+                let refs = references(table, terms.iter().flat_map(|&(b, k)| {
+                    let term = &desc.buses()[b].terms()[k];
+                    core::iter::once(term.numerator()).chain(term.tuple())
+                }));
+                index.gkr = Some(gkrs.len());
                 gkrs.push(Gkr { table: ti, terms, refs });
             }
-        }
-        let mut evals: Vec<EvalTable> = Vec::new();
-        for (ti, _) in desc.tables().iter().enumerate() {
-            let mut groups: Vec<Vec<(usize, usize)>> = Vec::new();
-            for (c, check) in desc.eval_checks().iter().enumerate() {
-                for (k, term) in check.terms().iter().enumerate() {
-                    if term.poly().table() != ti {
-                        continue;
-                    }
-                    let value = term.poly().value();
-                    match groups.iter_mut().find(|g| desc.eval_checks()[g[0].0].terms()[g[0].1].poly().value() == value) {
-                        Some(g) => g.push((c, k)),
-                        None => groups.push(vec![(c, k)]),
-                    }
-                }
-            }
             if !groups.is_empty() {
-                let mut refs: Vec<usize> =
-                    groups.iter().flat_map(|g| eval_value(desc, g[0]).columns()).collect();
-                refs.sort_unstable();
-                refs.dedup();
+                let refs = references(table, groups.iter().map(|g| eval_value(desc, g[0])));
+                index.eval = Some(evals.len());
                 evals.push(EvalTable { table: ti, groups, refs });
             }
+            by_table.push(index);
         }
-        Self { committed, zerochecks, gkrs, evals }
+        Self { committed, zerochecks, gkrs, evals, by_table }
+    }
+
+    pub(crate) fn zerocheck(&self, table: usize) -> Option<(usize, &Zerocheck)> {
+        self.by_table[table].zerocheck.map(|i| (i, &self.zerochecks[i]))
+    }
+
+    pub(crate) fn gkr(&self, table: usize) -> Option<(usize, &Gkr)> {
+        self.by_table[table].gkr.map(|i| (i, &self.gkrs[i]))
+    }
+
+    pub(crate) fn eval(&self, table: usize) -> Option<(usize, &EvalTable)> {
+        self.by_table[table].eval.map(|i| (i, &self.evals[i]))
     }
 }
 
@@ -423,4 +467,42 @@ pub(crate) fn bus_alpha(alpha: Ext5, bus_pow: Ext5, b: usize) -> Ext5 {
 /// has `log_rows + term_vars(k)` variables, term `i`'s row `x` at leaf `i 2^log_rows + x`.
 pub(crate) fn term_vars(k: usize) -> usize {
     k.next_power_of_two().trailing_zeros() as usize
+}
+
+#[test]
+fn indexed_schedule_matches_descriptor_scans() {
+    use crate::test_common::{DESCRIPTORS, load};
+
+    let sorted = |mut ids: Vec<usize>| {
+        ids.sort_unstable();
+        ids.dedup();
+        ids
+    };
+    for (name, cbor, pin) in DESCRIPTORS {
+        let desc = load(cbor, pin);
+        let plan = Schedule::new(&desc);
+        let (mut zi, mut gi) = (0, 0);
+        for ti in 0..desc.tables().len() {
+            let gates: Vec<_> = desc.poly_gates().iter().enumerate()
+                .filter_map(|(i, g)| (g.table() == ti).then_some(i)).collect();
+            let terms: Vec<_> = desc.buses().iter().enumerate().flat_map(|(b, bus)| {
+                bus.terms().iter().enumerate().filter_map(move |(k, t)| (t.table() == ti).then_some((b, k)))
+            }).collect();
+            assert_eq!(plan.zerocheck(ti).is_none(), gates.is_empty(), "{name}/{ti}");
+            assert_eq!(plan.gkr(ti).is_none(), terms.is_empty(), "{name}/{ti}");
+            if let Some((i, z)) = plan.zerocheck(ti) {
+                assert_eq!((i, z.table), (zi, ti));
+                assert_eq!(z.gates, gates);
+                assert_eq!(z.refs, sorted(gates.iter().flat_map(|&i| desc.poly_gates()[i].expr().columns()).collect()));
+                zi += 1;
+            }
+            if let Some((i, g)) = plan.gkr(ti) {
+                assert_eq!((i, g.table), (gi, ti));
+                assert_eq!(g.terms, terms);
+                assert_eq!(g.refs, sorted(terms.iter().flat_map(|&(b, k)| desc.buses()[b].terms()[k].columns()).collect()));
+                gi += 1;
+            }
+        }
+        assert_eq!((plan.zerochecks.len(), plan.gkrs.len()), (zi, gi));
+    }
 }

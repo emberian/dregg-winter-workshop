@@ -317,12 +317,50 @@ fn second_phase_loads_and_violations_rejected() {
     assert!(without.second_phase().is_none() && !without.is_second_phase(0, 5));
 }
 
+#[test]
+fn indexed_schedule_keeps_first_occurrences_at_max_eval_terms() {
+    let desc = mutate_cbor(PHASE2_CBOR, |tree| {
+        let mut terms = Vec::with_capacity(MAX_EVAL_TERMS);
+        for i in 0..MAX_EVAL_TERMS {
+            let poly = Cbor::Map(vec![
+                (txt("table"), txt("bits")),
+                (txt("exponent"), txt("v")),
+                (txt("weight"), txt("v")),
+                (txt("value"), Cbor::Array(vec![txt("const"), Cbor::Uint(i as u64)])),
+            ]);
+            terms.push(Cbor::Map(vec![
+                (txt("coeff"), Cbor::Uint(1)),
+                (txt("shift"), Cbor::Uint(0)),
+                (txt("factor"), Cbor::Bytes(Vec::new())),
+                (txt("poly"), poly),
+            ]));
+        }
+        let check = |name: &str, terms| Cbor::Map(vec![(txt("name"), txt(name)), (txt("terms"), Cbor::Array(terms))]);
+        let forward = check("forward", terms.clone());
+        terms.reverse();
+        let Cbor::Map(root) = tree else { panic!() };
+        root.push((txt("eval_checks"), Cbor::Array(vec![forward, check("backward", terms)])));
+    }).unwrap();
+    let plan = crate::protocol::Schedule::new(&desc);
+    let [et] = plan.evals.as_slice() else { panic!("one eval table") };
+    assert_eq!(et.groups.len(), MAX_EVAL_TERMS);
+    assert!(et.refs.is_empty());
+    for (i, group) in et.groups.iter().enumerate() {
+        assert_eq!(group.as_slice(), [(0, i), (1, MAX_EVAL_TERMS - 1 - i)]);
+    }
+}
+
 /// A synthetic 4-table two-phase schema (non-P-256 geometry: `[2, 2, 3, 2]` rows, a 20-column
 /// collapsed table carrying a public column, a degree-3 gate, and a 5-term bus group) runs
 /// end-to-end through the schema-general unified hiding PIOP (`supports_unified_linked`),
 /// round-trips canonically, and rejects public-input tampering on the collapsed table.
 #[test]
 fn unified_piop_is_schema_general_across_non_p256_two_phase_circuits() {
+    run_unified_schema(false);
+    run_unified_schema(true);
+}
+
+fn run_unified_schema(with_evals: bool) {
     use crate::witness::{Phase2Public, PublicInputs, Witness};
     use crate::zk::{ZkPiopProof, commit_zk, verify_zk2_closed};
     use dsig_field::rng::XofRng;
@@ -333,6 +371,13 @@ fn unified_piop_is_schema_general_across_non_p256_two_phase_circuits() {
             .map(|i| Cbor::Map(vec![(txt("kind"), txt("committed")), (txt("name"), txt(&format!("c{i}")))]))
             .collect();
         wide_cols.push(Cbor::Map(vec![(txt("kind"), txt("public")), (txt("name"), txt("pub_x"))]));
+        if with_evals {
+            wide_cols.push(Cbor::Map(vec![
+                (txt("kind"), txt("preprocessed")),
+                (txt("name"), txt("idx")),
+                (txt("values"), txt("index")),
+            ]));
+        }
         arr_mut(map_mut(tree, "tables")).push(Cbor::Map(vec![
             (txt("columns"), Cbor::Array(wide_cols)),
             (txt("log_rows"), Cbor::Uint(3)),
@@ -355,6 +400,34 @@ fn unified_piop_is_schema_general_across_non_p256_two_phase_circuits() {
             (txt("name"), txt("tbl")),
         ]));
         let col_e = |n: &str| Cbor::Array(vec![txt("col"), txt(n)]);
+        if with_evals {
+            // Interleave a collapsed table (3*c0 + 7*c0 = pub_x) with a
+            // direct one (2*val = val + val). Both use column index zero.
+            let term = |table: &str, index: &str, coeff, value| Cbor::Map(vec![
+                (txt("coeff"), Cbor::Uint(coeff)),
+                (txt("shift"), Cbor::Uint(0)),
+                (txt("factor"), Cbor::Bytes(Vec::new())),
+                (txt("poly"), Cbor::Map(vec![
+                    (txt("table"), txt(table)),
+                    (txt("exponent"), txt(index)),
+                    (txt("weight"), txt(index)),
+                    (txt("value"), value),
+                ])),
+            ]);
+            let minus_one = (-Fp::ONE).value();
+            let terms = vec![
+                term("wide", "idx", 3, col_e("c0")),
+                term("tbl", "val", 2, col_e("val")),
+                term("wide", "idx", minus_one, col_e("pub_x")),
+                term("tbl", "val", minus_one, Cbor::Array(vec![txt("add"), col_e("val"), col_e("val")])),
+                term("wide", "idx", 7, col_e("c0")),
+            ];
+            let Cbor::Map(root) = tree else { panic!() };
+            root.push((txt("eval_checks"), Cbor::Array(vec![Cbor::Map(vec![
+                (txt("name"), txt("mixed")),
+                (txt("terms"), Cbor::Array(terms)),
+            ])])));
+        }
         let gate_expr = Cbor::Array(vec![
             txt("sub"),
             Cbor::Array(vec![
@@ -385,6 +458,16 @@ fn unified_piop_is_schema_general_across_non_p256_two_phase_circuits() {
 
     assert!(desc.supports_unified_linked(), "synthetic non-P-256 schema must be unified-eligible");
     assert_eq!(desc.tables().len(), 4);
+    if with_evals {
+        let plan = crate::protocol::Schedule::new(&desc);
+        assert_eq!(plan.evals.len(), 2);
+        assert_eq!(plan.evals[0].table, 2);
+        assert_eq!(plan.evals[0].groups, [vec![(0, 0), (0, 4)], vec![(0, 2)]]);
+        assert_eq!(plan.evals[0].refs, [0, 20]);
+        assert_eq!(plan.evals[1].table, 3);
+        assert_eq!(plan.evals[1].groups, [vec![(0, 1)], vec![(0, 3)]]);
+        assert_eq!(plan.evals[1].refs, [0]);
+    }
 
     let fps = |vs: &[u64]| vs.iter().map(|&x| Fp::new(x)).collect::<Vec<_>>();
     let x0 = [1u64, 0, 1, 1];
@@ -458,6 +541,13 @@ fn unified_piop_is_schema_general_across_non_p256_two_phase_circuits() {
     assert_eq!(col_p.chunk_sums.len(), 1);
 
     let wire = proof.to_bytes();
+    // Complete fixed-seed wires from the original owned-cell prover.
+    let expected = if with_evals {
+        "5393564d5468ca00abe968fca512456b4f124418ebdac66674775e1c2482e3e5"
+    } else {
+        "34d0a09d4a185d8e41b8fcc17fef7ea982d8e270266e7d1624d20fec3b917865"
+    };
+    assert_eq!(digest(&wire), pin(expected), "linked proof changed, evals={with_evals}");
     let decoded = ZkPiopProof::from_bytes(&wire).expect("decode unified proof");
     assert_eq!(decoded.to_bytes(), wire);
 
