@@ -1,13 +1,18 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
 import PanZk.ZkLean.ExportFiles
 import PanZk.ZkLean.AgileVerifierEnv
+import PanZk.ZkLean.EnvExport
 import PanZk.ZkLean.EnvGrounded
 
 /-! `zklean-agile-emit [--check] [--only NAME] OUTDIR`, `zklean-agile-emit [--check] --env FILE`: export the statements about a cell's verifier (`PanZk.ZkLean.AgileVerifier`) through
 ZkLean. `statements` lists them. For each `NAME`:
 
-* `zklean_agile_NAME.zlwit`: its witness tables (`ZLWIT` v1);
 * `zklean_agile_NAME.zlpub`: its public words (`ZLPUB` v1).
+
+Alongside those, `zklean_agile_proofs.export` (`lean4export` 0.1.4) holds `AgileVerifierEnv.env`
+together with the private `Proofs.*` definitions, lemmas, and the eleven instantiated statements
+`PanZk.ZkLean.AgileVerifier.Export.<NAME>` for sharded `DRGLINK/BUS/v1` proving (`ZoleanCertDag`)
+under the pinned `AgileVerifierEnv.env` root.
 
 The five statement formers are over one environment, `AgileVerifierEnv.env`, about which `PanZk.ZkLean.AgileVerifierConsistency` proves that a
 derivation of a statement makes it true. An interface file names the constant at the head of its goals, so there is one for each former:
@@ -143,23 +148,39 @@ def goalOf (e : Lean.Expr) : Option PanZk.ZkLean.Expr := match headOf e with
       (← tmsOf view') (← fmOf inv') (← tmsOf to) (← tmsOf nxt) (← tmsOf wit) (← tmsOf back) (← tmsOf nxt') (← tmsOf wit')
   | _ => none
 
-/-- `f` of each of `xs`, in their order, at most `width` at a time. The statements have nothing to do with one another, and each takes minutes. -/
-def sideBySide {α β : Type} (width : Nat) (xs : Array α) (f : α → IO β) : IO (Array β) := do
-  let next ← IO.mkRef 0
-  let worker : IO (Array (Nat × β)) := do
-    let mut done := #[]
-    repeat
-      let i ← next.modifyGet fun i => (i, i + 1)
-      let some x := xs[i]? | break
-      done := done.push (i, ← f x)
-    return done
-  let workers ← (List.range (min width xs.size)).mapM fun _ => IO.asTask worker .dedicated
-  let mut all := #[]
-  for w in workers do all := all ++ (← IO.ofExcept w.get)
-  return (all.qsort (·.1 < ·.1)).map (·.2)
-
 /-- An interface file without the line that names the head. -/
 def headless (face : String) : List String := (face.splitOn "\n").filter (!·.startsWith "head ")
+
+/-- Reuse the kernel exporter with the declarations already written. A private name becomes
+a reference to an earlier declaration in the prover's file. The sealed interface prevents
+the exporter from silently adding any other constant. -/
+def lowerClosed (lenv : Lean.Environment) (st : LeanExport.St)
+    (lps : List Lean.Name) (e : Lean.Expr) : Except String ZExpr :=
+  ((trExpr (LParams.ofNames lps) [] 0 e).run (lenv, { priv := [] })).run' st
+
+/-- Build only the public prefix tables (`L`, `E`, `F`, `pubIo`) matching `flattenRows` byte-for-byte,
+without running `proveFlat`. -/
+def emitPubPrefix (env : PanZk.ZkLean.Env) (goal : ZExpr) (pubSpecs : Array PubSpec) :
+    Except String Flat := do
+  let pre : PanZk.ZkLean.SlabEmit.Prover.M (Nat × Nat × Nat) := do
+    let _ ← lvlRow .zero
+    for spec in pubSpecs do let _ ← pubRow spec env
+    let s ← get
+    let g ← exprRow goal
+    modify fun s => { s with sealed := true }
+    return (s.L.size, s.E.size, g)
+  let ((ifaceL, ifaceE, goalH), st) ← pre.run {}
+  let pubL := st.L.size
+  let pubE := st.E.size
+  let pubF := st.pubRows.size
+  let bitsL := max 1 (ceilLog2 pubL)
+  let bitsE := max 1 (ceilLog2 (pubE + 1))
+  let bitsF := max 1 (ceilLog2 (pubF + 1))
+  let sh : PanZk.ZkLean.SlabEmit.ZkLeanShape := ⟨bitsL, bitsE, bitsF, pubL, pubE, pubF⟩
+  let pubRows := st.pubRows.map (·.map (resolve pubF))
+  let pubIo := (st.L.extract 0 pubL).flatten ++ (st.E.extract 0 pubE).flatten ++
+    (pubRows.extract 0 pubF).flatten ++ #[goalH]
+  return ⟨sh, st.L, st.E, pubRows, #[], #[], #[], pubIo, ifaceL, ifaceE, pubF⟩
 
 def run (args : List String) : IO UInt32 := do
   let check := args.contains "--check"
@@ -197,37 +218,78 @@ def run (args : List String) : IO UInt32 := do
     refuse lenv iface priv "the proof about a pair offered for the pair with its programs exchanged"
       (Lean.mkAppN pair.getAppFn (args.extract 0 11 ++ args.extract 14 17 ++ args.extract 11 14)) there fuelOfRefusals
   let refused ← IO.asTask refusals .dedicated
+  let base ← ok "export agile interface" (exportTerm lenv iface priv (.const ``True []) (.const ``True.intro []) fuel)
+  unless base.env == AgileVerifierEnv.env do throw (IO.userError "agile interface is not AgileVerifierEnv.env")
+  unless EnvGrounded.ordered base.env.consts do throw (IO.userError "a constant of the interface comes before one it is defined by")
+  let mut ids : Std.HashMap Lean.Name Nat := {}
+  for (n, i) in base.order do ids := ids.insert n i
+  let closed : LeanExport.St := { ids, order := base.order, sealed := true }
   let (tree, _) ← instanceOf lenv ns "tree_admitted" #[noneE]
-  let todo := (statements (tree.getAppArgs.extract 7 10).toList).filter fun (name, _) => only.all (· == name)
-  let made ← sideBySide 4 todo.toArray fun (name, thm, args) => do
+  let allStmts := statements (tree.getAppArgs.extract 7 10).toList
+  let todo := allStmts.filter fun (name, _) => only.all (· == name)
+  let mut faces : List (Name × String) := []
+  let mut stmtGoals : Array (String × Lean.Expr × Lean.Expr) := #[]
+  for (name, thm, args) in todo do
     let t₀ ← IO.monoMsNow
     let (goal, pf) ← instanceOf lenv ns thm args.toArray
-    let x ← ok s!"export {name}" (exportTerm lenv iface priv goal pf fuel)
-    unless x.env == AgileVerifierEnv.env do throw (IO.userError s!"{name}: the interface is not AgileVerifierEnv.env")
-    unless goalOf goal == some x.goal do throw (IO.userError s!"{name}: the goal is not the one AgileVerifierEnv writes of its arguments")
-    unless EnvGrounded.ordered x.env.consts do throw (IO.userError s!"{name}: a constant of the interface comes before one it is defined by")
-    -- Three searches, not the eight of `proveFlat` as it stands, for one to four rows more in a hundred.
-    let f ← ok name (proveFlat x.env fuel x.goal x.proof x.pubSpecs (step := 40) (rounds := 3))
-    unless statementOk f.shape x.env f.pubWords do throw (IO.userError s!"{name}: statementOk refuses")
-    let wit := zlwit f
-    IO.println s!"{name}: {x.order.size} declared constants, {x.slots.length} private; rows L {f.L.size} E {f.E.size} F {f.F.size} (live facts {f.liveFacts}); pubIo {f.pubIo.size} words; zlwit {wit.utf8ByteSize} bytes; {(← IO.monoMsNow) - t₀} ms"
-    return (name, goal, x, f, wit)
-  IO.ofExcept refused.get
-  let mut faces : List (Name × String) := []
-  for (name, goal, x, f, wit) in made do
-    put check s!"{out}/zklean_agile_{name}.zlwit" wit.toUTF8
+    let zgoal ← ok s!"lower goal {name}" (lowerClosed lenv closed [] goal)
+    unless goalOf goal == some zgoal do throw (IO.userError s!"{name}: the goal is not the one AgileVerifierEnv writes of its arguments")
+    let f ← ok name (emitPubPrefix base.env zgoal base.pubSpecs)
+    unless statementOk f.shape base.env f.pubWords do throw (IO.userError s!"{name}: statementOk refuses")
     put check s!"{out}/zklean_agile_{name}.zlpub" (zlpub f).toUTF8
     let former := goal.getAppFn.constName
-    let face := zlface f (← idOf x former)
+    let face := zlface f (← idOf base former)
     match faces.find? (·.1 == former) with
     | some (_, seen) => unless seen == face do throw (IO.userError s!"{name} does not share the interface prefix")
     | none =>
       if let some (_, seen) := faces.head? then
         unless headless seen == headless face do throw (IO.userError s!"{name}: the interfaces differ in more than the head")
       let some (_, file) := formers.find? (·.1 == former) | throw (IO.userError s!"{name}: {former} is no statement former")
-      if faces.isEmpty then put check s!"{out}/zklean_agile.zlnames" (zlnames x).toUTF8
+      if faces.isEmpty then put check s!"{out}/zklean_agile.zlnames" (zlnames base).toUTF8
       faces := (former, face) :: faces
       put check s!"{out}/{file}.zlface" face.toUTF8
+    stmtGoals := stmtGoals.push (name, goal, pf)
+    IO.println s!"{name}: pubIo {f.pubIo.size} words; {(← IO.monoMsNow) - t₀} ms"
+  IO.ofExcept refused.get
+  -- Emit `zklean_agile_proofs.export` (`lean4export` 0.1.4) holding `AgileVerifierEnv.env` plus the
+  -- topological closure of private `Proofs.*` declarations and all instantiated agile statements.
+  if only.isNone then
+    let mut privOrdered : Array Lean.Name := #[]
+    let mut privSeen : Std.HashSet Lean.Name := {}
+    for (_, _, pf) in stmtGoals do
+      let cl ← ok "privClosure" (privClosure lenv priv pf)
+      for n in cl do
+        unless privSeen.contains n do
+          privSeen := privSeen.insert n
+          privOrdered := privOrdered.push n
+    let mut nextId : Nat := base.order.foldl (fun m (_, i) => max m i) 0 + 1
+    let mut fullConsts := base.env.consts
+    let mut extended := closed
+    for n in privOrdered do
+      let (lps, ty, val, isThm) ← match lenv.find? n with
+        | some (.defnInfo dv) => pure (dv.levelParams, dv.type, dv.value, false)
+        | some (.thmInfo tv) => pure (tv.levelParams, tv.type, tv.value, true)
+        | _ => throw (IO.userError s!"private {n} is not a def or thm")
+      let zty ← ok s!"lower ty {n}" (lowerClosed lenv extended lps ty)
+      let zv ← ok s!"lower val {n}" (lowerClosed lenv extended lps val)
+      let cid := nextId
+      nextId := nextId + 1
+      extended := { extended with ids := extended.ids.insert n cid, order := extended.order.push (n, cid) }
+      let lpIds := List.range lps.length
+      let kind := if isThm then PanZk.ZkLean.ConstKind.thm zv else PanZk.ZkLean.ConstKind.defn zv
+      fullConsts := ⟨cid, lpIds, zty, kind⟩ :: fullConsts
+    for (name, goal, pf) in stmtGoals do
+      let expName := ns ++ `Export ++ name.toName
+      let zgoal ← ok s!"lower stmt goal {name}" (lowerClosed lenv closed [] goal)
+      let zpf ← ok s!"lower stmt proof {name}" (lowerClosed lenv extended [] pf)
+      let cid := nextId
+      nextId := nextId + 1
+      extended := { extended with ids := extended.ids.insert expName cid, order := extended.order.push (expName, cid) }
+      fullConsts := ⟨cid, [], zgoal, PanZk.ZkLean.ConstKind.thm zpf⟩ :: fullConsts
+    let fullEnv : PanZk.ZkLean.Env := { base.env with consts := fullConsts }
+    let (expText, _) ← ok "export agile proofs" (PanZk.ZkLean.EnvExport.exportEnv fullEnv extended.order.toList)
+    put check s!"{out}/zklean_agile_proofs.export" expText.toUTF8
+    IO.println s!"zklean_agile_proofs.export: {base.order.size} public + {privOrdered.size} private + {stmtGoals.size} statements ({expText.utf8ByteSize} bytes)"
   return 0
 
 end AgileVerifierEmit

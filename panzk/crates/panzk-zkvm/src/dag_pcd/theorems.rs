@@ -20,6 +20,7 @@ pub struct TheoremDag {
     env: BinDigest,
     profile: BinZkProfile,
     transparent: Option<BinTarget>,
+    padded: bool,
     exports: BTreeMap<BinDigest, BinDigest>,
     checked: u64,
     limit: u64,
@@ -33,10 +34,17 @@ impl TheoremDag {
             env,
             profile,
             transparent: None,
+            padded: false,
             exports: BTreeMap::new(),
             checked: 0,
             limit: u64::MAX,
         }
+    }
+
+    /// Require every verified node in this DAG to carry a smooth-bucket pad.
+    pub fn require_padded(mut self) -> Self {
+        self.padded = true;
+        self
     }
 
     /// Also permit transparent proofs at a receiver-selected target.
@@ -78,12 +86,29 @@ impl TheoremDag {
         expected_goal: &BinDigest,
         cert: &ZoleanCert,
     ) -> Result<(), ZoleanError> {
+        self.verify_with(expected_goal, cert, |c, profile, target| {
+            c.verify_with_open_imports(profile, target)
+        })
+    }
+
+    /// Verify a requested theorem using a caller-supplied node verifier (for example,
+    /// a process-wide verified-shard cache that still delegates full DAG port & policy
+    /// validation to [`TheoremDag`]).
+    pub(crate) fn verify_with<F>(
+        &mut self,
+        expected_goal: &BinDigest,
+        cert: &ZoleanCert,
+        verify_node: F,
+    ) -> Result<(), ZoleanError>
+    where
+        F: FnOnce(&ZoleanCert, BinZkProfile, BinTarget) -> Result<(), ZoleanError>,
+    {
         if cert.goal_expr_hash != *expected_goal {
             return Err(ZoleanError::StatementMismatch(
                 "linked goal certificate does not prove the expected goal",
             ));
         }
-        self.discharge(cert)
+        self.discharge_with(cert, verify_node)
     }
 
     // The three-certificate linker's private intermediate proposition need
@@ -113,7 +138,25 @@ impl TheoremDag {
         self.discharge(parent)
     }
 
+    /// Verify and register an intermediate shard certificate whose imports are
+    /// already satisfied by earlier verified exports in this DAG.
     fn discharge(&mut self, cert: &ZoleanCert) -> Result<(), ZoleanError> {
+        self.discharge_with(cert, |c, profile, target| {
+            c.verify_with_open_imports(profile, target)
+        })
+    }
+
+    /// Verify and register an intermediate shard certificate using a caller-supplied
+    /// node verifier while enforcing all environment, policy, padding, budget, and
+    /// `DRGLINK/BUS/v1` proposition-port invariants.
+    pub(crate) fn discharge_with<F>(
+        &mut self,
+        cert: &ZoleanCert,
+        verify_node: F,
+    ) -> Result<(), ZoleanError>
+    where
+        F: FnOnce(&ZoleanCert, BinZkProfile, BinTarget) -> Result<(), ZoleanError>,
+    {
         if self.checked == self.limit {
             return Err(ZoleanError::LinkMismatch(
                 "theorem DAG exceeds verification budget",
@@ -126,6 +169,11 @@ impl TheoremDag {
         }
         if cert.domain != ZoleanDomain::ZkLean || cert.entry_mode != ZoleanEntryMode::Theorem {
             return Err(ZoleanError::LinkMismatch("expected a zkLean theorem"));
+        }
+        if self.padded && cert.smooth_bucket.is_none() {
+            return Err(ZoleanError::LinkMismatch(
+                "theorem DAG requires smooth-bucket padded proofs",
+            ));
         }
         let target = match cert.proof {
             ZoleanProof::Zk(_) => dsig_slab::zk::uniform_target(self.profile),
@@ -151,7 +199,7 @@ impl TheoremDag {
                 _ => {}
             }
         }
-        cert.verify_with_open_imports(self.profile, target)?;
+        verify_node(cert, self.profile, target)?;
         self.exports
             .extend(new_exports.into_iter().map(|k| (k, cert.goal_expr_hash)));
         self.checked += 1;

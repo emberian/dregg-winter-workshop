@@ -36,7 +36,10 @@ use crate::floor_checker::{CodeTerm, FLOOR_PROFILE, ZkLeanFace};
 use crate::zolean_statement::goal_hash;
 use crate::vk_refine::{CanonProg, CircuitDesc, CompiledVk, VkCost, VkError, VkNames, compile_vk};
 use crate::zklean::ZkLeanError;
-use crate::zolean::{HolographicEnv, ZoleanCert, ZoleanDomain, ZoleanEntryMode, ZoleanError, ZoleanProof};
+use crate::zolean::{
+    HolographicEnv, ZOLEAN_DAG_WIRE_MAGIC, ZoleanCert, ZoleanCertDag, ZoleanDomain,
+    ZoleanEntryMode, ZoleanError, ZoleanProof,
+};
 
 /// The statement former at the head of every goal over the interface.
 pub const VK_ADMITS: &str = "PanZk.ZkLean.VkRefinement.VkAdmits";
@@ -97,7 +100,48 @@ pub(crate) fn check_certificate(
     .map_err(VkAdmitError::Checked)
 }
 
+fn verify_shard_cached(cert: &ZoleanCert, profile: BinZkProfile, target: BinTarget) -> Result<(), ZoleanError> {
+    let bytes = cert.to_bytes();
+    let of = crate::checked::key("certificate_shard", &[&[profile.id(), target.transcript_tag()], &bytes]);
+    let mut err: Option<ZoleanError> = None;
+    let res = crate::checked::here(|| {
+        crate::checked::once(
+            of,
+            || match cert.verify_with_open_imports(profile, target) {
+                Ok(()) => Ok(()),
+                Err(e) => {
+                    let msg = format!("{e:?}");
+                    err = Some(e);
+                    Err(msg)
+                }
+            },
+            || unreachable!("checked::here never defers"),
+        )
+    });
+    match res {
+        Ok(()) => Ok(()),
+        Err(msg) => Err(err.unwrap_or(ZoleanError::InvalidWitness(msg))),
+    }
+}
+
 fn check_certificate_here(env_root: &BinDigest, goal_hash: &BinDigest, cert: &[u8], padded: bool, profile: BinZkProfile) -> Result<(), VkAdmitError> {
+    if cert.starts_with(ZOLEAN_DAG_WIRE_MAGIC) {
+        let dag = ZoleanCertDag::from_bytes(cert).ok_or(VkAdmitError::Certificate("malformed"))?;
+        for shard in &dag.shards {
+            if shard.domain != ZoleanDomain::ZkLean || !matches!(shard.entry_mode, ZoleanEntryMode::Theorem) {
+                return Err(VkAdmitError::Certificate("not a ZkLean theorem"));
+            }
+            if !matches!(shard.proof, ZoleanProof::Zk(_)) {
+                return Err(VkAdmitError::Certificate("not a hiding proof"));
+            }
+            if padded && shard.smooth_bucket.is_none() {
+                return Err(VkAdmitError::Certificate("not a padded proof"));
+            }
+        }
+        return dag
+            .verify_closed_with(env_root, goal_hash, padded, profile, None, verify_shard_cached)
+            .map_err(VkAdmitError::Proof);
+    }
     let cert = ZoleanCert::from_bytes(cert).ok_or(VkAdmitError::Certificate("malformed"))?;
     if cert.domain != ZoleanDomain::ZkLean || !matches!(cert.entry_mode, ZoleanEntryMode::Theorem) {
         return Err(VkAdmitError::Certificate("not a ZkLean theorem"));

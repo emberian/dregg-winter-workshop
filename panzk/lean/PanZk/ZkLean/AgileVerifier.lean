@@ -1200,6 +1200,42 @@ local notation "witA" =>
   Tms.cons T(n0, n1) (Tms.cons T(n0, n2) (Tms.cons T(n0, n0) (Tms.cons T(n5, n3) (Tms.cons T(n5, n4) (Tms.cons T(n5, n5)
     (Tms.cons T(n4, n4) (Tms.cons T(n4, n5) Tms.nil)))))))
 
+/-- The translated root and all port readings agree for two openings of the same root,
+unless one of its hash inputs has a second preimage. -/
+theorem binding_a_b (H : Nat → Nat → Nat) (alu : Nat → Nat → Nat → Nat) (sg : Nat → Nat → Nat → Nat → Nat)
+    (ex : Nat → (Nat → Nat → Nat) → Nat) (s s₁ : Nat → Nat)
+    (e : root H alu sg ex comA s₁ = root H alu sg ex comA s) :
+    Either
+      (And (root H alu sg ex comB (look H alu sg ex toB s₁) = root H alu sg ex comB (look H alu sg ex toB s))
+        (∀ i, look H alu sg ex viewA s₁ i = look H alu sg ex viewA s i))
+      (Clash H alu sg ex comA s) :=
+  node H (s Z) (H (s one) (H (s two) Z)) (s₁ Z) (H (s₁ one) (H (s₁ two) Z)) (eqS e)
+    (Either
+      (And (root H alu sg ex comB (look H alu sg ex toB s₁) = root H alu sg ex comB (look H alu sg ex toB s))
+        (∀ i, look H alu sg ex viewA s₁ i = look H alu sg ex viewA s i))
+      (Clash H alu sg ex comA s))
+    (fun e0 => node H (s one) (H (s two) Z) (s₁ one) (H (s₁ two) Z) (andR e0)
+      (Either
+        (And (root H alu sg ex comB (look H alu sg ex toB s₁) = root H alu sg ex comB (look H alu sg ex toB s))
+          (∀ i, look H alu sg ex viewA s₁ i = look H alu sg ex viewA s i))
+        (Clash H alu sg ex comA s))
+      (fun e1 => node H (s two) Z (s₁ two) Z (andR e1)
+        (Either
+          (And (root H alu sg ex comB (look H alu sg ex toB s₁) = root H alu sg ex comB (look H alu sg ex toB s))
+            (∀ i, look H alu sg ex viewA s₁ i = look H alu sg ex viewA s i))
+          (Clash H alu sg ex comA s))
+        (fun e2 => inl (And.intro
+          (eqT (congrArg (fun x => H (H x (s₁ one)) (s₁ two)) (eqS (andL e0)))
+            (eqT (congrArg (fun x => H (H (s Z) x) (s₁ two)) (eqS (andL e1)))
+              (congrArg (fun x => H (H (s Z) (s one)) x) (eqS (andL e2)))))
+          (fun i => Nat.rec (motive := fun i => SameAt H alu sg ex viewA viewA s₁ s i) (eqS (andL e0))
+            (fun i _ => Nat.rec (motive := fun i => SameAt H alu sg ex viewA viewA s₁ s (S i)) (eqS (andL e1))
+              (fun i _ => Nat.rec (motive := fun i => SameAt H alu sg ex viewA viewA s₁ s (S (S i))) (eqS (andL e2))
+                (fun _ _ => rfl) i) i) i)))
+        (fun w => inr (inr (inl (inr (inl (inr (inr w))))))))
+      (fun w => inr (inr (inl (inr (inr w))))))
+    (fun w => inr (inr (inr w)))
+
 /-- **Every step of the chain's verifier is one of the tree's.** -/
 theorem follows_a_b (H : Nat → Nat → Nat) (alu : Nat → Nat → Nat → Nat) (sg : Nat → Nat → Nat → Nat → Nat)
     (ex : Nat → (Nat → Nat → Nat) → Nat) :
@@ -1212,33 +1248,7 @@ theorem follows_a_b (H : Nat → Nat → Nat) (alu : Nat → Nat → Nat → Nat
             (fun i _ => Nat.rec (motive := fun i => SameAt H alu sg ex viewA viewB s (look H alu sg ex toB s) (S (S i))) rfl
               (fun _ _ => rfl) i) i) i)
         (And.intro
-          (fun s₁ _ e =>
-            node H (s Z) (H (s one) (H (s two) Z)) (s₁ Z) (H (s₁ one) (H (s₁ two) Z)) (eqS e)
-              (Either
-                (And (root H alu sg ex comB (look H alu sg ex toB s₁) = root H alu sg ex comB (look H alu sg ex toB s))
-                  (∀ i, look H alu sg ex viewA s₁ i = look H alu sg ex viewA s i))
-                (Clash H alu sg ex comA s))
-              (fun e0 => node H (s one) (H (s two) Z) (s₁ one) (H (s₁ two) Z) (andR e0)
-                (Either
-                  (And (root H alu sg ex comB (look H alu sg ex toB s₁) = root H alu sg ex comB (look H alu sg ex toB s))
-                    (∀ i, look H alu sg ex viewA s₁ i = look H alu sg ex viewA s i))
-                  (Clash H alu sg ex comA s))
-                (fun e1 => node H (s two) Z (s₁ two) Z (andR e1)
-                  (Either
-                    (And (root H alu sg ex comB (look H alu sg ex toB s₁) = root H alu sg ex comB (look H alu sg ex toB s))
-                      (∀ i, look H alu sg ex viewA s₁ i = look H alu sg ex viewA s i))
-                    (Clash H alu sg ex comA s))
-                  (fun e2 => inl (And.intro
-                    (eqT (congrArg (fun x => H (H x (s₁ one)) (s₁ two)) (eqS (andL e0)))
-                      (eqT (congrArg (fun x => H (H (s Z) x) (s₁ two)) (eqS (andL e1)))
-                        (congrArg (fun x => H (H (s Z) (s one)) x) (eqS (andL e2)))))
-                    (fun i => Nat.rec (motive := fun i => SameAt H alu sg ex viewA viewA s₁ s i) (eqS (andL e0))
-                      (fun i _ => Nat.rec (motive := fun i => SameAt H alu sg ex viewA viewA s₁ s (S i)) (eqS (andL e1))
-                        (fun i _ => Nat.rec (motive := fun i => SameAt H alu sg ex viewA viewA s₁ s (S (S i))) (eqS (andL e2))
-                          (fun _ _ => rfl) i) i) i)))
-                  (fun w => inr (inr (inl (inr (inl (inr (inr w))))))))
-                (fun w => inr (inr (inl (inr (inr w))))))
-              (fun w => inr (inr (inr w))))
+          (fun s₁ _ e => binding_a_b H alu sg ex s s₁ e)
           (fun post ctx inn out m h =>
             node H (s Z) (H (s one) (H (s two) Z)) (m Z) (H (m one) (H (m two) Z)) (eqS (andL h)) _
               (fun e0 => node H (s one) (H (s two) Z) (m one) (H (m two) Z) (andR e0) _
@@ -1258,32 +1268,46 @@ theorem follows_a_b (H : Nat → Nat → Nat) (alu : Nat → Nat → Nat → Nat
                           (Eq.rec (motive := fun x _ => sg x (dig H wPorts ctx (root H alu sg ex comA s) post inn out) (m six) (m seven) = one)
                             sgn (eqS (andL e2))))))))))
                     (fun s₂ hp =>
-                      node H (s₂ Z) (H (s₂ one) (H (s₂ two) Z)) (m three) (H (m four) (H (m five) Z))
-                        (eqT (eqS hp) (eqS (andL (andR h))))
+                      binding_a_b H alu sg ex s₂ (push (m three) (push (m four) (push (m five) zeros)))
+                        (eqT (andL (andR h)) hp)
                         (Either
                           (root H alu sg ex comB (landed H alu sg ex comA nxtB s post ctx inn out m) =
                             root H alu sg ex comB (look H alu sg ex toB s₂))
                           (Clash H alu sg ex comA s₂))
-                        (fun f0 => node H (s₂ one) (H (s₂ two) Z) (m four) (H (m five) Z) (andR f0)
-                          (Either
-                            (root H alu sg ex comB (landed H alu sg ex comA nxtB s post ctx inn out m) =
-                              root H alu sg ex comB (look H alu sg ex toB s₂))
-                            (Clash H alu sg ex comA s₂))
-                          (fun f1 => node H (s₂ two) Z (m five) Z (andR f1)
-                            (Either
-                              (root H alu sg ex comB (landed H alu sg ex comA nxtB s post ctx inn out m) =
-                                root H alu sg ex comB (look H alu sg ex toB s₂))
-                              (Clash H alu sg ex comA s₂))
-                            (fun f2 => inl
-                              (eqT (congrArg (fun x => H (H x (m four)) (m five)) (eqS (andL f0)))
-                                (eqT (congrArg (fun x => H (H (s₂ Z) x) (m five)) (eqS (andL f1)))
-                                  (congrArg (fun x => H (H (s₂ Z) (s₂ one)) x) (eqS (andL f2))))))
-                            (fun w => inr (inr (inl (inr (inl (inr (inr w))))))))
-                          (fun w => inr (inr (inl (inr (inr w))))))
-                        (fun w => inr (inr (inr w))))))
+                        (fun both => inl (andL both)) (fun w => inr w))))
                   (fun w => inr (inr (inl (inr (inl (inr (inr w))))))))
                 (fun w => inr (inr (inl (inr (inr w))))))
               (fun w => inr (inr (inr w))))))
+
+/-- The translated root and all port readings agree for two openings of the same root,
+unless one of its hash inputs has a second preimage. -/
+theorem binding_b_a (H : Nat → Nat → Nat) (alu : Nat → Nat → Nat → Nat) (sg : Nat → Nat → Nat → Nat → Nat)
+    (ex : Nat → (Nat → Nat → Nat) → Nat) (s s₁ : Nat → Nat)
+    (e : root H alu sg ex comB s₁ = root H alu sg ex comB s) :
+    Either
+      (And (root H alu sg ex comA (look H alu sg ex toA s₁) = root H alu sg ex comA (look H alu sg ex toA s))
+        (∀ i, look H alu sg ex viewB s₁ i = look H alu sg ex viewB s i))
+      (Clash H alu sg ex comB s) :=
+  node H (H (s one) (s two)) (s Z) (H (s₁ one) (s₁ two)) (s₁ Z) (eqS e)
+    (Either
+      (And (root H alu sg ex comA (look H alu sg ex toA s₁) = root H alu sg ex comA (look H alu sg ex toA s))
+        (∀ i, look H alu sg ex viewB s₁ i = look H alu sg ex viewB s i))
+      (Clash H alu sg ex comB s))
+    (fun e0 => node H (s one) (s two) (s₁ one) (s₁ two) (andL e0)
+      (Either
+        (And (root H alu sg ex comA (look H alu sg ex toA s₁) = root H alu sg ex comA (look H alu sg ex toA s))
+          (∀ i, look H alu sg ex viewB s₁ i = look H alu sg ex viewB s i))
+        (Clash H alu sg ex comB s))
+      (fun e1 => inl (And.intro
+        (eqT (congrArg (fun x => H x (H (s₁ two) (H (s₁ Z) Z))) (eqS (andL e1)))
+          (eqT (congrArg (fun x => H (s one) (H x (H (s₁ Z) Z))) (eqS (andR e1)))
+            (congrArg (fun x => H (s one) (H (s two) (H x Z))) (eqS (andR e0)))))
+        (fun i => Nat.rec (motive := fun i => SameAt H alu sg ex viewB viewB s₁ s i) (eqS (andL e1))
+          (fun i _ => Nat.rec (motive := fun i => SameAt H alu sg ex viewB viewB s₁ s (S i)) (eqS (andR e1))
+            (fun i _ => Nat.rec (motive := fun i => SameAt H alu sg ex viewB viewB s₁ s (S (S i))) (eqS (andR e0))
+              (fun _ _ => rfl) i) i) i)))
+      (fun w => inr (inl (inr (inr w)))))
+    (fun w => inr (inr (inr w)))
 
 /-- **And every step of the tree's verifier is one of the chain's.** -/
 theorem follows_b_a (H : Nat → Nat → Nat) (alu : Nat → Nat → Nat → Nat) (sg : Nat → Nat → Nat → Nat → Nat)
@@ -1297,27 +1321,7 @@ theorem follows_b_a (H : Nat → Nat → Nat) (alu : Nat → Nat → Nat → Nat
             (fun i _ => Nat.rec (motive := fun i => SameAt H alu sg ex viewB viewA s (look H alu sg ex toA s) (S (S i))) rfl
               (fun _ _ => rfl) i) i) i)
         (And.intro
-          (fun s₁ _ e =>
-            node H (H (s one) (s two)) (s Z) (H (s₁ one) (s₁ two)) (s₁ Z) (eqS e)
-              (Either
-                (And (root H alu sg ex comA (look H alu sg ex toA s₁) = root H alu sg ex comA (look H alu sg ex toA s))
-                  (∀ i, look H alu sg ex viewB s₁ i = look H alu sg ex viewB s i))
-                (Clash H alu sg ex comB s))
-              (fun e0 => node H (s one) (s two) (s₁ one) (s₁ two) (andL e0)
-                (Either
-                  (And (root H alu sg ex comA (look H alu sg ex toA s₁) = root H alu sg ex comA (look H alu sg ex toA s))
-                    (∀ i, look H alu sg ex viewB s₁ i = look H alu sg ex viewB s i))
-                  (Clash H alu sg ex comB s))
-                (fun e1 => inl (And.intro
-                  (eqT (congrArg (fun x => H x (H (s₁ two) (H (s₁ Z) Z))) (eqS (andL e1)))
-                    (eqT (congrArg (fun x => H (s one) (H x (H (s₁ Z) Z))) (eqS (andR e1)))
-                      (congrArg (fun x => H (s one) (H (s two) (H x Z))) (eqS (andR e0)))))
-                  (fun i => Nat.rec (motive := fun i => SameAt H alu sg ex viewB viewB s₁ s i) (eqS (andL e1))
-                    (fun i _ => Nat.rec (motive := fun i => SameAt H alu sg ex viewB viewB s₁ s (S i)) (eqS (andR e1))
-                      (fun i _ => Nat.rec (motive := fun i => SameAt H alu sg ex viewB viewB s₁ s (S (S i))) (eqS (andR e0))
-                        (fun _ _ => rfl) i) i) i)))
-                (fun w => inr (inl (inr (inr w)))))
-              (fun w => inr (inr (inr w))))
+          (fun s₁ _ e => binding_b_a H alu sg ex s s₁ e)
           (fun post ctx inn out m h =>
             node H (H (s one) (s two)) (s Z) (H (m Z) (m one)) (m two) (eqS (andL (andL h))) _
               (fun e0 => node H (s one) (s two) (m Z) (m one) (andL e0) _
@@ -1336,22 +1340,13 @@ theorem follows_b_a (H : Nat → Nat → Nat) (alu : Nat → Nat → Nat → Nat
                         (Eq.rec (motive := fun x _ => sg x (dig H wPorts ctx (root H alu sg ex comB s) post inn out) (m six) (m seven) = one)
                           sgn (eqS (andR e0)))))))))))
                   (fun s₂ hp =>
-                    node H (H (s₂ one) (s₂ two)) (s₂ Z) (H (m three) (m four)) (m five) (eqT (eqS hp) (eqS (andR (andL h))))
+                    binding_b_a H alu sg ex s₂ (push (m five) (push (m three) (push (m four) zeros)))
+                      (eqT (andR (andL h)) hp)
                       (Either
                         (root H alu sg ex comA (landed H alu sg ex comB nxtA s post ctx inn out m) =
                           root H alu sg ex comA (look H alu sg ex toA s₂))
                         (Clash H alu sg ex comB s₂))
-                      (fun f0 => node H (s₂ one) (s₂ two) (m three) (m four) (andL f0)
-                        (Either
-                          (root H alu sg ex comA (landed H alu sg ex comB nxtA s post ctx inn out m) =
-                            root H alu sg ex comA (look H alu sg ex toA s₂))
-                          (Clash H alu sg ex comB s₂))
-                        (fun f1 => inl
-                          (eqT (congrArg (fun x => H x (H (m four) (H (m five) Z))) (eqS (andL f1)))
-                            (eqT (congrArg (fun x => H (s₂ one) (H x (H (m five) Z))) (eqS (andR f1)))
-                              (congrArg (fun x => H (s₂ one) (H (s₂ two) (H x Z))) (eqS (andR f0))))))
-                        (fun w => inr (inl (inr (inr w)))))
-                      (fun w => inr (inr (inr w))))))
+                      (fun both => inl (andL both)) (fun w => inr w))))
                 (fun w => inr (inl (inr (inr w)))))
               (fun w => inr (inr (inr w))))))
 

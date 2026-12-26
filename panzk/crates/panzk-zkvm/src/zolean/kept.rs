@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use dsig_binfield::{BinTarget, BinZkProfile};
 use dsig_field::keccak::digest50_framed;
 
-use super::{HolographicEnv, ZoleanCert, ZoleanWitness, zklean_semvm_program};
+use super::{HolographicEnv, ZoleanBusPort, ZoleanCert, ZoleanProof, ZoleanWitness, zklean_semvm_program};
 use crate::zklean::ZkLeanTables;
 
 /// The directory that `SSQ_ADMISSIONS` names.
@@ -96,6 +96,59 @@ pub fn certificate(
         |b| {
             let cert = ZoleanCert::from_bytes(b)?;
             cert.verify_closed(&env.env_root, &goal, profile, BinTarget::Qrom128).ok()?;
+            Some(())
+        },
+        move || prove_bytes(env, wit, profile, padded, seed),
+    )?;
+    Ok((bytes, took))
+}
+
+/// A single hiding `.zolean` shard certificate (which may carry `DRGLINK/BUS/v1` proposition
+/// `ImportHyp` and/or `Export` ports), cached in `dir` keyed by `cache_key_parts`, `env.env_root`,
+/// goal hash, bus port commitments, `book_digest`, `profile`, and `padded`.
+#[allow(clippy::too_many_arguments)]
+pub fn sharded_cert(
+    dir: Option<&Path>,
+    stem: &str,
+    cache_key_parts: &[&[u8]],
+    wit: ZoleanWitness,
+    env: &HolographicEnv,
+    profile: BinZkProfile,
+    padded: bool,
+    seed: [u8; 32],
+) -> Result<(Vec<u8>, Option<Duration>), String> {
+    let goal = wit.compute_goal_hash().map_err(|e| format!("{stem}: {e:?}"))?;
+    let expected_ports: Vec<ZoleanBusPort> = wit.bus_ports.iter().map(|p| p.to_public()).collect();
+    let mut port_key = Vec::with_capacity(expected_ports.len() * (1 + 8 + 48));
+    for p in &expected_ports {
+        port_key.push(p.direction as u8);
+        port_key.extend_from_slice(&p.schema.to_le_bytes());
+        port_key.extend_from_slice(&p.commit);
+    }
+    let form = [profile.id(), u8::from(padded)];
+    let mut of: Vec<&[u8]> = Vec::with_capacity(cache_key_parts.len() + 5);
+    of.extend_from_slice(cache_key_parts);
+    of.push(&env.env_root);
+    of.push(&goal);
+    of.push(&port_key);
+    of.push(zklean_semvm_program().book_digest());
+    of.push(&form);
+    let target = dsig_slab::zk::uniform_target(profile);
+    let (bytes, (), took) = kept_with_bytes(
+        dir,
+        (stem, "zolean"),
+        &of,
+        |b| {
+            let cert = ZoleanCert::from_bytes(b)?;
+            if cert.env_root != env.env_root
+                || cert.goal_expr_hash != goal
+                || cert.bus_port_commits != expected_ports
+                || !matches!(cert.proof, ZoleanProof::Zk(_))
+                || (padded && cert.smooth_bucket.is_none())
+            {
+                return None;
+            }
+            cert.verify_with_open_imports(profile, target).ok()?;
             Some(())
         },
         move || prove_bytes(env, wit, profile, padded, seed),

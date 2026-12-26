@@ -676,12 +676,134 @@ fn the_statements_are_lean_s() {
 fn certified() -> Option<(Statements, Offers)> {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
     let dir = root.join("artifacts");
-    if !dir.join("zklean_agile_pareto_a_b.zlwit").exists() {
+    if !dir.join("zklean_agile_proofs.export").exists() {
         println!("no statements in {}: nothing is checked here", dir.display());
         return None;
     }
     let kept = std::env::var_os("SSQ_ADMISSIONS").map_or_else(|| root.join("../../../target/solana-squared-certs"), Into::into);
     Some((Statements::read(&dir).unwrap(), Offers::load(&dir, Some(&kept)).unwrap()))
+}
+
+/// The book packs the levels, expressions, shared facts and ports into separate u16
+/// counts. Executing each witness checks the actual counts, including which facts
+/// need cut slots. Also compare every import to the earlier shard that exports it.
+#[test]
+fn agile_shards_fit_the_book_and_prove_the_receivers_goals() {
+    use crate::zolean::{BusPortDir, ZOLEAN_PROP_BUS_SCHEMA, ZoleanSmoothBucket, zklean_semvm_program};
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let dir = root.join("artifacts");
+    assert!(dir.join("zklean_agile_proofs.export").is_file(), "missing Agile proof export in {}", dir.display());
+    let s = Statements::read(&dir).unwrap();
+    let compiler = super::offers::ShardCompiler::read(&dir, &s).unwrap();
+    let mut goals = std::collections::HashMap::new();
+    let mut exports = std::collections::HashMap::new();
+    let prog = zklean_semvm_program();
+    let mut max_facts = 0usize;
+    let mut max_exprs = 0usize;
+    let mut max_id = "";
+    for spec in super::offers::AGILE_SHARDS {
+        let wit = compiler.witness(spec).unwrap();
+        assert!(u16::try_from(wit.exprs.len()).is_ok(), "agile shard {} E={} exceeds u16", spec.id, wit.exprs.len());
+        assert_eq!(wit.bus_ports.len(), spec.imports.len() + usize::from(spec.export), "{}", spec.id);
+        for (&parent, port) in spec.imports.iter().zip(&wit.bus_ports) {
+            assert_eq!(port.direction, BusPortDir::ImportHyp);
+            assert_eq!(port.schema, ZOLEAN_PROP_BUS_SCHEMA);
+            assert_eq!(exports.get(parent), Some(&port.commit48()), "{} imports {parent}", spec.id);
+        }
+        if spec.export {
+            let port = wit.bus_ports.last().unwrap();
+            assert_eq!(port.direction, BusPortDir::Export);
+            assert_eq!(port.schema, ZOLEAN_PROP_BUS_SCHEMA);
+            assert!(exports.insert(spec.id, port.commit48()).is_none());
+        }
+        let (exec, goal) = wit.execute(s.env()).unwrap_or_else(|e| panic!("shard {} execute failed: {e:?}", spec.id));
+        assert_eq!(exec.statement.outcome, crate::sem_vm::SemOutcome::Ok, "shard {} outcome != Ok", spec.id);
+        assert!(goals.insert(spec.id, goal).is_none());
+        let bucket = ZoleanSmoothBucket::for_execution(prog, &exec);
+        let envelope = bucket.to_envelope();
+        let policy = crate::sem_vm::SemHidingPolicy::oblivious(FLOOR_PROFILE, dsig_binfield::Destination::Offchain, &envelope);
+        let shape = prog.zk_opening_shape(&exec, &policy).unwrap();
+        eprintln!("{} data_words={} bank_words={} word_vars={} rate_log={}",
+            spec.id, shape.data_words, shape.bank_words, shape.params.word_vars, shape.params.log_inv_rate);
+        let nf = wit.facts.len();
+        let ne = wit.exprs.len();
+        let nl = wit.levels.len();
+        let ports = wit.bus_ports.len();
+        eprintln!(
+            "AGILE_SHARD {:20} L={:4} E={:5} F={:5} ports={} arena=2^{} hash=2^{} r8..11={:?}",
+            spec.id,
+            nl,
+            ne,
+            nf,
+            ports,
+            bucket.arena_log_k,
+            bucket.hash_log_instances,
+            &bucket.region_lane_vars[8..12.min(bucket.region_lane_vars.len())],
+        );
+        if nf > max_facts {
+            max_facts = nf;
+            max_id = spec.id;
+        }
+        max_exprs = max_exprs.max(ne);
+    }
+    // Verify every exported agile statement's terminal shard proves the exact goal digest
+    // computed by the receiver from `Formers` (`AdmitsVerifier`, `Migrates`, `ParetoEquiv`).
+    let text = |name: &str| std::fs::read_to_string(dir.join(name)).unwrap();
+    let face = |of: &str| ZkLeanFace::parse(&text(&format!("zklean_agile{of}.zlface"))).unwrap();
+    let (a, m, p) = (face(""), face("_migrates"), face("_pareto"));
+    let of = Formers {
+        names: AgileNames::parse(&text("zklean_agile.zlnames")).unwrap(),
+        admits: a.head,
+        migrates: m.head,
+        pareto: p.head,
+    };
+    let id = wallet();
+    for (name, goal_term) in [
+        ("direct", of.admits(&id, &chain()).unwrap()),
+        ("tree", of.admits(&id, &tree()).unwrap()),
+        ("fold", of.admits(&id, &fold()).unwrap()),
+        ("migrate_a_b", of.migrates(&to_tree(), &chain(), &tree()).unwrap()),
+        ("migrate_b_a", of.migrates(&to_chain(), &tree(), &chain()).unwrap()),
+        ("migrate_same", of.migrates(&stay(), &tree(), &fold()).unwrap()),
+        ("pareto_a_b", of.pareto(&id, &chain(), &tree(), &chain_to_tree()).unwrap()),
+        ("pareto_b_a", of.pareto(&id, &tree(), &chain(), &tree_to_chain()).unwrap()),
+    ] {
+        let got = goals[name];
+        let want = crate::zolean_statement::term_hash(&goal_term, &std::collections::BTreeSet::new());
+        assert_eq!(got, want, "shard {name} goal_expr_hash != receiver statement digest");
+    }
+    // The two intentionally unsuitable offers have different goals from the three admitted ones.
+    for (name, interface) in [("dead_caged", "_caged"), ("attested", "")] {
+        let words = crate::zklean::parse_zlpub(&text(&format!("zklean_agile_{name}.zlpub"))).unwrap();
+        let term = face(interface).goal_pub(&words).unwrap();
+        assert_eq!(goals[name], term_hash(&term, &std::collections::BTreeSet::new()), "{name}");
+    }
+    println!(
+        "AGILE_SHARDS_SUMMARY count={} max_F={} ({}) max_E={}",
+        goals.len(),
+        max_facts,
+        max_id,
+        max_exprs
+    );
+}
+
+#[test]
+fn zolean_cert_dag_wire_and_policy_refusals() {
+    use crate::zolean::{ZOLEAN_DAG_WIRE_MAGIC, ZoleanCertDag, ZoleanError};
+    use dsig_binfield::BinZkProfile;
+
+    // Empty / malformed / zero-shard / trailing-byte wire inputs are rejected cleanly.
+    assert!(ZoleanCertDag::from_bytes(&[]).is_none());
+    assert!(ZoleanCertDag::from_bytes(b"NOTADAG!").is_none());
+    let mut zero_shards = ZOLEAN_DAG_WIRE_MAGIC.to_vec();
+    zero_shards.extend_from_slice(&0u64.to_le_bytes());
+    assert!(ZoleanCertDag::from_bytes(&zero_shards).is_none());
+    let empty_dag = ZoleanCertDag { shards: Vec::new() };
+    assert!(ZoleanCertDag::from_bytes(&empty_dag.to_bytes()).is_none());
+    assert!(matches!(
+        empty_dag.verify_closed(&[0u8; 48], &[0u8; 48], true, BinZkProfile::Standard128, None),
+        Err(ZoleanError::InvalidWitness(_))
+    ));
 }
 
 /// Of the certificates that there are, an improvement takes the one of its own two verifiers and its own programs.

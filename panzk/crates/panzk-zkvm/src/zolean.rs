@@ -5498,6 +5498,129 @@ impl ZoleanCert {
     }
 }
 
+/// Wire magic tag for a topologically ordered `DRGLINK/BUS/v1` sharded `.zolean` certificate DAG.
+pub const ZOLEAN_DAG_WIRE_MAGIC: &[u8; 8] = b"ZOLDAG01";
+
+/// Maximum number of shards permitted in one [`ZoleanCertDag`].
+pub const MAX_ZOLEAN_DAG_SHARDS: usize = 256;
+
+/// A topologically ordered acyclic DAG of `.zolean` theorem shards sharing one pinned `env_root`
+/// and linked by salted `DRGLINK/BUS/v1` proposition ports (`PanZk.ZkLean.ShardedProof`).
+///
+/// Every non-final shard must export at least one proposition port; every import of every shard
+/// must be discharged by an earlier shard's export; the final shard proves the requested closed
+/// goal. Verification delegates to [`crate::dag_pcd::TheoremDag`].
+#[derive(Clone, Debug)]
+pub struct ZoleanCertDag {
+    pub shards: Vec<ZoleanCert>,
+}
+
+impl ZoleanCertDag {
+    /// Goal digest proved by the terminal shard of this DAG.
+    pub fn goal_expr_hash(&self) -> Option<&BinDigest> {
+        self.shards.last().map(|c| &c.goal_expr_hash)
+    }
+
+    /// Encode this sharded certificate DAG onto [`dsig_binfield::wire::Writer`].
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut w = Writer::new();
+        w.tag(ZOLEAN_DAG_WIRE_MAGIC);
+        w.count(self.shards.len());
+        for shard in &self.shards {
+            let sb = shard.to_bytes();
+            w.count(sb.len());
+            w.part(&sb);
+        }
+        w.finish()
+    }
+
+    /// Decode a sharded certificate DAG encoded by [`Self::to_bytes`].
+    pub fn from_bytes(bytes: &[u8]) -> Option<Self> {
+        let mut r = Reader::new(bytes);
+        r.tag(ZOLEAN_DAG_WIRE_MAGIC)?;
+        let n = r.count_within(MAX_ZOLEAN_DAG_SHARDS, 8)?;
+        if n == 0 {
+            return None;
+        }
+        let mut shards = Vec::with_capacity(n);
+        for _ in 0..n {
+            let len = r.count_within(usize::MAX, 1)?;
+            let sb = r.part(len)?;
+            shards.push(ZoleanCert::from_bytes(sb)?);
+        }
+        r.finish()?;
+        Some(Self { shards })
+    }
+
+    /// Verify every shard in topological order against `expected_env_root` and
+    /// `expected_goal_expr_hash`, enforcing `DRGLINK/BUS/v1` proposition discharge via
+    /// [`crate::dag_pcd::TheoremDag`].
+    pub fn verify_closed(
+        &self,
+        expected_env_root: &BinDigest,
+        expected_goal_expr_hash: &BinDigest,
+        padded: bool,
+        profile: BinZkProfile,
+        transparent_target: Option<BinTarget>,
+    ) -> Result<(), ZoleanError> {
+        self.verify_closed_with(
+            expected_env_root,
+            expected_goal_expr_hash,
+            padded,
+            profile,
+            transparent_target,
+            |cert, prof, target| cert.verify_with_open_imports(prof, target),
+        )
+    }
+
+    /// Verify every shard in topological order using a caller-supplied node verifier while
+    /// enforcing all [`crate::dag_pcd::TheoremDag`] topology, environment, policy, and padding
+    /// invariants.
+    pub(crate) fn verify_closed_with<F>(
+        &self,
+        expected_env_root: &BinDigest,
+        expected_goal_expr_hash: &BinDigest,
+        padded: bool,
+        profile: BinZkProfile,
+        transparent_target: Option<BinTarget>,
+        mut verify_node: F,
+    ) -> Result<(), ZoleanError>
+    where
+        F: FnMut(&ZoleanCert, BinZkProfile, BinTarget) -> Result<(), ZoleanError>,
+    {
+        if self.shards.is_empty() {
+            return Err(ZoleanError::InvalidWitness(
+                "certificate DAG contains no shards".into(),
+            ));
+        }
+        let mut dag = match transparent_target {
+            Some(target) => crate::dag_pcd::TheoremDag::linker(*expected_env_root, profile, target),
+            None => crate::dag_pcd::TheoremDag::hiding(*expected_env_root, profile),
+        };
+        if padded {
+            dag = dag.require_padded();
+        }
+        let last = self.shards.len() - 1;
+        for (i, shard) in self.shards.iter().enumerate() {
+            if i < last {
+                if !shard
+                    .bus_port_commits
+                    .iter()
+                    .any(|p| p.direction == BusPortDir::Export)
+                {
+                    return Err(ZoleanError::LinkMismatch(
+                        "non-final certificate DAG shard has no export port",
+                    ));
+                }
+                dag.discharge_with(shard, &mut verify_node)?;
+            } else {
+                dag.verify_with(expected_goal_expr_hash, shard, &mut verify_node)?;
+            }
+        }
+        Ok(())
+    }
+}
+
 impl ZoleanWitness {
     fn entry_mode(&self) -> ZoleanEntryMode {
         match self.reflect {

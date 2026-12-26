@@ -37,14 +37,16 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use dsig_binfield::{BinDigest, BinZkProfile};
 
+use crate::proof_compiler::ProofCompiler;
 use crate::zolean::{
     BusPortDir, CUSTOM_IND_CONST_ID_BASE, ChildExprSummary, CustomInductiveCtorWitness,
     CustomInductiveFieldWitness, CustomInductiveOpenLink, CustomInductiveParamCtx,
     CustomInductiveRecInstWitness, CustomInductiveWitness, EMPTY_CTX_SENTINEL, HolographicEnv,
-    StdAxiomKind, ZOLEAN_PROP_BUS_SCHEMA, ZoleanBusWitness, ZoleanCert, ZoleanDeclKind,
-    ZoleanEnvEntry, ZoleanError, ZoleanExprKind, ZoleanFactRule, ZoleanFactStep, ZoleanLevelKind,
-    ZoleanWitness, build_modus_ponens_linker_witness, encode_expr_node, encode_level_node,
-    expr_hash_to_digest48, swar128_is_never_zero, swar128_is_zero, swar128_leq, ts12,
+    IMPORT_FVAR_BASE, StdAxiomKind, ZOLEAN_PROP_BUS_SCHEMA, ZoleanBusWitness, ZoleanCert,
+    ZoleanDeclKind, ZoleanEnvEntry, ZoleanError, ZoleanExprKind, ZoleanFactRule, ZoleanFactStep,
+    ZoleanLevelKind, ZoleanWitness, build_modus_ponens_linker_witness, encode_expr_node,
+    encode_level_node, expr_hash_to_digest48, swar128_is_never_zero, swar128_is_zero, swar128_leq,
+    ts12,
 };
 
 #[path = "zolean_elab.rs"]
@@ -2920,6 +2922,608 @@ impl HolographicExportEnv {
         })
     }
 
+    /// Build a prover-side [`HolographicExportEnv`] bound to the exact 48-byte `env_root` and
+    /// Merkle leaf indices of a receiver-pinned `ZLFACE` [`HolographicEnv`] (`face_env`) and its
+    /// `ZLNAMES` symbol mapping (`zlnames`), reading declaration ASTs from `file`.
+    ///
+    /// Declarations in `file` whose names are NOT in `zlnames` (private proof helpers and target
+    /// statements) stay outside `face_env` and can be proved as closed or sharded theorems
+    /// ([`ZoleanDerivationCompiler::compile_sharded_theorem`]) directly against `face_env.env_root`.
+    #[cfg(feature = "full")]
+    pub fn from_zlface_and_export(
+        face_env: &HolographicEnv,
+        zlnames: &str,
+        file: &LeanExportFile,
+    ) -> Result<Self, ZoleanError> {
+        let parsed_names = crate::vk_refine::zlnames(zlnames)
+            .map_err(|e| ZoleanError::InvalidWitness(format!("malformed ZLNAMES: {e}")))?;
+        let mut name_to_const_id: HashMap<String, u64> = HashMap::with_capacity(parsed_names.len());
+        let mut const_id_to_name: HashMap<u64, String> = HashMap::with_capacity(parsed_names.len());
+        for (name, id) in parsed_names {
+            name_to_const_id.insert(name.to_owned(), id);
+            const_id_to_name.insert(id, name.to_owned());
+        }
+
+        let nat_config = face_env.entries.iter().enumerate().find_map(|(idx, entry)| match *entry {
+            ZoleanEnvEntry::NatConfig { nat_id, zero_id, succ_id, add_id, mul_id } => {
+                Some((idx, [nat_id, zero_id, succ_id, add_id, mul_id]))
+            }
+            _ => None,
+        });
+        let unary_nat_lits = nat_config.is_none();
+
+        let mut arena = DagArena::new();
+        let mut opaque_entries: HashMap<[u64; 4], usize> = HashMap::new();
+        for (idx, entry) in face_env.entries.iter().enumerate() {
+            if let ZoleanEnvEntry::OpaqueSubterm { expr_hash, .. } = *entry {
+                opaque_entries.insert(expr_hash, idx);
+                arena.register_opaque_subterm(expr_hash, idx, None);
+            }
+        }
+
+        let mut decls: HashMap<u64, CompiledDecl> = HashMap::new();
+        let mut decl_order: Vec<u64> = Vec::new();
+        let mut pending_defs: Vec<u64> = Vec::new();
+
+        for decl in &file.decls {
+            let Some(nid) = decl.name() else { continue };
+            let s = file.name_str(nid)?;
+            let Some(&const_id) = name_to_const_id.get(s) else {
+                continue;
+            };
+            match decl {
+                ExportDecl::Axiom { ty, lparams, .. } => {
+                    if s == "sorryAx" {
+                        return Err(ZoleanError::SorryAxiomRefused);
+                    }
+                    let ty_e = lower_export_expr_with_mode(
+                        file,
+                        *ty,
+                        lparams,
+                        &name_to_const_id,
+                        &mut arena,
+                        unary_nat_lits,
+                    )?;
+                    let kind = match s {
+                        "propext" | "Classical.choice" | "Quot.sound" => {
+                            CompiledDeclKind::StdAxiom(Self::validate_std_axiom(
+                                s,
+                                lparams.len(),
+                                ty_e,
+                                &arena,
+                                &name_to_const_id,
+                                AxiomPolicy::Declared,
+                            )?)
+                        }
+                        _ => CompiledDeclKind::Thm,
+                    };
+                    decls.insert(
+                        const_id,
+                        CompiledDecl {
+                            name: s.to_owned(),
+                            const_id,
+                            num_lparams: lparams.len() as u8,
+                            ty: ty_e,
+                            kind,
+                        },
+                    );
+                    decl_order.push(const_id);
+                }
+                ExportDecl::Def { ty, val, hint, lparams, .. } => {
+                    let ty_e = lower_export_expr_with_mode(
+                        file,
+                        *ty,
+                        lparams,
+                        &name_to_const_id,
+                        &mut arena,
+                        unary_nat_lits,
+                    )?;
+                    let val_e = lower_export_expr_with_mode(
+                        file,
+                        *val,
+                        lparams,
+                        &name_to_const_id,
+                        &mut arena,
+                        unary_nat_lits,
+                    )?;
+                    decls.insert(
+                        const_id,
+                        CompiledDecl {
+                            name: s.to_owned(),
+                            const_id,
+                            num_lparams: lparams.len() as u8,
+                            ty: ty_e,
+                            kind: CompiledDeclKind::Def { val: val_e, hint: *hint },
+                        },
+                    );
+                    decl_order.push(const_id);
+                    pending_defs.push(const_id);
+                }
+                ExportDecl::Thm { ty, lparams, .. } => {
+                    let ty_e = lower_export_expr_with_mode(
+                        file,
+                        *ty,
+                        lparams,
+                        &name_to_const_id,
+                        &mut arena,
+                        unary_nat_lits,
+                    )?;
+                    decls.insert(
+                        const_id,
+                        CompiledDecl {
+                            name: s.to_owned(),
+                            const_id,
+                            num_lparams: lparams.len() as u8,
+                            ty: ty_e,
+                            kind: CompiledDeclKind::Thm,
+                        },
+                    );
+                    decl_order.push(const_id);
+                }
+                ExportDecl::Opaque { ty, lparams, .. } => {
+                    let ty_e = lower_export_expr_with_mode(
+                        file,
+                        *ty,
+                        lparams,
+                        &name_to_const_id,
+                        &mut arena,
+                        unary_nat_lits,
+                    )?;
+                    decls.insert(
+                        const_id,
+                        CompiledDecl {
+                            name: s.to_owned(),
+                            const_id,
+                            num_lparams: lparams.len() as u8,
+                            ty: ty_e,
+                            kind: CompiledDeclKind::Opaque,
+                        },
+                    );
+                    decl_order.push(const_id);
+                }
+                ExportDecl::Inductive {
+                    ty,
+                    num_params,
+                    num_indices,
+                    ctors,
+                    is_rec,
+                    lparams,
+                    ..
+                } => {
+                    let ty_e = lower_export_expr_with_mode(
+                        file,
+                        *ty,
+                        lparams,
+                        &name_to_const_id,
+                        &mut arena,
+                        unary_nat_lits,
+                    )?;
+                    let mut ctor_ids = Vec::with_capacity(ctors.len());
+                    for &c in ctors {
+                        let cn = file.name_str(c)?;
+                        let cid = *name_to_const_id.get(cn).ok_or_else(|| {
+                            ZoleanError::InvalidWitness(format!("ctor '{cn}' missing from ZLNAMES"))
+                        })?;
+                        ctor_ids.push(cid);
+                    }
+                    decls.insert(
+                        const_id,
+                        CompiledDecl {
+                            name: s.to_owned(),
+                            const_id,
+                            num_lparams: lparams.len() as u8,
+                            ty: ty_e,
+                            kind: CompiledDeclKind::Inductive(CompiledIndInfo {
+                                num_params: *num_params,
+                                num_indices: *num_indices,
+                                ctors: ctor_ids,
+                                is_rec: *is_rec,
+                                rec_id: None,
+                            }),
+                        },
+                    );
+                    decl_order.push(const_id);
+                }
+                ExportDecl::Ctor { ty, num_fields, lparams, .. } => {
+                    let ty_e = lower_export_expr_with_mode(
+                        file,
+                        *ty,
+                        lparams,
+                        &name_to_const_id,
+                        &mut arena,
+                        unary_nat_lits,
+                    )?;
+                    decls.insert(
+                        const_id,
+                        CompiledDecl {
+                            name: s.to_owned(),
+                            const_id,
+                            num_lparams: lparams.len() as u8,
+                            ty: ty_e,
+                            kind: CompiledDeclKind::Ctor(CompiledCtorInfo {
+                                num_fields: *num_fields,
+                            }),
+                        },
+                    );
+                    decl_order.push(const_id);
+                }
+                ExportDecl::Recursor {
+                    ty,
+                    all,
+                    num_params,
+                    num_indices,
+                    num_motives,
+                    num_minors,
+                    rules,
+                    is_k,
+                    lparams,
+                    ..
+                } => {
+                    let ty_e = lower_export_expr_with_mode(
+                        file,
+                        *ty,
+                        lparams,
+                        &name_to_const_id,
+                        &mut arena,
+                        unary_nat_lits,
+                    )?;
+                    let mut crules = Vec::with_capacity(rules.len());
+                    for &rr_id in rules {
+                        let rr = file.rec_rules.get(&rr_id).ok_or_else(|| {
+                            ZoleanError::InvalidWitness(format!("missing #RR {rr_id} for {s}"))
+                        })?;
+                        let ctor_name = file.name_str(rr.ctor)?;
+                        let ctor_id = *name_to_const_id.get(ctor_name).ok_or_else(|| {
+                            ZoleanError::InvalidWitness(format!("missing ctor {ctor_name} for {s}"))
+                        })?;
+                        let rhs_e = lower_export_expr_with_mode(
+                            file,
+                            rr.rhs,
+                            lparams,
+                            &name_to_const_id,
+                            &mut arena,
+                            unary_nat_lits,
+                        )?;
+                        crules.push(CompiledRecRule {
+                            ctor_id,
+                            num_fields: rr.num_fields,
+                            rhs: rhs_e,
+                        });
+                    }
+                    if let Some(&ind_nid) = all.first() {
+                        let ind_name = file.name_str(ind_nid)?;
+                        if let Some(&ind_id) = name_to_const_id.get(ind_name) {
+                            if let Some(ind_d) = decls.get_mut(&ind_id) {
+                                if let CompiledDeclKind::Inductive(ref mut ii) = ind_d.kind {
+                                    ii.rec_id = Some(const_id);
+                                }
+                            }
+                        }
+                    }
+                    decls.insert(
+                        const_id,
+                        CompiledDecl {
+                            name: s.to_owned(),
+                            const_id,
+                            num_lparams: lparams.len() as u8,
+                            ty: ty_e,
+                            kind: CompiledDeclKind::Recursor(CompiledRecInfo {
+                                num_params: *num_params,
+                                num_indices: *num_indices,
+                                num_motives: *num_motives,
+                                num_minors: *num_minors,
+                                is_k: *is_k,
+                                rules: crules,
+                                keep_pre_override: None,
+                                before_major_override: None,
+                            }),
+                        },
+                    );
+                    decl_order.push(const_id);
+                }
+                ExportDecl::QuotPrim { ty, lparams, .. } => {
+                    let ty_e = lower_export_expr_with_mode(
+                        file,
+                        *ty,
+                        lparams,
+                        &name_to_const_id,
+                        &mut arena,
+                        unary_nat_lits,
+                    )?;
+                    let kind = match s {
+                        "Quot" => CompiledDeclKind::QuotType,
+                        "Quot.mk" => CompiledDeclKind::QuotCtor,
+                        "Quot.lift" => {
+                            let rhs = build_quot_lift_rhs(&mut arena);
+                            let ctor_id = name_to_const_id.get("Quot.mk").copied().unwrap_or(0);
+                            CompiledDeclKind::QuotLift(CompiledRecInfo {
+                                num_params: 2,
+                                num_indices: 0,
+                                num_motives: 1,
+                                num_minors: 1,
+                                is_k: false,
+                                rules: vec![CompiledRecRule { ctor_id, num_fields: 1, rhs }],
+                                keep_pre_override: Some(4),
+                                before_major_override: Some(5),
+                            })
+                        }
+                        "Quot.ind" => CompiledDeclKind::QuotInd,
+                        _ => {
+                            return Err(ZoleanError::InvalidWitness(format!(
+                                "unknown #QUOT primitive '{s}'"
+                            )));
+                        }
+                    };
+                    decls.insert(
+                        const_id,
+                        CompiledDecl {
+                            name: s.to_owned(),
+                            const_id,
+                            num_lparams: lparams.len() as u8,
+                            ty: ty_e,
+                            kind,
+                        },
+                    );
+                    decl_order.push(const_id);
+                }
+                ExportDecl::QuotBundle => {}
+            }
+        }
+
+        for def_cid in pending_defs {
+            let val = match decls[&def_cid].kind {
+                CompiledDeclKind::Def { val, .. } => val,
+                _ => continue,
+            };
+            if expr_contains_proj(&arena, val) {
+                let desugared = desugar_projs_in_expr(&mut arena, &decls, val)?;
+                if let Some(d) = decls.get_mut(&def_cid) {
+                    if let CompiledDeclKind::Def { ref mut val, .. } = d.kind {
+                        *val = desugared;
+                    }
+                }
+            }
+        }
+
+        // Collect candidate closed universe tuples (exact `{0, 1}^k` grid from `LeanExport`
+        // plus `{0, 1, 2}` and all closed `#EC` instantiations appearing in `file`).
+        let mut inst_sets: HashMap<u64, BTreeSet<Vec<u64>>> = HashMap::new();
+        for &cid in &decl_order {
+            let k = decls[&cid].num_lparams as usize;
+            let set = inst_sets.entry(cid).or_default();
+            match k {
+                0 => {
+                    set.insert(Vec::new());
+                }
+                1 => {
+                    for u in 0..=2u64 {
+                        set.insert(vec![u]);
+                    }
+                }
+                2 => {
+                    for u in 0..=2u64 {
+                        for v in 0..=2u64 {
+                            set.insert(vec![u, v]);
+                        }
+                    }
+                }
+                3 => {
+                    for u in 0..=1u64 {
+                        for v in 0..=1u64 {
+                            for w in 0..=1u64 {
+                                set.insert(vec![u, v, w]);
+                            }
+                        }
+                    }
+                }
+                _ => {
+                    set.insert(vec![0; k]);
+                    set.insert(vec![1; k]);
+                }
+            }
+        }
+        let mut closed_levels = HashMap::new();
+        for ex in file.exprs.values() {
+            if let ExportExpr::Const(nid, lvls) = ex {
+                if let Ok(sname) = file.name_str(*nid) {
+                    if let Some(&cid) = name_to_const_id.get(sname) {
+                        if let Some(vals) = eval_export_lvls_closed(file, lvls, &mut closed_levels) {
+                            if decls.get(&cid).is_some_and(|d| vals.len() == d.num_lparams as usize) {
+                                inst_sets.entry(cid).or_default().insert(vals);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut typing_table: HashMap<(u64, Vec<u64>), EnvTypingRef> = HashMap::new();
+        let mut delta_table: HashMap<(u64, Vec<u64>), EnvDeltaRef> = HashMap::new();
+        let mut rec_rule_table: HashMap<(u64, Vec<u64>, u64), EnvRecRuleRef> = HashMap::new();
+        let mut matched_entries: HashSet<usize> = HashSet::new();
+
+        const ALL_DECL_KINDS: [ZoleanDeclKind; 6] = [
+            ZoleanDeclKind::Axiom,
+            ZoleanDeclKind::Ctor,
+            ZoleanDeclKind::Defn,
+            ZoleanDeclKind::Inductive,
+            ZoleanDeclKind::Rec,
+            ZoleanDeclKind::StdAxiom,
+        ];
+
+        for &cid in &decl_order {
+            let decl = decls[&cid].clone();
+            let insts: Vec<Vec<u64>> = inst_sets
+                .get(&cid)
+                .map(|s| s.iter().cloned().collect())
+                .unwrap_or_default();
+            for us_vals in insts {
+                let lvls: Vec<LvlId> = us_vals.iter().map(|&v| arena.intern_lvl_nat(v)).collect();
+                let ulst = arena.intern_ulst(&lvls);
+                let ulst_hash = arena.levels[ulst as usize].hash256;
+                let num_us = lvls.len() as u8;
+
+                // 1. DeclTyping
+                let inst_ty = arena.inst_levels_expr(decl.ty, &lvls);
+                let ty_h = arena.exprs[inst_ty as usize].hash256;
+                let raw_ty_hash = if num_us == 0 {
+                    ty_h
+                } else {
+                    ts12([
+                        ulst_hash[0],
+                        ulst_hash[1],
+                        ulst_hash[2],
+                        ulst_hash[3],
+                        ty_h[0],
+                        ty_h[1],
+                        ty_h[2],
+                        ty_h[3],
+                    ])
+                };
+                for dk in ALL_DECL_KINDS {
+                    let cand = ZoleanEnvEntry::DeclTyping {
+                        const_id: cid,
+                        num_us,
+                        decl_kind: dk,
+                        raw_hash: raw_ty_hash,
+                    };
+                    if let Some(env_idx) = face_env.find_entry_index(&cand) {
+                        matched_entries.insert(env_idx);
+                        typing_table.insert(
+                            (cid, us_vals.clone()),
+                            EnvTypingRef {
+                                env_idx,
+                                decl_kind: dk,
+                                raw_hash: raw_ty_hash,
+                                inst_ty,
+                            },
+                        );
+                        break;
+                    }
+                }
+
+                // 2. DeclDelta
+                if let CompiledDeclKind::Def { val, .. } = decl.kind {
+                    let inst_val = arena.inst_levels_expr(val, &lvls);
+                    let val_h = arena.exprs[inst_val as usize].hash256;
+                    let raw_val_hash = if num_us == 0 {
+                        val_h
+                    } else {
+                        ts12([
+                            ulst_hash[0],
+                            ulst_hash[1],
+                            ulst_hash[2],
+                            ulst_hash[3],
+                            val_h[0],
+                            val_h[1],
+                            val_h[2],
+                            val_h[3],
+                        ])
+                    };
+                    let cand = ZoleanEnvEntry::DeclDelta {
+                        const_id: cid,
+                        num_us,
+                        raw_hash: raw_val_hash,
+                    };
+                    if let Some(env_idx) = face_env.find_entry_index(&cand) {
+                        matched_entries.insert(env_idx);
+                        delta_table.insert(
+                            (cid, us_vals.clone()),
+                            EnvDeltaRef {
+                                env_idx,
+                                raw_hash: raw_val_hash,
+                                inst_val,
+                            },
+                        );
+                    }
+                }
+
+                // 3. RecRuleSchema
+                if let CompiledDeclKind::Recursor(ref ri) | CompiledDeclKind::QuotLift(ref ri) =
+                    decl.kind
+                {
+                    let n_before_major = ri.n_before_major();
+                    let n_keep_pre = ri.n_keep_pre();
+                    let n_drop_params = ri.num_params;
+                    for rule in &ri.rules {
+                        let inst_rhs = arena.inst_levels_expr(rule.rhs, &lvls);
+                        let rhs_h = arena.exprs[inst_rhs as usize].hash256;
+                        let raw_rhs_hash = if num_us == 0 {
+                            rhs_h
+                        } else {
+                            ts12([
+                                ulst_hash[0],
+                                ulst_hash[1],
+                                ulst_hash[2],
+                                ulst_hash[3],
+                                rhs_h[0],
+                                rhs_h[1],
+                                rhs_h[2],
+                                rhs_h[3],
+                            ])
+                        };
+                        let n_ctor_args = ri.num_params + rule.num_fields;
+                        let cand = ZoleanEnvEntry::RecRuleSchema {
+                            rec_id: cid,
+                            ctor_id: rule.ctor_id,
+                            num_us,
+                            n_before_major,
+                            n_ctor_args,
+                            n_keep_pre,
+                            n_drop_params,
+                            raw_rhs_hash,
+                        };
+                        if let Some(env_idx) = face_env.find_entry_index(&cand) {
+                            matched_entries.insert(env_idx);
+                            rec_rule_table.insert(
+                                (cid, us_vals.clone(), rule.ctor_id),
+                                EnvRecRuleRef {
+                                    env_idx,
+                                    raw_rhs_hash,
+                                    inst_rhs,
+                                    n_before_major,
+                                    n_ctor_args,
+                                    n_keep_pre,
+                                    n_drop_params,
+                                },
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
+        // Fail fast if any pinned ZLFACE entry failed to match its AST in `file`.
+        for (idx, entry) in face_env.entries.iter().enumerate() {
+            if matches!(
+                entry,
+                ZoleanEnvEntry::DeclTyping { .. }
+                    | ZoleanEnvEntry::DeclDelta { .. }
+                    | ZoleanEnvEntry::RecRuleSchema { .. }
+            ) && !face_env
+                .find_entry_index(entry)
+                .is_some_and(|first| matched_entries.contains(&first))
+            {
+                return Err(ZoleanError::InvalidWitness(format!(
+                    "ZLFACE entry #{idx} ({entry:?}) was not matched by any declaration in .export"
+                )));
+            }
+        }
+
+        Ok(Self {
+            arena,
+            holo: face_env.clone(),
+            name_to_const_id,
+            const_id_to_name,
+            decls,
+            typing_table,
+            delta_table,
+            rec_rule_table,
+            nat_config,
+            opaque_entries,
+        })
+    }
+
     pub fn env_root(&self) -> BinDigest {
         self.holo.env_root
     }
@@ -3298,6 +3902,17 @@ fn lower_export_expr(
     name_to_id: &HashMap<String, u64>,
     arena: &mut DagArena,
 ) -> Result<ExprId, ZoleanError> {
+    lower_export_expr_with_mode(file, eid, lparams, name_to_id, arena, false)
+}
+
+fn lower_export_expr_with_mode(
+    file: &LeanExportFile,
+    eid: ExportExprId,
+    lparams: &[ExportNameId],
+    name_to_id: &HashMap<String, u64>,
+    arena: &mut DagArena,
+    unary_nat_lits: bool,
+) -> Result<ExprId, ZoleanError> {
     let mut lmemo = HashMap::new();
     let mut ememo = HashMap::new();
     let mut lvisiting = HashSet::new();
@@ -3308,6 +3923,7 @@ fn lower_export_expr(
         lparams,
         name_to_id,
         arena,
+        unary_nat_lits,
         &mut lmemo,
         &mut ememo,
         &mut lvisiting,
@@ -3322,6 +3938,7 @@ fn lower_export_expr_memo(
     lparams: &[ExportNameId],
     name_to_id: &HashMap<String, u64>,
     arena: &mut DagArena,
+    unary_nat_lits: bool,
     lmemo: &mut HashMap<ExportLvlId, LvlId>,
     ememo: &mut HashMap<ExportExprId, ExprId>,
     lvisiting: &mut HashSet<ExportLvlId>,
@@ -3360,24 +3977,24 @@ fn lower_export_expr_memo(
             arena.mk_const(const_id, ulst)
         }
         ExportExpr::App(f, a) => {
-            let f2 = lower_export_expr_memo(file, *f, lparams, name_to_id, arena, lmemo, ememo, lvisiting, evisiting)?;
-            let a2 = lower_export_expr_memo(file, *a, lparams, name_to_id, arena, lmemo, ememo, lvisiting, evisiting)?;
+            let f2 = lower_export_expr_memo(file, *f, lparams, name_to_id, arena, unary_nat_lits, lmemo, ememo, lvisiting, evisiting)?;
+            let a2 = lower_export_expr_memo(file, *a, lparams, name_to_id, arena, unary_nat_lits, lmemo, ememo, lvisiting, evisiting)?;
             arena.mk_app(f2, a2)
         }
         ExportExpr::Lam { ty, body, .. } => {
-            let t2 = lower_export_expr_memo(file, *ty, lparams, name_to_id, arena, lmemo, ememo, lvisiting, evisiting)?;
-            let b2 = lower_export_expr_memo(file, *body, lparams, name_to_id, arena, lmemo, ememo, lvisiting, evisiting)?;
+            let t2 = lower_export_expr_memo(file, *ty, lparams, name_to_id, arena, unary_nat_lits, lmemo, ememo, lvisiting, evisiting)?;
+            let b2 = lower_export_expr_memo(file, *body, lparams, name_to_id, arena, unary_nat_lits, lmemo, ememo, lvisiting, evisiting)?;
             arena.intern_expr(ZoleanExprKind::Lam(t2, b2))
         }
         ExportExpr::ForallE { ty, body, .. } => {
-            let t2 = lower_export_expr_memo(file, *ty, lparams, name_to_id, arena, lmemo, ememo, lvisiting, evisiting)?;
-            let b2 = lower_export_expr_memo(file, *body, lparams, name_to_id, arena, lmemo, ememo, lvisiting, evisiting)?;
+            let t2 = lower_export_expr_memo(file, *ty, lparams, name_to_id, arena, unary_nat_lits, lmemo, ememo, lvisiting, evisiting)?;
+            let b2 = lower_export_expr_memo(file, *body, lparams, name_to_id, arena, unary_nat_lits, lmemo, ememo, lvisiting, evisiting)?;
             arena.intern_expr(ZoleanExprKind::ForallE(t2, b2))
         }
         ExportExpr::LetE { ty, val, body, .. } => {
-            let t2 = lower_export_expr_memo(file, *ty, lparams, name_to_id, arena, lmemo, ememo, lvisiting, evisiting)?;
-            let v2 = lower_export_expr_memo(file, *val, lparams, name_to_id, arena, lmemo, ememo, lvisiting, evisiting)?;
-            let b2 = lower_export_expr_memo(file, *body, lparams, name_to_id, arena, lmemo, ememo, lvisiting, evisiting)?;
+            let t2 = lower_export_expr_memo(file, *ty, lparams, name_to_id, arena, unary_nat_lits, lmemo, ememo, lvisiting, evisiting)?;
+            let v2 = lower_export_expr_memo(file, *val, lparams, name_to_id, arena, unary_nat_lits, lmemo, ememo, lvisiting, evisiting)?;
+            let b2 = lower_export_expr_memo(file, *body, lparams, name_to_id, arena, unary_nat_lits, lmemo, ememo, lvisiting, evisiting)?;
             arena.intern_expr(ZoleanExprKind::LetE(t2, v2, b2))
         }
         ExportExpr::Proj { struct_name, field_idx, expr } => {
@@ -3385,19 +4002,50 @@ fn lower_export_expr_memo(
             let struct_id = *name_to_id.get(sname).ok_or_else(|| {
                 ZoleanError::InvalidWitness(format!("projection struct '{sname}' not in env"))
             })?;
-            let e2 = lower_export_expr_memo(file, *expr, lparams, name_to_id, arena, lmemo, ememo, lvisiting, evisiting)?;
+            let e2 = lower_export_expr_memo(file, *expr, lparams, name_to_id, arena, unary_nat_lits, lmemo, ememo, lvisiting, evisiting)?;
             arena.intern_expr(ZoleanExprKind::Proj {
                 struct_id,
                 field_idx: *field_idx,
                 expr: e2,
             })
         }
-        ExportExpr::LitNat(n) => lower_nat_lit_u128(*n, name_to_id, arena)?,
+        ExportExpr::LitNat(n) => {
+            if unary_nat_lits {
+                lower_nat_lit_unary(*n, name_to_id, arena)?
+            } else {
+                lower_nat_lit_u128(*n, name_to_id, arena)?
+            }
+        }
         ExportExpr::LitStr(bytes) => lower_str_lit(bytes, name_to_id, arena)?,
     };
     evisiting.remove(&eid);
     ememo.insert(eid, res);
     Ok(res)
+}
+
+fn lower_nat_lit_unary(
+    n: u128,
+    name_to_id: &HashMap<String, u64>,
+    arena: &mut DagArena,
+) -> Result<ExprId, ZoleanError> {
+    if n > 4096 {
+        return Err(ZoleanError::InvalidWitness(format!(
+            "unary Nat literal {n} exceeds 4096 without NatConfig"
+        )));
+    }
+    let zero_id = *name_to_id.get("Nat.zero").ok_or_else(|| {
+        ZoleanError::InvalidWitness("Nat.zero missing while lowering unary #ELN".into())
+    })?;
+    let succ_id = *name_to_id.get("Nat.succ").ok_or_else(|| {
+        ZoleanError::InvalidWitness("Nat.succ missing while lowering unary #ELN".into())
+    })?;
+    let nil = arena.nil_ulst;
+    let mut cur = arena.mk_const(zero_id, nil);
+    let succ_c = arena.mk_const(succ_id, nil);
+    for _ in 0..n {
+        cur = arena.mk_app(succ_c, cur);
+    }
+    Ok(cur)
 }
 
 /// Lower an arbitrary `u128` `#ELN` literal using Lean 4's kernel-definitional Nat equations:
@@ -4342,6 +4990,685 @@ impl<'a> ZoleanDerivationCompiler<'a> {
         let goal_ty = compiler.arena.copy_expr_from(&staging, inst_ty);
         let proof_val = compiler.arena.copy_expr_from(&staging, opt_val);
         compiler.compile_checked_term(decl_name, goal_ty, proof_val, is_thm, export_salt)
+    }
+
+    /// Compile a monomorphic `#THM` (or `#DEF`) from `file` against a pinned ambient `env` as a
+    /// sharded `DRGLINK/BUS/v1` `.zolean` witness (`PanZk.ZkLean.ShardedProof`,
+    /// `PanZk.ZkLean.AgileVerifierShards`):
+    ///
+    /// * Any declaration in `imported_decls` (`(name, salt)`) is imported at `EMPTY_CTX_SENTINEL`
+    ///   via `R_8 sub = 3` (`BusImportHyp`) and eliminated with zero `OP` rows via `R_10 sub = 6`
+    ///   (`ModusPonens` `bvarRange == 0` fast path), instead of re-proving its derivation.
+    /// * Any remaining private `#DEF`s outside `env` are substituted cleanly by their lowered
+    ///   closed definitions so every imported and exported proposition is closed over `env_root`.
+    /// * Any remaining un-imported private `#THM`s outside `env` are bound topologically as opaque
+    ///   `App(Lam(T_j, body), v_j)` closures (proved once and never unfolded).
+    /// * Runs `PureM1Optimizer` (`M1` `InhabitedProp` erasure + `M6` `fvarBloom` + `M4` `Swar128`),
+    ///   `Elaborator::by_substitution`, and [`ProofCompiler::compile`].
+    pub fn compile_sharded_theorem(
+        env: &'a HolographicExportEnv,
+        file: &LeanExportFile,
+        decl_name: &str,
+        imported_decls: &[(&str, [u64; 4])],
+        export_salt: Option<[u64; 4]>,
+        enable_m1: bool,
+    ) -> Result<CompiledZoleanDecl, ZoleanError> {
+        let decl = file.find_decl(decl_name).ok_or_else(|| {
+            ZoleanError::InvalidWitness(format!("declaration '{decl_name}' not found in .export"))
+        })?;
+        let (ty_id, val_id, lparams, is_thm) = match decl {
+            ExportDecl::Thm { ty, val, lparams, .. } => (*ty, *val, lparams.as_slice(), true),
+            ExportDecl::Def { ty, val, lparams, .. } => (*ty, *val, lparams.as_slice(), false),
+            _ => {
+                return Err(ZoleanError::InvalidWitness(format!(
+                    "declaration '{decl_name}' is not a #THM or #DEF"
+                )));
+            }
+        };
+        if !lparams.is_empty() {
+            return Err(ZoleanError::InvalidWitness(format!(
+                "sharded target '{decl_name}' must be monomorphic (got {} level params)",
+                lparams.len()
+            )));
+        }
+
+        let mut import_set: HashSet<&str> = HashSet::with_capacity(imported_decls.len());
+        for &(iname, _) in imported_decls {
+            if !import_set.insert(iname) {
+                return Err(ZoleanError::InvalidWitness(format!(
+                    "duplicate imported shard '{iname}'"
+                )));
+            }
+            if env.name_to_const_id.contains_key(iname) {
+                return Err(ZoleanError::InvalidWitness(format!(
+                    "imported shard '{iname}' is already in the ambient environment"
+                )));
+            }
+        }
+
+        // Collect all un-imported private `#THM`s transitively needed by `decl_name` (stopping at
+        // ambient `env` constants and `imported_decls`), in strict topological dependency order.
+        fn collect_priv_thms(
+            env: &HolographicExportEnv,
+            file: &LeanExportFile,
+            import_set: &HashSet<&str>,
+            root_eid: ExportExprId,
+            out_thms: &mut Vec<String>,
+            seen_thms: &mut HashSet<String>,
+            visiting: &mut HashSet<String>,
+            visited_exprs: &mut HashSet<ExportExprId>,
+        ) -> Result<(), ZoleanError> {
+            let mut stack = vec![root_eid];
+            while let Some(eid) = stack.pop() {
+                if !visited_exprs.insert(eid) {
+                    continue;
+                }
+                let ex = file.exprs.get(&eid).ok_or_else(|| {
+                    ZoleanError::InvalidWitness(format!("unknown expr id {eid} in .export"))
+                })?;
+                match ex {
+                    ExportExpr::Const(nid, _) => {
+                        let cname = file.name_str(*nid)?;
+                        if env.name_to_const_id.contains_key(cname)
+                            || import_set.contains(cname)
+                            || seen_thms.contains(cname)
+                        {
+                            continue;
+                        }
+                        if !visiting.insert(cname.to_owned()) {
+                            return Err(ZoleanError::InvalidWitness(format!(
+                                "cyclic private dependency '{cname}'"
+                            )));
+                        }
+                        match file.find_decl(cname) {
+                            Some(ExportDecl::Def { ty, val, .. }) => {
+                                collect_priv_thms(
+                                    env,
+                                    file,
+                                    import_set,
+                                    *ty,
+                                    out_thms,
+                                    seen_thms,
+                                    visiting,
+                                    visited_exprs,
+                                )?;
+                                collect_priv_thms(
+                                    env,
+                                    file,
+                                    import_set,
+                                    *val,
+                                    out_thms,
+                                    seen_thms,
+                                    visiting,
+                                    visited_exprs,
+                                )?;
+                            }
+                            Some(ExportDecl::Thm { ty, val, .. }) => {
+                                collect_priv_thms(
+                                    env,
+                                    file,
+                                    import_set,
+                                    *ty,
+                                    out_thms,
+                                    seen_thms,
+                                    visiting,
+                                    visited_exprs,
+                                )?;
+                                collect_priv_thms(
+                                    env,
+                                    file,
+                                    import_set,
+                                    *val,
+                                    out_thms,
+                                    seen_thms,
+                                    visiting,
+                                    visited_exprs,
+                                )?;
+                                seen_thms.insert(cname.to_owned());
+                                out_thms.push(cname.to_owned());
+                            }
+                            _ => {
+                                return Err(ZoleanError::InvalidWitness(format!(
+                                    "private dependency '{cname}' is missing or not a #DEF/#THM"
+                                )));
+                            }
+                        }
+                        visiting.remove(cname);
+                    }
+                    ExportExpr::App(f, a) => {
+                        stack.push(*f);
+                        stack.push(*a);
+                    }
+                    ExportExpr::Lam { ty, body, .. } | ExportExpr::ForallE { ty, body, .. } => {
+                        stack.push(*ty);
+                        stack.push(*body);
+                    }
+                    ExportExpr::LetE { ty, val, body, .. } => {
+                        stack.push(*ty);
+                        stack.push(*val);
+                        stack.push(*body);
+                    }
+                    ExportExpr::Proj { expr, .. } => stack.push(*expr),
+                    _ => {}
+                }
+            }
+            Ok(())
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        fn lower_with_slots(
+            env: &HolographicExportEnv,
+            file: &LeanExportFile,
+            eid: ExportExprId,
+            lparams: &[ExportNameId],
+            slots: &[String],
+            depth: u64,
+            arena: &mut DagArena,
+            unary_nat_lits: bool,
+            def_cache: &mut HashMap<String, ExprId>,
+            def_visiting: &mut HashSet<String>,
+            lmemo: &mut HashMap<ExportLvlId, LvlId>,
+            ememo: &mut HashMap<(ExportExprId, u64), ExprId>,
+            lvisiting: &mut HashSet<ExportLvlId>,
+        ) -> Result<ExprId, ZoleanError> {
+            if let Some(&id) = ememo.get(&(eid, depth)) {
+                return Ok(id);
+            }
+            let ex = file.exprs.get(&eid).ok_or_else(|| {
+                ZoleanError::InvalidWitness(format!("unknown expr id {eid} in .export"))
+            })?;
+            let res = match ex {
+                ExportExpr::BVar(i) => arena.intern_expr(ZoleanExprKind::Bvar(*i)),
+                ExportExpr::Sort(l) => {
+                    let l2 = lower_export_level(file, *l, lparams, arena, lmemo, lvisiting)?;
+                    arena.intern_expr(ZoleanExprKind::Sort(l2))
+                }
+                ExportExpr::Const(nid, us) => {
+                    let cname = file.name_str(*nid)?;
+                    if let Some(&const_id) = env.name_to_const_id.get(cname) {
+                        let mut lvls = Vec::with_capacity(us.len());
+                        for &u in us {
+                            lvls.push(lower_export_level(file, u, lparams, arena, lmemo, lvisiting)?);
+                        }
+                        let ulst = arena.intern_ulst(&lvls);
+                        arena.mk_const(const_id, ulst)
+                    } else if let Some(j) = slots.iter().position(|s| s == cname) {
+                        if !us.is_empty() {
+                            return Err(ZoleanError::InvalidWitness(format!(
+                                "private theorem slot '{cname}' cannot have universe arguments"
+                            )));
+                        }
+                        let bidx = depth + (slots.len() - 1 - j) as u64;
+                        arena.intern_expr(ZoleanExprKind::Bvar(bidx))
+                    } else if let Some(ExportDecl::Def {
+                        val: dval,
+                        lparams: dlp,
+                        ..
+                    }) = file.find_decl(cname)
+                    {
+                        if !dlp.is_empty() || !us.is_empty() {
+                            return Err(ZoleanError::InvalidWitness(format!(
+                                "private #DEF '{cname}' must be monomorphic"
+                            )));
+                        }
+                        let def_e = if let Some(&cached) = def_cache.get(cname) {
+                            cached
+                        } else {
+                            if !def_visiting.insert(cname.to_owned()) {
+                                return Err(ZoleanError::InvalidWitness(format!(
+                                    "cyclic private #DEF '{cname}'"
+                                )));
+                            }
+                            let mut sub_ememo = HashMap::new();
+                            let raw_d = lower_with_slots(
+                                env,
+                                file,
+                                *dval,
+                                &[],
+                                &[],
+                                0,
+                                arena,
+                                unary_nat_lits,
+                                def_cache,
+                                def_visiting,
+                                lmemo,
+                                &mut sub_ememo,
+                                lvisiting,
+                            )?;
+                            def_visiting.remove(cname);
+                            let clean_d = if expr_contains_proj(arena, raw_d) {
+                                desugar_projs_in_expr(arena, &env.decls, raw_d)?
+                            } else {
+                                raw_d
+                            };
+                            def_cache.insert(cname.to_owned(), clean_d);
+                            clean_d
+                        };
+                        arena.lift_loose_pure(0, depth, def_e)
+                    } else {
+                        return Err(ZoleanError::InvalidWitness(format!(
+                            "constant '{cname}' is neither in ambient env nor in shard imports/private defs"
+                        )));
+                    }
+                }
+                ExportExpr::App(f, a) => {
+                    let f2 = lower_with_slots(
+                        env, file, *f, lparams, slots, depth, arena, unary_nat_lits, def_cache,
+                        def_visiting, lmemo, ememo, lvisiting,
+                    )?;
+                    let a2 = lower_with_slots(
+                        env, file, *a, lparams, slots, depth, arena, unary_nat_lits, def_cache,
+                        def_visiting, lmemo, ememo, lvisiting,
+                    )?;
+                    arena.mk_app(f2, a2)
+                }
+                ExportExpr::Lam { ty, body, .. } => {
+                    let t2 = lower_with_slots(
+                        env, file, *ty, lparams, slots, depth, arena, unary_nat_lits, def_cache,
+                        def_visiting, lmemo, ememo, lvisiting,
+                    )?;
+                    let b2 = lower_with_slots(
+                        env, file, *body, lparams, slots, depth + 1, arena, unary_nat_lits,
+                        def_cache, def_visiting, lmemo, ememo, lvisiting,
+                    )?;
+                    arena.intern_expr(ZoleanExprKind::Lam(t2, b2))
+                }
+                ExportExpr::ForallE { ty, body, .. } => {
+                    let t2 = lower_with_slots(
+                        env, file, *ty, lparams, slots, depth, arena, unary_nat_lits, def_cache,
+                        def_visiting, lmemo, ememo, lvisiting,
+                    )?;
+                    let b2 = lower_with_slots(
+                        env, file, *body, lparams, slots, depth + 1, arena, unary_nat_lits,
+                        def_cache, def_visiting, lmemo, ememo, lvisiting,
+                    )?;
+                    arena.intern_expr(ZoleanExprKind::ForallE(t2, b2))
+                }
+                ExportExpr::LetE { ty, val, body, .. } => {
+                    let t2 = lower_with_slots(
+                        env, file, *ty, lparams, slots, depth, arena, unary_nat_lits, def_cache,
+                        def_visiting, lmemo, ememo, lvisiting,
+                    )?;
+                    let v2 = lower_with_slots(
+                        env, file, *val, lparams, slots, depth, arena, unary_nat_lits, def_cache,
+                        def_visiting, lmemo, ememo, lvisiting,
+                    )?;
+                    let b2 = lower_with_slots(
+                        env, file, *body, lparams, slots, depth + 1, arena, unary_nat_lits,
+                        def_cache, def_visiting, lmemo, ememo, lvisiting,
+                    )?;
+                    arena.intern_expr(ZoleanExprKind::LetE(t2, v2, b2))
+                }
+                ExportExpr::Proj { struct_name, field_idx, expr } => {
+                    let sname = file.name_str(*struct_name)?;
+                    let struct_id = *env.name_to_const_id.get(sname).ok_or_else(|| {
+                        ZoleanError::InvalidWitness(format!("projection struct '{sname}' not in env"))
+                    })?;
+                    let e2 = lower_with_slots(
+                        env, file, *expr, lparams, slots, depth, arena, unary_nat_lits, def_cache,
+                        def_visiting, lmemo, ememo, lvisiting,
+                    )?;
+                    arena.intern_expr(ZoleanExprKind::Proj {
+                        struct_id,
+                        field_idx: *field_idx,
+                        expr: e2,
+                    })
+                }
+                ExportExpr::LitNat(n) => {
+                    if unary_nat_lits {
+                        lower_nat_lit_unary(*n, &env.name_to_const_id, arena)?
+                    } else {
+                        lower_nat_lit_u128(*n, &env.name_to_const_id, arena)?
+                    }
+                }
+                ExportExpr::LitStr(bytes) => lower_str_lit(bytes, &env.name_to_const_id, arena)?,
+            };
+            ememo.insert((eid, depth), res);
+            Ok(res)
+        }
+
+        let mut priv_thms: Vec<String> = Vec::new();
+        let mut seen_thms: HashSet<String> = HashSet::new();
+        let mut visiting: HashSet<String> = HashSet::new();
+        let mut visited_exprs: HashSet<ExportExprId> = HashSet::new();
+        collect_priv_thms(
+            env,
+            file,
+            &import_set,
+            ty_id,
+            &mut priv_thms,
+            &mut seen_thms,
+            &mut visiting,
+            &mut visited_exprs,
+        )?;
+        collect_priv_thms(
+            env,
+            file,
+            &import_set,
+            val_id,
+            &mut priv_thms,
+            &mut seen_thms,
+            &mut visiting,
+            &mut visited_exprs,
+        )?;
+
+        let k = imported_decls.len();
+        let m = priv_thms.len();
+        let mut slots: Vec<String> = Vec::with_capacity(k + m);
+        for &(iname, _) in imported_decls {
+            slots.push(iname.to_owned());
+        }
+        slots.extend(priv_thms.iter().cloned());
+
+        let unary_nat_lits = env.nat_config.is_none();
+        let mut staging = env.arena.clone();
+        let mut def_cache: HashMap<String, ExprId> = HashMap::new();
+        let mut def_visiting: HashSet<String> = HashSet::new();
+        let mut lmemo: HashMap<ExportLvlId, LvlId> = HashMap::new();
+        let mut lvisiting: HashSet<ExportLvlId> = HashSet::new();
+
+        // Lower closed imported proposition types `P_0 .. P_{k-1}` and target `goal_ty`.
+        let mut import_tys_staging: Vec<ExprId> = Vec::with_capacity(k);
+        for &(iname, _) in imported_decls {
+            let (ity, ilp) = match file.find_decl(iname) {
+                Some(ExportDecl::Thm { ty, lparams, .. })
+                | Some(ExportDecl::Def { ty, lparams, .. }) => (*ty, lparams.as_slice()),
+                _ => {
+                    return Err(ZoleanError::InvalidWitness(format!(
+                        "imported shard '{iname}' is missing or not a #THM/#DEF"
+                    )));
+                }
+            };
+            if !ilp.is_empty() {
+                return Err(ZoleanError::InvalidWitness(format!(
+                    "imported shard '{iname}' must be monomorphic"
+                )));
+            }
+            let p_e = lower_with_slots(
+                env,
+                file,
+                ity,
+                &[],
+                &[],
+                0,
+                &mut staging,
+                unary_nat_lits,
+                &mut def_cache,
+                &mut def_visiting,
+                &mut lmemo,
+                &mut HashMap::new(),
+                &mut lvisiting,
+            )?;
+            let p_clean = if expr_contains_proj(&staging, p_e) {
+                desugar_projs_in_expr(&mut staging, &env.decls, p_e)?
+            } else {
+                p_e
+            };
+            if staging.exprs[p_clean as usize].bvar_range != 0
+                || staging.exprs[p_clean as usize].has_fvar
+            {
+                return Err(ZoleanError::InvalidWitness(format!(
+                    "imported shard '{iname}' type is not closed over ambient env"
+                )));
+            }
+            import_tys_staging.push(p_clean);
+        }
+
+        let goal_ty_raw = lower_with_slots(
+            env,
+            file,
+            ty_id,
+            &[],
+            &[],
+            0,
+            &mut staging,
+            unary_nat_lits,
+            &mut def_cache,
+            &mut def_visiting,
+            &mut lmemo,
+            &mut HashMap::new(),
+            &mut lvisiting,
+        )?;
+        let goal_ty_staging = if expr_contains_proj(&staging, goal_ty_raw) {
+            desugar_projs_in_expr(&mut staging, &env.decls, goal_ty_raw)?
+        } else {
+            goal_ty_raw
+        };
+
+        // Lower body under all `k + m` slots, then bind un-imported private `#THM`s via opaque
+        // `App(Lam(T_j, acc), v_j)` closures and wrap imported shards as outer `Lam(P_i, ...)`.
+        let mut acc = lower_with_slots(
+            env,
+            file,
+            val_id,
+            &[],
+            &slots,
+            0,
+            &mut staging,
+            unary_nat_lits,
+            &mut def_cache,
+            &mut def_visiting,
+            &mut lmemo,
+            &mut HashMap::new(),
+            &mut lvisiting,
+        )?;
+        for j in (0..m).rev() {
+            let tname = &priv_thms[j];
+            let (tty, tval, tlp) = match file.find_decl(tname) {
+                Some(ExportDecl::Thm { ty, val, lparams, .. }) => (*ty, *val, lparams.as_slice()),
+                _ => {
+                    return Err(ZoleanError::InvalidWitness(format!(
+                        "private helper '{tname}' is not a #THM"
+                    )));
+                }
+            };
+            if !tlp.is_empty() {
+                return Err(ZoleanError::InvalidWitness(format!(
+                    "private helper '{tname}' must be monomorphic"
+                )));
+            }
+            let slots_j = &slots[..k + j];
+            let t_e = lower_with_slots(
+                env,
+                file,
+                tty,
+                &[],
+                slots_j,
+                0,
+                &mut staging,
+                unary_nat_lits,
+                &mut def_cache,
+                &mut def_visiting,
+                &mut lmemo,
+                &mut HashMap::new(),
+                &mut lvisiting,
+            )?;
+            let v_e = lower_with_slots(
+                env,
+                file,
+                tval,
+                &[],
+                slots_j,
+                0,
+                &mut staging,
+                unary_nat_lits,
+                &mut def_cache,
+                &mut def_visiting,
+                &mut lmemo,
+                &mut HashMap::new(),
+                &mut lvisiting,
+            )?;
+            let lam = staging.intern_expr(ZoleanExprKind::Lam(t_e, acc));
+            acc = staging.mk_app(lam, v_e);
+        }
+        let mut lam_ty_staging = goal_ty_staging;
+        for &p_e in import_tys_staging.iter().rev() {
+            acc = staging.intern_expr(ZoleanExprKind::Lam(p_e, acc));
+            lam_ty_staging = staging.intern_expr(ZoleanExprKind::ForallE(p_e, lam_ty_staging));
+        }
+
+        let clean_val = if expr_contains_proj(&staging, acc) {
+            desugar_projs_in_expr(&mut staging, &env.decls, acc)?
+        } else {
+            acc
+        };
+        let (opt_val, m1_rewrites, m1_dag_hits) = if enable_m1 {
+            let mut opt = PureM1Optimizer::new(env, &mut staging, lam_ty_staging);
+            let v = opt.optimize_root(clean_val, lam_ty_staging);
+            (v, opt.rewrites, opt.dag_hits)
+        } else {
+            (clean_val, 0, 0)
+        };
+        let staging_bloom_shortcuts = staging.fvar_bloom_shortcuts;
+
+        let mut compiler = Self::new(env);
+        compiler.stats.m1_prop_rewrites = m1_rewrites;
+        compiler.stats.m1_prop_dag_hits = m1_dag_hits;
+        compiler.arena.fvar_bloom_shortcuts = staging_bloom_shortcuts;
+
+        let goal_ty = compiler.arena.copy_expr_from(&staging, goal_ty_staging);
+        let lam_ty = compiler.arena.copy_expr_from(&staging, lam_ty_staging);
+        let proof_val = compiler.arena.copy_expr_from(&staging, opt_val);
+        let import_tys: Vec<ExprId> = import_tys_staging
+            .iter()
+            .map(|&p| compiler.arena.copy_expr_from(&staging, p))
+            .collect();
+
+        // 1. Verify `goal_ty : Prop` (when `is_thm`) and `lam_ty : Sort u`.
+        let (_ty_sort_f, sort_u) = compiler.ensure_sort(compiler.ctx_nil, goal_ty)?;
+        if is_thm {
+            let al = compiler.arena.levels[sort_u as usize];
+            if al.has_param || al.lval != 0 {
+                return Err(ZoleanError::InvalidWitness(format!(
+                    "theorem '{decl_name}' type is not a Prop (sort level {})",
+                    al.lval
+                )));
+            }
+        }
+        if !import_tys.is_empty() {
+            let _ = compiler.ensure_sort(compiler.ctx_nil, lam_ty)?;
+        }
+
+        // 2. Prove `[] ⊢ proof_val : P_0 → ... → P_{k-1} → goal_ty` and close to `EMPTY_CTX_SENTINEL`.
+        let (val_ty_f, inferred_ty) = compiler.infer_type(compiler.ctx_nil, proof_val)?;
+        let conv_f = compiler.is_def_eq(compiler.ctx_nil, inferred_ty, lam_ty)?;
+        let typed_f = compiler.emit_ty_conv(compiler.ctx_nil, val_ty_f, conv_f);
+        let nil_fact = compiler.ctxs[compiler.ctx_nil].fact_idx;
+        let mut cur_fact = compiler.push_fact(ZoleanFactStep {
+            rank: 0,
+            cls: 1,
+            n3_or_cut: 0,
+            op_tag: 0,
+            g_ctx: EMPTY_CTX_SENTINEL,
+            c_field: 0,
+            a_expr: proof_val,
+            b_expr: lam_ty,
+            f3_lo: 0,
+            f3_hi: 0,
+            force_cut: false,
+            rule: ZoleanFactRule::EqStruct {
+                sub: 4,
+                p1: Some(typed_f),
+                p2: Some(nil_fact),
+            },
+        });
+        let mut cur_term = proof_val;
+
+        // 3. Discharge each imported shard in 2 rows (`R_8 sub=3` BusImportHyp + `R_10 sub=6`
+        //    0-OP `ModusPonens` fast path since every `tail_tys[i + 1]` is closed!).
+        let mut tail_tys = vec![0u32; k + 1];
+        tail_tys[k] = goal_ty;
+        for i in (0..k).rev() {
+            tail_tys[i] = compiler
+                .arena
+                .intern_expr(ZoleanExprKind::ForallE(import_tys[i], tail_tys[i + 1]));
+        }
+
+        let mut bus_ports = Vec::with_capacity(k + usize::from(export_salt.is_some()));
+        for (i, &(_, salt)) in imported_decls.iter().enumerate() {
+            let p_ty = import_tys[i];
+            let p_hash256 = compiler.arena.exprs[p_ty as usize].hash256;
+            bus_ports.push(ZoleanBusWitness {
+                direction: BusPortDir::ImportHyp,
+                schema: ZOLEAN_PROP_BUS_SCHEMA,
+                payload_words: p_hash256,
+                salt,
+            });
+            let h_expr = compiler
+                .arena
+                .intern_expr(ZoleanExprKind::Fvar(u64::from(IMPORT_FVAR_BASE) + i as u64));
+            let imp_fact = compiler.push_fact(ZoleanFactStep {
+                rank: 0,
+                cls: 1,
+                n3_or_cut: 0,
+                op_tag: 0,
+                g_ctx: EMPTY_CTX_SENTINEL,
+                c_field: 0,
+                a_expr: h_expr,
+                b_expr: p_ty,
+                f3_lo: 0,
+                f3_hi: 0,
+                force_cut: false,
+                rule: ZoleanFactRule::BusImportHyp {
+                    port_idx: i,
+                    schema: ZOLEAN_PROP_BUS_SCHEMA,
+                },
+            });
+            let app_expr = compiler.arena.mk_app(cur_term, h_expr);
+            let next_ty = tail_tys[i + 1];
+            let pi_ty = tail_tys[i];
+            cur_fact = compiler.push_fact(ZoleanFactStep {
+                rank: 0,
+                cls: 1,
+                n3_or_cut: 0,
+                op_tag: 0,
+                g_ctx: EMPTY_CTX_SENTINEL,
+                c_field: 0,
+                a_expr: app_expr,
+                b_expr: next_ty,
+                f3_lo: 0,
+                f3_hi: 0,
+                force_cut: false,
+                rule: ZoleanFactRule::CongSubstApp {
+                    sub: 6,
+                    lift_on_inst_eq: false,
+                    p1: Some(cur_fact),
+                    p2: Some(imp_fact),
+                    p3: None,
+                    e1: app_expr,
+                    e2: Some(next_ty),
+                    e3: Some(pi_ty),
+                    l1: None,
+                    l2: None,
+                },
+            });
+            cur_term = app_expr;
+        }
+
+        let goal_hash256 = compiler.arena.exprs[goal_ty as usize].hash256;
+        let goal_expr_hash = compiler.arena.exprs[goal_ty as usize].digest48;
+        if let Some(salt) = export_salt {
+            bus_ports.push(ZoleanBusWitness {
+                direction: BusPortDir::Export,
+                schema: ZOLEAN_PROP_BUS_SCHEMA,
+                payload_words: goal_hash256,
+                salt,
+            });
+        }
+
+        let env_root = compiler.env.env_root();
+        let (witness, mut stats) = compiler.finish_pruned(cur_fact, goal_ty, bus_ports)?;
+        let (witness, _pc_stats) = ProofCompiler::new().compile(&env.holo, &witness)?;
+        stats.levels = witness.levels.len();
+        stats.exprs = witness.exprs.len();
+        stats.facts_pruned = witness.facts.len();
+        Ok(CompiledZoleanDecl {
+            decl_name: decl_name.to_owned(),
+            env_root,
+            goal_expr_hash,
+            witness,
+            stats,
+        })
     }
 
     /// Compile an already-lowered `(goal_ty, proof_val)` pair in this compiler's [`DagArena`].
@@ -8502,6 +9829,35 @@ impl<'a> PureM1Optimizer<'a> {
         self.shrink_verified(ctx0, pf, goal_ty)
     }
 
+    fn count_bvar_uses(&self, root: ExprId, target: u16) -> usize {
+        fn rec(arena: &DagArena, e: ExprId, cut: u16, acc: &mut usize) {
+            if *acc >= 2 || arena.exprs[e as usize].bvar_range <= cut {
+                return;
+            }
+            match arena.exprs[e as usize].kind {
+                ZoleanExprKind::Bvar(i) if i == cut as u64 => *acc += 1,
+                ZoleanExprKind::App(f, a) => {
+                    rec(arena, f, cut, acc);
+                    rec(arena, a, cut, acc);
+                }
+                ZoleanExprKind::Lam(t, b) | ZoleanExprKind::ForallE(t, b) => {
+                    rec(arena, t, cut, acc);
+                    rec(arena, b, cut + 1, acc);
+                }
+                ZoleanExprKind::LetE(t, v, b) => {
+                    rec(arena, t, cut, acc);
+                    rec(arena, v, cut, acc);
+                    rec(arena, b, cut + 1, acc);
+                }
+                ZoleanExprKind::Proj { expr, .. } => rec(arena, expr, cut, acc),
+                _ => {}
+            }
+        }
+        let mut acc = 0;
+        rec(self.arena, root, target, &mut acc);
+        acc
+    }
+
     fn expr_dag_size_at_most(&self, root: ExprId, limit: usize) -> bool {
         self.expr_dag_size_capped(root, limit) <= limit
     }
@@ -8573,29 +9929,54 @@ impl<'a> PureM1Optimizer<'a> {
         }
 
         // 2. Clairvoyant dead-`LetE` elimination & DAG-safe `LetE` inlining inside private proofs.
-        if let ZoleanExprKind::LetE(_ty, val, body) = self.arena.exprs[pf as usize].kind {
+        if let ZoleanExprKind::LetE(ty, val, body) = self.arena.exprs[pf as usize].kind {
             if self.arena.exprs[body as usize].bvar_range == 0 {
                 self.rewrites += 1;
                 return self.shrink_verified(ctx, body, expected_ty);
             }
-            let inlined = self.arena.inst_at_pure(0, val, body);
-            if let Some(in_ty) = self.pure_infer_checked(ctx, inlined) {
-                if self.pure_is_def_eq(ctx, in_ty, expected_ty) {
-                    self.rewrites += 1;
-                    return self.shrink_verified(ctx, inlined, expected_ty);
+            if self.count_bvar_uses(body, 0) <= 1 || self.expr_dag_size_at_most(val, 6) {
+                let inlined = self.arena.inst_at_pure(0, val, body);
+                if let Some(in_ty) = self.pure_infer_checked(ctx, inlined) {
+                    if self.pure_is_def_eq(ctx, in_ty, expected_ty) {
+                        self.rewrites += 1;
+                        return self.shrink_verified(ctx, inlined, expected_ty);
+                    }
                 }
+            } else {
+                let val_shrunk = self.shrink_verified(ctx, val, ty);
+                let x = self.next_fvar(ctx);
+                let fv = self.arena.intern_expr(ZoleanExprKind::Fvar(x as u64));
+                let body_open = self.arena.inst_at_pure(0, fv, body);
+                let ctx2 = self.push_decl(ctx, PureDecl { x, ty, val: Some(val_shrunk) });
+                let body_shrunk = self.shrink_verified(ctx2, body_open, expected_ty);
+                let body_abs = self.arena.abstract_at_pure(x, 0, body_shrunk);
+                return self.arena.intern_expr(ZoleanExprKind::LetE(ty, val_shrunk, body_abs));
             }
         }
 
-        // 3. Direct beta-redex `(fun x => body) arg` reduction inside private proof terms.
+        // 3. Direct beta-redex `(fun x => body) arg` reduction inside private proof terms
+        //    (preserving multi-use shared opaque proof closures without duplicating `arg`).
         if let ZoleanExprKind::App(f, a) = self.arena.exprs[pf as usize].kind {
-            if let ZoleanExprKind::Lam(_, body) = self.arena.exprs[f as usize].kind {
-                let reduced = self.arena.inst_at_pure(0, a, body);
-                if let Some(r_ty) = self.pure_infer_checked(ctx, reduced) {
-                    if self.pure_is_def_eq(ctx, r_ty, expected_ty) {
-                        self.rewrites += 1;
-                        return self.shrink_verified(ctx, reduced, expected_ty);
+            if let ZoleanExprKind::Lam(dom, body) = self.arena.exprs[f as usize].kind {
+                let uses = self.count_bvar_uses(body, 0);
+                if uses <= 1 || self.expr_dag_size_at_most(a, 6) {
+                    let reduced = self.arena.inst_at_pure(0, a, body);
+                    if let Some(r_ty) = self.pure_infer_checked(ctx, reduced) {
+                        if self.pure_is_def_eq(ctx, r_ty, expected_ty) {
+                            self.rewrites += 1;
+                            return self.shrink_verified(ctx, reduced, expected_ty);
+                        }
                     }
+                } else {
+                    let a_shrunk = self.shrink_verified(ctx, a, dom);
+                    let x = self.next_fvar(ctx);
+                    let fv = self.arena.intern_expr(ZoleanExprKind::Fvar(x as u64));
+                    let body_open = self.arena.inst_at_pure(0, fv, body);
+                    let ctx2 = self.push_decl(ctx, PureDecl { x, ty: dom, val: None });
+                    let body_shrunk = self.shrink_verified(ctx2, body_open, expected_ty);
+                    let body_abs = self.arena.abstract_at_pure(x, 0, body_shrunk);
+                    let lam = self.arena.intern_expr(ZoleanExprKind::Lam(dom, body_abs));
+                    return self.arena.mk_app(lam, a_shrunk);
                 }
             }
         }
@@ -11885,5 +13266,154 @@ mod tests {
                 .is_err(),
             "BlockB cert must NOT verify against base_env without BlockA!"
         );
+    }
+
+    #[cfg(feature = "full")]
+    #[test]
+    fn zolean_cert_dag_sharded_compile_prove_verify_and_refusal_teeth() {
+        use crate::vk_registry::check_certificate;
+        use crate::zolean::ZoleanCertDag;
+
+        let mut b = ExportSnippetBuilder::new_at(REAL_LEAN4_CORPUS, 10_000);
+        let n_sink = b.ns(2, "thm_dag_sink");
+        let e_l1 = b.cnst(150, &[]);
+        let e_l2 = b.cnst(151, &[]);
+        let e_app = b.app(e_l2, e_l1);
+        b.thm(n_sink, 789, e_app);
+        let file = LeanExportFile::parse(&b.finish()).expect("parse extended corpus");
+
+        let env = HolographicExportEnv::from_trusted_lean_export_prefix(&file, Some("ZoleanCorpus.lemma1"))
+            .expect("build ambient env_root_0");
+        let salt1 = [0x1111_2222, 0x3333_4444, 0x5555_6666, 0x7777_8888];
+        let salt2 = [0xAAAA_BBBB, 0xCCCC_DDDD, 0xEEEE_FFFF, 0x1234_5678];
+
+        let s1 = ZoleanDerivationCompiler::compile_sharded_theorem(
+            &env,
+            &file,
+            "ZoleanCorpus.lemma1",
+            &[],
+            Some(salt1),
+            true,
+        )
+        .expect("compile shard lemma1");
+        let s2 = ZoleanDerivationCompiler::compile_sharded_theorem(
+            &env,
+            &file,
+            "ZoleanCorpus.lemma2",
+            &[],
+            Some(salt2),
+            true,
+        )
+        .expect("compile shard lemma2");
+        let sink = ZoleanDerivationCompiler::compile_sharded_theorem(
+            &env,
+            &file,
+            "ZoleanCorpus.thm_dag_sink",
+            &[("ZoleanCorpus.lemma1", salt1), ("ZoleanCorpus.lemma2", salt2)],
+            None,
+            true,
+        )
+        .expect("compile shard sink");
+        // Sink uses 2 `BusImportHyp` + 2 `TyApp` (`ModusPonens` 0-OP fast path) instead of re-proving lemma1/lemma2!
+        assert!(sink.witness.facts.len() < 64, "sink shard should be tiny, got {}", sink.witness.facts.len());
+
+        let c1 = ZoleanCert::prove_zklean_zk_padded(&env.holo, &s1.witness, BinZkProfile::Standard128, seed(0xA1))
+            .expect("prove padded shard 1");
+        let c2 = ZoleanCert::prove_zklean_zk_padded(&env.holo, &s2.witness, BinZkProfile::Standard128, seed(0xA2))
+            .expect("prove padded shard 2");
+        let csink = ZoleanCert::prove_zklean_zk_padded(&env.holo, &sink.witness, BinZkProfile::Standard128, seed(0xA3))
+            .expect("prove padded sink shard");
+
+        let dag = ZoleanCertDag { shards: vec![c1.clone(), c2.clone(), csink.clone()] };
+        let wire = dag.to_bytes();
+        let dec = ZoleanCertDag::from_bytes(&wire).expect("decode ZOLDAG01");
+        assert_eq!(dec.shards.len(), 3);
+        dec.verify_closed(
+            &env.holo.env_root,
+            &sink.goal_expr_hash,
+            true,
+            BinZkProfile::Standard128,
+            None,
+        )
+        .expect("valid 3-shard padded DAG must verify");
+
+        // Receiver `vk_registry::check_certificate` accepts `ZOLDAG01` (and caches shard verifications).
+        assert_eq!(
+            check_certificate(&env.holo.env_root, &sink.goal_expr_hash, &wire, true, BinZkProfile::Standard128)
+                .expect("check_certificate accepts padded ZOLDAG01"),
+            true
+        );
+
+        // Trailing byte refused.
+        let mut with_tail = wire.clone();
+        with_tail.push(0x00);
+        assert!(ZoleanCertDag::from_bytes(&with_tail).is_none());
+
+        // Missing parent shard refused.
+        let missing_parent = ZoleanCertDag { shards: vec![c1.clone(), csink.clone()] };
+        assert!(matches!(
+            missing_parent.verify_closed(&env.holo.env_root, &sink.goal_expr_hash, true, BinZkProfile::Standard128, None),
+            Err(ZoleanError::LinkMismatch(_))
+        ));
+
+        // Swapped order (consumer before producer) refused.
+        let swapped = ZoleanCertDag { shards: vec![csink.clone(), c1.clone(), c2.clone()] };
+        assert!(matches!(
+            swapped.verify_closed(&env.holo.env_root, &sink.goal_expr_hash, true, BinZkProfile::Standard128, None),
+            Err(ZoleanError::LinkMismatch(_))
+        ));
+
+        // Duplicate export shard refused.
+        let dup = ZoleanCertDag { shards: vec![c1.clone(), c1.clone(), c2.clone(), csink.clone()] };
+        assert!(matches!(
+            dup.verify_closed(&env.holo.env_root, &sink.goal_expr_hash, true, BinZkProfile::Standard128, None),
+            Err(ZoleanError::LinkMismatch(_))
+        ));
+
+        // Wrong goal refused.
+        assert!(matches!(
+            dec.verify_closed(&env.holo.env_root, &s1.goal_expr_hash, true, BinZkProfile::Standard128, None),
+            Err(ZoleanError::StatementMismatch(_))
+        ));
+
+        // Wrong env_root refused.
+        let mut bad_root = env.holo.env_root;
+        bad_root[0] ^= 0xFF;
+        assert!(matches!(
+            dec.verify_closed(&bad_root, &sink.goal_expr_hash, true, BinZkProfile::Standard128, None),
+            Err(ZoleanError::StatementMismatch(_))
+        ));
+
+        // Unpadded shard refused when `padded == true` (and flagged as `is_no_certificate()`!).
+        let c1_unpadded = ZoleanCert::prove_zklean_zk(&env.holo, &s1.witness, BinZkProfile::Standard128, seed(0xA4))
+            .expect("prove unpadded shard 1");
+        let unpadded_dag = ZoleanCertDag { shards: vec![c1_unpadded, c2.clone(), csink.clone()] };
+        assert!(matches!(
+            unpadded_dag.verify_closed(&env.holo.env_root, &sink.goal_expr_hash, true, BinZkProfile::Standard128, None),
+            Err(ZoleanError::LinkMismatch(_))
+        ));
+        let err = check_certificate(
+            &env.holo.env_root,
+            &sink.goal_expr_hash,
+            &unpadded_dag.to_bytes(),
+            true,
+            BinZkProfile::Standard128,
+        )
+        .unwrap_err();
+        assert!(err.is_no_certificate(), "unpadded ZOLDAG01 must report is_no_certificate(): {err:?}");
+
+        // Transparent BinPcs shard refused by `check_certificate` as `is_no_certificate()`.
+        let c1_binpcs = ZoleanCert::prove_zklean_binpcs(&env.holo, &s1.witness, BinTarget::Qrom128, seed(0xA5))
+            .expect("prove binpcs shard 1");
+        let binpcs_dag = ZoleanCertDag { shards: vec![c1_binpcs, c2, csink] };
+        let err = check_certificate(
+            &env.holo.env_root,
+            &sink.goal_expr_hash,
+            &binpcs_dag.to_bytes(),
+            true,
+            BinZkProfile::Standard128,
+        )
+        .unwrap_err();
+        assert!(err.is_no_certificate(), "transparent ZOLDAG01 must report is_no_certificate(): {err:?}");
     }
 }
