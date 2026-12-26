@@ -191,8 +191,6 @@ premise never established	Dsig.Verifier.SlbcCheckCSound.OpFits	size: a lin op's 
 premise never established	Dsig.Verifier.SlbcCheckCSound.ProgFits	size: a program's counts fit u32 and its ops are well formed
 premise never established	Dsig.Verifier.SlbcCheckCSound.RunFits	size: a run's bit count, word count and indices fit u32
 premise never established	Dsig.Verifier.WhirCModel.CommitsAt	run
-premise never established	Dsig.Verifier.WhirCModel.OpensCmp	to prove: that a round's word is what was opened, by the extraction from the tree
-premise never established	Dsig.Verifier.WhirCModel.OpensWhole	to prove: that a round's word is what was opened, by the extraction from the tree
 premise never established	Dsig.Verifier.WiringCEncode.EncOk	size: the encoded words fit u64 and number fewer than 2^64
 premise never established	Dsig.Verifier.WiringCover.Layout.ok	run: segments aligned, in the table and in order, decidable
 premise never established	Dsig.Verifier.WiringSpec.Wiring.ok	run: Wiring::validate_bounds and place_compact_blocks succeed
