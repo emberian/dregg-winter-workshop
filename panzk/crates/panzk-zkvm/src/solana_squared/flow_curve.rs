@@ -1399,63 +1399,86 @@ impl FlowBatchAggregate {
     }
 }
 
-/// Checked homomorphic batch summation verifying all orders belong to `venue_id` and have exact
-/// compressed buffer lengths.
-///
-/// Accumulates up to `65,536` `106`-bit compressed integers per chunk in native `u128` before
-/// reducing modulo `Q0` and `Q1` once at the end (`< 0.2 ms` for `1,000+` orders).
+/// Streaming sum of compressed orders. Only the coefficient sums survive a push.
+pub struct FlowBatchAccumulator {
+    venue: Option<[u8; 32]>,
+    count: u32,
+    u: Box<[[u128; FLOW_DEGREE]; FLOW_RANK]>,
+    w: [u128; FLOW_DEGREE],
+}
+
+impl Default for FlowBatchAccumulator {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl FlowBatchAccumulator {
+    /// The first accepted order fixes the venue. An empty stream has the zero venue.
+    pub fn new() -> Self {
+        Self { venue: None, count: 0, u: zero_u128_vec(), w: [0; FLOW_DEGREE] }
+    }
+
+    /// Reject a different venue or malformed buffer before changing either sum.
+    pub fn push(&mut self, ct: &FlowOrderCiphertext) -> Result<(), FlowError> {
+        if self.venue.is_some_and(|venue| venue != ct.venue_id) {
+            return Err(FlowError::VenueMismatch);
+        }
+        if ct.u_compressed.len() != FLOW_U_COMPRESSED_BYTES
+            || ct.w_compressed.len() != FLOW_W_COMPRESSED_BYTES
+        {
+            return Err(FlowError::MalformedCiphertext);
+        }
+        let count = self.count.checked_add(1).ok_or(FlowError::InvalidParameters)?;
+        // A reduced sum is < Q < 2^122. Another 65,536 terms add < 2^122.
+        // Reduction by Q preserves both residues, even before restoring the dropped bits.
+        if self.count != 0 && self.count % 65_536 == 0 {
+            for x in self.u.iter_mut().flatten().chain(&mut self.w) {
+                *x %= FLOW_MODULUS_Q;
+            }
+        }
+        accumulate_u_compressed(&mut self.u, &ct.u_compressed);
+        accumulate_w_compressed(&mut self.w, &ct.w_compressed);
+        self.venue = Some(ct.venue_id);
+        self.count = count;
+        Ok(())
+    }
+
+    /// Confirm the caller's order count and restore the scale in each CRT component.
+    pub fn finish(self, count: u32) -> Result<FlowBatchAggregate, FlowError> {
+        if count != self.count {
+            return Err(FlowError::InvalidParameters);
+        }
+        fn scaled(x: u128, shift: u32) -> [u64; 2] {
+            // Reduce before shifting: a whole chunk shifted at once need not fit u128.
+            let q0 = Q0 as u128;
+            let q1 = Q1 as u128;
+            [(((x % q0) << shift) % q0) as u64, (((x % q1) << shift) % q1) as u64]
+        }
+        let mut u_sum = zero_crt_vec();
+        for (out, &x) in u_sum.iter_mut().flatten().zip(self.u.iter().flatten()) {
+            *out = scaled(x, FLOW_NU_U);
+        }
+        Ok(FlowBatchAggregate {
+            venue_id: self.venue.unwrap_or_default(),
+            order_count: count,
+            u_sum: *u_sum,
+            w_sum: self.w.map(|x| scaled(x, FLOW_NU_W)),
+        })
+    }
+}
+
+/// Checked summation, including the specified venue for an empty batch.
 pub fn try_sum_flow_batch(
     venue_id: [u8; 32],
     orders: &[FlowOrderCiphertext],
 ) -> Result<FlowBatchAggregate, FlowError> {
-    for ord in orders {
-        if ord.venue_id != venue_id {
-            return Err(FlowError::VenueMismatch);
-        }
-        if ord.u_compressed.len() != FLOW_U_COMPRESSED_BYTES
-            || ord.w_compressed.len() != FLOW_W_COMPRESSED_BYTES
-        {
-            return Err(FlowError::MalformedCiphertext);
-        }
+    let mut sum = FlowBatchAccumulator::new();
+    sum.venue = Some(venue_id);
+    for order in orders {
+        sum.push(order)?;
     }
-
-    let mut u_sum = zero_crt_vec();
-    let mut w_sum = [[0u64; 2]; FLOW_DEGREE];
-    let shift_u_q0 = (1u128 << FLOW_NU_U) % (Q0 as u128);
-    let shift_u_q1 = (1u128 << FLOW_NU_U) % (Q1 as u128);
-    let shift_w_q0 = (1u128 << FLOW_NU_W) % (Q0 as u128);
-    let shift_w_q1 = (1u128 << FLOW_NU_W) % (Q1 as u128);
-
-    // 65,536 * 2^106 = 2^122 < 2^128: zero overflow inside each chunk!
-    for chunk in orders.chunks(65_536) {
-        let mut u_acc = zero_u128_vec();
-        let mut w_acc = [0u128; FLOW_DEGREE];
-        for ord in chunk {
-            accumulate_u_compressed(&mut u_acc, &ord.u_compressed);
-            accumulate_w_compressed(&mut w_acc, &ord.w_compressed);
-        }
-        for r in 0..FLOW_RANK {
-            for i in 0..FLOW_DEGREE {
-                let c0 = (((u_acc[r][i] % (Q0 as u128)) * shift_u_q0) % (Q0 as u128)) as u64;
-                let c1 = (((u_acc[r][i] % (Q1 as u128)) * shift_u_q1) % (Q1 as u128)) as u64;
-                u_sum[r][i][0] = add_mod(u_sum[r][i][0], c0, Q0);
-                u_sum[r][i][1] = add_mod(u_sum[r][i][1], c1, Q1);
-            }
-        }
-        for i in 0..FLOW_DEGREE {
-            let c0 = (((w_acc[i] % (Q0 as u128)) * shift_w_q0) % (Q0 as u128)) as u64;
-            let c1 = (((w_acc[i] % (Q1 as u128)) * shift_w_q1) % (Q1 as u128)) as u64;
-            w_sum[i][0] = add_mod(w_sum[i][0], c0, Q0);
-            w_sum[i][1] = add_mod(w_sum[i][1], c1, Q1);
-        }
-    }
-
-    Ok(FlowBatchAggregate {
-        venue_id,
-        order_count: orders.len() as u32,
-        u_sum: *u_sum,
-        w_sum,
-    })
+    sum.finish(u32::try_from(orders.len()).map_err(|_| FlowError::InvalidParameters)?)
 }
 
 /// Homomorphically sum a slice of [`FlowOrderCiphertext`]s into one [`FlowBatchAggregate`].
@@ -2742,6 +2765,39 @@ pub fn ambient_overlap(a: &FlowStepSchedule, b: &FlowStepSchedule, bound: u64) -
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn streamed_flow_matches_decompressed_orders_across_a_chunk() {
+        let mut ct = FlowOrderCiphertext {
+            venue_id: [9; 32], escrow_note_cm: [1; 32],
+            u_compressed: vec![0xff; FLOW_U_COMPRESSED_BYTES],
+            w_compressed: vec![0xff; FLOW_W_COMPRESSED_BYTES],
+        };
+        let mut sum = FlowBatchAccumulator::new();
+        sum.push(&ct).unwrap();
+        ct.venue_id[0] ^= 1;
+        assert_eq!(sum.push(&ct), Err(FlowError::VenueMismatch));
+        ct.venue_id[0] ^= 1;
+        ct.w_compressed.pop();
+        assert_eq!(sum.push(&ct), Err(FlowError::MalformedCiphertext));
+        ct.w_compressed.push(0xff);
+        // Recreate 65,536 identical pushes without decoding 5 GiB in a unit test.
+        assert_eq!(sum.count, 1);
+        for x in sum.u.iter_mut().flatten().chain(&mut sum.w) {
+            *x *= 65_536;
+        }
+        sum.count = 65_536;
+        sum.push(&ct).unwrap();
+        let got = sum.finish(65_537).unwrap();
+        let times = |[a, b]: [u64; 2]| [mul_mod(a, 65_537, Q0), mul_mod(b, 65_537, Q1)];
+        let u = ct.decompress_u().unwrap();
+        assert!(got.u_sum.iter().flatten().zip(u.iter().flatten()).all(|(&x, &y)| x == times(y)));
+        assert_eq!(got.w_sum, ct.decompress_w().unwrap().map(times));
+        assert_eq!(got.venue_id, ct.venue_id);
+        assert_eq!(got.order_count, 65_537);
+        assert!(matches!(FlowBatchAccumulator::new().finish(1), Err(FlowError::InvalidParameters)));
+        assert_eq!(try_sum_flow_batch(ct.venue_id, &[]).unwrap().venue_id, ct.venue_id);
+    }
 
     const PAYEE: FlowPayee = FlowPayee { money_owner: [0x71; 32], goods_owner: [0x72; 32], salt: [0x73; 24] };
 

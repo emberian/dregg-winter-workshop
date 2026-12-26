@@ -11,7 +11,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use dsig_solana_wire::finality::AnchorSeal;
-use panzk_zkvm::solana_squared::flow_curve::{FlowBatchAggregate, FlowOrderCiphertext, try_sum_flow_batch};
+use panzk_zkvm::solana_squared::flow_curve::{FlowBatchAccumulator, FlowBatchAggregate, FlowOrderCiphertext};
 use panzk_zkvm::solana_squared::shielded_amm::{Hash, flow_venue};
 use panzk_zkvm::solana_squared::slot_encrypt::SingleUseTicketEnvelope;
 
@@ -43,18 +43,21 @@ pub fn sum_of(env: &Env, p: &PublicPart) -> Result<Option<(FlowBatchAggregate, V
         return Err("a sum of one order, or of one twice".into());
     }
     let venue = flow_venue(&env.pool.as_ref().ok_or("no shielded account")?.shielded);
-    let one = |i: &u32| {
+    let count = u32::try_from(p.flow_items.len()).map_err(|_| "too many flow orders")?;
+    let mut sum = FlowBatchAccumulator::new();
+    let mut notes = Vec::with_capacity(p.flow_items.len());
+    for i in &p.flow_items {
         let a = &p.items.get(*i as usize).ok_or("an order that is not in the batch")?.action;
         let MempoolAction::FlowCurveOrder { flow_ciphertext_wire_hex: x, .. } = a else { return Err("something else than an order in the sum".to_string()) };
         let c = FlowOrderCiphertext::from_bytes(&hex::decode(x).map_err(|e| e.to_string())?).map_err(|e| format!("an order's ciphertext: {e:?}"))?;
         let note = intent_of(a).filter(|n| *n == c.escrow_note_cm && c.venue_id == venue).ok_or("a ciphertext of another order")?;
-        Ok((c, note))
-    };
-    let (all, notes): (Vec<_>, Vec<_>) = p.flow_items.iter().map(one).collect::<Result<Vec<_>, _>>()?.into_iter().unzip();
+        sum.push(&c).map_err(|e| format!("the orders' sum: {e:?}"))?;
+        notes.push(note);
+    }
     if notes.iter().collect::<BTreeSet<_>>().len() != notes.len() {
         return Err("a sum with one order twice".into());
     }
-    Ok(Some((try_sum_flow_batch(venue, &all).map_err(|e| format!("the orders' sum: {e:?}"))?, notes)))
+    Ok(Some((sum.finish(count).map_err(|e| format!("the orders' sum: {e:?}"))?, notes)))
 }
 
 impl Inputs {
