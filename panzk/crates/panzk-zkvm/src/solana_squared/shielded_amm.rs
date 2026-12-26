@@ -1987,24 +1987,30 @@ impl Shielded {
     pub fn restore(
         key: ShieldedKey, inst: Root, address: Root, slot: u64, leaves: &[Hash], anchors: Vec<Hash>, spent: &[(Hash, u64)], epoch: u64,
     ) -> Result<Self, String> {
+        Self::new(key, inst, address, slot).extend_history(leaves, anchors, spent, epoch)
+    }
+
+    /// Continue a restored account with just the new commitments and spends, and
+    /// the full new anchor window. Check the resulting commitment against the
+    /// ledger before keeping it. A failed update consumes the partial account.
+    pub fn extend_history(mut self, leaves: &[Hash], anchors: Vec<Hash>, spent: &[(Hash, u64)], epoch: u64) -> Result<Self, String> {
         if anchors.len() > ANCHORS {
             return Err("more roots than the account keeps".into());
         }
-        let mut s = Self::new(key, inst, address, slot);
-        s.add_notes(leaves)?;
-        let view = Arc::make_mut(&mut s.view);
+        self.add_notes(leaves)?;
+        let view = Arc::make_mut(&mut self.view);
         view.anchors = anchors;
         let born = view.nullifiers.start();
         for (nf, at) in spent {
             view.advance(*at)?;
-            s.archive.advance_to(*at);
-            let tx = s.archive.spend(nf, born, *at).ok_or("a note spent before")?;
-            let inserts = s.archive.insert(&tx).map_err(|e| format!("a nullifier's insertion: {e:?}"))?;
+            self.archive.advance_to(*at);
+            let tx = self.archive.spend(nf, born, *at).ok_or("a note spent before")?;
+            let inserts = self.archive.insert(&tx).map_err(|e| format!("a nullifier's insertion: {e:?}"))?;
             view.spend(&[*nf], &[Routed { inserts, tx }])?;
         }
         view.advance(epoch)?;
-        s.archive.advance_to(epoch);
-        Ok(s)
+        self.archive.advance_to(epoch);
+        Ok(self)
     }
 
     /// Bare 50-byte notes-frontier digest before folding any pending keeperless flow escrows.

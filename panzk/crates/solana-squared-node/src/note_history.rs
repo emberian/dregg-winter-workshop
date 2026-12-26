@@ -14,7 +14,7 @@ use std::io::{self, Write};
 use dreggference_wire::pool5::pool5_pk_prf;
 use dsig_realcrypto::mlkem_diversified::Wallet;
 use panzk_zkvm::solana_squared::NATIVE;
-use panzk_zkvm::solana_squared::shielded_amm::{NoteRecord, Owned, Shielded, note_asset};
+use panzk_zkvm::solana_squared::shielded_amm::{NoteRecord, Owned, Shielded, note_asset, scope};
 use panzk_zkvm::solana_squared::step::Root;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -105,7 +105,17 @@ impl History {
 
     /// The account that this is the history of, in the ledger of instance `inst`. An error where that has another commitment than `commitment`, the ledger's.
     pub fn account(&self, pool: &PoolEnv, inst: Root, commitment: &Root) -> Result<Shielded, String> {
-        let s = Shielded::restore(pool.shielded, inst, pool.notes, 0, &self.leaves, self.anchors.clone(), &self.spent, self.epoch)?;
+        self.replay(Shielded::new(pool.shielded, inst, pool.notes, 0), [0, 0], commitment)
+    }
+
+    fn replay(&self, prefix: Shielded, [l, s]: [usize; 2], commitment: &Root) -> Result<Shielded, String> {
+        let (leaves, spent) = (&self.leaves[l..], &self.spent[s..]);
+        #[cfg(test)]
+        tests::REPLAYED.with(|count| {
+            let (a, b) = count.get();
+            count.set((a + leaves.len(), b + spent.len()));
+        });
+        let s = prefix.extend_history(leaves, self.anchors.clone(), spent, self.epoch)?;
         if s.commitment() == *commitment { Ok(s) } else { Err("it is not the history of the account that the ledger has".into()) }
     }
 
@@ -162,6 +172,9 @@ pub struct Kept {
     // Compact JSON bytes between the brackets, so a checkpoint only has to count the delta.
     record_bytes: u64,
     points: VecDeque<Point>,
+    // Only the last verified prefix, rebuilt from the logs after restart.
+    // This is disposable and never part of a checkpoint.
+    verified: Option<Shielded>,
 }
 
 fn record_bytes(records: &[ShieldedRecordWire]) -> u64 {
@@ -222,11 +235,22 @@ impl Kept {
             spent: std::mem::take(&mut self.spent),
             ..History::default()
         };
-        let checked = h.go_on(&t).and_then(|()| h.account(pool, inst, commitment).map(drop));
+        let checked = h.go_on(&t).and_then(|()| {
+            // Move the trees so updating a spend need not copy open nullifier blocks.
+            // A prefix rolled past a new spend cannot be extended by that spend.
+            let Some(prefix) = self.verified.take().filter(|a| {
+                let epoch = a.nullifiers().epoch();
+                a.key == pool.shielded && a.scope() == scope(&inst, &pool.notes)
+                    && a.notes() as usize == l && h.epoch >= epoch && h.spent[s..].iter().all(|(_, at)| *at >= epoch)
+            }) else {
+                return h.account(pool, inst, commitment);
+            };
+            h.replay(prefix, [l, s], commitment)
+        });
         (self.leaves, self.spent) = (h.leaves, h.spent);
         let old_bytes = self.record_bytes;
         let old_points = self.points.clone();
-        let result = checked.and_then(|()| {
+        let result = checked.and_then(|account| {
             self.record_bytes += record_bytes(&records) + u64::from(r != 0 && !records.is_empty());
             self.records.extend(records);
             self.points.retain(|p| p.seq < t.seq);
@@ -234,7 +258,9 @@ impl Kept {
             while self.points.len() > LAST {
                 self.points.pop_front();
             }
-            save(self)
+            save(self)?;
+            self.verified = Some(account);
+            Ok(())
         });
         if result.is_err() {
             self.leaves.truncate(l);
@@ -306,13 +332,17 @@ impl Kept {
             Some(Point { seq, leaves: usize::try_from(l).ok().filter(|n| *n <= leaves.len())?, spent: usize::try_from(s).ok().filter(|n| *n <= spent.len())?, epoch, anchors })
         };
         let points = (0..r.u32()?).map(|_| point(&mut r)).collect::<Option<_>>()?;
-        r.is_empty().then(|| Kept { leaves, spent, record_bytes: record_bytes(&records), records, points })
+        r.is_empty().then(|| Kept { leaves, spent, record_bytes: record_bytes(&records), records, points, verified: None })
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    thread_local! {
+        pub(super) static REPLAYED: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) };
+    }
 
     #[test]
     fn recovery_keeps_first_live_payments_in_record_order() {
@@ -385,6 +415,7 @@ mod tests {
             spent: vec![([1; 32], 1), ([2; 32], 2)],
             record_bytes: record_bytes(&records),
             records,
+            verified: None,
             points: VecDeque::from([
                 Point { seq: 10, leaves: 1, spent: 1, epoch: 1, anchors: vec![[3; 32]] },
                 Point { seq: 11, leaves: 3, spent: 2, epoch: 2, anchors: vec![[4; 32], [5; 32]] },
@@ -408,6 +439,59 @@ mod tests {
                 assert_eq!(k.told(seq, had), Some(expected));
             }
         }
+    }
+
+    #[test]
+    fn verified_prefix_replays_only_the_delta_until_restart_or_failure() {
+        use crate::cli::{KeygenOptions, generate_cluster_configs};
+        let dir = tempfile::tempdir().unwrap();
+        let opts = KeygenOptions { max_seqs: 1, max_rounds: 1, ticket_bits: 0, ..KeygenOptions::new(dir.path().join("net")) };
+        let pool = PoolEnv::of(&generate_cluster_configs(&opts).unwrap().manifest).unwrap().unwrap();
+        let inst = [1; 4];
+        let (mut k, mut leaves, mut spent) = (Kept::default(), Vec::new(), Vec::new());
+        REPLAYED.set((0, 0));
+        for i in 1..=10u8 {
+            let epoch = u64::from(i / 3);
+            let (cm, nf, anchor) = ([i; 32], [i + 10; 32], [i + 20; 32]);
+            leaves.push(cm);
+            spent.push((nf, epoch));
+            let want = Shielded::restore(pool.shielded, inst, pool.notes, 0, &leaves, vec![anchor], &spent, epoch).unwrap();
+            let delta = Told {
+                seq: i.into(), epoch, anchors: vec![hex::encode(anchor)], leaves: vec![hex::encode(cm)],
+                spent: vec![(hex::encode(nf), epoch)], records: vec![],
+            };
+            if i == 9 {
+                assert_eq!(REPLAYED.replace((0, 0)), (8, 8));
+                k = Kept::from_bytes(&k.to_bytes()).unwrap();
+                assert!(k.verified.is_none());
+            }
+            if i == 10 {
+                assert_eq!(REPLAYED.replace((0, 0)), (9, 9));
+                let old = k.to_bytes();
+                assert!(k.take(&delta, &pool, inst, &[0; 4]).is_err());
+                assert_eq!(k.to_bytes(), old);
+                assert!(k.verified.is_none());
+                assert_eq!(REPLAYED.replace((0, 0)), (1, 1));
+            }
+            k.take(&delta, &pool, inst, &want.commitment()).unwrap();
+            let got = k.verified.as_ref().unwrap();
+            assert_eq!(got.shown(), want.shown());
+            assert_eq!(got.find(&cm), want.find(&cm));
+            assert_eq!(k.to_bytes(), original(&k));
+        }
+        assert_eq!(REPLAYED.replace((0, 0)), (10, 10));
+        // A turn can close epochs without adding any commitments or spends.
+        let empty = Told { seq: 11, epoch: 5, anchors: vec![], leaves: vec![], spent: vec![], records: vec![] };
+        let want = Shielded::restore(pool.shielded, inst, pool.notes, 0, &leaves, vec![], &spent, 5).unwrap();
+        k.take(&empty, &pool, inst, &want.commitment()).unwrap();
+        assert_eq!(REPLAYED.get(), (0, 0));
+        assert_eq!(k.verified.as_ref().unwrap().shown(), want.shown());
+        // A replacement can describe an earlier epoch. The old prefix has already rolled past it.
+        let earlier = Told { seq: 10, epoch: 3, ..empty };
+        let want = Shielded::restore(pool.shielded, inst, pool.notes, 0, &leaves, vec![], &spent, 3).unwrap();
+        k.take(&earlier, &pool, inst, &want.commitment()).unwrap();
+        assert_eq!(REPLAYED.get(), (10, 10));
+        assert_eq!(k.verified.as_ref().unwrap().shown(), want.shown());
     }
 
     #[test]
