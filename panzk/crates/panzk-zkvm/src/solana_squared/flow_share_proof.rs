@@ -24,7 +24,8 @@ use dsig_field::keccak::TurboShake256;
 use zeroize::Zeroize;
 
 use super::flow_curve::{
-    CrtPoly, FLOW_DEGREE, FLOW_RANK, FlowBatchAggregate, FlowBatchShare, FlowError, FlowKeyDeal, FlowSeatSecret, Q0, Q1, add_mod, crt_intt256, crt_ntt256, crt_ntt_pointwise_mul_acc,
+    CrtPoly, FLOW_DEGREE, FLOW_RANK, FlowBatchAggregate, FlowBatchShare, FlowError, FlowKeyDeal, FlowSeatSecret, Q0, Q1, add_mod, crt_intt256, crt_ntt256, crt_ntt_dot,
+    ShoupFactor, csub64, make_factor, mul_shoup_lazy, mul_shoup,
     derive_seat_pubkey_and_sign, flow_share_signing_message, i128_to_crt, inv_mod_prime, mul_mod, neg_mod, pow_mod, sample_hint_flood_poly, shake256_xof, sub_mod,
 };
 
@@ -69,6 +70,7 @@ const fn root(q: u64, order: u64) -> u64 {
 }
 
 /// The rows' numbers are their values at the powers of this.
+#[cfg(test)]
 const ROW_ROOT: [u64; 2] = [root(Q0, ROW as u64), root(Q1, ROW as u64)];
 /// Place `j` is `SHIFT * PLACE_ROOT^j`, which is no power of [`ROW_ROOT`]: the order of [`SHIFT`] does not divide [`PLACES`].
 const PLACE_ROOT: [u64; 2] = [root(Q0, PLACES as u64), root(Q1, PLACES as u64)];
@@ -88,9 +90,52 @@ fn mul(a: u64, b: u64, p: usize) -> u64 {
     if r >= q { r - q } else { r }
 }
 
-/// The values of the polynomial `a` at the powers of `w`, a root of one of the order `a.len()`, mod the prime `p`.
-fn values(a: &mut [u64], w: u64, p: usize) {
-    let (n, q) = (a.len(), PRIMES[p]);
+// Each shorter transform uses a prefix of the same table: the root of
+// order n is PLACE_ROOT^(PLACES/n), including the old ROW_ROOT at n=256.
+// Stage h reads the h consecutive factors at [h, 2h).
+struct Tables {
+    forward: Vec<ShoupFactor>,
+    inverse: Vec<ShoupFactor>,
+    shift: Vec<ShoupFactor>,
+    unshift: Vec<ShoupFactor>,
+    scale: Vec<ShoupFactor>,
+}
+
+fn tables(p: usize) -> &'static Tables {
+    use std::sync::OnceLock;
+    static CACHE: [OnceLock<Tables>; 2] = [OnceLock::new(), OnceLock::new()];
+    CACHE[p].get_or_init(|| {
+        let q = PRIMES[p];
+        let powers = |w, n| {
+            let mut x = 1;
+            (0..n).map(|_| {
+                let f = make_factor(x, q);
+                x = mul(x, w, p);
+                f
+            }).collect::<Vec<_>>()
+        };
+        let stages = |w| {
+            let mut factors = Vec::with_capacity(PLACES);
+            factors.push(make_factor(1, q));
+            for k in 0..DEPTH {
+                let h = 1 << k;
+                factors.extend(powers(pow_mod(w, (PLACES / (2 * h)) as u64, q), h));
+            }
+            factors
+        };
+        Tables {
+            forward: stages(PLACE_ROOT[p]),
+            inverse: stages(inv_mod_prime(PLACE_ROOT[p], q)),
+            shift: powers(SHIFT[p], SHOWN),
+            unshift: powers(inv_mod_prime(SHIFT[p], q), PLACES),
+            scale: (0..=DEPTH).map(|k| make_factor(inv_mod_prime(1 << k, q), q)).collect(),
+        }
+    })
+}
+
+fn transform(a: &mut [u64], p: usize, inverse: bool) {
+    let (n, q, t) = (a.len(), PRIMES[p], tables(p));
+    debug_assert!(n.is_power_of_two() && (2..=PLACES).contains(&n));
     let bits = n.trailing_zeros();
     for i in 0..n {
         let j = i.reverse_bits() >> (usize::BITS - bits);
@@ -98,54 +143,46 @@ fn values(a: &mut [u64], w: u64, p: usize) {
             a.swap(i, j);
         }
     }
-    // The powers of `w` once, for every round.
-    let mut powers = Vec::with_capacity(n / 2);
-    let mut t = 1;
-    for _ in 0..n / 2 {
-        powers.push(t);
-        t = mul(t, w, p);
-    }
-    let mut len = 2;
-    while len <= n {
-        for block in a.chunks_exact_mut(len) {
-            let (low, high) = block.split_at_mut(len / 2);
-            for ((x, y), t) in low.iter_mut().zip(high).zip(powers.iter().step_by(n / len)) {
-                let (a, b) = (*x, mul(*y, *t, p));
-                (*x, *y) = (add_mod(a, b, q), sub_mod(a, b, q));
+    let factors = if inverse { &t.inverse } else { &t.forward };
+    let two_q = 2 * q;
+    for k in 0..bits {
+        let h = 1 << k;
+        let twiddles = &factors[h..2 * h];
+        for block in a.chunks_exact_mut(2 * h) {
+            let (low, high) = block.split_at_mut(h);
+            for ((x, y), &w) in low.iter_mut().zip(high).zip(twiddles) {
+                // After reduction, u and v are below 2q. Outputs stay below 4q.
+                let u = csub64(*x, two_q);
+                let v = mul_shoup_lazy(w, *y, q);
+                *x = u + v;
+                *y = u + two_q - v;
             }
         }
-        len <<= 1;
+    }
+    if inverse {
+        let scale = t.scale[bits as usize];
+        a.iter_mut().for_each(|x| *x = mul_shoup(scale, *x, q));
+    } else {
+        a.iter_mut().for_each(|x| *x = csub64(csub64(*x, two_q), q));
     }
 }
 
-/// The polynomial that has the values `a` at the powers of `w`.
-fn coefficients(a: &mut [u64], w: u64, p: usize) {
-    let q = PRIMES[p];
-    values(a, inv_mod_prime(w, q), p);
-    let n = inv_mod_prime(a.len() as u64 % q, q);
-    a.iter_mut().for_each(|x| *x = mul(*x, n, p));
+/// Evaluate on the shifted domain of size a.len(), in natural order.
+fn at_places(coefficients: &[u64], p: usize, a: &mut [u64]) {
+    assert!(coefficients.len() <= SHOWN);
+    let (head, tail) = a.split_at_mut(coefficients.len());
+    for ((x, c), &f) in head.iter_mut().zip(coefficients).zip(&tables(p).shift) {
+        *x = mul_shoup(f, *c, PRIMES[p]);
+    }
+    tail.fill(0);
+    transform(a, p, false);
 }
 
-/// The values of a polynomial at every place.
-fn at_places(coefficients: &[u64], p: usize) -> Vec<u64> {
-    let (mut a, mut s) = (vec![0; PLACES], 1);
-    for (x, c) in a.iter_mut().zip(coefficients) {
-        *x = mul(*c, s, p);
-        s = mul(s, SHIFT[p], p);
+fn from_places(a: &mut [u64], p: usize) {
+    transform(a, p, true);
+    for (x, &f) in a.iter_mut().zip(&tables(p).unshift) {
+        *x = mul_shoup(f, *x, PRIMES[p]);
     }
-    values(&mut a, PLACE_ROOT[p], p);
-    a
-}
-
-/// The polynomial with these values at the places.
-fn from_places(mut a: Vec<u64>, p: usize) -> Vec<u64> {
-    let (back, mut s) = (inv_mod_prime(SHIFT[p], PRIMES[p]), 1);
-    coefficients(&mut a, PLACE_ROOT[p], p);
-    for x in &mut a {
-        *x = mul(*x, s, p);
-        s = mul(s, back, p);
-    }
-    a
 }
 
 fn place(j: usize, p: usize) -> u64 {
@@ -207,14 +244,18 @@ fn hash(parts: &[&[u8]]) -> Hash {
 const LEAF: &[u8; 7] = b"ssq/fsl";
 
 fn leaf(salt: &[u8; 16], row: &[[u64; 2]; ROWS]) -> Hash {
-    let numbers = row.as_flattened().iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<_>>();
+    let mut numbers = [0u8; ROWS * 16];
+    for (b, x) in numbers.chunks_exact_mut(8).zip(row.as_flattened()) {
+        b.copy_from_slice(&x.to_le_bytes());
+    }
     hash(&[LEAF, salt, &numbers])
 }
 
 /// The tree over `leaves`, a power of two of them: the root is at 1, and leaf `i` at `leaves.len() + i`.
 fn tree(leaves: Vec<Hash>) -> Vec<Hash> {
     let n = leaves.len();
-    let mut nodes = vec![[0; 32]; n];
+    let mut nodes = Vec::with_capacity(2 * n);
+    nodes.resize(n, [0; 32]);
     nodes.extend(leaves);
     for i in (1..n).rev() {
         nodes[i] = hash(&[b"ssq/flow-share/node/v1", &nodes[2 * i], &nodes[2 * i + 1]]);
@@ -224,7 +265,7 @@ fn tree(leaves: Vec<Hash>) -> Vec<Hash> {
 
 fn way(nodes: &[Hash], i: usize) -> Vec<Hash> {
     let mut at = nodes.len() / 2 + i;
-    let mut out = vec![];
+    let mut out = Vec::with_capacity((nodes.len() / 2).trailing_zeros() as usize);
     while at > 1 {
         out.push(nodes[at ^ 1]);
         at /= 2;
@@ -260,13 +301,15 @@ impl Slot {
         let (seat, number) = (seat.to_le_bytes(), number.to_le_bytes());
         let mut draw = Draw::of(&[b"ssq/flow-share/rows/v1", seed, &seat, &number]);
         let mut rows = vec![[[0u64; 2]; ROWS]; PLACES];
+        let mut evaluations = [0u64; PLACES];
         for (p, &q) in PRIMES.iter().enumerate() {
             for r in 0..ROWS {
-                let mut poly = vec![0u64; SHOWN];
+                let mut poly = [0u64; SHOWN];
                 if let Some(numbers) = of.get(r) {
-                    let mut c: Vec<u64> = numbers.iter().map(|x| x[p]).collect();
-                    coefficients(&mut c, ROW_ROOT[p], p);
-                    poly[..ROW].copy_from_slice(&c);
+                    for (c, x) in poly.iter_mut().zip(numbers) {
+                        *c = x[p];
+                    }
+                    transform(&mut poly[..ROW], p, true);
                     // Times `x^256 - 1`, which is nothing at the roots.
                     for j in 0..OPENED {
                         let more = draw.below(q);
@@ -278,16 +321,16 @@ impl Slot {
                     // The values at the roots sum to the coefficients of `x^0`, `x^256` and `x^512`, 256 times.
                     poly[0] = neg_mod(add_mod(poly[ROW], poly[2 * ROW], q), q);
                 }
-                for (row, x) in rows.iter_mut().zip(at_places(&poly, p)) {
+                at_places(&poly, p, &mut evaluations);
+                for (row, &x) in rows.iter_mut().zip(&evaluations) {
                     row[r][p] = x;
                 }
                 poly.zeroize();
             }
         }
-        let mut bytes = vec![0u8; PLACES * 16];
-        shake256_xof(&[b"ssq/flow-share/salts/v1", seed, &seat, &number], &mut bytes);
-        let salts: Vec<[u8; 16]> = bytes.as_chunks().0.to_vec();
-        bytes.zeroize();
+        evaluations.zeroize();
+        let mut salts = vec![[0u8; 16]; PLACES];
+        shake256_xof(&[b"ssq/flow-share/salts/v1", seed, &seat, &number], salts.as_flattened_mut());
         let nodes = tree(salts.iter().zip(&rows).map(|(s, r)| leaf(s, r)).collect());
         Slot { rows, salts, nodes }
     }
@@ -459,28 +502,27 @@ fn turned(digest: &[u8; 32], i: usize) -> (usize, bool) {
 
 /// What a proof is of: whose share, of which batch, under which roots. Of the sum it names what a share is made of, its venue and its `U`, and no more: two sums with the same share have
 /// the same proof, and a slot's rows are opened at the same places for both.
-fn statement(key: &Hash, slot: &Hash, sum: &FlowBatchAggregate, share: &FlowBatchShare) -> Hash {
+fn statement(key: &Hash, slot: &Hash, digest: &Hash, share: &FlowBatchShare) -> Hash {
     let numbers = share.d_share.as_flattened().iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<_>>();
-    hash(&[b"ssq/flow-share/statement/v1", key, slot, &share.seat.to_le_bytes(), &share.log_seq.to_le_bytes(), &sum.batch_u_digest(), &numbers])
+    hash(&[b"ssq/flow-share/statement/v1", key, slot, &share.seat.to_le_bytes(), &share.log_seq.to_le_bytes(), digest, &numbers])
 }
 
 /// For each combination and prime: the line that each row is multiplied by, as a polynomial, and what the products sum to at the roots if the share is the rows'.
 struct Lines {
-    lines: Vec<[[Vec<u64>; SECRET_ROWS]; 2]>,
+    lines: [[Vec<[u64; ROW]>; 2]; CHALLENGES],
     sums: [[u64; 2]; CHALLENGES],
 }
 
 impl Lines {
-    fn of(statement: &Hash, sum: &FlowBatchAggregate, share: &FlowBatchShare) -> Self {
-        let digest = sum.batch_u_digest();
-        let u_hat: Vec<CrtPoly> = sum.u_sum.iter().map(crt_ntt256).collect();
+    fn of(statement: &Hash, digest: &Hash, u_hat: &[CrtPoly], share: &FlowBatchShare) -> Self {
         // The points that the transform evaluates at, in its order: those of the polynomial `x`.
         let mut x = [[0u64; 2]; ROW];
         x[1] = [1, 1];
         let points = crt_ntt256(&x);
         let mut draw = Draw::of(&[b"ssq/flow-share/combination/v1", statement]);
-        let (mut lines, mut sums) = (vec![], [[0u64; 2]; CHALLENGES]);
-        for at in &mut sums {
+        let mut lines: [[Vec<[u64; ROW]>; 2]; CHALLENGES] = Default::default();
+        let mut sums = [[0u64; 2]; CHALLENGES];
+        for (of, at) in lines.iter_mut().zip(&mut sums) {
             // A number for each coefficient of the share, mod each prime.
             let mut weights = [[0u64; 2]; ROW];
             for w in weights.iter_mut() {
@@ -490,29 +532,25 @@ impl Lines {
             let mut backwards = weights;
             backwards.reverse();
             let back = crt_ntt256(&backwards);
-            let mut of: [[Vec<u64>; SECRET_ROWS]; 2] = Default::default();
             for (p, &q) in PRIMES.iter().enumerate() {
-                let scale = inv_mod_prime(ROW as u64, q);
-                let g: Vec<u64> = (0..ROW).map(|c| mul_mod(mul_mod(neg_mod(points[c][p], q), scale, q), back[c][p], q)).collect();
-                for (r, line) in of[p].iter_mut().enumerate() {
-                    let mut l: Vec<u64> = match u_hat.get(r) {
-                        Some(u) => (0..ROW).map(|c| mul_mod(g[c], u[c][p], q)).collect(),
-                        // The pad's number at `j` is in the share at `i`, turned.
-                        None => {
-                            let mut l = vec![0; ROW];
-                            for i in 0..ROW {
-                                let (j, minus) = turned(&digest, i);
-                                l[j] = if minus { neg_mod(weights[i][p], q) } else { weights[i][p] };
-                            }
-                            l
-                        }
-                    };
-                    coefficients(&mut l, ROW_ROOT[p], p);
-                    *line = l;
+                let scale = tables(p).scale[ROW.trailing_zeros() as usize];
+                let g: [u64; ROW] = std::array::from_fn(|c| mul(mul_shoup(scale, neg_mod(points[c][p], q), q), back[c][p], p));
+                of[p].reserve_exact(SECRET_ROWS);
+                for u in u_hat {
+                    let mut line: [u64; ROW] = std::array::from_fn(|c| mul(g[c], u[c][p], p));
+                    transform(&mut line, p, true);
+                    of[p].push(line);
                 }
+                // The pad's number at j is in the share at i, turned.
+                let mut pad = [0; ROW];
+                for (i, w) in weights.iter().enumerate() {
+                    let (j, minus) = turned(digest, i);
+                    pad[j] = if minus { neg_mod(w[p], q) } else { w[p] };
+                }
+                transform(&mut pad, p, true);
+                of[p].push(pad);
                 at[p] = share.d_share.iter().zip(&weights).fold(0, |acc, (d, w)| add_mod(acc, mul_mod(d[p], w[p], q), q));
             }
-            lines.push(of);
         }
         Lines { lines, sums }
     }
@@ -573,19 +611,14 @@ impl FlowSeatSecret {
     }
 
     /// The share that `sum` and the slot's pad make.
-    fn slot_share(&self, sum: &FlowBatchAggregate, log_seq: u64) -> Result<CrtPoly, FlowError> {
-        let (digest, pad) = (sum.batch_u_digest(), self.slot_pad(log_seq)?);
-        let mut dot = [[0u64; 2]; ROW];
-        for (s, u) in self.s_shamir_ntt.iter().zip(&sum.u_sum) {
-            crt_ntt_pointwise_mul_acc(&mut dot, s, &crt_ntt256(u));
-        }
+    fn slot_share(&self, dot: CrtPoly, digest: &Hash, pad: &CrtPoly) -> CrtPoly {
         let mut d = crt_intt256(&dot);
         for (i, x) in d.iter_mut().enumerate() {
-            let (j, minus) = turned(&digest, i);
+            let (j, minus) = turned(digest, i);
             let [a, b] = if minus { [neg_mod(pad[j][0], Q0), neg_mod(pad[j][1], Q1)] } else { pad[j] };
             *x = [add_mod(x[0], a, Q0), add_mod(x[1], b, Q1)];
         }
-        Ok(d)
+        d
     }
 
     /// This seat's share of `sum`, the batch `log_seq`, with that slot's pad: the share that [`Self::prove_share`] proves. The slot is good for this one batch, whatever its venue.
@@ -593,8 +626,11 @@ impl FlowSeatSecret {
         if prover.seat != self.seat || !prover.covers(log_seq) {
             return Err(FlowError::HintUnavailable);
         }
-        self.reserve(sum, log_seq, &[], true)?;
-        let d_share = self.slot_share(sum, log_seq)?;
+        let digest = self.reserve(sum, log_seq, &[], true)?;
+        let dot = crt_ntt_dot(|r| crt_ntt256(&sum.u_sum[r]), &self.s_shamir_ntt);
+        let mut pad = self.slot_pad(log_seq)?;
+        let d_share = self.slot_share(dot, &digest, &pad);
+        pad.as_flattened_mut().zeroize();
         let (_, signature) = derive_seat_pubkey_and_sign(&self.signing_secret, Some(&flow_share_signing_message(&sum.venue_id, log_seq, self.seat, &d_share)));
         Ok(FlowBatchShare { seat: self.seat, log_seq, venue_id: sum.venue_id, d_share, signature })
     }
@@ -606,35 +642,47 @@ impl FlowSeatSecret {
         }
         let at = share.log_seq.checked_sub(prover.first).filter(|k| *k < u64::from(prover.slots)).ok_or(FlowError::HintUnavailable)? as usize;
         // A proof of anything else than the slot's one share would open its rows a second time: of another sum, which the seat's book of what it gave refuses, or of other numbers.
-        self.reserve(sum, share.log_seq, &[], true)?;
-        if self.slot_share(sum, share.log_seq)? != share.d_share {
+        let digest = self.reserve(sum, share.log_seq, &[], true)?;
+        let u_hat: Vec<_> = sum.u_sum.iter().map(crt_ntt256).collect();
+        let dot = crt_ntt_dot(|r| &u_hat[r], &self.s_shamir_ntt);
+        let mut rows = self.slot_rows(share.log_seq)?;
+        if self.slot_share(dot, &digest, &rows[FLOW_RANK]) != share.d_share {
+            rows.as_flattened_mut().as_flattened_mut().zeroize();
             return Err(FlowError::ConflictingRelease);
         }
-        let mut rows = self.slot_rows(share.log_seq)?;
         let slot = Slot::write(&prover.seed, self.seat, share.log_seq, &rows);
         rows.as_flattened_mut().as_flattened_mut().zeroize();
         let root = slot.nodes[1];
         if prover.nodes[prover.nodes.len() / 2 + at] != root {
             return Err(FlowError::InvalidParameters);
         }
-        let statement = statement(&prover.key(), &root, sum, share);
-        let lines = Lines::of(&statement, sum, share);
+        let statement = statement(&prover.key(), &root, &digest, share);
+        let lines = Lines::of(&statement, &digest, &u_hat, share);
         let mut shown: [[Vec<u64>; 2]; CHALLENGES] = Default::default();
+        // Only the interpolation uses the even places. A product has at most
+        // (ROW + OPENED) + ROW - 1 coefficients and the blind has SHOWN.
+        // The even places are a full shifted domain of order PLACES / 2.
+        // Commitments and openings still use all PLACES.
+        const N: usize = PLACES / 2;
+        const _: () = assert!(SHOWN <= N && 2 * ROW + OPENED - 1 <= N);
+        let mut evaluations = [0; N];
         for (c, of) in lines.lines.iter().enumerate() {
             for (p, &q) in PRIMES.iter().enumerate() {
-                let mut total: Vec<u64> = slot.rows.iter().map(|row| row[SECRET_ROWS + c][p]).collect();
+                let mut total: Vec<u64> = slot.rows.iter().step_by(2).map(|row| row[SECRET_ROWS + c][p]).collect();
                 for (r, line) in of[p].iter().enumerate() {
-                    for ((acc, row), l) in total.iter_mut().zip(&slot.rows).zip(at_places(line, p)) {
+                    at_places(line, p, &mut evaluations);
+                    for ((acc, row), &l) in total.iter_mut().zip(slot.rows.iter().step_by(2)).zip(&evaluations) {
                         *acc = add_mod(*acc, mul(row[r][p], l, p), q);
                     }
                 }
-                let mut poly = from_places(total, p);
+                from_places(&mut total, p);
+                let mut poly = total;
                 debug_assert!(poly[SHOWN..].iter().all(|x| *x == 0));
                 poly.truncate(SHOWN);
                 shown[c][p] = poly;
             }
         }
-        let opened = places(&statement, &shown).into_iter().map(|j| Opened { salt: slot.salts[j], row: slot.rows[j], way: way(&slot.nodes, j).try_into().expect("the tree's depth") });
+        let opened = places(&statement, &shown).into_iter().map(|j| Opened { salt: slot.salts[j], row: slot.rows[j], way: std::array::from_fn(|h| slot.nodes[((PLACES + j) >> h) ^ 1]) });
         Ok(FlowShareProof { slot: root, way: way(&prover.nodes, at), shown, opened: opened.collect() })
     }
 }
@@ -647,8 +695,10 @@ pub fn verify_flow_share(keys: &FlowShareKeys, sum: &FlowBatchAggregate, share: 
     if !shaped || share.venue_id != sum.venue_id || !canonical(&share.d_share) || sum.u_sum.iter().any(|u| !canonical(u)) || root_of(proof.slot, at, &proof.way) != *key {
         return false;
     }
-    let statement = statement(key, &proof.slot, sum, share);
-    let lines = Lines::of(&statement, sum, share);
+    let digest = sum.batch_u_digest();
+    let u_hat: Vec<_> = sum.u_sum.iter().map(crt_ntt256).collect();
+    let statement = statement(key, &proof.slot, &digest, share);
+    let lines = Lines::of(&statement, &digest, &u_hat, share);
     for (c, shown) in proof.shown.iter().enumerate() {
         for (p, &q) in PRIMES.iter().enumerate() {
             let at_roots = mul_mod(ROW as u64, add_mod(add_mod(shown[p][0], shown[p][ROW], q), shown[p][2 * ROW], q), q);
@@ -659,10 +709,25 @@ pub fn verify_flow_share(keys: &FlowShareKeys, sum: &FlowBatchAggregate, share: 
     }
     places(&statement, &proof.shown).into_iter().zip(&proof.opened).all(|(j, o)| {
         root_of(leaf(&o.salt, &o.row), j, &o.way) == proof.slot
-            && (0..CHALLENGES).all(|c| {
-                (0..2).all(|p| {
-                    let (q, x) = (PRIMES[p], place(j, p));
-                    let rows = lines.lines[c][p].iter().zip(&o.row).fold(o.row[SECRET_ROWS + c][p], |acc, (line, row)| add_mod(acc, mul(row[p], value_at(line, x, p), p), q));
+            && (0..2).all(|p| {
+                let (q, x) = (PRIMES[p], place(j, p));
+                // All lines at this opening share the same powers. At most
+                // 64 products below 2^122 fit in each u128 subtotal.
+                const _: () = assert!(ROW % 64 == 0);
+                let mut powers = [1u64; ROW];
+                for i in 1..ROW {
+                    powers[i] = mul(powers[i - 1], x, p);
+                }
+                let evaluate = |line: &[u64; ROW]| {
+                    let mut sum = 0;
+                    for (a, b) in line.chunks_exact(64).zip(powers.chunks_exact(64)) {
+                        let part = a.iter().zip(b).fold(0u128, |acc, (&x, &y)| acc + x as u128 * y as u128);
+                        sum = add_mod(sum, (part % q as u128) as u64, q);
+                    }
+                    sum
+                };
+                (0..CHALLENGES).all(|c| {
+                    let rows = lines.lines[c][p].iter().zip(&o.row).fold(o.row[SECRET_ROWS + c][p], |acc, (line, row)| add_mod(acc, mul(row[p], evaluate(line), p), q));
                     value_at(&proof.shown[c][p], x, p) == rows
                 })
             })
@@ -681,6 +746,28 @@ mod tests {
     }
 
     #[test]
+    fn proof_wire_matches_the_full_domain_prover() {
+        let deal = FlowKeyDeal::deal_seeded([7; 32], 4, 3, 0, 0).unwrap();
+        let seat = &deal.seat_secrets[2];
+        let prover = seat.share_prover(8, 3).unwrap();
+        let sum = FlowBatchAggregate {
+            venue_id: [5; 32],
+            order_count: 2,
+            u_sum: std::array::from_fn(|i| {
+                std::array::from_fn(|j| {
+                    let x = (i * FLOW_DEGREE + j + 1) as u64;
+                    [Q0 - 1 - x * 813_173_941_007, x * 179_789_078_993]
+                })
+            }),
+            w_sum: [[0; 2]; FLOW_DEGREE],
+        };
+        let share = seat.partial_decrypt_in_slot(&prover, &sum, 9).unwrap();
+        let wire = seat.prove_share(&prover, &sum, &share).unwrap().to_bytes();
+        assert_eq!(wire.len(), 77_545);
+        assert_eq!(blake3::hash(&wire).to_hex().as_str(), "76900313f935eef4033d635ec3579c4996f4dafa1ad782de18c72fe1ac6fc6ea");
+    }
+
+    #[test]
     fn the_transforms_are_each_others() {
         for (p, &q) in PRIMES.iter().enumerate() {
             assert_eq!(pow_mod(ROW_ROOT[p], ROW as u64 / 2, q), q - 1);
@@ -691,15 +778,23 @@ mod tests {
             assert_eq!(pow_mod(PLACE_ROOT[p], PLACES as u64 / 2, q), q - 1);
             let mut draw = Draw::of(&[b"a polynomial"]);
             let poly: Vec<u64> = (0..SHOWN).map(|_| draw.below(q)).collect();
-            let at = at_places(&poly, p);
+            let mut at = [0; PLACES];
+            at_places(&poly, p, &mut at);
             for j in [0, 1, 77, PLACES - 1] {
                 assert_eq!(at[j], value_at(&poly, place(j, p), p));
             }
-            let back = from_places(at, p);
+            let mut even = [0; PLACES / 2];
+            at_places(&poly, p, &mut even);
+            assert!(even.iter().eq(at.iter().step_by(2)));
+            from_places(&mut even, p);
+            assert_eq!(&even[..SHOWN], &poly);
+            assert!(even[SHOWN..].iter().all(|&x| x == 0));
+            let mut back = at;
+            from_places(&mut back, p);
             assert_eq!((&back[..SHOWN], back[SHOWN..].iter().all(|x| *x == 0)), (&poly[..], true));
             // The numbers of a row are its polynomial's values at the roots.
             let mut c = poly[..ROW].to_vec();
-            coefficients(&mut c, ROW_ROOT[p], p);
+            transform(&mut c, p, true);
             for k in [0u64, 3, 255] {
                 assert_eq!(value_at(&c, pow_mod(ROW_ROOT[p], k, q), p), poly[k as usize]);
             }
@@ -713,14 +808,15 @@ mod tests {
         let (seat, sum) = (&deal.seat_secrets[1], sum_of([5; 32], 1));
         let prover = seat.share_prover(6, 2).unwrap();
         let share = seat.partial_decrypt_in_slot(&prover, &sum, 7).unwrap();
-        let lines = Lines::of(&[9; 32], &sum, &share);
+        let u_hat: Vec<_> = sum.u_sum.iter().map(crt_ntt256).collect();
+        let lines = Lines::of(&[9; 32], &sum.batch_u_digest(), &u_hat, &share);
         let rows = seat.slot_rows(7).unwrap();
         for (c, of) in lines.lines.iter().enumerate() {
             for (p, &q) in PRIMES.iter().enumerate() {
                 let mut all = 0;
                 for (line, row) in of[p].iter().zip(&rows) {
-                    let mut l = line.clone();
-                    values(&mut l, ROW_ROOT[p], p);
+                    let mut l = *line;
+                    transform(&mut l, p, false);
                     all = row.iter().zip(l).fold(all, |acc, (x, l)| add_mod(acc, mul_mod(x[p], l, q), q));
                 }
                 assert_eq!(all, lines.sums[c][p]);
@@ -729,7 +825,7 @@ mod tests {
         // And of another share they say something else.
         let mut other = share.clone();
         other.d_share[200][1] ^= 1;
-        assert_ne!(Lines::of(&[9; 32], &sum, &other).sums, lines.sums);
+        assert_ne!(Lines::of(&[9; 32], &sum.batch_u_digest(), &u_hat, &other).sums, lines.sums);
     }
 
     #[test]

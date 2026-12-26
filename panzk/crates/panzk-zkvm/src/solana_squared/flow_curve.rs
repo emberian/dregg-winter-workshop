@@ -147,13 +147,13 @@ const _: () = {
 // ============================================================================
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct ShoupFactor {
+pub(super) struct ShoupFactor {
     w: u64,
     shoup: u64,
 }
 
 #[inline(always)]
-const fn csub64(x: u64, m: u64) -> u64 {
+pub(super) const fn csub64(x: u64, m: u64) -> u64 {
     let (diff, borrow) = x.overflowing_sub(m);
     let keep = (borrow as u64).wrapping_neg();
     (x & keep) | (diff & !keep)
@@ -181,7 +181,7 @@ pub const fn mul_mod(a: u64, b: u64, q: u64) -> u64 {
 }
 
 #[inline(always)]
-const fn make_factor(w: u64, q: u64) -> ShoupFactor {
+pub(super) const fn make_factor(w: u64, q: u64) -> ShoupFactor {
     ShoupFactor {
         w,
         shoup: (((w as u128) << 64) / (q as u128)) as u64,
@@ -189,13 +189,13 @@ const fn make_factor(w: u64, q: u64) -> ShoupFactor {
 }
 
 #[inline(always)]
-const fn mul_shoup_lazy(f: ShoupFactor, y: u64, q: u64) -> u64 {
+pub(super) const fn mul_shoup_lazy(f: ShoupFactor, y: u64, q: u64) -> u64 {
     let hi = ((f.shoup as u128 * y as u128) >> 64) as u64;
     f.w.wrapping_mul(y).wrapping_sub(hi.wrapping_mul(q))
 }
 
 #[inline(always)]
-const fn mul_shoup(f: ShoupFactor, y: u64, q: u64) -> u64 {
+pub(super) const fn mul_shoup(f: ShoupFactor, y: u64, q: u64) -> u64 {
     csub64(mul_shoup_lazy(f, y, q), q)
 }
 
@@ -444,6 +444,26 @@ pub fn crt_ntt_pointwise_mul_acc(acc: &mut CrtPoly, a_hat: &CrtPoly, b_hat: &Crt
     }
 }
 
+/// A full inner product in the NTT domain. The matrix, transformed shares and
+/// forward transforms have canonical limbs. Even the largest sum is below
+/// 25 * 2^122 < 2^127, so reduce once per output limb. A row can be read
+/// transposed, or transformed on demand, without allocating a temporary vector.
+pub(super) fn crt_ntt_dot<P: core::borrow::Borrow<CrtPoly>>(
+    left: impl Fn(usize) -> P,
+    right: &[CrtPoly; FLOW_RANK],
+) -> CrtPoly {
+    const _: () = assert!(FLOW_RANK <= 32 && Q0 < 1 << 61 && Q1 < 1 << 61);
+    let mut sums = [[0u128; 2]; FLOW_DEGREE];
+    for (j, r) in right.iter().enumerate() {
+        let l = left(j);
+        for ((acc, x), y) in sums.iter_mut().zip(l.borrow()).zip(r) {
+            acc[0] += x[0] as u128 * y[0] as u128;
+            acc[1] += x[1] as u128 * y[1] as u128;
+        }
+    }
+    sums.map(|[x, y]| [(x % Q0 as u128) as u64, (y % Q1 as u128) as u64])
+}
+
 // ============================================================================
 // 2. CRT Compression (`nu_u = 16`, `nu_w = 18`) & Fast Vectorized Unpacking
 // ============================================================================
@@ -531,23 +551,18 @@ pub fn unpack_u_compressed(
 #[inline]
 fn accumulate_u_compressed(acc: &mut [[u128; FLOW_DEGREE]; FLOW_RANK], bytes: &[u8]) {
     let mask106 = (1u128 << 106) - 1;
-    let mut chunk_idx = 0usize;
-    for row in acc.iter_mut() {
-        for quad in row.chunks_exact_mut(4) {
-            let base = chunk_idx * 53;
-            let w0 = u128::from_le_bytes(bytes[base..base + 16].try_into().unwrap());
-            let w1 = u128::from_le_bytes(bytes[base + 16..base + 32].try_into().unwrap());
-            let w2 = u128::from_le_bytes(bytes[base + 32..base + 48].try_into().unwrap());
-            let mut tail = [0u8; 8];
-            tail[..5].copy_from_slice(&bytes[base + 48..base + 53]);
-            let w3 = u64::from_le_bytes(tail) as u128;
+    // push checked the length. One 53-byte block holds four 106-bit
+    // coefficients. The last 64-bit load overlaps w2 by three bytes.
+    for (quad, block) in acc.as_flattened_mut().chunks_exact_mut(4).zip(bytes.as_chunks::<53>().0) {
+        let w0 = u128::from_le_bytes(block[0..16].try_into().unwrap());
+        let w1 = u128::from_le_bytes(block[16..32].try_into().unwrap());
+        let w2 = u128::from_le_bytes(block[32..48].try_into().unwrap());
+        let w3 = (u64::from_le_bytes(block[45..53].try_into().unwrap()) >> 24) as u128;
 
-            quad[0] += w0 & mask106;
-            quad[1] += ((w0 >> 106) | (w1 << 22)) & mask106;
-            quad[2] += ((w1 >> 84) | (w2 << 44)) & mask106;
-            quad[3] += ((w2 >> 62) | (w3 << 66)) & mask106;
-            chunk_idx += 1;
-        }
+        quad[0] += w0 & mask106;
+        quad[1] += ((w0 >> 106) | (w1 << 22)) & mask106;
+        quad[2] += ((w1 >> 84) | (w2 << 44)) & mask106;
+        quad[3] += (w2 >> 62) | (w3 << 66);
     }
 }
 
@@ -1199,10 +1214,7 @@ pub(super) fn seal_flow_schedule(
     // 25 matrix-vector NTT products: u_o = INTT(A_hat * r_hat) + e_1
     let mut u_comp = zero_u128_vec();
     for i in 0..FLOW_RANK {
-        let mut row_hat = [[0u64; 2]; FLOW_DEGREE];
-        for j in 0..FLOW_RANK {
-            crt_ntt_pointwise_mul_acc(&mut row_hat, &a_hat[i][j], &r_hat[j]);
-        }
+        let row_hat = crt_ntt_dot(|j| &a_hat[i][j], &r_hat);
         let u_full = crt_poly_add(&crt_intt256(&row_hat), &signed_poly_to_crt(&e_1[i]));
         for c in 0..FLOW_DEGREE {
             u_comp[i][c] = compress_crt_coeff(u_full[c], FLOW_NU_U);
@@ -1305,10 +1317,7 @@ pub(super) fn check_flow_ntt_products(
     let w_decomp = ct.decompress_w()?;
 
     for i in 0..FLOW_RANK {
-        let mut prod_u_hat = [[0u64; 2]; FLOW_DEGREE];
-        for j in 0..FLOW_RANK {
-            crt_ntt_pointwise_mul_acc(&mut prod_u_hat, &a_hat[i][j], &r_hat[j]);
-        }
+        let prod_u_hat = crt_ntt_dot(|j| &a_hat[i][j], &r_hat);
         let a_mul_r = crt_intt256(&prod_u_hat);
         let tilde_e1 = crt_poly_sub(&u_decomp[i], &a_mul_r);
         for c in 0..FLOW_DEGREE {
@@ -1351,11 +1360,12 @@ impl FlowBatchAggregate {
         let mut hash = TurboShake256::new(0x1f);
         hash.absorb(b"ssq/flow-curve/batch-u/v1");
         hash.absorb(&self.venue_id);
+        let mut bytes = [0; FLOW_DEGREE * 16];
         for poly in &self.u_sum {
-            for [a, b] in poly {
-                hash.absorb(&a.to_le_bytes());
-                hash.absorb(&b.to_le_bytes());
+            for (out, x) in bytes.chunks_exact_mut(8).zip(poly.as_flattened()) {
+                out.copy_from_slice(&x.to_le_bytes());
             }
+            hash.absorb(&bytes);
         }
         let mut digest = [0; 32];
         hash.squeeze(&mut digest);
@@ -1470,21 +1480,26 @@ impl FlowBatchAccumulator {
         if count != self.count {
             return Err(FlowError::InvalidParameters);
         }
-        fn scaled(x: u128, shift: u32) -> [u64; 2] {
-            // Reduce before shifting: a whole chunk shifted at once need not fit u128.
-            let q0 = Q0 as u128;
-            let q1 = Q1 as u128;
-            [(((x % q0) << shift) % q0) as u64, (((x % q1) << shift) % q1) as u64]
+        // Apply the scale to both halves separately. A Shoup multiplier
+        // accepts any one-word input: rounding its factor down changes the
+        // quotient by less than one, and the lazy result is below 2q.
+        fn scaled<const SHIFT: u32>(x: u128) -> [u64; 2] {
+            fn limb<const Q: u64, const SHIFT: u32>(x: u128) -> u64 {
+                let lo = const { make_factor(1 << SHIFT, Q) };
+                let hi = const { make_factor(((1u128 << (64 + SHIFT)) % Q as u128) as u64, Q) };
+                add_mod(mul_shoup(lo, x as u64, Q), mul_shoup(hi, (x >> 64) as u64, Q), Q)
+            }
+            [limb::<Q0, SHIFT>(x), limb::<Q1, SHIFT>(x)]
         }
         let mut u_sum = zero_crt_vec();
         for (out, &x) in u_sum.iter_mut().flatten().zip(self.u.iter().flatten()) {
-            *out = scaled(x, FLOW_NU_U);
+            *out = scaled::<FLOW_NU_U>(x);
         }
         Ok(FlowBatchAggregate {
             venue_id: self.venue.unwrap_or_default(),
             order_count: count,
             u_sum: *u_sum,
-            w_sum: self.w.map(|x| scaled(x, FLOW_NU_W)),
+            w_sum: self.w.map(scaled::<FLOW_NU_W>),
         })
     }
 }
@@ -1699,10 +1714,7 @@ impl FlowV3sShortnessCert {
             .expect("2 * FLOW_RANK length");
         let mut coordinates = DealerOpening(boxed);
         for i in 0..FLOW_RANK {
-            let mut az = [[0; 2]; FLOW_DEGREE];
-            for (row, z) in a.iter().zip(dealer.s_additive_ntt.iter()) {
-                crt_ntt_pointwise_mul_acc(&mut az, &row[i], z);
-            }
+            let az = crt_ntt_dot(|j| &a[j][i], &dealer.s_additive_ntt);
             let error = crt_poly_sub(&expected_b[i], &az);
             for (idx, poly) in [(i, &dealer.s_additive_ntt[i]), (FLOW_RANK + i, &error)] {
                 for (dst, x) in coordinates.0[idx].iter_mut().zip(crt_intt256(poly)) {
@@ -2101,11 +2113,7 @@ impl FlowKeyDeal {
             // Public contribution \hat{b}^{(m)} = \hat{A}^T \hat{s}^{(m)} + \hat{e}_{pk}^{(m)}
             let mut b_m_ntt = zero_crt_vec();
             for i in 0..FLOW_RANK {
-                let mut acc = [[0u64; 2]; FLOW_DEGREE];
-                for j in 0..FLOW_RANK {
-                    // Transpose: A^T[i][j] = A[j][i]
-                    crt_ntt_pointwise_mul_acc(&mut acc, &a_hat[j][i], &s_m_ntt[j]);
-                }
+                let acc = crt_ntt_dot(|j| &a_hat[j][i], &s_m_ntt);
                 b_m_ntt[i] = crt_poly_add(&acc, &e_m_ntt[i]);
                 b_agg[i] = crt_poly_add(&b_agg[i], &b_m_ntt[i]);
             }
@@ -2601,11 +2609,7 @@ impl FlowSeatSecret {
             Some(slab.hint_evals.get(idx).ok_or(FlowError::HintUnavailable)?)
         } else { None };
         let u = self.reserve(agg, log_seq, &[], slab.is_some())?;
-        let mut dot_hat = [[0u64; 2]; FLOW_DEGREE];
-        for r in 0..FLOW_RANK {
-            let u_r_hat = crt_ntt256(&agg.u_sum[r]);
-            crt_ntt_pointwise_mul_acc(&mut dot_hat, &self.s_shamir_ntt[r], &u_r_hat);
-        }
+        let dot_hat = crt_ntt_dot(|r| crt_ntt256(&agg.u_sum[r]), &self.s_shamir_ntt);
         let mut d_share = crt_intt256(&dot_hat);
 
         if !self.prss_terms.is_empty() {
@@ -2704,11 +2708,7 @@ impl FlowSeatSecret {
             }
         }
 
-        let mut dot_hat = [[0u64; 2]; FLOW_DEGREE];
-        for r in 0..FLOW_RANK {
-            let u_r_hat = crt_ntt256(&agg.u_sum[r]);
-            crt_ntt_pointwise_mul_acc(&mut dot_hat, &s_eff_ntt[r], &u_r_hat);
-        }
+        let dot_hat = crt_ntt_dot(|r| crt_ntt256(&agg.u_sum[r]), &s_eff_ntt);
         let mut d_share = crt_intt256(&dot_hat);
         let flood = sample_hint_flood_poly(
             &self.local_flood_seed,
@@ -3704,6 +3704,25 @@ pub fn open_escrowed_share(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rank_dot_matches_reducing_each_product() {
+        let mut a = zero_crt_vec();
+        let mut b = zero_crt_vec();
+        for j in 0..FLOW_RANK {
+            for i in 0..FLOW_DEGREE {
+                let n = (i * j) as u64;
+                a[j][i] = [Q0 - 1 - n, Q1 - 1 - 2 * n];
+                b[j][i] = [Q0 - 1 - n * n, Q1 - 1 - 3 * n];
+            }
+        }
+        let mut expected = [[0; 2]; FLOW_DEGREE];
+        for j in 0..FLOW_RANK {
+            crt_ntt_pointwise_mul_acc(&mut expected, &a[j], &b[j]);
+        }
+        assert_eq!(crt_ntt_dot(|j| &a[j], &b), expected);
+        assert_eq!(expected[0], [FLOW_RANK as u64; 2]);
+    }
 
     #[test]
     fn streamed_flow_matches_decompressed_orders_across_a_chunk() {
