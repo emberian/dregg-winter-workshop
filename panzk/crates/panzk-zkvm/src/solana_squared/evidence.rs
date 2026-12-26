@@ -1613,6 +1613,7 @@ impl World {
 
 /// The verifiers of one instance's kernel.
 pub struct Verifier<'a> {
+    pub(super) weth9: Option<&'a evm_vk_account::Weth9Memo>,
     /// Successive legs in this batch see the preceding verified state.
     pub(super) hiding: RefCell<HidingAccounts>,
     pub world: &'a World,
@@ -1656,7 +1657,7 @@ impl<'a> Verifier<'a> {
     pub fn of(world: &'a World, form: Form<'a>, stripped: Stripped) -> Self {
         let mut orders = fission::Book::default();
         orders.flow = RefCell::new(world.flow.clone());
-        Verifier { hiding: RefCell::new(world.hiding.clone()), world, form, why: RefCell::default(), stripped, orders }
+        Verifier { weth9: None, hiding: RefCell::new(world.hiding.clone()), world, form, why: RefCell::default(), stripped, orders }
     }
 
     /// A digest of the engine as the ledger names it.
@@ -2052,7 +2053,7 @@ impl Backend<Proof> for Verifier<'_> {
                 Form::Kernel(chain) => p.check_kernel(st, &step::short(&chain.digest()), &self.world.seen),
             },
             Proof::EvmAccount(p) if self.name(&p.terms.vk()) == *vk => {
-                p.verify(&|d| self.name(d), st, None, &self.world.evm_circuits)
+                p.proof.check_in_draft(&p.terms, st, None, &self.world.evm_circuits, &|d| self.name(d), self.weth9)
                     .map(|_| ())
                     .map_err(|e| format!("evm account leg: {e:?}"))
             }

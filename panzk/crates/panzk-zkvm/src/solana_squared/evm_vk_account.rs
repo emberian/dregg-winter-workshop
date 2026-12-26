@@ -985,7 +985,48 @@ pub struct Weth9ZkProof {
     pub proof: SlabCircuitProof,
 }
 
+/// The last successful slab check in one draft. Trial, wire replay and append are
+/// consecutive, so retaining just one proof bounds memory even for refused actions.
+/// Cloning a draft shares immutable evidence without sharing mutable state.
+#[derive(Clone, Default)]
+pub struct Weth9Memo {
+    last: std::cell::RefCell<Option<Arc<VerifiedSlab>>>,
+    #[cfg(test)]
+    checks: std::cell::Cell<usize>,
+}
+
+struct VerifiedSlab {
+    circuit: Arc<LoadedSlabCircuit>,
+    words: [u64; 17],
+    profile: BinZkProfile,
+    proof: SlabCircuitProof,
+}
+
 impl Weth9ZkProof {
+    // Domain and destination are constants here. The other arguments must
+    // match exactly, including the proof read back from the wire.
+    fn check_slab(&self, circuit: &Arc<LoadedSlabCircuit>, memo: Option<&Weth9Memo>) -> Check<()> {
+        if let Some(memo) = memo {
+            if memo.last.borrow().as_ref().is_some_and(|ok| {
+                Arc::ptr_eq(&ok.circuit, circuit) && ok.words == self.pub_io
+                    && ok.profile == self.profile && ok.proof == self.proof
+            }) {
+                return Ok(());
+            }
+            #[cfg(test)]
+            memo.checks.set(memo.checks.get() + 1);
+        }
+        verify_slab_circuit(
+            circuit, &self.pub_io, WETH9_BATCH_CONTEXT, self.profile, Destination::Offchain, &self.proof,
+        ).map_err(|_| Refused::Proof)?;
+        if let Some(memo) = memo {
+            memo.last.replace(Some(Arc::new(VerifiedSlab {
+                circuit: Arc::clone(circuit), words: self.pub_io, profile: self.profile, proof: self.proof.clone(),
+            })));
+        }
+        Ok(())
+    }
+
     /// Prove a `Weth9BlockCircuit` batch with [`prove_slab_circuit`] under [`WETH9_BATCH_CONTEXT`].
     pub fn prove(
         circuit: &LoadedSlabCircuit,
@@ -1026,6 +1067,15 @@ impl Weth9ZkProof {
         terms: &Terms,
         circuits: &BTreeMap<Digest, Arc<LoadedSlabCircuit>>,
     ) -> Check<(Word, Ran, Vec<Transfer>)> {
+        self.verify_run_in(terms, circuits, None)
+    }
+
+    fn verify_run_in(
+        &self,
+        terms: &Terms,
+        circuits: &BTreeMap<Digest, Arc<LoadedSlabCircuit>>,
+        memo: Option<&Weth9Memo>,
+    ) -> Check<(Word, Ran, Vec<Transfer>)> {
         if !terms.is_verified_weth9() {
             return Err(Refused::Token);
         }
@@ -1047,15 +1097,7 @@ impl Weth9ZkProof {
         if batch != words_to_word_le(&self.pub_io[12..16]) {
             return Err(Refused::Batch);
         }
-        verify_slab_circuit(
-            circuit,
-            &self.pub_io,
-            WETH9_BATCH_CONTEXT,
-            self.profile,
-            Destination::Offchain,
-            &self.proof,
-        )
-        .map_err(|_| Refused::Proof)?;
+        self.check_slab(circuit, memo)?;
         let before_root = words_to_word_le(&self.pub_io[0..4]);
         let after_root = words_to_word_le(&self.pub_io[4..8]);
         let moved = reserve_moved(terms, &transfers)?;
@@ -1265,9 +1307,23 @@ impl EvmProof {
         circuits: &BTreeMap<Digest, Arc<LoadedSlabCircuit>>,
         name: &dyn Fn(&Digest) -> Digest,
     ) -> Check<Ran> {
+        self.check_in_draft(terms, st, door, circuits, name, None)
+    }
+
+    /// As in [`Self::check_with_circuits`], reusing only the pure slab check.
+    /// Admission, posted data, balances and authorizations are checked on every call.
+    pub fn check_in_draft(
+        &self,
+        terms: &Terms,
+        st: &LegStatement,
+        door: Option<Door<'_>>,
+        circuits: &BTreeMap<Digest, Arc<LoadedSlabCircuit>>,
+        name: &dyn Fn(&Digest) -> Digest,
+        memo: Option<&Weth9Memo>,
+    ) -> Check<Ran> {
         let (before_root, seq, ran, decoded_transfers);
         let transfers: &[Transfer] = if let Some(zk) = &self.zk {
-            let (broot, r, xfers) = zk.verify_run(terms, circuits)?;
+            let (broot, r, xfers) = zk.verify_run_in(terms, circuits, memo)?;
             before_root = broot;
             seq = zk.seq;
             ran = r;

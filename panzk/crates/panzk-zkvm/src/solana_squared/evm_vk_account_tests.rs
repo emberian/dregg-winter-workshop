@@ -527,6 +527,49 @@ fn weth9_zk_proof_settles_through_evidence_verifier_and_refuses_spoofed_token() 
     let vk_step = wide(&short(&vk_desc.digest()));
     assert!(ver_step.leg(&vk_step, &st_step, &evidence::Proof::EvmAccount(Box::new(leg_step))));
 
+    // Isolated trial, decoded wire claim and append share only the slab result.
+    use super::super::step::{Moves, claims::{Claim, stripped_in_draft}};
+    let st = LegStatement { tx: wide(&short(&st_step.tx)), key: wide(&short(&st_step.key)), ..st_step };
+    let sig = alice.sign(&terms.message(&st, 100, &ran.batch));
+    let trial = EvmProof::from_zk(zk.clone(), vec![sig], vec![]);
+    let memo = Weth9Memo::default();
+    let run = |p: &EvmProof, st: &LegStatement| {
+        p.check_in_draft(&terms, st, None, &world.evm_circuits, &|d| wide(&short(d)), Some(&memo))
+    };
+    assert_eq!(run(&trial, &st), Ok(ran));
+    let wire = EvmAccountLeg { terms, proof: trial.clone() }.to_bytes();
+    let mut read = EvmAccountLeg::from_bytes(&wire).unwrap();
+    let claim = Claim::Leg {
+        tx: short(&st.tx), key: short(&st.key), nonce: st.nonce, slot: st.slot, moves: Moves::lamports(100),
+        vk: short(&vk_step), commitment: short(&st.after), before: short(&st.before),
+    };
+    let discharge = |leg: &EvmAccountLeg| {
+        let proof = evidence::Proof::EvmAccount(Box::new(leg.clone()));
+        stripped_in_draft(&world, &step_chain, std::slice::from_ref(&claim), &[proof], Some(&memo))
+    };
+    assert!(discharge(&read).unwrap().is_empty());
+    assert_eq!(run(&read.proof, &st), Ok(ran));
+    read.proof.signatures.clear();
+    assert!(discharge(&read).is_err());
+    assert_eq!(run(&trial, &LegStatement { before: [0; 50], ..st.clone() }), Err(Refused::Before));
+    assert_eq!(memo.checks.get(), 1);
+
+    // The admitted Arc, all public words, profile and proof distinguish checks.
+    let mut changed = zk.clone();
+    changed.pub_io[0] ^= 1;
+    assert_eq!(changed.verify_run_in(&terms, &world.evm_circuits, Some(&memo)), Err(Refused::Proof));
+    changed = zk.clone();
+    changed.profile = BinZkProfile::Standard128;
+    assert_eq!(changed.verify_run_in(&terms, &world.evm_circuits, Some(&memo)), Err(Refused::Proof));
+    let other = Weth9ZkProof::prove(
+        &world.evm_circuits[&zk.circuit_digest], pub_io, &witness, zk.posted.clone(), zk.seq, E80, [0x43; 32],
+    ).unwrap();
+    assert_ne!(other.proof, zk.proof);
+    other.verify_run_in(&terms, &world.evm_circuits, Some(&memo)).unwrap();
+    let replaced = BTreeMap::from([(zk.circuit_digest, Arc::new(minimal_weth9_pub17_slbc()))]);
+    other.verify_run_in(&terms, &replaced, Some(&memo)).unwrap();
+    assert_eq!(memo.checks.get(), 5);
+
     // Refusal 1: Non-WETH9 token terms (arbitrary caller-claimed code hash / slot / holds / venue) MUST be refused.
     for spoofed in [
         Terms { code: [0xAB; 32], ..terms },

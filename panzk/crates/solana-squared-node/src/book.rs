@@ -78,7 +78,9 @@ use panzk_zkvm::solana_squared::shielded_amm::{self as amm, Buy, Consolidation, 
 use panzk_zkvm::solana_squared::shielded_note::{consolidate_binding, exit_binding, flow_ciphertext_digest, flow_order_binding, flow_self_settle_binding, renew_binding};
 use panzk_zkvm::solana_squared::slot_encrypt::{SealedPayload, SingleUseTicketEnvelope, TicketSlab};
 use panzk_zkvm::solana_squared::step::child::Code;
-use panzk_zkvm::solana_squared::step::claims::{Claim, key_of, solana_run, stripped, vk_of};
+use panzk_zkvm::solana_squared::step::claims::{Claim, key_of, solana_run, stripped_in_draft, vk_of};
+#[cfg(test)]
+use panzk_zkvm::solana_squared::step::claims::stripped;
 use panzk_zkvm::solana_squared::step::l1_claims;
 use panzk_zkvm::solana_squared::step::settle::header_of;
 use panzk_zkvm::solana_squared::step::stuck::{StuckProof, taken};
@@ -1759,6 +1761,8 @@ impl DraftHistory {
 /// The part of a batch that an action changes.
 #[derive(Clone)]
 pub(crate) struct Work {
+    // Survives the isolated trial, but never enters DeskState or an assembled batch.
+    weth9: evm_vk_account::Weth9Memo,
     history: DraftHistory,
     pub(crate) batch: Batch,
     proofs: Vec<Proof>,
@@ -2700,7 +2704,7 @@ impl Work {
                     circuits.entry(*k).or_insert_with(|| c.clone());
                 }
                 let ran = evm_proof
-                    .check_with_circuits(&kept.terms, &evm_leg_st, None, &circuits, &|d| wide(&short(d)))
+                    .check_in_draft(&kept.terms, &evm_leg_st, None, &circuits, &|d| wide(&short(d)), Some(&self.weth9))
                     .map_err(|e| format!("evm account proof refused: {e:?}"))?;
                 if ran.root != after_root {
                     return Err("after_root_hex does not match verified EVM state root".into());
@@ -3355,7 +3359,7 @@ impl Draft {
             crate::claims::follow(env, m, &state.contracts, &state.ledger)?;
         }
         let inbox = state.ledger.inbox;
-        let mut w = Work { history: DraftHistory::default(), batch, proofs: vec![], state, gone: vec![], svm_undo: vec![], book: names::Book::default(), unsigned: None };
+        let mut w = Work { weth9: Default::default(), history: DraftHistory::default(), batch, proofs: vec![], state, gone: vec![], svm_undo: vec![], book: names::Book::default(), unsigned: None };
         let slot = w.slot();
         w.book.unfinished(&mut w.state.names, inbox);
         w.book.expire(&w.state.names, slot);
@@ -4257,7 +4261,7 @@ fn tried_with<R>(
             env.world.evm_circuits.entry(*k).or_insert_with(|| c.clone());
         }
         alone.batch.proving_tape().run().map_err(|e| alone.unsigned.take().unwrap_or_else(|| format!("the ledger refuses it: {e:?}")))?;
-        all_shown(env, alone.batch.claims(), &alone.proofs)
+        all_shown(env, alone.batch.claims(), &alone.proofs, Some(&alone.weth9))
     });
     let good = if env.is_told() { Ok(()) } else { env.unnoted(alone) };
     env.checked(|| good)?;
@@ -4274,7 +4278,7 @@ fn tried_with<R>(
 }
 
 /// Whether `proofs` show the claims, as whoever receives the proved batch asks it: from the bytes that go to the others.
-fn all_shown(env: &mut Env, claims: &[Claim], proofs: &[Proof]) -> Result<(), String> {
+fn all_shown(env: &mut Env, claims: &[Claim], proofs: &[Proof], memo: Option<&evm_vk_account::Weth9Memo>) -> Result<(), String> {
     let read = |p: &Proof| {
         let mut w = BinWriter::new();
         crate::wire::write_claim_proof(&mut w, p)?;
@@ -4284,7 +4288,7 @@ fn all_shown(env: &mut Env, claims: &[Claim], proofs: &[Proof]) -> Result<(), St
     };
     let proofs = proofs.iter().map(read).collect::<Result<Vec<Proof>, String>>()?;
     env.prepare(claims.iter().zip(&proofs))?;
-    if stripped(&env.world, &env.of, claims, &proofs)?.is_empty() { Ok(()) } else { Err("a signature that nothing shows".into()) }
+    if stripped_in_draft(&env.world, &env.of, claims, &proofs, memo)?.is_empty() { Ok(()) } else { Err("a signature that nothing shows".into()) }
 }
 
 // --- A whole batch ---
@@ -4318,7 +4322,7 @@ impl Assembled {
     /// the others can read. Nobody signs the header of one that cannot, so it is asked before a batch is proposed, and before it is promised.
     pub fn provable(&self, env: &mut Env, public: &PublicPart) -> Result<(), String> {
         self.tape.run().map_err(|e| format!("the ledger refuses it: {e:?}"))?;
-        env.with_tables(public, |env| all_shown(env, self.batch.claims(), &self.proofs))
+        env.with_tables(public, |env| all_shown(env, self.batch.claims(), &self.proofs, None))
     }
 
     /// The chain of the unified log up to this batch: L1's entries that it takes, and then its inputs as the seats seal them ([`batch_seal`]).

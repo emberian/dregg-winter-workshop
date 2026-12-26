@@ -22,6 +22,7 @@ use super::super::evidence::{
     Aside, Chain, Exit, Form, Marks, Proof, SolanaProof, StepChain, Stripped, Verifier, Walked, World, exits_of, ledger_accounts, message_accounts, signers_of, step_account_of,
     step_consent, tx_digest,
 };
+use super::super::evm_vk_account::Weth9Memo;
 use super::super::pq_wallet::{Aggregate, SigClaim};
 use super::super::shielded_amm::hiding::HidingAccounts;
 use super::super::{Account, Backend, Delta, Digest, Key, LegStatement, NATIVE, SvmStatement, solana_key};
@@ -266,10 +267,18 @@ fn check(v: &Verifier<'_>, solana: Option<&Chain>, claim: &Claim, p: &Proof, rig
 /// The signatures the stripped legs of a bundle leave to its aggregate, once every claim is shown. While a proof waits for its check that is not known ([`checked::pending`]): a claim that fails then may fail
 /// for want of what the proof admits, and the ones after it are asked all the same, so that whatever waits is found at once.
 pub fn stripped(world: &World, of: &StepChain, claims: &[Claim], proofs: &[Proof]) -> Result<Vec<SigClaim>, String> {
-    collect_claims(world, of, claims, proofs).map(|(left, _)| left)
+    stripped_in_draft(world, of, claims, proofs, None)
 }
 
-fn collect_claims(world: &World, of: &StepChain, claims: &[Claim], proofs: &[Proof]) -> Result<(Vec<SigClaim>, HidingAccounts), String> {
+/// [`stripped`] with the draft's cache of pure WETH9 slab checks. All claims,
+/// including the surrounding EVM leg, still pass through the normal verifier.
+pub fn stripped_in_draft(
+    world: &World, of: &StepChain, claims: &[Claim], proofs: &[Proof], memo: Option<&Weth9Memo>,
+) -> Result<Vec<SigClaim>, String> {
+    collect_claims(world, of, claims, proofs, memo).map(|(left, _)| left)
+}
+
+fn collect_claims(world: &World, of: &StepChain, claims: &[Claim], proofs: &[Proof], memo: Option<&Weth9Memo>) -> Result<(Vec<SigClaim>, HidingAccounts), String> {
     if claims.len() != proofs.len() {
         return Err(format!("{} proofs of {} claims", proofs.len(), claims.len()));
     }
@@ -283,7 +292,8 @@ fn collect_claims(world: &World, of: &StepChain, claims: &[Claim], proofs: &[Pro
             return Err("a checker of floors of another interface".into());
         }
     }
-    let v = Verifier::of(world, Form::Step(of), Stripped::Collect(Default::default()));
+    let mut v = Verifier::of(world, Form::Step(of), Stripped::Collect(Default::default()));
+    v.weth9 = memo;
     let rights = super::rights::checked(solana, claims, proofs)?;
     for (i, (c, p)) in claims.iter().zip(proofs).enumerate() {
         let shown = match (c, p) {
@@ -317,7 +327,7 @@ pub fn discharge_and_follow(world: &World, of: &StepChain, claims: &[Claim], bun
 }
 
 fn check_bundle(world: &World, of: &StepChain, claims: &[Claim], bundle: &ClaimBundle) -> Result<HidingAccounts, String> {
-    let (left, after) = collect_claims(world, of, claims, &bundle.proofs)?;
+    let (left, after) = collect_claims(world, of, claims, &bundle.proofs, None)?;
     match (&bundle.pq, left.is_empty()) {
         (None, true) => Ok(()),
         (Some(a), false) => a.verify(&world.devices, &left),
