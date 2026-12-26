@@ -1,3 +1,5 @@
+import Std.Data.HashMap.Lemmas
+import Std.Data.HashSet.Lemmas
 import PanZk.Compile.PanCorrect
 import Dsig.Tooth
 
@@ -996,12 +998,106 @@ theorem toCrep_ofCrepExps : ∀ (es : List Crep.Exp) (fs : List FExp),
         subst h
         simp [FExp.toCrep_ofCrep e e' he, toCrep_ofCrepExps es es' hes]
 
-/-- Bounded acyclic call inliner from crepLang into call-free `Proc.Stmt`.
+private abbrev Scope := Std.HashSet Nat
 
-* `fuel`: maximum call-graph depth (decremented on each callee entry; rejects cycles).
-* `fresh`: base slot index for fresh `(rf, rv, temps)` per call site.
-* `bound`: loop unrolling bound. -/
-def inlineCalls (code : List (Name × Crep.Function)) :
+private def expScoped (sc : Scope) : FExp → Bool
+  | .const _ => true
+  | .var i => sc.contains i
+  | .load a | .shift _ a _ => expScoped sc a
+  | .op _ a b | .mul a b | .cmp _ a b => expScoped sc a && expScoped sc b
+
+private def stmtScoped (sc : Scope) : Stmt → Bool
+  | .skip | .brk | .cont | .tick => true
+  | .assign i e => sc.contains i && expScoped sc e
+  | .store a v => expScoped sc a && expScoped sc v
+  | .seq a b => stmtScoped sc a && stmtScoped sc b
+  | .ite c t e => expScoped sc c && stmtScoped sc t && stmtScoped sc e
+  | .while _ c b => expScoped sc c && stmtScoped sc b
+  | .dec v e b => expScoped sc e && stmtScoped (sc.insert v) b
+  | .ret e => expScoped sc e
+
+private theorem expScoped_eq (s : Scope) (sc : List Nat)
+    (hs : ∀ x, s.contains x = sc.contains x) (e : FExp) :
+    expScoped s e = expInScope sc e := by
+  induction e <;> simp_all [expScoped, expInScope]
+
+private theorem stmtScoped_eq (s : Scope) (sc : List Nat)
+    (hs : ∀ x, s.contains x = sc.contains x) (p : Stmt) :
+    stmtScoped s p = stmtInScope sc p := by
+  induction p generalizing s sc with
+  | dec v e b ih =>
+    rw [stmtScoped, stmtInScope, expScoped_eq s sc hs, ih _ (v :: sc)]
+    intro x
+    rw [Std.HashSet.contains_insert, hs, List.contains_cons, BEq.comm (a := v) (b := x)]
+  | seq a b ha hb => rw [stmtScoped, stmtInScope, ha s sc hs, hb s sc hs]
+  | ite c a b ha hb =>
+    rw [stmtScoped, stmtInScope, expScoped_eq s sc hs, ha s sc hs, hb s sc hs]
+  | «while» n c b hb => rw [stmtScoped, stmtInScope, expScoped_eq s sc hs, hb s sc hs]
+  | _ => simp only [stmtScoped, stmtInScope, expScoped_eq s sc hs, hs]
+
+def stmtInScopeFast (sc : List Nat) := stmtScoped (.ofList sc)
+
+@[csimp] theorem stmtInScope_eq_fast : stmtInScope = stmtInScopeFast := by
+  funext sc p
+  exact (stmtScoped_eq _ sc (fun _ => Std.HashSet.contains_ofList) p).symm
+
+/-- Test each variable occurrence against the set of temporary slots once. -/
+private def avoids (temps : Scope) : FExp → Bool
+  | .const _ => true
+  | .var i => !temps.contains i
+  | .load a | .shift _ a _ => avoids temps a
+  | .op _ a b | .mul a b | .cmp _ a b => avoids temps a && avoids temps b
+
+private theorem avoids_iff (ts : List Nat) (e : FExp) :
+    avoids (.ofList ts) e = true ↔ ∀ t ∈ ts, e.usesVar t = false := by
+  induction e <;> simp_all [avoids, FExp.usesVar, Std.HashSet.contains_ofList] <;> grind
+
+private def freshArgs (ts : List Nat) (args : List FExp) :=
+  ts.all (fun t => args.all (fun e => !e.usesVar t))
+
+private def freshArgsFast (ts : List Nat) (args : List FExp) := args.all (avoids (.ofList ts))
+
+@[csimp] private theorem freshArgs_eq_fast : freshArgs = freshArgsFast := by
+  funext ts args
+  rw [Bool.eq_iff_iff]
+  simp only [freshArgs, freshArgsFast, List.all_eq_true, avoids_iff, Bool.not_eq_true']
+  exact ⟨fun h e he t ht => h t ht e he, fun h t ht e he => h e he t ht⟩
+
+private def freshParams (ts ps : List Nat) := ps.all (fun p => !ts.contains p)
+
+private def freshParamsFast (ts ps : List Nat) :=
+  let temps := Std.HashSet.ofList ts
+  ps.all (fun p => !temps.contains p)
+
+@[csimp] private theorem freshParams_eq_fast : freshParams = freshParamsFast := by
+  funext ts ps
+  simp [freshParams, freshParamsFast, Std.HashSet.contains_ofList]
+
+private def uniqueParams (ps : List Nat) := allDistinct ps
+
+private def paramSet (xs : List Nat) : Scope × Bool :=
+  xs.foldr (fun x s => (s.1.insert x, !s.1.contains x && s.2)) (∅, true)
+
+private theorem paramSet_eq (xs : List Nat) :
+    (∀ x, (paramSet xs).1.contains x = xs.contains x) ∧ (paramSet xs).2 = allDistinct xs := by
+  induction xs with
+  | nil => simp [paramSet, allDistinct]
+  | cons x xs ih =>
+    rw [paramSet, List.foldr_cons, ← paramSet.eq_def xs]
+    constructor
+    · intro y
+      rw [Std.HashSet.contains_insert, ih.1, List.contains_cons, BEq.comm (a := x) (b := y)]
+    · simp only [ih.1, ih.2, allDistinct, List.contains_eq_any_beq]
+
+private def uniqueParamsFast (ps : List Nat) := (paramSet ps).2
+
+@[csimp] private theorem uniqueParams_eq_fast : uniqueParams = uniqueParamsFast := by
+  funext ps
+  exact (paramSet_eq ps).2.symm
+
+#assert_std_axioms stmtInScope_eq_fast freshArgs_eq_fast freshParams_eq_fast uniqueParams_eq_fast
+
+private def inlineWith (findFn : Name → Option Crep.Function) :
     Nat → Nat → Nat → Crep.Prog → Option Stmt
   | _, _, _, .Skip => some .skip
   | _, _, _, .Assign i e => (FExp.ofCrep e).map (.assign i)
@@ -1010,19 +1106,19 @@ def inlineCalls (code : List (Name × Crep.Function)) :
     | some a', some v' => some (.store a' v')
     | _, _ => none
   | fuel, fresh, bound, .Seq a b =>
-    match inlineCalls code fuel fresh bound a, inlineCalls code fuel fresh bound b with
+    match inlineWith findFn fuel fresh bound a, inlineWith findFn fuel fresh bound b with
     | some a', some b' => some (.seq a' b')
     | _, _ => none
   | fuel, fresh, bound, .If c t e =>
-    match FExp.ofCrep c, inlineCalls code fuel fresh bound t, inlineCalls code fuel fresh bound e with
+    match FExp.ofCrep c, inlineWith findFn fuel fresh bound t, inlineWith findFn fuel fresh bound e with
     | some c', some t', some e' => some (.ite c' t' e')
     | _, _, _ => none
   | fuel, fresh, bound, .While c b =>
-    match FExp.ofCrep c, inlineCalls code fuel fresh bound b with
+    match FExp.ofCrep c, inlineWith findFn fuel fresh bound b with
     | some c', some b' => some (.while bound c' b')
     | _, _ => none
   | fuel, fresh, bound, .Dec v e b =>
-    match FExp.ofCrep e, inlineCalls code fuel fresh bound b with
+    match FExp.ofCrep e, inlineWith findFn fuel fresh bound b with
     | some e', some b' => some (.dec v e' b')
     | _, _ => none
   | _, _, _, .Return e => (FExp.ofCrep e).map .ret
@@ -1031,13 +1127,13 @@ def inlineCalls (code : List (Name × Crep.Function)) :
   | _, _, _, .Tick => some .tick
   | 0, _, _, .Call _ _ _ => none
   | fuel + 1, fresh, bound, .Call none f args =>
-    match ofCrepExps args, lookup f code with
+    match ofCrepExps args, findFn f with
     | some args', some fn =>
       let temps := genList fresh args'.length
-      if allDistinct fn.params && (fn.params.length == args'.length) &&
-         fn.params.all (fun p => !temps.contains p) &&
-         temps.all (fun t => args'.all (fun e => !e.usesVar t)) then
-        match inlineCalls code fuel (fresh + args'.length) bound fn.body with
+      if uniqueParams fn.params && (fn.params.length == args'.length) &&
+         freshParams temps fn.params &&
+         freshArgs temps args' then
+        match inlineWith findFn fuel (fresh + args'.length) bound fn.body with
         | some cb =>
           if !cb.brks && stmtInScope fn.params cb then
             some (bindDecs (temps.zip args')
@@ -1049,20 +1145,20 @@ def inlineCalls (code : List (Name × Crep.Function)) :
       else none
     | _, _ => none
   | fuel + 1, fresh, bound, .Call (some (rt, cont, none)) f args =>
-    match ofCrepExps args, lookup f code with
+    match ofCrepExps args, findFn f with
     | some args', some fn =>
       let rf := fresh
       let rv := fresh + 1
       let temps := genList (fresh + 2) args'.length
       let targetOk := rt.elim true (fun target => target != rf && target != rv && !temps.contains target)
-      if allDistinct fn.params && (fn.params.length == args'.length) &&
+      if uniqueParams fn.params && (fn.params.length == args'.length) &&
          targetOk &&
          !fn.params.contains rf && !fn.params.contains rv &&
-         fn.params.all (fun p => !temps.contains p) &&
+         freshParams temps fn.params &&
          args'.all (fun e => !e.usesVar rf && !e.usesVar rv) &&
-         temps.all (fun t => args'.all (fun e => !e.usesVar t)) then
-        match inlineCalls code fuel (fresh + 2 + args'.length) bound fn.body,
-              inlineCalls code (fuel + 1) fresh bound cont with
+         freshArgs temps args' then
+        match inlineWith findFn fuel (fresh + 2 + args'.length) bound fn.body,
+              inlineWith findFn (fuel + 1) fresh bound cont with
         | some cb, some cont' =>
           if !cb.brks && !cb.usesVar rf && !cb.usesVar rv && stmtInScope fn.params cb then
             let callCore :=
@@ -1082,6 +1178,38 @@ def inlineCalls (code : List (Name × Crep.Function)) :
     | _, _ => none
   | _, _, _, _ => none
 
+/-- Bounded acyclic call inliner from crepLang into call-free `Proc.Stmt`.
+
+* `fuel`: maximum call-graph depth (decremented on each callee entry; rejects cycles).
+* `fresh`: base slot index for fresh `(rf, rv, temps)` per call site.
+* `bound`: loop unrolling bound. -/
+def inlineCalls (code : List (Name × Crep.Function)) : Nat → Nat → Nat → Crep.Prog → Option Stmt :=
+  inlineWith (fun f => lookup f code)
+
+/-- Insert from the right so that shadowed entries never replace the first
+binding. Every recursive call and continuation shares the same index. -/
+private def functionIndex (code : List (Name × Crep.Function)) : Std.HashMap Name Crep.Function :=
+  code.foldr (fun kv m => m.insert kv.1 kv.2) ∅
+
+private theorem functionIndex_eq (code : List (Name × Crep.Function)) (f : Name) :
+    (functionIndex code)[f]? = lookup f code := by
+  induction code with
+  | nil => simp [functionIndex, lookup]
+  | cons kv code ih =>
+    obtain ⟨n, fn⟩ := kv
+    rw [functionIndex, List.foldr_cons, ← functionIndex.eq_def code]
+    simp [Std.HashMap.getElem?_insert, ih, lookup, BEq.comm]
+
+def inlineCallsFast (code : List (Name × Crep.Function)) :=
+  let functions := functionIndex code
+  inlineWith (fun f => functions[f]?)
+
+@[csimp] theorem inlineCalls_eq_fast : inlineCalls = inlineCallsFast := by
+  funext code
+  simp only [inlineCalls, inlineCallsFast, functionIndex_eq]
+
+#assert_std_axioms inlineCalls_eq_fast
+
 theorem inlineCalls_boundsWord (code : List (Name × Crep.Function)) (bound : Nat)
     (hb : bound < 2 ^ 64) :
     ∀ (fuel fresh : Nat) (p : Crep.Prog) (stmt : Stmt),
@@ -1089,37 +1217,37 @@ theorem inlineCalls_boundsWord (code : List (Name × Crep.Function)) (bound : Na
   intro fuel fresh p stmt h
   cases hp : p with
   | Skip | Break | Continue | Tick =>
-    rw [hp] at h; simp only [inlineCalls, Option.some.injEq] at h; subst h; trivial
+    rw [hp] at h; simp only [inlineCalls, inlineWith, Option.some.injEq] at h; subst h; trivial
   | Assign _ _ | Return _ =>
-    rw [hp] at h; simp only [inlineCalls, Option.map_eq_some_iff] at h
+    rw [hp] at h; simp only [inlineCalls, inlineWith, Option.map_eq_some_iff] at h
     obtain ⟨_, _, rfl⟩ := h; trivial
   | Store a v =>
-    rw [hp] at h; simp only [inlineCalls] at h
+    rw [hp] at h; simp only [inlineCalls, inlineWith] at h
     cases ha : FExp.ofCrep a <;> cases hv : FExp.ofCrep v <;> simp [ha, hv] at h
     subst h; trivial
   | Seq a b =>
-    rw [hp] at h; simp only [inlineCalls] at h
-    cases ha : inlineCalls code fuel fresh bound a <;>
-      cases hb' : inlineCalls code fuel fresh bound b <;> simp [ha, hb'] at h
+    rw [hp] at h; simp only [inlineCalls, inlineWith] at h
+    cases ha : inlineWith (fun f => lookup f code) fuel fresh bound a <;>
+      cases hb' : inlineWith (fun f => lookup f code) fuel fresh bound b <;> simp [ha, hb'] at h
     subst h
     exact ⟨inlineCalls_boundsWord code bound hb fuel fresh a _ ha,
       inlineCalls_boundsWord code bound hb fuel fresh b _ hb'⟩
   | If c t e =>
-    rw [hp] at h; simp only [inlineCalls] at h
-    cases hc : FExp.ofCrep c <;> cases ht : inlineCalls code fuel fresh bound t <;>
-      cases he : inlineCalls code fuel fresh bound e <;> simp [hc, ht, he] at h
+    rw [hp] at h; simp only [inlineCalls, inlineWith] at h
+    cases hc : FExp.ofCrep c <;> cases ht : inlineWith (fun f => lookup f code) fuel fresh bound t <;>
+      cases he : inlineWith (fun f => lookup f code) fuel fresh bound e <;> simp [hc, ht, he] at h
     subst h
     exact ⟨inlineCalls_boundsWord code bound hb fuel fresh t _ ht,
       inlineCalls_boundsWord code bound hb fuel fresh e _ he⟩
   | While c b =>
-    rw [hp] at h; simp only [inlineCalls] at h
-    cases hc : FExp.ofCrep c <;> cases hbr : inlineCalls code fuel fresh bound b <;>
+    rw [hp] at h; simp only [inlineCalls, inlineWith] at h
+    cases hc : FExp.ofCrep c <;> cases hbr : inlineWith (fun f => lookup f code) fuel fresh bound b <;>
       simp [hc, hbr] at h
     subst h
     exact ⟨hb, inlineCalls_boundsWord code bound hb fuel fresh b _ hbr⟩
   | Dec v e b =>
-    rw [hp] at h; simp only [inlineCalls] at h
-    cases he : FExp.ofCrep e <;> cases hbr : inlineCalls code fuel fresh bound b <;>
+    rw [hp] at h; simp only [inlineCalls, inlineWith] at h
+    cases he : FExp.ofCrep e <;> cases hbr : inlineWith (fun f => lookup f code) fuel fresh bound b <;>
       simp [he, hbr] at h
     subst h
     have hbw := inlineCalls_boundsWord code bound hb fuel fresh b _ hbr
@@ -1127,12 +1255,12 @@ theorem inlineCalls_boundsWord (code : List (Name × Crep.Function)) (bound : Na
   | Call rp f args =>
     rw [hp] at h
     cases hfl : fuel with
-    | zero => rw [hfl] at h; simp [inlineCalls] at h
+    | zero => rw [hfl] at h; simp [inlineCalls, inlineWith] at h
     | succ fuel' =>
       rw [hfl] at h
       cases rp with
       | none =>
-        simp only [inlineCalls] at h
+        simp only [inlineCalls, inlineWith] at h
         cases hargs : ofCrepExps args with
         | none => simp [hargs] at h
         | some args' =>
@@ -1141,7 +1269,7 @@ theorem inlineCalls_boundsWord (code : List (Name × Crep.Function)) (bound : Na
           | some fn =>
             simp only [hargs, hfn] at h
             split at h
-            · cases hcb : inlineCalls code fuel' (fresh + args'.length) bound fn.body with
+            · cases hcb : inlineWith (fun f => lookup f code) fuel' (fresh + args'.length) bound fn.body with
               | none => simp [hcb] at h
               | some cb =>
                 simp only [hcb] at h
@@ -1155,9 +1283,9 @@ theorem inlineCalls_boundsWord (code : List (Name × Crep.Function)) (bound : Na
       | some rp =>
         obtain ⟨rt, cont, hdl⟩ := rp
         cases hdl with
-        | some _ => simp [inlineCalls] at h
+        | some _ => simp [inlineCalls, inlineWith] at h
         | none =>
-          unfold inlineCalls at h
+          unfold inlineCalls inlineWith at h
           cases hargs : ofCrepExps args with
           | none => simp [hargs] at h
           | some args' =>
@@ -1166,10 +1294,10 @@ theorem inlineCalls_boundsWord (code : List (Name × Crep.Function)) (bound : Na
             | some fn =>
               simp only [hargs, hfn] at h
               split at h
-              · cases hcb : inlineCalls code fuel' (fresh + 2 + args'.length) bound fn.body with
+              · cases hcb : inlineWith (fun f => lookup f code) fuel' (fresh + 2 + args'.length) bound fn.body with
                 | none => simp [hcb] at h
                 | some cb =>
-                  cases hcont : inlineCalls code (fuel' + 1) fresh bound cont with
+                  cases hcont : inlineWith (fun f => lookup f code) (fuel' + 1) fresh bound cont with
                   | none => simp [hcb, hcont] at h
                   | some cont' =>
                     simp only [hcb, hcont] at h
@@ -1185,7 +1313,7 @@ theorem inlineCalls_boundsWord (code : List (Name × Crep.Function)) (bound : Na
                     · cases h
               · cases h
   | Store32 _ _ | StoreByte _ _ | StoreGlob _ _ | ExtCall _ _ _ _ _ | Raise _ | ShMem _ _ _ =>
-    rw [hp] at h; cases fuel <;> simp [inlineCalls] at h
+    rw [hp] at h; cases fuel <;> simp [inlineCalls, inlineWith] at h
 termination_by fuel fresh p _ _ => (fuel, sizeOf p)
 decreasing_by
   all_goals
@@ -1383,50 +1511,50 @@ theorem inlineCalls_sound (L : Layout) (code : List (Name × Crep.Function)) (bo
   intro fuel fresh p stmt scope s cs hin hwf hs hrun hrel hcode hok
   cases hp : p with
   | Skip =>
-    rw [hp] at hin; simp only [inlineCalls, Option.some.injEq] at hin; subst hin
+    rw [hp] at hin; simp only [inlineCalls, inlineWith, Option.some.injEq] at hin; subst hin
     rw [evaluate_skip]
     exact ⟨cs, by simp [exec, result_of_run hrun],
       Post.of_run (flags_of_run hrun).1 (SameAmbient.refl cs) hrel rfl⟩
   | Break =>
-    rw [hp] at hin; simp only [inlineCalls, Option.some.injEq] at hin; subst hin
+    rw [hp] at hin; simp only [inlineCalls, inlineWith, Option.some.injEq] at hin; subst hin
     rw [evaluate_break, exec_brk_run L s hrun]
     exact ⟨cs, by simp [St.result, (flags_of_run hrun).1],
       Post.of_run (flags_of_run hrun).1 (SameAmbient.refl cs) hrel rfl⟩
   | Continue =>
-    rw [hp] at hin; simp only [inlineCalls, Option.some.injEq] at hin; subst hin
+    rw [hp] at hin; simp only [inlineCalls, inlineWith, Option.some.injEq] at hin; subst hin
     rw [evaluate_continue, exec_cont_run L s hrun]
     exact ⟨cs, by simp [St.result, (flags_of_run hrun).1, (flags_of_run hrun).2.1],
       Post.of_run (flags_of_run hrun).1 (SameAmbient.refl cs) hrel rfl⟩
   | Tick =>
-    rw [hp] at hin; simp only [inlineCalls, Option.some.injEq] at hin; subst hin
+    rw [hp] at hin; simp only [inlineCalls, inlineWith, Option.some.injEq] at hin; subst hin
     obtain ⟨cs', hev, hp'⟩ := exec_soundAt L .tick scope hwf s cs hs hrun hrel hok
     exact ⟨cs', hev, hp'.mono_ns (fun h => h.elim)⟩
   | Assign i e =>
-    rw [hp] at hin; simp only [inlineCalls, Option.map_eq_some_iff] at hin
+    rw [hp] at hin; simp only [inlineCalls, inlineWith, Option.map_eq_some_iff] at hin
     obtain ⟨e', he', rfl⟩ := hin
     have heq := FExp.toCrep_ofCrep e e' he'
     rw [← heq]
     obtain ⟨cs', hev, hp'⟩ := exec_soundAt L (.assign i e') scope hwf s cs hs hrun hrel hok
     exact ⟨cs', hev, hp'.mono_ns (fun h => h.elim)⟩
   | Store a v =>
-    rw [hp] at hin; simp only [inlineCalls] at hin
+    rw [hp] at hin; simp only [inlineCalls, inlineWith] at hin
     cases ha : FExp.ofCrep a <;> cases hv : FExp.ofCrep v <;> simp [ha, hv] at hin
     subst hin
     rw [← FExp.toCrep_ofCrep a _ ha, ← FExp.toCrep_ofCrep v _ hv]
     obtain ⟨cs', hev, hp'⟩ := exec_soundAt L (.store _ _) scope hwf s cs hs hrun hrel hok
     exact ⟨cs', hev, hp'.mono_ns (fun h => h.elim)⟩
   | Return e =>
-    rw [hp] at hin; simp only [inlineCalls, Option.map_eq_some_iff] at hin
+    rw [hp] at hin; simp only [inlineCalls, inlineWith, Option.map_eq_some_iff] at hin
     obtain ⟨e', he', rfl⟩ := hin
     rw [← FExp.toCrep_ofCrep e e' he']
     obtain ⟨cs', hev, hp'⟩ := exec_soundAt L (.ret e') scope hwf s cs hs hrun hrel hok
     exact ⟨cs', hev, hp'.mono_ns (fun h => h.elim)⟩
   | Seq a b =>
-    rw [hp] at hin; simp only [inlineCalls] at hin
-    cases ha : inlineCalls code fuel fresh bound a with
+    rw [hp] at hin; simp only [inlineCalls, inlineWith] at hin
+    cases ha : inlineWith (fun f => lookup f code) fuel fresh bound a with
     | none => simp [ha] at hin
     | some a' =>
-      cases hb : inlineCalls code fuel fresh bound b with
+      cases hb : inlineWith (fun f => lookup f code) fuel fresh bound b with
       | none => simp [ha, hb] at hin
       | some b' =>
         simp only [ha, hb, Option.some.injEq] at hin; subst hin
@@ -1456,14 +1584,14 @@ theorem inlineCalls_sound (L : Layout) (code : List (Name × Crep.Function)) (bo
             (pa.rel hnr).1 (pa.1.2.2.2.2.2.1.trans hcode) hok
           exact ⟨cs2, eb, pb.rebase pa.1 (pa.rel hnr).2⟩
   | If c t e =>
-    rw [hp] at hin; simp only [inlineCalls] at hin
+    rw [hp] at hin; simp only [inlineCalls, inlineWith] at hin
     cases hc : FExp.ofCrep c with
     | none => simp [hc] at hin
     | some c' =>
-      cases ht : inlineCalls code fuel fresh bound t with
+      cases ht : inlineWith (fun f => lookup f code) fuel fresh bound t with
       | none => simp [hc, ht] at hin
       | some t' =>
-        cases he : inlineCalls code fuel fresh bound e with
+        cases he : inlineWith (fun f => lookup f code) fuel fresh bound e with
         | none => simp [hc, ht, he] at hin
         | some e' =>
           simp only [hc, ht, he, Option.some.injEq] at hin; subst hin
@@ -1483,11 +1611,11 @@ theorem inlineCalls_sound (L : Layout) (code : List (Name × Crep.Function)) (bo
             simp only [hev, hnz, ↓reduceIte]
             exact inlineCalls_sound L code bound fuel fresh t t' scope _ cs ht hwf.2.1 hs hrun hrel hcode hok
   | While c b =>
-    rw [hp] at hin; simp only [inlineCalls] at hin
+    rw [hp] at hin; simp only [inlineCalls, inlineWith] at hin
     cases hc : FExp.ofCrep c with
     | none => simp [hc] at hin
     | some c' =>
-      cases hb : inlineCalls code fuel fresh bound b with
+      cases hb : inlineWith (fun f => lookup f code) fuel fresh bound b with
       | none => simp [hc, hb] at hin
       | some b' =>
         simp only [hc, hb, Option.some.injEq] at hin; subst hin
@@ -1498,11 +1626,11 @@ theorem inlineCalls_sound (L : Layout) (code : List (Name × Crep.Function)) (bo
               hcode' hok')
           bound s cs hs hrun hrel hcode hok
   | Dec v e b =>
-    rw [hp] at hin; simp only [inlineCalls] at hin
+    rw [hp] at hin; simp only [inlineCalls, inlineWith] at hin
     cases he : FExp.ofCrep e with
     | none => simp [he] at hin
     | some e' =>
-      cases hb : inlineCalls code fuel fresh bound b with
+      cases hb : inlineWith (fun f => lookup f code) fuel fresh bound b with
       | none => simp [he, hb] at hin
       | some b' =>
         simp only [he, hb, Option.some.injEq] at hin; subst hin
@@ -1598,12 +1726,12 @@ theorem inlineCalls_sound (L : Layout) (code : List (Name × Crep.Function)) (bo
   | Call rp f args =>
     rw [hp] at hin
     cases hfl : fuel with
-    | zero => rw [hfl] at hin; simp [inlineCalls] at hin
+    | zero => rw [hfl] at hin; simp [inlineCalls, inlineWith] at hin
     | succ fuel' =>
       rw [hfl] at hin
       cases rp with
       | none =>
-        simp only [inlineCalls] at hin
+        simp only [inlineCalls, inlineWith] at hin
         cases hargs : ofCrepExps args with
         | none => simp [hargs] at hin
         | some args' =>
@@ -1613,14 +1741,14 @@ theorem inlineCalls_sound (L : Layout) (code : List (Name × Crep.Function)) (bo
             simp only [hargs, hfn] at hin
             split at hin
             · rename_i hcond
-              cases hcb : inlineCalls code fuel' (fresh + args'.length) bound fn.body with
+              cases hcb : inlineWith (fun f => lookup f code) fuel' (fresh + args'.length) bound fn.body with
               | none => simp [hcb] at hin
               | some cb =>
                 simp only [hcb] at hin
                 split at hin
                 · rename_i hcbOk
                   simp only [Option.some.injEq] at hin; subst hin
-                  simp only [Bool.and_eq_true, beq_iff_eq, List.all_eq_true, Bool.not_eq_true'] at hcond hcbOk
+                  simp only [uniqueParams, freshArgs, freshParams, Bool.and_eq_true, beq_iff_eq, List.all_eq_true, Bool.not_eq_true'] at hcond hcbOk
                   obtain ⟨⟨⟨hdist, hplen⟩, hpdisj⟩, hargdisj⟩ := hcond
                   obtain ⟨hbrks, hcbScope⟩ := hcbOk
                   have hpnd : fn.params.Nodup := (allDistinct_iff_nodup _).mp hdist
@@ -1719,9 +1847,9 @@ theorem inlineCalls_sound (L : Layout) (code : List (Name × Crep.Function)) (bo
       | some rp =>
         obtain ⟨rt, cont, hdl⟩ := rp
         cases hdl with
-        | some _ => simp [inlineCalls] at hin
+        | some _ => simp [inlineCalls, inlineWith] at hin
         | none =>
-          unfold inlineCalls at hin
+          unfold inlineCalls inlineWith at hin
           cases hargs : ofCrepExps args with
           | none => simp [hargs] at hin
           | some args' =>
@@ -1731,10 +1859,10 @@ theorem inlineCalls_sound (L : Layout) (code : List (Name × Crep.Function)) (bo
               simp only [hargs, hfn] at hin
               split at hin
               · rename_i hcond
-                cases hcb : inlineCalls code fuel' (fresh + 2 + args'.length) bound fn.body with
+                cases hcb : inlineWith (fun f => lookup f code) fuel' (fresh + 2 + args'.length) bound fn.body with
                 | none => simp [hcb] at hin
                 | some cb =>
-                  cases hcont : inlineCalls code (fuel' + 1) fresh bound cont with
+                  cases hcont : inlineWith (fun f => lookup f code) (fuel' + 1) fresh bound cont with
                   | none => simp [hcb, hcont] at hin
                   | some cont' =>
                     simp only [hcb, hcont] at hin
@@ -1742,7 +1870,7 @@ theorem inlineCalls_sound (L : Layout) (code : List (Name × Crep.Function)) (bo
                     · rename_i hcbOk
                       simp only [Option.some.injEq] at hin; subst hin
                       -- Extract all side conditions
-                      simp only [Bool.and_eq_true, beq_iff_eq, List.all_eq_true, Bool.not_eq_true'] at hcond hcbOk
+                      simp only [uniqueParams, freshArgs, freshParams, Bool.and_eq_true, beq_iff_eq, List.all_eq_true, Bool.not_eq_true'] at hcond hcbOk
                       obtain ⟨⟨⟨⟨⟨⟨⟨hdist, hplen⟩, htok⟩, hrf_np⟩, hrv_np⟩, hpdisj⟩, harg_rfrv⟩, hargdisj⟩ := hcond
                       obtain ⟨⟨⟨hbrks, hcb_rf⟩, hcb_rv⟩, hcbScope⟩ := hcbOk
                       have hpnd : fn.params.Nodup := (allDistinct_iff_nodup _).mp hdist
@@ -2057,7 +2185,7 @@ theorem inlineCalls_sound (L : Layout) (code : List (Name × Crep.Function)) (bo
                     · cases hin
               · cases hin
   | Store32 _ _ | StoreByte _ _ | StoreGlob _ _ | ExtCall _ _ _ _ _ | Raise _ | ShMem _ _ _ =>
-    rw [hp] at hin; cases fuel <;> simp [inlineCalls] at hin
+    rw [hp] at hin; cases fuel <;> simp [inlineCalls, inlineWith] at hin
 termination_by fuel fresh p _ _ _ _ _ _ _ _ _ _ _ => (fuel, sizeOf p)
 decreasing_by
   all_goals
@@ -2221,7 +2349,7 @@ theorem multiFn_example :
                   (.seq (.ret (.op .Add (.var 0) (.var 1)))
                     (.while 0 (.const 1) .skip))))))) := by
     rw [panEntryInline, hcrepCode]
-    simp [lookup, inlineCalls, ofCrepExps, FExp.ofCrep, genList, List.range_succ, allDistinct,
+    simp [lookup, inlineCalls, inlineWith, uniqueParams, freshParams, freshArgs, ofCrepExps, FExp.ofCrep, genList, List.range_succ, allDistinct,
       Stmt.brks, Stmt.usesVar, FExp.usesVar, stmtInScope, expInScope, bindDecs, captureRet]
   refine ⟨_, hcode, by decide, by decide⟩
 
