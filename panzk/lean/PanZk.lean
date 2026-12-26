@@ -522,3 +522,6 @@ import PanZk.Zkvm.FlowShareCheck
 import PanZk.Zkvm.NoStarvationClearing
 import PanZk.Zkvm.AutopoieticVenue
 import PanZk.ZkLean.AgileVerifierShards
+import PanZk.Zkvm.ScoringDealer
+import PanZk.Zkvm.CanonicalMarkets
+import PanZk.Zkvm.FinancialNonGriefdomCapstone
