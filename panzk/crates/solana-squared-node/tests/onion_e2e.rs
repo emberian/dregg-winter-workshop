@@ -183,6 +183,25 @@ async fn a_wallet_asks_a_sequencer_through_two_relays() {
         };
         assert_eq!(answer_len(network), 4 + (512 << 10) + 28);
 
+        // Fresh streams from this egress still share the front's limits.
+        for (target, body, status) in [
+            ("/metrics", None, 404),
+            ("/rpc", Some(json!({ "method": "get_desk_state" })), 404),
+            ("/submit", Some(json!({ "kind": "agent_create", "brain": "01" })), 400),
+            ("/submit", Some(json!({ "kind": "change_key", "then": { "kind": "agent_move", "what": { "brain": "01" } } })), 400),
+            ("/improve", Some(json!({ "kind": "transfer_or_exit" })), 400),
+            ("/ggm/ticket?owner=00", None, 400),
+            ("/health", Some(json!({})), 404),
+        ] {
+            assert_eq!(through(&wallet, target, body.as_ref()).unwrap().0, status, "{target}");
+        }
+        let ask = json!({});
+        for _ in 0..solana_squared_node::front::Limits::default().faucet {
+            assert_eq!(through(&wallet, "/faucet", Some(&ask)).unwrap().0, 400);
+        }
+        assert_eq!(http(&local, "/faucet", Some(&ask)).0, 429);
+        assert_eq!(http(&local, "/health", None).0, 200);
+
         // A node with another key does not get the request opened.
         let stranger = WorkerKeypair::from_seed(&[9; 32]);
         let other = OnionClient::new(OnionRoute { node_key_hex: public_hex(&stranger.public), ..route.clone() }).unwrap();
@@ -213,4 +232,42 @@ async fn a_gateway_listens_on_its_own_machine_only() {
     assert!(relay(vec![], &[]).is_err() && relay(vec!["b:1".into()], &["00".into()]).is_err());
     let everywhere = tokio::net::TcpListener::bind("0.0.0.0:0").await.unwrap();
     assert!(run_gateway(everywhere, OnionClient::new(route).unwrap()).await.is_err());
+}
+
+/// An outside member has no public front. A verified sender may use the peer
+/// body allowance even when it shares a host with an unsigned reader.
+#[tokio::test(flavor = "multi_thread")]
+async fn outside_member_checks_headers_and_streamed_bodies() {
+    use solana_squared_node::wire::{PeerId, WireMsg};
+    use solana_squared_node::{config::load_ed25519_signing_key, peers};
+    let dir = tempfile::tempdir().unwrap();
+    let made = generate_cluster_configs(&KeygenOptions { max_seqs: 2, max_rounds: 1, ticket_bits: 1, ..KeygenOptions::new(dir.path().join("net")) }).unwrap();
+    let cfg = RoleConfig { bind_addr: "127.0.0.1:0".into(), auth_token: None, outside: true, ..RoleConfig::load(&made.committee[0]).unwrap() };
+    let vault = made.manifest.vault_address().unwrap();
+    let key = load_ed25519_signing_key(made.keys_dir.join("committee-1.ed25519.key")).unwrap();
+    let node = spawn_daemon_with_shutdown(cfg, made.manifest).await.unwrap();
+    let at = node.addr;
+    tokio::task::spawn_blocking(move || {
+        let status = |head: &str| {
+            let mut c = TcpStream::connect(at).unwrap();
+            c.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+            c.write_all(head.as_bytes()).unwrap();
+            let mut b = [0; 12];
+            c.read_exact(&mut b).unwrap();
+            String::from_utf8_lossy(&b[9..]).into_owned()
+        };
+        assert_eq!(status("GET /ws HTTP/1.1\r\nHost: x\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n"), "404");
+        for path in ["/peer", "/health"] {
+            assert_eq!(status(&format!("POST {path} HTTP/1.1\r\nHost: x\r\nContent-Length: 1025\r\n\r\n")), "413");
+        }
+        let head = "POST /peer HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\n";
+        assert_eq!(status(&format!("{head}Transfer-Encoding: chunked\r\n\r\n401\r\n{}\r\n0\r\n\r\n", " ".repeat(1025))), "413");
+        let from = PeerId::Committee(1);
+        let msg = json!({ "from": from, "msg": WireMsg::FetchStatePart { seq: u64::MAX, part: u64::MAX } }).to_string();
+        assert_eq!(status(&format!("{head}Content-Length: {}\r\n\r\n{msg}", msg.len())), "200");
+        let body = msg + &" ".repeat(1024);
+        let auth = peers::sign(&key, &vault, from, PeerId::Committee(0), body.as_bytes());
+        assert_eq!(status(&format!("{head}Authorization: {auth}\r\nContent-Length: {}\r\n\r\n{body}", body.len())), "200");
+    }).await.unwrap();
+    node.shutdown().await;
 }

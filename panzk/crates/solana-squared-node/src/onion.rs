@@ -426,7 +426,7 @@ impl Listener {
         let (key, id, stamp, req) = tokio::time::timeout(READ_TIMEOUT, read).await.ok()??;
         let fresh = self.seen.lock().expect("no holder panics").admit(id, stamp, now());
         let answer = match fresh {
-            Ok(()) => self.server.answer_onion(req).await,
+            Ok(()) => self.server.answer_onion(conn.peer_addr().ok()?.ip(), req).await,
             Err(why) => refuse(StatusCode::CONFLICT, why),
         };
         let status = answer.status().as_u16();

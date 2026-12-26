@@ -5,7 +5,7 @@
 //! checked. Prover attribution is committed on this thread. Messages go by one ordered queue a peer, L1 transactions and
 //! observations by one L1 thread (so a snapshot is never older than the one before it), proofs by one prover thread. Proofs that others sent are
 //! checked by threads of their own ([`panzk_zkvm::checked`]), each once: what they are in waits for that, and votes and ticks do not. How much one address
-//! may have in line is the front's to say ([`crate::front`]).
+//! may have in line is counted at the front ([`crate::front`]) or, for a member outside, here at its socket.
 //!
 //! **Peers.** A message is a `POST /peer` of `{"from": PeerId, "msg": WireMsg}`. What the receiver's state machine answers its sender
 //! at once goes back in the response, and the sender takes it as a message of that peer. So a peer that nobody can connect to, such
@@ -25,7 +25,7 @@
 
 use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::convert::Infallible;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc as std_mpsc;
 use std::sync::{Arc, Mutex, RwLock};
@@ -59,7 +59,7 @@ use crate::l1::{L1Action, L1Adapter as _, SolanaRpcL1Client};
 use crate::names_desk::{Desk, No, private};
 use crate::rehearse::amid::Part;
 use crate::studio_desk::{Proofs, is_process};
-use crate::peers;
+use crate::{front, peers};
 use crate::prove::{self, Asker, Lease, Outsiders};
 use crate::prover_market::Event;
 use crate::seats::{Holder, Sitting};
@@ -980,6 +980,7 @@ pub(crate) struct Server {
     known: Known,
     /// The signed messages it took.
     heard: Mutex<peers::Heard>,
+    door: MemberDoor,
     provers: Outsiders,
     profile: String,
     /// Who takes what a gateway passes on: the first that answers.
@@ -1004,6 +1005,7 @@ pub(crate) struct Server {
     studio: watch::Receiver<Arc<panzk_zkvm::solana_squared::collection::Book>>,
     credentials: Option<Arc<crate::credentials::Desk>>,
     solana: Arc<L1Desk>,
+    relay: crate::front::RelayLimits,
 }
 
 pub(crate) fn reply_bytes(status: StatusCode, body: Bytes, any_origin: bool) -> Reply {
@@ -1830,12 +1832,17 @@ impl Server {
     }
 
     /// The answer to a request that came through relays ([`crate::onion`]).
-    pub(crate) async fn answer_onion(&self, r: crate::onion::OnionRequest) -> Reply {
+    pub(crate) async fn answer_onion(&self, egress: std::net::IpAddr, r: crate::onion::OnionRequest) -> Reply {
         let method = if r.post { Method::POST } else { Method::GET };
-        let (path, q) = r.target.split_once('?').map_or((r.target.as_str(), None), |(p, q)| (p, Some(q)));
-        if path == "/peer" || path.starts_with("/names/v2") {
-            return refuse(StatusCode::NOT_FOUND, "not available through a relay");
+        if self.outside {
+            return refuse(StatusCode::NOT_FOUND, "a member outside serves no wallets");
         }
+        let admitted = match self.relay.admit(egress, &r) {
+            Ok(a) => a,
+            Err(e) => return e,
+        };
+        let target = admitted.target.as_str();
+        let (path, q) = target.split_once('?').map_or((target, None), |(p, q)| (p, Some(q)));
         // Others ask Solana themselves, or the faucet by the front, which counts by address.
         if r.post && path == "/solana" {
             let (desk, body) = (self.solana.clone(), r.body);
@@ -1848,7 +1855,7 @@ impl Server {
         self.route(&method, path, q, r.body, None).await
     }
 
-    async fn serve(&self, mut req: Request<Incoming>) -> Reply {
+    async fn serve(&self, socket: Arc<Socket>, mut req: Request<Incoming>) -> Reply {
         let path = req.uri().path().to_string();
         if req.method() == Method::OPTIONS {
             return reply(StatusCode::NO_CONTENT, Vec::new(), path != "/peer");
@@ -1857,12 +1864,12 @@ impl Server {
             && (self.local_names.is_none() || !self.authorized(req.headers())) {
             return refuse(StatusCode::NOT_FOUND, "no such endpoint");
         }
-        if path == "/ws" && req.method() == Method::GET {
-            return websocket(&mut req, self.ws.subscribe(), self.stop.clone(), ());
-        }
         // Its address is everybody's, and it serves no wallets.
         if self.outside && path != "/peer" && !matches!(path.as_str(), "/health" | "/ready" | "/status") {
             return refuse(StatusCode::NOT_FOUND, "this is the node of a member of the committee: the network's front serves wallets");
+        }
+        if path == "/ws" && req.method() == Method::GET {
+            return websocket(&mut req, self.ws.subscribe(), self.stop.clone(), socket);
         }
         // Before its body is read.
         let speaker = match (path == "/peer" && req.method() == Method::POST).then(|| self.speaker(req.headers())).transpose() {
@@ -1880,7 +1887,17 @@ impl Server {
         } else {
             None
         };
-        let most = if path == "/peer" || prover {
+        let most = if self.outside {
+            // Only a verified signature can move the connection to a seat's own allowance.
+            let peer = match &speaker {
+                Some(Speaker::Signed(s)) => Some(s.from),
+                _ => None,
+            };
+            match self.door.admit(&socket, peer) {
+                Ok(most) => most,
+                Err(why) => return refuse(StatusCode::TOO_MANY_REQUESTS, why),
+            }
+        } else if path == "/peer" || prover {
             MAX_PEER_BODY
         } else if let Some(sub) = path.strip_prefix("/names/v2/") {
             match sub.split('/').next() {
@@ -1918,6 +1935,49 @@ impl Server {
             Some(by) => self.proved(by, &body).await,
             None => self.route(&parts.method, &path, parts.uri.query(), body, admission).await,
         }
+    }
+}
+
+/// Before the headers, count by address. Then count signed requests by their authenticated
+/// seat, and unsigned ones separately by address. A stalled body or reply occupies its
+/// place until the socket closes. Outside serves one request per connection.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum Source {
+    Header(IpAddr),
+    Public(IpAddr),
+    Seat(PeerId),
+}
+
+struct Socket {
+    _room: tokio::sync::OwnedSemaphorePermit,
+    who: IpAddr,
+    place: Mutex<Option<front::Connection<Source>>>,
+}
+
+#[derive(Default)]
+struct MemberDoor {
+    connected: front::Connected<Source>,
+    public: Mutex<front::Known>,
+}
+
+/// Open questions (`peers::is_open`) fit even with full-width numbers and the JSON envelope.
+const QUESTION: usize = 1024;
+/// A peer sends in order, with room for concurrent retries and catch-up.
+const PER_SEAT: usize = 4;
+
+impl MemberDoor {
+    fn admit(&self, socket: &Socket, peer: Option<PeerId>) -> Result<usize, &'static str> {
+        let (source, count, bytes) = match peer {
+            Some(id) => (Source::Seat(id), PER_SEAT, MAX_PEER_BODY),
+            None => (Source::Public(socket.who), front::CONNECTIONS, QUESTION),
+        };
+        let place = self.connected.one(source, count).ok_or("too many connections at once")?;
+        if peer.is_none() {
+            let mut public = self.public.lock().unwrap_or_else(|e| e.into_inner());
+            public.admit(&front::Limits::default(), socket.who, front::What::Look, Instant::now())?;
+        }
+        *socket.place.lock().unwrap_or_else(|e| e.into_inner()) = Some(place);
+        Ok(bytes)
     }
 }
 
@@ -2003,27 +2063,32 @@ async fn accept_loop(listener: TcpListener, server: Arc<Server>, mut stop: watch
     let mut open = JoinSet::new();
     loop {
         while open.try_join_next().is_some() {}
-        let (permit, stream) = tokio::select! {
+        let (permit, stream, from) = tokio::select! {
             () = set(&mut stop) => break,
             r = async {
                 let permit = room.clone().acquire_owned().await.expect("the semaphore stays open");
                 (permit, listener.accept().await)
             } => match r {
-                (permit, Ok((stream, _))) => (permit, stream),
+                (permit, Ok((stream, from))) => (permit, stream, from),
                 // Out of descriptors, or a connection that ended early.
                 (_, Err(_)) => { tokio::time::sleep(Duration::from_millis(20)).await; continue }
             },
         };
+        let (outside, who) = (server.outside, front::known_as(from.ip()));
+        let place = if outside {
+            let Some(p) = server.door.connected.one(Source::Header(who), front::CONNECTIONS) else { continue };
+            Some(p)
+        } else { None };
+        let socket = Arc::new(Socket { _room: permit, who, place: Mutex::new(place) });
         let _ = stream.set_nodelay(true);
         let server = server.clone();
         open.spawn(async move {
-            let _permit = permit;
             let service = service_fn(move |req| {
-                let server = server.clone();
-                async move { Ok::<_, Infallible>(server.serve(req).await) }
+                let (server, socket) = (server.clone(), socket.clone());
+                async move { Ok::<_, Infallible>(server.serve(socket, req).await) }
             });
             let mut http = hyper::server::conn::http1::Builder::new();
-            http.timer(TokioTimer::new()).header_read_timeout(HEADER_TIMEOUT);
+            http.timer(TokioTimer::new()).header_read_timeout(HEADER_TIMEOUT).keep_alive(!outside);
             // An error is the other side's.
             let _ = http.serve_connection(TokioIo::new(stream), service).with_upgrades().await;
         });
@@ -2366,7 +2431,7 @@ async fn start_daemon(
     let proofs = Arc::new(Proofs::new(cfg.wal_dir.join("pieces")));
     let issuer = credentials.clone();
     let shown = serde_json::to_vec(&Success { ok: manifest.for_strangers() }).map_err(|e| e.to_string())?;
-    let server = Arc::new(Server { heard, role, me, vault: manifest.vault_address()?, token: cfg.auth_token, outside: cfg.outside, known, provers, profile: manifest.profile.clone(), sequencers, manifest: shown, layers: manifest.layers_url.clone(), explorer: manifest.explorer_url.clone(), http, core: core_tx.clone(), ws, l1: l1_watch, alarms, stop: stopping.clone(), names: Arc::default(), local_names, private_from: cfg.private_names_from, proofs, studio, credentials, solana: Arc::new(L1Desk::new(manifest.clone())) });
+    let server = Arc::new(Server { heard, door: MemberDoor::default(), role, me, vault: manifest.vault_address()?, token: cfg.auth_token, outside: cfg.outside, known, provers, profile: manifest.profile.clone(), sequencers, manifest: shown, layers: manifest.layers_url.clone(), explorer: manifest.explorer_url.clone(), http, core: core_tx.clone(), ws, l1: l1_watch, alarms, stop: stopping.clone(), names: Arc::default(), local_names, private_from: cfg.private_names_from, proofs, studio, credentials, relay: Default::default(), solana: Arc::new(L1Desk::new(manifest.clone())) });
     if let Some((listener, key)) = onion {
         tasks.spawn(crate::onion::serve(listener, key, server.clone(), stopping.clone()));
     }
@@ -2476,6 +2541,30 @@ mod tests {
             let expected = json!({ "ok": { "from": "1", "settled": "100", "vault_hex": "ab", "records": [{"seq":"99","data_hex":"cd"}], "light_hex": header } });
             assert_eq!(read(success(snapshot.with_header(header), true), true).await, expected);
         }
+    }
+
+    #[test]
+    fn seats_on_one_host_have_independent_room() {
+        let door = MemberDoor::default();
+        let room = Arc::new(Semaphore::new(MAX_CONNECTIONS));
+        let who = "127.0.0.1".parse().unwrap();
+        let open = |peer| {
+            let p = door.connected.one(Source::Header(who), front::CONNECTIONS).unwrap();
+            let socket = Socket { _room: room.clone().try_acquire_owned().unwrap(), who, place: Mutex::new(Some(p)) };
+            let bytes = door.admit(&socket, peer)?;
+            assert_eq!(bytes, if peer.is_some() { MAX_PEER_BODY } else { QUESTION });
+            Ok::<_, &'static str>(socket)
+        };
+        let public: Vec<_> = (0..front::CONNECTIONS).map(|_| open(None).unwrap()).collect();
+        assert!(open(None).is_err());
+        let seat = Some(PeerId::Committee(0));
+        let mut held: Vec<_> = (0..PER_SEAT).map(|_| open(seat).unwrap()).collect();
+        assert!(open(seat).is_err());
+        let _others: Vec<_> = (1..=40).map(|i| open(Some(PeerId::Committee(i))).unwrap()).collect();
+        held.pop();
+        assert!(open(seat).is_ok());
+        drop(public);
+        assert!(open(None).is_ok());
     }
 
     #[test]

@@ -198,7 +198,7 @@ const BODIES: usize = 8;
 /// The bytes of all bodies that are being sent, or are here until the node has answered.
 const BYTES: usize = 256 << 20;
 /// Connections of one address that is not a proxy of ours.
-const CONNECTIONS: usize = 32;
+pub(crate) const CONNECTIONS: usize = 32;
 /// The largest answer of the node.
 const MOST_ANSWER: usize = 32 << 20;
 /// Requests at once, of everybody.
@@ -322,6 +322,111 @@ fn acts(path: &str, body: &[u8]) -> Result<(), &'static str> {
     }
 }
 
+fn improves(path: &str) -> bool {
+    path.starts_with("/improve") || path == "/verifier/check"
+}
+
+fn post_limit(path: &str) -> usize {
+    match path {
+        "/improve" => MOST_IMPROVEMENT,
+        _ if improves(path) => BODY_SHARE,
+        KEY => crate::names_desk::MOST_KEY,
+        "/names/ask" => crate::names_desk::MOST_ASK,
+        _ => MOST,
+    }
+}
+
+/// Both public transports judge exactly the bytes they will dispatch.
+fn checked_post(path: &str, body: &[u8], improving: &Arc<Semaphore>) -> Result<(What, Option<OwnedSemaphorePermit>), Reply> {
+    let improves = improves(path);
+    let what = match path {
+        "/quote" | "/markets/quote" => What::Look,
+        // It costs the network nothing: the two networks of a swap are the demonstration's own.
+        p if p.starts_with("/layers/swaps") => What::Look,
+        "/names/ask" => What::Query,
+        KEY => What::Key,
+        // An issuer for tests enrolls whoever asks, so that is what an address is let do a few times. A claim is a credential's, once a day from anywhere.
+        "/credentials/enroll" => What::Faucet,
+        "/solana" => What::Solana,
+        p if p.starts_with("/pay/") => What::Solana,
+        "/faucet" | "/faucet/stake" => What::Faucet,
+        _ => What::Act,
+    };
+    // The sequencer works on one for seconds. Whoever still sends one keeps nobody from this.
+    let seat = improves.then(|| improving.clone().try_acquire_owned()).transpose();
+    let Ok(seat) = seat else {
+        return Err(refuse(StatusCode::SERVICE_UNAVAILABLE, "others are sending improvements: try again in a minute"));
+    };
+    // What is not taken here uses up nobody's share.
+    if let Err(why) = if matches!(what, What::Look | What::Solana | What::Key | What::Query) { Ok(()) } else { acts(path, body) } {
+        return Err(refuse(StatusCode::BAD_REQUEST, why));
+    }
+    Ok((what, seat))
+}
+
+/// The node sees an egress address only. All wallets reaching it by that egress
+/// share one address's allowance. Never take a wallet identifier from the request.
+pub(crate) struct RelayLimits {
+    known: Mutex<Known>,
+    improving: Arc<Semaphore>,
+}
+
+impl Default for RelayLimits {
+    fn default() -> Self {
+        Self { known: Mutex::default(), improving: Arc::new(Semaphore::new(IMPROVEMENTS)) }
+    }
+}
+
+pub(crate) struct Admitted<'a> {
+    pub target: String,
+    _body: Option<Body<'a>>,
+    _seat: Option<OwnedSemaphorePermit>,
+}
+
+impl RelayLimits {
+    pub(crate) fn admit(&self, egress: IpAddr, r: &crate::onion::OnionRequest) -> Result<Admitted<'_>, Reply> {
+        let who = known_as(egress);
+        let (path, q) = r.target.split_once('?').map_or((r.target.as_str(), None), |(p, q)| (p, Some(q)));
+        let missing = || refuse(StatusCode::NOT_FOUND, "no such thing here");
+        let mut admitted = Admitted { target: path.into(), _body: None, _seat: None };
+        let what = if r.post {
+            // The legacy wallet's health probe is the only raw RPC method here.
+            if path != "/rpc" && !shows(path) && !takes(path) {
+                return Err(missing());
+            }
+            let bytes = r.body.len();
+            if bytes > post_limit(path) {
+                return Err(refuse(StatusCode::PAYLOAD_TOO_LARGE, "a body that is too large"));
+            }
+            self.known.lock().unwrap_or_else(|e| e.into_inner()).open(who, bytes).map_err(busy)?;
+            admitted._body = Some(Body { known: &self.known, who, bytes });
+            if path == "/rpc" {
+                if !matches!(serde_json::from_slice(&r.body), Ok(crate::wire::RpcRequest::Health)) {
+                    return Err(missing());
+                }
+                What::Look
+            } else {
+                let (what, seat) = checked_post(path, &r.body, &self.improving)?;
+                admitted._seat = seat;
+                what
+            }
+        } else if !r.body.is_empty() {
+            return Err(refuse(StatusCode::BAD_REQUEST, "a look has no body"));
+        } else if path == "/ticket-keys" {
+            // The node reads and bounds the three numbers and reconstructs the query.
+            admitted.target = r.target.clone();
+            What::Ticket
+        } else if looks(path) {
+            admitted.target = asked_for(path, q).ok_or_else(|| refuse(StatusCode::BAD_REQUEST, "invalid query"))?;
+            if path == TICKET { What::Ticket } else { What::Look }
+        } else {
+            return Err(missing());
+        };
+        self.known.lock().unwrap_or_else(|e| e.into_inner()).admit(&Limits::default(), who, what, Instant::now()).map_err(busy)?;
+        Ok(admitted)
+    }
+}
+
 // --- Limits ---
 
 /// So many in a time, refilled evenly.
@@ -341,7 +446,7 @@ impl Bucket {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
-enum What {
+pub(crate) enum What {
     Look,
     Solana,
     SolanaDay,
@@ -362,7 +467,7 @@ const SPAN: fn(What) -> Duration = |w| match w {
 };
 
 #[derive(Default)]
-struct Known {
+pub(crate) struct Known {
     /// By the address, or with `true` by the network that it is in ([`network_of`]).
     each: HashMap<(IpAddr, bool, What), Bucket>,
     all: Option<Bucket>,
@@ -382,7 +487,7 @@ fn spent_until(w: What, b: &Bucket) -> Instant {
 }
 
 impl Known {
-    fn admit(&mut self, l: &Limits, who: IpAddr, what: What, now: Instant) -> Result<(), &'static str> {
+    pub(crate) fn admit(&mut self, l: &Limits, who: IpAddr, what: What, now: Instant) -> Result<(), &'static str> {
         if self.each.len() >= MOST_KNOWN {
             self.each.retain(|(_, _, w), b| now.duration_since(b.at) < SPAN(*w));
             // Whoever comes is counted. Those go whose shares are soonest whole again, many at once, so that this is done once in many requests.
@@ -468,20 +573,20 @@ impl Known {
 }
 
 /// The room of one body, for as long as it is here.
-struct Body {
-    front: Arc<Front>,
+struct Body<'a> {
+    known: &'a Mutex<Known>,
     who: IpAddr,
     bytes: usize,
 }
 
-impl Drop for Body {
+impl Drop for Body<'_> {
     fn drop(&mut self) {
-        self.front.known().shut(self.who, self.bytes);
+        self.known.lock().unwrap_or_else(|e| e.into_inner()).shut(self.who, self.bytes);
     }
 }
 
 /// Whose limits an address has: of IPv6 a customer has at least a /64.
-fn known_as(ip: IpAddr) -> IpAddr {
+pub(crate) fn known_as(ip: IpAddr) -> IpAddr {
     match ip.to_canonical() {
         IpAddr::V6(a) => IpAddr::V6(Ipv6Addr::from_bits(a.to_bits() >> 64 << 64)),
         v4 => v4,
@@ -781,7 +886,7 @@ impl Front {
         if let Err(why) = self.known().open(who, bytes) {
             return busy(why);
         }
-        let _body = Body { front: self.clone(), who, bytes };
+        let _body = Body { known: &self.known, who, bytes };
         let body = match tokio::time::timeout(PATIENCE, Limited::new(req.into_body(), most).collect()).await {
             Ok(Ok(b)) => b.to_bytes(),
             Ok(Err(_)) => return refuse(StatusCode::PAYLOAD_TOO_LARGE, "a body that broke off, or is too large"),
@@ -827,14 +932,7 @@ impl Front {
                 Err(r) => r,
             },
             Method::POST if shows(path) || takes(path) => {
-                let improves = path.starts_with("/improve") || path == "/verifier/check";
-                let most = match path {
-                    "/improve" => MOST_IMPROVEMENT,
-                    _ if improves => BODY_SHARE,
-                    KEY => crate::names_desk::MOST_KEY,
-                    "/names/ask" => crate::names_desk::MOST_ASK,
-                    _ => MOST,
-                };
+                let most = post_limit(path);
                 // What a sender says of the length holds: hyper reads no more than that. Without it the body may be the longest.
                 let says = req.headers().get(header::CONTENT_LENGTH).map(|v| v.to_str().ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(usize::MAX));
                 let bytes = says.unwrap_or(most);
@@ -844,34 +942,16 @@ impl Front {
                 if let Err(why) = self.known().open(who, bytes) {
                     return busy(why);
                 }
-                let _body = Body { front: self.clone(), who, bytes };
+                let _body = Body { known: &self.known, who, bytes };
                 let body = match tokio::time::timeout(PATIENCE, Limited::new(req.into_body(), most).collect()).await {
                     Ok(Ok(b)) => b.to_bytes(),
                     Ok(Err(_)) => return refuse(StatusCode::PAYLOAD_TOO_LARGE, "a body that broke off, or is too large"),
                     Err(_) => return refuse(StatusCode::REQUEST_TIMEOUT, "the body did not come"),
                 };
-                let what = match path {
-                    "/quote" | "/markets/quote" => What::Look,
-                    // It costs the network nothing: the two networks of a swap are the demonstration's own.
-                    p if p.starts_with("/layers/swaps") => What::Look,
-                    "/names/ask" => What::Query,
-                    KEY => What::Key,
-                    // An issuer for tests enrolls whoever asks, so that is what an address is let do a few times. A claim is a credential's, once a day from anywhere.
-                    "/credentials/enroll" => What::Faucet,
-                    "/solana" => What::Solana,
-                    p if p.starts_with("/pay/") => What::Solana,
-                    "/faucet" | "/faucet/stake" => What::Faucet,
-                    _ => What::Act,
+                let (what, _seat) = match checked_post(path, &body, &self.improving) {
+                    Ok(p) => p,
+                    Err(r) => return r,
                 };
-                // The sequencer works on one for seconds. Whoever still sends one keeps nobody from this.
-                let seat = improves.then(|| self.improving.clone().try_acquire_owned()).transpose();
-                let Ok(_seat) = seat else {
-                    return refuse(StatusCode::SERVICE_UNAVAILABLE, "others are sending improvements: try again in a minute");
-                };
-                // What is not taken here uses up nobody's share.
-                if let Err(why) = if matches!(what, What::Look | What::Solana | What::Key | What::Query) { Ok(()) } else { acts(path, &body) } {
-                    return refuse(StatusCode::BAD_REQUEST, why);
-                }
                 if let Err(r) = self.admit(who, what) {
                     return r;
                 }
@@ -1053,14 +1133,20 @@ async fn relay(f: Arc<Front>) {
 }
 
 /// The connections of each address, of those that have a number of them.
-#[derive(Clone, Default)]
-struct Connected(Arc<Mutex<HashMap<IpAddr, usize>>>);
+#[derive(Clone)]
+pub(crate) struct Connected<K = IpAddr>(Arc<Mutex<HashMap<K, usize>>>);
 
-struct Connection(Connected, IpAddr);
+impl<K> Default for Connected<K> {
+    fn default() -> Self {
+        Self(Arc::default())
+    }
+}
 
-impl Connected {
+pub(crate) struct Connection<K: Eq + std::hash::Hash = IpAddr>(Connected<K>, K);
+
+impl<K: Copy + Eq + std::hash::Hash> Connected<K> {
     /// One more of `who`, unless it has `most`.
-    fn one(&self, who: IpAddr, most: usize) -> Option<Connection> {
+    pub(crate) fn one(&self, who: K, most: usize) -> Option<Connection<K>> {
         let mut k = self.0.lock().unwrap_or_else(|e| e.into_inner());
         let n = k.entry(who).or_default();
         (*n < most).then(|| {
@@ -1070,7 +1156,7 @@ impl Connected {
     }
 }
 
-impl Drop for Connection {
+impl<K: Eq + std::hash::Hash> Drop for Connection<K> {
     fn drop(&mut self) {
         let mut k = self.0.0.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(n) = k.get_mut(&self.1) {
@@ -1199,6 +1285,29 @@ fn for_strangers(bind: &str, debug: bool) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    use crate::onion::OnionRequest;
+
+    #[test]
+    fn relay_shares_by_egress_and_holds_improvement_permits() {
+        let limits = RelayLimits::default();
+        let a = "192.0.2.1".parse().unwrap();
+        let b = "192.0.2.2".parse().unwrap();
+        let request = |path: &str| OnionRequest { target: path.into(), post: true, body: vec![] };
+        let mut held: Vec<_> = (0..IMPROVEMENTS).map(|_| limits.admit(a, &request("/improve/check")).unwrap()).collect();
+        assert_eq!(limits.admit(b, &request("/verifier/check")).err().unwrap().status(), StatusCode::SERVICE_UNAVAILABLE);
+        held.pop();
+        assert!(limits.admit(b, &request("/verifier/check")).is_ok());
+        drop(held);
+        for _ in 0..Limits::default().faucet {
+            assert!(limits.admit(a, &request("/faucet")).is_ok());
+        }
+        assert_eq!(limits.admit("::ffff:192.0.2.1".parse().unwrap(), &request("/credentials/enroll")).err().unwrap().status(), StatusCode::TOO_MANY_REQUESTS);
+        assert!(limits.admit(b, &request("/faucet")).is_ok());
+        assert!(limits.known.lock().unwrap().bodies.is_empty());
+        let big = OnionRequest { body: vec![0; MOST + 1], ..request("/swap") };
+        assert_eq!(limits.admit(a, &big).err().unwrap().status(), StatusCode::PAYLOAD_TOO_LARGE);
+    }
 
     #[test]
     fn a_test_build_serves_its_own_machine_alone() {
