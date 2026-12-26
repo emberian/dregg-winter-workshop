@@ -227,12 +227,14 @@ pub(crate) fn residue(coeffs: &[Fp], k: usize, mono: &[(usize, Ext5)]) -> Vec<Ex
     let parts = par::map_range(mono.len().div_ceil(block), 1, |ci| {
         let mut out = vec![Ext5::ZERO; width];
         let end = ((ci + 1) * block).min(mono.len());
-        let mut e0 = ci * block;
-        while e0 < end {
-            // At most 64 products of two values below 2^61 per limb: the sum fits in a u128.
-            let e1 = (e0 + 64).min(end);
-            let mut acc = vec![[0u128; 5]; width];
-            for &(h, w) in &mono[e0..e1] {
+        // One accumulator per block. Reduce every 64 products of two values
+        // below 2^61 per limb so the sum still fits in a u128.
+        let mut acc = vec![[0u128; 5]; width];
+        for (i, batch) in mono[ci * block..end].chunks(64).enumerate() {
+            if i != 0 {
+                acc.fill([0; 5]);
+            }
+            for &(h, w) in batch {
                 let m = w.0.map(|x| x.value() as u128);
                 for (t, a) in acc.iter_mut().enumerate() {
                     if let Some(c) = coeffs.get(t + width * h) {
@@ -246,7 +248,6 @@ pub(crate) fn residue(coeffs: &[Fp], k: usize, mono: &[(usize, Ext5)]) -> Vec<Ex
             for (o, a) in out.iter_mut().zip(&acc) {
                 *o += Ext5(a.map(Fp::from_u128));
             }
-            e0 = e1;
         }
         out
     });
@@ -676,6 +677,26 @@ mod tests {
     use crate::merkle::{MerkleTree, hash_leaf0, hash_leaves};
     use crate::verify;
     use dsig_field::Transcript;
+
+    #[test]
+    fn residue_matches_direct_sum_across_reductions_and_blocks() {
+        let mut rng = XofRng::from_seed([37; 32]);
+        let k = 3;
+        let width = 1 << k;
+        // Partial last coefficient row, full and partial reductions, sparse indices.
+        let coeffs: Vec<_> = (0..width * 4101 - 3).map(|_| rng.fp()).collect();
+        let mono: Vec<_> = (0..4101).map(|i| (i, rng.ext5())).collect();
+        for stride in [1, 3, 64] {
+            let terms: Vec<_> = mono.iter().step_by(stride).copied().collect();
+            let mut want = vec![Ext5::ZERO; width];
+            for &(h, w) in &terms {
+                for (x, &c) in want.iter_mut().zip(&coeffs[h * width..]) {
+                    *x += w.mul_base(c);
+                }
+            }
+            assert_eq!(residue(&coeffs, k, &terms), want);
+        }
+    }
 
     #[test]
     fn transparent_reopening_matches_consuming_and_refuses_hiding() {
