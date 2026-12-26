@@ -16,6 +16,8 @@
 //!   additive Reed–Solomon coset encoder, VRAM-resident BaseFold lockstep sumcheck + codeword
 //!   folding (`GF(2^64) -> GF(2^320)` & `GF(2^320) -> GF(2^320)`), and bit-exact GPU provers for
 //!   `BinPcs`, `PrefixBinPcs` (transparent, hiding, and split DA/trace), and `UniformPlan` (`ZKU1`).
+//! * [`tiles`]: tables longer than the largest storage buffer of the device, held in several, and
+//!   the passes of `binpcs` over them;
 //! * [`whir`]: batched GPU WHIR Reed–Solomon LDE, 50-byte non-ZK and ZK fiber Merkle commitments,
 //!   and `Ext5` fiber folding.
 //!
@@ -46,6 +48,7 @@ pub mod service;
 pub mod sidecar;
 pub mod skip;
 pub mod sumcheck;
+pub mod tiles;
 pub mod whir;
 pub mod wiring;
 pub mod zerocheck;
@@ -263,6 +266,7 @@ pub(crate) enum Kernel {
     KeccakGkrTable192 = 100,
     KeccakGkrTail192 = 101,
     KeccakGkrFold192 = 102,
+    BinPcsTilePair = 103,
 }
 
 /// A kernel written for both challenge fields (its source includes `shaders/include/bx_width.glsl`
@@ -350,7 +354,7 @@ macro_rules! spirv {
 
 /// `(SPIR-V, storage-buffer bindings, required subgroup size, requires subgroup32, requires KHR_coopmat int8)`
 /// per [`Kernel`], compiled by `build.rs`.
-const KERNELS: [(&[u8], usize, Option<u32>, bool, bool); 103] = [
+const KERNELS: [(&[u8], usize, Option<u32>, bool, bool); 104] = [
     (spirv!("keccak_trace"), 3, None, false, false),
     (spirv!("merkle_leaf"), 2, None, false, false),
     (spirv!("merkle_node"), 1, None, false, false),
@@ -368,7 +372,7 @@ const KERNELS: [(&[u8], usize, Option<u32>, bool, bool); 103] = [
     (spirv!("slab_sumcats_bitsliced"), 5, Some(32), true, false),
     (spirv!("m61_gemm"), 5, None, false, false),
     (spirv!("bin_merkle_leaf"), 2, None, false, false),
-    (spirv!("bin_merkle_node"), 1, None, false, false),
+    (spirv!("bin_merkle_node"), 2, None, false, false),
     (spirv!("binpcs_mobius"), 3, None, false, false),
     (spirv!("binpcs_lch_fft"), 3, Some(32), true, false),
     (spirv!("binpcs_code_fold"), 4, Some(32), true, false),
@@ -447,13 +451,14 @@ const KERNELS: [(&[u8], usize, Option<u32>, bool, bool); 103] = [
     (spirv!("pointer_link_row_192"), 5, Some(32), true, false),
     (spirv!("slab_fold_slots_192"), 3, None, false, false),
     (spirv!("bin_merkle_leaf_keccak"), 2, None, false, false),
-    (spirv!("bin_merkle_node_keccak"), 1, None, false, false),
+    (spirv!("bin_merkle_node_keccak"), 2, None, false, false),
     (spirv!("keccak_gkr_scale_192"), 3, None, false, false),
     (spirv!("keccak_gkr_grid_192"), 4, Some(32), true, false),
     (spirv!("keccak_gkr_lut_192"), 2, None, false, false),
     (spirv!("keccak_gkr_table_192"), 3, None, false, false),
     (spirv!("keccak_gkr_tail_192"), 4, Some(32), true, false),
     (spirv!("keccak_gkr_fold_192"), 3, None, false, false),
+    (spirv!("binpcs_tile_pair"), 2, None, false, false),
 ];
 
 pub(crate) fn spirv_words(bytes: &[u8]) -> Vec<u32> {
@@ -591,6 +596,25 @@ impl Buffer {
     pub fn capacity(&self) -> u64 {
         self.raw.size
     }
+
+    /// The whole buffer as a binding.
+    pub(crate) fn whole(&self) -> View<'_> {
+        View { buffer: self, offset: 0, bytes: self.size() }
+    }
+
+    /// `bytes` of the buffer from byte `offset` (a multiple of 256) as a binding: a kernel's word 0
+    /// is the word there.
+    pub(crate) fn part(&self, offset: u64, bytes: u64) -> View<'_> {
+        View { buffer: self, offset, bytes }
+    }
+}
+
+/// What one binding of a [`Step::DispatchOn`] sees: a buffer, or a part of it.
+#[derive(Clone, Copy)]
+pub(crate) struct View<'a> {
+    buffer: &'a Buffer,
+    offset: u64,
+    bytes: u64,
 }
 
 /// One step of a [`Device::run`] job.
@@ -603,6 +627,8 @@ pub(crate) enum Step<'a> {
     Copy(&'a Buffer, u64, &'a Buffer, u64, u64),
     Dispatch(Kernel, Vec<&'a Buffer>, [u32; 4], u32),
     Dispatch8(Kernel, Vec<&'a Buffer>, [u32; 8], u32),
+    /// [`Step::Dispatch8`] on parts of buffers.
+    DispatchOn(Kernel, Vec<View<'a>>, [u32; 8], u32),
     Download(&'a Buffer, u64, u64),
     DownloadGather(&'a Buffer, &'a [u64], u64),
     TimerStart,
@@ -803,14 +829,22 @@ impl Device {
                     for (i, w) in push.iter().enumerate() {
                         p[4 * i..4 * i + 4].copy_from_slice(&w.to_le_bytes());
                     }
-                    Op::Dispatch { kernel: *k as usize, buffers: bufs.iter().map(|b| &b.raw).collect(), push: p, groups: *groups }
+                    Op::Dispatch { kernel: *k as usize, buffers: bufs.iter().map(|b| (&b.raw, 0, b.size())).collect(), push: p, groups: *groups }
                 }
                 Step::Dispatch8(k, bufs, push, groups) => {
                     let mut p = [0u8; ffi::PUSH_BYTES];
                     for (i, w) in push.iter().enumerate() {
                         p[4 * i..4 * i + 4].copy_from_slice(&w.to_le_bytes());
                     }
-                    Op::Dispatch { kernel: *k as usize, buffers: bufs.iter().map(|b| &b.raw).collect(), push: p, groups: *groups }
+                    Op::Dispatch { kernel: *k as usize, buffers: bufs.iter().map(|b| (&b.raw, 0, b.size())).collect(), push: p, groups: *groups }
+                }
+                Step::DispatchOn(k, views, push, groups) => {
+                    let mut p = [0u8; ffi::PUSH_BYTES];
+                    for (i, w) in push.iter().enumerate() {
+                        p[4 * i..4 * i + 4].copy_from_slice(&w.to_le_bytes());
+                    }
+                    let buffers = views.iter().map(|v| (&v.buffer.raw, v.offset, v.bytes)).collect();
+                    Op::Dispatch { kernel: *k as usize, buffers, push: p, groups: *groups }
                 }
                 Step::Download(b, offset, len) => Op::Download { src: &b.raw, offset: *offset, len: *len },
                 Step::DownloadGather(b, offsets, elem_len) => Op::DownloadGather { src: &b.raw, offsets, elem_len: *elem_len },

@@ -18,6 +18,10 @@
 // 1024-word tiles (`2^c`, `c = min(d, 10)`), writing to `dst` (`num_rows * 2^d`). Tiles run in
 // bit-reversed order within a row, so consecutive workgroups gather adjacent coefficient words.
 // The layers above the tiles (`2^h >= 32`) are `binpcs_lch_fft_global.comp`'s passes.
+//
+// `pc.coset` is the number of the block of `2^d` evaluations this transform writes, of a longer
+// code whose blocks are buffers of their own (src/tiles.rs): in layer `s` the block's pairs are
+// `j + coset 2^h` of the code, so its twiddles are `tw(s, j)` plus one value of the basis a layer.
 
 layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
 
@@ -31,7 +35,7 @@ layout(push_constant) uniform Push {
     uint m;
     uint d;
     uint s_top;  // s_stop: the last layer done in the tiles
-    uint pad5;
+    uint coset;
     uint pad6;
     uint pad7;
 } pc;
@@ -97,7 +101,7 @@ void main() {
             uint half_mask = half_sz - 1u;
             uint to = 1024u - from;
             // Invocation t's pairs are p = 128 it + t: its twiddle's low 7 bits are t's.
-            uint64_t tw_lane = tw_buf[s * 32u] ^ basis_sum_uniform(s, (sg << 5u) & half_mask)
+            uint64_t tw_lane = tw_buf[s * 32u] ^ basis_sum_uniform(s, (pc.coset << half_bits) | ((sg << 5u) & half_mask))
                 ^ basis_sum_lane(s, lid & half_mask);
             bool built = false;
             uint built_hi = 0u;

@@ -272,7 +272,7 @@ fn push_leaves<'a>(
             0,
             DigestWidth::W48.words() as u32,
             to_u32(first, "first leaf")?,
-            1,
+            to_u32(first, "first entry")?,
             0,
         ],
         groups_capped(dev, leaves.div_ceil(64))?,

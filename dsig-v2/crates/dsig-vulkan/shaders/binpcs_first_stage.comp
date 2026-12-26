@@ -14,7 +14,7 @@
 //
 // Mode 0: BANKS — for each claim c (workgroups in claim order from claim p6), `out[c][b][u] ^= sum_h bit_u(words[h K + b]) hi_c(h)`
 //   for b < K, u < 64, with hi_c(h) = eq_lo_c[h mod lo_len] * scales_c[h / lo_len] (`scales` the
-//   claims' block weights, BinExt each; `tab` their eq_lo's subset sums four rows at a time,
+//   claims' block weights, BinExt each, from entry p7 (a tile of the words begins at a later block); `tab` their eq_lo's subset sums four rows at a time,
 //   `tab[c][(g 16 + x) 5 + l]` limb l of the sum of eq_lo_c[4 g + i] over the bits i of x, as u64). A workgroup takes one claim, one
 //   group of four block positions and every `n_bgroups`-th block of `lo_len` rows; thread (q, u)
 //   holds one position q and one bit u, sums eq_lo over the rows whose bit is set, scales the
@@ -69,7 +69,7 @@ layout(push_constant) uniform Push {
     uint p4; // Mode 0: q_groups
     uint p5; // Mode 0: n_bgroups
     uint p6; // Mode 0: the first claim of the dispatch
-    uint pad7;
+    uint p7; // Mode 0: the entry of `scales` that is block 0 of claim 0
 } pc;
 
 shared uint64_t sh_w[2048];
@@ -134,7 +134,7 @@ void main() {
         bool in_use = sub < split;
         uint q = qg * 4u + pos;
         uint sub_base = claim * ((lo_len + 3u) >> 2u) * (16u * BX_U32);
-        uint sc_base = claim * n_blocks * BX_U32;
+        uint sc_base = (pc.p7 + claim * n_blocks) * BX_U32;
 
         uint t0[BX_L] = BX_ZEROS, t1[BX_L] = BX_ZEROS;
         uint t2[BX_L] = BX_ZEROS, t3[BX_L] = BX_ZEROS;

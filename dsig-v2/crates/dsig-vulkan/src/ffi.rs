@@ -85,6 +85,7 @@ const VK_STRUCTURE_TYPE_MEMORY_BARRIER: u32 = 46;
 const VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES: u32 = 51;
 const VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2: u32 = 1_000_059_000;
 const VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2: u32 = 1_000_059_001;
+const VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_3_PROPERTIES: u32 = 1_000_168_000;
 const VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_PROPERTIES: u32 = 1_000_225_000;
 const VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_REQUIRED_SUBGROUP_SIZE_CREATE_INFO: u32 = 1_000_225_001;
 const VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_FEATURES_EXT: u32 = 1_000_225_002;
@@ -134,8 +135,11 @@ const VK_ACCESS_TRANSFER_WRITE_BIT: u32 = 4096;
 const VK_ACCESS_HOST_READ_BIT: u32 = 8192;
 
 const FEATURE_SHADER_INT64_INDEX: usize = 40;
-const MAX_SETS: u32 = 1024;
+pub(crate) const MAX_SETS: u32 = 1024;
 pub(crate) const MAX_BINDINGS: usize = 8;
+/// The offset of every binding is a multiple of this, the most a device may ask for
+/// (`minStorageBufferOffsetAlignment` is at most 256).
+pub(crate) const BINDING_ALIGN: u64 = 256;
 pub(crate) const PUSH_BYTES: usize = 32;
 
 type VkInstance = *mut c_void;
@@ -276,6 +280,17 @@ struct VkPhysicalDeviceProperties2 {
     properties: VkPhysicalDeviceProperties,
 }
 const _: () = assert!(size_of::<VkPhysicalDeviceProperties2>() == 840);
+
+#[repr(C)]
+struct VkPhysicalDeviceMaintenance3Properties {
+    s_type: u32,
+    _pad0: u32,
+    p_next: *mut c_void,
+    max_per_set_descriptors: u32,
+    _pad1: u32,
+    max_memory_allocation_size: u64,
+}
+const _: () = assert!(size_of::<VkPhysicalDeviceMaintenance3Properties>() == 32);
 
 #[repr(C)]
 struct VkPhysicalDeviceSubgroupSizeControlProperties {
@@ -754,6 +769,9 @@ pub struct DeviceInfo {
     /// Nanoseconds per timestamp tick, `None` if the compute queue cannot time.
     pub timestamp_period_ns: Option<f64>,
     pub max_compute_shared_memory: u32,
+    /// Bytes of the largest storage buffer the engine makes: the lesser of what one descriptor may
+    /// bind (`maxStorageBufferRange`) and what one allocation may hold (`maxMemoryAllocationSize`).
+    /// A longer table is several buffers ([`crate::tiles`]).
     pub max_storage_buffer_range: u32,
     pub max_work_group_count_x: u32,
     /// Bytes of the largest device-local memory heap (the card's VRAM).
@@ -1098,7 +1116,8 @@ pub(crate) enum Op<'a> {
     Upload { dst: &'a RawBuffer, offset: u64, data: &'a [u8] },
     Fill { dst: &'a RawBuffer, offset: u64, size: u64, value: u32 },
     Copy { src: &'a RawBuffer, src_offset: u64, dst: &'a RawBuffer, dst_offset: u64, size: u64 },
-    Dispatch { kernel: usize, buffers: Vec<&'a RawBuffer>, push: [u8; PUSH_BYTES], groups: u32 },
+    /// Each binding is `(buffer, offset, bytes)`.
+    Dispatch { kernel: usize, buffers: Vec<(&'a RawBuffer, u64, u64)>, push: [u8; PUSH_BYTES], groups: u32 },
     Download { src: &'a RawBuffer, offset: u64, len: u64 },
     DownloadGather { src: &'a RawBuffer, offsets: &'a [u64], elem_len: u64 },
     TimestampBegin,
@@ -1753,6 +1772,26 @@ impl Engine {
                 return Err(e);
             }
         };
+        // Core since Vulkan 1.1; the specification has every device allow 2^30 bytes.
+        let mut max_allocation = u64::MAX;
+        if let Some(gp2) = get_props2.filter(|_| props.api_version >= VK_API_VERSION_1_2) {
+            let mut m3 = VkPhysicalDeviceMaintenance3Properties {
+                s_type: VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_3_PROPERTIES,
+                _pad0: 0,
+                p_next: null_mut(),
+                max_per_set_descriptors: 0,
+                _pad1: 0,
+                max_memory_allocation_size: 0,
+            };
+            let mut p2 = VkPhysicalDeviceProperties2 {
+                s_type: VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2,
+                _pad0: 0,
+                p_next: (&mut m3 as *mut VkPhysicalDeviceMaintenance3Properties).cast(),
+                properties: unsafe { MaybeUninit::zeroed().assume_init() },
+            };
+            unsafe { gp2(pd, &mut p2) };
+            max_allocation = m3.max_memory_allocation_size.max(1 << 30);
+        }
         let (maj, min, pat) = ((props.api_version >> 22) & 0x7f, (props.api_version >> 12) & 0x3ff, props.api_version & 0xfff);
         let ts_ok = ts_bits > 0;
         let info = DeviceInfo {
@@ -1765,7 +1804,7 @@ impl Engine {
             device_type: device_type_name(props.device_type),
             timestamp_period_ns: ts_ok.then_some(props.timestamp_period() as f64),
             max_compute_shared_memory: props.max_compute_shared_memory(),
-            max_storage_buffer_range: props.max_storage_buffer_range(),
+            max_storage_buffer_range: (props.max_storage_buffer_range() as u64).min(max_allocation) as u32,
             max_work_group_count_x: props.max_compute_work_group_count_x(),
             device_local_bytes: mem_props.memory_heaps[..(mem_props.memory_heap_count as usize).min(16)]
                 .iter()
@@ -2660,7 +2699,16 @@ impl Engine {
                     }
                     (offsets.len() as u64).checked_mul(*elem_len).ok_or(VulkanError::OutOfBounds)?
                 }
-                Op::Dispatch { .. } => { sets_need += 1; 0 }
+                Op::Dispatch { buffers, .. } => {
+                    for &(b, offset, len) in buffers {
+                        b.check_range(offset, len)?;
+                        if !offset.is_multiple_of(BINDING_ALIGN) {
+                            return Err(VulkanError::OutOfBounds);
+                        }
+                    }
+                    sets_need += 1;
+                    0
+                }
                 _ => 0,
             };
             staging_need = bytes.checked_next_multiple_of(256)
@@ -2806,7 +2854,7 @@ impl Engine {
                         let mut set = 0;
                         check("vkAllocateDescriptorSets", (f.allocate_descriptor_sets)(d, &dsai, &mut set))?;
                         let infos: Vec<VkDescriptorBufferInfo> =
-                            buffers.iter().map(|b| VkDescriptorBufferInfo { buffer: b.buffer, offset: 0, range: b.logical_size.max(1) }).collect();
+                            buffers.iter().map(|&(b, offset, len)| VkDescriptorBufferInfo { buffer: b.buffer, offset, range: len.max(1) }).collect();
                         let writes: Vec<VkWriteDescriptorSet> = infos
                             .iter()
                             .enumerate()

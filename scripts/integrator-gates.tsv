@@ -954,3 +954,5 @@ mosaic-vk	dsig-slab	lib	-	mosaic_vk::tests::	light	-	-
 mosaic-vk	dsig-slab	test:surface_programs	-	surface_programs_register_ssqmosvk1	light	-	-
 unimodular-venues	panzk-unimodular-clearing	lib	-	scoring_dealer dark_ladder incidence no_starvation account_tests	light	-	-
 proof-settled-flow	solana-squared-node	test:chaos_netsim	-	proved_flow::	heavy	SOLANA_SQUARED_SBF_SO=/home/ember/mdpool/dww-integ/sbf/current/solana_squared_sbf.so DSIG_SOLANA_SBF_SO=/home/ember/mdpool/dww-integ/sbf/current/dsig_solana_sbf.so	--nocapture
+binpcs-tiles	dsig-vulkan	test:binpcs_differential	-	tiled_codes_have_the_bytes_of_one_buffer tiled_binpcs_and_uniform_plan tiled_prefix_binpcs tiled_forest_and_chain_openings	light	DSIG_VULKAN_REQUIRE_GPU=1	--test-threads=1
+binpcs-tiles	dsig-vulkan	test:binpcs_differential	-	gpu_code_of_four_gibibytes_has_the_cpu_bytes	heavy	GATE_GB=14 DSIG_VULKAN_REQUIRE_GPU=1	--nocapture --test-threads=1

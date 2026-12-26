@@ -18,6 +18,8 @@
 // spread and the layers inside 1024-word tiles. Its only LDS is the twiddle tables (16 KiB a
 // workgroup), so eight waves of it fit a SIMD; each invocation stores its outputs directly.
 //
+// `pc.coset`: the block of a longer code that is transformed, as in `binpcs_lch_fft.comp`.
+//
 // Modes (`pc.mode = g`, the layers a pass takes):
 //   1: radix-2 butterfly at layer `s = pc.s_top`.
 //   2: radix-4 butterfly at layers `s_top, s_top - 1`.
@@ -35,7 +37,7 @@ layout(push_constant) uniform Push {
     uint m;
     uint d;
     uint s_top;
-    uint pad5;
+    uint coset;
     uint pad6;
     uint pad7;
 } pc;
@@ -81,9 +83,10 @@ void main() {
     uint chunk_mask = chunks_per_row - 1u;
     uint row_shift = pc.d - g - 5u;
 
-    uint64_t lane0 = tw_buf[s * 32u] ^ basis_sum_lane(s, lid);
-    uint64_t lane1 = (g >= 2u) ? (tw_buf[(s - 1u) * 32u] ^ basis_sum_lane(s - 1u, lid << 1u)) : 0ul;
-    uint64_t lane2 = (g >= 3u) ? (tw_buf[(s - 2u) * 32u] ^ basis_sum_lane(s - 2u, lid << 2u)) : 0ul;
+    uint c0 = pc.coset << h_bits;
+    uint64_t lane0 = tw_buf[s * 32u] ^ basis_sum_uniform(s, c0) ^ basis_sum_lane(s, lid);
+    uint64_t lane1 = (g >= 2u) ? (tw_buf[(s - 1u) * 32u] ^ basis_sum_uniform(s - 1u, c0 << 1u) ^ basis_sum_lane(s - 1u, lid << 1u)) : 0ul;
+    uint64_t lane2 = (g >= 3u) ? (tw_buf[(s - 2u) * 32u] ^ basis_sum_uniform(s - 2u, c0 << 2u) ^ basis_sum_lane(s - 2u, lid << 2u)) : 0ul;
 
     for (uint ch = gl_WorkGroupID.x * 4u + sg; ch < total_chunks; ch += gl_NumWorkGroups.x * 4u) {
         uint row = ch >> row_shift;

@@ -13,9 +13,9 @@
 // heap-ordered node array at node index `leaves + j`.
 //
 // A dispatch may hash one slice of a tree's leaves: `pc.first_leaf` is the index of its first leaf
-// (the address of the `j`-th leaf read is `first_leaf + j`). With `pc.dense == 0` the digest goes to
-// the heap node `leaves + first_leaf + j`; with `pc.dense != 0` to entry `first_leaf + j` of a plain
-// array of leaf digests (Tensor ZODA hashes the rows of Z one slice at a time, src/zoda.rs).
+// (the address of the `j`-th leaf read is `first_leaf + j`) and `pc.first_entry` the entry of `nodes`
+// its digest goes to: the leaf's node in the heap or in the heap's tile (src/tiles.rs), or its place
+// in a plain array of leaf digests (Tensor ZODA hashes the rows of Z one slice at a time, src/zoda.rs).
 //
 // Two input layouts via `pc.row_stride`:
 //   * `row_stride == 0`: contiguous fiber-major `rows[j * leaf_words + k]` (monolithic Stage-0
@@ -40,7 +40,7 @@ layout(push_constant) uniform Push {
     // stored words are zero.
     uint digest_words;
     uint first_leaf;
-    uint dense;
+    uint first_entry;
 } pc;
 
 const uint64_t BIN_DOMAIN_LEAF = 0x1Aul;
@@ -97,8 +97,7 @@ void absorb_last_and_store(inout uint64_t a[25], uint leaf_idx, uint branch) {
 #endif
     a[16] ^= BIN_PAD_END;
     keccak_p(a, ROUNDS);
-    uint node = pc.first_leaf + leaf_idx + (pc.dense != 0u ? 0u : pc.leaves);
-    uint out_base = node * 6u;
+    uint out_base = (pc.first_entry + leaf_idx) * 6u;
     if (branch != 0u) {
         [[unroll]] for (uint w = 4u; w < 6u; ++w) {
             nodes[out_base + w] = w < pc.digest_words ? a[w - 4u] : 0ul;

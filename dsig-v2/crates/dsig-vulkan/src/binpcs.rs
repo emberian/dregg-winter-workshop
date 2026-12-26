@@ -7,11 +7,16 @@
 //! and compute subgroup size 32 (`VK_EXT_subgroup_size_control`), returning a typed [`Error`]
 //! otherwise. Commitments, transcripts, and proof bytes are 100% bit-for-bit identical to the
 //! CPU reference provers in `dsig-binfield`.
+//!
+//! A code, a tree or a coefficient table longer than the device's largest storage buffer is held in
+//! several ([`crate::tiles`]). What stays one buffer: the opening's folded tables of
+//! `2^(word_vars - k0)` elements of the challenge field, `k0` the first fold (a commitment they would
+//! not fit is refused), and the coefficients and row weights of a [`PrefixBinPcs`].
 
 use std::cell::Cell;
 use std::rc::Rc;
 
-use dsig_binfield::merkle::{BIN_DIGEST_BYTES, BinDigest, BinMerkleHash, MerkleKind};
+use dsig_binfield::merkle::{BIN_DIGEST_BYTES, BinDigest, BinMerkleHash};
 use dsig_binfield::pcs::prefix::{
     AcceleratedPrefixProverState, PrefixBinPcs, PrefixBinPcsAccelerator, PrefixBinPcsProof,
     PrefixHidingError, PrefixOpeningCoins, PrefixProverState, SplitPrefixBinPcsProof,
@@ -28,7 +33,8 @@ use dsig_binfield::poly::{StreamingEq, eq_table};
 use dsig_binfield::{BIN_EXT_BYTES, BinExt, BinTranscript, ChallengeField, GF2_64};
 
 use crate::merkle::{check_open_indices, octopus_sibling_nodes};
-use crate::{Buffer, Device, Error, Kernel, Step, Wide, bytes_exts, copy_bytes_to_words, to_u32, u32s_as_bytes, words_as_bytes};
+use crate::tiles::{self, Coeffs, Encoder, Leaves, Tiled, append_leaves, append_levels, append_mobius, run_in_jobs};
+use crate::{Buffer, Device, Error, Kernel, Step, View, Wide, bytes_exts, copy_bytes_to_words, to_u32, u32s_as_bytes, words_as_bytes};
 
 /// Exact byte stride of a Phase-F 48-byte addressed binary Merkle digest (`6` `u64` words, zero padding).
 pub(crate) const BIN_DIGEST_STRIDE_BYTES: usize = BIN_DIGEST_BYTES;
@@ -173,14 +179,19 @@ fn pack_phi_nibble_lut<E: ChallengeField>(pows: &E::Bits<E>) -> Vec<u32> {
 /// A VRAM-resident Phase-F 48-byte addressed `TurboSHAKE256` Merkle tree, bit-identical to
 /// `dsig_binfield::merkle::BinMerkleTree`.
 pub struct GpuBinMerkleTree {
-    pub(crate) buffer: Buffer,
-    pub(crate) tree_id: u64,
-    pub(crate) leaves: usize,
-    pub(crate) root: BinDigest,
-    pub(crate) cap: Vec<BinDigest>,
+    nodes: Tiled,
+    tree_id: u64,
+    leaves: usize,
+    root: BinDigest,
+    cap: Vec<BinDigest>,
 }
 
 impl GpuBinMerkleTree {
+    /// The tree of a hashed heap `nodes` and its first nodes `cap` ([`cap_steps`]).
+    fn hashed(nodes: Tiled, tree_id: u64, leaves: usize, cap: Vec<BinDigest>) -> Self {
+        Self { nodes, tree_id, leaves, root: cap[1], cap }
+    }
+
     #[inline]
     pub fn tree(&self) -> u64 {
         self.tree_id
@@ -205,9 +216,7 @@ impl GpuBinMerkleTree {
         if end <= self.cap.len() {
             return Ok(self.cap[start..end].to_vec());
         }
-        let off = (start * BIN_DIGEST_STRIDE_BYTES) as u64;
-        let len = ((end - start) * BIN_DIGEST_STRIDE_BYTES) as u64;
-        dev.run_with(&[Step::Download(&self.buffer, off, len)], |slices| unpack_bin_digests(slices[0]))
+        dev.run_with(&self.nodes.read_steps(start, end - start), tiles::digests)
     }
 
     /// Gather only the Steiner/Octopus-deduplicated 48-byte sibling digests for sorted, strictly
@@ -256,25 +265,12 @@ impl GpuBinMerkleTree {
 
     /// Download the full `2 * leaves` heap into host RAM (testing / diagnostics).
     pub fn download_all(&self, dev: &Device) -> Result<Vec<BinDigest>, Error> {
-        let bytes = (2 * self.leaves * BIN_DIGEST_STRIDE_BYTES) as u64;
-        dev.run_with(&[Step::Download(&self.buffer, 0, bytes)], |slices| unpack_bin_digests(slices[0]))
+        dev.run_with(&self.nodes.read_steps(0, 2 * self.leaves), tiles::digests)
     }
 
     fn gather_nodes(&self, dev: &Device, nodes: &[usize]) -> Result<Vec<BinDigest>, Error> {
-        let mut remote_offsets: Vec<u64> = Vec::new();
-        for &node in nodes {
-            if node >= self.cap.len() {
-                remote_offsets.push((node * BIN_DIGEST_STRIDE_BYTES) as u64);
-            }
-        }
-        if remote_offsets.is_empty() {
-            return Ok(nodes.iter().map(|&n| self.cap[n]).collect());
-        }
-        let remote = dev.run_with(
-            &[Step::DownloadGather(&self.buffer, &remote_offsets, BIN_DIGEST_STRIDE_BYTES as u64)],
-            |slices| unpack_bin_digests(slices[0]),
-        )?;
-        let mut r_it = remote.into_iter();
+        let remote: Vec<usize> = nodes.iter().copied().filter(|&n| n >= self.cap.len()).collect();
+        let mut r_it = unpack_bin_digests(&self.nodes.gather(dev, &remote, 1)?).into_iter();
         let mut out = Vec::with_capacity(nodes.len());
         for &node in nodes {
             if node < self.cap.len() {
@@ -287,57 +283,31 @@ impl GpuBinMerkleTree {
     }
 }
 
-pub(crate) fn append_bin_merkle_dispatches<'a>(
+/// Hash the tree of the `leaves` leaves of `rows` into its heap `nodes` ([`Tiled::heap`]).
+#[allow(clippy::too_many_arguments)]
+fn append_bin_merkle_dispatches<'a>(
     dev: &Device,
     steps: &mut Vec<Step<'a>>,
     rows: &'a Buffer,
-    nodes: &'a Buffer,
+    nodes: &'a Tiled,
     leaves: usize,
     leaf_words: usize,
     tree_id: u64,
     row_stride: usize,
     suite: BinMerkleHash,
 ) -> Result<(), Error> {
-    if tree_id >= 256 {
-        return Err(Error::Shape(format!("binary Merkle tree_id {tree_id} >= 256")));
-    }
-    if leaves == 0 || !leaves.is_power_of_two() || leaf_words == 0 {
-        return Err(Error::Shape(format!("invalid binary Merkle shape: leaves={leaves}, leaf_words={leaf_words}")));
-    }
-    let dw = suite.width.words() as u32;
-    let (leaf_kernel, node_kernel) = match suite.kind {
-        MerkleKind::TurboShake => (Kernel::BinMerkleLeaf, Kernel::BinMerkleNode),
-        MerkleKind::Keccak => (Kernel::BinMerkleLeafKeccak, Kernel::BinMerkleNodeKeccak),
-    };
-    steps.push(Step::Dispatch8(
-        leaf_kernel,
-        vec![rows, nodes],
-        [
-            to_u32(leaves, "leaves")?,
-            to_u32(leaf_words, "leaf_words")?,
-            tree_id as u32,
-            to_u32(row_stride, "row_stride")?,
-            dw,
-            0,
-            0,
-            0,
-        ],
-        groups_capped(dev, leaves.div_ceil(64))?,
-    ));
-    let mut width = leaves / 2;
-    let mut level = 1u32;
-    while width >= 1 {
-        let w32 = to_u32(width, "merkle width")?;
-        steps.push(Step::Dispatch8(
-            node_kernel,
-            vec![nodes],
-            [w32, w32, tree_id as u32, level, dw, 0, 0, 0],
-            groups_capped(dev, width.div_ceil(64))?,
-        ));
-        width /= 2;
-        level += 1;
-    }
-    Ok(())
+    append_leaves(dev, steps, rows, Leaves { of: leaves, first: 0, count: leaves, leaf_words, row_stride }, nodes, tree_id, suite)?;
+    append_levels(dev, steps, nodes, leaves, tree_id, suite)
+}
+
+/// The zero fill of the heap's unused entry 0, which the cap's download reads.
+fn zero_entry(nodes: &Tiled) -> Step<'_> {
+    Step::Zero(&nodes.tiles()[0], BIN_DIGEST_STRIDE_BYTES as u64)
+}
+
+/// The download of the upper tree a [`GpuBinMerkleTree`] keeps on the host.
+fn cap_steps(nodes: &Tiled, leaves: usize) -> Vec<Step<'_>> {
+    nodes.read_steps(0, (2 * leaves).min(CAP_NODES))
 }
 
 // ------------------------------------------------------------------------------------------------
@@ -410,6 +380,25 @@ pub(crate) fn append_lch_fft_dispatches<'a>(
     m: usize,
     d: usize,
 ) -> Result<bool, Error> {
+    append_lch_fft_at(dev, steps, coeffs, buf_a, buf_b, tw_buf, num_rows, m, d, 0)
+}
+
+/// [`append_lch_fft_dispatches`] onto the evaluations `coset 2^d .. (coset + 1) 2^d` of a longer
+/// code, `tw_buf` the longer code's twiddles.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn append_lch_fft_at<'a>(
+    dev: &Device,
+    steps: &mut Vec<Step<'a>>,
+    coeffs: &'a Buffer,
+    buf_a: &'a Buffer,
+    buf_b: Option<&'a Buffer>,
+    tw_buf: &'a Buffer,
+    num_rows: usize,
+    m: usize,
+    d: usize,
+    coset: usize,
+) -> Result<bool, Error> {
+    let coset = to_u32(coset, "coset")?;
     let c = d.min(10);
     let s_cache = if d > c { (d - c).min(m) } else { 0 };
     let total_tiles = num_rows << (d - c);
@@ -422,7 +411,7 @@ pub(crate) fn append_lch_fft_dispatches<'a>(
             to_u32(m, "m")?,
             to_u32(d, "d")?,
             to_u32(s_cache, "s_cache")?,
-            0,
+            coset,
             0,
             0,
         ],
@@ -445,7 +434,7 @@ pub(crate) fn append_lch_fft_dispatches<'a>(
                 to_u32(m, "m")?,
                 to_u32(d, "d")?,
                 to_u32(s_top, "s_top")?,
-                0,
+                coset,
                 0,
                 0,
             ],
@@ -457,10 +446,14 @@ pub(crate) fn append_lch_fft_dispatches<'a>(
     Ok(flip)
 }
 
+/// The global passes of [`append_lch_fft_dispatches`]: the code lands in `buf_a` after an even number.
+pub(crate) fn lch_fft_passes(m: usize, d: usize) -> usize {
+    (d - d.min(10)).min(m).div_ceil(3)
+}
+
 #[inline]
 fn fft_needs_pingpong(m: usize, d: usize) -> bool {
-    let c = d.min(10);
-    d > c && (d - c).min(m) > 0
+    lch_fft_passes(m, d) > 0
 }
 
 // ------------------------------------------------------------------------------------------------
@@ -506,21 +499,14 @@ impl Device {
         if need_bytes > rows.size() {
             return Err(Error::Vulkan(crate::VulkanError::OutOfBounds));
         }
-        let node_bytes = (2 * leaves * BIN_DIGEST_STRIDE_BYTES) as u64;
-        let nodes = self.buffer(node_bytes)?;
-        let cap_count = (2 * leaves).min(CAP_NODES);
-        let cap_bytes = (cap_count * BIN_DIGEST_STRIDE_BYTES) as u64;
-        let mut steps = vec![
-            Step::Zero(&nodes, BIN_DIGEST_STRIDE_BYTES as u64),
-            Step::TimerStart,
-        ];
+        let nodes = Tiled::heap(self, leaves, tiles::chunk_bytes(self.info()))?;
+        let mut steps = vec![zero_entry(&nodes), Step::TimerStart];
         append_bin_merkle_dispatches(self, &mut steps, rows, &nodes, leaves, leaf_words, tree_id, row_stride, suite)?;
         steps.push(Step::TimerStop);
-        steps.push(Step::Download(&nodes, 0, cap_bytes));
-        let cap = self.run_with(&steps, |slices| unpack_bin_digests(slices[0]))?;
+        steps.extend(cap_steps(&nodes, leaves));
+        let cap = self.run_with(&steps, tiles::digests)?;
         drop(steps);
-        let root = cap[1];
-        Ok(GpuBinMerkleTree { buffer: nodes, tree_id, leaves, root, cap })
+        Ok(GpuBinMerkleTree::hashed(nodes, tree_id, leaves, cap))
     }
 
     /// Build a VRAM-resident 48-byte addressed [`GpuBinMerkleTree`] over `GF2_64` fibers.
@@ -537,22 +523,18 @@ impl Device {
         let leaves = values.len() / width;
         let raw = pack_gf64_words(values);
         let rows = self.buffer((raw.len() * 8) as u64)?;
-        let node_bytes = (2 * leaves * BIN_DIGEST_STRIDE_BYTES) as u64;
-        let nodes = self.buffer(node_bytes)?;
-        let cap_count = (2 * leaves).min(CAP_NODES);
-        let cap_bytes = (cap_count * BIN_DIGEST_STRIDE_BYTES) as u64;
+        let nodes = Tiled::heap(self, leaves, tiles::chunk_bytes(self.info()))?;
         let mut steps = vec![
             Step::Upload(&rows, words_as_bytes(&raw)),
-            Step::Zero(&nodes, BIN_DIGEST_STRIDE_BYTES as u64),
+            zero_entry(&nodes),
             Step::TimerStart,
         ];
         append_bin_merkle_dispatches(self, &mut steps, &rows, &nodes, leaves, width, tree_id, 0, suite)?;
         steps.push(Step::TimerStop);
-        steps.push(Step::Download(&nodes, 0, cap_bytes));
-        let cap = self.run_with(&steps, |slices| unpack_bin_digests(slices[0]))?;
+        steps.extend(cap_steps(&nodes, leaves));
+        let cap = self.run_with(&steps, tiles::digests)?;
         drop(steps);
-        let root = cap[1];
-        Ok(GpuBinMerkleTree { buffer: nodes, tree_id, leaves, root, cap })
+        Ok(GpuBinMerkleTree::hashed(nodes, tree_id, leaves, cap))
     }
 
     /// Build a VRAM-resident 48-byte addressed [`GpuBinMerkleTree`] over fibers of a challenge field.
@@ -569,22 +551,18 @@ impl Device {
         let leaves = values.len() / width;
         let raw = pack_exts_u32(values);
         let rows = self.buffer((raw.len() * 4) as u64)?;
-        let node_bytes = (2 * leaves * BIN_DIGEST_STRIDE_BYTES) as u64;
-        let nodes = self.buffer(node_bytes)?;
-        let cap_count = (2 * leaves).min(CAP_NODES);
-        let cap_bytes = (cap_count * BIN_DIGEST_STRIDE_BYTES) as u64;
+        let nodes = Tiled::heap(self, leaves, tiles::chunk_bytes(self.info()))?;
         let mut steps = vec![
             Step::Upload(&rows, u32s_as_bytes(&raw)),
-            Step::Zero(&nodes, BIN_DIGEST_STRIDE_BYTES as u64),
+            zero_entry(&nodes),
             Step::TimerStart,
         ];
         append_bin_merkle_dispatches(self, &mut steps, &rows, &nodes, leaves, width * E::WORDS, tree_id, 0, suite)?;
         steps.push(Step::TimerStop);
-        steps.push(Step::Download(&nodes, 0, cap_bytes));
-        let cap = self.run_with(&steps, |slices| unpack_bin_digests(slices[0]))?;
+        steps.extend(cap_steps(&nodes, leaves));
+        let cap = self.run_with(&steps, tiles::digests)?;
         drop(steps);
-        let root = cap[1];
-        Ok(GpuBinMerkleTree { buffer: nodes, tree_id, leaves, root, cap })
+        Ok(GpuBinMerkleTree::hashed(nodes, tree_id, leaves, cap))
     }
 
     /// Evaluate the `GF(2^64)` binary Möbius transform on `words` (`2^m` words) on the GPU.
@@ -879,6 +857,8 @@ pub struct BinPcsGpuStats {
     pub pow_gpu_kernel_ms: f64,
     pub gf64_rank_calls: usize,
     pub gf64_rank_gpu_kernel_ms: f64,
+    /// Commitments whose codeword was held in several buffers ([`crate::tiles`]).
+    pub tiled_commits: usize,
 }
 
 /// `DSIG_PCS_TRACE=1` prints each phase of a GPU opening to stderr: its wall milliseconds and
@@ -908,12 +888,44 @@ pub struct GpuBinProverState {
     stats: Rc<Cell<BinPcsGpuStats>>,
     params: BinPcsParams,
     commitment: BinCommitment,
-    coeffs_buf: Buffer,
-    code0_buf: Buffer,
+    coeffs: Tiled,
+    code0: Tiled,
     tree0: GpuBinMerkleTree,
+    /// The most bytes of a buffer of a tiled table.
+    chunk: u64,
 }
 
 impl GpuBinProverState {
+    /// Buffers that hold the coefficients, the codeword and the tree.
+    pub fn tiles(&self) -> (usize, usize, usize) {
+        (self.coeffs.tiles().len(), self.code0.tiles().len(), self.tree0.nodes.tiles().len())
+    }
+
+    /// The queried fibers of the codeword.
+    fn stage0_fibers(&self, queries: &[usize]) -> Result<Vec<GF2_64>, Error> {
+        let f0 = 1usize << self.params.fold_schedule[0];
+        let at: Vec<usize> = queries.iter().map(|&q| q * f0).collect();
+        Ok(copy_bytes_to_words(&self.code0.gather(&self.dev, &at, f0)?).into_iter().map(GF2_64).collect())
+    }
+
+    /// `binpcs_first_stage` mode 1 over the words in VRAM: `out[h]` the dot of block `h`'s positions
+    /// `from..` with `row`, plus `add[h]`; a tile of the words is a run of blocks.
+    #[allow(clippy::too_many_arguments)]
+    fn block_dot_steps<'b, E: ChallengeField>(&'b self, row: &'b Buffer, add: Option<&'b Buffer>, dummy: &'b Buffer, out: &'b Buffer, k: usize, from: usize, steps: &mut Vec<Step<'b>>) -> Result<(), Error> {
+        let blocks = 1usize << (self.coeffs.lg() - k);
+        let bytes = (blocks * E::BYTES) as u64;
+        for (i, words) in self.coeffs.tiles().iter().enumerate() {
+            let at = i as u64 * bytes;
+            steps.push(Step::DispatchOn(
+                Wide::BinPcsFirstStage.at::<E>(),
+                vec![words.whole(), row.whole(), add.map_or(dummy.whole(), |a| a.part(at, bytes)), out.part(at, bytes)],
+                [MODE_FS_BLOCK_DOT, to_u32(blocks, "blocks")?, to_u32(1 << k, "stride")?, to_u32(from, "from")?, u32::from(add.is_some()), 0, 0, 0],
+                groups_capped(&self.dev, blocks.div_ceil(256))?,
+            ));
+        }
+        Ok(())
+    }
+
     #[inline]
     pub fn commitment(&self) -> &BinCommitment {
         &self.commitment
@@ -925,11 +937,13 @@ impl GpuBinProverState {
     }
 
     fn record_kernel_ms(&self) {
-        if let Some(ms) = self.dev.last_kernel_ms() {
-            let mut s = self.stats.get();
-            s.gpu_kernel_ms += ms;
-            self.stats.set(s);
-        }
+        self.add_kernel_ms(self.dev.last_kernel_ms().unwrap_or(0.0));
+    }
+
+    fn add_kernel_ms(&self, ms: f64) {
+        let mut s = self.stats.get();
+        s.gpu_kernel_ms += ms;
+        self.stats.set(s);
     }
 
     /// The first stage's block lanes of the words in VRAM under each of `his`
@@ -945,7 +959,7 @@ impl GpuBinProverState {
         let out_bytes = (his.len() * kk * 64 * E::BYTES) as u64;
         let out_buf = self.dev.buffer(out_bytes)?;
         let mut steps = vec![Step::Zero(&out_buf, out_bytes), Step::TimerStart];
-        bw.dispatches(&self.dev, &self.coeffs_buf, &out_buf, kk, &mut steps)?;
+        bw.dispatches_on_tiles(&self.dev, &self.coeffs, &out_buf, kk, &mut steps)?;
         steps.push(Step::TimerStop);
         steps.push(Step::Download(&out_buf, 0, out_bytes));
         let lanes = self.dev.run_with(&steps, |slices| unpack_exts_bytes(slices[0]))?;
@@ -966,61 +980,57 @@ impl GpuBinProverState {
         let tab_buf = self.dev.buffer((tab.len() * 4) as u64)?;
         let out_buf = self.dev.buffer(out_bytes)?;
         let dummy = self.dev.buffer(16)?;
-        let steps = [
-            Step::Upload(&tab_buf, u32s_as_bytes(&tab)),
-            Step::TimerStart,
-            Step::Dispatch8(
-                Wide::BinPcsFirstStage.at::<E>(),
-                vec![&self.coeffs_buf, &tab_buf, &dummy, &out_buf],
-                [1, to_u32(h_len, "h_len")?, to_u32(kk, "stride")?, to_u32(from, "from")?, 0, 0, 0, 0],
-                groups_capped(&self.dev, h_len.div_ceil(256))?,
-            ),
-            Step::TimerStop,
-            Step::Download(&out_buf, 0, out_bytes),
-        ];
+        let mut steps = vec![Step::Upload(&tab_buf, u32s_as_bytes(&tab)), Step::TimerStart];
+        self.block_dot_steps::<E>(&tab_buf, None, &dummy, &out_buf, k, from, &mut steps)?;
+        steps.push(Step::TimerStop);
+        steps.push(Step::Download(&out_buf, 0, out_bytes));
         let out = self.dev.run_with(&steps, |slices| unpack_exts_bytes(slices[0]))?;
         self.record_kernel_ms();
         Ok(out)
     }
 
     /// The blocks `h <= mask_hi` of the words in VRAM ([`StageCoeffs::gather_blocks`]), gathered
-    /// on the device (GATHER, mode 5) and downloaded as one buffer.
+    /// on the device (GATHER, mode 5), one buffer a tile of the words, and downloaded.
     fn gpu_gather_blocks<E: ChallengeField>(&self, mask_hi: usize, k: usize) -> Result<Vec<GF2_64>, Error> {
-        let mut idx = Vec::with_capacity(1 << mask_hi.count_ones());
+        // The submasks in increasing order, so those of one tile are consecutive.
+        let tile_blocks = self.coeffs.lg() - k;
+        let mut of_tile: Vec<Vec<u32>> = vec![Vec::new(); self.coeffs.tiles().len()];
         let mut sub = 0usize;
         loop {
-            idx.push(to_u32(sub, "block")?);
+            of_tile[sub >> tile_blocks].push(to_u32(sub & ((1 << tile_blocks) - 1), "block")?);
             if sub == mask_hi {
                 break;
             }
             sub = sub.wrapping_sub(mask_hi) & mask_hi;
         }
         let len = 2usize << k;
-        let out_bytes = (idx.len() * len * 4) as u64;
-        let idx_buf = self.dev.buffer((idx.len() * 4) as u64)?;
-        let out = self.dev.buffer(out_bytes)?;
         let dummy = self.dev.buffer(16)?;
-        let steps = [
-            Step::Upload(&idx_buf, u32s_as_bytes(&idx)),
-            Step::TimerStart,
-            gather_dispatch::<E>(&self.coeffs_buf, &dummy, &idx_buf, &out, idx.len(), len, true, &self.dev)?,
-            Step::TimerStop,
-            Step::Download(&out, 0, out_bytes),
-        ];
-        let words = self.dev.run_with(&steps, |slices| copy_bytes_to_words(slices[0]).into_iter().map(GF2_64).collect())?;
+        let mut reads = Vec::with_capacity(of_tile.len());
+        for (idx, words) in of_tile.iter().zip(self.coeffs.tiles()).filter(|(idx, _)| !idx.is_empty()) {
+            reads.push((idx, words, self.dev.buffer((idx.len() * 4) as u64)?, self.dev.buffer((idx.len() * len * 4) as u64)?));
+        }
+        let mut steps: Vec<Step<'_>> = reads.iter().map(|(idx, _, idx_buf, _)| Step::Upload(idx_buf, u32s_as_bytes(idx))).collect();
+        steps.push(Step::TimerStart);
+        for (idx, words, idx_buf, out) in &reads {
+            steps.push(gather_dispatch::<E>(words, &dummy, idx_buf, out, idx.len(), len, true, &self.dev)?);
+        }
+        steps.push(Step::TimerStop);
+        steps.extend(reads.iter().map(|(_, _, _, out)| Step::Download(out, 0, out.size())));
+        let words = self.dev.run_with(&steps, |slices| slices.iter().flat_map(|s| copy_bytes_to_words(s)).map(GF2_64).collect())?;
         self.record_kernel_ms();
         Ok(words)
     }
 
     /// The code of the stage that starts at fold step `step` and its 48-byte addressed
-    /// `GpuBinMerkleTree` in one submission, downloading only the upper cap (`<= 96 KiB`).
+    /// `GpuBinMerkleTree`, downloading only the upper cap (`<= 96 KiB`).
     ///
     /// The `k` affine folds of the previous stage's code are the code of the polynomial those
     /// folds left (BaseFold: a fold of `Enc(p)` is `Enc` of the folded `p`), so the code is not
     /// folded: the folded polynomial, its `2^m` low novel-basis coefficients and the high one at
     /// index `2^m` (`m = word_vars - step`), is encoded on the step-`step` domain of `2^(m + R)`
     /// points, as [`dsig_binfield::pcs::final_codeword`] encodes the final polynomial: one additive
-    /// transform per `GF(2^64)` limb on `2^(m + 1)` coefficients, then the limbs interleaved.
+    /// transform per `GF(2^64)` limb on `2^(m + 1)` coefficients, then the limbs interleaved. A code
+    /// in tiles is encoded, interleaved and hashed a span of tiles at a time ([`Encoder`]).
     #[allow(clippy::too_many_arguments)]
     fn gpu_encode_stage_and_commit_tree<E: ChallengeField>(
         &self,
@@ -1031,75 +1041,95 @@ impl GpuBinProverState {
         step: usize,
         tree_id: u64,
         next_fold: usize,
-    ) -> Result<(Buffer, GpuBinMerkleTree), Error> {
+    ) -> Result<(Tiled, GpuBinMerkleTree), Error> {
         let m = params.word_vars - step;
         let vars = m + 1;
         let d = m + params.log_inv_rate;
         let n_low = 1usize << m;
         let n_coeffs = 1usize << vars;
-        let n_code = 1usize << d;
         let next_width = 1usize << next_fold;
-        let leaves = n_code / next_width;
+        let leaves = (1usize << d) / next_width;
         let tw = pack_subspaces_from(subs, step, vars);
         let tw_buf = self.dev.buffer((tw.len() * 8) as u64)?;
-        let limbs_in = self.dev.buffer((E::WORDS * n_coeffs * 8) as u64)?;
-        let limbs_a = self.dev.buffer((E::WORDS * n_code * 8) as u64)?;
-        let limbs_b = if fft_needs_pingpong(vars, d) { Some(self.dev.buffer((E::WORDS * n_code * 8) as u64)?) } else { None };
-        let code = self.dev.buffer((n_code * E::BYTES) as u64)?;
-        let nodes = self.dev.buffer((2 * leaves * BIN_DIGEST_STRIDE_BYTES) as u64)?;
-        let cap_count = (2 * leaves).min(CAP_NODES);
-        let cap_bytes = (cap_count * BIN_DIGEST_STRIDE_BYTES) as u64;
+        let code = Tiled::new(&self.dev, d, E::BYTES as u64, self.chunk)?;
+        let lg = code.lg();
+        if next_fold > lg {
+            return Err(Error::Shape(format!("fibers of 2^{next_fold} elements in tiles of 2^{lg}")));
+        }
+        let nodes = Tiled::heap(&self.dev, leaves, self.chunk)?;
+        // One row of coefficients a limb.
+        let limbs_in = Tiled::new(&self.dev, vars, E::BYTES as u64, self.chunk)?;
+        let encoder = Encoder { twiddles: &tw_buf, subs, first: step, rows: E::WORDS, m: vars, lg };
+        let limbs = (0..encoder.span()).map(|_| self.dev.buffer((E::BYTES << lg) as u64)).collect::<Result<Vec<_>, _>>()?;
+        let spare = if encoder.span() > 1 || fft_needs_pingpong(vars, lg) { Some(self.dev.buffer((E::BYTES << lg) as u64)?) } else { None };
         let dummy = self.dev.buffer(16)?;
 
         let high_bytes = pack_exts_u32(&[high]);
-        let mut steps = vec![Step::Upload(&tw_buf, words_as_bytes(&tw)), Step::Zero(&nodes, BIN_DIGEST_STRIDE_BYTES as u64)];
-        // The coefficients as one BinExt table of `2^(m + 1)` entries (low part, high, zeros), then
-        // one `GF(2^64)` row per limb.
+        let mut steps = vec![Step::Upload(&tw_buf, words_as_bytes(&tw)), zero_entry(&nodes)];
+        // The coefficients (low part, high, zeros) as one `GF(2^64)` row per limb.
+        let in_lg = limbs_in.lg();
         let padded;
-        let host_rows;
+        let host_rows: Vec<Vec<u64>>;
         match p {
-            StagePoly::Device(buf) => {
+            StagePoly::Device(buf) if in_lg == vars => {
                 padded = self.dev.buffer((n_coeffs * E::BYTES) as u64)?;
                 steps.push(Step::Zero(&padded, (n_coeffs * E::BYTES) as u64));
                 steps.push(Step::Copy(buf, 0, &padded, 0, (n_low * E::BYTES) as u64));
                 steps.push(Step::UploadAt(&padded, (n_low * E::BYTES) as u64, u32s_as_bytes(&high_bytes)));
-                steps.push(Step::TimerStart);
-                steps.push(Step::Dispatch8(
-                    Wide::BinPcsMobius.at::<E>(),
-                    vec![&padded, &dummy, &limbs_in],
-                    [MODE_DEINTERLEAVE_EXT, to_u32(n_coeffs, "n_coeffs")?, 0, 0, 0, 0, 0, 0],
-                    groups_capped(&self.dev, n_coeffs.div_ceil(256))?,
-                ));
+                steps.push(self.limbs_step::<E>(MODE_DEINTERLEAVE_EXT, padded.whole(), limbs_in.tiles()[0].whole(), &dummy, n_coeffs)?);
+            }
+            StagePoly::Device(buf) => {
+                // A tile holds at most the low half: tiles of it, then the tile of `high`, then zeros.
+                let bytes = (E::BYTES << in_lg) as u64;
+                let low_tiles = n_low >> in_lg;
+                for (i, tile) in limbs_in.tiles().iter().enumerate() {
+                    if i < low_tiles {
+                        steps.push(self.limbs_step::<E>(MODE_DEINTERLEAVE_EXT, buf.part(i as u64 * bytes, bytes), tile.whole(), &dummy, 1 << in_lg)?);
+                    } else {
+                        steps.push(Step::Zero(tile, bytes));
+                    }
+                }
+                for l in 0..E::WORDS {
+                    steps.push(Step::UploadAt(&limbs_in.tiles()[low_tiles], (l << in_lg) as u64 * 8, u32s_as_bytes(&high_bytes[2 * l..2 * l + 2])));
+                }
             }
             StagePoly::Host(low) => {
                 assert_eq!(low.len(), n_low, "the stage's low coefficients");
-                let mut rows = vec![0u64; E::WORDS * n_coeffs];
+                let mut rows = vec![vec![0u64; E::WORDS << in_lg]; limbs_in.tiles().len()];
                 for (i, x) in low.iter().chain(core::iter::once(&high)).enumerate() {
                     for (l, limb) in x.words().iter().enumerate() {
-                        rows[l * n_coeffs + i] = limb.0;
+                        rows[i >> in_lg][(l << in_lg) | (i & ((1 << in_lg) - 1))] = limb.0;
                     }
                 }
                 host_rows = rows;
-                steps.push(Step::Upload(&limbs_in, words_as_bytes(&host_rows)));
-                steps.push(Step::TimerStart);
+                steps.extend(host_rows.iter().zip(limbs_in.tiles()).map(|(rows, tile)| Step::Upload(tile, words_as_bytes(rows))));
             }
         }
-        let in_b = append_lch_fft_dispatches(&self.dev, &mut steps, &limbs_in, &limbs_a, limbs_b.as_ref(), &tw_buf, E::WORDS, vars, d)?;
-        let limbs_out = if in_b { limbs_b.as_ref().expect("ping-pong buffer") } else { &limbs_a };
-        steps.push(Step::Dispatch8(
+        let span: Vec<&Buffer> = limbs.iter().collect();
+        for first_tile in (0..code.tiles().len()).step_by(encoder.span()) {
+            encoder.append(&self.dev, &mut steps, Coeffs::Tiles(&limbs_in), first_tile, &span, spare.as_ref())?;
+            for (i, limbs) in limbs.iter().enumerate() {
+                let (at, tile) = (first_tile + i, &code.tiles()[first_tile + i]);
+                steps.push(self.limbs_step::<E>(MODE_INTERLEAVE_EXT, limbs.whole(), tile.whole(), &dummy, 1 << lg)?);
+                let count = (1usize << lg) / next_width;
+                let here = Leaves { of: leaves, first: at * count, count, leaf_words: next_width * E::WORDS, row_stride: 0 };
+                append_leaves(&self.dev, &mut steps, tile, here, &nodes, tree_id, params.merkle_hash())?;
+            }
+        }
+        append_levels(&self.dev, &mut steps, &nodes, leaves, tree_id, params.merkle_hash())?;
+        let (cap, ms) = run_in_jobs(&self.dev, steps, cap_steps(&nodes, leaves), tiles::digests)?;
+        self.add_kernel_ms(ms);
+        Ok((code, GpuBinMerkleTree::hashed(nodes, tree_id, leaves, cap)))
+    }
+
+    /// `binpcs_mobius` mode 3 or 4: `n` elements between their limbs' rows and one after the other.
+    fn limbs_step<'b, E: ChallengeField>(&self, mode: u32, from: View<'b>, to: View<'b>, dummy: &'b Buffer, n: usize) -> Result<Step<'b>, Error> {
+        Ok(Step::DispatchOn(
             Wide::BinPcsMobius.at::<E>(),
-            vec![limbs_out, &dummy, &code],
-            [MODE_INTERLEAVE_EXT, to_u32(n_code, "n_code")?, 0, 0, 0, 0, 0, 0],
-            groups_capped(&self.dev, n_code.div_ceil(256))?,
-        ));
-        append_bin_merkle_dispatches(&self.dev, &mut steps, &code, &nodes, leaves, next_width * E::WORDS, tree_id, 0, params.merkle_hash())?;
-        steps.push(Step::TimerStop);
-        steps.push(Step::Download(&nodes, 0, cap_bytes));
-        let cap = self.dev.run_with(&steps, |slices| unpack_bin_digests(slices[0]))?;
-        self.record_kernel_ms();
-        drop(steps);
-        let root = cap[1];
-        Ok((code, GpuBinMerkleTree { buffer: nodes, tree_id, leaves, root, cap }))
+            vec![from, dummy.whole(), to],
+            [mode, to_u32(n, "elements")?, 0, 0, 0, 0, 0, 0],
+            groups_capped(&self.dev, n.div_ceil(256))?,
+        ))
     }
 
     fn open_after_bind_impl<E: ChallengeField>(
@@ -1172,7 +1202,7 @@ impl GpuBinProverState {
         let mut sumcheck = Vec::with_capacity(params.word_vars);
         let mut fold_terms = Vec::with_capacity(total_folds);
         let mut inner_roots = Vec::with_capacity(params.fold_schedule.len() - 1);
-        let mut inner_stages: Vec<(Buffer, GpuBinMerkleTree, usize)> =
+        let mut inner_stages: Vec<(Tiled, GpuBinMerkleTree, usize)> =
             Vec::with_capacity(params.fold_schedule.len() - 1);
         let mut canopies: Vec<Vec<BinDigest>> =
             Vec::with_capacity(if canopy_depth.is_some() { params.fold_schedule.len() } else { 0 });
@@ -1403,6 +1433,7 @@ impl GpuBinProverState {
         let pow_accel = Rc::new(GpuBinPcsAccelerator {
             dev: self.dev.clone(),
             stats: self.stats.clone(),
+            chunk: self.chunk,
         });
         let (pow_nonce, ext_pow) = dsig_field::duplex::with_pow_accelerator(pow_accel, || {
             apply_pow(t, params.pow_bits)
@@ -1444,38 +1475,23 @@ impl GpuBinProverState {
         let mut openings = Vec::with_capacity(params.fold_schedule.len());
         // Stage 0: gather queried `GF2_64` fibers + Octopus siblings from VRAM.
         {
-            let f0 = 1usize << params.fold_schedule[0];
-            let fiber_bytes = (f0 * 8) as u64;
-            let offsets: Vec<u64> = queries.iter().map(|&q| (q as u64) * fiber_bytes).collect();
-            let base_fibers: Vec<GF2_64> = self
-                .dev
-                .run_with(&[Step::DownloadGather(&self.code0_buf, &offsets, fiber_bytes)], |slices| {
-                    copy_bytes_to_words(slices[0]).into_iter().map(GF2_64).collect()
-                })?;
+            let base_fibers = self.stage0_fibers(&queries)?;
             let siblings = self.tree0.open(&self.dev, &queries)?;
             openings.push(TreeOpening { base_fibers, ext_fibers: Vec::new(), siblings });
         }
         // Inner stages `1..S-1`: gather ONLY non-elided `BinExt` symbols + Octopus siblings from VRAM!
         let mut stage_queries = queries;
-        for (code_buf, tree, k_fold) in &inner_stages {
+        for (code, tree, k_fold) in &inner_stages {
             let mut next_q: Vec<usize> = stage_queries.iter().map(|&q| q >> *k_fold).collect();
             next_q.dedup();
             let width = 1usize << *k_fold;
-            let mut sym_offsets = Vec::with_capacity(next_q.len() * width - stage_queries.len());
+            let mut symbols = Vec::with_capacity(next_q.len() * width - stage_queries.len());
             for_each_inner_symbol(&next_q, *k_fold, &stage_queries, |idx, off, elided| {
                 if elided.is_none() {
-                    let pos = next_q[idx] * width + off;
-                    sym_offsets.push((pos * E::BYTES) as u64);
+                    symbols.push(next_q[idx] * width + off);
                 }
             });
-            let ext_fibers = if sym_offsets.is_empty() {
-                Vec::new()
-            } else {
-                self.dev.run_with(
-                    &[Step::DownloadGather(code_buf, &sym_offsets, E::BYTES as u64)],
-                    |slices| unpack_exts_bytes(slices[0]),
-                )?
-            };
+            let ext_fibers = unpack_exts_bytes(&code.gather(&self.dev, &symbols, 1)?);
             let siblings = tree.open(&self.dev, &next_q)?;
             openings.push(TreeOpening { base_fibers: Vec::new(), ext_fibers, siblings });
             stage_queries = next_q;
@@ -1507,49 +1523,35 @@ impl GpuBinProverState {
     fn gather_canopy_paths<E: ChallengeField>(
         &self,
         params: &BinPcsParams,
-        inner_stages: &[(Buffer, GpuBinMerkleTree, usize)],
+        inner_stages: &[(Tiled, GpuBinMerkleTree, usize)],
         drawn: &[usize],
     ) -> Result<(Vec<TreeOpening<E>>, Vec<Vec<BinDigest>>), Error> {
         let mut openings = Vec::with_capacity(params.fold_schedule.len());
         let mut canopies = Vec::with_capacity(params.fold_schedule.len());
 
-        let f0 = 1usize << params.fold_schedule[0];
         let c0 = params.canopy_depth(self.tree0.num_leaves().trailing_zeros() as usize);
-        let fiber0_bytes = (f0 * 8) as u64;
-        let offsets0: Vec<u64> = drawn.iter().map(|&q| (q as u64) * fiber0_bytes).collect();
-        let base_fibers: Vec<GF2_64> = self
-            .dev
-            .run_with(&[Step::DownloadGather(&self.code0_buf, &offsets0, fiber0_bytes)], |slices| {
-                copy_bytes_to_words(slices[0]).into_iter().map(GF2_64).collect()
-            })?;
+        let base_fibers = self.stage0_fibers(drawn)?;
         let siblings0 = self.tree0.paths(&self.dev, drawn, c0)?;
         openings.push(TreeOpening { base_fibers, ext_fibers: Vec::new(), siblings: siblings0 });
         canopies.push(self.tree0.level(&self.dev, c0)?);
 
         let mut prev: Vec<usize> = drawn.to_vec();
-        for (code_buf, tree, k) in inner_stages {
+        for (code, tree, k) in inner_stages {
             let width = 1usize << *k;
             let c = params.canopy_depth(tree.num_leaves().trailing_zeros() as usize);
-            let mut sym_offsets = Vec::with_capacity(drawn.len() * (width - 1));
+            let mut symbols = Vec::with_capacity(drawn.len() * (width - 1));
             let mut next_drawn = Vec::with_capacity(drawn.len());
             for &q in &prev {
                 let fiber = q >> *k;
                 let folded = q & (width - 1);
                 for off in 0..width {
                     if off != folded {
-                        sym_offsets.push(((fiber * width + off) * E::BYTES) as u64);
+                        symbols.push(fiber * width + off);
                     }
                 }
                 next_drawn.push(fiber);
             }
-            let ext_fibers = if sym_offsets.is_empty() {
-                Vec::new()
-            } else {
-                self.dev.run_with(
-                    &[Step::DownloadGather(code_buf, &sym_offsets, E::BYTES as u64)],
-                    |slices| unpack_exts_bytes(slices[0]),
-                )?
-            };
+            let ext_fibers = unpack_exts_bytes(&code.gather(&self.dev, &symbols, 1)?);
             let siblings = tree.paths(&self.dev, &next_drawn, c)?;
             openings.push(TreeOpening { base_fibers: Vec::new(), ext_fibers, siblings });
             canopies.push(tree.level(&self.dev, c)?);
@@ -1711,6 +1713,49 @@ impl<E: ChallengeField> BanksWeights<E> {
     }
 }
 
+impl<E: ChallengeField> BanksWeights<E> {
+    /// [`Self::dispatches`] over words in tiles, one a claim and tile. A tile is a run of whole
+    /// blocks, or, when a block is longer, a part of one: then the block's part of the low table.
+    fn dispatches_on_tiles<'b>(&'b self, dev: &Device, words: &'b Tiled, out: &'b Buffer, stride: usize, steps: &mut Vec<Step<'b>>) -> Result<(), Error> {
+        if let Some(words) = words.single() {
+            return self.dispatches(dev, words, out, stride, steps);
+        }
+        let rows = (1usize << words.lg()) / stride;
+        let lo_len = self.lo_len.min(rows);
+        let blocks = rows / lo_len;
+        let (sums, lanes) = ((16 * E::BYTES) as u64, (stride * 64 * E::BYTES) as u64);
+        let (groups, tile_groups) = (self.lo_len.div_ceil(4), lo_len.div_ceil(4));
+        let q_groups = stride.div_ceil(4);
+        let n_bgroups = blocks.min(BANKS_BLOCK_GROUPS);
+        for (i, tile) in words.tiles().iter().enumerate() {
+            let (block, row) = (i * rows / self.lo_len, i * rows % self.lo_len);
+            for c in 0..self.claims {
+                steps.push(Step::DispatchOn(
+                    Wide::BinPcsFirstStage.at::<E>(),
+                    vec![
+                        tile.whole(),
+                        self.subsets.part((c * groups + row / 4) as u64 * sums, tile_groups as u64 * sums),
+                        self.scales.whole(),
+                        out.part(c as u64 * lanes, lanes),
+                    ],
+                    [
+                        MODE_FS_BANKS,
+                        to_u32(blocks, "n_blocks")?,
+                        to_u32(stride, "stride")?,
+                        to_u32(lo_len, "lo_len")?,
+                        to_u32(q_groups, "q_groups")?,
+                        to_u32(n_bgroups, "n_bgroups")?,
+                        0,
+                        to_u32(c * self.n_blocks + block, "first block")?,
+                    ],
+                    to_u32(q_groups * n_bgroups, "groups")?,
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
 impl<'a, E: ChallengeField> GpuColumns<'a, E> {
     fn new(st: &'a GpuBinProverState, k: usize) -> Result<Self, Error> {
         let h_len = (1usize << st.params.word_vars) >> k;
@@ -1802,12 +1847,7 @@ impl<'a, E: ChallengeField> GpuColumns<'a, E> {
         if beta.is_some() {
             steps.push(Step::Dispatch8(Wide::BinPcsFirstStage.at::<E>(), vec![&dummy, &self.tau, &beta_buf, &self.delta], [MODE_FS_DELTA, h, 0, 0, 0, 0, 0, 0], groups));
         }
-        steps.push(Step::Dispatch8(
-            Wide::BinPcsFirstStage.at::<E>(),
-            vec![&self.st.coeffs_buf, &row_buf, &dummy, &self.l],
-            [MODE_FS_BLOCK_DOT, h, to_u32(1 << self.k, "stride")?, to_u32(from, "from")?, 0, 0, 0, 0],
-            groups,
-        ));
+        self.st.block_dot_steps::<E>(&row_buf, None, &dummy, &self.l, self.k, from, &mut steps)?;
         steps.push(Step::Dispatch8(
             Wide::BinPcsFirstStage.at::<E>(),
             vec![&dummy, &self.l, &sc_buf, &self.tau],
@@ -1933,12 +1973,7 @@ impl<'a, E: ChallengeField> GpuColumns<'a, E> {
         if beta.is_some() {
             steps.push(Step::Dispatch8(Wide::BinPcsFirstStage.at::<E>(), vec![&dummy, &self.tau, &beta_buf, &self.delta], [MODE_FS_DELTA, h, 0, 0, 0, 0, 0, 0], groups));
         }
-        steps.push(Step::Dispatch8(
-            Wide::BinPcsFirstStage.at::<E>(),
-            vec![&self.st.coeffs_buf, &row_buf, &self.delta, &p],
-            [MODE_FS_BLOCK_DOT, h, to_u32(1 << self.k, "stride")?, 0, 1, 0, 0, 0],
-            groups,
-        ));
+        self.st.block_dot_steps::<E>(&row_buf, Some(&self.delta), &dummy, &p, self.k, 0, &mut steps)?;
         if let Some(bw) = weights {
             let span = bw.lo_len.min(FOLDED_W_SPAN);
             steps.push(Step::Dispatch8(
@@ -2048,12 +2083,7 @@ impl AcceleratedBinProverState for GpuBinProverState {
 
     fn open_stage0(&self, queries: &[usize]) -> TreeOpening {
         let open = || -> Result<TreeOpening, Error> {
-            let fiber_bytes = (8usize << self.params.fold_schedule[0]) as u64;
-            let offsets: Vec<u64> = queries.iter().map(|&q| q as u64 * fiber_bytes).collect();
-            let base_fibers = self.dev.run_with(&[Step::DownloadGather(&self.code0_buf, &offsets, fiber_bytes)], |slices| {
-                copy_bytes_to_words(slices[0]).into_iter().map(GF2_64).collect()
-            })?;
-            Ok(TreeOpening { base_fibers, ext_fibers: Vec::new(), siblings: self.tree0.open(&self.dev, queries)? })
+            Ok(TreeOpening { base_fibers: self.stage0_fibers(queries)?, ext_fibers: Vec::new(), siblings: self.tree0.open(&self.dev, queries)? })
         };
         open().unwrap_or_else(|e| panic!("Vulkan stage-0 opening failed inside explicit GPU accelerator (no silent CPU fallback): {e}"))
     }
@@ -2078,19 +2108,19 @@ impl<E: ChallengeField> AcceleratedOpening<E> for GpuBinProverState {
 
 /// Device bytes of a GPU commitment with `params` on a device of `info`
 /// ([`GpuBinPcsAccelerator::commit_checked`]): while it runs (the coefficients, the codeword and
-/// its ping-pong partner, the tree, the subspace twiddles) and resident after it
-/// ([`GpuBinProverState`]: coefficients, codeword, tree).
+/// its ping-pong partner, or one spare tile of a codeword in tiles, the tree, the subspace twiddles)
+/// and resident after it ([`GpuBinProverState`]: coefficients, codeword, tree).
 pub fn commit_state_bytes(info: &crate::DeviceInfo, params: &BinPcsParams) -> Result<(u64, u64), Error> {
     let b = |n: u64| crate::buffer_bytes(info, n);
+    let chunk = tiles::chunk_bytes(info);
+    let table = |bits: usize, entry: u64| tiles::table_bytes(info, bits, entry, chunk);
     let fold0 = *params.fold_schedule.first().ok_or_else(|| Error::Shape("BinPcsParams fold_schedule is empty".into()))?;
     let m = params.word_vars;
     let d0 = m + params.log_inv_rate;
-    let leaves = (1u64 << d0) >> fold0;
-    let code = b((1u64 << d0) * 8);
-    let resident = b((1u64 << m) * 8) + code + b(2 * leaves * BIN_DIGEST_STRIDE_BYTES as u64);
+    let resident = table(m, 8) + table(d0, 8) + table(d0 - fold0 + 1, BIN_DIGEST_STRIDE_BYTES as u64);
     let tw = pack_subspaces(&params.subspaces(m + 1), m + 1).len() as u64;
-    let peak = resident + if fft_needs_pingpong(m, d0) { code } else { 0 } + b(tw * 8) + b(16);
-    Ok((peak, resident))
+    let spare = if 8u64 << d0 > chunk || fft_needs_pingpong(m, d0) { b((8u64 << d0).min(chunk)) } else { 0 };
+    Ok((resident + spare + b(tw * 8) + b(16), resident))
 }
 
 /// Explicit Vulkan GPU accelerator implementing both [`BinPcsAccelerator`] and
@@ -2099,14 +2129,27 @@ pub fn commit_state_bytes(info: &crate::DeviceInfo, params: &BinPcsParams) -> Re
 pub struct GpuBinPcsAccelerator {
     dev: Rc<Device>,
     stats: Rc<Cell<BinPcsGpuStats>>,
+    /// The most bytes of a buffer of a tiled table ([`crate::tiles`]).
+    chunk: u64,
 }
 
 impl GpuBinPcsAccelerator {
     /// Construct an explicit GPU accelerator bound to `dev`. Returns `Err(Error::Unsupported)`
     /// if the device lacks compute subgroup size 32 (`VK_EXT_subgroup_size_control`).
     pub fn new(dev: Rc<Device>) -> Result<Self, Error> {
+        let chunk = tiles::chunk_bytes(dev.info());
+        Self::with_max_chunk_bytes(dev, chunk)
+    }
+
+    /// [`Self::new`] with codes, trees and coefficients in buffers of at most `chunk` bytes, a power
+    /// of two from [`tiles::MIN_CHUNK_BYTES`] to the device's own ([`tiles::chunk_bytes`]).
+    pub fn with_max_chunk_bytes(dev: Rc<Device>, chunk: u64) -> Result<Self, Error> {
         check_sg32(&dev)?;
-        Ok(Self { dev, stats: Rc::new(Cell::new(BinPcsGpuStats::default())) })
+        let most = tiles::chunk_bytes(dev.info());
+        if !chunk.is_power_of_two() || !(tiles::MIN_CHUNK_BYTES..=most).contains(&chunk) {
+            return Err(Error::Shape(format!("a chunk of {chunk} bytes: a power of two from {} to {most}", tiles::MIN_CHUNK_BYTES)));
+        }
+        Ok(Self { dev, stats: Rc::new(Cell::new(BinPcsGpuStats::default())), chunk })
     }
 
     #[inline]
@@ -2135,7 +2178,7 @@ impl GpuBinPcsAccelerator {
         self.commit_from(params, TableWords::Device(words, order))
     }
 
-    fn commit_from(&self, params: &BinPcsParams, table: TableWords<'_>) -> Result<(BinCommitment, GpuBinProverState), Error> {
+    fn commit_from(&self, params: &BinPcsParams, table_words: TableWords<'_>) -> Result<(BinCommitment, GpuBinProverState), Error> {
         check_sg32(&self.dev)?;
         let Some(&fold0) = params.fold_schedule.first() else {
             return Err(Error::Shape("BinPcsParams fold_schedule is empty".into()));
@@ -2145,13 +2188,13 @@ impl GpuBinPcsAccelerator {
             .checked_add(params.log_inv_rate)
             .filter(|&d| d < 32)
             .ok_or_else(|| Error::Shape(format!("BinPcsParams codeword exponent out of GPU range: word_vars={}, log_inv_rate={}", params.word_vars, params.log_inv_rate)))?;
-        if fold0 > d0 {
-            return Err(Error::Shape(format!("fold_schedule[0]={fold0} exceeds d0={d0}")));
+        if fold0 > params.word_vars {
+            return Err(Error::Shape(format!("fold_schedule[0]={fold0} exceeds word_vars={}", params.word_vars)));
         }
         let expected_words = 1usize
             .checked_shl(params.word_vars as u32)
             .ok_or_else(|| Error::Shape(format!("word_vars={} overflows usize", params.word_vars)))?;
-        let given = match table {
+        let given = match table_words {
             TableWords::Host(w) => w.len(),
             TableWords::Device(b, _) => (b.size() / 8) as usize,
         };
@@ -2164,76 +2207,71 @@ impl GpuBinPcsAccelerator {
         let subs = params.subspaces(params.word_vars + 1);
         let tw = pack_subspaces(&subs, params.word_vars + 1);
 
-        let coeffs_bytes = (expected_words * 8) as u64;
-        let code_bytes = (1u64 << d0) * 8;
-        let node_bytes = (2 * leaves * BIN_DIGEST_STRIDE_BYTES) as u64;
-        let cap_count = (2 * leaves).min(CAP_NODES);
-        let cap_bytes = (cap_count * BIN_DIGEST_STRIDE_BYTES) as u64;
-
-        let coeffs_buf = self.dev.buffer(coeffs_bytes)?;
-        let code_a = self.dev.buffer(code_bytes)?;
-        let code_b = if fft_needs_pingpong(m, d0) { Some(self.dev.buffer(code_bytes)?) } else { None };
-        let nodes_buf = self.dev.buffer(node_bytes)?;
+        // The opening's folded tables are one buffer each: a commitment that could not be opened is refused.
+        let table = (BIN_EXT_BYTES as u64) << m.saturating_sub(fold0);
+        let limit = self.dev.info().max_storage_buffer_range as u64;
+        if table > limit {
+            return Err(Error::Vulkan(crate::VulkanError::TooLarge { bytes: table, limit }));
+        }
+        let coeffs = Tiled::new(&self.dev, m, 8, self.chunk)?;
+        let code = Tiled::new(&self.dev, d0, 8, self.chunk)?;
+        let nodes = Tiled::heap(&self.dev, leaves, self.chunk)?;
+        let lg = code.lg();
+        if fold0 > lg || fold0 > coeffs.lg() {
+            return Err(Error::Shape(format!("fibers of 2^{fold0} words in tiles of 2^{lg}, 2^{} coefficients", coeffs.lg())));
+        }
         let tw_buf = self.dev.buffer((tw.len() * 8) as u64)?;
         let dummy = self.dev.buffer(16)?;
+        // The code's ping-pong partner, or the spare tile of a code in tiles.
+        let encoder = Encoder { twiddles: &tw_buf, subs: &subs, first: 0, rows: 1, m, lg };
+        let spare = if encoder.span() > 1 || fft_needs_pingpong(m, lg) { Some(self.dev.buffer(8 << lg)?) } else { None };
 
-        let mut steps = vec![
-            match table {
-                TableWords::Host(w) => Step::Upload(&coeffs_buf, words_as_bytes(w)),
-                TableWords::Device(b, TableOrder::Code) => Step::Copy(b, 0, &coeffs_buf, 0, coeffs_bytes),
-                TableWords::Device(b, TableOrder::Rows) => {
-                    if fold0 > m {
-                        return Err(Error::Shape(format!("fold_schedule[0]={fold0} exceeds word_vars={m}")));
-                    }
-                    Step::Dispatch(
-                        Kernel::BinPcsCodeOrder,
-                        vec![b, &coeffs_buf],
-                        [to_u32(expected_words, "words")?, to_u32(fold0, "fold")?, to_u32(m - fold0, "row bits")?, 0],
-                        to_u32(expected_words.div_ceil(2048), "workgroups")?,
-                    )
-                }
-            },
-            Step::Upload(&tw_buf, words_as_bytes(&tw)),
-            Step::Zero(&nodes_buf, BIN_DIGEST_STRIDE_BYTES as u64),
-            Step::TimerStart,
-        ];
-        append_mobius_dispatches(&self.dev, &mut steps, &coeffs_buf, &dummy, 1, m)?;
-        let in_b = append_lch_fft_dispatches(
-            &self.dev,
-            &mut steps,
-            &coeffs_buf,
-            &code_a,
-            code_b.as_ref(),
-            &tw_buf,
-            1,
-            m,
-            d0,
-        )?;
-        let code_ref = if in_b { code_b.as_ref().unwrap() } else { &code_a };
-        append_bin_merkle_dispatches(&self.dev, &mut steps, code_ref, &nodes_buf, leaves, f0, 0, 0, params.merkle_hash())?;
-        steps.push(Step::TimerStop);
-        steps.push(Step::Download(&nodes_buf, 0, cap_bytes));
-
-        let cap = self.dev.run_with(&steps, |slices| unpack_bin_digests(slices[0]))?;
-        drop(steps);
-        let kernel_ms = self.dev.last_kernel_ms().unwrap_or(0.0);
+        let tile_words = 1usize << coeffs.lg();
+        let mut steps = Vec::new();
+        for (i, tile) in coeffs.tiles().iter().enumerate() {
+            let at = i * tile_words;
+            steps.push(match table_words {
+                TableWords::Host(w) => Step::Upload(tile, words_as_bytes(&w[at..at + tile_words])),
+                TableWords::Device(b, TableOrder::Code) => Step::Copy(b, (at * 8) as u64, tile, 0, (tile_words * 8) as u64),
+                TableWords::Device(b, TableOrder::Rows) => Step::Dispatch(
+                    Kernel::BinPcsCodeOrder,
+                    vec![b, tile],
+                    [to_u32(tile_words, "words")?, to_u32(fold0, "fold")?, to_u32(m - fold0, "row bits")?, to_u32(at, "first word")?],
+                    to_u32(tile_words.div_ceil(2048), "workgroups")?,
+                ),
+            });
+        }
+        steps.push(Step::Upload(&tw_buf, words_as_bytes(&tw)));
+        steps.push(zero_entry(&nodes));
+        append_mobius(&self.dev, &mut steps, &coeffs, &dummy, m)?;
+        for (span, tiles) in code.tiles().chunks(encoder.span()).enumerate() {
+            let first_tile = span * encoder.span();
+            encoder.append(&self.dev, &mut steps, Coeffs::Tiles(&coeffs), first_tile, &tiles.iter().collect::<Vec<_>>(), spare.as_ref())?;
+            for (i, tile) in tiles.iter().enumerate() {
+                let count = 1usize << (lg - fold0);
+                let here = Leaves { of: leaves, first: (first_tile + i) * count, count, leaf_words: f0, row_stride: 0 };
+                append_leaves(&self.dev, &mut steps, tile, here, &nodes, 0, params.merkle_hash())?;
+            }
+        }
+        append_levels(&self.dev, &mut steps, &nodes, leaves, 0, params.merkle_hash())?;
+        let (cap, kernel_ms) = run_in_jobs(&self.dev, steps, cap_steps(&nodes, leaves), tiles::digests)?;
         let mut s = self.stats.get();
         s.commits += 1;
+        s.tiled_commits += usize::from(code.single().is_none());
         s.gpu_kernel_ms += kernel_ms;
         self.stats.set(s);
 
-        let code0_buf = if in_b { code_b.unwrap() } else { code_a };
-        let root = cap[1];
-        let commitment = BinCommitment { root };
-        let tree0 = GpuBinMerkleTree { buffer: nodes_buf, tree_id: 0, leaves, root, cap };
+        let tree0 = GpuBinMerkleTree::hashed(nodes, 0, leaves, cap);
+        let commitment = BinCommitment { root: tree0.root() };
         let state = GpuBinProverState {
             dev: self.dev.clone(),
             stats: self.stats.clone(),
             params: params.clone(),
             commitment: commitment.clone(),
-            coeffs_buf,
-            code0_buf,
+            coeffs,
+            code0: code,
             tree0,
+            chunk: self.chunk,
         };
         Ok((commitment, state))
     }
@@ -2351,7 +2389,8 @@ pub struct GpuPrefixProverState {
     plan: PrefixBinPcs,
     commitment: BinCommitment,
     row_coeffs_buf: Buffer,
-    row_codes_buf: Buffer,
+    /// Tiles of columns, each row-major.
+    row_codes: Tiled,
     tree0: GpuBinMerkleTree,
     tw_stage1_buf: Buffer,
 }
@@ -2376,7 +2415,7 @@ pub struct GpuSplitDaState {
     da_rows: usize,
     da_root: BinDigest,
     da_coeffs_buf: Buffer,
-    da_codes_buf: Buffer,
+    da_codes: Tiled,
     da_tree: GpuBinMerkleTree,
     tw_stage1_buf: Buffer,
 }
@@ -2403,8 +2442,8 @@ pub struct GpuSplitPrefixProverState {
     trace_rows: usize,
     commitment: SplitPrefixCommitment,
     row_coeffs_buf: Buffer,
-    da_codes_buf: Buffer,
-    trace_codes_buf: Buffer,
+    da_codes: Tiled,
+    trace_codes: Tiled,
     da_tree: GpuBinMerkleTree,
     trace_tree: GpuBinMerkleTree,
     tw_stage1_buf: Buffer,
@@ -2417,16 +2456,18 @@ impl GpuSplitPrefixProverState {
     }
 }
 
-/// Encode `num_rows` rows (`num_rows * 2^m` u64s) in VRAM into `(coeffs_buf, row_codes_buf, tree, tw_buf)`
-/// under `tree_id` (`0` or `TREE_SPLIT_TRACE = 0x80`) in ONE Vulkan submission.
+/// Encode `num_rows` rows (`num_rows * 2^m` u64s) in VRAM into `(coeffs_buf, row_codes, tree, tw_buf)`
+/// under `tree_id` (`0` or `TREE_SPLIT_TRACE = 0x80`). The code's tiles are runs of columns, so that a
+/// tile holds whole leaves (a leaf is one column).
 fn commit_prefix_rows_gpu(
-    dev: &Device,
-    stats: &Cell<BinPcsGpuStats>,
+    accel: &GpuBinPcsAccelerator,
     plan: &PrefixBinPcs,
     tree_id: u64,
     num_rows: usize,
     row_words_flat: &[u64],
-) -> Result<(Buffer, Buffer, GpuBinMerkleTree, Buffer), Error> {
+) -> Result<(Buffer, Tiled, GpuBinMerkleTree, Buffer), Error> {
+    let GpuBinPcsAccelerator { dev, stats, chunk } = accel;
+    let dev: &Device = dev;
     check_sg32(dev)?;
     let m = plan.row_word_vars();
     let rw = plan.row_words();
@@ -2442,94 +2483,89 @@ fn commit_prefix_rows_gpu(
     let tw = pack_subspaces(&subs, m + 1);
 
     let coeffs_bytes = (num_rows * rw * 8) as u64;
-    let codes_bytes = (num_rows * n_leaves * 8) as u64;
-    let node_bytes = (2 * n_leaves * BIN_DIGEST_STRIDE_BYTES) as u64;
-    let cap_count = (2 * n_leaves).min(CAP_NODES);
-    let cap_bytes = (cap_count * BIN_DIGEST_STRIDE_BYTES) as u64;
+    let column = (num_rows * 8) as u64;
 
     let row_coeffs_buf = dev.buffer(coeffs_bytes)?;
-    let code_a = dev.buffer(codes_bytes)?;
-    let code_b = if fft_needs_pingpong(m, d_row) { Some(dev.buffer(codes_bytes)?) } else { None };
-    let nodes_buf = dev.buffer(node_bytes)?;
+    let codes = Tiled::new(dev, d_row, column, *chunk)?;
+    let nodes = Tiled::heap(dev, n_leaves, *chunk)?;
     let tw_buf = dev.buffer((tw.len() * 8) as u64)?;
     let dummy = dev.buffer(16)?;
+    let lg = codes.lg();
+    let encoder = Encoder { twiddles: &tw_buf, subs: &subs, first: 0, rows: num_rows, m, lg };
+    let spare = if encoder.span() > 1 || fft_needs_pingpong(m, lg) { Some(dev.buffer(column << lg)?) } else { None };
 
     let mut steps = vec![
         Step::Upload(&row_coeffs_buf, words_as_bytes(row_words_flat)),
         Step::Upload(&tw_buf, words_as_bytes(&tw)),
-        Step::Zero(&nodes_buf, BIN_DIGEST_STRIDE_BYTES as u64),
-        Step::TimerStart,
+        zero_entry(&nodes),
     ];
     append_mobius_dispatches(dev, &mut steps, &row_coeffs_buf, &dummy, num_rows, m)?;
-    let in_b = append_lch_fft_dispatches(
-        dev,
-        &mut steps,
-        &row_coeffs_buf,
-        &code_a,
-        code_b.as_ref(),
-        &tw_buf,
-        num_rows,
-        m,
-        d_row,
-    )?;
-    let code_ref = if in_b { code_b.as_ref().unwrap() } else { &code_a };
-    // Row-major hashing directly over `code_ref` (`row_stride = n_leaves`), ZERO transpose!
-    append_bin_merkle_dispatches(dev, &mut steps, code_ref, &nodes_buf, n_leaves, num_rows, tree_id, n_leaves, plan.params().merkle_hash())?;
-    steps.push(Step::TimerStop);
-    steps.push(Step::Download(&nodes_buf, 0, cap_bytes));
-
-    let cap = dev.run_with(&steps, |slices| unpack_bin_digests(slices[0]))?;
-    drop(steps);
-    let kernel_ms = dev.last_kernel_ms().unwrap_or(0.0);
+    for (span, tiles) in codes.tiles().chunks(encoder.span()).enumerate() {
+        let first_tile = span * encoder.span();
+        encoder.append(dev, &mut steps, Coeffs::Rows(&row_coeffs_buf), first_tile, &tiles.iter().collect::<Vec<_>>(), spare.as_ref())?;
+        for (i, tile) in tiles.iter().enumerate() {
+            // Row-major hashing directly over the tile, ZERO transpose!
+            let here = Leaves { of: n_leaves, first: (first_tile + i) << lg, count: 1 << lg, leaf_words: num_rows, row_stride: 1 << lg };
+            append_leaves(dev, &mut steps, tile, here, &nodes, tree_id, plan.params().merkle_hash())?;
+        }
+    }
+    append_levels(dev, &mut steps, &nodes, n_leaves, tree_id, plan.params().merkle_hash())?;
+    let (cap, kernel_ms) = run_in_jobs(dev, steps, cap_steps(&nodes, n_leaves), tiles::digests)?;
     let mut s = stats.get();
     s.prefix_commits += 1;
+    s.tiled_commits += usize::from(codes.single().is_none());
     s.gpu_kernel_ms += kernel_ms;
     stats.set(s);
-
-    let row_codes_buf = if in_b { code_b.unwrap() } else { code_a };
-    let root = cap[1];
-    let tree = GpuBinMerkleTree { buffer: nodes_buf, tree_id, leaves: n_leaves, root, cap };
-    Ok((row_coeffs_buf, row_codes_buf, tree, tw_buf))
+    Ok((row_coeffs_buf, codes, GpuBinMerkleTree::hashed(nodes, tree_id, n_leaves, cap), tw_buf))
 }
 
-/// Pack queried `L`-symbol fibers from row-major VRAM buffer `row_codes[r * n_leaves + q]` in ONE
-/// contiguous DMA via `BinPcsMobius` Mode 2.
-fn gather_prefix_fibers_gpu(
-    dev: &Device,
-    row_codes: &Buffer,
-    num_rows: usize,
-    n_leaves: usize,
-    queries: &[usize],
-) -> Result<Vec<GF2_64>, Error> {
+/// Pack queried `L`-symbol fibers (columns) of the row-major tiles `codes` on the device
+/// (`BinPcsMobius` Mode 2), one contiguous DMA a tile, in the order of `queries`.
+fn gather_prefix_fibers_gpu(dev: &Device, codes: &Tiled, num_rows: usize, queries: &[usize]) -> Result<Vec<GF2_64>, Error> {
     if queries.is_empty() {
         return Ok(Vec::new());
     }
-    let q_u64: Vec<u64> = queries.iter().map(|&q| q as u64).collect();
-    let q_buf = dev.buffer((q_u64.len() * 8) as u64)?;
-    let total = queries.len() * num_rows;
-    let out_bytes = (total * 8) as u64;
-    let out_buf = dev.buffer(out_bytes)?;
-    let steps = [
-        Step::Upload(&q_buf, words_as_bytes(&q_u64)),
-        Step::Dispatch8(
+    let columns = 1usize << codes.lg();
+    let mut of_tile: Vec<(Vec<u64>, Vec<usize>)> = vec![Default::default(); codes.tiles().len()];
+    for (i, &q) in queries.iter().enumerate() {
+        let (at, places) = of_tile.get_mut(q >> codes.lg()).ok_or(Error::Vulkan(crate::VulkanError::OutOfBounds))?;
+        at.push((q & (columns - 1)) as u64);
+        places.push(i);
+    }
+    let mut reads = Vec::new();
+    for ((at, places), tile) in of_tile.iter().zip(codes.tiles()).filter(|((at, _), _)| !at.is_empty()) {
+        reads.push((at, places, tile, dev.buffer((at.len() * 8) as u64)?, dev.buffer((at.len() * num_rows * 8) as u64)?));
+    }
+    let mut steps: Vec<Step<'_>> = reads.iter().map(|(at, _, _, q_buf, _)| Step::Upload(q_buf, words_as_bytes(at))).collect();
+    for (at, _, tile, q_buf, out) in &reads {
+        steps.push(Step::Dispatch8(
             Kernel::BinPcsMobius,
-            vec![row_codes, &q_buf, &out_buf],
+            vec![tile, q_buf, out],
             [
                 MODE_PACK_PREFIX_FIBERS,
                 to_u32(num_rows, "num_rows")?,
-                to_u32(n_leaves, "n_leaves")?,
-                to_u32(queries.len(), "num_q")?,
+                to_u32(columns, "columns")?,
+                to_u32(at.len(), "num_q")?,
                 0,
                 0,
                 0,
                 0,
             ],
-            groups_capped(dev, total.div_ceil(256))?,
-        ),
-        Step::Download(&out_buf, 0, out_bytes),
-    ];
-    let words = dev.run_with(&steps, |slices| copy_bytes_to_words(slices[0]))?;
-    Ok(words.into_iter().map(GF2_64).collect())
+            groups_capped(dev, (at.len() * num_rows).div_ceil(256))?,
+        ));
+    }
+    steps.extend(reads.iter().map(|(_, _, _, _, out)| Step::Download(out, 0, out.size())));
+    dev.run_with(&steps, |slices| {
+        let mut fibers = vec![GF2_64::ZERO; queries.len() * num_rows];
+        for (slice, (_, places, _, _, _)) in slices.iter().zip(&reads) {
+            for (words, &i) in copy_bytes_to_words(slice).chunks_exact(num_rows).zip(places.iter()) {
+                for (to, &w) in fibers[i * num_rows..(i + 1) * num_rows].iter_mut().zip(words) {
+                    *to = GF2_64(w);
+                }
+            }
+        }
+        fibers
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2831,7 +2867,7 @@ fn open_prefix_core_gpu(
     let col_folds: usize = tail_schedule.iter().sum();
 
     let mut inner_roots = Vec::with_capacity(tail_schedule.len());
-    let mut inner_stages: Vec<(Buffer, GpuBinMerkleTree, usize)> =
+    let mut inner_stages: Vec<(Tiled, GpuBinMerkleTree, usize)> =
         Vec::with_capacity(tail_schedule.len());
     let mut stage_folds = Vec::with_capacity(col_folds);
     let mut col_sumcheck = Vec::with_capacity(m);
@@ -2855,12 +2891,10 @@ fn open_prefix_core_gpu(
             None
         };
         let code1_buf = dev.buffer((n_code1 * BIN_EXT_BYTES) as u64)?;
-        let nodes1_buf = dev.buffer((2 * leaves1 * BIN_DIGEST_STRIDE_BYTES) as u64)?;
-        let cap_count = (2 * leaves1).min(CAP_NODES);
-        let cap_bytes = (cap_count * BIN_DIGEST_STRIDE_BYTES) as u64;
+        let nodes1 = Tiled::heap(dev, leaves1, tiles::chunk_bytes(dev.info()))?;
 
         let mut csteps = vec![
-            Step::Zero(&nodes1_buf, BIN_DIGEST_STRIDE_BYTES as u64),
+            zero_entry(&nodes1),
             Step::TimerStart,
             Step::Dispatch8(
                 Kernel::BinPcsMobius,
@@ -2891,7 +2925,7 @@ fn open_prefix_core_gpu(
             dev,
             &mut csteps,
             &code1_buf,
-            &nodes1_buf,
+            &nodes1,
             leaves1,
             width1 * 5,
             1,
@@ -2899,19 +2933,15 @@ fn open_prefix_core_gpu(
             params.merkle_hash(),
         )?;
         csteps.push(Step::TimerStop);
-        csteps.push(Step::Download(&nodes1_buf, 0, cap_bytes));
+        csteps.extend(cap_steps(&nodes1, leaves1));
 
-        let cap1 = dev.run_with(&csteps, |slices| unpack_bin_digests(slices[0]))?;
+        let cap1 = dev.run_with(&csteps, tiles::digests)?;
         add_ms(dev);
         drop(csteps);
-        let root1 = cap1[1];
-        t.absorb_digest(b"prfpcs/inner_root", &root1);
-        inner_roots.push(root1);
-        inner_stages.push((
-            code1_buf,
-            GpuBinMerkleTree { buffer: nodes1_buf, tree_id: 1, leaves: leaves1, root: root1, cap: cap1 },
-            first_inner_fold,
-        ));
+        let tree1 = GpuBinMerkleTree::hashed(nodes1, 1, leaves1, cap1);
+        t.absorb_digest(b"prfpcs/inner_root", &tree1.root());
+        inner_roots.push(tree1.root());
+        inner_stages.push((Tiled::one(code1_buf, d_row, BIN_EXT_BYTES as u64), tree1, first_inner_fold));
     }
 
     // Column BaseFold lockstep sumcheck over `(p_stage1_vram, w_stage1_vram)`!
@@ -3094,21 +3124,19 @@ fn open_prefix_core_gpu(
         if inner_idx + 1 < tail_schedule.len() {
             let next_fold = tail_schedule[inner_idx + 1];
             let tree_id = (inner_idx + 2) as u64;
-            let src_buf = &inner_stages.last().expect("prev stage code").0;
+            let src_buf = inner_stages.last().and_then(|stage| stage.0.single()).expect("the previous stage's code, one buffer");
             let n_out = cur_code_len >> k_fold;
             let next_width = 1usize << next_fold;
             let leaves = n_out / next_width;
             let dst_code = dev.buffer((n_out * BIN_EXT_BYTES) as u64)?;
-            let nodes = dev.buffer((2 * leaves * BIN_DIGEST_STRIDE_BYTES) as u64)?;
+            let nodes = Tiled::heap(dev, leaves, tiles::chunk_bytes(dev.info()))?;
             let coins = pack_fold_coins(&stage_coins);
             let coins_buf = dev.buffer((coins.len() * 4) as u64)?;
-            let cap_count = (2 * leaves).min(CAP_NODES);
-            let cap_bytes = (cap_count * BIN_DIGEST_STRIDE_BYTES) as u64;
             let fibers_per_wg = 128usize >> (k_fold - 1);
 
             let mut fsteps = vec![
                 Step::Upload(&coins_buf, u32s_as_bytes(&coins)),
-                Step::Zero(&nodes, BIN_DIGEST_STRIDE_BYTES as u64),
+                zero_entry(&nodes),
                 Step::TimerStart,
                 Step::Dispatch8(
                     Kernel::BinPcsCodeFold,
@@ -3119,18 +3147,14 @@ fn open_prefix_core_gpu(
             ];
             append_bin_merkle_dispatches(dev, &mut fsteps, &dst_code, &nodes, leaves, next_width * 5, tree_id, 0, params.merkle_hash())?;
             fsteps.push(Step::TimerStop);
-            fsteps.push(Step::Download(&nodes, 0, cap_bytes));
-            let cap = dev.run_with(&fsteps, |slices| unpack_bin_digests(slices[0]))?;
+            fsteps.extend(cap_steps(&nodes, leaves));
+            let cap = dev.run_with(&fsteps, tiles::digests)?;
             add_ms(dev);
             drop(fsteps);
-            let root = cap[1];
-            t.absorb_digest(b"prfpcs/inner_root", &root);
-            inner_roots.push(root);
-            inner_stages.push((
-                dst_code,
-                GpuBinMerkleTree { buffer: nodes, tree_id, leaves, root, cap },
-                next_fold,
-            ));
+            let tree = GpuBinMerkleTree::hashed(nodes, tree_id, leaves, cap);
+            t.absorb_digest(b"prfpcs/inner_root", &tree.root());
+            inner_roots.push(tree.root());
+            inner_stages.push((Tiled::one(dst_code, n_out.ilog2() as usize, BIN_EXT_BYTES as u64), tree, next_fold));
             cur_code_len = n_out;
         }
     }
@@ -3159,7 +3183,7 @@ fn open_prefix_core_gpu(
     debug_assert_eq!(claim, p_cpu[0] * w_cpu[0], "GPU prefix sumcheck final check");
 
     let pow_nonce = if params.pow_bits > 0 {
-        let accel = Rc::new(GpuBinPcsAccelerator { dev: dev.clone(), stats: stats.clone() });
+        let accel = Rc::new(GpuBinPcsAccelerator { dev: dev.clone(), stats: stats.clone(), chunk: tiles::chunk_bytes(dev.info()) });
         let nonce = dsig_field::duplex::with_pow_accelerator(accel, || t.find_pow_nonce(b"prfpcs/pow", params.pow_bits, None));
         t.absorb_word(b"prfpcs/pow", nonce);
         let w = t.draw_word();
@@ -3182,24 +3206,17 @@ fn open_prefix_core_gpu(
     openings.push(TreeOpening { base_fibers, ext_fibers: Vec::new(), siblings: siblings0 });
 
     let mut stage_queries = queries.clone();
-    for (code_buf, tree, k_fold) in &inner_stages {
+    for (code, tree, k_fold) in &inner_stages {
         let mut next_q: Vec<usize> = stage_queries.iter().map(|&q| q >> *k_fold).collect();
         next_q.dedup();
         let width = 1usize << *k_fold;
-        let mut sym_offsets = Vec::with_capacity(next_q.len() * width - stage_queries.len());
+        let mut symbols = Vec::with_capacity(next_q.len() * width - stage_queries.len());
         for_each_inner_symbol(&next_q, *k_fold, &stage_queries, |idx, off, elided| {
             if elided.is_none() {
-                sym_offsets.push(((next_q[idx] * width + off) * BIN_EXT_BYTES) as u64);
+                symbols.push(next_q[idx] * width + off);
             }
         });
-        let ext_fibers = if sym_offsets.is_empty() {
-            Vec::new()
-        } else {
-            dev.run_with(
-                &[Step::DownloadGather(code_buf, &sym_offsets, BIN_EXT_BYTES as u64)],
-                |slices| unpack_exts_bytes(slices[0]),
-            )?
-        };
+        let ext_fibers = unpack_exts_bytes(&code.gather(dev, &symbols, 1)?);
         let siblings = tree.open(dev, &next_q)?;
         openings.push(TreeOpening { base_fibers: Vec::new(), ext_fibers, siblings });
         stage_queries = next_q;
@@ -3234,7 +3251,6 @@ impl AcceleratedPrefixProverState for GpuPrefixProverState {
         t: &mut BinTranscript,
     ) -> Result<(PrefixBinPcsProof, PrefixOpeningCoins), BinPcsError> {
         let l = plan.active_row_count();
-        let n_leaves = plan.row_code_len();
         match open_prefix_core_gpu(
             &self.dev,
             &self.stats,
@@ -3242,7 +3258,7 @@ impl AcceleratedPrefixProverState for GpuPrefixProverState {
             &self.row_coeffs_buf,
             &self.tw_stage1_buf,
             |queries| {
-                let fibers = gather_prefix_fibers_gpu(&self.dev, &self.row_codes_buf, l, n_leaves, queries)?;
+                let fibers = gather_prefix_fibers_gpu(&self.dev, &self.row_codes, l, queries)?;
                 let sibs = self.tree0.open(&self.dev, queries)?;
                 Ok((fibers, sibs))
             },
@@ -3264,7 +3280,6 @@ impl AcceleratedPrefixProverState for GpuPrefixProverState {
     ) -> Result<(PrefixBinPcsProof, PrefixOpeningCoins), BinPcsError> {
         let l = plan.active_row_count();
         let rw = plan.row_words();
-        let n_leaves = plan.row_code_len();
         let coeffs_bytes = (l * rw * 8) as u64;
         let flat_words = self
             .dev
@@ -3282,7 +3297,7 @@ impl AcceleratedPrefixProverState for GpuPrefixProverState {
             plan,
             &row_coeffs,
             |queries| {
-                let fibers = gather_prefix_fibers_gpu(&self.dev, &self.row_codes_buf, l, n_leaves, queries)
+                let fibers = gather_prefix_fibers_gpu(&self.dev, &self.row_codes, l, queries)
                     .unwrap_or_else(|e| panic!("Vulkan PrefixBinPcs hiding fiber gather failed: {e}"));
                 let sibs = self
                     .tree0
@@ -3308,8 +3323,8 @@ impl PrefixBinPcsAccelerator for GpuBinPcsAccelerator {
         active_words: &[u64],
     ) -> Result<(BinCommitment, Box<dyn AcceleratedPrefixProverState>), BinPcsError> {
         let l = plan.active_row_count();
-        let (row_coeffs_buf, row_codes_buf, tree0, tw_stage1_buf) =
-            match commit_prefix_rows_gpu(&self.dev, &self.stats, plan, 0, l, active_words) {
+        let (row_coeffs_buf, row_codes, tree0, tw_stage1_buf) =
+            match commit_prefix_rows_gpu(self, plan, 0, l, active_words) {
                 Ok(v) => v,
                 Err(e) => panic!("Vulkan PrefixBinPcs commit failed inside explicit GPU accelerator (no silent CPU fallback): {e}"),
             };
@@ -3322,7 +3337,7 @@ impl PrefixBinPcsAccelerator for GpuBinPcsAccelerator {
                 plan: plan.clone(),
                 commitment,
                 row_coeffs_buf,
-                row_codes_buf,
+                row_codes,
                 tree0,
                 tw_stage1_buf,
             }),
@@ -3341,8 +3356,8 @@ impl GpuBinPcsAccelerator {
             return Err(Error::Shape("prefix_commit requires transparent plan (uniform_rows == 0)".into()));
         }
         let l = plan.active_row_count();
-        let (row_coeffs_buf, row_codes_buf, tree0, tw_stage1_buf) =
-            commit_prefix_rows_gpu(&self.dev, &self.stats, plan, 0, l, live_words)?;
+        let (row_coeffs_buf, row_codes, tree0, tw_stage1_buf) =
+            commit_prefix_rows_gpu(self, plan, 0, l, live_words)?;
         let commitment = BinCommitment { root: tree0.root() };
         let state = GpuPrefixProverState {
             dev: self.dev.clone(),
@@ -3350,7 +3365,7 @@ impl GpuBinPcsAccelerator {
             plan: plan.clone(),
             commitment: commitment.clone(),
             row_coeffs_buf,
-            row_codes_buf,
+            row_codes,
             tree0,
             tw_stage1_buf,
         };
@@ -3389,8 +3404,8 @@ impl GpuBinPcsAccelerator {
                 }
             }
         }
-        let (row_coeffs_buf, row_codes_buf, tree0, tw_stage1_buf) =
-            commit_prefix_rows_gpu(&self.dev, &self.stats, plan, 0, l, &flat)?;
+        let (row_coeffs_buf, row_codes, tree0, tw_stage1_buf) =
+            commit_prefix_rows_gpu(self, plan, 0, l, &flat)?;
         let commitment = BinCommitment { root: tree0.root() };
         let state = GpuPrefixProverState {
             dev: self.dev.clone(),
@@ -3398,7 +3413,7 @@ impl GpuBinPcsAccelerator {
             plan: plan.clone(),
             commitment: commitment.clone(),
             row_coeffs_buf,
-            row_codes_buf,
+            row_codes,
             tree0,
             tw_stage1_buf,
         };
@@ -3415,8 +3430,8 @@ impl GpuBinPcsAccelerator {
         if plan.uniform_rows() != 0 || da_rows == 0 || da_rows >= plan.live_data_rows() {
             return Err(Error::Shape("invalid split DA shape".into()));
         }
-        let (da_coeffs_buf, da_codes_buf, da_tree, tw_stage1_buf) =
-            commit_prefix_rows_gpu(&self.dev, &self.stats, plan, 0, da_rows, da_words)?;
+        let (da_coeffs_buf, da_codes, da_tree, tw_stage1_buf) =
+            commit_prefix_rows_gpu(self, plan, 0, da_rows, da_words)?;
         let da_root = da_tree.root();
         Ok((
             da_root,
@@ -3427,7 +3442,7 @@ impl GpuBinPcsAccelerator {
                 da_rows,
                 da_root,
                 da_coeffs_buf,
-                da_codes_buf,
+                da_codes,
                 da_tree,
                 tw_stage1_buf,
             },
@@ -3442,9 +3457,8 @@ impl GpuBinPcsAccelerator {
         trace_words: &[u64],
     ) -> Result<(SplitPrefixCommitment, GpuSplitPrefixProverState), Error> {
         let trace_rows = da.plan.live_data_rows() - da.da_rows;
-        let (trace_coeffs_buf, trace_codes_buf, trace_tree, _) = commit_prefix_rows_gpu(
-            &da.dev,
-            &da.stats,
+        let (trace_coeffs_buf, trace_codes, trace_tree, _) = commit_prefix_rows_gpu(
+            &Self { dev: da.dev.clone(), stats: da.stats.clone(), chunk: self.chunk },
             &da.plan,
             TREE_SPLIT_TRACE,
             trace_rows,
@@ -3472,8 +3486,8 @@ impl GpuBinPcsAccelerator {
                 trace_rows,
                 commitment,
                 row_coeffs_buf,
-                da_codes_buf: da.da_codes_buf,
-                trace_codes_buf,
+                da_codes: da.da_codes,
+                trace_codes,
                 da_tree: da.da_tree,
                 trace_tree,
                 tw_stage1_buf: da.tw_stage1_buf,
@@ -3491,7 +3505,6 @@ impl GpuBinPcsAccelerator {
     ) -> Result<SplitPrefixBinPcsProof, Error> {
         bind_split_statement_for_open(&state.plan, state.da_rows, &state.commitment, claims, t)
             .map_err(|e| Error::Shape(format!("split statement bind failed: {e:?}")))?;
-        let n_leaves = state.plan.row_code_len();
         let da_l = state.da_rows;
         let tr_l = state.trace_rows;
         let mut trace_siblings = Vec::new();
@@ -3502,8 +3515,8 @@ impl GpuBinPcsAccelerator {
             &state.row_coeffs_buf,
             &state.tw_stage1_buf,
             |queries| {
-                let da_f = gather_prefix_fibers_gpu(&state.dev, &state.da_codes_buf, da_l, n_leaves, queries)?;
-                let tr_f = gather_prefix_fibers_gpu(&state.dev, &state.trace_codes_buf, tr_l, n_leaves, queries)?;
+                let da_f = gather_prefix_fibers_gpu(&state.dev, &state.da_codes, da_l, queries)?;
+                let tr_f = gather_prefix_fibers_gpu(&state.dev, &state.trace_codes, tr_l, queries)?;
                 let mut combined = Vec::with_capacity(queries.len() * (da_l + tr_l));
                 for qi in 0..queries.len() {
                     combined.extend_from_slice(&da_f[qi * da_l..(qi + 1) * da_l]);

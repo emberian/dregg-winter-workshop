@@ -2,7 +2,9 @@
 //! `GF(2^64)` Möbius + LCH Additive-RS Coset Encoder, `BinPcs` (code folds, openings and forest
 //! openings at both challenge fields, `GF(2^320)` and `GF(2^192)`), `UniformPlan` (`J = 16` coset
 //! hiding), and `PrefixBinPcs` (`L = 36`, `L = 45`, `L = 64`, transparent, hiding, and split
-//! DA/trace `TREE_SPLIT_TRACE = 0x80`) at both `Classical128` and `Qrom128`.
+//! DA/trace `TREE_SPLIT_TRACE = 0x80`) at both `Classical128` and `Qrom128`; and all of these with
+//! codes, trees and coefficients in many buffers of 64 KiB (`dsig_vulkan::tiles`), as a table past the
+//! device's largest storage buffer is held, and one code of 4 GiB in the device's own.
 //!
 //! Without a Vulkan GPU every test fails; with `DSIG_VULKAN_ALLOW_SKIP` set it says so and returns.
 
@@ -24,6 +26,7 @@ use dsig_binfield::{BinExt, BinExt192, BinTranscript, ChallengeField, Destinatio
 use dsig_field::rng::SplitMix64;
 use dsig_vulkan::Device;
 use dsig_vulkan::binpcs::GpuBinPcsAccelerator;
+use dsig_vulkan::tiles::{MIN_CHUNK_BYTES, chunk_bytes};
 
 fn gpu(test: &str) -> Option<Rc<Device>> {
     match Device::open() {
@@ -232,13 +235,16 @@ fn cpu_fold_ext_reference<E: ChallengeField>(code: &[E], first: usize, steps: &[
 #[test]
 fn binpcs_transparent_and_uniform_plan_bit_exact_parity() {
     let Some(dev) = gpu("binpcs_parity") else { return };
-    let accel = Rc::new(GpuBinPcsAccelerator::new(dev.clone()).unwrap());
+    binpcs_and_uniform_plan_match_cpu(&Rc::new(GpuBinPcsAccelerator::new(dev).unwrap()));
+}
+
+fn binpcs_and_uniform_plan_match_cpu(accel: &Rc<GpuBinPcsAccelerator>) {
     let mut rng = SplitMix64::new(0xB10C_5001);
 
     // 1. Transparent `BinPcs` (Merged + CanopyPaths, Classical128 + Qrom128, multi-claim + WordClaim
     //    + BoundStatement), opened at both challenge fields.
-    transparent_binpcs_matches_cpu::<BinExt>(&accel, &mut rng);
-    transparent_binpcs_matches_cpu::<BinExt192>(&accel, &mut rng);
+    transparent_binpcs_matches_cpu::<BinExt>(accel, &mut rng);
+    transparent_binpcs_matches_cpu::<BinExt192>(accel, &mut rng);
 
     // 2. `UniformPlan` (`J = 16` coset hiding!) at BOTH `Classical128` and `Qrom128`!
     for (bit_vars, target) in [
@@ -292,7 +298,10 @@ fn binpcs_transparent_and_uniform_plan_bit_exact_parity() {
 #[test]
 fn prefix_binpcs_l36_l45_l64_transparent_hiding_and_split_bit_exact_parity() {
     let Some(dev) = gpu("prefix_binpcs_parity") else { return };
-    let accel = Rc::new(GpuBinPcsAccelerator::new(dev.clone()).unwrap());
+    prefix_binpcs_matches_cpu(&Rc::new(GpuBinPcsAccelerator::new(dev).unwrap()));
+}
+
+fn prefix_binpcs_matches_cpu(accel: &Rc<GpuBinPcsAccelerator>) {
     let mut rng = SplitMix64::new(0x5052_4546_9999);
 
     // 1. Transparent `PrefixBinPcs` across `L = 36`, `L = 45`, `L = 64` (`f0 = 6`, `total_rows = 64`,
@@ -640,4 +649,150 @@ fn chain_openings_at<E: ChallengeField>(accel: &Rc<GpuBinPcsAccelerator>, rng: &
             assert!(check(p).is_err(), "{at}: change {i} is refused");
         }
     }
+}
+
+/// An accelerator whose codes, trees and coefficients are in buffers of 64 KiB.
+fn tiled(test: &str) -> Option<Rc<GpuBinPcsAccelerator>> {
+    let dev = gpu(test)?;
+    let most = chunk_bytes(dev.info());
+    for bad in [0, MIN_CHUNK_BYTES / 2, 3 * MIN_CHUNK_BYTES, 2 * most] {
+        assert!(GpuBinPcsAccelerator::with_max_chunk_bytes(dev.clone(), bad).is_err(), "a chunk of {bad} bytes");
+    }
+    Some(Rc::new(GpuBinPcsAccelerator::with_max_chunk_bytes(dev, 1 << 16).expect("sg32")))
+}
+
+#[test]
+fn tiled_binpcs_and_uniform_plan_have_the_cpu_bytes() {
+    let Some(accel) = tiled("tiled_binpcs") else { return };
+    binpcs_and_uniform_plan_match_cpu(&accel);
+    assert!(accel.stats().tiled_commits > 0, "codes in tiles");
+}
+
+#[test]
+fn tiled_prefix_binpcs_has_the_cpu_bytes() {
+    let Some(accel) = tiled("tiled_prefix") else { return };
+    prefix_binpcs_matches_cpu(&accel);
+    let stats = accel.stats();
+    assert!(stats.tiled_commits > 0 && stats.tiled_commits == stats.prefix_commits, "every code in tiles: {stats:?}");
+}
+
+#[test]
+fn tiled_forest_and_chain_openings_have_the_cpu_bytes() {
+    let Some(accel) = tiled("tiled_forest_and_chain") else { return };
+    let mut rng = SplitMix64::new(0x711E_0002);
+    forest_opening_bytes_at::<BinExt>(Some(&accel), &mut rng);
+    forest_opening_bytes_at::<BinExt192>(Some(&accel), &mut rng);
+    chain_openings_at::<BinExt192>(&accel, &mut rng);
+    chain_openings_at::<BinExt>(&accel, &mut rng);
+}
+
+/// Codes of 512 KiB to 4 MiB in 8 to 64 buffers of 64 KiB, and in 4 of 1 MiB, have the root and the
+/// opening of one buffer and of the CPU, at both fields.
+#[test]
+fn tiled_codes_have_the_bytes_of_one_buffer() {
+    let Some(dev) = gpu("tiled_codes") else { return };
+    let mut rng = SplitMix64::new(0x711E_0001);
+    tiled_codes_at::<BinExt>(&dev, &mut rng);
+    tiled_codes_at::<BinExt192>(&dev, &mut rng);
+}
+
+fn tiled_codes_at<E: ChallengeField>(dev: &Rc<Device>, rng: &mut SplitMix64) {
+    let whole = Rc::new(GpuBinPcsAccelerator::new(dev.clone()).expect("sg32"));
+    // `(bits, rate, folds, encoding, chunk, buffers of (coefficients, code))`.
+    for (bit_vars, rate, folds, encoding, chunk, buffers) in [
+        // The coefficients in one buffer: every tile of the code is a transform of its own.
+        (19usize, 4usize, vec![5usize, 2], OpeningEncoding::Merged, 1u64 << 16, (1usize, 16usize)),
+        // The coefficients in several: layers between tiles; a block of the first stage's weights
+        // longer than a tile's rows, and shorter ones.
+        (20, 2, vec![4, 4], OpeningEncoding::Merged, 1 << 16, (2, 8)),
+        (20, 2, vec![2, 6], OpeningEncoding::CanopyPaths, 1 << 16, (2, 8)),
+        (23, 2, vec![3, 4, 4], OpeningEncoding::CanopyPaths, 1 << 16, (16, 64)),
+        (23, 2, vec![8, 3], OpeningEncoding::Merged, 1 << 16, (16, 64)),
+        (23, 2, vec![3, 4, 4], OpeningEncoding::Merged, 1 << 20, (1, 4)),
+    ] {
+        for (keccak, dw) in [(false, DigestWidth::W48), (true, DigestWidth::W32)] {
+            let params = BinPcsParams::new_with_schedule(bit_vars, rate, folds.clone(), 6, BinTarget::Everyday80, 8).unwrap().with_encoding(encoding);
+            let params = if keccak { params.with_keccak_merkle() } else { params };
+            let params = params.with_digest_width(dw);
+            let at = format!("2^{bit_vars} bits, rate 2^-{rate}, folds {folds:?}, chunks of {chunk}, keccak {keccak}, GF(2^{})", E::BITS);
+            let words: Vec<u64> = (0..1usize << params.word_vars).map(|_| rng.next_u64()).collect();
+            let claims: Vec<(Vec<E>, E)> = (0..3)
+                .map(|_| {
+                    let z: Vec<E> = (0..bit_vars).map(|_| rand_e(rng)).collect();
+                    let v = mle_eval_bits(&words, &z);
+                    (z, v)
+                })
+                .collect();
+            let terms: Vec<(usize, E)> = [0usize, 1000, (1 << params.word_vars) - 3].map(|i| (i, rand_e(rng))).to_vec();
+            let value = terms.iter().fold(E::ZERO, |acc, &(i, w)| acc ^ w.mul_gf64(GF2_64(words[i])));
+            let wc = WordClaim { terms, value };
+            let run = || {
+                let (com, st) = pcs::commit(&params, &words);
+                let mut t = BinTranscript::new(b"tiled");
+                let proof = pcs::open_with_words(&params, &st, &claims, &wc, &mut t).unwrap();
+                (com, proof.to_bytes(), *t.state())
+            };
+            let cpu = run();
+            let one = with_binpcs_accelerator(whole.clone(), run);
+            assert!(one == cpu, "{at}: one buffer against the CPU");
+            let accel = Rc::new(GpuBinPcsAccelerator::with_max_chunk_bytes(dev.clone(), chunk).expect("sg32"));
+            let (com, state) = accel.commit_checked(&params, &words).unwrap();
+            assert_eq!(com, cpu.0, "{at}: root");
+            let (coeffs, code, nodes) = state.tiles();
+            assert_eq!((coeffs, code), buffers, "{at}: buffers of the coefficients and the code");
+            let heap_bytes = 96u64 << (params.word_vars + rate - folds[0]);
+            assert!(nodes as u64 >= heap_bytes.div_ceil(chunk), "{at}: {nodes} buffers of the tree");
+            let many = with_binpcs_accelerator(accel.clone(), run);
+            assert_eq!(accel.stats().tiled_commits, 2, "{at}: codes in tiles");
+            assert!(many.0 == cpu.0, "{at}: root");
+            assert!(many.1 == cpu.1, "{at}: proof bytes");
+            assert!(many.2 == cpu.2, "{at}: transcript");
+        }
+    }
+}
+
+/// A code of 2^29 words, one byte more than a 32-bit binding range, in the device's own chunks: the
+/// CPU's root and opening. It takes 8 GiB of the card and about as much of the host.
+#[test]
+fn gpu_code_of_four_gibibytes_has_the_cpu_bytes() {
+    let Some(dev) = gpu("four_gibibytes") else { return };
+    if dev.info().device_local_bytes < 10 << 30 {
+        eprintln!("skipped: {} has {} bytes of its own", dev.info().name, dev.info().device_local_bytes);
+        return;
+    }
+    let accel = Rc::new(GpuBinPcsAccelerator::new(dev.clone()).expect("sg32"));
+    let params = BinPcsParams::new_with_schedule(33, 2, vec![7, 7, 7], 6, BinTarget::Everyday80, 8).unwrap();
+    let mut rng = SplitMix64::new(0x711E_0004);
+    let words: Vec<u64> = (0..1usize << params.word_vars).map(|_| rng.next_u64()).collect();
+    let z: Vec<BinExt> = (0..params.bit_vars).map(|_| rand_ext(&mut rng)).collect();
+    let claims = vec![(z.clone(), mle_eval_bits(&words, &z))];
+    let (accounted, _) = dsig_vulkan::binpcs::commit_state_bytes(dev.info(), &params).unwrap();
+    dev.reset_vram_peak();
+    let started = std::time::Instant::now();
+    let (com, state) = accel.commit_checked(&params, &words).unwrap();
+    eprintln!(
+        "four_gibibytes: committed in {:.2} s ({:.0} ms of kernels), buffers {:?} of at most {} bytes, {} bytes of the card at once",
+        started.elapsed().as_secs_f64(),
+        accel.stats().gpu_kernel_ms,
+        state.tiles(),
+        chunk_bytes(dev.info()),
+        dev.meter().vram_peak
+    );
+    assert!(state.tiles().1 > 1, "a code in several buffers");
+    assert_eq!(dev.meter().vram_peak, accounted, "the commitment's accounted bytes");
+    let state = pcs::BinProverState::from_accelerated(params.clone(), com.clone(), Box::new(state));
+    let open = |st: &pcs::BinProverState| {
+        let mut t = BinTranscript::new(b"four-gibibytes");
+        pcs::open(&params, st, &claims, &mut t).unwrap().to_bytes()
+    };
+    let started = std::time::Instant::now();
+    let gpu_proof = open(&state);
+    eprintln!("four_gibibytes: opened in {:.2} s", started.elapsed().as_secs_f64());
+    drop(state);
+    let started = std::time::Instant::now();
+    let (cpu_com, cpu_state) = pcs::commit(&params, &words);
+    let cpu_proof = open(&cpu_state);
+    eprintln!("four_gibibytes: the CPU's commitment and opening in {:.2} s", started.elapsed().as_secs_f64());
+    assert_eq!(com, cpu_com, "root");
+    assert!(gpu_proof == cpu_proof, "proof bytes");
 }

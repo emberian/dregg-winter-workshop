@@ -6,7 +6,10 @@
 // Addressed binary Merkle internal node level of w-byte digests, w = 8 W = 32, 40 or 48
 // (notes/wire.md 3.1, dsig_field::keccak::hash_addressed_node):
 //   nodes[p] = TurboSHAKE256(left[..w] | right[..w] | le64(tree) | le64(level) | le64(k), 0x1B, w)
-// for `p = first + k`, `k in 0..width`, `level >= 1` (`1` = parents of leaves, `height` = root).
+// for `p = first + i`, `k = first_k + i`, `i in 0..width`, `level >= 1` (`1` = parents of leaves,
+// `height` = root), `left` and `right` the entries `first_child + 2 i` and the next of `children`.
+// `children` is the buffer of `nodes` where one buffer holds the heap; a heap in tiles
+// (src/tiles.rs) has a level's parents in one buffer and their children in another.
 // Every digest is 6 contiguous little-endian u64 words (48 bytes, zero past w); one 12-round
 // Keccak-p[1600] permutation per node (2 w + 24 < 136 rate bytes).
 //
@@ -18,7 +21,8 @@
 
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 
-layout(std430, set = 0, binding = 0) buffer Nodes { uint64_t nodes[]; };
+layout(std430, set = 0, binding = 0) buffer Children { uint64_t children[]; };
+layout(std430, set = 0, binding = 1) buffer Nodes { uint64_t nodes[]; };
 
 layout(push_constant) uniform Push {
     uint first;
@@ -27,6 +31,8 @@ layout(push_constant) uniform Push {
     uint level;
     // W: words of a digest, 4, 5 or 6.
     uint digest_words;
+    uint first_child;
+    uint first_k;
 } pc;
 
 const uint64_t BIN_DOMAIN_NODE = 0x1Bul;
@@ -38,12 +44,12 @@ const uint64_t BIN_PAD_END = 0x8000000000000000ul;
 // The node at `p` for a digest of W words. The children's 2 W words start two bytes into lane 3.
 #define HASH_NODE(W)                                                                          \
     {                                                                                         \
-        uint lb = (2u * p) * 6u;                                                              \
-        uint rb = (2u * p + 1u) * 6u;                                                         \
+        uint lb = c * 6u;                                                                     \
+        uint rb = (c + 1u) * 6u;                                                              \
         uint64_t m[2u * W];                                                                   \
         [[unroll]] for (uint w = 0u; w < W; ++w) {                                            \
-            m[w] = nodes[lb + w];                                                             \
-            m[W + w] = nodes[rb + w];                                                         \
+            m[w] = children[lb + w];                                                          \
+            m[W + w] = children[rb + w];                                                      \
         }                                                                                     \
         uint ob = p * 6u;                                                                     \
         [[unroll]] for (uint branch = 0u; branch < (W > 4u ? 2u : 1u); ++branch) {            \
@@ -74,13 +80,13 @@ const uint64_t BIN_PAD_END = 0x8000000000000000ul;
 // The node at `p` for a digest of W words: the state's lanes at static indices for each W.
 #define HASH_NODE(W)                                                    \
     {                                                                   \
-        uint lb = (2u * p) * 6u;                                        \
-        uint rb = (2u * p + 1u) * 6u;                                   \
+        uint lb = c * 6u;                                               \
+        uint rb = (c + 1u) * 6u;                                        \
         uint64_t a[25];                                                 \
         [[unroll]] for (uint w = 0u; w < 25u; ++w) a[w] = 0ul;          \
         [[unroll]] for (uint w = 0u; w < W; ++w) {                      \
-            a[w] = nodes[lb + w];                                       \
-            a[W + w] = nodes[rb + w];                                   \
+            a[w] = children[lb + w];                                    \
+            a[W + w] = children[rb + w];                                \
         }                                                               \
         a[2u * W] = uint64_t(pc.tree_id);                               \
         a[2u * W + 1u] = uint64_t(pc.level);                            \
@@ -97,8 +103,10 @@ const uint64_t BIN_PAD_END = 0x8000000000000000ul;
 
 void main() {
     uint stride = gl_NumWorkGroups.x * 64u;
-    for (uint k = gl_GlobalInvocationID.x; k < pc.width; k += stride) {
-        uint p = pc.first + k;
+    for (uint i = gl_GlobalInvocationID.x; i < pc.width; i += stride) {
+        uint p = pc.first + i;
+        uint c = pc.first_child + 2u * i;
+        uint k = pc.first_k + i;
         if (pc.digest_words == 4u) HASH_NODE(4u)
         else if (pc.digest_words == 5u) HASH_NODE(5u)
         else HASH_NODE(6u)

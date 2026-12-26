@@ -8,7 +8,8 @@
 // Each invocation writes 8 consecutive words, a workgroup 2048, so a workgroup's reads take whole
 // cache lines of every row it touches (at f0 = 7, 16 words of each of 128 rows).
 //
-// Bindings: 0 src, 1 dst (a uvec2 a 64-bit word). Push: n words, f0, row_bits.
+// Bindings: 0 src, 1 dst (a uvec2 a 64-bit word). Push: the words of dst, f0, row_bits, and the
+// committed index of dst's first word (dst is the whole table or one tile of it, src/tiles.rs).
 
 layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 
@@ -19,16 +20,16 @@ layout(push_constant) uniform Push {
     uint n;
     uint f0;
     uint row_bits;
-    uint pad;
+    uint first;
 } pc;
 
 void main() {
-    uint first = gl_GlobalInvocationID.x * 8u;
+    uint at = gl_GlobalInvocationID.x * 8u;
     uint rows = (1u << pc.f0) - 1u;
     [[unroll]] for (uint k = 0u; k < 8u; ++k) {
-        uint c = first + k;
-        if (c < pc.n) {
-            dst[c] = src[((c & rows) << pc.row_bits) | (c >> pc.f0)];
+        if (at + k < pc.n) {
+            uint c = pc.first + at + k;
+            dst[at + k] = src[((c & rows) << pc.row_bits) | (c >> pc.f0)];
         }
     }
 }
