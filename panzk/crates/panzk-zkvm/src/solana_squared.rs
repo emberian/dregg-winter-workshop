@@ -118,6 +118,7 @@ pub mod lifecycle;
 pub mod market_evidence;
 pub mod market_rule;
 pub mod mempool;
+pub mod named_crosschain_invoice;
 pub mod note_box;
 pub mod operator;
 pub mod partition_hall;

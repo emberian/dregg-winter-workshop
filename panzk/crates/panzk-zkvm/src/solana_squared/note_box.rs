@@ -12,7 +12,7 @@
 //! A second deposit is for a second note of the same opening. It has another place in the tree and so another nullifier: its owner can spend both.
 
 use super::fission::Book;
-use super::shielded_note::{Hash, bytes};
+use super::shielded_note::{Hash, NoteRecord, bytes};
 use super::step::{Root, home_of, wide};
 use super::{Digest, LegStatement, NATIVE};
 use crate::bushel_host::digest50;
@@ -48,6 +48,14 @@ impl NoteBox {
 
     pub fn matches_memo(&self, ciphertext: &[u8], body: &[u8; 40]) -> bool {
         self.memo == [0; 32] || self.memo == super::evm_onboarding::memo_digest(ciphertext, body)
+    }
+
+    /// Only a box with no memo commitment may be landed without a discovery record.
+    pub fn accepts_record(&self, record: Option<&NoteRecord>) -> bool {
+        match record {
+            None => self.memo == [0; 32],
+            Some(r) => r.cm == self.note && self.matches_memo(&r.kem[..], &r.body),
+        }
     }
 
     pub fn to_bytes(&self) -> [u8; Self::LEN] {
@@ -145,6 +153,24 @@ mod tests {
         let sum = notes.iter().map(|n| n.amount as i64).sum();
         verify_shield(&m.leg, &INST, &st(tx, NOTES, s.commitment(), m.after.commitment(), &[(NATIVE, sum), (7, 0)]), book, BinZkProfile::Everyday80).unwrap();
         tx
+    }
+
+    #[test]
+    fn a_note_box_requires_its_committed_record() {
+        let b = of(&note());
+        let mut r = NoteRecord { cm: b.note, kem: Box::new([1; dsig_realcrypto::mlkem_diversified::CT_BYTES]), body: [2; 40] };
+        let bound = NoteBox { memo: super::super::evm_onboarding::memo_digest(&r.kem[..], &r.body), ..b };
+        assert!(b.accepts_record(None));
+        assert!(!bound.accepts_record(None));
+        assert!(bound.accepts_record(Some(&r)));
+        r.body[0] ^= 1;
+        assert!(!bound.accepts_record(Some(&r)));
+        r.body[0] ^= 1;
+        r.kem[0] ^= 1;
+        assert!(!bound.accepts_record(Some(&r)));
+        r.kem[0] ^= 1;
+        r.cm[0] ^= 1;
+        assert!(!bound.accepts_record(Some(&r)) && !b.accepts_record(Some(&r)));
     }
 
     #[test]

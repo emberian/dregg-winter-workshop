@@ -109,6 +109,47 @@ read gives no authority to fund again.
 | `ReadRecord` | The escrow closed. Read the order's Solana record to learn whom it paid. |
 | `Paid` or `Refunded` | The book has recorded the terminal outcome. An unchanged observation is safe to repeat. |
 
+## Receiving a DRGPOOL5 note
+
+The [note-box route](../../panzk/crates/panzk-zkvm/src/solana_squared/named_crosschain_invoice.rs)
+uses a separate billing signature. It accepts native ETH on Ethereum or Base
+with the escrow origin derived from the chain ID and gate address. It requires
+a vault that accepts the order and a gate that authenticates that vault's records.
+
+1. Enroll the billing principal independently. For `@handle`, use the global
+   handle key. Its current directory entry carries a guardian policy root.
+   For `@org/pay`, derive the scoped public key with the authenticated
+   organization root and label `pay`. The scoped record also pins the issuer.
+2. Agree on a fresh nullifier and the exact `Request`, including the wei to
+   lock, net lamports, landing fee, expiry, deployment and frozen-vault refund
+   address. The recipient calls `NamedCrosschainInvoice::issue` with its
+   diversified payment address, billing seed and fresh secret coins.
+3. Check against the payer's saved request. `compile_with_directory` checks
+   the signature and both directory openings against a trusted checkpoint,
+   owner and era. Save the returned sequence as the contact's new floor.
+   `compile` alone checks the signature against the enrolled pin and request
+   without a live lookup. Keep the same approved plan across retries.
+4. The payer sends `plan.fund_call()` to the approved escrow with `plan.wei`.
+   Give the solver the plan, note opening and discovery record. Keep the
+   billing signature and contact information private.
+5. The solver authenticates the final escrow word and checks the vault can
+   take the deposit. `SolverQuoteValidator::validate` prices the deposit,
+   fees and rent against local limits. Send `fill_data()` to the vault with
+   the solver's signer and the order's accounts. Check the resulting record
+   at its program-derived address. Given an independently admitted root and
+   the record path, `witness` builds the gate's `proveLeaf` and escrow's
+   `settle` calls. Root admission is a separate operation.
+6. The escrow pays on the deposit. Once the ledger credits the box, anyone
+   with the opening can submit `LandNote` with the fee, memo digest, salt
+   derived from the note and current box nonce, and original regular record
+   without swap metadata. Retain these until the wallet finds the note.
+   An unfilled order needs a proved expiry for the escrow to refund the maker.
+
+The [settlement proof](../../dreggference/lean/Dreggference/NamedCrosschainInvoice.lean)
+spells out the signature and bank assumptions. The recipient is responsible
+for issuing a record that its wallet can open. A matching digest alone
+establishes integrity.
+
 ## Local checks
 
 `DSIG_THREADS=2 cargo test -j2 -p dreggference-sdk --lib payment_intent::storage`
