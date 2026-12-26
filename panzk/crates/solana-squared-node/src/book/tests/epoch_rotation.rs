@@ -223,13 +223,14 @@ fn post_window(l: &InMemoryLiteSvmL1, seats: &mut [Env], tag: u8) -> (Root, Vec<
 fn lock_inputs(plan: &Plan, env: &Env, seq: u64, p: &PublicPart) -> (Inputs, Sealers, SealWire) {
     let tickets = &env.custody_epoch().unwrap().tickets;
     let locked = Inputs::read(env, Some(tickets), seq, &p.inputs()).unwrap();
+    let signed = crate::anchor::batch_seal(&env.instance, seq, &p.inputs()).unwrap();
     let sealers = Sealers::new(&plan.keys.members, &Weights { total: 4, of: vec![1; 4], before: vec![] }, None);
     let votes: Vec<_> = SIGNERS.map(|i| AnchorVote::Ed25519 {
-        seat: i as u16, voter_pk: plan.keys.members[i], sig: plan.owners[i].sign(&locked.seal.to_bytes()).to_bytes(),
+        seat: i as u16, voter_pk: plan.keys.members[i], sig: plan.owners[i].sign(&signed.to_bytes()).to_bytes(),
     }).into();
-    assert!(sealers.assemble(&locked.seal, &votes[..2]).is_none());
-    let seal = sealers.assemble(&locked.seal, &votes).unwrap();
-    sealers.check(&seal, &locked.seal).unwrap();
+    assert!(sealers.assemble(&signed, &votes[..2]).is_none());
+    let seal = sealers.assemble(&signed, &votes).unwrap();
+    sealers.check(&seal, &signed).unwrap();
     (locked, sealers, seal)
 }
 

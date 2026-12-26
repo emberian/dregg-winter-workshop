@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! Private orders and envelopes where many producers make the blocks: whoever wins a slot has a quorum of the stake seal its inputs before the seats open anything of them.
+//! Private orders and envelopes where many producers make the blocks: a block has them shut, and its lock opens them for whoever shows it to the seats.
 //!
 //!     SOLANA_SQUARED_SBF_SO=solana_squared_sbf.so cargo test --profile measure -p solana-squared-node --test samasika_consensus private:: -- --nocapture
 
@@ -17,17 +17,16 @@ const PUBLIC: [u64; 5] = [30, 25, 20, 15, 10];
 /// The seat with the least stake.
 const AWAY: PeerId = PeerId::Committee(4);
 
-/// What was said of batches' inputs, and that nobody opened any before a quorum had sealed them.
+/// What the seats gave of batches' orders and envelopes, and that none gave anything for a batch whose lock nobody had shown.
 #[derive(Default)]
 pub struct Seals {
-    /// The signature that each seat sent of each batch's inputs.
+    /// The signature that each seat gave of each batch's inputs, with what opens them.
     votes: BTreeMap<(u32, u64), String>,
-    /// Who opened something of which batch, and for whom.
+    /// Who gave something of which batch, and to whom.
     opened: BTreeSet<(u32, u64, PeerId)>,
-    /// What each producer asked the seats to sign, and what it showed them as signed.
-    asked: BTreeMap<(PeerId, u64), WireMsg>,
-    sealed: BTreeMap<(PeerId, u64), WireMsg>,
-    /// Any other producer goes down when it has a seal and the seats have heard of it.
+    /// The batches with something sealed in them whose lock a producer showed the seats.
+    shown: BTreeSet<u64>,
+    /// Any other producer goes down when it has shown the seats the lock of a batch with something sealed in it.
     all_but: Option<PeerId>,
     died: Option<(PeerId, u64)>,
 }
@@ -35,35 +34,27 @@ pub struct Seals {
 impl Seals {
     pub fn sent(&mut self, from: PeerId, to: PeerId, msg: &WireMsg) {
         let PeerId::Committee(m) = from else { return };
-        match msg {
-            WireMsg::CastAnchorVote { seq, vote_wire_hex } => {
-                let was = self.votes.entry((m, *seq)).or_insert_with(|| vote_wire_hex.clone());
-                assert_eq!(was, vote_wire_hex, "seat {m} sealed two inputs of batch {seq}");
-            }
-            WireMsg::AnchorOpened { seq, member, flow_share_hex, tickets_hex, .. } => {
-                assert_eq!(*member, m);
-                assert!(flow_share_hex.is_some() || tickets_hex.is_some());
-                let stake: u64 = (0..5).filter(|m| self.votes.contains_key(&(*m, *seq))).map(|m| PUBLIC[m as usize]).sum();
-                assert!(3 * stake > 2 * PUBLIC.iter().sum::<u64>(), "seat {m} opened batch {seq} when {stake} of 100 had sealed it");
-                self.opened.insert((m, *seq, to));
-            }
-            _ => {}
+        let WireMsg::TicketReleaseReply { seq, member, flow_share_hex, tickets_hex, seal_vote_hex, .. } = msg else { return };
+        if flow_share_hex.is_none() && tickets_hex.is_none() && seal_vote_hex.is_none() {
+            return;
         }
+        assert_eq!(*member, m);
+        assert!(self.shown.contains(seq), "seat {m} gave what opens batch {seq}, whose lock nobody showed");
+        let vote = seal_vote_hex.as_ref().unwrap_or_else(|| panic!("seat {m} gave what opens batch {seq} without its signature of the batch's inputs"));
+        let was = self.votes.entry((m, *seq)).or_insert_with(|| vote.clone());
+        assert_eq!(was, vote, "seat {m} signed two inputs of batch {seq}");
+        self.opened.insert((m, *seq, to));
     }
 
     /// Whether the producer goes down after this.
     pub fn told(&mut self, from: PeerId, msg: &WireMsg) -> bool {
-        match msg {
-            WireMsg::ProposeAnchor { seq, .. } => drop(self.asked.insert((from, *seq), msg.clone())),
-            WireMsg::AnchorSealed { seq, .. } => {
-                self.sealed.insert((from, *seq), msg.clone());
-                // It told the seats first, and the producers hear nothing.
-                if self.all_but.is_some_and(|p| p != from) && self.died.is_none() {
-                    self.died = Some((from, *seq));
-                    return true;
-                }
-            }
-            _ => {}
+        let WireMsg::RequestTicketRelease { batch_wire_hex, public_hex: Some(_), .. } = msg else { return false };
+        let seq = decode_blind_batch(&hex::decode(batch_wire_hex).unwrap()).unwrap().lane.seq;
+        self.shown.insert(seq);
+        // It told the seats, and is gone before any of them answers.
+        if self.all_but.is_some_and(|p| p != from) && self.died.is_none() {
+            self.died = Some((from, seq));
+            return true;
         }
         false
     }
@@ -119,10 +110,12 @@ impl Sim {
         who(self, &self.blocks()[seq as usize].producer)
     }
 
-    /// The batch, among those from `from` on, that opened something, and what it says it took in.
+    /// The batches, among those from `from` on, that have something sealed which their lock opens, and what each takes in. Nothing is open in a block's batch.
     fn openings(&self, from: u64) -> Vec<(u64, PublicPart)> {
         let all = (from..self.blocks().len() as u64).filter(|n| self.producer(0).body(&self.blocks()[*n as usize].batch).is_some());
-        all.map(|n| (n, PublicPart::from_bytes(&self.body(n).public).unwrap())).filter(|b| b.1.opens()).collect()
+        let all: Vec<_> = all.map(|n| (n, PublicPart::from_bytes(&self.body(n).public).unwrap())).collect();
+        assert!(all.iter().all(|b| !b.1.opens() && b.1.flow_paid_hex.is_none()), "a block's batch with something open in it");
+        all.into_iter().filter(|b| b.1.sealed()).collect()
     }
 }
 
@@ -156,10 +149,10 @@ fn who_waits_for_a_batch_is_answered_when_l1_shows_it_first() {
 }
 
 /// Five producers of unequal stake take turns, and the seat with the least stake is away. Whoever wins the slot, what is in envelopes is paid, two private orders cross, and each trader is paid two notes, which it spends after.
-/// The seats sign one set of inputs a batch, for a producer that shows it won the slot, and tell nobody else what they open. When a producer goes down with what they opened, nothing opens that again, the
-/// others hear of it from the seats, and private trade goes on.
+/// A block has all of that shut. The seats give what opens it to whoever shows them its lock, sign one set of inputs a number when they do, and give nothing before. When a producer goes down after it
+/// showed the lock, the others open the batch, and what was sent is not lost.
 #[test]
-fn whoever_wins_the_slot_has_the_stake_seal_what_it_opens() {
+fn whoever_wins_the_slot_its_lock_opens_what_its_batch_has_sealed() {
     let start = Instant::now();
     let mut s = Sim::staked(&PUBLIC, 96, None, 16);
     let step = |what: &str, s: &Sim| println!("{:>6.1?} {:>7} ms: {what}; batch {}, {} on L1", start.elapsed(), s.now, s.blocks().len(), s.settled());
@@ -224,9 +217,9 @@ fn whoever_wins_the_slot_has_the_stake_seal_what_it_opens() {
                 assert!(sold["money"].is_string() && sold["goods"].is_string(), "{sold}");
                 cleared = true;
             }
-            // The block that they were opened for may have lost its number to another. Then no batch has them, and each is offered anew.
+            // Nothing is opened for a block that loses its number to another: an order that was in such a block is shut to nobody, and no owner is told that it was opened.
             Err(e) => {
-                assert!(e.contains("in a sum that was opened"), "{e}");
+                assert!(!e.contains("in a sum that was opened"), "{e}");
                 println!("  {e}");
                 s.run(10_000);
                 s.until("one state", 60_000, Sim::agree);
@@ -241,7 +234,9 @@ fn whoever_wins_the_slot_has_the_stake_seal_what_it_opens() {
     s.look_for(&mut [&mut buyer, &mut seller], [had[0] + 2, had[1] + 2]);
     let opened = s.openings(from);
     let [(seq, public)] = &opened[..] else { panic!("{} batches opened something", opened.len()) };
-    assert_eq!((public.flow_items.len(), public.flow_shares_hex.len()), (2, 4));
+    assert_eq!(public.flow_items.len(), 2);
+    // Four seats of five are up, and each gave its share for that batch, with its signature of the batch's inputs.
+    assert_eq!(s.seals.opened.iter().filter(|o| o.1 == *seq).map(|o| o.0).collect::<BTreeSet<_>>().len(), 4);
     assert!(public.items.iter().all(|i| !serde_json::to_string(i).unwrap().contains("\"keeper_cap_hex\":\"")), "what reads an order is in no block");
     let goods = *buyer.notes[had[0]..].iter().find(|o| o.note.asset_id == amm::note_asset(usd(s.producer(0))) && o.note.amount > 0).expect("what it bought");
     let money = *seller.notes[had[1]..].iter().find(|o| o.note.asset_id == amm::note_asset(NATIVE) && o.note.amount > 0).expect("what it was paid");
@@ -251,37 +246,26 @@ fn whoever_wins_the_slot_has_the_stake_seal_what_it_opens() {
         s.told(id).unwrap();
     }
 
-    // Each seat opened it for the producer that made it and for nobody else, also when another one shows the seal.
-    let maker = p(s.maker(*seq) as u32);
-    assert!(s.seals.opened.iter().filter(|o| o.1 == *seq).all(|o| o.2 == maker));
-    let (seal, asked, other) = (s.seals.sealed[&(maker, *seq)].clone(), s.seals.asked[&(maker, *seq)].clone(), p((s.maker(*seq) as u32 + 1) % 5));
-    let given = s.seals.opened.len();
-    s.feed(PeerId::Committee(0), NodeIn::Net { from: other, msg: seal });
-    assert_eq!(s.seals.opened.len(), given);
-    // Who won no slot has nothing sealed: neither without a proof, nor with that of another's slot.
-    s.until("one state", 60_000, Sim::agree);
-    let next = s.blocks().len() as u64;
-    let WireMsg::ProposeAnchor { inputs_hex, won_hex, .. } = asked else { unreachable!() };
-    for won_hex in [None, won_hex] {
-        s.feed(PeerId::Committee(0), NodeIn::Net { from: other, msg: WireMsg::ProposeAnchor { seq: next, inputs_hex: inputs_hex.clone(), won_hex } });
-    }
-    assert!(!s.seals.votes.contains_key(&(0, next)));
-
-    // A producer goes down when the seats have heard its seal, and the envelope is opened for nobody.
+    // A producer goes down when it has shown the seats the lock of a batch with an envelope in it. The others hold that lock too, and open the batch: the envelope is not lost.
     s.seals.all_but = Some(p(0));
-    let mut lost = None;
+    let (mut answer, nonce) = (None, s.account(&alice).nonce);
     for i in 0..12 {
         let (_, _, id) = s.sealed_pay(&alice, [p(i % 5), p(0)]);
         let r = s.told(id);
         if s.seals.died.is_some() {
-            lost = Some(r);
+            answer = Some(r);
             break;
         }
     }
-    let (dead, at) = s.seals.died.expect("a producer with a seal");
-    let why = lost.unwrap().unwrap_err();
-    assert!(why.contains("was used"), "{why}");
-    step(&format!("{dead:?} went down with the seal of batch {at}"), &s);
+    let (dead, at) = s.seals.died.expect("a producer that showed a lock");
+    match answer.unwrap() {
+        Ok(v) => assert_eq!(v["opened"], true),
+        // The payment in it was for the ledger's next slot, and another block had that. The envelope's ticket is not what was wrong.
+        Err(why) => assert!(!why.contains("was used") && !why.contains("another ticket"), "{why}"),
+    }
+    s.until("one state", 120_000, Sim::agree);
+    assert!(s.account(&alice).nonce >= nonce);
+    step(&format!("{dead:?} went down when it had shown the lock of batch {at}"), &s);
     s.up(dead);
     s.up(AWAY);
     s.until("all are back", 120_000, Sim::agree);

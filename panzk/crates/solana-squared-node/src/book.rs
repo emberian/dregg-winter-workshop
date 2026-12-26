@@ -1904,7 +1904,7 @@ pub struct PublicPart {
     /// The tickets whose off-chain envelopes are opened, each as one number ([`tickets::number`]).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub open_tickets: Vec<u64>,
-    /// The members' shares of the sum of those orders (`FlowBatchShare::to_bytes` in hex), given once a quorum had sealed all that is above ([`Self::inputs`]).
+    /// The members' shares of the sum of those orders (`FlowBatchShare::to_bytes` in hex), given once the batch with all that is above was locked ([`Self::inputs`], [`Self::locked`]).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub flow_shares_hex: Vec<String>,
     /// How the orders of the flow curve that clear in this batch are paid ([`FlowPaid::to_bytes`] in hex): two notes each, and the proof. Who makes the batch makes it, from the orders'
@@ -1941,12 +1941,28 @@ impl PublicPart {
         digest50_framed(b"solana-squared.public-part/v1", &[bytes])
     }
 
+    /// The digest that a batch names of the public part `bytes`: of its inputs, which the committee locks. What the lock opens of them comes after, and is beside them ([`crate::inputs`]).
+    pub fn locked(bytes: &[u8]) -> Result<Digest, String> {
+        let p = Self::from_bytes(bytes)?;
+        Ok(if p.opens() || p.flow_paid_hex.is_some() { Self::digest(&p.inputs()) } else { Self::digest(bytes) })
+    }
+
+    /// The orders that it sums, by their escrow notes.
+    pub fn summed(&self) -> Vec<Hash> {
+        self.flow_items.iter().filter_map(|i| intent_of(&self.items.get(*i as usize)?.action)).collect()
+    }
+
+    /// Whether it has something sealed, which the batch's lock opens.
+    pub fn sealed(&self) -> bool {
+        !self.flow_items.is_empty() || !self.open_tickets.is_empty()
+    }
+
     /// Whether it opens something of its inputs.
     pub fn opens(&self) -> bool {
         !self.flow_shares_hex.is_empty() || !self.opened_ggm_hex.is_empty()
     }
 
-    /// All that the batch takes in, without what was opened of it and what follows from that: the bytes that a quorum seals first ([`crate::inputs`]).
+    /// All that the batch takes in, without what was opened of it and what follows from that: the bytes that the committee locks ([`crate::inputs`]).
     pub fn inputs(&self) -> Vec<u8> {
         // Keep the wire order and omissions of PublicPart. Match every field
         // so a new one requires an explicit decision about what gets sealed.
@@ -2231,6 +2247,8 @@ pub struct Draft {
     swaps: flow_orders::Orders<FlowSwap>,
     /// How this draft paid the orders of the flow curve, where it was not told ([`PublicPart::flow_paid_hex`]).
     flow_paid: Option<Vec<u8>>,
+    /// Whether the orders whose sum was opened are to be paid, and are not by the one clearing that the sum, the state and the reserve make ([`amm::flow_route`]).
+    flow_owed: bool,
     offered_tickets: BTreeSet<(u32, u32)>,
     spent_ggm_serials: BTreeSet<(u64, u32, [u8; 32])>,
     /// The intents that were offered to this batch, those it refused as well.
@@ -3897,6 +3915,7 @@ impl Draft {
             deposits,
             swaps: flow_orders::Orders::new(),
             flow_paid: None,
+            flow_owed: false,
             offered_tickets: BTreeSet::new(),
             spent_ggm_serials: BTreeSet::new(),
             named: BTreeSet::new(),
@@ -4352,6 +4371,7 @@ impl Draft {
         };
         // The clearing that is paid, and the grains that cross by it: nobody chooses ([`amm::flow_route`]).
         let route = amm::flow_route(&clears, demand, reserve, venue);
+        self.flow_owed = route.is_some();
         let paid = match &public.flow_paid_hex {
             Some(h) => FlowPaid::from_bytes(&unhex("flow_paid_hex", h)?).ok_or("not how orders are paid")?,
             None if prove => {
@@ -4459,6 +4479,8 @@ impl Draft {
         let waiting: Vec<FlowSpend> = waiting_of.iter().map(to_spend).collect();
         let f = FlowBatch { orders, waiting, paid };
         env.checked(|| f.check(&p.shielded, &notes.scope(), env.profile(), Some(opened)))?;
+        // It is paid as the route says. What goes wrong from here on does for everybody.
+        self.flow_owed = route.is_some_and(|r| r.0 != clear);
         let (cms, nfs, pairs, amounts) = (f.made(), f.nullifiers(), f.paid.notes.clone(), f.paid.amounts.clone());
         let m = notes.flowed(f, self.w.slot())?;
         let asset = p.shielded.asset;
@@ -4948,6 +4970,8 @@ pub struct Assembled {
     pub ran: Vec<bool>,
     /// How this batch pays the orders of the flow curve, where its public part does not say it yet ([`PublicPart::flow_paid_hex`]).
     pub flow_paid: Option<Vec<u8>>,
+    /// Whether the sum of its orders was opened and clears, and they are not paid by that clearing: whoever made it had not what pays all of them. No member signs the header of such a batch.
+    pub flow_owed: bool,
 }
 
 impl Assembled {
@@ -5063,10 +5087,10 @@ pub fn assemble(env: &mut Env, pre: &DeskState, public: &PublicPart, blind: &[Un
     let header = made.header(pre, zoda)?;
     let availability = Availability::open(&header, &made.data, &coded).map_err(why)?;
     let public_bytes = public.to_bytes();
-    let Run { place, batch, tape, data, proofs, deposits, exits, state, results, ran, flow_paid, epoch_openings } = made;
+    let Run { place, batch, tape, data, proofs, deposits, exits, state, results, ran, flow_paid, flow_owed, flow, epoch_openings } = made;
     let script = Script { public: public_bytes, opened: blind.to_vec(), drawn: env.drawn, checks, epoch_openings };
-    let after = after(env, pre, public, state, &header, &script);
-    Ok(Assembled { place, inbox: pre.ledger.inbox, header, batch, tape, data, availability, proofs, deposits, exits, after, script, results, ran, flow_paid })
+    let after = after(env, pre, public, state, &header, &script, flow.as_ref());
+    Ok(Assembled { place, inbox: pre.ledger.inbox, header, batch, tape, data, availability, proofs, deposits, exits, after, script, results, ran, flow_paid, flow_owed })
 }
 
 /// The state after the batch with the certified header `h`, by its script: what [`assemble`] made, with none of its checks. Who has it from somebody else compares its [`DeskState::made`] with the one
@@ -5082,17 +5106,17 @@ pub fn again(env: &mut Env, pre: &DeskState, script: &Script, h: &Header) -> Res
     if !matches!(told, Checks::Told(l) if l.is_empty()) || made.header(pre, h.zoda)? != *h {
         return Err("a script that does not make the batch".into());
     }
-    Ok(after(env, pre, &public, made.state, h, script))
+    Ok(after(env, pre, &public, made.state, h, script, made.flow.as_ref()))
 }
 
 /// The state that a batch leaves, when its header is known.
-fn after(env: &Env, pre: &DeskState, public: &PublicPart, mut state: DeskState, h: &Header, script: &Script) -> DeskState {
+fn after(env: &Env, pre: &DeskState, public: &PublicPart, mut state: DeskState, h: &Header, script: &Script, flow: Option<&Digest>) -> DeskState {
     (state.seq, state.inbox_chain, state.tip, state.trail) = (pre.seq + 1, h.inbox_chain, h.tip, h.leaves(&HostKeccak256));
     state.seats.give(env, pre.seq, &public.seats);
     state.seats.take(env, pre.seq, &public.keys);
     state.seats.take_steps(env, pre.seq, &public.step_keys);
     state.seats.take_slabs(env, pre.seq, &public.slabs, public.tickets_given);
-    state.made = script.follows(&pre.made, h);
+    state.made = script.follows(&pre.made, h, flow);
     state
 }
 
@@ -5110,6 +5134,9 @@ struct Run {
     results: Vec<Result<Value, String>>,
     ran: Vec<bool>,
     flow_paid: Option<Vec<u8>>,
+    flow_owed: bool,
+    /// The digest of the orders that were summed and of what their sum opened to, where it was opened.
+    flow: Option<Digest>,
 }
 
 impl Run {
@@ -5216,7 +5243,7 @@ fn run(env: &mut Env, pre: &DeskState, public: &PublicPart, blind: &[Unsealed], 
         .zip(told.into_iter().take(placed_public_count))
         .for_each(|((r, _), t)| *r = t);
 
-    let (deposits, flow_paid) = (d.deposits, d.flow_paid);
+    let (deposits, flow_paid, flow_owed) = (d.deposits, d.flow_paid, d.flow_owed);
     let Work { history, mut batch, proofs, mut state, gone, book, .. } = d.w;
     let doors = state.doors_digest(env);
     book.seal(&mut state.names, &state.studio, &doors, &mut batch, pre.seq)?;
@@ -5230,7 +5257,10 @@ fn run(env: &mut Env, pre: &DeskState, public: &PublicPart, blind: &[Unsealed], 
     let place = pre.place(env, public.slot).ok_or("a batch in a slot that is over")?;
     state.ledger = batch.ledger().clone();
     history.finish(&mut state);
-    Ok(Run { place, batch, tape, data, proofs, deposits, exits, state, results, ran, flow_paid, epoch_openings })
+    let flow = env.world.flow.as_ref().map(|o| {
+        digest50_framed(b"solana-squared.opened-sum/v1", &[&o.demand().to_bytes(), o.notes().as_flattened()])
+    });
+    Ok(Run { place, batch, tape, data, proofs, deposits, exits, state, results, ran, flow_paid, flow_owed, flow, epoch_openings })
 }
 
 /// The deposits and exits of a batch, read from its published data: what whoever settles it for its operator tells L1. The caller
@@ -5652,6 +5682,22 @@ mod tests {
             let told = Script::from_bytes(&a.script.to_bytes()).unwrap();
             let c = again(&mut self.member, &self.state, &told, &a.header).unwrap();
             assert_eq!((b.after.to_bytes(), c.to_bytes()), (a.after.to_bytes(), a.after.to_bytes()));
+            // Whoever opened the sum with other members' shares, and proved the payment with randomness of its own, has the same state after it.
+            if !public.flow_shares_hex.is_empty() {
+                let (sum, _) = sum_of(&self.member, &public).unwrap().unwrap();
+                let mut other = PublicPart { flow_paid_hex: None, ..public.clone() };
+                other.flow_shares_hex = self.seats[..3].iter().map(|s| hex::encode(s.partial_decrypt(&sum, self.state.seq).unwrap().to_bytes())).collect();
+                let own = std::mem::replace(&mut self.sequencer.entropy, [0x5A; 32]);
+                other.flow_paid_hex = assemble(&mut self.sequencer, &self.state, &other, blind, true).unwrap().flow_paid.map(hex::encode);
+                let o = assemble(&mut self.sequencer, &self.state, &other, blind, true).unwrap();
+                self.sequencer.entropy = own;
+                assert!(other.flow_shares_hex != public.flow_shares_hex && (public.flow_paid_hex.is_none() || other.flow_paid_hex != public.flow_paid_hex));
+                assert_eq!((o.header, o.after.to_bytes()), (a.header, a.after.to_bytes()));
+                // Without the shares it is another state, or none.
+                let shut = PublicPart { flow_shares_hex: vec![], ..public.clone() };
+                let bare = Script { public: shut.to_bytes(), ..told.clone() };
+                assert!(again(&mut self.member, &self.state, &bare, &a.header).map_or(true, |s| s.made != a.after.made));
+            }
             // Another script makes another state, or none.
             let bends: [fn(&mut Script); 3] = [|s| s.checks.push(true), |s| s.checks.iter_mut().for_each(|c| *c = !*c), |s| s.drawn = Some([7; 4])];
             for bend in bends {
@@ -7223,7 +7269,7 @@ mod tests {
         assert_eq!(again(&mut member, &state, &script, &a.header).unwrap().made, a.after.made);
         let mut changed = script.clone();
         changed.epoch_openings[1] = None;
-        assert_ne!(changed.follows(&state.made, &a.header), a.after.made);
+        assert_ne!(changed.follows(&state.made, &a.header, None), a.after.made);
         assert!(again(&mut member, &state, &changed, &a.header).is_err());
         script.epoch_openings.pop();
         assert!(again(&mut member, &state, &script, &a.header).is_err());

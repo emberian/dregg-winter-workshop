@@ -812,11 +812,6 @@ impl Chain {
         of.ok_or_else(|| format!("the block of batch {seq}, where this node has none before it"))
     }
 
-    /// The header with the root `root`, of the genesis or of a block on the chain this node holds or beside it.
-    pub(super) fn header_of(&self, root: &Root) -> Option<Header> {
-        self.place(root).map(|p| p.header)
-    }
-
     /// The block of number `seq`, without its proof.
     pub fn block(&self, seq: u64) -> Option<&Block> {
         self.blocks.get(seq.checked_sub(self.first)? as usize)

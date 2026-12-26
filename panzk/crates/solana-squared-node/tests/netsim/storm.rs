@@ -322,6 +322,7 @@ impl Storm {
             batch_wire_hex: hex::encode(encode_blind_batch(&b)),
             availability_wire_hex: hex::encode(solana_squared_node::wire::encode_availability(&open)),
             valid_polka_hex: None,
+            public_hex: None,
         };
         let to = PeerId::Committee(honest[n as usize % honest.len()]);
         // It checks a batch by the one before, whose lock everybody has.

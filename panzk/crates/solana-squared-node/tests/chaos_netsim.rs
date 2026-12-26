@@ -165,11 +165,11 @@ struct Audit {
     releases: Vec<(u32, u64, TicketRelease)>,
     promises: Vec<Preconf>,
     headers: BTreeMap<(u32, u64), BTreeSet<Vec<u8>>>,
-    /// Who sealed the inputs of which batch, and who gave a share of its orders' sum, and keys of its tickets.
+    /// Who signed the inputs of which batch when it gave what opens them, and who gave a share of its orders' sum, and keys of its tickets.
     sealed: Vec<(u32, u64)>,
     shares: Vec<(u32, u64)>,
     tickets: Vec<(u32, u64)>,
-    /// The inputs that the sequencer showed.
+    /// The public parts that the sequencer proposed batches with.
     words: Vec<String>,
     /// The public parts of the batches that the members were asked to sign.
     publics: BTreeMap<u64, String>,
@@ -180,7 +180,8 @@ impl Audit {
         let raw = |s: &str| hex::decode(s).unwrap();
         match msg {
             WireMsg::CastVote { vote_wire_hex } => self.votes.push(decode_vote(&raw(vote_wire_hex)).unwrap()),
-            WireMsg::ProposeBlind { lane_hex, batch_wire_hex, .. } if from == SEQ => {
+            WireMsg::ProposeBlind { lane_hex, batch_wire_hex, public_hex, .. } if from == SEQ => {
+                self.words.extend(public_hex.iter().map(|p| String::from_utf8(raw(p)).unwrap()));
                 let (lane, b) = (raw(lane_hex), decode_blind_batch(&raw(batch_wire_hex)).unwrap());
                 let was = self.proposals.insert((b.lane.seq, lane[48]), b.clone());
                 assert!(was.is_none_or(|w| w.root() == b.root()), "one round, two proposals");
@@ -196,8 +197,12 @@ impl Audit {
                     self.locks.push((b, c));
                 }
             }
-            WireMsg::TicketReleaseReply { member, seq, release_wire_hex: Some(r), .. } => {
-                self.releases.push((*member, *seq, decode_ticket_release(&raw(r)).unwrap()));
+            WireMsg::TicketReleaseReply { member, seq, release_wire_hex, flow_share_hex, tickets_hex, seal_vote_hex, .. } => {
+                self.releases.extend(release_wire_hex.iter().map(|r| (*member, *seq, decode_ticket_release(&raw(r)).unwrap())));
+                // What a member gives of a locked batch's sum and envelopes, and its signature of the batch's inputs with it. It is asked again until it has answered, so each may be here more than once.
+                self.sealed.extend(seal_vote_hex.iter().map(|_| (*member, *seq)));
+                self.shares.extend(flow_share_hex.iter().map(|_| (*member, *seq)));
+                self.tickets.extend(tickets_hex.iter().map(|_| (*member, *seq)));
             }
             WireMsg::PreconfGossip { instance_hex, slot, seq, digest_hex, .. } => {
                 self.promises.push(Preconf { instance: raw(instance_hex).try_into().unwrap(), slot: *slot, seq: *seq, digest: raw(digest_hex).try_into().unwrap() });
@@ -206,17 +211,10 @@ impl Audit {
                 self.headers.entry((*member, *seq)).or_default().insert(raw(header_bytes_hex));
             }
             WireMsg::CertifySettledBatch { at_seq, sequencing, .. } => {
+                // One that was opened again may have been opened with other members' shares: it is the same batch by its public part as it was locked.
+                let locked = |p: &str| solana_squared_node::book::PublicPart::locked(&raw(p)).unwrap();
                 let was = self.publics.insert(*at_seq, sequencing.public_hex.clone());
-                assert!(was.is_none_or(|w| w == sequencing.public_hex), "two batches {at_seq}");
-            }
-            WireMsg::ProposeAnchor { inputs_hex, .. } => self.words.push(String::from_utf8(raw(inputs_hex)).unwrap()),
-            WireMsg::CastAnchorVote { seq, .. } => {
-                let PeerId::Committee(i) = from else { panic!("{from:?} seals") };
-                self.sealed.push((i, *seq));
-            }
-            WireMsg::AnchorOpened { seq, member, flow_share_hex, tickets_hex, .. } => {
-                self.shares.extend(flow_share_hex.iter().map(|_| (*member, *seq)));
-                self.tickets.extend(tickets_hex.iter().map(|_| (*member, *seq)));
+                assert!(was.is_none_or(|w| locked(&w) == locked(&sequencing.public_hex)), "two batches {at_seq}");
             }
             _ => {}
         }
@@ -676,7 +674,7 @@ impl Sim {
             self.send(PeerId::Committee(i), SEQ, WireMsg::CastVote { vote_wire_hex: hex::encode(encode_vote(&v)) });
         }
         let release_wire_hex = Some(hex::encode(solana_squared_node::wire::encode_ticket_release(&leak).unwrap()));
-        self.send(PeerId::Committee(i), SEQ, WireMsg::TicketReleaseReply { member: i, seq: b.lane.seq, round: b.lane.round, release_wire_hex, slot_key_hex: None, signature_hex: None, flow_share_hex: None, flow_proof_hex: None, tickets_hex: None });
+        self.send(PeerId::Committee(i), SEQ, WireMsg::TicketReleaseReply { member: i, seq: b.lane.seq, round: b.lane.round, release_wire_hex, slot_key_hex: None, signature_hex: None, flow_share_hex: None, flow_proof_hex: None, tickets_hex: None, seal_vote_hex: None });
     }
 
     /// Let `ms` pass.
@@ -971,6 +969,7 @@ fn partition(n: u32, f: u32) {
         batch_wire_hex: hex::encode(encode_blind_batch(&b)),
         availability_wire_hex: hex::encode(solana_squared_node::wire::encode_availability(&open)),
         valid_polka_hex: None,
+        public_hex: None,
     };
     for i in 0..honest {
         s.feed(PeerId::Committee(i), NodeIn::Net { from: SEQ, msg: rival.clone() });

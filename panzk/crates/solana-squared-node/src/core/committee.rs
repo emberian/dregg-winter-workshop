@@ -12,7 +12,8 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use dsig_solana_wire::keccak::HostKeccak256;
-use dsig_solana_wire::bridge_vault::{Handoff, anchor_payload_digest};
+use dsig_solana_wire::bridge_vault::Handoff;
+use dsig_solana_wire::finality::AnchorSeal;
 use ed25519_dalek::{Signer as _, SigningKey};
 use panzk_zkvm::checked;
 use panzk_zkvm::solana_squared::blind_seq::{Ballot, BlindBatch, Member, Phase, StandSnapshot};
@@ -28,13 +29,13 @@ use super::{
     keep, lane_of_hex, send, unhex, why,
 };
 use crate::again::After;
-use crate::anchor::{SealWire, SeatQAxSigner, sign_anchor_ed25519_once};
+use crate::anchor::{SealWire, SeatQAxSigner, batch_seal, sign_anchor_ed25519_once};
 use crate::book::{PublicPart, assemble};
 use crate::config::{RoleConfig, load_secret_32};
 use crate::durable::forget;
 use crate::handover::{self, Above, Closed};
 use crate::inclusion::{Given, Heard, Lists};
-use crate::inputs::{Inputs, Shows, check_opened, won_for};
+use crate::inputs::{Inputs, Shows, check_opened, sealed_of};
 use crate::l1_shown::Shown;
 use crate::quorum_seat::{self, SeatKeys};
 use crate::terms::{KeyJob, MadeKeys, secret_file};
@@ -71,11 +72,8 @@ pub(super) struct Seat {
     said: ReplayState,
     /// Releases made and not yet in the log.
     unwritten: BTreeMap<u64, WalRecord>,
-    /// The same of tickets' keys, by the batch: the seal they were made for, and the keys. Making them took them out of `tickets`.
+    /// The same of tickets' keys, by the batch: the context of the locked batch they were made for, and the keys. Making them took them out of `tickets`.
     tickets_unwritten: BTreeMap<u64, ([u8; 32], Vec<u8>)>,
-    /// The inputs that it signed, of the last batches, and for whom: what it opens is of these, and nobody else says what it is or is told. Those of a sequencer that it signed nothing for, since they
-    /// leave out what a member listed, are here too: it opens them once a quorum has sealed them without it.
-    sealed: BTreeMap<u64, (PeerId, Inputs)>,
     /// What it gave for the locked batches of the last numbers ([`Seat::open_locked`]), so that who asks again is answered without the batch being read again. The log has all of it.
     unlocked: BTreeMap<u64, Unlocked>,
     /// What the members want in the next batches, what this one was given for that, and when it last sent it.
@@ -99,7 +97,7 @@ pub(super) struct Seat {
     flow: Option<FlowSeatSecret>,
     flow_prover: Option<FlowShareProver>,
     flow_file: Option<PathBuf>,
-    /// Optional epoch `QAx` one-time hash signer used automatically whenever the active roster exceeds 27 seats.
+    /// The epoch's `QAx` one-time hash signer, with which it signs a batch's inputs when the roster has more than 27 seats.
     qax: Option<SeatQAxSigner>,
     /// Its one-time keys for the settlements of a custody vault, or why it has none.
     step: Option<Result<SeatKeys, String>>,
@@ -134,8 +132,14 @@ struct Call {
     at_ms: u64,
 }
 
-/// What a member gives of a batch's sealed inputs: its share of the sum of their orders with the proof of it, where its seat has a key for that, and its keys of the tickets of their envelopes.
-type Gave = (Option<(Vec<u8>, Option<Vec<u8>>)>, Option<Vec<u8>>);
+/// What a member gives of what a locked batch has sealed: its share of the sum of the batch's orders with the proof of it, where its seat has a key for that, its keys of the tickets of the batch's
+/// envelopes, and its signature of the batch's inputs (`AnchorVote::to_bytes`), by which it answers for having given.
+#[derive(Clone, Default)]
+struct Gave {
+    flow: Option<(Vec<u8>, Option<Vec<u8>>)>,
+    tickets: Option<Vec<u8>>,
+    seal: Option<Vec<u8>>,
+}
 
 /// What a member gave for the batch with this root, once it was locked.
 #[derive(Clone)]
@@ -202,7 +206,7 @@ impl Seat {
         c.advance(&state)?;
         let closed = c.terms.is_some().then(|| Closed::open(&c.dir)).transpose()?;
         let mut seat = Seat {
-            index, members: BTreeMap::new(), first_secret, closed, over: false, making: None, told_ms: 0, slabs_ms: 0, making_slab: false, forgot: 0, key, said, unwritten: BTreeMap::new(), tickets_unwritten: BTreeMap::new(), sealed: BTreeMap::new(), unlocked: BTreeMap::new(), lists: Lists::default(), given: Given::default(), listed_ms: 0, listed: (0, 0), next: 0, locked: BTreeMap::new(),
+            index, members: BTreeMap::new(), first_secret, closed, over: false, making: None, told_ms: 0, slabs_ms: 0, making_slab: false, forgot: 0, key, said, unwritten: BTreeMap::new(), tickets_unwritten: BTreeMap::new(), unlocked: BTreeMap::new(), lists: Lists::default(), given: Given::default(), listed_ms: 0, listed: (0, 0), next: 0, locked: BTreeMap::new(),
             shows: BTreeMap::new(), follows: Follower::default(), slots: vec![], tickets: None, flow: None, flow_prover: None, flow_file: None, qax: None, step: None, step_ms: 0, calls: vec![], voted: None, tip: None, asked_ms: 0, ballots: 0,
         };
         // The keys of the epoch it was in are made before it says anything. An epoch that it closed has no secret any more.
@@ -472,7 +476,6 @@ impl Seat {
         self.unwritten.clear();
         (self.tickets, self.flow, self.flow_prover) = (None, None, None);
         self.tickets_unwritten.clear();
-        self.sealed.clear();
         self.unlocked.clear();
         // Until the disk has it, it is tried again. The member may have signed for another committee, which L1 did not take.
         if closed.next(&now, None)?.is_none() {
@@ -558,7 +561,7 @@ impl Seat {
     /// In an old round it votes for the last block of its chain alone, and when no other came for a round's time after it asked for what the others have. A member that was away holds the chain of the
     /// time when it left. Some of those that stayed may have prevoted the last block of that, before they went on, also on another chain, and with its vote those old ones would be a quorum's: everybody
     /// has to go back to that block then (Lean `CertifiedGrowth.lock_keeps_what_grew`, whose `holds` are chains of these days). A block that a quorum prevoted is voted for at once.
-    fn decide(&mut self, c: &Common, wal: &mut Wal) -> Result<Effects, String> {
+    fn decide(&mut self, c: &mut Common, wal: &mut Wal) -> Result<Effects, String> {
         let Some(k) = &c.chain else { return Ok(vec![]) };
         let Some(number) = k.voting().filter(|n| !self.is_over(*n)) else { return Ok(vec![]) };
         self.calls.retain(|x| x.number == number);
@@ -602,6 +605,12 @@ impl Seat {
         self.calls = rest;
         let held = all.into_iter().find(|x| x.round == round && ready(x) && above(x));
         let x = held.ok_or("a call")?;
+        // A lock is of all the blocks from this number on, and the first of them alone has anything sealed: this member votes for none that it would not open.
+        if let Some(public) = c.body_at(number).map(|b| b.public.clone())
+            && let Err(e) = self.may_take(c, number, &public)
+        {
+            return Ok(vec![super::alert("batch_not_voted", format!("this member does not vote for the block of number {number}: {e}"))]);
+        }
         let member = own(&mut self.members, c.com.roster.epoch)?;
         let old = member.stand(number);
         match member.prevote_from(&c.com, c.com.round(number, round), x.batch, x.slot, x.polka.as_ref()) {
@@ -702,7 +711,6 @@ impl Seat {
         self.said.apply(&floor);
         self.unwritten = self.unwritten.split_off(&to);
         self.tickets_unwritten = self.tickets_unwritten.split_off(&to);
-        self.sealed = self.sealed.split_off(&to);
         self.unlocked = self.unlocked.split_off(&to);
         wal.compact(&self.all_said()).map_err(|e| e.to_string())?;
         self.ballots = 0;
@@ -770,7 +778,8 @@ impl Seat {
         Ok(to.iter().map(|to| send(*to, Self::vote_msg(&vote_wire))).collect())
     }
 
-    fn propose(&mut self, c: &Common, wal: &mut Wal, from: PeerId, lane: &str, batch: &str, a: &str, polka: Option<&str>) -> Result<Effects, String> {
+    #[allow(clippy::too_many_arguments)]
+    fn propose(&mut self, c: &mut Common, wal: &mut Wal, from: PeerId, lane: &str, batch: &str, a: &str, polka: Option<&str>, public: Option<&str>) -> Result<Effects, String> {
         if c.chain.is_some() {
             return Err("a batch without its block".into());
         }
@@ -800,11 +809,55 @@ impl Seat {
         };
         let a = decode_availability(&unhex("an opening", a)?).ok_or("not an opening")?;
         batch.check(&c.com, &was.root, was.pair, &was.holders, &a).map_err(why)?;
+        // Nobody votes for what it has not read: once a batch is locked, all that it holds is opened.
+        let public = unhex("a public part", public.ok_or("a batch without its public part")?)?;
+        if PublicPart::digest(&public) != batch.public {
+            return Err("not the public part that the batch names".into());
+        }
+        self.may_take(c, lane.seq, &public)?;
         let polka = polka.map(|p| decode_blind_cert(&unhex("a certificate", p)?).ok_or("not a certificate".to_string())).transpose()?;
         let member = own(&mut self.members, c.com.roster.epoch)?;
         let old = member.stand(lane.seq);
         let b = member.prevote(&c.com, lane, &batch, polka.as_ref()).ok_or("no prevote: another batch is locked, or the round is over")?;
         self.cast(wal, &[from], old, b)
+    }
+
+    /// What a member checks of batch `seq` before it votes for it, by the public part that the batch names (Lean `LockOpens.VoteChecks`). A locked batch opens all that it holds, so what is wrong with a
+    /// set has to be found here and not after.
+    ///
+    /// Nothing of it is open. Each order that is summed has the proof that it is the order it encrypts, there are two or more for the venue and none twice, and no more than a member can read in a round
+    /// ([`sealed_of`]). None was in a sum that this member gave a share of, and no envelope is under a ticket whose keys it gave. It has its own keys of every envelope's ticket, and its share of the key
+    /// of the orders: what too few could open would hold up every batch after it. And on the state before the batch, where this member has that state, the whole batch runs unopened and leaves every
+    /// summed order waiting: its note is not spent, its anchor is one that the account keeps, and nothing before it in the batch takes it away. A member that is behind checks that against no state:
+    /// the others do, and this one's own log keeps it from any order of a sum that it opened.
+    ///
+    /// What the members listed for the batch ([`crate::inclusion`]) is not asked here. One sequencer proposes one batch a number, so a vote that waited for a list which that sequencer got late
+    /// would stop the ledger for good; the lists bind when a refused proposal can be replaced.
+    fn may_take(&mut self, c: &mut Common, seq: u64, public: &[u8]) -> Result<(), String> {
+        c.knows_newest();
+        let (of, p) = sealed_of(&c.env, c.tickets.as_deref(), seq, public)?;
+        if let Some(o) = of.orders.iter().find(|o| self.said.flow_opened.contains(*o)) {
+            return Err(format!("order {} was in a sum that this member opened", hex::encode(o)));
+        }
+        for at in of.envelopes.iter().map(ticket_of) {
+            if self.said.ggm_used.contains(&at) {
+                return Err(format!("the keys of ticket {} of slab {} were given out before", at.1, at.0));
+            }
+            self.tickets.as_ref().ok_or("this member has no tickets")?.column(at)?;
+        }
+        if of.sum.is_some() && self.flow.is_none() {
+            return Err("this member has no share of the key that the orders are encrypted to".into());
+        }
+        c.know_draw(seq);
+        let pre = c.before.get(&seq).or(Some(&c.genesis).filter(|g| g.seq == seq)).cloned();
+        // Whether the batch can be made at all is its maker's to see, which proposes none that it could not prove. What this member refuses is a set with an order that the state does not hold.
+        if let Some(Ok(unopened)) = pre.as_deref().filter(|_| !p.flow_items.is_empty()).map(|pre| assemble(&mut c.env, pre, &p, &[], false)) {
+            let waits = |i: &u32| unopened.results.get(*i as usize).is_some_and(|r| r.as_ref().is_ok_and(|v| v["waits"] == true));
+            if let Some(i) = p.flow_items.iter().find(|i| !waits(i)) {
+                return Err(format!("item {i} is summed, and the state before batch {seq} does not take it as an order that waits"));
+            }
+        }
+        checked::none_waits()
     }
 
     fn polka(&mut self, c: &mut Common, wal: &mut Wal, from: PeerId, cert: &str) -> Result<Effects, String> {
@@ -865,15 +918,15 @@ impl Seat {
             out.extend(lacks.map(|e| super::alert("locked_not_opened", format!("this member does not give all that opens what batch {seq} has sealed: {e}"))));
         }
         let r = &self.said.committee_releases[&seq];
-        let (flow, tickets) = gave;
+        let Gave { flow, tickets, seal } = gave;
         // Signed, so that what it gives is its own to answer for. The log has it for this batch and no other, and the signature is of this batch's root: its share of this batch's sum is one of no other.
         let opens = slots::encode_opens(flow.as_ref().map(|f| &f.0[..]), tickets.as_deref());
         let given = slots::Given::sign(&self.key, &batch, self.index, r.release.clone(), r.slot_key.clone(), opens);
         let (release_wire_hex, slot_key_hex) = (given.release.as_ref().map(hex::encode), given.slot_keys.as_ref().map(hex::encode));
         let signature_hex = Some(hex::encode(given.signature));
         let (flow_share_hex, flow_proof_hex) = flow.map_or((None, None), |(share, proof)| (Some(hex::encode(share)), proof.map(hex::encode)));
-        let tickets_hex = tickets.map(hex::encode);
-        out.push(send(from, WireMsg::TicketReleaseReply { member: given.member, seq, round: r.round, release_wire_hex, slot_key_hex, signature_hex, flow_share_hex, flow_proof_hex, tickets_hex }));
+        let (tickets_hex, seal_vote_hex) = (tickets.map(hex::encode), seal.map(hex::encode));
+        out.push(send(from, WireMsg::TicketReleaseReply { member: given.member, seq, round: r.round, release_wire_hex, slot_key_hex, signature_hex, flow_share_hex, flow_proof_hex, tickets_hex, seal_vote_hex }));
         Ok(out)
     }
 
@@ -883,6 +936,9 @@ impl Seat {
     /// The lock is all that this asks for (Lean `LockOpens`: every honest member that holds a batch's lock gives, and not those alone that signed it). So it does not matter whether this member voted for
     /// the batch, who shows it the lock, or how often it started again in between: the log has what it gave under the context of the locked batch
     /// (`flow_curve::flow_decryption_context`, of the batch's root), and gives that again. Under another batch's context it has nothing at this number, and a batch that is not locked has none.
+    ///
+    /// With them it signs the batch's inputs ([`batch_seal`]), by which it answers for having given: for one batch a number, by its log, and what it gave counts with that signature alone. The stake
+    /// program takes the bond of a member that signs two.
     ///
     /// The share and the keys do not wait for each other: with what it could give, why it could not give the rest.
     fn open_locked(&mut self, c: &mut Common, wal: &mut Wal, batch: &BlindBatch, lock: &BlindCert, public: &[u8]) -> Result<(Gave, Option<String>), String> {
@@ -899,7 +955,7 @@ impl Seat {
             return Err("not the public part of the batch that is locked".into());
         }
         let p = PublicPart::from_bytes(public)?;
-        // A batch whose maker had its inputs sealed and opened before it was made has them open.
+        // Nothing sealed; or something open, which no batch has that the members voted for ([`Self::may_take`]).
         if p.opens() || p.flow_paid_hex.is_some() || p.flow_items.is_empty() && p.open_tickets.is_empty() {
             return Ok((Gave::default(), None));
         }
@@ -912,8 +968,21 @@ impl Seat {
         let of = Inputs::read(&c.env, c.tickets.as_deref(), seq, public)?;
         checked::none_waits()?;
         let (share, keys) = (self.give_share(wal, seq, context, &of), self.give_keys(c, wal, seq, context, &of));
-        let lacks = share.as_ref().err().or(keys.as_ref().err()).cloned();
-        let gave: Gave = (share.ok().flatten(), keys.ok().flatten());
+        let mut lacks = share.as_ref().err().or(keys.as_ref().err()).cloned();
+        let mut gave = Gave { flow: share.ok().flatten(), tickets: keys.ok().flatten(), seal: None };
+        // Whoever gave signs for it, and whoever gave nothing signs nothing. What it gave counts with the signature alone, and the log has that for one batch a number.
+        if gave.flow.is_some() || gave.tickets.is_some() {
+            let signed = batch_seal(&c.env.instance, seq, public)?;
+            let vote = if c.sealers(c.header_before(seq))?.uses_qax() {
+                self.qax.as_ref().ok_or("roster with > 27 seats requires a QAx seat signer".to_string()).and_then(|q| q.sign_once(wal, &mut self.said, self.index as u16, &signed))
+            } else {
+                sign_anchor_ed25519_once(wal, &mut self.said, &self.key, self.index as u16, &signed)
+            };
+            match vote {
+                Ok(v) => gave.seal = Some(v.to_bytes()),
+                Err(e) => lacks = lacks.or(Some(e)),
+            }
+        }
         if lacks.is_none() {
             keep(&mut self.unlocked, seq, Unlocked { root, gave: gave.clone() });
         }
@@ -1065,7 +1134,7 @@ impl Seat {
             return Ok(lacks.iter().map(ask).flat_map(|m| [send(from, m.clone()), super::to_all(super::BroadcastTarget::AllCommittee, m)]).collect());
         }
         let public = unhex("a public part", &how.public_hex)?;
-        let digest = PublicPart::digest(&public);
+        let digest = PublicPart::locked(&public)?;
         let named = match &c.chain {
             Some(k) => k.block(seq).is_some_and(|b| b.public == digest && b.names(&batch)),
             None => digest == batch.public,
@@ -1074,11 +1143,15 @@ impl Seat {
             return Err("not the public part the committee locked".into());
         }
         let public = PublicPart::from_bytes(&public)?;
-        if public.opens() {
-            c.knows_newest();
-            let shows = Shows { seal: how.seal.clone(), tickets_hex: how.tickets_hex.clone() };
-            check_opened(&c.env, c.tickets.as_deref(), c.sealers(c.header_before(seq))?.as_ref(), seq, &public, &shows)?;
-        }
+        c.knows_newest();
+        let shows = Shows { seal: how.seal.clone(), tickets_hex: how.tickets_hex.clone() };
+        // A batch with nothing sealed in it, and nothing said to be opened, asks nobody's signature of its inputs.
+        let sealed = if public.sealed() || public.opens() || public.flow_paid_hex.is_some() || shows != Shows::default() {
+            check_opened(&c.env, c.tickets.as_deref(), c.sealers(c.header_before(seq))?.as_ref(), seq, &public, &shows)?
+        } else {
+            None
+        };
+        let tells = sealed.zip(how.seal.as_ref()).and_then(|(of, seal)| Self::tells(c, &of, seal));
         if public.inbox == inbox {
             c.queued(seq, inbox, &public)?;
         }
@@ -1104,6 +1177,9 @@ impl Seat {
         c.keep_course(seq, super::standing::Course::of(&batch.root(), &blind));
         c.know_draw(seq);
         let made = assemble(&mut c.env, &pre, &public, &blind, false)?;
+        if made.flow_owed {
+            return Err("a batch whose orders were opened and are not paid as their sum clears".into());
+        }
         if made.header != settled.header {
             return Err("the header is not of the batch that was locked".into());
         }
@@ -1130,12 +1206,11 @@ impl Seat {
         let r = WalRecord::CommitteeHeaderSig { seq, header_bytes: header, signature, after_signature };
         wal.append(&r).map_err(|e| e.to_string())?;
         self.said.apply(&r);
-        // Signing inputs alone does not commit them. A seal that times out can
-        // leave these actions out of the batch, so keep listing until this header.
+        // A vote alone does not commit a batch: this member lists what it was given until it signs the header of a batch that has it.
         self.given.has(&public.items);
         // The state after the one header it signs at this number: no other can follow. After a restart it makes it again, when it sees the batch certified.
         c.before.insert(seq + 1, std::sync::Arc::new(made.after));
-        Ok(self.header_msg(c, seq).map(|m| send(from, m)).into_iter().chain(lacks).collect())
+        Ok(self.header_msg(c, seq).map(|m| send(from, m)).into_iter().chain(tells).chain(lacks).collect())
     }
 
     /// Everything this member said of the numbers from its floor on, as the log has it.
@@ -1202,70 +1277,6 @@ impl Seat {
         self.qax = Some(signer);
     }
 
-    /// Sign all that batch `seq` takes in, before anything of it is opened. It signs one such thing of a batch, whatever it is shown later and however often it starts, and only what it could open.
-    ///
-    /// Where there are many producers it signs for one that shows it won a slot for the next block, while this member votes on that number and holds no block for it: what is opened for a block that comes too
-    /// late is opened for nothing.
-    fn seal_inputs(&mut self, c: &mut Common, wal: &mut Wal, from: PeerId, seq: u64, inputs: Vec<u8>, won: Option<&str>) -> Result<Effects, String> {
-        // Nothing of it is read before: the proofs of its orders are the most work that a message can ask of a member.
-        if !matches!((from, &c.chain), (PeerId::Sequencer, None) | (PeerId::Producer(_), Some(_))) {
-            return Err("inputs from somebody who makes no batches".into());
-        }
-        if !c.numbered(seq) || self.is_over(seq) || !self.sits(c, c.com.roster.epoch) {
-            return Err(format!("batch {seq} is not this member's to seal"));
-        }
-        if let Some(v) = c.chain.as_ref().map(|k| k.voting()).filter(|v| *v != Some(seq)) {
-            // It may lack a lock that the producer has.
-            let ask = if v.is_some_and(|v| v > seq) { None } else { c.ask_chain(None) };
-            return Ok(ask.map(|m| send(from, m)).into_iter().collect());
-        }
-        c.knows_newest();
-        let (mine, public) = Inputs::read_public(&c.env, c.tickets.as_deref(), seq, &inputs)?;
-        // What it opened before is another batch's. It opens again only what its log has it gave for this seal.
-        let sealed_before = self.said.witness_seals.get(&seq).is_some_and(|s| (s.0, s.1) == (mine.seal.inputs_root, mine.seal.zoda_da_root));
-        if self.sealed.get(&seq).is_none_or(|s| (s.0, s.1.seal) != (from, mine.seal)) {
-            self.may_seal(c, from, seq, &inputs, public.slot, won)?;
-        }
-        if !sealed_before {
-            let orders_hex: Vec<String> = mine.orders.iter().filter(|o| self.said.flow_opened.contains(*o)).map(hex::encode).collect();
-            let tickets: Vec<u64> = mine.envelopes.iter().map(ticket_of).filter(|at| self.said.ggm_used.contains(at)).map(tickets::number).collect();
-            if !(orders_hex.is_empty() && tickets.is_empty()) {
-                // Whoever asks may not have heard: it was for another producer's block, which nobody locked.
-                return Ok(vec![send(from, WireMsg::AnchorSpent { seq, member: self.index, orders_hex, tickets })]);
-            }
-            if c.chain.is_none() {
-                c.know_draw(seq);
-                let pre = c.before.get(&seq).or(Some(&c.genesis).filter(|g| g.seq == seq));
-                if let Err(e) = self.lists.check(&mut c.env, pre.map(|s| s.as_ref()), seq, &public) {
-                    // A quorum may find them good all the same. Then this member's part is wanted as much as any other's, for some that signed may not give theirs.
-                    if !self.said.witness_seals.contains_key(&seq) {
-                        keep(&mut self.sealed, seq, (from, mine));
-                    }
-                    return Err(e);
-                }
-            }
-        }
-        let vote = if c.sealers(c.header_before(seq))?.uses_qax() {
-            let qax = self.qax.as_ref().ok_or("roster with > 27 seats requires a QAx seat signer")?;
-            qax.sign_once(wal, &mut self.said, self.index as u16, &mine.seal)?
-        } else {
-            sign_anchor_ed25519_once(wal, &mut self.said, &self.key, self.index as u16, &mine.seal)?
-        };
-        keep(&mut self.sealed, seq, (from, mine));
-        Ok(vec![send(from, WireMsg::CastAnchorVote { seq, vote_wire_hex: hex::encode(vote.to_bytes()) })])
-    }
-
-    /// Whether `from`, who makes batches, makes batch `seq`, and may have `inputs` sealed for it.
-    fn may_seal(&self, c: &Common, from: PeerId, seq: u64, inputs: &[u8], slot: u64, won: Option<&str>) -> Result<(), String> {
-        let Some(k) = &c.chain else { return Ok(()) };
-        let PeerId::Producer(i) = from else { return Err("inputs from somebody who makes no batches".into()) };
-        let b = Common::block_of(won.ok_or("inputs without a slot that was won")?)?;
-        if k.producer_keys().get(i as usize) != Some(&b.producer) || (b.seq, b.batch) != (seq, won_for(inputs)) || slot != b.slot() {
-            return Err("a slot that somebody else won, or for other inputs".into());
-        }
-        k.is_won(&b, c.l1_slot)
-    }
-
     /// This member's share of the sum of the orders of `of`, for batch `seq`, with the proof of it where its seat has a key for that. The log has the share under `digest` before it is returned, and has it
     /// again for whoever asks again; under another digest it gives nothing at that number, and nothing of an order that was in a sum it opened at another.
     fn give_share(&mut self, wal: &mut Wal, seq: u64, digest: [u8; 32], of: &Inputs) -> Result<Option<(Vec<u8>, Option<Vec<u8>>)>, String> {
@@ -1309,27 +1320,11 @@ impl Seat {
         })
     }
 
-    /// Open what is this member's to open of the inputs that it was shown, now that a quorum signed them: its share of the sum of their orders, and its keys of their envelopes' tickets. The log has both first.
-    fn open_inputs(&mut self, c: &Common, wal: &mut Wal, from: PeerId, seq: u64, seal: &SealWire) -> Result<Effects, String> {
-        // The other producers see the seal too, and are told nothing of what it was for.
-        let of = self.sealed.get(&seq).filter(|s| s.0 == from).map(|s| &s.1).ok_or("inputs that this member was not shown, or not for who asks")?;
-        if c.chain.as_ref().is_some_and(|k| k.next_seq() > seq) {
-            return Err(format!("number {seq} has a block: nothing is opened for another"));
-        }
-        c.sealers(c.header_before(seq))?.check(seal, &of.seal)?;
-        let digest = anchor_payload_digest(&HostKeccak256, &of.seal.inputs_root, &of.seal.zoda_da_root);
-        let of = of.clone();
-        let (flow, given) = (self.give_share(wal, seq, digest, &of)?, self.give_keys(c, wal, seq, digest, &of)?);
-        let (flow_share_hex, flow_proof_hex) = flow.map_or((None, None), |(share, proof)| (Some(hex::encode(share)), proof.map(hex::encode)));
-        Ok(vec![send(from, WireMsg::AnchorOpened { seq, member: self.index, flow_share_hex, flow_proof_hex, tickets_hex: given.map(hex::encode) })])
-    }
-
-    /// The signatures of the quorum under inputs that this member opens for, for the watchtowers of a network whose stake is in a program of its own. Whoever makes a batch has to show its seal to
-    /// those who open, and need tell nobody else: so a seat that sealed two things for one number is found by what the members of both tell, whoever made the two.
-    fn tells(&self, c: &Common, seq: u64, seal: &SealWire) -> Option<NodeEffect> {
+    /// The signatures of a quorum of those who gave what opens a batch, under its inputs `of`, for the watchtowers of a network whose stake is in a program of its own. Whoever opens a batch has to show
+    /// them to those who sign its header, and need tell nobody else: so a seat that signed for two batches of one number is found by what the members that checked either tell, whoever opened the two.
+    fn tells(c: &Common, of: &AnchorSeal, seal: &SealWire) -> Option<NodeEffect> {
         c.manifest.proof_programs()?;
         let SealWire::Ed25519 { signers } = seal else { return None };
-        let of = &self.sealed.get(&seq)?.1.seal;
         let key = |(_, k, s): &(u16, String, String)| Some((<[u8; 32]>::try_from(hex::decode(k).ok()?).ok()?, <[u8; 64]>::try_from(hex::decode(s).ok()?).ok()?));
         let by: Vec<_> = signers.iter().filter_map(key).collect();
         Some(super::to_all(super::BroadcastTarget::AllWatchtowers, WireMsg::anchor_signed(of, &by)))
@@ -1357,8 +1352,8 @@ impl Seat {
                 let key = own(&mut self.members, lane.epoch)?.publish(&lane, ticket).map_err(why)?;
                 Ok(vec![send(from, WireMsg::TicketKeyReply { member: self.index, key_wire_hex: hex::encode(encode_ticket_key(&key)?) })])
             }
-            WireMsg::ProposeBlind { lane_hex, batch_wire_hex, availability_wire_hex, valid_polka_hex } => {
-                self.propose(c, wal, from, &lane_hex, &batch_wire_hex, &availability_wire_hex, valid_polka_hex.as_deref())
+            WireMsg::ProposeBlind { lane_hex, batch_wire_hex, availability_wire_hex, valid_polka_hex, public_hex } => {
+                self.propose(c, wal, from, &lane_hex, &batch_wire_hex, &availability_wire_hex, valid_polka_hex.as_deref(), public_hex.as_deref())
             }
             WireMsg::PolkaReached { polka_cert_hex } => self.polka(c, wal, from, &polka_cert_hex),
             WireMsg::RequestTicketRelease { batch_wire_hex, lock_cert_hex, public_hex } => self.release(c, wal, from, &batch_wire_hex, &lock_cert_hex, public_hex.as_deref()),
@@ -1378,13 +1373,6 @@ impl Seat {
             }
             WireMsg::DaSampleReply { .. } => Ok(vec![]),
             WireMsg::InclusionList { list_hex, actions } if c.chain.is_none() => self.hear_list(c, from, &list_hex, actions),
-            WireMsg::ProposeAnchor { seq, inputs_hex, won_hex } => self.seal_inputs(c, wal, from, seq, unhex("a batch's inputs", &inputs_hex)?, won_hex.as_deref()),
-            WireMsg::AnchorSealed { seq, seal, .. } => {
-                // It is told once the seal is checked and what it opens is in the log.
-                let mut out = self.open_inputs(c, wal, from, seq, &seal)?;
-                out.extend(self.tells(c, seq, &seal));
-                Ok(out)
-            }
             WireMsg::FetchTicketColumn { slab, ticket } => {
                 Ok(vec![send(from, tickets::column_msg(&self.tickets.as_ref().ok_or("this member has no tickets")?.column((slab, ticket))?))])
             }
@@ -1426,14 +1414,14 @@ mod tests {
         let bytes = p.inputs();
         let (inputs, checked) = Inputs::read_public(&c.env, None, 1, &bytes).unwrap();
         assert_eq!(checked.to_bytes(), bytes);
-        assert_eq!(inputs.seal, Inputs::read(&c.env, None, 1, &bytes).unwrap().seal);
+        assert!(!inputs.opens());
         let mut noncanonical = bytes;
         noncanonical.push(b' ');
         assert!(Inputs::read_public(&c.env, None, 1, &noncanonical).is_err());
     }
 
     #[test]
-    fn a_seal_without_a_batch_does_not_retire_a_listed_action() {
+    fn a_vote_without_a_header_does_not_retire_a_listed_action() {
         let dir = tempfile::tempdir().unwrap();
         let made = generate_cluster_configs(&KeygenOptions {
             max_seqs: 4, max_rounds: 1, tickets: 0, ticket_bits: 0, pool: false,
@@ -1447,16 +1435,16 @@ mod tests {
         seat.list_action(&node.common, action.clone()).unwrap();
         assert_eq!(seat.given.list(&seat.key, instance, 0, 0).unwrap().0.log_seq, 1);
         let public = PublicPart { items: vec![action.into()], ..PublicPart::default() };
-        seat.seal_inputs(&mut node.common, &mut node.wal, PeerId::Sequencer, 1, public.inputs(), None).unwrap();
-        // The signed draft never became a batch. The next list must still ask for its action.
+        seat.may_take(&mut node.common, 1, &public.inputs()).unwrap();
+        // The batch that this member would vote for was never certified. The next list must still ask for its action.
         assert_eq!(seat.given.list(&seat.key, instance, 0, 1).unwrap().1.len(), 1);
         seat.given.has(&public.items);
         assert!(seat.given.list(&seat.key, instance, 0, 2).is_none());
     }
 
-    /// Bytes that are no inputs tell what is looked at first: who sent them, and not what they are.
+    /// Bytes that are no public part tell what is looked at first: who sent them, and not what they are. The proofs of a batch's orders are the most work that a message can ask of a member.
     #[test]
-    fn inputs_are_read_for_who_makes_batches_alone() {
+    fn a_batch_is_read_for_who_makes_batches_alone() {
         let dir = tempfile::tempdir().unwrap();
         let made = generate_cluster_configs(&KeygenOptions {
             max_seqs: 4, max_rounds: 1, tickets: 0, ticket_bits: 0, pool: false,
@@ -1464,13 +1452,21 @@ mod tests {
         }).unwrap();
         let cfg = RoleConfig { wal_dir: dir.path().join("wal"), ..RoleConfig::load(&made.committee[0]).unwrap() };
         let mut node = NodeCore::open(&cfg, &made.manifest).unwrap();
+        let (lane, public) = (node.common.com.lane(0, 0), b"no public part".to_vec());
+        let (b, a) = BlindBatch::new(lane, [0; 50], 0, vec![], vec![], PublicPart::digest(&public)).unwrap();
         let mut told = |from| {
-            let msg = WireMsg::ProposeAnchor { seq: 0, inputs_hex: std::sync::Arc::new(hex::encode(b"no inputs")), won_hex: None };
+            let msg = WireMsg::ProposeBlind {
+                lane_hex: hex::encode(lane.bytes()),
+                batch_wire_hex: hex::encode(crate::wire::encode_blind_batch(&b)),
+                availability_wire_hex: hex::encode(crate::wire::encode_availability(&a)),
+                valid_polka_hex: None,
+                public_hex: Some(hex::encode(&public)),
+            };
             node.handle(NodeIn::Net { from, msg }).unwrap_err()
         };
         assert!(told(PeerId::Sequencer).contains("a public part"));
         for from in [PeerId::Committee(1), PeerId::Producer(0), PeerId::LightClient(0)] {
-            assert!(told(from).contains("who makes no batches"), "{from:?}");
+            assert!(told(from).contains("who makes none"), "{from:?}");
         }
     }
 
@@ -1556,14 +1552,17 @@ mod tests {
         }).unwrap();
         let cfg = RoleConfig { wal_dir: dir.path().join("wal"), ..RoleConfig::load(&made.committee[0]).unwrap() };
         let mut node = NodeCore::open(&cfg, &made.manifest).unwrap();
-        let propose = |node: &NodeCore, round: u8, public: u8| {
+        let propose = |node: &NodeCore, round: u8, slot: u8| {
             let lane = node.common.com.lane(0, round);
-            let (b, a) = BlindBatch::new(lane, [0; 50], 0, vec![], vec![], [public; 50]).unwrap();
+            // A member reads the public part that a batch names before it votes.
+            let public = PublicPart { slot: slot.into(), ..PublicPart::default() }.to_bytes();
+            let (b, a) = BlindBatch::new(lane, [0; 50], 0, vec![], vec![], PublicPart::digest(&public)).unwrap();
             WireMsg::ProposeBlind {
                 lane_hex: hex::encode(lane.bytes()),
                 batch_wire_hex: hex::encode(crate::wire::encode_blind_batch(&b)),
                 availability_wire_hex: hex::encode(crate::wire::encode_availability(&a)),
                 valid_polka_hex: None,
+                public_hex: Some(hex::encode(public)),
             }
         };
         let (theirs, ours) = (propose(&node, 3, 9), propose(&node, 0, 7));

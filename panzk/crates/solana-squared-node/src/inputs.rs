@@ -1,22 +1,26 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! What a quorum seals of a batch before anything in it is opened, and what may be opened of it then.
+//! What a batch has sealed that its lock opens, and how whoever votes for it, opens it or signs its header reads that.
 //!
-//! The sequencer shows every member the batch's inputs ([`PublicPart::inputs`]): all that it takes in, and of that which orders of the flow curve are summed ([`PublicPart::flow_items`]) and which
-//! tickets' envelopes are opened ([`PublicPart::open_tickets`]). A member reads them itself ([`Inputs::read`]), adds the orders up itself, and signs what it read. When more than two thirds have signed
-//! ([`crate::anchor`]) each gives its share of that sum and its keys of those tickets. It is asked for nothing else, so a sequencer cannot have the seats open one order under the name of a sum.
+//! A batch's public part names all that it takes in, and of that which orders of the flow curve are summed ([`PublicPart::flow_items`]) and which tickets' envelopes are opened
+//! ([`PublicPart::open_tickets`]). While the members vote nothing of them is open. A member reads the public part itself ([`sealed_of`]), adds the orders up itself, and votes for a batch only when it
+//! would open what the batch holds. When the batch is locked, each member gives its share of that sum and its keys of those tickets to whoever shows it the lock, and for a batch that is not locked nobody
+//! gives anything ([`crate::core`]; Lean `LockOpens`). It is asked for nothing else, so nobody can have the members open one order under the name of a sum.
 //!
-//! A sum of one order is that order, so one is never summed alone ([`LEAST_ORDERS`]); and no order is in two sums, for the difference of two that it alone is not in both of is the order too. An order
-//! whose sum was opened and which was not paid leaves the window: its owner has its note, and sends another.
+//! A sum of one order is that order, so one is never summed alone ([`LEAST_ORDERS`]); and no order is in two sums, for the difference of two that it alone is not in both of is the order too.
 //!
-//! **Many producers.** Who wins a slot has its inputs sealed before it makes the block, and shows the seats first that it won, with the proof that a block has ([`won_for`]). Otherwise anybody could ask
-//! at every number, and the one seal that a seat gives of each would be gone. The seats count for their stake, by the table that the votes for the block are weighed by. The block has the openings, and what
-//! shows them ([`Shows`]) goes with its batch: a node keeps no batch, and a member votes for none, whose openings it has not checked ([`check_opened`]).
+//! With a batch that has envelopes go the keys by which their tickets are checked, every member's of each ([`check_columns`]): they are public, and whoever has the batch and its lock opens the
+//! envelopes with what a quorum gives, also while a member is away.
+//!
+//! What was opened is beside the locked bytes: the batch's public part with the members' shares and with what the envelopes hold, and for each envelope what opens it ([`Shows`]). A node keeps no such
+//! batch, and a member signs the header of none, whose openings it has not checked ([`check_opened`]); and a locked batch that leaves something unopened which it holds is none that anybody signs.
+//!
+//! **Who gave.** A member that gives what opens a batch signs the batch's inputs with it ([`crate::anchor::batch_seal`]), one batch a number, and its log has that first. The signatures of a quorum go with
+//! the opened batch. A member that signed for two batches of one number gave what opens both, and the stake program takes its bond for the two signatures.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
-use dsig_field::keccak::digest50_framed;
 use dsig_solana_wire::finality::AnchorSeal;
-use panzk_zkvm::solana_squared::{Digest, NATIVE};
+use panzk_zkvm::solana_squared::NATIVE;
 use panzk_zkvm::solana_squared::flow_admit::{AdmitStatement, FLOW_ADMIT_MAX_LOTS, FlowAdmissionProof, verify_flow_admission};
 use panzk_zkvm::solana_squared::flow_curve::{FlowBatchAggregate, FlowOrderCiphertext};
 use panzk_zkvm::solana_squared::shielded_amm::{AdmittedFlow, Hash, flow_venue, note_asset};
@@ -30,11 +34,15 @@ use crate::wire::MempoolAction;
 
 /// Orders of the flow curve that are opened together, at the least.
 pub const LEAST_ORDERS: usize = 2;
+/// And at the most, in one batch.
+pub const MOST_ORDERS: usize = 48;
+/// The bytes of a public part with something sealed in it, at the most. A member reads all of it before it votes, proofs and all, and it goes to every member in one message, as hex
+/// (`net::MAX_PEER_BODY` is 64 MiB).
+pub const MOST_PUBLIC: usize = 24 << 20;
 
-/// A batch's inputs, read.
+/// What a batch has sealed, read.
 #[derive(Clone, Debug)]
 pub struct Inputs {
-    pub seal: AnchorSeal,
     /// The sum of the orders that are to be summed, and the escrow note of each.
     pub sum: Option<Box<FlowBatchAggregate>>,
     pub orders: Vec<Hash>,
@@ -136,44 +144,82 @@ impl Inputs {
             }
         }
         let envelopes = p.open_tickets.iter().map(|j| under.remove(j).ok_or_else(|| format!("no envelope under ticket {j}, or one that is opened twice"))).collect::<Result<_, _>>()?;
-        Ok((Inputs { seal: batch_seal(&env.instance, seq, bytes)?, sum, orders, envelopes }, p))
+        Ok((Inputs { sum, orders, envelopes }, p))
+    }
+
+    /// Whether there is something to open.
+    pub fn opens(&self) -> bool {
+        self.sum.is_some() || !self.envelopes.is_empty()
     }
 }
 
-/// What shows that a quorum sealed the inputs of a batch, and that what it says of its envelopes is what they hold.
+/// What batch `seq` has sealed, by its public part `public`, as a member reads it before it votes: nothing of it is open, each summed order has the proof that it is the order it encrypts, there are two of
+/// them or more and none twice, each envelope is under a ticket of this network, and the set is no larger than a member can read in a round.
+pub fn sealed_of(env: &Env, tickets: Option<&Tickets>, seq: u64, public: &[u8]) -> Result<(Inputs, PublicPart), String> {
+    let (of, p) = Inputs::read_public(env, tickets, seq, public)?;
+    if of.orders.len() > MOST_ORDERS {
+        return Err(format!("a sum of {} orders: a batch has {MOST_ORDERS} at the most", of.orders.len()));
+    }
+    if of.opens() && public.len() > MOST_PUBLIC {
+        return Err(format!("a batch with something sealed in it and {} bytes of public part: the members read {MOST_PUBLIC} at the most", public.len()));
+    }
+    Ok((of, p))
+}
+
+/// What shows who gave what opens a locked batch, and that what the batch says of its envelopes is what they hold.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Shows {
+    /// The signatures of a quorum of the members that gave, under the batch's inputs. None before the batch is locked.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub seal: Option<SealWire>,
-    /// For each envelope that is opened what opens it: [`Opening::to_bytes`].
+    /// For each envelope that the batch opens, [`Opening::to_bytes`]: every member's key of its ticket, and once the batch is locked what the members gave that opens it.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tickets_hex: Vec<String>,
 }
 
-/// What stands in the place of a batch's root in the proof that a slot was won, where a producer shows the seats that it may have these inputs sealed. It is the root of no batch.
-pub fn won_for(inputs: &[u8]) -> Digest {
-    digest50_framed(b"solana-squared.sealed-inputs/v1", &[inputs])
-}
-
-/// Whoever signs a batch's header sees first that what the batch says it opened is what the seats opened, of inputs that a quorum sealed. The sum of its orders it makes again with the batch.
-pub fn check_opened(env: &Env, tickets: Option<&Tickets>, by: &Sealers, seq: u64, p: &PublicPart, how: &Shows) -> Result<(), String> {
-    if !p.opens() {
-        return Ok(());
+/// What goes with a batch before it is locked: for each envelope of `of`, every member's key of its ticket, under the roots of the ticket's slab, and nothing that opens anything. A batch that is
+/// locked without one of them could wait for a member that is away.
+pub fn check_columns(tickets: Option<&Tickets>, of: &Inputs, how: &Shows) -> Result<(), String> {
+    if how.seal.is_some() {
+        return Err("a batch with the signatures of those who opened it, before it is locked".into());
     }
-    let of = Inputs::read(env, tickets, seq, &p.inputs())?;
-    by.check(how.seal.as_ref().ok_or("a batch that opened what nobody sealed")?, &of.seal)?;
-    if p.opened_ggm_hex.is_empty() && how.tickets_hex.is_empty() {
-        return Ok(());
+    if how.tickets_hex.len() != of.envelopes.len() {
+        return Err("not the members' keys of each envelope's ticket".into());
     }
-    let t = tickets.ok_or("envelopes in a network without tickets")?;
-    if [p.opened_ggm_hex.len(), how.tickets_hex.len()] != [of.envelopes.len(); 2] {
-        return Err("not an opening for each envelope".into());
-    }
-    for ((e, by), says) in of.envelopes.iter().zip(&how.tickets_hex).zip(&p.opened_ggm_hex) {
-        let by = hex::decode(by).ok().and_then(|b| Opening::from_bytes(&b)).ok_or("not what opens an envelope")?;
-        if hex::encode(t.open(e, &by)?.unwrap_or_default()) != says.to_ascii_lowercase() {
-            return Err(format!("the envelope of ticket {} holds something else", e.ticket_j));
+    for (e, by) in of.envelopes.iter().zip(&how.tickets_hex) {
+        let t = tickets.ok_or("envelopes in a network without tickets")?;
+        let by = hex::decode(by).ok().and_then(|b| Opening::from_bytes(&b)).ok_or("not the keys of an envelope's ticket")?;
+        let (at, seats) = (ticket_of(e), by.columns.iter().map(|c| c.member).collect::<BTreeSet<_>>());
+        if !by.releases.is_empty() || seats.len() != by.columns.len() || by.columns.len() != t.width(at.0) || !by.columns.iter().all(|c| t.is_key(at, c)) {
+            return Err(format!("not every member's key of ticket {}, or something that opens it before the lock", e.ticket_j));
         }
     }
     Ok(())
+}
+
+/// Whoever signs the header of batch `seq`, which is locked, sees first that the batch opened all that it holds, that what it says it opened is what the members' shares and keys open, and that a quorum
+/// `by` signed its inputs when they gave. `p` is its public part with the openings, whose inputs the locked batch names. What the quorum signed, where the batch holds something.
+pub fn check_opened(env: &Env, tickets: Option<&Tickets>, by: &Sealers, seq: u64, p: &PublicPart, how: &Shows) -> Result<Option<AnchorSeal>, String> {
+    if p.flow_items.is_empty() && p.open_tickets.is_empty() {
+        return if p.opens() || p.flow_paid_hex.is_some() || !how.tickets_hex.is_empty() { Err("a batch that opened what it does not hold".into()) } else { Ok(None) };
+    }
+    let inputs = p.inputs();
+    let of = Inputs::read(env, tickets, seq, &inputs)?;
+    let signed = batch_seal(&env.instance, seq, &inputs)?;
+    by.check(how.seal.as_ref().ok_or("a batch that was opened, without the signatures of those who gave")?, &signed)?;
+    // The lock opens everything that the batch holds: with at most `f` members away the others' shares are enough (Lean `LockOpens.shown_lock_opens`), so nobody has a reason to go on without.
+    if of.sum.is_some() != env.opened_flow(p).is_some() {
+        return Err("a locked batch whose orders' sum is not opened, or not by the members' shares".into());
+    }
+    if [p.opened_ggm_hex.len(), how.tickets_hex.len()] != [of.envelopes.len(); 2] {
+        return Err("not an opening for each envelope".into());
+    }
+    let t = tickets.filter(|_| !of.envelopes.is_empty());
+    for ((e, by), says) in of.envelopes.iter().zip(&how.tickets_hex).zip(&p.opened_ggm_hex) {
+        let by = hex::decode(by).ok().and_then(|b| Opening::from_bytes(&b)).ok_or("not what opens an envelope")?;
+        if hex::encode(t.ok_or("envelopes in a network without tickets")?.open(e, &by)?.unwrap_or_default()) != says.to_ascii_lowercase() {
+            return Err(format!("the envelope of ticket {} holds something else", e.ticket_j));
+        }
+    }
+    Ok(Some(signed))
 }

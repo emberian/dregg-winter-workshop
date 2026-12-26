@@ -94,17 +94,20 @@ What is proved for every number of seats: an order that somebody encrypted hones
 
 ## Private orders and envelopes
 
-An order at `POST /swap` and an envelope under a ticket (`sealed_gg_envelope`) are opened before their batch is made, for what they hold is part of it. A quorum seals first what the batch takes in:
+An order at `POST /swap` and an envelope under a ticket (`sealed_gg_envelope`) are in a block shut, and the block's lock opens them. Nothing of them is opened for a block that is not locked.
 
-1. A producer that wins a slot for the block after a locked one collects what was sent. If that has an envelope or two private orders, it proves its slot for these inputs, and shows the members both.
-2. A member checks the proof, adds the orders up itself, writes its signature down and sends it. It signs one set of inputs for each number, and none with an order or a ticket that it opened before.
-3. With the signatures of more than two thirds of the stake each member gives that producer, and nobody else, its share of the orders' sum and its keys of the envelopes' tickets.
-4. The producer makes the batch, proves its slot again for the block that has it, and the members vote. A member votes for no block that has something opened without the seal and what shows the opening.
+1. A producer that wins a slot for the block after a locked one collects what was sent and makes the block with it. The batch names the orders that are summed and the envelopes that are opened, with every member's public key of each envelope's ticket, and nothing of them is open.
+2. A member votes for the block only when it would open what the batch holds. Each summed order has the proof that it is the order it encrypts; there are two or more, at most 48, and none twice; none was in a sum that this member gave a share of, and no envelope is under a ticket whose keys it gave; and it has its own keys of each ticket. Where the member has the state before the batch, the batch also runs on that state with every summed order left waiting.
+3. When the block is locked, whoever holds the lock shows it to the members. Each member, whether it voted for the block or not, gives its share of the orders' sum and its keys of the envelopes' tickets, and signs the batch's inputs with them: for one batch a number, by its log. It gives the same again to whoever asks again, also after it was started again.
+4. With the signatures of more than two thirds of the stake, and the shares and keys that open the sum and the envelopes, each producer opens the batch and runs it. A member signs the header of no batch that leaves something unopened which it holds.
 
-A block with something to open comes later than others by one proof of a slot and two answers of the members. The other producers leave the number to whoever has the seal, for a round (`round_timeout_ms`). When the members do not answer in that time the block is made without opening anything.
+A block with something to open is locked as fast as any other, and opened one answer of the members later. A member that is slow delays that, as it delays every lock.
 
-* **What is opened for a block that nobody locks is lost.** Its orders and tickets are not opened again. Whoever sent one is told, and sends another; the note of an order is not spent.
-* **It takes more members than a lock does.** A lock needs more than two thirds of the stake. A sum needs the shares of more than two thirds of the members by their number, and an envelope the keys of all but a third. Of five members four have to answer, whatever their stakes. With fewer the chain goes on, and orders and envelopes wait.
+* **Nothing is opened for a block that nobody locks.** Its orders and envelopes are as they were sent, and another block may have them.
+* **A locked block opens all that it holds before anything stands on it.** No block with something in it is made on one that is not open: producers make empty blocks meanwhile, and one sequencer makes none.
+* **An opened sum that meets no price pays nobody.** The notes of its orders are not spent, the orders are in no other sum, and their owners send others.
+* **A member that signs the inputs of two batches of one number gave what opens both.** Where the stake is in a program of its own, that program takes its bond for the two signatures ([monitoring](monitoring.md)).
+* **It takes more members than a lock does.** A lock needs more than two thirds of the stake. A sum needs the shares of more than two thirds of the members by their number, and an envelope the keys of all but a third. Of five members four have to answer, whatever their stakes. With fewer, a block that is locked with an order or an envelope in it waits until enough of them are back.
 * **A ticket needs the public key of it of every member of its slab.** Each producer has those of its next 32 tickets ahead of time, so a member may be away.
 * **A slab of tickets waits for no member that is away.** It is made when every member has registered its keys of it. When as many have as open an envelope (all but a third), it is made of those four batches later, or when its epoch begins: the others have no keys of it and no share of what is sealed under it. As many members open an envelope as under any other slab, so every member of such a slab may be needed. A member that a slab was made without registers the next one of the epoch as soon as it is back, the others register it too, and tickets are given of that one from then on.
 

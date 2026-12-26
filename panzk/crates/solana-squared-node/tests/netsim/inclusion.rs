@@ -50,9 +50,6 @@ impl Sim {
         self.members("a list for the batch", |of| of(&n.to_string()) == "1");
     }
 
-    fn sealed(&self, n: u64) -> usize {
-        self.audit.sealed.iter().filter(|v| v.1 == n).map(|v| v.0).collect::<BTreeSet<_>>().len()
-    }
 }
 
 /// A seat shows another a batch that was, under a number that no batch has yet. The other asks nobody for the ones before that number: no quorum has said that there are any.
@@ -96,6 +93,7 @@ fn a_seat_that_proposes_stops_nothing() {
             batch_wire_hex: hex::encode(encode_blind_batch(&b)),
             availability_wire_hex: hex::encode(solana_squared_node::wire::encode_availability(&a)),
             valid_polka_hex: None,
+            public_hex: None,
         };
         s.feed(PeerId::Committee(to), NodeIn::Net { from: PeerId::Committee(3), msg });
     }
@@ -104,10 +102,10 @@ fn a_seat_that_proposes_stops_nothing() {
     assert!(s.audit.votes.iter().all(|v| v.ballot.batch != b.root()));
 }
 
-/// Nobody sends the sequencer the payment but a member, and it is in the batch that the member named. A sequencer that has no lists goes on without the seal of the batch that lacks one, and with the
-/// seals of the others.
+/// Nobody sends the sequencer the payment but a member, and it is in the batch that the member named. A sequencer that the lists do not reach goes on: the payment, which was good in that batch alone, is
+/// in none, and the members ask for it no more. (No vote waits for a list: one sequencer proposes one batch a number, and a list that it got late would stop the ledger for good.)
 #[test]
-fn what_a_member_lists_is_in_the_batch_or_the_batch_has_no_seal() {
+fn what_a_member_lists_is_in_the_batch_that_it_names() {
     let c = cluster((4, 1), |_| ());
     let mut s = Sim::new(&c, 13, 0, None);
     s.until("a first batch", 30_000, |s| s.open().is_some());
@@ -119,7 +117,6 @@ fn what_a_member_lists_is_in_the_batch_or_the_batch_has_no_seal() {
     assert_eq!(s.step_on(1), n - 1);
     assert_eq!(nonce(&s, 0), had, "it is not good before its batch");
     s.until("the listed payment", 60_000, |s| s.account(&user(0)).nonce == had + 1);
-    assert!(s.sealed(n) >= 3);
 
     s.step_on(1);
     s.cuts.push(Box::new(|_, to, m| to == SEQ && matches!(m, WireMsg::InclusionList { .. })));
@@ -127,11 +124,10 @@ fn what_a_member_lists_is_in_the_batch_or_the_batch_has_no_seal() {
     s.all_have(n);
     assert_eq!(s.step_on(1), n - 1);
     assert_eq!(s.step_on(1), n);
-    assert_eq!((nonce(&s, 2), s.sealed(n)), (had, 0));
-    assert!(s.sealed(n - 1) >= 3);
+    assert_eq!(nonce(&s, 2), had);
     // The payment was good in that batch alone, so the members ask for it no more.
     s.cuts.clear();
     let next = s.step_on(1);
-    assert!(next == n + 1 && s.sealed(next) >= 3);
+    assert_eq!(next, n + 1);
     s.until("L1 has settled all of it", 120_000, |s| s.vault().seq > next);
 }

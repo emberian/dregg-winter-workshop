@@ -2948,7 +2948,7 @@ pub struct PreconfReceipt {
 pub struct Sequencing {
     pub batch_wire_hex: String,
     pub lock_cert_hex: String,
-    /// `book::PublicPart::to_bytes`, whose digest the batch names.
+    /// `book::PublicPart::to_bytes`: the public part whose inputs the batch names ([`crate::book::PublicPart::locked`]), with what the lock opened of them.
     pub public_hex: String,
     /// For each ticket, every member's key.
     pub ticket_keys: Vec<(u32, Vec<String>)>,
@@ -2956,7 +2956,8 @@ pub struct Sequencing {
     /// Of the orders under slot encryption, when there are any: `slots::encode_part`.
     #[serde(default)]
     pub slot_part_hex: Option<String>,
-    /// Where the batch opened something of its inputs: the quorum's signatures of them, and for each envelope what opens it (`tickets::Opening::to_bytes`).
+    /// Where the lock opened something of the batch: the signatures of a quorum of the members that gave what opens it, under its inputs, and for each envelope what opens it
+    /// (`tickets::Opening::to_bytes`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub seal: Option<crate::anchor::SealWire>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -3042,6 +3043,10 @@ pub enum WireMsg {
         batch_wire_hex: String,
         availability_wire_hex: String,
         valid_polka_hex: Option<String>,
+        /// The public part that the batch names (`book::PublicPart::to_bytes` in hex), with nothing of it open. A member reads it before it votes: no batch is locked whose orders and envelopes
+        /// a quorum has not checked.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        public_hex: Option<String>,
     },
     /// A producer asks for votes, where there are many: for a block of number `number` or any that goes on from there, in the round `round`. It is the slot of the block. With the prevotes of
     /// a quorum for the block it may be a later slot.
@@ -3058,6 +3063,17 @@ pub enum WireMsg {
     },
     FetchBody {
         batch_root_hex: String,
+    },
+    /// A producer that was not given what pays an order asks the others how the locked batch `seq` with this root pays those of its sum.
+    FetchFlowPaid {
+        seq: u64,
+        batch_root_hex: String,
+    },
+    /// `FlowPaid::to_bytes`, of a producer that opened the batch. It has the proof that the orders are paid by the clearing of their sum, and that is checked: nobody's word is taken for it.
+    FlowPaidIs {
+        seq: u64,
+        batch_root_hex: String,
+        paid_hex: String,
     },
     BatchBody {
         body: BodyWire,
@@ -3166,6 +3182,10 @@ pub enum WireMsg {
         flow_proof_hex: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         tickets_hex: Option<String>,
+        /// Its signature of the batch's inputs (`anchor::AnchorVote::to_bytes`), which it gives with what opens them and for one batch a number: its log has it. The stake program takes the bond of a
+        /// member that signs two.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        seal_vote_hex: Option<String>,
     },
     /// Sequencer/Prover submits a proved `Settled` batch to Committee members for verification & L1 header signing.
     CertifySettledBatch {
@@ -3272,51 +3292,11 @@ pub enum WireMsg {
     SubmitProverOutput {
         output: ProverOutput,
     },
-    /// Who makes batch `seq` shows a member all that it takes in, for its signature. Nothing in it is opened yet: `book::PublicPart::inputs` in hex. Where there are many producers it shows also that it won the
-    /// slot: `core::Block::to_bytes` of a block that nobody signed, which has [`crate::inputs::won_for`] in place of a batch.
-    ProposeAnchor {
-        seq: u64,
-        inputs_hex: std::sync::Arc<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        won_hex: Option<String>,
-    },
     /// What a member was given to have in a batch (`FocilInclusionList::to_bytes` in hex), with the actions; or a list that another member signed ([`crate::inclusion`]).
     InclusionList {
         list_hex: String,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         actions: Vec<MempoolAction>,
-    },
-    /// A member's signature of them (`anchor::AnchorVote::to_bytes`), which its log has.
-    CastAnchorVote {
-        seq: u64,
-        vote_wire_hex: String,
-    },
-    /// A quorum signed them. Each member opens what is its to open: its share of the sum of the orders, and its keys of the envelopes' tickets. The other producers leave the number to who has the seal, for a
-    /// round. `named_hex`: what was signed, `AnchorSeal::to_bytes`.
-    AnchorSealed {
-        seq: u64,
-        named_hex: String,
-        seal: crate::anchor::SealWire,
-    },
-    /// `FlowBatchShare::to_bytes` and `tickets::encode_releases`, each where the inputs have something for it.
-    AnchorOpened {
-        seq: u64,
-        member: u32,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        flow_share_hex: Option<String>,
-        /// `FlowShareProof::to_bytes`: that the share is the member's by its key in the manifest, where the manifest has the members' keys for that.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        flow_proof_hex: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        tickets_hex: Option<String>,
-    },
-    /// The member signs no inputs with these: orders that were in a sum it gave a share of, by their escrow notes, and tickets whose keys it gave.
-    AnchorSpent {
-        seq: u64,
-        member: u32,
-        orders_hex: Vec<String>,
-        /// Each as one number ([`crate::tickets::number`]).
-        tickets: Vec<u64>,
     },
     /// A member's key of a ticket that is used once ([`crate::tickets`]), with its path to the root of its slab. Whoever has it may show it: the root says whose it is.
     FetchTicketColumn {

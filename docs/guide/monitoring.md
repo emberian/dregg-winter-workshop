@@ -69,8 +69,10 @@ An alarm is also a line `ALARM <kind>: …` in the node's log, and `alarms` in `
 | `root_not_made` | a sequencer | No prover made [one proof of many batches](provers.md#when-more-batches-come-than-solana-takes-one-by-one) that it had asked for. They settle one by one, and others for a while. Look at whether the provers have the memory for a root |
 | `root_refused` | a sequencer | Solana did not take [one proof of many batches](provers.md#when-more-batches-come-than-solana-takes-one-by-one) after four attempts. They settle one by one |
 | `queue_entry_unprovable` | a sequencer | No batch can take in this entry of Solana's queue. Batches go on without it and the ones after it, and it is tried again with each |
-| `inputs_not_sealed` | a sequencer | No quorum sealed a batch's inputs in time. Its private orders and envelopes wait for the next batch, for which the members have more time. Often: members are slow, down, or refuse what they are shown |
-| `inputs_not_opened` | a sequencer | A quorum sealed them and too few members opened them in 20 rounds. Those orders and envelopes are in no batch, and their owners are told to send them anew. Look at what the members refuse |
+| `locked_not_opened` | a member | It could not give all that opens a locked batch's orders or envelopes: its keys of a ticket are gone or not made, another batch of that number has its signature, or an order was in a sum that it opened before. While too few members give, that batch stays shut and nothing is made on it |
+| `batch_not_voted` | a member | Where there are many producers: it does not vote for a block whose batch has a set of orders or an envelope that it would not open. Another producer's block takes the number |
+| `flow_not_paid` | a producer | Another producer said how the private orders of a locked batch are paid, and they are not by that. It asks the others again |
+| `committee_bad_opening` | a sequencer or producer | What a member gave for a locked batch counts for nothing: no signature of the batch's inputs with it, another member's share, or keys of other tickets |
 | `hand_over` | a member | It could not sign the next committee's entry. Nothing settles after this epoch until a quorum has |
 | `epoch_over` | a member | It has handed over, and its secrets are gone. This is as it should be |
 | `producer` | a producer | A slot it won made no block, or a tick failed |

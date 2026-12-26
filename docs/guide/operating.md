@@ -192,7 +192,7 @@ In `sequencer.toml`:
 | Key | Default | |
 |---|---|---|
 | `gather_ms` | 200 | How long a batch stays open after its first request, and as long again for each batch that waits for Solana. A batch that has no more room is closed at once. Devnet has 4,000 |
-| `round_timeout_ms` | 1,500 | How long a round of votes may take. Members that are slower do not keep private orders and envelopes out: the sequencer gives them twice the time that their last signatures took, up to 20 rounds and 30 seconds at the least, and as long again to open what a quorum has sealed. No batch is made meanwhile |
+| `round_timeout_ms` | 1,500 | How long a round of votes may take. A batch that is locked with private orders or envelopes in it waits for the members' shares and keys as long as they take, and no batch is made on one that is not open |
 | `prover_keys` | none | Public keys of provers outside that the network waits for as for its own |
 | `prover_lamports` | 10,000 as `keygen` writes it, 0 without | [What provers outside are paid](provers.md#getting-paid) for the proof by which a batch settles alone. `payer.key` pays it |
 | `provers_share_fees` | false | Whether `payer.key` also pays outside provers [the part of a batch's fees that is for its proving](provers.md#getting-paid) |

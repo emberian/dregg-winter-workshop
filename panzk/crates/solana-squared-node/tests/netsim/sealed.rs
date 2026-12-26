@@ -1,13 +1,12 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! Orders that nobody reads and envelopes that nobody opens before a quorum sealed the batch they are in: a sequencer and four members, each with its log, on L1's program.
+//! Orders that nobody reads and envelopes that nobody opens before the batch they are in is locked, and that the lock opens: a sequencer and four members, each with its log, on L1's program.
 //!
 //!     SOLANA_SQUARED_SBF_SO=solana_squared_sbf.so cargo test -p solana-squared-node --test chaos_netsim sealed:: -- --nocapture
 
 use panzk_zkvm::solana_squared::NATIVE;
 use panzk_zkvm::solana_squared::flow_curve::{FlowBatchShare, FlowSide, reconstruct_excess_demand};
 use panzk_zkvm::solana_squared::shielded_amm as amm;
-use panzk_zkvm::solana_squared::slot_encrypt::{Setup, SingleUseTicketColumn, SingleUseTicketEnvelope, seal_single_use_ticket, verify_all_ticket_columns};
-use solana_squared_node::anchor::{AnchorVote, SealWire, batch_seal};
+use panzk_zkvm::solana_squared::slot_encrypt::{Release, Setup, SingleUseTicketColumn, SingleUseTicketEnvelope, seal_single_use_ticket, verify_all_ticket_columns};
 use solana_squared_node::book::{PublicItem, PublicPart, intent_of};
 use solana_squared_node::slots::{Given, encode_opens};
 use solana_squared_node::tickets;
@@ -20,34 +19,6 @@ impl Sim {
     fn told(&mut self, id: u64) -> Result<Value, String> {
         self.until("an answer", 60_000, |s| s.replies.contains_key(&id));
         self.replies[&id].clone()
-    }
-
-    /// Whether member `i` signs inputs that are bent so.
-    fn seals(&mut self, i: u32, seq: u64, p: &PublicPart) -> bool {
-        let of = |s: &Self| s.audit.sealed.iter().filter(|v| **v == (i, seq)).count();
-        let before = of(self);
-        self.feed(PeerId::Committee(i), NodeIn::Net { from: SEQ, msg: WireMsg::ProposeAnchor { seq, inputs_hex: hex::encode(p.inputs()).into(), won_hex: None } });
-        of(self) > before
-    }
-
-    /// Every member signs these inputs, and `said` hears it. What shows them that a quorum did.
-    fn all_seal(&mut self, said: &Heard, seq: u64, p: &PublicPart) -> WireMsg {
-        said.take();
-        (0..4).for_each(|i| drop(self.seals(i, seq, p)));
-        // The proofs of the orders are checked beside, and the signature comes after.
-        self.until("every member has signed", 20_000, |s| (0..4).all(|i| s.audit.sealed.contains(&(i, seq))));
-        let votes = said.take();
-        let signers = votes.iter().filter_map(|m| {
-            let WireMsg::CastAnchorVote { seq: n, vote_wire_hex } = m else { return None };
-            match AnchorVote::from_bytes(&hex::decode(vote_wire_hex).unwrap()).unwrap() {
-                AnchorVote::Ed25519 { seat, voter_pk, sig } if *n == seq => Some((seat, (hex::encode(voter_pk), hex::encode(sig)))),
-                _ => None,
-            }
-        });
-        // Each seat once and in their order, whichever answered first.
-        let signers = signers.collect::<BTreeMap<_, _>>().into_iter().map(|(seat, (key, sig))| (seat, key, sig)).collect();
-        let named = batch_seal(&self.c.manifest.handoff().unwrap().instance, seq, &p.inputs()).unwrap();
-        WireMsg::AnchorSealed { seq, named_hex: hex::encode(named.to_bytes()), seal: SealWire::Ed25519 { signers } }
     }
 
     /// What the last batch has for the owners of private notes.
@@ -70,19 +41,6 @@ impl Sim {
 
 type Heard = std::rc::Rc<std::cell::RefCell<Vec<WireMsg>>>;
 
-/// What the members say from here on when they seal and open.
-fn hears(s: &mut Sim) -> Heard {
-    let said = Heard::default();
-    let to = said.clone();
-    s.cuts.push(Box::new(move |_, _, m| {
-        if matches!(m, WireMsg::CastAnchorVote { .. } | WireMsg::AnchorOpened { .. }) {
-            to.borrow_mut().push(m.clone());
-        }
-        false
-    }));
-    said
-}
-
 /// An order without what its keeper alone is given, as the members see it.
 fn bare(a: &MempoolAction) -> PublicItem {
     let mut a = a.clone();
@@ -91,8 +49,8 @@ fn bare(a: &MempoolAction) -> PublicItem {
     PublicItem::from(a)
 }
 
-/// Two traders cross without anybody opening one order: a quorum seals the batch's inputs, each member gives its share of the sum that it made itself, and the keeper pays both in that batch with notes
-/// that they spend after. An envelope is opened in the batch that a quorum sealed it in, and its ticket opens nothing more, though every node starts again from its log.
+/// Two traders cross without anybody opening one order: the batch with both is locked, each member gives its share of the sum that it made itself, and the keeper pays both in that batch with notes
+/// that they spend after. An envelope is opened by the lock of the batch that it is in, and its ticket opens nothing more, though every node starts again from its log.
 #[test]
 fn orders_clear_by_their_sum_and_a_ticket_opens_once_across_a_restart() {
     let c = cluster((4, 1), |_| ());
@@ -120,12 +78,13 @@ fn orders_clear_by_their_sum_and_a_ticket_opens_once_across_a_restart() {
     let cleared = s.sequencer().unwrap().head().unwrap().cleared.clone().expect("a clearing");
     assert_eq!((cleared.filled, cleared.flow_curve.as_ref().unwrap().order_count), (2, 2));
     assert!(cleared.flow_curve.unwrap().matched_lots > 0);
-    // More than two thirds gave a share, each one of that batch and no other, after a quorum had sealed it.
+    // More than two thirds gave a share, each one of that batch and no other, when it was locked; and each signed the batch's inputs with it.
     let gave: BTreeSet<u32> = s.audit.shares.iter().map(|x| x.0).collect();
     assert!(gave.len() >= 3 && s.audit.shares.iter().all(|x| x.1 == cleared.seq), "{:?}", s.audit.shares);
-    // A node here sees the time at its ticks alone, which are 50 ms apart. So this says that nothing was sent twice, and is no measurement.
+    assert!(s.audit.locks.iter().any(|l| l.0.lane.seq == cleared.seq) && s.audit.shares.iter().all(|x| s.audit.sealed.contains(x)));
+    // A node here sees the time at its ticks alone, which are 50 ms apart. So this says that the members were asked once after the lock, and is no measurement.
     let took = s.sequencer().unwrap().status()["inputs"]["last_ms"].as_u64().unwrap();
-    assert!(took < 150, "{took} ms");
+    assert!(took < 500, "{took} ms");
     // What reads an order went to the keeper and to nobody else.
     for cap in [&buy_cap, &sell_cap] {
         assert!(!s.audit.words.iter().any(|w| w.contains(&hex::encode(cap.to_bytes()))));
@@ -142,17 +101,6 @@ fn orders_clear_by_their_sum_and_a_ticket_opens_once_across_a_restart() {
     for id in spends {
         s.told(id).unwrap();
     }
-
-    // A sequencer that wants to read an order asks for its sum with nothing, or for another sum that it is in too. No member signs either.
-    let ahead = s.sequencer().unwrap().head().unwrap().seq + 3;
-    let (other, _) = buyer.offer(s.sequencer().unwrap(), FlowSide::Buy, SOL, 70);
-    let of = |items: Vec<PublicItem>, flow_items: Vec<u32>| PublicPart { slot: 1, items, flow_items, ..PublicPart::default() };
-    for i in members.clone() {
-        assert!(!s.seals(i, ahead, &of(vec![bare(&other)], vec![0])), "a sum of one");
-        assert!(!s.seals(i, ahead, &of(vec![bare(&other), bare(&other)], vec![0, 1])), "one order twice");
-        assert!(!s.seals(i, ahead, &of(vec![bare(&other), bare(&buy)], vec![0, 1])), "an order of an earlier sum");
-    }
-    assert!(intent_of(&buy).is_some());
 
     // Alice's payment is in an envelope, and everybody who sees it sees no more than that.
     let alice = user(0);
@@ -176,16 +124,8 @@ fn orders_clear_by_their_sum_and_a_ticket_opens_once_across_a_restart() {
     }
     all.iter().for_each(|p| s.up(*p));
     s.until("the sequencer is back", 60_000, |s| s.open().is_some());
-    let given = s.audit.tickets.len();
     let id = s.submit(sealed.clone());
     assert!(s.told(id).unwrap_err().contains("was used"));
-    let ahead = s.sequencer().unwrap().head().unwrap().seq + 3;
-    for i in members.clone() {
-        let again = PublicPart { slot: 1, items: vec![sealed.clone().into()], open_tickets: vec![ticket.into()], ..PublicPart::default() };
-        assert!(!s.seals(i, ahead, &again), "a ticket whose keys member {i} gave before");
-        assert!(!s.seals(i, ahead, &of(vec![bare(&other), bare(&buy)], vec![0, 1])), "an order of a sum before the restart");
-    }
-    assert_eq!(s.audit.tickets.len(), given);
     // The sequencer gives nobody a ticket that somebody had, and the next envelope opens as the first did.
     let pay = serde_json::to_vec(&s.pay(&alice, recipient(0xA2), SOL, 0)).unwrap();
     let (next, sealed) = s.envelope(&pay);
@@ -199,33 +139,33 @@ fn orders_clear_by_their_sum_and_a_ticket_opens_once_across_a_restart() {
     println!("batch {} cleared two orders by their sum; {} shares, tickets {ticket} and {next}; {} ms", cleared.seq, s.audit.shares.len(), s.now);
 }
 
-/// A member that does not answer, and a sequencer that goes down when the members have sealed and before anybody has a batch: what was sent goes on without either.
+/// A member is away, and the sequencer goes down when the batch with an envelope is locked and the members have given their keys of it, none of which reached it. Back from its log it asks for them
+/// again, and the envelope is opened in that batch: a lock is not lost with the node that gathered it.
 #[test]
-fn a_sequencer_that_dies_with_a_seal_goes_on_without_it() {
+fn a_sequencer_that_dies_after_a_lock_opens_the_batch_when_it_is_back() {
     let c = cluster((4, 1), |_| ());
     let mut s = Sim::new(&c, 11, 0, None);
     s.until("a first batch", 30_000, |s| s.open().is_some());
-    s.down(PeerId::Committee(3), false);
     let alice = user(0);
+    let before = s.account(&alice);
     let pay = serde_json::to_vec(&s.pay(&alice, recipient(0xA1), SOL, 0)).unwrap();
-    s.up(PeerId::Committee(3));
     let (_, sealed) = s.envelope(&pay);
     s.down(PeerId::Committee(3), false);
-    // Nothing that the members open arrives.
-    s.cuts.push(Box::new(|_, to, m| to == SEQ && matches!(m, WireMsg::AnchorOpened { .. })));
+    // Nothing that the members give arrives.
+    s.cuts.push(Box::new(|_, to, m| to == SEQ && matches!(m, WireMsg::TicketReleaseReply { .. })));
     let seq = s.open().unwrap();
     s.submit(sealed.clone());
-    s.until("the members have opened it", 20_000, |s| s.audit.tickets.len() >= 3);
+    s.until("the members have given their keys", 30_000, |s| s.audit.tickets.iter().filter(|x| x.1 == seq).map(|x| x.0).collect::<BTreeSet<_>>().len() >= 3);
+    assert!(s.audit.locks.iter().any(|l| l.0.lane.seq == seq), "they gave before the lock");
     s.down(SEQ, true);
     s.cuts.clear();
     s.up(SEQ);
-    // The keys are out, so nobody seals to that ticket any more: its sender is told, and is not kept waiting.
+    s.until("the locked batch is opened", 120_000, |s| s.sequencer().and_then(|q| q.head()).is_some_and(|h| h.seq > seq));
+    assert_eq!(s.account(&alice).nonce, before.nonce + 1, "the payment in the envelope did not run");
+    // Its ticket is used, and whoever sends it again is told.
+    s.until("the next batch", 60_000, |s| s.open().is_some());
     let id = s.submit(sealed);
     assert!(s.told(id).unwrap_err().contains("was used"));
-    // The batch of the number that was sealed is made all the same.
-    let id = s.submit(s.pay(&alice, recipient(0xA3), SOL, 0));
-    s.told(id).unwrap();
-    assert!(s.receipt(id).unwrap().seq == seq);
     s.until("it settles", 120_000, |s| s.vault().seq > seq);
 }
 
@@ -271,7 +211,6 @@ fn orders_clear_however_slow_the_members_are_and_across_a_restart() {
     let (sell, _, _) = seller.offer_of(s.sequencer().unwrap(), FlowSide::Sell, &gives, 200_000_000, 50, 1_000);
     let id = s.submit(sell);
     s.until("an answer", 120_000, |s| s.replies.contains_key(&id));
-    // Where the first seal took longer than it had, the answer is that the order waits, and the next batch has both.
     s.until("both are paid", 120_000, |s| s.sequencer().unwrap().head().unwrap().cleared.as_ref().is_some_and(|c| c.filled == 2));
     // Wallets read the state that is certified, which slow members take their time for.
     let seq = s.sequencer().unwrap().head().unwrap().seq;
@@ -279,9 +218,10 @@ fn orders_clear_however_slow_the_members_are_and_across_a_restart() {
     assert_eq!(in_window(&mut s, &buy), None);
 }
 
-/// A quorum seals two orders and an envelope, and nothing that opens them ever arrives. The batches go on, each owner is told, and what they send anew is in a batch.
+/// A batch with two orders and an envelope is locked, and for a long time nothing that the members give arrives. Nobody is told that an order is shut or a ticket lost, and no other batch is made on
+/// one that is not open. When the answers come the orders are paid and the envelope is opened, in the batch that was locked.
 #[test]
-fn what_is_sealed_and_never_opened_is_told_to_its_owner() {
+fn what_is_locked_waits_for_the_members_and_is_opened_when_they_answer() {
     let c = cluster((4, 1), |_| ());
     let mut s = Sim::new(&c, 29, 0, None);
     let [mut buyer, mut seller] = two_traders(&mut s);
@@ -294,29 +234,30 @@ fn what_is_sealed_and_never_opened_is_told_to_its_owner() {
     let before = s.account(&alice);
     let pay = serde_json::to_vec(&s.pay(&alice, recipient(0xA1), SOL, 0)).unwrap();
     let (_, sealed) = s.envelope(&pay);
-    s.cuts.push(Box::new(|_, to, m| to == SEQ && matches!(m, WireMsg::AnchorOpened { .. })));
+    s.cuts.push(Box::new(|_, to, m| to == SEQ && matches!(m, WireMsg::TicketReleaseReply { .. })));
     let from = seller.largest(usd(s.sequencer().unwrap()));
     let (sell, _, _) = seller.offer_of(s.sequencer().unwrap(), FlowSide::Sell, &from, 200_000_000, 50, 1_000);
+    let seq = s.open().unwrap();
     let ids = [s.submit(sell), s.submit(sealed)];
-    let since = s.now;
-    let why = ids.map(|id| s.told(id).unwrap_err());
-    assert!(why[0].contains("in a sum that was opened") && why[1].contains("another ticket"), "{why:?}");
-    // A quorum's seal is not given up for a member that is slow.
-    assert!(s.now - since >= 30_000, "{} ms", s.now - since);
+    s.until("the batch with them is locked", 30_000, |s| s.audit.locks.iter().any(|l| l.0.lane.seq == seq));
+    // Forty seconds, which is longer than anything waited for an opening before.
+    s.run(40_000);
+    assert!(ids.iter().all(|id| !s.replies.contains_key(id)), "somebody was answered before the batch was open");
+    assert!(s.sequencer().unwrap().head().unwrap().seq == seq && !s.audit.proposals.keys().any(|k| k.0 > seq), "a batch on one that is not open");
     assert_eq!(s.account(&alice).nonce, before.nonce);
-    s.until("the owner of the first is told", 60_000, |s| s.alerts.iter().any(|a| a.1 == "inputs_not_opened") && s.open().is_some());
-    s.run(TICK);
-    assert_eq!(in_window(&mut s, &buy), Some(true));
 
     s.cuts.clear();
-    let ids = [buyer.offer(s.sequencer().unwrap(), FlowSide::Buy, SOL, 80).0, seller.offer(s.sequencer().unwrap(), FlowSide::Sell, 200_000_000, 50).0].map(|a| s.submit(a));
-    let told = ids.map(|id| s.told(id).unwrap());
-    assert!(told.iter().any(|t| t["money"].is_string()), "{told:?}");
+    let [sold, opened] = ids.map(|id| s.told(id).unwrap());
+    assert!(sold["money"].is_string() && opened["opened"] == true, "{sold} {opened}");
+    assert_eq!(s.account(&alice).nonce, before.nonce + 1);
+    let cleared = s.sequencer().unwrap().head().unwrap().cleared.clone().expect("a clearing");
+    assert_eq!((cleared.seq, cleared.filled), (seq, 2));
+    assert_eq!(in_window(&mut s, &buy), None);
 }
 
-/// A member signs a batch's inputs and is never heard of again. Those that are left open the orders and the envelope at once: nothing waits for the one that is gone.
+/// A member votes for a batch with two orders and an envelope and is never heard of again. Those that are left open it at once: nothing waits for the one that is gone.
 #[test]
-fn a_member_that_is_silent_after_it_sealed_holds_up_nothing() {
+fn a_member_that_votes_and_gives_nothing_holds_up_nothing() {
     let c = cluster((4, 1), |_| ());
     let mut s = Sim::new(&c, 53, 0, None);
     let [mut buyer, mut seller] = two_traders(&mut s);
@@ -326,100 +267,15 @@ fn a_member_that_is_silent_after_it_sealed_holds_up_nothing() {
     let pay = serde_json::to_vec(&s.pay(&user(0), recipient(0xA1), SOL, 0)).unwrap();
     let (_, sealed) = s.envelope(&pay);
     let silent = PeerId::Committee(0);
-    s.cuts.push(Box::new(move |from, _, m| from == silent && !matches!(m, WireMsg::CastAnchorVote { .. })));
+    s.cuts.push(Box::new(move |from, _, m| from == silent && matches!(m, WireMsg::TicketReleaseReply { .. })));
     let (sell, _) = seller.offer(s.sequencer().unwrap(), FlowSide::Sell, 200_000_000, 50);
+    let seq = s.open().unwrap();
     let ids = [s.submit(sell), s.submit(sealed)];
-    let (since, signed) = (s.now, s.audit.sealed.len());
+    let since = s.now;
     let [sold, opened] = ids.map(|id| s.told(id).unwrap());
     assert!(sold["money"].is_string() && opened["opened"] == true, "{sold} {opened}");
-    assert!(s.audit.sealed[signed..].iter().any(|x| x.0 == 0), "it signed");
-    assert!(!s.alerts.iter().any(|a| a.1 == "inputs_not_opened"));
+    assert!(s.audit.votes.iter().any(|v| v.signed.member == 0 && v.ballot.lane.seq == seq), "it voted");
     assert!(s.now - since < 10_000, "{} ms", s.now - since);
-}
-
-/// A sequencer and a member that lies want to read an envelope and then have it sealed again beside a trade of their own. They show a quorum's seal to one honest member alone. The others have not
-/// heard that anything was opened and sign the next inputs, so what the two gave must open nothing.
-#[test]
-fn an_envelope_is_read_by_nobody_while_a_quorum_can_still_seal_it_again() {
-    let c = cluster((4, 1), |_| ());
-    let mut s = Sim::new(&c, 59, 0, None);
-    s.until("a first batch", 30_000, |s| s.open().is_some());
-    let id = s.ask(SEQ, asks_ticket());
-    let v = s.told(id).unwrap();
-    let pay = serde_json::to_vec(&s.pay(&user(0), recipient(0xA1), SOL, 0)).unwrap();
-    let (ticket, sealed) = s.enclose(&v, &pay);
-    let inputs = |items: Vec<PublicItem>| PublicPart { slot: 1, items, open_tickets: vec![ticket.into()], ..PublicPart::default() };
-    let first = inputs(vec![sealed.clone().into()]);
-    let ahead = s.sequencer().unwrap().head().unwrap().seq + 3;
-
-    let said = hears(&mut s);
-    let sealed_by_all = s.all_seal(&said, ahead, &first);
-    // The honest member is the first, and the last one lies.
-    for i in [0, 3] {
-        s.feed(PeerId::Committee(i), NodeIn::Net { from: SEQ, msg: sealed_by_all.clone() });
-    }
-    let gave: Vec<_> = said.take().iter().filter_map(|m| if let WireMsg::AnchorOpened { tickets_hex: Some(t), .. } = m { tickets::decode_releases(&hex::decode(t).unwrap()) } else { None }).flatten().collect();
-    assert_eq!(gave.len(), 2);
-
-    // Two honest members sign it again beside something else, and with the one that lies they are a quorum.
-    let again = inputs(vec![s.pay(&user(1), recipient(0xA2), SOL, 0).into(), sealed.clone().into()]);
-    assert!(!s.seals(0, ahead + 1, &again) && s.seals(1, ahead + 1, &again) && s.seals(2, ahead + 1, &again));
-
-    let columns = v["columns"].as_array().unwrap().iter().map(|k| {
-        let raw = |x: &Value| hex::decode(x.as_str().unwrap()).unwrap();
-        SingleUseTicketColumn { member: k["member"].as_u64().unwrap() as usize, slab_id: tickets::SLAB, ticket_j: ticket, u_bytes: raw(&k["key"]), path: raw(&k["path"]).as_chunks::<32>().0.to_vec() }
-    });
-    let by = tickets::Opening { columns: columns.collect(), releases: gave };
-    let t = tickets::Tickets::of(&c.manifest).unwrap().unwrap();
-    let e = solana_squared_node::book::envelope_of(&sealed).unwrap();
-    assert!(t.open(&e, &by).is_err(), "it was read, and a quorum still seals it");
-}
-
-/// A sequencer wants to read one order. It has two sums sealed before it asks for either to be opened, and the second has that order more. No member gives a share of both: their difference is the order.
-#[test]
-fn of_two_sealed_sums_with_one_order_in_both_only_one_is_opened() {
-    let c = cluster((4, 1), |_| ());
-    let mut s = Sim::new(&c, 61, 0, None);
-    let [mut buyer, mut seller] = two_traders(&mut s);
-    let (buy, _) = buyer.offer(s.sequencer().unwrap(), FlowSide::Buy, SOL, 80);
-    let (sell, _) = seller.offer(s.sequencer().unwrap(), FlowSide::Sell, 200_000_000, 50);
-    let (one, _) = buyer.offer(s.sequencer().unwrap(), FlowSide::Buy, SOL, 70);
-    let sum = |of: &[&MempoolAction]| PublicPart { slot: 1, items: of.iter().map(|a| bare(a)).collect(), flow_items: (0..of.len() as u32).collect(), ..PublicPart::default() };
-    let ahead = s.sequencer().unwrap().head().unwrap().seq + 3;
-    let said = hears(&mut s);
-    let fewer = s.all_seal(&said, ahead, &sum(&[&buy, &sell]));
-    let more = s.all_seal(&said, ahead + 1, &sum(&[&buy, &sell, &one]));
-    let mut gave = |msg: &WireMsg| {
-        (0..4).for_each(|i| s.feed(PeerId::Committee(i), NodeIn::Net { from: SEQ, msg: msg.clone() }));
-        s.run(2_000);
-        said.take().iter().filter(|m| matches!(m, WireMsg::AnchorOpened { flow_share_hex: Some(_), .. })).count()
-    };
-    assert_eq!((gave(&more), gave(&fewer)), (4, 0));
-    // Whoever asks again for what it was given has it again.
-    assert_eq!(gave(&more), 4);
-}
-
-/// One member signs nothing, since the batch leaves out a payment that it alone was given, and one that signed never gives its share. The one that did not sign gives its own, and the orders are paid.
-#[test]
-fn a_member_that_did_not_sign_opens_what_a_quorum_sealed() {
-    let c = cluster((4, 1), |_| ());
-    let mut s = Sim::new(&c, 67, 0, None);
-    let [mut buyer, mut seller] = two_traders(&mut s);
-    let (buy, _) = buyer.offer(s.sequencer().unwrap(), FlowSide::Buy, SOL, 80);
-    let id = s.submit(buy);
-    assert_eq!(s.told(id).unwrap()["waits"], true);
-    s.step_on(1);
-    s.cuts.push(Box::new(|_, _, m| matches!(m, WireMsg::InclusionList { .. })));
-    s.cuts.push(Box::new(|from, _, m| from == PeerId::Committee(0) && matches!(m, WireMsg::AnchorOpened { .. })));
-    let n = s.list(2, 2);
-    s.run(1_000);
-    assert_eq!(s.step_on(1), n - 1);
-    let (sell, _) = seller.offer(s.sequencer().unwrap(), FlowSide::Sell, 200_000_000, 50);
-    let id = s.submit(sell);
-    let sold = s.told(id).unwrap();
-    assert!(sold["money"].is_string(), "{sold}");
-    assert!(!s.audit.sealed.contains(&(2, n)), "it signed");
-    assert!(s.audit.shares.contains(&(2, n)), "{:?}", s.audit.shares);
 }
 
 /// What the members answer from here on to whoever shows them a lock.
@@ -444,14 +300,71 @@ fn opened_by(all: &[WireMsg]) -> BTreeMap<u32, (Option<String>, Option<String>)>
     all.iter().filter_map(one).collect()
 }
 
+/// What shows the members the lock `l` of the batch `b`, with the public part `p` or without.
+fn shows(b: &BlindBatch, l: &Certificate, p: Option<&PublicPart>) -> WireMsg {
+    WireMsg::RequestTicketRelease {
+        batch_wire_hex: hex::encode(encode_blind_batch(b)),
+        lock_cert_hex: hex::encode(encode_blind_cert(l).unwrap()),
+        public_hex: p.map(|p| hex::encode(p.to_bytes())),
+    }
+}
+
+/// The public part of a batch that somebody else than the sequencer makes: these items, of which the first `summed` are orders to sum, and the envelopes of these tickets to open.
+fn part(slot: u64, items: Vec<PublicItem>, summed: u32, open_tickets: Vec<u64>) -> PublicPart {
+    PublicPart { slot, items, flow_items: (0..summed).collect(), open_tickets, ..PublicPart::default() }
+}
+
+/// The columns of a ticket that the sequencer gave in its answer `told`.
+fn columns_of(told: &Value, ticket: u32) -> Vec<SingleUseTicketColumn> {
+    let raw = |x: &Value| hex::decode(x.as_str().unwrap()).unwrap();
+    let one = |k: &Value| SingleUseTicketColumn { member: k["member"].as_u64().unwrap() as usize, slab_id: tickets::SLAB, ticket_j: ticket, u_bytes: raw(&k["key"]), path: raw(&k["path"]).as_chunks::<32>().0.to_vec() };
+    told["columns"].as_array().unwrap().iter().map(one).collect()
+}
+
 impl Sim {
-    /// Show `msg` to the members `who` as the sequencer would, and their votes of `phase` for the batch `b` after that.
-    fn votes_for(&mut self, who: &[u32], b: &BlindBatch, phase: Phase, msg: &WireMsg) -> Vec<Vote> {
+    /// The batch of number `seq` on the locked batch `before` with the public part `p`, as a sequencer proposes it in its first round: the batch, and the proposal. `shown`: with the public part.
+    fn batch_on(&self, before: &BlindBatch, seq: u64, p: &PublicPart, shown: bool) -> (BlindBatch, WireMsg) {
+        let lane = self.com.lane(seq, 0);
+        let (b, availability) = BlindBatch::new(lane, before.root(), before.next_pair(), vec![], vec![], PublicPart::digest(&p.to_bytes())).unwrap();
+        let proposal = WireMsg::ProposeBlind {
+            lane_hex: hex::encode(lane.bytes()),
+            batch_wire_hex: hex::encode(encode_blind_batch(&b)),
+            availability_wire_hex: hex::encode(solana_squared_node::wire::encode_availability(&availability)),
+            valid_polka_hex: None,
+            public_hex: shown.then(|| hex::encode(p.to_bytes())),
+        };
+        (b, proposal)
+    }
+
+    /// Show `msg` to the members `who` as the sequencer would, and their votes of `phase` for the batch `b` within `ms`. A member checks the proofs of a batch's orders beside, and votes after.
+    fn votes_for(&mut self, who: &[u32], b: &BlindBatch, phase: Phase, msg: &WireMsg, ms: u64) -> Vec<Vote> {
         for i in who {
             self.feed(PeerId::Committee(*i), NodeIn::Net { from: SEQ, msg: msg.clone() });
         }
         let root = b.root();
-        self.audit.votes.iter().filter(|v| v.ballot.phase == phase && v.ballot.batch == root).cloned().collect()
+        let votes = |s: &Self| -> Vec<Vote> { s.audit.votes.iter().filter(|v| v.ballot.phase == phase && v.ballot.batch == root).cloned().collect() };
+        let end = self.now + ms;
+        while self.now < end && votes(self).iter().map(|v| v.signed.member).collect::<BTreeSet<_>>().len() < who.len() {
+            self.run(TICK);
+        }
+        votes(self)
+    }
+
+    /// Have the members `who` lock the batch `b` that `proposal` proposes: the certificate of their prevotes, and the lock. `Err`: how many of them prevoted, when those are no quorum.
+    fn locks(&mut self, who: &[u32], b: &BlindBatch, proposal: &WireMsg) -> Result<(Certificate, Certificate), usize> {
+        let ballot = |phase| Ballot { lane: b.lane.into(), phase, batch: b.root() };
+        let prevotes = self.votes_for(who, b, Phase::Prevote, proposal, 20_000);
+        let polka = Certificate::gather(&self.com, ballot(Phase::Prevote), &prevotes).map_err(|_| prevotes.len())?;
+        let reached = WireMsg::PolkaReached { polka_cert_hex: hex::encode(encode_blind_cert(&polka).unwrap()) };
+        let precommits = self.votes_for(who, b, Phase::Precommit, &reached, 5_000);
+        let lock = Certificate::gather(&self.com, ballot(Phase::Precommit), &precommits).expect("a quorum's precommits");
+        Ok((polka, lock))
+    }
+
+    /// How many members prevote the batch of number `seq` on `before` with the public part `p`, within three seconds.
+    fn prevotes(&mut self, before: &BlindBatch, seq: u64, p: &PublicPart, shown: bool) -> usize {
+        let (b, proposal) = self.batch_on(before, seq, p, shown);
+        self.votes_for(&[0, 1, 2, 3], &b, Phase::Prevote, &proposal, 3_000).len()
     }
 
     /// Show every member `msg` as `from` would, and what they gave for it of a batch's sum and envelopes in the time `ms`.
@@ -462,12 +375,62 @@ impl Sim {
         self.run(ms);
         opened_by(&said.take())
     }
+
+    /// The last batch that the sequencer had locked, and the lock: every member is shown it once more, since the next batch is checked by it.
+    fn last_lock(&mut self) -> (BlindBatch, Certificate) {
+        let (before, lock) = self.audit.locks.iter().max_by_key(|l| l.0.lane.seq).cloned().expect("a lock");
+        (0..4).for_each(|i| self.feed(PeerId::Committee(i), NodeIn::Net { from: SEQ, msg: shows(&before, &lock, None) }));
+        (before, lock)
+    }
 }
 
-/// What the members owe for Lean `LockOpens`. A batch has two orders to be summed and an envelope to be opened, and nothing of them is open; three members of four lock it, and the fourth never sees it
-/// proposed. Before there is a lock no member gives anything for it: not for a quorum's prevotes, not for the lock of another batch, and not for another batch of that number under this one's lock. With the
-/// lock every member gives its share of the sum and its keys of the ticket to whoever shows it, also the one that did not vote and one that started again from its log before it was asked. The shares
-/// of two members open nothing and those of a quorum open the sum; and whoever asks again, after more of them started again, is given the same.
+/// Somebody wants to read one order. It has a batch with two orders locked, shows the members the lock without the batch's public part, so that they give nothing yet, and has a second batch locked
+/// on it whose sum has those two and one more. No member gives a share of both sums: their difference is the order. And once a member gave for a sum, it votes for no batch that has an order of it.
+#[test]
+fn of_two_locked_sums_with_one_order_in_both_only_one_is_opened() {
+    let c = cluster((4, 1), |_| ());
+    let mut s = Sim::new(&c, 61, 0, None);
+    let [mut buyer, mut seller] = two_traders(&mut s);
+    let (buy, _) = buyer.offer(s.sequencer().unwrap(), FlowSide::Buy, SOL, 80);
+    let (sell, _) = seller.offer(s.sequencer().unwrap(), FlowSide::Sell, 200_000_000, 50);
+    let (one, _) = buyer.offer(s.sequencer().unwrap(), FlowSide::Buy, SOL, 70);
+    let (two, _) = seller.offer(s.sequencer().unwrap(), FlowSide::Sell, 200_000_000, 60);
+    let (three, _) = buyer.offer(s.sequencer().unwrap(), FlowSide::Buy, SOL, 75);
+    let slot = s.slot() + 4;
+    s.down(SEQ, false);
+    let (before, _) = s.last_lock();
+    let seq = before.lane.seq + 1;
+    assert!(!s.audit.proposals.keys().any(|k| k.0 == seq), "the sequencer proposed batch {seq} itself");
+    let sum = |of: &[&MempoolAction]| part(slot, of.iter().map(|a| bare(a)).collect(), of.len() as u32, vec![]);
+    let (fewer, more) = (sum(&[&buy, &sell]), sum(&[&buy, &sell, &one]));
+    let all = [0u32, 1, 2, 3];
+    let said = hears_given(&mut s);
+
+    let (a, proposal) = s.batch_on(&before, seq, &fewer, true);
+    let (_, lock_a) = s.locks(&all, &a, &proposal).expect("a lock of the first");
+    // The lock without the public part: the members keep it, and give nothing.
+    assert!(s.shown(&said, SEQ, &shows(&a, &lock_a, None), 1_000).is_empty());
+    let (b, proposal) = s.batch_on(&a, seq + 1, &more, true);
+    let (_, lock_b) = s.locks(&all, &b, &proposal).expect("a lock of the second");
+
+    let gave = |s: &mut Sim, b: &BlindBatch, l: &Certificate, p: &PublicPart| s.shown(&said, PeerId::Prover(1), &shows(b, l, Some(p)), 20_000).values().filter(|g| g.0.is_some()).count();
+    assert_eq!((gave(&mut s, &b, &lock_b, &more), gave(&mut s, &a, &lock_a, &fewer)), (4, 0));
+    // Whoever asks again for what it was given has it again.
+    assert_eq!(gave(&mut s, &b, &lock_b, &more), 4);
+
+    // A third batch with an order of the sum that was opened gets no member's vote; one with two orders that were in no sum gets all four.
+    assert_eq!(s.prevotes(&b, seq + 2, &sum(&[&sell, &two]), true), 0, "an order of an opened sum was voted for again");
+    assert_eq!(s.prevotes(&b, seq + 2, &sum(&[&two, &three]), true), 4);
+}
+
+/// What the members owe for Lean `LockOpens`. A batch has two orders to be summed and an envelope to be opened, and nothing of them is open.
+///
+/// **The vote.** No member votes for a batch whose public part it was not shown, or that names another; for a sum of one order, or of one order twice; for a batch that says something of it is open
+/// already; or for an envelope under a ticket that the batch does not have. Three members of four then vote for the good batch and lock it, and the fourth never sees it proposed.
+///
+/// **The lock.** Before there is one no member gives anything: not for a quorum's prevotes, not for the lock of another batch, and not for another batch of that number under this one's lock. With the lock
+/// every member gives its share of the sum and its keys of the ticket to whoever shows it, also the one that did not vote and one that started again from its log before it was asked, and signs the
+/// batch's inputs with what it gives. The shares of two members open nothing and those of a quorum open the sum; and whoever asks again, after more of them started again, is given the same.
 #[test]
 fn the_lock_opens_a_batch_for_whoever_shows_it_and_nothing_does_before() {
     let c = cluster((4, 1), |_| ());
@@ -480,46 +443,43 @@ fn the_lock_opens_a_batch_for_whoever_shows_it_and_nothing_does_before() {
     let told = s.told(id).unwrap();
     let pay = serde_json::to_vec(&s.pay(&user(0), recipient(0xA1), SOL, 0)).unwrap();
     let (ticket, sealed) = s.enclose(&told, &pay);
+    let slot = s.slot() + 4;
     // The sequencer is gone, and somebody else has the members vote: what they give is the lock's to ask for, and nobody's in particular.
     s.down(SEQ, false);
-    let (before, lock_before) = s.audit.locks.iter().max_by_key(|l| l.0.lane.seq).cloned().expect("a lock");
+    let (before, lock_before) = s.last_lock();
     let seq = before.lane.seq + 1;
     assert!(!s.audit.proposals.keys().any(|k| k.0 == seq), "the sequencer proposed batch {seq} itself");
 
-    let part = |items: Vec<PublicItem>, open_tickets: Vec<u64>| PublicPart { slot: 1, items, flow_items: vec![0, 1], open_tickets, ..PublicPart::default() };
-    let public = part(vec![bare(&buy), bare(&sell), sealed.clone().into()], vec![ticket.into()]);
-    let other = part(vec![bare(&buy), bare(&third)], vec![]);
+    let public = part(slot, vec![bare(&buy), bare(&sell), sealed.clone().into()], 2, vec![ticket.into()]);
+    let other = part(slot, vec![bare(&buy), bare(&third)], 2, vec![]);
     assert_eq!(public.to_bytes(), public.inputs());
-    let lane = s.com.lane(seq, 0);
-    let batch_of = |p: &PublicPart| BlindBatch::new(lane, before.root(), before.next_pair(), vec![], vec![], PublicPart::digest(&p.to_bytes())).unwrap();
-    let ((b, availability), (rival, _)) = (batch_of(&public), batch_of(&other));
-    let shows = |b: &BlindBatch, l: &Certificate, p: Option<&PublicPart>| WireMsg::RequestTicketRelease {
-        batch_wire_hex: hex::encode(encode_blind_batch(b)),
-        lock_cert_hex: hex::encode(encode_blind_cert(l).unwrap()),
-        public_hex: p.map(|p| hex::encode(p.to_bytes())),
-    };
     let (asker, voters) = (PeerId::Prover(1), [0u32, 1, 2]);
     let said = hears_given(&mut s);
-    // Every member has the lock of the batch before, by which it checks this one.
-    assert!(s.shown(&said, asker, &shows(&before, &lock_before, None), 0).is_empty());
 
-    let ballot = |phase| Ballot { lane: lane.into(), phase, batch: b.root() };
-    let proposal = WireMsg::ProposeBlind {
-        lane_hex: hex::encode(lane.bytes()),
-        batch_wire_hex: hex::encode(encode_blind_batch(&b)),
-        availability_wire_hex: hex::encode(solana_squared_node::wire::encode_availability(&availability)),
-        valid_polka_hex: None,
-    };
-    let prevotes = s.votes_for(&voters, &b, Phase::Prevote, &proposal);
-    let polka = Certificate::gather(&s.com, ballot(Phase::Prevote), &prevotes).expect("a quorum's prevotes");
-    // A quorum prevoted it, and that is no lock: another batch may still be locked at this number.
+    // The vote reads the set.
+    assert_eq!(s.prevotes(&before, seq, &public, false), 0, "a batch was voted for without its public part");
+    let (unnamed, _) = s.batch_on(&before, seq, &other, true);
+    let (_, shown_other) = s.batch_on(&before, seq, &public, true);
+    let WireMsg::ProposeBlind { public_hex, .. } = shown_other else { unreachable!() };
+    let (_, WireMsg::ProposeBlind { lane_hex, batch_wire_hex, availability_wire_hex, .. }) = s.batch_on(&before, seq, &other, true) else { unreachable!() };
+    let bent = WireMsg::ProposeBlind { lane_hex, batch_wire_hex, availability_wire_hex, valid_polka_hex: None, public_hex };
+    assert!(s.votes_for(&[0, 1, 2, 3], &unnamed, Phase::Prevote, &bent, 3_000).is_empty(), "a batch was voted for with another's public part");
+    for (bad, why) in [
+        (part(slot, vec![bare(&buy)], 1, vec![]), "a sum of one order"),
+        (part(slot, vec![bare(&buy), bare(&buy)], 2, vec![]), "one order twice"),
+        (PublicPart { flow_shares_hex: vec!["00".into()], ..public.clone() }, "a sum that is open before the lock"),
+        (PublicPart { opened_ggm_hex: vec!["00".into()], ..public.clone() }, "an envelope that is open before the lock"),
+        (part(slot, vec![bare(&buy), bare(&sell)], 2, vec![ticket.into()]), "a ticket without its envelope"),
+    ] {
+        assert_eq!(s.prevotes(&before, seq, &bad, true), 0, "{why} was voted for");
+    }
+
+    let (b, proposal) = s.batch_on(&before, seq, &public, true);
+    let (rival, _) = s.batch_on(&before, seq, &other, true);
+    let (polka, lock) = s.locks(&voters, &b, &proposal).expect("three members lock the good batch");
+    // A quorum prevoted it, and that is no lock: another batch may still be locked at this number. Nor is the lock of the batch before, or this lock for another batch or another public part.
     assert!(s.shown(&said, asker, &shows(&b, &polka, Some(&public)), 3_000).is_empty(), "prevotes opened it");
     assert!(s.shown(&said, asker, &shows(&b, &lock_before, Some(&public)), 3_000).is_empty(), "the lock of the batch before opened it");
-
-    let reached = WireMsg::PolkaReached { polka_cert_hex: hex::encode(encode_blind_cert(&polka).unwrap()) };
-    let precommits = s.votes_for(&voters, &b, Phase::Precommit, &reached);
-    let lock = Certificate::gather(&s.com, ballot(Phase::Precommit), &precommits).expect("a quorum's precommits");
-    // The lock is of one batch. Another of that number, with an order of this one beside a third, opens for nobody; and of this one nothing opens that it does not name.
     assert!(s.shown(&said, asker, &shows(&rival, &lock, Some(&other)), 3_000).is_empty(), "a batch that is not locked was opened");
     assert!(s.shown(&said, asker, &shows(&b, &lock, Some(&other)), 3_000).is_empty(), "something else than the locked batch has was opened");
 
@@ -542,27 +502,26 @@ fn the_lock_opens_a_batch_for_whoever_shows_it_and_nothing_does_before() {
         reconstruct_excess_demand(key, &sum, seq, &shares[1..]).expect("three members open the sum");
         reconstruct_excess_demand(key, &sum, seq, &shares).expect("all four open the sum");
     }
-    let columns: Vec<SingleUseTicketColumn> = told["columns"].as_array().unwrap().iter().map(|k| {
-        let raw = |x: &Value| hex::decode(x.as_str().unwrap()).unwrap();
-        SingleUseTicketColumn { member: k["member"].as_u64().unwrap() as usize, slab_id: tickets::SLAB, ticket_j: ticket, u_bytes: raw(&k["key"]), path: raw(&k["path"]).as_chunks::<32>().0.to_vec() }
-    }).collect();
-    let releases: Vec<_> = gave.values().flat_map(|g| tickets::decode_releases(&hex::decode(g.1.as_ref().unwrap()).unwrap()).unwrap()).collect();
+    let columns = columns_of(&told, ticket);
+    let releases: Vec<Release> = gave.values().flat_map(|g| tickets::decode_releases(&hex::decode(g.1.as_ref().unwrap()).unwrap()).unwrap()).collect();
     let (t, e) = (tickets::Tickets::of(&c.manifest).unwrap().unwrap(), solana_squared_node::book::envelope_of(&sealed).unwrap());
     assert!(t.open(&e, &tickets::Opening { columns: columns.clone(), releases: releases[..2].to_vec() }).is_err(), "two members opened the envelope");
     assert!(t.open(&e, &tickets::Opening { columns, releases }).unwrap().is_some(), "the envelope holds nothing");
 
-    // Each answer is signed for this batch, with what it gives: the share that a member gave of this batch's sum is its share of no other batch.
+    // Each answer is signed for this batch, with what it gives: the share that a member gave of this batch's sum is its share of no other batch. And each has the member's signature of the batch's
+    // inputs, one for this number.
     said.take();
     (0..4).for_each(|i| s.feed(PeerId::Committee(i), NodeIn::Net { from: asker, msg: shows(&b, &lock, Some(&public)) }));
     s.run(3_000);
     let (roster, mut signed) = (c.manifest.member_pubkeys().unwrap(), 0);
     for m in said.take() {
-        let WireMsg::TicketReleaseReply { member, release_wire_hex, slot_key_hex, signature_hex, flow_share_hex, tickets_hex, .. } = m else { continue };
+        let WireMsg::TicketReleaseReply { member, release_wire_hex, slot_key_hex, signature_hex, flow_share_hex, tickets_hex, seal_vote_hex, .. } = m else { continue };
         let raw = |x: Option<String>| x.map(|x| hex::decode(x).unwrap());
         let opens = encode_opens(raw(flow_share_hex).as_deref(), raw(tickets_hex).as_deref());
         let signature = hex::decode(signature_hex.unwrap()).unwrap().try_into().unwrap();
         let g = Given { member, release: raw(release_wire_hex), slot_keys: raw(slot_key_hex), opens, signature };
         assert!(g.opens.is_some() && g.signed(&roster, &b) && !g.signed(&roster, &rival) && !Given { opens: None, ..g.clone() }.signed(&roster, &b), "member {member}");
+        assert!(seal_vote_hex.is_some(), "member {member} gave without its signature of the batch's inputs");
         signed += 1;
     }
     assert_eq!(signed, 4);
@@ -589,10 +548,7 @@ fn given_for(seed: u64, pick: fn(&SingleUseTicketEnvelope, SingleUseTicketEnvelo
     let (ticket, sealed) = s.enclose(&told, &pay);
     let alice = solana_squared_node::book::envelope_of(&sealed).unwrap();
     let t = tickets::Tickets::of(&c.manifest).unwrap().unwrap();
-    let columns: Vec<SingleUseTicketColumn> = told["columns"].as_array().unwrap().iter().map(|k| {
-        let raw = |x: &Value| hex::decode(x.as_str().unwrap()).unwrap();
-        SingleUseTicketColumn { member: k["member"].as_u64().unwrap() as usize, slab_id: tickets::SLAB, ticket_j: ticket, u_bytes: raw(&k["key"]), path: raw(&k["path"]).as_chunks::<32>().0.to_vec() }
-    }).collect();
+    let columns = columns_of(&told, ticket);
     let setup = Setup::new_single_use(t.slab.seed, t.slab.roots.len()).unwrap();
     let keys = verify_all_ticket_columns(&setup, t.slab.epoch, tickets::SLAB, ticket, t.slab.tickets, &t.slab.roots, &columns).unwrap();
     let (own, _) = seal_single_use_ticket(&setup, t.slab.epoch, tickets::SLAB, ticket, t.slab.threshold as usize, &keys, None, b"the maker's own", &[0xd0; 32]).unwrap();
@@ -600,35 +556,15 @@ fn given_for(seed: u64, pick: fn(&SingleUseTicketEnvelope, SingleUseTicketEnvelo
     assert_eq!(tickets::ticket_of(&e), tickets::ticket_of(&alice));
     let item = MempoolAction::SealedGgEnvelope { envelope_wire_hex: hex::encode(e.to_bytes()), payer_pubkey_hex: None, fee: 0, fee_signature_hex: None };
 
+    let slot = s.slot() + 4;
     s.down(SEQ, false);
-    let (before, lock_before) = s.audit.locks.iter().max_by_key(|l| l.0.lane.seq).cloned().expect("a lock");
-    let seq = before.lane.seq + 1;
-    let public = PublicPart { slot: 1, items: vec![item.into()], open_tickets: vec![ticket.into()], ..PublicPart::default() };
-    assert_eq!(public.to_bytes(), public.inputs());
-    let lane = s.com.lane(seq, 0);
-    let (b, availability) = BlindBatch::new(lane, before.root(), before.next_pair(), vec![], vec![], PublicPart::digest(&public.to_bytes())).unwrap();
-    let shows = |b: &BlindBatch, l: &Certificate, p: Option<&PublicPart>| WireMsg::RequestTicketRelease {
-        batch_wire_hex: hex::encode(encode_blind_batch(b)),
-        lock_cert_hex: hex::encode(encode_blind_cert(l).unwrap()),
-        public_hex: p.map(|p| hex::encode(p.to_bytes())),
-    };
-    let (asker, voters) = (PeerId::Prover(1), [0u32, 1, 2]);
+    let (before, _) = s.last_lock();
+    let public = part(slot, vec![item.into()], 0, vec![ticket.into()]);
     let said = hears_given(&mut s);
-    assert!(s.shown(&said, asker, &shows(&before, &lock_before, None), 0).is_empty());
-    let ballot = |phase| Ballot { lane: lane.into(), phase, batch: b.root() };
-    let proposal = WireMsg::ProposeBlind {
-        lane_hex: hex::encode(lane.bytes()),
-        batch_wire_hex: hex::encode(encode_blind_batch(&b)),
-        availability_wire_hex: hex::encode(solana_squared_node::wire::encode_availability(&availability)),
-        valid_polka_hex: None,
-    };
-    // Members that read a batch's inputs before they vote give such a batch no vote: then nothing is locked, and nothing is given.
-    let prevotes = s.votes_for(&voters, &b, Phase::Prevote, &proposal);
-    let Ok(polka) = Certificate::gather(&s.com, ballot(Phase::Prevote), &prevotes) else { return (0, false) };
-    let reached = WireMsg::PolkaReached { polka_cert_hex: hex::encode(encode_blind_cert(&polka).unwrap()) };
-    let precommits = s.votes_for(&voters, &b, Phase::Precommit, &reached);
-    let Ok(lock) = Certificate::gather(&s.com, ballot(Phase::Precommit), &precommits) else { return (0, false) };
-    let gave = s.shown(&said, asker, &shows(&b, &lock, Some(&public)), 20_000);
+    let (b, proposal) = s.batch_on(&before, before.lane.seq + 1, &public, true);
+    // Members that read a batch before they vote give such a batch no vote: then nothing is locked, and nothing is given.
+    let Ok((_, lock)) = s.locks(&[0, 1, 2], &b, &proposal) else { return (0, false) };
+    let gave = s.shown(&said, PeerId::Prover(1), &shows(&b, &lock, Some(&public)), 20_000);
     let given: Vec<&String> = gave.values().filter_map(|g| g.1.as_ref()).collect();
     let releases = given.iter().flat_map(|k| tickets::decode_releases(&hex::decode(k).unwrap()).unwrap()).collect();
     (given.len(), t.open(&alice, &tickets::Opening { columns, releases }).is_ok_and(|held| held.is_some()))
@@ -645,7 +581,7 @@ fn the_keys_of_a_ticket_are_given_for_its_owners_envelope_and_no_other() {
     assert_eq!(given_for(83, |alice, own| SingleUseTicketEnvelope { owned: alice.owned.clone(), ..own }), (0, false), "the maker's envelope with the owner's lease and signature");
 }
 
-/// The sequencer starts again and has lost the members' keys of a ticket, and one member is away. The envelope is not sealed before that member's key is there, so its ticket is not lost.
+/// The sequencer starts again and has lost the members' keys of a ticket, and one member is away. The envelope is in no batch before that member's key is there: a batch that is locked with it has to open.
 #[test]
 fn an_envelope_waits_for_the_key_that_opens_it() {
     let c = cluster((4, 1), |_| ());
@@ -668,37 +604,6 @@ fn an_envelope_waits_for_the_key_that_opens_it() {
     let told = s.told(id);
     assert!(told.is_ok() || !told.as_ref().unwrap_err().contains("ticket"), "ticket {ticket}: {told:?}");
     assert!(s.audit.tickets.len() >= 3);
-}
-
-/// Two orders and an envelope are sealed together, and the keys of the envelope never come. The orders are paid all the same, and whoever sent the envelope is told.
-#[test]
-fn an_envelope_that_stays_shut_holds_up_no_orders() {
-    let c = cluster((4, 1), |_| ());
-    let mut s = Sim::new(&c, 37, 0, None);
-    let [mut buyer, mut seller] = two_traders(&mut s);
-    let gives = buyer.largest(NATIVE);
-    let (buy, _, _) = buyer.offer_of(s.sequencer().unwrap(), FlowSide::Buy, &gives, SOL, 80, 1_000);
-    let id = s.submit(buy);
-    assert_eq!(s.told(id).unwrap()["waits"], true);
-    let pay = serde_json::to_vec(&s.pay(&user(0), recipient(0xA1), SOL, 0)).unwrap();
-    let (_, sealed) = s.envelope(&pay);
-    let kept = std::rc::Rc::new(std::cell::RefCell::new(vec![]));
-    let keeps = kept.clone();
-    s.cuts.push(Box::new(move |from, _, m| {
-        let WireMsg::AnchorOpened { seq, member, flow_share_hex, flow_proof_hex, .. } = m else { return false };
-        keeps.borrow_mut().push((from, WireMsg::AnchorOpened { seq: *seq, member: *member, flow_share_hex: flow_share_hex.clone(), flow_proof_hex: flow_proof_hex.clone(), tickets_hex: None }));
-        true
-    }));
-    let from = seller.largest(usd(s.sequencer().unwrap()));
-    let (sell, _, _) = seller.offer_of(s.sequencer().unwrap(), FlowSide::Sell, &from, 200_000_000, 50, 1_000);
-    let ids = [s.submit(sell), s.submit(sealed)];
-    s.until("three members have opened the sum", 20_000, |_| kept.borrow().len() >= 3);
-    for (from, msg) in kept.take() {
-        s.feed(SEQ, NodeIn::Net { from, msg });
-    }
-    let [sold, lost] = ids.map(|id| s.told(id));
-    assert!(sold.as_ref().is_ok_and(|v| v["money"].is_string()), "{sold:?}");
-    assert!(lost.as_ref().is_err_and(|e| e.contains("another ticket")), "{lost:?}");
 }
 
 /// What the state says of the slabs of tickets after the manifest's: each with its epoch, and whether every member has registered it.
@@ -729,7 +634,7 @@ fn comes_to(s: &mut Sim, c: &Cluster, epoch: u64) {
     s.until("the hand-over on L1", 120_000, |s| s.open().is_some() && s.vault().roster.to_handoff().unwrap().epoch == epoch);
 }
 
-/// An envelope that a quorum sealed is opened while a quorum is up, in every epoch, whoever was started again in between. Two committees hand over; after each, members start again from their logs and
+/// An envelope in a locked batch is opened while a quorum is up, in every epoch, whoever was started again in between. Two committees hand over; after each, members start again from their logs and
 /// what is on their disks, and then another one is away.
 #[test]
 fn envelopes_open_in_every_epoch_whoever_starts_again() {
@@ -767,12 +672,10 @@ fn envelopes_open_in_every_epoch_whoever_starts_again() {
     // The epoch of a ticket is over: its owner is told, and no member gives a key of it.
     let given = s.audit.tickets.len();
     let pay = serde_json::to_vec(&s.pay(&user(5), recipient(0xB5), SOL, 0)).unwrap();
-    let (ticket, late) = s.enclose(&unused, &pay);
-    let id = s.submit(late.clone());
+    let (_, late) = s.enclose(&unused, &pay);
+    let id = s.submit(late);
     assert!(s.told(id).unwrap_err().contains("which is over"));
-    let ahead = s.sequencer().unwrap().head().unwrap().seq + 1;
-    let of = PublicPart { slot: 1, items: vec![late.into()], open_tickets: vec![ticket.into()], ..PublicPart::default() };
-    assert!((0..4).all(|i| !s.seals(i, ahead, &of)) && s.audit.tickets.len() == given);
+    assert_eq!(s.audit.tickets.len(), given);
     let last = s.sequencer().unwrap().head().unwrap().seq;
     s.until("L1 has settled all of it", 240_000, |s| s.vault().seq >= last);
 }

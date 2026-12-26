@@ -26,7 +26,7 @@ use panzk_zkvm::solana_squared::{
 };
 use zeroize::Zeroize;
 
-use crate::anchor::{SealWire, Sealers};
+use crate::anchor::{SealWire, Sealers, batch_seal};
 use crate::inputs::Inputs;
 use crate::book::{Assembled, DeskState, Env, PublicPart};
 use crate::durable::forget;
@@ -396,8 +396,10 @@ impl Env {
         let active = self.custody_epoch().expect("checked above");
         let members = &active.keys.members;
         let weights = Weights { of: vec![1; members.len()], total: members.len() as u64, before: vec![] };
-        let inputs = Inputs::read(self, Some(&active.tickets), h.batch, &public.inputs())?;
-        Sealers::new(members, &weights, None).check(seal, &inputs.seal)?;
+        // A member signs a batch's inputs when it gives what the batch's lock opens, so a quorum's signatures are of a locked batch.
+        let inputs = public.inputs();
+        Inputs::read(self, Some(&active.tickets), h.batch, &inputs)?;
+        Sealers::new(members, &weights, None).check(seal, &batch_seal(&self.instance, h.batch, &inputs)?)?;
         let at = usize::try_from(seq - h.consumed).map_err(|_| "window index too large")?;
         if public.inbox != h.consumed || public.entries()?.get(at) != Some(&record.clone().wire().to_entry()?) {
             return Err("window entry outside the locked prefix".into());

@@ -750,6 +750,7 @@ fn members_sign_only_what_they_locked(n: &Net, events: &Events, t: &Treasury, c:
         batch_wire_hex: batch_wire_hex.clone(),
         availability_wire_hex: hex::encode(encode_availability(&opening)),
         valid_polka_hex: None,
+        public_hex: Some(hex::encode(public.to_bytes())),
     });
     let polka = Certificate::gather(&com, Ballot { lane: lane.into(), phase: Phase::Prevote, batch: blind.root() }, &prevotes).unwrap();
     let precommits = votes(WireMsg::PolkaReached { polka_cert_hex: hex::encode(encode_blind_cert(&polka).unwrap()) });

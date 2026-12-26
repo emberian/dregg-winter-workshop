@@ -87,7 +87,7 @@ use panzk_zkvm::ratchet_floor::Measure;
 use panzk_zkvm::solana_squared::{agile, bounty};
 
 use crate::config::{L1ExecutionKind, NetworkManifest, RoleConfig, RoleKind, decode_hex_exact, load_ed25519_signing_key};
-use crate::inputs::{Shows, check_opened};
+use crate::inputs::{Shows, check_columns, sealed_of};
 use crate::l1::{L1Action, L1VaultSnapshot, Warrant};
 use crate::l1_shown::Shown;
 use crate::prover_market::Event;
@@ -1210,6 +1210,9 @@ impl Common {
         let (prev, pair) = self.chain.as_ref().and_then(|k| k.before(b.seq)).ok_or("a block apart")?;
         // Tickets are not given where nobody knows who makes the next batch, so nobody holds one.
         body.blind.check(&self.com, &prev, pair, &[], &body.availability).map_err(why)?;
+        // Nothing in it is open, and what it has sealed is a set that the members would open ([`crate::inputs`]). A member looks at it once more with its own log and state before it votes.
+        let (of, _) = sealed_of(&self.env, self.tickets.as_deref(), b.seq, &body.public)?;
+        check_columns(self.tickets.as_deref(), &of, &body.shows)?;
         self.has_tables(&said)?;
         self.queued(b.seq, said.inbox, &said)
     }
@@ -1272,8 +1275,7 @@ impl Common {
         Ok(())
     }
 
-    /// Keep the batch of a block that this node has. What it opens a quorum has sealed before, and it is what the seats opened: with something else nobody could sign the header, and once the block is locked it
-    /// is too late to find that.
+    /// Keep the batch of a block that this node has. Nothing in it is open: what it has sealed its lock opens, and no node keeps a batch that says otherwise.
     fn keep_body(&mut self, body: Body) -> Result<(), String> {
         // Whose block a batch is, the batch says and nothing else does: every node that follows the chain looks, also one that keeps no batches.
         let Some(k) = &mut self.chain else { return Ok(()) };
@@ -1286,8 +1288,8 @@ impl Common {
                 return Err("not the public part of this block's batch".into());
             }
             let public = PublicPart::from_bytes(&body.public)?;
-            if public.opens() {
-                check_opened(&self.env, self.tickets.as_deref(), self.sealers(k.header_of(&block.parent))?.as_ref(), block.seq, &public, &body.shows)?;
+            if public.opens() || public.flow_paid_hex.is_some() || body.shows.seal.is_some() {
+                return Err("a batch with something open in it before it is locked".into());
             }
         }
         let (Some(k), Some(all)) = (&self.chain, &mut self.bodies) else { return Ok(()) };
@@ -1874,13 +1876,15 @@ impl Role {
 
 /// Whether two messages ask to have the same proofs checked.
 fn is_same(a: &NodeIn, b: &NodeIn) -> bool {
-    use WireMsg::{CertifySettledBatch as Certify, ProposeAnchor as Inputs, RequestTicketRelease as Locked, SubmitProverOutput as Submit};
+    use WireMsg::{CertifySettledBatch as Certify, ProposeBlind as Proposed, RequestTicketRelease as Locked, SubmitProverOutput as Submit};
     use ProverOutput::OffchainStepBatch as Batch;
     match (a, b) {
         (NodeIn::Net { from, msg: Locked { batch_wire_hex: x, public_hex: p @ Some(_), .. } }, NodeIn::Net { from: g, msg: Locked { batch_wire_hex: y, public_hex: q, .. } }) => (from, x, p) == (g, y, q),
         (NodeIn::Net { from, msg: Certify { settled_wire_hex: x, sequencing: s, .. } }, NodeIn::Net { from: g, msg: Certify { settled_wire_hex: y, sequencing: t, .. } }) => (from, x, s) == (g, y, t),
         (NodeIn::Net { from, msg: Submit { output: Batch { settled_wire_hex: x, .. } } }, NodeIn::Net { from: g, msg: Submit { output: Batch { settled_wire_hex: y, .. } } }) => (from, x) == (g, y),
-        (NodeIn::Net { from, msg: Inputs { inputs_hex: x, seq, won_hex: w } }, NodeIn::Net { from: g, msg: Inputs { inputs_hex: y, seq: n, won_hex: v } }) => (from, x, seq, w) == (g, y, n, v),
+        (NodeIn::Net { from, msg: Proposed { lane_hex: l, batch_wire_hex: x, valid_polka_hex: p, .. } }, NodeIn::Net { from: g, msg: Proposed { lane_hex: m, batch_wire_hex: y, valid_polka_hex: q, .. } }) => {
+            (from, l, x, p) == (g, m, y, q)
+        }
         _ => false,
     }
 }
@@ -2048,9 +2052,9 @@ impl NodeCore {
         };
         // What has a stranger's proofs in it, and is taken whole or not at all.
         let waits = match &input {
-            NodeIn::Net { msg: WireMsg::CertifySettledBatch { .. } | WireMsg::ProposeAnchor { .. } | WireMsg::SubmitProverOutput { .. }, .. } | NodeIn::ProverCompleted(_) => true,
-            // The orders of a locked batch have proofs, which a member checks before it gives a share of their sum.
-            NodeIn::Net { msg: WireMsg::RequestTicketRelease { public_hex: Some(_), .. }, .. } => true,
+            NodeIn::Net { msg: WireMsg::CertifySettledBatch { .. } | WireMsg::SubmitProverOutput { .. }, .. } | NodeIn::ProverCompleted(_) => true,
+            // The orders of a batch have proofs, which a member checks before it votes for the batch, and before it gives a share of their sum.
+            NodeIn::Net { msg: WireMsg::ProposeBlind { public_hex: Some(_), .. } | WireMsg::RequestTicketRelease { public_hex: Some(_), .. }, .. } => true,
             NodeIn::ClientRpc { req, .. } => matches!(req, RpcRequest::JudgeVerifier { .. } | RpcRequest::JudgeImprovement { .. }),
             _ => false,
         };

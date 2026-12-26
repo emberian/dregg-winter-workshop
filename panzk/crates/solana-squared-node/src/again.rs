@@ -20,7 +20,9 @@ use panzk_zkvm::solana_squared::Digest;
 use panzk_zkvm::solana_squared::blind_seq::Payload;
 use panzk_zkvm::solana_squared::step::Root;
 
-use crate::book::{DeskState, Unsealed};
+use panzk_zkvm::solana_squared::shielded_amm::FlowPaid;
+
+use crate::book::{DeskState, PublicPart, Unsealed};
 use crate::wire::{BatchNotes, BinReader, BinWriter, read_sealed_order, write_sealed_order};
 
 /// The numbers whose states may be had whole are its multiples, if the manifest has no other ([`whole_every`](crate::config::NetworkManifest::whole_every)).
@@ -89,9 +91,30 @@ impl Script {
         r.is_empty().then_some(s)
     }
 
-    /// [`DeskState::made`] after the batch with the header `h`, where it was `before`.
-    pub fn follows(&self, before: &Digest, h: &Header) -> Digest {
-        digest50_framed(b"solana-squared.made/v1", &[before, &h.to_bytes(), &self.to_bytes()])
+    /// [`DeskState::made`] after the batch with the header `h`, where it was `before`. `flow`: the digest of the orders that the batch summed and of what their sum opened to, where it was opened.
+    ///
+    /// A locked batch is opened by whoever holds its lock, each with the shares of the members that answered it first, and each proves with its own randomness how the orders are paid. So it is of what
+    /// was opened and paid, and not of whose shares opened it nor of the proof's bytes: nodes that used others sign the same state. Everything that the state after the batch depends on is in it.
+    pub fn follows(&self, before: &Digest, h: &Header, flow: Option<&Digest>) -> Digest {
+        let paid = |x: &str| FlowPaid::from_bytes(&hex::decode(x).ok()?);
+        let part = PublicPart::from_bytes(&self.public).ok().filter(|p| !p.flow_shares_hex.is_empty() || p.flow_paid_hex.is_some());
+        let Some(mut p) = part else { return digest50_framed(b"solana-squared.made/v1", &[before, &h.to_bytes(), &self.to_bytes()]) };
+        p.flow_shares_hex.clear();
+        let mut w = BinWriter::new();
+        // How the orders are paid stays as it came where it does not read: it pays nobody then.
+        if let Some(f) = p.flow_paid_hex.as_deref().and_then(paid) {
+            p.flow_paid_hex = None;
+            w.bytes(&f.clear.to_bytes());
+            w.opt(f.pool_paid.as_ref(), |w, n| w.u64(*n));
+            w.bytes(f.notes.as_flattened().as_flattened());
+            w.bytes(f.amounts.as_flattened().as_flattened());
+            w.u32(f.runs.len() as u32);
+            f.runs.iter().map(|r| &r.0).chain([&f.waiting_crossed]).flatten().for_each(|n| w.u64(*n));
+            w.bytes(f.waiting_escrows.as_flattened());
+        }
+        let of = Script { public: p.to_bytes(), ..self.clone() };
+        let flow: &[u8] = flow.map_or(&[], |d| d);
+        digest50_framed(b"solana-squared.made/v2", &[before, &h.to_bytes(), &of.to_bytes(), &w.finish(), flow])
     }
 }
 
