@@ -331,6 +331,20 @@ pub struct OuterAccClaim<E: ChallengeField> {
     pub step_rbr_charge: u64,
 }
 
+/// Reduced multilinear evaluation obligations produced by [`verify_gbf2_batch_fold`] that must be
+/// discharged against verified commitment / holographic-structure evaluations at `(r_eval_x, r_struct_x)`
+/// before [`DeferredAccState::decide_root_flush`] can promote the folded claims.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PendingReducedFold<E: ChallengeField> {
+    pub batch_len: usize,
+    pub r_eval_x: Vec<E>,
+    pub r_eval_k: Vec<E>,
+    pub claimed_eval_val: E,
+    pub r_struct_x: Vec<E>,
+    pub r_struct_k: Vec<E>,
+    pub claimed_struct_val: E,
+}
+
 /// Deferred accumulator state tracking `claims_root` across internal folds (`0` decider openings)
 /// and flushing at the root decider (Lean `Dsig.Piop.MosaicGbf2Acc.DeferredAccState`).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -339,6 +353,7 @@ pub struct DeferredAccState<E: ChallengeField> {
     pub rbr_num: u64,
     pub decided: Vec<OuterAccClaim<E>>,
     pub claims_root: Vec<(E, OuterAccClaim<E>)>,
+    pub pending_reduced: Vec<PendingReducedFold<E>>,
     pub folded_wit_eval: E,
     pub folded_eval_target: E,
     pub folded_wit_struct: E,
@@ -361,6 +376,7 @@ impl<E: ChallengeField> DeferredAccState<E> {
             rbr_num: 0,
             decided: Vec::new(),
             claims_root: Vec::new(),
+            pending_reduced: Vec::new(),
             folded_wit_eval: E::ZERO,
             folded_eval_target: E::ZERO,
             folded_wit_struct: E::ZERO,
@@ -373,15 +389,18 @@ impl<E: ChallengeField> DeferredAccState<E> {
     /// Whether the accumulator is currently flushed (`IsFlushedAccState`).
     pub fn is_flushed(&self) -> bool {
         self.claims_root.is_empty()
+            && self.pending_reduced.is_empty()
             && self.folded_wit_eval == E::ZERO
             && self.folded_eval_target == E::ZERO
             && self.folded_wit_struct == E::ZERO
             && self.folded_struct_target == E::ZERO
     }
 
-    /// Root decider algebraic equation check (`deciderChecksPass`).
+    /// Root decider algebraic equation check (`deciderChecksPass`), requiring every reduced
+    /// [`PendingReducedFold`] obligation from [`verify_gbf2_batch_fold`] to have been discharged.
     pub fn decider_checks_pass(&self) -> bool {
-        self.folded_wit_eval == self.folded_eval_target
+        self.pending_reduced.is_empty()
+            && self.folded_wit_eval == self.folded_eval_target
             && self.folded_wit_struct == self.folded_struct_target
     }
 
@@ -397,11 +416,45 @@ impl<E: ChallengeField> DeferredAccState<E> {
         self.claims_root.push((gamma, claim));
     }
 
-    /// Execute the one-shot root decider flush (`AccOp.decideRoot`), flushing `claims_root` to
-    /// empty and promoting pending claims into `decided` strictly when `decider_checks_pass()`.
+    /// Discharge the oldest [`PendingReducedFold`] obligation using PCS-verified witness evaluations
+    /// `opened_eval_at_r[k] = T_eval_k(r_eval_x)` and verified structure evaluations
+    /// `opened_struct_at_r[k] = T_struct_k(r_struct_x)`.
+    pub fn discharge_next_reduced_fold(
+        &mut self,
+        opened_eval_at_r: &[E],
+        opened_struct_at_r: &[E],
+    ) -> Result<(), MosaicError> {
+        let Some(ob) = self.pending_reduced.first() else {
+            return Err(MosaicError::EmptyBatch);
+        };
+        if opened_eval_at_r.len() != ob.batch_len || opened_struct_at_r.len() != ob.batch_len {
+            return Err(MosaicError::GlobalSizeMismatch {
+                expected: ob.batch_len,
+                got: opened_eval_at_r.len(),
+            });
+        }
+        let eq_k_eval = eq_table(&ob.r_eval_k);
+        let eq_k_struct = eq_table(&ob.r_struct_k);
+        let mut got_eval = E::ZERO;
+        let mut got_struct = E::ZERO;
+        for k in 0..ob.batch_len {
+            got_eval += eq_k_eval[k] * opened_eval_at_r[k];
+            got_struct += eq_k_struct[k] * opened_struct_at_r[k];
+        }
+        if got_eval != ob.claimed_eval_val || got_struct != ob.claimed_struct_val {
+            return Err(MosaicError::FinalClaimMismatch);
+        }
+        self.pending_reduced.remove(0);
+        Ok(())
+    }
+
+    /// Execute the one-shot root decider flush (`AccOp.decideRoot`), flushing `claims_root` and
+    /// `pending_reduced` to empty and promoting pending claims into `decided` strictly when
+    /// `decider_checks_pass()`.
     pub fn decide_root_flush(&mut self) -> bool {
         let ok = self.decider_checks_pass();
         let pending = core::mem::take(&mut self.claims_root);
+        self.pending_reduced.clear();
         self.folded_wit_eval = E::ZERO;
         self.folded_eval_target = E::ZERO;
         self.folded_wit_struct = E::ZERO;
@@ -435,6 +488,17 @@ pub struct Gbf2BatchFoldProof<E: ChallengeField> {
     pub struct_sumcheck: Vec<(E, E)>,
     /// Folded `Pi_GBF2` structure evaluation at `final_struct_point`.
     pub final_struct_val: E,
+}
+
+fn absorb_batch_header(
+    tr: &mut BinTranscript,
+    claim_count: usize,
+    eval_vars: usize,
+    struct_vars: usize,
+) {
+    tr.absorb_count(b"gbf2_claim_count", claim_count);
+    tr.absorb_count(b"gbf2_eval_vars", eval_vars);
+    tr.absorb_count(b"gbf2_struct_vars", struct_vars);
 }
 
 fn absorb_claim<E: ChallengeField>(tr: &mut BinTranscript, cl: &OuterAccClaim<E>) {
@@ -514,6 +578,7 @@ pub fn prove_gbf2_batch_fold<E: ChallengeField>(
     let eval_len = 1usize << eval_vars;
     let struct_len = 1usize << struct_vars;
 
+    absorb_batch_header(tr, claims.len(), eval_vars, struct_vars);
     for (i, cl) in claims.iter().enumerate() {
         if cl.eval_point.len() != eval_vars || cl.struct_point.len() != struct_vars {
             return Err(MosaicError::PointDimensionMismatch {
@@ -582,6 +647,7 @@ pub fn verify_gbf2_batch_fold<E: ChallengeField>(
         return Err(MosaicError::InvalidDescriptor);
     }
 
+    absorb_batch_header(tr, claims.len(), eval_vars, struct_vars);
     for cl in claims {
         if cl.eval_point.len() != eval_vars || cl.struct_point.len() != struct_vars {
             return Err(MosaicError::PointDimensionMismatch {
@@ -638,10 +704,20 @@ pub fn verify_gbf2_batch_fold<E: ChallengeField>(
         return Err(MosaicError::FinalClaimMismatch);
     }
 
-    // Record all K claims in DeferredAccState with 0 decider openings.
+    // Record all K claims in DeferredAccState together with the reduced evaluation obligation
+    // that the root decider MUST discharge against verified codeword / structure openings.
     for (g, cl) in gammas.iter().zip(claims.iter()) {
         state.fold_step(*g, cl.clone(), cl.eval_target, cl.gbf_struct_target);
     }
+    state.pending_reduced.push(PendingReducedFold {
+        batch_len: claims.len(),
+        r_eval_x: r_eval_x.to_vec(),
+        r_eval_k: r_eval_k.to_vec(),
+        claimed_eval_val: proof.final_eval_val,
+        r_struct_x: r_struct_x.to_vec(),
+        r_struct_k: r_struct_k.to_vec(),
+        claimed_struct_val: proof.final_struct_val,
+    });
     Ok(gammas)
 }
 
@@ -736,9 +812,17 @@ mod tests {
         assert_eq!(acc.phase_count, 3);
         assert_eq!(acc.rbr_num, 9);
         assert_eq!(acc.claims_root.len(), 3);
+        assert_eq!(acc.pending_reduced.len(), 1);
         assert!(acc.decided.is_empty());
 
-        // Root decider flushes claims_root and promotes all 3 claims
+        // Root decider discharges the reduced point obligation against the committed tables,
+        // then flushes claims_root and promotes all 3 claims.
+        let r_ex = acc.pending_reduced[0].r_eval_x.clone();
+        let r_sx = acc.pending_reduced[0].r_struct_x.clone();
+        let opened_evals: Vec<E> = eval_tables.iter().map(|t| mle_eval(t, &r_ex)).collect();
+        let opened_structs: Vec<E> = struct_tables.iter().map(|t| mle_eval(t, &r_sx)).collect();
+        acc.discharge_next_reduced_fold(&opened_evals, &opened_structs)
+            .unwrap();
         assert!(acc.decide_root_flush());
         assert!(acc.is_flushed());
         assert_eq!(acc.last_decider_verdict, Some(true));
@@ -758,6 +842,93 @@ mod tests {
         assert_eq!(acc_bad.last_decider_verdict, Some(false));
         assert_eq!(acc_bad.rejected_batches, 1);
         assert!(acc_bad.decided.is_empty());
+
+        // 5. Fiat-Shamir domain separation across variable-length point arities (#tooth):
+        //    Two claims with identical concatenated field-element sequences `[x0, x1, x2, x3, x4, x5, x6, x7]`
+        //    split as `(eval_vars = 4, struct_vars = 2)` vs `(eval_vars = 2, struct_vars = 4)` MUST draw
+        //    distinct batching challenges on BinTranscript (which absorbs no labels or slice lengths).
+        let words8: Vec<E> = (1..=8).map(|i| E::from_gf64(GF2_64(0x9E37 * i))).collect();
+        let cl_4_2 = OuterAccClaim {
+            word_root: [0x11; 32],
+            vk_digest: [0x22; 32],
+            eval_point: vec![words8[0], words8[1], words8[2], words8[3]],
+            eval_target: words8[4],
+            struct_point: vec![words8[5], words8[6]],
+            gbf_struct_target: words8[7],
+            step_rbr_charge: 1,
+        };
+        let cl_2_4 = OuterAccClaim {
+            word_root: [0x11; 32],
+            vk_digest: [0x22; 32],
+            eval_point: vec![words8[0], words8[1]],
+            eval_target: words8[2],
+            struct_point: vec![words8[3], words8[4], words8[5], words8[6]],
+            gbf_struct_target: words8[7],
+            step_rbr_charge: 1,
+        };
+        let mut t_a = BinTranscript::new(b"gbf2-arity-sep");
+        absorb_batch_header(&mut t_a, 1, 4, 2);
+        absorb_claim(&mut t_a, &cl_4_2);
+        let g_a: E = t_a.challenge_field();
+
+        let mut t_b = BinTranscript::new(b"gbf2-arity-sep");
+        absorb_batch_header(&mut t_b, 1, 2, 4);
+        absorb_claim(&mut t_b, &cl_2_4);
+        let g_b: E = t_b.challenge_field();
+        assert_ne!(g_a, g_b, "shifted (eval_vars, struct_vars) must not collide in BinTranscript");
+
+        // 6. Forged OuterAccClaim proved over uncommitted fake tables CANNOT pass decide_root_flush (#tooth):
+        let fake_tables: Vec<Vec<E>> = (0..3)
+            .map(|k| (0..8).map(|i| E::from_gf64(GF2_64((999 * (k + 1) + i) as u64))).collect())
+            .collect();
+        let forged_claims: Vec<OuterAccClaim<E>> = claims
+            .iter()
+            .enumerate()
+            .map(|(k, cl)| OuterAccClaim {
+                eval_target: mle_eval(&fake_tables[k], &cl.eval_point),
+                ..cl.clone()
+            })
+            .collect();
+        let (forged_fold_proof, _) = prove_gbf2_batch_fold(
+            &mut BinTranscript::new(b"warp-gbf2-forged"),
+            &forged_claims,
+            &fake_tables,
+            &struct_tables,
+        )
+        .unwrap();
+
+        // 6a. Calling decide_root_flush() without discharging reduced openings MUST reject!
+        let mut acc_undischarged = DeferredAccState::<E>::new();
+        verify_gbf2_batch_fold(
+            &mut BinTranscript::new(b"warp-gbf2-forged"),
+            &mut acc_undischarged,
+            &forged_claims,
+            &forged_fold_proof,
+        )
+        .unwrap();
+        assert!(!acc_undischarged.decide_root_flush());
+        assert!(acc_undischarged.decided.is_empty());
+        assert_eq!(acc_undischarged.rejected_batches, 1);
+
+        // 6b. Discharging against the real committed tables rejects the forged fold obligation!
+        let mut acc_forged = DeferredAccState::<E>::new();
+        verify_gbf2_batch_fold(
+            &mut BinTranscript::new(b"warp-gbf2-forged"),
+            &mut acc_forged,
+            &forged_claims,
+            &forged_fold_proof,
+        )
+        .unwrap();
+        let r_ex_f = acc_forged.pending_reduced[0].r_eval_x.clone();
+        let r_sx_f = acc_forged.pending_reduced[0].r_struct_x.clone();
+        let real_evals_f: Vec<E> = eval_tables.iter().map(|t| mle_eval(t, &r_ex_f)).collect();
+        let real_structs_f: Vec<E> = struct_tables.iter().map(|t| mle_eval(t, &r_sx_f)).collect();
+        assert_eq!(
+            acc_forged.discharge_next_reduced_fold(&real_evals_f, &real_structs_f),
+            Err(MosaicError::FinalClaimMismatch)
+        );
+        assert!(!acc_forged.decide_root_flush());
+        assert!(acc_forged.decided.is_empty());
     }
 
     #[test]

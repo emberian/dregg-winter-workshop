@@ -2110,10 +2110,15 @@ fn build_otp_slot_weights_and_targets(
         add_ext_otp_slot(&mut slot_w, off_mu + 10 * round + 5, cur_scale * (r ^ r.square()));
         cur_scale *= r;
     }
+    let phi = PhiLut::new(pows);
     for (i, &ep) in eta_pows.iter().enumerate() {
-        let s_ie = cur_scale * ep;
         for k in 0..320 {
-            slot_w[off_k + 320 * i + k] ^= s_ie * pows[k];
+            let phi_ep_k = if i == 0 {
+                pows[k]
+            } else {
+                phi.apply(ep * BinExt::basis(k))
+            };
+            slot_w[off_k + 320 * i + k] ^= cur_scale * phi_ep_k;
         }
     }
     target_otp ^= g2 * (masked_claim_f0 ^ c_data_masked);
@@ -3393,6 +3398,163 @@ mod tests {
             verify_prefix_with_words(&plan, &comm, &claims, Some(&bad_wc), &proof, &mut BinTranscript::new(b"prf-hide")),
             Err(BinPcsError::Claims)
         );
+    }
+
+    /// Multi-claim (`claims.len() >= 2`) straightline hiding opening must apply the `F_2`-linear
+    /// ring-switching map `phi(eta^i * basis(k))` (not `eta^i * pows[k]`) for every claim `i >= 1`,
+    /// and reject tampering on any claim, blinded lane, or trace word (`#tooth`).
+    #[test]
+    fn prefix_hiding_multi_claim_ring_switch_roundtrip_and_tamper_tooth() {
+        let mut rng = SplitMix64::new(0x5041_444D_554C_5449);
+        let params = BinPcsParams::for_target(20, BinTarget::Classical128).unwrap();
+        let plan = PrefixBinPcs::new_hiding(params, 10, 16).unwrap();
+        let rw = plan.row_words();
+        let pad_words = 1usize << plan.pad_bits();
+        let data_words: Vec<u64> = (0..10 * rw).map(|_| rng.next_u64()).collect();
+        let mut seed_rng = SplitMix64::new(0xCAFE_5EED_1234);
+        let mut drawn_uniform = Vec::new();
+        let (comm, state) = commit_prefix_hiding(&plan, &data_words, || {
+            let v = seed_rng.next_u64();
+            drawn_uniform.push(v);
+            v
+        })
+        .unwrap();
+
+        let mut full_words = vec![0u64; 1usize << plan.params().word_vars];
+        let mut u_pos = 0usize;
+        let mut data_cursor = 0usize;
+        for &u in plan.active_rows() {
+            if plan.uniform_row_indices().binary_search(&u).is_ok() {
+                for w in &mut full_words[u * rw..(u + 1) * rw] {
+                    *w = drawn_uniform[u_pos];
+                    u_pos += 1;
+                }
+            } else {
+                full_words[u * rw..(u + 1) * rw]
+                    .copy_from_slice(&data_words[data_cursor * rw..(data_cursor + 1) * rw]);
+                data_cursor += 1;
+                for w in &mut full_words[u * rw..u * rw + pad_words] {
+                    *w = drawn_uniform[u_pos];
+                    u_pos += 1;
+                }
+            }
+        }
+
+        let claims: Vec<(Vec<BinExt>, BinExt)> = (0..3)
+            .map(|_| {
+                let z: Vec<BinExt> = (0..20).map(|_| rand_ext(&mut rng)).collect();
+                let v = mle_eval_bits(&full_words, &z);
+                (z, v)
+            })
+            .collect();
+        let wc_idx = plan.data_rows()[2] * rw + pad_words + 5;
+        let wc_weight = rand_ext(&mut rng);
+        let wc = WordClaim {
+            terms: vec![(wc_idx, wc_weight)],
+            value: wc_weight.mul_gf64(GF2_64(full_words[wc_idx])),
+        };
+
+        let (proof, _) = open_prefix_hiding(
+            &state,
+            &claims,
+            Some(&wc),
+            &mut BinTranscript::new(b"prf-hide-multi"),
+        )
+        .unwrap();
+        verify_prefix_with_words(
+            &plan,
+            &comm,
+            &claims,
+            Some(&wc),
+            &proof,
+            &mut BinTranscript::new(b"prf-hide-multi"),
+        )
+        .unwrap();
+
+        // Tampering any of the 3 claimed values, a higher-claim blinded lane, or a higher-claim trace word fails.
+        for ci in 0..3 {
+            let mut bad_claims = claims.clone();
+            bad_claims[ci].1 ^= BinExt::ONE;
+            assert!(
+                verify_prefix_with_words(
+                    &plan,
+                    &comm,
+                    &bad_claims,
+                    Some(&wc),
+                    &proof,
+                    &mut BinTranscript::new(b"prf-hide-multi"),
+                )
+                .is_err()
+            );
+        }
+        let mut bad_lane = proof.clone();
+        bad_lane.lane_evals[2][7] ^= BinExt::ONE;
+        assert!(
+            verify_prefix_with_words(
+                &plan,
+                &comm,
+                &claims,
+                Some(&wc),
+                &bad_lane,
+                &mut BinTranscript::new(b"prf-hide-multi"),
+            )
+            .is_err()
+        );
+        let mut bad_utrace = proof;
+        bad_utrace.zk_blind.as_mut().unwrap().u_trace[320 * 2 + 13] ^= TRACE_ONE_GF64;
+        assert_eq!(
+            verify_prefix_with_words(
+                &plan,
+                &comm,
+                &claims,
+                Some(&wc),
+                &bad_utrace,
+                &mut BinTranscript::new(b"prf-hide-multi"),
+            ),
+            Err(BinPcsError::RingSwitch)
+        );
+    }
+
+    /// Low-degree novel-basis pad columns `[0..2^pad_bits)` in `HidingBlindProver`'s `blind_tree`
+    /// have full row rank `|Q|` on all queried fiber positions, so opened `blind_opening` fibers
+    /// leak zero linear combinations of `otp_slots` (`[2^pad_bits..2^m)`).
+    #[test]
+    fn prefix_hiding_blind_tree_otp_pads_have_full_rank_on_queried_fibers() {
+        for (bits, target) in [(20usize, BinTarget::Classical128), (22, BinTarget::Qrom128)] {
+            let params = BinPcsParams::for_target(bits, target).unwrap();
+            let plan = PrefixBinPcs::new_hiding(params.clone(), 1, uniform::MIN_UNIFORM_ROWS_128).unwrap();
+            let q = params.queries;
+            let rw = plan.row_words();
+            let pad_words = 1usize << plan.pad_bits();
+            let d_row = plan.row_code_bits();
+            let n = 1usize << d_row;
+            let subs = plan.stage1_subspaces();
+            let luts: Vec<[[GF2_64; 256]; 4]> = (0..plan.row_word_vars()).map(|s| subs.byte_luts(s)).collect();
+            let cols: Vec<Vec<GF2_64>> = (0..pad_words)
+                .map(|c| {
+                    let mut row = vec![GF2_64::ZERO; rw];
+                    row[c] = GF2_64::ONE;
+                    let rev = bit_reversed_seq(&row);
+                    additive_fft_row_seq(&rev, d_row, &luts)
+                })
+                .collect();
+
+            let mut rng = SplitMix64::new(0x424C_4E44_524B_0000 ^ bits as u64);
+            let mut sets: Vec<Vec<usize>> = (0..16)
+                .map(|_| {
+                    let mut s: Vec<usize> = (0..q).map(|_| rng.next_u64() as usize & (n - 1)).collect();
+                    s.sort_unstable();
+                    s.dedup();
+                    s
+                })
+                .collect();
+            sets.push((0..q).collect());
+            sets.push((n - q..n).collect());
+            for s in &sets {
+                let m: Vec<Vec<GF2_64>> = s.iter().map(|&x| cols.iter().map(|c| c[x]).collect()).collect();
+                assert_eq!(rank_gf64(m), s.len(), "bits {bits}: blind_tree pad rank on {} queries", s.len());
+            }
+        }
     }
 
     #[test]
