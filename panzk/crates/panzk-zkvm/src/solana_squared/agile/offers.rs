@@ -18,6 +18,7 @@ use super::super::self_upgrade::read;
 use super::{Backdoor, Digest, First, Statements, Store, Terms, Wallet, backdoors, chain, chain_to_tree, fold, tree, tree_to_chain, wallet};
 use crate::agile_verifier::{Impl, Translation};
 use crate::floor_checker::FLOOR_PROFILE;
+use crate::named_goal::name_theorem;
 use crate::zolean::{ZOLEAN_DAG_WIRE_MAGIC, ZoleanWitness, kept::sharded_cert};
 use crate::zolean_export::{HolographicExportEnv, LeanExportFile, ZoleanDerivationCompiler};
 
@@ -101,13 +102,17 @@ pub(super) struct ShardCompiler {
 }
 
 impl ShardCompiler {
-    pub(super) fn read(dir: &Path, s: &Statements) -> Result<Self, String> {
+    /// The proofs that `finder` offers: an equivalence is proved with the finder in its goal.
+    pub(super) fn read(dir: &Path, s: &Statements, finder: &[u8; 32]) -> Result<Self, String> {
         let src = read(dir, "zklean_agile_proofs.export")?;
         let digest = digest50_framed(b"panzk/agile-export/v1", &[src.as_bytes()]);
-        let file = LeanExportFile::parse(&src).map_err(|e| format!("zklean_agile_proofs.export: {e:?}"))?;
+        let mut file = LeanExportFile::parse(&src).map_err(|e| format!("zklean_agile_proofs.export: {e:?}"))?;
         drop(src);
         let env = HolographicExportEnv::from_zlface_and_export(s.env(), &read(dir, "zklean_agile.zlnames")?, &file)
             .map_err(|e| format!("zklean_agile_proofs.export env: {e:?}"))?;
+        for spec in AGILE_SHARDS.iter().filter(|s| s.id.starts_with("pareto")) {
+            name_theorem(&mut file, spec.decl, finder)?;
+        }
         Ok(Self { file, env, digest })
     }
 
@@ -116,7 +121,9 @@ impl ShardCompiler {
             .map(|&id| Ok((shard_spec(id)?.decl, shard_salt(&self.digest, id))))
             .collect::<Result<Vec<_>, String>>()?;
         let salt = spec.export.then(|| shard_salt(&self.digest, spec.id));
-        let wit = ZoleanDerivationCompiler::compile_sharded_theorem(&self.env, &self.file, spec.decl, &imports, salt, true)
+        let named = format!("{}.named", spec.decl);
+        let decl = if self.file.find_decl(&named).is_some() { &named } else { spec.decl };
+        let wit = ZoleanDerivationCompiler::compile_sharded_theorem(&self.env, &self.file, decl, &imports, salt, true)
             .map_err(|e| format!("compile agile shard {}: {e:?}", spec.id))?.witness;
         if u16::try_from(wit.exprs.len()).is_err() {
             return Err(format!("agile shard {} has {} expressions, exceeding the u16 limit of {}", spec.id, wit.exprs.len(), u16::MAX));
@@ -202,6 +209,8 @@ pub struct Offer {
 
 pub struct Offers {
     pub statements: Digest,
+    /// Whom the certificates of [`Self::tree_as_chain`] and [`Self::chain_as_tree`] name.
+    pub finder: [u8; 32],
     /// `chain`, `tree` and `rounds`, each with its own admission.
     pub good: Vec<Offer>,
     /// The backdoors. Nobody can prove anything of use about them, so each has the best certificate there is for it: that the verifier which takes nothing
@@ -220,10 +229,10 @@ pub struct Offers {
 
 /// Prepare just the requested terminal certificates and their shared dependencies.
 fn prepare_shards(
-    dir: &Path, s: &Statements, kept: Option<&Path>, include: impl Fn(&str) -> bool,
+    dir: &Path, s: &Statements, finder: &[u8; 32], kept: Option<&Path>, include: impl Fn(&str) -> bool,
     proving: &mut Vec<(&'static str, Duration)>,
 ) -> Result<HashMap<&'static str, Vec<u8>>, String> {
-    let compiler = ShardCompiler::read(dir, s)?;
+    let compiler = ShardCompiler::read(dir, s, finder)?;
     certificates(include, |spec| {
         let wit = compiler.witness(spec)?;
         let seed = crate::fresh_zk_seed(b"solana-squared/agile-shard/v1", [0; 32]).map_err(|e| format!("{e}"))?;
@@ -248,7 +257,7 @@ fn prepare_shards(
 /// mixed-version or invalid set goes through the usual keyed prover cache.
 #[cfg(test)]
 pub(super) fn escrow_shards(
-    dir: &Path, s: &mut Statements, kept: &Path, made: &mut Vec<(&'static str, Duration)>,
+    dir: &Path, s: &mut Statements, finder: &[u8; 32], kept: &Path, made: &mut Vec<(&'static str, Duration)>,
 ) -> Result<(HashMap<&'static str, Vec<u8>>, &'static str), String> {
     let want = |id: &str| matches!(id, "direct" | "tree" | "pareto_a_b" | "migrate_a_b");
     let mut cached = || -> Option<_> {
@@ -273,7 +282,7 @@ pub(super) fn escrow_shards(
         crate::checked::here(|| {
             s.admits(&wallet(), &chain(), certs.get("direct")?).ok()?;
             s.admits(&wallet(), &tree(), certs.get("tree")?).ok()?;
-            s.equivalent(&wallet(), &chain(), &tree(), &chain_to_tree(), certs.get("pareto_a_b")?).ok()?;
+            s.equivalent(&wallet(), &chain(), &tree(), &chain_to_tree(), finder, certs.get("pareto_a_b")?).ok()?;
             s.carries(&super::to_tree(), &chain(), &tree(), certs.get("migrate_a_b")?).ok()?;
             Some(certs)
         })
@@ -281,16 +290,16 @@ pub(super) fn escrow_shards(
     if let Some(certs) = cached() {
         return Ok((certs, "checked-files"));
     }
-    Ok((prepare_shards(dir, s, Some(kept), want, made)?, "compiler"))
+    Ok((prepare_shards(dir, s, finder, Some(kept), want, made)?, "compiler"))
 }
 
 impl Offers {
     /// Read the statements in `dir` and prove those with no certificate in `kept`, sharing checked
-    /// proof shards across all agile certificates via [`crate::zolean::ZoleanCertDag`].
-    pub fn load(dir: &Path, kept: Option<&Path>) -> Result<Self, String> {
+    /// proof shards across all agile certificates via [`crate::zolean::ZoleanCertDag`]. The two improvements are `finder`'s: nobody else is paid for them.
+    pub fn load(dir: &Path, finder: &[u8; 32], kept: Option<&Path>) -> Result<Self, String> {
         let s = Statements::read(dir)?;
         let mut proving = Vec::new();
-        let mut certs = prepare_shards(dir, &s, kept, |_| true, &mut proving)?;
+        let mut certs = prepare_shards(dir, &s, finder, kept, |_| true, &mut proving)?;
         let mut cert_for = |id: &str| certs.remove(id).ok_or_else(|| format!("missing agile certificate {id}"));
         let good = vec![
             Offer { name: "chain", by: chain(), cert: cert_for("direct")? },
@@ -314,6 +323,7 @@ impl Offers {
         let (tree_as_chain, chain_as_tree) = (cert_for("pareto_a_b")?, cert_for("pareto_b_a")?);
         Ok(Offers {
             statements: s.digest(),
+            finder: *finder,
             good,
             bad,
             to_tree,

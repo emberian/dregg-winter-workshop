@@ -70,6 +70,15 @@ structure AssetDue where
   last : Nat
   deriving DecidableEq, Repr
 
+/-- What an agent pays for a brain that takes the same public words for less: lamports for each unit of weight saved, and what a product, an AND row, a shifted term and a table read weigh. -/
+structure BrainAsks where
+  reward : Nat
+  mul : Nat
+  and : Nat
+  shifted : Nat
+  shout : Nat
+  deriving DecidableEq, Repr
+
 /-- What an agent is for good: the account's key is the digest of this. -/
 structure Terms where
   /-- The least fee of a letter. -/
@@ -93,6 +102,8 @@ structure Terms where
   assetCaps : List AssetCap := []
   /-- Admitted `1st Futamura` residual `SLBC` membrane VKs (`SoonPortHeader.constraintBookVk`). -/
   soonVks : List Digest := []
+  /-- What it pays for a cheaper brain, if it pays for one (`PanZk.ZkLean.AutonomousBountyLoop.Upgrades`). -/
+  asks : Option BrainAsks := none
   deriving DecidableEq, Repr
 
 /-- Look up `(epochCap, reserve)` for asset `a` (`(0, 0)` when `a ≠ native` is unconfigured, refusing spends). -/

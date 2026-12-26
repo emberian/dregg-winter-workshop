@@ -23,6 +23,9 @@
 //! holders ([`translated`]). The ledger runs the first of them itself, on the state that the root opens to, and the state it computes is the account's. The
 //! statement is about verifiers of one message, so no other is improved on or is an improvement.
 //!
+//! **Who is paid.** The goal of an improvement's certificate names its finder ([`crate::named_goal`]), and the transaction of the leg pays that finder and nobody else ([`Payee`]). Whoever hands in
+//! somebody's certificate, before them or in their place, has the prize sent to them.
+//!
 //! **What a statement about numbers does not say.** That a run fits a machine. So the ledger puts no verifier in force that has a run without
 //! [room](Impl::has_room): one that multiplies past the machine takes a step in Lean and never one here.
 //!
@@ -51,13 +54,16 @@ use std::path::Path;
 
 use ed25519_dalek::{Signer as _, SigningKey};
 
+use super::bounty::{KernelPayout, pays_finder};
 use super::operator::signed_by;
 use super::self_upgrade::read;
+use super::step::Root;
 use super::{Digest, LegStatement, NATIVE};
 use crate::agile_verifier::{AgileNames, Bits, Cell, Code, Fm, Identity, Impl, Interp, Lbls, Machine, Mig, Overflow, Production, SIGNATURE_STEPS, Statement};
 use crate::agile_verifier::{Tapes, Tm, Translation, Verdict, Way, look, root};
 use crate::bushel_host::digest50;
 use crate::floor_checker::{CodeTerm, FLOOR_PROFILE, ZkLeanFace};
+use crate::named_goal::GoalNames;
 use crate::vk_registry::{check_certificate, id_of};
 use crate::zolean::HolographicEnv;
 use crate::zolean_statement::term_hash;
@@ -495,17 +501,25 @@ pub enum Lands {
     Root(Cell),
 }
 
+/// Whoever found an improvement, and how the prize gets to them: the leg's transaction is the one with this salt that pays them ([`pays_finder`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Payee {
+    pub finder: [u8; 32],
+    pub salt: Root,
+    pub payout: KernelPayout,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Move {
     Fund { bounty: u64 },
     /// `swept` is how much of `inn` comes out of the inbox, of each of [`Terms::assets`]. `stewards` are those after the step.
     Step { inn: Vec<Cell>, out: Vec<Cell>, swept: Vec<u64>, to: Lands, stewards: Vec<Cell>, proof: Vec<Vec<Cell>>, holders: Vec<Holder> },
     Replace { next: Box<Impl>, by: Mig, to: Lands, proof: Vec<Vec<Cell>>, admits: Vec<u8>, carries: Vec<u8>, holders: Vec<Holder> },
-    /// `by` takes states and proofs of the verifier in force to `next`, and back, and `same` is the certificate that it does.
-    Improve { next: Box<Impl>, by: Box<Translation>, admits: Vec<u8>, same: Vec<u8> },
+    /// `by` takes states and proofs of the verifier in force to `next`, and back, and `same` is the certificate that it does, by the finder of `to`.
+    Improve { next: Box<Impl>, by: Box<Translation>, admits: Vec<u8>, same: Vec<u8>, to: Payee },
     /// An improvement on the verifier that the root is written for, without the state: the root stays. `moves` is a verifier of the change of layout, which
     /// the stewards may use, and `carries` the certificate that it is one.
-    Defer { next: Box<Impl>, by: Box<Translation>, moves: Mig, admits: Vec<u8>, same: Vec<u8>, carries: Vec<u8> },
+    Defer { next: Box<Impl>, by: Box<Translation>, moves: Mig, admits: Vec<u8>, same: Vec<u8>, carries: Vec<u8>, to: Payee },
     /// So much of each of [`Terms::assets`].
     Deposit { amounts: Vec<u64> },
 }
@@ -852,12 +866,15 @@ impl AgileLeg {
         if s.digest() != self.terms.statements {
             return Err("other statements than the account's terms name".into());
         }
+        if let Move::Improve { to, .. } | Move::Defer { to, .. } = &self.action {
+            pays_finder(&to.salt, to.payout, st, &to.finder, self.before.prize(&self.terms, next))?;
+        }
         s.admits(&self.terms.identity, next, admits)?;
         match &self.action {
             Move::Replace { by, carries, .. } => s.carries(by, self.before.layout(), next, carries),
-            Move::Improve { by, same, .. } => s.equivalent(&self.terms.identity, self.before.layout(), next, by, same),
-            Move::Defer { by, moves, same, carries, .. } => {
-                s.equivalent(&self.terms.identity, self.before.layout(), next, by, same)?;
+            Move::Improve { by, same, to, .. } => s.equivalent(&self.terms.identity, self.before.layout(), next, by, &to.finder, same),
+            Move::Defer { by, moves, same, carries, to, .. } => {
+                s.equivalent(&self.terms.identity, self.before.layout(), next, by, &to.finder, same)?;
                 s.carries(moves, self.before.layout(), next, carries)
             }
             _ => Ok(()),
@@ -992,7 +1009,40 @@ pub fn read_shown(r: &mut &[u8]) -> Option<Option<Vec<Cell>>> {
     }
 }
 
+impl Payee {
+    fn write(&self, w: &mut Vec<u8>) {
+        w.extend(self.finder);
+        self.salt.iter().for_each(|n| w.extend(n.to_le_bytes()));
+        match &self.payout {
+            KernelPayout::Above => w.push(0),
+            KernelPayout::Here(k) => {
+                w.push(1);
+                k.iter().for_each(|n| w.extend(n.to_le_bytes()));
+            }
+        }
+    }
+
+    fn read(r: &mut &[u8]) -> Option<Self> {
+        let root = |r: &mut &[u8]| Some([number(r)?, number(r)?, number(r)?, number(r)?]);
+        let (finder, salt) = (take(r)?, root(r)?);
+        let payout = match take::<1>(r)?[0] {
+            0 => KernelPayout::Above,
+            1 => KernelPayout::Here(root(r)?),
+            _ => return None,
+        };
+        Some(Payee { finder, salt, payout })
+    }
+}
+
 impl Move {
+    /// The improvement as `payee` is paid for it. Its certificate has to be of the same finder.
+    pub fn paying(mut self, payee: Payee) -> Self {
+        if let Move::Improve { to, .. } | Move::Defer { to, .. } = &mut self {
+            *to = payee;
+        }
+        self
+    }
+
     pub fn write(&self, w: &mut Vec<u8>) {
         let signed = |w: &mut Vec<u8>, l: &[Holder]| {
             w.extend((l.len() as u16).to_le_bytes());
@@ -1030,23 +1080,25 @@ impl Move {
                 write_blob(w, carries);
                 signed(w, holders);
             }
-            Move::Improve { next, by, admits, same } => {
+            Move::Improve { next, by, admits, same, to } => {
                 w.push(3);
                 write_impl(w, next);
                 write_translation(w, by);
                 write_blob(w, admits);
                 write_blob(w, same);
+                to.write(w);
             }
             Move::Deposit { amounts } => {
                 w.push(4);
                 write_counts(w, amounts);
             }
-            Move::Defer { next, by, moves, admits, same, carries } => {
+            Move::Defer { next, by, moves, admits, same, carries, to } => {
                 w.push(5);
                 write_impl(w, next);
                 write_translation(w, by);
                 write_mig(w, moves);
                 [admits, same, carries].into_iter().for_each(|b| write_blob(w, b));
+                to.write(w);
             }
         }
     }
@@ -1073,7 +1125,7 @@ impl Move {
                 carries: read_blob(r)?,
                 holders: signed(r)?,
             },
-            3 => Move::Improve { next: Box::new(read_impl(r)?), by: Box::new(read_translation(r)?), admits: read_blob(r)?, same: read_blob(r)? },
+            3 => Move::Improve { next: Box::new(read_impl(r)?), by: Box::new(read_translation(r)?), admits: read_blob(r)?, same: read_blob(r)?, to: Payee::read(r)? },
             4 => Move::Deposit { amounts: read_counts(r)? },
             5 => Move::Defer {
                 next: Box::new(read_impl(r)?),
@@ -1082,6 +1134,7 @@ impl Move {
                 admits: read_blob(r)?,
                 same: read_blob(r)?,
                 carries: read_blob(r)?,
+                to: Payee::read(r)?,
             },
             _ => return None,
         })
@@ -1157,6 +1210,7 @@ impl AgileLeg {
 /// The constants that the three statements are made of.
 struct Formers {
     names: AgileNames,
+    goals: GoalNames,
     admits: u64,
     migrates: u64,
     pareto: u64,
@@ -1188,8 +1242,8 @@ impl Statements {
         }
         let texts = [admits, migrates, pareto, names].map(str::as_bytes);
         let digest = digest50(b"solana-squared.agile.statements/v1", &[&env.env_root, texts[0], texts[1], texts[2], texts[3]]);
-        let names = AgileNames::parse(names).map_err(|e| e.to_string())?;
-        Ok(Statements { env, of: Formers { names, admits: a.head, migrates: m.head, pareto: p.head }, digest, checked: BTreeSet::new() })
+        let (names, goals) = (AgileNames::parse(names).map_err(|e| e.to_string())?, GoalNames::parse(names)?);
+        Ok(Statements { env, of: Formers { names, goals, admits: a.head, migrates: m.head, pareto: p.head }, digest, checked: BTreeSet::new() })
     }
 
     /// Those that `scripts/emit-all panzk/zklean-agile` leaves in `dir`.
@@ -1229,10 +1283,10 @@ impl Statements {
         self.shown(&goal, cert, "Migrates")
     }
 
-    /// Whether `cert` proves `ParetoEquiv` of the verifiers `a` and `b` of one message at the ports of `id`, by the programs `by`. The statement does not name
+    /// Whether `cert` is `finder`'s proof of `ParetoEquiv` of the verifiers `a` and `b` of one message at the ports of `id`, by the programs `by`. The statement does not name
     /// the rounds of a verifier: that there are none is the caller's to see.
-    pub fn equivalent(&mut self, id: &Identity, a: &Impl, b: &Impl, by: &Translation, cert: &[u8]) -> Result<(), String> {
-        let goal = self.of.pareto(id, a, b, by)?;
+    pub fn equivalent(&mut self, id: &Identity, a: &Impl, b: &Impl, by: &Translation, finder: &[u8; 32], cert: &[u8]) -> Result<(), String> {
+        let goal = self.of.goals.named(self.of.pareto(id, a, b, by)?, finder);
         self.shown(&goal, cert, "ParetoEquiv")
     }
 }

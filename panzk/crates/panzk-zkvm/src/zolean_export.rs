@@ -849,6 +849,58 @@ impl LeanExportFile {
         self.decl_by_name.get(name).copied()
     }
 
+    fn push_expr(&mut self, e: ExportExpr) -> ExportExprId {
+        // The ids of a file are 0, 1, 2 ...; one that skips some has none of ours twice.
+        let id = (self.exprs.len() as ExportExprId..).find(|i| !self.exprs.contains_key(i)).expect("fewer than 2^32 expressions");
+        self.exprs.insert(id, e);
+        id
+    }
+
+    /// What the theorem `name` states.
+    pub fn theorem_type(&self, name: &str) -> Result<ExportExprId, ZoleanError> {
+        match self.find_decl(name) {
+            Some(ExportDecl::Thm { ty, lparams, .. }) if lparams.is_empty() => Ok(*ty),
+            _ => Err(ZoleanError::InvalidWitness(format!("no theorem '{name}' without universes in .export"))),
+        }
+    }
+
+    /// The constant `name` at the universes with these values.
+    pub fn constant(&mut self, name: &str, universes: &[u32]) -> Result<ExportExprId, ZoleanError> {
+        let nid = self.find_decl(name).and_then(ExportDecl::name).ok_or_else(|| ZoleanError::InvalidWitness(format!("no '{name}' in .export")))?;
+        let us = universes
+            .iter()
+            .map(|n| {
+                (0..=*n).fold(0, |below, i| {
+                    let l = if i == 0 { ExportLevel::Zero } else { ExportLevel::Succ(below) };
+                    self.levels.iter().find(|(_, x)| **x == l).map(|(id, _)| *id).unwrap_or_else(|| {
+                        let id = self.levels.keys().max().map_or(0, |m| m + 1);
+                        self.levels.insert(id, l);
+                        id
+                    })
+                })
+            })
+            .collect();
+        Ok(self.push_expr(ExportExpr::Const(nid, us)))
+    }
+
+    /// `f` at `args`.
+    pub fn apply(&mut self, f: ExportExprId, args: &[ExportExprId]) -> ExportExprId {
+        args.iter().fold(f, |f, a| self.push_expr(ExportExpr::App(f, *a)))
+    }
+
+    /// Add a theorem after all that is there. Whether `val` proves `ty` is for whoever compiles it to see.
+    pub fn add_theorem(&mut self, name: &str, ty: ExportExprId, val: ExportExprId) -> Result<(), ZoleanError> {
+        if self.decl_by_name.contains_key(name) {
+            return Err(ZoleanError::InvalidWitness(format!("'{name}' is in .export already")));
+        }
+        let nid = self.names.keys().max().map_or(1, |m| m + 1);
+        self.names.insert(nid, ExportName::Str(0, name.into()));
+        self.name_str_cache.insert(nid, name.into());
+        self.decl_by_name.insert(name.into(), self.decls.len());
+        self.decls.push(ExportDecl::Thm { name: nid, ty, val, lparams: vec![] });
+        Ok(())
+    }
+
     pub fn find_decl(&self, name: &str) -> Option<&ExportDecl> {
         self.decl_by_name.get(name).map(|&i| &self.decls[i])
     }

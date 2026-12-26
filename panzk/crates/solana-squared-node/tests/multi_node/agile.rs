@@ -4,6 +4,8 @@
 //! holder signs for each root, and what strangers pay in waits for him.
 
 use panzk_zkvm::agile_verifier::{Cell, Impl};
+use panzk_zkvm::solana_squared::agile::Payee as Paid;
+use panzk_zkvm::solana_squared::bounty::KernelPayout;
 use panzk_zkvm::solana_squared::agile::{First, Held, Move, Offers, Store, Wallet, context, impl_bytes, improve, steps, write_words};
 
 use super::*;
@@ -52,6 +54,11 @@ impl Known {
 
     /// `m` as an action in which `other` gives or gets what the account does not keep, and `exits` leave; signed by the holder `by` if there is one.
     fn action(&self, n: &Net, m: Move, by: Option<&SigningKey>, other: Option<&SigningKey>, exits: Vec<([u8; 32], u64)>, salt: Root, slot: u64) -> MempoolAction {
+        // An improvement is of whoever's account has a part in the leg.
+        let m = match other {
+            Some(o) => m.paying(Paid { finder: address_of(&account_of(o)), salt, payout: KernelPayout::Here(account_of(o)) }),
+            None => m,
+        };
         let shown = self.shown(&m);
         let after = self.held.after(&self.first.terms, shown.as_deref(), &m).unwrap();
         let gain = after.gains.iter().filter(|g| g.0 == 0).map(|g| g.1 as i64).sum::<i64>();
@@ -129,7 +136,7 @@ impl Known {
 #[test]
 fn an_account_outlives_its_verifiers() {
     let kept = std::env::var_os("SSQ_ADMISSIONS").map_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../target/solana-squared-certs"), PathBuf::from);
-    let o = timed("certificates at hand", || Offers::load(&artifacts(), Some(&kept)).unwrap());
+    let o = timed("certificates at hand", || Offers::load(&artifacts(), &address_of(&account_of(&user(0x63))), Some(&kept)).unwrap());
     let (holder, payer, stranger) = (user(0x61), user(0x62), user(0x63));
     let known = |store| {
         let first = o.first(Cell::from_be_bytes(&addr(&holder)), 1, store, REWARD, 0).unwrap();
@@ -213,6 +220,10 @@ fn an_account_outlives_its_verifiers() {
         let why = n.refused("a verifier with another's certificate", |slot| c.action(&n, better(&c, &tree.by, admits, same), None, Some(&stranger), vec![], salt, slot));
         assert!(why.contains(lacks), "{why}");
     }
+    // Nor does somebody else have the prize by the stranger's certificates.
+    let salt = n.salt();
+    let why = n.refused("an improvement by another than its finder", |slot| c.action(&n, better(&c, &tree.by, &tree.cert, &o.tree_as_chain), None, Some(&payer), vec![], salt, slot));
+    assert!(why.contains("ParetoEquiv"), "{why}");
     // Both certificates of a replacement, and nobody's signature.
     let salt = n.salt();
     let why = n.refused("a replacement by a stranger", |slot| c.action(&n, put(&c, &tree.by, &tree.cert), None, None, vec![], salt, slot));

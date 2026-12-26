@@ -755,7 +755,7 @@ fn without_producers_nobody_cuts_off_an_agents_letters() {
     use crate::wire::AgentAct;
     use panzk_zkvm::solana_squared::agent::{Brain, Mind, Terms};
     let mut n = Net::new();
-    let terms = Terms { least: 5_000, reserve: 1, epoch_cap: 1, epoch_slots: 100, bounty: 5_000, room: 8, words: 16, lapse: 3_600, delay: 1_800, asset_caps: vec![], soon_vks: vec![] };
+    let terms = Terms { least: 5_000, reserve: 1, epoch_cap: 1, epoch_slots: 100, bounty: 5_000, room: 8, words: 16, lapse: 3_600, delay: 1_800, asset_caps: vec![], soon_vks: vec![], asks: None };
     let made = MempoolAction::AgentCreate { terms_hex: hex::encode(terms.to_bytes()), mind_hex: hex::encode(Mind::Vk(Brain::letters().digest()).to_bytes()), number: 0, brain: None };
     let a = n.batch(&[], vec![made]);
     let address_hex = a.results[0].as_ref().unwrap()["address_hex"].as_str().unwrap().to_string();

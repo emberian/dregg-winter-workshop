@@ -636,20 +636,20 @@ impl Env {
     }
 
     /// What the identity in `t` asks of the verifier `by`, and whether `cert` shows it: why not, if it does not. With `over`, also what an improvement on the
-    /// verifier there asks of these programs, and whether the certificate beside them shows that.
+    /// verifier there asks of these programs, and whether the certificate beside them is that finder's proof of it.
     pub fn judge_verifier(
-        &mut self, t: &agile::Terms, by: &Impl, cert: &[u8], over: Option<(&Impl, &Translation, &[u8])>,
+        &mut self, t: &agile::Terms, by: &Impl, cert: &[u8], over: Option<(&Impl, &Translation, &[u8; 32], &[u8])>,
     ) -> Result<(Vec<agile::Obligation>, Option<String>), String> {
         self.know_verifiers()?;
         let mut asked = agile::obligations(t, by);
-        if let Some((now, programs, _)) = over {
+        if let Some((now, programs, ..)) = over {
             asked.extend(agile::improvement(t, now, by, programs));
         }
         let not = match asked.iter().find(|o| o.holds == Some(false)) {
             Some(o) => Some(format!("{}: {}", o.name, o.shown)),
             None => {
                 let mut s = self.world.verifiers.as_ref().ok_or("no statements about verifiers")?.borrow_mut();
-                s.admits(&t.identity, by, cert).and_then(|()| over.map_or(Ok(()), |(now, programs, same)| s.equivalent(&t.identity, now, by, programs, same))).err()
+                s.admits(&t.identity, by, cert).and_then(|()| over.map_or(Ok(()), |(now, programs, finder, same)| s.equivalent(&t.identity, now, by, programs, finder, same))).err()
             }
         };
         if not.is_none() {
@@ -3228,6 +3228,17 @@ impl Work {
         Ok(())
     }
 
+    /// Keep the brain that comes in force for `me` in place of the one that it has. A network that keeps no more gives up that one, if nobody else thinks with it.
+    fn keep_better(&mut self, me: &Root, brain: &BrainWire, mind: &Mind) -> Result<(), String> {
+        if let Mind::Vk(old) = self.state.agents.get(me).ok_or("no agent there")?.agent.mind
+            && self.state.brains.len() >= MOST_BRAINS
+            && !self.state.agents.iter().any(|(k, a)| (k != me && a.agent.mind == Mind::Vk(old)) || a.agent.next.is_some_and(|n| n.0 == Mind::Vk(old).digest()))
+        {
+            self.state.brains.remove(&old);
+        }
+        self.keep_brain(Some(brain), mind)
+    }
+
     /// Whether anybody here could prove what `mind` thinks.
     fn has_brain(&self, env: &Env, mind: &Mind) -> Result<(), String> {
         match mind {
@@ -3281,6 +3292,20 @@ impl Work {
             AgentAct::FundVec { deltas } => Move::FundVec { from: party()?, deltas: deltas.clone() },
             AgentAct::CollectAsset { place } | AgentAct::CollectAssetInto { place, .. } => Move::CollectAsset { place: *place },
             AgentAct::LapseAsset { place } => Move::LapseAsset { place: *place },
+            AgentAct::Improve { brain, certificate_hex, finder_hex, least } => {
+                let parts = agent::Parts::of(&unhex("a circuit", &brain.slbc_hex)?, &unhex("a run order", &brain.slrn_hex)?);
+                let (certificate, finder) = (unhex("a certificate", certificate_hex)?, decode_hex_exact("finder_hex", finder_hex)?);
+                if parts.slbc.0.len() + parts.slrn.0.len() + certificate.len() > MOST_AGENT / 2 {
+                    return Err("an improvement longer than a leg can be".into());
+                }
+                let terms = &self.state.agents.get(&me).ok_or("no agent there")?.terms;
+                let prize = before.prize(terms, self.slot(), &env.world.agents, &parts, &certificate, &finder)?;
+                if prize < *least {
+                    return Err(format!("the agent can pay {prize} lamports for this now, and {least} are asked"));
+                }
+                self.keep_better(&me, brain, &Mind::Vk(parts.load()?.digest()))?;
+                Move::Improve { brain: parts, certificate: Receipt(certificate), finder, prize }
+            }
         };
         if let (Move::Adopt(mind), AgentAct::Adopt { brain, .. }) = (&action, what) {
             self.keep_brain(brain.as_ref(), mind)?;
@@ -4640,8 +4665,21 @@ impl Draft {
                         .update(&ratchet_cert_bytes)
                         .finalize()
                         .as_bytes();
-                    let salt = std::array::from_fn(|i| u64::from_le_bytes(h[8 * i..8 * i + 8].try_into().expect("8 bytes")));
-                    let act = MempoolAction::KernelBountyImprove {
+                    let salt: Root = std::array::from_fn(|i| u64::from_le_bytes(h[8 * i..8 * i + 8].try_into().expect("8 bytes")));
+                    let agent = self.w.state.agents.contains_key(&key_of(&bounty_account));
+                    let act = if agent {
+                        MempoolAction::AgentMove {
+                            address_hex: hex::encode(bounty_account),
+                            what: AgentAct::Improve {
+                                brain: BrainWire { slbc_hex: hex::encode(slbc_bytes), slrn_hex: hex::encode(slrn_bytes) },
+                                certificate_hex: hex::encode(ratchet_cert_bytes),
+                                finder_hex: hex::encode(submitter_owner),
+                                least: 0,
+                            },
+                            number: salt[0],
+                            with: None,
+                        }
+                    } else { MempoolAction::KernelBountyImprove {
                         address_hex: hex::encode(bounty_account),
                         salt,
                         slbc_hex: hex::encode(slbc_bytes),
@@ -4652,7 +4690,7 @@ impl Draft {
                         to_new_commitment: None,
                         auth_hex: None,
                         signer_pubkey_hex: None,
-                    };
+                    } };
                     tried(env, &mut self.w, |env, w| w.act(env, &act, Beside::default()))?;
                     Ok(())
                 }
@@ -7555,6 +7593,97 @@ mod tests {
         assert!(b4.results[0].is_err() && b4.results[1].is_ok(), "{:?}", b4.results);
         assert_eq!(b4.exits, vec![Exit::pay(pay_to, 3_000)]);
         assert_eq!(t.state.kernel_contracts[&bounty_key].1.principal, 2_000);
+    }
+
+    /// A sealed offer whose bounty is an agent: the envelope is opened in a batch, the agent takes the brain and pays the finder on L1 out of its treasury. The agent has no key, and nobody signs. One that
+    /// names another finder than its certificate does nothing.
+    #[test]
+    fn a_sealed_offer_puts_a_cheaper_brain_in_an_agent_and_pays_its_finder() {
+        use panzk_zkvm::solana_squared::agent::{BrainAsks, Terms as AgentTerms};
+        use panzk_zkvm::solana_squared::bounty_hunter::{Ticket, Weights, seal, supercompile_slbc_slrn};
+        use panzk_zkvm::solana_squared::slot_encrypt::{GgmTicketMaster, Release, Setup, open_single_use_ticket, verify_all_ticket_columns};
+
+        let dir = tempfile::tempdir().unwrap();
+        let made = generate_cluster_configs(&KeygenOptions { max_seqs: 1, max_rounds: 1, ticket_bits: 0, pool: false, ..KeygenOptions::new(dir.path().join("net")) }).unwrap();
+        let m = &made.manifest;
+        let env = |n: u8| Env::new(m, None, &dir.path().join(n.to_string())).unwrap();
+        let (sequencer, member) = (env(1), env(2));
+        let state = DeskState::genesis(&member, m).unwrap();
+        let mut t = Two::new(sequencer, member, state);
+
+        let read = |name: &str| std::fs::read(format!("{}/../panzk-zkvm/artifacts/agent_mind/{name}", env!("CARGO_MANIFEST_DIR"))).unwrap();
+        let old = Brain::load(read("quote.slbc"), read("quote.slrn")).unwrap();
+        let (slbc, slrn) = old.parts();
+        let asks = BrainAsks { reward: 1_000, weights: Weights::default() };
+        let terms = AgentTerms {
+            least: 5_000, reserve: 100_000, epoch_cap: 50_000, epoch_slots: 1_000, bounty: 5_000, room: 8, words: 16, lapse: 100, delay: 100, asset_caps: vec![], soon_vks: vec![], asks: Some(asks),
+        };
+        let mind = Mind::Vk(old.digest());
+        let me = crate::agent::home(&terms, &mind, 0);
+        let brain = BrainWire { slbc_hex: hex::encode(slbc), slrn_hex: hex::encode(slrn) };
+        let patron = SigningKey::from_bytes(&[0x41; 32]);
+        let (patron_pk, patron_vk) = (patron.verifying_key().to_bytes(), vk_of(&VkDesc::Signer(patron.verifying_key().to_bytes())));
+        let account = home_of(&patron_vk, None, &PLAIN, 0);
+        let b1 = t.batch(&[(address_of(&account), 500_000)], vec![
+            MempoolAction::CreateAccount { vk: patron_vk, commitment: PLAIN, number: 0, signer_pubkey_hex: Some(hex::encode(patron_pk)) },
+            MempoolAction::AgentCreate { terms_hex: hex::encode(terms.to_bytes()), mind_hex: hex::encode(mind.to_bytes()), number: 0, brain: Some(brain) },
+        ], &[]);
+        assert!(b1.results.iter().all(Result::is_ok), "{:?}", b1.results);
+
+        let lamports = 140_000;
+        let (fund, slot) = (Move::Fund { from: wide(&account), lamports }, t.state.ledger.slot + 1);
+        let word = crate::agent::word(&t.member.inst, &me, &t.state.agents[&me].agent, &fund, 1, &account, -(lamports as i64), (PLAIN, 0, slot), patron_vk).unwrap();
+        let with = AgentParty { account, new_commitment: PLAIN, auth_hex: hex::encode(patron.sign(&wide(&word)).to_bytes()), signer_pubkey_hex: Some(hex::encode(patron_pk)) };
+        let b2 = t.batch(&[], vec![MempoolAction::AgentMove { address_hex: hex::encode(address_of(&me)), what: AgentAct::Fund { lamports }, number: 1, with: Some(with) }], &[]);
+        assert!(b2.results[0].is_ok(), "{:?}", b2.results);
+        // What `hunt-bounties` reads: the brain, and what the agent can pay over its reserve.
+        let told = crate::agent::brain_offered(&me, &t.state.agents[&me], &t.state.brains, t.state.ledger.slot + 1).unwrap();
+        assert_eq!((told["bounty"].as_str(), told["given"].as_str(), told["slbc"].as_str()), (Some("40000"), Some("224"), Some(&hex::encode(slbc)[..])));
+
+        let (finder, thief) = ([0x99; 32], [0x98; 32]);
+        let up = supercompile_slbc_slrn(slbc, slrn, &asks.weights).unwrap().expect("one product for two");
+        let setup = Setup::new_single_use([0x55; 32], 4).unwrap();
+        let mut masters: Vec<_> = (0..4).map(|i| GgmTicketMaster::from_seed(i, 1, [i as u8 + 1; 32])).collect();
+        let trees: Vec<_> = masters.iter().map(|m| m.build_slab_tree(&setup, 0, 8).unwrap()).collect();
+        let roots: Vec<_> = trees.iter().map(|tr| tr.root()).collect();
+        let mut sealed = |index: u32, named: [u8; 32]| {
+            let cols: Vec<_> = trees.iter().map(|tr| tr.open_column(index).unwrap()).collect();
+            let keys = verify_all_ticket_columns(&setup, 1, 0, index, 8, &roots, &cols).unwrap();
+            let ticket = Ticket { setup: &setup, epoch: 1, slab: 0, index, threshold: 3, keys: &keys, token: None };
+            let envelope = seal(&up, (slbc, slrn), address_of(&me), finder, &asks.weights, ticket, &[0x77 + index as u8; 32]).unwrap();
+            let releases: Vec<Release> = masters.iter_mut().take(3).map(|m| m.release_and_puncture(&setup, 0, index).unwrap().into_release()).collect();
+            let (_, open) = open_single_use_ticket(&setup, 3, &keys, &envelope, &releases).unwrap();
+            let SealedPayload::ZoleanSupercompilerBounty { bounty_account, claimed_wcet_cycles, slbc_bytes, slrn_bytes, ratchet_cert_bytes, .. } = SealedPayload::from_bytes(&open).unwrap() else { unreachable!() };
+            let payload = SealedPayload::ZoleanSupercompilerBounty { bounty_account, submitter_owner: named, claimed_wcet_cycles, slbc_bytes, slrn_bytes, ratchet_cert_bytes };
+            (envelope, payload.to_bytes())
+        };
+        let mut offer = |t: &mut Two, index: u32, named: [u8; 32]| {
+            let (envelope, open) = sealed(index, named);
+            let public = PublicPart {
+                slot: t.state.tip.slot + 1, inbox: t.state.ledger.inbox, prices: [1, 1, 1_000],
+                items: vec![MempoolAction::SealedGgEnvelope { envelope_wire_hex: hex::encode(envelope.to_bytes()), payer_pubkey_hex: None, fee: 0, fee_signature_hex: None }.into()],
+                open_tickets: vec![index.into()], opened_ggm_hex: vec![hex::encode(open)], ..PublicPart::default()
+            };
+            let a = assemble(&mut t.sequencer, &t.state, &public, &[], true).unwrap();
+            let b = assemble(&mut t.member, &t.state, &PublicPart::from_bytes(&public.to_bytes()).unwrap(), &[], false).unwrap();
+            assert_eq!(a.header, b.header);
+            a
+        };
+        let stolen = offer(&mut t, 0, thief);
+        assert!(stolen.exits.is_empty());
+        assert_eq!(stolen.after.agents[&me].agent, t.state.agents[&me].agent, "an offer under another name does nothing");
+
+        let a = offer(&mut t, 1, finder);
+        assert_eq!(a.exits, vec![Exit::pay(finder, 40_000)], "all that is over the reserve, and to the finder");
+        let new = Brain::load(up.slbc.clone(), up.slrn.clone()).unwrap();
+        let after = &a.after.agents[&me].agent;
+        assert_eq!((&after.mind, after.treasury, after.spent), (&Mind::Vk(new.digest()), terms.reserve, 40_000));
+        // Everybody who checks the batch has the new brain from it, and the state is the same after a restart.
+        let told = Script::from_bytes(&a.script.to_bytes()).unwrap();
+        assert_eq!(again(&mut t.member, &t.state, &told, &a.header).unwrap().to_bytes(), a.after.to_bytes());
+        assert_eq!(DeskState::from_bytes(&t.member, &a.after.to_bytes()).unwrap().brains[&new.digest()].parts(), new.parts());
+        let proofs: Vec<Proof> = a.proofs.iter().map(|p| crate::wire::decode_claim_proof(&crate::wire::encode_claim_proof(p).unwrap()).unwrap()).collect();
+        assert!(stripped(&t.member.world, &t.member.of, a.batch.claims(), &proofs).unwrap().is_empty());
     }
 
     fn weth9_node_words(bytes: &[u8]) -> Vec<u64> {

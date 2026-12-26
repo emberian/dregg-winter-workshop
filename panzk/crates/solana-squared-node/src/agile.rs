@@ -8,7 +8,8 @@ use std::path::{Path, PathBuf};
 use clap::Subcommand;
 use ed25519_dalek::{Signer as _, SigningKey};
 use panzk_zkvm::agile_verifier::Cell;
-use panzk_zkvm::solana_squared::agile::{Held, Move, Offers, Store, Terms, Wallet, context, impl_bytes, impl_of, defer, improve, mig_bytes, read_words, readings, steps, translation_bytes, write_words};
+use panzk_zkvm::solana_squared::agile::{Held, Move, Offers, Payee, Store, Terms, Wallet, context, impl_bytes, impl_of, defer, improve, mig_bytes, read_words, readings, steps, translation_bytes, write_words};
+use panzk_zkvm::solana_squared::bounty::KernelPayout;
 use panzk_zkvm::solana_squared::step::claims::{Claim, key_of};
 use panzk_zkvm::solana_squared::step::{Moves, Root, home_of, short, tx_of, wide};
 use panzk_zkvm::solana_squared::{Account, NATIVE};
@@ -30,6 +31,9 @@ pub enum AgileCmd {
         artifacts: PathBuf,
         #[arg(long)]
         kept: Option<PathBuf>,
+        /// The account that is paid for the improvements, in hex. Their certificates name it, and nobody else is paid for them.
+        #[arg(long)]
+        finder: String,
         #[arg(long)]
         out: PathBuf,
     },
@@ -143,7 +147,7 @@ fn write_offers(o: &Offers, out: &Path) -> Result<(), String> {
             }
         }
     }
-    let v = json!({ "statements": hex::encode(o.statements), "verifiers": good, "backdoors": bad, "moves": moves, "improvements": improvements });
+    let v = json!({ "statements": hex::encode(o.statements), "finder": hex::encode(o.finder), "verifiers": good, "backdoors": bad, "moves": moves, "improvements": improvements });
     put("verifiers.json", serde_json::to_string_pretty(&v).expect("JSON").as_bytes())
 }
 
@@ -272,14 +276,14 @@ fn way(o: &Value, dir: &Path, list: &str, held: &Held, name: &str) -> Result<(pa
 
 pub fn run(cmd: AgileCmd) -> Result<(), String> {
     match cmd {
-        AgileCmd::Offers { artifacts, kept, out } => {
-            let o = Offers::load(&artifacts, kept.as_deref())?;
+        AgileCmd::Offers { artifacts, kept, finder, out } => {
+            let o = Offers::load(&artifacts, &decode_hex_exact("--finder", &finder)?, kept.as_deref())?;
             o.good.iter().chain(&o.bad).for_each(|x| println!("{}: {} steps, {} bytes of certificate", x.name, steps(&x.by.code), x.cert.len()));
             o.proving.iter().for_each(|(n, t)| println!("{n}: proved in {t:.1?}"));
             write_offers(&o, &out)
         }
         AgileCmd::Create { at, artifacts, kept, holder_key, token, reward, number, committed } => {
-            let (d, o) = (Desk::new(&at)?, Offers::load(&artifacts, Some(&kept))?);
+            let (d, o) = (Desk::new(&at)?, Offers::load(&artifacts, &[0; 32], Some(&kept))?);
             let holder = SigningKey::from_bytes(&load_secret_32(&holder_key)?);
             let first = o.first(Cell::from_be_bytes(&holder.verifying_key().to_bytes()), token, if committed { Store::Committed } else { Store::Opened }, reward, number)?;
             let action = MempoolAction::AgileCreate { first_hex: hex::encode(first.to_bytes()) };
@@ -342,6 +346,10 @@ pub fn run(cmd: AgileCmd) -> Result<(), String> {
             let d = Desk::new(&of.at)?;
             let (who, salt) = (Holder::load(&key, &d.inst)?, salt()?);
             let o: Value = serde_json::from_slice(&read(&offers, "verifiers.json")?).map_err(|e| e.to_string())?;
+            let finder: [u8; 32] = decode_hex_exact("the finder of these offers", text(&o, "finder")?)?;
+            if key_of(&finder) != who.account {
+                return Err(format!("these offers are of the account {}, and nobody else is paid for them", hex::encode(finder)));
+            }
             let (me, address) = (who.account, key_of(&decode_hex_exact("an address", &of.address)?));
             let r = d.act_as("/improve", &who, &salt, [address, me], |_| {
                 let (_, terms, held, _, _) = d.seen(&of.address)?;
@@ -355,6 +363,7 @@ pub fn run(cmd: AgileCmd) -> Result<(), String> {
                     Move::Defer { admits, same, carries, .. } => (*admits, *same, *carries) = (cert, shows, way(&o, &offers, "moves", &held, &name)?.2),
                     _ => return Err("not an improvement".into()),
                 }
+                let m = m.paying(Payee { finder, salt, payout: KernelPayout::Here(me) });
                 let told = if blind { String::new() } else { d.cell(&of.address, of.state.as_deref())?.told(&m) };
                 let prize = i64::try_from(held.prize(&terms, &to)).map_err(|_| "a prize")?;
                 let (address_hex, move_hex) = (of.address.clone(), hex::encode(m.to_bytes()));

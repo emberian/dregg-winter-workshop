@@ -4,7 +4,8 @@
 use panzk_zkvm::solana_squared::agent::brain::letter;
 use panzk_zkvm::solana_squared::agent::{Agent, Brain, Host, Letter, Mind, Move, Terms};
 use solana_squared_node::agent::{DESK_LAMPORTS, answers, home, word_moving};
-use solana_squared_node::wire::{AgentAct, AgentParty};
+use solana_squared_node::book::flows_of;
+use solana_squared_node::wire::{AgentAct, AgentParty, read_header};
 
 use super::*;
 
@@ -102,7 +103,7 @@ fn strangers_run_it() {
     s.until("deposits are in", 200_000, |s| s.agree() && s.lamports(&patron) == 100 * SOL && s.lamports(&alice) == 100 * SOL);
 
     // Half of the letters are paid what they ask.
-    let terms = Terms { least: FEE, reserve: SOL, epoch_cap: SOL, epoch_slots: 1_000, bounty: FEE, room: 8, words: 8, lapse: 1_000, delay: 100, asset_caps: vec![], soon_vks: vec![] };
+    let terms = Terms { least: FEE, reserve: SOL, epoch_cap: SOL, epoch_slots: 1_000, bounty: FEE, room: 8, words: 8, lapse: 1_000, delay: 100, asset_caps: vec![], soon_vks: vec![], asks: None };
     let mind = answers(128, 1_000);
     let a = Known { key: home(&terms, &mind, 0), terms: terms.clone() };
     act(&mut s, 0, "an agent", |_| MempoolAction::AgentCreate { terms_hex: hex::encode(terms.to_bytes()), mind_hex: hex::encode(mind.to_bytes()), number: 0, brain: None });
@@ -222,7 +223,7 @@ fn five_producers_check_a_thought() {
     let step = |what: &str, s: &Sim| println!("{:>6.1?} {:>7} ms: {what}; {} batches", start.elapsed(), s.now, s.blocks().len());
     let [alice, bob, keeper] = [0, 1, 2].map(user);
     s.until("deposits are in", 200_000, |s| s.agree() && s.lamports(&bob) == 100 * SOL && s.lamports(&alice) == 100 * SOL);
-    let terms = Terms { least: FEE, reserve: SOL, epoch_cap: SOL / 2, epoch_slots: 1_000, bounty: FEE, room: 8, words: 16, lapse: 1_000, delay: 100, asset_caps: vec![], soon_vks: vec![] };
+    let terms = Terms { least: FEE, reserve: SOL, epoch_cap: SOL / 2, epoch_slots: 1_000, bounty: FEE, room: 8, words: 16, lapse: 1_000, delay: 100, asset_caps: vec![], soon_vks: vec![], asks: None };
     let mind = Mind::Vk(Brain::letters().digest());
     let a = Known { key: home(&terms, &mind, 7), terms: terms.clone() };
     act(&mut s, 0, "an agent", |_| MempoolAction::AgentCreate { terms_hex: hex::encode(terms.to_bytes()), mind_hex: hex::encode(mind.to_bytes()), number: 7, brain: None });
@@ -247,4 +248,116 @@ fn five_producers_check_a_thought() {
     assert_eq!((now.episode, &now.memory[..], now.treasury, now.spent), (1, &[3, 2][..], 2 * SOL - ASKED, ASKED), "two were liked, and one is paid");
     assert_eq!((now.dues.len(), now.dues[0].lamports, now.dues[0].to), (1, ASKED, wide(&key_of(&address(&alice)))));
     step("the network's thought is proved, and every producer took it", &s);
+}
+
+/// Five producers, and an agent that thinks with a brain of 16 products. A stranger finds one with eight that does the same, and the agent, whose key nobody has, pays for it out of its own money and
+/// answers the next letter with it.
+#[test]
+fn an_agent_pays_a_stranger_for_a_cheaper_brain() {
+    on_a_nodes_stack(the_agent_pays_for_its_brain);
+}
+
+fn the_agent_pays_for_its_brain() {
+    use panzk_zkvm::solana_squared::agent::BrainAsks;
+    use panzk_zkvm::solana_squared::bounty_hunter::{Weights, supercompile_slbc_slrn};
+    use solana_squared_node::wire::BrainWire;
+
+    let start = Instant::now();
+    let mut s = Sim::of(194);
+    let step = |what: &str, s: &Sim| println!("{:>6.1?} {:>7} ms: {what}; {} batches", start.elapsed(), s.now, s.blocks().len());
+    let [alice, patron, keeper] = [0, 1, 2].map(user);
+    s.until("deposits are in", 200_000, |s| s.agree() && s.lamports(&patron) == 100 * SOL && s.lamports(&alice) == 100 * SOL);
+
+    let read = |name: &str| std::fs::read(format!("{}/../panzk-zkvm/artifacts/agent_mind/{name}", env!("CARGO_MANIFEST_DIR"))).unwrap();
+    let old = Brain::load(read("quote.slbc"), read("quote.slrn")).unwrap();
+    let wire = |slbc: &[u8], slrn: &[u8]| BrainWire { slbc_hex: hex::encode(slbc), slrn_hex: hex::encode(slrn) };
+    let asks = BrainAsks { reward: 1_000_000, weights: Weights::default() };
+    let terms = Terms {
+        least: FEE, reserve: SOL, epoch_cap: SOL / 2, epoch_slots: 1_000, bounty: FEE, room: 8, words: 16, lapse: 1_000, delay: 100, asset_caps: vec![], soon_vks: vec![], asks: Some(asks),
+    };
+    let mind = Mind::Vk(old.digest());
+    let a = Known { key: home(&terms, &mind, 0), terms: terms.clone() };
+    act(&mut s, 0, "an agent with a brain of its own", |_| MempoolAction::AgentCreate {
+        terms_hex: hex::encode(terms.to_bytes()), mind_hex: hex::encode(mind.to_bytes()), number: 0, brain: Some(wire(old.parts().0, old.parts().1)),
+    });
+    act(&mut s, 1, "its first money", |s| {
+        let from = wide(&key_of(&address(&patron)));
+        a.with(s, &patron, AgentAct::Fund { lamports: 2 * SOL }, &Move::Fund { from, lamports: 2 * SOL }, -(2 * SOL as i64), 1)
+    });
+
+    // Alice sells two lots, 300 and 500 at 40 lamports. A keeper proves what the agent thinks of it, and the agent owes her 32,000.
+    let answers = |s: &mut Sim, number: u64| {
+        act(s, 2, "a quote", |s| a.mail(s, &alice, &[5, 300, 500, 40], number));
+        act(s, 3, "the cut", |_| a.alone(AgentAct::Cut, number + 1));
+        let slot = a.now(s).cut.expect("a cut").slot;
+        s.until("the draw", 120_000, |s| s.agree() && s.producer(0).head().unwrap().ledger.slot > slot);
+        act(s, 4, "the episode", |s| a.crank(s, &keeper, FEE, number + 2));
+        let now = a.now(s);
+        let last = now.dues.last().unwrap();
+        assert_eq!((last.to, last.lamports), (wide(&key_of(&address(&alice))), 32_000));
+    };
+    answers(&mut s, 10);
+    step("the agent answered with its first brain", &s);
+
+    // The stranger has the brain from the chain.
+    let (finder, thief) = ([0x99; 32], [0x98; 32]);
+    s.l1.airdrop(&finder, 10_000_000).unwrap();
+    let (slbc, slrn) = old.parts();
+    let up = supercompile_slbc_slrn(slbc, slrn, &asks.weights).unwrap().expect("one product for two");
+    assert_eq!((up.before.mul_rows, up.after.mul_rows), (16, 8));
+    let prize = u64::try_from((up.before.weigh(&asks.weights) - up.after.weigh(&asks.weights)) * u128::from(asks.reward)).unwrap();
+    let offer = |finder: &[u8; 32], least: u64| {
+        let certificate_hex = hex::encode(up.certificate(slbc, slrn, &[0x99; 32]));
+        AgentAct::Improve { brain: wire(&up.slbc, &up.slrn), certificate_hex, finder_hex: hex::encode(finder), least }
+    };
+    for (what, why) in [(offer(&thief, 0), "another finder"), (offer(&finder, prize + 1), "can pay")] {
+        let id = s.ask(PeerId::Producer(1), RpcRequest::SubmitAction { action: a.alone(what, 20) });
+        s.until("an answer", 60_000, |s| s.replies.contains_key(&id));
+        assert!(s.replies[&id].as_ref().unwrap_err().contains(why), "{:?}", s.replies[&id]);
+    }
+    let was = a.now(&s);
+    act(&mut s, 1, "the better brain", |_| a.alone(offer(&finder, prize), 21));
+    let now = a.now(&s);
+    let new = Brain::load(up.slbc.clone(), up.slrn.clone()).unwrap();
+    assert_eq!((&now.mind, now.treasury, now.spent), (&Mind::Vk(new.digest()), was.treasury - prize, was.spent + prize));
+    assert!(now.treasury >= terms.reserve);
+    step(&format!("a stranger put in a brain of {} products for {}, and has {prize} lamports", up.after.mul_rows, up.before.mul_rows), &s);
+
+    // Whoever asks for the prize again finds the brain in force already.
+    let id = s.ask(PeerId::Producer(3), RpcRequest::SubmitAction { action: a.alone(offer(&finder, 0), 22) });
+    s.until("an answer", 60_000, |s| s.replies.contains_key(&id));
+    assert!(s.replies[&id].as_ref().unwrap_err().contains("other circuits"));
+    answers(&mut s, 30);
+    assert_eq!((a.now(&s).mind, a.now(&s).episode), (Mind::Vk(new.digest()), 2));
+    step("the agent answered with the better one", &s);
+    let v = s.producer(0).head().unwrap().ledger.get(&a.key).unwrap().as_vk().unwrap().clone();
+    assert_eq!(net(&v.port, NATIVE) as u128, a.now(&s).held());
+    let seq = s.blocks().len() as u64;
+    s.until("all of it on L1", 200_000, |s| s.settled() >= seq);
+    // Anybody claims it for the finder, with what the served batches say that they pay.
+    let light = PeerId::LightClient(0);
+    let mut served = BTreeMap::new();
+    for n in 0..s.settled() {
+        // The light client has a batch some time after the producers do.
+        let v = (0..200)
+            .find_map(|_| {
+                let id = s.ask(light, RpcRequest::GetBatch { seq: n });
+                s.until("an answer", 60_000, |s| s.replies.contains_key(&id));
+                let v = s.replies[&id].clone().ok();
+                if v.is_none() {
+                    let later = s.now + 200;
+                    s.until("some time later", 60_000, |s| s.now >= later);
+                }
+                v
+            })
+            .expect("a served batch");
+        let bytes = |k: &str| hex::decode(v[k].as_str().unwrap()).unwrap();
+        served.insert(n, (read_header(&bytes("header_hex")).unwrap(), flows_of(&bytes("data_hex")).unwrap().1));
+    }
+    let paying: Vec<u64> = served.iter().filter(|(_, b)| !b.1.is_empty()).map(|(n, _)| *n).collect();
+    assert_eq!((paying.len(), served[&paying[0]].1.iter().map(|e| (e.recipient, e.lamports())).collect::<Vec<_>>()), (1, vec![(finder, prize)]));
+    let all = s.l1.settled_with(paying[0], |n| Ok(served[&n].clone())).unwrap().expect("a payment that waits");
+    s.l1.execute_action(&L1Action::ClaimExit { first: all.first, index: all.own.start, exits: all.exits }).unwrap();
+    assert_eq!(s.l1.balance(&finder).unwrap(), 10_000_000 + prize, "the finder has the prize on L1");
+    assert_eq!(s.l1.balance(&thief).unwrap(), 0);
 }

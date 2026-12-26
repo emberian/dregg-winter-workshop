@@ -16,6 +16,9 @@
 //! * [`Move::Collect`]: a payment that an episode decided on leaves: to an account here whose holder signs for it, to an address on L1, or with a letter to another agent.
 //!   One that nobody collects goes back ([`Move::Lapse`]).
 //! * [`Move::Adopt`]: the mind that an episode chose is put in, some slots after.
+//! * [`Move::Improve`]: anybody puts a cheaper brain in, whose circuit takes the same public words, and is paid for it out of the agent's own money (Lean `AutonomousBountyLoop.Upgrades`).
+//!   The agent's terms say what a unit of weight is worth ([`BrainAsks`]). The prize is a spending like any other: it is in the epoch's cap and leaves the reserve. It goes to an address on
+//!   L1 that the certificate names. Nobody decides anything: such a brain thinks what the one before it would have thought, so it is in force at once.
 //! * [`Move::FundVec`], [`Move::CollectAsset`], [`Move::LapseAsset`]: the same for the assets other than lamports that the terms name ([`AssetCap`]), each with a
 //!   reserve and an epoch's cap of its own. An [`Act::PayVec`] is done in full or not at all.
 //!
@@ -33,7 +36,10 @@ use std::sync::Arc;
 use dsig_solana_wire::ledger_run::Crossing;
 
 use super::basket_market::Store;
+use super::bounty_hunter::Weights;
+use super::step::claims::key_of;
 use super::step::{LIMIT, Root, home_of, narrow, short, tx_of, wide};
+use super::word_ratchet;
 use super::{Asset, Delta, Digest, Key, LegStatement, NATIVE};
 use crate::bushel_host::digest50;
 use crate::residual_membrane::{MembraneExpr, ResidualCircuitVk, WordLcnfBinOp, WordLcnfShiftOp};
@@ -115,6 +121,16 @@ pub struct Terms {
     pub asset_caps: Vec<AssetCap>,
     /// The keys under which the agent promises ([`residual_mosaic_vk_digest`]).
     pub soon_vks: Vec<Digest>,
+    /// What it pays for a cheaper brain, if it pays for one.
+    pub asks: Option<BrainAsks>,
+}
+
+/// What an agent pays for a brain that takes the same public words for less (Lean `AutonomousBountyLoop.Asks`). How many of those words are the prompt's is the same for every brain.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BrainAsks {
+    /// Lamports for each unit of weight saved.
+    pub reward: u64,
+    pub weights: Weights,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -281,6 +297,25 @@ pub enum Move {
     FundVec { from: Key, deltas: Vec<(Asset, u64)> },
     CollectAsset { place: u64 },
     LapseAsset { place: u64 },
+    /// `brain` is in force from now on, and `prize` lamports leave to `finder`'s address on L1. `certificate` is of the two brains and of `finder` ([`word_ratchet::improvement`]).
+    Improve { brain: Parts, certificate: Receipt, finder: [u8; 32], prize: u64 },
+}
+
+/// A brain by its circuit and its run order ([`Brain::load`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Parts {
+    pub slbc: Receipt,
+    pub slrn: Receipt,
+}
+
+impl Parts {
+    pub fn of(slbc: &[u8], slrn: &[u8]) -> Self {
+        Parts { slbc: Receipt(slbc.to_vec()), slrn: Receipt(slrn.to_vec()) }
+    }
+
+    pub fn load(&self) -> Result<Brain, String> {
+        Brain::load(self.slbc.0.clone(), self.slrn.0.clone())
+    }
 }
 
 /// Bytes as they are.
@@ -468,7 +503,10 @@ macro_rules! bytes {
 bytes!(struct AssetCap { asset, reserve, epoch_cap });
 bytes!(struct AssetVault { asset, treasury, spent });
 bytes!(struct AssetDue { to, deltas, last });
-bytes!(struct Terms { least, reserve, epoch_cap, epoch_slots, bounty, room, words, lapse, delay, asset_caps, soon_vks });
+bytes!(struct Weights { mul, and, shifted, shout });
+bytes!(struct BrainAsks { reward, weights });
+bytes!(struct Parts { slbc, slrn });
+bytes!(struct Terms { least, reserve, epoch_cap, epoch_slots, bounty, room, words, lapse, delay, asset_caps, soon_vks, asks });
 bytes!(struct Letter { sender, words, fee });
 bytes!(enum Way { 0 => Here, 1 => Above, 2 => Letter(words), 3 => Call(ask) });
 bytes!(struct Ask { episode, place });
@@ -490,7 +528,8 @@ bytes!(struct Rule { tag, odds, times, does });
 bytes!(struct Agent { mind, memory, episode, inbox, cut, treasury, epoch, spent, wake_at, dues, next, asset_vaults, asset_dues });
 bytes!(enum Move {
     0 => Mail(l), 1 => Fund { from, lamports }, 2 => Cut, 3 => Crank { keeper, shown }, 4 => Collect { place }, 5 => Lapse { place }, 6 => Adopt(m), 7 => Pass,
-    8 => Fulfil { keeper, receipt }, 9 => FundVec { from, deltas }, 10 => CollectAsset { place }, 11 => LapseAsset { place }
+    8 => Fulfil { keeper, receipt }, 9 => FundVec { from, deltas }, 10 => CollectAsset { place }, 11 => LapseAsset { place },
+    12 => Improve { brain, certificate, finder, prize }
 });
 
 impl Bytes for Mind {
@@ -665,6 +704,8 @@ pub trait Outside {
     fn draw(&self, slot: u64) -> Option<Digest>;
     /// Whether `shown` is what the brain with this key gives on a prompt's words.
     fn verify(&self, brain: &Digest, given: &[u64], shown: &Shown) -> Result<(), String>;
+    /// The brain with this key, if the receiver has it.
+    fn brain(&self, key: &Digest) -> Option<&Brain>;
     /// What a receipt says, if it is one of a call that the agent at `me` asked for.
     fn answered(&self, me: &Key, receipt: &[u8]) -> Result<Answer, String>;
 }
@@ -689,6 +730,10 @@ impl Outside for Host {
 
     fn verify(&self, brain: &Digest, given: &[u64], shown: &Shown) -> Result<(), String> {
         self.brain(brain).ok_or("a brain that this receiver does not know")?.verify(given, shown)
+    }
+
+    fn brain(&self, key: &Digest) -> Option<&Brain> {
+        Host::brain(self, key).map(|b| &**b)
     }
 
     fn answered(&self, me: &Key, receipt: &[u8]) -> Result<Answer, String> {
@@ -893,6 +938,7 @@ impl Terms {
             && self.asset_caps.len() <= MOST_ASSET_CAPS
             && self.asset_caps.iter().all(|c| c.asset != NATIVE)
             && self.soon_vks.len() <= MOST_SOON_VKS
+            && self.asks.is_none_or(|a| a.reward < LIMIT && a.weights.mul | a.weights.and | a.weights.shifted | a.weights.shout != 0)
     }
 
     /// The cap of an epoch and the reserve of an asset. Of one that the terms do not name, nothing is spent (Lean `Terms.boundsAt`).
@@ -989,6 +1035,20 @@ impl Agent {
         };
         s.cut = Some(Cut { slot, letters, woke, reward, budget: s.treasury, places, asset_spent, asset_budgets, asset_places });
         Ok(s)
+    }
+
+    /// What an improvement in `slot` can be paid: what the epoch's cap leaves, and what is over the reserve (Lean `spare`).
+    pub fn spare(&self, t: &Terms, slot: u64) -> u64 {
+        t.epoch_cap.saturating_sub(self.used(t, slot)).min(self.treasury.saturating_sub(t.reserve))
+    }
+
+    /// What `parts` earns whoever `certificate` names, if it is a brain like the one in force for less weight (Lean `Claim.Holds`, `fee`).
+    pub fn prize(&self, t: &Terms, slot: u64, out: &dyn Outside, parts: &Parts, certificate: &[u8], finder: &[u8; 32]) -> Result<u64, String> {
+        let asks = t.asks.ok_or("this agent pays for no cheaper brain")?;
+        let Mind::Vk(key) = &self.mind else { return Err("the agent's mind is no brain".into()) };
+        let old = out.brain(key).ok_or("a brain that this receiver does not know")?;
+        let [was, is] = word_ratchet::improvement(old.parts(), (&parts.slbc.0, &parts.slrn.0), certificate, finder, &asks.weights, brain::GIVEN)?;
+        Ok(u64::try_from((was - is).saturating_mul(asks.reward.into())).unwrap_or(u64::MAX).min(self.spare(t, slot)))
     }
 
     /// The seed of the episode of `cut`. It is of the cut and the draw alone.
@@ -1182,6 +1242,25 @@ impl Agent {
                 fund_vaults(&mut s.asset_vaults, &d.deltas)?;
                 0
             }
+            Move::Improve { brain, certificate, finder, prize } => {
+                // The seed of an episode under way is of the mind that it was cut for.
+                if self.cut.is_some() {
+                    return Err("an episode is under way".into());
+                }
+                let due = self.prize(t, slot, out, brain, &certificate.0, finder)?;
+                if *prize != due {
+                    return Err(format!("this improvement earns {due} lamports now"));
+                }
+                if due > 0 && dww_agent_spend(self.used(t, slot), due, t.epoch_cap, self.treasury, t.reserve) != 0 {
+                    return Err("more than the agent may spend".into());
+                }
+                if slot / t.epoch_slots != self.epoch {
+                    s.asset_vaults.iter_mut().for_each(|v| v.spent = 0);
+                }
+                (s.epoch, s.spent, s.treasury) = (slot / t.epoch_slots, self.used(t, slot) + due, self.treasury - due);
+                s.mind = Mind::Vk(brain.load()?.digest());
+                -i128::from(due)
+            }
         };
         Ok((s, gain, made))
     }
@@ -1234,6 +1313,10 @@ impl Move {
             Move::Mail(l) => of(vec![l.sender, *me]),
             Move::Fund { from, .. } | Move::FundVec { from, .. } => of(vec![*from, *me]),
             Move::Cut | Move::Pass | Move::Lapse { .. } | Move::LapseAsset { .. } | Move::Adopt(_) => of(vec![*me]),
+            Move::Improve { finder, prize, .. } => {
+                let exits = if *prize > 0 { vec![Crossing::value(key_of(finder), *prize)] } else { vec![] };
+                Asks { exits, ..of(vec![*me]) }
+            }
             Move::CollectAsset { place } => {
                 let d = usize::try_from(*place).ok().and_then(|i| before.asset_dues.get(i)).ok_or("no payment at this place")?;
                 Asks { salt: salt(me, &[&bytes_of(self)[..], &bytes_of(d)].concat(), number), exits: vec![], touched: vec![*me, d.to] }

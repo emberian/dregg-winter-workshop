@@ -10,14 +10,14 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use clap::Subcommand;
-use panzk_zkvm::solana_squared::agent::brain::letter;
+use panzk_zkvm::solana_squared::agent::brain::{GIVEN, letter};
 use panzk_zkvm::solana_squared::agent::call::{Call, context};
 use panzk_zkvm::residual_membrane::{BushelMembraneSpec, canonical_dark_fba_clearing_spec, canonical_vault_caveat_spec, capture_membrane};
-use panzk_zkvm::solana_squared::agent::{Act, Agent, Amount, Ask, AssetCap, AssetVault, Brain, Does, Due, Letter, Mind, Move, Receipt, Rule, Terms, Way, Whom, residual_mosaic_vk_digest};
+use panzk_zkvm::solana_squared::agent::{Act, Agent, Amount, Ask, AssetCap, AssetVault, Brain, BrainAsks, Does, Due, Letter, Mind, Move, Receipt, Rule, Terms, Way, Whom, residual_mosaic_vk_digest};
 use panzk_zkvm::solana_squared::step::claims::{Claim, key_of};
 use panzk_zkvm::solana_squared::step::{LIMIT, Moves, Root, home_of, narrow, short, wide};
 use panzk_zkvm::solana_squared::{Account, Asset, Digest, NATIVE, VkAccount, net};
@@ -73,7 +73,7 @@ pub fn shown(k: &Root, a: &AgentKept, slot: u64) -> Value {
         "least_fee": dec(t.least), "epoch": dec(slot / t.epoch_slots), "epoch_slots": dec(t.epoch_slots), "spent_epoch": dec(s.epoch), "room": t.room, "words": t.words, "lapse": dec(t.lapse),
         "bounty": dec(t.bounty), "terms": hex::encode(t.digest()), "held": s.held().to_string(), "inbox": letters(&s.inbox), "dues": dues.collect::<Vec<_>>(), "next": next,
         "asset_treasury": assets.collect::<Vec<_>>(), "asset_dues": asset_dues.collect::<Vec<_>>(), "soon_ports": ports.collect::<Vec<_>>(),
-        "wake_at": s.wake_at.map(dec),
+        "wake_at": s.wake_at.map(dec), "pays_for_brains": t.asks.map(|a| json!({ "reward": dec(a.reward), "now": dec(s.spare(t, slot)) })),
         "cut": s.cut.as_ref().map(|c| json!({ "slot": dec(c.slot), "letters": letters(&c.letters), "reward": dec(c.reward), "woke": c.woke })),
         "last": a.last.as_ref().map(|e| json!({
             "episode": dec(e.number), "letters": letters(&e.letters), "reward": dec(e.reward), "woke": e.woke, "proof_bytes": e.proof, "places": e.places, "seed": hex::encode(e.outcome.seed),
@@ -92,6 +92,19 @@ fn promise(p: &SoonPortHeader) -> Value {
         "id": p.soon_id.to_string(), "mode": if p.mode == PipelineMode::Arg { "arg" } else { "callee" }, "key": hex::encode(p.constraint_book_vk), "name": port_name(&p.constraint_book_vk),
         "from_era": p.open_era.to_string(), "to_era": p.expiry_era.to_string(), "header": p.payload_words().map(|w| format!("{w:016x}")).concat(),
     })
+}
+
+/// The brain that an agent pays to have cheaper, as [`crate::bounty_hunter_service`] reads it, where the next batch is the ledger's slot `slot`.
+pub fn brain_offered(k: &Root, a: &AgentKept, brains: &BTreeMap<Digest, Arc<Brain>>, slot: u64) -> Option<Value> {
+    let (asks, Mind::Vk(key)) = (a.terms.asks?, &a.agent.mind) else { return None };
+    let dec = |n: u64| n.to_string();
+    let (slbc, slrn) = brains.get(key).or_else(|| Some(Brain::letters()).filter(|b| b.digest() == *key))?.parts();
+    let w = asks.weights;
+    Some(json!({
+        "kind": "agent", "address": hex::encode(address_of(k)), "slbc": hex::encode(slbc), "slrn": hex::encode(slrn), "given": dec(GIVEN as u64),
+        "weights": { "mul": dec(w.mul), "and": dec(w.and), "shifted": dec(w.shifted), "shout": dec(w.shout) },
+        "reward": dec(asks.reward), "bounty": dec(a.agent.spare(&a.terms, slot)),
+    }))
 }
 
 /// A brain that the network has, by its key: whoever reads it can load it and compare its digest ([`Brain::load`], [`Brain::digest`]).
@@ -221,7 +234,7 @@ impl GenesisAgentConfig {
         let (epoch_cap, asset_cap) = (part(lamports, cap), part(tokens, cap));
         let terms = Terms {
             least: 5_000, reserve: part(lamports, reserve), epoch_cap, epoch_slots: 1_800, bounty: 5_000, room: 8, words: 16, lapse: 3_600, delay: 1_800,
-            asset_caps: vec![AssetCap { asset, reserve: part(tokens, reserve), epoch_cap: asset_cap }], soon_vks: vec![grant, market, patronage],
+            asset_caps: vec![AssetCap { asset, reserve: part(tokens, reserve), epoch_cap: asset_cap }], soon_vks: vec![grant, market, patronage], asks: None,
         };
         let rule = |tag, does| Rule { tag: Some(tag), odds: 256, times: u64::MAX, does };
         let pay = || Does::Pay { to: Whom::Sender, lamports: Amount::Word(1) };
@@ -349,6 +362,10 @@ pub enum AgentCmd {
         /// A key that it may promise under, as 100 hex digits (`residual_mosaic_vk_digest`), or `grant`, `market` or `patronage`.
         #[arg(long = "promises-under", value_parser = port_key)]
         ports: Vec<Port>,
+        /// Lamports that the agent pays out of its own money for each unit of weight that somebody takes off its brain ([`panzk_zkvm::solana_squared::bounty_hunter::Weights`]). Without
+        /// it, it pays for none.
+        #[arg(long)]
+        brain_reward: Option<u64>,
     },
     /// Give an agent some of an asset that its terms name, or lamports.
     Fund {
@@ -696,9 +713,9 @@ pub fn answers(odds: u64, times: u64) -> Mind {
 
 pub fn run(cmd: AgentCmd) -> Result<(), String> {
     match cmd {
-        AgentCmd::Create { at, least_fee, reserve, epoch_cap, epoch_slots, odds, times, reads, brain, lapse, number, assets, ports } => {
+        AgentCmd::Create { at, least_fee, reserve, epoch_cap, epoch_slots, odds, times, reads, brain, lapse, number, assets, ports, brain_reward } => {
             let soon_vks = ports.iter().map(|p| p.0).collect();
-            let terms = Terms { least: least_fee, reserve, epoch_cap, epoch_slots, bounty: least_fee, room: 8, words: 16, lapse, delay: epoch_slots, asset_caps: assets, soon_vks };
+            let terms = Terms { least: least_fee, reserve, epoch_cap, epoch_slots, bounty: least_fee, room: 8, words: 16, lapse, delay: epoch_slots, asset_caps: assets, soon_vks, asks: brain_reward.map(|reward| BrainAsks { reward, weights: Default::default() }) };
             if !terms.fits() {
                 return Err("terms that no node takes".into());
             }

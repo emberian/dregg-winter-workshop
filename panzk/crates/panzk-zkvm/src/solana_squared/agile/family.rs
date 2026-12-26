@@ -3,7 +3,7 @@
 //! (`direct_admits`, `tree_admits`, `fold_admits`, `chain_to_tree`, `tree_to_chain`, `stay_carries`), the programs between the two of one message
 //! (`chain_tree_equivalent`, `tree_chain_equivalent`), and the verifiers that Lean refutes.
 
-use super::{GUARD, Lands, Move, dig, sign_words};
+use super::{GUARD, Lands, Move, Payee, dig, sign_words};
 use crate::agile_verifier::{Bits, Cell, Code, Fm, Identity, Impl, Mig, Production, Tm, Tms, Translation, Way, root};
 use ed25519_dalek::SigningKey;
 
@@ -243,12 +243,12 @@ pub fn improve(now: &Impl, next: &Impl) -> Option<Move> {
         (a, b) if *a == tree() && *b == chain() => tree_to_chain(),
         _ => return None,
     };
-    Some(Move::Improve { next: Box::new(next.clone()), by: Box::new(by), admits: vec![], same: vec![] })
+    Some(Move::Improve { next: Box::new(next.clone()), by: Box::new(by), admits: vec![], same: vec![], to: Payee::default() })
 }
 
 /// [`improve`] for an account whose state the caller does not have.
 pub fn defer(now: &Impl, next: &Impl) -> Option<Move> {
-    let Move::Improve { next, by, admits, same } = improve(now, next)? else { return None };
+    let Move::Improve { next, by, admits, same, to } = improve(now, next)? else { return None };
     let moves = if next.com == tree().com { to_tree() } else { to_chain() };
-    Some(Move::Defer { next, by, moves, admits, same, carries: vec![] })
+    Some(Move::Defer { next, by, moves, admits, same, carries: vec![], to })
 }

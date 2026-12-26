@@ -82,6 +82,7 @@ pub mod blind_combinatorial;
 pub mod blind_seq;
 pub mod bounty;
 pub mod bounty_hunter;
+pub mod word_ratchet;
 pub mod canonical_markets;
 pub mod certified;
 pub mod clock;

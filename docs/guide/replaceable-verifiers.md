@@ -65,13 +65,16 @@ A history with such deferrals is a history without them (`run'_run`), so the acc
 **Paying in.** Anybody pays into the account's inbox, which is outside the root. A step takes what waits there into the balance. What the ledger has of an asset is what the port reads, what waits, and for lamports the bounty.
 
 ```sh
-solana-squared agile offers  --artifacts <dir> --out offers
+solana-squared agile offers  --artifacts <dir> --finder <account in hex> --out offers
 solana-squared agile create  --network net/network.toml --artifacts <dir> --kept <certificates> --holder-key owner.key --reward 1000 [--committed]
 solana-squared agile fund    --network net/network.toml --address <address> --key payer.seed --lamports 5000000 [--bounty]
 solana-squared agile sweep   --network net/network.toml --address <address> --holder-key owner.key
 solana-squared agile replace --network net/network.toml --address <address> --offers offers --name rounds --holder-key owner.key
 solana-squared agile improve --network net/network.toml --address <address> --offers offers --name tree --key me.seed
 ```
+
+The certificate of an improvement is of its finder: the goal that it proves has the address of `--finder` in it (`PanZk.ZkLean.NamedGoal`), and the leg's transaction pays that address or is refused. So
+`agile improve` takes only `--key` of the finder's account, and a copy of the certificate earns nobody else anything. Whoever has a proof of the equivalence can make a certificate that names themselves.
 
 `agile offers` proves the certificates. They are much larger than those of a floor: by the count of their facts `AdmitsVerifier` of the smallest verifier takes some 50 GB, and `ParetoEquiv` more than 100. Nobody has made one yet, so no network has an account of this kind.
 
@@ -124,6 +127,11 @@ solana-squared hunt-bounties --network net/network.toml --finder "$FINDER_HEX" -
 Omit `--every` for one scan. The hunter looks for funded Word64 programs on `/bounties` and falls back to `/state` on older nodes. It prices each candidate with the listing's weights. The prize in lamports is `min(bounty, reward * (old_weight - new_weight))`. A sponsor can reclaim funds beyond the remaining possible prizes (`refund_leaves_prizes`). The principal stays separate.
 
 A finder earns the prize through an L1 exit. `Offered` means the node confirmed opening the submitted ticket. Check the settled exit for payment. A missing ticket or an unconfirmed opening produces `Failed`. A single scan exits unsuccessfully on a failed handoff. Monitoring mode tries again on the next scan.
+
+The node also takes a `.zolean` certificate of `WordRatchets` (`PanZk.ZkLean.WordRatchetFloor`) in place of the passes, for circuits of sums and products of words. It names the finder in its goal and shows no reason.
+
+**Agents.** An agent made with `agent create --brain-reward <lamports>` pays for a lighter brain itself, out of what its reserve and its epoch's cap leave (`self_paid_ratchet`). `/state` lists it under `brains`, and a
+hunter's sealed offer for its address puts the brain in force and pays the finder on L1 in one transaction. The agent decides nothing: the new brain thinks what the one before it would have.
 
 The certificate binds both programs and the finder. Someone who sees the new program early could reissue the passes under another name. The hunter therefore sends only a sealed envelope. Protection depends on the committee keeping the contents hidden until the batch is fixed (`PanZk.ZkLean.SealedBounty`).
 

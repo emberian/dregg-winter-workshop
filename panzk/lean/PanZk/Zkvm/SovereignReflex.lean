@@ -148,7 +148,10 @@ def AssetVault.bytes (v : AssetVault) : Bytes := w v.asset.toNat ++ w v.treasury
 def AssetDue.bytes (d : AssetDue) : Bytes := key d.to ++ amounts d.deltas ++ w d.last
 
 def Terms.bytes (T : Terms) : Bytes :=
-  [T.least, T.reserve, T.epochCap, T.epochSlots, T.bounty, T.room, T.words, T.lapse, T.delay].flatMap w ++ listed AssetCap.bytes T.assetCaps ++ listed key T.soonVks
+  [T.least, T.reserve, T.epochCap, T.epochSlots, T.bounty, T.room, T.words, T.lapse, T.delay].flatMap w ++ listed AssetCap.bytes T.assetCaps ++ listed key T.soonVks ++
+    match T.asks with
+    | none => w 0
+    | some a => w 1 ++ [a.reward, a.mul, a.and, a.shifted, a.shout].flatMap w
 
 def Letter.bytes (l : Letter) : Bytes := key l.sender ++ listed w l.words ++ w l.fee
 
@@ -273,7 +276,8 @@ def commitments : List Nat :=
   [8710041778485480405, 2014366778518855054, 15420458139529685799, 16000400510432404634, 3411680579036992577, 5710364244368431309, 11045401854353982516,
     14669834958267897874, 8760930509934669470, 1698526884150728137, 9011742768995408440, 7698001577813242839, 3633587634641947753]
 #guard firsts states == commitments
-#guard num ((key terms.digest).take 8) == 4951105666062341421
+#guard num ((key terms.digest).take 8) == 6953253260858767776
+#guard num ((key { terms with asks := some ⟨1000, 16, 4, 1, 8⟩ : Terms }.digest).take 8) == 18323204086381683024
 #guard num ((key gateVk).take 8) == 2088683463576640530
 #guard (futamuraSoonGate policyTables [policyVk] promise, futamuraSoonGate policyTables [policyVk] stranger, futamuraSoonGate [] [policyVk] promise) == (true, false, false)
 

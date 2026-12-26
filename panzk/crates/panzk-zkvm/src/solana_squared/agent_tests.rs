@@ -16,7 +16,7 @@ const ME: u64 = 0xa9e47;
 fn terms() -> Terms {
     Terms {
         least: 5000, reserve: 1_000_000, epoch_cap: 500_000, epoch_slots: 100, bounty: 10_000, room: 8, words: 8, lapse: 50, delay: 20,
-        asset_caps: vec![AssetCap { asset: 7, reserve: 120, epoch_cap: 1000 }], soon_vks: vec![gate_vk()],
+        asset_caps: vec![AssetCap { asset: 7, reserve: 120, epoch_cap: 1000 }], soon_vks: vec![gate_vk()], asks: None,
     }
 }
 
@@ -96,6 +96,10 @@ impl Outside for Kat {
         if *brain == key(BRAIN) && shown.proof == [1] { Ok(()) } else { Err("not a proof".into()) }
     }
 
+    fn brain(&self, _: &Digest) -> Option<&Brain> {
+        None
+    }
+
     fn answered(&self, _: &Key, receipt: &[u8]) -> Result<Answer, String> {
         (self.1)(receipt).ok_or("not a receipt".into())
     }
@@ -152,7 +156,9 @@ fn an_agent_does_what_lean_says() {
         14669834958267897874, 8760930509934669470, 1698526884150728137, 9011742768995408440, 7698001577813242839, 3633587634641947753,
     ]);
     assert_eq!((s.held(), s.treasury, &s.memory[..], s.spent, &s.mind), (2_920_001, 2_520_001, &[1, 1, 1, 1][..], 486_000, &later()));
-    assert_eq!(first(terms().digest()), 4951105666062341421);
+    assert_eq!(first(terms().digest()), 6953253260858767776);
+    let pays = Terms { asks: Some(BrainAsks { reward: 1_000, weights: Weights { mul: 16, and: 4, shifted: 1, shout: 8 } }), ..terms() };
+    assert_eq!(first(pays.digest()), 18323204086381683024);
     assert_eq!(first(gate_vk()), 2088683463576640530);
 }
 
@@ -722,4 +728,95 @@ fn a_notarized_call_answers_the_offer_it_was_made_for() {
     let mut words = a.words;
     words.truncate(8);
     assert_eq!(s.inbox, vec![Letter { sender: call.digest(), words, fee: 5000 }; 2]);
+}
+
+/// Lean `Quote.region`: it pays the sender of `[5, a, b, p]` `a * p + b * p`.
+fn quotes() -> Arc<Brain> {
+    let (c, r) = (include_bytes!("../../artifacts/agent_mind/quote.slbc"), include_bytes!("../../artifacts/agent_mind/quote.slrn"));
+    Arc::new(Brain::load(c.to_vec(), r.to_vec()).unwrap())
+}
+
+/// Lean `self_paid_ratchet`: an agent with nobody's key pays whoever finds its brain with fewer products, out of what its terms let it spend, and thinks with that one from then on.
+#[test]
+fn an_agent_pays_a_stranger_for_a_cheaper_brain_and_thinks_with_it() {
+    use super::super::bounty_hunter::supercompile_slbc_slrn;
+
+    let (me, old, finder) = (key(ME), quotes(), [9u8; 32]);
+    let asks = BrainAsks { reward: 1_000, weights: Weights::default() };
+    let t = Terms { words: 16, asks: Some(asks), ..terms() };
+    assert!(t.fits() && Terms::from_bytes(&t.to_bytes()) == Some(t.clone()));
+    assert!(!Terms { asks: Some(BrainAsks { reward: 1, weights: Weights { mul: 0, and: 0, shifted: 0, shout: 0 } }), ..t.clone() }.fits(), "weights by which nothing is lighter");
+    let mut host = Host { draws: draws().0, brains: [(old.digest(), old.clone())].into() };
+    let does = |s: &Agent, slot, host: &Host, m: &Move| s.step(&t, &me, slot, host, m);
+    let quote = mail(ALICE, &[5, 300, 500, 40], 5000);
+    let episode = |s: &Agent, at: u64, host: &Host| {
+        let s = does(s, at, host, &quote).unwrap().0;
+        let s = does(&s, at, host, &Move::Cut).unwrap().0;
+        let shown = s.prove(&t, &me, at + 2, host).unwrap();
+        (does(&s, at + 2, host, &Move::Crank { keeper: KEEPER, shown: shown.clone() }).unwrap().0, shown.unwrap(), s)
+    };
+
+    // It answers a quote with 16 products, two for each letter that it could have read.
+    let s = Agent { treasury: 1_100_000, ..Agent::new(Mind::Vk(old.digest())) };
+    let (s, thought, _) = episode(&s, 3, &host);
+    assert_eq!((s.dues[0].to, s.dues[0].lamports, s.treasury), (key(ALICE), 32_000, 1_068_000));
+
+    // A stranger looks for a better one. The certificate is of the two brains and of who found it.
+    let up = supercompile_slbc_slrn(old.parts().0, old.parts().1, &asks.weights).unwrap().expect("one product for two");
+    assert_eq!((up.before.mul_rows, up.after.mul_rows), (16, 8));
+    let certificate = up.certificate(old.parts().0, old.parts().1, &finder);
+    let better = Parts::of(&up.slbc, &up.slrn);
+    let saved = up.before.weigh(&asks.weights) - up.after.weigh(&asks.weights);
+    let improve = |finder, prize| Move::Improve { brain: better.clone(), certificate: Receipt(certificate.clone()), finder, prize };
+    // What is over the reserve is all that there is to pay with, and it is less than what the improvement is worth.
+    let prize = s.prize(&t, 7, &host, &better, &certificate, &finder).unwrap();
+    assert_eq!((prize, saved > 68), (68_000, true));
+    let (after, gain) = does(&s, 7, &host, &improve(finder, prize)).unwrap();
+    let new = better.load().unwrap();
+    assert_eq!((gain, after.treasury, after.spent), (-68_000, t.reserve, s.spent + 68_000));
+    assert_eq!(after.mind, Mind::Vk(new.digest()));
+    assert_eq!(after.held(), (i128::try_from(s.held()).unwrap() + gain) as u128);
+
+    // Nobody else has it by the same certificate, nobody has more or less than it earns, and an account that has it does not pay for it again.
+    assert!(does(&s, 7, &host, &improve([8; 32], prize)).unwrap_err().contains("another finder"));
+    for n in [prize - 1, prize + 1, 0] {
+        assert!(does(&s, 7, &host, &improve(finder, n)).unwrap_err().contains("earns 68000"));
+    }
+    host.brains.insert(new.digest(), Arc::new(new));
+    assert!(does(&after, 8, &host, &improve(finder, 0)).unwrap_err().contains("other circuits"));
+    // A rich one pays for each unit saved, within the epoch's cap, whose count begins anew with the epoch.
+    let rich = Agent { treasury: 9_000_000, ..s.clone() };
+    let earns = |s: &Agent, slot, reward| s.prize(&Terms { asks: Some(BrainAsks { reward, ..asks }), ..t.clone() }, slot, &host, &better, &certificate, &finder).unwrap();
+    assert_eq!(u128::from(earns(&rich, 7, 1_000)), saved * 1_000);
+    assert_eq!((earns(&rich, 7, 1 << 40), earns(&rich, 107, 1 << 40)), (t.epoch_cap - s.spent, t.epoch_cap));
+    // An agent that pays for none, or whose mind is no brain, takes none. Nor is a brain changed under an episode.
+    assert!(s.step(&Terms { asks: None, ..t.clone() }, &me, 7, &host, &improve(finder, prize)).is_err());
+    assert!(does(&Agent { mind: later(), ..s.clone() }, 7, &host, &improve(finder, prize)).unwrap_err().contains("no brain"));
+    let busy = does(&does(&s, 7, &host, &quote).unwrap().0, 7, &host, &Move::Cut).unwrap().0;
+    assert!(does(&busy, 8, &host, &improve(finder, prize)).unwrap_err().contains("under way"));
+
+    // The leg pays an address on L1, and it is the finder's.
+    let number = 4;
+    let leg = |finder| -> (AgentLeg, LegStatement) {
+        let action = improve(finder, prize);
+        let st = LegStatement {
+            tx: wide(&action.asks(&me, &s, number).unwrap().tx()), key: me, nonce: 4, slot: 7, before: s.commitment(), after: after.commitment(),
+            deltas: vec![Delta { asset: NATIVE, delta: -(prize as i64) }],
+        };
+        (AgentLeg { terms: t.clone(), before: s.clone(), action, number, receiver: None }, st)
+    };
+    let (l, st) = leg(finder);
+    assert_eq!(l.action.asks(&me, &s, number).unwrap().exits, [Crossing::value(key_of(&finder), prize)]);
+    let l = AgentLeg::from_bytes(&l.to_bytes()).unwrap();
+    l.check(&|d| *d, &host, &st).unwrap();
+    assert!(l.check(&|d| *d, &host, &LegStatement { tx: leg([8; 32]).1.tx, ..st.clone() }).unwrap_err().contains("another transaction"));
+    assert!(leg([8; 32]).0.check(&|d| *d, &host, &st).is_err());
+
+    // With the better brain it answers the next letter as the first would have, and a proof under the first is none under this one.
+    let fed = does(&after, 10, &host, &Move::Fund { from: key(ALICE), lamports: 900_000 }).unwrap().0;
+    let (next, again, cut) = episode(&fed, 20, &host);
+    assert_eq!((next.dues[1].to, next.dues[1].lamports), (key(ALICE), 32_000));
+    assert_eq!(again.words[2..], thought.words[2..]);
+    let under_old = Agent { mind: Mind::Vk(old.digest()), ..cut.clone() }.prove(&t, &me, 22, &host).unwrap();
+    assert!(does(&cut, 22, &host, &Move::Crank { keeper: KEEPER, shown: under_old }).is_err());
 }

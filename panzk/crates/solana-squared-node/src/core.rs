@@ -1653,6 +1653,7 @@ impl Common {
             "flowReserve": s.notes.as_ref().map(|n| n.reserve().map(dec)), "ledgerFees": dec(s.ledger.fees),
             "batches": dec(s.seq), "slot": dec(s.ledger.slot), "commitment": hex::encode(s.ledger.commitment()),
             "light": self.view().and_then(|v| v.package(self.walk(v.header.epoch)).ok()).map_or(String::new(), hex::encode), "of": of,
+            "brains": s.agents.iter().filter_map(|(k, a)| crate::agent::brain_offered(k, a, &s.brains, s.ledger.slot + 1)).collect::<Vec<_>>(),
             "agents": s.agents.iter().map(|(k, a)| crate::agent::shown(k, a, s.ledger.slot + 1)).collect::<Vec<_>>(),
             "pool": self.env.pool.as_ref().zip(s.pool).map(|(k, p)| json!({ "lamports": dec(p.lamports), "tokens": dec(p.tokens), "fees": dec(p.fees), "withheld": dec(p.withheld), "feeParts": dec(k.amm.terms.fee.parts) })),
             // The pool that takes orders signed with one-time keys: its account, which an order names, and its reserves.
@@ -1668,7 +1669,7 @@ impl Common {
 
     /// Whether an identity would take a verifier on a certificate, and what of the statement holds. With the programs of an improvement and their certificate,
     /// whether the account would take it from anybody.
-    fn judge_verifier(&mut self, address: Option<&str>, verifier_hex: &str, cert: &str, over: Option<(&str, &str)>) -> Result<Value, String> {
+    fn judge_verifier(&mut self, address: Option<&str>, verifier_hex: &str, cert: &str, over: Option<[&str; 3]>) -> Result<Value, String> {
         let (terms, now) = match address {
             Some(a) => {
                 let key = panzk_zkvm::solana_squared::step::claims::key_of(&decode_hex_exact("address_hex", a)?);
@@ -1677,12 +1678,12 @@ impl Common {
             }
             None => (agile::Terms::new(agile::wallet(), vec![0, 1], agile::Store::Opened, 0, self.env.verifier_statements()?, [0; 50], 0).ok_or("a wallet")?, agile::chain()),
         };
-        let over = over.map(|(by, same)| -> Result<_, String> {
-            Ok((agile::translation_of(&crate::book::unhex("the programs", by)?).ok_or("not the programs of an improvement")?, crate::book::unhex("a certificate", same)?))
+        let over = over.map(|[by, finder, same]| -> Result<_, String> {
+            Ok((decode_hex_exact::<32>("the finder", finder)?, agile::translation_of(&crate::book::unhex("the programs", by)?).ok_or("not the programs of an improvement")?, crate::book::unhex("a certificate", same)?))
         });
         let over = over.transpose()?;
         let by = agile::impl_of(&crate::book::unhex("a verifier", verifier_hex)?).filter(agile::writable).ok_or("not a verifier")?;
-        let (asked, not) = self.env.judge_verifier(&terms, &by, &crate::book::unhex("a certificate", cert)?, over.as_ref().map(|(by, same)| (&now, by, &same[..])))?;
+        let (asked, not) = self.env.judge_verifier(&terms, &by, &crate::book::unhex("a certificate", cert)?, over.as_ref().map(|(finder, by, same)| (&now, by, finder, &same[..])))?;
         let asked: Vec<Value> = asked.iter().map(|o| json!({ "name": o.name, "holds": o.holds, "shown": o.shown })).collect();
         Ok(json!({ "taken": not.is_none(), "why": not, "asked": asked, "verifier": verifier(&by) }))
     }
@@ -2282,7 +2283,7 @@ impl NodeCore {
             RpcRequest::GetCertifiedAccount { number, account_key } => c.certified_account(number, &account_key),
             RpcRequest::GetPoolBuckets { from, to } => c.buckets(from, to),
             RpcRequest::JudgeVerifier { address_hex, verifier_hex, zolean_cert_hex, over } => {
-                c.judge_verifier(address_hex.as_deref(), &verifier_hex, &zolean_cert_hex, over.as_ref().map(|o| (&o.0[..], &o.1[..])))
+                c.judge_verifier(address_hex.as_deref(), &verifier_hex, &zolean_cert_hex, over.as_ref().map(|o| o.each_ref().map(String::as_str)))
             }
             RpcRequest::JudgeImprovement { address_hex, next_circuit_code_hex, zolean_cert_hex } => c.judge(&address_hex, &next_circuit_code_hex, &zolean_cert_hex),
             RpcRequest::SubmitAction { action } => match &mut self.of {

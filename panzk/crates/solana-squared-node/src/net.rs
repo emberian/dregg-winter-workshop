@@ -843,6 +843,9 @@ struct VerifierRequest {
     certificate: String,
     #[serde(default)]
     programs: Option<String>,
+    /// Whom the certificate `same` names.
+    #[serde(default)]
+    finder: String,
     #[serde(default)]
     same: String,
 }
@@ -1811,7 +1814,7 @@ impl Server {
             "/renew" => self.act(path, body, |b| admitted(b, |b| parse(b).map(renew_action))).await,
             "/consolidate" => self.act(path, body, |b| admitted(b, |b| parse(b).map(consolidate_action))).await,
             "/verifier/check" => match parse::<VerifierRequest>(&body) {
-                Ok(r) => self.asked(RpcRequest::JudgeVerifier { address_hex: r.address, verifier_hex: r.verifier, zolean_cert_hex: r.certificate, over: r.programs.map(|p| (p, r.same)) }).await,
+                Ok(r) => self.asked(RpcRequest::JudgeVerifier { address_hex: r.address, verifier_hex: r.verifier, zolean_cert_hex: r.certificate, over: r.programs.map(|p| [p, r.finder, r.same]) }).await,
                 Err(e) => bad(e),
             },
             "/improve/check" => match parse::<JudgeRequest>(&body) {

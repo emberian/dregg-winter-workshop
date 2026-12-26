@@ -232,6 +232,7 @@ pub fn demo_agent_terms(lamports: u64) -> Terms {
         delay: 1_800,
         asset_caps: vec![],
         soon_vks: vec![],
+        asks: None,
     }
 }
 

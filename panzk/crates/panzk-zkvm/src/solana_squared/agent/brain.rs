@@ -25,7 +25,7 @@ const MEMORY: usize = 8;
 const ACTS: usize = 8;
 const ACT: usize = 10;
 /// Words of a prompt and of a thought (Lean `inCount`, `readThought`).
-const GIVEN: usize = 24 + LETTERS * (9 + WORDS);
+pub const GIVEN: usize = 24 + LETTERS * (9 + WORDS);
 const GIVES: usize = 1 + MEMORY + ACTS * ACT;
 /// Bytes of a brain's circuit and of its run order, at most.
 pub const MOST_BRAIN: usize = 1 << 20;

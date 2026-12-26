@@ -153,7 +153,7 @@ function OfferRow(p: { chain: Chain; session: Session; contract: Contract; offer
 
 type Program = { name: string; bytes: string; steps: string; rounds: number; certificate: string };
 type Way = { from: string; to: string; by: string; certificate: string };
-type Programs = { statements: string; verifiers: Program[]; backdoors: Program[]; moves: Way[]; improvements: Way[] };
+type Programs = { statements: string; finder: string; verifiers: Program[]; backdoors: Program[]; moves: Way[]; improvements: Way[] };
 const programs = async (): Promise<Programs> => {
   const r = await fetch(FILES + "verifiers.json");
   if (!r.ok || !r.headers.get("content-type")?.includes("json")) throw new Error("The site could not load verifier offers.");
@@ -197,7 +197,7 @@ function VerifierRow(p: { chain: Chain; session: Session; cell: Evolving | undef
   const check = doing(async () => {
     const cert = await certificate(p.of.certificate), of = now(), from = performance.now();
     const w = way(), same = w && (await certificate(w.certificate));
-    const v = await chain.node().judgeVerifier(p.cell?.address, p.of.bytes, cert, w && same ? { programs: w.by, same } : undefined);
+    const v = await chain.node().judgeVerifier(p.cell?.address, p.of.bytes, cert, w && same ? { programs: w.by, finder: p.all.finder, same } : undefined);
     setVerdict({ ...v, of, ms: performance.now() - from, bytes: (cert.length + (same?.length ?? 0)) / 2 });
   });
   const put = doing(async () => {
@@ -207,8 +207,9 @@ function VerifierRow(p: { chain: Chain; session: Session; cell: Evolving | undef
     if (!session.me()) await session.start("new");
     if (!session.view()?.account) await session.act(l => l.open());
     if (p.cell?.address !== c.address || !said_()?.taken || !prize()) throw new Error("The verifier changed. Check the offer again.");
-    const entry = await session.actEntry(l => l.evolve(c.address, { bytes: p.of.bytes, steps: BigInt(p.of.steps), programs: w.by, certificate: cert, same }), true);
-    return entry.moved ? `Verifier installed. You received ${sol(entry.moved)}.` : "Verifier installed.";
+    const paid = prize();
+    await session.actEntry(l => l.evolve(c.address, { bytes: p.of.bytes, steps: BigInt(p.of.steps), programs: w.by, certificate: cert, finder: p.all.finder, same }), true);
+    return `Verifier installed. Its finder receives ${sol(paid)} on Solana.`;
   });
   const [title, layout, how] = p.door
     ? [DOORS[p.of.name]?.[0] ?? p.of.name, "", DOORS[p.of.name]?.[1] ?? ""]
@@ -227,7 +228,7 @@ function VerifierRow(p: { chain: Chain; session: Session; cell: Evolving | undef
           <Go of={check} name="Check verifier" busy="Checking…" quiet />
         </Show>
         <Show when={!p.door && said_()?.taken && p.cell && prize() > 0n}>
-          <Go of={put} name={`Install for ${sol(prize())}`} busy="Sending…" />
+          <Go of={put} name={`Install and pay its finder ${sol(prize())}`} busy="Sending…" />
         </Show>
       </div>
       <Show when={!said_()?.taken || !prize()}><Outcome of={put} /></Show>

@@ -71,6 +71,8 @@ pub mod prefix_umem;
 pub mod prefix_umem_circuit;
 pub mod proof_compiler;
 #[cfg(feature = "full")]
+pub mod named_goal;
+#[cfg(feature = "full")]
 pub mod ratchet_floor;
 pub mod reflective_tactics;
 pub mod residual_membrane;

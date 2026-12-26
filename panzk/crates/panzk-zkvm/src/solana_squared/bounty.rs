@@ -39,6 +39,7 @@ use super::self_upgrade::{Candidate, certificate, interface, read};
 use super::step::claims::{key_of, vk_of};
 use super::step::{Root, home_of, short, tx_of, wide};
 use super::vault::FloorSpec;
+use super::word_ratchet;
 use super::{Digest, LegStatement, NATIVE};
 use crate::bushel_host::digest50;
 use crate::floor_checker::FLOOR_PROFILE;
@@ -449,7 +450,7 @@ pub struct KernelContract {
 pub enum KernelMove {
     Fund { principal: u64, bounty: u64 },
     Pay { lamports: u64 },
-    /// Put another kernel in force. `certificate` is of the two kernels and of `finder` ([`bounty_hunter::check`]), and `finder` has the prize.
+    /// Put another kernel in force. `certificate` is of the two kernels and of `finder`, by a list of passes or a `.zolean` proof ([`super::word_ratchet`]), and `finder` has the prize.
     Improve { slbc: Vec<u8>, slrn: Vec<u8>, certificate: Vec<u8>, finder: [u8; 32] },
     /// The sponsor takes back what no prize can reach.
     Refund { lamports: u64 },
@@ -465,8 +466,9 @@ pub enum Paid {
 }
 
 /// Where the prize of a [`KernelMove::Improve`] is credited.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum KernelPayout {
+    #[default]
     /// Paid via an L1 exit (`Crossing::value(key_of(&finder), prize)`), needing no signature from `finder`.
     Above,
     /// Paid to an L2 account belonging to `finder` in the same transaction.
@@ -604,7 +606,7 @@ impl KernelContract {
             }
             KernelMove::Improve { slbc, slrn, certificate, finder } => {
                 let given = usize::try_from(t.given).map_err(|_| "more given words than a kernel has")?;
-                let report = bounty_hunter::check_measured(current, (slbc, slrn), certificate, finder, &t.weights, given).map_err(|e| format!("no improvement: {e:?}"))?;
+                let report = word_ratchet::measured(current, (&self.slbc, &self.slrn), (slbc, slrn), certificate, finder, &t.weights, given)?;
                 let [was, is] = report.weights;
                 let [old, new] = report.definitions;
                 if new > old || new as u64 > t.max_steps {

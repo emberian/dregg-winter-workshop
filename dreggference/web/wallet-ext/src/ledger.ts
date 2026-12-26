@@ -857,25 +857,28 @@ export class Ledger {
   }
 
   /** Put another verifier in force in an account that pays for one of fewer steps. `next` is the verifier, the programs that take the states and proofs of the one
-   * in force to it and back, and a certificate of each. The ledger runs the programs on the account's public state, and no holder signs. */
-  evolve(address: string, next: { bytes: string; steps: bigint; programs: string; certificate: string; same: string }): Promise<Entry> {
+   * in force to it and back, and a certificate of each. The ledger runs the programs on the account's public state, and nobody signs. The second certificate names whoever found it: the account pays
+   * them on Solana, whoever hands it in. */
+  evolve(address: string, next: { bytes: string; steps: bigint; programs: string; certificate: string; finder: string; same: string }): Promise<Entry> {
     return this.#do("Improved a verifier", async () => {
-      const a = await this.#dealer(), here = await this.dealsAt(), { n, node } = await this.#pinned(), s = await node.state();
+      const { n, node } = await this.#pinned(), s = await node.state();
       this.#checked(n, s);
       const c = s.cells?.find(c => c.address === address);
       if (!c) throw new Error("The network has no such account.");
       if (!c.state) throw new Error("The state of this account is not public, and an improvement has to show it.");
       const saved = BigInt(c.by.steps) - next.steps, whole = saved > 0n ? saved * BigInt(c.reward) : 0n, prize = whole < BigInt(c.bounty) ? whole : BigInt(c.bounty);
       if (!prize) throw new Error("It pays nothing for this verifier.");
-      const { why } = await node.judgeVerifier(address, next.bytes, next.certificate, { programs: next.programs, same: next.same });
+      const { why } = await node.judgeVerifier(address, next.bytes, next.certificate, { programs: next.programs, finder: next.finder, same: next.same });
       if (why !== null) throw new Error("The account does not take it: " + why);
       const le = (v: number, bytes: number) => Array.from({ length: bytes }, (_, i) => (v >>> (8 * i) & 255).toString(16).padStart(2, "0")).join("");
       const blob = (h: string) => le(h.length / 2, 4) + h;
-      // `solana_squared::agile::Move::to_bytes` of an improvement, which nobody but the paid account signs.
-      const move = "03" + next.bytes + next.programs + blob(next.certificate) + blob(next.same);
-      const action = { kind: "agile_move", address_hex: address, move_hex: move, exits: [], fee: new U64(0n), other: words(here), other_new_commitment: words(PLAIN) };
-      const seq = await this.#update(a, prize, 0n, { earn: { contract: address } }, undefined, action);
-      return { seq: String(seq), moved: String(prize), detail: "" };
+      // `solana_squared::agile::Move::to_bytes` of an improvement: its certificates, and then the finder, the transaction's salt, and that the finder is paid on Solana.
+      const salt = [...crypto.getRandomValues(new Uint8Array(32))].map(x => x.toString(16).padStart(2, "0")).join("");
+      const move = "03" + next.bytes + next.programs + blob(next.certificate) + blob(next.same) + next.finder + salt + "00";
+      const action = { kind: "agile_move", address_hex: address, salt: words(salt), move_hex: move, exits: [[next.finder, new U64(prize)]], fee: new U64(0n), other: null };
+      const { seq } = await node.submit(action);
+      await this.#until(node, n, BigInt(seq));
+      return { seq: String(seq), moved: "0", detail: "" };
     });
   }
 

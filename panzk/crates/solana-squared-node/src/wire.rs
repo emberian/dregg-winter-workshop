@@ -2904,6 +2904,15 @@ pub enum AgentAct {
     /// The named beneficiary authorizes a credit to a separate token account.
     CollectAssetInto { place: u64, receiver: AgentParty },
     LapseAsset { place: u64 },
+    /// Put in a cheaper brain that does the same. The agent pays `finder_hex` for it on L1, whom the certificate names ([`agent::Move::Improve`]).
+    Improve {
+        brain: BrainWire,
+        certificate_hex: String,
+        finder_hex: String,
+        /// Lamports below which the finder would rather wait.
+        #[serde(default)]
+        least: u64,
+    },
 }
 
 /// A brain of agents ([`agent::Brain::load`]): its circuit, and the order in which a keeper runs it.
@@ -3613,7 +3622,8 @@ pub enum RpcRequest {
         address_hex: Option<String>,
         verifier_hex: String,
         zolean_cert_hex: String,
-        over: Option<(String, String)>,
+        /// The programs of an improvement, its finder, and the certificate that names them.
+        over: Option<[String; 3]>,
     },
     /// What the statement of an improvement asks of a circuit offered to a contract, and whether the certificate shows it. Changes nothing.
     JudgeImprovement {

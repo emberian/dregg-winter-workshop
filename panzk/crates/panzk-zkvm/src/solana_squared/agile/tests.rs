@@ -183,10 +183,31 @@ fn a_replacement_that_changes_the_money_has_no_proof() {
     assert!(why(now.after(&t, Some(&state), &m)).contains("change of layout"));
 }
 
+/// Whoever offers the improvements here.
+const FINDER: [u8; 32] = [0x99; 32];
+
+/// A leg of an improvement pays its finder on L1, and is [`FINDER`]'s.
 fn leg(t: &Terms, before: &Held, state: Option<&[Cell]>, action: Move, tx: u8) -> (AgileLeg, LegStatement) {
+    leg_for(t, before, state, action, tx, FINDER)
+}
+
+fn leg_for(t: &Terms, before: &Held, state: Option<&[Cell]>, action: Move, tx: u8, finder: [u8; 32]) -> (AgileLeg, LegStatement) {
+    use super::super::step::claims::key_of;
+    use super::super::step::{short, tx_of, wide};
+    use dsig_solana_wire::ledger_run::Crossing;
     let a = before.after(t, state, &action).unwrap();
+    let (salt, key) = ([u64::from(tx); 4], solana_key(&[3; 32]));
+    let id = match &action {
+        Move::Improve { next, .. } | Move::Defer { next, .. } => {
+            let prize = before.prize(t, next);
+            let exits = if prize > 0 { vec![Crossing::value(key_of(&finder), prize)] } else { vec![] };
+            wide(&tx_of(&salt, &exits, std::iter::once(short(&key))))
+        }
+        _ => [tx; 50],
+    };
+    let action = action.paying(Payee { finder, salt, payout: KernelPayout::Above });
     let deltas = a.gains.iter().map(|(asset, d)| Delta { asset: *asset, delta: *d as i64 }).collect();
-    let st = LegStatement { tx: [tx; 50], key: solana_key(&[3; 32]), nonce: 4, slot: 8, before: before.commitment(), after: a.held.commitment(), deltas };
+    let st = LegStatement { tx: id, key, nonce: 4, slot: 8, before: before.commitment(), after: a.held.commitment(), deltas };
     (AgileLeg { terms: t.clone(), before: before.clone(), state: state.map(<[_]>::to_vec), action }, st)
 }
 
@@ -280,7 +301,7 @@ fn a_replacement_that_nobody_signs_is_refused() {
 fn a_verifier_that_asks_for_what_its_author_knows_is_no_improvement() {
     let ([p, q], lock) = asks_for_factors();
     assert!(steps(&lock.code) < steps(&fold().code));
-    let as_ = |next: &Impl, by| Move::Improve { next: Box::new(next.clone()), by: Box::new(by), admits: vec![], same: vec![] };
+    let as_ = |next: &Impl, by| Move::Improve { next: Box::new(next.clone()), by: Box::new(by), admits: vec![], same: vec![], to: Payee::default() };
     let (t, now, state) = rewarded(fold());
     assert!(why(now.after(&t, Some(&state), &as_(&lock, chain_to_tree()))).contains("of one message"));
 
@@ -321,7 +342,7 @@ fn an_improvement_is_paid_for_and_needs_no_holder() {
 
     // Without a reward there is none; nor for a verifier of as many steps, or for one that has its work elsewhere.
     assert!(why(now.after(&terms(0), Some(&state), &m)).contains("no reward"));
-    let to = |next: Impl| Move::Improve { next: Box::new(next), by: Box::new(chain_to_tree()), admits: vec![], same: vec![] };
+    let to = |next: Impl| Move::Improve { next: Box::new(next), by: Box::new(chain_to_tree()), admits: vec![], same: vec![], to: Payee::default() };
     assert!(why(now.after(&t, Some(&state), &to(chain()))).contains("fewer steps"));
     let hidden = (0..20).fold(Fm::Tt, |f, _| Fm::And(Box::new(f), Box::new(Fm::Tt)));
     assert!(why(now.after(&t, Some(&state), &to(Impl { inv: hidden, ..tree() }))).contains("fewer steps"));
@@ -343,7 +364,7 @@ fn an_improvement_is_from_the_state_there_is() {
     by.there.to.swap(1, 2);
     let bad = improvement(&t, &chain(), &tree(), &by).into_iter().filter(|o| o.holds == Some(false)).map(|o| o.name).collect::<Vec<_>>();
     assert_eq!(bad, [FOLLOWS]);
-    let m = Move::Improve { next, by, admits: vec![], same: vec![] };
+    let m = Move::Improve { next, by, admits: vec![], same: vec![], to: Payee::default() };
     assert_ne!(now.after(&t, Some(&state), &m).unwrap().held.root, held(&rich(), tree()).0.root);
 }
 
@@ -360,7 +381,7 @@ fn a_verifier_that_the_machine_has_no_room_for_is_not_put_in_force() {
         let idle = (0..40).fold(f.clone(), |f, _| Fm::And(Box::new(f), Box::new(Fm::Eq(Tm::Lit(Bits::default()), Tm::Lit(Bits::default())))));
         let slow = Impl { code: Code::Assert(idle), ..tree() };
         let (t, now, state) = rewarded(slow.clone());
-        let m = Move::Improve { next: Box::new(next.clone()), by: Box::new(chain_to_tree()), admits: vec![], same: vec![] };
+        let m = Move::Improve { next: Box::new(next.clone()), by: Box::new(chain_to_tree()), admits: vec![], same: vec![], to: Payee::default() };
         assert!(why(now.after(&t, Some(&state), &m)).contains("no room"));
         assert!(why(now.after(&t, Some(&state), &rich().replace(&slow, &next).unwrap())).contains("no room"));
         let empty = Wallet { balances: [0; 2], ..rich() }.laid(&next).unwrap();
@@ -371,7 +392,7 @@ fn a_verifier_that_the_machine_has_no_room_for_is_not_put_in_force() {
     let (t, now, state) = rewarded(chain());
     let Move::Improve { next, mut by, .. } = improve(&chain(), &tree()).unwrap() else { unreachable!() };
     by.there.wit.push(Tm::Add(word(), word()));
-    assert!(why(now.after(&t, Some(&state), &Move::Improve { next, by, admits: vec![], same: vec![] })).contains("no room"));
+    assert!(why(now.after(&t, Some(&state), &Move::Improve { next, by, admits: vec![], same: vec![], to: Payee::default() })).contains("no room"));
 }
 
 /// Whoever had a proof for the verifier in force has one for the next, by the programs in the move and the same holder's signature.
@@ -654,7 +675,7 @@ fn the_statements_are_lean_s() {
     let text = |name: &str| std::fs::read_to_string(dir.join(name)).unwrap();
     let face = |of: &str| ZkLeanFace::parse(&text(&format!("zklean_agile{of}.zlface"))).unwrap();
     let (a, m, p) = (face(""), face("_migrates"), face("_pareto"));
-    let of = Formers { names: AgileNames::parse(&text("zklean_agile.zlnames")).unwrap(), admits: a.head, migrates: m.head, pareto: p.head };
+    let of = Formers { names: AgileNames::parse(&text("zklean_agile.zlnames")).unwrap(), goals: GoalNames::parse(&text("zklean_agile.zlnames")).unwrap(), admits: a.head, migrates: m.head, pareto: p.head };
     let lean = |face: &ZkLeanFace, name: &str| face.goal_pub(&crate::zklean::parse_zlpub(&text(&format!("zklean_agile_{name}.zlpub"))).unwrap()).unwrap();
     let id = wallet();
     for (name, i) in [("direct", chain()), ("tree", tree()), ("fold", fold())] {
@@ -681,7 +702,7 @@ fn certified() -> Option<(Statements, Offers)> {
         return None;
     }
     let kept = std::env::var_os("SSQ_ADMISSIONS").map_or_else(|| root.join("../../../target/solana-squared-certs"), Into::into);
-    Some((Statements::read(&dir).unwrap(), Offers::load(&dir, Some(&kept)).unwrap()))
+    Some((Statements::read(&dir).unwrap(), Offers::load(&dir, &FINDER, Some(&kept)).unwrap()))
 }
 
 /// The book packs the levels, expressions, shared facts and ports into separate u16
@@ -694,7 +715,7 @@ fn agile_shards_fit_the_book_and_prove_the_receivers_goals() {
     let dir = root.join("artifacts");
     assert!(dir.join("zklean_agile_proofs.export").is_file(), "missing Agile proof export in {}", dir.display());
     let s = Statements::read(&dir).unwrap();
-    let compiler = super::offers::ShardCompiler::read(&dir, &s).unwrap();
+    let compiler = super::offers::ShardCompiler::read(&dir, &s, &FINDER).unwrap();
     let mut goals = std::collections::HashMap::new();
     let mut exports = std::collections::HashMap::new();
     let prog = zklean_semvm_program();
@@ -753,6 +774,7 @@ fn agile_shards_fit_the_book_and_prove_the_receivers_goals() {
     let (a, m, p) = (face(""), face("_migrates"), face("_pareto"));
     let of = Formers {
         names: AgileNames::parse(&text("zklean_agile.zlnames")).unwrap(),
+        goals: GoalNames::parse(&text("zklean_agile.zlnames")).unwrap(),
         admits: a.head,
         migrates: m.head,
         pareto: p.head,
@@ -765,8 +787,8 @@ fn agile_shards_fit_the_book_and_prove_the_receivers_goals() {
         ("migrate_a_b", of.migrates(&to_tree(), &chain(), &tree()).unwrap()),
         ("migrate_b_a", of.migrates(&to_chain(), &tree(), &chain()).unwrap()),
         ("migrate_same", of.migrates(&stay(), &tree(), &fold()).unwrap()),
-        ("pareto_a_b", of.pareto(&id, &chain(), &tree(), &chain_to_tree()).unwrap()),
-        ("pareto_b_a", of.pareto(&id, &tree(), &chain(), &tree_to_chain()).unwrap()),
+        ("pareto_a_b", of.goals.named(of.pareto(&id, &chain(), &tree(), &chain_to_tree()).unwrap(), &FINDER)),
+        ("pareto_b_a", of.goals.named(of.pareto(&id, &tree(), &chain(), &tree_to_chain()).unwrap(), &FINDER)),
     ] {
         let got = goals[name];
         let want = crate::zolean_statement::term_hash(&goal_term, &std::collections::BTreeSet::new());
@@ -813,7 +835,7 @@ fn an_improvement_is_certified() {
     let Some((mut s, o)) = certified() else { return };
     let (t, now, state) = rewarded(chain());
     let t = Terms { statements: s.digest(), ..t };
-    let with = |by: Translation, next: &Impl, admits: &[u8], same: &[u8]| Move::Improve { next: Box::new(next.clone()), by: Box::new(by), admits: admits.to_vec(), same: same.to_vec() };
+    let with = |by: Translation, next: &Impl, admits: &[u8], same: &[u8]| Move::Improve { next: Box::new(next.clone()), by: Box::new(by), admits: admits.to_vec(), same: same.to_vec(), to: Payee::default() };
     let mut try_ = |now: &Held, state: &[Cell], m: Move| {
         let (l, st) = leg(&t, now, Some(state), m, 1);
         l.check(Some(&mut s), &|d| *d, &st, &st.digest())
@@ -821,6 +843,16 @@ fn an_improvement_is_certified() {
     let (by, same) = o.same(&chain(), &tree()).unwrap();
     let admits = &o.good("tree").unwrap().cert;
     try_(&now, &state, with(by.clone(), &tree(), admits, same)).unwrap();
+    // It is of one finder: another who hands it in under their own name has no certificate, and one who has it paid elsewhere has another transaction.
+    let thief = [0x98; 32];
+    let (l, st) = leg_for(&t, &now, Some(&state), with(by.clone(), &tree(), admits, same), 1, thief);
+    assert!(l.check(Some(&mut s), &|d| *d, &st, &st.digest()).unwrap_err().contains("ParetoEquiv"));
+    let (l, _) = leg(&t, &now, Some(&state), with(by.clone(), &tree(), admits, same), 1);
+    assert!(l.check(Some(&mut s), &|d| *d, &st, &st.digest()).unwrap_err().contains("credit the finder"));
+    let mut try_ = |now: &Held, state: &[Cell], m: Move| {
+        let (l, st) = leg(&t, now, Some(state), m, 1);
+        l.check(Some(&mut s), &|d| *d, &st, &st.digest())
+    };
     // The certificate of the change of layout, of the way back, and none.
     for same in [&o.to_tree[..], &o.chain_as_tree, &[]] {
         assert!(try_(&now, &state, with(by.clone(), &tree(), admits, same)).unwrap_err().contains("ParetoEquiv"));
@@ -1050,6 +1082,10 @@ fn packed_escrow(first: First, upgrade: Option<(&mut Statements, Move)>) {
         shards = counts.iter().sum::<usize>();
         let proof_bytes = admits.len() + same.len() + carries.len();
         eprintln!("ESCROW_DEFER shards={shards} proof_bytes={proof_bytes} leg_bytes={} verify_us={verify_us}", wire.len());
+        // The certificate is of its finder. The same leg for another payee has a goal that nobody proved.
+        let (theirs, paid) = leg_for(t, &before, None, parsed.action.clone(), 22, [0x98; 32]);
+        assert!(theirs.check(Some(&mut *s), &|d| *d, &paid, &paid.digest()).unwrap_err().contains("ParetoEquiv"));
+        let Move::Defer { carries, .. } = &mut parsed.action else { unreachable!() };
         // Admission and equivalence alone cannot authorize this deferral.
         carries.clear();
         assert!(parsed.check(Some(&mut *s), &|d| *d, &st, &st.digest()).unwrap_err().contains("Migrates"));
@@ -1140,7 +1176,7 @@ fn certified_packed_escrow_upgrade() {
     let kept = std::env::var_os("SSQ_ADMISSIONS").map_or_else(|| root.join("../../../target/solana-squared-certs"), Into::into);
     let mut made = Vec::new();
     let start = Instant::now();
-    let (mut proofs, source) = super::offers::escrow_shards(&dir, &mut s, &kept, &mut made).unwrap();
+    let (mut proofs, source) = super::offers::escrow_shards(&dir, &mut s, &FINDER, &kept, &mut made).unwrap();
     let prepare_us = start.elapsed().as_micros();
     let state = Wallet { key: rich().key, balances: [0; 2] }.laid(&chain()).unwrap();
     let terms = Terms { statements: s.digest(), ..terms_of(Store::Committed, REWARD) };

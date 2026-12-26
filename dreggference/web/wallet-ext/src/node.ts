@@ -327,7 +327,7 @@ export class Node {
   judge(address: string, circuit: string, certificate: string): Promise<Judged> { return this.#ask("/improve/check", JSON.stringify({ address, circuit, certificate })); }
   /** Whether an account's identity would take a verifier; with no address, whether a wallet's would. With the programs of an improvement and their certificate,
    * whether the account would take it from anybody. It signs nothing and changes nothing. */
-  judgeVerifier(address: string | undefined, verifier: string, certificate: string, over?: { programs: string; same: string }): Promise<Judged & { verifier: Verifier }> { return this.#ask("/verifier/check", JSON.stringify({ address: address ?? null, verifier, certificate, ...over })); }
+  judgeVerifier(address: string | undefined, verifier: string, certificate: string, over?: { programs: string; finder: string; same: string }): Promise<Judged & { verifier: Verifier }> { return this.#ask("/verifier/check", JSON.stringify({ address: address ?? null, verifier, certificate, ...over })); }
   /** What the network's venues ask of a credential, and what is to be had there. */
   async credentials(): Promise<NodeDesk> {
     const d = await this.#ask<NodeDesk | null>("/credentials");
