@@ -13,7 +13,8 @@ import Dsig.Compiler.MosaicVk
 `solana-lift-surface emit OUT_DIR [NAME...]` compiles the example programs. `solana-lift-surface check NAME CASES EVERY`
 evaluates the meaning of a program, and of its term after each pass, on every `EVERY`-th line of a file of recorded
 calls, one of `name|instruction data|owner:signer:writable:lamports:account data|account data after, or !`, and counts
-the lines on which each is wrong.
+the lines on which each is wrong. The one-account records use hex for bytes, 0/1 or false/true for flags,
+and decimal lamports. An empty sample, a bad record or any disagreement fails the command.
 
 `solana-lift-surface emit-slab OUT_DIR [NAME...]` writes the same programs as circuits (`SolanaLift.Surface.Circuits.examples`):
 `NAME.slbc`, and `NAME.slrn`, the order in which a prover computes the words from the first public ones. Before it
@@ -28,23 +29,64 @@ open SolanaLift.Surface Trjitt Trjitt.Sbpf
 
 def programs : List (String × Program) := [("finance14", Finance14.finance14), ("finance14-short", Finance14.finance14Short), ("round61", Kernels.round61), ("mul6", Kernels.mul6), ("books", Kernels.books), ("pay-all", Kernels.payAll), ("tick", SkewTick.walk)]
 
-def hex (s : String) : ByteArray := Id.run do
-  let d (c : Char) : UInt8 := if c.isDigit then (c.toNat - 48).toUInt8 else (c.toNat - 87).toUInt8
+private def hex (s : String) : Except String ByteArray := do
+  let digit (c : Char) : Except String UInt8 := do
+    if c.isDigit then return (c.toNat - 48).toUInt8
+    if 'a' ≤ c.toLower && c.toLower ≤ 'f' then return (c.toLower.toNat - 87).toUInt8
+    throw s!"invalid hex digit {c}"
   let cs := s.toList.toArray
+  unless cs.size % 2 == 0 do throw "odd number of hex digits"
   let mut b := ByteArray.empty
-  for i in [0:cs.size / 2] do b := b.push (d cs[2 * i]! * 16 + d cs[2 * i + 1]!)
+  for i in [0:cs.size / 2] do
+    b := b.push ((← digit cs[2 * i]!) * 16 + (← digit cs[2 * i + 1]!))
   return b
 
-/-- The input of a call with one writable account. -/
-def inputOf (data ix : ByteArray) : GuestMem := Id.run do
+private def flag : String → Except String Bool
+  | "1" | "true" => .ok true
+  | "0" | "false" => .ok false
+  | s => .error s!"invalid account flag {s}"
+
+private structure Recorded where
+  ix : ByteArray
+  owner : ByteArray
+  signer : Bool
+  writable : Bool
+  lamports : Nat
+  data : ByteArray
+  after : Option ByteArray
+
+private def recorded (name line : String) : Except String Recorded := do
+  let [program, ix, acc, post] := line.splitOn "|" | throw "expected four fields"
+  unless program == name do throw s!"expected {name}, got {program}"
+  let [owner, signer, writable, amount, data] := acc.splitOn ":" | throw "expected one account with five fields"
+  let owner ← hex owner
+  unless owner.size == 32 do throw "expected a 32-byte owner"
+  let some lamports := amount.toNat? | throw "expected decimal lamports"
+  unless lamports < 2 ^ 64 do throw "lamports exceed a word"
+  let after ← if post == "!" then pure none else some <$> hex post
+  return ⟨← hex ix, owner, ← flag signer, ← flag writable, lamports, ← hex data, after⟩
+
+/-- The recording has no account key or program id. Keep the fixture key and
+program id, and take the account header and both byte strings from the call. -/
+private def inputOf (r : Recorded) : GuestMem := Id.run do
   let zeros (n : Nat) : ByteArray := ⟨Array.replicate n 0⟩
   let id : ByteArray := ⟨Array.replicate 32 42⟩
   let w (n : Nat) : ByteArray := ⟨(List.range 8).toArray.map fun i => (n >>> (8 * i)).toUInt8⟩
-  let b := w 1 ++ ⟨#[0xff, 0, 1, 0, 0, 0, 0, 0]⟩ ++ zeros 32 ++ id ++ w 10000000 ++ w data.size ++ data ++ zeros 10240 ++ w 0 ++ w ix.size ++ ix ++ id
+  let flags : ByteArray := ⟨#[0xff, if r.signer then 1 else 0, if r.writable then 1 else 0, 0, 0, 0, 0, 0]⟩
+  let pad := (8 - r.data.size % 8) % 8
+  let b := w 1 ++ flags ++ zeros 32 ++ r.owner ++ w r.lamports ++ w r.data.size ++ r.data ++
+    zeros (spare + pad) ++ w 0 ++ w r.ix.size ++ r.ix ++ id
   return { rodata := ⟨0, .empty, false⟩, stack := ⟨0x200000000, zeros 4096, true⟩, heap := ⟨0x300000000, .empty, true⟩, input := ⟨0x400000000, b, true⟩ }
 
+#guard match recorded "p" ("p|aF|" ++ String.join (List.replicate 32 "FF") ++ ":true:0:17:01|!") with
+  | .ok r =>
+    let b := (inputOf r).input.data
+    b[9]? == some 1 && b[10]? == some 0 && b[48]? == some 255 && b[80]? == some 17 &&
+      b[96]? == some 1 && b[104 + spare + 16]? == some 175
+  | .error _ => false
+
 /-- The meaning of every stage on recorded cases. -/
-def check (p : Program) (h : Hints) (file : String) (every : Nat) : IO Unit := do
+def check (name : String) (p : Program) (h : Hints) (file : String) (every : Nat) : IO Bool := do
   let (t1, n) := p.body.lower (.fail 1) p.vars
   let t2 := (t1.opt (fun _ => true) atStart).1.trees none
   let (t3, n, _) := t2.expand h.plan n 0
@@ -56,22 +98,23 @@ def check (p : Program) (h : Hints) (file : String) (every : Nat) : IO Unit := d
   for (l, i) in (← IO.FS.lines file).toList.zipIdx do
     if i % every != 0 then continue
     n := n + 1
-    let f := (l.splitOn "|").toArray
-    let data := hex ((f[2]!.splitOn ":").getLast!)
-    let m := inputOf data (hex f[1]!)
+    let r ← match recorded name l with
+      | .ok r => pure r
+      | .error msg => throw (IO.userError s!"{file}:{i + 1}: {msg}")
+    let m := inputOf r
     let e : Env := fun x => if x = 0 then 0x400000000 else if x = 2 then 0x200001000 else 0
-    let out (r : Res) : String := match r with
-      | .ok m => toString (m.input.data.extract 96 (96 + data.size))
-      | .fail => "!"
-      | .more => "more" | .stuck => "stuck"
-    let want := if f[3]! == "!" then "!" else toString (hex f[3]!)
-    let r0 := match p.body.eval (fun _ _ _ => none) 100 e m with | .done r => out r | .next .. => "next"
-    if r0 != want then bad := bad.modify 0 (· + 1)
+    let agrees : Res → Bool
+      | .ok after => r.after == some (after.input.data.extract 96 (96 + r.data.size))
+      | .fail => r.after.isNone
+      | .more | .stuck => false
+    let ok := match p.body.eval (fun _ _ _ => none) 100 e m with | .done a => agrees a | .next .. => false
+    if !ok then bad := bad.modify 0 (· + 1)
     for (t, k) in ts.zipIdx do
-      if out (t.run (fun _ _ _ => none) 100 [] e m) != want then
-        if bad[k + 1]! == 0 then IO.println s!"stage {k + 1} first wrong: {l.take 200}"
+      if !agrees (t.run (fun _ _ _ => none) 100 [] e m) then
+        if bad[k + 1]! == 0 then IO.println s!"stage {k + 1} first wrong at {file}:{i + 1}"
         bad := bad.modify (k + 1) (· + 1)
   IO.println s!"  {n} cases of {file}; wrong in the statement and after each pass: {bad}"
+  return n > 0 && bad.all (· == 0)
 
 /-- The compiled check on a circuit's bytes, a witness and public words. -/
 def slbcCheck (bytes : ByteArray) (w pub : Array UInt64) : Bool :=
@@ -154,8 +197,10 @@ def main (args : List String) : IO UInt32 := do
         IO.println s!"tick: one key, three whole runs, three segments, {bytes.size} bytes"
     return 0
   | ["check", name, file, every] =>
+    let some stride := every.toNat? | IO.eprintln "EVERY must be a positive integer"; return 1
+    if stride == 0 then IO.eprintln "EVERY must be a positive integer"; return 1
     let some (_, p) := programs.find? (·.1 == name) | IO.eprintln s!"no program {name}"; return 1
     match p.compile with
     | .error e => IO.eprintln s!"{name}: {e}"; return 1
-    | .ok c => check p c.hints file (every.toNat?.getD 1); return 0
+    | .ok c => return if ← check name p c.hints file stride then 0 else 1
   | _ => IO.eprintln "solana-lift-surface emit OUT_DIR [NAME...] | emit-slab OUT_DIR [NAME...] | check NAME CASES EVERY"; return 1
