@@ -28,3 +28,16 @@ export function rootClear(f: FormData) {
   if (search_budget.n > 4096n) throw new Error("Search budget cannot exceed 4,096.");
   return { act: "root_book_clear", scale: positive(f, "scale"), search_budget };
 }
+
+// Node markets::default_root_book orders buys and sells before directed swaps.
+// Fall back to ordinal names on nodes advertising another shape.
+export function channels(book: RootBook, goods: string[]) {
+  const size = book.assets.length;
+  const labels: string[] = [];
+  if (goods.length === size && book.tiers === 4 && book.channels === Math.min(64, size * (size + 1))) {
+    for (const name of goods) labels.push("Buy " + name, "Sell " + name);
+    for (const from of goods.keys()) for (const to of goods.keys())
+      if (from !== to && labels.length < 64) labels.push(goods[from] + " → " + goods[to]);
+  }
+  return Array.from({ length: book.channels }, (_, i) => labels[i] ?? "Channel " + (i + 1));
+}

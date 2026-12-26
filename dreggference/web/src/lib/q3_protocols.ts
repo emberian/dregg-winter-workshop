@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // claims::key_dealer_states, partition_key::Basis and ScoringDealerState::quote_fill.
 import type { ClaimMarket, ScoringDealer } from "../../wallet-ext/src/node.ts";
-import { Q62, boundedDealerLoss, evalBSplineBasisQ62, lmsrValue, quoteWashInvariantFee } from "../quoting.ts";
+import { Q62, boundedDealerLoss, evalBSplineBasisQ62, exp2NegQ62, listMinBigInt, lmsrExponentialsQ62, log2CeilQ62, normalizeDealerInventory, quoteWashInvariantFee } from "../quoting.ts";
 
 export type { ScoringDealer, DarkLadder, PolytopeCover } from "../../wallet-ext/src/node.ts";
 export { Q62 };
@@ -77,27 +77,86 @@ export type DealerQuote = {
   potentialBefore: string; potentialAfter: string; inventoryAfter: string[]; current: ScoringDealer;
 };
 
-/** receive and deliver are from the dealer's perspective. No implicit set minting. */
-export function quoteDealer(d: ScoringDealer, states: readonly (readonly bigint[])[], fill: Fill): DealerQuote {
+const dot = (row: readonly bigint[], inv: readonly bigint[]) =>
+  row.reduce((s, p, i) => s + p * inv[i]!, 0n) >> 62n;
+
+/** Validate the snapshot and compute its potential once per refresh, outside pointer events. */
+export function prepareDealer(d: ScoringDealer, states: readonly (readonly bigint[])[]) {
   const b = uint(d.b, Q62), inv = d.inventory.map(v => uint(v)), cash = uint(d.cash);
   if (!b || !inv.length || inv.length > 32 || d.stateCount !== states.length ||
-      fill.receive.length !== inv.length || fill.deliver.length !== inv.length ||
       states.some(row => row.length !== inv.length || row.reduce((s, x) => s + uint(x, Q62), 0n) !== Q62))
     throw new Error("This dealer has a different payoff matrix.");
   if (foundingSubsidy(b, states.length) !== uint(d.subsidy)) throw new Error("The dealer subsidy does not match these terms.");
-  const value = (v: bigint[]) => lmsrValue(b, states.map(row => row.reduce((s, p, i) => s + p * v[i]!, 0n) >> 62n));
+  // A moved spline handle touches only its support. Cache the costly Q62
+  // exponentials by distance from the minimum, which can itself change.
+  const exp = new Map<bigint, bigint>();
+  const value = (v: bigint[]) => {
+    if (exp.size > 2048) exp.clear();
+    const values = states.map(row => dot(row, v)), low = listMinBigInt(values);
+    let sum = 0n;
+    for (const x of values) {
+      const distance = x - low;
+      let weight = exp.get(distance);
+      if (!weight) exp.set(distance, weight = exp2NegQ62(b, distance));
+      sum += weight;
+    }
+    return low - (b * log2CeilQ62(sum) + Q62 - 1n) / Q62;
+  };
   const before = value(inv);
   if (cash + before !== BigInt(d.potential) || cash + before < 0n) throw new Error("Cannot reproduce this dealer’s current potential.");
-  const next = inv.map((v, i) => {
-    const available = uint(v + uint(fill.receive[i]!)), out = uint(fill.deliver[i]!);
-    if (out > available) throw new Error("The dealer holds too few of this claim.");
-    return available - out;
+  const kappa = uint(d.kappaBps), prime = uint(d.kappaPrimeBps);
+  return (fill: Fill, bearer = true): DealerQuote => {
+    if (fill.receive.length !== inv.length || fill.deliver.length !== inv.length) throw new Error("Missing trade legs.");
+    const raw = inv.map((v, i) => {
+      const available = v + uint(fill.receive[i]!), out = uint(fill.deliver[i]!);
+      if (!bearer && out > uint(available)) throw new Error("The dealer holds too few of this claim.");
+      return available - out;
+    });
+    // solana_squared::scoring_dealer::quote_bearer_fill. The transfer of whole
+    // sets changes the trader's debit, but not the normalized dealer potential.
+    const { normalizedInventoryAtoms: next, completeSetsMintedAtoms: minted } = normalizeDealerInventory(raw);
+    if (!bearer && minted) throw new Error("At least one dealer inventory must stay at zero.");
+    next.forEach(x => uint(x));
+    const after = value(next), debit = after - before - minted;
+    const fee = uint(quoteWashInvariantFee(inv.map((v, i) => v - next[i]!), kappa, prime).feeAtoms);
+    const gain = fee - debit;
+    if (cash + gain - minted < 0n) throw new Error("This trade exceeds the dealer’s available cash.");
+    return { dealer: d.address, debit: String(debit), fee: String(fee), netLamportsIntoDealer: String(gain),
+      potentialBefore: String(cash + before), potentialAfter: String(cash + before + fee), inventoryAfter: next.map(String), current: d };
+  };
+}
+
+/** Strict, inventory-only fills for callers without bearer issuance. */
+export function quoteDealer(d: ScoringDealer, states: readonly (readonly bigint[])[], fill: Fill) {
+  return prepareDealer(d, states)(fill, false);
+}
+
+type Grid = ReturnType<typeof dealerGrid>;
+
+/** Check the node's exposed prices against its sparse support to <1 Q62 unit.
+ * The certificate uses the spline basis before settlement rounding. */
+export function dealerHull(d: ScoringDealer, grid: Grid) {
+  const k = d.inventory.length;
+  if (!grid.spline || !d.dutchBookFree || d.pricesQ62.length !== k || !d.hullMass ||
+      !d.hullAtoms.length || d.hullAtoms.length > k) return false;
+  const mix = Array<bigint>(k).fill(0n);
+  let mass = 0n;
+  for (const a of d.hullAtoms) {
+    const s = grid.samples.find(row => row.x === uint(a.world)), w = uint(a.weight);
+    if (!s || !w) return false;
+    mass += w;
+    s.basis.forEach((n, i) => { mix[i] = mix[i]! + n * w; });
+  }
+  return String(mass) === d.hullMass && d.pricesQ62.every((p, i) => {
+    const residual = mix[i]! - mass * uint(p, Q62);
+    return -mass < residual && residual < mass;
   });
-  if (!next.includes(0n)) throw new Error("At least one dealer inventory must stay at zero.");
-  const after = value(next), debit = after - before;
-  const fee = uint(quoteWashInvariantFee(inv.map((v, i) => v - next[i]!), uint(d.kappaBps), uint(d.kappaPrimeBps)).feeAtoms);
-  const gain = fee - debit;
-  if (cash + gain < 0n) throw new Error("This trade exceeds the dealer’s available cash.");
-  return { dealer: d.address, debit: String(debit), fee: String(fee), netLamportsIntoDealer: String(gain),
-    potentialBefore: String(cash + before), potentialAfter: String(cash + gain + after), inventoryAfter: next.map(String), current: d };
+}
+
+/** Indicative density after the trade. Keep all positive state weights instead
+ * of compressing them into the node's rounded Carathéodory certificate. */
+export function projectedPrices(grid: Grid, b: bigint, inv: bigint[]) {
+  const weights = lmsrExponentialsQ62(b, grid.samples.map(s => dot(s.basis, inv)));
+  const mass = weights.reduce((s, w) => s + w, 0n);
+  return inv.map((_, i) => grid.samples.reduce((s, r, j) => s + weights[j]! * r.basis[i]!, 0n) / mass);
 }

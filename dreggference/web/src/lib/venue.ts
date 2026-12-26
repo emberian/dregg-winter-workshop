@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Wire readers for Followed::write, AutopoieticLeg::to_bytes and the public
 // prefix of WalletAuthority's anonymous recovery statement. No proof is verified here.
-import { Reader } from "../../wallet-ext/src/wire.ts";
+import { U64, words } from "../../wallet-ext/src/node.ts";
+import { Reader, hex } from "../../wallet-ext/src/wire.ts";
 
 function check(valid: boolean) {
   if (!valid) throw new Error("Inconsistent snapshot or unsupported wire version.");
@@ -75,7 +76,8 @@ function venueKey(k: Reader) {
   const prices = list(k, 512, () => k.u64());
   check(base !== quote && lotSize > 0n && prices.length > 0 && prices.every((v, i) => v > 0n && (!i || prices[i - 1]! <= v)));
   k.take(16); // dispersion rates
-  if (flag(k)) {
+  const hasDealer = flag(k);
+  if (hasDealer) {
     const claims = list(k, 32, () => k.u64());
     list(k, 512, () => { check(k.u32() === claims.length); k.take(8 * claims.length); });
     k.u64();
@@ -87,9 +89,11 @@ function venueKey(k: Reader) {
     ...feed(k), grace: k.u64(), perSlot: k.u64(), cap: k.u64(), slotsPerBlock: k.u64(), fromBlock: k.u64(),
   }));
   // Keeper curve, two addresses, nine kernel words, kernel digest and three founding words.
-  k.take(24 + 64 + 72 + 50 + 24);
+  k.take(24 + 64 + 72 + 50);
+  const minShares = k.u64();
+  k.take(16);
   check(!k.left && feeds.every(f => f.slotsPerBlock > 0n));
-  return { base, lotSize, quote, reward, prices, compileBps, keeperBps, lpBps, reserveFloor, epochCap, epochSlots, target, perSlot, feeds };
+  return { base, lotSize, quote, reward, prices, hasDealer, minShares, compileBps, keeperBps, lpBps, reserveFloor, epochCap, epochSlots, target, perSlot, feeds };
 }
 
 /** Read only the terms and pre-move books in an exported venue leg. /chains alone
@@ -112,8 +116,9 @@ export function venueSnapshot(legHex: string) {
   const heads = list(r, 8, () => ({ block: r.u64(), clock: r.u64(), value: r.hex(32) }));
   check(heads.length === key.feeds.length);
   r.take(r.u32()); r.take(r.u32()); // kernel and run
-  check(r.u8() <= 7);
-  return { key, vault, gauge, heads };
+  const action = r.u8();
+  check(action <= 7 && (action !== 7 || !r.left));
+  return { key, vault, gauge, heads, action };
 }
 export type AutopoieticVenue = ReturnType<typeof venueSnapshot>;
 const min = (a: bigint, b: bigint) => a < b ? a : b;
@@ -147,7 +152,8 @@ export type GaugeRequest = {
   tip?: { feed: number; block: bigint };
 };
 type GaugeSummary = import("../../wallet-ext/src/node.ts").VenueSummary;
-type GaugeReply = {
+export type GaugeReply = {
+  opening?: string | null;
   venue: GaugeSummary; slot: string; quoteSlot: string; epoch: string; epochSlots: string;
   rewardPerShareQ62: string; reward_per_share_x64: string; feePot: string; rewardPot: string;
   endowment: string; spent: string; epochCap: string; reserveFloor: string; room: string;
@@ -181,6 +187,7 @@ export function readGauge(reply: unknown, address: string, request: GaugeRequest
   check(natural(g.reward_per_share_x64, 130) === inc * 4n);
   for (const value of [v.reward, v.quote, v.base, v.lotSize, v.dreggAsset, g.feePot, g.rewardPot, g.target,
     g.proverPot, g.proverPerWeight, g.keeperCap, g.keeperPot, g.compileBps, g.keeperBps]) natural(value);
+  check(BigInt(g.compileBps) + BigInt(g.keeperBps) <= 10000n);
   natural(v.lockedReward, 128);
   natural(v.lockedDregg, 128);
   const room = min(sub(natural(g.epochCap), natural(g.spent)), sub(natural(g.endowment), natural(g.reserveFloor)));
@@ -221,4 +228,102 @@ export function readGauge(reply: unknown, address: string, request: GaugeRequest
       r.block === f.finalizedTip && f.claimable !== null && r.amount === f.claimable);
   } else check(r === null && !request.tip);
   return g;
+}
+
+/** Only a complete TickGauge opening may supply the key and pre-move books.
+ * The next slot changes cumulative rewards, never ladder reserves or depth. */
+export function liveOpening(g: GaugeReply) {
+  if (!g.opening) throw new Error("This node does not publish LP openings.");
+  const v = venueSnapshot(g.opening), { key, vault } = v;
+  check(v.action === 7 && g.opening.endsWith("07") && key.minShares > 0n &&
+    key.base === BigInt(g.venue.base) && key.lotSize === BigInt(g.venue.lotSize) &&
+    key.quote === BigInt(g.venue.quote) && key.reward === BigInt(g.venue.reward) &&
+    key.epochSlots === BigInt(g.epochSlots) && v.gauge.lastSlot === BigInt(g.venue.lastSlot) &&
+    vault.depth === BigInt(g.venue.totalShares) && vault.cumFee === BigInt(g.venue.feePerShareQ62) &&
+    vault.cumInc === BigInt(g.venue.rewardPerShareQ62));
+  return { ...v, books: g.opening.slice(0, -2) };
+}
+
+const Q = 1n << 62n;
+const up = (n: bigint, d: bigint) => (n + d - 1n) / d;
+function word(n: bigint) {
+  check(n >= 0n && n < 1n << 64n);
+  const bytes = new Uint8Array(8);
+  new DataView(bytes.buffer).setBigUint64(0, n, true);
+  return hex(bytes);
+}
+
+export type BearerOrder = {
+  home: string; slot: string; changes: { kind: bigint; delta: bigint }[];
+  cash: bigint; token?: { asset: string; amount: bigint };
+  action: Record<string, unknown>;
+};
+
+/** AutopoieticVenue::lock rounds each reserve and accumulator buy-in up.
+ * Burn uses the node's checked next-slot position (rounded down). */
+export function lpOrder(g: GaugeReply, opening: ReturnType<typeof liveOpening>, shares: bigint,
+    exit: boolean, cursor = 0) {
+  const { key, vault, books } = opening;
+  const { depth } = vault;
+  if (shares <= 0n || shares >= Q) throw new Error("Enter a positive share count within the ledger limit.");
+  const position = exit ? g.position : null;
+  if (exit && (!position?.unlocked || BigInt(position.shares) !== shares))
+    throw new Error("Only unlocked shares with a current quote can exit.");
+  if (!exit && shares < key.minShares) throw new Error("Minimum deposit is " + key.minShares + " shares.");
+  if (!exit && key.hasDealer) throw new Error("Use the venue client to deposit the additional dealer assets.");
+  if (position?.claims.some(c => c.amount !== "0")) throw new Error("This exit also pays claims. Use the venue client.");
+  check(Number.isInteger(cursor) && cursor >= 0 && cursor <= key.prices.length);
+  const epoch = BigInt(position?.epoch ?? g.epoch);
+  const cohort = g.cohorts.find(c => BigInt(c.epoch) === epoch);
+  const baseLots = position ? BigInt(position.baseLots) : depth ? up(shares * vault.baseLots, depth)
+    : shares * BigInt(key.prices.length - cursor);
+  const quote = position ? BigInt(position.quote) : depth ? up(shares * vault.quote, depth)
+    : shares * key.prices.slice(0, cursor).reduce((s, x) => s + x, 0n);
+  const fees = position ? BigInt(position.fees) : cohort ? up(shares * (vault.cumFee - BigInt(cohort.feeStartQ62)), Q) : 0n;
+  const patronage = position ? BigInt(position.patronage) : cohort
+    ? up(shares * (BigInt(g.rewardPerShareQ62) - BigInt(cohort.rewardStartQ62)), Q) : 0n;
+  const direction = exit ? 1n : -1n;
+  const moves = new Map<bigint, bigint>();
+  for (const [asset, n] of [[key.base, baseLots * key.lotSize], [key.quote, quote + fees], [key.reward, patronage]] as const)
+    if (n) moves.set(asset, (moves.get(asset) ?? 0n) + direction * n);
+  const tokens = [...moves.keys()].filter(x => x !== 0n);
+  if (tokens.length > 1) throw new Error("This move needs more than one ordinary token reserve.");
+  const asset = tokens[0];
+  const leg = position ? "02" + word(epoch) + word(shares)
+    : "01" + word(shares) + (depth ? "00" : "01" + word(BigInt(cursor)));
+  const order: BearerOrder = {
+    home: g.venue.address, slot: g.quoteSlot, cash: moves.get(0n) ?? 0n,
+    ...(asset !== undefined && { token: { asset: String(asset), amount: moves.get(asset)! } }),
+    changes: [{ kind: BigInt.asUintN(64, Q + epoch), delta: -direction * shares }],
+    action: { do: "autopoietic_venue", leg_hex: books + leg },
+  };
+  return { order, baseLots, quote, fees, patronage, epoch };
+}
+
+export const actionFee = 5000n;
+export function bearerAction(order: BearerOrder, signer: string, salt: string, signature = "") {
+  check(/^[a-f0-9]{64}$/.test(signer) && /^[a-f0-9]{64}$/.test(salt));
+  if (signature && !/^[a-f0-9]{128}$/.test(signature)) throw new Error("Check the detached account signature.");
+  return { ...order.action, fee: new U64(actionFee), salt: words(salt),
+    payer: { account: { signer_pubkey_hex: signer, signature_hex: signature } } };
+}
+
+export type BearerQuote = {
+  home: string; slot: string; message_hex: string; tx: string; holder: string;
+  lamports: string; asset: string; amount: string;
+  rights: { kind: string; asset: string; change: string; balance: string }[];
+};
+
+/** Check every displayed credit and debit against the local draft. The external
+ * signer must independently derive the message from the reviewed action. */
+export function checkBearer(q: BearerQuote, order: BearerOrder) {
+  check(q.home === order.home && q.slot === order.slot && q.lamports === String(order.cash - actionFee) &&
+    q.amount === String(order.token?.amount ?? 0n) && (!order.token || q.asset === order.token.asset) &&
+    /^[a-f0-9]{64}$/.test(q.tx) && /^[a-f0-9]{64}$/.test(q.holder) && /^(?:[a-f0-9]{2})+$/.test(q.message_hex));
+  const changes = order.changes.filter(c => c.delta);
+  check(q.rights.length === changes.length && changes.every(c =>
+    q.rights.some(r => r.kind === String(c.kind) && r.change === String(c.delta))));
+  for (const r of q.rights) if (natural(r.balance) + BigInt(r.change) < 0n)
+    throw new Error("This account does not hold enough bearer units.");
+  return q;
 }
