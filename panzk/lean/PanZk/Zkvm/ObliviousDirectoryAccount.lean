@@ -819,8 +819,8 @@ def classifyRegistrationRefusal (st : DirState) (verified : Bool) (nameKey : Dig
   else none
 
 /-- Public inputs to the proof of a locator derivation and registration.
-The certificate itself is identified by the digest of its authenticated
-payload. The same verifier handles direct and L1-ordered registrations. -/
+Direct and L1-ordered registrations present the same certificate bytes.
+In the latter case these must also open the payload digest in the queue. -/
 structure Registration where
   toprfKey : Digest50
   nameKey : Digest50
@@ -837,6 +837,11 @@ def registrationDigest (home : Digest50) (r : Registration) : Digest50 :=
     bitVec256ToLeBytes r.ownerPin ++ bitVec256ToLeBytes r.ctDigest ++ bitVec256ToLeBytes r.blobDigest ++
     le8 (BitVec.ofNat 64 r.leaseExpiry) ++ bitVec256ToLeBytes r.feeNullifier)
 
+/-- The first 32 bytes of the tagged 50-byte hash in little-endian order,
+as in the host's Forced::digest. -/
+def forcedPayloadDigest (payload : List UInt8) : BitVec 256 :=
+  (turboShake12 0x1F ("DRGDIR/PAYLOAD/v3".toUTF8.data.toList ++ payload)).setWidth 256
+
 def updateDigest (home key : Digest50) (seq : Nat) (owner ct blob : BitVec 256) (lease : Nat) : Digest50 :=
   turboShake12 0x1F ("DRGDIR/UPDATE/v3".toUTF8.data.toList ++ home.toLeBytes ++ key.toLeBytes ++
     le8 (BitVec.ofNat 64 seq) ++ bitVec256ToLeBytes owner ++ bitVec256ToLeBytes ct ++
@@ -849,14 +854,14 @@ The secret locator need never appear on the public action. -/
 structure Verifier where
   home : Digest50
   deriveKey : Digest50 → NameLocator → Option Digest50
-  certifiedKey : Digest50 → Digest50 → BitVec 256 → Option (NameMode × Digest50)
+  certifiedKey : Digest50 → Digest50 → List UInt8 → Option (NameMode × Digest50)
   pinOf : List UInt8 → PrincipalPin
   verifyUpdate : List UInt8 → Digest50 → List UInt8 → Bool
   sound : ∀ top stmt proof mode key,
     certifiedKey top stmt proof = some (mode, key) →
     ∃ loc, loc.mode = mode ∧ deriveKey top loc = some key
 
-def certified (v : Verifier) (r : Registration) (proof : BitVec 256) : Bool :=
+def certified (v : Verifier) (r : Registration) (proof : List UInt8) : Bool :=
   decide (r.leaseExpiry < 2^64) &&
     decide (v.certifiedKey r.toprfKey (registrationDigest v.home r) proof = some (r.mode, r.nameKey))
 
@@ -864,7 +869,7 @@ def ForcedRegItem.statement (item : ForcedRegItem) (st : DirState) : Registratio
   ⟨st.toprfKeyCommit, item.nameKey, item.mode, item.ownerPin, item.aeadCtDigest, item.blobDigest,
     item.leaseExpiry, item.feeNullifier⟩
 
-theorem certified_locator {v : Verifier} {r : Registration} {proof : BitVec 256}
+theorem certified_locator {v : Verifier} {r : Registration} {proof : List UInt8}
     (ok : certified v r proof = true) :
     v.certifiedKey r.toprfKey (registrationDigest v.home r) proof = some (r.mode, r.nameKey) ∧
     ∃ loc, loc.mode = r.mode ∧ v.deriveKey r.toprfKey loc = some r.nameKey := by
@@ -907,7 +912,7 @@ inductive DirectoryAction where
       (blobDigest : BitVec 256)
       (leaseExpiry : Nat)
       (feeNullifier : BitVec 256)
-      (payloadDigest : BitVec 256)
+      (payload : List UInt8)
   | updateOrRotate
       (nameKey : Digest50)
       (newSeq : Nat)
@@ -917,7 +922,7 @@ inductive DirectoryAction where
       (newLeaseExpiry : Nat)
       (publicKey signature : List UInt8)
   | enqueueForced (item : ForcedRegItem)
-  | drainForced
+  | drainForced (payload : List UInt8)
   | advanceClockWheel (nextSlot : Nat)
   | sealBatch (batchSlot : Nat)
 
@@ -962,27 +967,29 @@ def directoryStep (v : Verifier) (st : DirState) : DirectoryAction → Option Di
     if item.enqueuedSlot == st.currentSlot.toNat && decide (item.leaseExpiry < 2^64) then
       some { st with forcedQueue := st.forcedQueue ++ [item] }
     else none
-  | .drainForced =>
+  | .drainForced payload =>
     match st.forcedQueue with
     | [] => none
     | item :: rest =>
-      match classifyRegistrationRefusal st (certified v (item.statement st) item.payloadDigest) item.nameKey item.mode
-              item.leaseExpiry item.feeNullifier with
-      | none =>
-        let stInserted := insertValidatedRegistration st item.nameKey item.mode item.ownerPin
-          item.aeadCtDigest item.blobDigest item.leaseExpiry item.feeNullifier
-        some { stInserted with forcedQueue := rest }
-      | some reason =>
-        let receipt : ForcedRefusalReceipt := {
-          enqueuedSlot := item.enqueuedSlot
-          settledSlot := st.currentSlot.toNat
-          nameKey := item.nameKey
-          feeNullifier := item.feeNullifier
-          reason := reason
-        }
-        some { st with
-          forcedQueue := rest
-          refusalReceipts := receipt :: st.refusalReceipts }
+      if forcedPayloadDigest payload = item.payloadDigest then
+        match classifyRegistrationRefusal st (certified v (item.statement st) payload) item.nameKey item.mode
+                item.leaseExpiry item.feeNullifier with
+        | none =>
+          let stInserted := insertValidatedRegistration st item.nameKey item.mode item.ownerPin
+            item.aeadCtDigest item.blobDigest item.leaseExpiry item.feeNullifier
+          some { stInserted with forcedQueue := rest }
+        | some reason =>
+          let receipt : ForcedRefusalReceipt := {
+            enqueuedSlot := item.enqueuedSlot
+            settledSlot := st.currentSlot.toNat
+            nameKey := item.nameKey
+            feeNullifier := item.feeNullifier
+            reason := reason
+          }
+          some { st with
+            forcedQueue := rest
+            refusalReceipts := receipt :: st.refusalReceipts }
+      else none
   | .advanceClockWheel nextSlot =>
     if decide (st.currentSlot.toNat ≤ nextSlot ∧ nextSlot < 2^64) then
       let entries' := st.entries.filter (fun e => !isExpiredGlobalHandle nextSlot e)
@@ -1239,14 +1246,17 @@ theorem directoryStep_preserves_inv {st st' : DirState} {act : DirectoryAction}
       exact ⟨hInv.windowPos, hInv.sortedValid, hInv.gapRootConsistent, hInv.recordRootConsistent,
         hInv.entriesUnique, hInv.entriesSeqPos, hInv.keyEntryBijection, hInv.wheelConsistent⟩
     · cases hStep
-  | drainForced =>
+  | drainForced payload =>
     dsimp only [directoryStep] at hStep
     cases hQ : st.forcedQueue with
     | nil => rw [hQ] at hStep; cases hStep
     | cons item rest =>
       rw [hQ] at hStep
       dsimp only at hStep
-      cases hCl : classifyRegistrationRefusal st (certified v (item.statement st) item.payloadDigest) item.nameKey item.mode
+      by_cases opened : forcedPayloadDigest payload = item.payloadDigest
+      case neg => rw [ite_eq_right opened] at hStep; cases hStep
+      rw [ite_eq_left opened] at hStep
+      cases hCl : classifyRegistrationRefusal st (certified v (item.statement st) payload) item.nameKey item.mode
                     item.leaseExpiry item.feeNullifier with
       | none =>
         rw [hCl] at hStep
@@ -1358,10 +1368,19 @@ theorem advanceClockWheel_preserves_non_globalHandle {st st' : DirState} {nextSl
     simp [isExpiredGlobalHandle, hBeqFalse]
   · cases hStep
 
+/-- Changing the queued payload cannot produce a refusal receipt or consume
+the registration. The operator must open the exact digest first. -/
+theorem wrong_forced_payload_refused {st : DirState} {item : ForcedRegItem}
+    {rest : List ForcedRegItem} {payload : List UInt8}
+    (head : st.forcedQueue = item :: rest)
+    (wrong : forcedPayloadDigest payload ≠ item.payloadDigest) :
+    directoryStep v st (.drainForced payload) = none := by
+  simp only [directoryStep, head, ite_eq_right wrong]
+
 /-- Successful registration requires the certificate for this exact
 statement and a derivation from a locator of the registered mode. -/
 theorem register_requires_certificate {st st' : DirState} {key : Digest50} {mode : NameMode}
-    {pin ct blob nf proof : BitVec 256} {lease : Nat}
+    {pin ct blob nf : BitVec 256} {proof : List UInt8} {lease : Nat}
     (step : directoryStep v st (.register key mode pin ct blob lease nf proof) = some st') :
     let r : Registration := ⟨st.toprfKeyCommit, key, mode, pin, ct, blob, lease, nf⟩
     v.certifiedKey st.toprfKeyCommit (registrationDigest v.home r) proof = some (mode, key) ∧
@@ -1519,14 +1538,17 @@ private theorem directoryStep_preserves_refusalReceipts {st st' : DirState} {act
     dsimp only [directoryStep] at hStep
     split at hStep <;> cases hStep
     exact hr
-  | drainForced =>
+  | drainForced payload =>
     dsimp only [directoryStep] at hStep
     cases hQ : st.forcedQueue with
     | nil => rw [hQ] at hStep; cases hStep
     | cons item rest =>
       rw [hQ] at hStep
       dsimp only at hStep
-      cases hCl : classifyRegistrationRefusal st (certified v (item.statement st) item.payloadDigest) item.nameKey item.mode
+      by_cases opened : forcedPayloadDigest payload = item.payloadDigest
+      case neg => rw [ite_eq_right opened] at hStep; cases hStep
+      rw [ite_eq_left opened] at hStep
+      cases hCl : classifyRegistrationRefusal st (certified v (item.statement st) payload) item.nameKey item.mode
                     item.leaseExpiry item.feeNullifier with
       | none =>
         rw [hCl] at hStep; cases hStep; exact hr
@@ -1555,14 +1577,17 @@ private theorem directoryStep_preserves_forceWindow {st st' : DirState} {act : D
     · split at hStep <;> cases hStep; rfl
   | enqueueForced _ =>
     dsimp only [directoryStep] at hStep; split at hStep <;> cases hStep; rfl
-  | drainForced =>
+  | drainForced payload =>
     dsimp only [directoryStep] at hStep
     cases hQ : st.forcedQueue with
     | nil => rw [hQ] at hStep; cases hStep
     | cons item rest =>
       rw [hQ] at hStep
       dsimp only at hStep
-      cases hCl : classifyRegistrationRefusal st (certified v (item.statement st) item.payloadDigest) item.nameKey item.mode
+      by_cases opened : forcedPayloadDigest payload = item.payloadDigest
+      case neg => rw [ite_eq_right opened] at hStep; cases hStep
+      rw [ite_eq_left opened] at hStep
+      cases hCl : classifyRegistrationRefusal st (certified v (item.statement st) payload) item.nameKey item.mode
                     item.leaseExpiry item.feeNullifier <;>
         rw [hCl] at hStep <;> cases hStep <;> rfl
   | advanceClockWheel _ =>
@@ -1610,12 +1635,15 @@ private theorem clock_before_seal (acts : List DirectoryAction) {s t : DirState}
       exact Nat.le_trans (directoryStep_clock_mono step) (ih run)
 
 /-- The exact change made by a drain, even when identical requests or receipts already exist. -/
-def ForcedDisposition (v : Verifier) (item : ForcedRegItem) (s t : DirState) : Prop :=
+def ForcedDisposition (v : Verifier) (item : ForcedRegItem) (payload : List UInt8) (s t : DirState) : Prop :=
+  forcedPayloadDigest payload = item.payloadDigest ∧
   (∃ tail, s.forcedQueue = item :: tail ∧ t.forcedQueue = tail) ∧
-  (t.entries = ⟨item.nameKey, item.mode, 1, item.ownerPin, item.aeadCtDigest,
+  (classifyRegistrationRefusal s (certified v (item.statement s) payload)
+      item.nameKey item.mode item.leaseExpiry item.feeNullifier = none ∧
+    t.entries = ⟨item.nameKey, item.mode, 1, item.ownerPin, item.aeadCtDigest,
       item.blobDigest, item.leaseExpiry⟩ :: s.entries ∧
     t.spentNullifiers = item.feeNullifier :: s.spentNullifiers ∨
-   ∃ reason, classifyRegistrationRefusal s (certified v (item.statement s) item.payloadDigest)
+   ∃ reason, classifyRegistrationRefusal s (certified v (item.statement s) payload)
       item.nameKey item.mode item.leaseExpiry item.feeNullifier = some reason ∧
     t.refusalReceipts = ⟨item.enqueuedSlot, s.currentSlot.toNat, item.nameKey,
       item.feeNullifier, reason⟩ :: s.refusalReceipts)
@@ -1624,7 +1652,7 @@ private theorem directoryStep_settled_or_still_queued {st st' : DirState} {act :
     {item : ForcedRegItem}
     (hStep : directoryStep v st act = some st')
     (hIn : item ∈ st.forcedQueue) :
-    item ∈ st'.forcedQueue ∨ (act = .drainForced ∧ ForcedDisposition v item st st') := by
+    item ∈ st'.forcedQueue ∨ (∃ payload, act = .drainForced payload ∧ ForcedDisposition v item payload st st') := by
   cases act with
   | register _ _ _ _ _ _ _ _ =>
     dsimp only [directoryStep] at hStep
@@ -1640,26 +1668,29 @@ private theorem directoryStep_settled_or_still_queued {st st' : DirState} {act :
     dsimp only [directoryStep] at hStep
     split at hStep <;> cases hStep
     exact .inl (List.mem_append_left _ hIn)
-  | drainForced =>
+  | drainForced payload =>
     dsimp only [directoryStep] at hStep
     cases hQ : st.forcedQueue with
     | nil => rw [hQ] at hIn; nomatch hIn
     | cons head rest =>
       rw [hQ] at hStep hIn
       dsimp only at hStep
-      cases hCl : classifyRegistrationRefusal st (certified v (head.statement st) head.payloadDigest) head.nameKey head.mode
+      by_cases opened : forcedPayloadDigest payload = head.payloadDigest
+      case neg => rw [ite_eq_right opened] at hStep; cases hStep
+      rw [ite_eq_left opened] at hStep
+      cases hCl : classifyRegistrationRefusal st (certified v (head.statement st) payload) head.nameKey head.mode
                     head.leaseExpiry head.feeNullifier with
       | none =>
         rw [hCl] at hStep
         cases hStep
         rcases List.mem_cons.mp hIn with rfl | hTail
-        · exact .inr ⟨rfl, ⟨rest, hQ, rfl⟩, .inl ⟨rfl, rfl⟩⟩
+        · exact .inr ⟨payload, rfl, opened, ⟨rest, hQ, rfl⟩, .inl ⟨hCl, rfl, rfl⟩⟩
         · exact .inl hTail
       | some reason =>
         rw [hCl] at hStep
         cases hStep
         rcases List.mem_cons.mp hIn with rfl | hTail
-        · exact .inr ⟨rfl, ⟨rest, hQ, rfl⟩, .inr ⟨reason, hCl, rfl⟩⟩
+        · exact .inr ⟨payload, rfl, opened, ⟨rest, hQ, rfl⟩, .inr ⟨reason, hCl, rfl⟩⟩
         · exact .inl hTail
   | advanceClockWheel _ =>
     dsimp only [directoryStep] at hStep
@@ -1705,13 +1736,13 @@ theorem forced_registration_uncensorable_within_window
     (queued : item ∈ st₀.forcedQueue) (submitted : item.enqueuedSlot ≤ st₀.currentSlot.toNat)
     (scheduled : batchSlot = item.enqueuedSlot + st₀.forceWindow.toNat)
     (run : directorySteps v st₀ (acts ++ [.sealBatch batchSlot]) = some stₙ) :
-    ∃ (before after : List DirectoryAction) (s t : DirState),
-      acts = before ++ .drainForced :: after ∧
-      directorySteps v st₀ before = some s ∧ directoryStep v s .drainForced = some t ∧
+    ∃ (before after : List DirectoryAction) (payload : List UInt8) (s t : DirState),
+      acts = before ++ .drainForced payload :: after ∧
+      directorySteps v st₀ before = some s ∧ directoryStep v s (.drainForced payload) = some t ∧
       directorySteps v t (after ++ [.sealBatch batchSlot]) = some stₙ ∧
       item.enqueuedSlot ≤ s.currentSlot.toNat ∧
       s.currentSlot.toNat ≤ item.enqueuedSlot + st₀.forceWindow.toNat ∧
-      ForcedDisposition v item s t ∧
+      ForcedDisposition v item payload s t ∧
       ∀ r ∈ t.refusalReceipts, r ∈ stₙ.refusalReceipts := by
   induction acts generalizing st₀ with
   | nil =>
@@ -1725,17 +1756,40 @@ theorem forced_registration_uncensorable_within_window
     | none => rw [step] at run; cases run
     | some st₁ =>
       rw [step] at run
-      rcases directoryStep_settled_or_still_queued step queued with still | ⟨rfl, disposed⟩
+      rcases directoryStep_settled_or_still_queued step queued with still | ⟨payload, rfl, disposed⟩
       · have window := directoryStep_preserves_forceWindow step
-        obtain ⟨before, after, s, t, eq, pre, drain, post, lo, hi, disp, keep⟩ :=
+        obtain ⟨before, after, payload, s, t, eq, pre, drain, post, lo, hi, disp, keep⟩ :=
           ih st₁ still (Nat.le_trans submitted (directoryStep_clock_mono step))
             (by rw [window, scheduled]) run
         rw [window] at hi
-        refine ⟨a :: before, after, s, t, by rw [eq]; rfl, ?_, drain, post, lo, hi, disp, keep⟩
+        refine ⟨a :: before, after, payload, s, t, by rw [eq]; rfl, ?_, drain, post, lo, hi, disp, keep⟩
         simp only [directorySteps, step]
         exact pre
-      · exact ⟨[], rest, st₀, st₁, rfl, rfl, step, run, submitted, scheduled ▸ upper, disposed,
+      · exact ⟨[], rest, payload, st₀, st₁, rfl, rfl, step, run, submitted, scheduled ▸ upper, disposed,
           directorySteps_preserve_refusalReceipts _ run⟩
+
+private theorem trace_with_opening (v : Verifier) (payload : List UInt8) (digest : BitVec 256)
+    (committed : forcedPayloadDigest payload = digest) :
+    let item : ForcedRegItem :=
+      { enqueuedSlot := 0, nameKey := 7#400, mode := .scopedPublic, ownerPin := 1#256,
+        aeadCtDigest := 2#256, blobDigest := 3#256, leaseExpiry := 0, feeNullifier := 4#256,
+        payloadDigest := digest }
+    let st₀ : DirState := { DirState.genesis Digest50.zero with forcedQueue := [item] }
+    item ∈ st₀.forcedQueue ∧
+    item.enqueuedSlot ≤ st₀.currentSlot.toNat ∧
+    16 = item.enqueuedSlot + st₀.forceWindow.toNat ∧
+    directoryStep v st₀ (.sealBatch 16) = none ∧
+    (directorySteps v st₀ ([DirectoryAction.drainForced payload] ++ [.sealBatch 16])).isSome = true := by
+  intro item st₀
+  have mem : item ∈ st₀.forcedQueue := List.mem_cons_self
+  have due : item.enqueuedSlot + st₀.forceWindow.toNat ≤ 16 := Nat.le_refl 16
+  refine ⟨mem, Nat.le_refl 0, rfl, sealBatch_refused_while_due _ _ _ mem due, ?_⟩
+  have q : st₀.forcedQueue = [item] := rfl
+  simp only [List.cons_append, List.nil_append, directorySteps, directoryStep, q]
+  have opened : forcedPayloadDigest payload = item.payloadDigest := committed
+  rw [ite_eq_left opened]
+  cases classifyRegistrationRefusal st₀ (certified v (item.statement st₀) payload)
+    item.nameKey item.mode item.leaseExpiry item.feeNullifier <;> rfl
 
 /-- The premises of `forced_registration_uncensorable_within_window` are met together. With one item queued at
 genesis, where the window is 16 slots, the batch at slot 16 is refused, and taking the item first and then sealing
@@ -1744,23 +1798,17 @@ theorem forced_registration_trace_witness (v : Verifier) :
     let item : ForcedRegItem :=
       { enqueuedSlot := 0, nameKey := 7#400, mode := .scopedPublic, ownerPin := 1#256,
         aeadCtDigest := 2#256, blobDigest := 3#256, leaseExpiry := 0, feeNullifier := 4#256,
-        payloadDigest := 5#256 }
+        payloadDigest := forcedPayloadDigest [] }
     let st₀ : DirState := { DirState.genesis Digest50.zero with forcedQueue := [item] }
     item ∈ st₀.forcedQueue ∧
     item.enqueuedSlot ≤ st₀.currentSlot.toNat ∧
     16 = item.enqueuedSlot + st₀.forceWindow.toNat ∧
     directoryStep v st₀ (.sealBatch 16) = none ∧
-    (directorySteps v st₀ ([DirectoryAction.drainForced] ++ [.sealBatch 16])).isSome = true := by
-  intro item st₀
-  have mem : item ∈ st₀.forcedQueue := List.mem_cons_self
-  have due : item.enqueuedSlot + st₀.forceWindow.toNat ≤ 16 := by unfold st₀ item; decide
-  refine ⟨mem, by unfold st₀ item; decide, by unfold st₀ item; decide, sealBatch_refused_while_due _ _ _ mem due, ?_⟩
-  have q : st₀.forcedQueue = [item] := rfl
-  simp only [List.cons_append, List.nil_append, directorySteps, directoryStep, q]
-  cases classifyRegistrationRefusal st₀ (certified v (item.statement st₀) item.payloadDigest)
-    item.nameKey item.mode item.leaseExpiry item.feeNullifier <;> rfl
+    (directorySteps v st₀ ([DirectoryAction.drainForced []] ++ [.sealBatch 16])).isSome = true := by
+  exact trace_with_opening v [] (forcedPayloadDigest []) rfl
 
-#assert_std_axioms settled_step_unique
+#assert_std_axioms trace_with_opening
+#assert_std_axioms settled_step_unique wrong_forced_payload_refused
 #assert_std_axioms dirStatePreimage_length certified_locator register_requires_certificate update_requires_owner
 #assert_std_axioms maxKey400_pos
 #assert_std_axioms NameMode.toByte_inj
