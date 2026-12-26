@@ -2860,7 +2860,7 @@ mod tests {
         };
         let mut allowed = BTreeMap::new();
         for (i, v) in [Vendor::AmdSevSnp, Vendor::IntelTdx, Vendor::AwsNitro].into_iter().enumerate() {
-            allowed.insert(v, BTreeSet::from([sha384(TEST_BINS[i])]));
+            allowed.insert(v, BTreeSet::from([tee_verify_core::synthetic::measured(v, sha384(TEST_BINS[i]))]));
         }
         let mut addrs = Vec::new();
         let mut handles = Vec::new();

@@ -927,8 +927,17 @@ closed-by-proofs	panzk-zkvm	test:solana_squared_e2e	-	closing::a_market_settles_
 private-l3-runtime	panzk-zkvm	test:solana_squared_private_l3	-	-	light	-	--nocapture
 closed-by-proofs	dsig-slab	lib	-	intmul::tests::a_mask_for_the_wider intmul::tests::the_transparent_shape	light	-	-
 closed-by-proofs	panzk-zkvm	lib	-	solana_squared::fission_child::	light	-	--nocapture
-lean-known-answers	dsig-piop	test:lean_known_answers	-	-	heavy	DSIG_KATS=/tank/lanes/dww-integ-loop/src/dsig-v2/lean/.lake/build/bin/dsig-kats LEAN_NUM_THREADS=6	--ignored --nocapture
+lean-known-answers	dsig-piop	test:lean_known_answers	-	-	heavy	DSIG_KATS=/tank/lanes/dww-integ-loop/src/dsig-v2/lean/.lake/build/bin/dsig-kats LEAN_NUM_THREADS=6 GATE_GB=1	--ignored --nocapture
 night-web-docs	solana-squared-node	lib	-	markets::tests::the_guide_ the_server_speaks_solanas_json_rpc	light	-	-
 settler-pay	panzk-zkvm	test:solana_squared_e2e	-	a_check_pays_who_carried_it a_hand_off_signs_every_field deposit_batch_settle_withdraw nothing_is_done_twice mempool::	light	SOLANA_SQUARED_SBF_SO=../../../dsig-v2/crates/crossing-counter-sbf/artifacts/vault_node.so	--nocapture
 settler-pay	panzk-zkvm	test:solana_squared_e2e	-	a_hand_off_signs_every_field	light	-	--nocapture
 flow-keeper	panzk-zkvm	lib	-	solana_squared::flow_keeper:: solana_squared::flow_settle:: solana_squared::flow_curve::	light	-	--nocapture
+identity	dregg-id	test:verify_cursor	-	-	light	-	-
+condenser	dragons-breath-condenser	lib	-	condenser_net:: net_pool:: wire::	light	-	-
+condenser	dragons-breath-condenser	lib	-	dead_drop:: dead_drop_net::	light	-	-
+condenser	dragons-breath-condenser	lib	-	program:: hypergraph_bridge:: gguf:: sparse_moe:: spec_verify:: tiny_llm::	light	-	-
+condenser	dragons-breath-condenser	bin:dragon_dead_drop	-	delivery::	light	-	-
+condenser	dragons-breath-condenser	test:dead_drop_daemon	-	-	light	-	-
+condenser	dragons-breath-condenser	test:triad_e2e	-	-	light	-	-
+condenser	dragons-breath-condenser	test:net_workers	-	-	light	-	-
+ssq-crossing	panzk-zkvm	test:solana_squared_e2e	-	crossing::	light	-	--nocapture
