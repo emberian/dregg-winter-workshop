@@ -580,3 +580,36 @@ fn a_compact_slot_order_is_void_for_nobody_who_sealed_it_well() {
         assert_eq!(slots.key_part(&twin_lane, &twin_prev, 0, &[&twin], &keys, ProofPolicy::Smallest).unwrap_err(), SlotBlindError::Part(SuccinctError::TooFewValidReleases));
     }
 }
+
+#[test]
+fn incremental_quorums_match_the_distinct_members_at_every_prefix() {
+    let mut f = fix(0);
+    let ballot = Ballot { lane: f.com.round(7, 0), phase: Phase::Prevote, batch: [5; 50] };
+    let votes: Vec<_> = [2, 2, 0, 3, 1].into_iter().map(|i: usize| f.members[i].sign(&[ballot]).pop().unwrap()).collect();
+    for weights in [None, Some(vec![4, 2, 1, 3]), Some(vec![u64::MAX, 0, 1, 0]), Some(vec![2, 1])] {
+        if let Some(of) = weights {
+            f.com.weigh(7, Weights { total: 10, of, before: vec![] });
+        }
+        for seq in [6, 7, 8] {
+            let mut count = VoteCount::default();
+            let mut seen = BTreeSet::new();
+            for member in [2, 2, 0, 3, 1, 100] {
+                if seen.insert(member) {
+                    count.add_member(&f.com, seq, member);
+                }
+                assert_eq!(count.reached(&f.com, seq), f.com.reached(seq, &seen));
+            }
+        }
+        let mut seen = BTreeSet::new();
+        for v in &votes {
+            if !f.com.reached(7, &seen) && f.com.vote_ok(v) {
+                seen.insert(v.signed.member);
+            }
+        }
+        let got = Certificate::gather_from(&f.com, ballot, votes.iter());
+        assert_eq!(got.is_ok(), f.com.reached(7, &seen));
+        if let Ok(cert) = got {
+            assert!(cert.votes.iter().map(|v| v.0.member).eq(seen));
+        }
+    }
+}

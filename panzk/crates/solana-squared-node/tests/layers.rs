@@ -8,7 +8,19 @@ use std::time::{Duration, Instant};
 use serde_json::{Value, json};
 use solana_squared_node::cli::{LocalnetHandle, LocalnetOptions, localnet_up};
 
+#[path = "multi_node/ports.rs"]
+mod ports;
+
 struct Net(LocalnetHandle);
+
+#[test]
+fn concurrent_localnets_reserve_disjoint_ports() {
+    let (a, b) = (ports::free_ports(), ports::free_ports());
+    assert!(a.abs_diff(b) >= 96);
+    for base in [a, b] {
+        assert!(std::net::TcpListener::bind(("127.0.0.1", base + 95)).is_err());
+    }
+}
 
 impl Drop for Net {
     fn drop(&mut self) {
@@ -43,7 +55,8 @@ impl Net {
     }
 }
 
-fn up(base_port: u16) -> (tempfile::TempDir, Net) {
+fn up() -> (tempfile::TempDir, Net) {
+    let base_port = ports::free_ports();
     let dir = tempfile::tempdir().unwrap();
     let counter = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../dsig-v2/crates/crossing-counter-sbf/artifacts/crossing_counter.so");
     let o = LocalnetOptions { base_port, layers: Some(counter), binary: Some(PathBuf::from(env!("CARGO_BIN_EXE_solana-squared"))), ..LocalnetOptions::new(dir.path().join("net")) };
@@ -55,7 +68,7 @@ fn up(base_port: u16) -> (tempfile::TempDir, Net) {
 
 #[test]
 fn an_account_goes_down_and_comes_home_with_and_without_the_collector() {
-    let (_dir, n) = up(21_300);
+    let (_dir, n) = up();
     assert_eq!(n.ask(false, "/network", json!(null)).unwrap()["layers"], true);
     let trip = n.ask(true, "/layers/trips", json!({})).unwrap();
     let id = trip["id"].as_str().unwrap().to_owned();

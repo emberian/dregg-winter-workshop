@@ -20,6 +20,7 @@
 //! tickets are never opened again, and those who sent them are told. The seats say which those are ([`Sequencer::on_spent`]).
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::sync::Arc;
 
 use dsig_solana_wire::keccak::HostKeccak256;
 use dsig_solana_wire::ledger_run::Crossing;
@@ -27,7 +28,7 @@ use dsig_solana_wire::samasika::Preconf;
 use ed25519_dalek::{Signer as _, SigningKey};
 use panzk_zkvm::checked;
 use panzk_zkvm::solana_squared::batch::Availability;
-use panzk_zkvm::solana_squared::blind_seq::{Lane, MOST_SLOT_ORDERS, Phase, Reservation, SealedOrder, Vote};
+use panzk_zkvm::solana_squared::blind_seq::{Ballot, Lane, MOST_SLOT_ORDERS, Phase, Reservation, SealedOrder, Vote, VoteCount};
 use panzk_zkvm::solana_squared::economics::{Answer, Desk, Prices, Risk};
 use panzk_zkvm::solana_squared::operator::Bond;
 use panzk_zkvm::solana_squared::flow_share_proof::{FlowShareProof, verify_flow_share};
@@ -55,7 +56,7 @@ use crate::config::{L1ExecutionKind, load_ed25519_signing_key};
 use crate::l1_shown::Shown;
 use crate::l1::RUN_SHOWN;
 use crate::slots::{self, slot_fees};
-use crate::anchor::{AnchorVote, MICRO_BATCH_VIEW_TIMEOUT_MS, SealWire, batch_seal};
+use crate::anchor::{AnchorVote, SealVotes, MICRO_BATCH_VIEW_TIMEOUT_MS, SealWire, batch_seal};
 use crate::inclusion::{Heard, Lists, listed};
 use crate::inputs::{Inputs, Shows, won_for};
 use crate::l1_proof::{self, Claimed, Takes, Words};
@@ -286,6 +287,7 @@ struct Asked {
 #[derive(Default)]
 struct Tally {
     votes: BTreeMap<(u64, Phase, u32), Vote>,
+    counts: BTreeMap<(u64, Phase), (Ballot, Option<(u64, u64, Root, u64)>, VoteCount)>,
     polkas: BTreeMap<u64, BlindCert>,
 }
 
@@ -305,12 +307,24 @@ impl Tally {
         if b.batch != *root || b.lane != c.com.round(b.lane.seq, b.lane.round) || b.phase == Phase::Prevote && self.polkas.contains_key(&b.lane.round) {
             return (None, fault);
         }
-        let votes: Vec<Vote> = self.votes.range((b.lane.round, b.phase, 0)..=(b.lane.round, b.phase, u32::MAX)).map(|v| v.1.clone()).collect();
-        if !c.com.reached(b.lane.seq, &votes.iter().filter(|v| v.ballot == b).map(|v| v.signed.member).collect()) {
+        let votes = self.votes.range((b.lane.round, b.phase, 0)..=(b.lane.round, b.phase, u32::MAX)).map(|v| v.1);
+        let count = self.counts.entry((b.lane.round, b.phase)).or_insert((b, c.weighed, VoteCount::default()));
+        if (count.0, count.1) != (b, c.weighed) {
+            // A change of chain or stake may change what all earlier votes weigh.
+            *count = (b, c.weighed, VoteCount::default());
+            for v in votes.clone().filter(|v| v.ballot == b) {
+                count.2.add_member(&c.com, b.lane.seq, v.signed.member);
+            }
+        } else {
+            // A duplicate returned above. A replacement is for this batch and
+            // displaced a vote for a different batch, which did not count.
+            count.2.add_member(&c.com, b.lane.seq, member);
+        }
+        if !count.2.reached(&c.com, b.lane.seq) {
             return (None, fault);
         }
-        // Votes with a bad signature are left out, so a quorum of entries may be none yet.
-        let cert = BlindCert::gather(&c.com, b, &votes).ok();
+        // Only verified votes count in the certificate.
+        let cert = BlindCert::gather_from(&c.com, b, votes).ok();
         if let Some(p) = cert.as_ref().filter(|_| b.phase == Phase::Prevote) {
             self.polkas.insert(b.lane.round, p.clone());
         }
@@ -343,6 +357,7 @@ struct Turn {
 /// The batch that is with the committee.
 struct Flight {
     p: Proposal,
+    root: Digest,
     round_ms: u64,
     sent_ms: u64,
     tally: Tally,
@@ -458,13 +473,13 @@ struct Sequenced {
     /// The state before it, as the members name it.
     pre_state: [u8; 50],
     release: WireMsg,
-    how: Sequencing,
+    how: Arc<Sequencing>,
     var: u64,
     waiting: Vec<Waiting>,
     job: ProverJob,
     /// Another producer's batch, whose maker sees to it until then.
     until_ms: Option<u64>,
-    settled: Option<String>,
+    settled: Option<Arc<String>>,
     /// How many proofs of it were refused, and why the last one was.
     refused: Option<(u64, String)>,
     /// The members' signatures of its header, and of the state after it.
@@ -477,6 +492,25 @@ struct Sequenced {
     l1_proof: Option<Vec<u64>>,
 }
 
+fn resting_orders(
+    actions: impl Iterator<Item = MempoolAction>,
+    intents: impl Iterator<Item = [u8; 32]>,
+    taken: &BTreeMap<[u8; 32], MempoolAction>,
+    summed: &BTreeSet<[u8; 32]>,
+) -> Vec<MempoolAction> {
+    let mut first = BTreeMap::new();
+    for action in actions {
+        if let Some(id) = intent_of(&action) {
+            first.entry(id).or_insert(action);
+        }
+    }
+    intents.filter(|id| !summed.contains(id)).filter_map(|id| taken.get(&id).or_else(|| first.get(&id)).cloned()).collect()
+}
+
+fn retain_external<T>(claims: &mut Vec<T>, mut inside: impl Iterator<Item = bool>) {
+    claims.retain(|_| !inside.next().unwrap_or(false));
+}
+
 impl Sequenced {
     /// The claims that are legs of ledgers inside, by their places among the batch's, with what shows each.
     fn inside(&self) -> impl Iterator<Item = (usize, &ChildLeg)> {
@@ -486,9 +520,7 @@ impl Sequenced {
     /// What the batch's proof says once it has taken in the proofs of those: that they are not among its claims.
     fn told(&self) -> Result<Told, String> {
         let mut t = self.a.tape.told().map_err(why)?;
-        let inside: Vec<usize> = self.inside().map(|(i, _)| i).collect();
-        let mut at = 0..;
-        t.claims.retain(|_| !at.next().is_some_and(|i| inside.contains(&i)));
+        retain_external(&mut t.claims, self.a.proofs.iter().map(|p| matches!(p, Proof::Child(_))));
         Ok(t)
     }
 
@@ -626,13 +658,62 @@ enum Opens {
     Ticket(Ticket),
 }
 
+/// Scheduling only. Opening still verifies every column and release.
+struct RequiredColumns {
+    tickets: BTreeSet<Ticket>,
+    missing: BTreeSet<Ticket>,
+}
+
+impl RequiredColumns {
+    fn new(tickets: impl Iterator<Item = Ticket>, complete: impl Fn(&Ticket) -> bool) -> Self {
+        let tickets: BTreeSet<_> = tickets.collect();
+        let missing = tickets.iter().copied().filter(|at| !complete(at)).collect();
+        Self { tickets, missing }
+    }
+
+    fn update(&mut self, at: Ticket, complete: bool) {
+        if complete {
+            self.missing.remove(&at);
+        } else if self.tickets.contains(&at) {
+            self.missing.insert(at);
+        }
+    }
+}
+
+/// Try all shares first, then omit one at a time in member order. Swapping
+/// the omitted share with its successor keeps the remaining slice sorted.
+fn opening_shares<'a, T: Clone + 'a>(shares: impl ExactSizeIterator<Item = &'a T>, degree: usize, mut good: impl FnMut(&[T]) -> bool) -> Option<Vec<T>> {
+    if shares.len() <= degree {
+        return None;
+    }
+    let mut all: Vec<T> = shares.cloned().collect();
+    if good(&all) {
+        return Some(all);
+    }
+    if all.len() == degree + 1 {
+        return None;
+    }
+    let mut omitted = all.remove(0);
+    for i in 0..=all.len() {
+        if good(&all) {
+            return Some(all);
+        }
+        if let Some(next) = all.get_mut(i) {
+            std::mem::swap(&mut omitted, next);
+        }
+    }
+    None
+}
+
 /// The inputs of the batch that is made next. The members sign them ([`crate::anchor`]), and once a quorum has, they give what opens the orders' sum and the envelopes ([`crate::inputs`]).
 struct Sealing {
     public: PublicPart,
     of: Inputs,
     /// Where there are many producers: the slot that this one won for the batch, what shows that, and the proof of it, which the seats ask for, once it is made.
     won: Option<(Win, Making, Option<String>)>,
-    votes: Vec<AnchorVote>,
+    votes: SealVotes,
+    required: RequiredColumns,
+    inputs_hex: Arc<String>,
     seal: Option<SealWire>,
     /// What each member gave: its share, and its keys of the tickets in their order.
     shares: BTreeMap<u32, FlowBatchShare>,
@@ -656,7 +737,7 @@ impl Sealing {
             None => None,
             Some((_, _, proof)) => Some(proof.clone()?),
         };
-        Some(WireMsg::ProposeAnchor { seq: self.of.seal.log_seq, inputs_hex: hex::encode(self.public.inputs()), won_hex })
+        Some(WireMsg::ProposeAnchor { seq: self.of.seal.log_seq, inputs_hex: self.inputs_hex.clone(), won_hex })
     }
 
     /// What asks them to open it. `None` before a quorum signed.
@@ -697,7 +778,7 @@ fn read_beside(b: &[u8]) -> Option<Beside> {
 
 /// The state that the log goes on from, and what is beside it.
 fn restored(c: &mut Common, replay: &ReplayState) -> Result<(DeskState, Beside), String> {
-    let (mut state, mut by) = (c.genesis.clone(), None);
+    let (mut state, mut by) = (c.genesis.as_ref().clone(), None);
     if let Some((seq, whole, b)) = &replay.base {
         let states = c.states.as_mut().ok_or("no states")?;
         states.pinned = Some(*seq);
@@ -754,7 +835,7 @@ impl Sequencer {
             (None, _) if me != c.operator()? => return Err("the key is not the operator's".into()),
             (None, _) => {}
             (Some(k), i) => {
-                i.filter(|i| k.producers.keys().is_ok_and(|l| l.get(*i as usize) == Some(&me))).ok_or("the key is not the producer's in the manifest")?;
+                i.filter(|i| k.producer_keys().get(*i as usize) == Some(&me)).ok_or("the key is not the producer's in the manifest")?;
                 let mut draws = Draws::new(&key);
                 k.signed()?.into_iter().for_each(|slot| draws.after(slot));
                 turn = Some(Turn { draws, making: None, asked: None, mine: None, tip: k.tip().root(), stirred_ms: 0, again: 0, leaves: None, trouble: None, asked_ms: 0, lacks_ms: 0 });
@@ -1158,9 +1239,13 @@ impl Sequencer {
     /// says so.
     fn put_window(&mut self, c: &mut Common, which: impl Fn(&MempoolAction) -> bool) -> Result<(), String> {
         let draft = self.draft.as_mut().ok_or("no draft")?;
+        if self.window.is_empty() {
+            return checked::none_waits();
+        }
+        let mut seen: BTreeSet<_> = self.waiting.iter().map(|w| intent_of(&w.action)).collect();
         for action in self.window.iter().filter(|a| which(a)) {
             let of = intent_of(action);
-            if self.waiting.iter().any(|w| intent_of(&w.action) == of) {
+            if seen.contains(&of) {
                 continue;
             }
             let item = draft.items().len();
@@ -1169,6 +1254,7 @@ impl Sequencer {
                 Err(_) if checked::pending() => continue,
                 r => r?,
             }
+            seen.insert(of);
             self.waiting.push(Waiting { req_id: None, action: action.clone(), item: Some(item), own: Some(Own::Window), at_risk: 0, promised: false, desk: true });
         }
         checked::none_waits()
@@ -1293,7 +1379,7 @@ impl Sequencer {
             if e.epoch < epoch && t.slab_of(e.slab_id).is_none_or(|s| s.epoch == e.epoch) {
                 return Err(format!("ticket {} is of epoch {}, which is over: no batch opens it any more. If none did before, seal it to another ticket", e.ticket_j, e.epoch));
             }
-            if !t.names(&e, epoch) || self.opened_tickets.contains(&at) || self.waiting.iter().filter_map(|w| envelope_of(&w.action)).any(|x| ticket_of(&x) == at) {
+            if !t.names(&e, epoch) || self.opened_tickets.contains(&at) || self.draft.as_ref().is_some_and(|d| d.has_offered_ticket(at)) {
                 return Err("an envelope under a ticket that is not of this network, or that was used".into());
             }
         }
@@ -1504,7 +1590,9 @@ impl Sequencer {
             out.push(NodeEffect::ProveSlot(Box::new(making.clone())));
             Ok::<_, String>((win, making, None))
         });
-        let s = Sealing { public, of, won: won.transpose()?, votes: vec![], seal: None, shares: BTreeMap::new(), proofs: BTreeMap::new(), given: BTreeMap::new(), since_ms: c.now_ms, sent_ms: c.now_ms, sent: 0, sealed_ms: 0 };
+        let width = c.tickets.as_ref().map_or(0, |t| t.slab.roots.len());
+        let required = RequiredColumns::new(of.envelopes.iter().map(ticket_of), |at| self.columns.get(at).is_some_and(|k| k.len() == width));
+        let s = Sealing { public, of, required, inputs_hex: Arc::new(hex::encode(inputs)), won: won.transpose()?, votes: SealVotes::default(), seal: None, shares: BTreeMap::new(), proofs: BTreeMap::new(), given: BTreeMap::new(), since_ms: c.now_ms, sent_ms: c.now_ms, sent: 0, sealed_ms: 0 };
         out.extend(s.asks().map(|m| to_all(BroadcastTarget::AllCommittee, m)));
         self.sealing = Some(s);
         Ok(out)
@@ -1535,7 +1623,7 @@ impl Sequencer {
         self.unsealed = Some(self.head.seq);
         for (req_id, action) in self.unmade(&mut out) {
             // Its keys are given, so nothing opens it again.
-            if s.seal.is_some() && let Some(e) = envelope_of(&action) && s.of.envelopes.iter().any(|x| ticket_of(x) == ticket_of(&e)) {
+            if s.seal.is_some() && let Some(e) = envelope_of(&action) && s.required.tickets.contains(&ticket_of(&e)) {
                 out.extend(tell(req_id, Err(lost_ticket(ticket_of(&e)))));
                 continue;
             }
@@ -1586,7 +1674,9 @@ impl Sequencer {
     fn seal_on(&mut self, c: &mut Common, wal: &mut Wal) -> Result<Effects, String> {
         let Some(s) = &self.sealing else { return Ok(vec![]) };
         // The slot is still being proved.
-        let Some(asks) = s.asks() else { return Ok(vec![]) };
+        if matches!(&s.won, Some((_, _, None))) {
+            return Ok(vec![]);
+        }
         let seq = self.head.seq;
         let opens = s.opens();
         let (since, most) = match (&s.won, &s.seal) {
@@ -1613,13 +1703,14 @@ impl Sequencer {
             }
             // Only a sealed sum can go unanswered. The opening deadline above
             // begins at sealed_ms for the sequencer, not when the draft began.
-            if s.seal.is_some() && self.opens_sum(c, s)?.is_none()
+            let opened = if s.seal.is_some() { self.opens_sum(c, s)? } else { None };
+            if s.seal.is_some() && opened.is_none()
                 && let (Some(sum), Some(a)) = (&s.of.sum, &mut c.audits)
             {
                 let shares = s.shares.iter().filter_map(|(m, x)| Some((x.clone(), s.proofs.get(m)?.clone()))).collect();
                 a.sum_shut(seq, c.l1_slot, s.of.orders.clone(), (**sum).clone(), shares);
             }
-            if s.seal.is_some() && !won && let Some(made) = self.seal_part(c, wal)? {
+            if s.seal.is_some() && !won && let Some(made) = self.seal_part(c, wal, opened)? {
                 out.extend(made);
             } else if opens || won {
                 // The draft is made again without the envelopes.
@@ -1636,9 +1727,10 @@ impl Sequencer {
         }
         let mut out: Effects = s.of.envelopes.iter().flat_map(|e| self.ask_opening(c, ticket_of(e))).collect();
         // A member that has started again since has the inputs no more, and signs them again.
+        let asks = s.asks().expect("the slot is proved");
         let (sealed, orders, envelopes) = (s.sealed(), s.of.sum.is_some(), !s.of.envelopes.is_empty());
         for i in 0..c.roster.len() as u32 {
-            let answered = if sealed.is_some() { (!orders || s.shares.contains_key(&i)) && (!envelopes || s.given.contains_key(&i)) } else { s.votes.iter().any(|v| u32::from(v.seat()) == i) };
+            let answered = if sealed.is_some() { (!orders || s.shares.contains_key(&i)) && (!envelopes || s.given.contains_key(&i)) } else { s.votes.contains(i) };
             if !answered {
                 out.extend([Some(asks.clone()), sealed.clone()].into_iter().flatten().map(|m| send(PeerId::Committee(i), m)));
             }
@@ -1658,24 +1750,21 @@ impl Sequencer {
         if s.seal.is_some() {
             // It signed after the quorum, and may have heard of the seal before it knew the inputs.
             let late = matches!(from, PeerId::Committee(m) if s.opens() && !s.shares.contains_key(&m) && !s.given.contains_key(&m));
-            return Ok(s.sealed().filter(|_| late).map(|m| send(from, m)).into_iter().collect());
+            return Ok(if late { s.sealed().map(|m| send(from, m)).into_iter().collect() } else { vec![] });
         }
         let (vote, by) = (AnchorVote::from_bytes(vote).ok_or("not a seal")?, c.sealers(c.header_before(seq))?);
         if from != PeerId::Committee(u32::from(vote.seat())) {
             return Err("a seal of another member".into());
         }
-        by.is_vote(&s.of.seal, &vote)?;
-        if s.votes.iter().all(|v| v.seat() != vote.seat()) {
-            s.votes.push(vote);
-        }
-        let Some(seal) = by.assemble(&s.of.seal, &s.votes) else { return Ok(vec![]) };
+        let Some(seal) = s.votes.take(&by, &s.of.seal, vote)? else { return Ok(vec![]) };
         s.sealed_ms = c.now_ms;
         self.seals = (self.seals.0 + 1, c.now_ms.saturating_sub(s.since_ms));
         self.seal_ms = self.seal_ms.min(4 * self.seals.1).max(c.round_ms);
         // From here on any member may open them. They are in no other sum, and under no other seal, also after a restart.
         let (orders, tickets) = (s.of.orders.clone(), s.of.envelopes.iter().map(ticket_of).collect());
         s.seal = Some(seal);
-        let (sealed, opens) = (s.sealed(), s.opens());
+        let opens = s.opens();
+        let sealed = opens.then(|| s.sealed()).flatten();
         self.are_spent(wal, seq, orders, tickets)?;
         if !opens {
             return self.seal_try(c, wal);
@@ -1734,7 +1823,7 @@ impl Sequencer {
         // Of what this one asked for alone.
         let of = |x: &Opens| match x {
             Opens::Order(o) => s.of.orders.contains(o),
-            Opens::Ticket(at) => s.of.envelopes.iter().any(|e| ticket_of(e) == *at),
+            Opens::Ticket(at) => s.required.tickets.contains(at),
         };
         let all: Vec<Opens> = orders.into_iter().map(Opens::Order).chain(tickets.iter().map(|n| Opens::Ticket(tickets::place(*n)))).filter(of).collect();
         let by = c.sealers(c.header_before(seq))?;
@@ -1801,24 +1890,33 @@ impl Sequencer {
     /// Make the batch, if all that is to be opened can be.
     fn seal_try(&mut self, c: &mut Common, wal: &mut Wal) -> Result<Effects, String> {
         let Some(s) = self.sealing.as_ref().filter(|s| s.seal.is_some()) else { return Ok(vec![]) };
-        let (sum, envelopes) = (self.opens_sum(c, s)?, self.opens_envelopes(c, s));
-        if s.of.sum.is_some() && sum.is_none() || !s.of.envelopes.is_empty() && envelopes.is_none() {
+        if !s.required.missing.is_empty() {
             return Ok(vec![]);
         }
-        let with = Self::opened_with(s, sum, envelopes);
+        let sum = self.opens_sum(c, s)?;
+        if s.of.sum.is_some() && sum.is_none() {
+            return Ok(vec![]);
+        }
+        let envelopes = self.opens_envelopes(c, s);
+        if !s.of.envelopes.is_empty() && envelopes.is_none() {
+            return Ok(vec![]);
+        }
+        let with = self.opened_with(sum, envelopes);
         self.seal_end(c, wal, Some(with))
     }
 
     /// The time is over. Orders whose sum opens are in the batch though an envelope beside them does not, and the other way round. `None`: neither does. Whoever sent what stays shut is told.
-    fn seal_part(&mut self, c: &mut Common, wal: &mut Wal) -> Result<Option<Effects>, String> {
+    fn seal_part(&mut self, c: &mut Common, wal: &mut Wal, sum: Option<Vec<String>>) -> Result<Option<Effects>, String> {
         let Some(s) = self.sealing.as_ref().filter(|s| s.seal.is_some()) else { return Ok(None) };
-        let (sum, envelopes) = (self.opens_sum(c, s)?, self.opens_envelopes(c, s));
+        let envelopes = self.opens_envelopes(c, s);
         if sum.is_none() && envelopes.is_none() {
             return Ok(None);
         }
-        let (orders, tickets): (Vec<_>, Vec<_>) = (s.of.orders.clone(), s.of.envelopes.iter().map(ticket_of).collect());
+        let s = self.sealing.as_mut().expect("a sealing");
+        let orders: BTreeSet<_> = s.of.orders.iter().copied().collect();
+        let tickets = std::mem::take(&mut s.required.tickets);
         let (no_sum, no_envelopes) = (sum.is_none(), envelopes.is_none());
-        let with = Self::opened_with(s, sum, envelopes);
+        let with = self.opened_with(sum, envelopes);
         let mut out = vec![];
         for w in std::mem::take(&mut self.waiting) {
             let shut = match (intent_of(&w.action), envelope_of(&w.action)) {
@@ -1838,9 +1936,12 @@ impl Sequencer {
         Ok(Some(out))
     }
 
-    fn opened_with(s: &Sealing, sum: Option<Vec<String>>, envelopes: Option<Vec<(String, String)>>) -> (PublicPart, Shows) {
-        let (opened_ggm_hex, tickets_hex) = envelopes.unwrap_or_default().into_iter().unzip();
-        (PublicPart { flow_shares_hex: sum.unwrap_or_default(), opened_ggm_hex, ..s.public.clone() }, Shows { seal: s.seal.clone(), tickets_hex })
+    fn opened_with(&mut self, sum: Option<Vec<String>>, envelopes: Option<Vec<(String, String)>>) -> (PublicPart, Shows, Option<Win>) {
+        let Sealing { mut public, seal, won, .. } = self.sealing.take().expect("a sealing");
+        let (opened, tickets_hex) = envelopes.unwrap_or_default().into_iter().unzip();
+        public.flow_shares_hex = sum.unwrap_or_default();
+        public.opened_ggm_hex = opened;
+        (public, Shows { seal, tickets_hex }, won.map(|w| w.0))
     }
 
     /// The members' shares that open the sum of the orders, if enough are here.
@@ -1848,16 +1949,13 @@ impl Sequencer {
         let Some(sum) = &s.of.sum else { return Ok(None) };
         let key = c.env.pool.as_ref().and_then(|p| p.flow_key.as_ref()).ok_or("no flow key")?;
         // One member may have signed a share that is none. The others' open the sum without it.
-        let all: Vec<FlowBatchShare> = s.shares.values().cloned().collect();
-        let but = |i: usize| all.iter().enumerate().filter(|(j, _)| *j != i).map(|x| x.1.clone()).collect::<Vec<_>>();
-        let good = |l: &Vec<FlowBatchShare>| reconstruct_excess_demand(key, sum, self.head.seq, l).is_ok();
-        let shares = std::iter::once(all.clone()).chain((0..all.len()).map(but)).find(good);
+        let shares = opening_shares(s.shares.values(), key.sharing_degree(), |l| reconstruct_excess_demand(key, sum, self.head.seq, l).is_ok());
         Ok(shares.map(|l| l.iter().map(|x| hex::encode(x.to_bytes())).collect()))
     }
 
     /// What each envelope holds, and what shows that, if all of them open.
     fn opens_envelopes(&self, c: &Common, s: &Sealing) -> Option<Vec<(String, String)>> {
-        let t = c.tickets.as_ref().filter(|_| !s.of.envelopes.is_empty())?;
+        let t = c.tickets.as_ref().filter(|_| !s.of.envelopes.is_empty() && s.required.missing.is_empty())?;
         let one = |(i, e): (usize, &SingleUseTicketEnvelope)| {
             let columns = self.columns.get(&ticket_of(e)).filter(|k| k.len() == t.slab.roots.len())?;
             let by = tickets::Opening { columns: columns.values().cloned().collect(), releases: s.given.values().map(|r| r[i].clone()).collect() };
@@ -1868,9 +1966,9 @@ impl Sequencer {
     }
 
     /// Propose the draft, with what was opened of it.
-    fn seal_end(&mut self, c: &mut Common, wal: &mut Wal, sealed: Option<(PublicPart, Shows)>) -> Result<Effects, String> {
+    fn seal_end(&mut self, c: &mut Common, wal: &mut Wal, sealed: Option<(PublicPart, Shows, Option<Win>)>) -> Result<Effects, String> {
         let (mut out, was_sealed) = (vec![], sealed.is_some());
-        let won = self.sealing.take().and_then(|s| s.won).map(|w| w.0);
+        let (sealed, won) = sealed.map_or((None, None), |(p, shows, won)| (Some((p, shows)), won));
         let p = self.close(c, won.as_ref().map(|w| w.slot), sealed, &mut out)?;
         if p.is_none() && was_sealed {
             // The members sealed inputs of this number that no batch can be made of, and they seal no others.
@@ -1982,7 +2080,9 @@ impl Sequencer {
     fn on_column(&mut self, c: &mut Common, wal: &mut Wal, from: PeerId, at: Ticket, column: &[u8]) -> Result<Effects, String> {
         let (t, mut r) = (c.tickets.as_ref().ok_or("no tickets here")?.clone(), BinReader::new(column));
         let k = tickets::read_column(&mut r).filter(|_| r.is_empty()).ok_or("not a ticket's key")?;
-        let asked_for = matches!(from, PeerId::Producer(_)) || self.lacks.contains_key(&at) || self.ahead(c).contains(&at) || self.ticket_asks.iter().any(|a| a.1 == at) || self.sealing.as_ref().is_some_and(|s| s.of.envelopes.iter().any(|e| ticket_of(e) == at));
+        let asked_for = matches!(from, PeerId::Producer(_)) || self.lacks.contains_key(&at)
+            || self.sealing.as_ref().is_some_and(|s| s.required.tickets.contains(&at))
+            || self.ahead(c).contains(&at) || self.ticket_asks.iter().any(|a| a.1 == at);
         if !asked_for {
             return Ok(vec![]);
         }
@@ -1990,9 +2090,15 @@ impl Sequencer {
             return Err("not a member's key of the ticket".into());
         }
         while self.columns.len() >= MOST_COLUMNS && !self.columns.contains_key(&at) {
-            self.columns.pop_first();
+            if let Some((old, _)) = self.columns.pop_first() && let Some(s) = &mut self.sealing {
+                s.required.update(old, false);
+            }
         }
-        self.columns.entry(at).or_default().insert(k.member, k);
+        let columns = self.columns.entry(at).or_default();
+        columns.insert(k.member, k);
+        if let Some(s) = &mut self.sealing {
+            s.required.update(at, columns.len() == t.slab.roots.len());
+        }
         let mut out = self.answer_tickets(c, at);
         out.extend(self.seal_try(c, wal)?);
         Ok(out)
@@ -2005,6 +2111,9 @@ impl Sequencer {
         // Until L1 has the entry of a slab's committee nobody could see whose the slab is, and no batch of that epoch is made.
         let Some(epoch) = t.slab_of(at.0).map(|s| s.epoch).filter(|e| c.leads_to(*e)) else { return vec![] };
         if let Some(all) = self.columns.get(&at).filter(|k| k.len() == t.slab.roots.len()) {
+            if !self.ticket_asks.iter().any(|a| a.1 == at) {
+                return out;
+            }
             let all: Vec<_> = all.values().cloned().collect();
             let (now, wait): (Vec<_>, Vec<_>) = std::mem::take(&mut self.ticket_asks).into_iter().partition(|a| a.1 == at);
             self.ticket_asks = wait;
@@ -2116,10 +2225,12 @@ impl Sequencer {
             made = self.rehearse(c, &public);
         }
         let public = public.to_bytes();
-        match made {
+        let digest = match made {
             Ok(a) => {
-                self.made = Some((PublicPart::digest(&public), a));
+                let digest = PublicPart::digest(&public);
+                self.made = Some((digest, a));
                 self.held_back.take_if(|u| u.seq != self.head.seq || u.entry.is_none());
+                digest
             }
             Err(e) => {
                 self.unprovable += 1;
@@ -2127,8 +2238,8 @@ impl Sequencer {
                 self.take_apart(c, by, (items, entries), e, out)?;
                 return Ok(None);
             }
-        }
-        let (round, digest, (prev, pair)) = (self.round(c), PublicPart::digest(&public), self.before(c));
+        };
+        let (round, (prev, pair)) = (self.round(c), self.before(c));
         let named = by.map_or(digest, |slot| made_by(&digest, &self.me(), slot));
         let lane = c.com.lane(self.head.seq, round);
         let (blind, availability) =
@@ -2213,7 +2324,7 @@ impl Sequencer {
 
     fn flight(c: &Common, p: Proposal, block: Option<Block>, waiting: Vec<Waiting>) -> Flight {
         let polkas = p.polka.iter().map(|q| (q.ballot.lane.round, q.clone())).collect();
-        Flight { p, round_ms: c.now_ms, sent_ms: c.now_ms, tally: Tally { votes: BTreeMap::new(), polkas }, block, releases: BTreeMap::new(), slot_keys: BTreeMap::new(), waiting }
+        Flight { root: p.blind.root(), p, round_ms: c.now_ms, sent_ms: c.now_ms, tally: Tally { polkas, ..Tally::default() }, block, releases: BTreeMap::new(), slot_keys: BTreeMap::new(), waiting }
     }
 
     fn release_msg(b: &BlindBatch, lock: &BlindCert) -> Result<WireMsg, String> {
@@ -2381,7 +2492,7 @@ impl Sequencer {
             out.extend(taken.err().filter(|_| !late).map(|e| alert("producer", format!("its own block is not taken: {e}"))));
             return Ok(out);
         }
-        if let Some(b) = m.body.clone() {
+        if let Some(b) = m.body {
             self.turn.as_mut().expect("a turn").mine = Some((seq, b.blind.root(), m.waiting));
             c.keep_body(b)?;
             // Its own batch it need not check.
@@ -2473,7 +2584,7 @@ impl Sequencer {
             return Ok(vec![]);
         }
         let polkas = first.map(|p| (round, p.clone())).into_iter().collect();
-        self.ask(c, Asked { number, round: next, block, batch: b.batch, tally: Tally { votes: BTreeMap::new(), polkas }, since_ms: c.now_ms, sent_ms: c.now_ms, sent: 0 })
+        self.ask(c, Asked { number, round: next, block, batch: b.batch, tally: Tally { polkas, ..Tally::default() }, since_ms: c.now_ms, sent_ms: c.now_ms, sent: 0 })
     }
 
     /// The chain this node holds may be another than before: open what is locked, take back what is in a block that is left behind, and ask for votes.
@@ -2513,12 +2624,14 @@ impl Sequencer {
             if seq >= k.locked() {
                 break;
             }
-            let (block, empty) = (k.block(seq).cloned().ok_or("a locked block")?, k.empty_at(seq).is_some());
-            let Some((lock, Body { blind, availability, public, shows })) = k.lock_of(seq).map(|l| l.0).zip(c.body_at(seq)) else {
+            let block = k.block(seq).cloned().ok_or("a locked block")?;
+            let body = c.body_at(seq);
+            let missing = body.is_none();
+            let Some((lock, body)) = k.lock_of(seq).map(|l| l.0).zip(body) else {
                 let t = self.turn.as_mut().expect("a turn");
                 if c.now_ms >= t.lacks_ms + c.retry_ms() {
                     t.lacks_ms = c.now_ms;
-                    if c.body_at(seq).is_none() {
+                    if missing {
                         out.push(to_all(BroadcastTarget::AllProducers, WireMsg::FetchBody { batch_root_hex: hex::encode(block.batch) }));
                     }
                     // Whoever was away for so long that the others do not have it any more goes on from a later state.
@@ -2526,6 +2639,8 @@ impl Sequencer {
                 }
                 break;
             };
+            let empty = matches!(body, std::borrow::Cow::Owned(_));
+            let Body { blind, availability, public, shows } = body.into_owned();
             let waiting = self.answered(c, wal, &mut out, &blind, &public)?;
             let p = Proposal { round: blind.lane.round, blind, availability, public, shows, polka: None, lock: Some(lock) };
             if !empty {
@@ -2655,8 +2770,8 @@ impl Sequencer {
             return Ok(out);
         }
         // What this node made and promised before is settled, or the batches after it would not be there. What it had begun to open is among what it has not seen.
-        for (n, q) in std::mem::take(&mut self.behind) {
-            out.extend(Self::let_go(c, n, q)?);
+        for (n, mut q) in std::mem::take(&mut self.behind) {
+            out.extend(Self::let_go(c, n, &mut q)?);
         }
         let opening = self.flight.take().into_iter().flat_map(|f| f.waiting).map(|w| (w.req_id, w.action));
         let mut waiting: Vec<_> = opening.filter(|w| w.0.is_some()).collect();
@@ -2737,7 +2852,7 @@ impl Sequencer {
             return self.on_block_vote(c, wal, v);
         }
         let Some(f) = self.flight.as_mut().filter(|f| f.p.blind.lane.seq == b.lane.seq && f.p.lock.is_none()) else { return Ok(vec![]) };
-        let root = f.p.blind.root();
+        let root = f.root;
         let (cert, fault) = f.tally.take(c, v, &root);
         let mut out: Effects = fault.into_iter().collect();
         let Some(cert) = cert else { return Ok(out) };
@@ -2813,7 +2928,7 @@ impl Sequencer {
             part = Some(hex::encode(slots::encode_part(&p)));
         }
         let blind = slots::unsealed(&f.p.blind, opened, slotted);
-        c.keep_course(lane.seq, super::standing::Course::of(&f.p.blind.root(), &blind));
+        c.keep_course(lane.seq, super::standing::Course::of(&f.root, &blind));
         let (public, digest) = (PublicPart::from_bytes(&f.p.public)?, PublicPart::digest(&f.p.public));
         // With nothing sealed in it, it is what was made when it was proposed.
         let a = match self.made.take().filter(|m| blind.is_empty() && m.0 == digest && m.1.header.seq == lane.seq) {
@@ -2836,7 +2951,7 @@ impl Sequencer {
                 a
             }
         };
-        self.sequence(c, wal, a, Opened { keys, releases, slot_part_hex: part })
+        self.sequence(c, wal, a, public, Opened { keys, releases, slot_part_hex: part })
     }
 
     // --- The promise ---
@@ -2853,7 +2968,7 @@ impl Sequencer {
         Ok(signature)
     }
 
-    fn sequence(&mut self, c: &mut Common, wal: &mut Wal, a: Assembled, by: Opened) -> Result<Effects, String> {
+    fn sequence(&mut self, c: &mut Common, wal: &mut Wal, a: Assembled, public: PublicPart, by: Opened) -> Result<Effects, String> {
         let (seq, digest) = (a.header.seq, digest_of(&a.header));
         let f = self.flight.as_ref().ok_or("no flight")?;
         let var = f.waiting.iter().filter(|w| w.promised).map(|w| w.at_risk).sum();
@@ -2866,9 +2981,10 @@ impl Sequencer {
         let r = if mine { self.recorded[&seq].clone() } else { RecordedPreconf { preconf: p, signature, value_at_risk: 0, promised: false } };
         let f = self.flight.take().expect("a flight");
         // What waits after this batch, of what waited before and what came in it.
-        let before = std::mem::take(&mut self.window).into_iter();
-        let all: Vec<MempoolAction> = before.chain(PublicPart::from_bytes(&f.p.public)?.items.into_iter().map(|i| i.action)).filter(|x| intent_of(x).is_some()).collect();
-        self.window = a.after.window.iter().filter(|r| !self.summed.contains(&r.intent)).filter_map(|r| self.taken.get(&r.intent).or_else(|| all.iter().find(|x| intent_of(x) == Some(r.intent))).cloned()).collect();
+        self.window = resting_orders(
+            std::mem::take(&mut self.window).into_iter().chain(public.items.into_iter().map(|i| i.action)),
+            a.after.window.iter().map(|r| r.intent), &self.taken, &self.summed,
+        );
         // Two that wait make a sum, so this batch had them and nobody sealed it: the next offers them again, whatever the price is.
         if self.window.len() >= crate::inputs::LEAST_ORDERS {
             self.tried = None;
@@ -2927,8 +3043,8 @@ impl Sequencer {
                 .map(|(t, l)| Ok((*t, l.iter().map(|k| encode_ticket_key(k).map(hex::encode)).collect::<Result<_, _>>()?)))
                 .collect::<Result<_, String>>()?,
             slot_part_hex: by.slot_part_hex,
-            seal: f.p.shows.seal.clone(),
-            tickets_hex: f.p.shows.tickets_hex.clone(),
+            seal: f.p.shows.seal,
+            tickets_hex: f.p.shows.tickets_hex,
             releases: by.releases.iter().map(|r| encode_ticket_release(r).map(hex::encode)).collect::<Result<_, _>>()?,
             after_hex: hex::encode(after.to_bytes()),
         };
@@ -2979,7 +3095,7 @@ impl Sequencer {
             opening,
             pre_state,
             release,
-            how,
+            how: Arc::new(how),
             var: r.value_at_risk * u64::from(r.promised),
             waiting,
             job,
@@ -3039,15 +3155,15 @@ impl Sequencer {
     fn job_of(&self, c: &Common, t: &Task) -> Option<ProverJob> {
         let (L1ExecutionKind::L1ZkProof { room, root, .. }, q) = (&c.manifest.execution, self.behind.get(&t.first())?) else { return Some(self.behind.get(&t.first())?.job.clone()) };
         let ProverJob::OffchainStepBatch { job_id, tape_wire_hex, .. } = &q.job else { return None };
-        let (tape_wire_hex, seq) = (tape_wire_hex.clone(), t.first());
+        let seq = t.first();
         // Of a batch no two jobs have one number, and a fold is of its first batch and of how far it goes.
         let id = |n: u64| (job_id ^ n.wrapping_mul(0x9E37_79B9_7F4A_7C15)) >> 1;
         Some(match *t {
             Task::Committee(_) => q.job.clone(),
-            Task::Alone(_) => ProverJob::L1TransparentSpan { job_id: job_id ^ 1, first_seq: seq, last_seq: seq, room_name: room.clone(), tape_wire_hex },
+            Task::Alone(_) => ProverJob::L1TransparentSpan { job_id: job_id ^ 1, first_seq: seq, last_seq: seq, room_name: room.clone(), tape_wire_hex: tape_wire_hex.clone() },
             Task::Child(_) => {
                 let inside = q.inside().map(|(at, l)| (at as u32, hex::encode(wire::encode_child_leg(l)))).collect();
-                ProverJob::Child { job_id: id(1), seq, room_name: super::SPAN_ROOM.into(), tape_wire_hex, inside }
+                ProverJob::Child { job_id: id(1), seq, room_name: super::SPAN_ROOM.into(), tape_wire_hex: tape_wire_hex.clone(), inside }
             }
             Task::Fold { first, mid, last } => {
                 let Halves(of) = self.roots.as_ref()?.halves(t)?;
@@ -3182,7 +3298,7 @@ impl Sequencer {
                     q.refused = Some((q.refused.as_ref().map_or(1, |r| r.0 + 1), e.clone()));
                     return Err(self.not_proved(c, &t, by, &e));
                 }
-                q.settled = Some(settled_wire_hex);
+                q.settled = Some(Arc::new(settled_wire_hex));
                 let out = vec![self.proved(c, &t, by)];
                 after_proofs(out, self.certify(seq, c))
             }
@@ -3460,7 +3576,7 @@ impl Sequencer {
     }
 
     /// The settled batch `seq` is not behind any more. L1 may show it before its certificate comes here ([`Self::on_cert`]): then who waits for it hears of it now, and its notes are kept now.
-    fn let_go(c: &mut Common, seq: u64, mut q: Sequenced) -> Result<Effects, String> {
+    fn let_go(c: &mut Common, seq: u64, q: &mut Sequenced) -> Result<Effects, String> {
         if let Some(n) = c.notes.as_mut().filter(|_| q.cert.is_none()) {
             n.put(seq, &q.a.after.records)?;
         }
@@ -3469,29 +3585,29 @@ impl Sequencer {
 
     /// Let go of the batches L1 has settled: their promises are kept, and the log need not go behind them.
     fn settled(&mut self, c: &mut Common, wal: &mut Wal) -> Result<Effects, String> {
-        let Some(l1) = c.l1.clone() else { return Ok(vec![]) };
+        let Some((next, trail)) = c.l1.as_ref().map(|l| (l.seq, l.trail)) else { return Ok(vec![]) };
         if let Some(r) = &mut self.roots {
-            if let Some(s) = self.sent.take_if(|s| s.first < l1.seq).filter(|s| s.last + 1 == l1.seq) {
+            if let Some(s) = self.sent.take_if(|s| s.first < next).filter(|s| s.last + 1 == next) {
                 r.pace.settled(c.now_ms.saturating_sub(s.since_ms));
             }
-            r.settled(l1.seq);
+            r.settled(next);
         }
         let mut out = vec![];
-        while let Some((&seq, q)) = self.behind.first_key_value().filter(|b| *b.0 < l1.seq) {
-            if seq + 1 == l1.seq && l1.trail != q.a.header.leaves(&HostKeccak256) {
+        while let Some((&seq, q)) = self.behind.first_key_value().filter(|b| *b.0 < next) {
+            if seq + 1 == next && trail != q.a.header.leaves(&HostKeccak256) {
                 return Err(format!("L1 settled another batch at {seq}"));
             }
             let light = c.views.get(&seq);
-            let after = &q.a.after;
             // The batch after the settled one names this one, so its lock is kept with the state. Where there are many producers the chain has it.
             let last = if self.turn.is_some() { None } else { Some(q.how.locked()?) };
             let (by, var) = (beside(&last, light)?, q.var);
             wal.append(&WalRecord::SequencerSettled { seq, post_state: q.a.header.post_state, released_var: var }).map_err(|e| e.to_string())?;
-            let step = WalRecord::LedgerStep { seq, header_bytes: q.a.header.to_bytes(), script: q.a.script.to_bytes(), beside: by.clone() };
+            let step = WalRecord::LedgerStep { seq, header_bytes: q.a.header.to_bytes(), script: q.a.script.to_bytes(), beside: by };
             wal.append(&step).map_err(|e| e.to_string())?;
-            let whole = q.after.whole.map(|_| after.clone());
-            let (_, q) = self.behind.pop_first().expect("the first");
-            out.extend(Self::let_go(c, seq, q)?);
+            let WalRecord::LedgerStep { beside: by, .. } = step else { unreachable!() };
+            let (_, mut q) = self.behind.pop_first().expect("the first");
+            out.extend(Self::let_go(c, seq, &mut q)?);
+            let whole = q.after.whole.map(|_| q.a.after);
             self.published.drop_batches((seq + 1).saturating_sub(KEPT as u64));
             self.moved_ms = c.now_ms;
             self.open = self.open.saturating_sub(u128::from(var));
@@ -3648,6 +3764,142 @@ mod apart {
     use super::super::{ROUNDS, checked, judged};
     use super::first_bad;
 
+    #[test]
+    fn certification_fanout_shares_wire_payloads() {
+        use super::{Arc, Sequencing, WireMsg};
+        let msg = WireMsg::CertifySettledBatch {
+            at_instance_hex: "01".into(), at_epoch: 2, at_seq: 3, at_inbox_chain_hex: "04".into(), inbox: 5,
+            pre_state_hex: "06".into(), settled_wire_hex: Arc::new("07".into()),
+            sequencing: Arc::new(Sequencing {
+                batch_wire_hex: "08".into(), lock_cert_hex: "09".into(), public_hex: "ab".repeat(4096),
+                ticket_keys: vec![], releases: vec![], slot_part_hex: None, seal: None, tickets_hex: vec![], after_hex: "0a".into(),
+            }),
+        };
+        let old = r#"{"type":"certify_settled_batch","at_instance_hex":"01","at_epoch":2,"at_seq":3,"at_inbox_chain_hex":"04","inbox":5,"pre_state_hex":"06","settled_wire_hex":"07","sequencing":{"batch_wire_hex":"08","lock_cert_hex":"09","public_hex":"PUBLIC","ticket_keys":[],"releases":[],"slot_part_hex":null,"after_hex":"0a"}}"#.replace("PUBLIC", &"ab".repeat(4096));
+        let decoded: WireMsg = serde_json::from_str(&old).unwrap();
+        assert_eq!(serde_json::to_string(&decoded).unwrap(), old);
+        assert_eq!(serde_json::to_string(&msg).unwrap(), old);
+        let WireMsg::CertifySettledBatch { sequencing, settled_wire_hex, .. } = &msg else { unreachable!() };
+        let mut copies = vec![msg.clone(); 64];
+        for other in &copies {
+            let WireMsg::CertifySettledBatch { sequencing: s, settled_wire_hex: x, .. } = other else { unreachable!() };
+            assert!(Arc::ptr_eq(sequencing, s) && Arc::ptr_eq(settled_wire_hex, x));
+        }
+        let WireMsg::CertifySettledBatch { sequencing: s, .. } = &mut copies[0] else { unreachable!() };
+        Arc::make_mut(s).slot_part_hex = Some("12".into());
+        assert!(sequencing.slot_part_hex.is_none());
+        let proposal = WireMsg::ProposeAnchor { seq: 3, inputs_hex: Arc::new("ff".into()), won_hex: None };
+        assert_eq!(serde_json::to_string(&proposal).unwrap(), r#"{"type":"propose_anchor","seq":3,"inputs_hex":"ff"}"#);
+    }
+
+    #[test]
+    fn window_index_preserves_first_match_and_ledger_order() {
+        use crate::wire::{MempoolAction, ShieldedRecordWire};
+        use super::{BTreeMap, BTreeSet, intent_of};
+        let cm = |i: u32| { let mut k = [0; 32]; k[..4].copy_from_slice(&i.to_le_bytes()); k };
+        let order = |i, until| MempoolAction::FlowCurveOrder {
+            venue_id_hex: String::new(), until, spend_wire_hex: "00".repeat(96) + &hex::encode(cm(i)),
+            flow_ciphertext_wire_hex: String::new(), flow_admit_hex: None,
+            payout: ShieldedRecordWire { commitment_hex: String::new(), leaf_index: 0, ciphertext_hex: String::new(), body_hex: String::new(), sealed_hex: None },
+            change: None, keeper_cap_hex: None, admission_hex: None,
+        };
+        let pending: Vec<_> = (0..100).map(|i| order(i, 1)).chain((0..1000).map(|i| order(i, 2))).collect();
+        let taken = BTreeMap::from([(cm(75), order(75, 3))]);
+        let summed: BTreeSet<_> = (0..50).map(cm).collect();
+        let ids = (0..=1000).rev().chain([75, 80]).map(cm);
+        let legacy: Vec<_> = ids.clone().filter(|id| !summed.contains(id)).filter_map(|id| {
+            taken.get(&id).or_else(|| pending.iter().find(|a| intent_of(a) == Some(id))).cloned()
+        }).collect();
+        assert_eq!(super::resting_orders(pending.into_iter(), ids, &taken, &summed), legacy);
+    }
+
+    #[test]
+    fn told_filters_original_claim_positions_linearly() {
+        for n in [0, 1, 7, 1000] {
+            for m in [0, 1, 7, 1000] {
+                for stride in [1, 2, 5, 17] {
+                    let inside: Vec<_> = (0..m).filter(|i| i % stride == 0).collect();
+                    let mut claims: Vec<_> = (0..n).collect();
+                    let expected: Vec<_> = (0..n).filter(|i| !inside.contains(i)).collect();
+                    super::retain_external(&mut claims, (0..m).map(|i| i % stride == 0));
+                    assert_eq!(claims, expected);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn unopened_inputs_match_the_original_serialization() {
+        for mask in 0..8 {
+            let mut p = super::PublicPart { slot: 17, deposits: vec!["ab".repeat(64)], ..Default::default() };
+            let expected = p.to_bytes();
+            if mask & 1 != 0 { p.flow_shares_hex.push("aa".into()); }
+            if mask & 2 != 0 { p.flow_paid_hex = Some("bb".into()); }
+            if mask & 4 != 0 { p.opened_ggm_hex.push("cc".into()); }
+            assert_eq!(p.inputs(), expected);
+        }
+    }
+
+    #[test]
+    fn opening_waits_for_the_minimum_share_count() {
+        struct Counted<'a>(&'a std::cell::Cell<usize>);
+        impl Clone for Counted<'_> {
+            fn clone(&self) -> Self {
+                self.0.set(self.0.get() + 1);
+                Counted(self.0)
+            }
+        }
+        let copies = std::cell::Cell::new(0);
+        let counted = [(); 7].map(|_| Counted(&copies));
+        for n in 0..=7 {
+            copies.set(0);
+            assert!(super::opening_shares(counted[..n].iter(), 4, |_| false).is_none());
+            assert_eq!(copies.get(), if n < 5 { 0 } else { n });
+        }
+        let shares = [0, 1, 2, 3, 4, 5, 6];
+        for n in 0..=7 {
+            let mut calls = vec![];
+            let answer = super::opening_shares(shares[..n].iter(), 4, |xs| {
+                calls.push(xs.to_vec());
+                false
+            });
+            assert!(answer.is_none());
+            let mut expected = vec![];
+            if n >= 5 {
+                expected.push(shares[..n].to_vec());
+            }
+            if n >= 6 {
+                for i in 0..n {
+                    let mut except = shares[..n].to_vec();
+                    except.remove(i);
+                    expected.push(except);
+                }
+            }
+            assert_eq!(calls, expected);
+        }
+        assert_eq!(super::opening_shares(shares[..5].iter(), 4, |_| true).unwrap(), shares[..5]);
+        assert_eq!(super::opening_shares(shares.iter(), 4, |xs| !xs.contains(&3)).unwrap(), [0, 1, 2, 4, 5, 6]);
+    }
+
+    #[test]
+    fn columns_complete_before_opening_the_batch() {
+        for reverse in [false, true] {
+            let mut needed = super::RequiredColumns::new((0..8).map(|i| (1, i)), |_| false);
+            for i in 0..32 {
+                let at = (1, if reverse { 7 - i / 4 } else { i / 4 });
+                needed.update(at, i % 4 == 3);
+                needed.update(at, i % 4 == 3);
+                assert_eq!(needed.missing.is_empty(), i == 31);
+            }
+            needed.update((2, 7), false);
+            assert!(needed.missing.is_empty());
+            needed.update((1, 7), false);
+            assert_eq!(needed.missing, [(1, 7)].into());
+            let cached = super::RequiredColumns::new(needed.tickets.iter().copied(), |at| at.1 < 4);
+            assert_eq!(cached.missing.len(), 4);
+        }
+    }
+
     /// Something that asks for the check of another proof each time that it is judged still comes to an end, and to the answer that its proof has.
     #[test]
     fn what_asks_for_another_check_each_time_gets_an_answer() {
@@ -3751,6 +4003,36 @@ mod tests {
     use crate::wire::RpcRequest;
     use panzk_zkvm::solana_squared::solana_key;
     use panzk_zkvm::solana_squared::step::Keys;
+
+    #[test]
+    fn retries_share_input_bytes_and_opening_moves_the_draft() {
+        let dir = tempfile::tempdir().unwrap();
+        let made = generate_cluster_configs(&KeygenOptions { max_seqs: 2, max_rounds: 1, ticket_bits: 0, ..KeygenOptions::new(dir.path().join("net")) }).unwrap();
+        let cfg = RoleConfig { wal_dir: dir.path().join("wal"), ..RoleConfig::load(&made.sequencer).unwrap() };
+        let mut node = NodeCore::open(&cfg, &made.manifest).unwrap();
+        let Role::Sequencer(s) = &mut node.of else { unreachable!() };
+        let p = PublicPart { slot: 1, deposits: vec!["ab".repeat(4096)], ..Default::default() };
+        let ptr = p.deposits[0].as_ptr();
+        let bytes = p.inputs();
+        s.seal(&node.common, p, None).unwrap();
+        let sealing = s.sealing.as_mut().unwrap();
+        for _ in 0..4 {
+            let Some(WireMsg::ProposeAnchor { inputs_hex, .. }) = sealing.asks() else { unreachable!() };
+            assert!(Arc::ptr_eq(&inputs_hex, &sealing.inputs_hex));
+            assert_eq!(hex::decode(inputs_hex.as_str()).unwrap(), bytes);
+        }
+        let signers = vec![(0, "11".repeat(32), "22".repeat(64))];
+        let signers_ptr = signers.as_ptr();
+        sealing.seal = Some(SealWire::Ed25519 { signers });
+        sealing.required = RequiredColumns::new([(1, 1)].into_iter(), |_| false);
+        assert!(s.seal_try(&mut node.common, &mut node.wal).unwrap().is_empty());
+        assert_eq!(s.sealing.as_ref().unwrap().public.deposits[0].as_ptr(), ptr);
+        let (p, shows, _) = s.opened_with(None, None);
+        assert_eq!(p.deposits[0].as_ptr(), ptr);
+        let Some(SealWire::Ed25519 { signers }) = shows.seal else { unreachable!() };
+        assert_eq!(signers.as_ptr(), signers_ptr);
+        assert!(s.sealing.is_none());
+    }
 
     /// A sequencer that went down after it logged a settlement and before the checkpoint makes that batch again, and lets go of its
     /// promise again. Until then the promise is at risk, or the bond would be promised twice.

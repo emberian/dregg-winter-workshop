@@ -1563,6 +1563,9 @@ impl PublicPart {
 
     /// All that the batch takes in, without what was opened of it and what follows from that: the bytes that a quorum seals first ([`crate::inputs`]).
     pub fn inputs(&self) -> Vec<u8> {
+        if !self.opens() && self.flow_paid_hex.is_none() {
+            return self.to_bytes();
+        }
         PublicPart { flow_shares_hex: vec![], flow_paid_hex: None, opened_ggm_hex: vec![], ..self.clone() }.to_bytes()
     }
 
@@ -1790,7 +1793,7 @@ pub struct Draft {
     swaps: Vec<FlowSwap>,
     /// How this draft paid the orders of the flow curve, where it was not told ([`PublicPart::flow_paid_hex`]).
     flow_paid: Option<Vec<u8>>,
-    ggm_envelopes: Vec<SingleUseTicketEnvelope>,
+    offered_tickets: BTreeSet<(u32, u32)>,
     spent_ggm_serials: BTreeSet<(u64, u32, [u8; 32])>,
     /// The intents that were offered to this batch, those it refused as well.
     named: BTreeSet<Hash>,
@@ -3054,6 +3057,10 @@ thread_local! {
 }
 
 impl Draft {
+    pub(crate) fn has_offered_ticket(&self, at: (u32, u32)) -> bool {
+        self.offered_tickets.contains(&at)
+    }
+
     /// Begin the batch after `state`, with L1's next `entries`.
     pub fn new(env: &mut Env, state: &DeskState, entries: &[Entry]) -> Result<Self, String> {
         DRAFT_RUNS_BEGUN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -3091,7 +3098,7 @@ impl Draft {
             deposits,
             swaps: vec![],
             flow_paid: None,
-            ggm_envelopes: vec![],
+            offered_tickets: BTreeSet::new(),
             spent_ggm_serials: BTreeSet::new(),
             named: BTreeSet::new(),
             trades: vec![],
@@ -3291,7 +3298,7 @@ impl Draft {
                 if let Some(tok) = &pkt.blind_token {
                     self.spent_ggm_serials.insert((pkt.epoch, pkt.slab_id, tok.serial));
                 }
-                self.ggm_envelopes.push(pkt);
+                self.offered_tickets.insert((slab_id, ticket_j));
                 Ok(json!({ "opened": false, "slab_id": slab_id, "ticket_j": ticket_j }))
             }
             Step::Lost(e) => Err(e),
@@ -3324,7 +3331,7 @@ impl Draft {
 
     /// Whether something here may clear: orders enough for a sum of them, trades with the pool, or envelopes.
     pub fn clears(&self, _env: &Env) -> bool {
-        self.swaps.len() >= LEAST_ORDERS || !self.trades.is_empty() || !self.ggm_envelopes.is_empty()
+        self.swaps.len() >= LEAST_ORDERS || !self.trades.is_empty() || !self.offered_tickets.is_empty()
     }
 
     /// The items whose orders are to be summed: those that this node can pay, and that are in no sum of `before`. None where they are too few.
@@ -4404,6 +4411,36 @@ mod tests {
         w.history.finish(&mut w.state);
         assert_eq!(w.state.to_bytes(), expected.to_bytes());
         assert_eq!(original.to_bytes(), before);
+    }
+
+    #[test]
+    fn offered_tickets_track_the_current_draft() {
+        let dir = tempfile::tempdir().unwrap();
+        let options = KeygenOptions { max_seqs: 1, max_rounds: 1, ticket_bits: 0, ..KeygenOptions::new(dir.path().join("net")) };
+        let manifest = generate_cluster_configs(&options).unwrap().manifest;
+        let mut env = Env::new(&manifest, None, dir.path()).unwrap();
+        let pre = DeskState::genesis(&env, &manifest).unwrap();
+        let mut draft = Draft::new(&mut env, &pre, &[]).unwrap();
+        for ticket_j in 0..1000 {
+            let e = SingleUseTicketEnvelope { epoch: 1, slab_id: 2, ticket_j, blind_token: None, ciphertext: vec![42; 2471] };
+            let bytes = e.to_bytes();
+            assert_eq!(bytes.len(), 2500);
+            let item = MempoolAction::SealedGgEnvelope {
+                envelope_wire_hex: hex::encode(bytes), payer_pubkey_hex: None, fee: 0, fee_signature_hex: None,
+            };
+            assert!(!draft.has_offered_ticket((2, ticket_j)));
+            draft.offer(&mut env, item.into()).unwrap();
+            assert!(draft.has_offered_ticket((2, ticket_j)));
+        }
+        assert!(draft.has_offered_ticket((2, 417)));
+        assert!(!draft.has_offered_ticket((1, 417)));
+        let mut rebuilt = Draft::new(&mut env, &pre, &[]).unwrap();
+        for item in draft.items().iter().step_by(2) {
+            rebuilt.offer(&mut env, item.clone()).unwrap();
+        }
+        for j in 0..1000 {
+            assert_eq!(rebuilt.has_offered_ticket((2, j)), j % 2 == 0);
+        }
     }
 
     #[test]
@@ -5741,6 +5778,16 @@ mod tests {
             opened_ggm_hex: vec![hex::encode(&opened_bytes)],
             ..PublicPart::default()
         };
+        let mut draft = Draft::new(&mut t.sequencer, &t.state, &[]).unwrap();
+        let at = (envelope.slab_id, envelope.ticket_j);
+        let mut malformed = public.items[0].clone();
+        let MempoolAction::SealedGgEnvelope { envelope_wire_hex, .. } = &mut malformed.action else { unreachable!() };
+        envelope_wire_hex.clear();
+        assert!(draft.offer(&mut t.sequencer, malformed).is_err());
+        assert!(!draft.has_offered_ticket(at));
+        draft.offer(&mut t.sequencer, public.items[0].clone()).unwrap();
+        assert!(draft.has_offered_ticket(at));
+        assert!(!Draft::new(&mut t.sequencer, &t.state, &[]).unwrap().has_offered_ticket(at));
         let a = assemble(&mut t.sequencer, &t.state, &public, &[], true).unwrap();
         let b = assemble(&mut t.member, &t.state, &PublicPart::from_bytes(&public.to_bytes()).unwrap(), &[], false).unwrap();
         assert_eq!(a.header, b.header);

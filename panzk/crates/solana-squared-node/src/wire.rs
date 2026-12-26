@@ -2916,9 +2916,9 @@ pub enum WireMsg {
         at_inbox_chain_hex: String,
         inbox: u64,
         pre_state_hex: String,
-        settled_wire_hex: String,
+        settled_wire_hex: std::sync::Arc<String>,
         /// The lock of the batch and what it opened to, from which a member makes the header again.
-        sequencing: Sequencing,
+        sequencing: std::sync::Arc<Sequencing>,
     },
     HeaderSignatureReply {
         member: u32,
@@ -3014,7 +3014,7 @@ pub enum WireMsg {
     /// slot: `core::Block::to_bytes` of a block that nobody signed, which has [`crate::inputs::won_for`] in place of a batch.
     ProposeAnchor {
         seq: u64,
-        inputs_hex: String,
+        inputs_hex: std::sync::Arc<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         won_hex: Option<String>,
     },

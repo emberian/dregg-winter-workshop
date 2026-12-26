@@ -180,7 +180,7 @@ impl Seat {
             None if first => return Err("committee role requires member_master_seed_file".into()),
             None => secret_file(&c.dir, 0),
         };
-        let state = c.newest().clone();
+        let state = c.newest_snapshot().clone();
         c.advance(&state)?;
         let closed = c.terms.is_some().then(|| Closed::open(&c.dir)).transpose()?;
         let mut seat = Seat {
@@ -291,7 +291,7 @@ impl Seat {
 
     /// See to this member's part in the hand-overs: its keys, that the others have them, and its word when an epoch is over.
     fn keep_terms(&mut self, c: &mut Common) -> Result<Effects, String> {
-        let state = c.newest().clone();
+        let state = c.newest_snapshot().clone();
         c.advance(&state)?;
         let Some(t) = &c.terms else { return Ok(vec![]) };
         let mut out = vec![];
@@ -910,7 +910,7 @@ impl Seat {
         if public.opens() {
             c.knows_newest();
             let shows = Shows { seal: how.seal.clone(), tickets_hex: how.tickets_hex.clone() };
-            check_opened(&c.env, c.tickets.as_deref(), &c.sealers(c.header_before(seq))?, seq, &public, &shows)?;
+            check_opened(&c.env, c.tickets.as_deref(), c.sealers(c.header_before(seq))?.as_ref(), seq, &public, &shows)?;
         }
         if public.inbox == inbox {
             c.queued(seq, inbox, &public)?;
@@ -965,7 +965,7 @@ impl Seat {
         // leave these actions out of the batch, so keep listing until this header.
         self.given.has(&public.items);
         // The state after the one header it signs at this number: no other can follow. After a restart it makes it again, when it sees the batch certified.
-        c.before.insert(seq + 1, made.after);
+        c.before.insert(seq + 1, std::sync::Arc::new(made.after));
         Ok(self.header_msg(seq).map(|m| send(from, m)).into_iter().collect())
     }
 
@@ -1042,12 +1042,11 @@ impl Seat {
             return Ok(ask.map(|m| send(from, m)).into_iter().collect());
         }
         c.knows_newest();
-        let mine = Inputs::read(&c.env, c.tickets.as_deref(), seq, &inputs)?;
-        let public = PublicPart::from_bytes(&inputs)?;
+        let (mine, public) = Inputs::read_public(&c.env, c.tickets.as_deref(), seq, &inputs)?;
         // What it opened before is another batch's. It opens again only what its log has it gave for this seal.
         let sealed_before = self.said.witness_seals.get(&seq).is_some_and(|s| (s.0, s.1) == (mine.seal.inputs_root, mine.seal.zoda_da_root));
         if self.sealed.get(&seq).is_none_or(|s| (s.0, s.1.seal) != (from, mine.seal)) {
-            self.may_seal(c, from, seq, &inputs, won)?;
+            self.may_seal(c, from, seq, &inputs, public.slot, won)?;
         }
         if !sealed_before {
             let orders_hex: Vec<String> = mine.orders.iter().filter(|o| self.said.flow_opened.contains(*o)).map(hex::encode).collect();
@@ -1059,7 +1058,7 @@ impl Seat {
             if c.chain.is_none() {
                 c.know_draw(seq);
                 let pre = c.before.get(&seq).or(Some(&c.genesis).filter(|g| g.seq == seq));
-                self.lists.check(&mut c.env, pre, seq, &public)?;
+                self.lists.check(&mut c.env, pre.map(|s| s.as_ref()), seq, &public)?;
             }
         }
         let vote = if c.sealers(c.header_before(seq))?.uses_qax() {
@@ -1073,13 +1072,13 @@ impl Seat {
     }
 
     /// Whether `from` makes batch `seq`, and may have `inputs` sealed for it.
-    fn may_seal(&self, c: &Common, from: PeerId, seq: u64, inputs: &[u8], won: Option<&str>) -> Result<(), String> {
+    fn may_seal(&self, c: &Common, from: PeerId, seq: u64, inputs: &[u8], slot: u64, won: Option<&str>) -> Result<(), String> {
         let Some(k) = &c.chain else {
             return if from == PeerId::Sequencer { Ok(()) } else { Err("inputs from somebody who makes no batches".into()) };
         };
         let PeerId::Producer(i) = from else { return Err("inputs from somebody who makes no batches".into()) };
         let b = Common::block_of(won.ok_or("inputs without a slot that was won")?)?;
-        if k.producers.keys()?.get(i as usize) != Some(&b.producer) || (b.seq, b.batch) != (seq, won_for(inputs)) || PublicPart::from_bytes(inputs)?.slot != b.slot() {
+        if k.producer_keys().get(i as usize) != Some(&b.producer) || (b.seq, b.batch) != (seq, won_for(inputs)) || slot != b.slot() {
             return Err("a slot that somebody else won, or for other inputs".into());
         }
         k.is_won(&b, c.l1_slot)
@@ -1194,6 +1193,34 @@ mod tests {
     use crate::core::{NodeCore, NodeIn};
     use crate::l1::L1Adapter as _;
     use panzk_zkvm::solana_squared::{Deposit, solana_key};
+
+    #[test]
+    fn idle_committee_reuses_state_sealers_and_checked_inputs() {
+        let dir = tempfile::tempdir().unwrap();
+        let made = generate_cluster_configs(&KeygenOptions {
+            max_seqs: 4, max_rounds: 1, tickets: 0, ticket_bits: 0, pool: false,
+            ..KeygenOptions::new(dir.path().join("net"))
+        }).unwrap();
+        let cfg = RoleConfig::load(&made.committee[0]).unwrap();
+        let mut node = NodeCore::open(&cfg, &made.manifest).unwrap();
+        let crate::core::Role::Committee(seat) = &mut node.of else { panic!("a committee member") };
+        let c = &mut node.common;
+        let before = c.newest_snapshot().clone();
+        let roster = c.sealers(None).unwrap();
+        for _ in 0..100 {
+            seat.keep_terms(c).unwrap();
+            assert!(std::sync::Arc::ptr_eq(&before, c.newest_snapshot()));
+            assert!(std::sync::Arc::ptr_eq(&roster, &c.sealers(None).unwrap()));
+        }
+        let p = PublicPart { slot: 11, items: vec![MempoolAction::Name { tx_hex: "ab".repeat(40) }.into()], ..PublicPart::default() };
+        let bytes = p.inputs();
+        let (inputs, checked) = Inputs::read_public(&c.env, None, 1, &bytes).unwrap();
+        assert_eq!(checked.to_bytes(), bytes);
+        assert_eq!(inputs.seal, Inputs::read(&c.env, None, 1, &bytes).unwrap().seal);
+        let mut noncanonical = bytes;
+        noncanonical.push(b' ');
+        assert!(Inputs::read_public(&c.env, None, 1, &noncanonical).is_err());
+    }
 
     #[test]
     fn a_seal_without_a_batch_does_not_retire_a_listed_action() {

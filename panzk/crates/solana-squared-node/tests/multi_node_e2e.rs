@@ -565,25 +565,9 @@ struct Served {
     data: Vec<u8>,
 }
 
-/// The first of `each` ports with nobody on them, in one of `blocks` blocks from `from` on. They are this process's until it ends: it listens on the last one, which nobody else is to use, and by that every
-/// other process that looks for ports, and every other network of this one, goes on to the next block. A network binds its ports a while after they were looked at, and lets go of some while a node is away.
-fn block(from: u16, blocks: u16, each: u16, on: &[&str]) -> u16 {
-    static HELD: Mutex<Vec<std::net::TcpListener>> = Mutex::new(vec![]);
-    let bind = |a: &str, p: u16| std::net::TcpListener::bind((a, p)).ok();
-    let first = (std::process::id() % u32::from(blocks)) as u16;
-    let (base, guard) = (0..blocks)
-        .map(|i| from + (first + i) % blocks * each)
-        // Whoever has the last port looks at the others: two that look at one block at once would each see the other's look.
-        .find_map(|b| bind(on[0], b + each - 1).filter(|_| (0..each - 1).all(|i| on.iter().all(|a| bind(a, b + i).is_some()))).map(|g| (b, g)))
-        .expect("free ports for a network");
-    HELD.lock().unwrap_or_else(|e| e.into_inner()).push(guard);
-    base
-}
-
-/// The ports of a network on this machine, of which the last are its relays'. They end below those that Linux gives to outgoing connections.
-fn free_ports() -> u16 {
-    block(20_000, 125, 96, &["127.0.0.1"])
-}
+#[path = "multi_node/ports.rs"]
+mod ports;
+use ports::{block, free_ports};
 
 /// Many that look for ports at once each get their own, and the ports are free.
 #[test]
@@ -1314,7 +1298,7 @@ fn members_sign_only_what_they_locked(n: &Net, events: &Events, t: &Treasury, c:
         at_inbox_chain_hex: hex::encode(honest.place.inbox_chain),
         inbox: pre.ledger.inbox,
         pre_state_hex: hex::encode(pre.ledger.commitment()),
-        settled_wire_hex: hex::encode(encode_settled_step_batch(s).unwrap()),
+        settled_wire_hex: hex::encode(encode_settled_step_batch(s).unwrap()).into(),
         sequencing: Sequencing {
             batch_wire_hex: batch_wire_hex.clone(),
             lock_cert_hex: hex::encode(encode_blind_cert(&lock).unwrap()),
@@ -1325,7 +1309,7 @@ fn members_sign_only_what_they_locked(n: &Net, events: &Events, t: &Treasury, c:
             seal: None,
             tickets_hex: vec![],
             after_hex: hex::encode(After::of(after, m.whole_every).0.to_bytes()),
-        },
+        }.into(),
     };
     let msg = ask(&bad, &DeskState { ledger: after, ..honest.after.clone() });
     for i in 0..4 {

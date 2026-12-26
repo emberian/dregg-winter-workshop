@@ -102,6 +102,10 @@ pub fn sum_of(env: &Env, p: &PublicPart) -> Result<Option<(FlowBatchAggregate, V
 impl Inputs {
     /// Read the inputs of batch `seq` from the bytes that are signed.
     pub fn read(env: &Env, tickets: Option<&Tickets>, seq: u64, bytes: &[u8]) -> Result<Self, String> {
+        Self::read_public(env, tickets, seq, bytes).map(|(of, _)| of)
+    }
+
+    pub(crate) fn read_public(env: &Env, tickets: Option<&Tickets>, seq: u64, bytes: &[u8]) -> Result<(Self, PublicPart), String> {
         let p = PublicPart::from_bytes(bytes)?;
         if p.inputs() != bytes {
             return Err("not a batch's inputs, or something of them is opened already".into());
@@ -113,7 +117,7 @@ impl Inputs {
             p.envelopes()?.into_iter().filter(|e| t.names(e, epoch)).for_each(|e| drop(under.entry(number(ticket_of(&e))).or_insert(e)));
         }
         let envelopes = p.open_tickets.iter().map(|j| under.remove(j).ok_or_else(|| format!("no envelope under ticket {j}, or one that is opened twice"))).collect::<Result<_, _>>()?;
-        Ok(Inputs { seal: batch_seal(&env.instance, seq, bytes)?, sum, orders, envelopes })
+        Ok((Inputs { seal: batch_seal(&env.instance, seq, bytes)?, sum, orders, envelopes }, p))
     }
 }
 

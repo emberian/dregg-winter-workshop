@@ -505,7 +505,7 @@ webgpu	dsig-binfield	lib	-	pcs::code_device::tests	light	-	-
 ssq33-routed-spends	panzk-zkvm	lib	-	solana_squared::routed_nullifiers solana_squared::shielded_amm::tests	light	-	--nocapture
 ssq-node	solana-squared-node	lib	-	l1::tests deploy::tests cli::tests ops::tests config::profile_tests health::tests net::tests inputs::flow_admission prove::tests	light	-	--nocapture
 ssq-node	solana-squared-node	test:multi_node_e2e	-	nine_processes a_dead_committee a_counter_crosses faults:: outside:: terms::	heavy	-	--nocapture --test-threads=1
-ssq-node	solana-squared-node	lib	-	book::tests core::sequencer:: core::committee::tests core::shelf::tests core::finals::tests core::producers::tests core::observer::tests wal::tests purse::tests terms::tests	light	-	--nocapture
+ssq-node	solana-squared-node	lib	-	book::tests core::sequencer:: core::bodies::tests core::committee::tests core::shelf::tests core::finals::tests core::producers::tests core::observer::tests wal::tests purse::tests terms::tests	light	-	--nocapture
 ssq-node	solana-squared-node	test:chaos_netsim	-	lock_across crash_and_wal prover_backlog a_member_that_missed one_broken_promise a_prover_holds no_claim_keeps a_proof_that_takes a_batch_s_two a_lamport_at_a_time an_empty_purse committees_hand_over	light	-	--nocapture
 ssq-node	solana-squared-node	test:samasika_consensus	-	five_producers a_second_block_on a_longer_chain two_blocks producers_that_crash whoever_was_away the_stake_certifies two_statements a_better_chain a_long_time the_chain_grows before_an_outage a_fork_without a_block_with_orders what_a_node_holds calls_for_blocks_that	light	-	--nocapture
 bounded-state	solana-squared-node	lib	-	again::tests core::states::tests	light	-	-
@@ -587,6 +587,7 @@ samasika-keys	solana-squared-node	lib	-	keystore::	light	-	-
 samasika-finality	dsig-solana-wire	lib	std	finality::	light	-	-
 samasika-fork	solana-squared-node	test:samasika_consensus	-	an_old_outage	light	-	--nocapture
 ssq-node	solana-squared-node	lib	-	finals:: slots::	light	-	-
+ssq-ports	solana-squared-node	test:layers	-	concurrent_localnets_reserve_disjoint_ports	light	-	--nocapture
 ssq-ports	solana-squared-node	test:multi_node_e2e	-	the_ports_of_a_network	light	-	--nocapture
 ssq-rehearse	solana-squared-node	lib	-	rehearse::	light	-	--nocapture
 ssq-rehearse	solana-squared-node	test:multi_node_e2e	-	rehearsal::	heavy	SOLANA_SQUARED_SBF_SO=/home/ember/mdpool/dww-integ/sbf/current/solana_squared_sbf.so DSIG_SOLANA_SBF_SO=/home/ember/mdpool/dww-integ/sbf/current/dsig_solana_sbf.so GATE_GB=10	--nocapture --test-threads=1

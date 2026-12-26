@@ -302,7 +302,14 @@ pub struct NetworkManifest {
 }
 
 pub fn decode_hex_exact<const N: usize>(field: &str, s: &str) -> Result<[u8; N], String> {
-    let bytes = hex::decode(s.trim()).map_err(|e| format!("{field}: invalid hex ({e})"))?;
+    let s = s.trim();
+    if s.len() == N * 2 {
+        let mut out = [0; N];
+        hex::decode_to_slice(s, &mut out).map_err(|e| format!("{field}: invalid hex ({e})"))?;
+        return Ok(out);
+    }
+    // Keep the original diagnostics for malformed and wrong-length values.
+    let bytes = hex::decode(s).map_err(|e| format!("{field}: invalid hex ({e})"))?;
     bytes.try_into().map_err(|v: Vec<u8>| format!("{field}: expected {N} bytes, got {}", v.len()))
 }
 

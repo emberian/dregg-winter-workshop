@@ -325,7 +325,7 @@ impl Sim {
         }
         let mut framed = msg.clone();
         let WireMsg::CertifySettledBatch { sequencing, .. } = &mut framed else { unreachable!() };
-        sequencing.slot_part_hex = Some(hex::encode(encode_part(&part)));
+        std::sync::Arc::make_mut(sequencing).slot_part_hex = Some(hex::encode(encode_part(&part)));
         Some(framed)
     }
 

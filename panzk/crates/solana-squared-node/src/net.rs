@@ -160,15 +160,14 @@ struct Seated {
 }
 
 /// The keys whose signatures a node takes, and whom each speaks for.
-type Known = Arc<RwLock<Vec<(PeerId, [u8; 32])>>>;
+type Known = Arc<RwLock<peers::Directory>>;
 
 impl Effects {
     /// Members' seats went to others: from now on their nodes are where those say, and it is their keys that speak for the seats.
     fn sit(&mut self, s: Sitting) {
         {
             let mut known = self.seats.known.write().unwrap_or_else(|e| e.into_inner());
-            known.retain(|k| !matches!(k.0, PeerId::Committee(_)));
-            known.extend(s.keys.iter().map(|(i, k)| (PeerId::Committee(*i), *k)));
+            known.committee(s.keys.iter().map(|(i, k)| (*i, *k)));
         }
         let at: HashMap<u32, Holder> = s.at.into_iter().collect();
         for i in self.seats.at.keys().chain(at.keys()).copied().collect::<BTreeSet<u32>>() {
@@ -1109,7 +1108,7 @@ impl Server {
     /// Who sends a message to `/peer`, as far as its header says: read before its body is.
     fn speaker(&self, h: &HeaderMap) -> Result<Speaker, String> {
         match h.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok()).filter(|a| a.starts_with(peers::SCHEME)) {
-            Some(a) => peers::signer(&self.known.read().unwrap_or_else(|e| e.into_inner()), &self.vault, self.me, a).map(Speaker::Signed),
+            Some(a) => self.known.read().unwrap_or_else(|e| e.into_inner()).signer(&self.vault, self.me, a).map(Speaker::Signed),
             None if self.outside => Ok(Speaker::Nobody),
             None if self.authorized(h) => Ok(Speaker::Own),
             None => Err("no such peer".into()),
@@ -1992,16 +1991,12 @@ pub async fn spawn_daemon_with_shutdown(cfg: RoleConfig, manifest: NetworkManife
         let mut known = known.write().unwrap_or_else(|e| e.into_inner());
         if let Some(p) = &manifest.producers {
             for (i, entry) in p.list.iter().enumerate() {
-                known.push((
-                    PeerId::Producer(i as u32),
-                    crate::config::decode_hex_exact("producer ed25519_pubkey_hex", &entry.ed25519_pubkey_hex)?,
-                ));
+                known.add(PeerId::Producer(i as u32), crate::config::decode_hex_exact("producer ed25519_pubkey_hex", &entry.ed25519_pubkey_hex)?);
             }
-            known.extend((0..).map(PeerId::Committee).zip(manifest.member_pubkeys()?));
         } else {
-            known.push((PeerId::Sequencer, manifest.operator_pubkey()?));
-            known.extend((0..).map(PeerId::Committee).zip(manifest.member_pubkeys()?));
+            known.add(PeerId::Sequencer, manifest.operator_pubkey()?);
         }
+        known.committee((0..).zip(manifest.member_pubkeys()?));
     }
     let (core_known, rt, local) = (known.clone(), tokio::runtime::Handle::current(), crate::l1::is_local(&manifest.l1_rpc_url));
     thread(&format!("ssq-{}", role.as_str()), &ended_tx, move || {

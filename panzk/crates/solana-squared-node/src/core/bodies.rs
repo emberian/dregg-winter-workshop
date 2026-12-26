@@ -43,12 +43,20 @@ impl Body {
         })
     }
 
+    pub(super) fn from_owned_wire(mut w: BodyWire) -> Result<Self, String> {
+        let shows = std::mem::take(&mut w.shows);
+        Ok(Body { shows, ..Self::from_wire(&w)? })
+    }
+
     fn to_bytes(&self) -> Vec<u8> {
-        let mut w = BinWriter::new();
-        w.bytes(&encode_blind_batch(&self.blind));
-        w.bytes(&encode_availability(&self.availability));
+        let batch = encode_blind_batch(&self.blind);
+        let opening = encode_availability(&self.availability);
+        let shows = serde_json::to_vec(&self.shows).expect("hex and numbers");
+        let mut w = BinWriter::with_capacity(4 * 4 + batch.len() + opening.len() + self.public.len() + shows.len());
+        w.bytes(&batch);
+        w.bytes(&opening);
         w.bytes(&self.public);
-        w.bytes(&serde_json::to_vec(&self.shows).expect("hex and numbers"));
+        w.bytes(&shows);
         w.finish()
     }
 
@@ -112,5 +120,39 @@ impl Bodies {
             }
             keep
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use panzk_zkvm::solana_squared::blind_seq::Lane;
+
+    #[test]
+    fn body_moves_into_storage_and_preserves_both_encodings() {
+        let lane = Lane { instance: [1; 32], epoch: 0, seq: 7, round: 0 };
+        let (blind, _) = super::super::producers::empty(lane, [0; 50], 0, &[3; 32], 11);
+        let availability = super::super::opening_of(&blind).unwrap();
+        let body = Body { blind, availability, public: vec![7; 65536], shows: Shows { tickets_hex: vec!["af".repeat(128)], ..Shows::default() } };
+        let mut old = BinWriter::new();
+        old.bytes(&encode_blind_batch(&body.blind));
+        old.bytes(&encode_availability(&body.availability));
+        old.bytes(&body.public);
+        old.bytes(&serde_json::to_vec(&body.shows).unwrap());
+        let bytes = old.finish();
+        assert_eq!(body.to_bytes(), bytes);
+        let wire = body.to_wire();
+        let ticket = wire.shows.tickets_hex[0].as_ptr();
+        let read = Body::from_owned_wire(wire).unwrap();
+        assert_eq!(read.shows.tickets_hex[0].as_ptr(), ticket);
+        assert_eq!(read.to_bytes(), bytes);
+        let root = body.blind.root();
+        let public = body.public.as_ptr();
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Bodies::open(dir.path().to_owned()).unwrap();
+        store.put(body).unwrap();
+        assert_eq!(store.get(&root).unwrap().public.as_ptr(), public);
+        let restored = Bodies::open(dir.path().to_owned()).unwrap();
+        assert_eq!(restored.get(&root).unwrap().to_bytes(), bytes);
     }
 }

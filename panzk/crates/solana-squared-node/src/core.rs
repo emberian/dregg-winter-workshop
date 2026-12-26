@@ -593,7 +593,10 @@ struct Common {
     roster: Vec<[u8; 32]>,
     /// Optional `QAx` epoch parameters and per-seat public keys for `> 27`-seat proof-metadata anchor seals.
     qax: Option<crate::anchor::QAxEpochConfig>,
-    genesis: DeskState,
+    // Indexed by the table of the preceding block and the last change to
+    // its weights. Roster and QAx replacement explicitly drop the entry.
+    sealers: Mutex<Option<(Option<(u64, u64)>, Arc<Sealers>)>>,
+    genesis: Arc<DeskState>,
     l1: Option<L1VaultSnapshot>,
     l1_slot: u64,
     audits: Option<crate::liveness::Audits>,
@@ -606,7 +609,7 @@ struct Common {
     /// Where a member and a light client keep the batches.
     shelf: Option<Shelf>,
     /// The states before batches, by number, in a member and a light client: those after the views, and the one after a batch that this member signed and has not seen certified.
-    before: BTreeMap<u64, DeskState>,
+    before: BTreeMap<u64, Arc<DeskState>>,
     /// Those that a node which follows the ledger has on its disk, and whether it asked for a whole one.
     states: Option<States>,
     wants_whole: bool,
@@ -644,7 +647,7 @@ impl Common {
 
     /// Who makes batches here.
     fn makers(&self) -> Result<Vec<[u8; 32]>, String> {
-        self.chain.as_ref().map_or_else(|| Ok(vec![self.operator()?]), |c| c.producers.keys())
+        self.chain.as_ref().map_or_else(|| Ok(vec![self.operator()?]), |c| Ok(c.producer_keys().to_vec()))
     }
 
     /// Active raw unmasked stake roster for `< 150 ms` Alpenglow `ANCHOR (41)` Witness `Seal`s
@@ -653,9 +656,9 @@ impl Common {
         // By the table of the running epoch as L1 has it now, which is what `ANCHOR (41)` counts seals by: one that was convicted is out of it, and out of what a quorum is measured against, from the
         // first look at L1 after it, and no epoch has to end for that. Before this node has seen a table the manifest's stakes stand.
         let base = if let Some(p) = &self.manifest.producers {
-            let table = self.l1.as_ref().and_then(|l| l.tables.last()).and_then(|t| self.chain.as_ref()?.weights(t.epoch));
-            if let (Some(w), Ok(keys)) = (table, p.keys()) {
-                crate::anchor::AnchorRoster::by_l1(&keys, &w.of, w.total)
+            let table = self.l1.as_ref().and_then(|l| l.tables.last()).and_then(|t| self.chain.as_ref()?.all_weights().get(&t.epoch));
+            if let (Some(w), Some(k)) = (table, &self.chain) {
+                crate::anchor::AnchorRoster::by_l1(k.producer_keys(), &w.of, w.total)
             } else {
                 let entries = p.list.iter().filter_map(|e| {
                     let pk = crate::config::decode_hex_exact::<32>("producer ed25519", &e.ed25519_pubkey_hex).ok()?;
@@ -678,15 +681,25 @@ impl Common {
     }
 
     /// Whose signatures seal the inputs of a batch. Where there are many producers they count as the votes for its block do: by the table that `before`, the header before that, leaves.
-    fn sealers(&self, before: Option<SlotHeader>) -> Result<Sealers, String> {
-        let weights = match &self.chain {
-            None => Weights { total: self.roster.len() as u64, of: vec![1; self.roster.len()], before: vec![] },
+    fn sealers(&self, before: Option<SlotHeader>) -> Result<Arc<Sealers>, String> {
+        let table = match &self.chain {
+            None => None,
             Some(k) => {
                 let h = before.ok_or("a batch after a block that is not here")?;
-                k.votes_of(drawn_with(epoch_of(h.summary.global_slot)), &self.roster).ok_or("this node does not know yet whose stake seals this number")?
+                Some((drawn_with(epoch_of(h.summary.global_slot)), k.sights()))
             }
         };
-        Ok(Sealers::new(&self.roster, &weights, self.qax.as_ref()))
+        let mut cache = self.sealers.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((_, by)) = cache.as_ref().filter(|(at, _)| *at == table) {
+            return Ok(Arc::clone(by));
+        }
+        let weights = match self.chain.as_ref().zip(table) {
+            None => Weights { total: self.roster.len() as u64, of: vec![1; self.roster.len()], before: vec![] },
+            Some((k, (epoch, _))) => k.votes_of(epoch, &self.roster).ok_or("this node does not know yet whose stake seals this number")?,
+        };
+        let by = Arc::new(Sealers::new(&self.roster, &weights, self.qax.as_ref()));
+        *cache = Some((table, Arc::clone(&by)));
+        Ok(by)
     }
 
     /// Where a producer or the one sequencer takes messages, by a number that goes round.
@@ -760,6 +773,7 @@ impl Common {
             let (com, was) = (self.committee(epoch, state)?, self.committee(epoch - 1, state)?);
             (self.com, self.was) = (com, Some(was));
             self.roster = state.seats.members(&self.env, epoch);
+            self.sealers = Mutex::default();
             // The members' keys of slot encryption are of the first epoch.
             self.slots = None;
             self.told.retain(|k, _| k.0 >= epoch);
@@ -1201,7 +1215,7 @@ impl Common {
             }
             let public = PublicPart::from_bytes(&body.public)?;
             if public.opens() {
-                check_opened(&self.env, self.tickets.as_deref(), &self.sealers(k.header_of(&block.parent))?, block.seq, &public, &body.shows)?;
+                check_opened(&self.env, self.tickets.as_deref(), self.sealers(k.header_of(&block.parent))?.as_ref(), block.seq, &public, &body.shows)?;
             }
         }
         let (Some(k), Some(all)) = (&self.chain, &mut self.bodies) else { return Ok(()) };
@@ -1212,13 +1226,13 @@ impl Common {
     }
 
     /// The batch of number `seq` on the chain, with its public part and its opening, where it is here.
-    fn body_at(&self, seq: u64) -> Option<Body> {
+    fn body_at(&self, seq: u64) -> Option<std::borrow::Cow<'_, Body>> {
         let k = self.chain.as_ref()?;
         if let Some((blind, public)) = k.empty_at(seq) {
             let availability = opening_of(&blind).ok()?;
-            return Some(Body { blind, availability, public, shows: Shows::default() });
+            return Some(std::borrow::Cow::Owned(Body { blind, availability, public, shows: Shows::default() }));
         }
-        self.bodies.as_ref()?.get(&k.block(seq)?.batch).cloned()
+        self.bodies.as_ref()?.get(&k.block(seq)?.batch).map(std::borrow::Cow::Borrowed)
     }
 
     fn block_of(hex: &str) -> Result<Block, String> {
@@ -1230,14 +1244,13 @@ impl Common {
     }
 
     /// Take a block that somebody proposes or shows locked, with its batch.
-    fn take_one(&mut self, from: PeerId, block: &str, body: Option<&wire::BodyWire>, lock: Option<&str>) -> Result<Effects, String> {
-        let block = Self::block_of(block)?;
+    fn take_one(&mut self, from: PeerId, block: &Block, body: Option<wire::BodyWire>, lock: Option<&str>) -> Result<Effects, String> {
         let locks: Vec<BlindCert> = lock.map(Self::lock_of).transpose()?.into_iter().collect();
-        let body = body.map(Body::from_wire).transpose()?;
+        let body = body.map(Body::from_owned_wire).transpose()?;
         if body.as_ref().is_some_and(|b| !block.names(&b.blind)) {
             return Err("the block of another batch".into());
         }
-        let mut out = self.take(from, &[block], &locks, false)?;
+        let mut out = self.take(from, std::slice::from_ref(block), &locks, false)?;
         if let Some(b) = body {
             let root = hex::encode(b.blind.root());
             if self.keep_body(b).is_ok() {
@@ -1319,6 +1332,10 @@ impl Common {
 
     /// The last state that this node has made or taken.
     fn newest(&self) -> &DeskState {
+        self.newest_snapshot().as_ref()
+    }
+
+    fn newest_snapshot(&self) -> &Arc<DeskState> {
         self.before.last_key_value().map_or(&self.genesis, |b| b.1)
     }
 
@@ -1352,7 +1369,7 @@ impl Common {
             let seq = self.wants();
             let Some(s) = self.shelf.as_ref().and_then(|f| f.get(seq)) else { return Ok(new) };
             let state = match self.before.get(&(seq + 1)).filter(|b| b.made == s.after.made) {
-                Some(b) => b.clone(),
+                Some(b) => b.as_ref().clone(),
                 None => {
                     let Some(pre) = self.before.get(&seq).filter(|_| s.script.is_some()).cloned() else { return Ok(new) };
                     match self.made_again(&pre, &s) {
@@ -1402,7 +1419,7 @@ impl Common {
 
     fn show(&mut self, v: View) {
         self.knows_seats(&v.state);
-        self.before.insert(v.state.seq, v.state.clone());
+        self.before.insert(v.state.seq, Arc::new(v.state.clone()));
         self.views.insert(v.header.seq, v);
         self.let_go();
     }
@@ -1467,7 +1484,7 @@ impl Common {
     fn vault(&self) -> Value {
         let Some(l) = &self.l1 else { return Value::Null };
         let settled = match self.last_settled() {
-            None => Some(&self.genesis),
+            None => Some(self.genesis.as_ref()),
             Some(s) => self.views.get(&s).map(|v| &v.state),
         };
         vault_json(l, self.l1_slot, settled.map(|s| &s.ledger))
@@ -1826,7 +1843,8 @@ impl NodeCore {
             chain: manifest.producers.as_ref().map(|p| Chain::open(p, (handoff.instance, handoff.epoch), manifest.bin_profile(), cfg.wal_dir.join("blocks"))).transpose()?,
             roster,
             qax: None,
-            genesis,
+            sealers: Mutex::default(),
+            genesis: Arc::new(genesis),
             l1: None,
             l1_slot: 0,
             audits: if cfg.role == RoleKind::Sequencer { crate::liveness::Audits::of(manifest)? } else { None },
@@ -2065,7 +2083,7 @@ impl NodeCore {
                 Ok(of.map(|body| send(from, WireMsg::BatchBody { body })).into_iter().collect())
             }
             NodeIn::Net { from, msg: WireMsg::BatchBody { body } } => {
-                c.keep_body(Body::from_wire(&body)?)?;
+                c.keep_body(Body::from_owned_wire(body)?)?;
                 let out = c.check_bodies(Some(from));
                 c.weigh();
                 self.stirred(out)
@@ -2094,12 +2112,13 @@ impl NodeCore {
                 self.stirred(out)
             }
             NodeIn::Net { from, msg: WireMsg::LockedBlock { lock_cert_hex, block_hex, body } } => {
-                let out = c.take_one(from, &block_hex, body.as_ref(), Some(&lock_cert_hex))?;
+                let out = c.take_one(from, &Common::block_of(&block_hex)?, body, Some(&lock_cert_hex))?;
                 self.stirred(out)
             }
             NodeIn::Net { from, msg: WireMsg::ProposeBlock { number, round, block_hex, body, polka_hex } } => {
-                let mut out = c.take_one(from, &block_hex, body.as_ref(), None)?;
-                let (block, polka) = (Common::block_of(&block_hex)?, polka_hex.as_deref().map(Common::lock_of).transpose()?);
+                let block = Common::block_of(&block_hex)?;
+                let mut out = c.take_one(from, &block, body, None)?;
+                let polka = polka_hex.as_deref().map(Common::lock_of).transpose()?;
                 match &mut self.of {
                     Role::Committee(s) => out.extend(s.called(c, from, number, round, &block, polka)?),
                     Role::Sequencer(s) => out.extend(s.hear(c, from, number, polka.as_ref())?),
@@ -2283,6 +2302,7 @@ impl NodeCore {
     /// and, on a committee seat, its local `QAx` one-time hash signer.
     pub fn configure_qax_anchor(&mut self, cfg: crate::anchor::QAxEpochConfig, seat_signer: Option<crate::anchor::SeatQAxSigner>) {
         self.common.qax = Some(cfg);
+        self.common.sealers = Mutex::default();
         if let (Role::Committee(seat), Some(signer)) = (&mut self.of, seat_signer) {
             seat.set_qax_signer(signer);
         }

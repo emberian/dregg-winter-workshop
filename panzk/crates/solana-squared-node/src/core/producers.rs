@@ -164,7 +164,10 @@ impl Block {
 
     /// It without the proof.
     pub fn unproved(&self) -> Self {
-        Block { proof: None, ..self.clone() }
+        Block {
+            seq: self.seq, batch: self.batch, public: self.public, producer: self.producer, parent: self.parent,
+            pair: self.pair, header: self.header, proof: None, signature: self.signature,
+        }
     }
 
     /// Whether `b` is the batch of this block, and of no other.
@@ -311,6 +314,7 @@ pub struct Chain {
     epoch: u64,
     profile: BinZkProfile,
     keys: Vec<[u8; 32]>,
+    positions: BTreeMap<[u8; 32], usize>,
     genesis: Header,
     origin: Root,
     /// The number of the first block this node has: zero, but for one that was away for long ([`Chain::anchor`]).
@@ -377,6 +381,20 @@ impl Draws {
     }
 }
 
+// First positive weight for each epoch within a voter, last voter for
+// repeated keys, as in the table-by-table lookup.
+fn voter_weights(voters: &[crate::l1::Voter]) -> BTreeMap<u64, BTreeMap<[u8; 32], u64>> {
+    let mut epochs = BTreeMap::<_, BTreeMap<_, _>>::new();
+    for voter in voters {
+        for &(epoch, stake) in voter.weights.iter().rev() {
+            if stake > 0 {
+                epochs.entry(epoch).or_default().insert(voter.key, stake);
+            }
+        }
+    }
+    epochs
+}
+
 impl Chain {
     /// The chain as this node had it: its blocks are in `dir`, one a file, and those beside it in `side`.
     pub fn open(producers: &ProducersConfig, (instance, epoch): ([u8; 32], u64), profile: BinZkProfile, dir: PathBuf) -> Result<Self, String> {
@@ -385,8 +403,11 @@ impl Chain {
         let hash = root_of(&instance);
         let genesis = Header { summary: Summary::genesis(&SSQ, seed, table.commitment, hash), ledger: hash };
         std::fs::create_dir_all(dir.join("side")).map_err(|e| format!("{}: {e}", dir.display()))?;
+        let keys = producers.keys()?;
+        // The first position was the one returned by a linear search.
+        let positions = keys.iter().copied().enumerate().rev().map(|(i, k)| (k, i)).collect();
         let mut c = Chain {
-            producers: producers.clone(), instance, epoch, profile, keys: producers.keys()?, voters: BTreeMap::new(), were: BTreeMap::new(), sights: 0, stakers: BTreeSet::new(), done: 0, certified: BTreeMap::new(), sure: 0, proved: 0,
+            producers: producers.clone(), instance, epoch, profile, keys, positions, voters: BTreeMap::new(), were: BTreeMap::new(), sights: 0, stakers: BTreeSet::new(), done: 0, certified: BTreeMap::new(), sure: 0, proved: 0,
             origin: genesis.root(), genesis, first: 0, blocks: vec![], at: BTreeMap::new(), side: BTreeMap::new(), checks: false, doubt: BTreeSet::new(), seen: 0, ends: true, locks: BTreeMap::new(),
             polka: None, stirred: true, tables: BTreeMap::from([(0, table.clone())]), known: vec![table], clock: None, dir,
         };
@@ -503,13 +524,23 @@ impl Chain {
         let now = table_of(&l1.stakers);
         self.stakers.extend(l1.voters.iter().map(|v| v.key));
         let mut changed = false;
+        let mut weights = voter_weights(&l1.voters);
+        let mut seen = BTreeSet::new();
         for t in &l1.tables {
-            let of = l1.voters.iter().filter_map(|v| Some((v.key, v.weights.iter().find(|w| w.0 == t.epoch && w.1 > 0)?.1))).collect();
+            let of = if seen.insert(t.epoch) {
+                weights.remove(&t.epoch).unwrap_or_default()
+            } else {
+                self.voters[&t.epoch].of.clone()
+            };
             let w = Weights { total: t.left, of };
-            let was = self.voters.insert(t.epoch, w.clone()).filter(|was| *was != w);
-            changed |= was.is_some() || !self.were.contains_key(&t.epoch);
-            // What is left of a table only goes down, by convictions.
-            self.were.entry(t.epoch).or_default().extend(was.filter(|was| was.total > w.total));
+            changed |= !self.were.contains_key(&t.epoch);
+            let history = self.were.entry(t.epoch).or_default();
+            if self.voters.get(&t.epoch) != Some(&w) {
+                changed = true;
+                let was = self.voters.insert(t.epoch, w);
+                // What is left of a table only goes down, by convictions.
+                history.extend(was.filter(|was| was.total > t.left));
+            }
         }
         if changed {
             self.sights += 1;
@@ -1059,8 +1090,16 @@ impl Chain {
         &self.blocks
     }
 
+    pub(super) fn producer_keys(&self) -> &[[u8; 32]] {
+        &self.keys
+    }
+
+    pub(super) fn position(&self, key: &[u8; 32]) -> Option<usize> {
+        self.positions.get(key).copied()
+    }
+
     pub fn is_producer(&self, key: &[u8; 32]) -> bool {
-        self.keys.contains(key)
+        self.positions.contains_key(key)
     }
 
     fn body_of(&self, b: &Block) -> Root {
@@ -1452,6 +1491,28 @@ mod tests {
         let mut c = Chain::open(&of, (HERE, 0), BinZkProfile::Everyday80, dir.into()).unwrap();
         c.set_clock(0, 1);
         c
+    }
+
+    #[test]
+    fn indexed_weights_match_table_scans_and_first_producer_positions() {
+        use crate::l1::Voter;
+        let voters = vec![
+            Voter { key: [1; 32], weights: vec![(2, 0), (1, 2), (2, 5), (2, 8)] },
+            Voter { key: [2; 32], weights: vec![(1, 3), (2, 0)] },
+            Voter { key: [1; 32], weights: vec![(1, 7)] },
+        ];
+        let indexed = voter_weights(&voters);
+        for epoch in 0..4 {
+            let old: BTreeMap<_, _> = voters.iter().filter_map(|v| Some((v.key, v.weights.iter().find(|w| w.0 == epoch && w.1 > 0)?.1))).collect();
+            assert_eq!(indexed.get(&epoch).cloned().unwrap_or_default(), old);
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let c = chain(dir.path(), &[(1, 2, 3), (2, 3, 4), (1, 4, 5)]);
+        assert_eq!(c.producers.keys().unwrap(), c.producer_keys());
+        assert_eq!(c.position(&c.producer_keys()[2]), Some(0));
+        assert!(!c.is_producer(&[0; 32]));
+        let b = c.unproved(&key(1), 1, [1; 4], None).unwrap();
+        assert_eq!(b.unproved().to_bytes(), b.to_bytes());
     }
 
     fn grow(c: &mut Chain, by: u8, slots: impl IntoIterator<Item = u64>) {

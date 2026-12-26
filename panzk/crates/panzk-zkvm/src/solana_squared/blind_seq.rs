@@ -192,6 +192,35 @@ pub struct SlotRules {
     pub pairs: u32,
 }
 
+/// Incremental equivalent of `Committee::reached` for a stream of distinct
+/// members under one fixed committee and weight table. This is a scheduling
+/// hint until the votes themselves have been checked.
+#[derive(Clone, Copy, Debug)]
+pub struct VoteCount(Option<u64>);
+
+impl Default for VoteCount {
+    fn default() -> Self {
+        Self(Some(0))
+    }
+}
+
+impl VoteCount {
+    pub fn add_member(&mut self, com: &Committee, seq: u64, member: u32) {
+        self.0 = self.0.and_then(|n| match &com.weights {
+            None => n.checked_add(1),
+            Some(w) => n.checked_add(*w.range(..=seq).next_back()?.1.of.get(member as usize)?),
+        });
+    }
+
+    pub fn reached(&self, com: &Committee, seq: u64) -> bool {
+        let Some(n) = self.0 else { return false };
+        match &com.weights {
+            None => n >= u64::from(com.roster.quorum),
+            Some(w) => w.range(..=seq).next_back().is_some_and(|w| quorum(n, w.1.total)),
+        }
+    }
+}
+
 impl Committee {
     /// Take the members' registrations, in the roster's order.
     pub fn new(roster: Handoff, members: &[Address], bits: u8, registrations: &[Registration]) -> Result<Self, BlindError> {
@@ -664,14 +693,23 @@ pub struct Certificate {
 impl Certificate {
     /// Gather a quorum of valid votes; the others are left out.
     pub fn gather(com: &Committee, ballot: Ballot, votes: &[Vote]) -> Result<Self, BlindError> {
+        Self::gather_from(com, ballot, votes)
+    }
+
+    /// As `gather`, borrowing votes in the caller's order without copying a prefix.
+    pub fn gather_from<'a>(com: &Committee, ballot: Ballot, votes: impl IntoIterator<Item = &'a Vote>) -> Result<Self, BlindError> {
         let mut good: BTreeMap<u32, &Vote> = BTreeMap::new();
-        let reached = |good: &BTreeMap<u32, &Vote>| com.reached(ballot.lane.seq, &good.keys().copied().collect());
+        let mut count = VoteCount::default();
         for v in votes {
-            if !reached(&good) && !good.contains_key(&v.signed.member) && v.ballot == ballot && com.vote_ok(v) {
+            if count.reached(com, ballot.lane.seq) {
+                break;
+            }
+            if !good.contains_key(&v.signed.member) && v.ballot == ballot && com.vote_ok(v) {
                 good.insert(v.signed.member, v);
+                count.add_member(com, ballot.lane.seq, v.signed.member);
             }
         }
-        if !reached(&good) {
+        if !count.reached(com, ballot.lane.seq) {
             return Err(BlindError::Certificate("no quorum"));
         }
         let seal = Seal::Signed(good.values().map(|v| v.signature.clone()).collect());

@@ -60,7 +60,10 @@ pub fn sign(key: &SigningKey, vault: &[u8; 32], from: PeerId, to: PeerId, body: 
 fn sign_at(key: &SigningKey, vault: &[u8; 32], from: PeerId, to: PeerId, body: &[u8], at: u64) -> String {
     let body = blake3::hash(body);
     let sig = key.sign(&message(vault, from, to, at, body.as_bytes())).to_bytes();
-    format!("{SCHEME}{}:{at}:{}:{}", hex::encode(key.verifying_key().to_bytes()), body.to_hex(), hex::encode(sig))
+    let (mut pk_hex, mut sig_hex) = ([0; 64], [0; 128]);
+    hex::encode_to_slice(key.verifying_key().to_bytes(), &mut pk_hex).expect("32 bytes");
+    hex::encode_to_slice(sig, &mut sig_hex).expect("64 bytes");
+    format!("{SCHEME}{}:{at}:{}:{}", std::str::from_utf8(&pk_hex).unwrap(), body.to_hex(), std::str::from_utf8(&sig_hex).unwrap())
 }
 
 /// Who signed, and the digest that the body has to have.
@@ -84,18 +87,52 @@ pub fn signer(known: &[(PeerId, [u8; 32])], vault: &[u8; 32], me: PeerId, author
 }
 
 fn signer_at(known: &[(PeerId, [u8; 32])], vault: &[u8; 32], me: PeerId, authorization: &str, now: u64) -> Result<Signed, String> {
-    let parts: Vec<&str> = authorization.strip_prefix(SCHEME).ok_or("a peer signs its messages")?.split(':').collect();
-    let [key, at, body, sig] = parts[..] else { return Err("not a peer's signature".into()) };
+    authenticate(vault, me, authorization, now, |key| known.iter().filter(move |k| k.1 == key).map(|k| k.0))
+}
+
+/// All roles for each key in registration order. A seat handover replaces
+/// committee roles only, even when a producer signs with the same key.
+#[derive(Default)]
+pub(crate) struct Directory(BTreeMap<[u8; 32], Vec<PeerId>>);
+
+impl Directory {
+    pub(crate) fn add(&mut self, peer: PeerId, key: [u8; 32]) {
+        self.0.entry(key).or_default().push(peer);
+    }
+
+    pub(crate) fn committee(&mut self, members: impl Iterator<Item = (u32, [u8; 32])>) {
+        self.0.retain(|_, peers| {
+            peers.retain(|p| !matches!(p, PeerId::Committee(_)));
+            !peers.is_empty()
+        });
+        for (i, key) in members {
+            self.add(PeerId::Committee(i), key);
+        }
+    }
+
+    pub(crate) fn signer(&self, vault: &[u8; 32], me: PeerId, authorization: &str) -> Result<Signed, String> {
+        self.signer_at(vault, me, authorization, now())
+    }
+
+    fn signer_at(&self, vault: &[u8; 32], me: PeerId, authorization: &str, now: u64) -> Result<Signed, String> {
+        authenticate(vault, me, authorization, now, |key| self.0.get(&key).into_iter().flatten().copied())
+    }
+}
+
+fn authenticate<I: Iterator<Item = PeerId>>(vault: &[u8; 32], me: PeerId, authorization: &str, now: u64, peers: impl FnOnce([u8; 32]) -> I) -> Result<Signed, String> {
+    let mut parts = authorization.strip_prefix(SCHEME).ok_or("a peer signs its messages")?.split(':');
+    let (Some(key), Some(at), Some(body), Some(sig), None) = (parts.next(), parts.next(), parts.next(), parts.next(), parts.next())
+        else { return Err("not a peer's signature".into()) };
     let (key, at) = (decode_hex_exact::<32>("the key", key)?, at.parse::<u64>().map_err(|_| "not a time")?);
     if now.abs_diff(at) > SKEW {
         return Err(format!("signed {} s away from this clock", now.abs_diff(at) / 1_000_000));
     }
     let (body, sig) = (decode_hex_exact("the body's digest", body)?, decode_hex_exact("the signature", sig)?);
-    let mut of = known.iter().filter(|k| k.1 == key).peekable();
+    let mut of = peers(key).peekable();
     if of.peek().is_none() {
         return Err("no peer of this network has this key, in this epoch or the two that come".into());
     }
-    of.find(|k| signed_by(&key, &message(vault, k.0, me, at, &body), &sig)).map(|k| Signed { from: k.0, key, at, body }).ok_or_else(|| "not the key's signature of this message to this node".into())
+    of.find(|p| signed_by(&key, &message(vault, *p, me, at, &body), &sig)).map(|from| Signed { from, key, at, body }).ok_or_else(|| "not the key's signature of this message to this node".into())
 }
 
 /// The signed messages that a node has taken, so that it takes none twice.
@@ -219,6 +256,27 @@ mod tests {
         for from in [PeerId::Committee(0), PeerId::Sequencer] {
             let a = sign_at(&key, &vault, from, PeerId::Sequencer, b"vote", now);
             assert!(signer_at(&known, &vault, PeerId::Sequencer, &a, now).is_err());
+        }
+    }
+
+    #[test]
+    fn indexed_signers_keep_roles_and_authorization_bytes_across_handover() {
+        let (key, vault, at) = (SigningKey::from_bytes(&[8; 32]), [5; 32], 77);
+        let pk = key.verifying_key().to_bytes();
+        let mut directory = Directory::default();
+        directory.add(PeerId::Producer(0), pk);
+        let me = PeerId::Sequencer;
+        for roles in [vec![(2, pk), (3, pk), (4, [6; 32])], vec![(2, [6; 32])], vec![]] {
+            directory.committee(roles.iter().copied());
+            let known: Vec<_> = std::iter::once((PeerId::Producer(0), pk)).chain(roles.into_iter().map(|(i, k)| (PeerId::Committee(i), k))).collect();
+            for from in [PeerId::Producer(0), PeerId::Committee(2), PeerId::Committee(3)] {
+                let a = sign_at(&key, &vault, from, me, b"vote", at);
+                let hash = blake3::hash(b"vote");
+                let sig = key.sign(&message(&vault, from, me, at, hash.as_bytes()));
+                assert_eq!(a, format!("{SCHEME}{}:{at}:{}:{}", hex::encode(pk), hash.to_hex(), hex::encode(sig.to_bytes())));
+                assert_eq!(directory.signer_at(&vault, me, &a, at), signer_at(&known, &vault, me, &a, at));
+                assert!(directory.signer_at(&vault, me, &(a + ":"), at).is_err());
+            }
         }
     }
 

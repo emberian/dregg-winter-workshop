@@ -59,6 +59,11 @@ fn needed(total: u64) -> u64 {
     (u128::from(total) * 2 / 3 + 1) as u64
 }
 
+fn signer_positions(keys: &[[u8; 32]], signed: impl Iterator<Item = [u8; 32]>) -> Vec<usize> {
+    let signed: BTreeSet<_> = signed.collect();
+    keys.iter().enumerate().filter_map(|(i, key)| signed.contains(key).then_some(i)).collect()
+}
+
 impl Common {
     /// The epoch of the table by which the statement after `before` is certified. L1 may measure the one after its last by a later table.
     fn table_after(&self, before: &Final) -> u64 {
@@ -67,7 +72,7 @@ impl Common {
     }
 
     fn place_of(&self, k: &Chain, producer: &[u8; 32]) -> Option<usize> {
-        k.producers.keys().ok()?.iter().position(|p| p == producer)
+        k.position(producer)
     }
 
     /// Who made a block and in which slot, whether this node checked the proof that the slot was won, and whether the block is final.
@@ -82,10 +87,9 @@ impl Common {
     fn finality_json(&self, k: &Chain, seq: u64) -> Option<Value> {
         let f = self.finals.as_ref()?;
         let c = f.certified(seq + 1)?;
-        let keys = k.producers.keys().ok()?;
         // By their place, not in the order their votes came, which is another at each node.
-        let signers: Vec<usize> = keys.iter().enumerate().filter(|(_, p)| c.signatures.iter().any(|s| s.0 == **p)).map(|(n, _)| n).collect();
-        let by = f.statement(seq).and_then(|before| k.weights(self.table_after(&before)));
+        let signers = signer_positions(k.producer_keys(), c.signatures.iter().map(|s| s.0));
+        let by = f.statement(seq).and_then(|before| k.all_weights().get(&self.table_after(&before)));
         // As many as make no quorum were counted by another table than this one.
         let signed = by.as_ref().map(|w| c.signatures.iter().filter_map(|s| w.of.get(&s.0)).sum::<u64>()).filter(|s| by.as_ref().is_some_and(|w| quorum(*s, w.total)));
         let of = by.filter(|_| signed.is_some());
@@ -98,9 +102,9 @@ impl Common {
     /// Who may make blocks and with what stake, the last blocks, and how far they are final; `null` where one sequencer makes the batches.
     pub(super) fn producers_json(&self) -> Value {
         let (Some(k), Some(f)) = (&self.chain, &self.finals) else { return Value::Null };
-        let by = k.weights(self.table_after(&f.last_certified()));
+        let by = k.all_weights().get(&self.table_after(&f.last_certified()));
         let seats = self.slots.as_ref().map(|s| &s.seating.seats);
-        let keys = k.producers.keys().unwrap_or_default();
+        let keys = k.producer_keys();
         let stake = |key: &[u8; 32]| by.as_ref().map(|w| w.of.get(key).copied().unwrap_or(0));
         let list: Vec<Value> = keys
             .iter()
@@ -203,6 +207,12 @@ impl Follower {
 mod tests {
     use super::needed;
     use dsig_solana_wire::finality::quorum;
+
+    #[test]
+    fn signer_positions_keep_roster_order_and_duplicate_keys() {
+        let keys = [3, 1, 2, 3].map(|i| [i; 32]);
+        assert_eq!(super::signer_positions(&keys, [2, 3, 2, 5].map(|i| [i; 32]).into_iter()), [0, 2, 3]);
+    }
 
     #[test]
     fn what_is_needed_is_the_least_quorum() {

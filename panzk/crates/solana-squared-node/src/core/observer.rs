@@ -60,6 +60,21 @@ pub(super) struct Worker {
 }
 
 impl Worker {
+    fn remember_strip(&mut self, mut msg: WireMsg, check: impl FnOnce(&Strip) -> Result<(), String>) -> Result<bool, String> {
+        let WireMsg::PublishDaStrip { records, shown, .. } = &mut msg else { return Err("not a published batch".into()) };
+        let (records, shown) = (std::mem::take(records), shown.take());
+        let mut s = Strip { records, shown, ..Strip::read(&msg)? };
+        if self.strips.contains_key(&s.header.seq) {
+            return Ok(false);
+        }
+        check(&s)?;
+        // A worker has no state to advance and retains no note records.
+        s.script = None;
+        s.records = Default::default();
+        keep(&mut self.strips, s.header.seq, s);
+        Ok(true)
+    }
+
     pub(super) fn new(id: u32) -> Self {
         Worker { id, busy: None, said_ms: 0, done: None, asked_ms: None, asked: 0, of: PeerId::Sequencer, strips: BTreeMap::new(), waits: None, rescue: None, proved: None }
     }
@@ -198,14 +213,9 @@ impl Worker {
                 Ok(vec![NodeEffect::RunProverJob(job)])
             }
             WireMsg::PublishDaStrip { .. } => {
-                // It has no state to go on from.
-                let s = Strip { script: None, records: Default::default(), ..Strip::read(&msg)? };
-                if self.strips.contains_key(&s.header.seq) {
+                if !self.remember_strip(msg, |s| c.check_strip(s))? {
                     return Ok(vec![]);
                 }
-                // Of the records it asks nothing.
-                c.check_strip(&Strip::read(&msg)?)?;
-                keep(&mut self.strips, s.header.seq, s);
                 // It may be the one it asked for.
                 self.rescue = None;
                 self.rescue(c)
@@ -675,6 +685,44 @@ impl Follower {
 mod tests {
     use super::*;
     use ed25519_dalek::{Signer as _, SigningKey};
+
+    #[test]
+    fn worker_checks_the_full_strip_before_reducing_it() {
+        use dsig_solana_wire::bridge_vault::{Header, HEADER_BYTES};
+        use panzk_zkvm::solana_squared::batch::{Availability, publish};
+        use panzk_zkvm::solana_squared::operator::Certificate;
+        use crate::again::After;
+        let data = b"what a batch did".to_vec();
+        let cert = Certificate { members: vec![[1; 32], [2; 32]], signatures: vec![(1, [3; 64])] };
+        let strip = Strip {
+            header: Header { seq: 12, ..Header::from_bytes(&[0; HEADER_BYTES]) },
+            availability: Availability::open_under(&[7; 50], &data, &publish(&data).unwrap().1).unwrap(),
+            cert: cert.clone(), data, operator_sig: [4; 64],
+            after: After { made: [8; 50], records: [9; 50], whole: None },
+            after_cert: cert, script: Some(vec![5; 100]), shown: None,
+            records: crate::wire::BatchNotes {
+                pool: vec![crate::wire::ShieldedRecordWire {
+                    commitment_hex: "af".repeat(32), leaf_index: 5, ciphertext_hex: "12".repeat(40), body_hex: "45".into(), sealed_hex: None,
+                }],
+                markets: vec![],
+            },
+        };
+        let mut worker = Worker::new(1);
+        assert!(worker.remember_strip(strip.to_msg(), |_| Err("bad".into())).is_err());
+        assert!(worker.strips.is_empty());
+        let mut ptr = None;
+        assert!(worker.remember_strip(strip.to_msg(), |s| {
+            assert_eq!(s.script, strip.script);
+            assert_eq!(s.records, strip.records);
+            ptr = Some(s.data.as_ptr());
+            Ok(())
+        }).unwrap());
+        let kept = &worker.strips[&12];
+        assert!(kept.script.is_none() && kept.records.pool.is_empty());
+        assert_eq!(Some(kept.data.as_ptr()), ptr);
+        assert_eq!(kept.data, strip.data);
+        assert!(!worker.remember_strip(strip.to_msg(), |_| panic!("checked twice")).unwrap());
+    }
 
     fn two_blocks(key: &SigningKey) -> Twice {
         let of = |digest| {

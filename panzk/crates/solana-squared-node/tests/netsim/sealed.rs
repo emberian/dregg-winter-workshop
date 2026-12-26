@@ -22,7 +22,7 @@ impl Sim {
     fn seals(&mut self, i: u32, seq: u64, p: &PublicPart) -> bool {
         let of = |s: &Self| s.audit.sealed.iter().filter(|v| **v == (i, seq)).count();
         let before = of(self);
-        self.feed(PeerId::Committee(i), NodeIn::Net { from: SEQ, msg: WireMsg::ProposeAnchor { seq, inputs_hex: hex::encode(p.inputs()), won_hex: None } });
+        self.feed(PeerId::Committee(i), NodeIn::Net { from: SEQ, msg: WireMsg::ProposeAnchor { seq, inputs_hex: hex::encode(p.inputs()).into(), won_hex: None } });
         of(self) > before
     }
 

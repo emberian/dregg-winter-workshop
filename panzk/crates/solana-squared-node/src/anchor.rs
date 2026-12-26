@@ -4,7 +4,8 @@
 //! `SignsOnce` WAL-before-sign enforcement, self-proving `DoubleSeal` slash extraction, and the
 //! running unified-log `inputs_chain` bound into [`RootPublicFrame`].
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 use dsig_agg::qax::{self, CertStatement, CertificateProof, Kinds, Params, Roster as QAxRoster};
 use dsig_binfield::{BinTarget, Destination};
@@ -219,6 +220,7 @@ pub struct Sealers {
     /// What each member has of the stake now, and as it stood before each conviction since the table was made, both with what others have who run no seat. Seals are gathered by the first. One that was a
     /// quorum's stays one for whoever checks it later.
     views: Vec<AnchorRoster>,
+    total: u64,
     qax: Option<(Params, Kinds)>,
 }
 
@@ -229,8 +231,8 @@ impl Sealers {
             r.others = total.saturating_sub(r.active_stake());
             qax.iter().fold(r, |r, q| r.with_qax_keys(&q.pubkeys))
         };
-        let views = std::iter::once(view(w.total, &w.of)).chain(w.before.iter().map(|(t, of)| view(*t, of))).collect();
-        Sealers { views, qax: qax.map(|q| (q.params, q.kinds)) }
+        let views: Vec<_> = std::iter::once(view(w.total, &w.of)).chain(w.before.iter().map(|(t, of)| view(*t, of))).collect();
+        Sealers { total: views[0].active_stake(), views, qax: qax.map(|q| (q.params, q.kinds)) }
     }
 
     fn now(&self) -> &AnchorRoster {
@@ -245,7 +247,7 @@ impl Sealers {
     /// Whether `seats` are a quorum by what is staked now.
     pub fn reached(&self, seats: impl Iterator<Item = u32>) -> bool {
         let roster = self.now();
-        quorum(seats.filter_map(|s| roster.seats.get(s as usize)).fold(0u64, |n, s| n.saturating_add(s.stake)), roster.active_stake())
+        quorum(seats.filter_map(|s| roster.seats.get(s as usize)).fold(0u64, |n, s| n.saturating_add(s.stake)), self.total)
     }
 
     /// Whether `vote` is its seat's of `seal`.
@@ -270,6 +272,39 @@ impl Sealers {
         let mut all = self.views.iter().map(|roster| wire.check(seal, roster));
         let first = all.next().expect("the stake of now");
         first.or_else(|e| if all.any(|r| r.is_ok()) { Ok(()) } else { Err(e) })
+    }
+}
+
+/// Votes retain arrival order for certificate assembly. Reweigh them if a new
+/// observation or committee changes the view during this batch.
+#[derive(Default)]
+pub(crate) struct SealVotes {
+    votes: Vec<AnchorVote>,
+    seats: BTreeSet<u16>,
+    by: Option<Arc<Sealers>>,
+    signed: u64,
+}
+
+impl SealVotes {
+    pub(crate) fn contains(&self, member: u32) -> bool {
+        u16::try_from(member).is_ok_and(|i| self.seats.contains(&i))
+    }
+
+    pub(crate) fn take(&mut self, by: &Arc<Sealers>, seal: &AnchorSeal, vote: AnchorVote) -> Result<Option<SealWire>, String> {
+        by.is_vote(seal, &vote)?;
+        let stake = |i: u16| by.now().seats.get(usize::from(i)).map_or(0, |s| s.stake);
+        if self.by.as_ref().is_none_or(|old| !Arc::ptr_eq(old, by)) {
+            self.signed = self.seats.iter().fold(0u64, |n, &i| n.saturating_add(stake(i)));
+            self.by = Some(Arc::clone(by));
+        }
+        if self.seats.insert(vote.seat()) {
+            self.signed = self.signed.saturating_add(stake(vote.seat()));
+            self.votes.push(vote);
+        }
+        if !quorum(self.signed, by.total) {
+            return Ok(None);
+        }
+        Ok(by.assemble(seal, &self.votes))
     }
 }
 
@@ -455,15 +490,9 @@ impl SmoothWeightedSchedule {
         }
         if fallback == primary {
             // Extreme skew (> 99.99% on primary): deterministically rotate across the remaining active seats.
-            let others: Vec<usize> = self
-                .stakes
-                .iter()
-                .enumerate()
+            fallback = self.stakes.iter().enumerate()
                 .filter_map(|(i, &s)| (s > 0 && i != primary).then_some(i))
-                .collect();
-            if !others.is_empty() {
-                fallback = others[((view as usize) - 1) % others.len()];
-            }
+                .nth((view as usize - 1) % (self.active_count - 1))?;
         }
         Some(fallback)
     }
@@ -471,8 +500,22 @@ impl SmoothWeightedSchedule {
 
 /// Stateless smooth-weighted leader lookup for `(log_seq, view)`.
 pub fn smooth_weighted_leader(stakes: &[u64], log_seq: u64, view: u32) -> Option<usize> {
-    let mut sched = SmoothWeightedSchedule::new(stakes.to_vec());
-    sched.leader_at(log_seq, view)
+    cached_leader(stakes.iter().copied(), log_seq, view)
+}
+
+// One cursor per calling thread. Compare the weights themselves because the
+// public roster can be edited in place. Rewinds and window resets are handled
+// by leader_at, and failover never advances the primary cursor.
+fn cached_leader(stakes: impl Iterator<Item = u64> + Clone, seq: u64, view: u32) -> Option<usize> {
+    thread_local! {
+        static LAST: std::cell::RefCell<Option<SmoothWeightedSchedule>> = const { std::cell::RefCell::new(None) };
+    }
+    LAST.with_borrow_mut(|last| {
+        if last.as_ref().is_none_or(|s| !s.stakes.iter().copied().eq(stakes.clone())) {
+            *last = Some(SmoothWeightedSchedule::new(stakes.collect()));
+        }
+        last.as_mut()?.leader_at(seq, view)
+    })
 }
 
 /// Active validator seat in the Alpenglow raw-stake Witness `Seal` table.
@@ -560,7 +603,7 @@ impl AnchorRoster {
     }
 
     pub fn leader_for(&self, log_seq: u64, view: u32) -> Option<usize> {
-        smooth_weighted_leader(&self.stakes(), log_seq, view)
+        cached_leader(self.seats.iter().map(|s| s.stake), log_seq, view)
     }
 
     pub fn qax_roster(&self) -> Option<QAxRoster> {
@@ -1285,6 +1328,26 @@ mod tests {
     use super::*;
 
     #[test]
+    fn cached_leaders_match_cold_lookups_across_rewinds_and_stake_changes() {
+        let mut roster = AnchorRoster::from_ed25519_stakes([5, 1, 1, 0].map(|w| ([0; 32], w)));
+        for view in 0..4 {
+            assert_eq!(smooth_weighted_leader(&[0, 7, 0], 9, view), Some(1));
+        }
+        for stakes in [[5, 1, 1, 0], [0, 7, 7, 2], [0; 4], [1_000_000, 0, 1, 1]] {
+            for (s, w) in roster.seats.iter_mut().zip(stakes) {
+                s.stake = w;
+            }
+            for seq in (0..64).chain([4095, 4096, 4097, 4096, 11, 11, 0, u64::MAX]) {
+                for view in [0, 1, 3, 0] {
+                    let expected = SmoothWeightedSchedule::new(stakes.to_vec()).leader_at(seq, view);
+                    assert_eq!(roster.leader_for(seq, view), expected);
+                    assert_eq!(smooth_weighted_leader(&stakes, seq, view), expected);
+                }
+            }
+        }
+    }
+
+    #[test]
     fn swrr_interleaves_smoothly_and_failover_skips_stalled_primary() {
         let stakes = vec![500, 100, 100];
         let mut sched = SmoothWeightedSchedule::new(stakes.clone());
@@ -1419,6 +1482,18 @@ mod tests {
         assert!(votes(4).iter().all(|v| roster.is_vote(&seal, v).is_ok()));
         assert!(roster.assemble(&seal, &votes(2)).is_none());
         let wire = roster.assemble(&seal, &votes(3)).unwrap();
+        let mut seen = SealVotes::default();
+        let equal = Arc::new(by([1; 4], 4));
+        for i in [1, 1, 0] {
+            assert!(seen.take(&equal, &seal, sign(&seal, i)).unwrap().is_none());
+        }
+        assert_eq!(seen.signed, 2);
+        assert!(seen.contains(1) && !seen.contains(2));
+        let heavy = Arc::new(by([3, 2, 1, 1], 7));
+        let changed = seen.take(&heavy, &seal, sign(&seal, 0)).unwrap();
+        assert_eq!(changed, heavy.assemble(&seal, &votes(2)));
+        assert_eq!(seen.signed, 5);
+        assert_eq!(seen.take(&equal, &seal, sign(&seal, 2)).unwrap(), Some(wire.clone()));
         roster.check(&wire, &seal).unwrap();
         // Three of four are no quorum where they have two thirds of the stake, or where somebody without a seat has the rest; and two are one where they have more.
         assert!(by([2, 1, 1, 2], 6).check(&wire, &seal).is_err() && by([1; 4], 5).check(&wire, &seal).is_err());
