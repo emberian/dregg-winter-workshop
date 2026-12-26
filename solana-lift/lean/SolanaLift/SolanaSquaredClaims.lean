@@ -52,11 +52,19 @@ def Ran (env : ExecEnv) (r : Reading) (m : L2State) (e : Exec (P ⊕ List (BookR
   ∃ name ws t₀ o, Received K env r (statementOf m e) runs name ws t₀ o ∧ o.result = .ok () ∧
     e.writes = writesOf r (changes name t₀ o.txn ws) ∧ ∀ i ∈ ws, get (name i) m.accounts = some (r.account (acct t₀ i))
 
-/-- Every transaction of an accepted batch that has evidence of runs ran, where the batch had come to. -/
+/-- Neither evidence tag can be used to substitute a different list of runs. -/
+#tooth cannot_substitute_runs : ∀ {ev : Evidence (P ⊕ List (BookRun K))} {rs rs'},
+    (ev = .bytecode (.inr rs) ∨ ev = .ordered (.inr rs)) → rs' ≠ rs →
+    ¬ (ev = .bytecode (.inr rs') ∨ ev = .ordered (.inr rs')) := by
+  rintro ev rs rs' (rfl | rfl) ne (eq | eq) <;> cases eq <;> exact ne rfl
+
+/-- Every transaction of an accepted batch with writes by bytecode has a nonempty
+list of runs. Only the list carried by that transaction can supply the exception. -/
 theorem applyAll_ran {cfg : Config} {env : ExecEnv} {r : Reading} {be : Backend P} : ∀ {acts : List (Action (P ⊕ List (BookRun K)))}
     {s s' : L2State}, applyAll cfg (withRuns K env r be) s acts = some s' →
     ∀ pre e post p, acts = pre ++ .exec e :: post → e.evidence = .bytecode p ∨ e.evidence = .ordered p → e.writes ≠ [] →
-      ∃ m runs, applyAll cfg (withRuns K env r be) s pre = some m ∧ p = .inr runs ∧ (Ran env r m e runs ∨ SomeBroken runs)
+      ∃ m, applyAll cfg (withRuns K env r be) s pre = some m ∧ (∃ runs, p = .inr runs ∧ runs ≠ []) ∧
+        ∀ runs, p = .inr runs → Ran env r m e runs ∨ SomeBroken runs
   | [], _, _, _, pre, _, _, _, q, _, _ => by simp at q
   | a :: acts, s, s', h, pre, e, post, p, q, ev, some_ => by
     simp only [applyAll] at h
@@ -74,14 +82,20 @@ theorem applyAll_ran {cfg : Config} {env : ExecEnv} {r : Reading} {be : Backend 
         have acc := evid.resolve_left some_
         rcases ev with ev | ev <;> (rw [ev] at acc; cases acc)
       | inr runs =>
-        refine ⟨s, runs, rfl, rfl, ?_⟩
-        exact applied_bytecode_is_run (fun p => p.elim (fun _ => []) id)
-          (fun sv hp => by classical rcases hp with hp | hp <;> exact of_decide_eq_true hp) ev some_ e₁
+        have ran : Ran env r s e runs ∨ SomeBroken runs :=
+          applied_bytecode_is_run (H := K) (env := env) (r := r)
+            (fun p : P ⊕ List (BookRun K) => p.elim (fun _ => []) id)
+            (fun sv hp => by classical rcases hp with hp | hp <;> exact of_decide_eq_true hp) ev some_ e₁
+        refine ⟨s, rfl, ⟨runs, rfl, ?_⟩, fun _ eq => by cases eq; exact ran⟩
+        rintro rfl
+        rcases ran with ⟨_, _, _, _, rec, _⟩ | ⟨_, mem, _⟩
+        · cases rec with | mk mem => cases mem
+        · cases mem
     | cons b pre =>
       simp only [List.cons_append, List.cons.injEq] at q
       obtain ⟨rfl, q⟩ := q
-      obtain ⟨m, runs, run, ep, ran⟩ := applyAll_ran h pre e post p q ev some_
-      exact ⟨m, runs, by simp only [applyAll, e₁]; exact run, ep, ran⟩
+      obtain ⟨m, run, ep, ran⟩ := applyAll_ran h pre e post p q ev some_
+      exact ⟨m, by simp only [applyAll, e₁]; exact run, ep, ran⟩
 
 /-- **A batch whose claims are discharged, those of writes by executions of the sBPF book.** What `settles_with_claims` says, and
 of the batch it gives: in every transaction with evidence of runs, the accounts written are the runtime's, from the accounts
@@ -99,7 +113,8 @@ theorem settles_with_callbook [Nonempty P] {H : Comp} {Q : Asked} {cfg : Config}
       ∃ (acts : List (Action (P ⊕ List (BookRun K)))) (s' : L2State), applyAll cfg (withRuns K env r be) s acts = some s' ∧
         rootOf H s' = post ∧ w64 acts.length = n ∧ acts.flatMap exitsOf = es.map (fun e => (native, e.n.toNat)) ∧
         ∀ before e after p, acts = before ++ .exec e :: after → e.evidence = .bytecode p ∨ e.evidence = .ordered p → e.writes ≠ [] →
-          ∃ m runs, applyAll cfg (withRuns K env r be) s before = some m ∧ p = .inr runs ∧ (Ran env r m e runs ∨ SomeBroken runs) := by
+          ∃ m, applyAll cfg (withRuns K env r be) s before = some m ∧ (∃ runs, p = .inr runs ∧ runs ≠ []) ∧
+            ∀ runs, p = .inr runs → Ran env r m e runs ∨ SomeBroken runs := by
   haveI : Nonempty (P ⊕ List (BookRun K)) := ⟨.inr []⟩
   refine (PanZk.Zkvm.SolanaSquared.Book.settles_with_claims bc (withRuns_sigs sigs) h hin ok hb hc hd he outs g w ri e nd).imp id ?_
   rintro ⟨_, acts, s', run, _, _, _, e', len, ex⟩
@@ -122,5 +137,5 @@ instruction, the receiver refuses whatever accounts are claimed, whether the mes
 
 end SolanaLift.SolanaSquared
 
-#assert_std_axioms SolanaLift.SolanaSquared.withRuns_sigs SolanaLift.SolanaSquared.applyAll_ran
+#assert_std_axioms SolanaLift.SolanaSquared.withRuns_sigs SolanaLift.SolanaSquared.cannot_substitute_runs SolanaLift.SolanaSquared.applyAll_ran
   SolanaLift.SolanaSquared.settles_with_callbook SolanaLift.SolanaSquared.tooth_writes_without_a_run

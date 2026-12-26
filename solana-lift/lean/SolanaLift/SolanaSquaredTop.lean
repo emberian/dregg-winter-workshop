@@ -80,8 +80,10 @@ theorem settled_batch_is_the_runtimes {cfg : Config} {env : ExecEnv} {r : Readin
         acts.flatMap exitsOf = es.map (fun e => (native, e.n.toNat)) ∧
         (∀ a, supply s' a - supply s a = net s'.vault a - net s.vault a) ∧ (Backed s → Backed s') ∧
         (∀ before e after, acts = before ++ .exec e :: after → e.writes ≠ [] →
-          ∃ m runs, applyAll cfg (l1WithRuns K env r H Q N inst) s before = some m ∧
-            (e.evidence = .bytecode (.inr runs) ∨ e.evidence = .ordered (.inr runs)) ∧ (Ran env r m e runs ∨ SomeBroken runs)) ∧
+          ∃ m, applyAll cfg (l1WithRuns K env r H Q N inst) s before = some m ∧
+            (∃ runs, (e.evidence = .bytecode (.inr runs) ∨ e.evidence = .ordered (.inr runs)) ∧ runs ≠ []) ∧
+            ∀ runs, e.evidence = .bytecode (.inr runs) ∨ e.evidence = .ordered (.inr runs) →
+              Ran env r m e runs ∨ SomeBroken runs) ∧
         ∀ before a after m m', acts = before ++ a :: after → applyAll cfg (l1WithRuns K env r H Q N inst) s before = some m →
           PanZk.Zkvm.SolanaSquared.apply cfg (l1WithRuns K env r H Q N inst) m a = some m' → ∀ k v, get k m.accounts = some (.vk v) →
           ∃ v', get k m'.accounts = some (.vk v') ∧ v'.floor = v.floor ∧
@@ -127,8 +129,10 @@ theorem settled_batch_is_the_runtimes {cfg : Config} {env : ExecEnv} {r : Readin
       rw [ev] at acc
       cases p <;> simp [PanZk.Zkvm.SolanaSquared.evidenceOk, withRuns, l1Backend] at acc
   obtain ⟨p, ev⟩ := kind
-  obtain ⟨m, runs, at_, rfl, ran⟩ := applyAll_ran run before x after p q ev some_
-  exact ⟨m, runs, at_, ev, ran⟩
+  obtain ⟨m, at_, ⟨runs, rfl, nonempty⟩, ran⟩ := applyAll_ran run before x after p q ev some_
+  refine ⟨m, at_, ⟨runs, ev, nonempty⟩, fun rs signed => ran rs ?_⟩
+  exact congrArg Sum.inr (Classical.byContradiction fun different =>
+    cannot_substitute_runs ev (Ne.symm different) signed)
 
 /-- **A settled batch is a run of the ideal ledger**, whoever made it, proved it and brought it. Take a ledger in which every account of a key is at the address of one. Then, unless blocks that were hashed
 collide, some actions lead to the state under the new root; each takes from those alone who agreed to it (`Agreed`), and in every state on the way an address names its key (`Homed`). No signer is in the
@@ -388,7 +392,10 @@ theorem solana_squared (nb : ¬ PanZk.Zkvm.SolanaSquared.Book.Broken H Q) (bc : 
       (∀ post ds es, Checks K env r H Q N inst v.root post ds es → NextDeposits H Q cfg v.inbox ds →
         ∃ (acts : List (Action (Seen M ⊕ List (BookRun K)))) (s' : L2State), applyAll cfg (l1WithRuns K env r H Q N inst) s acts = some s' ∧ rootOf H s' = post ∧
           ∀ before e after, acts = before ++ .exec e :: after → e.writes ≠ [] →
-            ∃ m runs, applyAll cfg (l1WithRuns K env r H Q N inst) s before = some m ∧ (Ran env r m e runs ∨ SomeBroken runs)) ∧
+            ∃ m, applyAll cfg (l1WithRuns K env r H Q N inst) s before = some m ∧
+              (∃ runs, (e.evidence = .bytecode (.inr runs) ∨ e.evidence = .ordered (.inr runs)) ∧ runs ≠ []) ∧
+              ∀ runs, e.evidence = .bytecode (.inr runs) ∨ e.evidence = .ordered (.inr runs) →
+                Ran env r m e runs ∨ SomeBroken runs) ∧
       (v.frozen = false → v.settledAt + v.lease + v.wind < now → Moves H Q N vault now v [] { v with frozen := true }) ∧
       (v.frozen = true →
         (∀ i to n, v.inbox ≤ i → v.deposits[i]? = some (to, n) → i ∉ v.reclaimed → ∃ v', Moves H Q N vault now v [(to, n)] v') ∧
@@ -407,7 +414,7 @@ theorem solana_squared (nb : ¬ PanZk.Zkvm.SolanaSquared.Book.Broken H Q) (bc : 
   refine ⟨s, u, i, (windout_solvent reached u).resolve_left nb, fun post ds es checks nd => ?_, locked.1, fun f => ?_⟩
   · obtain ⟨acts, s', run, _, _, _, e', _, _, _, _, ran, _⟩ :=
       (settled_batch_is_the_runtimes bc checks u.good u.within u.asked u.root.symm (by rw [i]; exact nd)).resolve_left nb
-    exact ⟨acts, s', run, e', fun b e a q w => let ⟨m, runs, x, _, y⟩ := ran b e a q w; ⟨m, runs, x, y⟩⟩
+    exact ⟨acts, s', run, e', ran⟩
   · obtain ⟨a, b, c⟩ := locked.2 f u
     exact ⟨a, b, c.1, c.2, fun k w here un t n to com d0 slot' when at_ moves shown fits =>
       let ⟨v', m, _, u', _⟩ := every_vk_account_can_escape_frozen_vault nb reached f u here un when at_ moves shown fits; ⟨v', m, u'⟩⟩
