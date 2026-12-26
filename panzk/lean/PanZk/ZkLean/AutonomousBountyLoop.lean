@@ -1,0 +1,532 @@
+-- SPDX-License-Identifier: AGPL-3.0-or-later
+import Dsig.Compiler.SlabSupercompile
+import PanZk.Zkvm.SovereignAgent
+
+/-!
+# PanZk.ZkLean.AutonomousBountyLoop — an agent that pays for a cheaper brain, and takes it
+
+An agent without a key (`PanZk.Zkvm.SovereignAgent`) thinks with a brain: a circuit, and the order in which a keeper computes its words. Each
+thought is proved, so a brain with fewer rows costs its keepers less. The agent puts a bounty on its own brain:
+
+1. it pays the bounty's account as it pays anybody, by an act that `SpendOk` admits; the account collects the payment (`Turn.post`);
+2. anybody offers another brain (`Turn.hunt`). It has to answer every prompt as the one in force does, be computed from the prompt alone, and weigh
+   less. The offer names its finder in the statement that is proved, and the prize goes there;
+3. the agent chooses the brain in force by its own act `become`, and `Terms.delay` slots after that cut anybody puts it in (`Move.adopt`).
+
+`self_optimizing_agent_ratchet_converges_and_preserves_floor` is about any number of these turns, by anybody, in any order: each accepted offer
+makes the brain lighter, so their number is bounded by the first brain's weight; the prizes are at most what was in escrow and what the agent posted;
+the treasury never goes below its reserve and no epoch over its cap; and every brain, the one in force and the one the agent thinks with, answers as
+the first did. `settles`: a sequence of turns without end changes the brain finitely often.
+
+**What a brain must have beside the right answers.** `Same` says that a witness exists. It is there too for a circuit that asks for the factors
+of a number, and only its author would have it. `Brain.runs` closes that: the order of the circuit reaches every word from words of the prompt
+(`Circuit.runOkFast`), so whoever has the prompt has the witness (`anybody_runs_it`). The inputs are among the first `given` public words: a brain
+that took its own answer as an input would be one that nobody can run.
+
+**What naming the finder does.** An offer copied with another name is refused, since its proof is of a statement with the first name in it
+(`front_run_refused`), the prize is credited to the finder named and to nobody else (`finder_is_paid`), and an offer that was taken cannot be made again (`no_second_prize`). It does not stop somebody who reads the new
+circuit in time from proving the same thing under their own name: the checker's proof is a list of passes, which anybody can write
+down again. Offers are therefore sent sealed until their place in the ledger is fixed.
+
+**What this does not say.** That the agent's brain names only the brain in force is a condition of `Turn.act`: a mind is its own choice, and
+nothing in the ledger holds it to its bounty. The bounds on money hold without it (`reserve_never_touched`).
+-/
+
+namespace PanZk.ZkLean.AutonomousBountyLoop
+
+set_option autoImplicit false
+
+open Dsig.Compiler.SlabCircuit Dsig.Compiler.SlabCall Dsig.Compiler.SlabSupercompile
+open Dsig.Compiler.FutamuraWordMembrane (BushelMembraneSpec evalMembraneOutputs buildResidualVk captureBushelMembrane futamuraMembrane_eval_eq)
+open PanZk.Zkvm.SolanaSquared PanZk.Zkvm.SolanaSquared.Sovereign
+
+abbrev Word := BitVec 64
+
+/-! ## Brains -/
+
+/-- A circuit, its input words, and the order in which the rest is computed. -/
+structure Brain where
+  circuit : SlabCircuit
+  inputs : List Nat
+  order : List Def
+  deriving DecidableEq, Repr
+
+def Brain.whole (b : Brain) : Circuit := ⟨b.circuit, []⟩
+
+/-- A brain calls no coprocessor. -/
+def noFns : Fns := fun _ => none
+
+/-- The brain accepts these public words: the prompt's, then the thought's. -/
+def Brain.Accepts (b : Brain) (pub : List Word) : Prop := ∃ w, b.whole.Sat pub w
+
+/-- Every word is computed, in the order given, from words of the prompt: the first `n` public words. -/
+def Brain.runs (n : Nat) (b : Brain) : Bool :=
+  b.whole.runOkFast noFns b.inputs b.order && b.inputs.all fun i => (b.circuit.pubIoWords.take n).contains i
+
+def Brain.weight (W : Weights) (b : Brain) : Nat := (costOf b.whole).weigh W
+
+/-- **Whoever has the prompt has the witness.** From the public words alone (`start` has them at the inputs), the order gives every word of any witness. -/
+theorem anybody_runs_it {given : Nat} {b : Brain} (h : b.runs given = true) {pub : List Word} {w start : Nat → Word} (hs : b.whole.Sat pub w)
+    (prompt : ∀ k (hk : k < b.circuit.pubIoWords.length), k < given → start (b.circuit.pubIoWords[k]) = pub.getD k 0#64) :
+    ∀ k, k < b.circuit.numWords → b.whole.run noFns b.order start k = w k := by
+  simp only [Brain.runs, Bool.and_eq_true, List.all_eq_true, List.contains_iff_mem] at h
+  refine b.whole.run_eq noFns (fun _ _ _ hb => by simp [Brain.whole] at hb) b.inputs b.order (Circuit.runOk_of_fast h.1) pub w start hs fun i hi => ?_
+  obtain ⟨k, hk, e⟩ := List.mem_iff_getElem.1 (h.2 i hi)
+  rw [List.length_take] at hk
+  rw [List.getElem_take] at e
+  have hp : k < pub.length := by rw [hs.1.1]; exact Nat.lt_of_lt_of_le hk (Nat.min_le_right _ _)
+  rw [← e, prompt k (by omega) (by omega), List.getD_eq_getElem?_getD, List.getElem?_eq_getElem hp]
+  exact (hs.1.2.1 k hp (show k < b.circuit.pubIoWords.length by omega)).symm
+
+/-- So a prompt has one thought: two answers that a brain accepts on it are one. -/
+theorem one_thought {given : Nat} {b : Brain} (h : b.runs given = true) (wf : ∀ i ∈ b.circuit.pubIoWords, i < b.circuit.numWords) {p q : List Word}
+    (hp : b.Accepts p) (hq : b.Accepts q) (same : ∀ k, k < given → p.getD k 0#64 = q.getD k 0#64) : p = q := by
+  obtain ⟨v, hv⟩ := hp
+  obtain ⟨w, hw⟩ := hq
+  have a := anybody_runs_it h hv (start := v) fun k hk _ => by
+    have hk' : k < p.length := by rw [hv.1.1]; exact hk
+    rw [List.getD_eq_getElem?_getD, List.getElem?_eq_getElem hk']; exact hv.1.2.1 k hk' hk
+  have b' := anybody_runs_it h hw (start := v) fun k hk hg => by
+    have hk' : k < p.length := by rw [hv.1.1]; exact hk
+    rw [← same k hg, List.getD_eq_getElem?_getD, List.getElem?_eq_getElem hk']; exact hv.1.2.1 k hk' hk
+  apply List.ext_getElem (hv.1.1.trans hw.1.1.symm)
+  intro k h1 h2
+  have hk : k < b.circuit.pubIoWords.length := hv.1.1 ▸ h1
+  rw [← hv.1.2.1 k h1 hk, ← hw.1.2.1 k h2 hk]
+  have lt := wf _ (List.getElem_mem hk)
+  exact (a _ lt).symm.trans (b' _ lt)
+
+/-! ## Offers -/
+
+/-- What an offer states: this brain for that one, found by `finder`. -/
+structure Claim where
+  old : Brain
+  new : Brain
+  finder : Key
+  deriving DecidableEq
+
+/-- What a bounty asks of an offer. -/
+structure Asks where
+  weights : Weights
+  /-- Lamports for each unit of weight saved. -/
+  reward : Nat
+  /-- The public words that are the prompt's. -/
+  given : Nat
+
+structure Claim.Holds (A : Asks) (c : Claim) : Prop where
+  same : Same c.old.whole c.new.whole
+  runs : c.new.runs A.given = true
+  lighter : c.new.weight A.weights < c.old.weight A.weights
+  /-- It commits no more words. -/
+  words : c.new.circuit.numWords ≤ c.old.circuit.numWords
+
+/-- A receiver of proofs of claims. -/
+structure Checker (A : Asks) (P : Type) where
+  accepts : Claim → P → Bool
+  sound : ∀ c p, accepts c p = true → c.Holds A
+
+/-- An offer as it is sent: whom its envelope names to be paid, the statement and its proof. -/
+structure Offer (P : Type) where
+  owner : Key
+  claim : Claim
+  proof : P
+
+/-- The receiver that replays a list of passes itself. -/
+def replays (A : Asks) : Checker A (List Pass) where
+  accepts c ps :=
+    c.old.circuit.blocks.isEmpty && c.new.runs A.given && decide (c.new.weight A.weights < c.old.weight A.weights) &&
+      decide (c.new.circuit.numWords ≤ c.old.circuit.numWords) &&
+      match replay c.old.whole ps with
+      | some d => d.calls.isEmpty && decide (d.base = c.new.circuit)
+      | none => false
+  sound c ps h := by
+    simp only [Bool.and_eq_true, List.isEmpty_iff, decide_eq_true_eq] at h
+    obtain ⟨⟨⟨⟨hb, hr⟩, hl⟩, hw⟩, h⟩ := h
+    split at h
+    · rename_i d hd
+      simp only [Bool.and_eq_true, List.isEmpty_iff, decide_eq_true_eq] at h
+      have e : d = c.new.whole := by obtain ⟨base, calls⟩ := d; obtain ⟨rfl, rfl⟩ := h; rfl
+      exact ⟨e ▸ replay_same hb hd, hr, hl, hw⟩
+    · cases h
+
+/-! ## The loop -/
+
+variable {M P : Type}
+
+structure World (M : Type) where
+  agent : Agent M
+  /-- The brain in force at the bounty. -/
+  brain : Brain
+  escrow : Nat := 0
+  /-- Lamports that the bounty took in, and paid out in prizes, so far. -/
+  posted : Nat := 0
+  paid : Nat := 0
+  /-- Offers taken. -/
+  taken : Nat := 0
+  /-- What each finder was paid. -/
+  earned : Key → Nat := fun _ => 0
+
+/-- Who is who: the agent's surroundings and terms, the key of each brain, the bounty's account and what it asks. -/
+structure Setting (M P : Type) where
+  host : Host M
+  terms : Terms
+  key : Brain → Digest
+  /-- A mind that is a brain has the brain's key. -/
+  names : ∀ d, host.digest (.vk d) = d
+  home : Key
+  asks : Asks
+  checker : Checker asks P
+
+/-- `d` is a payment to the bounty. -/
+def Setting.toHome (S : Setting M P) (d : Due) : Prop := d.to = S.home ∧ d.way = .here
+
+/-- What an offer of `next` earns. -/
+def Setting.prize (S : Setting M P) (w : World M) (next : Brain) : Nat :=
+  min w.escrow (S.asks.reward * (w.brain.weight S.asks.weights - next.weight S.asks.weights))
+
+/-- `next` is in force, and `finder` has the prize for it. -/
+def World.after (S : Setting M P) (w : World M) (next : Brain) (finder : Key) : World M :=
+  { w with
+    brain := next, escrow := w.escrow - S.prize w next, paid := w.paid + S.prize w next, taken := w.taken + 1
+    earned := fun k => if k = finder then w.earned k + S.prize w next else w.earned k }
+
+/-- The bounty takes the offer `x`: it is of the brain in force, its proof is accepted, and its envelope and its statement name one finder. -/
+structure Takes (S : Setting M P) (w : World M) (x : Offer P) : Prop where
+  current : x.claim.old = w.brain
+  owner : x.owner = x.claim.finder
+  proved : S.checker.accepts x.claim x.proof = true
+
+/-- **One turn**, by anybody. -/
+inductive Turn (S : Setting M P) : World M → World M → Prop where
+  /-- A move of the agent's account that pays the bounty nothing. The minds that it puts in are the brain in force. -/
+  | act {w : World M} {slot : Nat} {m : Move M} {t : Agent M} (one : step S.host S.terms slot w.agent m = some t)
+      (mind : ∀ x, m = .adopt x → x = .vk (S.key w.brain)) (other : ∀ i d, m = .collect i → w.agent.dues[i]? = some d → ¬ S.toHome d) :
+      Turn S w { w with agent := t }
+  /-- The bounty collects what the agent paid it. -/
+  | post {w : World M} {slot i : Nat} {d : Due} {t : Agent M} (due : w.agent.dues[i]? = some d) (home : S.toHome d)
+      (one : step S.host S.terms slot w.agent (.collect i) = some t) :
+      Turn S w { w with agent := t, escrow := w.escrow + d.lamports, posted := w.posted + d.lamports }
+  /-- An offer is taken: its brain and its finder are those of the statement that was proved. -/
+  | hunt {w : World M} (x : Offer P) (takes : Takes S w x) : Turn S w (w.after S x.claim.new x.claim.finder)
+
+inductive Turns (S : Setting M P) : World M → World M → Prop where
+  | nil (w : World M) : Turns S w w
+  | cons {u v w : World M} (one : Turn S u v) (rest : Turns S v w) : Turns S u w
+
+variable {S : Setting M P} {u v w : World M}
+
+theorem Turns.append (a : Turns S u v) (b : Turns S v w) : Turns S u w := by
+  induction a with
+  | nil => exact b
+  | cons one _ ih => exact .cons one (ih b)
+
+/-- What a turn does to the agent is one of its account's moves, or nothing. -/
+theorem Turn.agent (h : Turn S u v) : Sovereign.Run S.host S.terms u.agent v.agent := by
+  cases h with
+  | act one _ _ => exact .cons one (.nil _)
+  | post _ _ one => exact .cons one (.nil _)
+  | hunt => exact .nil _
+
+theorem Turns.agent (h : Turns S u v) : Sovereign.Run S.host S.terms u.agent v.agent := by
+  induction h with
+  | nil => exact .nil _
+  | cons one _ ih => exact one.agent.append ih
+
+/-- What a turn does to the bounty. -/
+structure Kept (S : Setting M P) (u v : World M) : Prop where
+  same : Same u.brain.whole v.brain.whole
+  /-- A unit lighter for each offer taken. -/
+  lighter : v.brain.weight S.asks.weights + v.taken ≤ u.brain.weight S.asks.weights + u.taken
+  counts : u.taken ≤ v.taken
+  still : v.taken = u.taken → v.brain = u.brain
+  words : v.brain.circuit.numWords ≤ u.brain.circuit.numWords
+  runs : u.brain.runs S.asks.given = true → v.brain.runs S.asks.given = true
+  books : v.escrow + v.paid + u.posted = u.escrow + u.paid + v.posted
+  more : u.posted ≤ v.posted
+  prizes : v.paid + S.asks.reward * v.brain.weight S.asks.weights ≤ u.paid + S.asks.reward * u.brain.weight S.asks.weights
+
+theorem Kept.refl (u : World M) : Kept S u u :=
+  ⟨Same.refl _, Nat.le_refl _, Nat.le_refl _, fun _ => rfl, Nat.le_refl _, id, rfl, Nat.le_refl _, Nat.le_refl _⟩
+
+theorem Kept.trans (a : Kept S u v) (b : Kept S v w) : Kept S u w where
+  same := a.same.trans b.same
+  lighter := Nat.le_trans b.lighter a.lighter
+  counts := Nat.le_trans a.counts b.counts
+  still e := by have := a.counts; have := b.counts; exact (b.still (by omega)).trans (a.still (by omega))
+  words := Nat.le_trans b.words a.words
+  runs := b.runs ∘ a.runs
+  books := by have := a.books; have := b.books; omega
+  more := Nat.le_trans a.more b.more
+  prizes := Nat.le_trans b.prizes a.prizes
+
+theorem Turn.kept (h : Turn S u v) : Kept S u v := by
+  cases h with
+  | act => exact ⟨Same.refl _, Nat.le_refl _, Nat.le_refl _, fun _ => rfl, Nat.le_refl _, id, rfl, Nat.le_refl _, Nat.le_refl _⟩
+  | post =>
+    exact ⟨Same.refl _, Nat.le_refl _, Nat.le_refl _, fun _ => rfl, Nat.le_refl _, id, by dsimp only; omega, by dsimp only; omega, Nat.le_refl _⟩
+  | hunt x takes =>
+    have holds := S.checker.sound _ _ takes.proved
+    rw [show x.claim = ⟨u.brain, x.claim.new, x.claim.finder⟩ by rw [← takes.current]] at holds
+    generalize x.claim.new = next at holds
+    have light : next.weight S.asks.weights < u.brain.weight S.asks.weights := holds.lighter
+    have le1 : S.prize u next ≤ u.escrow := Nat.min_le_left _ _
+    have le2 : S.prize u next ≤ S.asks.reward * (u.brain.weight S.asks.weights - next.weight S.asks.weights) := Nat.min_le_right _ _
+    have split : S.asks.reward * (u.brain.weight S.asks.weights - next.weight S.asks.weights) + S.asks.reward * next.weight S.asks.weights =
+        S.asks.reward * u.brain.weight S.asks.weights := by rw [← Nat.mul_add, Nat.sub_add_cancel (Nat.le_of_lt light)]
+    exact {
+      same := holds.same
+      lighter := by dsimp only [World.after]; omega
+      counts := Nat.le_succ _
+      still := fun e => absurd e (Nat.succ_ne_self _)
+      words := holds.words
+      runs := fun _ => holds.runs
+      books := by dsimp only [World.after]; omega
+      more := Nat.le_refl _
+      prizes := by dsimp only [World.after]; omega }
+
+theorem Turns.kept (h : Turns S u v) : Kept S u v := by
+  induction h with
+  | nil => exact .refl _
+  | cons one _ ih => exact one.kept.trans ih
+
+/-! ## The mind of the agent -/
+
+/-- The agent thinks with a brain that answers as the one in force does, and is no lighter. -/
+def Thinks (S : Setting M P) (w : World M) : Prop :=
+  ∃ b, w.agent.mind = .vk (S.key b) ∧ Same b.whole w.brain.whole ∧ w.brain.weight S.asks.weights ≤ b.weight S.asks.weights
+
+/-- A move that changes the mind is `adopt`. -/
+theorem mind_changes {H : Host M} {T : Terms} {slot : Nat} {s t : Agent M} {m : Move M} (h : step H T slot s m = some t) :
+    t.mind = s.mind ∨ ∃ x, m = .adopt x ∧ t.mind = x := by
+  cases m with
+  | adopt x =>
+    simp only [step] at h
+    split at h
+    · split at h
+      · cases h; exact .inr ⟨x, rfl, rfl⟩
+      · cases h
+    · cases h
+  | mail l => simp only [step] at h; split at h <;> cases h; exact .inl rfl
+  | fund n => cases h; exact .inl rfl
+  | cut =>
+    simp only [step, Agent.cutOff] at h
+    split at h
+    · cases h
+    · split at h
+      · cases h; exact .inl rfl
+      · split at h
+        · cases h; exact .inl rfl
+        · cases h
+  | crank x =>
+    obtain ⟨c, b, th, _, _, _, _, _, rfl⟩ := crank_some h
+    exact .inl rfl
+  | pass => obtain ⟨c, _, _, rfl⟩ := pass_some h; exact .inl rfl
+  | collect i => obtain ⟨d, _, _, rfl⟩ := collect_some h; exact .inl rfl
+  | fulfil k r =>
+    simp only [step, Option.bind_eq_some_iff] at h
+    obtain ⟨a, _, d, _, h⟩ := h
+    split at h
+    · cases h; exact .inl rfl
+    · cases h
+  | lapse i =>
+    simp only [step, Option.bind_eq_some_iff] at h
+    obtain ⟨d, _, h⟩ := h
+    split at h
+    · cases h; exact .inl rfl
+    · cases h
+  | fundVec ds => simp only [step] at h; split at h <;> cases h; exact .inl rfl
+  | collectAsset i =>
+    obtain ⟨d, _, h⟩ := Option.map_eq_some_iff.1 h
+    cases h; exact .inl rfl
+  | lapseAsset i =>
+    simp only [step, Option.bind_eq_some_iff] at h
+    obtain ⟨d, _, h⟩ := h
+    split at h
+    · cases h; exact .inl rfl
+    · cases h
+
+theorem Turn.thinks (h : Turn S u v) (t : Thinks S u) : Thinks S v := by
+  obtain ⟨b, hm, hs, hl⟩ := t
+  cases h with
+  | act one mind _ =>
+    rcases mind_changes one with e | ⟨x, rfl, e⟩
+    · exact ⟨b, e.trans hm, hs, hl⟩
+    · exact ⟨u.brain, e.trans (mind x rfl), Same.refl _, Nat.le_refl _⟩
+  | post _ _ one =>
+    rcases mind_changes one with e | ⟨x, e, _⟩
+    · exact ⟨b, e.trans hm, hs, hl⟩
+    · cases e
+  | hunt x takes =>
+    have k := (Turn.hunt (w := u) x takes).kept
+    exact ⟨b, hm, hs.trans k.same, by have := k.lighter; dsimp only [World.after] at this ⊢; omega⟩
+
+theorem Turns.thinks (h : Turns S u v) (t : Thinks S u) : Thinks S v := by
+  induction h with
+  | nil => exact t
+  | cons one _ ih => exact ih (one.thinks t)
+
+/-- **A brain goes in only after its delay in sight of everybody**: it is the brain in force, the agent named it by its own act, and the slot from which it may be put in has come. -/
+theorem adopted_in_its_time {slot : Nat} {x : Mind M} {t : Agent M} (one : step S.host S.terms slot u.agent (.adopt x) = some t)
+    (mind : x = .vk (S.key u.brain)) : t.mind = .vk (S.key u.brain) ∧ ∃ from_, u.agent.next = some (S.key u.brain, from_) ∧ from_ ≤ slot := by
+  simp only [step] at one
+  split at one
+  · rename_i d from_ hn _
+    split at one
+    · rename_i ok
+      cases one
+      refine ⟨mind, from_, ?_, ok.2⟩
+      rw [hn, ← ok.1, mind, S.names]
+    · cases one
+  · cases one
+
+/-! ## The membrane -/
+
+/-- The brain is the residual of a policy: it accepts the hidden words, the holes and what the policy gives on them, and nothing else. -/
+def IsMembrane (tables : List (List Word)) (spec : BushelMembraneSpec) (policy : List Word) (b : Brain) : Prop :=
+  ∀ pub, b.Accepts pub ↔ ∃ hid holes, hid.length = spec.numHiddenState ∧ holes.length = spec.numHoles ∧
+    pub = hid ++ holes ++ evalMembraneOutputs tables [] hid holes (buildResidualVk tables spec policy).residualOutputs
+
+theorem IsMembrane.of_same {tables : List (List Word)} {spec : BushelMembraneSpec} {policy : List Word} {a b : Brain} (h : IsMembrane tables spec policy a)
+    (same : Same a.whole b.whole) : IsMembrane tables spec policy b := fun pub => (same pub).symm.trans (h pub)
+
+/-- What such a brain gives is what the policy itself gives, public parameters and all. -/
+theorem IsMembrane.gives {tables : List (List Word)} {spec : BushelMembraneSpec} {policy : List Word} {b : Brain} (h : IsMembrane tables spec policy b)
+    {pub : List Word} (acc : b.Accepts pub) : ∃ hid holes, hid.length = spec.numHiddenState ∧ holes.length = spec.numHoles ∧
+      pub = hid ++ holes ++ evalMembraneOutputs tables policy hid holes spec.outputs := by
+  obtain ⟨hid, holes, h1, h2, e⟩ := (h pub).1 acc
+  refine ⟨hid, holes, h1, h2, ?_⟩
+  rw [e]
+  exact congrArg _ (futamuraMembrane_eval_eq (fun _ => 0#400) tables spec policy hid holes (Vector.replicate 4 0#64))
+
+/-! ## The loop, whole -/
+
+/-- **Any number of turns, by anybody.** From an agent that is `Good` and thinks with a brain as good as the one in force:
+
+* `taken` offers made the brain at least that much lighter, so there are at most as many as the first brain weighs;
+* what was paid in prizes is within what was in escrow and what the agent posted, and within `reward` for each unit of weight saved;
+* the treasury is above its reserve, or where it was, and what is spent in the epoch is within its cap;
+* the brain in force accepts what the first one did, runs from a prompt alone, and is the residual of the same policy; and the agent thinks with one that
+  answers the same. -/
+theorem self_optimizing_agent_ratchet_converges_and_preserves_floor (h : Turns S u v) (good : Good S.terms u.agent) (thinks : Thinks S u)
+    (runs : u.brain.runs S.asks.given = true) {tables : List (List Word)} {spec : BushelMembraneSpec} {policy : List Word}
+    (membrane : IsMembrane tables spec policy u.brain) :
+    (v.brain.weight S.asks.weights + (v.taken - u.taken) ≤ u.brain.weight S.asks.weights ∧ (v.taken ≠ u.taken → v.brain.weight S.asks.weights < u.brain.weight S.asks.weights)) ∧
+    (v.paid - u.paid ≤ u.escrow + (v.posted - u.posted) ∧
+      v.paid + S.asks.reward * v.brain.weight S.asks.weights ≤ u.paid + S.asks.reward * u.brain.weight S.asks.weights) ∧
+    (min u.agent.treasury S.terms.reserve ≤ v.agent.treasury ∧ v.agent.spent ≤ S.terms.epochCap ∧ Good S.terms v.agent) ∧
+    ((∀ pub, v.brain.Accepts pub ↔ u.brain.Accepts pub) ∧ v.brain.runs S.asks.given = true ∧ IsMembrane tables spec policy v.brain ∧ Thinks S v) := by
+  have k := h.kept
+  have g := h.agent.good good
+  have l := k.lighter
+  have c := k.counts
+  have b := k.books
+  have m := k.more
+  exact ⟨⟨by omega, fun ne => by omega⟩, ⟨by omega, k.prizes⟩, ⟨reserve_never_touched h.agent good, g.cap, g⟩,
+    fun pub => (k.same pub).symm, k.runs runs, membrane.of_same k.same, h.thinks thinks⟩
+
+/-- **It comes to rest**: turns without end change the brain finitely often. -/
+theorem settles (f : Nat → World M) (h : ∀ n, Turn S (f n) (f (n + 1))) : ∃ N, ∀ n, N ≤ n → (f n).brain = (f N).brain := by
+  have run : ∀ m d, Turns S (f m) (f (m + d)) := fun m d => by
+    induction d with
+    | zero => exact .nil _
+    | succ d ih => exact ih.append (.cons (h (m + d)) (.nil _))
+  have key : ∀ k m, (f m).brain.weight S.asks.weights ≤ k → ∃ N, ∀ n, N ≤ n → (f n).brain = (f N).brain := by
+    intro k
+    induction k with
+    | zero =>
+      intro m hm
+      refine ⟨m, fun n hn => ?_⟩
+      obtain ⟨d, rfl⟩ := Nat.exists_eq_add_of_le hn
+      have t := (run m d).kept
+      have := t.lighter; have := t.counts
+      exact t.still (by omega)
+    | succ k ih =>
+      intro m hm
+      by_cases rest : ∀ n, m ≤ n → (f n).brain = (f m).brain
+      · exact ⟨m, rest⟩
+      · simp only [Classical.not_forall] at rest
+        obtain ⟨n, hn, ne⟩ := rest
+        obtain ⟨d, rfl⟩ := Nat.exists_eq_add_of_le hn
+        have t := (run m d).kept
+        have := t.lighter; have := t.counts
+        have : (f (m + d)).taken ≠ (f m).taken := fun e => ne (t.still e)
+        exact ih (m + d) (by omega)
+  exact key _ 0 (Nat.le_refl _)
+
+/-! ## Who is paid -/
+
+/-- **The finder is paid**: a turn that takes an offer credits the whole prize to the finder that its statement names, and nobody else anything. -/
+theorem finder_is_paid {x : Offer P} (takes : Takes S w x) :
+    Turn S w (w.after S x.claim.new x.claim.finder) ∧ x.owner = x.claim.finder ∧
+      (w.after S x.claim.new x.claim.finder).earned x.owner = w.earned x.owner + S.prize w x.claim.new ∧
+      ∀ k, k ≠ x.owner → (w.after S x.claim.new x.claim.finder).earned k = w.earned k :=
+  ⟨.hunt x takes, takes.owner, by simp [World.after, takes.owner], fun k ne => by simp [World.after, takes.owner ▸ ne]⟩
+
+/-- Whoever earned something by a turn is the owner of an offer that was taken. -/
+theorem earned_by_an_offer (h : Turn S u v) {k : Key} (more : v.earned k ≠ u.earned k) :
+    ∃ x : Offer P, Takes S u x ∧ x.owner = k ∧ v = u.after S x.claim.new k ∧ v.earned k = u.earned k + S.prize u x.claim.new := by
+  cases h with
+  | act => exact absurd rfl more
+  | post => exact absurd rfl more
+  | hunt x takes =>
+    by_cases e : k = x.claim.finder
+    · subst e; exact ⟨x, takes, takes.owner, rfl, by simp [World.after]⟩
+    · exact absurd (by simp [World.after, e]) more
+
+/-- **An offer sent under another name is refused**: the same statement and proof in an envelope of somebody else are not taken. -/
+theorem front_run_refused {x : Offer P} {thief : Key} (ne : thief ≠ x.claim.finder) : ¬ Takes S w { x with owner := thief } :=
+  fun t => ne t.owner
+
+/-- **A brain earns once**: after it was taken, whatever follows, no offer of it, or of any brain as heavy, is accepted under any name. -/
+theorem no_second_prize {next : Brain} {finder : Key} (h : Turns S (w.after S next finder) v) {heavy : Brain} (as_ : next.weight S.asks.weights ≤ heavy.weight S.asks.weights)
+    (who : Key) (p : P) : S.checker.accepts ⟨v.brain, heavy, who⟩ p = false := by
+  cases e : S.checker.accepts ⟨v.brain, heavy, who⟩ p with
+  | false => rfl
+  | true =>
+    have light : heavy.weight S.asks.weights < v.brain.weight S.asks.weights := (S.checker.sound _ _ e).lighter
+    have k := h.kept
+    have := k.lighter; have := k.counts
+    dsimp only [World.after] at *
+    omega
+
+/-- A circuit whose order does not reach a word from the prompt is accepted from nobody, whatever its proof: the factors of a number are such words. -/
+theorem no_ransom {A : Asks} (K : Checker A P) {c : Claim} (locked : c.new.runs A.given = false) (p : P) : K.accepts c p = false := by
+  cases e : K.accepts c p with
+  | false => rfl
+  | true => rw [(K.sound c p e).runs] at locked; cases locked
+
+/-! ## An offer that is taken -/
+
+/-- `c * a + c * b`, all public but the two products: words `c a b lo₁ hi₁ lo₂ hi₂ x`. -/
+def twoProducts : Brain :=
+  let c : SlabCircuit := {
+    numWords := 8, pubIoWords := [0, 1, 2, 7]
+    andRows := [Dsig.Compiler.WRegion.Slab.sumRow (.word 3) (.word 5) (.shift 3 (.sll 1)) (.shift 5 (.sll 1)) false 7]
+    mulRows := [⟨.word 0, .word 1, .word 3, .word 4⟩, ⟨.word 0, .word 2, .word 5, .word 6⟩] }
+  ⟨c, [0, 1, 2], [.mul 0, .mul 1, .sum 7 0]⟩
+
+def factored : List Pass :=
+  match twoProducts.circuit.mulRows, twoProducts.circuit.andRows with
+  | [m, n], [s] => [.factor (.word 0) (.word 1) (.word 2) 3 4 5 6 7 m n s
+      (Dsig.Compiler.WRegion.Slab.sumRow (.word 1) (.word 2) (.shift 1 (.sll 1)) (.shift 2 (.sll 1)) false 3), .subst []]
+  | _, _ => []
+
+/-- `c * (a + b)`: words `c a b s hi x`. -/
+def oneProduct : Brain :=
+  match replay twoProducts.whole factored with
+  | some d => ⟨d.base, [0, 1, 2], [.sum 3 0, .mul 0]⟩
+  | none => twoProducts
+
+/-- A product counts for 16, an AND row for 4, a shifted term for 1, a read for 8, and a unit for 5 lamports. -/
+def demoAsks : Asks := ⟨⟨16, 4, 1, 8⟩, 5, 3⟩
+
+#guard (replays demoAsks).accepts ⟨twoProducts, oneProduct, 7#400⟩ factored
+#guard costOf twoProducts.whole == ⟨2, 1, 7, 0⟩ && costOf oneProduct.whole == ⟨1, 1, 7, 0⟩ && oneProduct.circuit.numWords == 6
+-- The way back is refused, and so is a brain that takes its answer as an input.
+#guard !(replays demoAsks).accepts ⟨oneProduct, twoProducts, 7#400⟩ []
+#guard !({ oneProduct with inputs := [0, 1, 2, 5] } : Brain).runs demoAsks.given
+
+#assert_std_axioms anybody_runs_it one_thought Turns.append Turns.agent Turns.kept mind_changes Turns.thinks adopted_in_its_time IsMembrane.of_same IsMembrane.gives
+  self_optimizing_agent_ratchet_converges_and_preserves_floor settles finder_is_paid earned_by_an_offer front_run_refused no_second_prize no_ransom
+
+end PanZk.ZkLean.AutonomousBountyLoop

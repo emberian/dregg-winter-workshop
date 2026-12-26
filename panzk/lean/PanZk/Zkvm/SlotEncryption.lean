@@ -857,11 +857,342 @@ each. -/
       perTicketKeyBytes 86 642 (spoiled 1) = 55214 ∧ perTicketKeyBytes 86 642 (spoiled 64) = 3533696 := by
   decide
 
+/-! ## 3. Single-Use Common-Matrix GGM Ticket Envelopes & Strict `S2` Leave-Out Secrecy
+
+Rust: `panzk_zkvm::solana_squared::slot_encrypt::ggm_envelope`. Each seat `i` derives single-use
+columns `u_{i,j} = Aᵀ x_{i,j} + x'_{i,j}` from a puncturable 64-bit GGM prefix tree across rolling
+slabs `(slabId, ticketJ)`, keeping the `1,792 B` shared rank-4 `14`-bit `c₁ = A r + e₁` and
+`10 B/seat` Peikert `RomCompact` reconciliation wrap (`2,062 B` at `N = 27`, `2,432 B` at `N = 64`;
+`24 B/seat` `SmallCommittee24` for `t < 16` so every `N ≥ 4` works). -/
+
+/-- Rolling slab & ticket coordinate `(slab_id, ticket_j)`. -/
+structure TicketId where
+  slabId : Nat
+  ticketJ : Nat
+  deriving DecidableEq, Repr
+
+/-- Per-seat Peikert wrap size (`10 B` when `16 ≤ t`, `24 B` 8-lane Exact128 when `t < 16`). -/
+def ggmWrapBytes (t : Nat) : Nat := if 16 ≤ t then 10 else 24
+
+/-- Total single-use GGM envelope header byte length (`1,792 B` shared `c₁` + `n` wraps). -/
+def ggmHeaderBytes (n t : Nat) : Nat := 1792 + n * ggmWrapBytes t
+
+/-- Exact wire header sizes matching `SingleUseTicketEnvelope::header_bytes_for` at `N = 4, 27, 64`. -/
+theorem ggm_header_bytes_kat :
+    ggmHeaderBytes 4 3 = 1888 ∧
+    ggmHeaderBytes 27 19 = 2062 ∧
+    ggmHeaderBytes 64 43 = 2432 := by
+  decide
+
+/-- Bit-prefix test on GGM tree paths. -/
+def isBitPrefix : List Bool → List Bool → Bool
+  | [], _ => true
+  | _ :: _, [] => false
+  | a :: as, b :: bs => (a == b) && isBitPrefix as bs
+
+/-- Split a stored GGM subtree prefix `pfx` when puncturing `target`: off-path siblings are kept
+    and the target spine is dropped (`zeroize`d in Rust). -/
+def ggmSplitNode : List Bool → List Bool → List (List Bool)
+  | [], [] => []
+  | [], b :: bs => [!b] :: (ggmSplitNode [] bs).map (b :: ·)
+  | a :: as, [] => [a :: as]
+  | a :: as, b :: bs =>
+    if a == b then (ggmSplitNode as bs).map (a :: ·) else [a :: as]
+
+/-- Puncture `target` across a set of retained GGM prefix nodes. -/
+def ggmPuncture (nodes : List (List Bool)) (target : List Bool) : List (List Bool) :=
+  nodes.flatMap fun pfx => ggmSplitNode pfx target
+
+private theorem any_map_cons_prefix (b c : Bool) ( subs : List (List Bool)) (cs : List Bool) :
+    ((subs.map (b :: ·)).any fun r => isBitPrefix r (c :: cs)) =
+      ((b == c) && subs.any fun r => isBitPrefix r cs) := by
+  induction subs with
+  | nil => simp
+  | cons s ss ih =>
+    simp only [List.map_cons, List.any_cons, isBitPrefix, ih]
+    cases hb : (b == c) <;> simp
+
+/-- Structural soundness of `ggmSplitNode`: for any `pfx` (`pfx.length ≤ target.length`) and any
+    leaf path `q` (`q.length = target.length`), the split cover covers `q` iff `pfx` covered `q`
+    and `q ≠ target`. -/
+theorem ggmSplitNode_covers_iff : ∀ (pfx target q : List Bool),
+    pfx.length ≤ target.length → q.length = target.length →
+    ((ggmSplitNode pfx target).any fun r => isBitPrefix r q) =
+      (isBitPrefix pfx q && decide (q ≠ target))
+  | [], [], q, _, hq => by
+    cases q with
+    | nil => rfl
+    | cons _ _ => simp at hq
+  | [], b :: bs, q, _, hq => by
+    cases q with
+    | nil => simp at hq
+    | cons c cs =>
+      simp only [List.length_cons] at hq
+      have ih := ggmSplitNode_covers_iff [] bs cs (Nat.zero_le _) (by omega)
+      simp only [ggmSplitNode, List.any_cons, isBitPrefix, Bool.true_and, any_map_cons_prefix, ih]
+      cases b <;> cases c <;> by_cases hcs : cs = bs <;> simp_all
+  | _ :: _, [], _, hle, _ => by simp at hle
+  | a :: as, b :: bs, q, hle, hq => by
+    cases q with
+    | nil => simp at hq
+    | cons c cs =>
+      simp only [List.length_cons] at hle hq
+      unfold ggmSplitNode
+      by_cases hab : (a == b) = true
+      · have heq_ab : a = b := eq_of_beq hab
+        subst heq_ab
+        simp only [beq_self_eq_true, ↓reduceIte, any_map_cons_prefix,
+                   ggmSplitNode_covers_iff as bs cs (by omega) (by omega), isBitPrefix]
+        cases a <;> cases c <;> by_cases hcs : cs = bs <;> simp_all
+      · simp only [Bool.not_eq_true] at hab
+        simp only [hab, Bool.false_eq_true, ↓reduceIte, List.any_cons, List.any_nil,
+                   Bool.or_false, isBitPrefix]
+        cases a <;> cases b <;> cases c <;> simp_all
+
+/-- **GGM Puncturing Completeness & Target Erasure (`ggmPuncture_excludes_target_and_covers_all_others`)**:
+    Puncturing `target` from any stored node list `nodes` (`∀ pfx ∈ nodes, pfx.length ≤ target.length`)
+    leaves **zero** node covering `target` while preserving coverage of **every** sibling leaf `q ≠ target`! -/
+theorem ggmPuncture_excludes_target_and_covers_all_others
+    (nodes : List (List Bool)) (target : List Bool)
+    (hnodes : ∀ pfx ∈ nodes, pfx.length ≤ target.length) :
+    ((ggmPuncture nodes target).any fun r => isBitPrefix r target) = false ∧
+    (∀ q : List Bool, q.length = target.length → q ≠ target →
+      ((ggmPuncture nodes target).any fun r => isBitPrefix r q) =
+        (nodes.any fun r => isBitPrefix r q)) := by
+  have hgen : ∀ q : List Bool, q.length = target.length →
+      ((ggmPuncture nodes target).any fun r => isBitPrefix r q) =
+        ((nodes.any fun r => isBitPrefix r q) && decide (q ≠ target)) := by
+    intro q hq
+    unfold ggmPuncture
+    induction nodes with
+    | nil => simp
+    | cons pfx rest ih =>
+      have hpfx := hnodes pfx List.mem_cons_self
+      have hrest : ∀ p ∈ rest, p.length ≤ target.length :=
+        fun p hp => hnodes p (List.mem_cons_of_mem pfx hp)
+      simp only [List.flatMap_cons, List.any_append, List.any_cons,
+                 ggmSplitNode_covers_iff pfx target q hpfx hq, ih hrest]
+      cases isBitPrefix pfx q <;> cases (rest.any fun r => isBitPrefix r q) <;>
+        cases decide (q ≠ target) <;> rfl
+  refine ⟨?_, ?_⟩
+  · rw [hgen target rfl]
+    simp
+  · intro q hq hne
+    rw [hgen q hq, decide_eq_true hne, Bool.and_true]
+
+/-- **Single-Use Ticket Release Rule.** An honest seat `i` releases `(x_{i, tk}, x'_{i, tk})` for
+    ticket `tk` ONLY when a batch `v` is locked AND `tk` is included in `v` (`included v tk = true`);
+    excluded tickets are punctured without releasing. -/
+def SingleUseReleaseRule (n q : Nat) (corrupt : Nat → Bool) (V : Votes)
+    (included : Nat → TicketId → Bool) (relTk : TicketId → Nat → Bool) : Prop :=
+  ∀ i tk, corrupt i = false → relTk tk i = true → ∃ r v, Locked n q V r v ∧ included v tk = true
+
+/-- An honest seat never releases a single-use GGM key for a ticket outside the unique locked batch. -/
+theorem honest_single_use_release_is_included
+    {n q f : Nat} {corrupt : Nat → Bool} {V : Votes}
+    {included : Nat → TicketId → Bool} {relTk : TicketId → Nat → Bool}
+    (hV : Follows n q corrupt V)
+    (hR : SingleUseReleaseRule n q corrupt V included relTk)
+    (hC : cnt n corrupt ≤ f) (hq : n + f + 1 ≤ 2 * q) (hf : f < q)
+    {r v : Nat} (hv : Locked n q V r v)
+    {i : Nat} {tk : TicketId} (hi : corrupt i = false) (hrel : relTk tk i = true) :
+    included v tk = true := by
+  obtain ⟨r', v', hv', hinc⟩ := hR i tk hi hrel
+  rwa [one_lock_per_seq hV hC hq hf hv hv']
+
+/-- **Strict `S2` Leave-Out Secrecy (`excluded_single_use_ticket_stays_sealed`)**:
+    For **any** committee size `n` (including `n = 4, f = 1, t = 3`, `n = 27, f = 8, t = 19`, and
+    `n = 64, f = 21, t = 43` — zero `maxAgree` Reed–Solomon twin loss!) with `cnt n corrupt ≤ f < t`:
+    if ticket `tkExcl` is excluded/censored from the locked batch `v` (`included v tkExcl = false`),
+    then regardless of how many other tickets `tk ≠ tkExcl` in the same slab or batch are opened,
+    any set `S` of seats holding `tkExcl`'s single-use key satisfies `cnt n S ≤ f` and `cnt n S < t`! -/
+theorem excluded_single_use_ticket_stays_sealed
+    {n q f t : Nat} {corrupt : Nat → Bool} {V : Votes}
+    {included : Nat → TicketId → Bool} {relTk : TicketId → Nat → Bool}
+    (hV : Follows n q corrupt V)
+    (hR : SingleUseReleaseRule n q corrupt V included relTk)
+    (hC : cnt n corrupt ≤ f) (hq : n + f + 1 ≤ 2 * q) (hf : f < q) (hft : f < t)
+    {r v : Nat} (hv : Locked n q V r v)
+    {tkExcl : TicketId} (hexcl : included v tkExcl = false)
+    (S : Nat → Bool)
+    (hS : ∀ i, i < n → S i = true → corrupt i = true ∨ relTk tkExcl i = true) :
+    cnt n S ≤ f ∧ cnt n S < t := by
+  have hsplit := cnt_split n S corrupt
+  have hhon0 : cnt n (fun i => S i && !corrupt i) ≤ cnt n (fun _ => false) :=
+    cnt_mono n _ _ fun i hi h => by
+      simp only [Bool.and_eq_true, Bool.not_eq_true'] at h
+      rcases hS i hi h.1 with hc | hrel
+      · rw [h.2] at hc; cases hc
+      · have hinc := honest_single_use_release_is_included hV hR hC hq hf hv h.2 hrel
+        rw [hexcl] at hinc
+        cases hinc
+  have hzero : cnt n (fun _ => false) = 0 := by
+    rw [cnt_eq_filter]
+    simp
+  omega
+
+/-- **Reusing one batch key across tickets exposes excluded orders (`#tooth`).**
+    At `n = 4, f = 1, t = 3` (seat 3 corrupt), when batch `7` includes ticket `0` and excludes
+    ticket `1`: a per-batch key released by honest seats `0, 1, 2` for batch `7` exposes all `4 ≥ 3`
+    seats on excluded ticket `1`, whereas single-use GGM ticket keys expose only seat `3` (`1 < 3`). -/
+#tooth tooth_batch_key_reuse_exposes_excluded_ticket :
+    let batchKeyExposed : Nat → Bool := fun i => decide (i < 3 ∨ i = 3)
+    let singleUseExposed : Nat → Bool := fun i => decide (i = 3)
+    3 ≤ cnt 4 batchKeyExposed ∧ cnt 4 singleUseExposed < 3 := by
+  decide
+
+/-! ## 4. Chaumian Blinded Pre-Fetched Ticket Unlinkability Bijection -/
+
+/-- Prime-order scalar blinding translation in `ℤ_ℓ` (`ell > 1`): given `delta < ell` and
+    `deltaInv < ell` with `(deltaInv * delta) % ell = 1`, multiplying the client's blinding scalar
+    `r ↦ (r * delta) % ell` is an exact two-sided bijection (`0 Classical.choice`) preserving
+    non-zeroness and mapping `r · T₁` to the exact blinded request `(r · delta) · T₁ = r' · T₀`. -/
+def chaumBlindScale {ell : Nat} (hq : 0 < ell) (delta : Nat) (r : Fin ell) : Fin ell :=
+  ⟨(r.val * delta) % ell, Nat.mod_lt _ hq⟩
+
+theorem chaumian_blind_ticket_unlinkable_bijection
+    {ell : Nat} (hell : 1 < ell)
+    (delta deltaInv : Nat)
+    (hinv : (delta * deltaInv) % ell = 1)
+    (t0 t1 mintSk : Nat)
+    (ht_rel : (delta * t1) % ell = t0 % ell) :
+    let hq : 0 < ell := by omega
+    let fwd := chaumBlindScale hq delta
+    let bwd := chaumBlindScale hq deltaInv
+    Function.LeftInverse bwd fwd ∧
+    Function.RightInverse bwd fwd ∧
+    (∀ r : Fin ell,
+      -- Mint's blinded request `B` and blind evaluation `Z = mintSk · B` under `(t₁, fwd r)`
+      -- are identical to `(t₀, r)`:
+      ((fwd r).val * t1) % ell = (r.val * t0) % ell ∧
+      (mintSk * (((fwd r).val * t1) % ell)) % ell = (mintSk * ((r.val * t0) % ell)) % ell) := by
+  intro hq fwd bwd
+  have hinv_comm : (deltaInv * delta) % ell = 1 := by rw [Nat.mul_comm]; exact hinv
+  refine ⟨?_, ?_, ?_⟩
+  · intro r
+    apply Fin.ext
+    dsimp only [fwd, bwd, chaumBlindScale]
+    rw [Nat.mod_mul_mod, Nat.mul_assoc, Nat.mul_mod r.val, hinv, Nat.mul_one,
+        Nat.mod_mod, Nat.mod_eq_of_lt r.isLt]
+  · intro r
+    apply Fin.ext
+    dsimp only [fwd, bwd, chaumBlindScale]
+    rw [Nat.mod_mul_mod, Nat.mul_assoc, Nat.mul_mod r.val, hinv_comm, Nat.mul_one,
+        Nat.mod_mod, Nat.mod_eq_of_lt r.isLt]
+  · intro r
+    dsimp only [fwd, chaumBlindScale]
+    have hB : (((r.val * delta) % ell) * t1) % ell = (r.val * t0) % ell := by
+      rw [Nat.mod_mul_mod, Nat.mul_assoc, Nat.mul_mod r.val, ht_rel, ← Nat.mul_mod]
+    exact ⟨hB, by rw [hB]⟩
+
+/-! ## 5. Operator + Hardware Silicon Failure-Domain Cap (`tee-verify` + `PreDecryptSketch`) -/
+
+/-- Hardware enclave silicon families (`1:1` with `tee_verify_core::TeeVendor`). -/
+inductive TeeSiliconVendor where
+  | amdSevSnp
+  | intelTdx
+  | awsNitro
+  deriving DecidableEq, Repr
+
+/-- `(vendor, operator)` failure domain of a committee seat (`SeatFailureDomain`). -/
+structure SeatFailureDom where
+  vendor : TeeSiliconVendor
+  operator : Nat
+  deriving DecidableEq, Repr
+
+/-- Maximum shares permitted in one silicon vendor, one operator, and one `(vendor, operator)` pair. -/
+structure DomainCapPolicySpec where
+  maxVendor : Nat
+  maxOperator : Nat
+  maxPair : Nat
+  deriving DecidableEq, Repr
+
+/-- Executable roster checker matching `DomainCapPolicy::verify_roster`. -/
+def checkDomainCapRoster (n t : Nat) (pol : DomainCapPolicySpec)
+    (domOf : Nat → SeatFailureDom) : Bool :=
+  decide (0 < n ∧ pol.maxVendor < t ∧ pol.maxOperator < t ∧ pol.maxPair < t) &&
+  ([TeeSiliconVendor.amdSevSnp, .intelTdx, .awsNitro].all fun v =>
+    decide (cnt n (fun i => decide ((domOf i).vendor = v)) ≤ pol.maxVendor)) &&
+  ((List.range n).all fun i =>
+    decide (cnt n (fun j => decide ((domOf j).operator = (domOf i).operator)) ≤ pol.maxOperator)) &&
+  ((List.range n).all fun i =>
+    decide (cnt n (fun j => decide (domOf j = domOf i)) ≤ pol.maxPair))
+
+private theorem cnt_or_le (n : Nat) (a b : Nat → Bool) :
+    cnt n (fun i => a i || b i) ≤ cnt n a + cnt n b := by
+  rw [cnt_eq_filter, cnt_eq_filter, cnt_eq_filter]
+  exact filter_or_length_le a b (List.range n)
+
+/-- **Operator & Silicon Failure-Domain Survival (`checkDomainCapRoster_survives_vendor_or_operator_break`)**:
+    Whenever `checkDomainCapRoster n t pol domOf = true`:
+    1. Breaking **every** enclave of any single TEE vendor (`AMD SEV-SNP`, `Intel TDX`, or `AWS Nitro`)
+       across all operators PLUS up to `t - 1 - pol.maxVendor` arbitrary extra seats exposes `< t` seats.
+    2. Breaking **every** seat of any single cloud/operator across all silicon vendors PLUS up to
+       `t - 1 - pol.maxOperator` arbitrary extra seats exposes `< t` seats.
+    3. Breaking **every** seat of any `(vendor, operator)` pair PLUS up to `t - 1 - pol.maxPair`
+       arbitrary extra seats exposes `< t` seats. -/
+theorem checkDomainCapRoster_survives_vendor_or_operator_break
+    {n t : Nat} {pol : DomainCapPolicySpec} {domOf : Nat → SeatFailureDom}
+    (hok : checkDomainCapRoster n t pol domOf = true) :
+    (∀ (v : TeeSiliconVendor) (extra : Nat → Bool),
+      cnt n extra ≤ t - 1 - pol.maxVendor →
+      cnt n (fun i => decide ((domOf i).vendor = v) || extra i) < t) ∧
+    (∀ (op : Nat) (extra : Nat → Bool),
+      cnt n extra ≤ t - 1 - pol.maxOperator →
+      cnt n (fun i => decide ((domOf i).operator = op) || extra i) < t) ∧
+    (∀ (dom : SeatFailureDom) (extra : Nat → Bool),
+      cnt n extra ≤ t - 1 - pol.maxPair →
+      cnt n (fun i => decide (domOf i = dom) || extra i) < t) := by
+  unfold checkDomainCapRoster at hok
+  simp only [Bool.and_eq_true, List.all_eq_true, decide_eq_true_eq] at hok
+  obtain ⟨⟨⟨⟨hn0, hv_lt, hop_lt, hp_lt⟩, hv_all⟩, hop_all⟩, hp_all⟩ := hok
+  refine ⟨?_, ?_, ?_⟩
+  · intro v extra hextra
+    have hmem : v ∈ [TeeSiliconVendor.amdSevSnp, .intelTdx, .awsNitro] := by
+      cases v <;> simp
+    have hcap := hv_all v hmem
+    have hor := cnt_or_le n (fun i => decide ((domOf i).vendor = v)) extra
+    omega
+  · intro op extra hextra
+    have hor := cnt_or_le n (fun i => decide ((domOf i).operator = op)) extra
+    by_cases hex : ∃ i, i < n ∧ (domOf i).operator = op
+    · obtain ⟨i, hi, heq⟩ := hex
+      have hcap := hop_all i (List.mem_range.mpr hi)
+      rw [heq] at hcap
+      omega
+    · have hzero : cnt n (fun i => decide ((domOf i).operator = op)) = 0 := by
+        rw [cnt_eq_filter]
+        suffices (List.range n).filter (fun i => decide ((domOf i).operator = op)) = [] by
+          rw [this]; rfl
+        rw [List.filter_eq_nil_iff]
+        intro i hi hdec
+        exact hex ⟨i, List.mem_range.mp hi, of_decide_eq_true hdec⟩
+      omega
+  · intro dom extra hextra
+    have hor := cnt_or_le n (fun i => decide (domOf i = dom)) extra
+    by_cases hex : ∃ i, i < n ∧ domOf i = dom
+    · obtain ⟨i, hi, heq⟩ := hex
+      have hcap := hp_all i (List.mem_range.mpr hi)
+      rw [heq] at hcap
+      omega
+    · have hzero : cnt n (fun i => decide (domOf i = dom)) = 0 := by
+        rw [cnt_eq_filter]
+        suffices (List.range n).filter (fun i => decide (domOf i = dom)) = [] by
+          rw [this]; rfl
+        rw [List.filter_eq_nil_iff]
+        intro i hi hdec
+        exact hex ⟨i, List.mem_range.mp hi, of_decide_eq_true hdec⟩
+      omega
+
 #assert_std_axioms cnt_mono cnt_eq_filter filter_any_length_le agreement_le toKN_evalW message_inj diff_ne_ker
   challenge_agreement_le irreducible_9 irreducible_10 irreducible_11 agreement_9 agreement_10 agreement_11
   challenge_kat tooth_agreement_meets_28 honest_release_is_locked twin_block_stays_sealed
   twin_block_stays_sealed_of_code tooth_shared_challenge_opens_twin_block accepts_of_check honest_never_voided
   malformed_never_opened keyset_bounded_once_per_slot check_key_part_on_a_toy_cipher charges_sum
   void_settle_honest_free_and_spoilers_cover_exact_cost settle_kat tooth_per_ticket_dispute_amplifies_calldata
+  ggm_header_bytes_kat ggmSplitNode_covers_iff ggmPuncture_excludes_target_and_covers_all_others
+  honest_single_use_release_is_included excluded_single_use_ticket_stays_sealed
+  tooth_batch_key_reuse_exposes_excluded_ticket chaumian_blind_ticket_unlinkable_bijection
+  checkDomainCapRoster_survives_vendor_or_operator_break
 
 end PanZk.Zkvm.SlotEncryption
