@@ -99,6 +99,14 @@ fn a_locked_batch_opens_and_nothing_else_does() {
     orders.push(f.signed(lane, 3, &users[3], bent));
     let left_out = f.order(lane, 4, &users[4], &payload(4).to_bytes());
     let (b, a) = f.batch(lane, orders);
+    let matrix = b.matrix();
+    let mut bytes = matrix.as_slice();
+    for order in &b.orders {
+        assert_eq!(bytes[..4], order.ticket.to_le_bytes());
+        assert_eq!(bytes[4..8], (order.ciphertext.len() as u32).to_le_bytes());
+        bytes = bytes[8..].strip_prefix(order.ciphertext.as_slice()).unwrap();
+    }
+    assert!(bytes.is_empty());
     b.check(&f.com, &[3; 50], 0, &holders, &a).unwrap();
     assert!(BlindBatch::sample_ok(&b.root(), &b.zoda, &a));
 

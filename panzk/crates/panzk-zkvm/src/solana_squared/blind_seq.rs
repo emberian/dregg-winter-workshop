@@ -560,7 +560,14 @@ impl BlindBatch {
 
     /// The bytes under the 144-byte header.
     pub fn matrix(&self) -> Vec<u8> {
-        self.orders.iter().flat_map(|o| [&o.ticket.to_le_bytes()[..], &(o.ciphertext.len() as u32).to_le_bytes(), &o.ciphertext].concat()).collect()
+        let len = self.orders.iter().map(|o| 8 + o.ciphertext.len()).sum();
+        let mut bytes = Vec::with_capacity(len);
+        for order in &self.orders {
+            bytes.extend_from_slice(&order.ticket.to_le_bytes());
+            bytes.extend_from_slice(&(order.ciphertext.len() as u32).to_le_bytes());
+            bytes.extend_from_slice(&order.ciphertext);
+        }
+        bytes
     }
 
     /// The orders that were sealed to a reserved ticket.
