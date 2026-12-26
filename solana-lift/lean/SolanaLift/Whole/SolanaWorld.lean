@@ -34,8 +34,12 @@ theorem accOf_full {a : Svm.Account} (h1 : a.lamports < 2 ^ 64) (h2 : a.data.siz
 
 /-- The clock of the slot `t`. -/
 def clockOf (t : Nat) : Svm.ClockSysvar := ⟨t, 0, 0, 0, 0⟩
-/-- The chain of the slot `t`, with the specification's hash and addresses, and 3,480 lamports a byte for a year, of which two make an account exempt. -/
-def solanaAt (t : Nat) : Chain := chainOf (clockOf t) ⟨3480, 0x4000000000000000, 50⟩ (by decide +kernel) (by decide +kernel)
+/-- The rent schedule charges 3,480 lamports per byte per year.
+Two years' rent makes an account exempt. -/
+def firstRent : Svm.RentSysvar := ⟨3480, 0x4000000000000000, 50⟩
+
+/-- The chain of slot `t` uses the specification's hash and addresses. -/
+def solanaAt (t : Nat) : Chain := chainOf (clockOf t) firstRent (by decide +kernel) (by decide +kernel)
 
 /-- An address is found by the chain when the specification finds it. -/
 theorem derived_same (t : Nat) (I : Dg) (seeds : List (List UInt8)) (x : Dg) : Derived ((solanaAt t).run I) I seeds x ↔ Derived anyDay I seeds x := by
@@ -89,9 +93,172 @@ theorem derived_same (t : Nat) (I : Dg) (seeds : List (List UInt8)) (x : Dg) : D
 section
 variable {E M : Type} [LawfulIntegralDomain E] [DecidableEq E]
 
+set_option maxRecDepth 2048 in
+/-- Without a read-only segment the ELF has a 64-byte header and one
+56-byte program header. -/
+private theorem directElfSize (b : ByteArray) :
+    (writeElf .v3 b ⟨#[]⟩ 0).size = 120 + b.size := by
+  have no : (!(⟨#[]⟩ : ByteArray).isEmpty) = false := rfl
+  simp only [writeElf, no, Bool.false_eq_true, ite_false, ElfWrite.pushLoadHeader,
+    ElfWrite.pushU16LE, ElfWrite.pushU32LE, ElfWrite.pushU64LE,
+    ByteArray.size_append, ByteArray.size_push] <;> rfl
+
+set_option maxHeartbeats 1500000 in
+private theorem directAssemblySize {fs : List Code} {out : Assembled}
+    (h : assemble fs ⟨#[]⟩ = .ok out) :
+    out.elf.size = 120 + (fs.map Code.size).sum * 8 := by
+  have slots (at_ : Nat → Nat) (xs : List Code) :
+      (xs.flatMap (Code.whole at_)).length = (xs.map Code.size).sum := by
+    induction xs with
+    | nil => rfl
+    | cons x xs ih =>
+      rw [List.flatMap_cons, List.length_append, Code.whole_length, ih,
+        List.map_cons, List.sum_cons]
+  have fileSize (p : VerifiedProgram) (ins : p.insns = (text fs).toArray) :
+      (writeElf .v3 (Trjitt.Lcnf.encodeProgramText p) ⟨#[]⟩ 0).size =
+        120 + (fs.map Code.size).sum * 8 := by
+    rw [directElfSize, Trjitt.Lcnf.encodeProgramText_size, ins, List.size_toArray, text, slots]
+  let bare : VerifiedProgram :=
+    { version := .v3, entryPc := 0, numSlots := (text fs).toArray.size,
+      insns := (text fs).toArray, isLeader := #[], blocks := #[], pcToBlock := #[] }
+  unfold assemble at h
+  dsimp only at h
+  split at h
+  · cases h
+  split at h
+  · cases h
+  split at h
+  · exact (congrArg (fun x : Assembled => x.elf.size) (Except.ok.inj h)).symm.trans
+      (fileSize bare rfl)
+  · cases h
+
+set_option maxHeartbeats 2000000 in
+/-- The program fits in one account. The kernel computes the sum of
+the function sizes, without parsing or verifying a second copy. -/
+theorem build_fits_account {out : Assembled} (b : build = .ok out) :
+    out.elf.size ≤ Svm.maxPermittedDataLength := by
+  unfold build buildOf at b
+  split at b
+  · rw [directAssemblySize b]
+    kernel_decide
+  · cases b
+
+/-- A direct Loader v2 deployment. The program account itself holds
+the ELF and every other account is empty. -/
+def firstBank (out : Assembled) (k : Svm.Pubkey) : Svm.Account :=
+  if k = keyOfDg progK then
+    { owner := Svm.Pubkey.bpfLoader, executable := true,
+      lamports := 2 * (out.elf.size + 128) * 3480, data := out.elf }
+  else Svm.emptyAccount
+
+theorem firstBank_installed (out : Assembled) :
+    Installed out (keyOfDg progK) (firstBank out) := by
+  refine ⟨?_, ?_, ?_, ?_⟩ <;> simp [firstBank] <;> omega
+
+private theorem firstBank_small {out : Assembled} (fits : out.elf.size ≤ Svm.maxPermittedDataLength) :
+    2 * (out.elf.size + 128) * 3480 < 2 ^ 62 := by
+  change out.elf.size ≤ 10485760 at fits
+  omega
+
+/-- The rent is computed on the actual ELF length, without wraparound. -/
+theorem firstBank_exempt {out : Assembled} (fits : out.elf.size ≤ Svm.maxPermittedDataLength) :
+    (firstBank out (keyOfDg progK)).lamports =
+      Svm.rentExemptMinimum firstRent (firstBank out (keyOfDg progK)).data.size := by
+  unfold firstBank
+  rw [ite_eq_left rfl]
+  show 2 * (out.elf.size + 128) * 3480 = (2 * (out.elf.size + 128) * 3480) % 2 ^ 64
+  exact (Nat.mod_eq_of_lt (Nat.lt_trans (firstBank_small fits) (by decide))).symm
+
+/-- The runtime selects the bytes in this account, without consulting a
+second address or the slot of an upgrade. -/
+theorem Installed.image {out I B} (h : Installed out I B) (env : Svm.ExecEnv) (t : Svm.TxnCtx) :
+    env.bpfImage? t (B I) = some (B I) := by
+  have ne : (B I).owner ≠ Svm.Pubkey.bpfLoaderUpgradeable := by
+    rw [h.owner]
+    decide +kernel
+  simp [Svm.ExecEnv.bpfImage?, ne]
+
+/-- Loading the installed account succeeds exactly when the runtime
+parses the emitted bytes and accepts the resulting instructions under
+the requested features. -/
+theorem Installed.loaded_iff {out I B} (h : Installed out I B)
+    (f : Svm.FeatureSet) (l : Svm.Elf.Loaded) :
+    Svm.loadProgram f (B I) = some l ↔
+      Svm.Elf.load (Svm.Elf.configFor f false) out.elf = .ok l ∧ l.valid f false = true := by
+  have ne : Svm.Pubkey.bpfLoader ≠ Svm.Pubkey.bpfLoaderUpgradeable := by decide
+  have fromFile : Svm.loadProgram f (B I) =
+      (Svm.Elf.load (Svm.Elf.configFor f false) out.elf).toOption.bind
+        (fun x => if x.valid f false then some x else none) := by
+    simp [Svm.loadProgram, h.owner, h.bytes, ne]
+  rw [fromFile]
+  cases Svm.Elf.load (Svm.Elf.configFor f false) out.elf with
+  | error _ => simp [Except.toOption]
+  | ok x =>
+    by_cases eq : x = l
+    · subst x
+      cases hv : l.valid f false <;> simp [Except.toOption, hv]
+    · cases hv : x.valid f false <;> simp [Except.toOption, hv, eq]
+
+/-- At the first day's address, a transaction that lists the installed
+account dispatches the runtime-validated program from these exact bytes
+with the current ABI. -/
+theorem Installed.dispatch {out B} (h : Installed out (keyOfDg progK) B)
+    (invoke : Svm.Invoker) (env : Svm.ExecEnv) (t : Svm.TxnCtx) (instr : Svm.InstrInfo) (cu : Nat)
+    (key : t.programKey? instr = some (keyOfDg progK))
+    (account : t.accounts[instr.programIdx]? = some (B (keyOfDg progK)))
+    (l : Svm.Elf.Loaded)
+    (load : Svm.Elf.load (Svm.Elf.configFor env.features false) out.elf = .ok l)
+    (valid : l.valid env.features false = true) :
+    Svm.dispatch invoke env t instr cu =
+      Svm.bpfExecute invoke env { t with returnData := {} } instr cu
+        ⟨l, l.toProgram env.features⟩ false := by
+  have ready := (h.loaded_iff env.features l).2 ⟨load, valid⟩
+  have plain : Svm.precompiles.contains (keyOfDg progK) = false := by decide +kernel
+  have loader : Svm.bpfLoaders.contains Svm.Pubkey.bpfLoader = true := by decide
+  have current : Svm.Pubkey.bpfLoader ≠ Svm.Pubkey.bpfLoaderDeprecated := by decide
+  refine Svm.dispatch_bpf ?_ invoke cu
+  unfold Svm.ExecEnv.bpfTarget?
+  rw [key, account]
+  simp only [plain, h.owner, loader, h.image, Svm.readyProgram, ready, current,
+    decide_false, Option.bind_some, Option.map_some] <;> rfl
+
+/-- A trailing byte invalidates the deployment even with the same
+loader, funding and executable bit. -/
+#tooth tooth_changed_image : ∀ {out I B}, Installed out I B →
+    ¬ Installed out I (fun k => if k = I then
+      { B k with data := (B k).data.push 0 } else B k) := by
+  intro out I B installed wrong
+  have bad : (B I).data.push 0 = out.elf := by simpa using wrong.bytes
+  have sz := congrArg ByteArray.size (bad.trans installed.bytes.symm)
+  rw [ByteArray.size_push] at sz
+  omega
+
+theorem firstBank_fit {out : Assembled} (fits : out.elf.size ≤ Svm.maxPermittedDataLength) :
+    Ran.Fit (firstBank out) ∧ ∀ k, (firstBank out k).lamports < 2 ^ 62 := by
+  constructor
+  · intro k
+    unfold firstBank
+    split
+    · exact ⟨Nat.lt_trans (firstBank_small fits) (by decide), fits⟩
+    · decide
+  · intro k
+    unfold firstBank
+    split
+    · exact firstBank_small fits
+    · decide
+
+theorem firstBank_none (out : Assembled) (k : Svm.Pubkey) :
+    (firstBank out k).owner ≠ keyOfDg progK := by
+  unfold firstBank
+  split
+  · show Svm.Pubkey.bpfLoader ≠ keyOfDg progK
+    decide +kernel
+  · show Svm.Pubkey.systemProgram ≠ keyOfDg progK
+    decide +kernel
+
 /-- The deployment of the file `out`, on its first day. -/
 noncomputable def firstDeployment (out : Assembled) (room : Room E) (reading : Reading) : Deployment E Nat M where
-  base := { there out Ran.keccak (fun _ _ => 0) room reading [] (worldOf fun _ => Svm.emptyAccount) with
+  base := { there out Ran.keccak (fun _ _ => 0) room reading [] (worldOf (firstBank out)) with
     vaults := fun _ => False
     now := 0
     later := fun t => (solanaAt t).run progK
@@ -100,11 +267,22 @@ noncomputable def firstDeployment (out : Assembled) (room : Room E) (reading : R
     years := (solanaAt 0).years }
   address := keyOfDg progK
   history := []
-  bank := fun _ => Svm.emptyAccount
+  bank := firstBank out
 
-/-- **The first day of a deployment** meets all that is taken for granted. -/
-theorem a_first_day {out : Assembled} (b : build = .ok out) (room : Room E) (reading : Reading) : Assumes (firstDeployment (M := M) out room reading) := by
-  have small : Unit → (Svm.emptyAccount : Svm.Account).lamports < 2 ^ 64 ∧ (Svm.emptyAccount : Svm.Account).data.size ≤ Svm.maxPermittedDataLength := fun (_ : Unit) => by decide
+/-- The first day has a rent-exempt executable account at the program
+address, with the emitted bytes, before any vault is opened. -/
+theorem a_first_day {out : Assembled} (b : build = .ok out)
+    (room : Room E) (reading : Reading) :
+    let d := firstDeployment (M := M) out room reading
+    Assumes d ∧ Installed out d.address d.bank ∧
+    (d.bank d.address).lamports = Svm.rentExemptMinimum firstRent (d.bank d.address).data.size ∧
+    (∀ (env : Svm.ExecEnv) (t : Svm.TxnCtx), env.bpfImage? t (d.bank d.address) = some (d.bank d.address)) ∧
+    ∀ f l, Svm.loadProgram f (d.bank d.address) = some l ↔
+      Svm.Elf.load (Svm.Elf.configFor f false) out.elf = .ok l ∧ l.valid f false = true := by
+  have fits := build_fits_account b
+  refine ⟨?_, firstBank_installed out, firstBank_exempt fits, (firstBank_installed out).image,
+    (firstBank_installed out).loaded_iff⟩
+  obtain ⟨small, low⟩ := firstBank_fit fits
   have pk : dgK (keyOfDg progK) = progK := Ran.dgK_keyOf _
   refine
     { emitted := b
@@ -113,20 +291,22 @@ theorem a_first_day {out : Assembled} (b : build = .ok out) (room : Room E) (rea
       system := fun _ h => h.elim
       few := by show 0 < 2 ^ 36; decide
       soon := by show 0 < 2 ^ 62; decide
-      accounts := fun k => ⟨accOf_full (small ()).1 (small ()).2, fun z hz => ?_⟩
+      accounts := fun k => ⟨accOf_full (small (keyOfDg k)).1 (small (keyOfDg k)).2, fun z hz => ?_⟩
       up := fun t _ lt => ?_
       genesis := fun r hr => absurd hr List.not_mem_nil
       shown := fun r hr => absurd hr List.not_mem_nil
       certified := fun r hr => absurd hr List.not_mem_nil
+      indexed := fun r hr => absurd hr List.not_mem_nil
       carried := fun _ _ _ _ c => by cases c
       third := fun _ => by show toyTable.Third toyOff; decide
       votes := fun _ => ⟨fun _ _ _ _ _ h _ => absurd h Bool.false_ne_true, fun _ _ _ _ h => absurd h Bool.false_ne_true, fun _ _ _ _ _ _ _ h _ _ => absurd h Bool.false_ne_true⟩
       signs := fun _ _ _ h => h.elim
-      happened := .deployed 0 (fun k => small ()) (fun k => by show Svm.Pubkey.systemProgram ≠ keyOfDg progK; exact fun e => absurd ((congrArg dgK e).symm.trans Ran.dgK_zero) (by rw [pk]; decide)) fun _ h => h.elim
+      happened := .deployed 0 small (firstBank_none out) (fun _ h => h.elim) (firstBank_installed out)
       instructions := fun _ h => h.elim }
-  · obtain ⟨y, h1, h2⟩ := (accOf_shows (small ()).1 (small ()).2).lamports
+  · obtain ⟨y, h1, h2⟩ := (accOf_shows (small (keyOfDg k)).1 (small (keyOfDg k)).2).lamports
     cases (h1.symm.trans hz)
-    rw [h2]; decide
+    rw [h2]
+    exact low _
   · have ts : (solanaAt t).slot.toNat = t := by show (UInt64.ofNat t).toNat = t; rw [UInt64.toNat_ofNat']; omega
     show Setup.Up _ t
     have p : (firstDeployment (E := E) (M := M) out room reading).setup.program = progK := pk
@@ -137,4 +317,7 @@ end
 
 end SolanaLift.SolanaSquared.Whole
 
-#assert_std_axioms SolanaLift.SolanaSquared.Whole.a_first_day
+#assert_std_axioms SolanaLift.SolanaSquared.Whole.build_fits_account SolanaLift.SolanaSquared.Whole.firstBank_installed SolanaLift.SolanaSquared.Whole.firstBank_fit
+  SolanaLift.SolanaSquared.Whole.firstBank_exempt SolanaLift.SolanaSquared.Whole.Installed.image SolanaLift.SolanaSquared.Whole.tooth_changed_image
+  SolanaLift.SolanaSquared.Whole.Installed.loaded_iff SolanaLift.SolanaSquared.Whole.Installed.dispatch
+  SolanaLift.SolanaSquared.Whole.firstBank_none SolanaLift.SolanaSquared.Whole.a_first_day

@@ -1893,7 +1893,7 @@ set_option maxRecDepth 8000 in
 set_option maxHeartbeats 6400000 in
 /-- **An account of the last state of a frozen vault is paid at its own address**, whoever sends the escape, and it may be the account itself: with the vault, the record of the 2,048 places around, the account and the System program. The
 place was not paid. Where the record is not there yet, who sends it makes it. What the vault has for its last state's accounts, what batches took in less what they let out and what has left since, covers the account: so it does where
-that state's accounts have together what the ledger holds. -/
+that state's accounts have together what the ledger holds. The recipient gets the full amount unless it pays to create the places record. In that case it contributes exactly the shortfall above the record's previous balance. -/
 theorem escape_accepted (Sv : Serves S) (Py : Pays S (progOf g D 1314)) {rate years : UInt64} (Rn : Rents S rate years) (T : Tidy' S) (Y : SystemDoes S) (B : Began g0 g 5 A L D 1314) (W : Whole g D 1314)
     (here : OurVault (progOf g D 1314) ⟨g, A 1⟩) (hV : Held P rent g (A 1)) (kp : Kept' P.v) (froz : P.v.frozen = true) (four : dw g (A 1) (vState + 32) = some 0 ∧ dw g (A 1) (vState + 40) = some 0 ∧ g.load .b2 (.ofNat (A 1 + (aData + (vState + 48)))) = some 0)
     {pl n : UInt64} (shows : ShowsAccount g D P pl n) (key : ∀ j, j < 4 → wd g (A 3 + (aKey + 8 * j)) = wd g (D + (98 + 8 * j))) (other : ¬ (Acc.mk g (A 3)).own (progOf g D 1314)) (left : P.v.left + n.toNat ≤ P.v.taken - amt P.v.exits)
@@ -1901,7 +1901,9 @@ theorem escape_accepted (Sv : Serves S) (Py : Pays S (progOf g D 1314)) {rate ye
     (make : ¬ (Acc.mk g (A 2)).own (progOf g D 1314) → MakesRecord g A (perByte rate years)) (sys : ∀ j, j < 4 → wd g (A 4 + (aKey + 8 * j)) = some 0)
     (apart_ : ∀ i j, i < 5 → j < 5 → i ≠ j → ¬ (i = 0 ∧ j = 3) → ¬ (i = 3 ∧ j = 0) → A i ≠ A j) (k0 : keyOf_ g A 3 ≠ keyOf_ g A 1) (k1 : keyOf_ g A 3 ≠ keyOf_ g A 2)
     (few : ∀ i, i < 5 → ∀ x, wd g (A i + aLamports) = some x → x.toNat < 2 ^ 62) :
-    ∃ g' y y', Thru S 1 escape g g' ∧ Ends g g' ∧ (¬ (Acc.mk g (A 2)).own (progOf g D 1314) → wd g' (A 2 + aData) = some (Kit.word "SSQESCAP")) ∧ wd g (A 3 + aLamports) = some y ∧ wd g' (A 3 + aLamports) = some y' ∧ y.toNat + n.toNat ≤ y'.toNat + if A 3 = A 0 then (392 * perByte rate years).toNat else 0 := by
+    ∃ g' y y', Thru S 1 escape g g' ∧ Ends g g' ∧ (¬ (Acc.mk g (A 2)).own (progOf g D 1314) → wd g' (A 2 + aData) = some (Kit.word "SSQESCAP")) ∧ wd g (A 3 + aLamports) = some y ∧ wd g' (A 3 + aLamports) = some y' ∧
+      ∃ lr, wd g (A 2 + aLamports) = some lr ∧ y.toNat + n.toNat = y'.toNat +
+        (open Classical in if A 3 = A 0 ∧ ¬ (Acc.mk g (A 2)).own (progOf g D 1314) then (392 * perByte rate years).toNat - lr.toNat else 0) := by
   have F := B.flat
   have h0 : heap = 12884901888 := rfl
   have i0 : input = 17179869184 := rfl
@@ -2078,8 +2080,10 @@ theorem escape_accepted (Sv : Serves S) (Py : Pays S (progOf g D 1314)) {rate ye
     obtain ⟨ma, mb, r1, r2, last, en, name⟩ := paid_step T Y (hv := lk) (n := n) fP st3 (base (i := 2) g3 (by decide)) u3 uk lt3 (by rw [base g3 lt3, ← e3]) (by omega) (pw g3) free fun ε G =>
       ⟨paids (hv := lk) (grows g3 G) (ow (i := who 3) (grows g3 G) lt3 (by rw [← e3]; exact lk1)) (by omega), ow (i := who 3) (grows g3 G) lt3 (by rw [← e3]; exact lk1), nw (grows g3 G)⟩
     obtain ⟨mt, t1', t2'⟩ := Thrus.cut (a := restT.take 8) (b := leavePlace.list.take 3) rT
-    refine ⟨mb, lk, _, done t1' (Thru.of_list (by rw [lparts]; exact t2'.append r1)) r2, g3.2 ▸ en, fun no => absurd own no, lk1, last, ?_⟩
-    rw [UInt64.toNat_add]; omega
+    obtain ⟨lr, lr1⟩ := W.there B (i := 2) (by decide) (o := aLamports) (by decide)
+    refine ⟨mb, lk, _, done t1' (Thru.of_list (by rw [lparts]; exact t2'.append r1)) r2, g3.2 ▸ en, fun no => absurd own no, lk1, last, lr, lr1, ?_⟩
+    have noCharge : ¬ (A 3 = A 0 ∧ ¬ (Acc.mk g (A 2)).own (progOf g D 1314)) := fun h => h.2 own
+    rw [ite_eq_right noCharge, UInt64.toNat_add]; omega
   · -- It is made.
     obtain ⟨free3, payer, signs, x, hx, cov3⟩ := make own
     have fx := few 0 (by decide) x hx
@@ -2159,7 +2163,7 @@ theorem escape_accepted (Sv : Serves S) (Py : Pays S (progOf g D 1314)) {rate ye
         exact zero_ _ (by omega)
       unfold bitOf; rw [e]; exact Nat.zero_testBit _
     -- What the account has by then.
-    obtain ⟨hv, hv1, hv2⟩ : ∃ hv : UInt64, (∀ ε', ε6.Grows ε' (escNamed who c3 c4).1.sym.given → (madeHas (who 3 + 1) c3 c4).val ε' = hv) ∧ hv.toNat ≤ lk.toNat ∧ lk.toNat ≤ hv.toNat + if A 3 = A 0 then cost.toNat else 0 := by
+    obtain ⟨hv, hv1, hv2⟩ : ∃ hv : UInt64, (∀ ε', ε6.Grows ε' (escNamed who c3 c4).1.sym.given → (madeHas (who 3 + 1) c3 c4).val ε' = hv) ∧ hv.toNat ≤ lk.toNat ∧ lk.toNat = hv.toNat + if A 3 = A 0 then cost.toNat - lr.toNat else 0 := by
       by_cases s : who 3 + 1 = 1 ∧ c4 = true
       · obtain ⟨s1', s2'⟩ := s
         subst s2'
@@ -2178,10 +2182,21 @@ theorem escape_accepted (Sv : Serves S) (Py : Pays S (progOf g D 1314)) {rate ye
           show (lam 1).val ε' - ((costV 392 5 c3).val ε' - (lam 3).val ε') = _
           rw [cost_told (k := 392) Rn h3 (rent_in Rn (st6.reach.grows G) u0 rfl b0 rI lg).1 hc, show (lam 1).val ε' = x from ow (i := 0) a (by decide) hx, show (lam 3).val ε' = lr from ow (i := 2) a (by decide) lr1]
         · rw [UInt64.toNat_sub_of_le _ _ (UInt64.le_iff_toNat_le.2 (by rw [UInt64.toNat_sub_of_le _ _ (UInt64.le_iff_toNat_le.2 (by omega))]; omega)), xl]; omega
-        · rw [ite_eq_left e30, UInt64.toNat_sub_of_le _ _ (UInt64.le_iff_toNat_le.2 (by rw [UInt64.toNat_sub_of_le _ _ (UInt64.le_iff_toNat_le.2 (by omega))]; omega)), UInt64.toNat_sub_of_le _ _ (UInt64.le_iff_toNat_le.2 (by omega)), xl]; omega
-      · refine ⟨lk, fun ε' G => ?_, Nat.le_refl _, Nat.le_add_right _ _⟩
-        unfold madeHas; rw [ite_eq_right s]
-        exact ow (i := who 3) (grows g6 G) lt3 (by rw [← e3]; exact lk1)
+        · have funded : cost.toNat - lr.toNat ≤ x.toNat := Nat.le_trans (Nat.sub_le _ _) cov3
+          rw [← xl, ite_eq_left e30, UInt64.toNat_sub_of_le _ _ (UInt64.le_iff_toNat_le.2 (by
+            rw [UInt64.toNat_sub_of_le _ _ (UInt64.le_iff_toNat_le.2 (by omega))]
+            exact funded)), UInt64.toNat_sub_of_le _ _ (UInt64.le_iff_toNat_le.2 (by omega)), Nat.sub_add_cancel funded]
+      · refine ⟨lk, fun ε' G => ?_, Nat.le_refl _, ?_⟩
+        · unfold madeHas; rw [ite_eq_right s]
+          exact ow (i := who 3) (grows g6 G) lt3 (by rw [← e3]; exact lk1)
+        · split
+          · rename_i eq
+            have alias : who 3 = 0 := two.resolve_right fun e =>
+              q.apart 3 (by decide) 0 (by decide) e w0 (by decide) eq
+            have enough : ¬ lr < cost := fun h => s ⟨by omega, h4.symm.trans (decide_eq_true h)⟩
+            rw [UInt64.lt_iff_toNat_lt] at enough
+            omega
+          · rfl
     obtain ⟨hv2, hv3⟩ := hv2
     obtain ⟨ma, mb, r1, r2, last, en, name⟩ := paid_step T Y (hv := hv) (n := n) m9 st6 (base (i := 2) g6 (by decide)) u3 uk lt3 (by rw [base g6 lt3, ← e3]) (by omega) (pw g6) free fun ε G =>
       ⟨paids (hv := hv) (grows g6 G) (hv1 ε G) (by omega), hv1 ε G, nw (grows g6 G)⟩
@@ -2192,8 +2207,12 @@ theorem escape_accepted (Sv : Serves S) (Py : Pays S (progOf g D 1314)) {rate ye
       rw [show byOwner.list = byOwner.list.take 3 ++ [.unless (Kit.ne (SolanaLift.Vault.at_ zOne) 0) (.seq createS nameStm)] from rfl]
       exact t4'.append ⟨_, Thru.other tst (cr.seq rN), rfl⟩)
     refine ⟨mb, lk, _, done t1' (Thru.of_list (by
-      rw [show leavePlace.list = leavePlace.list.take 2 ++ ([byOwner] ++ leavePlace.list.drop 3) from rfl]; exact t3'.append (Thrus.append ⟨_, owner, rfl⟩ r1))) r2, g6.2 ▸ en, fun _ => name _ (of_decide_eq_true m10), lk1, last, ?_⟩
-    rw [UInt64.toNat_add]; omega
+      rw [show leavePlace.list = leavePlace.list.take 2 ++ ([byOwner] ++ leavePlace.list.drop 3) from rfl]; exact t3'.append (Thrus.append ⟨_, owner, rfl⟩ r1))) r2, g6.2 ▸ en, fun _ => name _ (of_decide_eq_true m10), lk1, last, lr, lr1, ?_⟩
+    rw [UInt64.toNat_add]
+    by_cases same : A 3 = A 0
+    · rw [ite_eq_left ⟨same, own⟩]; rw [ite_eq_left same] at hv3; omega
+    · have noCharge : ¬ (A 3 = A 0 ∧ ¬ (Acc.mk g (A 2)).own (progOf g D 1314)) := fun h => same h.1
+      rw [ite_eq_right noCharge]; rw [ite_eq_right same] at hv3; omega
 end
 #assert_std_axioms freeze_accepted reclaim_accepted claim_accepted deposit_accepted escape_accepted
 end Life

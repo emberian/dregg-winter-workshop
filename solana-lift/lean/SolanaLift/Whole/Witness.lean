@@ -7,7 +7,7 @@ import Dsig.LastProof.Ext
 # A world that meets all premises of the one statement
 
 A statement whose premises nothing meets says nothing. `a_world`: on one chain, from accounts that are written down, a vault was opened over the root of a ledger in which nobody has anything, took an entry of five
-lamports, and ended, by three runs of the file that Lean writes. Every field of `Supposed` holds of it, and `holds_of_life` then says of that world that the five go back, by one transaction.
+lamports, and ended, by three runs of the file that Lean writes. Every field of `Supposed` holds of it. The concrete fourth run pays back the five lamports, independently of the exceptions in `holds_of_life`.
 
 `asked` is what the statement asks for and no more: the blocks of the first ledger's commitment, and what the inputs of these runs open. With every block there is in it the statement would be true for a boring reason,
 since some two have one digest.
@@ -209,7 +209,7 @@ noncomputable def there (out : Assembled) (K : List UInt8 → Nat → UInt64) (c
   off := toyOff
   votes := fun _ => ⟨fun _ _ _ => false, fun _ _ _ => false⟩
   stateOf := fun _ => Dg.zero
-  producers := nobodyYet
+  producers := fun _ => nobodyYet
 
 /-- Nobody's account is no port: a vault's bytes are not there. -/
 theorem no_port {P : Port} {rent : Nat} : ¬ Held P rent (firstDay vaultK).g (firstDay vaultK).a := fun h => by
@@ -219,22 +219,23 @@ theorem no_port {P : Port} {rent : Nat} : ¬ Held P rent (firstDay vaultK).g (fi
 
 variable [DecidableEq E]
 
-/-- **There is a world that meets every premise of the one statement**, with a vault in it that ended and an entry of five lamports that no batch took. In it `holds_of_life` says that the five go back by one transaction
-in the next slot; or two inputs among `onlyThese`, or of a claim, have one digest. No proof was taken, so none was lucky. -/
+/-- **There is a world that meets every premise of the one statement**, with a vault in it that ended and an entry of five lamports that no batch took. Its books and the refund in the next slot
+hold even in the exceptional cases of `holds_of_life`. -/
 theorem a_world {out : Assembled} (b : build = .ok out) (K : List UInt8 → Nat → UInt64) (cost : UInt32 → VmState → Int64) (enough : Enough out fun t => handlerOf ((chainAt K t).run progK) cost) (room : Room E) (reading : Reading) :
-    ∃ s : Setup E Nat M, Supposed s ∧ s.file = out ∧ s.runs.length = 3 ∧ s.checks = [] ∧ IsVault (s.world s.vault) s.program ∧
-      (Broken turbo s.asked ∨ Met s.day s.keccak s.asked s.program s.runs ∨ s.Does 5 (reclaimSlots s.vault entryK backK senderK) reclaimData (s.Gets backK 5 0)) := by
+    ∃ W1 W2 W : World,
+      let s : Setup E Nat M := there out K cost room reading (endingRuns K (rootOf turbo nobody) W1 W2 W) W
+      Supposed s ∧ s.runs.length = 3 ∧ s.now = 4 ∧ s.checks = [] ∧ IsVault (s.world s.vault) s.program ∧
+      (∃ P Bs rent more, s.Books s.world P Bs rent more ∧ P.v.frozen = true ∧
+        P.v.inbox = 0 ∧ P.v.deposits[0]? = some (backK, 5) ∧ P.v.reclaimed = []) ∧
+      At s.day s.program s.vault .entry 0 entryK ∧ (s.world entryK).own s.program ∧
+      s.PaidBy entryK dPayer senderK ∧
+      s.Does 5 (reclaimSlots s.vault entryK backK senderK) reclaimData (s.Gets backK 5 0) := by
   obtain ⟨W1, W2, W, P, Bs, rent, more, slot, D⟩ := a_vault_ends b K (silent Unit) cost enough (fun _ _ => True) (fun _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ => trivial) (rootOf turbo nobody)
-  obtain ⟨rs, ers⟩ : ∃ rs : List Past_, rs = [⟨W2, W, 4, (chainAt K 4).run progK, inputOf W2 progK (freezeSlots vaultK) freezeData⟩,
-    ⟨W1, W2, 2, (chainAt K 2).run progK, inputOf W1 progK (depositSlots senderK vaultK entryK) (depositData 5 Dg.zero backK)⟩,
-    ⟨firstDay, W1, 1, (chainAt K 1).run progK, inputOf firstDay progK (openSlots openerK vaultK bondK) (openTerms (rootOf turbo nobody))⟩] := ⟨_, rfl⟩
-  have life := D.life
-  rw [← ers] at life
+  let rs := endingRuns K (rootOf turbo nobody) W1 W2 W
   have three : ∀ r ∈ rs, r = ⟨W2, W, 4, (chainAt K 4).run progK, inputOf W2 progK (freezeSlots vaultK) freezeData⟩ ∨
       r = ⟨W1, W2, 2, (chainAt K 2).run progK, inputOf W1 progK (depositSlots senderK vaultK entryK) (depositData 5 Dg.zero backK)⟩ ∨
       r = ⟨firstDay, W1, 1, (chainAt K 1).run progK, inputOf firstDay progK (openSlots openerK vaultK bondK) (openTerms (rootOf turbo nobody))⟩ := fun r hr => by
-    rw [ers] at hr
-    simpa only [List.mem_cons, List.not_mem_nil, or_false] using hr
+    simpa only [rs, endingRuns, List.mem_cons, List.not_mem_nil, or_false] using hr
   obtain ⟨iv1, window, gap, rent1, more1, bk1⟩ := D.opened
   obtain ⟨iv2, P2, Bs2, rent2, more2, bk2, at2⟩ := D.sent
   let s : Setup E Nat M := there out K cost room reading rs W
@@ -255,8 +256,8 @@ theorem a_world {out : Assembled} (b : build = .ok out) (K : List UInt8 → Nat 
       program_ := (names_hold K 1).prog
       one := fun _ h => (names_hold K 1).one h
       system := nowhere K 1 (by decide)
-      life := life_asked life fun r hr => heard_of fun x y h => .inr (.inl ⟨r, hr, h⟩)
-      few := by show rs.length < _; rw [ers]; show 3 < _; decide
+      life := life_asked D.life fun r hr => heard_of fun x y h => .inr (.inl ⟨r, hr, h⟩)
+      few := by show 3 < _; decide
       soon := by show 4 < _; decide
       accounts := D.all
       up := fun t _ small => by
@@ -271,31 +272,21 @@ theorem a_world {out : Assembled} (b : build = .ok out) (K : List UInt8 → Nat 
         · exact ⟨nobody, nobody_is_genesis first.1 first.2, fun P' _ _ _ bk => held_root bk.held bk1.held⟩
       shown := fun r hr P P' t m => absurd m (rests r hr P P' t)
       certified := fun r hr P P' t m => absurd m (rests r hr P P' t)
+      indexed := fun r hr P P' t m => absurd m (rests r hr P P' t)
       carried := fun _ _ _ _ c => by cases c
       third := fun _ => by show toyTable.Third toyOff; decide
       votes := fun _ => ⟨fun _ _ _ _ _ h _ => absurd h Bool.false_ne_true, fun _ _ _ _ h => absurd h Bool.false_ne_true, fun _ _ _ _ _ _ _ h _ _ => absurd h Bool.false_ne_true⟩
       signs := fun _ _ _ h => h.elim }
-  refine ⟨s, a, rfl, by show rs.length = 3; rw [ers]; rfl, rfl, D.ended, ?_⟩
-  rcases holds_of_life a with (h | h | ⟨c, hc, -⟩ | ⟨_, _, _, _, _, _, _, v, v', p, q, no⟩) | h
-  · exact .inl h
-  · exact .inr (.inl h)
-  · cases hc
-  · exact absurd ((names_hold K 1).two v v' p q) no
-  -- The port that the statement gives has what the record says.
-  obtain ⟨P', Bs', rent', more', first_, g, l, acts, bk, -, -, -, gets⟩ := h D.ended
-  have o := gets 5 (by show 4 ≤ 5; decide) (by decide)
-  obtain ⟨own, kind, paid⟩ := D.record
-  obtain ⟨-, r1⟩ := (D.books.recs entryK).says (entryK_at K 1) own
-  obtain ⟨-, r2⟩ := (bk.recs entryK).says (entryK_at K 1) own
-  obtain ⟨y1, n1, i1, w1, z1, v1, e1⟩ := EntryRec.back r1
-  obtain ⟨y2, n2, i2, w2, z2, v2, e2⟩ := EntryRec.back r2
-  have same : P'.v.deposits[0]? = some (backK, 5) := by
-    rw [i2, ← D.untaken.2.1, i1, dg4_congr fun j hj => Option.some.inj ((w2 j hj).symm.trans (w1 j hj)), ← e2, ← e1]
-    cases v1.symm.trans v2; rfl
-  refine .inr (.inr (o.entry ((held_frozen bk.held D.books.held).trans D.frozen.1) 0 backK 5 entryK senderK ?_ same (EntryRec.fresh r2) (entryK_at K 1) (by show (W entryK).w dKind ≠ _; rw [kind]; decide) paid
-    (nowhere K 1 (by decide)) (nowhere K 1 (by decide)) ⟨?_, heard_of fun x y h => .inr (.inr h)⟩))
-  · rw [word_one bk.held.inbox D.books.held.inbox, D.untaken.1]; exact Nat.le_refl _
-  · exact enough 5 W (reclaimSlots vaultK entryK backK senderK) reclaimData Life.opReclaim (reclaim_allowed fun k => (D.all k).1) (by rw [reclaim_slots]; decide) (by decide) (by decide) rfl
+  obtain ⟨W4, life4, -, y, y', -, hy, hy', paid⟩ := D.reclaim b cost enough
+    (fun _ _ _ _ _ _ _ _ _ _ _ => trivial)
+  refine ⟨W1, W2, W, a, rfl, rfl, rfl, D.ended,
+    ⟨P, Bs, rent, more, D.booksFor s.asked, D.frozen.1, D.untaken⟩, entryK_at K 1,
+    D.record.1, D.record.2.2, W4, life_asked life4 ?_, y, y', hy, hy', paid⟩
+  intro r hr
+  rcases List.mem_cons.1 hr with rfl | hr
+  · exact heard_of fun _ _ q => .inr (.inr q)
+  · exact heard_of fun _ _ q => .inr (.inl ⟨r, hr, q⟩)
+
 end
 
 end SolanaLift.SolanaSquared.Whole

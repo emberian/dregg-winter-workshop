@@ -1,5 +1,6 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
 import SolanaLift.Vault.Begun
+import Dsig.Tooth
 
 /-!
 # An exit is paid, and an account of a dead ledger, by one transaction each
@@ -94,9 +95,61 @@ theorem claim_shows {D s i : Nat} {V : Dg} {es : List Exit} {e : Exit} (F : Flat
             refine Eq.trans (List.map_congr_left fun l _ => ?_) this
             rw [show D + (cPath + 32 * l) = D + 61 + 32 * l by have : cPath = 61 := rfl; omega] }
 
+/-- The account walk only writes the heap. The batch number, eligible
+recipients, index, exit and all eight siblings witnessing a collision
+therefore come from the original serialized instruction and accounts. -/
+theorem Began.input_clash {g : GuestMem} {A L : Nat → Nat} {D l : Nat}
+    {Bs : List (List Exit)} (B : Began g m 4 A L D l) (F : Flat g)
+    (bad : Clash K m 4 A D 0 Bs) : Clash K g 4 A D 0 Bs := by
+  have h0 : heap = 12884901888 := rfl
+  have i0 : input = 17179869184 := rfl
+  have := B.walked.low
+  have := B.walked.high
+  have away : ∀ {p k}, input ≤ p → Off own_ p k := by
+    intro p k low w hw
+    cases List.mem_singleton.1 hw
+    simp only
+    omega
+  have word_eq : ∀ o, o < 317 → wAt m (.ofNat (D + o)) = wAt g (.ofNat (D + o)) :=
+    fun _ _ => Settle.Keeps.word_at B.kept (by omega) (away (by omega))
+  have digest : ∀ p, input ≤ p → p < 2 ^ 41 → dgOf m (.ofNat p) = dgOf g (.ofNat p) :=
+    fun p _ _ => B.kept.dg (by rw [lit_toNat (by omega)]; exact away (by omega))
+      (by rw [lit_toNat (by omega)]; omega)
+  have key : ∀ j, j < 4 → keyOf_ m A j = keyOf_ g A j := by
+    intro j hj
+    have := B.small hj
+    have : aKey = 8 := rfl
+    exact digest _ (by omega) (by omega)
+  have sibs : sibsOf m D = sibsOf g D := by
+    refine List.map_congr_left fun i hi => ?_
+    have := List.mem_range.1 hi
+    have : cPath = 61 := rfl
+    exact digest _ (by omega) (by omega)
+  have ix : claimAt m D = claimAt g D := by
+    have : cIndex = 9 := rfl
+    unfold claimAt
+    rw [B.kept.load F (w := .b4) (a := .ofNat (D + cIndex)) (by rw [lit_toNat (by omega)]; exact away (by omega))]
+  obtain ⟨xs, to, at_, named, collision⟩ := bad
+  have ex : claimExit m D to = claimExit g D to := by
+    have : cWhat = 29 := rfl
+    unfold claimExit
+    rw [word_eq cAmount (by decide), word_eq cKind (by decide), digest (D + cWhat) (by omega) (by omega)]
+  rw [word_eq cSeq (by decide)] at at_ collision
+  rw [key 0 (by decide), sibs, ix, ex] at collision
+  refine ⟨xs, to, at_, named.imp_left ?_, collision⟩
+  rintro ⟨j, hj, same⟩
+  exact ⟨j, hj, same.trans (key j hj)⟩
+
+/-- A different memory carrying a collision absent from the supplied claim
+cannot be the handler entry for that transaction. -/
+#tooth tooth_foreign_claim_memory :
+    ∀ {g m : GuestMem} {A L : Nat → Nat} {D l : Nat} {Bs : List (List Exit)},
+      Flat g → ¬ Clash K g 4 A D 0 Bs → Clash K m 4 A D 0 Bs → ¬ Began g m 4 A L D l :=
+  fun flat clean bad entry => clean (entry.input_clash flat bad)
+
 set_option maxHeartbeats 800000 in
 /-- **An exit of a settled batch that was not claimed is paid by one transaction of anybody's**, to whom it is: that is one more step of the program's life, the vault's books are those of a port again, and `to` has the exit's lamports
-more. The other outcome is two things with one digest among what is hashed for the claim (`Clash`), and that is there because `claim_kept` has it for every claim alike. The accounts are the vault, the batch's record, who is paid and who
+more. A collision exception identifies a clash on the serialized input itself and at the handler's entry. The accounts are the vault, the batch's record, who is paid and who
 paid for the record, as for an entry that goes back (`reclaimSlots`). Of the four it is asked what the chain has: that they are accounts as Solana's are (`Full`), that nobody has more than 2^62 lamports, that who is paid is not the shell
 of a departure nor the name that stands for whoever settled (`Life.whoever`: who did is paid then, `claim_acts`), and that neither who is paid nor who paid for the record is this vault or the record, or a vault's address or a record's at which nobody is yet. -/
 theorem anyone_claims {out : Assembled} (b : build = .ok out) (names : Names S₀ I Vs) {Nt : Native Unit} {rs : List Past_} {clock now : Nat} (life : Life S₀ K Q I Vs out rs clock W)
@@ -108,7 +161,9 @@ theorem anyone_claims {out : Assembled} (b : build = .ok out) (names : Names S�
     (full : ∀ x, x = V ∨ x = R ∨ x = e.to ∨ x = who → Full (W x)) (few : ∀ x, x = V ∨ x = R ∨ x = e.to ∨ x = who → ∀ z, (W x).hw aLamports = some z → z.toNat < 2 ^ 62) {data : List UInt8}
     (hdata : data = claimData s i e (treeSibs (nodeH K) 8 (leaves K V (.ofNat s) es) i)) (heard : Heard S Q (inputOf W I (reclaimSlots V R e.to who) data))
     {vm : VmState} (En : Entry vm) (hm : vm.mem = inputOf W I (reclaimSlots V R e.to who) data) {k : Nat} (pays : Affords out.prog h k vm) :
-    ∃ g' m, Begins W I (reclaimSlots V R e.to who) data m ∧ (Clash K m 4 (headOf W (reclaimSlots V R e.to who)) (dataOf W (reclaimSlots V R e.to who)) 0 Bs ∨
+    ∃ g' m, Begins W I (reclaimSlots V R e.to who) data m ∧
+      ((Clash K (inputOf W I (reclaimSlots V R e.to who) data) 4 (headOf W (reclaimSlots V R e.to who)) (dataOf W (reclaimSlots V R e.to who)) 0 Bs ∧
+        Clash K m 4 (headOf W (reclaimSlots V R e.to who)) (dataOf W (reclaimSlots V R e.to who)) 0 Bs) ∨
       Life S₀ K Q I Vs out (⟨W, afterOf W (reclaimSlots V R e.to who) g', now, S, inputOf W I (reclaimSlots V R e.to who) data⟩ :: rs) now (afterOf W (reclaimSlots V R e.to who) g') ∧ Stands S₀ (WasTold K) K Q Nt I Vs (rs.length + 1) now (afterOf W (reclaimSlots V R e.to who) g') ∧
         IsVault (afterOf W (reclaimSlots V R e.to who) g' V) I ∧
         (∃ P' Bs' rent', BooksOf S₀ K Q I (afterOf W (reclaimSlots V R e.to who) g') V P' Bs' rent' more ∧ ∃ slot', slot' ≤ now ∧ Since turbo Q Nt V slot' (Settle.patient P' more) ∧ Early (rs.length + 1) now P') ∧
@@ -214,7 +269,10 @@ theorem anyone_claims {out : Assembled} (b : build = .ok out) (names : Names S�
       · exact quiet _ (.inr rfl) z) B hi no hV' a)
     (fun B Wm => by obtain ⟨g', -, -, t, En', -⟩ := run B Wm; exact ⟨g', t, En'⟩) En hm pays le since early bk
   rw [len] at r
-  refine ⟨g', m, B, r.imp id fun ⟨next, still, stays, P', Bs', rent', _, _, bk', on'⟩ => ⟨next, still, stays, ⟨P', Bs', rent', bk', on'⟩, ?_⟩⟩
+  have B4 : Began (inputOf W I ns data) m 4 (headOf W ns) (lenOf W ns) (dataOf W ns) data.length := by
+    rw [← len]; exact B
+  refine ⟨g', m, B, r.imp (fun c => ⟨B4.input_clash (input_laid (I := I) N d).1 c, c⟩)
+    fun ⟨next, still, stays, P', Bs', rent', _, _, bk', on'⟩ => ⟨next, still, stays, ⟨P', Bs', rent', bk', on'⟩, ?_⟩⟩
   obtain ⟨g2, y, y', t2, -, hy, hy', le_⟩ := run B Wm
   obtain ⟨u, hu⟩ := t2.ok
   obtain rfl := t.one hu
@@ -340,9 +398,49 @@ theorem escape_shows {D : Nat} {P : Port} {O : Opened} {key x a' b' c' : Dg} {kd
 /-- The transaction: who sends it, signing, and pays for the record of the places if that is not there; the vault; that record; the account, which may be who sends it; and the System program. -/
 def escapeSlots (who V R key : Dg) : List Passed := [.new who true true, .new V false true, .new R false true, open Classical in if key = who then .again 0 else .new key false true, .new Dg.zero false false]
 
+/-- The record balance and recipient balances come from the same two worlds.
+Only a self-funded creation charges the recipient, and then only the shortfall. -/
+def EscapePaid (I R key who : Dg) (W W' : World) (cost n : UInt64) : Prop :=
+  ∃ lr y y', (W R).hw aLamports = some lr ∧ (W key).hw aLamports = some y ∧
+    (W' key).hw aLamports = some y' ∧ y.toNat + n.toNat = y'.toNat +
+      (open Classical in if key = who ∧ ¬ (W R).own I then cost.toNat - lr.toNat else 0)
+
+/-- The worst-case rent allowance follows by discarding the existing balance. -/
+theorem EscapePaid.bound {I R key who : Dg} {W W' : World} {cost n : UInt64}
+    (paid : EscapePaid I R key who W W' cost n) :
+    ∃ y y', (W key).hw aLamports = some y ∧ (W' key).hw aLamports = some y' ∧
+      y.toNat + n.toNat ≤ y'.toNat + (open Classical in if key = who then cost.toNat else 0) := by
+  obtain ⟨lr, y, y', _, before_, after_, eq⟩ := paid
+  refine ⟨y, y', before_, after_, ?_⟩
+  rw [eq]
+  by_cases same : key = who
+  · rw [ite_eq_left same]; split <;> omega
+  · simp only [same, false_and, ↓reduceIte, Nat.le_refl]
+
+#tooth tooth_existing_record_cannot_charge :
+    ∀ {I R key who : Dg} {W W' : World} {cost n y y' : UInt64}, (W R).own I →
+      (W key).hw aLamports = some y → (W' key).hw aLamports = some y' →
+      y'.toNat < y.toNat + n.toNat → ¬ EscapePaid I R key who W W' cost n := by
+  rintro I R key who W W' cost n y y' owned before_ after_ short ⟨lr, z, z', _, hz, hz', h⟩
+  obtain rfl := Option.some.inj (hz.symm.trans before_)
+  obtain rfl := Option.some.inj (hz'.symm.trans after_)
+  have noCharge : ¬ (key = who ∧ ¬ (W R).own I) := fun x => x.2 owned
+  rw [ite_eq_right noCharge] at h
+  omega
+
+#tooth tooth_prefunded_record_overcharge :
+    ∀ {I R who : Dg} {W W' : World} {cost n lr y y' : UInt64},
+      (W R).hw aLamports = some lr → (W who).hw aLamports = some y → (W' who).hw aLamports = some y' →
+      y'.toNat + (cost.toNat - lr.toNat) < y.toNat + n.toNat → ¬ EscapePaid I R who who W W' cost n := by
+  rintro I R who W W' cost n lr y y' funds before_ after_ short ⟨l, z, z', hl, hz, hz', h⟩
+  obtain rfl := Option.some.inj (hl.symm.trans funds)
+  obtain rfl := Option.some.inj (hz.symm.trans before_)
+  obtain rfl := Option.some.inj (hz'.symm.trans after_)
+  split at h <;> omega
+
 set_option maxHeartbeats 1600000 in
 /-- **An account of the last state of a frozen vault is paid at its own address by one transaction**, that its holder or anybody sends: it is one more step of the program's life, the vault's books are those of a port again, and the account
-has its `n` lamports more, less what the record of the places costs where the account itself pays for that. Who sends it makes that record if it is not there, whatever lamports somebody sent to its address before. The account is one of
+receives `n` lamports less the shortfall on a new places record when funding that creation itself. `EscapePaid` gives the exact equation. Its projection bounds the deduction by the full cost for a self-payment. The account is one of
 Solana's in the state that the vault has (`opens`, which whoever has the state computes) and its place was not paid. `left` says that what the vault has for that state's accounts covers this one; so it is where the accounts of the state
 have together what the ledger holds. -/
 theorem anyone_escapes {out : Assembled} (b : build = .ok out) (names : Names S₀ I Vs) {Nt : Native Unit} {rs : List Past_} {clock now : Nat} (life : Life S₀ K Q I Vs out rs clock W)
@@ -359,7 +457,9 @@ theorem anyone_escapes {out : Assembled} (b : build = .ok out) (names : Names S�
     ∃ g' m, Begins W I (escapeSlots who V R key) (escapeData O) m ∧
       Life S₀ K Q I Vs out (⟨W, afterOf W (escapeSlots who V R key) g', now, S, inputOf W I (escapeSlots who V R key) (escapeData O)⟩ :: rs) now (afterOf W (escapeSlots who V R key) g') ∧ Stands S₀ (WasTold K) K Q Nt I Vs (rs.length + 1) now (afterOf W (escapeSlots who V R key) g') ∧
         IsVault (afterOf W (escapeSlots who V R key) g' V) I ∧
-        (∃ P' Bs' rent', BooksOf S₀ K Q I (afterOf W (escapeSlots who V R key) g') V P' Bs' rent' more ∧ ∃ slot', slot' ≤ now ∧ Since turbo Q Nt V slot' (Settle.patient P' more) ∧ Early (rs.length + 1) now P') ∧
+        (∃ P' Bs' rent', BooksOf S₀ K Q I (afterOf W (escapeSlots who V R key) g') V P' Bs' rent' more ∧
+          EscapePaid I R key who W (afterOf W (escapeSlots who V R key) g') (392 * perByte rate years) n ∧
+          ∃ slot', slot' ≤ now ∧ Since turbo Q Nt V slot' (Settle.patient P' more) ∧ Early (rs.length + 1) now P') ∧
         ∃ y y', (W key).hw aLamports = some y ∧ (afterOf W (escapeSlots who V R key) g' key).hw aLamports = some y' ∧ y.toNat + n.toNat ≤ y'.toNat + (open Classical in if key = who then (392 * perByte rate years).toNat else 0) := by
   have T := host.tidy; have Y := host.system
   have hV := st.begun V iv
@@ -432,7 +532,8 @@ theorem anyone_escapes {out : Assembled} (b : build = .ok out) (names : Names S�
   -- The handler goes through, wherever it begins.
   have run : ∀ {m : GuestMem}, Begins W I ns data m → Whole m (dataOf W ns) data.length →
       ∃ g' y y', Thru S 1 Life.escape m g' ∧ Ends m g' ∧ (¬ (W R).own I → wd g' (slotAt W ns 2 + aData) = some (Kit.word "SSQESCAP")) ∧ (W key).hw aLamports = some y ∧ (Acc.mk g' (slotAt W ns p)).hw aLamports = some y' ∧
-        y.toNat + n.toNat ≤ y'.toNat + (open Classical in if key = who then (392 * perByte rate years).toNat else 0) := fun {m} B Wm => by
+        ∃ lr, (W R).hw aLamports = some lr ∧ y.toNat + n.toNat = y'.toNat +
+          (open Classical in if key = who ∧ ¬ (W R).own I then (392 * perByte rate years).toNat - lr.toNat else 0) := fun {m} B Wm => by
     have prog := began_prog N d B
     have bytes := began_data N d B
     obtain ⟨p0, k0, l0, b0⟩ := began_new N d B s0
@@ -498,7 +599,7 @@ theorem anyone_escapes {out : Assembled} (b : build = .ok out) (names : Names S�
       have ke : keyOf_ m (headOf W ns) i = keyOf_ m (headOf W ns) j := by unfold keyOf_; rw [e]
       rcases (by omega : i = 0 ∨ i = 1 ∨ i = 2 ∨ i = 3 ∨ i = 4) with rfl | rfl | rfl | rfl | rfl <;> rcases (by omega : j = 0 ∨ j = 1 ∨ j = 2 ∨ j = 3 ∨ j = 4) with rfl | rfl | rfl | rfl | rfl <;>
         first | exact ne rfl | exact c1 ⟨rfl, rfl⟩ | exact c2 ⟨rfl, rfl⟩ | (simp only [k0, k1, k2, k3, k4] at ke; first | exact n01 ke | exact n01 ke.symm | exact n02 ke | exact n02 ke.symm | exact n04 ke | exact n04 ke.symm | exact n12 ke | exact n12 ke.symm | exact n13 ke | exact n13 ke.symm | exact n14 ke | exact n14 ke.symm | exact n23 ke | exact n23 ke.symm | exact n24 ke | exact n24 ke.symm | exact n34 ke | exact n34 ke.symm)
-    obtain ⟨g', y, y', t, En', name, hy, hy', le_⟩ := Life.escape_accepted Sv (by rw [prog]; exact Py) Rn T Y B' Wm (by rw [prog]; exact IsVault.ours Wm B' (by decide) (iv.like l1)) held
+    obtain ⟨g', y, y', t, En', name, hy, hy', lr, lr1, eq⟩ := Life.escape_accepted Sv (by rw [prog]; exact Py) Rn T Y B' Wm (by rw [prog]; exact IsVault.ours Wm B' (by decide) (iv.like l1)) held
       (by have := reached_kept (port_reached since); exact this) froz ⟨by have := wz (a := []) (c := List.replicate 10 0) rfl (by decide); exact this, by
         have := wz (a := List.replicate 8 0) (c := [0, 0]) rfl (by decide)
         rw [List.length_replicate, Nat.add_assoc, Nat.add_assoc] at this; exact this, half⟩ sh
@@ -518,11 +619,20 @@ theorem anyone_escapes {out : Assembled} (b : build = .ok out) (names : Names S�
         · exact few R (.inr (.inr (.inl rfl))) x (b2.symm.trans hx)
         · exact few key (.inr (.inr (.inr (.inl rfl)))) x (b3.symm.trans hx)
         · exact few Dg.zero (.inr (.inr (.inr (.inr rfl)))) x (b4.symm.trans hx))
-    refine ⟨g', y, y', t, En', fun no => by rw [← p2]; exact name fun o => no (l2.own_.1 (by rw [prog] at o; exact o)), b3.symm.trans hy, by rw [← p3, ← hp]; exact hy', Nat.le_trans le_ (Nat.add_le_add_left ?_ _)⟩
-    by_cases c : headOf W ns 3 = headOf W ns 0
-    · have : key = who := by unfold keyOf_ at k3 k0; rw [← k3, ← k0, c]
-      rw [ite_eq_left c, ite_eq_left this]; exact Nat.le_refl _
-    · rw [ite_eq_right c]; exact Nat.zero_le _
+    refine ⟨g', y, y', t, En', fun no => by rw [← p2]; exact name fun o => no (l2.own_.1 (by rw [prog] at o; exact o)), b3.symm.trans hy, by rw [← p3, ← hp]; exact hy', lr, b2.symm.trans lr1, ?_⟩
+    have same_key : headOf W ns 3 = headOf W ns 0 ↔ key = who := by
+      constructor
+      · intro c; unfold keyOf_ at k3 k0; rw [← k3, ← k0, c]
+      · intro c
+        rcases hl with ⟨-, rfl⟩ | ⟨ne, -⟩
+        · exact began_again s3 s0
+        · exact absurd c ne
+    rw [prog] at eq
+    have fee : (headOf W ns 3 = headOf W ns 0 ∧ ¬ (Acc.mk m (headOf W ns 2)).own I) ↔
+        (key = who ∧ ¬ (W R).own I) := and_congr same_key (not_congr l2.own_)
+    by_cases charge : key = who ∧ ¬ (W R).own I
+    · rw [ite_eq_left charge]; rw [ite_eq_left (fee.mpr charge)] at eq; exact eq
+    · rw [ite_eq_right charge]; rw [ite_eq_right (mt fee.mp charge)] at eq; exact eq
   obtain ⟨g', m, B, Wm, t, -, r⟩ := one_more b names life st hn ht on host N d (op := Life.opEscape) (v := 1) (s := Life.escape)
     (by decide +kernel) (fun e => absurd e (by decide)) hop (here := s1) iv (Sure.or (escape_sure T Y nb)) (fun j x w e => by
       rcases only e with ⟨-, rfl⟩ | ⟨-, q⟩
@@ -543,11 +653,14 @@ theorem anyone_escapes {out : Assembled} (b : build = .ok out) (names : Names S�
       · exact absurd a ((sys U hU).2 t n'))
     (fun B Wm => by obtain ⟨g', -, -, t, En', -⟩ := run B Wm; exact ⟨g', t, En'⟩) En hm pays le since early bk
   obtain ⟨next, still, stays, P', Bs', rent', _, _, bk', on'⟩ := r.resolve_left id
-  refine ⟨g', m, B, next, still, stays, ⟨P', Bs', rent', bk', on'⟩, ?_⟩
-  obtain ⟨g2, y, y', t2, -, -, hy, hy', le_⟩ := run B Wm
+  obtain ⟨g2, y, y', t2, -, -, hy, hy', lr, lr1, eq⟩ := run B Wm
   obtain ⟨u, hu⟩ := t2.ok
-  obtain rfl := t.one hu
-  exact ⟨y, y', hy, by rw [after_at N sp]; exact hy', le_⟩
+  have sameRun := t.one hu
+  subst g2
+  have paid : (afterOf W ns g' key).hw aLamports = some y' := by rw [after_at N sp]; exact hy'
+  have credit : EscapePaid I R key who W (afterOf W ns g') (392 * perByte rate years) n :=
+    ⟨lr, y, y', lr1, hy, paid, eq⟩
+  exact ⟨g', m, B, next, still, stays, ⟨P', Bs', rent', bk', credit, on'⟩, credit.bound⟩
 end
-#assert_std_axioms anyone_claims anyone_escapes
+#assert_std_axioms Began.input_clash tooth_foreign_claim_memory anyone_claims EscapePaid.bound anyone_escapes tooth_existing_record_cannot_charge tooth_prefunded_record_overcharge
 end SolanaLift.Vault

@@ -1,12 +1,13 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
 import SolanaLift.Whole.Batch
 import SolanaLift.WalletSigns
+import Dsig.Tooth
 
 /-!
-# A Solana wallet on the ledger is debited under a signature of its key
+# The transaction and authority behind a ledger debit
 
 `Agreed.program` says that a run which wrote an account was shown. Where L1 ran the message itself (`Native.carries`), this file says what that has to be for the owner to have agreed (`RunsAsSolana`): the runtime's
-own `executeTxn` and `commit`, of a packet whose signatures were checked, from a bank that has the ledger's accounts. Then a key pair's wallet that has fewer lamports after it was signed for
+own `executeTxn` and `commit`, of a packet whose signatures were checked, from a bank that has the ledger's accounts. For an on-curve wallet that loses lamports we recover its signature or the authority for a seeded address
 (`a_debit_is_signed`, from `WalletSigns.debit_verified`).
 
 `RunsAsSolana` is a premise: what L1's program for claims does is not proved to be that. And a message that an entry of the queue ordered (`Native.ordered`) comes without signatures; who posted the entry signed on
@@ -27,6 +28,7 @@ program is. -/
 structure Transaction {raw : ByteArray} (v : Wire.VerifiedTxn raw) (b next : SlotBank) (a : Admitted) (o : TxnOutcome) : Prop where
   admitted : admitTxn b.toBank v.txn = .ok a
   ran : executeTxn b.toBank v.txn = .ok o
+  success : o.error = none
   committed : b.commit v.txn o = .ok next
   loader : Pubkey.nativeLoader ∉ a.keys
   system : (b.get Pubkey.systemProgram).owner = Pubkey.nativeLoader
@@ -66,16 +68,42 @@ theorem account_lamports {r : Reading} {a : Account} {l : Nat} {t : Option (PanZ
   · cases h
   · cases h; rfl
 
-/-- **Whoever has the Solana account `k` of the ledger signed**, if it is a key pair's wallet. The account is one of Solana's `p`, by its name, and there is a transaction. If `p` was a wallet before it and is a point of
-the curve, as every public key is, the packet has a signature of the message that verifies under `p`; or the run started one of the System program's instructions with a seed, whose base key signed. -/
-def SignedFor (name : Pubkey → Key) (k : Key) : Prop :=
-  ∃ (p : Pubkey) (raw : ByteArray) (v : Wire.VerifiedTxn raw) (b next : SlotBank) (a : Admitted) (o : TxnOutcome), name p = k ∧ Transaction v b next a o ∧ (Wallet (b.get p) → Crypto.Ed25519.isOnCurve p.bytes = true →
-    (∃ (i : Nat) (sig : ByteArray), v.signatures[i]? = some sig ∧ v.txn.staticKeys[i]? = some p ∧ Wire.verifySignature v.message sig p.bytes = true) ∨ BaseSigned v.txn a.keys (record b v.txn a o) p)
+/-- The same write in the action, the carried statement and the two banks
+of a single verified packet. The name of a seeded wallet need not be the
+key of a packet signer. Its base may have been authorized by a program.
+The transaction-to-evidence relation here is the one in `RunsAsSolana`.
+The abstract message type need not itself be a wire format. -/
+def SignedFor (r : Reading) (name : Pubkey → Key) (N : Native M)
+    (s : L2State) (e : Exec (Evident M)) (m : M) (k : Key) (l l' : Nat)
+    (t t' : Option (PanZk.Zkvm.SolanaSquared.Asset × Nat)) (x x' : PanZk.Zkvm.SolanaSquared.Digest) : Prop :=
+  ∃ (tx : Dg) (fee : Word) (items : List EvItem) (slot : Word) (d : Dg) (p : Pubkey) (raw : ByteArray) (v : Wire.VerifiedTxn raw)
+      (b next : SlotBank) (a : Admitted) (o : TxnOutcome),
+    e.evidence = .bytecode (.inl (.tx m)) ∧ N.carries m = some (tx, fee, items) ∧
+    statementOf s e = stOf tx slot fee items ∧
+    get k s.accounts = some (.svm l t x) ∧ (k, .svm l' t' x') ∈ e.writes ∧
+    k = wide d ∧ EvItem.write d (some (.svm l t x)) (.svm l' t' x') ∈ items ∧
+    name p = k ∧ Transaction v b next a o ∧
+    (∀ i old new, EvItem.write i old new ∈ items → ∃ q, name q = wide i ∧
+      (∀ z, old = some z → z = r.account (b.get q)) ∧ new = r.account (next.get q)) ∧
+    PanZk.Zkvm.SolanaSquared.Account.svm l t x = r.account (b.get p) ∧
+    PanZk.Zkvm.SolanaSquared.Account.svm l' t' x' = r.account (next.get p) ∧
+    l = (b.get p).lamports ∧ l' = (next.get p).lamports ∧ (next.get p).lamports < (b.get p).lamports ∧
+    (Wallet (b.get p) → Crypto.Ed25519.isOnCurve p.bytes = true →
+      (∃ (i : Nat) (sig : ByteArray), v.signatures[i]? = some sig ∧ v.txn.staticKeys[i]? = some p ∧
+        Wire.verifySignature v.message sig p.bytes = true) ∨ BaseSigned v.txn a.keys (record b v.txn a o) p)
 
-/-- **A key pair's wallet on the ledger is debited only under a signature**: when an action whose evidence is a message that L1 carried out writes a Solana account that had `l` lamports and then has fewer. -/
+/-- A different old balance cannot be substituted into the same ledger entry. -/
+#tooth tooth_debit_old_balance : ∀ {r : Reading} {name : Pubkey → Key} {s : L2State} {e m k l l' t t' x x' n},
+    get k s.accounts = some (.svm n t x) → n ≠ l → ¬ SignedFor r name N s e m k l l' t t' x x' := by
+  rintro r name s e m k l l' t t' x x' n at_ ne
+    ⟨_, _, _, _, _, _, _, _, _, _, _, _, _, _, _, old, _⟩
+  cases at_.symm.trans old
+  exact ne rfl
+
+/-- Recover the verified transaction behind this particular carried debit. -/
 theorem a_debit_is_signed {r : Reading} {name : Pubkey → Key} (runs : RunsAsSolana r name N) {s s' : L2State} {e : Exec (Evident M)} {m : M} (ev : e.evidence = .bytecode (.inl (.tx m)))
     (h : PanZk.Zkvm.SolanaSquared.apply cfg (everything H Q π N inst) s (.exec e) = some s') {k : Key} {l l' : Nat} {t t' : Option (PanZk.Zkvm.SolanaSquared.Asset × Nat)} {x x' : PanZk.Zkvm.SolanaSquared.Digest}
-    (had : get k s.accounts = some (.svm l t x)) (wrote : (k, .svm l' t' x') ∈ e.writes) (less : l' < l) : SignedFor name k := by
+    (had : get k s.accounts = some (.svm l t x)) (wrote : (k, .svm l' t' x') ∈ e.writes) (less : l' < l) : SignedFor r name N s e m k l l' t t' x x' := by
   classical
   have some_ : e.writes ≠ [] := fun z => by rw [z] at wrote; cases wrote
   have acc := (PanZk.Zkvm.SolanaSquared.clear_some (PanZk.Zkvm.SolanaSquared.exec_clears h).2).2.1.resolve_left some_
@@ -86,8 +114,12 @@ theorem a_debit_is_signed {r : Reading} {name : Pubkey → Key} (runs : RunsAsSo
   obtain ⟨p, named, old, new⟩ := each _ _ _ w
   have l0 := account_lamports (old _ had)
   have l1 := account_lamports new
-  exact ⟨p, raw, v, b, next, a, o, named, T, fun wallet point => debit_verified v T.admitted T.ran T.committed T.loader T.system wallet point (by omega)⟩
+  rw [had] at w
+  have debit : (next.get p).lamports < (b.get p).lamports := by omega
+  exact ⟨tx, fee, items, slot, d, p, raw, v, b, next, a, o, ev, carried, st, had, wrote, rfl, w,
+    named, T, each, old _ had, new, l0, l1, debit, fun wallet point =>
+      debit_verified v T.admitted T.ran T.committed T.loader T.system wallet point debit⟩
 
 end SolanaLift.SolanaSquared.Whole
 
-#assert_std_axioms SolanaLift.SolanaSquared.Whole.write_of SolanaLift.SolanaSquared.Whole.a_debit_is_signed
+#assert_std_axioms SolanaLift.SolanaSquared.Whole.write_of SolanaLift.SolanaSquared.Whole.tooth_debit_old_balance SolanaLift.SolanaSquared.Whole.a_debit_is_signed

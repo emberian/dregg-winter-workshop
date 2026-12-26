@@ -1,12 +1,13 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
 import SolanaLift.Whole.Witness
+import SolanaLift.Whole.Payment
 
 /-!
 # An entry comes back by two transactions, at a slot that its sender knew
 
 `holds_of_life` is of one moment, and says of each transaction by itself that it is taken. Here two follow one another. When a vault was ended by the first, what the statement takes for granted holds of the world after it
 (`Supposed.ended`), so the statement holds there too; and `an_entry_comes_back` draws from it what whoever sent an entry has, if no batch takes it: after the end of its window, the lease and the slots after it, one transaction ends
-the vault and one more pays. Nobody else has to do anything, and nobody can put the slot off.
+the vault and one more pays. The two packets must meet the runtime checks of `Packet.Ready`, including the slot budget. Their committed banks are linked by `RoundTrip`.
 -/
 
 namespace SolanaLift.SolanaSquared.Whole
@@ -29,7 +30,9 @@ variable [DecidableEq E] {s : Setup E ι M}
 theorem Broke.next {t : Nat} {ns : List Passed} {data : List UInt8} {W : World} : Broke s → Broke (s.next t ns data W)
   | .inl b => .inl b
   | .inr (.inl ⟨r, hr, q⟩) => .inr (.inl ⟨r, List.mem_cons_of_mem _ hr, q⟩)
-  | .inr (.inr c) => .inr (.inr c)
+  | .inr (.inr (.inl ⟨c, hc, ⟨r, hr, P, P', took, moved, shown⟩, bad⟩)) =>
+    .inr (.inr (.inl ⟨c, hc, ⟨r, List.mem_cons_of_mem _ hr, P, P', took, moved, shown⟩, bad⟩))
+  | .inr (.inr (.inr x)) => .inr (.inr (.inr x))
 
 /-- **What is taken for granted still is, after the vault was ended**, at any slot at which it can be. The accounts are the same but for the vault's, and that is the same port, frozen. -/
 theorem Supposed.ended (a : Supposed s) (ok : ¬ Broke s) (one : s.runs.length + 1 < 2 ^ 36) (iv : IsVault (s.world s.vault) s.program) :
@@ -74,6 +77,10 @@ theorem Supposed.ended (a : Supposed s) (ok : ¬ Broke s) (one : s.runs.length +
         rcases List.mem_cons.1 hr with rfl | hr
         · exact absurd m (rests Q Q' took)
         · exact (a.shown r hr Q Q' took m).imp Broke.next id
+      indexed := fun r hr Q Q' took m => by
+        rcases List.mem_cons.1 hr with rfl | hr
+        · exact absurd m (rests Q Q' took)
+        · exact a.indexed r hr Q Q' took m
       certified := fun r hr Q Q' took m => by
         rcases List.mem_cons.1 hr with rfl | hr
         · exact absurd m (rests Q Q' took)
@@ -83,6 +90,51 @@ theorem Supposed.ended (a : Supposed s) (ok : ¬ Broke s) (one : s.runs.length +
       votes := a.votes
       signs := a.signs }
 
+/-- A committed withdrawal pays the same amount in the bank as in the
+vault model, including the deduction if it had to create a record. -/
+theorem Packet.Committed.pays {p : Packet} {next : Svm.SlotBank} {W : World} {ns : List Passed}
+    {to : Dg} {n cost : Nat} {sign write : Bool} (c : p.Committed next s.world W ns)
+    (named : Passed.new to sign write ∈ ns) (gets : s.Gets to n cost W) :
+    (p.bank.get (Ran.keyOfDg to)).lamports + n ≤ (next.get (Ran.keyOfDg to)).lamports + cost := by
+  obtain ⟨x, y, h, h', le⟩ := gets
+  obtain ⟨_, _, oldWord, newWord, old, new⟩ := c.balances _ _ _ named
+  cases h.symm.trans oldWord
+  cases h'.symm.trans newWord
+  rwa [← old, ← new]
+
+/-- In the same slot use the exact committed bank. At a later slot the
+account store must still agree and the new slot must match the packet.
+In particular the second packet cannot be run on the pre-freeze accounts. -/
+def FollowsBank (mid b : Svm.SlotBank) : Prop :=
+  b = mid ∨ (mid.slot < b.slot ∧ b.get = mid.get)
+
+/-- Both calls and the intermediate bank. The instruction and fee checks
+are independent of the proof of the two model transitions. -/
+def RoundTrip (s : Setup E ι M) (t u : Nat) (W W' : World) (record to payer : Dg) (n : Nat) : Prop :=
+  let freeze := freezeSlots s.vault
+  let reclaim := reclaimSlots s.vault record to payer
+  ∀ p : Packet, Ran.ShowsW s.world p.bank.get → p.Names s.program freeze freezeData →
+    p.Preflight t → p.Replay s.program freeze freezeData s.world W →
+    ∃ mid, p.Committed mid s.world W freeze ∧
+      ∀ q : Packet, FollowsBank mid q.bank → q.Names s.program reclaim reclaimData →
+        q.OnKeys W reclaim → q.Preflight u → q.Replay s.program reclaim reclaimData W W' →
+        ∃ next, q.Committed next W W' reclaim ∧
+          (mid.get (Ran.keyOfDg to)).lamports + n ≤ (next.get (Ran.keyOfDg to)).lamports
+
+theorem two_packets {t u n : Nat} {W W' : World} {record to payer : Dg}
+    (gets : (s.next t (freezeSlots s.vault) freezeData W).Gets to n 0 W') :
+    RoundTrip s t u W W' record to payer n := by
+  intro p before named h b
+  obtain ⟨mid, committed⟩ := p.realize_replay (p.onKeys before (freezeSlots s.vault)) named h b
+  refine ⟨mid, committed, fun q following named' onKeys h' b' => ?_⟩
+  obtain ⟨next, included⟩ := q.realize_replay onKeys named' h' b'
+  have key : Passed.new to false true ∈ reclaimSlots s.vault record to payer := by
+    exact List.mem_cons_of_mem _ (List.mem_cons_of_mem _ List.mem_cons_self)
+  have paid := included.pays (s := s.next t (freezeSlots s.vault) freezeData W) key gets
+  have same : q.bank.get = mid.get := following.elim (fun e => congrArg Svm.SlotBank.get e) And.right
+  rw [same] at paid
+  exact ⟨next, included, paid⟩
+
 /-- **An entry that no batch took comes back by two transactions that nobody else has to agree to**, from a vault that was opened to end some day. `sent` is the slot that the entry counts from; its sender knew it when it sent, and the
 window, the lease, the slots after it, the key holders' slots `more` and the vault's `first` slot stand in the vault. At any slot `t` past them all, `freezeSlots` ends the vault; at any slot `u` from then on, `reclaimSlots` gives
 the entry's lamports to whom it names. `E` is the address of the entry's record, which is there while no batch took the entry (`an_entry_has_its_record`), and `by_` is who paid for it. Or one of the four things happened that `Broke` says. -/
@@ -91,7 +143,9 @@ theorem an_entry_comes_back (a : Supposed s) (one : s.runs.length + 1 < 2 ^ 36) 
       P.v.inbox ≤ i → P.v.deposits[i]? = some (to, n) → P.sent[i]? = some sent → At s.day s.program s.vault .entry i E → (s.world E).w dKind ≠ some (.ofNat kAccount) → s.PaidBy E dPayer by_ →
       s.Apart to → s.Apart by_ → ∀ t, s.now ≤ t → t < 2 ^ 62 → max (sent + (P.window + more)) first + P.v.lease + P.v.wind < t → s.Fits t (freezeSlots s.vault) freezeData →
       ∃ W, let s' := s.next t (freezeSlots s.vault) freezeData W; Supposed s' ∧ ∀ u, t ≤ u → u < 2 ^ 62 → s'.Fits u (reclaimSlots s.vault E to by_) reclaimData →
-        Broke s' ∨ s'.Does u (reclaimSlots s.vault E to by_) reclaimData (s'.Gets to n 0) := by
+        Broke s' ∨ ∃ W', Life s'.day s'.keccak s'.asked s'.program s'.vaults s'.file
+          (⟨W, W', u, s'.later u, inputOf W s'.program (reclaimSlots s.vault E to by_) reclaimData⟩ :: s'.runs) u W' ∧
+          s'.Gets to n 0 W' ∧ RoundTrip s t u W W' E to by_ n := by
   by_cases ok : Broke s
   · exact .inl ok
   obtain ⟨P, Bs, rent, more, first, bk, opened, waits, nobody_, ends⟩ := a.ended ok one iv
@@ -125,10 +179,12 @@ theorem an_entry_comes_back (a : Supposed s) (one : s.runs.length + 1 < 2 ^ 36) 
     rw [i2, ← is, i1, dg4_congr fun j hj => Option.some.inj ((w2 j hj).symm.trans (w1 j hj)), ← e2, ← e1]
     cases v1.symm.trans v2; rfl
   have b2 : BooksOf s.day s.keccak s.asked s.program W s.vault P2 B2 r2 m2 := b2
-  exact o.entry ((held_frozen b2.held bk'.held).trans (by rw [e])) i to n E by_ (by rw [word_one b2.held.inbox bk'.held.inbox, e]; exact un) here (EntryRec.fresh r3) at_E (by show (W E).w dKind ≠ _; rw [wE]; exact kind)
+  obtain ⟨W', life, paid'⟩ := o.entry ((held_frozen b2.held bk'.held).trans (by rw [e])) i to n E by_ (by rw [word_one b2.held.inbox bk'.held.inbox, e]; exact un) here (EntryRec.fresh r3) at_E (by show (W E).w dKind ≠ _; rw [wE]; exact kind)
     (by obtain ⟨y, h1, h2⟩ := paid; exact ⟨y, fun j hj => by show (W E).w _ = _; rw [wE]; exact h1 j hj, h2⟩) to_ from_ fits'
+  exact ⟨W', life, paid', two_packets paid'⟩
 end
 
+#assert_std_axioms Packet.Committed.pays two_packets
 end SolanaLift.SolanaSquared.Whole
 
 #assert_std_axioms SolanaLift.SolanaSquared.Whole.Supposed.ended SolanaLift.SolanaSquared.Whole.an_entry_comes_back

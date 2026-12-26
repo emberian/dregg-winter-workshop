@@ -2,6 +2,7 @@
 import SolanaLift.Whole.Statement
 import SolanaLift.Whole.MultiProof
 import SolanaLift.LastProof.MachineCalls
+import SolanaLift.LastProof.Machine
 
 /-!
 # Accounting for ledger movements with completed multi-call checks
@@ -39,8 +40,8 @@ theorem Setup.WithReceipts.proved (h : s.WithReceipts) :
   rcases h.shown r hr P P' took moved with b | ⟨c, mem, shown⟩
   · exact .inl b
   rcases shown_proved (π := s.perm) shown with u | b | p
-  · exact .inl (.inr (.inr (.inl ⟨c, mem, .inl u⟩)))
-  · exact .inl (.inr (.inr (.inl ⟨c, mem, .inr b⟩)))
+  · exact .inl (.inr (.inr (.inl ⟨c, mem, ⟨r, hr, P, P', took, moved, shown⟩, .inl u⟩)))
+  · exact .inl (.inr (.inr (.inl ⟨c, mem, ⟨r, hr, P, P', took, moved, shown⟩, .inr b⟩)))
   · exact .inr p
 
 section
@@ -51,7 +52,7 @@ open PanZk.Zkvm.LastProofSteps (colsOf)
 set_option linter.constructorNameAsVariable false
 
 /-- Starting at successful machine runs, use the exact cap, proof input
-and final account for this check. The step contracts for queries, memory
+and final account for this check. The verifier supplies its query contracts. Memory
 definedness, interpretation of the opening and the identification of
 the committed table remain explicit. -/
 theorem taken_of_calls {P : Type} {R : Room Ext} {c : Check Ext P} {p : Plan}
@@ -61,8 +62,6 @@ theorem taken_of_calls {P : Type} {R : Room Ext} {c : Check Ext P} {p : Plan}
     (runs : MachineCalls.Recorded image calls I state base)
     (size : p.k = R.circuit.k) (cols : p.cols = colsOf R.circuit)
     (bounds : ∀ D U, p.cols = some (D, U) → D + 64 ≤ 2 ^ p.k ∧ U + 64 ≤ 2 ^ p.k)
-    (queries : QueryContracts (envOf p (Cap.capBytes p R.circuit R.hashing) false)
-      (verifier p (Cap.capBytes p R.circuit R.hashing)).functions)
     (known : KnownInputs p (Cap.capBytes p R.circuit R.hashing) I)
     (statement : c.stmt = (copiedStatement state base).take 32)
     (padding : ∀ j, 32 ≤ j → j < statementWords → SolanaLift.Asm.get64 state (base + adr (saidAt + 8 * j)) = 0)
@@ -76,7 +75,7 @@ theorem taken_of_calls {P : Type} {R : Room Ext} {c : Check Ext P} {p : Plan}
     (good : ¬ view.Hit) :
     calls.length = p.cuts.length + 1 ∧ SolanaLift.Asm.get64 state base = 2 ∧ c.Taken R := by
   let e : MultiEvidence R c p I state base :=
-    ⟨⟨size, cols, bounds, runs.receipt, queries, known, statement, padding, challenges, messages, view⟩,
+    ⟨⟨size, cols, bounds, runs.receipt, verifier_queries p (Cap.capBytes p R.circuit R.hashing), known, statement, padding, challenges, messages, view⟩,
       binding, cells⟩
   exact ⟨runs.count, runs.checked.1, e.result.resolve_right good⟩
 
