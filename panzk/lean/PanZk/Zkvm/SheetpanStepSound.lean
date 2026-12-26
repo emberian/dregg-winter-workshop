@@ -1,6 +1,7 @@
 import Dsig.Spine.SheetpanIvcBridge
 import Dsig.Spine.SheetpanReceiptSlabEmit
 import Dsig.Compiler.SlabPiopSound
+import Dsig.Compiler.DeployedSlabSound
 import PanZk.Zkvm.StraightlineIvcReduction
 import Dsig.Tactics.StdAxioms
 
@@ -26,17 +27,20 @@ there.
    `CWYZ26` hypothesis is the single-member restriction of the list form
    `Dsig.Spine.sheetpan_binPcs_pow_opening_sound`.
 3. **The receipt step (`ReceiptStepRel`, `receiptStepOk`, `StepLinkage`, `stepSat_of_linkage`,
-   `receipt_hslab`)**: a step is `ReceiptStepRel B prev next`: some `B` receipts, for some asset
-   and anchor era, satisfy `ReceiptStepOk` from `prev` to `next` (strict nullifier ascent, one
-   asset, the era bound, exact running conservation in the chain state's `net`, all eleven
-   receipt fields bound into the digest). The word trace of a step is `slabTrace P wTable`, the
-   words the lowering plan `P` reads off the committed bit table. `receipt_hslab` derives that,
-   when the step's `BinPcs` claims hold, this trace satisfies `sheetpanReceiptBatchCircuit B`
-   (`slabSpine_sound` with `sheetpanReceiptBatchCircuit_wf`), from three hypotheses the caller
-   supplies: `hP : P.Lowers` (`SlabPlan` is a hand model of the Rust loader's output),
-   `ReceiptClaimsSplit` and `ReceiptCoprocessorsSound` (their docstrings say why neither is
-   proved here). `ScopedSheetpan.receipt_contract` adds the recursion linkage and gives the
-   fixed-log contract. Not covered: that the object step proof named by a receipt's
+   `receipt_hslab_or_copBad`, `receipt_copBad_count_le`)**: a step is `ReceiptStepRel B prev next`:
+   some `B` receipts, for some asset and anchor era, satisfy `ReceiptStepOk` from `prev` to `next`
+   (strict nullifier ascent, one asset, the era bound, exact running conservation in the chain
+   state's `net`, all eleven receipt fields bound into the digest). The word trace of a step is
+   `slabTrace P wTable`, the words the lowering plan `P` reads off the committed bit table.
+   `receipt_hslab_or_copBad` derives from `Dsig.Compiler.DeployedSlabSound.slabCop_relation_sat`
+   (with `sheetpanReceiptBatchCircuit_wf`) that when the four slab coprocessors (`WordAndZkCo`,
+   `IntMulZkCo`, `SelfShoutZkCo`, `WiringZk`) accept at coin `u` and their output claims hold on
+   the tiled views of `wTable`, either the trace satisfies `sheetpanReceiptBatchCircuit B` or the
+   coprocessor sum-check bad event `ReceiptCopBad` occurred at `u`. `receipt_copBad_count_le`
+   bounds `ReceiptCopBad` over `cop.coins` by `slabErr / 2^320` directly from
+   `DeployedSlabSound.slabCop_sound`. `ScopedSheetpan.receipt_contract` puts `ReceiptCopBad` into
+   `ScopedSheetpan.Bad` and `ScopedSheetpan.unreachable_accept_bound` bounds it alongside the
+   `BinPcs` and random-oracle errors. Not covered: that the object step proof named by a receipt's
    `stepProofTag` verifies under its `vkDigest`; the receipt circuit only binds that commitment.
 -/
 
@@ -284,45 +288,153 @@ def ReceiptClaimsSplit (B : Nat) (P : SlabPlan)
       ∀ cl ∈ allClaims (receiptCoprocessors B P (pcsOf vk g cur h root) (claimsOf vk g cur h root)),
         cl ∈ (pcsOf vk g cur h root).claims
 
-/-- `hco`: for each of the four coprocessors of a step, its own claims being true of the
-committed table give its relation.
+/-- Pure data parameters of the four `DeployedSlabSound` coprocessors (`WordAndZkCo`, `IntMulZkCo`,
+`SelfShoutZkCo`, `WiringZk`) and their segment tiling for a receipt step. -/
+structure ReceiptCopData where
+  nW : Nat
+  kW : Nat
+  sW : Nat
+  PrW : Dsig.Spine.IntMulSound.Strat BinExt320
+  nM : Nat
+  sM : Nat
+  sK : Nat
+  basis : Nat → BinExt320
+  PrM : Dsig.Spine.IntMulSound.Strat BinExt320
+  lnOf : Nat → Nat
+  sAOf : Nat → Nat
+  sQOf : Nat → Nat
+  PrS : Nat → Dsig.Spine.IntMulSound.Strat BinExt320
+  bI : Nat
+  kI : Nat
+  sI : Nat
+  Pw : List BinExt320 → List BinExt320 → UniPoly BinExt320
+  ew : List BinExt320 → List BinExt320 → BinExt320
+  segs : Nat → List (Dsig.Spine.Tiling.Piece × List Bool)
 
-Discharged by: the caller, per execution. A coprocessor's claims are the evaluation claims its
-sum-check verifier (WordAnd, IntMul, SelfShout, Wiring) reduces to at random points, so their
-truth gives the relation only outside that sum-check's bad event: proved, this is a bound over
-the verifier's coins (the shape of `Dsig.Compiler.SlabPiopSound.slab_unsat_opening_bound`), not
-an implication at every coin. The per-coprocessor sum-check soundness lemmas are not assembled
-into `Coprocessor` relations anywhere in the Lean, so this stays a hypothesis. -/
-def ReceiptCoprocessorsSound (B : Nat) (P : SlabPlan)
-    (pcsOf : D → ReceiptChainState → ReceiptChainState → Nat → D → SheetpanPcsBundle)
-    (claimsOf : D → ReceiptChainState → ReceiptChainState → Nat → D → SlabStepClaims) : Prop :=
-  ∀ (vk : D) (g cur : ReceiptChainState) (h : Nat) (root : D),
-    ∀ co ∈ receiptCoprocessors B P (pcsOf vk g cur h root) (claimsOf vk g cur h root),
-      (∀ cl ∈ co.claims, cl.Holds (committedBitTable (pcsOf vk g cur h root).wTable)) →
-        co.relation
+/-- The assembled four-coprocessor coin verifier for `sheetpanReceiptBatchCircuit B`. -/
+noncomputable def ReceiptCopData.cop (d : ReceiptCopData) (B : Nat) (P : SlabPlan)
+    (pubIo : List (BitVec 64)) :=
+  Dsig.Compiler.DeployedSlabSound.slabCop BinExt320.elems (sheetpanReceiptBatchCircuit B) P pubIo
+    d.nW d.kW d.sW d.PrW d.nM d.sM d.sK d.basis d.PrM d.lnOf d.sAOf d.sQOf d.PrS d.bI d.kI d.sI
+    d.Pw d.ew
 
-/-- **Claims on the committed table give a satisfying trace of the receipt circuit.** From the
-soundness of the lowering (`slabSpine_sound`) and the well-formedness of the circuit.
+/-- Total coprocessor sum-check soundness error numerator (`slabErr`) for `sheetpanReceiptBatchCircuit B`. -/
+def ReceiptCopData.err (d : ReceiptCopData) (B : Nat) (P : SlabPlan) : Nat :=
+  Dsig.Compiler.DeployedSlabSound.slabErr (sheetpanReceiptBatchCircuit B) P
+    d.nW d.kW d.nM d.lnOf d.bI d.kI
 
-Hypotheses: `hP` (`SlabPlan.Lowers`): `SlabPlan` is a hand model of the Rust `SLBC` loader's
-output, so the caller supplies it; `hsplit` and `hco`: see `ReceiptClaimsSplit` and
-`ReceiptCoprocessorsSound`; `hall`: the step's `BinPcs` claims hold, which is the non-bad branch
-of `ScopedSheetpan.Bad`. -/
-theorem receipt_hslab (B : Nat) (P : SlabPlan) (hP : P.Lowers (sheetpanReceiptBatchCircuit B))
-    (pcsOf : D → ReceiptChainState → ReceiptChainState → Nat → D → SheetpanPcsBundle)
-    (claimsOf : D → ReceiptChainState → ReceiptChainState → Nat → D → SlabStepClaims)
-    (hsplit : ReceiptClaimsSplit B P pcsOf claimsOf)
-    (hco : ReceiptCoprocessorsSound B P pcsOf claimsOf)
-    (vk : D) (g cur : ReceiptChainState) (h : Nat) (root : D)
-    (hall : ∀ cl ∈ (pcsOf vk g cur h root).claims,
-      cl.Holds (committedBitTable (pcsOf vk g cur h root).wTable)) :
-    (sheetpanReceiptBatchCircuit B).Sat (claimsOf vk g cur h root).pubIo
-      (slabTrace P (pcsOf vk g cur h root).wTable) :=
-  slabSpine_sound (sheetpanReceiptBatchCircuit B) (sheetpanReceiptBatchCircuit_wf B) P hP
-    (claimsOf vk g cur h root).pubIo (hsplit vk g cur h root).1 (pcsOf vk g cur h root).wTable
-    (claimsOf vk g cur h root).wordClaims (claimsOf vk g cur h root).mulClaims
-    (claimsOf vk g cur h root).shoutClaims (claimsOf vk g cur h root).wiringClaims
-    (hco vk g cur h root) (fun cl hcl => hall cl ((hsplit vk g cur h root).2 cl hcl))
+/-- Decidable check that the four coprocessor receivers accept at coin `u` and their output claims
+hold on `tiledViews d.segs wTable`. -/
+noncomputable def receiptCopAcceptsTrue (d : ReceiptCopData) (B : Nat) (P : SlabPlan)
+    (pubIo : List (BitVec 64)) (wTable : Nat → GF2_64)
+    (u : Dsig.Compiler.DeployedSlabSound.SlabCoin) : Bool :=
+  let cop := d.cop B P pubIo
+  cop.accepts u &&
+    Dsig.Spine.DeployedSpineSound.segTrue
+      (Dsig.Spine.DeployedSpineSound.tiledViews d.segs wTable) (cop.claims u)
+
+/-- **Coprocessor sum-check bad event at coin `u`**: the four coprocessor receivers accept `u` and
+their output claims hold on the committed table's tiled views, yet the combined coprocessor
+relation fails. Bounded over `cop.coins` by `d.err B P / 2^320` (`receipt_copBad_count_le`). -/
+def ReceiptCopBad (d : ReceiptCopData) (B : Nat) (P : SlabPlan) (pubIo : List (BitVec 64))
+    (wTable : Nat → GF2_64) (u : Dsig.Compiler.DeployedSlabSound.SlabCoin) : Prop :=
+  receiptCopAcceptsTrue d B P pubIo wTable u = true ∧
+    ¬ (d.cop B P pubIo).relation (Dsig.Spine.DeployedSpineSound.tiledViews d.segs wTable)
+
+/-- **Coprocessor bad-event coin bound (`receipt_copBad_count_le`):**
+whenever the combined coprocessor relation fails on `tiledViews d.segs wTable`, the fraction of
+coprocessor coins `u ∈ (d.cop B P pubIo).coins` on which the four receivers accept with true
+output claims is at most `d.err B P / 2^320` (`DeployedSlabSound.slabCop_sound`). -/
+theorem receipt_copBad_count_le (B : Nat) (P : SlabPlan)
+    (hP : P.Lowers (sheetpanReceiptBatchCircuit B))
+    (pubIo : List (BitVec 64)) (d : ReceiptCopData)
+    (htermsW : Dsig.Compiler.SlabWordAndCop.TermsIn d.kW
+      (Dsig.Compiler.SlabWordAndCop.andRowsOf (sheetpanReceiptBatchCircuit B) P))
+    (hcountM : P.mulSlots.length ≤ 2 ^ d.nM)
+    (hwlen : (Dsig.Compiler.DeployedSlabSound.wiringE (sheetpanReceiptBatchCircuit B) P pubIo :
+      List (Dsig.Spine.Wiring.Constraint BinExt320)).length ≤ 2 ^ d.bI)
+    (hwin : ∀ k ∈ (Dsig.Compiler.DeployedSlabSound.wiringE (sheetpanReceiptBatchCircuit B) P pubIo :
+      List (Dsig.Spine.Wiring.Constraint BinExt320)), k.InBounds (2 ^ d.kI))
+    (wTable : Nat → GF2_64)
+    (hfail : ¬ (d.cop B P pubIo).relation (Dsig.Spine.DeployedSpineSound.tiledViews d.segs wTable)) :
+    ((d.cop B P pubIo).coins.filter (receiptCopAcceptsTrue d B P pubIo wTable)).length * 2 ^ 320 ≤
+      d.err B P * (d.cop B P pubIo).coins.length := by
+  have hsound := Dsig.Compiler.DeployedSlabSound.slabCop_sound BinExt320.elems BinExt320.nodup_elems
+    (sheetpanReceiptBatchCircuit B) P hP pubIo d.nW d.kW d.sW d.PrW htermsW d.nM d.sM d.sK
+    d.basis d.PrM hcountM d.lnOf d.sAOf d.sQOf d.PrS d.bI d.kI d.sI d.Pw d.ew hwlen hwin
+  have hbound := hsound (Dsig.Spine.DeployedSpineSound.tiledViews d.segs wTable) hfail
+  rw [BinExt320.length_elems] at hbound
+  exact hbound
+
+/-- **Accepted coprocessor checks give either `ReceiptCopBad` or a satisfying receipt trace
+(`receipt_hslab_or_copBad`):** replaces any deterministic `∀ coin` coprocessor soundness premise
+with the exact coin-level bad event `ReceiptCopBad`, using `DeployedSlabSound.slabCop_relation_sat`
+and `sheetpanReceiptBatchCircuit_wf`. -/
+theorem receipt_hslab_or_copBad (B : Nat) (P : SlabPlan)
+    (hP : P.Lowers (sheetpanReceiptBatchCircuit B))
+    (pubIo : List (BitVec 64)) (hlen : pubIo.length = 26) (d : ReceiptCopData)
+    (hrowsW : (Dsig.Compiler.SlabWordAndCop.andRowsOf (sheetpanReceiptBatchCircuit B) P).length * 64 ≤
+      2 ^ d.nW)
+    (htermsW : Dsig.Compiler.SlabWordAndCop.TermsIn d.kW
+      (Dsig.Compiler.SlabWordAndCop.andRowsOf (sheetpanReceiptBatchCircuit B) P))
+    (hcountM : P.mulSlots.length ≤ 2 ^ d.nM)
+    (hnQ : ∀ col, col < P.columns.length →
+      Dsig.Compiler.SlabShoutCop.colQueries P col ≤ 2 ^ d.lnOf col)
+    (hwin : ∀ k ∈ (Dsig.Compiler.DeployedSlabSound.wiringE (sheetpanReceiptBatchCircuit B) P pubIo :
+      List (Dsig.Spine.Wiring.Constraint BinExt320)), k.InBounds (2 ^ d.kI))
+    (wTable : Nat → GF2_64)
+    (hlayW : ∀ idx β, β < 64 → 64 * idx + 64 ≤ 2 ^ d.kW →
+      Dsig.Spine.DeployedSpineSound.segTab d.kW
+        (Dsig.Spine.DeployedSpineSound.tiledViews d.segs wTable d.sW) (64 * idx + β) =
+        Dsig.Piop.Twist.bitVal (tableBit wTable (P.wordPos idx β)))
+    (mulBit maskBit : Nat → Bool)
+    (hsegM : ∀ y, y < 2 ^ (6 + (Dsig.Compiler.SlabIntMulCop.slotPlan P.mulSlots.length d.nM).m) →
+      Dsig.Spine.DeployedSpineSound.segTab
+        (6 + (Dsig.Compiler.SlabIntMulCop.slotPlan P.mulSlots.length d.nM).m)
+        (Dsig.Spine.DeployedSpineSound.tiledViews d.segs wTable d.sM) y =
+        Dsig.Piop.Twist.bitVal (mulBit y))
+    (hmaskM : ∀ y, y < 2 ^ (6 + (Dsig.Compiler.SlabIntMulCop.slotPlan P.mulSlots.length d.nM).mm) →
+      Dsig.Spine.DeployedSpineSound.segTab
+        (6 + (Dsig.Compiler.SlabIntMulCop.slotPlan P.mulSlots.length d.nM).mm)
+        (Dsig.Spine.DeployedSpineSound.tiledViews d.segs wTable d.sK) y =
+        Dsig.Piop.Twist.bitVal (maskBit y))
+    (hposM : ∀ x, x < P.mulSlots.length → ∀ ρ, ρ < 3 →
+      ∀ b, b < Dsig.Compiler.SlabIntMulCop.slotBits ρ →
+        mulBit (64 * (16 * x + Dsig.Compiler.SlabIntMulCop.slotOff ρ + b / 64) + b % 64) =
+          tableBit wTable (P.mulPos x ρ b))
+    (harena : ∀ col, col < P.columns.length →
+      ∀ k b, k < 2 ^ Dsig.Compiler.SlabShoutCop.colBits (sheetpanReceiptBatchCircuit B) P col → b < 64 →
+        Dsig.Spine.DeployedSpineSound.segTab
+          (6 + Dsig.Compiler.SlabShoutCop.colBits (sheetpanReceiptBatchCircuit B) P col)
+          (Dsig.Spine.DeployedSpineSound.tiledViews d.segs wTable (d.sAOf col)) (b + 64 * k) =
+          Dsig.Piop.Twist.bitVal (tableBit wTable (P.arenaPos col k b)))
+    (hval : ∀ col, col < P.columns.length →
+      ∀ q b, q < Dsig.Compiler.SlabShoutCop.colQueries P col → b < 64 →
+        Dsig.Spine.DeployedSpineSound.segTab (7 + d.lnOf col)
+          (Dsig.Spine.DeployedSpineSound.tiledViews d.segs wTable (d.sQOf col)) (128 * q + b) =
+          Dsig.Piop.Twist.bitVal (tableBit wTable (P.valPos col q b)))
+    (haddr : ∀ col, col < P.columns.length →
+      ∀ q a, q < Dsig.Compiler.SlabShoutCop.colQueries P col →
+        a < Dsig.Compiler.SlabShoutCop.colBits (sheetpanReceiptBatchCircuit B) P col →
+        Dsig.Spine.DeployedSpineSound.segTab (7 + d.lnOf col)
+          (Dsig.Spine.DeployedSpineSound.tiledViews d.segs wTable (d.sQOf col)) (128 * q + 64 + a) =
+          Dsig.Piop.Twist.bitVal (tableBit wTable (P.addrPos col q a)))
+    (hlayI : ∀ q, q < 2 ^ d.kI →
+      Dsig.Spine.DeployedSpineSound.segTab d.kI
+        (Dsig.Spine.DeployedSpineSound.tiledViews d.segs wTable d.sI) q =
+        Dsig.Piop.Twist.bitVal (tableBit wTable q))
+    (u : Dsig.Compiler.DeployedSlabSound.SlabCoin)
+    (hacc : receiptCopAcceptsTrue d B P pubIo wTable u = true) :
+    ReceiptCopBad d B P pubIo wTable u ∨
+      (sheetpanReceiptBatchCircuit B).Sat pubIo (slabTrace P wTable) := by
+  by_cases hrel : (d.cop B P pubIo).relation (Dsig.Spine.DeployedSpineSound.tiledViews d.segs wTable)
+  · exact Or.inr (Dsig.Compiler.DeployedSlabSound.slabCop_relation_sat BinExt320.elems
+      (sheetpanReceiptBatchCircuit B) (sheetpanReceiptBatchCircuit_wf B) P hP pubIo hlen
+      d.nW d.kW d.sW d.PrW hrowsW htermsW d.nM d.sM d.sK d.basis d.PrM hcountM
+      d.lnOf d.sAOf d.sQOf d.PrS hnQ d.bI d.kI d.sI d.Pw d.ew hwin wTable
+      (Dsig.Spine.DeployedSpineSound.tiledViews d.segs wTable)
+      hlayW mulBit maskBit hsegM hmaskM hposM harena hval haddr hlayI hrel)
+  · exact Or.inl ⟨hacc, hrel⟩
 
 end ReceiptStep
 
@@ -338,7 +450,9 @@ section AxiomAudit
 
 #assert_std_axioms stepSat_of_linkage
 
-#assert_std_axioms receipt_hslab
+#assert_std_axioms receipt_copBad_count_le
+
+#assert_std_axioms receipt_hslab_or_copBad
 
 end AxiomAudit
 

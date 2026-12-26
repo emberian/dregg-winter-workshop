@@ -319,8 +319,8 @@ premise never established	PanZk.Zkvm.SbpfSparseSound.EntryCell	run: what entryCe
 premise never established	PanZk.Zkvm.SbpfSysvarRecord.AnswersRent	run: the call record answers the rent sysvar
 premise never established	PanZk.Zkvm.SbpfWordSem.CollisionIn	trust: located collision among the compressed inputs
 premise never established	PanZk.Zkvm.ScopedSheetpan.Accepts	run: the PoW-gated step verifier accepts the bundle
-premise never established	PanZk.Zkvm.ScopedSheetpan.Contract	trust: from receipt_contract over ReceiptLowering, so inherits its coprocessors field (suspect)
-premise never established	PanZk.Zkvm.ScopedSheetpan.ReceiptLowering	trust: hand-modelled SLBC plan, non-Lean recursive verifier; carries ReceiptCoprocessorsSound (suspect)
+premise never established	PanZk.Zkvm.ScopedSheetpan.Contract	run: fixed-log contract off BinPcs and coprocessor bad events; produced by receipt_contract over ReceiptLowering
+premise never established	PanZk.Zkvm.ScopedSheetpan.ReceiptLowering	run: hand-modelled SLBC plan, segment layout, and non-Lean recursive verifier linkage (coprocessor error bounded via ReceiptCopBad)
 premise never established	PanZk.Zkvm.SemVmField192.FieldSat192	run
 premise never established	PanZk.Zkvm.SemVmLinks.AlignedOk	run: an aligned sponge port holds its companion in every lane
 premise never established	PanZk.Zkvm.SemVmLinks.WfSt	to prove: every emitted effect has its links' widths; kept by emission
@@ -336,7 +336,6 @@ premise never established	PanZk.Zkvm.SemVmTabBatch.KnownTag	run: decidable tag i
 premise never established	PanZk.Zkvm.ShaOrder.ListBelow	size: every word below the bound
 premise never established	PanZk.Zkvm.SheetpanStepSound.LogConsistentWithXof	run: each logged answer is the XOF of its framed query
 premise never established	PanZk.Zkvm.SheetpanStepSound.ReceiptClaimsSplit	run: how the Rust step verifier assembles its BinPcs claims; no Lean model
-premise never established	PanZk.Zkvm.SheetpanStepSound.ReceiptCoprocessorsSound	trust: sum-check claims imply each relation at every coin (suspect)
 premise never established	PanZk.Zkvm.SheetpanStepSound.SheetpanPcsBundle.WellFormed	trust: CWYZ26 fold soundness at the bundle up to the caller's Merkle event; sizes
 premise never established	PanZk.Zkvm.SheetpanStepSound.StepLinkage	run: pinned key, current state, genesis or accepted parent
 premise never established	PanZk.Zkvm.ShieldedPublicLiquidity.ClearHashed	run: the clearing's trace hashed its notes
