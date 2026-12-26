@@ -1,6 +1,7 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
 import Dsig.Crypto.WhirRbr
 import Dsig.Tactics.StdAxioms
+import Dsig.Tooth
 
 /-!
 # `Dsig.Crypto.WhirProtocolSound` — the WHIR protocol's round-by-round error is the calculator's
@@ -21,13 +22,15 @@ those counts with the terms `Dsig.ConcreteSecurity.Whir.termsWith` charges, phas
   uninterpreted `Unmodelled.rbr`, proved of the protocol, with and without proof of work.
 * `whir_rbr_checked`: for a schedule that passes `check`, every phase's count times `2^264` is at
   most its number of challenges. `protocolRbr`, the largest of the phases' fractions, is at most
-  `budget (kBound s)` (`protocolRbr_le_budget`), and when `Unmodelled.rbr s` is the protocol's error
-  the levels `2^-128` (QROM) and `2^-200` (classical) follow from the envelope hypotheses alone
-  (`protocol_qrom_le`, `protocol_rom_le`).
+  `budget (kBound s)` (`protocolRbr_le_budget`).
+* `protocol_qrom_le` bounds the frequency of false acceptance or hash failure in a measured
+  experiment. It uses the explicit external transform hypothesis on hash failures and state
+  transitions. `protocol_qrom_envelope_le` and `protocol_rom_le` are separate accounting
+  corollaries for external error functions dominated as specified.
 * `anOf s rs`: the analysis the calculator's parameters name (agreement above `theta n`, list size
   `list`, at most `err* |E|` excluded challenges); `fits_anOf`.
 
-What remains assumed is `Prox`'s statements about Reed–Solomon codes: a list bound per round
+The round-by-round analysis assumes `Prox`'s statements about Reed–Solomon codes: a list bound per round
 (`ListBound`), a bound on the challenges without mutual agreement of two words per folded code
 (`LineMcaBound`), and for the zero-knowledge mask the pair list bound and the mask line's bound.
 -/
@@ -483,10 +486,144 @@ theorem protocolRbr_le_264 (S : List F) (hS : S.length = fieldE) (s : Schedule) 
     protocolRbr S P an ≤ Frac.twoNeg 264 :=
   Frac.le_trans (protocolRbr_le_budget S hS s hc P an hX hL hF) (checked_of_check hc).budget264
 
-/-- **QROM level from the protocol.** When the round-by-round error `U.rbr s` that the envelope
-hypothesis reads is the protocol's, a checked schedule's compiled argument has soundness error at
-most `2^-128` against `2^64` quantum random-oracle queries, under `CDHZ25_QromEnvelope` alone. -/
-theorem protocol_qrom_le (U : Unmodelled) (hQ : CDHZ25_QromEnvelope U) (S : List F) (hS : S.length = fieldE)
+/-! ## Interpreting the transform on verifier executions -/
+
+/-- A finite experiment after measurement. Repeated outcomes retain their multiplicity.
+The transcript contains actual messages and challenge values. The compilation layer
+specifies what counts as a hash failure for those outcomes. -/
+structure MeasuredRuns (F Ω : Type) where
+  outcomes : List Ω
+  positive : 0 < outcomes.length
+  queries : Ω → Nat
+  statement : Ω → Stmt F
+  transcript : Ω → List (Msg F × Coin F)
+  broken : Ω → Prop
+
+variable {Ω : Type}
+
+open Classical in
+noncomputable def MeasuredRuns.frequency (E : MeasuredRuns F Ω) (event : Ω → Prop) : Frac :=
+  ⟨E.outcomes.countP (fun ω => decide (event ω)), E.outcomes.length, E.positive⟩
+
+theorem MeasuredRuns.frequency_mono (E : MeasuredRuns F Ω) {A B : Ω → Prop}
+    (h : ∀ ω ∈ E.outcomes, A ω → B ω) : E.frequency A ≤ E.frequency B := by
+  classical
+  rw [Frac.le_def]
+  exact Nat.mul_le_mul_right _ (List.countP_mono_left fun ω hω ha =>
+    decide_eq_true (h ω hω (of_decide_eq_true ha)))
+
+/-- Each phase gets exactly one message and an actual member of its challenge space. -/
+def LegalDraws (S : List F) (P : Params F) : List Phase → List (Msg F × Coin F) → Prop
+  | [], [] => True
+  | ph :: phs, (_, c) :: tr => c ∈ chal S P ph ∧ LegalDraws S P phs tr
+  | _, _ => False
+
+/-- No index can use the out-of-range default of `coinAt`. -/
+def InRange (S : List F) (P : Params F) : List Phase → List (Msg F × Nat) → Prop
+  | [], [] => True
+  | ph :: phs, (_, i) :: tr => i < (chal S P ph).length ∧ InRange S P phs tr
+  | _, _ => False
+
+omit [DecidableEq F] in
+theorem number_draws (S : List F) (P : Params F) :
+    ∀ phs tr, LegalDraws S P phs tr →
+      ∃ numbered, InRange S P phs numbered ∧ numbered.length = phs.length ∧
+        decode S P phs numbered = tr
+  | [], [], _ => ⟨[], trivial, rfl, rfl⟩
+  | [], _ :: _, h => False.elim h
+  | _ :: _, [], h => False.elim h
+  | ph :: phs, (m, c) :: tr, h => by
+    obtain ⟨hc, htr⟩ := h
+    obtain ⟨i, hi, he⟩ := List.mem_iff_getElem.mp hc
+    obtain ⟨ns, hn, hl, hd⟩ := number_draws S P phs tr htr
+    refine ⟨(m, i) :: ns, ⟨hi, hn⟩, congrArg Nat.succ hl, ?_⟩
+    rw [decode, hd, coinAt, List.getD_eq_getElem?_getD, List.getElem?_eq_getElem hi, he]
+    rfl
+
+/-- A change from a dead prefix to a live one along the given transcript. -/
+def HasFlip {α : Type} (live : List α → Prop) (tr : List α) : Prop :=
+  ∃ pre m post, tr = pre ++ m :: post ∧ ¬ live pre ∧ live (pre ++ [m])
+
+theorem hasFlip_of_live {α : Type} (live : List α → Prop) (tr : List α)
+    (start : ¬ live []) (finish : live tr) : HasFlip live tr := by
+  have aux : ∀ (post pre : List α), ¬ live pre → live (pre ++ post) → HasFlip live (pre ++ post) := by
+    intro post
+    induction post with
+    | nil => intro pre h₁ h₂; exact absurd (by simpa using h₂) h₁
+    | cons m post ih =>
+      intro pre h₁ h₂
+      by_cases h : live (pre ++ [m])
+      · exact ⟨pre, m, post, rfl, h₁, h⟩
+      · simpa using ih (pre ++ [m]) h (by simpa using h₂)
+  exact aux tr [] start finish
+
+/-- This event inspects hash failures and state transitions, without an
+acceptance test or an error function supplied by the caller. -/
+def MeasuredRuns.flipOrCollision (E : MeasuredRuns F Ω) (S : List F) (P : Params F) (an : Ana)
+    (live : Stmt F → List (Msg F × Nat) → Prop) (ω : Ω) : Prop :=
+  ¬ InLang P an (E.statement ω) ∧ (E.broken ω ∨
+    ∃ ns, InRange S P (script P) ns ∧ decode S P (script P) ns = E.transcript ω ∧
+      HasFlip (live (E.statement ω)) ns)
+
+/-- External QROM transform hypothesis for this measured experiment. For every
+round-by-round state function, bound the fraction of outcomes hitting a flip
+or a hash failure by the CDHZ25 envelope at its per-round error bound.
+Quantum query analysis and the distribution of measured outputs remain external. -/
+def QromTransform (E : MeasuredRuns F Ω) (S : List F) (s : Schedule) (P : Params F) (an : Ana) : Prop :=
+  ∀ logT, 24 ≤ logT → (∀ ω ∈ E.outcomes, E.queries ω ≤ 2 ^ logT) → sideOk s = true →
+    ∀ (hpos : ∀ ph ∈ script P, 0 < (chal S P ph).length)
+      (sf : RbrStateFunction (whirIop S P an hpos)) (eps : Frac),
+      (∀ r, AtMost (sf.badCard r) ((whirIop S P an hpos).challengeCard r) eps) →
+      E.frequency (E.flipOrCollision S P an sf.Live) ≤ qromEnvelope logT (challengeRounds s) eps
+
+/-- The observed event that the protocol accepts a false statement or that
+a hash failure is named for that statement. -/
+def MeasuredRuns.falseAcceptOrCollision (E : MeasuredRuns F Ω) (P : Params F) (an : Ana) (ω : Ω) : Prop :=
+  ¬ InLang P an (E.statement ω) ∧ (E.broken ω ∨
+    whirVerifyAt P (E.statement ω) (E.transcript ω) = true)
+
+/-- The transform is assumed for transitions. False acceptance is reduced to a
+transition by numbering the verifier's actual challenges and using the two
+endpoint laws of its proved state function. -/
+theorem protocol_qrom_le (S : List F) (hS : S.length = fieldE) (s : Schedule) (hc : check s = true)
+    (P : Params F) (an : Ana) (hX : Prox S P an) (hL : Linked s P an)
+    (hF : Fits s (rads s) an) (hforms : formsOk P = true)
+    (E : MeasuredRuns F Ω) (hQ : QromTransform E S s P an)
+    (hT : ∀ ω ∈ E.outcomes, E.queries ω ≤ 2 ^ logQueryBudget)
+    (hDraw : ∀ ω ∈ E.outcomes, whirVerifyAt P (E.statement ω) (E.transcript ω) = true →
+      LegalDraws S P (script P) (E.transcript ω)) :
+    E.frequency (E.falseAcceptOrCollision P an) ≤ Frac.twoNeg targetBits := by
+  classical
+  let pos := fun ph (_ : ph ∈ script P) => chal_pos S (by rw [hS]; exact fieldE_pos) P ph
+  let sf := whirRbr S P an hX hforms pos
+  have rates : ∀ r, AtMost (sf.badCard r) ((whirIop S P an pos).challengeCard r) (budget (kBound s)) :=
+    fun r => whir_rbr_le S hS s (rads s) P an hX hL hF (by simp [rads]) hforms _
+      (terms_le_budget hc) r
+  have bound := hQ logQueryBudget (by decide) hT (checked_of_check hc).side pos sf _ rates
+  refine Frac.le_trans (E.frequency_mono ?_) (Frac.le_trans bound (checked_of_check hc).qrom)
+  intro ω hω h
+  obtain ⟨badStmt, hbad | hv⟩ := h
+  · exact ⟨badStmt, Or.inl hbad⟩
+  obtain ⟨ns, hn, hl, hd⟩ := number_draws S P (script P) (E.transcript ω) (hDraw ω hω hv)
+  refine ⟨badStmt, Or.inr ⟨ns, hn, hd, hasFlip_of_live _ _ (sf.doomed_init _ badStmt)
+    (sf.accept_implies_live _ ns hl ?_)⟩⟩
+  change whirVerifyAt P (E.statement ω) (decode S P (script P) ns) = true
+  rw [hd]
+  exact hv
+
+/-- An index equal to the challenge cardinality produces a default coin in
+the decoder, yet is forbidden by the counted replay predicate. -/
+#tooth tooth_qrom_default_index :
+    ∀ (S : List F) (P : Params F) (ph : Phase) (m : Msg F),
+      let ns := [(m, (chal S P ph).length)]
+      decode S P [ph] ns = [(m, default)] ∧ ¬ InRange S P [ph] ns := by
+  intro S P ph m ns
+  constructor
+  · simp [ns, decode, coinAt, List.getD_eq_getElem?_getD]
+  · exact fun h => Nat.lt_irrefl _ h.1
+
+/-- Accounting corollary for the external `Unmodelled.qrom` projection. -/
+theorem protocol_qrom_envelope_le (U : Unmodelled) (hQ : CDHZ25_QromEnvelope U) (S : List F) (hS : S.length = fieldE)
     (s : Schedule) (hc : check s = true) (P : Params F) (an : Ana) (hX : Prox S P an) (hL : Linked s P an)
     (hF : Fits s (rads s) an) (hU : U.rbr s ≤ protocolRbr S P an) :
     U.qrom s logQueryBudget ≤ Frac.twoNeg targetBits :=
@@ -496,7 +633,7 @@ theorem protocol_qrom_le (U : Unmodelled) (hQ : CDHZ25_QromEnvelope U) (S : List
     (checked_of_check hc).qrom
 
 /-- **Classical level from the protocol**: at most `2^-200` against `2^64` classical queries, under
-`RomEnvelope_AsStated` alone. -/
+`RomEnvelope_AsStated` and the displayed comparison on `U.rbr`. -/
 theorem protocol_rom_le (U : Unmodelled) (hR : RomEnvelope_AsStated U) (S : List F) (hS : S.length = fieldE)
     (s : Schedule) (hc : check s = true) (P : Params F) (an : Ana) (hX : Prox S P an) (hL : Linked s P an)
     (hF : Fits s (rads s) an) (hU : U.rbr s ≤ protocolRbr S P an) :
@@ -547,6 +684,7 @@ theorem fits_anOf (s : Schedule) (rs : List Rad) : Fits s rs (anOf s rs) where
 end Link
 
 #assert_std_axioms bad_le_terms whir_rbr_le whir_rbr_checked protocolRbr_le protocolRbr_le_264
-  protocol_qrom_le protocol_rom_le fits_anOf
+  number_draws hasFlip_of_live tooth_qrom_default_index protocol_qrom_le
+  protocol_qrom_envelope_le protocol_rom_le fits_anOf
 
 end Dsig.Crypto.Whir
