@@ -92,6 +92,7 @@ What is proved of Solana² is proved under premises. This page has those that ar
 | `PanZk.Bushel.RefinementContract.IntegrityCarriers` | each accepted message of a deployment extracts or forfeits at the state before it. For the reference court, `court_carriers` proves this and `court_conserves_or_forfeits` applies it to a checked challenge docket |
 | `PanZk.Bushel.SolanaSquaredInterop.Hosted` | soundness of a leg proof at the class key when the session is private. With the session in hand, `hosted_replay` proves Hosted for a backend that checks the proof and replays the journal at that key |
 | `PanZk.Bushel.ZkTlsProvenance.Concrete.CircuitExtraction` | knowledge soundness at one shown proof, with an extractor (eaf6c5ea2) |
+| `PanZk.Zkvm.FinancialNonGriefdom.TradingBook.Checked` | that the verifier of an application's proof checked the fill, the cash and the margin of each filled order (TradingBook.Verified, a contract that no venue's verifier is shown to meet); Checked.covered gives the cover from it |
 | `PanZk.Zkvm.InferenceGateComplete.GateProofs` | soundness of the backend for the gate key's three circuits, at the proofs an action shows |
 | `PanZk.Zkvm.InferenceGateVault.Shown` | the model evaluated as the claim says, from the shown receipt |
 | `PanZk.Zkvm.SolanaSquared.Book.Honest` | shown stuck claims are true; of be.only C via honest_only (cdf96df3b) |
@@ -198,6 +199,7 @@ What is proved of Solana² is proved under premises. This page has those that ar
 |---|---|
 | `Dsig.Policy.StatefulGuardrail.TokenScheme.Unforgeable` | the notary's signature on (root, leaves) at the roots shown, and that it signs only its accumulator's roots (the accumulator's half: rootScheme_unforgeable) |
 | `PanZk.Zkvm.SignsOnce.Kept` | the operator's conduct, which no program gives: the program only answers requests and stops, and signs once a place while nobody puts an older record back or runs a second machine with the key (tooth_a_record_put_back_signs_twice) |
+| `PanZk.Zkvm.SolanaSquared.Book.Keeps` | an honest seat of a custody vault's committee signs only a settlement that it made itself, from data that it holds |
 | `SolanaLift.Ran.Words.certified` | a header certified for a vault without a step ledger is of some exits |
 | `SolanaLift.SolanaSquared.Whole.Grants.signs` | the others sign headers by the rules |
 | `SolanaLift.SolanaSquared.Whole.Grants.votes` | the others vote by the rules |

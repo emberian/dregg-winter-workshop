@@ -210,6 +210,7 @@ premise never established	PanZk.Zkvm.CycleSegment.StepRel	run: the registered St
 premise never established	PanZk.Zkvm.CycleSound.Decision	run: kind and size the receiver reads, with the outer proof's shell holding
 premise never established	PanZk.Zkvm.CycleStep.carries	run: the statement words carry the registration's key digests (Cycle::public)
 premise never established	PanZk.Zkvm.CycleUnified.Registered	meant: the registration's key list is its keys' static maps at their taps
+premise never established	PanZk.Zkvm.FinancialNonGriefdom.TradingBook.Checked	trust [PROOF-EXTRACTION]: that the verifier of an application's proof checked the fill, the cash and the margin of each filled order (TradingBook.Verified, a contract that no venue's verifier is shown to meet); Checked.covered gives the cover from it
 premise never established	PanZk.Zkvm.FixedPointSemVmVerifier.FixedPointTree.TreeVerified	run
 premise never established	PanZk.Zkvm.FractalSolanaSquared.Certified	run
 premise never established	PanZk.Zkvm.FractalSolanaSquared.Opens	run: count of members that handed out a share for the tag
@@ -297,6 +298,7 @@ premise never established	PanZk.Zkvm.SlotEncryption.Reads	to prove: of the ciphe
 premise never established	PanZk.Zkvm.SlotEncryption.Recovers	to prove: of the cipher that runs (slot_encrypt, module-LWE wraps of a Shamir sharing of the tape, correct within its noise bounds); Packed.cipher_recovers gives it for shares masked by exact field keys
 premise never established	PanZk.Zkvm.SolanaSquared.AllHomed	run
 premise never established	PanZk.Zkvm.SolanaSquared.Book.Agrees	run: L1's precompile accepted the holder's signature on the consent
+premise never established	PanZk.Zkvm.SolanaSquared.Book.Approved	run: the committee's keys signed the settlement; custodyBook_sound gives it of a run whose statement names a committee
 premise never established	PanZk.Zkvm.SolanaSquared.Book.BackFrom	run: decidable numbering of what goes back
 premise never established	PanZk.Zkvm.SolanaSquared.Book.BookLeaf	trust [RECURSION-EXTRACTION]: of the leaves a recursion took in (book_claim_unrefuted), that each leaf proof has a run of the step book: the extraction; bookLeaf_of_ran gives the leaf of a run in hand with the receiver's discharges and entries
 premise never established	PanZk.Zkvm.SolanaSquared.Book.ClosedStep	run
@@ -309,6 +311,8 @@ premise never established	PanZk.Zkvm.SolanaSquared.Book.Fits	size: entry numbers
 premise never established	PanZk.Zkvm.SolanaSquared.Book.FlowAdd	run: the running sum of the second asset
 premise never established	PanZk.Zkvm.SolanaSquared.Book.Hashing	run: L1 hashed the blocks of what the calls show
 premise never established	PanZk.Zkvm.SolanaSquared.Book.Honest	trust [PROOF-EXTRACTION]: shown stuck claims are true; of be.only C via honest_only (cdf96df3b)
+premise never established	PanZk.Zkvm.SolanaSquared.Book.InstOf	run: the vault's instance as its region hashes it; custodyBook_sound gives it (SettledBy)
+premise never established	PanZk.Zkvm.SolanaSquared.Book.Keeps	trust [HONEST-SIGNER]: an honest seat of a custody vault's committee signs only a settlement that it made itself, from data that it holds
 premise never established	PanZk.Zkvm.SolanaSquared.Book.Kept	run: a good state whose commitment opens to the blocks in Q, as the court checks
 premise never established	PanZk.Zkvm.SolanaSquared.Book.KeptUp	run
 premise never established	PanZk.Zkvm.SolanaSquared.Book.KeySigns	run
@@ -324,6 +328,7 @@ premise never established	PanZk.Zkvm.SolanaSquared.Book.Order.Runs	run
 premise never established	PanZk.Zkvm.SolanaSquared.Book.PortAdd	run: port balances after a deposit
 premise never established	PanZk.Zkvm.SolanaSquared.Book.QuorumIn	run
 premise never established	PanZk.Zkvm.SolanaSquared.Book.Ran	run
+premise never established	PanZk.Zkvm.SolanaSquared.Book.Record.Carried	run: the refund of a queue's record was hashed; the regions that read the records give it (SettledBy)
 premise never established	PanZk.Zkvm.SolanaSquared.Book.Rel	run: the counters stand for the state between actions
 premise never established	PanZk.Zkvm.SolanaSquared.Book.Rest	run
 premise never established	PanZk.Zkvm.SolanaSquared.Book.RootIn	run: the blocks up to the state root were asked
@@ -331,6 +336,8 @@ premise never established	PanZk.Zkvm.SolanaSquared.Book.RunsHere	run
 premise never established	PanZk.Zkvm.SolanaSquared.Book.Sound	trust [PROOF-EXTRACTION]: the proof system, for the step book's keys: that a check which finished has a run of the book; sound_of_runs gives Sound where the finished check is of a run (StepRan)
 premise never established	PanZk.Zkvm.SolanaSquared.Book.SpendSeen	trust [PROOF-EXTRACTION]: the proof system and the vault reading of the notes, for a note exit of an amount below 2^64; payment_of_trace gives the opening from a satisfying trace
 premise never established	PanZk.Zkvm.SolanaSquared.Book.StateIn	run: the state's tree blocks were asked and mints registered
+premise never established	PanZk.Zkvm.SolanaSquared.Book.Sv3dEntries	run: what the closed book's region has of the batch's entries, for the step after it
+premise never established	PanZk.Zkvm.SolanaSquared.Book.Sv3dOpens	run: the root before is of a header with the count of entries that openM read (sv3d_openM_bwp)
 premise never established	PanZk.Zkvm.SolanaSquared.Book.Tree.Ok	run
 premise never established	PanZk.Zkvm.SolanaSquared.Book.TreeIn	run: the tree's blocks were asked
 premise never established	PanZk.Zkvm.SolanaSquared.Book.WriteOk	run: decidable shape of a written block
