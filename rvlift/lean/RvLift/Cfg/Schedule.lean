@@ -86,6 +86,16 @@ even if the individual instruction could be replayed. -/
   cases hs with
   | one _ cold _ => exact cold hot
 
+/-- **At a matching hot entry the first visit of a schedule is that superblock**, on an arm the path takes. With
+`cfgBook_complete` this is said of the visits `runBook` emits. -/
+theorem Scheduled.fast_of_hot {book : CfgBook} {r : TextRow} {rs : List TextRow} {vs : List Visit}
+    (h : Scheduled book (r :: rs) vs) (hot : HotFit book r rs) :
+    ∃ b take tail vs', book.blocks[regionAt book r.pc]? = some b ∧ r :: rs = b.path take ++ tail ∧
+      vs = .fast (regionAt book r.pc) take :: vs' ∧ Scheduled book tail vs' := by
+  cases h with
+  | fast get _ eq rest => exact ⟨_, _, _, _, get, eq, rfl, rest⟩
+  | one _ cold _ => exact absurd hot cold
+
 /-- A taken conditional skips the single instruction in the left arm.
 Both the fallback and reversing the branch change the schedule contract. -/
 #tooth taken_skips_left :
@@ -272,7 +282,7 @@ theorem LaneBudget.runBook_scheduled {book : CfgBook} {out : List UInt8} {fuel :
   obtain ⟨t, vs, hr, ho, hv, hs⟩ := h.generate hb hi 0 (Array.replicate book.nets.size (0,.empty)) []
   exact ⟨t, hr, ho, by simpa only [hv, List.reverse_nil, List.nil_append] using hs⟩
 
-#assert_std_axioms Scheduled.expand_eq schedule_exists hot_fallback_refused taken_skips_left
+#assert_std_axioms Scheduled.expand_eq schedule_exists hot_fallback_refused Scheduled.fast_of_hot taken_skips_left
   laneBudget_of_check LaneBudget.generate LaneBudget.runBook_scheduled
 
 

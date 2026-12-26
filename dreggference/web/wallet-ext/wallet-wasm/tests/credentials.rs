@@ -147,6 +147,29 @@ fn parts(mut b: &[u8]) -> Vec<Vec<u8>> {
 }
 
 #[test]
+fn standings_match_individual_checks_including_revoked_and_other_issuers() {
+    let mut list = everybody();
+    let mut tree = list.tree();
+    let a = list.credential(1, ALICE, 0xA11CE);
+    let b = list.credential(2, CHILD, 0xC41D);
+    let other = List::of(4, &[]).credential(1, ALICE, 0xA11CE);
+    let wrong = list.credential(1, CHILD, 0xA11CE);
+    let credentials = [a.clone(), other, wrong, b, a];
+    let batch = |tree: &Value| ask1("standings", json!({ "tree": tree, "credentials": credentials })).unwrap();
+    let singles: Vec<_> = credentials.iter().map(|c| {
+        ask1("standing", json!({ "tree": tree, "credential": c })).unwrap_or_default()
+    }).collect();
+    assert_eq!(batch(&tree), json!(singles));
+    assert_eq!(singles[0]["among"], 3);
+    assert!(singles[1].is_null() && singles[2].is_null());
+    list.leaves[1] = [0; 32];
+    tree = list.tree();
+    assert_eq!(batch(&tree), json!([null, null, null, {"era":"40","among":2}, null]));
+    tree["leaves"][0] = json!(hex(&[0; 32]));
+    assert_eq!(batch(&tree), json!([null, null, null, null, null]));
+}
+
+#[test]
 fn a_venue_gets_what_it_asks_of_a_credential_and_the_review_says_so() {
     open(&mut [7; 32]);
     let mut l = everybody();

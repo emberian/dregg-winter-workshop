@@ -928,6 +928,80 @@ decreasing_by exact dyadic_dec b _h
 @[inline] def fresh (H : Type) [Ops H] (p : UInt64) : Bool :=
   p == 0 || loop (rd H 36) (fun acc j => acc || rd H (rd H 37 + j) == p) 0 false
 
+/-- The scalar short-circuit accumulator tests precisely the indicated suffix. -/
+private theorem allFrom (n : UInt64) (p : UInt64 → Bool) (i : UInt64) (a : Bool) :
+    loop n (fun acc j => acc && p j) i a = true ↔
+      a = true ∧ ∀ j : UInt64, i.toNat ≤ j.toNat → j.toNat < n.toNat → p j = true := by
+  induction i, a using loop.induct n (fun acc j => acc && p j) with
+  | case1 i a h ih =>
+    rw [loop, dite_eq_left h, ih, Bool.and_eq_true]
+    have hi := UInt64.lt_iff_toNat_lt.mp h
+    have hi' : (i + 1).toNat = i.toNat + 1 := by
+      have := n.toNat_lt
+      rw [UInt64.toNat_add]; simp; omega
+    rw [hi']
+    constructor
+    · rintro ⟨⟨ha, hp⟩, rest⟩
+      refine ⟨ha, fun j hj hn => ?_⟩
+      by_cases e : i.toNat = j.toNat
+      · exact (UInt64.toNat_inj.mp e) ▸ hp
+      · exact rest j (by omega) hn
+    · rintro ⟨ha, hp⟩
+      exact ⟨⟨ha, hp i (by omega) hi⟩, fun j hj => hp j (by omega)⟩
+  | case2 i a h =>
+    rw [loop, dite_eq_right h]
+    have hi := mt UInt64.lt_iff_toNat_lt.mpr h
+    exact ⟨fun ha => ⟨ha, fun j hj hn => by omega⟩, And.left⟩
+
+private theorem all_range (n : UInt64) (p : UInt64 → Bool) :
+    all n p = true ↔ ∀ j : UInt64, j.toNat < n.toNat → p j = true := by
+  simp [all, allFrom]
+
+/-- Adjacent strictly increasing positions imply the whole prefix is smaller. -/
+private theorem earlier_lt (pos : UInt64 → UInt64) (n : UInt64)
+    (h : all n (fun j => j == 0 || decide (pos (j - 1) < pos j)) = true)
+    (i j : UInt64) (hij : i.toNat < j.toNat) (hj : j.toNat < n.toNat) :
+    (pos i).toNat < (pos j).toNat := by
+  have step := (all_range _ _).mp h j hj
+  have nz : j ≠ 0 := by intro e; subst j; simp at hij
+  simp only [Bool.or_eq_true, beq_iff_eq, nz, false_or, decide_eq_true_eq,
+    UInt64.lt_iff_toNat_lt] at step
+  have pred : (j - 1).toNat = j.toNat - 1 := by
+    rw [UInt64.toNat_sub_of_le _ _ (UInt64.le_iff_toNat_le.mpr (by simp; omega)), UInt64.toNat_one]
+  by_cases e : i.toNat = (j - 1).toNat
+  · rw [UInt64.toNat_inj.mp e]; exact step
+  · exact Nat.lt_trans (earlier_lt pos n h i (j - 1) (by omega) (by omega)) step
+termination_by j.toNat
+decreasing_by omega
+
+/-- A repeated position contributes only at its first occurrence. -/
+@[inline] def restartSum (n tc : UInt64) (pos : UInt64 → UInt64) (term : UInt64 → H) : H :=
+  sumIf n (fun j =>
+    let p := pos j
+    0 < p && p < tc && all j (fun k => pos k != p)) term
+
+@[inline] private def restartSumFast (n tc : UInt64) (pos : UInt64 → UInt64) (term : UInt64 → H) : H :=
+  let ordered := all n fun j => j == 0 || decide (pos (j - 1) < pos j)
+  sumIf n (fun j =>
+    let p := pos j
+    0 < p && p < tc && ((ordered && j < n) || all j (fun k => pos k != p))) term
+
+@[csimp] private theorem restartSum_eq : @restartSum = @restartSumFast := by
+  funext H inst n tc pos term
+  unfold restartSum restartSumFast
+  apply congrArg (fun p => sumIf n p term)
+  funext j
+  dsimp only
+  by_cases h : (all n (fun k => k == 0 || decide (pos (k - 1) < pos k)) && j < n) = true
+  · have ho := Bool.and_eq_true_iff.mp h
+    have hj := UInt64.lt_iff_toNat_lt.mp (of_decide_eq_true ho.2)
+    have he : all j (fun k => pos k != pos j) = true := by
+      apply (all_range _ _).mpr
+      intro k hk
+      exact bne_iff_ne.mpr fun e => Nat.ne_of_lt (earlier_lt pos n ho.1 k j hk hj) (congrArg UInt64.toNat e)
+    simp only [he, Bool.or_true]
+  · rw [Bool.eq_false_iff.mpr h, Bool.false_or]
+
 /-- `KeyWeight.trWeight` with the ladder of `zw` coordinates from `z`, at `rho = (hb, hn)`. -/
 @[specialize] def trWeight (z zw : UInt64) (eta : H) (hb hn : UInt64) : H :=
   let w := trLiftWidth H
@@ -943,10 +1017,7 @@ decreasing_by exact dyadic_dec b _h
   let tapsIn := monoEqAp z zw w laneB laneN 0 16 first 1 tc
   let tapsOut := if tc ≤ 1 then zero else
     monoEqAp z zw w laneB laneN 16 16 (first + half) 1 (tc - 1) ⊞
-      sumIf (rd H 36)
-        (fun j =>
-          let p := rd H (rd H 37 + j)
-          0 < p && p < tc && all j (fun j2 => rd H (rd H 37 + j2) != p))
+      restartSum (rd H 36) tc (fun j => rd H (rd H 37 + j))
         (fun j =>
           let p := rd H (rd H 37 + j)
           mono z zw w (16 * p) ⊠ eqIdx laneB laneN (first + half + p - 1))

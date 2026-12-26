@@ -366,3 +366,23 @@ fn bounty_hunter_respects_definition_and_node_limits() {
     assert_eq!(up.after.and_rows, 4);
     assert!(supercompile_for_bounty(&slbc, &slrn, &weights, 4, 5, nodes + 6).is_err());
 }
+
+#[test]
+fn bounty_hunter_flat_upgrade_orders() {
+    let (c, bytes) = division_rows::example();
+    let o = Order::decode(&bytes).unwrap();
+    assert!(o.defs.iter().any(|d| matches!(d, Def::WideDiv { .. })));
+    assert!(o.defs.iter().any(|d| matches!(d, Def::MaskedCarry { .. })));
+    assert!(o.defs.iter().any(|d| matches!(d, Def::LaneAdd { .. })));
+    assert_eq!(o.encode(&c), bytes);
+    assert!(run_ok(&c, &o));
+    let encoded = c.encode();
+    assert_eq!(Circuit::decode(&encoded).unwrap(), c);
+    assert_eq!(replay(&c, &[]).unwrap(), c);
+    let again = schedule(&c, &o.inputs, &divisions(&o).collect::<Vec<_>>()).unwrap();
+    assert!(run_ok(&c, &again));
+    let slab = LoadedSlabCircuit::from_slbc_bytes(&encoded).unwrap();
+    let input = [6, 5, 7];
+    assert_eq!(slab.run(&bytes, &input).unwrap(), slab.run(&again.encode(&c), &input).unwrap());
+    supercompile_slbc_slrn(&encoded, &bytes, &Weights::default()).unwrap();
+}

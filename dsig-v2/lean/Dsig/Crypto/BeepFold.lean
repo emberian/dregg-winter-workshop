@@ -43,7 +43,7 @@ set_option autoImplicit false
 
 noncomputable section
 
-variable {F Z : Type} [LawfulField F] {n k m : Nat}
+variable {F Z : Type} [LawfulField F] {n k m : Nat} {C : Code F n}
 
 /-! ## Weights, claims and relations -/
 
@@ -175,10 +175,9 @@ theorem quad_agree_count (S : List F) (hS : S.Nodup) (c₀ c₁ c₂ d₀ d₁ d
 
 /-! ## The protocol -/
 
-/-- The parameters of the reduction: the code, the challenge set `S`, the seeds and the zero
-evader on the `k`-row interleaving. -/
-structure Setup (F Z : Type) [LawfulField F] (n k m : Nat) where
-  C : Code F n
+/-- The parameters of the reduction on the `k`-row interleaving of `C`: the challenge set `S`,
+the seeds and the zero evader. -/
+structure Setup (C : Code F n) (Z : Type) (k m : Nat) where
   S : List F
   zs : List Z
   E : Nat
@@ -198,9 +197,9 @@ structure Reply (F : Type) (m : Nat) where
   h₂ : F
 
 /-- The seed, the fold challenge and the batching challenge with a given number. -/
-def seed (P : Setup F Z n k m) (i : Nat) : Z := P.zs.getD i P.z₀
-def point (P : Setup F Z n k m) (i : Nat) : F := P.S.getD i zero
-def batch (P : Setup F Z n k m) (i : Nat) : List F := (tuples P.S (m + 1)).getD i []
+def seed (P : Setup C Z k m) (i : Nat) : Z := P.zs.getD i P.z₀
+def point (P : Setup C Z k m) (i : Nat) : F := P.S.getD i zero
+def batch (P : Setup C Z k m) (i : Nat) : List F := (tuples P.S (m + 1)).getD i []
 
 /-- The claims batched in round 3: the sum-check claim, then the `m` rows of the evader. -/
 def slots (m : Nat) : List (Option (Fin m)) := none :: (List.finRange m).map some
@@ -215,7 +214,7 @@ theorem length_slots {A : Type} (f : Option (Fin m) → A) : ((slots m).map f).l
   rw [List.length_map, List.length_cons, List.length_map, List.length_finRange]
 
 /-- `𝐯_α` and the rows of `φ_z`, at a codeword. -/
-def forms (P : Setup F Z n k m) (x : PairClaim P.C k) (z : Z) (a : F) (c : Bundle P.C k) :
+def forms (P : Setup C Z k m) (x : PairClaim C k) (z : Z) (a : F) (c : Bundle C k) :
     Option (Fin m) → F
   | none => mix (weights F) a (x.v₁.app c) (x.v₂.app c)
   | some i => P.φ.eval z c i
@@ -225,8 +224,8 @@ def targets (r : Reply F m) (a : F) : Option (Fin m) → F
   | none => quad r.h₀ r.h₁ r.h₂ a
   | some i => mix (weights F) a (r.b₁ i) (r.b₂ i)
 
-theorem forms_linear (P : Setup F Z n k m) (x : PairClaim P.C k) (z : Z) (a s t : F)
-    (c d : Bundle P.C k) (o : Option (Fin m)) :
+theorem forms_linear (P : Setup C Z k m) (x : PairClaim C k) (z : Z) (a s t : F)
+    (c d : Bundle C k) (o : Option (Fin m)) :
     forms P x z a (combine _ s t c d) o =
       add (mul s (forms P x z a c o)) (mul t (forms P x z a d o)) := by
   cases o with
@@ -259,8 +258,8 @@ theorem dot_map_lin {I : Type} (s t : F) (f₁ f₂ : I → F) : ∀ (l : List I
 
 /-- The claim the reduction names: the fold of the two bundles, the batched functional and the
 batched value. -/
-def outClaim (P : Setup F Z n k m) (x : PairClaim P.C k) (z : Z) (r : Reply F m) (a : F)
-    (g : List F) : Claim P.C k where
+def outClaim (P : Setup C Z k m) (x : PairClaim C k) (z : Z) (r : Reply F m) (a : F)
+    (g : List F) : Claim C k where
   μ := dot g ((slots m).map (targets r a))
   v := ⟨fun c => dot g ((slots m).map (forms P x z a c)), fun s t c d => by
     show dot g ((slots m).map (forms P x z a (combine _ s t c d))) =
@@ -273,8 +272,8 @@ def outClaim (P : Setup F Z n k m) (x : PairClaim P.C k) (z : Z) (r : Reply F m)
   f := fun i => Columns.fold (weights F) a (x.u i) (x.v i)
 
 /-- **Construction 4.1.** -/
-def reduction (P : Setup F Z n k m) :
-    Reduction (PairClaim P.C k) (Claim P.C k) (Reply F m) 3 where
+def reduction (P : Setup C Z k m) :
+    Reduction (PairClaim C k) (Claim C k) (Reply F m) 3 where
   challengeCard r :=
     match r.1 with
     | 0 => P.zs.length
@@ -305,21 +304,21 @@ inductive Wit (C : Code F n) (k : Nat) where
   | one (c : Bundle C k)
 
 /-- For some replies, more than `D + 1` challenges admit a consistent pretender. -/
-def Heavy (P : Setup F Z n k m) (D : Nat) (x : PairClaim P.C k) (z : Z) : Prop :=
+def Heavy (P : Setup C Z k m) (D : Nat) (x : PairClaim C k) (z : Z) : Prop :=
   ∃ b₁ b₂ : Fin m → F,
-    D + 1 < Columns.foldCount P.C P.S (weights F) D x.u x.v P.φ z b₁ b₂
+    D + 1 < Columns.foldCount C P.S (weights F) D x.u x.v P.φ z b₁ b₂
 
 /-- The state after the fold challenge: the sum-check equation, the batched claims one by one,
 and the distance of the codeword to the fold. -/
-def Folded (P : Setup F Z n k m) (D : Nat) (x : PairClaim P.C k) (z : Z) (r : Reply F m) (a : F)
-    (c : Bundle P.C k) : Prop :=
+def Folded (P : Setup C Z k m) (D : Nat) (x : PairClaim C k) (z : Z) (r : Reply F m) (a : F)
+    (c : Bundle C k) : Prop :=
   add (quad r.h₀ r.h₁ r.h₂ zero) (quad r.h₀ r.h₁ r.h₂ one) = x.μ ∧
     (∀ o, forms P x z a c o = targets r a o) ∧
     (errors (fun i => Columns.fold (weights F) a (x.u i) (x.v i)) (Columns.read c)).length ≤ D
 
 /-- The knowledge state function of Appendix A. -/
-def State (P : Setup F Z n k m) (D : Nat) (x : PairClaim P.C k) :
-    List (Reply F m × Nat) → Wit P.C k → Prop
+def State (P : Setup C Z k m) (D : Nat) (x : PairClaim C k) :
+    List (Reply F m × Nat) → Wit C k → Prop
   | [], .pair p q => PairNear D x (p, q)
   | [(_, i₁)], .pair p q => Heavy P D x (seed P i₁) ∨ PairNear D x (p, q)
   | [(_, i₁)], .one _ => Heavy P D x (seed P i₁)
@@ -333,37 +332,37 @@ def State (P : Setup F Z n k m) (D : Nat) (x : PairClaim P.C k) :
 
 /-- The extractor. At the fold challenge it finds two codewords that agree with the two bundles
 on every column where the witness agrees with the fold; elsewhere it keeps the witness. -/
-def ext (P : Setup F Z n k m) (x : PairClaim P.C k) :
-    List (Reply F m × Nat) → Reply F m → Nat → Wit P.C k → Wit P.C k
+def ext (P : Setup C Z k m) (x : PairClaim C k) :
+    List (Reply F m × Nat) → Reply F m → Nat → Wit C k → Wit C k
   | [_], _, i₂, .one c =>
-    if h : ∃ p q : Bundle P.C k, ∀ i,
+    if h : ∃ p q : Bundle C k, ∀ i,
         Columns.fold (weights F) (point P i₂) (x.u i) (x.v i) = Columns.read c i →
           x.u i = Columns.read p i ∧ x.v i = Columns.read q i
     then .pair h.choose h.choose_spec.choose else .one c
   | _, _, _, w => w
 
-theorem ext_pair (P : Setup F Z n k m) (x : PairClaim P.C k) (e₁ : Reply F m × Nat)
-    (r : Reply F m) (i₂ : Nat) (c : Bundle P.C k)
-    (hex : ∃ p q : Bundle P.C k, ∀ i,
+theorem ext_pair (P : Setup C Z k m) (x : PairClaim C k) (e₁ : Reply F m × Nat)
+    (r : Reply F m) (i₂ : Nat) (c : Bundle C k)
+    (hex : ∃ p q : Bundle C k, ∀ i,
       Columns.fold (weights F) (point P i₂) (x.u i) (x.v i) = Columns.read c i →
         x.u i = Columns.read p i ∧ x.v i = Columns.read q i) :
-    ∃ p q : Bundle P.C k, ext P x [e₁] r i₂ (.one c) = .pair p q ∧ ∀ i,
+    ∃ p q : Bundle C k, ext P x [e₁] r i₂ (.one c) = .pair p q ∧ ∀ i,
       Columns.fold (weights F) (point P i₂) (x.u i) (x.v i) = Columns.read c i →
         x.u i = Columns.read p i ∧ x.v i = Columns.read q i :=
   ⟨hex.choose, hex.choose_spec.choose, dite_eq_left hex, hex.choose_spec.choose_spec⟩
 
-theorem state_of_heavy (P : Setup F Z n k m) (D : Nat) (x : PairClaim P.C k) (m₁ : Reply F m)
-    (i₁ : Nat) (h : Heavy P D x (seed P i₁)) (w : Wit P.C k) : State P D x [(m₁, i₁)] w := by
+theorem state_of_heavy (P : Setup C Z k m) (D : Nat) (x : PairClaim C k) (m₁ : Reply F m)
+    (i₁ : Nat) (h : Heavy P D x (seed P i₁)) (w : Wit C k) : State P D x [(m₁, i₁)] w := by
   cases w with
   | pair p q => exact Or.inl h
   | one c => exact h
 
 /-! ### Round 1: the seed -/
 
-theorem flip₁ (P : Setup F Z n k m) {D L M : Nat} (hL : Columns.Decodable P.C k D L)
+theorem flip₁ (P : Setup C Z k m) {D L M : Nat} (hL : Columns.Decodable C k D L)
     (hM : ∀ u v : Fin n → Fin k → F,
-      P.S.countP (fun a => decide (∃ c, Columns.pretender P.C (weights F) D u v a c)) ≤ M)
-    (x : PairClaim P.C k) (m₁ : Reply F m) (L' : List (Fin P.zs.length)) (hnd : L'.Nodup)
+      P.S.countP (fun a => decide (∃ c, Columns.pretender C (weights F) D u v a c)) ≤ M)
+    (x : PairClaim C k) (m₁ : Reply F m) (L' : List (Fin P.zs.length)) (hnd : L'.Nodup)
     (hbad : ∀ ch ∈ L', ∃ w, State P D x ([] ++ [(m₁, ch.1)]) w ∧
       ¬ State P D x [] (ext P x [] m₁ ch.1 w)) :
     L'.length ≤ (M * L) ^ 3 * P.E / (D + 1) ^ 2 := by
@@ -382,9 +381,9 @@ theorem flip₁ (P : Setup F Z n k m) {D L M : Nat} (hL : Columns.Decodable P.C 
 /-! ### Round 2: the fold and sum-check challenge -/
 
 /-- The challenge has a pretender consistent with the replies of the message. -/
-def Pret₂ (P : Setup F Z n k m) (D : Nat) (x : PairClaim P.C k) (z : Z) (r : Reply F m)
+def Pret₂ (P : Setup C Z k m) (D : Nat) (x : PairClaim C k) (z : Z) (r : Reply F m)
     (a : F) : Prop :=
-  ∃ c, Columns.pretender P.C (weights F) D x.u x.v a c ∧
+  ∃ c, Columns.pretender C (weights F) D x.u x.v a c ∧
     consistent (weights F) P.φ (fun _ => r.b₁) (fun _ => r.b₂) z a c
 
 /-- The challenge is a root of `h_𝐰' - h` for a pair `𝐰'` whose polynomial is not `h`. -/
@@ -395,21 +394,21 @@ def Root₂ {C : Code F n} (x : PairClaim C k) (r : Reply F m) (p : Bundle C k �
 
 /-- A codeword in the folded state whose extraction is not in the state before is a consistent
 pretender, or the challenge is a root for a pair of the list. -/
-theorem round₂ (P : Setup F Z n k m) {D : Nat}
-    (hdist : ∀ c d : Bundle P.C k, c ≠ d →
+theorem round₂ (P : Setup C Z k m) {D : Nat}
+    (hdist : ∀ c d : Bundle C k, c ≠ d →
       D < (errors (Columns.read c) (Columns.read d)).length)
-    (x : PairClaim P.C k) (m₁ : Reply F m) (i₁ : Nat) (r : Reply F m) (i₂ : Nat)
-    (ps : List (Bundle P.C k × Bundle P.C k))
-    (hps : ∀ p : Bundle P.C k × Bundle P.C k,
+    (x : PairClaim C k) (m₁ : Reply F m) (i₁ : Nat) (r : Reply F m) (i₂ : Nat)
+    (ps : List (Bundle C k × Bundle C k))
+    (hps : ∀ p : Bundle C k × Bundle C k,
       (errors (fun i => (x.u i, x.v i))
         (fun i => (Columns.read p.1 i, Columns.read p.2 i))).length ≤ D → p ∈ ps)
-    (c : Bundle P.C k) (hF : Folded P D x (seed P i₁) r (point P i₂) c)
+    (c : Bundle C k) (hF : Folded P D x (seed P i₁) r (point P i₂) c)
     (hno : ¬ State P D x [(m₁, i₁)] (ext P x [(m₁, i₁)] r i₂ (.one c))) :
     Pret₂ P D x (seed P i₁) r (point P i₂) ∨ ∃ p ∈ ps, Root₂ x r p (point P i₂) := by
   obtain ⟨hsum, hforms, hnear⟩ := hF
-  by_cases hpret : Columns.pretender P.C (weights F) D x.u x.v (point P i₂) c
+  by_cases hpret : Columns.pretender C (weights F) D x.u x.v (point P i₂) c
   · exact Or.inl ⟨c, hpret, fun i => hforms (some i)⟩
-  · have hex : ∃ p q : Bundle P.C k, ∀ i,
+  · have hex : ∃ p q : Bundle C k, ∀ i,
         Columns.fold (weights F) (point P i₂) (x.u i) (x.v i) = Columns.read c i →
           x.u i = Columns.read p i ∧ x.v i = Columns.read q i :=
       Classical.byContradiction fun h => hpret ⟨hnear, h⟩
@@ -446,14 +445,14 @@ theorem round₂ (P : Setup F Z n k m) {D : Nat}
 
 /-- The challenges that `round₂` leaves: a consistent pretender, or a root for a pair of the
 list. -/
-def Bad₂ (P : Setup F Z n k m) (D : Nat) (x : PairClaim P.C k) (z : Z) (r : Reply F m)
-    (ps : List (Bundle P.C k × Bundle P.C k)) (a : F) : Prop :=
+def Bad₂ (P : Setup C Z k m) (D : Nat) (x : PairClaim C k) (z : Z) (r : Reply F m)
+    (ps : List (Bundle C k × Bundle C k)) (a : F) : Prop :=
   Pret₂ P D x z r a ∨ ∃ p ∈ ps, Root₂ x r p a
 
 /-- Without a heavy seed, the challenges of `round₂` number at most `D + 1` and two for each pair
 of the list. -/
-theorem count₂ (P : Setup F Z n k m) (D : Nat) (x : PairClaim P.C k) (z : Z) (r : Reply F m)
-    (ps : List (Bundle P.C k × Bundle P.C k)) (hH : ¬ Heavy P D x z) :
+theorem count₂ (P : Setup C Z k m) (D : Nat) (x : PairClaim C k) (z : Z) (r : Reply F m)
+    (ps : List (Bundle C k × Bundle C k)) (hH : ¬ Heavy P D x z) :
     P.S.countP (fun a => decide (Bad₂ P D x z r ps a)) ≤ D + 1 + 2 * ps.length := by
   have hA : P.S.countP (fun a => decide (Pret₂ P D x z r a)) ≤ D + 1 :=
     Nat.le_of_not_lt fun h => hH ⟨r.b₁, r.b₂, h⟩
@@ -477,11 +476,11 @@ theorem count₂ (P : Setup F Z n k m) (D : Nat) (x : PairClaim P.C k) (z : Z) (
   · exact Or.inl (decide_eq_true h)
   · exact Or.inr (List.any_eq_true.mpr ⟨p, hp, decide_eq_true hQ⟩)
 
-theorem flip₂ (P : Setup F Z n k m) {D L₂ : Nat}
-    (hdist : ∀ c d : Bundle P.C k, c ≠ d →
+theorem flip₂ (P : Setup C Z k m) {D L₂ : Nat}
+    (hdist : ∀ c d : Bundle C k, c ≠ d →
       D < (errors (Columns.read c) (Columns.read d)).length)
-    (hL₂ : Columns.PairDecodable P.C k D L₂)
-    (x : PairClaim P.C k) (m₁ : Reply F m) (i₁ : Nat) (r : Reply F m)
+    (hL₂ : Columns.PairDecodable C k D L₂)
+    (x : PairClaim C k) (m₁ : Reply F m) (i₁ : Nat) (r : Reply F m)
     (L' : List (Fin P.S.length)) (hnd : L'.Nodup)
     (hbad : ∀ ch ∈ L', ∃ w, State P D x ([(m₁, i₁)] ++ [(r, ch.1)]) w ∧
       ¬ State P D x [(m₁, i₁)] (ext P x [(m₁, i₁)] r ch.1 w)) :
@@ -507,18 +506,18 @@ theorem flip₂ (P : Setup F Z n k m) {D L₂ : Nat}
 /-! ### Round 3: the batching challenge -/
 
 /-- The codeword has a batched claim with a wrong value, and the batch hides it. -/
-def Miss₃ (P : Setup F Z n k m) (x : PairClaim P.C k) (z : Z) (r : Reply F m) (a : F)
-    (c : Bundle P.C k) (g : List F) : Prop :=
+def Miss₃ (P : Setup C Z k m) (x : PairClaim C k) (z : Z) (r : Reply F m) (a : F)
+    (c : Bundle C k) (g : List F) : Prop :=
   (slots m).map (forms P x z a c) ≠ (slots m).map (targets r a) ∧
     dot g ((slots m).map (forms P x z a c)) = dot g ((slots m).map (targets r a))
 
 /-- Some codeword of the list is missed by the batch. -/
-def Bad₃ (P : Setup F Z n k m) (x : PairClaim P.C k) (z : Z) (r : Reply F m) (a : F)
-    (cs : List (Bundle P.C k)) (g : List F) : Prop :=
+def Bad₃ (P : Setup C Z k m) (x : PairClaim C k) (z : Z) (r : Reply F m) (a : F)
+    (cs : List (Bundle C k)) (g : List F) : Prop :=
   ∃ c ∈ cs, Miss₃ P x z r a c g
 
-theorem count₃ (P : Setup F Z n k m) (x : PairClaim P.C k) (z : Z) (r : Reply F m) (a : F)
-    (cs : List (Bundle P.C k)) :
+theorem count₃ (P : Setup C Z k m) (x : PairClaim C k) (z : Z) (r : Reply F m) (a : F)
+    (cs : List (Bundle C k)) :
     (tuples P.S (m + 1)).countP (fun g => decide (Bad₃ P x z r a cs g)) ≤
       cs.length * P.S.length ^ m := by
   apply Nat.le_of_mul_le_mul_right _ P.hq
@@ -544,8 +543,8 @@ theorem count₃ (P : Setup F Z n k m) (x : PairClaim P.C k) (z : Z) (r : Reply 
     exact List.any_eq_true.mpr ⟨c, hc, decide_eq_true hm⟩
   · exact Nat.le_of_eq (by rw [Nat.pow_succ, Nat.mul_assoc])
 
-theorem flip₃ (P : Setup F Z n k m) {D L : Nat} (hL : Columns.Decodable P.C k D L)
-    (x : PairClaim P.C k) (m₁ : Reply F m) (i₁ : Nat) (r : Reply F m) (i₂ : Nat) (m₃ : Reply F m)
+theorem flip₃ (P : Setup C Z k m) {D L : Nat} (hL : Columns.Decodable C k D L)
+    (x : PairClaim C k) (m₁ : Reply F m) (i₁ : Nat) (r : Reply F m) (i₂ : Nat) (m₃ : Reply F m)
     (L' : List (Fin (tuples P.S (m + 1)).length)) (hnd : L'.Nodup)
     (hbad : ∀ ch ∈ L', ∃ w, State P D x ([(m₁, i₁), (r, i₂)] ++ [(m₃, ch.1)]) w ∧
       ¬ State P D x [(m₁, i₁), (r, i₂)] (ext P x [(m₁, i₁), (r, i₂)] m₃ ch.1 w)) :
@@ -587,13 +586,13 @@ decodable at radius `D` with lists of `L` (`hL`), its pairs with lists of `L₂`
 is below the minimum distance (`hdist`), and at most `M` challenges admit a pretender (`hM`;
 `M = |S|` always). The counts are `⌊(M·L)³·E / (D+1)²⌋` seeds, `D + 1 + 2·L₂` fold challenges and
 `L·|S|^m` of the `|S|^(m+1)` batching challenges. -/
-def knowledge (P : Setup F Z n k m) {D L L₂ M : Nat}
-    (hL : Columns.Decodable P.C k D L) (hL₂ : Columns.PairDecodable P.C k D L₂)
-    (hdist : ∀ c d : Bundle P.C k, c ≠ d →
+def knowledge (P : Setup C Z k m) {D L L₂ M : Nat}
+    (hL : Columns.Decodable C k D L) (hL₂ : Columns.PairDecodable C k D L₂)
+    (hdist : ∀ c d : Bundle C k, c ≠ d →
       D < (errors (Columns.read c) (Columns.read d)).length)
     (hM : ∀ u v : Fin n → Fin k → F,
-      P.S.countP (fun a => decide (∃ c, Columns.pretender P.C (weights F) D u v a c)) ≤ M) :
-    (reduction P).Knowledge (Wit P.C k) (PairNear D) (Near D) where
+      P.S.countP (fun a => decide (∃ c, Columns.pretender C (weights F) D u v a c)) ≤ M) :
+    (reduction P).Knowledge (Wit C k) (PairNear D) (Near D) where
   State := State P D
   ext := ext P
   lower w :=
@@ -627,12 +626,12 @@ def knowledge (P : Setup F Z n k m) {D L L₂ M : Nat}
 
 /-- The errors of Theorem 4.3: `κ₁ = (M·L)³·ε / (D+1)²` with the evader error `ε ≤ (degree/q)^m`,
 `κ₂ = (D + 1 + 2·L₂) / q` and `κ₃ = L / q`, for `q` challenges. -/
-theorem within (P : Setup F Z n k m) {D L L₂ M q degree : Nat}
-    (hL : Columns.Decodable P.C k D L) (hL₂ : Columns.PairDecodable P.C k D L₂)
-    (hdist : ∀ c d : Bundle P.C k, c ≠ d →
+theorem within (P : Setup C Z k m) {D L L₂ M q degree : Nat}
+    (hL : Columns.Decodable C k D L) (hL₂ : Columns.PairDecodable C k D L₂)
+    (hdist : ∀ c d : Bundle C k, c ≠ d →
       D < (errors (Columns.read c) (Columns.read d)).length)
     (hM : ∀ u v : Fin n → Fin k → F,
-      P.S.countP (fun a => decide (∃ c, Columns.pretender P.C (weights F) D u v a c)) ≤ M)
+      P.S.countP (fun a => decide (∃ c, Columns.pretender C (weights F) D u v a c)) ≤ M)
     (hq : P.S.length = q) (hE : P.E * q ^ m ≤ degree ^ m * P.zs.length) :
     (knowledge P hL hL₂ hdist hM).Within
       [Params.scalarDeep q M L D degree m, Frac.ofDiv (D + 1 + 2 * L₂) q, Frac.ofDiv L q] := by
@@ -668,12 +667,12 @@ theorem within (P : Setup F Z n k m) {D L L₂ M q degree : Nat}
 /-- **Theorem 4.3 with the errors of `Row.binary`.** For a row with radius `x.r` and list size
 `x.L` for the code and for its pairs, the three fractions are at most the three entries of
 `Params.Row.binary`. -/
-theorem binary_rbr (P : Setup F Z n k m) (x : Params.Row) {M q degree : Nat}
-    (hL : Columns.Decodable P.C k x.r x.L) (hL₂ : Columns.PairDecodable P.C k x.r x.L)
-    (hdist : ∀ c d : Bundle P.C k, c ≠ d →
+theorem binary_rbr (P : Setup C Z k m) (x : Params.Row) {M q degree : Nat}
+    (hL : Columns.Decodable C k x.r x.L) (hL₂ : Columns.PairDecodable C k x.r x.L)
+    (hdist : ∀ c d : Bundle C k, c ≠ d →
       x.r < (errors (Columns.read c) (Columns.read d)).length)
     (hM : ∀ u v : Fin n → Fin k → F,
-      P.S.countP (fun a => decide (∃ c, Columns.pretender P.C (weights F) x.r u v a c)) ≤ M)
+      P.S.countP (fun a => decide (∃ c, Columns.pretender C (weights F) x.r u v a c)) ≤ M)
     (hq : P.S.length = q) (hE : P.E * q ^ m ≤ degree ^ m * P.zs.length) :
     (knowledge P hL hL₂ hdist hM).Within (x.binary q M degree m) :=
   within P hL hL₂ hdist hM hq hE
@@ -681,7 +680,7 @@ theorem binary_rbr (P : Setup F Z n k m) (x : Params.Row) {M q degree : Nat}
 /-! ## Completeness -/
 
 /-- The honest prover's message of round 2. -/
-def honest (P : Setup F Z n k m) (x : PairClaim P.C k) (p q : Bundle P.C k) (z : Z) :
+def honest (P : Setup C Z k m) (x : PairClaim C k) (p q : Bundle C k) (z : Z) :
     Reply F m where
   b₁ := P.φ.eval z p
   b₂ := P.φ.eval z q
@@ -691,7 +690,7 @@ def honest (P : Setup F Z n k m) (x : PairClaim P.C k) (p q : Bundle P.C k) (z :
 
 /-- **Theorem 4.3, completeness.** From a true statement, whatever the challenges, the honest
 prover's run passes the check, and the fold of the two codewords is a witness of the new claim. -/
-theorem complete (P : Setup F Z n k m) (x : PairClaim P.C k) (p q : Bundle P.C k)
+theorem complete (P : Setup C Z k m) (x : PairClaim C k) (p q : Bundle C k)
     (h : PairNear 0 x (p, q)) (m₁ m₃ : Reply F m) (i₁ i₂ i₃ : Nat) :
     (reduction P).check x [(m₁, i₁), (honest P x p q (seed P i₁), i₂), (m₃, i₃)] = true ∧
       Near 0 ((reduction P).out x [(m₁, i₁), (honest P x p q (seed P i₁), i₂), (m₃, i₃)])
@@ -729,8 +728,7 @@ theorem complete (P : Setup F Z n k m) (x : PairClaim P.C k) (p q : Bundle P.C k
 def Setup.univariate (C : Code F n) (k : Nat) (S : List F) (hS : S.Nodup) (hq : 0 < S.length)
     (I : List (Fin (k * n)))
     (detect : ∀ x : Bundle C k, (∀ i ∈ I, x.val i = zero) → x.val = fun _ => zero) (m : Nat) :
-    Setup F (List F) n k m where
-  C := C
+    Setup C (List F) k m where
   S := S
   zs := tuples S m
   E := (I.length - 1) ^ m
@@ -756,8 +754,7 @@ variables. -/
 def Setup.multilinear (C : Code F n) (k : Nat) (S : List F) (hS : S.Nodup) (hq : 0 < S.length)
     (I : List (Fin (k * n)))
     (detect : ∀ x : Bundle C k, (∀ i ∈ I, x.val i = zero) → x.val = fun _ => zero) (m : Nat) :
-    Setup F (List (List F)) n k m where
-  C := C
+    Setup C (List (List F)) k m where
   S := S
   zs := tuples (Twist.tuples S (Nat.log2 (I.length - 1) + 1)) m
   E := ((Nat.log2 (I.length - 1) + 1) * S.length ^ Nat.log2 (I.length - 1)) ^ m
@@ -804,7 +801,8 @@ theorem distance (x y : CW (Repetition.code F)) (h : x ≠ y) : 3 ≤ (errors x.
     h0 ((x.property 0 i).trans (e.trans (y.property i 0)))).symm
 
 /-- Two words over the repetition code of length three, `m` samples of all coordinates. -/
-def setup (S : List F) (hS : S.Nodup) (hq : 0 < S.length) (m : Nat) : Setup F (List F) 3 1 m :=
+def setup (S : List F) (hS : S.Nodup) (hq : 0 < S.length) (m : Nat) :
+    Setup (Repetition.code F) (List F) 1 m :=
   Setup.univariate (Repetition.code F) 1 S hS hq (List.finRange (1 * 3))
     (fun x h => funext fun i => h i (List.mem_finRange i)) m
 
@@ -857,9 +855,9 @@ theorem errors_eq {A : Type} (f g : Fin n → A) (h : ∀ i, f i = g i) :
 at both roots of `h`: the state function flips at the two challenges `0` and `a`, at every
 radius and for every code. At `D = 0` the count `D + 1` of pretender challenges is one, so the
 count of round 2 needs its sum-check term. -/
-#tooth sumcheck_roots_flip : ∀ (P : Setup F Z n k m) (D : Nat) (a : F) (i j i₁ : Nat)
+#tooth sumcheck_roots_flip : ∀ (P : Setup C Z k m) (D : Nat) (a : F) (i j i₁ : Nat)
     (m₁ : Reply F m), point P i = zero → point P j = a → a ≠ zero → a ≠ one →
-    let x : PairClaim P.C k :=
+    let x : PairClaim C k :=
       ⟨sub one a, zeroF _, zeroF _, fun _ _ => zero, fun _ _ => zero⟩
     let r : Reply F m := ⟨fun _ => zero, fun _ => zero, zero, neg a, one⟩
     i ≠ j ∧ (¬ ∃ p, PairNear D x p) ∧
@@ -872,10 +870,10 @@ count of round 2 needs its sum-check term. -/
     exact ha1 (eq_of_sub_eq_zero (h2.symm.trans (by field_alg))).symm
   have hlight : ¬ Heavy P D x (seed P i₁) := by
     rintro ⟨b₁, b₂, hc⟩
-    have h0 : Columns.foldCount P.C P.S (weights F) D x.u x.v P.φ (seed P i₁) b₁ b₂ = 0 :=
+    have h0 : Columns.foldCount C P.S (weights F) D x.u x.v P.φ (seed P i₁) b₁ b₂ = 0 :=
       List.countP_eq_zero.mpr fun α _ hα => by
         obtain ⟨c, hp, _⟩ := of_decide_eq_true hα
-        exact hp.2 ⟨⟨_, (Columns.code P.C k).zero_mem⟩, ⟨_, (Columns.code P.C k).zero_mem⟩,
+        exact hp.2 ⟨⟨_, (Columns.code C k).zero_mem⟩, ⟨_, (Columns.code C k).zero_mem⟩,
           fun _ _ => ⟨rfl, rfl⟩⟩
     rw [h0] at hc
     exact Nat.not_lt_zero _ hc
@@ -897,7 +895,7 @@ count of round 2 needs its sum-check term. -/
     · rw [e, hj, mix_eq]
       unfold quad
       field_alg
-  refine ⟨.one ⟨_, (Columns.code P.C k).zero_mem⟩, Or.inr ⟨?_, ?_, ?_⟩, hno _⟩
+  refine ⟨.one ⟨_, (Columns.code C k).zero_mem⟩, Or.inr ⟨?_, ?_, ?_⟩, hno _⟩
   · show add (quad zero (neg a) one zero) (quad zero (neg a) one one) = sub one a
     unfold quad
     field_alg
@@ -905,7 +903,7 @@ count of round 2 needs its sum-check term. -/
     cases o with
     | none => exact hroot
     | some t =>
-      show P.φ.eval (seed P i₁) ⟨_, (Columns.code P.C k).zero_mem⟩ t =
+      show P.φ.eval (seed P i₁) ⟨_, (Columns.code C k).zero_mem⟩ t =
         mix (weights F) (point P ch) zero zero
       rw [eval_zero, mix_eq]
       field_alg

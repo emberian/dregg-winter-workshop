@@ -32,8 +32,28 @@ structure Allows (W : List (Nat × Nat)) (m : Memory) (infos cnt h n : Nat) (v :
   data : Cov W (h + 88) (max n v.data.size) ∨ (n = v.data.size ∧ Has m (h + 88) v.data)
   told : n = v.data.size ∨ (Cov W infos (56 * cnt) ∧ Cov W (h + 80) 8)
 
+/-- Everything handed to the executor before the callee runs, and where
+the caller's copies are. In particular this has no callee output. -/
+structure Request where
+  callee : InstrInfo
+  copies : Array CallerAccount
+  table : TxnCtx
+  units : Nat
+
+def request (c : Course) (s : VmState) (e : InvokeCtx) : Option Request :=
+  match exec (Layout.asked (s.getReg 1).toNat (s.getReg 2).toNat (s.getReg 3).toNat
+    (s.getReg 4).toNat (s.getReg 5).toNat) (seen c s e) with
+  | (.ok (i, cas), t) =>
+    match exec (given cas) t with
+    | (.ok _, u) => some ⟨i, cas, traced u.ctx.txn i, u.vm.cu⟩
+    | _ => none
+  | _ => none
+
 /-- **One invocation of a run that came back.** -/
 structure CameBack (c : Course) (s : VmState) (e : InvokeCtx) (s' : VmState) (ci : CpiInstr) (M : Nat) (keys : Array ByteArray) (callee : InstrInfo) (cas : Array CallerAccount) (U : TxnCtx) (u : Nat) (m' : Memory) : Prop where
+  request_eq : request c s e = some ⟨callee, cas, U, u⟩
+  copied : ∃ fl d t, exec (writes cas fl) (at_ (zeroed (seen c s e)) d (after c U callee u) s.mem) =
+    (.ok (), t) ∧ m' = t.vm.mem
   asked : Asked_ c.table c.instr (seen c s e) (s.getReg 1).toNat (s.getReg 2).toNat (s.getReg 3).toNat ci M keys callee cas
   asks : c.Asks s e callee U u
   ok : (executeInstrN c.n c.env U callee u).result = .ok ()
@@ -166,7 +186,12 @@ theorem came_back (o : c.Older) (l : c.Clean) {s s' : VmState} {e e' : InvokeCtx
     have fr : Cpi.flatRegions x.ctx.regions = true := by rw [show x.ctx.regions = e.regions from fixed.1]; exact flat
     rw [Cpi.push_flat fr] at this
     exact this.symm
-  refine ⟨ci, M, keys, callee, cas, traced U callee, c₃, x.vm.mem, K, ⟨cas, t₂, fl, _, by rw [pl]; exact h1, by rw [e2]; exact h5, rfl, rfl⟩, went, keptU.1.keys, keptU.1.native, fun ca m => ?_, fun ca m k hk => ?_, by rw [mem]; rfl, fun W all => ?_⟩
+  refine ⟨ci, M, keys, callee, cas, traced U callee, c₃, x.vm.mem, ?_, ⟨fl, _, x, w1, rfl⟩, K, ⟨cas, t₂, fl, _, by rw [pl]; exact h1, by rw [e2]; exact h5, rfl, rfl⟩, went, keptU.1.keys, keptU.1.native, fun ca m => ?_, fun ca m k hk => ?_, by rw [mem]; rfl, fun W all => ?_⟩
+  · unfold request
+    rw [h1]
+    dsimp only
+    rw [e2, h5]
+    rfl
   · obtain ⟨-, -, -, z, hz⟩ := copies ca m
     obtain ⟨y, h1, h2, -⟩ := ag ca m z hz
     exact ⟨y, h1, h2⟩

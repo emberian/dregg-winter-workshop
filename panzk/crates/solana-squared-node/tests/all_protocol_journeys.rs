@@ -50,6 +50,249 @@ include!("multi_node/network.rs");
 #[path = "multi_node/names_v2.rs"]
 mod directory;
 
+/// The CLI starts with a network manifest and a payout address. It has no
+/// local copy of the program, the committee keys, or the sponsor's key.
+#[test]
+fn hunt_bounties_discovers_a_kernel_and_pays_the_finder_on_l1() {
+    const REWARD: u64 = 10_000_000;
+    const PAYS: u64 = 20_000_000;
+    use dsig_slab::slab_circuit::LoadedSlabCircuit;
+    use panzk_zkvm::solana_squared::bounty::{KernelContract, KernelTerms};
+    use panzk_zkvm::solana_squared::bounty_hunter::{Circuit, Order, Weights, run_ok};
+    use solana_squared_node::wire::write_kernel_bounty_terms;
+
+    // SlabSupercompilePolicy.lengthsAtPrice decodes two ULEB128 lengths
+    // in separate loops and prices both at the third input.
+    let slbc = include_bytes!("../../../../dsig-v2/crates/dsig-slab/descriptors/structured_priced_lengths.slbc");
+    let slrn = include_bytes!("../../../../dsig-v2/crates/dsig-slab/descriptors/structured_priced_lengths.slrn");
+    let (c, order) = (Circuit::decode(slbc).unwrap(), Order::decode(slrn).unwrap());
+    let kernel = KernelContract::new(slbc.to_vec(), slrn.to_vec());
+    let sponsor = user(0x56);
+    let finder = addr(&user(0x57));
+    let terms = KernelTerms {
+        owner: addr(&user(0x55)), sponsor: addr(&sponsor), number: 0, given: 3, reward: REWARD,
+        weights: Weights { mul: 16, and: 0, shifted: 0, shout: 0 },
+        max_steps: order.defs.len() as u64, max_nodes: c.nodes(&order),
+    };
+    kernel.direct(&terms).unwrap();
+    assert_eq!(kernel.weight(&terms).unwrap(), 32);
+    let mut w = BinWriter::new();
+    write_kernel_bounty_terms(&mut w, &terms);
+    let create = MempoolAction::KernelBountyCreate {
+        terms_hex: hex::encode(w.finish()), slbc_hex: hex::encode(&kernel.slbc), slrn_hex: hex::encode(&kernel.slrn),
+    };
+    let key = home_of(&vk_of(&VkDesc::KernelBounty(terms)), Some(&step::short(&terms.floor_digest())), &step::short(&kernel.commitment(&terms).unwrap()), 0);
+    let n = Net::with(|o| o.pool = false);
+    // Still a decodable SLRN, but no way to construct its output.
+    let mut incomplete = order.clone();
+    incomplete.defs.clear();
+    assert!(!run_ok(&c, &incomplete));
+    let mut invalid = create.clone();
+    let MempoolAction::KernelBountyCreate { slrn_hex, .. } = &mut invalid else { unreachable!() };
+    *slrn_hex = hex::encode(incomplete.encode(&c));
+    let why = n.refused("incomplete kernel order", |_| invalid.clone());
+    assert!(why.contains("the kernel order does not reach every word"), "{why}");
+    n.act(|_| create.clone());
+    let from = account_of(&sponsor);
+    n.open_account(&sponsor);
+    n.deposit(&address_of(&from), 1_000_000_000);
+    let (principal, bounty) = (PAYS, 20 * REWARD);
+    let salt = n.salt();
+    n.act(|slot| {
+        let s = n.shown(&from);
+        let tx = tx_of(&salt, &[], [from, key].into_iter());
+        let msg = n.leg(&tx, &from, &s, &vk_of(&VkDesc::Signer(addr(&sponsor))), &COMMITMENT,
+            Moves::lamports(-((principal + bounty) as i64)), s.nonce, slot);
+        MempoolAction::KernelBountyFund {
+            address_hex: hex_of(&key), salt, principal, bounty, fee: 0, from, from_new_commitment: COMMITMENT,
+            auth_hex: hex::encode(sponsor.sign(&wide(&msg)).to_bytes()), signer_pubkey_hex: Some(hex::encode(addr(&sponsor))),
+        }
+    });
+
+    assert_eq!(n.shown(&from).lamports, 1_000_000_000 - principal - bounty);
+    assert_eq!(n.shown(&key).lamports, principal + bounty);
+    let hunt = || {
+        let r = std::process::Command::new(env!("CARGO_BIN_EXE_solana-squared"))
+            .args(["hunt-bounties", "--network"]).arg(n.of.dir.join("network.toml"))
+            .arg("--finder").arg(hex::encode(finder)).output().unwrap();
+        let out = String::from_utf8_lossy(&r.stdout);
+        assert!(r.status.success() && !out.contains("Failed"), "{out} {}", String::from_utf8_lossy(&r.stderr));
+        out.into_owned()
+    };
+    let (seq, _) = n.still();
+    let before = n.balances(&[finder]);
+    let outcome = hunt();
+    assert!(outcome.contains("Offered"), "{outcome}");
+    n.still();
+    let prize = (32 - 16) * REWARD;
+    n.paid_out(seq, &[(finder, prize)], &before);
+    assert_eq!(n.balances(&[finder]), [before[0] + prize]);
+    let state = ask("GET", &format!("{}/state", n.gateway), None).unwrap();
+    let listing = state["contracts"].as_array().unwrap().iter().find(|v| v["address"] == hex_of(&key)).unwrap();
+    assert_eq!(["weight", "principal", "bounty"].map(|field| num(&listing[field])), [16, principal, bounty - prize]);
+    assert_eq!(n.shown(&key).lamports, principal + bounty - prize);
+    let new = KernelContract { slbc: unhex(&listing["slbc"]), slrn: unhex(&listing["slrn"]), principal, bounty: bounty - prize };
+    new.direct(&terms).unwrap();
+    assert_eq!(step::narrow(&n.shown(&key).account.as_vk().unwrap().commitment), Some(step::short(&new.commitment(&terms).unwrap())));
+    for program in [&kernel, &new] {
+        assert!(run_ok(&Circuit::decode(&program.slbc).unwrap(), &Order::decode(&program.slrn).unwrap()));
+        let loaded = LoadedSlabCircuit::from_slbc_bytes(&program.slbc).unwrap();
+        for price in [13u64, u64::MAX] {
+            let public = [0xaa26_8ee5, 0x7f, price, price.wrapping_mul(624_485 + 127)];
+            let witness = loaded.run(&program.slrn, &public[..3]).unwrap();
+            loaded.check_witness(&public, &witness).unwrap();
+        }
+    }
+    assert!(hunt().contains("Nothing"));
+    assert_eq!(n.balances(&[finder]), [before[0] + prize]);
+}
+
+#[path = "multi_node/venues.rs"]
+mod venues;
+
+use solana_squared_node::{claims::Act, markets::MarketAct};
+
+fn root(v: &Value) -> Root {
+    key_of(&unhex(v).try_into().unwrap())
+}
+
+impl Net {
+    fn get(&self, path: &str) -> Value {
+        ask("GET", &format!("{}{path}", self.gateway), None).unwrap()
+    }
+
+    fn quote(&self, question: Value) -> Value {
+        self.post("/markets/quote", &question).unwrap()
+    }
+
+    fn settled_root(&self) -> Vec<u8> {
+        let (seq, _) = self.still();
+        let vault = self.see();
+        assert_eq!(vault.seq, seq);
+        assert_eq!(self.served(0, seq - 1).header.post_state[..], vault.state);
+        vault.state
+    }
+
+    #[track_caller]
+    fn market(&self, act: MarketAct) -> Value {
+        let before = self.still().0;
+        let receipt = self.post("/market", &serde_json::to_value(act).unwrap()).unwrap();
+        until("market action on L1", || (self.see().seq > before).then_some(()));
+        self.settled_root();
+        receipt
+    }
+
+    #[track_caller]
+    fn claim(&self, of: Act) -> Value {
+        self.market(MarketAct::Claims { of })
+    }
+
+    #[track_caller]
+    fn reject(&self, act: MarketAct, reason: &str) {
+        let why = self.refused(reason, |_| MempoolAction::Market { act: act.clone() });
+        assert!(why.contains(reason), "expected {reason:?}, got {why:?}");
+    }
+}
+
+/// Ethereum block 26,711,054 authenticates two different settlement
+/// contracts. Only Base's recorded state includes the pool's slot0 proof.
+#[test]
+fn canonical_base_market_and_robinhood_finality() {
+    use dreggference_wire::solana_fill::evidence::state::header;
+    use dsig_solana_wire::keccak::{HostKeccak256, Keccak256Oracle as _};
+    use panzk_zkvm::solana_squared::{
+        canonical_markets::{BASE, BASE_WETH_USDC, ROBINHOOD, base_weth_usdc},
+        market_evidence::{Seen, Shown as Observation, number},
+        market_rule::{Feed, Window}, partition_market::Outcome,
+    };
+    use solana_squared_node::{chain_heads::{Hex, RollupProof}, chains::{Anchor, Followed}, cohort_feeds};
+    let capture: std::collections::BTreeMap<_, Vec<_>> = include_str!("../../panzk-zkvm/tests/data/rollup_anchors.txt")
+        .lines().map(|line| {
+            let mut parts = line.split_whitespace();
+            (parts.next().unwrap(), parts.map(|s| hex::decode(s).unwrap()).collect())
+        }).collect();
+    let nodes = |name: &str| capture[name].iter().cloned().map(Hex).collect();
+    let one = |name: &str| Hex(capture[name][0].clone());
+    let block = |name: &str| {
+        let h = one(name);
+        let hash = HostKeccak256.keccak256(&h.0);
+        (hash, header(&h.0, &hash).unwrap())
+    };
+    let (hash, base) = block("base_header");
+    let (_, hood) = block("robinhood_header");
+    let (parent_hash, parent) = block("l1_header");
+    assert_eq!([parent.number, base.number, hood.number], [26_711_054, 73_104_360, 0x0875_e6cf]);
+    let op = RollupProof::OpStack {
+        account: nodes("registry"), logic: vec![nodes("registry_logic")], anchor: nodes("registry_anchor"),
+        validity: std::array::from_fn(|i| nodes(&format!("validity{i}"))),
+        parent_header: one("l1_header"), game: nodes("game"), code: one("game_code"),
+        state_root: Hex(base.state.to_vec()), message_passer_root: one("base_passer"),
+        block_hash: Hex(hash.to_vec()), header: one("base_header"),
+    };
+    let w = &capture["assertion"];
+    let uint = |i: usize| u64::from_be_bytes(w[i][24..].try_into().unwrap());
+    let orbit = RollupProof::Orbit {
+        account: nodes("rollup"), logic: vec![nodes("rollup_logic0"), nodes("rollup_logic1")],
+        confirmed: nodes("rollup_confirmed"), parent_assertion: Hex(w[0].clone()), block_hash: Hex(w[1].clone()),
+        send_root: Hex(w[2].clone()), inbox_position: uint(3), position_in_message: uint(4),
+        end_history_root: Hex(w[6].clone()), inbox_acc: Hex(w[7].clone()), header: one("robinhood_header"),
+    };
+    let n = Net::with(|o| o.demo_cohort = true);
+    // The four follow/open batches and the storage observation all precede
+    // the resolving slot, including when the node makes empty batches.
+    let opens = n.still().1 + 5;
+    let canonical = base_weth_usdc(1_500_000_000, Window::at(base.number), opens, opens + 60).unwrap();
+    let opened = n.claim(Act::Open { of: cohort_feeds::config(&canonical).unwrap() });
+    let market = root(&opened["address_hex"]);
+    let follow = |chain_id, proof| Act::Follow { of: Anchor::Rollup { chain_id, at: parent.number, proof, headers_hex: vec![] } };
+    n.reject(MarketAct::Claims { of: follow(BASE, op.clone()) }, "nothing of Ethereum's chain 1 was brought");
+    n.claim(Act::Follow { of: Anchor::Ethereum { chain_id: 1, under_hex: hex::encode(parent_hash),
+        headers_hex: vec![hex::encode(&capture["l1_header"][0])] } });
+    n.reject(MarketAct::Claims { of: follow(ROBINHOOD, op.clone()) }, "not what the rollup's contract holds for final");
+    for (id, h, proof) in [(BASE, &base, op), (ROBINHOOD, &hood, orbit)] {
+        let act = follow(id, proof);
+        let r = n.claim(act.clone());
+        assert_eq!([num(&r["from"]), num(&r["to"])], [h.number; 2]);
+        n.reject(MarketAct::Claims { of: act }, &format!("block {} of Ethereum's chain {id}, which this network follows already", h.number));
+    }
+    let wire = unhex(&n.get("/chains")["followed_hex"]);
+    let followed = Followed::read(&mut BinReader::new(&wire)).unwrap();
+    let mut seen = Seen::default();
+    followed.seen(&mut seen);
+    for (id, h) in [(1, &parent), (8453, &base), (4663, &hood)] {
+        assert_eq!(seen.evm[&id].state_root(h.number), Some(&h.state));
+    }
+    let shown = Observation::Evm { feed: Feed::Evm { chain: BASE, account: BASE_WETH_USDC, slot: [0; 32] },
+        time: base.number, account: capture["pool"].clone(), storage: capture["pool_slot0"].clone() };
+    let price = number(&canonical.key.rule, std::slice::from_ref(&shown), &n.inst, &seen).unwrap();
+    // Independently read sqrtPriceX96 from the captured slot0. The
+    // canonical rule discards the low 64 bits before squaring.
+    let word = &capture["pool_word"][0];
+    assert_eq!(&word[12..16], &[0; 4]);
+    let sqrt = u128::from(u64::from_be_bytes(word[16..24].try_into().unwrap()));
+    assert_eq!((sqrt * sqrt * 1_000_000_000_000_000_000u128) >> 64, 1_540_444_315);
+    assert_eq!(price, 1_540_444_315);
+    let mut bytes = vec![];
+    shown.write(&mut bytes);
+    let show = Act::Show { market, shown_hex: hex::encode(bytes) };
+    let before = n.shown(&market).nonce;
+    assert_eq!(n.claim(show.clone())["shows"], 1);
+    let outcome = || n.get("/claims")["claims"].as_array().unwrap().iter()
+        .find(|c| c["of"]["address"] == hex_of(&market)).unwrap()["outcome"].clone();
+    if outcome().is_null() { n.open_account(&user(115)); }
+    let result = outcome();
+    assert_eq!(num(&result["number"]), price);
+    let pays: Vec<_> = result["pays"].as_array().unwrap().iter().map(num).collect();
+    assert_eq!(pays, canonical.key.pays(&Outcome::Valid(price)).unwrap());
+    assert_eq!(pays.iter().sum::<u64>(), canonical.key.q);
+    assert!(pays.iter().filter(|n| **n > 0).count() > 1);
+    assert_eq!(n.shown(&market).nonce, before + 1);
+    n.reject(MarketAct::Claims { of: show }, "evidence that the market does not ask, or has already");
+}
+
+#[path = "multi_node/cash.rs"]
+mod cash;
+
 #[path = "multi_node/keyless.rs"]
 mod keyless;
 

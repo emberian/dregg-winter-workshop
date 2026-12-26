@@ -24,7 +24,7 @@ This page describes a fresh proof network on Solana Devnet. Before applying it t
 | Opcode | Instruction | Effect |
 |---|---|---|
 | 1 | `INIT_VAULT` | Pin the initial state, committee, encryption key digest, trampoline, external verifier, batch and escape circuit digests and time windows |
-| 2 | `ENQUEUE` | Append an inbox record for a deposit, forced request, Flow order or epoch-key envelope. An action can carry zero funds. The ledger credits SOL alone: the batch that comes to a deposit of an SPL Token or Token-2022 mint sends all of it back to the record's refund address as an exit, whatever else the record asks for |
+| 2 | `ENQUEUE` | Append an inbox record for a deposit, forced request, Flow order or epoch-key envelope. An action can carry zero funds |
 | 3 | `SETTLE` | Consume a verified batch receipt, advance the state and inbox prefix and commit the exit root in one transaction. No loop pays all recipients here |
 | 4 | `CLAIM_EXIT` | Pull one exit with its leaf and 11 Merkle siblings. The outbox bitmap prevents a second claim. SOL goes to the recorded recipient. SPL Token and Token-2022 use `TransferChecked` with an exact reserve balance change |
 | 5 | `CLOSE_CONSUMED_INBOX` | Close a consumed record and return its rent |
@@ -57,6 +57,15 @@ Use a release host with Python 3.11 or newer, OpenSSL with Ed25519 support, the 
 scripts/stage-helius-devnet.sh --dry-run --rev trial1 --web trial1
 scripts/stage-helius-devnet.sh --dry-run --rev trial1 --web trial1 playwright
 ```
+
+**Try the commit first.** The vault keeps what it is opened with, so run the same binary and the same program as a network on one machine before step 1. It takes a minute or two and 8 GB of memory, on the machine that the files were built on:
+
+```sh
+scripts/check-cohort-cutover --dry-run --evidence-out tried.json --program vault.so --no-pool
+scripts/check-cohort-cutover --live-devnet --evidence tried.json --program vault.so
+```
+
+The first makes a network with new keys that settles by proof. Users go their whole way on it at once, others ask for what is not theirs and have to be refused for that, and the simulator of the markets runs beside it. `tried.json` has the commit, the hashes of the program and the binary, the vault's address, the members' keys, the transactions and the state after each batch. The second sends nothing. It refuses, with exit code 2, unless the tree is clean, HEAD is `main` at the remote, and `tried.json` is of that commit and that program; then it prints the steps above.
 
 3. On the staging host select one subcommand per invocation, with the same tags and `--execute-stage`. Run `network` first. It creates fresh keys and the manifest. Back up the permanent keys securely and follow the [key erasure rules](consensus.md#keys-that-forget). Compare the roster and all pins with the intended deployment. Keep `DSIG_VULKAN_CACHE_DIR` on persistent storage. Away from the checkout, `SSQ_L1_DIR` needs its sibling `verifier` directory and `solana_squared_root.semstate` from the same release.
 4. Run `program` to deploy all four programs with those keys. This spends Devnet SOL. Verify their identities, bytes and upgrade authorities. Run `bootstrap` to fund the public faucet, open the vault, supply liquidity and bond the producers. Never replace the generated payer and faucet keys after keygen.
@@ -134,7 +143,7 @@ In `sequencer.toml`:
 | Key | Default | |
 |---|---|---|
 | `gather_ms` | 200 | How long a batch stays open after its first request, and as long again for each batch that waits for Solana. A batch that has no more room is closed at once. Devnet has 4,000 |
-| `round_timeout_ms` | 1,500 | How long a round of votes may take. Members that are slower do not keep private orders and envelopes out: the sequencer gives them twice the time that their last signatures took, up to 20 rounds and 30 seconds at the least, and as long again to open what a quorum has sealed. No batch is made meanwhile |
+| `round_timeout_ms` | 1,500 | How long a round of votes may take |
 | `prover_keys` | none | Public keys of provers outside that the network waits for as for its own |
 | `prover_lamports` | 10,000 as `keygen` writes it, 0 without | [What provers outside are paid](provers.md#getting-paid) for the proof by which a batch settles alone. `payer.key` pays it |
 | `provers_share_fees` | false | Whether `payer.key` also pays outside provers [the part of a batch's fees that is for its proving](provers.md#getting-paid) |

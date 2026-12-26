@@ -57,6 +57,10 @@ private def bothArms : Bool := Id.run do
     unless checkTrace b [byte] t do return false
     unless t.output.data == #[if byte == 0 then 9 else 7] &&
         accepts b [byte] t.output.data.toList t.visits do return false
+    -- The premise of `cfgBook_complete` on a path through either arm, and on no path through the other.
+    let path := fun (x : UInt8) => instructionPath b 40 (diamond.initState [x.toBitVec])
+    unless checkLaneBudget b t.output.data.toList 40 (firstFrame b bs) (path byte) &&
+      !checkLaneBudget b t.output.data.toList 40 (firstFrame b bs) (path (byte ^^^ 1)) do return false
     unless t.visits.any (fun v => match v with
       | .fast j taken => j == i && taken == (byte == 0)
       | _ => false) do return false

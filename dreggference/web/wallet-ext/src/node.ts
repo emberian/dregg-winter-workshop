@@ -3,6 +3,7 @@
 // find out with the wallet's module. A node that is reached through relays (`solana-squared onion-gateway`) has the gateway's URL here.
 import type { NodeDesk, NodeSets, NodeTree } from "./credentials.ts";
 import type { Published } from "./tape.ts";
+import { readState } from "./record-history.ts";
 import { encode } from "./wire.ts";
 
 /** For how many slots after the next one a one-time key signs. A batch is a slot. Whichever batch up to the last of them takes the action, one key signed it once: so what waited at the
@@ -250,14 +251,7 @@ export type NodeLetter = { number: string; envelope_hex: string };
 /** The node has another directory by now than the one it was asked of. */
 export class Changed extends Error {}
 
-/** The lists of a shielded account that only grow, as a node gave them last, by its URL. */
-type Grows = { leaves: unknown[]; spent: string[]; records: unknown[] };
-const had = new Map<string, Grows>();
-/** `old` with what came since: `got` begins with the last of `old`, or it is of another history. */
-function joined<T>(old: T[], got: T[]): T[] | undefined {
-  if (!old.length) return got;
-  return JSON.stringify(got[0]) === JSON.stringify(old.at(-1)) ? [...old, ...got.slice(1)] : undefined;
-}
+export type MarketStanding = { address: string; account: NodeAccount | null; notes: Record<string, unknown> };
 
 export class Node {
   readonly url: string;
@@ -287,15 +281,7 @@ export class Node {
   network(): Promise<Record<string, unknown>> { return this.#ask("/network"); }
   /** The last batch, and the shielded account whole. Of its lists a node is asked for what came since the last look, whatever is this wallet's in them. */
   async state(): Promise<NodeState> {
-    const old = had.get(this.url), from = (l: unknown[]) => Math.max(l.length - 1, 0);
-    let s = await this.#ask<NodeState>(old ? `/state?leaves=${from(old.leaves)}&spent=${from(old.spent)}&records=${from(old.records)}` : "/state");
-    if (old && s.of) {
-      const of = s.of as NonNullable<NodeState["of"]> & Grows;
-      const leaves = joined(old.leaves, of.leaves), spent = joined(old.spent, of.spent), records = joined(old.records, of.records);
-      s = leaves && spent && records ? { ...s, of: { ...of, leaves, spent, records } } : await this.#ask<NodeState>("/state");
-    }
-    if (s.of) { const { leaves, spent, records } = s.of as unknown as Grows; had.set(this.url, { leaves, spent, records }); }
-    return s;
+    return readState(this.url, path => this.#ask(path));
   }
   /** The batch that an action sent now goes into, and its slot. */
   next(): Promise<{ seq: string; slot: string }> { return this.#ask("/next"); }
@@ -312,6 +298,21 @@ export class Node {
   chains(): Promise<{ followed_hex: string } | null> { return this.#ask("/chains"); }
   /** What an order would come to now, if nobody else came. */
   marketQuote<T>(of: Record<string, unknown>): Promise<T> { return this.#ask("/markets/quote", actionJson(of), LOOK); }
+  /** One public snapshot for the positions view. Older nodes only know claim_notes. */
+  async standings(addresses: string[]): Promise<(MarketStanding | null)[]> {
+    if (!addresses.length) return [];
+    try {
+      const rows = await this.marketQuote<(MarketStanding | null)[]>({ venue: "standings", addresses });
+      if (!Array.isArray(rows) || rows.length !== addresses.length) throw new Error("Incomplete market standings.");
+      return rows;
+    } catch (e) {
+      if (!(e instanceof Error && /unknown variant.*standings|unsupported.*standings/i.test(e.message))) throw e;
+      return Promise.all(addresses.map(async address => {
+        const [account, notes] = await Promise.all([this.account(address), this.marketQuote<Record<string, unknown>>({ venue: "claim_notes", address })]);
+        return { address, account, notes };
+      }));
+    }
+  }
   /** What an order is sealed with for the batch that is being made. An error while a batch is with the committee. */
   slotKeys(): Promise<SlotKeys> { return this.#ask("/slot-keys"); }
   /** One more ticket of the epoch's slab. An error when they are all given out. */

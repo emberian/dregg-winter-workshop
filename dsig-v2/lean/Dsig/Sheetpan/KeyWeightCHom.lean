@@ -442,7 +442,7 @@ theorem trTarget_hom (z zw : UInt64) (eta : H₁) : φ (trTarget z zw eta) = trT
 
 theorem trWeight_hom (z zw : UInt64) (eta : H₁) (hb hn : UInt64) :
     φ (trWeight z zw eta hb hn) = trWeight z zw (φ eta) hb hn := by
-  unfold trWeight
+  unfold trWeight restartSum
   simp only [trLiftWidth_hom hφ, rd_hom hφ, segVars_hom hφ, segOffset_hom hφ, wordStart_hom hφ,
     sum_hom hφ, sumIf_hom hφ, prod_hom hφ, hφ.mul, hφ.add, one_hom hφ, zero_hom hφ, vat_hom hφ, eqIdx_hom hφ,
     mono_hom hφ, monoEqAp_hom hφ, tildeGf_hom hφ, apply_ite φ]

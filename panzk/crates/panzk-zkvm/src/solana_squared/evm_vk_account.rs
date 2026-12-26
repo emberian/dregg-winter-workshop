@@ -641,24 +641,22 @@ pub struct Terms {
     pub holds: bool,
     /// The [`Venue::digest`] that whoever receives shows a credential for.
     pub venue: Option<Digest>,
-    /// The one admitted circuit for this account. None permits only direct transitions.
-    pub circuit: Option<Digest>,
 }
 
 impl Terms {
     /// A token with WETH9's deployed bytes: the terms of Lean's theorems.
     pub fn weth9(chain: u64, token: Address, reserve: Address, asset: Asset, unit: u64) -> Self {
-        Terms { chain, token, reserve, asset, unit, code: WETH9_CODE, balances: 3, holds: false, venue: None, circuit: None }
+        Terms { chain, token, reserve, asset, unit, code: WETH9_CODE, balances: 3, holds: false, venue: None }
     }
 
     /// USDC as Base has it. `code` is the hash of the contract's bytes in the account's state.
     pub fn usdc_on_base(reserve: Address, asset: Asset, code: Word) -> Self {
-        Terms { chain: BASE, token: BASE_USDC, reserve, asset, unit: 1, code, balances: 9, holds: true, venue: None, circuit: None }
+        Terms { chain: BASE, token: BASE_USDC, reserve, asset, unit: 1, code, balances: 9, holds: true, venue: None }
     }
 
     /// A tokenized equity on Robinhood Chain, which nobody receives without a credential at `venue`. Where its balances are is of the contract's code.
     pub fn equity(token: Address, reserve: Address, asset: Asset, unit: u64, code: Word, balances: u64, venue: Digest) -> Self {
-        Terms { chain: ROBINHOOD, token, reserve, asset, unit, code, balances, holds: false, venue: Some(venue), circuit: None }
+        Terms { chain: ROBINHOOD, token, reserve, asset, unit, code, balances, holds: false, venue: Some(venue) }
     }
 
     /// Whether these terms describe the formally verified WETH9 token contract
@@ -674,23 +672,20 @@ impl Terms {
     pub fn vk(&self) -> Digest {
         let framed = |b: &[u8]| [&(b.len() as u64).to_le_bytes()[..], b].concat();
         let desc = [&self.chain.to_le_bytes()[..], &self.token, &self.reserve, &self.asset.to_le_bytes(), &self.unit.to_le_bytes()].concat();
-        let mut rule = if self.is_verified_weth9() {
+        let rule = if self.is_verified_weth9() {
             [framed(b"Weth9BlockCircuit.batchKey/v1"), framed(&self.code)].concat()
         } else {
             let more = [&self.balances.to_le_bytes()[..], &[self.holds as u8], self.venue.as_ref().map_or(&[][..], |v| v)].concat();
             [framed(b"solana-squared.evm-token/v1"), framed(&self.code), framed(&more)].concat()
         };
         let mut root = [0; 32];
-        if let Some(pin) = self.circuit {
-            rule.extend(framed(&pin));
-        }
         turboshake256(&rule, 0x1F, &mut root);
         digest50(b"SSQMOSVK1", &[&desc, &root])
     }
 
     /// Canonical wire encoding of [`Terms`].
     pub fn to_bytes(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(107 + 50 * (self.venue.iter().count() + self.circuit.iter().count()));
+        let mut out = Vec::with_capacity(106 + if self.venue.is_some() { 50 } else { 0 });
         self.write_bytes(&mut out);
         out
     }
@@ -704,9 +699,10 @@ impl Terms {
         out.extend_from_slice(&self.code);
         out.extend_from_slice(&self.balances.to_le_bytes());
         out.push(u8::from(self.holds));
-        for digest in [self.venue, self.circuit] {
-            out.push(u8::from(digest.is_some()));
-            if let Some(v) = digest {
+        match self.venue {
+            None => out.push(0),
+            Some(v) => {
+                out.push(1);
                 out.extend_from_slice(&v);
             }
         }
@@ -736,12 +732,7 @@ impl Terms {
             1 => Some(take_arr::<50>(b)?),
             _ => return None,
         };
-        let circuit = match take_u8(b)? {
-            0 => None,
-            1 => Some(take_arr::<50>(b)?),
-            _ => return None,
-        };
-        Some(Terms { chain, token, reserve, asset, unit, code, balances, holds, venue, circuit })
+        Some(Terms { chain, token, reserve, asset, unit, code, balances, holds, venue })
     }
 
     /// The account's commitment to a state's root after `seq` batches (Lean `Terms.commit`).
@@ -1078,9 +1069,6 @@ impl Weth9ZkProof {
     ) -> Check<(Word, Ran, Vec<Transfer>)> {
         if !terms.is_verified_weth9() {
             return Err(Refused::Token);
-        }
-        if terms.circuit != Some(self.circuit_digest) {
-            return Err(Refused::Proof);
         }
         let circuit = circuits.get(&self.circuit_digest).ok_or(Refused::Proof)?;
         if circuit.digest50() != &self.circuit_digest || circuit.pub_io_len() != 17 {

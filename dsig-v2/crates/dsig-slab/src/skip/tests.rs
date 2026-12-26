@@ -243,8 +243,8 @@ fn kernel_time() {
 #[cfg(feature = "vulkan")]
 #[test]
 fn the_gpu_prover_sends_the_cpu_messages() {
-    use crate::gpu::{GpuService, SKIP_GPU_MIN_ROWS, try_with_gpu};
-    let service = GpuService::start().expect("a Vulkan device for the GPU prover");
+    use crate::gpu::{SKIP_GPU_MIN_ROWS, try_with_gpu};
+    let Some(service) = crate::gpu::test_service() else { return };
     let d = domain();
     let big = SKIP_GPU_MIN_ROWS.trailing_zeros() as usize;
     for (seed, vars, zero) in [(41u64, vec![big + 1, big, 9], None), (42, vec![19, big], Some(PINNED)), (43, vec![big], Some(big - 3))] {

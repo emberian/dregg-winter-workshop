@@ -1,4 +1,5 @@
 import Dsig.Compiler.RegionDescriptor.WordCells
+import Dsig.Ir.ValidateFast
 
 /-! # `Dsig.Compiler.RegionDescriptor.WordWitness` — the honest witness of a word circuit
 
@@ -951,7 +952,7 @@ theorem nTable_name : nTable.name = "n" := rfl
 theorem nTable_logRows : nTable.logRows = 8 := rfl
 theorem nhVals_ok : nhVals.length = 256 ∧ nhVals.all (fun x => decide (x < p61)) = true := by decide +kernel
 theorem naVals_ok : naVals.length = 256 ∧ naVals.all (fun x => decide (x < p61)) = true := by decide +kernel
-set_option linter.unusedSimpArgs false in
+open Dsig.Ir.ValidateFast in
 set_option maxRecDepth 16384 in
 set_option maxHeartbeats 8000000 in
 /-- The descriptor of a well-formed word circuit of at most `2 ^ 24` gates passes
@@ -980,15 +981,16 @@ theorem wDescriptor_valid (hwf : WGatesWF c.gates) (hfit : c.gates.length ≤ 2 
   have p9 := eq_true (wColVals_lt c (fun _ g => wqxor g) p61 (fun r _ => Nat.lt_trans (wpre_lt_wqxor c.gates[r]?) (by decide)))
   have p10 := eq_true (wColVals_lt c (fun _ g => wqmux g) p61 (fun r _ => Nat.lt_trans (wpre_lt_wqmux c.gates[r]?) (by decide)))
   have p11 := eq_true (wColVals_lt c (fun _ g => wqconst g) p61 (fun r _ => Nat.lt_trans (wpre_lt_wqconst c.gates[r]?) (by decide)))
-  simp +decide [validateDescriptor, validateTable, wd_tables, wd_gates, wd_pulls, wd_buses, wd_bounds,
-    wd_keccak, wd_find_w, wd_find_r, wd_find_n, wTable_name, wTable_logRows, rTable_name, rTable_logRows,
-    nTable_name, nTable_logRows, nhVals_ok, naVals_ok,
-    wTable, rTable, nTable, wDataCols, wLimbCols, wByteCols, wNibCols, wRanged, wScaled, wAndLimbs, nibs, xnC,
-    ynC, anC, loB, hiB, rMultCols, nMultCols, EmitColumn.name, h1, h2, hlen, v1, v2, v3, v4, p0, p1, p2, p3, p4, p5, p6, p7, p8, p9, p10, p11,
-    wGates, wGatesW, wSplitGates, wNibGates, splitGate, nibXGate, nibYGate, nibALoGate, nibAHiGate, nib4,
-    wPulls, wWirePulls, wBytePulls, wScaledPulls, wNibPulls, wirePull, bytePull, scaledPull, nibPull,
-    findColumn, tupleValidOn, affineValidOn,
-    isUnitNumerator, gBoolC0_table, gBoolC0_valid, gBoolC0_degree, gBoolC1_table, gBoolC1_valid, gBoolC1_degree, gBoolE_table, gBoolE_valid, gBoolE_degree, gAddLo_table, gAddLo_valid, gAddLo_degree, gAddHi_table, gAddHi_valid, gAddHi_degree, gSubLo_table, gSubLo_valid, gSubLo_degree, gSubHi_table, gSubHi_valid, gSubHi_degree, gLtuLo_table, gLtuLo_valid, gLtuLo_degree, gLtuHi_table, gLtuHi_valid, gLtuHi_degree, gLtuOLo_table, gLtuOLo_valid, gLtuOLo_degree, gLtuOHi_table, gLtuOHi_valid, gLtuOHi_degree, gMulLo_table, gMulLo_valid, gMulLo_degree, gMulHi_table, gMulHi_valid, gMulHi_degree, gMulhL0_table, gMulhL0_valid, gMulhL0_degree, gMulhL1_table, gMulhL1_valid, gMulhL1_degree, gMulhH0_table, gMulhH0_valid, gMulhH0_degree, gMulhH1_table, gMulhH1_valid, gMulhH1_degree, gAndLo_table, gAndLo_valid, gAndLo_degree, gAndHi_table, gAndHi_valid, gAndHi_degree, gOrLo_table, gOrLo_valid, gOrLo_degree, gOrHi_table, gOrHi_valid, gOrHi_degree, gXorLo_table, gXorLo_valid, gXorLo_degree, gXorHi_table, gXorHi_valid, gXorHi_degree, gMuxZ_table, gMuxZ_valid, gMuxZ_degree, gMuxTLo_table, gMuxTLo_valid, gMuxTLo_degree, gMuxTHi_table, gMuxTHi_valid, gMuxTHi_degree, gMuxOLo_table, gMuxOLo_valid, gMuxOLo_degree, gMuxOHi_table, gMuxOHi_valid, gMuxOHi_degree, gConstLo_table, gConstLo_valid, gConstLo_degree, gConstHi_table, gConstHi_valid, gConstHi_degree, gPubLo_table, gPubLo_valid, gPubLo_degree, gPubHi_table, gPubHi_valid, gPubHi_degree]
+  -- Prove the only part that depends on circuit data separately. The
+  -- remaining schema sees just the column names through the verified trie.
+  have ht : fastValidateTable (wTable c) =
+      ByteTrie.insertAll ByteTrie.empty ((wTable c).columns.map EmitColumn.name) := by
+    unfold fastValidateTable
+    apply if_pos
+    simp +decide [wTable, wDataCols, wLimbCols, wByteCols, wNibCols, wRanged, wAndLimbs, nibs, xnC,
+      ynC, anC, loB, hiB, EmitColumn.name, h1, h2, hlen, v1, v2, v3, v4, p0, p1, p2, p3, p4, p5, p6, p7, p8, p9, p10, p11]
+  apply validateDescriptor_of_fastValidate
+  simp only [fastValidateDescriptor, wd_tables, fastValidateTables, ht]
   rfl
 
 end Valid

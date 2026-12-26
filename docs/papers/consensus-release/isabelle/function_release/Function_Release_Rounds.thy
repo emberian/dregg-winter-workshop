@@ -1,96 +1,23 @@
 theory Function_Release_Rounds
-  imports Function_Release_Compare Function_Release_Order
+  imports Function_Release_Compare Function_Release_Order Function_Release_Clamp
 begin
 
 text \<open>
-  The clearing in both fill modes, round by round, as the validators run it (clear.rs: \<open>reach\<close>,
-  \<open>search\<close>, \<open>allocate\<close>), and the simulator's version. The validators' program (\<open>rclr\<close>) gets the
+  The clearing in both modes, round by round, as the validators run it (clear.rs: \<open>reach\<close>,
+  \<open>search\<close>, \<open>clamp\<close>, \<open>allocate\<close>; turning.rs), and the simulator's version. The fills are computed
+  under the sharing: the units at the price are split by side, the 2 B residuals are searched in
+  blocks of width \<open>csz (2 * B)\<close> without opening a sign, and what is opened is the fill plus its pad. The validators' program (\<open>rclr\<close>) gets the
   rows of the live orders. The simulator's (\<open>sclr\<close>) gets the secret-free parts of these rows,
   the number of orders, the price, uniform values \<open>xv\<close> for the digit openings, and the padded
   results \<open>zv\<close>. The main statement is \<open>clear_sim\<close>: against every adversary the two have the
   same distribution of what is posted, and end with the same result.
 \<close>
 
-section \<open>Fills\<close>
-
-definition ahead :: "nat \<Rightarrow> block list \<Rightarrow> nat \<Rightarrow> int" where
-  "ahead p X i = (\<Sum>j\<leftarrow>[0..<i]. int (uat 0 p (X ! j)))"
-
-lemma ahead_Cons: "ahead p (b # X) (Suc i) = int (uat 0 p b) + ahead p X i"
-proof -
-  have "map (\<lambda>j. int (uat 0 p ((b # X) ! j))) [0..<Suc i] = int (uat 0 p b) # map (\<lambda>j. int (uat 0 p (X ! j))) [0..<i]"
-    by (simp add: map_upt_Suc del: upt_Suc)
-  then show ?thesis by (simp add: ahead_def del: upt_Suc)
-qed
-
-lemma ahead_nonneg: "0 \<le> ahead p X i" unfolding ahead_def by (rule sum_list_nonneg) auto
-
-lemma fills_nth: "i < length X \<Longrightarrow> int (fills p left X ! i) =
-   (if p < fst (X ! i) then int (fst (snd (X ! i))) else if p = fst (X ! i) then min (max (int left - ahead p X i) 0) (int (fst (snd (X ! i)))) else 0)"
-proof (induction X arbitrary: left i)
-  case Nil
-  then show ?case by simp
-next
-  case (Cons b X)
-  show ?case
-  proof (cases i)
-    case 0
-    then show ?thesis by (auto simp add: ahead_def min_def)
-  next
-    case (Suc i')
-    then have i': "i' < length X" using Cons.prems by simp
-    have a: "0 \<le> ahead p X i'" by (rule ahead_nonneg)
-    consider "p < fst b" | "p = fst b" | "fst b < p" by linarith
-    then show ?thesis
-    proof cases
-      case 1
-      then show ?thesis unfolding Suc ahead_Cons using Cons.IH[OF i', of left] by (simp add: uat_def)
-    next
-      case 2
-      then have "max (int (left - fst (snd b)) - ahead p X i') 0 = max (int left - (int (uat 0 p b) + ahead p X i')) 0"
-        using a by (auto simp add: uat_def max_def)
-      note m = this
-      show ?thesis unfolding Suc ahead_Cons m[symmetric] using Cons.IH[OF i', of "left - fst (snd b)"] 2 by simp
-    next
-      case 3
-      then show ?thesis unfolding Suc ahead_Cons using Cons.IH[OF i', of left] by (simp add: uat_def)
-    qed
-  qed
-qed
-
-text \<open>The units left after the strict demand, less the units at the price ahead of order i.\<close>
-
-definition turn :: "block list \<Rightarrow> nat \<Rightarrow> int" where
-  "turn X i = int (offered X) - int (strict X (price X)) - ahead (price X) X i"
-
-lemma ahead_le: "i \<le> length X \<Longrightarrow> ahead p X i \<le> int (at_price X p)"
-proof -
-  assume i: "i \<le> length X"
-  have "(\<Sum>j\<leftarrow>[0..<i]. uat 0 p (X ! j)) + (\<Sum>j\<leftarrow>[i..<length X]. uat 0 p (X ! j)) = (\<Sum>j\<leftarrow>[0..<length X]. uat 0 p (X ! j))"
-  proof -
-    have "[0..<i + (length X - i)] = [0..<i] @ [i..<i + (length X - i)]" by (rule upt_add_eq_append) simp
-    then have "[0..<length X] = [0..<i] @ [i..<length X]" using i by simp
-    then show ?thesis by (simp only: map_append sum_list_append)
-  qed
-  also have "\<dots> = at_price X p"
-    unfolding coded_last(1)[of p X, symmetric] by (rule arg_cong[where f = sum_list], rule nth_equalityI) simp_all
-  finally have "(\<Sum>j\<leftarrow>[0..<i]. uat 0 p (X ! j)) \<le> at_price X p" by linarith
-  moreover have "ahead p X i = int (\<Sum>j\<leftarrow>[0..<i]. uat 0 p (X ! j))" unfolding ahead_def by (induction i) simp_all
-  ultimately show ?thesis by simp
-qed
-
-lemma at_strict_total: "strict X p + at_price X p \<le> units_total X"
-  by (induction X) (auto simp add: strict_def at_price_def units_total_def)
-
-lemma turn_bound: "i \<le> length X \<Longrightarrow> \<bar>turn X i\<bar> \<le> int (units_total X)"
-  using ahead_le[of i X "price X"] ahead_nonneg[of "price X" X i] at_strict_total[of X "price X"] price_clears[of X] supply_le_total[of X]
-  unfolding turn_def by linarith
-
 section \<open>Programs\<close>
 
 locale rounds = gadgets pt n f C num P LL NH + order_shape wz bts
   for pt :: "nat \<Rightarrow> 'f::{field,finite}" and n f C num P LL NH wz bts +
-  fixes stp :: "nat \<Rightarrow> nat list" and bit :: bool and nc :: nat and wts :: "'f list \<Rightarrow> nat \<Rightarrow> 'f"
+  fixes stp :: "nat \<Rightarrow> nat list" and bit :: bool and nc nl :: nat and wts :: "'f list \<Rightarrow> nat \<Rightarrow> nat \<Rightarrow> 'f"
   assumes stp: "w \<in> set wz \<Longrightarrow> sum_list (stp w) = w" and wz: "wz \<noteq> []"
     and bit: "bit \<Longrightarrow> bts = 0"
 begin
@@ -116,12 +43,37 @@ definition su' where "su' pl j x su o1 = (if j = 0 \<and> bts \<noteq> 0 then sm
 definition rowf where
   "rowf B pl w j x st su h = (\<Sum>o1\<leftarrow>[0..<B]. st o1 + (\<Sum>h'\<leftarrow>[Suc h..<2 ^ w]. gg pl j x o1 h') - su o1)"
 definition st' where "st' pl w j x st d o1 = st o1 + (\<Sum>h'\<leftarrow>[Suc d..<2 ^ w]. gg pl j x o1 h')"
-definition turnf where
-  "turnf B aa st su o1 = (\<Sum>o2\<leftarrow>[0..<B]. su o2 - st o2) - (\<Sum>o2\<leftarrow>[0..<o1]. aa o2)"
+
+text \<open>The clamp. \<open>sl\<close> are the units at the price of the sellers; \<open>wrow i\<close> is what the i-th turn takes,
+  \<open>rrow k\<close> what is left before the k-th; \<open>us\<close> are the signs of the heads of the blocks, \<open>erow j\<close> marks
+  the block in which the signs turn, \<open>pk\<close> the residuals of the marked block, \<open>brow q\<close> its place q,
+  \<open>vs\<close> the signs of its places but the first; \<open>mrow k\<close> is the positive part of \<open>rrow k\<close>, and \<open>frow o1\<close>
+  the fill.\<close>
+
+definition wrow where "wrow B aa sl i = (if i < B then aa i - sl ! i else sl ! (2 * B - 1 - i))"
+definition rrow where
+  "rrow B aa st su sl k = (\<Sum>o2\<leftarrow>[0..<B]. su o2 - st o2) - (\<Sum>i\<leftarrow>[0..<k]. wrow B aa sl i)"
+definition erow where "erow m us j = (if Suc j < cct m then us ! j - us ! Suc j else us ! j)"
+definition brow where
+  "brow m pk q = (\<Sum>j\<leftarrow>[0..<cct m]. if j * csz m + q < m then pk ! (j * csz m + q) else 0)"
+definition cfac where
+  "cfac m x us pk vs kb = (if snd kb then (vs ! (fst kb mod csz m - 1), pk ! fst kb) else (us ! Suc (fst kb div csz m), x (fst kb)))"
+definition lkp :: "(nat \<times> bool) list \<Rightarrow> 'f poly list \<Rightarrow> nat \<times> bool \<Rightarrow> 'f poly" where "lkp ks ts y = the (map_of (zip ks ts) y)"
+definition mrow where
+  "mrow m pk ts k = (if k < m then (if Suc (k div csz m) < cct m then lkp (clst m) ts (k, False) else 0)
+     + (if 0 < k mod csz m then lkp (clst m) ts (k, True) else pk ! k) else 0)"
+definition frow where
+  "frow B st pk ts o1 = st o1 + ((mrow (2 * B) pk ts o1 - mrow (2 * B) pk ts (Suc o1))
+     + (mrow (2 * B) pk ts (2 * B - 1 - o1) - mrow (2 * B) pk ts (2 * B - o1)))"
+
+text \<open>The certificate: units are conserved, and a fill at the price is all of the order or nothing.
+  Its \<open>nl\<close> limbs are the coordinates of one element of the extension field; \<open>w\<close> is one limb of the
+  weights.\<close>
+
 definition acc where
-  "acc B w st su aa tk tm = smult (w 0) (\<Sum>o1\<leftarrow>[0..<B]. (st o1 + tk ! o1) - su o1) + (\<Sum>o1\<leftarrow>[0..<B]. smult (w (Suc o1)) (tm ! o1))"
+  "acc B w x su tm = smult (w 0) (\<Sum>o1\<leftarrow>[0..<B]. x o1 - su o1) + (\<Sum>o1\<leftarrow>[0..<B]. smult (w (Suc o1)) (tm ! o1))"
 definition arg where
-  "arg B st aa tk = map (\<lambda>o1. ((st o1 + tk ! o1) - st o1, aa o1 - ((st o1 + tk ! o1) - st o1))) [0..<B]"
+  "arg B st aa x = map (\<lambda>o1. (x o1 - st o1, aa o1 - (x o1 - st o1))) [0..<B]"
 
 text \<open>The validators' program. A sign that is neither 0 nor 1, or a one after a zero, and a
   certificate that is not 0 stop the batch with an error.\<close>
@@ -145,13 +97,19 @@ fun rsrch where
 definition rfin where
   "rfin B pl p v = Opn (map (\<lambda>o1. v o1 + pl (PP o1)) [0..<B]) (\<lambda>zs. Ret (p, zs))"
 
+definition rclamp where
+  "rclamp B sel aa st su k = prods (map (\<lambda>o1. (aa o1, sel o1)) [0..<B]) [] (\<lambda>sl _.
+     gts (bd B) (map (\<lambda>j. rrow B aa st su sl (j * csz (2 * B))) [0..<cct (2 * B)]) (\<lambda>us.
+     prods (map (\<lambda>i. (erow (2 * B) us (i div csz (2 * B)), rrow B aa st su sl i)) [0..<2 * B]) [] (\<lambda>pk _.
+     gts (bd B) (map (brow (2 * B) pk) [1..<csz (2 * B)]) (\<lambda>vs.
+     prods (map (cfac (2 * B) (rrow B aa st su sl) us pk vs) (clst (2 * B))) [] (\<lambda>ts _.
+     k (frow B st pk ts))))))"
+
 definition rfill where
-  "rfill B pl p aa st su = (if \<not> bit
-     then prods (map (\<lambda>o1. (aa o1, turnf B aa st su o1)) [0..<B]) [] (\<lambda>v _. rfin B pl p (\<lambda>o1. v ! o1))
-     else gts (bd B) (map (turnf B aa st su) [0..<B]) (\<lambda>ts. coins nc (\<lambda>co.
-       prods (map (\<lambda>o1. (aa o1, ts ! o1)) [0..<B]) co (\<lambda>tk cv.
-       prods (arg B st aa tk) [] (\<lambda>tm _. Opn [acc B (wts cv) st su aa tk tm] (\<lambda>ce.
-         if ce = [0] then rfin B pl p (\<lambda>o1. st o1 + tk ! o1) else Fail))))))"
+  "rfill B pl p aa st su = rclamp B (\<lambda>o1. pl (PS o1)) aa st su (\<lambda>x. if \<not> bit then rfin B pl p x
+     else coins nc (\<lambda>co. prods (arg B st aa x) co (\<lambda>tm cv.
+       Opn (map (\<lambda>l. acc B (wts cv l) x su tm) [0..<nl]) (\<lambda>ce.
+         if \<forall>y\<in>set ce. y = 0 then rfin B pl p x else Fail))))"
 
 definition rclr where
   "rclr B pl = rsrch B pl wz 0 0 (at0 cr pl) (\<lambda>_. 0) (\<lambda>o1. pl (PS o1)) (rfill B pl)"
@@ -177,13 +135,18 @@ fun ssrch where
 definition sfin where
   "sfin zv B pl p v = Opn (map (\<lambda>o1. up (zv o1) (v o1 + pl (PP o1))) [0..<B]) (\<lambda>zs. Ret (p, zs))"
 
+definition sclamp where
+  "sclamp B sel aa st su k = sprods (map (\<lambda>o1. (aa o1, sel o1)) [0..<B]) [] (\<lambda>sl _.
+     sgts (bd B) (map (\<lambda>j. rrow B aa st su sl (j * csz (2 * B))) [0..<cct (2 * B)]) (\<lambda>us.
+     sprods (map (\<lambda>i. (erow (2 * B) us (i div csz (2 * B)), rrow B aa st su sl i)) [0..<2 * B]) [] (\<lambda>pk _.
+     sgts (bd B) (map (brow (2 * B) pk) [1..<csz (2 * B)]) (\<lambda>vs.
+     sprods (map (cfac (2 * B) (rrow B aa st su sl) us pk vs) (clst (2 * B))) [] (\<lambda>ts _.
+     k (frow B st pk ts))))))"
+
 definition sfill where
-  "sfill zv B pl p aa st su = (if \<not> bit
-     then sprods (map (\<lambda>o1. (aa o1, turnf B aa st su o1)) [0..<B]) [] (\<lambda>v _. sfin zv B pl p (\<lambda>o1. v ! o1))
-     else sgts (bd B) (map (turnf B aa st su) [0..<B]) (\<lambda>ts. scoins nc (\<lambda>co. rnds nc (\<lambda>cs.
-       sprods (map (\<lambda>o1. (aa o1, ts ! o1)) [0..<B]) (map2 up cs co) (\<lambda>tk cv.
-       sprods (arg B st aa tk) [] (\<lambda>tm _. Opn [up 0 (acc B (wts cv) st su aa tk tm)] (\<lambda>_.
-         sfin zv B pl p (\<lambda>o1. st o1 + tk ! o1))))))))"
+  "sfill zv B pl p aa st su = sclamp B (\<lambda>o1. pl (PS o1)) aa st su (\<lambda>x. if \<not> bit then sfin zv B pl p x
+     else scoins nc (\<lambda>co. rnds nc (\<lambda>cs. sprods (arg B st aa x) (map2 up cs co) (\<lambda>tm cv.
+       Opn (map (\<lambda>l. up 0 (acc B (wts cv l) x su tm)) [0..<nl]) (\<lambda>_. sfin zv B pl p x)))))"
 
 definition sclr where
   "sclr p0 xv zv B pl = ssrch p0 xv B pl wz 0 0 (at0 cz pl) (\<lambda>_. 0) (\<lambda>o1. pl (PS o1)) (sfill zv B pl)"
@@ -214,9 +177,10 @@ text \<open>What the search's rows hold when digit j is reached; what order o's 
 definition atv :: "block list \<Rightarrow> nat \<Rightarrow> nat \<Rightarrow> 'f" where
   "atv X o1 j = of_nat (uat (sum_list (drop j wz)) (price X div 2 ^ sum_list (drop j wz)) (X ! o1))"
 
-definition rslt :: "block list \<Rightarrow> nat \<Rightarrow> 'f" where
-  "rslt X o1 = (if bit then of_nat (ust 0 (price X) (X ! o1)) + of_nat (uat 0 (price X) (X ! o1)) * indi (0 < turn X o1)
-     else of_nat (uat 0 (price X) (X ! o1)) * of_int (turn X o1))"
+definition fillv :: "block list \<Rightarrow> nat \<Rightarrow> nat" where
+  "fillv X o1 = side_fills (price X) (offered X - strict X (price X)) X ! o1"
+
+definition rslt :: "block list \<Rightarrow> nat \<Rightarrow> 'f" where "rslt X o1 = of_nat (fillv X o1)"
 
 definition goodb :: "block list \<Rightarrow> bool" where
   "goodb X \<longleftrightarrow> (\<forall>b\<in>set X. wfb b) \<and> 2 * bd (length X) + 1 \<le> int P"
@@ -614,20 +578,293 @@ proof (rule lrun_Opn_rl[where s = zv])
     by (rule rl_eq) (simp add: zv[OF o1])
 qed simp_all
 
-lemma unit_fill:
-  assumes "bts = 0"
-  shows "(\<Sum>o1\<leftarrow>[0..<B]. int (ust 0 p0 (X ! o1)) + int (if 0 < turn X o1 then uat 0 p0 (X ! o1) else 0) - int (sup1 (X ! o1))) = 0"
+lemma gts_rl:
+  assumes r: "\<And>x. x \<in> set xs \<Longrightarrow> rl (of_int (z x)) (F x) (G x) \<and> \<bar>z x\<bar> \<le> bd B"
+    and k: "\<And>Rs i q h. length Rs = length xs \<Longrightarrow> \<forall>R\<in>set Rs. zr R \<Longrightarrow>
+       lrun adv K (k (map2 up (map (\<lambda>x. indi (0 < z x)) xs) Rs)) i q c h = lrun adv K (k' Rs) i q c h"
+  shows "lrun adv K (gts (bd B) (map F xs) k) i q c h = lrun adv K (sgts (bd B) (map G xs) k') i q c h"
 proof -
-  have cl: "int (offered X - strict X p0) = int (offered X) - int (strict X p0)" using price_clears[of X] by simp
-  have "int (fills p0 (offered X - strict X p0) X ! o1) = int (ust 0 p0 (X ! o1) + (if 0 < turn X o1 then uat 0 p0 (X ! o1) else 0))"
-    if o1: "o1 < B" for o1
-  proof -
-    have "fst (snd (X ! o1)) = 1" by (rule unitX[OF assms o1])
-    then show ?thesis unfolding fills_nth[OF o1] cl turn_def[symmetric] by (auto simp add: ust_def uat_def)
+  have m: "map F xs = map2 up (map of_int (map z xs)) (map G xs)"
+    unfolding map_map o_def by (rule rl_maps(1)) (use r in blast)
+  show ?thesis unfolding m
+  proof (rule gts_sim[OF K bdB])
+    show "\<bar>y\<bar> \<le> bd B" if "y \<in> set (map z xs)" for y using that r by auto
+    show "zr Y" if "Y \<in> set (map G xs)" for Y using that r by (auto simp add: rl_def)
+    fix Rs :: "'f poly list" and q h
+    assume l: "length Rs = length (map z xs)" and zR: "\<And>R. R \<in> set Rs \<Longrightarrow> zr R"
+    have e: "map (\<lambda>z. indi (0 < z)) (map z xs) = map (\<lambda>x. indi (0 < z x)) xs" by simp
+    show "lrun adv K (k (map2 up (map (\<lambda>z. indi (0 < z)) (map z xs)) Rs)) (i + length (map z xs)) q c h
+        = lrun adv K (k' Rs) (i + length (map z xs)) q c h"
+      unfolding e by (rule k) (use l zR in simp_all)
+  qed simp
+qed
+
+lemma rl_nth: "length Rs = length xs \<Longrightarrow> \<forall>R\<in>set Rs. zr R \<Longrightarrow> i < length xs \<Longrightarrow> rl (g (xs ! i)) (map2 up (map g xs) Rs ! i) (Rs ! i)"
+  by (simp add: rl_def)
+
+lemma lkp_rl:
+  "length Rs = length ks \<Longrightarrow> \<forall>R\<in>set Rs. zr R \<Longrightarrow> y \<in> set ks \<Longrightarrow> rl (g y) (lkp ks (map2 up (map g ks) Rs) y) (lkp ks Rs y)"
+  unfolding lkp_def
+proof (induction ks arbitrary: Rs)
+  case (Cons k ks)
+  then obtain R Rt where R: "Rs = R # Rt" by (cases Rs) auto
+  show ?case
+  proof (cases "y = k")
+    case True
+    then show ?thesis using Cons.prems R by (simp add: rl_def)
+  next
+    case False
+    then have "rl (g y) (the (map_of (zip ks (map2 up (map g ks) Rt)) y)) (the (map_of (zip ks Rt) y))"
+      using Cons.prems R by (intro Cons.IH) simp_all
+    then show ?thesis using False R by simp
   qed
-  then have "map (\<lambda>o1. ust 0 p0 (X ! o1) + (if 0 < turn X o1 then uat 0 p0 (X ! o1) else 0)) [0..<B] = fills p0 (offered X - strict X p0) X"
-    by (intro nth_equalityI) (simp_all only: length_map length_upt length_fills nth_map nth_upt of_nat_eq_iff add_0 diff_zero)
-  then show ?thesis unfolding int_sum3 using price_equilibrium[of X] offered_sup by simp
+qed simp
+
+subsection \<open>The clamp\<close>
+
+private abbreviation "xr \<equiv> resid p0 X"
+
+lemma clr0: "strict X p0 \<le> offered X" by (rule price_clears)
+lemma eq0: "equilibrium X p0" using price_equilibrium[of X] by blast
+
+interpretation fa: falling xr "2 * B" "csz (2 * B)"
+  by unfold_locales (simp_all add: resid_dec csz_pos)
+
+lemma fa_c: "fa.c = cct (2 * B)" by (simp add: fa.c_def cct_def)
+lemma xr_bd: "k \<le> 2 * B \<Longrightarrow> \<bar>xr k\<bar> \<le> bd B" using resid_bound[OF clr0, of k] totX by linarith
+lemma faR_bd: "q < csz (2 * B) \<Longrightarrow> \<bar>fa.R q\<bar> \<le> bd B"
+  using fa.R_place[of q] xr_bd bdB(1) by (auto dest: less_imp_le)
+
+lemma indi_u: "j < cct (2 * B) \<Longrightarrow> indi (0 < xr (j * csz (2 * B))) = of_int (fa.u j)" by (simp add: fa.u_def fa_c indi_def)
+lemma indi_v: "indi (0 < fa.R q) = of_int (fa.v q)" by (simp add: fa.v_def indi_def)
+lemma u_out: "\<not> j < cct (2 * B) \<Longrightarrow> fa.u j = 0" by (simp add: fa.u_def fa_c)
+lemma blk_in: "k < 2 * B \<Longrightarrow> k div csz (2 * B) < cct (2 * B)"
+  unfolding cct_iff by (rule le_less_trans[OF div_times_less_eq_dividend])
+
+lemma fill_value:
+  assumes o1: "o1 < B"
+  shows "of_nat (ust 0 p0 (X ! o1)) + ((of_int (max (xr o1) 0) - of_int (max (xr (Suc o1)) 0))
+     + (of_int (max (xr (2 * B - 1 - o1)) 0) - of_int (max (xr (2 * B - o1)) 0))) = (rslt X o1 :: 'f)"
+proof -
+  have "of_int (int (fillv X o1)) = (of_int (int (ust 0 p0 (X ! o1)) + ((max (xr o1) 0 - max (xr (Suc o1)) 0)
+      + (max (xr (2 * B - 1 - o1)) 0 - max (xr (2 * B - o1)) 0))) :: 'f)"
+    unfolding fillv_def side_fill_telescoped[OF clr0 o1] by (simp add: ust_def)
+  then show ?thesis unfolding rslt_def by (simp only: of_int_of_nat_eq of_int_add of_int_diff)
+qed
+
+lemma clamp_sim:
+  assumes aa: "\<forall>o1<B. rl (of_nat (uat 0 p0 (X ! o1))) (aa o1) (kaa o1)"
+    and st: "\<forall>o1<B. rl (of_nat (ust 0 p0 (X ! o1))) (st o1) (kst o1)"
+    and su: "\<forall>o1<B. rl (of_nat (sup1 (X ! o1))) (su o1) (ksu o1)"
+    and sel: "\<forall>o1<B. rl (indi (snd (snd (X ! o1)))) (sel o1) (ksel o1)"
+    and k: "\<And>x kx i q h. (\<And>o1. o1 < B \<Longrightarrow> rl (rslt X o1) (x o1) (kx o1)) \<Longrightarrow> lrun adv K (k x) i q c h = lrun adv K (k' kx) i q c h"
+  shows "lrun adv K (rclamp B sel aa st su k) i q c h = lrun adv K (sclamp B ksel kaa kst ksu k') i q c h"
+proof -
+  let ?m = "2 * B" and ?s = "csz (2 * B)" and ?c = "cct (2 * B)"
+  let ?sl = "\<lambda>o1. of_nat (uat 0 p0 (X ! o1)) * indi (snd (snd (X ! o1))) :: 'f"
+  have slv: "?sl o1 = of_nat (msell p0 (X ! o1))" for o1 by (auto simp add: uat_def msell_def indi_def)
+  have byv: "of_nat (uat 0 p0 (X ! o1)) - ?sl o1 = of_nat (mbuy p0 (X ! o1))" for o1 by (auto simp add: uat_def mbuy_def indi_def)
+  show ?thesis unfolding rclamp_def sclamp_def
+  proof (rule prods_rl[where es = "[]", unfolded list.map])
+    show "rl (of_nat (uat 0 p0 (X ! o1))) (aa o1) (kaa o1) \<and> rl (indi (snd (snd (X ! o1)))) (sel o1) (ksel o1)"
+      if "o1 \<in> set [0..<B]" for o1 using that aa sel by simp
+    fix Ss :: "'f poly list" and i q h
+    assume S: "length Ss = length [0..<B]" "\<forall>R\<in>set Ss. zr R"
+    let ?S = "map2 up (map ?sl [0..<B]) Ss"
+    have sl: "rl (of_nat (msell p0 (X ! o1))) (?S ! o1) (Ss ! o1)" if "o1 < B" for o1
+      using rl_nth[OF S, of o1 ?sl] that by (simp add: slv)
+    have w: "rl (of_nat (wdr p0 X i)) (wrow B aa ?S i) (wrow B kaa Ss i)" if i: "i < ?m" for i
+    proof (cases "i < B")
+      case True
+      have "rl (of_nat (uat 0 p0 (X ! i)) - of_nat (msell p0 (X ! i))) (aa i - ?S ! i) (kaa i - Ss ! i)"
+        by (rule rl_diff) (use aa sl True in auto)
+      then show ?thesis using True byv[of i] by (simp add: wrow_def wdr_def slv)
+    next
+      case False
+      then have "?m - 1 - i < B" using i by linarith
+      from sl[OF this] show ?thesis using False by (simp add: wrow_def wdr_def)
+    qed
+    let ?x = "rrow B aa st su ?S" and ?kx = "rrow B kaa kst ksu Ss"
+    have x: "rl (of_int (xr k)) (?x k) (?kx k)" if k: "k \<le> ?m" for k
+    proof (rule rl_eq)
+      show "rl ((\<Sum>o2\<leftarrow>[0..<B]. of_nat (sup1 (X ! o2)) - of_nat (ust 0 p0 (X ! o2))) - (\<Sum>i\<leftarrow>[0..<k]. of_nat (wdr p0 X i))) (?x k) (?kx k)"
+        unfolding rrow_def by (intro rl_diff rl_sum w) (use st su k in auto)
+      have "(\<Sum>o2\<leftarrow>[0..<B]. of_nat (sup1 (X ! o2)) - of_nat (ust 0 p0 (X ! o2))) = (\<Sum>o2\<leftarrow>[0..<B]. of_int (int (sup1 (X ! o2)) + int 0 - int (ust 0 p0 (X ! o2))) :: 'f)"
+        by simp
+      also have "\<dots> = of_int (int (offered X) - int (strict X p0))"
+        unfolding of_int_sum int_sum3 offered_sup coded_last(2)[symmetric] book_sum by simp
+      finally have a: "(\<Sum>o2\<leftarrow>[0..<B]. of_nat (sup1 (X ! o2)) - of_nat (ust 0 p0 (X ! o2))) = (of_int (int (offered X) - int (strict X p0)) :: 'f)" .
+      have b: "(\<Sum>i\<leftarrow>[0..<k]. of_nat (wdr p0 X i)) = (of_int (\<Sum>i\<leftarrow>[0..<k]. int (wdr p0 X i)) :: 'f)"
+        unfolding of_int_sum[symmetric] by simp
+      show "(\<Sum>o2\<leftarrow>[0..<B]. of_nat (sup1 (X ! o2)) - of_nat (ust 0 p0 (X ! o2))) - (\<Sum>i\<leftarrow>[0..<k]. of_nat (wdr p0 X i)) = (of_int (xr k) :: 'f)"
+        unfolding a b resid_def by simp
+    qed
+    have hd: "j * ?s \<le> ?m" if "j < ?c" for j using that unfolding cct_iff by simp
+    show "lrun adv K (gts (bd B) (map (\<lambda>j. ?x (j * ?s)) [0..<?c]) (\<lambda>us.
+          prods (map (\<lambda>i. (erow ?m us (i div ?s), ?x i)) [0..<?m]) [] (\<lambda>pk _.
+          gts (bd B) (map (brow ?m pk) [1..<?s]) (\<lambda>vs.
+          prods (map (cfac ?m ?x us pk vs) (clst ?m)) [] (\<lambda>ts _. k (frow B st pk ts)))))) i q c h
+        = lrun adv K (sgts (bd B) (map (\<lambda>j. ?kx (j * ?s)) [0..<?c]) (\<lambda>us.
+          sprods (map (\<lambda>i. (erow ?m us (i div ?s), ?kx i)) [0..<?m]) [] (\<lambda>pk _.
+          sgts (bd B) (map (brow ?m pk) [1..<?s]) (\<lambda>vs.
+          sprods (map (cfac ?m ?kx us pk vs) (clst ?m)) [] (\<lambda>ts _. k' (frow B kst pk ts)))))) i q c h"
+    proof (rule gts_rl[where z = "\<lambda>j. xr (j * ?s)"])
+      show "rl (of_int (xr (j * ?s))) (?x (j * ?s)) (?kx (j * ?s)) \<and> \<bar>xr (j * ?s)\<bar> \<le> bd B" if "j \<in> set [0..<?c]" for j
+        using x[OF hd] xr_bd[OF hd] that by simp
+      fix Us :: "'f poly list" and i q h
+      assume U: "length Us = length [0..<?c]" "\<forall>R\<in>set Us. zr R"
+      let ?U = "map2 up (map (\<lambda>j. indi (0 < xr (j * ?s))) [0..<?c]) Us"
+      have u: "rl (of_int (fa.u j)) (?U ! j) (Us ! j)" if "j < ?c" for j
+        using rl_nth[OF U, of j "\<lambda>j. indi (0 < xr (j * ?s))"] that by (simp add: indi_u)
+      have e: "rl (of_int (fa.e j)) (erow ?m ?U j) (erow ?m Us j)" if j: "j < ?c" for j
+      proof (cases "Suc j < ?c")
+        case True
+        then show ?thesis unfolding erow_def fa.e_def if_P[OF True] of_int_diff by (intro rl_diff u j)
+      next
+        case False
+        then show ?thesis unfolding erow_def fa.e_def if_not_P[OF False] using u[OF j] u_out[OF False] by simp
+      qed
+      show "lrun adv K (prods (map (\<lambda>i. (erow ?m ?U (i div ?s), ?x i)) [0..<?m]) [] (\<lambda>pk _.
+            gts (bd B) (map (brow ?m pk) [1..<?s]) (\<lambda>vs.
+            prods (map (cfac ?m ?x ?U pk vs) (clst ?m)) [] (\<lambda>ts _. k (frow B st pk ts))))) i q c h
+          = lrun adv K (sprods (map (\<lambda>i. (erow ?m Us (i div ?s), ?kx i)) [0..<?m]) [] (\<lambda>pk _.
+            sgts (bd B) (map (brow ?m pk) [1..<?s]) (\<lambda>vs.
+            sprods (map (cfac ?m ?kx Us pk vs) (clst ?m)) [] (\<lambda>ts _. k' (frow B kst pk ts))))) i q c h"
+      proof (rule prods_rl[where es = "[]", unfolded list.map])
+        show "rl (of_int (fa.e (i div ?s))) (erow ?m ?U (i div ?s)) (erow ?m Us (i div ?s)) \<and> rl (of_int (xr i)) (?x i) (?kx i)"
+          if "i \<in> set [0..<?m]" for i using that by (intro conjI e x blk_in) simp_all
+        fix Ps :: "'f poly list" and i q h
+        assume P: "length Ps = length [0..<?m]" "\<forall>R\<in>set Ps. zr R"
+        let ?P = "map2 up (map (\<lambda>i. of_int (fa.e (i div ?s)) * of_int (xr i)) [0..<?m]) Ps"
+        have p: "rl (of_int (fa.P i)) (?P ! i) (Ps ! i)" if "i < ?m" for i
+          using rl_nth[OF P, of i "\<lambda>i. of_int (fa.e (i div ?s)) * of_int (xr i)"] that by (simp add: fa.P_def)
+        have b: "rl (of_int (fa.R q)) (brow ?m ?P q) (brow ?m Ps q)" for q
+        proof (rule rl_eq)
+          show "rl (\<Sum>j\<leftarrow>[0..<?c]. if j * ?s + q < ?m then of_int (fa.P (j * ?s + q)) else 0) (brow ?m ?P q) (brow ?m Ps q)"
+            unfolding brow_def by (rule rl_sum) (auto intro: p rl_0)
+          have "(\<Sum>j\<leftarrow>[0..<?c]. if j * ?s + q < ?m then of_int (fa.P (j * ?s + q)) else 0)
+              = (\<Sum>j\<leftarrow>[0..<?c]. of_int (if j * ?s + q < ?m then fa.P (j * ?s + q) else 0) :: 'f)"
+            by (rule arg_cong[where f = sum_list], rule map_cong[OF refl]) simp
+          then show "(\<Sum>j\<leftarrow>[0..<?c]. if j * ?s + q < ?m then of_int (fa.P (j * ?s + q)) else 0) = (of_int (fa.R q) :: 'f)"
+            unfolding of_int_sum by (simp add: fa.R_def fa_c sum_list_upt)
+        qed
+        show "lrun adv K (gts (bd B) (map (brow ?m ?P) [1..<?s]) (\<lambda>vs.
+              prods (map (cfac ?m ?x ?U ?P vs) (clst ?m)) [] (\<lambda>ts _. k (frow B st ?P ts)))) i q c h
+            = lrun adv K (sgts (bd B) (map (brow ?m Ps) [1..<?s]) (\<lambda>vs.
+              sprods (map (cfac ?m ?kx Us Ps vs) (clst ?m)) [] (\<lambda>ts _. k' (frow B kst Ps ts)))) i q c h"
+        proof (rule gts_rl[where z = fa.R])
+          show "rl (of_int (fa.R q)) (brow ?m ?P q) (brow ?m Ps q) \<and> \<bar>fa.R q\<bar> \<le> bd B" if "q \<in> set [1..<?s]" for q
+            using b faR_bd that by simp
+          fix Vs :: "'f poly list" and i q h
+          assume V: "length Vs = length [1..<?s]" "\<forall>R\<in>set Vs. zr R"
+          let ?V = "map2 up (map (\<lambda>q. indi (0 < fa.R q)) [1..<?s]) Vs"
+          have v: "rl (of_int (fa.v q)) (?V ! (q - 1)) (Vs ! (q - 1))" if "0 < q" "q < ?s" for q
+          proof -
+            have "q - 1 < length [1..<?s]" "[1..<?s] ! (q - 1) = q" using that by simp_all
+            then show ?thesis using rl_nth[OF V, of "q - 1" "\<lambda>q. indi (0 < fa.R q)"] by (simp only: indi_v)
+          qed
+          let ?f = "\<lambda>kb. if snd kb then of_int (fa.v (fst kb mod ?s)) else of_int (fa.u (Suc (fst kb div ?s))) :: 'f"
+          let ?g = "\<lambda>kb. if snd kb then of_int (fa.P (fst kb)) else of_int (xr (fst kb)) :: 'f"
+          show "lrun adv K (prods (map (cfac ?m ?x ?U ?P ?V) (clst ?m)) [] (\<lambda>ts _. k (frow B st ?P ts))) i q c h
+              = lrun adv K (sprods (map (cfac ?m ?kx Us Ps Vs) (clst ?m)) [] (\<lambda>ts _. k' (frow B kst Ps ts))) i q c h"
+          proof -
+            let ?F1 = "\<lambda>kb. fst (cfac ?m ?x ?U ?P ?V kb)" and ?F2 = "\<lambda>kb. snd (cfac ?m ?x ?U ?P ?V kb)"
+            let ?G1 = "\<lambda>kb. fst (cfac ?m ?kx Us Ps Vs kb)" and ?G2 = "\<lambda>kb. snd (cfac ?m ?kx Us Ps Vs kb)"
+            have "lrun adv K (prods (map (\<lambda>kb. (?F1 kb, ?F2 kb)) (clst ?m)) [] (\<lambda>ts _. k (frow B st ?P ts))) i q c h
+                = lrun adv K (sprods (map (\<lambda>kb. (?G1 kb, ?G2 kb)) (clst ?m)) [] (\<lambda>ts _. k' (frow B kst Ps ts))) i q c h"
+            proof (rule prods_rl[where es = "[]" and s = ?f and t = ?g, unfolded list.map])
+              fix kb assume kb: "kb \<in> set (clst ?m)"
+              obtain l b where lb: "kb = (l, b)" by (cases kb)
+              have l: "l < ?m" "if b then 0 < l mod ?s else Suc (l div ?s) < ?c" using kb unfolding lb clst_in by simp_all
+              have ls: "l mod ?s < ?s" using csz_pos by simp
+              show "rl (?f kb) (?F1 kb) (?G1 kb) \<and> rl (?g kb) (?F2 kb) (?G2 kb)"
+              proof (cases b)
+                case True
+                then show ?thesis unfolding lb using l v[OF _ ls] p[OF l(1)] by (simp add: cfac_def)
+              next
+                case False
+                then show ?thesis unfolding lb using l u[of "Suc (l div ?s)"] x[of l] by (simp add: cfac_def)
+              qed
+            next
+              fix Ts :: "'f poly list" and i q h
+              assume T: "length Ts = length (clst ?m)" "\<forall>R\<in>set Ts. zr R"
+              let ?T = "map2 up (map (\<lambda>kb. ?f kb * ?g kb) (clst ?m)) Ts"
+              have t: "rl (?f kb * ?g kb) (lkp (clst ?m) ?T kb) (lkp (clst ?m) Ts kb)" if "kb \<in> set (clst ?m)" for kb
+                by (rule lkp_rl[OF T that])
+              have M: "rl (of_int (max (xr l) 0)) (mrow ?m ?P ?T l) (mrow ?m Ps Ts l)" if l: "l \<le> ?m" for l
+              proof (cases "l < ?m")
+                case False
+                then have "l = ?m" using l by simp
+                then have "max (xr l) 0 = 0" using resid_end[OF eq0] by simp
+                then show ?thesis using False by (simp add: mrow_def rl_0)
+              next
+                case True
+                let ?a = "if Suc (l div ?s) < ?c then lkp (clst ?m) ?T (l, False) else 0"
+                let ?ka = "if Suc (l div ?s) < ?c then lkp (clst ?m) Ts (l, False) else 0"
+                have A: "rl (of_int (fa.u (Suc (l div ?s)) * xr l)) ?a ?ka"
+                proof (cases "Suc (l div ?s) < ?c")
+                  case True
+                  then show ?thesis using t[of "(l, False)"] \<open>l < ?m\<close> by (simp add: clst_in)
+                next
+                  case False
+                  then show ?thesis using u_out[OF False] by (simp add: rl_0)
+                qed
+                let ?b = "if 0 < l mod ?s then lkp (clst ?m) ?T (l, True) else ?P ! l"
+                let ?kb = "if 0 < l mod ?s then lkp (clst ?m) Ts (l, True) else Ps ! l"
+                have "rl (of_int (if l mod ?s = 0 then fa.P l else fa.v (l mod ?s) * fa.P l)) ?b ?kb"
+                proof (cases "l mod ?s = 0")
+                  case True
+                  then show ?thesis using p[OF \<open>l < ?m\<close>] by simp
+                next
+                  case False
+                  then show ?thesis using t[of "(l, True)"] \<open>l < ?m\<close> by (simp add: clst_in)
+                qed
+                from rl_add[OF A this] have "rl (of_int (max (xr l) 0)) (?a + ?b) (?ka + ?kb)"
+                  unfolding of_int_add[symmetric] fa.clip[OF True] .
+                then show ?thesis unfolding mrow_def if_P[OF True] .
+              qed
+              show "lrun adv K (k (frow B st ?P ?T)) i q c h = lrun adv K (k' (frow B kst Ps Ts)) i q c h"
+              proof (rule k)
+                fix o1 assume o1: "o1 < B"
+                show "rl (rslt X o1) (frow B st ?P ?T o1) (frow B kst Ps Ts o1)"
+                  unfolding frow_def fill_value[OF o1, symmetric]
+                  by (intro rl_add rl_diff M) (use st o1 in auto)
+              qed
+            qed simp
+            then show ?thesis by simp
+          qed
+        qed
+      qed simp
+    qed
+  qed simp
+qed
+
+lemma fill_demand:
+  assumes o1: "o1 < B"
+  shows "demands (X ! o1) p0 (fillv X o1)"
+  unfolding fillv_def by (rule side_fills_demand[OF o1])
+
+lemma fill_total: "(\<Sum>o1\<leftarrow>[0..<B]. rslt X o1 - of_nat (sup1 (X ! o1))) = 0"
+proof -
+  have "map (fillv X) [0..<B] = side_fills p0 (offered X - strict X p0) X"
+    by (rule nth_equalityI) (simp_all add: fillv_def)
+  then have "(\<Sum>o1\<leftarrow>[0..<B]. fillv X o1) = offered X" using side_aware_at_clearing_price(1)[of X] by simp
+  then have "(\<Sum>o1\<leftarrow>[0..<B]. int (fillv X o1) + int 0 - int (sup1 (X ! o1))) = 0"
+    unfolding int_sum3 offered_sup by simp
+  then have "(\<Sum>o1\<leftarrow>[0..<B]. of_int (int (fillv X o1) + int 0 - int (sup1 (X ! o1)))) = (0 :: 'f)" unfolding of_int_sum by simp
+  then show ?thesis by (simp add: rslt_def)
+qed
+
+text \<open>A fill of a unit order is all of its units at the price or none.\<close>
+
+lemma unit_argmax:
+  assumes "bts = 0" and o1: "o1 < B"
+  shows "(rslt X o1 - of_nat (ust 0 p0 (X ! o1))) * (of_nat (uat 0 p0 (X ! o1)) - (rslt X o1 - of_nat (ust 0 p0 (X ! o1)))) = (0 :: 'f)"
+proof -
+  have q: "fst (snd (X ! o1)) = 1" by (rule unitX[OF assms])
+  have "fillv X o1 = ust 0 p0 (X ! o1) \<or> fillv X o1 = ust 0 p0 (X ! o1) + uat 0 p0 (X ! o1)"
+    using fill_demand[OF o1] q by (auto simp add: demands_def ust_def uat_def split: if_splits)
+  then show ?thesis by (auto simp add: rslt_def)
 qed
 
 lemma fill_sim:
@@ -635,53 +872,23 @@ lemma fill_sim:
     and st: "\<forall>o1<B. rl (of_nat (ust 0 p0 (X ! o1))) (st o1) (kst o1)"
     and su: "\<forall>o1<B. rl (of_nat (sup1 (X ! o1))) (su o1) (ksu o1)"
   shows "lrun adv K (rfill B pl p0 aa st su) i q c h = lrun adv K (sfill zv B kpl p0 kaa kst ksu) i q c h"
-proof -
-  have tn: "rl (of_int (turn X o1)) (turnf B aa st su o1) (turnf B kaa kst ksu o1)" if o1: "o1 < B" for o1
-  proof (rule rl_eq)
-    show "rl ((\<Sum>o2\<leftarrow>[0..<B]. of_nat (sup1 (X ! o2)) - of_nat (ust 0 p0 (X ! o2))) - (\<Sum>o2\<leftarrow>[0..<o1]. of_nat (uat 0 p0 (X ! o2))))
-        (turnf B aa st su o1) (turnf B kaa kst ksu o1)"
-      unfolding turnf_def by (intro rl_diff rl_sum) (use aa st su o1 in auto)
-    have "(\<Sum>o2\<leftarrow>[0..<B]. of_nat (sup1 (X ! o2)) - of_nat (ust 0 p0 (X ! o2))) = (\<Sum>o2\<leftarrow>[0..<B]. of_int (int (sup1 (X ! o2)) + int 0 - int (ust 0 p0 (X ! o2))) :: 'f)"
-      by simp
-    also have "\<dots> = of_int (int (offered X) - int (strict X p0))"
-      unfolding of_int_sum int_sum3 offered_sup coded_last(2)[symmetric] book_sum by simp
-    finally have a: "(\<Sum>o2\<leftarrow>[0..<B]. of_nat (sup1 (X ! o2)) - of_nat (ust 0 p0 (X ! o2))) = (of_int (int (offered X) - int (strict X p0)) :: 'f)" .
-    have b: "(\<Sum>o2\<leftarrow>[0..<o1]. of_nat (uat 0 p0 (X ! o2))) = (of_int (ahead p0 X o1) :: 'f)"
-      unfolding ahead_def of_int_sum[symmetric] by simp
-    show "(\<Sum>o2\<leftarrow>[0..<B]. of_nat (sup1 (X ! o2)) - of_nat (ust 0 p0 (X ! o2))) - (\<Sum>o2\<leftarrow>[0..<o1]. of_nat (uat 0 p0 (X ! o2))) = (of_int (turn X o1) :: 'f)"
-      unfolding a b turn_def by simp
-  qed
-  show ?thesis
+  unfolding rfill_def sfill_def
+proof (rule clamp_sim[OF aa st su])
+  show "\<forall>o1<B. rl (indi (snd (snd (X ! o1)))) (pl (PS o1)) (kpl (PS o1))" using pl[of "PS _"] by simp
+  fix x kx i q h assume x: "\<And>o1. o1 < B \<Longrightarrow> rl (rslt X o1) (x o1) (kx o1)"
+  show "lrun adv K (if \<not> bit then rfin B pl p0 x else coins nc (\<lambda>co. prods (arg B st aa x) co (\<lambda>tm cv.
+         Opn (map (\<lambda>l. acc B (wts cv l) x su tm) [0..<nl]) (\<lambda>ce. if \<forall>y\<in>set ce. y = 0 then rfin B pl p0 x else Fail)))) i q c h
+      = lrun adv K (if \<not> bit then sfin zv B kpl p0 kx else scoins nc (\<lambda>co. rnds nc (\<lambda>cs. sprods (arg B kst kaa kx) (map2 up cs co) (\<lambda>tm cv.
+         Opn (map (\<lambda>l. up 0 (acc B (wts cv l) kx ksu tm)) [0..<nl]) (\<lambda>_. sfin zv B kpl p0 kx))))) i q c h"
   proof (cases bit)
     case False
-    have "lrun adv K (prods (map (\<lambda>o1. (aa o1, turnf B aa st su o1)) [0..<B]) (map (\<lambda>e. up (fst e) (snd e)) []) (\<lambda>v _. rfin B pl p0 (\<lambda>o1. v ! o1))) i q c h
-        = lrun adv K (sprods (map (\<lambda>o1. (kaa o1, turnf B kaa kst ksu o1)) [0..<B]) (map (\<lambda>e. up (fst e) (snd e)) []) (\<lambda>v _. sfin zv B kpl p0 (\<lambda>o1. v ! o1))) i q c h"
-    proof (rule prods_rl[where s = "\<lambda>o1. of_nat (uat 0 p0 (X ! o1))" and t = "\<lambda>o1. of_int (turn X o1)"])
-      show "rl (of_nat (uat 0 p0 (X ! o1))) (aa o1) (kaa o1) \<and> rl (of_int (turn X o1)) (turnf B aa st su o1) (turnf B kaa kst ksu o1)"
-        if "o1 \<in> set [0..<B]" for o1 using that aa tn by simp
-      fix Rs :: "'f poly list" and q h
-      assume l: "length Rs = length [0..<B]" and z: "\<forall>R\<in>set Rs. zr R"
-      show "lrun adv K (rfin B pl p0 (\<lambda>o1. map2 up (map (\<lambda>o1. of_nat (uat 0 p0 (X ! o1)) * of_int (turn X o1)) [0..<B]) Rs ! o1)) i q c h
-          = lrun adv K (sfin zv B kpl p0 (\<lambda>o1. Rs ! o1)) i q c h"
-        by (rule fin_sim) (unfold rl_def rslt_def if_not_P[OF False], use l z in simp)
-    qed simp
-    then show ?thesis unfolding rfill_def sfill_def if_P[OF False] list.map .
+    show ?thesis unfolding if_P[OF False] by (rule fin_sim[OF x])
   next
     case True
-    have nn: "\<not> \<not> bit" using True by blast
+    then have nn: "\<not> \<not> bit" by blast
     note u = bit[OF True]
-    let ?at = "\<lambda>o1. of_nat (uat 0 p0 (X ! o1)) :: 'f" and ?st = "\<lambda>o1. of_nat (ust 0 p0 (X ! o1)) :: 'f"
-    let ?in = "\<lambda>o1. indi (0 < turn X o1)"
-    have ml: "map (turnf B aa st su) [0..<B] = map2 up (map of_int (map (turn X) [0..<B])) (map (turnf B kaa kst ksu) [0..<B])"
-      unfolding map_map o_def by (rule rl_maps(1)) (rule tn, simp)
-    have dn: "lrun adv K (coins nc (\<lambda>co. prods (map (\<lambda>o1. (aa o1, map2 up (map (\<lambda>z. indi (0 < z)) (map (turn X) [0..<B])) Rs ! o1)) [0..<B]) co (\<lambda>tk cv.
-          prods (arg B st aa tk) [] (\<lambda>tm _. Opn [acc B (wts cv) st su aa tk tm] (\<lambda>ce.
-          if ce = [0] then rfin B pl p0 (\<lambda>o1. st o1 + tk ! o1) else Fail))))) i q c h
-        = lrun adv K (scoins nc (\<lambda>co. rnds nc (\<lambda>cs. sprods (map (\<lambda>o1. (kaa o1, Rs ! o1)) [0..<B]) (map2 up cs co) (\<lambda>tk cv.
-          sprods (arg B kst kaa tk) [] (\<lambda>tm _. Opn [up 0 (acc B (wts cv) kst ksu kaa tk tm)] (\<lambda>_.
-          sfin zv B kpl p0 (\<lambda>o1. kst o1 + tk ! o1))))))) i q c h"
-      if lR: "length Rs = B" and zR: "\<forall>R\<in>set Rs. zr R" for Rs i q h
-      unfolding lrun_coins lrun_scoins lrun_rnds
+    let ?a = "\<lambda>o1. rslt X o1 - of_nat (ust 0 p0 (X ! o1)) :: 'f" and ?at = "\<lambda>o1. of_nat (uat 0 p0 (X ! o1)) :: 'f"
+    show ?thesis unfolding if_not_P[OF nn] lrun_coins lrun_scoins lrun_rnds
     proof (rule bind_spmf_cong[OF refl])
       fix cs assume "cs \<in> set_spmf (iid nc U1)"
       then have lc: "length cs = nc" by (rule set_iid_length)
@@ -690,105 +897,37 @@ proof -
         by (rule nth_equalityI) (simp_all add: lc)
       have e2: "map2 up cs (map (\<lambda>x. K (CO x)) [c..<c + nc]) = map (\<lambda>e. up (fst e) (snd e)) ?es"
         by (rule nth_equalityI) (simp_all add: lc)
-      show "lrun adv K (prods (map (\<lambda>o1. (aa o1, map2 up (map (\<lambda>z. indi (0 < z)) (map (turn X) [0..<B])) Rs ! o1)) [0..<B])
-            (map2 (\<lambda>x a. up a (K (CO x))) [c..<c + nc] cs) (\<lambda>tk cv.
-          prods (arg B st aa tk) [] (\<lambda>tm _. Opn [acc B (wts cv) st su aa tk tm] (\<lambda>ce.
-          if ce = [0] then rfin B pl p0 (\<lambda>o1. st o1 + tk ! o1) else Fail)))) i q (c + nc) h
-        = lrun adv K (sprods (map (\<lambda>o1. (kaa o1, Rs ! o1)) [0..<B]) (map2 up cs (map (\<lambda>x. K (CO x)) [c..<c + nc])) (\<lambda>tk cv.
-          sprods (arg B kst kaa tk) [] (\<lambda>tm _. Opn [up 0 (acc B (wts cv) kst ksu kaa tk tm)] (\<lambda>_.
-          sfin zv B kpl p0 (\<lambda>o1. kst o1 + tk ! o1))))) i q (c + nc) h"
-        unfolding e1 e2
-      proof (rule prods_rl[where s = ?at and t = ?in])
-        show "rl (?at o1) (aa o1) (kaa o1) \<and> rl (?in o1) (map2 up (map (\<lambda>z. indi (0 < z)) (map (turn X) [0..<B])) Rs ! o1) (Rs ! o1)"
-          if "o1 \<in> set [0..<B]" for o1 using that aa lR zR by (simp add: rl_def)
+      show "lrun adv K (prods (arg B st aa x) (map2 (\<lambda>x a. up a (K (CO x))) [c..<c + nc] cs) (\<lambda>tm cv.
+            Opn (map (\<lambda>l. acc B (wts cv l) x su tm) [0..<nl]) (\<lambda>ce. if \<forall>y\<in>set ce. y = 0 then rfin B pl p0 x else Fail))) i q (c + nc) h
+          = lrun adv K (sprods (arg B kst kaa kx) (map2 up cs (map (\<lambda>x. K (CO x)) [c..<c + nc])) (\<lambda>tm cv.
+            Opn (map (\<lambda>l. up 0 (acc B (wts cv l) kx ksu tm)) [0..<nl]) (\<lambda>_. sfin zv B kpl p0 kx))) i q (c + nc) h"
+        unfolding e1 e2 arg_def
+      proof (rule prods_rl[where s = ?a and t = "\<lambda>o1. ?at o1 - ?a o1"])
+        show "rl (?a o1) (x o1 - st o1) (kx o1 - kst o1) \<and> rl (?at o1 - ?a o1) (aa o1 - (x o1 - st o1)) (kaa o1 - (kx o1 - kst o1))"
+          if "o1 \<in> set [0..<B]" for o1
+          by (intro conjI rl_diff) (use that aa st x in auto)
         show "zr (snd e)" if e: "e \<in> set ?es" for e
         proof -
           from e have "(fst e, snd e) \<in> set ?es" by simp
           then have "snd e \<in> set (map (\<lambda>x. K (CO x)) [c..<c + nc])" by (rule set_zip_rightD)
           then show ?thesis using K by (auto simp add: wfK_def)
         qed
-        fix Ts :: "'f poly list" and q h
-        assume lT: "length Ts = length [0..<B]" and zT: "\<forall>R\<in>set Ts. zr R"
-        let ?tk = "map2 up (map (\<lambda>o1. ?at o1 * ?in o1) [0..<B]) Ts" and ?cv = "map fst ?es"
-        have tk: "rl (?at o1 * ?in o1) (?tk ! o1) (Ts ! o1)" if "o1 < B" for o1 using that lT zT by (simp add: rl_def)
-        let ?a = "\<lambda>o1. ?st o1 + ?at o1 * ?in o1 - ?st o1"
-        have ar: "rl (?a o1) (st o1 + ?tk ! o1 - st o1) (kst o1 + Ts ! o1 - kst o1)
-            \<and> rl (?at o1 - ?a o1) (aa o1 - (st o1 + ?tk ! o1 - st o1)) (kaa o1 - (kst o1 + Ts ! o1 - kst o1))" if "o1 \<in> set [0..<B]" for o1
-          by (intro conjI rl_diff rl_add) (use that aa st tk in auto)
-        have "lrun adv K (prods (arg B st aa ?tk) (map (\<lambda>e. up (fst e) (snd e)) []) (\<lambda>tm _. Opn [acc B (wts ?cv) st su aa ?tk tm] (\<lambda>ce.
-            if ce = [0] then rfin B pl p0 (\<lambda>o1. st o1 + ?tk ! o1) else Fail))) i q (c + nc) h
-          = lrun adv K (sprods (arg B kst kaa Ts) (map (\<lambda>e. up (fst e) (snd e)) []) (\<lambda>tm _. Opn [up 0 (acc B (wts ?cv) kst ksu kaa Ts tm)] (\<lambda>_.
-            sfin zv B kpl p0 (\<lambda>o1. kst o1 + Ts ! o1)))) i q (c + nc) h"
-          unfolding arg_def
-        proof (rule prods_rl[where s = ?a and t = "\<lambda>o1. ?at o1 - ?a o1", OF ar])
-          fix Ms :: "'f poly list" and q h
-          assume lM: "length Ms = length [0..<B]" and zM: "\<forall>R\<in>set Ms. zr R"
-          let ?tm = "map2 up (map (\<lambda>o1. ?a o1 * (?at o1 - ?a o1)) [0..<B]) Ms"
-          have tm: "rl 0 (?tm ! o1) (Ms ! o1)" if "o1 < B" for o1
-          proof -
-            let ?ps = "map (\<lambda>o1. ?a o1 * (?at o1 - ?a o1)) [0..<B]"
-            have z: "?a o1 * (?at o1 - ?a o1) = 0" by (cases "0 < turn X o1") (simp_all add: indi_def)
-            have e: "?ps ! o1 = ?a o1 * (?at o1 - ?a o1)" using that by simp
-            have "rl (?ps ! o1) (?tm ! o1) (Ms ! o1)" by (rule rl_map2) (use lM zM that in simp_all)
-            then show ?thesis unfolding e z .
-          qed
-          have cons0: "(\<Sum>o1\<leftarrow>[0..<B]. ?st o1 + ?at o1 * ?in o1 - of_nat (sup1 (X ! o1))) = 0"
-          proof -
-            have "(\<Sum>o1\<leftarrow>[0..<B]. ?st o1 + ?at o1 * ?in o1 - of_nat (sup1 (X ! o1)))
-                = (\<Sum>o1\<leftarrow>[0..<B]. of_int (int (ust 0 p0 (X ! o1)) + int (if 0 < turn X o1 then uat 0 p0 (X ! o1) else 0) - int (sup1 (X ! o1))))"
-              by (rule arg_cong[where f = sum_list], rule map_cong[OF refl]) (simp add: indi_def)
-            then show ?thesis unfolding of_int_sum unit_fill[OF u] by simp
-          qed
-          have ac: "rl 0 (acc B (wts ?cv) st su aa ?tk ?tm) (acc B (wts ?cv) kst ksu kaa Ts Ms)"
-          proof (rule rl_eq)
-            show "rl (wts ?cv 0 * (\<Sum>o1\<leftarrow>[0..<B]. ?st o1 + ?at o1 * ?in o1 - of_nat (sup1 (X ! o1))) + (\<Sum>o1\<leftarrow>[0..<B]. wts ?cv (Suc o1) * 0))
-                (acc B (wts ?cv) st su aa ?tk ?tm) (acc B (wts ?cv) kst ksu kaa Ts Ms)"
-              unfolding acc_def
-            proof (intro rl_add rl_smult rl_sum rl_diff)
-              fix o1 assume "o1 \<in> set [0..<B]"
-              then have o1: "o1 < B" by simp
-              show "rl (?st o1) (st o1) (kst o1)" "rl (of_nat (sup1 (X ! o1))) (su o1) (ksu o1)" using st su o1 by blast+
-              show "rl (?at o1 * ?in o1) (?tk ! o1) (Ts ! o1)" by (rule tk[OF o1])
-              show "rl 0 (?tm ! o1) (Ms ! o1)" by (rule tm[OF o1])
-            qed
-          qed (simp add: cons0)
-          have fn: "lrun adv K (rfin B pl p0 (\<lambda>o1. st o1 + ?tk ! o1)) i q (c + nc) h = lrun adv K (sfin zv B kpl p0 (\<lambda>o1. kst o1 + Ts ! o1)) i q (c + nc) h" for h
-          proof (rule fin_sim)
-            fix o1 assume o1: "o1 < B"
-            have "rl (?st o1 + ?at o1 * ?in o1) (st o1 + ?tk ! o1) (kst o1 + Ts ! o1)" by (rule rl_add) (use st tk o1 in auto)
-            then show "rl (rslt X o1) (st o1 + ?tk ! o1) (kst o1 + Ts ! o1)" unfolding rslt_def if_P[OF True] .
-          qed
-          show "lrun adv K (Opn [acc B (wts ?cv) st su aa ?tk ?tm] (\<lambda>ce. if ce = [0] then rfin B pl p0 (\<lambda>o1. st o1 + ?tk ! o1) else Fail)) i q (c + nc) h
-              = lrun adv K (Opn [up 0 (acc B (wts ?cv) kst ksu kaa Ts Ms)] (\<lambda>_. sfin zv B kpl p0 (\<lambda>o1. kst o1 + Ts ! o1))) i q (c + nc) h"
-            by (rule lrun_Opn_cong) (use ac fn in \<open>auto simp add: rl_def up_0 up_deg\<close>)
-        qed simp_all
-        then show "lrun adv K (prods (arg B st aa ?tk) [] (\<lambda>tm _. Opn [acc B (wts ?cv) st su aa ?tk tm] (\<lambda>ce.
-            if ce = [0] then rfin B pl p0 (\<lambda>o1. st o1 + ?tk ! o1) else Fail))) i q (c + nc) h
-          = lrun adv K (sprods (arg B kst kaa Ts) [] (\<lambda>tm _. Opn [up 0 (acc B (wts ?cv) kst ksu kaa Ts tm)] (\<lambda>_.
-            sfin zv B kpl p0 (\<lambda>o1. kst o1 + Ts ! o1)))) i q (c + nc) h" by (simp only: list.map)
+        fix Ms :: "'f poly list" and q h
+        assume M: "length Ms = length [0..<B]" "\<forall>R\<in>set Ms. zr R"
+        let ?tm = "map2 up (map (\<lambda>o1. ?a o1 * (?at o1 - ?a o1)) [0..<B]) Ms" and ?cv = "map fst ?es"
+        have tm: "rl 0 (?tm ! o1) (Ms ! o1)" if o1: "o1 < B" for o1
+          using rl_nth[OF M, of o1 "\<lambda>o1. ?a o1 * (?at o1 - ?a o1)"] o1 unit_argmax[OF u o1] by simp
+        have ac: "rl 0 (acc B w x su ?tm) (acc B w kx ksu Ms)" for w
+        proof (rule rl_eq)
+          show "rl (w 0 * (\<Sum>o1\<leftarrow>[0..<B]. rslt X o1 - of_nat (sup1 (X ! o1))) + (\<Sum>o1\<leftarrow>[0..<B]. w (Suc o1) * 0))
+              (acc B w x su ?tm) (acc B w kx ksu Ms)"
+            unfolding acc_def by (intro rl_add rl_smult rl_sum rl_diff) (use x su tm in auto)
+        qed (simp add: fill_total)
+        show "lrun adv K (Opn (map (\<lambda>l. acc B (wts ?cv l) x su ?tm) [0..<nl]) (\<lambda>ce. if \<forall>y\<in>set ce. y = 0 then rfin B pl p0 x else Fail)) i q (c + nc) h
+            = lrun adv K (Opn (map (\<lambda>l. up 0 (acc B (wts ?cv l) kx ksu Ms)) [0..<nl]) (\<lambda>_. sfin zv B kpl p0 kx)) i q (c + nc) h"
+          by (rule lrun_Opn_rl[where s = "\<lambda>_. 0"]) (simp_all add: ac fin_sim[OF x])
       qed
     qed
-    have "lrun adv K (rfill B pl p0 aa st su) i q c h = lrun adv K (gts (bd B) (map2 up (map of_int (map (turn X) [0..<B])) (map (turnf B kaa kst ksu) [0..<B]))
-        (\<lambda>ts. coins nc (\<lambda>co. prods (map (\<lambda>o1. (aa o1, ts ! o1)) [0..<B]) co (\<lambda>tk cv.
-          prods (arg B st aa tk) [] (\<lambda>tm _. Opn [acc B (wts cv) st su aa tk tm] (\<lambda>ce.
-          if ce = [0] then rfin B pl p0 (\<lambda>o1. st o1 + tk ! o1) else Fail)))))) i q c h"
-      unfolding rfill_def if_not_P[OF nn] ml ..
-    also have "\<dots> = lrun adv K (sgts (bd B) (map (turnf B kaa kst ksu) [0..<B]) (\<lambda>ts. scoins nc (\<lambda>co. rnds nc (\<lambda>cs.
-       sprods (map (\<lambda>o1. (kaa o1, ts ! o1)) [0..<B]) (map2 up cs co) (\<lambda>tk cv.
-       sprods (arg B kst kaa tk) [] (\<lambda>tm _. Opn [up 0 (acc B (wts cv) kst ksu kaa tk tm)] (\<lambda>_.
-         sfin zv B kpl p0 (\<lambda>o1. kst o1 + tk ! o1)))))))) i q c h"
-    proof (rule gts_sim[OF K bdB])
-      show "\<bar>z\<bar> \<le> bd B" if z: "z \<in> set (map (turn X) [0..<B])" for z
-      proof -
-        obtain o1 where "o1 < B" "z = turn X o1" using z by auto
-        then show ?thesis using turn_bound[of o1 X] totX by simp
-      qed
-      show "zr Y" if "Y \<in> set (map (turnf B kaa kst ksu) [0..<B])" for Y using that tn by (auto simp add: rl_def)
-      show "length (map (turnf B kaa kst ksu) [0..<B]) = length (map (turn X) [0..<B])" by simp
-    qed (rule dn, simp, blast)
-    also have "\<dots> = lrun adv K (sfill zv B kpl p0 kaa kst ksu) i q c h"
-      unfolding sfill_def if_not_P[OF nn] ..
-    finally show ?thesis .
   qed
 qed
 

@@ -50,6 +50,7 @@ pub mod l1_wallet;
 pub mod last_wire;
 pub mod orders;
 mod replay;
+mod room;
 pub mod rights;
 pub use rights::{OwingPort, StepRightsBook};
 pub mod settle;
@@ -650,6 +651,7 @@ pub struct Batch {
     deposits: Vec<Crossing>,
     exits: Vec<Crossing>,
     acts: u64,
+    measured: Option<Arc<room::Prefix>>,
 }
 
 impl Batch {
@@ -672,6 +674,7 @@ impl Batch {
             deposits: Vec::new(),
             exits: Vec::new(),
             acts: 0,
+            measured: None,
         }
     }
 
@@ -698,12 +701,14 @@ impl Batch {
     /// The closure must use the batch's append operations, never replace the batch.
     pub fn try_append<E>(&mut self, append: impl FnOnce(&mut Self) -> Result<(), E>) -> Result<(), E> {
         let (ledger, acts) = (self.ledger.clone(), self.acts);
+        let measured = self.measured.clone();
         let (tape, far, refs) = (self.tape.len(), self.far.len(), self.refs.len());
         let far_refs = self.far_refs.len();
         let (claims, deposits, exits) = (self.claims.len(), self.deposits.len(), self.exits.len());
         if let Err(e) = append(self) {
             self.ledger = ledger;
             self.acts = acts;
+            self.measured = measured;
             self.tape.truncate(tape);
             self.far.truncate(far);
             self.refs.truncate(refs);
@@ -1256,7 +1261,7 @@ impl Batch {
     }
 
     /// Run the program on the batch.
-    fn run(&self) -> Result<SemExecution, StepError> {
+    pub fn run(&self) -> Result<SemExecution, StepError> {
         let exec = step_book().execute_with_args(0, 0, 0, &self.inst, FUEL, self.pre, self.arena())?;
         let s = &exec.statement;
         if s.outcome != SemOutcome::Ok {

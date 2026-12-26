@@ -23,8 +23,8 @@ premise never established	PanZk.Bushel.GuardedWallet.FormulasFit	size: formula l
 premise never established	PanZk.Bushel.GuardedWallet.Policy.Fits	size: policy lengths and fields below 256^8, poster digests 50 bytes
 premise never established	PanZk.Bushel.GuardedWallet.Tag.Fits	size: tag fields fit their byte widths
 premise never established	PanZk.Bushel.IConfluent.Lists	meant: any list enumerating exactly the set of calls
-premise never established	PanZk.Bushel.IdealVat.HonestWatcherWithin	trust [HONEST-WATCHER]: an honest watcher refutes every false pending claim before its deadline
-premise never established	PanZk.Bushel.MerkleCollisionIn	trust [HASH-COLLISION]: located collision of leaf or node among the blocks hashed
+premise never established	PanZk.Bushel.IdealVat.HonestWatcherWithin	trust [HONEST-WATCHER]: a live watcher can see false claims and refutes them in time. `watcher_of_resolved` certifies the start of any ideal history that resolves them. With both vats present, `watcher_iff_actions` bounds the actions needed by the number of pending claims
+premise never established	PanZk.Bushel.MerkleCollisionIn	trust [HASH-COLLISION]: distinct leaves have distinct digests, as do distinct node pairs, among the inputs compared. With the store in hand, `updateFields_of_checked_log` proves the batch result from checked leaf and node records
 premise never established	PanZk.Bushel.MixedJoint.ValidJoint	run: the joint balances per asset and every leg's opening checks
 premise never established	PanZk.Bushel.Pool5CellBridge.EncodesPoolPortFlow	run: the delta vector equals the port's note sums per asset; decidable
 premise never established	PanZk.Bushel.Pool5CellBridge.Pool5CellValuePort.Valid	run: what the port's checks decide: conservation, roots, spends, fresh outputs, bus commit
@@ -37,12 +37,12 @@ premise never established	PanZk.Bushel.PqSmartWallet.mldsa65Decoded	run: FIPS 20
 premise never established	PanZk.Bushel.PqSmartWallet.quorumDecoded	run: need distinct positions, each with an accepted decoded signature
 premise never established	PanZk.Bushel.PrivLeg.Opens	run: the private leg's opening, checked by the leg's proof circuit
 premise never established	PanZk.Bushel.PrivLeg.OpensBonded	run: the leg opens and the witness cohort is the consumed state's
-premise never established	PanZk.Bushel.RefinementContract.IntegrityCarriers	trust [PROOF-EXTRACTION]: each message of the trace shown extracts or forfeits, at the state before it
+premise never established	PanZk.Bushel.RefinementContract.IntegrityCarriers	trust [PROOF-EXTRACTION]: each accepted message of a deployment extracts or forfeits at the state before it. For the reference court, `court_carriers` proves this and `court_conserves_or_forfeits` applies it to a checked challenge docket
 premise never established	PanZk.Bushel.RefinementContract.NoiseGrade.fits	size: ciphertext noise within the scheme's budget
 premise never established	PanZk.Bushel.SolanaSquaredBridge.ClassFloor	trust [DEPLOYMENT]: what the floor's .zolean statement says of the class
 premise never established	PanZk.Bushel.SolanaSquaredBridge.Proves	trust [COMPLETENESS]: completeness of the native verifier
 premise never established	PanZk.Bushel.SolanaSquaredInterop.Broken	run
-premise never established	PanZk.Bushel.SolanaSquaredInterop.Hosted	trust [PROOF-EXTRACTION]: the proof system, for the class's key
+premise never established	PanZk.Bushel.SolanaSquaredInterop.Hosted	trust [PROOF-EXTRACTION]: soundness of a leg proof at the class key when the session is private. With the session in hand, `hosted_replay` proves Hosted for a backend that checks the proof and replays the journal at that key
 premise never established	PanZk.Bushel.SolanaSquaredInterop.houseInv	run
 premise never established	PanZk.Bushel.TabFloor.DeadlineFits	size: expiry + grace below 2^64
 premise never established	PanZk.Bushel.UnimodularClearing.BindAdmissible	run
@@ -53,7 +53,7 @@ premise never established	PanZk.Bushel.UnimodularClearing.SpentInBounds	run
 premise never established	PanZk.Bushel.UnimodularClearing.VenueCertOk	run
 premise never established	PanZk.Bushel.UnimodularPool5.Broken	run
 premise never established	PanZk.Bushel.UnimodularPool5.Distinct	run
-premise never established	PanZk.Bushel.WalletAuthority.Signs	trust [COMPLETENESS]: the key's holder can sign any fitting message (signing completeness)
+premise never established	PanZk.Bushel.WalletAuthority.Signs	trust [COMPLETENESS]: a holder can sign every fitting message for future calls. For `cold_exit_with`, `cold_rotate_with`, `queued_exit_with` and `recovers_with`, signing readiness reduces to the approvals and releases for that path
 premise never established	PanZk.Bushel.WalletAuthority.oneOk	run: the signature at place j verifies on the encoded message
 premise never established	PanZk.Bushel.ZkTlsProvenance.Concrete.CircuitExtraction	trust [PROOF-EXTRACTION]: knowledge soundness at one shown proof, with an extractor (eaf6c5ea2)
 premise never established	PanZk.Bushel.deltaNegatable	size: the delta word is not INT64_MIN
@@ -143,7 +143,7 @@ premise never established	PanZk.ZkLean.ReflectiveTacticBooks.HoldsCells	run: the
 premise never established	PanZk.ZkLean.ReflectiveTacticBooks.ReceiptFor	run: the receipt's two public words and the problem's size check
 premise never established	PanZk.ZkLean.ReflectiveTacticBooks.TacticProblem.WF	size: decidable bounds the encoding represents exactly
 premise never established	PanZk.ZkLean.ReflectiveTacticBooks.monLaneValid	size: each 16-bit exponent lane below 2^15
-premise never established	PanZk.ZkLean.SemVmBook.CollisionAmong	trust [HASH-COLLISION]: located collision among the blocks the run queried
+premise never established	PanZk.ZkLean.SemVmBook.CollisionAmong	trust [HASH-COLLISION]: no distinct blocks in the run and statement share a digest. Given a scoped run, `receiver_of_checked_log` excludes all three hash events by checking a shared record for both lists
 premise never established	PanZk.ZkLean.SemVmBook.StrictlySorted128	run: strict 128-bit sortedness, checked by the book
 premise never established	PanZk.ZkLean.SemVmBookSound.CiteCommon	run: what the citation rows read through R_2/R_12 calls
 premise never established	PanZk.ZkLean.SemVmBookSound.ENode	run: the expression row's block is queried and hashes to h

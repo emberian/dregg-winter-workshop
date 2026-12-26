@@ -21,7 +21,7 @@
 //! **The offer** names its finder in what is proved ([`Upgrade::certificate`]) and travels in a single-use envelope ([`seal`]) until its place in the ledger is fixed. The name alone
 //! stops a copy of the offer. It does not stop somebody who reads the new circuit in time from writing the same reason under another name; the envelope does.
 //!
-//! Circuits with uniform blocks, sum rows, calls or 16-bit lane adders are refused ([`HuntError::Unsupported`]).
+//! Orders with uniform blocks or calls are refused ([`HuntError::Unsupported`]).
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
@@ -250,6 +250,9 @@ pub enum Def {
     Word { kind: Kind, x: u32, row: u32 },
     Mul { row: u32 },
     Div { q: u32, r: u32, n: u32, d: u32 },
+    WideDiv { q: u32, r: u32, hi: u32, lo: u32, d: u32 },
+    MaskedCarry { x: u32, mask: u32, row: u32, mask_row: u32 },
+    LaneAdd { x: u32, row: u32 },
     Read { x: u32, read: u32 },
 }
 
@@ -477,8 +480,11 @@ impl Order {
                         Def::Mul { row }
                     }
                     6 => Def::Div { q: r.u32()?, r: r.u32()?, n: r.u32()?, d: r.u32()? },
+                    14 => Def::WideDiv { q: r.u32()?, r: r.u32()?, hi: r.u32()?, lo: r.u32()?, d: r.u32()? },
+                    7 => Def::MaskedCarry { x: r.u32()?, mask: r.u32()?, row: r.u32()?, mask_row: r.u32()? },
+                    9 => Def::LaneAdd { x: r.u32()?, row: r.u32()? },
                     11 => Def::Read { x: r.u32()?, read: r.u32()? },
-                    _ => return Err(HuntError::Unsupported("an order with calls, blocks or lane adders")),
+                    _ => return Err(HuntError::Unsupported("an order with calls or blocks")),
                 })
             })
             .collect::<Result<_, _>>()?;
@@ -500,6 +506,9 @@ impl Order {
                     put(&mut out, &[5, half(2), half(3), row]);
                 }
                 Def::Div { q, r, n, d } => put(&mut out, &[6, q, r, n, d]),
+                Def::WideDiv { q, r, hi, lo, d } => put(&mut out, &[14, q, r, hi, lo, d]),
+                Def::MaskedCarry { x, mask, row, mask_row } => put(&mut out, &[7, x, mask, row, mask_row]),
+                Def::LaneAdd { x, row } => put(&mut out, &[9, x, row]),
                 Def::Read { x, read } => put(&mut out, &[11, x, read]),
             }
         }
@@ -583,29 +592,88 @@ fn product(m: &Mul) -> Option<[u32; 4]> {
     (lo != hi && ![a, b].contains(&lo) && ![a, b].contains(&hi)).then_some([a, b, lo, hi])
 }
 
-/// The rows and the product of a division whose quotient is word `q` (Lean `divRows`).
-fn division(q: u32, n: u32, d: u32) -> Option<(Vec<Row>, Mul)> {
-    let b = q.checked_sub(2)?;
-    b.checked_add(7)?;
-    let w = |i: u32| Form::word(b + i);
-    let not = |f: Form| Form { k: !f.k, ..f };
-    let one = Form { k: 1, terms: vec![] };
-    let zero = Form::default();
-    let top = Form { k: 0, terms: vec![(b, ShiftOp::Sar(63))] };
-    let sign = |i: u32| Form { k: 0, terms: vec![(b + i, ShiftOp::Srl(63))] };
-    let linear = |f: Form| Row([zero.clone(), zero.clone(), f]);
-    let rows = vec![
-        Row([sign(7), not(top.clone()), zero.clone()]),
-        carry_row(&w(3), &not(Form::word(d)), &one, b + 7),
-        linear(sign(6).xor(&zero)),
-        linear(w(4).xor(&w(3)).xor(&Form::doubled(b + 6)).xor(&w(1))),
-        carry_row(&w(4), &w(3), &zero, b + 6),
-        linear(w(5).xor(&zero)),
-        Row([w(2), top.clone(), zero.clone()]),
-        Row([Form::word(n), not(top), w(1)]),
-        carry_row(&not(Form::word(d)), &zero, &one, b),
-    ];
-    Some((rows, Mul([w(2), Form::word(d), w(4), w(5)])))
+#[path = "bounty_division_rows.rs"]
+mod division_rows;
+
+/// Matching `mcarryStep` and `rowMCarries` leaves the two operands before
+/// their common last term. The mask is computed later by its own row.
+fn masked_carry(x: u32, mask: u32, row: &Row, mask_row: &Row) -> Option<Vec<u32>> {
+    let [a, b, c] = &row.0;
+    let [dst, bits, m] = &mask_row.0;
+    let shift = (mask, ShiftOp::Sll(1));
+    if dst.bare() != Some(x) || !bits.terms.is_empty() || m.bare() != Some(mask)
+        || c.terms != [(x, ShiftOp::Id), shift] || a.terms.last() != Some(&shift) || b.terms.last() != Some(&shift)
+    {
+        return None;
+    }
+    Some(a.terms[..a.terms.len() - 1].iter().chain(&b.terms[..b.terms.len() - 1]).map(|t| t.0).collect())
+}
+
+/// The lane-local shifts and the unshifted terms must name the same operands
+/// in the order used by Lean's `laddStep`. Only the four low bits may carry in.
+fn lane_add(x: u32, row: &Row) -> Option<Vec<u32>> {
+    let [a, b, c] = &row.0;
+    let (u, v) = (b.terms.first()?.0, a.terms.first()?.0);
+    let sh = ShiftOp::sll16(1);
+    let id = ShiftOp::Id;
+    const MASK: u64 = 0x7fff_7fff_7fff_7fff;
+    let k = ((a.k >> 1) & MASK) | ((c.k ^ a.k) & !MASK);
+    let cin = c.k ^ a.k ^ k;
+    (a.k == sh.apply(k) && b.k == 0 && cin & !0x0001_0001_0001_0001 == 0
+        && a.terms == [(v, sh), (x, sh)] && b.terms == [(u, sh), (x, sh)]
+        && c.terms == [(v, sh), (u, sh), (x, sh), (v, id), (u, id), (x, id)]).then(|| vec![u, v])
+}
+
+#[derive(Clone, Copy)]
+struct Division {
+    q: u32,
+    r: u32,
+    hi: Option<u32>,
+    lo: u32,
+    d: u32,
+}
+
+impl Division {
+    fn from_def(def: Def) -> Option<Self> {
+        match def {
+            Def::Div { q, r, n, d } => Some(Self { q, r, hi: None, lo: n, d }),
+            Def::WideDiv { q, r, hi, lo, d } => Some(Self { q, r, hi: Some(hi), lo, d }),
+            _ => None,
+        }
+    }
+
+    fn def(self) -> Def {
+        let Self { q, r, hi, lo, d } = self;
+        match hi {
+            Some(hi) => Def::WideDiv { q, r, hi, lo, d },
+            None => Def::Div { q, r, n: lo, d },
+        }
+    }
+
+    fn base(self) -> Option<u32> {
+        let b = self.q.checked_sub(if self.hi.is_some() { 1 } else { 2 })?;
+        b.checked_add(7)?;
+        Some(b)
+    }
+
+    fn reads(self) -> impl Iterator<Item = u32> {
+        self.hi.into_iter().chain([self.lo, self.d])
+    }
+
+    fn valid(self, rows: &HashSet<&Row>, muls: &HashSet<&Mul>) -> bool {
+        let Some(b) = self.base() else { return false };
+        if self.r != self.q + 1 {
+            return false;
+        }
+        let contains = |rs: &[Row], m: &Mul| muls.contains(m) && rs.iter().all(|r| rows.contains(r));
+        if let Some(hi) = self.hi {
+            let (rs, m) = division_rows::wide(b, hi, self.lo, self.d);
+            contains(&rs, &m)
+        } else {
+            let (rs, m) = division_rows::narrow(b, self.lo, self.d);
+            contains(&rs, &m)
+        }
+    }
 }
 
 /// Lean `Circuit.runOkFast`: every definition is one, reads only what is known by then, and every word is reached.
@@ -622,7 +690,7 @@ pub fn run_ok(c: &Circuit, o: &Order) -> bool {
             None => return false,
         }
     }
-    let has_div = o.defs.iter().any(|d| matches!(d, Def::Div { .. }));
+    let has_div = divisions(o).next().is_some();
     let rows: HashSet<&Row> = if has_div {
         c.rows.iter().collect()
     } else {
@@ -637,7 +705,11 @@ pub fn run_ok(c: &Circuit, o: &Order) -> bool {
         let step = match *d {
             Def::Word { kind, x, row } => c.rows.get(row as usize).and_then(|r| kind.defines(x, r)).map(|r| (r, vec![x])),
             Def::Mul { row } => c.muls.get(row as usize).and_then(product).map(|[a, b, lo, hi]| (vec![a, b], vec![lo, hi])),
-            Def::Div { q, r, n, d } => division(q, n, d).filter(|(rs, m)| r == q + 1 && rs.iter().all(|x| rows.contains(x)) && muls.contains(m)).map(|_| (vec![n, d], vec![q, r])),
+            Def::Div { .. } | Def::WideDiv { .. } => Division::from_def(*d)
+                .filter(|v| v.valid(&rows, &muls)).map(|v| (v.reads().collect(), vec![v.q, v.r])),
+            Def::MaskedCarry { x, mask, row, mask_row } => c.rows.get(row as usize)
+                .and_then(|r| masked_carry(x, mask, r, c.rows.get(mask_row as usize)?)).map(|reads| (reads, vec![x])),
+            Def::LaneAdd { x, row } => c.rows.get(row as usize).and_then(|r| lane_add(x, r)).map(|reads| (reads, vec![x])),
             Def::Read { x, read } => c
                 .reads
                 .get(read as usize)
@@ -654,7 +726,7 @@ pub fn run_ok(c: &Circuit, o: &Order) -> bool {
 }
 
 /// An order of `c` from `inputs`, if there is one of the kinds that [`Def`] has. The divisions are told, since their rows alone do not say who finds the quotient.
-fn schedule(c: &Circuit, inputs: &[(u32, u32)], divisions: &[[u32; 4]]) -> Option<Order> {
+fn schedule(c: &Circuit, inputs: &[(u32, u32)], divisions: &[Division]) -> Option<Order> {
     // Each row, product, read and division waits for its words; `readers` says who waits for a word.
     let words_of = |fs: &[Form]| {
         let mut v: Vec<u32> = fs.iter().flat_map(|f| f.terms.iter().map(|t| t.0)).collect();
@@ -666,7 +738,29 @@ fn schedule(c: &Circuit, inputs: &[(u32, u32)], divisions: &[[u32; 4]]) -> Optio
     let mut items: Vec<Vec<u32>> = c.rows.iter().map(|r| words_of(&r.0)).collect();
     items.extend(c.muls.iter().map(|m| words_of(&m.0[..2])));
     items.extend(c.reads.iter().map(|r| words_of(std::slice::from_ref(&r.addr))));
-    items.extend(divisions.iter().map(|[_, _, n, d]| if n == d { vec![*n] } else { vec![*n, *d] }));
+    // Re-find the two rows after a pass: their indices can both change.
+    let masks: HashMap<_, _> = c.rows.iter().enumerate().filter_map(|(i, Row([a, b, z]))| {
+        if !b.terms.is_empty() { return None; }
+        Some(((a.bare()?, z.bare()?), i))
+    }).collect();
+    let mut extra = Vec::new();
+    for v in divisions {
+        extra.push((v.def(), v.reads().collect::<Vec<_>>(), vec![v.q, v.r]));
+    }
+    for (row, rc) in c.rows.iter().enumerate() {
+        let &[(x, ShiftOp::Id), (mask, ShiftOp::Sll(1))] = rc.0[2].terms.as_slice() else { continue };
+        let Some(&mr) = masks.get(&(x, mask)) else { continue };
+        if let Some(reads) = masked_carry(x, mask, rc, &c.rows[mr]) {
+            let def = Def::MaskedCarry { x, mask, row: row as u32, mask_row: mr as u32 };
+            extra.push((def, reads, vec![x]));
+        }
+    }
+    items.extend(extra.iter().map(|(_, reads, _)| {
+        let mut ws = reads.clone();
+        ws.sort_unstable();
+        ws.dedup();
+        ws
+    }));
     let mut readers = vec![Vec::new(); c.words as usize];
     for (j, ws) in items.iter().enumerate() {
         ws.iter().for_each(|w| readers[*w as usize].push(j));
@@ -693,8 +787,15 @@ fn schedule(c: &Circuit, inputs: &[(u32, u32)], divisions: &[[u32; 4]]) -> Optio
         let Some(j) = ready.pop_front() else { break };
         let (def, gives) = if j < r {
             let Some(x) = items[j].iter().copied().find(|w| !known[*w as usize]) else { continue };
-            let Some(kind) = KINDS.into_iter().find(|k| k.defines(x, &c.rows[j]).is_some()) else { continue };
-            (Def::Word { kind, x, row: j as u32 }, vec![x])
+            let row = j as u32;
+            let def = if let Some(kind) = KINDS.into_iter().find(|k| k.defines(x, &c.rows[j]).is_some()) {
+                Def::Word { kind, x, row }
+            } else if lane_add(x, &c.rows[j]).is_some() {
+                Def::LaneAdd { x, row }
+            } else {
+                continue;
+            };
+            (def, vec![x])
         } else if j < m {
             let Some([_, _, lo, hi]) = product(&c.muls[j - r]) else { continue };
             (Def::Mul { row: (j - r) as u32 }, vec![lo, hi])
@@ -703,8 +804,8 @@ fn schedule(c: &Circuit, inputs: &[(u32, u32)], divisions: &[[u32; 4]]) -> Optio
             let Some(x) = rd.vals[0].bare().filter(|_| c.tables[rd.table as usize].source.is_ok()) else { continue };
             (Def::Read { x, read: (j - m) as u32 }, vec![x])
         } else {
-            let [q, r, n, d] = divisions[j - t];
-            (Def::Div { q, r, n, d }, vec![q, r])
+            let (def, _, gives) = &extra[j - t];
+            (*def, gives.clone())
         };
         // One that gives nothing new is a check, and one that would give a word again is no definition of the other either.
         if gives.iter().any(|w| known[*w as usize]) {
@@ -1151,7 +1252,7 @@ impl Search<'_> {
     /// The state after `ps`, if every pass runs and the end has an order from the same inputs.
     fn after(&mut self, s: &State, ps: &[Pass]) -> Option<State> {
         let mut inputs = s.order.inputs.clone();
-        let mut divs: Vec<[u32; 4]> = divisions(&s.order).collect();
+        let mut divs: Vec<Division> = divisions(&s.order).collect();
 
         let c = apply_passes(&mut self.ops, s.c.clone(), ps, |to| {
             inputs.retain_mut(|(w, _)| {
@@ -1162,8 +1263,10 @@ impl Search<'_> {
                     false
                 }
             });
-            for w in divs.iter_mut().flatten() {
-                *w = to[*w as usize]?;
+            for v in &mut divs {
+                for w in [&mut v.q, &mut v.r, &mut v.lo, &mut v.d].into_iter().chain(v.hi.iter_mut()) {
+                    *w = to[*w as usize]?;
+                }
             }
             Some(())
         })?;
@@ -1175,7 +1278,10 @@ impl Search<'_> {
     /// The words that stay words: inputs, table words, and those of a division.
     fn fixed(&self, s: &State) -> Vec<bool> {
         let mut fixed = vec![false; s.c.words as usize];
-        let divs = divisions(&s.order).flat_map(|[q, _, n, d]| (q.saturating_sub(2)..q + 6).chain([n, d]));
+        let divs = divisions(&s.order).flat_map(|v| {
+            let b = v.base().expect("validated division");
+            (b..=b + 7).chain(v.reads())
+        });
         for i in s.order.inputs.iter().map(|p| p.0).chain(s.c.table_words()).chain(divs) {
             if let Some(f) = fixed.get_mut(i as usize) {
                 *f = true;
@@ -1486,8 +1592,8 @@ impl Search<'_> {
     }
 }
 
-fn divisions(o: &Order) -> impl Iterator<Item = [u32; 4]> + '_ {
-    o.defs.iter().filter_map(|d| if let Def::Div { q, r, n, d } = *d { Some([q, r, n, d]) } else { None })
+fn divisions(o: &Order) -> impl Iterator<Item = Division> + '_ {
+    o.defs.iter().copied().filter_map(Division::from_def)
 }
 
 /// A lighter circuit for the same statement.

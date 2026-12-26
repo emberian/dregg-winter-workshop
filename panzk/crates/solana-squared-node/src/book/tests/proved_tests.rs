@@ -119,15 +119,15 @@ fn a_spend_of_notes_and_public_orders_settle_in_one_batch_of_proofs() {
     assert!(!rest.0.is_empty() && rest.0.len() + 3 == claims.len());
     let shown = OnL1::of(env, claims, &a.proofs).unwrap();
     assert!(shown.is_some() && shown == OnL1::of(env, &rest.0, &rest.1).unwrap());
-    all_shown(env, claims, &a.proofs, None).unwrap();
+    all_shown(env, claims, &a.proofs).unwrap();
 
     // Each of these is refused by whoever asks, and to each for the same reason.
     let (first, last) = (within[0].0, within[2].0);
     let mut refused = |what: &str, at: usize, bend: &dyn Fn(&mut Proof)| {
         let mut proofs = a.proofs.clone();
         bend(&mut proofs[at]);
-        let why = all_shown(env, claims, &proofs, None).expect_err(what);
-        assert_eq!(all_shown(env, claims, &proofs, None).unwrap_err(), why, "{what}");
+        let why = all_shown(env, claims, &proofs).expect_err(what);
+        assert_eq!(all_shown(env, claims, &proofs).unwrap_err(), why, "{what}");
         println!("{what}: {why}");
     };
     let pool = |f: fn(&mut ProvedPool)| move |p: &mut Proof| if let Proof::ProvedPool(l) = p { f(l) } else { panic!("the pool's leg") };
@@ -182,13 +182,4 @@ fn the_proof_of_a_batch_takes_in_the_orders_beside_a_spend_of_notes() {
     assert_eq!((s.pre_root, s.settled_root), (a.tape.pre, a.tape.post));
     // Without the pool's leg there is no proof.
     assert!(crate::core::prove_span(&a.tape, crate::core::SPAN_ROOM, &within[..2], false).is_err());
-}
-
-/// An account keeps one asset beside lamports. One that has another cannot be paid in the pool's, and is told so by itself: the orders of a batch are one transaction.
-#[test]
-fn an_account_with_another_asset_is_no_buyer() {
-    let has = |port| panzk_zkvm::solana_squared::VkAccount { vk: wide(&PLAIN), floor: None, commitment: wide(&PLAIN), port, nonce: 0 };
-    assert!(has_room_for(&has(vec![(NATIVE, 5)]), 7).is_ok());
-    assert!(has_room_for(&has(vec![(NATIVE, 5), (7, 1)]), 7).is_ok());
-    assert!(has_room_for(&has(vec![(NATIVE, 5), (8, 1)]), 7).unwrap_err().contains("another asset"));
 }

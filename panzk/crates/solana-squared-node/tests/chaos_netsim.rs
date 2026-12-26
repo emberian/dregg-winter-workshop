@@ -58,14 +58,13 @@ mod json;
 mod light;
 #[path = "netsim/sealed.rs"]
 mod sealed;
-mod trader;
-#[path = "netsim/inclusion.rs"]
-mod inclusion;
 #[allow(dead_code)]
 #[path = "netsim/scenario.rs"]
 mod scenario;
 #[path = "netsim/storm.rs"]
 mod storm;
+#[path = "netsim/inclusion.rs"]
+mod inclusion;
 #[path = "netsim/proved_flow.rs"]
 mod proved_flow;
 
@@ -362,8 +361,6 @@ struct Sim {
     limit: Option<usize>,
     /// The parts of states that were sent, by whom they are for.
     parts: BTreeMap<PeerId, Vec<u64>>,
-    /// Provers that stop for good at the next job they are given, and take it with them.
-    leaves: BTreeSet<PeerId>,
     /// What a scenario does to the network.
     weather: Weather,
     /// Lamports a million bits, where the sequencer shares fees among outside provers.
@@ -405,10 +402,6 @@ impl Sim {
         let dir = tempfile::tempdir().unwrap();
         for i in 0..n {
             std::fs::copy(c.key(&format!("committee-{i}.master.key")), dir.path().join(format!("committee-{i}.master.key"))).unwrap();
-            let flow = format!("committee-{i}.flow.key");
-            if c.key(&flow).exists() {
-                std::fs::copy(c.key(&flow), dir.path().join(flow)).unwrap();
-            }
         }
         let mut s = Sim {
             com: c.committee(),
@@ -441,7 +434,6 @@ impl Sim {
             genesis,
             limit: None,
             parts: BTreeMap::new(),
-            leaves: BTreeSet::new(),
             weather: Weather::default(),
             shares_fees: None,
             proofs: vec![],
@@ -464,7 +456,6 @@ impl Sim {
         }
         if let PeerId::Committee(i) = p {
             cfg.member_master_seed_file = Some(self.dir.path().join(format!("committee-{i}.master.key")));
-            cfg.flow_secret_file = cfg.flow_secret_file.map(|_| self.dir.path().join(format!("committee-{i}.flow.key")));
         }
         let genesis = self.genesis.clone();
         let mut node = NodeCore::open_from(&cfg, &self.c.manifest, |env| genesis.map_or_else(|| DeskState::genesis(env, &self.c.manifest), Ok)).unwrap_or_else(|e| panic!("{p:?} does not come up: {e}"));
@@ -508,7 +499,7 @@ impl Sim {
             return;
         }
         for _ in 0..1 + u64::from(self.rng.percent(self.faults.double)) {
-            let when = self.now + 1 + self.weather.slowness(to) + self.rng.below(self.faults.delay);
+            let when = self.now + 1 + self.rng.below(self.faults.delay);
             self.at(when, Event::Packet { from, to, msg: msg.clone() });
         }
     }
@@ -601,10 +592,6 @@ impl Sim {
                 NodeEffect::Proofs(e) => self.proofs.push(e),
                 NodeEffect::RunProverJob(job) => {
                     let PeerId::Prover(id) = p else { panic!("{p:?} is no prover") };
-                    if self.leaves.contains(&p) {
-                        self.down(p, false);
-                        return;
-                    }
                     let output = execute_prover_job(&job, self.c.manifest.bin_profile(), id, false).unwrap();
                     if self.held.contains(&p) {
                         self.kept.push((p, output));
@@ -697,7 +684,7 @@ impl Sim {
                         self.feed(to, NodeIn::Net { from, msg });
                     }
                     Event::Proved { by, output } => self.feed(by, NodeIn::ProverCompleted(output)),
-                    Event::Up(p) if self.nodes[&p].is_none() && !self.leaves.contains(&p) => self.up(p),
+                    Event::Up(p) if self.nodes[&p].is_none() => self.up(p),
                     Event::Up(_) => {}
                     Event::Down(p, torn, ms) => self.falls(p, torn, ms),
                     Event::Lands(p, a, answered) => self.lands(p, &a, answered),

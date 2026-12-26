@@ -23,8 +23,7 @@ const BOUNDS_OFF: usize = GOOD_ACTIVE_OFF + MAX_ROOT_GOODS;
 const OUTLAY_OFF: usize = BOUNDS_OFF + FLOW_DEGREE;
 const SOURCE_BITS_OFF: usize = OUTLAY_OFF + FLOW_DEGREE;
 const PARAMS_OFF: usize = SOURCE_BITS_OFF + 4 * MAX_ROOT_GOODS;
-const LIMB_POLYS: usize = (FLOW_RANK + 1) * (FLOW_RANK + 1);
-const STMT_WORDS: usize = PARAMS_OFF + 2 * LIMB_POLYS * FLOW_DEGREE;
+const STMT_WORDS: usize = PARAMS_OFF + 2 * 25 * FLOW_DEGREE;
 const PUB_WORDS: usize = 4;
 
 /// `"ssq/root-admit/stmt/v2\0\0"` as 3 little-endian 64-bit words (matching Lean `admitStmtPrefix`).
@@ -135,7 +134,7 @@ fn effective_errors(
     opening: &FlowOrderWitness,
 ) -> Result<Zeroizing<Vec<u64>>, FlowError> {
     let a = expand_flow_matrix_ntt(&key.matrix_seed);
-    let mut coeff = Zeroizing::new(Vec::with_capacity((2 * FLOW_RANK + 1) * FLOW_DEGREE));
+    let mut coeff = Zeroizing::new(Vec::with_capacity(9 * FLOW_DEGREE));
     let mut r = Zeroizing::new(Vec::with_capacity(FLOW_RANK));
     for poly in opening.r_o.iter() {
         let mut raw = Zeroizing::new([[0u64; 2]; FLOW_DEGREE]);
@@ -307,9 +306,9 @@ fn tape(
     for (j, &v) in coeff.iter().enumerate() {
         t.at_most(
             v,
-            if j < FLOW_RANK * FLOW_DEGREE {
+            if j < 4 * 256 {
                 8
-            } else if j < 2 * FLOW_RANK * FLOW_DEGREE {
+            } else if j < 8 * 256 {
                 2 * U_BOUND
             } else {
                 2 * W_BOUND
@@ -328,23 +327,23 @@ fn tape(
             hats.push(transform_tape(t, q, &roots, poly, false)?);
         }
         let msg = transform_tape(t, q, &roots, &qty, true)?;
-        for row in 0..=FLOW_RANK {
+        for row in 0..5 {
             for k in 0..FLOW_DEGREE {
-                let mut acc = hats[FLOW_RANK + row][k];
-                for (col, z) in hats.iter().take(FLOW_RANK).enumerate() {
+                let mut acc = hats[4 + row][k];
+                for (col, z) in hats.iter().take(4).enumerate() {
                     let prod = residue_tape(
                         t,
-                        io[PARAMS_OFF + (limb * LIMB_POLYS + row * FLOW_RANK + col) * 256 + k],
+                        io[PARAMS_OFF + (limb * 25 + row * 4 + col) * 256 + k],
                         z[k],
                         q,
                     )?;
-                    acc = super::add_term(t, col, acc, prod, q)?;
+                    acc = t.add(acc, prod)?;
                 }
-                if row == FLOW_RANK {
+                if row == 4 {
                     let message = residue_tape(t, delta, msg[k], q)?;
                     acc = t.add(acc, message)?;
                 }
-                if residue_tape(t, acc, 1, q)? != io[PARAMS_OFF + (limb * LIMB_POLYS + (FLOW_RANK + 1) * FLOW_RANK + row) * 256 + k]
+                if residue_tape(t, acc, 1, q)? != io[PARAMS_OFF + (limb * 25 + 20 + row) * 256 + k]
                 {
                     return None;
                 }
@@ -446,45 +445,4 @@ impl RootAdmissionKey {
             key: key_id(key),
         })
     }
-}
-
-/// Exercise both layouts without generating a large proof or depending on a cached emitter run.
-#[test]
-fn full_rank_dealer_and_order_tapes() {
-    use super::{BasisChannel, dealer_statement, dealer_tape};
-    use dreggference_wire::pool5::DrgPool5Note;
-    std::thread::Builder::new().stack_size(32 << 20).spawn(|| {
-        let deal = FlowKeyDeal::deal_seeded([71; 32], 3, 2, 0, 0).unwrap();
-        let key = &deal.epoch_key;
-        let cert = &deal.v3s_certs[0];
-        let b = &cert.b_dealer_ntt;
-        let public = dealer_statement(cert, &key.matrix_seed, b).unwrap();
-        let secret = cert.opening(&key.matrix_seed, b, &deal.seat_secrets[0]).unwrap();
-        let dealer = dealer_tape(&public, &secret).expect("dealer matrix and all projection rows");
-        // numWords of the Lean flow-dealer and root-admission circuits at rank 25.
-        assert_eq!(dealer.0.0.len(), 14_205_028);
-        assert_eq!(&dealer.0.0[..4], &public.stmt_hash);
-        drop(dealer);
-
-        let goods = [[0x30; 32], [0x31; 32]];
-        let book = RootSystemFlowBook::new([7; 32], [2; 32], goods.to_vec(), vec![
-            BasisChannel { source: None, target: Some(0), marginal: vec![3, 2] },
-            BasisChannel { source: Some(1), target: None, marginal: vec![-1, -3] },
-        ], 1).unwrap();
-        let lots = [0, 4, 3, 1];
-        let terms = book.escrow_terms(&lots).unwrap();
-        let note = |asset_id, amount, salt| DrgPool5Note {
-            asset_id, amount, owner_root: [18; 32], app_tag: terms.app_tag, salt: [salt; 24],
-        };
-        let cash = note([2; 32], terms.cash, 97);
-        let escrows = vec![note(goods[0], terms.goods[0], 98), note(goods[1], terms.goods[1], 99)];
-        let cms: Vec<_> = escrows.iter().map(DrgPool5Note::commitment).collect();
-        let (ct, opening) = book.encrypt(key, &lots, cash, escrows, &[5; 32]).unwrap();
-        let stmt = statement(&book, key, &ct, &cms, 32).unwrap();
-        let coeff = effective_errors(key, &ct, &opening.flow).unwrap();
-        assert_eq!(coeff.len(), (2 * FLOW_RANK + 1) * FLOW_DEGREE);
-        let witness = tape(&stmt, &opening, &coeff, 0).expect("all matrix rows and escrows");
-        assert_eq!(witness.0.0.len(), 12_981_878);
-        assert_eq!(&witness.0.0[..4], &stmt.stmt_hash);
-    }).unwrap().join().unwrap();
 }

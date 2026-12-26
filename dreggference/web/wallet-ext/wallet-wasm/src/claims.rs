@@ -6,7 +6,8 @@
 //! note of each leg. The ledger sees commitments, and records that the notes' owners alone read; that they are what was paid for, a proof made on this device
 //! says.
 
-use dreggference_wire::pool5::{POOL5_QUAD_DEPTH, SparsePool5Tree};
+use dreggference_wire::pool5::SparsePool5Tree;
+use std::rc::Rc;
 use dsig_field::keccak::digest50_framed as digest50;
 use panzk_unimodular_clearing::ticket::{self, Ticket};
 use zeroize::Zeroizing;
@@ -125,16 +126,11 @@ impl Claims {
     }
 
     fn mine(&self, keys: &NoteKeys, scope: &Hash) -> Vec<Mine> {
-        let one = |r: &Record| {
-            let owned = keys.own(r)?;
-            let leg = (0..self.legs.len()).find(|i| leg_asset(scope, *i) == owned.note.asset_id)?;
-            // Where the tree has it, whatever the record says.
-            let cm = owned.note.commitment();
-            let at = self.leaves.iter().position(|l| l.0 == cm)?;
-            let gone = self.spent.iter().any(|s| s.0 == keys.nullifier(&cm, at as u64, scope));
-            (!gone && owned.note.amount != 0).then_some(Mine { owned, leg, at: at as u32 })
-        };
-        self.records.iter().filter_map(one).collect()
+        let (_, mine) = keys.discover(scope, None, &self.leaves, &self.spent, &self.records, [0; 3], None).expect("full history");
+        mine.into_iter().filter(|m| !m.spent).filter_map(|m| {
+            let leg = (0..self.legs.len()).find(|i| leg_asset(scope, *i) == m.owned.note.asset_id)?;
+            Some(Mine { owned: m.owned, leg, at: m.at })
+        }).collect()
     }
 
     pub fn holdings(&self, pins: &Pins, keys: &NoteKeys) -> Result<Vec<Holding>, String> {
@@ -149,10 +145,8 @@ impl Claims {
         least.map(|m| (m.owned, m.at)).ok_or_else(|| format!("no unspent note of this wallet has {amount} of \"{name}\""))
     }
 
-    fn tree(&self) -> Result<SparsePool5Tree, String> {
-        let mut t = SparsePool5Tree::new(POOL5_QUAD_DEPTH).ok_or("a tree")?;
-        self.leaves.iter().try_for_each(|l| t.insert(l.0).map(drop)).ok_or("the market's notes are no tree")?;
-        Ok(t)
+    pub fn tree(&self) -> Result<Rc<SparsePool5Tree>, String> {
+        crate::notes::prefix_tree(&self.leaves, true).ok_or_else(|| "the market's notes are no tree".into())
     }
 
     fn about(&self) -> [Effect; 2] {
@@ -434,7 +428,7 @@ impl Hand {
         let change = keys.at(u64::from_le_bytes(m[..8].try_into().expect("8 bytes")));
         let (made, records) = becomes(&owned, 0, Some((&address(&self.to.0)?, self.amount.0)), &change, &m)?;
         let salt = spend_salt(&records);
-        let spend = Spending::new(at, pay_binding(&at, &salt), &owned, place, &self.of.tree()?, made, 0).ok_or("a note that is not in the tree")?;
+        let spend = Spending::new(at, pay_binding(&at, &salt), &owned, place, self.of.tree()?.as_ref(), made, 0).ok_or("a note that is not in the tree")?;
         let mut effects = vec![
             effect(Level::Pay, "Pays", format!("{} of \"{}\"", self.amount.0, self.of.legs[leg_])),
             danger("To somebody else", format!("the payment address {}", crate::json::hex(&digest50(b"solana2-wallet/address/v1", &[&self.to.0])[..16]))),

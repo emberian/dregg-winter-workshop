@@ -83,7 +83,6 @@ impl Desk {
         let to = self.holder(&id).verifying_key().to_bytes();
         let here = scope(&h, &self.l1.program_id, &self.genesis()?, &self.l1.vault_address);
         let invoice = Invoice { scope: here, amount: lamports, to: solana_key(&to), back: self.me };
-        let pin = invoice.pin(&h);
         let wei = u128::from(lamports) * 50_000_000;
         let address = || Ok::<[u8; 20], String>(fresh_secret()?[..20].try_into().expect("20 bytes"));
         let (maker, payee) = (address()?, address()?);

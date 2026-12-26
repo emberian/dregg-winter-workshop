@@ -1012,7 +1012,7 @@ theorem trWeight_eq (z zw : UInt64) (eta : Model env) (hb hn : UInt64) (hh : hn.
   have e5 : (pv env.x (hb + 6) (sub0 hn 6) (sub0 hn 6)).take 5 =
       pv env.x (hb + 6) (min 5 (sub0 hn 6)) (min 5 (sub0 hn 6)) := pv_take_min (k := 5) _ _
   rw [← KeyWeightFast.trWeightFast_eq]
-  unfold trWeight KeyWeight.trWeightFast
+  unfold trWeight restartSum KeyWeight.trWeightFast
   dsimp only
   simp only [rd_eq, add_def, mul_def, zero_def, one_def, eqIdx_def]
   rw [tildeGf_eq _ _ _ (by omega), h6, h11', e5]

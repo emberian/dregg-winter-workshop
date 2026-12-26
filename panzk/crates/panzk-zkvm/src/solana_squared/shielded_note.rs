@@ -331,14 +331,22 @@ pub fn nullifiers_commitment_of_shown(shown: &[u8], account: &Root) -> Option<Di
     let (anchors, rest) = rest.split_at_checked(32 * usize::from(u16::from_le_bytes(*n)))?;
     let (head, rest) = rest.split_at_checked(32)?;
     let (active, rest) = rest.split_at_checked(100)?;
-    let (open, closed) = rest.split_at_checked(66 * (LADDER_LEVELS as usize + 1))?;
+    let (open, rest) = rest.split_at_checked(66 * (LADDER_LEVELS as usize + 1))?;
+    let (closed, tail) = rest.split_at_checked(32)?;
     let nullifiers = digest50(
         b"solana-squared.routed-nullifiers/v2",
         &[head, &active[..50], &active[50..], open, closed],
     );
+    let base = digest50(b"solana-squared.shielded/v3", &[growing, anchors, &nullifiers]);
+    let expected = if tail.is_empty() {
+        base
+    } else if tail.len() == 50 {
+        digest50(b"solana-squared.shielded/v4", &[&base, tail])
+    } else {
+        return None;
+    };
     let root_bytes = bytes(account);
-    (digest50(b"solana-squared.shielded/v3", &[growing, anchors, &nullifiers])[..32] == root_bytes)
-        .then_some(nullifiers)
+    (expected[..32] == root_bytes).then_some(nullifiers)
 }
 
 // --- Notes ---

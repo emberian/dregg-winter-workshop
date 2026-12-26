@@ -65,6 +65,9 @@ def definition : P Def := do
   | 12 => pure (.sum (← u32) (← u32))
   | 5 => do let _ ← u32; let _ ← u32; pure (.mul (← u32))
   | 6 => pure (.div (← u32) (← u32) (← u32) (← u32))
+  | 14 => pure (.wdiv (← u32) (← u32) (← u32) (← u32) (← u32))
+  | 7 => pure (.mcarry (← u32) (← u32) (← u32) (← u32))
+  | 9 => pure (.ladd (← u32) (← u32))
   | 11 => pure (.read (← u32) (← u32))
   | _ => failure
 

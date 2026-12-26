@@ -460,13 +460,10 @@ fn minimal_weth9_pub17_slbc() -> LoadedSlabCircuit {
 #[test]
 fn weth9_zk_proof_settles_through_evidence_verifier_and_refuses_spoofed_token() {
     use super::super::evidence::{self, Chain, Form, StepChain, Verifier, VkDesc, World};
-    use super::super::step::{short, wide};
-    use crate::sbpf_zk_exec::cpi::{Programs, Reserved, RENT};
-    use crate::solana_slot::partial_zk::SPL_TOKEN_PROGRAM_ID;
+    use super::super::step::{self, short, wide};
 
     let (alice, bob) = (Holder::new(11), Holder::new(12));
-    let circuit = minimal_weth9_pub17_slbc();
-    let terms = Terms { circuit: Some(*circuit.digest50()), ..Terms::weth9(BASE, TOKEN, RESERVE, NATIVE, GWEI) };
+    let terms = Terms::weth9(BASE, TOKEN, RESERVE, NATIVE, GWEI);
     let unit = u128::from(GWEI);
     let v0 = Vault::new(terms, word(1_000_000 * unit)).unwrap();
     let v1 = v0.follow(&[pay(RESERVE, alice.address(), 500 * unit)]).unwrap();
@@ -487,6 +484,7 @@ fn weth9_zk_proof_settles_through_evidence_verifier_and_refuses_spoofed_token() 
     assert_eq!(decode_posted(&posted_words), Ok(transfers.clone()));
 
     let pub_io: [u64; 17] = step.public_words(&terms, &ran).try_into().expect("17 public words");
+    let circuit = minimal_weth9_pub17_slbc();
     let mut witness = pub_io.to_vec();
     witness.push(pub_io[0] & pub_io[1]);
     let zk = Weth9ZkProof::prove(&circuit, pub_io, &witness, posted_words, v1.seq, E80, [0x42; 32]).expect("prove");
@@ -494,7 +492,7 @@ fn weth9_zk_proof_settles_through_evidence_verifier_and_refuses_spoofed_token() 
     // Verify through `evidence::Verifier` in Form::Kernel (50-byte commitments).
     let mut world = World::default();
     let _digest = world.add_evm_circuit(circuit);
-    let chain = Chain { id: [1; 50], assets: BTreeMap::new(), bridged: BTreeSet::new(), programs: Programs { deployed: vec![], token: SPL_TOKEN_PROGRAM_ID, reserved: Reserved::runtime(), rent: RENT }, profile: E80 };
+    let chain = Chain { id: [1; 50], assets: BTreeMap::new(), bridged: BTreeSet::new(), programs: Default::default(), profile: E80 };
     let st_kernel = LegStatement {
         tx: [0x99; 50],
         key: [0x22; 50],
@@ -511,11 +509,11 @@ fn weth9_zk_proof_settles_through_evidence_verifier_and_refuses_spoofed_token() 
     let vk_desc = VkDesc::EvmAccount(Box::new(terms));
     assert_eq!(vk_desc.digest(), terms.vk());
 
-    let ver_kernel = Verifier::new(&world, &chain);
+    let ver_kernel = Verifier::new(&world, Form::Kernel(&chain));
     assert!(ver_kernel.leg(&vk_desc.digest(), &st_kernel, &evidence::Proof::EvmAccount(Box::new(leg_rt.clone()))));
 
     // Verify through `evidence::Verifier` in Form::Step (32-byte truncated commitments).
-    let step_chain = StepChain { id: [2; 50], solana: None, floors: None, profile: E80 };
+    let step_chain = StepChain { id: [2; 50], solana: None, profile: E80 };
     let st_step = LegStatement {
         before: wide(&short(&v1.commitment())),
         after: wide(&short(&v2.commitment())),
@@ -523,7 +521,7 @@ fn weth9_zk_proof_settles_through_evidence_verifier_and_refuses_spoofed_token() 
     };
     let sig_step = alice.sign(&terms.message(&st_step, 100, &ran.batch));
     let leg_step = EvmAccountLeg { terms, proof: EvmProof::from_zk(zk.clone(), vec![sig_step], vec![]) };
-    let ver_step = Verifier::of(&world, Form::Step(&step_chain), evidence::Stripped::Refuse);
+    let ver_step = Verifier::new(&world, Form::Step(&step_chain));
     let vk_step = wide(&short(&vk_desc.digest()));
     assert!(ver_step.leg(&vk_step, &st_step, &evidence::Proof::EvmAccount(Box::new(leg_step))));
 
@@ -582,12 +580,6 @@ fn weth9_zk_proof_settles_through_evidence_verifier_and_refuses_spoofed_token() 
         assert_eq!(zk.verify_run(&spoofed, &world.evm_circuits), Err(Refused::Token));
     }
 
-    // A circuit admitted for a different account cannot authorize this account.
-    for circuit in [None, Some([0x41; 50])] {
-        let other = Terms { circuit, ..terms };
-        assert_ne!(other.vk(), terms.vk());
-        assert_eq!(zk.verify_run(&other, &world.evm_circuits), Err(Refused::Proof));
-    }
     // Refusal 2: Un-admitted circuit is rejected.
     assert_eq!(zk.verify_run(&terms, &BTreeMap::new()), Err(Refused::Proof));
 
@@ -603,7 +595,7 @@ fn weth9_zk_proof_settles_through_evidence_verifier_and_refuses_spoofed_token() 
 
     // Refusal 5: Tampered posted transfer table rejected with Refused::Batch.
     let mut bad_posted = zk.clone();
-    *bad_posted.posted.last_mut().unwrap() ^= 1;
+    bad_posted.posted[bad_posted.posted.len() - 1] ^= 1;
     assert_eq!(bad_posted.verify_run(&terms, &world.evm_circuits), Err(Refused::Batch));
 
     // Refusal 6: Missing or wrong Ethereum signature rejected through Verifier.
@@ -619,7 +611,7 @@ fn weth9_zk_proof_settles_through_evidence_verifier_and_refuses_spoofed_token() 
         let real_wit = le_words(&std::fs::read(format!("{base}.wit")).unwrap());
         let real_posted = le_words(&std::fs::read(format!("{base}.posted")).unwrap());
         let weth_token: Address = unhex("C02aaA39b223FE8D0A0e5C4F27eAD9083C756Cc2").try_into().unwrap();
-        let real_terms = Terms { circuit: Some(*real_circuit.digest50()), ..Terms::weth9(1, weth_token, RESERVE, NATIVE, 1) };
+        let real_terms = Terms::weth9(1, weth_token, RESERVE, NATIVE, 1);
         let real_zk = Weth9ZkProof::prove(&real_circuit, real_pub, &real_wit, real_posted, 0, E80, [0x77; 32]).expect("prove weth9_batch24");
         let mut real_world = World::default();
         real_world.add_evm_circuit(real_circuit);

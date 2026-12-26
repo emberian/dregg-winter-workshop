@@ -34,7 +34,7 @@ def bookDigestHex (book : PanZk.Zkvm.SemVmRegionsEmit.SemBook) : String :=
 
 def zkLeanSemBookDigestHex : String := "dbd49ddfc2e2aba82188a50f82fdb4b511bb3eba24cd8b704ff7b033c4478a7352ba47e2b3edf79f6428e1a9d4e20a38"
 
-def zkHolSemBookDigestHex : String := "7fe98fef8bc339abea9b6a717cc907d63d8dda2bcbd672ddacd2d2c29b6aef268cec80d695db44e11a71ba44b04111ef"
+def zkHolSemBookDigestHex : String := "ef03bfdaddee29f4a6da401d5f4f68d7c8bdfdbf8698d8b6c4595494ec613617ea15b4868d5113f0dfa17510a9b12a66"
 
 def reflectiveTacticsSemBookDigestHex : String := "21b1d6514c4c0d669d81287d229897bb296bc862c31134fc4dc2af6ace8b1921c848a5c4575e6ddaf56ac9626b9c9a00"
 

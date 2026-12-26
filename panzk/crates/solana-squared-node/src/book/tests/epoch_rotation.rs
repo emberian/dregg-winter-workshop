@@ -1,0 +1,497 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//! Four seats, one proof vault, three epochs. The small registered test circuit checks the
+//! rotation commitments. The node checks the actual book, leases, input lock and approvals.
+use super::*;
+use crate::anchor::{AnchorVote, Sealers, SealWire};
+use crate::cli::bootstrap_l1_with_verifier;
+use crate::config::{L1ExecutionKind, load_secret_32, write_private, write_secret_0600};
+use crate::handover::custody::{EpochKeys, Local};
+use crate::inputs::{self, Inputs, Shows};
+use crate::l1::{InMemoryLiteSvmL1, clean::{Kind, Rotation}};
+use crate::quorum_seat::{Quorum, SeatKeys, nonce_of};
+use crate::seats::{Gift, Offer};
+use crate::tickets::{Opening as GivenKeys, SlabJob, Tickets};
+use crate::vault_program;
+use dsig_solana_wire::{bridge_vault::VERIFIED_RECEIPT_V3_MIN_LEN, field::Ext3, ssqbdec1::Circuit};
+use panzk_zkvm::solana_squared::{
+    blind_seq::Weights,
+    flow_handover::{AsyncFlowHandover, ContinuingSeatResharePacket, HandoverOutcome, SeatDeltaAnnouncement},
+    flow_share_proof::FlowShareKeys,
+    round_layer::{Binding, RoundBook, RoundKeys, RoundSeeds, RoundSetup, open_round_layers},
+    slot_encrypt::{GgmTicketMaster, L1WindowEpoch, L1WindowKeys, L1WindowSeatTree, Setup, TicketLease,
+        l1_entry_header, l1_window_key_hash, seal_l1_window_ticket, seal_single_use_ticket, verify_all_ticket_columns},
+    step::approval::settlement_word,
+};
+use sha2::{Digest as _, Sha256};
+use std::path::{Path, PathBuf};
+
+const DRAW: Hash = [0x49; 32];
+const SIGNERS: [usize; 3] = [0, 1, 3];
+
+// x = 0, 1 or 2, y = x(x+1). Two packed equalities interpolate the four public
+// words as 0, first or second. Arithmetic here is in characteristic two.
+fn circuit([first, second]: [Hash; 2]) -> Circuit {
+    let mut m = [[Ext3::ZERO; 256]; 4];
+    let two = Ext3([2, 0, 0]);
+    m[0][0] = Ext3::ONE;
+    m[1][0] = Ext3::ONE;
+    m[2][0] = Ext3::ONE;
+    m[2][8] = Ext3::ONE;
+    m[0][9] = Ext3::ONE;
+    m[1][1] = Ext3::ONE;
+    m[2][9] = two;
+    for j in 0..2 {
+        let g = 2 + j;
+        let pack = |h: Hash| {
+            let word = |i: usize| u64::from_le_bytes(h[8*i..8*i+8].try_into().unwrap());
+            Ext3([word(2*j), word(2*j+1), 0])
+        };
+        let at = 4 * (2 * (12 + 2*j) + 1);
+        m[2][at+g] = Ext3::ONE;
+        m[2][at+8+g] = Ext3([0, 1, 0]);
+        m[2][g] = pack(first);
+        m[2][8+g] = (pack(second) + two * pack(first)) * (two * two + two).inverse();
+    }
+    Circuit(m)
+}
+
+fn advance_flow(old: &HandoverOutcome, epoch: u8) -> HandoverOutcome {
+    // The fourth holder renews its dealer contribution at the first boundary. A new
+    // holder takes that place at the second. The other three remain throughout.
+    let q = [0, 1, 3];
+    let keep = [0, 1, 2];
+    let mut next = AsyncFlowHandover::new(old.new_epoch_key.clone(), old.new_dealer_b.clone(), keep.to_vec(), vec![3], 3).unwrap();
+    let entering = SeatDeltaAnnouncement::deal_entering_seat(&old.new_epoch_key.matrix_seed, [epoch + 30; 32], 3, 4, 3, 1).unwrap();
+    next.post_entering_deal(entering).unwrap();
+    for i in q {
+        let s = old.new_seat_secrets[i as usize].as_ref().unwrap();
+        next.post_reshare_packet(ContinuingSeatResharePacket::build(s, &q, &keep, 4, 3, [40 + 4*epoch + i as u8; 32]).unwrap()).unwrap();
+    }
+    next.finalize_roll(&keep.map(|i| old.new_seat_secrets[i as usize].as_ref())).unwrap()
+}
+
+struct Plan {
+    keys: EpochKeys,
+    windows: L1WindowKeys,
+    owners: Vec<SigningKey>,
+    locals: Vec<Local>,
+    files: Vec<PathBuf>,
+    registrations: Vec<String>,
+}
+
+impl Plan {
+    fn new(env: &Env, first: &Tickets, dir: &Path, e: u8, owners: Vec<SigningKey>, flow: HandoverOutcome) -> Self {
+        let epoch = u64::from(e);
+        let members: Vec<_> = owners.iter().map(|k| k.verifying_key().to_bytes()).collect();
+        let roster = Handoff { epoch, members_root: members_root(&HostKeccak256, members.as_flattened()), ..env.roster };
+        let start = env.shares.start(epoch);
+        let count = (env.shares.start(epoch + 1) - start) as u32;
+        let setup = Arc::new(RoundSetup::new(env.instance, epoch, 4, 1, start, count, 1).unwrap());
+        let mut files = Vec::new();
+        let mut secrets = vec![];
+        let mut steps = vec![];
+        let mut roots = vec![];
+        let mut registrations = vec![];
+        let mut seeds = vec![];
+        let mut checks = FlowShareKeys { first: start, slots: count, keys: vec![] };
+        for (i, s) in flow.new_seat_secrets.into_iter().enumerate() {
+            let s = s.unwrap();
+            let step = dir.join(format!("committee-{i}.step.key"));
+            let master = dir.join(format!("committee-{i}.master.key"));
+            let share = dir.join(format!("committee-{i}.flow.key"));
+            let mut signer = if e == 0 {
+                SeatKeys::open(&step, &env.inst).unwrap()
+            } else {
+                write_secret_0600(&master, &[80+4*e+i as u8; 32]).unwrap();
+                write_private(&share, &s.to_bytes().unwrap()).unwrap();
+                SeatKeys::create(&step, &[90+4*e+i as u8; 32], &env.inst).unwrap()
+            };
+            let secret = load_secret_32(&master).unwrap();
+            steps.push(signer.vk(epoch));
+            let paths = vec![step, master, share];
+            for path in &paths {
+                std::fs::hard_link(path, path.with_extension("audit")).unwrap();
+            }
+            files.extend(paths.clone());
+            let mut keys = tickets::Keys::new(i as u32, &BTreeSet::new());
+            keys.enter(&roster, &secret);
+            let tree = SlabJob::new(first, e.into()).run(&roster, i as u32, &secret).unwrap();
+            roots.push(tree.root());
+            registrations.push(hex::encode(SlabKeys::sign(&owners[i], &roster, e.into(), i as u32, first.slab.tickets, tree.root()).to_bytes()));
+            keys.put(tree);
+            seeds.push(RoundSeeds::generate(setup.clone(), i as u32, &secret));
+            checks.keys.push(s.share_prover(start, count).unwrap().key());
+            let window = GgmTicketMaster::from_seed(i, epoch, *blake3::keyed_hash(&secret, b"window").as_bytes());
+            secrets.push((keys, s, window, paths));
+        }
+        let rounds = Arc::new(RoundKeys { setup, roots: seeds.iter().enumerate().map(|(i, s)| (i as u32, s.root())).collect() });
+        let keys = EpochKeys {
+            committee: Quorum::each(steps, 3).unwrap(),
+            members,
+            slab: tickets::slab_after(&first.slab, &roster, e.into(), roots),
+            rounds,
+            flow: flow.new_epoch_key,
+            checks,
+        };
+        let seed = keys.window_seed();
+        let setup = Setup::new_single_use(seed, 4).unwrap();
+        let mut windows = L1WindowKeys { seed, epoch, threshold: 3, tickets_log2: 4, slabs_log2: 0, first_slab: 0, roots: vec![] };
+        let mut books: Vec<_> = seeds.into_iter().map(|s| RoundBook::new(keys.rounds.clone(), s)).collect();
+        for j in 0..4 {
+            for i in 0..4 {
+                let grant = books[i].seeds.grant(j as u32);
+                books[j].receive(i as u32, grant);
+            }
+        }
+        let locals = secrets.into_iter().zip(books).enumerate().map(|(i, ((tickets, flow, master, files), rounds))| {
+            let tree = L1WindowSeatTree::build(&setup, &master, 4, 0, 0).unwrap();
+            windows.roots.push(tree.root());
+            Local { member: i as u32, tickets, rounds, flow, master, tree, files }
+        }).collect();
+        Self { keys, windows, locals, owners, files, registrations }
+    }
+
+    fn rotation(&self) -> Rotation {
+        Rotation { committee: self.keys.committee.root(), epoch_key_hash: l1_window_key_hash(&self.windows) }
+    }
+
+    fn install(&mut self, l: &InMemoryLiteSvmL1, t: &mut Two, seats: &mut [Env], first: &Tickets) {
+        let mut locals = std::mem::take(&mut self.locals).into_iter();
+        for env in seats.iter_mut().chain([&mut t.member, &mut t.sequencer]) {
+            let mut epoch = self.keys.clone().bind(env, &t.state, first, L1WindowEpoch::new(self.windows.clone()).unwrap()).unwrap();
+            if let Some(local) = locals.next() {
+                epoch = epoch.with_local(local).unwrap();
+            }
+            if self.windows.epoch == 0 {
+                env.start_custody(l, epoch).unwrap();
+            } else {
+                assert_eq!(env.stage_custody(epoch).unwrap(), self.rotation());
+            }
+        }
+    }
+
+    fn erased(&self, expected: bool) {
+        for path in &self.files {
+            assert_eq!(!path.exists(), expected);
+            let bytes = std::fs::read(path.with_extension("audit")).unwrap();
+            assert!(!bytes.is_empty());
+            assert_eq!(bytes.iter().all(|b| *b == 0), expected);
+        }
+    }
+}
+
+fn create(tag: u8) -> (Root, Vec<u8>) {
+    let owner = SigningKey::from_bytes(&[tag; 32]).verifying_key().to_bytes();
+    let vk = vk_of(&VkDesc::Signer(owner));
+    let action = MempoolAction::CreateAccount { vk, commitment: PLAIN, number: 0, signer_pubkey_hex: Some(hex::encode(owner)) };
+    (home_of(&vk, None, &PLAIN, 0), serde_json::to_vec(&action).unwrap())
+}
+
+fn post_window(l: &InMemoryLiteSvmL1, seats: &mut [Env], tag: u8) -> (Root, Vec<u8>) {
+    let h = l.head().unwrap();
+    let w = h.slot >> 6;
+    let keys = L1WindowEpoch::new(seats[0].custody_epoch().unwrap().windows.keys().clone()).unwrap();
+    assert_eq!(h.epoch_key_hash, keys.key_hash());
+    let columns: Vec<_> = seats.iter_mut().map(|s| {
+        let seat = s.custody_local(h.batch).unwrap();
+        seat.tree.column(keys.setup(), &seat.master, w).unwrap()
+    }).collect();
+    let ticket = keys.ticket(w, &columns).unwrap();
+    let header = l1_entry_header(&[0; 32], 0, &[1; 32], &[2; 32], 3, 0);
+    let (account, plain) = create(tag);
+    let (payload, _) = seal_l1_window_ticket(&ticket, &l.vault_address, &header, &plain, &[tag; 32]).unwrap();
+    l.enqueue(Kind::EpochEnvelope, [2; 32], 0, Some([1; 32]), &payload, None).unwrap();
+    assert_eq!(l.inbox_record(h.total).unwrap().payload, payload);
+    (account, plain)
+}
+
+fn lock_inputs(plan: &Plan, env: &Env, seq: u64, p: &PublicPart) -> (Inputs, Sealers, SealWire) {
+    let tickets = &env.custody_epoch().unwrap().tickets;
+    let locked = Inputs::read(env, Some(tickets), seq, &p.inputs()).unwrap();
+    let sealers = Sealers::new(&plan.keys.members, &Weights { total: 4, of: vec![1; 4], before: vec![] }, None);
+    let votes: Vec<_> = SIGNERS.map(|i| AnchorVote::Ed25519 {
+        seat: i as u16, voter_pk: plan.keys.members[i], sig: plan.owners[i].sign(&locked.seal.to_bytes()).to_bytes(),
+    }).into();
+    assert!(sealers.assemble(&locked.seal, &votes[..2]).is_none());
+    let seal = sealers.assemble(&locked.seal, &votes).unwrap();
+    sealers.check(&seal, &locked.seal).unwrap();
+    (locked, sealers, seal)
+}
+
+fn open_window(l: &InMemoryLiteSvmL1, t: &mut Two, seats: &mut [Env], index: u64, p: &PublicPart, seal: &SealWire) {
+    assert!(seats[0].release_window(l, index, p, seal).err().unwrap().contains("still open"));
+    l.warp_slots(64).unwrap();
+    let mut wrong = p.clone();
+    wrong.slot += 1;
+    assert!(seats[0].release_window(l, index, &wrong, seal).is_err());
+    let (columns, releases) = seats.iter_mut().map(|s| s.release_window(l, index, p, seal).unwrap()).unzip();
+    let mut by = GivenKeys { columns, releases };
+    assert!(seats[0].release_window(l, index, p, seal).is_err());
+    by.releases.truncate(3);
+    let mut short = by.clone();
+    short.releases.pop();
+    assert!(t.member.open_finalized_window(l, index, &short).is_err());
+    for env in [&mut t.sequencer, &mut t.member] {
+        env.open_finalized_window(l, index, &by).unwrap();
+    }
+}
+
+// Open the lease and the sum only after the seats have signed the inputs. The shares and
+// ticket releases travel inside the actual precommit layers of this epoch.
+fn trade(l: &InMemoryLiteSvmL1, t: &mut Two, seats: &mut [Env], plan: &Plan, who: &mut [Trader; 2], p: &mut PublicPart) -> Root {
+    let seq = t.state.seq;
+    let active = t.member.custody_epoch().unwrap();
+    let s = &active.keys.slab;
+    let at = (s.slab_id, 0);
+    let tickets = &active.tickets;
+    let owner = SigningKey::from_bytes(&[110 + seq as u8; 32]);
+    let pk = owner.verifying_key().to_bytes();
+    let signatures = seats.iter_mut().enumerate().map(|(i, env)| {
+        let keys = &mut env.custody_local(seq).unwrap().tickets;
+        let sig = keys.give_to(tickets, &plan.owners[i], at, pk, || Ok(())).unwrap();
+        assert!(keys.give_to(tickets, &plan.owners[i], at, [0; 32], || panic!("double lease")).is_err());
+        (i as u32, sig)
+    }).collect();
+    let lease = TicketLease { owner: pk, signatures };
+    assert!(tickets.leased(at, &lease));
+    let columns: Vec<_> = seats.iter_mut().map(|env| env.custody_local(seq).unwrap().tickets.column(at).unwrap()).collect();
+    let setup = Setup::new_single_use(s.seed, 4).unwrap();
+    let u = verify_all_ticket_columns(&setup, s.epoch, at.0, at.1, s.tickets, &s.roots, &columns).unwrap();
+    let (account, message) = create(120 + seq as u8);
+    let env = seal_single_use_ticket(&setup, s.epoch, at.0, at.1, 3, &u, None, &message, &[130 + seq as u8; 32]).unwrap().0;
+    let env = env.owned_by(t.member.instance, lease, |m| owner.sign(m).to_bytes());
+    assert!(tickets.owned(&env));
+    let until = t.state.ledger.slot + 3;
+    let mut orders = [who[0].offer(t, false, 3*SOL, 80, until).0, who[1].offer(t, true, 300_000_000, 50, until).0];
+    for order in &mut orders {
+        t.sequencer.keep_cap(order, p.slot).unwrap();
+        p.items.push(order.clone().into());
+    }
+    p.flow_items = vec![0, 1];
+    p.items.push(MempoolAction::SealedGgEnvelope {
+        envelope_wire_hex: hex::encode(env.to_bytes()), payer_pubkey_hex: None, fee: 0, fee_signature_hex: None,
+    }.into());
+    p.open_tickets = vec![tickets::number(at)];
+    let mut omitted = p.clone();
+    omitted.open_tickets.clear();
+    assert!(t.member.check_custody_inputs(seq, &omitted).is_err());
+    let (locked, sealers, seal) = lock_inputs(plan, &t.member, seq, p);
+    open_window(l, t, seats, p.inbox, p, &seal);
+    let tickets = &t.member.custody_epoch().unwrap().tickets;
+    let batch = PublicPart::digest(&p.inputs());
+    let sum = locked.sum.as_ref().unwrap();
+    let mut layers = vec![];
+    for i in SIGNERS {
+        let seat = seats[i].custody_local(seq).unwrap();
+        let share = seat.flow.partial_decrypt(sum, seq).unwrap();
+        let releases = seat.tickets.give(tickets, &[at]).unwrap();
+        let payload = [share.to_bytes(), tickets::encode_releases(&releases)].concat();
+        let b = Binding { seq, round: 0, seat: i as u32, batch };
+        let layer = seat.rounds.layer(&b, &payload).unwrap();
+        assert!(seat.rounds.layer(&b, &payload).is_none());
+        layers.push((b.seat, layer, share.to_bytes().len()));
+    }
+    let by: Vec<_> = layers.iter().map(|(i, layer, _)| (*i, layer)).collect();
+    let rounds = &plan.keys.rounds;
+    let mut opened = open_round_layers(rounds, seq, 0, &batch, &by);
+    let mut opening = GivenKeys { columns, releases: vec![] };
+    for (i, _, n) in layers {
+        let raw = opened.remove(&i).unwrap().unwrap().payload;
+        p.flow_shares_hex.push(hex::encode(&raw[..n]));
+        opening.releases.extend(tickets::decode_releases(&raw[n..]).unwrap());
+    }
+    let plaintext = tickets.open(&env, &opening).unwrap().unwrap();
+    assert_eq!(plaintext, message);
+    let shows = Shows { seal: Some(seal), tickets_hex: vec![hex::encode(opening.to_bytes())] };
+    p.opened_ggm_hex = vec![hex::encode(plaintext)];
+    inputs::check_opened(&t.member, Some(tickets), &sealers, seq, p, &shows).unwrap();
+    let mut short = p.clone();
+    short.opened_ggm_hex.clear();
+    assert!(assemble(&mut t.sequencer, &t.state, &short, &[], false).err().unwrap().contains("unresolved"));
+    let paid = assemble(&mut t.sequencer, &t.state, p, &[], true).unwrap();
+    assert!(paid.flow_paid.is_some(), "unpaid flow at batch {seq}: {:?}", paid.results);
+    p.flow_paid_hex = paid.flow_paid.map(hex::encode);
+    account
+}
+
+#[test]
+fn unified_three_epoch_custody_rotation() {
+    // The VSS deal and refresh have large fixed-size polynomial temporaries in debug builds.
+    std::thread::Builder::new().stack_size(64 << 20).spawn(run_network).unwrap().join().unwrap();
+}
+
+fn run_network() {
+    let dir = tempfile::tempdir().unwrap();
+    let made = generate_cluster_configs(&KeygenOptions {
+        drawn: Some(DRAW), pool: true, custody: true, max_rounds: 1, max_seqs: 3, first_epoch: Some(2),
+        ticket_bits: 0, tickets: 8, relays: Some(0),
+        execution: L1ExecutionKind::in_room(format!("open:{}", hex::encode([7; 32]))),
+        ..KeygenOptions::new(dir.path().join("net"))
+    }).unwrap();
+    let mut m = made.manifest;
+    let first = Tickets::of(&m).unwrap().unwrap();
+    let mut sequencer = Env::new(&m, None, &made.keys_dir).unwrap();
+    sequencer.faucet = Some(load_ed25519_signing_key(made.keys_dir.join("faucet.key")).unwrap());
+    let owners: Vec<_> = (0..4).map(|i| load_ed25519_signing_key(made.keys_dir.join(format!("committee-{i}.ed25519.key"))).unwrap()).collect();
+    let mut changed = owners.clone();
+    changed[3] = SigningKey::from_bytes(&[222; 32]);
+    let offer = Offer::sign(&changed[3], &sequencer.instance, "https://entering.example").unwrap();
+    let gift = Gift::sign(&owners[3], &sequencer.instance, 2, 3, offer);
+
+    let deal = FlowKeyDeal::deal_seeded(*blake3::keyed_hash(&DRAW, b"flow key").as_bytes(), 4, 3, 0, 0).unwrap();
+    assert_eq!(sequencer.pool.as_ref().unwrap().flow_key.as_ref(), Some(&deal.epoch_key));
+    let zero = HandoverOutcome {
+        new_epoch_key: deal.epoch_key,
+        new_dealer_b: deal.v3s_certs.iter().map(|c| c.b_dealer_ntt).collect(),
+        new_seat_secrets: deal.seat_secrets.into_iter().map(Some).collect(),
+    };
+    let one = advance_flow(&zero, 1);
+    let two = advance_flow(&one, 2);
+    let mut plans = [
+        Plan::new(&sequencer, &first, &made.keys_dir, 0, owners.clone(), zero),
+        Plan::new(&sequencer, &first, &dir.path().join("one"), 1, owners, one),
+        Plan::new(&sequencer, &first, &dir.path().join("two"), 2, changed, two),
+    ];
+    let rotations = plans.each_ref().map(Plan::rotation);
+    let circuit = circuit([rotations[1].commitment(), rotations[2].commitment()]);
+    let pins = m.custody.as_mut().unwrap();
+    pins.batch_circuit = circuit.key_id(|b| Sha256::digest(b).into());
+    pins.escape_circuit = [71; 32];
+    pins.epoch_key_hash = rotations[0].epoch_key_hash;
+    let verifier = vault_program::decider_of(None).unwrap().expect("emit solift/decider");
+    let l = bootstrap_l1_with_verifier(&m, vault_program::LEAN, &made.keys_dir, Some(&verifier)).unwrap();
+    let node = |i: u8| Env::new(&m, None, &dir.path().join(format!("node-{i}"))).unwrap();
+    let mut seats: Vec<_> = (0..4).map(node).collect();
+    let mut t = Two { state: DeskState::genesis(&sequencer, &m).unwrap(), sequencer, member: node(4), seats: vec![], records: vec![] };
+    plans[0].install(&l, &mut t, &mut seats, &first);
+    let mut late = None;
+    let mut stale: Vec<PublicPart> = vec![];
+    let mut traders = [Trader::new(0), Trader::new(1)];
+    for seq in 0..7 {
+        let h = l.head().unwrap();
+        let e = m.shares().epoch_of(seq) as usize;
+        let closing = [1, 4].contains(&seq);
+        let trading = closing || seq == 6;
+        let funding = seq == m.shares().start(e as u64);
+        eprintln!("custody epoch {e}, batch {seq}, consumed {} of {}", h.consumed, h.total);
+        assert_eq!((h.batch, h.epoch, h.committee, h.epoch_key_hash), (seq, e as u64, rotations[e].committee, rotations[e].epoch_key_hash));
+        assert_eq!(t.state.seats.members(&t.member, h.epoch), plans[e].keys.members);
+        assert_eq!(t.member.pool.as_ref().unwrap().flow_checks.as_ref(), Some(&plans[e].keys.checks));
+        let mut forced = late.take();
+        if trading {
+            assert!(forced.is_none());
+            forced = Some(post_window(&l, &mut seats, 150 + seq as u8));
+        }
+        let mut p = PublicPart { slot: seq+1, inbox: h.consumed, prices: [1,1,1000], ..PublicPart::default() };
+        if seq == 0 { p.seats.push(hex::encode(gift.to_bytes())); }
+        if funding && e < 2 {
+            p.slabs = plans[e+1].registrations.clone();
+        }
+        if closing {
+            plans[e+1].install(&l, &mut t, &mut seats, &first);
+            p.rotation = Some(rotations[e+1]);
+            assert_eq!(t.member.custody_key_hash(seq), Some(rotations[e+1].epoch_key_hash));
+            let mut wrong = p.clone();
+            wrong.rotation.as_mut().unwrap().epoch_key_hash = h.epoch_key_hash;
+            assert!(t.member.check_custody_inputs(seq, &wrong).is_err());
+            wrong.rotation = None;
+            assert!(t.member.check_custody_inputs(seq, &wrong).is_err());
+        }
+        if forced.is_none() && h.consumed == h.total {
+            l.enqueue(Kind::Deposit, [0x72; 32], 100_000, None, &[], None).unwrap();
+        }
+        let entries: Vec<_> = (h.consumed..l.head().unwrap().total).map(|i| l.inbox_record(i).unwrap().wire().to_entry().unwrap()).collect();
+        p.deposits = entries.iter().map(|r| hex::encode(r.to_bytes())).collect();
+        if forced.is_some() {
+            assert!(assemble(&mut t.member, &t.state, &p, &[], false).err().unwrap().contains("waiting for a finalized inbox opening"));
+        }
+        if funding {
+            traders = [Trader::new(2*e as u8), Trader::new(2*e as u8+1)];
+            let mut d = Draft::new(&mut t.sequencer, &t.state, &entries).unwrap();
+            for (j, trader) in traders.iter_mut().enumerate() {
+                let action = MempoolAction::ShieldedFaucet { payment_address_hex: hex::encode(trader.payee().0) };
+                let item = d.item(&t.sequencer, action, Some(hex::encode([20+2*e as u8+j as u8; 32]))).unwrap();
+                d.offer(&mut t.sequencer, item.clone()).unwrap();
+                p.items.push(item);
+            }
+        }
+        if forced.is_some() && !trading {
+            let (_, _, seal) = lock_inputs(&plans[e], &t.member, seq, &p);
+            open_window(&l, &mut t, &mut seats, h.consumed, &p, &seal);
+        }
+        for old in &stale {
+            let mut wrong = p.clone();
+            wrong.items.push(old.items[2].clone());
+            assert!(Inputs::read(&t.member, Some(&t.member.custody_epoch().unwrap().tickets), seq, &wrong.inputs()).err().unwrap().contains("stale"));
+            assert!(inputs::sum_of(&t.member, old).is_err(), "previous epoch's admission");
+        }
+        let leased = trading.then(|| trade(&l, &mut t, &mut seats, &plans[e], &mut traders, &mut p));
+        let batch = assemble(&mut t.member, &t.state, &p, &[], false).unwrap();
+        assert!(batch.results.iter().all(Result::is_ok), "{:?}", batch.results);
+        if let Some(key) = leased {
+            assert!(batch.after.ledger.get(&key).is_some());
+            assert_eq!(batch.results[2].as_ref().unwrap()["opened"], true);
+            assert!(batch.results[..2].iter().all(|r| r.as_ref().unwrap()["money"].is_string()));
+            assert!(batch.after.cleared.as_ref().unwrap().flow_curve.as_ref().unwrap().matched_lots > 0);
+            assert!(batch.after.window.is_empty() && batch.after.pending_flow_clean.is_empty());
+            stale.push(p.clone());
+        }
+        if let Some((key, plain)) = forced {
+            assert_eq!(batch.script.epoch_openings, [Some(plain)]);
+            assert!(batch.after.ledger.get(&key).is_some());
+        }
+        let frame = t.member.custody_frame(&l, &batch).unwrap();
+        let nonce = nonce_of(&m.vault_shares(), seq, 0).unwrap();
+        let word = settlement_word(&frame.statement, nonce, &t.member.inst);
+        let signatures = SIGNERS.into_iter().map(|i| {
+            let mut signer = SeatKeys::open(&plans[e].files[3*i], &t.member.inst).unwrap();
+            (i as u32, signer.sign(nonce, &word).unwrap())
+        }).collect();
+        let approval = plans[e].keys.committee.approval(&signatures, nonce).unwrap();
+        approval.check(&h.committee, &word).unwrap();
+        if closing { assert!(approval.check(&rotations[e+1].committee, &word).is_err()); }
+        let x = Ext3([if closing { e as u64+1 } else { 0 }, 0, 0]);
+        let mut witness = [Ext3::ZERO; 32];
+        witness[0] = x;
+        witness[1] = x*x+x;
+        let proof = l.prove_decider_settlement(&frame, &circuit, &witness).unwrap();
+        let receipt = l.verify_external(&proof, VERIFIED_RECEIPT_V3_MIN_LEN, false).unwrap();
+        crate::l1::clean::check_rotation_instruction(&l, receipt, &frame);
+        if closing {
+            // A transaction wins the race against the already proved receipt.
+            late = Some(post_window(&l, &mut seats, 180 + seq as u8));
+            assert!(t.member.custody_frame(&l, &batch).is_err());
+            plans[e].erased(false);
+        }
+        l.settle_receipt(receipt, &frame).unwrap();
+        l.close_receipt(receipt).unwrap();
+        let after = l.head().unwrap();
+        assert_eq!(after.consumed, batch.header.inbox);
+        assert_eq!(after.epoch, h.epoch + u64::from(closing));
+        let rotation = rotations[after.epoch as usize];
+        assert_eq!((after.committee, after.epoch_key_hash), (rotation.committee, rotation.epoch_key_hash));
+        for env in seats.iter_mut().chain([&mut t.sequencer, &mut t.member]) {
+            env.observe_custody(&l).unwrap();
+            assert_eq!(env.custody_epoch().unwrap().number(), after.epoch);
+            assert_eq!(env.draining_until(), closing.then_some(after.total));
+            if closing { assert!(env.custody_local(seq).is_none()); }
+        }
+        if closing {
+            assert_eq!(after.total, after.consumed+1);
+            plans[e].erased(false);
+        }
+        if funding && e > 0 {
+            plans[e-1].erased(true);
+            assert!(t.member.open_finalized_window(&l, h.consumed, &GivenKeys {columns: vec![], releases: vec![]}).is_err());
+            assert_eq!(again(&mut t.member, &t.state, &batch.script, &batch.header).unwrap().made, batch.after.made);
+            let mut changed = batch.script.clone();
+            changed.epoch_openings[0] = None;
+            assert!(again(&mut t.member, &t.state, &changed, &batch.header).is_err());
+        }
+        t.records.extend(batch.after.records.pool.clone());
+        t.state = batch.after;
+    }
+    plans[0].erased(true);
+    plans[1].erased(true);
+    plans[2].erased(false);
+}

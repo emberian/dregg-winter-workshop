@@ -81,6 +81,15 @@ end
 /-- The bytes of a list of words. -/
 def memOf (l : List (BitVec 64)) : ByteArray := bytesOf (fun i => l.getD i 0#64) l.length
 
+private def memOfArray (l : List (BitVec 64)) : ByteArray :=
+  let a := l.toArray
+  bytesOf (fun i => a.getD i 0#64) a.size
+
+@[csimp] private theorem memOf_eq_array : memOf = memOfArray := by
+  funext l
+  simp only [memOf, memOfArray, Array.getD_eq_getD_getElem?, List.getElem?_toArray,
+    List.getD_eq_getElem?_getD, List.size_toArray]
+
 /-- `M` is `G` with these words in its input region. -/
 def MemIs (G : GuestMem) (cs : List SlabLin) (w : Wit) (M : GuestMem) : Prop :=
   G.input.data.size = 8 * cs.length ∧ M = upI G (memOf (cs.map fun c => c.eval w))

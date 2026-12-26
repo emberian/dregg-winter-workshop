@@ -246,7 +246,7 @@ root = "PanZk.Zkvm.TransparentSheetpanEmit"
 [[lean_lib]]
 name = "PanZkTests"
 srcDir = "tests"
-roots = ["SharedCert", "SpineBench", "SpineCut", "SpineReuse"]
+roots = ["SharedCert", "SpineBench", "SpineCut", "SpineReuse", "BlindCombinatorialFixture"]
 
 [[lean_exe]]
 name = "spine-bench"

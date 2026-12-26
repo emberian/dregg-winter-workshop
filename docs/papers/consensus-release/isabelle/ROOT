@@ -158,6 +158,7 @@ session C1_Release in c1 = Consensus_Release_Base +
     C1_Challenge_Hop
     C1_NTRU_Hop
     C1_Secrecy
+    C1_Known_Identity
     C1_Usable
 
 session Lattice_Assumptions in lattice = Consensus_Release_Libs +
@@ -243,6 +244,7 @@ session Function_Release in function_release = Consensus_Release_A +
     Function_Release_Malicious_Instance
     Function_Release_Check
     Function_Release_Clamp
+    Function_Release_Certificate
 
 session Release_E2E in e2e = MPC_Active +
   options [timeout = 1200]

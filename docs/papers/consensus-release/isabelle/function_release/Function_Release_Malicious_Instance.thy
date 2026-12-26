@@ -3,7 +3,7 @@ theory Function_Release_Malicious_Instance
 begin
 
 text \<open>
-  The locale of \<open>Function_Release_Malicious\<close> at a concrete shape, in both fill modes: GF(3329),
+  The locale of \<open>Function_Release_Malicious\<close> at a concrete shape, in both modes: GF(3329),
   four validators of which one is corrupted, two tickets of which the second is a corrupted
   owner's, four levels in two digits, and any adversary. The answer rows are packed plainly, one
   field to a row.
@@ -76,8 +76,8 @@ proof -
   qed
 qed
 
-text \<open>A bid of one unit at level 1 on the honest ticket: the certificate mode for units, the
-  clamp mode for blocks of up to 7. The theorems hold there for every adversary, and there is an
+text \<open>A bid of one unit at level 1 on the honest ticket: with the certificate for units, without
+  it for blocks of up to 7; the fills are clamped inside in both. The theorems hold there for every adversary, and there is an
   adversary for which the batch is sure to end.\<close>
 
 lemmas ex_certificate = market.malicious_private[OF ex_market[where md = True and bts = 0 and Xh = "\<lambda>_. (1, 1, False)"]]

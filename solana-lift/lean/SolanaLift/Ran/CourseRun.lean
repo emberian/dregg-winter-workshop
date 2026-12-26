@@ -138,7 +138,7 @@ theorem course_run {x : Event} (fc : Fair out Q I Vs x) (o : x.course.Older) (fl
       refine handler_goes (n := 5) rfl sj ?_ r0 r1 r2 r3
       show runtimeOf x.course.clock x.course.rent x.course.recorded sysInvoke _ _ = _
       rw [runtime_invoke]
-      exact x.course.recorded_is fc.steady ⟨s, e, s₁, e₁, comes, rfl, rfl, back, rfl⟩
+      exact x.course.recorded_is (Course.steady_of_inputs o fc.clean fc.careful.hashed fc.preflight fc.tokenSteady) ⟨s, e, s₁, e₁, comes, rfl, rfl, back, rfl⟩
     · obtain ⟨pc', fr, regs⟩ := return_registers (c := x.course) back
       refine handler_goes (n := 3) rfl sj ?_ rfl pc' fr regs
       show x.course.returned _ _ = _

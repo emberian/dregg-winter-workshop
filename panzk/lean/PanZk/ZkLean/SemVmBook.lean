@@ -3030,7 +3030,7 @@ def zhMemoSrc : SemSrc := SP.region 6 "hol_memo" 1 do
   let itemPtr ← SP.arg0
   let bundlePtr ← SP.arg1
   let (hdr, mw0, mw1, mw2) ← SP.hashRead one itemPtr
-  let (m2_m3, envLookWord, _, _) ← SP.hashRead one (← SP.addK itemPtr 2#64)
+  let (m2_m3, envLookWord) ← SP.consRead one (← SP.addK itemPtr 2#64)
   let (myIdx, _) ← split32 hdr
   let (kind, cut) ← split32 mw0
   let (src, env) ← split32 mw1
@@ -3042,11 +3042,12 @@ def zhMemoSrc : SemSrc := SP.region 6 "hol_memo" 1 do
   let (depthsWord, countsWord) ← SP.consRead one (← SP.addK bundlePtr 13#64)
   let nA ← holCountA countsWord
   let nEnvAll ← holCountE depthsWord
+  -- The node and environment checks consume only the first cell.
   let openN (cond nIdx : Nat) : SP (Nat × Nat × List Nat) := do
     let bLt ← unlessLt cond nIdx nA
     let (_, recPtr) ← SP.consRead cond (← SP.add nodeCertArr nIdx)
     let bPtr ← unlessEq cond (← SP.bit0 recPtr) z
-    let (nw0, nw1, _, _) ← SP.hashRead cond recPtr
+    let (nw0, nw1) ← SP.consRead cond recPtr
     return (nw0, nw1, [bLt, bPtr])
   let on ← SP.const 0xFFFFFFFFFFFFFFFF#64
   let (sw0, sw1, bSrc) ← openN on src
@@ -3070,7 +3071,7 @@ def zhMemoSrc : SemSrc := SP.region 6 "hol_memo" 1 do
   let k9 ← SP.eq kind (← SP.const 9#64)
   let k10 ← SP.eq kind (← SP.const 10#64)
   -- `env` is a node of kinds 0, 1 and 2:
-  let needEnvNode ← SP.or k0 (← SP.or k1 k2)
+  let needEnvNode ← oneOf [k0, k1, k2]
   let (ew0, ew1, bEnv) ← openN needEnvNode env
   let eTag ← SP.and ew0 m8
   let eA ← SP.shr ew0 32
@@ -3104,9 +3105,10 @@ def zhMemoSrc : SemSrc := SP.region 6 "hol_memo" 1 do
     let (pk, pc) ← split32 pmw0
     let (ps, pe) ← split32 pmw1
     return (pk, pc, ps, pe, pDst, [bLt, bPtr])
-  let useM1 ← SP.neZero (← SP.and (← SP.shr hdr 32) one)
-  let useM2 ← SP.neZero (← SP.and (← SP.shr hdr 33) one)
-  let useM3 ← SP.neZero (← SP.and (← SP.shr hdr 34) one)
+  -- The three independent flags need only bit zero of the shifted header.
+  let useM1 ← SP.bit0 (← SP.shr hdr 32)
+  let useM2 ← SP.bit0 (← SP.shr hdr 33)
+  let useM3 ← SP.bit0 (← SP.shr hdr 34)
   let (m1K, m1C, m1S, m1E, d1, bM1) ← openMemo useM1 m1
   let (m2K, m2C, m2S, m2E, d2, bM2) ← openMemo useM2 m2
   let (m3K, m3C, m3S, m3E, d3, bM3) ← openMemo useM3 m3
@@ -3178,24 +3180,26 @@ def zhMemoSrc : SemSrc := SP.region 6 "hol_memo" 1 do
   -- `envCertArr` at a type variable (kind 4) or a free variable (kind 6): the entry, or its two neighbours
   let doTyLook ← SP.and k4 s0
   let doFvLook ← SP.and k6 s5
-  let doEnvLook ← SP.or doTyLook doFvLook
+  let doEnvLook ← SP.xor doTyLook doFvLook
   let lookKey32 ← SP.mux doFvLook src sA
   let lookHi ← SP.or (← SP.and env (← SP.const 0x3FFFFFFF#64))
     (← SP.or (← SP.const 0x40000000#64) (← SP.mux doFvLook (← SP.const 0x80000000#64) z))
   let qKey64 ← pack32 lookKey32 lookHi
   let (eIdx, hitFlag) ← split32 envLookWord
-  let isHit ← SP.and doEnvLook (← SP.neZero hitFlag)
-  let isMiss ← SP.and doEnvLook (← SP.isZero hitFlag)
+  -- A single test of the full flag, even for noncanonical nonzero words.
+  let miss ← SP.isZero hitFlag
+  let isHit ← SP.and doEnvLook (← SP.not miss)
+  let isMiss ← SP.and doEnvLook miss
   let bE0 ← unlessLt doEnvLook eIdx nEnvAll
   let (_, loRecPtr) ← SP.consRead doEnvLook (← SP.add envCertArr eIdx)
   let bE1 ← unlessEq doEnvLook (← SP.bit0 loRecPtr) z
-  let (kLo, vLo, _, _) ← SP.hashRead doEnvLook loRecPtr
+  let (kLo, vLo) ← SP.consRead doEnvLook loRecPtr
   let bE2 ← unlessEq isHit kLo qKey64
   let eIdx1 ← SP.addK eIdx 1#64
   let bE3 ← unlessLt isMiss eIdx1 nEnvAll
   let (_, hiRecPtr) ← SP.consRead isMiss (← SP.add envCertArr eIdx1)
   let bE4 ← unlessEq isMiss (← SP.bit0 hiRecPtr) z
-  let (kHi, _, _, _) ← SP.hashRead isMiss hiRecPtr
+  let (kHi, _) ← SP.consRead isMiss hiRecPtr
   let bE5 ← unlessLt isMiss kLo qKey64
   let bE6 ← unlessLt isMiss qKey64 kHi
   -- The result, where it is a row the case names:
@@ -3618,6 +3622,13 @@ theorem tooth_zkLeanSemBook_hot_regions_narrow :
     (SemReg.compile zlCheckEqStructSrc).circuit.numWords < 284 :=
   zoleanBooks_facts.2.2
 
+/-- Per activated HOL memo row, before power-of-two padding. These were 362 live
+words and 359 AND rows with the wide reads and repeated flag tests. -/
+theorem tooth_zkHol_memo_width :
+    (SemReg.compile zhMemoSrc).circuit.numWords ≤ 340 ∧
+    (SemReg.compile zhMemoSrc).circuit.andRows.length ≤ 337 := by
+  decide +kernel
+
 /-- All `.zolean` `SemBook` artifacts emitted into `artifacts/zolean/`. -/
 def allZoleanBookArtifacts : List (String × SemBook) :=
   [ ("zklean_semvm.sembook", zkLeanSemBook),
@@ -3669,3 +3680,4 @@ end PanZk.ZkLean.SemVmBook
 #assert_std_axioms PanZk.ZkLean.SemVmBook.zkHolSemBook_costs
 #assert_std_axioms PanZk.ZkLean.SemVmBook.zoleanBooks_mul_isolation
 #assert_std_axioms PanZk.ZkLean.SemVmBook.tooth_zkLeanSemBook_hot_regions_narrow
+#assert_std_axioms PanZk.ZkLean.SemVmBook.tooth_zkHol_memo_width

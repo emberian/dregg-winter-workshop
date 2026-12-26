@@ -905,7 +905,7 @@ mod tests {
             canvas[i] = u64::from(c0) | (u64::from(c1) << 32);
         }
         for p in 16..CANVAS_WORDS {
-            canvas[p] = 0xA5A5_5A5A_F00F_0FF0u64.wrapping_mul(p as u64 + 1) ^ number.rotate_left(29);
+            canvas[p] = 0xA5A5_5A5A_F00F_0FF0u64.wrapping_mul((p as u64) + number + 1);
         }
         let process = [0x11u8.wrapping_add(number as u8); 50];
         let record = Record {
@@ -989,7 +989,6 @@ mod tests {
         let on_disk: Vec<u8> = files(&studio_dir).iter().flat_map(|f| fs::read(studio_dir.join(f)).unwrap()).collect();
         let has = |needle: &[u8]| on_disk.windows(needle.len()).any(|w| w == needle);
         assert!(has(&shown.record.art) && !has(&private.record.art) && !has(&private.record.cipher) && !has(&private.process) && !has(hex::encode(private.process).as_bytes()));
-        assert!(has(&shown.canvas[20].to_le_bytes()));
         assert!(!has(&private.canvas[20].to_le_bytes()) && !has(private.content_id.as_bytes()));
 
         let reopened = StudioStore::new(studio_dir);

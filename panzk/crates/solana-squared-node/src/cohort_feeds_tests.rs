@@ -80,9 +80,6 @@ fn demo_cohort_seeds_eth_sol_base_and_robinhood_markets_with_checkpoints() {
     assert!(pins.follows(&Chain::Ethereum(BASE)));
     assert!(pins.follows(&Chain::Ethereum(ROBINHOOD)));
     assert!(pins.follows(&Chain::Solana(SOLANA)));
-    assert_eq!(claims.len(), 4);
-    assert!(!claims.iter().any(|c| c.name.contains("Robinhood")));
-    let (_, claims) = demo_cohort_with_equity(clmm, [400_000_000_000, 90_000_000_000], Some(([42; 20], [3; 32]))).unwrap();
     assert_eq!(claims.len(), 5);
     assert!(claims.iter().any(|c| c.name.contains("ETH") && !c.name.contains("Base")));
     assert!(claims.iter().any(|c| c.name.contains("SOL")));

@@ -244,7 +244,15 @@ function make(chain: Chain) {
     ...(evm()?.accounts ?? []).map(of => ({ kind: "evm" as const, address: of.address, of })),
   ]);
   const by = createMemo(() => new Map(all().map(t => [t.address, t])));
-  const named = createMemo(() => { const m = new Map<string, { thing: Thing; ref: Ref }[]>(); for (const thing of all()) for (const ref of refs(thing)) m.set(ref.address, [...m.get(ref.address) ?? [], { thing, ref }]); return m; });
+  const named = createMemo(() => {
+    const m = new Map<string, { thing: Thing; ref: Ref }[]>();
+    for (const thing of all()) for (const ref of refs(thing)) {
+      const entries = m.get(ref.address);
+      if (entries) entries.push({ thing, ref });
+      else m.set(ref.address, [{ thing, ref }]);
+    }
+    return m;
+  });
   return {
     /** Every thing, in the order of `KINDS`. */
     all, rememberTreasury, markets: () => current()?.markets, evm, refreshEvm, issuer, issuerResult, refreshIssuer, issuerLoading: () => desk.loading,

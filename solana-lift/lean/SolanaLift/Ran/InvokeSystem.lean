@@ -325,9 +325,13 @@ theorem mark_else {T : TxnCtx} {n k : Nat} (h : T.keys[k]? ≠ some Pubkey.sysva
         rw [Array.getElem?_eq_getElem h1]; simpa using h2
 
 /-- **An invocation of the System program that comes back** is a run of it on the accounts that it was given. -/
-theorem system_outcome {n : Nat} {env : ExecEnv} {U : TxnCtx} {callee : InstrInfo} {cu : Nat} (prog : U.programKey? callee = some Pubkey.systemProgram) (native : SystemNative U) (ok : (executeInstrN n env U callee cu).result = .ok ()) :
-    ∃ (senv : System.Env) (T₁ : TxnCtx) (s' : TxnCtx × InstrInfo), (System.execute senv callee.data).run.run (T₁, callee) = (.ok (), s') ∧ (executeInstrN n env U callee cu).txn.accounts = s'.1.accounts ∧
-      ∀ k : Nat, U.keys[k]? ≠ some Pubkey.sysvarInstructions → T₁.accounts[k]? = U.accounts[k]? := by
+theorem system_entry {n : Nat} {env : ExecEnv} {U : TxnCtx} {callee : InstrInfo} {cu : Nat} (prog : U.programKey? callee = some Pubkey.systemProgram) (native : SystemNative U) (ok : (executeInstrN n env U callee cu).result = .ok ()) :
+    ∃ (V : TxnCtx) (s' : TxnCtx × InstrInfo), U.push callee = .ok V ∧
+      (System.execute { sysvars := env.sysvars, lastBlockhash := env.lastBlockhash,
+        allowPrefund := env.features.active .create_account_allow_prefund } callee.data).run.run
+          ({ V with returnData := {} }, callee) = (.ok (), s') ∧
+      (executeInstrN n env U callee cu).txn.accounts = s'.1.accounts ∧
+      ∀ k : Nat, U.keys[k]? ≠ some Pubkey.sysvarInstructions → V.accounts[k]? = U.accounts[k]? := by
   cases n with
   | zero =>
     unfold executeInstrN at ok
@@ -369,7 +373,14 @@ theorem system_outcome {n : Nat} {env : ExecEnv} {U : TxnCtx} {callee : InstrInf
       rw [hr] at ok
       have ok : Completion.ofExcept res = .ok () := ok
       obtain rfl := Completion.ofExcept_ok.1 ok
-      exact ⟨senv, _, s', hr, rfl, accV⟩
+      exact ⟨V, s', hp, hr, rfl, accV⟩
 
-#assert_std_axioms sys_transfer run_transfer run_assign run_create system_outcome
+/-- **An invocation of the System program that comes back** is a run of it on the accounts that it was given. -/
+theorem system_outcome {n : Nat} {env : ExecEnv} {U : TxnCtx} {callee : InstrInfo} {cu : Nat} (prog : U.programKey? callee = some Pubkey.systemProgram) (native : SystemNative U) (ok : (executeInstrN n env U callee cu).result = .ok ()) :
+    ∃ (senv : System.Env) (T₁ : TxnCtx) (s' : TxnCtx × InstrInfo), (System.execute senv callee.data).run.run (T₁, callee) = (.ok (), s') ∧ (executeInstrN n env U callee cu).txn.accounts = s'.1.accounts ∧
+      ∀ k : Nat, U.keys[k]? ≠ some Pubkey.sysvarInstructions → T₁.accounts[k]? = U.accounts[k]? := by
+  obtain ⟨V, s', _, h, eq, acc⟩ := system_entry prog native ok
+  exact ⟨_, { V with returnData := {} }, s', h, eq, acc⟩
+
+#assert_std_axioms sys_transfer run_transfer run_assign run_create system_entry system_outcome
 end SolanaLift.Ran

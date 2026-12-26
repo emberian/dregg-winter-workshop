@@ -619,12 +619,12 @@ fn public_dealer_proof_binds_matrix_contribution_and_projection() {
                     &mut XofRng::from_seed([13; 32]),
                 )
                 .unwrap();
-            assert!(verifier.check(cert, seed, b, &proof));
-            assert!(!verifier.check(cert, &[2; 32], b, &proof));
+            assert!(cert.verify(seed, b, &verifier, &proof));
+            assert!(!cert.verify(&[2; 32], b, &verifier, &proof));
             let mut other = cert.clone();
             other.projection_v0[3] += 1;
-            assert!(!verifier.check(&other, seed, b, &proof));
-            assert!(!verifier.check(cert, seed, &deal.v3s_certs[1].b_dealer_ntt, &proof));
+            assert!(!other.verify(seed, b, &verifier, &proof));
+            assert!(!cert.verify(seed, &deal.v3s_certs[1].b_dealer_ntt, &verifier, &proof));
         })
         .unwrap()
         .join()

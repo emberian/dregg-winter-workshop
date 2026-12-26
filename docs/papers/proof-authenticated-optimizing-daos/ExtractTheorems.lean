@@ -11,6 +11,7 @@ import PanZk.ZkLean.AgileVerifierPending
 import PanZk.ZkLean.ReflectiveSkewRatchet
 import PanZk.ZkLean.SkewRatchetBounty
 import PanZk.ZkLean.AutonomousBountyLoop
+import PanZk.ZkLean.SealedBounty
 
 /-!
 Theorem boxes for "Proof-Authenticated Optimizing DAOs". Run in `panzk/lean`:
@@ -39,6 +40,7 @@ def targets : Array (String × Name × Name) := #[
   ("RansomFree", `PanZk.ZkLean.SkewRatchetBounty, `PanZk.ZkLean.SkewRatchetBounty.ransom_free_exit),
   ("OwnerExit", `PanZk.ZkLean.SkewRatchetBounty, `PanZk.ZkLean.SkewRatchetBounty.owner_exit_after),
   ("Eliminates", `PanZk.ZkLean.AgileVerifierChain, `PanZk.ZkLean.AgileVerifier.paretoEquiv_eliminates_ransom),
+  ("Eliminated", `PanZk.ZkLean.AgileVerifierPending, `PanZk.ZkLean.AgileVerifier.ransom_eliminated),
   ("LockPublic", `PanZk.ZkLean.AgileVerifierChain, `PanZk.ZkLean.AgileVerifier.pareto_lock_is_public),
   ("Copies", `PanZk.ZkLean.ReflectiveSkewRatchet, `PanZk.ZkLean.ReflectiveSkewRatchet.wallet_copies),
   ("Replay", `PanZk.ZkLean.ReflectiveSkewRatchet, `PanZk.ZkLean.ReflectiveSkewRatchet.replay_sound),
@@ -49,12 +51,15 @@ def targets : Array (String × Name × Name) := #[
     `PanZk.ZkLean.SkewRatchetBounty.principal_conservation_under_any_ratchet_sequence),
   ("Prizes", `PanZk.ZkLean.SkewRatchetBounty, `PanZk.ZkLean.SkewRatchetBounty.prizes_bounded),
   ("Refund", `PanZk.ZkLean.SkewRatchetBounty, `PanZk.ZkLean.SkewRatchetBounty.refund_leaves_prizes),
+  ("RefundFinders", `PanZk.ZkLean.SkewRatchetBounty, `PanZk.ZkLean.SkewRatchetBounty.refund_takes_nothing_from_finders),
   ("Finder", `PanZk.ZkLean.SkewRatchetBounty, `PanZk.ZkLean.SkewRatchetBounty.taken_is_leg_or_collision),
-  ("FrontRun", `PanZk.ZkLean.SkewRatchetBounty, `PanZk.ZkLean.SkewRatchetBounty.front_run_refused),
+  ("FrontRun", `PanZk.ZkLean.SkewRatchetBounty, `PanZk.ZkLean.SkewRatchetBounty.certificate_names_one_finder),
+  ("OpenOffer", `PanZk.ZkLean.SealedBounty, `PanZk.ZkLean.SealedBounty.Skew.open_offer_is_front_run),
+  ("SealedOffer", `PanZk.ZkLean.SealedBounty, `PanZk.ZkLean.SealedBounty.Skew.sealed_offer_is_paid),
   ("Loop", `PanZk.ZkLean.AutonomousBountyLoop,
     `PanZk.ZkLean.AutonomousBountyLoop.self_optimizing_agent_ratchet_converges_and_preserves_floor),
   ("Settles", `PanZk.ZkLean.AutonomousBountyLoop, `PanZk.ZkLean.AutonomousBountyLoop.settles),
-  ("LoopFrontRun", `PanZk.ZkLean.AutonomousBountyLoop, `PanZk.ZkLean.AutonomousBountyLoop.front_run_refused),
+  ("LoopFrontRun", `PanZk.ZkLean.AutonomousBountyLoop, `PanZk.ZkLean.AutonomousBountyLoop.proof_names_one_finder),
   ("NoSecond", `PanZk.ZkLean.AutonomousBountyLoop, `PanZk.ZkLean.AutonomousBountyLoop.no_second_prize),
   ("Receiver", `PanZk.ZkLean.HolographicEnv, `PanZk.ZkLean.HolographicEnv.receiver_sound),
   ("Cycle", `PanZk.ZkLean.ReflectiveSkewRatchet, `PanZk.ZkLean.ReflectiveSkewRatchet.cyclic_level_refused),
@@ -88,6 +93,8 @@ def texChar : Char → String
   | 'ℤ' => "\\ensuremath{\\mathbb{Z}}" | 'ℕ' => "\\ensuremath{\\mathbb{N}}" | '∅' => "\\ensuremath{\\emptyset}"
   | 'σ' => "\\ensuremath{\\sigma}" | 'α' => "\\ensuremath{\\alpha}" | 'β' => "\\ensuremath{\\beta}"
   | 'Γ' => "\\ensuremath{\\Gamma}" | 'ρ' => "\\ensuremath{\\rho}" | 'δ' => "\\ensuremath{\\delta}"
+  | 'ε' => "\\ensuremath{\\varepsilon}" | 'τ' => "\\ensuremath{\\tau}" | 'μ' => "\\ensuremath{\\mu}"
+  | 'π' => "\\ensuremath{\\pi}" | 'ν' => "\\ensuremath{\\nu}"
   | 'λ' => "\\ensuremath{\\lambda}" | 'ᶠ' => "\\ensuremath{{}^f}"
   | '₀' => "\\ensuremath{{}_0}" | '₁' => "\\ensuremath{{}_1}" | '₂' => "\\ensuremath{{}_2}"
   | '₃' => "\\ensuremath{{}_3}" | '₄' => "\\ensuremath{{}_4}" | '₅' => "\\ensuremath{{}_5}"
@@ -106,7 +113,7 @@ def signature (env : Environment) (mod decl : Name) : IO (String × List Name) :
     `PanZk.ZkLean.VkRefinement, `PanZk.ZkLean.AgileVerifierEnv, `PanZk.ZkLean.AgileVerifierShards,
     `PanZk.Zkvm.SemVmRefine, `PanZk.Zkvm.SemBookWP, `PanZk.Bushel, `Dsig,
     `PanZk.Zkvm.SolanaSquared, `PanZk.Zkvm.SolanaSquared.Sovereign,
-    `Dsig.Compiler.FutamuraWordMembrane]
+    `Dsig.Compiler.FutamuraWordMembrane, `PanZk.Zkvm.BlindSequencing, `PanZk.Zkvm.SlotEncryption]
   let ctx : Core.Context := {
     fileName := "<paper>", fileMap := .ofString "", maxHeartbeats := 0
     options := Options.empty.setBool `pp.unicode.fun true |>.setBool `pp.proofs false

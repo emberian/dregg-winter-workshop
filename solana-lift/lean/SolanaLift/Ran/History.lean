@@ -3,7 +3,7 @@ import SolanaLift.Ran.ReturnData
 import SolanaLift.Ran.Run
 import SolanaLift.Ran.Told
 import SolanaLift.Ran.World
-import SolanaLift.Ran.Invoke
+import SolanaLift.Ran.SystemRequests
 
 /-!
 # What happened on Solana, and what of it is taken for granted
@@ -111,9 +111,11 @@ structure Fair (x : Event) : Prop where
   /-- The chain has its clock and its rent, and a byte costs something. -/
   clock : x.course.env.sysvars.clock = some x.course.clock ∧ x.course.clock.slot < 2 ^ 64
   rent : x.course.env.sysvars.rent = some x.course.rent ∧ UInt64.ofNat x.course.rent.lamportsPerByteYear ≠ 0 ∧ (UInt64.ofNat x.course.rent.lamportsPerByteYear).toNat ≤ 2 ^ 32
-  /-- What the programs do that it invokes: the token programs, and all of them when they are asked the same twice. -/
+  /-- The external token programs keep account headers and return the same memory for a repeated request. -/
   tokens : x.course.Tokens
-  steady : x.course.Steady
+  tokenSteady : x.course.TokenSteady
+  /-- Check CPI destinations and the inputs that the System program will see. -/
+  preflight : x.course.preflight = true
   /-- When a course reads the transaction's return data twice with identical
   arguments and guest memory, it sees the same length and bytes. -/
   returns : x.course.ReturnsStable

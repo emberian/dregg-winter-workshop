@@ -2900,6 +2900,50 @@ fn block_message<E: ChallengeField>(p: &[E], w: &[E], scales: Option<&[GF2_64]>,
     (c, e)
 }
 
+/// The first-round weight vector `w = phi_alpha(sum_i eta^i z_i^c) + extra` alone, without reading
+/// any coefficients or computing a round message (used by [`UniformPlan::family`] where only the
+/// transpose weights are needed).
+fn first_round_weight<E: ChallengeField>(
+    n: usize,
+    monos: &[(StreamingEq<E>, E)],
+    phi: &PhiLut<E>,
+    extra: Option<&WordDual<E>>,
+) -> Vec<E> {
+    let len = (2 * FOLD_BLOCK).min(n);
+    let mut w: Vec<E> = Vec::with_capacity(n);
+    let out = par::DisjointOut::new(&mut w, n);
+    par::fold_range(
+        n / len,
+        1,
+        || (vec![E::ZERO; len], vec![E::ZERO; len]),
+        |(mut u, mut wb), blk| {
+            let at = blk * len;
+            u.fill(E::ZERO);
+            for (mono, power) in monos {
+                let lo = mono.lo_table();
+                for b in (0..len).step_by(lo.len()) {
+                    let s = *power * mono.block_scale((at + b) / lo.len());
+                    if s != E::ZERO {
+                        mul_add_slice(s, lo, &mut u[b..b + lo.len()]);
+                    }
+                }
+            }
+            wb.fill(E::ZERO);
+            phi.apply_xor_slice(&u, &mut wb);
+            if let Some(extra) = extra {
+                extra.add_to_block(at, &mut wb);
+            }
+            // SAFETY: block `blk` alone writes entries `at .. at + len < n` of `w`.
+            unsafe { out.put(at, &wb) };
+            (u, wb)
+        },
+        |(u, wb), _| (u, wb),
+    );
+    // SAFETY: the blocks tile `0 .. n` and every one was written.
+    unsafe { w.set_len(n) };
+    w
+}
+
 /// The first round of the opening's sum-check, in one pass that also writes the weight: block by
 /// block, `w = phi_alpha(sum_i eta^i z_i^c)` from the claims' factored monomial tables `monos`
 /// (`(z_i^c, eta^i)`, [`StreamingEq::new_monomial`]) and its message on the committed coefficients
@@ -2912,22 +2956,9 @@ fn first_round<E: ChallengeField>(
     scales: &[GF2_64],
     extra: Option<&WordDual<E>>,
 ) -> (Vec<E>, RoundMessage<E>) {
-    first_round_blocks(coeffs.len(), monos, phi, extra, Some((coeffs, scales)))
-}
-
-/// The uniform check only needs the transpose weights. With no coefficients, skip
-/// the message on a zero table and its temporary coefficient and scale vectors.
-fn first_round_blocks<E: ChallengeField>(
-    n: usize,
-    monos: &[(StreamingEq<E>, E)],
-    phi: &PhiLut<E>,
-    extra: Option<&WordDual<E>>,
-    message: Option<(&[GF2_64], &[GF2_64])>,
-) -> (Vec<E>, RoundMessage<E>) {
-    assert!(n.is_power_of_two());
+    let n = coeffs.len();
     let len = (2 * FOLD_BLOCK).min(n);
-    let read = message.map_or(0, |(coeffs, _)| core::mem::size_of_val(coeffs));
-    dsig_field::traffic::stream(read, n * core::mem::size_of::<E>());
+    dsig_field::traffic::stream(core::mem::size_of_val(coeffs), n * core::mem::size_of::<E>());
     let mut w: Vec<E> = Vec::with_capacity(n);
     let out = par::DisjointOut::new(&mut w, n);
     let zero: RoundMessage<E> = ([E::ZERO; 2], [E::ZERO; 2]);
@@ -2954,11 +2985,8 @@ fn first_round_blocks<E: ChallengeField>(
             }
             // SAFETY: block `blk` alone writes entries `at .. at + len < n` of `w`.
             unsafe { out.put(at, &wb) };
-            let acc = match message {
-                Some((coeffs, scales)) => xor_messages(acc, coeff_message_gf64(coeffs, at / 2, &wb, scales)),
-                None => acc,
-            };
-            (acc, u, wb)
+            let part = coeff_message_gf64(coeffs, at / 2, &wb, scales);
+            (xor_messages(acc, part), u, wb)
         },
         |(a, u, wb), (b, _, _)| (xor_messages(a, b), u, wb),
     )

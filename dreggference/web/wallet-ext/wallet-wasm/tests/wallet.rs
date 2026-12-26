@@ -696,6 +696,53 @@ fn shielded() -> Value {
         "exit": { "verifier": hex(&[0xe5; 32]), "key": hex(&[0xe6; 32]), "tier": "1" }, "profile": "everyday80", "leaves": leaves, "spent": [], "records": records, "recordsWhole": true })
 }
 
+#[test]
+fn record_cursor_checks_the_entire_overlap_and_can_rebase() {
+    me();
+    let mut all = shielded();
+    all["spent"] = json!([hex(&[1; 32]), hex(&[2; 32])]);
+    let sync = |of: &Value, from: [usize; 3], prefix: &Value| {
+        ask1("syncRecords", json!({ "of": of, "pins": pins(), "from": from, "prefix": prefix })).unwrap()
+    };
+    let mut first = all.clone();
+    for name in ["records", "leaves", "spent"] {
+        first[name].as_array_mut().unwrap().pop();
+    }
+    let base = sync(&first, [0; 3], &Value::Null);
+    assert_eq!(base[1][0].as_array().unwrap().len(), 3);
+    let mut tail = all.clone();
+    tail["records"].as_array_mut().unwrap().drain(..1);
+    tail["leaves"].as_array_mut().unwrap().drain(..6);
+    let resume = |of| sync(of, [6, 0, 1], &base[0]);
+    for name in ["leafIndex", "body", "commitment", "ciphertext", "sealed"] {
+        let mut wrong = tail.clone();
+        wrong["records"][0][name] = match name {
+            "leafIndex" => json!("99"), "body" => json!(hex(&[0; 40])),
+            "commitment" => json!(hex(&[0; 32])), _ => json!("ab"),
+        };
+        assert!(resume(&wrong).is_null(), "{name} in a non-final overlap row");
+    }
+    for name in ["spent", "leaves"] {
+        let mut wrong = tail.clone();
+        wrong[name][0] = json!(hex(&[0; 32]));
+        assert!(resume(&wrong).is_null());
+    }
+    assert!(sync(&tail, [6, 0, 4], &base[0]).is_null());
+    assert!(sync(&tail, [6, 0, 1], &json!(hex(&[0; 32]))).is_null());
+    let next = resume(&tail);
+    assert_ne!(next[0], base[0]);
+    assert!(resume(&tail).is_null(), "stale cursor");
+    assert_eq!(next[1][0].as_array().unwrap().len(), 4);
+    me();
+    assert!(resume(&tail).is_null(), "reopened");
+    assert_eq!(next, sync(&all, [0; 3], &Value::Null), "batching cannot affect the digest");
+    assert_eq!(next[1], ask1("holdingsWithScope", json!({"of": all, "pins": pins()})).unwrap());
+    all["records"][0]["body"] = json!(hex(&[0; 40]));
+    let changed = sync(&all, [0; 3], &Value::Null);
+    assert_ne!(changed[0], next[0]);
+    assert_eq!(changed[1][0].as_array().unwrap().len(), 3);
+}
+
 fn old_swap(of: &Value) -> Value {
     json!({ "shieldedSwap": { "of": of, "sell": false, "amount": "2500000000", "least": "400", "until": "99" } })
 }

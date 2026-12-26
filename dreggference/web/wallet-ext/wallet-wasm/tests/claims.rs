@@ -81,6 +81,27 @@ fn market(k: &MarketKey) -> Value {
         "rule": hex(&rule), "profile": "everyday80", "leaves": [], "spent": [], "records": [], "recordsWhole": true })
 }
 
+#[test]
+fn market_tree_shares_only_the_matching_prefix() {
+    use solana2_wallet::{claims::Claims, json::{Json, Value as Wire}};
+    use std::rc::Rc;
+    let mut of = market(&key());
+    let tree = |of: &Value| Claims::read(&Wire::parse(of.to_string().as_bytes()).unwrap()).unwrap().tree().unwrap();
+    of["leaves"] = json!([hex(&[3; 32]), hex(&[7; 32])]);
+    let first = tree(&of);
+    of["spent"] = json!([hex(&[4; 32])]);
+    assert!(Rc::ptr_eq(&first, &tree(&of)));
+    let root = first.root();
+    of["leaves"].as_array_mut().unwrap().push(json!(hex(&[5; 32])));
+    let extended = tree(&of);
+    assert_ne!(root, extended.root());
+    assert_eq!(root, first.root(), "an existing witness keeps its snapshot");
+    of["leaves"][0] = json!(hex(&[6; 32]));
+    assert_ne!(tree(&of).root(), extended.root());
+    of["leaves"] = json!([hex(&[3; 32]), hex(&[7; 32])]);
+    assert_eq!(tree(&of).root(), root);
+}
+
 /// The ledger takes the notes of an act: their commitments are the next leaves, and everybody has the records.
 fn publish(of: &mut Value, records: &Value) {
     for r in records.as_array().unwrap() {
