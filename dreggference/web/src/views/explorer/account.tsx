@@ -8,7 +8,7 @@ import { type AccountAt, live, revive } from "../../explorer";
 import { base58, count, money, said, short, size, sol, some } from "../../format";
 import { type Thing, KINDS, PLACES, directory, label } from "../../objects";
 import type { Session } from "../../session";
-import { Copy, type Fact, Facts, Panel } from "../../ui";
+import { Copy, CopyButton, type Fact, Facts, Panel } from "../../ui";
 import { Seen } from "../links";
 import { Above, Change, Key, Sent, When, seconds, seenBy } from "./parts";
 import { Held, Incomplete, References, What } from "./things";
@@ -44,7 +44,7 @@ export function ObjectPage(p: { chain: Chain; session: Session; address: string;
     <nav class="crumbs" aria-label="Back to list">
       <Show when={item()} fallback={<a href="#/network/accounts">Accounts</a>}>{t => <>
         <a href={"#/" + KINDS[t().kind].place}>{PLACES[KINDS[t().kind].place]}</a>
-        <Show when={KINDS[t().kind].many !== label(t())}><a href={KINDS[t().kind].place === "network" ? "#/network/accounts/" + t().kind : "#/" + KINDS[t().kind].place + "/" + t().kind}>{KINDS[t().kind].many}</a></Show>
+        <Show when={things.all().filter(x => x.kind === t().kind).length > 1}><a href={KINDS[t().kind].place === "network" ? "#/network/accounts/" + t().kind : "#/" + KINDS[t().kind].place + "/" + t().kind}>{KINDS[t().kind].many}</a></Show>
       </>}</Show>
     </nav>
     <h1>{item() ? label(item()!) : "Account"}</h1>
@@ -92,17 +92,80 @@ export function ObjectPage(p: { chain: Chain; session: Session; address: string;
             ...(s().shell ? [["Crossing", `Departure ${s().shell!.number}: ${s().shell!.phase === "away" ? "it left Solana and has not come back" : "it is back on Solana"}`]] : [])] as Fact[]} />}</Match></Switch>
           <Show when={!side.error && side()?.solana && a() && !side()?.shell}><p class="fine">The two are separate accounts that share an address. SOL moves between them only by a deposit or a withdrawal.</p></Show></Panel>
       </div></div>
-      <details class="chapter">
-        <summary>Proofs and API</summary>
-        <p class="note">The balance proof covers the account under a signed state. The node supplies the history separately.</p>
-        <p><a href="#/docs/architecture">Ledger conservation and trust assumptions</a>{" "}
-          <a href="https://github.com/emberian/dregg-winter-workshop/blob/main/panzk/lean/PanZk/Zkvm/SolanaSquaredL2.lean">solanaSquared_zero_inflation</a></p>
-        <Show when={item()}>{t => <p><a href={"#/docs/" + KINDS[t().kind].guide}>{KINDS[t().kind].one} reference</a></p>}</Show>
-        <p class="mono">{p.address}</p>
-        <pre>{`GET /light/account/${key()}
-GET /explore/account/${key()}`}</pre>
-        <p><a href="#/docs/http-api">HTTP requests and responses</a></p>
-      </details>
+      <AccountReference item={item()} address={key()!} />
     </Show>
+  </>;
+}
+
+/** Only guide-backed results go here. A model result is distinct from proof of this particular state. */
+type Result = [statement: string, name: string, file: string, guide: string];
+const RESULTS: Partial<Record<Thing["kind"] | "account", Result>> = {
+  account: ["An account controlled by a verification key can change through its key, a consented key change or a deposit.",
+    "vkAccount_needs_its_key", "Zkvm/SolanaSquaredL2", "architecture/what-is-proved"],
+  notes: ["For a valid order included in the settlement circuit, the clearing result fixes both payout notes, subject to the commitment assumptions. The sequencer can still read the order or leave it out.",
+    "keeper_zero_theft_authority", "Pool/FlowKeeperSettle", "user-manual/what-a-private-order-is"],
+  hall: ["Under the slot cipher’s recovery and reading assumptions, an accepted key share cannot mark an honestly encrypted order void. This does not guarantee inclusion.",
+    "honest_never_voided", "Zkvm/SlotEncryption", "architecture"],
+  claims: ["For a proved rule, two settled runs using compatible parts of the same history agree on each leg’s payout.",
+    "payout_is_of_state", "Zkvm/PartitionMarket", "markets/nobody-says-the-number"],
+  contract: ["A sequence of accepted circuit improvements preserves the original floor.",
+    "keeps_floor", "ZkLean/ParetoBountyAccount", "replaceable-verifiers/paid-improvement"],
+  identity: ["Successive replacements preserve a history under the floor, unless the run exposes a bad challenge or a hash collision.",
+    "genealogy_chain_sound", "ZkLean/AgileVerifierChain", "replaceable-verifiers"],
+  agent: ["Once the input letters are fixed, an agent whose mind gives one answer per prompt has only one episode outcome.",
+    "episode_output_unique", "Zkvm/SovereignAgent", "http-api/agents"],
+  child: ["A child ledger moves its parent account through its own batches, by the amounts each batch takes in and pays out, under the book’s soundness assumptions.",
+    "a_ledgers_leg_is_its_own", "Zkvm/SolanaSquaredClosingVenue", "ledgers"],
+};
+
+type Request = [path: string, instructions: string, guide: string];
+const REQUESTS: Partial<Record<Thing["kind"], Request>> = {
+  pool: ["POST /submit", "Submit a signed fission_order with the direction, amount, minimum return, fee and expiry slot.", "http-api/actions"],
+  proved: ["POST /submit", "Sign fission_order with the account’s current one-time key. Leave signer_pubkey_hex empty.", "trading/where-l1-checks-proofs"],
+  notes: ["POST /swap", "Include venueId, until, spend, flowCiphertext, payout, change and keeperCap. The sequencer reads the terms in keeperCap.", "trading/a-private-order"],
+  clmm: ["POST /market", "Sign an order for this venue. To manage liquidity, use mint_range, burn_range or collect_range. A burn of zero sets aside fees only.", "trading/a-whole-trade"],
+  book: ["POST /market", "Use the order action to take an offer and quote to post one. A quote with zero quantity removes the offer.", "trading/the-acts"],
+  hall: ["POST /market", "Use basket for a public order and collect to withdraw the result. A slot-encrypted order goes to POST /submit as submit_blind_order.", "trading/the-acts"],
+  claims: ["POST /market", "Use act = claims. Set of.do to split, pay, merge, redeem, bid, offer or take. Each action has its own proof or signature requirements.", "markets/from-a-program"],
+  directory: ["POST /submit", "Use name for a signed registration or piece for a mint or transfer. Include the proof with the request.", "http-api/actions"],
+  contract: ["POST /improve", "Check the proposed circuit and certificate at POST /improve/check first. A certificate does not identify its finder.", "replaceable-verifiers/paid-improvement"],
+  identity: ["POST /verifier/check", "Check the proposed verifier and certificate before submitting a replacement with the account’s terms.", "replaceable-verifiers/who-may-replace-a-verifier"],
+  agent: ["POST /submit", "Use agent_move with mail to write a letter. The wallet signs the fee and encodes the letter as words.", "http-api/agents"],
+  child: ["GET /child", "Read the state of this child by its number.", "ledgers"],
+};
+
+function AccountReference(p: { item: Thing | undefined; address: string }) {
+  const proof = () => RESULTS[p.item?.kind ?? "account"];
+  const request = () => p.item && REQUESTS[p.item.kind];
+  const command = () => {
+    switch (p.item?.kind) {
+      case "identity": return `solana-squared agile improve --network net/network.toml --address ${p.address} --offers offers --name tree --key me.seed`;
+      case "contract": return `solana-squared bounty improve --network net/network.toml --contract ${p.address} --key me.seed --offers offers --name "$CIRCUIT"`;
+      case "agent": return `solana-squared agent collect --network net/network.toml --agent ${p.address} --key me.seed`;
+    }
+  };
+  return <>
+    <Show when={proof()}>{r => <details class="chapter">
+      <summary>What is proved</summary>
+      <p>{r()[0]}</p>
+      <p><a href={`https://github.com/emberian/dregg-winter-workshop/blob/main/panzk/lean/PanZk/${r()[2]}.lean`}>
+        <code>{r()[1]}</code> in {r()[2]}.lean</a></p>
+      <a href={"#/docs/" + r()[3]}>Assumptions and scope</a>
+    </details>}</Show>
+    <details class="chapter">
+      <summary>{request() ? "Use this account without the app" : "Read this account via API"}</summary>
+      <p class="note">The light client checks the balance against a signed state. The node supplies the history separately.</p>
+      <p class="mono">{base58(p.address)}</p>
+      <pre>{`GET /light/account/${p.address}\nGET /explore/account/${p.address}`}</pre>
+      <Show when={request()}>{r => <>
+        <h3><code>{p.item?.kind === "child" ? "GET /child/" + p.item.of.number : r()[0]}</code></h3>
+        <p>{r()[1]} <a href={"#/docs/" + r()[2]}>Request format</a></p>
+      </>}</Show>
+      <Show when={command()}>{cmd => <div class="snippet">
+        <p class="note">{p.item?.kind === "agent" ? "Collect an outstanding payment using your local account key." :
+          "Use your local account key and certified offers. Choose the offer name before running this command."}</p>
+        <pre>{cmd()}</pre><CopyButton text={cmd()} name="Copy command" />
+      </div>}</Show>
+    </details>
   </>;
 }

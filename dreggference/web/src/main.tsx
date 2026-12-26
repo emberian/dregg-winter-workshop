@@ -168,6 +168,16 @@ function App() {
       setRoute(read());
     }
   });
+  // Replace the transient filter URL. Back should return to the list the reader came from.
+  createEffect(() => {
+    const filter = catalog() && !address() ? registered() : place() === "network" && kind() === "accounts" ? address() : undefined;
+    if (!filter || !dir.read() || dir.silent().length) return;
+    const entries = dir.all().filter(t => t.kind === filter);
+    if (entries.length === 1) {
+      history.replaceState(null, "", objectHref(entries[0]!));
+      setRoute(read());
+    }
+  });
   const studioAt = () => at().slice("studio/".length);
   const open = doing(() => session.start("new"));
   addEventListener("hashchange", () => { setSearch(false); setRoute(read()); scrollTo(0, 0); });

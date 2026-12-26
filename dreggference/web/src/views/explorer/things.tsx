@@ -158,6 +158,8 @@ export function Things(p: { chain: Chain; kind: string; place?: "markets" | "app
     return counts;
   });
   const kinds = () => [...totals().keys()];
+  const target = (kind: Kind) => totals().get(kind) === 1 && !things.silent().length
+    ? objectHref(items().find(t => t.kind === kind)!) : all + "/" + kind;
   const shown = () => p.kind ? items().filter(t => t.kind === p.kind) : items();
   const all = "#/" + (p.place ?? "network/accounts");
   return <Show when={things.read()} fallback={<p class="empty" role="status">Loading objects…</p>}>
@@ -169,13 +171,13 @@ export function Things(p: { chain: Chain; kind: string; place?: "markets" | "app
         <nav aria-label="Object types">
           <a href={all} aria-current={!p.kind ? "page" : undefined}>{p.place === "markets" ? "All venues" : p.place === "apps" ? "App accounts" : "All types"} <span>{count(items().length)}</span></a>
           <For each={kinds()}>{k =>
-            <a href={all + "/" + k} aria-current={p.kind === k ? "page" : undefined}>{KINDS[k].many} <span>{count(totals().get(k)!)}</span></a>
+            <a href={target(k)} aria-current={p.kind === k ? "page" : undefined}>{KINDS[k].many} <span>{count(totals().get(k)!)}</span></a>
           }</For>
         </nav>
         <label class="object-picker">Type
           <select onChange={e => { location.hash = e.currentTarget.value; }}>
             <option value={all} selected={!p.kind}>{p.place === "markets" ? "All venues" : p.place === "apps" ? "App accounts" : "All types"} ({count(items().length)})</option>
-            <For each={kinds()}>{k => <option value={all + "/" + k} selected={p.kind === k}>{KINDS[k].many} ({count(totals().get(k)!)})</option>}</For>
+            <For each={kinds()}>{k => <option value={target(k)} selected={p.kind === k}>{KINDS[k].many} ({count(totals().get(k)!)})</option>}</For>
           </select>
         </label>
         <Show when={shown().length} fallback={<p class="empty">No objects of this type. <a href={all}>Show all objects</a></p>}>
