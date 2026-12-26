@@ -7,9 +7,9 @@ use dsig_solana_wire::bridge_vault::{HEADER_BYTES, Header};
 use dsig_solana_wire::finality::{FINAL_BYTES, Final};
 
 use super::audit::{Conviction, Fault};
-use super::book::{Outcome, Path, Record};
+use super::book::{Entry, Outcome, Path, Place, Record};
 use super::line::{Instance, Line, Rule, Said, Shown, Sight, Step, Turn};
-use super::{Agreed, BookLeg, BookMove, LaneKey, LaneLeg, LaneState, Move, Party, Terms, Word};
+use super::{Act, Agreed, Arbiter, BookLeg, BookMove, LaneKey, LaneLeg, LaneState, Move, Own, Panel, Party, Reached, Terms, Voice, Word};
 use crate::solana_squared::Account;
 use crate::solana_squared::certified::{Certified, NAMED_BYTES, Weights};
 use crate::solana_squared::step::settle::Opening;
@@ -129,7 +129,7 @@ macro_rules! fields {
 }
 fields! {
     Path { there, beside }
-    Record { outcome, slot }
+    Record { entry, slot }
     Rule { num, den }
     Instance { vault, ledger, last, table, rule }
     Sight { header, opening, key, account }
@@ -139,11 +139,16 @@ fields! {
     Shown { line, sight }
     Said { line, since, record, paths }
     Conviction { line, fault }
-    Party { vault, payer, payee, asset, amount }
-    Terms { parties, arbiters, deadline, passes_convicted, instances }
+    Party { vault, payer, payee, asset, amount, follows }
+    Arbiter { vault, deadline }
+    Panel { arbiters, answers, patience }
+    Terms { parties, panel, passes_convicted, instances }
+    Voice { arbiter, word }
+    Own { place, record, path }
+    Reached { times, instance, path }
     Agreed { terms, signatures }
     LaneKey { step, party }
-    LaneLeg { key, before, agreed, action }
+    LaneLeg { key, before, reached, agreed, action }
     BookLeg { path, action }
 }
 
@@ -153,6 +158,59 @@ impl Wire for Outcome {
     }
     fn get(b: &mut &[u8]) -> Option<Self> {
         Some(if bool::get(b)? { Outcome::Fail } else { Outcome::Commit })
+    }
+}
+
+impl Wire for Place {
+    fn put(&self, out: &mut Vec<u8>) {
+        let (k, v) = match self {
+            Place::Enter(v) => (0, v),
+            Place::Prepare(v) => (1, v),
+            Place::Accept(v) => (2, v),
+        };
+        out.push(k);
+        v.put(out);
+    }
+    fn get(b: &mut &[u8]) -> Option<Self> {
+        Some([Place::Enter, Place::Prepare, Place::Accept][usize::from(kind(b, 3)?)](Wire::get(b)?))
+    }
+}
+
+impl Wire for (u32, Outcome) {
+    fn put(&self, out: &mut Vec<u8>) {
+        self.0.put(out);
+        self.1.put(out);
+    }
+    fn get(b: &mut &[u8]) -> Option<Self> {
+        Some((Wire::get(b)?, Wire::get(b)?))
+    }
+}
+
+impl Wire for (u32, Vec<Voice>) {
+    fn put(&self, out: &mut Vec<u8>) {
+        self.0.put(out);
+        self.1.put(out);
+    }
+    fn get(b: &mut &[u8]) -> Option<Self> {
+        Some((Wire::get(b)?, Wire::get(b)?))
+    }
+}
+
+impl Wire for Entry {
+    fn put(&self, out: &mut Vec<u8>) {
+        match self {
+            Entry::Lock(k) => {
+                out.push(0);
+                k.put(out);
+            }
+            Entry::Vote(o) => {
+                out.push(1);
+                o.put(out);
+            }
+        }
+    }
+    fn get(b: &mut &[u8]) -> Option<Self> {
+        Some(if kind(b, 2)? == 0 { Entry::Lock(Wire::get(b)?) } else { Entry::Vote(Wire::get(b)?) })
     }
 }
 
@@ -240,9 +298,10 @@ impl Wire for Fault {
                 b.put(out);
                 head.put(out);
             }
-            Fault::Altered { step, since, was, now, paths: [first, before], after } => {
+            Fault::Altered { step, place, since, was, now, paths: [first, before], after } => {
                 out.push(1);
                 step.put(out);
+                place.put(out);
                 since.put(out);
                 was.put(out);
                 now.put(out);
@@ -250,9 +309,10 @@ impl Wire for Fault {
                 before.put(out);
                 after.put(out);
             }
-            Fault::Late { step, record, before, after } => {
+            Fault::Late { step, place, record, before, after } => {
                 out.push(2);
                 step.put(out);
+                place.put(out);
                 record.put(out);
                 before.put(out);
                 after.put(out);
@@ -262,8 +322,16 @@ impl Wire for Fault {
     fn get(b: &mut &[u8]) -> Option<Self> {
         Some(match kind(b, 3)? {
             0 => Fault::Twice { a: Wire::get(b)?, b: Wire::get(b)?, head: Wire::get(b)? },
-            1 => Fault::Altered { step: Wire::get(b)?, since: Wire::get(b)?, was: Wire::get(b)?, now: Wire::get(b)?, paths: [Wire::get(b)?, Wire::get(b)?], after: Wire::get(b)? },
-            _ => Fault::Late { step: Wire::get(b)?, record: Wire::get(b)?, before: Wire::get(b)?, after: Wire::get(b)? },
+            1 => Fault::Altered {
+                step: Wire::get(b)?,
+                place: Wire::get(b)?,
+                since: Wire::get(b)?,
+                was: Wire::get(b)?,
+                now: Wire::get(b)?,
+                paths: [Wire::get(b)?, Wire::get(b)?],
+                after: Wire::get(b)?,
+            },
+            _ => Fault::Late { step: Wire::get(b)?, place: Wire::get(b)?, record: Wire::get(b)?, before: Wire::get(b)?, after: Wire::get(b)? },
         })
     }
 }
@@ -294,9 +362,10 @@ impl Wire for Move {
                 out.push(1);
                 shown.put(out);
             }
-            Move::Take { outcome, words, signature } => {
+            Move::Take { outcome, view, words, signature } => {
                 out.push(2);
                 outcome.put(out);
+                view.put(out);
                 words.put(out);
                 signature.put(out);
             }
@@ -304,14 +373,59 @@ impl Wire for Move {
                 out.push(3);
                 signature.put(out);
             }
+            Move::Follow { vault, line } => {
+                out.push(4);
+                vault.put(out);
+                line.put(out);
+            }
+        }
+    }
+    fn get(b: &mut &[u8]) -> Option<Self> {
+        Some(match kind(b, 5)? {
+            0 => Move::Fund,
+            1 => Move::Confirm { shown: Wire::get(b)? },
+            2 => Move::Take { outcome: Wire::get(b)?, view: Wire::get(b)?, words: Wire::get(b)?, signature: Wire::get(b)? },
+            3 => Move::Rest { signature: Wire::get(b)? },
+            _ => Move::Follow { vault: Wire::get(b)?, line: Wire::get(b)? },
+        })
+    }
+}
+
+impl Wire for Act {
+    fn put(&self, out: &mut Vec<u8>) {
+        match self {
+            Act::Commit { shown } => {
+                out.push(0);
+                shown.put(out);
+            }
+            Act::Enter { view, words, behind } => {
+                out.push(1);
+                view.put(out);
+                words.put(out);
+                behind.put(out);
+            }
+            Act::Prepare { view, outcome, entered, lock, first } => {
+                out.push(2);
+                view.put(out);
+                outcome.put(out);
+                entered.put(out);
+                lock.put(out);
+                first.put(out);
+            }
+            Act::Accept { view, outcome, prepared } => {
+                out.push(3);
+                view.put(out);
+                outcome.put(out);
+                prepared.put(out);
+            }
         }
     }
     fn get(b: &mut &[u8]) -> Option<Self> {
         Some(match kind(b, 4)? {
-            0 => Move::Fund,
-            1 => Move::Confirm { shown: Wire::get(b)? },
-            2 => Move::Take { outcome: Wire::get(b)?, words: Wire::get(b)?, signature: Wire::get(b)? },
-            _ => Move::Rest { signature: Wire::get(b)? },
+            0 => Act::Commit { shown: Wire::get(b)? },
+            1 => Act::Enter { view: Wire::get(b)?, words: Wire::get(b)?, behind: Wire::get(b)? },
+            2 => Act::Prepare { view: Wire::get(b)?, outcome: Wire::get(b)?, entered: Wire::get(b)?, lock: Wire::get(b)?, first: Wire::get(b)? },
+            _ => Act::Accept { view: Wire::get(b)?, outcome: Wire::get(b)?, prepared: Wire::get(b)? },
         })
     }
 }
@@ -324,19 +438,27 @@ impl Wire for BookMove {
                 epoch.put(out);
                 table.put(out);
             }
-            BookMove::Decide { agreed, outcome, shown, words } => {
+            BookMove::Arbitrate { agreed, own, reached, act } => {
                 out.push(1);
                 agreed.put(out);
-                outcome.put(out);
-                shown.put(out);
-                words.put(out);
+                own.put(out);
+                reached.put(out);
+                act.put(out);
+            }
+            BookMove::Follow { agreed, vault, before, line } => {
+                out.push(2);
+                agreed.put(out);
+                vault.put(out);
+                before.put(out);
+                line.put(out);
             }
         }
     }
     fn get(b: &mut &[u8]) -> Option<Self> {
-        Some(match kind(b, 2)? {
+        Some(match kind(b, 3)? {
             0 => BookMove::Table { epoch: Wire::get(b)?, table: Wire::get(b)? },
-            _ => BookMove::Decide { agreed: Wire::get(b)?, outcome: Wire::get(b)?, shown: Wire::get(b)?, words: Wire::get(b)? },
+            1 => BookMove::Arbitrate { agreed: Wire::get(b)?, own: Wire::get(b)?, reached: Wire::get(b)?, act: Wire::get(b)? },
+            _ => BookMove::Follow { agreed: Wire::get(b)?, vault: Wire::get(b)?, before: Wire::get(b)?, line: Wire::get(b)? },
         })
     }
 }

@@ -11,11 +11,11 @@ use dsig_solana_wire::samasika::{EPOCH_SLOTS, Tip};
 use ed25519_dalek::{Signer as _, SigningKey};
 
 use super::audit::{AuditCase, Conviction, Fault, disagreement, judge};
-use super::book::{Book, Outcome, Path, Record, address, outcome_key, table_key};
+use super::book::{Book, Entry, Outcome, Path, Place, Record, address, place_key, table_key};
 use super::line::{Instance, Line, Rule, Said, Shown, Sight, Step, Turn, Walk};
 use super::wire::Wire;
 use super::*;
-use crate::solana_squared::batch::Place;
+use crate::solana_squared::batch::Place as Of;
 use crate::solana_squared::certified::{Certified, Named, Signature};
 use crate::solana_squared::evidence::{Proof, StepChain, VkDesc, World};
 use crate::solana_squared::operator;
@@ -25,6 +25,7 @@ use crate::solana_squared::step::{Auth, Batch, Ledger, Moves, StepLeg, Transacti
 use crate::solana_squared::{Account, NATIVE, VkAccount, solana_key};
 
 const PLAIN: Root = [7, 0, 0, 0];
+const FIRST: Place = Place::Prepare(0);
 
 fn who(n: u8) -> SigningKey {
     SigningKey::from_bytes(&[n; 32])
@@ -118,7 +119,7 @@ impl Net {
                 return Err(e);
             }
         }
-        let place = Place { instance: self.vault, epoch: 0, seq: self.number() as u64, inbox_chain: [0; 32], tip: Tip::GENESIS, trail: [0; 32] };
+        let place = Of { instance: self.vault, epoch: 0, seq: self.number() as u64, inbox_chain: [0; 32], tip: Tip::GENESIS, trail: [0; 32] };
         let header = header_of(&place, 0, &self.ledger.commitment(), &b.ledger().commitment(), &[], &[], [0; 144]).map_err(|e| format!("{e:?}"))?;
         self.ledger = b.ledger().clone();
         let by = self.tables[&certified_with(&self.last())].clone();
@@ -150,10 +151,10 @@ impl Net {
 
     /// `by` adds `n` to the account at `key`, whose state is `is`.
     fn fund(&mut self, b: &mut Batch, key: Root, lane: LaneKey, is: LaneState, by: u8, asset: u64, n: u64) -> Vec<Proof> {
-        let leg = LaneLeg { key: lane, before: is, agreed: None, action: Move::Fund };
+        let leg = LaneLeg { key: lane, before: is, reached: vec![], agreed: None, action: Move::Fund };
         self.act(b, vec![
             (at(by), PLAIN, moves(asset, -(n as i64)), signed(by)),
-            (key, is.commitment(), moves(asset, n as i64), shows(move |_| Proof::Lane(Box::new(leg.clone())))),
+            (key, is.commitment(&[]), moves(asset, n as i64), shows(move |_| Proof::Lane(Box::new(leg.clone())))),
         ])
     }
 
@@ -163,7 +164,7 @@ impl Net {
         let payer = [ALICE, BO].into_iter().find(|n| addr(*n) == p.payer).unwrap();
         self.batch(true, |net, b| {
             b.register(vk).unwrap();
-            let key = b.create(vk, None, LaneState::Locked.commitment(), 0).unwrap();
+            let key = b.create(vk, None, LaneState::Locked.commitment(&[]), 0).unwrap();
             made = Some(key);
             net.fund(b, key, lane, LaneState::Locked, payer, p.asset, p.amount)
         })
@@ -173,41 +174,45 @@ impl Net {
 
     fn lane(&mut self, key: Root, from: LaneState, to: LaneState, leg: impl Fn(&Digest) -> LaneLeg + 'static) -> Result<(), String> {
         self.batch(true, |net, b| {
-            assert_eq!(b.ledger().get(&key).unwrap().as_vk().unwrap().commitment, wide(&from.commitment()));
-            net.act(b, vec![(key, to.commitment(), moves(0, 0), shows(move |d| Proof::Lane(Box::new(leg(d)))))])
+            assert_eq!(b.ledger().get(&key).unwrap().as_vk().unwrap().commitment, wide(&from.commitment(&[])));
+            net.act(b, vec![(key, to.commitment(&[]), moves(0, 0), shows(move |d| Proof::Lane(Box::new(leg(d)))))])
         })
     }
 
     fn confirm(&mut self, key: Root, a: &Agreed, lane: LaneKey, shown: Vec<Shown>) -> Result<(), String> {
-        let leg = LaneLeg { key: lane, before: LaneState::Locked, agreed: Some(a.clone()), action: Move::Confirm { shown } };
+        let leg = LaneLeg { key: lane, before: LaneState::Locked, reached: vec![], agreed: Some(a.clone()), action: Move::Confirm { shown } };
         self.lane(key, LaneState::Locked, LaneState::Confirmed, move |_| leg.clone())
     }
 
     /// `by` takes `n` out of the account at `key` to its own.
-    fn take(&mut self, key: Root, a: &Agreed, lane: LaneKey, outcome: Outcome, words: Vec<Word>, by: u8, n: u64) -> Result<(), String> {
+    fn take(&mut self, key: Root, a: &Agreed, lane: LaneKey, outcome: Outcome, view: u32, words: Vec<Voice>, by: u8, n: u64) -> Result<(), String> {
         let (p, a) = (a.terms.parties[lane.party as usize], a.clone());
         let was = self.ledger.get(&key).unwrap().as_vk().unwrap().commitment;
-        let before = [LaneState::Locked, LaneState::Confirmed, LaneState::Done].into_iter().find(|s| wide(&s.commitment()) == was).unwrap();
+        let before = [LaneState::Locked, LaneState::Confirmed, LaneState::Done].into_iter().find(|s| wide(&s.commitment(&[])) == was).unwrap();
         self.batch(true, |net, b| {
             let leg = move |d: &Digest| {
-                let action = Move::Take { outcome, words: words.clone(), signature: who(by).sign(d).to_bytes() };
-                Proof::Lane(Box::new(LaneLeg { key: lane, before, agreed: Some(a.clone()), action }))
+                let action = Move::Take { outcome, view, words: words.clone(), signature: who(by).sign(d).to_bytes() };
+                Proof::Lane(Box::new(LaneLeg { key: lane, before, reached: vec![], agreed: Some(a.clone()), action }))
             };
-            net.act(b, vec![(key, LaneState::Done.commitment(), moves(p.asset, -(n as i64)), shows(leg)), (at(by), PLAIN, moves(p.asset, n as i64), signed(by))])
+            net.act(b, vec![(key, LaneState::Done.commitment(&[]), moves(p.asset, -(n as i64)), shows(leg)), (at(by), PLAIN, moves(p.asset, n as i64), signed(by))])
         })
     }
 
-    /// An entry in the book. Unchecked, whatever is said of it.
-    fn write(&mut self, checked: bool, action: BookMove) -> Result<(), String> {
+    /// An entry in the book, if the rules have it.
+    fn write(&mut self, leg: BookLeg) -> Result<(), String> {
         let tables = self.tables.iter().map(|(e, t)| (*e, weights(t))).collect();
-        let (inst, slot) = (self.inst(), self.ledger.slot);
-        let (key, value) = match &action {
-            BookMove::Decide { agreed, outcome, .. } => (outcome_key(&agreed.terms.id()), Record { outcome: *outcome, slot }.to_bytes().to_vec()),
-            BookMove::Table { .. } => BookLeg { path: Path::default(), action: action.clone() }.entry(&inst, slot, &tables)?,
-        };
-        let path = self.book.path(&key);
-        assert!(self.book.write(key, value));
-        self.sets(checked, move |_| Proof::Book(Box::new(BookLeg { path: path.clone(), action: action.clone() })))
+        let (key, value) = leg.entry(&self.inst(), &self.book.root(), self.ledger.slot, &tables)?;
+        assert!(self.book.write(key, value), "the book has an entry there already");
+        self.sets(true, move |_| Proof::Book(Box::new(leg.clone())))
+    }
+
+    fn table(&mut self, epoch: u64, table: &Table) -> Result<(), String> {
+        self.write(BookLeg { path: self.book.path(&table_key(epoch)), action: BookMove::Table { epoch, table: weights(table) } })
+    }
+
+    /// What it does as an arbiter.
+    fn acts(&mut self, a: &Agreed, act: Act) -> Result<(), String> {
+        self.write(act.leg(a, &self.book, vec![]))
     }
 
     /// The account of the book gets the root of what `self.book` is.
@@ -217,7 +222,7 @@ impl Net {
         self.batch(checked, |net, b| net.act(b, vec![(address(), to, moves(0, 0), shows(leg))])).inspect_err(|_| self.book = kept)
     }
 
-    /// Corrupt stakers have `r` for `step` in their book, or nothing.
+    /// Corrupt stakers have `r` in their book as what this arbiter prepared in the first view of `step`, or nothing.
     fn forge(&mut self, step: &Root, r: Option<Record>) {
         let mut b = Book::default();
         for (e, t) in &self.tables {
@@ -225,7 +230,7 @@ impl Net {
                 b.write(table_key(*e), table_value(&weights(t)).to_vec());
             }
         }
-        r.map(|r| b.write(outcome_key(step), r.to_bytes().to_vec()));
+        r.map(|r| b.write(place_key(step, FIRST), r.to_bytes().to_vec()));
         self.book = b;
         self.sets(false, |_| Proof::Signed { desc: VkDesc::Gate, signature: [0; 64] }).unwrap();
     }
@@ -270,15 +275,11 @@ impl Net {
     }
 
     fn paths(&self, n: usize, step: &Root) -> Vec<Path> {
-        self.states[n..].iter().map(|s| s.2.path(&outcome_key(step))).collect()
+        self.states[n..].iter().map(|s| s.2.path(&place_key(step, FIRST))).collect()
     }
 
-    fn said(&self, n: usize, step: &Root) -> Said {
-        let at = |i: usize| self.states[i].2.get(&outcome_key(step));
-        let since = (n..self.number()).find(|i| at(*i).is_some()).expect("a record");
-        let r = at(since).unwrap();
-        let record = Record { outcome: if r[0] == 1 { Outcome::Commit } else { Outcome::Fail }, slot: u64::from_le_bytes(r[1..].try_into().unwrap()) };
-        Said { line: self.follow(n), since: (since - n) as u32, record, paths: self.paths(n, step) }
+    fn said(&self, n: usize, step: &Root, place: Place) -> Said {
+        Said::of(self.follow(n), self.states[n..].iter().map(|s| &s.2), step, place).expect("a record")
     }
 
     fn holds(&self, who: u8, mint_of: u64) -> i128 {
@@ -314,19 +315,23 @@ fn signed(by: u8) -> Shows {
     shows(move |d| Proof::Signed { desc: VkDesc::Signer(addr(by)), signature: who(by).sign(d).to_bytes() })
 }
 
-/// Alice's deed is in the first, Bo's money in the second, and two others decide. The stakes of the first arbiter are others' from epoch 1 on.
-struct World4 {
+/// Alice's deed is in one, Bo's money in another, and others decide. The stakes of the first arbiter are others' from epoch 1 on.
+#[derive(Clone)]
+struct Scene {
     deed: Net,
     money: Net,
-    first: Net,
-    second: Net,
+    arbiters: Vec<Net>,
     agreed: Agreed,
     id: Root,
     /// The statement of each from which its word is taken.
-    from: [usize; 4],
+    from: [usize; 2],
+    since: Vec<usize>,
 }
 
 const DEADLINE: u64 = 10;
+const PATIENCE: u64 = 20;
+/// The slot of the parties' ledgers from which their accounts may be followed on.
+const FOLLOWS: u64 = 3;
 const PRICE: u64 = 600;
 
 fn table(first: u8) -> Table {
@@ -339,25 +344,25 @@ fn agree(terms: Terms) -> Agreed {
     Agreed { terms, signatures }
 }
 
-fn world(passes_convicted: bool) -> World4 {
+/// `answers` of `m` arbiters decide.
+fn scene(m: u8, answers: u32, passes_convicted: bool) -> Scene {
     let deed = Net::new(0x11, Some((ALICE, DEED, 1)), &[(0, table(20))]);
     let money = Net::new(0x12, Some((BO, MONEY, 1_000)), &[(0, table(30))]);
-    let first = Net::new(0x21, None, &[(0, table(40)), (1, table(50))]);
-    let second = Net::new(0x22, None, &[(0, table(60))]);
-    let party = |net: &Net, payer, payee, m, amount| Party { vault: net.vault, payer: addr(payer), payee: addr(payee), asset: asset_of(&mint(m)), amount };
+    let arbiters: Vec<Net> = (0..m).map(|i| Net::new(0x21 + i, None, &[(0, table(40 + 20 * i)), (1, table(50 + 20 * i))])).collect();
+    let party = |net: &Net, payer, payee, m, amount| Party { vault: net.vault, payer: addr(payer), payee: addr(payee), asset: asset_of(&mint(m)), amount, follows: FOLLOWS };
     let terms = Terms {
         parties: vec![party(&deed, ALICE, BO, DEED, 1), party(&money, BO, ALICE, MONEY, PRICE)],
-        arbiters: vec![first.vault, second.vault],
-        deadline: DEADLINE,
+        panel: Panel { arbiters: arbiters.iter().map(|n| Arbiter { vault: n.vault, deadline: DEADLINE }).collect(), answers, patience: PATIENCE },
         passes_convicted,
-        instances: [&deed, &money, &first, &second].map(|n| n.instance(n.number())).into(),
+        instances: [&deed, &money].into_iter().chain(&arbiters).map(|n| n.instance(n.number())).collect(),
     };
-    let from = [&deed, &money, &first, &second].map(Net::number);
+    let from = [&deed, &money].map(Net::number);
+    let since = arbiters.iter().map(Net::number).collect();
     let agreed = agree(terms);
-    World4 { id: agreed.terms.id(), deed, money, first, second, agreed, from }
+    Scene { id: agreed.terms.id(), deed, money, arbiters, agreed, from, since }
 }
 
-impl World4 {
+impl Scene {
     fn lanes(&self) -> [LaneKey; 2] {
         [0, 1].map(|party| LaneKey { step: self.id, party })
     }
@@ -376,20 +381,66 @@ impl World4 {
         vec![self.deed.show(self.from[0], keys[0]), self.money.show(self.from[1], keys[1])]
     }
 
-    fn decide(&self, outcome: Outcome, shown: Vec<Shown>, words: Vec<Word>) -> BookMove {
-        BookMove::Decide { agreed: Box::new(self.agreed.clone()), outcome, shown, words }
+    fn acts(&mut self, i: usize, act: Act) -> Result<(), String> {
+        self.arbiters[i].acts(&self.agreed, act)
     }
 
-    fn word(&self, of: &Net, i: usize) -> Word {
-        Word::Said(Box::new(of.said(self.from[i], &self.id)))
+    fn said(&self, i: usize, place: Place) -> Said {
+        self.arbiters[i].said(self.since[i], &self.id, place)
+    }
+
+    /// The words of `who` at `place`.
+    fn words(&self, who: &[usize], place: Place) -> Vec<Voice> {
+        who.iter().map(|&i| Voice { arbiter: i as u32, word: Word::Said(Box::new(self.said(i, place))) }).collect()
+    }
+
+    /// The same without `me`, whose own book says it.
+    fn others(&self, who: &[usize], me: usize, place: Place) -> Vec<Voice> {
+        self.words(&who.iter().copied().filter(|i| *i != me).collect::<Vec<_>>(), place)
+    }
+
+    fn ticks(&mut self, who: &[usize], n: u64) {
+        who.iter().for_each(|i| self.arbiters[*i].ticks(n));
+    }
+
+    /// Those of `who` prepare a commit in the first view.
+    fn commits(&mut self, who: &[usize], keys: [Root; 2]) {
+        for &i in who {
+            self.acts(i, Act::Commit { shown: self.shown(keys) }).unwrap();
+        }
+    }
+
+    fn accept(&mut self, who: &[usize], of: &[usize], view: u32, outcome: Outcome) {
+        for &i in who {
+            self.acts(i, Act::Accept { view, outcome, prepared: self.others(of, i, Place::Prepare(view)) }).unwrap();
+        }
+    }
+
+    /// They come to `view` from the one before.
+    fn enter(&mut self, who: &[usize], view: u32) {
+        let before: Vec<Vec<Voice>> = who.iter().map(|&i| if view > 1 { self.others(who, i, Place::Enter(view - 1)) } else { vec![] }).collect();
+        for (&i, words) in who.iter().zip(before) {
+            self.acts(i, Act::Enter { view, words, behind: false }).unwrap();
+        }
+    }
+
+    fn prepare(&self, i: usize, who: &[usize], view: u32, outcome: Outcome, lock: Option<(u32, &[usize])>) -> Act {
+        let speaks = self.agreed.terms.panel.first(view) as usize;
+        let first = (speaks != i).then(|| self.words(&[speaks], Place::Prepare(view)).remove(0).word);
+        let lock = lock.map(|(v, by)| (v, self.others(by, i, Place::Prepare(v))));
+        Act::Prepare { view, outcome, entered: self.others(who, i, Place::Enter(view)), lock, first }
     }
 
     /// The account of party `i` pays by these words.
-    fn pays(&mut self, i: usize, key: Root, outcome: Outcome, words: &[Word]) -> Result<(), String> {
+    fn pays(&mut self, i: usize, key: Root, outcome: Outcome, view: u32, words: &[Voice]) -> Result<(), String> {
         let p = self.agreed.terms.parties[i];
         let to = [ALICE, BO].into_iter().find(|n| addr(*n) == if outcome == Outcome::Commit { p.payee } else { p.payer }).unwrap();
         let (lane, net) = (self.lanes()[i], if i == 0 { &mut self.deed } else { &mut self.money });
-        net.take(key, &self.agreed, lane, outcome, words.to_vec(), to, p.amount)
+        net.take(key, &self.agreed, lane, outcome, view, words.to_vec(), to, p.amount)
+    }
+
+    fn has(&self) -> [i128; 4] {
+        [self.deed.holds(ALICE, DEED), self.deed.holds(BO, DEED), self.money.holds(ALICE, MONEY), self.money.holds(BO, MONEY)]
     }
 }
 
@@ -397,10 +448,14 @@ fn why<T>(r: Result<T, String>) -> String {
     r.err().expect("refused")
 }
 
-/// Lock, confirm, commit, endorse, take. On the way the whole stake of the first arbiter goes to people who had none, and its record is theirs to show.
+const DONE: [i128; 4] = [0, 1, PRICE as i128, 1_000 - PRICE as i128];
+const BACK: [i128; 4] = [1, 0, 0, 1_000];
+
+/// Lock, confirm, prepare, accept, take, with two arbiters who both have to answer. On the way the whole stake of the first goes to people who had none, and what it wrote is theirs to show.
 #[test]
 fn a_deed_for_money_across_instances_with_a_change_of_stakes_on_the_way() {
-    let mut w = world(false);
+    use Outcome::*;
+    let mut w = scene(2, 2, false);
     let [d, m] = w.lanes();
     let deed = w.deed.lock(&w.agreed.terms, d);
     // One side alone confirms nothing, and an account of nobody's making is not the other's.
@@ -408,147 +463,303 @@ fn a_deed_for_money_across_instances_with_a_change_of_stakes_on_the_way() {
     assert!(why(w.deed.confirm(deed, &w.agreed, d, alone)).contains("party 1"));
     let money = w.money.lock(&w.agreed.terms, m);
     let keys = [deed, money];
-    // Before all are confirmed nobody commits.
-    let commit = w.decide(Outcome::Commit, w.shown(keys), vec![]);
-    assert!(why(w.first.write(true, commit)).contains("party 0"));
-    w.deed.confirm(deed, &w.agreed, d, w.shown(keys)).unwrap();
-    w.money.confirm(money, &w.agreed, m, w.shown(keys)).unwrap();
+    // Before all are confirmed nobody is for a commit.
+    let shown = w.shown(keys);
+    assert!(why(w.acts(0, Act::Commit { shown: shown.clone() })).contains("party 0"));
+    w.deed.confirm(deed, &w.agreed, d, shown.clone()).unwrap();
+    w.money.confirm(money, &w.agreed, m, shown).unwrap();
 
-    let commit = w.decide(Outcome::Commit, w.shown(keys), vec![]);
-    let table = |net: &Net, epoch| BookMove::Table { epoch, table: weights(&net.tables[&epoch]) };
     // The next table is one that the stakers have from L1.
-    let wrong = BookMove::Table { epoch: 1, table: weights(&self::table(70)) };
-    assert!(why(w.first.write(true, wrong)).contains("from L1"));
-    w.first.write(true, table(&w.first.clone(), 1)).unwrap();
-    w.first.write(true, commit.clone()).unwrap();
-    // Its book has one outcome of a step, whatever is shown.
-    w.first.ticks(DEADLINE);
-    let mut again = w.first.clone();
-    again.book = Book::default();
-    assert!(why(again.write(true, w.decide(Outcome::Fail, vec![], vec![]))).contains("entry there already"));
+    assert!(why(w.arbiters[0].table(1, &table(70))).contains("from L1"));
+    w.arbiters[0].table(1, &table(50)).unwrap();
+    w.commits(&[0], keys);
+    // One of two is not enough, and it does not count twice.
+    assert!(why(w.acts(0, Act::Accept { view: 0, outcome: Commit, prepared: vec![] })).contains("1 arbiters of the 2"));
+    let mine = w.words(&[0], FIRST);
+    assert!(why(w.acts(0, Act::Accept { view: 0, outcome: Commit, prepared: mine.clone() })).contains("twice"));
 
     // The last block of the old table, and two of the new one.
-    w.first.slot = 2 * EPOCH_SLOTS + 1;
-    w.first.ticks(1);
-    w.first.ticks(1);
-    w.first.ticks(1);
-    let said = w.first.said(w.from[2], &w.id);
-    let walk = Walk::follow(&w.agreed.terms.instances[2], &said.line).unwrap();
-    assert_eq!(walk.by.iter().map(|b| b.0).collect::<Vec<_>>(), [0, 0, 0, 0, 1, 1]);
+    w.arbiters[0].slot = 2 * EPOCH_SLOTS + 1;
+    w.ticks(&[0, 0, 0], 1);
+    let (said, of) = (w.said(0, FIRST), w.agreed.terms.instances[2].clone());
+    let walk = Walk::follow(&of, &said.line).unwrap();
+    assert_eq!(walk.by.iter().map(|b| b.0).collect::<Vec<_>>(), [0, 0, 0, 1, 1]);
     // Without the table shown, or with the old stakers signing on, there is no word.
     let mut bare = said.clone();
     bare.line.turns.clear();
-    assert!(why(bare.check(&w.agreed.terms.instances[2], &w.id)).contains("not shown"));
-    let mut stale = w.first.clone();
-    stale.tables.insert(1, self::table(40));
-    stale.line.truncate(said.line.steps.len() + w.from[2] - 2);
+    assert!(why(bare.check(&of, &w.id, FIRST)).contains("not shown"));
+    let mut stale = w.arbiters[0].clone();
+    stale.tables.insert(1, table(40));
+    stale.line.truncate(said.line.steps.len() + w.since[0] - 2);
     stale.states.truncate(stale.line.len());
     stale.ticks(1);
-    stale.tables.insert(1, self::table(50));
-    assert!(why(stale.said(w.from[2], &w.id).check(&w.agreed.terms.instances[2], &w.id)).contains("not enough of the stake"));
+    stale.tables.insert(1, table(50));
+    assert!(why(stale.said(w.since[0], &w.id, FIRST).check(&of, &w.id, FIRST)).contains("not enough of the stake"));
 
-    // The second arbiter wants the first one's word, and the same one.
-    assert!(why(w.second.write(true, w.decide(Outcome::Commit, w.shown(keys), vec![]))).contains("every arbiter before"));
-    let words = vec![w.word(&w.first, 2)];
-    assert!(why(w.second.write(true, w.decide(Outcome::Fail, vec![], words.clone()))).contains("arbiter 0"));
-    w.second.write(true, w.decide(Outcome::Commit, w.shown(keys), words.clone())).unwrap();
-    let both = [words[0].clone(), w.word(&w.second, 3)];
-    assert!(why(w.pays(0, deed, Outcome::Commit, &both[..1])).contains("every arbiter"));
-    assert!(why(w.pays(0, deed, Outcome::Fail, &both)).contains("arbiter 0"));
-    assert!(why(w.deed.take(deed, &w.agreed, d, Outcome::Commit, both.to_vec(), ALICE, 1)).contains("signature"), "the deed is Bo's now");
-    assert!(why(w.money.take(money, &w.agreed, m, Outcome::Commit, both.to_vec(), ALICE, PRICE - 1)).contains("pays"));
-    w.pays(0, deed, Outcome::Commit, &both).unwrap();
-    w.pays(1, money, Outcome::Commit, &both).unwrap();
+    w.commits(&[1], keys);
+    assert!(why(w.acts(1, Act::Accept { view: 0, outcome: Fail, prepared: w.words(&[0], FIRST) })).contains("arbiter 0"));
+    w.accept(&[0, 1], &[0, 1], 0, Commit);
+    let both = w.words(&[0, 1], Place::Accept(0));
+    assert!(why(w.pays(0, deed, Commit, 0, &both[..1])).contains("1 arbiters of the 2"));
+    assert!(why(w.pays(0, deed, Commit, 0, &[both[0].clone(), both[0].clone()])).contains("twice"));
+    assert!(why(w.pays(0, deed, Fail, 0, &both)).contains("arbiter 0"));
+    // That they are for it does not do for that they accepted it.
+    assert!(w.pays(0, deed, Commit, 0, &w.words(&[0, 1], FIRST)).is_err());
+    assert!(why(w.deed.take(deed, &w.agreed, d, Commit, 0, both.clone(), ALICE, 1)).contains("signature"), "the deed is Bo's now");
+    assert!(why(w.money.take(money, &w.agreed, m, Commit, 0, both.clone(), ALICE, PRICE - 1)).contains("pays"));
+    w.pays(0, deed, Commit, 0, &both).unwrap();
+    w.pays(1, money, Commit, 0, &both).unwrap();
     // The same words take nothing from it again, whatever comes there later.
     let mut more = w.money.clone();
     more.batch(true, |net, b| net.fund(b, money, m, LaneState::Done, ALICE, asset_of(&mint(MONEY)), PRICE)).unwrap();
-    assert!(why(more.take(money, &w.agreed, m, Outcome::Commit, both.to_vec(), ALICE, PRICE)).contains("it has paid"));
-    assert_eq!([w.deed.holds(ALICE, DEED), w.deed.holds(BO, DEED)], [0, 1]);
-    assert_eq!([w.money.holds(ALICE, MONEY), w.money.holds(BO, MONEY)], [i128::from(PRICE), 1_000 - i128::from(PRICE)]);
+    assert!(why(more.take(money, &w.agreed, m, Commit, 0, both, ALICE, PRICE)).contains("it has paid"));
+    assert_eq!(w.has(), DONE);
 }
 
-/// Bo never locks. Before the deadline nobody can say that it failed; from it on anybody can, and Alice has her deed back.
+/// Bo never locks. Before the deadline nobody can say that it failed; from it on anybody can have the arbiters end it, and Alice has her deed back.
 #[test]
-fn a_step_that_somebody_leaves_ends_at_the_deadline() {
-    let mut w = world(false);
+fn a_step_that_somebody_leaves_ends_after_the_deadline() {
+    use Outcome::*;
+    let mut w = scene(2, 2, false);
     let deed = w.deed.lock(&w.agreed.terms, w.lanes()[0]);
-    assert!(why(w.first.write(true, w.decide(Outcome::Fail, vec![], vec![]))).contains("deadline"));
-    w.first.ticks(DEADLINE);
-    // Late, a commit is refused, also when all are there.
-    let mut other = world(false);
+    assert!(why(w.acts(0, Act::Enter { view: 1, words: vec![], behind: false })).contains("before the deadline"));
+    w.ticks(&[0, 1], DEADLINE);
+    // Late, nobody is for a commit, also when all are there.
+    let mut other = scene(2, 2, false);
     let keys = other.confirmed();
-    other.first.ticks(DEADLINE);
-    assert!(why(other.first.write(true, other.decide(Outcome::Commit, other.shown(keys), vec![]))).contains("deadline"));
+    other.ticks(&[0], DEADLINE);
+    assert!(why(other.acts(0, Act::Commit { shown: other.shown(keys) })).contains("deadline"));
 
-    w.first.write(true, w.decide(Outcome::Fail, vec![], vec![])).unwrap();
-    let words = vec![w.word(&w.first, 2)];
-    w.second.write(true, w.decide(Outcome::Fail, vec![], words.clone())).unwrap();
-    let both = [words[0].clone(), w.word(&w.second, 3)];
+    w.enter(&[0, 1], 1);
+    // Who speaks second says what the first said, and no view is left before its time.
+    assert!(why(w.acts(1, Act::Prepare { view: 1, outcome: Fail, entered: w.words(&[0], Place::Enter(1)), lock: None, first: None })).contains("speaks first"));
+    assert!(why(w.acts(0, Act::Enter { view: 2, words: w.words(&[1], Place::Enter(1)), behind: false })).contains("before the view is over"));
+    assert!(why(w.acts(0, w.prepare(0, &[0, 1], 1, Commit, None))).contains("nobody accepted"));
+    for i in [0, 1] {
+        w.acts(i, w.prepare(i, &[0, 1], 1, Fail, None)).unwrap();
+    }
+    w.accept(&[0, 1], &[0, 1], 1, Fail);
+    let both = w.words(&[0, 1], Place::Accept(1));
     assert_eq!(w.deed.holds(ALICE, DEED), 0);
-    w.pays(0, deed, Outcome::Fail, &both).unwrap();
-    assert_eq!(w.deed.holds(ALICE, DEED), 1);
+    w.pays(0, deed, Fail, 1, &both).unwrap();
     // Whoever locks afterwards has it back by the same words.
     let money = w.money.lock(&w.agreed.terms, w.lanes()[1]);
-    w.pays(1, money, Outcome::Fail, &both).unwrap();
-    assert_eq!(w.money.holds(BO, MONEY), 1_000);
+    w.pays(1, money, Fail, 1, &both).unwrap();
+    assert_eq!(w.has(), BACK);
 }
 
-/// All of the first arbiter's stakers say commit to one and fail to the other. With the second one safe no two accounts pay by different outcomes. The two words convict the first
-/// arbiter's stakers by two signatures each, and by that conviction the step goes on without it.
+/// Of four arbiters with three that decide, the first is gone before it does anything. A step ends by a commit without it. One that nobody confirmed ends by a fail, though the first view after the
+/// deadline is the one in which it would speak first.
+#[test]
+fn an_arbiter_that_is_gone_holds_up_nobody() {
+    use Outcome::*;
+    let rest = [1, 2, 3];
+    let mut w = scene(4, 3, false);
+    assert_eq!(w.agreed.terms.panel.safe(), 3);
+    let keys = w.confirmed();
+    w.commits(&rest, keys);
+    w.accept(&rest, &rest, 0, Commit);
+    let words = w.words(&rest, Place::Accept(0));
+    assert!(why(w.clone().pays(0, keys[0], Commit, 0, &words[1..])).contains("2 arbiters of the 3"));
+    w.pays(0, keys[0], Commit, 0, &words).unwrap();
+    w.pays(1, keys[1], Commit, 0, &words).unwrap();
+    assert_eq!(w.has(), DONE);
+
+    let mut w = scene(4, 3, false);
+    let deed = w.deed.lock(&w.agreed.terms, w.lanes()[0]);
+    w.ticks(&rest, DEADLINE);
+    w.enter(&rest, 1);
+    // Nobody speaks for the first.
+    let act = Act::Prepare { view: 1, outcome: Fail, entered: w.others(&rest, 1, Place::Enter(1)), lock: None, first: None };
+    assert!(why(w.acts(1, act)).contains("speaks first"));
+    w.ticks(&rest, PATIENCE);
+    // The third is slow, and catches up with the two that went on: that is one more than may be gone.
+    let before: Vec<_> = [1, 2].map(|i| w.others(&rest, i, Place::Enter(1))).into();
+    for (i, words) in [1, 2].into_iter().zip(before) {
+        w.acts(i, Act::Enter { view: 2, words, behind: false }).unwrap();
+    }
+    assert!(why(w.acts(3, Act::Enter { view: 2, words: w.words(&[1], Place::Enter(2)), behind: true })).contains("1 arbiters of the 2"));
+    w.acts(3, Act::Enter { view: 2, words: w.words(&[1, 2], Place::Enter(2)), behind: true }).unwrap();
+    for i in rest {
+        w.acts(i, w.prepare(i, &rest, 2, Fail, None)).unwrap();
+    }
+    // It has left the view before, and says nothing there any more.
+    assert!(why(w.acts(1, Act::Accept { view: 1, outcome: Fail, prepared: vec![] })).contains("has left"));
+    w.accept(&rest, &rest, 2, Fail);
+    w.pays(0, deed, Fail, 2, &w.words(&rest, Place::Accept(2))).unwrap();
+    assert_eq!(w.deed.holds(ALICE, DEED), 1);
+}
+
+/// Three accepted a commit and Bo has his deed. Whoever has the arbiters go on finds no way to a fail: every three of them have one that accepted, and come with its lock.
+#[test]
+fn what_was_decided_stays_in_every_later_view() {
+    use Outcome::*;
+    let mut w = scene(4, 3, false);
+    let keys = w.confirmed();
+    w.commits(&[0, 1, 2], keys);
+    w.accept(&[0, 1, 2], &[0, 1, 2], 0, Commit);
+    w.pays(0, keys[0], Commit, 0, &w.words(&[0, 1, 2], Place::Accept(0))).unwrap();
+    let all = [0, 1, 2, 3];
+    w.ticks(&all, DEADLINE);
+    w.enter(&all, 1);
+    assert_eq!(w.said(3, Place::Enter(1)).record.entry, Entry::Lock(None));
+    assert_eq!(w.said(0, Place::Enter(1)).record.entry, Entry::Lock(Some((0, Commit))));
+    for of in [[0, 1, 3], [0, 2, 3], [0, 1, 2]] {
+        assert!(w.clone().acts(0, w.prepare(0, &of, 1, Fail, None)).is_err(), "{of:?}");
+        // Nor with the lock and another outcome than it is of.
+        assert!(w.clone().acts(0, w.prepare(0, &of, 1, Fail, Some((0, &[0, 1, 2])))).is_err(), "{of:?}");
+    }
+    let of = [0, 1, 3];
+    for i in all {
+        let of = if of.contains(&i) { &of[..] } else { &[0, 1, 2] };
+        w.acts(i, w.prepare(i, of, 1, Commit, Some((0, &[0, 1, 2])))).unwrap();
+    }
+    w.accept(&[1, 2, 3], &all, 1, Commit);
+    w.pays(1, keys[1], Commit, 1, &w.words(&[1, 2, 3], Place::Accept(1))).unwrap();
+    assert_eq!(w.has(), DONE);
+}
+
+/// All of the first arbiter's stakers are for a commit to one, and leave the first view with nothing accepted to the other. With the second one safe no two accounts pay by different outcomes. The two lines convict the first
+/// arbiter's stakers by two signatures each, and by that conviction the step goes on without it, though both of two have to answer.
 #[test]
 fn an_arbiter_that_says_two_things_splits_nothing_and_is_convicted() {
+    use Outcome::*;
     for passes in [false, true] {
-        let mut w = world(passes);
+        let mut w = scene(2, 2, passes);
         let keys = w.confirmed();
-        w.first.ticks(1);
-        let mut fork = w.first.clone();
-        w.first.write(true, w.decide(Outcome::Commit, w.shown(keys), vec![])).unwrap();
+        w.ticks(&[0], 1);
+        let mut fork = w.arbiters[0].clone();
+        w.commits(&[0, 1], keys);
         fork.ticks(DEADLINE);
-        fork.write(true, w.decide(Outcome::Fail, vec![], vec![])).unwrap();
+        fork.acts(&w.agreed, Act::Enter { view: 1, words: vec![], behind: false }).unwrap();
         let of = &w.agreed.terms.instances[2].clone();
-        let [commit, fail] = [&w.first, &fork].map(|n| n.said(w.from[2], &w.id));
+        let [x, y] = [w.arbiters[0].follow(w.since[0]), fork.follow(w.since[0])];
 
-        // Both words are good by themselves. The second arbiter takes one, once.
-        w.second.write(true, w.decide(Outcome::Fail, vec![], vec![Word::Said(Box::new(fail.clone()))])).unwrap();
-        let mut twice = w.second.clone();
-        twice.book = Book::default();
-        assert!(twice.write(true, w.decide(Outcome::Commit, w.shown(keys), vec![Word::Said(Box::new(commit.clone()))])).is_err());
-        let second = w.word(&w.second, 3);
-        assert!(why(w.pays(0, keys[0], Outcome::Commit, &[Word::Said(Box::new(commit.clone())), second.clone()])).contains("arbiter 1"));
-
-        let (c, v) = disagreement(of, &w.id, &commit, &fail).unwrap();
+        let (c, v) = disagreement(of, &x, &y).unwrap();
         assert_eq!((v.case, v.epoch, v.stake, v.total, v.culprits.len(), c.line.steps.len()), (AuditCase::NonCollinearChains, 0, 100, 100, 4, 1));
         assert_eq!(v.pairs.len(), 4);
         for (staker, said) in &v.pairs {
             // What L1 takes a bond for.
             assert!(operator::judge(staker, &of.vault, |_| None, |_: &()| unreachable!(), &operator::Fault::TwoFinals(*said)));
         }
-        assert!(disagreement(of, &w.id, &commit, &commit).is_err());
+        assert!(disagreement(of, &x, &x).is_err());
 
-        // Without its word: Bo was shown the commit alone, and is not held up.
-        let words = [Word::Convicted(Box::new(c)), second];
-        let r = w.pays(1, keys[1], Outcome::Fail, &words);
-        if passes {
-            r.unwrap();
-            assert_eq!(w.money.holds(BO, MONEY), 1_000);
-            assert!(why(w.pays(0, keys[0], Outcome::Commit, &words)).contains("arbiter 1"));
-            w.pays(0, keys[0], Outcome::Fail, &[Word::Said(Box::new(fail)), words[1].clone()]).unwrap();
-        } else {
+        // It goes no further, and the second has not heard the first's word for a commit. The step ends by a fail with the conviction for every word of the first.
+        let guilty = Voice { arbiter: 0, word: Word::Convicted(Box::new(c)) };
+        w.ticks(&[1], DEADLINE);
+        w.acts(1, Act::Enter { view: 1, words: vec![], behind: false }).unwrap();
+        let first = Some(guilty.word.clone());
+        let r = w.acts(1, Act::Prepare { view: 1, outcome: Fail, entered: vec![guilty.clone()], lock: None, first });
+        if !passes {
             assert!(why(r).contains("did not agree"));
+            continue;
         }
+        r.unwrap();
+        w.acts(1, Act::Accept { view: 1, outcome: Fail, prepared: vec![guilty.clone()] }).unwrap();
+        let words = [guilty.clone(), w.words(&[1], Place::Accept(1)).remove(0)];
+        // A commit pays nobody: the second accepted none.
+        let mut twice = w.clone();
+        assert!(twice.acts(1, Act::Accept { view: 0, outcome: Commit, prepared: vec![guilty.clone()] }).is_err());
+        assert!(why(w.pays(0, keys[0], Commit, 1, &words)).contains("arbiter 1"));
+        w.pays(0, keys[0], Fail, 1, &words).unwrap();
+        w.pays(1, keys[1], Fail, 1, &words).unwrap();
+        assert_eq!(w.has(), BACK);
     }
+}
+
+/// A line that is longer than anybody takes at once is shown in parts. A book has how far another instance was followed, and an account has it, from the slot in its terms on.
+#[test]
+fn what_an_arbiter_wrote_late_is_shown_in_parts() {
+    use Outcome::*;
+    let mut w = scene(2, 2, false);
+    let keys = w.confirmed();
+    w.commits(&[0], keys);
+    w.ticks(&[0, 0], 1);
+    // The second follows the first up to here, and on, and then takes its word from there alone.
+    let (a, vault, n) = (Box::new(w.agreed.clone()), w.arbiters[0].vault, w.arbiters[0].number());
+    let start = w.agreed.terms.instances[2].clone();
+    let cut = |w: &Scene, from: usize, to: usize| {
+        let mut l = w.arbiters[0].follow(from);
+        l.steps.truncate(to - from);
+        l
+    };
+    let mut before: Option<Reached> = None;
+    for (from, to) in [(w.since[0], n - 1), (n - 1, n)] {
+        let line = cut(&w, from, to);
+        let instance = before.as_ref().map_or(&start, |r| &r.instance).after(&line).unwrap();
+        let times = before.as_ref().map_or(0, |r| r.times + 1);
+        let key = super::book::reached_key(&w.id, &vault, times);
+        let leg = BookLeg { path: w.arbiters[1].book.path(&key), action: BookMove::Follow { agreed: a.clone(), vault, before: before.clone(), line } };
+        // From where it was not followed to there is no going on.
+        let mut skips = leg.clone();
+        let BookMove::Follow { before: b, line, .. } = &mut skips.action else { unreachable!() };
+        (*b, *line) = (None, cut(&w, n - 1, n));
+        assert!(why(w.arbiters[1].clone().write(skips)).contains("does not go on"));
+        w.arbiters[1].write(leg).unwrap();
+        before = Some(Reached { times, instance, path: w.arbiters[1].book.path(&key) });
+    }
+    w.ticks(&[0], 1);
+    w.commits(&[1], keys);
+    let reached = |w: &Scene| {
+        let r = before.clone().unwrap();
+        vec![Reached { path: w.arbiters[1].book.path(&super::book::reached_key(&w.id, &vault, r.times)), ..r }]
+    };
+    let from_there = |w: &Scene, place| Voice { arbiter: 0, word: Word::Said(Box::new(w.arbiters[0].said(n, &w.id, place))) };
+    let act = Act::Accept { view: 0, outcome: Commit, prepared: vec![from_there(&w, FIRST)] };
+    assert!(why(w.acts(1, act.clone())).contains("does not go on"), "from the terms on that is no line");
+    let mut bogus = reached(&w);
+    bogus[0].instance.table = weights(&table(70));
+    assert!(why(w.arbiters[1].clone().write(act.clone().leg(&w.agreed, &w.arbiters[1].book, bogus))).contains("followed so far"));
+    let leg = act.leg(&w.agreed, &w.arbiters[1].book, reached(&w));
+    w.arbiters[1].write(leg).unwrap();
+    w.accept(&[0], &[0, 1], 0, Commit);
+
+    // The deed's account does the same.
+    let (d, line) = (w.lanes()[0], cut(&w, w.since[0], n));
+    let there = start.after(&line).unwrap();
+    let goes = |w: &mut Scene| {
+        let leg = LaneLeg { key: d, before: LaneState::Confirmed, reached: vec![], agreed: Some(w.agreed.clone()), action: Move::Follow { vault, line: line.clone() } };
+        let to = LaneState::Confirmed.commitment(std::slice::from_ref(&there));
+        w.deed.batch(true, |net, b| net.act(b, vec![(keys[0], to, moves(0, 0), shows(move |_| Proof::Lane(Box::new(leg.clone()))))]))
+    };
+    assert!(w.deed.ledger.slot < FOLLOWS && why(goes(&mut w)).contains("before its time"));
+    w.deed.ticks(FOLLOWS);
+    goes(&mut w).unwrap();
+    // Nobody takes it for confirmed from then on.
+    assert!(why(w.clone().acts(1, Act::Commit { shown: w.shown(keys) })).contains("party 0"));
+    let words = vec![from_there(&w, Place::Accept(0)), w.words(&[1], Place::Accept(0)).remove(0)];
+    let agreed = w.agreed.clone();
+    let took = |w: &mut Scene, reached: Vec<Instance>, words: &[Voice]| {
+        let (agreed, words) = (agreed.clone(), words.to_vec());
+        let to = LaneState::Done.commitment(&reached);
+        w.deed.batch(true, |net, b| {
+            let leg = move |s: &Digest| {
+                let action = Move::Take { outcome: Commit, view: 0, words: words.clone(), signature: who(BO).sign(s).to_bytes() };
+                Proof::Lane(Box::new(LaneLeg { key: d, before: LaneState::Confirmed, reached: reached.clone(), agreed: Some(agreed.clone()), action }))
+            };
+            net.act(b, vec![(keys[0], to, moves(asset_of(&mint(DEED)), -1), shows(leg)), (at(BO), PLAIN, moves(asset_of(&mint(DEED)), 1), signed(BO))])
+        })
+    };
+    let mut other = there.clone();
+    other.table = weights(&table(70));
+    assert!(why(took(&mut w.clone(), vec![other], &words)).contains("states"));
+    // What it takes from there it takes from the terms on as well, so that nobody spoils it by following an arbiter along the other of two lines.
+    let whole = w.words(&[0, 1], Place::Accept(0));
+    took(&mut w.clone(), vec![there.clone()], &whole).unwrap();
+    took(&mut w, vec![there], &words).unwrap();
+    assert_eq!(w.deed.holds(BO, DEED), 1);
 }
 
 /// Every way in which an instance breaks its word, with who is convicted; and beside each what looks like it and convicts nobody.
 #[test]
 fn nine_ways_to_break_ones_word() {
     use AuditCase::*;
-    let w = world(true);
-    let (of, id, n) = (&w.agreed.terms.instances[2], w.id, w.from[2]);
+    let w = scene(2, 2, true);
+    let (of, id, n) = (&w.agreed.terms.instances[2], w.id, w.since[0]);
     let lane = Some((&id, DEADLINE));
     let base = {
-        let mut r = w.first.clone();
-        r.write(true, BookMove::Table { epoch: 1, table: weights(&r.tables[&1]) }).unwrap();
+        let mut r = w.arbiters[0].clone();
+        r.table(1, &table(50)).unwrap();
         r
     };
     let turn = |net: &mut Net| {
@@ -585,7 +796,7 @@ fn nine_ways_to_break_ones_word() {
     judged(&twice(&a, &c, None), PastHandover, &old);
     judged(&twice(&c, &d, None), TwoSuccessors, &old);
     // After another statement before it.
-    let mut e = w.first.clone();
+    let mut e = w.arbiters[0].clone();
     e.ticks(4);
     e.ticks(1);
     let head = e.line[e.number() - 2].named.statement;
@@ -609,13 +820,13 @@ fn nine_ways_to_break_ones_word() {
     assert!(judge(of, lane, &c70).is_err());
 
     // One statement of a state that does not follow.
-    let (commit, fail) = (Record { outcome: Outcome::Commit, slot: 0 }, Record { outcome: Outcome::Fail, slot: 0 });
+    let (commit, fail) = (Record { entry: Entry::Vote(Outcome::Commit), slot: 0 }, Record { entry: Entry::Vote(Outcome::Fail), slot: 0 });
     let mut wrote = base.clone();
     wrote.forge(&id, Some(commit));
     let altered = |net: &Net, now, gone: bool| {
         let (p, last) = (net.paths(n, &id), net.number() - 1 - n);
         let after = (!gone).then(|| p[last].clone());
-        Conviction { line: net.follow(n), fault: Fault::Altered { step: id, since: (base.number() - n) as u32, was: commit, now, paths: [p[base.number() - n].clone(), p[last - 1].clone()], after } }
+        Conviction { line: net.follow(n), fault: Fault::Altered { step: id, place: FIRST, since: (base.number() - n) as u32, was: commit, now, paths: [p[base.number() - n].clone(), p[last - 1].clone()], after } }
     };
     for later in [false, true] {
         let mut net = wrote.clone();
@@ -629,10 +840,10 @@ fn nine_ways_to_break_ones_word() {
         over.forge(&id, Some(fail));
         judged(&altered(&over, Some(fail), false), if later { StatementAgainstInheritedRecord } else { BothIncompatibleStatements }, who);
         // And its line says nothing to anybody.
-        let mut said = over.said(n, &id);
-        assert!(why(said.check(of, &id)).contains("another"));
+        let mut said = over.said(n, &id, FIRST);
+        assert!(why(said.check(of, &id, FIRST)).contains("another"));
         said.record = fail;
-        assert!(said.check(of, &id).is_err());
+        assert!(said.check(of, &id, FIRST).is_err());
         let mut gone = net.clone();
         gone.forge(&id, None);
         judged(&altered(&gone, None, false), if later { RecordLostAcrossEpoch } else { MissingRecordAtStatementDigest }, who);
@@ -652,28 +863,37 @@ fn nine_ways_to_break_ones_word() {
     // An outcome out of its time, by the deadline of its own step alone.
     let late = |net: &Net, step: Root, record| {
         let p = net.paths(n, &step);
-        Conviction { line: net.follow(n), fault: Fault::Late { step, record, before: Some(p[p.len() - 2].clone()), after: p[p.len() - 1].clone() } }
+        Conviction { line: net.follow(n), fault: Fault::Late { step, place: FIRST, record, before: Some(p[p.len() - 2].clone()), after: p[p.len() - 1].clone() } }
     };
+    // Out of the first view before the deadline.
     let mut early = base.clone();
-    early.forge(&id, Some(fail));
-    judged(&late(&early, id, fail), WrongHeightAgainstDeadline, &old);
+    let out = Record { entry: Entry::Lock(None), slot: 0 };
+    let key = place_key(&id, Place::Enter(1));
+    early.book.write(key, out.to_bytes().to_vec());
+    early.sets(false, |_| Proof::Signed { desc: VkDesc::Gate, signature: [0; 64] }).unwrap();
+    let p: Vec<Path> = early.states[n..].iter().map(|s| s.2.path(&key)).collect();
+    let leaves = |step| Conviction { line: early.follow(n), fault: Fault::Late { step, place: Place::Enter(1), record: out, before: Some(p[p.len() - 2].clone()), after: p[p.len() - 1].clone() } };
+    judged(&leaves(id), WrongHeightAgainstDeadline, &old);
+    assert!(judge(of, Some((&id, 0)), &leaves(id)).is_err(), "it is not before the deadline of 0");
     let mut slow = base.clone();
     slow.ticks(DEADLINE);
     let mut lies = slow.clone();
-    let r = Record { outcome: Outcome::Commit, slot: DEADLINE };
+    let r = Record { entry: Entry::Vote(Outcome::Commit), slot: DEADLINE };
     slow.forge(&id, Some(r));
     judged(&late(&slow, id, r), WrongHeightAgainstDeadline, &old);
     // A slot before the deadline that its batch had not.
-    let r = Record { outcome: Outcome::Commit, slot: DEADLINE - 1 };
+    let r = Record { entry: Entry::Vote(Outcome::Commit), slot: DEADLINE - 1 };
     lies.forge(&id, Some(r));
     judged(&late(&lies, id, r), WrongHeightAgainstDeadline, &old);
-    assert!(lies.said(n, &id).check(of, &id).is_err());
+    assert!(lies.said(n, &id, FIRST).check(of, &id, FIRST).is_err());
     // A safe arbiter's commit of another step, whose deadline is later, is no fault in this one.
-    let other = agree(Terms { deadline: 100, ..w.agreed.terms.clone() }).terms.id();
+    let mut terms = w.agreed.terms.clone();
+    terms.panel.arbiters[0].deadline = 100;
+    let other = agree(terms).terms.id();
     let mut honest = base.clone();
     honest.ticks(DEADLINE);
-    honest.forge(&other, Some(Record { outcome: Outcome::Commit, slot: DEADLINE }));
-    let framed = late(&honest, other, Record { outcome: Outcome::Commit, slot: DEADLINE });
+    honest.forge(&other, Some(Record { entry: Entry::Vote(Outcome::Commit), slot: DEADLINE }));
+    let framed = late(&honest, other, Record { entry: Entry::Vote(Outcome::Commit), slot: DEADLINE });
     assert!(why(judge(of, lane, &framed)).contains("another step"));
     assert!(judge(of, Some((&other, 100)), &framed).is_err() && judge(of, None, &framed).is_err());
     // In its time.
@@ -686,7 +906,7 @@ fn nine_ways_to_break_ones_word() {
     elsewhere.forge(&other, Some(fail));
     let p = elsewhere.paths(n, &other);
     let last = p.len() - 1;
-    let fault = Fault::Altered { step: other, since: last as u32 - 1, was: commit, now: Some(fail), paths: [p[last - 1].clone(), p[last - 1].clone()], after: Some(p[last].clone()) };
+    let fault = Fault::Altered { step: other, place: FIRST, since: last as u32 - 1, was: commit, now: Some(fail), paths: [p[last - 1].clone(), p[last - 1].clone()], after: Some(p[last].clone()) };
     let c = Conviction { line: elsewhere.follow(n), fault };
     assert_eq!(judge(of, None, &c).unwrap().case, BothIncompatibleStatements);
     judged(&c, BothIncompatibleStatements, &old);
@@ -695,23 +915,27 @@ fn nine_ways_to_break_ones_word() {
 /// The step's name is of everything in its terms, so nobody lowers what an instance's word takes after the payers signed; and terms that are none are refused.
 #[test]
 fn the_name_is_of_all_the_terms() {
-    let w = world(false);
+    let w = scene(2, 2, false);
     let t = &w.agreed.terms;
     let with = |f: &dyn Fn(&mut Terms)| {
         let mut t = t.clone();
         f(&mut t);
         t
     };
-    let other: [(bool, &dyn Fn(&mut Terms)); 14] = [
+    let other: [(bool, &dyn Fn(&mut Terms)); 18] = [
         (true, &|t| t.instances[2].rule = Rule { num: 3, den: 4 }),
         (true, &|t| t.passes_convicted = true),
-        (true, &|t| t.deadline += 1),
-        (true, &|t| t.arbiters.swap(0, 1)),
+        (true, &|t| t.panel.arbiters[1].deadline += 1),
+        (true, &|t| t.panel.arbiters.swap(0, 1)),
+        (true, &|t| t.panel.patience += 1),
+        (true, &|t| t.parties[1].follows += 1),
+        (false, &|t| t.panel.answers = 1),
+        (false, &|t| t.panel.answers = 3),
         (true, &|t| t.parties[0].amount += 1),
         (true, &|t| t.instances[2].table.total += 1),
         (true, &|t| t.instances[3].last.slot += 1),
         (false, &|t| t.instances[2].rule = Rule { num: 1, den: 2 }),
-        (false, &|t| t.arbiters[1] = t.arbiters[0]),
+        (false, &|t| t.panel.arbiters[1] = t.panel.arbiters[0]),
         (false, &|t| t.parties[1].vault = t.parties[0].vault),
         (false, &|t| drop(t.instances.pop())),
         (false, &|t| t.instances[2].table.total = 1),
@@ -727,6 +951,32 @@ fn the_name_is_of_all_the_terms() {
         assert_eq!(agree(u).check().is_ok(), *sound, "{i}");
     }
     assert!(Rule::TWO_THIRDS.met(67, 100) && !Rule::TWO_THIRDS.met(66, 99) && !(Rule { num: 1, den: 1 }).sound());
+}
+
+/// The bound of Lean's `price`, and that every record reads back as itself alone.
+#[test]
+fn the_numbers_of_a_panel() {
+    let panel = |m: u8, answers| Panel { arbiters: (0..m).map(|i| Arbiter { vault: [i; 32], deadline: 0 }).collect(), answers, patience: 1 };
+    for m in 1..=6u8 {
+        for l in 0..=u32::from(m) + 1 {
+            let p = panel(m, l);
+            assert_eq!(p.sound(), l <= m.into() && 2 * l > m.into(), "{m} {l}");
+            if p.sound() {
+                // Two sets of `l` always share one that is safe, and with one safe fewer they need not.
+                let sets = |k: u32| (0u32..1 << m).filter(move |s| s.count_ones() == k);
+                let agree = |safe: u32| sets(l).all(|a| sets(l).all(|b| sets(safe).all(|s| a & b & s != 0)));
+                assert!(agree(p.safe() as u32) && !agree(p.safe() as u32 - 1), "{m} {l}");
+            }
+        }
+    }
+    let p = panel(4, 3);
+    assert_eq!((1..=5).map(|v| p.first(v)).collect::<Vec<_>>(), [0, 1, 2, 3, 0]);
+    use Outcome::*;
+    let entries = [Entry::Vote(Commit), Entry::Vote(Fail), Entry::Lock(None), Entry::Lock(Some((0, Commit))), Entry::Lock(Some((7, Fail)))];
+    let bytes: std::collections::BTreeSet<_> = entries.iter().map(|e| Record { entry: *e, slot: 5 }.to_bytes()).collect();
+    assert_eq!(bytes.len(), entries.len());
+    assert!(entries.iter().all(|e| Record::from_bytes(&Record { entry: *e, slot: 5 }.to_bytes()) == Some(Record { entry: *e, slot: 5 })));
+    assert!(Record::from_bytes(&[1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]).is_none(), "a vote has no view");
 }
 
 #[test]

@@ -20,10 +20,12 @@ use super::super::Account;
 use super::super::certified::{Certified, Named, Weights};
 use super::super::evidence::Address;
 use super::super::step::settle::Opening;
-use super::super::step::{Root, wide};
-use super::book::{self, Path, Record, outcome_key, table_key, table_value};
+use super::super::step::{Root, short, wide};
+use super::book::{self, Path, Place, Record, place_key, table_key, table_value};
+use super::wire::Wire as _;
+use crate::bushel_host::digest50;
 
-/// Statements of a line, at most.
+/// Statements of a line, at most. Who has to show more of them does it in parts ([`Instance::after`]).
 pub const MOST_STEPS: usize = 1 << 12;
 
 /// More than `num / den` of the stake.
@@ -63,6 +65,20 @@ pub struct Instance {
 impl Instance {
     pub fn sound(&self) -> bool {
         self.last.instance == self.vault && self.table.sound() && self.rule.sound()
+    }
+
+    /// The same instance from the end of `line` on: its last statement there, and the stakes that certify the next. Whoever took its word from `self` takes it from there
+    /// (Lean `CrossInstanceAtomicCommit.word_goes_on`).
+    pub fn after(&self, line: &Line) -> Result<Instance, String> {
+        if line.steps.is_empty() {
+            return Err("a line without a statement".into());
+        }
+        let w = Walk::follow(self, line)?;
+        Ok(Instance { last: w.last(), table: w.next()?.1.clone(), ..self.clone() })
+    }
+
+    pub fn digest(&self) -> [u8; 32] {
+        book::bytes(&short(&digest50(b"solana-squared.instance/v1", &[&self.to_bytes()])))
     }
 }
 
@@ -194,7 +210,7 @@ impl Shown {
     }
 }
 
-/// An arbiter's record of a step: a line whose books have none up to step `since`, and from there on this one.
+/// What an arbiter has at one place of a step: a line whose books have nothing there up to step `since`, and from there on this.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Said {
     pub line: Line,
@@ -205,10 +221,18 @@ pub struct Said {
 }
 
 impl Said {
-    /// The record of `step` that the instance `of` has. A line on which it was once another, or gone, says nothing: it convicts
+    /// What an arbiter with these `books` after each step of `line` has at `place` of `step`, if it has anything.
+    pub fn of<'b>(line: Line, books: impl Iterator<Item = &'b book::Book>, step: &Root, place: Place) -> Option<Self> {
+        let key = place_key(step, place);
+        let (has, paths): (Vec<_>, Vec<_>) = books.map(|b| (b.get(&key).and_then(Record::from_bytes), b.path(&key))).unzip();
+        let since = has.iter().position(Option::is_some)?;
+        Some(Said { line, since: since as u32, record: has[since]?, paths })
+    }
+
+    /// The record at `place` of `step` that the instance `of` has. A line on which it was once another, or gone, says nothing: it convicts
     /// ([`super::audit::Fault::Altered`]).
-    pub fn check(&self, of: &Instance, step: &Root) -> Result<Record, String> {
-        let (w, key, since) = (Walk::follow(of, &self.line)?, outcome_key(step), self.since as usize);
+    pub fn check(&self, of: &Instance, step: &Root, place: Place) -> Result<Record, String> {
+        let (w, key, since) = (Walk::follow(of, &self.line)?, place_key(step, place), self.since as usize);
         if since >= self.line.steps.len() || self.paths.len() != self.line.steps.len() {
             return Err("a line without the record".into());
         }

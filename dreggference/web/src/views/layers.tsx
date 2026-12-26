@@ -110,22 +110,24 @@ function Below(p: { chain: Chain; of: Overview }) {
 // --- One swap in two networks ---
 
 type Statement = { number: string; digest: string; signers: number; stake: number; of: number };
-type SwapNote = { what: "lock" | "confirm" | "early" | "record" | "two" | "convicted" | "split" | "take"; network: 0 | 1; ms: string; who?: string; outcome?: "commit" | "fail"; refused?: string; statement?: Statement; case?: string; stake?: number; of?: number; culprits?: string[] };
+type SwapNote = { what: "lock" | "confirm" | "early" | "late" | "record" | "accept" | "two" | "convicted" | "split" | "take"; network: 0 | 1; ms: string; who?: string; outcome?: "commit" | "fail"; refused?: string; statement?: Statement; case?: string; stake?: number; of?: number; culprits?: string[] };
 type Swap = { id: string; next: "lock" | "confirm" | "decide" | "endorse" | "take" | "done"; step: string; deadline: string; log: SwapNote[]; networks: { vault: string; batches: number; stakers: [string, number][]; holds: [string, string]; locked: string | null }[] };
 type How = "both" | "walks_away" | "lies";
 
 const NETWORK = ["Ticket network", "Coin network"], THING = ["ticket", "coin"];
-const NEXT: Record<Swap["next"], string> = { lock: "Lock what each side gives", confirm: "Show each network that the other is locked", decide: "Have the first network decide", endorse: "Have the second network follow", take: "Pay out", done: "" };
+const NEXT: Record<Swap["next"], string> = { lock: "Lock what each side gives", confirm: "Show each network that the other is locked", decide: "Have each network say what it is for", endorse: "Have each accept what both are for", take: "Pay out", done: "" };
 const said_ = (n: SwapNote): [JSX.Element, JSX.Element?] => {
   const by = NETWORK[n.network]!, receipt = n.statement && <>Statement {n.statement.number} of the {by.toLowerCase()}, <Copy text={n.statement.digest} what="the statement's digest" />, signed by {n.statement.signers} stakers with all of its stake</>;
   switch (n.what) {
     case "lock": return [`${n.who} locked ${n.network ? "600 coins" : "the ticket"} under the swap's own key`, receipt];
     case "confirm": return [`${by}: confirmed, having seen both locked`, receipt];
     case "early": return ["Calling it off early was refused", "Before the deadline Bo may still lock his coins."];
-    case "record": return [n.outcome === "commit" ? `${by} recorded that the swap goes through` : `${by} recorded that the swap is off`, receipt];
+    case "late": return [`${by}: the deadline has passed and nothing was accepted`, receipt];
+    case "record": return [n.outcome === "commit" ? `${by} is for the swap` : `${by} is for calling it off`, receipt];
+    case "accept": return [n.outcome === "commit" ? `${by} accepted that the swap goes through` : `${by} accepted that the swap is off`, receipt];
     case "two": return ["All stakers of the ticket network lied", n.refused];
     case "convicted": return [`The two signatures convict ${n.culprits?.length} stakers with ${n.stake} of ${n.of} of the stake`, <>Anybody who has both statements can show it: {n.culprits?.map(k => <><Copy text={base58(k)} what="the staker" /> </>)}</>];
-    case "split": return ["The ticket network's other answer pays nobody", "The coin network says otherwise, and an account pays only when both agree."];
+    case "split": return ["Showing that the swap went through pays nobody", "The coin network accepted that it is off, and an account pays only when both accepted the same."];
     case "take": return [n.outcome === "commit" ? `${n.who} took ${n.network ? "the 600 coins" : "the ticket"}` : `${n.who} has ${n.network ? "the 600 coins" : "the ticket"} back`, receipt];
   }
 };
@@ -140,7 +142,7 @@ function Swaps(p: { chain: Chain }) {
     <Panel title="Alice's ticket for Bo's coins" note="Each visitor gets two small networks of their own, with four stakers each. They run inside this demonstration's server and settle nowhere, but every batch, signature and check in them is the one that a real network makes. A swap between two real networks needs networks whose stakers certify what they settle, and none runs yet.">
       <Show when={swap()} fallback={<div class="form">
         <Choice<How> name="What happens" value={how()} set={setHow} of={[["both", "Both keep their word"], ["walks_away", "Bo walks away"], ["lies", "One network lies"]]} />
-        <p class="fine">{how() === "both" ? "Both lock, and both are paid." : how() === "walks_away" ? "Alice locks her ticket and Bo never locks his coins. After the deadline anybody can have the swap called off, and Alice has her ticket back." : "All stakers of the ticket network sign that the swap goes through, and also that it is off."}</p>
+        <p class="fine">{how() === "both" ? "Both lock, and both are paid." : how() === "walks_away" ? "Alice locks her ticket and Bo never locks his coins. After the deadline anybody can have the swap called off, and Alice has her ticket back." : "All stakers of the ticket network sign that they are for the swap, and also that they let its deadline pass."}</p>
         <Go of={begin} name="Start" busy="Making two networks…" /></div>}>{s => <>
         <ul class="layers two" aria-label="Who has what"><For each={s().networks}>{(n, i) => <li data-is={n.locked && n.locked !== "0" ? "account" : "shell"}><h3>{NETWORK[i()]}</h3>
           <p>Alice: {some(Number(n.holds[0]), THING[i()]!)}</p><p>Bo: {some(Number(n.holds[1]), THING[i()]!)}</p>
@@ -152,7 +154,7 @@ function Swaps(p: { chain: Chain }) {
         <Log of={s().log} say={said_} />
       </>}</Show>
     </Panel>
-    <p class="fine">The two networks take turns recording the outcome, and an account pays only when both say the same. So it is enough that one of them is honest: no two accounts can be paid by different outcomes. A network that says two things has signed the proof against itself, and more than a third of its stake can be punished. The price is that both networks have to answer. This is <a href="https://github.com/emberian/dregg-winter-workshop/blob/main/panzk/lean/PanZk/Zkvm/CrossInstanceAtomicCommit.lean" target="_blank" rel="noopener">proved in Lean</a>.</p>
+    <p class="fine">Each network writes what it is for, and then that it accepts what both are for. An account pays only when both accepted the same. So it is enough that one of them is honest: no two accounts can be paid by different outcomes. A network that says two things has signed the proof against itself, and more than a third of its stake can be punished. The price is that both networks have to answer, unless one was caught. With four networks of which three decide, one may be gone, and then three have to be honest. This is <a href="https://github.com/emberian/dregg-winter-workshop/blob/main/panzk/lean/PanZk/Zkvm/CrossInstanceAtomicCommit.lean" target="_blank" rel="noopener">proved in Lean</a>.</p>
   </>;
 }
 

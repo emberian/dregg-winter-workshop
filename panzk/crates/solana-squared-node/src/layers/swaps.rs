@@ -3,7 +3,7 @@
 //!
 //! Each visitor has two networks of their own here, small ones that live in this process: a ledger, four stakers with their keys, and nothing above. Neither knows of the
 //! other. What runs is what a node runs: the ledger's program on every batch, the check of every leg by the rules of the step, a certificate of the stakers by their signatures, and what one network is
-//! shown of the other is its certified statements and nothing else. The two are each other's arbiters: the first records the outcome, and the second after it.
+//! shown of the other is its certified statements and nothing else. The two are the arbiters, and both have to answer: each writes what it is for, and then that it accepts what both are for.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Instant;
@@ -15,9 +15,9 @@ use dsig_solana_wire::keccak::HostKeccak256;
 use dsig_solana_wire::samasika::Tip;
 use ed25519_dalek::{Signer as _, SigningKey};
 use panzk_zkvm::solana_squared::atomic::audit::disagreement;
-use panzk_zkvm::solana_squared::atomic::book::{self, Book, Outcome, Record, outcome_key};
+use panzk_zkvm::solana_squared::atomic::book::{self, Book, Outcome, Place as In};
 use panzk_zkvm::solana_squared::atomic::line::{Instance, Line, Rule, Said, Shown, Sight, Step};
-use panzk_zkvm::solana_squared::atomic::{Agreed, BookLeg, BookMove, LaneKey, LaneLeg, LaneState, Move, Party, Terms, Word, agreement};
+use panzk_zkvm::solana_squared::atomic::{Act, Agreed, Arbiter, LaneKey, LaneLeg, LaneState, Move, Panel, Party, Terms, Voice, Word, agreement};
 use panzk_zkvm::solana_squared::batch::Place;
 use panzk_zkvm::solana_squared::certified::{Certified, Named, Signature, Weights};
 use panzk_zkvm::solana_squared::evidence::{Proof, StepChain, VkDesc, World};
@@ -33,8 +33,12 @@ use crate::book::{dec, why};
 type Address = [u8; 32];
 
 const PLAIN: Root = [7, 0, 0, 0];
-/// The slot of the first network's ledger from which it commits no more.
+/// The slot of each network's ledger from which it is for no commit.
 const DEADLINE: u64 = 10;
+/// How long the arbiters' first view after it lasts, in slots.
+const PATIENCE: u64 = 10;
+/// The slot from which a party's account may be followed further: after everything here.
+const FOLLOWS: u64 = 1_000;
 const TICKETS: u64 = 1;
 const COINS: u64 = 600;
 const STAKES: [u64; 4] = [40, 30, 20, 10];
@@ -169,12 +173,23 @@ impl Net {
         Ok(Shown { line: self.follow(from)?, sight: self.sight(self.line.len() - 1, key)? })
     }
 
-    fn said(&self, from: usize, step: &Root) -> Result<Said, String> {
-        let k = outcome_key(step);
-        let since = (from..self.line.len()).find(|i| self.states[*i].2.get(&k).is_some()).ok_or("it has recorded nothing")?;
-        let r = self.states[since].2.get(&k).expect("just found");
-        let record = Record { outcome: if r[0] == 1 { Outcome::Commit } else { Outcome::Fail }, slot: u64::from_le_bytes(r[1..].try_into().map_err(why)?) };
-        Ok(Said { line: self.follow(from)?, since: (since - from) as u32, record, paths: self.states[from..].iter().map(|s| s.2.path(&k)).collect() })
+    /// What it has at `place` of `step`.
+    fn said(&self, from: usize, step: &Root, place: In) -> Result<Said, String> {
+        Said::of(self.follow(from)?, self.states[from..].iter().map(|s| &s.2), step, place).ok_or_else(|| "it has written nothing there".into())
+    }
+
+    /// What it does as an arbiter, if the rules have it.
+    fn acts(&mut self, agreed: &Agreed, act: Act) -> Result<(), String> {
+        let leg = act.leg(agreed, &self.book, vec![]);
+        let (key, value) = leg.entry(&self.chain.instance(), &self.book.root(), self.ledger.slot, &BTreeMap::new())?;
+        let mut next = self.clone();
+        if !next.book.write(key, value) {
+            return Err("it has written there already".into());
+        }
+        let to = next.book.root();
+        next.batch(true, |net, b| net.act(b, vec![(book::address(), to, moves(0, 0), shows(move |_| Proof::Book(Box::new(leg.clone()))))]))?;
+        *self = next;
+        Ok(())
     }
 }
 
@@ -223,6 +238,8 @@ pub(super) struct Swap {
     /// The statement of each from which its word is taken.
     from: [usize; 2],
     keys: [Option<Root>; 2],
+    /// The view in which they decide, and for what.
+    ends: (u32, Outcome),
     log: Vec<Value>,
 }
 
@@ -230,18 +247,17 @@ impl Swap {
     fn new(seed: &[u8], how: How) -> Result<Self, String> {
         let people = [0, 1].map(|i| key(seed, b"person", i));
         let nets = [Net::new(seed, 0, &people)?, Net::new(seed, 1, &people)?];
-        let party = |i: usize, amount| Party { vault: nets[i].vault, payer: addr(&people[i]), payee: addr(&people[1 - i]), asset: asset(i), amount };
+        let party = |i: usize, amount| Party { vault: nets[i].vault, payer: addr(&people[i]), payee: addr(&people[1 - i]), asset: asset(i), amount, follows: FOLLOWS };
         let terms = Terms {
             parties: vec![party(0, TICKETS), party(1, COINS)],
-            arbiters: nets.iter().map(|n| n.vault).collect(),
-            deadline: DEADLINE,
+            panel: Panel { arbiters: nets.iter().map(|n| Arbiter { vault: n.vault, deadline: DEADLINE }).collect(), answers: 2, patience: PATIENCE },
             passes_convicted: true,
             instances: nets.iter().map(Net::instance).collect(),
         };
         let id = terms.id();
         let signatures = people.iter().map(|k| k.sign(&agreement(&id)).to_bytes()).collect();
         let from = [nets[0].line.len(), nets[1].line.len()];
-        Ok(Swap { how, at: At::Lock, people, nets, agreed: Agreed { terms, signatures }, id, from, keys: [None; 2], log: vec![] })
+        Ok(Swap { how, at: At::Lock, people, nets, agreed: Agreed { terms, signatures }, id, from, keys: [None; 2], ends: (0, Outcome::Commit), log: vec![] })
     }
 
     fn lane(&self, i: usize) -> LaneKey {
@@ -265,12 +281,12 @@ impl Swap {
         let (vk, begun, mut made) = (vk_of(&VkDesc::Lane(lane)), Instant::now(), None);
         self.nets[i].batch(true, |net, b| {
             b.register(vk).map_err(why)?;
-            let key = b.create(vk, None, LaneState::Locked.commitment(), 0).map_err(why)?;
+            let key = b.create(vk, None, LaneState::Locked.commitment(&[]), 0).map_err(why)?;
             made = Some(key);
-            let fund = LaneLeg { key: lane, before: LaneState::Locked, agreed: None, action: Move::Fund };
+            let fund = LaneLeg { key: lane, before: LaneState::Locked, reached: vec![], agreed: None, action: Move::Fund };
             net.act(b, vec![
                 (at(i), PLAIN, moves(p.asset, -(p.amount as i64)), signed(&payer)),
-                (key, LaneState::Locked.commitment(), moves(p.asset, p.amount as i64), shows(move |_| Proof::Lane(Box::new(fund.clone())))),
+                (key, LaneState::Locked.commitment(&[]), moves(p.asset, p.amount as i64), shows(move |_| Proof::Lane(Box::new(fund.clone())))),
             ])
         })?;
         self.keys[i] = made;
@@ -284,28 +300,33 @@ impl Swap {
 
     fn confirm(&mut self, i: usize, shown: Vec<Shown>) -> Result<(), String> {
         let (key, begun) = (self.keys[i].ok_or("nothing is locked")?, Instant::now());
-        let leg = LaneLeg { key: self.lane(i), before: LaneState::Locked, agreed: Some(self.agreed.clone()), action: Move::Confirm { shown } };
-        self.nets[i].batch(true, |net, b| net.act(b, vec![(key, LaneState::Confirmed.commitment(), moves(0, 0), shows(move |_| Proof::Lane(Box::new(leg.clone()))))]))?;
+        let leg = LaneLeg { key: self.lane(i), before: LaneState::Locked, reached: vec![], agreed: Some(self.agreed.clone()), action: Move::Confirm { shown } };
+        self.nets[i].batch(true, |net, b| net.act(b, vec![(key, LaneState::Confirmed.commitment(&[]), moves(0, 0), shows(move |_| Proof::Lane(Box::new(leg.clone()))))]))?;
         self.note(i, "confirm", begun, json!({}));
         Ok(())
     }
 
-    /// Network `net`, number `i`, records `outcome`.
-    fn record(&self, net: &mut Net, outcome: Outcome, shown: Vec<Shown>, words: Vec<Word>) -> Result<(), String> {
-        let action = BookMove::Decide { agreed: Box::new(self.agreed.clone()), outcome, shown, words };
-        let (k, slot) = (outcome_key(&self.id), net.ledger.slot);
-        let path = net.book.path(&k);
-        let was = net.book.clone();
-        if !net.book.write(k, Record { outcome, slot }.to_bytes().to_vec()) {
-            return Err("it has recorded an outcome of this step already".into());
-        }
-        let to = net.book.root();
-        let leg = move |_: &Digest| Proof::Book(Box::new(BookLeg { path: path.clone(), action: action.clone() }));
-        net.batch(true, |net, b| net.act(b, vec![(book::address(), to, moves(0, 0), shows(leg))])).inspect_err(|_| net.book = was)
+    /// The word of network `i` at `place`.
+    fn voice(&self, i: usize, place: In) -> Result<Voice, String> {
+        Ok(Voice { arbiter: i as u32, word: Word::Said(Box::new(self.nets[i].said(self.from[i], &self.id, place)?)) })
     }
 
-    fn word(&self, i: usize) -> Result<Word, String> {
-        Ok(Word::Said(Box::new(self.nets[i].said(self.from[i], &self.id)?)))
+    /// Network `i` does `act`, and says so on the page as `what`.
+    fn acts(&mut self, i: usize, act: Act, what: &str, more: Value) -> Result<(), String> {
+        let begun = Instant::now();
+        self.nets[i].acts(&self.agreed, act)?;
+        self.note(i, what, begun, more);
+        Ok(())
+    }
+
+    /// Both accept `outcome` in `view`, shown that both are for it.
+    fn accept(&mut self) -> Result<(), String> {
+        let (view, outcome) = self.ends;
+        let words = [self.voice(1, In::Prepare(view))?, self.voice(0, In::Prepare(view))?];
+        for (i, w) in words.into_iter().enumerate() {
+            self.acts(i, Act::Accept { view, outcome, prepared: vec![w] }, "accept", json!({ "outcome": told(outcome) }))?;
+        }
+        Ok(())
     }
 
     fn ticks(net: &mut Net, to: u64) -> Result<(), String> {
@@ -317,20 +338,20 @@ impl Swap {
     }
 
     /// The account of party `i` pays, on a commit the other party and on a fail back.
-    fn take(&mut self, i: usize, outcome: Outcome, words: Vec<Word>) -> Result<(), String> {
+    fn take(&mut self, i: usize, outcome: Outcome, view: u32, words: Vec<Voice>) -> Result<(), String> {
         let Some(key) = self.keys[i] else { return Ok(()) };
         let (p, begun, lane) = (self.agreed.terms.parties[i], Instant::now(), self.lane(i));
         let to = if outcome == Outcome::Commit { 1 - i } else { i };
         let (by, agreed) = (self.people[to].clone(), self.agreed.clone());
         let com = self.nets[i].ledger.get(&key).and_then(Account::as_vk).ok_or("nothing is locked")?.commitment;
-        let before = [LaneState::Locked, LaneState::Confirmed].into_iter().find(|s| wide(&s.commitment()) == com).ok_or("it has paid")?;
+        let before = [LaneState::Locked, LaneState::Confirmed].into_iter().find(|s| wide(&s.commitment(&[])) == com).ok_or("it has paid")?;
         let signer = by.clone();
         let leg = move |d: &Digest| {
-            let action = Move::Take { outcome, words: words.clone(), signature: signer.sign(d).to_bytes() };
-            Proof::Lane(Box::new(LaneLeg { key: lane, before, agreed: Some(agreed.clone()), action }))
+            let action = Move::Take { outcome, view, words: words.clone(), signature: signer.sign(d).to_bytes() };
+            Proof::Lane(Box::new(LaneLeg { key: lane, before, reached: vec![], agreed: Some(agreed.clone()), action }))
         };
         let n = p.amount as i64;
-        self.nets[i].batch(true, |net, b| net.act(b, vec![(key, LaneState::Done.commitment(), moves(p.asset, -n), shows(leg)), (at(to), PLAIN, moves(p.asset, n), signed(&by))]))?;
+        self.nets[i].batch(true, |net, b| net.act(b, vec![(key, LaneState::Done.commitment(&[]), moves(p.asset, -n), shows(leg)), (at(to), PLAIN, moves(p.asset, n), signed(&by))]))?;
         self.note(i, "take", begun, json!({ "who": PEOPLE[to], "outcome": told(outcome) }));
         Ok(())
     }
@@ -349,22 +370,14 @@ impl Swap {
             }
             At::Decide => self.decide()?,
             At::Endorse => {
-                let (word, begun) = (self.word(0)?, Instant::now());
-                let Word::Said(s) = &word else { unreachable!("a word") };
-                let outcome = s.record.outcome;
-                let shown = if outcome == Outcome::Commit { self.shown()? } else { vec![] };
-                let mut net = self.nets[1].clone();
-                self.record(&mut net, outcome, shown, vec![word])?;
-                self.nets[1] = net;
-                self.note(1, "record", begun, json!({ "outcome": told(outcome) }));
+                self.accept()?;
                 At::Take
             }
             At::Take => {
-                let words = [0, 1].map(|i| self.word(i)).into_iter().collect::<Result<Vec<_>, _>>()?;
-                let Word::Said(s) = &words[1] else { unreachable!("a word") };
-                let outcome = s.record.outcome;
-                self.take(0, outcome, words.clone())?;
-                self.take(1, outcome, words)?;
+                let (view, outcome) = self.ends;
+                let words = vec![self.voice(0, In::Accept(view))?, self.voice(1, In::Accept(view))?];
+                self.take(0, outcome, view, words.clone())?;
+                self.take(1, outcome, view, words)?;
                 At::Done
             }
             At::Done => return Err("this swap is over".into()),
@@ -373,48 +386,58 @@ impl Swap {
     }
 
     fn decide(&mut self) -> Result<At, String> {
-        let begun = Instant::now();
-        let mut first = self.nets[0].clone();
+        let (commit, fail) = (json!({ "outcome": "commit" }), json!({ "outcome": "fail" }));
+        let leave = || Act::Enter { view: 1, words: vec![], behind: false };
         match self.how {
             How::Both => {
-                self.record(&mut first, Outcome::Commit, self.shown()?, vec![])?;
-                self.nets[0] = first;
-                self.note(0, "record", begun, json!({ "outcome": "commit" }));
+                for i in [0, 1] {
+                    let shown = self.shown()?;
+                    self.acts(i, Act::Commit { shown }, "record", commit.clone())?;
+                }
             }
             How::WalksAway => {
                 // Nobody can call it off early.
-                let early = self.record(&mut first.clone(), Outcome::Fail, vec![], vec![]).err().ok_or("it called the step off before the deadline")?;
+                let begun = Instant::now();
+                let early = self.nets[0].clone().acts(&self.agreed, leave()).err().ok_or("it called the step off before the deadline")?;
                 self.note(0, "early", begun, json!({ "refused": early }));
-                Self::ticks(&mut first, DEADLINE)?;
-                self.record(&mut first, Outcome::Fail, vec![], vec![])?;
-                self.nets[0] = first;
-                self.note(0, "record", begun, json!({ "outcome": "fail" }));
+                for i in [0, 1] {
+                    Self::ticks(&mut self.nets[i], DEADLINE)?;
+                    self.acts(i, leave(), "late", json!({}))?;
+                }
+                for i in [0, 1] {
+                    let first = if i == 0 { None } else { Some(self.voice(0, In::Prepare(1))?.word) };
+                    let act = Act::Prepare { view: 1, outcome: Outcome::Fail, entered: vec![self.voice(1 - i, In::Enter(1))?], lock: None, first };
+                    self.acts(i, act, "record", fail.clone())?;
+                }
+                self.ends = (1, Outcome::Fail);
             }
             How::Lies => {
-                // Two histories of the first network, each certified by all of its stakers, and each good by itself.
-                let mut other = first.clone();
-                self.record(&mut first, Outcome::Commit, self.shown()?, vec![])?;
+                // Two histories of the first network, each certified by all of its stakers, and each good by itself: in one it is for the swap, and in the other it let the deadline pass.
+                let begun = Instant::now();
+                let mut other = self.nets[0].clone();
                 Self::ticks(&mut other, DEADLINE)?;
-                self.record(&mut other, Outcome::Fail, vec![], vec![])?;
-                let (x, y) = (first.said(self.from[0], &self.id)?, other.said(self.from[0], &self.id)?);
-                self.note(0, "two", begun, json!({ "refused": "Its stakers signed a commit in one history and a fail in another." }));
+                other.acts(&self.agreed, leave())?;
+                let shown = self.shown()?;
+                self.nets[0].acts(&self.agreed, Act::Commit { shown })?;
+                self.note(0, "two", begun, json!({ "refused": "Its stakers signed that they are for the swap in one history, and that they let its deadline pass in another." }));
                 let begun = Instant::now();
-                let (conviction, v) = disagreement(&self.agreed.terms.instances[0], &self.id, &x, &y)?;
+                let (conviction, v) = disagreement(&self.agreed.terms.instances[0], &self.nets[0].follow(self.from[0])?, &other.follow(self.from[0])?)?;
                 let guilty: BTreeSet<Address> = v.culprits.clone();
-                self.nets[0] = first;
                 self.note(0, "convicted", begun, json!({ "refused": "", "case": format!("{:?}", v.case), "stake": v.stake, "of": v.total, "culprits": guilty.iter().map(|k| hex32(*k)).collect::<Vec<_>>() }));
-                // Bo's network heard the fail. The conviction stands in the place of the first one's word for whoever heard the other.
-                let mut second = self.nets[1].clone();
+                // Bo's network heard the second history. The conviction stands in the place of the first one's word from now on, for whoever heard which.
+                let convicted = Voice { arbiter: 0, word: Word::Convicted(Box::new(conviction)) };
+                Self::ticks(&mut self.nets[1], DEADLINE)?;
+                self.acts(1, leave(), "late", json!({}))?;
+                let act = Act::Prepare { view: 1, outcome: Outcome::Fail, entered: vec![convicted.clone()], lock: None, first: Some(convicted.word.clone()) };
+                self.acts(1, act, "record", fail.clone())?;
+                self.acts(1, Act::Accept { view: 1, outcome: Outcome::Fail, prepared: vec![convicted.clone()] }, "accept", fail)?;
+                let words = vec![convicted, self.voice(1, In::Accept(1))?];
+                // A commit pays nobody, whoever shows it.
                 let begun = Instant::now();
-                self.record(&mut second, Outcome::Fail, vec![], vec![Word::Convicted(Box::new(conviction.clone()))])?;
-                self.nets[1] = second;
-                self.note(1, "record", begun, json!({ "outcome": "fail" }));
-                let words = vec![Word::Convicted(Box::new(conviction)), self.word(1)?];
-                // The commit pays nobody, whoever shows it.
-                let split = self.clone().take(0, Outcome::Commit, vec![Word::Said(Box::new(x)), words[1].clone()]).err().ok_or("two accounts paid by two outcomes")?;
+                let split = self.clone().take(0, Outcome::Commit, 1, words.clone()).err().ok_or("two accounts paid by two outcomes")?;
                 self.note(0, "split", begun, json!({ "refused": split }));
-                self.take(0, Outcome::Fail, words.clone())?;
-                self.take(1, Outcome::Fail, words)?;
+                self.take(0, Outcome::Fail, 1, words.clone())?;
+                self.take(1, Outcome::Fail, 1, words)?;
                 return Ok(At::Done);
             }
         }

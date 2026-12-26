@@ -33,7 +33,7 @@ fn a_party_locks_through_the_node() {
     let mut t = two(dir.path());
     let alice = SigningKey::from_bytes(&[5; 32]);
     let lane = LaneKey { step: [4, 3, 2, 1], party: 0 };
-    let locked = LaneState::Locked.commitment();
+    let locked = LaneState::Locked.commitment(&[]);
     let (from, first) = make(vk_of(&VkDesc::Signer(alice.verifying_key().to_bytes())), PLAIN);
     let (to, second) = make(vk_of(&VkDesc::Lane(lane)), locked);
     assert_eq!(ok(&t.batch(&[], vec![first, second], &[])), [true, true]);
@@ -43,7 +43,7 @@ fn a_party_locks_through_the_node() {
         let claim = Claim::Leg { tx, key: from, commitment: PLAIN, moves: Moves::lamports(-n), before: PLAIN, vk: vk_of(&VkDesc::Signer(alice.verifying_key().to_bytes())), nonce, slot };
         let signature_hex = hex::encode(alice.sign(&wide(&claim.digest(&t.member.inst).unwrap())).to_bytes());
         let signed = AcrossProof::Signed { signer_pubkey_hex: hex::encode(alice.verifying_key().to_bytes()), signature_hex };
-        let fund = LaneLeg { key: lane, before: LaneState::Locked, agreed: None, action: Move::Fund };
+        let fund = LaneLeg { key: lane, before: LaneState::Locked, reached: vec![], agreed: None, action: Move::Fund };
         let leg = |account, commitment, lamports, shown| AcrossLeg { account, commitment, lamports, asset: NATIVE, amount: 0, shown };
         MempoolAction::AcrossInstances { salt, legs: vec![leg(from, PLAIN, -n, signed), leg(to, locked, n, AcrossProof::Lane(hex::encode(fund.to_bytes())))], fee: 0 }
     };

@@ -125,25 +125,80 @@ pub enum Outcome {
     Fail,
 }
 
-/// An arbiter's outcome of a step, and the slot of its ledger in which it was written.
+/// Where an arbiter writes of a step (Lean `ArbiterPanel.Place`), by the view. Each is written once.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Place {
+    /// That it left every view below. From 1 on.
+    Enter(u32),
+    /// The outcome it is for.
+    Prepare(u32),
+    /// The outcome that enough arbiters prepared there.
+    Accept(u32),
+}
+
+/// The outcome an arbiter accepted last, and the view in which it did.
+pub type Lock = Option<(u32, Outcome)>;
+
+/// What it writes there: at [`Place::Enter`] its lock, and an outcome elsewhere.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Entry {
+    Lock(Lock),
+    Vote(Outcome),
+}
+
+/// An entry, and the slot of the arbiter's ledger in which it was written.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Record {
-    pub outcome: Outcome,
+    pub entry: Entry,
     pub slot: u64,
 }
 
+pub const RECORD_BYTES: usize = 13;
+
 impl Record {
-    pub fn to_bytes(&self) -> [u8; 9] {
-        let mut b = [0; 9];
-        b[0] = if self.outcome == Outcome::Commit { 1 } else { 2 };
-        b[1..].copy_from_slice(&self.slot.to_le_bytes());
+    pub fn to_bytes(&self) -> [u8; RECORD_BYTES] {
+        let of = |o: Outcome| if o == Outcome::Commit { 1 } else { 2 };
+        let (kind, view) = match self.entry {
+            Entry::Vote(o) => (of(o), 0),
+            Entry::Lock(None) => (3, 0),
+            Entry::Lock(Some((v, o))) => (3 + of(o), v),
+        };
+        let mut b = [0; RECORD_BYTES];
+        b[0] = kind;
+        b[1..5].copy_from_slice(&view.to_le_bytes());
+        b[5..].copy_from_slice(&self.slot.to_le_bytes());
         b
+    }
+
+    pub fn from_bytes(b: &[u8]) -> Option<Self> {
+        let b: &[u8; RECORD_BYTES] = b.try_into().ok()?;
+        let view = u32::from_le_bytes(b[1..5].try_into().ok()?);
+        let entry = match b[0] {
+            1 => Entry::Vote(Outcome::Commit),
+            2 => Entry::Vote(Outcome::Fail),
+            3 => Entry::Lock(None),
+            4 => Entry::Lock(Some((view, Outcome::Commit))),
+            5 => Entry::Lock(Some((view, Outcome::Fail))),
+            _ => return None,
+        };
+        let r = Record { entry, slot: u64::from_le_bytes(b[5..].try_into().ok()?) };
+        (r.to_bytes() == *b).then_some(r)
     }
 }
 
-/// Where the outcome of the step named `step` is.
-pub fn outcome_key(step: &Root) -> Root {
-    short(&digest50(b"solana-squared.book-outcome/v1", &[&bytes(step)]))
+/// Where the entry at `place` of the step named `step` is.
+pub fn place_key(step: &Root, place: Place) -> Root {
+    let (kind, view) = match place {
+        Place::Enter(v) => (0u8, v),
+        Place::Prepare(v) => (1, v),
+        Place::Accept(v) => (2, v),
+    };
+    short(&digest50(b"solana-squared.book-place/v1", &[&bytes(step), &[kind], &view.to_le_bytes()]))
+}
+
+/// Where it is written how far the instance with `vault` was followed for `step`, the `n`-th time ([`super::BookMove::Follow`]).
+pub fn reached_key(step: &Root, vault: &[u8; 32], n: u32) -> Root {
+    short(&digest50(b"solana-squared.book-reached/v1", &[&bytes(step), vault, &n.to_le_bytes()]))
 }
 
 /// Where the table of stakes of `epoch` is, by which the instance's statements are certified.

@@ -408,18 +408,22 @@ that seed is on the member's disk, so whoever takes the disk before then can ope
 
 ### One step across instances
 
-Two instances that know nothing of each other do one step together, or neither does it (`solana_squared/atomic.rs`, Lean `CrossInstanceAtomicCommit`): Alice's deed in one for Bo's money in another.
-Each moves what it gives into an account under the step's key, and confirms it when shown that the others' are there. A chain of arbiters, which are instances too, records the outcome one
-after another in their books: the first a commit before the deadline or a fail from it on, each other what all before it said. An account pays when shown one outcome of every arbiter.
+Two instances that know nothing of each other do one step together, or neither does it (`solana_squared/atomic.rs`, Lean `CrossInstanceAtomicCommit`, `ArbiterPanel`): Alice's deed in one for Bo's money in another.
+Each moves what it gives into an account under the step's key, and confirms it when shown that the others' are there. A panel of `m` arbiters, which are instances too, decides, and `l` of them are enough. Each writes in its
+book that it is for a commit, before its deadline, and then that it accepts it, shown `l` that are for it. An account pays when shown `l` that accepted one outcome. From the deadline on the arbiters go
+through views, in each of which another of them speaks first, for what one of `l` accepted last, or for a fail.
 
-* **One safe arbiter is enough** (`atomic`), whatever the others do and whoever has their stake by then. The price is that each has to answer (`price`).
+* **Two accounts pay by one outcome** if `2 (m - l) + 1` arbiters are on the rules (`atomic`), whatever the others do; no fewer do (`price`). Where all have to answer, one is enough.
+* **Up to `m - l` that are gone hold up nobody**: from every state the others can end the step (`panel_never_deadlocks`). With `l = m` one that is gone locks everybody's money for good.
 * What is shown is an instance's own certified statements, one after another from the one that the parties signed, and accounts in the states they are of. When the stakes change on the way, the
-  next table is in the book of the statement that ended the last one's term.
-* **An arbiter that says two things** is convicted by two signatures of one number for each of more than a third of its stake (`disagreement_convicts`): `STAKER_SLASH` takes those bonds. Where the parties agreed
-  so, the conviction does for its word and nobody waits for it. The other ways to break one's word (`audit::AuditCase`) convict too, but L1 has no call for their evidence yet.
+  next table is in the book of the statement that ended the last one's term. More than 4,096 statements are shown in parts (`Follow`).
+* **An arbiter that says two things** is convicted by two signatures of one number for each of more than a third of its stake (`forks_convict`): `STAKER_SLASH` takes those bonds. Where the parties agreed
+  so, the conviction does for its word and nobody waits for it, also with `l = m`. The other ways to break one's word (`audit::AuditCase`) convict too, but L1 has no call for their evidence yet.
+* **Stakers who are gone.** A staker signs statements with one key and keeps it, so this rests on the stake of a table staying on the rules after its term. `ClosedEpochCrossRoot.closed_epochs_are_sound` is what would do
+  instead: the end of a term signed by a key of its own, with every other key of the term lost before.
 * A node takes these legs as `AcrossInstances` and gives a certified account by `GET /light/certified/<number>/<account>`. A table of stakes that a batch writes in the book is in its public part, and
   a member votes for it only as it sees that table on L1. Nobody but the parties drives a step on: there is no command for it.
-* For vaults that settle by certificate. L1 does not check these legs.
+* For vaults that settle by certificate. L1 does not check these legs, and no proof does yet: a vault that names a step ledger does not settle a batch with one (section 6). Two accounts of one ledger need no arbiter: one transaction has a leg of each.
 
 **The numbers of the slot lottery** (Lean `Samasika/Parameters.lean`, with the argument). A slot in forty has a winner when all stake draws; a sub-window is `2^14` slots, a window ten of them, an epoch 63,
 and the seed is gathered in the first 42. They are made for a block that reaches every producer within four slots, its proof made and checked: then the inequalities that Theorem 2 of Ouroboros Samasika
