@@ -2,13 +2,16 @@
 import SolanaLift.LastProof.PathMerge
 import SolanaLift.LastProof.StepsLoops
 import Dsig.Tactics.StdAxioms
+import Dsig.Tooth
+import Init.Data.Nat.PowMod
 
 /-!
 # `SolanaLift.LastProof.QueryArith` — what the rows of a round are combined to and where they lie
 
 The functions `queriesF` calls on a row, each read over every run that goes on:
 
-* `rootPowerF_spec`: `r0` is `rootPowN` of the place, the root of order `2^D` from the program's table to the power of the place.
+* `rootPowerF_product` gives the product of the selected memory words.
+* `rootPowerF_spec` gives the modular power and exact order when `LoadedRoots` holds.
 * `dotExtF_spec`: the sum of the products of `N` pairs of elements, at `d`.
 * `dotBaseF_spec`: `Σ_b w_b · T_b` for the words `w_b` of the row, each found below `p`, and the elements `T_b` of the table.
 * `hornerBaseF_spec`: `Σ_j c_j y^j` for the `N` coefficients at `r2` and the word `y`.
@@ -118,9 +121,8 @@ theorem powStep_lt (M : Bytes) (D x : Nat) : ∀ j, (List.range j).foldl (powSte
     · exact Nat.mod_lt _ (by decide)
     · exact powStep_lt M D x j
 
-/-- **`rootPowerF`**: `r0` is `w^x`, `w` the root of order `2^D` read from the program's table of roots, bit by bit (`rootPowN`); no
-byte changes. -/
-theorem rootPowerF_spec {fs : List Code} {D' n : Nat} {s t : St} (h : Exec fs D' rootPowerF s n t) {x D : Nat}
+/-- The low-level product of selected words for any table of base-field elements. -/
+theorem rootPowerF_product {fs : List Code} {D' n : Nat} {s t : St} (h : Exec fs D' rootPowerF s n t) {x D : Nat}
     (h1 : s.reg 1 = adr x) (h2 : s.reg 2 = adr D) (hx : x < 2 ^ D) (hD : 1 ≤ D) (hD' : D ≤ 27)
     (hroot : ∀ j, j ≤ 27 → (get64 s.mem.byte (adr (8 * j))).toNat < prime) :
     t.reg 0 = adr (rootPowN s.mem.byte D x) ∧ t.mem = s.mem := by
@@ -218,7 +220,95 @@ theorem rootPowerF_spec {fs : List Code} {D' n : Nat} {s t : St} (h : Exec fs D'
     rw [Nat.testBit_lt_two_pow (Nat.lt_of_lt_of_le hxl (Nat.pow_le_pow_right (by decide) (by omega)))]
     rfl
 
-#assert_std_axioms rootPowerF_spec horner_step scale_words
+/-- The mathematical words of the root table, with a kernel-reducible
+square-and-multiply implementation of both modular exponentiations. -/
+def rootWord (j : Nat) : Nat :=
+  Nat.powMod (Nat.powMod 31 15 prime) (2 ^ (27 - j)) prime
+
+/-- What loading the 28 little-endian words at address zero must establish.
+A check that each word fits in the base field does not identify the table. -/
+def LoadedRoots (M : Bytes) : Prop :=
+  ∀ j, j ≤ 27 → (get64 M (adr (8 * j))).toNat = rootWord j
+
+theorem rootWord_lt (j : Nat) : rootWord j < prime := by
+  rw [rootWord, Nat.powMod_def]
+  exact Nat.mod_lt _ (by decide)
+
+/-- Word `D - j` is the power selected by bit `j` of the exponent. -/
+theorem rootWord_bit {D j : Nat} (hD : D ≤ 27) (hj : j ≤ D) :
+    rootWord D ^ (2 ^ j) % prime = rootWord (D - j) := by
+  simp only [rootWord, Nat.powMod_def]
+  rw [← Nat.pow_mod, ← Nat.pow_mul, ← Nat.pow_add, show 27 - D + j = 27 - (D - j) by omega]
+
+private theorem rootWord_zero : rootWord 0 = 1 := by decide +kernel
+private theorem rootWord_one : rootWord 1 ≠ 1 := by decide +kernel
+
+/-- Exact order, including exclusion of every nonmultiple of the order. -/
+theorem rootWord_order (D : Nat) (hD : D ≤ 27) (n : Nat) :
+    rootWord D ^ n % prime = 1 ↔ 2 ^ D ∣ n := by
+  constructor
+  · induction D generalizing n with
+    | zero => intro _; rw [Nat.pow_zero]; exact Nat.one_dvd n
+    | succ D ih =>
+      intro hn
+      have hs : rootWord (D + 1) ^ 2 % prime = rootWord D := rootWord_bit (j := 1) hD (by omega)
+      have hd : 2 ^ D ∣ n := by
+        apply (ih (by omega) n)
+        rw [← hs, ← Nat.pow_mod, ← Nat.pow_mul, Nat.mul_comm 2, Nat.pow_mul, Nat.pow_mod, hn]
+        rfl
+      obtain ⟨k, rfl⟩ := hd
+      rw [Nat.pow_mul, Nat.pow_mod, rootWord_bit hD (by omega), show D + 1 - D = 1 by omega] at hn
+      have hk : k % 2 = 0 := by
+        refine Classical.byContradiction fun hk => ?_
+        have hs' : rootWord 1 ^ 2 % prime = 1 :=
+          (rootWord_bit (D := 1) (j := 1) (by decide) (by decide)).trans rootWord_zero
+        rw [show k = 2 * (k / 2) + 1 by omega, Nat.pow_succ, Nat.pow_mul, Nat.mul_mod,
+          Nat.pow_mod (rootWord 1 ^ 2), hs', Nat.one_pow, Nat.mod_eq_of_lt (by decide : 1 < prime), Nat.mod_eq_of_lt (rootWord_lt 1),
+          Nat.one_mul, Nat.mod_eq_of_lt (rootWord_lt 1)] at hn
+        exact rootWord_one hn
+      exact ⟨k / 2, by rw [Nat.pow_succ, Nat.mul_assoc, show 2 * (k / 2) = k by omega]⟩
+  · rintro ⟨k, rfl⟩
+    rw [Nat.pow_mul, Nat.pow_mod, rootWord_bit hD (Nat.le_refl D), Nat.sub_self,
+      rootWord_zero, Nat.one_pow]
+    rfl
+
+theorem rootPowN_power {M : Bytes} (h : LoadedRoots M) {D x : Nat}
+    (hD : D ≤ 27) (hx : x < 2 ^ D) : rootPowN M D x = rootWord D ^ x % prime := by
+  have calcBits (j : Nat) (hj : j ≤ D) :
+      (List.range j).foldl (powStep M D x) 1 = rootWord D ^ (x % 2 ^ j) % prime := by
+    induction j with
+    | zero =>
+      rw [Nat.pow_zero, Nat.mod_one, Nat.pow_zero]
+      rfl
+    | succ j ih =>
+      rw [List.range_succ, List.foldl_append, List.foldl_cons, List.foldl_nil, ih (by omega)]
+      unfold powStep
+      rw [Nat.testBit_eq_decide_div_mod_eq, h _ (by omega), ← rootWord_bit hD (by omega), Nat.mod_pow_succ]
+      by_cases b : x / 2 ^ j % 2 = 1
+      · rw [b, ite_eq_left (by decide), Nat.mul_one, Nat.pow_add, Nat.mod_mul_mod, Nat.mul_mod_mod]
+      · rw [show x / 2 ^ j % 2 = 0 by omega, ite_eq_right (by decide), Nat.mul_zero, Nat.add_zero]
+  rw [rootPowN_eq, calcBits D (Nat.le_refl D), Nat.mod_eq_of_lt hx]
+
+/-- With the root table loaded, the returned word is the promised modular
+power and its base has exact order `2^D`. The function preserves memory. -/
+theorem rootPowerF_spec {fs : List Code} {D' n : Nat} {s t : St} (h : Exec fs D' rootPowerF s n t) {x D : Nat}
+    (h1 : s.reg 1 = adr x) (h2 : s.reg 2 = adr D) (hx : x < 2 ^ D) (hD : 1 ≤ D) (hD' : D ≤ 27)
+    (hroot : LoadedRoots s.mem.byte) :
+    t.reg 0 = adr (rootWord D ^ x % prime) ∧ t.mem = s.mem ∧
+      ∀ n, rootWord D ^ n % prime = 1 ↔ 2 ^ D ∣ n := by
+  obtain ⟨ret, mem⟩ := rootPowerF_product h h1 h2 hx hD hD'
+    (fun j hj => by rw [hroot j hj]; exact rootWord_lt j)
+  exact ⟨ret.trans (congrArg adr (rootPowN_power hroot hD' hx)), mem, rootWord_order D hD'⟩
+
+/-- All-zero read-only data passes the old range check but cannot be a root table. -/
+#tooth tooth_zero_roots :
+    (∀ j, j ≤ 27 → (get64 (fun _ => 0) (adr (8 * j))).toNat < prime) ∧
+    ¬ LoadedRoots (fun _ => 0) := by
+  refine ⟨(fun _ _ => by simp only [get64]; decide), fun h => ?_⟩
+  have bad : 0 = 1 := (h 0 (by decide)).trans rootWord_zero
+  contradiction
+
+#assert_std_axioms rootPowerF_product rootPowerF_spec rootWord_order rootPowN_power tooth_zero_roots horner_step scale_words
 
 /-! ## `dotExtF` -/
 

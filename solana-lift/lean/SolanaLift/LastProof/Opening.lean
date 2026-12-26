@@ -2,6 +2,7 @@
 import Dsig.LastProof.Opens
 import SolanaLift.LastProof.Plan
 import Dsig.ConcreteSecurity.Whir
+import Dsig.Tooth
 
 /-!
 # `SolanaLift.LastProof.Opening` — the last proof's opening as an oracle protocol, and what is assumed of it
@@ -41,9 +42,9 @@ claim true of a table the word is close to, or drew a bad coin, or the trees had
 **What is proved.**
 * `query_term`: where a word agrees with no close table on more than the Johnson fraction of places, the query coins that
   pass the proof of work and land every place in the agreement are at most `2^-128` of all, from `queriesOk` alone.
-* `fold_term`, `sep_term`: the fold and the separation bounds the hypothesis names are at most `2^-128` of `|E| = p^6`, from
-  `foldOk` and `separateOk`; `plans_terms`: every round of every plan has such an `m`.
-* `opened_of_opening`: with the hypothesis and an accepted opening of the combined claim `combine γ (valuesH …)` with the
+* `plans_terms` supplies one list parameter for all three checks in each supported round.
+  `plans_phase_counts` applies these checks to the actual counts allowed by `PhaseBound`.
+* `opened_of_opening`: with the hypothesis and an oracle-accepted opening of the combined claim `combine γ (valuesH …)` with the
   weight `weightH`, `AcceptsH`'s `opened` holds of a close table, or a bad coin was drawn, or there was a collision.
 
 **What is assumed, and why.** The fold and separation bounds are Reed–Solomon list and correlated-agreement statements on
@@ -281,13 +282,13 @@ theorem query_term (D e m t g a : Nat) (good : Nat → Bool) (hm : 1 ≤ m) (hg 
 
 open SolanaLift.LastProof in
 /-- The fold term is at most `2^-128` of `|E| = p^6`, by `foldOk`. -/
-theorem fold_term (D e m : Nat) (h : foldOk D e m = true) :
+theorem fold_bound_of_foldOk (D e m : Nat) (h : foldOk D e m = true) :
     2 ^ 128 * (2 ^ D * (2 * m + 1) ^ 3 * 2 ^ e + 9 * m * 2 ^ e) ≤ 3 * prime ^ 6 := by
   simpa [foldOk] using h
 
 open SolanaLift.LastProof in
 /-- The separation terms, together, are at most `2^-128` of `|E|`, by `separateOk`. -/
-theorem sep_term (dim e m t : Nat) (h : separateOk dim e m t = true) :
+theorem separation_bound_of_separateOk (dim e m t : Nat) (h : separateOk dim e m t = true) :
     2 ^ 128 * ((m * 2 ^ e) ^ 2 * 2 ^ dim + m * 2 ^ e * (t + 2)) ≤ prime ^ 6 := by
   simpa [separateOk] using h
 
@@ -306,6 +307,29 @@ theorem plans_terms (p : Plan) (hp : p ∈ plans) (i : Nat) (hi : i < p.rounds.l
   obtain ⟨_, j, hj, h⟩ := hr
   exact ⟨j + 3, by omega, h.1.1, h.1.2, h.2⟩
 
+/-- A single list parameter for the query test, the number of bad fold coins
+and the *sum* of the bad out-of-domain and batching coin counts. The two
+predicates may depend on different transcript prefixes. -/
+theorem plans_phase_counts {E : Type} (p : Plan) (hp : p ∈ plans) (i : Nat)
+    (hi : i < p.rounds.length) (S : List E) :
+    ∃ m, 3 ≤ m ∧ queriesOk (roundE p i) m (p.rounds[i]!).t p.grind = true ∧
+      ∀ ms : Nat → Nat, ms i = m →
+        (∀ j bad, PhaseBound p S ms (.fold i j) bad →
+          2 ^ 128 * ((coinsOf p S (.fold i j)).countP bad) ≤ prime ^ 6) ∧
+        (∀ ood gam, PhaseBound p S ms (.ood i) ood → PhaseBound p S ms (.gam i) gam →
+          2 ^ 128 * ((coinsOf p S (.ood i)).countP ood + (coinsOf p S (.gam i)).countP gam) ≤ prime ^ 6) := by
+  obtain ⟨m, hm, hq, hf, hs⟩ := plans_terms p hp i hi
+  refine ⟨m, hm, hq, fun ms he => ⟨?_, ?_⟩⟩
+  · intro j bad hb
+    have h := fold_bound_of_foldOk _ (roundE p i) _ hf
+    simp only [PhaseBound, he] at hb
+    have := Nat.le_trans (Nat.mul_le_mul_left (2 ^ 128) hb) h
+    omega
+  · intro ood gam ho hg
+    have h := separation_bound_of_separateOk _ (roundE p i) _ _ hs
+    simp only [PhaseBound, he] at ho hg
+    exact Nat.le_trans (Nat.mul_le_mul_left _ (Nat.add_le_add ho hg)) h
+
 /-! ## What the opening gives `AcceptsH` -/
 
 section Use
@@ -313,9 +337,10 @@ section Use
 variable {E : Type} [LawfulIntegralDomain E] [DecidableEq E]
 
 open SolanaLift.LastProof in
-/-- **The opening proves what `AcceptsH` takes as true of the table.** Under `OpeningSound`, an opening of the combined claim
-(`combine γ (valuesH …)`) with the weight `weightH` that the program accepts proves `AcceptsH`'s `opened` of a table close
-to the first word, or drew a bad coin, or the trees had a collision. -/
+/-- Oracle acceptance for this first word, weight and combined claim gives
+`AcceptsH`'s `opened` of a close table, a bad coin on that same transcript or
+a collision. A machine application must first identify the word and decode
+an accepting transcript from the verifier input. -/
 theorem opened_of_opening (p : Plan) (S : List E) (root : Nat → E) (ms : Nat → Nat) (collision : Prop)
     (H : OpeningSound p S root ms collision) {k nch : Nat} {pub : Nat → Limbs} {cols : Option (Nat × Nat)} {c : CoinsH E}
     (sent : SentH E) (hf : Fits k nch cols c) (hn : p.n = 11 + k) (f0 : Nat → List E) :
@@ -336,9 +361,24 @@ theorem opened_of_opening (p : Plan) (S : List E) (root : Nat → E) (ms : Nat �
       exact hw.symm
     · exact .inr hbad
 
+/-- Appending even one message and coin to an accepted transcript fails. -/
+#tooth tooth_extra_phase : ∀ {p : Plan} {root : Nat → E} {f0 : Nat → List E} {W : Nat → E}
+    {v : E} {tr : List (Msg E × Coin E)}, accepts p root f0 W v tr = true →
+    ∀ x, accepts p root f0 W v (tr ++ [x]) ≠ true := by
+  intro p root f0 W v tr good x extra
+  have length (xs : List (Msg E × Coin E)) (h : accepts p root f0 W v xs = true) :
+      xs.length = (phases p).length := by
+    simp only [accepts, Bool.and_eq_true, decide_eq_true_eq] at h
+    exact h.1.1.2
+  have l := length _ good
+  have l' := length _ extra
+  rw [List.length_append, l, List.length_singleton] at l'
+  omega
+
 end Use
 
 end SolanaLift.LastProof.Opening
 
-#assert_std_axioms SolanaLift.LastProof.Opening.query_term SolanaLift.LastProof.Opening.fold_term
-  SolanaLift.LastProof.Opening.sep_term SolanaLift.LastProof.Opening.plans_terms SolanaLift.LastProof.Opening.opened_of_opening
+#assert_std_axioms SolanaLift.LastProof.Opening.query_term SolanaLift.LastProof.Opening.fold_bound_of_foldOk
+  SolanaLift.LastProof.Opening.separation_bound_of_separateOk SolanaLift.LastProof.Opening.plans_terms SolanaLift.LastProof.Opening.opened_of_opening
+  SolanaLift.LastProof.Opening.plans_phase_counts SolanaLift.LastProof.Opening.tooth_extra_phase

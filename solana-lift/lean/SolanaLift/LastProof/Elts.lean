@@ -327,21 +327,42 @@ theorem Laid.head {R : Reg → UInt64} {o : COp} {L : List COp} {As Ws : List UI
     fun o' ho => h.regs o' (by rw [List.mem_singleton.mp ho]; exact List.mem_cons_self),
     fun o' ho => h.prod o' (by rw [List.mem_singleton.mp ho]; exact List.mem_cons_self)⟩
 
-/-- **Calls one after another are the fold of their updates.** -/
+/-- The folded map describes every initially known address and every destination,
+including fresh destinations overwritten by a later call. -/
 theorem calls_fold {fs : List Code} (F : HasField fs) {D : Nat} (R : Reg → UInt64) (As Ws : List UInt64) (s : St) :
     ∀ (L : List COp) (Kn : UInt64 → Prop) (M : UInt64 → Ext) {t u : St} {n : Nat}, Laid R L As Ws → KnownOk R L Kn →
       CInv R As Ws s Kn M t → Exec fs D (.all (L.map COp.code)) t n u →
-      ∃ Kn', (∀ A, Kn A → Kn' A) ∧ CInv R As Ws s Kn' (L.foldl (fun M o => o.apply R M) M) u
+      ∃ Kn', (∀ A, Kn A → Kn' A) ∧ (∀ o ∈ L, Kn' (place R o.d)) ∧
+        CInv R As Ws s Kn' (L.foldl (fun M o => o.apply R M) M) u
   | [], Kn, M, t, u, n, _, _, I, h => by
     obtain ⟨-, rfl⟩ := exec_ops h (fun k e => by cases e)
-    exact ⟨Kn, fun _ h => h, I⟩
-  | [o], Kn, M, t, u, n, lay, kn, I, h => ⟨_, fun _ h => .inl h, one_call F R As Ws s o lay Kn kn.1 M I h⟩
+    exact ⟨Kn, fun _ h => h, (fun _ ho => by cases ho), I⟩
+  | [o], Kn, M, t, u, n, lay, kn, I, h => by
+    refine ⟨fun A => Kn A ∨ A = place R o.d, fun _ h => .inl h, ?_, one_call F R As Ws s o lay Kn kn.1 M I h⟩
+    intro a ha
+    rw [List.mem_singleton.mp ha]
+    exact .inr rfl
   | o :: o' :: L, Kn, M, t, u, n, lay, kn, I, h => by
     obtain ⟨w, n1, n2, hw, hrest, -⟩ := exec_seq h
     have I' := one_call F R As Ws s o lay.head Kn kn.1 M I hw
-    obtain ⟨Kn', hK, I''⟩ := calls_fold F R As Ws s (o' :: L) _ (o.apply R M) lay.tail kn.2 I' hrest
-    exact ⟨Kn', fun A hA => hK A (.inl hA), I''⟩
+    obtain ⟨Kn', hK, hD, I''⟩ := calls_fold F R As Ws s (o' :: L) _ (o.apply R M) lay.tail kn.2 I' hrest
+    refine ⟨Kn', fun A hA => hK A (.inl hA), ?_, I''⟩
+    intro a ha
+    rcases List.mem_cons.mp ha with rfl | ha
+    · exact hK _ (.inr rfl)
+    · exact hD _ ha
+
+/-- The last value at a destination is readable even if no element was
+known there on entry. -/
+theorem calls_destination {fs : List Code} (F : HasField fs) {D n : Nat} {R : Reg → UInt64}
+    {As Ws : List UInt64} {s t u : St} {L : List COp} {Kn : UInt64 → Prop} {M : UInt64 → Ext}
+    (lay : Laid R L As Ws) (kn : KnownOk R L Kn) (I : CInv R As Ws s Kn M t)
+    (h : Exec fs D (.all (L.map COp.code)) t n u) (o : COp) (ho : o ∈ L) :
+    Canon u.mem.byte (place R o.d) ∧
+      eltAt u.mem.byte (place R o.d) = (L.foldl (fun m a => a.apply R m) M) (place R o.d) := by
+  obtain ⟨_, -, dest, result⟩ := calls_fold F R As Ws s L Kn M lay kn I h
+  exact result.elts _ (lay.sub o ho _ List.mem_cons_self) (dest o ho)
 
 end SolanaLift.LastProof
 
-#assert_std_axioms SolanaLift.LastProof.call_op SolanaLift.LastProof.calls_fold
+#assert_std_axioms SolanaLift.LastProof.call_op SolanaLift.LastProof.calls_fold SolanaLift.LastProof.calls_destination

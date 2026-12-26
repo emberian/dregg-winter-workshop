@@ -314,7 +314,7 @@ theorem roundF_spec {fs : List Code} (F : HasField fs) {D n : Nat} (d : Nat) (hd
     · exact hc
     · exact hz
     · exact hk i hi
-  obtain ⟨Kn', hK, I⟩ := calls_fold F R As Ws s (roundOps d) Kn0 M0 lay' kn I0 h2
+  obtain ⟨Kn', hK, -, I⟩ := calls_fold F R As Ws s (roundOps d) Kn0 M0 lay' kn I0 h2
   have final := round_fold d hd R (s.reg 1) (s.reg 3) (tAt s) (kAt s) M0 pC pZ pT pK hZC hTC hTZ hkC hkT
   obtain ⟨cu, eu⟩ := I.elts (s.reg 1) mC (hK _ (.inl rfl))
   refine ⟨cu, eu.trans final, fun z h1 h2 => ?_, I.rd, I.wr, (I.regs 10 (by decide)).trans R10⟩
