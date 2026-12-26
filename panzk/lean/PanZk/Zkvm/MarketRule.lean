@@ -601,13 +601,22 @@ theorem says_iff_eval {R : Seen} : ∀ {r : Rule} (x : Nat), r.Says R x ↔ r.ev
 theorem Rule.supported_iff_eval {V : View} {E : Feed → Nat → Nat → Prop} (checked : ∀ f t y, V f t = some y → E f t y) {r : Rule} {x : Nat} :
     r.Supported V E x ↔ r.eval V = some x := ⟨Rule.Supported.eval, Rule.supported checked⟩
 
+/-- What this receiver can prove from the displayed blocks. A result has a
+read certificate for this exact evidence and replays in every view containing
+those checked observations. No certificate is required of an unused branch. -/
+theorem Rule.proved (r : Rule) {l : Shown} {E : Feed → Nat → Nat → Prop}
+    (ok : ∀ e ∈ l, E e.1.1 e.1.2 e.2) {x : Nat} :
+    r.Says ⟨l.view⟩ x ↔ r.Supported l.view E x ∧
+      ∀ W : View, (∀ f t y, l.view f t = some y → E f t y → W f t = some y) → r.eval W = some x := by
+  rw [says_iff_eval, ← Rule.supported_iff_eval (Shown.checked ok)]
+  exact ⟨fun reads => ⟨reads, fun _ keep => reads.replay keep⟩, And.left⟩
+
 /-- A receiver can recover a read proof from the actual checked list and replay it in any
 view retaining those observations. -/
 theorem shown_support {l : Shown} {E : Feed → Nat → Nat → Prop} (ok : ∀ e ∈ l, E e.1.1 e.1.2 e.2)
     {r : Rule} {x : Nat} (h : r.eval l.view = some x) :
     r.Supported l.view E x ∧ ∀ W : View, (∀ f t y, l.view f t = some y → E f t y → W f t = some y) → r.eval W = some x := by
-  have reads := Rule.supported (Shown.checked ok) h
-  exact ⟨reads, fun _ keep => reads.replay keep⟩
+  exact (r.proved ok).1 ((says_iff_eval x).2 h)
 
 /-- **And it says one number**, to everybody who knows a part of one history. -/
 theorem says_unique {R R' : Seen} {V : View} (h : Part R.view V) (h' : Part R'.view V) {r : Rule} {x x' : Nat} (s : r.Says R x)
@@ -819,7 +828,7 @@ theorem odd_quorum_ensemble_between {V : View} {l : List Path} {f m : Nat}
   median_of_paths_between h good (by omega)
 
 #assert_std_axioms Path.eval_congr Rule.eval_congr Path.Supported.replay Path.Supported.eval Path.supports_all Path.SupportsAll.replay
-  Rule.supported Rule.Supported.replay Rule.Supported.eval Rule.supported_iff_eval shown_support
+  Rule.supported Rule.Supported.replay Rule.Supported.eval Rule.supported_iff_eval Rule.proved shown_support
   tooth_a_read_block_matters tooth_touch_without_evidence tooth_off_row_skips_unseen
 #assert_std_axioms cap_le Part.refl Part.trans samples_known Known.all Known.any allOf_eq allOf_map any_all leastOf_le le_mostOf leastOf_mem
   mostOf_mem sum_bounds cellOf_lt Shown.checked Path.supported evals_known allOf_paths
