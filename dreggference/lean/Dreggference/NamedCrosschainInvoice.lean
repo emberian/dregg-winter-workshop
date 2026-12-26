@@ -679,7 +679,9 @@ theorem named_invoice_prevents_recipient_and_memo_substitution
 /-- The escrow closes before paying. Tracking the recipient's calls proves
 final closure and excludes replay. The solver gets the signed amount
 only for a deposit to the signed box. In every good ledger with that balance
-the authenticated record lets the note land unspent. A refund to the maker
+the authenticated record lets the note land unspent. Compare the signed
+record with exactly the entry at the old publication length, even for
+an unsolicited relay. A refund to the maker
 excludes a fill in every continuation of the same vault. -/
 theorem named_crosschain_fill_atomic_or_refund
     {pg : WhirOrderGate.Params} {pe : OrderEscrow.Params} {ctx c : CallContext}
@@ -705,8 +707,10 @@ theorem named_crosschain_fill_atomic_or_refund
           payee ctx = Bytes.toNat ((raw p).take 20) ∧ (k, .filled p t j) ∈ v.records ∧
           (j, x.deposit home) ∈ v.made ∧ v.v.deposits[j]? = some (x.back, x.lamports + x.fee) ∧
           (∀ (incoming : Nat) (S T : Boxed), Lands Q d scope (x.box home) incoming 1 S T →
-            ∃ s, T.published = S.published ++ [(S.notes.made.length, s)] ∧
-              (s = r ∨ Clash [s.preimage] [r.preimage])) ∧
+            (∃ s, T.published = S.published ++ [(S.notes.made.length, s)] ∧
+              Matches x.state s ∧ LandNote x.state x.noteCm (some s)) ∧
+            ∀ s, T.published[S.published.length]? = some (S.notes.made.length, s) →
+              s = r ∨ Clash [s.preimage] [r.preimage]) ∧
           (x.deposit home).to = (x.box home).address ∧
           (∀ z, Book.Then H q N vault here (fun k => asks (said k)) (Book.program H) v z →
             j < z.v.inbox → ∀ S : Boxed, PanZk.Pool.NoteLedger.Good Q d scope S.notes → S.notes.made.length < 4 ^ d →
@@ -725,12 +729,6 @@ theorem named_crosschain_fill_atomic_or_refund
   have takes : (x.deposit home).amount.toNat = x.lamports + x.fee := by
     simp only [NamedInvoice.deposit, BitVec.toNat_ofNat, Nat.mod_eq_of_lt plan.fits]
   have land : LandNote x.state x.noteCm (some r) := record.land
-  have every : ∀ (incoming : Nat) (S T : Boxed), Lands Q d scope (x.box home) incoming 1 S T →
-      ∃ s, T.published = S.published ++ [(S.notes.made.length, s)] ∧
-        (s = r ∨ Clash [s.preimage] [r.preimage]) := by
-    intro incoming S T step
-    obtain ⟨⟨s, grown, fits, _⟩, _⟩ := landing_publishes_record review.required record step
-    exact ⟨s, grown, same_record fits record⟩
   have h := keyless_box_onboarding (b := x.box home) (d := d) (scope := scope)
     o was dep hG new hist means tm op desk plan.invoice hashed plan.note rfl takes shaped asked native named worth
     (sent := some r) (landNote_accepts land)
@@ -738,7 +736,7 @@ theorem named_crosschain_fill_atomic_or_refund
   refine h.imp_right (Or.imp_right ?_)
   rintro ⟨w1, k, closed, once, order, ⟨p, t, j, paid, py, mem, made, dp, lands⟩ | back⟩
   · exact ⟨w1, k, closed, once, order, .inl ⟨p, t, j, paid, py, mem, made, dp,
-      every, lands⟩⟩
+      fun _ _ _ step => landing_publishes_record review.required record step, lands⟩⟩
   · exact ⟨w1, k, closed, once, order, .inr back⟩
 
 #assert_std_axioms Matches.land reviewed_landing_agrees landNote_accepts directory_payment_current pre_rotation_record_refused landing_publishes_record
