@@ -367,6 +367,52 @@ theorem updateFields_sound_head (d : Nat) (w : Nat → V) (k : Nat) (old new : V
     exact (mfold_binding leaf node d w k old path (hk _ List.mem_cons_self) ho).imp (·.1) id
   · cases h
 
+/-! ### A reader with the store and the input records
+
+A record indexed by a digest supplies the input that was hashed. It need not be
+trusted. Each input is checked against its own digest, separately for leaves and
+nodes. Repeated queries are allowed. -/
+
+def merkleLogChecks [DecidableEq V] (leaves : D → Option V) (nodes : D → Option (D × D))
+    (lqs : List V) (nqs : List (D × D)) : Bool :=
+  lqs.all (fun v => decide (leaves (leaf v) = some v)) &&
+    nqs.all (fun p => decide (nodes (node p.1 p.2) = some p))
+
+theorem merkleLogChecks_sound [DecidableEq V] {leaves : D → Option V} {nodes : D → Option (D × D)}
+    {lqs : List V} {nqs : List (D × D)} (h : merkleLogChecks leaf node leaves nodes lqs nqs = true) :
+    ¬ MerkleCollisionIn leaf node lqs nqs := by
+  simp only [merkleLogChecks, Bool.and_eq_true, List.all_eq_true, decide_eq_true_eq] at h
+  rintro (⟨x, hx, y, hy, ne, e⟩ | ⟨x, hx, y, hy, ne, e⟩)
+  · exact ne (Option.some.inj ((h.1 x hx).symm.trans ((congrArg leaves e).trans (h.1 y hy))))
+  · exact ne (Option.some.inj ((h.2 x hx).symm.trans ((congrArg nodes e).trans (h.2 y hy))))
+
+/-- Replaying the logged leaves and nodes against the successive stores removes
+the exceptional case of `updateFields_sound` for this batch. -/
+theorem updateFields_of_checked_log [DecidableEq V] (d : Nat)
+    (entries : List (Nat × V × V × List D)) (w : Nat → V) (root' : D)
+    (hk : ∀ e ∈ entries, e.1 < 2 ^ d)
+    (run : updateFields leaf node d (mroot leaf node d w) entries = some root')
+    {leaves : D → Option V} {nodes : D → Option (D × D)}
+    (log : merkleLogChecks leaf node leaves nodes (updateLeafInputs w entries)
+      (updateNodeInputs leaf node d w entries) = true) :
+    entries = proveUpdates leaf node d w (entries.map fun e => (e.1, e.2.2.1)) ∧
+      root' = mroot leaf node d (updAll w (entries.map fun e => (e.1, e.2.2.1))) :=
+  (updateFields_sound leaf node d entries w root' hk run).resolve_right (merkleLogChecks_sound leaf node log)
+
+/-- Two writes of the same cell. The second path is checked against the intermediate
+store. The first node record alone does not cover the second write. -/
+theorem two_writes_check :
+    let w : Nat → Nat := fun i => i + 1
+    let node := fun a b : Nat => 10 * a + b
+    let es := proveUpdates id node 1 w [(0, 3), (0, 4)]
+    let check := fun nodes => merkleLogChecks id node some nodes (updateLeafInputs w es)
+      (updateNodeInputs id node 1 w es)
+    updateFields id node 1 (mroot id node 1 w) es = some 42 ∧
+      check (fun d => some (d / 10, d % 10)) = true ∧
+      check (fun d => if d = 12 then some (1, 2) else none) = false := by decide
+
+#assert_std_axioms merkleLogChecks_sound updateFields_of_checked_log two_writes_check
+
 end Merkle
 
 /-! ## Layouts -/

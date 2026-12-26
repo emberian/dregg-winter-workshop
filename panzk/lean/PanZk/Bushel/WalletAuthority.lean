@@ -1065,61 +1065,42 @@ structure Guardians (C : Ctx) (P : Charter) (s : St) (i : Nat) : Prop where
 section Live
 variable {C : Ctx} {P : Charter} {s : St}
 
-/-- The cold gate and the witnesses exit at once, frozen or not. -/
-theorem cold_exit_now (hs : Small C P s) {l : List Nat} (hl : ColdDevices C s l) {bw bc : List Nat} {u : Nat}
-    (hw : Standing C P bw bc u) :
-    ∃ ap wap t, step C P s (.cold .exit ap wap) = some t ∧ t.clock = s.clock ∧
-      ∀ a, t.bal a = 0 ∧ t.haven a = s.haven a + s.bal a := by
-  have hm : (coldMsg C P s .exit).Fits :=
-    ⟨by show 2 < 256 ^ 1; decide, hs.wallet, hs.coldNonce, by show 0 < 256 ^ 8; decide, hs.keyEpoch, hs.limits _, hs.cold _⟩
-  obtain ⟨ap, ha⟩ := gate_of hm hl.nodup hl.gate hl.signs
-  obtain ⟨wap, hv⟩ := witnessed_of hm bw hw.wits hw.signs
-  exact ⟨ap, wap, exited s, by simp only [step, ha, hv, and_self, ↓reduceIte, applyCold], rfl, fun a => ⟨rfl, rfl⟩⟩
+/-- Approvals in hand suffice for an immediate exit. No device or witness is
+required to sign a second message. -/
+theorem cold_exit_with {ap wap : Approval}
+    (ha : gateOk C s.keys.devices s.keys.cold (coldMsg C P s .exit) ap)
+    (hv : witnessed C P (coldMsg C P s .exit) wap) :
+    ∃ t, step C P s (.cold .exit ap wap) = some t ∧ t.clock = s.clock ∧
+      ∀ a, t.bal a = 0 ∧ t.haven a = s.haven a + s.bal a :=
+  ⟨exited s, by simp only [step, ha, hv, and_self, ↓reduceIte, applyCold], rfl, fun a => ⟨rfl, rfl⟩⟩
 
-theorem rotMsg_fits (hs : Small C P s) (ks : Keys) : (rotMsg C P s ks).Fits :=
-  ⟨by show 1 < 256 ^ 1; decide, hs.wallet, hs.keyEpoch, by show 0 < 256 ^ 8; decide, hs.keyEpoch,
-    by show 0 < 256 ^ 32; decide, hs.keys _⟩
+/-- The device and witness approvals are both for this rotation. -/
+theorem cold_rotate_with {ks : Keys} (hk : ks.ok = true) {ap wap : Approval}
+    (ha : gateOk C s.keys.devices s.keys.cold (rotMsg C P s ks) ap)
+    (hv : witnessed C P (rotMsg C P s ks) wap) :
+    ∃ t, step C P s (.rotate ks ap wap) = some t ∧ t.clock = s.clock ∧ t.keys = ks ∧ t.frozenUntil ≤ t.clock :=
+  ⟨rotated s ks, by simp only [step, hk, ha, hv, and_self, ↓reduceIte], rfl, rfl, Nat.zero_le _⟩
 
-/-- They replace the devices at once, and the wallet spends again. -/
-theorem cold_rotate_now (hs : Small C P s) {l : List Nat} (hl : ColdDevices C s l) {bw bc : List Nat} {u : Nat}
-    (hw : Standing C P bw bc u) {ks : Keys} (hk : ks.ok = true) :
-    ∃ ap wap t, step C P s (.rotate ks ap wap) = some t ∧ t.clock = s.clock ∧ t.keys = ks ∧ t.frozenUntil ≤ t.clock := by
-  have hm := rotMsg_fits hs ks
-  obtain ⟨ap, ha⟩ := gate_of hm hl.nodup hl.gate hl.signs
-  obtain ⟨wap, hv⟩ := witnessed_of hm bw hw.wits hw.signs
-  exact ⟨ap, wap, rotated s ks, by simp only [step, hk, ha, hv, and_self, ↓reduceIte], rfl, rfl, Nat.zero_le _⟩
-
-/-- With no witness at all the cold gate exits after the timelock. The clock authorities are needed. -/
-theorem queued_exit (hs : Small C P s) {l : List Nat} (hl : ColdDevices C s l) (bc : List Nat)
-    (hc : P.tClock + bc.length ≤ P.clocks.length)
-    (hr : ∀ i g, P.clocks[i]? = some g → i ∉ bc → ∃ r, C.clockOk g (s.clock + P.timelock) r = true) :
+/-- An approval of this queue request and releases at its deadline suffice. -/
+theorem queued_exit_with {ap : Approval} {rels : List (Nat × Release)}
+    (ha : gateOk C s.keys.devices s.keys.cold (queueMsg P s) ap)
+    (ht : clocksSay C P (s.clock + P.timelock) rels) :
     ∃ t, Runs C P s t ∧ t.clock = s.clock + P.timelock ∧ ∀ a, t.bal a = 0 ∧ t.haven a = s.haven a + s.bal a := by
-  have hm : (queueMsg P s).Fits :=
-    ⟨by show 6 < 256 ^ 1; decide, hs.wallet, hs.coldNonce, by show 0 < 256 ^ 8; decide, hs.keyEpoch,
-      by show 0 < 256 ^ 32; decide, by show 0 < 256 ^ 32; decide⟩
-  obtain ⟨ap, ha⟩ := gate_of hm hl.nodup hl.gate hl.signs
-  obtain ⟨rels, ht⟩ := clocks_of bc hc hr
   refine ⟨_, .call (.queueExit ap) trivial (by simp only [step, ha, ↓reduceIte]; rfl)
     (.call (.tick (s.clock + P.timelock) rels) trivial (by simp only [step, ht, Nat.le_add_right, and_self, ↓reduceIte]; rfl)
       (.call .runExit trivial (by simp only [step, Nat.le_refl, ↓reduceIte]; rfl) (.refl _))), rfl, fun a => ⟨rfl, rfl⟩⟩
 
-/-- **Lose every device.** A poster asks, the guardians open, the timelock passes and the witnesses finish:
-the wallet has the new devices and is not frozen. -/
-theorem recovers (h : Inv P s) (hs : Small C P s) {bw bc : List Nat} (hw : Standing C P bw bc (s.clock + P.timelock))
-    {i : Nat} (hg : Guardians C P s i) {ks : Keys} (hk : ks.ok = true) :
+/-- A poster signature on this seat's next lane, guardian releases for that
+lane, the clock releases and one witnessed rotation give the four recovery calls.
+The devices may all be lost. -/
+theorem recovers_with {i : Nat} (hi : i < s.seats.length) {ks : Keys} (hk : ks.ok = true)
+    {sig : Bytes} {rels trels : List (Nat × Release)} {wap : Approval}
+    (ho : oneOk C P.posters (postMsg C P (laneOf s.seats.length i s.seats[i].count) ks) i sig)
+    (hrel : Formula.eval (releasedBy C.relOk P.guardians (laneOf s.seats.length i s.seats[i].count) rels) 0 P.recovery = true)
+    (ht : clocksSay C P (s.clock + P.timelock) trels)
+    (hv : witnessed C P (rotMsg C P s ks) wap) :
     ∃ t, Runs C P s t ∧ t.clock = s.clock + P.timelock ∧ t.keys = ks ∧ t.frozenUntil ≤ t.clock ∧ t.bal = s.bal := by
-  obtain ⟨pk, hpk, sg⟩ := hg.poster
-  have hi : i < s.seats.length := h.seated ▸ (List.getElem?_eq_some_iff.1 hpk).1
   have hx := List.getElem?_eq_getElem hi
-  obtain ⟨rels, hrel⟩ := hg.release _ hx
-  have hp : (postMsg C P (laneOf s.seats.length i s.seats[i].count) ks).Fits :=
-    ⟨by show 5 < 256 ^ 1; decide, hs.wallet, hs.lanes i _ hx, by show 0 < 256 ^ 8; decide,
-      by show 0 < 256 ^ 8; decide, by show 0 < 256 ^ 32; decide, hs.keys _⟩
-  obtain ⟨sig, hsig⟩ := sg _ hp
-  have ho : oneOk C P.posters (postMsg C P (laneOf s.seats.length i s.seats[i].count) ks) i sig :=
-    ⟨hp, by simp only [signedBy, hpk, hsig]⟩
-  obtain ⟨trels, ht⟩ := clocks_of bc hw.clocks hw.releases
-  obtain ⟨wap, hv⟩ := witnessed_of (rotMsg_fits hs ks) bw hw.wits hw.signs
   let c : Claim := ⟨laneOf s.seats.length i s.seats[i].count, ks, s.clock, none⟩
   let s1 : St := { s with seats := s.seats.set i ⟨s.seats[i].count + 1, some c⟩ }
   let s2 : St := { s1 with seats := s1.seats.set i ⟨s.seats[i].count + 1, some { c with ready := some (s.clock + P.timelock) }⟩ }
@@ -1142,6 +1123,61 @@ theorem recovers (h : Inv P s) (hs : Small C P s) {bw bc : List Nat} (hw : Stand
     simp only [step, g3, c, hk, hv', show s3.clock = s.clock + P.timelock from rfl, Nat.le_refl, and_self, ↓reduceIte]
   exact ⟨rotated s3 ks, .call _ trivial e1 (.call _ trivial e2 (.call _ trivial e3 (.call _ trivial e4 (.refl _)))),
     rfl, rfl, Nat.zero_le _, rfl⟩
+
+/-- The cold gate and the witnesses exit at once, frozen or not. -/
+theorem cold_exit_now (hs : Small C P s) {l : List Nat} (hl : ColdDevices C s l) {bw bc : List Nat} {u : Nat}
+    (hw : Standing C P bw bc u) :
+    ∃ ap wap t, step C P s (.cold .exit ap wap) = some t ∧ t.clock = s.clock ∧
+      ∀ a, t.bal a = 0 ∧ t.haven a = s.haven a + s.bal a := by
+  have hm : (coldMsg C P s .exit).Fits :=
+    ⟨by show 2 < 256 ^ 1; decide, hs.wallet, hs.coldNonce, by show 0 < 256 ^ 8; decide, hs.keyEpoch, hs.limits _, hs.cold _⟩
+  obtain ⟨ap, ha⟩ := gate_of hm hl.nodup hl.gate hl.signs
+  obtain ⟨wap, hv⟩ := witnessed_of hm bw hw.wits hw.signs
+  exact ⟨ap, wap, cold_exit_with ha hv⟩
+
+theorem rotMsg_fits (hs : Small C P s) (ks : Keys) : (rotMsg C P s ks).Fits :=
+  ⟨by show 1 < 256 ^ 1; decide, hs.wallet, hs.keyEpoch, by show 0 < 256 ^ 8; decide, hs.keyEpoch,
+    by show 0 < 256 ^ 32; decide, hs.keys _⟩
+
+/-- They replace the devices at once, and the wallet spends again. -/
+theorem cold_rotate_now (hs : Small C P s) {l : List Nat} (hl : ColdDevices C s l) {bw bc : List Nat} {u : Nat}
+    (hw : Standing C P bw bc u) {ks : Keys} (hk : ks.ok = true) :
+    ∃ ap wap t, step C P s (.rotate ks ap wap) = some t ∧ t.clock = s.clock ∧ t.keys = ks ∧ t.frozenUntil ≤ t.clock := by
+  have hm := rotMsg_fits hs ks
+  obtain ⟨ap, ha⟩ := gate_of hm hl.nodup hl.gate hl.signs
+  obtain ⟨wap, hv⟩ := witnessed_of hm bw hw.wits hw.signs
+  exact ⟨ap, wap, cold_rotate_with hk ha hv⟩
+
+/-- With no witness at all the cold gate exits after the timelock. The clock authorities are needed. -/
+theorem queued_exit (hs : Small C P s) {l : List Nat} (hl : ColdDevices C s l) (bc : List Nat)
+    (hc : P.tClock + bc.length ≤ P.clocks.length)
+    (hr : ∀ i g, P.clocks[i]? = some g → i ∉ bc → ∃ r, C.clockOk g (s.clock + P.timelock) r = true) :
+    ∃ t, Runs C P s t ∧ t.clock = s.clock + P.timelock ∧ ∀ a, t.bal a = 0 ∧ t.haven a = s.haven a + s.bal a := by
+  have hm : (queueMsg P s).Fits :=
+    ⟨by show 6 < 256 ^ 1; decide, hs.wallet, hs.coldNonce, by show 0 < 256 ^ 8; decide, hs.keyEpoch,
+      by show 0 < 256 ^ 32; decide, by show 0 < 256 ^ 32; decide⟩
+  obtain ⟨ap, ha⟩ := gate_of hm hl.nodup hl.gate hl.signs
+  obtain ⟨rels, ht⟩ := clocks_of bc hc hr
+  exact queued_exit_with ha ht
+
+/-- **Lose every device.** A poster asks, the guardians open, the timelock passes and the witnesses finish:
+the wallet has the new devices and is not frozen. -/
+theorem recovers (h : Inv P s) (hs : Small C P s) {bw bc : List Nat} (hw : Standing C P bw bc (s.clock + P.timelock))
+    {i : Nat} (hg : Guardians C P s i) {ks : Keys} (hk : ks.ok = true) :
+    ∃ t, Runs C P s t ∧ t.clock = s.clock + P.timelock ∧ t.keys = ks ∧ t.frozenUntil ≤ t.clock ∧ t.bal = s.bal := by
+  obtain ⟨pk, hpk, sg⟩ := hg.poster
+  have hi : i < s.seats.length := h.seated ▸ (List.getElem?_eq_some_iff.1 hpk).1
+  have hx := List.getElem?_eq_getElem hi
+  obtain ⟨rels, hrel⟩ := hg.release _ hx
+  have hp : (postMsg C P (laneOf s.seats.length i s.seats[i].count) ks).Fits :=
+    ⟨by show 5 < 256 ^ 1; decide, hs.wallet, hs.lanes i _ hx, by show 0 < 256 ^ 8; decide,
+      by show 0 < 256 ^ 8; decide, by show 0 < 256 ^ 32; decide, hs.keys _⟩
+  obtain ⟨sig, hsig⟩ := sg _ hp
+  have ho : oneOk C P.posters (postMsg C P (laneOf s.seats.length i s.seats[i].count) ks) i sig :=
+    ⟨hp, by simp only [signedBy, hpk, hsig]⟩
+  obtain ⟨trels, ht⟩ := clocks_of bc hw.clocks hw.releases
+  obtain ⟨wap, hv⟩ := witnessed_of (rotMsg_fits hs ks) bw hw.wits hw.signs
+  exact recovers_with hi hk ho hrel ht hv
 
 end Live
 
@@ -1612,6 +1648,32 @@ theorem toy_inv : Inv toyP toy := genesis_inv (by decide) (by decide) _ _
 /-- The approval of the keys `ks` at the places `at_`. -/
 def signAt (ks : List Bytes) (m : AuthMsg) (at_ : List Nat) : Approval :=
   at_.map fun i => (i, (ks[i]?.getD []) ++ encodeAuth m)
+
+/-- This example verifier allows the one authorization in hand. -/
+def onlyMessage (m : AuthMsg) : Ctx :=
+  { toyC with sv := fun pk msg sig => msg == encodeAuth m && toyC.sv pk msg sig }
+
+/-- Even if no key signs every fitting message, two devices and three witnesses
+can empty the wallet into its haven with the exit approvals alone. -/
+#tooth tooth_one_exit_message :
+    let m := coldMsg toyC toyP toy .exit
+    let C := onlyMessage m
+    let ap := signAt toy.keys.devices m [0, 2]
+    let wap := signAt toyP.witnesses m [0, 1, 3]
+    (∀ pk, ¬ Signs C pk) ∧
+      (∃ t, step C toyP toy (.cold .exit ap wap) = some t ∧ t.clock = toy.clock ∧
+        ∀ a, t.bal a = 0 ∧ t.haven a = toy.haven a + toy.bal a) := by
+  intro m C ap wap
+  constructor
+  · intro pk sg
+    obtain ⟨sig, ok⟩ := sg (queueMsg toyP toy) (by decide)
+    change ((encodeAuth (queueMsg toyP toy) == encodeAuth m) &&
+      toyC.sv pk (encodeAuth (queueMsg toyP toy)) sig) = true at ok
+    have same : encodeAuth (queueMsg toyP toy) = encodeAuth m := beq_iff_eq.mp (Bool.and_eq_true_iff.mp ok).1
+    exact absurd same (by show encodeAuth (queueMsg toyP toy) ≠ encodeAuth (coldMsg toyC toyP toy .exit); decide)
+  · exact cold_exit_with (by decide) (by decide)
+
+#assert_std_axioms cold_exit_with cold_rotate_with queued_exit_with recovers_with tooth_one_exit_message
 
 def toySpend (s : St) (hot : Bool) (l : List Effect) (at_ : List Nat) : Call :=
   .spend hot l (signAt s.keys.devices (spendMsg toyC toyP s hot l) at_)
