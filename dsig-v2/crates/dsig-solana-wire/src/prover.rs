@@ -2514,12 +2514,16 @@ fn prove_solana_slab_batch_tier<P: ProverTier>(
 
         let pre_gamma_bf = gamma_bf.pre_mul();
         let pre_delta_bf = delta_bf.pre_mul();
-        let mut p_gamma: Vec<P::F> = par::map_range(p_m.len(), JOB, |i| {
-            P::F::from_gf64(p_m[i]) ^ P::F::pre_mul_apply(&pre_gamma_bf, omega[i]) ^ P::F::pre_mul_apply(&pre_delta_bf, t_mask[i])
+        // The mask values are dead after this combination. Reuse their storage for the polynomial.
+        let mut p_gamma = t_mask;
+        par::for_each_chunk_mut(&mut p_gamma, JOB, |off, part| {
+            for (i, dst) in part.iter_mut().enumerate() {
+                let j = off + i;
+                *dst = P::F::from_gf64(p_m[j]) ^ P::F::pre_mul_apply(&pre_gamma_bf, omega[j]) ^ P::F::pre_mul_apply(&pre_delta_bf, *dst);
+            }
         });
         drop(p_m);
         drop(omega);
-        drop(t_mask);
 
         laps.lap("opening: weights, and the mask joined");
         let total_folds = params.total_folds();
@@ -2545,14 +2549,17 @@ fn prove_solana_slab_batch_tier<P: ProverTier>(
             let beta = t.challenge(&h);
             high ^= beta * top.mul_gf64(scales[after]);
 
-            p_gamma = fold_ext_vec(&p_gamma, r);
+            // Fold into T, keeping the input pairs immutable across parallel chunks.
+            let mut next = t_vals;
+            let pre_r = r.pre_mul();
             let pre_beta_t = beta.pre_mul();
-            par::for_each_chunk_mut(&mut p_gamma, JOB, |off, part| {
-                for (p, &tv) in part.iter_mut().zip(&t_vals[off..]) {
-                    *p ^= P::F::pre_mul_apply(&pre_beta_t, tv);
+            par::for_each_chunk_mut(&mut next, JOB, |off, part| {
+                for (dst, pair) in part.iter_mut().zip(p_gamma[2 * off..].chunks_exact(2)) {
+                    let folded = pair[0] ^ P::F::pre_mul_apply(&pre_r, pair[0] ^ pair[1]);
+                    *dst = folded ^ P::F::pre_mul_apply(&pre_beta_t, *dst);
                 }
             });
-            drop(t_vals);
+            p_gamma = next;
             w_rs = fold_ext_vec(&w_rs, r);
             if step + 1 == next_commit_step && tree_idx + 1 < params.num_trees {
                 laps.lap("opening: rounds before a tree");
@@ -3852,6 +3859,11 @@ mod hvzk_tests {
             &[0x91; 32],
         );
         let tape_1 = take_tape();
+        // Pin the wire encoding for this fixed witness and entropy across both storage strategies.
+        assert_eq!(host_keccak256(&s128_1.proof_bytes), [
+            22, 28, 137, 142, 227, 128, 46, 219, 59, 38, 196, 103, 61, 76, 75, 70,
+            231, 15, 84, 208, 239, 138, 26, 175, 21, 4, 113, 42, 203, 132, 108, 240,
+        ]);
         // Exercise the m=16 storage strategy on this small circuit with identical entropy.
         let streamed = prove_solana_slab_batch_tier::<ProverS128>(
             VkView::parse(&vk_payload).unwrap(),

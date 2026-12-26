@@ -334,9 +334,17 @@ pub struct KeyPair {
 }
 
 impl KeyPair {
-    /// Chain `j`'s start value of `leaf` (`secretOf`).
-    fn secret(&self, leaf: u128, j: usize) -> Vec<u8> {
-        th(&self.params, &self.sk, &adrs(ROLE_SECRET, leaf, j as u128, 0), &[], &mut ())
+    /// The first `n` bytes are chain `j`'s start value of `leaf` (`secretOf`).
+    fn secret(&self, leaf: u128, j: usize) -> [u8; 32] {
+        self.params.hash.eval(&[&self.sk, &adrs(ROLE_SECRET, leaf, j as u128, 0)], &mut ())
+    }
+
+    fn append_chain(&self, out: &mut Vec<u8>, leaf: u128, j: usize, steps: usize) {
+        let p = &self.params;
+        let mut start = self.secret(leaf, j);
+        let x = &mut start[..p.n];
+        chain(p, &self.seed, leaf, j, 0, steps, x, &mut ());
+        out.extend_from_slice(x);
     }
 
     /// The value of `leaf` in the tree: a full one-time key or a zero-bit commitment
@@ -346,13 +354,11 @@ impl KeyPair {
         let kps = u128::from(p.keys_per_slot);
         let kind = if kps == 0 { leaf } else { leaf % kps };
         if kind < 64 && self.kinds.is_zero_bit(kind as u64) {
-            th(p, &self.seed, &adrs(ROLE_ZERO, leaf, 0, 0), &self.secret(leaf, 0), &mut ())
+            th(p, &self.seed, &adrs(ROLE_ZERO, leaf, 0, 0), &self.secret(leaf, 0)[..p.n], &mut ())
         } else {
             let mut ends = Vec::with_capacity(p.v * p.n);
             for j in 0..p.v {
-                let mut x = self.secret(leaf, j);
-                chain(p, &self.seed, leaf, j, 0, p.w() - 1, &mut x, &mut ());
-                ends.extend_from_slice(&x);
+                self.append_chain(&mut ends, leaf, j, p.w() - 1);
             }
             th(p, &self.seed, &adrs(ROLE_LEAF, leaf, 0, 0), &ends, &mut ())
         }
@@ -417,7 +423,7 @@ impl KeyPair {
         let leaf = p.leaf_of(slot, u64::from(kind));
         let path = path.concat();
         if self.kinds.is_zero_bit(u64::from(kind)) {
-            return Some([&le32(leaf)[..], &le32(0), &self.secret(leaf, 0), &path].concat());
+            return Some([&le32(leaf)[..], &le32(0), &self.secret(leaf, 0)[..p.n], &path].concat());
         }
         let msg = message(kind, slot, payload);
         let (c, d) = self.grind_digest(root, &msg, bound)?;
@@ -425,9 +431,7 @@ impl KeyPair {
         sig.extend_from_slice(&le32(leaf));
         sig.extend_from_slice(&c.to_le_bytes());
         for (j, steps) in digit_iter(p, &d).enumerate() {
-            let mut x = self.secret(leaf, j);
-            chain(p, &self.seed, leaf, j, 0, steps, &mut x, &mut ());
-            sig.extend_from_slice(&x);
+            self.append_chain(&mut sig, leaf, j, steps);
         }
         sig.extend_from_slice(&path);
         Some(sig)
@@ -1057,4 +1061,24 @@ pub fn collect(
     };
     stmt.check(roster)?;
     Ok((stmt, chosen.into_iter().flatten().cloned().collect()))
+}
+
+#[test]
+fn certificate_and_signature_wire_bytes() {
+    let kp = KeyPair { params: tiny(), kinds: TINY_KINDS, sk: vec![1; 16], seed: vec![2; 16] };
+    let (key, tree) = kp.key_and_tree();
+    let path = KeyPair::path_of(&tree, 2);
+    let block = [0x5a; 32];
+    let sig = kp.sign_with_path(&key[16..], &path, 0, 1, &block, 1 << 16).unwrap();
+    let roster = Roster { keys: vec![key], stakes: vec![1] };
+    let (stmt, sigs) = collect(tiny(), TINY_KINDS, &roster, 1, 0, &block, &[(0, sig)], 1, 1).unwrap();
+    let proof = prove_certificate(&stmt, &roster, &sigs, BinTarget::Qrom128, Destination::Offchain).unwrap();
+    assert_eq!(keccak256(&sigs[0]), [
+        115, 156, 1, 41, 102, 200, 127, 13, 9, 194, 6, 249, 48, 31, 220, 194,
+        138, 135, 12, 136, 49, 192, 4, 56, 105, 26, 6, 8, 82, 33, 60, 212,
+    ]);
+    assert_eq!(keccak256(&proof.to_bytes()), [
+        231, 193, 36, 238, 12, 241, 100, 200, 185, 9, 19, 93, 172, 162, 174, 47,
+        136, 141, 98, 10, 143, 51, 16, 68, 251, 85, 245, 155, 38, 137, 32, 232,
+    ]);
 }

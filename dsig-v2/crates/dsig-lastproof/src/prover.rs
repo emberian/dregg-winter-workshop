@@ -156,16 +156,36 @@ pub(crate) fn powers(z: E, n: usize) -> Vec<E> {
     std::iter::successors(Some(z), |x| Some(*x * *x)).take(n).collect()
 }
 
-pub(crate) fn fold(t: &mut Vec<E>, r: E) {
+fn folded(t: &[E], r: E) -> Vec<E> {
     let mut out = vec![E::ZERO; t.len() / 2];
     out.par_chunks_mut(LANE).zip(t.par_chunks(2 * LANE)).for_each(|(o, t)| lanes::fold(t, r, o));
-    *t = out;
+    out
+}
+
+pub(crate) fn fold(t: &mut Vec<E>, r: E) {
+    *t = folded(t, r);
 }
 
 fn mle(t: &[E], point: &[E]) -> E {
-    let mut t = t.to_vec();
-    point.iter().for_each(|r| fold(&mut t, *r));
-    t[0]
+    let Some((&first, rest)) = point.split_first() else { return t[0] };
+    let mut values = folded(t, first);
+    for &r in rest {
+        fold(&mut values, r);
+    }
+    values[0]
+}
+
+#[test]
+fn mle_matches_scalar_interpolation() {
+    for vars in [0, 1, 4, 12] {
+        let table: Vec<E> = (0..1 << vars).map(|i| E([i, 2, i * i, 5, 7, 11])).collect();
+        let point = powers(E([3, 1, 4, 1, 5, 9]), vars);
+        let mut expected = table.clone();
+        for &r in &point {
+            expected = expected.chunks_exact(2).map(|p| p[0] + r * (p[1] - p[0])).collect();
+        }
+        assert_eq!(mle(&table, &point).bytes(), expected[0].bytes());
+    }
 }
 
 /// `a[i + half] -= a[i]` for each `i` whose bit `half` is clear, for the bits from `half` up to `len`.

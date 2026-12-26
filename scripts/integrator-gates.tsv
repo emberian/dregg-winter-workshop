@@ -333,7 +333,7 @@ profile-evm	dsig-binfield	lib	-	transcript::evm::tests::	light	-	-
 solcost-c2	dsig-solana-wire	lib	std	rotation_classes_verify_at_every_budget slir_strip_sums_and_rotations_match_dense	light	-	-
 qax-cert	dsig-agg	test:qax_vectors	-	-	light	-	-
 qax-cert	dsig-agg	test:qax_certificate	-	-	light	-	-
-qax-cert	dsig-agg	lib	-	wiring::	light	-	-
+qax-cert	dsig-agg	lib	-	wiring:: qax::	light	-	-
 gpu-sidecar	dsig-vulkan	test:sidecar_differential	-	field_kernels_match_montfp ecfft_domain_built_on_vulkan_is_the_host_domain basefold_on_vulkan_has_the_host_proof ed25519_batch_on_vulkan_has_the_cpu_proof_bytes bls_certificate_on_vulkan_has_the_cpu_proof_bytes	light	DSIG_VULKAN_REQUIRE_GPU=1	--test-threads=1
 sidecar-ed	dsig-sidecar	test:ed25519_slot_batch	-	ed25519_slot_batch_proves_and_verifies	light	-	--exact
 rvlift-whole	dsig-slab	test:rv_key	-	a_guest_proves_its_run the_guides_commands	light	-	--nocapture
@@ -530,7 +530,7 @@ wallet-authority	wallet-authority	lib	-	-	light	-	-
 ssq-mempool	panzk-zkvm	test:solana_squared_e2e	-	mempool::	light	-	--nocapture
 samasika-book	panzk-zkvm	lib	-	solana_squared::samasika::	light	-	--nocapture
 semvm	panzk-zkvm	lib	-	zolean::hol_to_lean::tests word_ivc::arena::tests	light	-	--nocapture
-prover-ceiling	path:dsig-v2/crates/dsig-lastproof	lib	-	code:: hash:: lanes:: packed::	light	-	-
+prover-ceiling	path:dsig-v2/crates/dsig-lastproof	lib	-	code:: hash:: lanes:: packed:: prover::	light	-	-
 prover-ceiling	dsig-binfield	lib	-	vector_reductions keccak_batches made_by_parts	light	-	-
 ssq-home	panzk-zkvm	test:solana_squared_home	-	a_wallet_lets	light	-	-
 ssq-home	panzk-zkvm	test:solana_squared_e2e	devnet	a_program_and_a_house	light	-	-
