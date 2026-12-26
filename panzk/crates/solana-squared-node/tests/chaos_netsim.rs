@@ -359,6 +359,8 @@ struct Sim {
     limit: Option<usize>,
     /// The parts of states that were sent, by whom they are for.
     parts: BTreeMap<PeerId, Vec<u64>>,
+    /// Provers that stop for good at the next job they are given, and take it with them.
+    leaves: BTreeSet<PeerId>,
     /// What a scenario does to the network.
     weather: Weather,
 }
@@ -432,6 +434,7 @@ impl Sim {
             genesis,
             limit: None,
             parts: BTreeMap::new(),
+            leaves: BTreeSet::new(),
             weather: Weather::default(),
         };
         let all = (0..n).map(PeerId::Committee).chain([SEQ, PeerId::Prover(0), PeerId::Prover(1), PeerId::Watchtower(0), PeerId::LightClient(0)]);
@@ -585,6 +588,10 @@ impl Sim {
                 NodeEffect::WsBroadcast(_) | NodeEffect::Proofs(_) => {}
                 NodeEffect::RunProverJob(job) => {
                     let PeerId::Prover(id) = p else { panic!("{p:?} is no prover") };
+                    if self.leaves.contains(&p) {
+                        self.down(p, false);
+                        return;
+                    }
                     let output = execute_prover_job(&job, self.c.manifest.bin_profile(), id, false).unwrap();
                     if self.held.contains(&p) {
                         self.kept.push((p, output));
@@ -677,7 +684,7 @@ impl Sim {
                         self.feed(to, NodeIn::Net { from, msg });
                     }
                     Event::Proved { by, output } => self.feed(by, NodeIn::ProverCompleted(output)),
-                    Event::Up(p) if self.nodes[&p].is_none() => self.up(p),
+                    Event::Up(p) if self.nodes[&p].is_none() && !self.leaves.contains(&p) => self.up(p),
                     Event::Up(_) => {}
                     Event::Down(p, torn, ms) => self.falls(p, torn, ms),
                     Event::Lands(p, a, answered) => self.lands(p, &a, answered),

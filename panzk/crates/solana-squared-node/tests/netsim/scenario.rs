@@ -131,7 +131,7 @@ pub enum Step {
     Deposit { user: u64, lamports: u64 },
     /// All of these at once, `after` milliseconds from now, for `ms`.
     Down { who: Vec<PeerId>, torn: bool, after: u64, ms: u64 },
-    /// It stops for good, and nobody starts it again, also when the storm is over.
+    /// A prover stops for good at the next job that it is given, which it takes with it, and nobody starts it again, also when the storm is over.
     Gone(PeerId),
     /// One, the next time that it is about to send what the moment `at` is named for. `silent`: it signed that and it is lost.
     /// `with`: who goes down in the same instant, before anything of that has arrived anywhere.

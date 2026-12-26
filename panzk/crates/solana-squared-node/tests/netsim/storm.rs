@@ -146,8 +146,7 @@ struct Storm {
     trouble: u64,
     /// How many alerts were read.
     alerts: usize,
-    /// Who stopped for good, the provers that were up, and what each node last said of L1, in which life.
-    gone: BTreeSet<PeerId>,
+    /// The provers that were up, and what each node last said of L1, in which life.
     provers: BTreeSet<PeerId>,
     views: BTreeMap<PeerId, (u64, u64, u64)>,
     given: BTreeMap<usize, u64>,
@@ -690,7 +689,7 @@ impl World for Storm {
         let mut s = Sim::with_purse(&c, of.seed, of.corrupt, Some(worth(&c, 1_000 * SOL)), purse);
         s.weather.drift = Some(of.drift.iter().copied().collect());
         Storm {
-            s, of: of.clone(), life: 0, paid: vec![], blind: vec![], trades: vec![], doing: vec![], people: (0..PEOPLE).map(|i| Person { of: Trader::new(i as u8), funded: None }).collect(), wants: vec![], offers: vec![], read: (0, 0), newest: 0, slowest: 0, rough: 0, trouble: 0, alerts: 0, gone: BTreeSet::new(), provers: BTreeSet::new(), views: BTreeMap::new(), given: BTreeMap::new(), told: Told::new(), receipts: Receipts::default(), calm: None, rivals: vec![], looked: 0, moved: 0, at: (0, 0),
+            s, of: of.clone(), life: 0, paid: vec![], blind: vec![], trades: vec![], doing: vec![], people: (0..PEOPLE).map(|i| Person { of: Trader::new(i as u8), funded: None }).collect(), wants: vec![], offers: vec![], read: (0, 0), newest: 0, slowest: 0, rough: 0, trouble: 0, alerts: 0, provers: BTreeSet::new(), views: BTreeMap::new(), given: BTreeMap::new(), told: Told::new(), receipts: Receipts::default(), calm: None, rivals: vec![], looked: 0, moved: 0, at: (0, 0),
         }
     }
 
@@ -753,9 +752,7 @@ impl World for Storm {
             }
             Step::Down { who, torn, after, ms } => self.go_down(who, *torn, *after, *ms),
             Step::Gone(p) => {
-                self.s.falls(*p, false, scenario::ALWAYS);
-                self.s.queue.retain(|_, e| !matches!(e, Event::Up(q) if q == p));
-                self.gone.insert(*p);
+                self.s.leaves.insert(*p);
                 self.count("a prover gone for good");
             }
             Step::Dies { who, at, silent, torn, ms, with } => {
@@ -831,7 +828,7 @@ impl World for Storm {
         self.s.faults = CALM;
         self.s.crashes.clear();
         self.s.weather.clears();
-        let down: Vec<PeerId> = self.s.nodes.iter().filter(|n| n.1.is_none() && !self.gone.contains(n.0)).map(|n| *n.0).collect();
+        let down: Vec<PeerId> = self.s.nodes.iter().filter(|n| n.1.is_none() && !self.s.leaves.contains(n.0)).map(|n| *n.0).collect();
         down.into_iter().for_each(|p| self.s.up(p));
         self.s.queue.retain(|_, e| !matches!(e, Event::Down(..)));
         self.watch();
