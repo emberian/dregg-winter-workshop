@@ -34,7 +34,9 @@ Handlers interpret syntax trees directly into finite coin-indexed distributions 
 * `decisionRule_exposure_lt_threshold`, `voteRule_exposure_lt_threshold`, and `kemReleaseReduction`:
   adaptive-corruption BFT share-exposure invariants `f + e < k` (with the six-round natural-rule
   refuter `tooth_naturalRule_six_round_all_shares_leaked`) and the separate exact `M`-slot to
-  single-key `IND-CCA` KEM advantage reduction (`kemReleaseReduction_advantage_eq`).
+  single-key `IND-CCA` KEM advantage reduction (`kemReleaseReduction_advantage_eq`). The lock
+  premise C2 of the vote rule is proved of every execution the four-seat machine `VoteReplay`
+  lets through (`VoteReplay.replay_lockC2`, `VoteReplay.replay_exposure_lt_threshold`).
 -/
 
 namespace Dsig.Prelude.OracleComp
