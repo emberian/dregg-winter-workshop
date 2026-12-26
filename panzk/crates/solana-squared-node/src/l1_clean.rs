@@ -132,13 +132,13 @@ pub fn leaves(exits: &[Exit]) -> Result<Vec<ExitLeaf>, String> {
         .collect())
 }
 
-pub(super) fn root(vault: &Address, seq: u64, exits: &[ExitLeaf]) -> Result<Address, String> {
+pub(super) fn root(vault: &Address, exits: &[ExitLeaf]) -> Result<Address, String> {
     if exits.len() > vault::MAX_EXITS_V3
         || exits.iter().any(|x| x.decimals > 255 || if x.mint == [0; 32] { x.decimals != 0 } else { x.call_hash != [0; 32] })
     {
         return Err("invalid custody exits".into());
     }
-    Ok(vault::exit_v3_root(&HostKeccak256, vault, seq, exits))
+    Ok(vault::exit_v3_root(&HostKeccak256, vault, exits))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -154,8 +154,8 @@ impl Rotation {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Frame {
-    /// The proof binds the exit tree to this batch. Retain the expected
-    /// sequence locally as well, including when the tree is empty.
+    /// The batch whose outbox the exits go to. The exit tree does not depend on it; the client
+    /// compares it with the vault's counter before it submits.
     pub batch: u64,
     pub statement: vault::SettleStatementV3,
     pub rotation: Option<Rotation>,
@@ -238,7 +238,7 @@ impl Head {
                 pre_root: self.state,
                 post_root: post,
                 next_committee_or_enc_update: rotation.map_or([0; 32], |r| r.commitment()),
-                exits_merkle_root: root(&vault, self.batch, exits)?,
+                exits_merkle_root: root(&vault, exits)?,
                 exits_count: exits.len() as u32,
                 exits_sol_total: exits_sol,
                 proved_committee_root: if self.can_self_propose() && consumed_to > self.consumed { [0; 32] } else { self.committee },
@@ -688,7 +688,7 @@ impl<R: L1Rpc> VaultClient<R> {
         if exits.len() > vault::MAX_EXITS_V3 || record.exits_count != exits.len() as u64 {
             return Err("wrong exit count".into());
         }
-        let (root, path) = vault::exit_v3_proof(&HostKeccak256, &self.vault_address, seq, exits, index);
+        let (root, path) = vault::exit_v3_proof(&HostKeccak256, &self.vault_address, exits, index);
         if record.exits_merkle_root != root {
             return Err("exit list does not match outbox".into());
         }
@@ -1216,7 +1216,10 @@ mod tests {
         };
         let f = head.frame([3; 32], [4; 32], &l, 7, [0; 32], None, None).unwrap();
         assert_eq!((f.statement.exits_count, f.statement.exits_sol_total), (5, 1_016));
-        assert_eq!(f.statement.exits_merkle_root, root(&[3; 32], 5, &l).unwrap());
+        assert_eq!(f.statement.exits_merkle_root, root(&[3; 32], &l).unwrap());
+        // The tree is the same whichever batch settles it: a proof cannot know L1's counter.
+        let later = Head { batch: 6, ..head }.frame([3; 32], [4; 32], &l, 7, [0; 32], None, None).unwrap();
+        assert_eq!((later.batch, later.statement.exits_merkle_root), (6, f.statement.exits_merkle_root));
         assert!(Head { reserve: 1_015, ..head }.frame([3; 32], [4; 32], &l, 7, [0; 32], None, None).is_err());
     }
 

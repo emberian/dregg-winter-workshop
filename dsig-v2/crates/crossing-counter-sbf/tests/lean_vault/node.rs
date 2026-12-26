@@ -363,7 +363,7 @@ fn vault_v3_sol_lifecycle_settle_lag_force_window_and_outbox_close() {
         v::ExitV3 { mint: [0; 32], amount: 2_000_000, decimals: 0, recipient: *bob.as_array(), call_hash: [0; 32] },
         v::ExitV3 { mint: [0; 32], amount: 500_000, decimals: 0, recipient: v::SETTLER_SENTINEL_V3, call_hash: [0; 32] },
     ];
-    let exits_root_b0 = v::exit_v3_root(&H, vault.as_array(), 0, &exits_b0);
+    let exits_root_b0 = v::exit_v3_root(&H, vault.as_array(), &exits_b0);
     let root_1 = [0x20u8; 32];
     let receipt_pk = Address::new_from_array([0x60; 32]);
     let outbox_0 = at(&[v::OUTBOX_V3_SEED, vault.as_ref(), &0u64.to_le_bytes()]);
@@ -543,7 +543,7 @@ fn vault_v3_sol_lifecycle_settle_lag_force_window_and_outbox_close() {
     assert_eq!((empty.last_inbox_progress_slot, empty.last_settle_slot), (300, 300));
 
     // `OP_CLAIM_EXIT (4)` on Batch 0 (`outbox_0`): claim exit 0 (Bob) and exit 1 (`SETTLER_SENTINEL` -> `opener`), closing `outbox_0`!
-    let (_, sibs_0) = v::exit_v3_proof(&H, vault.as_array(), 0, &exits_b0, 0);
+    let (_, sibs_0) = v::exit_v3_proof(&H, vault.as_array(), &exits_b0, 0);
     let claim_0_ix = v::encode_claim_exit_v3(0, 0, &exits_b0[0], &sibs_0);
     let claim_0_accts = metas(&v::claim_exit_sol_v3_accounts(*vault.as_array(), *outbox_0.as_array(), *bob.as_array(), *opener.as_array()));
     let bob_pre = b.get(&bob).lamports;
@@ -552,7 +552,7 @@ fn vault_v3_sol_lifecycle_settle_lag_force_window_and_outbox_close() {
     // Double-claim is refused at bitmap check 412!
     assert_eq!(send_lean(&mut b, PROGRAM, &[], claim_0_accts, claim_0_ix.to_vec(), &[]), Err(Some(412)));
 
-    let (_, sibs_1) = v::exit_v3_proof(&H, vault.as_array(), 0, &exits_b0, 1);
+    let (_, sibs_1) = v::exit_v3_proof(&H, vault.as_array(), &exits_b0, 1);
     let claim_1_ix = v::encode_claim_exit_v3(0, 1, &exits_b0[1], &sibs_1);
     let claim_1_accts = metas(&v::claim_exit_sol_v3_accounts(*vault.as_array(), *outbox_0.as_array(), *opener.as_array(), *opener.as_array()));
     let opener_pre = b.get(&opener).lamports;
@@ -560,6 +560,112 @@ fn vault_v3_sol_lifecycle_settle_lag_force_window_and_outbox_close() {
     send_lean(&mut b, PROGRAM, &[], claim_1_accts, claim_1_ix.to_vec(), &[]).unwrap();
     assert_eq!(b.get(&opener).lamports - opener_pre, 500_000 + outbox_rent);
     assert!(b.lean.get_account(&outbox_0).is_none(), "BatchOutbox must close once claimed_count == exits_count");
+}
+
+/// A leaf names its vault and its place in the tree, and no batch: a settlement's statement has no word for the
+/// number L1 gives it, so a proof could not be held to one. One list of exits settles twice in a row under one
+/// root and each outbox pays by the same path. A tree whose leaves hash a batch number settles as well, and then
+/// pays nobody: that is what a prover could have done to every exit of a batch.
+#[test]
+fn an_exit_tree_is_of_no_batch_number() {
+    use dsig_solana_wire::keccak::Keccak256Oracle as _;
+    let mut b = both();
+    b.clock(100, 1_000);
+    let me = b.payer.pubkey();
+    let (genesis, comm) = ([0x10u8; 32], [0x11u8; 32]);
+    let (vault, _, _) = init_clean_vault(&mut b, [0x77; 32], comm, genesis, 50, 100, 200);
+    let bob = Keypair::new_from_array([0x71; 32]).pubkey();
+    let opener = Keypair::new_from_array([0x72; 32]).pubkey();
+    b.put(bob, SYSTEM, 1_000_000, vec![]);
+    b.put(opener, SYSTEM, 1_000_000, vec![]);
+    let inbox_0 = at(&[v::INBOX_V3_SEED, vault.as_ref(), &0u64.to_le_bytes()]);
+    send_lean(
+        &mut b,
+        PROGRAM,
+        &[],
+        metas(&v::enqueue_sol_v3_accounts(*me.as_array(), *vault.as_array(), *inbox_0.as_array(), *SYSTEM.as_array())),
+        v::encode_enqueue_v3(&[0; 32], 3_000_000, me.as_array(), bob.as_array(), v::INBOX_KIND_DEPOSIT, 0, b""),
+        &[],
+    )
+    .unwrap();
+    let tip = v::VaultV3::from_bytes(&b.get(&vault).data).unwrap().inbox_chain;
+    // An amount that the ledger's deposit could not take would wait in the queue for ever, and everything behind it.
+    let inbox_1 = at(&[v::INBOX_V3_SEED, vault.as_ref(), &1u64.to_le_bytes()]);
+    let too_much = |b: &mut Both, amount: u64| {
+        send_lean(
+            b,
+            PROGRAM,
+            &[],
+            metas(&v::enqueue_sol_v3_accounts(*me.as_array(), *vault.as_array(), *inbox_1.as_array(), *SYSTEM.as_array())),
+            v::encode_enqueue_v3(&[0; 32], amount, me.as_array(), bob.as_array(), v::INBOX_KIND_DEPOSIT, 0, b""),
+            &[],
+        )
+    };
+    assert_eq!(too_much(&mut b, 1 << 62), Err(Some(209)));
+    assert_eq!(too_much(&mut b, u64::MAX), Err(Some(209)));
+
+    let exit = v::ExitV3 { mint: [0; 32], amount: 1_000_000, decimals: 0, recipient: *bob.as_array(), call_hash: [0; 32] };
+    let (root, path) = v::exit_v3_proof(&H, vault.as_array(), &[exit], 0);
+    let outbox = |seq: u64| at(&[v::OUTBOX_V3_SEED, vault.as_ref(), &seq.to_le_bytes()]);
+    let settle = |b: &mut Both, seq: u64, exits_merkle_root: [u8; 32]| {
+        let stmt = v::SettleStatementV3 {
+            instance_id: *vault.as_array(),
+            pre_root: if seq == 0 { genesis } else { [0x20 + seq as u8 - 1; 32] },
+            post_root: [0x20 + seq as u8; 32],
+            next_committee_or_enc_update: [0; 32],
+            exits_merkle_root,
+            exits_count: 1,
+            exits_sol_total: 1_000_000,
+            proved_committee_root: comm,
+            consumed_inbox_chain: if seq == 0 { tip } else { [0; 32] },
+            consumed_to: 1,
+            l1_ref_slot: 100,
+        };
+        let rcpt = Address::new_from_array([0xA0 + seq as u8; 32]);
+        b.put(rcpt, DECIDER_PROGRAM, 10_000_000, stmt.to_verified_receipt(&CIRCUIT_KEY_ID, &[1; 32], &[2; 32], opener.as_array()).to_vec());
+        let accounts = metas(&v::settle_v3_accounts(
+            *me.as_array(),
+            *vault.as_array(),
+            *rcpt.as_array(),
+            *outbox(seq).as_array(),
+            *SYSTEM.as_array(),
+            *vault.as_array(),
+            *vault.as_array(),
+        ));
+        send_lean(b, PROGRAM, &[], accounts, vec![v::OP_SETTLE], &[]).unwrap();
+        assert_eq!(v::BatchOutboxV3::from_bytes(&b.get(&outbox(seq)).data).unwrap().exits_merkle_root, exits_merkle_root);
+    };
+    let claim = |b: &mut Both, seq: u64| {
+        let accounts = metas(&v::claim_exit_sol_v3_accounts(*vault.as_array(), *outbox(seq).as_array(), *bob.as_array(), *opener.as_array()));
+        send_lean(b, PROGRAM, &[], accounts, v::encode_claim_exit_v3(seq, 0, &exit, &path).to_vec(), &[])
+    };
+
+    // The same root in batches 0 and 1, and the same path pays in both.
+    settle(&mut b, 0, root);
+    settle(&mut b, 1, root);
+    let had = b.get(&bob).lamports;
+    claim(&mut b, 1).unwrap();
+    claim(&mut b, 0).unwrap();
+    assert_eq!(b.get(&bob).lamports - had, 2_000_000);
+    assert!(b.lean.get_account(&outbox(0)).is_none() && b.lean.get_account(&outbox(1)).is_none());
+
+    // Leaves that hash the batch number give another root. It settles, since no check can tell, and its exit is lost.
+    let numbered = H.keccak256_slices(&[
+        v::EXIT_LEAF_TAG_V3,
+        vault.as_array(),
+        &2u64.to_le_bytes(),
+        &0u64.to_le_bytes(),
+        &exit.mint,
+        &exit.amount.to_le_bytes(),
+        &exit.decimals.to_le_bytes(),
+        &exit.recipient,
+        &exit.call_hash,
+    ]);
+    let other = v::exit_v3_root_of_path(&H, numbered, 0, &path);
+    assert_ne!(other, root);
+    settle(&mut b, 2, other);
+    assert_eq!(claim(&mut b, 2), Err(Some(411)));
+    assert_eq!(v::VaultV3::from_bytes(&b.get(&vault).data).unwrap().sol_reserve, 0);
 }
 
 #[test]
@@ -647,7 +753,7 @@ fn vault_v3_spl_and_token2022_auto_reserve_and_fee_on_transfer_tooth() {
             recipient: *bob.as_array(),
             call_hash: [0; 32],
         }];
-        let (exits_root, sibs) = v::exit_v3_proof(&H, vault.as_array(), 0, &exits, 0);
+        let (exits_root, sibs) = v::exit_v3_proof(&H, vault.as_array(), &exits, 0);
         let v_now = v::VaultV3::from_bytes(&b.get(&vault).data).unwrap();
         let stmt = v::SettleStatementV3 {
             instance_id: *vault.as_array(),
@@ -806,9 +912,9 @@ fn vault_v3_wind_out_reclaim_unconsumed_and_escape_frozen_sol_and_spl() {
     b.put(opener, SYSTEM, 1_000_000, vec![]);
     let call = v::ExitV3 { mint: [0; 32], amount: 1_000_000, decimals: 0, recipient: *alice.as_array(), call_hash: [7; 32] };
     let exits = [call, v::ExitV3 { recipient: v::SETTLER_SENTINEL_V3, ..call }];
-    let (root, _) = v::exit_v3_proof(&H, vault.as_array(), 0, &exits, 0);
+    let (root, _) = v::exit_v3_proof(&H, vault.as_array(), &exits, 0);
     let claim = |i: usize| {
-        let (_, path) = v::exit_v3_proof(&H, vault.as_array(), 0, &exits, i);
+        let (_, path) = v::exit_v3_proof(&H, vault.as_array(), &exits, i);
         v::encode_claim_exit_v3(0, i as u64, &exits[i], &path).to_vec()
     };
     let to = |dest: Address| metas(&v::claim_exit_sol_v3_accounts(*vault.as_array(), *outbox.as_array(), *dest.as_array(), *opener.as_array()));

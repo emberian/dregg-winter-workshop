@@ -134,7 +134,7 @@ test("the published batch includes call siblings and the settler sentinel in the
     { kind: 0, recipient_hex: hex(key(3)), lamports: "17" }];
   const proof = nativeExitProof(n.vault, 6n, exits, 2);
   assert.equal(proof.siblings.length, 11);
-  const leaf = (i, amount, to, call) => hash(Buffer.from("SSQEXIT3"), vault, le(6), le(i), key(0), le(amount), le(0), key(to), key(call));
+  const leaf = (i, amount, to, call) => hash(Buffer.from("SSQEXIT3"), vault, le(i), key(0), le(amount), le(0), key(to), key(call));
   assert.equal(proof.siblings[0], hex(key(0)));
   assert.equal(proof.siblings[1], hex(hash(Buffer.from("SSQENOD3"), leaf(0, 5, 255, 0), leaf(1, 7, 2, 4))));
   assert.throws(() => nativeExitProof(n.vault, 6n, exits, 1), /native value/);
@@ -190,7 +190,7 @@ test("SOL and token payouts sign only the pinned vault, outbox, refund or checke
     await client.deposit(hex(recipient),17n,hex(mint));
     assert.equal(sent.at(-1).op, 2);
     if (isToken) assert.equal(sent.at(-1).metas[6], reserve);
-    let root = hash(Buffer.from("SSQEXIT3"), vault, le(6), le(0), mint, le(17), le(decimals), recipient, key(0)), empty = key(0);
+    let root = hash(Buffer.from("SSQEXIT3"), vault, le(0), mint, le(17), le(decimals), recipient, key(0)), empty = key(0);
     const siblings = [];
     for (let i=0; i<11; i++) {
       siblings.push(hex(empty));

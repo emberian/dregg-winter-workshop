@@ -39,7 +39,7 @@ export function nativeExitProof(vault: string, batch: bigint, exits: NodeBatch["
   if (!x || x.kind === 1 || exits.length > 2048) throw new Error("No native value exit at this index.");
   const settler = hex(tag("SSQ exit to whoever settled this"));
   const to = (e: typeof x) => e.kind === 0 && e.recipient_hex === settler ? "ff".repeat(32) : e.recipient_hex;
-  const leaf = concat([tag("SSQEXIT3"), unhex(vault), le(batch)]), zero = unhex(SOL);
+  const leaf = concat([tag("SSQEXIT3"), unhex(vault)]), zero = unhex(SOL);
   let layer = exits.map((e, i) => {
     // l1_clean::leaves pays every non-call as lamports, including returned entries.
     return keccak_256(concat([leaf, le(BigInt(i)), zero, le(BigInt(e.lamports)), le(0n), unhex(to(e)), e.kind === 1 ? unhex(e.what_hex) : zero]));

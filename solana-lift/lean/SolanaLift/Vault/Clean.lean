@@ -9,7 +9,7 @@ import SolanaLift.Vault.Invokes
 Implements the 7-opcode non-reentrant Solana² L1 custody vault (`[1, 2, 3, 4, 5, 6, 7]`):
 1. `OP_INIT_VAULT (1)` — Creates the 416-byte `Vault` PDA (`[b"SSQVAULT", authority, namespace]`).
 2. `OP_ENQUEUE (2)` — Appends a SOL (`mint == [0; 32]`) or SPL Token / Token-2022 (`mint != [0; 32]`)
-   `InboxRecord` PDA (`[b"SSQINBOX", vault, seq_le8]`), auto-initializing the canonical reserve ATA
+   `InboxRecord` PDA (`[b"SSQINBOX", vault, seq_le8]`) of an amount below `2^62`, auto-initializing the canonical reserve ATA
    `[b"SSQRESRV", vault, mint]` on first deposit and verifying exact reserve balance delta `post - pre == amount`.
 3. `OP_SETTLE (3)` — Verifies an external `>= 448`-byte `VerifiedReceipt` (`status == 2`,
    `owner == vault.decider_program`, `vk == vault.vk_hash`), monotonic non-suicidal `l1_ref_slot`
@@ -319,10 +319,12 @@ def paySolFromVault (r : Nat) (v dest amount : E) : Stm :=
 
 def fExitRoot : Nat := 5
 
-/-- Computes the 168-byte `SSQEXIT3` leaf for `(cVault, ixd[1..129))` and climbs 11 `SSQENOD3` levels into `cDigest1`. -/
+/-- Computes the 160-byte `SSQEXIT3` leaf for `(cVault, ixd[9..129))` and climbs 11 `SSQENOD3` levels into `cDigest1`.
+The batch number is not in it: the outbox the root is compared with is already the one of that batch, and a
+settlement's statement has no word that could say which number its exit tree was made for. -/
 def exitMerkleRootF : Stm := .all [
   putName 0 "SSQEXIT3",
-  hash (lit cDigest1) [(lit (nameAt 0), 8), (at_ cVault + lit aKey, 32), (ixd + 1, 128)],
+  hash (lit cDigest1) [(lit (nameAt 0), 8), (at_ cVault + lit aKey, 32), (ixd + lit cxExitIdx, 120)],
   putName 1 "SSQENOD3",
   put cIdx (w8 ixd cxExitIdx),
   put cSibPtr (ixd + lit cxSiblings),
@@ -405,6 +407,8 @@ def enqueue : Stm :=
     put cSeq (vf v v3InboxSeq),
     must 208 (ne (at_ cSeq) (.lit 0xffffffffffffffff)),
     put cAmount (w8 ixd 33),
+    -- The ledger's deposit steps take an amount below `2^62` for granted. A token's supply may be more.
+    must 209 (lt (at_ cAmount) (.lit 0x4000000000000000)),
     put cDecimals (w1 ixd 109),
     clock,
     put cNow slotNow,

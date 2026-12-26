@@ -170,7 +170,7 @@ impl Custody {
                 }
                 let x = v::ExitV3 { mint: mint.0, recipient: recipient.0, amount: amount.0, decimals: u64::from(*decimals), call_hash: SYSTEM };
                 let path = siblings.map(|h| h.0);
-                let leaf = v::exit_v3_leaf(&H, &key, batch.0, index.0, &x);
+                let leaf = v::exit_v3_leaf(&H, &key, index.0, &x);
                 if v::exit_v3_root_of_path(&H, leaf, index.0, &path) != ob.exits_merkle_root {
                     return Err("exit proof does not match the outbox".into());
                 }

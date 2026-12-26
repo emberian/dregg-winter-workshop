@@ -1657,19 +1657,19 @@ pub fn inbox_chain_link_v3(
     ])
 }
 
-/// 168-byte exit leaf hash:
-/// `Keccak256(b"SSQEXIT3" || vault (32) || batch_seq_le8 (8) || exit_idx_le8 (8) || mint (32) || amount_le8 (8) || decimals_le8 (8) || recipient (32) || call_hash (32))`.
+/// 160-byte exit leaf hash:
+/// `Keccak256(b"SSQEXIT3" || vault (32) || exit_idx_le8 (8) || mint (32) || amount_le8 (8) || decimals_le8 (8) || recipient (32) || call_hash (32))`.
+/// A leaf does not name its batch. The outbox whose root it is compared with is the batch's own, and a
+/// settlement's statement has no word that could say which number its tree was made for.
 pub fn exit_v3_leaf(
     h: &impl Keccak256Oracle,
     vault: &[u8; 32],
-    batch_seq: u64,
     exit_idx: u64,
     exit: &ExitV3,
 ) -> Digest {
     h.keccak256_slices(&[
         EXIT_LEAF_TAG_V3,
         vault,
-        &batch_seq.to_le_bytes(),
         &exit_idx.to_le_bytes(),
         &exit.mint,
         &exit.amount.to_le_bytes(),
@@ -1703,14 +1703,14 @@ pub fn exit_v3_root_of_path(
 
 /// Compute the canonical depth-11 (`2,048`-leaf, `[0u8; 32]` empty leaves) `exits_merkle_root` for `exits`
 /// (`[0u8; 32]` when `exits.is_empty()`).
-pub fn exit_v3_root(h: &impl Keccak256Oracle, vault: &[u8; 32], batch_seq: u64, exits: &[ExitV3]) -> Digest {
+pub fn exit_v3_root(h: &impl Keccak256Oracle, vault: &[u8; 32], exits: &[ExitV3]) -> Digest {
     assert!(exits.len() <= MAX_EXITS_V3, "exits exceed MAX_EXITS_V3 (2048)");
     if exits.is_empty() {
         return [0u8; 32];
     }
     let mut layer = [[0u8; 32]; MAX_EXITS_V3];
     for (i, x) in exits.iter().enumerate() {
-        layer[i] = exit_v3_leaf(h, vault, batch_seq, i as u64, x);
+        layer[i] = exit_v3_leaf(h, vault, i as u64, x);
     }
     let mut width = MAX_EXITS_V3;
     for _ in 0..EXIT_V3_DEPTH {
@@ -1727,14 +1727,13 @@ pub fn exit_v3_root(h: &impl Keccak256Oracle, vault: &[u8; 32], batch_seq: u64, 
 pub fn exit_v3_proof(
     h: &impl Keccak256Oracle,
     vault: &[u8; 32],
-    batch_seq: u64,
     exits: &[ExitV3],
     target_idx: usize,
 ) -> (Digest, [[u8; 32]; EXIT_V3_DEPTH]) {
     assert!(!exits.is_empty() && exits.len() <= MAX_EXITS_V3 && target_idx < exits.len());
     let mut layer = [[0u8; 32]; MAX_EXITS_V3];
     for (i, x) in exits.iter().enumerate() {
-        layer[i] = exit_v3_leaf(h, vault, batch_seq, i as u64, x);
+        layer[i] = exit_v3_leaf(h, vault, i as u64, x);
     }
     let mut siblings = [[0u8; 32]; EXIT_V3_DEPTH];
     let mut idx = target_idx;
@@ -2539,11 +2538,11 @@ mod tests {
             ExitV3 { mint: [0; 32], amount: 789, decimals: 0, recipient: SETTLER_SENTINEL_V3, call_hash: [0; 32] },
         ];
         let vault_pk = [0xEE; 32];
-        let root = exit_v3_root(&H, &vault_pk, 7, &exits);
+        let root = exit_v3_root(&H, &vault_pk, &exits);
         for (idx, x) in exits.iter().enumerate() {
-            let (p_root, sibs) = exit_v3_proof(&H, &vault_pk, 7, &exits, idx);
+            let (p_root, sibs) = exit_v3_proof(&H, &vault_pk, &exits, idx);
             assert_eq!(p_root, root);
-            let leaf = exit_v3_leaf(&H, &vault_pk, 7, idx as u64, x);
+            let leaf = exit_v3_leaf(&H, &vault_pk, idx as u64, x);
             assert_eq!(exit_v3_root_of_path(&H, leaf, idx as u64, &sibs), root);
         }
 

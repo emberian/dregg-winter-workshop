@@ -89,7 +89,7 @@ fn exit(b: &mut Both, to: Address, asked: &[u8], n: u64, index: usize, extra_sol
         exits[other].amount = extra_sol;
     }
 
-    let (exits_root, sibs) = exit_v3_proof(&H, vault.as_array(), batch_seq, &exits, index);
+    let (exits_root, sibs) = exit_v3_proof(&H, vault.as_array(), &exits, index);
     let mut post_root = v_state.state_root;
     post_root[0] = post_root[0].wrapping_add(1);
     let consumed_chain = if v_state.consumed_seq == v_state.inbox_seq { [0; 32] } else { v_state.inbox_chain };

@@ -1434,7 +1434,7 @@ impl<R: L1Rpc> VaultClient<R> {
             if seq >= self.head()?.batch { return Err(format!("batch {seq} is not settled")); }
             let Some(record) = self.outbox(seq)? else { return Ok(None) };
             let (_, exits) = batch(seq)?;
-            let root = clean::root(&self.vault_address, seq, &clean::leaves(&exits)?)?;
+            let root = clean::root(&self.vault_address, &clean::leaves(&exits)?)?;
             if root != record.exits_merkle_root || exits.len() as u64 != record.exits_count { return Err("exits do not match the outbox".into()); }
             return Ok(Some(Payout { first: seq, last: seq, own: 0..exits.len(), exits }));
         }

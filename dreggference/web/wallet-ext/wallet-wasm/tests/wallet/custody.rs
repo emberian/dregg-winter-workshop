@@ -159,7 +159,7 @@ fn sol_and_spl_exit_proofs_and_escape_receipts() {
     a.frozen = true;
     for (mint,dec) in [(ZERO,0),([14;32],6)] {
         let x = v::ExitV3 { mint, amount: 31, decimals: dec, recipient: [8;32], call_hash: ZERO };
-        let (root,path) = v::exit_v3_proof(&H,&key,5,&[x;10],9);
+        let (root,path) = v::exit_v3_proof(&H,&key,&[x;10],9);
         let mut ob = v::BatchOutboxV3 { exits_merkle_root:root, opener:[12;32], exits_count:10, claimed_count:0, claimed_bitmap:[0;256] };
         let claim = |o: &v::BatchOutboxV3| json!({"claim":{"outbox":hex(&o.to_bytes()),"batch":"5","index":"9","mint":hex(&mint),
             "amount":"31","decimals":dec,"recipient":hex(&x.recipient),"siblings":path.map(|s|hex(&s))}});
