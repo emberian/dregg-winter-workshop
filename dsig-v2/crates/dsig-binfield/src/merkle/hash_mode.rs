@@ -52,8 +52,6 @@ fn keccak_digest(width: DigestWidth, input: &mut [u8]) -> BinDigest {
     out
 }
 
-/// Messages hashed side by side, as many as the widest batch of permutations takes.
-const LANES: usize = 8;
 /// The bytes of a block of Keccak-256.
 const RATE: usize = 136;
 
@@ -62,12 +60,12 @@ const RATE: usize = 136;
 fn keccak_digests(width: DigestWidth, message: impl Fn(usize, &mut Vec<u8>), out: &mut [BinDigest]) {
     let w = width.bytes();
     let mut input = Vec::new();
-    for (batch, out) in out.chunks_mut(LANES).enumerate() {
+    for (batch, out) in out.chunks_mut(BATCH).enumerate() {
         input.clear();
         let mut size = 0;
         for i in 0..out.len() {
             let start = input.len();
-            message(batch * LANES + i, &mut input);
+            message(batch * BATCH + i, &mut input);
             let len = input.len() - start;
             // The padding: a one after the message and one at the end of its last block.
             let padded = (len / RATE + 1) * RATE;
@@ -337,7 +335,7 @@ fn hash_keccak_leaves_into<F: Field>(
     out: &mut [BinDigest],
 ) {
     assert!(width > 0 && values.len() == out.len() * width);
-    par::for_each_chunk_mut(out, 256, |offset, chunk| {
+    par::for_each_aligned_chunk_mut(out, BATCH, 256 / BATCH, |offset, chunk| {
         let leaf = |i: usize, input: &mut Vec<u8>| {
             let index = offset + i;
             input.extend_from_slice(&keccak_header(DOMAIN_LEAF, tree, 0, (first + index) as u64));
@@ -485,6 +483,15 @@ mod tests {
     /// left of one, and for messages that end just before, at and past the end of a block.
     #[test]
     fn keccak_batches_are_the_single_hashes() {
+        // Several worker chunks and one partial batch, at a nonzero starting address.
+        let hash = BinMerkleHash::keccak(DigestWidth::W32);
+        let input: Vec<_> = (0..8195).map(GF2_64).collect();
+        let mut leaves = vec![[0; BIN_DIGEST_BYTES]; input.len()];
+        hash.hash_leaves_gf64_at(3, 5, &input, 1, &mut leaves);
+        for (i, (leaf, word)) in leaves.iter().zip(&input).enumerate() {
+            assert_eq!(*leaf, hash.hash_field_leaf(3, 5 + i as u64, core::slice::from_ref(word)));
+        }
+
         let values: Vec<GF2_64> = (0..40u64 * 21).map(|i| GF2_64(i.wrapping_mul(0x9E37_79B9_7F4A_7C15))).collect();
         for digest in [DigestWidth::W32, DigestWidth::W40, DigestWidth::W48] {
             let hash = BinMerkleHash::keccak(digest);

@@ -24,6 +24,10 @@ use dsig_field::par;
 use crate::ext::{BinExt, ChallengeField};
 use crate::gf64::GF2_64;
 
+// Split batched hashes in units of the widest permutation. Only the end
+// of a level can leave a partial batch, regardless of the worker count.
+const BATCH: usize = 8;
+
 mod hash_mode;
 pub use dsig_field::binmerkle::DigestWidth;
 pub use hash_mode::{BinMerkleHash, MerkleKind};
@@ -91,7 +95,7 @@ impl BinMerkleTree {
             let (upper, lower) = nodes.split_at_mut(width);
             let children = &lower[..width];
             let parents = &mut upper[half..width];
-            par::for_each_chunk_mut(parents, 512, |off, chunk| {
+            par::for_each_aligned_chunk_mut(parents, BATCH, 512 / BATCH, |off, chunk| {
                 hash(
                     level,
                     off as u64,
@@ -292,9 +296,8 @@ pub(super) fn hash_gf64_columns(
     word: impl Fn(usize, usize) -> GF2_64 + Sync,
 ) {
     const RATE_LANES: usize = 17;
-    const BATCH: usize = 8;
     assert!(tree < 256, "binary Merkle tree id out of range");
-    par::for_each_chunk_mut(out, 256, |off, chunk| {
+    par::for_each_aligned_chunk_mut(out, BATCH, 256 / BATCH, |off, chunk| {
         let mut states = [[0u64; 25]; BATCH];
         let mut i = 0usize;
         while i < chunk.len() {
@@ -361,10 +364,9 @@ pub fn hash_leaves_ext_into(tree: u64, values: &[BinExt], width: usize, out: &mu
 
 pub(super) fn hash_ext_fibers<E: ChallengeField>(digest: DigestWidth, tree: u64, values: &[E], width: usize, out: &mut [BinDigest]) {
     const RATE_LANES: usize = 17;
-    const BATCH: usize = 8;
     assert!(tree < 256, "binary Merkle tree id out of range");
     assert!(width > 0 && values.len() == out.len() * width);
-    par::for_each_chunk_mut(out, 256, |off, chunk| {
+    par::for_each_aligned_chunk_mut(out, BATCH, 256 / BATCH, |off, chunk| {
         let mut states = [[0u64; 25]; BATCH];
         let mut i = 0usize;
         while i < chunk.len() {
