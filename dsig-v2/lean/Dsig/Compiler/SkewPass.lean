@@ -192,6 +192,72 @@ def elimSplit {keep : List Nat} {c c' : SlabCall.Circuit} {kept : Array Nat}
   sound pub w hs := SlabLinElim.elimCompact_sound h pub w hs
   complete pub w hs := SlabLinElim.elimCompact_complete h pub w hs
 
+/-! ## A pass of witnesses as a skew pass
+
+For a statement `x`, the witnesses of a relation are the states of a computation in which a run goes from any
+witness to any other (`witnesses`): a pass of witnesses has no states between its ends. A `Split` is then a skew
+pass whose states are the target's witnesses, read in the source by `extract`, entered and left at every one
+(`Split.toSkew`). It can be left from every entrance whatever the target has run to, and entered from every
+exit whatever the source has run to, because `complete` lifts each source witness (`observable_toSkew`,
+`realizable_toSkew`). Linear elimination has both (`observable_elim`, `realizable_elim`), and so does a chain of
+two of them composed as skew passes (`observable_elim_comp`, `realizable_elim_comp`). -/
+
+/-- The witnesses of `R` at `x`, any one reaching any other. -/
+def witnesses {X W : Type} (R : X → W → Prop) (x : X) : Comp where
+  Ob := {w // R x w}
+  Hom _ _ := Unit
+  id _ := ()
+  comp _ _ := ()
+  id_comp _ := rfl
+  comp_id _ := rfl
+  assoc _ _ _ := rfl
+
+section
+variable {X W V : Type} {R : X → W → Prop} {S : X → V → Prop}
+
+/-- A pass of witnesses at `x` as a skew pass: a state is a witness of the target, read in the source by `extract`. -/
+def Split.toSkew (p : Split R S) (x : X) : Skew (witnesses R x) (witnesses S x) where
+  Ob := {v // S x v}
+  Hom _ _ := Unit
+  absOb v := ⟨p.extract x v.1, p.sound x v.1 v.2⟩
+  conOb v := v
+  abs _ := ()
+  con _ := ()
+  Enter := {v // S x v}
+  Leave := {v // S x v}
+  enter v := v
+  leave v := v
+
+theorem observable_toSkew (p : Split R S) (x : X) : Observable (p.toSkew x) :=
+  fun _ {z} _ => ⟨z, (), (), rfl⟩
+
+theorem realizable_toSkew (p : Split R S) (x : X) : Realizable (p.toSkew x) :=
+  fun _ {z} _ => ⟨⟨p.lift x z.1, p.complete x z.1 z.2⟩, (), (), rfl⟩
+end
+
+section
+variable {keep keep' : List Nat} {c c' c'' : SlabCall.Circuit} {kept kept' : Array Nat}
+
+theorem observable_elim (h : SlabLinElim.elimCompact keep c = some (c', kept)) (pub : List (BitVec 64)) :
+    Observable ((elimSplit h).toSkew pub) :=
+  observable_toSkew _ pub
+
+theorem realizable_elim (h : SlabLinElim.elimCompact keep c = some (c', kept)) (pub : List (BitVec 64)) :
+    Realizable ((elimSplit h).toSkew pub) :=
+  realizable_toSkew _ pub
+
+/-- Two eliminations, the second on what the first left, composed as skew passes, can be left as one. -/
+theorem observable_elim_comp (h : SlabLinElim.elimCompact keep c = some (c', kept))
+    (h' : SlabLinElim.elimCompact keep' c' = some (c'', kept')) (pub : List (BitVec 64)) :
+    Observable (Skew.comp ((elimSplit h).toSkew pub) ((elimSplit h').toSkew pub)) :=
+  observable_comp (observable_toSkew _ pub) (observable_toSkew _ pub)
+
+theorem realizable_elim_comp (h : SlabLinElim.elimCompact keep c = some (c', kept))
+    (h' : SlabLinElim.elimCompact keep' c' = some (c'', kept')) (pub : List (BitVec 64)) :
+    Realizable (Skew.comp ((elimSplit h).toSkew pub) ((elimSplit h').toSkew pub)) :=
+  realizable_comp (realizable_toSkew _ pub) (realizable_toSkew _ pub)
+end
+
 /-! ## Arms before their branch -/
 
 section
@@ -269,7 +335,8 @@ theorem alias_refuted {a : Cell} {v w : Val} (h : v ≠ w) : put (fun _ => w) a 
   simp [put, h]
 end
 
-#assert_std_axioms companion_conjoint observable_comp realizable_comp Split.iff elimSplit spec_sound spec_isSome spec_eq
+#assert_std_axioms companion_conjoint observable_comp realizable_comp Split.iff elimSplit observable_elim_comp realizable_elim_comp
+  spec_sound spec_isSome spec_eq
   trap_refuted load_before_store alias_refuted
 
 end Dsig.Compiler.SkewPass

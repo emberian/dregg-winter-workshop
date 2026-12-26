@@ -783,6 +783,10 @@ theorem build_spec (bit : Nat → Nat → Nat) : ∀ (gs : List (Gadget q)) (S :
 theorem init_inv : Inv (init : St q) :=
   ⟨by simp [init], fun h a b => by simp [init] at b; omega, fun c hc => by simp [init] at hc⟩
 
+/-- Every height of a built state above the input starts with the one wire. -/
+theorem build_oneInv (bit : Nat → Nat → Nat) (gs : List (Gadget q)) : OneInv (build bit gs) :=
+  (build_spec bit gs init init_inv).1.2.1
+
 /-! ## The finished circuit -/
 
 theorem toCircuit_layerAt (F : St q) (inSize : Nat) (link : Nat × Nat) (pub : List Nat) (h : Nat) :
@@ -813,8 +817,8 @@ theorem compile_sound_aux (bit : Nat → Nat → Nat) (gs : List (Gadget q)) (in
     (pub : List Nat) (input : Nat → Fin q) (h : (toCircuit (build bit gs) inSize link pub).Holds input) :
     ∀ g ∈ gs, g.Sem bit input := by
   obtain ⟨b1, _, b3⟩ := build_spec bit gs init init_inv
+  have cF := ctx_of h.1 (build_oneInv bit gs)
   change (toCircuit (gs.foldl (compileGadget bit) init) inSize link pub).Holds input at h
-  have cF := ctx_of h.1 b1.2.1
   refine b3 _ input (Ext.refl _) cF (fun c hc => ?_)
   have hl := b1.2.2 c hc
   have hl' : c.1 < (gs.foldl (compileGadget bit) init).hs.length - 1 := by omega

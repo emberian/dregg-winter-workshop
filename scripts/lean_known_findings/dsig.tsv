@@ -13,15 +13,11 @@ premise never established	Dsig.Compiler.PanCatenaWeld.PureExp.constsOk	size: con
 premise never established	Dsig.Compiler.PanCatenaWeld.PureStmt.constsOk	size: every constant of the statement below 2^64, checked before lowering
 premise never established	Dsig.Compiler.PanCatenaWeld.PureStmt.repsOk	size: every loop bound below 2^64
 premise never established	Dsig.Compiler.PanCatenaWeld.Region.wf	size: constants, table entries and loop bounds below 2^64
-premise never established	Dsig.Compiler.ProofCellSound	to prove: of each rewrite leaf used, by its denotation lemma
 premise never established	Dsig.Compiler.RegionDescriptor.BitsR	run: the wires carry the bits the builder assigned
-premise never established	Dsig.Compiler.SkewPass.Observable	to prove: of a pass; none is shown to have it
-premise never established	Dsig.Compiler.SkewPass.Realizable	to prove: of a pass; none is shown to have it
 premise never established	Dsig.Compiler.SlabCall.BlockOk	run: the block's rows hold, or its link into the coprocessor table does
 premise never established	Dsig.Compiler.SlabCall.Circuit.AndOnly	run: a shape test of the circuit (no mul rows, lookups or calls)
 premise never established	Dsig.Compiler.SlabCall.Circuit.WF	run: decidable well-formedness of the loaded circuit
 premise never established	Dsig.Compiler.SlabCall.Codes.Ok	meant: a numbering table whose index and words agree
-premise never established	Dsig.Compiler.SlabCall.FnOk	to prove: per coprocessor that its relation fixes outputs (e.g. KeccakCall.fns_ok)
 premise never established	Dsig.Compiler.SlabCall.Linked	run: the cross-table evaluation claims of dsig_slab::deferred
 premise never established	Dsig.Compiler.SlabCall.LinkedAll	run: the cross-table evaluation claims, block after block
 premise never established	Dsig.Compiler.SlabCall.MainAll	run: each deferring step's rows and links, as its main proof checks
@@ -127,7 +123,6 @@ premise never established	Dsig.Infer.StepClaim.holds	trust: the inference proof 
 premise never established	Dsig.Infer.linked	run: the receiver checks each claim's position, token, draw and state against the last
 premise never established	Dsig.LastProof.Cols	run
 premise never established	Dsig.LastProof.IsChain	run: the sponge schedule the last proof's table lays, call after call
-premise never established	Dsig.LastProof.WiredOn	to prove: from an accepted last proof
 premise never established	Dsig.Piop.Batch.Disjoint	meant: a batched layout whose blocks do not overlap
 premise never established	Dsig.Piop.KeccakGkrRound.productOk	run: the product check of verify_layer_with
 premise never established	Dsig.Piop.MemRuns.MOp.Inj	meant: a put record whose live keys are distinct
@@ -160,7 +155,6 @@ premise never established	Dsig.Sidecar.Bls.Received	run: epoch and certificate r
 premise never established	Dsig.Sidecar.Bls.TableLinked	run: the copies hold the table rows at their slots
 premise never established	Dsig.Sidecar.Compile.AllChecks	run: every check of the compiled circuit vanishes on the input
 premise never established	Dsig.Sidecar.Compile.Ctx	run: the constant-one wire is one at every height
-premise never established	Dsig.Sidecar.Compile.OneInv	to prove: of every state the compiler builds from its initial state
 premise never established	Dsig.Sidecar.Ed25519SlotLink.CopyPlaced	run: the committed input layout (InputLayout::slot) the GKR reads
 premise never established	Dsig.Sidecar.Link.Linked	run: the equality the linking MAC check binds, slots to trace bits
 premise never established	Dsig.Sidecar.Link.Pinned	run: what the verifier's linear claim pins for a copy
@@ -177,11 +171,8 @@ premise never established	Dsig.Spine.IntMulSound.Plan.LevelOK	run: the plan's pu
 premise never established	Dsig.Spine.OpeningFs.FalseFor	meant: the false-statement case the soundness bound is about
 premise never established	Dsig.Spine.OpeningFs.ListDecodes	trust: CWYZ26 Lemma 3.2 list bound (ArkLib has it; not imported)
 premise never established	Dsig.Spine.OpeningFs.RbrFiatShamir	trust: duplex Fiat-Shamir from round-by-round soundness, a stated bound
-premise never established	Dsig.Spine.OpeningIop.BindsTo	to prove: that the opened fibers are the oracles, by extraction from the tree
-premise never established	Dsig.Spine.OpeningIop.StagesAre	to prove: that the opened fibers are the oracles, by extraction from the tree
 premise never established	Dsig.Spine.SheetpanReceiptSlabEmit.ReceiptBatchOk	run: each receipt checked against the chain as absorbed
 premise never established	Dsig.Spine.StatelessGapAndClockWheel.ValidGapSplit	run: the nullifier falls strictly inside the gap leaf
-premise never established	Dsig.Spine.UniformZkVerifySound.DataRegionPlan	to prove: of each shipped plan, a decidable layout fact
 premise never established	Dsig.Tactics.AxiomAudit.UndocumentedExternalRel	meant
 premise never established	Dsig.Verifier.ArxCEnd.Inv	meant: the invariant tying Rust's scratch list to the model, step by step
 premise never established	Dsig.Verifier.ArxCSlotRel.MulAdviceOk	to prove: from IntMulC.receive's output claim on the advice words

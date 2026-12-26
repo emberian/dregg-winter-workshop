@@ -203,6 +203,36 @@ theorem hypergraphIso_c2_seam_sound {R : Type} [LawfulCommRing R] [DecidableEq R
     OpticDenoteEq (toAdjointOptic 1 G₁) (toAdjointOptic 1 G₂) :=
   fun x => checkHypergraphIso_sound hIso x
 
+/-- **A rewrite leaf by an accepted isomorphism** is sound: its two hypergraphs have one forward map. -/
+theorem proofCellSound_iso {R : Type} [LawfulCommRing R] [DecidableEq R]
+    {W E I O : Nat} {iso : HypergraphIso W E} {G₁ G₂ : OpenHypergraph R W E I O}
+    (hIso : checkHypergraphIso iso G₁ G₂ = true) :
+    ProofCellSound (ProofCell.axiomR ⟨toAdjointOptic 1 G₁, toAdjointOptic 1 G₂⟩) :=
+  hypergraphIso_c2_seam_sound hIso
+
+theorem proofCellSound_c0 {R : Type} {A₁ B₁ A₂ B₂ : Nat} {p₁ : ProofCell R A₁ B₁} {p₂ : ProofCell R A₂ B₂}
+    (h₁ : ProofCellSound p₁) (h₂ : ProofCellSound p₂) : ProofCellSound (ProofCell.c0 p₁ p₂) :=
+  ⟨h₁, h₂⟩
+
+theorem proofCellSound_c1 {R : Type} {A B C : Nat} {p₁ : ProofCell R A B} {p₂ : ProofCell R B C}
+    (h₁ : ProofCellSound p₁) (h₂ : ProofCellSound p₂) : ProofCellSound (ProofCell.c1 p₁ p₂) :=
+  ⟨h₁, h₂⟩
+
+/-- Two sound diagrams paste vertically along a seam whose two maps agree. -/
+theorem proofCellSound_c2 {R : Type} {A B : Nat} {p₁ p₂ : ProofCell R A B}
+    (h₁ : ProofCellSound p₁) (h₂ : ProofCellSound p₂)
+    (seam : OpticDenoteEq (evalProofCell p₁).tgt (evalProofCell p₂).src) : ProofCellSound (ProofCell.c2 p₁ p₂) :=
+  ⟨h₁, h₂, seam⟩
+
+/-- **Two isomorphism rewrites pasted vertically**: `G₁ ≅ G₂` then `G₂ ≅ G₃`, with the seam at `G₂`;
+its ends `G₁` and `G₃` have one forward map (`evalProofCell_preserves_denote`). -/
+theorem proofCellSound_iso_c2 {R : Type} [LawfulCommRing R] [DecidableEq R]
+    {W E I O : Nat} {iso₁ iso₂ : HypergraphIso W E} {G₁ G₂ G₃ : OpenHypergraph R W E I O}
+    (h₁ : checkHypergraphIso iso₁ G₁ G₂ = true) (h₂ : checkHypergraphIso iso₂ G₂ G₃ = true) :
+    ProofCellSound (ProofCell.c2 (ProofCell.axiomR ⟨toAdjointOptic 1 G₁, toAdjointOptic 1 G₂⟩)
+      (ProofCell.axiomR ⟨toAdjointOptic 1 G₂, toAdjointOptic 1 G₃⟩)) :=
+  proofCellSound_c2 (proofCellSound_iso h₁) (proofCellSound_iso h₂) fun _ => rfl
+
 /-! ## 3. Capability wires and checked comparisons -/
 
 inductive CapSort where
