@@ -43,10 +43,10 @@ open Dsig.Compiler.SlabKeccak
 open Dsig.Compiler.SlabDsl
 open PanZk.Pool.PoolSpend
   (poolDomain Pool poolLeaf poolLeaf_length treeNode treeNode_length pathRoot
-   TraceCollision emptyLeaf encodeSlabCircuitWprg wprgTotalTerms)
+   TraceCollision paths_collide_of_ne emptyLeaf encodeSlabCircuitWprg wprgTotalTerms)
 open PanZk.Pool.Pool5Spend
   (pk5Tag own5Tag note5Tag nf5Tag pool5Depth pkPrf5 ownerRoot5 note5Words note5Commit note5Nullifier
-   QuadMemberAt pool5Root SlotResolved slotResolved_of_member four_pow_eq_two_pow
+   QuadMemberAt pool5Root PathsCollide SlotResolved slotResolved_of_member four_pow_eq_two_pow
    pool5_distinct_note_openings_collision zero_mask_of_carry_eq)
 open PanZk.Pool.CoReceiptFill
   (turboShake1Block32_eq_hash32Lo quadMerkleStepW quadMerkleStepW_pubIoRev quadMerkleStepW_adv
@@ -890,9 +890,8 @@ theorem pool5ConsolidateCircuit_sat_implies_valid (width : ConsolidateWidth) (d 
   rw [eRoot, eScope, eNf0, eNf1, eNf2, eNf3, eNf4, eNf5, eNf6, eNf7, eCmOut]
   exact hValid
 
-/-- An active consolidation input occupies its claimed slot in `leaves`. The pool-level teeth below
-assume it; the circuit gives the weaker `ActiveResolved`, whose other cases are the empty leaf and a
-collision. -/
+/-- An active consolidation input occupies its claimed slot in `leaves`. See
+`activeInPool_or_pathsCollide` for the resolution at a stored slot. -/
 def ActiveInPool (leaves : Pool) (txAsset : List (BitVec 64))
     {d : Nat} {poolRoot poolScope skSpend nf : List (BitVec 64)} {effAmt : BitVec 64}
     (vin : ValidConsolidateInput d poolRoot poolScope skSpend txAsset nf effAmt) : Prop :=
@@ -921,6 +920,30 @@ theorem validConsolidateInput_extract_slot (d : Nat) (leaves : Pool)
   have hm := vin.hactiveMember hact
   rw [vin.hactiveAsset hact] at hm
   exact slotResolved_of_member d leaves hleaves rfl hm
+
+/-- A stored slot cannot take the vacant-slot branch. Even if the stored digest
+is all zeros, compare the opening to the actual leaf. A mismatch gives the
+two colliding calls on every authentication path, including the trace's. -/
+theorem activeInPool_or_pathsCollide {d : Nat} {leaves : Pool}
+    (hleaves : ∀ j leaf, leaves j = some leaf → leaf.length = 4)
+    {poolScope skSpend txAsset nf leaf : List (BitVec 64)} {effAmt : BitVec 64}
+    (vin : ValidConsolidateInput d (pool5Root d leaves) poolScope skSpend txAsset nf effAmt)
+    (stored : leaves vin.leafIdx.toNat = some leaf) :
+    ActiveInPool leaves txAsset vin ∨
+      PathsCollide d leaves
+        (note5Commit txAsset vin.amt (ownerRoot5 (pkPrf5 skSpend) vin.guardRoot) vin.appTag vin.salt)
+        vin.leafIdx.toNat := by
+  by_cases act : vin.active = true
+  · let cm := note5Commit txAsset vin.amt (ownerRoot5 (pkPrf5 skSpend) vin.guardRoot) vin.appTag vin.salt
+    by_cases same : cm = poolLeaf leaves vin.leafIdx.toNat
+    · simp only [poolLeaf, stored] at same
+      exact .inl fun _ => stored.trans (congrArg some same.symm)
+    · have hm := vin.hactiveMember act
+      rw [vin.hactiveAsset act] at hm
+      obtain ⟨ps, len, wf, root, pos⟩ := hm
+      have all := paths_collide_of_ne (d := d) (poolLeaf leaves) (poolLeaf_length leaves hleaves) rfl same
+      exact .inr ⟨vin.hleafBnd, ⟨ps, len, wf, root, pos, all ps len wf root pos⟩, all⟩
+  · exact .inl fun a => False.elim (act a)
 
 /-- **`pool5ConsolidateCircuit_sound` (`8-to-1` `DRGPOOL5` Pool Soundness):**
 Against any pool `leaves` with root `pool5Root d leaves`, a satisfying trace of
@@ -1111,6 +1134,60 @@ theorem tooth_consolidate_typed_note_pool_collision {d : Nat} {leaves : Pool}
     htx rfl vin.happ vin.hsalt ha ho ht hs hcm
     (fun heq => htyped ((congrArg (fun x => x.2.2.2.1) heq).symm.trans hzero))
 
+/-- From the stored notes alone, the collision is on an authentication path or between note commitments. -/
+theorem tooth_consolidate_cross_asset_pool_collision_of_stored {d : Nat} {leaves : Pool}
+    {poolScope nf0 nf1 nf2 nf3 nf4 nf5 nf6 nf7 cmOut : List (BitVec 64)}
+    (v : ValidPool5Consolidate d (pool5Root d leaves) poolScope nf0 nf1 nf2 nf3 nf4 nf5 nf6 nf7 cmOut)
+    (hleaves : ∀ j leaf, leaves j = some leaf → leaf.length = 4)
+    (ha0 : v.in0.active = true) (ha1 : v.in1.active = true)
+    (assetA assetB ownA ownB tagA tagB saltA saltB : List (BitVec 64)) (amtA amtB : BitVec 64)
+    (hAA : assetA.length = 4) (hOA : ownA.length = 4) (hTA : tagA.length = 4) (hSA : saltA.length = 3)
+    (hAB : assetB.length = 4) (hOB : ownB.length = 4) (hTB : tagB.length = 4) (hSB : saltB.length = 3)
+    (hLeaf0 : leaves v.in0.leafIdx.toNat = some (note5Commit assetA amtA ownA tagA saltA))
+    (hLeaf1 : leaves v.in1.leafIdx.toNat = some (note5Commit assetB amtB ownB tagB saltB))
+    (hDiffAsset : assetA ≠ assetB) :
+    PathsCollide d leaves
+      (note5Commit v.txAsset v.in0.amt (ownerRoot5 (pkPrf5 v.skSpend) v.in0.guardRoot) v.in0.appTag v.in0.salt)
+      v.in0.leafIdx.toNat ∨
+    PathsCollide d leaves
+      (note5Commit v.txAsset v.in1.amt (ownerRoot5 (pkPrf5 v.skSpend) v.in1.guardRoot) v.in1.appTag v.in1.salt)
+      v.in1.leafIdx.toNat ∨
+    TraceCollision
+        [(note5Tag, note5Words v.txAsset v.in0.amt
+            (ownerRoot5 (pkPrf5 v.skSpend) v.in0.guardRoot) v.in0.appTag v.in0.salt),
+         (note5Tag, note5Words assetA amtA ownA tagA saltA)] ∨
+      TraceCollision
+        [(note5Tag, note5Words v.txAsset v.in1.amt
+            (ownerRoot5 (pkPrf5 v.skSpend) v.in1.guardRoot) v.in1.appTag v.in1.salt),
+         (note5Tag, note5Words assetB amtB ownB tagB saltB)] := by
+  rcases activeInPool_or_pathsCollide hleaves v.in0 hLeaf0 with hs0 | c
+  · rcases activeInPool_or_pathsCollide hleaves v.in1 hLeaf1 with hs1 | c
+    · exact .inr (.inr (tooth_consolidate_cross_asset_pool_collision v hs0 hs1 ha0 ha1
+        assetA assetB ownA ownB tagA tagB saltA saltB amtA amtB hAA hOA hTA hSA hAB hOB hTB hSB hLeaf0 hLeaf1 hDiffAsset))
+    · exact .inr (.inl c)
+  · exact .inl c
+
+/-- From the stored notes alone, the collision is on an authentication path or between note commitments. -/
+theorem tooth_consolidate_typed_note_pool_collision_of_stored {d : Nat} {leaves : Pool}
+    {poolScope skSpend txAsset nf : List (BitVec 64)} {effAmt : BitVec 64}
+    (htx : txAsset.length = 4)
+    (vin : ValidConsolidateInput d (pool5Root d leaves) poolScope skSpend txAsset nf effAmt)
+    (hleaves : ∀ j leaf, leaves j = some leaf → leaf.length = 4)
+    (hact : vin.active = true)
+    (a own tag salt : List (BitVec 64)) (amt : BitVec 64)
+    (ha : a.length = 4) (ho : own.length = 4) (ht : tag.length = 4) (hs : salt.length = 3)
+    (hLeaf : leaves vin.leafIdx.toNat = some (note5Commit a amt own tag salt))
+    (htyped : tag ≠ List.replicate 4 0#64) :
+    PathsCollide d leaves
+      (note5Commit txAsset vin.amt (ownerRoot5 (pkPrf5 skSpend) vin.guardRoot) vin.appTag vin.salt)
+      vin.leafIdx.toNat ∨
+    TraceCollision
+      [(note5Tag, note5Words txAsset vin.amt (ownerRoot5 (pkPrf5 skSpend) vin.guardRoot) vin.appTag vin.salt),
+       (note5Tag, note5Words a amt own tag salt)] := by
+  rcases activeInPool_or_pathsCollide hleaves vin hLeaf with hslot | c
+  · exact .inr (tooth_consolidate_typed_note_pool_collision htx vin hslot hact a own tag salt amt ha ho ht hs hLeaf htyped)
+  · exact .inl c
+
 /-! ## 5. Fast-Test (`d = 2`) `WPRG` v1 Emission -/
 
 private def encodeConsolidateWprg (c : SlabCircuit) : ByteArray :=
@@ -1150,3 +1227,6 @@ end PanZk.Pool.Pool5Consolidate
   PanZk.Pool.Pool5Consolidate.tooth_consolidate_overflow_unsat
   PanZk.Pool.Pool5Consolidate.tooth_consolidate_cross_asset_pool_collision
   PanZk.Pool.Pool5Consolidate.tooth_consolidate_typed_note_pool_collision
+  PanZk.Pool.Pool5Consolidate.tooth_consolidate_cross_asset_pool_collision_of_stored
+  PanZk.Pool.Pool5Consolidate.tooth_consolidate_typed_note_pool_collision_of_stored
+  PanZk.Pool.Pool5Consolidate.activeInPool_or_pathsCollide
