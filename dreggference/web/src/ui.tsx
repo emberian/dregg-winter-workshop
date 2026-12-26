@@ -32,14 +32,22 @@ export function Panel(p: { title: string; note?: JSX.Element; side?: JSX.Element
 }
 
 /** Keyed list preserving per-row signal/action state across batch refreshes. */
-export const Rows = <T extends object>(p: { each: readonly T[]; by: (x: T) => string; children: (x: T) => JSX.Element }) => (
-  <For each={[...new Set(p.each.map(x => p.by(x)))]}>
+export const Rows = <T extends object>(p: { each: readonly T[]; by: (x: T) => string; children: (x: T) => JSX.Element }) => {
+  const indexed = createMemo(() => {
+    const map = new Map<string, T>();
+    for (const x of p.each) {
+      const key = p.by(x);
+      if (!map.has(key)) map.set(key, x);
+    }
+    return map;
+  });
+  return <For each={Array.from(indexed().keys())}>
     {name => {
-      const now = createMemo<T>(had => p.each.find(x => p.by(x) === name) ?? had!);
+      const now = createMemo<T>(had => indexed().get(name) ?? had!);
       return p.children(mergeProps(now) as T);
     }}
-  </For>
-);
+  </For>;
+};
 
 export type Fact = [name: string, value: JSX.Element, tone?: "good" | "bad" | "quiet"];
 export const Facts = (p: { of: readonly Fact[] }) => (

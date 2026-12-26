@@ -161,9 +161,15 @@ export function Studio(p: { chain: Chain; session: Session; at: string }) {
   const [room, setRoom] = createSignal<number>();
   const [all, { refetch }] = createResource(() => chain.state() && !session.opening() ? { batches: chain.state()!.batches, me: session.me()?.address } : undefined, async (_, { value }: { value: Held[] | undefined }) => {
     // A batch that leaves a piece as it was leaves it as it is on the page, with what the user is typing beside it.
-    const now = await session.pieces(studio), same = (a: Held, b: Held) => a.number === b.number && a.moves === b.moves && !a.mine === !b.mine;
+    const now = await session.pieces(studio);
+    const previous = new Map<number, Held>();
+    for (const piece of value ?? []) previous.set(piece.number, piece);
     setRoom(studio.room);
-    return now.map(x => value?.find(y => same(x, y)) ?? x);
+    return now.map(x => {
+      const old = previous.get(x.number);
+      return old && old.moves === x.moves && Boolean(old.mine) === Boolean(x.mine) &&
+        old.process === x.process && old.art === x.art && old.shown === x.shown ? old : x;
+    });
   });
   const every = () => all.error ? [] : all.latest ?? [], list = () => every().filter(x => which() === "all" || (which() === "shown" ? x.shown : x.mine)).slice().reverse();
   /** Which piece the address names: by its number, or by how the digest of its seed and settings begins, or of its picture where that is shown. A beginning that two pieces share names neither. */
