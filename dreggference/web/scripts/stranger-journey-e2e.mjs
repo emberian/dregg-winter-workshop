@@ -189,17 +189,22 @@ try {
   const pageErrors = [];
   const httpErrors = [];
 
+  // A page asks its server for the site's networks, and a node at an address of this machine whether it is a relay gateway.
+  // A node or a front that is neither says 404, and Chromium writes each such answer to the console as well.
+  const probe = url => { try { const path = new URL(url).pathname; return path === "/networks" || path.endsWith("/relays"); } catch { return false; } };
   page.on("console", m => {
-    if (m.type() === "error") consoleErrors.push(m.text());
+    if (m.type() !== "error") return;
+    // Any other status of these two is still in httpErrors below.
+    if (/^Failed to load resource/.test(m.text()) && probe(m.location().url)) return;
+    consoleErrors.push(m.text());
   });
   page.on("pageerror", err => pageErrors.push(String(err)));
   page.on("response", async r => {
     const status = r.status();
     const url = r.url();
-    // Ignore benign optional 404 probes for /networks or /relays on standalone nodes
     if (status >= 400) {
       const path = new URL(url).pathname;
-      if (status === 404 && (path === "/networks" || path.endsWith("/relays"))) return;
+      if (status === 404 && probe(url)) return;
       const body = await r.text().catch(() => "");
       httpErrors.push(`${r.request().method()} ${path} -> ${status} ${body.slice(0, 160)}`);
     }
