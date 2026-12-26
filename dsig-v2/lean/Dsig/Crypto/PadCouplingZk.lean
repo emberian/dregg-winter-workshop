@@ -496,6 +496,12 @@ def AllProvisioned {R : Type} (T : PadTape R) (start : Nat) : Nat → Prop
   | 0 => True
   | k + 1 => (∃ pads, T start = some pads) ∧ AllProvisioned T (start + 1) k
 
+/-- A constant pad tape `fun _ => some s` is provisioned for any nonce window. -/
+theorem allProvisioned_const {R : Type} (s : PadStream R) (start : Nat) :
+    ∀ k : Nat, AllProvisioned (fun _ => some s) start k
+  | 0 => trivial
+  | k + 1 => ⟨⟨s, rfl⟩, allProvisioned_const s (start + 1) k⟩
+
 private theorem evalProg_coupled_transport {W Ch Tag R : Type} (G : Char2Group R) :
     ∀ (p : List (FsStep W Ch Tag R)),
       IsFixedWidthProg p →

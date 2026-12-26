@@ -373,7 +373,7 @@ include hN hb
 
 theorem L_toNat : (L).toNat = N := UInt64.toNat_ofNat_of_lt' (show N < 2 ^ 64 by omega)
 
-theorem fits_eq (lim n w : UInt64) (hn : 1 ≤ n.toNat) :
+theorem fits_eq (lim n w : UInt64) :
     fits (Mt b) L lim n w = decide (Fits b lim.toNat n.toNat w.toNat) := by
   have hl := L_toNat hN hb
   rw [Bool.eq_iff_iff, decide_eq_true_iff]
@@ -399,38 +399,38 @@ theorem not_fits_bad (lim n : Nat) : ¬ Fits b lim n (bad).toNat := fun h => by
   have := h.1; rw [bad_toNat] at this; omega
 
 /-- The position after a list that is taken. -/
-theorem step_fits {lim n w : UInt64} (hn : 1 ≤ n.toNat) (h : Fits b lim.toNat n.toNat w.toNat) :
+theorem step_fits {lim n w : UInt64} (h : Fits b lim.toNat n.toNat w.toNat) :
     (step (Mt b) L lim n w).toNat = w.toNat + 1 + n.toNat * W b w.toNat ∧
       w.toNat + 1 + n.toNat * W b w.toNat ≤ N := by
   have hr := h.room
   refine ⟨?_, by omega⟩
   unfold step
-  rw [fits_eq hN hb _ _ _ hn, ite_eq_left (by simpa using h), UInt64.toNat_add, UInt64.toNat_add, UInt64.toNat_mul,
+  rw [fits_eq hN hb, ite_eq_left (by simpa using h), UInt64.toNat_add, UInt64.toNat_add, UInt64.toNat_mul,
     word_toNat, Nat.mul_comm (W b _)]
   have : (1 : UInt64).toNat = 1 := rfl
   rw [this, Nat.mod_eq_of_lt (a := n.toNat * _) (by omega), Nat.mod_eq_of_lt (a := w.toNat + 1) (by omega),
     Nat.mod_eq_of_lt (by omega)]
 
-theorem step_not {lim n w : UInt64} (hn : 1 ≤ n.toNat) (h : ¬ Fits b lim.toNat n.toNat w.toNat) :
+theorem step_not {lim n w : UInt64} (h : ¬ Fits b lim.toNat n.toNat w.toNat) :
     step (Mt b) L lim n w = bad := by
   unfold step
-  rw [fits_eq hN hb _ _ _ hn, ite_eq_right (by simpa using h)]
+  rw [fits_eq hN hb, ite_eq_right (by simpa using h)]
 
-theorem enter_fits {lim n w : UInt64} (hn : 1 ≤ n.toNat) (h : Fits b lim.toNat n.toNat w.toNat) :
+theorem enter_fits {lim n w : UInt64} (h : Fits b lim.toNat n.toNat w.toNat) :
     (enter (Mt b) L lim n w).toNat = w.toNat + 1 ∧ count (Mt b) L lim n w = Ops.word (Mt b) w := by
   have hr := h.1
   unfold enter count
-  rw [fits_eq hN hb _ _ _ hn, ite_eq_left (by simpa using h), ite_eq_left (by simpa using h), UInt64.toNat_add]
+  rw [fits_eq hN hb, ite_eq_left (by simpa using h), ite_eq_left (by simpa using h), UInt64.toNat_add]
   exact ⟨Nat.mod_eq_of_lt (by have : (1 : UInt64).toNat = 1 := rfl; omega), rfl⟩
 
-theorem enter_not {lim n w : UInt64} (hn : 1 ≤ n.toNat) (h : ¬ Fits b lim.toNat n.toNat w.toNat) :
+theorem enter_not {lim n w : UInt64} (h : ¬ Fits b lim.toNat n.toNat w.toNat) :
     enter (Mt b) L lim n w = bad ∧ count (Mt b) L lim n w = 0 := by
   unfold enter count
-  rw [fits_eq hN hb _ _ _ hn, ite_eq_right (by simpa using h), ite_eq_right (by simpa using h)]
+  rw [fits_eq hN hb, ite_eq_right (by simpa using h), ite_eq_right (by simpa using h)]
   exact ⟨rfl, rfl⟩
 
-theorem step_bad (lim n : UInt64) (hn : 1 ≤ n.toNat) : step (Mt b) L lim n bad = bad :=
-  step_not hN hb hn (not_fits_bad hN hb _ _)
+theorem step_bad (lim n : UInt64) : step (Mt b) L lim n bad = bad :=
+  step_not hN hb (not_fits_bad hN hb _ _)
 
 /-- `u` is the position `o` says, and `bad` when it says none. -/
 def Rp (N : Nat) (u : UInt64) : Option Nat → Prop
@@ -445,12 +445,12 @@ theorem Rp.next {α β : Type} {u : UInt64} {R : Option (α × Nat)} {S : α × 
   | none => have hu : u = bad := h; subst hu; exact hbad
   | some x => exact hs x h.1 h.2
 
-theorem step_rp {α : Type} {lim n w : UInt64} (hn : 1 ≤ n.toNat) (f : Nat → α) :
+theorem step_rp {α : Type} {lim n w : UInt64} (f : Nat → α) :
     Rp N (step (Mt b) L lim n w) ((vecR b lim.toNat n.toNat f w.toNat).map Prod.snd) := by
   unfold vecR
   by_cases h : Fits b lim.toNat n.toNat w.toNat
-  · rw [ite_eq_left h]; exact step_fits hN hb hn h
-  · rw [ite_eq_right h]; exact step_not hN hb hn h
+  · rw [ite_eq_left h]; exact step_fits hN hb h
+  · rw [ite_eq_right h]; exact step_not hN hb h
 
 /-- The position after `n` openings from `w`. -/
 def openPos (b : Bytes) (N : Nat) (dw : UInt64) : Nat → UInt64 → UInt64
@@ -463,21 +463,20 @@ def canPos (b : Bytes) (N : Nat) (dw : UInt64) : Nat → UInt64 → UInt64
   | 0, w => w
   | n + 1, w => canPos b N dw n (if Ops.word (Mt b) w = 0 then bad else step (Mt b) (UInt64.ofNat N) 0x100000 dw w)
 
-variable {dw : UInt64} (hd : 1 ≤ dw.toNat)
-include hd
+variable {dw : UInt64}
 
 theorem open_bad : ∀ n, openPos b N dw n bad = bad
   | 0 => rfl
   | n + 1 => by
     unfold openPos
-    rw [step_bad hN hb _ _ (by decide), step_bad hN hb _ _ (by decide), step_bad hN hb _ _ hd]
+    rw [step_bad hN hb, step_bad hN hb, step_bad hN hb]
     exact open_bad n
 
 theorem can_bad : ∀ n, canPos b N dw n bad = bad
   | 0 => rfl
   | n + 1 => by
     unfold canPos
-    rw [step_bad hN hb _ _ hd, ite_self]
+    rw [step_bad hN hb, ite_self]
     exact can_bad n
 
 theorem open1_rp (w : UInt64) :
@@ -485,19 +484,19 @@ theorem open1_rp (w : UInt64) :
       ((openR b dw.toNat w.toNat).map Prod.snd) := by
   unfold openR
   refine Rp.next (fun x => step (Mt b) L 0x100000 dw (step (Mt b) L 0x100000 5 x))
-    (step_rp hN hb (by decide) _) ?_ fun x hx _ => ?_
+    (step_rp hN hb _) ?_ fun x hx _ => ?_
   · show step (Mt b) L _ dw (step (Mt b) L _ 5 bad) = bad
-    rw [step_bad hN hb _ _ (by decide), step_bad hN hb _ _ hd]
-  refine Rp.next (fun y => step (Mt b) L 0x100000 dw y) (hx ▸ step_rp hN hb (by decide) _) (step_bad hN hb _ _ hd)
+    rw [step_bad hN hb, step_bad hN hb]
+  refine Rp.next (fun y => step (Mt b) L 0x100000 dw y) (hx ▸ step_rp hN hb _) (step_bad hN hb _ _)
     fun y hy _ => ?_
-  refine Rp.next id (hy ▸ step_rp hN hb hd _) rfl fun z hz hz' => ⟨hz, hz'⟩
+  refine Rp.next id (hy ▸ step_rp hN hb _) rfl fun z hz hz' => ⟨hz, hz'⟩
 
 theorem open_rp : ∀ (n : Nat) (w : UInt64), w.toNat ≤ N →
     Rp N (openPos b N dw n w) ((manyR (openR b dw.toNat) n w.toNat).map Prod.snd)
   | 0, w, hw => ⟨rfl, hw⟩
   | n + 1, w, _ => by
     unfold openPos manyR
-    refine Rp.next (openPos b N dw n) (open1_rp hN hb hd w) (open_bad hN hb hd n) fun x hx hx' => ?_
+    refine Rp.next (openPos b N dw n) (open1_rp hN hb w) (open_bad hN hb n) fun x hx hx' => ?_
     refine Rp.next id (hx ▸ open_rp n _ (by omega)) rfl fun z hz hz' => ⟨hz, hz'⟩
 
 theorem can_rp : ∀ (n : Nat) (w : UInt64), w.toNat ≤ N →
@@ -505,16 +504,16 @@ theorem can_rp : ∀ (n : Nat) (w : UInt64), w.toNat ≤ N →
   | 0, w, hw => ⟨rfl, hw⟩
   | n + 1, w, _ => by
     unfold canPos manyR
-    refine Rp.next (canPos b N dw n) ?_ (can_bad hN hb hd n) fun x hx hx' => ?_
+    refine Rp.next (canPos b N dw n) ?_ (can_bad hN hb n) fun x hx hx' => ?_
     · unfold canR
       have h0 : Ops.word (Mt b) w = 0 ↔ W b w.toNat = 0 := by
         rw [← UInt64.toNat_inj, word_toNat]; rfl
       by_cases h : W b w.toNat = 0
       · rw [ite_eq_left h, ite_eq_left (h0.2 h)]; rfl
-      · rw [ite_eq_right h, ite_eq_right fun g => h (h0.1 g)]; exact step_rp hN hb hd _
+      · rw [ite_eq_right h, ite_eq_right fun g => h (h0.1 g)]; exact step_rp hN hb _
     · refine Rp.next id (hx ▸ can_rp n _ (by omega)) rfl fun z hz hz' => ⟨hz, hz'⟩
 
-omit hN hb hd in
+omit hN hb in
 theorem canopies_eq (L' : UInt64) (hL : L' = UInt64.ofNat N) :
     ∀ (k : Nat) (n w : UInt64), n.toNat = k → canopies (Mt b) L' dw n w = canPos b N dw k w := by
   subst hL
@@ -535,7 +534,7 @@ theorem canopies_eq (L' : UInt64) (hL : L' = UInt64.ofNat N) :
 def Lies {α : Type} (b : Bytes) (n : Nat) (f : Nat → α) (u : UInt64) (l : List α) : Prop :=
   8 * (u.toNat + 1 + n * W b u.toNat) ≤ b.length ∧ l = lst b f n u.toNat
 
-omit hN hb hd in
+omit hN hb in
 theorem vecR_some {α : Type} {lim n : Nat} {f : Nat → α} {u : UInt64} {x : List α × Nat} (h : vecR b lim n f u.toNat = some x) :
     Fits b lim n u.toNat ∧ Lies b n f u x.1 := by
   unfold vecR at h
@@ -543,7 +542,7 @@ theorem vecR_some {α : Type} {lim n : Nat} {f : Nat → α} {u : UInt64} {x : L
   · rename_i g; cases h; exact ⟨g, g.room, rfl⟩
   · cases h
 
-omit hN hb hd in
+omit hN hb in
 theorem manyR_length {α : Type} {R : Nat → Option (α × Nat)} :
     ∀ {n w : Nat} {x : List α × Nat}, manyR R n w = some x → x.1.length = n
   | 0, _, _, h => by cases h; rfl
@@ -555,10 +554,10 @@ theorem manyR_length {α : Type} {R : Nat → Option (α × Nat)} :
     show z.1.length + 1 = n + 1
     rw [manyR_length hz]
 
-omit hN hb hd in
+omit hN hb in
 theorem slot_ne {x y : UInt64} (h : x.toNat ≠ y.toNat) : x ≠ y := fun e => h (e ▸ rfl)
 
-omit hN hb hd in
+omit hN hb in
 theorem slot_toNat {s : UInt64} (c : UInt64) (hs : s.toNat < 64) (hc : c.toNat ≤ 10) : (c + 3 * s).toNat = c.toNat + 3 * s.toNat := by
   rw [UInt64.toNat_add, UInt64.toNat_mul]
   have : (3 : UInt64).toNat = 3 := rfl
@@ -609,7 +608,7 @@ theorem openings_spec : ∀ (k : Nat) (n s w : UInt64) (t : Mt b), n.toNat = k �
       obtain ⟨y, hy, hos⟩ := Option.bind_eq_some_iff.1 hos
       obtain ⟨z, hz, hos⟩ := Option.bind_eq_some_iff.1 hos
       cases hos
-      have hp := open1_rp hN hb hd w
+      have hp := open1_rp (dw := dw) hN hb w
       rw [hy] at hp
       obtain ⟨hp1, hp2⟩ : _ = y.2 ∧ y.2 ≤ N := hp
       cases j with
@@ -625,11 +624,11 @@ theorem openings_spec : ∀ (k : Nat) (n s w : UInt64) (t : Mt b), n.toNat = k �
         obtain ⟨l2, g2, hy⟩ := Option.bind_eq_some_iff.1 hy
         obtain ⟨l3, g3, hy⟩ := Option.bind_eq_some_iff.1 hy
         cases hy
-        have q1 := step_rp (lim := 0x100000) (n := 1) (w := w) hN hb (by decide) (gfW b)
+        have q1 := step_rp (lim := 0x100000) (n := 1) (w := w) hN hb (gfW b)
         rw [show vecR b (0x100000 : UInt64).toNat (1 : UInt64).toNat (gfW b) w.toNat = some l1 from g1] at q1
         have q1' : (step (Mt b) L 0x100000 1 w).toNat = l1.2 := q1.1
         rw [← q1'] at g2
-        have q2 := step_rp (lim := 0x100000) (n := 5) (w := step (Mt b) L 0x100000 1 w) hN hb (by decide) (extW b)
+        have q2 := step_rp (lim := 0x100000) (n := 5) (w := step (Mt b) L 0x100000 1 w) hN hb (extW b)
         rw [show vecR b (0x100000 : UInt64).toNat (5 : UInt64).toNat (extW b) (step (Mt b) L 0x100000 1 w).toNat = some l2 from g2] at q2
         have q2' : (step (Mt b) L 0x100000 5 (step (Mt b) L 0x100000 1 w)).toNat = l2.2 := q2.1
         rw [← q2'] at g3
@@ -659,15 +658,14 @@ theorem afterOpen_rp (o : UInt64) :
     Rp N (afterOpen b N dw o) ((listR b 64 3 (openR b dw.toNat) o.toNat).map Prod.snd) := by
   unfold afterOpen listR
   by_cases h : Fits b 64 3 o.toNat
-  · obtain ⟨h1, h2⟩ := enter_fits (lim := 64) (n := 3) hN hb (by decide) h
+  · obtain ⟨h1, h2⟩ := enter_fits (lim := 64) (n := 3) hN hb h
     have hr := h.1
     rw [ite_eq_left h, h2, word_toNat, ← h1]
-    exact open_rp hN hb hd _ _ (by omega)
-  · obtain ⟨h1, h2⟩ := enter_not (lim := 64) (n := 3) hN hb (by decide) h
+    exact open_rp hN hb _ _ (by omega)
+  · obtain ⟨h1, h2⟩ := enter_not (lim := 64) (n := 3) hN hb h
     rw [ite_eq_right h, h1, h2]
-    exact open_bad hN hb hd _
+    exact open_bad hN hb _
 
-omit hd in
 theorem afterNonce_rp (w : UInt64) : Rp N (afterNonce N w) ((nonceR b w.toNat).map Prod.snd) := by
   have hl := L_toNat hN hb
   unfold afterNonce nonceR
@@ -681,7 +679,7 @@ theorem afterNonce_rp (w : UInt64) : Rp N (afterNonce N w) ((nonceR b w.toNat).m
 variable (hd' : dw.toNat < 2 ^ 32)
 include hd'
 
-omit hN hb hd in
+omit hN hb in
 theorem one_dw : (1 + dw).toNat = 1 + dw.toNat := by
   rw [UInt64.toNat_add]; have : (1 : UInt64).toNat = 1 := rfl; omega
 
@@ -691,28 +689,29 @@ theorem afterCan_rp (q : UInt64) :
   unfold afterCan listR
   rw [← e]
   by_cases h : Fits b 64 (1 + dw).toNat q.toNat
-  · obtain ⟨h1, h2⟩ := enter_fits (lim := 64) hN hb (by omega) h
+  · obtain ⟨h1, h2⟩ := enter_fits (lim := 64) hN hb h
     have hr := h.1
     rw [ite_eq_left h, h2, word_toNat, ← h1]
-    exact can_rp hN hb hd _ _ (by omega)
-  · obtain ⟨h1, h2⟩ := enter_not (lim := 64) hN hb (by omega) h
+    exact can_rp hN hb _ _ (by omega)
+  · obtain ⟨h1, h2⟩ := enter_not (lim := 64) hN hb h
     rw [ite_eq_right h, h1, h2]
-    exact can_bad hN hb hd _
+    exact can_bad hN hb _
 
 omit hd' in
 theorem afterOpen_bad : afterOpen b N dw bad = bad := by
-  obtain ⟨h1, h2⟩ := enter_not (lim := 64) (n := 3) hN hb (by decide) (not_fits_bad hN hb _ _)
-  unfold afterOpen; rw [h1]; exact open_bad hN hb hd _
+  obtain ⟨h1, h2⟩ := enter_not (lim := 64) (n := 3) hN hb (not_fits_bad hN hb _ _)
+  unfold afterOpen; rw [h1]; exact open_bad hN hb _
 
-omit hd hd' in
+omit hd' in
 theorem afterNonce_bad : afterNonce N bad = bad :=
   ite_eq_right fun h => by
     have := UInt64.lt_iff_toNat_lt.1 h
     rw [L_toNat hN hb, bad_toNat] at this; omega
 
+omit hd' in
 theorem afterCan_bad : afterCan b N dw bad = bad := by
-  obtain ⟨h1, h2⟩ := enter_not (lim := 64) (n := 1 + dw) hN hb (by have := one_dw hd'; omega) (not_fits_bad hN hb _ _)
-  unfold afterCan; rw [h1]; exact can_bad hN hb hd _
+  obtain ⟨h1, h2⟩ := enter_not (lim := 64) (n := 1 + dw) hN hb (not_fits_bad hN hb _ _)
+  unfold afterCan; rw [h1]; exact can_bad hN hb _
 
 /-- The places the parser finds, one after another. -/
 def p1 (b : Bytes) (N : Nat) : UInt64 := step (Mt b) (UInt64.ofNat N) 1024 320 0
@@ -724,32 +723,32 @@ def p6 (b : Bytes) (N : Nat) (dw : UInt64) : UInt64 := afterOpen b N dw (p5 b N 
 def pEnd (b : Bytes) (N : Nat) (dw : UInt64) : UInt64 := afterCan b N dw (afterNonce N (p6 b N dw))
 
 theorem pEnd_rp : Rp N (pEnd b N dw) ((proofR b dw.toNat).map Prod.snd) := by
-  have b2 := step_bad (b := b) hN hb 64 10 (by decide)
-  have b4 := step_bad (b := b) hN hb 64 dw hd
-  have b5 := step_bad (b := b) hN hb 4097 5 (by decide)
-  have b6 := afterOpen_bad (b := b) hN hb hd
+  have b2 := step_bad (b := b) hN hb 64 10
+  have b4 := step_bad (b := b) hN hb 64 dw
+  have b5 := step_bad (b := b) hN hb 4097 5
+  have b6 := afterOpen_bad (b := b) (dw := dw) hN hb
   have b7 := afterNonce_bad (b := b) hN hb
-  have b8 := afterCan_bad (b := b) hN hb hd hd'
+  have b8 := afterCan_bad (b := b) (dw := dw) hN hb
   unfold pEnd p6 p5 p4 p3 p2 p1 proofR
   refine Rp.next (fun x => afterCan b N dw (afterNonce N (afterOpen b N dw (step (Mt b) L 4097 5 (step (Mt b) L 64 dw
-    (step (Mt b) L 64 10 (step (Mt b) L 64 10 x))))))) (step_rp hN hb (by decide) _) ?_ fun l hl _ => ?_
+    (step (Mt b) L 64 10 (step (Mt b) L 64 10 x))))))) (step_rp hN hb _) ?_ fun l hl _ => ?_
   · simp only [b2, b4, b5, b6, b7, b8]
   refine Rp.next (fun x => afterCan b N dw (afterNonce N (afterOpen b N dw (step (Mt b) L 4097 5 (step (Mt b) L 64 dw
-    (step (Mt b) L 64 10 x)))))) (hl ▸ step_rp hN hb (by decide) _) ?_ fun s hs _ => ?_
+    (step (Mt b) L 64 10 x)))))) (hl ▸ step_rp hN hb _) ?_ fun s hs _ => ?_
   · simp only [b2, b4, b5, b6, b7, b8]
   refine Rp.next (fun x => afterCan b N dw (afterNonce N (afterOpen b N dw (step (Mt b) L 4097 5 (step (Mt b) L 64 dw x)))))
-    (hs ▸ step_rp hN hb (by decide) _) ?_ fun f hf _ => ?_
+    (hs ▸ step_rp hN hb _) ?_ fun f hf _ => ?_
   · simp only [b4, b5, b6, b7, b8]
   refine Rp.next (fun x => afterCan b N dw (afterNonce N (afterOpen b N dw (step (Mt b) L 4097 5 x))))
-    (hf ▸ step_rp hN hb hd _) ?_ fun r hr _ => ?_
+    (hf ▸ step_rp hN hb _) ?_ fun r hr _ => ?_
   · simp only [b5, b6, b7, b8]
   refine Rp.next (fun x => afterCan b N dw (afterNonce N (afterOpen b N dw x)))
-    (hr ▸ step_rp hN hb (by decide) _) ?_ fun c hc _ => ?_
+    (hr ▸ step_rp hN hb _) ?_ fun c hc _ => ?_
   · simp only [b6, b7, b8]
-  refine Rp.next (fun x => afterCan b N dw (afterNonce N x)) (hc ▸ afterOpen_rp hN hb hd _) ?_ fun o ho _ => ?_
+  refine Rp.next (fun x => afterCan b N dw (afterNonce N x)) (hc ▸ afterOpen_rp hN hb _) ?_ fun o ho _ => ?_
   · simp only [b7, b8]
   refine Rp.next (fun x => afterCan b N dw x) (ho ▸ afterNonce_rp hN hb _) b8 fun n hn _ => ?_
-  exact Rp.next id (hn ▸ afterCan_rp hN hb hd hd' _) rfl fun z hz hz' => ⟨hz, hz'⟩
+  exact Rp.next id (hn ▸ afterCan_rp hN hb hd' _) rfl fun z hz hz' => ⟨hz, hz'⟩
 
 /-- The table before the parser's verdict. -/
 def pre (b : Bytes) (N : Nat) (dw : UInt64) (t : Mt b) : Mt b :=
@@ -758,11 +757,11 @@ def pre (b : Bytes) (N : Nat) (dw : UInt64) (t : Mt b) : Mt b :=
     (Ops.out (Ops.out (Ops.out (Ops.out (Ops.out (Ops.out t 1 (p1 b N)) 2 (p2 b N)) 3 (p3 b N)) 4 (p4 b N dw)) 5
       (p5 b N dw)) 7 dw)
 
-omit hd hd' in
+omit hd' in
 theorem count_le (o : UInt64) : (count (Mt b) L 64 3 o).toNat ≤ 64 := by
   by_cases h : Fits b 64 3 o.toNat
-  · rw [(enter_fits (lim := 64) (n := 3) hN hb (by decide) h).2, word_toNat]; exact h.2.1
-  · rw [(enter_not (lim := 64) (n := 3) hN hb (by decide) h).2]; decide
+  · rw [(enter_fits (lim := 64) (n := 3) hN hb h).2, word_toNat]; exact h.2.1
+  · rw [(enter_not (lim := 64) (n := 3) hN hb h).2]; decide
 
 omit hd' in
 theorem parse_eq (t : Mt b) : parse dw t = Ops.out (pre b N dw t) 0 (if pEnd b N dw = L then 1 else 0) := by
@@ -774,7 +773,7 @@ theorem parse_eq (t : Mt b) : parse dw t = Ops.out (pre b N dw t) 0 (if pEnd b N
     apply UInt64.toNat_inj.1
     rw [UInt64.toNat_mod, hlen, show (8 : UInt64).toNat = 8 from rfl, show (0 : UInt64).toNat = 0 from rfl]; omega
   have h6 : Ops.tab (pre b N dw t) 6 = p6 b N dw :=
-    (openings_spec hN hb hd _ _ 0 (enter (Mt b) L 64 3 (p5 b N dw)) _ rfl
+    (openings_spec hN hb _ _ 0 (enter (Mt b) L 64 3 (p5 b N dw)) _ rfl
       (by have := count_le (b := b) hN hb (p5 b N dw); simpa using this)).1
   unfold parse
   rw [hL, h8]
@@ -801,7 +800,7 @@ structure Table (b : Bytes) (dw : UInt64) (T : Mt b) (pf : Proof) : Prop where
     (x.toNat = 9 + 3 * j → Lies b 5 (extW b) (Ops.tab T x) o.ext) ∧
     (x.toNat = 10 + 3 * j → Lies b dw.toNat (sl b dw.toNat) (Ops.tab T x) o.sibs)
 
-omit hN hb hd hd' in
+omit hN hb hd' in
 theorem listR_some {α : Type} {lim n : Nat} {R : Nat → Option (α × Nat)} {w : Nat} {x : List α × Nat}
     (h : listR b lim n R w = some x) : Fits b lim n w ∧ manyR R (W b w) (w + 1) = some x ∧ x.1.length = W b w := by
   unfold listR at h
@@ -822,27 +821,27 @@ theorem parse_table (t : Mt b) (pf : Proof) (e : Nat) (h : proofR b dw.toNat = s
   obtain ⟨n, hn, h⟩ := Option.bind_eq_some_iff.1 h
   obtain ⟨k, hk, h⟩ := Option.bind_eq_some_iff.1 h
   cases h
-  have g1 := step_rp (lim := 1024) (n := 320) (w := 0) hN hb (by decide) (items (extW b) 5 64)
+  have g1 := step_rp (lim := 1024) (n := 320) (w := 0) hN hb (items (extW b) 5 64)
   rw [show vecR b (1024 : UInt64).toNat (320 : UInt64).toNat (items (extW b) 5 64) (0 : UInt64).toNat = some l from hl] at g1
   have e1 : (p1 b N).toNat = l.2 := g1.1
   rw [← e1] at hs
-  have g2 := step_rp (lim := 64) (n := 10) (w := p1 b N) hN hb (by decide) (fun w => (extW b w, extW b (w + 5)))
+  have g2 := step_rp (lim := 64) (n := 10) (w := p1 b N) hN hb (fun w => (extW b w, extW b (w + 5)))
   rw [show vecR b (64 : UInt64).toNat (10 : UInt64).toNat _ (p1 b N).toNat = some s from hs] at g2
   have e2 : (p2 b N).toNat = s.2 := g2.1
   rw [← e2] at hf
-  have g3 := step_rp (lim := 64) (n := 10) (w := p2 b N) hN hb (by decide) (fun w => (extW b w, extW b (w + 5)))
+  have g3 := step_rp (lim := 64) (n := 10) (w := p2 b N) hN hb (fun w => (extW b w, extW b (w + 5)))
   rw [show vecR b (64 : UInt64).toNat (10 : UInt64).toNat _ (p2 b N).toNat = some f from hf] at g3
   have e3 : (p3 b N).toNat = f.2 := g3.1
   rw [← e3] at hr
-  have g4 := step_rp (lim := 64) (n := dw) (w := p3 b N) hN hb hd (sl b dw.toNat)
+  have g4 := step_rp (lim := 64) (n := dw) (w := p3 b N) hN hb (sl b dw.toNat)
   rw [show vecR b (64 : UInt64).toNat dw.toNat _ (p3 b N).toNat = some r from hr] at g4
   have e4 : (p4 b N dw).toNat = r.2 := g4.1
   rw [← e4] at hc
-  have g5 := step_rp (lim := 4097) (n := 5) (w := p4 b N dw) hN hb (by decide) (extW b)
+  have g5 := step_rp (lim := 4097) (n := 5) (w := p4 b N dw) hN hb (extW b)
   rw [show vecR b (4097 : UInt64).toNat (5 : UInt64).toNat _ (p4 b N dw).toNat = some c from hc] at g5
   have e5 : (p5 b N dw).toNat = c.2 := g5.1
   rw [← e5] at ho
-  have g6 := afterOpen_rp hN hb hd (p5 b N dw)
+  have g6 := afterOpen_rp (dw := dw) hN hb (p5 b N dw)
   rw [ho] at g6
   have e6 : (p6 b N dw).toNat = o.2 := g6.1
   rw [← e6] at hn
@@ -853,12 +852,12 @@ theorem parse_table (t : Mt b) (pf : Proof) (e : Nat) (h : proofR b dw.toNat = s
   case isFalse => cases hn
   rename_i hn6
   cases hn
-  obtain ⟨c1, c2⟩ := enter_fits (lim := 64) (n := 3) hN hb (by decide) fo
+  obtain ⟨c1, c2⟩ := enter_fits (lim := 64) (n := 3) hN hb fo
   have hcount : (count (Mt b) L 64 3 (p5 b N dw)).toNat = W b (p5 b N dw).toNat := by rw [c2, word_toNat]
-  obtain ⟨i1, i2, i3⟩ := openings_spec hN hb hd _ _ 0 (enter (Mt b) L 64 3 (p5 b N dw))
+  obtain ⟨i1, i2, i3⟩ := openings_spec hN hb _ _ 0 (enter (Mt b) L 64 3 (p5 b N dw))
     (Ops.out (Ops.out (Ops.out (Ops.out (Ops.out (Ops.out t 1 (p1 b N)) 2 (p2 b N)) 3 (p3 b N)) 4 (p4 b N dw)) 5
       (p5 b N dw)) 7 dw) rfl (by have := count_le (b := b) hN hb (p5 b N dw); simpa using this)
-  rw [parse_eq hN hb hd t]
+  rw [parse_eq hN hb t]
   have keep : ∀ x : UInt64, x ≠ 0 → Ops.tab (Ops.out (pre b N dw t) 0 (if pEnd b N dw = L then 1 else 0)) x = Ops.tab (pre b N dw t) x :=
     fun x hx => by rw [out_at, ite_eq_right hx]
   have k1 : Ops.tab (pre b N dw t) 1 = p1 b N := i2 1 (by decide) (by decide)
@@ -899,8 +898,8 @@ theorem parse_iff (b : Bytes) (dw : UInt64) (hb : b.length < 2 ^ 64) (hd : 1 ≤
   rw [decodeProof_eq b _ hd]
   by_cases h8 : b.length % 8 = 0
   · obtain ⟨N, hN⟩ : ∃ N, b.length = 8 * N := ⟨b.length / 8, by omega⟩
-    rw [parse_eq hN hb hd t, out_at, ite_eq_left rfl]
-    have h := pEnd_rp hN hb hd hd'
+    rw [parse_eq hN hb t, out_at, ite_eq_left rfl]
+    have h := pEnd_rp hN hb hd'
     have hl := L_toNat hN hb
     cases e : proofR b dw.toNat with
     | none =>
@@ -1210,7 +1209,7 @@ theorem parse_reads (b : Bytes) (dw : UInt64) (hb : b.length < 2 ^ 64) (hd : 1 �
   split at h
   · rename_i g
     cases h
-    exact table_reads hb hd (parse_table (N := x.2) g.symm hb hd t x.1 x.2 hx)
+    exact table_reads hb hd (parse_table (N := x.2) g.symm hb t x.1 x.2 hx)
   · cases h
 
 /-! ## One proof, one byte string -/
