@@ -406,12 +406,8 @@ variable (L : Layout) (m nl : Nat)
 def guard (b : Bool) (st : PureStmt (nPorts L + m)) : PureStmt (nPorts L + m) :=
   if b then .ite (pv L m (nPorts L + 4)) (nop L m) st else st
 
-/-- The end of a live loop copy whose flag is `nPorts L + (5 + lv)`. After a body that can
-break or continue, the flag stays set when neither `ret` nor `brk` is, `brk` and `cnt` are
-cleared, and `halt` is `ret`. After a body that can only return, `halt` is `ret` already and the
-flag stays set when it is clear. -/
-def copyEnd (b : Stmt) (lv : Nat) : PureStmt (nPorts L + m) :=
-  if b.brks then
+private def copyEndFlags (rets brks : Bool) (lv : Nat) : PureStmt (nPorts L + m) :=
+  if brks then
     .seq
       (sset L m (nPorts L + (5 + lv))
         (flagZ (pv L m (nPorts L + (5 + lv)))
@@ -419,10 +415,17 @@ def copyEnd (b : Stmt) (lv : Nat) : PureStmt (nPorts L + m) :=
       (.seq (sset L m (nPorts L + 3) (cb false))
         (.seq (sset L m (nPorts L + 2) (pv L m (nPorts L + 3)))
           (sset L m (nPorts L + 4) (pv L m (nPorts L)))))
-  else if b.rets then
+  else if rets then
     sset L m (nPorts L + (5 + lv))
       (flagZ (pv L m (nPorts L + (5 + lv))) (pv L m (nPorts L + 4)))
   else nop L m
+
+/-- The end of a live loop copy whose flag is `nPorts L + (5 + lv)`. After a body that can
+break or continue, the flag stays set when neither `ret` nor `brk` is, `brk` and `cnt` are
+cleared, and `halt` is `ret`. After a body that can only return, `halt` is `ret` already and the
+flag stays set when it is clear. -/
+def copyEnd (b : Stmt) (lv : Nat) : PureStmt (nPorts L + m) :=
+  copyEndFlags L m b.rets b.brks lv
 
 /-- The translation of a statement inside `lv` loops and `dec`s, for a state in which nothing
 is pending. -/
@@ -462,6 +465,67 @@ def trP : Stmt → Nat → PureStmt (nPorts L + m)
       (sset L m (L.nvars + L.ncells + 1)
         (flagNZ (pv L m (L.nvars + L.ncells + 1)) (pv L m (L.nvars + L.ncells))))
       (sset L m (L.nvars + L.ncells) (.bin .sub (pv L m (L.nvars + L.ncells)) (cb true)))
+
+/-- Compute both abrupt-completion flags with the translation. A loop
+consumes the body's break flag but propagates its return flag. -/
+private def trPSummary : Stmt → Nat → Bool × Bool × PureStmt (nPorts L + m)
+  | .assign i e, _ =>
+    let (_, x, out) := prepAcc L m nl true e 0 #[]
+    (false, false, pre out.toList (sset L m i x))
+  | .store a v, _ =>
+    let (i, x, out) := prepAcc L m nl true a 0 #[]
+    let ta := nPorts L + nl + i
+    let (j, y, out) := prepAcc L m nl true v (i + 1) (out.push (sset L m ta x))
+    let tv := nPorts L + nl + j
+    (false, false, pre (out.push (sset L m tv y)).toList (storeCells L m ta tv L.ncells 0 L.base))
+  | .seq a b, lv =>
+    let (r, k, x) := trPSummary a lv
+    let (s, l, y) := trPSummary b lv
+    (r || s, k || l, .seq x (guard L m (r || k) y))
+  | .ite c t e, lv =>
+    let (_, v, out) := prepAcc L m nl true c 0 #[]
+    let (r, k, x) := trPSummary t lv
+    let (s, l, y) := trPSummary e lv
+    (r || s, k || l, pre out.toList (.ite v x y))
+  | .while n c b, lv =>
+    let (r, k, body) := trPSummary b (lv + 1)
+    (r, false, .seq (sset L m (nPorts L + (5 + lv)) (cb true))
+      (.seq (.rep n (loopBody L m nl c (.seq body (copyEndFlags L m r k lv)) (5 + lv)))
+        (loopExit L m nl c (5 + lv))))
+  | .dec v e b, lv =>
+    let (_, x, out) := prepAcc L m nl true e 0 #[]
+    let (r, k, body) := trPSummary b (lv + 1)
+    (r, k, .seq (sset L m (nPorts L + (5 + lv)) (pv L m v))
+      (pre out.toList (.seq (sset L m v x)
+        (.seq body (sset L m v (pv L m (nPorts L + (5 + lv))))))))
+  | .ret e, _ =>
+    let (_, x, out) := prepAcc L m nl true e 0 #[]
+    (true, false, pre out.toList
+      (.seq (sset L m (nPorts L + 1) x)
+        (.seq (sset L m (nPorts L) (cb true)) (sset L m (nPorts L + 4) (pv L m (nPorts L))))))
+  | .skip, _ => (false, false, nop L m)
+  | .brk, _ => (false, true,
+    .seq (sset L m (nPorts L + 2) (cb true)) (sset L m (nPorts L + 4) (pv L m (nPorts L + 2))))
+  | .cont, _ => (false, true,
+    .seq (sset L m (nPorts L + 3) (cb true)) (sset L m (nPorts L + 4) (pv L m (nPorts L + 3))))
+  | .tick, _ => (false, false,
+    .seq
+      (sset L m (L.nvars + L.ncells + 1)
+        (flagNZ (pv L m (L.nvars + L.ncells + 1)) (pv L m (L.nvars + L.ncells))))
+      (sset L m (L.nvars + L.ncells) (.bin .sub (pv L m (L.nvars + L.ncells)) (cb true))))
+
+private theorem trPSummary_eq (p : Stmt) (lv : Nat) :
+    trPSummary L m nl p lv = (p.rets, p.brks, trP L m nl p lv) := by
+  induction p generalizing lv <;>
+    simp_all [trPSummary, trP, Stmt.rets, Stmt.brks, copyEnd, prepAcc_eq, Nat.add_assoc]
+
+def trPFast (p : Stmt) (lv : Nat) := (trPSummary L m nl p lv).2.2
+
+@[csimp] theorem trP_eq_fast : trP = trPFast := by
+  funext L m nl p lv
+  simp only [trPFast, trPSummary_eq]
+
+#assert_std_axioms trP_eq_fast
 
 /-- `σ` holds the state `s`. -/
 structure EncP (σ : State) (s : St) : Prop where
@@ -518,7 +582,7 @@ theorem copyEnd_runs (d lv : Nat) (b : Stmt) (hlf : nPorts L + (5 + lv) < nPorts
   obtain ⟨m0, ret, rv, brk, cnt⟩ := s2
   cases hb : b.brks with
   | true =>
-    simp only [copyEnd, hb, ↓reduceIte]
+    simp only [copyEnd, copyEndFlags, hb, ↓reduceIte]
     have hadd : (PureExp.bin .add (pv L m (nPorts L)) (pv L m (nPorts L + 2))).toP.eval σ =
         (boolWord ret + boolWord brk).toNat :=
       bin_eval σ ((pv_eval σ (by omega)).trans henc.ret) ((pv_eval σ (by omega)).trans henc.brk)
@@ -547,7 +611,7 @@ theorem copyEnd_runs (d lv : Nat) (b : Stmt) (hlf : nPorts L + (5 + lv) < nPorts
     · rw [v4]
       cases ret <;> rfl
   | false =>
-    simp only [copyEnd, hb, Bool.false_eq_true, ↓reduceIte]
+    simp only [copyEnd, copyEndFlags, hb, Bool.false_eq_true, ↓reduceIte]
     obtain ⟨hbk, hcn⟩ := hbr hb
     have hbk : brk = false := hbk
     have hcn : cnt = false := hcn
@@ -972,7 +1036,7 @@ theorem stmtOk_guard (b : Bool) {st : PureStmt (nPorts L + m)} (h : stmtOk st) :
   · exact h
 
 theorem stmtOk_copyEnd (b : Stmt) (lv : Nat) : stmtOk (copyEnd L m b lv) := by
-  unfold copyEnd
+  unfold copyEnd copyEndFlags
   split
   · exact ⟨expOk_flagZ trivial ⟨trivial, trivial, trivial⟩, expOk_cb false, trivial, trivial⟩
   · split
@@ -1481,7 +1545,7 @@ theorem wordOps_guard (b : Bool) {st : PureStmt (nPorts L + m)} (h : st.wordOps)
   · exact h
 
 theorem wordOps_copyEnd (b : Stmt) (lv : Nat) : (copyEnd L m b lv).wordOps := by
-  unfold copyEnd
+  unfold copyEnd copyEndFlags
   split
   · exact ⟨⟨trivial, ⟨trivial, trivial, trivial⟩, trivial⟩, trivial, trivial, trivial⟩
   · split
