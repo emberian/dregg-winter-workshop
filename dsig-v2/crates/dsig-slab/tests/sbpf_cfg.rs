@@ -297,3 +297,193 @@ fn sbpf_cfg_four_mapped_paths() {
         }
     }
 }
+
+// Read expected public I/O from SbpfSparse's replay record, independently
+// of the Lean grouped witness and its account and syscall projections.
+struct Run<'a>(&'a [u8]);
+impl<'a> Run<'a> {
+    fn word(&mut self) -> u64 {
+        let (a, b) = self.0.split_at(8);
+        self.0 = b;
+        u64::from_le_bytes(a.try_into().unwrap())
+    }
+    fn blob(&mut self) -> &'a [u8] {
+        let n = self.word() as usize;
+        let (a, b) = self.0.split_at(n);
+        self.0 = b;
+        a
+    }
+}
+
+fn token_statement(i: usize, elf: &[u8]) -> SbpfStatement {
+    let raw = read("token", &format!("run{i}.bin"));
+    assert_eq!(&raw[..8], b"SVMRUN02");
+    let mut r = Run(&raw[8..]);
+    for _ in 0..5 {
+        r.word();
+    }
+    assert_eq!(r.word(), 0);
+    assert_eq!(r.word(), 225);
+    r.word();
+    r.word();
+    assert_eq!(r.word(), 12826);
+    assert_eq!(r.word(), 1);
+    assert_eq!(r.blob(), elf);
+    assert_eq!(r.word(), 11);
+    let regs: [u64; 11] = std::array::from_fn(|_| r.word());
+    assert_eq!(regs, [0, INPUT, 0, 0, 0, 0, 0, 0, 0, 0, 0x200001000]);
+    let budget = r.word();
+    let heap_size = r.word();
+    r.word();
+    let mut accounts = vec![];
+    for _ in 0..r.word() {
+        let va = INPUT + r.word();
+        r.word();
+        let writable = r.word() != 0;
+        r.word();
+        accounts.push(MappedRegion {
+            va,
+            writable,
+            before: r.blob().to_vec(),
+            after: vec![],
+        });
+    }
+    let mut calls = vec![];
+    for _ in 0..r.word() {
+        let key = r.word();
+        r.word();
+        let args = std::array::from_fn(|_| r.word());
+        let cost = r.word() - r.word();
+        let result = r.word();
+        assert_eq!(r.word(), 0);
+        assert_eq!(r.word(), u64::MAX);
+        let writes = (0..r.word())
+            .map(|_| (r.word(), r.blob().to_vec()))
+            .collect();
+        for _ in 0..r.word() {
+            r.word();
+        }
+        calls.push(CallRecord {
+            key,
+            args,
+            cost,
+            result,
+            reads: vec![],
+            writes,
+        });
+    }
+    assert_eq!(r.word(), 0);
+    assert_eq!(r.word(), [76, 105, 118, 123][i]);
+    let exit_code = r.word();
+    let cu_used = budget - r.word();
+    assert_eq!(
+        (exit_code, cu_used),
+        [(0, 76), (0, 105), (0, 128), (18, 223)][i]
+    );
+    assert_eq!(r.word() as usize, accounts.len());
+    for (j, a) in accounts.iter_mut().enumerate() {
+        assert_eq!(r.word() as usize, j);
+        a.after = r.blob().to_vec();
+    }
+    assert!(r.0.is_empty());
+    let mut ix_data = vec![[3, 12, 9, 12][i]];
+    if i != 2 {
+        ix_data.extend(250_000u64.to_le_bytes());
+    }
+    if i == 1 || i == 3 {
+        ix_data.push(if i == 1 { 6 } else { 7 });
+    }
+    let word = |j: usize, off: usize| {
+        u64::from_le_bytes(accounts[j].after[off..off + 8].try_into().unwrap())
+    };
+    if i == 2 {
+        assert_eq!((word(0, 80), word(2, 83)), (0, 4_078_560));
+    } else {
+        let balances = (word(1, 64), word(if i == 0 { 3 } else { 5 }, 64));
+        assert_eq!(
+            balances,
+            if i == 3 {
+                (1_000_000, 5)
+            } else {
+                (750_000, 250_005)
+            }
+        );
+    }
+    SbpfStatement {
+        budget,
+        heap_size,
+        ix_data,
+        accounts,
+        calls,
+        initial_r2: 0,
+        cu_used,
+        exit_code,
+    }
+}
+
+#[test]
+fn sbpf_cfg_spl_token() {
+    let elf = std::fs::read(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../solana-lift/programs/spl_token.so"),
+    )
+    .unwrap();
+    assert_eq!(elf.len(), 108600);
+    assert_eq!(&read("token", "key")[12..12 + elf.len()], elf.as_slice());
+    let mut k = key("token");
+    assert_eq!(k.region_count(), 8);
+    let cases: Vec<_> = (0..4)
+        .map(|i| (read("token", &format!("wit{i}")), token_statement(i, &elf)))
+        .collect();
+    // These public fixtures define a single common cover before any proof.
+    let mut shape = SbpfCfgShape {
+        lanes: vec![1; 8],
+        memory: 64,
+        cells: Default::default(),
+        accesses: Default::default(),
+    };
+    let mut reads = dsig_slab::sbpf_cfg::SbpfReadCover::default();
+    for (w, s) in &cases {
+        k.include_public_reads(w, &mut reads).unwrap();
+        assert_eq!(k.statement(w).unwrap(), *s);
+        let public = k.transparent_shape(w).unwrap();
+        assert!(public.memory <= shape.memory && public.lanes.iter().all(|&n| n <= 1));
+        shape.cells.extend(public.cells);
+        shape.accesses.extend(public.accesses);
+    }
+    println!(
+        "SPL cover cells={} accesses={}",
+        shape.cells.len(),
+        shape.accesses.len()
+    );
+    let digest = k.vk_digest();
+    assert_eq!((reads.slots.len(), reads.rodata.len()), (326, 9)); // 323 PCs, 3 LDDW tails
+    let full = key("token");
+    k.restrict_reads(reads).unwrap();
+    assert_eq!(k.vk_digest(), digest);
+    for (i, (w, s)) in cases.iter().enumerate() {
+        let counts = k.memory_counts(w).unwrap();
+        let cells: std::collections::BTreeSet<_> = s
+            .accounts
+            .iter()
+            .flat_map(|a| (0..a.before.len()).map(|j| (a.va + j as u64) & !7))
+            .collect();
+        println!(
+            "token{i} stack_heap_input={counts:?} active_twist={} final_reads={}",
+            counts.iter().sum::<usize>(),
+            cells.len()
+        );
+        let proof = check(&k, w, s, &shape, HIDE);
+        let mut altered = s.clone();
+        altered.accounts[1].after[64] ^= 1;
+        assert!(k.verify(&altered, &shape, HIDE, &proof).is_err());
+        if i == 1 {
+            assert!(k.verify(&cases[3].1, &shape, HIDE, &proof).is_err());
+            println!("TransferChecked with full immutable tables");
+            let baseline = check(&full, w, s, &shape, HIDE);
+            assert!(k.verify(s, &shape, HIDE, &baseline).is_err());
+            let mut altered = s.clone();
+            altered.ix_data[9] ^= 1;
+            assert!(k.verify(&altered, &shape, HIDE, &proof).is_err());
+        }
+    }
+}

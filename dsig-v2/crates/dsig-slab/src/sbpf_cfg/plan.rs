@@ -131,14 +131,23 @@ impl<'a> Plan<'a> {
         let seq = fixed.table(&mut tables, (0..slots as u64).map(|i| [1, i + 1]));
         let text = fixed.table(
             &mut tables,
-            vk.code.iter().enumerate().map(|(i, &v)| [1, i as u64, v]),
+            vk.code
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| {
+                    vk.reads
+                        .as_ref()
+                        .is_none_or(|r| r.slots.contains(&(*i as u64)))
+                })
+                .map(|(i, &v)| [1, i as u64, v]),
         );
         let ro = fixed.table(
             &mut tables,
             vk.ro
                 .iter()
                 .enumerate()
-                .map(|(i, &v)| [1, vk.ro_addr + 8 * i as u64, v]),
+                .map(|(i, &v)| [1, vk.ro_addr + 8 * i as u64, v])
+                .filter(|row| vk.reads.as_ref().is_none_or(|r| r.rodata.contains(&row[1]))),
         );
         let calls = fixed.table(
             &mut tables,

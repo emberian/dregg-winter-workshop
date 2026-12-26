@@ -1048,6 +1048,7 @@ impl SlabVerifier {
     }
 }
 
+#[cfg(test)]
 #[test]
 fn releasing_the_logical_table_preserves_the_opening() {
     use crate::Axis;

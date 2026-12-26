@@ -2,6 +2,7 @@
 import SolanaLift.Cfg.Gates
 import SolanaLift.Cfg.Interest
 import SolanaLift.Cfg.Torture
+import SolanaLift.Cfg.Token
 import SolanaLift.Cfg.Codec
 import SolanaLift.Path.RunDump
 
@@ -90,8 +91,11 @@ def registration (elf : ByteArray) (im : LoadedElf) (p : VerifiedProgram) :
     match Interest.key elf im p with
     | .ok k => return (k, Interest.witness k)
     | .error _ =>
-      let k ← Torture.key elf im p
-      return (k, Torture.witness k)
+      match Torture.key elf im p with
+      | .ok k => return (k, Torture.witness k)
+      | .error _ =>
+        let k ← Token.key elf im p
+        return (k, Token.witness k im p)
 
 def buildKey (elf : ByteArray) : Except String ByteArray := do
   let .ok im := parseElf elf | throw "cannot relocate sBPF ELF"

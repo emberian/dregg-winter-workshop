@@ -57,7 +57,16 @@ struct Region {
     exit: usize,
 }
 
+/// Public addresses eligible for immutable lookups. The receiver always
+/// takes the values from its own authenticated registration.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SbpfReadCover {
+    pub slots: BTreeSet<u64>,
+    pub rodata: BTreeSet<u64>,
+}
+
 pub struct SbpfCfgVerifyingKey {
+    reads: Option<SbpfReadCover>,
     bytes: Vec<u8>,
     artifact: MosaicVkArtifact,
     elf: [u8; 32],
@@ -201,6 +210,19 @@ impl SbpfCfgVerifyingKey {
     pub fn elf_digest(&self) -> [u8; 32] {
         self.elf
     }
+    /// Restrict the immutable tables without changing the key. Both peers
+    /// must agree on the cover. Choose it before proving private executions.
+    pub fn restrict_reads(&mut self, reads: SbpfReadCover) -> Result<()> {
+        if reads.slots.iter().any(|&x| x >= self.code.len() as u64)
+            || reads.rodata.iter().any(|&a| {
+                a % 8 != 0 || a < self.ro_addr || a - self.ro_addr >= 8 * self.ro.len() as u64
+            })
+        {
+            return Err(SbpfCfgError::Capacity);
+        }
+        self.reads = Some(reads);
+        Ok(())
+    }
     pub fn region_count(&self) -> usize {
         self.regions.len()
     }
@@ -314,6 +336,7 @@ impl SbpfCfgVerifyingKey {
             gbf_structure_root,
         };
         Some(Self {
+            reads: None,
             bytes: bytes.to_vec(),
             artifact,
             elf: digest(elf),
@@ -496,6 +519,15 @@ impl SbpfStatement {
             b.push(wr as u8);
         }
         part(&mut b, &desc.encode_bytes());
+        if let Some(reads) = &vk.reads {
+            b.extend(b"SBPREAD1");
+            for xs in [&reads.slots, &reads.rodata] {
+                number(&mut b, xs.len());
+                for &x in xs {
+                    b.extend(x.to_le_bytes())
+                }
+            }
+        }
         b
     }
 
@@ -508,6 +540,21 @@ impl SbpfStatement {
             || self.calls.iter().any(|c| c.key > u32::MAX as u64)
         {
             return Err(SbpfCfgError::Io);
+        }
+        // Detached instruction bytes use the serialized SVM suffix:
+        // u64 length, bytes and the program id. Raw standalone guests
+        // omit this field and supply all data in the mappings.
+        if !self.ix_data.is_empty() {
+            let tail = &self.accounts.last().ok_or(SbpfCfgError::Io)?.before;
+            let at = tail
+                .len()
+                .checked_sub(40 + self.ix_data.len())
+                .ok_or(SbpfCfgError::Io)?;
+            if tail[at..at + 8] != (self.ix_data.len() as u64).to_le_bytes()
+                || tail[at + 8..tail.len() - 32] != self.ix_data
+            {
+                return Err(SbpfCfgError::Io);
+            }
         }
         let mut image = BTreeMap::new();
         let mut end = INPUT;

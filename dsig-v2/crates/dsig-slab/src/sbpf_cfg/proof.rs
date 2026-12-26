@@ -11,6 +11,38 @@ impl SbpfCfgVerifyingKey {
             .ok_or(SbpfCfgError::Witness)?
             .public)
     }
+    /// Accumulate read addresses from a public reference run. This reveals
+    /// the visited PCs and constant addresses. Use a common set for all
+    /// private invocations, or keep the default full tables.
+    pub fn include_public_reads(&self, witness: &[u8], reads: &mut SbpfReadCover) -> Result<()> {
+        let w = Witness::decode(self, witness).ok_or(SbpfCfgError::Witness)?;
+        for (r, g) in self.regions.iter().zip(w.groups) {
+            for lane in g.chunks_exact(r.circuit.num_words() * 8) {
+                let x = |i: usize| u64::from_le_bytes(lane[8 * i..8 * i + 8].try_into().unwrap());
+                for (ports, set) in [(&r.text, &mut reads.slots), (&r.ro, &mut reads.rodata)] {
+                    for &[en, idx, _] in ports {
+                        if x(en) != 0 {
+                            set.insert(x(idx));
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+    /// Count live aligned effects in an unverified witness, broken down
+    /// by stack, heap and mapped input. Excludes padding and final reads.
+    pub fn memory_counts(&self, witness: &[u8]) -> Result<[usize; 3]> {
+        let w = Witness::decode(self, witness).ok_or(SbpfCfgError::Witness)?;
+        let mut counts = [0; 3];
+        for va in words(w.ops).step_by(3) {
+            match va >> 32 {
+                n @ 2..=4 => counts[n as usize - 2] += 1,
+                _ => return Err(SbpfCfgError::Memory),
+            }
+        }
+        Ok(counts)
+    }
     /// Minimal public cover for a single trace. Reveals accessed addresses.
     pub fn transparent_shape(&self, b: &[u8]) -> Result<SbpfCfgShape> {
         let w = Witness::decode(self, b).ok_or(SbpfCfgError::Witness)?;
@@ -214,6 +246,12 @@ impl Plan<'_> {
             {
                 if x[en] == 0 {
                     continue;
+                }
+                if let Some(reads) = &vk.reads {
+                    let allowed = if text { &reads.slots } else { &reads.rodata };
+                    if !allowed.contains(&x[idx]) {
+                        return Err(SbpfCfgError::Capacity);
+                    }
                 }
                 let v = if text {
                     usize::try_from(x[idx]).ok().and_then(|i| vk.code.get(i))
