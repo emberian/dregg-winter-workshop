@@ -755,14 +755,18 @@ impl Front {
     }
 
     /// What a prover outside asks of the sequencer, as it signed it. The sequencer judges the signature before it reads the body, and so does nobody here.
-    async fn prover(self: &Arc<Self>, to: &str, who: IpAddr, req: Request<Incoming>) -> Reply {
+    async fn prover(self: &Arc<Self>, to: &str, path: &str, who: IpAddr, req: Request<Incoming>) -> Reply {
         let submits = *req.method() == Method::POST;
         let _seat = match self.admit(who, if submits { What::Proof } else { What::Look }).and_then(|()| if submits { Ok(None) } else { self.seat(who, true).map(Some) }) {
             Ok(s) => s,
             Err(r) => return r,
         };
-        let target = req.uri().path_and_query().map_or("", |t| t.as_str()).split_once("/node").map_or("", |t| t.1);
-        let (url, wait) = (format!("{to}{target}"), if submits { ACT } else { prove::MOST_WAIT + LOOK });
+        // The signed target starts after the matched mount. Keep the query exactly as sent.
+        let url = match req.uri().query() {
+            Some(q) => format!("{to}{path}?{q}"),
+            None => format!("{to}{path}"),
+        };
+        let wait = if submits { ACT } else { prove::MOST_WAIT + LOOK };
         self.signed(url, who, req, MOST_PROOF, wait).await
     }
 
@@ -803,7 +807,7 @@ impl Front {
     async fn serve(self: Arc<Self>, path: &str, peer: IpAddr, mut req: Request<Incoming>) -> Reply {
         let who = who(peer, req.headers(), &self.behind);
         if let Some(to) = self.sequencer.as_ref().filter(|_| proves(req.method(), path)) {
-            return self.prover(to, who, req).await;
+            return self.prover(to, path, who, req).await;
         }
         if let Some(to) = self.sequencer.as_ref().and_then(|s| peered(req.method(), path, s, &self.node)) {
             return self.peer(to, who, req).await;
@@ -1354,11 +1358,36 @@ mod tests {
         }
     }
 
-    #[test]
-    fn a_network_has_its_own_place() {
+    #[tokio::test]
+    async fn a_network_has_its_own_place() {
         assert_eq!((under("", "/node/state"), under("/programs", "/programs/node/state")), (Some("/state"), Some("/state")));
         for (at, p) in [("", "/programs/node/state"), ("", "/nodes"), ("", "/node.txt"), ("/programs", "/node/state"), ("/programs", "/programs"), ("/programs", "/programsnode/state")] {
             assert_eq!(under(at, p), None, "{at} {p}");
+        }
+
+        // Echo what the sequencer actually receives, including the exact query the prover signed.
+        let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let to = format!("http://{}", upstream.local_addr().unwrap());
+        tokio::spawn(listen(upstream, 8, |_, req| async move {
+            let target = req.uri().path_and_query().unwrap();
+            reply(StatusCode::OK, format!("{} {target}", req.method()).into_bytes(), false)
+        }));
+        let a = Also { at: String::new(), web_root: None, node: to.clone(), faucet: None, solana: None, explorer: None, sequencer: Some(to), limits: Limits::default() };
+        let (_running, stop) = watch::channel(false);
+        let http = reqwest::Client::builder().no_proxy().timeout(Duration::from_secs(5)).build().unwrap();
+        let mounts = ["", "/play", "/nodewest", "/nodes"];
+        let networks = mounts.map(|at| (at.to_owned(), Arc::new(Front::new(&a, &[], http.clone(), stop.clone())))).into();
+        let site = Arc::new(Site { apps: vec![], networks, origin: None });
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(listen(listener, 8, move |from, req| site.clone().serve(from, req)));
+        for at in mounts {
+            for (method, target) in [(Method::GET, "/v1/prover/lease?book=a%2Fb&wait_ms=1&book=x+y"), (Method::POST, "/v1/prover/submit")] {
+                let req = http.request(method.clone(), format!("http://{addr}{at}/node{target}")).header(header::AUTHORIZATION, "test");
+                let r = req.send().await.unwrap();
+                assert_eq!(r.status(), StatusCode::OK, "{at} {target}");
+                assert_eq!(r.bytes().await.unwrap().as_ref(), format!("{method} {target}").as_bytes(), "{at}");
+            }
         }
     }
 
