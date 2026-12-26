@@ -33,7 +33,8 @@ namespace PanZk.Zkvm.AccountableLiveness
 
 set_option autoImplicit false
 
-open PanZk.Zkvm.SolanaSquared (Deposit Key)
+open PanZk.Zkvm.SolanaSquared (Deposit Key Config Backend L2State)
+open PanZk.Zkvm.SolanaSquared.Mempool (Law Faithful Keeps Took replay took_is_replay)
 open PanZk.Zkvm.SolanaSquared.Book
 open PanZk.Zkvm.SolanaSquared.Mempool (Queue Post Sealing Word_ Turn Vouched sealedAs)
 
@@ -389,10 +390,10 @@ The proof names whom it pays, first: so nobody is paid for a proof of somebody e
 structure Duty (Proof : Type) where
   leader : Nat → Dg
   rate : Nat
-  verifies : Dg → Dg → Nat → Nat → List (Dg × Nat) → Dg → Proof → Bool
+  verifies : Dg → Dg → Nat → Nat → List Deposit → List (Dg × Nat) → Dg → Proof → Bool
 
 /-- The port with its queue, the seats' bonds, the fee of each entry, the bond of those whose turn it is, and what was paid out of fees and that bond. -/
-structure Desk (C E : Type) (n : Nat) where
+structure Desk (C E : Type) (n : Nat) (Share : Type) where
   m : Mail C E
   b : Bonds n
   fees : List Nat
@@ -400,6 +401,8 @@ structure Desk (C E : Type) (n : Nat) where
   earned : List (Dg × Nat)
   /-- All that was ever put into fees and that bond. -/
   funded : Nat
+  /-- Valid shares accepted on L1, by the post index and the seat. -/
+  shares : Nat → Fin n → Option Share
 
 /-- The oldest entry that no batch took has waited for `half` slots (`Pressed`). -/
 def waits (p : Port) (now half : Nat) : Bool :=
@@ -417,15 +420,70 @@ section Machine
 
 variable {H : Comp} {Q : Asked} {M : Type} {N : Native M} {vault : Dg} {K X C E : Type} {n : Nat} {ShareVk Share Proof : Type}
 
+/-- The resolved entries from the current cursor up to, but excluding, the new cursor. -/
+def slice (ds : List Deposit) (lo hi : Nat) : List Deposit := (ds.drop lo).take (hi - lo)
+
+/-- The check must authenticate the book under this vault, with these crossings,
+the declared number of entries, and no actions beyond what they require. -/
+def Duty.Authenticates {P : Type} (D : Duty Proof) (H : Comp) (Q : Asked) (cfg : Config) (be : Backend P) (vault : Dg) : Prop :=
+  ∀ who pre lo hi es post proof,
+    D.verifies who pre lo hi (slice cfg.deposits lo hi) es post proof = true →
+    ∃ x : Left, BookStep H Q pre vault post x ∧ (∀ y ∈ x.claims, Held H Q be vault y) ∧
+      NextDeposits H Q cfg lo x.deposits ∧ hi = lo + x.deposits.length ∧
+      x.acts = owes x.exits (w64 lo) x.deposits ∧ es = x.exits.map (fun e => (e.to, e.n.toNat))
+
+/-- The kernel assumptions and the opening of the root from which the batch starts. -/
+structure Opening {P : Type} (D : Duty Proof) (H : Comp) (Q : Asked) (cfg : Config) (be : Backend P)
+    (law : Law) (vault pre : Dg) (lo : Nat) (s : L2State) : Prop where
+  checked : D.Authenticates H Q cfg be vault
+  intact : ¬ Broken H Q
+  book : BookCfg H Q cfg
+  honest : Honest H Q cfg be law
+  faithful : Faithful cfg be law
+  keeps : Keeps law
+  signatures : TakesSigs H Q be vault
+  good : Good s
+  state : StateIn H Q s
+  root : RootIn H Q s
+  opens : rootOf H s = pre
+  cursor : s.inbox = lo
+
+/-- The root and the entire kernel run are determined by the resolved slice. -/
+theorem Opening.executes {P : Type} [Nonempty P] {D : Duty Proof} {cfg : Config} {be : Backend P} {law : Law}
+    {pre who post : Dg} {lo hi : Nat} {s : L2State} {es : List (Dg × Nat)} {proof : Proof}
+    (o : Opening D H Q cfg be law vault pre lo s)
+    (proved : D.verifies who pre lo hi (slice cfg.deposits lo hi) es post proof = true) :
+    let u := replay cfg law s (slice cfg.deposits lo hi)
+    (∃ as, Took cfg be law s as u) ∧ u.inbox = hi ∧ Good u ∧ StateIn H Q u ∧ RootIn H Q u ∧ rootOf H u = post := by
+  obtain ⟨x, batch, held, entries, size, actions, _⟩ := o.checked _ _ _ _ _ _ _ proved
+  obtain ⟨as, u, ran, end_, good, state, root, post'⟩ :=
+    (entries_alone o.book o.honest o.signatures batch held o.good o.state o.root o.opens
+      (by rw [o.cursor]; exact entries) (by rw [o.cursor]; exact actions)).resolve_left o.intact
+  have atEnd : u.inbox = hi := by rw [end_, o.cursor, ← size]
+  have eq := (took_is_replay o.faithful o.keeps ran).2
+  rw [o.cursor, atEnd] at eq
+  change u = replay cfg law s (slice cfg.deposits lo hi) at eq
+  rw [← eq]
+  exact ⟨⟨as, ran⟩, atEnd, good, state, root, post'⟩
+
+/-- Changing just the settled root cannot preserve acceptance, even with another proof. -/
+#tooth tooth_replay_fixes_the_root : ∀ {P : Type} [Nonempty P] {D : Duty Proof} {cfg : Config} {be : Backend P} {law : Law}
+    {pre who post other : Dg} {lo hi : Nat} {s : L2State} {es : List (Dg × Nat)} {proof : Proof},
+    Opening D H Q cfg be law vault pre lo s →
+    D.verifies who pre lo hi (slice cfg.deposits lo hi) es post proof = true → other ≠ post →
+    ∀ p, D.verifies who pre lo hi (slice cfg.deposits lo hi) es other p ≠ true := by
+  intro P inst D cfg be law pre who post other lo hi s es proof o ok change_ p bad
+  exact change_ ((o.executes bad).2.2.2.2.2.symm.trans (o.executes ok).2.2.2.2.2)
+
 /-- The fees of the entries that a batch up to `inbox'` takes. -/
-def Desk.purse (st : Desk C E n) (inbox' : Nat) : Nat := ((st.fees.take inbox').drop st.m.p.v.inbox).sum
+def Desk.purse (st : Desk C E n Share) (inbox' : Nat) : Nat := ((st.fees.take inbox').drop st.m.p.v.inbox).sum
 
 /-- What it earns besides, out of the bond, if it comes late. -/
-def Desk.bounty (D : Duty Proof) (st : Desk C E n) (now inbox' : Nat) : Nat :=
+def Desk.bounty (D : Duty Proof) (st : Desk C E n Share) (now inbox' : Nat) : Nat :=
   if waits st.m.p now (takeoverWindow st.m.p) then min st.bond (D.rate * (inbox' - st.m.p.v.inbox)) else 0
 
 /-- After `who` settled a batch. -/
-def Desk.settled (D : Duty Proof) (st : Desk C E n) (now : Nat) (who : Dg) (inbox' : Nat) (es : List (Dg × Nat)) (root' : Dg) : Desk C E n :=
+def Desk.settled (D : Duty Proof) (st : Desk C E n Share) (now : Nat) (who : Dg) (inbox' : Nat) (es : List (Dg × Nat)) (root' : Dg) : Desk C E n Share :=
   { st with
     m := ⟨⟨{ st.m.p.v with inbox := inbox', exits := st.m.p.v.exits ++ es, root := root', settledAt := now }, st.m.p.sent, st.m.p.window, st.m.p.gap⟩, st.m.q⟩
     bond := st.bond - st.bounty D now inbox'
@@ -433,67 +491,76 @@ def Desk.settled (D : Duty Proof) (st : Desk C E n) (now : Nat) (who : Dg) (inbo
 
 variable (S : Sealing K X C E) (R : Rule n ShareVk Nat Share) (says : Nat → Word_ K X → Prop) [∀ i w, Decidable (says i w)] (D : Duty Proof)
 
+/-- The new entry, its deposit, and its fee are stored at the same index. -/
+def Desk.posted (st : Desk C E n Share) (now : Nat) (x : Post C E) (back : Dg) (l fee : Nat) : Desk C E n Share :=
+  { st with
+    m := ⟨⟨{ st.m.p.v with deposits := st.m.p.v.deposits ++ [(back, l)], lamports := st.m.p.v.lamports + l }, st.m.p.sent ++ [st.m.p.counts now], st.m.p.window, st.m.p.gap⟩,
+      { st.m.q with posts := st.m.q.posts ++ [(st.m.p.counts now, x)] }⟩
+    fees := st.fees ++ [fee]
+    funded := st.funded + fee }
+
 /-- One instruction in slot `now`, with whom the vault pays. -/
-inductive Step (H : Comp) (Q : Asked) (N : Native M) (vault : Dg) (now : Nat) : Desk C E n → List (Dg × Nat) → Desk C E n → Prop where
-  | post (st : Desk C E n) (x : Post C E) (back : Dg) (l fee : Nat) (live : st.m.p.v.frozen = false) :
-      Step H Q N vault now st []
-        { st with
-          m := ⟨⟨{ st.m.p.v with deposits := st.m.p.v.deposits ++ [(back, l)], lamports := st.m.p.v.lamports + l }, st.m.p.sent ++ [st.m.p.counts now], st.m.p.window, st.m.p.gap⟩,
-            { st.m.q with posts := st.m.q.posts ++ [(st.m.p.counts now, x)] }⟩
-          fees := st.fees ++ [fee]
-          funded := st.funded + fee }
+inductive Step (H : Comp) (Q : Asked) (N : Native M) (vault : Dg) (now : Nat) : Desk C E n Share → List (Dg × Nat) → Desk C E n Share → Prop where
+  | post (st : Desk C E n Share) (x : Post C E) (back : Dg) (l fee : Nat) (live : st.m.p.v.frozen = false) :
+      Step H Q N vault now st [] (st.posted now x back l fee)
+  /-- Record a valid share once, for an unresolved sealed entry, before the deadline. -/
+  | share (st : Desk C E n Share) (i s : Nat) (to : Key) (l : Nat) (c : C) (e : E) (j : Fin n) (x : Share)
+      (at_ : st.m.q.posts[i]? = some (s, .sealed to l c e)) (pending : st.m.q.outs.length ≤ i)
+      (timely : now ≤ s + R.keys) (fresh : st.shares i j = none) (valid : R.validShare (R.publicShareKey j) i x = true) :
+      Step H Q N vault now st [] { st with shares := fun k a => if k = i ∧ a = j then some x else st.shares k a }
   /-- The first entry that waits becomes what its post allows. If it is sealed and its slots are over, `t` holders say that its envelope is none. -/
-  | resolve (st : Desk C E n) (q' : Queue C E) (turn : Turn S n R.t R.keys says now st.m.q q') (same : q'.posts = st.m.q.posts)
+  | resolve (st : Desk C E n Share) (q' : Queue C E) (turn : Turn S n R.t R.keys says now st.m.q q') (same : q'.posts = st.m.q.posts)
       (heard : ∀ s to l c e, st.m.q.posts[st.m.q.outs.length]? = some (s, .sealed to l c e) → s + R.keys < now → Vouched (K := K) (M := X) n R.t says (.none_ st.m.q.outs.length)) :
       Step H Q N vault now st [] { st with m := ⟨st.m.p, q'⟩ }
-  /-- Without that word it is void, and its seats are audited: `sent` are the shares on record. Where the epoch had its audit, or the shares are enough and nobody used them, the bonds stay. -/
-  | lapse (st : Desk C E n) (s : Nat) (to : Key) (l : Nat) (c : C) (e : E) (back : Dg) (a : Nat) (sent : Fin n → Option Share)
+  /-- Without that word it is void, and the audit uses the shares recorded for this entry. Where the epoch had its audit, or the shares are enough and nobody used them, the bonds stay. -/
+  | lapse (st : Desk C E n Share) (s : Nat) (to : Key) (l : Nat) (c : C) (e : E) (back : Dg) (a : Nat)
       (at_ : st.m.q.posts[st.m.q.outs.length]? = some (s, .sealed to l c e)) (late : s + R.keys < now) (sender : st.m.p.v.deposits[st.m.q.outs.length]? = some (back, a)) :
       Step H Q N vault now st []
         { st with
           m := ⟨st.m.p, { st.m.q with outs := st.m.q.outs ++ [sealedAs to l S.void] }⟩
-          b := (auditMissingShares R st.b ⟨s, now, st.m.q.outs.length, [back], sent⟩).getD st.b }
+          b := (auditMissingShares R st.b ⟨s, now, st.m.q.outs.length, [back], st.shares st.m.q.outs.length⟩).getD st.b }
   /-- A batch with a proof, of resolved entries alone. It is by whoever's turn it is; or the oldest entry has waited for half the window, and it is by anybody and takes that entry. -/
-  | settle (st : Desk C E n) (who : Dg) (inbox' : Nat) (es : List (Dg × Nat)) (root' : Dg) (proof : Proof) (live : st.m.p.v.frozen = false) (on : st.m.p.v.inbox ≤ inbox')
+  | settle (st : Desk C E n Share) (who : Dg) (inbox' : Nat) (es : List (Dg × Nat)) (root' : Dg) (proof : Proof) (live : st.m.p.v.frozen = false) (on : st.m.p.v.inbox ≤ inbox')
       (resolved : inbox' ≤ st.m.q.outs.length) (recorded : inbox' ≤ st.m.p.v.deposits.length) (covered : amt (st.m.p.v.exits ++ es) ≤ amt (st.m.p.v.deposits.take inbox'))
-      (timely : ∀ t, st.m.p.sent[inbox']? = some t → now ≤ t + st.m.p.window) (proved : D.verifies who st.m.p.v.root st.m.p.v.inbox inbox' es root' proof = true)
+      (timely : ∀ t, st.m.p.sent[inbox']? = some t → now ≤ t + st.m.p.window) (proved : D.verifies who st.m.p.v.root st.m.p.v.inbox inbox' (slice st.m.q.outs st.m.p.v.inbox inbox') es root' proof = true)
       (turn : who = D.leader now ∨ waits st.m.p now (takeoverWindow st.m.p) = true ∧ st.m.p.v.inbox < inbox') :
       Step H Q N vault now st [] (st.settled D now who inbox' es root')
   /-- The end, when the slots since the last batch are over, and the oldest entry that waits, if one does, has waited for the whole window. -/
-  | freeze (st : Desk C E n) (live : st.m.p.v.frozen = false) (late : st.m.p.v.settledAt + st.m.p.v.lease + st.m.p.v.wind < now)
+  | freeze (st : Desk C E n Share) (live : st.m.p.v.frozen = false) (late : st.m.p.v.settledAt + st.m.p.v.lease + st.m.p.v.wind < now)
       (waited : ∀ t, st.m.p.sent[st.m.p.v.inbox]? = some t → t + st.m.p.window ≤ now) :
       Step H Q N vault now st [] { st with m := ⟨⟨{ st.m.p.v with frozen := true }, st.m.p.sent, st.m.p.window, st.m.p.gap⟩, st.m.q⟩ }
   /-- A claim, a reclaim or a way out. -/
-  | rest (st : Desk C E n) (ps : List (Dg × Nat)) (v' : Vault) (mv : Moves H Q N vault now st.m.p.v ps v') (deposits : v'.deposits = st.m.p.v.deposits) (inbox : v'.inbox = st.m.p.v.inbox)
+  | rest (st : Desk C E n Share) (ps : List (Dg × Nat)) (v' : Vault) (mv : Moves H Q N vault now st.m.p.v ps v') (deposits : v'.deposits = st.m.p.v.deposits) (inbox : v'.inbox = st.m.p.v.inbox)
       (settled : v'.settledAt = st.m.p.v.settledAt) (frozen : v'.frozen = st.m.p.v.frozen) :
       Step H Q N vault now st ps { st with m := ⟨⟨v', st.m.p.sent, st.m.p.window, st.m.p.gap⟩, st.m.q⟩ }
   /-- The fee of an entry that no batch of a frozen vault will take goes back. -/
-  | refund (st : Desk C E n) (i : Nat) (back : Dg) (a fee : Nat) (frozen : st.m.p.v.frozen = true) (untaken : st.m.p.v.inbox ≤ i) (is : st.m.p.v.deposits[i]? = some (back, a))
+  | refund (st : Desk C E n Share) (i : Nat) (back : Dg) (a fee : Nat) (frozen : st.m.p.v.frozen = true) (untaken : st.m.p.v.inbox ≤ i) (is : st.m.p.v.deposits[i]? = some (back, a))
       (has : st.fees[i]? = some fee) : Step H Q N vault now st [] { st with fees := st.fees.set i 0, earned := (back, fee) :: st.earned }
 
 /-- A vault that some instructions led to, the last of them in slot `clock`. -/
-inductive Since' (H : Comp) (Q : Asked) (N : Native M) (vault : Dg) : Nat → Desk C E n → Prop where
+inductive Since' (H : Comp) (Q : Asked) (N : Native M) (vault : Dg) : Nat → Desk C E n Share → Prop where
   | opened (root : Dg) (lease wind window gap : Nat) (b : Bonds n) (bond : Nat) :
-      Since' H Q N vault 0 ⟨⟨⟨⟨[], 0, [], root, 0, lease, wind, false, [], [], [], [], 0, []⟩, [], window, gap⟩, ⟨[], []⟩⟩, b, [], bond, [], bond⟩
-  | then_ {clock : Nat} {st st' : Desk C E n} {ps : List (Dg × Nat)} (now : Nat) (on : clock ≤ now) (h : Since' H Q N vault clock st) (s : Step S R says D H Q N vault now st ps st') :
+      Since' H Q N vault 0 ⟨⟨⟨⟨[], 0, [], root, 0, lease, wind, false, [], [], [], [], 0, []⟩, [], window, gap⟩, ⟨[], []⟩⟩, b, [], bond, [], bond, fun _ _ => none⟩
+  | then_ {clock : Nat} {st st' : Desk C E n Share} {ps : List (Dg × Nat)} (now : Nat) (on : clock ≤ now) (h : Since' H Q N vault clock st) (s : Step S R says D H Q N vault now st ps st') :
       Since' H Q N vault now st'
 
 variable {S R says D}
 
 /-! ### It is the machine of `Mail` -/
 
-theorem step_goes {now : Nat} {st st' : Desk C E n} {ps : List (Dg × Nat)} (s : Step S R says D H Q N vault now st ps st') :
+theorem step_goes {now : Nat} {st st' : Desk C E n Share} {ps : List (Dg × Nat)} (s : Step S R says D H Q N vault now st ps st') :
     st'.m = st.m ∨ Goes S n R.t R.keys says H Q N vault now st.m ps st'.m := by
   cases s with
   | post x back l fee live => exact .inr (.post _ x back l live)
+  | share => exact .inl rfl
   | resolve q' turn same => exact .inr (.resolve _ q' turn same)
-  | lapse s to l c e back a sent at_ late => exact .inr (.resolve _ _ (.expired _ s to l c e at_ late) rfl)
+  | lapse s to l c e back a at_ late => exact .inr (.resolve _ _ (.expired _ s to l c e at_ late) rfl)
   | settle who inbox' es root' proof live on resolved recorded covered timely => exact .inr (.vault _ _ _ (.settle _ inbox' es root' live on recorded covered timely) rfl (.inr resolved))
   | freeze live late waited => exact .inr (.vault _ _ _ (.rest _ _ _ (.windOut _ live late) rfl rfl rfl) rfl (.inl rfl))
   | rest ps v' mv d i t f => exact .inr (.vault _ _ _ (.rest _ _ _ mv d i t) d (.inl i))
   | refund => exact .inl rfl
 
-theorem since_running {clock : Nat} {st : Desk C E n} (h : Since' S R says D H Q N vault clock st) : ∃ c, c ≤ clock ∧ Running S n R.t R.keys says H Q N vault c st.m := by
+theorem since_running {clock : Nat} {st : Desk C E n Share} (h : Since' S R says D H Q N vault clock st) : ∃ c, c ≤ clock ∧ Running S n R.t R.keys says H Q N vault c st.m := by
   induction h with
   | opened root lease wind window gap => exact ⟨0, Nat.le_refl _, .opened root lease wind window gap⟩
   | @then_ clock st st' ps now on _ s ih =>
@@ -503,7 +570,7 @@ theorem since_running {clock : Nat} {st : Desk C E n} (h : Since' S R says D H Q
     · exact ⟨now, Nat.le_refl _, .then_ now (Nat.le_trans le on) r g⟩
 
 /-- What the two halves of the machine know of each other. -/
-theorem since_facts {clock : Nat} {st : Desk C E n} (h : Since' S R says D H Q N vault clock st) :
+theorem since_facts {clock : Nat} {st : Desk C E n Share} (h : Since' S R says D H Q N vault clock st) :
     (∃ c, c ≤ clock ∧ Since H Q N vault c st.m.p) ∧ st.m.q.outs.length ≤ st.m.p.v.deposits.length ∧ st.m.q.posts.length = st.m.p.v.deposits.length ∧ st.m.p.v.inbox ≤ st.m.q.outs.length ∧
       st.m.q.posts.map (·.1) = st.m.p.sent := by
   obtain ⟨c, le, r⟩ := since_running h
@@ -515,31 +582,56 @@ theorem since_facts {clock : Nat} {st : Desk C E n} (h : Since' S R says D H Q N
 /-! ### The two tiers -/
 
 /-- While an entry waits, nothing freezes the vault before it has waited for the whole window. -/
-theorem live_until_the_window {now t : Nat} {st st' : Desk C E n} {ps : List (Dg × Nat)} (s : Step S R says D H Q N vault now st ps st') (live : st.m.p.v.frozen = false)
+theorem live_until_the_window {now t : Nat} {st st' : Desk C E n Share} {ps : List (Dg × Nat)} (s : Step S R says D H Q N vault now st ps st') (live : st.m.p.v.frozen = false)
     (oldest : st.m.p.sent[st.m.p.v.inbox]? = some t) (early : now < t + st.m.p.window) : st'.m.p.v.frozen = false := by
   cases s with
   | freeze _ _ waited => have := waited t oldest; omega
   | rest ps v' mv d i u f => exact f.trans live
   | _ => exact live
 
-/-- **From half the window on, whoever has a proof goes on with a vault that is live.** The oldest entry that waits is counted from slot `t`. `who` is anybody. Its batch takes that entry and as many more that are
-resolved as it likes, and earns all their fees and the reward for a late batch. And in that slot no instruction freezes the vault. -/
-theorem permissionless_takeover_keeps_vault_live_and_executes_entry {clock now t : Nat} {st : Desk C E n} (h : Since' S R says D H Q N vault clock st) (live : st.m.p.v.frozen = false)
+private theorem takeover_step {clock now t : Nat} {st : Desk C E n Share} (h : Since' S R says D H Q N vault clock st) (live : st.m.p.v.frozen = false)
     (oldest : st.m.p.sent[st.m.p.v.inbox]? = some t) (due : t + takeoverWindow st.m.p ≤ now) (early : now < t + st.m.p.window) (who : Dg) {inbox' : Nat} {es : List (Dg × Nat)} {root' : Dg} {proof : Proof}
     (more : st.m.p.v.inbox < inbox') (resolved : inbox' ≤ st.m.q.outs.length) (covered : amt (st.m.p.v.exits ++ es) ≤ amt (st.m.p.v.deposits.take inbox'))
-    (proved : D.verifies who st.m.p.v.root st.m.p.v.inbox inbox' es root' proof = true) :
+    (proved : D.verifies who st.m.p.v.root st.m.p.v.inbox inbox' (slice st.m.q.outs st.m.p.v.inbox inbox') es root' proof = true) :
     ∃ st', Step S R says D H Q N vault now st [] st' ∧ st'.m.p.v.frozen = false ∧ st.m.p.v.inbox < st'.m.p.v.inbox ∧ st'.m.p.v.inbox = inbox' ∧ st'.m.p.v.root = root' ∧ st'.m.p.v.settledAt = now ∧
       st'.earned = (who, st.purse inbox' + min st.bond (D.rate * (inbox' - st.m.p.v.inbox))) :: st.earned ∧
-      ∀ ps st'', Step S R says D H Q N vault now st ps st'' → st''.m.p.v.frozen = false := by
+      (∀ ps st'', Step S R says D H Q N vault now st ps st'' → st''.m.p.v.frozen = false) ∧ st'.m.p.v.exits = st.m.p.v.exits ++ es := by
   obtain ⟨⟨c, _, port⟩, le, _⟩ := since_facts h
   have w : waits st.m.p now (takeoverWindow st.m.p) = true := waits_iff.2 ⟨t, oldest, due⟩
   refine ⟨st.settled D now who inbox' es root', .settle st who inbox' es root' proof live (Nat.le_of_lt more) resolved (Nat.le_trans resolved le) covered (fun u hu => ?_) proved (.inr ⟨w, more⟩),
-    live, more, rfl, rfl, rfl, by simp only [Desk.settled, Desk.bounty, w, ite_true], fun ps st'' s => live_until_the_window s live oldest early⟩
+    live, more, rfl, rfl, rfl, by simp only [Desk.settled, Desk.bounty, w, ite_true], (fun ps st'' s => live_until_the_window s live oldest early), rfl⟩
   have := (since_timed port).grow (inbox' - st.m.p.v.inbox) _ t u oldest (by rw [show st.m.p.v.inbox + (inbox' - st.m.p.v.inbox) = inbox' by omega]; exact hu)
   omega
 
+/-- **From half the window on, whoever has a proof goes on with a vault that is live.** The oldest entry that waits is counted from slot `t`. `who` is anybody. Its batch takes that entry and as many more that are
+resolved as it likes, and earns all their fees and the reward for a late batch. The check authenticates the book for the resolved queue. The resulting ledger is the kernel replay from the opened root, and no instruction in this slot freezes the vault. -/
+theorem permissionless_takeover_keeps_vault_live_and_executes_entry {P : Type} [Nonempty P] {cfg : Config} {be : Backend P}
+    {law : Law} {s : L2State} {clock now t : Nat} {st : Desk C E n Share} (h : Since' S R says D H Q N vault clock st) (live : st.m.p.v.frozen = false)
+    (oldest : st.m.p.sent[st.m.p.v.inbox]? = some t) (due : t + takeoverWindow st.m.p ≤ now) (early : now < t + st.m.p.window) (who : Dg) {inbox' : Nat} {es : List (Dg × Nat)} {root' : Dg} {proof : Proof}
+    (more : st.m.p.v.inbox < inbox') (resolved : inbox' ≤ st.m.q.outs.length) (covered : amt (st.m.p.v.exits ++ es) ≤ amt (st.m.p.v.deposits.take inbox'))
+    (queue : cfg.deposits = st.m.q.outs) (o : Opening D H Q cfg be law vault st.m.p.v.root st.m.p.v.inbox s)
+    (proved : D.verifies who st.m.p.v.root st.m.p.v.inbox inbox' (slice st.m.q.outs st.m.p.v.inbox inbox') es root' proof = true) :
+    ∃ st', Step S R says D H Q N vault now st [] st' ∧ st'.m.p.v.frozen = false ∧ st.m.p.v.inbox < st'.m.p.v.inbox ∧ st'.m.p.v.inbox = inbox' ∧ st'.m.p.v.root = root' ∧ st'.m.p.v.settledAt = now ∧
+      st'.earned = (who, st.purse inbox' + min st.bond (D.rate * (inbox' - st.m.p.v.inbox))) :: st.earned ∧
+      (∀ ps st'', Step S R says D H Q N vault now st ps st'' → st''.m.p.v.frozen = false) ∧
+      st'.m.p.v.exits = st.m.p.v.exits ++ es ∧
+      let ds := slice st.m.q.outs st.m.p.v.inbox inbox'
+      let u := replay cfg law s ds
+      ds ≠ [] ∧ (∃ as, Took cfg be law s as u) ∧ u.inbox = st'.m.p.v.inbox ∧ Good u ∧ StateIn H Q u ∧ RootIn H Q u ∧ rootOf H u = st'.m.p.v.root := by
+  have ran := o.executes (hi := inbox') (who := who) (es := es) (post := root') (proof := proof) (by rw [queue]; exact proved)
+  rw [queue] at ran
+  have nonempty : slice st.m.q.outs st.m.p.v.inbox inbox' ≠ [] := by
+    intro empty
+    have len := congrArg List.length empty
+    simp only [slice, List.length_take, List.length_drop, List.length_nil] at len
+    omega
+  obtain ⟨st', step, alive, grew, eq, root, time, pay, safe, out⟩ := takeover_step h live oldest due early who more resolved covered proved
+  refine ⟨st', step, alive, grew, eq, root, time, pay, safe, out, nonempty, ?_⟩
+  rw [eq, root]
+  exact ran
+
 /-- What anybody's calls do to the queue (`Alone`), with the audits that come with them, whatever is on record. The bonds after them depend on the record. -/
-theorem alone_steps {now : Nat} {q q' : Queue C E} (a : Alone S R.keys now q q') (sent : Nat → Fin n → Option Share) : ∀ {st : Desk C E n} {clock : Nat}, st.m.q = q → clock ≤ now →
+theorem alone_steps {now : Nat} {q q' : Queue C E} (a : Alone S R.keys now q q') : ∀ {st : Desk C E n Share} {clock : Nat}, st.m.q = q → clock ≤ now →
     Since' S R says D H Q N vault clock st → ∃ b c, c ≤ now ∧ Since' S R says D H Q N vault c { st with m := ⟨st.m.p, q'⟩, b := b } := by
   induction a with
   | none_ q => intro st clock e on h; subst e; exact ⟨st.b, clock, on, h⟩
@@ -554,23 +646,22 @@ theorem alone_steps {now : Nat} {q q' : Queue C E} (a : Alone S R.keys now q q')
     rw [len] at lt
     exact ih (st := { st with
         m := ⟨st.m.p, { st.m.q with outs := st.m.q.outs ++ [sealedAs to l S.void] }⟩
-        b := (auditMissingShares R st.b ⟨s, now, st.m.q.outs.length, [(st.m.p.v.deposits[st.m.q.outs.length]'lt).1], sent st.m.q.outs.length⟩).getD st.b }) rfl (Nat.le_refl _)
-      (.then_ now on h (.lapse st s to l c e _ _ (sent st.m.q.outs.length) at_ late (List.getElem?_eq_getElem lt)))
+        b := (auditMissingShares R st.b ⟨s, now, st.m.q.outs.length, [(st.m.p.v.deposits[st.m.q.outs.length]'lt).1], st.shares st.m.q.outs.length⟩).getD st.b }) rfl (Nat.le_refl _)
+      (.then_ now on h (.lapse st s to l c e _ _ at_ late (List.getElem?_eq_getElem lt)))
 
 /-- **Whoever can prove takes over, on nobody's word.** The seats have fewer slots than half the window. Then, in any slot in which the oldest entry has waited for half of it, anybody's calls void what the seats
 left sealed, with the audits that that costs them, and `who` settles that entry and all the resolved ones behind it. `prover`: whoever has the entries can prove a batch of them, which is there by
 `the_whole_queue_progresses`. -/
-theorem anybody_takes_over {clock now t : Nat} {st : Desk C E n} (h : Since' S R says D H Q N vault clock st) (on : clock ≤ now) (live : st.m.p.v.frozen = false)
+theorem anybody_takes_over {clock now t : Nat} {st : Desk C E n Share} (h : Since' S R says D H Q N vault clock st) (on : clock ≤ now) (live : st.m.p.v.frozen = false)
     (oldest : st.m.p.sent[st.m.p.v.inbox]? = some t) (due : t + takeoverWindow st.m.p ≤ now) (early : now < t + st.m.p.window) (regime : R.keys < takeoverWindow st.m.p)
-    (who : Dg) (prover : ∀ k, st.m.p.v.inbox < k → k ≤ st.m.p.v.deposits.length →
-      ∃ es root' proof, D.verifies who st.m.p.v.root st.m.p.v.inbox k es root' proof = true ∧ amt (st.m.p.v.exits ++ es) ≤ amt (st.m.p.v.deposits.take k))
-    (sent : Nat → Fin n → Option Share) :
+    (who : Dg) (prover : ∀ q', Alone S R.keys now st.m.q q' → ∀ k, st.m.p.v.inbox < k → k ≤ q'.outs.length →
+      ∃ es root' proof, D.verifies who st.m.p.v.root st.m.p.v.inbox k (slice q'.outs st.m.p.v.inbox k) es root' proof = true ∧ amt (st.m.p.v.exits ++ es) ≤ amt (st.m.p.v.deposits.take k)) :
     ∃ q' b c st', Alone S R.keys now st.m.q q' ∧ c ≤ now ∧ Since' S R says D H Q N vault c { st with m := ⟨st.m.p, q'⟩, b := b } ∧
       Step S R says D H Q N vault now { st with m := ⟨st.m.p, q'⟩, b := b } [] st' ∧ st'.m.p.v.frozen = false ∧ st.m.p.v.inbox < st'.m.p.v.inbox ∧ st'.m.p.v.inbox = q'.outs.length ∧
       st'.earned = (who, st.purse q'.outs.length + min st.bond (D.rate * (q'.outs.length - st.m.p.v.inbox))) :: st.earned := by
   obtain ⟨_, le, len, res, slots⟩ := since_facts h
   obtain ⟨q', a, same, grew, fits, young⟩ := alone_resolves S R.keys now _ st.m.q (Nat.le_refl _) (len ▸ le)
-  obtain ⟨b, c, le', h'⟩ := alone_steps a sent rfl on h
+  obtain ⟨b, c, le', h'⟩ := alone_steps a rfl on h
   -- The oldest entry is resolved: its slots are over.
   have more : st.m.p.v.inbox < q'.outs.length := by
     rcases Nat.lt_or_ge st.m.p.v.inbox q'.outs.length with lt | ge
@@ -581,13 +672,13 @@ theorem anybody_takes_over {clock now t : Nat} {st : Desk C E n} (h : Since' S R
       have := young s x (by rw [e]; exact at_)
       have due : s + takeoverWindow st.m.p ≤ now := due
       omega
-  obtain ⟨es, root', proof, proved, covered⟩ := prover q'.outs.length more (len ▸ fits)
-  obtain ⟨st', s, l, m, i, _, _, e, _⟩ := permissionless_takeover_keeps_vault_live_and_executes_entry h' live oldest due early who more (Nat.le_refl _) covered proved
+  obtain ⟨es, root', proof, proved, covered⟩ := prover q' a q'.outs.length more (Nat.le_refl _)
+  obtain ⟨st', s, l, m, i, _, _, e, _⟩ := takeover_step h' live oldest due early who more (Nat.le_refl _) covered proved
   exact ⟨q', b, c, st', a, le', h', s, l, m, i, e⟩
 
 /-- **The two tiers are inside `Boundary`'s rule.** The machine is `Mail`'s: what is proved of its port, its queue and its vault holds. While an entry waits, no instruction freezes the vault before the whole window is over; and
 if no batch comes until then, and the slots since the last one are over too, anybody freezes it. -/
-theorem two_tier_liveness_refines_boundary {clock : Nat} {st : Desk C E n} (h : Since' S R says D H Q N vault clock st) :
+theorem two_tier_liveness_refines_boundary {clock : Nat} {st : Desk C E n Share} (h : Since' S R says D H Q N vault clock st) :
     (∃ c, c ≤ clock ∧ Running S n R.t R.keys says H Q N vault c st.m) ∧ (∃ c, c ≤ clock ∧ Since H Q N vault c st.m.p) ∧
     (∀ now ps st', Step S R says D H Q N vault now st ps st' → st'.m = st.m ∨ Goes S n R.t R.keys says H Q N vault now st.m ps st'.m) ∧
     (st.m.p.v.frozen = false → ∀ t, st.m.p.sent[st.m.p.v.inbox]? = some t → ∀ now,
@@ -597,7 +688,7 @@ theorem two_tier_liveness_refines_boundary {clock : Nat} {st : Desk C E n} (h : 
   exact ⟨_, .freeze st live late (fun u hu => by rw [oldest] at hu; cases hu; exact over_), rfl⟩
 
 /-- **An entry is taken or returned by the slot its sender can compute**, the same as in `taken_or_returned`: that a freeze waits for the oldest entry's window moves it by nothing. -/
-theorem an_entry_is_taken_or_returned {clock : Nat} {st : Desk C E n} (h : Since' S R says D H Q N vault clock st) {i t a now : Nat} {back : Dg} (at_ : st.m.p.sent[i]? = some t)
+theorem an_entry_is_taken_or_returned {clock : Nat} {st : Desk C E n Share} (h : Since' S R says D H Q N vault clock st) {i t a now : Nat} {back : Dg} (at_ : st.m.p.sent[i]? = some t)
     (is : st.m.p.v.deposits[i]? = some (back, a)) (late : max (t + st.m.p.window) st.m.p.v.settledAt + st.m.p.v.lease + st.m.p.v.wind < now) :
     i < st.m.p.v.inbox ∨ i ∈ st.m.p.v.reclaimed ∨
       ∃ st₁, (st.m.p.v.frozen = true ∧ st₁ = st ∨ Step S R says D H Q N vault now st [] st₁) ∧ ∃ st₂, Step S R says D H Q N vault now st₁ [(back, a)] st₂ := by
@@ -618,53 +709,99 @@ theorem an_entry_is_taken_or_returned {clock : Nat} {st : Desk C E n} (h : Since
     have := (since_timed port).grow (i - st.m.p.v.inbox) _ u t hu (by rw [show st.m.p.v.inbox + (i - st.m.p.v.inbox) = i by omega]; exact at_)
     omega
 
-/-- **Silence still stops no batch, now that it costs**: `silence_never_freezes` on this machine. With a window as long as the seats' slots and a margin, anybody's calls in slot `now` bring the queue to where whoever's
-turn it is settles in every slot of the margin after it, whatever shares are on record and whatever the audits take. -/
-theorem accountable_silence_never_freezes {clock now margin : Nat} {st : Desk C E n} (h : Since' S R says D H Q N vault clock st) (on : clock ≤ now) (live : st.m.p.v.frozen = false)
-    (regime : R.keys + margin ≤ st.m.p.window) (sent : Nat → Fin n → Option Share) :
+/-- With a prover for the resolved queue, anybody's calls enable settlement in
+every slot of the margin, even when key holders withhold. The settlement path
+stays live. If the oldest entry is still in its window, every instruction does. -/
+theorem accountable_silence_never_freezes {clock now margin : Nat} {st : Desk C E n Share} (h : Since' S R says D H Q N vault clock st) (on : clock ≤ now) (live : st.m.p.v.frozen = false)
+    (regime : R.keys + margin ≤ st.m.p.window)
+    (prover : ∀ q', Alone S R.keys now st.m.q q' →
+      (∀ s x, q'.posts[q'.outs.length]? = some (s, x) → now ≤ s + R.keys) → ∀ later, now ≤ later → later ≤ now + margin →
+      ∃ es root' proof, D.verifies (D.leader later) st.m.p.v.root st.m.p.v.inbox q'.outs.length
+        (slice q'.outs st.m.p.v.inbox q'.outs.length) es root' proof = true ∧
+        amt (st.m.p.v.exits ++ es) ≤ amt (st.m.p.v.deposits.take q'.outs.length)) :
     ∃ q' b, Alone S R.keys now st.m.q q' ∧ (∃ c, c ≤ now ∧ Since' S R says D H Q N vault c { st with m := ⟨st.m.p, q'⟩, b := b }) ∧
-      ∀ later root' proof, now ≤ later → later ≤ now + margin → D.verifies (D.leader later) st.m.p.v.root st.m.p.v.inbox q'.outs.length [] root' proof = true →
-        ∃ st', Step S R says D H Q N vault later { st with m := ⟨st.m.p, q'⟩, b := b } [] st' ∧ st'.m.p.v.frozen = false ∧ st'.m.p.v.settledAt = later ∧ st'.m.p.v.inbox = q'.outs.length := by
-  obtain ⟨⟨_, _, port⟩, le, len, res, slots⟩ := since_facts h
+      ∀ later, now ≤ later → later ≤ now + margin →
+        ∃ (st' : Desk C E n Share) (es : List (Dg × Nat)) (proof : Proof), D.verifies (D.leader later) st.m.p.v.root st.m.p.v.inbox q'.outs.length
+            (slice q'.outs st.m.p.v.inbox q'.outs.length) es st'.m.p.v.root proof = true ∧
+          Step S R says D H Q N vault later { st with m := ⟨st.m.p, q'⟩, b := b } [] st' ∧
+          Since' S R says D H Q N vault later st' ∧ st'.m.p.v.frozen = false ∧ st'.m.p.v.settledAt = later ∧
+          st'.m.p.v.inbox = q'.outs.length ∧ st'.m.p.v.exits = st.m.p.v.exits ++ es ∧
+          ∀ t, st.m.p.sent[st.m.p.v.inbox]? = some t → later < t + st.m.p.window →
+            ∀ ps u, Step S R says D H Q N vault later { st with m := ⟨st.m.p, q'⟩, b := b } ps u → u.m.p.v.frozen = false := by
+  obtain ⟨_, le, len, res, slots⟩ := since_facts h
   obtain ⟨q', a, same, grew, fits, young⟩ := alone_resolves S R.keys now _ st.m.q (Nat.le_refl _) (len ▸ le)
-  obtain ⟨b, c, le', h'⟩ := alone_steps a sent rfl on h
-  refine ⟨q', b, a, ⟨c, le', h'⟩, fun later root' proof from_ to_ proved => ⟨_, .settle _ (D.leader later) q'.outs.length [] root' proof live (Nat.le_trans res grew) (Nat.le_refl _) (len ▸ fits) ?_ ?_ proved (.inl rfl),
-    live, rfl, rfl⟩⟩
-  · rw [List.append_nil]
-    exact Nat.le_trans (Nat.le_trans (Nat.le_add_right _ _) (port_solvent port).2) (amt_take_mono _ (Nat.le_trans res grew))
-  · intro s hs
-    have first : st.m.p.sent[q'.outs.length]? = some s := hs
+  obtain ⟨b, c, le', h'⟩ := alone_steps a rfl on h
+  refine ⟨q', b, a, ⟨c, le', h'⟩, ?_⟩
+  intro later from_ to_
+  obtain ⟨es, root', proof, proved, covered⟩ := prover q' a young later from_ to_
+  let mid := { st with m := ⟨st.m.p, q'⟩, b := b }
+  have timely : ∀ s, st.m.p.sent[q'.outs.length]? = some s → later ≤ s + st.m.p.window := by
+    intro s first
     rw [← slots, ← same, List.getElem?_map, Option.map_eq_some_iff] at first
     obtain ⟨⟨s', x⟩, got, rfl⟩ := first
     have := young s' x got
-    show later ≤ s' + st.m.p.window
     omega
+  have settle := Step.settle (S := S) (R := R) (says := says) (D := D) (H := H) (Q := Q) (N := N) (vault := vault)
+    (now := later) mid (D.leader later) q'.outs.length es root' proof live (Nat.le_trans res grew) (Nat.le_refl _) (len ▸ fits) covered timely proved (.inl rfl)
+  exact ⟨mid.settled D later (D.leader later) q'.outs.length es root', es, proof, proved, settle, .then_ later (Nat.le_trans le' from_) h' settle, live, rfl, rfl, rfl,
+    fun _ oldest early _ _ move => live_until_the_window move live oldest early⟩
+
+/-- Proof supply matters even if every key has been released. A verifier
+that rejects all candidates leaves the cursor and the settlement clock fixed. -/
+#tooth tooth_without_proofs_no_settlement : ∀ {now : Nat} {st st' : Desk C E n Share} {ps : List (Dg × Nat)},
+    (∀ who k es root' proof, D.verifies who st.m.p.v.root st.m.p.v.inbox k
+      (slice st.m.q.outs st.m.p.v.inbox k) es root' proof = false) →
+    Step S R says D H Q N vault now st ps st' →
+    st'.m.p.v.inbox = st.m.p.v.inbox ∧ st'.m.p.v.settledAt = st.m.p.v.settledAt := by
+  intro now st st' ps rejects go
+  cases go with
+  | settle who k es root' proof _ _ _ _ _ _ proved =>
+    rw [rejects] at proved
+    cases proved
+  | rest ps v' mv d i u f => exact ⟨i, u⟩
+  | _ => exact ⟨rfl, rfl⟩
 
 /-- **No sealed entry is void for nothing.** An entry whose slots are over leaves the queue by the word of `t` seats that its envelope is none, or with an audit of the shares on record for it. In an epoch that had no
 audit yet, and with fewer than `t` of them, every seat with a vote that has none there loses stake, and those that have one lose nothing. -/
-theorem nothing_lapses_unaudited {now s l : Nat} {to : Key} {c : C} {e : E} {st st' : Desk C E n} {ps : List (Dg × Nat)} (go : Step S R says D H Q N vault now st ps st')
+theorem nothing_lapses_unaudited {now s l : Nat} {to : Key} {c : C} {e : E} {st st' : Desk C E n Share} {ps : List (Dg × Nat)} (go : Step S R says D H Q N vault now st ps st')
     (at_ : st.m.q.posts[st.m.q.outs.length]? = some (s, .sealed to l c e)) (late : s + R.keys < now) (left : st.m.q.outs.length < st'.m.q.outs.length)
     (unsaid : ¬ Vouched (K := K) (M := X) n R.t says (.none_ st.m.q.outs.length)) :
-    ∃ back a sent, st.m.p.v.deposits[st.m.q.outs.length]? = some (back, a) ∧
+    ∃ back a sent, sent = st.shares st.m.q.outs.length ∧ st.m.p.v.deposits[st.m.q.outs.length]? = some (back, a) ∧
       let r : Record n Nat Share := ⟨s, now, st.m.q.outs.length, [back], sent⟩
       st'.b = (auditMissingShares R st.b r).getD st.b ∧
-        (st.b.next ≤ epochOf R r → count (present R r) < R.t → ∀ j, (present R r j = true → st'.b.stake j = st.b.stake j) ∧
+        (st.b.next ≤ epochOf R r → count (present R r) < R.t → auditMissingShares R st.b r = some st'.b ∧ ∀ j, (present R r j = true → st'.b.stake j = st.b.stake j) ∧
           (present R r j = false → active R st.b j = true → st'.b.stake j < st.b.stake j)) := by
   cases go with
   | resolve q' turn same heard => exact absurd (heard s to l c e at_ late) unsaid
-  | lapse s' to' l' c' e' back a sent at' late' sender =>
+  | lapse s' to' l' c' e' back a at' late' sender =>
     rw [at_] at at'; cases at'
-    refine ⟨back, a, sent, sender, rfl, fun new few j => ?_⟩
-    have is : auditMissingShares R st.b ⟨s, now, st.m.q.outs.length, [back], sent⟩ = some _ := ite_eq_left ⟨late, new, few⟩
-    simp only [is, Option.getD_some]
-    refine ⟨fun p => ?_, fun p v => ?_⟩
+    refine ⟨back, a, st.shares st.m.q.outs.length, rfl, sender, rfl, fun new few => ?_⟩
+    have is : auditMissingShares R st.b ⟨s, now, st.m.q.outs.length, [back], st.shares st.m.q.outs.length⟩ = some _ := ite_eq_left ⟨late, new, few⟩
+    dsimp only
+    rw [is, Option.getD_some]
+    refine ⟨rfl, fun j => ⟨fun p => ?_, fun p v => ?_⟩⟩
     · show _ - debit R _ _ j = _
       rw [present_pays_nothing p]; rfl
-    · have x := silent_pays (R := R) (b := st.b) (r := ⟨s, now, st.m.q.outs.length, [back], sent⟩) (i := j) (by simp [silent, v, p])
-      have := debit_le (R := R) st.b ⟨s, now, st.m.q.outs.length, [back], sent⟩ j
+    · have x := silent_pays (R := R) (b := st.b) (r := ⟨s, now, st.m.q.outs.length, [back], st.shares st.m.q.outs.length⟩) (i := j) (by simp [silent, v, p])
+      have := debit_le (R := R) st.b ⟨s, now, st.m.q.outs.length, [back], st.shares st.m.q.outs.length⟩ j
       show _ - debit R _ _ j < _
       omega
   | _ => exact absurd left (Nat.lt_irrefl _)
+
+/-- No instruction can erase or substitute a share already on the record. -/
+#tooth tooth_recorded_share_stays : ∀ {now i : Nat} {j : Fin n} {x : Share} {st st' : Desk C E n Share} {ps : List (Dg × Nat)},
+    Step S R says D H Q N vault now st ps st' → st.shares i j = some x → st'.shares i j = some x := by
+  intro now i j x st st' ps go is
+  cases go with
+  | share k s to l c e a y at_ pending timely fresh valid =>
+    show (if i = k ∧ j = a then some y else st.shares i j) = some x
+    split
+    · rename_i eq
+      obtain ⟨rfl, rfl⟩ := eq
+      rw [fresh] at is
+      cases is
+    · exact is
+  | _ => exact is
 
 /-! ### The purse -/
 
@@ -681,7 +818,7 @@ theorem sum_set : ∀ {l : List Nat} {j f : Nat}, l[j]? = some f → (l.set j 0)
     simp only [List.set_cons_succ, List.sum_cons]; omega
 
 /-- **Fees and the bond are paid out once**: the fees of the entries that wait, the bond and all that was paid are what was put in. -/
-theorem purse_is_conserved {clock : Nat} {st : Desk C E n} (h : Since' S R says D H Q N vault clock st) :
+theorem purse_is_conserved {clock : Nat} {st : Desk C E n Share} (h : Since' S R says D H Q N vault clock st) :
     st.fees.length = st.m.p.v.deposits.length ∧ (st.fees.drop st.m.p.v.inbox).sum + st.bond + amt st.earned = st.funded := by
   induction h with
   | opened => exact ⟨rfl, by simp [amt]⟩
@@ -690,7 +827,7 @@ theorem purse_is_conserved {clock : Nat} {st : Desk C E n} (h : Since' S R says 
     obtain ⟨_, le, _, res, _⟩ := since_facts h
     cases s with
     | post x back l fee live =>
-      refine ⟨by simp [len], ?_⟩
+      refine ⟨by simp [Desk.posted, len], ?_⟩
       show ((st.fees ++ [fee]).drop st.m.p.v.inbox).sum + st.bond + amt st.earned = st.funded + fee
       rw [List.drop_append_of_le_length (by omega), List.sum_append]
       simp only [List.sum_cons, List.sum_nil]; omega
@@ -715,7 +852,7 @@ theorem purse_is_conserved {clock : Nat} {st : Desk C E n} (h : Since' S R says 
     | _ => exact ⟨len, sum⟩
 
 /-- **A late batch cut in two earns no more than the whole.** -/
-theorem parts_earn_what_the_whole_does {st : Desk C E n} {now k m : Nat} {who : Dg} {es : List (Dg × Nat)} {root' : Dg} (on : st.m.p.v.inbox ≤ k) (le : k ≤ m)
+theorem parts_earn_what_the_whole_does {st : Desk C E n Share} {now k m : Nat} {who : Dg} {es : List (Dg × Nat)} {root' : Dg} (on : st.m.p.v.inbox ≤ k) (le : k ≤ m)
     (late : waits st.m.p now (takeoverWindow st.m.p) = true) :
     let st' := st.settled D now who k es root'
     (st.purse k + st.bounty D now k) + (st'.purse m + st'.bounty D now m) ≤ st.purse m + st.bounty D now m := by
@@ -739,7 +876,7 @@ theorem parts_earn_what_the_whole_does {st : Desk C E n} {now k m : Nat} {who : 
   omega
 
 /-- **Before half the window is over it is one settler's turn.** Then a batch that takes entries pays `leader` and nobody else, and pays no reward. -/
-#tooth tooth_nobody_takes_over_early : ∀ {now : Nat} {st st' : Desk C E n} {ps : List (Dg × Nat)}, Step S R says D H Q N vault now st ps st' →
+#tooth tooth_nobody_takes_over_early : ∀ {now : Nat} {st st' : Desk C E n Share} {ps : List (Dg × Nat)}, Step S R says D H Q N vault now st ps st' →
     st.m.p.v.inbox < st'.m.p.v.inbox → waits st.m.p now (takeoverWindow st.m.p) = false → st'.earned = (D.leader now, st.purse st'.m.p.v.inbox) :: st.earned := by
   intro now st st' ps s more early
   cases s with
@@ -772,7 +909,7 @@ def after : Nat → Option (Bonds 4)
 
 #assert_std_axioms over_le over_add over_one le_over leak_le leak_pos leak_all audit_is debit_le present_pays_nothing silent_pays honest_responder_never_leaked withheld_stalls streak_in_a_row
   ejected_in_a_row others_keep withholding_coalition_bounded_and_ejected every_stall_is_paid_for amt_each rebates_le_half exact_bond_and_rebate_conservation silence_never_pays once_an_epoch waits_iff
-  step_goes since_running since_facts live_until_the_window permissionless_takeover_keeps_vault_live_and_executes_entry alone_steps anybody_takes_over two_tier_liveness_refines_boundary
+  Opening.executes tooth_replay_fixes_the_root tooth_recorded_share_stays tooth_without_proofs_no_settlement takeover_step step_goes since_running since_facts live_until_the_window permissionless_takeover_keeps_vault_live_and_executes_entry alone_steps anybody_takes_over two_tier_liveness_refines_boundary
   an_entry_is_taken_or_returned accountable_silence_never_freezes nothing_lapses_unaudited sum_between sum_set purse_is_conserved parts_earn_what_the_whole_does tooth_nobody_takes_over_early
   tooth_two_of_four_withhold
 

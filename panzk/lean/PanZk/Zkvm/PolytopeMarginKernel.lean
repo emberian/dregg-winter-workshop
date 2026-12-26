@@ -5,9 +5,9 @@ import PanZk.Zkvm.PolytopePortfolioVault
 /-!
 # A hidden ladder under posted sets, as a circuit
 
-Whoever sold four neighbouring bands of one price shows that the sets posted are enough, and not how many of each it sold. The program compares each size with the sets; by
-`bands_covered_iff` that is all there is to it. `bandCircuit_sat_iff`: the circuit has a witness on `[sets, 1]` exactly when there are such sizes.
-`solana_squared::polytope_margin::bands` proves it.
+The program compares each hidden sale size with the posted sets. `bandCircuit_sat_iff` ties
+these comparisons to a registered position through an opening of the same witness. The
+`solana_squared::polytope_margin::bands` circuit supplies the comparison part.
 -/
 
 namespace PanZk.Zkvm.SolanaSquared.PolytopeVault
@@ -36,36 +36,83 @@ theorem bandCode_eval (sets a b c d : Word64) :
 /-- The sets are public, and the sizes hidden. -/
 def bandCircuit : Option SlabCircuit := RvsdgSlab.ofCode [] [0] 5 bandCode
 
-theorem bandCircuit_sat_iff {c : SlabCircuit} (h : bandCircuit = some c) (sets : Word64) :
-    (∃ w, c.Sat [sets, 1#64] w) ↔ ∃ q : Nat → Word64, ∀ ω, JointAttainable 4 ladder ω →
+/-- The opening and the margin calculation share the very same witness. The registered
+commitment covers positions 1 through 4, in ladder order. A caller must verify the opening
+alongside the slab statement. The two public words alone do not identify a sale. -/
+def BandSat {α : Type} (c : SlabCircuit) (sets : Word64) (commit : List Word64 → α) (position : α) : Prop :=
+  ∃ w, c.Sat [sets, 1#64] w ∧ commit [w 1, w 2, w 3, w 4] = position
+
+/-- Fix a sale and a binding opening of its commitment. A proof with that opening exists
+exactly when those four quantities are covered, including at the failure outcomes. -/
+theorem bandCircuit_sat_iff {c : SlabCircuit} (h : bandCircuit = some c) (sets : Word64)
+    {α : Type} (commit : List Word64 → α) (position : α) (q : Nat → Word64)
+    (registered : commit [q 0, q 1, q 2, q 3] = position)
+    (binding : ∀ a b x d, commit [a, b, x, d] = position → [a, b, x, d] = [q 0, q 1, q 2, q 3]) :
+    BandSat c sets commit position ↔ ∀ ω, JointAttainable 4 ladder ω →
       0 ≤ ((sets.toNat * 100 : Nat) : Int) + sumGoods 4 fun m => rowAt (ladder m) (soldBands (fun m => (q m).toNat) m) (ω m) := by
-  rw [show (∃ w, c.Sat [sets, 1#64] w) ↔ _ from RvsdgSlab.ofCode_sat_iff h _]
-  constructor
-  · rintro ⟨vars, len, e⟩
-    match vars, len with
-    | [s, a, b, x, d], _ =>
-      simp only [RvsdgSlab.pubOf, List.map_cons, List.map_nil, List.cons_append, List.nil_append, List.cons.injEq, and_true, bandCode_eval] at e
-      obtain ⟨rfl, e⟩ := e
-      split at e
-      · next ok =>
-        refine ⟨fun m => [a, b, x, d].getD m 0#64, (bands_covered_iff _ _).1 fun m hm => ?_⟩
-        match m, hm with
-        | 0, _ => exact ok.1
-        | 1, _ => exact ok.2.1
-        | 2, _ => exact ok.2.2.1
-        | 3, _ => exact ok.2.2.2
-      · exact absurd e (by decide)
-  · rintro ⟨q, h⟩
-    have le := (bands_covered_iff _ _).2 h
-    refine ⟨[sets, q 0, q 1, q 2, q 3], rfl, ?_⟩
-    rw [bandCode_eval, ite_eq_left ⟨le 0 (by decide), le 1 (by decide), le 2 (by decide), le 3 (by decide)⟩]
+  unfold bandCircuit RvsdgSlab.ofCode at h
+  rw [Option.ite_none_right_eq_some] at h
+  have hn : (lowerLcnfToRvsdg 5 bandCode).numInputs = 5 := by
+    unfold lowerLcnfToRvsdg lowerLcnfSubregion
     rfl
+  have five (w : Nat → Word64) : (List.range 5).map w = [w 0, w 1, w 2, w 3, w 4] := by
+    rw [show List.range 5 = [0, 1, 2, 3, 4] by decide]
+    rfl
+  have eval (s a b x d : Word64) :
+      RvsdgSlab.pubOf [0] [s, a, b, x, d]
+        (evalRegion (wordEnv []) (lowerLcnfToRvsdg 5 bandCode) [s, a, b, x, d] []).1 =
+      [s, if a.toNat ≤ s.toNat ∧ b.toNat ≤ s.toNat ∧ x.toNat ≤ s.toNat ∧ d.toNat ≤ s.toNat then 1#64 else 0#64] := by
+    have e := evalLcnf_eq_evalRvsdg (wordEnv []) bandCode [s, a, b, x, d] [] 0 h.1
+    change evalRegion _ (lowerLcnfToRvsdg 5 bandCode) _ _ = _ at e
+    rw [e]
+    simp only [bandCode_eval]
+    rfl
+  rw [← bands_covered_iff]
+  constructor
+  · rintro ⟨w, sat, opened⟩ m hm
+    have eq := RvsdgSlab.ofRegion_sound h.2 sat
+    rw [hn, five] at eq
+    have bind := binding _ _ _ _ opened
+    simp only [List.cons.injEq, and_true] at bind
+    rw [eval, bind.1, bind.2.1, bind.2.2.1, bind.2.2.2] at eq
+    simp only [List.cons.injEq, and_true] at eq
+    rw [← eq.1] at eq
+    split at eq
+    · next ok =>
+      match m, hm with
+      | 0, _ => exact ok.1
+      | 1, _ => exact ok.2.1
+      | 2, _ => exact ok.2.2.1
+      | 3, _ => exact ok.2.2.2
+    · exact absurd eq.2 (by decide)
+  · intro le
+    obtain ⟨g, hg, hc⟩ := Option.bind_eq_some_iff.mp h.2
+    have st : Slab.Statement [] [0] g [sets, q 0, q 1, q 2, q 3] [sets, 1#64] := by
+      refine (RvsdgSlab.statement_iff hg _ _).2 ⟨hn.symm, ?_⟩
+      rw [eval, ite_eq_left ⟨le 0 (by decide), le 1 (by decide), le 2 (by decide), le 3 (by decide)⟩]
+    obtain ⟨w, inputs, sat⟩ := Slab.compileOpt_complete hc st
+    rw [toWRegion_inputs hg, hn, five] at inputs
+    exact ⟨w, sat, (congrArg commit (List.cons.inj inputs).2).trans registered⟩
+
+/-- Four unit sales have a witness under one set. -/
+theorem bandCircuit_admits_unit {c : SlabCircuit} (h : bandCircuit = some c) : ∃ w, c.Sat [1#64, 1#64] w := by
+  obtain ⟨w, sat, _⟩ := (bandCircuit_sat_iff h 1#64 id [1#64, 1#64, 1#64, 1#64] (fun _ => 1#64)
+    rfl (fun _ _ _ _ e => e)).2 ((bands_covered_iff _ _).1 fun _ _ => Nat.le_refl _)
+  exact ⟨w, sat⟩
+
+/-- Changing one of the four sales to two defeats the same one-set proof. -/
+#tooth tooth_underposted_band : ∀ {c : SlabCircuit}, bandCircuit = some c →
+    ¬ BandSat c 1#64 id [1#64, 1#64, 2#64, 1#64] := by
+  intro c h sat
+  have covered := (bandCircuit_sat_iff h 1#64 id _ (fun m => if m = 2 then 2#64 else 1#64)
+    rfl (fun _ _ _ _ e => e)).1 sat
+  exact absurd ((bands_covered_iff _ _).2 covered 2 (by decide)) (by decide)
 
 /-- The circuit (`SLBC`), and the order in which its words are computed (`SLRN`), which `Circuit.runOkFast` accepted. -/
 def bandArtifacts : List (String × ByteArray) := StructuredKernels.artifact "bands4" 5 bandCircuit
 
 #guard bandArtifacts.length = 2
 
-#assert_std_axioms bandCode_eval bandCircuit_sat_iff
+#assert_std_axioms bandCode_eval bandCircuit_sat_iff bandCircuit_admits_unit tooth_underposted_band
 
 end PanZk.Zkvm.SolanaSquared.PolytopeVault

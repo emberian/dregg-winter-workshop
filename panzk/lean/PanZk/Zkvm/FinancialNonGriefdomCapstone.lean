@@ -26,13 +26,16 @@ has, counts `q` against the rights that **the pool's** record has, and keeps the
 * `every_right_is_paid`: with a venue that has the worth of what it owes, whoever holds a right that the pool still has is paid all of it, whoever left before. `every_right_note_is_paid` is the same from the notes behind the pool.
 * `ladder_rates_covered`, `market_rates_covered`: a ladder at rest and a market with an outcome are such venues.
 
-**While the vault lives.** `no_free_option_and_prepaid_order_nongriefdom`: what can be got out of a dealer is its subsidy less the fees, by any orders of anybody; a complete set changes no fee; a vault of short legs on a
-certificate is never short; seats that keep silent lose by it; an entry is taken or returned by a slot that its sender can compute, and while the vault lives its fee does not go back.
+**While the vault lives.** `no_free_option_and_prepaid_order_nongriefdom` follows an individual order from its post.
+A settlement includes the prepaid fee and resolves that entry according to the queue rules. Otherwise the payer can
+reclaim the deposit and recover the fee at the deadline. A payer may also be a settler unless the duty excludes it.
+`financial_bounds` gives the general dealer, certificate and audit inequalities.
 
-**That there is such a proof.** `ladder_key_pays`: under the ladder's key a finished check of a redemption exists, by a witness of the ladder's circuit that the kernel ran. `dealer_key_accepts` and `band_key_accepts` are of the
-other two circuits.
+**Finished checks.** `ladder_key_pays` and `dealer_key_accepts` check concrete circuit witnesses. `band_key_accepts`
+gives a witness for the band circuit. These examples are independent of a particular vault.
 
-`financial_solvency_and_nongriefdom_capstone` has all of it.
+`financial_solvency_and_nongriefdom_capstone` projects the frozen vault from the prepaid run. It gives the
+settlement or refund for that order and a payout for each pair of matching checks under that vault's native verifier.
 
 **What is not so.**
 
@@ -116,18 +119,25 @@ inductive Unwinds {M : Type} (H : Comp) (Q : Asked) (N : Native M) (cfg : Config
 
 /-- **A proof for one redemption is none for another**: each of the two names the vault, both accounts, who is paid, the state, the nullifiers, the kind and the amounts; and a burn is no valuation. -/
 #tooth tooth_a_redemption_is_one : ¬ Broken H Q → ∀ {vault p h to cm nf₀ nf₁ vault' p' h' to' cm' nf₀' nf₁' : Dg} {kind kind' : Word} {q n q' n' : Nat}, q < 2 ^ 64 → n < 2 ^ 64 → q' < 2 ^ 64 → n' < 2 ^ 64 →
+    ChainIn H Q Dg.zero (burnOf vault p h to cm nf₀ nf₁ kind q n) →
     ChainIn H Q Dg.zero (worthOf vault p h to cm nf₀ nf₁ kind q n) → ChainIn H Q Dg.zero (burnOf vault' p' h' to' cm' nf₀' nf₁' kind' q' n') →
     ChainIn H Q Dg.zero (worthOf vault' p' h' to' cm' nf₀' nf₁' kind' q' n') →
     rightPays H vault p h to cm nf₀ nf₁ kind q n ≠ rightBurn H vault' p' h' to' cm' nf₀' nf₁' kind' q' n' ∧
       (rightPays H vault p h to cm nf₀ nf₁ kind q n = rightPays H vault' p' h' to' cm' nf₀' nf₁' kind' q' n' →
+        vault = vault' ∧ p = p' ∧ h = h' ∧ to = to' ∧ cm = cm' ∧ nf₀ = nf₀' ∧ nf₁ = nf₁' ∧ kind = kind' ∧ q = q' ∧ n = n') ∧
+      (rightBurn H vault p h to cm nf₀ nf₁ kind q n = rightBurn H vault' p' h' to' cm' nf₀' nf₁' kind' q' n' →
         vault = vault' ∧ p = p' ∧ h = h' ∧ to = to' ∧ cm = cm' ∧ nf₀ = nf₀' ∧ nf₁ = nf₁' ∧ kind = kind' ∧ q = q' ∧ n = n') := by
-  intro nb vault p h to cm nf₀ nf₁ vault' p' h' to' cm' nf₀' nf₁' kind kind' q n q' n' hq hn hq' hn' c b c'
-  refine ⟨fun e => ?_, fun e => ?_⟩
+  intro nb vault p h to cm nf₀ nf₁ vault' p' h' to' cm' nf₀' nf₁' kind kind' q n q' n' hq hn hq' hn' b₀ c b c'
+  refine ⟨fun e => ?_, fun e => ?_, fun e => ?_⟩
   · have := chain_eq nb c b e
     simp only [worthOf, burnOf, List.cons.injEq, Dg.mk.injEq, and_true] at this
     exact absurd this.2.2.2.2.2.2.2.1 (by decide)
   · have := chain_eq nb c c' e
     simp only [worthOf, List.cons.injEq, Dg.mk.injEq, and_true, true_and] at this
+    obtain ⟨a, b, c, d, e, f, g, k, l, m⟩ := this
+    exact ⟨a, b, c, d, e, f, g, k, w64_inj hq hq' l, w64_inj hn hn' m⟩
+  · have := chain_eq nb b₀ b e
+    simp only [burnOf, List.cons.injEq, Dg.mk.injEq, and_true, true_and] at this
     obtain ⟨a, b, c, d, e, f, g, k, l, m⟩ := this
     exact ⟨a, b, c, d, e, f, g, k, w64_inj hq hq' l, w64_inj hn hn' m⟩
 
@@ -953,6 +963,7 @@ def withLadder (H : Comp) (vault : Dg) (base : Native M) (cs : List LadderCheck)
 cost. -/
 theorem ladder_check_sound {c : LadderCheck} (ok : c.ok = true) : c.bin < (c.pub.getD 4 0#64).toNat ∧ ∃ (p₀ p₁ p₂ p₃ k y : Word),
     let book : List DarkLadderVenue.Lot := [⟨0, p₀.toNat⟩, ⟨1, p₁.toNat⟩, ⟨2, p₂.toNat⟩, ⟨3, p₃.toNat⟩]
+    k = c.pub.getD 4 0#64 ∧ y = c.pub.getD 6 0#64 ∧
     c.pub.take 4 = Dsig.Compiler.SlabDsl.turboShake1Block32 DarkLadderVenue.darkLadderCommitTag [p₀, p₁, p₂, p₃] ∧ DarkLadderVenue.Ordered book ∧ k.toNat ≤ 4 ∧
       y.toNat = DarkLadderVenue.cost (book.take k.toNat) := by
   unfold LadderCheck.ok at ok
@@ -961,8 +972,41 @@ theorem ladder_check_sound {c : LadderCheck} (ok : c.ok = true) : c.bin < (c.pub
   have sat : DarkLadderVenue.darkLadderCircuit.Sat c.pub c.wit := ⟨(checkBaseSat_eq_true_iff _ _ _).1 ok.1, fun b hb => by cases hb⟩
   obtain ⟨commit, k, x, y, bp, lo, hi, p₀, p₁, p₂, p₃, e, com, ord, all, _, _, cost_, _⟩ := DarkLadderVenue.darkLadderCircuit_sat_sound sat
   have four : commit.length = 4 := by rw [com]; exact Dsig.Compiler.SlabDsl.turboShake1Block32_length _ _ _
-  refine ⟨p₀, p₁, p₂, p₃, k, y, ?_, ord, by omega, cost_⟩
-  rw [e, List.take_left' four]; exact com
+  refine ⟨p₀, p₁, p₂, p₃, k, y, ?_, ?_, ?_, ord, by omega, cost_⟩
+  · rw [e, List.getD_eq_getElem?_getD, List.getElem?_append_right (by omega), four]; rfl
+  · rw [e, List.getD_eq_getElem?_getD, List.getElem?_append_right (by omega), four]; rfl
+  · rw [e, List.take_left' four]; exact com
+
+/-- A pair of finished checks names a single redemption. A checked ladder
+opening can supply the valuation directly. The burn must still verify under
+the pool key at the pool's current state. -/
+inductive RedemptionChecks (H : Comp) (vault : Dg) :
+    Native M → Dg → Dg → Dg → Dg → Dg → Dg → Dg → Dg → Dg → Word → Nat → Nat → Prop where
+  | native {N : Native M} {poolKey venueKey p h to cp ch nf₀ nf₁ : Dg} {kind : Word} {q n : Nat}
+      (burn : N.proves poolKey (rightBurn H vault p h to cp nf₀ nf₁ kind q n) = true)
+      (pays : N.proves venueKey (rightPays H vault p h to ch nf₀ nf₁ kind q n) = true) :
+      RedemptionChecks H vault N poolKey venueKey p h to cp ch nf₀ nf₁ kind q n
+  | ladder {base : Native M} {cs : List LadderCheck} {c : LadderCheck} {poolKey cp : Dg}
+      (recorded : c ∈ cs) (ok : c.ok = true)
+      (burn : base.proves poolKey (rightBurn H vault c.p c.h c.to cp c.nf₀ c.nf₁
+        (DarkLadderVenue.binSubAssetKind c.bin c.side) c.q (c.q * c.price)) = true) :
+      RedemptionChecks H vault (withLadder H vault base cs) poolKey (nar DarkLadderVenue.darkLadderMosaicVk)
+        c.p c.h c.to cp (ladderState H c.pub) c.nf₀ c.nf₁
+        (DarkLadderVenue.binSubAssetKind c.bin c.side) c.q (c.q * c.price)
+
+/-- Both checks finish at the same verifier, including the valuation computed
+from the submitted book. -/
+theorem RedemptionChecks.accepted {poolKey venueKey p h to cp ch nf₀ nf₁ : Dg} {kind : Word} {q n : Nat}
+    (checks : RedemptionChecks H vault N poolKey venueKey p h to cp ch nf₀ nf₁ kind q n) :
+    N.proves poolKey (rightBurn H vault p h to cp nf₀ nf₁ kind q n) = true ∧
+    N.proves venueKey (rightPays H vault p h to ch nf₀ nf₁ kind q n) = true := by
+  cases checks with
+  | native burn pays => exact ⟨burn, pays⟩
+  | @ladder base cs c poolKey cp recorded ok burn =>
+    constructor
+    · simp only [withLadder, burn, Bool.or_true]
+    · simp only [withLadder, beq_self_eq_true, Bool.true_and, Bool.or_eq_true, List.any_eq_true]
+      exact .inl ⟨c, recorded, by simp only [LadderCheck.says, ok, beq_self_eq_true, Bool.true_and]⟩
 
 /-- A book of bins at 10, 20, 30 and 40 with the cursor after the second, which holds 30 lamports. -/
 def ladderPub : List Word := [0x09c3c718fc8750ea#64, 0xebd738d2113f5750#64, 0xd206aff8794e3d78#64, 0x2a010a0220c6dc06#64, 2#64, 2#64, 30#64, 25#64, 0#64, 4#64]
@@ -970,6 +1014,24 @@ def ladderWit : Nat → Word := witnessOf DarkLadderVenue.darkLadderCircuit Dark
 
 theorem ladder_book_checks : (checkBaseSat DarkLadderVenue.darkLadderCircuit.base ladderPub ladderWit && decide ((ladderWit 11).toNat = 20)) = true := by
   kernel_decide
+
+/-- Keeping this book witness but substituting a zero holding for the cost
+of the first two bins cannot pass, even with the original digest. -/
+#tooth tooth_ladder_empty_cost_refused : ∀ c : LadderCheck, c.wit = ladderWit →
+    c.pub.getD 6 0#64 = 0#64 → c.ok ≠ true := by
+  intro c same empty ok
+  have projected : ∀ pub w, checkBaseSat DarkLadderVenue.darkLadderCircuit.base pub w = true →
+      DarkLadderVenue.darkLadderCircuit.base.pubIoWords.map w = pub := by
+    intro pub w good
+    simp only [checkBaseSat, Bool.and_eq_true, beq_iff_eq] at good
+    exact good.1.1.1.2
+  have checked := ladder_book_checks
+  rw [LadderCheck.ok, Bool.and_eq_true] at ok
+  rw [Bool.and_eq_true] at checked
+  have eq := projected _ _ ok.1
+  rw [same, projected _ _ checked.1] at eq
+  rw [← eq] at empty
+  exact absurd empty (by decide)
 
 /-- **There is a finished check under the ladder's key**: of a redemption of the bin at 20, one right for 20 lamports, whoever is paid. -/
 theorem ladder_key_pays (H : Comp) (vault : Dg) (base : Native M) (p h to nf₀ nf₁ : Dg) (side : DarkLadderVenue.EntrySide) :
@@ -1136,17 +1198,37 @@ def dealerWit : Nat → Word := wordAt <| joined
   , 0x1351feb1200000003ad48423000000001351feb1200000000000000000000000e5700a77ffffffffffffffff00000000000000000000000000000000
   , 0xff0000000000000040abcf9cf21df4472b1d35fcb988a192ffffffffffffffffffffffffffffffff ]
 
+/-- The dealer uses the circuit's 15 public words. The ordinary leg wrapper expects 16.
+Dispatch on the full verification key and check the submitted public words themselves. -/
+def dealerCheck (vk : Digest) (pub : List Word) (w : Nat → Word) : Bool :=
+  vk == ScoringDealer.scoringDealerMosaicVk && checkBaseSat ScoringDealer.scoringDealerCircuit.base pub w
+
+theorem dealer_check_sound {vk : Digest} {pub : List Word} {w : Nat → Word}
+    (ok : dealerCheck vk pub w = true) :
+    vk = ScoringDealer.scoringDealerMosaicVk ∧ ScoringDealer.scoringDealerCircuit.Sat pub w := by
+  rw [dealerCheck, Bool.and_eq_true, beq_iff_eq] at ok
+  exact ⟨ok.1, (checkBaseSat_eq_true_iff _ _ _).1 ok.2, fun b hb => by cases hb⟩
+
 set_option maxHeartbeats 1000000 in
-/-- **There is a witness of the dealer's circuit.** So under `scoringDealerMosaicVk` a check can finish, and what `scoringDealerCircuit_sat_sound` says of one is said of something. -/
-theorem dealer_key_accepts : ∃ w, ScoringDealer.scoringDealerCircuit.Sat dealerPub w := by
+/-- The dealer's key accepts the fill encoded in `dealerPub` with the supplied witness. -/
+theorem dealer_key_accepts :
+    dealerCheck ScoringDealer.scoringDealerMosaicVk dealerPub dealerWit = true ∧
+    ScoringDealer.scoringDealerCircuit.Sat dealerPub dealerWit := by
   have ok : checkBaseSat ScoringDealer.scoringDealerCircuit.base dealerPub dealerWit = true := by kernel_decide
-  exact ⟨_, (checkBaseSat_eq_true_iff _ _ _).1 ok, fun b hb => by cases hb⟩
+  have verified : dealerCheck ScoringDealer.scoringDealerMosaicVk dealerPub dealerWit = true := by
+    rw [dealerCheck, beq_self_eq_true, Bool.true_and]; exact ok
+  exact ⟨verified, (dealer_check_sound verified).2⟩
+
+/-- A different key cannot reuse even the known satisfying witness. -/
+#tooth tooth_dealer_wrong_key : ∀ vk, vk ≠ ScoringDealer.scoringDealerMosaicVk →
+    dealerCheck vk dealerPub dealerWit ≠ true := by
+  intro vk wrong accepted
+  exact wrong (dealer_check_sound accepted).1
 
 /-- **The band circuit accepts**: under one posted set, four sold bands of one each. The circuit is what the compiler makes, and its optimizer keeps a hash table that the kernel does not run, so that it makes one is checked where this file is
 elaborated and not in the statement. -/
 theorem band_key_accepts {c : Dsig.Compiler.SlabCircuit.SlabCircuit} (e : SolanaSquared.PolytopeVault.bandCircuit = some c) : ∃ w, c.Sat [1#64, 1#64] w :=
-  (SolanaSquared.PolytopeVault.bandCircuit_sat_iff e 1#64).2 ⟨fun _ => 1#64,
-    (SolanaSquared.PolytopeVault.bands_covered_iff (fun _ => (1#64 : Word).toNat) (1#64 : Word).toNat).1 fun _ _ => Nat.le_refl _⟩
+  SolanaSquared.PolytopeVault.bandCircuit_admits_unit e
 
 #guard SolanaSquared.PolytopeVault.bandCircuit.isSome
 
@@ -1225,22 +1307,273 @@ theorem orders_take_the_subsidy_less_the_fees (P : Potential) (kappa kappa' bps 
 variable {K X C E : Type} {n : Nat} {ShareVk Share Proof : Type} {S : PanZk.Zkvm.SolanaSquared.Mempool.Sealing K X C E} {R : AccountableLiveness.Rule n ShareVk Nat Share}
   {says : Nat → PanZk.Zkvm.SolanaSquared.Mempool.Word_ K X → Prop} [∀ i w, Decidable (says i w)] {D : AccountableLiveness.Duty Proof}
 
-/-- **While the vault lives a fee does not come back to who paid it**: an instruction leaves every fee where it is, and pays out of them only to who settles, whose turn it is or who takes over from them. -/
-theorem live_fees_stay {now : Nat} {st st' : Desk C E n} {ps : List (Dg × Nat)} (live : st.m.p.v.frozen = false) (go : AccountableLiveness.Step S R says D H Q N vault now st ps st') :
-    (∃ more, st'.fees = st.fees ++ more) ∧ (st'.earned = st.earned ∨ ∃ who x, st'.earned = (who, x) :: st.earned ∧ (who = D.leader now ∨ waits st.m.p now (takeoverWindow st.m.p) = true)) := by
+open SolanaSquared.Mempool (Post Became)
+
+/-- A payer outside the settlement role. An unrestricted duty lets a payer
+settle its own batch and earn a fee even while refunds are disabled. -/
+def OutsideDuty (D : AccountableLiveness.Duty Proof) (payer : Dg) : Prop :=
+  ∀ root lo hi ds es root' proof, D.verifies payer root lo hi ds es root' proof = false
+
+/-- A live step never refunds a fee. It can only credit the exact purse and
+bounty to the authorized settler. An excluded payer cannot be that settler. -/
+theorem live_fees_stay {now : Nat} {st st' : Desk C E n Share} {ps : List (Dg × Nat)}
+    (live : st.m.p.v.frozen = false) (go : AccountableLiveness.Step S R says D H Q N vault now st ps st') :
+    (∃ more, st'.fees = st.fees ++ more) ∧
+    (st'.earned = st.earned ∨ ∃ who, st'.earned = (who, st.purse st'.m.p.v.inbox + st.bounty D now st'.m.p.v.inbox) :: st.earned ∧
+      (who = D.leader now ∨ waits st.m.p now (takeoverWindow st.m.p) = true ∧ st.m.p.v.inbox < st'.m.p.v.inbox) ∧
+      ∀ (i : Nat) (payer : Dg) (a : Nat), st.m.p.v.deposits[i]? = some (payer, a) → OutsideDuty D payer → who ≠ payer) := by
   cases go with
   | post x back l fee _ => exact ⟨⟨[fee], rfl⟩, .inl rfl⟩
-  | settle who inbox' es root' proof _ on resolved recorded covered timely proved turn => exact ⟨⟨[], (List.append_nil _).symm⟩, .inr ⟨who, _, rfl, turn.imp id And.left⟩⟩
+  | settle who inbox' es root' proof _ on resolved recorded covered timely proved turn =>
+    refine ⟨⟨[], (List.append_nil _).symm⟩, .inr ⟨who, rfl, turn, ?_⟩⟩
+    rintro i payer a _ excluded rfl
+    unfold OutsideDuty at excluded
+    rw [excluded] at proved
+    contradiction
   | refund i back a fee frozen => rw [live] at frozen; cases frozen
   | _ => exact ⟨⟨[], (List.append_nil _).symm⟩, .inl rfl⟩
 
-/-- That no order is a free option, and nobody is held by silence.
+/-- The four entries written together by one post are indexed by the same number. -/
+structure Prepaid (C E : Type) where
+  i : Nat
+  t : Nat
+  order : Post C E
+  payer : Dg
+  amount : Nat
+  fee : Nat
 
-1. *Dealer.* By any orders at all, what is got out of a dealer is at most its subsidy less the fees paid; and to add a complete set to an order changes its fee by nothing.
-2. *Short legs.* A vault opened on a certificate covers what it owes at every joint outcome that is left, whatever was traded; and one lamport less than a set under four sold bands no certificate accepts.
-3. *Silence.* An audit at which a seat is silent leaves the seats and the senders together with less; a seat that answers loses nothing.
-4. *Time.* By a slot that its sender can compute an entry is taken, or was given back, or is given back to it at once. While the vault lives its fee does not come back. -/
-def NoFreeOption {M : Type} (H : Comp) (Q : Asked) (N : Native M) (vault : Dg) (S : PanZk.Zkvm.SolanaSquared.Mempool.Sealing K X C E) (R : AccountableLiveness.Rule n ShareVk Nat Share)
+def Prepaid.recorded (o : Prepaid C E) (st : Desk C E n Share) : Prop :=
+  st.m.q.posts[o.i]? = some (o.t, o.order) ∧ st.m.p.sent[o.i]? = some o.t ∧
+  st.m.p.v.deposits[o.i]? = some (o.payer, o.amount) ∧ st.fees[o.i]? = some o.fee
+
+/-- The suffix beginning at an actual post, up to and including the first freeze.
+Events are newest first, so a settlement receipt can be located in this very run. -/
+inductive PrepaidRun (S : Mempool.Sealing K X C E) (R : AccountableLiveness.Rule n ShareVk Nat Share)
+    (says : Nat → Mempool.Word_ K X → Prop) [∀ i w, Decidable (says i w)] (D : AccountableLiveness.Duty Proof)
+    (H : Comp) (Q : Asked) (N : Native M) (vault : Dg) :
+    Prepaid C E → List (Nat × Desk C E n Share × Desk C E n Share) → Nat → Desk C E n Share → Prop where
+  | post {st : Desk C E n Share} {clock now : Nat} (h : Since' S R says D H Q N vault clock st)
+      (on : clock ≤ now) (live : st.m.p.v.frozen = false) (x : Post C E) (back : Dg) (a fee : Nat) :
+      PrepaidRun S R says D H Q N vault ⟨st.m.p.v.deposits.length, st.m.p.counts now, x, back, a, fee⟩
+        [(now, st, st.posted now x back a fee)] now (st.posted now x back a fee)
+  | more {st st' : Desk C E n Share} {clock now : Nat} {o events ps}
+      (prefixRun : PrepaidRun S R says D H Q N vault o events clock st)
+      (on : clock ≤ now) (live : st.m.p.v.frozen = false)
+      (step : AccountableLiveness.Step S R says D H Q N vault now st ps st') :
+      PrepaidRun S R says D H Q N vault o ((now, st, st') :: events) now st'
+
+variable {o : Prepaid C E} {events : List (Nat × Desk C E n Share × Desk C E n Share)}
+  {clock : Nat} {st : Desk C E n Share}
+
+theorem PrepaidRun.since (h : PrepaidRun S R says D H Q N vault o events clock st) :
+    Since' S R says D H Q N vault clock st := by
+  induction h with
+  | post h on live x back a fee => exact .then_ _ on h (.post _ x back a fee live)
+  | more _ on _ step ih => exact .then_ _ on ih step
+
+theorem Prepaid.recorded_step {st' : Desk C E n Share} {ps : List (Dg × Nat)} {now : Nat}
+    (r : o.recorded st) (live : st.m.p.v.frozen = false)
+    (step : AccountableLiveness.Step S R says D H Q N vault now st ps st') : o.recorded st' := by
+  obtain ⟨p, t, d, f⟩ := r
+  cases step with
+  | post =>
+    refine ⟨?_, ?_, ?_, ?_⟩ <;> dsimp only [Desk.posted]
+    · rw [List.getElem?_append_left (List.getElem?_eq_some_iff.1 p).1]; exact p
+    · rw [List.getElem?_append_left (List.getElem?_eq_some_iff.1 t).1]; exact t
+    · rw [List.getElem?_append_left (List.getElem?_eq_some_iff.1 d).1]; exact d
+    · rw [List.getElem?_append_left (List.getElem?_eq_some_iff.1 f).1]; exact f
+  | resolve q' turn same => exact ⟨by show q'.posts[o.i]? = _; rw [same]; exact p, t, d, f⟩
+  | rest ps v' mv same => exact ⟨p, t, by show v'.deposits[o.i]? = _; rw [same]; exact d, f⟩
+  | refund _ _ _ _ frozen => rw [live] at frozen; cases frozen
+  | _ => exact ⟨p, t, d, f⟩
+
+theorem PrepaidRun.recorded (h : PrepaidRun S R says D H Q N vault o events clock st) : o.recorded st := by
+  induction h with
+  | @post st clock now reached on live x back a fee =>
+    obtain ⟨⟨_, _, port⟩, _, plen, _⟩ := AccountableLiveness.since_facts reached
+    have tlen := (since_timed port).all
+    have flen := (AccountableLiveness.purse_is_conserved reached).1
+    dsimp only [Prepaid.recorded, Desk.posted]
+    refine ⟨?_, ?_, ?_, ?_⟩
+    · rw [List.getElem?_append_right (by omega), plen, Nat.sub_self]; rfl
+    · rw [List.getElem?_append_right (by omega), tlen, Nat.sub_self]; rfl
+    · rw [List.getElem?_append_right (Nat.le_refl _), Nat.sub_self]; rfl
+    · rw [List.getElem?_append_right (by omega), flen, Nat.sub_self]; rfl
+  | more _ _ live step ih => exact Prepaid.recorded_step ih live step
+
+theorem fee_in_purse {k : Nat} (r : o.recorded st) (pending : st.m.p.v.inbox ≤ o.i) (taken : o.i < k) :
+    o.fee ≤ st.purse k := by
+  have m : ((st.fees.take k).drop st.m.p.v.inbox)[o.i - st.m.p.v.inbox]? = some o.fee := by
+    rw [List.getElem?_drop, Nat.add_sub_of_le pending, List.getElem?_take_of_lt taken]
+    exact r.2.2.2
+  have le : ∀ l : List Nat, o.fee ∈ l → o.fee ≤ l.sum := by
+    intro l
+    induction l with
+    | nil => simp
+    | cons a l ih =>
+      intro hm
+      rw [List.sum_cons]
+      rcases List.mem_cons.1 hm with e | h
+      · omega
+      · have := ih h; omega
+  exact le _ (List.mem_of_getElem? m)
+
+/-- A receipt identifies the transition that took the order, the resolved
+deposit, and the fee included in that transition's actual earnings. -/
+def OrderPaid (S : Mempool.Sealing K X C E) (R : AccountableLiveness.Rule n ShareVk Nat Share)
+    (says : Nat → Mempool.Word_ K X → Prop) [∀ i w, Decidable (says i w)] (D : AccountableLiveness.Duty Proof)
+    (H : Comp) (Q : Asked) (N : Native M) (vault : Dg) (o : Prepaid C E)
+    (events : List (Nat × Desk C E n Share × Desk C E n Share)) : Prop :=
+  ∃ now before after who d,
+    (now, before, after) ∈ events ∧ AccountableLiveness.Step S R says D H Q N vault now before [] after ∧
+    o.recorded before ∧ before.m.p.v.inbox ≤ o.i ∧ o.i < after.m.p.v.inbox ∧
+    before.m.q.outs[o.i]? = some d ∧ Became S n R.t R.keys says o.i o.t now o.order d ∧
+    o.fee ≤ before.purse after.m.p.v.inbox ∧
+    after.earned = (who, before.purse after.m.p.v.inbox + before.bounty D now after.m.p.v.inbox) :: before.earned ∧
+    (who = D.leader now ∨ waits before.m.p now (takeoverWindow before.m.p) = true) ∧
+    (OutsideDuty D o.payer → who ≠ o.payer)
+
+theorem PrepaidRun.paid (h : PrepaidRun S R says D H Q N vault o events clock st) (taken : o.i < st.m.p.v.inbox) :
+    OrderPaid S R says D H Q N vault o events := by
+  induction h with
+  | post h on live x back a fee =>
+    obtain ⟨_, le, _, res, _⟩ := AccountableLiveness.since_facts h
+    exact absurd taken (Nat.not_lt_of_ge (Nat.le_trans res le))
+  | @more st st' clock now o events ps run on live step ih =>
+    by_cases old : o.i < st.m.p.v.inbox
+    · obtain ⟨time, pre, post, who, d, mem, receipt⟩ := ih old
+      exact ⟨time, pre, post, who, d, List.mem_cons_of_mem _ mem, receipt⟩
+    have un : st.m.p.v.inbox ≤ o.i := Nat.le_of_not_lt old
+    have r := run.recorded
+    obtain ⟨c, le, running⟩ := AccountableLiveness.since_running run.since
+    have q := (running_paired running).queue
+    cases step with
+    | settle who inbox' es root' proof l forward resolved recorded covered timely proved turn =>
+      have lt : o.i < inbox' := taken
+      have hd := List.getElem?_eq_getElem (l := st.m.q.outs) (Nat.lt_of_lt_of_le lt resolved)
+      obtain ⟨t, p, pos, became⟩ := (Mempool.in_order q).2 _ _ hd
+      rw [r.1] at pos
+      cases pos
+      refine ⟨now, st, _, who, _, List.mem_cons_self, .settle st who inbox' es root' proof l forward resolved recorded covered timely proved turn,
+        r, un, taken, hd, became.later (Nat.le_trans le on), fee_in_purse r un lt, rfl, turn.imp id And.left, ?_⟩
+      intro excluded eq
+      unfold OutsideDuty at excluded
+      rw [eq, excluded] at proved
+      contradiction
+    | rest ps v' mv dep inbox =>
+      have : o.i < v'.inbox := taken
+      rw [inbox] at this
+      exact absurd this old
+    | _ => exact absurd taken old
+
+/-- No reclaim can precede the first freeze. -/
+theorem PrepaidRun.fresh (h : PrepaidRun S R says D H Q N vault o events clock st) :
+    st.m.p.v.reclaimed = [] := by
+  obtain ⟨⟨_, _, port⟩, _⟩ := AccountableLiveness.since_facts h.since
+  have live := (reached_kept (port_reached port)).live
+  cases h with
+  | post _ _ l => exact (live l).1
+  | more run _ l step =>
+    obtain ⟨⟨_, _, previous⟩, _⟩ := AccountableLiveness.since_facts run.since
+    have empty := ((reached_kept (port_reached previous)).live l).1
+    cases step with
+    | rest _ _ _ _ _ _ frozen => exact (live (frozen.trans l)).1
+    | refund _ _ _ _ frozen => rw [l] at frozen; cases frozen
+    | _ => exact empty
+
+/-- From the deadline, the sender can return the deposit and its fee in the
+same slot. The final state consumes both claims, even for a zero fee. -/
+def ReturnOrder (S : Mempool.Sealing K X C E) (R : AccountableLiveness.Rule n ShareVk Nat Share)
+    (says : Nat → Mempool.Word_ K X → Prop) [∀ i w, Decidable (says i w)] (D : AccountableLiveness.Duty Proof)
+    (H : Comp) (Q : Asked) (N : Native M) (vault : Dg) (o : Prepaid C E) (now : Nat) (st : Desk C E n Share) : Prop :=
+  ∃ frozen claimed refunded,
+    (frozen = st ∨ AccountableLiveness.Step S R says D H Q N vault now st [] frozen) ∧
+    frozen.m.p.v.frozen = true ∧ o.recorded frozen ∧
+    AccountableLiveness.Step S R says D H Q N vault now frozen [(o.payer, o.amount)] claimed ∧
+    AccountableLiveness.Step S R says D H Q N vault now claimed [] refunded ∧
+    Since' S R says D H Q N vault now refunded ∧ refunded.m.p.v.reclaimed = o.i :: st.m.p.v.reclaimed ∧
+    refunded.m.p.v.lamports + o.amount = st.m.p.v.lamports ∧
+    refunded.earned = (o.payer, o.fee) :: st.earned ∧ refunded.fees[o.i]? = some 0
+
+theorem PrepaidRun.return_order (h : PrepaidRun S R says D H Q N vault o events clock st)
+    (pending : st.m.p.v.inbox ≤ o.i) {now : Nat} (on : clock ≤ now)
+    (due : st.m.p.v.frozen = true ∨ max (o.t + st.m.p.window) st.m.p.v.settledAt + st.m.p.v.lease + st.m.p.v.wind < now) :
+    ReturnOrder S R says D H Q N vault o now st := by
+  obtain ⟨⟨_, _, port⟩, _⟩ := AccountableLiveness.since_facts h.since
+  have r := h.recorded
+  have fresh : o.i ∉ st.m.p.v.reclaimed := by rw [h.fresh]; simp
+  have rich : o.amount ≤ st.m.p.v.lamports := by
+    have x := still_ge fresh st.m.p.v.untaken st.m.p.v.inbox pending
+      (by rw [Vault.untaken, List.getElem?_drop, Nat.add_sub_of_le pending]; exact r.2.2.1)
+    have y := (port_solvent port).1
+    omega
+  let f : Desk C E n Share := { st with m := ⟨⟨{ st.m.p.v with frozen := true }, st.m.p.sent, st.m.p.window, st.m.p.gap⟩, st.m.q⟩ }
+  have freeze : f = st ∨ AccountableLiveness.Step S R says D H Q N vault now st [] f := by
+    rcases due with frozen | late
+    · left; simp [f, ← frozen]
+    by_cases frozen : st.m.p.v.frozen = true
+    · left; simp [f, ← frozen]
+    refine .inr (.freeze st (by simpa using frozen) (by omega) ?_)
+    intro s hs
+    have := (since_timed port).grow (o.i - st.m.p.v.inbox) _ s o.t hs
+      (by rw [Nat.add_sub_of_le pending]; exact r.2.1)
+    omega
+  have claim : AccountableLiveness.Step S R says D H Q N vault now f [(o.payer, o.amount)] _ :=
+    .rest f _ _ (.reclaim _ o.i o.payer o.amount rfl pending r.2.2.1 fresh rich) rfl rfl rfl rfl
+  have restore :
+      ∀ {u : Desk C E n Share}, AccountableLiveness.Step S R says D H Q N vault now f [(o.payer, o.amount)] u →
+      Since' S R says D H Q N vault now u := by
+    intro u take
+    rcases freeze with e | go
+    · rw [e] at take
+      exact .then_ now on h.since take
+    · exact .then_ now (Nat.le_refl _) (.then_ now on h.since go) take
+  refine ⟨f, _, _, freeze, rfl, r, claim, .refund _ o.i o.payer o.amount o.fee rfl pending r.2.2.1 r.2.2.2,
+    .then_ now (Nat.le_refl _) (restore claim) (.refund _ o.i o.payer o.amount o.fee rfl pending r.2.2.1 r.2.2.2),
+    rfl, Nat.sub_add_cancel rich, rfl, ?_⟩
+  exact List.getElem?_set_self (List.getElem?_eq_some_iff.1 r.2.2.2).1
+
+/-- An identified prepaid order cannot disappear as later orders are sent.
+If it was taken, the run contains the precise fee-paying settlement. Otherwise
+there is an executable path to return the amount and fee from its deadline. -/
+def NoFreeOption (S : Mempool.Sealing K X C E) (R : AccountableLiveness.Rule n ShareVk Nat Share)
+    (says : Nat → Mempool.Word_ K X → Prop) [∀ i w, Decidable (says i w)] (D : AccountableLiveness.Duty Proof)
+    (H : Comp) (Q : Asked) (N : Native M) (vault : Dg) (o : Prepaid C E)
+    (events : List (Nat × Desk C E n Share × Desk C E n Share)) (clock : Nat) (st : Desk C E n Share) : Prop :=
+  o.recorded st ∧ (st.fees.drop st.m.p.v.inbox).sum + st.bond + amt st.earned = st.funded ∧
+    ((o.i < st.m.p.v.inbox ∧ OrderPaid S R says D H Q N vault o events) ∨
+    (st.m.p.v.inbox ≤ o.i ∧ ∀ now, clock ≤ now →
+      (st.m.p.v.frozen = true ∨ max (o.t + st.m.p.window) st.m.p.v.settledAt + st.m.p.v.lease + st.m.p.v.wind < now) →
+      ReturnOrder S R says D H Q N vault o now st))
+
+theorem no_free_option_and_prepaid_order_nongriefdom
+    (h : PrepaidRun S R says D H Q N vault o events clock st) :
+    NoFreeOption S R says D H Q N vault o events clock st := by
+  refine ⟨h.recorded, (AccountableLiveness.purse_is_conserved h.since).2, ?_⟩
+  rcases Nat.lt_or_ge o.i st.m.p.v.inbox with past | pending
+  · exact .inl ⟨past, h.paid past⟩
+  · exact .inr ⟨pending, fun _ on due => h.return_order pending on due⟩
+
+/-- Replacing the original prepaid fee by a different fee contradicts the run. -/
+#tooth tooth_prepaid_fee_immutable : ∀ {o : Prepaid C E} {events clock st},
+    PrepaidRun S R says D H Q N vault o events clock st →
+    ∀ fee, fee ≠ o.fee → st.fees[o.i]? ≠ some fee := by
+  intro o events clock st h fee changed overwrite
+  exact changed (Option.some.inj (overwrite.symm.trans h.recorded.2.2.2))
+
+/-- A real post with a positive fee can recover both sums from an idle
+vault. Its window, lease and wind each last one slot. -/
+#tooth tooth_prepaid_return : ∀ (x : Post C E) (payer : Dg) (b : AccountableLiveness.Bonds n),
+    let o : Prepaid C E := ⟨0, 0, x, payer, 17, 3⟩
+    ∃ events st, PrepaidRun S R says D H Q N vault o events 0 st ∧ st.b = b ∧ ReturnOrder S R says D H Q N vault o 4 st := by
+  intro x payer b o
+  have h : PrepaidRun S R says D H Q N vault o _ 0 _ :=
+    .post (.opened Dg.zero 1 1 1 0 b 0) (Nat.le_refl _) rfl x payer 17 3
+  exact ⟨_, _, h, rfl, h.return_order (Nat.le_refl 0) (Nat.zero_le _) (.inr (show 3 < 4 by decide))⟩
+
+/-- General financial inequalities, independent of the projected prepaid order.
+These apply to all dealer fills, certified short portfolios and successful audits. -/
+def FinancialBounds {M : Type} (H : Comp) (Q : Asked) (N : Native M) (vault : Dg) (S : PanZk.Zkvm.SolanaSquared.Mempool.Sealing K X C E) (R : AccountableLiveness.Rule n ShareVk Nat Share)
     (says : Nat → PanZk.Zkvm.SolanaSquared.Mempool.Word_ K X → Prop) [∀ i w, Decidable (says i w)] (D : AccountableLiveness.Duty Proof) : Prop :=
     (∀ (P : Potential) (kappa kappa' bps : Nat) (deposit : Int) (K : Nat) (fs : List FillWithFee), Filled P kappa kappa' bps (founded deposit K) fs →
       ∀ i < (ScoringDealer.run (founded deposit K) (fs.map (·.effectiveFill))).inventory.length,
@@ -1254,16 +1587,13 @@ def NoFreeOption {M : Type} (H : Comp) (Q : Asked) (N : Native M) (vault : Dg) (
     (∀ posted < 100, ∀ prompt c, SolanaSquared.PolytopeVault.checkPolytopeMarginCert 4 SolanaSquared.PolytopeVault.ladder SolanaSquared.PolytopeVault.ladderEnv SolanaSquared.PolytopeVault.soldLadder.coef prompt posted c = false) ∧
     (∀ {b b' : AccountableLiveness.Bonds n} {r : AccountableLiveness.Record n Nat Share}, auditMissingShares R b r = some b' →
       (∀ j, silent R b r j = true → over b'.stake + amt b'.rebates < over b.stake + amt b.rebates) ∧ ∀ j, AccountableLiveness.present R r j = true → b'.stake j = b.stake j) ∧
-    (∀ {clock : Nat} {st : Desk C E n}, Since' S R says D H Q N vault clock st → ∀ {i t a now : Nat} {back : Dg}, st.m.p.sent[i]? = some t → st.m.p.v.deposits[i]? = some (back, a) →
+    (∀ {clock : Nat} {st : Desk C E n Share}, Since' S R says D H Q N vault clock st → ∀ {i t a now : Nat} {back : Dg}, st.m.p.sent[i]? = some t → st.m.p.v.deposits[i]? = some (back, a) →
       max (t + st.m.p.window) st.m.p.v.settledAt + st.m.p.v.lease + st.m.p.v.wind < now → i < st.m.p.v.inbox ∨ i ∈ st.m.p.v.reclaimed ∨
-        ∃ st₁, (st.m.p.v.frozen = true ∧ st₁ = st ∨ AccountableLiveness.Step S R says D H Q N vault now st [] st₁) ∧ ∃ st₂, AccountableLiveness.Step S R says D H Q N vault now st₁ [(back, a)] st₂) ∧
-    ∀ {now : Nat} {st st' : Desk C E n} {ps : List (Dg × Nat)}, st.m.p.v.frozen = false → AccountableLiveness.Step S R says D H Q N vault now st ps st' →
-      (∃ more, st'.fees = st.fees ++ more) ∧ (st'.earned = st.earned ∨ ∃ who x, st'.earned = (who, x) :: st.earned ∧ (who = D.leader now ∨ waits st.m.p now (takeoverWindow st.m.p) = true))
+        ∃ st₁, (st.m.p.v.frozen = true ∧ st₁ = st ∨ AccountableLiveness.Step S R says D H Q N vault now st [] st₁) ∧ ∃ st₂, AccountableLiveness.Step S R says D H Q N vault now st₁ [(back, a)] st₂)
 
-/-- **No order is a free option, and nobody is held by silence** (`NoFreeOption`). -/
-theorem no_free_option_and_prepaid_order_nongriefdom : NoFreeOption H Q N vault S R says D := by
+theorem financial_bounds : FinancialBounds H Q N vault S R says D := by
   refine ⟨orders_take_the_subsidy_less_the_fees, dispersionFee_wash_invariant, fun o c r => ?_, SolanaSquared.PolytopeVault.polytope_strictly_beats_separable_cover.2.2, fun h => ⟨fun j q => AccountableLiveness.silence_never_pays h q, fun j q => ?_⟩,
-    fun h => AccountableLiveness.an_entry_is_taken_or_returned h, live_fees_stay⟩
+    fun h => AccountableLiveness.an_entry_is_taken_or_returned h⟩
   · obtain ⟨cash, all⟩ := SolanaSquared.PolytopeVault.polytope_vault_zero_liquidation o c r
     exact ⟨cash, fun ω a b => (all ω a b).1⟩
   · obtain ⟨rfl, -⟩ := AccountableLiveness.audit_is h
@@ -1301,9 +1631,11 @@ venue's key proves of its rights what they are worth and nothing else (`keyed`),
 1. the vault has all that it still owes, together, and no account was paid more than it had;
 2. of each right of the venue no more was redeemed than is out, and that is what the venue owes;
 3. whoever holds a right that a pool still has, with the two checks, is paid what it is worth in full, and the venue has the worth of the others' after it;
-4. before the freeze no order was a free option and nobody was held by silence (`NoFreeOption`);
-5. the checks are not of nothing: under the ladder's key there is a finished check of a redemption, and the circuits of the dealer and of the sold bands have witnesses. -/
-theorem financial_solvency_and_nongriefdom_capstone {P : Type} {be : Backend P} (nb : ¬ Broken H Q) {v : Vault} (h : Reached H Q N vault v) (f : v.frozen = true) {s₀ s : L2State} {acts : List (Action P)}
+4. the order posted in this history was taken by an identifiable settlement, or
+   its deposit and fee can be recovered in the same slot from the frozen desk. -/
+theorem financial_solvency_and_nongriefdom_capstone {P : Type} {be : Backend P} (nb : ¬ Broken H Q)
+    (history : PrepaidRun S R says D H Q N vault o events clock st) {v : Vault} (same : st.m.p.v = v)
+    (f : v.frozen = true) {s₀ s : L2State} {acts : List (Action P)}
     (ran : applyAll cfg be s₀ acts = some s) (nd : (s₀.accounts.map (·.1)).Nodup) (ports : EntriesPortSolvent cfg s₀.accounts) (u : Beneath H Q v s) {k : Key} {w : VkAccount} {T : Terms} (here : (k, .vk w) ∈ s.accounts)
     (kinds : T.kinds.Nodup)
     (rights : ∀ κ ∈ T.kinds, cfg.subAssetOwner (cfg.subAsset k κ) = some (k, κ) ∧ cfg.bridged (cfg.subAsset k κ) = false ∧ cfg.subAsset k κ ≠ native ∧ (∀ j, cfg.assetOf j ≠ cfg.subAsset k κ) ∧
@@ -1313,24 +1645,24 @@ theorem financial_solvency_and_nongriefdom_capstone {P : Type} {be : Backend P} 
     (still x.v.untaken x.v.inbox x.v.reclaimed + still x.v.exits 0 x.v.claimed + stays s.accounts x.v.escaped ≤ x.v.lamports ∧ ∀ e ∈ s.accounts, out x.v.escaped (slot e.1) ≤ lam e.2) ∧
     (∀ κ ∈ T.kinds, (redeemed (cfg.subAsset k κ) x.burnt : Int) ≤ bearerCirculating k s.accounts (cfg.subAsset k κ) ∧ bearerCirculating k s.accounts (cfg.subAsset k κ) = -net w.port (cfg.subAsset k κ)) ∧
     (∀ {kp : Key} {wp : VkAccount}, (kp, .vk wp) ∈ s.accounts → ∀ {now q n : Nat} {to nf₀ nf₁ : Dg} {kind : Word},
-      N.proves (nar wp.vk) (rightBurn H vault (nar kp) (nar k) to (stand x.v.went (slot kp) (nar wp.commitment)) nf₀ nf₁ kind q n) = true →
-      N.proves (nar w.vk) (rightPays H vault (nar kp) (nar k) to (nar w.commitment) nf₀ nf₁ kind q n) = true → q < 2 ^ 64 ∧ n < 2 ^ 64 →
+      RedemptionChecks H vault N (nar wp.vk) (nar w.vk) (nar kp) (nar k) to (stand x.v.went (slot kp) (nar wp.commitment))
+        (nar w.commitment) nf₀ nf₁ kind q n → q < 2 ^ 64 ∧ n < 2 ^ 64 →
       (slot kp, nf₀) ∉ x.marks ++ x.v.shown ∧ (slot kp, nf₁) ∉ x.marks ++ x.v.shown → (slot k, nf₀) ∉ x.marks ++ x.v.shown ∧ (slot k, nf₁) ∉ x.marks ++ x.v.shown → nf₀ ≠ nf₁ → 0 < q ∧ 0 < n →
       (out (burntOf (cfg.subAsset k kind) x.burnt) (slot kp) + q : Int) ≤ net wp.port (cfg.subAsset k kind) →
       n = q * T.rate kind ∧ ∃ y, FrozenSubAssetUnwind H Q N cfg vault now x [(to, n)] y ∧ y.burnt = (cfg.subAsset k kind, slot kp, q) :: x.burnt ∧ y.marks = (slot kp, nf₁) :: (slot kp, nf₀) :: x.marks ∧
         out y.v.escaped (slot k) = out x.v.escaped (slot k) + n ∧ Covers cfg k w T y) ∧
-    NoFreeOption H Q N vault S R says D ∧
-    (∀ (base : Native M) (p h to nf₀ nf₁ : Dg) (side : DarkLadderVenue.EntrySide), ∃ cs : List LadderCheck, (∀ c ∈ cs, c.ok = true) ∧ (withLadder H vault base cs).proves (nar DarkLadderVenue.darkLadderMosaicVk)
-      (rightPays H vault p h to (ladderState H ladderPub) nf₀ nf₁ (DarkLadderVenue.binSubAssetKind 1 side) 1 20) = true) ∧
-    (∃ w, ScoringDealer.scoringDealerCircuit.Sat dealerPub w) ∧ ∀ c, SolanaSquared.PolytopeVault.bandCircuit = some c → ∃ w, c.Sat [1#64, 1#64] w := by
+    NoFreeOption S R says D H Q N vault o events clock st := by
+  obtain ⟨⟨_, _, port⟩, _⟩ := AccountableLiveness.since_facts history.since
+  have h : Reached H Q N vault v := same ▸ port_reached port
   have sole : ∀ κ ∈ T.kinds, Sole s.accounts k (cfg.subAsset k κ) := fun κ hk => by
     obtain ⟨own, br, na, no, un, sup, va⟩ := rights κ hk
     have is : isHomeSubAsset cfg k (cfg.subAsset k κ) = true := by simp [isHomeSubAsset, own, br, na]
     exact subAsset_sole_issuer_backed is no ran nd un ports sup va
   have V : Venue H Q N cfg vault s k w T := ⟨here, keyed.1, kinds, fun κ hk => (rights κ hk).1, fun κ hk => ⟨(rights κ hk).2.2.1, sole κ hk⟩, keyed.2⟩
   obtain ⟨a, b, c⟩ := frozen_subasset_unwind_preserves_vault_solvency nb h f u run
-  refine ⟨⟨a, b⟩, fun κ hk => ⟨(c k _ (V.rights κ hk).1 (sole κ hk)).1, ?_⟩, fun pool _ _ _ _ _ _ _ burn pays word new there two some_ has => every_right_is_paid nb h f u V covers run pool burn pays word new there two some_ has,
-    no_free_option_and_prepaid_order_nongriefdom, fun base p h to nf₀ nf₁ side => ladder_key_pays H vault base p h to nf₀ nf₁ side, dealer_key_accepts, fun _ e => band_key_accepts e⟩
+  refine ⟨⟨a, b⟩, fun κ hk => ⟨(c k _ (V.rights κ hk).1 (sole κ hk)).1, ?_⟩, fun pool _ _ _ _ _ _ _ checks word new there two some_ has =>
+      every_right_is_paid nb h f u V covers run pool checks.accepted.1 checks.accepted.2 word new there two some_ has,
+    no_free_option_and_prepaid_order_nongriefdom history⟩
   rw [(sole κ hk).2, get_of_mem_slots u.slots here]; rfl
 
 end Live
@@ -1339,7 +1671,8 @@ end Live
   owing_lamports rights_of_vk rights_le beneath_opens beneath_has charged_sum owing_stays beneath_solvent kept_at_freeze Kept.step Beneath.move Unwinds.kept counted_le_circulating circulating_nonneg get_of_mem_slots
   rights_within frozen_subasset_unwind_preserves_vault_solvency stand_unmoved keyless_is_quiet sum_drop Venue.home_ Venue.room Covers.step Unwinds.covers port_owing le_sum_map every_right_is_paid notes_at_freeze noteAsset_inj
   right_note_fits every_right_note_is_paid ladder_rates_covered market_rates_covered settled_ledgers_owe_no_rights tooth_without_a_sole_issuer tooth_without_the_venues_debit two_in_one_hole tooth_two_kinds_have_one_id
-  ladder_check_sound ladder_book_checks ladder_key_pays dealer_key_accepts band_key_accepts a_venue_key_there_is a_ledger_there_is filled_life orders_take_the_subsidy_less_the_fees tooth_small_orders_pay_no_fee live_fees_stay
-  no_free_option_and_prepaid_order_nongriefdom financial_solvency_and_nongriefdom_capstone
+  ladder_check_sound RedemptionChecks.accepted tooth_ladder_empty_cost_refused ladder_book_checks ladder_key_pays dealer_check_sound dealer_key_accepts tooth_dealer_wrong_key band_key_accepts a_venue_key_there_is a_ledger_there_is filled_life orders_take_the_subsidy_less_the_fees tooth_small_orders_pay_no_fee live_fees_stay
+  PrepaidRun.since Prepaid.recorded_step PrepaidRun.recorded fee_in_purse PrepaidRun.paid PrepaidRun.fresh PrepaidRun.return_order tooth_prepaid_fee_immutable tooth_prepaid_return
+  financial_bounds no_free_option_and_prepaid_order_nongriefdom financial_solvency_and_nongriefdom_capstone
 
 end PanZk.Zkvm.FinancialNonGriefdom
