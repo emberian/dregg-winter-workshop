@@ -4,6 +4,7 @@ import SolanaLift.Ran.OutputFar
 import SolanaLift.Ran.Told
 import SolanaLift.Layout.Cut
 import Svm.Proof.TxnExecution
+import Dsig.Tooth
 
 /-!
 # What an instruction keeps of an account that it may not write
@@ -561,6 +562,21 @@ open Svm.Native
 def On (K : Array Pubkey) (D : Array ByteArray) (G : Nat → Prop) (sys : Account) (s : St) : Prop :=
   KeptAt K D G sys s.txn
 
+/-- Dispatch clears return data and supplies the native program's compute budget.
+Neither changes the protected instruction bytes. -/
+theorem dispatch_on {t : TxnCtx} (h : KeptAt K D G sys t) (cu : Nat) :
+    On K D G sys ⟨{ t with returnData := {} }, cu⟩ :=
+  h.frame rfl rfl rfl
+
+/-- Changing a guarded byte before the two-byte instruction cursor breaks the invariant. -/
+#tooth altered_instruction_byte : ∀ {s : St} {i o : Nat} {a : Account}, G i →
+    K[i]? = some Pubkey.sysvarInstructions → s.txn.accounts[i]? = some a →
+    o + 2 < sys.data.size → a.data.get! o ≠ sys.data.get! o → ¬ On K D G sys s := by
+  intro s i o a guarded key at_ before changed kept
+  obtain ⟨b, hb, _, _, same⟩ := kept.sysvar i guarded key
+  cases Option.some.inj (at_.symm.trans hb)
+  exact changed (same o before)
+
 theorem upd_on {f : TxnCtx → Except InstrError TxnCtx}
     (h : ∀ t t', KeptAt K D G sys t → f t = .ok t' → KeptAt K D G sys t') : Inv (On K D G sys) (upd f) := by
   unfold upd
@@ -671,7 +687,7 @@ theorem dispatch_kept (sp : SparesAt K D G sys invoke) (ro : ReadonlyG G instr) 
     ((System_.execute_on (K := K) (D := D) (sys := sys) ro e instr.data).keep_of_eq q ⟨h', rfl⟩).1
   have vote_ : ∀ (e : Vote.Env) (n : Nat) (p : Except (Halt InstrError) Unit × Native.St),
       (Vote.process instr e).run.run ⟨{ t with returnData := {} }, n⟩ = p → KeptAt K D G sys p.2.txn := fun e n p q =>
-    (Native_.Vote_process_on instr e ro).keep_of_eq (r := p.1) (s' := p.2) q h'
+    (Native_.Vote_process_on instr e ro).keep_of_eq (r := p.1) (s' := p.2) q (Native_.dispatch_on h n)
   unfold dispatch
   simp only []
   repeat' split
@@ -704,6 +720,7 @@ theorem executeTopLevel_spares (env : ExecEnv) (t : TxnCtx) (instr : InstrInfo) 
   executeInstrN_spares env _ (t.beginTopLevel instr index) instr cu ro (h.frame rfl rfl rfl)
 
 end
+#assert_std_axioms Native_.dispatch_on Native_.altered_instruction_byte dispatch_kept executeInstrN_spares
 end PrecompileKeep
 
 end SolanaLift.Ran

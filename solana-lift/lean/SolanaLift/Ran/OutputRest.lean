@@ -81,13 +81,11 @@ local macro "still " fs:ident,+ : command => do
   let cmds ← fs.getElems.mapM fun f => `(derive_inv_for (On K I k v i0) on $f)
   return ⟨Lean.mkNullNode cmds⟩
 
+-- Reads preserve the account even if the instruction names it.
 omit far in
-still txn, instr, custom, createWithSeed
-set_option linter.unusedSectionVars false in
-still keyAt, acctAt, requireAccts, isSigner, anySigned, setLamports, checkedAdd, checkedSub, verifySeedAddress, transferVerified, transfer, allocate, assign, allocateAndAssign, createAccount
-set_option linter.unusedSectionVars false in
-still requireKey, requireRecentBlockhashes, requireRent, setNonceState, decodeNonce, advanceNonce, withdrawNonce, initializeNonce, authorizeNonce, upgradeNonce
-set_option linter.unusedSectionVars false in
+still txn, instr, custom, keyAt, acctAt, requireAccts, isSigner, anySigned, createWithSeed, verifySeedAddress, requireKey, requireRecentBlockhashes, requireRent, decodeNonce
+still setLamports, checkedAdd, checkedSub, transferVerified, transfer, allocate, assign, allocateAndAssign, createAccount
+still setNonceState, advanceNonce, withdrawNonce, initializeNonce, authorizeNonce, upgradeNonce
 derive_inv_for (On K I k v i0) on execute
 end System_
 
