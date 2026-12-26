@@ -16,7 +16,10 @@
 //! the message and the accounts, and runs it. An entry of the queue that cannot be taken in goes back to who sent it, and that it cannot is a claim
 //! like the others ([`stuck`](panzk_zkvm::solana_squared::step::stuck)): who makes a batch does not choose which those are.
 
-use dsig_solana_wire::keccak::HostKeccak256;
+use dsig_solana_wire::keccak::{HostKeccak256, Keccak256Oracle};
+use panzk_zkvm::solana_squared::slot_encrypt::{
+    L1EnvelopeError, L1EpochEnvelope, L1EpochPublicKey, L1InboxDecryptionShare, combine_l1_inbox_opening,
+};
 use dsig_solana_wire::samasika::Tip;
 use dsig_solana_wire::crossing::marked;
 use dsig_solana_wire::ledger_run::{ACCOUNT, CALL, Crossing, EMPTY_DATA, VALUE, carried};
@@ -189,6 +192,8 @@ pub struct Env {
     pub inst: Root,
     /// The vault's address, its first committee, whose numbers every later one has, its members, and which batches each has. Who has the seats later is in the state ([`Seats`]).
     pub instance: [u8; 32],
+    /// Checked outcomes from this vault's finalized inbox reader, until settlement.
+    epoch_openings: BTreeMap<(u64, Hash), Option<Vec<u8>>>,
     pub roster: Handoff,
     pub members: Vec<[u8; 32]>,
     pub ticket_bits: u8,
@@ -258,6 +263,33 @@ pub(crate) fn statements_dir() -> PathBuf {
 }
 
 impl Env {
+    /// The private opening service calls this with the authenticated entry,
+    /// its index and the vault's key digest at enqueue time. No share or
+    /// unverified plaintext is accepted from the public part of a batch.
+    pub fn open_finalized_epoch_entry(
+        &mut self, index: u64, entry: &Entry, pinned_key: &Hash, pk: &L1EpochPublicKey, shares: &[L1InboxDecryptionShare],
+    ) -> Result<(), L1EnvelopeError> {
+        if &pk.key_hash() != pinned_key {
+            return Err(L1EnvelopeError::InvalidKey);
+        }
+        let digest = entry.epoch_digest().ok_or(L1EnvelopeError::Unfinalized)?;
+        let result = L1EpochEnvelope::from_bytes(&entry.brings)
+            .and_then(|e| combine_l1_inbox_opening(pk, &self.instance, index, &e, shares));
+        let outcome = match result {
+            Ok(m) => Some(m),
+            Err(L1EnvelopeError::MalformedCiphertextVoid) => None,
+            Err(e) => return Err(e),
+        };
+        self.epoch_openings.insert((index, digest), outcome);
+        Ok(())
+    }
+
+    /// Only the finalized consumed prefix can be discarded. Its certified
+    /// scripts carry outcomes, so catch-up requires no retired key.
+    pub fn forget_settled_openings(&mut self, consumed_seq: u64) {
+        self.epoch_openings.retain(|(index, _), _| *index >= consumed_seq);
+    }
+
     pub fn new(m: &NetworkManifest, floors: Option<&Path>, dir: &Path) -> Result<Self, String> {
         let of = m.step_chain()?;
         let mut world = World::default();
@@ -270,6 +302,7 @@ impl Env {
             inst: of.instance(),
             of,
             instance: m.vault_address()?,
+            epoch_openings: BTreeMap::new(),
             roster: m.handoff()?,
             members: m.member_pubkeys()?,
             ticket_bits: m.ticket_bits,
@@ -1382,6 +1415,12 @@ pub struct Entry {
 }
 
 impl Entry {
+    fn epoch_digest(&self) -> Option<Hash> {
+        if self.of.kind != KIND_SEAL { return None; }
+        let digest = HostKeccak256.keccak256_slices(&[b"SSQPLD01", &self.brings]);
+        (dsig_solana_wire::claim_run::dg(&digest) == self.of.what).then_some(digest)
+    }
+
     /// [`Deposit::to_bytes`], and then what it brings.
     pub fn to_bytes(&self) -> Vec<u8> {
         [self.of.to_bytes(), self.brings.clone()].concat()
@@ -1467,7 +1506,7 @@ pub struct PublicPart {
     /// The items that are orders of the flow curve and are summed, ascending: two or more, or none.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub flow_items: Vec<u32>,
-    /// The tickets whose envelopes, among the items and L1's entries, are opened, each as one number ([`tickets::number`]).
+    /// The tickets whose off-chain envelopes are opened, each as one number ([`tickets::number`]).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub open_tickets: Vec<u64>,
     /// The members' shares of the sum of those orders (`FlowBatchShare::to_bytes` in hex), given once a quorum had sealed all that is above ([`Self::inputs`]).
@@ -1505,10 +1544,9 @@ impl PublicPart {
         PublicPart { flow_shares_hex: vec![], flow_paid_hex: None, opened_ggm_hex: vec![], ..self.clone() }.to_bytes()
     }
 
-    /// The envelopes under tickets that are used once: L1's, and then those of the items.
+    /// Only off-chain items can spend the roster's single-use tickets.
     pub fn envelopes(&self) -> Result<Vec<SingleUseTicketEnvelope>, String> {
-        let of = |a: &PublicItem| envelope_of(&a.action);
-        Ok(self.entries()?.iter().filter_map(|e| (e.of.kind == KIND_SEAL).then(|| sealed_in(&e.brings)).flatten()).chain(self.items.iter().filter_map(of)).collect())
+        Ok(self.items.iter().filter_map(|i| envelope_of(&i.action)).collect())
     }
 
     pub fn entries(&self) -> Result<Vec<Entry>, String> {
@@ -1589,8 +1627,6 @@ pub(crate) struct Work {
     gone: Vec<([u8; 32], Held)>,
     /// Names registered, letters left, and pieces minted and moved.
     book: names::Book,
-    /// Single-use GGM envelopes taken directly from unified-log L1 `SEAL (84)` entries.
-    l1_sealed: Vec<SingleUseTicketEnvelope>,
     /// The first signature that was not of what it came with, for whoever is told that the ledger refuses it.
     unsigned: Option<String>,
 }
@@ -1599,12 +1635,6 @@ pub(crate) struct Work {
 pub fn envelope_of(a: &MempoolAction) -> Option<SingleUseTicketEnvelope> {
     let MempoolAction::SealedGgEnvelope { envelope_wire_hex, .. } = a else { return None };
     SingleUseTicketEnvelope::from_bytes(&hex::decode(envelope_wire_hex).ok()?).ok()
-}
-
-/// The envelope of an entry of L1's queue, which may have its digest before it.
-fn sealed_in(brings: &[u8]) -> Option<SingleUseTicketEnvelope> {
-    let of = brings.get(32..).filter(|b| b.starts_with(b"GGMSEAL1")).unwrap_or(brings);
-    SingleUseTicketEnvelope::from_bytes(of).ok()
 }
 
 /// The `DRGPOOL5` escrow note commitment of a confidential `FlowCurveOrder`, as its spend names it.
@@ -1848,17 +1878,9 @@ impl Work {
                 }
             }
             KIND_SEAL => {
-                let expected = brings
-                    .first_chunk::<32>()
-                    .copied()
-                    .unwrap_or_else(|| dsig_solana_wire::keccak::Keccak256Oracle::keccak256(&HostKeccak256, brings));
-                if dsig_solana_wire::claim_run::dg(&expected) != d.what {
-                    return Err("another sealed commitment than the entry's".into());
-                }
-                if d.amount > 0 {
-                    self.batch.deposit_back(to, d.amount, back).map_err(why)?;
-                }
-                self.l1_sealed.extend(sealed_in(brings));
+                e.epoch_digest().ok_or("another payload than the inbox record commits")?;
+                // Even a zero-value forced message consumes one inbox position.
+                self.batch.deposit_back(to, d.amount, back).map_err(why)?;
             }
             _ if !brings.is_empty() => return Err("lamports that bring something".into()),
             _ => self.batch.deposit_back(to, d.amount, back).map_err(why)?,
@@ -2949,7 +2971,7 @@ impl Draft {
             crate::claims::follow(env, m, &state.contracts, &state.ledger)?;
         }
         let inbox = state.ledger.inbox;
-        let mut w = Work { batch, proofs: vec![], state, gone: vec![], book: names::Book::default(), l1_sealed: vec![], unsigned: None };
+        let mut w = Work { batch, proofs: vec![], state, gone: vec![], book: names::Book::default(), unsigned: None };
         w.book.forced(&mut w.state.names, env.of.profile);
         for (index, e) in (inbox..).zip(entries) {
             w.take_in(env, index, e)?;
@@ -2966,14 +2988,13 @@ impl Draft {
             goes_on |= env.markets.as_ref().zip(w.state.markets.as_ref()).is_some_and(|(e, m)| m.waits(e, w.slot()));
         }
         w.fits(env)?;
-        let ggm_envelopes = std::mem::take(&mut w.l1_sealed);
         let deposits = entries.iter().map(|e| e.of.clone()).collect();
         Ok(Draft {
             w,
             deposits,
             swaps: vec![],
             flow_paid: None,
-            ggm_envelopes,
+            ggm_envelopes: vec![],
             spent_ggm_serials: BTreeSet::new(),
             named: BTreeSet::new(),
             trades: vec![],
@@ -3736,7 +3757,7 @@ fn tried<R>(env: &mut Env, w: &Work, f: impl Fn(&Env, &mut Work) -> Result<R, St
     let alone = |env: &mut Env| {
         let mut alone = Work {
         batch: Batch::new(env.inst, w.batch.ledger()), proofs: vec![], state: w.state.clone(),
-        gone: vec![], book: w.book.clone(), l1_sealed: vec![], unsigned: None,
+        gone: vec![], book: w.book.clone(), unsigned: None,
     };
         f(env, &mut alone)?;
         // The vault program pays no exit to the vault itself (`bridge::claim`), so whoever sent lamports there would have lost them, and the batch's settler the rent of its record. That is so whatever
@@ -3841,15 +3862,15 @@ impl Assembled {
 /// good, and nobody may sign or keep anything of it ([`checked::pending`]).
 pub fn assemble(env: &mut Env, pre: &DeskState, public: &PublicPart, blind: &[Unsealed], prove: bool) -> Result<Assembled, String> {
     *env.checks.get_mut() = Checks::Noted(vec![]);
-    let made = env.with_tables(public, |env| run(env, pre, public, blind, prove));
+    let made = env.with_tables(public, |env| run(env, pre, public, blind, prove, None));
     let Checks::Noted(checks) = std::mem::take(env.checks.get_mut()) else { unreachable!("they are noted") };
     let made = made?;
     let (zoda, coded) = publish(&made.data).map_err(why)?;
     let header = made.header(pre, zoda)?;
     let availability = Availability::open(&header, &made.data, &coded).map_err(why)?;
     let public_bytes = public.to_bytes();
-    let script = Script { public: public_bytes, opened: blind.to_vec(), drawn: env.drawn, checks };
-    let Run { place, batch, tape, data, proofs, deposits, exits, state, results, ran, flow_paid } = made;
+    let Run { place, batch, tape, data, proofs, deposits, exits, state, results, ran, flow_paid, epoch_openings } = made;
+    let script = Script { public: public_bytes, opened: blind.to_vec(), drawn: env.drawn, checks, epoch_openings };
     let after = after(env, pre, public, state, &header, &script);
     Ok(Assembled { place, inbox: pre.ledger.inbox, header, batch, tape, data, availability, proofs, deposits, exits, after, script, results, ran, flow_paid })
 }
@@ -3860,7 +3881,7 @@ pub fn again(env: &mut Env, pre: &DeskState, script: &Script, h: &Header) -> Res
     let public = PublicPart::from_bytes(&script.public)?;
     let drawn = std::mem::replace(&mut env.drawn, script.drawn);
     *env.checks.get_mut() = Checks::Told(script.checks.iter().copied().collect());
-    let made = env.with_tables(&public, |env| run(env, pre, &public, &script.opened, false));
+    let made = env.with_tables(&public, |env| run(env, pre, &public, &script.opened, false, Some(&script.epoch_openings)));
     let told = std::mem::take(env.checks.get_mut());
     env.drawn = drawn;
     let made = made?;
@@ -3882,6 +3903,7 @@ fn after(env: &Env, pre: &DeskState, public: &PublicPart, mut state: DeskState, 
 
 /// A batch that ran, before its data is published.
 struct Run {
+    epoch_openings: Vec<Option<Vec<u8>>>,
     place: Place,
     batch: Batch,
     tape: ProvingTape,
@@ -3901,7 +3923,7 @@ impl Run {
     }
 }
 
-fn run(env: &mut Env, pre: &DeskState, public: &PublicPart, blind: &[Unsealed], prove: bool) -> Result<Run, String> {
+fn run(env: &mut Env, pre: &DeskState, public: &PublicPart, blind: &[Unsealed], prove: bool, replay: Option<&[Option<Vec<u8>>]>) -> Result<Run, String> {
     // A node that cannot check a payment says so. If it left the payment out, it would make another batch than the others.
     if !env.is_told() && public.items.iter().any(|i| matches!(i.action, MempoolAction::TreasuryPay { .. })) && !env.lacks(&pre.admitted)?.is_empty() {
         return Err("a treasury pays under a circuit whose certificate this node lacks".into());
@@ -3921,7 +3943,27 @@ fn run(env: &mut Env, pre: &DeskState, public: &PublicPart, blind: &[Unsealed], 
     }
     let placed_public_count = d.results.len();
 
-    // (3) Opened single-use GGM envelopes (from L1 `SEAL = 84` + `SealedGgEnvelope` + `blind`),
+    // (3) Only the consumed prefix can contribute an epoch plaintext.
+    // A missing quorum is pending. A malformed envelope has a definite void.
+    let mut epoch_openings = Vec::new();
+    for (index, entry) in (public.inbox..).zip(next.iter().take(d.deposits())).filter(|(_, e)| e.of.kind == KIND_SEAL) {
+        let hash = entry.epoch_digest().ok_or("uncommitted inbox payload")?;
+        let outcome = if let Some(recorded) = replay {
+            recorded.get(epoch_openings.len()).ok_or("missing epoch opening in script")?.clone()
+        } else if L1EpochEnvelope::from_bytes(&entry.brings).is_err() {
+            None
+        } else {
+            env.epoch_openings.get(&(index, hash)).ok_or("waiting for a finalized inbox opening")?.clone()
+        };
+        if let Some(raw) = &outcome {
+            let _ = d.run_opened_ggm_bytes(env, raw, None);
+        }
+        epoch_openings.push(outcome);
+    }
+    if replay.is_some_and(|r| r.len() != epoch_openings.len()) {
+        return Err("extra epoch opening in script".into());
+    }
+    // Off-chain single-use GGM envelopes and blind orders are also
     // executed BEFORE Phase (4) venue clearing so sealed `CombinatorialIntent`s, `FlowCurveOrder`s,
     // `Market` orders, and `FissionOrder`s enter this batch's clearing!
     for (j, holds) in public.open_tickets.iter().zip(&public.opened_ggm_hex) {
@@ -3976,7 +4018,7 @@ fn run(env: &mut Env, pre: &DeskState, public: &PublicPart, blind: &[Unsealed], 
     let exits: Vec<Exit> = tape.exits.iter().map(Exit::of).collect();
     let place = pre.place(env, public.slot).ok_or("a batch in a slot that is over")?;
     state.ledger = batch.ledger().clone();
-    Ok(Run { place, batch, tape, data, proofs, deposits, exits, state, results, ran, flow_paid })
+    Ok(Run { place, batch, tape, data, proofs, deposits, exits, state, results, ran, flow_paid, epoch_openings })
 }
 
 /// The deposits and exits of a batch, read from its published data: what whoever settles it for its operator tells L1. The caller
@@ -4928,6 +4970,69 @@ mod tests {
         let fc = t.state.cleared.clone().unwrap().flow_curve.expect("honest orders clear cleanly");
         assert_eq!(fc.order_count, 2);
         assert!(fc.matched_lots > 0);
+    }
+
+    #[test]
+    fn turn_sys_runs_finalized_epoch_envelopes_without_ticket_or_replay_key() {
+        use panzk_zkvm::solana_squared::slot_encrypt::{seal_l1_epoch_envelope, partial_decrypt_l1_inbox_entry};
+        let dir = tempfile::tempdir().unwrap();
+        let made = generate_cluster_configs(&KeygenOptions { max_seqs: 1, max_rounds: 1, ticket_bits: 0, tickets: 0, ..KeygenOptions::new(dir.path().join("net")) }).unwrap();
+        let member = Env::new(&made.manifest, None, &dir.path().join("1")).unwrap();
+        let sequencer = Env::new(&made.manifest, None, &dir.path().join("2")).unwrap();
+        let genesis = DeskState::genesis(&member, &made.manifest).unwrap();
+        let mut t = Two::new(sequencer, member, genesis);
+        let pool = t.member.pool.clone().unwrap();
+        let signer = SigningKey::from_bytes(&[0x31; 32]);
+        let owner = signer.verifying_key().to_bytes();
+        let vk = vk_of(&VkDesc::Signer(owner));
+        let key = home_of(&vk, None, &PLAIN, 0);
+        let create = MempoolAction::CreateAccount { vk, commitment: PLAIN, number: 0, signer_pubkey_hex: Some(hex::encode(owner)) };
+        t.batch(&[(address_of(&pool.pool), made.manifest.genesis_pool.as_ref().unwrap().pool_lamports), (address_of(&key), 20 * SOL)], vec![create], &[]);
+        let Two { mut member, state, .. } = t;
+        let until = state.ledger.slot + 1;
+        let order = Order { pool: wide(&pool.pool), asset: pool.shielded.asset, ask: Ask { sell: false, amount: 2 * SOL, least: 1 }, fee: 500, until };
+        let message = serde_json::to_vec(&MempoolAction::FissionOrder {
+            owner_key: key, signer_pubkey_hex: hex::encode(owner), sell: false, amount: 2 * SOL, least: 1, fee: 500, until,
+            signature_hex: hex::encode(signer.sign(&order.signed_digest(&member.inst, &key, 0)).to_bytes()),
+        }).unwrap();
+        let first = state.ledger.inbox;
+        let (pk, mut seats) = L1EpochPublicKey::deal(1, 2, &[1, 1, 1], &[9; 32]).unwrap();
+        let vault = member.instance;
+        let env = seal_l1_epoch_envelope(&pk, &vault, &message, &[77; 32]).unwrap();
+        let entry = |brings: Vec<u8>| {
+            let hash = HostKeccak256.keccak256_slices(&[b"SSQPLD01", &brings]);
+            let of = Deposit { asset: NATIVE, amount: 0, to: solana_key(&[8; 32]), kind: KIND_SEAL, back: [8; 32], what: dsig_solana_wire::claim_run::dg(&hash) };
+            Entry { of, brings }
+        };
+        let good = entry(env.to_bytes());
+        let bad = entry(vec![2; 16]);
+        let public = PublicPart { slot: state.tip.slot + 1, inbox: first, prices: [1, 1, 1000],
+            deposits: vec![hex::encode(bad.to_bytes()), hex::encode(good.to_bytes())], ..PublicPart::default() };
+        assert!(public.envelopes().unwrap().is_empty());
+        let seq = first + 1;
+        assert!(assemble(&mut member, &state, &public, &[], false).is_err());
+        let shares: Vec<_> = seats.iter_mut().map(|s| {
+            s.record_finalized(&vault, seq, &env.envelope_hash()).unwrap();
+            partial_decrypt_l1_inbox_entry(s, &vault, seq, &env).unwrap()
+        }).collect();
+        assert_eq!(member.open_finalized_epoch_entry(first, &good, &pk.key_hash(), &pk, &shares), Err(L1EnvelopeError::InvalidShare));
+        assert_eq!(member.open_finalized_epoch_entry(seq, &good, &pk.key_hash(), &pk, &shares[..1]), Err(L1EnvelopeError::InsufficientWeight));
+        member.open_finalized_epoch_entry(seq, &good, &pk.key_hash(), &pk, &shares).unwrap();
+        let a = assemble(&mut member, &state, &public, &[], false).unwrap();
+        assert_eq!(a.after.ledger.inbox, first + 2);
+        assert_eq!(a.script.epoch_openings, [None, Some(message)]);
+        assert!(a.after.pool.unwrap().lamports > state.pool.unwrap().lamports);
+        a.tape.run().unwrap();
+        member.forget_settled_openings(first + 2);
+        for seat in &mut seats { seat.erase_for_settled_epoch(); }
+        let mut script = Script::from_bytes(&a.script.to_bytes()).unwrap();
+        assert_eq!(again(&mut member, &state, &script, &a.header).unwrap().made, a.after.made);
+        let mut changed = script.clone();
+        changed.epoch_openings[1] = None;
+        assert_ne!(changed.follows(&state.made, &a.header), a.after.made);
+        assert!(again(&mut member, &state, &changed, &a.header).is_err());
+        script.epoch_openings.pop();
+        assert!(again(&mut member, &state, &script, &a.header).is_err());
     }
 
     /// Deterministic total `TurnSys` execution order:

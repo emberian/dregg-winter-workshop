@@ -40,6 +40,9 @@ pub struct Script {
     pub drawn: Option<Root>,
     /// What came of each check of a proof, and of the room that is left, in the order in which they are made.
     pub checks: Vec<bool>,
+    /// One outcome per forced epoch envelope, in inbox order. Only a
+    /// certified script can supply these during replay after erasure.
+    pub epoch_openings: Vec<Option<Vec<u8>>>,
 }
 
 impl Script {
@@ -54,18 +57,34 @@ impl Script {
         }
         w.opt(self.drawn.as_ref(), |w, d| w.root(d));
         w.bytes(&self.checks.iter().map(|c| u8::from(*c)).collect::<Vec<_>>());
+        // No extension for a batch without epoch envelopes.
+        if !self.epoch_openings.is_empty() {
+            w.u32(self.epoch_openings.len() as u32);
+        }
+        for outcome in &self.epoch_openings {
+            w.opt(outcome.as_ref(), |w, bytes| w.bytes(bytes));
+        }
         w.finish()
     }
 
     pub fn from_bytes(b: &[u8]) -> Option<Self> {
         let mut r = BinReader::new(b);
         let one = |r: &mut BinReader<'_>| Some(Unsealed { order: read_sealed_order(r)?, holds: r.opt(|r| Payload::from_bytes(r.slice(MOST)?))?, void: r.bool()? });
-        let s = Script {
+        let mut s = Script {
             public: r.vec(MOST)?,
             opened: (0..r.u32()?).map(|_| one(&mut r)).collect::<Option<_>>()?,
             drawn: r.opt(BinReader::root)?,
             checks: r.slice(MOST)?.iter().map(|c| (*c < 2).then_some(*c == 1)).collect::<Option<_>>()?,
+            epoch_openings: vec![],
         };
+        if !r.is_empty() {
+            use panzk_zkvm::solana_squared::slot_encrypt::L1EpochEnvelope;
+            let n = r.u32()? as usize;
+            if n == 0 || n > crate::book::PublicPart::from_bytes(&s.public).ok()?.deposits.len() {
+                return None;
+            }
+            s.epoch_openings = (0..n).map(|_| r.opt(|r| r.vec(L1EpochEnvelope::MAX_PLAINTEXT))).collect::<Option<_>>()?;
+        }
         r.is_empty().then_some(s)
     }
 
