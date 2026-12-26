@@ -91,6 +91,11 @@ root = "LeafRows"
 name = "arx-emit"
 root = "ArxEmit"
 
+# Arithmetic tapes for the public routing tables in dsig-slab.
+[[lean_exe]]
+name = "binary-router-emit"
+root = "BinaryRouterEmit"
+
 # Prime-field sidecar circuits (.qcir) for dsig-v2/crates/dsig-sidecar/circuits.
 [[lean_exe]]
 name = "sidecar-emit"

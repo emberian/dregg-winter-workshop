@@ -36,11 +36,13 @@
 //! a store stays inside its word (`offset + width <= 8`; bytes past it are dropped here) is the
 //! caller's statement about those words.
 //!
-//! Lean, `Dsig.Piop.BinaryRouter`: [`Routing::eval`] is the extension of the table (`shiftEval_eq`,
-//! `storeEval_eq`); a table with a lane whose field has two bits set or whose output is not its routing
+//! In Lean, `Dsig.Piop.BinaryRouter` proves the routing program evaluates the extension of the
+//! Boolean table (`Tape.validated_eq`). A table with two selector bits set in one field or a wrong output
 //! is accepted with probability at most `((6 + n) + 2 (p + q) + 1 + D n) / |E|`, for `2^n` lanes, `p + q`
 //! routing rounds and lane rounds of degree `D` (`binaryRouter_sound`); and a lane whose selector names a
 //! shift or a store holds the shifted word or `old ^ new` (`laneOk_shift`, `laneOk_store`).
+
+use std::sync::LazyLock;
 
 use dsig_binfield::poly::WordBitMap;
 use dsig_binfield::wire::{Reader, Writer};
@@ -160,43 +162,30 @@ impl Routing {
         (0..64).fold(0, |y, o| y | self.route(o, h).fold(0, |bit, u| bit ^ ((sources[u / 64] >> (u % 64)) & 1)) << o)
     }
 
-    /// `R~(o, u, h)`, by a carry chain over the six bit positions for a shift and by the 85 pairs of a
-    /// width, an offset and a byte of the store inside the word for a store.
+    /// Evaluate Lean's straight-line program for `R~(o, u, h)`. The inputs are the two field
+    /// constants, then the three points in little-endian order. The last instruction is the result.
     pub fn eval<E: ChallengeField>(self, o: &[E], u: &[E], h: &[E]) -> E {
-        match self {
-            Self::Shift64 | Self::Shift32 => {
-                // The high bit of each 64-bit position must be zero for a low-word route.
-                let (bits, mask) = match self {
-                    Self::Shift32 => (5, (E::ONE + o[5]) * (E::ONE + u[5])),
-                    _ => (WORD, E::ONE),
-                };
-                let (o, u) = (&o[..bits], &u[..bits]);
-                let (amount, kind) = h.split_at(bits);
-                let [left, right, arithmetic, rotate] = pair_table(kind);
-                let (up, wrapped) = add_chain(u, amount, o);
-                let (down, _) = add_chain(o, amount, u);
-                let filled = carry_out(o, amount) * u.iter().fold(E::ONE, |acc, &x| acc * x);
-                mask * ((left + rotate) * up + rotate * wrapped + (right + arithmetic) * down + arithmetic * filled)
-            }
-            Self::Store64 => {
-                let (width, offset) = h.split_at(2);
-                let (width, offset) = (pair_table(width), eq_table(offset));
-                let (to, from) = (eq_table(&o[3..]), eq_table(&u[3..WORD]));
-                let source = u[WORD];
-                let mut sum = E::ZERO;
-                for (log, &w) in width.iter().enumerate() {
-                    let mut of_width = E::ZERO;
-                    for (a, &at) in offset.iter().enumerate() {
-                        let lanes = (0..1usize << log).take_while(|i| a + i < 8).fold(E::ZERO, |acc, i| {
-                            acc + to[a + i] * (from[a + i] + source * (from[a + i] + from[i]))
-                        });
-                        of_width += at * lanes;
-                    }
-                    sum += w * of_width;
-                }
-                eq_points(&o[..3], &u[..3]) * sum
-            }
+        self.eval_with(o, u, h, [E::ZERO, E::ONE], |a, b| a + b, |a, b| a * b)
+    }
+
+    fn eval_with<T: Copy>(self, o: &[T], u: &[T], h: &[T], constants: [T; 2], add: impl Fn(T, T) -> T, mul: impl Fn(T, T) -> T) -> T {
+        assert_eq!((o.len(), u.len(), h.len()), (WORD, WORD + self.source_vars(), self.index_vars()));
+        let [shift64, shift32, store64] = &*PROGRAMS;
+        let code = match self {
+            Self::Shift64 => shift64,
+            Self::Shift32 => shift32,
+            Self::Store64 => store64,
+        };
+        let mut slots = Vec::with_capacity(2 + o.len() + u.len() + h.len() + code.len());
+        slots.extend(constants);
+        slots.extend_from_slice(o);
+        slots.extend_from_slice(u);
+        slots.extend_from_slice(h);
+        for &(op, i, j) in code {
+            let (a, b) = (slots[usize::from(i)], slots[usize::from(j)]);
+            slots.push(if op == 0 { add(a, b) } else { mul(a, b) });
         }
+        *slots.last().unwrap()
     }
 
     /// `R~(r_o, u, h)` for every Boolean `(u, h)`, at `u + 2^(6 + source_vars) h`.
@@ -215,27 +204,41 @@ impl Routing {
     }
 }
 
-/// `eq` of two variables.
-fn pair_table<E: ChallengeField>(x: &[E]) -> [E; 4] {
-    let both = x[0] * x[1];
-    [E::ONE + x[0] + x[1] + both, x[0] + both, x[1] + both, both]
-}
+const ROUTER_BYTES: &[u8] = include_bytes!("../descriptors/binary_router.bin");
+const ROUTER_SHA3_256: &str = "2f29971a67b76a9b0447266b3071c322b14bb9959fed5d1f12d684193d0d9f25";
 
-/// The multilinear extensions of `[a + b = t]` and `[a + b = t + 2^n]` on words of `n` bits.
-fn add_chain<E: ChallengeField>(a: &[E], b: &[E], t: &[E]) -> (E, E) {
-    let (mut clear, mut carry) = (E::ONE, E::ZERO);
-    for ((&a, &b), &t) in a.iter().zip(b).zip(t) {
-        let both = a * b;
-        let (one, none) = (a + b, E::ONE + a + b + both);
-        let (one_t, none_t, both_t) = (one * t, none * t, both * t);
-        (clear, carry) = (clear * (none + none_t + one_t) + carry * none_t, clear * (both + both_t) + carry * (one + one_t + both_t));
+type RouterPrograms = [Vec<(u8, u16, u16)>; 3];
+
+static PROGRAMS: LazyLock<RouterPrograms> = LazyLock::new(|| {
+    let pin: [u8; 32] = std::array::from_fn(|i| u8::from_str_radix(&ROUTER_SHA3_256[2 * i..2 * i + 2], 16).unwrap());
+    assert_eq!(dsig_field::keccak::sha3_256(ROUTER_BYTES), pin, "stale binary_router.bin");
+    read_programs(ROUTER_BYTES).expect("invalid binary_router.bin from dsig/binary-router")
+});
+
+/// BR01 has three programs with a little-endian u32 instruction count each. An instruction
+/// names an operation (0 adds, 1 multiplies) and two earlier slots as little-endian u16s.
+fn read_programs(bytes: &[u8]) -> Option<RouterPrograms> {
+    let mut rest = bytes.strip_prefix(b"BR01")?;
+    let mut programs = RouterPrograms::default();
+    for (routing, code) in [Routing::Shift64, Routing::Shift32, Routing::Store64].into_iter().zip(&mut programs) {
+        let (count, body) = rest.split_first_chunk::<4>()?;
+        let n = usize::try_from(u32::from_le_bytes(*count)).ok()?;
+        let inputs = 2 + WORD + WORD + routing.source_vars() + routing.index_vars();
+        if n == 0 || n > usize::from(u16::MAX) + 1 - inputs {
+            return None;
+        }
+        let (instructions, tail) = body.split_at_checked(5 * n)?;
+        rest = tail;
+        code.reserve(n);
+        for &[op, a, b, c, d] in instructions.as_chunks::<5>().0 {
+            let (i, j) = (u16::from_le_bytes([a, b]), u16::from_le_bytes([c, d]));
+            if op > 1 || usize::from(i.max(j)) >= inputs + code.len() {
+                return None;
+            }
+            code.push((op, i, j));
+        }
     }
-    (clear, carry)
-}
-
-/// The multilinear extension of `[a + b >= 2^n]`.
-fn carry_out<E: ChallengeField>(a: &[E], b: &[E]) -> E {
-    a.iter().zip(b).fold(E::ZERO, |carry, (&a, &b)| a * b + carry * (a + b))
+    rest.is_empty().then_some(programs)
 }
 
 /// The factor of one digit of the routing index.

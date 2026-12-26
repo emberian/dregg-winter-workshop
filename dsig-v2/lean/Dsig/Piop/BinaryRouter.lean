@@ -25,7 +25,7 @@ The sums are over any commutative ring, of characteristic two for the store.
 
 The rest is the argument of `dsig_slab::binary_router` (`BinaryRouterCo`):
 
-* `shiftEval_eq`, `storeEval_eq`: the verifier's evaluation of `R~` (a carry chain over the six bit
+* `shiftEval_eq`, `shiftLow_eq`, `storeEval_eq`: the verifier's evaluation of `R~` (a carry chain over the six bit
   positions; the bytes of a store) is the extension of the table, at every point;
 * `Router.Checks`, `Router.Claims`: the equations `verify_in` checks and the claims it returns, for a
   prover whose messages depend on the challenges so far;
@@ -368,8 +368,8 @@ def mle3 (T : Nat → Nat → Nat → R) (as bs ts : List R) : R :=
 def addF (c e : Nat) (as bs ts : List R) : R :=
   mle3 (fun a b t => bitVal (decide (a + b + c = t + 2 ^ as.length * e))) as bs ts
 
-/-- `add_chain` of the Rust: the state is (no carry, carry), low bits first. -/
-def addChain : R → R → List R → List R → List R → R × R
+/-- The shift circuit adds low bits first. Its state is (no carry, carry). -/
+def addChain {R : Type} [CommRingOps R] : R → R → List R → List R → List R → R × R
   | clear, carry, a :: as, b :: bs, t :: ts =>
     let both := mul a b
     let one' := add a b
@@ -443,7 +443,7 @@ theorem addF_cons (e : Nat) (a b t : R) (as bs ts : List R) :
 theorem two_mul_eq (h2 : Char2 R) (a b q : R) (h : a = add b (mul (add one one) q)) : a = b := by
   rw [h, h2, zero_mul, add_zero]
 
-/-- **The Rust's carry chain is the extension of the addition**, for any starting state. -/
+/-- **The circuit's carry chain is the extension of the addition**, for any starting state. -/
 theorem addChain_eq (h2 : Char2 R) : ∀ (as bs ts : List R), as.length = bs.length → as.length = ts.length → ∀ cl ca : R,
     addChain cl ca as bs ts = (add (mul cl (addF 0 0 as bs ts)) (mul ca (addF 1 0 as bs ts)),
       add (mul cl (addF 0 1 as bs ts)) (mul ca (addF 1 1 as bs ts)))
@@ -466,8 +466,8 @@ theorem addChain_eq (h2 : Char2 R) : ∀ (as bs ts : List R), as.length = bs.len
     rw [hx]
     congr 1 <;> field_alg
 
-/-- `carry_out` of the Rust: the extension of `[a + b ≥ 2^n]`, the state the carry in. -/
-def carryChain : R → List R → List R → R
+/-- Arithmetic shifts use the final carry, the extension of `[a + b ≥ 2^n]`, the state the carry in. -/
+def carryChain {R : Type} [CommRingOps R] : R → List R → List R → R
   | c, a :: as, b :: bs => carryChain (add (mul a b) (mul c (add a b))) as bs
   | c, _, _ => c
 
@@ -553,14 +553,26 @@ theorem sumTo_four_ring (f : Nat → R) : sumTo f 4 = add (add (add (f 0) (f 1))
   show add (add (add (add zero (f 0)) (f 1)) (f 2)) (f 3) = _
   rw [zero_add]
 
-/-- `Routing::eval` for a shift: `kind` the two high variables of the index, `amount` the six low. -/
-def shiftEval (o u h : List R) : R :=
-  let amount := h.take 6
-  let kind := eqTab (h.drop 6)
+/-- One carry circuit for shifts of either width. The final two coordinates choose the kind. -/
+def shiftBy {R : Type} [CommRingOps R] (indicator : List R → Nat → R) (n : Nat) (o u h : List R) : R :=
+  let amount := h.take n
+  let kind := indicator (h.drop n)
   let left := addChain one zero u amount o
   add (add (mul (add (kind 0) (kind 3)) left.1) (mul (kind 3) left.2))
     (add (mul (add (kind 1) (kind 2)) (addChain one zero o amount u).1)
       (mul (kind 2) (mul (carryChain zero o amount) (u.foldl mul one))))
+
+def shiftEval (o u h : List R) : R := shiftBy eqTab 6 o u h
+
+/-- The low word discards any upper input and has a zero upper output. -/
+def shiftLow {R : Type} [CommRingOps R] (indicator : List R → Nat → R) (o u h : List R) : R :=
+  mul (sub one (o.getD 5 zero)) (mul (sub one (u.getD 5 zero)) (shiftBy indicator 5 (o.take 5) (u.take 5) h))
+
+def shiftWordR (W o u h : Nat) : Bool :=
+  if h / W = 0 then decide (o = u + h % W)
+  else if h / W = 1 then decide (u = o + h % W)
+  else if h / W = 2 then decide (u = min (o + h % W) (W - 1))
+  else decide (o = (u + h % W) % W)
 
 theorem addChain_start (h2 : Char2 R) (as bs ts : List R) (h : as.length = bs.length) (h' : as.length = ts.length) :
     addChain one zero as bs ts = (addF 0 0 as bs ts, addF 0 1 as bs ts) := by
@@ -568,53 +580,57 @@ theorem addChain_start (h2 : Char2 R) (as bs ts : List R) (h : as.length = bs.le
   congr 1 <;> field_alg
 
 /-- **The verifier's evaluation of a shift's table is its extension**, at every point. -/
-theorem shiftEval_eq (h2 : Char2 R) (o u h : List R) (ho : o.length = 6) (hu : u.length = 6) (hh : h.length = 8) :
-    tableExt shiftR 6 o (u ++ h) = shiftEval o u h := by
-  have ham : (h.take 6).length = 6 := by rw [List.length_take]; omega
-  have hk : (h.drop 6).length = 2 := by rw [List.length_drop]; omega
-  have e := tableExt_split shiftR o u h
+theorem shiftBy_eq (h2 : Char2 R) (n : Nat) (hn : n = 5 ∨ n = 6) (o u h : List R) (ho : o.length = n) (hu : u.length = n) (hh : h.length = n + 2) :
+    tableExt (shiftWordR (2 ^ n)) n o (u ++ h) = shiftBy eqTab n o u h := by
+  have hN := Nat.two_pow_pos n
+  have ham : (h.take n).length = n := by rw [List.length_take]; omega
+  have hk : (h.drop n).length = 2 := by rw [List.length_drop]; omega
+  have e := tableExt_split (shiftWordR (2 ^ n)) o u h
   rw [hu] at e
-  rw [e, ← List.take_append_drop 6 h]
-  unfold shiftEval
+  rw [e, ← List.take_append_drop n h]
+  unfold shiftBy
   rw [List.take_left' ham, List.drop_left' ham]
-  generalize h.take 6 = am at ham ⊢
-  generalize h.drop 6 = ks at hk ⊢
+  generalize h.take n = am at ham ⊢
+  generalize h.drop n = ks at hk ⊢
   rw [mle_append, ← sum_eq_mul_eq_mle, hk, ham]
   show sumTo _ 4 = _
   rw [sumTo_four_ring]
-  have d : ∀ a k, a < 64 → (a + 2 ^ 6 * k) / 64 = k ∧ (a + 2 ^ 6 * k) % 64 = a := by intro a k ha; omega
-  have pt : ∀ (T T' : Nat → Nat → Nat → R), (∀ a u o, a < 64 → u < 64 → o < 64 → T a u o = T' a u o) →
+  have d : ∀ a k, a < (2 ^ n) → (a + 2 ^ n * k) / (2 ^ n) = k ∧ (a + 2 ^ n * k) % (2 ^ n) = a := by
+    intro a k ha
+    rw [Nat.add_mul_mod_self_left, Nat.add_mul_div_left _ _ hN, Nat.div_eq_of_lt ha, Nat.mod_eq_of_lt ha, Nat.zero_add]
+    exact ⟨rfl, rfl⟩
+  have pt : ∀ (T T' : Nat → Nat → Nat → R), (∀ a u o, a < (2 ^ n) → u < (2 ^ n) → o < (2 ^ n) → T a u o = T' a u o) →
       mle (fun a => mle (fun u => mle (fun o => T a u o) o) u) am = mle (fun a => mle (fun u => mle (fun o => T' a u o) o) u) am :=
     fun T T' H => mle_congr _ (fun a ha => mle_congr _ (fun x hx => mle_congr _ (fun y hy => by
       rw [ham] at ha; rw [hu] at hx; rw [ho] at hy; exact H a x y ha hx hy)))
-  have g0 : mle (fun a => mle (fun u => mle (fun o => (bitVal (shiftR o u (a + 2 ^ 6 * 0)) : R)) o) u) am = addF 0 0 u am o := by
+  have g0 : mle (fun a => mle (fun u => mle (fun o => (bitVal ((shiftWordR (2 ^ n)) o u (a + 2 ^ n * 0)) : R)) o) u) am = addF 0 0 u am o := by
     unfold addF mle3
     rw [hu]
-    refine pt _ (fun a u o => bitVal (decide (u + a + 0 = o + 2 ^ 6 * 0))) (fun a u o ha _ _ => ?_)
+    refine pt _ (fun a u o => bitVal (decide (u + a + 0 = o + 2 ^ n * 0))) (fun a u o ha _ _ => ?_)
     obtain ⟨e1, e2⟩ := d a 0 ha
-    unfold shiftR
+    unfold shiftWordR
     rw [e1, e2, ite_eq_left rfl]
     exact bitVal_congr _ _ (by omega)
-  have g1 : mle (fun a => mle (fun u => mle (fun o => (bitVal (shiftR o u (a + 2 ^ 6 * 1)) : R)) o) u) am = addF 0 0 o am u := by
+  have g1 : mle (fun a => mle (fun u => mle (fun o => (bitVal ((shiftWordR (2 ^ n)) o u (a + 2 ^ n * 1)) : R)) o) u) am = addF 0 0 o am u := by
     unfold addF mle3
-    rw [ho, pt _ (fun a u o => bitVal (decide (o + a + 0 = u + 2 ^ 6 * 0))) (fun a u o ha _ _ => by
+    rw [ho, pt _ (fun a u o => bitVal (decide (o + a + 0 = u + 2 ^ n * 0))) (fun a u o ha _ _ => by
       obtain ⟨e1, e2⟩ := d a 1 ha
-      unfold shiftR
+      unfold shiftWordR
       rw [e1, e2, ite_eq_right (by decide), ite_eq_left rfl]
       exact bitVal_congr _ _ (by omega))]
     congr 1; funext a
-    exact mle_swap (fun u o => bitVal (decide (o + a + 0 = u + 2 ^ 6 * 0))) u o
-  have g2 : mle (fun a => mle (fun u => mle (fun o => (bitVal (shiftR o u (a + 2 ^ 6 * 2)) : R)) o) u) am
-      = add (addF 0 0 o am u) (mul (geF 0 o am) (eqTab u 63)) := by
-    rw [pt _ (fun a u o => add (bitVal (decide (o + a + 0 = u + 2 ^ 6 * 0)))
-      (mul (bitVal (decide (2 ^ 6 ≤ o + a + 0))) (bitVal (decide (u = 63))))) (fun a u o ha hu ho => by
+    exact mle_swap (fun u o => bitVal (decide (o + a + 0 = u + 2 ^ n * 0))) u o
+  have g2 : mle (fun a => mle (fun u => mle (fun o => (bitVal ((shiftWordR (2 ^ n)) o u (a + 2 ^ n * 2)) : R)) o) u) am
+      = add (addF 0 0 o am u) (mul (geF 0 o am) (eqTab u (2 ^ n - 1))) := by
+    rw [pt _ (fun a u o => add (bitVal (decide (o + a + 0 = u + 2 ^ n * 0)))
+      (mul (bitVal (decide (2 ^ n ≤ o + a + 0))) (bitVal (decide (u = (2 ^ n - 1)))))) (fun a u o ha hu ho => by
         obtain ⟨e1, e2⟩ := d a 2 ha
-        unfold shiftR
+        unfold shiftWordR
         rw [e1, e2, ite_eq_right (by decide), ite_eq_right (by decide), ite_eq_left rfl, bitVal_mul]
-        by_cases h : 64 ≤ o + a
-        · rw [bitVal_of_not (o + a + 0 = u + 2 ^ 6 * 0) (by omega), zero_add, decide_eq_true (p := 2 ^ 6 ≤ o + a + 0) (by omega), Bool.true_and]
+        by_cases h : (2 ^ n) ≤ o + a
+        · rw [bitVal_of_not (o + a + 0 = u + 2 ^ n * 0) (by omega), zero_add, decide_eq_true (p := 2 ^ n ≤ o + a + 0) (by omega), Bool.true_and]
           exact bitVal_congr _ _ (by omega)
-        · rw [decide_eq_false (p := 2 ^ 6 ≤ o + a + 0) (by omega), Bool.false_and]
+        · rw [decide_eq_false (p := 2 ^ n ≤ o + a + 0) (by omega), Bool.false_and]
           show _ = add _ zero
           rw [add_zero]
           exact bitVal_congr _ _ (by omega))]
@@ -623,30 +639,85 @@ theorem shiftEval_eq (h2 : Char2 R) (o u h : List R) (ho : o.length = 6) (hu : u
     · unfold addF mle3
       rw [ho]
       congr 1; funext a
-      exact mle_swap (fun u o => bitVal (decide (o + a + 0 = u + 2 ^ 6 * 0))) u o
-    · have hi : mle (fun u => (bitVal (decide (u = 63)) : R)) u = eqTab u 63 := mle_ind u 63 (by rw [hu]; decide)
+      exact mle_swap (fun u o => bitVal (decide (o + a + 0 = u + 2 ^ n * 0))) u o
+    · have hi : mle (fun u => (bitVal (decide (u = (2 ^ n - 1))) : R)) u = eqTab u (2 ^ n - 1) := mle_ind u (2 ^ n - 1) (by rw [hu]; omega)
       simp only [mle_scale, hi, mle_scale_right]
       unfold geF
       rw [ho]
-  have g3 : mle (fun a => mle (fun u => mle (fun o => (bitVal (shiftR o u (a + 2 ^ 6 * 3)) : R)) o) u) am
+  have g3 : mle (fun a => mle (fun u => mle (fun o => (bitVal ((shiftWordR (2 ^ n)) o u (a + 2 ^ n * 3)) : R)) o) u) am
       = add (addF 0 0 u am o) (addF 0 1 u am o) := by
-    rw [pt _ (fun a u o => add (bitVal (decide (u + a + 0 = o + 2 ^ 6 * 0))) (bitVal (decide (u + a + 0 = o + 2 ^ 6 * 1)))) (fun a u o ha hu ho => by
+    rw [pt _ (fun a u o => add (bitVal (decide (u + a + 0 = o + 2 ^ n * 0))) (bitVal (decide (u + a + 0 = o + 2 ^ n * 1)))) (fun a u o ha hu ho => by
         obtain ⟨e1, e2⟩ := d a 3 ha
-        unfold shiftR
+        unfold shiftWordR
         rw [e1, e2, ite_eq_right (by decide), ite_eq_right (by decide), ite_eq_right (by decide)]
-        by_cases h : 64 ≤ u + a
-        · rw [bitVal_of_not (u + a + 0 = o + 2 ^ 6 * 0) (by omega), zero_add]
-          exact bitVal_congr _ _ (by omega)
-        · rw [bitVal_of_not (u + a + 0 = o + 2 ^ 6 * 1) (by omega), add_zero]
-          exact bitVal_congr _ _ (by omega))]
+        by_cases h : (2 ^ n) ≤ u + a
+        · rw [bitVal_of_not (u + a + 0 = o + 2 ^ n * 0) (by omega), zero_add]
+          exact bitVal_congr _ _ (by rcases hn with rfl | rfl <;> omega)
+        · rw [bitVal_of_not (u + a + 0 = o + 2 ^ n * 1) (by omega), add_zero]
+          exact bitVal_congr _ _ (by rcases hn with rfl | rfl <;> omega))]
     simp only [mle_add]
     unfold addF mle3
     rw [hu]
   dsimp only
   rw [g0, g1, g2, g3, addChain_start h2 u am o (by omega) (by omega), addChain_start h2 o am u (by omega) (by omega),
     carryChain_eq h2 o am (by omega), foldl_mul_eqTab, hu]
-  show _ = add (add _ (mul _ (addF 0 1 u am o))) (add _ (mul _ (mul _ (mul one (eqTab u 63)))))
+  show _ = add (add _ (mul _ (addF 0 1 u am o))) (add _ (mul _ (mul _ (mul one (eqTab u (2 ^ n - 1))))))
   field_alg
+
+theorem shiftEval_eq (h2 : Char2 R) (o u h : List R) (ho : o.length = 6) (hu : u.length = 6) (hh : h.length = 8) :
+    tableExt shiftR 6 o (u ++ h) = shiftEval o u h :=
+  shiftBy_eq h2 6 (.inr rfl) o u h ho hu hh
+
+/-- An omitted high bit can only be zero: its contribution is the factor `1 - x`. -/
+theorem mle_low_word (f : Nat → R) (xs : List R) (hx : xs.length = 6)
+    (hz : ∀ i, 32 ≤ i → i < 64 → f i = zero) :
+    mle f xs = mul (sub one (xs.getD 5 zero)) (mle f (xs.take 5)) := by
+  have split : xs = xs.take 5 ++ [xs.getD 5 zero] := by
+    match xs, hx with
+    | [_, _, _, _, _, _], _ => rfl
+  have hl : (xs.take 5).length = 5 := by rw [List.length_take]; omega
+  conv => lhs; rw [split, mle_append, hl, mle_cons_split]
+  change add (mul _ (mle (fun i => f (i + 2 ^ 5 * 0)) (xs.take 5)))
+    (mul _ (mle (fun i => f (i + 2 ^ 5 * 1)) (xs.take 5))) = _
+  rw [mle_congr (v := fun i => f (i + 2 ^ 5 * 1)) (w := fun _ => zero) _ (fun i hi => by
+      rw [hl] at hi; exact hz _ (by omega) (by omega)), mle_const, mul_zero, add_zero]
+  rfl
+
+theorem shiftLow_eq (h2 : Char2 R) (o u h : List R) (ho : o.length = 6) (hu : u.length = 6) (hh : h.length = 7) :
+    tableExt shiftR32 6 o (u ++ h) = shiftLow eqTab o u h := by
+  have lo : (o.take 5).length = 5 := by rw [List.length_take]; omega
+  have lu : (u.take 5).length = 5 := by rw [List.length_take]; omega
+  have e := tableExt_split shiftR32 o u h
+  rw [hu] at e
+  have e' := tableExt_split (shiftWordR (2 ^ 5)) (o.take 5) (u.take 5) h
+  rw [lu] at e'
+  unfold shiftLow
+  rw [e, ← shiftBy_eq h2 5 (.inl rfl) _ _ _ lo lu hh, e', ← mle_scale, ← mle_scale]
+  refine mle_congr _ (fun k _ => ?_)
+  have eo : ∀ x, mle (fun y => (bitVal (shiftR32 y x k) : R)) o =
+      mul (sub one (o.getD 5 zero)) (mle (fun y => bitVal (shiftR32 y x k)) (o.take 5)) :=
+    fun x => mle_low_word _ o ho (fun y hy _ => by simp [shiftR32, hy, bitVal])
+  simp only [eo, mle_scale]
+  congr 1
+  rw [mle_low_word _ u hu]
+  · congr 1
+    refine mle_congr _ (fun x hx => mle_congr _ (fun y hy => ?_))
+    rw [lu] at hx; rw [lo] at hy
+    unfold shiftR32 shiftWordR
+    rw [ite_eq_right (by omega)]
+    change bitVal (if k / 32 = 0 then _ else _) = bitVal (if k / 32 = 0 then _ else _)
+    split <;> simp only [*, and_true, show x < 32 by omega]
+    split <;> try rfl
+    split <;> try rfl
+    exact bitVal_congr _ _ (by omega)
+  · intro x hx _
+    rw [mle_congr (w := fun _ => zero) _ (fun y hy => ?_), mle_const]
+    rw [lo] at hy
+    show bitVal _ = zero
+    have hbad : shiftR32 y x k = false := by
+      unfold shiftR32
+      repeat' first | split | rfl | apply decide_eq_false <;> omega
+    rw [hbad]; rfl
 
 end Ext
 
@@ -665,7 +736,8 @@ theorem eqTab_append : ∀ (xs ys : List R) (k : Nat),
     rw [eqTab_append xs ys, hp, Nat.mod_mul_right_mod, Nat.mod_mul_right_div_self, Nat.div_div_eq_div_mul, mul_assoc]
 
 /-- `Routing::eval` for a store: the 85 triples of a width, an offset and a byte of the store. -/
-def storeEval (o u h : List R) : R :=
+def storeBy {R : Type} [CommRingOps R] (eqTab : List R → Nat → R) (eqPoints : List R → List R → R)
+    (sumTo : (Nat → R) → Nat → R) (o u h : List R) : R :=
   let to := eqTab (o.drop 3)
   let frm := eqTab ((u.drop 3).take 3)
   let source := u.getD 6 zero
@@ -673,6 +745,8 @@ def storeEval (o u h : List R) : R :=
     (sumTo (fun log => mul (eqTab (h.take 2) log) (sumTo (fun a => mul (eqTab (h.drop 2) a)
       (sumTo (fun i => if a + i < 8 then mul (to (a + i)) (add (frm (a + i)) (mul source (add (frm (a + i)) (frm i)))) else zero)
         (2 ^ log))) 8)) 4)
+
+def storeEval (o u h : List R) : R := storeBy eqTab eqPoints sumTo o u h
 
 /-- The store's table, byte by byte. -/
 theorem storeR_bytes (log a ol ob ul uh : Nat) (hl : log < 4) (hol : ol < 8) (hob : ob < 8) (hul : ul < 8) :
@@ -771,7 +845,7 @@ theorem storeEval_eq (h2 : Char2 R) (o u h : List R) (ho : o.length = 6) (hu : u
       = mle (fun a => mle (fun log => mle (fun u => mle (fun o => (bitVal (storeR o u (log + 4 * a)) : R)) o) u) (h.take 2)) (h.drop 2) := by
     conv => lhs; rw [← List.take_append_drop 2 h, mle_append, l5]
   rw [e, eh, ← mle_swap (fun log a => mle (fun u => mle (fun o => (bitVal (storeR o u (log + 4 * a)) : R)) o) u)]
-  unfold storeEval
+  unfold storeEval storeBy
   rw [← sum_eq_mul_eq_mle, l5, ← sumTo_scale]
   refine sumTo_congr _ (fun log hlog => ?_)
   rw [← sum_eq_mul_eq_mle, l6]
@@ -1200,14 +1274,14 @@ variable {R : Type} [LawfulField R]
 def Routing.eval : Routing → List R → List R → List R → R
   | .shift64 => shiftEval
   | .store64 => storeEval
-  | .shift32 => fun o u h => tableExt shiftR32 6 o (u ++ h)
+  | .shift32 => shiftLow eqTab
 
 theorem Routing.eval_eq (h2 : Char2 R) (ρ : Routing) (o u h : List R) (ho : o.length = 6) (hu : u.length = 6 + ρ.sourceVars)
     (hh : h.length = ρ.indexVars) : ρ.eval o u h = tableExt ρ.table (6 + ρ.sourceVars) o (u ++ h) := by
   cases ρ
   · exact (shiftEval_eq h2 o u h ho hu hh).symm
   · exact (storeEval_eq h2 o u h ho hu hh).symm
-  · rfl
+  · exact (shiftLow_eq h2 o u h ho hu hh).symm
 
 variable (C : Router)
 
@@ -2156,10 +2230,139 @@ the amount's field is what refuses the lane. -/
 
 end LaneTeeth
 
+/-! ## 16. The verifier's arithmetic tape
+
+The three circuits specialize the same definitions used by `Routing.eval` to symbolic
+inputs. `template_eq` checks that specialization, including the order and number of slots.
+The emitter shares repeated subexpressions and symbolically replays the result before
+writing it. `validated_eq` transfers that check to any characteristic-two challenge field.
+-/
+
+namespace Tape
+
+inductive Expr where
+  | input (i : Nat)
+  | plus (a b : Expr)
+  | times (a b : Expr)
+  | minus (a b : Expr)
+  deriving DecidableEq
+
+instance : CommRingOps Expr where
+  zero := .input 0
+  one := .input 1
+  add := .plus
+  mul := .times
+  neg a := .minus (.input 0) a
+  sub := .minus
+
+def indicator : List Expr → Nat → Expr
+  | [], _ => one
+  | r :: rs, x => mul (if x % 2 = 1 then r else sub one r) (indicator rs (x / 2))
+
+def equal : List Expr → List Expr → Expr
+  | a :: as, b :: bs => mul (add (mul a b) (mul (sub one a) (sub one b))) (equal as bs)
+  | _, _ => one
+
+def sum (f : Nat → Expr) : Nat → Expr
+  | 0 => zero
+  | n + 1 => add (sum f n) (f n)
+
+/-- Slots 0 and 1 are constants. The next slots hold `o ++ u ++ h`. -/
+def inputCount (ρ : Routing) : Nat := 2 + 6 + (6 + ρ.sourceVars) + ρ.indexVars
+
+def template (ρ : Routing) : Expr :=
+  let inputs (start n : Nat) := (List.range n).map (fun i => Expr.input (start + i))
+  let o := inputs 2 6
+  let u := inputs 8 (6 + ρ.sourceVars)
+  let h := inputs (14 + ρ.sourceVars) ρ.indexVars
+  match ρ with
+  | .shift64 => shiftBy indicator 6 o u h
+  | .shift32 => shiftLow indicator o u h
+  | .store64 => storeBy indicator equal sum o u h
+
+variable {F : Type} [LawfulField F]
+
+def denote (xs : List F) : Expr → F
+  | .input i => xs.getD i zero
+  | .plus a b => add (denote xs a) (denote xs b)
+  | .times a b => mul (denote xs a) (denote xs b)
+  | .minus a b => sub (denote xs a) (denote xs b)
+
+set_option maxRecDepth 4096 in
+set_option maxHeartbeats 2000000 in
+theorem template_eq (h2 : Char2 F) (ρ : Routing) (o u h : List F)
+    (ho : o.length = 6) (hu : u.length = 6 + ρ.sourceVars) (hh : h.length = ρ.indexVars) :
+    denote (zero :: one :: (o ++ u ++ h)) (template ρ) =
+      tableExt ρ.table (6 + ρ.sourceVars) o (u ++ h) := by
+  rw [← Routing.eval_eq h2 ρ o u h ho hu hh]
+  match ρ, o, u, h, ho, hu, hh with
+  | .shift64, [_,_,_,_,_,_], [_,_,_,_,_,_], [_,_,_,_,_,_,_,_], _, _, _ => rfl
+  | .shift32, [_,_,_,_,_,_], [_,_,_,_,_,_], [_,_,_,_,_,_,_], _, _, _ => rfl
+  | .store64, [_,_,_,_,_,_], [_,_,_,_,_,_,_], [_,_,_,_,_], _, _, _ => rfl
+
+def lower : Expr → Expr
+  | .input i => .input i
+  | .times a b => .times (lower a) (lower b)
+  | .plus a b | .minus a b => .plus (lower a) (lower b)
+
+theorem lower_eq (h2 : Char2 F) (xs : List F) (e : Expr) : denote xs (lower e) = denote xs e := by
+  induction e <;> simp [lower, denote, *, sub_char2 h2]
+
+structure Instr where
+  product : Bool
+  lhs : Nat
+  rhs : Nat
+  deriving DecidableEq
+
+def replay {R : Type} [CommRingOps R] : List Instr → List R → R
+  | [], regs => regs.getLastD zero
+  | i :: is, regs =>
+    let op := if i.product then mul else add
+    replay is (regs ++ [op (regs.getD i.lhs zero) (regs.getD i.rhs zero)])
+
+abbrev validated (ρ : Routing) (code : List Instr) : Prop :=
+  replay code ((List.range (inputCount ρ)).map Expr.input) = lower (template ρ)
+
+private theorem getD_denote (xs : List F) (hz : xs.getD 0 zero = zero) (regs : List Expr) (i : Nat) :
+    (regs.map (denote xs)).getD i zero = denote xs (regs.getD i zero) := by
+  simp only [List.getD, List.getElem?_map]
+  cases regs[i]? <;> simp [show denote xs zero = zero from hz]
+
+theorem replay_denote (xs : List F) (hz : xs.getD 0 zero = zero) (code : List Instr) (regs : List Expr) :
+    replay code (regs.map (denote xs)) = denote xs (replay code regs) := by
+  induction code generalizing regs with
+  | nil =>
+    simp only [replay, List.getLastD_eq_getLast?, List.getLast?_map]
+    cases regs.getLast? <;> simp [show denote xs zero = zero from hz]
+  | cons i is ih =>
+    rw [replay, replay, ← ih, List.map_append, List.map_singleton, getD_denote xs hz, getD_denote xs hz]
+    cases he : i.product <;> rfl
+
+private theorem input_slots (xs : List F) :
+    ((List.range xs.length).map Expr.input).map (denote xs) = xs := by
+  apply List.ext_getElem
+  · simp
+  · intro i _ hi
+    simp [denote, List.getD, hi]
+
+theorem validated_eq (h2 : Char2 F) (ρ : Routing) (code : List Instr) (ok : validated ρ code)
+    (o u h : List F) (ho : o.length = 6) (hu : u.length = 6 + ρ.sourceVars) (hh : h.length = ρ.indexVars) :
+    replay code (zero :: one :: (o ++ u ++ h)) = tableExt ρ.table (6 + ρ.sourceVars) o (u ++ h) := by
+  let xs : List F := zero :: one :: (o ++ u ++ h)
+  have len : xs.length = inputCount ρ := by simp [xs, ho, hu, hh, inputCount]; omega
+  have eq := replay_denote xs rfl code ((List.range (inputCount ρ)).map Expr.input)
+  unfold validated at ok
+  rw [ok, lower_eq h2, ← len, input_slots] at eq
+  exact eq.trans (template_eq h2 ρ o u h ho hu hh)
+
+#assert_std_axioms template_eq validated_eq
+
+end Tape
+
 #assert_std_axioms binaryRouter_reduce_complete binaryRouter_reduce_sound
 #assert_std_axioms shift32_routing_exact laneOk_shift32 shiftRouter32_fits shiftRouter64_fits
   storeRouter_fits binaryRouter_sound_shift32
-#assert_std_axioms shiftEval_eq storeEval_eq binaryRouter_sound binaryRouter_complete laneOk_shift laneOk_store
+#assert_std_axioms shiftEval_eq shiftLow_eq storeEval_eq binaryRouter_sound binaryRouter_complete laneOk_shift laneOk_store
   binaryRouter_sound_field binaryRouter_sound_shift binaryRouter_sound_store error_lt sraLane_ok
   tooth_zero_filled_sra_refused tooth_two_shift_sum_refused tooth_store_outside_its_bytes_refused
 

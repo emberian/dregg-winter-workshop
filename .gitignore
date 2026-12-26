@@ -514,6 +514,7 @@ dreggference/web/public/*.wasm
 /dsig-v2/crates/dsig-sheetpan/descriptors/work_base.spg
 /dsig-v2/crates/dsig-sheetpan/descriptors/work.spg
 /dsig-v2/crates/dsig-slab/descriptors/arx_skip.params
+/dsig-v2/crates/dsig-slab/descriptors/binary_router.bin
 /dsig-v2/crates/dsig-slab/descriptors/sha256_compress.arxp
 /dsig-v2/crates/dsig-slab/descriptors/sha256_one_block.slcl
 /dsig-v2/crates/dsig-slab/descriptors/sha256_one_block_packed.slcl

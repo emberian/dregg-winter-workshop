@@ -3710,6 +3710,8 @@ mod tests {
     #[test]
     fn public_selector_prefix_matches_full_sumcheck() {
         let m = 7;
+        // Use the channel's value/selector pair for both the dense and prefix runs.
+        let pair = ChanPart::Pair { w: Ext5::ONE, a: 0, b: 1 };
         let mut rng = XofRng::from_seed([19; 32]);
         let mut values: Vec<_> = (0..1 << m).map(|_| rng.ext5()).collect();
         for rows in [1, 2, 8, 32, 128] {
@@ -3725,7 +3727,9 @@ mod tests {
                     ],
                     prefix,
                     2,
-                    |lo, step, degree, out, work| eval_line(lo, step, degree, |v| v[0] * v[1], out, work),
+                    |lo, step, degree, out, work| {
+                        eval_line(lo, step, degree, |v| pair.eval(v, Ext5::ZERO, &[]), out, work)
+                    },
                     &mut pool,
                     MIN_WHIR_VARS,
                     &mut claims,

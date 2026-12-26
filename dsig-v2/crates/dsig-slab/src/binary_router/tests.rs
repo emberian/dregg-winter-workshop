@@ -61,6 +61,42 @@ fn closed_forms_are_the_tables_extensions() {
     closed_forms::<BinExt>();
 }
 
+#[test]
+fn emitted_programs_reject_bad_framing_and_forward_references() {
+    assert!(read_programs(ROUTER_BYTES).is_some());
+    assert!(read_programs(&ROUTER_BYTES[..ROUTER_BYTES.len() - 1]).is_none());
+    let mut extra = ROUTER_BYTES.to_vec();
+    extra.push(0);
+    assert!(read_programs(&extra).is_none());
+    // The first shift instruction is slot 22 after 0, 1 and the 6 + 6 + 8 inputs.
+    let cases: &[(usize, &[u8])] = &[(0, b"BR02"), (4, &[0; 4]), (4, &[0xff; 4]), (8, &[2]), (9, &[22, 0]), (11, &[22, 0])];
+    for &(start, replacement) in cases {
+        let mut bad = ROUTER_BYTES.to_vec();
+        bad[start..start + replacement.len()].copy_from_slice(replacement);
+        assert!(read_programs(&bad).is_none(), "offset {start}");
+    }
+}
+
+/// Run the same interpreter over 64 parallel copies of F₂, one for each output bit. This
+/// compares every Boolean point of all three programs to the prover's public routing table.
+#[test]
+fn emitted_programs_match_every_boolean_route() {
+    let outputs: [u64; WORD] = std::array::from_fn(|i| (0u64..64).fold(0, |v, o| v | ((o >> i) & 1) << o));
+    let bits = |n: usize, width: usize| (0..width).map(|i| if n >> i & 1 == 1 { u64::MAX } else { 0 }).collect::<Vec<_>>();
+    for routing in [Routing::Shift64, Routing::Shift32, Routing::Store64] {
+        for h in 0..1 << routing.index_vars() {
+            let index = bits(h, routing.index_vars());
+            for u in 0..64 * routing.sources() {
+                let source = bits(u, WORD + routing.source_vars());
+                let got = routing.eval_with(&outputs, &source, &index, [0, u64::MAX], |a, b| a ^ b, |a, b| a & b);
+                let mut words = [0u64; 2];
+                words[u / 64] = 1 << (u % 64);
+                assert_eq!(got, routing.apply(&words, h), "{routing:?} source {u}, index {h}");
+            }
+        }
+    }
+}
+
 /// Lanes of eight words: output 0, sources 1 and 2, amount 3, one-hot fields in word 4.
 const LANE_VARS: usize = 6;
 const ONE_HOT_SHIFT: [Selector; 3] = [Selector::OneHot { at: 256, vars: 3 }, Selector::OneHot { at: 264, vars: 3 }, Selector::OneHot { at: 272, vars: 2 }];
