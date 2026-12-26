@@ -6,7 +6,8 @@ import SolanaLift.Vault.ProgramLife
 /-!
 # What an instruction on an account of claims did
 
-`handled_foot`: whoever sends one, with whatever accounts, each account of the transaction is as it was, but the account of claims, which is still this program's under its name, or is nobody's now, or got its name.
+`handled_foot` identifies the claims account by opcode. Closing it credits the payer.
+Every address distinct from the affected accounts keeps its owner, data and balance.
 So the books of every vault are what they were, and the closed world of the program (`ProgramWorld`) has these instructions among its own.
 
 That no other instruction makes or writes one is `ProgramWorld.claims_are_of_runs`; what one means is `Says`.
@@ -174,9 +175,16 @@ theorem word_same (B : Began g0 g c A L D l) {i j low : Nat} (hi : i < c) (hj : 
     · simp only [span] at x; omega
     · simp only [span] at x; omega
 
-/-- **Every other account is as it was.** -/
-theorem other_left (B : Began g0 g c A L D l) (W : Whole g D l) {i j low : Nat} (hi : i < c) (hj : j < c) (hl : low ≤ 8) (ne : A i ≠ A j) (K : Keeps (wrote_ (A j) (L j) low) g g') (S : Runtime) (I V k : Dg) :
-    Did S Tx I V k ⟨g, A i⟩ ⟨g', A i⟩ := by
+/-- The owner, length, every data byte and the balance are unchanged. -/
+def Unchanged (g g' : GuestMem) (a : Nat) : Prop :=
+  (Acc.mk g a).Like ⟨g', a⟩ ∧ wd g' (a + aLamports) = wd g (a + aLamports)
+
+/-- An alias of a modified account is allowed to reflect that modification. -/
+def ExceptAt (g g' : GuestMem) (c : Nat) (A : Nat → Nat) (ks : List Nat) : Prop :=
+  ∀ i, i < c → (∀ j ∈ ks, A i ≠ A j) → Unchanged g g' (A i)
+
+theorem other_same (B : Began g0 g c A L D l) {i j low : Nat} (hi : i < c) (hj : j < c) (hl : low ≤ 8)
+    (ne : A i ≠ A j) (K : Keeps (wrote_ (A j) (L j) low) g g') : Unchanged g g' (A i) := by
   have hh : heap = 12884901888 := rfl
   have i0 : input = 17179869184 := rfl
   have da : aData = 88 := rfl
@@ -191,9 +199,44 @@ theorem other_left (B : Began g0 g c A L D l) (W : Whole g D l) {i j low : Nat} 
   have off_ : ∀ {a n : Nat}, A i ≤ a → a + n ≤ A i + aData + L i → Off (wrote_ (A j) (L j) low) a n := fun h1 h2 x hx => by
     simp only [wrote_, List.mem_cons, List.not_mem_nil, or_false] at hx
     rcases hx with rfl | rfl | rfl <;> dsimp only <;> omega
-  refine .left (like_of K B.flat (by rw [ln]; omega) (off_ (by omega) (by omega)) (off_ (by omega) (by rw [ln]; omega))) fun _ => ?_
+  exact ⟨like_of K B.flat (by rw [ln]; omega) (off_ (by omega) (by omega)) (off_ (by omega) (by rw [ln]; omega)),
+    word_same B hi hj K (by omega) hl⟩
+
+/-- Project the unchanged account to the footprint used by the vault. -/
+theorem other_left (B : Began g0 g c A L D l) (W : Whole g D l) {i j low : Nat} (hi : i < c) (hj : j < c) (hl : low ≤ 8) (ne : A i ≠ A j) (K : Keeps (wrote_ (A j) (L j) low) g g') (S : Runtime) (I V k : Dg) :
+    Did S Tx I V k ⟨g, A i⟩ ⟨g', A i⟩ := by
+  obtain ⟨same, money⟩ := other_same B hi hj hl ne K
   obtain ⟨x, hx⟩ := W.there B hi (o := aLamports) (by decide)
-  exact ⟨x, x, hx, (word_same B hi hj K (by omega) hl).trans hx, Nat.le_refl _⟩
+  exact .left same fun _ => ⟨x, x, hx, money.trans hx, Nat.le_refl _⟩
+
+/-- Outside the regions of a symbolic trace, even the balance is preserved. -/
+theorem swept_frame (B : Began g0 g c A L D l) {ks : List Nat} (lt : ∀ i ∈ ks, i < c)
+    (q : SameOf ks A who) {o : Trail} (H : Holds ε (regionsOf ks who) o.at_.sym g') (e0 : ε.g0 = g)
+    (eb : ε.base = baseOf A D l) (ex : ε.ext = extOf L) {spec : Nat → Trail → Bool}
+    (says : loose ks who spec o = true) : ExceptAt g g' c A ks := by
+  intro i hi ne
+  have few := B.walked.few
+  simp only [loose, Bool.and_eq_true] at says
+  have hh := says.1.2
+  refine ⟨?_, beside_lam B H e0 hi (fun r hr => ?_) hh⟩
+  · rcases accounts_after B lt q H e0 eb ex (spec := fun _ => true) (by simp) hh i hi with same | ⟨j, hj, -, eq, -⟩
+    · exact same
+    · exact absurd eq (ne j hj)
+  · rw [eb, ex]
+    have sm := B.small hi
+    have h0 : heap + 32768 ≤ input := by decide
+    rcases mem_regionsOf.1 hr with rfl | rfl | rfl | ⟨j, hj, -, rfl⟩
+    · left; show heap + 32768 ≤ A i; omega
+    · right; show _ ≤ D; omega
+    · right; show _ ≤ D + l; omega
+    · have cj := lt j hj
+      have rd : rData = 33 := rfl
+      have rp : rProg = 34 := rfl
+      rw [base_acct (by omega), show extOf L (j + 1) = span (L j) by unfold extOf; rw [ite_eq_right (by omega)]; rfl]
+      rcases B.walked.walk.apart i j hi cj with x | x | x
+      · exact absurd x.1 (ne j hj)
+      · right; simp only [span] at x; omega
+      · left; exact x
 
 theorem own_same (B : Began g0 g c A L D l) {j low : Nat} (hj : j < c) (hl : low ≤ 8) (K : Keeps (wrote_ (A j) (L j) low) g g') {I : Dg} (h : (Acc.mk g (A j)).own I) : (Acc.mk g' (A j)).own I := by
   obtain ⟨y, a, b⟩ := h
@@ -225,9 +268,16 @@ theorem tag_owned {low : Nat} (P : Placed C len headLen) (K : Known_ known C len
 
 theorem opened_runs : sweepsOf [0, 1] (fun _ => []) opened 400 (fun who o => sets (who 1 + 1) o && named (who 1 + 1) Settle.claimsTag o) = true := by decide +kernel
 
+/-- At an ordinary claims operation the claims account is at slot 1. -/
+def Retained (g g' : GuestMem) (c : Nat) (A : Nat → Nat) (I : Dg) : Prop :=
+  1 < c ∧ (Acc.mk g (A 1)).own I ∧ (Acc.mk g (A 1)).w 0 = some Settle.claimsTag ∧
+  (Acc.mk g' (A 1)).own I ∧ (Acc.mk g' (A 1)).w 0 = some Settle.claimsTag ∧
+  ExceptAt g g' c A [1]
+
 /-- One that begins with `opened`, and after that writes where it may. -/
 theorem body_foot (by_ : ByClaims g) (T : Tidy' S) (Y : SystemDoes S) (B : Began g0 g c A L D l) (W : Whole g D l) {b : Stm} (hb : b.safe known headLen 8 fine = true) {n : Nat}
-    (r : (Stm.seq opened b).eval S statements (n + 1) 1 g = .ok g') : TagSame g g' ∧ FootAny Tx g g' c A D l := by
+    (r : (Stm.seq opened b).eval S statements (n + 1) 1 g = .ok g') :
+    (TagSame g g' ∧ FootAny Tx g g' c A D l) ∧ Retained g g' c A (progOf g D l) := by
   obtain ⟨m, r1, r2⟩ := Res.bind_ok r
   have two : 2 ≤ c := at_least (N := 2) B (by decide) rfl r1
   have lt : ∀ i ∈ [0, 1], i < c := by intro i hi; simp only [List.mem_cons, List.not_mem_nil, or_false] at hi; omega
@@ -238,24 +288,67 @@ theorem body_foot (by_ : ByClaims g) (T : Tidy' S) (Y : SystemDoes S) (B : Began
   obtain ⟨own, tg⟩ := named_ok W B H e0 eb p.lt says.2
   obtain ⟨K, P, ts, k⟩ := found_ B W H (mem_regionsOf.2 (.inl rfl)) e0 eb p says.1
   obtain ⟨-, k'⟩ := safe_ok T parts_safe.1 P (calls_fine parts_safe.2 P) (n + 1) 1 b hb K r2
-  refine ⟨fun x hx => ?_, named_foot by_ B W p.lt own tg (wrote_in k k')⟩
-  exact tag_owned P K k' (ts x hx)
+  have frame := wrote_in k k'
+  refine ⟨⟨fun x hx => tag_owned P K k' (ts x hx), named_foot by_ B W p.lt own tg frame⟩,
+    two, ?_, ?_, ?_, ?_, ?_⟩
+  · rwa [f3]
+  · rwa [f3]
+  · rw [f3]; exact own_same B p.lt (Nat.le_refl _) frame own
+  · rw [f3]; exact (word_same B p.lt p.lt frame (o := aData + 0) (by omega) (Nat.le_refl _)).trans tg
+  · intro i hi ne
+    exact other_same B hi p.lt (Nat.le_refl _) (by rw [← f3]; exact ne 1 (by decide)) frame
 
 /-! ### It is closed -/
 
 def closes_ (r : Nat) (o : Trail) : Bool := named r Settle.claimsTag o && gone_ r o
-theorem close_runs : sweepsOf [0, 1] (fun _ => []) close_ 4000 (fun who o => loose [0, 1] who closes_ o) = true := by decide +kernel
+def closeEffects (who : Nat → Nat) (o : Trail) : Bool :=
+  loose [0, 1] who closes_ o && who 0 == 0 && who 1 == 1 && closes_ 2 o &&
+  Sym.look .b8 2 aLamports o.at_.sym.cells = some (.lit 0) &&
+  Sym.look .b8 2 aLen o.at_.sym.cells = some (.lit 0) &&
+  Sym.look .b8 1 aLamports o.at_.sym.cells = some (.bin .add (.old .b8 1 aLamports) (.old .b8 2 aLamports)) &&
+  rises 1 o.at_.sym.facts (.bin .add (.old .b8 1 aLamports) (.old .b8 2 aLamports))
+
+theorem close_runs : sweepsOf [0, 1] (fun _ => []) close_ 4000 closeEffects = true := by decide +kernel
+
+/-- The payer receives the entire balance of the closed account. -/
+def Closed (g g' : GuestMem) (c : Nat) (A : Nat → Nat) (I : Dg) : Prop :=
+  1 < c ∧ A 0 ≠ A 1 ∧ (Acc.mk g (A 1)).own I ∧ (Acc.mk g (A 1)).w 0 = some Settle.claimsTag ∧
+  (Acc.mk g' (A 1)).nobodys ∧ wd g' (A 1 + aLen) = some 0 ∧ wd g' (A 1 + aLamports) = some 0 ∧
+  (∃ a b v : UInt64, wd g (A 0 + aLamports) = some a ∧ wd g (A 1 + aLamports) = some b ∧
+    wd g' (A 0 + aLamports) = some v ∧ v.toNat = a.toNat + b.toNat) ∧
+  ExceptAt g g' c A [0, 1]
 
 theorem close_foot (by_ : ByClaims g) (T : Tidy' S) (Y : SystemDoes S) (B : Began g0 g c A L D l) (W : Whole g D l) {n : Nat} (r : close_.eval S statements (n + 1) 1 g = .ok g') :
-    TagSame g g' ∧ FootAny Tx g g' c A D l := by
+    (TagSame g g' ∧ FootAny Tx g g' c A D l) ∧ Closed g g' c A (progOf g D l) := by
   have two : 2 ≤ c := by obtain ⟨m, r1, -⟩ := Res.bind_ok r; exact at_least (N := 2) B (by decide) rfl r1
   have lt : ∀ i ∈ [0, 1], i < c := by intro i hi; simp only [List.mem_cons, List.not_mem_nil, or_false] at hi; omega
   obtain ⟨who, o, ε, q, says, eb, ex, e0, H, -, -⟩ := sweepsOf_ok T Y B (by decide) lt close_runs r
-  refine ⟨loose_tag H e0 says, foot_any B W lt q H e0 eb ex says fun j hj wj s S' V => ?_⟩
-  simp only [closes_, Bool.and_eq_true] at s
-  have p := placeIn (who := who) B e0 eb (lt j hj) hj wj
-  obtain ⟨own, tg⟩ := named_ok W B H e0 eb p.lt s.1
-  exact .claims by_ own (.inr tg) (.inl (gone_ok W B H e0 eb p.lt p.there s.2))
+  simp only [closeEffects, Bool.and_eq_true, beq_iff_eq, decide_eq_true_eq] at says
+  obtain ⟨⟨⟨⟨⟨⟨⟨loose', w0⟩, w1⟩, closed⟩, zero⟩, len⟩, paid⟩, rose⟩ := says
+  have p := placeIn (who := who) (Ks := [0, 1]) B e0 eb (lt 1 (by decide)) (by decide) w1
+  have payer := placeIn (who := who) (Ks := [0, 1]) B e0 eb (lt 0 (by decide)) (by decide) w0
+  simp only [closes_, Bool.and_eq_true] at closed
+  obtain ⟨named', gone⟩ := closed
+  obtain ⟨own, tag'⟩ := named_ok W B H e0 eb p.lt named'
+  refine ⟨⟨loose_tag H e0 loose', foot_any B W lt q H e0 eb ex loose' ?_⟩, two,
+    q.apart 0 (by decide) 1 (by decide) w0 w1 (by decide), own, tag', gone_ok W B H e0 eb p.lt p.there gone,
+    p.word W B H (o := aLen) (by decide) len, p.word W B H (o := aLamports) (by decide) zero,
+    ⟨_, _, _, payer.old W B (o := aLamports) (by decide), p.old W B (o := aLamports) (by decide),
+      payer.word W B H (o := aLamports) (by decide) paid, ?_⟩,
+    swept_frame B lt q H e0 eb ex loose'⟩
+  · intro j hj wj s S' V
+    simp only [closes_, Bool.and_eq_true] at s
+    have z := placeIn (who := who) B e0 eb (lt j hj) hj wj
+    obtain ⟨owned, tag1⟩ := named_ok W B H e0 eb z.lt s.1
+    exact .claims by_ owned (.inr tag1) (.inl (gone_ok W B H e0 eb z.lt z.there s.2))
+  · have more := rises_more H rose
+    let a := (V.old .b8 1 aLamports).val ε
+    let b := (V.old .b8 2 aLamports).val ε
+    change a.toNat ≤ (a + b).toNat at more
+    change (a + b).toNat = a.toNat + b.toNat
+    rw [UInt64.toNat_add] at more ⊢
+    have := a.toNat_lt; have := b.toNat_lt
+    omega
 
 /-! ### It is opened -/
 
@@ -263,8 +356,14 @@ theorem close_foot (by_ : ByClaims g) (T : Tidy' S) (Y : SystemDoes S) (B : Bega
 def unnamed (r : Nat) (o : Trail) : Bool := ([⟨.eq, .old .b8 r (aData + 0), .lit 0, true⟩] : List Fact) ∈ o.at_.sym.facts
 theorem open_runs : sweepsOf [0, 2] (fun _ => []) openStart 400 (fun who o => sets (who 2 + 1) o && ours (who 2 + 1) o && unnamed (who 2 + 1) o) = true := by decide +kernel
 
+def Opened (g g' : GuestMem) (c : Nat) (A : Nat → Nat) (I : Dg) : Prop :=
+  2 < c ∧ (Acc.mk g (A 2)).own I ∧ (Acc.mk g (A 2)).w 0 = some 0 ∧
+  (Acc.mk g' (A 2)).own I ∧ (Acc.mk g' (A 2)).w 0 = some Settle.claimsTag ∧
+  ExceptAt g g' c A [2]
+
 /-- **An account of the program whose data begins with zero gets the name of one of claims**, and every other is as it was. -/
-theorem open_foot (by_ : ByClaims g) (T : Tidy' S) (Y : SystemDoes S) (B : Began g0 g c A L D l) (W : Whole g D l) {n : Nat} (r : open_.eval S statements (n + 1) 1 g = .ok g') : TagSame g g' ∧ FootAny Tx g g' c A D l := by
+theorem open_foot (by_ : ByClaims g) (T : Tidy' S) (Y : SystemDoes S) (B : Began g0 g c A L D l) (W : Whole g D l) {n : Nat} (r : open_.eval S statements (n + 1) 1 g = .ok g') :
+    (TagSame g g' ∧ FootAny Tx g g' c A D l) ∧ Opened g g' c A (progOf g D l) := by
   obtain ⟨m2, r12, r3⟩ := Res.bind_ok r
   obtain ⟨m1, r1, r2⟩ := Res.bind_ok r12
   have three : 3 ≤ c := at_least (N := 3) B (by decide) rfl r1
@@ -305,16 +404,31 @@ theorem open_foot (by_ : ByClaims g) (T : Tidy' S) (Y : SystemDoes S) (B : Began
   have k3 : Keeps (owns (A (who 2)) (L (who 2)) 0) m2 g' := k3.widen fun x hx => ⟨(A (who 2) + aData + 0, L (who 2) - 0), by simp [owns], by
     cases List.mem_singleton.1 hx; have : hw 0 = 88 := rfl; simp only [size]; omega⟩
   have K := wrote_in k1 (k2.trans k3)
-  refine ⟨fun x hx => tag_owned P K1 (k2.trans k3) (ts x hx), fun S V i hi => ?_⟩
-  by_cases e : A i = A (who 2)
-  · rw [e]
-    exact .claims by_ own (.inl zero) (.inr ⟨own_same B p.lt (Nat.zero_le _) K own, tag_is ▸ tg⟩)
-  · exact other_left B W hi p.lt (Nat.zero_le _) e K S _ V _
+  have kept := own_same B p.lt (Nat.zero_le _) K own
+  have tagged : (Acc.mk g' (A (who 2))).w 0 = some Settle.claimsTag := tag_is ▸ tg
+  refine ⟨⟨fun x hx => tag_owned P K1 (k2.trans k3) (ts x hx), ?_⟩, three, ?_, ?_, ?_, ?_, ?_⟩
+  · intro S V i hi
+    by_cases e : A i = A (who 2)
+    · rw [e]
+      exact .claims by_ own (.inl zero) (.inr ⟨kept, tagged⟩)
+    · exact other_left B W hi p.lt (Nat.zero_le _) e K S _ V _
+  · rwa [f3]
+  · rwa [f3]
+  · rwa [f3]
+  · rwa [f3]
+  · intro i hi ne
+    exact other_same B hi p.lt (Nat.zero_le _) (by rw [← f3]; exact ne 2 (by decide)) K
 
-/-- **What every instruction on an account of claims does**: whatever is sent, each account of the transaction is as it was, but for the one of claims, which is this program's still under its name, or was closed,
-or got its name. -/
+def ClaimsEffect (op : Nat) (g g' : GuestMem) (c : Nat) (A : Nat → Nat) (I : Dg) : Prop :=
+  if op = 51 then Opened g g' c A I
+  else if op = 58 then Closed g g' c A I
+  else Retained g g' c A I
+
+/-- OPEN names slot 2, CLOSE refunds slot 0 from slot 1, and all other instructions
+retain the claims record at slot 1. Addresses outside each footprint are unchanged. -/
 theorem handled_foot (T : Tidy' S) (Y : SystemDoes S) (B : Began g0 g c A L D l) (W : Whole g D l) {x : Nat × Stm} (hx : x ∈ handled) (at_x : wd g tagAt = some (.ofNat x.1)) {n : Nat}
-    (r : x.2.eval S statements (n + 1) 1 g = .ok g') : TagSame g g' ∧ FootAny Tx g g' c A D l := by
+    (r : x.2.eval S statements (n + 1) 1 g = .ok g') :
+    (TagSame g g' ∧ FootAny Tx g g' c A D l) ∧ ClaimsEffect x.1 g g' c A (progOf g D l) := by
   have by_ : ByClaims g := ⟨x, hx, at_x⟩
   by_cases h1 : x.1 = 51
   · obtain rfl : x = (51, open_) := (by decide +kernel : ∀ y ∈ handled, y.1 = 51 → y = (51, open_)) x hx h1
@@ -322,6 +436,7 @@ theorem handled_foot (T : Tidy' S) (Y : SystemDoes S) (B : Began g0 g c A L D l)
   by_cases h2 : x.1 = 58
   · obtain rfl : x = (58, close_) := (by decide +kernel : ∀ y ∈ handled, y.1 = 58 → y = (58, close_)) x hx h2
     exact close_foot by_ T Y B W r
+  rw [ClaimsEffect, ite_eq_right h1, ite_eq_right h2]
   have safe := List.all_eq_true.mp bodies_safe x (List.mem_filter.2 ⟨hx, by simp [h1, h2]⟩)
   obtain ⟨op, s⟩ := x
   dsimp only at safe r
@@ -344,15 +459,50 @@ def programJ (who : Nat → Nat) : List Join :=
   program.loops.map fun s => { stm := s, outs := [heapAt lanes 520, heapAt yFrom 16, heapAt yLeft 8, heapAt yX 8, ⟨who 2 + 1, hw rcDone, some 64⟩] }
 /-- It was made, under the name of a record; or was one, and still is. -/
 def recorded (r : Nat) (o : Trail) : Bool := (strange r o && Sym.look .b8 r (aData + 0) o.at_.sym.cells = some (.lit recordTag)) || (named r recordTag o && headKept r o)
-theorem program_runs : sweepsOf [0, 2] programJ program 6000 (fun who o => loose [0, 2] who recorded o) = true := by decide +kernel
+def recordedWithPayer (who : Nat → Nat) (o : Trail) : Bool :=
+  (strange (who 2 + 1) o && Sym.look .b8 (who 2 + 1) (aData + 0) o.at_.sym.cells = some (.lit recordTag)) ||
+  (named (who 2 + 1) recordTag o && headKept (who 2 + 1) o && lamKept (who 0 + 1) o)
+
+theorem program_runs : sweepsOf [0, 2] programJ program 6000 (fun who o =>
+    loose [0, 2] who recorded o && recordedWithPayer who o) = true := by decide +kernel
 
 theorem record_name : recordTag ∈ 0 :: otherNames ++ strangeNames ∧ recordTag ≠ vaultTag_ ∧ recordTag ≠ Settle.checkTag := by decide +kernel
 
-/-- **What `CLAIMS_PROGRAM` does**: the record of the sealed program is made, or goes on under its name, and every other account is as it was. -/
-theorem program_foot (T : Tidy' S) (Y : SystemDoes S) (B : Began g0 g c A L D l) (W : Whole g D l) {n : Nat} (r : program.eval S statements (n + 1) 1 g = .ok g') : TagSame g g' ∧ FootAny Tx g g' c A D l := by
+/-- Either the record was made from a system account or its previous name was
+retained. Slot 0 may fund creation. Every other distinct account is unchanged. -/
+def ProgramRecord (g g' : GuestMem) (c : Nat) (A : Nat → Nat) (I : Dg) : Prop :=
+  c = 4 ∧ (Acc.mk g' (A 2)).own I ∧ (Acc.mk g' (A 2)).w 0 = some recordTag ∧
+  ((Acc.mk g (A 2)).nobodys ∨ ((Acc.mk g (A 2)).own I ∧ (Acc.mk g (A 2)).w 0 = some recordTag ∧
+    wd g' (A 0 + aLamports) = wd g (A 0 + aLamports))) ∧
+  ExceptAt g g' c A [0, 2]
+
+/-- CLAIMS_PROGRAM creates or retains the sealed program record. -/
+theorem program_foot (T : Tidy' S) (Y : SystemDoes S) (B : Began g0 g c A L D l) (W : Whole g D l) {n : Nat} (r : program.eval S statements (n + 1) 1 g = .ok g') :
+    (TagSame g g' ∧ FootAny Tx g g' c A D l) ∧ ProgramRecord g g' c A (progOf g D l) := by
   have lt : ∀ i ∈ [0, 2], i < c := by rw [count_is (N := 4) (by decide +kernel) B r]; decide
   obtain ⟨who, o, ε, q, says, eb, ex, e0, H, -, evs⟩ := sweepsOf_ok T Y B (by decide) lt program_runs r
-  refine ⟨loose_tag H e0 says, foot_any B W lt q H e0 eb ex says fun j hj wj s S' V => ?_⟩
+  rw [Bool.and_eq_true] at says
+  obtain ⟨loose', recd⟩ := says
+  have record : ProgramRecord g g' c A (progOf g D l) := by
+    obtain ⟨f1, f2, f3⟩ := q.first 2 (by decide)
+    have p := placeIn (who := who) B e0 eb (lt _ f1) f1 f2
+    have frame := swept_frame B lt q H e0 eb ex loose'
+    unfold ProgramRecord
+    rw [f3]
+    simp only [recordedWithPayer, Bool.or_eq_true, Bool.and_eq_true, decide_eq_true_eq, lamKept] at recd
+    rcases recd with ⟨m, t⟩ | ⟨⟨a, k⟩, money⟩
+    · obtain ⟨no, own, -⟩ := strange_ok W B H p (mem_regionsOf.2 (.inr (.inr (.inl rfl)))) evs m
+      exact ⟨count_is (N := 4) (by decide +kernel) B r, own, p.word W B H (o := aData + 0) (by decide) t, .inl no, frame⟩
+    · obtain ⟨own, tag'⟩ := named_ok W B H e0 eb p.lt a
+      obtain ⟨kept, tagged⟩ := headKept_ok W B H p k own tag'
+      obtain ⟨g1, g2, g3⟩ := q.first 0 (by decide)
+      have payer := placeIn (who := who) B e0 eb (lt _ g1) g1 g2
+      have balance : wd g' (A 0 + aLamports) = wd g (A 0 + aLamports) := by
+        rw [g3]
+        exact payer.same W B H (o := aLamports) (by decide) money
+      exact ⟨count_is (N := 4) (by decide +kernel) B r, kept, tagged, .inr ⟨own, tag', balance⟩, frame⟩
+  refine ⟨⟨loose_tag H e0 loose', foot_any B W lt q H e0 eb ex loose' ?_⟩, record⟩
+  intro j hj wj s S' V
   have p := placeIn (who := who) B e0 eb (lt j hj) hj wj
   have name : AtName S' (progOf g D l) V (keyOf_ g A j) recordTag := .other record_name.1 record_name.2.1
   simp only [recorded, Bool.or_eq_true, Bool.and_eq_true, decide_eq_true_eq] at s
@@ -363,6 +513,12 @@ theorem program_foot (T : Tidy' S) (Y : SystemDoes S) (B : Began g0 g c A L D l)
     obtain ⟨own', tag'⟩ := headKept_ok W B H p k own tag
     exact .kept recordTag own tag name (fun e => absurd e record_name.2.2) (.inr ⟨own', tag', fun e => absurd e record_name.2.1, unkind record_name.1⟩)
 
+/-- A different word at the record address cannot represent a successful OPEN. -/
+#tooth tooth_open_wrong_tag : ∀ {I : Dg} {u : UInt64}, u ≠ Settle.claimsTag →
+    (Acc.mk g' (A 2)).w 0 = some u → ¬ Opened g g' c A I := by
+  rintro I u bad read ⟨_, _, _, _, tag', -⟩
+  exact bad (Option.some.inj (read.symm.trans tag'))
+
 end
-#assert_std_axioms handled_foot program_foot
+#assert_std_axioms other_same swept_frame body_foot close_foot open_foot handled_foot program_foot tooth_open_wrong_tag
 end SolanaLift.Shown

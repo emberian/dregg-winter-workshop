@@ -731,8 +731,8 @@ theorem ran_feet {out : Assembled} (b : build = .ok out) (names : Names S₀ I V
   · exact .inr (plain_ (check_close_foot T Y B W0 (by rw [eI]; exact nz) r))
   · exact .inr (plain_ (take_foot T Y B W0 r (ck.taken T B r)))
   · exact .inr (plain_ (back_foot T Y B W0 (by rw [eI]; exact nz) r))
-  · exact .inr (plain_ (Shown.program_foot T Y B W0 r))
-  · exact .inr (plain_ (Shown.handled_foot T Y B W0 ck' (by rw [at_val] at t; exact t) r))
+  · exact .inr (plain_ (Shown.program_foot T Y B W0 r).1)
+  · exact .inr (plain_ (Shown.handled_foot T Y B W0 ck' (by rw [at_val] at t; exact t) r).1)
 
 /-- **One run**: every vault's books are right after it, or it met a clash. -/
 theorem ran_stands {out : Assembled} (b : build = .ok out) (names : Names S₀ I Vs) (hd : Handled Tx K Q N) (ck : Checked_ Tx) {rs : List Past_} {h : SyscallHandler} {vm v : VmState} {k : Nat}
@@ -943,8 +943,9 @@ theorem the_closed_world_stands {out : Assembled} (b : build = .ok out) (names :
 def blank : GuestMem := ⟨⟨0, .empty, false⟩, ⟨0x200000000, .empty, true⟩, ⟨0x300000000, .empty, true⟩, ⟨0x400000000, .empty, true⟩, #[]⟩
 theorem blank_flat : Flat blank := ⟨rfl, rfl, rfl, rfl, rfl, by decide, by decide, by decide, by decide, rfl, rfl, rfl⟩
 
-/-- **The first day is a life**: no account of the program, and none at an address of its records. What is asked of that day can be met. -/
-theorem first_day (nz : I ≠ Dg.zero) (out : Assembled) : ∃ (S₀ : Runtime) (W : World), Names S₀ I (fun _ => True) ∧ Life S₀ K Q I (fun _ => True) out [] 0 W := by
+/-- Consistency for an unreadable world with no derived addresses.
+The operational `first_day` in `Vault.Witness` provides accounts and addresses. -/
+theorem empty_world_consistent (nz : I ≠ Dg.zero) (out : Assembled) : ∃ (S₀ : Runtime) (W : World), Names S₀ I (fun _ => True) ∧ Life S₀ K Q I (fun _ => True) out [] 0 W := by
   have none_ : ∀ {V : Dg} {t : Kind} {n : Nat} {x : Dg}, ¬ At (fun _ _ _ => none) I V t n x := fun ⟨_, h⟩ => by
     obtain ⟨_, _, _, _, _, _, _, h, _⟩ := h
     cases h
@@ -957,5 +958,5 @@ theorem first_day (nz : I ≠ Dg.zero) (out : Assembled) : ∃ (S₀ : Runtime) 
   cases there
 
 end
-#assert_std_axioms claims_are_of_runs first_day the_program_is_the_models every_vault_is_solvent the_closed_world the_closed_world_stands
+#assert_std_axioms claims_are_of_runs empty_world_consistent the_program_is_the_models every_vault_is_solvent the_closed_world the_closed_world_stands
 end SolanaLift.Vault

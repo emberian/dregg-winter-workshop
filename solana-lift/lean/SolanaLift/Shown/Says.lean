@@ -519,18 +519,48 @@ theorem proved_says (T : Tidy' S) (Y : SystemDoes S) (B : Began g0 g c A L D l) 
 /-- **A run of `CLAIMS_PROVED` establishes what `L1Claims.Call.finds` finds.** For whatever `N` L1 computes, if `N.proves` holds of a key and a digest wherever there is such a proof, the call finds the
 claim of a leg, and the account's digest is the chain with that claim: the next step of `established`. -/
 theorem proved_finds (T : Tidy' S) (Y : SystemDoes S) (B : Began g0 g c A L D l) (W : Whole g D l) {M : Type} {N : Native M} (has : ∀ a vk d', ProofOf g (progOf g D l) a vk d' → N.proves vk d' = true)
-    (r : proved.eval S statements (n + 1) 1 g = .ok g') : ∃ (call : Call M) (found_ : Discharge (Seen M)), call.finds turbo N (at4 g (A 1 + hw hInst)) = some found_ ∧
-      established turbo N (at4 g (A 1 + hw hInst)) (at4 g (A 1 + hw hClaims)) [call] = some (at4 g' (A 1 + hw hClaims)) := by
-  obtain ⟨-, -, -, -, d0, am, d1, vn, vs, k0, -, -, -, -, -, P, out, -⟩ := proved_says T Y B W r
+    (r : proved.eval S statements (n + 1) 1 g = .ok g') :
+    c = 3 ∧ l = 201 ∧ (Acc.mk g (A 1)).own (progOf g D l) ∧ (Acc.mk g (A 1)).w 0 = some Settle.claimsTag ∧
+    ∃ d0 am d1 vn vs k0 : UInt64,
+      wd g (D + 97) = some d0 ∧ wd g (D + 105) = some am ∧ wd g (D + 113) = some d1 ∧
+      wd g (D + 185) = some vn ∧ wd g (D + 193) = some vs ∧
+      wd g (A 1 + hw hCount) = some k0 ∧ wd g' (A 1 + hw hCount) = some (k0 + 1) ∧
+      let tx := at4 g (D + 1)
+      let key := at4 g (D + 33)
+      let com := at4 g (D + 65)
+      let before := at4 g (D + 121)
+      let vk := at4 g (D + 153)
+      let inst := at4 g (A 1 + hw hInst)
+      let call : Call M := .provenLeg tx key com d0.toBitVec am.toBitVec d1.toBitVec before vk vn.toBitVec vs.toBitVec
+      ProofOf g (progOf g D l) (A 2) vk (chain turbo (legOf tx key com d0.toBitVec am.toBitVec d1.toBitVec before vk inst vn.toBitVec vs.toBitVec)) ∧
+      call.finds turbo N inst = some (.leg tx key com d0.toBitVec am.toBitVec d1.toBitVec before vk vn.toBitVec vs.toBitVec .proof) ∧
+      established turbo N inst (at4 g (A 1 + hw hClaims)) [call] = some (at4 g' (A 1 + hw hClaims)) := by
+  obtain ⟨hc, hl, own, tagC, d0, am, d1, vn, vs, k0, h0, ha, h1, hn, hs, P, out, cnt, cnt'⟩ := proved_says T Y B W r
   have ok := has _ _ _ P
   have f : (Call.provenLeg (M := M) (at4 g (D + 1)) (at4 g (D + 33)) (at4 g (D + 65)) d0.toBitVec am.toBitVec d1.toBitVec (at4 g (D + 121)) (at4 g (D + 153)) vn.toBitVec vs.toBitVec).finds turbo N (at4 g (A 1 + hw hInst)) =
       some (.leg _ _ _ _ _ _ _ _ _ _ .proof) := ite_eq_left ok
-  refine ⟨_, _, f, ?_⟩
+  refine ⟨hc, hl, own, tagC, d0, am, d1, vn, vs, k0, h0, ha, h1, hn, hs, cnt, cnt', P, f, ?_⟩
   simp only [established, f, Option.bind_eq_bind, Option.bind_some]
   rw [out]; rfl
 
+/-- The nonce decoded by a proof call cannot be replaced in the discharge. -/
+#tooth tooth_proven_leg_nonce :
+    ∀ {M : Type} {N : Native M} {tx key com before vk inst : Dg} {d0 am d1 nonce slot forged : Word},
+    forged ≠ nonce →
+    (Call.provenLeg tx key com d0 am d1 before vk nonce slot).finds turbo N inst ≠
+      some (.leg tx key com d0 am d1 before vk forged slot .proof) := by
+  intro M N tx key com before vk inst d0 am d1 nonce slot forged ne
+  change (if N.proves vk (chain turbo (legOf tx key com d0 am d1 before vk inst nonce slot)) = true then
+      some (Discharge.leg tx key com d0 am d1 before vk nonce slot (Seen.proof (M := M))) else none) ≠ _
+  split
+  · intro h
+    cases h
+    exact ne rfl
+  · intro h
+    cases h
+
 end
 
 end
-#assert_std_axioms leg_blocks named_one held_ok proved_says proved_finds
+#assert_std_axioms leg_blocks named_one held_ok proved_says proved_finds tooth_proven_leg_nonce
 end SolanaLift.Shown
