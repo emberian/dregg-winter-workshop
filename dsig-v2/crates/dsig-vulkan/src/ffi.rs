@@ -70,6 +70,7 @@ const VK_STRUCTURE_TYPE_FENCE_CREATE_INFO: u32 = 8;
 const VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO: u32 = 11;
 const VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO: u32 = 12;
 const VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO: u32 = 16;
+const VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO: u32 = 17;
 const VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO: u32 = 18;
 const VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO: u32 = 29;
 const VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO: u32 = 30;
@@ -145,6 +146,7 @@ type VkCommandBuffer = *mut c_void;
 type VkBuffer = u64;
 type VkDeviceMemory = u64;
 type VkShaderModule = u64;
+type VkPipelineCache = u64;
 type VkDescriptorSetLayout = u64;
 type VkPipelineLayout = u64;
 type VkPipeline = u64;
@@ -430,6 +432,16 @@ struct VkShaderModuleCreateInfo {
 const _: () = assert!(size_of::<VkShaderModuleCreateInfo>() == 40);
 
 #[repr(C)]
+struct VkPipelineCacheCreateInfo {
+    s_type: u32,
+    p_next: *const c_void,
+    flags: u32,
+    initial_data_size: usize,
+    p_initial_data: *const c_void,
+}
+const _: () = assert!(size_of::<VkPipelineCacheCreateInfo>() == 40);
+
+#[repr(C)]
 #[derive(Clone, Copy)]
 struct VkDescriptorSetLayoutBinding {
     binding: u32,
@@ -659,11 +671,14 @@ device_fns! {
     bind_buffer_memory: c"vkBindBufferMemory" => fn(VkDevice, VkBuffer, VkDeviceMemory, u64) -> i32;
     create_shader_module: c"vkCreateShaderModule" => fn(VkDevice, *const VkShaderModuleCreateInfo, *const c_void, *mut VkShaderModule) -> i32;
     destroy_shader_module: c"vkDestroyShaderModule" => fn(VkDevice, VkShaderModule, *const c_void);
+    create_pipeline_cache: c"vkCreatePipelineCache" => fn(VkDevice, *const VkPipelineCacheCreateInfo, *const c_void, *mut VkPipelineCache) -> i32;
+    destroy_pipeline_cache: c"vkDestroyPipelineCache" => fn(VkDevice, VkPipelineCache, *const c_void);
+    get_pipeline_cache_data: c"vkGetPipelineCacheData" => fn(VkDevice, VkPipelineCache, *mut usize, *mut c_void) -> i32;
     create_descriptor_set_layout: c"vkCreateDescriptorSetLayout" => fn(VkDevice, *const VkDescriptorSetLayoutCreateInfo, *const c_void, *mut VkDescriptorSetLayout) -> i32;
     destroy_descriptor_set_layout: c"vkDestroyDescriptorSetLayout" => fn(VkDevice, VkDescriptorSetLayout, *const c_void);
     create_pipeline_layout: c"vkCreatePipelineLayout" => fn(VkDevice, *const VkPipelineLayoutCreateInfo, *const c_void, *mut VkPipelineLayout) -> i32;
     destroy_pipeline_layout: c"vkDestroyPipelineLayout" => fn(VkDevice, VkPipelineLayout, *const c_void);
-    create_compute_pipelines: c"vkCreateComputePipelines" => fn(VkDevice, u64, u32, *const VkComputePipelineCreateInfo, *const c_void, *mut VkPipeline) -> i32;
+    create_compute_pipelines: c"vkCreateComputePipelines" => fn(VkDevice, VkPipelineCache, u32, *const VkComputePipelineCreateInfo, *const c_void, *mut VkPipeline) -> i32;
     destroy_pipeline: c"vkDestroyPipeline" => fn(VkDevice, VkPipeline, *const c_void);
     create_descriptor_pool: c"vkCreateDescriptorPool" => fn(VkDevice, *const VkDescriptorPoolCreateInfo, *const c_void, *mut VkDescriptorPool) -> i32;
     destroy_descriptor_pool: c"vkDestroyDescriptorPool" => fn(VkDevice, VkDescriptorPool, *const c_void);
@@ -734,6 +749,7 @@ pub struct DeviceInfo {
     pub driver_version: u32,
     pub vendor_id: u32,
     pub device_id: u32,
+    pub pipeline_cache_uuid: [u8; 16],
     pub device_type: &'static str,
     /// Nanoseconds per timestamp tick, `None` if the compute queue cannot time.
     pub timestamp_period_ns: Option<f64>,
@@ -1129,6 +1145,198 @@ fn loader_candidates() -> Result<(Vec<std::ffi::CString>, bool), VulkanError> {
 /// Dispatches a job times one by one under `DSIG_VK_PROF` (two timestamps each; [`PROFILE`]).
 const PROF_DISPATCHES: u32 = 1024;
 
+const PIPELINE_CACHE_MAGIC: [u8; 8] = *b"DSIGVKC1";
+const PIPELINE_CACHE_HEADER_LEN: usize = 8 + 4 + 4 + 4 + 16 + 32 + 8 + 32;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct PipelineCacheKey {
+    vendor_id: u32,
+    device_id: u32,
+    driver_version: u32,
+    uuid: [u8; 16],
+    spirv_hash: [u8; 32],
+}
+
+impl PipelineCacheKey {
+    fn from_device(info: &DeviceInfo, spirv: &[KernelSpec<'_>]) -> Self {
+        let mut raw = Vec::new();
+        raw.push(u8::from(info.has_subgroup_size_control_32));
+        raw.push(u8::from(info.has_coopmat_int8));
+        raw.extend_from_slice(&(spirv.len() as u64).to_le_bytes());
+        for spec in spirv {
+            raw.extend_from_slice(&(spec.bindings as u64).to_le_bytes());
+            raw.push(u8::from(spec.required_subgroup_size.is_some()));
+            raw.extend_from_slice(&spec.required_subgroup_size.unwrap_or(0).to_le_bytes());
+            raw.push(u8::from(spec.requires_subgroup_size_32));
+            raw.push(u8::from(spec.requires_coopmat_int8));
+            raw.extend_from_slice(&(spec.words.len() as u64).to_le_bytes());
+            for &w in spec.words {
+                raw.extend_from_slice(&w.to_le_bytes());
+            }
+        }
+        Self {
+            vendor_id: info.vendor_id,
+            device_id: info.device_id,
+            driver_version: info.driver_version,
+            uuid: info.pipeline_cache_uuid,
+            spirv_hash: dsig_field::keccak::keccak256(&raw),
+        }
+    }
+
+    fn file_name(&self) -> String {
+        let mut uuid_hex = String::with_capacity(32);
+        for b in self.uuid {
+            use core::fmt::Write as _;
+            let _ = write!(&mut uuid_hex, "{b:02x}");
+        }
+        let mut spv_hex = String::with_capacity(32);
+        for b in &self.spirv_hash[..16] {
+            use core::fmt::Write as _;
+            let _ = write!(&mut spv_hex, "{b:02x}");
+        }
+        format!(
+            "pipelines-v1-{:04x}-{:04x}-{:08x}-{uuid_hex}-{spv_hex}.vkcache",
+            self.vendor_id, self.device_id, self.driver_version
+        )
+    }
+}
+
+/// Where the driver's compiled pipelines are kept: `DSIG_VULKAN_CACHE_DIR` (`off` for nowhere), or the user's cache directory.
+fn pipeline_cache_dir() -> Option<std::path::PathBuf> {
+    if let Some(dir) = std::env::var_os("DSIG_VULKAN_CACHE_DIR") {
+        let s = dir.to_string_lossy();
+        let trimmed = s.trim();
+        if trimmed.is_empty() || matches!(trimmed.to_ascii_lowercase().as_str(), "0" | "off" | "none") {
+            return None;
+        }
+        return Some(std::path::PathBuf::from(dir));
+    }
+    if let Some(xdg) = std::env::var_os("XDG_CACHE_HOME")
+        && !xdg.is_empty()
+    {
+        return Some(std::path::PathBuf::from(xdg).join("dsig-vulkan"));
+    }
+    // A directory of this user alone: a driver runs what it reads of a cache, and the hash in the file is no signature.
+    std::env::var_os("HOME").filter(|h| !h.is_empty()).map(|h| std::path::PathBuf::from(h).join(".cache/dsig-vulkan"))
+}
+
+fn encode_pipeline_cache_file(key: &PipelineCacheKey, payload: &[u8]) -> Vec<u8> {
+    let payload_hash = dsig_field::keccak::keccak256(payload);
+    let mut out = Vec::with_capacity(PIPELINE_CACHE_HEADER_LEN + payload.len());
+    out.extend_from_slice(&PIPELINE_CACHE_MAGIC);
+    out.extend_from_slice(&key.vendor_id.to_le_bytes());
+    out.extend_from_slice(&key.device_id.to_le_bytes());
+    out.extend_from_slice(&key.driver_version.to_le_bytes());
+    out.extend_from_slice(&key.uuid);
+    out.extend_from_slice(&key.spirv_hash);
+    out.extend_from_slice(&(payload.len() as u64).to_le_bytes());
+    out.extend_from_slice(&payload_hash);
+    out.extend_from_slice(payload);
+    out
+}
+
+fn decode_pipeline_cache_file<'a>(key: &PipelineCacheKey, raw: &'a [u8]) -> Option<&'a [u8]> {
+    if raw.len() <= PIPELINE_CACHE_HEADER_LEN || raw[..8] != PIPELINE_CACHE_MAGIC {
+        return None;
+    }
+    let vendor_id = u32::from_le_bytes(raw[8..12].try_into().ok()?);
+    let device_id = u32::from_le_bytes(raw[12..16].try_into().ok()?);
+    let driver_version = u32::from_le_bytes(raw[16..20].try_into().ok()?);
+    if vendor_id != key.vendor_id
+        || device_id != key.device_id
+        || driver_version != key.driver_version
+        || raw[20..36] != key.uuid
+        || raw[36..68] != key.spirv_hash
+    {
+        return None;
+    }
+    let payload_len = u64::from_le_bytes(raw[68..76].try_into().ok()?);
+    let payload = &raw[PIPELINE_CACHE_HEADER_LEN..];
+    if payload.len() as u64 != payload_len {
+        return None;
+    }
+    if dsig_field::keccak::keccak256(payload) != raw[76..108] {
+        return None;
+    }
+    Some(payload)
+}
+
+fn read_pipeline_cache_file(path: &std::path::Path, key: &PipelineCacheKey) -> Option<Vec<u8>> {
+    let raw = std::fs::read(path).ok()?;
+    decode_pipeline_cache_file(key, &raw).map(|p| p.to_vec())
+}
+
+fn write_pipeline_cache_file_atomic(path: &std::path::Path, key: &PipelineCacheKey, payload: &[u8]) -> std::io::Result<()> {
+    use std::io::Write as _;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    let Some(dir) = path.parent() else {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "pipeline cache path has no parent"));
+    };
+    std::fs::create_dir_all(dir)?;
+    let encoded = encode_pipeline_cache_file(key, payload);
+    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("pipelines.vkcache");
+    let pid = std::process::id();
+    let mut tmp = None;
+    let mut file = None;
+    for _ in 0..16 {
+        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let cand = dir.join(format!(".{name}.tmp.{pid}.{seq}"));
+        match std::fs::OpenOptions::new().write(true).create_new(true).open(&cand) {
+            Ok(f) => {
+                tmp = Some(cand);
+                file = Some(f);
+                break;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    let (Some(tmp_path), Some(mut f)) = (tmp, file) else {
+        return Err(std::io::Error::new(std::io::ErrorKind::AlreadyExists, "could not allocate temp cache file"));
+    };
+    let write_res = f.write_all(&encoded).and_then(|()| f.flush());
+    drop(f);
+    if let Err(e) = write_res {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(e);
+    }
+    if let Err(e) = std::fs::rename(&tmp_path, path) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(e);
+    }
+    Ok(())
+}
+
+unsafe fn save_pipeline_cache(
+    device: VkDevice,
+    fns: &DeviceFns,
+    cache: VkPipelineCache,
+    key: &PipelineCacheKey,
+    path: &std::path::Path,
+    loaded_from_disk: bool,
+    initial_blob: Option<&[u8]>,
+) {
+    let mut size: usize = 0;
+    // SAFETY: `device` and `cache` are live handles created by this engine.
+    let rc = unsafe { (fns.get_pipeline_cache_data)(device, cache, &mut size, null_mut()) };
+    if rc != VK_SUCCESS || size == 0 {
+        return;
+    }
+    let mut data = vec![0u8; size];
+    // SAFETY: `data` has capacity and length `size` bytes.
+    let rc = unsafe { (fns.get_pipeline_cache_data)(device, cache, &mut size, data.as_mut_ptr().cast()) };
+    if rc != VK_SUCCESS || size == 0 {
+        return;
+    }
+    data.truncate(size);
+    if loaded_from_disk && initial_blob == Some(data.as_slice()) {
+        return;
+    }
+    let _ = write_pipeline_cache_file_atomic(path, key, &data);
+}
+
 impl Engine {
     /// Timestamp queries a job may write: the kernel timer's two, and two a dispatch under
     /// `DSIG_VK_PROF`.
@@ -1139,6 +1347,11 @@ impl Engine {
     /// Load the Vulkan loader, pick a hardware GPU with `shaderInt64` and a compute queue, and
     /// build every kernel pipeline in `spirv`.
     pub(crate) fn open(spirv: &[KernelSpec<'_>]) -> Result<Self, VulkanError> {
+        let cache_dir = pipeline_cache_dir();
+        Self::open_with_cache_dir(spirv, cache_dir.as_deref())
+    }
+
+    pub(crate) fn open_with_cache_dir(spirv: &[KernelSpec<'_>], cache_dir: Option<&std::path::Path>) -> Result<Self, VulkanError> {
         let (candidates, portability) = loader_candidates()?;
         let mut lib = null_mut();
         let mut loader = String::new();
@@ -1155,7 +1368,7 @@ impl Engine {
             return Err(VulkanError::LoaderUnavailable { tried: candidates.iter().map(|c| c.to_string_lossy().into_owned()).collect() });
         }
         // SAFETY: `lib` is a live dlopen handle; on error it is closed exactly once.
-        match unsafe { Self::open_with_lib(lib, portability, loader, spirv) } {
+        match unsafe { Self::open_with_lib(lib, portability, loader, spirv, cache_dir) } {
             Ok(e) => Ok(e),
             Err(e) => {
                 unsafe { dlclose(lib) };
@@ -1164,7 +1377,13 @@ impl Engine {
         }
     }
 
-    unsafe fn open_with_lib(lib: *mut c_void, portability: bool, loader: String, spirv: &[KernelSpec<'_>]) -> Result<Self, VulkanError> {
+    unsafe fn open_with_lib(
+        lib: *mut c_void,
+        portability: bool,
+        loader: String,
+        spirv: &[KernelSpec<'_>],
+        cache_dir: Option<&std::path::Path>,
+    ) -> Result<Self, VulkanError> {
         let gipa_raw = unsafe { dlsym(lib, c"vkGetInstanceProcAddr".as_ptr()) };
         if gipa_raw.is_null() {
             return Err(VulkanError::SymbolMissing("vkGetInstanceProcAddr"));
@@ -1211,7 +1430,7 @@ impl Engine {
         check("vkCreateInstance", rc)?;
         let inst_fn = |n: *const c_char| unsafe { gipa(instance, n) };
         let destroy_instance: PfnDestroyInstance = unsafe { load_fn(inst_fn, c"vkDestroyInstance") }?;
-        let res = unsafe { Self::open_with_instance(lib, instance, destroy_instance, gipa, loader, spirv) };
+        let res = unsafe { Self::open_with_instance(lib, instance, destroy_instance, gipa, loader, spirv, cache_dir) };
         if res.is_err() {
             unsafe { destroy_instance(instance, null()) };
         }
@@ -1225,6 +1444,7 @@ impl Engine {
         gipa: PfnGetInstanceProcAddr,
         loader: String,
         spirv: &[KernelSpec<'_>],
+        cache_dir: Option<&std::path::Path>,
     ) -> Result<Self, VulkanError> {
         let f = |n: *const c_char| unsafe { gipa(instance, n) };
         type EnumDevs = unsafe extern "C" fn(VkInstance, *mut u32, *mut VkPhysicalDevice) -> i32;
@@ -1541,6 +1761,7 @@ impl Engine {
             driver_version: props.driver_version,
             vendor_id: props.vendor_id,
             device_id: props.device_id,
+            pipeline_cache_uuid: props.pipeline_cache_uuid,
             device_type: device_type_name(props.device_type),
             timestamp_period_ns: ts_ok.then_some(props.timestamp_period() as f64),
             max_compute_shared_memory: props.max_compute_shared_memory(),
@@ -1584,12 +1805,12 @@ impl Engine {
             info,
         };
         // On error `Drop` releases the device objects; the caller still owns instance and library.
-        unsafe { eng.init_objects(qfi, spirv) }?;
+        unsafe { eng.init_objects(qfi, spirv, cache_dir) }?;
         eng.owns_instance = true;
         Ok(eng)
     }
 
-    unsafe fn init_objects(&mut self, qfi: u32, spirv: &[KernelSpec<'_>]) -> Result<(), VulkanError> {
+    unsafe fn init_objects(&mut self, qfi: u32, spirv: &[KernelSpec<'_>], cache_dir: Option<&std::path::Path>) -> Result<(), VulkanError> {
         self.qfi = qfi;
         let d = self.device;
         let fns = &self.fns;
@@ -1613,7 +1834,56 @@ impl Engine {
             };
             check("vkCreateDescriptorSetLayout", unsafe { (fns.create_descriptor_set_layout)(d, &ci, null(), &mut self.dsl[n]) })?;
         }
-        for spec in spirv {
+
+        let cache_key = PipelineCacheKey::from_device(&self.info, spirv);
+        let cache_path = cache_dir.map(|dir| dir.join(cache_key.file_name()));
+        let initial_blob = cache_path.as_deref().and_then(|p| read_pipeline_cache_file(p, &cache_key));
+
+        struct PipelineCacheGuard<'a> {
+            device: VkDevice,
+            fns: &'a DeviceFns,
+            cache: VkPipelineCache,
+        }
+        impl Drop for PipelineCacheGuard<'_> {
+            fn drop(&mut self) {
+                if self.cache != 0 {
+                    // SAFETY: `device` and `cache` belong to this engine and pipeline creation is complete.
+                    unsafe { (self.fns.destroy_pipeline_cache)(self.device, self.cache, null()) };
+                }
+            }
+        }
+
+        let mut cache_handle: VkPipelineCache = 0;
+        let mut loaded_from_disk = false;
+        if let Some(blob) = initial_blob.as_deref() {
+            let pcci = VkPipelineCacheCreateInfo {
+                s_type: VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO,
+                p_next: null(),
+                flags: 0,
+                initial_data_size: blob.len(),
+                p_initial_data: blob.as_ptr().cast(),
+            };
+            if unsafe { (fns.create_pipeline_cache)(d, &pcci, null(), &mut cache_handle) } == VK_SUCCESS {
+                loaded_from_disk = true;
+            } else {
+                cache_handle = 0;
+            }
+        }
+        if cache_handle == 0 {
+            let pcci = VkPipelineCacheCreateInfo {
+                s_type: VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO,
+                p_next: null(),
+                flags: 0,
+                initial_data_size: 0,
+                p_initial_data: null(),
+            };
+            check("vkCreatePipelineCache", unsafe { (fns.create_pipeline_cache)(d, &pcci, null(), &mut cache_handle) })?;
+        }
+        let cache_guard = PipelineCacheGuard { device: d, fns, cache: cache_handle };
+
+        let mut active_indices: Vec<usize> = Vec::with_capacity(spirv.len());
+        let mut req_sg_infos: Vec<VkPipelineShaderStageRequiredSubgroupSizeCreateInfo> = Vec::with_capacity(spirv.len());
+        for (idx, spec) in spirv.iter().enumerate() {
             let bindings = spec.bindings;
             assert!((1..=MAX_BINDINGS).contains(&bindings));
             if (spec.requires_coopmat_int8 && !self.info.has_coopmat_int8)
@@ -1646,46 +1916,74 @@ impl Engine {
                 p_push_constant_ranges: &range,
             };
             let rc = unsafe { (fns.create_pipeline_layout)(d, &lci, null(), &mut p.layout) };
+            self.pipelines.push(p);
             if rc != VK_SUCCESS {
-                self.pipelines.push(p);
                 return Err(VulkanError::Vk { op: "vkCreatePipelineLayout", code: rc });
             }
-            let req_sg = VkPipelineShaderStageRequiredSubgroupSizeCreateInfo {
+            active_indices.push(idx);
+            req_sg_infos.push(VkPipelineShaderStageRequiredSubgroupSizeCreateInfo {
                 s_type: VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_REQUIRED_SUBGROUP_SIZE_CREATE_INFO,
                 _pad0: 0,
                 p_next: null(),
                 required_subgroup_size: spec.required_subgroup_size.unwrap_or(32),
                 _pad1: 0,
-            };
-            let cpi = VkComputePipelineCreateInfo {
-                s_type: VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
-                p_next: null(),
-                flags: 0,
-                stage: VkPipelineShaderStageCreateInfo {
-                    s_type: VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
-                    p_next: if spec.required_subgroup_size.is_some() {
-                        (&req_sg as *const VkPipelineShaderStageRequiredSubgroupSizeCreateInfo).cast()
-                    } else {
-                        null()
-                    },
-                    flags: if spec.required_subgroup_size.is_some() {
-                        VK_PIPELINE_SHADER_STAGE_CREATE_REQUIRE_FULL_SUBGROUPS_BIT
-                    } else {
-                        0
-                    },
-                    stage: VK_SHADER_STAGE_COMPUTE_BIT,
-                    module: p.module,
-                    p_name: c"main".as_ptr(),
-                    p_specialization_info: null(),
-                },
-                layout: p.layout,
-                base_pipeline_handle: 0,
-                base_pipeline_index: -1,
-            };
-            let rc = unsafe { (fns.create_compute_pipelines)(d, 0, 1, &cpi, null(), &mut p.pipeline) };
-            self.pipelines.push(p);
-            check("vkCreateComputePipelines", rc)?;
+            });
         }
+        if !active_indices.is_empty() {
+            // `req_sg_infos` will not reallocate, so every `p_next` pointer remains valid for the batch call.
+            let create_infos: Vec<VkComputePipelineCreateInfo> = active_indices
+                .iter()
+                .enumerate()
+                .map(|(k, &idx)| {
+                    let spec = &spirv[idx];
+                    let p = &self.pipelines[idx];
+                    VkComputePipelineCreateInfo {
+                        s_type: VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
+                        p_next: null(),
+                        flags: 0,
+                        stage: VkPipelineShaderStageCreateInfo {
+                            s_type: VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+                            p_next: if spec.required_subgroup_size.is_some() {
+                                (&req_sg_infos[k] as *const VkPipelineShaderStageRequiredSubgroupSizeCreateInfo).cast()
+                            } else {
+                                null()
+                            },
+                            flags: if spec.required_subgroup_size.is_some() {
+                                VK_PIPELINE_SHADER_STAGE_CREATE_REQUIRE_FULL_SUBGROUPS_BIT
+                            } else {
+                                0
+                            },
+                            stage: VK_SHADER_STAGE_COMPUTE_BIT,
+                            module: p.module,
+                            p_name: c"main".as_ptr(),
+                            p_specialization_info: null(),
+                        },
+                        layout: p.layout,
+                        base_pipeline_handle: 0,
+                        base_pipeline_index: -1,
+                    }
+                })
+                .collect();
+            let mut out_pipelines = vec![0 as VkPipeline; create_infos.len()];
+            let rc = unsafe {
+                (fns.create_compute_pipelines)(
+                    d,
+                    cache_guard.cache,
+                    create_infos.len() as u32,
+                    create_infos.as_ptr(),
+                    null(),
+                    out_pipelines.as_mut_ptr(),
+                )
+            };
+            for (&idx, handle) in active_indices.iter().zip(out_pipelines) {
+                self.pipelines[idx].pipeline = handle;
+            }
+            check("vkCreateComputePipelines", rc)?;
+            if let Some(path) = cache_path.as_deref() {
+                unsafe { save_pipeline_cache(d, fns, cache_guard.cache, &cache_key, path, loaded_from_disk, initial_blob.as_deref()) };
+            }
+        }
+        drop(cache_guard);
         let sizes = VkDescriptorPoolSize { ty: VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, descriptor_count: MAX_SETS * MAX_BINDINGS as u32 };
         let dpci = VkDescriptorPoolCreateInfo {
             s_type: VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
@@ -2703,5 +3001,58 @@ mod tests {
         for (offset, length) in [(32, 17), (49, 0), (u64::MAX, 2)] {
             assert!(matches!(raw.check_range(offset, length), Err(VulkanError::OutOfBounds)));
         }
+    }
+
+    #[test]
+    fn pipeline_cache_envelope_round_trip_and_rejects_corruption() {
+        let key = PipelineCacheKey {
+            vendor_id: 0x1002,
+            device_id: 0x73df,
+            driver_version: 0x0600_0001,
+            uuid: [0x11; 16],
+            spirv_hash: [0x22; 32],
+        };
+        let payload = b"vulkan-driver-pipeline-cache-blob-bytes";
+        let encoded = encode_pipeline_cache_file(&key, payload);
+        assert_eq!(decode_pipeline_cache_file(&key, &encoded), Some(payload.as_slice()));
+
+        // Every byte in the header or payload is authenticated.
+        for pos in [0usize, 8, 12, 16, 20, 36, 68, 76, encoded.len() - 1] {
+            let mut bad = encoded.clone();
+            bad[pos] ^= 1;
+            assert!(decode_pipeline_cache_file(&key, &bad).is_none(), "flipped byte {pos} must be rejected");
+        }
+        assert!(decode_pipeline_cache_file(&key, &encoded[..encoded.len() - 1]).is_none());
+        let mut extended = encoded.clone();
+        extended.push(0);
+        assert!(decode_pipeline_cache_file(&key, &extended).is_none());
+        assert!(decode_pipeline_cache_file(&key, &encode_pipeline_cache_file(&key, &[])).is_none());
+
+        // A changed device/driver/SPIR-V key rejects the old file.
+        let mut other = key.clone();
+        other.spirv_hash[0] ^= 1;
+        assert!(decode_pipeline_cache_file(&other, &encoded).is_none());
+    }
+
+    #[test]
+    fn pipeline_cache_atomic_write_and_read_round_trip() {
+        let key = PipelineCacheKey {
+            vendor_id: 0x1002,
+            device_id: 0x73df,
+            driver_version: 1,
+            uuid: [0xab; 16],
+            spirv_hash: [0xcd; 32],
+        };
+        let dir = std::env::temp_dir().join(format!("dsig-vk-cache-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join(key.file_name());
+        write_pipeline_cache_file_atomic(&path, &key, b"blob-v1").unwrap();
+        assert_eq!(read_pipeline_cache_file(&path, &key).as_deref(), Some(b"blob-v1".as_slice()));
+        write_pipeline_cache_file_atomic(&path, &key, b"blob-v2-updated").unwrap();
+        assert_eq!(read_pipeline_cache_file(&path, &key).as_deref(), Some(b"blob-v2-updated".as_slice()));
+        // No temp files left behind.
+        let entries: Vec<_> = std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().file_name()).collect();
+        assert_eq!(entries.len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

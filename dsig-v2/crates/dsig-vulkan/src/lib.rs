@@ -612,6 +612,15 @@ pub(crate) enum Step<'a> {
 impl Device {
     /// Load the Vulkan loader and open the best hardware GPU with `shaderInt64`.
     pub fn open() -> Result<Self, VulkanError> {
+        Self::open_inner(None, true)
+    }
+
+    #[cfg(test)]
+    fn open_with_cache_dir(cache_dir: Option<&std::path::Path>) -> Result<Self, VulkanError> {
+        Self::open_inner(cache_dir, false)
+    }
+
+    fn open_inner(cache_dir: Option<&std::path::Path>, use_default_dir: bool) -> Result<Self, VulkanError> {
         let words: Vec<(Vec<u32>, usize, Option<u32>, bool, bool)> = KERNELS
             .iter()
             .map(|&(b, n, sg, rsg, cm)| (spirv_words(b), n, sg, rsg, cm))
@@ -626,7 +635,11 @@ impl Device {
                 requires_coopmat_int8: *cm,
             })
             .collect();
-        let eng = Engine::open(&refs)?;
+        let eng = if use_default_dir {
+            Engine::open(&refs)?
+        } else {
+            Engine::open_with_cache_dir(&refs, cache_dir)?
+        };
         Ok(Self {
             eng: Rc::new(eng),
             last_kernel_ns: Cell::new(None),
@@ -1077,5 +1090,76 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn pipeline_cache_cold_then_warm_open() {
+        let dir = std::env::temp_dir().join(format!("dsig-vk-warm-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let t0 = std::time::Instant::now();
+        let dev_cold = match Device::open_with_cache_dir(Some(&dir)) {
+            Ok(d) => d,
+            Err(e) => {
+                let _ = std::fs::remove_dir_all(&dir);
+                eprintln!("skipped: no Vulkan device ({e})");
+                return;
+            }
+        };
+        let cold_ms = t0.elapsed().as_secs_f64() * 1e3;
+        drop(dev_cold);
+
+        let cache_files: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok().map(|e| e.path()))
+            .filter(|p| p.extension().is_some_and(|x| x == "vkcache"))
+            .collect();
+        assert_eq!(cache_files.len(), 1, "cold open must write one .vkcache file");
+        let cache_file = &cache_files[0];
+        let cache_bytes = std::fs::metadata(cache_file).unwrap().len();
+        assert!(cache_bytes > 108, "pipeline cache file must hold non-empty driver data");
+
+        let t1 = std::time::Instant::now();
+        let dev_warm = Device::open_with_cache_dir(Some(&dir)).expect("warm open");
+        let warm_ms = t1.elapsed().as_secs_f64() * 1e3;
+        eprintln!(
+            "[vk-cache] {} cold={cold_ms:.1} ms warm={warm_ms:.1} ms cache_bytes={cache_bytes}",
+            dev_warm.info().name
+        );
+
+        // Verify a cached pipeline executes bit-identically to CPU.
+        let input: Vec<u64> = (0..256).map(|i| (i as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ 0xa5a5_5a5a).collect();
+        let gpu_out = dev_warm.binpcs_mobius_gf64(&input).expect("cached mobius pipeline");
+        let mut cpu_out: Vec<dsig_binfield::GF2_64> = input.iter().map(|&w| dsig_binfield::GF2_64(w)).collect();
+        dsig_binfield::poly::mobius_gf64(&mut cpu_out);
+        assert_eq!(gpu_out, cpu_out);
+        drop(dev_warm);
+
+        // Corrupt the on-disk cache file and verify Engine::open_with_cache_dir recovers cleanly
+        // (tested on one kernel so recovery stays fast even when driver compilation is cold).
+        let one_words = spirv_words(KERNELS[Kernel::BinPcsMobius as usize].0);
+        let one_spec = [KernelSpec {
+            words: &one_words,
+            bindings: KERNELS[Kernel::BinPcsMobius as usize].1,
+            required_subgroup_size: KERNELS[Kernel::BinPcsMobius as usize].2,
+            requires_subgroup_size_32: KERNELS[Kernel::BinPcsMobius as usize].3,
+            requires_coopmat_int8: KERNELS[Kernel::BinPcsMobius as usize].4,
+        }];
+        let one_dir = dir.join("corrupt-recovery");
+        let eng1 = Engine::open_with_cache_dir(&one_spec, Some(&one_dir)).expect("single-kernel cold open");
+        drop(eng1);
+        let one_cache = std::fs::read_dir(&one_dir)
+            .unwrap()
+            .filter_map(|e| e.ok().map(|e| e.path()))
+            .find(|p| p.extension().is_some_and(|x| x == "vkcache"))
+            .expect("single-kernel cache file written");
+        let mut raw = std::fs::read(&one_cache).unwrap();
+        let last = raw.len() - 1;
+        raw[last] ^= 0xff;
+        std::fs::write(&one_cache, &raw).unwrap();
+        let eng2 = Engine::open_with_cache_dir(&one_spec, Some(&one_dir)).expect("recover from corrupt cache");
+        drop(eng2);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
