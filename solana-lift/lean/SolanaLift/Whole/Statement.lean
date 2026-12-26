@@ -230,6 +230,41 @@ def Setup.Receipt (W : World) (first : Nat) (digest : Dg) : Prop :=
     ChainIn turbo s.asked Dg.zero (inBlocks ds) ∧ chain turbo (inBlocks ds) = digest ∧
     ∀ j (hj : j < ds.length), ∃ back salt, s.ReadEntry W (first + j) ds[j] back salt
 
+/-- A settlement advancing the inbox is a movement, even if both the
+root and list of exits stay fixed. -/
+theorem moved_past {v v' : Vault} {n : Nat} (old : ¬ n < v.inbox) (advanced : n < v'.inbox) :
+    Moved v v' := by
+  intro same
+  rw [same.2.1] at advanced
+  exact old advanced
+
+/-- Read a settlement from the books on the two sides of the same run.
+The port transition follows from coverage and the next entry's deadline. -/
+theorem Setup.took_settlement {r : Past_} {P : Port} {Bs Bs' : List (List Exit)}
+    {rent rent' more inbox : Nat} {es : List (Dg × Nat)} {root : Dg}
+    (old : s.Books r.before P Bs rent more)
+    (live : P.v.frozen = false) (on : P.v.inbox ≤ inbox)
+    (bound : inbox ≤ P.v.deposits.length)
+    (covered : amt (P.v.exits ++ es) ≤ amt (P.v.deposits.take inbox))
+    (timely : ∀ t, P.sent[inbox]? = some t → r.slot ≤ t + (P.window + more))
+    (new_ : s.Books r.after
+      { P with v := { P.v with inbox := inbox, exits := P.v.exits ++ es, root := root, settledAt := r.slot } }
+      Bs' rent' more) :
+    s.Took r P { P with v := { P.v with inbox := inbox, exits := P.v.exits ++ es, root := root, settledAt := r.slot } } :=
+  ⟨Bs, Bs', rent, rent', more, [], old, new_,
+    Acts.settle (Settle.patient P more) inbox es root live on bound covered timely⟩
+
+/-- Witness the indexed digest directly when every crossing of this
+accepted check has been decoded from the corresponding record. -/
+theorem Setup.receipt_of_entries {W : World} {c : Check E (Evident M)} {v v' : Vault}
+    (sh : Shown turbo s.asked s.cfg s.be s.instance_ s.room c v v')
+    (records : ∀ j (hj : j < c.ins.length), ∃ back salt,
+      s.ReadEntry W (v.inbox + j) c.ins[j] back salt) :
+    s.Receipt W v.inbox (dgIn c.stmt atIns) :=
+  ⟨c.ins, sh.insIn, sh.ins.symm, records⟩
+
+#assert_std_axioms moved_past Setup.took_settlement Setup.receipt_of_entries
+
 theorem Setup.receipt_matches {W : World} {P : Port} {Bs : List (List Exit)} {rent more : Nat}
     {c : Check E (Evident M)} {v' : Vault} (nb : ¬ Broken turbo s.asked)
     (bk : s.Books W P Bs rent more) (sh : Shown turbo s.asked s.cfg s.be s.instance_ s.room c P.v v')
@@ -437,7 +472,7 @@ theorem story_carried (a : Supposed s) (ok : ¬ Broke s) : Carries s.Story s.day
       · obtain ⟨c, hc, v, v', j, hj, d, back, salt, sh, idx, queued, entry, am, found, recorded⟩ := consumed n past
         refine ⟨c, hc, v, v', j, hj, d, back, salt, sh, idx, queued, entry, am, ?_, recorded⟩
         rw [ext, List.getElem?_append_left (List.getElem?_eq_some_iff.1 found).1, found]
-      have moved : Moved P.v P'.v := fun eq => by rw [eq.2.1] at hn; exact past hn
+      have moved : Moved P.v P'.v := moved_past past hn
       obtain ⟨c, hc, sh⟩ := (a.shown r hr P P' took moved).resolve_left ok
       let j := n - P.v.inbox
       have idx : n = P.v.inbox + j := by unfold j; omega

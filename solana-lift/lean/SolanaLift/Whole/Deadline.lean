@@ -108,6 +108,14 @@ In particular the second packet cannot be run on the pre-freeze accounts. -/
 def FollowsBank (mid b : Svm.SlotBank) : Prop :=
   b = mid ∨ (mid.slot < b.slot ∧ b.get = mid.get)
 
+#tooth tooth_wrong_intermediate_balance : ∀ {mid b : Svm.SlotBank} {k : Svm.Pubkey},
+    (mid.get k).lamports ≠ (b.get k).lamports → ¬ FollowsBank mid b := by
+  rintro mid b k different (rfl | ⟨_, same⟩)
+  · exact different rfl
+  · exact different (by rw [same])
+
+#assert_std_axioms tooth_wrong_intermediate_balance
+
 /-- Both calls and the intermediate bank. The instruction and fee checks
 are independent of the proof of the two model transitions. -/
 def RoundTrip (s : Setup E ι M) (t u : Nat) (W W' : World) (record to payer : Dg) (n : Nat) : Prop :=
