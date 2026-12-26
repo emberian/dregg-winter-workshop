@@ -138,13 +138,47 @@ pub fn leaves(exits: &[Exit]) -> Result<Vec<ExitLeaf>, String> {
         .collect())
 }
 
-pub(super) fn root(vault: &Address, exits: &[ExitLeaf]) -> Result<Address, String> {
+fn validate_exits(exits: &[ExitLeaf]) -> Result<(), String> {
     if exits.len() > vault::MAX_EXITS_V3
         || exits.iter().any(|x| x.decimals > 255 || if x.mint == [0; 32] { x.decimals != 0 } else { x.call_hash != [0; 32] })
     {
         return Err("invalid custody exits".into());
     }
+    Ok(())
+}
+
+pub(super) fn root(vault: &Address, exits: &[ExitLeaf]) -> Result<Address, String> {
+    validate_exits(exits)?;
     Ok(vault::exit_v3_root(&HostKeccak256, vault, exits))
+}
+
+pub(super) fn payout_tree(vault: &Address, seq: u64, exits: &[Exit]) -> Result<ExitTreeV3<'static>, String> {
+    let xs = leaves(exits)?;
+    validate_exits(&xs)?;
+    ExitTreeV3::new(vault, seq, xs).ok_or_else(|| "invalid custody exits".into())
+}
+
+fn claim_for_record(
+    vault: &Address,
+    outbox: Address,
+    tree: &ExitTreeV3<'_>,
+    index: usize,
+    record: &vault::BatchOutboxV3,
+) -> Result<(Vec<AccountMeta>, [u8; vault::CLAIM_EXIT_V3_IX_LEN]), String> {
+    let x = tree.exits().get(index).ok_or("no such exit")?;
+    if record.exits_count != tree.exits().len() as u64 {
+        return Err("wrong exit count".into());
+    }
+    if tree.vault() != vault || record.exits_merkle_root != tree.root() {
+        return Err("exit list does not match outbox".into());
+    }
+    if record.is_claimed(index) {
+        return Err("exit already claimed".into());
+    }
+    let path = tree.path(index).ok_or("no such exit")?;
+    let to = if x.recipient == vault::SETTLER_SENTINEL_V3 { record.opener } else { x.recipient };
+    let accounts = metas(vault::claim_exit_sol_v3_accounts(*vault, outbox, to, record.opener));
+    Ok((accounts, vault::encode_claim_exit_v3(tree.batch_seq(), index as u64, x, &path)))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -683,30 +717,34 @@ impl<R: L1Rpc> VaultClient<R> {
         vault::BatchOutboxV3::from_bytes(&a.data).map(Some).ok_or_else(|| "invalid outbox".into())
     }
 
+    fn tree_for_exit<'a>(&self, seq: u64, exits: &'a [ExitLeaf], index: usize) -> Result<ExitTreeV3<'a>, String> {
+        exits.get(index).ok_or("no such exit")?;
+        ExitTreeV3::new(&self.vault_address, seq, exits).ok_or_else(|| "wrong exit count".into())
+    }
+
     fn claim_parts(
         &self,
-        seq: u64,
-        exits: &[ExitLeaf],
+        tree: &ExitTreeV3<'_>,
         index: usize,
     ) -> Result<(Vec<AccountMeta>, [u8; vault::CLAIM_EXIT_V3_IX_LEN]), String> {
-        let x = exits.get(index).ok_or("no such exit")?;
+        let seq = tree.batch_seq();
+        tree.exits().get(index).ok_or("no such exit")?;
+        // Never retain the outbox with the tree. Another claimant can change
+        // the bitmap or close the outbox between consecutive submissions.
         let record = self.outbox(seq)?.ok_or("no outstanding exits")?;
-        if exits.len() > vault::MAX_EXITS_V3 || record.exits_count != exits.len() as u64 {
-            return Err("wrong exit count".into());
-        }
-        let (root, path) = vault::exit_v3_proof(&HostKeccak256, &self.vault_address, exits, index);
-        if record.exits_merkle_root != root {
-            return Err("exit list does not match outbox".into());
-        }
-        let to = if x.recipient == vault::SETTLER_SENTINEL_V3 { record.opener } else { x.recipient };
-        let accounts = metas(vault::claim_exit_sol_v3_accounts(self.vault_address, self.record(OUTBOX, seq).to_bytes(), to, record.opener));
-        Ok((accounts, vault::encode_claim_exit_v3(seq, index as u64, x, &path)))
+        claim_for_record(&self.vault_address, self.record(OUTBOX, seq).to_bytes(), tree, index, &record)
     }
 
     /// For a call, recover only its SOL after wind-out. Live calls use `invoke_exit`.
     pub fn claim_exit(&self, seq: u64, exits: &[ExitLeaf], index: usize, destination: Option<Address>) -> Result<u64, String> {
-        let (mut accounts, data) = self.claim_parts(seq, exits, index)?;
-        let x = &exits[index];
+        let tree = self.tree_for_exit(seq, exits, index)?;
+        self.claim_prepared_exit(&tree, index, destination)
+    }
+
+    /// Pay a single exit while reusing the immutable paths of a settlement.
+    pub fn claim_prepared_exit(&self, tree: &ExitTreeV3<'_>, index: usize, destination: Option<Address>) -> Result<u64, String> {
+        let (mut accounts, data) = self.claim_parts(tree, index)?;
+        let x = &tree.exits()[index];
         if x.call_hash != [0; 32] && (x.mint != [0; 32] || x.decimals != 0 || !self.head()?.can_wind_out()) {
             return Err("only native call exits after wind-out can bypass the trampoline".into());
         }
@@ -741,10 +779,24 @@ impl<R: L1Rpc> VaultClient<R> {
         target: Address,
         extra: Vec<AccountMeta>,
     ) -> Result<u64, String> {
-        let (mut accounts, claim) = self.claim_parts(seq, exits, index)?;
+        let tree = self.tree_for_exit(seq, exits, index)?;
+        self.invoke_prepared_exit(&tree, index, from, call, target, extra)
+    }
+
+    /// Invoke a settled call using the same paths as native and token claims.
+    pub fn invoke_prepared_exit(
+        &self,
+        tree: &ExitTreeV3<'_>,
+        index: usize,
+        from: &Address,
+        call: &[u8],
+        target: Address,
+        extra: Vec<AccountMeta>,
+    ) -> Result<u64, String> {
+        let (mut accounts, claim) = self.claim_parts(tree, index)?;
         let tramp = Pubkey::new_from_array(self.trampoline_program_id.ok_or("no trampoline")?);
         let extra = call_accounts(call, target, extra)?;
-        if ledger_run::bytes(&vault::call_digest(from, call)) != exits[index].call_hash {
+        if ledger_run::bytes(&vault::call_digest(from, call)) != tree.exits()[index].call_hash {
             return Err("call does not match the settled preimage".into());
         }
         let signer = Pubkey::find_program_address(&[vault::TRAMPOLINE_SEED, &self.vault_address], &tramp).0;
@@ -1142,6 +1194,48 @@ impl<R: L1Rpc> VaultClient<R> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn prepared_exit_uses_the_latest_outbox_and_the_same_wire_bytes() {
+        let address = [1; 32];
+        let exits = [Exit::pay(vault::SETTLER, 111), Exit::pay([3; 32], 222)];
+        let tree = payout_tree(&address, 7, &exits).unwrap();
+        let mut record = vault::BatchOutboxV3 {
+            exits_merkle_root: tree.root(),
+            opener: [4; 32],
+            exits_count: 2,
+            claimed_count: 0,
+            claimed_bitmap: [0; 256],
+        };
+        let parts = |i, r: &vault::BatchOutboxV3| claim_for_record(&address, [2; 32], &tree, i, r);
+        for (i, x) in tree.exits().iter().enumerate() {
+            let (accounts, bytes) = parts(i, &record).unwrap();
+            let (_, path) = vault::exit_v3_proof(&HostKeccak256, &address, tree.exits(), i);
+            assert_eq!(bytes, vault::encode_claim_exit_v3(7, i as u64, x, &path));
+            assert_eq!(accounts[2].pubkey.to_bytes(), if i == 0 { record.opener } else { x.recipient });
+        }
+        assert!(parts(2, &record).is_err());
+        assert!(claim_for_record(&[8; 32], [2; 32], &tree, 0, &record).is_err());
+        // The same leaves in another batch have the same root. The outbox
+        // account and the batch encoded in the claim must both change.
+        let later = payout_tree(&address, 8, &exits).unwrap();
+        assert_eq!(later.root(), tree.root());
+        let (accounts, bytes) = claim_for_record(&address, [6; 32], &later, 0, &record).unwrap();
+        assert_eq!(accounts[1].pubkey.to_bytes(), [6; 32]);
+        assert_eq!(bytes[1..9], 8u64.to_le_bytes());
+        assert_eq!(bytes[9..], parts(0, &record).unwrap().1[9..]);
+        record.opener = [5; 32];
+        assert_eq!(parts(0, &record).unwrap().0[2].pubkey.to_bytes(), record.opener);
+        record.claimed_bitmap[0] = 1;
+        record.claimed_count = 1;
+        assert!(parts(0, &record).is_err());
+        assert!(parts(1, &record).is_ok());
+        record.exits_count = 3;
+        assert!(parts(1, &record).is_err());
+        record.exits_count = 2;
+        record.exits_merkle_root[31] ^= 1;
+        assert!(parts(1, &record).is_err());
+    }
 
     #[test]
     fn prefix_time_is_chosen_before_proving() {

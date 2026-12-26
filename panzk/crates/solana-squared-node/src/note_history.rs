@@ -8,7 +8,7 @@
 //! The network's light client serves it (`GET /light/notes`), and so does whoever follows the network ([`crate::follow`]), which keeps the history of the last batches ([`Kept`]): the vault ends in the
 //! state of one of them. So an owner needs their recovery code, a follower and Solana, and nobody of the network (Lean `PanZk.Zkvm.ShieldedFrozenExit`).
 
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::io::{self, Write};
 
 use dreggference_wire::pool5::pool5_pk_prf;
@@ -111,15 +111,18 @@ impl History {
 
     /// The notes of lamports of whoever has the keys `by`, which nobody has spent, with the place of each in the tree.
     pub fn unspent(&self, by: &Keys, s: &Shielded, asset: u64) -> Vec<Owned> {
-        let mine = self.records.iter().flat_map(|r| by.opens(r, asset));
-        let mut all: Vec<Owned> = vec![];
-        for o in mine.filter(|o| o.note.asset_id == note_asset(NATIVE) && o.note.amount != 0) {
-            // One that is in no tree has no nullifier.
-            if s.nullifier(&o).is_some_and(|n| self.spent.iter().all(|x| x.0 != n)) && all.iter().all(|x| x.note.commitment() != o.note.commitment()) {
-                all.push(o);
-            }
-        }
-        all
+        // Shielded::nullifier uses the restored account's first position for each
+        // commitment. Keep the first eligible record in payment order, even if
+        // the server repeats records or supplies different leaf indices.
+        let spent: HashSet<_> = self.spent.iter().map(|(n, _)| *n).collect();
+        let mut seen = HashSet::new();
+        let native = note_asset(NATIVE);
+        self.records.iter()
+            .flat_map(|r| by.opens(r, asset))
+            .filter(|o| o.note.asset_id == native && o.note.amount != 0)
+            .filter(|o| s.nullifier(o).is_some_and(|n| !spent.contains(&n)))
+            .filter(|o| seen.insert(o.note.commitment()))
+            .collect()
     }
 }
 
@@ -310,6 +313,39 @@ impl Kept {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn recovery_keeps_first_live_payments_in_record_order() {
+        use panzk_zkvm::solana_squared::shielded_amm::{ShieldedKey, pay_to};
+        let key = ShieldedKey { asset: 7, pool: [0; 50], slack: [0; 2], floor: 1, epoch_slots: 2, out: None };
+        let by = Keys::new([9; 32], &[8; 32]);
+        let to = by.view.address(&by.view.index(&[3; 8]));
+        let pay = |asset, amount, seed| {
+            let (_, r) = pay_to(&to, asset, amount, &[seed; 32]).unwrap();
+            ShieldedRecordWire {
+                commitment_hex: hex::encode(r.cm),
+                leaf_index: u64::MAX, // The record cannot choose a position in the account.
+                ciphertext_hex: hex::encode(r.kem.as_slice()),
+                body_hex: hex::encode(r.body),
+                sealed_hex: None,
+            }
+        };
+        let [a, b, c, missing] = [1, 2, 3, 4].map(|i| pay(NATIVE, u64::from(i), i));
+        let (zero, other) = (pay(NATIVE, 0, 5), pay(key.asset, 6, 6));
+        let leaves = [&a, &b, &c, &b, &zero, &other].map(|r| hash(&r.commitment_hex).unwrap());
+        let restore = |spent: &[(Hash, u64)]| Shielded::restore(key, [1; 4], [2; 4], 0, &leaves, vec![], spent, 0).unwrap();
+        let s = restore(&[]);
+        assert_eq!(s.find(&leaves[1]), Some(1));
+        let spent = vec![(s.nullifier(&by.opens(&b, key.asset)[0]).unwrap(), 0)];
+        let s = restore(&spent);
+        let h = History {
+            spent,
+            records: vec![b.clone(), c.clone(), zero, missing, c, a.clone(), other, b, a],
+            ..History::default()
+        };
+        let got = h.unspent(&by, &s, key.asset);
+        assert_eq!(got.iter().map(|o| o.note.commitment()).collect::<Vec<_>>(), [leaves[2], leaves[0]]);
+    }
 
     // The original length-prefixed checkpoint, independent of the stream encoder.
     fn original(k: &Kept) -> Vec<u8> {

@@ -25,8 +25,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use dsig_binfield::zoda::{ZodaProverState, commit_zoda_owned, open_zoda_mle, verify_zoda_mle};
 use dsig_binfield::{BinExt, BinTranscript, GF2_64, TensorZodaPlan, ZodaCommitment, ZodaSampleProof, ZodaSecurityTarget};
-use dsig_solana_wire::bridge_vault::{self as l1, EXIT_DEPTH, Handoff, Header, MAX_EXITS, cert_message};
-use dsig_solana_wire::keccak::HostKeccak256;
+use dsig_solana_wire::bridge_vault::{self as l1, EXIT_DEPTH, EXIT_V3_DEPTH, ExitV3, Handoff, Header, MAX_EXITS, MAX_EXITS_V3, cert_message};
+use dsig_solana_wire::keccak::{HostKeccak256, Keccak256Oracle};
 use dsig_solana_wire::samasika::Tip;
 
 use super::evidence::{Address, Chain, Exit, Proof, SolanaProof, Stripped, Verifier, World, exits_of, handover_tx, home, ledger_accounts, tx_digest};
@@ -479,7 +479,11 @@ pub struct Place {
 
 /// The data of L1's `CLAIM` of exit `i` of those that `vault` settled at once from batch `first` on, `exits`, which `INVOKE`'s begins with too.
 pub fn claim_data(vault: &[u8; 32], first: u64, exits: &[Exit], i: usize) -> Vec<u8> {
-    let (path, x) = (exit_tree(vault, first, exits).1[i], &exits[i]);
+    claim_data_with_path(first, &exits[i], i, &exit_tree(vault, first, exits).1[i])
+}
+
+/// Encode a claim using the path already computed by [`exit_tree`] for this batch and index.
+pub fn claim_data_with_path(first: u64, x: &Exit, i: usize, path: &[[u8; 32]; EXIT_DEPTH]) -> Vec<u8> {
     [&first.to_le_bytes()[..], &(i as u32).to_le_bytes(), &x.amount.to_le_bytes(), &x.kind.to_le_bytes(), &bytes(&x.data), path.as_flattened()].concat()
 }
 
@@ -497,6 +501,123 @@ pub fn exit_tree(vault: &[u8; 32], first: u64, exits: &[Exit]) -> ([u8; 32], Vec
         level = level.chunks(2).map(|c| l1::exit_node(&h, &c[0], &c[1])).collect();
     }
     (level[0], paths)
+}
+
+#[test]
+fn legacy_payout_paths_encode_each_exit_at_its_own_index() {
+    let vault = [9; 32];
+    let exits: Vec<_> = (0..MAX_EXITS).map(|i| Exit::pay([i as u8; 32], i as u64 + 1)).collect();
+    let (root, paths) = exit_tree(&vault, 17, &exits);
+    for (i, x) in exits.iter().enumerate() {
+        let claim = claim_data_with_path(17, x, i, &paths[i]);
+        assert_eq!(claim.len(), l1::CLAIM_DATA);
+        assert_eq!(claim, claim_data(&vault, 17, &exits, i));
+        assert_eq!(claim[8..12], (i as u32).to_le_bytes());
+        assert_eq!(claim[12..20], x.amount.to_le_bytes());
+        let leaf = l1::exit_leaf(&HostKeccak256, &vault, 17, i as u32, &x.crossing());
+        assert_eq!(l1::exit_root_of_path(&HostKeccak256, leaf, i as u32, &paths[i]), root);
+    }
+}
+
+/// A host payout retains the batch's immutable leaves and hashes. Node 1 is
+/// the root, and slots `MAX_EXITS_V3..2 * MAX_EXITS_V3` are the padded leaves.
+pub struct ExitTreeV3<'a> {
+    vault: Address,
+    batch_seq: u64,
+    exits: std::borrow::Cow<'a, [ExitV3]>,
+    nodes: Vec<Address>,
+}
+
+impl<'a> ExitTreeV3<'a> {
+    /// Borrow an existing slice, or take ownership of a freshly converted batch.
+    pub fn new(vault: &Address, batch_seq: u64, exits: impl Into<std::borrow::Cow<'a, [ExitV3]>>) -> Option<Self> {
+        Self::build(&HostKeccak256, vault, batch_seq, exits.into())
+    }
+
+    fn build(
+        h: &impl Keccak256Oracle,
+        vault: &Address,
+        batch_seq: u64,
+        exits: std::borrow::Cow<'a, [ExitV3]>,
+    ) -> Option<Self> {
+        if exits.len() > MAX_EXITS_V3 {
+            return None;
+        }
+        // The empty outbox commits to zero, not the root of a fully padded tree.
+        let mut nodes = vec![[0; 32]; if exits.is_empty() { 2 } else { 2 * MAX_EXITS_V3 }];
+        for (i, exit) in exits.iter().enumerate() {
+            nodes[MAX_EXITS_V3 + i] = l1::exit_v3_leaf(h, vault, i as u64, exit);
+        }
+        for i in (1..nodes.len() / 2).rev() {
+            nodes[i] = l1::exit_v3_node(h, &nodes[2 * i], &nodes[2 * i + 1]);
+        }
+        Some(Self { vault: *vault, batch_seq, exits, nodes })
+    }
+
+    pub fn vault(&self) -> &Address {
+        &self.vault
+    }
+
+    /// The destination outbox and claim name this batch. The Merkle leaves are independent of its number.
+    pub fn batch_seq(&self) -> u64 {
+        self.batch_seq
+    }
+
+    pub fn exits(&self) -> &[ExitV3] {
+        &self.exits
+    }
+
+    pub fn root(&self) -> Address {
+        self.nodes[1]
+    }
+
+    /// Exactly eleven sibling reads, in the order used by [`l1::exit_v3_root_of_path`].
+    pub fn path(&self, index: usize) -> Option<[Address; EXIT_V3_DEPTH]> {
+        self.exits.get(index)?;
+        let at = MAX_EXITS_V3 + index;
+        Some(core::array::from_fn(|level| self.nodes[(at >> level) ^ 1]))
+    }
+}
+
+#[test]
+fn exit_tree_v3_every_path_matches_the_wire_proof() {
+    use core::cell::Cell;
+    use dsig_solana_wire::keccak::HostKeccak256 as H;
+    struct Count(Cell<usize>);
+    impl Keccak256Oracle for Count {
+        fn keccak256(&self, data: &[u8]) -> Address {
+            self.0.set(self.0.get() + 1);
+            H.keccak256(data)
+        }
+        fn keccak256_slices(&self, slices: &[&[u8]]) -> Address {
+            self.0.set(self.0.get() + 1);
+            H.keccak256_slices(slices)
+        }
+    }
+    let vault = [8; 32];
+    let exits: Vec<_> = (0..=MAX_EXITS_V3).map(|i| ExitV3 {
+        mint: [0; 32], amount: 1 + i as u64, decimals: 0, recipient: [i as u8; 32], call_hash: [0; 32],
+    }).collect();
+    assert!(ExitTreeV3::new(&vault, 13, exits.as_slice()).is_none());
+    for count in [0, 1, 3, 17, MAX_EXITS_V3] {
+        let h = Count(Cell::new(0));
+        let xs = &exits[..count];
+        let tree = ExitTreeV3::build(&h, &vault, 13, xs.into()).unwrap();
+        assert_eq!(tree.root(), l1::exit_v3_root(&H, &vault, xs));
+        assert!(tree.path(count).is_none());
+        assert!(tree.path(usize::MAX).is_none());
+        if xs.is_empty() {
+            assert_eq!(h.0.get(), 0);
+            continue;
+        }
+
+        // Use the existing wire implementation as an independent oracle even
+        // for the last leaf of a full outbox. Only the oracle rehashes.
+        for i in 0..count {
+            assert_eq!((tree.root(), tree.path(i).unwrap()), l1::exit_v3_proof(&H, &vault, xs, i));
+        }
+        assert_eq!(h.0.get(), count + MAX_EXITS_V3 - 1);
+    }
 }
 
 /// The header L1 takes for a received batch whose published data is under `zoda`.

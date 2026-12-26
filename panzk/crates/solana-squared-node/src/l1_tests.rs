@@ -303,7 +303,8 @@ fn whoever_pays_a_batch_out_adds_nothing_of_its_own() {
     };
     let paid = |h: &Header, exits: &[Exit]| {
         let had = l.balance(&payer).unwrap();
-        crate::ops::pay_exits(&l, &Payout { first: h.seq, last: h.seq, exits: exits.to_vec(), own: 0..exits.len() }, &BTreeMap::new(), true).unwrap();
+        let batch = l.settled_payout(h.seq, |_| Ok((*h, exits.to_vec()))).unwrap().unwrap();
+        crate::ops::pay_exits(&batch, &BTreeMap::new(), true).unwrap();
         l.balance(&payer).unwrap() as i64 - had as i64
     };
 

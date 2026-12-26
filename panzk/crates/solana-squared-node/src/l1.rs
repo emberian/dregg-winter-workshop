@@ -22,7 +22,7 @@ use dsig_solana_wire::crossing;
 use dsig_solana_wire::{wind_out, wire};
 use panzk_zkvm::solana_slot::partial_zk::SPL_TOKEN_PROGRAM_ID;
 use panzk_zkvm::solana_squared::samasika::{StakeTable, VrfPublicKey};
-use panzk_zkvm::solana_squared::batch::{Place, claim_data};
+use panzk_zkvm::solana_squared::batch::{ExitTreeV3, Place, claim_data, claim_data_with_path, exit_tree};
 use panzk_zkvm::solana_squared::evidence::{Address, Exit};
 use panzk_zkvm::solana_squared::operator::{Certificate, signed_by};
 use panzk_zkvm::solana_squared::step::{Keys, Root, wide};
@@ -235,6 +235,40 @@ pub struct Payout {
     pub exits: Vec<Exit>,
     /// Which of them the batch pays that was asked for.
     pub own: std::ops::Range<usize>,
+}
+
+/// The settled list and its immutable proofs travel together. The custody
+/// tree is needed to check the settlement. For a legacy record we need paths
+/// only on the first actual claim, after checking rent and the bitmap.
+pub(crate) struct PreparedPayout<'a, R> {
+    client: &'a VaultClient<R>,
+    all: Payout,
+    tree: PayoutTree,
+}
+
+type LegacyPaths = std::cell::OnceCell<Vec<[Address; vault::EXIT_DEPTH]>>;
+
+enum PayoutTree {
+    Clean(ExitTreeV3<'static>),
+    Legacy(LegacyPaths),
+}
+
+impl<R: L1Rpc> PreparedPayout<'_, R> {
+    pub(crate) fn client(&self) -> &VaultClient<R> {
+        self.client
+    }
+
+    pub(crate) fn payout(&self) -> &Payout {
+        &self.all
+    }
+
+    pub(crate) fn pay(&self, index: usize, landing: Option<(&Address, &[u8])>) -> Result<u64, String> {
+        match &self.tree {
+            PayoutTree::Clean(_) if landing.is_some() => Err("this action requires the legacy vault".into()),
+            PayoutTree::Clean(tree) => self.client.claim_prepared_exit(tree, index, None),
+            PayoutTree::Legacy(paths) => self.client.legacy_exit(self.all.first, &self.all.exits, index, paths, landing),
+        }
+    }
 }
 
 /// A staker in L1's table.
@@ -1448,14 +1482,21 @@ impl<R: L1Rpc> VaultClient<R> {
 
     /// The batches that L1 settled at once with batch `seq`, and what they all pay, while any of that is still to be claimed: L1 closes the record when it is not. `batch` gives a batch's header and
     /// what it pays. The record is at the number of the first of them, and has the digest of the last one's header.
-    pub fn settled_with(&self, seq: u64, mut batch: impl FnMut(u64) -> Result<(Header, Vec<Exit>), String>) -> Result<Option<Payout>, String> {
+    pub fn settled_with(&self, seq: u64, batch: impl FnMut(u64) -> Result<(Header, Vec<Exit>), String>) -> Result<Option<Payout>, String> {
+        Ok(self.settled_payout(seq, batch)?.map(|p| p.all))
+    }
+
+    pub(crate) fn settled_payout(
+        &self, seq: u64, mut batch: impl FnMut(u64) -> Result<(Header, Vec<Exit>), String>,
+    ) -> Result<Option<PreparedPayout<'_, R>>, String> {
         if self.clean.is_some() {
             if seq >= self.head()?.batch { return Err(format!("batch {seq} is not settled")); }
             let Some(record) = self.outbox(seq)? else { return Ok(None) };
             let (_, exits) = batch(seq)?;
-            let root = clean::root(&self.vault_address, &clean::leaves(&exits)?)?;
-            if root != record.exits_merkle_root || exits.len() as u64 != record.exits_count { return Err("exits do not match the outbox".into()); }
-            return Ok(Some(Payout { first: seq, last: seq, own: 0..exits.len(), exits }));
+            let tree = clean::payout_tree(&self.vault_address, seq, &exits)?;
+            if tree.root() != record.exits_merkle_root || exits.len() as u64 != record.exits_count { return Err("exits do not match the outbox".into()); }
+            let all = Payout { first: seq, last: seq, own: 0..exits.len(), exits };
+            return Ok(Some(PreparedPayout { client: self, all, tree: PayoutTree::Clean(tree) }));
         }
         let from = seq.saturating_sub(vault::MOST_AT_ONCE as u64 - 1);
         let records: Vec<Pubkey> = (from..=seq).rev().map(|n| self.record(vault::BATCH_SEED, n)).collect();
@@ -1476,7 +1517,8 @@ impl<R: L1Rpc> VaultClient<R> {
             all.exits.extend(exits);
             if header.digest(&HostKeccak256)[..] == record[vault::B_DIGEST..vault::B_EXITS] {
                 all.last = n;
-                return if all.exits.len() > vault::MAX_EXITS { Err("more exits than a settlement has".into()) } else { Ok((n >= seq).then_some(all)) };
+                if all.exits.len() > vault::MAX_EXITS { return Err("more exits than a settlement has".into()); }
+                return Ok((n >= seq).then_some(PreparedPayout { client: self, all, tree: PayoutTree::Legacy(LegacyPaths::new()) }));
             }
         }
         Err(format!("L1 settled batch {first} with another one than these"))
@@ -1504,12 +1546,25 @@ impl<R: L1Rpc> VaultClient<R> {
         bytes_at(&held.ok_or("no account is away there")?, crossing::S_KEY)
     }
 
-    fn land(&self, first: u64, exits: &[Exit], index: usize, owner: &Address, data: &[u8]) -> Result<u64, String> {
+    fn legacy_exit(
+        &self, first: u64, exits: &[Exit], index: usize, paths: &LegacyPaths, landing: Option<(&Address, &[u8])>,
+    ) -> Result<u64, String> {
         let payer = self.payer()?;
         let exit = exits.get(index).ok_or("no exit of that number")?;
         if exits.len() > vault::MAX_EXITS {
             return Err("more exits than a batch has".into());
         }
+        let paths = paths.get_or_init(|| exit_tree(&self.vault_address, first, exits).1);
+        let claim = claim_data_with_path(first, exit, index, &paths[index]);
+        let Some((owner, data)) = landing else {
+            // The batch's current record chooses the payee for a settler exit.
+            let record = self.record(vault::BATCH_SEED, first);
+            let batch = self.rpc.data_prefix(&record, vault::BATCH_LEN)?.ok_or("the batch is not settled, or all it pays is claimed")?;
+            let to = vault::paid_to(batch.as_slice().try_into().map_err(|_| "not a batch's record")?, &exit.recipient);
+            let (recipient, paid) = (Pubkey::new_from_array(to), Pubkey::new_from_array(bytes_at(&batch, vault::B_PAYER)?));
+            let accounts = vec![rw(self.vault()), rw(record), rw(recipient), rw(paid)];
+            return self.send(&[self.ix(accounts, [&[vault::CLAIM][..], &claim].concat())], &[payer], CALL_UNITS);
+        };
         // The exit is to the account's address, or, given back, to its shell, which has that.
         let (key, shell) = match exit.kind {
             ledger_run::ACCOUNT => (Pubkey::new_from_array(exit.recipient), self.pda(&[crossing::SHELL_SEED, &exit.recipient])),
@@ -1525,7 +1580,7 @@ impl<R: L1Rpc> VaultClient<R> {
             // The record that the accounts of its owner cross, which one made below needs.
             let mover = self.pda(&[crossing::MOVER_SEED, &self.vault_address, owner]);
             let accounts = vec![signer(payer), rw(self.vault()), rw(batch), rw(paid), rw(key), rw(shell), ro(SYSTEM), ro(from), ro(mover)];
-            let data = [&[crossing::LAND][..], &claim_data(&self.vault_address, first, exits, index), &brings].concat();
+            let data = [&[crossing::LAND][..], &claim, &brings].concat();
             self.send(&[self.ix(accounts, data)], &[payer], CALL_UNITS)
         };
         if exit.kind != ledger_run::ACCOUNT {
@@ -2041,24 +2096,10 @@ impl<R: L1Rpc> L1Adapter for VaultClient<R> {
                 self.settle(header, cert, Work::Run(Steps { opening, packed: pack_items(items) }), false)
             }
             L1Action::Tidy => self.tidy(),
-            L1Action::ClaimExit { first, exits, index } => {
-                let payer = self.payer()?;
-                let exit = exits.get(*index).ok_or("no exit of that number")?;
-                if exits.len() > vault::MAX_EXITS {
-                    return Err("more exits than a batch has".into());
-                }
-                let data = [&[vault::CLAIM][..], &claim_data(&self.vault_address, *first, exits, *index)].concat();
-                // One addressed to the batch's settler is paid to the key that the batch's record has.
-                let record = self.record(vault::BATCH_SEED, *first);
-                let batch = self.rpc.data_prefix(&record, vault::BATCH_LEN)?.ok_or("the batch is not settled, or all it pays is claimed")?;
-                let to = vault::paid_to(batch.as_slice().try_into().map_err(|_| "not a batch's record")?, &exit.recipient);
-                let (recipient, paid) = (Pubkey::new_from_array(to), Pubkey::new_from_array(bytes_at(&batch, vault::B_PAYER)?));
-                let accounts = vec![rw(self.vault()), rw(record), rw(recipient), rw(paid)];
-                // Solana refuses it where the address would be left with less than an account's rent. Whoever sends this adds nothing to it: the exit waits until its address
-                // has enough ([`crate::ops::pay_exits`]).
-                self.send(&[self.ix(accounts, data)], &[payer], CALL_UNITS)
+            L1Action::ClaimExit { first, exits, index } => self.legacy_exit(*first, exits, *index, &LegacyPaths::new(), None),
+            L1Action::LandAccount { first, exits, index, owner, data } => {
+                self.legacy_exit(*first, exits, *index, &LegacyPaths::new(), Some((owner, data)))
             }
-            L1Action::LandAccount { first, exits, index, owner, data } => self.land(*first, exits, *index, owner, data),
             L1Action::LandEscaped { account, escape_data, owner, data } => self.land_escaped(account, escape_data, owner, data),
             L1Action::FetchToken { account } => self.fetch_token(account),
             L1Action::Slash { staker, evidence } => self.slash(staker, evidence),

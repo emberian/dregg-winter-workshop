@@ -31,7 +31,7 @@ use crate::book::{Held, PLAIN, PoolEnv, accounts_of, flows_of};
 use crate::note_history::{self, History, Told};
 use crate::holder::Holder;
 use crate::config::{NetworkManifest, RoleConfig, RoleKind, decode_hex_exact, load_ed25519_signing_key, load_secret_32, load_solana_keypair};
-use crate::l1::{L1Action, L1Adapter as _, L1Rpc, L1VaultSnapshot, MOST_ACCOUNTS, NoteOut, Payout, SolanaRpcL1Client, VaultClient, execution_name, is_opened_for};
+use crate::l1::{L1Action, L1Adapter as _, L1Rpc, L1VaultSnapshot, MOST_ACCOUNTS, NoteOut, PreparedPayout, SolanaRpcL1Client, VaultClient, execution_name, is_opened_for};
 use crate::wal::{Wal, WalRecord};
 
 #[derive(Debug, Subcommand)]
@@ -744,20 +744,21 @@ pub(crate) fn paid_by(node: &str, seq: u64) -> Result<(Header, Vec<Exit>, Vec<([
 /// Have L1 pay what batch `seq` pays, and what the batches do that settled with it, as the node at `node` shows them ([`pay_exits`]). The number of the last of them, or none where L1 has nothing left to pay of batch `seq`.
 pub(crate) fn pay_out(l1: &SolanaRpcL1Client, node: &str, seq: u64, lamports_only: bool) -> Result<Option<u64>, String> {
     let mut accounts = BTreeMap::new();
-    let all = l1.settled_with(seq, |n| {
+    let all = l1.settled_payout(seq, |n| {
         let (header, exits, out) = paid_by(node, n)?;
         accounts.extend(out);
         Ok((header, exits))
     })?;
     let Some(all) = all else { return Ok(None) };
-    pay_exits(l1, &all, &accounts, lamports_only)?;
-    Ok(Some(all.last))
+    pay_exits(&all, &accounts, lamports_only)?;
+    Ok(Some(all.payout().last))
 }
 
-/// Have L1 pay the exits of `all`, which it settled at once, with the `accounts` that come out in them. Whoever does this pays the fees and adds nothing to what anybody is paid: Solana opens
+/// Have L1 pay the exits of `batch`, which it settled at once, with the `accounts` that come out in them. Whoever does this pays the fees and adds nothing to what anybody is paid: Solana opens
 /// an address with the rent of an account or more, so an exit of less to an address with nothing at it waits there, for whoever has the address to put something at it. That is no failure.
 /// With `lamports_only` accounts and calls stay where they are too: landing an account costs who does it the account's rent.
-pub(crate) fn pay_exits<R: L1Rpc>(l1: &VaultClient<R>, all: &Payout, accounts: &BTreeMap<[u8; 32], Held>, lamports_only: bool) -> Result<(), String> {
+pub(crate) fn pay_exits<R: L1Rpc>(batch: &PreparedPayout<'_, R>, accounts: &BTreeMap<[u8; 32], Held>, lamports_only: bool) -> Result<(), String> {
+    let (l1, all) = (batch.client(), batch.payout());
     let (first, exits) = (all.first, &all.exits);
     let mut left = l1.unclaimed(first, exits.len())?;
     if lamports_only {
@@ -779,23 +780,23 @@ pub(crate) fn pay_exits<R: L1Rpc>(l1: &VaultClient<R>, all: &Payout, accounts: &
         let to = Pubkey::new_from_array(e.recipient);
         if is_token(e.kind) {
             let mint = Pubkey::new_from_array(bytes(&e.data));
-            let units = l1.execute_action(&L1Action::ClaimExit { first, exits: exits.clone(), index })
+            let units = batch.pay(index, None)
                 .map_err(|err| format!("exit {index}, {} units of the token {mint}: {err}. {to} has them at its associated token account, which has to be open", e.amount))?;
             return Ok(format!("exit {index}: {} units of the token {mint}, to the token account of {to} ({units} units)", e.amount));
         }
         let (has, shell) = there[&to];
-        let (action, what) = if let Some(a) = accounts.get(&e.recipient).filter(|_| e.kind == ACCOUNT) {
-            (L1Action::LandAccount { first, exits: exits.clone(), index, owner: a.owner, data: a.data.clone() }, "the account")
+        let (payment, what) = if let Some(a) = accounts.get(&e.recipient).filter(|_| e.kind == ACCOUNT) {
+            (batch.pay(index, Some((&a.owner, &a.data))), "the account")
         } else if e.kind == CALL {
             return Err(format!("exit {index} is a call for the program {to}: whoever has its accounts makes it"));
         } else if shell {
-            (L1Action::LandAccount { first, exits: exits.clone(), index, owner: [0; 32], data: vec![] }, "back, the account in")
+            (batch.pay(index, Some((&[0; 32], &[]))), "back, the account in")
         } else if e.recipient != SETTLER && has.saturating_add(e.amount) < least {
             return Ok(format!("exit {index}: {} lamports wait for {to}, which has {has}: Solana opens an address with {least} or more", e.amount));
         } else {
-            (L1Action::ClaimExit { first, exits: exits.clone(), index }, "to")
+            (batch.pay(index, None), "to")
         };
-        let units = l1.execute_action(&action).map_err(|err| format!("exit {index}, {} lamports, {what} {to}: {err}", e.amount))?;
+        let units = payment.map_err(|err| format!("exit {index}, {} lamports, {what} {to}: {err}", e.amount))?;
         there.insert(to, (has.saturating_add(e.amount), shell));
         Ok(format!("exit {index}: {} lamports, {what} {to} ({units} units)", e.amount))
     })
