@@ -7390,7 +7390,7 @@ mod tests {
         let kept = MempoolAction::CreateAccount { vk: [1; 4], commitment: [2; 4], number: 3, signer_pubkey_hex: None };
         let mut part = PublicPart {
             items: vec![action.into(), kept.into()], deposits: vec!["01".into()], step_keys: vec!["02".into()],
-            open_tickets: vec![3], opened_ggm_hex: vec!["04".into()], ..Default::default()
+            tickets_without: Some((2, 5, 1)), open_tickets: vec![3], opened_ggm_hex: vec!["04".into()], ..Default::default()
         };
         let mut idle = Idle::default();
         idle.orders.insert(0, IdleOrder { at: None, charge: 0, checks: 0, named: None, intent: None, opened: false });
