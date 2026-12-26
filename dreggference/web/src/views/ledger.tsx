@@ -130,14 +130,16 @@ export function Search(p: { chain: Chain; at: string }) {
   const [query, setQuery] = createSignal(""), [above, setAbove] = createSignal<Found & { is: "solana" }>(), [called, setCalled] = createSignal<Result[]>([]);
   const dir = directory(p.chain);
   // A slow reply must not take someone away from a different page or a newer search.
-  let revision = 0, wake: (() => void) | undefined;
+  let revision = 0, wake: (() => void) | undefined, drop: (() => void) | undefined;
+  /** An answer of the node, or nothing as soon as the search is another one: the next does not wait for a node that is slow with the last. */
+  const unless = <T,>(answer: Promise<T>) => Promise.race([answer, new Promise<undefined>(resolve => { drop = () => resolve(undefined); })]);
   // A submitted object name can arrive before the first snapshot. Reuse the in-flight read.
   const stopWaiting = () => { wake?.(); wake = undefined; };
   createEffect(() => {
     if (dir.read() || p.chain.link().is === "down" || (!dir.loading() && p.chain.state())) stopWaiting();
   });
-  const clear = (text: string) => { revision++; stopWaiting(); setQuery(text); setAbove(undefined); setCalled([]); find.clear(); };
-  onCleanup(() => { revision++; stopWaiting(); });
+  const clear = (text: string) => { revision++; stopWaiting(); drop?.(); setQuery(text); setAbove(undefined); setCalled([]); find.clear(); };
+  onCleanup(() => { revision++; stopWaiting(); drop?.(); });
   createEffect(on([() => p.at, p.chain.url], () => clear(""), { defer: true }));
   const go = (to: string) => { clear(""); location.hash = to; };
   const find = doing(async () => {
@@ -164,7 +166,7 @@ export function Search(p: { chain: Chain; at: string }) {
       const jobs = proofJobs(p.chain.status());
       const chains = [];
       if (p.chain.runs().markets && /^(ethereum|eth|base|robinhood( chain)?|solana|evm( chain)?( \d+)?|chains?)$/i.test(q)) {
-        const found = await chainHeads(p.chain).catch(() => undefined);
+        const found = await unless(chainHeads(p.chain).catch(() => undefined));
         if (revision !== start || found && found.network !== p.chain.network()) return;
         if (!found && !destinations.length && !objects.length) throw new Error("Chain records unavailable. Check the node connection.");
         for (const of of found?.rows ?? []) chains.push(recordLink({ kind: "chain", of }));
@@ -194,9 +196,7 @@ export function Search(p: { chain: Chain; at: string }) {
         return go(object ? objectHref(object) : network("account/" + q));
       }
     }
-    const response = await explore<{ found: Found | null }>(p.chain, "/find/" + q).catch(e => {
-      if (start === revision) throw new Error("Search failed. " + said(e));
-    });
+    const response = await unless(explore<{ found: Found | null }>(p.chain, "/find/" + q).catch(e => { throw new Error("Search failed. " + said(e)); }));
     if (start !== revision || !response) return;
     const f = response.found;
     if (f?.is === "batch") go(network("batch/" + f.seq)); else if (f?.is === "transaction") go(network("tx/" + f.digest)); else if (f?.is === "account") go(network("account/" + f.address));

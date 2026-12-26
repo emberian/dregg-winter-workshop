@@ -1630,7 +1630,7 @@ impl Common {
             "batches": dec(s.seq), "slot": dec(s.ledger.slot), "commitment": hex::encode(s.ledger.commitment()),
             "light": self.view().and_then(|v| v.package(self.walk(v.header.epoch)).ok()).map_or(String::new(), hex::encode), "of": of,
             "agents": s.agents.iter().map(|(k, a)| crate::agent::shown(k, a, s.ledger.slot + 1)).collect::<Vec<_>>(),
-            "pool": s.pool.map(|p| json!({ "lamports": dec(p.lamports), "tokens": dec(p.tokens) })),
+            "pool": self.env.pool.as_ref().zip(s.pool).map(|(k, p)| json!({ "lamports": dec(p.lamports), "tokens": dec(p.tokens), "feeParts": dec(k.amm.terms.fee.parts) })),
             "contracts": s.contracts.iter().map(|(k, (t, c))| contract(k, t, c))
                 .chain(s.kernel_contracts.iter().map(|(k, (t, c))| kernel_contract(k, t, c)))
                 .collect::<Vec<_>>(),

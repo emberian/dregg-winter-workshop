@@ -4,7 +4,7 @@ import { For, type JSX, Match, Show, Switch, createEffect, createMemo, createSig
 import type { Chain } from "../chain";
 import { TOKEN, ago, base58, decimal, dial, money, plainly, size, sol, some, token, units } from "../format";
 import type { Session } from "../session";
-import type { Cleared } from "../../wallet-ext/src/node";
+import type { Cleared, NodeState } from "../../wallet-ext/src/node";
 import { InvoiceDrawer } from "./named_invoice";
 import { Unsaved } from "./keys";
 import { To, addressed } from "./names";
@@ -16,6 +16,8 @@ import { Choice, Copy, Facts, Field, Go, Lines, Panel, Rows, Sum, Tabs, Turn, ba
 
 /** Lamports the network takes for a payment into notes. */
 const FEE = 5_000n;
+/** What the pool keeps, in parts of 10,000. A node of before 26 December 2026 does not say, and each of them has the manifest's 30. */
+const feeOf = (pool: NonNullable<NodeState["pool"]> & { feeParts?: string }) => BigInt(pool.feeParts ?? "30");
 
 type Way = "add" | "swap" | "limit" | "order" | "send" | "receive";
 const PRIVATE = [["swap", "Swap"], ["limit", "Limit order"]] as const;
@@ -193,7 +195,7 @@ function Trade(p: { chain: Chain; session: Session; hand: Hand; is: "swap" | "li
   const localQuote = createMemo(() => {
     const l = p.chain.state()?.pool, n = give();
     if (!l || !n) return undefined;
-    const res = quoteConstantProductLocal(BigInt(l.lamports), BigInt(l.tokens), sell(), n, 30n);
+    const res = quoteConstantProductLocal(BigInt(l.lamports), BigInt(l.tokens), sell(), n, feeOf(l));
     recordQuoteMs(res.quoteMs);
     return res.paysAtoms > 0n ? { give: n, pays: res.paysAtoms, impact: res.impactPct } : { error: "Amount is too small for one atom of output." };
   });

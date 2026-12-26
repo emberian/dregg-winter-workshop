@@ -380,6 +380,17 @@ try {
     await search("Ethereum", "#/network/chains/evm-1");
     await search(b, "#/network/sealed/order/" + b);
     check("search resolves chains and open intents", root.innerText.includes("Too few shares"));
+    // The node never answers the first search. The next one goes at once.
+    const usual = window.fetch;
+    window.fetch = (url, options) => String(url).includes("/explore/find/77") ? new Promise(() => {}) : usual(url, options);
+    el(".search-trigger").click();
+    input(el(".lookup input"), "77"); el(".lookup form").requestSubmit(); await tick();
+    check("a search is under way", el(".lookup .go button").disabled);
+    input(el(".lookup input"), "batch 1"); await tick();
+    el(".lookup form").requestSubmit();
+    await wait(() => location.hash === "#/network/batch/1" && !el(".lookup input"), "a second search");
+    check("a new search ends the one under way", true);
+    window.fetch = usual;
     const probe = document.createElement("div"); document.body.append(probe);
     dispose = render(() => Told({ chain: window.testChain, step, pool: "1" }), probe);
     check("batch links to the canonical shielded account", probe.querySelector('a[href="#/markets/notes/' + base58(b) + '"]'));
