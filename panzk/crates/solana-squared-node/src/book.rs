@@ -937,11 +937,11 @@ pub struct DeskState {
 pub struct Seats {
     /// The registrations of members that batches have brought, by epoch and place in the roster, each with whether it came before its epoch began. Those of the first epoch are in the manifest. The
     /// members of whom an epoch's tickets are have to be the same for everybody who opens one, so they are the state's.
-    keys: BTreeMap<(u64, u32), (Vec<u8>, bool)>,
+    keys: Arc<BTreeMap<(u64, u32), (Arc<[u8]>, bool)>>,
     /// Who has the seats from an epoch on, for each epoch in which some went to others (Lean `CommitteeSeats.Rosters`). Before the first of them they are the manifest's members'.
-    held: BTreeMap<u64, Vec<Holder>>,
+    held: Arc<BTreeMap<u64, Arc<Vec<Holder>>>>,
     /// The slabs of tickets after the manifest's, as the members register them (Lean `EpochKeyReplenishment.Book`), by slab.
-    slabs: BTreeMap<u32, Slab>,
+    slabs: Arc<BTreeMap<u32, Arc<Slab>>>,
     /// How many slabs there have been, the manifest's among them: the number of the next. Zero while no batch has brought one.
     made: u32,
     /// The slabs that makers of batches said they give tickets of, each with how far they had come when they last said so.
@@ -981,7 +981,7 @@ impl Seats {
     /// Who has the seats in `epoch`: for good for that of the state's next batch and the one after it, and as far as is said now for the next but one.
     pub fn holders(&self, env: &Env, epoch: u64) -> Vec<Holder> {
         let first = || env.members.iter().map(|k| Holder { key: *k, endpoint: String::new() }).collect();
-        self.held.range(..=epoch).next_back().map_or_else(first, |h| h.1.clone())
+        self.held.range(..=epoch).next_back().map_or_else(first, |h| h.1.as_ref().clone())
     }
 
     pub fn members(&self, env: &Env, epoch: u64) -> Vec<[u8; 32]> {
@@ -1010,7 +1010,7 @@ impl Seats {
             if self.gives(env, now, &g) {
                 let mut then = self.holders(env, now + 2);
                 then[g.member as usize] = g.offer.to;
-                self.held.insert(now + 2, then);
+                Arc::make_mut(&mut self.held).insert(now + 2, Arc::new(then));
             }
         }
     }
@@ -1025,13 +1025,19 @@ impl Seats {
             if epoch == 0 || !(now..=now + 1).contains(&epoch) || self.has(epoch, member) || !env.registers(self, &r) {
                 continue;
             }
-            self.keys.insert((epoch, member), (b, epoch > now));
+            Arc::make_mut(&mut self.keys).insert((epoch, member), (b.into(), epoch > now));
         }
         // Those of the epoch before stay: a member that was away is shown its last batch.
         let kept = env.shares.epoch_of(seq + 1).saturating_sub(1);
-        self.keys.retain(|k, _| k.0 >= kept);
-        let from = self.held.range(..=kept).next_back().map(|h| *h.0);
-        self.held.retain(|e, _| from.is_none_or(|f| *e >= f));
+        // A no-op retain must not detach an entire snapshot.
+        if self.keys.keys().next().is_some_and(|k| k.0 < kept) {
+            Arc::make_mut(&mut self.keys).retain(|k, _| k.0 >= kept);
+        }
+        if let Some((&from, _)) = self.held.range(..=kept).next_back()
+            && self.held.keys().next().is_some_and(|e| *e < from)
+        {
+            Arc::make_mut(&mut self.held).retain(|e, _| *e >= from);
+        }
     }
 
     // --- The keys of the vault's committee ---
@@ -1111,7 +1117,7 @@ impl Seats {
 
     /// The slabs after the manifest's that are made, each of the members that registered it. `first`: the manifest's.
     pub fn later(&self, env: &Env, first: &TicketSlab) -> Vec<Later> {
-        let one = |(id, s): (&u32, &Slab)| Later::of(first, &self.roster(env, s.epoch), self.members(env, s.epoch), *id, &s.words);
+        let one = |(id, s): (&u32, &Arc<Slab>)| Later::of(first, &self.roster(env, s.epoch), self.members(env, s.epoch), *id, &s.words);
         self.slabs.iter().filter(|s| s.1.made).map(one).collect()
     }
 
@@ -1188,16 +1194,24 @@ impl Seats {
         for w in words.iter().take(2 * env.members.len()) {
             let Some((b, k)) = hex::decode(w).ok().and_then(|b| SlabKeys::from_bytes(&b).map(|k| (b, k))) else { continue };
             if self.takes_slab(env, seq, &k) {
-                self.slabs.entry(k.slab).or_insert_with(|| Slab { epoch: k.epoch, ..Slab::default() }).words.insert(k.member, b);
+                let slab = Arc::make_mut(&mut self.slabs).entry(k.slab).or_insert_with(|| Arc::new(Slab { epoch: k.epoch, ..Slab::default() }));
+                Arc::make_mut(slab).words.insert(k.member, b);
                 self.made = self.made.max(k.slab + 1);
             }
         }
         let (all, opens, begins) = (env.members.len(), Self::opens(env), env.shares.epoch_of(seq + 1));
-        for s in self.slabs.values_mut().filter(|s| !s.made) {
-            if s.words.len() >= opens {
-                s.enough.get_or_insert(seq);
+        let changes = |s: &Slab| {
+            let enough = s.enough.or_else(|| (s.words.len() >= opens).then_some(seq));
+            let made = s.words.len() == all || enough.is_some_and(|at| s.epoch <= begins && seq >= at.saturating_add(GRACE));
+            (!s.made && (made || enough != s.enough)).then_some((enough, made))
+        };
+        if self.slabs.values().any(|s| changes(s).is_some()) {
+            for slab in Arc::make_mut(&mut self.slabs).values_mut() {
+                if let Some(update) = changes(slab) {
+                    let s = Arc::make_mut(slab);
+                    (s.enough, s.made) = update;
+                }
             }
-            s.made = s.words.len() == all || s.enough.is_some_and(|at| s.epoch <= begins && seq >= at.saturating_add(GRACE));
         }
         // Its word of a slab that is there, and no less than was said before.
         if let Some((slab, n)) = given.filter(|g| env.slab_tickets != 0 && self.is_made(g.0)) {
@@ -1206,7 +1220,9 @@ impl Seats {
         }
         // Those of the epoch before stay, as the members' keys do.
         let kept = env.shares.epoch_of(seq + 1).saturating_sub(1);
-        self.slabs.retain(|_, s| s.epoch >= kept);
+        if self.slabs.values().any(|s| s.epoch < kept) {
+            Arc::make_mut(&mut self.slabs).retain(|_, s| s.epoch >= kept);
+        }
         self.given.retain(|id, _| if *id == tickets::SLAB { env.roster.epoch >= kept } else { self.slabs.contains_key(id) });
     }
 
@@ -1217,7 +1233,7 @@ impl Seats {
 
     /// The slabs for a status: each with its epoch, how many members have registered and which, whether it is made, and how many of its tickets are given.
     pub fn slabs_json(&self, env: &Env, seq: u64) -> Value {
-        let one = |(id, s): (&u32, &Slab)| json!({ "slab": id, "epoch": s.epoch.to_string(), "registered": s.words.len(), "seats": s.words.keys().collect::<Vec<_>>(), "made": s.made, "given": self.given_of(*id) });
+        let one = |(id, s): (&u32, &Arc<Slab>)| json!({ "slab": id, "epoch": s.epoch.to_string(), "registered": s.words.len(), "seats": s.words.keys().collect::<Vec<_>>(), "made": s.made, "given": self.given_of(*id) });
         json!({
             "tickets": env.slab_tickets,
             "first_given": self.given_of(tickets::SLAB),
@@ -1618,22 +1634,22 @@ impl DeskState {
         }
         w.bytes(&serde_json::to_vec(&(&self.window, &self.cleared)).expect("a window is JSON"));
         w.u32(self.seats.keys.len() as u32);
-        for ((epoch, _), (b, in_time)) in &self.seats.keys {
+        for ((epoch, _), (b, in_time)) in self.seats.keys.iter() {
             w.u64(*epoch);
             w.u8(u8::from(*in_time));
             w.bytes(b);
         }
         w.u32(self.seats.held.len() as u32);
-        for (epoch, holders) in &self.seats.held {
+        for (epoch, holders) in self.seats.held.iter() {
             w.u64(*epoch);
-            for h in holders {
+            for h in holders.iter() {
                 w.fixed(&h.key);
                 w.bytes(h.endpoint.as_bytes());
             }
         }
         w.u32(self.seats.made);
         w.u32(self.seats.slabs.len() as u32);
-        for (slab, s) in &self.seats.slabs {
+        for (slab, s) in self.seats.slabs.iter() {
             w.u32(*slab);
             w.u64(s.epoch);
             w.opt(s.enough.as_ref(), |w, at| w.u64(*at));
@@ -1721,22 +1737,22 @@ impl DeskState {
             let trades: (Vec<Resting>, Option<Cleared>) = serde_json::from_slice(r.slice(MOST)?).ok()?;
             let seat = |r: &mut BinReader<'_>| {
                 let (epoch, in_time, b) = (r.u64()?, r.u8()? == 1, r.vec(1 << 16)?);
-                Some(((epoch, decode_registration(&b)?.schedule.member), (b, in_time)))
+                Some(((epoch, decode_registration(&b)?.schedule.member), (Arc::from(b), in_time)))
             };
             let keys = (0..r.u32()?).map(|_| seat(&mut r)).collect::<Option<_>>()?;
             let holder = |r: &mut BinReader<'_>| Some(Holder { key: r.fixed()?, endpoint: String::from_utf8(r.vec(MOST_ENDPOINT)?).ok()? });
-            let held = (0..r.u32()?).map(|_| Some((r.u64()?, env.members.iter().map(|_| holder(&mut r)).collect::<Option<_>>()?))).collect::<Option<_>>()?;
+            let held = (0..r.u32()?).map(|_| Some((r.u64()?, Arc::new(env.members.iter().map(|_| holder(&mut r)).collect::<Option<_>>()?)))).collect::<Option<_>>()?;
             let made_slabs = r.u32()?;
             let slab = |r: &mut BinReader<'_>| {
                 let (id, epoch, enough, made) = (r.u32()?, r.u64()?, r.opt(BinReader::u64)?, r.u8()?);
                 let word = |r: &mut BinReader<'_>| r.vec(256).and_then(|b| Some((SlabKeys::from_bytes(&b)?.member, b)));
                 (made <= 1).then_some(())?;
-                Some((id, Slab { epoch, enough, made: made == 1, words: (0..r.u32()?).map(|_| word(r)).collect::<Option<_>>()? }))
+                Some((id, Arc::new(Slab { epoch, enough, made: made == 1, words: (0..r.u32()?).map(|_| word(r)).collect::<Option<_>>()? })))
             };
             let slabs = (0..r.u32()?).map(|_| slab(&mut r)).collect::<Option<_>>()?;
             let given = (0..r.u32()?).map(|_| Some((r.u32()?, r.u32()?))).collect::<Option<_>>()?;
             let steps = (0..r.u32()?).map(|_| Some(((r.u64()?, r.u32()?), r.fixed()?))).collect::<Option<_>>()?;
-            let seats = Seats { keys, held, slabs, made: made_slabs, given, steps };
+            let seats = Seats { keys: Arc::new(keys), held: Arc::new(held), slabs: Arc::new(slabs), made: made_slabs, given, steps };
             let names = Arc::new(Names::from_bytes(&env.inst, r.slice(MOST)?)?);
             let studio = Arc::new(Studio::from_bytes(r.slice(MOST)?)?);
             let leaves = notes.as_ref().map_or(&[][..], |n| &n.2);
@@ -5541,6 +5557,19 @@ mod tests {
         w.history.finish(&mut w.state);
         assert_eq!(w.state.to_bytes(), expected.to_bytes());
         assert_eq!(original.to_bytes(), before);
+    }
+
+    #[test]
+    fn snapshot_changes_only_detach_the_edited_slab() {
+        let mut old = Seats::default();
+        for id in [1, 2] {
+            Arc::make_mut(&mut old.slabs).insert(id, Arc::new(Slab { words: [(0, vec![7; 128])].into(), ..Default::default() }));
+        }
+        let mut next = old.clone();
+        assert!(Arc::ptr_eq(&old.slabs, &next.slabs));
+        Arc::make_mut(Arc::make_mut(&mut next.slabs).get_mut(&1).unwrap()).words.insert(1, vec![9; 128]);
+        assert!(Arc::ptr_eq(&old.slabs[&2], &next.slabs[&2]));
+        assert!(!old.has_slab(1, 1) && next.has_slab(1, 1));
     }
 
     #[test]

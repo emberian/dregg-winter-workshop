@@ -414,7 +414,8 @@ pub struct View {
     pub header: Header,
     pub cert: Certificate,
     pub availability: Availability,
-    pub state: DeskState,
+    /// Also the input to the following batch. Both indexes own the same immutable state.
+    pub state: Arc<DeskState>,
 }
 
 fn packed(out: &mut Vec<u8>, c: &Certificate) {
@@ -1496,7 +1497,7 @@ impl Common {
                 }
             };
             self.save(&state, &s.after)?;
-            self.show(View { header: s.header, cert: s.cert, availability: s.availability, state });
+            self.show(View { header: s.header, cert: s.cert, availability: s.availability, state: Arc::new(state) });
             new.push(seq);
         }
     }
@@ -1524,7 +1525,7 @@ impl Common {
         }
         (self.views, self.before) = (BTreeMap::new(), BTreeMap::new());
         let seq = s.header.seq;
-        self.show(View { header: s.header, cert: s.cert, availability: s.availability, state });
+        self.show(View { header: s.header, cert: s.cert, availability: s.availability, state: Arc::new(state) });
         let mut new = vec![seq];
         new.extend(self.go_on()?);
         Ok(new)
@@ -1532,7 +1533,7 @@ impl Common {
 
     fn show(&mut self, v: View) {
         self.knows_seats(&v.state);
-        self.before.insert(v.state.seq, Arc::new(v.state.clone()));
+        self.before.insert(v.state.seq, Arc::clone(&v.state));
         self.views.insert(v.header.seq, v);
         self.let_go();
     }
@@ -1565,7 +1566,7 @@ impl Common {
             });
             match there {
                 Ok((state, s)) => {
-                    self.show(View { header: s.header, cert: s.cert, availability: s.availability, state });
+                    self.show(View { header: s.header, cert: s.cert, availability: s.availability, state: Arc::new(state) });
                     break;
                 }
                 Err(e) => {
@@ -1598,7 +1599,7 @@ impl Common {
         let Some(l) = &self.l1 else { return Value::Null };
         let settled = match self.last_settled() {
             None => Some(self.genesis.as_ref()),
-            Some(s) => self.views.get(&s).map(|v| &v.state),
+            Some(s) => self.views.get(&s).map(|v| v.state.as_ref()),
         };
         vault_json(l, self.l1_slot, settled.map(|s| &s.ledger))
     }

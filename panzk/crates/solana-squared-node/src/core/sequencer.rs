@@ -895,7 +895,7 @@ impl Sequencer {
         }
         let (head, (last, light)) = restored(c, &replay)?;
         if let Some((header, cert, availability)) = light.filter(|l| l.0.post_state == head.ledger.commitment()) {
-            c.show(View { header, cert, availability, state: head.clone() });
+            c.show(View { header, cert, availability, state: Arc::new(head.clone()) });
         }
         let mut resume = BTreeMap::new();
         for ((seq, _), (_, b)) in replay.sequencer_proposals.range((head.seq, 0)..) {
@@ -3457,7 +3457,7 @@ impl Sequencer {
             n.put(seq, &q.a.after.records)?;
         }
         q.cert = Some(cert.clone());
-        c.show(View { header: q.a.header, cert, availability: q.a.availability.clone(), state: q.a.after.clone() });
+        c.show(View { header: q.a.header, cert, availability: q.a.availability.clone(), state: Arc::new(q.a.after.clone()) });
         let mut out = q.tell_all();
         out.push(NodeEffect::WsBroadcast(WsEvent::BatchCertified {
             seq,
@@ -4060,6 +4060,29 @@ mod tests {
     use crate::wire::RpcRequest;
     use panzk_zkvm::solana_squared::solana_key;
     use panzk_zkvm::solana_squared::step::Keys;
+
+    #[test]
+    fn a_certified_view_and_the_next_batch_share_one_snapshot() {
+        use panzk_zkvm::solana_squared::batch::{Availability, publish};
+        use panzk_zkvm::solana_squared::operator::Certificate;
+        use dsig_solana_wire::bridge_vault::{Header, HEADER_BYTES};
+        let dir = tempfile::tempdir().unwrap();
+        let made = generate_cluster_configs(&KeygenOptions { max_seqs: 2, max_rounds: 1, ticket_bits: 0, pool: false, ..KeygenOptions::new(dir.path().join("net")) }).unwrap();
+        let mut node = NodeCore::open(&RoleConfig::load(&made.sequencer).unwrap(), &made.manifest).unwrap();
+        let c = &mut node.common;
+        let mut next = c.newest().clone();
+        next.seq = 1;
+        let data = b"one batch";
+        c.show(super::View {
+            state: next.into(),
+            header: Header::from_bytes(&[0; HEADER_BYTES]),
+            cert: Certificate { members: vec![], signatures: vec![], stakes: vec![] },
+            availability: Availability::open_under(&[7; 50], data, &publish(data).unwrap().1).unwrap(),
+        });
+        assert_eq!(c.newest().seq, 1);
+        assert!(std::ptr::eq(c.state(), c.newest()));
+        assert_eq!(c.genesis.seq, 0);
+    }
 
     /// A stranger that brings each good proof just before its lease is over makes no lease longer, nor what a root that nobody makes is waited for.
     #[test]
