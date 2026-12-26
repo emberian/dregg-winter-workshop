@@ -138,6 +138,48 @@ decreasing_by exact sub_succ_lt h
 /-- `n.max(1).next_power_of_two().trailing_zeros()` (`KeyWeight.ceilLog2`). -/
 @[inline] def ceilLog2 (n : UInt64) : UInt64 := bitsOf ((max n 1) - 1)
 
+/-- Every `i < n` meets `p`. -/
+@[inline] def all (n : UInt64) (p : UInt64 → Bool) : Bool := loop n (fun acc i => acc && p i) 0 true
+
+/-- Trailing zero bits of `x` (`0` when `x == 0`, else the least `u < 64` with `bit x u`). -/
+@[inline] def ctz (x : UInt64) : UInt64 :=
+  loop 64 (fun acc k => if acc == 64 && bit x k then k else acc) 0 64 % 64
+
+/-- Largest `sh < 64` with `2^sh ≤ count` and `2^sh ∣ b`. -/
+@[inline] def bestShift (b count : UInt64) : UInt64 :=
+  loop 63 (fun best k =>
+    let k1 := k + 1
+    let p := pow2 k1
+    if p ≤ count && b % p == 0 then k1 else best) 0 0
+
+/-- Verified dyadic shift `sh < 64` with `1 ≤ 2^sh ≤ count` and `2^sh ∣ b`. -/
+@[inline] def validShift (b count : UInt64) : UInt64 :=
+  if bestShift b count < 64 && pow2 (bestShift b count) ≤ count && b % pow2 (bestShift b count) == 0 then
+    bestShift b count
+  else 0
+
+theorem dyadic_dec (b : UInt64) {count : UInt64} (h : 0 < count) :
+    (count - pow2 (validShift b count)).toNat < count.toNat := by
+  have hc : 0 < count.toNat := UInt64.lt_iff_toNat_lt.1 h
+  have hsh : validShift b count < 64 ∧ pow2 (validShift b count) ≤ count := by
+    unfold validShift
+    split
+    · rename_i hif
+      simp only [Bool.and_eq_true, decide_eq_true_eq, beq_iff_eq] at hif
+      exact ⟨hif.1.1, hif.1.2⟩
+    · refine ⟨by decide, UInt64.le_iff_toNat_le.2 ?_⟩
+      change 1 ≤ count.toNat
+      omega
+  have hlt64 : (validShift b count).toNat < 64 := UInt64.lt_iff_toNat_lt.1 hsh.1
+  have hp_pos : 0 < (pow2 (validShift b count)).toNat := by
+    unfold pow2
+    simp only [UInt64.toNat_shiftLeft, UInt64.toNat_one, Nat.mod_eq_of_lt hlt64, Nat.shiftLeft_eq, Nat.one_mul]
+    rw [Nat.mod_eq_of_lt (Nat.pow_lt_pow_right (by decide : 1 < 2) hlt64)]
+    exact Nat.two_pow_pos _
+  have hle : (pow2 (validShift b count)).toNat ≤ count.toNat := UInt64.le_iff_toNat_le.1 hsh.2
+  rw [UInt64.toNat_sub_of_le _ _ hsh.2]
+  omega
+
 section ops
 
 variable {H : Type} [Ops H]
@@ -167,6 +209,9 @@ local infixl:70 " ⊠ " => Ops.mul
 @[inline] def eqBit (x : H) (b : Bool) : H := if b then x else one ⊞ x
 
 @[inline] def eqIdx (b n i : UInt64) : H := Ops.eq b n i
+
+@[inline] def eqIdx0 (b n i : UInt64) : H :=
+  if n == 0 then one else eqIdx b n i
 
 /-- `eqPair` of two vectors of `rn` and `hn` entries, `rl` and `hl` of them
     coordinates and the rest zeros. -/
@@ -588,6 +633,61 @@ local infixl:70 " ⊠ " => Ops.mul
     eqIdx hb (min stride hn) (base % pow2 stride) ⊠
       Kept.shifted lb ln n hib hin n 0 (base / pow2 stride) count
 
+/-- 5-limb `BinExt` slot factor `Σ_{i < 5} eqIdx(tauP, 5*j + i) * eqIdx(rho[..3], i)`,
+    shared across all link and triple rules via `Arena::shared`. -/
+@[inline] def slotLimbFac (pb pn hb j : UInt64) : H :=
+  sum 5 fun i => eqIdx pb pn (5 * j + i) ⊠ eqIdx hb 3 i
+
+@[inline] def offAt (H : Type) [Ops H] (ptr recStep col pi : UInt64) : UInt64 :=
+  rd H (ptr + recStep * pi + col)
+
+/-- Whether `np` offsets from `base` form `np / 5` 8-word-aligned 5-limb `BinExt` slots. -/
+@[inline] def isSlotSide (H : Type) [Ops H] (base np ptr recStep col : UInt64) : Bool :=
+  10 ≤ np && np % 5 == 0 &&
+    all (np / 5) fun j =>
+      let w0 := base + offAt H ptr recStep col (5 * j)
+      w0 % 8 == 0 && all 5 fun i => offAt H ptr recStep col (5 * j + i) == offAt H ptr recStep col (5 * j) + i
+
+/-- One side of a `ct = 1` fixed-lane `Link` rule across `np` items, contracting 5-limb `BinExt`
+    slots (`SlotEquality`) and factoring shared high `EqTable` blocks above 12 bits. -/
+@[specialize] def fixedSide (pb pn hb hn base np ptr recStep col : UInt64) : H :=
+  if np == 0 then zero
+  else if 3 ≤ hn && isSlotSide H base np ptr recStep col then
+    let ns := np / 5
+    let q0 := (base + offAt H ptr recStep col 0) / 8
+    if 15 < hn && all ns (fun j => ((base + offAt H ptr recStep col (5 * j)) / 8) / 4096 == q0 / 4096) then
+      (sum ns fun j => slotLimbFac pb pn hb j ⊠ eqIdx (hb + 3) 12 (((base + offAt H ptr recStep col (5 * j)) / 8) % 4096)) ⊠
+        eqIdx (hb + 15) (hn - 15) (q0 / 4096)
+    else
+      sum ns fun j => slotLimbFac pb pn hb j ⊠ eqIdx0 (hb + 3) (hn - 3) ((base + offAt H ptr recStep col (5 * j)) / 8)
+  else if 12 < hn && all np (fun pi => (base + offAt H ptr recStep col pi) / 4096 == (base + offAt H ptr recStep col 0) / 4096) then
+    (sum np fun pi => eqIdx pb pn pi ⊠ eqIdx hb 12 ((base + offAt H ptr recStep col pi) % 4096)) ⊠
+      eqIdx (hb + 12) (hn - 12) ((base + offAt H ptr recStep col 0) / 4096)
+  else
+    sum np fun pi => eqIdx pb pn pi ⊠ eqIdx hb hn (base + offAt H ptr recStep col pi)
+
+/-- One side of a `Link` or `Triple` rule across `np` items, factoring `Kept.shifted` out of the
+    `pi` sum whenever every item shares the high block `base / 2^stride`, and contracting 5-limb
+    `BinExt` slots when aligned. -/
+@[specialize] def stridedSide (pb pn lb ln hb hn base stride ct np ptr recStep col : UInt64) : H :=
+  if ct == 0 || np == 0 then zero
+  else if stride < 64 && all np (fun pi => (base + offAt H ptr recStep col pi) / pow2 stride == base / pow2 stride) then
+    let hib := hb + stride
+    let hin := sub0 hn stride
+    let n := max ln hin
+    let lowSum :=
+      if 3 ≤ stride && 3 ≤ hn && isSlotSide H base np ptr recStep col then
+        let ns := np / 5
+        let mid := min stride hn - 3
+        sum ns fun j =>
+          slotLimbFac pb pn hb j ⊠
+            eqIdx0 (hb + 3) mid (((base + offAt H ptr recStep col (5 * j)) % pow2 stride) / 8)
+      else
+        sum np fun pi => eqIdx pb pn pi ⊠ eqIdx hb (min stride hn) ((base + offAt H ptr recStep col pi) % pow2 stride)
+    lowSum ⊠ Kept.shifted lb ln n hib hin n 0 (base / pow2 stride) ct
+  else
+    sum np fun pi => eqIdx pb pn pi ⊠ strided lb ln hb hn (base + offAt H ptr recStep col pi) stride ct
+
 /-- `KeyWeight.linkWeight`. -/
 @[specialize] def linkWeight (rb rn lb ln pb pn : UInt64) (betaT : H) (hb hn : UInt64) : H :=
   let ranges := sumIf (rd H 7) (fun ri => rd H (rd H 8 + 9 * ri + 6) != 0) fun ri =>
@@ -595,29 +695,28 @@ local infixl:70 " ⊠ " => Ops.mul
     let s := wordStart H (rd H r) + rd H (r + 1)
     let d := wordStart H (rd H (r + 3)) + rd H (r + 4)
     let ct := rd H (r + 6)
+    let np := rd H (r + 7)
     let pairs := rd H (r + 8)
     eqIdx rb rn ri ⊠
       if ct == 1 && hn ≤ 26 then
-        eqIdx lb ln 0 ⊠ sum (rd H (r + 7)) fun pi =>
-          eqIdx pb pn pi ⊠ (eqIdx hb hn (s + rd H (pairs + 2 * pi)) ⊞
-            eqIdx hb hn (d + rd H (pairs + 2 * pi + 1)))
+        eqIdx lb ln 0 ⊠
+          (fixedSide pb pn hb hn s np pairs 2 0 ⊞
+            fixedSide pb pn hb hn d np pairs 2 1)
       else
-        sum (rd H (r + 7)) fun pi =>
-          eqIdx pb pn pi ⊠
-            (strided lb ln hb hn (s + rd H (pairs + 2 * pi)) (rd H (r + 2)) ct ⊞
-              strided lb ln hb hn (d + rd H (pairs + 2 * pi + 1)) (rd H (r + 5)) ct)
+        stridedSide pb pn lb ln hb hn s (rd H (r + 2)) ct np pairs 2 0 ⊞
+          stridedSide pb pn lb ln hb hn d (rd H (r + 5)) ct np pairs 2 1
   let triples := sumIf (rd H 9) (fun ti => rd H (rd H 10 + 12 * ti + 9) != 0) fun ti =>
     let t := rd H 10 + 12 * ti
     let a := wordStart H (rd H t) + rd H (t + 1)
     let b := wordStart H (rd H (t + 3)) + rd H (t + 4)
     let c := wordStart H (rd H (t + 6)) + rd H (t + 7)
     let ct := rd H (t + 9)
+    let np := rd H (t + 10)
     let tr := rd H (t + 11)
-    betaT ⊠ eqIdx rb rn ti ⊠ sum (rd H (t + 10)) fun pi =>
-      eqIdx pb pn pi ⊠
-        (strided lb ln hb hn (a + rd H (tr + 3 * pi)) (rd H (t + 2)) ct ⊞
-          strided lb ln hb hn (b + rd H (tr + 3 * pi + 1)) (rd H (t + 5)) ct ⊞
-          strided lb ln hb hn (c + rd H (tr + 3 * pi + 2)) (rd H (t + 8)) ct)
+    betaT ⊠ eqIdx rb rn ti ⊠
+      (stridedSide pb pn lb ln hb hn a (rd H (t + 2)) ct np tr 3 0 ⊞
+        stridedSide pb pn lb ln hb hn b (rd H (t + 5)) ct np tr 3 1 ⊞
+        stridedSide pb pn lb ln hb hn c (rd H (t + 8)) ct np tr 3 2)
   ranges ⊞ triples
 
 /-- `KeyWeight.dynWeight`. -/
@@ -661,6 +760,128 @@ local infixl:70 " ⊠ " => Ops.mul
   if w ≤ n then Ops.mono b w i
   else prod w fun u => if bit i u then vat b n u else one
 
+@[inline] def mono0 (b n w i : UInt64) : H :=
+  if w == 0 then one else mono b n w i
+
+@[inline] def sel18 (c : UInt64)
+    (d0 d1 d2 d3 d4 d5 d6 d7 d8 d9 d10 d11 d12 d13 d14 d15 d16 d17 : H) : H :=
+  if c == 0 then d0 else if c == 1 then d1 else if c == 2 then d2 else if c == 3 then d3
+  else if c == 4 then d4 else if c == 5 then d5 else if c == 6 then d6 else if c == 7 then d7
+  else if c == 8 then d8 else if c == 9 then d9 else if c == 10 then d10 else if c == 11 then d11
+  else if c == 12 then d12 else if c == 13 then d13 else if c == 14 then d14 else if c == 15 then d15
+  else if c == 16 then d16 else d17
+
+@[inline] def cbSum (k s1 : UInt64) (ab : Bool) : UInt64 :=
+  (if ab then 1 else 0) + (if k % 2 == 1 then s1 else 0) + (k / 2)
+
+@[inline] def cbState (t s1 : UInt64) (ab : Bool) (p00 p01 p10 p11 : H)
+    (d0 d1 d2 d3 d4 d5 d6 d7 d8 d9 d10 d11 d12 d13 d14 d15 d16 d17 : H) : H :=
+  if s1 < t then zero
+  else
+    sumIf (2 * (s1 + 1)) (fun k => cbSum k s1 ab / 2 == t) fun k =>
+      sel18 (k / 2) d0 d1 d2 d3 d4 d5 d6 d7 d8 d9 d10 d11 d12 d13 d14 d15 d16 d17 ⊠
+        pick (k % 2 == 1) (cbSum k s1 ab % 2 == 1) p00 p01 p10 p11
+
+/-- Carry-automaton recurrence over an aligned subcube `t < 2^steps`, reading the single
+    `MonoTable` rooted at `z` via shifted indices `(a + c) * 2^(zOff + steps)` so zero auxiliary
+    monomial tables are allocated. -/
+@[specialize] def cbRun (z zw w zOff s1 hb hn steps a u : UInt64)
+    (d0 d1 d2 d3 d4 d5 d6 d7 d8 d9 d10 d11 d12 d13 d14 d15 d16 d17 : H) : H :=
+  if h : u < steps then
+    let zu : H := if zOff + u < w then vat z zw (zOff + u) else one
+    let e0 : H := if u < hn then eqBit (Ops.coord (hb + u)) false else one
+    let e1 : H := if u < hn then eqBit (Ops.coord (hb + u)) true else one
+    let p00 := e0
+    let p01 := e0 ⊠ zu
+    let p10 := e1
+    let p11 := e1 ⊠ zu
+    let ab := a % 2 == 1
+    cbRun z zw w zOff s1 hb hn steps (a / 2) (u + 1)
+      (cbState 0 s1 ab p00 p01 p10 p11 d0 d1 d2 d3 d4 d5 d6 d7 d8 d9 d10 d11 d12 d13 d14 d15 d16 d17)
+      (cbState 1 s1 ab p00 p01 p10 p11 d0 d1 d2 d3 d4 d5 d6 d7 d8 d9 d10 d11 d12 d13 d14 d15 d16 d17)
+      (cbState 2 s1 ab p00 p01 p10 p11 d0 d1 d2 d3 d4 d5 d6 d7 d8 d9 d10 d11 d12 d13 d14 d15 d16 d17)
+      (cbState 3 s1 ab p00 p01 p10 p11 d0 d1 d2 d3 d4 d5 d6 d7 d8 d9 d10 d11 d12 d13 d14 d15 d16 d17)
+      (cbState 4 s1 ab p00 p01 p10 p11 d0 d1 d2 d3 d4 d5 d6 d7 d8 d9 d10 d11 d12 d13 d14 d15 d16 d17)
+      (cbState 5 s1 ab p00 p01 p10 p11 d0 d1 d2 d3 d4 d5 d6 d7 d8 d9 d10 d11 d12 d13 d14 d15 d16 d17)
+      (cbState 6 s1 ab p00 p01 p10 p11 d0 d1 d2 d3 d4 d5 d6 d7 d8 d9 d10 d11 d12 d13 d14 d15 d16 d17)
+      (cbState 7 s1 ab p00 p01 p10 p11 d0 d1 d2 d3 d4 d5 d6 d7 d8 d9 d10 d11 d12 d13 d14 d15 d16 d17)
+      (cbState 8 s1 ab p00 p01 p10 p11 d0 d1 d2 d3 d4 d5 d6 d7 d8 d9 d10 d11 d12 d13 d14 d15 d16 d17)
+      (cbState 9 s1 ab p00 p01 p10 p11 d0 d1 d2 d3 d4 d5 d6 d7 d8 d9 d10 d11 d12 d13 d14 d15 d16 d17)
+      (cbState 10 s1 ab p00 p01 p10 p11 d0 d1 d2 d3 d4 d5 d6 d7 d8 d9 d10 d11 d12 d13 d14 d15 d16 d17)
+      (cbState 11 s1 ab p00 p01 p10 p11 d0 d1 d2 d3 d4 d5 d6 d7 d8 d9 d10 d11 d12 d13 d14 d15 d16 d17)
+      (cbState 12 s1 ab p00 p01 p10 p11 d0 d1 d2 d3 d4 d5 d6 d7 d8 d9 d10 d11 d12 d13 d14 d15 d16 d17)
+      (cbState 13 s1 ab p00 p01 p10 p11 d0 d1 d2 d3 d4 d5 d6 d7 d8 d9 d10 d11 d12 d13 d14 d15 d16 d17)
+      (cbState 14 s1 ab p00 p01 p10 p11 d0 d1 d2 d3 d4 d5 d6 d7 d8 d9 d10 d11 d12 d13 d14 d15 d16 d17)
+      (cbState 15 s1 ab p00 p01 p10 p11 d0 d1 d2 d3 d4 d5 d6 d7 d8 d9 d10 d11 d12 d13 d14 d15 d16 d17)
+      (cbState 16 s1 ab p00 p01 p10 p11 d0 d1 d2 d3 d4 d5 d6 d7 d8 d9 d10 d11 d12 d13 d14 d15 d16 d17)
+      (cbState 17 s1 ab p00 p01 p10 p11 d0 d1 d2 d3 d4 d5 d6 d7 d8 d9 d10 d11 d12 d13 d14 d15 d16 d17)
+  else
+    let sh := zOff + steps
+    sum (s1 + 1) fun c =>
+      sel18 c d0 d1 d2 d3 d4 d5 d6 d7 d8 d9 d10 d11 d12 d13 d14 d15 d16 d17 ⊠
+        if sh < w && sh < 64 then mono0 z zw w ((a + c) * pow2 sh) else one
+termination_by (steps - u).toNat
+decreasing_by exact sub_succ_lt h
+
+/-- One aligned dyadic block `[b, b + 2^sh)` (`2^sh ∣ b`) of `mono * eqIdx`. -/
+@[specialize] def cbBlock (z zw w zOff s1 hb hn a b sh : UInt64) : H :=
+  eqIdx0 (hb + sh) (sub0 hn sh) (b / pow2 sh) ⊠
+    cbRun z zw w zOff s1 hb hn sh a 0
+      one zero zero zero zero zero zero zero zero zero zero zero zero zero zero zero zero zero
+
+/-- Dyadic decomposition of `Σ_{i < count} mono(a + i * s1) * eqIdx(b + i)`. -/
+@[specialize] def dyadicRun (z zw w zOff s1 hb hn a b count : UInt64) (acc : H) : H :=
+  if _h : 0 < count then
+    let sh := validShift b count
+    let step := pow2 sh
+    dyadicRun z zw w zOff s1 hb hn (a + step * s1) (b + step) (count - step)
+      (acc ⊞ cbBlock z zw w zOff s1 hb hn a b sh)
+  else acc
+termination_by count.toNat
+decreasing_by exact dyadic_dec b _h
+
+/-- Whether `(s1, s2)` takes the `O(log count)` carry-automaton path. -/
+@[inline] def canFast (s1 s2 : UInt64) : Bool :=
+  let ok1 := if s1 == 0 then true else
+    let k1 := ctz s1
+    let k1 := if k1 < 64 && s1 % pow2 k1 == 0 then k1 else 0
+    let s1' := s1 / pow2 k1
+    0 < s1' && s1' ≤ 17
+  let ok2 := if s2 == 0 then true else
+    let k2 := ctz s2
+    let k2 := if k2 < 64 && s2 % pow2 k2 == 0 then k2 else 0
+    s2 / pow2 k2 == 1
+  ok1 && ok2
+
+/-- Core `O(log count)` bit-carry evaluator for `s1 > 0` and `s2 > 0`. -/
+@[specialize] def monoEqApCore (z zw w hb hn off s1 base s2 count : UInt64) : H :=
+  let k1 := ctz s1
+  let k1 := if k1 < 64 && s1 % pow2 k1 == 0 then k1 else 0
+  let s1' := s1 / pow2 k1
+  let k2 := ctz s2
+  let k2 := if k2 < 64 && s2 % pow2 k2 == 0 then k2 else 0
+  let s2' := s2 / pow2 k2
+  if 0 < s1' && s1' ≤ 17 && s2' == 1 then
+    mono0 z zw w (off % pow2 (min w k1)) ⊠
+      eqIdx0 hb (min k2 hn) (base % pow2 k2) ⊠
+      dyadicRun z zw w k1 s1' (hb + k2) (sub0 hn k2)
+        (off / pow2 k1) (base / pow2 k2) count zero
+  else
+    sum count fun i => mono0 z zw w (off + i * s1) ⊠ eqIdx0 hb hn (base + i * s2)
+
+/-- `Σ_{i < count} mono(z, zw, w, off + i * s1) * eqIdx0(hb, hn, base + i * s2)` in `O(log count)`. -/
+@[specialize] def monoEqAp (z zw w hb hn off s1 base s2 count : UInt64) : H :=
+  if count == 0 then zero
+  else if count == 1 then mono0 z zw w off ⊠ eqIdx0 hb hn base
+  else if s1 == 0 && s2 == 0 then
+    if count % 2 == 1 then mono0 z zw w off ⊠ eqIdx0 hb hn base else zero
+  else if s1 == 0 then
+    mono0 z zw w off ⊠ monoEqApCore z zw 0 hb hn 0 1 base s2 count
+  else if s2 == 0 then
+    eqIdx0 hb hn base ⊠ monoEqApCore z zw w hb 0 off s1 0 1 count
+  else
+    monoEqApCore z zw w hb hn off s1 base s2 count
+
 /-- `Transcript.liftWidth`. -/
 @[inline] def trLiftWidth (H : Type) [Ops H] : UInt64 :=
   let consts := loop (rd H 27) (fun m j =>
@@ -693,13 +914,14 @@ local infixl:70 " ⊠ " => Ops.mul
     let ws := rd H (c + 2)
     sumIf (rd H (c + 1)) (fun i => rd H (ws + i) != 0) fun i =>
       mono z zw w (base + i) ⊠ Ops.gf (rd H (ws + i))
-  let top := sum (rd H 24) fun p => mono z zw w (p * 16)
+  let top := monoEqAp z zw w 0 0 0 16 0 1 (rd H 24)
   let domain := sum (rd H 25) fun j =>
     let r := rd H 26 + 4 * j
     let k := rd H (r + 3)
-    sum (rd H (r + 2)) fun i =>
-      let base := (rd H r + i * rd H (r + 1)) * 16
-      if k == 16 then eta ⊠ mono z zw w base else mono z zw w (base + k)
+    if k == 16 then
+      eta ⊠ monoEqAp z zw w 0 0 (rd H r * 16) (rd H (r + 1) * 16) 0 1 (rd H (r + 2))
+    else
+      monoEqAp z zw w 0 0 (rd H r * 16 + k) (rd H (r + 1) * 16) 0 1 (rd H (r + 2))
   value ⊞ top ⊠ eta ⊠ Ops.gf ((0x80 : UInt64) <<< 56) ⊞ domain ⊠ Ops.gf 0x30
 
 /-- `Transcript.fresh`. -/
@@ -717,23 +939,46 @@ local infixl:70 " ⊠ " => Ops.mul
   let first := segOffset H ks / pow2 11
   let laneB := hb + 11
   let laneN := sub0 hn 11
-  let taps := sum (rd H 24) fun p =>
-    mono z zw w (16 * p) ⊠
-      (if fresh H p then eqIdx laneB laneN (first + p)
-       else eqIdx laneB laneN (first + p) ⊞ eqIdx laneB laneN (first + half + p - 1))
-  let chain := if rd H 24 == 0 then zero else rate ⊠ taps
+  let tc := rd H 24
+  let tapsIn := monoEqAp z zw w laneB laneN 0 16 first 1 tc
+  let tapsOut := if tc ≤ 1 then zero else
+    monoEqAp z zw w laneB laneN 16 16 (first + half) 1 (tc - 1) ⊞
+      sumIf (rd H 36)
+        (fun j =>
+          let p := rd H (rd H 37 + j)
+          0 < p && p < tc && all j (fun j2 => rd H (rd H 37 + j2) != p))
+        (fun j =>
+          let p := rd H (rd H 37 + j)
+          mono z zw w (16 * p) ⊠ eqIdx laneB laneN (first + half + p - 1))
+  let taps := tapsIn ⊞ tapsOut
+  let chain := if tc == 0 then zero else rate ⊠ taps
   let hib := hb + 6
   let hin := sub0 hn 6
   let spans := sum (rd H 34) fun j =>
     let s := rd H 35 + 8 * j
+    let off0 := rd H s
+    let w0 := wordStart H (rd H (s + 1)) + rd H (s + 2)
+    let st := rd H (s + 3)
+    let cnt := rd H (s + 4)
+    let sst := rd H (s + 5)
     let slots := rd H (s + 6) != 0
-    let words := if slots then 5 * rd H (s + 7) else rd H (s + 7)
-    sum (rd H (s + 4)) fun i =>
-      let word := wordStart H (rd H (s + 1)) + rd H (s + 2) + i * rd H (s + 3)
-      let off := rd H s + i * rd H (s + 5)
-      sum words fun k =>
-        let address := if slots then word + k / 5 * 8 + k % 5 else word + k
-        mono z zw w (off + k) ⊠ eqIdx hib hin address
+    let el := rd H (s + 7)
+    if !slots then
+      if 1 < cnt && sst == el && st == el then
+        monoEqAp z zw w hib hin off0 1 w0 1 (cnt * el)
+      else if canFast sst st && el ≤ cnt then
+        sum el fun k => monoEqAp z zw w hib hin (off0 + k) sst (w0 + k) st cnt
+      else
+        sum cnt fun i => monoEqAp z zw w hib hin (off0 + i * sst) 1 (w0 + i * st) 1 el
+    else
+      if 1 < cnt && sst == 5 * el && st == 8 * el then
+        sum 5 fun limb => monoEqAp z zw w hib hin (off0 + limb) 5 (w0 + limb) 8 (cnt * el)
+      else if canFast sst st && el ≤ cnt then
+        sum el fun e => sum 5 fun limb =>
+          monoEqAp z zw w hib hin (off0 + 5 * e + limb) sst (w0 + 8 * e + limb) st cnt
+      else
+        sum cnt fun i => sum 5 fun limb =>
+          monoEqAp z zw w hib hin (off0 + i * sst + limb) 5 (w0 + i * st + limb) 8 el
   let table := if rd H 29 == 0 then zero else
     let base := wordStart H (rd H 30) + rd H 31
     sum (rd H 32) fun j =>
@@ -741,7 +986,7 @@ local infixl:70 " ⊠ " => Ops.mul
       sum (rd H (e + 1)) fun k =>
         (sum (rd H (e + 2)) fun o =>
           let oc := rd H (e + 3) + 3 * o
-          sum (rd H (oc + 2)) fun i => mono z zw w (rd H oc + i * rd H (oc + 1) + k)) ⊠
+          monoEqAp z zw w 0 0 (rd H oc + k) (rd H (oc + 1)) 0 1 (rd H (oc + 2))) ⊠
         eqIdx hib hin (base + rd H e + k)
   tildeGf 0 hb hn ⊠ (chain ⊞ spans ⊞ table)
 
@@ -754,16 +999,21 @@ local infixl:70 " ⊠ " => Ops.mul
   let output := segOffset H ks / 64 + pow2 (segVars H ks) / 64 / 2
   let runs := sum (rd H 39) fun j =>
     let r := rd H 40 + 5 * j
-    sum (rd H (r + 2)) fun i =>
-      let word := output + 32 * (rd H r + i * rd H (r + 1))
-      let off := rd H (r + 4) + i * rd H (r + 3)
-      sum (rd H (r + 3)) fun k => eqIdx hib hin (word + k) ⊠ mono q 16 w (off + k)
+    let w0 := output + 32 * rd H r
+    let wst := 32 * rd H (r + 1)
+    let cnt := rd H (r + 2)
+    let used := rd H (r + 3)
+    let off0 := rd H (r + 4)
+    sum used fun k => monoEqAp q 16 w hib hin (off0 + k) used (w0 + k) wst cnt
   let spans := sum (rd H 41) fun j =>
     let d := rd H 42 + 7 * j
-    sum (rd H (d + 5)) fun i =>
-      let word := wordStart H (rd H (d + 2)) + rd H (d + 3) + i * rd H (d + 4)
-      let off := rd H d + i * rd H (d + 1)
-      sum (rd H (d + 6)) fun k => eqIdx hib hin (word + k) ⊠ mono q 16 w (off + k)
+    let off0 := rd H d
+    let st := rd H (d + 1)
+    let w0 := wordStart H (rd H (d + 2)) + rd H (d + 3)
+    let wst := rd H (d + 4)
+    let cnt := rd H (d + 5)
+    let ew := rd H (d + 6)
+    sum ew fun k => monoEqAp q 16 w hib hin (off0 + k) st (w0 + k) wst cnt
   tildeGf 0 hb hn ⊠ (runs ⊞ spans)
 
 /-! ## Shapes and the point -/
@@ -817,9 +1067,6 @@ local infixl:70 " ⊠ " => Ops.mul
 @[inline] def oBt (H : Type) [Ops H] : UInt64 := oB H + 6 + linkR H + linkL H + linkP H
 
 /-! ## The bounds the evaluator is proved under -/
-
-/-- Every `i < n` meets `p`. -/
-@[inline] def all (n : UInt64) (p : UInt64 → Bool) : Bool := loop n (fun acc i => acc && p i) 0 true
 
 @[inline] def lt28 (x : UInt64) : Bool := x < 268435456
 

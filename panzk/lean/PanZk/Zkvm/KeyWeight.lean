@@ -808,4 +808,292 @@ def Key.point {R : Type} [OfNat R 0] (k : Key) (coords alpha zeta squeeze : List
     eta := coords.getD (bt + 3) 0
     alpha, zeta, squeeze }
 
+/-! ## `O(log count)` Bit-Carry Automaton DP for Arithmetic-Progression Spans -/
+
+/-- Trailing zero bits of `x` (`0` when `x = 0`, else the least `u < 64` with `x.testBit u`). -/
+def ctzNat (x : Nat) : Nat :=
+  (List.range 64).foldl (fun acc k => if acc == 64 && x.testBit k then k else acc) 64 % 64
+
+/-- Largest `sh < 64` with `2^sh ≤ count` and `2^sh ∣ b`. -/
+def bestShiftNat (b count : Nat) : Nat :=
+  (List.range 63).foldl (fun best k =>
+    let k1 := k + 1
+    let p := 2 ^ k1
+    if p ≤ count && (b % p == 0) then k1 else best) 0
+
+/-- Verified dyadic shift `sh < 64` with `1 ≤ 2^sh ≤ count` and `2^sh ∣ b`. -/
+def validShiftNat (b count : Nat) : Nat :=
+  if bestShiftNat b count < 64 && 2 ^ bestShiftNat b count ≤ count && (b % 2 ^ bestShiftNat b count == 0) then
+    bestShiftNat b count
+  else 0
+
+theorem validShiftNat_le {b count : Nat} (h : 0 < count) : 2 ^ validShiftNat b count ≤ count := by
+  unfold validShiftNat
+  split
+  · rename_i hif
+    simp only [Bool.and_eq_true, decide_eq_true_eq, beq_iff_eq] at hif
+    exact hif.1.2
+  · show 1 ≤ count; omega
+
+theorem validShiftNat_dvd (b count : Nat) : b % 2 ^ validShiftNat b count = 0 := by
+  unfold validShiftNat
+  split
+  · rename_i hif
+    simp only [Bool.and_eq_true, decide_eq_true_eq, beq_iff_eq] at hif
+    exact hif.2
+  · exact Nat.mod_one b
+
+section fast
+
+variable {R : Type} [Add R] [Mul R] [OfNat R 0] [OfNat R 1]
+
+/-- One bit of the 18-state carry recurrence over an aligned subcube `t < 2^sh` (`s1 ≤ 17`). -/
+def cbStep (dp : List R) (s1 : Nat) (ab : Bool) (zu e0 e1 : R) : List R :=
+  (List.range 18).map fun t =>
+    if s1 < t then 0
+    else
+      sumMap (List.range (s1 + 1)) fun c =>
+        sumMap [false, true] fun tb =>
+          let sum := ab.toNat + (if tb then s1 else 0) + c
+          if sum / 2 == t then
+            dp.getD c 0 * (if tb then e1 else e0) * (if sum % 2 == 1 then zu else 1)
+          else 0
+
+/-- Carry recurrence across `sh` bits of an aligned subcube `t < 2^sh`. -/
+def cbRun (s1 : Nat) : Nat → Nat → Nat → List R → List R → List R → R
+  | 0, w, a, z, _, dp =>
+    sumMap (List.range (s1 + 1)) fun c => dp.getD c 0 * mono z w (a + c)
+  | sh + 1, w, a, z, rho, dp =>
+    let zu := if 0 < w then z.getD 0 0 else 1
+    let e0 := match rho with | [] => 1 | r0 :: _ => eqBit r0 false
+    let e1 := match rho with | [] => 1 | r0 :: _ => eqBit r0 true
+    cbRun s1 sh (w - 1) (a / 2) (z.drop 1) (rho.drop 1)
+      (cbStep dp s1 (a % 2 == 1) zu e0 e1)
+
+/-- One aligned dyadic block `[b, b + 2^sh)` (`2^sh ∣ b`) of `mono * eqIdx`. -/
+def cbBlock (z : List R) (w s1 : Nat) (rho : List R) (a b sh : Nat) : R :=
+  let init := (List.range 18).map fun c => if c == 0 then (1 : R) else 0
+  eqIdx (rho.drop sh) (b / 2 ^ sh) * cbRun s1 sh w a z rho init
+
+/-- Dyadic decomposition of `Σ_{i < count} mono(z, w, a + i * s1) * eqIdx(rho, b + i)`. -/
+def dyadicRunNat (z : List R) (w s1 : Nat) (rho : List R) (a b count : Nat) (acc : R) : R :=
+  if h : 0 < count then
+    let sh := validShiftNat b count
+    let step := 2 ^ sh
+    dyadicRunNat z w s1 rho (a + step * s1) (b + step) (count - step)
+      (acc + cbBlock z w s1 rho a b sh)
+  else acc
+termination_by count
+decreasing_by
+  have hle := validShiftNat_le (b := b) h
+  have hpos : 0 < 2 ^ validShiftNat b count := Nat.two_pow_pos _
+  omega
+
+/-- Whether `(s1, s2)` takes the `O(log count)` carry-automaton path. -/
+def canFastNat (s1 s2 : Nat) : Bool :=
+  let ok1 := if s1 == 0 then true else
+    let k1 := if ctzNat s1 < 64 && (s1 % 2 ^ ctzNat s1 == 0) then ctzNat s1 else 0
+    let s1' := s1 / 2 ^ k1
+    0 < s1' && s1' ≤ 17
+  let ok2 := if s2 == 0 then true else
+    let k2 := if ctzNat s2 < 64 && (s2 % 2 ^ ctzNat s2 == 0) then ctzNat s2 else 0
+    s2 / 2 ^ k2 == 1
+  ok1 && ok2
+
+/-- Core `O(log count)` bit-carry evaluator for `s1 > 0` and `s2 > 0`. -/
+def monoEqApCore (z : List R) (w : Nat) (rho : List R) (off s1 base s2 count : Nat) : R :=
+  let k1 := if ctzNat s1 < 64 && (s1 % 2 ^ ctzNat s1 == 0) then ctzNat s1 else 0
+  let s1' := s1 / 2 ^ k1
+  let k2 := if ctzNat s2 < 64 && (s2 % 2 ^ ctzNat s2 == 0) then ctzNat s2 else 0
+  let s2' := s2 / 2 ^ k2
+  if 0 < s1' && s1' ≤ 17 && s2' == 1 then
+    mono z (min w k1) (off % 2 ^ k1) *
+      eqIdx (rho.take k2) (base % 2 ^ k2) *
+      dyadicRunNat (z.drop k1) (w - k1) s1' (rho.drop k2) (off / 2 ^ k1) (base / 2 ^ k2) count 0
+  else
+    sumMap (List.range count) fun i => mono z w (off + i * s1) * eqIdx rho (base + i * s2)
+
+/-- `Σ_{i < count} mono(z, w, off + i * s1) * eqIdx(rho, base + i * s2)` in `O(log count)`. -/
+def monoEqAp (z : List R) (w : Nat) (rho : List R) (off s1 base s2 count : Nat) : R :=
+  if count == 0 then 0
+  else if count == 1 then mono z w off * eqIdx rho base
+  else if s1 == 0 && s2 == 0 then
+    if count % 2 == 1 then mono z w off * eqIdx rho base else 0
+  else if s1 == 0 then
+    mono z w off * monoEqApCore z 0 rho 0 1 base s2 count
+  else if s2 == 0 then
+    eqIdx rho base * monoEqApCore z w [] off s1 0 1 count
+  else
+    monoEqApCore z w rho off s1 base s2 count
+
+/-- `Σ_{i < count} mono(z, w, off + i * s1)` in `O(log count)`. -/
+def monoAp (z : List R) (w off s1 count : Nat) : R :=
+  monoEqAp z w [] off s1 0 1 count
+
+/-- Block-factored `strided` sum over a tuple list `items`, sharing `shifted` whenever all word
+    offsets stay inside one `2^stride` block. -/
+def stridedSide (tauP tauL rhoHi : List R) (base stride count : Nat) (offs : List Nat) : R :=
+  if count == 0 || offs.isEmpty then 0
+  else if stride < 64 && offs.all (fun w => (base + w) / 2 ^ stride == base / 2 ^ stride) then
+    let hi := rhoHi.drop stride
+    let n := max tauL.length hi.length
+    (sumMap offs.zipIdx fun (w, pi) =>
+      eqIdx tauP pi * eqIdx (rhoHi.take stride) ((base + w) % 2 ^ stride)) *
+      shifted (padTo n tauL) (padTo n hi) 0 (base / 2 ^ stride) count
+  else
+    sumMap offs.zipIdx fun (w, pi) => eqIdx tauP pi * strided tauL rhoHi (base + w) stride count
+
+/-- Block-factored static copy and XOR incidence (`linkWeight`). -/
+def linkWeightFast (k : Key) (tauR tauL tauP : List R) (betaT : R) (rhoHi : List R) : R :=
+  let L := k.layout
+  let ranges := sumMap k.ranges.zipIdx fun (r, ri) =>
+    if r.count = 0 then 0
+    else
+      let s := L.wordStart r.srcSeg + r.srcBase
+      let d := L.wordStart r.dstSeg + r.dstBase
+      eqIdx tauR ri *
+        if r.count = 1 ∧ rhoHi.length ≤ 26 then
+          eqIdx tauL 0 * sumMap r.pairs.zipIdx fun ((sw, dw), pi) =>
+            eqIdx tauP pi * (eqIdx rhoHi (s + sw) + eqIdx rhoHi (d + dw))
+        else
+          stridedSide tauP tauL rhoHi s r.srcStride r.count (r.pairs.map Prod.fst) +
+            stridedSide tauP tauL rhoHi d r.dstStride r.count (r.pairs.map Prod.snd)
+  let triples := sumMap k.triples.zipIdx fun (t, ti) =>
+    if t.count = 0 then 0
+    else
+      let a := L.wordStart t.aSeg + t.aBase
+      let b := L.wordStart t.bSeg + t.bBase
+      let cc := L.wordStart t.cSeg + t.cBase
+      betaT * eqIdx tauR ti *
+        (stridedSide tauP tauL rhoHi a t.aStride t.count (t.triples.map (·.1)) +
+          stridedSide tauP tauL rhoHi b t.bStride t.count (t.triples.map (·.2.1)) +
+          stridedSide tauP tauL rhoHi cc t.cStride t.count (t.triples.map (·.2.2)))
+  ranges + triples
+
+variable (c : Consts R)
+
+/-- `O(log count)` `trTarget`. -/
+def trTargetFast (t : Transcript) (ladder : List R) (eta : R) : R :=
+  let w := t.liftWidth
+  let value := sumMap t.constRuns fun (base, ws) =>
+    sumMap ws.zipIdx fun (word, j) => if word = 0 then 0 else mono ladder w (base + j) * c.gf word
+  let top := monoAp ladder w 0 16 t.tCalls
+  let domain := sumMap t.padRuns fun r =>
+    if r.kWords = 16 then
+      eta * monoAp ladder w (r.pStart * 16) (r.pStride * 16) r.count
+    else
+      monoAp ladder w (r.pStart * 16 + r.kWords) (r.pStride * 16) r.count
+  value + top * eta * c.gf padTop + domain * c.gf domainDuplex
+
+/-- `O(log count)` `trWeight`. -/
+def trWeightFast (L : Layout) (t : Transcript) (ladder : List R) (eta : R) (rho : List R) : R :=
+  let w := t.liftWidth
+  let rhoHi := rho.drop 6
+  let rate := (1 + rho.getD 10 0) * prodMap (List.range 4) (fun i =>
+      1 + rho.getD (6 + i) 0 + rho.getD (6 + i) 0 * ladder.getD i 0) +
+    eta * eqIdx ((rho.drop 6).take 5) 16
+  let k := L.seg t.keccakSeg
+  let half := 2 ^ (k.vars - 12)
+  let first := k.offset / 2 ^ 11
+  let lane := rho.drop 11
+  let tapsIn := monoEqAp ladder w lane 0 16 first 1 t.tCalls
+  let tapsOut := if t.tCalls ≤ 1 then 0 else
+    monoEqAp ladder w lane 16 16 (first + half) 1 (t.tCalls - 1) +
+      sumMap t.restarts.zipIdx fun (p, j) =>
+        if 0 < p ∧ p < t.tCalls ∧ (t.restarts.take j).all (· != p) then
+          mono ladder w (16 * p) * eqIdx lane (first + half + p - 1)
+        else 0
+  let taps := tapsIn + tapsOut
+  let chain := if t.tCalls = 0 then 0 else rate * taps
+  let spans := sumMap t.spans fun s =>
+    let w0 := L.wordStart s.seg + s.base
+    if !s.slots then
+      if 1 < s.count && s.streamStride == s.elems && s.stride == s.elems then
+        monoEqAp ladder w rhoHi s.offset 1 w0 1 (s.count * s.elems)
+      else if canFastNat s.streamStride s.stride && s.elems ≤ s.count then
+        sumMap (List.range s.elems) fun k =>
+          monoEqAp ladder w rhoHi (s.offset + k) s.streamStride (w0 + k) s.stride s.count
+      else
+        sumMap (List.range s.count) fun i =>
+          monoEqAp ladder w rhoHi (s.offset + i * s.streamStride) 1 (w0 + i * s.stride) 1 s.elems
+    else
+      if 1 < s.count && s.streamStride == 5 * s.elems && s.stride == 8 * s.elems then
+        sumMap (List.range 5) fun limb =>
+          monoEqAp ladder w rhoHi (s.offset + limb) 5 (w0 + limb) 8 (s.count * s.elems)
+      else if canFastNat s.streamStride s.stride && s.elems ≤ s.count then
+        sumMap (List.range s.elems) fun e =>
+          sumMap (List.range 5) fun limb =>
+            monoEqAp ladder w rhoHi (s.offset + 5 * e + limb) s.streamStride (w0 + 8 * e + limb) s.stride s.count
+      else
+        sumMap (List.range s.count) fun i =>
+          sumMap (List.range 5) fun limb =>
+            monoEqAp ladder w rhoHi (s.offset + i * s.streamStride + limb) 5 (w0 + i * s.stride + limb) 8 s.elems
+  let table := match t.table with
+    | none => 0
+    | some tab =>
+      let base := L.wordStart tab.seg + tab.base
+      sumMap tab.entries fun e =>
+        sumMap (List.range e.wordLen) fun j =>
+          (sumMap e.occurrences fun (start, stride, count) =>
+            monoAp ladder w (start + j) stride count) *
+          eqIdx rhoHi (base + e.wordOffset + j)
+  tildeGf c 0 rho * (chain + spans + table)
+
+/-- `O(log count)` `sqWeight`. -/
+def sqWeightFast (L : Layout) (s : Squeeze) (ladder rho : List R) : R :=
+  let w := s.liftWidth
+  let rhoHi := rho.drop 6
+  let k := L.seg s.keccakSeg
+  let output := k.offset / 64 + 2 ^ k.vars / 64 / 2
+  let runs := sumMap s.runs fun r =>
+    let w0 := output + 32 * r.pStart
+    sumMap (List.range r.used) fun j =>
+      monoEqAp ladder w rhoHi (r.offset + j) r.used (w0 + j) (32 * r.pStride) r.count
+  let spans := sumMap s.spans fun d =>
+    let w0 := L.wordStart d.seg + d.base
+    sumMap (List.range d.elemWords) fun j =>
+      monoEqAp ladder w rhoHi (d.offset + j) d.stride (w0 + j) d.strideWords d.count
+  tildeGf c 0 rho * (runs + spans)
+
+/-- Fast `O(log count)` public correction `Key.correctionFast`. -/
+def Key.correctionFast (k : Key) (p : Point R) : R :=
+  let rJ := p.outer.take 6
+  let nw := k.words.length
+  let N := k.regions
+  let P := k.priors
+  let words := sumMap k.words.zipIdx fun (r, m) =>
+    scale p.alpha (P + m) * wordConst r.region rJ (r.rI p.outer) (r.rLane p.outer) p.gammaW
+  let exts := sumMap k.exts.zipIdx fun (r, m) =>
+    scale p.alpha (P + nw + m) * extConst c r (r.rI p.outer) (r.rLane p.outer) p.gammaBe
+  words + exts + scale p.alpha (N + P + 3) * trTargetFast c k.transcript p.zeta p.eta
+
+/-- Fast `O(log count)` weight `Key.weightFast`. -/
+def Key.weightFast (k : Key) (p : Point R) : R :=
+  let L := k.layout
+  let rJ := p.outer.take 6
+  let rho := p.rho
+  let nw := k.words.length
+  let N := k.regions
+  let P := k.priors
+  let words := sumMap k.words.zipIdx fun (r, m) =>
+    let rI := r.rI p.outer
+    let rLane := r.rLane p.outer
+    scale p.alpha (P + m) *
+      (segSel L r.region.seg rho * wordWeight r.region rJ rI rLane (rho.take r.segVars) p.gammaW +
+        wordCross L r.region rJ rI rLane rho p.gammaW)
+  let exts := sumMap k.exts.zipIdx fun (r, m) =>
+    scale p.alpha (P + nw + m) * segSel L r.seg rho *
+      extWeight c r (r.rI p.outer) (r.rLane p.outer) (p.tailBit.take 9)
+        (p.tailSlot.take r.slotVars) (p.tailLane.take r.laneVars) (rho.take r.segVars) p.gammaBe
+  let rhoHi := rho.drop 6
+  let links := scale p.alpha (N + P) *
+    (eqPair p.tauB (rho.take 6) * linkWeightFast k p.tauR p.tauL p.tauP p.betaT rhoHi +
+      p.betaF * tildeGf c 0 rho * dynWeight k p.tauR rhoHi)
+  let fft := fftWeight c L k.fft p.r0 p.rBatch p.rCoeffs rho (scale p.alpha (N + P + 1)) (scale p.alpha (N + P + 2))
+  let tr := scale p.alpha (N + P + 3) * trWeightFast c L k.transcript p.zeta p.eta rho
+  let sq := scale p.alpha (N + P + 4) * sqWeightFast c L k.squeeze p.squeeze rho
+  words + exts + links + fft + tr + sq
+
+end fast
+
 end PanZk.Zkvm.KeyWeight

@@ -294,15 +294,49 @@ theorem extConst_hom (g ib iN lb ln : UInt64) (gamma : H₁) :
   unfold extConst
   simp only [rd_hom hφ, sumIf_hom hφ, hφ.mul, hφ.add, eqIdx_hom hφ, rangeSum_hom hφ, hφ.ext]
 
+omit [Kept H₁] [Kept H₂] [KeptLaws H₁] [KeptLaws H₂] in
+theorem eqIdx0_hom (b n i : UInt64) : φ (eqIdx0 (H := H₁) b n i) = eqIdx0 b n i := by
+  unfold eqIdx0; simp only [apply_ite φ, one_hom hφ, eqIdx_hom hφ]
+
+omit [Kept H₁] [Kept H₂] [KeptLaws H₁] [KeptLaws H₂] in
+theorem slotLimbFac_hom (pb pn hb j : UInt64) :
+    φ (slotLimbFac (H := H₁) pb pn hb j) = slotLimbFac pb pn hb j := by
+  unfold slotLimbFac; simp only [sum_hom hφ, hφ.mul, eqIdx_hom hφ]
+
+omit [Kept H₁] [Kept H₂] [KeptLaws H₁] [KeptLaws H₂] in
+theorem offAt_hom (ptr recStep col pi : UInt64) :
+    offAt H₁ ptr recStep col pi = offAt H₂ ptr recStep col pi := by
+  unfold offAt; simp only [rd_hom hφ]
+
+omit [Kept H₁] [Kept H₂] [KeptLaws H₁] [KeptLaws H₂] in
+theorem isSlotSide_hom (base np ptr recStep col : UInt64) :
+    isSlotSide H₁ base np ptr recStep col = isSlotSide H₂ base np ptr recStep col := by
+  unfold isSlotSide; simp only [offAt_hom hφ]
+
+omit [Kept H₁] [Kept H₂] [KeptLaws H₁] [KeptLaws H₂] in
+theorem fixedSide_hom (pb pn hb hn base np ptr recStep col : UInt64) :
+    φ (fixedSide (H := H₁) pb pn hb hn base np ptr recStep col) =
+      fixedSide pb pn hb hn base np ptr recStep col := by
+  unfold fixedSide
+  simp only [isSlotSide_hom hφ, offAt_hom hφ, apply_ite φ, zero_hom hφ, hφ.mul, sum_hom hφ,
+    slotLimbFac_hom hφ, eqIdx_hom hφ, eqIdx0_hom hφ]
+
 theorem strided_hom (lb ln hb hn base stride count : UInt64) :
     φ (strided (H := H₁) lb ln hb hn base stride count) = strided lb ln hb hn base stride count := by
   unfold strided; simp only [apply_ite φ, zero_hom hφ, hφ.mul, eqIdx_hom hφ, keptShifted_hom hφ]
 
+theorem stridedSide_hom (pb pn lb ln hb hn base stride ct np ptr recStep col : UInt64) :
+    φ (stridedSide (H := H₁) pb pn lb ln hb hn base stride ct np ptr recStep col) =
+      stridedSide pb pn lb ln hb hn base stride ct np ptr recStep col := by
+  unfold stridedSide
+  simp only [isSlotSide_hom hφ, offAt_hom hφ, apply_ite φ, zero_hom hφ, hφ.mul, sum_hom hφ,
+    slotLimbFac_hom hφ, eqIdx_hom hφ, eqIdx0_hom hφ, keptShifted_hom hφ, strided_hom hφ]
+
 theorem linkWeight_hom (rb rn lb ln pb pn : UInt64) (betaT : H₁) (hb hn : UInt64) :
     φ (linkWeight rb rn lb ln pb pn betaT hb hn) = linkWeight rb rn lb ln pb pn (φ betaT) hb hn := by
   unfold linkWeight
-  simp only [rd_hom hφ, wordStart_hom hφ, sumIf_hom hφ, sum_hom hφ, hφ.mul, hφ.add, eqIdx_hom hφ, apply_ite φ,
-    strided_hom hφ]
+  simp only [rd_hom hφ, wordStart_hom hφ, sumIf_hom hφ, hφ.mul, hφ.add, eqIdx_hom hφ, apply_ite φ,
+    fixedSide_hom hφ, stridedSide_hom hφ]
 
 omit [Kept H₁] [Kept H₂] [KeptLaws H₁] [KeptLaws H₂] in
 theorem dynWeight_hom (rb rn hb hn : UInt64) : φ (dynWeight (H := H₁) rb rn hb hn) = dynWeight rb rn hb hn := by
@@ -319,6 +353,77 @@ theorem mono_hom (b n w i : UInt64) : φ (mono (H := H₁) b n w i) = mono b n w
   unfold mono; simp only [apply_ite φ, hφ.mono, prod_hom hφ, vat_hom hφ, one_hom hφ]
 
 omit [Kept H₁] [Kept H₂] [KeptLaws H₁] [KeptLaws H₂] in
+theorem mono0_hom (b n w i : UInt64) : φ (mono0 (H := H₁) b n w i) = mono0 b n w i := by
+  unfold mono0; simp only [apply_ite φ, one_hom hφ, mono_hom hφ]
+
+omit [Ops H₁] [Ops H₂] [Kept H₁] [Kept H₂] [KeptLaws H₁] [KeptLaws H₂] hφ in
+theorem sel18_hom (c : UInt64)
+    (d0 d1 d2 d3 d4 d5 d6 d7 d8 d9 d10 d11 d12 d13 d14 d15 d16 d17 : H₁) :
+    φ (sel18 c d0 d1 d2 d3 d4 d5 d6 d7 d8 d9 d10 d11 d12 d13 d14 d15 d16 d17) =
+      sel18 c (φ d0) (φ d1) (φ d2) (φ d3) (φ d4) (φ d5) (φ d6) (φ d7) (φ d8)
+        (φ d9) (φ d10) (φ d11) (φ d12) (φ d13) (φ d14) (φ d15) (φ d16) (φ d17) := by
+  unfold sel18; simp only [apply_ite φ]
+
+omit [Kept H₁] [Kept H₂] [KeptLaws H₁] [KeptLaws H₂] in
+theorem cbState_hom (t s1 : UInt64) (ab : Bool) (p00 p01 p10 p11 : H₁)
+    (d0 d1 d2 d3 d4 d5 d6 d7 d8 d9 d10 d11 d12 d13 d14 d15 d16 d17 : H₁) :
+    φ (cbState t s1 ab p00 p01 p10 p11 d0 d1 d2 d3 d4 d5 d6 d7 d8 d9 d10 d11 d12 d13 d14 d15 d16 d17) =
+      cbState t s1 ab (φ p00) (φ p01) (φ p10) (φ p11)
+        (φ d0) (φ d1) (φ d2) (φ d3) (φ d4) (φ d5) (φ d6) (φ d7) (φ d8)
+        (φ d9) (φ d10) (φ d11) (φ d12) (φ d13) (φ d14) (φ d15) (φ d16) (φ d17) := by
+  unfold cbState; simp only [apply_ite φ, zero_hom hφ, sumIf_hom hφ, hφ.mul, sel18_hom, pick_hom]
+
+omit [Kept H₁] [Kept H₂] [KeptLaws H₁] [KeptLaws H₂] in
+theorem cbRun_hom (z zw w zOff s1 hb hn steps a u : UInt64)
+    (d0 d1 d2 d3 d4 d5 d6 d7 d8 d9 d10 d11 d12 d13 d14 d15 d16 d17 : H₁) :
+    φ (cbRun z zw w zOff s1 hb hn steps a u d0 d1 d2 d3 d4 d5 d6 d7 d8 d9 d10 d11 d12 d13 d14 d15 d16 d17) =
+      cbRun z zw w zOff s1 hb hn steps a u
+        (φ d0) (φ d1) (φ d2) (φ d3) (φ d4) (φ d5) (φ d6) (φ d7) (φ d8)
+        (φ d9) (φ d10) (φ d11) (φ d12) (φ d13) (φ d14) (φ d15) (φ d16) (φ d17) := by
+  conv => lhs; rw [cbRun]
+  conv => rhs; rw [cbRun]
+  by_cases h : u < steps
+  · simp only [h, ↓reduceDIte]
+    rw [cbRun_hom z zw w zOff s1 hb hn steps (a / 2) (u + 1)]
+    simp only [cbState_hom hφ, hφ.mul, apply_ite φ, vat_hom hφ, one_hom hφ, eqBit_hom hφ, hφ.coord]
+  · simp only [h, ↓reduceDIte, sum_hom hφ, hφ.mul, sel18_hom, apply_ite φ, mono0_hom hφ, one_hom hφ]
+termination_by (steps - u).toNat
+decreasing_by exact sub_succ_lt h
+
+omit [Kept H₁] [Kept H₂] [KeptLaws H₁] [KeptLaws H₂] in
+theorem cbBlock_hom (z zw w zOff s1 hb hn a b sh : UInt64) :
+    φ (cbBlock (H := H₁) z zw w zOff s1 hb hn a b sh) = cbBlock z zw w zOff s1 hb hn a b sh := by
+  unfold cbBlock; simp only [hφ.mul, eqIdx0_hom hφ, cbRun_hom hφ, one_hom hφ, zero_hom hφ]
+
+omit [Kept H₁] [Kept H₂] [KeptLaws H₁] [KeptLaws H₂] in
+theorem dyadicRun_hom (z zw w zOff s1 hb hn a b count : UInt64) (acc : H₁) :
+    φ (dyadicRun z zw w zOff s1 hb hn a b count acc) = dyadicRun z zw w zOff s1 hb hn a b count (φ acc) := by
+  conv => lhs; rw [dyadicRun]
+  conv => rhs; rw [dyadicRun]
+  by_cases h : 0 < count
+  · simp only [h, ↓reduceDIte]
+    rw [dyadicRun_hom z zw w zOff s1 hb hn (a + pow2 (validShift b count) * s1) (b + pow2 (validShift b count))
+      (count - pow2 (validShift b count))]
+    simp only [hφ.add, cbBlock_hom hφ]
+  · simp only [h, ↓reduceDIte]
+termination_by count.toNat
+decreasing_by exact dyadic_dec b h
+
+omit [Kept H₁] [Kept H₂] [KeptLaws H₁] [KeptLaws H₂] in
+theorem monoEqApCore_hom (z zw w hb hn off s1 base s2 count : UInt64) :
+    φ (monoEqApCore (H := H₁) z zw w hb hn off s1 base s2 count) =
+      monoEqApCore z zw w hb hn off s1 base s2 count := by
+  unfold monoEqApCore
+  simp only [apply_ite φ, hφ.mul, mono0_hom hφ, eqIdx0_hom hφ, dyadicRun_hom hφ, zero_hom hφ, sum_hom hφ]
+
+omit [Kept H₁] [Kept H₂] [KeptLaws H₁] [KeptLaws H₂] in
+theorem monoEqAp_hom (z zw w hb hn off s1 base s2 count : UInt64) :
+    φ (monoEqAp (H := H₁) z zw w hb hn off s1 base s2 count) =
+      monoEqAp z zw w hb hn off s1 base s2 count := by
+  unfold monoEqAp
+  simp only [apply_ite φ, zero_hom hφ, hφ.mul, mono0_hom hφ, eqIdx0_hom hφ, monoEqApCore_hom hφ]
+
+omit [Kept H₁] [Kept H₂] [KeptLaws H₁] [KeptLaws H₂] in
 theorem trLiftWidth_hom : trLiftWidth H₁ = trLiftWidth H₂ := by
   unfold trLiftWidth; simp only [rd_hom hφ]
 
@@ -332,20 +437,20 @@ theorem fresh_hom (p : UInt64) : fresh H₁ p = fresh H₂ p := by
 
 theorem trTarget_hom (z zw : UInt64) (eta : H₁) : φ (trTarget z zw eta) = trTarget z zw (φ eta) := by
   unfold trTarget
-  simp only [trLiftWidth_hom hφ, rd_hom hφ, sum_hom hφ, sumIf_hom hφ, hφ.mul, hφ.add, mono_hom hφ, hφ.gf,
-    apply_ite φ]
+  simp only [trLiftWidth_hom hφ, rd_hom hφ, sum_hom hφ, sumIf_hom hφ, hφ.mul, hφ.add, mono_hom hφ,
+    monoEqAp_hom hφ, hφ.gf, apply_ite φ]
 
 theorem trWeight_hom (z zw : UInt64) (eta : H₁) (hb hn : UInt64) :
     φ (trWeight z zw eta hb hn) = trWeight z zw (φ eta) hb hn := by
   unfold trWeight
-  simp only [trLiftWidth_hom hφ, rd_hom hφ, segVars_hom hφ, segOffset_hom hφ, wordStart_hom hφ, fresh_hom hφ,
-    sum_hom hφ, prod_hom hφ, hφ.mul, hφ.add, one_hom hφ, zero_hom hφ, vat_hom hφ, eqIdx_hom hφ, mono_hom hφ,
-    tildeGf_hom hφ, apply_ite φ]
+  simp only [trLiftWidth_hom hφ, rd_hom hφ, segVars_hom hφ, segOffset_hom hφ, wordStart_hom hφ,
+    sum_hom hφ, sumIf_hom hφ, prod_hom hφ, hφ.mul, hφ.add, one_hom hφ, zero_hom hφ, vat_hom hφ, eqIdx_hom hφ,
+    mono_hom hφ, monoEqAp_hom hφ, tildeGf_hom hφ, apply_ite φ]
 
 theorem sqWeight_hom (q hb hn : UInt64) : φ (sqWeight (H := H₁) q hb hn) = sqWeight q hb hn := by
   unfold sqWeight
   simp only [sqLiftWidth_hom hφ, rd_hom hφ, segVars_hom hφ, segOffset_hom hφ, wordStart_hom hφ, sum_hom hφ,
-    hφ.mul, hφ.add, eqIdx_hom hφ, mono_hom hφ, tildeGf_hom hφ]
+    hφ.mul, hφ.add, monoEqAp_hom hφ, tildeGf_hom hφ]
 
 omit [Kept H₁] [Kept H₂] [KeptLaws H₁] [KeptLaws H₂] in
 theorem maxOuter_hom : maxOuter H₁ = maxOuter H₂ := by
