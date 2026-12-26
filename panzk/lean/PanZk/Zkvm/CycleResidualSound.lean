@@ -78,6 +78,26 @@ theorem decision_iff (e : Experiment A ι) (k : KeyList ι) (a : A) (f : Frame) 
     Decision k (tagged e) a (mark f) κ n coins ↔ Decision k e a f κ n coins := by
   simp [Decision, tagged]
 
+/-- Adding the digest coordinates neither creates nor removes accepted
+openings in this experiment, even at an exceptional opening coin. -/
+theorem openFailure_iff (e : Experiment A ι) (k : KeyList ι) (κ : Kind)
+    (n : Counter) (coins : List E) :
+    OpenFailure (tagged e) k κ n coins ↔ OpenFailure e k κ n coins := by
+  constructor
+  · rintro ⟨bad, a, f, y, has, ⟨_, sh⟩, last⟩
+    exact ⟨bad, a, strip f, y, has, sh, last⟩
+  · rintro ⟨bad, a, f, y, has, sh, last⟩
+    exact ⟨bad, a, mark f, y, has, ⟨rfl, sh⟩, last⟩
+
+theorem failure_iff (e : Experiment A ι) (R : List Word → List Word → List Word → Prop)
+    (J : List Word → List Word → List Word → List Word → Prop) (L : Leaf) (H : Compress) (G : Combine)
+    (k : KeyList ι) (play : Play ι deg) (κ : Kind) (n : Counter) (coins : List E) :
+    Failure (tagged e) R J L H G k play κ n coins ↔ Failure e R J L H G k play κ n coins := by
+  unfold Failure
+  rw [openFailure_iff]
+
+#assert_std_axioms openFailure_iff failure_iff
+
 def advance : Compress := fun _ _ t => digest t
 
 def step (sk : StepKey) (s x t : List Word) : Prop :=
@@ -425,7 +445,7 @@ theorem endpoint (P : Pool A ι (ForestHeld ι) E ForestProof) (idx : List ι) (
       (experiment (forest P idx seen) (exceptional P idx seen other) (keys P ds t zero) play b sk t)
       a f κ n coins)
     (clean : ¬ Failure
-      (tagged (experiment (forest P idx seen) (exceptional P idx seen other) (keys P ds t zero) play b sk t))
+      (experiment (forest P idx seen) (exceptional P idx seen other) (keys P ds t zero) play b sk t)
       (step sk) (merge t.j2) digest advance combine (keys P ds t zero) play κ n coins) :
     Segment (edge sk ρ) f.state ∧ ∃ log : Log, log.size = value n ∧
       Run (step sk) (merge t.j2)
@@ -437,7 +457,8 @@ theorem endpoint (P : Pool A ι (ForestHeld ι) E ForestProof) (idx : List ι) (
     (by rw [jc]; rfl) (by rw [jp]; decide) (by rw [jp]; rfl) (by simp [jh])
     (by rw [copies]; decide) (by rw [shared]; decide) hg hgs hgj ext (forest_closes P idx seen)
     (fun pf ms h bad => .inr ⟨(pf, ms), h.1, bad⟩)
-  obtain ⟨log, size, run, eq⟩ := reaches res ((decision_iff _ _ _ _ _ _ _).mpr ok) clean
+  obtain ⟨log, size, run, eq⟩ := reaches res ((decision_iff _ _ _ _ _ _ _).mpr ok)
+    (fun fail => clean ((failure_iff _ _ _ _ _ _ _ _ _ _ _).mp fail))
   refine ⟨?_, log, size, run, eq⟩
   apply segments layout jc jp jh _ run
   intro s h
