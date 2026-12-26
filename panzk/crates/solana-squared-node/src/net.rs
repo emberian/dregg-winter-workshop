@@ -1099,6 +1099,7 @@ impl Server {
             RpcResponse::Ok(mut v) => {
                 v["l1"] = self.l1.to_json();
                 v["alarms"] = self.alarms.to_json();
+                v["unix_us"] = json!(crate::peers::now());
                 Ok(v)
             }
             RpcResponse::Err(e) => Err(refuse(StatusCode::INTERNAL_SERVER_ERROR, &e)),

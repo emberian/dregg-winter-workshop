@@ -206,6 +206,12 @@ pub enum Commands {
         #[arg(long)]
         gpu: bool,
     },
+    /// Check peer builds and clocks, the deployed vault and this machine's proving files.
+    Doctor {
+        /// The operator's network.toml, or cluster.toml to include assigned prover hosts.
+        #[arg(long)]
+        manifest: PathBuf,
+    },
     /// Prove for a network from outside it: ask its sequencer for jobs, prove them, check the proofs and send them back. It has a key
     /// and no other state; stop it at any time, and its job goes to another. A network that takes provers from everywhere (`any_prover`) needs to know nothing of the key.
     Prove {
@@ -788,6 +794,7 @@ pub fn run_cli(cli: Cli) -> Result<(), String> {
             }
             runtime()?.block_on(crate::net::run_daemon(role_cfg, manifest))
         }
+        Commands::Doctor { manifest } => crate::ops::doctor::run(&manifest),
         Commands::Prove { sequencers, vault, key_file, gpu, threads, idle_s } => {
             dsig_field::par::configure(threads, true);
             if !key_file.exists() {

@@ -277,16 +277,20 @@ fn base(url: &str) -> &str {
     url.trim_end_matches('/')
 }
 
+#[path = "doctor.rs"]
+pub(crate) mod doctor;
+
+fn report(found: &[(Found, String)]) -> Result<(), String> {
+    found.iter().for_each(|f| println!("{:<5} {}", f.0.word(), f.1));
+    match found.iter().filter(|f| f.0 == Found::Bad).count() {
+        0 => Ok(()),
+        n => Err(format!("{n} of {} checks failed", found.len())),
+    }
+}
+
 pub fn run(ops: Ops) -> Result<(), String> {
     match ops {
-        Ops::Check { config, offline } => {
-            let found = check(&config, offline);
-            found.iter().for_each(|f| println!("{:<5} {}", f.0.word(), f.1));
-            match found.iter().filter(|f| f.0 == Found::Bad).count() {
-                0 => Ok(()),
-                n => Err(format!("{n} of {} checks failed", found.len())),
-            }
-        }
+        Ops::Check { config, offline } => report(&check(&config, offline)),
         Ops::Status { manifest, url, json } => status(manifest.as_deref(), url, json),
         Ops::Watch(o) => crate::watch::run(&o),
         Ops::Wal { dir, records } => {
@@ -588,15 +592,26 @@ fn on_l1(c: &RoleConfig, m: &NetworkManifest) -> Vec<(Found, String)> {
     out
 }
 
+/// The node endpoints of the operator's network manifest. Producer zero also
+/// answers as the sequencer. An assigned prover has a URL only in cluster.toml.
+fn node_urls(m: &NetworkManifest) -> Vec<(String, String)> {
+    let mut nodes = vec![("sequencer".into(), m.sequencer_url.clone()), ("light-client".into(), m.light_client_url.clone())];
+    if let Some(p) = &m.producers {
+        for (i, e) in p.list.iter().enumerate() {
+            if i != 0 || base(&e.endpoint) != base(&m.sequencer_url) {
+                nodes.push((format!("producer-{i}"), e.endpoint.clone()));
+            }
+        }
+    }
+    nodes.extend(m.members.iter().map(|e| (format!("committee-{}", e.index), e.endpoint.clone())));
+    nodes.extend(m.watchtower_urls.iter().enumerate().map(|(i, u)| (format!("watchtower-{i}"), u.clone())));
+    nodes
+}
+
 fn status(manifest: Option<&Path>, url: Option<String>, whole: bool) -> Result<(), String> {
     let nodes: Vec<(String, String)> = match (manifest, url) {
         (_, Some(u)) => vec![("node".into(), u)],
-        (Some(p), None) => {
-            let m = NetworkManifest::load(p)?;
-            let members = m.members.iter().map(|e| (format!("committee-{}", e.index), e.endpoint.clone()));
-            let towers = m.watchtower_urls.iter().enumerate().map(|(i, u)| (format!("watchtower-{i}"), u.clone()));
-            [("sequencer".to_string(), m.sequencer_url.clone()), ("light-client".to_string(), m.light_client_url.clone())].into_iter().chain(members).chain(towers).collect()
-        }
+        (Some(p), None) => node_urls(&NetworkManifest::load(p)?),
         (None, None) => return Err("--manifest or --url".into()),
     };
     type Look = (Result<Value, String>, Result<Value, String>);

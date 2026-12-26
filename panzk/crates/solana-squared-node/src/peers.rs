@@ -27,7 +27,7 @@ use crate::wire::{PeerId, WireMsg};
 
 pub const SCHEME: &str = "SolanaSquared-Peer ";
 /// How far two clocks may be apart, in microseconds, as all times here.
-const SKEW: u64 = 60_000_000;
+pub(crate) const SKEW: u64 = 60_000_000;
 /// The messages of one peer that a node remembers one by one.
 const REMEMBERED: usize = 4_096;
 
@@ -43,7 +43,7 @@ fn message(vault: &[u8; 32], from: PeerId, to: PeerId, at: u64, body: &[u8; 32])
     digest50_framed(b"solana-squared.peer/v2", &[vault, name(from).as_bytes(), name(to).as_bytes(), &at.to_le_bytes(), body])
 }
 
-fn now() -> u64 {
+pub(crate) fn now() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_micros() as u64)
 }
 

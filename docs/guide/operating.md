@@ -82,6 +82,24 @@ solana-squared check --config <dir>/sequencer.toml
 
 It reads the manifest, the keys and who can read them, the log, the port, the vault and the payer's balance, and changes nothing. `--offline` leaves Solana out.
 
+## Check a running network from a new host
+
+Run this on each machine before putting it to work, with the same environment as the node or [outside prover](provers.md). The checks read the network and Solana without signing, submitting a job or changing the deployment.
+
+```sh
+solana-squared doctor --manifest rollout/network.toml
+solana-squared doctor --manifest net/cluster.toml
+```
+
+Use the operator's deployed `network.toml` to reach the sequencer, other producers, light client, committee and watchtowers directly. A public manifest hides private addresses and a front can cache replies. To include assigned provers, use the deployment's `cluster.toml` instead. It supplies each node's `public_url` and the cluster RPC, just as for `deploy-systemd`. Run it where the cluster's `network_manifest` path resolves.
+
+* Each node must answer `/status` and report the same `build`. Build all hosts from the same revision with `SSQ_COMMIT=$(git rev-parse HEAD)` set during the build. If this tool has no build label it warns and compares the peers with one another. An unlabelled peer fails.
+* The clock check uses the node's `unix_us` and the local time before and after each request. It compares the two furthest clocks, including this host. Peers reject messages more than 60 seconds apart. A failed check can also mean the round trips leave too little margin to confirm the limit. Synchronize clocks and retry on the private network.
+* Solana must answer at the configured RPC (`SOLANA_SQUARED_L1_RPC_URL` overrides it). The vault program must be executable. The vault must be open and match the manifest's execution commitment or both custody verification key digests.
+* For proof settlement the check reads the statements, room and folding files the deployment uses, then makes a local test proof to compare its key with the manifest. This can take time. If files are missing, run `scripts/emit-all --run solana-squared-node` in the build checkout. For a host without the checkout, export with `solana-squared artifacts --room open --out-dir bundle` (replace `open` with the manifest's room name before the colon), copy the whole directory, and set `SSQ_L1_DIR` to the absolute path of `bundle/rooms` for both `doctor` and `prove`.
+
+A `FAIL` gives a nonzero exit. Use `status --manifest rollout/network.toml` for the nodes' own readiness and `check --config` for a role's private files.
+
 ## Deal the Flow key on separate hosts
 
 For a pool with up to ten members, add `--defer-flow` to `keygen` before bootstrap. Give each operator its own committee identity and the same checked `network.toml`. The founder still provisions the other committee keys. Ordinary `keygen` runs all the Flow participants on the founder's machine for local rehearsals.

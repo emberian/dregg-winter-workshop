@@ -659,12 +659,16 @@ pub fn execution_name(manifest: &NetworkManifest) -> Result<[u8; 32], String> {
 
 /// That the vault `on_l1` was opened under the [`execution_name`] `name`: for this ledger, and for proofs under this key, where it goes by more than its committee's word.
 pub fn is_opened_for(name: &[u8; 32], on_l1: &L1VaultSnapshot) -> Result<(), String> {
-    if on_l1.execution == *name {
+    check_execution(name, &on_l1.execution)
+}
+
+fn check_execution(name: &[u8; 32], execution: &[u8; 32]) -> Result<(), String> {
+    if execution == name {
         return Ok(());
     }
     Err(format!(
         "the vault on L1 is another ledger's: it was opened for {}, and this network's ledger, with the key of its proofs, is {} (zeros: a vault that takes its committee's word)",
-        hex::encode(on_l1.execution),
+        hex::encode(execution),
         hex::encode(name)
     ))
 }
@@ -1286,6 +1290,20 @@ impl<R: L1Rpc> VaultClient<R> {
         let Some(at) = a.data.strip_prefix(&2u32.to_le_bytes()).and_then(|at| <[u8; 32]>::try_from(at).ok()) else { return Ok(a.data) };
         let held = self.account(&Pubkey::new_from_array(at))?.ok_or_else(|| format!("{id} is closed"))?;
         Ok(held.data.get(45..).unwrap_or_default().to_vec())
+    }
+
+    /// Inspect only the header, without reading the deposit queue or any payer.
+    /// A custody header binds both circuit pins in `head`. A legacy header
+    /// binds the ledger and its sealed key digests through V_EXECUTION.
+    pub(crate) fn check_vault(&self, m: &NetworkManifest) -> Result<(), String> {
+        let frozen = if self.clean.is_some() {
+            self.head()?.frozen
+        } else {
+            let v = self.vault_data()?;
+            check_execution(&execution_name(m)?, &bytes_at(&v, vault::V_EXECUTION)?)?;
+            v[vault::V_FROZEN] == 1
+        };
+        if frozen { Err("the vault is frozen".into()) } else { Ok(()) }
     }
 
     fn vault_data(&self) -> Result<Vec<u8>, String> {
@@ -2408,6 +2426,7 @@ fn not_seen(e: &str) -> bool {
 /// Solana's JSON-RPC over HTTP.
 pub struct HttpRpc {
     pub rpc_url: String,
+    retry: bool,
     /// The provider's key, or why there is none. It is in no error and no log.
     key: Result<Option<String>, String>,
     rents: Mutex<BTreeMap<usize, (u64, Instant)>>,
@@ -2436,7 +2455,14 @@ impl HttpRpc {
     pub fn new(rpc_url: impl Into<String>) -> Self {
         let agent = ureq::AgentBuilder::new().timeout(Duration::from_secs(30)).build();
         let rpc_url = rpc_url.into();
-        HttpRpc { key: provider_key(&rpc_url), rpc_url, rents: Mutex::default(), agent, id: AtomicU64::new(1) }
+        HttpRpc { key: provider_key(&rpc_url), rpc_url, rents: Mutex::default(), agent, id: AtomicU64::new(1), retry: true }
+    }
+
+    /// One attempt per request. An operator checking reachability needs to
+    /// hear about a timeout or an overloaded provider on the first call.
+    pub(crate) fn probe(m: &NetworkManifest) -> Self {
+        let agent = ureq::AgentBuilder::new().timeout(Duration::from_secs(5)).build();
+        Self { agent, retry: false, ..Self::new(rpc_url(m)) }
     }
 
     /// Whether this cluster's provider has a list of whole transactions, by address (`getTransactionsForAddress`), which Solana's own RPC has not.
@@ -2483,7 +2509,7 @@ impl HttpRpc {
                 },
             };
             tried += 1;
-            if tried == most {
+            if !self.retry || tried == most {
                 return Err(format!("{method}: {why}"));
             }
             std::thread::sleep(wait);

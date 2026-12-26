@@ -242,7 +242,7 @@ fn quoted(s: &str) -> String {
 }
 
 /// What a deployment's cluster must have: a sound committee, all of it assigned, one sequencer, and nodes out of each other's way.
-fn validate(m: &ClusterManifest, network: &NetworkManifest) -> Result<(), String> {
+pub(crate) fn validate(m: &ClusterManifest, network: &NetworkManifest) -> Result<(), String> {
     let roster = network.handoff()?;
     if !roster.numbers_sound() || roster.quorum.saturating_sub(roster.fault_bound) <= roster.fault_bound {
         return Err(format!(
@@ -443,7 +443,7 @@ fn local_url(n: &ClusterNodeSpec) -> Result<String, String> {
 const PROVIDER_KEY: &str = "provider.key";
 
 /// What this program reads at run time out of the checkout it was built in, and where that goes in a directory of its own: the statements, and the verifier of `room`, with what roots are made with.
-fn read_at_run_time(room: Option<&str>, roots: bool) -> Result<Vec<(PathBuf, PathBuf)>, String> {
+pub(crate) fn read_at_run_time(room: Option<&str>, roots: bool) -> Result<Vec<(PathBuf, PathBuf)>, String> {
     let mut files: Vec<(PathBuf, PathBuf)> = crate::book::STATEMENTS.iter().map(|f| (crate::book::statements_dir().join(f), f.into())).collect();
     let rooms = crate::core::rooms_dir();
     let of = |name: &str| Programs::files(name).into_iter().map(|f| (rooms.join(&f), Path::new("rooms").join(f)));
