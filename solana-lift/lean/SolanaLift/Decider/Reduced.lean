@@ -98,8 +98,9 @@ theorem pendingReducedFold_discharge (f : List UInt8) (a b r y c d s t : K192)
   exact (reduced_gate_pair _).mp ⟨h.2 0 (by decide), h.2 1 (by decide)⟩
 
 /-- On a registered account, the first two rows check exactly the two
-pending reduced claims for the supplied opening. The exceptions refer
-to this opening and to the points reconstructed from the proof. -/
+pending reduced claims for the supplied opening, unless the key collides,
+the final values are not that opening's evaluations (`openingWrong`, which
+nothing here excludes), or a challenge hit a coincidence. -/
 theorem accepted_pendingReducedFold
     {state proof opener p : List UInt8}
     (valid : ValidDecidedStateAccount state proof opener p)
@@ -107,16 +108,18 @@ theorem accepted_pendingReducedFold
     (a b r y c d s t : K192) (rest : List K192) (hlen : rest.length = 24)
     (opened : (p.drop offWitRoot0).take 32 = assignmentRoot (a::b::r::y::c::d::s::t::rest)) :
     KeyCollision reducedCircuit p ∨
-    (replay p).algebraicError reducedCircuit ((state.drop 136).take 256)
+    (replay p).openingWrong reducedCircuit (a::b::r::y::c::d::s::t::rest) ∨
+    (replay p).coincidence reducedCircuit ((state.drop 136).take 256)
       (a::b::r::y::c::d::s::t::rest) ∨
     (mleEvalPoly [a,b] [r] = y ∧ mleEvalPoly [c,d] [s] = t) := by
   obtain ⟨_, _, _, _, _, _, conclusion⟩ :=
     decider_sound_binds_frame_and_mosvk valid reducedCircuit pin
       (a::b::r::y::c::d::s::t::rest) (by simp [hlen]) opened
-  rcases conclusion with coll | ⟨_, _, sat | err⟩
+  rcases conclusion with coll | ⟨_, _, sat | wrong | co⟩
   · exact .inl coll
-  · exact .inr (.inr (pendingReducedFold_discharge _ _ _ _ _ _ _ _ _ _ sat))
-  · exact .inr (.inl err)
+  · exact .inr (.inr (.inr (pendingReducedFold_discharge _ _ _ _ _ _ _ _ _ _ sat)))
+  · exact .inr (.inl wrong)
+  · exact .inr (.inr (.inl co))
 
 /-- At the unique-decoding agreement threshold on the joint 8+12 bit
 query space, count ordered samples with replacement. This accounts for

@@ -1282,11 +1282,12 @@ def matrixProjections (C : DeciderCircuit) (point : List K192) : Projections :=
   ⟨mleEvalPoly C.mA point, mleEvalPoly C.mB point,
    mleEvalPoly C.mC point, mleEvalPoly C.mD point⟩
 
-/-- Local equality events at the actual challenges. These distinguish
-the two sumcheck endpoints, gate compression, matrix selection and
-the two codeword evaluations. Bounding their joint probability requires
-a separate proximity and public-coin argument. -/
-def Replay.algebraicError (r : Replay) (C : DeciderCircuit)
+/-- Coincidences, each at one challenge of the replayed transcript: a defect table that is not zero
+vanishes at `tau`; the gate claims differ from the true ones and combine alike at `gamma`; the final
+matrix values differ from the true ones and select alike at `rs`; or a sumcheck endpoint holds for
+values that are not the ones it was run on. Each is a root of a nonzero polynomial of small degree
+in that challenge (`combinerGamma_badChallenges_le_three` counts the second). -/
+def Replay.coincidence (r : Replay) (C : DeciderCircuit)
     (frame : List UInt8) (w : List K192) : Prop :=
   let z := interleaveTables w (framePubTable frame)
   let gates := gateProjections C z r.rx
@@ -1298,47 +1299,59 @@ def Replay.algebraicError (r : Replay) (C : DeciderCircuit)
   (r.gates ≠ gates ∧ r.gates.combine r.gamma = gates.combine r.gamma) ∨
   (r.gates.combine r.gamma ≠ gates.combine r.gamma ∧
     matrices.inner r.gamma (mleEvalPoly z (r.ry0 :: r.tailPoint)) = r.innerClaim) ∨
-  (r.matrices ≠ matrices ∧ r.matrices.select r.rs = matrices.select r.rs) ∨
-  (r.witness ≠ mleEvalPoly w r.tailPoint ∨ r.matrices.select r.rs ≠ matrices.select r.rs)
+  (r.matrices ≠ matrices ∧ r.matrices.select r.rs = matrices.select r.rs)
 
-theorem replay_satisfaction_or_error (r : Replay) (C : DeciderCircuit)
+/-- The final values in the proof are not the evaluations of the committed tables: the witness value
+is not that of `w` at the fold point, or the selected matrix value is not that of the circuit's
+matrices. This is no coincidence at a challenge. Excluding it is what the opened oracles, their
+Merkle paths and the fold checks at the queried positions are for, and no theorem here does it yet:
+`(replay p).queries p = true` is used in no proof. -/
+def Replay.openingWrong (r : Replay) (C : DeciderCircuit) (w : List K192) : Prop :=
+  r.witness ≠ mleEvalPoly w r.tailPoint ∨
+  r.matrices.select r.rs ≠ (matrixProjections C r.matrixPoint).select r.rs
+
+/-- The sumcheck half of acceptance, for a supplied assignment: when the replayed algebra holds,
+the assignment satisfies the circuit, or the final values are not its evaluations, or one of the
+challenges hit a coincidence. -/
+theorem replay_satisfied_or_opening_wrong_or_coincidence (r : Replay) (C : DeciderCircuit)
     (frame : List UInt8) (w : List K192) (hf : frame.length = frameBytes)
     (hw : w.length = 32) (ok : r.algebra frame = true) :
-    circuitSatisfied C frame w ∨ r.algebraicError C frame w := by
+    circuitSatisfied C frame w ∨ r.openingWrong C w ∨ r.coincidence C frame w := by
   by_cases sat : circuitSatisfied C frame w
   · exact .inl sat
   right
-  unfold Replay.algebra at ok
-  simp only [Bool.and_eq_true, decide_eq_true_eq] at ok
-  obtain ⟨outer, inner⟩ := ok
-  unfold Replay.algebraicError
-  dsimp only
-  let z := interleaveTables w (framePubTable frame)
-  let g := gateProjections C z r.rx
-  let m := matrixProjections C r.matrixPoint
-  by_cases weight : mleEvalPoly (gateDefectTable C frame w) r.tau = zero
-  · exact .inl ⟨not_circuitSatisfied_exists_nonzero_gate C frame w hf hw sat, weight⟩
-  right
-  by_cases hg : r.gates = g
-  · rw [hg] at outer
-    exact .inl ⟨weight, outer⟩
-  right
-  by_cases mix : r.gates.combine r.gamma = g.combine r.gamma
-  · exact .inl ⟨hg, mix⟩
-  right
-  by_cases hm : r.matrices = m
-  · by_cases he : r.witness = mleEvalPoly w r.tailPoint
-    · rw [hm, he] at inner
-      have hlen : w.length = (framePubTable frame).length := by
-        simp [framePubTable, hw]
-      left
-      refine ⟨mix, ?_⟩
-      rw [mleEvalPoly_interleave_eq1 _ _ _ _ hlen (by omega)]
-      exact inner
-    · exact .inr (.inr (.inl he))
-  · by_cases hsel : r.matrices.select r.rs = m.select r.rs
-    · exact .inr (.inl ⟨hm, hsel⟩)
-    · exact .inr (.inr (.inr hsel))
+  by_cases he : r.witness = mleEvalPoly w r.tailPoint
+  · by_cases hsel : r.matrices.select r.rs = (matrixProjections C r.matrixPoint).select r.rs
+    · right
+      unfold Replay.algebra at ok
+      simp only [Bool.and_eq_true, decide_eq_true_eq] at ok
+      obtain ⟨outer, inner⟩ := ok
+      unfold Replay.coincidence
+      dsimp only
+      let z := interleaveTables w (framePubTable frame)
+      let g := gateProjections C z r.rx
+      let m := matrixProjections C r.matrixPoint
+      by_cases weight : mleEvalPoly (gateDefectTable C frame w) r.tau = zero
+      · exact .inl ⟨not_circuitSatisfied_exists_nonzero_gate C frame w hf hw sat, weight⟩
+      right
+      by_cases hg : r.gates = g
+      · rw [hg] at outer
+        exact .inl ⟨weight, outer⟩
+      right
+      by_cases mix : r.gates.combine r.gamma = g.combine r.gamma
+      · exact .inl ⟨hg, mix⟩
+      right
+      by_cases hm : r.matrices = m
+      · rw [hm, he] at inner
+        have hlen : w.length = (framePubTable frame).length := by
+          simp [framePubTable, hw]
+        left
+        refine ⟨mix, ?_⟩
+        rw [mleEvalPoly_interleave_eq1 _ _ _ _ hlen (by omega)]
+        exact inner
+      · exact .inr ⟨hm, hsel⟩
+    · exact .inl (.inr hsel)
+  · exact .inl (.inl he)
 
 def KeyCollision (C : DeciderCircuit) (p : List UInt8) : Prop :=
   CollisionIn Dsig.Sha256.sha256
@@ -1348,7 +1361,8 @@ def KeyCollision (C : DeciderCircuit) (p : List UInt8) : Prop :=
 /-- Specification-level acceptance with a supplied opening of the initial
 witness root. The key is fixed outside the proof. Every event is about
 the *replayed* transcript, including its two equality challenges.
-This lemma neither extracts an opening nor assumes a probability for it. -/
+This lemma neither extracts an opening nor bounds `openingWrong`: the
+query phase is a conjunct of the conclusion and is not used for it. -/
 theorem decider_sound_binds_frame_and_mosvk
     {state proof opener p : List UInt8}
     (valid : ValidDecidedStateAccount state proof opener p)
@@ -1362,7 +1376,8 @@ theorem decider_sound_binds_frame_and_mosvk
     (KeyCollision C p ∨
       ((p.drop offGbfRoot).take 32 = C.gbfRoot ∧
        (p.drop offWitRoot0).take 32 = assignmentRoot w ∧
-       (circuitSatisfied C frame w ∨ (replay p).algebraicError C frame w))) := by
+       (circuitSatisfied C frame w ∨ (replay p).openingWrong C w ∨
+         (replay p).coincidence C frame w))) := by
   intro frame
   have acc := valid.deciderSound
   unfold deciderAcceptsPayload at acc
@@ -1386,26 +1401,29 @@ theorem decider_sound_binds_frame_and_mosvk
   · have hf : (p.take frameBytes).length = frameBytes := by
       rw [List.length_take, len]
       decide
-    exact .inr ⟨h.2.symm, opened, replay_satisfaction_or_error _ C _ w hf hw alg⟩
+    exact .inr ⟨h.2.symm, opened, replay_satisfied_or_opening_wrong_or_coincidence _ C _ w hf hw alg⟩
   · exact .inl h
 
-/-- Refusal for any new transcript and any replacement frame without
-a satisfying opened assignment, outside the listed local events. -/
-#tooth decider_forged_frame_without_witness_rejected_tooth :
+/-- No valid account for an assignment that does not satisfy the circuit, when the final values
+are its evaluations and no challenge hit a coincidence. That the final values are its evaluations
+is a premise here, not something the account gives. -/
+#tooth decider_unsatisfied_opening_rejected_tooth :
     ∀ {state proof opener p : List UInt8} (C : DeciderCircuit) (w : List K192),
       (state.drop 8).take 32 = C.deciderKeyId →
       w.length = 32 → (p.drop offWitRoot0).take 32 = assignmentRoot w →
       ¬ KeyCollision C p →
-      ¬ (replay p).algebraicError C ((state.drop 136).take 256) w →
+      ¬ (replay p).openingWrong C w →
+      ¬ (replay p).coincidence C ((state.drop 136).take 256) w →
       ¬ circuitSatisfied C ((state.drop 136).take 256) w →
       ¬ ValidDecidedStateAccount state proof opener p := by
-  intro state proof opener p C w pin hw opened nc ne ns valid
+  intro state proof opener p C w pin hw opened nc nw ne ns valid
   obtain ⟨_, _, _, _, _, _, conclusion⟩ :=
     decider_sound_binds_frame_and_mosvk valid C pin w hw opened
-  rcases conclusion with coll | ⟨_, _, sat | err⟩
+  rcases conclusion with coll | ⟨_, _, sat | wrong | co⟩
   · exact nc coll
   · exact ns sat
-  · exact ne err
+  · exact nw wrong
+  · exact ne co
 
 /-! ## Examples and account invariants -/
 
@@ -1731,9 +1749,9 @@ theorem buildDecidedStateAccount_valid {proofPubkey openerPubkey payload : List 
   decider_120bit_unique_decoding_query_bound
   decider_120bit_cwyz26_proximity_bound
   combinerGamma_badChallenges_le_three
-  replay_satisfaction_or_error
+  replay_satisfied_or_opening_wrong_or_coincidence
   decider_sound_binds_frame_and_mosvk
-  decider_forged_frame_without_witness_rejected_tooth
+  decider_unsatisfied_opening_rejected_tooth
   canonicalSettlementDemoCircuit_sat_sample
   decider_zero_witness_forgery_impossible_tooth
   decider_half_cranked_rejected_tooth
