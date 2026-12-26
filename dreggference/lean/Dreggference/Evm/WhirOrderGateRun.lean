@@ -25,8 +25,8 @@ verifier with the two-transaction entry, its `KeccakSlabPcs` address at `slotPcs
 registers the batch anchor. It admits the batch in two transactions: `stageFront` at the verifier runs
 the envelope's checks up to the opening and marks the opening's call, and `admitBatch` at the gate hands
 that call to the verifier, which finds the mark and runs `KeccakSlabPcs` on it. Then it opens both
-leaves and settles both orders. Every transaction is sent with `2 ^ 24` gas (EIP-7825) and `replay`
-fails when one that should succeed does not fit, or when a refusal is not a revert inside that gas.
+leaves and settles both orders. Every transaction must fit below
+`2 ^ 24` gas and 131,072 bytes including the signed type-2 envelope. Refusals must be reverts.
 
 In the forgery section, `made` is a tree over a forged record that no Solana program wrote (claiming
 the expired order was filled for `strangerA`). The fixture authority registers the honest batch
@@ -39,7 +39,7 @@ verifiers, runs the real `V_solana_records_wprg` `WPRG` trace solver on the hone
 `KeccakSlabVerifierJ128` + `KeccakSlabPcs` (`slotPcs = 0`) + `WhirOrderGate` under
 `V_solana_records_wprg` to verify uninitialized revert, `initialize(pcsA)`, and `strangerA`'s
 refusal (`bal == 0`). `solana_squared_e2e` (`the_escrow_settles_by_the_records`) runs `statement`
-and `dry`.
+and `dry`, then proves a batch and runs `run`.
 -/
 
 namespace Dreggference.Evm.WhirOrderGate.Run
@@ -204,13 +204,22 @@ def statements (dir : System.FilePath) : IO UInt32 := do
   IO.println s!"made: root {hex madeRoot}, statement {hex (statement pl.gate 1 madeRoot pl.anchor)}, sroot {hex madeSroot}"
   return 0
 
-abbrev Rehearsal := StateT (Array String) (Except String)
+structure Report where
+  log : Array String := #[]
+  transactions : Array String := #[]
+
+abbrev Rehearsal := StateT Report (Except String)
 
 /-- Pure replay for a supplied proof. The command and the executable gas regression use
 the same transactions, including the staged bad opening and the stranger's settlement. -/
 def replay (filled fill late expired : List UInt8) (pl : Plan) (proof : List UInt8)
     (madeProofOpt : Option (List UInt8) := none) : Rehearsal Unit := do
-  let say (line : String) : Rehearsal Unit := modify (·.push line)
+  let say (line : String) : Rehearsal Unit := modify fun r => { r with log := r.log.push line }
+  let measure (what : String) (s : OrderTx) : Rehearsal Unit := do
+    unless s.fits do throw s!"{what} took {s.tx} gas, {s.calldataBytes} calldata bytes, {s.signedBytes} signed bytes"
+    let row := s!"{what}\t{s.tx}\t{s.calldataBytes}\t{s.signedBytes}"
+    modify fun r => { r with transactions := r.transactions.push row }
+  let send := sendOrder
   let (root, madeRoot) := (rootOf pl.leaves, rootOf [leafOf pl.made])
   let verifier := match KeccakSlab.stagedJ128.compile with | .ok b => b | .error _ => .empty
   let pcs := match keccakSlabPcsProg.compile with | .ok b => b | .error _ => .empty
@@ -234,24 +243,33 @@ def replay (filled fill late expired : List UInt8) (pl : Plan) (proof : List UIn
   let reads (w : Jaune.State) (sel k : Nat) : Nat := num (send w 2000 anyoneA gateA 0 (selector sel ++ abi [k])).output
   let last (w : Jaune.State) : Nat := num (send w 2000 anyoneA gateA 0 (selector Sel.latest)).output
   let check (what : String) (ok : Bool) : Rehearsal Unit := unless ok do throw what
-  let does (what : String) (s : Sent) : Rehearsal Jaune.State := do
+  let does (what : String) (s : OrderTx) : Rehearsal Jaune.State := do
+    measure what s
     check what s.ok
-    check s!"{what} took {s.tx} gas" (s.tx < 2 ^ 24)
-    say s!"{what}: {s.gas} gas, {s.tx} transaction gas"
+    say s!"{what}: {s.gas} gas, {s.tx} transaction gas, {s.calldataBytes} calldata bytes, ≤{s.signedBytes} signed bytes"
     return s.world
-  let refuses (what : String) (s : Sent) : Rehearsal Unit :=
-    check s!"{what} did not revert within budget" (!s.ok && s.tx < 2 ^ 24 && s.output != [0xff] && s.output != [0xfe])
+  let refuses (what : String) (s : OrderTx) : Rehearsal Unit := do
+    measure what s
+    check s!"{what} did not revert within budget" s.reverted
   check "the paths" (climbs leaf0 0 (pathOf pl.leaves 0) == root && climbs leaf1 1 (pathOf pl.leaves 1) == root &&
     climbs madeLeaf 0 (pathOf [madeLeaf] 0) == madeRoot)
-  let stage (env : List UInt8) := KeccakSlab.stageData pl.gate.vk (statementsRoot pl.gate 1 root pl.anchor) env
+  let (frontEnv, opening) ← ofExcept (KeccakSlab.splitEnvelope proof)
+  let sr := statementsRoot pl.gate 1 root pl.anchor
+  let stage := KeccakSlab.stageData pl.gate.vk sr
+  let ready := w.setStorageValue (adr verifierA) (Nat.toU256 KeccakSlab.slotPcs) (Nat.toU256 pcsA)
+  -- An eth_call with a dummy digest, discarding all state changes.
+  let preview := send ready 2000 anyoneA verifierA 0 (stage frontEnv 0)
+  check "opening preview" (preview.fits && preview.ok && preview.output.length == 32 * KeccakSlab.stateWords)
+  let packet := KeccakSlab.stagedReceipt opening preview.output
+  let digest := keccakNat packet
   -- The staged deployment only accepts the PCS address from its creation code.
   refuses "strangerA setAnchor" (send w 2000 strangerA gateA 0 (setAnchorData pl.anchor))
   refuses "anchorAuthA setAnchor(0)" (send w 2000 anchorAuthA gateA 0 (setAnchorData 0))
-  refuses "admitBatch before setAnchor" (send w 2000 anyoneA gateA 0 (admit root 1 pl.anchor proof))
+  refuses "admitBatch before setAnchor" (send w 2000 anyoneA gateA 0 (admit root 1 pl.anchor packet))
   w ← does "setAnchor(pl.anchor)" (send w 2000 anchorAuthA gateA 0 (setAnchorData pl.anchor))
   w ← does "setAnchor(pl.anchor) on otherGate" (send w 2000 anchorAuthA otherGateA 0 (setAnchorData pl.anchor))
   check "anchor registered" (reads w Sel.anchored pl.anchor == 1 && reads w Sel.anchored 0 == 0)
-  refuses "stageFront with no PCS" (send w 2000 anyoneA verifierA 0 (stage proof))
+  refuses "stageFront with no PCS" (send w 2000 anyoneA verifierA 0 (stage frontEnv digest))
   w := w.setStorageValue (adr verifierA) (Nat.toU256 KeccakSlab.slotPcs) (Nat.toU256 pcsA)
   check "verifier pcs() == pcsA" (num (send w 900 anyoneA verifierA 0 pcsQueryData).output == pcsA)
   refuses "initialize(pcsA)" (send w 900 anyoneA verifierA 0 (initPcsData pcsA))
@@ -263,13 +281,21 @@ def replay (filled fill late expired : List UInt8) (pl : Plan) (proof : List UIn
   refuses "a question cut short" (send w 2000 anyoneA gateA 0 (selector OrderEscrow.Sel.known ++ (abi [leaf0]).dropLast))
   refuses "a settlement with no root" (send w 2000 anyoneA escrowA 0 (settle filled fill))
   refuses "a leaf under a root not admitted" (send w 2000 anyoneA gateA 0 (open_ root leaf0 0 (pathOf pl.leaves 0)))
-  -- Stage only the honest statement. The marker is not a gate mark.
-  refuses "stageFront with a changed key" (send w 2000 anyoneA verifierA 0 (stage (proof.modify 40 (· ^^^ 1))))
-  let front := send w 2000 anyoneA verifierA 0 (stage proof)
+  refuses "stageFront with a changed key" (send w 2000 anyoneA verifierA 0 (stage (frontEnv.modify 40 (· ^^^ 1)) digest))
+  refuses "stageFront past the cursor" (send w 2000 anyoneA verifierA 0 (stage (frontEnv ++ [0]) digest))
+  refuses "stageFront short of the cursor" (send w 2000 anyoneA verifierA 0 (stage frontEnv.dropLast digest))
+  -- Word 18 is unused by PCS. Even the correct digest for that altered packet
+  -- must not authorize replacing the computed header.
+  let other := packet.modify (4 + 32 * 18) (· ^^^ 1)
+  let mismatch ← does "stageFront, mismatched state" (send w 2000 anyoneA verifierA 0 (stage frontEnv (keccakNat other)))
+  refuses "digest alone" (send mismatch 2000 anyoneA gateA 0 (admit root 1 pl.anchor other))
+  refuses "header alone" (send mismatch 2000 anyoneA gateA 0 (admit root 1 pl.anchor packet))
+  let front := send w 2000 anyoneA verifierA 0 (stage frontEnv digest)
   let staged ← does "stageFront" front
-  check "the front returned 64 words" (front.output.length == 32 * KeccakSlab.stateWords)
+  check "same state as the preview" (front.output == preview.output)
+  let marker := KeccakSlab.Sound.Crank.marker pl.gate.vk sr packet
+  check "the staged slot" (((staged.get (adr verifierA)).storage.get (Nat.toU256 marker)).toNat == 1)
   check "staging alone cannot admit" (reads staged Sel.admitted root == 0 && last staged == 0)
-  let packet := KeccakSlab.stagedReceipt proof front.output
   refuses "no staged marker" (send w 2000 anyoneA gateA 0 (admit root 1 pl.anchor packet))
   w := staged
   let funded := w
@@ -284,10 +310,18 @@ def replay (filled fill late expired : List UInt8) (pl : Plan) (proof : List UIn
   refuses "ether with a proof" (send w 2000 maker gateA 1 (admit root 1 pl.anchor packet))
   -- A bad opening can pass every front check. Even with a genuine marker for that
   -- packet, the gate must still ask the PCS contract before it admits the root.
-  let bad := proof.modify (proof.length - 1) (· ^^^ 1)
-  let badFront := send w 2000 strangerA verifierA 0 (stage bad)
+  let bad := KeccakSlab.stagedReceipt (opening.modify (opening.length - 1) (· ^^^ 1)) preview.output
+  let badFront := send w 2000 strangerA verifierA 0 (stage frontEnv (keccakNat bad))
   w ← does "stageFront, bad opening" badFront
-  refuses "a staged bad opening" (send w 2000 strangerA gateA 0 (admit root 1 pl.anchor (KeccakSlab.stagedReceipt bad badFront.output)))
+  refuses "a staged bad opening" (send w 2000 strangerA gateA 0 (admit root 1 pl.anchor bad))
+  -- A marked call with a different root in the compact proof must reach PCS.
+  -- Call the verifier directly here, since the gate wraps callee errors.
+  let wrongRoot := KeccakSlab.stagedReceipt (opening.modify 12 (· ^^^ 1)) preview.output
+  let marked ← does "stageFront, changed opening root" (send w 2000 strangerA verifierA 0 (stage frontEnv (keccakNat wrongRoot)))
+  let rejected := send marked 2000 strangerA verifierA 0
+    (callInput Erc8551.Sel.verifyReceipt [pl.gate.vk, sr, 96, wrongRoot.length] wrongRoot)
+  refuses "a staged opening with the wrong commitment root" rejected
+  check "PCS root check" (rejected.output == KeccakSlab.sel "SlabReject(uint256)" ++ abi [KeccakSlab.errMerkle])
   check "the bad opening admitted nothing" (reads w Sel.admitted root == 0 && last w == 0)
   w ← does "admitBatch" (send w 2000 anyoneA gateA 0 (admit root 1 pl.anchor packet))
   let marks (w : Jaune.State) := (reads w Sel.admitted root, last w, reads w OrderEscrow.Sel.known leaf0, reads w OrderEscrow.Sel.known root,
@@ -329,7 +363,12 @@ def replay (filled fill late expired : List UInt8) (pl : Plan) (proof : List UIn
   refuses "strangerA setAnchor for madeRoot" (send b 2000 strangerA gateA 0 (setAnchorData (batchAnchorDigest pl.cfg.program pl.cfg.genesis 1 madeRoot pl.bankHash)))
   refuses "the batch's proof replayed for the made root" (send b 2000 strangerA gateA 0 (admit madeRoot 1 pl.anchor packet))
   if let some madeProof := madeProofOpt then
-    refuses "admitBatch, a made.proof for the made root" (send b 2000 strangerA gateA 0 (admit madeRoot 1 pl.anchor madeProof))
+    match KeccakSlab.splitEnvelope madeProof with
+    | .ok (madeFront, _) =>
+      let madeStage := KeccakSlab.stageData pl.gate.vk (statementsRoot pl.gate 1 madeRoot pl.anchor) madeFront 0
+      refuses "stageFront for the made root" (send b 2000 strangerA verifierA 0 madeStage)
+    | .error _ =>
+      refuses "admitBatch, a made.proof for the made root" (send b 2000 strangerA gateA 0 (admit madeRoot 1 pl.anchor madeProof))
   refuses "proveLeaf, the made record" (send b 2000 strangerA gateA 0 (open_ madeRoot madeLeaf 0 (pathOf [madeLeaf] 0)))
   let forged := send b 2000 strangerA escrowA 0 (settle late pl.made)
   refuses "settle, by the made record" forged
@@ -346,8 +385,9 @@ def run (dir : System.FilePath) : IO UInt32 := do
       pure (some (← IO.FS.readBinFile madePath).toList)
     else
       pure none
-  let (_, log) ← IO.ofExcept ((replay filled fill late expired pl proof madeProofOpt).run #[])
-  for line in log do IO.println line
+  let (_, report) ← IO.ofExcept ((replay filled fill late expired pl proof madeProofOpt).run {})
+  for line in report.log do IO.println line
+  IO.FS.writeFile (dir / "transactions.tsv") (String.intercalate "\n" report.transactions.toList ++ "\n")
   return 0
 
 /-! ## Without a prover -/
@@ -368,6 +408,7 @@ def dryNoGate : Params := ⟨0x70, 0x5eed, 0x3333, 0x4444, anchorAuthA, by decid
 def dryEscrow : OrderEscrow.Params := ⟨0x1111, 0x2222, 0x3333, 0x4444, gateA, by decide⟩
 
 def dry : IO UInt32 := do
+  let send := sendOrder
   let (makerA, payeeA, noGateA) := (0x3a4e4, 0x9a7ee, otherGateA)
   let (pg, pn, pe) := (dryGate, dryNoGate, dryEscrow)
   let (yesA, noA) := (pg.verifier, pn.verifier)
@@ -392,9 +433,14 @@ def dry : IO UInt32 := do
   let reads (w : Jaune.State) (sel k : Nat) : Nat := num (send w 2000 anyoneA gateA 0 (selector sel ++ abi [k])).output
   let last (w : Jaune.State) : Nat := num (send w 2000 anyoneA gateA 0 (selector Sel.latest)).output
   let check (what : String) (ok : Bool) : IO Unit := unless ok do throw (.userError what)
-  let does (what : String) (s : Sent) : IO Jaune.State := do
-    check what s.ok; IO.println s!"{what}: {s.gas} gas, {s.tx} as a transaction"; return s.world
-  let refuses (what : String) (s : Sent) : IO Unit := check s!"{what} was taken" (!s.ok)
+  let does (what : String) (s : OrderTx) : IO Jaune.State := do
+    check what (s.ok && s.fits); IO.println s!"{what}: {s.gas} gas, {s.tx} as a transaction"; return s.world
+  let refuses (what : String) (s : OrderTx) : IO Unit := check s!"{what} did not revert within budget" s.reverted
+  let unfunded := send w 900 strangerA escrowA 1 (fundData t1)
+  check "an unfunded call never runs" (!unfunded.ok && !unfunded.reverted && bal unfunded.world escrowA == 0)
+  let boundary := send w 900 anyoneA gateA 0 (List.replicate (131072 - 243) 0)
+  check "signed envelope at the byte limit" (boundary.signedBytes == 131072 && !boundary.fits)
+  check "gas at the limit" (!({ unfunded with tx := 2 ^ 24 } : OrderTx).fits)
   let π : List UInt8 := List.replicate 100 7
   check "the paths" (climbs leaf1 0 (pathOf leaves 0) == root && climbs leaf2 1 (pathOf leaves 1) == root)
   w ← does "fund" (send w 900 makerA escrowA 1000000 (fundData t1))

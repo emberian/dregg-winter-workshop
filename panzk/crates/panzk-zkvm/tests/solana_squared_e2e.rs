@@ -2582,16 +2582,26 @@ fn the_escrow_settles_by_the_records() {
     let gate = std::env::var_os("EVM_ORDER_GATE").expect("EVM_ORDER_GATE: the executable evm-order-gate of dreggference/lean");
     let stated = std::process::Command::new(&gate).arg("statement").arg(&dir).status().unwrap();
     let dry = std::process::Command::new(&gate).arg("dry").status().unwrap();
-    // With the batch's proof, `run` admits it under the compiled verifier in two transactions, the envelope's checks up to the opening and then the
-    // opening, and settles both orders. It sends every transaction with `2^24` gas (EIP-7825) and fails when one does not fit.
-    let admitted = stated.success() && {
-        records_envelope(&dir);
-        std::process::Command::new(&gate).arg("run").arg(&dir).status().unwrap().success()
-    };
-    std::fs::remove_dir_all(&dir).unwrap();
     assert!(ran.success(), "the escrow does not settle by them");
     assert!(stated.success() && dry.success(), "the gate of proved roots: statement {stated}, dry {dry}");
-    assert!(admitted, "the gate of proved roots does not admit the batch in two transactions of 2^24 gas, or an order does not settle by it");
+    records_envelope(&dir);
+    let admitted = std::process::Command::new(&gate).arg("run").arg(&dir).status().unwrap();
+    assert!(admitted.success(), "the two transactions did not admit the batch and settle the orders");
+    // Jaune reports every transaction including the deliberate reverts. Its type-2 encoding
+    // reserves full-width signatures and fees. An old executable cannot silently skip the check.
+    let report = std::fs::read_to_string(dir.join("transactions.tsv")).unwrap();
+    let mut admission = Vec::new();
+    for line in report.lines() {
+        let [name, gas, data, signed]: [&str; 4] = line.split('\t').collect::<Vec<_>>().try_into().unwrap();
+        let [gas, data, signed] = [gas, data, signed].map(|s| s.parse::<u64>().unwrap());
+        assert!(gas < 1 << 24 && data < signed && signed < 131_072, "transaction limits: {line}");
+        if matches!(name, "stageFront" | "admitBatch") {
+            println!("{name} used {gas} gas, {data} calldata bytes, at most {signed} signed bytes");
+            admission.push(name);
+        }
+    }
+    assert_eq!(admission, ["stageFront", "admitBatch"]);
+    std::fs::remove_dir_all(&dir).unwrap();
 }
 
 /// `records.batch.j128.env` in `dir`, as `erc8551_screen <dir> j128` writes it: the key's length, the key, and a proof of the batch that

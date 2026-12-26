@@ -26,22 +26,24 @@ set_option autoImplicit false
 
 open Dreggference.Evm EvmDsl
 
-/-- Calldata layout of the `(bytes32, bytes32, bytes)` entry points: the envelope registers. -/
-def parseEnvelope : EvmStmt := seqList [
+/-- The envelope's ABI offset is 96 for an ordinary receipt and 128 with a digest in the head. -/
+def parseEnvelopeAt (head : Nat) : EvmStmt := seqList [
   needF (eIsZero eCallvalue) errProofFormat,
-  needF (eGe eCalldataSize (pushNat 136)) errProofFormat,
-  needF (eEq (cd (pushNat 68)) (pushNat 0x60)) errProofFormat,
-  sw rKt (cd (pushNat 100)),                                     -- envelope length
+  needF (eGe eCalldataSize (pushNat (head + 40))) errProofFormat,
+  needF (eEq (cd (pushNat 68)) (pushNat head)) errProofFormat,
+  sw rKt (cd (pushNat (head + 4))),                                     -- envelope length
   needF (eLt (ld rKt) (pushNat (2 ^ 32))) errProofFormat,
-  needF (eLe (eAdd (pushNat 132) (ld rKt)) eCalldataSize) errProofFormat,
-  sw rVKLEN (eShr (cd (pushNat 132)) (pushNat 224)),
+  needF (eLe (eAdd (pushNat (head + 36)) (ld rKt)) eCalldataSize) errProofFormat,
+  sw rVKLEN (eShr (cd (pushNat (head + 36))) (pushNat 224)),
   needF (eLe (eAdd (ld rVKLEN) (pushNat 4)) (ld rKt)) errProofFormat,
-  sw rVK (pushNat 136),
-  sw rP0 (eAdd (pushNat 136) (ld rVKLEN)),
+  sw rVK (pushNat (head + 40)),
+  sw rP0 (eAdd (pushNat (head + 40)) (ld rVKLEN)),
   sw rPLEN (eSub (eSub (ld rKt) (pushNat 4)) (ld rVKLEN)),
   sw rVKD (cd (pushNat 4)),
   sw rSTR (cd (pushNat 36)),
   needF (eAnd (eGt (ld rVKD) (pushNat 0)) (eGt (ld rSTR) (pushNat 0))) errVk]
+
+def parseEnvelope : EvmStmt := parseEnvelopeAt 96
 
 /-- Storage slot of the `KeccakSlabPcs` address. -/
 def slotPcs : Nat := 0
@@ -117,31 +119,41 @@ def keccakSlabVerifierJ128 : EvmProg := keccakSlabVerifierAt 4
 def keccakSlabVerifierU80 : EvmProg := keccakSlabVerifierAt 3
 def keccakSlabVerifierJ106 : EvmProg := keccakSlabVerifierAt 5
 
-/-! ## Two transactions, with the same commitment call as `callPcs`
+/-! ## Two transactions
 
-The gate can keep its `admitBatch` ABI and its static call. A staged receipt starts with the
-`pcsVerify` selector where an ordinary envelope would have a 3 GB key length. The separate
-deployment below takes its PCS address in creation code. Only the front writes to storage.
-A relay can read the 64 hand-off words by simulating `stageFront` with eth_call. -/
+The front consumes exactly the prefix through the sumchecks. The PCS reads the stage-zero
+root at proof offset 12 and all other opening bytes at the cursor. Keep the 44-byte SLAB
+header and move the cursor to 44. The gate still forwards a complete `pcsVerify` call. -/
 
-def stageSig := "stageFront(bytes32,bytes32,bytes)"
+def stageSig := "stageFront(bytes32,bytes32,bytes,bytes32)"
 def openingSig := "pcsVerify(uint256[64],bytes)"
+def slabHeaderBytes : Nat := 44
+def packetHeadBytes : Nat := 4 + 32 * (stateWords + 1)
 
-/-- Hash exactly two fixed-width words and the entire PCS call, including its selector,
-transcript, cursor, length and proof. Zero is reserved for the immutable PCS address. -/
+/-- The selector, the computed state with the rebased cursor, and the ABI proof offset.
+No part of this header is chosen by the sender of the digest. -/
+def stageHeader : EvmStmt := seqList [
+  mstore (pushNat mFrontBig) (pushWord (abiSelectorLeftWord openingSig)),
+  stateAt (mFrontBig + 4),
+  sw (mFrontBig + 4 + 32 * (stateWords - 1)) (pushNat slabHeaderBytes),
+  sw (mFrontBig + 4 + 32 * stateWords) (pushNat (32 * (stateWords + 1)))]
+
+/-- Three words (key digest, statements root, complete call digest) followed by the
+fixed PCS header. Zero is reserved for the commitment contract's address. -/
 def stageKey : EvmStmt :=
-  eKeccakMem (pushNat (mFrontBig - 64)) (eAdd (pushNat 64) (ld rKt))
+  eKeccakMem (pushNat (mFrontBig - 96)) (pushNat (96 + packetHeadBytes))
 
-def bindPacket : EvmStmt := seqList [
-  needF (eLt (ld rKt) (pushNat (2 ^ 32))) errProofFormat,
-  sw (mFrontBig - 64) (cd (pushNat 4)), sw (mFrontBig - 32) (cd (pushNat 36)),
-  needF stageKey errProofFormat]
+def bindPacket (digest : EvmStmt) : EvmStmt := seqList [
+  sw (mFrontBig - 96) (cd (pushNat 4)), sw (mFrontBig - 64) (cd (pushNat 36)),
+  sw (mFrontBig - 32) digest, needF stageKey errProofFormat]
 
-/-- Return the state as `uint256[64]`. A marker is reusable, so a different relayer
-can complete admission, and concurrent submissions cannot evict each other. -/
+/-- Simulate with a placeholder digest to read the state, then stage the same prefix
+with the digest of the finished PCS call. Anyone may complete the admission. -/
 def stageFront : EvmStmt := seqList [
   needF (eSload (pushNat slotPcs)) errProofFormat,
-  seqList [parseEnvelope, bindEnvelope, frontRun], pcsCallData, bindPacket,
+  seqList [parseEnvelopeAt 128, bindEnvelope, frontRun],
+  needF (eEq (ld rCUR) (ld rPLEN)) errProofFormat,
+  stageHeader, bindPacket (cd (pushNat 100)),
   sstore stageKey (pushNat 1),
   pushNat (32 * stateWords), pushNat (mFrontBig + 4), .halt .returnOp]
 
@@ -155,7 +167,9 @@ def loadPacket : EvmStmt := seqList [
 
 def finalizePcs : EvmStmt := seqList [
   needF (eSload (pushNat slotPcs)) errProofFormat,
-  loadPacket, bindPacket, needF (eSload stageKey) errProofFormat,
+  loadPacket, needF (eGe (ld rKt) (pushNat packetHeadBytes)) errProofFormat,
+  bindPacket (eKeccakMem (pushNat mFrontBig) (ld rKt)),
+  needF (eSload stageKey) errProofFormat,
   invokePcs, returnWords [pushNat 1]]
 
 def hasSelector (off : Nat) (sig : String) : EvmStmt :=
@@ -176,17 +190,28 @@ def stagedJ128 : EvmProg := {
 #guard (abiSelector32 openingSig).toNat == 0xb6c76503
 #guard match stagedJ128.compile with | .ok c => c.size ≤ maxCodeSize | .error _ => false
 
-/-- Stage the envelope directly at the verifier. -/
-def stageData (vk root : Nat) (env : List UInt8) : List UInt8 :=
-  sel stageSig ++ w32 vk ++ w32 root ++ w32 96 ++ w32 env.length ++ env ++
-    List.replicate ((32 - env.length % 32) % 32) 0
+/-- Format 3 sends one public block, then 24-byte field elements. The outer
+sumcheck sends three per round and five others, the inner two per round and three
+others. The contract checks this split independently against its final cursor. -/
+def splitEnvelope (env : List UInt8) : Except String (List UInt8 × List UInt8) := do
+  let start := 4 + Jaune.Bytes.toNat (env.take 4)
+  let proof := env.drop start
+  let u8 := fun i => (proof.getD i 0).toNat
+  let blockSize := u8 10 + 256 * u8 11
+  let outer := 5 + 3 * (7 + u8 7)
+  let inner := 3 + 2 * (7 + u8 6)
+  let cursor := slabHeaderBytes + blockSize + 24 * (outer + inner)
+  unless u8 4 == 3 && cursor < proof.length do throw "missing format-3 opening"
+  return (env.take (start + cursor), proof.take slabHeaderBytes ++ proof.drop cursor)
 
-/-- The gate's proof argument in the second transaction. Omit the key, already verified
-in transaction one. Use precisely the ABI encoding built by `pcsCallData`. -/
-def stagedReceipt (env state : List UInt8) : List UInt8 :=
-  let proof := env.drop (4 + Jaune.Bytes.toNat (env.take 4))
-  sel openingSig ++ state ++ w32 (32 * (stateWords + 1)) ++ w32 proof.length ++
-    proof ++ List.replicate ((32 - proof.length % 32) % 32) 0
+def stageData (vk root : Nat) (front : List UInt8) (digest : Nat) : List UInt8 :=
+  sel stageSig ++ w32 vk ++ w32 root ++ w32 128 ++ w32 digest ++ w32 front.length ++ front ++
+    List.replicate ((32 - front.length % 32) % 32) 0
+
+/-- The gate's proof argument in the second transaction. -/
+def stagedReceipt (opening state : List UInt8) : List UInt8 :=
+  sel openingSig ++ state ++ w32 (32 * (stateWords + 1)) ++ w32 opening.length ++
+    opening ++ List.replicate ((32 - opening.length % 32) % 32) 0
 
 -- The selector's array length is the state's.
 #guard stateWords == 64
@@ -219,5 +244,7 @@ theorem keccakSlabVerifierJ106_refines (code : ByteArray)
     (hEmpty : s.machine.stack = []) :
     ExitObsEq (Jaune.Frame.run ⟨0, ctx, s⟩) (keccakSlabVerifierJ106.eval ctx s) :=
   evmCompile_sound_jaune_exit keccakSlabVerifierJ106 code hComp ctx hCode s hEmpty
+
+#assert_std_axioms keccakSlabVerifierJ128_refines keccakSlabVerifierU80_refines keccakSlabVerifierJ106_refines
 
 end Dreggference.Evm.KeccakSlab

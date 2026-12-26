@@ -1782,25 +1782,35 @@ that leave the verifier's storage alone. No assumption about all Keccak inputs i
 A different preimage for a marker is exhibited as a collision on the two actual calls. -/
 
 namespace Crank
-open Dreggference.Evm.KeccakSlab.Binding (ev_cdl ev_size ev_gt ev_hash wordAt_lt bit_ne range_length val_far)
+open Dreggference.Evm.KeccakSlab.Binding (ev_cdl ev_size ev_gt ev_hash wordAt_lt bit_ne range_length val_far
+  parseAt_sound BoundAt rd_head)
 open Dreggference.Evm.WhirOrderGate (slot_congr)
 open Dreggference.Evm.OrderEscrow (at_)
 
-def marker (vk root : Nat) (packet : Bytes) : Nat := keccakNat (abi [vk, root] ++ packet)
+/-- The marker binds the front's own header separately from the caller's digest.
+The gate must supply both that header and a preimage of the digest. -/
+def marker (vk root : Nat) (packet : Bytes) : Nat :=
+  keccakNat (abi [vk, root, keccakNat packet] ++ packet.take packetHeadBytes)
+
+def stageInput (cd header : Bytes) : Bytes :=
+  abi [wordAt' cd 4, wordAt' cd 36, wordAt' cd 100] ++ header
+
+def stagedKey (cd header : Bytes) := keccakNat (stageInput cd header)
 
 def packetOf (cd : Bytes) : Bytes := range cd 132 (wordAt' cd 100)
 
 def tagged (cd : Bytes) : Prop := wordAt' cd 132 / 2 ^ 224 = (abiSelector32 openingSig).toNat
 
-/-- The packet was assembled from the memory of the actual completed front, including
-the sumchecks. The prefix is run as one statement so that all its intermediate states agree. -/
-def Prepared (ctx : CallContext) (w : World) (packet : Bytes) : Prop :=
-  Bound ctx.calldata ∧ ∃ (s t : Frame.State) (G : Nat → UInt8),
+/-- A completed front bound its key and public block, consumed exactly its prefix
+and constructed this PCS header from the resulting memory. -/
+def Prepared (ctx : CallContext) (w : World) (header : Bytes) : Prop :=
+  BoundAt 128 ctx.calldata ∧ ∃ (s t : Frame.State) (G : Nat → UInt8),
     s.world = w ∧ s.machine.stack = [] ∧
     evalStmt stagedJ128.fns ctx stagedJ128.fns.size
-      (seqList [parseEnvelope, bindEnvelope, frontRun]) 0 s = .cont t ∧
-    prun ctx.calldata pcsCallData (mb t.machine.memory, []) = some (G, []) ∧
-    packet = rd G mFrontBig (val G rKt)
+      (seqList [parseEnvelopeAt 128, bindEnvelope, frontRun]) 0 s = .cont t ∧
+    val (mb t.machine.memory) rCUR = val (mb t.machine.memory) rPLEN ∧
+    prun ctx.calldata stageHeader (mb t.machine.memory, []) = some (G, []) ∧
+    header = rd G mFrontBig packetHeadBytes
 
 def key (cd packet : Bytes) := marker (wordAt' cd 4) (wordAt' cd 36) packet
 
@@ -1808,8 +1818,8 @@ def key (cd packet : Bytes) := marker (wordAt' cd 4) (wordAt' cd 36) packet
 verification additionally requires a marker and a positive answer from the PCS bytes. -/
 def Result (ctx : CallContext) (w : World) (pcsCode : ByteArray) (o : Bytes) (w' : World) : Prop :=
   (selector ctx.calldata = (abiSelector32 stageSig).toNat ∧
-    ∃ packet, Prepared ctx w packet ∧ key ctx.calldata packet ≠ 0 ∧
-      w' = Wp.write ctx w (key ctx.calldata packet) 1) ∨
+    ∃ header, Prepared ctx w header ∧ stagedKey ctx.calldata header ≠ 0 ∧
+      w' = Wp.write ctx w (stagedKey ctx.calldata header) 1) ∨
   (w' = w ∧ (selector ctx.calldata = Erc8551.Sel.verifyReceipt →
     o = abi [1] ∧
     (tagged ctx.calldata → key ctx.calldata (packetOf ctx.calldata) ≠ 0 ∧
@@ -1831,36 +1841,55 @@ theorem check {e : EvmStmt} {v : Nat} (h : Ev ctx.calldata F e v) :
   hoare_weaken (fun _ h => h) (fun _ h => h) (fun _ h => fin_false_to_finOut h)
     (need_sound verifierJ128_reject_at verifierJ128_reject_lt h (by decide))
 
-theorem bindPacket_sound :
+def pairMem (F : Nat → UInt8) (cd : Bytes) :=
+  Wp.put F (mFrontBig - 96) [wordAt' cd 4, wordAt' cd 36]
+
+/-- The two paths differ only in the source of the digest. The three stores
+strictly precede the call and leave every byte of it intact. -/
+theorem bindPacket_sound {digest : EvmStmt} {d : Nat}
+    (hd : Ev ctx.calldata (pairMem F ctx.calldata) digest d) :
+    let k := keccakNat (abi [wordAt' ctx.calldata 4, wordAt' ctx.calldata 36, d] ++
+      rd F mFrontBig packetHeadBytes)
     Checks ctx w F (fun t => ∃ G, Line w G [] t ∧
       rd G mFrontBig (val G rKt) = rd F mFrontBig (val F rKt) ∧
-      Ev ctx.calldata G stageKey (key ctx.calldata (rd F mFrontBig (val F rKt))) ∧
-      key ctx.calldata (rd F mFrontBig (val F rKt)) ≠ 0) P bindPacket := by
+      Ev ctx.calldata G stageKey k ∧ k ≠ 0) P (bindPacket digest) := by
   unfold bindPacket
   simp only [seqList]
-  refine hoare_seq (check (ev_lt (ev_ld (by decide) rfl) (ev_push (by decide)))) fun s ⟨hn, hs⟩ => ?_
-  have hn := bit_ne.mp hn
-  refine (hoare_seq (prun_sound finOut_halt _ (store (by decide) (ev_cdl (ev_push (by decide))) [])) ?_) s hs
   refine hoare_seq (prun_sound finOut_halt _ (store (by decide) (ev_cdl (ev_push (by decide))) [])) ?_
-  let b := mFrontBig - 64
-  let l := [wordAt' ctx.calldata 4, wordAt' ctx.calldata 36]
+  refine hoare_seq (prun_sound finOut_halt _ (store (by decide) (ev_cdl (ev_push (by decide))) [])) ?_
+  refine hoare_seq (prun_sound finOut_halt _ (store (by decide) hd [])) ?_
+  let b := mFrontBig - 96
+  let l := [wordAt' ctx.calldata 4, wordAt' ctx.calldata 36, d]
   let G := Wp.put F b l
-  have len : val G rKt = val F rKt := Wp.val_put F l (by decide)
+  have same : ∀ n, rd G mFrontBig n = rd F mFrontBig n :=
+    fun _ => rd_congr fun k hk _ => Wp.put_apart l F b (.inr hk)
   have data : rd G mFrontBig (val G rKt) = rd F mFrontBig (val F rKt) := by
-    rw [len]
-    exact rd_congr fun k hk _ => Wp.put_apart l F b (.inr hk)
-  have bytes : rd G b (64 + val F rKt) = abi l ++ rd F mFrontBig (val F rKt) := by
-    rw [rd_split]
-    have head : rd G b 64 = abi l := Wp.rd_put l F b
-    rw [head, show b + 64 = mFrontBig from rfl]
-    rw [len] at data
-    rw [data]
-  have hk : Ev ctx.calldata G stageKey (key ctx.calldata (rd F mFrontBig (val F rKt))) := by
-    have h := ev_hash (cd := ctx.calldata) (ev_push (show b < 2 ^ 256 by decide))
-      (ev_add (ev_push (show 64 < 2 ^ 256 by decide)) (ev_ld (by decide) len) (by omega))
-    rw [bytes] at h
-    exact h
+    rw [same, show val G rKt = val F rKt from Wp.val_put F l (by decide)]
+  have bytes : rd G b (96 + packetHeadBytes) = abi l ++ rd F mFrontBig packetHeadBytes := by
+    rw [rd_split, show rd G b 96 = abi l from Wp.rd_put l F b, show b + 96 = mFrontBig from rfl, same]
+  have hk := ev_hash (cd := ctx.calldata) (F := G) (ev_push (show b < 2 ^ 256 by decide))
+    (ev_push (show 96 + packetHeadBytes < 2 ^ 256 by decide))
+  rw [bytes] at hk
   exact hoare_weaken (fun _ h => h) (fun _ ⟨nz, h⟩ => ⟨G, h, data, hk, nz⟩) (fun _ h => h) (check hk)
+
+theorem bindOpening_sound (size : packetHeadBytes ≤ val F rKt) :
+    let msg := rd F mFrontBig (val F rKt)
+    Checks ctx w F (fun t => ∃ G, Line w G [] t ∧
+      rd G mFrontBig (val G rKt) = msg ∧
+      Ev ctx.calldata G stageKey (key ctx.calldata msg) ∧ key ctx.calldata msg ≠ 0)
+      P (bindPacket (eKeccakMem (pushNat mFrontBig) (ld rKt))) := by
+  let l := [wordAt' ctx.calldata 4, wordAt' ctx.calldata 36]
+  let G := pairMem F ctx.calldata
+  have len : val G rKt = val F rKt := Wp.val_put F l (by decide)
+  have data : rd G mFrontBig (val F rKt) = rd F mFrontBig (val F rKt) :=
+    rd_congr fun k hk _ => Wp.put_apart l F (mFrontBig - 96) (.inr (by
+      exact Nat.le_trans (show mFrontBig - 96 + 32 * 2 ≤ mFrontBig by decide) hk))
+  have h := ev_hash (cd := ctx.calldata) (ev_push (show mFrontBig < 2 ^ 256 by decide))
+    (ev_ld (by decide) len)
+  rw [data] at h
+  have b := bindPacket_sound (ctx := ctx) (F := F) (w := w) (P := P) h
+  rw [rd_head F mFrontBig packetHeadBytes _ size] at b
+  exact b
 
 theorem loadPacket_sound (hl : ctx.calldata.length < 2 ^ 128) :
     Checks ctx w F (fun t => ∃ G, Line w G [] t ∧
@@ -1896,28 +1925,42 @@ theorem loadPacket_sound (hl : ctx.calldata.length < 2 ^ 128) :
   exact h
 
 /-- Retain the completed evaluation, not just the existence of some memory. -/
-theorem checkedFront (hl : ctx.calldata.length < 2 ^ 128) :
-    Checks ctx w F (fun t => Bound ctx.calldata ∧ Line w (mb t.machine.memory) [] t ∧
+theorem checkedFront (head : Nat) (hh : head ≤ 128) (hl : ctx.calldata.length < 2 ^ 128) :
+    Checks ctx w F (fun t => BoundAt head ctx.calldata ∧ Line w (mb t.machine.memory) [] t ∧
       ∃ s : Frame.State, s.world = w ∧ s.machine.stack = [] ∧
-        evalStmt stagedJ128.fns ctx stagedJ128.fns.size (seqList [parseEnvelope, bindEnvelope, frontRun]) 0 s = .cont t)
-      P (seqList [parseEnvelope, bindEnvelope, frontRun]) := by
-  have h : Checks ctx w F (fun t => Bound ctx.calldata ∧ ∃ G, Line w G [] t)
-      P (seqList [parseEnvelope, bindEnvelope, frontRun]) := by
+        evalStmt stagedJ128.fns ctx stagedJ128.fns.size (seqList [parseEnvelopeAt head, bindEnvelope, frontRun]) 0 s = .cont t)
+      P (seqList [parseEnvelopeAt head, bindEnvelope, frontRun]) := by
+  have h : Checks ctx w F (fun t => BoundAt head ctx.calldata ∧ ∃ G, Line w G [] t)
+      P (seqList [parseEnvelopeAt head, bindEnvelope, frontRun]) := by
     simp only [seqList]
     refine hoare_seq (hoare_weaken (fun _ h => h) (fun _ h => h) (fun _ h => fin_false_to_finOut h)
-      (parse_sound verifierJ128_reject_at verifierJ128_reject_lt hl F)) fun s ⟨_, hp, hs⟩ => ?_
+      (parseAt_sound head hh verifierJ128_reject_at verifierJ128_reject_lt hl F)) fun s ⟨_, hp, hs⟩ => ?_
     refine (hoare_seq (hoare_weaken (fun _ h => h) (fun _ h => h) (fun _ h => fin_false_to_finOut h)
       (bind_sound verifierJ128_reject_at verifierJ128_reject_lt hp)) fun t ⟨b, G, ht⟩ => ?_) s hs
     exact hoare_weaken (fun _ h => h) (fun _ h => ⟨b, h⟩) (fun _ h => h) frontRun_line t ht
   intro s hs
   have hh := h s hs
   cases he : evalStmt keccakSlabVerifierJ128.fns ctx keccakSlabVerifierJ128.fns.size
-      (seqList [parseEnvelope, bindEnvelope, frontRun]) 0 s with
+      (seqList [parseEnvelopeAt head, bindEnvelope, frontRun]) 0 s with
   | halt o => rw [he] at hh; exact hh
   | cont t =>
     rw [he] at hh
     obtain ⟨b, _, ht⟩ := hh
     exact ⟨b, ⟨ht.1, rfl, ht.2.2⟩, s, hs.1, List.map_eq_nil_iff.mp hs.2.2, he⟩
+
+theorem stageHeader_run (cd : Bytes) (F : Nat → UInt8) :
+    ∃ G, prun cd stageHeader (F, []) = some (G, []) := by
+  have pw : ∀ x : Word, pushWord x = pushNat x.toNat := fun x => by
+    unfold pushNat; rw [BitVec.ofNat_toNat, BitVec.setWidth_eq]
+  unfold stageHeader stateAt
+  simp only [seqList, pw]
+  apply Exists.intro
+  refine prun_seq (store (by decide) (ev_push (BitVec.isLt _)) []) ?_
+  refine prun_seq (prun_seq (mcopy_run (ev_push (by decide)) (ev_push (by decide)) (ev_push (by decide)) [])
+    (prun_seq (store (by decide) (ev_ld (by decide) rfl) [])
+      (prun_seq (store (by decide) (ev_ld (by decide) rfl) []) (store (by decide) (ev_ld (by decide) rfl) [])))) ?_
+  refine prun_seq (store (by decide) (ev_push (by decide)) []) ?_
+  exact store (by decide) (ev_push (by decide)) []
 
 theorem stageFront_sound (hl : ctx.calldata.length < 2 ^ 128)
     (sel : selector ctx.calldata = (abiSelector32 stageSig).toNat) :
@@ -1925,11 +1968,14 @@ theorem stageFront_sound (hl : ctx.calldata.length < 2 ^ 128)
   unfold stageFront
   simp only [seqList]
   refine hoare_seq (need_sload_pcs verifierJ128_reject_at verifierJ128_reject_lt) fun s ⟨_, hs⟩ => ?_
-  refine (hoare_seq (checkedFront hl) fun t ⟨hb, ht, s₀, hw, st, run⟩ => ?_) s hs
-  obtain ⟨G, hG⟩ := pcsCallData_run ctx.calldata (mb t.machine.memory)
-  refine (hoare_seq (prun_sound finOut_halt _ hG) ?_) t ht
-  refine hoare_seq bindPacket_sound fun u ⟨H, hu, _, hk, nz⟩ => ?_
-  have prep : Prepared ctx w (rd G mFrontBig (val G rKt)) := ⟨hb, s₀, t, G, hw, st, run, hG, rfl⟩
+  refine (hoare_seq (checkedFront 128 (by decide) hl) fun t ⟨hb, ht, s₀, hw, st, run⟩ => ?_) s hs
+  refine (hoare_seq (check (ev_eq (ev_ld (by decide) rfl) (ev_ld (by decide) rfl)))
+    fun u ⟨cursor, hu⟩ => ?_) t ht
+  obtain ⟨G, hG⟩ := stageHeader_run ctx.calldata (mb t.machine.memory)
+  refine (hoare_seq (prun_sound finOut_halt _ hG) ?_) u hu
+  refine hoare_seq (bindPacket_sound (ev_cdl (ev_push (by decide)))) fun u ⟨H, hu, _, hk, nz⟩ => ?_
+  have prep : Prepared ctx w (rd G mFrontBig packetHeadBytes) :=
+    ⟨hb, s₀, t, G, hw, st, run, bit_ne.mp cursor, hG, rfl⟩
   unfold sstore
   simp only [seqList]
   refine (hoare_seq (hoare_seq (prun_sound finOut_halt _ (ev_push (by decide) []))
@@ -1948,7 +1994,13 @@ theorem finalizePcs_sound (hl : ctx.calldata.length < 2 ^ 128) (hd : PcsDeployed
   simp only [seqList]
   refine hoare_seq (need_sload_pcs verifierJ128_reject_at verifierJ128_reject_lt) fun s ⟨init, hs⟩ => ?_
   refine (hoare_seq (loadPacket_sound hl) fun s ⟨G, hs, msg⟩ => ?_) s hs
-  refine (hoare_seq bindPacket_sound fun t ⟨H, ht, data, hk, nz⟩ => ?_) s hs
+  refine (hoare_seq (check (ev_isz (ev_lt (ev_ld (by decide) rfl) (ev_push (by decide)))))
+    fun s ⟨size, hs⟩ => ?_) s hs
+  have fit : packetHeadBytes ≤ val G rKt := by
+    by_cases h : val G rKt < packetHeadBytes
+    · simp [h] at size
+    · omega
+  refine (hoare_seq (bindOpening_sound fit) fun t ⟨H, ht, data, hk, nz⟩ => ?_) s hs
   refine (hoare_seq (need_slot hk verifierJ128_reject_at verifierJ128_reject_lt) fun u ⟨stored, hu⟩ => ?_) t ht
   refine (hoare_seq (invokePcs_sound (body := invokePcs) (start := u) verifierJ128_reject_at verifierJ128_reject_lt verifierJ128_fns_noFinish hd init)
     fun v ⟨yes, _, hv⟩ => ?_) u ⟨hu, .root⟩
@@ -1986,7 +2038,7 @@ theorem main_sound (hl : ctx.calldata.length < 2 ^ 128) (hd : PcsDeployed ctx w 
   refine dispatch (by decide) (fun _ => ?_) fun notVerify => ?_
   · refine dispatch (by decide) (finalizePcs_sound hl hd) fun plain => ?_
     simp only [seqList]
-    refine hoare_seq (checkedFront hl) fun t ⟨b, ht, _⟩ => ?_
+    refine hoare_seq (checkedFront 96 (by decide) hl) fun t ⟨b, ht, _⟩ => ?_
     refine (hoare_seq (callPcs_sound verifierJ128_reject_at verifierJ128_reject_lt verifierJ128_fns_noFinish hd t)
       fun s ⟨_, pcs, _, hs⟩ => ?_) t ⟨ht, rfl⟩
     exact returnOne_sound (.inr ⟨rfl, fun _ => ⟨rfl, fun h => (plain h).elim, fun _ => ⟨b, t, ht.1, pcs⟩⟩⟩) s hs
@@ -2043,7 +2095,7 @@ theorem origin {a : Address} {log : List Sent} {k : Nat}
     (hist : History a log w) (here : ctx.recipient = a)
     (nz : k ≠ 0) (lt : k < 2 ^ 256) (stored : slot ctx w k ≠ 0) :
     ∃ x ∈ log, selector x.1.calldata = (abiSelector32 stageSig).toNat ∧
-      ∃ msg, Prepared x.1 x.2 msg ∧ key x.1.calldata msg = k := by
+      ∃ msg, Prepared x.1 x.2 msg ∧ stagedKey x.1.calldata msg = k := by
   induction hist with
   | new c addr empty =>
     rw [slot_congr (here.trans addr.symm), empty k nz lt] at stored
@@ -2054,10 +2106,10 @@ theorem origin {a : Address} {log : List Sent} {k : Nat}
   | call c _ addr comp hc empty hl hd run ih =>
     rcases runtime comp hc empty hl hd run with ⟨sel, msg, prep, _, hw⟩ | ⟨hw, _⟩
     · rw [hw, slot_congr (here.trans addr.symm), Wp.slot_write,
-        Nat.mod_eq_of_lt lt, Nat.mod_eq_of_lt (show key c.calldata msg < 2 ^ 256 from keccak_lt _)] at stored
-      by_cases eq : key c.calldata msg = k
+        Nat.mod_eq_of_lt lt, Nat.mod_eq_of_lt (show stagedKey c.calldata msg < 2 ^ 256 from keccak_lt _)] at stored
+      by_cases eq : stagedKey c.calldata msg = k
       · exact ⟨_, List.mem_cons_self, sel, msg, prep, eq⟩
-      · rw [if_neg eq, slot_congr (addr.trans here.symm)] at stored
+      · rw [ite_eq_right eq, slot_congr (addr.trans here.symm)] at stored
         obtain ⟨x, mem, h⟩ := ih stored
         exact ⟨x, List.mem_cons_of_mem _ mem, h⟩
     · rw [hw] at stored
@@ -2075,21 +2127,23 @@ structure Deployment (p : Params) (ctx : CallContext) (w : World) (pc : ByteArra
 unless these two specific strings collide. -/
 def Matches (log : List Sent) (vk sr : Nat) (packet : Bytes) : Prop :=
   ∃ x ∈ log, selector x.1.calldata = (abiSelector32 stageSig).toNat ∧
-    wordAt' x.1.calldata 4 = vk ∧ wordAt' x.1.calldata 36 = sr ∧ Prepared x.1 x.2 packet
+    wordAt' x.1.calldata 4 = vk ∧ wordAt' x.1.calldata 36 = sr ∧
+    wordAt' x.1.calldata 100 = keccakNat packet ∧ Prepared x.1 x.2 (packet.take packetHeadBytes)
 
 def Clash (log : List Sent) (vk sr : Nat) (packet : Bytes) : Prop :=
   ∃ x ∈ log, selector x.1.calldata = (abiSelector32 stageSig).toNat ∧
-    ∃ msg, Prepared x.1 x.2 msg ∧ key x.1.calldata msg = marker vk sr packet ∧
-      abi [wordAt' x.1.calldata 4, wordAt' x.1.calldata 36] ++ msg ≠ abi [vk, sr] ++ packet
+    ∃ msg, Prepared x.1 x.2 msg ∧ stagedKey x.1.calldata msg = marker vk sr packet ∧
+      stageInput x.1.calldata msg ≠ abi [vk, sr, keccakNat packet] ++ packet.take packetHeadBytes
 
 theorem marker_cases {log : List Sent} {vk sr : Nat} {packet : Bytes}
     (hv : vk < 2 ^ 256) (hs : sr < 2 ^ 256)
     (prior : ∃ x ∈ log, selector x.1.calldata = (abiSelector32 stageSig).toNat ∧
-      ∃ msg, Prepared x.1 x.2 msg ∧ key x.1.calldata msg = marker vk sr packet) :
+      ∃ msg, Prepared x.1 x.2 msg ∧ stagedKey x.1.calldata msg = marker vk sr packet) :
     Matches log vk sr packet ∨ Clash log vk sr packet := by
   obtain ⟨x, mem, sel, msg, prep, eq⟩ := prior
-  by_cases same : abi [wordAt' x.1.calldata 4, wordAt' x.1.calldata 36] ++ msg = abi [vk, sr] ++ packet
-  · simp only [abi, List.flatMap_cons, List.flatMap_nil, List.append_nil, List.append_assoc] at same
+  by_cases same : stageInput x.1.calldata msg =
+      abi [vk, sr, keccakNat packet] ++ packet.take packetHeadBytes
+  · simp only [stageInput, abi, List.flatMap_cons, List.flatMap_nil, List.append_nil, List.append_assoc] at same
     have split : ∀ {a b : Nat} {xs ys : Bytes}, a < 2 ^ 256 → b < 2 ^ 256 →
         word a ++ xs = word b ++ ys → a = b ∧ xs = ys := by
       intro a b xs ys ha hb e
@@ -2098,8 +2152,9 @@ theorem marker_cases {log : List Sent} {vk sr : Nat} {packet : Bytes}
       subst b
       exact ⟨rfl, List.append_cancel_left e⟩
     obtain ⟨v, tail⟩ := split (wordAt_lt _ _) hv same
-    obtain ⟨r, rfl⟩ := split (wordAt_lt _ _) hs tail
-    exact .inl ⟨x, mem, sel, v, r, prep⟩
+    obtain ⟨r, rest⟩ := split (wordAt_lt _ _) hs tail
+    obtain ⟨d, rfl⟩ := split (wordAt_lt _ _) (keccak_lt _) rest
+    exact .inl ⟨x, mem, sel, v, r, d, prep⟩
   · exact .inr ⟨x, mem, sel, msg, prep, eq, same⟩
 
 variable {p : Params} {log : List Sent}
@@ -2152,8 +2207,9 @@ theorem accepted {seq root anchor : Nat} {packet : Bytes}
   exact ⟨pcs.compiled, opened, marker_cases p.small.2.1 srlt (origin hist addr nz (keccak_lt _) stored)⟩
 
 /-- End-to-end admission on the compiled bytes. The sequence, records root and
-authorized anchor are read from this gate call. Only the concrete collision alternative
-can separate the accepted opening from the front that was staged for those values. -/
+authorized anchor are read from this gate call. The accepted packet went to the deployed PCS.
+Unless the two named marker inputs collide, its digest is the fourth argument of an earlier
+front for those values and its header is the one that front computed. -/
 theorem admit_staged_sound {s t : Frame.State} {o : Bytes}
     (r : OrderEscrow.Runs (WhirOrderGate.gate p) ctx s)
     (sel : WhirOrderGate.selOf ctx = WhirOrderGate.Sel.admitBatch)
@@ -2171,7 +2227,7 @@ theorem admit_staged_sound {s t : Frame.State} {o : Bytes}
   obtain ⟨anc, root, high, yes⟩ := WhirOrderGate.admitBatch_checked r sel run
   exact ⟨anc, root, high, accepted hd hist tag yes⟩
 
-#assert_std_axioms need_slot need_sload_pcs invokePcs_sound check bindPacket_sound loadPacket_sound checkedFront stageFront_sound finalizePcs_sound dispatch main_sound runtime origin marker_cases tagged_input accepted admit_staged_sound
+#assert_std_axioms need_slot need_sload_pcs invokePcs_sound check bindPacket_sound bindOpening_sound loadPacket_sound checkedFront stageHeader_run stageFront_sound finalizePcs_sound dispatch main_sound runtime origin marker_cases tagged_input accepted admit_staged_sound
 
 end Crank
 

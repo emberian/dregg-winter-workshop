@@ -229,20 +229,25 @@ def link (s : Setup) : Except String Linked := do
 
 /-! ## A creation under Jaune -/
 
-/-- The world after `c`'s creation code ran at its address. It has to return `c.runtime`, and leave `c.storage` and no more. -/
-def created (w : Jaune.State) (c : Contract) : Except String Jaune.State := do
-  let gas := 2 ^ 24 - 21000
-  let ctx := Cost.GasRun.callCtx (adr c.address) ⟨c.init.toArray⟩ .empty
-  match (Cost.GasRun.runFrame false 0 ⟨0, ctx, Cost.GasRun.frameState w (adr c.address) gas⟩ #[]).1 with
-  | .ok (.finished out s) =>
-    unless out == c.runtime do throw s!"the creation code of {c.name} returns something else than its runtime"
-    let w := s.world.state
-    for k in List.range 8 do
-      unless ((w.get (adr c.address)).storage.get (Nat.toU256 k)).toNat == ((c.storage.lookup k).getD 0) do throw s!"slot {k} of a new {c.name}"
-    return w.setCode (adr c.address) ⟨c.runtime.toArray⟩
-  | _ => throw s!"the creation code of {c.name} does not finish"
+/-- The same CREATE2 factory as the deployment script. Running the entire
+transaction includes the salt, init code, CREATE2 and runtime code deposit. -/
+def factoryCode : List UInt8 :=
+  [0x7f] ++ List.replicate 31 0xff ++ [0xe0, 0x36, 0x01, 0x60, 0x00, 0x81, 0x60, 0x20,
+    0x82, 0x37, 0x80, 0x35, 0x82, 0x82, 0x34, 0xf5, 0x80, 0x15, 0x15, 0x60, 0x39,
+    0x57, 0x81, 0x82, 0xfd, 0x5b, 0x80, 0x82, 0x52, 0x50, 0x50, 0x50, 0x60, 0x14, 0x60, 0x0c, 0xf3]
 
-def deployed (l : Linked) : Except String Jaune.State := l.all.foldlM created (default : Jaune.State)
+def created (salt : Nat) (w : Jaune.State) (c : Contract) : Except String Jaune.State := do
+  let tx := sendOrder w 0 0xa11 factory 0 (be 32 salt ++ c.init)
+  unless tx.fits && tx.ok && tx.output == be 20 c.address do
+    throw s!"creation of {c.name} failed or exceeded transaction limits ({tx.tx} gas, ≤{tx.signedBytes} bytes)"
+  let account := tx.world.get (adr c.address)
+  unless account.code.toList == c.runtime do throw s!"wrong runtime for {c.name}"
+  for k in List.range 8 do
+    unless (account.storage.get (Nat.toU256 k)).toNat == ((c.storage.lookup k).getD 0) do throw s!"slot {k} of a new {c.name}"
+  return tx.world
+
+def deployed (l : Linked) : Except String Jaune.State :=
+  l.all.foldlM (created l.setup.salt) (Cost.GasRun.deploy [(adr factory, ⟨factoryCode.toArray⟩)])
 
 /-! ## The setup and the bundle as JSON -/
 
@@ -361,16 +366,18 @@ def run (dir : System.FilePath) : IO UInt32 := do
   let c ← IO.ofExcept (Json.parse (← IO.FS.readFile (dir / "calls.json")) >>= callsOf)
   let envelope := (← IO.FS.readBinFile (dir / "records.batch0.j128.env")).toList
   let check (what : String) (ok : Bool) : IO Unit := unless ok do throw (.userError what)
-  let admits (w : Jaune.State) (d : List UInt8) : Sent := send w c.now 0xa11 l.gate.address 0 d
+  let send := sendOrder
+  let admits (w : Jaune.State) (d : List UInt8) : OrderTx := send w c.now 0xa11 l.gate.address 0 d
   let gas ← IO.mkRef ([] : List (String × Json))
-  let does (what : String) (s : Sent) : IO Jaune.State := do
+  let does (what : String) (s : OrderTx) : IO Jaune.State := do
     check s!"{what} was refused with {hexOf s.output}" s.ok
-    check s!"{what} took {s.tx} gas" (s.tx < 2 ^ 24)
-    IO.println s!"{what}: {s.gas} gas, {s.tx} as a transaction"
+    check s!"{what} exceeded transaction limits ({s.tx} gas, ≤{s.signedBytes} bytes)" s.fits
+    IO.println s!"{what}: {s.gas} gas, {s.tx} as a transaction, {s.calldataBytes} calldata bytes, ≤{s.signedBytes} signed bytes"
     (← IO.getStdout).flush
-    gas.modify (· ++ [(what, .mkObj [("call", .num s.gas), ("transaction", .num s.tx)])])
+    gas.modify (· ++ [(what, .mkObj [("call", .num s.gas), ("transaction", .num s.tx),
+      ("calldataBytes", .num s.calldataBytes), ("signedBytesBound", .num s.signedBytes)])])
     return s.world
-  let refuses (what : String) (s : Sent) : IO Unit := check s!"{what} was taken" (!s.ok)
+  let refuses (what : String) (s : OrderTx) : IO Unit := check s!"{what} did not revert within budget" s.reverted
   let (verifierA, gateA, escrowA, inboxA) := (l.verifier.address, l.gate.address, l.escrow.address, l.inbox.address)
   let anyone := 0xa11
   let b := l.setup.head
@@ -404,11 +411,15 @@ def run (dir : System.FilePath) : IO UInt32 := do
   let opens (leaf i : Nat) : List UInt8 := selector Sel.proveLeaf ++ abi ([b.root, leaf, i] ++ pathFrom rows i)
   refuses "settle, before the batch" (send w c.now anyone escrowA 0 c.settle)
   let sr := SolanaRecordsWprg.recordsStatementsRoot l.cfg b.seq b.root anchor
-  let front := send w c.now anyone verifierA 0 (KeccakSlab.stageData (vkDigest l.cfg) sr envelope)
+  let (frontEnv, opening) ← IO.ofExcept (KeccakSlab.splitEnvelope envelope)
+  let stage := KeccakSlab.stageData (vkDigest l.cfg) sr frontEnv
+  let preview := send w c.now anyone verifierA 0 (stage 0)
+  check "opening preview" (preview.fits && preview.ok && preview.output.length == 32 * KeccakSlab.stateWords)
+  let packet := KeccakSlab.stagedReceipt opening preview.output
+  let front := send w c.now anyone verifierA 0 (stage (keccakNat packet))
   let staged ← does "stageFront" front
-  check "the 64 hand-off words" (front.output.length == 32 * KeccakSlab.stateWords)
+  check "same state as the preview" (front.output == preview.output)
   check "staging alone cannot admit" (asks staged gateA Sel.admitted [b.root] == 0 && asks staged gateA Sel.latest [] == 0)
-  let packet := KeccakSlab.stagedReceipt envelope front.output
   refuses "admitBatch before staging" (admits w (admit b.root b.seq packet))
   w := staged
   refuses "admitBatch, a changed transcript" (admits w (admit b.root b.seq (packet.modify (4 + 32 * KeccakSlab.hoWords) (· ^^^ 1))))
@@ -431,7 +442,7 @@ def run (dir : System.FilePath) : IO UInt32 := do
   let entry : ForcedInclusionInbox.Entry := ⟨.trade, c.recipient, keccakNat c.payload, c.now⟩
   w ← does "force" (send w c.now c.user inboxA 0 c.force)
   let head := send w c.now anyone inboxA 0 (selector ForcedInclusionInbox.Sel.head)
-  check "the inbox's chain" (head.ok && head.output == abi [1, ForcedInclusionInbox.chainOf [entry]])
+  check "the inbox's chain" (head.fits && head.ok && head.output == abi [1, ForcedInclusionInbox.chainOf [entry]])
   IO.FS.writeFile (dir / "gas.json") ((Json.mkObj (← gas.get)).pretty ++ "\n")
   IO.println "all checks passed"
   return 0

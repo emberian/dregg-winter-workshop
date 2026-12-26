@@ -31,18 +31,20 @@ def range (cd : Bytes) (o n : Nat) : Bytes := cd.sliceD o n 0
 def wordAt' (cd : Bytes) (o : Nat) : Nat := Bytes.toNat (range cd o 32)
 
 /-- Length of the envelope's key payload. -/
-def keyLength (cd : Bytes) : Nat := wordAt' cd 132 / 2 ^ 224
+def keyLength (cd : Bytes) (head : Nat := 96) : Nat := wordAt' cd (head + 36) / 2 ^ 224
 
 /-- Length of the proof's public block: a little-endian 16-bit number at its byte 10. -/
-def blockLength (cd : Bytes) : Nat :=
-  let w := wordAt' cd (136 + keyLength cd + 10)
+def blockLength (cd : Bytes) (head : Nat := 96) : Nat :=
+  let w := wordAt' cd ((head + 40) + keyLength cd head + 10)
   (w >>> 248 &&& 0xff) ||| (w >>> 240 &&& 0xff) <<< 8
 
 /-- **The envelope is of the key and the statement the call names**: the key and the public block lie in it. -/
-structure Bound (cd : Bytes) : Prop where
-  key : keccakNat (range cd 136 (keyLength cd)) = wordAt' cd 4
-  root : rootOf (range cd (136 + keyLength cd + 44) (blockLength cd)) = wordAt' cd 36
-  fits : 4 + keyLength cd + 44 + blockLength cd ≤ wordAt' cd 100
+structure BoundAt (head : Nat) (cd : Bytes) : Prop where
+  key : keccakNat (range cd (head + 40) (keyLength cd head)) = wordAt' cd 4
+  root : rootOf (range cd ((head + 40) + keyLength cd head + 44) (blockLength cd head)) = wordAt' cd 36
+  fits : 4 + keyLength cd head + 44 + blockLength cd head ≤ wordAt' cd (head + 4)
+
+abbrev Bound := BoundAt 96
 
 /-- A finished run has `C`. -/
 def Fin (C : Prop) : Except Fault Frame.Exit → Prop
@@ -182,20 +184,21 @@ theorem root_memory (G : Nat → UInt8) (a : Nat) (b : Bytes) :
 /-! ## The two stretches -/
 
 /-- The registers `parseEnvelope` leaves. -/
-structure Parsed (cd : Bytes) (F : Nat → UInt8) : Prop where
-  vk : val F rVK = 136
-  vkLen : val F rVKLEN = keyLength cd
-  p0 : val F rP0 = 136 + keyLength cd
-  pLen : ∃ n, val F rPLEN = n ∧ 4 + keyLength cd + n = wordAt' cd 100 ∧ 132 + wordAt' cd 100 ≤ cd.length
+structure Parsed (head : Nat) (cd : Bytes) (F : Nat → UInt8) : Prop where
+  small : head ≤ 128
+  vk : val F rVK = (head + 40)
+  vkLen : val F rVKLEN = keyLength cd head
+  p0 : val F rP0 = (head + 40) + keyLength cd head
+  pLen : ∃ n, val F rPLEN = n ∧ 4 + keyLength cd head + n = wordAt' cd (head + 4) ∧ (head + 36) + wordAt' cd (head + 4) ≤ cd.length
   vkd : val F rVKD = wordAt' cd 4
   str : val F rSTR = wordAt' cd 36
 
-theorem keyLength_lt (cd : Bytes) : keyLength cd < 2 ^ 32 := by have := wordAt_lt cd 132; unfold keyLength; omega
+theorem keyLength_lt (cd : Bytes) (head : Nat := 96) : keyLength cd head < 2 ^ 32 := by have := wordAt_lt cd (head + 36); unfold keyLength; omega
 
-theorem parse_sound (hf : fns[fnReject]? = some fReject) (hr : fnReject < rank) (hl : ctx.calldata.length < 2 ^ 128) (F : Nat → UInt8) :
-    EvmHoare fns ctx rank hidden (Line w F []) (fun s => ∃ G, Parsed ctx.calldata G ∧ Line w G [] s) (Fin C) parseEnvelope := by
-  have hk := keyLength_lt ctx.calldata
-  unfold parseEnvelope
+theorem parseAt_sound (head : Nat) (hh : head ≤ 128) (hf : fns[fnReject]? = some fReject) (hr : fnReject < rank) (hl : ctx.calldata.length < 2 ^ 128) (F : Nat → UInt8) :
+    EvmHoare fns ctx rank hidden (Line w F []) (fun s => ∃ G, Parsed head ctx.calldata G ∧ Line w G [] s) (Fin C) (parseEnvelopeAt head) := by
+  have hk := keyLength_lt ctx.calldata head
+  unfold parseEnvelopeAt
   simp only [seqList]
   -- no value
   refine hoare_seq (M := Line w F []) ?_ ?_
@@ -206,49 +209,49 @@ theorem parse_sound (hf : fns[fnReject]? = some fReject) (hr : fnReject < rank) 
       (hoare_if fin_halt (line_stable w F []) (hoare_skip fun _ h => h) ?_)
     refine hoare_seq (prun_sound fin_halt _ (store (by decide) (ev_push (by decide)) [])) (hoare_weaken (fun _ h => h) (fun t ⟨_, hg, _⟩ => hg.elim) (fun _ h => h)
       (hoare_callFn_ex (Pg := fun _ => False) fin_halt hr hf fun h => reject_sound _ _ h))
-  refine hoare_seq (need_sound hf hr (ev_isz (ev_lt (ev_size (by omega)) (ev_push (by decide)))) (by decide)) fun s ⟨_, hs⟩ => ?_
-  refine (hoare_seq (need_sound hf hr (ev_eq (ev_cdl (ev_push (by decide))) (ev_push (by decide))) (by decide)) fun s ⟨_, hs⟩ => ?_) s hs
+  refine hoare_seq (need_sound hf hr (ev_isz (ev_lt (ev_size (by omega)) (ev_push (by omega)))) (by decide)) fun s ⟨_, hs⟩ => ?_
+  refine (hoare_seq (need_sound hf hr (ev_eq (ev_cdl (ev_push (by omega))) (ev_push (by omega))) (by decide)) fun s ⟨_, hs⟩ => ?_) s hs
   -- the envelope's length
-  refine (hoare_seq (prun_sound fin_halt _ (store (by decide) (ev_cdl (ev_push (by decide))) [])) ?_) s hs
-  have kt : val (upd F rKt (word (wordAt' ctx.calldata 100))) rKt = wordAt' ctx.calldata 100 := val_word F rKt (wordAt_lt _ _)
-  generalize upd F rKt (word (wordAt' ctx.calldata 100)) = F1 at kt ⊢
+  refine (hoare_seq (prun_sound fin_halt _ (store (by decide) (ev_cdl (ev_push (by omega))) [])) ?_) s hs
+  have kt : val (upd F rKt (word (wordAt' ctx.calldata (head + 4)))) rKt = wordAt' ctx.calldata (head + 4) := val_word F rKt (wordAt_lt _ _)
+  generalize upd F rKt (word (wordAt' ctx.calldata (head + 4))) = F1 at kt ⊢
   refine hoare_seq (need_sound hf hr (ev_lt (ev_ld (by decide) kt) (ev_push (by decide))) (by decide)) fun s ⟨h1, hs⟩ => ?_
   have h1 := bit_ne.mp h1
-  refine (hoare_seq (need_sound hf hr (ev_isz (ev_gt (ev_add (ev_push (by decide)) (ev_ld (by decide) kt) (by omega)) (ev_size (by omega)))) (by decide)) fun s ⟨h2, hs⟩ => ?_) s hs
-  have h2 : 132 + wordAt' ctx.calldata 100 ≤ ctx.calldata.length := by
-    by_cases q : ctx.calldata.length < 132 + wordAt' ctx.calldata 100
+  refine (hoare_seq (need_sound hf hr (ev_isz (ev_gt (ev_add (ev_push (by omega)) (ev_ld (by decide) kt) (by omega)) (ev_size (by omega)))) (by decide)) fun s ⟨h2, hs⟩ => ?_) s hs
+  have h2 : (head + 36) + wordAt' ctx.calldata (head + 4) ≤ ctx.calldata.length := by
+    by_cases q : ctx.calldata.length < (head + 36) + wordAt' ctx.calldata (head + 4)
     · simp [q] at h2
     · omega
   -- the key's length
-  have shr224 : wordAt' ctx.calldata 132 >>> 224 = keyLength ctx.calldata := Nat.shiftRight_eq_div_pow _ _
-  refine (hoare_seq (prun_sound fin_halt _ (store (by decide) (shr224 ▸ ev_shr (ev_cdl (ev_push (by decide))) (by decide)) [])) ?_) s hs
-  have kt2 := (val_off (F := F1) (a := rKt) (b := rVKLEN) (v := keyLength ctx.calldata) (by decide)).trans kt
-  have vl : val (upd F1 rVKLEN (word (keyLength ctx.calldata))) rVKLEN = keyLength ctx.calldata := val_word F1 rVKLEN (by omega)
-  generalize upd F1 rVKLEN (word (keyLength ctx.calldata)) = F2 at kt2 vl ⊢
+  have shr224 : wordAt' ctx.calldata (head + 36) >>> 224 = keyLength ctx.calldata head := Nat.shiftRight_eq_div_pow _ _
+  refine (hoare_seq (prun_sound fin_halt _ (store (by decide) (shr224 ▸ ev_shr (ev_cdl (ev_push (by omega))) (by decide)) [])) ?_) s hs
+  have kt2 := (val_off (F := F1) (a := rKt) (b := rVKLEN) (v := keyLength ctx.calldata head) (by decide)).trans kt
+  have vl : val (upd F1 rVKLEN (word (keyLength ctx.calldata head))) rVKLEN = keyLength ctx.calldata head := val_word F1 rVKLEN (by omega)
+  generalize upd F1 rVKLEN (word (keyLength ctx.calldata head)) = F2 at kt2 vl ⊢
   refine hoare_seq (need_sound hf hr (ev_isz (ev_gt (ev_add (ev_ld (by decide) vl) (ev_push (by decide)) (by omega)) (ev_ld (by decide) kt2))) (by decide)) fun s ⟨h3, hs⟩ => ?_
-  have h3 : keyLength ctx.calldata + 4 ≤ wordAt' ctx.calldata 100 := by
-    by_cases q : wordAt' ctx.calldata 100 < keyLength ctx.calldata + 4
+  have h3 : keyLength ctx.calldata head + 4 ≤ wordAt' ctx.calldata (head + 4) := by
+    by_cases q : wordAt' ctx.calldata (head + 4) < keyLength ctx.calldata head + 4
     · simp [q] at h3
     · omega
   -- the other registers
-  refine (hoare_seq (prun_sound fin_halt _ (store (by decide) (ev_push (by decide)) [])) ?_) s hs
-  have kt3 := (val_off (F := F2) (a := rKt) (b := rVK) (v := 136) (by decide)).trans kt2
-  have vl3 := (val_off (F := F2) (a := rVKLEN) (b := rVK) (v := 136) (by decide)).trans vl
-  have vk3 : val (upd F2 rVK (word 136)) rVK = 136 := val_word F2 rVK (by decide)
-  generalize upd F2 rVK (word 136) = F3 at kt3 vl3 vk3 ⊢
-  refine hoare_seq (prun_sound fin_halt _ (store (by decide) (ev_add (ev_push (by decide)) (ev_ld (by decide) vl3) (by omega)) [])) ?_
-  have kt4 := (val_off (F := F3) (a := rKt) (b := rP0) (v := 136 + keyLength ctx.calldata) (by decide)).trans kt3
-  have vl4 := (val_off (F := F3) (a := rVKLEN) (b := rP0) (v := 136 + keyLength ctx.calldata) (by decide)).trans vl3
-  have vk4 := (val_off (F := F3) (a := rVK) (b := rP0) (v := 136 + keyLength ctx.calldata) (by decide)).trans vk3
-  have p4 : val (upd F3 rP0 (word (136 + keyLength ctx.calldata))) rP0 = 136 + keyLength ctx.calldata := val_word F3 rP0 (by omega)
-  generalize upd F3 rP0 (word (136 + keyLength ctx.calldata)) = F4 at kt4 vl4 vk4 p4 ⊢
-  let n := wordAt' ctx.calldata 100 - 4 - keyLength ctx.calldata
+  refine (hoare_seq (prun_sound fin_halt _ (store (by decide) (ev_push (by omega)) [])) ?_) s hs
+  have kt3 := (val_off (F := F2) (a := rKt) (b := rVK) (v := (head + 40)) (by decide)).trans kt2
+  have vl3 := (val_off (F := F2) (a := rVKLEN) (b := rVK) (v := (head + 40)) (by decide)).trans vl
+  have vk3 : val (upd F2 rVK (word (head + 40))) rVK = (head + 40) := val_word F2 rVK (by omega)
+  generalize upd F2 rVK (word (head + 40)) = F3 at kt3 vl3 vk3 ⊢
+  refine hoare_seq (prun_sound fin_halt _ (store (by decide) (ev_add (ev_push (by omega)) (ev_ld (by decide) vl3) (by omega)) [])) ?_
+  have kt4 := (val_off (F := F3) (a := rKt) (b := rP0) (v := (head + 40) + keyLength ctx.calldata head) (by decide)).trans kt3
+  have vl4 := (val_off (F := F3) (a := rVKLEN) (b := rP0) (v := (head + 40) + keyLength ctx.calldata head) (by decide)).trans vl3
+  have vk4 := (val_off (F := F3) (a := rVK) (b := rP0) (v := (head + 40) + keyLength ctx.calldata head) (by decide)).trans vk3
+  have p4 : val (upd F3 rP0 (word ((head + 40) + keyLength ctx.calldata head))) rP0 = (head + 40) + keyLength ctx.calldata head := val_word F3 rP0 (by omega)
+  generalize upd F3 rP0 (word ((head + 40) + keyLength ctx.calldata head)) = F4 at kt4 vl4 vk4 p4 ⊢
+  let n := wordAt' ctx.calldata (head + 4) - 4 - keyLength ctx.calldata head
   refine hoare_seq (prun_sound fin_halt _ (store (v := n) (by decide) (ev_sub (ev_sub (ev_ld (by decide) kt4) (ev_push (by decide)) (by omega) (by omega))
     (ev_ld (by decide) vl4) (by omega) (by omega)) [])) ?_
   have vl5 := (val_off (F := F4) (a := rVKLEN) (b := rPLEN) (v := n) (by decide)).trans vl4
   have vk5 := (val_off (F := F4) (a := rVK) (b := rPLEN) (v := n) (by decide)).trans vk4
   have p5 := (val_off (F := F4) (a := rP0) (b := rPLEN) (v := n) (by decide)).trans p4
-  have n5 : val (upd F4 rPLEN (word n)) rPLEN = n := val_word F4 rPLEN (by show wordAt' ctx.calldata 100 - 4 - keyLength ctx.calldata < _; omega)
+  have n5 : val (upd F4 rPLEN (word n)) rPLEN = n := val_word F4 rPLEN (by show wordAt' ctx.calldata (head + 4) - 4 - keyLength ctx.calldata head < _; omega)
   generalize upd F4 rPLEN (word n) = F5 at vl5 vk5 p5 n5 ⊢
   refine hoare_seq (prun_sound fin_halt _ (store (by decide) (ev_cdl (ev_push (by decide))) [])) ?_
   have vl6 := (val_off (F := F5) (a := rVKLEN) (b := rVKD) (v := wordAt' ctx.calldata 4) (by decide)).trans vl5
@@ -265,21 +268,26 @@ theorem parse_sound (hf : fns[fnReject]? = some fReject) (hr : fnReject < rank) 
   have d7 := (val_off (F := F6) (a := rVKD) (b := rSTR) (v := wordAt' ctx.calldata 36) (by decide)).trans d6
   have s7 : val (upd F6 rSTR (word (wordAt' ctx.calldata 36))) rSTR = wordAt' ctx.calldata 36 := val_word F6 rSTR (wordAt_lt _ _)
   generalize upd F6 rSTR (word (wordAt' ctx.calldata 36)) = F7 at vl7 vk7 p7 n7 d7 s7 ⊢
-  refine hoare_weaken (fun _ h => h) (fun s ⟨_, hs⟩ => ⟨F7, ⟨vk7, vl7, p7, ⟨n, n7, by show 4 + _ + (wordAt' ctx.calldata 100 - 4 - keyLength ctx.calldata) = _; omega, h2⟩, d7, s7⟩, hs⟩) (fun _ h => h)
+  refine hoare_weaken (fun _ h => h) (fun s ⟨_, hs⟩ => ⟨F7, ⟨hh, vk7, vl7, p7, ⟨n, n7, by show 4 + _ + (wordAt' ctx.calldata (head + 4) - 4 - keyLength ctx.calldata head) = _; omega, h2⟩, d7, s7⟩, hs⟩) (fun _ h => h)
     (need_sound hf hr (ev_and (ev_gt (ev_ld (by decide) d7) (ev_push (by decide))) (ev_gt (ev_ld (by decide) s7) (ev_push (by decide)))) (by decide))
 
-theorem bind_sound (hf : fns[fnReject]? = some fReject) (hr : fnReject < rank) {F : Nat → UInt8} (h : Parsed ctx.calldata F) :
-    EvmHoare fns ctx rank hidden (Line w F []) (fun s => Bound ctx.calldata ∧ ∃ G, Line w G [] s) (Fin C) bindEnvelope := by
-  have hk := keyLength_lt ctx.calldata
+theorem parse_sound (hf : fns[fnReject]? = some fReject) (hr : fnReject < rank) (hl : ctx.calldata.length < 2 ^ 128) (F : Nat → UInt8) :
+    EvmHoare fns ctx rank hidden (Line w F []) (fun s => ∃ G, Parsed 96 ctx.calldata G ∧ Line w G [] s) (Fin C) parseEnvelope :=
+  parseAt_sound 96 (by decide) hf hr hl F
+
+theorem bind_sound {head : Nat} (hf : fns[fnReject]? = some fReject) (hr : fnReject < rank) {F : Nat → UInt8} (h : Parsed head ctx.calldata F) :
+    EvmHoare fns ctx rank hidden (Line w F []) (fun s => BoundAt head ctx.calldata ∧ ∃ G, Line w G [] s) (Fin C) bindEnvelope := by
+  have hk := keyLength_lt ctx.calldata head
+  have hh := h.small
   obtain ⟨n, hn, hfit, hin⟩ := h.pLen
   unfold bindEnvelope
   simp only [seqList]
   -- the key
   refine hoare_seq (prun_sound fin_halt _ (copy (ev_push (by decide)) (ev_ld (by decide) h.vk) (ev_ld (by decide) h.vkLen) [])) ?_
-  have hash : rd (upd F mFrontBig (range ctx.calldata 136 (keyLength ctx.calldata))) mFrontBig (keyLength ctx.calldata) = range ctx.calldata 136 (keyLength ctx.calldata) := by
-    have := rd_upd_same F mFrontBig (range ctx.calldata 136 (keyLength ctx.calldata)); rwa [range_length] at this
-  have r0 : ∀ a, a + 32 ≤ mFrontBig → val (upd F mFrontBig (range ctx.calldata 136 (keyLength ctx.calldata))) a = val F a := fun a h => val_far h
-  generalize upd F mFrontBig (range ctx.calldata 136 (keyLength ctx.calldata)) = F1 at hash r0 ⊢
+  have hash : rd (upd F mFrontBig (range ctx.calldata (head + 40) (keyLength ctx.calldata head))) mFrontBig (keyLength ctx.calldata head) = range ctx.calldata (head + 40) (keyLength ctx.calldata head) := by
+    have := rd_upd_same F mFrontBig (range ctx.calldata (head + 40) (keyLength ctx.calldata head)); rwa [range_length] at this
+  have r0 : ∀ a, a + 32 ≤ mFrontBig → val (upd F mFrontBig (range ctx.calldata (head + 40) (keyLength ctx.calldata head))) a = val F a := fun a h => val_far h
+  generalize upd F mFrontBig (range ctx.calldata (head + 40) (keyLength ctx.calldata head)) = F1 at hash r0 ⊢
   have kv := ev_hash (cd := ctx.calldata) (F := F1) (ev_push (show mFrontBig < 2 ^ 256 by decide)) (ev_ld (by decide) ((r0 rVKLEN (by decide)).trans h.vkLen))
   rw [hash] at kv
   refine hoare_seq (need_sound hf hr (ev_eq kv (ev_ld (by decide) ((r0 rVKD (by decide)).trans h.vkd))) (by decide)) fun s ⟨e1, hs⟩ => ?_
@@ -287,8 +295,8 @@ theorem bind_sound (hf : fns[fnReject]? = some fReject) (hr : fnReject < rank) {
   -- the block's length
   refine (hoare_seq (need_sound hf hr (ev_isz (ev_lt (ev_ld (by decide) ((r0 rPLEN (by decide)).trans hn)) (ev_push (by decide)))) (by decide)) fun s ⟨_, hs⟩ => ?_) s hs
   have p1 := (r0 rP0 (by decide)).trans h.p0
-  have two : Ev ctx.calldata F1 (pLe 2 (pushNat 10)) (blockLength ctx.calldata) := by
-    have wv : Ev ctx.calldata F1 (KeccakSlab.cd (pAt (pushNat 10))) (wordAt' ctx.calldata (136 + keyLength ctx.calldata + 10)) :=
+  have two : Ev ctx.calldata F1 (pLe 2 (pushNat 10)) (blockLength ctx.calldata head) := by
+    have wv : Ev ctx.calldata F1 (KeccakSlab.cd (pAt (pushNat 10))) (wordAt' ctx.calldata ((head + 40) + keyLength ctx.calldata head + 10)) :=
       ev_cdl (ev_add (ev_ld (by decide) p1) (ev_push (by decide)) (by omega))
     have b0 := ev_and (ev_shr wv (show 248 < 2 ^ 256 by decide)) (ev_push (F := F1) (cd := ctx.calldata) (show 0xff < 2 ^ 256 by decide))
     have b1 := ev_and (ev_shr wv (show 240 < 2 ^ 256 by decide)) (ev_push (F := F1) (cd := ctx.calldata) (show 0xff < 2 ^ 256 by decide))
@@ -299,25 +307,25 @@ theorem bind_sound (hf : fns[fnReject]? = some fReject) (hr : fnReject < rank) {
       have := lt x; rw [Nat.shiftLeft_eq, Nat.mod_eq_of_lt (by omega)]
     rw [m0, m1, Nat.zero_or] at all
     exact all
-  have tl : blockLength ctx.calldata < 2 ^ 16 := by
+  have tl : blockLength ctx.calldata head < 2 ^ 16 := by
     have lt : ∀ x : Nat, x &&& 0xff < 2 ^ 8 := fun x => Nat.lt_of_le_of_lt Nat.and_le_right (by decide)
     unfold blockLength
-    exact Nat.or_lt_two_pow (Nat.lt_trans (lt _) (by decide)) (by have := lt (wordAt' ctx.calldata (136 + keyLength ctx.calldata + 10) >>> 240); rw [Nat.shiftLeft_eq]; omega)
+    exact Nat.or_lt_two_pow (Nat.lt_trans (lt _) (by decide)) (by have := lt (wordAt' ctx.calldata ((head + 40) + keyLength ctx.calldata head + 10) >>> 240); rw [Nat.shiftLeft_eq]; omega)
   refine (hoare_seq (prun_sound fin_halt _ (store (by decide) two [])) ?_) s hs
-  have r1 : ∀ a, a + 32 ≤ fTp ∨ fTp + 32 ≤ a → a + 32 ≤ mFrontBig → val (upd F1 fTp (word (blockLength ctx.calldata))) a = val F a := fun a h h' => (val_off h).trans (r0 a h')
-  have t2 : val (upd F1 fTp (word (blockLength ctx.calldata))) fTp = blockLength ctx.calldata := val_word F1 fTp (by omega)
-  generalize upd F1 fTp (word (blockLength ctx.calldata)) = F2 at r1 t2 ⊢
-  refine hoare_seq (need_sound hf hr (ev_isz (ev_gt (ev_add (ev_push (by decide)) (ev_ld (by decide) t2) (by omega))
+  have r1 : ∀ a, a + 32 ≤ fTp ∨ fTp + 32 ≤ a → a + 32 ≤ mFrontBig → val (upd F1 fTp (word (blockLength ctx.calldata head))) a = val F a := fun a h h' => (val_off h).trans (r0 a h')
+  have t2 : val (upd F1 fTp (word (blockLength ctx.calldata head))) fTp = blockLength ctx.calldata head := val_word F1 fTp (by omega)
+  generalize upd F1 fTp (word (blockLength ctx.calldata head)) = F2 at r1 t2 ⊢
+  refine hoare_seq (need_sound hf hr (ev_isz (ev_gt (ev_add (ev_push (by omega)) (ev_ld (by decide) t2) (by omega))
     (ev_ld (by decide) ((r1 rPLEN (by decide) (by decide)).trans hn)))) (by decide)) fun s ⟨e2, hs⟩ => ?_
-  have e2 : 44 + blockLength ctx.calldata ≤ n := by
-    by_cases q : n < 44 + blockLength ctx.calldata
+  have e2 : 44 + blockLength ctx.calldata head ≤ n := by
+    by_cases q : n < 44 + blockLength ctx.calldata head
     · simp [q] at e2
     · omega
   -- the block's hash
   refine (hoare_seq (prun_sound fin_halt _ (copy (ev_push (by decide)) (ev_add (ev_ld (by decide) ((r1 rP0 (by decide) (by decide)).trans h.p0)) (ev_push (by decide)) (by omega))
     (ev_ld (by decide) t2) [])) ?_) s hs
-  let B := range ctx.calldata (136 + keyLength ctx.calldata + 44) (blockLength ctx.calldata)
-  have hash : rd (upd F2 mFrontBig B) mFrontBig (blockLength ctx.calldata) = B := by
+  let B := range ctx.calldata ((head + 40) + keyLength ctx.calldata head + 44) (blockLength ctx.calldata head)
+  have hash : rd (upd F2 mFrontBig B) mFrontBig (blockLength ctx.calldata head) = B := by
     have := rd_upd_same F2 mFrontBig B; rwa [show B.length = _ from range_length _ _ _] at this
   have r2 : ∀ a, a + 32 ≤ mFrontBig → val (upd F2 mFrontBig B) a = val F2 a := fun a h => val_far h
   show EvmHoare fns ctx rank hidden (Line w (upd F2 mFrontBig B) []) _ _ _
@@ -419,6 +427,6 @@ theorem accepts_bound_J106 {code : ByteArray} (hcomp : keccakSlabVerifierJ106.co
     (h : Frame.run ⟨0, ctx, s⟩ = .ok (.finished o t)) : Bound ctx.calldata :=
   accepts_bound_at 5 hcomp hcode hs hl sel h
 
-#assert_std_axioms accepts_bound accepts_bound_U80 accepts_bound_J106
+#assert_std_axioms keyLength_lt parseAt_sound parse_sound bind_sound accepts_bound accepts_bound_U80 accepts_bound_J106
 
 end Dreggference.Evm.KeccakSlab.Binding
