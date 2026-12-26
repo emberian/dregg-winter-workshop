@@ -294,14 +294,12 @@ impl<'a> BlockCtx<'a> {
                 }
             }
         }
-        let recovered: Vec<u8> = interpolate(&xs, &shares, &inputs_for(s.n, self.t), width)
+        // In the ROM modes the rest of the t inputs are generated from the tape.
+        let rows = tape_len_for(self.t, self.mode) / (2 * width);
+        interpolate(&xs, &shares, &inputs_for(s.n, rows), width)
             .into_iter()
             .flat_map(u16::to_le_bytes)
-            .collect();
-        match self.mode {
-            Mode::Rom48 | Mode::RomCompact => recovered[..32].to_vec(),
-            Mode::Ramp | Mode::Exact128 => recovered,
-        }
+            .collect()
     }
 
     pub fn reopen(&self, ct: &[u8], tape: &[u8]) -> Result<Vec<u8>, Error> {

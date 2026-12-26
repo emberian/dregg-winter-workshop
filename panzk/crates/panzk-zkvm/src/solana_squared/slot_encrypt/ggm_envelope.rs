@@ -1315,14 +1315,18 @@ fn ticket_tape_of_keys(ctx: &TicketContext<'_>, env: &SingleUseTicketEnvelope, k
         }
     }
 
-    let targets: Vec<u16> = (1..=t).map(|i| (setup.n + i) as u16).collect();
-    let recovered_u16 = interpolate(&xs, &shares, &targets, width);
-    let recovered_bytes: Vec<u8> = recovered_u16.into_iter().flat_map(u16::to_le_bytes).collect();
+    // The compact seed occupies 16 one-word rows, the small seed one eight-word row.
+    let rows = match profile {
+        GgmWrapProfile::Compact10 => 16,
+        GgmWrapProfile::SmallCommittee24 => 1,
+    };
+    let targets = super::cipher::inputs_for(setup.n, rows);
+    let mut bytes = interpolate(&xs, &shares, &targets, width).into_iter().flat_map(u16::to_le_bytes);
     match profile {
-        GgmWrapProfile::Compact10 => recovered_bytes[..32].try_into().unwrap(),
+        GgmWrapProfile::Compact10 => std::array::from_fn(|_| bytes.next().expect("32 seed bytes")),
         GgmWrapProfile::SmallCommittee24 => {
-            let seed16: [u8; 16] = recovered_bytes[..16].try_into().unwrap();
-            expand_tape_from_seed16(domain, id, &seed16)
+            let seed = std::array::from_fn(|_| bytes.next().expect("16 seed bytes"));
+            expand_tape_from_seed16(domain, id, &seed)
         }
     }
 }
