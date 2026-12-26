@@ -391,6 +391,15 @@ try {
     await wait(() => location.hash === "#/network/batch/1" && !el(".lookup input"), "a second search");
     check("a new search ends the one under way", true);
     window.fetch = usual;
+    // Solana has answered for one account and not yet for the next.
+    let solana;
+    window.testSession.crossing = address => address === base58(a) ? Promise.resolve({ solana: { lamports: "7000000000", bytes: 0 } }) : new Promise((resolve, reject) => { solana = reject; });
+    location.hash = "#/network/account/" + base58("0a".repeat(32));
+    await wait(() => solana, "the first account");
+    solana(Error("Solana is busy with the first")); await wait(() => root.innerText.includes("busy with the first"), "its error");
+    location.hash = "#/network/account/" + base58("0b".repeat(32));
+    await wait(() => root.innerText.includes("Asking Solana"), "the next account asks for itself");
+    check("an account shows nothing of the last one", !root.innerText.includes("busy with the first"));
     const probe = document.createElement("div"); document.body.append(probe);
     dispose = render(() => Told({ chain: window.testChain, step, pool: "1" }), probe);
     check("batch links to the canonical shielded account", probe.querySelector('a[href="#/markets/notes/' + base58(b) + '"]'));

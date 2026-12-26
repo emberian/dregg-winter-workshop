@@ -138,7 +138,7 @@ export function standing(t: Thing): string {
     case "book": return `${some(t.of.slots.filter(s => s.maker !== 0 && s.qty !== "0").length, "offer")} from ${some(t.of.makers.length, "maker")}`;
     case "hall": return `${some(t.of.market.goods.length, "good")}, ${some(t.of.waiting.length, "order")} waiting, batch ${t.of.batch}`;
     case "store": return "Asset " + t.good.asset;
-    case "claims": return t.of.outcome ? "Settled" : t.of.hall ? `Open, ${some(t.of.hall.waiting.length, "order")} waiting` : "Awaiting outcome";
+    case "claims": return t.of.outcome ? "Ended" : t.of.hall ? `Open, ${some(t.of.hall.waiting.length, "order")} waiting` : "Awaiting outcome";
     case "dark-ladder": return t.of.backed ? some(t.of.totalLots, "lot") + ", " + t.of.baseLots + " open" : "Backing unavailable";
     case "scoring-dealer": return t.of.trades + " trades, " + sol(t.of.cash) + " cash";
     case "polytope-margin": return t.of.settled ? "Settled" : t.of.lockedLamports ? sol(t.of.lockedLamports) + " locked" : sol(t.of.posted) + " posted";

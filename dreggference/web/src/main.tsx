@@ -300,15 +300,16 @@ function App() {
         <Match when={place() === "apps" && kind() === "treasury" && (address() === "open" || address() && !lookup() || !address() && dir.read() && !dir.all().some(t => t.kind === "treasury"))}>
           <h1>Treasuries</h1><OpenTreasury chain={chain} at={address() && address() !== "open" ? address() : undefined} />
         </Match>
-        <Match when={object()}>{id =>
+        {/* Another address is another page, with its own answers and its own errors. */}
+        <Match when={object()} keyed>{id =>
           <Show when={account() || lookup()?.kind === registered()} fallback={
             <><h1>Object lookup</h1><Incomplete chain={chain} />
               <Show when={dir.read()} fallback={<p role="status">Looking up the account…</p>}>
                 <p>This address is not listed under that type on this network.</p>
-                <a href={"#/network/account/" + id()}>Look up the account</a>
+                <a href={"#/network/account/" + id}>Look up the account</a>
               </Show></>
           }>
-            <ObjectPage chain={chain} session={session} address={id()} actions={(t, available) => <Actions available={available} chain={chain} session={session} item={t} at={route().child} />} />
+            <ObjectPage chain={chain} session={session} address={id} actions={(t, available) => <Actions available={available} chain={chain} session={session} item={t} at={route().child} />} />
           </Show>
         }</Match>
         <Match when={catalog() && (!at() || registered() && !address())}>
