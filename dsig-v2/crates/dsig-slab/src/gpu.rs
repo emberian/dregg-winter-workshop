@@ -996,6 +996,23 @@ pub(crate) fn reserve_proof(phase: &'static str) -> Option<ProofReservation> {
     Some(ProofReservation { _inner: inner })
 }
 
+/// Cargo can unify the Vulkan feature into ordinary CPU test runs. Only a missing
+/// loader is optional there. A required GPU gate must actually exercise its device.
+#[cfg(test)]
+pub(crate) fn test_service() -> Option<GpuService> {
+    match GpuService::start() {
+        Ok(service) => Some(service),
+        Err(e @ dsig_vulkan::Error::Vulkan(VulkanError::LoaderUnavailable { .. }))
+            if std::env::var("DSIG_REQUIRE_VULKAN").as_deref() != Ok("1")
+                && std::env::var("DSIG_VULKAN_REQUIRE_GPU").as_deref() != Ok("1") =>
+        {
+            eprintln!("skipping GPU test: {e}");
+            None
+        }
+        Err(e) => panic!("GPU test could not start Vulkan: {e}"),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1055,13 +1072,7 @@ mod tests {
     /// its edge amounts, from a table's range and at lane counts on both sides of a workgroup.
     #[test]
     fn lane_rows_on_the_device_are_the_hosts() {
-        let service = match GpuService::start() {
-            Ok(s) => s,
-            Err(e) => {
-                assert!(std::env::var_os("DSIG_VULKAN_ALLOW_SKIP").is_some(), "no Vulkan GPU (DSIG_VULKAN_ALLOW_SKIP=1 passes over it): {e}");
-                return;
-            }
-        };
+        let Some(service) = crate::gpu::test_service() else { return };
         let mut rng = SplitMix64::new(0x1a9e_0001);
         for (m, word_count, lane_vars, row_vars) in [(1usize, 3usize, 1usize, 4usize), (37, 50, 6, 6), (200, 129, 9, 8), (1000, 700, 8, 10)] {
             let mut sys = WordSystem::new(word_count);

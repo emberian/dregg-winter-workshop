@@ -717,8 +717,8 @@ fn the_lane_kernel_computes_the_operand_words() {
 #[cfg(feature = "vulkan")]
 #[test]
 fn the_device_operand_rows_give_the_cpu_proof() {
-    use crate::gpu::{GpuService, SKIP_GPU_MIN_ROWS, try_with_gpu};
-    let service = GpuService::start().expect("a Vulkan device for the GPU prover");
+    use crate::gpu::{SKIP_GPU_MIN_ROWS, try_with_gpu};
+    let Some(service) = crate::gpu::test_service() else { return };
     let programs = [mini(32), rv(64), products(), ArxProgram::from_bytes(SHA256).unwrap(), ArxProgram::from_bytes(SHA512).unwrap()];
     let mut rng = dsig_field::rng::SplitMix64::new(37);
     for p in &programs {
@@ -774,9 +774,8 @@ fn every_kind(width: u32) -> ArxProgram {
 #[cfg(feature = "vulkan")]
 #[test]
 fn the_device_arx_run_writes_the_lane_slots_and_fails_exactly_the_wrong_instances() {
-    use crate::gpu::GpuService;
     use crate::gpu::dsig_vulkan::service::{ServiceTable, arx_run};
-    let service = GpuService::start().expect("a Vulkan device for the GPU prover");
+    let Some(service) = crate::gpu::test_service() else { return };
     let client = service.client();
     let mut rng = dsig_field::rng::SplitMix64::new(41);
     for p in [every_kind(32), every_kind(64), mini(32), mini(64), rv(32), rv(64)] {

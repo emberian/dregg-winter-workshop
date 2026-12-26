@@ -489,7 +489,7 @@ ssq32-private-defi	panzk-zkvm	test:solana_squared_private_defi	-	many_owners a_b
 private-batch-swaps	solana-squared-node	lib	-	private_offers_cross a_member_makes a_childs_order_waits	light	-	--nocapture
 gpu3-width	dsig-vulkan	test:field_width_differential	-	at_192 at_320 at_both_fields	light	DSIG_VULKAN_REQUIRE_GPU=1	--test-threads=1
 gpu3-width	dsig-vulkan	test:differential	-	dense_session_on_streams wiring_blocks weighted_zerocheck live_row_weight zerocheck_bit_sums device_rounds_have_the_host_transcript	light	DSIG_VULKAN_REQUIRE_GPU=1	--test-threads=1
-gpu3-width	dsig-slab	lib	vulkan	whole_proof::gpu::a_whole_proof_at_192_made_on_the_gpu_has_the_cpu_bytes	light	DSIG_VULKAN_REQUIRE_GPU=1	--ignored --nocapture --test-threads=1
+gpu3-width	dsig-slab	lib	vulkan	whole_proof::gpu::a_whole_proof_at_192_made_on_the_gpu_has_the_cpu_bytes	light	DSIG_VULKAN_REQUIRE_GPU=1 DSIG_REQUIRE_VULKAN=1	--ignored --nocapture --test-threads=1
 bott3-chain-gpu	dsig-vulkan	test:binpcs_differential	-	chain_openings bin_merkle_addressed	light	DSIG_VULKAN_REQUIRE_GPU=1	--test-threads=1
 bott3-chain-gpu	dsig-vulkan	test:pow_elim_pointerlink_differential	-	turboshake_pow_grind	light	DSIG_VULKAN_REQUIRE_GPU=1	--test-threads=1
 bott3-chain-gpu	dsig-vulkan	test:differential	-	keccak_gkr	light	DSIG_VULKAN_REQUIRE_GPU=1	--test-threads=1
@@ -754,7 +754,7 @@ census	dark-nonlin	all	-	-	light	-	-
 census	dark-ram	all	-	-	light	-	-
 census	dark-pcg-custody	lib	-	::	light	-	-
 census	dark-pcg-custody	test:pcg_custody_suite	-	-	light	-	-
-census	dark-pcg-custody	test:erasure_attestation	-	-	light	-	-
+census	dark-pcg-custody	test:erasure_attestation	-	-	heavy	-	-
 census	dark-fhe-active	all	-	-	light	-	--skip first_reservation_syncs_only_the_journal_directory
 census	dark-fhe-active	lib	-	first_reservation_syncs_only_the_journal_directory	heavy	-	-
 census	dark-fhe-active	test:protocol	fault-injection	-	light	-	-
@@ -813,8 +813,8 @@ one-network	solana-squared-node	lib	-	accounts_and_private_notes_settle_by_proof
 one-network	solana-squared-node	test:multi_node_e2e	-	one_network::	heavy	SOLANA_SQUARED_SBF_SO=/home/ember/mdpool/dww-integ/sbf/current/solana_squared_sbf.so DSIG_SOLANA_SBF_SO=/home/ember/mdpool/dww-integ/sbf/current/dsig_solana_sbf.so	--nocapture --test-threads=1
 names	path:dreggference/web/wallet-ext/names-wasm	test:desk	-	-	light	-	-
 names	path:dreggference/web/wallet-ext/names-wasm	test:v2	-	-	light	-	-
-census-gpu	dsig-slab	lib	vulkan	whole_proof::gpu::a_whole_proof_made_on whole_proof::gpu::a_changed_bit claim_batch_on_the_gpu	light	DSIG_VULKAN_REQUIRE_GPU=1	--ignored --nocapture --test-threads=1
-census-gpu	dsig-slab	lib	vulkan	a_bank_step_proof_made_on_the_gpu	heavy	DSIG_VULKAN_REQUIRE_GPU=1 SOLANA_STEP_DIR=/tank/lanes/solcons/step:/home/ember/mdpool/solcons/step	--ignored --nocapture --test-threads=1
+census-gpu	dsig-slab	lib	vulkan	whole_proof::gpu::a_whole_proof_made_on whole_proof::gpu::a_changed_bit claim_batch_on_the_gpu	light	DSIG_VULKAN_REQUIRE_GPU=1 DSIG_REQUIRE_VULKAN=1	--ignored --nocapture --test-threads=1
+census-gpu	dsig-slab	lib	vulkan	a_bank_step_proof_made_on_the_gpu	heavy	DSIG_VULKAN_REQUIRE_GPU=1 DSIG_REQUIRE_VULKAN=1 SOLANA_STEP_DIR=/tank/lanes/solcons/step:/home/ember/mdpool/solcons/step	--ignored --nocapture --test-threads=1
 census-gpu	panzk-zkvm	test:sbpf_cpi_join	vulkan	proves_on_the_gpu	light	DSIG_VULKAN_REQUIRE_GPU=1	--ignored --nocapture --test-threads=1
 census-gpu	panzk-zkvm	test:vulkan_semvm_parity	vulkan	sbpf_shard_zk_proof_made_on_the_gpu sem_vm_zolean_zk_uniform twist_port_books_made_on_the_gpu	heavy	DSIG_VULKAN_REQUIRE_GPU=1	--nocapture --test-threads=1
 census	panzk-zkvm	test:slot_receive	lean-native	mainnet_span_is_received	heavy	SOLANA_SPAN_ROOT=/tank/lanes/solspan/capture	--ignored --nocapture
@@ -975,7 +975,7 @@ census	dsig-sidecar	test:ed25519_slot_batch	-	ed25519_slot_batch_key_table_prove
 census	dsig-sidecar	test:ed25519_slot_witness	-	run_order_vectors_of_two_mainnet_slots_hold_on_the_circuit	light	-	-
 census	dsig-slab	lib	-	blinded_port:: carried_public:: channel:: intmul:: layout:: word_ops::	light	-	-
 census	dsig-slab	lib	-	aligned_link:: micro_voleith:: quad:: streaming_vole:: turboshake_block:: twist:: word_rows_lean::	light	-	-
-census-gpu	dsig-slab	lib	vulkan	gpu::	light	DSIG_VULKAN_REQUIRE_GPU=1	--test-threads=1
+census-gpu	dsig-slab	lib	vulkan	gpu:: arx::tests::the_device_ skip::tests::the_gpu_prover_sends_the_cpu_messages	light	DSIG_VULKAN_REQUIRE_GPU=1 DSIG_REQUIRE_VULKAN=1	--test-threads=1
 census	dsig-slab	test:conservation_byte_identity	-	lean_conservation_k4_wprog_byte_identity_and_shape lean_conservation_k4_zk_slab_accepts_honest_and_rejects_split_and_wrap_forgeries	light	-	-
 census	dsig-slab	test:no_y_masks	-	controls:: scalar_only_replays_hidden_batch	light	-	-
 census	dsig-slab	test:slbc_codec_kat	-	loader_agrees_with_lean_on_the_codec_vectors pinned_sheetpan_receipt_descriptors_have_the_shape_lean_states	light	-	-

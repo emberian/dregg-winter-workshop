@@ -1429,19 +1429,13 @@ mod gpu {
     use super::*;
     use dsig_binfield::gf64::GF2_64;
     use dsig_field::rng::SplitMix64;
-    use dsig_vulkan::service::{GpuService, PhaseBytes};
+    use dsig_vulkan::service::PhaseBytes;
 
     /// Two device segments that start in different rounds and a small host segment.
     /// Compare the messages, terminal values, lifted claims and next transcript draw.
     #[test]
     fn shared_batch_gpu_matches_cpu_and_respects_the_reservation() {
-        let service = match GpuService::start() {
-            Ok(s) => s,
-            Err(e) => {
-                assert!(std::env::var_os("DSIG_VULKAN_ALLOW_SKIP").is_some(), "no Vulkan GPU: {e}");
-                return;
-            }
-        };
+        let Some(service) = crate::gpu::test_service() else { return };
         let client = service.client();
         let segments = [("a", 16), ("b", 15), ("c", 8)];
         let layout = Layout::new(&segments).unwrap();
@@ -1514,13 +1508,7 @@ mod gpu {
     /// device refuses, the host starts as it does without one, with no table of all the rows.
     #[test]
     fn rows_that_the_device_refuses_are_proved_without_tables() {
-        let service = match GpuService::start() {
-            Ok(s) => s,
-            Err(e) => {
-                assert!(std::env::var_os("DSIG_VULKAN_ALLOW_SKIP").is_some(), "no Vulkan GPU (DSIG_VULKAN_ALLOW_SKIP=1 passes over it): {e}");
-                return;
-            }
-        };
+        let Some(service) = crate::gpu::test_service() else { return };
         let client = service.client();
         for (chunks, en_all_one) in [(1, true), (2, false), (3, true), (3, false)] {
             let (messages, finals, tables) = rows(chunks, en_all_one);
