@@ -98,6 +98,8 @@ pub mod fission;
 pub mod fission_child;
 pub mod fission_clmm;
 pub mod fission_lob;
+#[cfg(test)]
+mod fission_properties;
 pub mod flow_admit;
 pub mod flow_curve;
 pub mod flow_handover;
