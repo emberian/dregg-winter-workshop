@@ -272,6 +272,10 @@ pub enum Commands {
         /// Other relays than the network's: [`crate::onion::OnionRoute`] in TOML.
         #[arg(long, conflicts_with = "network")]
         route: Option<PathBuf>,
+        /// A local Slots::write export from your SlotReceipt receiver. Check
+        /// live accounts with .acctproof and .silence files beside that export.
+        #[arg(long, requires = "network")]
+        verified_slots: Option<PathBuf>,
         #[arg(long, default_value = "127.0.0.1:18990")]
         bind_addr: String,
     },
@@ -825,10 +829,10 @@ pub fn run_cli(cli: Cli) -> Result<(), String> {
                 std::thread::park();
             }
         }
-        Commands::OnionGateway { network, route, bind_addr } => {
+        Commands::OnionGateway { network, route, bind_addr, verified_slots } => {
             let client = match (route, network) {
                 (Some(r), _) => crate::onion::OnionClient::new(crate::onion::OnionRoute::load(&r)?)?,
-                (None, Some(n)) => crate::onion::OnionClient::for_network(&NetworkManifest::load(&n)?)?,
+                (None, Some(n)) => crate::onion::OnionClient::with_verified_slots(&NetworkManifest::load(&n)?, verified_slots.as_deref())?,
                 (None, None) => return Err("--network or --route".into()),
             };
             runtime()?.block_on(async {

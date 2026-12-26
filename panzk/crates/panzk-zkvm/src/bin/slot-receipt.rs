@@ -13,6 +13,9 @@
 //!                      [--export-account-proof <dir>] [--account SLOT:HEX_PUBKEY]...
 //!                      [--level everyday-80|standard-128]
 //!                      [--deterministic-seed N]
+//!                      (the export has each account's proof at its SLOT, a proof that each later
+//!                      slot of the stream did not write it, and `slots.anchors`: together what
+//!                      `onion-gateway --verified-slots <dir>/slots.anchors` checks a snapshot with)
 //! slot-receipt verify-account-proof --anchor <anchor.bin> --proof <proof.bin> [--repeat N]
 //! ```
 
@@ -22,7 +25,8 @@ use std::path::PathBuf;
 use std::time::Instant;
 
 use dsig_field::rng::XofRng;
-use panzk_zkvm::solana_slot::account_proof::{AccountInfoProof, LightClientSlotAnchor};
+use panzk_zkvm::solana_slot::account_proof::{AccountInfoProof, BankOpenStructure, LightClientSlotAnchor, SilenceProof};
+use panzk_zkvm::solana_squared::market_evidence::Slots;
 use panzk_zkvm::solana_slot::stream::{
     WarmChainReceiver, WarmSlotProver, build_rpc_account_proof_from_slot,
 };
@@ -285,6 +289,7 @@ fn stream<L: Level>(a: &Args) -> Result<(), String> {
         std::fs::create_dir_all(ep).map_err(|e| format!("{}: {e}", ep.display()))?;
     }
 
+    let mut received = Slots::default();
     for idx in 0..a.slots {
         let slot = start_slot + idx as u64;
         let carrier = if a.start_slot.is_some() {
@@ -307,7 +312,8 @@ fn stream<L: Level>(a: &Args) -> Result<(), String> {
         } else {
             a.accounts.iter().filter(|(at, _)| *at == slot).map(|(_, key)| Some(*key)).collect()
         };
-        let retain_rpc = a.export_account_proof.is_some() && !targets.is_empty();
+        let earlier: Vec<[u8; 32]> = a.accounts.iter().filter(|(at, _)| *at < slot).map(|(_, key)| *key).collect();
+        let retain_rpc = a.export_account_proof.is_some() && !(targets.is_empty() && earlier.is_empty());
 
         let proved =
             prover.prove_slot(&cap, sbnk_file.as_deref(), retain_rpc, &mut rng)?;
@@ -317,7 +323,8 @@ fn stream<L: Level>(a: &Args) -> Result<(), String> {
                 .map_err(|e| format!("{}: {e}", rp.display()))?;
         }
 
-        let (st, rms, b, pstats, _anchor) = chain_rx.receive_next_slot(slot, &proved.receipt_bytes)?;
+        let (st, rms, b, pstats, anchor) = chain_rx.receive_next_slot(slot, &proved.receipt_bytes)?;
+        received.push(anchor)?;
         let p = proved.prove_ms;
         println!(
             "\nslot {} (carrier {}): bank={} last={} sigs={}",
@@ -370,6 +377,21 @@ fn stream<L: Level>(a: &Args) -> Result<(), String> {
             println!("  conservation : {ps}");
         }
 
+        if let Some(ep_dir) = &a.export_account_proof {
+            let mut anchors = vec![];
+            received.write(&mut anchors);
+            std::fs::write(ep_dir.join("slots.anchors"), anchors).map_err(|e| format!("write slots.anchors: {e}"))?;
+            if !earlier.is_empty() {
+                let structure = BankOpenStructure::from_circuit(&proved.bank_circuit)?;
+                let table = proved.retained_bank_table.as_ref().ok_or("the slot's bank table was not kept")?;
+                for key in &earlier {
+                    let silent = SilenceProof::prove(slot, &structure, table, *key, &mut rng)
+                        .map_err(|e| format!("{} at slot {slot}: {e}; name the last slot that wrote it", hex(key)))?;
+                    std::fs::write(ep_dir.join(format!("{}.{slot}.silence", hex(key))), silent.to_bytes())
+                        .map_err(|e| format!("write silence: {e}"))?;
+                }
+            }
+        }
         if let (Some(ep_dir), Some(sp)) = (&a.export_account_proof, &sbnk_file) {
             let sbnk_bytes =
                 std::fs::read(sp).map_err(|e| format!("{}: {e}", sp.display()))?;

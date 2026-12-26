@@ -57,6 +57,9 @@ use tokio::sync::{Semaphore, watch};
 use crate::config::NetworkManifest;
 use crate::net::{ANSWER_TIMEOUT, MAX_BODY, Server, refuse, reply, set};
 
+#[path = "onion_slots.rs"]
+mod slots;
+
 const MAGIC: &[u8; 8] = b"SSQONIO1";
 /// Which side a sealed text is of, in the place of [`seal_worker_payload`]'s tick.
 const ASKED: u64 = 0;
@@ -319,6 +322,7 @@ impl OnionRoute {
 pub struct OnionClient {
     route: OnionRoute,
     anchor: Option<dsig_solana_wire::bridge_vault::Handoff>,
+    slots: Option<slots::Pins>,
     ingress: WorkerPublicKey,
     egress: WorkerPublicKey,
     node: WorkerPublicKey,
@@ -333,12 +337,21 @@ impl OnionClient {
         if keys[0] == keys[1] || keys[0] == keys[2] || keys[1] == keys[2] {
             return Err("the relays and node need three different keys".into());
         }
-        Ok(OnionClient { ingress, egress, node, route, anchor: None })
+        Ok(OnionClient { ingress, egress, node, route, anchor: None, slots: None })
     }
 
     /// With a network file, the CLI gateway checks the read quorum locally too.
     pub fn for_network(m: &NetworkManifest) -> Result<Self, String> {
+        Self::with_verified_slots(m, None)
+    }
+
+    /// Supply a local export from a trusted SlotReceipt receiver for a second
+    /// check of all live accounts at the receiver's tip.
+    pub fn with_verified_slots(m: &NetworkManifest, file: Option<&Path>) -> Result<Self, String> {
         let mut client = Self::new(OnionRoute::of(m)?)?;
+        if let Some(path) = file {
+            client.slots = Some(slots::Pins::open(path, m.program_id()?)?);
+        }
         let anchor = m.handoff()?;
         if anchor.instance != m.vault_address()? { return Err("committee for another vault".into()) }
         client.anchor = Some(anchor);
@@ -385,6 +398,9 @@ impl OnionClient {
         {
             let v: serde_json::Value = serde_json::from_slice(body).map_err(|e| e.to_string())?;
             crate::journey::verify_snapshot(anchor, &v["ok"])?;
+            if let Some(slots) = &self.slots {
+                slots.check(&anchor.instance, &v["ok"])?;
+            }
         }
         Ok((status, body.to_vec()))
     }
@@ -580,6 +596,9 @@ mod tests {
             assert!(NetworkManifest { public_url: Some("https://net.example/node".into()), ..made.manifest.clone() }.for_strangers().relays.is_none(), "all of it is on this machine");
             let route = OnionRoute::of(&shown).unwrap();
             OnionClient::new(route.clone()).unwrap();
+            let empty = dir.path().join("no-anchors");
+            std::fs::write(&empty, [0; 4]).unwrap();
+            assert!(OnionClient::with_verified_slots(&shown, Some(&empty)).is_err());
             let c = crate::config::RoleConfig::load(&made.light_client).unwrap();
             assert_eq!(public_hex(&load_key(&c.onion_key_file.unwrap()).unwrap().public), route.node_key_hex);
             assert_eq!(c.onion_bind_addr.unwrap(), route.node_addr);
