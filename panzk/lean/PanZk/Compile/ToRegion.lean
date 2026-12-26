@@ -1,3 +1,4 @@
+import Dsig.Tactics.StdAxioms
 import PanZk.Compile.FragSem
 import PanZk.Compile.FragmentSim
 
@@ -418,6 +419,60 @@ def prep : FExp → Nat → List (PureStmt (nPorts L + m))
         loadCells L m (nPorts L + nl + o + a.loads) L.ncells 0 L.base]
   | .op _ a b, o | .mul a b, o | .cmp _ a b, o => prep a o ++ prep b (o + a.loads)
   | .shift _ a _, o => prep a o
+
+/-- A postorder pass shared by cell and Twist lowering. The first component
+is the next unused slot, the second the expression's value. Only the load
+case writes to the statement buffer. -/
+def lowerExpAcc {k : Nat} (varAt loadAt : Nat → PureExp k)
+    (emit : Nat → PureExp k → Array (PureStmt k) → Array (PureStmt k)) :
+    FExp → Nat → Array (PureStmt k) → Nat × PureExp k × Array (PureStmt k)
+  | .const w, o, out => (o, cw w, out)
+  | .var i, o, out => (o, varAt i, out)
+  | .load a, o, out =>
+    let (i, addr, out) := lowerExpAcc varAt loadAt emit a o out
+    (i + 1, loadAt i, emit i addr out)
+  | .op f a b, o, out =>
+    let (i, x, out) := lowerExpAcc varAt loadAt emit a o out
+    let (j, y, out) := lowerExpAcc varAt loadAt emit b i out
+    (j, .bin (binE f) x y, out)
+  | .mul a b, o, out =>
+    let (i, x, out) := lowerExpAcc varAt loadAt emit a o out
+    let (j, y, out) := lowerExpAcc varAt loadAt emit b i out
+    (j, .bin .mul x y, out)
+  | .cmp c a b, o, out =>
+    let (i, x, out) := lowerExpAcc varAt loadAt emit a o out
+    let (j, y, out) := lowerExpAcc varAt loadAt emit b i out
+    (j, cmpE c x y, out)
+  | .shift sh a n, o, out =>
+    let (i, x, out) := lowerExpAcc varAt loadAt emit a o out
+    (i, shiftE sh x (varAt 0) n, out)
+
+def prepAcc (write : Bool) :=
+  lowerExpAcc (pv L m) (fun i => pv L m (nPorts L + nl + i)) fun i addr out =>
+    if write then
+      let t := nPorts L + nl + i
+      (out.push (sset L m t addr)).push (loadCells L m t L.ncells 0 L.base)
+    else out
+
+theorem prepAcc_eq (write : Bool) (e : FExp) (o : Nat) (out : Array (PureStmt (nPorts L + m))) :
+    prepAcc L m nl write e o out =
+      (o + e.loads, trV L m nl e o, if write then (out.toList ++ prep L m nl e o).toArray else out) := by
+  unfold prepAcc
+  cases write <;> induction e generalizing o out <;>
+    simp_all [lowerExpAcc, trV, prep, FExp.loads, Nat.add_assoc, List.append_assoc]
+
+def prepFast (e : FExp) (o : Nat) := (prepAcc L m nl true e o #[]).2.2.toList
+def trVFast (e : FExp) (o : Nat) := (prepAcc L m nl false e o #[]).2.1
+
+@[csimp] theorem prep_eq_fast : prep = prepFast := by
+  funext L m nl e o
+  simp [prepFast, prepAcc_eq]
+
+@[csimp] theorem trV_eq_fast : trV = trVFast := by
+  funext L m nl e o
+  simp [trVFast, prepAcc_eq]
+
+#assert_std_axioms prepAcc_eq prep_eq_fast trV_eq_fast
 
 variable {L m nl}
 

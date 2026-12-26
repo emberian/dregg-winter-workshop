@@ -1,3 +1,4 @@
+import Std.Data.HashMap.Lemmas
 import PanZk.ZkHol.Arena
 
 /-!
@@ -136,123 +137,128 @@ def ptrOk (j p kind src env cut : Nat) : Bool :=
     | some q => q.kind == kind && q.src == src && q.env == env && q.cut == cut
     | none => false
 
-/-- Local check of memo row `m` at index `j`. -/
-def memoOk (j : Nat) (m : MRow) : Bool :=
-  let ar := W.ar
-  let d1 := dstAt W m.m1
-  let d2 := dstAt W m.m2
-  let d3 := dstAt W m.m3
+private def memoWith (view : Nat → View) (rng dst : Nat → Nat)
+    (ptr : Nat → Nat → Nat → Nat → Nat → Nat → Bool)
+    (tyLookup : Nat → Nat → Option (Nat × Nat)) (fvLookup : Nat → Nat → Nat → Option (Nat × Nat))
+    (j : Nat) (m : MRow) : Bool :=
+  let d1 := dst m.m1
+  let d2 := dst m.m2
+  let d3 := dst m.m3
   match m.kind with
   | 0 =>
-    (viewAt ar m.src).isTm && (viewAt ar m.env).isTm &&
-      if rngAt ar m.src ≤ m.cut then m.dst == m.src
+    (view m.src).isTm && (view m.env).isTm &&
+      if rng m.src ≤ m.cut then m.dst == m.src
       else
-        match viewAt ar m.src with
+        match view m.src with
         | .bvar i ty =>
           if i = m.cut then m.dst == m.env
-          else if m.cut < i then viewAt ar m.dst == .bvar (i - 1) ty
+          else if m.cut < i then view m.dst == .bvar (i - 1) ty
           else m.dst == m.src
         | .app f x ty =>
-          ptrOk W j m.m1 0 f m.env m.cut && ptrOk W j m.m2 0 x m.env m.cut &&
-            viewAt ar m.dst == .app d1 d2 ty
+          ptr j m.m1 0 f m.env m.cut && ptr j m.m2 0 x m.env m.cut &&
+            view m.dst == .app d1 d2 ty
         | .abs bty body ty =>
-          ptrOk W j m.m1 0 body m.env (m.cut + 1) && viewAt ar m.dst == .abs bty d1 ty
+          ptr j m.m1 0 body m.env (m.cut + 1) && view m.dst == .abs bty d1 ty
         | .const _ _ | .fvar _ _ => m.dst == m.src
         | _ => false
   | 1 =>
-    match viewAt ar m.env with
+    match view m.env with
     | .fvar vn vty =>
-      match viewAt ar m.src with
+      match view m.src with
       | .fvar n ty =>
-        if n = vn ∧ ty = vty then viewAt ar m.dst == .bvar m.cut vty else m.dst == m.src
+        if n = vn ∧ ty = vty then view m.dst == .bvar m.cut vty else m.dst == m.src
       | .const _ _ | .bvar _ _ => m.dst == m.src
       | .app f x ty =>
-        ptrOk W j m.m1 1 f m.env m.cut && ptrOk W j m.m2 1 x m.env m.cut &&
-          viewAt ar m.dst == .app d1 d2 ty
+        ptr j m.m1 1 f m.env m.cut && ptr j m.m2 1 x m.env m.cut &&
+          view m.dst == .app d1 d2 ty
       | .abs bty body ty =>
-        ptrOk W j m.m1 1 body m.env (m.cut + 1) && viewAt ar m.dst == .abs bty d1 ty
+        ptr j m.m1 1 body m.env (m.cut + 1) && view m.dst == .abs bty d1 ty
       | _ => false
     | _ => false
   | 2 =>
-    match viewAt ar m.env with
+    match view m.env with
     | .fvar vn vty =>
-      match viewAt ar m.src with
+      match view m.src with
       | .fvar n ty => !decide (n = vn ∧ ty = vty)
       | .const _ _ | .bvar _ _ => true
-      | .app f x _ => ptrOk W j m.m1 2 f m.env 0 && ptrOk W j m.m2 2 x m.env 0
-      | .abs _ body _ => ptrOk W j m.m1 2 body m.env 0
+      | .app f x _ => ptr j m.m1 2 f m.env 0 && ptr j m.m2 2 x m.env 0
+      | .abs _ body _ => ptr j m.m1 2 body m.env 0
       | _ => false
     | _ => false
   | 3 =>
-    (viewAt ar m.src).isTm &&
-      if rngAt ar m.src ≤ m.cut then true
+    (view m.src).isTm &&
+      if rng m.src ≤ m.cut then true
       else
-        match viewAt ar m.src with
+        match view m.src with
         | .bvar i ty => !decide (i = m.cut) || ty == m.env
-        | .app f x _ => ptrOk W j m.m1 3 f m.env m.cut && ptrOk W j m.m2 3 x m.env m.cut
-        | .abs _ body _ => ptrOk W j m.m1 3 body m.env (m.cut + 1)
+        | .app f x _ => ptr j m.m1 3 f m.env m.cut && ptr j m.m2 3 x m.env m.cut
+        | .abs _ body _ => ptr j m.m1 3 body m.env (m.cut + 1)
         | .const _ _ | .fvar _ _ => true
         | _ => false
   | 4 =>
-    match viewAt ar m.src with
+    match view m.src with
     | .tyvar s =>
-      match lookTy W m.env s with
+      match tyLookup m.env s with
       | some p => m.dst == p.2
       | none => m.dst == m.src
     | .tyop0 _ => m.dst == m.src
-    | .tyop1 n x => ptrOk W j m.m1 4 x m.env 0 && viewAt ar m.dst == .tyop1 n d1
+    | .tyop1 n x => ptr j m.m1 4 x m.env 0 && view m.dst == .tyop1 n d1
     | .tyop2 n x y =>
-      ptrOk W j m.m1 4 x m.env 0 && ptrOk W j m.m2 4 y m.env 0 &&
-        viewAt ar m.dst == .tyop2 n d1 d2
+      ptr j m.m1 4 x m.env 0 && ptr j m.m2 4 y m.env 0 &&
+        view m.dst == .tyop2 n d1 d2
     | _ => false
   | 5 =>
-    match viewAt ar m.src with
-    | .const n ty => ptrOk W j m.m1 4 ty m.env 0 && viewAt ar m.dst == .const n d1
-    | .fvar n ty => ptrOk W j m.m1 4 ty m.env 0 && viewAt ar m.dst == .fvar n d1
-    | .bvar i ty => ptrOk W j m.m1 4 ty m.env 0 && viewAt ar m.dst == .bvar i d1
+    match view m.src with
+    | .const n ty => ptr j m.m1 4 ty m.env 0 && view m.dst == .const n d1
+    | .fvar n ty => ptr j m.m1 4 ty m.env 0 && view m.dst == .fvar n d1
+    | .bvar i ty => ptr j m.m1 4 ty m.env 0 && view m.dst == .bvar i d1
     | .app f x ty =>
-      ptrOk W j m.m1 5 f m.env 0 && ptrOk W j m.m2 5 x m.env 0 && ptrOk W j m.m3 4 ty m.env 0 &&
-        viewAt ar m.dst == .app d1 d2 d3
+      ptr j m.m1 5 f m.env 0 && ptr j m.m2 5 x m.env 0 && ptr j m.m3 4 ty m.env 0 &&
+        view m.dst == .app d1 d2 d3
     | .abs bty body ty =>
-      ptrOk W j m.m1 4 bty m.env 0 && ptrOk W j m.m2 5 body m.env 0 &&
-        ptrOk W j m.m3 4 ty m.env 0 && viewAt ar m.dst == .abs d1 d2 d3
+      ptr j m.m1 4 bty m.env 0 && ptr j m.m2 5 body m.env 0 &&
+        ptr j m.m3 4 ty m.env 0 && view m.dst == .abs d1 d2 d3
     | _ => false
   | 6 =>
-    match viewAt ar m.src with
+    match view m.src with
     | .fvar n ty =>
-      match lookFv W m.env n ty with
+      match fvLookup m.env n ty with
       | some p => m.dst == p.2
       | none => m.dst == m.src
     | .const _ _ | .bvar _ _ => m.dst == m.src
     | .app f x ty =>
-      ptrOk W j m.m1 6 f m.env 0 && ptrOk W j m.m2 6 x m.env 0 &&
-        viewAt ar m.dst == .app d1 d2 ty
-    | .abs bty body ty => ptrOk W j m.m1 6 body m.env 0 && viewAt ar m.dst == .abs bty d1 ty
+      ptr j m.m1 6 f m.env 0 && ptr j m.m2 6 x m.env 0 &&
+        view m.dst == .app d1 d2 ty
+    | .abs bty body ty => ptr j m.m1 6 body m.env 0 && view m.dst == .abs bty d1 ty
     | _ => false
   | 7 =>
-    match viewAt ar m.src with
-    | .hcons hd tl => m.env == hd || ptrOk W j m.m1 7 tl m.env 0
+    match view m.src with
+    | .hcons hd tl => m.env == hd || ptr j m.m1 7 tl m.env 0
     | _ => false
   | 8 =>
-    match viewAt ar m.src with
+    match view m.src with
     | .hnil => true
     | .hcons hd tl =>
-      ((m.cut != 0 && hd == m.cut - 1) || ptrOk W j m.m1 7 m.env hd 0) &&
-        ptrOk W j m.m2 8 tl m.env m.cut
+      ((m.cut != 0 && hd == m.cut - 1) || ptr j m.m1 7 m.env hd 0) &&
+        ptr j m.m2 8 tl m.env m.cut
     | _ => false
   | 9 =>
-    match viewAt ar m.src with
+    match view m.src with
     | .hnil => true
-    | .hcons hd tl => ptrOk W j m.m1 2 hd m.env 0 && ptrOk W j m.m2 9 tl m.env 0
+    | .hcons hd tl => ptr j m.m1 2 hd m.env 0 && ptr j m.m2 9 tl m.env 0
     | _ => false
   | 10 =>
-    match viewAt ar m.src with
+    match view m.src with
     | .hnil => true
     | .hcons hd tl =>
-      ptrOk W j m.m1 (if m.cut = 0 then 6 else 5) hd m.env 0 && ptrOk W j m.m2 7 m.dst d1 0 &&
-        ptrOk W j m.m3 10 tl m.env m.cut && d3 == m.dst
+      ptr j m.m1 (if m.cut = 0 then 6 else 5) hd m.env 0 && ptr j m.m2 7 m.dst d1 0 &&
+        ptr j m.m3 10 tl m.env m.cut && d3 == m.dst
     | _ => false
   | _ => false
+
+/-- Local check of memo row `m` at index `j`. -/
+def memoOk (j : Nat) (m : MRow) : Bool :=
+  specializeRow% memoWith (viewAt W.ar) (rngAt W.ar) (dstAt W) (ptrOk W) (lookTy W) (lookFv W) j m
 
 def memoAllOk : Bool :=
   (List.range W.memo.length).all fun j =>
@@ -278,8 +284,124 @@ def envsOk : Bool :=
       | .fvar _ ty => (viewAt W.ar p.2).isTm && tyAt W.ar p.2 == ty && rngAt W.ar p.2 == 0
       | _ => false)
 
+private abbrev EnvPair := Nat × Nat
+
+/-- Per-environment first bindings. For free variables use the actual
+arena view, even when the arena is malformed or contains duplicate views. -/
+private def envIndex {κ : Type} [BEq κ] [Hashable κ] (key : EnvPair → κ)
+    (envs : List (List EnvPair)) : Nat → κ → Option EnvPair :=
+  let tables := (envs.map fun env =>
+    env.foldr (fun p (m : Std.HashMap κ EnvPair) => m.insert (key p) p) ∅).toArray
+  fun e x => tables[e]?.bind fun m => m[x]?
+
+private theorem envIndex_eq {κ : Type} [BEq κ] [Hashable κ] [LawfulBEq κ] (key : EnvPair → κ)
+    (envs : List (List EnvPair)) :
+    envIndex key envs = fun e x => (envs[e]?.getD []).find? fun p => key p == x := by
+  funext e x
+  simp only [envIndex, List.getElem?_toArray, List.getElem?_map]
+  cases envs[e]? with
+  | none => rfl
+  | some ps =>
+    simp only [Option.map_some, Option.getD_some, Option.bind_some]
+    induction ps with
+    | nil => simp
+    | cons p ps ih =>
+      simp only [List.foldr_cons, Std.HashMap.getElem?_insert, ih, List.find?_cons]
+      cases key p == x <;> rfl
+
+private def memoDst (rows : Array MRow) (p : Nat) :=
+  match rows[p]? with
+  | some q => q.dst
+  | none => 0
+
+private def memoPtr (rows : Array MRow) (j p kind src env cut : Nat) : Bool :=
+  decide (p < j) &&
+    match rows[p]? with
+    | some q => q.kind == kind && q.src == src && q.env == env && q.cut == cut
+    | none => false
+
+private theorem memoDst_eq : memoDst W.memo.toArray = dstAt W := by
+  funext p
+  simp [memoDst, dstAt]
+
+private theorem memoPtr_eq : memoPtr W.memo.toArray = ptrOk W := by
+  funext j p kind src env cut
+  simp [memoPtr, ptrOk]
+
+def memoAllOkRows (ar : Array Node) (rows : Array MRow) : Bool :=
+  let tys := envIndex Prod.fst W.tyEnvs
+  let fvs := envIndex (fun p => arrayView ar p.1) W.fvEnvs
+  let check := memoWith (arrayView ar) (arrayRng ar) (memoDst rows) (memoPtr rows)
+    tys (fun e n t => fvs e (.fvar n t))
+  (List.range rows.size).all fun j =>
+    match rows[j]? with
+    | some q => check j q
+    | none => false
+
+def memoAllOkFast : Bool := memoAllOkRows W W.ar.toArray W.memo.toArray
+
+@[csimp] theorem memoAllOk_eq_fast : memoAllOk = memoAllOkFast := by
+  funext W
+  simp only [memoAllOkFast, memoAllOkRows, List.size_toArray, List.getElem?_toArray, memoDst_eq,
+    memoPtr_eq, arrayView_eq, arrayRng_eq, envIndex_eq]
+  rfl
+
+private def binderIndex (rows : List MRow) :=
+  Std.HashSet.ofList (rows.map fun q => (q.kind, q.src, q.env, q.cut))
+
+private theorem binderIndex_eq (rows : List MRow) (body bty : Nat) :
+    (binderIndex rows).contains (3, body, bty, 0) =
+      rows.any fun q => q.kind == 3 && q.src == body && q.env == bty && q.cut == 0 := by
+  rw [Bool.eq_iff_iff]
+  simp [binderIndex, Std.HashSet.contains_ofList, List.any_eq_true, and_assoc]
+
+def absCoveredRows (ar : Array Node) : Bool :=
+  let covered := binderIndex W.memo
+  (List.range ar.size).all fun h =>
+    match arrayView ar h with
+    | .abs bty body _ => covered.contains (3, body, bty, 0)
+    | _ => true
+
+def absCoveredFast : Bool := absCoveredRows W W.ar.toArray
+
+@[csimp] theorem absCovered_eq_fast : absCovered = absCoveredFast := by
+  funext W
+  simp only [absCovered, absCoveredFast, absCoveredRows, List.size_toArray, arrayView_eq, binderIndex_eq]
+
+def envsOkRows (ar : Array Node) : Bool :=
+  let n := W.tb.strs.length
+  W.tyEnvs.all (fun env => env.all fun p =>
+      decide (p.1 < n) && (arrayView ar p.2).isTy) &&
+    W.fvEnvs.all (fun env => env.all fun p =>
+      match arrayView ar p.1 with
+      | .fvar _ ty => (arrayView ar p.2).isTm && arrayTy ar p.2 == ty && arrayRng ar p.2 == 0
+      | _ => false)
+
+def envsOkFast : Bool := envsOkRows W W.ar.toArray
+
+@[csimp] theorem envsOk_eq_fast : envsOk = envsOkFast := by
+  funext W
+  simp only [envsOk, envsOkFast, envsOkRows, arrayView_eq, arrayTy_eq, arrayRng_eq]
+
+#assert_std_axioms memoAllOk_eq_fast absCovered_eq_fast envsOk_eq_fast
+
 def baseOk : Bool :=
   arenaOk W.ar W.tb && tablesOk W.ar W.tb && envsOk W && memoAllOk W && absCovered W
+
+/-- Share the two indexes across the witness checks and the subsequent rule pass. -/
+def baseOkRows (ar : Array Node) (rows : Array MRow) : Bool :=
+  arenaOkRows ar W.tb && tablesOkFast W.ar W.tb && envsOkRows W ar &&
+    memoAllOkRows W ar rows && absCoveredRows W ar
+
+def baseOkFast : Bool := baseOkRows W W.ar.toArray W.memo.toArray
+
+@[csimp] theorem baseOk_eq_fast : baseOk = baseOkFast := by
+  funext W
+  rw [baseOk, arenaOk_eq_fast, tablesOk_eq_fast, envsOk_eq_fast, memoAllOk_eq_fast,
+    absCovered_eq_fast]
+  rfl
+
+#assert_std_axioms baseOk_eq_fast
 
 /-!
 ## Meaning of a memo row

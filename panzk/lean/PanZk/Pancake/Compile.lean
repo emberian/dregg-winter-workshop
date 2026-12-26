@@ -1,3 +1,5 @@
+import Dsig.Tactics.StdAxioms
+import Std.Data.HashSet.Lemmas
 import PanZk.Pancake.Pan
 
 namespace PanZk.Pancake.Compile
@@ -359,5 +361,63 @@ def compileToCrep (code : List (Name × Pan.Function)) : List (Name × Crep.Func
   let events := nub (code.foldr (fun item rest => expIds item.2.body ++ rest) [])
   let eids := (List.range events.length).map (fun n => ((events.getD n ""), BitVec.ofNat 64 n))
   code.map (compileFunction funcs eids)
+
+/-- Emit into a supplied tail. In a sequence the right subtree supplies the
+tail of the left, so no prefix is copied. -/
+private def expIdsAcc : PanProg → List Name → List Name
+  | .Raise event _, tail => event :: tail
+  | .Dec _ _ _ body, tail | .DecCall _ _ _ _ body, tail
+  | .While _ body, tail => expIdsAcc body tail
+  | .Seq a b, tail | .If _ a b, tail => expIdsAcc a (expIdsAcc b tail)
+  | .Call (some (_, some (event, _, body))) _ _, tail => event :: expIdsAcc body tail
+  | _, tail => tail
+
+private theorem expIdsAcc_eq (p : PanProg) (tail : List Name) :
+    expIdsAcc p tail = expIds p ++ tail := by
+  induction p using expIds.induct generalizing tail <;> simp_all [expIdsAcc, expIds]
+
+def expIdsFast (p : PanProg) := expIdsAcc p []
+
+@[csimp] theorem expIds_eq_fast : expIds = expIdsFast := by
+  funext p
+  simp [expIdsFast, expIdsAcc_eq]
+
+/-- Visit the suffix first. The set records all names in it, including the
+duplicates that the output list omits. -/
+private def eventFold (xs : List Name) : Std.HashSet Name × List Name :=
+  xs.foldr (fun x acc =>
+    if acc.1.contains x then acc else (acc.1.insert x, x :: acc.2)) (∅, [])
+
+private theorem eventFold_eq (xs : List Name) :
+    (∀ x, (eventFold xs).1.contains x = xs.contains x) ∧ (eventFold xs).2 = nub xs := by
+  induction xs with
+  | nil => simp [eventFold, nub]
+  | cons x xs ih =>
+    rw [eventFold, List.foldr_cons, ← eventFold.eq_def xs, nub]
+    simp only [ih.1]
+    split <;> simp only [Std.HashSet.contains_insert, ih.1, ih.2, List.contains_cons] <;> grind
+
+def eventIdsFast (xs : List Name) : List (Name × Word) :=
+  (eventFold xs).2.zipIdx.map fun (x, i) => (x, BitVec.ofNat 64 i)
+
+theorem eventIdsFast_eq (xs : List Name) :
+    eventIdsFast xs = (List.range (nub xs).length).map
+      (fun n => ((nub xs).getD n "", BitVec.ofNat 64 n)) := by
+  rw [eventIdsFast, (eventFold_eq xs).2]
+  apply List.ext_getElem
+  · simp
+  · intro i hi _
+    simp only [List.length_map, List.length_zipIdx] at hi
+    simp [List.getD_eq_getElem?_getD, List.getElem?_eq_getElem hi]
+
+def compileToCrepFast (code : List (Name × Pan.Function)) : List (Name × Crep.Function) :=
+  let events := code.foldr (fun item rest => expIdsAcc item.2.body rest) []
+  code.map (compileFunction (code.map (fun item => (item.1, item.2.params))) (eventIdsFast events))
+
+@[csimp] theorem compileToCrep_eq_fast : compileToCrep = compileToCrepFast := by
+  funext code
+  simp only [compileToCrep, compileToCrepFast, eventIdsFast_eq, expIdsAcc_eq]
+
+#assert_std_axioms expIds_eq_fast eventIdsFast_eq compileToCrep_eq_fast
 
 end PanZk.Pancake.Compile

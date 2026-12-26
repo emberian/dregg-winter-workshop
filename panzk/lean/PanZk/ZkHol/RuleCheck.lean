@@ -69,24 +69,27 @@ def R_AXIOM : Nat := 10
 section
 variable (ar : List Node)
 
-/-- The parts `(l, r, α)` of an equation row `l = r` at type `α`, read through the views. -/
-def eqParts (c : Nat) : Option (Nat × Nat × Nat) :=
-  match viewAt ar c with
+private def eqPartsWith (view : Nat → View) (c : Nat) : Option (Nat × Nat × Nat) :=
+  match view c with
   | .app c1 r tb =>
-    match viewAt ar c1 with
+    match view c1 with
     | .app e l a1 =>
-      match viewAt ar e with
+      match view e with
       | .const n eqTy =>
-        match viewAt ar a1, viewAt ar eqTy with
+        match view a1, view eqTy with
         | .tyop2 n1 α b, .tyop2 n2 α' a1' =>
           if n = NAME_EQ ∧ n1 = NAME_ARROW ∧ n2 = NAME_ARROW ∧ α' = α ∧ a1' = a1 ∧
-              viewAt ar b = .tyop0 NAME_BOOL ∧ viewAt ar tb = .tyop0 NAME_BOOL then
+              view b = .tyop0 NAME_BOOL ∧ view tb = .tyop0 NAME_BOOL then
             some (l, r, α)
           else none
         | _, _ => none
       | _ => none
     | _ => none
   | _ => none
+
+/-- The parts `(l, r, α)` of an equation row `l = r` at type `α`, read through the views. -/
+def eqParts (c : Nat) : Option (Nat × Nat × Nat) :=
+  specializeRow% eqPartsWith (viewAt ar) c
 
 end
 
@@ -107,84 +110,90 @@ def obN (p kind src env cut : Nat) : Bool :=
   | some q => q.kind == kind && q.src == src && q.env == env && q.cut == cut
   | none => false
 
-/-- The rule-specific check of step `s` at index `k`. -/
-def ruleOk (k : Nat) (s : Step) : Bool :=
-  let ar := D.w.ar
-  let S0 := stepAt D s.p0
-  let S1 := stepAt D s.p1
+private def ruleWith (view : Nat → View) (parts : Nat → Option (Nat × Nat × Nat))
+    (step : Nat → Step) (result : Nat → Nat → Nat → Nat → Nat → Nat → Bool)
+    (key : Nat → Nat → Nat → Nat → Nat → Bool) (ax : Nat → Option (Nat × Nat))
+    (k : Nat) (s : Step) : Bool :=
+  let S0 := step s.p0
+  let S1 := step s.p1
   match s.rule with
   | 0 =>
-    match eqParts ar s.concl with
+    match parts s.concl with
     | some (l, r, _) => l == r
     | none => false
   | 1 =>
     decide (s.p0 < k) && decide (s.p1 < k) &&
-      match eqParts ar S0.concl, eqParts ar S1.concl, eqParts ar s.concl with
+      match parts S0.concl, parts S1.concl, parts s.concl with
       | some (l, m, α), some (m', r, α'), some (l', r', α'') =>
         m == m' && α == α' && l' == l && r' == r && α'' == α &&
-          obN D s.o1 8 S0.hyps s.hyps 0 && obN D s.o2 8 S1.hyps s.hyps 0
+          key s.o1 8 S0.hyps s.hyps 0 && key s.o2 8 S1.hyps s.hyps 0
       | _, _, _ => false
   | 2 =>
     decide (s.p0 < k) && decide (s.p1 < k) &&
-      match eqParts ar S0.concl, eqParts ar S1.concl, eqParts ar s.concl with
+      match parts S0.concl, parts S1.concl, parts s.concl with
       | some (f, g, φ), some (x, y, a'), some (L, R, b') =>
-        match viewAt ar φ with
+        match view φ with
         | .tyop2 n a b =>
-          n == NAME_ARROW && a' == a && b' == b && viewAt ar L == .app f x b &&
-            viewAt ar R == .app g y b &&
-            obN D s.o1 8 S0.hyps s.hyps 0 && obN D s.o2 8 S1.hyps s.hyps 0
+          n == NAME_ARROW && a' == a && b' == b && view L == .app f x b &&
+            view R == .app g y b &&
+            key s.o1 8 S0.hyps s.hyps 0 && key s.o2 8 S1.hyps s.hyps 0
         | _ => false
       | _, _, _ => false
   | 3 =>
     decide (s.p0 < k) &&
-      match viewAt ar s.aux, eqParts ar S0.concl, eqParts ar s.concl with
+      match view s.aux, parts S0.concl, parts s.concl with
       | .fvar _vn vty, some (l, r, α), some (L, R, β) =>
-        match viewAt ar L, viewAt ar R with
+        match view L, view R with
         | .abs t1 bl β1, .abs t2 br β2 =>
-          viewAt ar β == .tyop2 NAME_ARROW vty α && t1 == vty && t2 == vty && β1 == β &&
-            β2 == β && obD D s.o1 1 l s.aux 0 bl && obD D s.o2 1 r s.aux 0 br &&
-            obN D s.o3 9 S0.hyps s.aux 0 && obN D s.o4 8 S0.hyps s.hyps 0
+          view β == .tyop2 NAME_ARROW vty α && t1 == vty && t2 == vty && β1 == β &&
+            β2 == β && result s.o1 1 l s.aux 0 bl && result s.o2 1 r s.aux 0 br &&
+            key s.o3 9 S0.hyps s.aux 0 && key s.o4 8 S0.hyps s.hyps 0
         | _, _ => false
       | _, _, _ => false
   | 4 =>
-    match eqParts ar s.concl with
+    match parts s.concl with
     | some (L, res, cod) =>
-      match viewAt ar L with
+      match view L with
       | .app ab arg cod' =>
-        match viewAt ar ab with
+        match view ab with
         | .abs bty body φ =>
-          cod' == cod && viewAt ar φ == .tyop2 NAME_ARROW bty cod &&
-            obD D s.o1 0 body arg 0 res
+          cod' == cod && view φ == .tyop2 NAME_ARROW bty cod &&
+            result s.o1 0 body arg 0 res
         | _ => false
       | _ => false
     | none => false
-  | 5 => obN D s.o1 7 s.hyps s.concl 0
+  | 5 => key s.o1 7 s.hyps s.concl 0
   | 6 =>
     decide (s.p0 < k) && decide (s.p1 < k) &&
-      match eqParts ar S0.concl with
+      match parts S0.concl with
       | some (l, r, α) =>
-        viewAt ar α == .tyop0 NAME_BOOL && l == S1.concl && r == s.concl &&
-          obN D s.o1 8 S0.hyps s.hyps 0 && obN D s.o2 8 S1.hyps s.hyps 0
+        view α == .tyop0 NAME_BOOL && l == S1.concl && r == s.concl &&
+          key s.o1 8 S0.hyps s.hyps 0 && key s.o2 8 S1.hyps s.hyps 0
       | none => false
   | 7 =>
     decide (s.p0 < k) && decide (s.p1 < k) &&
-      match eqParts ar s.concl with
+      match parts s.concl with
       | some (t, u, β) =>
-        t == S0.concl && u == S1.concl && viewAt ar β == .tyop0 NAME_BOOL &&
-          obN D s.o1 8 S0.hyps s.hyps (S1.concl + 1) &&
-          obN D s.o2 8 S1.hyps s.hyps (S0.concl + 1)
+        t == S0.concl && u == S1.concl && view β == .tyop0 NAME_BOOL &&
+          key s.o1 8 S0.hyps s.hyps (S1.concl + 1) &&
+          key s.o2 8 S1.hyps s.hyps (S0.concl + 1)
       | none => false
   | 8 =>
-    decide (s.p0 < k) && obD D s.o1 6 S0.concl s.aux 0 s.concl &&
-      obD D s.o2 10 S0.hyps s.aux 0 s.hyps
+    decide (s.p0 < k) && result s.o1 6 S0.concl s.aux 0 s.concl &&
+      result s.o2 10 S0.hyps s.aux 0 s.hyps
   | 9 =>
-    decide (s.p0 < k) && obD D s.o1 5 S0.concl s.aux 0 s.concl &&
-      obD D s.o2 10 S0.hyps s.aux 1 s.hyps
+    decide (s.p0 < k) && result s.o1 5 S0.concl s.aux 0 s.concl &&
+      result s.o2 10 S0.hyps s.aux 1 s.hyps
   | 10 =>
-    match D.axs[s.aux]? with
-    | some (ah, ac) => ac == s.concl && obN D s.o1 8 ah s.hyps 0
+    match ax s.aux with
+    | some (ah, ac) => ac == s.concl && key s.o1 8 ah s.hyps 0
     | none => false
   | _ => false
+
+/-- The rule-specific check of step `s` at index `k`. -/
+def ruleOk (k : Nat) (s : Step) : Bool :=
+  specializeRow% ruleWith (viewAt D.w.ar) (eqParts D.w.ar) (stepAt D) (obD D) (obN D)
+    (fun i => D.axs[i]?) k s
 
 /-- Step `s` at index `k`: its conclusion is a closed boolean term row, its hypotheses a list
 row, and its rule check passes. -/
@@ -192,12 +201,108 @@ def stepOk (k : Nat) (s : Step) : Bool :=
   (viewAt D.w.ar s.concl).isTm && viewAt D.w.ar (tyAt D.w.ar s.concl) == .tyop0 NAME_BOOL &&
     rngAt D.w.ar s.concl == 0 && (viewAt D.w.ar s.hyps).isList && ruleOk D k s
 
+/-- Immutable row storage for an entire check or a succession of batches. -/
+structure IndexedDag where
+  ar : Array Node
+  memo : Array MRow
+  axs : Array (Nat × Nat)
+  steps : Array Step
+
+def indexDag : IndexedDag :=
+  ⟨D.w.ar.toArray, D.w.memo.toArray, D.axs.toArray, D.steps.toArray⟩
+
+namespace IndexedDag
+
+def step (d : IndexedDag) (k : Nat) : Step :=
+  d.steps[k]?.getD ⟨0, 0, 0, 0, 0, 0, 0, 0, 0, 0⟩
+
+def hasResult (d : IndexedDag) (p kind src env cut dst : Nat) : Bool :=
+  match d.memo[p]? with
+  | some q => q.kind == kind && q.src == src && q.env == env && q.cut == cut && q.dst == dst
+  | none => false
+
+def hasKey (d : IndexedDag) (p kind src env cut : Nat) : Bool :=
+  match d.memo[p]? with
+  | some q => q.kind == kind && q.src == src && q.env == env && q.cut == cut
+  | none => false
+
+def rule (d : IndexedDag) :=
+  ruleWith (arrayView d.ar) (eqPartsWith (arrayView d.ar)) d.step d.hasResult d.hasKey
+    (fun i => d.axs[i]?)
+
+def valid (d : IndexedDag) (k : Nat) (s : Step) : Bool :=
+  (arrayView d.ar s.concl).isTm && arrayView d.ar (arrayTy d.ar s.concl) == .tyop0 NAME_BOOL &&
+    arrayRng d.ar s.concl == 0 && (arrayView d.ar s.hyps).isList && d.rule k s
+
+def atRow (d : IndexedDag) (k : Nat) :=
+  match d.steps[k]? with
+  | some s => d.valid k s
+  | none => false
+
+theorem rule_eq : (indexDag D).rule = ruleOk D := by
+  have hs : (indexDag D).step = stepAt D := by
+    funext k
+    simp [step, indexDag, stepAt]
+  have hd : (indexDag D).hasResult = obD D := by
+    funext p k s e c t
+    simp [hasResult, indexDag, obD]
+  have hn : (indexDag D).hasKey = obN D := by
+    funext p k s e c
+    simp [hasKey, indexDag, obN]
+  rw [rule, hs, hd, hn]
+  simp only [indexDag, arrayView_eq, List.getElem?_toArray]
+  rfl
+
+theorem valid_eq : (indexDag D).valid = stepOk D := by
+  funext k s
+  rw [valid, rule_eq]
+  simp only [indexDag, arrayView_eq, arrayRng_eq, arrayTy_eq, stepOk]
+
+theorem atRow_eq (k : Nat) : (indexDag D).atRow k =
+    match D.steps[k]? with
+    | some s => stepOk D k s
+    | none => false := by
+  simp only [atRow, valid_eq]
+  simp only [indexDag, List.getElem?_toArray]
+
+end IndexedDag
+
+def checkSteps : Bool :=
+  (List.range D.steps.length).all fun k =>
+    match D.steps[k]? with
+    | some s => stepOk D k s
+    | none => false
+
+def IndexedDag.checkAll (d : IndexedDag) : Bool :=
+  (List.range d.steps.size).all d.atRow
+
+def checkStepsFast : Bool := (indexDag D).checkAll
+
+@[csimp] theorem checkSteps_eq_fast : checkSteps = checkStepsFast := by
+  funext D
+  have h : (indexDag D).steps.size = D.steps.length := List.size_toArray
+  unfold checkStepsFast IndexedDag.checkAll
+  simp only [h, checkSteps, show (indexDag D).atRow = _ from funext (IndexedDag.atRow_eq D)]
+
 /-- The whole checker: the witness is well formed and every step checks. -/
 def checkDag : Bool :=
   baseOk D.w && (List.range D.steps.length).all fun k =>
     match D.steps[k]? with
     | some s => stepOk D k s
     | none => false
+
+def checkDagFast : Bool :=
+  let ar := D.w.ar.toArray
+  let rows := D.w.memo.toArray
+  baseOkRows D.w ar rows &&
+    IndexedDag.checkAll ⟨ar, rows, D.axs.toArray, D.steps.toArray⟩
+
+@[csimp] theorem checkDag_eq_fast : checkDag = checkDagFast := by
+  funext D
+  change (baseOk D.w && checkSteps D) = (baseOkFast D.w && checkStepsFast D)
+  rw [baseOk_eq_fast, checkSteps_eq_fast]
+
+#assert_std_axioms IndexedDag.rule_eq IndexedDag.atRow_eq checkSteps_eq_fast checkDag_eq_fast
 
 /-- The DAG is accepted and one of its steps is the public sequent `(hyps, concl)`. -/
 def exports (hyps concl : Nat) : Bool :=

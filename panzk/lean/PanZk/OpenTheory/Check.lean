@@ -1,3 +1,5 @@
+import Dsig.Tactics.StdAxioms
+import Std.Data.HashSet.Lemmas
 import Std.Data.HashMap.Basic
 import Std.Data.HashSet.Basic
 
@@ -717,6 +719,104 @@ def normalizeHyps (xs : List Term) : List Term :=
 def unionHyps (xs ys : List Term) : List Term :=
   xs.foldl (fun acc x => insertHyp x acc) ys
 
+/-- Check adjacent ids once. A theorem is public data, so a caller can
+also supply hypotheses that have not yet been normalized. -/
+private def strictIds : List Term → Bool
+  | [] | [_] => true
+  | x :: y :: ys => decide (x.id < y.id) && strictIds (y :: ys)
+
+private theorem strictIds_pairwise (xs : List Term) (h : strictIds xs) :
+    xs.Pairwise (fun x y => x.id < y.id) := by
+  induction xs with
+  | nil => exact .nil
+  | cons x xs ih =>
+    cases xs with
+    | nil => simp
+    | cons y ys =>
+      simp only [strictIds, Bool.and_eq_true, decide_eq_true_eq] at h
+      have ht := ih h.2
+      refine .cons (fun z hz => ?_) ht
+      rcases List.mem_cons.mp hz with rfl | hz
+      · exact h.1
+      · exact Nat.lt_trans h.1 ((List.pairwise_cons.mp ht).1 z hz)
+
+private theorem unionHyps_cons (xs : List Term) (y : Term) (ys : List Term)
+    (lt : ∀ x ∈ xs, y.id < x.id) :
+    unionHyps xs (y :: ys) = y :: unionHyps xs ys := by
+  induction xs generalizing ys with
+  | nil => rfl
+  | cons x xs ih =>
+    have h := lt x List.mem_cons_self
+    simp only [unionHyps, List.foldl_cons, insertHyp, beq_eq_false_iff_ne.mpr (Nat.ne_of_gt h),
+      Bool.false_eq_true, Nat.not_lt_of_ge (Nat.le_of_lt h), ↓reduceIte]
+    exact ih _ (fun z hz => lt z (List.mem_cons_of_mem _ hz))
+
+/-- Merge a strictly increasing left input into the right one. At equal
+ids keep the right term, even if its other fields differ. -/
+private def mergeHyps : List Term → List Term → List Term → List Term
+  | [], ys, acc => acc.reverse ++ ys
+  | xs, [], acc => acc.reverse ++ xs
+  | x :: xs, y :: ys, acc =>
+    if x.id < y.id then mergeHyps xs (y :: ys) (x :: acc)
+    else if x.id = y.id then mergeHyps xs ys (y :: acc)
+    else mergeHyps (x :: xs) ys (y :: acc)
+termination_by xs ys _ => xs.length + ys.length
+
+private theorem mergeHyps_eq (xs ys acc : List Term)
+    (h : xs.Pairwise (fun x y => x.id < y.id)) :
+    mergeHyps xs ys acc = acc.reverse ++ unionHyps xs ys := by
+  induction xs, ys, acc using mergeHyps.induct with
+  | case1 => simp [mergeHyps, unionHyps]
+  | case2 xs acc hne =>
+    have : unionHyps xs [] = xs := by
+      clear acc hne
+      induction xs with
+      | nil => rfl
+      | cons x xs ih =>
+        obtain ⟨lt, ht⟩ := List.pairwise_cons.mp h
+        change unionHyps xs [x] = _
+        rw [unionHyps_cons xs x [] lt, ih ht]
+    simp [mergeHyps, this]
+  | case3 x xs y ys acc lt ih =>
+    obtain ⟨hx, ht⟩ := List.pairwise_cons.mp h
+    rw [mergeHyps, ite_eq_left lt, ih ht]
+    change _ = _ ++ unionHyps xs (insertHyp x (y :: ys))
+    rw [insertHyp, ite_eq_right (by simpa using Nat.ne_of_lt lt), ite_eq_left lt, unionHyps_cons xs x _ hx]
+    simp
+  | case4 x xs y ys acc nlt eq ih =>
+    obtain ⟨hx, ht⟩ := List.pairwise_cons.mp h
+    rw [mergeHyps, ite_eq_right nlt, ite_eq_left eq, ih ht]
+    change _ = _ ++ unionHyps xs (insertHyp x (y :: ys))
+    rw [insertHyp, ite_eq_left (beq_iff_eq.mpr eq), unionHyps_cons xs y _ (eq ▸ hx)]
+    simp
+  | case5 x xs y ys acc nlt ne ih =>
+    have lt : y.id < x.id := by omega
+    have hy : ∀ z ∈ x :: xs, y.id < z.id := by
+      intro z hz
+      rcases List.mem_cons.mp hz with rfl | hz
+      · exact lt
+      · exact Nat.lt_trans lt ((List.pairwise_cons.mp h).1 z hz)
+    rw [mergeHyps, ite_eq_right nlt, ite_eq_right ne, ih h, unionHyps_cons _ _ _ hy]
+    simp
+
+def unionHypsFast (xs ys : List Term) : List Term :=
+  if strictIds xs then mergeHyps xs ys [] else xs.foldl (fun acc x => insertHyp x acc) ys
+
+def normalizeHypsFast (xs : List Term) : List Term := unionHypsFast xs []
+
+@[csimp] theorem unionHyps_eq_fast : unionHyps = unionHypsFast := by
+  funext xs ys
+  unfold unionHypsFast
+  split
+  · next h => simp [mergeHyps_eq _ _ _ (strictIds_pairwise xs h)]
+  · rfl
+
+@[csimp] theorem normalizeHyps_eq_fast : normalizeHyps = normalizeHypsFast := by
+  funext xs
+  exact congrFun (congrFun unionHyps_eq_fast xs) []
+
+#assert_std_axioms unionHyps_eq_fast normalizeHyps_eq_fast
+
 def diffHyps (xs ys : List Term) : List Term :=
   xs.filter fun x => !ys.any fun y => x.id == y.id
 
@@ -730,6 +830,58 @@ def sortUnique (msg : String) (xs : List Term) : M (List Term) := do
       throw msg
     acc := insertHyp x acc
   return acc
+
+private def uniqueLoop (msg : String) (xs acc : List Term) : M (List Term) :=
+  forIn xs acc fun x ys => do
+    if ys.any (fun y => y.id == x.id) then throw msg
+    pure (.yield (insertHyp x ys))
+
+private theorem uniqueLoop_sorted (msg : String) (xs acc : List Term)
+    (h : xs.Pairwise (fun x y => x.id < y.id))
+    (lt : ∀ x ∈ xs, ∀ y ∈ acc, y.id < x.id) :
+    uniqueLoop msg xs acc = pure (unionHyps xs acc) := by
+  induction xs generalizing acc with
+  | nil => rfl
+  | cons x xs ih =>
+    obtain ⟨hx, ht⟩ := List.pairwise_cons.mp h
+    have miss : ¬ (acc.any fun y => y.id == x.id) = true := by
+      rw [List.any_eq_true]
+      rintro ⟨y, hy, he⟩
+      exact Nat.ne_of_lt (lt x List.mem_cons_self y hy) (beq_iff_eq.mp he)
+    rw [uniqueLoop, List.forIn_cons]
+    simp only [ite_eq_right miss, pure_bind]
+    apply ih _ ht
+    intro z hz y hy
+    have sub : ∀ ys : List Term, y ∈ insertHyp x ys → y = x ∨ y ∈ ys := by
+      intro ys
+      induction ys with
+      | nil => simp [insertHyp]
+      | cons a ys ih =>
+        rw [insertHyp]
+        split
+        · exact Or.inr
+        · split <;> simp only [List.mem_cons] <;> grind
+    rcases sub acc hy with rfl | hy
+    · exact hx z hz
+    · exact lt z (List.mem_cons_of_mem _ hz) y hy
+
+def sortUniqueFast (msg : String) (xs : List Term) : M (List Term) :=
+  if strictIds xs then pure xs else uniqueLoop msg xs []
+
+@[csimp] theorem sortUnique_eq_fast : sortUnique = sortUniqueFast := by
+  funext msg xs
+  unfold sortUniqueFast
+  split
+  · next h =>
+    have hi : unionHyps xs [] = xs := by
+      rw [unionHyps_eq_fast, unionHypsFast, ite_eq_left h]
+      cases xs <;> simp [mergeHyps]
+    have he := uniqueLoop_sorted msg xs [] (strictIds_pairwise xs h) (by simp)
+    rw [hi] at he
+    simpa [uniqueLoop, sortUnique] using he
+  · simp [sortUnique, uniqueLoop]
+
+#assert_std_axioms sortUnique_eq_fast
 
 def axEq (a b : Ax) : Bool :=
   a.concl.id == b.concl.id && sameHyps a.hyps b.hyps
@@ -759,6 +911,89 @@ def defEq : DefTag → DefTag → Bool
 once, the first copy: two copies of a type definition may differ in the
 existence theorem they carry, and either one is a valid record. -/
 def mergeDefs (a b : List DefTag) : List DefTag := mergeBy defEq a b
+
+/-- The recorded dependency lists retain their first representatives.
+The set indexes keys only, so we never have to enumerate it. -/
+private def mergeKeys {α κ : Type} [BEq κ] [Hashable κ] (key : α → κ) :
+    List α → HashSet κ → List α → List α
+  | [], _, rev => rev.reverse
+  | x :: xs, seen, rev =>
+    if seen.contains (key x) then mergeKeys key xs seen rev
+    else mergeKeys key xs (seen.insert (key x)) (x :: rev)
+
+private theorem mergeKeys_eq {α κ : Type} [BEq κ] [Hashable κ] [LawfulBEq κ]
+    (key : α → κ) (eq : α → α → Bool) (he : ∀ x y, eq x y = (key x == key y))
+    (xs : List α) (seen : HashSet κ) (rev : List α)
+    (hs : ∀ x, seen.contains (key x) = rev.reverse.any (eq x)) :
+    mergeKeys key xs seen rev =
+      xs.foldl (fun acc x => if acc.any (eq x) then acc else acc ++ [x]) rev.reverse := by
+  induction xs generalizing seen rev with
+  | nil => rfl
+  | cons x xs ih =>
+    rw [mergeKeys, List.foldl_cons, hs]
+    split
+    · exact ih _ _ hs
+    · rw [ih, List.reverse_cons]
+      intro y
+      simp [hs, he, Bool.or_comm, BEq.comm]
+
+private def mergeByKey {α κ : Type} [BEq κ] [Hashable κ] (key : α → κ)
+    (eq : α → α → Bool) (a b : List α) :=
+  if a.isEmpty then b
+  else if b.isEmpty || allEq eq b a then a
+  else mergeKeys key b (.ofList (a.map key)) a.reverse
+
+private theorem mergeByKey_eq {α κ : Type} [BEq κ] [Hashable κ] [LawfulBEq κ]
+    (key : α → κ) (eq : α → α → Bool) (he : ∀ x y, eq x y = (key x == key y))
+    (a b : List α) : mergeByKey key eq a b = mergeBy eq a b := by
+  cases b with
+  | nil => simp [mergeByKey, mergeBy]
+  | cons x xs =>
+    have hs : ∀ x, (HashSet.ofList (a.map key)).contains (key x) = a.reverse.reverse.any (eq x) := by
+      intro y
+      rw [Bool.eq_iff_iff]
+      simp only [HashSet.contains_ofList, List.contains_iff_mem, List.mem_map,
+        List.reverse_reverse, List.any_eq_true, he, beq_iff_eq]
+      exact exists_congr fun _ => and_congr_right fun _ => eq_comm
+    simp [mergeByKey, mergeBy, mergeKeys_eq key eq he _ _ _ hs]
+
+private def axKey (a : Ax) := (a.concl.id, a.hyps.map Term.id)
+
+private theorem sameHyps_ids (xs ys : List Term) :
+    sameHyps xs ys = (xs.map Term.id == ys.map Term.id) := by
+  induction xs generalizing ys with
+  | nil => cases ys <;> simp [sameHyps]
+  | cons x xs ih =>
+    cases ys with
+    | nil => simp [sameHyps]
+    | cons y ys =>
+      specialize ih ys
+      rw [Bool.eq_iff_iff] at ih ⊢
+      simp [sameHyps] at ih ⊢
+      grind
+
+private def defKey : DefTag → Nat × OTName × Option (OTName × OTName × List String)
+  | .cdef n r => (r.id, n, none)
+  | .tdef n a r vs p _ _ _ => (p.id, n, some (a, r, vs))
+
+def mergeAxsFast := mergeByKey axKey axEq
+def mergeDefsFast := mergeByKey defKey defEq
+
+@[csimp] theorem mergeAxs_eq_fast : mergeAxs = mergeAxsFast := by
+  funext a b
+  exact (mergeByKey_eq axKey axEq (by
+    intro x y
+    rw [Bool.eq_iff_iff]
+    simp [axEq, axKey, sameHyps_ids]) a b).symm
+
+@[csimp] theorem mergeDefs_eq_fast : mergeDefs = mergeDefsFast := by
+  funext a b
+  exact (mergeByKey_eq defKey defEq (by
+    intro x y
+    rw [Bool.eq_iff_iff]
+    cases x <;> cases y <;> simp [defEq, defKey, and_assoc]) a b).symm
+
+#assert_std_axioms mergeAxs_eq_fast mergeDefs_eq_fast
 
 def hypsBool (b : HolType) : List Term → Bool
   | [] => true
@@ -834,6 +1069,26 @@ def isSameVar (tm : Term) (name : OTName) (ty : HolType) : Bool :=
   | .fvar n tty => n == name && tty.id == ty.id
   | _ => false
 
+/-- Keep the loop used in the store-invariant proofs. Lean's List.mapM
+implements the same left-to-right effects with cons and one reverse. -/
+private def collectList {α β : Type} (xs : List α) (f : α → M β) (acc : List β) : M (List β) :=
+  forIn xs acc fun x ys => do pure (.yield (ys ++ [← f x]))
+
+private def collectListFast {α β : Type} (xs : List α) (f : α → M β) (acc : List β) : M (List β) :=
+  (acc ++ ·) <$> xs.mapM f
+
+@[csimp] private theorem collectList_eq_fast : @collectList = @collectListFast := by
+  funext α β xs f acc
+  unfold collectListFast
+  induction xs generalizing acc with
+  | nil => simp [collectList]
+  | cons x xs ih =>
+    rw [collectList, List.forIn_cons]
+    simp only [bind_assoc, pure_bind, ← collectList.eq_def xs f, ih, List.mapM_cons]
+    simp [map_bind]
+
+#assert_std_axioms collectList_eq_fast
+
 /-- The term map is keyed by the variable's type *after* type substitution.
 The pairs themselves record the types written in the article. An identity
 pair does not erase an earlier replacement; the last non-identity pair wins.
@@ -859,9 +1114,7 @@ def ruleSubst (tyPairs : List (String × HolType))
       throw "subst: replacement has the wrong type"
     else
       smap := smap.insert ⟨vname, vty.id⟩ tm
-  let mut hyps : List Term := []
-  for h in th.hyps do
-    hyps := hyps ++ [← substTm sigma' smap h]
+  let hyps ← collectList th.hyps (substTm sigma' smap) []
   let concl ← substTm sigma' smap th.concl
   mkThm hyps concl th.axioms th.defs
 
@@ -925,9 +1178,7 @@ def ruleDefineTypeOp (name absN repN : OTName) (tyvars : List String) (th : Thm)
   if cod.id != (← mkBool).id then throw "defineTypeOp: predicate is not a predicate"
   if witness.typeOf.id != rTy.id then throw "defineTypeOp: witness has the wrong type"
   let prov : TyProv := .def p tyvars
-  let mut args : List HolType := []
-  for v in tyvars do
-    args := args ++ [← mkTyVar v]
+  let args ← collectList tyvars (mkTyVar) []
   let aTy ← internTy (.op name prov args)
   let absTy ← mkArrow rTy aTy
   let repTy ← mkArrow aTy rTy
@@ -972,6 +1223,60 @@ def ruleDefineTypeOpLegacy (name absN repN : OTName) (tyvars : List String) (th 
   let repAbs ← ruleSym (← ruleEqMp th2b th0b)
   return { td with absRep, repAbs }
 
+private abbrev DefBatch := HashMap TmVarKey Term × List ((OTName × HolType) × Term) ×
+    List Thm × List (OTName × CProv)
+
+private def DefBatch.flipLists (b : DefBatch) : DefBatch :=
+  (b.1, b.2.1.reverse, b.2.2.1.reverse, b.2.2.2.reverse)
+
+private def recordDef {α : Type} (rev : Bool) (x : α) (xs : List α) :=
+  if rev then x :: xs else xs ++ [x]
+
+private def defineBatch (rev : Bool) (nvs : List (OTName × OTName × HolType))
+    (init : DefBatch) : M DefBatch :=
+  forIn nvs init fun (name, vname, vty) (vm, smap, defThms, consts) => do
+    let key : TmVarKey := ⟨vname, vty.id⟩
+    match vm.get? key with
+    | none =>
+      throw "defineConstList: variable is not an assumption"
+      pure (.yield (vm, smap, defThms, consts))
+    | some rhs =>
+      let (prov, dth, _) ← ruleDefineConst name rhs
+      let tm ← internTm (.const name prov vty)
+      pure (.yield (vm.erase key, recordDef rev ((vname, vty), tm) smap,
+        recordDef rev dth defThms, recordDef rev (name, prov) consts))
+
+private def defineBatchSpec := defineBatch false
+
+private def defineBatchFast (xs : List (OTName × OTName × HolType)) (b : DefBatch) :=
+  DefBatch.flipLists <$> defineBatch true xs (DefBatch.flipLists b)
+
+@[csimp] private theorem defineBatch_eq_fast : defineBatchSpec = defineBatchFast := by
+  funext xs b
+  unfold defineBatchSpec defineBatchFast
+  induction xs generalizing b with
+  | nil => simp [defineBatch, DefBatch.flipLists]
+  | cons x xs ih =>
+    obtain ⟨name, vname, vty⟩ := x
+    obtain ⟨vm, smap, ds, cs⟩ := b
+    rw [defineBatch, defineBatch, List.forIn_cons, List.forIn_cons]
+    simp only [DefBatch.flipLists]
+    cases h : vm.get? ⟨vname, vty.id⟩ with
+    | none => rfl
+    | some rhs =>
+      simp only [bind_assoc, pure_bind, map_bind]
+      congr 1
+      funext a
+      congr 1
+      funext t
+      have hstep := ih (vm.erase ⟨vname, vty.id⟩, smap ++ [((vname, vty), t)],
+        ds ++ [a.2.1], cs ++ [(name, a.1)])
+      simp only [DefBatch.flipLists, List.reverse_append, List.reverse_singleton,
+        List.singleton_append] at hstep
+      exact hstep
+
+#assert_std_axioms defineBatch_eq_fast
+
 def ruleDefineConstList (nvs : List (OTName × OTName × HolType)) (th : Thm) :
     M (List (OTName × CProv) × Thm) := do
   let mut vm : HashMap TmVarKey Term := {}
@@ -985,20 +1290,8 @@ def ruleDefineConstList (nvs : List (OTName × OTName × HolType)) (th : Thm) :
     | _ => throw "defineConstList: assumption is not an equation of a variable"
   if !(collectFree th.concl).all (fun k => vm.contains k) then
     throw "defineConstList: additional free variables in the conclusion"
-  let mut smap : List ((OTName × HolType) × Term) := []
-  let mut defThms : List Thm := []
-  let mut consts : List (OTName × CProv) := []
-  for (name, vname, vty) in nvs do
-    let key : TmVarKey := ⟨vname, vty.id⟩
-    match vm.get? key with
-    | none => throw "defineConstList: variable is not an assumption"
-    | some rhs =>
-      vm := vm.erase key
-      let (prov, dth, _) ← ruleDefineConst name rhs
-      consts := consts ++ [(name, prov)]
-      smap := smap ++ [((vname, vty), ← internTm (.const name prov vty))]
-      defThms := defThms ++ [dth]
-  if !vm.isEmpty then throw "defineConstList: additional assumptions"
+  let (remaining, smap, defThms, consts) ← defineBatchSpec nvs (vm, [], [], [])
+  if !remaining.isEmpty then throw "defineConstList: additional assumptions"
   let mut cur ← ruleSubst [] smap th
   for dth in defThms do
     cur ← ruleProveHyp dth cur
@@ -1136,6 +1429,80 @@ def constTypeOk (name : OTName) (prov : CProv) (ty : HolType) : Bool :=
   | some pat => (tyMatch pat ty {}).isSome
   | none => true
 
+private def readConstVars (xs : List Obj) : M (List (OTName × OTName × HolType)) :=
+  forIn xs [] fun item acc => do
+    let (nv, vv) ← destPair item
+    let nm ← expectName nv
+    let (vn, vt) ← expectVar vv
+    pure (.yield (acc ++ [(nm, vn, vt)]))
+
+private def readConstVarsFast (xs : List Obj) : M (List (OTName × OTName × HolType)) :=
+  collectListFast xs (fun item => do
+    let (nv, vv) ← destPair item
+    let nm ← expectName nv
+    let (vn, vt) ← expectVar vv
+    pure (nm, vn, vt)) []
+
+@[csimp] private theorem readConstVars_eq_fast : readConstVars = readConstVarsFast := by
+  funext xs
+  simp [readConstVars, readConstVarsFast, ← collectList_eq_fast, collectList]
+
+private def readTyVars (xs : List Obj) : M (List String) :=
+  forIn xs [] fun x acc => do
+    let xn ← expectName x
+    if xn.comps.length > 1 then throw "defineTypeOp: type variable is not a global name"
+    pure (.yield (acc ++ [xn.comps.head?.getD ""]))
+
+private def readTyVarsFast (xs : List Obj) : M (List String) :=
+  collectListFast xs (fun x => do
+    let xn ← expectName x
+    if xn.comps.length > 1 then throw "defineTypeOp: type variable is not a global name"
+    pure (xn.comps.head?.getD "")) []
+
+@[csimp] private theorem readTyVars_eq_fast : readTyVars = readTyVarsFast := by
+  funext xs
+  simp [readTyVars, readTyVarsFast, ← collectList_eq_fast, collectList, apply_ite (Functor.map _)]
+
+private def readTyPairs (xs : List Obj) : M (List (String × HolType)) :=
+  forIn xs [] fun item acc => do
+    let (a, b) ← destPair item
+    let nm ← expectName a
+    let ty ← expectTy b
+    if nm.comps.length > 1 then throw "subst: type variable is not a global name"
+    pure (.yield (acc ++ [(nm.comps.head?.getD "", ty)]))
+
+private def readTyPairsFast (xs : List Obj) : M (List (String × HolType)) :=
+  collectListFast xs (fun item => do
+    let (a, b) ← destPair item
+    let nm ← expectName a
+    let ty ← expectTy b
+    if nm.comps.length > 1 then throw "subst: type variable is not a global name"
+    pure (nm.comps.head?.getD "", ty)) []
+
+@[csimp] private theorem readTyPairs_eq_fast : readTyPairs = readTyPairsFast := by
+  funext xs
+  simp [readTyPairs, readTyPairsFast, ← collectList_eq_fast, collectList, apply_ite (Functor.map _)]
+
+private def readTmPairs (xs : List Obj) : M (List ((OTName × HolType) × Term)) :=
+  forIn xs [] fun item acc => do
+    let (a, b) ← destPair item
+    let (vn, vt) ← expectVar a
+    let tm ← expectTm b
+    pure (.yield (acc ++ [((vn, vt), tm)]))
+
+private def readTmPairsFast (xs : List Obj) : M (List ((OTName × HolType) × Term)) :=
+  collectListFast xs (fun item => do
+    let (a, b) ← destPair item
+    let (vn, vt) ← expectVar a
+    let tm ← expectTm b
+    pure ((vn, vt), tm)) []
+
+@[csimp] private theorem readTmPairs_eq_fast : readTmPairs = readTmPairsFast := by
+  funext xs
+  simp [readTmPairs, readTmPairsFast, ← collectList_eq_fast, collectList]
+
+#assert_std_axioms readConstVars_eq_fast readTyVars_eq_fast readTyPairs_eq_fast readTmPairs_eq_fast
+
 def runCmd (cmd : String) : M Unit := do
   match cmd with
   | "absTerm" =>
@@ -1159,9 +1526,7 @@ def runCmd (cmd : String) : M Unit := do
   | "axiom" =>
     let c ← expectTm (← pop)
     let hs ← readList (← pop)
-    let mut ts : List Term := []
-    for h in hs do
-      ts := ts ++ [← expectTm h]
+    let ts ← collectList hs (expectTm) []
     push (.thm (← ruleAxiom ts c))
   | "betaConv" =>
     push (.thm (← ruleBeta (← expectTm (← pop))))
@@ -1197,12 +1562,7 @@ def runCmd (cmd : String) : M Unit := do
   | "defineConstList" =>
     let th ← expectThm (← pop)
     let items ← readList (← pop)
-    let mut nvs : List (OTName × OTName × HolType) := []
-    for item in items do
-      let (nv, vv) ← destPair item
-      let nm ← expectName nv
-      let (vn, vt) ← expectVar vv
-      nvs := nvs ++ [(nm, vn, vt)]
+    let nvs ← readConstVars items
     let (cs, th2) ← ruleDefineConstList nvs th
     let mut o : Obj := .nil
     for c in cs.reverse do
@@ -1215,11 +1575,7 @@ def runCmd (cmd : String) : M Unit := do
     let rep ← expectName (← pop)
     let ab ← expectName (← pop)
     let nm ← expectName (← pop)
-    let mut tyvars : List String := []
-    for x in vs do
-      let xn ← expectName x
-      if xn.comps.length > 1 then throw "defineTypeOp: type variable is not a global name"
-      tyvars := tyvars ++ [xn.comps.head?.getD ""]
+    let tyvars ← readTyVars vs
     let td ←
       if (← get).version ≥ 6 then ruleDefineTypeOp nm ab rep tyvars th
       else ruleDefineTypeOpLegacy nm ab rep tyvars th
@@ -1242,9 +1598,7 @@ def runCmd (cmd : String) : M Unit := do
   | "opType" =>
     let ls ← readList (← pop)
     let (n, prov) ← expectTyOp (← pop)
-    let mut args : List HolType := []
-    for x in ls do
-      args := args ++ [← expectTy x]
+    let args ← collectList ls (expectTy) []
     push (.ty (← internTy (.op n prov args)))
   | "pop" =>
     let _ ← pop
@@ -1273,19 +1627,8 @@ def runCmd (cmd : String) : M Unit := do
   | "subst" =>
     let th ← expectThm (← pop)
     let (tyL, tmL) ← destPair (← pop)
-    let mut tyPairs : List (String × HolType) := []
-    for item in ← readList tyL do
-      let (a, b) ← destPair item
-      let nm ← expectName a
-      let ty ← expectTy b
-      if nm.comps.length > 1 then throw "subst: type variable is not a global name"
-      tyPairs := tyPairs ++ [(nm.comps.head?.getD "", ty)]
-    let mut tmPairs : List ((OTName × HolType) × Term) := []
-    for item in ← readList tmL do
-      let (a, b) ← destPair item
-      let (vn, vt) ← expectVar a
-      let tm ← expectTm b
-      tmPairs := tmPairs ++ [((vn, vt), tm)]
+    let tyPairs ← readTyPairs (← readList tyL)
+    let tmPairs ← readTmPairs (← readList tmL)
     push (.thm (← ruleSubst tyPairs tmPairs th))
   | "sym" =>
     if (← get).version < 6 then throw "sym is not supported in this article version"
@@ -1294,9 +1637,7 @@ def runCmd (cmd : String) : M Unit := do
     let c ← expectTm (← pop)
     let hs ← readList (← pop)
     let p ← expectThm (← pop)
-    let mut ts : List Term := []
-    for h in hs do
-      ts := ts ++ [← expectTm h]
+    let ts ← collectList hs (expectTm) []
     let declared ← sortUnique "thm: alpha-equivalent hypotheses in sequent" ts
     if !sameHyps declared p.hyps || c.id != p.concl.id then
       throw "thm: sequent is not alpha-equivalent to the theorem"

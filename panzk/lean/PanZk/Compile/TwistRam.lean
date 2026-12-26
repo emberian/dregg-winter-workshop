@@ -1255,6 +1255,107 @@ def trT : FStmt → Nat → Nat → Nat → PureStmt (nPortsT nv E + m)
     .seq (ssetT nv E m enLoop (pvT nv E m enSlot))
       (trTLoop nv E m c (fun es l o => trT b es l o) b.ramEvents enLoop (lv + 1) n off)
 
+/-- The same expression traversal as for cell loads, writing event ports
+instead of scratch temporaries. -/
+private def trTEAcc (enSlot : Nat) (write : Bool) :=
+  lowerExpAcc (pvT nv E m) (fun k => pvT nv E m (evBase nv k + 3)) fun k addr out =>
+    if write then
+      let i := evBase nv k
+      let out := out.push (ssetT nv E m (i + 2) addr)
+      let out := out.push (ssetT nv E m i (pvT nv E m enSlot))
+      out.push (ssetT nv E m (i + 1) (cb false))
+    else out
+
+private theorem trTEAcc_eq (en : Nat) (write : Bool) (e : FExp) (o : Nat)
+    (out : Array (PureStmt (nPortsT nv E + m))) :
+    trTEAcc nv E m en write e o out =
+      (o + e.loads, trTV nv E m e o, if write then (out.toList ++ trTE nv E m en e o).toArray else out) := by
+  unfold trTEAcc
+  cases write <;> induction e generalizing o out <;>
+    simp_all [lowerExpAcc, trTV, trTE, FExp.loads, Nat.add_assoc]
+
+def trTEFast (en : Nat) (e : FExp) (o : Nat) := (trTEAcc nv E m en true e o #[]).2.2.toList
+def trTVFast (e : FExp) (o : Nat) := (trTEAcc nv E m 0 false e o #[]).2.1
+
+@[csimp] theorem trTE_eq_fast : trTE = trTEFast := by
+  funext nv E m en e o
+  simp [trTEFast, trTEAcc_eq]
+
+@[csimp] theorem trTV_eq_fast : trTV = trTVFast := by
+  funext nv E m e o
+  simp [trTVFast, trTEAcc_eq]
+
+/-- Each unrolled copy starts directly at the offset returned by its
+predecessor. Even the zero-copy case emits the final condition. -/
+private def trTLoopAcc (c : FExp)
+    (body : Nat → Nat → Nat → Nat × PureStmt (nPortsT nv E + m)) (en lv : Nat) :
+    Nat → Nat → Nat × PureStmt (nPortsT nv E + m)
+  | 0, off =>
+    let (i, x, out) := trTEAcc nv E m en true c off #[]
+    (i, pre out.toList (.ite (pvT nv E m en)
+      (ssetT nv E m (nv + 1) (flagZ (pvT nv E m (nv + 1)) x)) (nopT nv E m)))
+  | n + 1, off =>
+    let (i, x, out) := trTEAcc nv E m en true c off #[]
+    let (j, b) := body en lv i
+    let (k, rest) := trTLoopAcc c body en lv n j
+    (k, .seq (pre out.toList (ssetT nv E m en (flagNZ (pvT nv E m en) x)))
+      (.seq (.ite (pvT nv E m en)
+        (.seq (ssetT nv E m (nv + 1) (flagNZ (pvT nv E m (nv + 1)) (pvT nv E m nv)))
+          (ssetT nv E m nv (.bin .sub (pvT nv E m nv) (pvT nv E m en))))
+        (nopT nv E m)) (.seq b rest)))
+
+private theorem trTLoopAcc_eq (c : FExp) (b : FStmt) (en lv n off : Nat) :
+    trTLoopAcc nv E m c (fun e l o => (o + b.ramEvents, trT nv E m b e l o)) en lv n off =
+      (off + (n * (c.loads + b.ramEvents) + c.loads),
+        trTLoop nv E m c (trT nv E m b) b.ramEvents en lv n off) := by
+  induction n generalizing off <;>
+    simp_all [trTLoopAcc, trTLoop, trTEAcc_eq, Nat.succ_mul, Nat.add_assoc]
+  omega
+
+private def trTAcc : FStmt → Nat → Nat → Nat → Nat × PureStmt (nPortsT nv E + m)
+  | .skip, _, _, off => (off, nopT nv E m)
+  | .assign i e, en, _, off =>
+    let (j, x, out) := trTEAcc nv E m en true e off #[]
+    (j, pre out.toList (.ite (pvT nv E m en) (ssetT nv E m i x) (nopT nv E m)))
+  | .store a v, en, _, off =>
+    let (i, x, out) := trTEAcc nv E m en true a off #[]
+    let (k, y, out) := trTEAcc nv E m en true v i out
+    (k + 1, pre out.toList
+      (.seq (ssetT nv E m (evBase nv k + 2) x)
+        (.seq (ssetT nv E m (evBase nv k + 3) y)
+          (.seq (ssetT nv E m (evBase nv k) (pvT nv E m en))
+            (ssetT nv E m (evBase nv k + 1) (cb true))))))
+  | .seq a b, en, lv, off =>
+    let (i, x) := trTAcc a en lv off
+    let (j, y) := trTAcc b en lv i
+    (j, .seq x y)
+  | .ite c t e, en, lv, off =>
+    let enT := nPortsT nv E + lv
+    let enE := enT + 1
+    let (i, v, out) := trTEAcc nv E m en true c off #[]
+    let (j, x) := trTAcc t enT (lv + 2) i
+    let (k, y) := trTAcc e enE (lv + 2) j
+    (k, pre out.toList
+      (.seq (ssetT nv E m enT (flagNZ (pvT nv E m en) v))
+        (.seq (ssetT nv E m enE (flagZ (pvT nv E m en) v)) (.seq x y))))
+  | .while n c b, en, lv, off =>
+    let enLoop := nPortsT nv E + lv
+    let (i, loop) := trTLoopAcc nv E m c (fun es l o => trTAcc b es l o) enLoop (lv + 1) n off
+    (i, .seq (ssetT nv E m enLoop (pvT nv E m en)) loop)
+
+private theorem trTAcc_eq (p : FStmt) (en lv off : Nat) :
+    trTAcc nv E m p en lv off = (off + p.ramEvents, trT nv E m p en lv off) := by
+  induction p generalizing en lv off <;>
+    simp_all [trTAcc, trT, trTEAcc_eq, FStmt.ramEvents, trTLoopAcc_eq, Nat.add_assoc]
+
+def trTFast (p : FStmt) (en lv off : Nat) := (trTAcc nv E m p en lv off).2
+
+@[csimp] theorem trT_eq_fast : trT = trTFast := by
+  funext nv E m p en lv off
+  simp only [trTFast, trTAcc_eq]
+
+#assert_std_axioms trTE_eq_fast trTV_eq_fast trT_eq_fast
+
 end Lower
 
 /-! ### Semantics and correctness of `trT` -/
