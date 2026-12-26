@@ -519,6 +519,8 @@ impl SbpfStatement {
             b.push(wr as u8);
         }
         part(&mut b, &desc.encode_bytes());
+        // Tag both alternatives. Even with the same layout, a full-image
+        // statement must never be a prefix of a restricted one.
         if let Some(reads) = &vk.reads {
             b.extend(b"SBPREAD1");
             for xs in [&reads.slots, &reads.rodata] {
@@ -527,6 +529,8 @@ impl SbpfStatement {
                     b.extend(x.to_le_bytes())
                 }
             }
+        } else {
+            b.extend(b"SBPFULL1");
         }
         b
     }

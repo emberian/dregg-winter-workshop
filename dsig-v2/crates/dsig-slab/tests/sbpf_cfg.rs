@@ -294,6 +294,33 @@ fn sbpf_cfg_four_mapped_paths() {
         assert!(seen.insert(actual.lanes[1]));
         actual.lanes[1] = 64;
         assert_eq!(actual, shape);
+        // W1's final four memory records project memcpy onto two
+        // unaligned source and destination cells. Keep the chunk and
+        // public output fixed while changing a neighboring byte read.
+        let lo = value << 56;
+        let hi = value >> 8;
+        let copy: Vec<_> = [
+            [HEAP, lo, lo],
+            [HEAP + 8, hi, hi],
+            [SECOND + 16, 0, lo],
+            [SECOND + 24, 0, hi],
+        ]
+        .into_iter()
+        .flatten()
+        .flat_map(u64::to_le_bytes)
+        .collect();
+        let mut positions = w
+            .windows(copy.len())
+            .enumerate()
+            .filter(|(_, b)| *b == copy);
+        let at = positions.next().unwrap().0;
+        assert!(positions.next().is_none());
+        let mut stale = w.clone();
+        stale[at + 2 * 24 + 8] ^= 1;
+        assert_eq!(
+            k.prove(&stale, &shape, HIDE, &mut XofRng::from_os().unwrap()),
+            Err(SbpfCfgError::Memory)
+        );
         let proof = check(&k, &w, &s, &shape, HIDE);
         if i == 0 {
             for f in [
