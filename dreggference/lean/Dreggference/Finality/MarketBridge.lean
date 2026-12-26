@@ -259,7 +259,13 @@ theorem marketEvidence_evm_iff {I N : Raw → Prop} {F : Solana.MarketAccount.Fo
 /-- Big-endian 256-bit execution state root extracted from an SSZ 32-byte `Word`. -/
 def execRootNat (w : Ssz.Word) : Nat := Osaka.big w.toList
 
-/-- Install a light-client store's finalized execution state root at `(chainId, blockNum)` in `Followed`. -/
+/-- Install a light-client store's finalized execution state root at `(chainId, blockNum)` in `Followed`.
+
+**`blockNum` is the caller's.** The store has the final beacon root, its slot and the execution state root, and neither the number nor the hash of the execution block
+(`EthereumChain.State`), so nothing below ties the root to the number it is installed at: the theorems of this section hold for whichever number is given, and two receivers agree
+when they give the same one (`beacon_finalized_markets_agree`). A receiver that takes numbers from headers needs the block's hash, by an opening of the execution payload's
+`block_hash` under the final beacon root, and then `Solana.MarketAccount.AncestryEvidence` from that hash. A header that merely has the state root in it names no block: its number and
+its parent are whatever its writer put there. -/
 def followedWithBeacon (F : Solana.MarketAccount.Followed) (chainId blockNum : Nat)
     (store : EthereumChain.State) : Solana.MarketAccount.Followed :=
   { F with evm := fun c b => if c = chainId ∧ b = blockNum then some (execRootNat store.stateRoot) else F.evm c b }
