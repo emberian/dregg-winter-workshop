@@ -5,9 +5,10 @@ import Dsig.Sidecar.Bls.Receive
 /-!
 # The Ethereum update's aggregate claim, discharged by the sidecar BLS circuits
 
-`EthStep.step_sound` leaves one hypothesis: the update's aggregate claim (`EthStep.Claim`) over
-the three groups the Step publishes, the signing committee's root `r`, the participation bits and
-the signing root `m`. The sidecar lane's circuits (`Dsig.Sidecar.Bls.Accepts`) establish it:
+`EthStep.step_sound` requires an aggregate signature on a particular committee's
+participating keys. The Step publishes the signing committee's root `r`, the
+participation bits and the signing root `m`. The sidecar lane's circuits
+(`Dsig.Sidecar.Bls.Accepts`) supply the signature check:
 
 * the epoch proof's copies are the committee's 512 keys, decoded once per sync-committee period
   into a committed table of points;
@@ -22,7 +23,8 @@ Step trace with such proofs on its published words an `EthereumChain.Step bls`: 
 check is a proof. `EndoG1` (the key circuit's subgroup test gives `[r] P = O`) is discharged by
 `DsigReal.Bls12381Group.endoG1` (Mathlib's group law of `E1`), which this project does not import.
 
-`claim_of_receive` states the same claim from what the receiver checks: once per period, the 512
+`accepts_of_receive` preserves the actual committee and signature for `stepCircuit_bls`.
+`claim_of_receive` projects to the existential claim used by the cycle. Once per period, the 512
 keys and the aggregate key are public and hash to `r`, and the epoch proof holds on those keys
 (`Dsig.Sidecar.Bls.EpochReceived`, Rust `bls12381::BlsEpoch::verify`, which returns the table's
 commitment); per update, the certificate's proofs hold against that commitment with the
@@ -76,11 +78,29 @@ theorem included_table (c : Committee) (bits : Quorum.Bitmap) :
   simp [included, table, participants, Quorum.participants, Quorum.positions, List.filter_map,
     Function.comp_def]
 
+/-- Keep the received signature and the committee that supplied the epoch keys.
+The certificate must open the same committed table at the published participation bits. -/
+theorem accepts_of_receive {m : Word} {bits : Quorum.Bitmap} {c : Committee}
+    {sig : List UInt8} {T : Nat → Nat → Fp}
+    (hsig : sig.length = 96) (he : EpochReceived (keysOf c) T)
+    (hc : CertReceived T (bitList bits) m.toList sig) :
+    Accepts m.toList (participants c bits) sig := by
+  rw [← included_table]
+  refine received_accepts (table := table c bits)
+    (fun e he => by
+      obtain ⟨i, -, rfl⟩ := List.mem_map.1 he
+      simp)
+    hsig ⟨T, ?_, ?_⟩
+  · have : (table c bits).map (·.1) = keysOf c := by simp [table, keysOf]
+    rw [this]; exact he
+  · have : (table c bits).map (·.2) = bitList bits := by simp [table, bitList]
+    rw [this]; exact hc
+
 /-- **The aggregate claim from a period's epoch and an update's certificate.** If the committee
 `c` hashes to `r`, the epoch proof was received on `c`'s keys with table commitment `T`, and the
 update's certificate was received on `T` with the participation bits `bits`, the signature `sig`
-and `H = hashToG2 m dstPop`, then `Claim bls r bits m`, the hypothesis of `step_sound` and
-`stepBlocked_sound`.
+and `H = hashToG2 m dstPop`, then `Claim bls r bits m`, the aggregate claim used by
+`EthCycle.registered_step`.
 
 Who discharges each hypothesis: `hr` the receiver, by computing `c.root sha` from the period's 512
 keys and aggregate key once and comparing it with each update's Step words 34..41; `he` the epoch
@@ -93,18 +113,9 @@ theorem claim_of_receive (hE : EndoG1) {r m : Word} {bits : Quorum.Bitmap} {c : 
     {sig : List UInt8} {T : Nat → Nat → Fp}
     (hr : c.root sha = r) (hsig : sig.length = 96)
     (he : EpochReceived (keysOf c) T) (hc : CertReceived T (bitList bits) m.toList sig) :
-    Claim bls r bits m := by
-  refine ⟨c, sig, hr, ?_⟩
-  show blsVerify m.toList (participants c bits) sig = true
-  rw [← included_table]
-  refine received_blsVerify hE (table := table c bits)
-    (fun e he => by
-      obtain ⟨i, -, rfl⟩ := List.mem_map.1 he
-      simp)
-    hsig ⟨T, ?_, ?_⟩
-  · have : (table c bits).map (·.1) = keysOf c := by simp [table, keysOf]
-    rw [this]; exact he
-  · have : (table c bits).map (·.2) = bitList bits := by simp [table, bitList]
-    rw [this]; exact hc
+    Claim bls r bits m :=
+  claim_of_accepts hE hr (accepts_of_receive hsig he hc)
+
+#assert_std_axioms claim_of_accepts stepCircuit_bls accepts_of_receive claim_of_receive
 
 end Dreggference.Finality.EthBls
