@@ -42,7 +42,7 @@ use panzk_zkvm::solana_squared::operator;
 use panzk_zkvm::solana_squared::private_l3::{Hidden, Pays, PrivateLeg};
 use panzk_zkvm::solana_squared::routed_nullifiers::{spend_from_bytes, spend_to_bytes};
 use panzk_zkvm::solana_squared::shielded_amm::{
-    Buy, Op as ShieldedOp, Opening as TxOpening, Proven, Routed, SLOTS, ShieldedKey, ShieldedLeg, Spend, Swap as ShieldedSwap, View as ShieldedView, WayOut,
+    Buy, FlowBatch, Op as ShieldedOp, Opening as TxOpening, Proven, Routed, SLOTS, ShieldedKey, ShieldedLeg, Spend, Swap as ShieldedSwap, View as ShieldedView, WayOut,
 };
 use panzk_zkvm::solana_squared::step::stuck::StuckProof;
 use panzk_zkvm::solana_squared::step::child::{ChildLeg, Code, Settles};
@@ -1158,6 +1158,10 @@ pub fn write_claim_proof(w: &mut BinWriter, p: &Proof) -> Result<(), String> {
                     sw.passed.iter().for_each(|x| w.fixed(x));
                     w.bytes(&sw.proof.to_bytes());
                 }
+                ShieldedOp::Flow(f) => {
+                    w.u8(6);
+                    w.bytes(&f.to_bytes());
+                }
                 ShieldedOp::Bought(buys) => {
                     w.u8(2);
                     w.u32(buys.len() as u32);
@@ -1561,6 +1565,7 @@ pub fn read_claim_proof(r: &mut BinReader<'_>) -> Option<Proof> {
                     let keys = (0..n).map(|_| r.root()).collect::<Option<_>>()?;
                     ShieldedOp::Pay { spend, out, salt, opening: TxOpening { exits: vec![], keys } }
                 }
+                6 => ShieldedOp::Flow(Box::new(FlowBatch::from_bytes(r.slice(64 << 20)?)?)),
                 4 => ShieldedOp::Renew { spend: Box::new(Spend::from_bytes(r.slice(8 << 20)?)?), salt: r.root()? },
                 _ => return None,
             };
