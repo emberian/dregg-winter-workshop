@@ -224,8 +224,103 @@ fn a_localnet_has_the_producers_it_is_asked_for() {
     assert_eq!((named.producers.len(), named.slot_orders, named.pool, named.slot_len), (4, true, true, 1));
     assert!(named.producers.iter().all(|s| 3 * s < named.producers.iter().sum()), "any one may be away");
     assert!(Seating::by_stake(named.seats, &named.producers).is_some());
-    let other = of(&["--profile", "samasika", "--producers", "40,25,20,10,5", "--slot-len", "3", "--seats", "20", "--max-seqs", "64", "--no-pool"]);
-    assert_eq!((&other.producers[..], other.slot_len, other.seats, other.max_seqs, other.pool), (&[40, 25, 20, 10, 5][..], 3, 20, 64, false));
+    let other = of(&["--profile", "samasika", "--producers", "40,25,20,10,5", "--slot-len", "3", "--seats", "20", "--max-seqs", "64", "--no-pool", "--relays", "0"]);
+    assert_eq!((&other.producers[..], other.slot_len, other.seats, other.max_seqs, other.pool, other.relays), (&[40, 25, 20, 10, 5][..], 3, 20, 64, false, Some(0)));
+}
+
+/// Multi-seat staked `keygen` with `--ticket-bits 12` and pool enabled generates:
+/// - a single-use GGM `ticket_slab` (4096 tickets across all 4 seats),
+/// - `flow_epoch_key_hex` and per-seat `committee-<i>.flow.key` files wired into every committee seat's `flow_secret_file`,
+/// - two distinct seat-vouched `dregg-onion` HORNET relays (`--relays 2`, default when `n >= 3`), and
+/// - pinned `--trampoline-program-id`, while `--relays 0` disables relays cleanly.
+#[test]
+fn multi_seat_keygen_enables_tickets_flow_keys_and_two_relays() {
+    use panzk_zkvm::solana_squared::flow_curve::FlowSeatSecret;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let out = tmp.path().join("multiseat");
+    let trampoline = Pubkey::new_from_array([0x7a; 32]);
+    let cli = Cli::try_parse_from([
+        "solana-squared",
+        "keygen",
+        "--out-dir",
+        out.to_str().unwrap(),
+        "--producers",
+        "30,25,25,20",
+        "--seats",
+        "5",
+        "--ticket-bits",
+        "12",
+        "--tickets",
+        "4096",
+        "--execution",
+        "committee-fast-path",
+        "--trampoline-program-id",
+        &trampoline.to_string(),
+        "--relays",
+        "2",
+        "--max-seqs",
+        "4",
+    ])
+    .unwrap();
+    run_cli(cli).unwrap();
+
+    let m = NetworkManifest::load(out.join("network.toml")).unwrap();
+    assert_eq!(m.trampoline_program_id().unwrap(), Some([0x7a; 32]));
+    assert_eq!(m.producers.as_ref().unwrap().list.len(), 4);
+
+    // Single-use GGM ticket slab (4096 tickets, threshold 3 of 4 seats) opens cleanly on every seat.
+    let slab = m.ticket_slab.as_ref().expect("multi-seat ticket_slab");
+    assert_eq!((slab.tickets, slab.threshold, slab.roots_hex.len()), (4096, 3, 4));
+    let tickets = crate::tickets::Tickets::of(&m).unwrap().expect("valid ticket slab");
+    let handoff = m.handoff().unwrap();
+
+    // FlowCurve epoch key + per-seat `committee-<i>.flow.key` wired into every committee seat's `RoleConfig`.
+    let pool = m.genesis_pool.as_ref().expect("genesis_pool");
+    let flow_key = pool.flow_key().unwrap().expect("multi-seat flow_epoch_key");
+    assert_eq!(flow_key.seat_pubkeys.len(), 4);
+    for i in 0..4u32 {
+        let cfg = RoleConfig::load(out.join(format!("committee-{i}.toml"))).unwrap();
+        let flow_file = cfg.flow_secret_file.as_ref().expect("committee flow_secret_file");
+        assert!(flow_file.exists(), "missing {}", flow_file.display());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            assert_eq!(fs::metadata(flow_file).unwrap().permissions().mode() & 0o777, 0o600);
+        }
+        let secret = FlowSeatSecret::from_bytes(&fs::read(flow_file).unwrap()).unwrap();
+        assert_eq!(u32::from(secret.seat), i);
+        assert!(secret.is_of(&flow_key));
+        let master = crate::config::load_secret_32(cfg.member_master_seed_file.as_ref().unwrap()).unwrap();
+        crate::tickets::Keys::open(&tickets, &handoff, i, &master, &Default::default()).unwrap();
+    }
+
+    // Two distinct seat-vouched `dregg-onion` relays + light-client onion door + cluster.toml relay hosts.
+    let relays = m.relays.as_ref().expect("2 seat-vouched relays");
+    assert_eq!((relays.first.seat, relays.second.seat), (1, 2));
+    crate::onion::OnionRoute::of(&m).unwrap();
+    let lc = RoleConfig::load(out.join("light-client.toml")).unwrap();
+    assert!(lc.onion_bind_addr.is_some() && lc.onion_key_file.as_ref().is_some_and(|p| p.exists()));
+    let cluster = ClusterManifest::load(out.join("cluster.toml")).unwrap();
+    assert!(cluster.relays.is_some());
+
+    // `--relays 0` disables relays cleanly, and invalid relay / ticket counts are refused.
+    let no_relays = generate_cluster_configs(&KeygenOptions {
+        producers: vec![30, 25, 25, 20],
+        seats: 5,
+        tickets: 64,
+        relays: Some(0),
+        max_seqs: 2,
+        max_rounds: 1,
+        ..KeygenOptions::new(tmp.path().join("no-relays"))
+    })
+    .unwrap();
+    assert!(no_relays.manifest.relays.is_none());
+    assert!(RoleConfig::load(&no_relays.light_client).unwrap().onion_bind_addr.is_none());
+    assert!(ClusterManifest::load(&no_relays.cluster).unwrap().relays.is_none());
+    assert!(generate_cluster_configs(&KeygenOptions { relays: Some(1), ..small(tmp.path().join("bad-relays-1")) }).is_err());
+    assert!(generate_cluster_configs(&KeygenOptions { committee_size: 1, fault_bound: 0, relays: Some(2), ..small(tmp.path().join("bad-relays-small")) }).is_err());
+    assert!(generate_cluster_configs(&KeygenOptions { tickets: 300, ..small(tmp.path().join("bad-tickets")) }).is_err());
 }
 
 /// What strangers are shown is the whole network and nothing of where its nodes are, and it reads back as the manifest that a user needs.

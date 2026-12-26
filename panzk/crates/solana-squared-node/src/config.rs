@@ -174,6 +174,9 @@ pub struct ProgramEntry {
 pub struct NetworkManifest {
     pub name: String,
     pub program_id_hex: String,
+    /// Stateless `trampoline.so` program ID on L1 (`SSQTRAMP` call-exits, zero self-CPI inside `vault_node.so`).
+    #[serde(default)]
+    pub trampoline_program_id_hex: String,
     pub vault_address_hex: String,
     pub authority_pubkey_hex: String,
     /// What the vault's address is made of beside the program and the authority. It is of the ledger's code ([`ledger_name::namespace`]), so the address names the step book, the profile and the
@@ -381,6 +384,14 @@ impl NetworkManifest {
 
     pub fn program_id(&self) -> Result<[u8; 32], String> {
         decode_hex_exact("program_id_hex", &self.program_id_hex)
+    }
+
+    pub fn trampoline_program_id(&self) -> Result<Option<[u8; 32]>, String> {
+        if self.trampoline_program_id_hex.trim().is_empty() {
+            Ok(None)
+        } else {
+            decode_hex_exact("trampoline_program_id_hex", &self.trampoline_program_id_hex).map(Some)
+        }
     }
 
     pub fn vault_address(&self) -> Result<[u8; 32], String> {
@@ -603,6 +614,8 @@ impl NetworkManifest {
             "rpc": self.l1_rpc_url,
             "sequencer": self.public_url.as_ref().unwrap_or(&self.light_client_url),
             "bridge": hex::encode(bridge),
+            "trampoline": (!self.trampoline_program_id_hex.trim().is_empty())
+                .then(|| self.trampoline_program_id_hex.trim().to_ascii_lowercase()),
             "vault": hex::encode(vault),
             "chain": chain,
             "instance": instance,

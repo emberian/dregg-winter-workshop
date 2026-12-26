@@ -78,6 +78,9 @@ pub enum Commands {
         /// Where the vault program is on L1, if it is there already. Otherwise a key is made for it.
         #[arg(long, value_parser = l1_address)]
         program_id: Option<Pubkey>,
+        /// Where the stateless trampoline program (`trampoline.so`) is on L1, if it is there already. Otherwise a key is made for it.
+        #[arg(long, value_parser = l1_address)]
+        trampoline_program_id: Option<Pubkey>,
         /// Where the slab verifier program is on L1, if it is there already: a shielded note leaves a frozen vault by its receipt. Otherwise a key is made for it.
         #[arg(long, value_parser = l1_address)]
         exit_verifier: Option<Pubkey>,
@@ -134,6 +137,12 @@ pub enum Commands {
         /// Have the shielded pool take a trade only from an adult of one region whose note is clean.
         #[arg(long, requires = "credentials")]
         gated_pool: bool,
+        /// Single-use GGM envelope tickets per slab (a power of two, or `0` to disable).
+        #[arg(long, default_value_t = TICKETS)]
+        tickets: u32,
+        /// Seat-vouched `dregg-onion` HORNET relays (`0` or `2`). Defaults to `2` whenever the committee has at least three seats.
+        #[arg(long)]
+        relays: Option<u8>,
     },
     /// Run a single composable node role daemon (`sequencer`, `committee`, `prover`, `watchtower`, `light-client`).
     Node {
@@ -396,6 +405,12 @@ pub enum LocalnetAction {
         /// The address of the vault program, for programs that were built to name it.
         #[arg(long, value_parser = l1_address)]
         program_id: Option<Pubkey>,
+        /// As `keygen`'s: the address of the stateless trampoline program on L1.
+        #[arg(long, value_parser = l1_address)]
+        trampoline_program_id: Option<Pubkey>,
+        /// As `keygen`'s: seat-vouched `dregg-onion` HORNET relays (`0` or `2`, default `2` when `n >= 3`).
+        #[arg(long)]
+        relays: Option<u8>,
         /// `crossing_counter.so`: the ledger runs it, and a process shows an account of it going from layer to layer (`layers`).
         #[arg(long, conflicts_with_all = ["programs", "program_id", "on_cluster"])]
         layers: Option<PathBuf>,
@@ -435,7 +450,7 @@ impl LocalnetAction {
     /// What `up` starts.
     fn options(self) -> Option<LocalnetOptions> {
         let LocalnetAction::Up {
-            dir, committee_size, fault_bound, provers, base_port, program, gpu, execution, profile, producers, slot_orders, seats, slot_len, max_seqs, no_pool, programs, program_id, on_cluster, layers, name, public_url, credentials, gated_pool,
+            dir, committee_size, fault_bound, provers, base_port, program, gpu, execution, profile, producers, slot_orders, seats, slot_len, max_seqs, no_pool, programs, program_id, trampoline_program_id, relays, on_cluster, layers, name, public_url, credentials, gated_pool,
             no_agent: _,
         } = self
         else {
@@ -452,6 +467,8 @@ impl LocalnetAction {
             execution: execution.into(),
             programs,
             program_id: program_id.map(|k| k.to_bytes()),
+            trampoline_program_id: trampoline_program_id.map(|k| k.to_bytes()),
+            relays,
             on_cluster,
             producers: if producers.is_empty() { named.producers.clone() } else { producers },
             slot_orders: slot_orders || named.slot_orders,
@@ -539,7 +556,7 @@ pub struct NodeDaemonArgs {
 
 pub fn run_cli(cli: Cli) -> Result<(), String> {
     match cli.command {
-        Commands::Keygen { out_dir, committee_size, fault_bound, provers, ticket_bits, base_port, l1_rpc_url, execution, gpu, programs, program_id, exit_verifier, wind_slots, no_pool, pool_lamports, faucet_lamports, slot_orders, producers, lease_slots, unbond_slots, slot_len, max_seqs, first_epoch, name, public_url, seats, credentials, gated_pool } => {
+        Commands::Keygen { out_dir, committee_size, fault_bound, provers, ticket_bits, base_port, l1_rpc_url, execution, gpu, programs, program_id, trampoline_program_id, exit_verifier, wind_slots, no_pool, pool_lamports, faucet_lamports, slot_orders, producers, lease_slots, unbond_slots, slot_len, max_seqs, first_epoch, name, public_url, seats, credentials, gated_pool, tickets, relays } => {
             // A Solana that is named goes on when the nodes stop, on this machine too.
             let execution: L1ExecutionKind = execution.into();
             let [lease, unbond, wind] = if l1_rpc_url.is_some() { ON_A_CLUSTER } else { [own_lease(&execution), UNBOND_SLOTS, WIND_SLOTS] };
@@ -554,6 +571,7 @@ pub fn run_cli(cli: Cli) -> Result<(), String> {
                 execution,
                 programs,
                 program_id: program_id.map(|k| k.to_bytes()),
+                trampoline_program_id: trampoline_program_id.map(|k| k.to_bytes()),
                 exit_verifier: exit_verifier.map(|k| k.to_bytes()),
                 wind_slots: wind_slots.unwrap_or(wind),
                 pool: !no_pool,
@@ -571,7 +589,8 @@ pub fn run_cli(cli: Cli) -> Result<(), String> {
                 max_seqs,
                 first_epoch,
                 name: name.unwrap_or_else(|| NAME.into()),
-                tickets: TICKETS,
+                tickets,
+                relays,
                 ..KeygenOptions::new(out_dir)
             })?;
             println!("vault     {}", made.manifest.vault_address_hex);
@@ -822,6 +841,8 @@ pub struct KeygenOptions {
     pub programs: Vec<ProgramEntry>,
     /// Where the vault program is on L1. `None`: a key is made for it.
     pub program_id: Option<[u8; 32]>,
+    /// Where stateless `trampoline.so` (`SSQTRAMP`) is on L1. `None`: a key is made for it.
+    pub trampoline_program_id: Option<[u8; 32]>,
     /// Where the slab verifier program is on L1, by which a shielded note leaves a frozen vault. `None`: a key is made for it.
     pub exit_verifier: Option<[u8; 32]>,
     /// Slots past the lease without a settled batch after which anybody may freeze the vault, for good.
@@ -853,6 +874,8 @@ pub struct KeygenOptions {
     pub gated_pool: bool,
     /// Tickets that are used once ([`crate::tickets`]), a power of two; zero for a network without them. Every member makes its keys of all of them when it starts.
     pub tickets: u32,
+    /// Seat-vouched `dregg-onion` relays: `None` defaults to `2` when `n >= 3`, `Some(0)` disables relays, `Some(2)` requires `n >= 3`.
+    pub relays: Option<u8>,
 }
 
 impl KeygenOptions {
@@ -875,6 +898,7 @@ impl KeygenOptions {
             max_rounds: 4,
             programs: vec![],
             program_id: None,
+            trampoline_program_id: None,
             exit_verifier: None,
             wind_slots: WIND_SLOTS,
             lease_slots: LEASE_SLOTS,
@@ -891,6 +915,7 @@ impl KeygenOptions {
             credentials: false,
             gated_pool: false,
             tickets: 256,
+            relays: None,
         }
     }
 }
@@ -1065,6 +1090,16 @@ pub fn generate_cluster_configs(o: &KeygenOptions) -> Result<GeneratedCluster, S
     if o.producers.len() > 7 || o.producers.contains(&0) {
         return Err("this makes at most seven producers, each with a stake".into());
     }
+    if o.tickets != 0 && !o.tickets.is_power_of_two() {
+        return Err(format!("--tickets {}: must be 0 or a power of two", o.tickets));
+    }
+    let want_relays = match o.relays {
+        None => n >= 3,
+        Some(0) => false,
+        Some(2) if n >= 3 => true,
+        Some(2) => return Err("two seat-vouched relays require at least 3 committee members (two seats beside the operator)".into()),
+        Some(k) => return Err(format!("--relays {k}: only 0 or 2 relays are supported (blind streams route through two distinct seat-vouched relays)")),
+    };
     let ports = Ports::new(o.base_port, n, o.provers)?;
     fs::create_dir_all(&o.out_dir).map_err(|e| format!("{}: {e}", o.out_dir.display()))?;
     let dir = fs::canonicalize(&o.out_dir).map_err(|e| format!("{}: {e}", o.out_dir.display()))?;
@@ -1086,6 +1121,7 @@ pub fn generate_cluster_configs(o: &KeygenOptions) -> Result<GeneratedCluster, S
     let house = public(&secret("house.key")?);
     // The addresses the program and the token are deployed at, where they are not there yet.
     let program_id = o.program_id.map_or_else(|| secret("program.key").map(|s| public(&s)), Ok)?;
+    let trampoline_program_id = o.trampoline_program_id.map_or_else(|| secret("trampoline.key").map(|s| public(&s)), Ok)?;
     let exit_verifier = o.exit_verifier.map_or_else(|| secret("verifier.key").map(|s| public(&s)), Ok)?;
     let mint = public(&secret("dregg-mint.key")?);
     (0..o.provers).try_for_each(|j| secret(&format!("prover-{j}.key")).map(|_| ()))?;
@@ -1141,9 +1177,8 @@ pub fn generate_cluster_configs(o: &KeygenOptions) -> Result<GeneratedCluster, S
             format!("no {} seats for these stakes open an order for every quorum and for no third of the stake: ask for more seats, or spread the stake", o.seats)
         })?,
     };
-    // Where the stake makes the blocks nobody seals a batch's inputs before it is made, so nothing would open an envelope or a sum.
-    let one = o.producers.is_empty();
-    let ticket_slab = (one && o.tickets != 0 && crate::tickets::takes(&roster)).then(|| crate::tickets::keygen(&roster, &secrets, fresh_secret()?, o.tickets)).transpose()?;
+    // Quorum input sealing (`AnchorSeal`) binds batch inputs under > 2/3 stake before any GGM ticket or FlowCurve batch share opens, on both single-sequencer and multi-seat networks.
+    let ticket_slab = (o.tickets != 0 && crate::tickets::takes(&roster)).then(|| crate::tickets::keygen(&roster, &secrets, fresh_secret()?, o.tickets)).transpose()?;
     let slot_keys = takes.then(|| crate::slots::keygen(&roster, &seating, &secrets, fresh_secret()?, &dir.join("slot-keys"))).transpose()?;
 
     let url = |port: u16| format!("http://127.0.0.1:{port}");
@@ -1159,9 +1194,10 @@ pub fn generate_cluster_configs(o: &KeygenOptions) -> Result<GeneratedCluster, S
     let list = (0..).zip(&o.producers).map(entry).collect::<Result<Vec<_>, _>>()?;
     let producers = (!list.is_empty()).then_some(ProducersConfig { seed_hex: hex::encode(fresh_secret()?), list });
     let proved = matches!(o.execution, L1ExecutionKind::L1ZkProof { .. });
+    let has_pool = o.pool && o.execution != L1ExecutionKind::StepLedgerRun;
     let pool = GenesisPoolConfig {
         // L1 has no way yet to be shown how a flow curve's orders are paid.
-        flow_epoch_key_hex: (one && !proved && o.pool).then(|| flow_key(n, &keys_dir)).transpose()?.flatten(),
+        flow_epoch_key_hex: (!proved && has_pool).then(|| flow_key(n, &keys_dir)).transpose()?.flatten(),
         pool_address_hex: hex::encode(POOL),
         notes_address_hex: hex::encode(NOTES),
         faucet_pubkey_hex: hex::encode(faucet),
@@ -1183,6 +1219,7 @@ pub fn generate_cluster_configs(o: &KeygenOptions) -> Result<GeneratedCluster, S
     let mut manifest = NetworkManifest {
         name: o.name.clone(),
         program_id_hex: hex::encode(program_id),
+        trampoline_program_id_hex: hex::encode(trampoline_program_id),
         vault_address_hex: hex::encode(vault),
         authority_pubkey_hex: hex::encode(authority),
         namespace_hex: hex::encode(namespace),
@@ -1240,7 +1277,7 @@ pub fn generate_cluster_configs(o: &KeygenOptions) -> Result<GeneratedCluster, S
     let chain = manifest.name_ledger()?;
     // L1 is shown what private notes and their pool do where it checks proofs, and nobody shows it where it runs the batches itself. A vault can be frozen, and then an
     // account leaves by its holder's word: a pool and a shielded account have no holder, so what is in them then stays.
-    let pool = (o.pool && o.execution != L1ExecutionKind::StepLedgerRun).then_some(pool);
+    let pool = has_pool.then_some(pool);
     // The other markets' legs L1 cannot be shown yet, so they begin only where a committee checks them.
     let markets = pool.as_ref().filter(|p| !p.shown_to_l1).map(|p| MarketsConfig::standard(p.usd_asset, [p.pool_lamports, p.pool_tokens], house));
     let mut accounts = crate::names::genesis();
@@ -1272,7 +1309,7 @@ pub fn generate_cluster_configs(o: &KeygenOptions) -> Result<GeneratedCluster, S
 
     // The seat after the first is behind one relay and the next behind the other: the first is the operator's own where producers are many. Two seats beside the operator there have to be.
     let relay_ports = ports.relays(o.provers).map(|p| format!("127.0.0.1:{p}"));
-    if n >= 3 {
+    if want_relays {
         let [first, second, door] = &relay_ports;
         let key = |name: &str| Ok::<_, String>(WorkerKeypair::from_seed(&secret(name)?).public.clone());
         let relay = |seat: u32, place: Place, name: &str, addr: &String| {
@@ -1498,6 +1535,8 @@ pub struct LocalnetOptions {
     /// As [`KeygenOptions`] has them.
     pub programs: Vec<ProgramEntry>,
     pub program_id: Option<[u8; 32]>,
+    pub trampoline_program_id: Option<[u8; 32]>,
+    pub relays: Option<u8>,
     pub producers: Vec<u64>,
     pub slot_orders: bool,
     pub seats: u32,
@@ -1531,6 +1570,8 @@ impl LocalnetOptions {
             execution: k.execution,
             programs: k.programs,
             program_id: k.program_id,
+            trampoline_program_id: k.trampoline_program_id,
+            relays: k.relays,
             producers: k.producers,
             slot_orders: k.slot_orders,
             seats: k.seats,
@@ -1809,6 +1850,8 @@ pub fn localnet_up(o: &LocalnetOptions) -> Result<LocalnetHandle, String> {
             execution: o.execution.clone(),
             programs,
             program_id,
+            trampoline_program_id: o.trampoline_program_id,
+            relays: o.relays,
             layers: o.layers.is_some(),
             credentials: o.credentials,
             gated_pool: o.gated_pool,

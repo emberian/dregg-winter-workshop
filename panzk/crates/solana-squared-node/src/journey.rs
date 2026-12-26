@@ -7,11 +7,23 @@
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-use dsig_solana_wire::bridge_vault::Header;
-use panzk_zkvm::solana_squared::evidence::Exit;
+use dreggference_wire::pool5::{DrgPool5Note, POOL5_QUAD_DEPTH, SparsePool5Tree, pool5_pk_prf};
+use dsig_binfield::{TensorZodaPlan, ZodaSampleProof, ZodaSecurityTarget};
+use dsig_realcrypto::mlkem_diversified::{Address as Payee, Wallet};
+use dsig_solana_wire::bridge_vault::{HANDOFF_BYTES, HEADER_BYTES, Handoff, Header, V_LAST_BATCH, V_SEQ, V_STATE, cert_message};
+use dsig_solana_wire::keccak::HostKeccak256;
 use dsig_solana_wire::ledger_run::Crossing;
 use ed25519_dalek::SigningKey;
 use panzk_zkvm::solana_squared::agent::{Agent, Brain, Mind, Move, Terms};
+use panzk_zkvm::solana_squared::batch::Availability;
+use panzk_zkvm::solana_squared::evidence::Exit;
+use panzk_zkvm::solana_squared::flow_curve::{FlowEpochKey, FlowOrderSpec, FlowSide, encrypt_flow_limit_order};
+use panzk_zkvm::solana_squared::flow_keeper::{FlowLadder, FlowPayee, KeeperFillCap};
+use panzk_zkvm::solana_squared::operator::{Certificate, Step, certified, follow};
+use panzk_zkvm::solana_squared::routed_nullifiers::ObliviousSync;
+use panzk_zkvm::solana_squared::shielded_amm::{self as amm, NoteRecord, Owned, Spending};
+use panzk_zkvm::solana_squared::shielded_note::flow_order_binding;
+use panzk_zkvm::solana_squared::slot_encrypt::{Setup, SingleUseTicketColumn, TicketSlab, seal_single_use_ticket, verify_all_ticket_columns};
 use panzk_zkvm::solana_squared::step::claims::{Claim, key_of};
 use panzk_zkvm::solana_squared::step::settle::{LightProof, Opening, light_verify};
 use panzk_zkvm::solana_squared::step::{Moves, Root, narrow, tx_of, wide};
@@ -19,17 +31,23 @@ use panzk_zkvm::solana_squared::{Account, NATIVE, net};
 use serde_json::{Value, json};
 use solana_address::Address as Pubkey;
 
-use crate::book::{PLAIN as COMMITMENT, address_of, flows_of};
+use crate::book::{PLAIN as COMMITMENT, PoolEnv, address_of, flows_of};
 use crate::cli::fresh_secret;
-use crate::config::{NetworkManifest, load_secret_32, write_secret_0600};
+use crate::config::{NetworkManifest, decode_hex_exact, load_secret_32, write_secret_0600};
 use crate::holder::Holder;
 use crate::l1::{L1Action, L1Adapter as _, SolanaRpcL1Client};
-use crate::wire::{AgentAct, AgentParty, BinReader, MempoolAction, decode_availability, read_op_cert};
+use crate::note_history::{History, Told};
+use crate::wire::{AgentAct, AgentParty, BinReader, MempoolAction, PaidNote, ShieldedRecordWire, decode_availability, read_op_cert};
 
 /// Lamports paid in, paid on, and taken out.
 const IN: u64 = 20_000_000;
 const ON: u64 = 5_000_000;
 const OUT: u64 = 3_000_000;
+/// Fee for shielding lamports into a `DRGPOOL5` note, and payment inside a single-use GGM envelope.
+const SHIELD_FEE: u64 = 5_000;
+const DEFAULT_SHIELD_LAMPORTS: u64 = 2_000_000;
+const SHIELD_CHANGE_LAMPORTS: u64 = 1_000_000;
+const GGM_PAY: u64 = 500_000;
 
 struct Journey {
     m: NetworkManifest,
@@ -107,7 +125,7 @@ impl Journey {
 
     fn ask(&self, path: &str, body: Option<&Value>) -> Result<Value, String> {
         let url = format!("{}{path}", self.m.light_client_url.trim_end_matches('/'));
-        let r = ureq::request(if body.is_some() { "POST" } else { "GET" }, &url).timeout(Duration::from_secs(60));
+        let r = ureq::request(if body.is_some() { "POST" } else { "GET" }, &url).timeout(Duration::from_secs(300));
         let sent = match body {
             Some(b) => r.set("Content-Type", "application/json").send_string(&b.to_string()),
             None => r.call(),
@@ -236,13 +254,500 @@ impl Journey {
     }
 }
 
+/// A user's `DRGPOOL5` shielded note keys, persisted beside the plaintext user keys under `dir/keys/`.
+struct ShieldedWallet {
+    sk: [u8; 32],
+    wallet: Wallet,
+    drawn: u8,
+}
+
+impl ShieldedWallet {
+    fn open(dir: &Path, name: &str) -> Result<Self, String> {
+        let path = dir.join("keys").join(format!("user-{name}.key"));
+        if !path.exists() {
+            write_secret_0600(&path, &fresh_secret()?)?;
+        }
+        let sk = load_secret_32(&path)?;
+        let view_seed = blake3::derive_key("solana-squared journey shielded view v1", &sk);
+        Ok(ShieldedWallet { sk, wallet: Wallet::from_seed(&view_seed, &pool5_pk_prf(&sk)), drawn: 0 })
+    }
+
+    fn next_payee(&mut self) -> Payee {
+        self.drawn = self.drawn.wrapping_add(1).max(1);
+        self.wallet.address(&self.wallet.index(&[self.drawn; 8]))
+    }
+
+    /// Reconstruct the `SparsePool5Tree` from `/state` and scan every note belonging to this wallet (including 2-output `Op::Flow` payouts).
+    fn scan(&self, state: &Value, usd_asset: u64) -> Result<(Vec<(u32, Owned)>, SparsePool5Tree), String> {
+        let of = state.get("of").filter(|v| !v.is_null()).ok_or("state has no shielded account (`of`)")?;
+        let leaves = of["leaves"].as_array().ok_or("state.of.leaves is not an array")?;
+        let mut tree = SparsePool5Tree::new(POOL5_QUAD_DEPTH).map_err(|e| format!("pool5 tree: {e:?}"))?;
+        let mut positions = std::collections::BTreeMap::new();
+        for (idx, h) in leaves.iter().enumerate() {
+            let cm: [u8; 32] = unhex(h)?.try_into().map_err(|_| "leaf commitment is not 32 bytes".to_string())?;
+            tree.insert(cm).map_err(|e| format!("pool5 tree insert: {e:?}"))?;
+            positions.insert(cm, idx as u32);
+        }
+        let records = of["records"].as_array().ok_or("state.of.records is not an array")?;
+        let mut found = Vec::new();
+        for r in records {
+            let kem: [u8; dsig_realcrypto::mlkem_diversified::CT_BYTES] = match unhex(&r["ciphertext"]).ok().and_then(|b| b.try_into().ok()) {
+                Some(k) => k,
+                None => continue,
+            };
+            let body: [u8; 40] = match unhex(&r["body"]).ok().and_then(|b| b.try_into().ok()) {
+                Some(b) => b,
+                None => continue,
+            };
+            let cm: [u8; 32] = match unhex(&r["commitment"]).ok().and_then(|b| b.try_into().ok()) {
+                Some(c) => c,
+                None => continue,
+            };
+            let nr = NoteRecord { kem: Box::new(kem), body, cm };
+            let opened: Vec<Owned> = match r.get("sealed").and_then(Value::as_str) {
+                None => nr.open(&self.wallet, &self.sk).into_iter().collect(),
+                Some(hex_memo) => hex::decode(hex_memo).map_or_else(|_| Vec::new(), |memo| nr.open_payout(&self.wallet, &self.sk, &memo, [NATIVE, usd_asset])),
+            };
+            for o in opened {
+                if let Some(&pos) = positions.get(&o.note.commitment()) {
+                    if found.iter().all(|(_, prev): &(u32, Owned)| prev.note.commitment() != o.note.commitment()) {
+                        found.push((pos, o));
+                    }
+                }
+            }
+        }
+        Ok((found, tree))
+    }
+}
+
+fn wired_record(r: &NoteRecord) -> ShieldedRecordWire {
+    ShieldedRecordWire {
+        commitment_hex: hex::encode(r.cm),
+        leaf_index: 0,
+        ciphertext_hex: hex::encode(&r.kem[..]),
+        body_hex: hex::encode(r.body),
+        sealed_hex: None,
+    }
+}
+
+fn wallet_record_json(r: &NoteRecord) -> Value {
+    json!({
+        "commitment": hex::encode(r.cm),
+        "leafIndex": "0",
+        "ciphertext": hex::encode(&r.kem[..]),
+        "body": hex::encode(r.body),
+    })
+}
+
+/// Cryptographically verify a light-client package (`Headed::package`) against the pinned `handoff` anchor:
+/// hand-off walk, committee quorum certificate on the header, and ZODA DA sample.
+fn verify_light_package(handoff: &Handoff, package: &[u8]) -> Result<Header, String> {
+    let mut r = BinReader::new(package);
+    let steps = r.u8().ok_or("light package: truncated walk")?;
+    let read_cert = |r: &mut BinReader<'_>| -> Option<Certificate> {
+        let (m, s) = (r.u8()? as usize, r.u8()? as usize);
+        let members = (0..m).map(|_| r.fixed::<32>()).collect::<Option<Vec<_>>>()?;
+        let signatures = (0..s).map(|_| Some((u32::from(r.u8()?), r.fixed::<64>()?))).collect::<Option<Vec<_>>>()?;
+        Some(Certificate { members, signatures })
+    };
+    let mut walk = Vec::with_capacity(steps as usize);
+    for _ in 0..steps {
+        let next = crate::handover::entry(&r.fixed::<HANDOFF_BYTES>().ok_or("light package: step handoff")?)
+            .ok_or("light package: invalid handoff entry")?;
+        let closing = r.fixed::<32>().ok_or("light package: step closing")?;
+        let cert = read_cert(&mut r).ok_or("light package: step cert")?;
+        walk.push(Step { next, closing, cert });
+    }
+    let roster = follow(handoff, &walk).map_err(|e| format!("light package walk: {e:?}"))?;
+    let header = Header::from_bytes(&r.fixed::<HEADER_BYTES>().ok_or("light package: header")?);
+    let cert = read_cert(&mut r).ok_or("light package: header cert")?;
+    if header.instance != roster.instance || header.epoch != roster.epoch {
+        return Err("light package: header does not match active roster".into());
+    }
+    if !certified(&roster, &cert_message(&header.digest(&HostKeccak256)), &cert) {
+        return Err("light package: committee header certificate invalid".into());
+    }
+    let word_vars = r.u8().ok_or("light package: availability word_vars")?;
+    let published = r.fixed::<50>().ok_or("light package: availability published")?;
+    let plan = TensorZodaPlan::for_word_table(word_vars as usize, 2, ZodaSecurityTarget::Das128)
+        .map_err(|e| format!("light package: ZODA plan: {e:?}"))?;
+    let sample = ZodaSampleProof::from_bytes(&plan, r.0).ok_or("light package: ZODA sample malformed")?;
+    let availability = Availability { word_vars, published, sample };
+    if !availability.sample_ok(&header) {
+        return Err("light package: ZODA availability sample failed".into());
+    }
+    Ok(header)
+}
+
+/// Bind an oblivious `/v1/oblivious/l1-snapshot` response to the pinned committee handoff:
+/// checks `light_hex` signature + ZODA sample and asserts `vault_hex` (`V_SEQ`, `V_STATE`, `V_LAST_BATCH`) matches that certified header.
+fn verify_oblivious_l1_snapshot_payload(handoff: &Handoff, v: &Value, min_settled_gt: u64) -> Result<(u64, usize, usize), String> {
+    let settled = num(&v["settled"])?;
+    if settled <= min_settled_gt {
+        return Err(format!("l1-snapshot settled={settled} is not past batch {min_settled_gt}"));
+    }
+    let vault = unhex(&v["vault_hex"])?;
+    if vault.len() < V_SEQ + 8 {
+        return Err(format!("l1-snapshot vault_hex too short ({} bytes)", vault.len()));
+    }
+    let vault_seq = u64::from_le_bytes(vault[V_SEQ..V_SEQ + 8].try_into().expect("8 bytes"));
+    if vault_seq != settled {
+        return Err(format!("l1-snapshot settled={settled} disagrees with vault V_SEQ={vault_seq}"));
+    }
+    let package = unhex(&v["light_hex"])?;
+    let header = verify_light_package(handoff, &package)?;
+    if header.seq.checked_add(1) != Some(settled) {
+        return Err(format!("l1-snapshot light header seq={} does not match settled={settled}", header.seq));
+    }
+    if header.post_state[..] != vault[V_STATE..V_LAST_BATCH] {
+        return Err("l1-snapshot vault V_STATE does not match certified header post_state".into());
+    }
+    if header.leaves(&HostKeccak256) != vault[V_LAST_BATCH..V_SEQ] {
+        return Err("l1-snapshot vault V_LAST_BATCH does not match certified header trail".into());
+    }
+    let records = v["records"].as_array().ok_or("l1-snapshot missing records array")?.len();
+    Ok((settled, vault.len(), records))
+}
+
+impl Journey {
+    /// Fetch and cryptographically verify `GET /v1/oblivious/l1-snapshot` once L1 has settled past `min_seq`.
+    fn verify_oblivious_l1_snapshot(&self, min_seq: u64) -> Result<(u64, usize, usize), String> {
+        let handoff = self.m.handoff()?;
+        self.until("oblivious L1 snapshot to reflect settlement", || {
+            let v = self.ask("/v1/oblivious/l1-snapshot", None)?;
+            if num(&v["settled"])? <= min_seq {
+                return Ok(None);
+            }
+            verify_oblivious_l1_snapshot_payload(&handoff, &v, min_seq).map(Some)
+        })
+    }
+
+    /// Fetch and verify `GET /pool/buckets?from=0&to=MAX` via `ObliviousSync` against the certified shielded account commitment.
+    fn verify_pool_buckets(&self) -> Result<(ObliviousSync, u64, usize), String> {
+        let all = self.ask(&format!("/pool/buckets?from=0&to={}", u64::MAX), None)?;
+        let commitment: [u8; 32] = unhex(&all["account"]["commitment_hex"])?
+            .try_into()
+            .map_err(|_| "pool/buckets account commitment_hex is not 32 bytes".to_string())?;
+        let state = amm::View::nullifiers_of(&unhex(&all["notes_hex"])?, &key_of(&commitment))
+            .ok_or("pool/buckets notes_hex does not open to certified shielded account commitment")?;
+        let raw_buckets = all["buckets"].as_array().ok_or("pool/buckets missing buckets array")?;
+        let mut epochs = Vec::with_capacity(raw_buckets.len());
+        for b in raw_buckets {
+            let list = b.as_array().ok_or("pool/buckets epoch entry is not an array")?;
+            let mut epoch = Vec::with_capacity(list.len());
+            for x in list {
+                let h: [u8; 32] = unhex(x)?.try_into().map_err(|_| "nullifier entry is not 32 bytes".to_string())?;
+                epoch.push(h);
+            }
+            epochs.push(epoch);
+        }
+        let mut sync = ObliviousSync::starting(amm::LADDER, num(&all["first_epoch"])?);
+        sync.absorb(&epochs, &state).map_err(|e| format!("oblivious pool buckets verification failed: {e:?}"))?;
+        Ok((sync, num(&all["epoch"])?, epochs.len()))
+    }
+
+    /// Shield `amount` lamports from `from`'s one-time-key account into a `DRGPOOL5` note for `to`, returning `(seq, note_cm)`.
+    fn shield_lamports(&self, from: &User, to: &mut ShieldedWallet, pool_env: &PoolEnv, amount: u64) -> Result<(u64, [u8; 32]), String> {
+        let needed = amount.checked_add(SHIELD_FEE).ok_or("shield amount overflow")?;
+        let have = self.holds(from)?;
+        if have < needed {
+            self.pay_in(from, needed - have)?;
+        }
+        let payee = to.next_payee();
+        let seed = fresh_secret()?;
+        let (note, rec) = amm::pay_to(&payee, NATIVE, amount, &seed).map_err(|e| format!("shield note: {e:?}"))?;
+        let inst = self.m.step_chain()?.instance();
+        let before_bal = self.holds(from)?;
+        let seq = self.act(|slot| {
+            let (account, _) = self.shown(from)?.ok_or("no account")?;
+            let a = account.as_vk().ok_or("not an account of a key")?;
+            let before = narrow(&a.commitment).ok_or("a commitment")?;
+            let turn = from.keys.turn(a, 0)?;
+            let salt = amm::shield_salt(&[note], turn.nonce);
+            let tx = tx_of(&salt, &[], [from.account(), pool_env.notes].into_iter());
+            let leg = Claim::Leg {
+                tx,
+                key: from.account(),
+                commitment: COMMITMENT,
+                moves: Moves::lamports(-(needed as i64)),
+                before,
+                vk: turn.vk(),
+                nonce: turn.nonce,
+                slot,
+            };
+            let auth_hex = turn.sign(&leg.digest(&inst).ok_or("a shield leg")?)?;
+            Ok(turn.then(MempoolAction::Shield {
+                from: from.account(),
+                from_new_commitment: COMMITMENT,
+                notes: vec![PaidNote { asset: 0, amount: note.amount, owner_hex: hex::encode(note.owner_root), salt_hex: hex::encode(note.salt) }],
+                records: vec![wired_record(&rec)],
+                fee: SHIELD_FEE,
+                auth_hex,
+                signer_pubkey_hex: None,
+            }))
+        })?;
+        self.certified()?;
+        is("alice after shield", self.holds(from)?, before_bal - needed)?;
+
+        // Verify the shielded note appears in certified `/state` and `/light/notes` matches the certified account commitment.
+        let state = self.ask("/state", None)?;
+        verify_light_package(&self.m.handoff()?, &unhex(&state["light"])?)?;
+        let (mine, _) = to.scan(&state, pool_env.amm.asset)?;
+        let found = mine.iter().find(|(_, o)| o.note.commitment() == note.commitment());
+        if found.is_none_or(|(_, o)| o.note.amount != amount) {
+            return Err("shielded DRGPOOL5 note was not found in certified /state records".into());
+        }
+        let told: Told = serde_json::from_value(self.ask("/light/notes", None)?).map_err(|e| format!("/light/notes: {e}"))?;
+        let history = History::of(&told)?;
+        let notes_acct = self.ask(&format!("/light/account/{}", hex::encode(address_of(&pool_env.notes))), None)?;
+        let notes_cm = key_of(&decode_hex_exact::<32>("notes commitment", notes_acct["commitment_hex"].as_str().ok_or("no notes commitment")?)?);
+        history.account(pool_env, inst, &notes_cm)?;
+        Ok((seq, note.commitment()))
+    }
+
+    /// Acquire a single-use GGM ticket via `GET /ggm/ticket`, verify every member's Merkle column against the pinned slab,
+    /// seal a genuine `TransferOrExit` inside `SealedGgEnvelope`, verify it opens & executes, and verify ticket reuse is refused.
+    fn exercise_ggm_envelope(&self, alice: &User, bob: &User, network: &Value) -> Result<u32, String> {
+        let pinned_slab = self.m.ticket_slab.as_ref().ok_or("manifest has no ticket_slab")?.slab()?;
+        let net_tickets = network["tickets"].as_str().ok_or("/network has no tickets digest")?;
+        if hex::encode(pinned_slab.digest()) != net_tickets {
+            return Err(format!("/network tickets digest {net_tickets} does not match manifest ticket_slab"));
+        }
+        if self.holds(alice)? < GGM_PAY {
+            self.pay_in(alice, GGM_PAY)?;
+        }
+        let bob_before = self.holds(bob)?;
+        let (ticket, envelope_body) = self.until("single-use GGM envelope to open and execute", || {
+            let (_, slot) = self.certified()?;
+            let v = self.ask("/ggm/ticket", None)?;
+            let s = &v["slab"];
+            let at = |x: &Value| num(x).map(|n| n as u32);
+            let roots: Vec<[u8; 32]> = s["roots"]
+                .as_array()
+                .ok_or("ggm/ticket slab.roots missing")?
+                .iter()
+                .map(|r| unhex(r)?.try_into().map_err(|_| "slab root is not 32 bytes".to_string()))
+                .collect::<Result<_, _>>()?;
+            let slab = TicketSlab {
+                seed: unhex(&s["seed"])?.try_into().map_err(|_| "slab seed is not 32 bytes".to_string())?,
+                epoch: num(&s["epoch"])?,
+                slab_id: at(&s["slab"])?,
+                tickets: at(&s["tickets"])?,
+                threshold: at(&s["threshold"])?,
+                roots,
+            };
+            if slab.digest() != pinned_slab.digest() {
+                return Err("ggm/ticket returned a slab that does not match the pinned manifest".into());
+            }
+            let ticket = at(&v["ticket"])?;
+            let setup = Setup::new_single_use(slab.seed, slab.roots.len()).map_err(|e| format!("ggm setup: {e:?}"))?;
+            let cols_raw = v["columns"].as_array().ok_or("ggm/ticket missing columns")?;
+            let mut columns = Vec::with_capacity(cols_raw.len());
+            for c in cols_raw {
+                let path_bytes = unhex(&c["path"])?;
+                let (chunks, rem) = path_bytes.as_chunks::<32>();
+                if !rem.is_empty() {
+                    return Err("ggm/ticket column path length is not a multiple of 32".into());
+                }
+                columns.push(SingleUseTicketColumn {
+                    member: at(&c["member"])? as usize,
+                    slab_id: slab.slab_id,
+                    ticket_j: ticket,
+                    u_bytes: unhex(&c["key"])?,
+                    path: chunks.to_vec(),
+                });
+            }
+            let keys = verify_all_ticket_columns(&setup, slab.epoch, slab.slab_id, ticket, slab.tickets, &slab.roots, &columns)
+                .map_err(|e| format!("ggm column verification failed: {e:?}"))?;
+            let salt = [0x6767, u64::from_le_bytes(fresh_secret()?[..8].try_into().expect("8 bytes")), 0, 0];
+            let inner = self.pays(salt, alice, Some(bob), GGM_PAY, slot)?;
+            let plain = serde_json::to_vec(&inner).map_err(|e| e.to_string())?;
+            let (env, _) = seal_single_use_ticket(&setup, slab.epoch, slab.slab_id, ticket, slab.threshold as usize, &keys, None, &plain, &fresh_secret()?)
+                .map_err(|e| format!("ggm seal: {e:?}"))?;
+            let action = MempoolAction::SealedGgEnvelope {
+                envelope_wire_hex: hex::encode(env.to_bytes()),
+                payer_pubkey_hex: None,
+                fee: 0,
+                fee_signature_hex: None,
+            };
+            let body = serde_json::to_value(&action).map_err(|e| e.to_string())?;
+            let resp = self.ask("/submit", Some(&body))?;
+            if resp["opened"] != Value::Bool(true) || num(&resp["ticket_j"])? != u64::from(ticket) {
+                return Err(format!("unexpected GGM envelope response: {resp}"));
+            }
+            Ok(Some((ticket, body)))
+        })?;
+        self.certified()?;
+        is("bob after GGM sealed payment", self.holds(bob)?, bob_before + GGM_PAY)?;
+        // Verify single-use GGM puncture: re-submitting the exact same ticket envelope must be refused.
+        match self.ask("/submit", Some(&envelope_body)) {
+            Ok(v) => return Err(format!("used GGM ticket {ticket} was accepted a second time: {v}")),
+            Err(e) if e.contains("was used") => {}
+            Err(e) => return Err(format!("unexpected error on reused GGM ticket {ticket}: {e}")),
+        }
+        Ok(ticket)
+    }
+
+    /// Build a confidential `FlowCurveOrder` (`Pool5Spend` + `FlowOrderCiphertext` + `KeeperFillCap`) and return `(swap_body, change_cm, spent_nullifier)`.
+    #[allow(clippy::too_many_arguments)]
+    fn build_flow_order(
+        &self,
+        pool_env: &PoolEnv,
+        flow_key: &FlowEpochKey,
+        ladder: &FlowLadder,
+        w: &mut ShieldedWallet,
+        (at, owned): &(u32, Owned),
+        tree: &SparsePool5Tree,
+        side: FlowSide,
+        give: u64,
+        limit_tick: u8,
+        slot: u64,
+    ) -> Result<(Value, [u8; 32], [u8; 32]), String> {
+        let inst = self.m.step_chain()?.instance();
+        let (scope, venue) = (amm::scope(&inst, &pool_env.notes), amm::flow_venue(&pool_env.shielded));
+        let gives = if side == FlowSide::Sell { pool_env.amm.asset } else { NATIVE };
+        let collateral_per_lot = ladder.collateral(side, limit_tick).ok_or("flow ladder collateral")?;
+        if give < collateral_per_lot || owned.note.amount < give {
+            return Err(format!("note amount {} insufficient for flow order give={give} (collateral_per_lot={collateral_per_lot})", owned.note.amount));
+        }
+        let lot_qty = give / collateral_per_lot;
+        let actual_give = lot_qty.checked_mul(collateral_per_lot).ok_or("flow give overflow")?;
+        let spec = FlowOrderSpec { side, lot_qty, limit_tick };
+        let (to_payee, back_payee) = (w.next_payee(), w.next_payee());
+        let (paid, mut payout) = amm::pay_to(&to_payee, gives, actual_give, &fresh_secret()?).map_err(|e| format!("flow payout note: {e:?}"))?;
+        let payee = FlowPayee { money_owner: paid.owner_root, goods_owner: paid.owner_root, salt: paid.salt };
+        let cap_salt: [u8; 24] = fresh_secret()?[..24].try_into().expect("24 bytes");
+        let cap = KeeperFillCap { venue_id: venue, spec, collateral_per_lot, amount: actual_give, owner: paid.owner_root, salt: cap_salt, to: payee };
+        let escrow = cap.escrow(&amm::note_asset(NATIVE), &amm::note_asset(pool_env.amm.asset));
+        payout.cm = escrow.commitment();
+        let (left, change) = amm::pay_to(&back_payee, gives, owned.note.amount - actual_give, &fresh_secret()?)
+            .map_err(|e| format!("flow change note: {e:?}"))?;
+        let mut dummy_salt = left.salt;
+        dummy_salt[0] ^= 1;
+        let none = DrgPool5Note::standard(left.asset_id, 0, left.owner_root, dummy_salt);
+        let ct = encrypt_flow_limit_order(flow_key, venue, spec, collateral_per_lot, escrow, payee, &fresh_secret()?)
+            .map_err(|e| format!("encrypt flow order: {e:?}"))?
+            .0
+            .to_bytes();
+        let until = slot + 40;
+        let spend = Spending::new(scope, flow_order_binding(&scope, &venue, until, &ct), owned, *at, tree, [escrow, left, none], 0)
+            .ok_or("flow spend: note not in tree")?
+            .prove_for(self.m.bin_profile(), fresh_secret()?, pool_env.shielded.on_l1())
+            .map_err(|e| format!("flow spend proof: {e:?}"))?;
+        let nf = spend.nullifiers[0];
+        let body = json!({
+            "venueId": hex::encode(venue),
+            "until": until.to_string(),
+            "spend": hex::encode(spend.to_bytes()),
+            "flowCiphertext": hex::encode(ct),
+            "payout": wallet_record_json(&payout),
+            "change": wallet_record_json(&change),
+            "keeperCap": hex::encode(cap.to_bytes()),
+        });
+        Ok((body, left.commitment(), nf))
+    }
+
+    /// Submit two crossing confidential `FlowCurveOrder`s (`buyer` using the note shielded from L1 + `seller` using USD),
+    /// verify same-block `Op::Flow` clearing mints both 2-output `DRGPOOL5` note pairs, nullifiers enter oblivious buckets,
+    /// and the clearing batch settles on L1.
+    fn exercise_flow_curve_clearing(
+        &self,
+        dir: &Path,
+        buyer: &mut ShieldedWallet,
+        buyer_note_cm: [u8; 32],
+        pool_env: &PoolEnv,
+        network: &Value,
+    ) -> Result<(u64, u64), String> {
+        let flow = network.get("flow").filter(|v| !v.is_null()).ok_or("/network has no flow key")?;
+        let flow_key = FlowEpochKey::from_bytes(&unhex(&flow["epochKey"])?).map_err(|e| format!("flow epochKey: {e:?}"))?;
+        if pool_env.flow_key.as_ref() != Some(&flow_key) {
+            return Err("/network flow.epochKey does not match manifest genesis_pool.flow_epoch_key_hex".into());
+        }
+        let ladder = FlowLadder { base: num(&flow["base"])?, step: num(&flow["step"])?, size: num(&flow["size"])? };
+        let buy_collateral = ladder.collateral(FlowSide::Buy, 80).ok_or("buy collateral")?;
+        let sell_collateral = ladder.collateral(FlowSide::Sell, 50).ok_or("sell collateral")?;
+
+        let mut seller = ShieldedWallet::open(dir, "shielded-seller")?;
+        let seller_payee = seller.next_payee();
+        self.ask("/faucet", Some(&json!({ "address": hex::encode(seller_payee.0) })))?;
+        self.certified()?;
+
+        let state = self.ask("/state", None)?;
+        let slot = num(&state["slot"])?;
+        let (buyer_notes, tree) = buyer.scan(&state, pool_env.amm.asset)?;
+        let buy_owned = *buyer_notes
+            .iter()
+            .find(|(_, o)| o.note.commitment() == buyer_note_cm)
+            .ok_or("shielded buyer note not found in /state")?;
+        let (seller_notes, _) = seller.scan(&state, pool_env.amm.asset)?;
+        let sell_owned = *seller_notes
+            .iter()
+            .rfind(|(_, o)| o.note.asset_id == amm::note_asset(pool_env.amm.asset) && o.note.amount >= sell_collateral)
+            .ok_or("seller USD note from /faucet not found or too small for 1 lot")?;
+
+        let (buy_body, buy_change_cm, buy_nf) = self.build_flow_order(pool_env, &flow_key, &ladder, buyer, &buy_owned, &tree, FlowSide::Buy, buy_collateral, 80, slot)?;
+        let (sell_body, _, sell_nf) = self.build_flow_order(pool_env, &flow_key, &ladder, &mut seller, &sell_owned, &tree, FlowSide::Sell, sell_collateral, 50, slot)?;
+
+        let (mut sync_before, _, _) = self.verify_pool_buckets()?;
+        if sync_before.history(&buy_nf).is_none() || sync_before.history(&sell_nf).is_none() {
+            return Err("fresh input notes already appear spent in /pool/buckets".into());
+        }
+
+        // First order alone must wait (quorum never opens a sum of 1 order).
+        let first = self.ask("/swap", Some(&buy_body))?;
+        if first["waits"] != Value::Bool(true) {
+            return Err(format!("single FlowCurveOrder did not wait as required: {first}"));
+        }
+        // Second crossing order clears both in the same block via `Op::Flow`!
+        let sold = self.ask("/swap", Some(&sell_body))?;
+        let seller_money_cm = sold["money"].as_str().ok_or_else(|| format!("clearing response missing money note: {sold}"))?;
+        let _seller_goods_cm = sold["goods"].as_str().ok_or_else(|| format!("clearing response missing goods note: {sold}"))?;
+        let clearing_tick = num(&sold["clearing_tick"])?;
+        self.certified()?;
+
+        let after = self.ask("/state", None)?;
+        let cleared = &after["cleared"];
+        if num(&cleared["filled"])? < 2 {
+            return Err(format!("expected >= 2 filled orders in Op::Flow clearing, got {cleared}"));
+        }
+        let cleared_seq = num(&cleared["seq"])?;
+
+        // Verify both wallets scan their 2 output `DRGPOOL5` notes (plus buyer's change note).
+        let (buyer_after, _) = buyer.scan(&after, pool_env.amm.asset)?;
+        let (seller_after, _) = seller.scan(&after, pool_env.amm.asset)?;
+        if !buyer_after.iter().any(|(_, o)| o.note.commitment() == buy_change_cm) {
+            return Err("buyer change DRGPOOL5 note missing after Op::Flow clearing".into());
+        }
+        if !buyer_after.iter().any(|(_, o)| o.note.asset_id == amm::note_asset(pool_env.amm.asset) && o.note.amount > 0) {
+            return Err("buyer did not receive positive USD goods DRGPOOL5 payout note".into());
+        }
+        if !seller_after.iter().any(|(_, o)| hex::encode(o.note.commitment()) == seller_money_cm && o.note.asset_id == amm::note_asset(NATIVE) && o.note.amount > 0) {
+            return Err("seller did not receive positive NATIVE money DRGPOOL5 payout note".into());
+        }
+
+        // Verify both input nullifiers are now recorded in certified oblivious `/pool/buckets`.
+        let (mut sync_after, _, _) = self.verify_pool_buckets()?;
+        if sync_after.history(&buy_nf).is_some() || sync_after.history(&sell_nf).is_some() {
+            return Err("spent FlowCurveOrder nullifiers missing from certified /pool/buckets".into());
+        }
+
+        // Wait for L1 to settle the `Op::Flow` clearing batch and confirm `/v1/oblivious/l1-snapshot` advances past it.
+        self.until("L1 to settle the Op::Flow clearing batch", || Ok((self.l1.observe_vault()?.seq > cleared_seq).then_some(())))?;
+        self.verify_oblivious_l1_snapshot(cleared_seq)?;
+        Ok((cleared_seq, clearing_tick))
+    }
+}
+
 type LightProofParts = (panzk_zkvm::solana_squared::operator::Certificate, panzk_zkvm::solana_squared::batch::Availability);
 
 fn is(what: &str, got: u64, want: u64) -> Result<(), String> {
     if got == want { Ok(()) } else { Err(format!("{what}: {got}, and it should be {want}")) }
 }
 
-/// Take it on the network of `manifest`. The two users' keys are kept in `dir`, so that nothing they hold is lost.
+/// Take it on the network of `manifest`. The users' keys are kept in `dir`, so that nothing they hold is lost.
+/// When `manifest.genesis_pool` is present, this also verifies the confidential DeFi path end-to-end:
+/// `/v1/oblivious/l1-snapshot`, `/pool/buckets`, `MempoolAction::Shield` into `DRGPOOL5`, single-use GGM `/ggm/ticket` + `SealedGgEnvelope`,
+/// and crossing `FlowCurveOrder`s clearing via same-block `Op::Flow` into 2-output `DRGPOOL5` notes and settling on L1.
 pub fn journey(manifest: &Path, dir: &Path, payer_key: &Path, patience: Duration) -> Result<(), String> {
     let j = Journey::open(manifest, payer_key, patience)?;
     let (alice, bob) = (j.user(dir, "alice")?, j.user(dir, "bob")?);
@@ -294,8 +799,61 @@ pub fn journey(manifest: &Path, dir: &Path, payer_key: &Path, patience: Duration
     }
     j.say(format_args!("L1 paid bob at {}", Pubkey::new_from_array(to)));
 
+    // Verify oblivious L1 snapshot (vault bytes + certified light header + settlement records).
+    let (snap_settled, snap_vault_bytes, snap_records) = j.verify_oblivious_l1_snapshot(last)?;
+    j.say(format_args!("verified /v1/oblivious/l1-snapshot at settled={snap_settled} ({snap_vault_bytes} B vault, {snap_records} records)"));
+
+    // Confidential DeFi path when the network has a shielded pool (DRGPOOL5 + oblivious buckets + GGM + FlowCurve).
+    let mut shielded_note_cm: Option<String> = None;
+    let mut ggm_ticket: Option<u32> = None;
+    let mut flow_cleared: Option<(u64, u64)> = None;
+    let mut bucket_count: Option<usize> = None;
+    if let Some(pool_env) = PoolEnv::of(&j.m)? {
+        let network = j.ask("/network", None)?;
+        let (_, bucket_epoch, buckets) = j.verify_pool_buckets()?;
+        bucket_count = Some(buckets);
+        j.say(format_args!("verified /pool/buckets ({buckets} oblivious epoch buckets, epoch {bucket_epoch})"));
+
+        // Size the shielded note so it covers 1 Buy lot + change when FlowCurve is active.
+        let flow_active = !network["flow"].is_null() && pool_env.flow_key.is_some() && j.m.producers.is_none();
+        let shield_amt = if flow_active {
+            let flow = &network["flow"];
+            let ladder = FlowLadder { base: num(&flow["base"])?, step: num(&flow["step"])?, size: num(&flow["size"])? };
+            ladder.collateral(FlowSide::Buy, 80).ok_or("buy collateral")?.saturating_add(SHIELD_CHANGE_LAMPORTS)
+        } else {
+            DEFAULT_SHIELD_LAMPORTS
+        };
+        let mut buyer = ShieldedWallet::open(dir, "shielded-buyer")?;
+        let (shield_seq, cm) = j.shield_lamports(&alice, &mut buyer, &pool_env, shield_amt)?;
+        shielded_note_cm = Some(hex::encode(cm));
+        j.say(format_args!("shielded {shield_amt} lamports into DRGPOOL5 note {} in batch {shield_seq}", hex::encode(cm)));
+
+        if j.m.ticket_slab.is_some() && !network["tickets"].is_null() && j.m.producers.is_none() {
+            let ticket = j.exercise_ggm_envelope(&alice, &bob, &network)?;
+            ggm_ticket = Some(ticket);
+            j.say(format_args!("single-use GGM ticket {ticket} opened SealedGgEnvelope ({GGM_PAY} lamports to bob) and refused reuse"));
+        }
+
+        if flow_active {
+            let (cleared_seq, tick) = j.exercise_flow_curve_clearing(dir, &mut buyer, cm, &pool_env, &network)?;
+            flow_cleared = Some((cleared_seq, tick));
+            j.say(format_args!("crossing FlowCurveOrders cleared via same-block Op::Flow in batch {cleared_seq} (tick {tick}) and settled on L1"));
+        }
+    }
+
     let end = j.l1.observe_vault()?;
-    println!("{}", json!({ "batches_settled": end.seq, "vault": Pubkey::new_from_array(j.m.vault_address()?).to_string(), "vault_lamports": end.vault_lamports, "seconds": j.begun.elapsed().as_secs() }));
+    println!("{}", json!({
+        "batches_settled": end.seq,
+        "vault": Pubkey::new_from_array(j.m.vault_address()?).to_string(),
+        "vault_lamports": end.vault_lamports,
+        "oblivious_snapshot_settled": snap_settled,
+        "oblivious_pool_buckets": bucket_count,
+        "shielded_note_cm": shielded_note_cm,
+        "ggm_ticket": ggm_ticket,
+        "flow_cleared_seq": flow_cleared.map(|(s, _)| s),
+        "flow_clearing_tick": flow_cleared.map(|(_, t)| t),
+        "seconds": j.begun.elapsed().as_secs(),
+    }));
     Ok(())
 }
 
@@ -327,4 +885,87 @@ pub fn seed_agent(dir: &Path, payer_key: &Path, lamports: u64, patience: Duratio
     j.certified()?;
     j.say(format_args!("the agent {} has {lamports} lamports, in batch {seq}, and nobody has a key of it", Pubkey::new_from_array(address_of(&key))));
     Ok(address)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use dsig_solana_wire::bridge_vault::{VAULT_LEN, members_root};
+    use dsig_solana_wire::samasika::{TIP_BYTES, Tip};
+    use ed25519_dalek::Signer as _;
+    use panzk_zkvm::solana_squared::batch::publish;
+    use panzk_zkvm::solana_squared::step::Ledger;
+
+    #[test]
+    fn oblivious_l1_snapshot_payload_verifies_and_rejects_tampering() {
+        let keys: Vec<SigningKey> = (1u8..=4).map(|i| SigningKey::from_bytes(&[i; 32])).collect();
+        let pubkeys: Vec<[u8; 32]> = keys.iter().map(|k| k.verifying_key().to_bytes()).collect();
+        let instance = [0x42; 32];
+        let handoff = Handoff {
+            instance,
+            epoch: 0,
+            prev_entry: [0; 32],
+            prev_closing_batch: [0; 32],
+            members_root: members_root(&HostKeccak256, pubkeys.as_flattened()),
+            committee_size: 4,
+            fault_bound: 1,
+            quorum: 3,
+        };
+        let data = b"journey snapshot da bytes";
+        let (zoda, coded) = publish(data).unwrap();
+        let header = Header {
+            instance,
+            epoch: 0,
+            seq: 2,
+            prev_state: Ledger::default().commitment(),
+            post_state: [0x19; 50],
+            zoda,
+            inbox: 0,
+            inbox_chain: [0; 32],
+            exits_root: [0; 32],
+            exits_total: 0,
+            tip: Tip::from_bytes(&[0; TIP_BYTES]),
+            trail: [0; 32],
+        };
+        let availability = Availability::open(&header, data, &coded).unwrap();
+        let msg = cert_message(&header.digest(&HostKeccak256));
+        let cert = Certificate {
+            members: pubkeys.clone(),
+            signatures: (0..3u32).map(|i| (i, keys[i as usize].sign(&msg).to_bytes())).collect(),
+        };
+        let mut package = vec![0u8]; // 0 walk steps
+        package.extend(header.to_bytes());
+        package.extend([cert.members.len() as u8, cert.signatures.len() as u8]);
+        package.extend(cert.members.as_flattened());
+        for (i, s) in &cert.signatures {
+            package.push(*i as u8);
+            package.extend(s);
+        }
+        package.push(availability.word_vars);
+        package.extend(availability.published);
+        package.extend(availability.sample.to_bytes());
+
+        let mut vault = vec![0u8; VAULT_LEN];
+        vault[V_SEQ..V_SEQ + 8].copy_from_slice(&3u64.to_le_bytes());
+        vault[V_STATE..V_LAST_BATCH].copy_from_slice(&header.post_state);
+        vault[V_LAST_BATCH..V_SEQ].copy_from_slice(&header.leaves(&HostKeccak256));
+
+        let payload = json!({
+            "settled": "3",
+            "from": "0",
+            "vault_hex": hex::encode(&vault),
+            "records": [{ "seq": "2", "data_hex": "" }],
+            "light_hex": hex::encode(&package),
+        });
+        assert_eq!(verify_oblivious_l1_snapshot_payload(&handoff, &payload, 2).unwrap(), (3, vault.len(), 1));
+        assert!(verify_oblivious_l1_snapshot_payload(&handoff, &payload, 3).is_err());
+
+        for offset in [V_SEQ, V_STATE, V_LAST_BATCH] {
+            let mut bad_vault = vault.clone();
+            bad_vault[offset] ^= 1;
+            let mut bad = payload.clone();
+            bad["vault_hex"] = json!(hex::encode(&bad_vault));
+            assert!(verify_oblivious_l1_snapshot_payload(&handoff, &bad, 2).is_err(), "tampered offset {offset}");
+        }
+    }
 }

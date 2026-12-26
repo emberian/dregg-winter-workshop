@@ -849,7 +849,7 @@ mod tests {
         assert!(found.iter().all(|f| f.0 != crate::ops::Found::Bad), "{found:?}");
     }
 
-    /// Producers keep what they signed beside their keys, and every node reads the members' keys of slot encryption.
+    /// Producers keep what they signed beside their keys, every committee seat receives its flow-key share and single-use GGM ticket keys, and two seat-vouched relays roll out cleanly.
     #[cfg(unix)]
     #[test]
     fn a_network_of_producers_has_its_files() {
@@ -858,6 +858,12 @@ mod tests {
         // Nobody has a stake there that votes for nothing, by the operator's own hand: the faucet, which this network has, has none of the token.
         let has: Vec<_> = network.holders().unwrap().iter().map(|x| x.0).collect();
         assert!(has == network.producers.as_ref().unwrap().keys().unwrap() && !network.faucet_pubkey_hex.is_empty());
+        // Multi-seat staked clusters generate single-use GGM ticket slabs, FlowCurve epoch keys + per-seat secrets, and 2 distinct seat-vouched onion relays.
+        let slab = network.ticket_slab.as_ref().expect("multi-seat ticket_slab");
+        assert_eq!(slab.roots_hex.len(), 5);
+        let flow_key = network.genesis_pool.as_ref().expect("pool").flow_key().unwrap().expect("multi-seat flow_epoch_key");
+        assert_eq!(flow_key.seat_pubkeys.len(), 5);
+        crate::onion::OnionRoute::of(&network).expect("multi-seat 2-hop seat-vouched relays");
         for n in &h.m.nodes {
             let unit = fs::read_to_string(h.path(&format!("out/units/solana-squared-{}.service", n.unit_name))).unwrap();
             is_let_write(&unit, &RoleConfig::load(h.path(&format!("out/configs/{}.toml", n.unit_name))).unwrap(), &network);
@@ -868,6 +874,25 @@ mod tests {
             let c = h.config(name);
             assert!(c.secret_key_file.as_ref().unwrap().starts_with(h.at(name).join(OWN)) && c.secret_key_file.as_ref().unwrap().exists() && c.payer_key_file.as_ref().unwrap().exists());
             assert!(crate::slots::load(&network, &c.network_manifest.with_file_name("slot-keys")).unwrap().is_some() == network.slot_keys.is_some());
+        }
+        let tickets = crate::tickets::Tickets::of(&network).unwrap().expect("tickets");
+        let handoff = network.handoff().unwrap();
+        for n in h.m.nodes.iter().filter(|n| n.role == RoleKind::Committee) {
+            let (ok, calls) = h.rollout(true, &n.unit_name);
+            assert!(ok, "{calls}");
+            let c = h.config(&n.unit_name);
+            let flow_file = c.flow_secret_file.as_ref().expect("committee flow_secret_file");
+            assert!(flow_file.exists(), "missing {}", flow_file.display());
+            let secret = panzk_zkvm::solana_squared::flow_curve::FlowSeatSecret::from_bytes(&fs::read(flow_file).unwrap()).unwrap();
+            assert_eq!(u32::from(secret.seat), n.member_index.unwrap());
+            assert!(secret.is_of(&flow_key));
+            let master = crate::config::load_secret_32(c.member_master_seed_file.as_ref().unwrap()).unwrap();
+            crate::tickets::Keys::open(&tickets, &handoff, n.member_index.unwrap(), &master, &Default::default()).unwrap();
+        }
+        for relay in ["relay-first", "relay-second"] {
+            let (ok, calls) = h.rollout(true, relay);
+            assert!(ok, "{calls}");
+            assert!(h.at(relay).join(format!("etc/keys/{relay}.key")).exists());
         }
     }
 
