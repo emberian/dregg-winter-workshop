@@ -49,7 +49,7 @@ use panzk_zkvm::solana_squared::operator;
 use panzk_zkvm::solana_squared::private_l3::{Hidden, Pays, PrivateLeg};
 use panzk_zkvm::solana_squared::routed_nullifiers::{spend_from_bytes, spend_to_bytes};
 use panzk_zkvm::solana_squared::shielded_amm::{
-    Buy, Consolidation, FlowBatch, Op as ShieldedOp, Opening as TxOpening, Proven, Routed, SLOTS, ShieldedKey, ShieldedLeg, Spend, Swap as ShieldedSwap, View as ShieldedView, WayOut,
+    Buy, Consolidation, FlowBatch, FlowSelfSettle, Op as ShieldedOp, Opening as TxOpening, Proven, Routed, SLOTS, ShieldedKey, ShieldedLeg, Spend, Swap as ShieldedSwap, View as ShieldedView, WayOut,
 };
 use panzk_zkvm::solana_squared::step::stuck::StuckProof;
 use panzk_zkvm::solana_squared::step::child::{ChildLeg, Code, Settles};
@@ -1298,6 +1298,10 @@ pub fn write_claim_proof(w: &mut BinWriter, p: &Proof) -> Result<(), String> {
                     w.u8(6);
                     w.bytes(&f.to_bytes());
                 }
+                ShieldedOp::FlowSelfSettle(s) => {
+                    w.u8(7);
+                    w.bytes(&s.to_bytes());
+                }
                 ShieldedOp::Bought(buys) => {
                     w.u8(2);
                     w.u32(buys.len() as u32);
@@ -1994,6 +1998,7 @@ pub fn read_claim_proof(r: &mut BinReader<'_>) -> Option<Proof> {
                     ShieldedOp::Pay { spend, out, salt, opening: TxOpening { exits: vec![], keys } }
                 }
                 6 => ShieldedOp::Flow(Box::new(FlowBatch::from_bytes(r.slice(64 << 20)?)?)),
+                7 => ShieldedOp::FlowSelfSettle(Box::new(FlowSelfSettle::from_bytes(r.slice(16 << 20)?)?)),
                 4 => ShieldedOp::Renew { spend: Box::new(Spend::from_bytes(r.slice(8 << 20)?)?), salt: r.root()? },
                 8 => ShieldedOp::Consolidate { consolidation: Box::new(Consolidation::from_bytes(r.slice(16 << 20)?)?), salt: r.root()? },
                 _ => return None,
@@ -2408,6 +2413,14 @@ pub enum MempoolAction {
         /// What a gated pool asks for ([`crate::doors`]): `credentials::Admission::to_bytes`.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         admission_hex: Option<String>,
+    },
+    /// Owner self-settlement of one cleared keeperless flow-curve escrow (`PanZk.Pool.FlowSelfSettle`):
+    /// consumes `escrow_cm_hex` from `Pending` once and inserts the two payout notes `(money_record, goods_record)`.
+    FlowSelfSettle {
+        escrow_cm_hex: String,
+        money_record: ShieldedRecordWire,
+        goods_record: ShieldedRecordWire,
+        proof_hex: String,
     },
     /// Submit a `2.1–2.4 kB` single-use common-matrix GGM envelope (`SingleUseTicketEnvelope::to_bytes`),
     /// carrying `CombinatorialIntent`, submitter-bound `.zolean` `(SLBC, SLRN)` supercompiler bounties,

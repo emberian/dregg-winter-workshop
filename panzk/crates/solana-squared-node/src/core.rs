@@ -1605,8 +1605,28 @@ impl Common {
                 "passed": hashes(&mut c.passed.iter()), "leftOut": hashes(&mut c.left_out.iter()),
             })
         });
+        let pending_flow_settles: Vec<Value> = s
+            .notes
+            .as_ref()
+            .map(|n| {
+                n.pending()
+                    .iter()
+                    .map(|(cm, c)| {
+                        json!({
+                            "escrowCm": hex::encode(cm),
+                            "tick": c.tick,
+                            "price": dec(c.price),
+                            "size": dec(c.size),
+                            "kBuy": dec(c.k_buy),
+                            "kSell": dec(c.k_sell),
+                        })
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let flow_pending_base = s.notes.as_ref().map(|n| hex::encode(n.flow_pending_base()));
         json!({
-            "window": window, "cleared": cleared,
+            "window": window, "cleared": cleared, "pendingFlowSettles": pending_flow_settles, "flowPendingBase": flow_pending_base,
             "batches": dec(s.seq), "slot": dec(s.ledger.slot), "commitment": hex::encode(s.ledger.commitment()),
             "light": self.view().and_then(|v| v.package(self.walk(v.header.epoch)).ok()).map_or(String::new(), hex::encode), "of": of,
             "agents": s.agents.iter().map(|(k, a)| crate::agent::shown(k, a, s.ledger.slot + 1)).collect::<Vec<_>>(),

@@ -12,14 +12,14 @@
 //! at every number, and the one seal that a seat gives of each would be gone. The seats count for their stake, by the table that the votes for the block are weighed by. The block has the openings, and what
 //! shows them ([`Shows`]) goes with its batch: a node keeps no batch, and a member votes for none, whose openings it has not checked ([`check_opened`]).
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 use dsig_field::keccak::digest50_framed;
 use dsig_solana_wire::finality::AnchorSeal;
 use panzk_zkvm::solana_squared::{Digest, NATIVE};
 use panzk_zkvm::solana_squared::flow_admit::{AdmitStatement, FLOW_ADMIT_MAX_LOTS, FlowAdmissionProof, verify_flow_admission};
-use panzk_zkvm::solana_squared::flow_curve::{FlowBatchAccumulator, FlowBatchAggregate, FlowOrderCiphertext};
-use panzk_zkvm::solana_squared::shielded_amm::{Hash, flow_venue, note_asset};
+use panzk_zkvm::solana_squared::flow_curve::{FlowBatchAggregate, FlowOrderCiphertext};
+use panzk_zkvm::solana_squared::shielded_amm::{AdmittedFlow, Hash, flow_venue, note_asset};
 use panzk_zkvm::solana_squared::slot_encrypt::SingleUseTicketEnvelope;
 use serde::{Deserialize, Serialize};
 
@@ -72,31 +72,42 @@ fn flow_admission_rejects_absent_and_malformed_proofs() {
     }
 }
 
-/// The sum of the orders that `p` names, and their escrow notes.
-pub fn sum_of(env: &Env, p: &PublicPart) -> Result<Option<(FlowBatchAggregate, Vec<Hash>)>, String> {
+/// Verify every summed order's mandatory `FlowOrderAdmission` proof and accumulate the admitted sum.
+pub fn admitted_flow<'a>(env: &'a Env, p: &PublicPart) -> Result<Option<AdmittedFlow<'a>>, String> {
     if p.flow_items.is_empty() {
         return Ok(None);
     }
     if p.flow_items.len() < LEAST_ORDERS || !p.flow_items.is_sorted_by(|a, b| a < b) {
         return Err("a sum of one order, or of one twice".into());
     }
-    let venue = flow_venue(&env.pool.as_ref().ok_or("no shielded account")?.shielded);
-    let count = u32::try_from(p.flow_items.len()).map_err(|_| "too many flow orders")?;
-    let mut sum = FlowBatchAccumulator::new();
-    let mut notes = Vec::with_capacity(p.flow_items.len());
+    let pool = env.pool.as_ref().ok_or("no shielded account")?;
+    let key = pool.flow_key.as_ref().ok_or("no Flow epoch key")?;
+    let venue = flow_venue(&pool.shielded);
+    let terms = AdmitStatement {
+        venue,
+        money: note_asset(NATIVE),
+        goods: note_asset(pool.shielded.asset),
+        ladder: pool.ladder,
+        most: FLOW_ADMIT_MAX_LOTS,
+    };
+    let mut admitted = AdmittedFlow::new(terms, key);
     for i in &p.flow_items {
         let a = &p.items.get(*i as usize).ok_or("an order that is not in the batch")?.action;
-        let MempoolAction::FlowCurveOrder { flow_ciphertext_wire_hex: x, flow_admit_hex, .. } = a else { return Err("something else than an order in the sum".to_string()) };
-        let c = FlowOrderCiphertext::from_bytes(&hex::decode(x).map_err(|e| e.to_string())?).map_err(|e| format!("an order's ciphertext: {e:?}"))?;
+        let MempoolAction::FlowCurveOrder { flow_ciphertext_wire_hex: x, flow_admit_hex, .. } = a else {
+            return Err("something else than an order in the sum".to_string());
+        };
+        let proof = admission_proof(flow_admit_hex.as_deref())?;
+        let c = FlowOrderCiphertext::from_bytes(&hex::decode(x).map_err(|e| e.to_string())?)
+            .map_err(|e| format!("an order's ciphertext: {e:?}"))?;
         let note = intent_of(a).filter(|n| *n == c.escrow_note_cm && c.venue_id == venue).ok_or("a ciphertext of another order")?;
-        check_flow_admission(env, &c, flow_admit_hex.as_deref())?;
-        sum.push(&c).map_err(|e| format!("the orders' sum: {e:?}"))?;
-        notes.push(note);
+        admitted.push(note, &c, &proof, env.profile())?;
     }
-    if notes.iter().collect::<BTreeSet<_>>().len() != notes.len() {
-        return Err("a sum with one order twice".into());
-    }
-    Ok(Some((sum.finish(count).map_err(|e| format!("the orders' sum: {e:?}"))?, notes)))
+    Ok(Some(admitted))
+}
+
+/// The sum of the orders that `p` names, and their escrow notes.
+pub fn sum_of(env: &Env, p: &PublicPart) -> Result<Option<(FlowBatchAggregate, Vec<Hash>)>, String> {
+    admitted_flow(env, p)?.map(AdmittedFlow::finish).transpose()
 }
 
 impl Inputs {

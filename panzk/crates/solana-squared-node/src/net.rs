@@ -725,6 +725,18 @@ struct FlowSwapRequest {
 }
 
 #[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct FlowSelfSettleRequest {
+    #[serde(alias = "escrow_cm")]
+    escrow_cm: String,
+    #[serde(alias = "money_record")]
+    money_record: WalletRecord,
+    #[serde(alias = "goods_record")]
+    goods_record: WalletRecord,
+    proof: String,
+}
+
+#[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ExitRequest {
     to: String,
@@ -865,6 +877,15 @@ fn swap_action(r: FlowSwapRequest) -> MempoolAction {
         change: r.change.map(Into::into),
         keeper_cap_hex: r.keeper_cap,
         admission_hex: None,
+    }
+}
+
+fn flow_self_settle_action(r: FlowSelfSettleRequest) -> MempoolAction {
+    MempoolAction::FlowSelfSettle {
+        escrow_cm_hex: r.escrow_cm,
+        money_record: r.money_record.into(),
+        goods_record: r.goods_record.into(),
+        proof_hex: r.proof,
     }
 }
 
@@ -1657,6 +1678,7 @@ impl Server {
             },
             "/faucet" => self.act(path, body, |b| parse::<FaucetRequest>(b).map(|r| MempoolAction::ShieldedFaucet { payment_address_hex: r.address })).await,
             "/swap" => self.act(path, body, |b| admitted(b, |b| parse(b).map(swap_action))).await,
+            "/flow-settle" | "/swap/settle" => self.act(path, body, |b| parse(b).map(flow_self_settle_action)).await,
             "/exit" => self.act(path, body, |b| admitted(b, |b| parse(b).map(exit_action))).await,
             "/renew" => self.act(path, body, |b| admitted(b, |b| parse(b).map(renew_action))).await,
             "/consolidate" => self.act(path, body, |b| parse(b).map(consolidate_action)).await,

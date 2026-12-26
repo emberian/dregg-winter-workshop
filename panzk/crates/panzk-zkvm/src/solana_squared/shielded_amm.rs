@@ -59,7 +59,7 @@ use dreggference_wire::pool5_banked::{BankedCircuit, prove_banked_sbf};
 use dsig_binfield::{BinZkProfile, Destination};
 use dsig_field::rng::XofRng;
 use dsig_sheetpan::sorted_gap_nft::BatchInsertWitness;
-use dsig_slab::slab_circuit::{LoadedSlabCircuit, prove_slab_circuit};
+use dsig_slab::slab_circuit::{LoadedSlabCircuit, SlabCircuitProof, prove_slab_circuit};
 use dsig_solana_wire::claim_run::{self, Head, Refused, shielded as on_l1};
 use dsig_solana_wire::pcs::SolanaSecurityTier;
 use dsig_solana_wire::keccak::HostKeccak256;
@@ -74,9 +74,9 @@ use super::fission_lob::{self, LobKey, Orderbook};
 use super::flow_curve::FlowSide;
 use super::flow_keeper::{FlowClear, KeeperFillCap};
 pub use super::flow_settle::l1_flow_key;
-use super::flow_settle::{self, Settled, Terms};
+use super::flow_settle::{self, SelfTerms, Settled, Terms};
 use super::routed_nullifiers::{self, Block, Refusal, RoutedArchive, RoutedParams, RoutedVerifier, SpendTx, closing, cover};
-use super::shielded_note::{LADDER_DEPTH, LADDER_LEVELS, NEAR, SPREAD, TERMS_TAG, consolidate_binding, exit_binding, exit_notes, flow_order_binding_of, flow_settle_binding, intent_notes, pay_binding, renew_binding, renew_notes, swap_binding};
+use super::shielded_note::{LADDER_DEPTH, LADDER_LEVELS, NEAR, SPREAD, TERMS_TAG, consolidate_binding, exit_binding, exit_notes, flow_order_binding_of, flow_self_settle_binding, flow_settle_binding, intent_notes, pay_binding, renew_binding, renew_notes, swap_binding};
 pub use super::shielded_note::{
     CIRCUITS, CLEAR_KEY_SBF, CONSOLIDATE_CIRCUIT, ConsolidateInput, ConsolidateJob, Consolidating, FLOW_KEY_SBF, Hash, NoteRecord, Offer, Owned, Rate, SPEND_KEY_SBF, SecondInput, ShieldedKey, Spending, WayOut, bytes, note_asset, owner_of, pay_to, receive, scope, shield_salt, words,
 };
@@ -215,18 +215,36 @@ pub struct View {
     /// The last roots, newest last.
     pub anchors: Vec<Hash>,
     pub nullifiers: RoutedVerifier,
+    /// Escrows of cleared keeperless flow orders awaiting owner self-settlement (`PanZk.Pool.FlowSelfSettle.Pending`).
+    pub pending: BTreeMap<Hash, FlowClear>,
 }
 
 impl View {
     /// The state of an account with no notes, whose first nullifier epoch is `born`.
     pub fn new(born: u64) -> Self {
-        View { notes: Frontier::default(), anchors: Vec::new(), nullifiers: RoutedVerifier::starting(LADDER, born) }
+        View { notes: Frontier::default(), anchors: Vec::new(), nullifiers: RoutedVerifier::starting(LADDER, born), pending: BTreeMap::new() }
+    }
+
+    /// Bare 50-byte notes-frontier digest before folding any pending keeperless flow escrows.
+    pub fn flow_pending_base(&self) -> Digest {
+        let (next, left) = self.notes.shape();
+        digest50(b"solana-squared.shielded-notes/v1", &[&next.to_le_bytes(), &left])
     }
 
     /// The digest of the notes' tree as it grows: how many notes, and the full nodes left of the next one.
     fn growing(&self) -> Digest {
-        let (next, left) = self.notes.shape();
-        digest50(b"solana-squared.shielded-notes/v1", &[&next.to_le_bytes(), &left])
+        let tree = self.flow_pending_base();
+        if self.pending.is_empty() {
+            return tree;
+        }
+        // Bind the sorted map inside the existing 50-byte growing digest.
+        // The v3 framing and the frozen vault's reader stay unchanged.
+        let mut buf = Vec::with_capacity(self.pending.len() * 65);
+        for (cm, clear) in &self.pending {
+            buf.extend_from_slice(cm);
+            buf.extend_from_slice(&clear.to_bytes());
+        }
+        digest50(b"solana-squared.flow-pending/v1", &[&tree, &buf])
     }
 
     pub fn commitment(&self) -> Root {
@@ -241,7 +259,18 @@ impl View {
 
     pub fn to_bytes(&self) -> Vec<u8> {
         let (next, left) = self.notes.shape();
-        [&next.to_le_bytes()[..], &left, &(self.anchors.len() as u16).to_le_bytes(), self.anchors.as_flattened(), &self.nullifiers.to_bytes()].concat()
+        let has_pending = !self.pending.is_empty();
+        let n_tag = (self.anchors.len() as u16) | if has_pending { 0x8000 } else { 0 };
+        let mut out = [&next.to_le_bytes()[..], &left, &n_tag.to_le_bytes(), self.anchors.as_flattened()].concat();
+        if has_pending {
+            out.extend((self.pending.len() as u32).to_le_bytes());
+            for (cm, clear) in &self.pending {
+                out.extend_from_slice(cm);
+                out.extend_from_slice(&clear.to_bytes());
+            }
+        }
+        out.extend(self.nullifiers.to_bytes());
+        out
     }
 
     pub fn from_bytes(b: &[u8]) -> Option<Self> {
@@ -257,22 +286,52 @@ impl View {
                 notes.left[l][i] = hash(&mut b)?;
             }
         }
-        let (n, mut b) = b.split_first_chunk::<2>()?;
-        let n = usize::from(u16::from_le_bytes(*n));
+        let (n_raw, mut b) = b.split_first_chunk::<2>()?;
+        let n_raw = u16::from_le_bytes(*n_raw);
+        let has_pending = (n_raw & 0x8000) != 0;
+        let n = usize::from(n_raw & 0x7FFF);
+        if n > ANCHORS {
+            return None;
+        }
         let anchors = (0..n).map(|_| hash(&mut b)).collect::<Option<Vec<_>>>()?;
-        (n <= ANCHORS).then_some(View { notes, anchors, nullifiers: RoutedVerifier::from_bytes(b)? })
+        let mut pending = BTreeMap::new();
+        if has_pending {
+            let (p_len, rest) = b.split_first_chunk::<4>()?;
+            b = rest;
+            let p_len = u32::from_le_bytes(*p_len) as usize;
+            if p_len > b.len() / 65 {
+                return None;
+            }
+            for _ in 0..p_len {
+                let cm = hash(&mut b)?;
+                let (c_bytes, rest) = b.split_first_chunk::<33>()?;
+                b = rest;
+                let clear = FlowClear::from_bytes(c_bytes)?;
+                if cm == [0; 32] || !clear.well_formed() || pending.insert(cm, clear).is_some() {
+                    return None;
+                }
+            }
+        }
+        Some(View { notes, anchors, nullifiers: RoutedVerifier::from_bytes(b)?, pending })
+    }
+
+    /// Record a cleared keeperless escrow awaiting owner self-settlement (Lean `Pending`, preserving `Nodup`).
+    pub(super) fn add_pending(&mut self, cm: Hash, clear: FlowClear) -> Result<(), String> {
+        if cm == [0; 32] || self.pending.contains_key(&cm) {
+            return Err("zero or duplicate pending flow escrow commitment".into());
+        }
+        self.pending.insert(cm, clear);
+        Ok(())
+    }
+
+    /// Consume a pending cleared escrow once (Lean `Pending.take`, `self_settle_nullifier_prevents_double_claim`).
+    pub(super) fn take_pending(&mut self, cm: &Hash) -> Result<FlowClear, String> {
+        self.pending.remove(cm).ok_or_else(|| "no pending cleared flow escrow with this commitment".into())
     }
 
     /// What [`RoutedVerifier::commitment`] is in `shown` ([`Self::shown`]), when that is of the account whose commitment is `account`.
     pub fn nullifiers_of(shown: &[u8], account: &Root) -> Option<Digest> {
-        let (growing, rest) = shown.split_at_checked(50)?;
-        let (n, rest) = rest.split_first_chunk::<2>()?;
-        let (anchors, rest) = rest.split_at_checked(32 * usize::from(u16::from_le_bytes(*n)))?;
-        let (head, rest) = rest.split_at_checked(32)?;
-        let (active, rest) = rest.split_at_checked(100)?;
-        let (open, closed) = rest.split_at_checked(66 * (LADDER.levels as usize + 1))?;
-        let nullifiers = digest50(b"solana-squared.routed-nullifiers/v2", &[head, &active[..50], &active[50..], open, closed]);
-        (short(&digest50(b"solana-squared.shielded/v3", &[growing, anchors, &nullifiers])) == *account).then_some(nullifiers)
+        super::shielded_note::nullifiers_commitment_of_shown(shown, account)
     }
 
     /// Close every nullifier epoch before `epoch`.
@@ -806,26 +865,83 @@ pub struct FlowSpend {
     pub ciphertext: Hash,
 }
 
-/// The orders of a flow curve, paid in the block that clears them (Lean `PanZk.Pool.FlowKeeperSettle`).
+/// The orders of a flow curve cleared in one block (Lean `PanZk.Pool.FlowKeeperSettle` & `FlowSelfSettle.Hybrid`):
+/// `orders` are settled in-block by a keeper, and `waiting` are keeperless orders recorded in `View::pending` at `paid.clear`.
 #[derive(Clone, Debug)]
 pub struct FlowBatch {
-    /// The orders, all that the batch's sums are of.
+    /// Kept orders settled in-block by a keeper.
     pub orders: Vec<FlowSpend>,
+    /// Keeperless orders whose escrows enter `View::pending` for later owner `Op::FlowSelfSettle`.
+    pub waiting: Vec<FlowSpend>,
     pub paid: FlowPaid,
+}
+
+/// Owner self-settlement of one cleared keeperless flow order (Lean `PanZk.Pool.FlowSelfSettle`).
+#[derive(Clone, Debug)]
+pub struct FlowSelfSettle {
+    pub escrow_cm: Hash,
+    /// Commitments of the two minted notes `[to_money, to_goods]`.
+    pub notes: [Hash; 2],
+    /// Encrypted amount memos `[money, goods]` (`seal_flow_amount`).
+    pub amounts: [[u8; 24]; 2],
+    pub proof: SlabCircuitProof,
+    pub salt: Root,
+}
+
+impl FlowSelfSettle {
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let p = self.proof.to_bytes();
+        let mut b = Vec::with_capacity(32 * 3 + 48 + 32 + 4 + p.len());
+        b.extend_from_slice(&self.escrow_cm);
+        b.extend_from_slice(&self.notes[0]);
+        b.extend_from_slice(&self.notes[1]);
+        b.extend_from_slice(&self.amounts[0]);
+        b.extend_from_slice(&self.amounts[1]);
+        b.extend_from_slice(&bytes(&self.salt));
+        b.extend_from_slice(&(p.len() as u32).to_le_bytes());
+        b.extend_from_slice(&p);
+        b
+    }
+
+    pub fn from_bytes(b: &[u8]) -> Option<Self> {
+        let (escrow_cm, b) = b.split_first_chunk::<32>()?;
+        let (m, b) = b.split_first_chunk::<32>()?;
+        let (g, b) = b.split_first_chunk::<32>()?;
+        let (am, b) = b.split_first_chunk::<24>()?;
+        let (ag, b) = b.split_first_chunk::<24>()?;
+        let (salt_b, b) = b.split_first_chunk::<32>()?;
+        let (len, b) = b.split_first_chunk::<4>()?;
+        let len = u32::from_le_bytes(*len) as usize;
+        if b.len() != len {
+            return None;
+        }
+        let proof = SlabCircuitProof::from_bytes(b)?;
+        Some(FlowSelfSettle {
+            escrow_cm: *escrow_cm,
+            notes: [*m, *g],
+            amounts: [*am, *ag],
+            proof,
+            salt: words(salt_b),
+        })
+    }
 }
 
 /// How they are paid: what the batch cleared at, the notes and the proofs. A batch's public part has this, and its orders beside it.
 #[derive(Clone, Debug)]
 pub struct FlowPaid {
-    /// What the two notes of each order hold, for who has their salt alone ([`super::shielded_note::seal_flow_amount`]): the record by which an owner finds them is older than the amounts.
+    /// What the two notes of each kept order hold, for who has their salt alone ([`super::shielded_note::seal_flow_amount`]): the record by which an owner finds them is older than the amounts.
     pub amounts: Vec<[[u8; 24]; 2]>,
     pub clear: FlowClear,
-    /// The money note and the goods note of each order.
+    /// The money note and the goods note of each kept order.
     pub notes: Vec<[Hash; 2]>,
-    /// For each run of [`FLOW_RUN`] (or [`FLOW_RUN_L1`] on L1) orders the grains that came from outside of it and went there, and the proof that it is paid.
+    /// For each run of [`FLOW_RUN`] (or [`FLOW_RUN_L1`] on L1) kept orders the grains that came from outside of it and went there, and the proof that it is paid.
     pub runs: Vec<([u64; 2], Proven)>,
     /// What the pool paid for the grains that the buyers and the sellers do not have of each other. `None` where there are none.
     pub pool_paid: Option<u64>,
+    /// Residual `[into, out]` grains attributable to keeperless `waiting` orders (`[0, 0]` for pure-keeper batches; verified against `clear.bought(demand)` / `clear.sold(demand)` by `Hybrid.crossed`).
+    pub waiting_crossed: [u64; 2],
+    /// Escrow commitments of the batch's keeperless `waiting` orders (empty for pure-keeper batches).
+    pub waiting_escrows: Vec<Hash>,
 }
 
 /// The orders that one proof settles off-chain.
@@ -861,6 +977,23 @@ impl FlowPaid {
     pub fn prove(
         key: &ShieldedKey, scope: &Hash, clear: FlowClear, caps: &[KeeperFillCap], pool_paid: Option<u64>, profile: BinZkProfile, seed: [u8; 32],
     ) -> Result<Self, String> {
+        Self::prove_hybrid(key, scope, clear, caps, [0, 0], Vec::new(), pool_paid, profile, seed)
+    }
+
+    /// Pay the kept orders in `caps` (which may be empty for a pure-keeperless batch), recording `waiting_crossed`
+    /// grains and `waiting_escrows` for the keeperless `waiting` orders of the same clearing (`PanZk.Pool.FlowSelfSettle.Hybrid`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn prove_hybrid(
+        key: &ShieldedKey,
+        scope: &Hash,
+        clear: FlowClear,
+        caps: &[KeeperFillCap],
+        waiting_crossed: [u64; 2],
+        waiting_escrows: Vec<Hash>,
+        pool_paid: Option<u64>,
+        profile: BinZkProfile,
+        seed: [u8; 32],
+    ) -> Result<Self, String> {
         let (mut notes, mut runs) = (Vec::with_capacity(caps.len()), Vec::new());
         let on_l1 = key.on_l1();
         for (i, run) in caps.chunks(flow_run(key)).enumerate() {
@@ -881,7 +1014,7 @@ impl FlowPaid {
             let mint = cap.mint(&clear, &note_asset(NATIVE), &note_asset(key.asset)).ok_or("Invalid flow mint.")?;
             Ok::<_, String>([super::shielded_note::seal_flow_amount(&mint.money)?, super::shielded_note::seal_flow_amount(&mint.goods)?])
         }).collect::<Result<Vec<_>, _>>()?;
-        Ok(FlowPaid { clear, notes, runs, pool_paid, amounts })
+        Ok(FlowPaid { clear, notes, runs, pool_paid, amounts, waiting_crossed, waiting_escrows })
     }
 
     pub fn to_bytes(&self) -> Vec<u8> {
@@ -897,6 +1030,12 @@ impl FlowPaid {
             b.extend(p);
         }
         b.extend(self.amounts.as_flattened().as_flattened());
+        if self.waiting_crossed != [0, 0] || !self.waiting_escrows.is_empty() {
+            b.extend(self.waiting_crossed[0].to_le_bytes());
+            b.extend(self.waiting_crossed[1].to_le_bytes());
+            b.extend((self.waiting_escrows.len() as u32).to_le_bytes());
+            b.extend(self.waiting_escrows.as_flattened());
+        }
         b
     }
 
@@ -926,16 +1065,34 @@ impl FlowPaid {
             _ => return None,
         };
         let notes = notes.as_chunks::<32>().0.as_chunks::<2>().0.to_vec();
-        let amounts = b.as_chunks::<24>().0.as_chunks::<2>().0.to_vec();
-        if b.len() != n.checked_mul(48)? {
-            return None;
-        }
-        Some(FlowPaid { clear: FlowClear::from_bytes(clear)?, notes, runs, pool_paid, amounts })
+        let amt_bytes = n.checked_mul(48)?;
+        let (amt_slice, tail) = b.split_at_checked(amt_bytes)?;
+        let (waiting_crossed, waiting_escrows) = if tail.is_empty() {
+            ([0, 0], Vec::new())
+        } else {
+            let (wc0, rest) = tail.split_first_chunk::<8>()?;
+            let (wc1, rest) = rest.split_first_chunk::<8>()?;
+            let (wn, rest) = rest.split_first_chunk::<4>()?;
+            let wn = u32::from_le_bytes(*wn) as usize;
+            if rest.len() != wn.checked_mul(32)? {
+                return None;
+            }
+            let escrows = rest.as_chunks::<32>().0.to_vec();
+            ([u64::from_le_bytes(*wc0), u64::from_le_bytes(*wc1)], escrows)
+        };
+        let amounts = amt_slice.as_chunks::<24>().0.as_chunks::<2>().0.to_vec();
+        Some(FlowPaid { clear: FlowClear::from_bytes(clear)?, notes, runs, pool_paid, amounts, waiting_crossed, waiting_escrows })
     }
 
-    /// The grains that came from outside of the orders and went there.
-    pub fn crossed(&self) -> [u128; 2] {
+    /// The grains that came from outside of the kept orders alone.
+    pub fn kept_crossed(&self) -> [u128; 2] {
         [0, 1].map(|i| self.runs.iter().map(|r| u128::from(r.0[i])).sum())
+    }
+
+    /// The grains that came from outside of all orders in the batch (`kept` + `waiting`) and went there.
+    pub fn crossed(&self) -> [u128; 2] {
+        let kept = self.kept_crossed();
+        [kept[0] + u128::from(self.waiting_crossed[0]), kept[1] + u128::from(self.waiting_crossed[1])]
     }
 
     /// The order to the pool, and what the account moves by it.
@@ -953,61 +1110,194 @@ impl FlowPaid {
     }
 }
 
+/// A receiver's admitted sum, built under its own market and epoch key. No
+/// fields of this object are read from the serialized shielded leg.
+pub struct AdmittedFlow<'a> {
+    terms: super::flow_admit::AdmitStatement,
+    epoch: &'a super::flow_curve::FlowEpochKey,
+    sum: super::flow_curve::FlowBatchAccumulator,
+    orders: BTreeMap<Hash, Hash>,
+    notes: Vec<Hash>,
+}
+
+impl<'a> AdmittedFlow<'a> {
+    pub fn new(terms: super::flow_admit::AdmitStatement, epoch: &'a super::flow_curve::FlowEpochKey) -> Self {
+        Self { terms, epoch, sum: super::flow_curve::FlowBatchAccumulator::new(), orders: BTreeMap::new(), notes: vec![] }
+    }
+
+    pub fn push(&mut self, cm: Hash, ct: &super::flow_curve::FlowOrderCiphertext,
+        proof: &super::flow_admit::FlowAdmissionProof, profile: BinZkProfile) -> Result<(), String> {
+        if self.orders.contains_key(&cm) {
+            return Err("a sum with one order twice".into());
+        }
+        super::flow_admit::verify_flow_admission(&self.terms, &cm, self.epoch, ct, proof, profile)?;
+        self.sum.push(ct).map_err(|e| format!("the orders' sum: {e:?}"))?;
+        self.orders.insert(cm, super::shielded_note::flow_ciphertext_digest(&ct.to_bytes()));
+        self.notes.push(cm);
+        Ok(())
+    }
+
+    pub fn finish(self) -> Result<(super::flow_curve::FlowBatchAggregate, Vec<Hash>), String> {
+        let n = u32::try_from(self.notes.len()).map_err(|_| "too many flow orders")?;
+        Ok((self.sum.finish(n).map_err(|e| format!("the orders' sum: {e:?}"))?, self.notes))
+    }
+
+    pub fn open(self, scope: Hash, seq: u64, shares: &[super::flow_curve::FlowBatchShare]) -> Result<OpenedFlow, String> {
+        let Self { terms, epoch, sum, orders, notes } = self;
+        let n = u32::try_from(notes.len()).map_err(|_| "too many flow orders")?;
+        if n < 2 {
+            return Err("a sum of fewer than two orders".into());
+        }
+        let aggregate = sum.finish(n).map_err(|e| format!("the orders' sum: {e:?}"))?;
+        let demand = super::flow_curve::reconstruct_excess_demand(epoch, &aggregate, seq, shares)
+            .map_err(|e| format!("the opening of the sum: {e:?}"))?;
+        Ok(OpenedFlow { scope, seq, terms, orders, notes, demand })
+    }
+}
+
+/// The signed opening carried by the receiver for this batch alone. The
+/// checked ciphertext digests bind the opening to the spends in the leg.
+#[derive(Debug)]
+pub struct OpenedFlow {
+    scope: Hash,
+    seq: u64,
+    terms: super::flow_admit::AdmitStatement,
+    orders: BTreeMap<Hash, Hash>,
+    notes: Vec<Hash>,
+    demand: super::flow_curve::AggregateExcessDemand,
+}
+
+impl OpenedFlow {
+    pub fn seq(&self) -> u64 { self.seq }
+    pub fn demand(&self) -> &super::flow_curve::AggregateExcessDemand { &self.demand }
+    pub fn notes(&self) -> &[Hash] { &self.notes }
+
+    fn check(&self, key: &ShieldedKey, scope: &Hash, f: &FlowBatch) -> Result<(), String> {
+        let c = f.paid.clear;
+        if *scope != self.scope || self.terms.venue != flow_venue(key)
+            || self.terms.money != note_asset(NATIVE) || self.terms.goods != note_asset(key.asset)
+            || !FlowClear::candidates(&self.terms.ladder, &self.demand).contains(&c)
+            || self.orders.len() != f.orders.len() + f.waiting.len()
+            || f.orders.iter().chain(&f.waiting).any(|o| self.orders.get(&o.spend.made[0]) != Some(&o.ciphertext)) {
+            return Err("a deferred clearing outside the admitted sum".into());
+        }
+        let [into, out] = f.paid.kept_crossed();
+        let (a, b) = (c.bought(&self.demand) + out, c.sold(&self.demand) + into);
+        if f.paid.waiting_crossed.map(u128::from) != [a.saturating_sub(b), b.saturating_sub(a)] {
+            return Err("deferred grains differ from the signed opening".into());
+        }
+        Ok(())
+    }
+}
+
 impl FlowBatch {
     pub fn to_bytes(&self) -> Vec<u8> {
-        let mut b = (self.orders.len() as u32).to_le_bytes().to_vec();
-        for o in &self.orders {
-            let s = o.spend.to_bytes();
-            b.extend(o.until.to_le_bytes());
-            b.extend(o.ciphertext);
-            b.extend((s.len() as u32).to_le_bytes());
-            b.extend(s);
+        let write_spends = |b: &mut Vec<u8>, spends: &[FlowSpend]| {
+            b.extend((spends.len() as u32).to_le_bytes());
+            for o in spends {
+                let s = o.spend.to_bytes();
+                b.extend(o.until.to_le_bytes());
+                b.extend(o.ciphertext);
+                b.extend((s.len() as u32).to_le_bytes());
+                b.extend(s);
+            }
+        };
+        let mut b = Vec::new();
+        write_spends(&mut b, &self.orders);
+        let paid_b = self.paid.to_bytes();
+        if self.waiting.is_empty() {
+            b.extend(paid_b);
+            return b;
         }
-        b.extend(self.paid.to_bytes());
+        // High bit of the order count marks a length-prefixed payment followed by deferred spends.
+        b[3] |= 0x80;
+        b.extend((paid_b.len() as u32).to_le_bytes());
+        b.extend(paid_b);
+        write_spends(&mut b, &self.waiting);
         b
     }
 
     pub fn from_bytes(b: &[u8]) -> Option<Self> {
-        let (n, mut b) = b.split_first_chunk::<4>()?;
-        let mut orders = Vec::new();
-        for _ in 0..u32::from_le_bytes(*n) {
-            let (head, rest) = b.split_first_chunk::<44>()?;
-            let (s, rest) = rest.split_at_checked(u32::from_le_bytes(head[40..].try_into().expect("4 bytes")) as usize)?;
-            let until = u64::from_le_bytes(head[..8].try_into().expect("8 bytes"));
-            orders.push(FlowSpend { spend: Spend::from_bytes(s)?, until, ciphertext: head[8..40].try_into().expect("32 bytes") });
-            b = rest;
+        let read_spends = |b: &mut &[u8], mask: u32| -> Option<Vec<FlowSpend>> {
+            let (n, rest) = b.split_first_chunk::<4>()?;
+            *b = rest;
+            let n = (u32::from_le_bytes(*n) & mask) as usize;
+            let mut out = Vec::with_capacity(n.min(1024));
+            for _ in 0..n {
+                let (head, rest) = b.split_first_chunk::<44>()?;
+                let (s, rest) = rest.split_at_checked(u32::from_le_bytes(head[40..].try_into().expect("4 bytes")) as usize)?;
+                let until = u64::from_le_bytes(head[..8].try_into().expect("8 bytes"));
+                out.push(FlowSpend { spend: Spend::from_bytes(s)?, until, ciphertext: head[8..40].try_into().expect("32 bytes") });
+                *b = rest;
+            }
+            Some(out)
+        };
+        let mut cur = b;
+        let hybrid = *b.get(3)? & 0x80 != 0;
+        let orders = read_spends(&mut cur, 0x7fff_ffff)?;
+        if !hybrid {
+            return Some(FlowBatch { orders, waiting: vec![], paid: FlowPaid::from_bytes(cur)? });
         }
-        Some(FlowBatch { orders, paid: FlowPaid::from_bytes(b)? })
+        let (paid_len, rest) = cur.split_first_chunk::<4>()?;
+        let (paid_slice, rest) = rest.split_at_checked(u32::from_le_bytes(*paid_len) as usize)?;
+        let paid = FlowPaid::from_bytes(paid_slice)?;
+        cur = rest;
+        let waiting = read_spends(&mut cur, u32::MAX)?;
+        if waiting.is_empty() { return None }
+        cur.is_empty().then_some(FlowBatch { orders, waiting, paid })
     }
 
-    /// The escrow and the two notes of each order.
+    /// The escrow and the two notes of each kept order.
     fn settled(&self) -> Vec<Settled> {
         self.orders.iter().zip(&self.paid.notes).map(|(o, [m, g])| [o.spend.made[0], *m, *g]).collect()
     }
 
-    /// Check that every order is one of this account and is paid.
-    pub fn check(&self, key: &ShieldedKey, scope: &Hash, profile: BinZkProfile) -> Result<(), String> {
+    /// Check that every order is one of this account, every kept order is paid, and waiting escrows are distinct.
+    pub fn check(&self, key: &ShieldedKey, scope: &Hash, profile: BinZkProfile, opening: Option<&OpenedFlow>) -> Result<(), String> {
         let n = self.orders.len();
         let on_l1 = key.on_l1();
         let chunk = flow_run(key);
-        if n == 0 || self.paid.notes.len() != n || self.paid.amounts.len() != n || self.paid.runs.len() != n.div_ceil(chunk) {
-            return Err("a batch of no orders, or without two notes for each and a proof for each run".into());
+        if (n == 0 && self.waiting.is_empty()) || !self.paid.clear.well_formed()
+            || self.paid.notes.len() != n || self.paid.amounts.len() != n || self.paid.runs.len() != n.div_ceil(chunk) {
+            return Err("a malformed flow payment".into());
+        }
+        let mut seen = std::collections::BTreeSet::new();
+        if self.orders.iter().chain(&self.waiting).any(|o| o.spend.made[0] == [0; 32] || !seen.insert(o.spend.made[0]))
+            || !self.paid.waiting_escrows.iter().copied().eq(self.waiting.iter().map(|o| o.spend.made[0])) {
+            return Err("duplicate, zero or mismatched flow escrows".into());
+        }
+        if !self.waiting.is_empty() {
+            if key.out.is_some() {
+                return Err("a frozen vault cannot unwind a pending flow escrow".into());
+            }
+            opening.ok_or("no authenticated opening for deferred orders")?.check(key, scope, self)?;
+        } else if self.paid.waiting_crossed != [0, 0] {
+            return Err("waiting crossed grains without waiting orders".into());
         }
         let venue = flow_venue(key);
         for (run, ([into, out], proof)) in self.settled().chunks(chunk).zip(&self.paid.runs) {
             let t = Terms { venue, money: note_asset(NATIVE), goods: note_asset(key.asset), clear: self.paid.clear, into: *into, out: *out };
             t.check_for(run, &flow_settle_binding(scope), profile, proof, on_l1)?;
         }
-        self.orders.iter().try_for_each(|o| o.spend.check_for(scope, 0, &flow_order_binding_of(scope, &venue, o.until, &o.ciphertext), profile, on_l1))
+        self.orders
+            .iter()
+            .chain(&self.waiting)
+            .try_for_each(|o| o.spend.check_for(scope, 0, &flow_order_binding_of(scope, &venue, o.until, &o.ciphertext), profile, on_l1))
     }
 
     pub fn nullifiers(&self) -> Vec<Hash> {
-        self.orders.iter().flat_map(|o| o.spend.nullifiers).collect()
+        self.orders.iter().chain(&self.waiting).flat_map(|o| o.spend.nullifiers).collect()
     }
 
-    /// The notes it makes, in the tree's order: the two of each order, then each one's change.
+    /// The notes it makes, in the tree's order: the two of each kept order, then each order's change (`orders` then `waiting`).
     pub fn made(&self) -> Vec<Hash> {
-        self.paid.notes.iter().flatten().copied().chain(self.orders.iter().flat_map(|o| [o.spend.made[1], o.spend.made[2]])).collect()
+        self.paid
+            .notes
+            .iter()
+            .flatten()
+            .copied()
+            .chain(self.orders.iter().chain(&self.waiting).flat_map(|o| [o.spend.made[1], o.spend.made[2]]))
+            .collect()
     }
 }
 
@@ -1016,8 +1306,10 @@ pub enum Op {
     /// Notes in the clear, paid for by the transaction's other accounts.
     Shield { notes: Vec<DrgPool5Note>, nonce: u64, opening: Opening },
     Swap(Box<Swap>),
-    /// Every order of a flow curve that cleared, paid.
+    /// Every order of a flow curve that cleared (`orders` paid in-block, `waiting` recorded in `View::pending`).
     Flow(Box<FlowBatch>),
+    /// Owner self-settlement of one cleared keeperless flow escrow (`PanZk.Pool.FlowSelfSettle`).
+    FlowSelfSettle(Box<FlowSelfSettle>),
     /// Children's orders, and what the pool paid for each.
     Bought(Vec<(Buy, u64)>),
     /// Lamports to an address above, and a fee.
@@ -1048,10 +1340,26 @@ impl Op {
             Op::Shield { notes, .. } => (vec![], notes.iter().map(DrgPool5Note::commitment).collect()),
             Op::Swap(s) => (s.intents.iter().flat_map(|x| x.nullifiers).collect(), s.made()),
             Op::Flow(f) => (f.nullifiers(), f.made()),
+            Op::FlowSelfSettle(s) => (vec![], s.notes.to_vec()),
             Op::Bought(buys) => (vec![], buys.iter().map(|(b, paid)| b.note(*paid).commitment()).collect()),
             Op::Exit { spend, .. } | Op::Pay { spend, .. } | Op::Renew { spend, .. } => (spend.nullifiers.to_vec(), spend.made.to_vec()),
             Op::Consolidate { consolidation, .. } => (consolidation.active_nullifiers(), vec![consolidation.out_cm]),
         }
+    }
+
+    fn apply_pending(&self, view: &mut View) -> Result<(), String> {
+        match self {
+            Op::Flow(f) => {
+                for w in &f.waiting {
+                    view.add_pending(w.spend.made[0], f.paid.clear)?;
+                }
+            }
+            Op::FlowSelfSettle(s) => {
+                view.take_pending(&s.escrow_cm)?;
+            }
+            _ => {}
+        }
+        Ok(())
     }
 
     /// Carry it out on `view`, with its proofs checked: what the account moves.
@@ -1138,23 +1446,41 @@ impl Op {
                 m
             }
             Op::Flow(f) => {
-                if key.on_l1() && f.orders.len() > on_l1::MAX_FLOW_ORDERS {
-                    return Err("more flow orders than L1 takes in one leg".into());
+                if key.on_l1() && (!f.waiting.is_empty() || f.orders.len() > on_l1::MAX_FLOW_ORDERS) {
+                    return Err("more flow orders than L1 takes in one leg, or deferred self-settle on L1".into());
                 }
-                if f.orders.iter().any(|o| st.slot > o.until) {
+                if f.orders.iter().chain(&f.waiting).any(|o| st.slot > o.until) {
                     return Err("an order past its last slot".into());
                 }
-                if f.orders.iter().any(|o| !view.anchors.contains(&o.spend.anchor)) {
+                if f.orders.iter().chain(&f.waiting).any(|o| !view.anchors.contains(&o.spend.anchor)) {
                     return Err("a spend under a root the account does not keep".into());
                 }
                 let (ask, m) = f.paid.moves(key)?;
-                f.check(key, scope, profile)?;
+                let opened = book.flow.borrow_mut().take();
+                f.check(key, scope, profile, opened.as_deref())?;
+                for w in &f.waiting {
+                    view.add_pending(w.spend.made[0], f.paid.clear)?;
+                }
                 view.spend(&f.nullifiers(), routed)?;
                 view.add(f.made())?;
                 if let Some((ask, paid)) = ask.zip(f.paid.pool_paid) {
                     book.order(st.tx, key.pool, key.asset, &ask, paid);
                 }
                 m
+            }
+            Op::FlowSelfSettle(s) => {
+                if key.on_l1() {
+                    return Err("L1 flow legs do not yet support deferred self-settle".into());
+                }
+                if !(Opening { exits: vec![], keys: vec![short(&st.key)] }).opens(&st.tx, &s.salt) {
+                    return Err("the transaction does something else".into());
+                }
+                let clear = view.take_pending(&s.escrow_cm)?;
+                let terms = SelfTerms { venue: flow_venue(key), money: note_asset(NATIVE), goods: note_asset(key.asset), clear };
+                terms.check(&[s.escrow_cm, s.notes[0], s.notes[1]], &flow_self_settle_binding(scope), profile, &s.proof)?;
+                view.spend(&[], routed)?;
+                view.add(s.notes)?;
+                [0, 0]
             }
             Op::Bought(buys) => {
                 let mut got = 0i64;
@@ -1344,6 +1670,9 @@ impl ShieldedLeg {
                 proofs.push(slab(&s.proof, CLEAR_KEY_SBF, &clear_words(k, m, &s.rate, &s.back, &slots))?);
             }
             Op::Flow(f) => {
+                if !f.waiting.is_empty() {
+                    return Err("L1 flow legs do not yet support deferred self-settle".into());
+                }
                 let n = f.orders.len();
                 let runs_n = f.paid.runs.len();
                 if n == 0 || n > on_l1::MAX_FLOW_ORDERS || f.paid.notes.len() != n || runs_n != n.div_ceil(FLOW_RUN_L1) {
@@ -1370,8 +1699,8 @@ impl ShieldedLeg {
                     proofs.push(slab(proof, FLOW_KEY_SBF, &pub_words)?);
                 }
             }
-            Op::Bought(_) | Op::Pay { .. } | Op::Consolidate { .. } => {
-                return Err("the orders of a private child, a payment to a market, or consolidation, which L1 does not follow".into());
+            Op::Bought(_) | Op::Pay { .. } | Op::FlowSelfSettle(_) | Op::Consolidate { .. } => {
+                return Err("the orders of a private child, a payment to a market, deferred flow self-settle, or consolidation, which L1 does not follow".into());
             }
         }
         let (account, active) = self.before.l1_image();
@@ -1498,6 +1827,21 @@ impl Shielded {
         Ok(s)
     }
 
+    /// Bare 50-byte notes-frontier digest before folding any pending keeperless flow escrows.
+    pub fn flow_pending_base(&self) -> Digest {
+        self.view.flow_pending_base()
+    }
+
+    /// Cleared keeperless flow escrows awaiting owner self-settlement (`PanZk.Pool.FlowSelfSettle.Pending`).
+    pub fn pending(&self) -> &BTreeMap<Hash, FlowClear> {
+        &self.view.pending
+    }
+
+    /// Restore pending cleared flow escrows after [`Self::restore`].
+    pub fn restore_pending(&mut self, pending: BTreeMap<Hash, FlowClear>) {
+        self.view.pending = pending;
+    }
+
     /// Every nullifier block's full tree.
     pub fn archive(&self) -> &RoutedArchive {
         &self.archive
@@ -1567,6 +1911,7 @@ impl Shielded {
             notes: self.view.notes.clone(),
             anchors: self.view.anchors.clone(),
             nullifiers: self.view.nullifiers.prune(blocks),
+            pending: self.view.pending.clone(),
         }
     }
 
@@ -1625,7 +1970,9 @@ impl Shielded {
         for r in routed {
             next.archive.insert(&r.tx).map_err(|e| format!("a nullifier's insertion: {e:?}"))?;
         }
-        next.finish(&cms)
+        let mut after = next.finish(&cms)?;
+        op.apply_pending(&mut after.view)?;
+        Ok(after)
     }
 
     fn finish(mut self, cms: &[Hash]) -> Result<Self, String> {
@@ -1637,7 +1984,8 @@ impl Shielded {
     fn made(&self, op: Op, moved: [i64; 2], slot: u64) -> Result<Made, String> {
         let (nfs, cms) = op.changes();
         let (next, routed, blocks) = self.stage(&nfs, slot)?;
-        let after = next.finish(&cms)?;
+        let mut after = next.finish(&cms)?;
+        op.apply_pending(&mut after.view)?;
         Ok(Made { after, leg: ShieldedLeg { key: self.key, before: self.part(&blocks), op, routed }, moved })
     }
 
@@ -1683,8 +2031,16 @@ impl Shielded {
 
     /// Pay the orders of a flow curve, at `slot`.
     pub fn flowed(&self, f: FlowBatch, slot: u64) -> Result<Made, String> {
+        if self.key.out.is_some() && !f.waiting.is_empty() {
+            return Err("a frozen vault cannot unwind a pending flow escrow".into());
+        }
         let m = f.paid.moves(&self.key)?.1;
         self.made(Op::Flow(Box::new(f)), m, slot)
+    }
+
+    /// Settle one pending cleared keeperless flow escrow by its owner's `FlowSelfSettle` proof, at `slot`.
+    pub fn self_settled(&self, s: FlowSelfSettle, slot: u64) -> Result<Made, String> {
+        self.made(Op::FlowSelfSettle(Box::new(s)), [0, 0], slot)
     }
 
     /// The owner's part of an order of a flow curve: `owned` becomes the escrow note, change and an empty note.
@@ -1960,8 +2316,11 @@ pub fn proof_bytes(op: &Op) -> BTreeMap<&'static str, usize> {
             m.insert("consolidation", consolidation.proof.byte_len());
         }
         Op::Flow(f) => {
-            m.insert("spends", f.orders.iter().map(|o| o.spend.proof.byte_len()).sum());
+            m.insert("spends", f.orders.iter().chain(&f.waiting).map(|o| o.spend.proof.byte_len()).sum());
             m.insert("settlement", f.paid.runs.iter().map(|r| r.1.byte_len()).sum());
+        }
+        Op::FlowSelfSettle(s) => {
+            m.insert("self_settlement", s.proof.to_bytes().len());
         }
         Op::Shield { .. } | Op::Bought(_) => {}
     }
@@ -2235,7 +2594,7 @@ mod tests {
         assert_eq!((waits.spend.nullifiers[0], ben_made[0].amount + ben_made[1].amount), (s.nullifier(&ben).unwrap(), 700_000));
         let [cat_paid, dan_paid] = [&buy, &sell].map(|c| c.mint(&clear, &note_asset(NATIVE), &note_asset(7)).unwrap());
         let paid = FlowPaid::prove(&s.key, &s.scope(), clear, &[buy, sell], None, profile, [9; 32]).unwrap();
-        let made = s.flowed(FlowBatch { orders: vec![bought, sold], paid }, 3).unwrap();
+        let made = s.flowed(FlowBatch { orders: vec![bought, sold], waiting: Vec::new(), paid }, 3).unwrap();
         made.leg.verify(&s.inst, &LegStatement { key: wide(&s.address), ..state(&made, s.commitment(), 3) }, &Book::default(), profile).unwrap();
         assert_eq!(made.moved, [0, 0]);
         let end = made.after;
@@ -2875,7 +3234,7 @@ mod tests {
             // Wire round-trip preserves L1 FlowPaid.
             let rt = FlowPaid::from_bytes(&paid.to_bytes()).expect("FlowPaid round-trips");
             assert_eq!((&rt.clear, &rt.notes, &rt.pool_paid, rt.runs.len()), (&paid.clear, &paid.notes, &paid.pool_paid, 1));
-            let batch = FlowBatch { orders: vec![fs0, fs1], paid };
+            let batch = FlowBatch { orders: vec![fs0, fs1], waiting: Vec::new(), paid };
             let made = s.flowed(batch, 10).unwrap();
             assert_replay(&s, &made, 10);
             let st = LegStatement {
@@ -2945,6 +3304,7 @@ mod tests {
 
         let expected_out = DrgPool5Note::standard(note_asset(NATIVE), 1_000_000, owner_of(&sk, &out_guard), out_salt);
         assert!(made.after.find(&expected_out.commitment()).is_some());
+        // Tampering with out_cm fails proof verification.
         let Op::Consolidate { consolidation, salt: c_salt } = &made.leg.op else { panic!("expected Op::Consolidate") };
         let mut tampered = (**consolidation).clone();
         tampered.out_cm[0] ^= 1;
@@ -2952,6 +3312,7 @@ mod tests {
         bad_leg.op = Op::Consolidate { consolidation: Box::new(tampered), salt: *c_salt };
         assert!(bad_leg.verify(&INST, &st, &Book::default(), profile).is_err());
 
+        // Replaying the consolidation on `made.after` fails because all 3 nullifiers are spent.
         assert!(made.after.consolidated((**consolidation).clone(), [11, 12, 13, 14], 11).is_err());
     }
 }

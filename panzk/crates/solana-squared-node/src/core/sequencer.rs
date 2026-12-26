@@ -121,6 +121,7 @@ fn desks(a: &MempoolAction) -> bool {
         a,
         MempoolAction::ShieldedFaucet { .. }
             | MempoolAction::FlowCurveOrder { .. }
+            | MempoolAction::FlowSelfSettle { .. }
             | MempoolAction::SealedGgEnvelope { .. }
             | MempoolAction::ShieldedExit { .. }
             | MempoolAction::ShieldedRenew { .. }
@@ -1367,8 +1368,13 @@ impl Sequencer {
 
     fn act(&mut self, c: &mut Common, req_id: Option<u64>, action: MempoolAction) -> Result<(), String> {
         let desk = desks(&action);
-        if let MempoolAction::FlowCurveOrder { keeper_cap_hex: None, .. } = &action {
-            return Err("an order without its keeper's capability: nobody here could pay it when it clears".into());
+        if let MempoolAction::FlowCurveOrder { keeper_cap_hex, flow_admit_hex, .. } = &action {
+            if flow_admit_hex.is_none() {
+                return Err("flow order requires a flow admission proof".into());
+            }
+            if keeper_cap_hex.is_none() && c.env.pool.as_ref().is_some_and(|p| p.shielded.out.is_some()) {
+                return Err("a frozen vault cannot unwind a pending flow escrow".into());
+            }
         }
         if intent_of(&action).is_some_and(|n| self.summed.contains(&n)) {
             return Err(SHUT.into());

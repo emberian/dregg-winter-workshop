@@ -1499,6 +1499,8 @@ fn images_of(named: impl Iterator<Item = Address>, before: &[AccountInfoSnapshot
 /// What a receiver knows: the instances it may meet, and the circuits admitted for programs.
 #[derive(Default)]
 pub struct World {
+    /// The signed sum verified against this batch's admitted orders, scoped like the stake tables.
+    pub flow: Option<Arc<super::shielded_amm::OpenedFlow>>,
     pub chains: BTreeMap<Digest, Chain>,
     /// Receiver-approved DRGRIGHT openings, by instance digest and asset. Independent of proof order.
     pub sub_assets: BTreeMap<(Digest, Asset), (Key, u64)>,
@@ -1626,7 +1628,9 @@ impl<'a> Verifier<'a> {
     }
 
     pub fn of(world: &'a World, form: Form<'a>, stripped: Stripped) -> Self {
-        Verifier { world, form, why: RefCell::default(), stripped, orders: Default::default() }
+        let mut orders = fission::Book::default();
+        orders.flow = RefCell::new(world.flow.clone());
+        Verifier { world, form, why: RefCell::default(), stripped, orders }
     }
 
     /// A digest of the engine as the ledger names it.

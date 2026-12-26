@@ -400,6 +400,7 @@ struct Proved {
 /// The orders of the legs a receiver saw, and what the venues' proofs say of theirs.
 #[derive(Debug, Default)]
 pub struct Book {
+    pub(super) flow: RefCell<Option<std::sync::Arc<super::shielded_amm::OpenedFlow>>>,
     filled: RefCell<BTreeMap<Place, Slips>>,
     venues: RefCell<BTreeMap<Place, Proved>>,
     /// The makers whose quotes were seen: the number each quote names, and the account whose leg it is.
