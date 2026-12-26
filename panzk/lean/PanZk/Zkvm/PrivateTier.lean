@@ -11,8 +11,8 @@ enabled, the record that the run returns lies in the arena's last cells, and of 
 
 * **Padding is inert.** `pad_sat`, `pad_enabled`: lanes that are not enabled satisfy the circuits exactly when the lanes of the run do, and the enabled lanes, whose records are all that the
   book's semantics is of, are the run's. `one_run`: a trace of the sparse book that a verifier's checks accept, of whatever shape, has one run to its root: the touched words, the call
-  records, the exit code and the units of any two statements with the root are the same. `padding_is_inert`: so a padded trace and one that is not padded, with the same root, are of one run, and each
-  proves it.
+  records, the exit code and the units of any two statements with the root are the same. `padding_is_inert` relates a trace to its idle extension in the chosen room.
+  Both have the same public entry words and enabled records. The padded layout is the room's.
 * **The statement carries no length.** `statement_of_room`: the entry's words that a verifier pins are a function of the room and the root (`Room.statement`). `plan_of_room`: the committed table's
   layout, from which the shapes of all messages are computed, is one of the room, whatever lanes the table has. `fuel_within`: what the proof says of the fuel is a bound that the room has.
 -/
@@ -221,19 +221,72 @@ theorem one_run {mem : Heap} {sponge : SpongeRel} {H : Dig → Dig → Dig} (hH 
   obtain ⟨d2, t2, x2, c2⟩ := key sized' e' no'
   exact ⟨d1.trans d2.symm, tape_inj sized.records sized'.records (List.append_cancel_right (t1.trans t2.symm)), x1.trans x2.symm, c1.trans c2.symm⟩
 
+/-- The room fixes the exact table lengths in book order, including the tables
+with no enabled rows. The arena holds pairs of words. -/
+structure Fills (r : Room) (b : SemBook) (P : Trace) : Prop where
+  count : r.lanes.length = b.srcs.length
+  lengths : P.tabs.map (fun t => (t.1, t.2.length)) =
+    (HiddenTiled.plan b r.shape).tabs.map (fun t => (t.1, 2 ^ t.2))
+  arena : P.arena.length = 2 ^ (r.arena - 1)
+  sponge : P.spongeLg = r.hashes
+  root : P.root = 0
+
+/-- Every committed table read with the room's dimensions fills that room,
+independently of its contents. No table can be dropped by a short zip. -/
+theorem fills_read (G : HiddenPlacement.Geom) (b : SemBook) (r : Room) (W : Nat → Nat)
+    (count : r.lanes.length = b.srcs.length) (arena : G.arena.logK = r.arena) :
+    Fills r b (HiddenBookSound.readTrace G b r.shape W) := by
+  refine ⟨count, ?_, ?_, rfl, rfl⟩
+  · simp only [HiddenBookSound.readTrace, HiddenBookSound.shapeTrace, HiddenBookSound.readTabs,
+      HiddenBookSound.readTab, HiddenTiled.plan, List.map_filterMap, Option.map_map, Function.comp_def,
+      List.length_map, List.length_range]
+  · simp only [HiddenBookSound.readTrace, List.length_map, List.length_range, arena]
+
+theorem Fills.layout {r : Room} {b : SemBook} {P : Trace} (f : Fills r b P)
+    (mode : P.rootMode = b.rootMode) (plain : P.stateAbi = none) (obl : P.obl = true) :
+    HiddenTiled.planOf P = HiddenTiled.plan b r.shape := by
+  have tabs := congrArg (List.map fun t : SemSrc × Nat => (t.1, lg t.2)) f.lengths
+  simp only [List.map_map, Function.comp_def, HiddenPlacement.lg_pow] at tabs
+  have views : P.tabs.map HiddenTiled.view = (HiddenTiled.plan b r.shape).tabs := by
+    change P.tabs.map HiddenTiled.view = (HiddenTiled.plan b r.shape).tabs.map id at tabs
+    rw [List.map_id] at tabs
+    exact tabs
+  rw [HiddenTiled.planOf, views, f.sponge, Trace.entryWords, Trace.entryPorts, mode, plain, obl]
+  rfl
+
+/-- Two proofs that fill the same room and publish the same root have the
+same public words, segment plan and arena size, even if the numbers of
+enabled rows differ. The raw, unfilled tables may have different lengths. -/
+theorem room_observations {r : Room} {T U : Trace} {d : Dig} {rounds : Nat} {dom : UInt8}
+    (ft : Fills r sparseCallBook T) (fu : Fills r sparseCallBook U)
+    (pt : Pinned r T d) (pu : Pinned r U d)
+    (ct : Checked sparseCallBook rounds dom T d) (cu : Checked sparseCallBook rounds dom U d) :
+    (pins.map T.entry, HiddenTiled.planOf T, T.arena.length) =
+    (pins.map U.entry, HiddenTiled.planOf U, U.arena.length) := by
+  rw [pt.2, pu.2, ft.layout ct.mode ct.plain pt.1, fu.layout cu.mode cu.plain pu.1, ft.arena, fu.arena]
+
 section
 variable {R : Type}
 
-/-- **Padding is inert.** `T` is a trace of the sparse book without idle lanes and `P` a padded one, each accepted, with one settled root. What each proves is a run, `st` for the one and `st'`
-for the other: the word machine makes both, and they touch the same words to the same end, make the same invocations, end with the same code and use the same units. So whoever reads the padded proof
-learns what they would of the other, and no more: which of the two they have the proof does not say (`statement_of_room`). -/
+/-- The padded proof preserves the pinned entry, its fuel bound and the ordered
+enabled records. Its table layout is computed from the room. Outside the stated
+exceptions both proofs establish the same touched words, calls, exit and units. -/
 theorem padding_is_inert [LawfulIntegralDomain R] [DecidableEq R] (S : List R) (hS : S.Nodup) {rounds : Nat} {dom : UInt8} {T P : Trace} {d : Dig}
+    {r : Room} (pin : Pinned r T d) (more : SemSrc → List (Nat → Word))
+    (idle : ∀ t ∈ T.tabs, ∀ w ∈ more t.1, Idle t.1 w) (extension : P = pad T more) (full : Fills r sparseCallBook P)
     (hT : Checked sparseCallBook rounds dom T d) (hP : Checked sparseCallBook rounds dom P d) {st st' : Stmt} (sized : st.Sized) (sized' : st'.Sized) {salt salt' : Dig}
     (e : d = sparseRoot st (spongeH rounds dom) salt) (e' : d = sparseRoot st' (spongeH rounds dom) salt') :
-    (st.Proves ∧ st'.Proves ∧ Same st st') ∨
+    Pinned r P d ∧ pins.map P.entry = pins.map T.entry ∧ did P = did T ∧
+    HiddenTiled.planOf P = HiddenTiled.plan sparseCallBook r.shape ∧
+    (P.entry entryWFuelIn).toNat - (P.entry entryWFuelOut).toNat ≤ r.fuel.toNat ∧
+    ((st.Proves ∧ st'.Proves ∧ Same st st') ∨
       (Clash (spongeH rounds dom) T.spongeRel (sparseBlocks st (spongeH rounds dom) salt) ∨ Clash (spongeH rounds dom) P.spongeRel (sparseBlocks st' (spongeH rounds dom) salt') ∨
         Clash (spongeH rounds dom) P.spongeRel (sparseBlocks st (spongeH rounds dom) salt)) ∨
-      (∃ c ∈ T.checks (R := R) sparseCallBook, c.Small S) ∨ ∃ c ∈ P.checks (R := R) sparseCallBook, c.Small S := by
+      (∃ c ∈ T.checks (R := R) sparseCallBook, c.Small S) ∨ ∃ c ∈ P.checks (R := R) sparseCallBook, c.Small S) := by
+  have pinP : Pinned r P d := by rw [extension]; exact pin
+  refine ⟨pinP, pinP.2.trans pin.2.symm, ?_, full.layout hP.mode hP.plain pinP.1, fuel_within pinP hP.entry, ?_⟩
+  · rw [extension]
+    exact pad_enabled fun t ht w hw => (idle t ht w hw).1
   rcases sparseCallBook_trace_sound S hS T hT.sat rounds dom hT.tab hT.comp hT.perm hT.plain hT.mode hT.entry hT.copy hT.en hT.region hT.status hT.fuel st sized salt
     (hT.root.trans e) with ok | bad | few
   rotate_left
@@ -256,6 +309,15 @@ end
 
 /-! ## Teeth -/
 
+/-- Adding even one extra lane to a full table exceeds that room. -/
+#tooth tooth_extra_lane_changes_room : ∀ {r : Room} {b : SemBook} {P : Trace}
+    {src : SemSrc} {ws : List (Nat → Word)} {ts} (w : Nat → Word),
+    P.tabs = (src, ws) :: ts → Fills r b P → ¬ Fills r b {P with tabs := (src, w :: ws) :: ts} := by
+  intro r b P src ws ts w old full extra
+  have h := full.lengths.trans extra.lengths.symm
+  rw [old] at h
+  simp at h
+
 /-- **A lane that is enabled is no padding**: whoever adds one has another run, whose record is among those the semantics is of. -/
 #tooth tooth_enabled_lane_is_seen : ∀ {T : Trace} {more : SemSrc → List (Nat → Word)} {t : SemSrc × List (Nat → Word)} {w : Nat → Word},
     t ∈ T.tabs → w ∈ more t.1 → w wEn = BitVec.allOnes 64 → (compile t.1).record.map w ∈ did (pad T more) := by
@@ -277,4 +339,8 @@ end PanZk.Zkvm.PrivateTier
   PanZk.Zkvm.PrivateTier.pad_sat
   PanZk.Zkvm.PrivateTier.pad_enabled
   PanZk.Zkvm.PrivateTier.one_run
+  PanZk.Zkvm.PrivateTier.fills_read
+  PanZk.Zkvm.PrivateTier.Fills.layout
+  PanZk.Zkvm.PrivateTier.room_observations
   PanZk.Zkvm.PrivateTier.padding_is_inert
+  PanZk.Zkvm.PrivateTier.tooth_extra_lane_changes_room

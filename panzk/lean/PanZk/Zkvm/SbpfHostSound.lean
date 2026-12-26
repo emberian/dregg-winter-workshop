@@ -9,7 +9,7 @@ import Dsig.Tooth
 
 * `hostBook_run_sound`: an execution of `hostBook` from its entry that does not trap returns the root over a program's digest, an entry state's, the root of a run and `O`,
   where the run's root is of a tape with `Asks H tape O` and an exit code of zero (`Hosted`).
-* `hosted_run_proves`: with an execution of `sparseCallBook` that returned that run's root, the word machine ran the program, from memory that nothing is said of, to a clean exit, and
+* `hosted_run_proves`: with an execution of `sparseCallBook` that returned that run's root, the word machine ran the program, from a memory constructed from the checked rows, to a clean exit, and
   every invocation of it was answered so. Otherwise two blocks that were hashed collide.
 * `hostBook_trace_sound`, `hostBook_ok`: the same of a trace whose checks pass, and what the hiding proof of the book needs of it.
 -/
@@ -369,7 +369,9 @@ theorem sparse_rows (hH : IsHash H sponge) {a0 a1 fi ret fo : Word} (hfuel : fi.
     (h : BookSem sparseCallBook mem sponge ⟨0#64, a0, a1, fi, ret, fo, 0#64, []⟩) {prog regs dict calls salt : Dig} {exit cu count : Word}
     (hroot : rec4 mem ret = H (sparseRootOf H prog regs dict calls exit cu count) salt) :
     (∃ rows : List Touched, rows.length < 2 ^ 31 ∧ BitVec.ofNat 64 rows.length = count ∧ dict = rowChain H 0 zeroD rows ∧
-      ∀ x ∈ rowBlocks H 0 zeroD rows, Queried H sponge x) ∨
+      (∀ x ∈ rowBlocks H 0 zeroD rows, Queried H sponge x) ∧
+      rows.Pairwise (fun s t => s.addr.toNat < t.addr.toNat) ∧
+      ∀ t ∈ rows, alignW t.addr = t.addr) ∨
       Clash H sponge ((sparseRootOf H prog regs dict calls exit cu count, salt) :: sparseRootBlocks H prog regs dict calls exit cu count) := by
   by_cases hno : Clash H sponge ((sparseRootOf H prog regs dict calls exit cu count, salt) :: sparseRootBlocks H prog regs dict calls exit cu count)
   · exact .inr hno
@@ -385,7 +387,7 @@ theorem sparse_rows (hH : IsHash H sponge) {a0 a1 fi ret fo : Word} (hfuel : fi.
   obtain ⟨_, _, b3, _, _, _, b7⟩ := sparseRootOf_inj hno hqr (fun x hx => List.mem_cons_of_mem _ hx) hroot
   have small : (mem 9#64).1.toNat < 2 ^ 31 := hok.small _ (by simp)
   by_cases hd : (mem 9#64).1 = 0#64
-  · refine ⟨[], by decide, ?_, ?_, fun x hx => by cases hx⟩
+  · refine ⟨[], by decide, ?_, ?_, (fun _ h => nomatch h), .nil, (fun _ h => nomatch h)⟩
     · rw [← b7, hd]; rfl
     · rw [← b3, hd]; simp [rowChain]
   · have lens := hok.lens
@@ -395,10 +397,14 @@ theorem sparse_rows (hH : IsHash H sponge) {a0 a1 fi ret fo : Word} (hfuel : fi.
                        stackLen := (mem 19#64).2, heapLen := (mem 20#64).1, inputLen := (mem 20#64).2, budget := 0#64 }
     have hg : cfg.gaps = true → cfg.stackLen.toNat < 2 ^ 31 ∧ cfg.stackLen.toNat % 4096 = 0 := fun h => stack_mask (hok.gapped h) l1
     have hpos : 0 < (mem 9#64).1.toNat := Nat.pos_of_ne_zero fun h => hd (BitVec.eq_of_toNat_eq h)
-    obtain ⟨rows, g1, g2, g4, _⟩ := touched_rows (cfg := cfg) (prev := 0#64) hH ⟨l1, fun h => (hg h).1, l2, l3⟩ (fun h => (hg h).2) rfl rfl rfl (reg 6 rfl) hpos (rW hd)
-    refine ⟨rows, by omega, ?_, ?_, g4⟩
+    obtain ⟨rows, g1, g2, g4, sorted, checked⟩ := touched_rows (cfg := cfg) (prev := 0#64) hH ⟨l1, fun h => (hg h).1, l2, l3⟩ (fun h => (hg h).2) rfl rfl rfl (reg 6 rfl) hpos (rW hd)
+    refine ⟨rows, by omega, ?_, ?_, g4, sorted, ?_⟩
     · rw [← b7, g1, BitVec.ofNat_toNat, BitVec.setWidth_eq]
     · rw [← b3, ite_eq_left hd, g2]
+    · intro t ht
+      obtain ⟨i, hi⟩ := List.getElem?_of_mem ht
+      obtain ⟨key, he, _⟩ := checked i t hi
+      rw [← he, alignW_aligned]
 
 /-- The statement of a run of the program and the entry state of `st`, that ended well. -/
 def ranFrom (st : Stmt) (rows : List Touched) (tape : List CallRecord) (cu : Word) : Stmt :=
@@ -417,21 +423,96 @@ theorem Crash.of {H : Dig → Dig → Dig} {sponge other : SpongeRel} {known bs 
 def startBlocks (H : Dig → Dig → Dig) (st : Stmt) : List (Dig × Dig) :=
   progBlocks st H ++ regsBlocks H st.regs st.stackLen st.heapLen st.inputLen st.height
 
+/-- Fill the aligned words of the dictionary, leaving every other byte zero. -/
+def beforeMemory : List Touched → Bytes
+  | [] => fun _ => 0#8
+  | t :: ts => fun a => if alignW a = t.addr then (t.before >>> (8 * (a - t.addr).toNat)).setWidth 8
+      else beforeMemory ts a
+
+/-- Every touched word, including a final partial input word, has its stated value. -/
+theorem beforeMemory_hasWord (len : Word) {rows : List Touched}
+    (sorted : rows.Pairwise (fun s t => s.addr.toNat < t.addr.toNat))
+    (aligned : ∀ t ∈ rows, alignW t.addr = t.addr) :
+    ∀ t ∈ rows, HasWord len (beforeMemory rows) t.addr t.before := by
+  induction rows with
+  | nil => simp
+  | cons x xs ih =>
+    obtain ⟨lt, tail⟩ := List.pairwise_cons.mp sorted
+    intro t ht k hk
+    have hk8 : k < 8 := by unfold wordLen at hk; split at hk <;> omega
+    have hal := aligned t ht
+    have he : alignW (t.addr + BitVec.ofNat 64 k) = t.addr := by
+      simpa only [hal] using alignW_add_small t.addr hk8
+    simp only [beforeMemory, he]
+    rcases List.mem_cons.mp ht with rfl | ht
+    · rw [ite_eq_left rfl, BitVec.add_comm, BitVec.add_sub_cancel, BitVec.toNat_ofNat,
+        Nat.mod_eq_of_lt (by omega)]
+    · have ne : t.addr ≠ x.addr := by
+        intro e
+        have h := lt t ht
+        rw [e] at h
+        exact Nat.lt_irrefl _ h
+      rw [ite_eq_right ne]
+      exact ih tail (fun y hy => aligned y (List.mem_cons_of_mem _ hy)) t ht k hk
+
+/-- A concrete compatible input, a machine execution from that input and its clean exit. -/
+def CleanRun (st : Stmt) : Prop :=
+  ∃ (sc : SysCfg) (ro m : Bytes) (s : SbpfWordSem.St),
+    sc.stackHeight = st.height ∧ sc.inputHostBase % 4 = 0 ∧ st.RoIs ro ∧
+    (∀ t ∈ st.dict, HasWord st.inputLen m t.addr t.before) ∧ st.Starts m s ∧
+    ∃ (fuel : Nat) (s' : SbpfWordSem.St),
+      runRec (st.cfg st.cuUsed) st.codeWord ro isRecorded (servedSys (st.cfg st.cuUsed) sc ro)
+        fuel s st.tape = some s' ∧ s'.regs 0 = 0#64 ∧ s'.cu = st.cuUsed ∧
+      (∀ t ∈ st.dict, HasWord st.inputLen s'.mem t.addr t.after) ∧
+      ∀ a, (∀ t ∈ st.dict, t.addr ≠ alignW a) → s'.mem a = m a
+
+theorem cleanRun_of_proves {st : Stmt} (ok : st.Proves) (exit : st.exitCode = 0#64)
+    (sorted : st.dict.Pairwise (fun s t => s.addr.toNat < t.addr.toNat))
+    (aligned : ∀ t ∈ st.dict, alignW t.addr = t.addr) : CleanRun st := by
+  -- Served syscalls use the stack height and alignment. Hash and curve calls go through the tape.
+  let sc : SysCfg := ⟨true, 0, true, st.height, [], id, fun _ => false⟩
+  let ro : Bytes := fun a => st.ro.getD (a - st.roVaddr).toNat 0#8
+  let m := beforeMemory st.dict
+  let s : SbpfWordSem.St :=
+    { regs := fun i => if i = 0 then 0#64 else st.regs i, pc := st.entry, cu := 0#64, frames := [], mem := m }
+  have hr : st.RoIs ro := by
+    intro k hk
+    have bound := ok.1.ro
+    unfold ro
+    rw [BitVec.add_comm, BitVec.add_sub_cancel, BitVec.toNat_ofNat, Nat.mod_eq_of_lt (by omega),
+      List.getD_eq_getElem?_getD, List.getElem?_eq_getElem hk]
+    rfl
+  have hm := beforeMemory_hasWord st.inputLen sorted aligned
+  have hs : st.Starts m s := ⟨rfl, fun i hi _ => ite_eq_right (by omega), rfl, rfl, rfl, rfl⟩
+  refine ⟨sc, ro, m, s, rfl, rfl, hr, hm, hs, ?_⟩
+  have h := ok.2 st.cuUsed sc ro m s (Nat.le_refl _) rfl rfl hr hm hs
+  rwa [exit] at h
+
+/-- Two conflicting initial values at one mapped byte cannot describe a clean run. -/
+#tooth tooth_conflicting_initial_byte : ∀ {st : Stmt} {x y : Touched}, x ∈ st.dict → y ∈ st.dict →
+    x.addr = y.addr → 0 < wordLen st.inputLen x.addr →
+    x.before.setWidth 8 ≠ y.before.setWidth 8 → ¬ CleanRun st := by
+  rintro st x y hx hy he hk ne ⟨_, mro, m, _, _, _, _, hm, _⟩
+  have h1 := hm x hx 0 hk
+  have h2 := hm y hy 0 (by rwa [← he])
+  rw [← he] at h2
+  exact ne (by simpa using h1.symm.trans h2)
+
 /-- **A run whose host was checked.** One proof is of a run with the root `run`, and the host's of the same root. Then the word machine ran the program from the entry state of `st`, over some memory,
 to a clean exit, and its invocations were answered by `H` but for the last, which published `O`; or two blocks that were hashed collide. -/
 theorem hosted_run_proves {other : SpongeRel} (hH : IsHash H sponge) {a0 a1 fi ret fo : Word} (hfuel : fi.toNat < 2 ^ 31)
     (h : BookSem sparseCallBook mem sponge ⟨0#64, a0, a1, fi, ret, fo, 0#64, []⟩) (st : Stmt) (code : 0 < st.code.length ∧ st.code.length < 2 ^ 64) (ro : st.ro.length < 2 ^ 64)
     {run O dict salt : Dig} {cu count : Word} {tape : List CallRecord} (hroot : rec4 mem ret = run)
     (hosted : Hosted H other (sparseProgDigest st H) (st.regsD H) run O dict cu count salt tape) :
-    (∃ rows, Asks H tape O ∧ (ranFrom st rows tape cu).Proves) ∨ Crash H sponge other (startBlocks H st) := by
-  rcases sparse_rows hH hfuel h (hroot.trans hosted.root) with ⟨rows, short, len, chain, hashed⟩ | bad
+    (∃ rows, Asks H tape O ∧ (ranFrom st rows tape cu).Proves ∧ CleanRun (ranFrom st rows tape cu)) ∨ Crash H sponge other (startBlocks H st) := by
+  rcases sparse_rows hH hfuel h (hroot.trans hosted.root) with ⟨rows, short, len, chain, hashed, sorted, aligned⟩ | bad
   · have e : run = sparseRoot (ranFrom st rows tape cu) H salt := by
       rw [hosted.root, chain, ← len]; rfl
     have cells := hosted.cells
     have sized : (ranFrom st rows tape cu).Sized :=
       ⟨code.1, code.2, ro, Nat.lt_trans short (by decide), Nat.lt_trans cells (by decide), hosted.asks.small⟩
     rcases sparseCallBook_run_sound hH (ranFrom st rows tape cu) sized hfuel h (hroot.trans e) with ok | bad
-    · exact .inl ⟨rows, hosted.asks, ok⟩
+    · exact .inl ⟨rows, hosted.asks, ok, cleanRun_of_proves ok rfl sorted aligned⟩
     · refine .inr (.of bad fun x hx => ?_)
       have hosts : ∀ x ∈ runBlocks H (sparseProgDigest st H) (st.regsD H) dict (tapeD H tape) cu count salt ++ tapeBlocks H tape, Queried H other x := hosted.hashed
       rw [chain, ← len] at hosts
@@ -497,6 +578,9 @@ end PanZk.Zkvm.SbpfHost
 #assert_std_axioms
   PanZk.Zkvm.SbpfHost.asks_walk
   PanZk.Zkvm.SbpfHost.hostBook_run_sound
+  PanZk.Zkvm.SbpfHost.beforeMemory_hasWord
+  PanZk.Zkvm.SbpfHost.cleanRun_of_proves
+  PanZk.Zkvm.SbpfHost.tooth_conflicting_initial_byte
   PanZk.Zkvm.SbpfHost.hosted_run_proves
   PanZk.Zkvm.SbpfHost.hostBook_trace_sound
   PanZk.Zkvm.SbpfHost.hostBook_layouts

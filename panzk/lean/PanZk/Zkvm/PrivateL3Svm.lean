@@ -40,7 +40,7 @@ open PanZk.Zkvm.SbpfWordSem (Dig CallRecord)
 open PanZk.Zkvm.SbpfChipletSound (Stmt Clash Queried spongeH eq_of_no_clash)
 open PanZk.Zkvm.SbpfSparse (sparseCallBook)
 open PanZk.Zkvm.SbpfSparseSound (sparseProgDigest sparseRoot sparseBlocks sparseCallBook_trace_sound sparseCallBook_linksWF sparseCallBook_costs)
-open PanZk.Zkvm.SbpfHost (Ask Last hostBook hostRoot hostBlocks hostBook_trace_sound hosted_run_proves ranFrom Crash startBlocks chainBlocksD)
+open PanZk.Zkvm.SbpfHost (Ask Last hostBook hostRoot hostBlocks hostBook_trace_sound hosted_run_proves ranFrom CleanRun Crash startBlocks chainBlocksD)
 open PanZk.Zkvm.PrivateTier (Checked Room Pinned)
 open Dsig.Crypto.HiddenRun Dsig.Piop Dsig.Piop.Twist CommRingOps LawfulCommRing
 
@@ -74,7 +74,8 @@ def askedBlocks (asks : List Ask) : List (Dig × Dig) := asks.flatMap fun a => c
 hash, and the last published `answered inst claims roots`. -/
 def Vouched (rt : Stmt) (inst claims : Dg) (roots : List Dg) (asks : List Ask) : Prop :=
   ∃ (last : Last) (rows : List SbpfChipletSound.Touched) (cu : Word),
-    (ranFrom rt rows (asks.map (Ask.record K) ++ [last.record (dig (answered inst claims roots))]) cu).Proves
+    let execution := ranFrom rt rows (asks.map (Ask.record K) ++ [last.record (dig (answered inst claims roots))]) cu
+    execution.Proves ∧ CleanRun execution
 
 /-- What a check of two traces lets through beside a run that was answered: two blocks that they or a verifier hashed collide, or a check of a trace is small. -/
 def Slip {R : Type} [LawfulIntegralDomain R] [DecidableEq R] (S : List R) (rt : Stmt) (says : Dig) (run : Dig) (TH TR : Trace) : Prop :=
@@ -97,9 +98,9 @@ theorem private_l3_vouched {R : Type} [LawfulIntegralDomain R] [DecidableEq R] (
     ran.copy ran.en ran.region ran.status with ⟨hrec, hroot, hH⟩ | few
   rotate_left
   · exact .inr (.inr (.inr (.inr few)))
-  rcases hosted_run_proves hH ran.fuel hrec rt code ro (hroot.trans ran.root) hosted with ⟨rows, -, ok⟩ | bad
+  rcases hosted_run_proves hH ran.fuel hrec rt code ro (hroot.trans ran.root) hosted with ⟨rows, -, ok, clean⟩ | bad
   · obtain ⟨asks, last, e, q⟩ := hosted.answered
-    refine .inl ⟨asks, ⟨last, rows, cu, by rw [← e]; exact ok⟩, fun x hx => ?_⟩
+    refine .inl ⟨asks, ⟨last, rows, cu, by rw [← e]; exact ⟨ok, clean⟩⟩, fun x hx => ?_⟩
     obtain ⟨a, ha, hx⟩ := List.mem_flatMap.1 hx
     exact q a ha x hx
   · exact .inr (.inr (.inl bad))
@@ -226,7 +227,9 @@ theorem told_settle {D : Asked} (nb : ¬ Broken turbo D) {inst post claims : Dg}
   have d0 := inBlocks_inj (chain_eq nb hin.deposits hd hdg)
   exact ⟨acts, t, run, gt, et, by rw [hx.cursor nb good within rootin rfl gt wt rt et, d0], len, ex⟩
 
-/-- **A private child's batch.** `host` and `ran` are the proofs of the runtime's run, `runs` those of the programs' runs, whose roots the runtime published. -/
+/-- The same runtime requests cover every block of the judged claims and
+occur in the host trace. This evidence is available even before the parent
+checks its deposit queue. -/
 theorem private_l3_svm_settles_on_public_l2 {R : Type} [LawfulField R] [DecidableEq R]
     (S : List R) (hS : S.Nodup) (h2 : Char2 R) (sh : HiddenBookSound.Shape) (logK : Nat)
     (W : Nat → Nat) (hW : ∀ x, W x < 2 ^ 64)
@@ -245,7 +248,9 @@ theorem private_l3_svm_settles_on_public_l2 {R : Type} [LawfulField R] [Decidabl
     let D := privateAsked T s ds es inst claims roots TH
     let cfg := bookCfg turbo D deposits
     Broken turbo D ∨
-    (∃ told : List (Told E), claims = chain turbo (told.map Told.claim) ∧ (∀ t ∈ told, t.Ok judge) ∧
+    (∃ (told : List (Told E)) (asks : List Ask), claims = chain turbo (told.map Told.claim) ∧ (∀ t ∈ told, t.Ok judge) ∧
+      Vouched rt inst claims roots asks ∧ (∀ x ∈ askedBlocks asks, Queried K TH.spongeRel x) ∧
+      (∀ b ∈ toldInputs told, (dig b.1, dig b.2) ∈ askedBlocks asks) ∧
       (NextDeposits turbo D cfg s.inbox ds →
         (∃ acts t, applyAll cfg (withJudge judge (sigBackend turbo D inst)) s acts = some t ∧ Good t ∧ rootOf turbo t = post ∧
             t.inbox = s.inbox + ds.length ∧ w64 acts.length = n ∧ acts.flatMap exitsOf = es.map fun e => (native, e.n.toNat)) ∨
@@ -277,7 +282,7 @@ theorem private_l3_svm_settles_on_public_l2 {R : Type} [LawfulField R] [Decidabl
   · exact .inl (broken_mono within br)
   by_cases nb : Broken turbo D
   · exact .inl nb
-  refine .inr (.inl ⟨told, root, ok, fun nd => ?_⟩)
+  refine .inr (.inl ⟨told, asks, root, ok, vouched, qa, hin, fun nd => ?_⟩)
   by_cases few : Few S Qopen cs (totalBound R G T rows) bank A
   · exact .inr few
   -- What was hashed is among the blocks: the claims' because the runtime asked for them.
@@ -474,6 +479,13 @@ theorem private_l3_views_simulated {R : Type} [LawfulCommRing R] (h2 : Char2 R) 
 
 /-! ## Teeth -/
 
+/-- Erasing the requests loses the very first chain block of a nonempty batch. -/
+#tooth tooth_empty_requests : ∀ (t : Told E) (ts : List (Told E)),
+    ¬ (∀ b ∈ toldInputs (t :: ts), (dig b.1, dig b.2) ∈ askedBlocks []) := by
+  intro t ts all
+  have h := all (Dg.zero, t.claim) (by simp [toldInputs, chainInputs])
+  exact List.not_mem_nil h
+
 /-- **A claim that the judge does not take is no evidence**, whoever vouches for it. -/
 #tooth tooth_judge_refuses : ∀ {judge : SvmStatement → E → Bool} {be : Backend P} {t : Told E},
     judge (stOf t.tx t.slot t.fee t.items) t.by_ = false → (t.discharge P).ok (H := turbo) (withJudge judge be) = false := by
@@ -482,6 +494,6 @@ theorem private_l3_views_simulated {R : Type} [LawfulCommRing R] (h2 : Char2 R) 
   simp only [Told.discharge, Discharge.ok, this, Bool.and_false]
 
 #assert_std_axioms dig_turbo private_l3_vouched told_ok told_hashed told_settle private_l3_svm_settles_on_public_l2 vault_gains
-  private_l3_cannot_inflate_public_l2 three_levels private_l3_seen private_l3_views_simulated tooth_judge_refuses
+  private_l3_cannot_inflate_public_l2 three_levels private_l3_seen private_l3_views_simulated tooth_judge_refuses tooth_empty_requests
 
 end PanZk.Zkvm.PrivateL3
