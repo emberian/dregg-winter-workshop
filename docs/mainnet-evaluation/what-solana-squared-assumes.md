@@ -165,7 +165,7 @@ What is proved of Solana² is proved under premises. This page has those that ar
 
 **The cited bounds on lists and correlated agreement.** Few codewords are close to any one word, and folding a word that is far from the code leaves it far, up to the cited error: CWYZ26 for the binary opening, ePrint 2024/1586 with 2026/2056 (Theorem 5.12) for WHIR.
 
-*What stands behind it.* The papers. `dsig-v2/lean-real` and `dsig-v2/lean-proximity` have a part of it over Mathlib, which the main libraries do not import.
+*What stands behind it.* The papers. Of CWYZ26 the bound on the list at the first level is a theorem for each shape of the deployed opening (`closeWords_decodes`); that folding keeps the distance is cited. `dsig-v2/lean-real` and `dsig-v2/lean-proximity` have a part of it over Mathlib, which the main libraries do not import.
 
 | Where it enters | What is taken there |
 |---|---|
@@ -256,6 +256,7 @@ What is proved of Solana² is proved under premises. This page has those that ar
 | `SolanaLift.SolanaSquared.Whole.Grants.one` | one address is derived for one record |
 | `SolanaLift.SolanaSquared.Whole.Grants.soon` | the slot is below 2^62 |
 | `SolanaLift.SolanaSquared.Whole.Grants.up` | Solana goes on, and its system calls do what they are for |
+| `SolanaLift.Vault.Meter.Rates` | a system call costs no more than the price list says, and nothing is paid back |
 
 ### FOREIGN-CONSENSUS
 
@@ -294,7 +295,7 @@ What is proved of Solana² is proved under premises. This page has those that ar
 
 **A transaction's units are enough.** A run that would end well does not run out of compute units first.
 
-*What stands behind it.* Measured by the tests against Solana's 1,400,000. The compiler's theorem says that a run ends well or for want of units, and counts neither.
+*What stands behind it.* Measured by the tests against Solana's 1,400,000. `Vault.Meter.entry` bounds a run's units by a budget of its handler, at a price list for the system calls. No handler has its budget yet, so this is not a theorem of any of them.
 
 | Where it enters | What is taken there |
 |---|---|
@@ -364,6 +365,7 @@ These are no assumptions that are meant to stay. Until a theorem gives them, who
 | `SolanaLift.SolanaSquared.Whole.Grants.certified` | that the vault settles only the state of a certified block |
 | `SolanaLift.SolanaSquared.Whole.Grants.indexed` | that the digest of deposits in a settled proof was computed from the queue's accounts |
 | `SolanaLift.SolanaSquared.Whole.Grants.shown` | that the vault changes the root, the inbox or the exits only when it was shown a proof of just that |
+| `SolanaLift.Vault.Meter.Extra` | of each handler of the vault, a number of units beyond its own slots that covers its calls, loops and callees; Meter.entry turns one into Enough's kind of bound |
 
 ## What this list does not see
 

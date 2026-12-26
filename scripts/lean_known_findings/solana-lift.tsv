@@ -59,6 +59,8 @@ premise never established	SolanaLift.Vault.Crossing.OwnedAt	run: the record is t
 premise never established	SolanaLift.Vault.Crossing.Shown	meant: the half of Mine about accounts that hold for others; the handlers keep it from the port that shows nothing
 premise never established	SolanaLift.Vault.Due	run: whoever settles names a checked batch that goes on from the vault and leaves behind no entry past its time
 premise never established	SolanaLift.Vault.Enough	trust [COMPUTE-UNITS]: the machine has units enough for the four instructions, measured by the tests against Solana's 1,400,000
+premise never established	SolanaLift.Vault.Meter.Extra	to prove: of each handler of the vault, a number of units beyond its own slots that covers its calls, loops and callees; Meter.entry turns one into Enough's kind of bound
+premise never established	SolanaLift.Vault.Meter.Rates	trust [SOLANA-RUNTIME]: a system call costs no more than the price list says, and nothing is paid back
 premise never established	SolanaLift.Vault.Mine	meant: what every port has that the instructions lead to; it holds of the first port and the handlers keep it (Leaves_)
 premise never established	SolanaLift.Vault.Permuted	run: the permutation was applied; permute_ok gives it inside Act.does
 premise never established	SolanaLift.Vault.Queued	meant: the invariant of the loop of turns; entry_turned keeps it, resolve's own check starts it
