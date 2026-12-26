@@ -5,7 +5,7 @@
 //! is a path, the median of several, or the cell of two rules together. Whoever knows enough of the chains evaluates it ([`Rule::eval`]) and everybody comes to one number (Lean
 //! `receivers_agree`). What a receiver takes as knowledge is [`super::market_evidence`]'s.
 //!
-//! Every rule is a function of states and of nothing else (Lean `Rule.proved`, `says_iff_eval`): nobody's word is in it, and no key says what a market comes to.
+//! Every rule is a function of states and of nothing else (Lean `Rule.eval_congr`, `says_iff_eval`): nobody's word is in it, and no key says what a market comes to.
 //!
 //! It needs no hash and no prover, so a wallet includes this file.
 

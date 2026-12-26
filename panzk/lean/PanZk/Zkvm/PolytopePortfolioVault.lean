@@ -1008,7 +1008,7 @@ theorem polytope_holder_unilateral_exit {env : ∀ m, Envelope (Ms m)} {coef : N
   have cover := gu.cover ωs sub (fun m hm' => by
       cases e : (u.markets m).outcome with
       | none => exact .inl (by simp only [ωs, e, Option.getD_none])
-      | some x => simpa only [ωs, e, Option.getD_some] using (settlement (gu.ran m hm') (Ms m).rule.proved (.refl _) e).1)
+      | some x => simpa only [ωs, e, Option.getD_some] using (settlement (gu.ran m hm') (.refl _) e).1)
     (fun m _ x hx => ⟨by simp only [ωs, hx, Option.getD_some], by simp only [sub, hx, Option.isSome_some]⟩)
     fun e m hm' => by
       rcases due with all | ⟨p, _⟩
@@ -1256,7 +1256,7 @@ theorem barrier_nets_early :
         rcases (show i = 0 ∨ i = 1 by omega) with rfl | rfl <;> decide
   · have resolve : VStep barrierSeen 2 barrier 101 barrierVault _ :=
       .market barrierVault 0 _ (by decide) (.resolve _ 1 rfl (by decide) (by decide)
-        ((says_iff_eval (barrier 0).rule.proved 1).2 early)) (fun _ _ => Nat.zero_le _)
+        ((says_iff_eval 1).2 early)) (fun _ _ => Nat.zero_le _)
     refine ⟨_, _, resolve, rfl, .pay _ [] [⟨1, 0, 1⟩] ⟨0, 1, 1⟩ (.valid 1) rfl rfl (by decide),
       .pay _ [] [⟨1, 0, 1⟩] ⟨0, 1, 1⟩ 0 rfl rfl (by decide), rfl, rfl, rfl⟩
 

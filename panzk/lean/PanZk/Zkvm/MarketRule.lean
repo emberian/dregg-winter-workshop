@@ -20,9 +20,10 @@ What somebody knows of the chains is a `View`: the blocks at the times that it h
   are pairs of cells, and those given a row of the one are that row.
 * `shown_part`, `shown_agree`: what receivers were shown is of one history where evidence is of one block alone, which `MarketEvidence` proves of ledgers.
 * `mean_between`, `least_most`, `median_of_paths_between`, `odd_quorum_ensemble_between`: where each number is among the samples, including odd-quorum `2f + 1` chain-feed ensembles.
-* `Rule.eval_congr`: agreement on the feed keys in a rule fixes its result, including a missing result.
-* `Rule.proved`, `shown_support`: a successful result on checked words has an evidence tree for that number. It replays in one view,
-  following only the selected branch of a conditional. `says_iff_eval'` and `says_unique` identify the resulting number.
+* `Rule.eval_congr`: every rule is a function of the blocks it reads (`Rule.reads`) and of nothing else, a missing result included. `tooth_a_read_block_matters`:
+  views that differ at one of them come to two numbers.
+* `Rule.supported_iff_eval`, `shown_support`: a successful result on checked words has an evidence tree for that number. It replays in one view,
+  following only the selected branch of a conditional. `says_iff_eval` and `says_unique` identify the resulting number.
 -/
 
 namespace PanZk.Zkvm.SolanaSquared.MarketRule
@@ -581,14 +582,14 @@ def Rule.Says (R : Seen) : Rule → Nat → Prop
   | .given a cuts row b cuts', z => ∃ x, a.Says R x ∧ ((cellOf cuts x = row ∧ ∃ y, b.Says R y ∧ z = cellOf cuts' y) ∨ (cellOf cuts x ≠ row ∧ z = cuts'.length + 1))
 
 /-- **Every rule says what it evaluates to**, and nobody's word is in it. -/
-theorem says_iff_eval' {R : Seen} : ∀ {r : Rule} (x : Nat), r.Says R x ↔ r.eval R.view = some x
+theorem says_iff_eval {R : Seen} : ∀ {r : Rule} (x : Nat), r.Says R x ↔ r.eval R.view = some x
   | .path _, _ => Iff.rfl
   | .median _, _ => Iff.rfl
   | .joint a cuts b cuts', z => by
-    simp only [Rule.Says, Rule.eval, says_iff_eval' (r := a), says_iff_eval' (r := b), Option.bind_eq_some_iff, Option.map_eq_some_iff]
+    simp only [Rule.Says, Rule.eval, says_iff_eval (r := a), says_iff_eval (r := b), Option.bind_eq_some_iff, Option.map_eq_some_iff]
     exact ⟨fun ⟨x, y, hx, hy, e⟩ => ⟨x, hx, y, hy, e.symm⟩, fun ⟨x, hx, y, hy, e⟩ => ⟨x, y, hx, hy, e.symm⟩⟩
   | .given a cuts row b cuts', z => by
-    simp only [Rule.Says, Rule.eval, says_iff_eval' (r := a), says_iff_eval' (r := b), Option.bind_eq_some_iff]
+    simp only [Rule.Says, Rule.eval, says_iff_eval (r := a), says_iff_eval (r := b), Option.bind_eq_some_iff]
     refine exists_congr fun x => and_congr_right fun _ => ?_
     by_cases c : cellOf cuts x = row
     · simp only [c, true_and, ne_eq, not_true_eq_false, false_and, or_false, ite_true, Option.map_eq_some_iff]
@@ -596,33 +597,21 @@ theorem says_iff_eval' {R : Seen} : ∀ {r : Rule} (x : Nat), r.Says R x ↔ r.e
     · simp only [c, false_and, false_or, ne_eq, not_false_eq_true, true_and, ite_false, Option.some.injEq]
       exact eq_comm
 
-/-- Every number the rule says has evidence under any checked reading of its view.
-Conversely that evidence replays the evaluation, including for composite rules. -/
-def Rule.Proved (r : Rule) : Prop :=
-  ∀ (V : View) (E : Feed → Nat → Nat → Prop), (∀ f t y, V f t = some y → E f t y) →
-    ∀ x, (r.Says ⟨V⟩ x ↔ r.Supported V E x) ∧ (r.Supported V E x ↔ r.eval V = some x)
-
-theorem Rule.proved (r : Rule) : r.Proved := by
-  intro V E checked x
-  have eqv : r.Supported V E x ↔ r.eval V = some x := ⟨Rule.Supported.eval, Rule.supported checked⟩
-  exact ⟨(says_iff_eval' (r := r) (R := ⟨V⟩) x).trans eqv.symm, eqv⟩
+/-- A number has an evidence tree in a checked view exactly where the rule comes to it there, composite rules included. -/
+theorem Rule.supported_iff_eval {V : View} {E : Feed → Nat → Nat → Prop} (checked : ∀ f t y, V f t = some y → E f t y) {r : Rule} {x : Nat} :
+    r.Supported V E x ↔ r.eval V = some x := ⟨Rule.Supported.eval, Rule.supported checked⟩
 
 /-- A receiver can recover a read proof from the actual checked list and replay it in any
 view retaining those observations. -/
 theorem shown_support {l : Shown} {E : Feed → Nat → Nat → Prop} (ok : ∀ e ∈ l, E e.1.1 e.1.2 e.2)
     {r : Rule} {x : Nat} (h : r.eval l.view = some x) :
     r.Supported l.view E x ∧ ∀ W : View, (∀ f t y, l.view f t = some y → E f t y → W f t = some y) → r.eval W = some x := by
-  have reads := (r.proved l.view E (Shown.checked ok) x).2.mpr h
+  have reads := Rule.supported (Shown.checked ok) h
   exact ⟨reads, fun _ keep => reads.replay keep⟩
 
-/-- The form used by the settlement proofs with an explicit read certificate. -/
-theorem says_iff_eval {R : Seen} {r : Rule} (p : r.Proved) (x : Nat) : r.Says R x ↔ r.eval R.view = some x := by
-  have h := p R.view (fun f t y => R.view f t = some y) (fun _ _ _ raw => raw) x
-  exact h.1.trans h.2
-
 /-- **And it says one number**, to everybody who knows a part of one history. -/
-theorem says_unique {R R' : Seen} {V : View} (h : Part R.view V) (h' : Part R'.view V) {r : Rule} (p : r.Proved := r.proved) {x x' : Nat} (s : r.Says R x)
-    (s' : r.Says R' x') : x = x' := receivers_agree h h' ((says_iff_eval p x).1 s) ((says_iff_eval p x').1 s')
+theorem says_unique {R R' : Seen} {V : View} (h : Part R.view V) (h' : Part R'.view V) {r : Rule} {x x' : Nat} (s : r.Says R x)
+    (s' : r.Says R' x') : x = x' := receivers_agree h h' ((says_iff_eval x).1 s) ((says_iff_eval x').1 s')
 
 /-! ### Medians -/
 
@@ -830,11 +819,11 @@ theorem odd_quorum_ensemble_between {V : View} {l : List Path} {f m : Nat}
   median_of_paths_between h good (by omega)
 
 #assert_std_axioms Path.eval_congr Rule.eval_congr Path.Supported.replay Path.Supported.eval Path.supports_all Path.SupportsAll.replay
-  Rule.supported Rule.Supported.replay Rule.Supported.eval says_iff_eval' shown_support
+  Rule.supported Rule.Supported.replay Rule.Supported.eval Rule.supported_iff_eval shown_support
   tooth_a_read_block_matters tooth_touch_without_evidence tooth_off_row_skips_unseen
 #assert_std_axioms cap_le Part.refl Part.trans samples_known Known.all Known.any allOf_eq allOf_map any_all leastOf_le le_mostOf leastOf_mem
   mostOf_mem sum_bounds cellOf_lt Shown.checked Path.supported evals_known allOf_paths
-#assert_std_axioms Read.of_le Path.eval_mono Path.eval_full touch_needs_one touch_by_all least_most mean_between eval_mono receivers_agree Rule.proved says_iff_eval says_unique
+#assert_std_axioms Read.of_le Path.eval_mono Path.eval_full touch_needs_one touch_by_all least_most mean_between eval_mono receivers_agree says_iff_eval says_unique
   medianOf_is median_between median_of_paths_between odd_quorum_ensemble_between joint_cell off_condition_ignores given_is_a_row shown_part shown_agree before_part path_table barrier_is_early
 
 end PanZk.Zkvm.SolanaSquared.MarketRule

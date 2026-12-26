@@ -589,41 +589,41 @@ variable {Ω : Type} {R R' : Seen} {V : View} {M : Market Ω}
 /-- What a market's outcome is by the history `V` of the chains: the number of its rule, or that nobody showed it in time. -/
 def ByState (M : Market Ω) (V : View) (ω : Outcome Ω) : Prop := ω = .failure ∨ ∃ x, M.rule.eval V = some x ∧ ω = .valid (M.decode x)
 
-theorem Step.by_state {now : Nat} {s t : State Ω} (h : Step R M now s t) (p : M.rule.Proved) (part : Part R.view V)
+theorem Step.by_state {now : Nat} {s t : State Ω} (h : Step R M now s t) (part : Part R.view V)
     (before : ∀ ω, s.outcome = some ω → ByState M V ω) : ∀ ω, t.outcome = some ω → ByState M V ω := by
   cases h with
-  | resolve x _ _ _ says => exact fun ω e => .inr ⟨x, eval_mono part ((says_iff_eval p x).1 says), (Option.some.inj e).symm⟩
+  | resolve x _ _ _ says => exact fun ω e => .inr ⟨x, eval_mono part ((says_iff_eval x).1 says), (Option.some.inj e).symm⟩
   | unwind => exact fun ω e => .inl (Option.some.inj e).symm
   | _ => exact before
 
-theorem Runs.by_state {s t : State Ω} (h : Runs R M s t) (p : M.rule.Proved) (part : Part R.view V) (before : ∀ ω, s.outcome = some ω → ByState M V ω) :
+theorem Runs.by_state {s t : State Ω} (h : Runs R M s t) (part : Part R.view V) (before : ∀ ω, s.outcome = some ω → ByState M V ω) :
     ∀ ω, t.outcome = some ω → ByState M V ω := by
   induction h with
   | refl => exact before
-  | step _ h _ ih => exact ih (h.by_state p part before)
+  | step _ h _ ih => exact ih (h.by_state part before)
 
 /-- **The settlement of a market without signers.** Let `V` be the history of the chains and let whoever acted know any part of it. When the market has an outcome, it is
 the number that its rule makes of `V`, or `failure`; what the legs of a set are paid is what they cost; and the hoard is what the notes are paid, to the atom. -/
-theorem settlement {s : State Ω} (h : Runs R M .empty s) (p : M.rule.Proved) (part : Part R.view V) {ω : Outcome Ω} (known : s.outcome = some ω) :
+theorem settlement {s : State Ω} (h : Runs R M .empty s) (part : Part R.view V) {ω : Outcome Ω} (known : s.outcome = some ω) :
     ByState M V ω ∧ total M.K (M.pays.pay ω) = M.Q ∧ s.hoard = claims M ω s.notes :=
-  ⟨h.by_state p part (fun _ e => nomatch e) ω known, M.pays.unity ω, hoard_is_claims h ω (.inr known)⟩
+  ⟨h.by_state part (fun _ e => nomatch e) ω known, M.pays.unity ω, hoard_is_claims h ω (.inr known)⟩
 
 /-- **What a leg is paid is a function of the chains.** Two runs of one market by people who knew different parts of one history, each settled by evidence, pay every leg
 the same. -/
-theorem payout_is_of_state {s t : State Ω} (h : Runs R M .empty s) (h' : Runs R' M .empty t) (p : M.rule.Proved) (part : Part R.view V) (part' : Part R'.view V)
+theorem payout_is_of_state {s t : State Ω} (h : Runs R M .empty s) (h' : Runs R' M .empty t) (part : Part R.view V) (part' : Part R'.view V)
     {a b : Ω} (known : s.outcome = some (.valid a)) (known' : t.outcome = some (.valid b)) (i : Nat) : M.pays.pay (.valid a) i = M.pays.pay (.valid b) i := by
-  obtain ⟨x, hx, ex⟩ := (settlement h p part known).1.resolve_left nofun
-  obtain ⟨y, hy, ey⟩ := (settlement h' p part' known').1.resolve_left nofun
+  obtain ⟨x, hx, ex⟩ := (settlement h part known).1.resolve_left nofun
+  obtain ⟨y, hy, ey⟩ := (settlement h' part' known').1.resolve_left nofun
   rw [ex, ey, Option.some.inj (hx.symm.trans hy)]
 
 /-- **Whoever knows enough of the chains settles the market**: nobody's signature is asked for, and nobody can say another number after. -/
-theorem anyone_settles {K : View} {now x : Nat} {s : State Ω} (p : M.rule.Proved := M.rule.proved) (part : Part K R.view) (h : M.rule.eval K = some x) (first : s.outcome = none)
+theorem anyone_settles {K : View} {now x : Nat} {s : State Ω} (part : Part K R.view) (h : M.rule.eval K = some x) (first : s.outcome = none)
     (open_ : M.opens ≤ now) (intime : now < M.deadline) :
     Step R M now s ⟨s.notes, s.sets, s.hoard, some (.valid (M.decode x))⟩ ∧ ∀ t ω, Step R M now s t → t.outcome = some ω → ω = .valid (M.decode x) := by
-  have says := (says_iff_eval p x).2 (eval_mono part h)
+  have says := (says_iff_eval x).2 (eval_mono part h)
   refine ⟨.resolve s x first open_ intime says, fun t ω h' e => ?_⟩
   rcases (evidence_or_failure first).1 t ω h' e with ⟨_, _, y, sy, rfl⟩ | ⟨late, _⟩
-  · rw [says_unique (.refl _) (.refl _) p sy says]
+  · rw [says_unique (.refl _) (.refl _) sy says]
   · omega
 
 /-- **Funded fail-base / pro-rata failure fallback (`0025`)**: when chain feeds do not resolve before `M.deadline`,
