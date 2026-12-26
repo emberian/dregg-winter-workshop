@@ -510,15 +510,21 @@ struct ArxGroup<'c> {
 /// first block.
 fn arx_groups<'c>(circuits: &[&'c LoadedSlabCircuit]) -> Vec<ArxGroup<'c>> {
     let mut groups: Vec<ArxGroup<'c>> = Vec::new();
+    // Keep wire order in the vector. A batch of one program needs no index.
+    let mut ids = std::collections::HashMap::new();
     for (c, circuit) in circuits.iter().enumerate() {
         for (k, b) in circuit.arx.iter().enumerate() {
-            match groups.iter_mut().find(|g| g.program.bytes() == b.program.bytes()) {
-                Some(g) => {
-                    g.blocks.push((c, k));
-                    g.instances += b.instances.len();
-                }
-                None => groups.push(ArxGroup { program: &b.program, blocks: vec![(c, k)], instances: b.instances.len() }),
+            let bytes = b.program.bytes();
+            let id = if groups.first().is_none_or(|g| g.program.bytes() == bytes) {
+                0
+            } else {
+                *ids.entry(bytes).or_insert(groups.len())
+            };
+            if id == groups.len() {
+                groups.push(ArxGroup { program: &b.program, blocks: Vec::new(), instances: 0 });
             }
+            groups[id].blocks.push((c, k));
+            groups[id].instances += b.instances.len();
         }
     }
     groups
@@ -1377,18 +1383,25 @@ impl LoadedSlabCircuit {
         // Each row reads at least its two counts; every count below is bounded by what it reads.
         let mut sum_rows: Vec<(SumShape, Vec<u32>)> = Vec::new();
         let mut sum_order = Vec::new();
+        let mut shape_ids = std::collections::HashMap::new();
         for _ in 0..n_sums {
             let (shape, words) = r.sum_row(num_words)?;
-            let k = match sum_rows.iter().position(|(s, _)| *s == shape) {
-                Some(k) => k,
-                None => {
-                    sum_rows.push((shape, Vec::new()));
+            let k = if sum_rows.is_empty() {
+                sum_rows.push((shape, words));
+                sum_order.push(0);
+                continue;
+            } else if sum_rows[0].0 == shape {
+                0
+            } else {
+                *shape_ids.entry(shape).or_insert_with_key(|s| {
+                    sum_rows.push((s.clone(), Vec::new()));
                     sum_rows.len() - 1
-                }
+                })
             };
             sum_rows[k].1.extend(words);
             sum_order.push(k);
         }
+        drop(shape_ids);
         if r.pos != bytes.len() {
             return Err(SlabCircuitError::Malformed("trailing bytes"));
         }
@@ -1445,8 +1458,9 @@ impl LoadedSlabCircuit {
         // Lean `allShoutReads`: every block's instances, then `shoutReads`.
         let instance_reads =
             blocks.iter().flat_map(|b| (0..b.count).flat_map(move |inst| b.reads.iter().map(move |rd| b.inst_read(inst, rd))));
+        let mut batch_by_table = vec![None; c.tables.len()];
         for (i, rd) in instance_reads.chain(reads).enumerate() {
-            c.lower_read(i, rd)?;
+            c.lower_read(i, rd, &mut batch_by_table)?;
         }
         c.block_reads = c.reads.len() - n_reads;
         if !c.reads.is_empty() {
@@ -1921,14 +1935,15 @@ impl LoadedSlabCircuit {
     }
 
     /// Lower read `i` of `allShoutReads` and register it with its table's shared-address batch.
-    fn lower_read(&mut self, i: usize, rd: ReadRow) -> Result<(), SlabCircuitError> {
+    fn lower_read(&mut self, i: usize, rd: ReadRow, batch_by_table: &mut [Option<usize>]) -> Result<(), SlabCircuitError> {
         let addr = self.slot(rd.addr);
         let vals = rd.vals.into_iter().map(|lin| self.slot(lin)).collect();
         self.reads.push(ShoutRead { table: rd.table, addr, vals });
-        match self.shout_batches.iter_mut().find(|batch| batch.table == rd.table) {
-            Some(batch) => batch.reads.push(i),
+        match batch_by_table[rd.table] {
+            Some(k) => self.shout_batches[k].reads.push(i),
             None => {
                 check_wire_count(self.shout_batches.len() + 1, "too many Shout batches for wire format")?;
+                batch_by_table[rd.table] = Some(self.shout_batches.len());
                 self.shout_batches.push(ShoutTableBatch { table: rd.table, reads: vec![i] });
             }
         }
@@ -2192,23 +2207,26 @@ impl LoadedSlabCircuit {
     /// same power of two share one [`IntMulCo`] (protocol v3 batches all of a coprocessor's
     /// groups), in order of first appearance.
     fn mul_groups(&self) -> Vec<Vec<(SumShape, Vec<u32>)>> {
-        let mut groups: Vec<(usize, Vec<(SumShape, Vec<u32>)>)> = Vec::new();
+        let mut groups = Vec::new();
+        let mut ids = [None; usize::BITS as usize];
         for (shape, rows) in self.mul_rows() {
             let n = (rows.len() / shape.row_words()).next_power_of_two().trailing_zeros() as usize;
-            match groups.iter_mut().find(|(m, _)| *m == n) {
-                Some((_, g)) => g.push((shape, rows)),
-                None => groups.push((n, vec![(shape, rows)])),
-            }
+            let id = *ids[n].get_or_insert_with(|| {
+                groups.push(Vec::new());
+                groups.len() - 1
+            });
+            groups[id].push((shape, rows));
         }
-        groups.into_iter().map(|(_, g)| g).collect()
+        groups
     }
 
     /// The segments of one instance of the circuit for [`ZkSlabProver::run_hidden`] (no blinding
     /// halves), named under `prefix`.
     fn plan_segments<E: MulField>(&self, prefix: &str) -> Vec<(String, usize)> {
         let mut segments = self.base_segments::<E>(prefix);
-        segments.extend(arx_segments(&arx_groups(&[self]), prefix));
-        segments.extend(arx_mul_segments::<E>(&arx_groups(&[self]), prefix));
+        let groups = arx_groups(&[self]);
+        segments.extend(arx_segments(&groups, prefix));
+        segments.extend(arx_mul_segments::<E>(&groups, prefix));
         segments
     }
 
@@ -4695,6 +4713,35 @@ mod tests {
     }
 
     #[test]
+    fn arx_groups_preserve_block_order_and_lane_outputs() {
+        let c = LoadedSlabCircuit::from_slcl_bytes(include_bytes!("../descriptors/sha256_mixed_pair.slcl")).unwrap();
+        let groups = arx_groups(&[&c, &c]);
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].blocks, [(0, 0), (0, 1), (1, 0), (1, 1)]);
+        assert_eq!(groups[0].instances, 4);
+        // Repeat the emitted packed and unpacked port maps over disjoint witness
+        // slices. Compare a full group and both kinds of tail to scalar execution.
+        let stride = c.num_words();
+        for mut block in c.arx {
+            let (ins, outs) = block.instances[0].clone();
+            for n in [10usize, 14] {
+                let shift = |ports: &[usize], i: usize| ports.iter().map(|p| p + i * stride).collect::<Vec<_>>();
+                block.instances = (0..n).map(|i| (shift(&ins, i), shift(&outs, i))).collect();
+                let mut words: Vec<_> = (0..n * stride).map(|i| (i as u64 + 1) * 0x1234_5678_9abc).collect();
+                let mut expected = words.clone();
+                for (i, (_, dest)) in block.instances.iter().enumerate() {
+                    let values = block.program.outputs_of(&block.inputs_of(&words, i));
+                    for (p, &o) in dest.iter().enumerate() {
+                        expected[o] = if block.packed { values[2 * p] | values[2 * p + 1] << 32 } else { values[p] };
+                    }
+                }
+                block.run_all(&mut words, &(0..n).rev().collect::<Vec<_>>());
+                assert_eq!(words, expected);
+            }
+        }
+    }
+
+    #[test]
     fn slab_circuit_loader_rejects_malformed_bytes() {
         let bytes = kat_bytes();
         let c = LoadedSlabCircuit::from_slbc_bytes(&bytes).unwrap();
@@ -6059,6 +6106,7 @@ mod tests {
         assert_eq!(c.sum_order, vec![0, 1, 0]);
         let mul_shapes: Vec<SumShape> = c.mul_rows().into_iter().map(|(s, _)| s).collect();
         assert_eq!(mul_shapes, vec![wide, c.sum_rows[1].0.clone()]);
+        assert_eq!(c.mul_groups(), vec![vec![c.sum_rows[0].clone()], vec![c.sum_rows[1].clone()]]);
 
         // The narrow row holds only when `x_lo * y_lo` is the whole 256-bit product.
         let w = product_witness(u128::from(u64::MAX), 3);
