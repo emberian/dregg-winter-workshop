@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! Independent HTTP seats follow the same certified ledger from their own
 //! WALs. Disposable keys on a local network only.
-use super::super::*;
+use super::*;
 use dsig_field::keccak::digest50_framed;
 use dsig_realcrypto::mlkem1024::MlKem1024DecapsKey;
 use oblivious_naming::silent_preonboard::*;
@@ -21,6 +21,8 @@ use solana_squared_node::names::v2::{
 use solana_squared_node::names_desk::v2::Share;
 use solana_squared_node::net::{spawn_daemon_with_local_names, Daemon};
 use std::fs;
+use std::net::TcpStream;
+use std::io::Write as _;
 const SOL: u64 = 1_000_000_000;
 
 fn sig(sk: &SigningKey, msg: &[u8]) -> String {
@@ -59,9 +61,11 @@ struct Seats<'a> {
     servers: Vec<Daemon>,
     mint: RateIssuer,
     params: ToprfPublicParams,
+    routes: std::cell::RefCell<Vec<String>>,
 }
 impl Seats<'_> {
     fn call(&self, i: usize, path: &str, body: Option<&[u8]>, status: u16) -> Vec<u8> {
+        self.routes.borrow_mut().push(path.to_owned());
         let url = format!("http://{}/names/v2{path}", self.servers[i].addr);
         let (code, res) = http(
             if body.is_some() { "POST" } else { "GET" },
@@ -168,12 +172,18 @@ impl Seats<'_> {
     fn read(&self, locator: &NameLocator, id: u8) -> LivingPrincipalRecord {
         let pins = self.pins();
         let scope = pins.root.directory_scope;
+        self.routes.borrow_mut().clear();
         let descriptor = self.call(1, "/snapshot", None, 200);
         let records = compact::read(&descriptor, &pins.descriptor, &pins.root, &pins.directory).unwrap();
         let keys = self.keys(&pins, locator, id);
         let path = format!("/ask/{}", hex::encode(pins.descriptor));
         let (wire, q) = records.ask(&keys.name_key, &[id + 80; 32]).unwrap();
         let response = self.call(2, &path, Some(&wire), 200);
+        // The sidecar must arrive in the same private reply. No lookup by
+        // a clear blob digest, even for the longer graduated record.
+        let routes = self.routes.borrow();
+        assert_eq!(routes.iter().filter(|p| *p == &path).count(), 1);
+        assert!(!routes.iter().any(|p| p.contains("blob")), "{routes:?}");
         let raw = q.finish(&response).unwrap().unwrap();
         let (row, blob) = raw.split_at(COMPACT_RECORD_ROW_BYTES);
         let header = CompactRecordHeaderRow::from_bytes(row).unwrap();
@@ -275,6 +285,7 @@ fn multi_seat_directory_graduation_and_recovery() {
         n: &n,
         servers,
         mint,
+        routes: Default::default(),
         params,
     };
     s.submit(Op::Configure {
@@ -481,9 +492,10 @@ fn multi_seat_directory_graduation_and_recovery() {
     let mut damaged = recovered.discovery.clone();
     damaged.ciphertext_hex = "00".repeat(damaged.ciphertext_hex.len() / 2);
     let before = s.pins();
-    n.refused("malformed gift discovery", |_| MempoolAction::NameV2 {
+    let bad = n.refused("malformed gift discovery", |_| MempoolAction::NameV2 {
         tx_hex: hex::encode(graduation(damaged.clone()).encode()),
     });
+    assert!(bad.contains("missing or incorrect invoice memo"), "{bad}");
     assert_eq!(before, s.pins());
     s.submit(graduation(recovered.discovery.clone()));
     assert_eq!(s.read(&web, 4), record);
@@ -495,10 +507,11 @@ fn multi_seat_directory_graduation_and_recovery() {
     let (notes, _) = recipient.find(&ask("GET", &format!("{}/state", n.gateway), None).unwrap());
     assert_eq!(notes.len(), 1);
     assert_eq!(notes[0].1.note, note);
-    n.refused("duplicate graduation", |_| MempoolAction::NameV2 {
+    let duplicate = n.refused("duplicate graduation", |_| MempoolAction::NameV2 {
         tx_hex: hex::encode(graduation(recovered.discovery.clone()).encode()),
     });
 
+    assert!(duplicate.contains("not approved or already swept"), "{duplicate}");
     let request = |action, before| Request {
         spec: spec.clone(),
         before,
@@ -591,7 +604,12 @@ fn multi_seat_directory_graduation_and_recovery() {
             proof: hex::encode(&p.proof),
         }
     };
+    let descriptor = dsig_slab::slab_circuit::LoadedSlabCircuit::from_slbc_bytes(include_bytes!(
+        "../../../../../dreggference/crates/oblivious-naming/artifacts/pqtr16_guardian_recovery_v1.slbc"
+    )).unwrap();
+    assert!(descriptor.pub_io_words().iter().copied().eq(0..15));
     let mut exposed = serde_json::to_value(open(1, 1)).unwrap();
+    assert!(exposed.get("nullifier").is_none() && exposed.get("nullifiers").is_none());
     exposed["active_mask"] = serde_json::json!(9);
     assert!(serde_json::from_value::<Action>(exposed).is_err());
     // A proof made for other keys opens nothing. The accepted one takes lane zero,
@@ -623,8 +641,91 @@ fn multi_seat_directory_graduation_and_recovery() {
     assert!(view.claim.is_none());
     // Of the three openings sent, the accepted one alone took a lane.
     assert_eq!(view.requests, 1);
-    assert!(n.shown(&key_of(&home)).lamports <= SOL - 15_000);
+    assert_eq!(n.shown(&key_of(&home)).lamports, SOL - 15_000 - 5_000);
     for daemon in s.servers {
         rt.block_on(daemon.shutdown());
     }
+}
+
+/// Force a v2 record through the seven-opcode L1 program. Read each part
+/// back from its actual inbox account and restart the reader at the gap.
+#[test]
+fn vault_node_multipart_registration_and_duplicate_receipt() {
+    use oblivious_naming::forced::upload;
+    use solana_squared_node::book::names_of;
+    use solana_squared_node::cli::bootstrap_l1_with_verifier;
+    use solana_squared_node::l1::clean::Kind as InboxKind;
+    use solana_squared_node::names::{Names, Outcome};
+    use solana_squared_node::vault_program;
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut cluster = generate_cluster_configs(&KeygenOptions {
+        pool: false, custody: true, execution: L1ExecutionKind::in_room("open"),
+        max_seqs: 4, max_rounds: 1, ticket_bits: 0, ..KeygenOptions::new(dir.path().join("net"))
+    }).unwrap();
+    let m = &mut cluster.manifest;
+    // Only the input prefix is submitted on L1. There is no proof of
+    // settlement in this test, so give the two verifier slots distinct pins.
+    let p = m.custody.as_mut().unwrap();
+    (p.batch_circuit, p.escape_circuit, p.epoch_key_hash) = ([0x77; 32], [0xe3; 32], [0x5e; 32]);
+    let program = vault_program::of(m, None).unwrap();
+    assert_eq!(&program[..], fs::read(custody_program()).unwrap());
+    let checker = fs::read(Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../../dsig-v2/crates/dsig-lastproof/artifacts/wired-9.so")).unwrap();
+    let l1 = bootstrap_l1_with_verifier(m, &program, &cluster.keys_dir, Some(&checker)).unwrap();
+    let mut pair = Pair::new(m, dir.path());
+    let scope = Names::scope(&pair.member.inst);
+    let auth = load_ed25519_signing_key(cluster.keys_dir.join("authority.key")).unwrap();
+    let notary = user(83);
+    let setup = Setup {
+        authority: pk(&auth), notary: pk(&notary), fact_notary: hex::encode(signing_key(84).verifying_key().encode()),
+        toprf_key_commit: hex::encode([0; 50]), params: String::new(), threshold: 0, schedules: vec![],
+    };
+    let configure = Op::Configure { signature: sig(&auth, &setup.message(&scope)), setup };
+    let init = MempoolAction::Name { tx_hex: hex::encode(configure.encode()) };
+    let owner = principal(7);
+    let record = LivingPrincipalRecord { record_seq: 1, principal_pin: owner_pin(&owner), edge_label: None, slots: vec![] };
+    let raw = seal_living_record(&[6; 32], &scope, &[17; 50], 0, 0, 0, &record, [8; 24]).unwrap();
+    let register = Op::Register {
+        record: hex::encode(&raw),
+        signature: owner_sig(&owner, &registration_message(&scope, &raw, None), directory::OWNER_CONTEXT),
+        attestation: Some(sig(&notary, &directory::locator_message(&scope, &[0; 50], &raw).unwrap())),
+    };
+    let (id, mut parts) = upload(&register.encode()).unwrap();
+    assert!(parts.len() > 2);
+    parts[1..].reverse();
+    let initial = l1.head().unwrap().total;
+    assert_eq!(initial, 0);
+    let mut next = initial;
+    let mut append = || parts.iter().map(|part| {
+        l1.enqueue(InboxKind::EpochEnvelope, [8; 32], 0, None, part, None).unwrap();
+        let posted = l1.inbox_record(next).unwrap();
+        assert_eq!((posted.seq, posted.amount, &posted.payload), (next, 0, part));
+        next += 1;
+        posted.wire().to_entry().unwrap()
+    }).collect::<Vec<_>>();
+    let entries = append();
+    let (last, prefix) = entries.split_last().unwrap();
+    let first = pair.batch(prefix, vec![init]);
+    first.results[0].as_ref().unwrap();
+    assert!(names_of(&first.data).unwrap().ordered.is_empty());
+    let frame = first.root_public_frame(&l1, None).unwrap();
+    assert_eq!(frame.statement.consumed_to, prefix.len() as u64);
+    assert_eq!(frame.statement.consumed_inbox_chain, l1.inbox_record(prefix.len() as u64 - 1).unwrap().chain);
+    let pins = |p: &Pair| {
+        let names = &p.state.names;
+        Pins::read(&names.v2_metadata(true).unwrap(), &scope, &names.mail().0).unwrap()
+    };
+    let empty = pins(&pair);
+    let complete = pair.batch(std::slice::from_ref(last), vec![]);
+    let published = names_of(&complete.data).unwrap();
+    assert_eq!(published.ordered, [(id, Outcome::Done)]);
+    assert_eq!(published.v2_ops, [register.encode()]);
+    let sealed = pins(&pair);
+    assert_ne!(empty.descriptor, sealed.descriptor);
+    let duplicate = pair.batch(&append(), vec![]);
+    assert_eq!(names_of(&duplicate.data).unwrap().ordered, [(id, Outcome::Refused)]);
+    assert_eq!(pair.state.ledger.inbox, 2 * parts.len() as u64);
+    assert_eq!(pair.state.ledger.inbox, l1.head().unwrap().total);
+    assert_ne!(complete.header.post_state, duplicate.header.post_state);
 }
