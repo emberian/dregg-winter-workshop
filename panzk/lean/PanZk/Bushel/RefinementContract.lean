@@ -1,3 +1,4 @@
+import Dsig.Tactics.StdAxioms
 import Dsig.Tooth
 import Dsig.Piop.SlabExtractorBridge
 import PanZk.Bushel.UmemPcm
@@ -710,8 +711,8 @@ structure RealSystem where
   accepts : State → Msg → State → Prop
   cert : Msg → CertGrade
   valueAtRisk : Msg → Nat
-  /-- What the author of the message forfeits if it is refuted in state `s`. This is a loss to
-  the author (finder's share plus treasury), not a payment to whoever relied on the message. -/
+  /-- Cumulative amount already debited from the author for this message in the court ledger.
+  A refutation is charged on the accepted transition that records the ruling. -/
   forfeit : State → Msg → Nat
   /-- Some honest watcher checks the message and responds inside its window. -/
   honestWatcherWithin : State → Msg → Prop
@@ -732,7 +733,8 @@ state the messages before it reached, for `abs` to be a simulation onto `IdealVa
   (`realizes_root_binding`, at the blocks the trace hashes) and the spine's ordering rules make
   each `immediateZk` message of the trace a sequence of ideal steps;
 * `optimistic_extracts`: given a watcher and the data, the court's rules make each optimistic
-  message of the trace either a sequence of ideal steps or a forfeiture of at least its bond;
+  message of the trace either a sequence of ideal steps or a positive debit covering its bond.
+  A zero-bond claim with no debit must therefore extract;
 * `cert_admits`: the spine accepts no message whose grade does not admit its value at risk.
 
 The first two are said of the messages the trace shows. Said of every message the spine would
@@ -749,7 +751,7 @@ structure IntegrityCarriers (B : Behaviors) (R : RealSystem)
     (bond win : Nat), ms = pre ++ m :: post → RealTrace R s0 pre s →
     R.accepts s m s' → R.cert m = .optimisticWindow bond win → abs s w →
     R.honestWatcherWithin s m → R.dataAvailable s m →
-    (∃ w', IdealSteps B w w' ∧ abs s' w') ∨ bond ≤ R.forfeit s m
+    (∃ w', IdealSteps B w w' ∧ abs s' w') ∨ R.forfeit s m + max 1 bond ≤ R.forfeit s' m
   cert_admits : ∀ (s s' : R.State) (m : R.Msg),
     R.accepts s m s' → (R.cert m).admits (R.valueAtRisk m)
 
@@ -764,74 +766,94 @@ theorem IntegrityCarriers.tail {B : Behaviors} {R : RealSystem}
     hc.optimistic_extracts (m :: pre) post s s' m' w bond win (congrArg (List.cons m) e) (.cons h t)
   cert_admits := hc.cert_admits
 
-/-- The three ways an accepted real trace can end, seen from the ideal world. -/
+/-- A particular occurrence, including the state reached immediately before the message,
+the accepted edge, and the rest of the run from its successor to the given endpoint. -/
+def Occurs (R : RealSystem) (start : R.State) (ms : List R.Msg) (last : R.State)
+    (u : R.State) (m : R.Msg) (v : R.State) : Prop :=
+  ∃ pre post, ms = pre ++ m :: post ∧ RealTrace R start pre u ∧ R.accepts u m v ∧ RealTrace R v post last
+
+/-- Cut a real run at any accepted edge, including after a nonempty prefix. -/
+theorem Occurs.of_parts {R : RealSystem} {start last u v : R.State} {m : R.Msg}
+    {pre post : List R.Msg} (before : RealTrace R start pre u) (edge : R.accepts u m v)
+    (after : RealTrace R v post last) :
+    Occurs R start (pre ++ m :: post) last u m v :=
+  ⟨pre, post, rfl, before, edge, after⟩
+
+theorem Occurs.cons {R : RealSystem} {start next last u v : R.State} {m n : R.Msg} {ms : List R.Msg}
+    (step : R.accepts start n next) (atStep : Occurs R next ms last u m v) :
+    Occurs R start (n :: ms) last u m v := by
+  obtain ⟨pre, post, eq, before, edge, after⟩ := atStep
+  exact ⟨n :: pre, post, congrArg (List.cons n) eq, .cons step before, edge, after⟩
+
+/-- A positive loss booked on this very occurrence. A prior debit for the same message
+cannot be counted again. The amount is the increase in the court's recorded total. -/
+def Forfeited (R : RealSystem) (start : R.State) (ms : List R.Msg) (last : R.State) : Prop :=
+  ∃ u m v bond win paid, Occurs R start ms last u m v ∧ R.cert m = .optimisticWindow bond win ∧
+    R.forfeit v m = R.forfeit u m + paid ∧ 0 < paid ∧ R.valueAtRisk m ≤ bond ∧ bond ≤ paid
+
+/-- Only the optimistic occurrences on runs between these endpoints need watching. -/
+def Watched (R : RealSystem) (start : R.State) (ms : List R.Msg) (last : R.State) : Prop :=
+  ∀ u m v bond win, Occurs R start ms last u m v → R.cert m = .optimisticWindow bond win →
+    R.honestWatcherWithin u m ∧ R.dataAvailable u m
+
 inductive TraceVerdict (B : Behaviors) (R : RealSystem) (abs : R.State → IdealVatWorld → Prop)
-    (w0 : IdealVatWorld) (ms : List R.Msg) (s : R.State) : Prop where
-  /-- The trace is a trace of the ideal world. -/
-  | ideal (w : IdealVatWorld) : IdealSteps B w0 w → abs s w → TraceVerdict B R abs w0 ms s
-  /-- Some message is refuted before it takes effect, and costs its author at least its value
-  at risk. -/
-  | forfeited (m : R.Msg) (s1 : R.State) :
-      m ∈ ms → R.valueAtRisk m ≤ R.forfeit s1 m → TraceVerdict B R abs w0 ms s
-  /-- Some optimistic message was accepted with no honest watcher in its window, or with its
-  data withheld. Nothing is promised about this trace: a false claim may have finalised
-  (`IdealVat.UnwatchedStep`). -/
-  | unwatched (m : R.Msg) (s1 : R.State) (bond win : Nat) :
-      m ∈ ms → R.cert m = .optimisticWindow bond win →
-      ¬ (R.honestWatcherWithin s1 m ∧ R.dataAvailable s1 m) → TraceVerdict B R abs w0 ms s
+    (w0 : IdealVatWorld) (start : R.State) (ms : List R.Msg) (last : R.State) : Prop where
+  | ideal (w : IdealVatWorld) : IdealSteps B w0 w → abs last w → TraceVerdict B R abs w0 start ms last
+  | forfeited : Forfeited R start ms last → TraceVerdict B R abs w0 start ms last
+  | unwatched (u : R.State) (m : R.Msg) (v : R.State) (bond win : Nat) :
+      Occurs R start ms last u m v → R.cert m = .optimisticWindow bond win →
+      ¬ (R.honestWatcherWithin u m ∧ R.dataAvailable u m) → TraceVerdict B R abs w0 start ms last
 
 theorem TraceVerdict.cons {B : Behaviors} {R : RealSystem}
     {abs : R.State → IdealVatWorld → Prop} {w0 w1 : IdealVatWorld} {ms : List R.Msg}
-    {s : R.State} (m : R.Msg) (hsteps : IdealSteps B w0 w1)
-    (h : TraceVerdict B R abs w1 ms s) : TraceVerdict B R abs w0 (m :: ms) s := by
+    {s0 s1 s : R.State} {m : R.Msg} (step : R.accepts s0 m s1) (hsteps : IdealSteps B w0 w1)
+    (h : TraceVerdict B R abs w1 s1 ms s) : TraceVerdict B R abs w0 s0 (m :: ms) s := by
   cases h with
   | ideal w hw habs => exact .ideal w (IdealSteps.trans hsteps hw) habs
-  | forfeited m' s1 hm hpay => exact .forfeited m' s1 (List.mem_cons_of_mem _ hm) hpay
-  | unwatched m' s1 bond win hm hc hn =>
-    exact .unwatched m' s1 bond win (List.mem_cons_of_mem _ hm) hc hn
+  | forfeited loss =>
+    obtain ⟨u, n, v, b, win, paid, occ, rest⟩ := loss
+    exact .forfeited ⟨u, n, v, b, win, paid, Occurs.cons step occ, rest⟩
+  | unwatched u n v b win occ cert missing =>
+    exact .unwatched u n v b win (Occurs.cons step occ) cert missing
 
-/-- **Contract 1: integrity extraction.** Every accepted real trace from a state that realises
-an ideal world has one of three verdicts: it is an `IdealSteps` trace to a world the final state
-realises; or it contains a message whose refutation forfeits at least its value at risk; or it
-contains an optimistic message that nobody could or did watch. The third verdict is the exact
-boundary of the guarantee: with `honestWatcherWithin` and `dataAvailable` for every optimistic
-message it cannot occur (`real_trace_watched_extracts_ideal_or_forfeits`). -/
+/-- **Contract 1.** The real run extracts an ideal run, contains a charged refutation,
+or has an optimistic occurrence missing a watcher or the data. Both exceptions identify
+the accepted transition between a reachable prefix and a suffix to the actual endpoint. -/
 theorem real_trace_extracts_ideal_or_slashes {B : Behaviors} {R : RealSystem}
     {abs : R.State → IdealVatWorld → Prop} {s0 s : R.State} {ms : List R.Msg}
     (hc : IntegrityCarriers B R abs s0 ms) (htrace : RealTrace R s0 ms s) :
-    ∀ (w0 : IdealVatWorld), abs s0 w0 → TraceVerdict B R abs w0 ms s := by
+    ∀ (w0 : IdealVatWorld), abs s0 w0 → TraceVerdict B R abs w0 s0 ms s := by
   induction htrace with
   | nil s => exact fun w0 h => .ideal w0 (.refl w0) h
-  | @cons s s1 s2 m ms hacc _ ih =>
+  | @cons s s1 s2 m ms hacc tail ih =>
     intro w0 habs
     have ih := ih (hc.tail hacc)
     cases hcert : R.cert m with
     | immediateZk =>
       obtain ⟨w1, hsteps, habs1⟩ := hc.zk_extracts [] ms s s1 m w0 rfl (.nil s) hacc hcert habs
-      exact TraceVerdict.cons m hsteps (ih w1 habs1)
+      exact TraceVerdict.cons hacc hsteps (ih w1 habs1)
     | optimisticWindow bond win =>
+      have occ : Occurs R s (m :: ms) s2 s m s1 := Occurs.of_parts (.nil s) hacc tail
       rcases Classical.em (R.honestWatcherWithin s m ∧ R.dataAvailable s m) with hw | hnw
       · rcases hc.optimistic_extracts [] ms s s1 m w0 bond win rfl (.nil s) hacc hcert habs hw.1 hw.2 with
           ⟨w1, hsteps, habs1⟩ | hpay
-        · exact TraceVerdict.cons m hsteps (ih w1 habs1)
+        · exact TraceVerdict.cons hacc hsteps (ih w1 habs1)
         · have hadm := hc.cert_admits s s1 m hacc
           rw [hcert] at hadm
-          exact .forfeited m s (List.mem_cons_self ..) (Nat.le_trans hadm hpay)
-      · exact .unwatched m s bond win (List.mem_cons_self ..) hcert hnw
+          exact .forfeited ⟨s, m, s1, bond, win, R.forfeit s1 m - R.forfeit s m,
+            occ, hcert, by omega, by omega, hadm, by omega⟩
+      · exact .unwatched s m s1 bond win occ hcert hnw
 
-/-- With a watcher and the data for every message of the trace, only two verdicts remain. -/
+/-- A watcher and available data at each reachable optimistic occurrence exclude the third verdict. -/
 theorem real_trace_watched_extracts_ideal_or_forfeits {B : Behaviors} {R : RealSystem}
     {abs : R.State → IdealVatWorld → Prop} {s0 s : R.State} {ms : List R.Msg}
-    (hc : IntegrityCarriers B R abs s0 ms)
-    (hwatch : ∀ m ∈ ms, ∀ (s : R.State), R.honestWatcherWithin s m ∧ R.dataAvailable s m)
-    (htrace : RealTrace R s0 ms s)
-    (w0 : IdealVatWorld) (h0 : abs s0 w0) :
-    (∃ w, IdealSteps B w0 w ∧ abs s w) ∨
-    (∃ m ∈ ms, ∃ s1, R.valueAtRisk m ≤ R.forfeit s1 m) := by
+    (hc : IntegrityCarriers B R abs s0 ms) (hwatch : Watched R s0 ms s)
+    (htrace : RealTrace R s0 ms s) (w0 : IdealVatWorld) (h0 : abs s0 w0) :
+    (∃ w, IdealSteps B w0 w ∧ abs s w) ∨ Forfeited R s0 ms s := by
   cases real_trace_extracts_ideal_or_slashes hc htrace w0 h0 with
   | ideal w hw habs => exact .inl ⟨w, hw, habs⟩
-  | forfeited m s1 hm hpay => exact .inr ⟨m, hm, s1, hpay⟩
-  | unwatched m s1 _ _ hm _ hn => exact absurd (hwatch m hm s1) hn
+  | forfeited loss => exact .inr loss
+  | unwatched u m v b win occ cert hn => exact absurd (hwatch u m v b win occ cert) hn
 
 /-- A trace of `immediateZk` messages alone needs no watcher and no data-availability
 assumption: it is an ideal trace. -/
@@ -854,15 +876,61 @@ nothing. -/
 theorem real_trace_conserves_or_forfeits {B : Behaviors} {R : RealSystem}
     {abs : R.State → IdealVatWorld → Prop} {s0 s : R.State} {ms : List R.Msg}
     (hc : IntegrityCarriers B R abs s0 ms)
-    (hwatch : ∀ m ∈ ms, ∀ (s : R.State), R.honestWatcherWithin s m ∧ R.dataAvailable s m)
+    (hwatch : Watched R s0 ms s)
     (htrace : RealTrace R s0 ms s)
     (w0 : IdealVatWorld) (h0 : abs s0 w0) :
     (∃ w, abs s w ∧ worldValue w = worldValue w0 ∧ ∀ i, worldUnits i w = worldUnits i w0) ∨
-    (∃ m ∈ ms, ∃ s1, R.valueAtRisk m ≤ R.forfeit s1 m) := by
+    Forfeited R s0 ms s := by
   rcases real_trace_watched_extracts_ideal_or_forfeits hc hwatch htrace w0 h0 with
     ⟨w, hsteps, habs⟩ | h
   · exact .inl ⟨w, habs, idealSteps_conserved hsteps⟩
   · exact .inr h
+
+/-- A one-unit debit on the second occurrence of a risk-free message. -/
+private abbrev exampleCourt : RealSystem where
+  State := Nat
+  Msg := Bool
+  accepts u _ v := v = u + 1
+  cert _ := .optimisticWindow 0 1
+  valueAtRisk _ := 0
+  forfeit u _ := u - 1
+  honestWatcherWithin u _ := 0 < u
+  dataAvailable _ _ := True
+
+/-- Mere membership and zero risk would allow a fictitious loss on the first step.
+The only debit is on the second step and its watcher cannot cover the first. -/
+#tooth tooth_debit_at_the_right_occurrence :
+    RealTrace exampleCourt 0 [false] 1 ∧
+    ¬ Forfeited exampleCourt 0 [false] 1 ∧
+    ¬ Watched exampleCourt 0 [false] 1 ∧
+    Watched exampleCourt 1 [false] 2 ∧
+    Forfeited exampleCourt 0 [false, false] 2 := by
+  refine ⟨.cons rfl (.nil _), ?_, ?_, ?_,
+    ⟨1, false, 2, 0, 1, 1, ⟨[false], [], rfl, .cons rfl (.nil _), rfl, .nil _⟩,
+      rfl, rfl, Nat.zero_lt_one, Nat.le_refl _, Nat.zero_le _⟩⟩
+  · rintro ⟨u, m, v, b, win, paid, ⟨pre, post, eq, before, edge, _⟩, _, debit, pos, _⟩
+    cases pre with
+    | nil =>
+      cases before
+      change v = (1 : Nat) at edge
+      subst v
+      change 0 = 0 + paid at debit
+      omega
+    | cons n rest =>
+      have len := congrArg List.length eq
+      simp at len
+  · intro h
+    exact Nat.lt_irrefl 0 (h 0 false 1 0 1 ⟨[], [], rfl, .nil _, rfl, .nil _⟩ rfl).1
+  · rintro u m v b win ⟨pre, post, eq, before, _, _⟩ _
+    cases pre with
+    | nil => cases before; exact ⟨Nat.zero_lt_one, trivial⟩
+    | cons n rest =>
+      have len := congrArg List.length eq
+      simp at len
+
+#assert_std_axioms Occurs.of_parts Occurs.cons IntegrityCarriers.tail TraceVerdict.cons
+  real_trace_extracts_ideal_or_slashes real_trace_watched_extracts_ideal_or_forfeits
+  real_zk_trace_extracts_ideal real_trace_conserves_or_forfeits tooth_debit_at_the_right_occurrence
 
 /-! ## 4. Contract 2: relational view non-interference -/
 
