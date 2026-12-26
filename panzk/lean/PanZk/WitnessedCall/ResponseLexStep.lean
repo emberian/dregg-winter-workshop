@@ -17,6 +17,7 @@ open PanZk.Zkvm.SemDsl
 open PanZk.Zkvm.SemBookWP
 open PanZk.WitnessedCall
 open PanZk.WitnessedCall.Text
+open scoped LexBounds
 
 set_option autoImplicit false
 
@@ -68,27 +69,27 @@ theorem bwp_lexClsW {mem : Heap} {sponge : SpongeRel} {CallOk : SRec → Prop} {
   unfold lexClsW
   refine (bwp_inW _ _ _ (by decide) hx).step ?_
   intro ws n1 _ _ ⟨hn1, hws, hwsv⟩
-  refine (bwp_eqKW 34 (by decide) (by omega)).step ?_
+  refine (bwp_eqKW 34 (by decide) (by lex_lt)).step ?_
   intro q n2 _ _ ⟨hn2, hq, hqv⟩
-  refine (bwp_eqKW 92 (by decide) (by omega)).step ?_
+  refine (bwp_eqKW 92 (by decide) (by lex_lt)).step ?_
   intro bsl n3 _ _ ⟨hn3, hbsl, hbslv⟩
-  refine (bwp_inW _ _ _ (by decide) (by omega)).step ?_
+  refine (bwp_inW _ _ _ (by decide) (by lex_lt)).step ?_
   intro st n4 _ _ ⟨hn4, hst, hstv⟩
-  refine (bwp_ltKW 32 (by decide) (by omega)).step ?_
+  refine (bwp_ltKW 32 (by decide) (by lex_lt)).step ?_
   intro ctl n5 _ _ ⟨hn5, hctl, hctlv⟩
-  refine (bwp_eqKW 117 (by decide) (by omega)).step ?_
+  refine (bwp_eqKW 117 (by decide) (by lex_lt)).step ?_
   intro u n6 _ _ ⟨hn6, hu, huv⟩
-  refine (bwp_eqKW 47 (by decide) (by omega)).step ?_
+  refine (bwp_eqKW 47 (by decide) (by lex_lt)).step ?_
   intro sl n7 _ _ ⟨hn7, hsl, hslv⟩
-  refine (bwp_inW _ _ _ (by decide) (by omega)).step ?_
+  refine (bwp_inW _ _ _ (by decide) (by lex_lt)).step ?_
   intro sh n8 _ _ ⟨hn8, hsh, hshv⟩
-  refine (bwp_inW _ _ _ (by decide) (by omega)).step ?_
+  refine (bwp_inW _ _ _ (by decide) (by lex_lt)).step ?_
   intro lf n9 _ _ ⟨hn9, hlf, hlfv⟩
-  refine (bwp_hexW (by omega)).step ?_
+  refine (bwp_hexW (by lex_lt)).step ?_
   intro hx n10 _ _ ⟨hn10, hhd, hd, hhdv, hdv⟩
-  exact SemBWP.pure (fun _ _ _ => ⟨by omega, by dsimp only; omega, by dsimp only; omega, by dsimp only; omega,
-    by dsimp only; omega, by dsimp only; omega, by dsimp only; omega, by dsimp only; omega, by dsimp only; omega,
-    by dsimp only; omega, hhd, hd, hwsv, hqv, hbslv, hstv, hctlv, huv, hslv, hshv, hlfv, hhdv, hdv⟩)
+  exact SemBWP.pure (fun _ _ _ => ⟨by lex_lt, by dsimp only; lex_lt, by dsimp only; lex_lt, by dsimp only; lex_lt,
+    by dsimp only; lex_lt, by dsimp only; lex_lt, by dsimp only; lex_lt, by dsimp only; lex_lt, by dsimp only; lex_lt,
+    by dsimp only; lex_lt, hhd, hd, hwsv, hqv, hbslv, hstv, hctlv, huv, hslv, hshv, hlfv, hhdv, hdv⟩)
 
 /-- The tag and flag masks a lane reads off its state words. -/
 structure LexTag where
@@ -133,29 +134,29 @@ theorem bwp_lexTagW {mem : Heap} {sponge : SpongeRel} {CallOk : SRec → Prop} {
   unfold lexTagW
   refine (bwp_eqKW 0 (by decide) ht).step ?_
   intro tO n1 _ _ ⟨hn1, htO, htOv⟩
-  refine (bwp_eqKW 1 (by decide) (by omega)).step ?_
+  refine (bwp_eqKW 1 (by decide) (by lex_lt)).step ?_
   intro tS n2 _ _ ⟨hn2, htS, htSv⟩
-  refine (bwp_eqKW 2 (by decide) (by omega)).step ?_
+  refine (bwp_eqKW 2 (by decide) (by lex_lt)).step ?_
   intro tB n3 _ _ ⟨hn3, htB, htBv⟩
-  refine (bwp_eqKW 3 (by decide) (by omega)).step ?_
+  refine (bwp_eqKW 3 (by decide) (by lex_lt)).step ?_
   intro tH n4 _ _ ⟨hn4, htH, htHv⟩
-  refine (bwp_eqKW 4 (by decide) (by omega)).step ?_
+  refine (bwp_eqKW 4 (by decide) (by lex_lt)).step ?_
   intro tL n5 _ _ ⟨hn5, htL, htLv⟩
-  refine (bwp_geKW 4 (by decide) (by omega)).step ?_
+  refine (bwp_geKW 4 (by decide) (by lex_lt)).step ?_
   intro tHi n6 _ _ ⟨hn6, htHi, htHiv⟩
-  refine (bwp_geKW 5 (by decide) (by omega)).step ?_
+  refine (bwp_geKW 5 (by decide) (by lex_lt)).step ?_
   intro tU n7 _ _ ⟨hn7, htU, htUv⟩
-  refine (SemBWP.of_semWP (wp_neZeroW (by omega))).step ?_
+  refine (SemBWP.of_semWP (wp_neZeroW (by lex_lt))).step ?_
   intro wf n8 _ _ ⟨hn8, hwf, _, hwfv⟩
-  refine (SemBWP.of_semWP (wp_neZeroW (by omega))).step ?_
+  refine (SemBWP.of_semWP (wp_neZeroW (by lex_lt))).step ?_
   intro gf n9 _ _ ⟨hn9, hgf, _, hgfv⟩
-  refine (bwp_ltKW 3 (by decide) (by omega)).step ?_
+  refine (bwp_ltKW 3 (by decide) (by lex_lt)).step ?_
   intro kl n10 _ _ ⟨hn10, hkl, hklv⟩
-  refine (bwp_eqKW 0 (by decide) (by omega)).step ?_
+  refine (bwp_eqKW 0 (by decide) (by lex_lt)).step ?_
   intro hn n11 _ _ ⟨hn11, hhn, hhnv⟩
-  exact SemBWP.pure (fun _ _ _ => ⟨by omega, by dsimp only; omega, by dsimp only; omega, by dsimp only; omega,
-    by dsimp only; omega, by dsimp only; omega, by dsimp only; omega, by dsimp only; omega, by dsimp only; omega,
-    by dsimp only; omega, by dsimp only; omega, hhn, htOv, htSv, htBv, htHv, htLv, htHiv, htUv,
+  exact SemBWP.pure (fun _ _ _ => ⟨by lex_lt, by dsimp only; lex_lt, by dsimp only; lex_lt, by dsimp only; lex_lt,
+    by dsimp only; lex_lt, by dsimp only; lex_lt, by dsimp only; lex_lt, by dsimp only; lex_lt, by dsimp only; lex_lt,
+    by dsimp only; lex_lt, by dsimp only; lex_lt, hhn, htOv, htSv, htBv, htHv, htLv, htHiv, htUv,
     by dsimp only; rw [hwfv, maskOf_getLsbD_zero], by dsimp only; rw [hgfv, maskOf_getLsbD_zero], hklv, hhnv⟩)
 
 /-- The mask of "the lexer refuses the byte" (`LaneW.bad`); `ln` is line mode (no line feed or
@@ -215,69 +216,69 @@ theorem bwp_lexBadW {mem : Heap} {sponge : SpongeRel} {CallOk : SRec → Prop} {
   unfold lexBadW
   refine (SemBWP.of_semWP (wp_orW h1 h2)).step ?_
   intro o1 n1 _ _ ⟨hn1, ho1, _, ho1v⟩
-  refine (SemBWP.of_semWP (wp_orW (by omega) (by omega))).step ?_
+  refine (SemBWP.of_semWP (wp_orW (by lex_lt) (by lex_lt))).step ?_
   intro o2 n2 _ _ ⟨hn2, ho2, _, ho2v⟩
-  refine (SemBWP.of_semWP (wp_notW (by omega))).step ?_
+  refine (SemBWP.of_semWP (wp_notW (by lex_lt))).step ?_
   intro no2 n3 _ _ ⟨hn3, hno2, _, hno2v⟩
-  refine (SemBWP.of_semWP (wp_andW (by omega) (by omega))).step ?_
+  refine (SemBWP.of_semWP (wp_andW (by lex_lt) (by lex_lt))).step ?_
   intro b1a n4 _ _ ⟨hn4, hb1a, _, hb1av⟩
-  refine (SemBWP.of_semWP (wp_andW (by omega) (by omega))).step ?_
+  refine (SemBWP.of_semWP (wp_andW (by lex_lt) (by lex_lt))).step ?_
   intro b1b n5 _ _ ⟨hn5, hb1b, _, hb1bv⟩
-  refine (SemBWP.of_semWP (wp_andW (by omega) (by omega))).step ?_
+  refine (SemBWP.of_semWP (wp_andW (by lex_lt) (by lex_lt))).step ?_
   intro b1 n6 _ _ ⟨hn6, hb1, _, hb1v⟩
-  refine (SemBWP.of_semWP (wp_andW (by omega) (by omega))).step ?_
+  refine (SemBWP.of_semWP (wp_andW (by lex_lt) (by lex_lt))).step ?_
   intro b2 n7 _ _ ⟨hn7, hb2, _, hb2v⟩
-  refine (SemBWP.of_semWP (wp_orW (by omega) (by omega))).step ?_
+  refine (SemBWP.of_semWP (wp_orW (by lex_lt) (by lex_lt))).step ?_
   intro o3 n8 _ _ ⟨hn8, ho3, _, ho3v⟩
-  refine (SemBWP.of_semWP (wp_orW (by omega) (by omega))).step ?_
+  refine (SemBWP.of_semWP (wp_orW (by lex_lt) (by lex_lt))).step ?_
   intro o4 n9 _ _ ⟨hn9, ho4, _, ho4v⟩
-  refine (SemBWP.of_semWP (wp_notW (by omega))).step ?_
+  refine (SemBWP.of_semWP (wp_notW (by lex_lt))).step ?_
   intro no4 n10 _ _ ⟨hn10, hno4, _, hno4v⟩
-  refine (SemBWP.of_semWP (wp_andW (by omega) (by omega))).step ?_
+  refine (SemBWP.of_semWP (wp_andW (by lex_lt) (by lex_lt))).step ?_
   intro b3 n11 _ _ ⟨hn11, hb3, _, hb3v⟩
-  refine (SemBWP.of_semWP (wp_notW (by omega))).step ?_
+  refine (SemBWP.of_semWP (wp_notW (by lex_lt))).step ?_
   intro nhd n12 _ _ ⟨hn12, hnhd, _, hnhdv⟩
-  refine (SemBWP.of_semWP (wp_notW (by omega))).step ?_
+  refine (SemBWP.of_semWP (wp_notW (by lex_lt))).step ?_
   intro nkl n13 _ _ ⟨hn13, hnkl, _, hnklv⟩
-  refine (SemBWP.of_semWP (wp_andW (by omega) (by omega))).step ?_
+  refine (SemBWP.of_semWP (wp_andW (by lex_lt) (by lex_lt))).step ?_
   intro x1 n14 _ _ ⟨hn14, hx1, _, hx1v⟩
-  refine (SemBWP.of_semWP (wp_notW (by omega))).step ?_
+  refine (SemBWP.of_semWP (wp_notW (by lex_lt))).step ?_
   intro nhn n15 _ _ ⟨hn15, hnhn, _, hnhnv⟩
-  refine (SemBWP.of_semWP (wp_notW (by omega))).step ?_
+  refine (SemBWP.of_semWP (wp_notW (by lex_lt))).step ?_
   intro ncuLo n16 _ _ ⟨hn16, hncuLo, _, hncuLov⟩
-  refine (SemBWP.of_semWP (wp_andW (by omega) (by omega))).step ?_
+  refine (SemBWP.of_semWP (wp_andW (by lex_lt) (by lex_lt))).step ?_
   intro x2 n17 _ _ ⟨hn17, hx2, _, hx2v⟩
-  refine (SemBWP.of_semWP (wp_orW (by omega) (by omega))).step ?_
+  refine (SemBWP.of_semWP (wp_orW (by lex_lt) (by lex_lt))).step ?_
   intro x3 n18 _ _ ⟨hn18, hx3, _, hx3v⟩
-  refine (SemBWP.of_semWP (wp_andW (by omega) (by omega))).step ?_
+  refine (SemBWP.of_semWP (wp_andW (by lex_lt) (by lex_lt))).step ?_
   intro x4 n19 _ _ ⟨hn19, hx4, _, hx4v⟩
-  refine (SemBWP.of_semWP (wp_orW (by omega) (by omega))).step ?_
+  refine (SemBWP.of_semWP (wp_orW (by lex_lt) (by lex_lt))).step ?_
   intro x5 n20 _ _ ⟨hn20, hx5, _, hx5v⟩
-  refine (SemBWP.of_semWP (wp_andW (by omega) (by omega))).step ?_
+  refine (SemBWP.of_semWP (wp_andW (by lex_lt) (by lex_lt))).step ?_
   intro b4 n21 _ _ ⟨hn21, hb4, _, hb4v⟩
-  refine (SemBWP.of_semWP (wp_notW (by omega))).step ?_
+  refine (SemBWP.of_semWP (wp_notW (by lex_lt))).step ?_
   intro nbsl n22 _ _ ⟨hn22, hnbsl, _, hnbslv⟩
-  refine (SemBWP.of_semWP (wp_andW (by omega) (by omega))).step ?_
+  refine (SemBWP.of_semWP (wp_andW (by lex_lt) (by lex_lt))).step ?_
   intro b5 n23 _ _ ⟨hn23, hb5, _, hb5v⟩
-  refine (SemBWP.of_semWP (wp_notW (by omega))).step ?_
+  refine (SemBWP.of_semWP (wp_notW (by lex_lt))).step ?_
   intro nu n24 _ _ ⟨hn24, hnu, _, hnuv⟩
-  refine (SemBWP.of_semWP (wp_andW (by omega) (by omega))).step ?_
+  refine (SemBWP.of_semWP (wp_andW (by lex_lt) (by lex_lt))).step ?_
   intro b6 n25 _ _ ⟨hn25, hb6, _, hb6v⟩
-  refine (SemBWP.of_semWP (wp_andW (by omega) (by omega))).step ?_
+  refine (SemBWP.of_semWP (wp_andW (by lex_lt) (by lex_lt))).step ?_
   intro lf0 n25' _ _ ⟨hn25', hlf0, _, hlf0v⟩
-  refine (SemBWP.of_semWP (wp_orW (by omega) (by omega))).step ?_
+  refine (SemBWP.of_semWP (wp_orW (by lex_lt) (by lex_lt))).step ?_
   intro z1 n26 _ _ ⟨hn26, hz1, _, hz1v⟩
-  refine (SemBWP.of_semWP (wp_orW (by omega) (by omega))).step ?_
+  refine (SemBWP.of_semWP (wp_orW (by lex_lt) (by lex_lt))).step ?_
   intro z2 n27 _ _ ⟨hn27, hz2, _, hz2v⟩
-  refine (SemBWP.of_semWP (wp_orW (by omega) (by omega))).step ?_
+  refine (SemBWP.of_semWP (wp_orW (by lex_lt) (by lex_lt))).step ?_
   intro z3 n28 _ _ ⟨hn28, hz3, _, hz3v⟩
-  refine (SemBWP.of_semWP (wp_orW (by omega) (by omega))).step ?_
+  refine (SemBWP.of_semWP (wp_orW (by lex_lt) (by lex_lt))).step ?_
   intro z4 n29 _ _ ⟨hn29, hz4, _, hz4v⟩
-  refine (SemBWP.of_semWP (wp_orW (by omega) (by omega))).step ?_
+  refine (SemBWP.of_semWP (wp_orW (by lex_lt) (by lex_lt))).step ?_
   intro z5 n30 _ _ ⟨hn30, hz5, _, hz5v⟩
-  refine (SemBWP.of_semWP (wp_orW (by omega) (by omega))).weaken ?_
+  refine (SemBWP.of_semWP (wp_orW (by lex_lt) (by lex_lt))).weaken ?_
   intro o n' _ _ ⟨hn', ho, _, hov⟩
-  refine ⟨by omega, ho, ?_⟩
+  refine ⟨by lex_lt, ho, ?_⟩
   simp only [bitOf]
   rw [hov, BitVec.getLsbD_or, hz5v, BitVec.getLsbD_or, hz4v, BitVec.getLsbD_or, hz3v, BitVec.getLsbD_or, hz2v,
     BitVec.getLsbD_or, hz1v, BitVec.getLsbD_or, hlf0v, BitVec.getLsbD_and, hb1v, BitVec.getLsbD_and, hb1bv, BitVec.getLsbD_and, hb1av,
