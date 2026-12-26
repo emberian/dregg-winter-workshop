@@ -202,7 +202,13 @@ impl<'a> Plan<'a> {
                     continue;
                 }
                 let mut ps = ps.clone();
-                if k == 4 {
+                if k == 2 {
+                    // A singleton target has one implicit all-zero record
+                    // at index 1. Require a live tag even for (0, 0, 0).
+                    for p in &mut ps {
+                        p.val_words.push(p.en_word);
+                    }
+                } else if k == 4 {
                     // A byte in the zero-padded suffix is not an output byte.
                     for p in &mut ps {
                         p.val_words.insert(0, p.en_word);
@@ -229,7 +235,7 @@ impl<'a> Plan<'a> {
         let targets = [
             text.target(8, false),
             rom.target(3, false),
-            memory.target(3, true),
+            memory.target(4, true),
             input.target(1, true),
             out.target(2, true),
         ];
@@ -254,6 +260,7 @@ impl<'a> Plan<'a> {
         wiring.fix_word_slice(bit(end), 1, vec![1, output.len() as u64, 0]);
         wiring.fix_word_slice(bit(text), 1, vk.text.clone());
         wiring.fix_word_slice(bit(rom), 1, vk.rom.clone());
+        wiring.fix_word_slice(bit(memory) + 3 * 64, 4, vec![1; shape.memory]);
         wiring.fix_zero_strided(bit(input) + 8, 64, shape.input, 56);
         wiring.fix_word_slice(bit(lengths), 1, vec![1; shape.input + 1]);
         wiring.fix_zero_strided(

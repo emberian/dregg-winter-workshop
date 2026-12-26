@@ -12,7 +12,18 @@
 //! All regions, the two directions of the schedule check, I/O, ROM, and the
 //! chronological Twist trace share a single slab opening. A hiding application
 //! must choose [`RvCfgShape`] before seeing the input and reuse it. Capacities,
-//! the PageMap and output (including its length) are public.
+//! the PageMap and output (including its length) are public. Different
+//! paths can still be distinguished by what the program writes.
+//!
+//! # Using the book
+//!
+//! 1. Load `cfg.key` and `cfg.mosvk` with [`RvCfgVerifyingKey::from_bytes`].
+//!    Pin [`RvCfgVerifyingKey::vk_digest`] from the trusted registration.
+//! 2. Run `rv-cfg-wit ELF KEYDIR INPUT OUTDIR`. Keep `witness.bin` private.
+//!    Pass it to [`RvCfgVerifyingKey::prove`] with fresh randomness.
+//! 3. Use [`RvCfgVerifyingKey::verify`] with the registered key, public
+//!    output bytes, chosen shape and mode, and the proof. No witness,
+//!    execution plan or active region list is sent in a hiding proof.
 
 mod plan;
 mod proof;
@@ -85,9 +96,13 @@ impl Eq for RvCfgVerifyingKey {}
 /// In transparent mode a zero lane count omits the region altogether.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RvCfgShape {
+    /// One power of two per superblock, then one for the fallback.
     pub lanes: Vec<usize>,
+    /// Power-of-two capacity in aligned read/write operations.
     pub memory: usize,
+    /// Power-of-two capacity in private input bytes.
     pub input: usize,
+    /// Public writable pages, independent of which cells a hiding run uses.
     pub pages: PageMap,
 }
 
