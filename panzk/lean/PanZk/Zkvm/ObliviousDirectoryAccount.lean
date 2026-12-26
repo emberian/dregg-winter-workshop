@@ -19,8 +19,9 @@ The state of the account, what its commitment is of, and the only steps from one
   and the leases that run out are those of the global handles.
 * `lastProof_universal_kt_auditor_no_split_view`: two readers who hold the account of one ledger state have the
   same roots, queue, evaluation key and counters, or the two preimages they hashed collide under `TurboSHAKE256`.
-* `forced_registration_uncensorable_within_window`: no batch is sealed while a registration that L1 ordered is due,
-  and one that was taken from the queue is registered or has a receipt that says why not.
+* `forced_registration_uncensorable_within_window`: neither the clock nor a batch comes to the slot in which a queued
+  registration is due. So once the account is at that slot, however it got there, the registration was taken from the
+  queue before it, and was registered or has a receipt that says why not.
 
 An item of the queue is committed to with its owner, its record and the digest of the payload that has its proof
 (`forcedQueueHead_binds`). With the key alone, one queue could be opened with two proofs, a good and a bad one.
@@ -991,7 +992,9 @@ def directoryStep (v : Verifier) (st : DirState) : DirectoryAction → Option Di
             refusalReceipts := receipt :: st.refusalReceipts }
       else none
   | .advanceClockWheel nextSlot =>
-    if decide (st.currentSlot.toNat ≤ nextSlot ∧ nextSlot < 2^64) then
+    let noSlotRegression := decide (st.currentSlot.toNat ≤ nextSlot ∧ nextSlot < 2^64)
+    let noOverdueForced := st.forcedQueue.all (fun item => decide (nextSlot < item.enqueuedSlot + st.forceWindow.toNat))
+    if noSlotRegression && noOverdueForced then
       let entries' := st.entries.filter (fun e => !isExpiredGlobalHandle nextSlot e)
       let evictedKeyPred : Nat → Bool := fun k =>
         st.entries.any (fun e => decide (e.nameKey.toNat = k) && isExpiredGlobalHandle nextSlot e)
@@ -1611,28 +1614,25 @@ private theorem directoryStep_clock_mono {st st' : DirState} {act : DirectoryAct
     dsimp only [directoryStep] at h
     repeat' first | split at h | (cases h <;> exact Nat.le_refl _)
 
-private theorem clock_before_seal (acts : List DirectoryAction) {s t : DirState} {n : Nat}
-    (run : directorySteps v s (acts ++ [.sealBatch n]) = some t) :
-    s.currentSlot.toNat ≤ n := by
-  induction acts generalizing s with
-  | nil =>
-    simp only [List.nil_append, directorySteps] at run
-    cases step : directoryStep v s (.sealBatch n) with
-    | none => rw [step] at run; cases run
-    | some u =>
-      dsimp only [directoryStep] at step
-      split at step
-      · rename_i ok
-        simp only [Bool.and_eq_true, decide_eq_true_eq] at ok
-        exact ok.1.1
-      · cases step
-  | cons a rest ih =>
-    simp only [List.cons_append, directorySteps] at run
-    cases step : directoryStep v s a with
-    | none => rw [step] at run; cases run
-    | some u =>
-      rw [step] at run
-      exact Nat.le_trans (directoryStep_clock_mono step) (ih run)
+/-- No step brings the clock to the slot in which an item of the queue is due. -/
+private theorem directoryStep_clock_before_due {st st' : DirState} {act : DirectoryAction} {item : ForcedRegItem}
+    (h : directoryStep v st act = some st') (queued : item ∈ st.forcedQueue)
+    (open_ : st.currentSlot.toNat < item.enqueuedSlot + st.forceWindow.toNat) :
+    st'.currentSlot.toNat < item.enqueuedSlot + st.forceWindow.toNat := by
+  cases act with
+  | advanceClockWheel n | sealBatch n =>
+    dsimp only [directoryStep] at h
+    split at h
+    · rename_i ok
+      cases h
+      simp only [Bool.and_eq_true, decide_eq_true_eq] at ok
+      have before := of_decide_eq_true (List.all_eq_true.mp ok.2 item queued)
+      simp only [BitVec.toNat_ofNat, Nat.mod_eq_of_lt (show n < 2^64 by omega)]
+      exact before
+    · cases h
+  | _ =>
+    dsimp only [directoryStep] at h
+    repeat' first | split at h | (cases h <;> exact open_)
 
 /-- The exact change made by a drain, even when identical requests or receipts already exist. -/
 def ForcedDisposition (v : Verifier) (item : ForcedRegItem) (payload : List UInt8) (s t : DirState) : Prop :=
@@ -1728,30 +1728,43 @@ theorem sealBatch_refused_while_due (st : DirState) (item : ForcedRegItem) (batc
     omega
   · rfl
 
-/-- Where a batch is sealed at a slot by which `item` of the first state's queue is due, one of the steps before took
-`item` from the queue. Either that step left a first record at the item's key with the item's owner, or the last state
-has a receipt for the item. -/
+/-- The clock does not pass a queued item that is due either. -/
+theorem advanceClockWheel_refused_while_due (st : DirState) (item : ForcedRegItem) (nextSlot : Nat)
+    (hMem : item ∈ st.forcedQueue) (hDue : item.enqueuedSlot + st.forceWindow.toNat ≤ nextSlot) :
+    directoryStep v st (.advanceClockWheel nextSlot) = none := by
+  dsimp only [directoryStep]
+  split
+  · rename_i hOk
+    simp only [Bool.and_eq_true] at hOk
+    have hLt := of_decide_eq_true (List.all_eq_true.mp hOk.2 item hMem)
+    omega
+  · rfl
+
+/-- **Whoever makes the steps, an item of the queue is taken before it is due.** From a state in which `item` waits and
+its window is open, every run that ends with the clock at or past the end of that window has the step that took the item:
+at a slot inside the window, by the payload that L1's entry commits to, and with the item's record made in that step or
+a receipt written in it that says why not, which stays. -/
 theorem forced_registration_uncensorable_within_window
-    (acts : List DirectoryAction) (st₀ stₙ : DirState) (item : ForcedRegItem) (batchSlot : Nat)
+    (acts : List DirectoryAction) (st₀ stₙ : DirState) (item : ForcedRegItem)
     (queued : item ∈ st₀.forcedQueue) (submitted : item.enqueuedSlot ≤ st₀.currentSlot.toNat)
-    (scheduled : batchSlot = item.enqueuedSlot + st₀.forceWindow.toNat)
-    (run : directorySteps v st₀ (acts ++ [.sealBatch batchSlot]) = some stₙ) :
+    (open_ : st₀.currentSlot.toNat < item.enqueuedSlot + st₀.forceWindow.toNat)
+    (run : directorySteps v st₀ acts = some stₙ)
+    (due : item.enqueuedSlot + st₀.forceWindow.toNat ≤ stₙ.currentSlot.toNat) :
     ∃ (before after : List DirectoryAction) (payload : List UInt8) (s t : DirState),
       acts = before ++ .drainForced payload :: after ∧
       directorySteps v st₀ before = some s ∧ directoryStep v s (.drainForced payload) = some t ∧
-      directorySteps v t (after ++ [.sealBatch batchSlot]) = some stₙ ∧
+      directorySteps v t after = some stₙ ∧
       item.enqueuedSlot ≤ s.currentSlot.toNat ∧
-      s.currentSlot.toNat ≤ item.enqueuedSlot + st₀.forceWindow.toNat ∧
+      s.currentSlot.toNat < item.enqueuedSlot + st₀.forceWindow.toNat ∧
       ForcedDisposition v item payload s t ∧
       ∀ r ∈ t.refusalReceipts, r ∈ stₙ.refusalReceipts := by
   induction acts generalizing st₀ with
   | nil =>
-    simp only [List.nil_append, directorySteps] at run
-    rw [sealBatch_refused_while_due (v := v) st₀ item batchSlot queued (Nat.le_of_eq scheduled.symm)] at run
-    cases run
+    simp only [directorySteps, Option.some.injEq] at run
+    subst run
+    omega
   | cons a rest ih =>
-    have upper := clock_before_seal _ run
-    simp only [List.cons_append, directorySteps] at run
+    simp only [directorySteps] at run
     cases step : directoryStep v st₀ a with
     | none => rw [step] at run; cases run
     | some st₁ =>
@@ -1760,13 +1773,41 @@ theorem forced_registration_uncensorable_within_window
       · have window := directoryStep_preserves_forceWindow step
         obtain ⟨before, after, payload, s, t, eq, pre, drain, post, lo, hi, disp, keep⟩ :=
           ih st₁ still (Nat.le_trans submitted (directoryStep_clock_mono step))
-            (by rw [window, scheduled]) run
+            (by rw [window]; exact directoryStep_clock_before_due step queued open_) run (by rw [window]; exact due)
         rw [window] at hi
         refine ⟨a :: before, after, payload, s, t, by rw [eq]; rfl, ?_, drain, post, lo, hi, disp, keep⟩
         simp only [directorySteps, step]
         exact pre
-      · exact ⟨[], rest, payload, st₀, st₁, rfl, rfl, step, run, submitted, scheduled ▸ upper, disposed,
+      · exact ⟨[], rest, payload, st₀, st₁, rfl, rfl, step, run, submitted, open_, disposed,
           directorySteps_preserve_refusalReceipts _ run⟩
+
+/-- The same from the entry itself: an item that L1's order puts into the queue of an account that keeps its invariant is
+taken before its window is over in every run that lasts so long. -/
+theorem enqueued_registration_is_answered (acts : List DirectoryAction) {st₀ stₙ : DirState} {item : ForcedRegItem}
+    (inv : DirInv st₀) (run : directorySteps v st₀ (.enqueueForced item :: acts) = some stₙ)
+    (due : item.enqueuedSlot + st₀.forceWindow.toNat ≤ stₙ.currentSlot.toNat) :
+    ∃ (before after : List DirectoryAction) (payload : List UInt8) (s t : DirState),
+      acts = before ++ .drainForced payload :: after ∧ directoryStep v s (.drainForced payload) = some t ∧
+      directorySteps v t after = some stₙ ∧ item.enqueuedSlot ≤ s.currentSlot.toNat ∧
+      s.currentSlot.toNat < item.enqueuedSlot + st₀.forceWindow.toNat ∧ ForcedDisposition v item payload s t ∧
+      ∀ r ∈ t.refusalReceipts, r ∈ stₙ.refusalReceipts := by
+  simp only [directorySteps] at run
+  cases step : directoryStep v st₀ (.enqueueForced item) with
+  | none => rw [step] at run; cases run
+  | some st₁ =>
+    rw [step] at run
+    dsimp only [directoryStep] at step
+    split at step
+    · rename_i ok
+      cases step
+      simp only [Bool.and_eq_true, beq_iff_eq] at ok
+      have pos := inv.windowPos
+      obtain ⟨before, after, payload, s, t, eq, _, drain, post, lo, hi, disp, keep⟩ :=
+        forced_registration_uncensorable_within_window acts
+          { st₀ with forcedQueue := st₀.forcedQueue ++ [item] } stₙ item (List.mem_append_right _ List.mem_cons_self)
+          (Nat.le_of_eq ok.1) (by show st₀.currentSlot.toNat < item.enqueuedSlot + st₀.forceWindow.toNat; omega) run due
+      exact ⟨before, after, payload, s, t, eq, drain, post, lo, hi, disp, keep⟩
+    · cases step
 
 private theorem trace_with_opening (v : Verifier) (payload : List UInt8) (digest : BitVec 256)
     (committed : forcedPayloadDigest payload = digest) :
@@ -1777,13 +1818,15 @@ private theorem trace_with_opening (v : Verifier) (payload : List UInt8) (digest
     let st₀ : DirState := { DirState.genesis Digest50.zero with forcedQueue := [item] }
     item ∈ st₀.forcedQueue ∧
     item.enqueuedSlot ≤ st₀.currentSlot.toNat ∧
-    16 = item.enqueuedSlot + st₀.forceWindow.toNat ∧
+    st₀.currentSlot.toNat < item.enqueuedSlot + st₀.forceWindow.toNat ∧
     directoryStep v st₀ (.sealBatch 16) = none ∧
+    directoryStep v st₀ (.advanceClockWheel 1000) = none ∧
     (directorySteps v st₀ ([DirectoryAction.drainForced payload] ++ [.sealBatch 16])).isSome = true := by
   intro item st₀
   have mem : item ∈ st₀.forcedQueue := List.mem_cons_self
   have due : item.enqueuedSlot + st₀.forceWindow.toNat ≤ 16 := Nat.le_refl 16
-  refine ⟨mem, Nat.le_refl 0, rfl, sealBatch_refused_while_due _ _ _ mem due, ?_⟩
+  refine ⟨mem, Nat.le_refl 0, (by show 0 < 16; decide), sealBatch_refused_while_due _ _ _ mem due,
+    advanceClockWheel_refused_while_due _ _ _ mem (Nat.le_trans due (by decide)), ?_⟩
   have q : st₀.forcedQueue = [item] := rfl
   simp only [List.cons_append, List.nil_append, directorySteps, directoryStep, q]
   have opened : forcedPayloadDigest payload = item.payloadDigest := committed
@@ -1792,8 +1835,8 @@ private theorem trace_with_opening (v : Verifier) (payload : List UInt8) (digest
     item.nameKey item.mode item.leaseExpiry item.feeNullifier <;> rfl
 
 /-- The premises of `forced_registration_uncensorable_within_window` are met together. With one item queued at
-genesis, where the window is 16 slots, the batch at slot 16 is refused, and taking the item first and then sealing
-is a run. -/
+genesis, where the window is 16 slots, the batch at slot 16 is refused, and so is a clock that skips the window; taking
+the item first and then sealing is a run. -/
 theorem forced_registration_trace_witness (v : Verifier) :
     let item : ForcedRegItem :=
       { enqueuedSlot := 0, nameKey := 7#400, mode := .scopedPublic, ownerPin := 1#256,
@@ -1802,8 +1845,9 @@ theorem forced_registration_trace_witness (v : Verifier) :
     let st₀ : DirState := { DirState.genesis Digest50.zero with forcedQueue := [item] }
     item ∈ st₀.forcedQueue ∧
     item.enqueuedSlot ≤ st₀.currentSlot.toNat ∧
-    16 = item.enqueuedSlot + st₀.forceWindow.toNat ∧
+    st₀.currentSlot.toNat < item.enqueuedSlot + st₀.forceWindow.toNat ∧
     directoryStep v st₀ (.sealBatch 16) = none ∧
+    directoryStep v st₀ (.advanceClockWheel 1000) = none ∧
     (directorySteps v st₀ ([DirectoryAction.drainForced []] ++ [.sealBatch 16])).isSome = true := by
   exact trace_with_opening v [] (forcedPayloadDigest []) rfl
 
@@ -1839,13 +1883,13 @@ theorem forced_registration_trace_witness (v : Verifier) :
 #assert_std_axioms unauthorized_updateOrRotate_refused
 #assert_std_axioms directoryStep_preserves_refusalReceipts
 #assert_std_axioms directoryStep_preserves_forceWindow
-#assert_std_axioms directoryStep_clock_mono clock_before_seal
+#assert_std_axioms directoryStep_clock_mono directoryStep_clock_before_due
 #assert_std_axioms directoryStep_settled_or_still_queued
 #assert_std_axioms directorySteps_preserve_refusalReceipts
 #assert_std_axioms directoryStep_preserves_inv
 #assert_std_axioms forcedQueueHead_binds
 #assert_std_axioms lastProof_universal_kt_auditor_no_split_view
-#assert_std_axioms sealBatch_refused_while_due
+#assert_std_axioms sealBatch_refused_while_due advanceClockWheel_refused_while_due enqueued_registration_is_answered
 #assert_std_axioms forced_registration_uncensorable_within_window
 #assert_std_axioms forced_registration_trace_witness
 

@@ -6,7 +6,7 @@
 //!
 //! * a key is registered once, and a record is replaced by whoever acts for its owner, under the next number;
 //! * what L1 ordered waits in a queue, in order. [`Action::DrainForced`] takes the oldest: it is registered, or there is a [`Receipt`] that says why not;
-//! * **no batch is sealed while an entry of the queue is due** ([`Action::SealBatch`]);
+//! * **neither the clock nor a batch comes to the slot in which an entry of the queue is due** ([`Action::AdvanceClock`], [`Action::SealBatch`]): it is taken before;
 //! * a handle's lease runs out by the clock, and its key is free again. Names of the other modes stay.
 //!
 //! An entry of the queue is committed to with its owner, its record and the digest of the payload that has its proof ([`Forced`]). A queue that named the key alone could be opened with another
@@ -363,6 +363,17 @@ impl Directory {
         }
     }
 
+    /// Whether the clock may come to `slot`: it does not go back, and nothing in the queue is due by then.
+    fn may_reach(&self, slot: u64) -> Result<(), No> {
+        if slot < self.slot {
+            return Err(No::SlotGoesBack);
+        }
+        match self.queue.iter().find(|f| slot.saturating_sub(f.enqueued_slot) >= self.window) {
+            Some(f) => Err(No::Overdue { enqueued_slot: f.enqueued_slot }),
+            None => Ok(()),
+        }
+    }
+
     fn insert(&mut self, r: &Registration) {
         self.keys.insert(number(&r.name_key));
         self.spent.insert(r.fee_nullifier);
@@ -431,9 +442,7 @@ impl Directory {
                 }
             }
             Action::AdvanceClock(to) => {
-                if *to < self.slot {
-                    return Err(No::SlotGoesBack);
-                }
+                self.may_reach(*to)?;
                 self.slot = *to;
                 let over: BTreeSet<Digest> = self.wheel.iter().filter(|w| w.expiry <= *to).map(|w| w.name_key).collect();
                 if !over.is_empty() {
@@ -443,12 +452,7 @@ impl Directory {
                 }
             }
             Action::SealBatch(at) => {
-                if *at < self.slot {
-                    return Err(No::SlotGoesBack);
-                }
-                if let Some(f) = self.queue.iter().find(|f| at.saturating_sub(f.enqueued_slot) >= self.window) {
-                    return Err(No::Overdue { enqueued_slot: f.enqueued_slot });
-                }
+                self.may_reach(*at)?;
                 self.slot = *at;
                 self.batch_seq = self.batch_seq.wrapping_add(1);
             }
@@ -667,6 +671,8 @@ mod tests {
         d.step(&Issuer, &Action::EnqueueForced(bad)).unwrap();
         d.step(&Issuer, &Action::SealBatch(115)).unwrap();
         assert_eq!(refused(&mut d, &Action::SealBatch(116)), No::Overdue { enqueued_slot: 100 });
+        // Nor does the clock skip the window.
+        assert_eq!(refused(&mut d, &Action::AdvanceClock(1_000)), No::Overdue { enqueued_slot: 100 });
         // Whoever makes the batch cannot have the oldest refused by showing something else.
         assert_eq!(refused(&mut d, &Action::DrainForced(with_bad.clone())), No::AnotherPayload);
         assert_eq!(d.step(&Issuer, &Action::DrainForced(with)), Ok(None));

@@ -1,4 +1,5 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
+import Dsig.Tooth
 import PanZk.Bushel.Soonvar
 import Dsig.Compiler.FutamuraWordMembrane
 import PanZk.ToolCall.Episode
@@ -2013,6 +2014,15 @@ theorem agent_over_batch {cfg : Config} {be : Backend P} {allows : Floors} (soun
     obtain ⟨w, gw, ew, run, more⟩ := agent_over_batch sound floor acts h fl₁ gu eu (first.1.good good) (first.1.assets assets).1
     exact ⟨w, gw, ew, first.1.append run, fun a => Int.le_trans (first.2 a) (more a)⟩
 
+/-- An agent that owes 100 of an asset and has none of it is covered in lamports, and not in that asset: what `agent_keeps` asks and gives
+of every asset is more than the same of lamports alone. -/
+#tooth tooth_covered_in_lamports_owes_an_asset :
+    let s : Agent Unit := { mind := .vk 1#400, assetDues := [⟨2#400, [(7#64, 100)], 9⟩] }
+    let v : VkAccount := ⟨1#400, none, 5#400, [], 0⟩
+    surplusAt (fun _ => s) v native = 0 ∧ surplusAt (fun _ => s) v 7#64 = -100 ∧
+      surplusAt (fun _ => s) { v with port := [(7#64, 100)] } 7#64 = 0 := by
+  decide +kernel
+
 /-- **What holds of an agent after any batch**, if the proofs that the batch shows are true: its account covers all that it owes and has, its reserve is there if it was, and the epoch's spending is within its cap. -/
 theorem agent_keeps {cfg : Config} {be : Backend P} {allows : Floors} {acts : List (Action P)} {s s' : L2State} (sound : FloorSound (be.shownAll cfg s acts) allows)
     {k : Key} {f : Digest} {H : Host M} {T : Terms} {read : Digest → Agent M} (floor : allows f = agentFloor H T read)
@@ -2056,7 +2066,7 @@ theorem keyless {cfg : Config} {be : Backend P} {k : Key} {vk : Digest} (none_ :
 #assert_std_axioms Run.assetSafe finish_payVec
 #assert_std_axioms assocGet_set vaultGet_set vaultGet_fund vaultGet_debit vaultGet_reset vault_snapshot deltaSumAt_append assetOwedAt_append
   assetOwedAt_erase uniqueAssets assetTotals_owed assetDuesOf_paid trySpend_meter admitted_assets AssetsSafe.genesis step_asset Run.assets
-  surplusAt_native step_heldAt
+  surplusAt_native step_heldAt tooth_covered_in_lamports_owes_an_asset
 #assert_std_axioms payVec_places payVec_collectable owed_append fees_append owed_duesOf Purse.after_none_fields Purse.admits_of_cost_some
   owed_eraseIdx owed_erase owes_some calls_duesOf crank_some pass_some collect_some fulfil_some Agent.finish_good Good.used
   Run.append step_reserve Meanwhile.keeps mem_or_eraseIdx owes_erase Run.over AllAllowed.run
