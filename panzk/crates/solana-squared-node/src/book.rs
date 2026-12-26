@@ -5900,11 +5900,11 @@ mod tests {
             let (note, record) = amm::pay_to(&w.payee(), NATIVE, 1_000, &[slot as u8; 32]).unwrap();
             by.turn(&account(t), 0).unwrap().shields(&inst, pool, (&note, &record), 9, slot).unwrap()
         };
-        // For the batch before: it had closed when this came.
+        // Good until the batch before: it had closed when this came.
         let slot = t.state.ledger.slot;
         let late = pays(&t, &h, slot);
         let a = t.batch(&[], vec![late], &[]);
-        assert!(a.results[0].as_ref().is_err_and(|e| e.contains("the signature with the number 0") && e.contains(&format!("at slot {}", slot + 1))), "{:?}", a.results);
+        assert!(a.results[0].as_ref().is_err_and(|e| e.contains("a signature of a slot that is over")), "{:?}", a.results);
         let next = pays(&t, &h, t.state.ledger.slot + 1);
         assert!(matches!(next, MempoolAction::Shield { .. }));
         let a = t.batch(&[], vec![next], &[]);
