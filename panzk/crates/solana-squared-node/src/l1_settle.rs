@@ -789,7 +789,10 @@ impl<R: L1Rpc> Settling<'_, R> {
                 let of = done.and_then(|_| any(&shown.calls[from])).filter(|k| shown.calls[from..n].iter().all(|c| any(c) == Some(*k)));
                 let asks = if of == Some(vault::CLAIMS_WRITE) { units } else { HEAVY_UNITS };
                 txs.push(Call::new(all, asks - n as u32));
-                if of.is_none() || shown.calls.get(n).and_then(any) != of {
+                // Bound both instruction data and the corresponding signed transactions.
+                // After each window, done is the exact prefix to compare on a failed send.
+                const WINDOW: usize = 128;
+                if txs.len() == WINDOW || of.is_none() || shown.calls.get(n).and_then(any) != of {
                     break;
                 }
                 kind = of;

@@ -26,7 +26,7 @@ use panzk_zkvm::solana_squared::step::l1_claims::{Script, Show, Signed, opening,
 use serde::{Deserialize, Serialize};
 
 use crate::book::Env;
-use crate::wire::{BinReader, BinWriter};
+use std::fmt;
 
 /// Bytes written in one call, and the compute units of one that carries a leg on.
 const PIECE: usize = 3_400;
@@ -48,8 +48,7 @@ pub struct SlabCheck {
 }
 
 /// The data of `CLAIMS_OPEN` and the calls after it, in the claims' order.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(into = "String", try_from = "String")]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Shown {
     /// Bytes of the account.
     pub space: usize,
@@ -59,16 +58,105 @@ pub struct Shown {
     pub checks: Vec<SlabCheck>,
 }
 
+/// The peer wire is one hex string. Encode the borrowed fields into the serializer
+/// without first cloning every call and proof or building a second binary script.
+struct Hex<'a>(&'a Shown);
+
+impl fmt::Display for Hex<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut buf = [0; 4096];
+        self.0.write(|b| {
+            for piece in b.chunks(buf.len() / 2) {
+                let out = &mut buf[..piece.len() * 2];
+                hex::encode_to_slice(piece, out).expect("two digits per byte");
+                f.write_str(std::str::from_utf8(out).expect("hex is ASCII"))?;
+            }
+            Ok(())
+        })
+    }
+}
+
+impl Serialize for Shown {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        s.collect_str(&Hex(self))
+    }
+}
+
+impl<'de> Deserialize<'de> for Shown {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct ScriptHex;
+        impl serde::de::Visitor<'_> for ScriptHex {
+            type Value = Shown;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a batch's claims in hex")
+            }
+
+            fn visit_str<E: serde::de::Error>(self, s: &str) -> Result<Shown, E> {
+                Shown::read(Fields::Hex(s.as_bytes())).ok_or_else(|| E::custom("not what shows a batch's claims"))
+            }
+        }
+        d.deserialize_str(ScriptHex)
+    }
+}
+
+/// One parser for the shelf and the peer wire. Check each length against
+/// both its limit and the remaining input before allocating that field.
+enum Fields<'a> {
+    Binary(&'a [u8]),
+    Hex(&'a [u8]),
+}
+
+impl<'a> Fields<'a> {
+    fn take(&mut self, n: usize) -> Option<&'a [u8]> {
+        let (b, count) = match self {
+            Self::Binary(b) => (b, n),
+            Self::Hex(b) => (b, n.checked_mul(2)?),
+        };
+        let (field, rest) = b.split_at_checked(count)?;
+        *b = rest;
+        Some(field)
+    }
+
+    fn fixed<const N: usize>(&mut self) -> Option<[u8; N]> {
+        let b = self.take(N)?;
+        match self {
+            Self::Binary(_) => b.try_into().ok(),
+            Self::Hex(_) => {
+                let mut field = [0; N];
+                hex::decode_to_slice(b, &mut field).ok()?;
+                Some(field)
+            }
+        }
+    }
+
+    fn u32(&mut self) -> Option<u32> {
+        Some(u32::from_le_bytes(self.fixed()?))
+    }
+
+    fn vec(&mut self, limit: usize) -> Option<Vec<u8>> {
+        let n = self.u32()? as usize;
+        if n > limit {
+            return None;
+        }
+        let b = self.take(n)?;
+        match self {
+            Self::Binary(_) => Some(b.to_vec()),
+            Self::Hex(_) => hex::decode(b).ok(),
+        }
+    }
+}
+
 impl From<Shown> for String {
     fn from(s: Shown) -> String {
-        hex::encode(s.to_bytes())
+        Hex(&s).to_string()
     }
 }
 
 impl TryFrom<String> for Shown {
     type Error = String;
     fn try_from(s: String) -> Result<Self, String> {
-        hex::decode(s).ok().and_then(|b| Shown::from_bytes(&b)).ok_or_else(|| "not what shows a batch's claims".into())
+        Shown::read(Fields::Hex(s.as_bytes())).ok_or_else(|| "not what shows a batch's claims".into())
     }
 }
 
@@ -172,35 +260,47 @@ impl Shown {
         self.after(&[0; 32], vault, self.calls.len())
     }
 
-    pub fn to_bytes(&self) -> Vec<u8> {
-        let mut w = BinWriter::new();
-        w.u64(self.space as u64);
-        w.bytes(&self.opening);
-        w.u32(self.calls.len() as u32);
+    fn write(&self, mut out: impl FnMut(&[u8]) -> fmt::Result) -> fmt::Result {
+        fn field(out: &mut impl FnMut(&[u8]) -> fmt::Result, b: &[u8]) -> fmt::Result {
+            out(&(b.len() as u32).to_le_bytes())?;
+            out(b)
+        }
+        out(&(self.space as u64).to_le_bytes())?;
+        field(&mut out, &self.opening)?;
+        out(&(self.calls.len() as u32).to_le_bytes())?;
         for c in &self.calls {
-            w.bytes(&c.data);
-            w.u32(c.signed.len() as u32);
+            field(&mut out, &c.data)?;
+            out(&(c.signed.len() as u32).to_le_bytes())?;
             for (k, s, m) in &c.signed {
-                w.fixed(k);
-                w.fixed(s);
-                w.bytes(m);
+                out(k)?;
+                out(s)?;
+                field(&mut out, m)?;
             }
         }
-        w.u32(self.checks.len() as u32);
+        out(&(self.checks.len() as u32).to_le_bytes())?;
         for SlabCheck { verifier, proof: p } in &self.checks {
-            w.fixed(verifier);
-            w.fixed(&p.vk_digest);
-            w.fixed(&p.statements_root);
-            w.u8(p.security_tier);
-            w.bytes(&p.proof_bytes);
+            out(verifier)?;
+            out(&p.vk_digest)?;
+            out(&p.statements_root)?;
+            out(&[p.security_tier])?;
+            field(&mut out, &p.proof_bytes)?;
         }
-        w.finish()
+        Ok(())
+    }
+
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut b = Vec::new();
+        self.write(|part| { b.extend_from_slice(part); Ok(()) }).expect("writing to a Vec");
+        b
     }
 
     pub fn from_bytes(b: &[u8]) -> Option<Self> {
+        Self::read(Fields::Binary(b))
+    }
+
+    fn read(mut r: Fields<'_>) -> Option<Self> {
         const MOST: usize = 1 << 16;
-        let mut r = BinReader::new(b);
-        let (space, opening) = (r.u64()? as usize, r.vec(MOST)?);
+        let (space, opening) = (usize::try_from(u64::from_le_bytes(r.fixed()?)).ok()?, r.vec(MOST)?);
         let mut s = Shown { space: Some(space).filter(|n| n % 8 == 0 && *n <= 10 << 20)?, opening, calls: vec![], checks: vec![] };
         for _ in 0..r.u32()? {
             let mut c = Call { data: r.vec(MOST)?, signed: vec![] };
@@ -210,10 +310,10 @@ impl Shown {
             s.calls.push(c);
         }
         for _ in 0..r.u32()? {
-            let (verifier, vk_digest, statements_root, security_tier) = (r.fixed()?, r.fixed()?, r.fixed()?, r.u8()?);
+            let (verifier, vk_digest, statements_root, security_tier) = (r.fixed()?, r.fixed()?, r.fixed()?, r.fixed::<1>()?[0]);
             s.checks.push(SlabCheck { verifier, proof: ProvedSlab { proof_bytes: r.vec(4 << 20)?, vk_digest, statements_root, batch_count: 1, security_tier } });
         }
-        r.is_empty().then_some(s)
+        matches!(r, Fields::Binary([]) | Fields::Hex([])).then_some(s)
     }
 }
 
@@ -265,6 +365,16 @@ fn resume_validates_the_suffix_and_skips_repeated_writes() {
         checks: vec![],
     };
     let (payer, vault) = ([0; 32], [7; 32]);
+    // Exercise the streaming peer and shelf readers with the same wire and
+    // reject a partial field or trailing bytes on either path.
+    let raw = shown.to_bytes();
+    let wire = hex::encode(&raw);
+    assert_eq!(serde_json::to_string(&shown).unwrap(), format!("\"{wire}\""));
+    assert_eq!(serde_json::from_str::<Shown>(&format!("\"{}\"", wire.to_uppercase())).unwrap(), shown);
+    for i in 0..wire.len() {
+        assert!(Shown::read(Fields::Hex(&wire.as_bytes()[..i])).is_none());
+    }
+    assert!(Shown::try_from(wire + "00").is_err());
     let all = shown.states(&payer, &vault).unwrap();
     assert_eq!(all.len(), 5);
     assert_eq!(shown.whole(&vault).unwrap(), all[4]);
