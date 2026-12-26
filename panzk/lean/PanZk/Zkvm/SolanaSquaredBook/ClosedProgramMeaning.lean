@@ -175,14 +175,21 @@ theorem a_deferred_layout_is_kept {id : Identity} {old new : Impl} {mg : Mig} (a
   · rw [one] at l; exact l.elim
   · rw [one'] at l; exact l.elim
 
-/-- **There is such an account, and it was improved by a stranger**: the wallet with two assets and a guard key, whose root is a chain's; anybody puts the tree's verifier in force, and the holder of the guard key, whose signature this
-needs, moves the root to the tree's layout. All these verifiers take one message, and no label is assumed. -/
+/-- The wallet accepts a deferral at the original chain root. On the guard's signature,
+the exact upgrade event settles that deferred cell and completes the original history. -/
 example (s₀ : Nat → Nat) (ctx : Nat) (signed : AgileVerifier.Signed (bookInterp H Q).sg (s₀ 2) ctx) :
     let I := bookInterp H Q
-    ∃ es c, Run' I AgileVerifier.wallet ⟨AgileVerifier.directImpl, AgileVerifier.directImpl, AgileVerifier.root I.H I.alu I.sg I.ex AgileVerifier.directImpl.com s₀⟩ es c ∧
-      Admits AgileVerifier.wallet AgileVerifier.directImpl ∧ c.written = AgileVerifier.treeImpl := by
-  obtain ⟨es, run⟩ := AgileVerifier.deferred_then_settled (I := bookInterp H Q) s₀ ctx signed
-  exact ⟨es, _, run, AgileVerifier.direct_admits, rfl⟩
+    let old := AgileVerifier.root I.H I.alu I.sg I.ex AgileVerifier.chainCom s₀
+    let post := AgileVerifier.root I.H I.alu I.sg I.ex AgileVerifier.treeCom
+      (AgileVerifier.look I.H I.alu I.sg I.ex AgileVerifier.chainToTree.to s₀)
+    let start : Cell' := ⟨AgileVerifier.directImpl, AgileVerifier.directImpl, old⟩
+    let pending : Cell' := ⟨AgileVerifier.treeImpl, AgileVerifier.directImpl, old⟩
+    let settled : Cell' := ⟨AgileVerifier.treeImpl, AgileVerifier.treeImpl, post⟩
+    let es : List Event := [.upgrade AgileVerifier.treeImpl AgileVerifier.toTree post (fun _ => s₀) AgileVerifier.zeros]
+    Admits AgileVerifier.wallet AgileVerifier.directImpl ∧ Run' I AgileVerifier.wallet start [] pending ∧
+      Run' I AgileVerifier.wallet pending es settled ∧ Run' I AgileVerifier.wallet start es settled := by
+  obtain ⟨deferred, settle⟩ := AgileVerifier.deferred_then_settled (I := bookInterp H Q) s₀
+  exact ⟨AgileVerifier.direct_admits, deferred, settle ctx signed⟩
 
 end
 

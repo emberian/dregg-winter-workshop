@@ -1,4 +1,5 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
+import Dsig.Tooth
 import PanZk.ZkLean.AgileVerifier
 import PanZk.ZkLean.KernelData
 
@@ -33,10 +34,10 @@ About the statements of `PanZk.ZkLean.AgileVerifier`, none of this exported:
   `ParetoEquiv`). `existential_exit_ransom_counterexample` is why admission and a carried layout are not enough
   without a signature: the tree's verifier that also asks for two factors of a number is admitted whenever the
   number has two, and its layout is the tree's, yet every proof that it takes has the factors in it, and
-  nobody learns them from a certificate. `paretoEquiv_eliminates_ransom`: after an `improve`, whoever has a
-  proof for the old verifier computes one for the new by a program that is in the move, with the signatures
-  of the same holders. `pareto_lock_is_public`: so an `improve` to the verifier that asks for the factors has
-  them in its own programs, for everybody.
+  nobody learns them from a certificate. `paretoEquiv_eliminates_ransom` computes the tree proof from
+  a chain proof and the holders' new signatures when the hash is injective. In general the forward
+  clause of `Follows` is conditional on re-signing and admits a clash. `pareto_lock_is_public`
+  shows that an improvement to the verifier asking for the factors has them in its public programs.
 -/
 
 namespace PanZk.ZkLean.AgileVerifier
@@ -1171,14 +1172,16 @@ theorem wallet_consents {im : Impl} {s : Nat → Nat} {ctx : Nat} (h : Signed I.
 moved to the tree's layout by an improvement that nobody signs, and then put under `fold` by an upgrade that
 the holder of its key signs. -/
 theorem replaced_twice (s₀ : Nat → Nat) (ctx : Nat) (signed : Signed I.sg (s₀ 2) ctx) :
-    ∃ (es : List Event) (c : Cell),
-      Run I wallet ⟨directImpl, root I.H I.alu I.sg I.ex chainCom s₀⟩ es c ∧ c.impl = foldImpl ∧ es.length = 2 :=
-  ⟨_, _,
-    .upgrade (post := root I.H I.alu I.sg I.ex treeCom (look I.H I.alu I.sg I.ex chainToTree.to s₀)) (msgs := fun _ => zeros) (chals := zeros)
-        (shown := look I.H I.alu I.sg I.ex chainToTree.to s₀) (ctx := ctx)
-      (.improve (shown := s₀) .nil tree_admits chain_tree_equivalent rfl rfl rfl trivial)
-      fold_admits (stay_carries _ _ rfl rfl rfl) rfl rfl (wallet_consents signed),
-    rfl, rfl⟩
+    let moved := look I.H I.alu I.sg I.ex chainToTree.to s₀
+    let post := root I.H I.alu I.sg I.ex treeCom moved
+    Run I wallet ⟨directImpl, root I.H I.alu I.sg I.ex chainCom s₀⟩
+      [.improve treeImpl chainToTree s₀, .upgrade foldImpl stay post (fun _ => zeros) zeros]
+      ⟨foldImpl, post⟩ := by
+  intro moved post
+  exact .upgrade (es := [.improve treeImpl chainToTree s₀]) (c := ⟨treeImpl, post⟩)
+    (shown := moved) (ctx := ctx)
+    (.improve (es := []) (shown := s₀) .nil tree_admits chain_tree_equivalent rfl rfl rfl trivial)
+    fold_admits (stay_carries _ _ rfl rfl rfl) rfl rfl (wallet_consents signed)
 
 /-! ### What an asset port holds through all of it -/
 
@@ -1285,27 +1288,29 @@ theorem existential_exit_ransom_counterexample (n : Bits) (x y : Nat) (hf : (x +
         Acc I.H I.alu I.sg I.ex (lockedImpl n).code vk hd inn out (single m) zeros → (m 8 + 2) * (m 9 + 2) = num n :=
   ⟨locked_admits n x y hf, stay_carries _ _ rfl rfl rfl, fun _ _ _ _ _ _ h => (locked_took h).2⟩
 
-/-- **After an improvement nobody needs its author.** Two implementations are `Equivalent` by the programs of `t`,
-which are in the move for everybody. Then whoever has a message that the first takes for a step from a state `s`
-computes, with `t.wit`, a message that the second takes for the same step from `t.to s`, once every holder who
-signed the first step has signed the second; or a block that the first commitment hashed has a second preimage.
-Nothing in it comes from the proof of the equivalence. -/
-theorem paretoEquiv_eliminates_ransom {I : Interp} (hl : Lawful I.alu) {id : Identity} {a b : Impl} {t : Translation}
-    (he : Equivalent id a b t) {s : Nat → Nat} (hi : holds I.H I.alu I.sg I.ex a.inv s) {post ctx : Nat} {inn out m : Nat → Nat}
-    (took : Acc I.H I.alu I.sg I.ex a.code (vkOf I a.vk) (head (root I.H I.alu I.sg I.ex a.com s) post ctx) inn out (single m) zeros) :
-    (∀ g : Nat → Nat,
-        Resigned I.H I.alu I.sg I.ex id.ports a.view s (dig I.H id.ports ctx (root I.H I.alu I.sg I.ex a.com s) post inn out)
-          (dig I.H id.ports ctx (root I.H I.alu I.sg I.ex b.com (look I.H I.alu I.sg I.ex t.to s))
-            (root I.H I.alu I.sg I.ex b.com (landed I.H I.alu I.sg I.ex a.com t.nxt s post ctx inn out m)) inn out) g →
-        Acc I.H I.alu I.sg I.ex b.code (vkOf I b.vk)
-          (head (root I.H I.alu I.sg I.ex b.com (look I.H I.alu I.sg I.ex t.to s))
-            (root I.H I.alu I.sg I.ex b.com (landed I.H I.alu I.sg I.ex a.com t.nxt s post ctx inn out m)) ctx)
-          inn out (single (tab I.H I.alu I.sg I.ex (seen s (root I.H I.alu I.sg I.ex a.com s) post ctx inn out g m) t.wit zeros)) zeros) ∨
-      Clash I.H I.alu I.sg I.ex a.com s := by
-  obtain ⟨_, _, _, steps⟩ := (he I.H I.alu I.sg I.ex hl).1 s hi
-  rcases either_iff.1 (steps post ctx inn out m took) with ⟨h, _⟩ | c
-  · exact .inl h
-  · exact .inr c
+/-- For the chain-to-tree improvement the holder can build the entire new proof from the
+old state, the accepted message and the two new signature words. For an injective hash
+the computed tree root agrees with every opening of the accepted chain post-state. -/
+theorem paretoEquiv_eliminates_ransom {I : Interp} (hl : Lawful I.alu)
+    (hinj : ∀ a b a' b', I.H a b = I.H a' b' → a = a' ∧ b = b')
+    (s : Nat → Nat) {post ctx : Nat} {inn out m : Nat → Nat}
+    (took : Acc I.H I.alu I.sg I.ex directCode zeros
+      (head (root I.H I.alu I.sg I.ex chainCom s) post ctx) inn out (single m) zeros) (g : Nat → Nat) :
+    let pre := I.H (I.H (s 0) (s 1)) (s 2)
+    let after := I.H (I.H (m 3) (m 4)) (m 5)
+    let proof := push (s 0) (push (s 1) (push (s 2) (push (m 3)
+      (push (m 4) (push (m 5) (push (g 4) (push (g 5) zeros)))))))
+    Resigned I.H I.alu I.sg I.ex walletPorts chainView s
+      (dig I.H walletPorts ctx (root I.H I.alu I.sg I.ex chainCom s) post inn out)
+      (dig I.H walletPorts ctx pre after inn out) g →
+    Acc I.H I.alu I.sg I.ex treeCode zeros (head pre after ctx) inn out (single proof) zeros ∧
+      ∀ s', post = root I.H I.alu I.sg I.ex chainCom s' → after = I.H (I.H (s' 0) (s' 1)) (s' 2) := by
+  intro pre after proof signed
+  have steps := ((chain_tree_equivalent I.H I.alu I.sg I.ex hl).1 s trivial).2.2.2
+  rcases either_iff.1 (steps post ctx inn out m took) with ⟨accept, aligned⟩ | clash
+  · refine ⟨accept g signed, fun s' opened => ?_⟩
+    exact (either_iff.1 (aligned s' opened)).resolve_right (no_clash _ _ _ hinj _ _)
+  · exact (no_clash _ _ _ hinj _ _ clash).elim
 
 /-- **An improvement to the verifier that asks for the factors has them in the open.** Whatever programs show the
 tree's verifier and that one `Equivalent`, the program `wit` among them, run on the step of the empty wallet in
@@ -1320,29 +1325,40 @@ theorem pareto_lock_is_public (n : Bits) (t : Translation) (he : Equivalent wall
   have took : Acc hashInj alu64 (fun _ _ _ _ => 0) (fun _ _ => 0) treeCode zeros
       (head (hashInj (hashInj 0 0) 0) (hashInj (hashInj 0 0) 0) 0) zeros zeros (single zeros) zeros :=
     ⟨⟨rfl, rfl⟩, ⟨rfl, rfl⟩, fun _ f _ => f ⟨rfl, rfl, rfl⟩⟩
-  rcases paretoEquiv_eliminates_ransom (I := ⟨hashInj, alu64, fun _ _ _ _ => 0, fun _ _ => 0⟩) alu64_lawful he (s := zeros) trivial took
-    with h | c
+  have steps := ((he hashInj alu64 (fun _ _ _ _ => 0) (fun _ _ => 0) alu64_lawful).1 zeros trivial).2.2.2
+  rcases either_iff.1 (steps (hashInj (hashInj 0 0) 0) 0 zeros zeros zeros took) with ⟨h, _⟩ | c
   · exact (locked_took (I := ⟨hashInj, alu64, fun _ _ _ _ => 0, fun _ _ => 0⟩) (h zeros (resigned_unsigned _ _ _ _ _ _ _ _ _))).2
   · exact (no_clash _ _ _ (fun _ _ _ _ => hashInj_inj) _ _ c).elim
 
-/-- An unsound 1-round verifier accepting an invalid minting step has `Excused` via `luckyStep`. -/
-theorem luckyStep_excused_witness :
+/-- An always-accepting one-round verifier takes a mint of five from an empty wallet.
+The exact transcript fails the step goal and loses soundness at its only challenge. -/
+#tooth luckyStep_excused_witness :
     let I0 : Interp := ⟨hashInj, alu64, fun _ _ _ _ => 0, fun _ _ => 0⟩
     let g1 : Impl := ⟨Code.assert Fm.tt, .nil, 1, n0, chainCom, chainView, .tt, .nil⟩
-    Excused I0 wallet g1 zeros
-      ([] ++ [.step (hashInj 5 (hashInj 0 (hashInj 0 0))) zeros zeros noMsgs zeros]) := by
-  intro I0 g1
-  refine .luckyStep .nil (.inl fun hs => ?_)
-  have sg := hs zeros trivial
-  rcases either_iff.1 sg with ⟨s', hpost, hfloor, _⟩ | c
-  · have f0 : (0 : Nat) = s' 0 := hfloor 0
-    have f5 : (5 : Nat) = s' 0 := (hashInj_inj (b' := hashInj (s' 1) (hashInj (s' 2) 0)) hpost).1
-    omega
-  · exact no_clash _ _ _ (fun _ _ _ _ => hashInj_inj) _ _ c
+    let post := hashInj 5 (hashInj 0 (hashInj 0 0))
+    let hd := head (root I0.H I0.alu I0.sg I0.ex g1.com zeros) post 0
+    let goal := stepGoal I0 wallet g1 zeros post 0 zeros zeros
+    Took I0 g1.code g1.vk g1.rounds hd zeros zeros noMsgs zeros ∧
+      ¬ goal ∧
+      Lucky (accOf I0 g1.code g1.vk hd zeros zeros) (num g1.bound)
+        goal g1.rounds noMsgs zeros noMsgs zeros ∧
+      Excused I0 wallet g1 zeros [.step post zeros zeros noMsgs zeros] := by
+  intro I0 g1 post hd goal
+  have invalid : ¬ goal := by
+    intro sg
+    rcases either_iff.1 sg with ⟨s', hpost, hfloor, _⟩ | c
+    · have f0 : (0 : Nat) = s' 0 := hfloor 0
+      have f5 : (5 : Nat) = s' 0 := (hashInj_inj (b' := hashInj (s' 1) (hashInj (s' 2) 0)) hpost).1
+      omega
+    · exact no_clash _ _ _ (fun _ _ _ _ => hashInj_inj) _ _ c
+  have lucky : Lucky (accOf I0 g1.code g1.vk hd zeros zeros) (num g1.bound)
+      goal g1.rounds noMsgs zeros noMsgs zeros := .inl fun hs => invalid (hs zeros trivial)
+  exact ⟨trivial, invalid, lucky, .luckyStep (es := []) .nil lucky⟩
 
 #assert_std_axioms alu64_lawful no_clash dead_verifier_refuted minting_verifier_refuted leaky_auth_refuted
   unpermitted_label_refuted relabelled_refuted dig_binds sound_located bad_few lucky_count run_admits genealogy_chain_sound wins_played way_out
   direct_admits tree_admits fold_admits chain_to_tree tree_to_chain stay_carries replaced_twice asset_conserved
-  chain_tree_equivalent tree_chain_equivalent existential_exit_ransom_counterexample paretoEquiv_eliminates_ransom pareto_lock_is_public luckyStep_excused_witness
+  chain_tree_equivalent tree_chain_equivalent existential_exit_ransom_counterexample
+  paretoEquiv_eliminates_ransom pareto_lock_is_public luckyStep_excused_witness
 
 end PanZk.ZkLean.AgileVerifier

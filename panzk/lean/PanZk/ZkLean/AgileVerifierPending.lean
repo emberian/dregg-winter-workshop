@@ -154,14 +154,27 @@ theorem pending_migration_step_sound (hl : Lawful I.alu) {id : Identity} {old ne
     · exact .inr (.inl cl)
   · exact .inr (.inr l)
 
-/-- **It happens**: anybody puts the tree's verifier in force over a wallet whose root is a chain's, knowing the root
-alone; and the holder, whose signature this needs, moves the root to the tree's layout. -/
-theorem deferred_then_settled (s₀ : Nat → Nat) (ctx : Nat) (signed : Signed I.sg (s₀ 2) ctx) :
-    ∃ es, Run' I wallet ⟨directImpl, directImpl, root I.H I.alu I.sg I.ex chainCom s₀⟩ es
-      ⟨treeImpl, treeImpl, root I.H I.alu I.sg I.ex treeCom (look I.H I.alu I.sg I.ex chainToTree.to s₀)⟩ :=
-  ⟨_, .move (mg := toTree) (msgs := fun _ => s₀) (chals := zeros) (shown := s₀) (ctx := ctx)
-    (defer_any_root (mg := toTree) tree_admits chain_tree_equivalent rfl rfl chain_to_tree _) tree_admits chain_to_tree
-    ⟨rfl, rfl⟩ rfl (wallet_consents signed)⟩
+/-- The tree verifier takes effect without a signature and keeps the chain root. The
+holder's signature then permits the specified migration both from that deferred cell and
+as a continuation of the original history. -/
+theorem deferred_then_settled (s₀ : Nat → Nat) :
+    let old := root I.H I.alu I.sg I.ex chainCom s₀
+    let post := root I.H I.alu I.sg I.ex treeCom (look I.H I.alu I.sg I.ex chainToTree.to s₀)
+    let start : Cell' := ⟨directImpl, directImpl, old⟩
+    let pending : Cell' := ⟨treeImpl, directImpl, old⟩
+    let settled : Cell' := ⟨treeImpl, treeImpl, post⟩
+    let es : List Event := [.upgrade treeImpl toTree post (fun _ => s₀) zeros]
+    Run' I wallet start [] pending ∧
+      ∀ ctx, Signed I.sg (s₀ 2) ctx →
+        Run' I wallet pending es settled ∧ Run' I wallet start es settled := by
+  intro old post start pending settled es
+  have deferred : Run' I wallet start [] pending :=
+    defer_any_root (mg := toTree) tree_admits chain_tree_equivalent rfl rfl chain_to_tree old
+  refine ⟨deferred, fun ctx signed => ?_⟩
+  have settle : ∀ {c}, Run' I wallet c [] pending → Run' I wallet c es settled :=
+    fun prior => .move (es := []) (c := pending) (mg := toTree) (shown := s₀) (ctx := ctx)
+      prior tree_admits chain_to_tree ⟨rfl, rfl⟩ rfl (wallet_consents signed)
+  exact ⟨settle .nil, settle deferred⟩
 
 /-! ### Where no two blocks have one hash
 
@@ -236,8 +249,10 @@ theorem ransom_eliminated (one : OneToOne I) (hl : Lawful I.alu) {id : Identity}
     Acc I.H I.alu I.sg I.ex b.code (vkOf I b.vk)
       (head (root I.H I.alu I.sg I.ex b.com (look I.H I.alu I.sg I.ex t.to s))
         (root I.H I.alu I.sg I.ex b.com (landed I.H I.alu I.sg I.ex a.com t.nxt s post ctx inn out m)) ctx)
-      inn out (single (tab I.H I.alu I.sg I.ex (seen s (root I.H I.alu I.sg I.ex a.com s) post ctx inn out g m) t.wit zeros)) zeros :=
-  ((paretoEquiv_eliminates_ransom hl he hi took).resolve_right (no_clash _ _ _ one _ _)) g signed
+      inn out (single (tab I.H I.alu I.sg I.ex (seen s (root I.H I.alu I.sg I.ex a.com s) post ctx inn out g m) t.wit zeros)) zeros := by
+  have steps := ((he I.H I.alu I.sg I.ex hl).1 s hi).2.2.2
+  have translated := (either_iff.1 (steps post ctx inn out m took)).resolve_right (no_clash _ _ _ one _ _)
+  exact translated.1 g signed
 
 /-- **The holders' first move after a deferral, and the next step**, where no two blocks have one hash: the state behind the root held reads the same at every port in the new layout, and the step from there is within the floor; or a
 challenge of one of the two transcripts was a bad one. -/

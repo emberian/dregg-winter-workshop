@@ -1,4 +1,5 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
+import Dsig.Tooth
 import PanZk.ZkLean.AgileVerifierConsistency
 import PanZk.ZkLean.KernelLow
 import PanZk.ZkLean.ClosureNbeAndPropErasure
@@ -14,7 +15,7 @@ verifier statements over `AgileVerifierEnv.env`:
 
 * **`agileShards_lowTyped_sound`** and **`agileShards_inhabited_sound`**: an acyclic DAG of closed
   proposition shards linked by non-dependent implication (`A₁ → … → Aₙ → G`), where each parent
-  exports only `InhabitedProp` (proof-object erasure, M1) or `LowTyped` (`Below 3` sorts), proves
+  exports `LowInhabitedProp` (proof-object erasure, M1) or `LowProved`, proves
   every goal in the DAG over `AgileVerifierEnv.env` — and hence makes Lean's actual
   `AdmitsVerifier`, `CagedVerifier`, `Refines`, `Migrates`, and `ParetoEquiv` statements true
   (`agileShards_admits_true`, `agileShards_caged_true`, `agileShards_refines_true`,
@@ -108,35 +109,42 @@ theorem inhabitedArrows_cut {T : TCtx} {G : Expr} (hG : G.bvarRange = 0)
     exact inhabitedArrows_cut hG hGsort hAsClosed ⟨.app f a, happ⟩
       (fun B hB => hk B (List.mem_cons_of_mem _ hB))
 
-/-- **Acyclic M1 `InhabitedProp` shard composition (`agileShards_inhabited_sound`):**
-Every shard exports only `InhabitedProp` (zero proof-object ASTs across shard boundaries); if every
-shard goal is a `Prop` and every shard proves `arrows s.uses s.goal`, every goal is `InhabitedProp`. -/
-theorem agileShards_inhabited_sound {T : TCtx} :
-    ∀ {ss : List Shard} {done : List Expr},
-      (∀ A ∈ done, InhabitedProp T [] A) →
-      Linked done ss →
-      (∀ s ∈ ss, HasType T [] s.goal (.sort .zero) ∧ InhabitedProp T [] s.stmt) →
-      ∀ s ∈ ss, InhabitedProp T [] s.goal
-  | [], _, _, _, _ => by simp
-  | s :: ss, done, hd, hl, hp => by
-    have hsPair := hp s List.mem_cons_self
-    have hs : InhabitedProp T [] s.goal := by
-      rcases hsPair.2 with ⟨_, ⟨⟨pf, hpf⟩⟩⟩
-      exact inhabitedArrows_cut hl.2.1 hsPair.1 hl.2.2.1 ⟨pf, hpf⟩ fun A hA => hd A (hl.1 A hA)
-    intro t ht
-    rcases List.mem_cons.1 ht with rfl | ht
-    · exact hs
-    · refine agileShards_inhabited_sound (done := s.goal :: done) (fun A hA => ?_) hl.2.2.2
-        (fun u hu => hp u (List.mem_cons_of_mem _ hu)) t ht
-      rcases List.mem_cons.1 hA with rfl | hA
-      · exact hs
-      · exact hd A hA
+/-- Erase a closed proposition's proof object while retaining the sort bound used by the
+three-universe model. Both judgments refer to the same environment and closed context. -/
+def LowInhabitedProp (env : Env) (G : Expr) : Prop :=
+  LowTyped ⟨env, []⟩ [] G (.sort .zero) ∧ Nonempty { pf : Expr // LowTyped ⟨env, []⟩ [] pf G }
+
+theorem LowInhabitedProp.proved {env : Env} {G : Expr} (h : LowInhabitedProp env G) :
+    LowProved env G := by
+  obtain ⟨⟨pf, hpf⟩⟩ := h.2
+  exact ⟨pf, hpf⟩
+
+theorem LowInhabitedProp.erase {env : Env} {G : Expr} (h : LowInhabitedProp env G) :
+    InhabitedProp ⟨env, []⟩ [] G := by
+  obtain ⟨pf, hpf⟩ := h.proved
+  exact ⟨h.1.hasType, ⟨⟨pf, hpf.hasType⟩⟩⟩
+
+/-- Every linked shard yields an erased proposition whose witness still types below three.
+The cuts stay inside `LowTyped`, so the same witness suffices for the truth theorems below. -/
+theorem agileShards_inhabited_sound {env : Env} {ss : List Shard} {done : List Expr}
+    (hd : ∀ A ∈ done, LowInhabitedProp env A) (hl : Linked done ss)
+    (hp : ∀ s ∈ ss, LowTyped ⟨env, []⟩ [] s.goal (.sort .zero) ∧ LowInhabitedProp env s.stmt)
+    (s : Shard) (hs : s ∈ ss) : LowInhabitedProp env s.goal := by
+  obtain ⟨pf, hpf⟩ := agileShards_lowTyped_sound (env := env) (fun A hA => (hd A hA).proved)
+    hl (fun t ht => (hp t ht).2.proved) s hs
+  exact ⟨(hp s hs).1, ⟨⟨pf, hpf⟩⟩⟩
+
+/-- No linked family of erased proofs from an empty prefix can conclude `∀ P : Prop, P`. -/
+#tooth erased_shards_refuse_false : ∀ {ss : List Shard}, Linked [] ss →
+    (∀ s ∈ ss, LowTyped ⟨AgileVerifierEnv.env, []⟩ [] s.goal (.sort .zero) ∧
+      LowInhabitedProp AgileVerifierEnv.env s.stmt) →
+    ∀ s ∈ ss, s.goal ≠ KernelPreludeModel.falseE := by
+  intro ss hl hp s hs eq
+  have result := (agileShards_inhabited_sound (env := AgileVerifierEnv.env) (by simp) hl hp s hs).proved
+  rw [eq] at result
+  exact agile_consistent_below_three [] result
 
 /-! ## 2. End-to-End Sharded Soundness for All Five `AgileVerifier` Statements -/
-
-private theorem lowProved_to_below3 {G : Expr} (h : LowProved AgileVerifierEnv.env G) :
-    ∃ pf, EqIn (PanZk.ZkLean.KernelConsistency.Below 3) ⟨AgileVerifierEnv.env, []⟩ [] pf pf G :=
-  h
 
 /-- A sharded `LowTyped` DAG over `AgileVerifierEnv.env` concluding `goalE` implies Lean's
 `AdmitsVerifier`. -/
@@ -151,7 +159,7 @@ theorem agileShards_admits_true
     AdmitsVerifier ports exit permitted code vk rounds bound com view inv labels := by
   have hlow := agileShards_lowTyped_sound (env := AgileVerifierEnv.env) (by simp) hl hp s hs
   rw [hg] at hlow
-  obtain ⟨pf, hpf⟩ := lowProved_to_below3 hlow
+  obtain ⟨pf, hpf⟩ := hlow
   exact agile_admits_consistent_below_three hpf
 
 theorem agileShards_caged_true
@@ -165,7 +173,7 @@ theorem agileShards_caged_true
     CagedVerifier ports permitted code vk rounds bound com view inv labels := by
   have hlow := agileShards_lowTyped_sound (env := AgileVerifierEnv.env) (by simp) hl hp s hs
   rw [hg] at hlow
-  obtain ⟨pf, hpf⟩ := lowProved_to_below3 hlow
+  obtain ⟨pf, hpf⟩ := hlow
   exact agile_caged_below_three hpf
 
 theorem agileShards_refines_true
@@ -178,7 +186,7 @@ theorem agileShards_refines_true
     Refines code vk rounds bound spec := by
   have hlow := agileShards_lowTyped_sound (env := AgileVerifierEnv.env) (by simp) hl hp s hs
   rw [hg] at hlow
-  obtain ⟨pf, hpf⟩ := lowProved_to_below3 hlow
+  obtain ⟨pf, hpf⟩ := hlow
   exact agile_refines_below_three hpf
 
 theorem agileShards_migrates_true
@@ -192,7 +200,7 @@ theorem agileShards_migrates_true
     Migrates code vk rounds bound com view inv com' view' inv' := by
   have hlow := agileShards_lowTyped_sound (env := AgileVerifierEnv.env) (by simp) hl hp s hs
   rw [hg] at hlow
-  obtain ⟨pf, hpf⟩ := lowProved_to_below3 hlow
+  obtain ⟨pf, hpf⟩ := hlow
   exact agile_migrates_below_three hpf
 
 theorem agileShards_pareto_true
@@ -207,7 +215,7 @@ theorem agileShards_pareto_true
     ParetoEquiv ports code vk com view inv code' vk' com' view' inv' to nxt wit back nxt' wit' := by
   have hlow := agileShards_lowTyped_sound (env := AgileVerifierEnv.env) (by simp) hl hp s hs
   rw [hg] at hlow
-  obtain ⟨pf, hpf⟩ := lowProved_to_below3 hlow
+  obtain ⟨pf, hpf⟩ := hlow
   exact agile_pareto_below_three hpf
 
 /-! ## 3. `SharedCert.Prefix` Multi-Certificate Batch Linking & Cost Non-Increase -/
@@ -297,7 +305,7 @@ def reflectiveCutTable_of_tactic (env : TCtx)
 
 #assert_std_axioms
   agileShards_lowTyped_sound
-  agileShards_inhabited_sound
+  LowInhabitedProp.proved LowInhabitedProp.erase agileShards_inhabited_sound erased_shards_refuse_false
   agileShards_admits_true
   agileShards_caged_true
   agileShards_refines_true
