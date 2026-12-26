@@ -2,7 +2,7 @@
 import SolanaLift.Surface.Artifact
 import SolanaLift.Surface.Examples.Finance14
 import SolanaLift.Surface.Examples.Kernels
-import SolanaLift.Surface.Examples.Circuits
+import SolanaLift.Surface.Examples.SerializedPay
 import SolanaLift.Surface.SkewTick
 import Dsig.Verifier.SlbcCheckC
 import Dsig.Compiler.MosaicVk
@@ -95,6 +95,22 @@ def emitSlab (out : String) (e : Circuits.Example) : IO Bool := do
       let w := (runWords c ds (as ++ pre)).map UInt64.ofBitVec
       let words (post : List (BitVec 64)) : Array UInt64 := ((as ++ pre ++ post).map UInt64.ofBitVec).toArray
       unless e.layout.words as post == after && slbcCheck bytes w (words post) do IO.eprintln s!"{e.name}: the check refuses a call"; return false
+      if e.name == "surface_pay3" then
+        let ports := c.base.pubIoWords
+        unless ports.length = (words post).size ∧ ports.Nodup ∧ (ports.all fun i => i < w.size) do
+          IO.eprintln "surface_pay3: incomplete, repeated or out-of-bounds public words"
+          return false
+        unless Circuits.Pay.replay as pre post do
+          IO.eprintln "surface_pay3: loaded ELF and checked slab disagree on serialized accounts"
+          return false
+        let changed := as.set 5 13
+        let changedPost := [57,35,13]
+        let wAlt := (runWords c ds (changed ++ pre)).map UInt64.ofBitVec
+        let pubAlt := ((changed ++ pre ++ changedPost).map UInt64.ofBitVec).toArray
+        unless slbcCheck bytes wAlt pubAlt && Circuits.Pay.replay changed pre changedPost do
+          IO.eprintln "surface_pay3: second instruction did not pay 30 and 13"
+          return false
+        IO.println "surface_pay3: ELF agrees with checked witnesses on all serialized bytes for both instructions"
       for i in [0:post.length] do
         for bit in [0, 17, 63] do
           let bad := words (post.modify i (· ^^^ 1#64 <<< bit))
