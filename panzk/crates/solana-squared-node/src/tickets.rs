@@ -15,6 +15,11 @@
 //! members (Lean `quorum_slab_preserves_s2_honest_log_intersection`), and every member of such a slab may be needed. So a member that it was made without begins the next one when it is back, and tickets are
 //! given of that from then on ([`Stock::wants`]).
 //!
+//! Whoever seals needs the public key of every seat that the envelope is for, and a member that sends none would stop every ticket. So a slab's further tickets go on without a seat that the
+//! batches dropped ([`Later::without`]; Lean `only_a_silent_seat_is_dropped`): they are sealed to the seats that are left, never fewer than open an envelope. An envelope says in its header whom
+//! it is sealed to. It is good when those are all seats that the slab has now, and beside them only seats that it had before: so what was sealed before a seat was dropped is opened as well,
+//! with that seat's key if it gives it, and nobody who seals chooses the seats ([`Tickets::open`]).
+//!
 //! A member gives out its key of a ticket for an envelope in the inputs that a quorum sealed ([`crate::anchor`]), and then has it no more. The log has which tickets those are, so a member that
 //! starts again takes them out of its keys first ([`Keys::open`]). The keys of a ticket whose envelope is in no sealed inputs are never given.
 
@@ -28,7 +33,7 @@ use ed25519_dalek::{Signer as _, SigningKey};
 use panzk_zkvm::solana_squared::operator::{Step, follow, signed_by};
 use panzk_zkvm::solana_squared::slot_encrypt::{
     GgmEnvelopeError, GgmTicketMaster, Hash, NO_TICKET_KEYS, Release, Setup, SingleUseTicketColumn, SingleUseTicketEnvelope, TicketSlab, TicketSlabTree, open_single_use_ticket,
-    verify_all_ticket_columns, verify_single_use_column,
+    single_use_envelope_seats, verify_all_ticket_columns, verify_single_use_column,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -180,6 +185,8 @@ pub struct Later {
     pub slab: TicketSlab,
     pub members: Vec<[u8; 32]>,
     pub words: Vec<Vec<u8>>,
+    /// The seats that its further tickets are without, by the batches: they have their roots still, and what was sealed to them before is theirs to open.
+    pub without: BTreeSet<u32>,
 }
 
 impl Later {
@@ -187,7 +194,12 @@ impl Later {
     pub fn of(first: &TicketSlab, roster: &Handoff, members: Vec<[u8; 32]>, slab: u32, words: &BTreeMap<u32, Vec<u8>>) -> Self {
         let words: Vec<Vec<u8>> = (0..members.len() as u32).map(|i| words.get(&i).cloned().unwrap_or_default()).collect();
         let roots = words.iter().map(|w| SlabKeys::from_bytes(w).map_or(NO_TICKET_KEYS, |k| k.root)).collect();
-        Later { slab: slab_after(first, roster, slab, roots), members, words }
+        Later { slab: slab_after(first, roster, slab, roots), members, words, without: BTreeSet::new() }
+    }
+
+    /// The same without the seats `seats` from now on.
+    pub fn without(self, seats: impl IntoIterator<Item = u32>) -> Self {
+        Later { without: seats.into_iter().collect(), ..self }
     }
 }
 
@@ -197,6 +209,8 @@ pub struct Tickets {
     pub slab: TicketSlab,
     /// The slabs after the manifest's that the state has made, of every member or of as many as registered in time. Tickets are given from them in their order.
     later: BTreeMap<u32, Later>,
+    /// The seats that the further tickets of the manifest's slab are without ([`Later::without`]).
+    first_without: BTreeSet<u32>,
 }
 
 impl Tickets {
@@ -212,12 +226,20 @@ impl Tickets {
         if slab.roots.len() != r.committee_size as usize || slab.is_partial() || slab.epoch != r.epoch || !takes(r) || !slab.tickets.is_power_of_two() || !(2..=r.committee_size).contains(&slab.threshold) {
             return Err("ticket_slab: not of this committee".into());
         }
-        Ok(Tickets { setup: Arc::new(Setup::new_single_use(slab.seed, slab.roots.len()).map_err(|e| format!("tickets: {e:?}"))?), slab, later: BTreeMap::new() })
+        Ok(Tickets { setup: Arc::new(Setup::new_single_use(slab.seed, slab.roots.len()).map_err(|e| format!("tickets: {e:?}"))?), slab, later: BTreeMap::new(), first_without: BTreeSet::new() })
     }
 
     /// The same with the manifest's slab alone.
     pub fn first(&self) -> Self {
-        Tickets { setup: self.setup.clone(), slab: self.slab.clone(), later: BTreeMap::new() }
+        Tickets { setup: self.setup.clone(), slab: self.slab.clone(), later: BTreeMap::new(), first_without: BTreeSet::new() }
+    }
+
+    /// The same where the further tickets of the manifest's slab are without the seats `seats`. As many are left as open an envelope.
+    pub fn first_without(&self, seats: BTreeSet<u32>) -> Result<Self, String> {
+        if self.slab.seats().filter(|i| !seats.contains(&(*i as u32))).count() < self.slab.threshold as usize {
+            return Err("the first slab would be of fewer members than open an envelope".into());
+        }
+        Ok(Tickets { setup: self.setup.clone(), slab: self.slab.clone(), later: self.later.clone(), first_without: seats })
     }
 
     /// The same with the slabs `later` beside the manifest's. `None`: they are the ones here.
@@ -225,11 +247,13 @@ impl Tickets {
         if later.len() == self.later.len() && later.iter().all(|l| self.later.get(&l.slab.slab_id) == Some(l)) {
             return Ok(None);
         }
-        let fits = |s: &TicketSlab| s.slab_id != SLAB && (s.seed, s.tickets, s.roots.len()) == (self.slab.seed, self.slab.tickets, self.slab.roots.len()) && s.seats().count() >= s.threshold as usize;
-        if let Some(l) = later.iter().find(|l| !fits(&l.slab)) {
+        // As many seats as open an envelope are left, whatever was dropped.
+        let left = |l: &Later| l.slab.seats().filter(|i| !l.without.contains(&(*i as u32))).count() >= l.slab.threshold as usize;
+        let fits = |s: &TicketSlab| s.slab_id != SLAB && (s.seed, s.tickets, s.roots.len()) == (self.slab.seed, self.slab.tickets, self.slab.roots.len());
+        if let Some(l) = later.iter().find(|l| !fits(&l.slab) || !left(l)) {
             return Err(format!("slab {} is not of this network's tickets", l.slab.slab_id));
         }
-        Ok(Some(Tickets { setup: self.setup.clone(), slab: self.slab.clone(), later: later.into_iter().map(|l| (l.slab.slab_id, l)).collect() }))
+        Ok(Some(Tickets { setup: self.setup.clone(), slab: self.slab.clone(), later: later.into_iter().map(|l| (l.slab.slab_id, l)).collect(), first_without: self.first_without.clone() }))
     }
 
     /// The slab of this network with the number `slab`.
@@ -246,20 +270,26 @@ impl Tickets {
         self.slabs().filter(move |s| s.epoch == epoch)
     }
 
-    /// The seats that have keys of the slab `slab`, in their order: all, or those that it was made of.
-    pub fn seats(&self, slab: u32) -> impl Iterator<Item = usize> + '_ {
-        self.slab_of(slab).into_iter().flat_map(TicketSlab::seats)
+    /// The seats that the further tickets of the slab `slab` are without, by the batches.
+    fn dropped(&self, slab: u32) -> Option<&BTreeSet<u32>> {
+        if slab == SLAB { Some(&self.first_without) } else { self.later.get(&slab).map(|l| &l.without) }
     }
 
-    /// How many those are: with a key of each, a ticket of the slab is sealed to and opened. Zero where there is no such slab.
+    /// The seats that a ticket of the slab `slab` is sealed to now, in their order: those that have keys of it, all or those that it was made of, without those that were dropped since.
+    pub fn seats(&self, slab: u32) -> impl Iterator<Item = usize> + '_ {
+        let dropped = self.dropped(slab);
+        self.slab_of(slab).into_iter().flat_map(TicketSlab::seats).filter(move |i| dropped.is_none_or(|d| !d.contains(&(*i as u32))))
+    }
+
+    /// How many those are: with a key of each, a ticket of the slab is sealed to. Zero where there is no such slab.
     pub fn width(&self, slab: u32) -> usize {
         self.seats(slab).count()
     }
 
-    /// Whether tickets of the slab `s` of this network are given: one that was made without a seat gives them until its epoch has a later slab. Every member of such a slab may be needed to open
-    /// an envelope, and the later one has the seat that began it.
+    /// Whether tickets of the slab `s` of this network are given: one that is without a seat, from the first or since a batch dropped it, gives them until its epoch has a later slab. Every
+    /// member of such a slab may be needed to open an envelope, and the later one has the seat that began it.
     pub fn gives(&self, s: &TicketSlab) -> bool {
-        !s.is_partial() || self.given(s.epoch).last().is_some_and(|l| l.slab_id == s.slab_id)
+        (!s.is_partial() && self.dropped(s.slab_id).is_none_or(BTreeSet::is_empty)) || self.given(s.epoch).last().is_some_and(|l| l.slab_id == s.slab_id)
     }
 
     /// Of the slabs of `epoch` and those after it the least number: no batch from `epoch` on uses one before that. `None` where `epoch` has none here.
@@ -298,11 +328,26 @@ impl Tickets {
         Ok(v)
     }
 
-    /// Open `e` with the members' keys and what they gave out for its ticket. What is not such a member's is left out. `Err`: too few are left. `Ok(None)`: enough are, and the
-    /// envelope holds nothing, which whoever has the same finds as well.
+    /// The seats that `e` is sealed to, where those are seats that an envelope of its slab may be for: every seat that the slab's tickets are sealed to now, and beside them only seats that
+    /// have keys of the slab, which it was sealed to before they were dropped. `None`: it is for others, and holds nothing for anybody. Whoever seals has no choice in this, so nobody
+    /// makes an envelope that waits for a member of the sender's choosing.
+    pub fn sealed_to(&self, e: &SingleUseTicketEnvelope) -> Option<Vec<usize>> {
+        let s = self.slab_of(e.slab_id)?;
+        let seats = single_use_envelope_seats(&self.setup, s.threshold as usize, e).ok()?;
+        let has_keys = |i: &usize| s.roots.get(*i).is_some_and(|r| *r != NO_TICKET_KEYS);
+        (seats.iter().all(has_keys) && self.seats(e.slab_id).all(|i| seats.contains(&i))).then_some(seats)
+    }
+
+    /// Open `e` with the keys of the members that it is sealed to and what they gave out for its ticket. What is not such a member's is left out. `Err`: a key is not here, or too few gave.
+    /// `Ok(None)`: the envelope holds nothing, which whoever has the same finds as well.
     pub fn open(&self, e: &SingleUseTicketEnvelope, by: &Opening) -> Result<Option<Vec<u8>>, String> {
         let s = self.slab_of(e.slab_id).filter(|s| e.epoch == s.epoch && e.ticket_j < s.tickets).ok_or("an envelope under no ticket of this network")?;
-        let keys = verify_all_ticket_columns(&self.setup, s.epoch, s.slab_id, e.ticket_j, s.tickets, &s.roots, &by.columns).map_err(bad)?;
+        let Some(seats) = self.sealed_to(e) else { return Ok(None) };
+        let columns: Vec<_> = by.columns.iter().filter(|c| seats.contains(&c.member)).cloned().collect();
+        let keys = verify_all_ticket_columns(&self.setup, s.epoch, s.slab_id, e.ticket_j, s.tickets, &s.roots, &columns).map_err(bad)?;
+        if let Some(i) = seats.iter().find(|i| keys[**i].is_empty()) {
+            return Err(format!("the key of member {i}, which the envelope is sealed to, is not here"));
+        }
         let mut given = by.releases.clone();
         loop {
             match open_single_use_ticket(&self.setup, s.threshold as usize, &keys, e, &given) {
@@ -354,7 +399,7 @@ pub fn told_slab(first: &TicketSlab, anchor: &Handoff, told: &Value) -> Result<T
     Ok(slab)
 }
 
-/// What opens the envelope of one ticket: the key of it of every member that has one, and what enough of them gave out.
+/// What opens the envelope of one ticket: the key of it of every member that the envelope is sealed to, and what enough of them gave out.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Opening {
     pub columns: Vec<SingleUseTicketColumn>,
@@ -799,6 +844,46 @@ mod tests {
         assert!(s.wants(&t, 0).is_err() && s.wants(&t, 1).is_err());
     }
 
+    /// A batch dropped a member from a slab's further tickets (Lean `an_envelope_of_the_current_seats_opens`). They are sealed to the three that are left, and those three open them. What
+    /// was sealed to all four before is opened still, by any three of the four. An envelope that leaves out a seat that the slab has holds nothing, whoever looks: nobody who seals chooses
+    /// which members have to be there.
+    #[test]
+    fn a_slabs_further_tickets_go_on_without_a_member_that_was_dropped() {
+        let (r, t0) = four(8);
+        let mut keys = keys_of(&t0, &r, &SECRETS, &BTreeSet::new());
+        let before = sealed(&t0, &keys, (SLAB, 1), b"before");
+        let t = t0.first_without(BTreeSet::from([2])).unwrap();
+        assert_eq!((t.seats(SLAB).collect::<Vec<_>>(), t.width(SLAB), t0.width(SLAB)), (vec![0, 1, 3], 3, 4));
+        assert!(t0.first_without(BTreeSet::from([2, 3])).is_err() && t.gives(&t.slab));
+        let after = sealed(&t, &keys, (SLAB, 2), b"after");
+        assert_eq!((t0.sealed_to(&before), t.sealed_to(&before), t.sealed_to(&after)), (Some(vec![0, 1, 2, 3]), Some(vec![0, 1, 2, 3]), Some(vec![0, 1, 3])));
+        // Where the slab has all four seats, an envelope for three of them is for others than the slab: it holds nothing, with any keys and without.
+        assert_eq!((t0.sealed_to(&after), t0.open(&after, &Opening::default())), (None, Ok(None)));
+
+        // The three that it is sealed to open the later one. What the dropped member gives is none of it, and two are too few.
+        let by = opening(&t, &mut keys, 0..4, (SLAB, 2));
+        assert_eq!((by.columns.len(), by.releases.len()), (3, 4));
+        assert_eq!(t.open(&after, &by).unwrap().unwrap(), b"after");
+        let mut two = by.clone();
+        two.releases.retain(|r| r.member != 3);
+        assert!(t.open(&after, &two).is_err());
+
+        // The earlier one is its four seats' to open: three of them do, the dropped one among them, with the keys of all four and not with those of three.
+        let gave: Vec<Release> = keys[1..4].iter_mut().flat_map(|k| k.give(&t, &[(SLAB, 1)]).unwrap()).collect();
+        let of_four = Opening { columns: columns(&t0, &keys, (SLAB, 1)), releases: gave.clone() };
+        assert_eq!(t.open(&before, &of_four).unwrap().unwrap(), b"before");
+        assert!(t.open(&before, &Opening { columns: columns(&t, &keys, (SLAB, 1)), releases: gave }).is_err());
+
+        // A sender that leaves out a seat that the slab has, for one that it has no more, has sealed to others than the slab.
+        let s = &t.slab;
+        let own: Vec<_> = [1, 2, 3].iter().map(|i: &usize| keys[*i].column((SLAB, 4)).unwrap()).collect();
+        let u = verify_all_ticket_columns(&t.setup, s.epoch, SLAB, 4, s.tickets, &s.roots, &own).unwrap();
+        let odd = seal_single_use_ticket(&t.setup, s.epoch, SLAB, 4, 3, &u, None, b"odd", &[9; 32]).unwrap().0;
+        assert_eq!((t.sealed_to(&odd), t.open(&odd, &Opening::default())), (None, Ok(None)));
+        // Fewer keys than open an envelope seal none.
+        assert!(seal_single_use_ticket(&t.setup, s.epoch, SLAB, 5, 3, &verify_all_ticket_columns(&t.setup, s.epoch, SLAB, 5, s.tickets, &s.roots, &own[..0]).unwrap(), None, b"", &[9; 32]).is_err());
+    }
+
     /// A member is away while the others register a slab (Lean `quorum_slab_activation_survives_f_absent_seats`). The slab is made of the three: their keys seal and open its envelopes, as many of them as open any
     /// envelope, and whoever seals takes it by their signatures. The member that is back has no part in it, and begins the next one, of which tickets are given from then on.
     #[test]
@@ -883,7 +968,7 @@ mod tests {
             SlabKeys::sign(&seats[i as usize], r, slab, i, t.slab.tickets, k.root(r.epoch, slab).unwrap())
         };
         let words: Vec<_> = (0..).zip(keys).zip(secrets).map(word).collect();
-        Later { slab: slab_after(&t.slab, r, slab, words.iter().map(|w| w.root).collect()), members: names(seats), words: words.iter().map(SlabKeys::to_bytes).collect() }
+        Later { slab: slab_after(&t.slab, r, slab, words.iter().map(|w| w.root).collect()), members: names(seats), words: words.iter().map(SlabKeys::to_bytes).collect(), without: BTreeSet::new() }
     }
 
     /// What a member signs of its keys, as a wallet checks it (`wallet-wasm/tests/wallet.rs`, `a_later_slab_is_its_committees_by_their_signatures`).

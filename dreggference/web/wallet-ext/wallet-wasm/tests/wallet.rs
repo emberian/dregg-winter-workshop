@@ -1851,6 +1851,17 @@ fn a_later_slab_is_its_committees_by_their_signatures() {
     let made = ask1("authorize", json!({ "request": { "submitSealedEnvelope": short }, "pins": pins, "shown": r["shown"], "random": hex(&[3; 32]) })).unwrap();
     let of_three = SingleUseTicketEnvelope::from_bytes(&un(&made["envelope"])).unwrap();
     assert!(of_three.ciphertext.len() == e.ciphertext.len() && of_three.ciphertext != e.ciphertext);
+    // The node has no key of one seat of a slab of four, since a batch dropped it: the wallet seals to the three whose keys it was given, and to no two.
+    let mut dropped = v.clone();
+    dropped["columns"].as_array_mut().unwrap().remove(2);
+    let r = look(&dropped);
+    assert_eq!(r["refused"], Value::Null, "{r}");
+    let made = ask1("authorize", json!({ "request": { "submitSealedEnvelope": dropped.clone() }, "pins": pins, "shown": r["shown"], "random": hex(&[3; 32]) })).unwrap();
+    let to_three = SingleUseTicketEnvelope::from_bytes(&un(&made["envelope"])).unwrap();
+    assert!(to_three.ciphertext.len() == e.ciphertext.len() && to_three.ciphertext != e.ciphertext && to_three.ciphertext != of_three.ciphertext);
+    dropped["columns"].as_array_mut().unwrap().remove(0);
+    let r = look(&dropped);
+    assert!(ask1("authorize", json!({ "request": { "submitSealedEnvelope": dropped }, "pins": pins, "shown": r["shown"], "random": hex(&[3; 32]) })).is_err());
 
     let others: Vec<_> = committee(20).iter().map(|k| hex(k.verifying_key().as_bytes())).collect();
     for (at, x) in [

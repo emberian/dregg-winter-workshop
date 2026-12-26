@@ -13,7 +13,7 @@ have registered when its time is over (`isMade`), which section 1 counts among t
 has a share of the key that orders of the flow curve are encrypted to; the node registers the root of the ticket keys,
 and the flow key stays the manifest's until its members deal another.
 
-Four things are stated, for a committee of any numbers.
+Five things are stated, for a committee of any numbers.
 
 1. **There is always a ticket** (`zero_gap_ticket_replenishment`, `a_ticket_is_left`). The members register the first
    slab of an epoch in the last quarter of the epoch before, and another slab when three quarters of the newest are
@@ -38,6 +38,13 @@ Four things are stated, for a committee of any numbers.
    `tooth_another_quorum_does_not_open_a_quorum_slab` is why a seat that such a slab was made without begins the next
    one when it is back. Tickets are given of that one from then on; it is whole at that batch and none of its tickets
    is given, so there is a ticket then too.
+5. **A slab's further tickets go on without a seat that is silent** (`only_a_silent_seat_is_dropped`,
+   `a_seat_that_answers_is_not_dropped`, `an_envelope_of_the_current_seats_opens`). Whoever seals needs a public key of
+   every seat that the envelope is for, so a seat that sends none would stop every ticket. A batch may drop such a seat
+   from the slab's further tickets. The members vote for that batch only when they asked the seat themselves and were
+   not answered: then the dropped seats are among the `f` that fail, an envelope for the seats that are left is opened
+   by the `n - f` that are up, and nobody drops a seat that answers.
+   `tooth_a_makers_bare_word_thins_a_slab_to_the_corrupt` is the same without the members' check.
 
 Rust: `solana-squared-node`, `tickets` (`SlabKeys`, `Later`, `Stock`, `Keys::forget`) and `book::Seats` (`wanted`,
 `take_slabs`).
@@ -531,25 +538,32 @@ theorem a_whole_slab_is_made {b : Book} {epoch slab f : Nat} {over : Bool}
     cnt_all _ _ fun i hi => List.all_eq_true.1 whole i (List.mem_range.2 hi)
   simp [isMade, all]
 
+/-- Of `n` seats `f` at the most are away, and every other seat is in `has`. Then the seats of `has` that are up are
+`n - f` at the least. -/
+theorem a_quorum_is_at_hand {n f : Nat} (has away : Nat → Bool) (few : cnt n away ≤ f)
+    (there : ∀ i, i < n → away i = false → has i = true) : n - f ≤ cnt n (fun i => has i && !away i) := by
+  have split : n ≤ cnt n (fun i => true && !away i) + cnt n away := by
+    have := cnt_split n (fun _ => true) away
+    rwa [cnt_all n (fun _ => true) fun _ _ => rfl] at this
+  have up : cnt n (fun i => true && !away i) ≤ cnt n (fun i => has i && !away i) :=
+    cnt_mono n _ _ fun i hi a => by
+      have off : away i = false := by simpa using a
+      simp [there i hi off, off]
+  omega
+
 /-- **A slab is made without the seats that are away.** `away` are `f` seats at the most, and every other seat has
 registered the slab when its time is over. Then tickets of it are given, and the seats that have keys of it and are up
 are `n - f` at the least: as many as open an envelope, whoever of the `f` comes back or stays away. -/
 theorem quorum_slab_activation_survives_f_absent_seats {n f : Nat} {b : Book} {epoch slab : Nat} (away : Nat → Bool)
     (few : cnt n away ≤ f) (there : ∀ i, i < n → away i = false → registered b epoch slab i = true) :
     isMade n f b epoch slab true = true ∧ n - f ≤ cnt n (fun i => registered b epoch slab i && !away i) := by
-  have split : n ≤ cnt n (fun i => true && !away i) + cnt n away := by
-    have := cnt_split n (fun _ => true) away
-    rwa [cnt_all n (fun _ => true) fun _ _ => rfl] at this
-  have up : cnt n (fun i => true && !away i) ≤ cnt n (fun i => registered b epoch slab i && !away i) :=
-    cnt_mono n _ _ fun i hi a => by
-      have off : away i = false := by simpa using a
-      simp [there i hi off, off]
+  have up := a_quorum_is_at_hand (registered b epoch slab) away few there
   have has : cnt n (fun i => registered b epoch slab i && !away i) ≤ cnt n (registered b epoch slab) :=
     cnt_mono n _ _ fun i _ a => by
       simp only [Bool.and_eq_true] at a
       exact a.1
   have enough : n - f ≤ cnt n (registered b epoch slab) := by omega
-  exact ⟨by simp [isMade, enough], by omega⟩
+  exact ⟨by simp [isMade, enough], up⟩
 
 /-- **What is opened under a slab of a quorum is in a later quorum's logs.** `n` seats of which `f` are corrupt at the
 most, `3 f + 1 ≤ n`. An envelope under the slab is opened with the keys of `n - f` seats, each of which has a
@@ -597,11 +611,84 @@ of them have. -/
       cnt 4 (fun i => registered next 2 6 i && up i) = 3 := by
   decide
 
+/-! ## 5. A slab's further tickets go on without a seat that is silent -/
+
+/-- The seats that further tickets of the slab are sealed to (Rust `tickets::Tickets::seats`): those that registered
+it, without the seats that batches dropped. A dropped seat keeps its registration: an envelope that was sealed before
+is its to open as well. -/
+def current (b : Book) (epoch slab : Nat) (dropped : Nat → Bool) (i : Nat) : Bool :=
+  registered b epoch slab i && !dropped i
+
+theorem cnt_none : ∀ (n : Nat) (s : Nat → Bool), (∀ i, i < n → s i = false) → cnt n s = 0
+  | 0, _, _ => rfl
+  | n + 1, s, off => by
+    simp only [cnt]
+    rw [cnt_none n s fun i hi => off i (Nat.lt_succ_of_lt hi), off n (Nat.lt_succ_self n)]
+    simp
+
+/-- **Only a seat that is silent is dropped.** A batch that drops a seat is locked by `n - f` voters, of whom `f` at
+the most are corrupt, `3 f + 1 ≤ n`. A voter that is not corrupt votes for it only when it lacks the key that the maker
+says it lacks: it has asked the seat itself, and waited. Then `f + 1` honest voters were not answered. -/
+theorem only_a_silent_seat_is_dropped {n f : Nat} (size : 3 * f + 1 ≤ n) (corrupt voted lacks : Nat → Bool)
+    (few : cnt n corrupt ≤ f) (locked : n - f ≤ cnt n voted)
+    (checks : ∀ i, i < n → voted i = true → corrupt i = false → lacks i = true) :
+    f + 1 ≤ cnt n (fun i => lacks i && !corrupt i) := by
+  have split := cnt_split n voted corrupt
+  have le : cnt n (fun i => voted i && !corrupt i) ≤ cnt n (fun i => lacks i && !corrupt i) :=
+    cnt_mono n _ _ fun i hi a => by
+      simp only [Bool.and_eq_true, Bool.not_eq_true'] at a ⊢
+      exact ⟨checks i hi a.1 a.2, a.2⟩
+  omega
+
+/-- **A seat that answers is not dropped.** It gives its key to every honest member that asks, so no honest voter
+lacks it, and the batch that would drop it is not locked, whoever makes it and whatever the corrupt vote. -/
+theorem a_seat_that_answers_is_not_dropped {n f : Nat} (size : 3 * f + 1 ≤ n) (corrupt voted lacks : Nat → Bool)
+    (few : cnt n corrupt ≤ f) (checks : ∀ i, i < n → voted i = true → corrupt i = false → lacks i = true)
+    (answers : ∀ i, i < n → corrupt i = false → lacks i = false) : cnt n voted < n - f := by
+  apply Nat.lt_of_not_le
+  intro locked
+  have silent := only_a_silent_seat_is_dropped size corrupt voted lacks few locked checks
+  have nobody : cnt n (fun i => lacks i && !corrupt i) = 0 :=
+    cnt_none n _ fun i hi => by
+      cases c : corrupt i with
+      | true => simp
+      | false => simp [answers i hi c]
+  omega
+
+/-- **What is sealed to the slab's seats is opened.** The seats that fail, away or corrupt, are `f` at the most, every
+other seat has registered the slab, and every dropped seat is one that fails (`only_a_silent_seat_is_dropped`). An
+envelope is sealed to every seat that the slab has now, and may be to seats that it had before. Then `n - f` of the
+envelope's seats do not fail: as many as open it. -/
+theorem an_envelope_of_the_current_seats_opens {n f : Nat} {b : Book} {epoch slab : Nat}
+    (dropped faulty sealed : Nat → Bool) (few : cnt n faulty ≤ f)
+    (there : ∀ i, i < n → faulty i = false → registered b epoch slab i = true)
+    (silent : ∀ i, i < n → dropped i = true → faulty i = true)
+    (to_all : ∀ i, i < n → current b epoch slab dropped i = true → sealed i = true) :
+    n - f ≤ cnt n (fun i => sealed i && !faulty i) :=
+  a_quorum_is_at_hand sealed faulty few fun i hi ok => to_all i hi (by
+    cases d : dropped i with
+    | true => rw [silent i hi d] at ok; cases ok
+    | false => simp [current, there i hi ok, d])
+
+/-- **A maker's bare word thins a slab to the corrupt.** Four seats, three open, seat 0 is corrupt, and all four are
+up. Were a batch's maker believed when it says that it has no key of seat 1, the slab's further tickets would be for
+the seats 0, 2 and 3: seat 0 gives nothing, and two honest seats open no envelope. Under `checks` that batch is not
+locked: seat 1 answers the seats 2 and 3, and the votes of seat 0 and of seat 1 itself are too few. -/
+#tooth tooth_a_makers_bare_word_thins_a_slab_to_the_corrupt :
+    let b : Book := [⟨2, 5, 0, 7, 7⟩, ⟨2, 5, 1, 7, 7⟩, ⟨2, 5, 2, 7, 7⟩, ⟨2, 5, 3, 7, 7⟩]
+    let corrupt : Nat → Bool := fun i => decide (i = 0)
+    let dropped : Nat → Bool := fun i => decide (i = 1)
+    cnt 4 (current b 2 5 dropped) = 3 ∧ cnt 4 (fun i => current b 2 5 dropped i && !corrupt i) = 2 ∧
+      cnt 4 (fun i => current b 2 5 (fun _ => false) i && !corrupt i) = 3 := by
+  decide
+
 #assert_std_axioms Keeps.whole_mono Keeps.out_le Keeps.begins zero_gap_ticket_replenishment a_ticket_is_left
   toyShares_start toy_keeps toy_has_a_ticket erased_keys_stay_unknown old_epoch_puncture_erasure
   tooth_a_kept_secret_opens_an_old_envelope of_takes a_registration_needs_its_seats_key registered_by_its_seat
   one_root_a_seat a_whole_slab_is_its_members unauthorized_staker_registration_rejected cnt_all a_whole_slab_is_made
-  quorum_slab_activation_survives_f_absent_seats quorum_slab_preserves_s2_honest_log_intersection
-  tooth_two_who_open_leave_a_quorum_that_knows_nothing tooth_another_quorum_does_not_open_a_quorum_slab
+  a_quorum_is_at_hand quorum_slab_activation_survives_f_absent_seats quorum_slab_preserves_s2_honest_log_intersection
+  tooth_two_who_open_leave_a_quorum_that_knows_nothing tooth_another_quorum_does_not_open_a_quorum_slab cnt_none
+  only_a_silent_seat_is_dropped a_seat_that_answers_is_not_dropped an_envelope_of_the_current_seats_opens
+  tooth_a_makers_bare_word_thins_a_slab_to_the_corrupt
 
 end PanZk.Zkvm.EpochKeyReplenishment

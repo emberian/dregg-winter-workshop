@@ -596,8 +596,9 @@ pub fn verify_single_use_column(
     Ok(u)
 }
 
-/// Verify the columns of `(epoch, slab_id, ticket_j)` against the committee's `slab_roots`: one of every seat that has keys of the slab, and none of a seat that has not
-/// ([`NO_TICKET_KEYS`]), whose key here is the empty vector.
+/// Verify columns of `(epoch, slab_id, ticket_j)` against the committee's `slab_roots`: each is of a seat that has keys of the slab ([`NO_TICKET_KEYS`] has none), and no seat has two.
+/// The key of a seat without a column here is the empty vector. So whoever seals to these keys seals to the seats whose columns it was given, which are as many as open an envelope or
+/// nothing is sealed ([`seal_single_use_ticket`]), and whoever opens gives the columns of the seats that the envelope is sealed to ([`single_use_envelope_seats`]).
 pub fn verify_all_ticket_columns(
     setup: &Setup,
     epoch: u64,
@@ -607,8 +608,7 @@ pub fn verify_all_ticket_columns(
     slab_roots: &[Hash],
     columns: &[SingleUseTicketColumn],
 ) -> Result<Vec<Vector>, GgmEnvelopeError> {
-    let held = slab_roots.iter().filter(|r| **r != NO_TICKET_KEYS).count();
-    if slab_roots.len() != setup.n || columns.len() != held {
+    if slab_roots.len() != setup.n {
         return Err(GgmEnvelopeError::Parameters);
     }
     let mut out: Vec<Option<Vector>> = vec![None; setup.n];
@@ -629,13 +629,15 @@ pub fn verify_all_ticket_columns(
             col,
         )?);
     }
-    out.into_iter()
-        .enumerate()
-        .map(|(i, v)| match v {
-            None if slab_roots[i] == NO_TICKET_KEYS => Ok(Vector::new()),
-            v => v.ok_or(GgmEnvelopeError::MissingMember(i)),
-        })
-        .collect()
+    Ok(out.into_iter().map(Option::unwrap_or_default).collect())
+}
+
+/// The seats that `env` has a share for, of an envelope that `t` seats open: those whose place in its header is not empty. Its sender had their keys and no others
+/// ([`seal_single_use_ticket`]), and the ticket's domain names the rest, so it opens with the keys of exactly these.
+pub fn single_use_envelope_seats(setup: &Setup, t: usize, env: &SingleUseTicketEnvelope) -> Result<Vec<usize>, GgmEnvelopeError> {
+    let (c1, step) = ((setup.k * D * GGM_SHARED_C1_BITS) / 8, GgmWrapProfile::for_threshold(t).wrap_bytes());
+    let wraps = env.ciphertext.get(c1..c1 + setup.n * step).ok_or(GgmEnvelopeError::Ciphertext)?;
+    Ok(wraps.chunks_exact(step).enumerate().filter(|w| w.1.iter().any(|b| *b != 0)).map(|w| w.0).collect())
 }
 
 /// Whether an envelope that `t` seats open can be sealed to `u_keys`: one key a seat, the empty vector for a seat without keys, and `t` seats with keys at the least.
@@ -2037,18 +2039,24 @@ mod tests {
             let columns = |with: &[usize]| trees.iter().filter(|tr| with.contains(&tr.member())).map(|tr| tr.open_column(j).unwrap()).collect::<Vec<_>>();
             let held: Vec<usize> = of.seats().collect();
 
-            // One column of every seat with keys, and none of a seat without.
+            // A column of a seat with keys gives its key, and no column is one of a seat without.
             let u = verify_all_ticket_columns(&setup, epoch, slab, j, tickets, &roots, &columns(&held)).unwrap();
             assert!((0..n).all(|i| u[i].is_empty() == without.contains(&i)));
             let everybody: Vec<usize> = (0..n).collect();
-            assert_eq!(verify_all_ticket_columns(&setup, epoch, slab, j, tickets, &roots, &columns(&everybody)), Err(GgmEnvelopeError::Parameters));
-            let mut swapped = held.clone();
-            swapped[0] = without[0];
-            assert_eq!(verify_all_ticket_columns(&setup, epoch, slab, j, tickets, &roots, &columns(&swapped)), Err(GgmEnvelopeError::InvalidColumn(without[0])));
-            assert!(verify_all_ticket_columns(&setup, epoch, slab, j, tickets, &roots, &columns(&held[1..])).is_err());
+            assert_eq!(verify_all_ticket_columns(&setup, epoch, slab, j, tickets, &roots, &columns(&everybody)), Err(GgmEnvelopeError::InvalidColumn(without[0])));
+            let twice: Vec<_> = columns(&held).into_iter().chain(columns(&held[..1])).collect();
+            assert_eq!(verify_all_ticket_columns(&setup, epoch, slab, j, tickets, &roots, &twice), Err(GgmEnvelopeError::DuplicateMember(held[0])));
+            // Whoever has the columns of fewer seats has the keys of those: as many as open an envelope seal one, and fewer seal none.
+            let few = verify_all_ticket_columns(&setup, epoch, slab, j, tickets, &roots, &columns(&held[..t - 1])).unwrap();
+            assert_eq!(few.iter().filter(|k| !k.is_empty()).count(), t - 1);
+            assert_eq!(seal_single_use_ticket(&setup, epoch, slab, j, t, &few, None, b"", &[0x33; 32]).map(|_| ()), Err(GgmEnvelopeError::Parameters));
 
             let (envelope, tape) = seal_single_use_ticket(&setup, epoch, slab, j, t, &u, None, b"a quorum's slab", &[0x33; 32]).unwrap();
             assert_eq!(envelope.ciphertext.len(), SingleUseTicketEnvelope::header_bytes_for(n, t) + b"a quorum's slab".len() + GGM_AEAD_TAG_BYTES);
+            // The envelope says whom it is sealed to, and one that is cut short says nothing.
+            assert_eq!(single_use_envelope_seats(&setup, t, &envelope), Ok(held.clone()));
+            let short = SingleUseTicketEnvelope { ciphertext: envelope.ciphertext[..SingleUseTicketEnvelope::header_bytes_for(n, t) - 1].to_vec(), ..envelope.clone() };
+            assert_eq!(single_use_envelope_seats(&setup, t, &short), Err(GgmEnvelopeError::Ciphertext));
             assert_eq!(reopen_single_use_ticket(&setup, t, &u, &envelope, &tape).unwrap(), b"a quorum's slab");
             // More seats than have keys open nothing: such an envelope is not made.
             assert_eq!(seal_single_use_ticket(&setup, epoch, slab, j, held.len() + 1, &u, None, b"", &[0x33; 32]).map(|_| ()), Err(GgmEnvelopeError::Parameters));
@@ -2068,6 +2076,7 @@ mod tests {
             assert!(open_single_use_ticket(&setup, t, &full, &envelope, &given[..t]).is_err());
             let (whole, _) = seal_single_use_ticket(&setup, epoch, slab, j, t, &full, None, b"a quorum's slab", &[0x33; 32]).unwrap();
             assert_ne!(whole.ciphertext, envelope.ciphertext);
+            assert_eq!(single_use_envelope_seats(&setup, t, &whole), Ok(everybody.clone()));
         }
     }
 

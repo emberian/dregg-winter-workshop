@@ -416,7 +416,7 @@ impl Envelope {
         self.token()?;
         let (title, mut effects) = self.holds.effects(me)?;
         effects.extend([
-            info("Sealed to", format!("{} seats, of which {} together open it. They give out their keys for its ticket once its place in the ledger is fixed", slab.seats().count(), slab.threshold)),
+            info("Sealed to", format!("{} seats, of which {} together open it. They give out their keys for its ticket once its place in the ledger is fixed", self.columns.len(), slab.threshold)),
             danger("Then everybody reads it", "an envelope hides what it holds until nothing can come before it, and no longer"),
             info("Fee", "none"),
         ]);

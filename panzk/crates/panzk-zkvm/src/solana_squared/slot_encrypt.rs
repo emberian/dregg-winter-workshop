@@ -100,7 +100,7 @@ pub use ggm_envelope::{
     SingleUseTicketEnvelope, SpentTicketSerialSet, TicketSlab, TicketSlabTree, canonical_ggm_tape,
     open_single_use_ticket, reopen_single_use_ticket,
     seal_single_use_ticket,
-    seat_attestation_report_data, single_use_ticket_id, verify_all_ticket_columns,
+    seat_attestation_report_data, single_use_envelope_seats, single_use_ticket_id, verify_all_ticket_columns,
     verify_single_use_column,
 };
 pub use index::ChallengeCode;
