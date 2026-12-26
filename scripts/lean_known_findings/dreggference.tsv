@@ -178,6 +178,4 @@ premise never established	Dreggference.VaultInvariants.RewardCapped	meant: the c
 proof[unused-hypothesis]	Dreggference.Evm.Erc8551.Verifier.digestE_ev	excess
 proof[unused-hypothesis]	Dreggference.Evm.Erc8551.Verifier.opened_states	excess
 shape[restates-premise]	Dreggference.Evm.Sym.NoPub.of	unread
-shape[unlocated-collision]	Dreggference.ColDispute.MerkleCollision.Valid.hasHashCollision	vacuous
 shape[unlocated-collision]	Dreggference.Evm.NamedCollisions.probeConcludes	meant: the probe that the check itself has to refuse
-shape[unlocated-collision]	Dreggference.VaultInvariants.note5_unique_nullifier_per_leaf	vacuous

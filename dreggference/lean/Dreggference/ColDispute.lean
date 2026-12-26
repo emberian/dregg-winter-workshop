@@ -2916,12 +2916,6 @@ structure MerkleHash (Leaf Digest : Type) where
   hashLeaf : Leaf → Digest
   hashNode : Digest → Digest → Digest
 
-/-- Two different inputs, both leaves, both nodes or one of each, with the same digest exist. -/
-def HasHashCollision {Leaf Digest : Type} (H : MerkleHash Leaf Digest) : Prop :=
-  (∃ x y : Leaf, x ≠ y ∧ H.hashLeaf x = H.hashLeaf y) ∨
-  (∃ a₁ b₁ a₂ b₂ : Digest, (a₁ ≠ a₂ ∨ b₁ ≠ b₂) ∧ H.hashNode a₁ b₁ = H.hashNode a₂ b₂) ∨
-  (∃ (x : Leaf) (a b : Digest), H.hashLeaf x = H.hashNode a b)
-
 /-- Binary Merkle tree over `Leaf`. -/
 inductive MerkleTree (Leaf : Type) where
   | leaf (val : Leaf) : MerkleTree Leaf
@@ -2992,12 +2986,6 @@ def MerkleCollision.Valid {Leaf Digest : Type} (H : MerkleHash Leaf Digest) :
     MerkleCollision Leaf Digest → Prop
   | .leaf x y => x ≠ y ∧ H.hashLeaf x = H.hashLeaf y
   | .node a₁ b₁ a₂ b₂ => (a₁ ≠ a₂ ∨ b₁ ≠ b₂) ∧ H.hashNode a₁ b₁ = H.hashNode a₂ b₂
-
-theorem MerkleCollision.Valid.hasHashCollision {Leaf Digest : Type} {H : MerkleHash Leaf Digest}
-    {c : MerkleCollision Leaf Digest} (hc : c.Valid H) : HasHashCollision H := by
-  cases c with
-  | leaf x y => exact Or.inl ⟨x, y, hc.1, hc.2⟩
-  | node a₁ b₁ a₂ b₂ => exact Or.inr (Or.inl ⟨a₁, b₁, a₂, b₂, hc.1, hc.2⟩)
 
 /-- Computable extractor: walk two openings with equal directions top-down and return the first
     hash call whose inputs differ while its outputs agree. -/

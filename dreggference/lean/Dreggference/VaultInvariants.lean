@@ -1,6 +1,7 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
 import Dreggference.Tactics
 import Dsig.Tactics.StdAxioms
+import Dsig.Prelude.CollisionIn
 
 /-!
 # `$DREGG` Bond Vaults, Payment/Slash Split Conservation & Sybil-Capped Reputation
@@ -1346,11 +1347,16 @@ abbrev Note5NullifierFn := KeyKind → Nat → Note5 → Digest32
 def canonicalNf (nfOf : Note5NullifierFn) (idx : Nat) (n : Note5) : Digest32 :=
   nfOf n.kind.keyKind idx n
 
-/-- Explicit finite-trace hash collision witness: two distinct leaves in `tree` map to the same
-    canonical nullifier digest (replaces any uninhabited global injectivity assumption). -/
+/-- Two leaves of `tree`, at different positions, with one canonical nullifier: a collision of
+    `canonicalNf` among the tree's own leaves `(note, index)`, the inputs the pool hashed. -/
 def TraceCollision (nfOf : Note5NullifierFn) (tree : List Note5) : Prop :=
-  ∃ i j n1 n2, i ≠ j ∧ tree[i]? = some n1 ∧ tree[j]? = some n2 ∧
-    canonicalNf nfOf i n1 = canonicalNf nfOf j n2
+  Dsig.CollisionIn (fun p : Note5 × Nat => canonicalNf nfOf p.2 p.1) tree.zipIdx
+
+theorem TraceCollision.intro {nfOf : Note5NullifierFn} {tree : List Note5} {i j : Nat} {n1 n2 : Note5}
+    (ne : i ≠ j) (h1 : tree[i]? = some n1) (h2 : tree[j]? = some n2)
+    (eq : canonicalNf nfOf i n1 = canonicalNf nfOf j n2) : TraceCollision nfOf tree :=
+  ⟨(n1, i), List.mem_zipIdx_iff_getElem?.2 h1, (n2, j), List.mem_zipIdx_iff_getElem?.2 h2,
+    fun h => ne (congrArg Prod.snd h), eq⟩
 
 /-- Sum of `amount` over all unspent leaves of `asset` in `tree` (`canonicalNf nfOf idx note ∉ spent`). -/
 def unspentSumFrom (nfOf : Note5NullifierFn) (spent : List Digest32) (asset : Digest32) :
@@ -1766,7 +1772,7 @@ theorem note5_unique_nullifier_per_leaf (nfOf : Note5NullifierFn) :
         have hNoCol : ∀ k n, 0 + k ≠ idx → st.tree[k]? = some n →
             canonicalNf nfOf (0 + k) n ≠ canonicalNf nfOf idx note := by
           intro k n hne hk hEq
-          exact hCol ⟨k, idx, n, note, by omega, hk, hget, by simpa using hEq⟩
+          exact hCol (TraceCollision.intro (by omega) hk hget (by simpa using hEq))
         have h := unspentSumFrom_cons_spent nfOf st.spent note.asset idx note hSpent1.2 0 st.tree
           hNoCol (fun _ _ => by simpa using hget)
         simpa [unspentNoteSum, hget] using h
@@ -1861,4 +1867,5 @@ end Dreggference.VaultInvariants
   Dreggference.VaultInvariants.tooth_partial_fill_underpayment_aborts_tx
   Dreggference.VaultInvariants.tooth_partial_fill_overfill_rejected
   Dreggference.VaultInvariants.tooth_unpaired_flash_begin_aborts_tx
+  Dreggference.VaultInvariants.TraceCollision.intro
   Dreggference.VaultInvariants.note5_unique_nullifier_per_leaf
