@@ -323,6 +323,9 @@ fn thread(name: &str, ended: &Arc<watch::Sender<bool>>, f: impl FnOnce() + Send 
 /// How often each node looks at an L1 that is not on its machine, at least. A slot takes 0.4 s, and a provider counts the calls.
 const REMOTE_L1: Duration = Duration::from_secs(2);
 
+/// Entries of the vault's log whose seals a watchtower reads on L1 after one look at it, and how far back it begins.
+const SEALS_AT_ONCE: u64 = 64;
+
 /// The first and the last batch that `a` settles.
 fn settles(a: &L1Action) -> Option<(u64, u64)> {
     match a {
@@ -344,6 +347,8 @@ fn l1_loop(
     std::thread::scope(|s| {
         s.spawn(move || l1_actions(role, client, &actions, core, slot, ws, watch, &did));
         let mut down: Option<String> = None;
+        // The first entry of the vault's log whose seals a watchtower has not read on L1 yet.
+        let mut unread: Option<u64> = None;
         loop {
             match client.observe_vault() {
                 Ok(snap) => {
@@ -362,8 +367,23 @@ fn l1_loop(
                     if let Some(Ok(n)) = watch.wants_payer().then(|| client.payer_lamports()).flatten() {
                         watch.payer_has(n);
                     }
+                    let sealed = snap.log_seq;
                     if core.blocking_send(CoreCmd::Event(NodeIn::L1Observed(snap))).is_err() {
                         return;
+                    }
+                    if role == RoleKind::Watchtower {
+                        let from = unread.get_or_insert(sealed.saturating_sub(SEALS_AT_ONCE));
+                        for n in *from..sealed.min(*from + SEALS_AT_ONCE) {
+                            // What L1 does not say now it is asked for at the next look.
+                            let Ok(shown) = client.seals_shown(n) else { break };
+                            for (seal, by) in shown {
+                                let msg = WireMsg::anchor_signed(&seal, &by);
+                                if core.blocking_send(CoreCmd::Event(NodeIn::Net { from: PeerId::Watchtower(0), msg })).is_err() {
+                                    return;
+                                }
+                            }
+                            *from = n + 1;
+                        }
                     }
                 }
                 Err(e) => {

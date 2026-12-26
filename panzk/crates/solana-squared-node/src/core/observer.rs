@@ -4,7 +4,8 @@
 use std::collections::BTreeMap;
 use std::path::Path;
 
-use dsig_solana_wire::bridge_vault::abandoned;
+use dsig_solana_wire::bridge_vault::{ANCHOR_SEAL_BYTES, abandoned};
+use dsig_solana_wire::finality::AnchorSeal;
 use dsig_solana_wire::samasika::{Block as SignedBlock, Preconf};
 
 use crate::l1::Evidence;
@@ -16,6 +17,7 @@ use super::{
     Block, Signed, signed_block, unhex, BroadcastTarget, Common, Effects, L1Action, L1VaultSnapshot, NodeEffect, PeerId, ProverJob, ProverOutput, ReplayState, Strip, Value, Wal, WalRecord,
     WireMsg, alert, decode_hex_exact, json, keep, send, strip_message, to_all, why,
 };
+use crate::anchor::SeenAnchorSeals;
 use crate::book::flows_of;
 use crate::config::L1ExecutionKind;
 use crate::durable::Records;
@@ -227,6 +229,8 @@ pub(super) struct Tower {
     /// The slot in which it last showed L1 the operator's promises.
     shown: Option<u64>,
     wound: Option<u64>,
+    /// The seals of the vault's log that it was shown or read on L1, near the log's end. Not in its log: what convicts is in `records`, and of a number that nobody sealed twice nothing is lost.
+    seals: SeenAnchorSeals,
     /// What stakers signed twice, one fault of each kind a staker.
     faults: BTreeMap<([u8; 32], &'static str), Shown>,
     /// The same on the disk, until nobody can lose anything by it any more: who saw it tells it once.
@@ -240,6 +244,8 @@ enum Twice {
     Blocks([(SignedBlock, [u8; 64]); 2]),
     /// Two statements of one number.
     Statements([Signed; 2]),
+    /// Two seals of one entry of the vault's log.
+    Seals([(AnchorSeal, [u8; 64]); 2]),
 }
 
 struct Shown {
@@ -253,11 +259,13 @@ struct Shown {
 impl Twice {
     const BLOCKS: &'static str = "blocks";
     const STATEMENTS: &'static str = "statements";
+    const SEALS: &'static str = "seals";
 
     fn kind(&self) -> &'static str {
         match self {
             Twice::Blocks(_) => Self::BLOCKS,
             Twice::Statements(_) => Self::STATEMENTS,
+            Twice::Seals(_) => Self::SEALS,
         }
     }
 
@@ -265,6 +273,7 @@ impl Twice {
         match self {
             Twice::Blocks(said) => said.iter().flat_map(|(b, s)| [&b.to_bytes()[..], s].concat()).collect(),
             Twice::Statements(said) => said.iter().flat_map(|s| s.to_bytes()).collect(),
+            Twice::Seals(said) => said.iter().flat_map(|(a, s)| [&a.to_bytes()[..], s].concat()).collect(),
         }
     }
 
@@ -274,7 +283,12 @@ impl Twice {
             let (b, s) = b.split_last_chunk::<64>()?;
             Some((SignedBlock::from_bytes(b)?, *s))
         };
+        let seal = |b: &[u8]| {
+            let (a, s) = b.split_last_chunk::<64>()?;
+            Some((AnchorSeal::from_bytes(a)?, *s))
+        };
         match kind {
+            Self::SEALS => Some(Twice::Seals([seal(one)?, seal(two)?])),
             Self::BLOCKS => Some(Twice::Blocks([block(one)?, block(two)?])),
             Self::STATEMENTS => Some(Twice::Statements([Signed::from_bytes(one)?, Signed::from_bytes(two)?])),
             _ => None,
@@ -287,6 +301,7 @@ impl Twice {
             Twice::Blocks([a, b]) => {
                 a.0.instance == *instance && b.0.instance == *instance && a.0.slot == b.0.slot && a.0 != b.0 && [a, b].iter().all(|(m, s)| signed_by(staker, &m.to_bytes(), s))
             }
+            Twice::Seals([a, b]) => a.0.vault == *instance && a.0.conflicts(&b.0) && [a, b].iter().all(|(m, s)| signed_by(staker, &m.to_bytes(), s)),
             Twice::Statements([a, b]) => {
                 let (one, two) = (&a.named.statement, &b.named.statement);
                 a.staker == *staker && b.staker == *staker && one.instance == *instance && one.conflicts(two) && a.holds() && b.holds()
@@ -416,6 +431,25 @@ impl Tower {
         self.fault(c, staker, Twice::Statements(said), || alert("two_statements", format!("staker {} signed two statements of number {number}", hex::encode(staker))))
     }
 
+    /// A seal of the vault's log, and who signed it. Whoever signed another of the same number loses its stake; the rest is remembered. Anybody may send one, so a signer that has no stake is passed over and one bad
+    /// signature takes nothing from the others.
+    fn sealed(&mut self, c: &Common, seal: &str, signers: &[(String, String)]) -> Result<Effects, String> {
+        let seal = AnchorSeal::from_bytes(&decode_hex_exact::<ANCHOR_SEAL_BYTES>("a seal", seal)?).filter(|s| s.vault == c.env.instance).ok_or("not a seal of this vault's log")?;
+        let (chain, next) = (c.chain.as_ref().ok_or("nobody seals this vault's log with a stake")?, c.l1.as_ref().ok_or("L1 was not seen yet")?.log_seq);
+        let mut out = vec![];
+        for (key, signature) in signers {
+            let (Ok(voter), Ok(signature)) = (decode_hex_exact::<32>("a key", key), decode_hex_exact::<64>("a signature", signature)) else { continue };
+            if !chain.has_staked(&voter) || self.faults.contains_key(&(voter, Twice::SEALS)) {
+                continue;
+            }
+            let Some(e) = self.seals.see(next, voter, seal, signature) else { continue };
+            let read = |m: &[u8]| AnchorSeal::from_bytes(m).ok_or("not a seal");
+            let said = [(read(&e.first_msg)?, e.first_sig), (read(&e.second_msg)?, e.second_sig)];
+            out.extend(self.fault(c, voter, Twice::Seals(said), || alert("two_seals", format!("voter {key} sealed two anchors at {} of the log", seal.log_seq)))?);
+        }
+        Ok(out)
+    }
+
     /// Two blocks for one slot with one producer's signature take its stake.
     fn two_blocks(&mut self, c: &Common, blocks: &[String]) -> Result<Effects, String> {
         let read = |b: &String| Block::from_bytes(&unhex("a block", b)?).ok_or("not a block".to_string());
@@ -465,6 +499,7 @@ impl Tower {
             (f.at, f.times) = (c.l1_slot, f.times.saturating_add(1));
             let evidence = match &f.twice {
                 Twice::Blocks(said) => Evidence::TwoBlocks(*said),
+                Twice::Seals(said) => Evidence::DoubleSeal(*said),
                 Twice::Statements(said) => {
                     let before = said[0].named.statement.number.checked_sub(1).and_then(|n| c.finals.as_ref()?.statement(n));
                     Evidence::TwoStatements(said.map(|s| (s.named.statement, s.signature)), before)
@@ -495,6 +530,7 @@ impl Tower {
             WireMsg::PublishDaStrip { .. } => self.strip(c, &msg),
             WireMsg::TwoBlocks { blocks_hex } => self.two_blocks(c, blocks_hex),
             WireMsg::TwoStatements { signed_hex } => self.two_statements(c, signed_hex),
+            WireMsg::AnchorSigned { seal_hex, signers } => self.sealed(c, seal_hex, signers),
             _ => Err("not a message for a watchtower".into()),
         }
     }
@@ -647,19 +683,33 @@ mod tests {
         Twice::Blocks([of([1; 32]), of([2; 32])])
     }
 
+    fn two_seals(key: &SigningKey) -> Twice {
+        let of = |inputs_root| {
+            let a = AnchorSeal { vault: [7; 32], log_seq: 3, inputs_root, zoda_da_root: [0; 32] };
+            (a, key.sign(&a.to_bytes()).to_bytes())
+        };
+        Twice::Seals([of([1; 32]), of([2; 32])])
+    }
+
     /// A watchtower that goes down after it was told of a fault has it when it starts again, and one that L1 has nothing to take for any more is gone from the disk.
     #[test]
     fn a_fault_outlives_the_watchtower() {
         let dir = tempfile::tempdir().unwrap();
         let (key, open) = (SigningKey::from_bytes(&[1; 32]), || Tower::open(ReplayState::default(), &[7; 32], dir.path()).unwrap());
-        let (who, fault) = (key.verifying_key().to_bytes(), two_blocks(&key));
+        for fault in [two_blocks(&key), two_seals(&key)] {
+            outlives(&key, fault, open);
+        }
+    }
+
+    fn outlives(key: &SigningKey, fault: Twice, open: impl Fn() -> Tower) {
+        let who = key.verifying_key().to_bytes();
         assert!(fault.convicts(&[7; 32], &who) && !fault.convicts(&[8; 32], &who) && !fault.convicts(&[7; 32], &[9; 32]));
         let mut t = open();
         assert!(t.faults.is_empty());
         t.records.as_mut().unwrap().put(&record_of(&who, fault.kind()), &fault.to_bytes()).unwrap();
         drop(t);
         let t = open();
-        let kept = &t.faults[&(who, Twice::BLOCKS)];
+        let kept = &t.faults[&(who, fault.kind())];
         assert_eq!((kept.twice.to_bytes(), kept.times), (fault.to_bytes(), 0));
         t.records.as_ref().unwrap().remove(&record_of(&who, fault.kind())).unwrap();
         drop(t);

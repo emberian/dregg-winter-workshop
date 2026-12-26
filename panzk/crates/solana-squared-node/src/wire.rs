@@ -2563,6 +2563,12 @@ pub enum WireMsg {
     TwoStatements {
         signed_hex: Vec<String>,
     },
+    /// A seal of an entry of the vault's log on L1 (`AnchorSeal::to_bytes`), and who signed it: keys and signatures. A watchtower that sees another of the same number with one of the same signers takes that
+    /// one's stake. Whoever makes or takes such a seal sends it there.
+    AnchorSigned {
+        seal_hex: String,
+        signers: Vec<(String, String)>,
+    },
     /// Two blocks that a producer signed for one slot, without their proofs: what costs it its stake.
     TwoBlocks {
         blocks_hex: Vec<String>,
@@ -2740,6 +2746,13 @@ pub enum WireMsg {
         ticket: u32,
         column_hex: String,
     },
+}
+
+impl WireMsg {
+    /// A seal and its signers for the watchtowers.
+    pub fn anchor_signed(seal: &dsig_solana_wire::finality::AnchorSeal, by: &[([u8; 32], [u8; 64])]) -> Self {
+        WireMsg::AnchorSigned { seal_hex: hex::encode(seal.to_bytes()), signers: by.iter().map(|(k, s)| (hex::encode(k), hex::encode(s))).collect() }
+    }
 }
 
 /// Horizontal Prover Worker assignment (`snark_worker` equivalent: single batch, `GF(2^192)` `BatchSpan`, or permissionless DA takeover).

@@ -609,12 +609,19 @@ impl Common {
     /// Active raw unmasked stake roster for `< 150 ms` Alpenglow `ANCHOR (41)` Witness `Seal`s
     /// (`<= 27` seats) and `QAx` proof-metadata seals (`> 27` seats), plus smooth-weighted leader rotation.
     fn anchor_roster(&self) -> crate::anchor::AnchorRoster {
+        // By the table of the running epoch as L1 has it now, which is what `ANCHOR (41)` counts seals by: one that was convicted is out of it, and out of what a quorum is measured against, from the
+        // first look at L1 after it, and no epoch has to end for that. Before this node has seen a table the manifest's stakes stand.
         let base = if let Some(p) = &self.manifest.producers {
-            let entries = p.list.iter().filter_map(|e| {
-                let pk = crate::config::decode_hex_exact::<32>("producer ed25519", &e.ed25519_pubkey_hex).ok()?;
-                Some((pk, e.stake))
-            });
-            crate::anchor::AnchorRoster::from_ed25519_stakes(entries)
+            let table = self.l1.as_ref().and_then(|l| l.tables.last()).and_then(|t| self.chain.as_ref()?.weights(t.epoch));
+            if let (Some(w), Ok(keys)) = (table, p.keys()) {
+                crate::anchor::AnchorRoster::by_l1(&keys, &w.of, w.total)
+            } else {
+                let entries = p.list.iter().filter_map(|e| {
+                    let pk = crate::config::decode_hex_exact::<32>("producer ed25519", &e.ed25519_pubkey_hex).ok()?;
+                    Some((pk, e.stake))
+                });
+                crate::anchor::AnchorRoster::from_ed25519_stakes(entries)
+            }
         } else {
             crate::anchor::AnchorRoster::from_ed25519_stakes(self.roster.iter().map(|pk| (*pk, 1)))
         };

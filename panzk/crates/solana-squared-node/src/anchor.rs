@@ -14,7 +14,7 @@ use dsig_solana_wire::bridge_vault::{
 };
 use dsig_solana_wire::finality::{AnchorSeal, quorum};
 use dsig_solana_wire::keccak::{HostKeccak256, Keccak256Oracle};
-use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
+use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -430,6 +430,9 @@ pub struct AnchorSeat {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AnchorRoster {
     pub seats: Vec<AnchorSeat>,
+    /// Stake that L1 measures a quorum against and that no seat here signs for: of voters who are in no seat, and of stakers behind a convicted one until they have paid for it (`SHARE (69)`).
+    #[serde(default)]
+    pub others: u64,
 }
 
 impl AnchorRoster {
@@ -444,7 +447,14 @@ impl AnchorRoster {
                 qax_key: None,
             })
             .collect();
-        AnchorRoster { seats }
+        AnchorRoster { seats, others: 0 }
+    }
+
+    /// The seats `keys` with the weights `of` that L1 counts for them now, which are nothing for one that was convicted; `left` is what L1 measures a quorum against (`leftThen` of the vault's program).
+    pub fn by_l1(keys: &[[u8; 32]], of: &BTreeMap<[u8; 32], u64>, left: u64) -> Self {
+        let mut roster = Self::from_ed25519_stakes(keys.iter().map(|k| (*k, of.get(k).copied().unwrap_or(0))));
+        roster.others = left.saturating_sub(roster.active_stake());
+        roster
     }
 
     /// Construct a `QAx`-capable epoch roster from `(voter_ed25519, stake, qax_pubkey)` triples.
@@ -459,7 +469,7 @@ impl AnchorRoster {
                 qax_key: Some(qax_key),
             })
             .collect();
-        AnchorRoster { seats }
+        AnchorRoster { seats, others: 0 }
     }
 
     /// Attach per-seat `QAx` epoch public keys to an existing roster when counts match.
@@ -479,8 +489,9 @@ impl AnchorRoster {
         self.seats.len() > MAX_L1_ANCHOR_SEATS
     }
 
+    /// What a quorum is measured against.
     pub fn active_stake(&self) -> u64 {
-        self.seats.iter().fold(0u64, |acc, s| acc.saturating_add(s.stake))
+        self.seats.iter().fold(self.others, |acc, s| acc.saturating_add(s.stake))
     }
 
     pub fn stakes(&self) -> Vec<u64> {
@@ -620,7 +631,7 @@ impl AnchorVote {
                 }
                 let vk = VerifyingKey::from_bytes(voter_pk).map_err(|_| AnchorError::InvalidEd25519Sig { seat: *seat })?;
                 let signature = Signature::from_bytes(sig);
-                vk.verify(&seal.to_bytes(), &signature)
+                vk.verify_strict(&seal.to_bytes(), &signature)
                     .map_err(|_| AnchorError::InvalidEd25519Sig { seat: *seat })?;
                 Ok(entry.stake)
             }
@@ -710,10 +721,12 @@ impl WitnessSeal {
         if active_stake == 0 {
             return Err(AnchorError::EmptyRoster);
         }
-        let mut by_seat: std::collections::BTreeMap<u16, ([u8; 32], [u8; 64], u64)> = std::collections::BTreeMap::new();
+        let mut by_seat: BTreeMap<u16, ([u8; 32], [u8; 64], u64)> = BTreeMap::new();
         for v in votes {
             if let AnchorVote::Ed25519 { seat, voter_pk, sig } = v {
-                if by_seat.contains_key(seat) {
+                // One that was convicted since it signed counts for nothing, and does not stop the others.
+                let gone = roster.seats.get(usize::from(*seat)).is_some_and(|s| s.stake == 0 && s.voter_ed25519 == *voter_pk);
+                if gone || by_seat.contains_key(seat) {
                     continue;
                 }
                 let stake = v.verify(seal, roster, None)?;
@@ -863,7 +876,7 @@ impl WitnessSeal {
                         return Err(AnchorError::VoterKeyMismatch { seat });
                     }
                     let vk = VerifyingKey::from_bytes(&voter_pk).map_err(|_| AnchorError::InvalidEd25519Sig { seat })?;
-                    vk.verify(&msg, &Signature::from_bytes(&sig))
+                    vk.verify_strict(&msg, &Signature::from_bytes(&sig))
                         .map_err(|_| AnchorError::InvalidEd25519Sig { seat })?;
                     tallied = tallied.saturating_add(entry.stake);
                 }
@@ -920,8 +933,8 @@ impl DoubleSealEvidence {
             return None;
         }
         let vk = VerifyingKey::from_bytes(&voter_pk).ok()?;
-        vk.verify(&first_msg, &Signature::from_bytes(first.1)).ok()?;
-        vk.verify(&second_msg, &Signature::from_bytes(second.1)).ok()?;
+        vk.verify_strict(&first_msg, &Signature::from_bytes(first.1)).ok()?;
+        vk.verify_strict(&second_msg, &Signature::from_bytes(second.1)).ok()?;
         Some(DoubleSealEvidence {
             voter_pk,
             first_msg,
@@ -929,6 +942,51 @@ impl DoubleSealEvidence {
             second_msg,
             second_sig: *second.1,
         })
+    }
+}
+
+/// How far behind the log's next number, and ahead of it, a seal is remembered.
+pub const SEALS_BEHIND: u64 = 1024;
+pub const SEALS_AHEAD: u64 = 64;
+/// The most seals that are remembered.
+const MOST_SEALS: usize = 1 << 16;
+
+/// The first seal that each voter was seen to sign at each number of the vault's log. A second one with other roots convicts it.
+///
+/// It is by the voter's key and not by its seat: L1 convicts a key, and a seat's number may be another's in the next epoch.
+#[derive(Clone, Debug, Default)]
+pub struct SeenAnchorSeals {
+    of: BTreeMap<(u64, [u8; 32]), (AnchorSeal, [u8; 64])>,
+}
+
+impl SeenAnchorSeals {
+    /// Take a seal that `voter` signed, where the log's next number is `next`: the two that convict it, if it signed another at this number. The caller says that the voter has a stake and the vault is
+    /// its own. A signature that does not verify, or a number that is far from the log's, leaves nothing here.
+    pub fn see(&mut self, next: u64, voter: [u8; 32], seal: AnchorSeal, sig: [u8; 64]) -> Option<DoubleSealEvidence> {
+        let from = next.saturating_sub(SEALS_BEHIND);
+        if self.of.first_key_value().is_some_and(|e| e.0.0 < from) {
+            self.of = self.of.split_off(&(from, [0; 32]));
+        }
+        if !(from..=next.saturating_add(SEALS_AHEAD)).contains(&seal.log_seq) {
+            return None;
+        }
+        if let Some((was, by)) = self.of.get(&(seal.log_seq, voter)) {
+            return DoubleSealEvidence::extract(voter, (was, by), (&seal, &sig));
+        }
+        VerifyingKey::from_bytes(&voter).ok()?.verify_strict(&seal.to_bytes(), &Signature::from_bytes(&sig)).ok()?;
+        if self.of.len() >= MOST_SEALS {
+            self.of.pop_first();
+        }
+        self.of.insert((seal.log_seq, voter), (seal, sig));
+        None
+    }
+
+    pub fn len(&self) -> usize {
+        self.of.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.of.is_empty()
     }
 }
 
@@ -1237,6 +1295,55 @@ mod tests {
         assert!(DoubleSealEvidence::extract(keys[3].verifying_key().to_bytes(), (&seal_a, &sig_a), (&seal_b, &sig_b)).is_some());
     }
 
+    /// The table keeps one seal a voter and number, near the log's end; it finds the second one whichever comes first, and nothing that a stranger makes up is in it.
+    #[test]
+    fn a_second_seal_of_a_number_convicts_and_the_table_is_bounded() {
+        let key = SigningKey::from_bytes(&[5; 32]);
+        let (who, other) = (key.verifying_key().to_bytes(), SigningKey::from_bytes(&[6; 32]).verifying_key().to_bytes());
+        let at = |n: u64, d: u8| AnchorSeal { vault: [7; 32], log_seq: n, inputs_root: [d; 32], zoda_da_root: [2; 32] };
+        let sign = |s: &AnchorSeal| key.sign(&s.to_bytes()).to_bytes();
+        let (a, b) = (at(9, 1), at(9, 3));
+        let mut seen = SeenAnchorSeals::default();
+        // Under a key that did not sign it, and with a signature of the other.
+        assert!(seen.see(9, other, a, sign(&a)).is_none() && seen.see(9, who, a, sign(&b)).is_none() && seen.is_empty());
+        assert!(seen.see(9, who, a, sign(&a)).is_none() && seen.see(9, who, a, sign(&a)).is_none() && seen.see(9, who, at(10, 3), sign(&at(10, 3))).is_none());
+        // A conflict that the voter did not sign is none.
+        assert!(seen.see(9, who, b, sign(&a)).is_none());
+        let found = seen.see(9, who, b, sign(&b)).unwrap();
+        assert_eq!((found.voter_pk, found.first_msg, found.second_msg), (who, a.to_bytes(), b.to_bytes()));
+        assert_eq!(seen.len(), 2);
+        let far = at(9 + SEALS_AHEAD + 1, 1);
+        assert!(seen.see(9, who, far, sign(&far)).is_none() && seen.len() == 2, "ahead of what anybody seals");
+        // The log goes on, and what is far behind is let go.
+        let late = at(9 + SEALS_BEHIND + 1, 1);
+        seen.see(late.log_seq, who, late, sign(&late));
+        assert_eq!(seen.len(), 2, "10 is still near, 9 is not");
+        assert!(seen.see(late.log_seq, who, b, sign(&b)).is_none());
+    }
+
+    /// Quorums are of what L1 says is left: a convicted seat's vote is nothing and does not stop the others', and stake that nobody here signs for is asked for all the same.
+    #[test]
+    fn a_roster_goes_by_what_l1_has_left() {
+        let keys: Vec<SigningKey> = (1..=4u8).map(|i| SigningKey::from_bytes(&[i; 32])).collect();
+        let who: Vec<[u8; 32]> = keys.iter().map(|k| k.verifying_key().to_bytes()).collect();
+        let seal = AnchorSeal { vault: [7; 32], log_seq: 1, inputs_root: [1; 32], zoda_da_root: [2; 32] };
+        let votes: Vec<AnchorVote> = (0..3).map(|i| AnchorVote::Ed25519 { seat: i as u16, voter_pk: who[i], sig: keys[i].sign(&seal.to_bytes()).to_bytes() }).collect();
+        let mut of: BTreeMap<[u8; 32], u64> = who.iter().copied().zip([40, 30, 25, 5]).collect();
+        // The first is convicted: 55 of 60 signed, and with it 55 of 100 would be no quorum.
+        of.insert(who[0], 0);
+        let after = AnchorRoster::by_l1(&who, &of, 60);
+        let cert = WitnessSeal::assemble_ed25519(&seal, &after, &votes).unwrap();
+        assert_eq!((cert.signed_stake(), cert.active_stake()), (55, 60));
+        cert.verify(&seal, &after).unwrap();
+        let WitnessSeal::Ed25519 { signers, .. } = &cert else { unreachable!() };
+        assert_eq!(signers.iter().map(|s| s.0).collect::<Vec<_>>(), [1, 2]);
+        // 40 more stand behind nobody who can sign.
+        let owed = AnchorRoster::by_l1(&who, &of, 100);
+        assert_eq!((owed.others, owed.active_stake()), (40, 100));
+        assert!(matches!(WitnessSeal::assemble_ed25519(&seal, &owed, &votes), Err(AnchorError::InsufficientStake { signed_stake: 55, active_stake: 100 })));
+        assert!(cert.verify(&seal, &owed).is_err());
+    }
+
     /// What the seats sign of a batch is nothing that L1's program or a slash goes by, whatever the numbers; and whoever has other inputs signs something else.
     #[test]
     fn a_batch_s_seal_is_no_anchor_of_l1() {
@@ -1290,7 +1397,7 @@ mod tests {
             kps.push(kp);
             trees.push(tree);
         }
-        let roster = AnchorRoster { seats };
+        let roster = AnchorRoster { seats, others: 0 };
         let seal = AnchorSeal {
             vault: [9; 32],
             log_seq: 3,
