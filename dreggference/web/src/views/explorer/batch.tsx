@@ -1,14 +1,14 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // One batch, and one transaction in it. What it did this browser reads out of the batch's own data, which it checks first; how it settled the index says, and
 // this browser asks Solana whether the settlement that it names is of this header.
-import { For, Match, Show, Switch, createResource } from "solid-js";
+import { For, Match, Show, Switch, createMemo, createResource } from "solid-js";
 import type { Item, Step } from "../../batch";
 import type { Chain, Checked } from "../../chain";
 import { type BatchAt, type OnSolana, between, live, settledBy } from "../../explorer";
 import { about, count, lasts, ms, round, said, size, some, sol } from "../../format";
-import { Copy, type Fact, Facts, Panel, TheoremChip } from "../../ui";
+import { Copy, type Fact, Facts, Panel, ProvenanceFooter, StageStepper, TheoremChip } from "../../ui";
 import { MadeBy, OrdersOf } from "../producers";
-import { Above, Key, Lines, Reference, Sent, Told, When, seconds } from "./parts";
+import { Above, Key, Lines, Reference, Sent, Told, When, Who, seconds } from "./parts";
 import { took } from "./batches";
 
 const PARTS: Record<OnSolana["part"], string> = { open: "Open the check", write: "Write a piece of the proof", check: "Check the proof", tell: "Match deposits and withdrawals", settle: "Settle", close: "Close the check" };
@@ -68,6 +68,23 @@ function Statement(p: { chain: Chain; b: Checked; at: BatchAt | undefined }) {
 
 const Trail = (p: { chain: Chain; seq: number }) => <p class="crumbs"><a href="#/network/batches">All batches</a><Show when={p.seq > 0}><a href={"#/network/batch/" + (p.seq - 1)}>Batch {count(p.seq - 1)}</a></Show><Show when={p.seq + 1 < Number(p.chain.state()?.batches ?? 0)}><a href={"#/network/batch/" + (p.seq + 1)}>Batch {count(p.seq + 1)}</a></Show></p>;
 
+/** The tape identifies accounts. A type or a name is supplied by the current directory. */
+function BatchAccounts(p: { b: Checked }) {
+  const accounts = createMemo(() => {
+    const addresses = new Set<string>();
+    for (const step of p.b.steps) for (const item of step.items) {
+      if ("account" in item && item.account) addresses.add(item.account);
+      if (item.is === "deposit") addresses.add(item.to);
+    }
+    return [...addresses];
+  });
+  return <Show when={accounts().length}>
+    <Panel title="Accounts in this batch" side={<small>{count(accounts().length)}</small>}>
+      <div class="related batch-accounts"><For each={accounts()}>{address => <span class="relation"><Who of={address} /></span>}</For></div>
+    </Panel>
+  </Show>;
+}
+
 export function Batch(p: { chain: Chain; seq: number }) {
   const { chain } = p, { got, at, retry } = both(chain, () => p.seq), pool = () => chain.state()?.of?.asset ?? null;
   const time = () => { const a = at.value(); return a && took(a, a.slot_ms); };
@@ -76,17 +93,22 @@ export function Batch(p: { chain: Chain; seq: number }) {
     <h1>Batch {count(p.seq)}</h1>
     <Show when={p.seq < Number(chain.state()?.batches ?? 0)} fallback={<p class="empty">There is no batch {count(p.seq)} yet. <a href="#/network/batches">View available batches</a></p>}>
     <Show when={!got.error} fallback={<p class="banner" role="alert">Could not verify this batch. {said(got.error)}{" "}<button class="text" type="button" onClick={retry}>Retry</button></p>}><Show when={got.latest?.seq === p.seq && got.latest} fallback={<p class="empty wait" role="status">Reading and checking it…</p>}>{b => { const l = () => links(chain, b(), at.value()); return <>
-      <p class="lead">{chain.settles(p.seq).done ? <>Settled on Solana{time() !== undefined && <> {lasts(time()!)} after it was made</>}.</> : <>Not settled on Solana yet: {about(chain.settles(p.seq).seconds)} left.</>} Your browser checked its signatures and all {size(b().raw.data_hex.length / 2)} of its data in {ms(b().ms)}.</p>
+      <StageStepper label="Batch progress" stages={[
+        { name: "Signed", done: true, detail: some(b().signers, "signature") },
+        { name: "Checked here", done: true, detail: "Your browser checked its signatures and all " + size(b().raw.data_hex.length / 2) + " of data in " + ms(b().ms) + "." },
+        { name: chain.settles(p.seq).done ? "Settled on Solana" : "Awaiting settlement", done: chain.settles(p.seq).done,
+          detail: chain.settles(p.seq).done ? time() !== undefined ? lasts(time()!) + " after creation" : "Recorded by the vault" : about(chain.settles(p.seq).seconds) + " left" },
+      ]} />
       <div class="columns">
         <div class="stack wide"><Panel title="What happened" note="Action labels are inferred from the batch and the current object directory."><For each={b().steps.filter(s => s.items.length)} fallback={<p class="empty">No transactions. The batch only moved the network's clock.</p>}>{s => <div class="step">
           <Show when={s.digest}>{d => <p class="told"><Told chain={chain} step={s} pool={pool()} /> <a class="who" href={"#/network/tx/" + d()}>{d().slice(0, 8)}…</a></p>}</Show><Lines chain={chain} step={s} pool={pool()} {...l()} /></div>}</For></Panel>
         <Show when={at.value()} fallback={<Show when={at.error()}>{e => <p class="notice">How it settled is not known here. {e()}</p>}</Show>}>{a => <Settlement chain={chain} b={b()} at={a()} />}</Show></div>
-        <div class="stack"><Statement chain={chain} b={b()} at={at.value()} /><MadeBy of={b().raw} chain={chain} /><OrdersOf of={b().raw} chain={chain} /></div>
+        <div class="stack"><BatchAccounts b={b()} /><Statement chain={chain} b={b()} at={at.value()} /><MadeBy of={b().raw} chain={chain} /><OrdersOf of={b().raw} chain={chain} /></div>
       </div></>; }}</Show></Show>
-      <Reference chain={chain} paths={["/light/batch/" + p.seq, "/explore/batch/" + p.seq]}>
+      <ProvenanceFooter paths={["/light/batch/" + p.seq, "/explore/batch/" + p.seq]}>
         <p>An accepted run of the batch program follows the ledger rules between its input and output roots. <a href="#/docs/architecture/what-is-proved">Scope of the proof</a></p>
         <TheoremChip name="SolanaSquared.Book.settles" path="panzk/lean/PanZk/Zkvm/SolanaSquaredBook/Sound.lean" />
-      </Reference>
+      </ProvenanceFooter>
     </Show>
   </>;
 }

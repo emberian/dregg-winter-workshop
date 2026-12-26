@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // One account: what it holds, by a proof that this browser checks; what its key is; on which layer it lives; and its history, by the index.
-import { For, type JSX, Match, Show, Switch, createResource } from "solid-js";
+import { For, type JSX, Match, Show, Switch, createMemo, createResource, mergeProps } from "solid-js";
 import { address32, unhex } from "../../../wallet-ext/src/wire";
 import { rule } from "../../batch";
 import { type Chain, checker } from "../../chain";
@@ -8,7 +8,7 @@ import { type AccountAt, live, revive } from "../../explorer";
 import { base58, count, money, said, short, size, sol, some } from "../../format";
 import { type Thing, KINDS, PLACES, directory, label } from "../../objects";
 import type { Session } from "../../session";
-import { Copy, CopyButton, type Fact, Facts, Panel } from "../../ui";
+import { Badge, Copy, CopyButton, type Fact, Facts, Metric, MetricStrip, Panel, ProvenanceFooter, TheoremChip } from "../../ui";
 import { Seen } from "../links";
 import { Above, BookScope, Change, Key, Sent, When, seconds, seenBy } from "./parts";
 import { Held, Incomplete, References, What } from "./things";
@@ -25,7 +25,7 @@ export async function verifiedAccount(chain: Chain, key: string, anchor: string)
 }
 
 /** The page owns identity, evidence, related accounts and history. Only the action form depends on the family. */
-export function ObjectPage(p: { chain: Chain; session: Session; address: string; actions: (t: Thing, available?: () => string | undefined, floor?: () => string | null | undefined) => JSX.Element }) {
+export function ObjectPage(p: { chain: Chain; session: Session; address: string; selected?: Thing | undefined; actions: (t: Thing, available?: () => string | undefined, floor?: () => string | null | undefined) => JSX.Element }) {
   const { chain } = p, key = () => { try { return address32(p.address); } catch { return undefined; } };
   const [got, { refetch }] = createResource(() => chain.network() && key() ? { key: key()!, batches: chain.state()?.batches, anchor: chain.network()!.anchor } : undefined, async ({ key, anchor, batches }) => {
     return { ...await verifiedAccount(chain, key, anchor), anchor, batches };
@@ -36,6 +36,11 @@ export function ObjectPage(p: { chain: Chain; session: Session; address: string;
   const history = () => (at.value()?.history ?? []).map(h => ({ ...h, ...seenBy(revive(h.step), key()!) }));
   const things = directory(chain);
   const item = () => key() ? things.at(key()!) : undefined;
+  const selected = () => item() ?? p.selected;
+  const identity = () => {
+    const t = selected();
+    return t && [t.kind, t.address, t.kind === "treasury" ? t.of.descriptor : ""].join("/");
+  };
   const latest = () => got.error || got.latest?.anchor !== chain.network()?.anchor || got.latest?.key !== key() ? undefined : got.latest, a = () => latest()?.account ?? undefined;
   /** Who can move it, by what its last update shows. */
   const kind = (): string => {
@@ -53,28 +58,45 @@ export function ObjectPage(p: { chain: Chain; session: Session; address: string;
         <Show when={things.all().filter(x => x.kind === t().kind).length > 1}><a href={KINDS[t().kind].place === "network" ? "#/network/accounts/" + t().kind : "#/" + KINDS[t().kind].place + "/" + t().kind}>{KINDS[t().kind].many}</a></Show>
       </>}</Show>
     </nav>
-    <h1>{item() ? label(item()!) : "Account"}</h1>
+    <div class="record-title">
+      <h1>{selected() ? label(selected()!) : "Account"}</h1>
+      <Show when={a() && !got.loading && latest()?.batches === chain.state()?.batches}>
+        <Badge kind="ok">Balance checked</Badge>
+      </Show>
+    </div>
     <Show when={key()} fallback={<p class="banner" role="alert">Invalid account address. {p.address}</p>}>
       <p class="address-line"><Copy text={p.address} what="the address" head={matchMedia("(max-width: 600px)").matches ? 14 : 44} tail={8} /></p>
       <Show when={key() === things.house()}><p class="lead">The house account supplies the initial liquidity on this network.</p></Show>
       <Incomplete chain={chain} />
-      <Show when={item()}>{t => <>
-        <What chain={chain} of={t()} />
-      </>}</Show>
+      <Show when={item()} fallback={<Show when={a()}>{verified =>
+        <MetricStrip label="Checked account state">
+          <Metric label="Balance" value={sol(verified().shown.lamports)} />
+          <Metric label="Tokens" value={verified().shown.tokens === "0" ? "None" : money(verified().shown.asset, verified().shown.tokens, pool())} />
+          <Metric label="After batch" value={<a href={"#/network/batch/" + verified().shown.seq}>#{count(BigInt(verified().shown.seq))}</a>} />
+        </MetricStrip>
+      }</Show>}>{t => <What chain={chain} of={t()} />}</Show>
       {/* Replacing a snapshot of the same object must not discard an order being typed. */}
-      <Show when={item()?.address} keyed>{_address => {
-        const t = item()!;
-        if (t.kind !== "treasury") return <div class="object-actions">{p.actions(t, undefined,
-          () => got.loading || latest()?.batches !== chain.state()?.batches ? undefined : a()?.rule?.floor)}</div>;
-        return <div class="object-actions"><Show when={a()}>{verified =>
-          <Show when={verified().rule?.key === t.of.key && verified().rule?.floor === t.of.floor.slice(0, 64)}
-            fallback={<p class="banner" role="alert">The active key has changed. <a href="#/apps/treasury/open">Open the current descriptor</a>.</p>}>
-            {p.actions(t, () => got.loading || latest()?.batches !== chain.state()?.batches ? undefined : verified().shown.lamports)}
+      <Show when={identity()} keyed>{_identity => {
+        const t = mergeProps(selected) as Thing;
+        const checking = () => got.loading || latest()?.batches !== chain.state()?.batches;
+        if (t.kind !== "treasury") return <div class="object-actions" inert={!item()}>
+          {p.actions(t, undefined, () => checking() ? undefined : a()?.rule?.floor)}
+        </div>;
+        const matches = () => a()?.rule?.key === t.of.key && a()?.rule?.floor === t.of.floor.slice(0, 64);
+        // Never authorize from cached evidence. A transient verification error
+        // can preserve an already mounted editor, but not its available funds.
+        const editor = createMemo<boolean>(had => got.error ? !!had : matches());
+        return <div class="object-actions">
+          <Show when={a() && !matches()}><p class="banner" role="alert">The active key has changed. <a href="#/apps/treasury/open">Open the current descriptor</a>.</p></Show>
+          <Show when={editor()}>
+            <div inert={!!got.error || !matches()}>
+              {p.actions(t, () => checking() || !matches() ? undefined : a()?.shown.lamports)}
+            </div>
           </Show>
-        }</Show></div>;
+        </div>;
       }}</Show>
       <Show when={!item() && a()?.rule?.floor}><a href={"#/apps/treasury/" + p.address}>Check a treasury descriptor for this account</a></Show>
-      <div class="columns"><div class="stack wide">
+      <div class="columns account-history"><div class="stack wide">
         <Show when={item()}>{t => <References of={t()} />}</Show>
         <Held chain={chain} address={key()!} />
         <Show when={at.error()}>{error => <p class="banner" role="alert">History unavailable. {error()}</p>}</Show>
@@ -187,22 +209,10 @@ function AccountReference(p: { item: Thing | undefined; privateOnly: boolean | u
       case "agent": return `solana-squared agent collect --network net/network.toml --agent ${p.address} --key me.seed`;
     }
   };
-  return <>
-    <details class="chapter">
-      <summary>What is proved</summary>
-      <Show when={proof()} fallback={<BookScope />}>{r => <>
-      <p>{r()[0]}</p>
-      <p><a href={`https://github.com/emberian/dregg-winter-workshop/blob/main/${p.item?.kind === "evm" ? "dreggference/lean/Dreggference" : "panzk/lean/PanZk"}/${r()[2]}.lean`}>
-        <code>{r()[1]}</code> in {r()[2]}.lean</a></p>
-      <a href={"#/docs/" + r()[3]}>Assumptions and scope</a>
-      </>}</Show>
-      <p class="fine">This result concerns the model. The balance check above covers the signed state separately from the node’s descriptions.</p>
-    </details>
-    <details class="chapter">
-      <summary>{request() ? "Use this account without the app" : "Read this account via API"}</summary>
-      <p class="note">The light client checks the balance against a signed state. The node supplies the history separately.</p>
+  return <ProvenanceFooter paths={["/light/account/" + p.address, "/explore/account/" + p.address]} action={
+    <Show when={request()}><details class="chapter">
+      <summary>Use this account without the app</summary>
       <p class="mono">{base58(p.address)}</p>
-      <pre>{`GET /light/account/${p.address}\nGET /explore/account/${p.address}`}</pre>
       <Show when={request()}>{r => <>
         <h3><code>{r()[3] ? "POST " : "GET "}{p.item?.kind === "child" ? "/child/" + p.item.of.number : r()[0]}</code></h3>
         <p>{r()[1]} <a href={"#/docs/" + r()[2]}>Request format</a></p>
@@ -214,6 +224,13 @@ function AccountReference(p: { item: Thing | undefined; privateOnly: boolean | u
           "Use your local account key and certified offers. Choose the offer name before running this command."}</p>
         <pre>{cmd()}</pre><CopyButton text={cmd()} name="Copy command" />
       </div>}</Show>
-    </details>
-  </>;
+    </details></Show>
+  }>
+      <Show when={proof()} fallback={<BookScope />}>{r => <>
+      <p>{r()[0]}</p>
+      <p><TheoremChip name={r()[1]} path={`${p.item?.kind === "evm" ? "dreggference/lean/Dreggference" : "panzk/lean/PanZk"}/${r()[2]}.lean`} /></p>
+      <a href={"#/docs/" + r()[3]}>Assumptions and scope</a>
+      </>}</Show>
+      <p class="fine">This result concerns the model. The balance check above covers the signed state separately from the node’s descriptions.</p>
+  </ProvenanceFooter>;
 }

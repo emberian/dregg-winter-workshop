@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // The vault as Solana has it: what it holds and owes, who may settle, when anybody could freeze it, and what a holder can do then without the network's help.
-import { For, Show } from "solid-js";
+import { For, Show, createSignal } from "solid-js";
 import type { Chain } from "../../chain";
 import { type Vault as At, apart, between, live } from "../../explorer";
 import { base58, count, decimal, some, sol } from "../../format";
-import { Copy, type Fact, Facts, Panel, TheoremChip } from "../../ui";
+import { Badge, Copy, DepthBar, type Fact, Facts, Metric, MetricStrip, Panel, ProvenanceFooter, TheoremChip } from "../../ui";
 import { Finality, ProducersPanel } from "../producers";
 import { Above, Key, Reference, Sent, When, acted, day, seconds } from "./parts";
 
@@ -36,29 +36,54 @@ function Alone(p: { chain: Chain; v: At & { read: true } }) {
 
 export function Vault(p: { chain: Chain }) {
   const { chain } = p, at = live<At>(chain, () => "/vault"), v = () => { const x = at.value(); return x?.read ? x : undefined; }, s = () => chain.status()?.vault;
+  // /status and /explore/vault can straddle a settlement or a deposit.
+  const matched = () => {
+    const status = s(), vault = v();
+    return status && vault && status.seq === vault.next_batch && status.held_lamports === vault.held_lamports &&
+      status.inbox === vault.taken && status.deposits_waiting === vault.waiting.length ? status : undefined;
+  };
   const how = (x: At & { read: true }) => x.settles_by === "proof" ? "A proof of each batch, which the vault checks" : x.settles_by === "run" ? "Running each batch on Solana" : "The committee's signatures";
+  const [expanded, setExpanded] = createSignal(false);
   const events = () => (v()?.events ?? []).flatMap(e => e.acts.flatMap(a => { const text = acted(a); return text && !["deposit", "entry", "paid", "settled"].includes(a.is) ? [{ e, text }] : []; }));
   const now = () => chain.status()?.l1_slot ?? v()!.slot, last = () => between(v()!.last_settled_slot, now(), v()!.slot_ms);
   return <Show when={v()} fallback={<p class={at.error() ? "banner" : "empty wait"} role="status">{at.error() ?? (at.value() ? "This node could not read the vault on Solana." : "Reading the vault from Solana…")}</p>}>{v => <>
     <Show when={v().frozen}><p class="banner" role="alert">The vault is permanently frozen.</p></Show>
+    <div class="vault-state">
+      <MetricStrip label="Solana vault state">
+        <Metric label="Held on Solana" value={sol(v().held_lamports)} />
+        <Metric label="Owed to accounts" value={matched()?.owed_lamports == null ? "Unavailable" : sol(matched()!.owed_lamports!)} />
+        <Metric label="Last settled batch" value={v().next_batch ?
+          <a href={"#/network/batch/" + (v().next_batch - 1)}>#{count(v().next_batch - 1)}</a> : "None yet"} />
+        <Metric label="Deposits waiting" value={<a href="#/network/moves">{count(v().waiting.length)}</a>} />
+      </MetricStrip>
+      <Show when={matched()?.owed_lamports != null && matched()}>{status =>
+        <DepthBar label="Vault obligations" value={BigInt(status().owed_lamports!)} limit={BigInt(v().held_lamports)}
+          reading={sol(status().owed_lamports!) + " of " + sol(v().held_lamports)} />
+      }</Show>
+    </div>
     <div class="columns"><div class="stack wide">
-      <Panel title="Vault on Solana" side={<a href="#/network/moves">View transfers</a>}>
+      <Panel title="Vault on Solana" side={<Show when={matched()?.solvent != null}>
+        <Badge kind={matched()?.solvent ? "ok" : "bad"}>{matched()?.solvent ? "Obligations covered" : "Below obligations"}</Badge>
+      </Show>}>
         <Facts of={[
-          ["Held", <strong>{sol(v().held_lamports)}</strong>],
-          ["Owed to accounts", s()?.owed_lamports == null ? "Unavailable" : sol(s()!.owed_lamports!), s()?.solvent === false ? "bad" : undefined],
           ["Vault", <Above chain={chain} of={v().vault} />], ["Program", <Above chain={chain} of={v().program} />], ["State", <Key of={v().state} what="the state's root" />], ["Batches settled", count(v().next_batch)],
         ["Last settlement", v().next_batch === 0 ? "none yet" : last() === undefined ? apart(v().last_settled_slot, now(), null) + " ago" : <When at={Date.now() - last()!} />], ["Deposits", `${count(v().deposits)}, ${v().waiting.length ? count(v().waiting.length) : "none"} waiting`],
         ["Settlement method", how(v())], ...(v().room ? [["Batch limits", `${some(v().room!.transactions, "transaction")}, ${some(v().room!.deposits, "deposit")}, ${some(v().room!.exits, "withdrawal")}`]] : [])] as Fact[]} /></Panel>
-      <p class="fine"><a href="#/network/participants">Committee and stake</a> <a href="#/network/batches">Settled batches</a></p>
+      <nav class="related relation" aria-label="Vault activity"><a href="#/network/participants">Committee and stake</a>
+        <a href="#/network/batches">Settled batches</a><a href="#/network/moves">Transfers</a></nav>
       <Show when={events().length}><Panel title="Vault events">
-        <table class="stacks"><thead><tr><th scope="col">When</th><th scope="col">Event</th><th scope="col">Transaction</th></tr></thead><tbody><For each={events()}>{x => <tr><td data-name="When"><When at={seconds(x.e.at)} /></td><td data-name="Event">{x.text}</td><td data-name="Transaction"><Sent chain={chain} of={x.e.signature} /></td></tr>}</For></tbody></table></Panel></Show>
+        <table class="stacks"><thead><tr><th scope="col">When</th><th scope="col">Event</th><th scope="col">Transaction</th></tr></thead><tbody><For each={expanded() ? events() : events().slice(0, 5)}>{x => <tr><td data-name="When"><When at={seconds(x.e.at)} /></td><td data-name="Event">{x.text}</td><td data-name="Transaction"><Sent chain={chain} of={x.e.signature} /></td></tr>}</For></tbody></table>
+        <Show when={events().length > 5}><button type="button" class="text" aria-expanded={expanded()} onClick={() => setExpanded(!expanded())}>
+          {expanded() ? "Show latest five" : "Show all " + count(events().length) + " events"}
+        </button></Show>
+      </Panel></Show>
     </div><div class="stack">
       <Alone chain={chain} v={v()} />
     </div></div>
-    <Reference chain={chain} paths={["/explore/vault"]}>
+    <ProvenanceFooter paths={["/explore/vault", "/status"]}>
       <p>In the vault model, a frozen vault has enough lamports to pay its holders. <a href="#/docs/architecture/what-is-proved">What the proof covers</a></p>
       <TheoremChip name="windout_solvent" path="panzk/lean/PanZk/Zkvm/SolanaSquaredBook/WindOut.lean" />
-    </Reference>
+    </ProvenanceFooter>
   </>}</Show>;
 }
 

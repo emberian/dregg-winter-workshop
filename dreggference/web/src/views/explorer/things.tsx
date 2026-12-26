@@ -5,7 +5,7 @@ import { For, type JSX, Show, createMemo } from "solid-js";
 import type { Chain } from "../../chain";
 import { TOKEN, base58, count, decimal, sol, some, token } from "../../format";
 import { objectHref, KINDS, type Kind, type Thing, directory, label, nameOf, refs, standing, usableReserves } from "../../objects";
-import { Copy, type Fact, Facts, Panel } from "../../ui";
+import { Badge, Copy, DepthBar, type Fact, Panel } from "../../ui";
 import { priceOf } from "../ranges";
 import { Key, Who } from "./parts";
 
@@ -20,6 +20,26 @@ function Table(p: { head: readonly (string | readonly [string, "n"])[]; rows: re
     <tbody><For each={p.rows}>{cells => <tr><For each={cells}>{(c, i) => <td class={n(i())} data-name={name(i())}>{c}</td>}</For></tr>}</For></tbody></table></div>;
 }
 
+/** Only compare like assets. A reserve share is relative to listed pools, never a SOL/token ratio. */
+function ReserveShare(p: { chain: Chain; of: Thing; holds: { lamports: string; tokens: string } }) {
+  const total = createMemo(() => {
+    const pools = new Map<string, bigint>();
+    for (const t of directory(p.chain).all()) {
+      const h = t.kind === "clmm" ? t.of.reserves : t.kind === "proved" || t.kind === "pool" ? t.holds : undefined;
+      if (h && /^\d+$/.test(h.lamports)) pools.set(t.address, BigInt(h.lamports));
+    }
+    return pools.size > 1 && pools.has(p.of.address) ? [...pools.values()].reduce((a,b) => a + b) : 0n;
+  });
+  return <Show when={total() > 0n}><DepthBar label="Share of SOL in listed pools" value={BigInt(p.holds.lamports)}
+    limit={total()} reading={sol(p.holds.lamports) + " of " + sol(total())} /></Show>;
+}
+
+function Readings(p: { of: readonly Fact[] }) {
+  return <dl class="state-readings"><For each={p.of}>{([name, value, tone]) =>
+    <div><dt>{name}</dt><dd data-tone={tone}>{value}</dd></div>
+  }</For></dl>;
+}
+
 const SHAPES: Record<string, string> = { ranges: "Outcome range", tranches: "Tranches paid in order", loan: "Lenders first, then the borrower", forecast: "Forecast accuracy", curve: "Payout curve" };
 const ASKS: Record<string, string> = { last: "the last price", mean: "the mean price", least: "the least price", most: "the highest price", touches: "whether the price touches a level", within: "whether the price stays within two levels" };
 const WAYS: Record<string, string> = { here: "to an account here", above: "to Solana", letter: "by a letter", call: "for a call outside" };
@@ -30,88 +50,105 @@ function State(p: { chain: Chain; of: Thing }) {
   switch (t.kind) {
     case "notes": {
       const c = t.cleared;
-      return <Facts of={[["Notes", Array.isArray(t.of.leaves) ? count(t.of.leaves.length) : "Unavailable"], ["Spent", count(t.of.spent.length)], ["Payments recorded", count(t.of.records.length)], ["Pending offers", count(t.waiting)],
+      return <Readings of={[["Notes", Array.isArray(t.of.leaves) ? count(t.of.leaves.length) : "Unavailable"], ["Spent", count(t.of.spent.length)], ["Payments recorded", count(t.of.records.length)], ["Pending offers", count(t.waiting)],
         ...(c ? [["Last clearing", <>Batch <Batch seq={c.seq} />, {some(c.filled, "order")} filled, {count(c.passed.length + c.leftOut.length)} unfilled</>]] as Fact[] : [])]} />;
     }
     case "proved":
-    case "pool": return <Show when={usableReserves(t.holds)} fallback={<p class="empty">No active reserves.</p>}>{h => <Facts of={[["Reserves", both(t.holds!)],
+    case "pool": return <Show when={usableReserves(t.holds)} fallback={<p class="empty">No active reserves.</p>}>{h => <>
+      <Readings of={[["SOL reserve", sol(h().lamports)], ["Token reserve", token(h().tokens)],
       ...(t.kind === "proved" ? [["Fee rate", decimal(BigInt(t.holds.feeParts), 2) + "%"]] as Fact[] : []),
-      ...(p.chain.link().is === "up" ? [["Price", `${decimal(h().tokens * 1_000_000_000n / h().lamports, 6)} ${TOKEN} for 1 SOL`]] as Fact[] : [])]} />}</Show>;
+      ...(p.chain.link().is === "up" ? [["Price", `${decimal(h().tokens * 1_000_000_000n / h().lamports, 6)} ${TOKEN} for 1 SOL`]] as Fact[] : [])]} />
+      <ReserveShare chain={p.chain} of={t} holds={t.holds!} />
+    </>}</Show>;
     case "clmm": return <>
-      <Facts of={[["Reserves", both(t.of.reserves)], ["Price", `${decimal(priceOf(t.of.sqrtPrice), 9)} SOL for 1 ${TOKEN}`], ["Ranges", count(t.of.ranges.length)]]} />
+      <Readings of={[["Reserves", both(t.of.reserves)], ["Price", `${decimal(priceOf(t.of.sqrtPrice), 9)} SOL for 1 ${TOKEN}`], ["Ranges", count(t.of.ranges.length)]]} />
+      <ReserveShare chain={p.chain} of={t} holds={t.of.reserves} />
       <Show when={t.of.ranges.length}><Table head={["Range", "Owner", ["From", "n"], ["To", "n"], ["Worth now", "n"], ["Fees due", "n"]]}
         rows={t.of.ranges.map(r => [<a href={objectHref(t) + "/range/" + r.id}>{r.id}</a>, <Who of={r.owner} />, decimal(priceOf(r.lower), 9), decimal(priceOf(r.upper), 9), both(r.is), both(r.due)])} /></Show></>;
     case "book": {
       const offers = () => t.of.slots.filter(s => s.maker !== 0 && s.qty !== "0").sort((a, b) => Number(b.ask) - Number(a.ask) || Number(BigInt(a.price) - BigInt(b.price)));
       return <>
-        <Facts of={[["Makers", <For each={t.of.makers}>{m => <><Who of={m} /> </>}</For>], ["Offers", count(offers().length)]]} />
+        <Readings of={[["Makers", <For each={t.of.makers}>{m => <><Who of={m} /> </>}</For>], ["Offers", count(offers().length)]]} />
         <Show when={offers().length} fallback={<p class="empty">No open offers.</p>}><Table head={["Side", ["Price of 1 " + TOKEN, "n"], ["Amount", "n"], "Maker"]}
           rows={offers().map(s => [s.ask ? "Sells" : "Buys", <a href={objectHref(t) + "/offer/" + t.of.slots.indexOf(s) + "/" + s.seq}>{sol(s.price)}</a>, token(s.qty), t.of.makers[s.maker - 1] ? <Who of={t.of.makers[s.maker - 1]!} /> : "–"])} /></Show></>;
     }
     case "hall": {
       const goods = t.of.market.goods, things = directory(p.chain);
       return <>
-        <Facts of={[["Goods", <For each={goods}>{(g, i) => <>{i() > 0 && ", "}<Show when={things.all().find(x => x.kind === "store" && x.good.asset === g.asset)} fallback={g.name}>{s => <a href={objectHref(s())}>{g.name}</a>}</Show></>}</For>],
+        <Readings of={[["Goods", <For each={goods}>{(g, i) => <>{i() > 0 && ", "}<Show when={things.all().find(x => x.kind === "store" && x.good.asset === g.asset)} fallback={g.name}>{s => <a href={objectHref(s())}>{g.name}</a>}</Show></>}</For>],
           ["Hall batch", count(BigInt(t.of.batch))], ["Closing slot", count(BigInt(t.of.closes))], ["Pending orders", count(t.of.waiting.length)], ["Ready to collect", count(t.of.ended.length)]]} />
         <Show when={t.of.resolved.length}><Table head={["Hall batch", ["Ledger batch", "n"], ...goods.map(g => [g.name, "n"] as const), ["Orders", "n"]]}
           rows={t.of.resolved.map(r => [<a href={objectHref(t) + "/batch/" + r.batch}>Batch {count(BigInt(r.batch))}</a>, <Batch seq={r.seq} />, ...goods.map((_, i) => r.prices[i] === undefined ? "–" : sol(r.prices[i]!)), count(r.orders.length)])} /></Show></>;
     }
-    case "store": return <Facts of={[["Good", `${t.good.name} (asset ${t.good.asset})`], ["Its hall", <Who of={t.hall} />]]} />;
+    case "store": return <Readings of={[["Good", `${t.good.name} (asset ${t.good.asset})`], ["Its hall", <Who of={t.hall} />]]} />;
     case "claims": {
       const m = t.of, w = m.watch, out = m.outcome;
       return <>
-        <Facts of={[["Payout rule", SHAPES[Object.keys(m.of.shape)[0]!] ?? Object.keys(m.of.shape)[0]!], ["Observation", `${ASKS[w.asks.of] ?? w.asks.of}, at ${some(w.count, "slot")} from ${count(BigInt(w.from))} to ${count(BigInt(w.until))}`],
-          ["Slots read so far", `${count(w.taken)} of ${count(w.count)}`], ["Outstanding sets", count(BigInt(m.sets))],
+        <Readings of={[["Payout rule", SHAPES[Object.keys(m.of.shape)[0]!] ?? Object.keys(m.of.shape)[0]!], ["Observation", `${ASKS[w.asks.of] ?? w.asks.of}, at ${some(w.count, "slot")} from ${count(BigInt(w.from))} to ${count(BigInt(w.until))}`],
+          ["Outstanding sets", count(BigInt(m.sets))],
           ...(out ? [["Outcome", out.number === null ? "Deadline missed. Each claim pays an equal share." : count(BigInt(out.number))]] as Fact[] : [["Deadline", "slot " + count(BigInt(m.of.deadline))]] as Fact[]),
           ...(m.hall ? [["Pending orders", count(m.hall.waiting.length)], ["Ready to collect", count(m.hall.ended.length)]] as Fact[] : [])]} />
+        <DepthBar label="Observation progress" value={BigInt(w.taken)} limit={BigInt(w.count)} reading={count(w.taken) + " of " + count(w.count) + " slots"} />
         <Table head={["Claim", ...(out ? [["Paid", "n"] as const] : []), ...(m.hall?.last ? [["Last price", "n"] as const] : [])]}
           rows={m.of.legs.map((leg, i) => [<a href={objectHref(t) + "/leg/" + i}>{leg}</a>, ...(out ? [out.pays[i] === undefined ? "–" : sol(out.pays[i]!)] : []), ...(m.hall?.last ? [m.hall.last.prices[i] === undefined ? "–" : sol(m.hall.last.prices[i]!)] : [])])} />
         <Show when={m.hall?.last}>{l => <p class="fine">Its claims last traded in batch <Batch seq={l().seq} />, {some(l().orders, "order")}.</p>}</Show></>;
     }
-    case "dark-ladder": return <Facts of={[["Asset", t.of.asset], ["Units per lot", t.of.lotSize], ["Quote in vault", sol(t.of.quoteLamports)],
-      ["Open lots", t.of.baseLots], ["Cursor", count(t.of.cursor)], ["Backed", t.of.backed ? "Yes" : "No"]]} />;
-    case "scoring-dealer": return <Facts of={[["Market", <Who of={t.market} />], ["Cash", sol(t.of.cash)], ["Subsidy", sol(t.of.subsidy)],
+    case "dark-ladder": return <>
+      <Readings of={[["Asset", t.of.asset], ["Units per lot", t.of.lotSize], ["Quote in vault", sol(t.of.quoteLamports)],
+      ["Cursor", count(t.of.cursor)], ["Backed", t.of.backed ? "Yes" : "No"]]} />
+      <Show when={t.of.backed}><DepthBar label="Open lots" value={BigInt(t.of.baseLots)} limit={BigInt(t.of.totalLots)}
+        reading={t.of.baseLots + " of " + count(t.of.totalLots)} /></Show>
+    </>;
+    case "scoring-dealer": return <Readings of={[["Market", <Who of={t.market} />], ["Cash", sol(t.of.cash)], ["Subsidy", sol(t.of.subsidy)],
       ["Liquidity parameter", t.of.b], ["Trades", t.of.trades], ["Fees collected", sol(t.of.feesCollected)]]} />;
-    case "polytope-margin": return <Facts of={[["Owner", <Who of={t.of.owner} />], ["Position", t.of.positionHex ? <Key of={t.of.positionHex} /> : "Unavailable"],
-      ["Cover certificate", <Key of={t.of.certDigest} />], ["Bands proof", t.of.bands4Proven ? "Present" : "Absent"]]} />;
-    case "evm": return <Facts of={[["Chain ID", t.of.chain], ["Token contract", <Key of={t.of.token} />], ["Reserve", <Key of={t.of.reserve} />],
+    case "polytope-margin": return <>
+      <Readings of={[["Owner", <Who of={t.of.owner} />], ["Position", t.of.positionHex ? <Key of={t.of.positionHex} /> : "Unavailable"],
+      ["Cover certificate", <Key of={t.of.certDigest} />], ["Bands proof", t.of.bands4Proven ? "Present" : "Absent"]]} />
+      <Show when={!t.of.settled} fallback={<Badge kind="ok">Settled</Badge>}>
+        <DepthBar label="Posted vs separate collateral" value={BigInt(t.of.posted)} limit={BigInt(t.of.separableCollateral)}
+          reading={sol(t.of.posted) + " of " + sol(t.of.separableCollateral)} />
+      </Show>
+    </>;
+    case "evm": return <Readings of={[["Chain ID", t.of.chain], ["Token contract", <Key of={t.of.token} />], ["Reserve", <Key of={t.of.reserve} />],
       ["Asset", t.of.asset], ["Token units per asset unit", t.of.unit], ["Verifier", <Key of={t.of.vk} />],
       ["Local vault", t.of.hasLocalVault ? "Yes" : "No"], ["Terms", t.of.verifiedWeth9 ? "WETH9" : "Custom token"]]} />;
-    case "kernel": return <Facts of={[["Owner", <Who of={t.of.owner} />], ["Sponsor", <Who of={t.of.sponsor} />],
+    case "kernel": return <Readings of={[["Owner", <Who of={t.of.owner} />], ["Sponsor", <Who of={t.of.sponsor} />],
       ["Bounty left", sol(t.of.bounty)], ["Reward per unit", sol(t.of.reward)], ["Principal", sol(t.of.principal)],
       ["Current weight", t.of.weight ?? "Unavailable"], ["Step limit", t.of.maxSteps], ["Node limit", t.of.maxNodes]]} />;
-    case "contract": return <Facts of={[["Owner", <Who of={t.of.owner} />], ["Bounty left", sol(t.of.bounty)], ["Reward per row saved", sol(t.of.reward)], ["Principal", sol(t.of.principal)],
+    case "contract": return <Readings of={[["Owner", <Who of={t.of.owner} />], ["Bounty left", sol(t.of.bounty)], ["Reward per row saved", sol(t.of.reward)], ["Principal", sol(t.of.principal)],
       ["Current circuit", `${some(Number(t.of.cost), "row")}, ${some(Number(t.of.steps), "step")}`], ["Paid out so far", sol(t.of.released)]]} />;
-    case "identity": return <Facts of={[["Verified by", t.of.by.name ? `the ${t.of.by.name} verifier` : <Key of={t.of.by.digest} what="the verifier's digest" />], ["Verifier cost", `${some(Number(t.of.by.steps), "step")}, ${some(t.of.by.size, "byte")}`],
+    case "identity": return <Readings of={[["Verified by", t.of.by.name ? `the ${t.of.by.name} verifier` : <Key of={t.of.by.digest} what="the verifier's digest" />], ["Verifier cost", `${some(Number(t.of.by.steps), "step")}, ${some(t.of.by.size, "byte")}`],
       ["State", t.of.store === "opened" ? "Public" : "Committed: its stewards sign for each new root"], ["Bounty left", sol(t.of.bounty)], ["Paid for each step saved", sol(t.of.reward)], ["Stewards", count(t.of.stewards.length)], ["Pending payments", count(t.of.inbox.length)]]} />;
     case "agent": {
       const a = t.of;
       return <>
-        <Facts of={[["Holds", sol(a.held)], ["Treasury", sol(a.treasury)], ["Reserve", sol(a.reserve)], ["Epoch", a.epoch], ["Epoch limit", sol(a.epoch_cap)], ["Spent in this epoch", sol(a.spent_epoch === a.epoch ? a.spent : "0")], ["Episodes", count(BigInt(a.episodes))],
+        <Readings of={[["Holds", sol(a.held)], ["Treasury", sol(a.treasury)], ["Reserve", sol(a.reserve)], ["Epoch", a.epoch], ["Episodes", count(BigInt(a.episodes))],
           ["Mind", a.mind.is === "reflex" ? `${some(a.mind.rules.length, "rule")} that every receiver runs` : "A brain whose answers are proved"], ["Pending letters", count(a.inbox.length)],
           ["Mind digest", <Key of={a.mind.digest} what="mind digest" />],
           ["Evidence", <a href={p.chain.url() + "/light/agent/" + a.address} target="_blank" rel="noopener">Agent and account proof</a>],
           ["Next action", a.next === "cut" ? "Cut off the letters that wait" : a.next === "crank" ? "Have its next episode made" : a.next === "pass" ? "Pass this turn" : "Nothing: it waits for a letter"]]} />
+        <DepthBar label="Epoch allowance spent" value={BigInt(a.spent_epoch === a.epoch ? a.spent : "0")} limit={BigInt(a.epoch_cap)}
+          reading={sol(a.spent_epoch === a.epoch ? a.spent : "0") + " of " + sol(a.epoch_cap)} />
         <Show when={a.mind.is === "brain" && a.mind.key}>{key =>
           <a href={p.chain.url() + "/agents/brain/" + key()} target="_blank" rel="noopener">Brain program and circuit</a>
         }</Show>
         <Show when={a.dues.length}><Table head={["Recipient", ["Amount", "n"], "How"]} rows={a.dues.map(d => [<Who of={d.to} />, sol(d.lamports), WAYS[d.way] ?? d.way])} /></Show></>;
     }
-    case "directory": return <Facts of={[...(t.names ? [["Names taken", count(t.names.names)], ["Sealed payment links", count(BigInt(t.names.letters))]] as Fact[] : []),
+    case "directory": return <Readings of={[...(t.names ? [["Names taken", count(t.names.names)], ["Sealed payment links", count(BigInt(t.names.letters))]] as Fact[] : []),
       ...(t.studio ? [["Pieces minted", t.studio.room === undefined ? count(t.studio.pieces) : `${count(t.studio.pieces)} of ${count(t.studio.room)}`]] as Fact[] : [])]} />;
-    case "treasury": return <Facts of={[
+    case "treasury": return <Readings of={[
       ["Owner and signer", <Who of={t.of.owner} />], ["Signatures required", "1 of 1 (Ed25519)"],
       ["Minimum policy", <Copy text={t.of.floor} what="floor digest" />], ["Admitted circuit", <Copy text={t.of.circuit} what="circuit digest" />],
       ["Vault descriptor", <Copy text={t.of.descriptor} what="vault descriptor" />],
     ]} />;
-    case "child": return <Facts of={[["Batches", count(BigInt(t.of.batches))], ["Accounts", count(t.of.accounts)], ["Holds", sol(t.of.lamports)], ["Incoming accounts", count(t.of.waiting)], ["Parent account", <Who of={t.holder} />]]} />;
+    case "child": return <Readings of={[["Batches", count(BigInt(t.of.batches))], ["Accounts", count(t.of.accounts)], ["Holds", sol(t.of.lamports)], ["Incoming accounts", count(t.of.waiting)], ["Parent account", <Who of={t.holder} />]]} />;
   }
 }
 
 /** Readings from the node, separate from the verified balance. Rebuild only these rows on refresh. */
 export function What(p: { chain: Chain; of: Thing }) {
-  return <details class="chapter state-detail">
-    <summary><span>{standing(p.of)}</span> <span>Details</span></summary>
+  return <details class="chapter state-detail" open>
+    <summary><span>{standing(p.of)}</span> <span>Account state</span></summary>
     <p class="note">{KINDS[p.of.kind].is} The node reports these readings.</p>
     <Show when={p.of} keyed>{t => <State chain={p.chain} of={t} />}</Show>
   </details>;
@@ -127,7 +164,9 @@ export function References(p: { of: Thing }) {
     return [...links];
   });
   return <Show when={links().length}><Panel title="Referenced accounts">
-    <Table head={["Account", "Role"]} rows={links().map(([address, roles]) => [<Who of={address} />, [...roles].join(", ")])} />
+    <ul class="relations"><For each={links()}>{([address, roles]) =>
+      <li><Who of={address} /><small>{[...roles].join(", ")}</small></li>
+    }</For></ul>
   </Panel></Show>;
 }
 
@@ -145,7 +184,7 @@ export function Held(p: { chain: Chain; address: string }) {
   };
   const which = (l: string[]) => l.length <= 6 ? l.join(", ") : `${l.slice(0, 5).join(", ")} and ${count(l.length - 5)} more`;
   return <Show when={held().length}><Panel title="Objects linked to this account">
-    <Table head={["Object", "Role", ["References", "n"], "Details"]} rows={held().map(h => [<Named of={h.thing} />, h.as, count(h.times), which(h.which) || "–"])} /></Panel></Show>;
+    <Table head={["Object", "Role", ["References", "n"], "Details"]} rows={held().map(h => [<span class="relation"><Named of={h.thing} /></span>, h.as, count(h.times), which(h.which) || "–"])} /></Panel></Show>;
 }
 
 /** Partial responses must never look like an empty ledger. */
