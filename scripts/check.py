@@ -1675,7 +1675,7 @@ def choose(req):
             break
         got[h] = b
         to = placed(req, got)
-        if to and all(h in got for h in can):
+        if to and all(h in got for h in ["hbox", *can]):
             break
         until = until or (time.time() + 3 if to else None)    # the others may have an earlier turn, or this lane's line; a machine that is away has neither
     to, wait = placed(req, got) or ("hbox", 0)
@@ -1689,7 +1689,12 @@ def placed(req, got):
     # Of those that have room now or will soonest, one where this lane has asked the same before, and then the one with the fewest questions.
     said = sorted((b["wait"], not b["mine"], b.get("busy", 0), h) for h, b in got.items() if h != "hbox" and b and b["wait"] < 1e8)
     if said:
-        wait, others, _, h = said[0]
+        wait, others, busy, h = said[0]
+        a = got.get("hbox")
+        # hbox takes what it could begin at once, where it is clearly the quieter one and its tree is of today: on 2026-12-26 it stood at load 0 of 24
+        # beside servers at 70 to 107 of 48, which carry the pool of `lb` as well.
+        if a and a["wait"] == 0 and others and not req.get("moving") and (wait > 0 or busy > a.get("busy", 0) + 8) and int(a.get("behind") or 0) <= 80:
+            return "hbox", 0
         if wait == 0 and (ours(h) or req.get("moving")):      # at once there, whatever place it has here
             return h, 0
         if ours(h) and wait <= (7200 if req["do"] == "run" else 600) and not req.get("moving"):     # hbox is for what it alone can do: ten minutes of waiting there are
@@ -2077,6 +2082,25 @@ def ask(argv):
 BARE = re.compile(rb"is not installed|command not found|no such command|No such file or directory \(os error 2\)|linker `[^`]*` not found|unable to find library|cannot find -l")
 
 
+def last_line(argv):
+    """The exit code of a question. However it ended, one fixed line closes what it says, for whoever waits on a log:
+    `check: END green|red|no-verdict exit <code>`."""
+    try:
+        rc = ask(argv)
+    except SystemExit as e:
+        rc = e.code or 0
+    except KeyboardInterrupt:
+        rc = 130
+    if not isinstance(rc, int):                               # words, or files that the tree still lacks: nothing was judged
+        print(rc, file=sys.stderr, flush=True)
+        rc, how = 1, "no-verdict"
+    else:
+        how = "green" if rc == 0 else "red" if 0 < rc < 124 and rc != 3 else "no-verdict"      # 101 is cargo's; 3: another question took its place; from 124: time, a signal, the connection
+    with contextlib.suppress(BrokenPipeError):
+        print(f"check: END {how} exit {rc}", flush=True)
+    return rc
+
+
 def send(req, data):
     """One check: its exit code, or the artifacts the tree lacks. stdin stays open: the check ends when this command does."""
     host = req.get("host") or choose(req)
@@ -2344,4 +2368,4 @@ if __name__ == "__main__":
     if cmd in ("-h", "--help"):
         print(__doc__.strip())
         sys.exit(0)
-    sys.exit(ask(sys.argv[1:]))
+    sys.exit(last_line(sys.argv[1:]))
