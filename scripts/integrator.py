@@ -7,16 +7,17 @@
   scripts/integrator.py stop [host]     stop them by their PID files, with what they run
   scripts/integrator.py mac             the Mac's side (runs on)
   scripts/integrator.py show            the verdict of both
-  scripts/integrator.py run             the loop itself, on hbox or dregg-forge
+  scripts/integrator.py run             the loop itself, on one of the machines
 
-Two machines, one script:
+One script, and parts of the work that a machine has by its name or by its file loop/role (ROLE): hbox's, which a server of ours may have but for the GPU
+and /tank (`box`, `gpu`), and forge's, the light gates, which a server may have too (`light`):
 
 * hbox, thread lean: in a Lean tree of the loop's own, for the newest commit, builds the emitters and runs
   the jobs of scripts/artifacts.tsv whose emitter, arguments or inputs changed, and stores the artifacts
   with their commit. Nothing else runs in that thread, so a commit's emission starts when the last one ends, and no
   heavy gate starts beside it without room for both. When main has not moved: the check of the GPU paths, at most every six hours. The Lean
   projects and the check of the whole workspace are built by the follower of scripts/check.py; the verdict reads them there.
-* forge, thread batch: checks out the commit the artifacts are of, builds the SBF programs whose sources
+* forge, or the server with its part, thread batch: checks out the commit the artifacts are of (aim), builds the SBF programs whose sources
   changed and every test the light gates name, in one cargo call for each feature set, and runs each
   executable once for all the gates that name its tests, when it or its data changed. The tests see a
   snapshot of the tree and of the executables (View), so while they run the loop builds what lanes ask for. A target that does
@@ -58,17 +59,26 @@ from pathlib import Path
 
 ROOTS = {"hbox": Path("/home/hbox/lanes/dww-integ"), "dregg-forge": Path("/srv/lanes/dww-integ")}
 FORGE = socket.gethostname() == "dregg-forge"
-ROOT = ROOTS["dregg-forge" if FORGE else "hbox"]
+HERE = Path(__file__).resolve().parent               # a loop's file lies in its own root; scripts/check.py, which reads this one too, names its root itself
+ROOT = HERE.parent if HERE.name == "loop" else ROOTS["dregg-forge" if FORGE else "hbox"]
 LOOP = ROOT / "loop"
 # hbox's part may be divided between a server of ours, laid out at the same paths, and hbox, which then keeps what it alone can do: the gates of its GPU
 # and of data on its /tank. The file loop/role of each says which: `box <name>` or `gpu`; without one hbox does all. The Mac knows the server by BOX_AT:
 # {"ssh": its login, "from": its login as hbox and forge reach it, "key": the file on them that opens it}. Without that file there is none.
 ROLE, _, NAME = ((LOOP / "role").read_text().strip() if (LOOP / "role").exists() else "").partition(" ")
-BOX, GPU = ROLE == "box", ROLE == "gpu"
+# Forge's part, the light gates, may be a server's too: `light <name>`, at forge's paths, as root. It does what forge does without the limits that forge has
+# for its size and its public services. LIGHT_AT says where it is, as BOX_AT does: {"ssh", "from": the emitting server's login as this one reaches it, "key"}.
+BOX, GPU, LIGHT_BOX = ROLE == "box", ROLE == "gpu", ROLE == "light"
+LIGHT_PART = FORGE or LIGHT_BOX
 BOX_AT = Path.home() / "swarm/integrator-box.json"
 THE_BOX = json.loads(BOX_AT.read_text()) if sys.platform == "darwin" and BOX_AT.exists() else None
+LIGHT_AT = Path.home() / "swarm/integrator-light.json"
+A_LIGHT = json.loads(LIGHT_AT.read_text()) if sys.platform == "darwin" and LIGHT_AT.exists() else None
+THE_LIGHT = A_LIGHT["ssh"] if A_LIGHT else "dregg-forge"      # who has the light gates, takes the requests and builds the Solana programs
 if THE_BOX:
     ROOTS[THE_BOX["ssh"]] = ROOTS["hbox"]
+if A_LIGHT:
+    ROOTS[THE_LIGHT] = ROOTS.pop("dregg-forge")
 GIT = ROOT / "repo.git"
 GATE = ROOT / "batch"                                # src, target: the batches' own
 LEAN = Path("/tank/lanes/dww-integ-loop")            # src, logs, cache: the loop's own Lean tree, on hbox
@@ -78,20 +88,21 @@ HEAVY_BINS = ROOT / "heavy-bins"
 TREES = ROOT / "trees"                               # a batch's tree for each batch that a queued gate is of
 FLOOR_GB = 10 if FORGE else 30                       # no step starts with less free on /
 BUILD_FLOOR_GB = 10 if FORGE else 40                 # nor a build of tests: hbox's last gigabytes are for the emission and other lanes
-LIGHT_JOBS, LIGHT_S, MERGED_S = 5 if FORGE else 4, 300, 240 if FORGE else 1500      # one gate's limit; of one executable for all its gates
-MEM_SUM = 5 if FORGE else 100 if BOX else 48                         # GB: the most one light run may have; on forge a gate that needs more goes to hbox (`elsewhere`)
+LIGHT_JOBS, LIGHT_S, MERGED_S = 5 if FORGE else 11 if LIGHT_BOX else 4, 300, 240 if LIGHT_PART else 1500      # one gate's limit; of one executable for all its gates
+MEM_SUM = 5 if FORGE else 16 if LIGHT_BOX else 100 if BOX else 48                         # GB: the most one light run may have; on forge a gate that needs more goes to hbox (`elsewhere`)
 ASKED_GB = 10                                        # and a lane's request, which nothing else can run
 PART = 20                                            # gates of one executable in one run
 # GB: what the light runs beside each other needed last time, together. Not on forge: there each start asks the machine itself (step_once), and a run
 # that held its share while it waited for room kept every smaller one out, with 14 GB free.
-MEM_CHARGE = 1000 if FORGE else MEM_SUM
+MEM_CHARGE = 1000 if FORGE else 72 if LIGHT_BOX else MEM_SUM
 SLICE = "dwwinteg.slice"
 FORGE_SLOW_GB = 5                                    # the most a slow gate may have there, for it runs beside the batches: one with 6 GB kept a build waiting for ten minutes
 FORGE_LEAVE_GB = 8                                   # what stays free on forge, a shared machine with public services, whatever runs here
 FORGE_HAS_GB = 13                                    # what it has when nothing of this loop runs, a little less. A run that waited for 14 could not begin,
                                                      # and until 2026-12-24 every one that had passed 3 GB did: it stood in line until its batch was over
+LAG_S = 2700                                         # the light gates are judged at the commit the artifacts are of, unless the last emission ended so long ago
 BATCH_S = 480                                        # a batch that has tested for so long, and as long as it was built, gives way to the newest commit
-BUILD_MEM, BUILD_JOBS = ("11G", 6) if FORGE else ("64G", 20) if BOX else ("48G", 14)
+BUILD_MEM, BUILD_JOBS = ("11G", 6) if FORGE else ("64G", 24) if LIGHT_BOX else ("64G", 20) if BOX else ("48G", 14)
 SLOW_S = 90                                          # a light gate that took longer leaves the batches
 HEAVY_GUESS, HEAVY_S = 9000, 90 * 60                 # MiB of a heavy gate that has not run
 WIDE_S = 1200 if BOX else 3600                                    # hbox starts a batch this often while heavy gates wait
@@ -103,7 +114,7 @@ GATES = "scripts/integrator-gates.tsv"
 # Nothing is compiled incrementally, but the crates of QUICK on forge (build() says so for each), where an edit in a large crate then rebuilds
 # the parts it touches. On hbox the two targets held 47 GB of such state on a disk with 41 left. Without rustc's crate-local thin LTO, whose
 # promoted symbols incremental objects failed to link against on 2026-12-17 ("undefined hidden symbol anon.*.llvm").
-BUILD_ENV = {**({} if FORGE else {"CARGO_INCREMENTAL": "0"}), "RUSTC_WRAPPER": "", "CARGO_TERM_COLOR": "never",
+BUILD_ENV = {**({} if LIGHT_PART else {"CARGO_INCREMENTAL": "0"}), "RUSTC_WRAPPER": "", "CARGO_TERM_COLOR": "never",
              "CARGO_PROFILE_DEV_DEBUG": "0", "CARGO_PROFILE_TEST_DEBUG": "0",
              "CARGO_PROFILE_DEV_LTO": "off", "CARGO_PROFILE_TEST_LTO": "off"}
 
@@ -411,21 +422,21 @@ def step_once(who, name, cmd, logf, mem, limit, cwd, env, slot, jobs, weight, un
         doing(who, was[1])
     logf.parent.mkdir(parents=True, exist_ok=True)
     inner = ('echo 0 > /proc/self/oom_score_adj; cg=/sys/fs/cgroup$(cut -d: -f3 /proc/self/cgroup); '
-             + (f'systemctl {"" if FORGE else "--user "}set-property --runtime "${{cg##*/}}" CPUWeight={weight}; ' if weight else "") + 'bash -c "$1"; rc=$?; '
+             + (f'systemctl {"" if LIGHT_PART else "--user "}set-property --runtime "${{cg##*/}}" CPUWeight={weight}; ' if weight else "") + 'bash -c "$1"; rc=$?; '
              'cat "$cg/memory.peak" > "$2.peak" 2>/dev/null; grep "^oom_kill " "$cg/memory.events" > "$2.oom" 2>/dev/null; '
              # What the command left running (a test's servers, when it was stopped) is in this step's own scope and nowhere
              # else. Any other group, as a login session's, is left alone.
              'case "${cg##*/}" in run-*.scope|dwwinteg-*.scope) for p in $(cat "$cg/cgroup.procs"); do '
              '[ "$p" = $$ ] || kill -9 "$p" 2>/dev/null; done ;; esac; exit $rc')
     argv = ["swarm-build", "bash", "-c", inner, "_", cmd, str(logf)]
-    if FORGE:
+    if LIGHT_PART:
         # swarm-build needs root's user manager, which ends with the last login there. The same scope from the
         # system manager, in a slice of the loop's own whose limit covers all of it (run() sets it).
         argv = ["systemd-run", "--scope", "--quiet", f"--unit={unit}", f"--slice={SLICE}", "-p", f"MemoryMax={mem}", "-p", "MemorySwapMax=0", "-p", "CPUWeight=50",
                 "--", "nice", "-n", "15"] + argv[1:]
     if slot:
         argv = [f"{os.environ['HOME']}/.local/bin/swarm-slot", "--lane", "integrator", "--slot", slot, "--jobs", str(jobs * 2 if BOX and jobs < 16 else jobs)] + argv
-    e = dict(os.environ, SWARM_MEM_MAX=mem, **({"SWARM_BUILD_INNER": "1"} if FORGE else {}), **(env or {}))
+    e = dict(os.environ, SWARM_MEM_MAX=mem, **({"SWARM_BUILD_INNER": "1"} if LIGHT_PART else {}), **(env or {}))
     t0 = time.time()
     with open(logf, "w") as out:
         p = subprocess.Popen(argv, cwd=cwd, env=e, stdout=out, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
@@ -445,7 +456,7 @@ def step_once(who, name, cmd, logf, mem, limit, cwd, env, slot, jobs, weight, un
     with STARTING:
         STARTED[:] = [x for x in STARTED if x[2] != unit]
         LIGHT.discard(unit)
-    if FORGE and rc == 124:                          # stopped before it could clear its scope
+    if LIGHT_PART and rc == 124:                          # stopped before it could clear its scope
         subprocess.run(["systemctl", "stop", unit], capture_output=True)
     peak, oom = 0, False
     try:
@@ -486,7 +497,7 @@ class Memory:
                     self.cv.notify_all()
             if res["status"] != "oom" or cap == MEM_SUM:
                 break
-            if not FORGE:                            # its slow loop asks first whether the machine has the room for more
+            if not LIGHT_PART:                       # its slow loop asks first whether the machine has the room for more
                 S["need"][key] = min(MEM_SUM, cap * 2) * 1024
                 return res
             cap = min(MEM_SUM, cap * 3)
@@ -891,9 +902,9 @@ def followed():
         S["unbuilt"] = [p for p in lean_projects(LEAN / "src") if f"lean:{p}" not in got]
 
 
-CHECK_STEPS = ("cargo:standalone", "cargo:wasm", "cargo:features") if FORGE else ("cargo:vulkan",)
-CHECK_ROOT = GATE if FORGE else LEAN                 # the tree they read: its src is at the commit
-CHECK_TARGET = GATE / "target-checks" if FORGE else ROOT / "target-head"
+CHECK_STEPS = ("cargo:standalone", "cargo:wasm", "cargo:features") if LIGHT_PART else ("cargo:vulkan",)
+CHECK_ROOT = GATE if LIGHT_PART else LEAN                 # the tree they read: its src is at the commit
+CHECK_TARGET = GATE / "target-checks" if LIGHT_PART else ROOT / "target-head"
 
 
 def cargo_checks(c, who, view=None):
@@ -903,7 +914,7 @@ def cargo_checks(c, who, view=None):
     src, sel = CHECK_ROOT / "src", []
     for n in CHECK_STEPS:
         old = S["cargo_at"].get(n, [None, 0])            # the commit, when, and whether it was green
-        wait = 300 if FORGE and not (old + [True])[2] else 3600 if FORGE else 6 * 3600      # one that is red is seen again soon after its fix
+        wait = 300 if LIGHT_PART and not (old + [True])[2] else 3600 if LIGHT_PART else 6 * 3600      # one that is red is seen again soon after its fix
         diff = changed(old[0], c)
         if time.time() - old[1] > wait and (diff is None or any(re.search(r"\.rs$|Cargo\.(toml|lock)$", x) for x in diff)):
             sel.append(n)
@@ -913,7 +924,7 @@ def cargo_checks(c, who, view=None):
     sel = sorted(sel, key=lambda n: S["stepped"].get(n, 0))[:1]
     S["stepped"][sel[0]] = time.time()
     run = f"{time.strftime('%Y%m%d-%H%M%S')}-{c[:9]}"
-    d = LOOP / "logs" / f"checks-{run}" if FORGE else LEAN / "logs" / run
+    d = LOOP / "logs" / f"checks-{run}" if LIGHT_PART else LEAN / "logs" / run
     d.mkdir(parents=True)
     (d / "rev").write_text(f"integrator {c}\n")
     doing(who, f"checking {sel[0]} at {c[:9]}")
@@ -922,10 +933,10 @@ def cargo_checks(c, who, view=None):
                for n, cmd in FEATURE_CHECKS}
     else:
         # The emitted artifacts are there already. On forge this step's scope holds the whole driver, on hbox each step inside has its own.
-        env = {"HBV_ROOT": str(CHECK_ROOT), "HBV_TARGET": str(CHECK_TARGET), "CARGO_BUILD_JOBS": "6" if FORGE else "4", "HBV_LEAN_THREADS": "4", "HBV_EMITTED": "1", "CARGO_INCREMENTAL": "0"}
+        env = {"HBV_ROOT": str(CHECK_ROOT), "HBV_TARGET": str(CHECK_TARGET), "CARGO_BUILD_JOBS": "6" if FORGE else "12" if LIGHT_BOX else "4", "HBV_LEAN_THREADS": "4", "HBV_EMITTED": "1", "CARGO_INCREMENTAL": "0"}
         shutil.copyfile(src / "scripts/hbox_verdict.sh", d / "driver.sh")
-        step(who, "checks", inside(f"{'' if FORGE else 'env -u SWARM_BUILD_INNER '}bash {d}/driver.sh --on-hbox {d} {sel[0]}", src), d / "driver.log",
-             "8G" if FORGE else BUILD_MEM, 3600, src, env, "integ-checks" if FORGE else "integ-lean", 6 if FORGE else 8)
+        step(who, "checks", inside(f"{'' if LIGHT_PART else 'env -u SWARM_BUILD_INNER '}bash {d}/driver.sh --on-hbox {d} {sel[0]}", src), d / "driver.log",
+             "8G" if FORGE else "32G" if LIGHT_BOX else BUILD_MEM, 3600, src, env, "integ-checks" if LIGHT_PART else "integ-lean", 6 if FORGE else 12 if LIGHT_BOX else 8)
         got = steps_of(d, c)
     note(got, c)
     S["cargo_at"][sel[0]] = [c, time.time(), all(g["status"] == "green" for g in got.values())]
@@ -1067,7 +1078,7 @@ QUICK = ("panzk-zkvm", "dreggference-node", "dreggference-sdk", "solana-squared-
 UNITING = "nightly-2026-09-17-x86_64-unknown-linux-gnu"
 
 
-def uniting(src, here=FORGE):
+def uniting(src, here=LIGHT_PART):
     """(cargo, its flags, rustc) for calls about the workspace, on forge and in the emission, or None where that cargo is not installed."""
     tc = Path(os.environ["HOME"]) / ".rustup/toolchains"
     pin = re.search(r'channel *= *"([^"]+)"', (src / "rust-toolchain.toml").read_text()) if (src / "rust-toolchain.toml").exists() else None
@@ -1162,7 +1173,7 @@ def build(src, commit, gates, d, crates, ws, last):
         pick = [one] if one else sorted(({g["crate"] for g in gs} if same and all(g.get("request") for g in gs) else crates | {g["crate"] for g in gs})
                                         if man == "Cargo.toml" else [])
         what = f"{len(pick)} crates" if pick and not one else what
-        said, secs, peak, jobs = {}, 0, 0, BUILD_JOBS if man == "Cargo.toml" else 6 if FORGE else 4
+        said, secs, peak, jobs = {}, 0, 0, BUILD_JOBS if man == "Cargo.toml" else 6 if FORGE else 16 if LIGHT_BOX else 4
         # Six compilers took 11 GB, and the tests beside them stood waiting for memory; but a build keeps its number to its end, and with few
         # tests left three compilers went on alone for ten minutes on a machine half idle.
         if FORGE and testing() and TESTS[0].left[0] > 200:
@@ -1198,12 +1209,12 @@ def build(src, commit, gates, d, crates, ws, last):
             sel += [x for t in sorted(want) if t[0] != "lib" for x in (f"--{t[0]}", t[1])] + (["--features", feat] if feat else [])
             lg = d / f"build-{n}.{k}.log"
             doing("batch", f"building {what}{' with ' + feat if feat else ''} at {commit[:9]}{f', again without {len(said)} that failed' if said else ''}")
-            quick = "" if man != "Cargo.toml" or not FORGE else " --config profile.test.incremental=false" + "".join(
+            quick = "" if man != "Cargo.toml" or not LIGHT_PART else " --config profile.test.incremental=false" + "".join(
                 f" --config profile.test.package.{c}.incremental=true" for c in QUICK if c in ws.member)
             cmd = f"{same[0] if same else 'cargo'} test{same[1] if same else ''}{quick} --locked --no-run --timings --message-format=json-render-diagnostics " + " ".join(map(shlex.quote, sel)) + f" > {lg}.json"
             rc, s, pk, killed = step("batch", "build", cmd, lg, BUILD_MEM, 2 * 3600, src,
                                 BUILD_ENV | {"RUSTC_WRAPPER": str(LOOP / "rustc-leaf"), "CARGO_TARGET_DIR": str(target_of(man)), **({"RUSTC": same[2]} if same else {})},
-                                "integ-build" if man == "Cargo.toml" else "integ-build2", jobs, weight=(100 if testing() else 400) if FORGE else 250)
+                                "integ-build" if man == "Cargo.toml" else "integ-build2", jobs, weight=(100 if testing() else 400) if LIGHT_PART else 250)
             secs, peak = secs + s, max(peak, pk)
             if not Path(f"{lg}.json").exists():
                 raise RuntimeError("cargo did not start: " + lg.read_text(errors="replace")[-300:])
@@ -1282,7 +1293,7 @@ def error_files(d):
     return out
 
 
-CAP_GB = 55 if FORGE else 25     # what this loop's root may hold; it had grown from 36 to 89 GB on forge in one night. Its 63 crates fill 49: at 45 each clearing took what the next build wanted
+CAP_GB = 55 if FORGE else 120 if LIGHT_BOX else 25     # what this loop's root may hold; it had grown from 36 to 89 GB on forge in one night. Its 63 crates fill 49: at 45 each clearing took what the next build wanted
 
 
 def tree_gb(p=ROOT):
@@ -1338,7 +1349,7 @@ def keep_small(ws):
         if tree_gb() <= CAP_GB:
             break
     else:
-        for t in side + ([] if CHECKING[0] and CHECKING[0].is_alive() or not FORGE else [CHECK_TARGET]):
+        for t in side + ([] if CHECKING[0] and CHECKING[0].is_alive() or not LIGHT_PART else [CHECK_TARGET]):
             shutil.rmtree(t, ignore_errors=True)
             if tree_gb() <= CAP_GB:
                 break
@@ -1487,7 +1498,7 @@ def cause(why):
 class View:
     """The batch's tree, executables and Solana programs as they are now, in hard links, mounted for a test over the paths
     the tests were compiled with. What replaces a file there afterwards makes a new one and leaves the link alone: git, rsync,
-    cargo and sbf_build all do. On forge only, where the loop is root and may mount."""
+    cargo and sbf_build all do. For the light part only, whose loop is root and may mount."""
 
     def __init__(self, name):
         self.at, debug = GATE / "views" / name, GATE / "target/debug"
@@ -1559,7 +1570,7 @@ def enter(tree, cmd, cwd):
     debug = GATE / "target/debug"
     mounts = " && ".join([f"mount --bind {tree}/src {GATE}/src"] + [f"mount --bind {debug}/{d} {tree}/debug/{d}" for d in ("build", "deps")]
                          + [f"mount --rbind {tree}/debug {debug}", f"cd {shlex.quote(str(cwd))}"])
-    if FORGE:
+    if LIGHT_PART:
         return f"exec unshare -m bash -c {shlex.quote(mounts + ' && exec bash -c "$1"')} _ {shlex.quote(cmd)}"
     mounts += f' && exec setpriv --reuid {os.getuid()} --regid {os.getgid()} --init-groups env -i "$@"'
     return f'mapfile -d "" E < <(env -0); exec sudo -n unshare -m bash -c {shlex.quote(mounts)} _ "${{E[@]}}" bash -c {shlex.quote(cmd)}'
@@ -1954,7 +1965,7 @@ def due_set():
     not green, and then before all others: also before one that was never built."""
     sets = {}
     for g in gate_rows(GATE / "src"):
-        if g.get("features") and not g.get("request") and for_hbox(g) != FORGE and not (BOX and only_hbox(g) or GPU and not only_hbox(g)):
+        if g.get("features") and not g.get("request") and for_hbox(g) != LIGHT_PART and not (BOX and only_hbox(g) or GPU and not only_hbox(g)):
             k = f"{g['crate']} {g['features']}"
             sets[k] = min(sets.get(k, FEATURES_S), RED_S if not_green(g["id"]) else FEATURES_S)
     late = {k: time.time() - S["wide"].get(k, 0) - wait for k, wait in sets.items()}
@@ -1986,6 +1997,23 @@ def whole(pick):
     return e["commit"] if e and not lacks(e["commit"]) else None
 
 
+AIM = [None]                 # the commit that the light part would judge now
+
+
+def aim(tip):
+    """The commit whose light gates are to be judged: the one the stored artifacts are of, when Lean has changed since or `tip` declares files that are not
+    here. Until 2026-12-26 it was always the tip, and 33 of 38 reds were of tests newer than their artifacts, which says nothing about main. When no
+    emission has ended for LAG_S it is the tip all the same."""
+    e = S["emitted"]
+    if LIGHT_PART and e and e["commit"] != tip and time.time() - e["at"] < LAG_S:
+        ensure(e["commit"])
+        diff = changed(e["commit"], tip)
+        if diff is None or any(x.endswith(".lean") or x.startswith("scripts/artifacts") for x in diff) or lacks(tip):
+            tip = e["commit"]
+    AIM[0] = tip
+    return tip
+
+
 def batch_loop():
     last, tested, first = S["batches"][-1]["commit"] if S["batches"] else None, None, True
     then = S["then"]                                 # what follows the last batch, over a restart too: three restarts in a row once cost the standalone workspaces their turn
@@ -1998,15 +2026,16 @@ def batch_loop():
             # Always the newest commit; when its artifacts are not emitted yet, the last ones, and what fails
             # then is reported as such.
             pick = fetch()
-            if (FORGE or GPU) and (LOOP / "emitted.json").exists():        # the relay brought the artifacts of the machine that emits
+            if (LIGHT_PART or GPU) and (LOOP / "emitted.json").exists():        # the relay brought the artifacts of the machine that emits
                 S["emitted"] = json.loads((LOOP / "emitted.json").read_text())
+            tip, pick = pick, aim(pick)
             reqs = list((LOOP / "requests").glob("*.json"))
             # While a batch's tests run, requests have builds of their own, and once more before the next batch, which needs what they build and
             # takes ten minutes more. Those that come then it takes with it, so that no number of them keeps main from being judged. (One for
             # a standalone workspace has its round beside the tests: its build has nothing in common with the batch's.)
-            if reqs and (testing() or pick == last or not S["emitted"] or FORGE and first):
+            if reqs and (testing() or pick == last or not S["emitted"] or LIGHT_PART and first):
                 first = testing()
-                batch(pick, asked=True)
+                batch(tip, asked=True)
                 continue
             # After the workspace's batch, beside its tests: the hourly checks. Then the standalone workspaces' batch.
             if then and then[0] == "checks":
@@ -2039,8 +2068,8 @@ def batch_loop():
                 pick, last = (LOOP / "pin").read_text().strip() or pick, None
                 (LOOP / "pin").unlink()
             began = max((b["at"] for b in S["batches"] if not b.get("wide")), default=0)
-            waits = not FORGE and not pinned and any(g.get("queued") for g in S["gates"].values()) and time.time() - began < WIDE_S
-            if not FORGE and not pinned and (waits or pick == last):
+            waits = not LIGHT_PART and not pinned and any(g.get("queued") for g in S["gates"].values()) and time.time() - began < WIDE_S
+            if not LIGHT_PART and not pinned and (waits or pick == last):
                 # Nothing new, or the heavy gates of the last batch still run: one feature set, the one longest without a build.
                 k = due_set()
                 at = whole(pick) if k else None
@@ -2054,7 +2083,7 @@ def batch_loop():
                 time.sleep(20)
                 continue
             # A proof here takes a quarter of an hour and reads the artifacts: hbox builds the commit they are of, not one whose books are to come.
-            if not FORGE and not pinned and S["emitted"] and pick and pick != last:
+            if not LIGHT_PART and not pinned and S["emitted"] and pick and pick != last:
                 e = S["emitted"]
                 ensure(e["commit"])
                 diff = changed(e["commit"], pick)
@@ -2066,13 +2095,13 @@ def batch_loop():
                         time.sleep(20)
                         continue
             if not pick or pick == last:
-                doing("batch", "idle: main has not moved")
+                doing("batch", "idle: main has not moved" if pick == tip else f"idle: no newer artifacts than those of {pick[:9]}")
                 time.sleep(10)
                 continue
             first = True
             if batch(pick):
                 last = pick
-                then[:] = ["checks", "alone", "features"] if FORGE else []
+                then[:] = ["checks", "alone", "features"] if LIGHT_PART else []
         except Exception:
             log("batch: " + traceback.format_exc()[-2500:])
             doing("batch", "failed; see runner.log")
@@ -2120,7 +2149,7 @@ def batch_of(c, wide, asked, alone):
     t["checkout"] = time.time() - t0
     sbf_build(src, c, d)
     t["sbf"] = time.time() - t0 - sum(t.values())
-    good, bad, rows = [], [], gate_rows(src)
+    good, bad, rows = [], [], gate_rows(src, asked or not LIGHT_PART or c == S["head"])      # a lane asks about the tip
     # A file that lost its rows by accident (e5144827f was empty for a quarter of a minute) must not take every gate's history with it.
     if S.get("rows") and sum(1 for g in rows if not g.get("request")) < S["rows"] // 2:
         raise RuntimeError(f"{GATES} at {c[:9]} has {len(rows)} rows, and had {S['rows']}: not taken")
@@ -2137,16 +2166,16 @@ def batch_of(c, wide, asked, alone):
     with LOCK:
         for k in [k for k in S["gates"] if k not in ids]:
             del S["gates"][k]
-    for g, why in bad if FORGE else []:
+    for g, why in bad if LIGHT_PART else []:
         record(g, {"status": "bad-row", "note": why, "log": "", "secs": 0, "peak": 0}, c, bid, None, 0)
     # A feature set rebuilds its crate and what it depends on, so its gates have a batch of their own, at
     # most once in FEATURES_S, beside the heavy gates of the last batch.
     # hbox takes what needs its memory, its GPU or its /tank; forge the rest.
     away = set(json.loads((LOOP / "extra.json").read_text())) if (LOOP / "extra.json").exists() else set(S["elsewhere"])
     big = [g for g in good if (for_hbox(g) or g["id"] in away) and not g.get("request")]
-    good = [g for g in good if g not in big] if FORGE else [g for g in big if not (BOX and only_hbox(g) or GPU and not only_hbox(g))]
+    good = [g for g in good if g not in big] if LIGHT_PART else [g for g in big if not (BOX and only_hbox(g) or GPU and not only_hbox(g))]
     with LOCK:
-        mine = {g["id"] for g in good} | {g["id"] for g, _ in bad if FORGE}
+        mine = {g["id"] for g in good} | {g["id"] for g, _ in bad if LIGHT_PART}
         for k in [k for k in S["gates"] if k not in mine]:
             del S["gates"][k]
         for g in good:                       # in the verdict from the start, whenever its feature set is built
@@ -2156,7 +2185,7 @@ def batch_of(c, wide, asked, alone):
     crates = {g["crate"] for g in good if g["manifest"] == "Cargo.toml" and not g.get("request")}
     good = [g for g in good if g.get("request")] if asked else [
         g for g in good if (not (wide or alone or g["crate"].startswith("path:")) if g.get("request") else (f"{g['crate']} {g['features']}" if g["features"] else None) == wide
-                            and (not FORGE or g["crate"].startswith("path:") == alone))]
+                            and (not LIGHT_PART or g["crate"].startswith("path:") == alone))]
     swaps, ws = {}, Workspace.of(src, "Cargo.toml", c)
     if time.time() - S.get("cleared", 0) > 1200:
         S["cleared"] = time.time()
@@ -2164,7 +2193,7 @@ def batch_of(c, wide, asked, alone):
         keep_small(ws)
     rnd = 0
     while True:
-        HOLDS[0] = not FORGE and not wide
+        HOLDS[0] = not LIGHT_PART and not wide
         if HOLDS[0]:
             BUSY.add("the build")
         BUILDING.set()
@@ -2174,7 +2203,7 @@ def batch_of(c, wide, asked, alone):
             BUILDING.clear()
         if rnd == 2 or not libs:
             break
-        tip = fetch()
+        tip = aim(fetch())
         moved = changed(c, tip) if tip != c else []
         if any(under(p, ws.closure(n)) for n in libs if n in ws.member for p in moved or []):
             log(f"batch {bid} {c[:9]}: left for {tip[:9]}, which changes {', '.join(sorted(libs))}, not compiling here")
@@ -2213,7 +2242,7 @@ def batch_of(c, wide, asked, alone):
         g["absent"] = [o for o in absent if under(o.rstrip("/"), g["closure"])][:9]
         # A crate whose tests run a Solana program that Lean writes has it in its own directory, and names it nowhere.
         g["waits"] = sorted(o for o in aged if o in named or o.endswith(".so") and under(o, [g["dir"]]) or g.get("cmd") and under(o.rstrip("/"), g["closure"]))
-        lack = [n for p, n in lean_exes(g["env"]) if FORGE and not (src / lean_exe_path(p, n)).is_file()]
+        lack = [n for p, n in lean_exes(g["env"]) if LIGHT_PART and not (src / lean_exe_path(p, n)).is_file()]
         if lack:
             record(g, {"status": "no-artifact-yet", "secs": 0, "peak": 0, "log": "", "note": f"hbox has not sent the Lean program {', '.join(lack)}"}, c, bid, None, 0)
             continue
@@ -2240,7 +2269,7 @@ def batch_of(c, wide, asked, alone):
                 old["commit"], old["seq"], old["older"] = c, seq, g["older"]
                 if old["status"] == "green":
                     vouch(old, g, c, seq)
-    slow = [g for g in run if (not FORGE or S["gates"].get(g["id"], {}).get("slow")) and not g.get("request")]
+    slow = [g for g in run if (not LIGHT_PART or S["gates"].get(g["id"], {}).get("slow")) and not g.get("request")]
     asks = [g for g in run if g.get("request")]
     light = [g for g in run if g not in slow and g not in asks]
     light.sort(key=lambda g: (S["gates"].get(g["id"], {}).get("status") == "green",
@@ -2270,14 +2299,17 @@ def batch_of(c, wide, asked, alone):
         save()
         return True
     # The light gates run in a view, in a thread of their own, which ends the batch: the loop builds for requests meanwhile.
-    if FORGE and not wide and not alone:             # what is read of the sources alone, once, where the newest commit is
+    if LIGHT_PART and not wide and not alone:             # what is read of the sources alone, once, where the newest commit is
         doing("batch", f"checking the spec locks and the generated files of {c[:9]}")
         past = history()
-        note({"lean spec lock": check("spec lock", "python3 scripts/check_lean_spec_lock.py --check", c, src, d / "spec-lock.log", "batch", {}, "1G"),
-              "tests in no gate": check("census", f"python3 scripts/gate_census.py --json > {d}/census.json", c, src, d / "census.log", "batch", {}, "1G"),
-              "generated files": check("check-artifacts", f"GIT_DIR={GIT} python3 scripts/check-artifacts {c}", c, src, d / "check-artifacts.log", "batch", {}, "1G")}
-             | {name: check(prog, f"GIT_DIR={past} python3 scripts/{prog}.py {c}", c, src, d / f"{prog}.log", "batch", {}, "3G")
-                for name, prog in (("names cited across Lean and Rust", "check_cited_names"), ("names declared twice in a Lean library", "check_lean_names"), ("what the Manual cites", "check_manual_sources"), ("documentation", "check_docs"))}, c)
+        reads = {"lean spec lock": ("spec lock", "python3 scripts/check_lean_spec_lock.py --check", "spec-lock", "1G"),
+                 "tests in no gate": ("census", f"python3 scripts/gate_census.py --json > {d}/census.json", "census", "1G"),
+                 "generated files": ("check-artifacts", f"GIT_DIR={GIT} python3 scripts/check-artifacts {c}", "check-artifacts", "1G")} \
+            | {name: (prog, f"GIT_DIR={past} python3 scripts/{prog}.py {c}", prog, "3G")
+               for name, prog in (("names cited across Lean and Rust", "check_cited_names"), ("names declared twice in a Lean library", "check_lean_names"), ("what the Manual cites", "check_manual_sources"), ("documentation", "check_docs"))}
+        with cf.ThreadPoolExecutor(1 if FORGE else len(reads)) as ex:
+            got = {n: ex.submit(check, prog, cmd, c, src, d / f"{lg}.log", "batch", {}, gb) for n, (prog, cmd, lg, gb) in reads.items()}
+            note({n: f.result() for n, f in got.items()}, c)
         try:
             S["census"] = {n: {"tests": x["tests"], "ignored": x["ignored"], "unreached": len(x["unreached"])}
                            for n, x in json.loads((d / "census.json").read_text())["crates"].items() if x["tests"]}
@@ -2302,7 +2334,7 @@ def batch_of(c, wide, asked, alone):
     def over():
         """The batch's time is up and the newest commit is waiting, or a new version of this loop: a green gate that has not run leads the next batch. One
         that is not green has five minutes more, and then goes to the slow loop: it is never left without a run (queue_up)."""
-        return FORGE and not asked and time.time() - begun[0] > most + 300 * getattr(PRESSING, "on", False) and (S["head"] != c or NEXT.exists())
+        return LIGHT_PART and not asked and time.time() - begun[0] > most + 300 * getattr(PRESSING, "on", False) and (AIM[0] != c or NEXT.exists())
 
     def queue_up(gs):
         """Of gates whose turn did not come, those that are not green, to the slow loop. On 2026-12-24 twenty-two that a repaired crate had kept from
@@ -2337,11 +2369,11 @@ def batch_of(c, wide, asked, alone):
             if not res:
                 queue_up([g])
                 continue
-            if res["status"] in CUT and not g.get("request") and not (FORGE and res["status"] == "oom"):
+            if res["status"] in CUT and not g.get("request") and not (LIGHT_PART and res["status"] == "oom"):
                 keep_tree(f"{bid}-{c[:9]}", view)
             long = res.pop("long", False) or res["status"] in ("oom", "timeout") or (g["id"] not in got and res["secs"] > SLOW_S)
             with LOCK:
-                if res["status"] == "oom" and FORGE and not g.get("request"):      # hbox has the memory
+                if res["status"] == "oom" and LIGHT_PART and not g.get("request"):      # hbox has the memory
                     S["elsewhere"].append(g["id"])
                     S["gates"].pop(g["id"], None)
                     left[0] -= 1
@@ -2366,7 +2398,7 @@ def batch_of(c, wide, asked, alone):
         doing("tests", f"testing {c[:9]}: {len(light)} light gates in {len(work)} runs")
         try:
             # When its time is up, one() leaves what it is given to the next batch: that needs no memory.
-            in_turn(work, one, 4 * LIGHT_JOBS if FORGE else LIGHT_JOBS, lambda gs: over() or pressing(gs) and len(LIGHT) < LIGHT_JOBS or room_for(gs))
+            in_turn(work, one, 4 * LIGHT_JOBS if FORGE else LIGHT_JOBS, lambda gs: over() or FORGE and pressing(gs) and len(LIGHT) < LIGHT_JOBS or room_for(gs))
         finally:
             view and view.drop()
         t["tests"] = time.time() - t0 - sum(t.values())
@@ -2501,7 +2533,7 @@ def gate_lean_exes(src, light=False):
 
 def in_tree(env, src):
     """A gate's environment, or a path of it, on this machine: forge has the programs of the loop's Lean tree at the same place in the batch's."""
-    return env.replace(f"{LEAN}/src/", f"{src}/") if FORGE else env
+    return env.replace(f"{LEAN}/src/", f"{src}/") if LIGHT_PART else env
 
 
 NEXT = LOOP / "next.py"      # a version of this file that waits to take over
@@ -2720,7 +2752,7 @@ def slow_loop(who, heavy):
                 return run_gate(GATE / "src", j, exes, cap, HEAVY_S if heavy else HEAVY_S // 2, lg, who, 6 if heavy else 4, HEAVY_BINS / j["own"] / "sbf",
                                 takes=min(FORGE_SLOW_GB, S["gates"].get(gid, {}).get("peak", 0) // 1024 + 1) if FORGE else None, tree=TREES / j["tree"])
             res = go(f"{FORGE_SLOW_GB}G") if FORGE else MEMORY.run(gid, go, says(j["line"], HEAVY_GUESS if heavy else 2300))
-            if FORGE and res["status"] == "oom":         # hbox has the memory
+            if LIGHT_PART and res["status"] == "oom":         # hbox has the memory
                 ends(gid, j["commit"], res)
                 shutil.rmtree(HEAVY_BINS / j["own"], ignore_errors=True)
                 with LOCK:
@@ -2801,7 +2833,7 @@ def render(states):
     for h, (st, now, load, free) in states.items():
         g |= {k: x | {"host": h} for k, x in st["gates"].items()}
         lean |= {k: x | {"host": h} for k, x in st["lean"].items() if x.get("at", 0) >= lean.get(k, {}).get("at", 0)}      # both machines have some
-        if h != "dregg-forge" and st.get("role") != "gpu":
+        if h != "dregg-forge" and st.get("role") not in ("gpu", "light"):
             emit_, sbf_, emits = st["emit"], st["sbf"], h
         locks |= st["locks"]
         b = next((b for b in reversed(st["batches"]) if not b.get("wide")), None)
@@ -2902,7 +2934,8 @@ def prune_logs():
 
 
 def run():
-    for p in (LOOP / "logs/slow", LOOP / "requests", LOOP / "replies", GATE / "src", GATE / "target"):
+    # deps and build: enter() mounts them, and UNITING's cargo makes no deps, which on a new machine was red for forty gates.
+    for p in (LOOP / "logs/slow", LOOP / "requests", LOOP / "replies", GATE / "src", GATE / "target/debug/deps", GATE / "target/debug/build"):
         p.mkdir(parents=True, exist_ok=True)
     lock = open(LOOP / "run.lock", "w")
     fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)      # one loop
@@ -2923,13 +2956,13 @@ def run():
     if BOX or GPU:                                       # what the other of the two runs from now on is not told, queued or run here
         for k in [k for k, x in S["gates"].items() for f in [x["line"].split("\t")] if len(f) < 8 or only_hbox({"line": x["line"], "env": f[6] if f[6] != "-" else "", "features": f[3]}) != GPU]:
             del S["gates"][k]
-    mine = [] if FORGE else [d for d in sorted((LEAN / "logs").iterdir())[-30:] if (d / "verdict.tsv").exists() and (d / "rev").read_text().startswith("integrator ")]
+    mine = [] if LIGHT_PART else [d for d in sorted((LEAN / "logs").iterdir())[-30:] if (d / "verdict.tsv").exists() and (d / "rev").read_text().startswith("integrator ")]
     if mine:                                              # a pass the last loop did not live to record
         d = mine[-1]
         c = (d / "rev").read_text().split()[1]
         note({n: g for n, g in steps_of(d, c).items() if S["lean"].get(n, {}).get("log") != g["log"]}, c)
     S["wide"] = S["wide"] or {}
-    for k in [k for k in S["lean"] if not FORGE and not re.match(r"cargo:(workspace$|vulkan)|lean:|read:", k)]:      # forge's
+    for k in [k for k in S["lean"] if not LIGHT_PART and not re.match(r"cargo:(workspace$|vulkan)|lean:|read:", k)]:      # the light part's
         del S["lean"][k]
     (LOOP / "rustc-leaf").write_text(LEAF_RUSTC)
     (LOOP / "rustc-leaf").chmod(0o755)
@@ -2949,7 +2982,7 @@ def run():
     for g in S["gates"].values():
         if g.get("queued") and not (TREES / g["queued"].get("tree", "-")).is_dir():      # the next batch queues it again
             g.update(queued=False, exe=None)
-    if FORGE:                                              # tools of its own, nothing of root's
+    if LIGHT_PART:                                         # tools of its own, nothing of root's
         os.environ["HOME"] = str(ROOT / "home")
         shutil.rmtree(ROOT / "tmp", ignore_errors=True)
         (ROOT / "tmp").mkdir()
@@ -2957,7 +2990,7 @@ def run():
         subprocess.run(["systemctl", "stop", SLICE], check=True)      # what the last loop left in it; this process is not in it
         # No MemoryHigh: over it, and without swap, the steps stand still with all they hold, and none of them ends (guard's comment). On
         # 2026-12-26 a build of 63 crates and two slow gates held 13.1 GB of 12 for an hour. The cap ends one, which then runs again with more.
-        subprocess.run(["systemctl", "set-property", "--runtime", SLICE, "MemoryMax=14G", "MemoryHigh=infinity", "MemorySwapMax=0"], check=True)
+        subprocess.run(["systemctl", "set-property", "--runtime", SLICE, f"MemoryMax={'14G' if FORGE else '120G'}", "MemoryHigh=infinity", "MemorySwapMax=0", *(["CPUWeight=400"] if LIGHT_BOX else [])], check=True)
     threading.Thread(target=tools, daemon=True).start()
     os.environ["PATH"] = f"{ROOT}/tools:" + ":".join(f"{os.environ['HOME']}/{p}" for p in (".cargo/bin", ".elan/bin", ".local/bin", ".foundry/bin",
                                   ".local/share/solana/install/active_release/bin")) + ":" + os.environ["PATH"]
@@ -2979,13 +3012,13 @@ def run():
                 pass
         os._exit(0)
     signal.signal(signal.SIGTERM, leave)
-    if not FORGE:                                         # earlyoom ended this loop on 2026-12-24 at 18:40. A step sets its own score back (step_once)
+    if not LIGHT_PART:                                    # earlyoom ended this loop on 2026-12-24 at 18:40. A step sets its own score back (step_once)
         subprocess.run(["sudo", "-n", "choom", "-n", "-800", "-p", str(os.getpid())], capture_output=True)
     log("loop starts")
     loops = [(batch_loop, ()), (slow_loop, ("slow", False))]
-    if FORGE:
+    if LIGHT_PART:
         threading.Thread(target=guard, daemon=True).start()
-    for f, a in loops + [(slow_loop, ("slow2", False))] if FORGE else loops + [(slow_loop, ("heavy", True))] if GPU \
+    for f, a in loops + [(slow_loop, (f"slow{i}", False)) for i in ((2,) if FORGE else (2, 3, 4))] if LIGHT_PART else loops + [(slow_loop, ("heavy", True))] if GPU \
             else loops + [(lean_loop, ()), (slow_loop, ("slow2", False))] + [(slow_loop, (f"heavy{i or ''}", True)) for i in (0, 2, 3, 4, 5, 6)] if BOX \
             else loops + [(lean_loop, ())] + [(slow_loop, (f"heavy{i or ''}", True)) for i in (0, 2, 3)] + [(away_loop, (f"away{i or ''}",)) for i in (0, *range(2, AT_AWAY["loops"] + 1))]:
         threading.Thread(target=f, args=a, daemon=True).start()
@@ -2997,7 +3030,7 @@ def run():
                 NEXT.replace(LOOP / "integrator.py")
                 subprocess.Popen(["bash", "-c", "sleep 3; " + start_line(LOOP)], start_new_session=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
                 leave()
-            if not FORGE and not BOX:                      # an emission takes minutes; the follower's builds end meanwhile
+            if not LIGHT_PART and not BOX:                      # an emission takes minutes; the follower's builds end meanwhile
                 try:
                     followed()
                     save(every=20)
@@ -3069,14 +3102,15 @@ ASK = re.compile(r"^test\s+(path:[\w./-]+|[\w-]+)(?:\s+(lib|all|(?:test|bin|exam
 def relay():
     """Artifacts that hbox emitted, to forge, when they are newer than forge's: the files, then the
     marker that names their commit, under the store lock of each side."""
-    a, b = ROOTS["hbox"], ROOTS["dregg-forge"]
+    a, b = ROOTS["hbox"], ROOTS[THE_LIGHT]
     if THE_BOX:                                      # hbox and forge fetch them themselves, from the server that emits
         want = ssh(THE_BOX["ssh"], f"cat {a}/loop/emitted.json").stdout
         for h, r in ROOTS.items() if want else []:
             if h == THE_BOX["ssh"] or want == ssh(h, f"cat {r}/loop/emitted.json 2>/dev/null").stdout:
                 continue
-            t0, sh = time.time(), f"ssh -i {THE_BOX['key']} -o BatchMode=yes -o StrictHostKeyChecking=accept-new"
-            there = f"-e {shlex.quote(sh)} {THE_BOX['from']}:{a}"
+            at = A_LIGHT if h == THE_LIGHT and A_LIGHT else THE_BOX
+            t0, sh = time.time(), f"ssh -i {at['key']} -o BatchMode=yes -o StrictHostKeyChecking=accept-new"
+            there = f"-e {shlex.quote(sh)} {at['from']}:{a}"
             fetch_ = (f"rsync -a --delete --compress-choice=zstd --compress-level=1 -z --timeout=600 --rsync-path={shlex.quote(f'flock -s -w 500 {a}/store.lock rsync')} {there}/artifacts/ {r}/artifacts/"
                       f" && rsync -a --timeout=60 {there}/loop/outputs {r}/loop/outputs.new && mv {r}/loop/outputs.new {r}/loop/outputs")
             got = ssh(h, f"mkdir -p {r}/artifacts && flock -x -w 500 {r}/store.lock bash -c {shlex.quote(fetch_)} && cat > {r}/loop/emitted.new && mv {r}/loop/emitted.new {r}/loop/emitted.json", want, timeout=3600)
@@ -3084,16 +3118,16 @@ def relay():
                 g.write(time.strftime("%m-%d %H:%M:%S ") + f"the artifacts of {json.loads(want)['commit'][:9]} to {h} in {time.time() - t0:.0f}s: {'taken' if not got.returncode else got.stderr[-200:]}\n")
         return
     want = ssh("hbox", f"cat {a}/loop/emitted.json").stdout
-    if not want or want == ssh("dregg-forge", f"cat {b}/loop/emitted.json 2>/dev/null").stdout:
+    if not want or want == ssh(THE_LIGHT, f"cat {b}/loop/emitted.json 2>/dev/null").stdout:
         return
     keep = ST / "relay"
     keep.mkdir(exist_ok=True)
     t0 = time.time()
-    for src, dst, far, how in ((f"hbox:{a}/artifacts/", f"{keep}/", a, "-s"), (f"{keep}/", f"dregg-forge:{b}/artifacts/", b, "-x")):
+    for src, dst, far, how in ((f"hbox:{a}/artifacts/", f"{keep}/", a, "-s"), (f"{keep}/", f"{THE_LIGHT}:{b}/artifacts/", b, "-x")):
         subprocess.run(["rsync", "-a", "--delete", "--timeout=600", f"--rsync-path=mkdir -p {far}/artifacts && flock {how} -w 500 {far}/store.lock rsync", src, dst],
                        check=True, capture_output=True, timeout=3600)
-    ssh("dregg-forge", f"cat > {b}/loop/outputs", ssh("hbox", f"cat {a}/loop/outputs").stdout)
-    ssh("dregg-forge", f"cat > {b}/loop/emitted.new && mv {b}/loop/emitted.new {b}/loop/emitted.json", want)
+    ssh(THE_LIGHT, f"cat > {b}/loop/outputs", ssh("hbox", f"cat {a}/loop/outputs").stdout)
+    ssh(THE_LIGHT, f"cat > {b}/loop/emitted.new && mv {b}/loop/emitted.new {b}/loop/emitted.json", want)
     with open(ST / "mac.log", "a") as g:
         g.write(time.strftime("%m-%d %H:%M:%S ") + f"relayed the artifacts of {json.loads(want)['commit'][:9]} in {time.time() - t0:.0f}s\n")
 
@@ -3101,12 +3135,12 @@ def relay():
 def first_copies():
     """Artifacts that hbox has not emitted yet (their emitters are new), from this checkout, where the lane
     that added them emitted them; forge uses each only while hbox's store has none."""
-    repo, b = Path(__file__).resolve().parent.parent, ROOTS["dregg-forge"]
+    repo, b = Path(__file__).resolve().parent.parent, ROOTS[THE_LIGHT]
     outs = subprocess.run(["bash", "scripts/emit-all", "--outputs"], cwd=repo, capture_output=True, text=True, timeout=120).stdout.split()
     new = [o for o in outs if not (ST / "relay" / o).exists() and (repo / o).exists()]
     (ST / "first-copies").write_text("".join(o + "\n" for o in new))
     if new:
-        subprocess.run(["rsync", "-rl", "--checksum", "--timeout=60", f"--files-from={ST / 'first-copies'}", f"{repo}/", f"dregg-forge:{b}/first-copies/"],
+        subprocess.run(["rsync", "-rl", "--checksum", "--timeout=60", f"--files-from={ST / 'first-copies'}", f"{repo}/", f"{THE_LIGHT}:{b}/first-copies/"],
                        check=True, capture_output=True, timeout=600)
 
 
@@ -3223,9 +3257,9 @@ def mac():
     verdict of both machines back."""
     global PROGRAM_SOURCE
     ST.mkdir(parents=True, exist_ok=True)
-    cv_bus("join", ME, "batch integrator on dregg-forge & hbox", "--channel", "dww", "--pid", str(os.getpid()))
+    cv_bus("join", ME, f"batch integrator on {', '.join(ROOTS)}", "--channel", "dww", "--pid", str(os.getpid()))
     threading.Thread(target=relay_loop, daemon=True).start()
-    posted, warned, inbox, away, owed = None, 0, ROOTS["dregg-forge"] / "loop/requests", {}, []
+    posted, warned, inbox, away, owed = None, 0, ROOTS[THE_LIGHT] / "loop/requests", {}, []
     if (ST / "owed.json").exists():
         owed = json.loads((ST / "owed.json").read_text())
     while True:
@@ -3253,19 +3287,19 @@ def mac():
                         with open(ST / "messages.txt", "a") as g:
                             g.write(f"{e.get('at')} {e['from']}: {txt}\n")
             (ST / "owed.json").write_text(json.dumps(owed))
-            while owed and time.time() > away.get("dregg-forge", 0):      # kept until forge has them
+            while owed and time.time() > away.get(THE_LIGHT, 0):      # kept until forge has them
                 ts, rq = owed[0]
                 try:
                     name = f"{inbox}/{ts}-{sha(json.dumps(rq))[:8]}"      # two lanes may ask in one millisecond
-                    if ssh("dregg-forge", f"cat > {name}.new && mv {name}.new {name}.json", json.dumps(rq), timeout=30).returncode:
+                    if ssh(THE_LIGHT, f"cat > {name}.new && mv {name}.new {name}.json", json.dumps(rq), timeout=30).returncode:
                         raise RuntimeError("request not delivered")
                 except Exception:
-                    away["dregg-forge"] = time.time() + 120
+                    away[THE_LIGHT] = time.time() + 120
                     break
                 owed.pop(0)
             (ST / "owed.json").write_text(json.dumps(owed))
             states = {}
-            for h in ("dregg-forge", *(h for h in ROOTS if h != "dregg-forge")):
+            for h in (THE_LIGHT, *(h for h in ROOTS if h != THE_LIGHT)):
                 try:
                     if time.time() > away.get(h, 0):
                         replies(h)
@@ -3279,13 +3313,13 @@ def mac():
                     states[h] = (json.loads((ST / h / "state.json").read_text()), n["now"], n["load"], n["free"])
             host = program_host(states)
             PROGRAM_SOURCE = (host, states[host][0]["batches"][-1]["commit"]) if host else None
-            if "dregg-forge" in states:                     # gates that needed more memory than forge has
-                for h in set(ROOTS) - {"dregg-forge"}:
-                    ssh(h, f"cat > {ROOTS[h]}/loop/extra.json", json.dumps(states["dregg-forge"][0]["elsewhere"]))
+            if THE_LIGHT in states:                     # gates that needed more memory than a light run may have
+                for h in set(ROOTS) - {THE_LIGHT}:
+                    ssh(h, f"cat > {ROOTS[h]}/loop/extra.json", json.dumps(states[THE_LIGHT][0]["elsewhere"]))
             for name, text in zip(("verdict.txt", "verdict-detail.txt"), render(states)):
                 (ST / f"{name}.new").write_text(text)
                 (ST / f"{name}.new").replace(ST / name)
-            b = next((b for b in reversed(states.get("dregg-forge", ({"batches": []},))[0]["batches"]) if not b.get("wide")), None)
+            b = next((b for b in reversed(states.get(THE_LIGHT, ({"batches": []},))[0]["batches"]) if not b.get("wide")), None)
             if b and b["id"] != posted:
                 if posted is not None:
                     gates = [x for st, *_ in states.values() for x in st["gates"].values()]
@@ -3295,10 +3329,10 @@ def mac():
                         bus("send", ME, "all", (f"integrator batch {b['id']} on {b['commit'][:9]}, {b['secs'] // 60} min {b['secs'] % 60} s. {head} {len(new)} gates newly red: "
                                                 + "; ".join(" ".join(x["line"].split("\t")[1:3]) + " " + x["note"][:70] for x in new[:4]))[:740] + " ~/.dww-xbus/integrator/verdict.txt")
                 posted = b["id"]
-            tip = states.get("dregg-forge", ({},))[0].get("head")
+            tip = states.get(THE_LIGHT, ({},))[0].get("head")
             if b and tip and b["commit"] != tip and time.time() - b["at"] > STILL_S and time.time() - warned > STILL_S:
                 warned = time.time()
-                bus("send", ME, "all", f"integrator: forge has ended no batch for {round((time.time() - b['at']) / 60)} minutes and main has moved. The verdict is of {b['commit'][:9]}.")
+                bus("send", ME, "all", f"integrator: {THE_LIGHT} has ended no batch for {round((time.time() - b['at']) / 60)} minutes and main has moved. The verdict is of {b['commit'][:9]}.")
         except Exception as x:
             with open(ST / "mac.log", "a") as g:
                 g.write(time.strftime("%m-%d %H:%M:%S ") + repr(x)[:400] + "\n")

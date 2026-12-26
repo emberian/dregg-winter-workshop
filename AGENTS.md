@@ -120,8 +120,8 @@ windows, and review-only work need no timers or nested rounds of reviewers.
 
 A commit does not wait for a test run. Commit and push a piece when its Lean file checks and its crate
 type-checks; the batch integrator (`scripts/integrator.py`, `cv bus` peer `integrator` in channel `dww`) takes the newest
-`origin/main`, emits the artifacts whose emitters changed, builds every registered test once (the light
-ones on dregg-forge, the heavy and GPU ones on hbox), runs those whose executable or data changed, builds
+`origin/main`, emits the artifacts whose emitters changed, builds every registered test once (at the commit those
+artifacts are of; which machine has the light, the heavy and the GPU ones is in ~/swarm/MACHINES.md), runs those whose executable or data changed, builds
 the Lean projects that changed and checks the whole workspace once an hour, then starts again.
 A red on `main` is fixed forward by whoever can.
 
@@ -147,7 +147,7 @@ A red on `main` is fixed forward by whoever can.
       scripts/check.py run '<command>' --with <path>...
 
   It is one desk for all lanes. What the integration cycle has already built or run on this code is answered from
-  that, a question about main itself from the next build or by the integrator on forge, a question somebody else is
+  that, a question about main itself from the next build or by the integrator, a question somebody else is
   asking from their run, tests and checks of one crate by several lanes from one build; the rest runs in turn over a
   warm tree of `origin/main` in a view of its own, on hbox or on a second machine, short ones first. Ask `cargo <crate>`
   and `test <crate> <filters>` rather than a script around cargo: a script can only wait for a long place. You get a ticket, your place and an estimate; `--later` returns at once and answers on the bus. The last

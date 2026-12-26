@@ -27,7 +27,7 @@ How a question is answered, the first that fits:
   observed   Your files do not touch what it is about, and the integration cycle has built or run exactly that on this
              code: the answer, with its commit and age. Nothing runs.
   soon       It is about main itself and the tip is not built yet: the answer of the build that is on its way. A test of
-             main goes to the integrator on forge, which runs it at the tip.
+             main goes to the integrator, which runs it at the tip.
   shared     Somebody's identical question is waiting or running: one run, both read it.
   together   Several lanes wait for a check or for tests of the same crate and target, and their files do not contradict:
              one build with all of them, all their filters, and each lane's green from its own tests; one with a red test
@@ -710,7 +710,7 @@ def wait_turn(v, req, lock):
                       f"{max(1, round(left / here / 60))} min, then about {max(1, round(req['est'] / 60))} to run. Keeps its place for {KEEP_S // 60} min if you leave: ask the same again to come back to it", flush=True)
                 if left / here > 900:
                     print("check: that is long. With --later the answer comes on the bus while you go on. What is pushed is tested soonest: `check.py test <crate> <filters>` without --with asks the "
-                          "integrator on forge. A build of your own: ~/swarm/RULES.md says where. Not the Mac: ember works there.", flush=True)
+                          "integrator. A build of your own: ~/swarm/RULES.md says where. Not the Mac: ember works there.", flush=True)
         time.sleep(1.5)
 
 
@@ -1758,7 +1758,7 @@ def feed_once():
             if f.is_file() and now.get(k := f"{at}/{f.relative_to(base)}") != (sig := f"{f.stat().st_size} {f.stat().st_mtime_ns}"):
                 now[k] = sig
                 send_.append((f, k))
-    new(BUS / "integrator/sbf", "sbf/current")           # what forge built last (scripts/integrator.py, programs())
+    new(BUS / "integrator/sbf", "sbf/current")           # what the integrator built last (scripts/integrator.py, programs())
     if emitted and emitted != known.get("emitted"):
         subprocess.run(["rsync", "-a", f"hbox:{I.ROOTS['hbox']}/loop/outputs", f"hbox:{I.ROOTS['hbox']}/loop/emitted.json", f"{FED}/"], check=True, capture_output=True)
         new(BUS / "integrator/relay", "artifacts")
@@ -1864,7 +1864,7 @@ def later(argv):
 
 def of_main(root, crate, target, filters):
     """A test of main itself: from the integrator's last batch when that ran it on this code, else run by the
-    integrator on forge, on the tip and a warm build."""
+    integrator, on the tip and a warm build."""
     def git(*a):
         return subprocess.run(["git", *a], cwd=root, capture_output=True, text=True).stdout
     for h in I.ROOTS:
@@ -1886,13 +1886,13 @@ def of_main(root, crate, target, filters):
     cv_env = {**os.environ, "CLUSTERVISION_HOME": str(Path.home() / ".clustervision"), "CLUSTERVISION_CACHE": str(Path.home() / "Library/Caches/clustervision")}
     subprocess.run(["cv", "bus", "join", me, "check.py main request", "--channel", "dww", "--pid", str(os.getpid())], env=cv_env, capture_output=True)
     ts = f"{int(time.time() * 1000)}-{os.getpid()}"           # two lanes asked in one millisecond, and one file had half of each
-    d = I.ROOTS["dregg-forge"] / "loop/requests"
-    r = subprocess.run([*SSH[:-1], "dregg-forge", f"cat > {d}/{ts}.new && mv {d}/{ts}.new {d}/{ts}.json"], text=True,
+    d = I.ROOTS[I.THE_LIGHT] / "loop/requests"
+    r = subprocess.run([*SSH[:-1], I.THE_LIGHT, f"cat > {d}/{ts}.new && mv {d}/{ts}.new {d}/{ts}.json"], text=True,
                        input=json.dumps((rq := {"lane": me, "crate": crate, "target": target, "filters": " ".join(filters)}) | {"known": I.known(rq)}))
     if r.returncode:
-        subprocess.run(["cv", "bus", "done", "forge unreachable", "--channel", "dww", "--as", me, "--pid", str(os.getpid())], env=cv_env, capture_output=True)
-        raise SystemExit("check: the integrator on forge does not answer; --again runs it on hbox")
-    print("check: a test of main itself: asked of the integrator, which runs it on forge at the tip with its next batch", flush=True)
+        subprocess.run(["cv", "bus", "done", "the integrator is unreachable", "--channel", "dww", "--as", me, "--pid", str(os.getpid())], env=cv_env, capture_output=True)
+        raise SystemExit(f"check: the integrator on {I.THE_LIGHT} does not answer; --again runs it on hbox")
+    print(f"check: a test of main itself: asked of the integrator, which runs it on {I.THE_LIGHT} at the tip with its next batch", flush=True)
     t0 = said = time.time()
     try:
         while time.time() - t0 < 1800:
@@ -1909,7 +1909,7 @@ def of_main(root, crate, target, filters):
                 print(f"check: still with the integrator, {round((said - t0) / 60)} min", flush=True)
     finally:
         subprocess.run(["cv", "bus", "done", "closed", "--channel", "dww", "--as", me, "--pid", str(os.getpid())], env=cv_env, capture_output=True)
-    raise SystemExit("check: no answer in 30 minutes; ~/.dww-xbus/integrator/verdict.txt says what forge does. --again runs it on hbox")
+    raise SystemExit("check: no answer in 30 minutes; ~/.dww-xbus/integrator/verdict.txt says what it does. --again runs it on hbox")
 
 
 def clashes(root, own):
