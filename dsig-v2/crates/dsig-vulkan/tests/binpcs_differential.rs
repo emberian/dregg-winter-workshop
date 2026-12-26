@@ -433,7 +433,9 @@ fn prefix_binpcs_matches_cpu(accel: &Rc<GpuBinPcsAccelerator>, service: Option<&
             let mut u_gpu = SplitMix64::new(0x9988_7766 + total_active as u64);
             let (gpu_com, gpu_st) = accel.prefix_commit_hiding(&plan, &data_words, || u_gpu.next_u64()).unwrap();
             let mut t_gpu = BinTranscript::new(b"diff-prefix-hide");
+            let before = accel.stats().hiding_coeff_bytes;
             let (gpu_pf, _) = accel.prefix_open_hiding(&gpu_st, &claims, None, &mut t_gpu).unwrap();
+            assert_eq!(accel.stats().hiding_coeff_bytes - before, (total_active * rw * 8) as u64);
 
             assert_eq!(gpu_com, cpu_com, "Hiding Prefix root mismatch bv={bv} L={total_active} {target:?}");
             assert_eq!(gpu_pf, cpu_pf, "Hiding Prefix proof mismatch bv={bv} L={total_active} {target:?}");

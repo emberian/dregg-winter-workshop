@@ -852,6 +852,8 @@ pub struct BinPcsGpuStats {
     pub opens: usize,
     pub prefix_commits: usize,
     pub prefix_opens: usize,
+    /// Coefficient bytes downloaded by the host part of hiding prefix openings.
+    pub hiding_coeff_bytes: u64,
     pub gpu_kernel_ms: f64,
     pub pow_grinds: usize,
     pub pow_gpu_kernel_ms: f64,
@@ -3274,18 +3276,25 @@ impl AcceleratedPrefixProverState for GpuPrefixProverState {
         let l = plan.active_row_count();
         let rw = plan.row_words();
         let coeffs_bytes = (l * rw * 8) as u64;
-        let flat_words = self
+        // Decode straight from staging into the rows consumed by the host core.
+        // The staging borrow ends here, before the core asks for device gathers.
+        let row_coeffs: Vec<Vec<GF2_64>> = self
             .dev
             .run_with(&[Step::Download(&self.row_coeffs_buf, 0, coeffs_bytes)], |slices| {
-                copy_bytes_to_words(slices[0])
+                let bytes = slices[0];
+                dsig_field::par::map_range(l, 1, |i| {
+                    bytes[i * rw * 8..(i + 1) * rw * 8]
+                        .chunks_exact(8)
+                        .map(|b| GF2_64(u64::from_le_bytes(b.try_into().unwrap())))
+                        .collect()
+                })
             })
             .unwrap_or_else(|e| {
                 panic!("Vulkan PrefixBinPcs hiding coefficient download failed inside explicit GPU accelerator: {e}")
             });
-        let row_coeffs: Vec<Vec<GF2_64>> = flat_words
-            .chunks_exact(rw)
-            .map(|row| row.iter().copied().map(GF2_64).collect())
-            .collect();
+        let mut stats = self.stats.get();
+        stats.hiding_coeff_bytes += coeffs_bytes;
+        self.stats.set(stats);
         let out = dsig_binfield::pcs::prefix::open_prefix_hiding_from_accelerated_coeffs(
             plan,
             &row_coeffs,
