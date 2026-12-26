@@ -359,21 +359,93 @@ inductive Rule where
   | given (a : Rule) (cuts : List Nat) (row : Nat) (b : Rule) (cuts' : List Nat)
   deriving Repr
 
-/-- Every rule is a pure chain-state rule (`Rule.proved`). -/
-def Rule.Proved : Rule → Prop
-  | .path _ | .median _ => True
-  | .joint a _ b _ | .given a _ _ b _ => a.Proved ∧ b.Proved
-
-theorem Rule.proved : ∀ r : Rule, r.Proved
-  | .path _ | .median _ => trivial
-  | .joint a _ b _ | .given a _ _ b _ => ⟨a.proved, b.proved⟩
-
 /-- What a rule comes to by what is known. -/
 def Rule.eval (V : View) : Rule → Option Nat
   | .path p => p.eval V
   | .median l => (allOf (l.map (Path.eval V))).bind medianOf
   | .joint a cuts b cuts' => (a.eval V).bind fun x => (b.eval V).map fun y => cellOf cuts x * (cuts'.length + 1) + cellOf cuts' y
   | .given a cuts row b cuts' => (a.eval V).bind fun x => if cellOf cuts x = row then (b.eval V).map (cellOf cuts') else some (cuts'.length + 1)
+
+/-- What a receiver was shown and checked: blocks of feeds at times. -/
+abbrev Shown := List ((Feed × Nat) × Nat)
+
+def Shown.view (l : Shown) : View := fun f t => l.lookup (f, t)
+
+theorem Shown.checked {l : Shown} {E : Feed → Nat → Nat → Prop} (ok : ∀ e ∈ l, E e.1.1 e.1.2 e.2) :
+    ∀ f t x, l.view f t = some x → E f t x := by
+  intro f t x h
+  induction l with
+  | nil => cases h
+  | cons a l ih =>
+    obtain ⟨k, v⟩ := a
+    change List.lookup (f, t) ((k, v) :: l) = some x at h
+    by_cases q : (f, t) = k
+    · subst q
+      simp only [List.lookup_cons_self, Option.some.injEq] at h
+      subst h
+      exact ok ((f, t), v) List.mem_cons_self
+    · refine ih (fun e m => ok e (List.mem_cons_of_mem _ m)) ?_
+      show List.lookup (f, t) l = some x
+      simpa [List.lookup, beq_eq_false_iff_ne.2 q] using h
+
+/-- A path result is supported either by a single observed touch or by a full window.
+Each raw word comes from this receiver's view and satisfies the evidence predicate. -/
+def Path.Supported (p : Path) (V : View) (E : Feed → Nat → Nat → Prop) (x : Nat) : Prop :=
+  (∃ up level t y, p.stat = .touches up level ∧ t ∈ p.window.times ∧ V p.feed t = some y ∧
+    E p.feed t y ∧ hits up level (p.read.of y) = true ∧ x = 1) ∨
+  (∃ xs, allOf (p.samples V) = some xs ∧ x = p.stat.of xs ∧
+    ∀ t ∈ p.window.times, ∃ y, V p.feed t = some y ∧ E p.feed t y)
+
+theorem Path.supported {p : Path} {V : View} {E : Feed → Nat → Nat → Prop}
+    (ok : ∀ f t y, V f t = some y → E f t y) {x : Nat} (h : p.eval V = some x) :
+    p.Supported V E x := by
+  have nonempty : p.window.count ≠ 0 := fun z => by simp [Path.eval, z] at h
+  have full : ∀ xs, allOf (p.samples V) = some xs → p.Supported V E x := by
+    intro xs all
+    refine .inr ⟨xs, all, Option.some.inj (h.symm.trans (Path.eval_full nonempty all)), fun t ht => ?_⟩
+    have mem : (V p.feed t).map p.read.of ∈ p.samples V := List.mem_map.2 ⟨t, ht, rfl⟩
+    rw [allOf_eq all] at mem
+    obtain ⟨_, _, e⟩ := List.mem_map.1 mem
+    obtain ⟨y, hy, _⟩ := Option.map_eq_some_iff.1 e.symm
+    exact ⟨y, hy, ok _ _ _ hy⟩
+  unfold Path.eval at h
+  rw [ite_eq_right nonempty] at h
+  split at h
+  next up level stat =>
+    split at h
+    · next hit =>
+      obtain ⟨o, mem, yes⟩ := List.any_eq_true.1 hit
+      obtain ⟨t, ht, rfl⟩ := List.mem_map.1 mem
+      cases e : V p.feed t with
+      | none => simp [e] at yes
+      | some y => exact .inl ⟨up, level, t, y, stat, ht, e, ok _ _ _ e, by simpa [e] using yes, (Option.some.inj h).symm⟩
+    · obtain ⟨xs, all, _⟩ := Option.map_eq_some_iff.1 h
+      exact full xs all
+  · obtain ⟨xs, all, _⟩ := Option.map_eq_some_iff.1 h
+    exact full xs all
+
+/-- Every successful leaf evaluation on checked evidence has the reads it needs.
+At a median this accounts for every constituent path. -/
+def Rule.Proved : Rule → Prop
+  | .path p => ∀ (l : Shown) (E : Feed → Nat → Nat → Prop), (∀ e ∈ l, E e.1.1 e.1.2 e.2) →
+      ∀ x, p.eval l.view = some x → p.Supported l.view E x
+  | .median ps => ∀ (l : Shown) (E : Feed → Nat → Nat → Prop), (∀ e ∈ l, E e.1.1 e.1.2 e.2) →
+      ∀ x, (Rule.median ps).eval l.view = some x →
+        ∃ xs, ps.map (Path.eval l.view) = xs.map some ∧ medianOf xs = some x ∧
+          ∀ p ∈ ps, ∃ y, p.eval l.view = some y ∧ p.Supported l.view E y
+  | .joint a _ b _ | .given a _ _ b _ => a.Proved ∧ b.Proved
+
+theorem Rule.proved : ∀ r : Rule, r.Proved
+  | .path _ => fun _ _ ok _ h => Path.supported (Shown.checked ok) h
+  | .median ps => by
+    intro l E ok x h
+    obtain ⟨xs, all, median⟩ := Option.bind_eq_some_iff.1 h
+    refine ⟨xs, allOf_eq all, median, fun p hp => ?_⟩
+    have mem : p.eval l.view ∈ ps.map (Path.eval l.view) := List.mem_map.2 ⟨p, hp, rfl⟩
+    rw [allOf_eq all] at mem
+    obtain ⟨y, _, hy⟩ := List.mem_map.1 mem
+    exact ⟨y, hy.symm, Path.supported (Shown.checked ok) hy.symm⟩
+  | .joint a _ b _ | .given a _ _ b _ => ⟨a.proved, b.proved⟩
 
 theorem evals_known {K V : View} (h : Part K V) : ∀ l : List Path, Known (l.map (Path.eval K)) (l.map (Path.eval V))
   | [] => .nil
@@ -525,11 +597,6 @@ theorem given_is_a_row {V : View} {a b : Rule} {cuts cuts' : List Nat} {row x z 
 
 /-! ## Evidence -/
 
-/-- What a receiver was shown and checked: blocks of feeds at times. -/
-abbrev Shown := List ((Feed × Nat) × Nat)
-
-def Shown.view (l : Shown) : View := fun f t => l.lookup (f, t)
-
 /-- `E f t x` : there is evidence that a receiver takes that the block of `f` at `t` is `x`. Where it is evidence of one block alone, what is shown is of one history. -/
 theorem shown_part {E : Feed → Nat → Nat → Prop} (one : ∀ f t x y, E f t x → E f t y → x = y) :
     ∃ V : View, (∀ f t x, V f t = some x ↔ E f t x) ∧ ∀ l : Shown, (∀ e ∈ l, E e.1.1 e.1.2 e.2) → Part l.view V := by
@@ -540,20 +607,7 @@ theorem shown_part {E : Feed → Nat → Nat → Prop} (one : ∀ f t x y, E f t
       exact ⟨fun e => e ▸ h.choose_spec, fun e => one _ _ _ _ h.choose_spec e⟩
     · simp only [h, dite_false]
       exact ⟨nofun, fun e => absurd ⟨x, e⟩ h⟩
-  · have e : E f t x := by
-      induction l with
-      | nil => cases h
-      | cons a l ih =>
-        obtain ⟨k, v⟩ := a
-        change List.lookup (f, t) ((k, v) :: l) = some x at h
-        by_cases q : (f, t) = k
-        · subst q
-          simp only [List.lookup_cons_self, Option.some.injEq] at h
-          subst h
-          exact ok ((f, t), v) List.mem_cons_self
-        · refine ih (fun e m => ok e (List.mem_cons_of_mem _ m)) ?_
-          show List.lookup (f, t) l = some x
-          simpa [List.lookup, beq_eq_false_iff_ne.2 q] using h
+  · have e := Shown.checked ok f t x h
     have h' : ∃ x, E f t x := ⟨x, e⟩
     simp only [h', dite_true, Option.some.injEq]
     exact one _ _ _ _ h'.choose_spec e
@@ -601,6 +655,8 @@ theorem odd_quorum_ensemble_between {V : View} {l : List Path} {f m : Nat}
     (∃ p ∈ l, ∃ x, good p = true ∧ p.eval V = some x ∧ m ≤ x) :=
   median_of_paths_between h good (by omega)
 
+#assert_std_axioms cap_le Part.refl Part.trans samples_known Known.all Known.any allOf_eq allOf_map any_all leastOf_le le_mostOf leastOf_mem
+  mostOf_mem sum_bounds cellOf_lt Shown.checked Path.supported evals_known allOf_paths
 #assert_std_axioms Read.of_le Path.eval_mono Path.eval_full touch_needs_one touch_by_all least_most mean_between eval_mono receivers_agree Rule.proved says_iff_eval says_unique
   medianOf_is median_between median_of_paths_between odd_quorum_ensemble_between joint_cell off_condition_ignores given_is_a_row shown_part shown_agree before_part path_table barrier_is_early
 

@@ -1622,6 +1622,291 @@ theorem carriers_choose_nothing {H : Host M} {T : Terms} {s u v : Agent M} {c : 
   obtain rfl := Host.OneThought.eq (p := s.asks c) one ht ht'
   exact sealedEpisode_determined h h'
 
+/-! ## Asset vaults and their outstanding payments -/
+
+theorem assocGet_set (xs : List (Asset × Nat)) (a b : Asset) (n : Nat) :
+    assocGet (assocSet xs b n) a = if b = a then n else assocGet xs a := by
+  induction xs with
+  | nil => by_cases e : b = a <;> simp [assocSet, assocGet, e]
+  | cons x xs ih =>
+    obtain ⟨c, k⟩ := x
+    by_cases e : c = b
+    · subst c; by_cases h : b = a <;> simp [assocSet, assocGet, h]
+    · by_cases h : c = a
+      · subst c; simp [assocSet, assocGet, e, Ne.symm e]
+      · simpa [assocSet, assocGet, e, h] using ih
+
+theorem vaultGet_set (vs : List AssetVault) (a b : Asset) (tr sp : Nat) :
+    vaultGet (vaultSet vs b tr sp) a = if b = a then (tr, sp) else vaultGet vs a := by
+  induction vs with
+  | nil => by_cases e : b = a <;> simp [vaultSet, vaultGet, e]
+  | cons v vs ih =>
+    by_cases e : v.asset = b
+    · subst b; by_cases h : v.asset = a <;> simp [vaultSet, vaultGet, h]
+    · by_cases h : v.asset = a
+      · subst a; simp [vaultSet, vaultGet, e, Ne.symm e]
+      · simpa [vaultSet, vaultGet, e, h] using ih
+
+theorem vaultGet_fund (vs : List AssetVault) (ds : List (Asset × Nat)) (a : Asset) :
+    vaultGet (fundVaults vs ds) a = ((vaultGet vs a).1 + deltaSumAt ds a, (vaultGet vs a).2) := by
+  induction ds generalizing vs with
+  | nil => simp [fundVaults, deltaSumAt]
+  | cons x ds ih =>
+    obtain ⟨b, n⟩ := x
+    by_cases h : b = a <;> simp [fundVaults, ih, vaultGet_set, h, deltaSumAt, Nat.add_assoc]
+
+theorem vaultGet_debit (vs : List AssetVault) (ds : List (Asset × Nat)) (a : Asset) :
+    vaultGet (debitVaults vs ds) a =
+      ((vaultGet vs a).1 - deltaSumAt ds a, (vaultGet vs a).2 + deltaSumAt ds a) := by
+  induction ds generalizing vs with
+  | nil => simp [debitVaults, deltaSumAt]
+  | cons x ds ih =>
+    obtain ⟨b, n⟩ := x
+    by_cases h : b = a <;> simp [debitVaults, ih, vaultGet_set, h, deltaSumAt, Nat.add_assoc, Nat.sub_sub]
+
+theorem vaultGet_reset (vs : List AssetVault) (same : Bool) (a : Asset) :
+    vaultGet (resetVaultEpoch same vs) a = ((vaultGet vs a).1, if same then (vaultGet vs a).2 else 0) := by
+  cases same
+  · induction vs with
+    | nil => rfl
+    | cons v vs ih =>
+      by_cases h : v.asset = a
+      · simp [resetVaultEpoch, vaultGet, h]
+      · simpa [resetVaultEpoch, vaultGet, h] using ih
+  · rfl
+
+theorem vault_snapshot (vs : List AssetVault) (a : Asset) :
+    assocGet (vs.map fun v => (v.asset, v.treasury)) a = (vaultGet vs a).1 ∧
+    assocGet (vs.map fun v => (v.asset, v.spent)) a = (vaultGet vs a).2 := by
+  induction vs with
+  | nil => exact ⟨rfl, rfl⟩
+  | cons v vs ih =>
+    by_cases h : v.asset = a
+    · simp [assocGet, vaultGet, h]
+    · simpa [assocGet, vaultGet, h] using ih
+
+theorem deltaSumAt_append (ds es : List (Asset × Nat)) (a : Asset) :
+    deltaSumAt (ds ++ es) a = deltaSumAt ds a + deltaSumAt es a := by simp [deltaSumAt]
+
+theorem assetOwedAt_append (ds es : List AssetDue) (a : Asset) :
+    assetOwedAt (ds ++ es) a = assetOwedAt ds a + assetOwedAt es a := by simp [assetOwedAt]
+
+theorem assetOwedAt_erase (a : Asset) : ∀ (ds : List AssetDue) (i : Nat) (d : AssetDue), ds[i]? = some d →
+    assetOwedAt (ds.eraseIdx i) a + deltaSumAt d.deltas a = assetOwedAt ds a
+  | [], _, _, h => by simp at h
+  | d :: ds, 0, x, h => by
+    obtain rfl := Option.some.inj h
+    simp [assetOwedAt, Nat.add_comm]
+  | d :: ds, i + 1, x, h => by
+    have ih := assetOwedAt_erase a ds i x h
+    simp only [assetOwedAt, List.eraseIdx_cons_succ, List.map_cons, List.sum_cons] at *
+    omega
+
+theorem uniqueAssets (xs : List Asset) : xs.eraseDups.Nodup := by
+  match xs with
+  | [] => exact List.nodup_nil
+  | a :: xs =>
+    rw [List.eraseDups_cons, List.nodup_cons]
+    refine ⟨fun h => ?_, uniqueAssets _⟩
+    have := (List.mem_filter.mp (List.mem_eraseDups.mp h)).2
+    simp at this
+termination_by xs.length
+decreasing_by exact Nat.lt_succ_of_le (List.length_filter_le _ _)
+
+theorem assetTotals_owed (ds : List (Asset × Nat)) (a : Asset) (to : Key) (last : Nat) :
+    assetOwedAt ((assetTotals ds).map fun d => ⟨to, [d], last⟩) a = deltaSumAt ds a := by
+  have total : ∀ xs : List Asset, xs.Nodup →
+      assetOwedAt (xs.map fun b => ⟨to, [(b, deltaSumAt ds b)], last⟩) a =
+        if a ∈ xs then deltaSumAt ds a else 0 := by
+    intro xs nodup
+    induction xs with
+    | nil => simp [assetOwedAt]
+    | cons b xs ih =>
+      obtain ⟨absent, nd⟩ := List.nodup_cons.1 nodup
+      specialize ih nd
+      simp only [List.map_cons, assetOwedAt, List.sum_cons] at ih ⊢
+      rw [ih]
+      by_cases h : a = b
+      · subst b; simp [deltaSumAt, absent]
+      · simp [deltaSumAt, h, Ne.symm h]
+  unfold assetTotals
+  simp only [List.map_map, Function.comp_def]
+  rw [total _ (uniqueAssets _)]
+  split
+  · rfl
+  · rename_i absent
+    have none_ : ds.filter (·.1 == a) = [] := by
+      apply List.eq_nil_iff_forall_not_mem.2
+      intro d hd
+      obtain ⟨mem, eq⟩ := List.mem_filter.1 hd
+      exact absent (List.mem_eraseDups.2 (List.mem_map.2 ⟨d, mem, eq_of_beq eq⟩))
+    simp [deltaSumAt, none_]
+
+theorem assetDuesOf_paid (last : Nat) (as : List Act) (a : Asset) :
+    assetOwedAt (assetDuesOf last as) a = deltaSumAt (paidAssets as) a := by
+  induction as with
+  | nil => rfl
+  | cons act as ih =>
+    simp only [assetDuesOf, paidAssets, List.flatMap_cons, assetOwedAt_append, deltaSumAt_append] at ih ⊢
+    rw [ih]
+    cases act
+    case payVec to ds =>
+      simp only
+      split
+      · simp [assetOwedAt]
+      · rw [assetTotals_owed]
+    all_goals rfl
+
+/-- If an asset transfer is admitted, the meter has counted all its entries, including repeated assets. -/
+theorem trySpend_meter (T : Terms) (a : Asset) {sp bg sp' bg' : List (Asset × Nat)} {ds : List (Asset × Nat)}
+    (h : trySpendAssetDeltas T sp bg ds = some (sp', bg')) :
+    let n := deltaSumAt ds a
+    assocGet bg' a + n = assocGet bg a ∧ min (assocGet bg a) (T.reserveAt a) ≤ assocGet bg' a ∧
+      assocGet sp' a = assocGet sp a + n ∧ assocGet sp' a ≤ max (assocGet sp a) (T.epochCapAt a) := by
+  induction ds generalizing sp bg with
+  | nil =>
+    cases h
+    simp [deltaSumAt]; omega
+  | cons d ds ih =>
+    obtain ⟨b, n⟩ := d
+    simp only [trySpendAssetDeltas] at h
+    split at h
+    · rename_i ok
+      simp only [Bool.and_eq_true] at ok
+      have spend := of_decide_eq_true ok.2
+      unfold SpendOk at spend
+      have r := ih h
+      by_cases e : b = a
+      · subst b
+        simp only [assocGet_set, ite_true, Terms.reserveAt, Terms.epochCapAt, deltaSumAt, List.filter_cons, beq_self_eq_true,
+          List.map_cons, List.sum_cons] at r ⊢
+        omega
+      · simpa [assocGet_set, e, deltaSumAt] using r
+    · cases h
+
+theorem admitted_assets (T : Terms) (a : Asset) (as : List Act) (p : Purse) :
+    let n := deltaSumAt (paidAssets (admitted T p as)) a
+    n ≤ assocGet p.assetBudget a ∧ min (assocGet p.assetBudget a) (T.reserveAt a) ≤ assocGet p.assetBudget a - n ∧
+      assocGet p.assetSpent a + n ≤ max (assocGet p.assetSpent a) (T.epochCapAt a) := by
+  induction as generalizing p with
+  | nil => simp [admitted, paidAssets, deltaSumAt]; omega
+  | cons act as ih =>
+    rw [admitted]
+    split
+    · rename_i ok
+      have r := ih (p.after T act)
+      cases act
+      case payVec to ds =>
+        simp only [Purse.admits, Bool.and_eq_true] at ok
+        obtain ⟨⟨sp, bg⟩, e⟩ := Option.isSome_iff_exists.1 ok.2
+        have m := trySpend_meter T a e
+        simp only [Purse.after, e, paidAssets, List.flatMap_cons, deltaSumAt_append] at r ⊢
+        omega
+      all_goals simpa [paidAssets, Purse.after, Act.cost] using r
+    · exact ih p
+
+/-- At a cut the agent snapshots the purses. Funding and lapsed payments can increase
+the live treasury while it waits. No other episode can consume that snapshot. -/
+def AssetSafe (T : Terms) (s : Agent M) (a : Asset) : Prop :=
+  (vaultGet s.assetVaults a).2 ≤ T.epochCapAt a ∧
+    ∀ c, s.cut = some c → assocGet c.assetBudgets a ≤ (vaultGet s.assetVaults a).1 ∧
+      assocGet c.assetSpent a = (vaultGet s.assetVaults a).2
+
+def AssetsSafe (T : Terms) (s : Agent M) : Prop := ∀ a, a ≠ native → AssetSafe T s a
+
+theorem AssetsSafe.genesis (T : Terms) (m : Mind M) : AssetsSafe T { mind := m : Agent M } :=
+  fun _ _ => ⟨Nat.zero_le _, fun _ h => nomatch h⟩
+
+/-- Native obligations include mail and the outstanding keeper reward. Each other
+asset is held either in its treasury or for the recipients of uncollected payments. -/
+def Agent.heldAt (s : Agent M) (a : Asset) : Nat :=
+  if a = native then s.held else (vaultGet s.assetVaults a).1 + assetOwedAt s.assetDues a
+
+theorem step_asset {H : Host M} {T : Terms} {slot : Nat} {s t : Agent M} {m : Move M} {a : Asset}
+    (ne : a ≠ native) (g : AssetSafe T s a) (h : step H T slot s m = some t) :
+    AssetSafe T t a ∧ min (s.treasuryAt a) (T.reserveAt a) ≤ t.treasuryAt a ∧
+    (t.heldAt a : Int) = s.heldAt a + m.gainAt H T s a := by
+  obtain ⟨cap, cut⟩ := g
+  simp only [AssetSafe, Agent.treasuryAt, Agent.heldAt, Move.gainAt, ite_eq_right ne]
+  cases m with
+  | crank x =>
+    obtain ⟨c, b, th, e, _, _, _, _, rfl⟩ := crank_some h
+    obtain ⟨budget, spent⟩ := cut c e
+    have fit := admitted_assets T a th.acts (Purse.ofPrompt (s.asks c))
+    simp only [Purse.ofPrompt, Agent.asks, spent] at fit
+    simp only [Agent.finish, vaultGet_debit, assetOwedAt_append, assetDuesOf_paid, outcome, Purse.ofPrompt, Agent.asks]
+    refine ⟨⟨?_, fun _ h => nomatch h⟩, ?_, ?_⟩ <;> omega
+  | cut =>
+    simp only [step, Agent.cutOff] at h
+    split at h
+    · cases h
+    have snap := vault_snapshot (resetVaultEpoch (slot / T.epochSlots == s.epoch) s.assetVaults) a
+    rw [vaultGet_reset] at snap
+    split at h
+    · obtain rfl := Option.some.inj h
+      simp only [vaultGet_reset]
+      refine ⟨⟨?_, fun c e => ?_⟩, Nat.min_le_left .., by simp⟩
+      · split <;> omega
+      · obtain rfl := Option.some.inj e; exact ⟨Nat.le_of_eq snap.1, snap.2⟩
+    split at h
+    · obtain rfl := Option.some.inj h
+      simp only [vaultGet_reset]
+      refine ⟨⟨?_, fun c e => ?_⟩, Nat.min_le_left .., by simp⟩
+      · split <;> omega
+      · obtain rfl := Option.some.inj e; exact ⟨Nat.le_of_eq snap.1, snap.2⟩
+    · cases h
+  | fundVec ds =>
+    simp only [step] at h
+    split at h
+    · obtain rfl := Option.some.inj h
+      simp only [vaultGet_fund]
+      exact ⟨⟨cap, fun c e => ⟨Nat.le_trans (cut c e).1 (Nat.le_add_right ..), (cut c e).2⟩⟩, by omega, by omega⟩
+    · cases h
+  | collectAsset i =>
+    obtain ⟨d, e, rfl⟩ := Option.map_eq_some_iff.1 h
+    have := assetOwedAt_erase a s.assetDues i d e
+    refine ⟨⟨cap, cut⟩, Nat.min_le_left .., ?_⟩
+    simp only [e, Option.map_some, Option.getD_some]
+    omega
+  | lapseAsset i =>
+    obtain ⟨d, e, h⟩ := Option.bind_eq_some_iff.1 h
+    split at h
+    · obtain rfl := Option.some.inj h
+      have := assetOwedAt_erase a s.assetDues i d e
+      simp only [vaultGet_fund]
+      exact ⟨⟨cap, fun c e => ⟨Nat.le_trans (cut c e).1 (Nat.le_add_right ..), (cut c e).2⟩⟩, by omega, by omega⟩
+    · cases h
+  | pass =>
+    obtain ⟨_, _, _, rfl⟩ := pass_some h
+    exact ⟨⟨cap, fun _ e => nomatch e⟩, Nat.min_le_left .., Int.add_zero _ |>.symm⟩
+  | collect i =>
+    obtain ⟨_, _, _, rfl⟩ := collect_some h
+    exact ⟨⟨cap, cut⟩, Nat.min_le_left .., Int.add_zero _ |>.symm⟩
+  | fulfil k r =>
+    obtain ⟨_, _, _, _, _, _, rfl⟩ := fulfil_some h
+    exact ⟨⟨cap, cut⟩, Nat.min_le_left .., Int.add_zero _ |>.symm⟩
+  | lapse i =>
+    obtain ⟨_, _, h⟩ := Option.bind_eq_some_iff.1 h
+    split at h
+    · obtain rfl := Option.some.inj h
+      exact ⟨⟨cap, cut⟩, Nat.min_le_left .., Int.add_zero _ |>.symm⟩
+    · cases h
+  | mail _ | fund _ | adopt _ =>
+    simp only [step] at h
+    repeat' split at h
+    all_goals cases h <;> exact ⟨⟨cap, cut⟩, Nat.min_le_left .., Int.add_zero _ |>.symm⟩
+
+theorem Run.assets {H : Host M} {T : Terms} {s t : Agent M} (run : Run H T s t) (g : AssetsSafe T s) :
+    AssetsSafe T t ∧ ∀ a, a ≠ native → min (s.treasuryAt a) (T.reserveAt a) ≤ t.treasuryAt a := by
+  induction run with
+  | nil => exact ⟨g, fun _ _ => Nat.min_le_left ..⟩
+  | cons h _ ih =>
+    obtain ⟨safe, res⟩ := ih (fun a ne => (step_asset ne (g a ne) h).1)
+    refine ⟨safe, fun a ne => ?_⟩
+    have := (step_asset ne (g a ne) h).2.1
+    have := res a ne
+    omega
+
 /-! ## In the ledger -/
 
 variable {P : Type}
@@ -1634,35 +1919,49 @@ def agentFloor (H : Host M) (T : Terms) (read : Digest → Agent M) (st : LegSta
 /-- What the account holds beyond what the agent must have. -/
 def surplus (read : Digest → Agent M) (v : VkAccount) : Int := net v.port native - (read v.commitment).held
 
+def surplusAt (read : Digest → Agent M) (v : VkAccount) (a : Asset) : Int :=
+  net v.port a - (read v.commitment).heldAt a
+
+theorem surplusAt_native (read : Digest → Agent M) (v : VkAccount) :
+    surplusAt read v native = surplus read v := by simp [surplusAt, Agent.heldAt, surplus]
+
+/-- Every asset entering or leaving a leg changes the corresponding total obligations
+by exactly that amount, including when a payment is split across several dues. -/
+theorem step_heldAt {H : Host M} {T : Terms} {slot : Nat} {s t : Agent M} {m : Move M}
+    (g : Good T s) (assets : AssetsSafe T s) (one : step H T slot s m = some t) (a : Asset) :
+    (t.heldAt a : Int) = s.heldAt a + m.gainAt H T s a := by
+  by_cases e : a = native
+  · subst a; simpa [Agent.heldAt, Move.gainAt] using step_held g one
+  · exact (step_asset e (assets a e) one).2.2
+
 theorem AllAllowed.run {allows : Floors} {f : Digest} {H : Host M} {T : Terms} {read : Digest → Agent M} (floor : allows f = agentFloor H T read) {tx : Digest} {slot : Nat}
-    {v w : VkAccount} (h : AllAllowed (P := P) allows f tx slot v w) (g : Good T (read v.commitment)) :
-    Run H T (read v.commitment) (read w.commitment) ∧ surplus read w = surplus read v := by
+    {v w : VkAccount} (h : AllAllowed (P := P) allows f tx slot v w) (g : Good T (read v.commitment))
+    (assets : AssetsSafe T (read v.commitment)) :
+    Run H T (read v.commitment) (read w.commitment) ∧ ∀ a, surplusAt read w a = surplusAt read v a := by
   induction h with
-  | same v => exact ⟨.nil _, rfl⟩
+  | same v => exact ⟨.nil _, fun _ => rfl⟩
   | leg l ok _ ih =>
     rw [floor] at ok
     obtain ⟨m, one, moved⟩ := ok
     simp only [VkAccount.states] at one moved
-    have kept := step_held g one
-    have moved := moved native
-    obtain ⟨run, same⟩ := ih (step_good g one)
-    refine ⟨.cons one run, same.trans ?_⟩
-    simp only [Move.gainAt, ite_true] at moved
-    show net (adjust _ (ofDeltas l.deltas)) native - ((read l.commitment).held : Int) = _
-    rw [net_adjust, moved, kept]
-    unfold surplus; omega
+    obtain ⟨run, same⟩ := ih (step_good g one) (fun a ne => (step_asset ne (assets a ne) one).1)
+    refine ⟨.cons one run, fun a => (same a).trans ?_⟩
+    show net (adjust _ (ofDeltas l.deltas)) a - ((read l.commitment).heldAt a : Int) = _
+    rw [net_adjust, moved, step_heldAt g assets one a]
+    unfold surplusAt; omega
 
 /-- **What a batch does to an agent is a run of it**, whoever sent the actions: from a state whose floored accounts refine their floors, the account is there after any accepted batch, under the same floor, its agent
 went from what it was to what it is by its own moves, and it holds at least as much beyond what the agent must have as before. -/
 theorem agent_over_batch {cfg : Config} {be : Backend P} {allows : Floors} (sound : FloorSound be allows) {k : Key} {f : Digest} {H : Host M} {T : Terms} {read : Digest → Agent M}
     (floor : allows f = agentFloor H T read) :
     ∀ (acts : List (Action P)) {s s' : L2State}, applyAll cfg be s acts = some s' → Floored be allows s → ∀ {v : VkAccount}, get k s.accounts = some (.vk v) → v.floor = some f →
-      Good T (read v.commitment) →
-        ∃ w, get k s'.accounts = some (.vk w) ∧ w.floor = some f ∧ Run H T (read v.commitment) (read w.commitment) ∧ surplus read v ≤ surplus read w
-  | [], s, s', h, _, v, g, ef, _ => by
+      Good T (read v.commitment) → AssetsSafe T (read v.commitment) →
+        ∃ w, get k s'.accounts = some (.vk w) ∧ w.floor = some f ∧ Run H T (read v.commitment) (read w.commitment) ∧
+          ∀ a, surplusAt read v a ≤ surplusAt read w a
+  | [], s, s', h, _, v, g, ef, _, _ => by
     obtain rfl := (Option.some.inj h).symm
-    exact ⟨v, g, ef, .nil _, Int.le_refl _⟩
-  | a :: acts, s, s', h, fl, v, g, ef, good => by
+    exact ⟨v, g, ef, .nil _, fun _ => Int.le_refl _⟩
+  | a :: acts, s, s', h, fl, v, g, ef, good, assets => by
     simp only [applyAll] at h
     split at h
     · cases h
@@ -1674,26 +1973,35 @@ theorem agent_over_batch {cfg : Config} {be : Backend P} {allows : Floors} (soun
     obtain rfl := Option.some.inj (e.symm.trans r2)
     obtain rfl := Account.vk.inj (Option.some.inj (g.symm.trans g1))
     obtain rfl := Account.vk.inj (Option.some.inj (gu.symm.trans g2))
-    have first : Run H T (read v.commitment) (read u.commitment) ∧ surplus read v ≤ surplus read u := by
+    have first : Run H T (read v.commitment) (read u.commitment) ∧ ∀ a, surplusAt read v a ≤ surplusAt read u a := by
       rcases how with ⟨tx, slot, all⟩ | ⟨e1, e2⟩ | ⟨d, _, _, rfl⟩
-      · obtain ⟨r, q⟩ := AllAllowed.run floor all good
-        exact ⟨r, Int.le_of_eq q.symm⟩
-      · exact ⟨by rw [e1]; exact .nil _, by unfold surplus; rw [e1, e2]; exact Int.le_refl _⟩
-      · refine ⟨.nil _, ?_⟩
-        show net v.port native - _ ≤ net (bump _ _ v.port) native - ((read v.commitment).held : Int)
+      · obtain ⟨r, q⟩ := AllAllowed.run floor all good assets
+        exact ⟨r, fun a => Int.le_of_eq (q a).symm⟩
+      · exact ⟨by rw [e1]; exact .nil _, fun _ => by unfold surplusAt; rw [e1, e2]; exact Int.le_refl _⟩
+      · refine ⟨.nil _, fun a => ?_⟩
+        show net v.port a - _ ≤ net (bump _ _ v.port) a - ((read v.commitment).heldAt a : Int)
         rw [net_bump]; split <;> omega
-    obtain ⟨w, gw, ew, run, more⟩ := agent_over_batch sound floor acts h fl₁ gu eu (first.1.good good)
-    exact ⟨w, gw, ew, first.1.append run, Int.le_trans first.2 more⟩
+    obtain ⟨w, gw, ew, run, more⟩ := agent_over_batch sound floor acts h fl₁ gu eu (first.1.good good) (first.1.assets assets).1
+    exact ⟨w, gw, ew, first.1.append run, fun a => Int.le_trans (first.2 a) (more a)⟩
 
 /-- **What holds of an agent after any batch**, if the proofs that the batch shows are true: its account covers all that it owes and has, its reserve is there if it was, and the epoch's spending is within its cap. -/
 theorem agent_keeps {cfg : Config} {be : Backend P} {allows : Floors} {acts : List (Action P)} {s s' : L2State} (sound : FloorSound (be.shownAll cfg s acts) allows)
     {k : Key} {f : Digest} {H : Host M} {T : Terms} {read : Digest → Agent M} (floor : allows f = agentFloor H T read)
     (run : applyAll cfg be s acts = some s') (fl : Floored (be.shownAll cfg s acts) allows s) {v : VkAccount}
-    (at_ : get k s.accounts = some (.vk v)) (ef : v.floor = some f) (good : Good T (read v.commitment)) (covered : 0 ≤ surplus read v) :
-    ∃ w, get k s'.accounts = some (.vk w) ∧ 0 ≤ surplus read w ∧ min (read v.commitment).treasury T.reserve ≤ (read w.commitment).treasury ∧
-      (read w.commitment).spent ≤ T.epochCap := by
-  obtain ⟨w, gw, _, r, le⟩ := agent_over_batch sound floor acts (applyAll_shown.trans run) fl at_ ef good
-  exact ⟨w, gw, Int.le_trans covered le, reserve_never_touched r good, (r.good good).cap⟩
+    (at_ : get k s.accounts = some (.vk v)) (ef : v.floor = some f) (good : Good T (read v.commitment))
+    (assets : AssetsSafe T (read v.commitment)) (covered : ∀ a, 0 ≤ surplusAt read v a) :
+    ∃ w, get k s'.accounts = some (.vk w) ∧ w.floor = some f ∧ Good T (read w.commitment) ∧ AssetsSafe T (read w.commitment) ∧
+      ∀ a, 0 ≤ surplusAt read w a ∧ surplusAt read v a ≤ surplusAt read w a ∧
+        min ((read v.commitment).treasuryAt a) (T.reserveAt a) ≤ (read w.commitment).treasuryAt a ∧
+        (read w.commitment).spentAt a ≤ T.epochCapAt a := by
+  obtain ⟨w, gw, fw, r, le⟩ := agent_over_batch sound floor acts (applyAll_shown.trans run) fl at_ ef good assets
+  obtain ⟨safe, res⟩ := r.assets assets
+  refine ⟨w, gw, fw, r.good good, safe, fun a => ⟨Int.le_trans (covered a) (le a), le a, ?_⟩⟩
+  by_cases e : a = native
+  · subst a
+    simpa only [Agent.treasuryAt, Agent.spentAt, Terms.reserveAt, Terms.epochCapAt, Terms.boundsAt, ite_true] using
+      And.intro (reserve_never_touched r good) (r.good good).cap
+  · exact ⟨res a e, by simpa only [Agent.spentAt, ite_eq_right e] using (safe a e).1⟩
 
 /-- **Nobody has its key**: where no consent to replace the key is ever accepted, as none is of `Terms`, the account at `k` stays under it over any batch. -/
 theorem keyless {cfg : Config} {be : Backend P} {k : Key} {vk : Digest} (none_ : ∀ tx j n next p, be.handover vk tx j n next p = false) :
@@ -1716,6 +2024,9 @@ theorem keyless {cfg : Config} {be : Backend P} {k : Key} {vk : Digest} (none_ :
       · exact e
     exact keyless none_ acts h gu same
 
+#assert_std_axioms assocGet_set vaultGet_set vaultGet_fund vaultGet_debit vaultGet_reset vault_snapshot deltaSumAt_append assetOwedAt_append
+  assetOwedAt_erase uniqueAssets assetTotals_owed assetDuesOf_paid trySpend_meter admitted_assets AssetsSafe.genesis step_asset Run.assets
+  surplusAt_native step_heldAt
 #assert_std_axioms payVec_places payVec_collectable owed_append fees_append owed_duesOf Purse.after_none_fields Purse.admits_of_cost_some
   owed_eraseIdx owed_erase owes_some calls_duesOf crank_some pass_some collect_some fulfil_some Agent.finish_good Good.used
   Run.append step_reserve Meanwhile.keeps mem_or_eraseIdx owes_erase Run.over AllAllowed.run
