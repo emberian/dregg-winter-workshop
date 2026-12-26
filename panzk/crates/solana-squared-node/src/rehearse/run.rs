@@ -13,6 +13,7 @@ use std::sync::Mutex;
 use serde_json::{Value, json};
 
 use super::*;
+use super::amid::Part;
 use crate::core::KEPT;
 
 pub(super) mod door;
@@ -38,6 +39,12 @@ pub struct RunArgs {
     /// Then the operator is gone for good: the slots pass, a stranger freezes the vault, and everybody leaves with what `follower-0` kept.
     #[arg(long)]
     to_the_end: bool,
+<<<<<<< /Users/ember/claude-tmp/opus-qual-gate/w/panzk/crates/solana-squared-node/src/rehearse/run.rs
+    /// Beside the faults of the seed, one node each is killed in the middle of a batch: whoever settles, when all but the settlement itself is with Solana; a member that has voted; a prover that has proved.
+    #[arg(long)]
+    amid: bool,
+=======
+>>>>>>> /Users/ember/claude-tmp/opus-qual-gate/m.new
     /// People bring no private orders. What such a run says is of everything else, and its result names what they left out.
     #[arg(long)]
     no_private_orders: bool,
@@ -78,6 +85,8 @@ pub(super) enum Fault {
     Behind { node: String, batches: u64 },
     /// Killed, and started again with nothing on its disk.
     Blank { node: String },
+    /// Killed when it has handed out this of a batch that is not settled, and started again so many seconds later.
+    Amid { part: Part, seconds: u64 },
     /// Every node of the machine stands still, as one does that is cut off.
     Cut { machine: String, seconds: u64 },
     /// Every request to Solana takes so much longer.
@@ -129,6 +138,24 @@ pub(super) fn faults(p: &Plan, seed: u64, minutes: u64) -> Vec<(u64, Fault)> {
         all.push((quiet, fault));
     }
     all
+}
+
+/// `all` with a node killed in the middle of a batch before the first fault, and after the one that follows, and after the next. They are not dealt with the others, so a seed has the faults it had.
+pub(super) fn with_amid(all: Vec<(u64, Fault)>, seed: u64) -> Vec<(u64, Fault)> {
+    let mut d = Dice(seed ^ 0xa31d);
+    let mut parts = [Part::Settlement, Part::Vote, Part::Proof].into_iter().map(|part| (d.between(10, 40), Fault::Amid { part, seconds: d.between(1, 20) })).collect::<Vec<_>>().into_iter();
+    let mut mixed: Vec<_> = all.into_iter().flat_map(|f| parts.next().into_iter().chain([f]).collect::<Vec<_>>()).collect();
+    mixed.extend(parts);
+    mixed
+}
+
+/// Who hands `part` out.
+fn hands_out(part: Part, node: &str) -> bool {
+    match part {
+        Part::Settlement => node == "sequencer" || node.starts_with("producer-"),
+        Part::Vote => node.starts_with("committee-"),
+        Part::Proof => node.starts_with("prover-"),
+    }
 }
 
 // --- The network while it runs ---
@@ -201,6 +228,35 @@ impl Running<'_> {
         Err(last)
     }
 
+    /// Kill one that has handed out `part` of a batch which L1 has not settled then: who it was, and the batch. A batch may be settled in the moment between, by the node itself or by another; then the
+    /// node starts again and the next one is waited for, and `said` has each try.
+    fn amid(&self, part: Part, said: &mut Value) -> Result<(String, u64), String> {
+        let within = 3 * a_batch_takes(self.p);
+        let mut tries = vec![];
+        for _ in 0..12 {
+            for m in &self.p.machines {
+                let nodes: Vec<&str> = m.runs.iter().map(String::as_str).filter(|n| hands_out(part, n)).collect();
+                if nodes.is_empty() {
+                    continue;
+                }
+                let (root, binary) = (self.p.root(m), this_program()?);
+                let word = clap::ValueEnum::to_possible_value(&part).ok_or("a part without a name")?;
+                let text = m.sh(&format!("'{root}/{}/bin/{binary}' rehearse amid --root '{root}' --part {} --within-s {within} {}", nodes[0], word.get_name(), nodes.join(" ")))?;
+                let Some((node, line)) = serde_json::from_str::<Option<(String, String)>>(text.trim()).map_err(|e| format!("{text}: {e}"))? else { continue };
+                self.tell(&format!("down {node}"))?;
+                let (batch, settled) = (part.batch(&line).ok_or("a line of no batch")?, self.settled()?);
+                tries.push(json!({ "node": node, "said": line, "batch": batch, "settled_then": settled }));
+                said["amid"] = json!(tries);
+                if settled <= batch {
+                    return Ok((node, batch));
+                }
+                self.control(&node, "start")?;
+                self.back(&node)?;
+            }
+        }
+        Err(format!("nobody was met in the middle of a batch that L1 had not settled: {tries:?}"))
+    }
+
     /// Do it, and undo it: what there is to say of it.
     fn breaks(&self, f: &Fault) -> Result<Value, String> {
         let begun = self.settled().ok();
@@ -212,6 +268,17 @@ impl Running<'_> {
                 std::thread::sleep(Duration::from_secs(*seconds));
                 self.control(node, "start")?;
                 said["ready_after_s"] = json!(self.back(node)?);
+            }
+            Fault::Amid { part, seconds } => {
+                let (node, batch) = self.amid(*part, &mut said)?;
+                std::thread::sleep(Duration::from_secs(*seconds));
+                self.control(&node, "start")?;
+                said["ready_after_s"] = json!(self.back(&node)?);
+                let t = Instant::now();
+                until(&format!("batch {batch} settled, of which {node} had handed something out"), Duration::from_secs(20 * a_batch_takes(self.p)), || {
+                    if self.settled()? > batch { Ok(()) } else { Err("it is not".into()) }
+                })?;
+                said["settled_after_s"] = json!(t.elapsed().as_secs());
             }
             Fault::Behind { node, batches } => {
                 self.tell(&format!("down {node}"))?;
@@ -447,6 +514,7 @@ fn used(p: &Plan, a: &RunArgs, seed: u64, net: Net) -> Result<(), String> {
     let mut watcher = Watcher::start(&net, a.within, &control, &steps.dir)?;
     let r = Running { p, net, control, wrong: Mutex::default(), down: Mutex::default() };
     let plan = if a.calm { vec![] } else { faults(p, seed, a.minutes) };
+    let plan = if a.amid { with_amid(plan, seed) } else { plan };
     let text = serde_json::to_string_pretty(&plan).map_err(|e| e.to_string())?;
     fs::write(steps.dir.join("faults.json"), text).map_err(|e| e.to_string())?;
 

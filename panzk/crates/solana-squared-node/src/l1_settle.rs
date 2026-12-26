@@ -22,6 +22,7 @@ use dsig_solana_wire::samasika::slot_at;
 use dsig_solana_wire::ledger_run::{Counters, RUN_LEN, Run};
 
 use super::*;
+use crate::rehearse::amid::Part;
 
 #[rustfmt::skip]
 #[path = "l1_settlement.rs"]
@@ -344,6 +345,9 @@ impl<R: L1Rpc> VaultClient<R> {
         let (begun, mut times) = (Instant::now(), String::new());
         let by_word = matches!(s.work, Work::Vouched);
         let ask = |op: SettlementOp| {
+            if op == SettlementOp::Settle && s.sent.0 > 0 {
+                eprintln!("{}", Part::Settlement.line(h.seq, &format!(": {} transactions are with L1, and the one that settles is not", s.sent.0)));
+            }
             let asked = Instant::now();
             let r = s.ask(op).map_err(|e| format!("the settlement of batch {} stopped at {:?}: {e}", h.seq, op.name()));
             times += &format!(" {} {}", op.name(), asked.elapsed().as_millis());

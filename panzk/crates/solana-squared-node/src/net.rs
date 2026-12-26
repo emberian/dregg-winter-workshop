@@ -57,6 +57,7 @@ use crate::health::{Alarms, L1Watch, metrics, unready};
 use crate::l1_snapshot::L1Desk;
 use crate::l1::{L1Action, L1Adapter as _, SolanaRpcL1Client};
 use crate::names_desk::{Desk, No, private};
+use crate::rehearse::amid::Part;
 use crate::studio_desk::{Proofs, is_process};
 use crate::peers;
 use crate::prove::{self, Asker, Lease, Outsiders};
@@ -209,8 +210,14 @@ impl Effects {
         let mut answers = Vec::new();
         for e in effects {
             match e {
-                NodeEffect::Send { to, msg } if Some(to) == asker => answers.push(msg),
-                NodeEffect::Send { to, msg } => self.send(to, msg),
+                NodeEffect::Send { to, msg } => {
+                    let of = part_of(&msg);
+                    if Some(to) == asker { answers.push(msg) } else { self.send(to, msg) }
+                    // Said once it is out: what this node did of a batch is then to be read in its log, whatever becomes of it.
+                    if let Some(line) = of {
+                        eprintln!("[{}] {line}", self.role.as_str());
+                    }
+                }
                 NodeEffect::Broadcast { target, msg } => {
                     let to: Vec<PeerId> = match target {
                         BroadcastTarget::AllCommittee => self.committee.iter().map(|i| PeerId::Committee(*i)).collect(),
@@ -482,6 +489,19 @@ fn l1_actions(
         if did.send(()).is_err() {
             return;
         }
+    }
+}
+
+/// What `msg` hands out of a batch that is not settled, where it is a member's vote or a prover's proof.
+fn part_of(msg: &WireMsg) -> Option<String> {
+    match msg {
+        WireMsg::CastVote { vote_wire_hex } => {
+            let b = crate::wire::decode_vote(&hex::decode(vote_wire_hex).ok()?)?.ballot;
+            Some(Part::Vote.line(b.lane.seq, &format!(", round {}: {:?}", b.lane.round, b.phase)))
+        }
+        WireMsg::SubmitProverOutput { output: ProverOutput::OffchainStepBatch { seq, .. } } => Some(Part::Proof.line(*seq, "")),
+        WireMsg::SubmitProverOutput { output: ProverOutput::L1TransparentSpan { last_seq, .. } } => Some(Part::Proof.line(*last_seq, ", for L1")),
+        _ => None,
     }
 }
 

@@ -134,6 +134,35 @@ fn a_request_to_a_solana_far_away_takes_longer() {
 mod on_linux {
     use super::*;
 
+    /// The node is killed that says it, by the line that says it, and one that said it before is not.
+    #[test]
+    fn who_is_in_the_middle_of_a_batch_is_killed() {
+        use amid::Part;
+        let dir = tempfile::tempdir().unwrap();
+        let nodes = ["committee-0", "committee-1"].map(String::from);
+        for n in &nodes {
+            let d = dir.path().join(n);
+            fs::create_dir(&d).unwrap();
+            fs::write(d.join("log"), Part::Vote.line(3, "\n")).unwrap();
+            fs::write(d.join("run"), "#!/usr/bin/env bash\necho \"$1\" > \"$(dirname \"$0\")/told\"\n").unwrap();
+            assert!(Command::new("chmod").arg("+x").arg(d.join("run")).status().unwrap().success());
+        }
+        assert_eq!(amid::kill(dir.path(), &nodes, Part::Vote, Duration::from_millis(50)), Ok(None));
+        let log = dir.path().join("committee-1/log");
+        let says = std::thread::spawn(move || {
+            let mut f = fs::OpenOptions::new().append(true).open(log).unwrap();
+            // Another part, half a line, and its end.
+            for some in [Part::Proof.line(4, "\n"), "[committee] ".into(), Part::Vote.line(41, ", round 0"), ": Precommit\n".into()] {
+                std::thread::sleep(Duration::from_millis(30));
+                f.write_all(some.as_bytes()).unwrap();
+            }
+        });
+        let (who, line) = amid::kill(dir.path(), &nodes, Part::Vote, Duration::from_secs(20)).unwrap().unwrap();
+        says.join().unwrap();
+        assert_eq!((who.as_str(), Part::Vote.batch(&line), Part::Proof.batch(&line)), ("committee-1", Some(41), None));
+        assert!(fs::read_to_string(dir.path().join("committee-1/told")).unwrap() == "kill\n" && !dir.path().join("committee-0/told").exists());
+    }
+
     fn bash(script: &str) -> (bool, String) {
         let mut c = Command::new("bash").arg("-s").stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
         c.stdin.take().unwrap().write_all(read_whole(script).as_bytes()).unwrap();
@@ -247,6 +276,7 @@ fn faults_are_those_of_their_seed() {
             Fault::Cut { machine, .. } => assert_eq!(machine, "b"),
             Fault::Away { node, .. } | Fault::Behind { node, .. } => assert!(node != "front" && node != "faucet" && !node.starts_with("outside")),
             Fault::Far { ms, .. } => assert!((100..=600).contains(ms)),
+            Fault::Amid { .. } => panic!("a seed deals none"),
         }
     }
     // Every seed has each kind when there is time for it, and a member that is away for longer than the others keep.
@@ -308,6 +338,23 @@ fn a_step_that_was_left_out_is_said() {
     assert!(run::did("L1 paid bob\n", true).is_err());
 }
 
+<<<<<<< /Users/ember/claude-tmp/opus-qual-gate/w/panzk/crates/solana-squared-node/src/rehearse/tests.rs
+/// The faults of a seed are those it had, and a node is killed amid each part of a batch beside them, though the seed has fewer faults than there are parts.
+#[test]
+fn a_node_is_killed_amid_each_part_of_a_batch() {
+    use run::{Fault, faults};
+    let dir = tempfile::tempdir().unwrap();
+    let p = plan(dir.path(), PLAN).unwrap();
+    for minutes in [1, 40] {
+        let all = faults(&p, 6, minutes);
+        let mixed = run::with_amid(all.clone(), 6);
+        let (amid, others): (Vec<_>, Vec<_>) = mixed.into_iter().partition(|(_, f)| matches!(f, Fault::Amid { .. }));
+        assert_eq!((others, amid.len()), (all, 3));
+    }
+}
+
+=======
+>>>>>>> /Users/ember/claude-tmp/opus-qual-gate/m.new
 /// The front is told who asks by the door alone: what a visitor writes there itself is taken out.
 #[test]
 fn a_door_says_whose_it_is() {

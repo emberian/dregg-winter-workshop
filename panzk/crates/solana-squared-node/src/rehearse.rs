@@ -27,6 +27,7 @@ use crate::cli::{KeygenOptions, fresh_secret, generate_cluster_configs};
 use crate::config::{ClusterManifest, L1ExecutionKind, RoleConfig, RoleKind};
 use crate::deploy::{Control, HERE, Processes, Start, emit_deployment, plain};
 
+pub(crate) mod amid;
 mod far;
 mod run;
 
@@ -66,6 +67,17 @@ pub enum RehearseCmd {
         #[arg(long)]
         ms: PathBuf,
     },
+    /// Kill the first of these nodes of this machine that says that it is in the middle of a batch, and say which it was.
+    #[command(hide = true)]
+    Amid {
+        #[arg(long)]
+        root: PathBuf,
+        #[arg(long)]
+        part: amid::Part,
+        #[arg(long)]
+        within_s: u64,
+        nodes: Vec<String>,
+    },
 }
 
 pub fn run(cmd: RehearseCmd) -> Result<(), String> {
@@ -78,6 +90,10 @@ pub fn run(cmd: RehearseCmd) -> Result<(), String> {
         RehearseCmd::Use { plan, how } => run::use_it(&Plan::load(&plan)?, &how),
         RehearseCmd::Down { plan } => down(&Plan::load(&plan)?),
         RehearseCmd::Far { bind_addr, to, ms } => far::run(&bind_addr, &to, &ms),
+        RehearseCmd::Amid { root, part, within_s, nodes } => {
+            println!("{}", serde_json::json!(amid::kill(&root, &nodes, part, Duration::from_secs(within_s))?));
+            Ok(())
+        }
     }
 }
 
@@ -135,6 +151,9 @@ pub struct Plan {
     /// Slots of Solana in one of the ledger's. Among many producers one of these in forty has a block, so there it is one unless the plan says otherwise: a block every 16 seconds.
     #[serde(default)]
     pub slot_len: Option<u64>,
+    /// Tickets of a slab, a power of two (default: as `keygen` has it). The members make the next slab when three quarters of one are given, which a rehearsal comes to with few.
+    #[serde(default)]
+    pub tickets: Option<u32>,
     #[serde(default)]
     pub gather_ms: Option<u64>,
     /// How long a round of the members may take, at every node (default: as `keygen` has it).
@@ -384,6 +403,7 @@ impl Plan {
             fault_bound: self.fault_bound.unwrap_or(members.saturating_sub(1) / 3),
             provers: self.of("prover-"),
             ticket_bits: 0,
+            tickets: self.tickets.unwrap_or(made.tickets),
             base_port: self.base_port,
             l1_rpc_url: Some(self.solana_url()?),
             execution: match self.settled_by {
@@ -781,6 +801,12 @@ impl Net {
         let followers = p.machines.iter().flat_map(|m| m.runs.iter().filter_map(move |r| Some((r.clone(), format!("http://{}", p.follower(m, r)?)))));
         Ok(Net { manifest, urls: cluster.nodes.into_iter().map(|n| (n.unit_name, n.public_url)).chain(followers).collect() })
     }
+}
+
+/// What this program is called, here and in the `bin` of each machine.
+fn this_program() -> Result<String, String> {
+    let me = std::env::current_exe().map_err(|e| format!("this program's path: {e}"))?;
+    Ok(me.file_name().and_then(|n| n.to_str()).ok_or("this program has no name")?.to_string())
 }
 
 /// The validator, which this machine alone reaches, and before it what every node asks, on the network that the machines share. With `warp` it goes on from its ledger in that slot.
