@@ -146,6 +146,54 @@ theorem decoded_hash (decoded : ∀ r, c.env.sysvars.epochRewards = some r →
     simp [ByteArray.size_extract]; omega
   · cases hb
 
+open Cpi (exec) in
+/-- Any successful C invocation has a resolved callee, including the
+transaction after account pull and the exact compute budget handed
+to it. No placement or reachability hypotheses are needed here. -/
+theorem asks_of_handler {s' : VmState} {e' : InvokeCtx}
+    (h : c.handler sysInvoke s e = ⟨.ok (), s', e'⟩) :
+    ∃ i U u, c.Asks s e i U u := by
+  have run : ∃ mc, exec (Sys.invokeSigned .c (executeInstrN c.n c.env)
+      (s.getReg 1).toNat (s.getReg 2).toNat (s.getReg 3).toNat
+      (s.getReg 4).toNat (s.getReg 5).toNat)
+      { vm := s, ctx := e, memCfg := c.rp.program.memCfg } =
+        (.ok (), { vm := s', ctx := e', memCfg := mc }) := by
+    unfold Course.handler syscallHandler at h
+    have k : syscallByKey c.env.features false (UInt32.ofNat sysInvoke.toNat) = some "sol_invoke_signed_c" :=
+      Cpi.key_invoke_c _
+    rw [k] at h
+    dsimp only at h
+    rw [show Sys.byName? (executeInstrN c.n c.env) "sol_invoke_signed_c" =
+      some (Sys.invokeSigned .c (executeInstrN c.n c.env)) from rfl] at h
+    dsimp only at h
+    unfold Sys.invoke at h
+    dsimp only at h
+    rcases hr : (Sys.invokeSigned .c (executeInstrN c.n c.env)
+      (s.getReg 1).toNat (s.getReg 2).toNat (s.getReg 3).toNat
+      (s.getReg 4).toNat (s.getReg 5).toNat).run.run
+      { vm := s, ctx := e, memCfg := c.rp.program.memCfg } with ⟨x, t⟩
+    rw [hr] at h
+    cases x with
+    | error x => cases h
+    | ok x => cases h; exact ⟨t.memCfg, hr⟩
+  obtain ⟨mc, run⟩ := run
+  rw [Cpi.invokeSigned_run] at run
+  dsimp only at run
+  rcases hx : exec (Sys.invokeSignedCore .c (executeInstrN c.n c.env)
+      (s.getReg 1).toNat (s.getReg 2).toNat (s.getReg 3).toNat
+      (s.getReg 4).toNat (s.getReg 5).toNat)
+      (pulled { vm := s, ctx := e, memCfg := c.rp.program.memCfg }) with ⟨rr, x⟩
+  dsimp only [pulled] at hx
+  rw [hx] at run
+  obtain ⟨⟩ | ⟨⟨⟩⟩ := rr
+  · rename_i h; cases h <;> cases run
+  rw [Layout.core_eq, Layout.asked_leads] at hx
+  obtain ⟨⟨callee, cas⟩, t₂, h1, h2⟩ := Cpi.Kept.ok_bind hx
+  dsimp only at h2
+  rw [second_eq] at h2
+  obtain ⟨fl, t₃, h5, -⟩ := Cpi.Kept.ok_bind h2
+  exact ⟨callee, traced t₃.ctx.txn callee, t₃.vm.cu, cas, t₂, fl, t₃, h1, h5, rfl, rfl⟩
+
 theorem same_callee {i j : InstrInfo} {u v : Nat} {U V : TxnCtx}
     (x : c.Asks s e i U u) (y : c.Asks s e j V v) : i = j := by
   obtain ⟨_, _, _, _, h, _⟩ := x
@@ -177,6 +225,7 @@ theorem careful_of_headers (o : c.Older) (l : c.Clean) (decoded : ∀ r, c.env.s
     obtain ⟨lt, _, idx⟩ := back.asked.allowed.first a mem
     exact data s e cm _ lt (back.asked.allowed.writes a mem wa) x (by rw [idx]; exact hx)
 
+#assert_std_axioms asks_of_handler same_callee
 #assert_std_axioms header_of_input laid_create laid_token decoded_hash
 #assert_std_axioms header_difference distinct_of_headers laid_transfer laid_single careful_of_headers
 end SolanaLift.Ran
