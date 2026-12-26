@@ -1,3 +1,5 @@
+import Dsig.Tooth
+import Dsig.Tactics.StdAxioms
 import Dsig.Prelude.CollisionIn
 import PanZk.ZkTls.HkdfSha256Emit
 import PanZk.ZkTls.ByteClassEmit
@@ -971,12 +973,10 @@ theorem tooth_other_response_record_refused {P : Prims} {n : Nat} (c : Caveat P 
 
 /-! ### Without deferred release, a fabricated response is accepted
 
-The same check, in a world where the adversary held the key while the response was in flight
-(here: the one member is corrupt, so the threshold hypothesis `corrupt.length < t` fails; a
-single notary with client-held application keys is this world). The cipher authenticates a
-record under key `k` exactly when its nonce is `[k]`; `SHTS` is the secret itself, so there is no
-second preimage; signatures, hashes and proofs are perfect. The server sent nothing; an injected
-record is relayed, signed, proved and accepted, and none of the six events occurs. -/
+The sole relay is honest and signs the relayed message. It hands out its share too early.
+Withholding just that share restores every protocol condition and makes the same unsent
+record count as a ciphertext forgery. With early release the transcript passes without any
+of the six exceptional events. -/
 
 def fabRecord (ct : Bytes) : Record := { nonce := [7], aad := [], ct := ct, tag := [] }
 
@@ -1004,18 +1004,6 @@ abbrev fabPrims : Prims where
       && decide (π.2.getLast? = some 23)
   extract _ π := π
 
-def fabWorld : World fabPrims 1 where
-  threshold := 1
-  keys _ := ()
-  corrupt := [0]
-  hs := (7 : Nat)
-  helloHash := ()
-  handshakeHash := ()
-  signed _ _ := False
-  relayed _ _ := True
-  serverSent _ _ _ := False
-  earlyShares _ _ := [0]
-
 def fabCaveat : Caveat fabPrims 1 where
   threshold := 1
   keyHash _ := fabRecord []
@@ -1040,16 +1028,44 @@ def fabTranscript : Transcript fabPrims 1 where
   requestProof := ((7 : Nat), [23])
   responseProof := ((7 : Nat), [57, 23])
 
-theorem tooth_without_deferred_release_a_fabricated_response_is_accepted :
-    accepts fabCaveat fabTranscript = true ∧ ¬(fabWorld.corrupt.length < fabWorld.threshold) ∧
+def fabWorld : World fabPrims 1 where
+  threshold := 1
+  keys _ := ()
+  corrupt := []
+  hs := (7 : Nat)
+  helloHash := ()
+  handshakeHash := ()
+  signed _ m := m = fabTranscript.msg
+  relayed _ _ := True
+  serverSent _ _ _ := False
+  earlyShares _ _ := [0]
+
+/-- The control differs only in the timing of the relay's share. -/
+def deferredWorld : World fabPrims 1 := { fabWorld with earlyShares := fun _ _ => [] }
+
+#tooth tooth_without_deferred_release_a_fabricated_response_is_accepted :
+    fabCaveat.threshold = fabWorld.threshold ∧
+      (∀ i, fabCaveat.keyHash i = fabPrims.hashKey (fabWorld.keys i)) ∧
+      accepts fabCaveat fabTranscript = true ∧ fabWorld.corrupt.length < fabWorld.threshold ∧
+      Protocol deferredWorld ∧ CtxtForgery deferredWorld fabTranscript [57, 23] ∧
+      (∀ seq r, (fabWorld.earlyShares seq r).Nodup) ∧
+      ¬(∀ seq r, ∀ i ∈ fabWorld.earlyShares seq r, i ∈ fabWorld.corrupt) ∧
       ¬SigForgery fabWorld fabTranscript ∧ ¬KeyHashCollision fabWorld fabTranscript ∧
       ¬RecordCollision fabWorld fabTranscript ∧
       (∀ st π, ¬ProofForgery fabPrims st π) ∧ (∀ hs', ¬ShtsSecondPreimage fabWorld hs') ∧
       (∀ pt, ¬CtxtForgery fabWorld fabTranscript pt) ∧
       ¬∃ pt, fabWorld.serverSent fabTranscript.msg.responseSeq fabTranscript.response pt := by
-  refine ⟨rfl, by decide, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
-  · rintro ⟨s, _, hi, _, _⟩
-    exact hi (List.mem_singleton.mpr (Fin.ext (Nat.lt_one_iff.mp s.member.isLt)))
+  refine ⟨rfl, fun _ => rfl, rfl, by decide, ?_, ⟨trivial, by decide, rfl, id⟩,
+    fun _ _ => by simp [fabWorld],
+    fun h => List.not_mem_nil (h 0 fabTranscript.response 0 (List.mem_singleton.mpr rfl)), ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
+  · refine ⟨by decide, fun _ _ _ h => False.elim h, ?_, fun _ _ _ h => False.elim (List.not_mem_nil h),
+      fun _ _ => List.nodup_nil⟩
+    intro i m _ signed
+    change m = fabTranscript.msg at signed
+    subst m
+    exact ⟨rfl, rfl, rfl, fabTranscript.response, rfl, trivial⟩
+  · rintro ⟨s, _, _, _, notSigned⟩
+    exact notSigned rfl
   · rintro ⟨_, _, a, _, b, _, hne, _⟩
     exact hne rfl
   · rintro ⟨_, _, r, _, r', _, hne, h⟩
@@ -1069,6 +1085,9 @@ theorem tooth_without_deferred_release_a_fabricated_response_is_accepted :
     exact Nat.lt_irrefl _ hlt
   · rintro ⟨_, h⟩
     exact h
+
+#assert_std_axioms threshold_discharge_provenance
+  tooth_without_deferred_release_a_fabricated_response_is_accepted
 
 end PanZk.Bushel.ZkTlsProvenance.Threshold
 

@@ -1,4 +1,5 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
+import Dsig.Tooth
 import Solana.Root
 import PanZk.Zkvm.MarketRule
 import PanZk.Zkvm.MarketEvidence
@@ -10,7 +11,9 @@ import Dsig.Emit.MlDsa.Spec
 What `solana_squared::market_evidence` takes as zero-signer evidence across all three `MarketRule.Feed` arms:
 
 * **`Feed.solana`** at slot `t`: the image of the account in the change table of the last block up to `t` that wrote it, and that no
-  block from there to `t` did (`Root.Chain`, whose last bank hash a certificate finalizes).
+  later block through `t` rewrote the key. The receiver checks only post tables (`LastWritten`).
+  A pre-only removal invalidates `Left` but can leave that evidence intact, as
+  `tooth_closed_account_still_has_evidence` shows on shaped deltas.
 * **`Feed.evm`** at block `t`: a finalized execution state root for `(chain, t)` (directly or via an authenticated RLP header ancestry
   `EvmAncestry` from a finalized head), an RLP Merkle-Patricia path (`mptLookup`) in the state trie opening `account` to its
   `storageRoot` (or authenticated absence `0`), and an RLP Merkle-Patricia path in the account's storage trie opening `slot` to its
@@ -19,7 +22,7 @@ What `solana_squared::market_evidence` takes as zero-signer evidence across all 
 * **`Feed.ledger`** at slot `t`: a settled ledger state root for `(inst, t)` and a Merkle commitment opening (`Reading`) down `way` from
   `block` of the account record at `key`.
 
-* `left_unique`, `evmWord_unique`, `reading_unique`: at one slot or block of one chain each feed opens one way, or an explicit
+* `lastWritten_unique`, `evmWord_unique`, `reading_unique`: at one slot or block of one chain each feed opens one way, or an explicit
   BLAKE3, Keccak-256, or Sponge64 (`Comp`) collision is at hand.
 * `evidence_unique` & `accounts_agree`: two receivers following the same finalized multi-chain history never come to two numbers on
   any rule over `.solana`, `.evm`, and `.ledger` feeds, or an explicit hash collision is exhibited.
@@ -43,10 +46,41 @@ abbrev History := List (Nat × Block)
 /-- The block leaves the account at `a` with the record `r`. -/
 def Wrote (b : Block) (a : Bytes) (r : Root) : Prop := r ∈ b.delta.post ∧ r.key = a
 
-/-- The record at `a` as slot `t` was left: of the last block up to `t` that wrote one. -/
+/-- A delta can remove a record without putting a replacement in its post table. -/
+def Touched (b : Block) (a : Bytes) : Prop :=
+  a ∈ b.delta.pre.map Root.key ∨ a ∈ b.delta.post.map Root.key
+
+theorem Wrote.touched {b : Block} {a : Bytes} {r : Root} (w : Wrote b a r) : Touched b a :=
+  .inr (List.mem_map.2 ⟨r, w.1, w.2⟩)
+
+/-- The last delta touching the address through slot `t` must have written this record. -/
 def Left (h : History) (t : Nat) (a : Bytes) (r : Root) : Prop :=
   ∃ (i s : Nat) (b : Block), h[i]? = some (s, b) ∧ s ≤ t ∧ Wrote b a r ∧
-    ∀ (j s' : Nat) (b' : Block), i < j → h[j]? = some (s', b') → s' ≤ t → ∀ r', ¬ Wrote b' a r'
+    ∀ (j s' : Nat) (b' : Block), i < j → h[j]? = some (s', b') → s' ≤ t → ¬ Touched b' a
+
+/-- The receiver opens the changed live addresses in each later post table.
+A pre-only removal does not appear among those addresses. -/
+def LastWritten (h : History) (t : Nat) (a : Bytes) (r : Root) : Prop :=
+  ∃ (i s : Nat) (b : Block), h[i]? = some (s, b) ∧ s ≤ t ∧ Wrote b a r ∧
+    ∀ (j s' : Nat) (b' : Block), i < j → h[j]? = some (s', b') → s' ≤ t →
+      a ∉ b'.delta.post.map Root.key
+
+theorem Left.lastWritten {h : History} {t : Nat} {a : Bytes} {r : Root}
+    (l : Left h t a r) : LastWritten h t a r := by
+  obtain ⟨i, s, b, hi, hs, w, silent⟩ := l
+  exact ⟨i, s, b, hi, hs, w, fun j s' b' lt hj ht key => silent j s' b' lt hj ht (.inr key)⟩
+
+/-- Evidence for the last write establishes the live record when subsequent
+pre-table occurrences of the key through the sample also have a post entry. -/
+theorem LastWritten.left_of_no_close {h : History} {t : Nat} {a : Bytes} {r : Root}
+    (l : LastWritten h t a r)
+    (persist : ∀ (i s : Nat) (b : Block) (j u : Nat) (c : Block), h[i]? = some (s, b) → s ≤ t → Wrote b a r →
+      i < j → h[j]? = some (u, c) → u ≤ t →
+      a ∈ c.delta.pre.map Root.key → a ∈ c.delta.post.map Root.key) : Left h t a r := by
+  obtain ⟨i, s, b, hi, hs, w, silent⟩ := l
+  refine ⟨i, s, b, hi, hs, w, ?_⟩
+  intro j u c lt hj hu hit
+  exact silent j u c lt hj hu (hit.elim (persist i s b j u c hi hs w lt hj hu) id)
 
 /-- One record has one key in a table. -/
 theorem wrote_unique {b : Block} (sh : Shape b.delta) {a : Bytes} {r r' : Root} (h : Wrote b a r) (h' : Wrote b a r') : r = r' := by
@@ -69,15 +103,19 @@ theorem wrote_unique {b : Block} (sh : Shape b.delta) {a : Bytes} {r r' : Root} 
       · exact ih p n n'
   exact key sh.2.1 h.1 h'.1
 
-/-- **One slot left the account one way.** -/
-theorem left_record_unique {h : History} (sh : ∀ e ∈ h, Shape e.2.delta) {t : Nat} {a : Bytes} {r r' : Root} (l : Left h t a r) (l' : Left h t a r') : r = r' := by
+/-- A single latest post record determines what the receiver reads. -/
+theorem lastWritten_record_unique {h : History} (sh : ∀ e ∈ h, Shape e.2.delta) {t : Nat} {a : Bytes} {r r' : Root} (l : LastWritten h t a r) (l' : LastWritten h t a r') : r = r' := by
   obtain ⟨i, s, b, hi, hs, w, no⟩ := l
   obtain ⟨i', s', b', hi', hs', w', no'⟩ := l'
   rcases Nat.lt_trichotomy i i' with lt | rfl | lt
-  · exact absurd w' (no i' s' b' lt hi' hs' r')
+  · exact False.elim (no i' s' b' lt hi' hs' (List.mem_map.2 ⟨r', w'.1, w'.2⟩))
   · obtain ⟨rfl, rfl⟩ := Prod.mk.inj (Option.some.inj (hi.symm.trans hi'))
     exact wrote_unique (sh _ (List.mem_of_getElem? hi)) w w'
-  · exact absurd w (no' i s b lt hi hs r)
+  · exact False.elim (no' i s b lt hi hs (List.mem_map.2 ⟨r, w.1, w.2⟩))
+
+/-- **One slot left the account one way.** -/
+theorem left_record_unique {h : History} (sh : ∀ e ∈ h, Shape e.2.delta) {t : Nat} {a : Bytes} {r r' : Root} (l : Left h t a r) (l' : Left h t a r') : r = r' :=
+  lastWritten_record_unique sh l.lastWritten l'.lastWritten
 
 /-- What was hashed for an image was hashed twice to one end with another. -/
 def Collides (img img' : Bytes) : Prop := Dsig.CollisionIn compChain (rootOutputInputs img ++ rootOutputInputs img')
@@ -86,6 +124,22 @@ def Collides (img img' : Bytes) : Prop := Dsig.CollisionIn compChain (rootOutput
 def Apart (I : Bytes → Prop) : Prop := ∀ x y, I x → I y → ¬ Collides x y
 
 theorem apart_empty : Apart (fun _ => False) := fun _ _ h => h.elim
+
+/-- **And with one image**, or the hashes made of two of them collide. -/
+theorem lastWritten_unique {h : History} (sh : ∀ e ∈ h, Shape e.2.delta) {t : Nat} {a img img' : Bytes} (hl : img.length < 2 ^ 64) (hl' : img'.length < 2 ^ 64)
+    (l : LastWritten h t a (rootOf img)) (l' : LastWritten h t a (rootOf img')) : img = img' ∨ Collides img img' :=
+  PanZk.Solana.Blake3.rootOutput_binds hl hl' (congrArg Root.out (lastWritten_record_unique sh l l'))
+
+/-- **Appending later slots preserves the receiver’s reading at `t`.** -/
+theorem lastWritten_extends {h more : History} {t : Nat} (later : ∀ e ∈ more, t < e.1) {a : Bytes} {r : Root} (l : LastWritten h t a r) : LastWritten (h ++ more) t a r := by
+  obtain ⟨i, s, b, hi, hs, w, no⟩ := l
+  have lt : i < h.length := (List.getElem?_eq_some_iff.1 hi).1
+  refine ⟨i, s, b, by rw [List.getElem?_append_left lt]; exact hi, hs, w, fun j s' b' hj e hs' => ?_⟩
+  by_cases in_ : j < h.length
+  · rw [List.getElem?_append_left in_] at e; exact no j s' b' hj e hs'
+  · rw [List.getElem?_append_right (by omega)] at e
+    have : t < s' := later _ (List.mem_of_getElem? e)
+    omega
 
 /-- **And with one image**, or the hashes made of two of them collide. -/
 theorem left_unique {h : History} (sh : ∀ e ∈ h, Shape e.2.delta) {t : Nat} {a img img' : Bytes} (hl : img.length < 2 ^ 64) (hl' : img'.length < 2 ^ 64)
@@ -105,12 +159,53 @@ theorem left_extends {h more : History} {t : Nat} (later : ∀ e ∈ more, t < e
 
 /-- **What shows it**: a block that wrote the record, and that the address is no key of any table after it up to `t`. -/
 theorem silence_after {h : History} {t i s : Nat} {b : Block} {a : Bytes} {r : Root} (hi : h[i]? = some (s, b)) (hs : s ≤ t) (w : Wrote b a r)
-    (silent : ∀ j s' b', i < j → h[j]? = some (s', b') → s' ≤ t → a ∉ b'.delta.post.map Root.key) : Left h t a r :=
-  ⟨i, s, b, hi, hs, w, fun j s' b' lt e le r' w' => silent j s' b' lt e le (List.mem_map.2 ⟨r', w'.1, w'.2⟩)⟩
+    (silent : ∀ j s' b', i < j → h[j]? = some (s', b') → s' ≤ t → ¬ Touched b' a) : Left h t a r :=
+  ⟨i, s, b, hi, hs, w, silent⟩
 
-/-- A block that takes an account's record away and puts none there says nothing of what it is left with. -/
-theorem closing_leaves_no_record {b : Block} {a : Bytes} (closed : a ∉ b.delta.post.map Root.key) : ∀ r, ¬ Wrote b a r :=
-  fun r w => closed (List.mem_map.2 ⟨r, w.1, w.2⟩)
+/-- Removing the key without writing a replacement invalidates every earlier opening.
+The address stays empty until a later write, even if intervening blocks omit the key. -/
+theorem closing_leaves_no_record {h : History} {t i s : Nat} {b : Block} {a : Bytes}
+    (atClose : h[i]? = some (s, b)) (bySlot : s ≤ t)
+    (removed : a ∈ b.delta.pre.map Root.key) (closed : a ∉ b.delta.post.map Root.key)
+    (noReopen : ∀ j s' b', i < j → h[j]? = some (s', b') → s' ≤ t → a ∉ b'.delta.post.map Root.key) :
+    ∀ r, ¬ Left h t a r := by
+  rintro r ⟨j, s', b', hj, hs, w, last⟩
+  rcases Nat.lt_trichotomy j i with lt | rfl | lt
+  · exact last i s b lt atClose bySlot (.inl removed)
+  · obtain ⟨rfl, rfl⟩ := Prod.mk.inj (Option.some.inj (hj.symm.trans atClose))
+    exact closed (List.mem_map.2 ⟨r, w.1, w.2⟩)
+  · exact noReopen j s' b' lt hj hs (List.mem_map.2 ⟨r, w.1, w.2⟩)
+
+/-- With identical empty post tables, omission leaves the old opening valid and removal
+invalidates it. Recreating the account makes a new opening possible. -/
+#tooth tooth_closure_is_not_silence :
+    ∀ r : Root,
+      let put : Block := ⟨0, [], ⟨[r], []⟩⟩
+      let skip : Block := ⟨0, [], ⟨[], []⟩⟩
+      let dropKey : Block := ⟨0, [], ⟨[], [r]⟩⟩
+      Left [(1, put), (2, skip)] 2 r.key r ∧
+      (∀ old, ¬ Left [(1, put), (2, dropKey)] 2 r.key old) ∧
+      Left [(1, put), (2, dropKey), (3, put)] 3 r.key r := by
+  intro r put skip dropKey
+  have wrote : Wrote put r.key r := ⟨List.mem_singleton.mpr rfl, rfl⟩
+  refine ⟨silence_after (i := 0) (s := 1) rfl (by decide) wrote ?_,
+    closing_leaves_no_record (i := 1) (s := 2) (b := dropKey) rfl (by decide)
+      (List.mem_singleton.mpr rfl) (by simp [dropKey]) ?_,
+    silence_after (i := 2) (s := 3) rfl (by decide) wrote ?_⟩
+  · intro j s b lt hj _
+    have bound := (List.getElem?_eq_some_iff.1 hj).1
+    simp only [List.length_cons, List.length_nil] at bound
+    have : j = 1 := by omega
+    subst j
+    change some (2, skip) = some (s, b) at hj
+    obtain ⟨_, hb⟩ := Prod.mk.inj (Option.some.inj hj)
+    subst b
+    simp [Touched, skip]
+  all_goals
+    intro j s b lt hj _
+    have bound := (List.getElem?_eq_some_iff.1 hj).1
+    simp only [List.length_cons, List.length_nil] at bound
+    omega
 
 /-! ## Ethereum Keccak-256, Canonical RLP, Header Ancestry, and Merkle-Patricia State & Storage Walks -/
 
@@ -537,7 +632,7 @@ structure Followed where
 def Evidence (I N : Bytes → Prop) (F : Followed) : Feed → Nat → Nat → Prop
   | .solana chain address offset, t, n =>
       ∃ a img, t ≤ F.solanaTip chain ∧ le a = address ∧ a.length = 32 ∧ I img ∧ img.length < 2 ^ 64 ∧
-        Left (F.solana chain) t a (rootOf img) ∧ dataAt img offset = some n
+        LastWritten (F.solana chain) t a (rootOf img) ∧ dataAt img offset = some n
   | .evm chain account slot, t, n =>
       ∃ root ap sp, F.evm chain t = some root ∧ (∀ x ∈ ap, N x) ∧ (∀ x ∈ sp, N x) ∧
         evmStorageWord root account slot ap sp = some n
@@ -564,7 +659,7 @@ theorem evidence_unique {I N : Bytes → Prop} {F : Followed}
     ∀ (f : Feed) (t x y : Nat), Evidence I N F f t x → Evidence I N F f t y → x = y
   | .solana c _ _, _, _, _, ⟨a, img, _, ha, la, hi, hl, l, d⟩, ⟨a', img', _, ha', la', hi', hl', l', d'⟩ => by
     obtain rfl := le_inj (la.trans la'.symm) (ha.trans ha'.symm)
-    rcases left_unique (sh c) hl hl' l l' with rfl | col
+    rcases lastWritten_unique (sh c) hl hl' l l' with rfl | col
     · exact Option.some.inj (d.symm.trans d')
     · exact absurd col (apartSol _ _ hi hi')
   | .evm _ _ _, _, _, _, ⟨_, _, _, hr, ha, hs, h⟩, ⟨_, _, _, hr', ha', hs', h'⟩ => by
@@ -647,6 +742,38 @@ theorem ancestry_accounts_agree {I N : Bytes → Prop} {F : Followed} {heads : N
 /-- Where the first word of an image's data is: after its lamports. -/
 theorem data_example : dataAt ([9, 0, 0, 0, 0, 0, 0, 0] ++ (7 :: List.replicate 31 0) ++ List.replicate 65 1) 0 = some 7 ∧
     dataAt ([9, 0, 0, 0, 0, 0, 0, 0] ++ (7 :: List.replicate 31 0) ++ List.replicate 65 1) 1 = none := by decide
+
+/-- The market receiver can still read seven after closure. A live-state
+opening fails at the same slot, even though both deltas are well shaped. -/
+#tooth tooth_closed_account_still_has_evidence :
+    ∀ (H : Comp) (Q : Asked),
+      let img : Bytes := [9, 0, 0, 0, 0, 0, 0, 0] ++ (7 :: List.replicate 31 0) ++ List.replicate 65 1
+      let r := rootOf img
+      let put : Block := ⟨0, [], ⟨[r], []⟩⟩
+      let dropKey : Block := ⟨0, [], ⟨[], [r]⟩⟩
+      let h : History := [(1, put), (2, dropKey)]
+      let F : Followed := ⟨fun _ => h, fun _ => 2, fun _ _ => none, fun _ _ => none, H, Q⟩
+      (∀ e ∈ h, Shape e.2.delta) ∧
+      Evidence (fun x => x = img) (fun _ => False) F (.solana 0 (le r.key) 0) 2 7 ∧
+      (∀ old, ¬ Left h 2 r.key old) := by
+  intro H Q img r put dropKey h F
+  have size : 32 ≤ img.length ∧ img.length < 2 ^ 64 := by decide
+  have bound : ∃ t, Solana.Root.Bound r t := ⟨_, Solana.Root.bound_rootOf img size⟩
+  have last : LastWritten h 2 r.key r := by
+    refine ⟨0, 1, put, rfl, by decide, ⟨List.mem_singleton.mpr rfl, rfl⟩, ?_⟩
+    intro j s b lt hj _
+    have len := (List.getElem?_eq_some_iff.mp hj).1
+    simp only [h, List.length_cons, List.length_nil] at len
+    have : j = 1 := by omega
+    subst j
+    change some (2, dropKey) = some (s, b) at hj
+    obtain ⟨_, hb⟩ := Prod.mk.inj (Option.some.inj hj)
+    subst b
+    simp [dropKey]
+  refine ⟨?_, ⟨r.key, img, Nat.le_refl 2, rfl, ?_, rfl, size.2, last, data_example.1⟩,
+    (tooth_closure_is_not_silence r).2.1⟩
+  · simp [h, put, dropKey, Shape, bound]
+  · decide
 
 /-- Canonical RLP 17-item empty branch node (`0xd1` followed by seventeen empty byte strings `0x80`). -/
 theorem mptNibbles_length (key : Bytes) : (mptNibbles key).length = 2 * key.length := by
@@ -754,7 +881,9 @@ theorem evm_ancestryEvidence_example (I : Bytes → Prop) (F : Followed) (chain 
   exact ⟨evmKeccak raw, [raw], evmKeccak singleLeafTrieNode, [singleLeafTrieNode], [], rfl, fun x hx => .inl (List.mem_singleton.1 hx),
     .here rfl hdec rfl rfl, fun x hx => .inr (List.mem_singleton.1 hx), fun x hx => absurd hx List.not_mem_nil, (evmStorage_absent_example account slot).1⟩
 
-#assert_std_axioms wrote_unique left_record_unique apart_empty left_unique left_extends silence_after closing_leaves_no_record
+#assert_std_axioms Left.lastWritten LastWritten.left_of_no_close lastWritten_record_unique
+  lastWritten_unique lastWritten_extends tooth_closed_account_still_has_evidence
+  Wrote.touched tooth_closure_is_not_silence wrote_unique left_record_unique apart_empty left_unique left_extends silence_after closing_leaves_no_record
   evmKeccak_known evmApart_empty evmAncestry_tight evmAncestry_unique mptBinds_empty mptLoad_unique mptWalk_unique mptLookup_binding mptLookup_unique
   evmBinds evmWord_unique le_inj evidence_unique accounts_agree ancestryEvidence_unique ancestry_accounts_agree
   data_example evmStorage_absent_example evm_evidence_example evm_ancestryEvidence_example evmAncestry_self_example evmAncestry_parent_example
