@@ -5,6 +5,9 @@
 use super::*;
 use panzk_zkvm::solana_squared::slot_encrypt::{L1EpochEnvelope, L1EpochSeatShare};
 
+use crate::anchor::{AnchorRoster, QAX_ANCHOR_KIND, SealWire, WitnessSeal};
+use dsig_agg::qax::{Kinds, Params};
+
 pub use vault::{ExitV3 as ExitLeaf, VAULT_V3_LEN as VAULT_LEN};
 use vault::{INBOX_V3_SEED as INBOX, OUTBOX_V3_SEED as OUTBOX, V3AccountMeta};
 const TOKEN_2022: Pubkey = Pubkey::from_str_const("TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb");
@@ -181,7 +184,112 @@ fn claim_for_record(
     Ok((accounts, vault::encode_claim_exit_v3(tree.batch_seq(), index as u64, x, &path)))
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// A complete table of QAx voters with the root that a vault holds for it.
+///
+/// The vault's committee root is one of two commitments, and a committee is made for one of them:
+/// * [`QAxCommittee::direct`]: the vault holds the table's own commitment, the hash of the ordered keys and raw
+///   stakes that a certificate's statement names. The hash alone ties the table to the vault.
+/// * [`VaultClient::staked_qax_committee`]: the vault holds the head of the stake pool's `SSQROSTR` chain, a hash
+///   of every bond, unbond and conviction so far, which does not open to a table. The table is tied to that head
+///   by reading the pool and every staker record of it on L1 while the head stands. Keep the value for the epoch:
+///   the next bond moves the pool's head, and the table of the old one can no longer be read.
+///
+/// The two are hashes under different tags, so a root of one kind is never taken for the other.
+pub struct QAxCommittee {
+    roster: AnchorRoster,
+    params: Params,
+    kinds: Kinds,
+    root: Address,
+}
+
+/// More than two thirds of a committee's raw stake sealed one batch's inputs. Only [`QAxCommittee::certify`]
+/// makes one, after it has checked the certificate, so a statement that names a committee or hands over to the
+/// next is made from nothing else.
+#[derive(Clone, Debug)]
+pub struct Certified {
+    root: Address,
+    vault: Address,
+    seal: finality::AnchorSeal,
+    rotation: Option<Rotation>,
+}
+
+impl Certified {
+    /// The committee root that the vault must hold.
+    pub fn root(&self) -> Address {
+        self.root
+    }
+
+    pub fn seal(&self) -> &finality::AnchorSeal {
+        &self.seal
+    }
+
+    /// The successor that the sealed inputs name, if the batch closes an epoch.
+    pub fn rotation(&self) -> Option<Rotation> {
+        self.rotation
+    }
+}
+
+impl QAxCommittee {
+    /// The committee of a vault that holds the table's own commitment.
+    /// The epoch's signature parameters must come from the verifier, not the wire.
+    pub fn direct(roster: AnchorRoster, params: Params, kinds: Kinds) -> Result<Self, String> {
+        if !roster.uses_qax() || roster.others != 0 || kinds.is_zero_bit(u64::from(QAX_ANCHOR_KIND)) {
+            return Err("expected a complete large roster with payload-signing QAx keys".into());
+        }
+        let mut voters = std::collections::BTreeSet::new();
+        let mut keys = std::collections::BTreeSet::new();
+        let mut total = 0u64;
+        for (i, seat) in roster.seats.iter().enumerate() {
+            let key = seat.qax_key.as_deref().ok_or("missing QAx epoch key")?;
+            if usize::from(seat.seat) != i
+                || seat.stake == 0
+                || !voters.insert(seat.voter_ed25519)
+                || Some(key.len()) != params.n.checked_mul(2)
+                || !keys.insert(key)
+            {
+                return Err("invalid or duplicate QAx seat, voter or key, or a seat without stake".into());
+            }
+            // The quorum is measured against a sum that cannot wrap or saturate.
+            total = total.checked_add(seat.stake).ok_or("QAx stake overflow")?;
+        }
+        let root = roster.roster_or_qax_root();
+        if total == 0 || root == [0; 32] {
+            return Err("empty QAx committee".into());
+        }
+        Ok(Self { root, roster, params, kinds })
+    }
+
+    pub fn root(&self) -> Address {
+        self.root
+    }
+
+    pub fn roster(&self) -> &AnchorRoster {
+        &self.roster
+    }
+
+    fn verify(&self, wire: &SealWire, seal: &finality::AnchorSeal) -> Result<(), String> {
+        let witness = wire.to_witness_seal(&self.roster)?;
+        match &witness {
+            WitnessSeal::QAx { stmt, .. } if stmt.params == self.params && stmt.kinds == self.kinds && (stmt.num, stmt.den) == (2, 3) => {}
+            _ => return Err("expected a QAx certificate with the epoch's parameters".into()),
+        }
+        witness.verify(seal, &self.roster).map_err(|e| e.to_string())
+    }
+
+    /// Check the certificate on the seal of batch `seq` of `vault` with exactly these inputs. The successor,
+    /// if any, is read from the same bytes that the quorum sealed.
+    pub fn certify(&self, wire: &SealWire, vault: &Address, seq: u64, inputs: &[u8]) -> Result<Certified, String> {
+        let public = crate::book::PublicPart::from_bytes(inputs)?;
+        if public.inputs() != inputs {
+            return Err("not the inputs that a quorum seals".into());
+        }
+        let seal = crate::anchor::batch_seal(vault, seq, inputs)?;
+        self.verify(wire, &seal)?;
+        Ok(Certified { root: self.root, vault: *vault, seal, rotation: public.rotation })
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Rotation {
     pub committee: Address,
     pub epoch_key_hash: Address,
@@ -254,8 +362,19 @@ impl Head {
         consumed_to: u64,
         consumed_chain: Address,
         next_slot: Option<u64>,
-        rotation: Option<Rotation>,
+        certified: Option<&Certified>,
     ) -> Result<Frame, String> {
+        // Without a certificate the statement hands over to nobody. With one it names the committee
+        // that signed, also past the force window, and that must be the vault's for this very batch.
+        let rotation = certified.and_then(Certified::rotation);
+        if let Some(c) = certified {
+            if c.root == [0; 32] || c.root != self.committee || c.seal.log_seq != self.batch || c.vault != vault {
+                return Err("the certificate is of another committee, vault or batch".into());
+            }
+        }
+        if rotation.is_some_and(|r| self.epoch == u64::MAX || r.committee == [0; 32]) {
+            return Err("invalid committee or exhausted vault epoch".into());
+        }
         if self.lag == 0
             || self.state == post
             || (consumed_to == self.consumed && consumed_chain != [0; 32])
@@ -281,7 +400,7 @@ impl Head {
                 exits_merkle_root: root(&vault, exits)?,
                 exits_count: exits.len() as u32,
                 exits_sol_total: exits_sol,
-                proved_committee_root: if self.can_self_propose() && consumed_to > self.consumed { [0; 32] } else { self.committee },
+                proved_committee_root: if certified.is_none() && self.can_self_propose() && consumed_to > self.consumed { [0; 32] } else { self.committee },
                 consumed_to,
                 consumed_inbox_chain: consumed_chain,
                 l1_ref_slot: self.reference(next_slot)?,
@@ -532,8 +651,14 @@ impl<R: L1Rpc> VaultClient<R> {
 
     /// Choose the prefix once. Later arrivals may require another account at
     /// submission, but must never change what the proof says.
-    pub fn settlement_frame(&self, post: Address, exits: &[ExitLeaf], to: u64, rotation: Option<Rotation>) -> Result<Frame, String> {
-        let h = self.head()?;
+    pub fn settlement_frame(&self, post: Address, exits: &[ExitLeaf], to: u64, certified: Option<&Certified>) -> Result<Frame, String> {
+        self.frame_at(&self.head()?, post, exits, to, certified)
+    }
+
+    pub(crate) fn frame_at(&self, h: &Head, post: Address, exits: &[ExitLeaf], to: u64, certified: Option<&Certified>) -> Result<Frame, String> {
+        if !(h.consumed..=h.total).contains(&to) {
+            return Err("invalid settlement prefix".into());
+        }
         let chain = if to == h.consumed {
             [0; 32]
         } else if to == h.total {
@@ -542,7 +667,7 @@ impl<R: L1Rpc> VaultClient<R> {
             self.inbox_record(to - 1)?.chain
         };
         let next = if to < h.total { Some(self.inbox_record(to)?.posted_slot) } else { None };
-        h.frame(self.vault_address, post, exits, to, chain, next, rotation)
+        h.frame(self.vault_address, post, exits, to, chain, next, certified)
     }
 
     fn receipt(&self, at: Address, escape: bool, head: &Head) -> Result<Vec<u8>, String> {
@@ -582,6 +707,7 @@ impl<R: L1Rpc> VaultClient<R> {
             || !(h.consumed..=h.total).contains(&to)
             || !(h.last_ref..=h.slot).contains(&f.l1_ref_slot)
             || to == h.consumed && f.consumed_inbox_chain != [0; 32]
+            || frame.rotation.is_some_and(|r| h.epoch == u64::MAX || r.committee == [0; 32] || f.proved_committee_root == [0; 32])
             || f.next_committee_or_enc_update != frame.rotation.map_or([0; 32], |r| r.commitment())
             || f.exits_count > 2048
             || f.exits_sol_total > h.reserve
@@ -808,6 +934,43 @@ impl<R: L1Rpc> VaultClient<R> {
 }
 
 impl<R: L1Rpc> VaultClient<R> {
+    /// The committee of a vault that holds the stake pool's `SSQROSTR` head. That head is a chain over every
+    /// bond, unbond and conviction, and `stake.so` moves it whenever a voter's key or bonded stake changes. So
+    /// the pool read alike before and after one scan of its staker records is one state of the table. Each
+    /// seat must be a staker that is not convicted, with the same key and the same bonded stake, and each such
+    /// staker with a bond must be a seat: the certificate's denominator is then the pool's whole active stake.
+    pub fn staked_qax_committee(&self, roster: AnchorRoster, params: Params, kinds: Kinds) -> Result<QAxCommittee, String> {
+        let mut committee = QAxCommittee::direct(roster, params, kinds)?;
+        let pool = self.stake_pool()?;
+        let program = self.settings()?.programs.stake;
+        let snapshot = || -> Result<vault::StakePoolV3, String> {
+            self.account(&pool)?
+                .filter(|a| a.owner == program)
+                .and_then(|a| vault::StakePoolV3::from_bytes(&a.data))
+                .filter(|p| p.vault == self.vault_address && p.mint == self.mint.to_bytes())
+                .ok_or_else(|| "invalid QAx stake pool".into())
+        };
+        let before = snapshot()?;
+        let records: BTreeMap<_, _> = self.clean_stakers()?.into_iter().map(|s| (s.key, s)).collect();
+        if before != snapshot()? || before.committee_root == [0; 32] {
+            return Err("the stake pool moved while it was read, or has no bond".into());
+        }
+        let seats = &committee.roster.seats;
+        for seat in seats {
+            let record = records.get(&seat.voter_ed25519).ok_or("unbonded QAx voter")?;
+            if record.convicted || record.bonded != seat.stake || seat.qax_key.as_deref() != Some(ledger_run::bytes(&record.vrf).as_slice()) {
+                return Err("QAx key or stake differs from the voter's bond".into());
+            }
+        }
+        // Voters are distinct, so the seats are as many records. Any other bonded record is a voter left out.
+        let bonded = records.values().filter(|r| !r.convicted && r.bonded != 0).count();
+        if bonded != seats.len() || before.total_active_stake != committee.roster.active_stake() {
+            return Err("the QAx table leaves out bonded stake".into());
+        }
+        committee.root = before.committee_root;
+        Ok(committee)
+    }
+
     fn stake_pool(&self) -> Result<Pubkey, String> {
         Ok(self.settings()?.programs.pool(&self.vault_address, self.mint.as_array()))
     }
@@ -1164,6 +1327,14 @@ impl<R: L1Rpc> VaultClient<R> {
         last.map_or(Ok(0), Err)
     }
 
+    /// Settle a batch that the committee certified, by a receipt that an external prover left for its
+    /// statement. The receipt carries only the commitment of a handover: the two successors are read from
+    /// the inputs that the quorum sealed.
+    pub fn settle_certified(&self, batch: &crate::book::Assembled, committee: &QAxCommittee, wire: &SealWire) -> Result<u64, String> {
+        let certified = batch.certified(committee, wire)?;
+        self.settle_prepared(&batch.root_public_frame(self, Some(&certified))?)
+    }
+
     /// A proof may have been checked by another node. Submit its exact slot,
     /// after matching every other public word against our batch.
     pub(super) fn settle_prepared(&self, frame: &Frame) -> Result<u64, String> {
@@ -1177,7 +1348,7 @@ impl<R: L1Rpc> VaultClient<R> {
             }
             let mut expected = *frame;
             expected.statement.l1_ref_slot = u64_at(d, 384)?;
-            if d[312..344] == head.committee {
+            if expected.statement.proved_committee_root == [0; 32] && d[312..344] == head.committee {
                 expected.statement.proved_committee_root = head.committee;
             }
             if d[136..392] == expected.bytes() && (head.last_ref..=frame.statement.l1_ref_slot).contains(&expected.statement.l1_ref_slot) {
@@ -1271,6 +1442,24 @@ mod tests {
         assert_eq!(frame(late, 8, Some(33)).unwrap().statement.proved_committee_root, [0; 32]);
         assert_eq!(frame(late, 7, Some(33)).unwrap().statement.proved_committee_root, h.committee);
         assert_eq!(frame(late, 9, None).unwrap().statement.l1_ref_slot, 56);
+        let seal = |seq| finality::AnchorSeal { vault: [1; 32], log_seq: seq, inputs_root: [8; 32], zoda_da_root: [9; 32] };
+        let certified = |root, seq, committee| Certified { root, vault: [3; 32], seal: seal(seq), rotation: Some(Rotation { committee, epoch_key_hash: [7; 32] }) };
+        let rotate = |head: Head, c: &Certified| head.frame([3; 32], [4; 32], &[], 9, head.tip, None, Some(c));
+        // Past the force window a certified batch still names its committee, and commits to both successors.
+        let handed = rotate(late, &certified(late.committee, late.batch, [4; 32])).unwrap();
+        assert_eq!(handed.statement.proved_committee_root, late.committee);
+        assert_eq!(handed.rotation, Some(Rotation { committee: [4; 32], epoch_key_hash: [7; 32] }));
+        assert_eq!(handed.statement.next_committee_or_enc_update, vault::rotation_update_hash_v3(&HostKeccak256, &[4; 32], &[7; 32]));
+        assert!(rotate(late, &certified(late.committee, late.batch, [0; 32])).is_err());
+        assert!(rotate(Head { epoch: u64::MAX, ..late }, &certified(late.committee, late.batch, [4; 32])).is_err());
+        // A certificate of another committee, another batch or another vault makes no statement.
+        assert!(rotate(late, &certified([6; 32], late.batch, [4; 32])).is_err());
+        assert!(rotate(late, &certified(late.committee, late.batch + 1, [4; 32])).is_err());
+        assert!(late.frame([5; 32], [4; 32], &[], 9, late.tip, None, Some(&certified(late.committee, late.batch, [4; 32]))).is_err());
+        assert!(rotate(Head { committee: [0; 32], ..late }, &certified([0; 32], late.batch, [4; 32])).is_err());
+        // Without one nothing hands over, whatever the vault's clock says.
+        assert_eq!(frame(late, 9, None).unwrap().rotation, None);
+        assert_eq!(frame(late, 9, None).unwrap().statement.next_committee_or_enc_update, [0; 32]);
         // Equal windows must leave a chance to make progress until a reclaim freezes the vault.
         let expired = Head { wind: h.force, last_settle: h.last_inbox_progress_slot, ..late };
         assert!(expired.can_wind_out() && expired.can_self_propose());
@@ -1342,3 +1531,7 @@ mod tests {
 #[cfg(all(test, feature = "litesvm-backend"))]
 #[path = "l1_clean_tokens.rs"]
 mod token_entries;
+
+#[cfg(all(test, feature = "litesvm-backend"))]
+#[path = "l1_clean_qax_tests.rs"]
+mod qax_tests;

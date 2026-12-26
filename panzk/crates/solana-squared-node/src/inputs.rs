@@ -118,6 +118,7 @@ impl Inputs {
 
     pub(crate) fn read_public(env: &Env, tickets: Option<&Tickets>, seq: u64, bytes: &[u8]) -> Result<(Self, PublicPart), String> {
         let p = PublicPart::from_bytes(bytes)?;
+        p.check_rotation(&env.shares, seq)?;
         if p.inputs() != bytes {
             return Err("not a batch's inputs, or something of them is opened already".into());
         }

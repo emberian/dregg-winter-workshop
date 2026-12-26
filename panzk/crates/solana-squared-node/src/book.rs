@@ -1701,6 +1701,10 @@ pub struct PublicPart {
     pub items: Vec<PublicItem>,
     /// Prices of a byte, a bit and the margin, by which blind orders pay.
     pub prices: [u64; 3],
+    /// The committee root and epoch key hash that the vault holds from the next batch on, in the batch that closes an epoch.
+    /// They are part of the inputs, so the committee that hands over seals them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rotation: Option<crate::l1::clean::Rotation>,
     /// Members' keys of the epoch that comes, and of this one from who was late: [`encode_registration`](crate::wire::encode_registration) in hex.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub keys: Vec<String>,
@@ -1736,6 +1740,17 @@ pub struct PublicPart {
 }
 
 impl PublicPart {
+    /// A successor is named only in the last batch of an epoch. Asked before a seat seals inputs, when a batch is made of them and when its script runs again.
+    pub(crate) fn check_rotation(&self, shares: &Shares, seq: u64) -> Result<(), String> {
+        if let Some(next) = self.rotation {
+            let following = seq.checked_add(1).ok_or("batch number exhausted")?;
+            if next.committee == [0; 32] || shares.epoch_of(seq) == shares.epoch_of(following) {
+                return Err("a committee rotation requires an epoch-closing batch and a nonzero successor".into());
+            }
+        }
+        Ok(())
+    }
+
     pub fn to_bytes(&self) -> Vec<u8> {
         serde_json::to_vec(self).expect("a public part is JSON")
     }
@@ -4489,20 +4504,44 @@ impl Assembled {
         Ok(chain)
     }
 
+    /// Have `committee` check its certificate on this batch's own inputs: what a statement that names the
+    /// committee, or hands over to the next one, is made from.
+    pub fn certified(&self, committee: &crate::l1::clean::QAxCommittee, wire: &crate::anchor::SealWire) -> Result<crate::l1::clean::Certified, String> {
+        let inputs = PublicPart::from_bytes(&self.script.public)?.inputs();
+        committee.certify(wire, &self.header.instance, self.header.seq, &inputs)
+    }
+
     /// The public statement of a proof vault. The client reads the actual
     /// SSQINBOX prefix, independent of the ledger's internal deposit chain.
+    ///
+    /// A batch whose inputs name a successor committee has a statement only with the certificate of the
+    /// committee that hands over, checked on these inputs: the vault then installs both successors.
     pub fn root_public_frame<R: crate::l1::L1Rpc>(
         &self,
         l1: &crate::l1::VaultClient<R>,
-        rotation: Option<crate::l1::clean::Rotation>,
+        certified: Option<&crate::l1::clean::Certified>,
     ) -> Result<crate::l1::clean::Frame, String> {
         use crate::l1::clean::leaves;
         let h = &self.header;
         if h.instance != l1.vault_address {
             return Err("batch belongs to another vault".into());
         }
+        let public = PublicPart::from_bytes(&self.script.public)?;
         let post = *h.post_state.first_chunk::<32>().expect("state");
         let head = l1.head()?;
+        match certified {
+            None if public.rotation.is_some() => return Err("a batch that hands over needs the certificate of its committee".into()),
+            None => {}
+            Some(c) => {
+                if *c.seal() != batch_seal(&h.instance, h.seq, &public.inputs())? || c.rotation() != public.rotation {
+                    return Err("the certificate is of other inputs".into());
+                }
+                // The ledger's epoch and the vault's go together, or a late batch would hand over twice.
+                if h.epoch != head.epoch {
+                    return Err("batch does not belong to the current vault epoch".into());
+                }
+            }
+        }
         if self.inbox != head.consumed || self.inbox.checked_add(self.deposits.len() as u64) != Some(h.inbox) {
             return Err("batch does not consume the next inbox prefix".into());
         }
@@ -4511,7 +4550,7 @@ impl Assembled {
                 return Err(format!("entry {seq} differs from the posted inbox record"));
             }
         }
-        let f = l1.settlement_frame(post, &leaves(&self.exits)?, h.inbox, rotation)?;
+        let f = l1.frame_at(&head, post, &leaves(&self.exits)?, h.inbox, certified)?;
         if f.statement.pre_root != h.prev_state[..32] || f.statement.exits_sol_total != h.exits_total || f.batch != h.seq {
             return Err("batch does not follow the settled state".into());
         }
@@ -4593,6 +4632,7 @@ impl Run {
 }
 
 fn run(env: &mut Env, pre: &DeskState, public: &PublicPart, blind: &[Unsealed], prove: bool, replay: Option<&[Option<Vec<u8>>]>) -> Result<Run, String> {
+    public.check_rotation(&env.shares, pre.seq)?;
     // A node that cannot check a payment says so. If it left the payment out, it would make another batch than the others.
     if !env.is_told() && public.items.iter().any(|i| matches!(i.action, MempoolAction::TreasuryPay { .. })) && !env.lacks(&pre.admitted)?.is_empty() {
         return Err("a treasury pays under a circuit whose certificate this node lacks".into());

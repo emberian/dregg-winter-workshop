@@ -23,7 +23,7 @@ use solana_squared_node::cli::{GeneratedCluster, bootstrap_l1_with_verifier};
 use solana_squared_node::config::load_solana_keypair;
 use solana_squared_node::l1::{
     Evidence, InMemoryLiteSvmL1, L1Action, L1Rpc as _, associated_token_address,
-    clean::{ExitLeaf, Frame, Kind, Rotation},
+    clean::{ExitLeaf, Frame, Kind, QAxCommittee, Rotation},
 };
 use solana_squared_node::vault_program;
 
@@ -49,10 +49,10 @@ use solana_keypair::Keypair;
 use solana_signer::Signer as _;
 use solana_squared_node::anchor::{
     AnchorError, AnchorRoster, AnchorSeat, AnchorVote, DoubleSealEvidence, QAX_ANCHOR_KIND,
-    QAX_DEFAULT_GRIND_BOUND, SmoothWeightedSchedule, WitnessSeal, sign_anchor_ed25519_once,
-    sign_anchor_qax_once,
+    QAX_DEFAULT_GRIND_BOUND, SealWire, SeatQAxSigner, SmoothWeightedSchedule, WitnessSeal, batch_seal,
+    sign_anchor_ed25519_once, sign_anchor_qax_once,
 };
-use solana_squared_node::book::draft_runs_begun;
+use solana_squared_node::book::{PublicPart, draft_runs_begun};
 use solana_squared_node::cli::{KeygenOptions, generate_cluster_configs};
 use solana_squared_node::config::{L1ExecutionKind, RoleConfig, load_ed25519_signing_key};
 use solana_squared_node::l1::{L1Adapter as _, LiteSvmRpcServer};
@@ -876,7 +876,14 @@ fn confidential_flow_curve_ggm_s2_decider_settle_and_trampoline_exit() {
         ]
         .concat()
     };
-    let made = cluster(dir.path(), &pk, key.name);
+    let mut made = cluster(dir.path(), &pk, key.name);
+    // The vault's first committee: 28 seats of one stake each, held as the commitment of their table.
+    let qax_params = Params { epoch_slots: 1024, height: 4, ..qax::tiny() };
+    let qax_kinds = Kinds { zero_bit: 0 };
+    let qax_signers: Vec<_> = (0..28).map(|i| SeatQAxSigner::from_seed(qax_params, qax_kinds, i, &[0x91; 32])).collect();
+    let table = AnchorRoster::from_qax_stakes(qax_signers.iter().enumerate().map(|(i, s)| ([0xA0 + i as u8; 32], 1, s.pubkey.clone())));
+    let handing_over = QAxCommittee::direct(table, qax_params, qax_kinds).unwrap();
+    made.manifest.qax_roster_root_hex = hex::encode(handing_over.root());
     let m = &made.manifest;
     let l = open(&made);
     let vault = l.vault_address;
@@ -977,7 +984,28 @@ fn confidential_flow_curve_ggm_s2_decider_settle_and_trampoline_exit() {
         committee: [0x82; 32],
         epoch_key_hash: [0x83; 32],
     };
-    let frame = l.settlement_frame([0x71; 32], &exits, 3, Some(rotation)).unwrap();
+    // A statement hands over only by the certificate of the committee that the vault holds, on inputs that name the successor.
+    let inputs = PublicPart { slot: 1, prices: [1, 1, 1000], rotation: Some(rotation), ..PublicPart::default() }.inputs();
+    let seal = batch_seal(&vault, 0, &inputs).unwrap();
+    let sealed_by = |count: usize| {
+        let votes: Vec<_> = qax_signers
+            .iter()
+            .take(count)
+            .enumerate()
+            .map(|(i, s)| {
+                let (mut wal, records) = Wal::open(dir.path().join(format!("handover-{i}.wal"))).unwrap();
+                s.sign_once(&mut wal, &mut ReplayState::from_records(&records), i as u16, &seal).unwrap()
+            })
+            .collect();
+        WitnessSeal::assemble_auto(&seal, handing_over.roster(), Some((qax_params, qax_kinds)), &votes)
+    };
+    // 18 of 28 are less than two thirds, 19 more.
+    assert!(sealed_by(18).is_err());
+    let wire = SealWire::of(&sealed_by(19).unwrap()).unwrap();
+    let certified = handing_over.certify(&wire, &vault, 0, &inputs).unwrap();
+    assert_eq!((certified.root(), certified.rotation()), (init.committee, Some(rotation)));
+    let frame = l.settlement_frame([0x71; 32], &exits, 3, Some(&certified)).unwrap();
+    assert_eq!(frame.rotation, Some(rotation));
     assert_eq!(frame.statement.proved_committee_root, init.committee);
     assert_eq!(frame.statement.consumed_inbox_chain, r.chain);
     l.warp_slots(1).unwrap();
