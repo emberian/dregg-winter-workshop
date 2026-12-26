@@ -465,7 +465,8 @@ fn l1_actions(
     let mut waiting: VecDeque<L1Action> = VecDeque::new();
     while let Some(action) = waiting.pop_front().or_else(|| actions.recv().ok()) {
         let settled = settles(&action);
-        watch.begins(&name_of(&action));
+        let name = name_of(&action);
+        watch.begins(name);
         let did_it = client.execute_action(&action);
         watch.ends(&did_it);
         match did_it {
@@ -475,7 +476,7 @@ fn l1_actions(
                 }
             }
             Err(e) => {
-                eprintln!("[{}] L1 did not take {}: {e}", role.as_str(), name_of(&action));
+                eprintln!("[{}] L1 did not take {name}: {e}", role.as_str());
                 // While L1 does not answer it has refused nothing, and what it settled all the same is no refusal.
                 if let Some((first, last)) = settled
                     && client.observe_vault().is_ok_and(|v| v.seq <= first)
@@ -505,9 +506,33 @@ fn part_of(msg: &WireMsg) -> Option<String> {
     }
 }
 
-fn name_of(a: &L1Action) -> String {
-    let text = format!("{a:?}");
-    text.split(|c: char| !c.is_alphanumeric()).next().unwrap_or_default().to_string()
+fn name_of(a: &L1Action) -> &'static str {
+    match a {
+        L1Action::SettlePending => "SettlePending",
+        L1Action::SettleExternal { .. } => "SettleExternal",
+        L1Action::SettleReceipt { .. } => "SettleReceipt",
+        L1Action::EscapeFrozen { .. } => "EscapeFrozen",
+        L1Action::AnchorMicroBatch { .. } => "AnchorMicroBatch",
+        L1Action::Certify { .. } => "Certify",
+        L1Action::Remeasure => "Remeasure",
+        L1Action::SettleBatch { .. } => "SettleBatch",
+        L1Action::SettleTrustlessProof { .. } => "SettleTrustlessProof",
+        #[cfg(feature = "last-proof")]
+        L1Action::SettleLastProof { .. } => "SettleLastProof",
+        L1Action::SettleLedgerRun { .. } => "SettleLedgerRun",
+        L1Action::Tidy => "Tidy",
+        L1Action::ClaimExit { .. } => "ClaimExit",
+        L1Action::LandAccount { .. } => "LandAccount",
+        L1Action::FetchToken { .. } => "FetchToken",
+        L1Action::Slash { .. } => "Slash",
+        L1Action::WindOut => "WindOut",
+        L1Action::LandEscaped { .. } => "LandEscaped",
+        L1Action::ReclaimDeposit { .. } => "ReclaimDeposit",
+        L1Action::EscapeAccount { .. } => "EscapeAccount",
+        L1Action::EscapeUnmade { .. } => "EscapeUnmade",
+        L1Action::EscapeAccountBelow { .. } => "EscapeAccountBelow",
+        L1Action::HandoffCommittee { .. } => "HandoffCommittee",
+    }
 }
 
 // --- Messages to peers ---
