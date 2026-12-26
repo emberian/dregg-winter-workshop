@@ -1,6 +1,7 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
 import Dreggference.Evm.CallTreeAcc
 import Dreggference.Evm.SymTrace
+import Dreggference.Evm.SymWorld
 
 /-!
 # A traced path that succeeds, with its calls
@@ -99,12 +100,6 @@ def Runs (ctx : CallContext) (st : State) (need used : Nat) (out : Bytes) (st' :
     s.machine.gasLeft < 2 ^ 64 →
     ∃ e', Res.of (Frame.run ⟨0, ctx, s⟩) = .finished out e' ∧ e'.world.state = st' ∧
       e'.machine.gasLeft ≤ s.machine.gasLeft ∧ s.machine.gasLeft ≤ e'.machine.gasLeft + used
-
-theorem Res.of_finished {x : Except Fault Frame.Exit} {out : Bytes} {e : Frame.State} (h : Res.of x = .finished out e) :
-    ∃ s, x = .ok (.finished out s) ∧ strip s = e := by
-  rcases x with _ | (⟨o, s⟩ | ⟨o, s⟩ | ⟨r, s⟩) <;> simp only [Res.of, reduceCtorEq, Res.finished.injEq] at h
-  obtain ⟨rfl, rfl⟩ := h
-  exact ⟨s, rfl, rfl⟩
 
 /-- A child whose code `Runs` hands its caller the status one, its output, its accounts and its gas. -/
 theorem resumed {rules : ForkRules} (hsg : rules.stateGas = none) (child : Frame) (oi os : Nat) {a : Address}
