@@ -908,8 +908,9 @@ impl Map {
     }
 }
 
-/// Project canonical `SLCL` v1 bytes by removing `pubIoWords` falling inside `drop_range`,
-/// producing the exact byte-for-byte encoding of Lean `StandardVcEmit.tradeCircuit`.
+/// Remove `drop_range` from the public word indices in an `SLCL` v1 circuit.
+/// Lean `PanZk.Passkey.StandardVc.ofCons` makes the first `p` words public. For a trade,
+/// the loader omits the scope tag from that list and leaves the constraints intact.
 pub fn project_slcl_pub_io(slcl: &[u8], drop_range: core::ops::Range<u32>) -> Result<Vec<u8>, StandardVcError> {
     let bad = || StandardVcError::Descriptor("not a slab circuit");
     let u32_at = |b: &[u8], off: usize| -> Result<u32, StandardVcError> {

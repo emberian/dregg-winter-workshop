@@ -1564,7 +1564,8 @@ pub mod input {
     pub const AMOUNT: usize = 31_152;
 }
 
-/// The transfer program as a function of the runtime's input (Lean `Trjitt.Compile.Weth.wethBytes`): the input after it, or its error code.
+/// Run the transfer on the serialized input and return the updated bytes or the program's error code.
+/// Lean `SolanaLift.Compile.Weth.weth_run` describes the buffer on success and the nonzero return on failure.
 pub fn sbpf_transfer(d: &[u8]) -> Result<Vec<u8>, u64> {
     let rd = |k: usize| u64::from_le_bytes(d[k..k + 8].try_into().expect("8 bytes"));
     if d.len() < input::LEN {
@@ -1581,7 +1582,7 @@ pub fn sbpf_transfer(d: &[u8]) -> Result<Vec<u8>, u64> {
     let at = |k: usize| -> Word { std::array::from_fn(|i| d[k + 31 - i]) };
     let amount = at(input::AMOUNT);
     let left = sub(&at(input::FROM_DATA + 32), &amount).ok_or(10u64)?;
-    // The credit wraps, as the program's does (Lean `credited_dst`).
+    // The destination balance wraps modulo 2^256 (Lean `SolanaLift.Compile.Weth.weth_bpfExecute`).
     let had = at(input::TO_DATA + 32);
     let got = add(&had, &amount).unwrap_or_else(|| {
         let room = sub(&[0xff; 32], &had).expect("no more than all ones");

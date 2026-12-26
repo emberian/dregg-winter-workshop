@@ -973,7 +973,7 @@ settler-pay	panzk-zkvm	test:solana_squared_e2e	-	a_check_pays_who_carried_it a_h
 settler-pay	panzk-zkvm	test:solana_squared_e2e	-	a_hand_off_signs_every_field	light	-	--nocapture
 peer-replay	solana-squared-node	test:peer_replay	-	a_members_message_is_taken_once	light	-	--nocapture
 blind-clearing	panzk-zkvm	lib	-	full_rank_dealer_and_order_tapes	light	-	-
-blind-clearing	panzk-zkvm	test:blind_combinatorial	-	packed_book_clears_across_slot_128_and_refuses_conflicting_releases half_unit_quote_pays_one_cash_unit_for_two_lots attested_quorum_opens_and_solves_the_bound_book	light	-	-
+blind-clearing	panzk-zkvm	test:blind_combinatorial	-	packed_book_clears_across_slot_128_and_refuses_conflicting_releases half_unit_quote_pays_one_cash_unit_for_two_lots attested_quorum_opens_and_solves_the_bound_book unbacked_sell_and_zero_limit_spread_are_deterministically_rejected	light	-	-
 blind-clearing	panzk-zkvm	test:blind_combinatorial	-	emitted_circuit_enforces_two_rational_bundles_and_their_note_outputs	heavy	-	-
 flow-keeper	panzk-zkvm	lib	-	solana_squared::flow_keeper:: solana_squared::flow_settle:: solana_squared::flow_curve::	light	-	--nocapture
 flow-admit	panzk-zkvm	lib	-	solana_squared::flow_admit:: solana_squared::flow_settle::tests::the_self_settle_witness_is_one_by_the_lean_check solana_squared::flow_settle::tests::a_self_settlement_is_proved_and_matches_keeper_payout	light	-	--nocapture
