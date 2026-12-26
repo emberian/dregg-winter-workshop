@@ -464,7 +464,7 @@ private theorem shl1_pow2 : ∀ l, l < 7 →
     w64 (2 ^ l) <<< 1 = w64 (2 ^ (l + 1)) := by
   decide
 
-private theorem ntt_o_step (base : Word) (l i : Nat) (hl : l < 8) (hi : i < 128) :
+private theorem ntt_o_step (base : Word) (l i : Nat) (hi : i < 128) :
     (base + w64 (128 * (l + 1) + 2 * (i % 64))) +
       (if i + 1 = 64 then 0xFFFFFFFFFFFFFF82#64 else 2#64) =
       if i + 1 = 128 then base + w64 (128 * (l + 2) + 0)
@@ -682,7 +682,7 @@ theorem ntt_region {book : SemBook} {sponge : SpongeRel} (K : BookContracts book
         else base + w64 (128 * (l + 1) + 2 * ((iv + 1) % 64)) := by
       rw [ho', eo, hoEq, hstep, hmidB, hback, htwo]
       simp only [decide_eq_true_eq]
-      exact ntt_o_step base l iv hl hiLt
+      exact ntt_o_step base l iv hiLt
     have hp'eq : V p'.id = base + w64 (128 * l + iv + 1) := by
       rw [hp', ep, hpEq, BitVec.add_assoc, show (1#64 : Word) = w64 1 from rfl, ← w64_add]
     have hcs0 : (vs V [z, i', h']).getD 0 0#64 = cs.getD 0 0#64 := ez
