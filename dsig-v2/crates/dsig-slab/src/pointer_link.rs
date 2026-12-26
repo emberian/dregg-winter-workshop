@@ -986,9 +986,9 @@ fn fill_streaming_eq<E: ChallengeField>(eq: &StreamingEq<E>, base: usize, w_buf:
 }
 
 /// `log2` of the rows a row sum-check starts with tables of, those of all the hosts that share its rounds
-/// (a table entry a row for each of `en`, `v` and the two halves of every chunk: `1.25 GiB` for three
-/// chunks at `GF(2^320)`). The unit tests' hosts take both ways.
-const ROW_TABLE_VARS: usize = if cfg!(test) { 3 } else { 22 };
+/// (one entry each for `en`, `v` and the two halves of every chunk). Seven chunks at
+/// `GF(2^192)` take 384 MiB at this size, before the four-round limit below.
+const ROW_TABLE_VARS: usize = 20;
 /// Rounds hosts of more rows run without them at most: a round makes every row again.
 const ROW_ROUNDS_WITHOUT_TABLES: usize = 4;
 
@@ -1105,7 +1105,11 @@ impl<'a, E: ChallengeField> RowProver<'a, E> {
         let on_device = gpu_plan.is_some();
         #[cfg(not(feature = "vulkan"))]
         let on_device = false;
-        let over = (rows_together.next_power_of_two().trailing_zeros() as usize).saturating_sub(ROW_TABLE_VARS);
+        #[cfg(not(test))]
+        let table_vars = ROW_TABLE_VARS;
+        #[cfg(test)]
+        let table_vars = tests::TABLE_VARS.get();
+        let over = (rows_together.next_power_of_two().trailing_zeros() as usize).saturating_sub(table_vars);
         let without_tables = if on_device { 0 } else { over.min(ROW_ROUNDS_WITHOUT_TABLES).min(vars) };
         let mut p = Self {
             tau,
@@ -1175,7 +1179,8 @@ impl<'a, E: ChallengeField> RowProver<'a, E> {
         let num_cols = (if en_all_one { 1 } else { 2 }) + 2 * d;
         let mut cols: Vec<Vec<E>> = (0..num_cols).map(|_| par::fill_vec(len, E::ZERO, 1 << 12, |_, _| {})).collect();
         let outs: Vec<tile::Out<'_, E>> = cols.iter_mut().map(|c| tile::Out::new(c)).collect();
-        let run = (1usize << 12).min(len);
+        // Keep the pre-fold scratch per worker to at most 16K rows for the CPU rounds.
+        let run = (1usize << 12).min((1usize << 14) >> bound.len()).max(1).min(len);
         dsig_field::traffic::stream(0, outs.len() * len * E::BYTES);
         par::fold_range(
             len / run,
@@ -2476,6 +2481,8 @@ impl<E: ChallengeField> Coprocessor<E> for PointerLinkCo<E> {
         lap("link/entry-table");
         let mut index_rounds = Vec::with_capacity(w);
         let (r, fin) = prove_index(access, &pairs, &entries, &coord_luts, tx.rounds(LABEL_INDEX, &mut index_rounds));
+        // Deduplication leaves the capacity of the original list of hits.
+        drop(pairs);
         let access_r = fin[0];
         lap("link/index-sumcheck");
         // Each part's lane values at `r`: its columns' compressed value, and the `m` of its claim batch.

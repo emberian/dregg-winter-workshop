@@ -435,15 +435,26 @@ impl<E: ChallengeField> SlabProver<E> {
         self.defer(t)?.open(t)
     }
 
+    // The coprocessors have finished reading the logical table. On tiled layouts the
+    // claim batch needs only the dense words, and the PCS already owns its coefficients.
+    fn batch_for_opening(&mut self, t: &mut BinTranscript) -> Result<(Option<ClaimBatchProof<E>>, Vec<Claim<E>>), BinPcsError> {
+        if !self.lin.is_empty() {
+            return Err(BinPcsError::Claims);
+        }
+        if let Some(dense) = self.dense.take() {
+            self.words = Vec::new();
+            consolidate(&self.layout, &dense, &self.claims, &self.bound_claims, t)
+        } else {
+            consolidate(&self.layout, &self.words, &self.claims, &self.bound_claims, t)
+        }
+    }
+
     /// Batch the collected claims and hand the table over unopened: the claim batch, the claims
     /// an opening must prove and the committed table. `t` is left aligned, where [`Self::open`]
     /// starts its opening. Nothing a coprocessor accepted is established until an opening of
     /// this root, alone or with other tables ([`pcs::forest`]), accepts exactly these claims.
-    pub fn defer(self, t: &mut BinTranscript) -> Result<Deferred<E>, BinPcsError> {
-        if !self.lin.is_empty() {
-            return Err(BinPcsError::Claims);
-        }
-        let (batch, claims) = consolidate(&self.layout, self.committed_words(), &self.claims, &self.bound_claims, t)?;
+    pub fn defer(mut self, t: &mut BinTranscript) -> Result<Deferred<E>, BinPcsError> {
+        let (batch, claims) = self.batch_for_opening(t)?;
         t.align();
         Ok(Deferred { batch, claims, state: self.state, bound: self.bound })
     }
@@ -475,24 +486,18 @@ impl<E: ChallengeField> SlabProver<E> {
     /// Open every collected claim together and also return each stage's `2^min(canopy_depth, height)`
     /// depth-`canopy_depth` Merkle canopy digests.
     pub fn open_with_canopy(
-        self,
+        mut self,
         canopy_depth: usize,
         t: &mut BinTranscript,
     ) -> Result<(SlabOpening<E>, Vec<Vec<dsig_binfield::BinDigest>>), BinPcsError> {
-        if !self.lin.is_empty() {
-            return Err(BinPcsError::Claims);
-        }
-        let (batch, claims) = consolidate(&self.layout, self.committed_words(), &self.claims, &self.bound_claims, t)?;
+        let (batch, claims) = self.batch_for_opening(t)?;
         let (pcs, canopies) = pcs::open_bound_with_canopy(&self.bound, &self.state, &claims, canopy_depth, t)?;
         Ok((SlabOpening { commitment: self.state.commitment().clone(), batch, pcs }, canopies))
     }
 
     /// Open every collected claim together using an external consensus PoW payload.
-    pub fn open_with_external_pow(self, external_pow: &[u8], t: &mut BinTranscript) -> Result<SlabOpening<E>, BinPcsError> {
-        if !self.lin.is_empty() {
-            return Err(BinPcsError::Claims);
-        }
-        let (batch, claims) = consolidate(&self.layout, self.committed_words(), &self.claims, &self.bound_claims, t)?;
+    pub fn open_with_external_pow(mut self, external_pow: &[u8], t: &mut BinTranscript) -> Result<SlabOpening<E>, BinPcsError> {
+        let (batch, claims) = self.batch_for_opening(t)?;
         let pcs = pcs::open_bound_with_external_pow(&self.bound, &self.state, &claims, external_pow, t)?;
         Ok(SlabOpening { commitment: self.state.commitment().clone(), batch, pcs })
     }
@@ -1040,5 +1045,35 @@ impl SlabVerifier {
     ) -> Result<(), OpeningError> {
         let claims = self.opening_claims_deferred(tiling_matrix_id, opening, tiling_vals, acc, t)?;
         Ok(pcs::verify_bound(&self.bound, &self.commitment, &claims, &opening.pcs, t)?)
+    }
+}
+
+#[test]
+fn releasing_the_logical_table_preserves_the_opening() {
+    use crate::Axis;
+    let tiled = Layout::tiled(&[("data", &[Axis::zero(10, 500)])]).unwrap();
+    let plain = Layout::new(&[("data", 16)]).unwrap();
+    for layout in [tiled, plain] {
+        let mut words = vec![0u64; layout.words()];
+        for (i, w) in words[..500].iter_mut().enumerate() {
+            *w = (i * 17 + 3) as u64;
+        }
+        let mut t = BinTranscript::new(b"slab-tables");
+        let mut p = SlabProver::commit(layout.clone(), words, BinTarget::Qrom128, Destination::Offchain, b"stmt", &mut t).unwrap();
+        let claims: Vec<_> = (0..2).map(|_| {
+            let z = t.challenge_exts(layout.bit_vars());
+            let v = dsig_binfield::poly::mle_eval_bits(&p.words, &z);
+            (z, v)
+        }).collect();
+        p.push_claims(claims, &mut t).unwrap();
+        let mut reference = t.clone();
+        let (batch, claims) = consolidate(&layout, p.committed_words(), &p.claims, &p.bound_claims, &mut reference).unwrap();
+        reference.align();
+        let pcs = pcs::open_bound(&p.bound, &p.state, &claims, &mut reference).unwrap();
+        let want = SlabOpening { commitment: p.commitment().clone(), batch, pcs };
+        let deferred = p.defer(&mut t).unwrap();
+        assert_eq!(deferred.claims, claims);
+        assert_eq!(deferred.open(&mut t).unwrap().to_bytes(), want.to_bytes());
+        assert_eq!(t.device_duplex(), reference.device_duplex());
     }
 }

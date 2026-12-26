@@ -5,6 +5,40 @@ use super::*;
 use crate::{SlabOpening, SlabProver, SlabVerifier};
 
 const TARGET: BinTarget = BinTarget::Qrom128;
+
+thread_local! {
+    pub(super) static TABLE_VARS: std::cell::Cell<usize> = const { std::cell::Cell::new(3) };
+}
+
+#[test]
+fn delayed_row_tables_preserve_proof_claims_and_transcript() {
+    // The larger case crosses the 16K-row scratch boundary after four delayed rounds.
+    for (lanes, limits) in [(3, 1..=5), (13, 11..=11)] {
+        check_row_tables(fixture_with_lanes(31, lanes), limits);
+    }
+}
+
+fn check_row_tables(f: Fixture, limits: std::ops::RangeInclusive<usize>) {
+    let table = Bits { layout: &f.layout, words: &f.words };
+    for co in [f.co.clone(), f.co.shared_batches()] {
+        let co = co.over::<dsig_binfield::BinExt192>();
+        let run = |limit| {
+            let old = TABLE_VARS.replace(limit);
+            let mut t = BinTranscript::new(b"row-tables");
+            let (proof, claims) = co.prove(&table, &mut XofRng::from_seed([4; 32]), &mut t).unwrap();
+            TABLE_VARS.set(old);
+            let mut v = BinTranscript::new(b"row-tables");
+            assert_eq!(co.verify(&f.layout, &proof, &mut v).unwrap(), claims);
+            assert_eq!(v.device_duplex(), t.device_duplex());
+            (proof.to_bytes(), claims, t.device_duplex())
+        };
+        let eager = run(ROW_TABLE_VARS);
+        for limit in limits.clone() {
+            assert_eq!(run(limit), eager);
+        }
+    }
+}
+
 const W: usize = 8;
 
 /// Host `a`: 8 lanes of 16 words, ports at words (0,1,2), (3,4,5) and (6,7,8): three ports in
@@ -17,12 +51,16 @@ struct Fixture {
 }
 
 fn fixture(seed: u8) -> Fixture {
-    let layout = Layout::new(&[("arena", 6 + W), ("ha", 3 + 10), ("pa", 3 + 6 + 2), ("hb", 8), ("pb", 6)]).unwrap();
+    fixture_with_lanes(seed, 3)
+}
+
+fn fixture_with_lanes(seed: u8, lanes: usize) -> Fixture {
+    let layout = Layout::new(&[("arena", 6 + W), ("ha", lanes + 10), ("pa", lanes + 6 + 2), ("hb", 8), ("pb", 6)]).unwrap();
     let id = |n: &str| layout.id(n).unwrap();
     let hosts = vec![
         LinkHost {
             seg: id("ha"),
-            lane_vars: 3,
+            lane_vars: lanes,
             stride_vars: 10,
             ptr_seg: id("pa"),
             ports: vec![LinkPort::indexed(0, 1, 2), LinkPort::indexed(3, 4, 5), LinkPort::indexed(6, 7, 8)],
