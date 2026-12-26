@@ -515,7 +515,7 @@ impl FoldBook {
     /// flows `by`, all in order; `keys` is [`Keys::digest`]. The claims are still to be checked; with none, nothing is.
     #[allow(clippy::too_many_arguments)]
     pub fn verify(&self, inst: &Root, keys: &Root, pre: &Root, claims: &[Root], by: &Flows, profile: BinZkProfile, f: &FoldZk) -> Result<(), SemVmError> {
-        if by.deposits.iter().chain(&by.exits).any(|x| x.n >= LIMIT) {
+        if by.deposits.iter().chain(&by.exits).any(|x| x.lamports() >= LIMIT) {
             return Err(SemVmError::InvalidStatement("an amount the program does not take".into()));
         }
         let mut statement = batch_statement(inst, pre, &f.post, f.acts, &chain(claims), [&by.deposits, &by.exits], [FUEL, f.ret0, f.fuel_out]);

@@ -46,8 +46,8 @@ def landing : Dg := ⟨17#64, 0#64, 0#64, 0#64⟩
 
 def Crossing.lands (x : Crossing) : Bool := decide (x.data = landing)
 
-/-- What crosses in all. -/
-def total' (l : List Crossing) : Int := (l.map fun x => (x.n.toNat : Int)).sum
+/-- The lamports that cross in all. -/
+def total' (l : List Crossing) : Int := (l.map fun x => (x.lamports : Int)).sum
 
 /-- What a finished check of a proof of the step book says, with the entries and the exits that were told of its two digests. -/
 structure Said where
@@ -208,7 +208,7 @@ structure TreeDid (H : Comp) (Q : Asked) (cfg : Config) (be : Backend (Seen M)) 
   root : RootIn H Q s'
   post : rootOf H s' = b.post
   count : w64 acts.length = b.n
-  exits : acts.flatMap exitsOf = b.es.map fun e => (native, e.n.toNat)
+  exits : acts.flatMap exitsOf = b.es.map fun e => e.pays
   inbox : s'.inbox = s.inbox + b.ds.length
 
 /-- **Every ledger of the tree runs.** L1 settled the batch at the top. Then at each ledger `u` of its tree, at any depth, some actions of the kernel take any state under the root that `u` was at to one
@@ -229,7 +229,7 @@ theorem every_ledger_runs {step : Dg → Prop} (sound : Sound H Q A step) (bc : 
   obtain ⟨_, _, o₂, _⟩ := outs_eq outs
   have ds := inBlocks_inj (chain_eq nb hin.deposits hd o₂)
   have close : (∃ (acts : List (Action (Seen M))) (s' : L2State), applyAll cfg (treeBackend H Q N V b.inst leg kid) s acts = some s' ∧ Good s' ∧ StateIn H Q s' ∧ RootIn H Q s' ∧
-      rootOf H s' = b.post ∧ w64 acts.length = b.n ∧ acts.flatMap exitsOf = b.es.map fun e => (native, e.n.toNat)) →
+      rootOf H s' = b.post ∧ w64 acts.length = b.n ∧ acts.flatMap exitsOf = b.es.map fun e => e.pays) →
       ∃ acts s', TreeDid H Q cfg (treeBackend H Q N V b.inst leg kid) b s s' acts := by
     rintro ⟨acts, s', r, g', w', ri', e', n, ex⟩
     exact ⟨acts, s', r, g', w', ri', e', n, ex, by rw [st.inbox nb g w ri e g' w' ri' e', ds]⟩
@@ -423,18 +423,25 @@ theorem came_next : ∀ {ds : List Crossing} {n : Nat}, NextDeposits H Q cfg n d
   | d :: ds, n, h => by
     obtain ⟨⟨e, at_, is⟩, rest⟩ := NextDeposits.tail h
     have := came_next rest
-    have one : cameAt cfg n = (d.n.toNat : Int) := by
+    have one : cameAt cfg n = (d.lamports : Int) := by
       simp only [cameAt, at_]
-      rcases is with ⟨_, rfl⟩ | ⟨_, _, _, _, _, rfl⟩ | ⟨_, _, _, _, _, rfl⟩ <;> simp
+      rcases is with ⟨k, rfl⟩ | ⟨k, _, _, _, _, rfl⟩ | ⟨k, _, _, _, _, rfl⟩ | ⟨k, _, mint, _, _, rfl⟩
+      · rw [Crossing.lamports_of (by rw [k]; decide)]; simp
+      · rw [Crossing.lamports_of (by rw [k]; decide)]; simp
+      · rw [Crossing.lamports_of (by rw [k]; decide)]; simp
+      · rw [Crossing.lamports_token k]; simp [mintAsset_ne_native mint]
     rw [show n + (d :: ds).length = n + 1 + ds.length by simp only [List.length_cons]; omega, this]
     simp only [came, one, total', List.map_cons, List.sum_cons]; omega
 
-theorem net_exits : ∀ es : List Crossing, net (amounts (es.map fun e => (native, e.n.toNat))) native = total' es
+theorem net_exits : ∀ es : List Crossing, net (amounts (es.map fun e => e.pays)) native = total' es
   | [] => rfl
   | e :: es => by
     have := net_exits es
-    simp only [amounts, total', List.map_cons, List.sum_cons, net, ite_true] at this ⊢
-    omega
+    by_cases t : e.kind &&& 0xff#64 = kToken
+    · simp only [amounts, total', List.map_cons, List.sum_cons, Crossing.pays_token t, Crossing.lamports_token t, net, ite_eq_right (mintAsset_ne_native e.data)] at this ⊢
+      omega
+    · simp only [amounts, total', List.map_cons, List.sum_cons, Crossing.pays_of t, Crossing.lamports_of t, net, ite_true] at this ⊢
+      omega
 
 /-- **What a ledger counts as its own moves by what it takes in less what it pays.** -/
 theorem vault_moves {be : Backend (Seen M)} {b : Said} {s s' : L2State} {acts : List (Action (Seen M))} (d : TreeDid H Q cfg be b s s' acts) (nd : NextDeposits H Q cfg s.inbox b.ds) :
@@ -616,7 +623,7 @@ theorem run_leg_pays (nb : ¬ Broken H Q) {k : Nat} {c : Cx} {x : Left} {r : Dg}
     | tick _ idle | register _ _ _ idle => exact ⟨fun _ => alone idle (none_ rfl), fun b => absurd idle b⟩
     | deposit _ _ _ _ _ _ _ _ _ _ _ idle => exact ⟨fun _ => alone idle (none_ rfl), fun b => absurd idle b⟩
     | credit _ _ _ _ _ _ _ _ idle | arrive _ _ _ _ _ _ _ _ idle => exact ⟨fun _ => alone idle (none_ rfl), fun b => absurd idle b⟩
-    | refund _ _ _ _ _ _ _ _ _ _ _ _ idle => exact ⟨fun _ => alone idle (none_ rfl), fun b => absurd idle b⟩
+    | refund _ _ _ _ _ _ _ _ _ _ _ _ idle | tokens _ _ _ _ _ _ _ _ idle => exact ⟨fun _ => alone idle (none_ rfl), fun b => absurd idle b⟩
     | bounce _ _ _ _ _ _ _ idle _ _ _ _ _ hs =>
       exact ⟨fun _ => alone idle fun z m => by rw [List.mem_singleton.1 m]; exact ⟨_, _, rfl, hs.2.2.2.1, by simp⟩, fun b => absurd idle b⟩
     | create _ _ _ _ _ _ _ floored _ _ _ idle _ _ _ _ _ _ _ _ hf =>
@@ -645,7 +652,7 @@ theorem run_leg_pays (nb : ¬ Broken H Q) {k : Nat} {c : Cx} {x : Left} {r : Dg}
         subst m
         exact l.one nb ⟨_, _, _, _, _, _, _, _, _, _, rfl, hl⟩
       · simp at m
-    | exit _ e rest opened _ _ _ _ _ hp owes _ =>
+    | exit _ e rest opened _ _ _ _ _ _ hp owes _ =>
       refine ⟨fun o => absurd o opened, fun _ => ?_⟩
       obtain ⟨left, ks, more, h₁, h₂, h₃, h₄, h₅, all⟩ := ih.2 opened
       simp only at h₁
@@ -773,7 +780,9 @@ theorem landing_is_paid (bc : BookCfg H Q cfg) {s s' : L2State} {e : Exec P}
   refine ⟨ok, key, dest, fit.value _ (List.mem_append_right _ (List.mem_filter.1 land).1), all, before, after, hv, hw, ?_⟩
   have out := bal native
   have amount : net (ofDeltas a.deltas) native = g.gain.toInt := by rw [delta]; simp [deltasOf, ofDeltas, net]
-  rw [amount, fit.gain, exits, net_exits, ite_eq_left rfl, total_split batch.es] at out
+  have paid : ((batch.es.filter fun x => !x.lands).map fun x => (native, x.n.toNat)) = (batch.es.filter fun x => !x.lands).map fun e => e.pays :=
+    List.map_congr_left fun y m => (Crossing.pays_of (by rw [fit.value y (List.mem_append_right _ (List.mem_filter.1 m).1)]; decide)).symm
+  rw [amount, fit.gain, exits, paid, net_exits, ite_eq_left rfl, total_split batch.es] at out
   omega
 
 /-- A different recipient cannot replace the named one in a two-leg execution. -/

@@ -112,7 +112,7 @@ impl RootStatement {
             exits_total: t
                 .exits
                 .iter()
-                .try_fold(0u64, |a, x| a.checked_add(x.n))
+                .try_fold(0u64, |a, x| a.checked_add(x.lamports()))
                 .ok_or(StepError::Refused)?,
         })
     }

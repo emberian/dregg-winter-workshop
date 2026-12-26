@@ -103,7 +103,7 @@ theorem Run.append : ∀ {as bs : List (Action P)} {s m t : L2State}, Run cfg be
 theorem checked_runs [Nonempty P] (nb : ¬ Broken H Q) (bc : BookCfg H Q cfg) (takes : Takes H Q π be inst) (c : Checked H Q π be inst pre post ds es) {s : L2State} (g : Good s) (w : StateIn H Q s)
     (ri : RootIn H Q s) (e : rootOf H s = pre) (nd : NextDeposits H Q cfg s.inbox ds) (homed : AllHomed cfg be s) :
     ∃ (acts : List (Action P)) (s' : L2State), applyAll cfg be s acts = some s' ∧ Run cfg be s acts s' ∧ Good s' ∧ StateIn H Q s' ∧ RootIn H Q s' ∧ rootOf H s' = post ∧
-      s'.inbox = s.inbox + ds.length ∧ acts.flatMap exitsOf = es.map (fun e => (native, e.n.toNat)) ∧ AllHomed cfg be s' := by
+      s'.inbox = s.inbox + ds.length ∧ acts.flatMap exitsOf = es.map (fun e => e.pays) ∧ AllHomed cfg be s' := by
   cases c with
   | mk proof hin shown hb hc hd he outs =>
     obtain ⟨_, acts, s', run, g', w', ri', e', _, ex⟩ := (PanZk.Zkvm.SolanaSquared.Book.settles_with_claims bc takes.sigs proof hin shown hb hc hd he outs g w ri e nd).resolve_left nb
@@ -128,8 +128,8 @@ theorem checked_runs [Nonempty P] (nb : ¬ Broken H Q) (bc : BookCfg H Q cfg) (t
 /-- What a batch changes of a vault. -/
 def Moved (v v' : Vault) : Prop := ¬ (v'.root = v.root ∧ v'.inbox = v.inbox ∧ v'.exits = v.exits)
 
-/-- What the entries `ds` bring, by whom each is for. -/
-def flows_ (ds : List Crossing) : List (Dg × Nat) := ds.map fun e => (e.to, e.n.toNat)
+/-- The lamports that the entries `ds` bring, by whom each is for: none, where it is tokens. -/
+def flows_ (ds : List Crossing) : List (Dg × Nat) := ds.map fun e => (e.to, e.lamports)
 
 /-- **A step from `v` to `v'` was proved**: a proof was checked of a batch from the one root to the other, which takes in the next entries of the ledger's queue, as many and with as many lamports as the vault
 counts, and pays just the exits that are new. -/
@@ -202,9 +202,13 @@ theorem brought : ∀ {ds : List Crossing} {n : Nat}, NextDeposits H Q cfg n ds 
   | d :: ds, n, h => by
     obtain ⟨⟨e, at_, is⟩, rest⟩ := h.tail
     have ih := brought rest
-    have both : e.asset = native ∧ e.amount = d.n.toNat := by
-      rcases is with ⟨_, e⟩ | ⟨_, _, _, _, _, e⟩ | ⟨_, _, _, _, _, e⟩ <;> (subst e; exact ⟨rfl, rfl⟩)
-    rw [List.length_cons, show n + (ds.length + 1) = n + 1 + ds.length by omega, PanZk.Zkvm.PrivateL3.paidIn_next at_ (by omega), ih, both.1, ite_eq_left rfl, both.2]
+    have both : (if e.asset = native then (e.amount : Int) else 0) = d.lamports := by
+      rcases is with ⟨k, e⟩ | ⟨k, _, _, _, _, e⟩ | ⟨k, _, _, _, _, e⟩ | ⟨k, _, mint, _, _, e⟩
+      · subst e; rw [PanZk.Zkvm.SolanaSquared.Book.Crossing.lamports_of (by rw [k]; decide)]; simp
+      · subst e; rw [PanZk.Zkvm.SolanaSquared.Book.Crossing.lamports_of (by rw [k]; decide)]; simp
+      · subst e; rw [PanZk.Zkvm.SolanaSquared.Book.Crossing.lamports_of (by rw [k]; decide)]; simp
+      · subst e; rw [PanZk.Zkvm.SolanaSquared.Book.Crossing.lamports_token k]; simp [PanZk.Zkvm.SolanaSquared.Book.mintAsset_ne_native mint]
+    rw [List.length_cons, show n + (ds.length + 1) = n + 1 + ds.length by omega, PanZk.Zkvm.PrivateL3.paidIn_next at_ (by omega), ih, both]
     simp only [flows_, amt, List.map_cons, List.sum_cons]
     omega
 

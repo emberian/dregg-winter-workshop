@@ -100,11 +100,12 @@ theorem run_refines [Nonempty P] (nb : ¬ Broken H Q) (bc : BookCfg H Q cfg) {in
         hx
       refine .skip (go s salt _ _ _ _ h' nd) rfl ?_
       simp [List.filterMap_append, e]
-    | exit _ e rest opened amount small held_ told own hp owes he =>
+    | exit _ e rest opened amount small held_ told own plain hp owes he =>
       obtain ⟨_, go⟩ := ih rfl hy
       refine ⟨fun _ idle _ _ => absurd idle opened, fun s salt items gs l₁ l h nd => ?_⟩
       refine .skip (go s salt _ _ _ _ (exit_refines h amount small held_ he) nd) rfl ?_
-      rw [List.filterMap_append]; rfl
+      show _ = _ ++ [e.pays]
+      rw [List.filterMap_append, Crossing.pays_of plain]; rfl
     | finish _ fee done' opened some_ ran amount native other fees named paid put he =>
       obtain ⟨go, _⟩ := ih rfl hy
       refine ⟨fun _ idle _ _ => absurd idle opened, fun s salt items gs l₁ l h nd => ?_⟩
@@ -129,7 +130,7 @@ theorem run_refines [Nonempty P] (nb : ¬ Broken H Q) (bc : BookCfg H Q cfg) {in
       obtain ⟨⟨d, first, is⟩, nd⟩ := NextDeposits.tail nd
       rw [is.value] at first
       obtain ⟨t, ap, h'⟩ := refund_refines (be := be) nb bc h room other leaf taken first
-      exact .after ap rfl rfl (go t idle h' (by rw [h'.inbox, succ_word room, ← h.inbox]; exact nd))
+      exact .after ap (congrArg (fun p => [p]) (givenBack_pays back n c.inbox).symm) rfl (go t idle h' (by rw [h'.inbox, succ_word room, ← h.inbox]; exact nd))
     | call _ k x m acc' back s₀ tx pay there n idle room amount kind fresh total held_ old new put hd hs hn he =>
       obtain ⟨_, go⟩ := ih rfl hy
       refine ⟨fun s _ h nd => ?_, fun _ _ _ _ _ _ h _ => absurd idle h.busy⟩
@@ -146,6 +147,15 @@ theorem run_refines [Nonempty P] (nb : ¬ Broken H Q) (bc : BookCfg H Q cfg) {in
       rw [is.account nb hd] at first
       obtain ⟨t, ap, h'⟩ := arrive_refines (be := be) nb bc h room amount fresh total held_ old new put first
       exact .after ap rfl rfl (go t idle h' (by rw [h'.inbox, succ_word room, ← h.inbox]; exact nd))
+    | tokens _ k back mint n kind token low idle room hd =>
+      obtain ⟨go, _⟩ := ih rfl hy
+      refine ⟨fun s _ h nd => ?_, fun _ _ _ _ _ _ h _ => absurd idle h.busy⟩
+      obtain ⟨⟨d, first, is⟩, nd⟩ := NextDeposits.tail nd
+      rw [is.tokens nb token hd] at first
+      obtain ⟨t, ap, h'⟩ := tokens_refines (be := be) bc h room first
+      refine .after ap ?_ rfl (go t idle h' (by rw [h'.inbox, succ_word room, ← h.inbox]; exact nd))
+      show _ = [Crossing.pays ⟨back, n, kind, mint⟩]
+      rw [Crossing.pays_token token]; rfl
     | bounce _ k back s₀ n kind more idle room amount hd _ _ _ =>
       obtain ⟨go, _⟩ := ih rfl hy
       refine ⟨fun s _ h nd => ?_, fun _ _ _ _ _ _ h _ => absurd idle h.busy⟩
@@ -153,10 +163,10 @@ theorem run_refines [Nonempty P] (nb : ¬ Broken H Q) (bc : BookCfg H Q cfg) {in
       rcases more with rfl | rfl
       · rw [is.call nb hd] at first
         obtain ⟨t, ap, h'⟩ := back_rel (be := be) h room first (.inr (.inl rfl))
-        exact .after ap rfl rfl (go t idle h' (by rw [h'.inbox, succ_word room, ← h.inbox]; exact next))
+        exact .after ap (congrArg (fun p => [p]) (givenBack_pays back n c.inbox).symm) rfl (go t idle h' (by rw [h'.inbox, succ_word room, ← h.inbox]; exact next))
       · rw [is.account nb hd] at first
         obtain ⟨t, ap, h'⟩ := back_rel (be := be) h room first (.inr (.inr rfl))
-        exact .after ap rfl rfl (go t idle h' (by rw [h'.inbox, succ_word room, ← h.inbox]; exact next))
+        exact .after ap (congrArg (fun p => [p]) (givenBack_pays back n c.inbox).symm) rfl (go t idle h' (by rw [h'.inbox, succ_word room, ← h.inbox]; exact next))
     | create _ k vk fl cm acc' r' floored there number l idle some_ plain known home at_ old new put hf =>
       obtain ⟨go, _⟩ := ih rfl hy
       refine ⟨fun s _ h nd => ?_, fun _ _ _ _ _ _ h _ => absurd idle h.busy⟩
@@ -198,7 +208,7 @@ theorem step_refines [Nonempty P] (bc : BookCfg H Q cfg) {pre inst post : Dg} {x
     (held : ∀ y ∈ x.claims, Held H Q be inst y) {s : L2State} (g : Good s) (w : StateIn H Q s) (ri : RootIn H Q s) (e : rootOf H s = pre)
     (nd : NextDeposits H Q cfg s.inbox x.deposits) :
     Broken H Q ∨ ∃ (acts : List (Action P)) (s' : L2State), applyAll cfg be s acts = some s' ∧ Good s' ∧ StateIn H Q s' ∧ RootIn H Q s' ∧
-      rootOf H s' = post ∧ acts.length = x.acts ∧ acts.flatMap exitsOf = x.exits.map fun e => (native, e.n.toNat) := by
+      rootOf H s' = post ∧ acts.length = x.acts ∧ acts.flatMap exitsOf = x.exits.map fun e => e.pays := by
   by_cases nb : Broken H Q
   · exact .inl nb
   · obtain ⟨k, c, op, ci, h₁, h₂, ep, run⟩ := h
@@ -221,7 +231,7 @@ theorem solanaSquaredStepBook_regions {sponge : SpongeRel} (hs : IsComp H Q spon
     ∀ src ∈ solanaSquaredStepBook.srcs, RegionSatisfiesContract solanaSquaredStepBook sponge (stepContracts H Q) src := by
   intro src m
   simp only [solanaSquaredStepBook, List.mem_cons, List.not_mem_nil, or_false] at m
-  rcases m with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl
+  rcases m with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl
   · exact entry_region hs
   · exact climb_region hs
   · exact sig_region hs
@@ -241,6 +251,7 @@ theorem solanaSquaredStepBook_regions {sponge : SpongeRel} (hs : IsComp H Q spon
   · exact call_region hs
   · exact bounce_region hs
   · exact arrive_region hs
+  · exact tokens_region hs
 
 /-- The blocks a run's return names, as the public outputs. -/
 theorem entry_step {mem : Heap} {pre inst : Dg} {ret : Word} (h : Entry H Q mem pre inst ret) :
@@ -429,7 +440,7 @@ theorem Discharge.held {inst : Dg} {d : Discharge P} (ok : d.ok (H := H) be = tr
 /-- **What a receiver gets of a batch with claims.** It holds the state's root, the deposits `ds` it made, the exits `es` it is
 asked to pay and a bundle of discharges, each of which it checked. It compares three digests with the proof's outputs, one of
 them that of the bundle's claims in order. Then some `n` actions of the kernel, under the same verifiers, take the state under
-`pre` to one under `post`, taking in `ds` and paying `es` in lamports. No claim can be left out: the digests would differ. -/
+`pre` to one under `post`, taking in `ds` and paying `es`, each in lamports or in the tokens that came for nobody here (`Crossing.pays`). No claim can be left out: the digests would differ. -/
 theorem settles_with_claims [Nonempty P] (bc : BookCfg H Q cfg) {pre inst post : Dg} {x : Left} (sigs : TakesSigs H Q be inst)
     (h : BookStep H Q pre inst post x) (hin : zeroAc.In H Q x) {n : Word} {bundle : List (Discharge P)} {ds es : List Crossing}
     (ok : bundle.all (Discharge.ok (H := H) be) = true) (hb : ∀ d ∈ bundle, d.Hashed H Q inst)
@@ -440,7 +451,7 @@ theorem settles_with_claims [Nonempty P] (bc : BookCfg H Q cfg) {pre inst post :
     {s : L2State} (g : Good s) (w : StateIn H Q s) (ri : RootIn H Q s) (e : rootOf H s = pre) (nd : NextDeposits H Q cfg s.inbox ds) :
     Broken H Q ∨ (x.claims = bundle.map (Discharge.claim H inst) ∧
       ∃ (acts : List (Action P)) (s' : L2State), applyAll cfg be s acts = some s' ∧ Good s' ∧ StateIn H Q s' ∧ RootIn H Q s' ∧
-        rootOf H s' = post ∧ w64 acts.length = n ∧ acts.flatMap exitsOf = es.map fun e => (native, e.n.toNat)) := by
+        rootOf H s' = post ∧ w64 acts.length = n ∧ acts.flatMap exitsOf = es.map fun e => e.pays) := by
   by_cases nb : Broken H Q
   · exact .inl nb
   obtain ⟨o₀, o₁, o₂, o₃⟩ := outs_eq outs
@@ -463,7 +474,7 @@ theorem settles [Nonempty P] (bc : BookCfg H Q cfg) {pre inst post : Dg} {x : Le
     (outs : (zeroAc.after H x).words = n :: (Dg.zero.words ++ ((chain H (inBlocks ds)).words ++ (chain H (outBlocks es)).words)))
     {s : L2State} (g : Good s) (w : StateIn H Q s) (ri : RootIn H Q s) (e : rootOf H s = pre) (nd : NextDeposits H Q cfg s.inbox ds) :
     Broken H Q ∨ ∃ (acts : List (Action P)) (s' : L2State), applyAll cfg be s acts = some s' ∧ Good s' ∧ StateIn H Q s' ∧ RootIn H Q s' ∧
-      rootOf H s' = post ∧ w64 acts.length = n ∧ acts.flatMap exitsOf = es.map fun e => (native, e.n.toNat) :=
+      rootOf H s' = post ∧ w64 acts.length = n ∧ acts.flatMap exitsOf = es.map fun e => e.pays :=
   (settles_with_claims (bundle := []) bc sigs h hin rfl (fun _ m => by cases m) trivial hd he outs g w ri e nd).imp id (·.2)
 
 theorem applyAll_append {s m n : L2State} : ∀ {l l' : List (Action P)}, applyAll cfg be s l = some m → applyAll cfg be m l' = some n →
@@ -496,7 +507,7 @@ theorem settles_two [Nonempty P] (bc : BookCfg H Q cfg) {inst pre mid post : Dg}
     (ri : RootIn H Q s) (e : rootOf H s = pre) (first : NextDeposits H Q cfg s.inbox ds₁)
     (second : ∀ m, rootOf H m = mid → NextDeposits H Q cfg m.inbox ds₂) :
     Broken H Q ∨ ∃ (acts : List (Action P)) (s' : L2State), applyAll cfg be s acts = some s' ∧ Good s' ∧ rootOf H s' = post ∧
-      w64 acts.length = n₁ + n₂ ∧ acts.flatMap exitsOf = (es₁ ++ es₂).map fun e => (native, e.n.toNat) := by
+      w64 acts.length = n₁ + n₂ ∧ acts.flatMap exitsOf = (es₁ ++ es₂).map fun e => e.pays := by
   obtain ⟨x, hx, inx, ox⟩ := one.run
   obtain ⟨y, hy, iny, oy⟩ := two.run
   rcases settles bc sigs hx inx one.deposits one.exits ox g w ri e first with b | ⟨as, m, run, gm, wm, rm, em, len, ex⟩
@@ -751,7 +762,7 @@ the flow as it was. -/
     ∃ e, x.exits = [e] ∧ e.n = 0#64 ∧ c'.vault = 0#64 ∧ c'.fn = c.fn := by
   intro c c' x h0 step
   cases step with
-  | exit _ e rest opened amount small held told own hp owes he =>
+  | exit _ e rest opened amount small held told own _ hp owes he =>
     rw [h0] at held
     have a₁ := lt_lim amount; have a₂ := lt_lim held
     have : e.n = 0#64 := by

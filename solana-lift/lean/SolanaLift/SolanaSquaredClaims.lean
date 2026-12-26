@@ -118,7 +118,7 @@ theorem settles_with_callbook [Nonempty P] {H : Comp} {Q : Asked} {cfg : Config}
     {s : L2State} (g : Good s) (w : StateIn H Q s) (ri : RootIn H Q s) (e : rootOf H s = pre) (nd : NextDeposits H Q cfg s.inbox ds) :
     PanZk.Zkvm.SolanaSquared.Book.Broken H Q ∨
       ∃ (acts : List (Action (P ⊕ List (BookRun K)))) (s' : L2State), applyAll cfg (withRuns K env r be) s acts = some s' ∧
-        rootOf H s' = post ∧ w64 acts.length = n ∧ acts.flatMap exitsOf = es.map (fun e => (native, e.n.toNat)) ∧
+        rootOf H s' = post ∧ w64 acts.length = n ∧ acts.flatMap exitsOf = es.map (fun e => e.pays) ∧
         ∀ before e after p, acts = before ++ .exec e :: after → e.evidence = .bytecode p ∨ e.evidence = .ordered p → e.writes ≠ [] →
           (∃ m, applyAll cfg (withRuns K env r be) s before = some m) ∧ (∃ runs, p = .inr runs ∧ runs ≠ []) ∧
             ∀ m, applyAll cfg (withRuns K env r be) s before = some m → ∀ runs, p = .inr runs →

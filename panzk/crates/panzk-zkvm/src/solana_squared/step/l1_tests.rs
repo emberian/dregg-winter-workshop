@@ -24,9 +24,10 @@ fn batch_of(n: u64, every: bool) -> Batch {
     let mut b = Batch::new(INST, &from);
     b.deposit(A, 100_000).unwrap();
     if every {
-        // To a free address, and to one whose place `A` has; a key, and an account under it.
+        // To a free address, and to one whose place `A` has; tokens; a key, and an account under it.
         b.deposit([77, 0, 0, 0], 1).unwrap();
         b.deposit([1, 9, 9, 9], 2).unwrap();
+        b.tokens_back(A, 3, B, [4; 4], 9).unwrap();
         b.register([5, 5, 5, 5]).unwrap();
         b.create([5; 4], None, ZERO, 0).unwrap();
     }

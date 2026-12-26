@@ -316,7 +316,7 @@ theorem l1_claims_chain_settles {cfg : Config} (bc : BookCfg H Q cfg) (N : Nativ
     {cs : List (Call M)} (hq : Hashing H Q N inst cs) {quorum : Nat} {signers : List Nat} (settled : settlesOnL1 quorum signers claims (established H N inst Dg.zero cs))
     {s : L2State} (g : Good s) (w : StateIn H Q s) (ri : RootIn H Q s) (e : rootOf H s = pre) (nd : NextDeposits H Q cfg s.inbox ds) :
     Broken H Q ∨ ∃ (acts : List (Action (Seen M))) (s' : L2State), applyAll cfg (l1Backend H Q N inst) s acts = some s' ∧ Good s' ∧ StateIn H Q s' ∧
-      RootIn H Q s' ∧ rootOf H s' = post ∧ w64 acts.length = n ∧ acts.flatMap exitsOf = es.map fun e => (native, e.n.toNat) := by
+      RootIn H Q s' ∧ rootOf H s' = post ∧ w64 acts.length = n ∧ acts.flatMap exitsOf = es.map fun e => e.pays := by
   haveI : Nonempty (Seen M) := ⟨.oneTime default []⟩
   rcases settled.2 with rfl | a
   · exact settles bc (l1Backend_sigs N inst) h hin hd he outs g w ri e nd

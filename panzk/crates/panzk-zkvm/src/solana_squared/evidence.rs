@@ -715,7 +715,7 @@ impl StepChain {
         let root = |d: &Digest| step::narrow(d).ok_or("a digest of more than 32 bytes");
         let deposits = deposits
             .iter()
-            .map(|d| d.crossing().filter(|_| d.asset == NATIVE).ok_or("a deposit of tokens, or to a digest of more than 32 bytes"))
+            .map(|d| d.taken().ok_or("a deposit of an asset that this ledger does not have, or to a digest of more than 32 bytes"))
             .collect::<Result<Vec<_>, _>>()?;
         let exits: Vec<Crossing> = exits.iter().map(Exit::crossing).collect();
         if step::wide(&b.post) != *after {
@@ -755,6 +755,11 @@ impl Exit {
     /// Lamports alone.
     pub fn pay(recipient: Address, amount: u64) -> Self {
         Exit { recipient, amount, kind: VALUE, data: step::ZERO }
+    }
+
+    /// The lamports that leave: none with tokens.
+    pub fn lamports(&self) -> u64 {
+        self.crossing().lamports()
     }
 
     /// As the ledger's digests have it.

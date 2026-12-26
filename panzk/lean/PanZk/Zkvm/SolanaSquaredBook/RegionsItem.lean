@@ -90,6 +90,12 @@ theorem exit_paid (hs : IsComp H Q sponge) (budget : Option Nat) :
   bstep back h30
   bstep own h31
   bstep u h32
+  bstep byte h34
+  bstep low h35
+  bstep five h36
+  bstep token h37
+  bstep plain h38
+  bstep u h39
   bstep fn h9
   refine SemBWP.step (smallM_bwp (by wlt)) ?_
   intro _ _ _ _ ⟨_, h10⟩
@@ -118,7 +124,8 @@ theorem exit_paid (hs : IsComp H Q sponge) (budget : Option Nat) :
   rw [h21.1] at h33
   rw [h28, h27, h26, h0, h1, maskOf_or_maskOf, maskOf_getLsbD_zero, Bool.or_eq_true, decide_eq_true_eq, decide_eq_true_eq] at h29
   rw [h31, h30, h23, maskOf_not_eq, maskOf_getLsbD_zero, Bool.not_eq_true', decide_eq_false_iff_not] at h32
-  refine next.next' (.exit (cw.cx V) ⟨to.v V, V n.1.id, V n.2.id, data.v V⟩ (rest.v V) ne (h8 rfl) h10 h12 h29 h32 ⟨h20.2, h21.2, h33.2⟩
+  rw [h38, h37, h36, h35, h34, maskOf_not_eq, maskOf_getLsbD_zero, Bool.not_eq_true', decide_eq_false_iff_not] at h39
+  refine next.next' (.exit (cw.cx V) ⟨to.v V, V n.1.id, V n.2.id, data.v V⟩ (rest.v V) ne (h8 rfl) h10 h12 h29 h32 h39 ⟨h20.2, h21.2, h33.2⟩
     ((h22 rfl).trans h33.1) h14.2) ?_ ?_ ⟨trivial, trivial, h16.2⟩
   · simp only [CW.cx, h9, h11, h14.1]
   · simp only [CW.ac, Ac.after, w64_zero, h16.1]; rfl

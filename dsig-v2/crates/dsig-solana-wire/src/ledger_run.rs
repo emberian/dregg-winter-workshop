@@ -86,6 +86,20 @@ pub const CALL: u64 = 1;
 pub const ACCOUNT: u64 = 2;
 /// Up only: the entry numbered in `data` goes back to whom it named (Lean `kBack`).
 pub const BACK: u64 = 3;
+/// Tokens of the ledger above, in the kind's first byte; the second has the mint's decimals (Lean `kToken`). Down, the data is of who has them back and the mint. Up, it is
+/// the mint. The book keeps no asset of the ledger above but lamports, so such an entry goes back whole in the batch that takes it in ([`Crossing::token_back`]). 4 is
+/// [`crate::bridge_vault::KIND_SEAL`].
+pub const TOKEN: u64 = 5;
+
+/// The kind of tokens of a mint with `decimals`.
+pub const fn token_kind(decimals: u8) -> u64 {
+    TOKEN | (decimals as u64) << 8
+}
+
+/// Whether what crosses with this kind is tokens, and no lamports.
+pub const fn is_token(kind: u64) -> bool {
+    kind & 0xff == TOKEN
+}
 
 /// The data of an entry (Lean `carried`): who has it back, and the digest of what it carries, zero for lamports alone.
 pub fn carried(back: &Dg, what: &Dg) -> Dg {
@@ -101,6 +115,20 @@ impl Crossing {
     /// The entry number `index`, of `n` lamports, given back.
     pub fn given_back(back: Dg, n: u64, index: u64) -> Self {
         Crossing { to: back, n, kind: BACK, data: [index, 0, 0, 0] }
+    }
+
+    /// `n` tokens of the mint at `mint`, whose amounts have `decimals`, given back whole.
+    pub fn token_back(back: Dg, n: u64, decimals: u8, mint: Dg) -> Self {
+        Crossing { to: back, n, kind: token_kind(decimals), data: mint }
+    }
+
+    pub fn is_token(&self) -> bool {
+        is_token(self.kind)
+    }
+
+    /// The lamports that cross: none with tokens.
+    pub fn lamports(&self) -> u64 {
+        if self.is_token() { 0 } else { self.n }
     }
 
     /// As `bridge_vault::CHECK_FLOWS` takes it: to whom, lamports, the kind, the data.

@@ -94,10 +94,16 @@ impl Backend<Option<Signature>> for Sigs {
     }
 }
 
+/// The entry `x` as the kernel has it: tokens are of an asset that is not lamports' (Lean `mintAsset`), and no ledger of the book bridges it.
+fn entry_of(x: &Crossing) -> Deposit {
+    let lamports = Deposit::value(x.n, wide(&x.to));
+    if x.is_token() { Deposit { asset: 1 << 63 | x.data[0], kind: x.kind, ..lamports } } else { lamports }
+}
+
 /// The book's rules as the kernel's (Lean `BookCfg`): a transaction names the accounts it touches, and a change of
 /// key is done under the book's digest of it.
 fn with_rules<R>(first: u64, deposits: &[Crossing], txs: &[&Transaction], f: impl FnOnce(&Rules<'_>) -> R) -> R {
-    let deposits: Vec<_> = deposits.iter().map(|x| Deposit::value(x.n, wide(&x.to))).collect();
+    let deposits: Vec<_> = deposits.iter().map(entry_of).collect();
     let touches = |t: &Transaction| t.writes.iter().map(|w| wide(&w.0)).chain(t.legs.iter().map(|g| wide(&g.key))).collect();
     let named: BTreeMap<Digest, Vec<Key>> = txs.iter().map(|t| (wide(&t.digest()), touches(t))).collect();
     f(&Rules {
@@ -686,6 +692,94 @@ fn a_call_runs_or_goes_back() {
     b.bounce(payer, 5, home, salt).unwrap();
     b.deposit(r(1), 9).unwrap();
     both(&l, &b).unwrap();
+}
+
+/// Tokens that came down go back whole in the batch that takes them in, whoever they were for: a key's account, a wallet, nobody, or an address whose place another has. Nothing of the ledger
+/// changes but its count of the entries, no lamports move, and whoever holds the proof reads the amount, the mint and the decimals of each (Lean `Step.tokens`, `tokens_never_block`).
+#[test]
+fn an_entry_of_tokens_goes_back_whole() {
+    let mut l = ledger();
+    l.put(r(50), Account::Svm { lamports: 0, token: None, data: wide(&EMPTY_DATA) }).unwrap();
+    let (back, mint) = (r(41), [0, 7, 8, 9]);
+    // The place of the first account, and another address.
+    let taken = [r(1)[0], 9, 9, 9];
+    let sent = [(r(1), 5, 6), (r(50), 0, 0), (r(4_000), u64::MAX, 255), (taken, LIMIT, 9)];
+    let mut b = Batch::new(INST, &l);
+    b.deposit(r(1), 9).unwrap();
+    sent.iter().for_each(|&(to, n, decimals)| b.tokens_back(to, n, back, mint, decimals).unwrap());
+    b.deposit(r(1), 11).unwrap();
+
+    let e = b.run().unwrap();
+    assert_eq!(e.statement.settled_root, b.ledger().root());
+    let kind = |d: u8| 5 + 256 * u64::from(d);
+    let down = sent.map(|(to, n, d)| Crossing { to, n, kind: kind(d), data: carried(&back, &mint) });
+    assert_eq!(b.deposits, [&[put_in(r(1), 9)][..], &down, &[put_in(r(1), 11)]].concat());
+    assert_eq!(b.exits, sent.map(|(_, n, d)| Crossing { to: back, n, kind: kind(d), data: mint }));
+    assert!(b.claims.is_empty() && b.exits.iter().all(|x| x.lamports() == 0));
+    let mut plain = Batch::new(INST, &l);
+    [9, 11].into_iter().for_each(|n| plain.deposit(r(1), n).unwrap());
+    assert!(b.ledger().accounts().eq(plain.ledger().accounts()));
+    assert_eq!((b.ledger().vault, b.ledger().inbox), (plain.ledger().vault, l.inbox + 6));
+
+    // The kernel does the same, and so does whoever goes on by the published data.
+    let refunds = b.deposits[1..5].iter().map(|x| Action::Refund(entry_of(x)));
+    let acts: Vec<_> = std::iter::once(Action::Deposit).chain(refunds).chain([Action::Deposit]).collect();
+    agrees(&l, b.ledger(), &b.deposits, &[], &acts);
+    let mut next = l.clone();
+    next.replay(&b.published()).unwrap();
+    assert_eq!(next.root(), b.ledger().root());
+    // The program that runs a batch on L1 has no such item, and says so before it is asked.
+    assert!(b.l1_items(4).is_none());
+
+    // The book itself: a kind that is no tokens', or with more than the decimals beside it, is no item. Another amount, mint or address is another batch.
+    let at = item_at(&b, 19);
+    let with = |i: usize, w: u64| {
+        let mut b = b.clone();
+        b.tape[at + i] = w;
+        b.run()
+    };
+    for kind in [0, 1, 2, 3, 4, 6, 5 | 1 << 16, 5 | 1 << 40, 0x104] {
+        assert!(matches!(with(13, kind), Err(StepError::Refused)), "{kind:#x}");
+    }
+    for (i, x) in [(0, 1), (4, 1), (8, 1), (12, 1), (13, 1 << 8)] {
+        assert_ne!(with(i, b.tape[at + i] ^ x).unwrap().statement.outs, e.statement.outs, "word {i}");
+    }
+
+    // One proof of it, by whose statement each amount is what it is.
+    let (pre, dep, ex) = (l.root(), b.deposits.clone(), b.exits.clone());
+    let (z, _) = b.prove(BinZkProfile::Everyday80, [5; 32]).unwrap();
+    let ok = |dep: &[Crossing], ex: &[Crossing]| verify_batch_zk(&INST, &pre, dep, ex, BinZkProfile::Everyday80, &z).is_ok();
+    assert!(ok(&dep, &ex));
+    for x in [Crossing { n: 6, ..ex[0] }, Crossing { kind: kind(7), ..ex[0] }, Crossing { data: r(3), ..ex[0] }, Crossing { to: r(42), ..ex[0] }, Crossing { kind: wire::VALUE, ..ex[0] }] {
+        assert!(!ok(&dep, &[&[x][..], &ex[1..]].concat()), "{x:?}");
+    }
+}
+
+/// A transaction pays in lamports, so none of its exits says that it is tokens, whatever evidence it has: L1 would pay it out of what others brought. The kernel here refuses it, and
+/// so does the book, on a tape that has everything else (Lean `Step.exit`, `plain`; `tokens_go_back`).
+#[test]
+fn a_transaction_pays_no_tokens() {
+    let l = ledger();
+    let paid = |lamports| Account::Svm { lamports, token: None, data: wide(&EMPTY_DATA) };
+    let t = |kind| Transaction { salt: r(77), writes: vec![(r(40), paid(800))], legs: vec![], exits: vec![Crossing { to: r(900), n: 200, kind, data: r(5) }], fee: 0 };
+    let run = |kind| {
+        let mut b = Batch::new(INST, &l);
+        b.deposit(r(40), 1_000).unwrap();
+        b.lay(&t(kind), false).unwrap();
+        b.run().map(drop)
+    };
+    for kind in [wire::CALL, 4, 6, 0x604] {
+        run(kind).unwrap();
+        let mut b = Batch::new(INST, &l);
+        b.deposit(r(40), 1_000).unwrap();
+        b.transaction(&t(kind)).unwrap();
+    }
+    for kind in [wire::BACK, wire::TOKEN, wire::token_kind(6), wire::token_kind(255), wire::TOKEN | 1 << 20, wire::TOKEN | 1 << 63] {
+        assert!(matches!(run(kind), Err(StepError::Refused)), "the book: {kind:#x}");
+        let mut b = Batch::new(INST, &l);
+        b.deposit(r(40), 1_000).unwrap();
+        assert!(matches!(b.transaction(&t(kind)), Err(StepError::Shape(_))), "{kind:#x}");
+    }
 }
 
 /// An account of one secret, and what its holder does: pays lamports to itself, and has another key when that is due.

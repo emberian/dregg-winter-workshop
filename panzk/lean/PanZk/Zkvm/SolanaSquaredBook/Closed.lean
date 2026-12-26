@@ -401,19 +401,19 @@ def MembersLeft (H : Comp) (Q : Asked) (P : Permutation) (inst : Dg) (here : Wor
 
 /-! ## The regions -/
 
-def rEntry : Nat := 19
-def rEnd : Nat := 20
-def rSent : Nat := 21
-def rPaid : Nat := 22
-def rConsent : Nat := 23
-def rFloor : Nat := 24
-def rLeg : Nat := 25
-def rAgreed : Nat := 26
-def rMember : Nat := 27
+def rEntry : Nat := 20
+def rEnd : Nat := 21
+def rSent : Nat := 22
+def rPaid : Nat := 23
+def rConsent : Nat := 24
+def rFloor : Nat := 25
+def rLeg : Nat := 26
+def rAgreed : Nat := 27
+def rMember : Nat := 28
 /-- The lane of the first program; the others follow in their order. -/
-def rProg : Nat := 28
+def rProg : Nat := 29
 
-/-- Call the region of the next claim, whose tag is the first word of cell `p`. The regions up to `19` check none. Carried are the chain so far and where it is to
+/-- Call the region of the next claim, whose tag is the first word of cell `p`. The regions up to `20` check none. Carried are the chain so far and where it is to
 end, and how the instance is named: by three words in its messages, and by its digest. -/
 def nextM (p : W .u64) (acc target : DW) (here : W .u64 × W .u64 × W .u64) (inst : DW) : SemM (W .u64) := do
   let t ← consReadW p.toConsPtr
@@ -525,7 +525,7 @@ def hereM (p : W .u64) (inst : DW) (zero : W .u64) : SemM (W .u64 × W .u64 × W
 /-- The leaf of an account of the System program without data. -/
 def walletM (z e k : DW) (one n : W .u64) : SemM DW := chainM z [k, e, ⟨one, n, z.a, z.a⟩, z, z, z]
 
-/-- `21`: a transfer that an entry of the queue ordered. At `p`: the payer, the other, the lifetime, `(lamports, the payer's)`, `(the other's,
+/-- `22`: a transfer that an entry of the queue ordered. At `p`: the payer, the other, the lifetime, `(lamports, the payer's)`, `(the other's,
 whether it was there)`, `(slot, _)`. -/
 def sentProg : SemM (W .u64) := do
   let p ← arg0W
@@ -662,7 +662,7 @@ def paidAmountsM (n l a ls b ld fee : W .u64) : SemM (W .u64 × W .u64 × W .u64
   requireW s₃
   pure (l₁, a₁, b₁)
 
-/-- `22`: a transfer of tokens that an entry of the queue ordered. At `p`: the payer, the two accounts, the lifetime; `(amount, the payer's lamports)`, `(tokens, lamports)` of each
+/-- `23`: a transfer of tokens that an entry of the queue ordered. At `p`: the payer, the two accounts, the lifetime; `(amount, the payer's lamports)`, `(tokens, lamports)` of each
 account, `(slot, _)`; the mint; the data of the first past its amount; the owner of the second, and its data past the amount. -/
 def paidProg : SemM (W .u64) := do
   let p ← arg0W
@@ -778,7 +778,7 @@ def membersM (q n t : W .u64) (vk m : DW) (idx : W .u64) (most : Nat) (acc targe
   let q' ← addKW q 2#64
   callW r q' n (acc.wires ++ target.wires ++ [here.1, here.2.1, here.2.2] ++ inst.wires ++ head.wires ++ m.wires ++ inner.wires ++ [idx, t])
 
-/-- `23`: the present key of an account signs that it is to have another. At `p`: the present key, the account, the next key, `(count, the signature's salt)`,
+/-- `24`: the present key of an account signs that it is to have another. At `p`: the present key, the account, the next key, `(count, the signature's salt)`,
 `(signature, siblings of the one-time key)`. -/
 def consentProg : SemM (W .u64) := do
   let p ← arg0W
@@ -804,7 +804,7 @@ def consentProg : SemM (W .u64) := do
   let q ← addKW p 8#64
   nextM q acc' target here inst
 
-/-- `24`: a key is one of those its floor lists. At `p`: the floor, the key, the root of the list, `(the key's place, its siblings)`. -/
+/-- `25`: a key is one of those its floor lists. At `p`: the floor, the key, the root of the list, `(the key's place, its siblings)`. -/
 def floorProg : SemM (W .u64) := do
   let p ← arg0W
   let acc : DW := dwAt 2
@@ -831,7 +831,7 @@ def floorProg : SemM (W .u64) := do
   let q ← addKW p 8#64
   nextM q acc' target here inst
 
-/-- `25`: a leg under a key of several. At `p`: the transaction, the account, the commitment after, `(lamports, asset)`, `(amount, _)`, the commitment before, the
+/-- `26`: a leg under a key of several. At `p`: the transaction, the account, the commitment after, `(lamports, asset)`, `(amount, _)`, the commitment before, the
 key, `(count, slot)`, `(how many sign, how many there are)`, the digest of the key before its tail; then a lane a member. -/
 def legClaimProg : SemM (W .u64) := do
   let p ← arg0W
@@ -864,7 +864,7 @@ def legClaimProg : SemM (W .u64) := do
   let q ← addKW p 14#64
   membersM q n t vk y nonce legKeys acc' target here inst zero
 
-/-- `26`: a key of several agrees to a change of key. At `p`: the present key, the account, the next key, `(count, _)`, `(how many sign, how many there are)`, the
+/-- `27`: a key of several agrees to a change of key. At `p`: the present key, the account, the next key, `(count, _)`, `(how many sign, how many there are)`, the
 digest of the key before its tail; then a lane a member. -/
 def agreedProg : SemM (W .u64) := do
   let p ← arg0W
@@ -889,7 +889,7 @@ def agreedProg : SemM (W .u64) := do
   let q ← addKW p 8#64
   membersM q n t vk m nonce changeKeys acc' target here inst zero
 
-/-- `27`: a member of a key of several, a lane each. At `p`: its one-time keys' root, `(whether it signs, the signature's salt)`, `(signature, siblings of the
+/-- `28`: a member of a key of several, a lane each. At `p`: its one-time keys' root, `(whether it signs, the signature's salt)`, `(signature, siblings of the
 one-time key)`. Carried beside the claims' chain: the chain of the key so far, what is signed, the digest of the key before its tail, the count, and how many
 have still to sign. -/
 def memberProg : SemM (W .u64) := do
@@ -932,7 +932,7 @@ def memberProg : SemM (W .u64) := do
     nextM p' acc target here inst)
   muxW more o e
 
-/-- `20`: every claim was checked. -/
+/-- `21`: every claim was checked. -/
 def endProg : SemM (W .u64) := do
   sameD (dwAt 2) (dwAt 6)
   constW 0#64

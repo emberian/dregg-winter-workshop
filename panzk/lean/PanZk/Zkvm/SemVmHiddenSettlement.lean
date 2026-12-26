@@ -107,7 +107,7 @@ theorem tiled_hiding_settles {R : Type} [LawfulField R] [DecidableEq R]
     BatchRuns S Qopen cs rows G sh W (rootOf turbo s) inst post n ds es Dg.zero → NextDeposits turbo D cfg s.inbox ds →
     (∃ x acts t, BookStep turbo D (rootOf turbo s) inst post x ∧ x.claims = [] ∧ x.deposits = ds ∧ x.exits = es ∧
       applyAll cfg (sigBackend turbo D inst) s acts = some t ∧ Good t ∧ rootOf turbo t = post ∧
-      t.inbox = s.inbox + ds.length ∧ w64 acts.length = n ∧ acts.flatMap exitsOf = es.map fun e => (native, e.n.toNat)) ∨
+      t.inbox = s.inbox + ds.length ∧ w64 acts.length = n ∧ acts.flatMap exitsOf = es.map fun e => e.pays) ∨
     Broken turbo D ∨ Few S Qopen cs (totalBound R G T rows) bank A := by
   intro G T D cfg hsh runs checks nd
   by_cases few : Few S Qopen cs (totalBound R G T rows) bank A

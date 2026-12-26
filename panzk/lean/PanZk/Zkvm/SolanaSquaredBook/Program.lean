@@ -20,7 +20,8 @@ a new one where the place is free, and `refund` gives them back where another ac
 message whose signers signed it above. `call` takes one: its lamports go to the account that pays for the message, and the next thing
 to end is that message's transaction, whose evidence says `posted` where another's has signatures. `bounce` gives one back instead, and claims that its message does not run (`stuckOf`). A batch
 that takes a call in has done one or the other. Or it may be an **account** of a Solana program, with its data: `arrive` puts it at its address, or
-`bounce` gives it back.
+`bounce` gives it back. An entry of **tokens** goes back whole (`tokens`): lamports are the one asset of the layer above that the book keeps, and nothing of the
+ledger is asked, so no such entry is ever in the way.
 
 **What it leaves as claims**: a claim is a digest of a statement somebody else must check (`Meaning`, in `Sound`):
 accepted evidence for writes, the present key's consent to a change of key, that a key refines a floor, and a leg whose proof
@@ -167,6 +168,22 @@ def kCall : Word := 1#64
 def kAccount : Word := 2#64
 /-- Up only: the entry of the queue numbered in `data`, back to whom it named. -/
 def kBack : Word := 3#64
+/-- Tokens of the layer above: the first byte of the kind. The second is the mint's decimals. Down, `data` is of who has them back and the mint; up, it is the mint. -/
+def kToken : Word := 5#64
+
+/-- What crosses is tokens, and no lamports. -/
+def Crossing.token (x : Crossing) : Bool := x.kind &&& 0xff#64 == kToken
+
+/-- The lamports that cross. -/
+def Crossing.lamports (x : Crossing) : Nat := if x.token then 0 else x.n.toNat
+
+theorem Crossing.token_iff {x : Crossing} : x.token = true ↔ x.kind &&& 0xff#64 = kToken := beq_iff_eq
+
+theorem Crossing.lamports_of {x : Crossing} (h : x.kind &&& 0xff#64 ≠ kToken) : x.lamports = x.n.toNat := by
+  unfold Crossing.lamports; rw [ite_eq_right fun t => h (token_iff.1 t)]
+
+theorem Crossing.lamports_token {x : Crossing} (h : x.kind &&& 0xff#64 = kToken) : x.lamports = 0 := by
+  unfold Crossing.lamports; rw [ite_eq_left (token_iff.2 h)]
 
 /-- The data of an entry: who has it back, and the digest of what it carries, zero for lamports alone. -/
 def carried (H : Comp) (back what : Dg) : Dg := H back what
@@ -302,9 +319,10 @@ inductive Step : Nat → Cx → Left → Cx → Prop where
       Step 8 c { claims := if signed then [] else [chain H (legOf c.tx k cm' d0 a d1 cm vk c.inst n c.slot)] }
         { c with acc := acc', nm := H c.nm k, fn := fn', fa := fa', fv := fv', op := 2#64
                  ev := chainFrom H c.ev [⟨7#64, 0#64, 0#64, 0#64⟩, chain H (callOf c.tx k cm' d0 a d1)] }
-  /-- More than a payment only beside evidence, which says what the message asks for; and nothing else gives an entry back. -/
+  /-- More than a payment only beside evidence, which says what the message asks for; and nothing else gives an entry back. It is paid in lamports, so it is never
+  of the kind that is paid in tokens. -/
   | exit (c : Cx) (x : Crossing) (rest : Dg) (opened : c.op ≠ 0#64) (amount : x.n.toNat < lim) (small : Small (c.fn + x.n))
-      (held : (c.vault - x.n).toNat < lim) (told : x.kind = kValue ∨ c.wr = 1#64) (own : x.kind ≠ kBack)
+      (held : (c.vault - x.n).toNat < lim) (told : x.kind = kValue ∨ c.wr = 1#64) (own : x.kind ≠ kBack) (plain : x.kind &&& 0xff#64 ≠ kToken)
       (hp : Q ⟨8#64, x.n, x.kind, 0#64⟩ rest ∧ Q x.data (H ⟨8#64, x.n, x.kind, 0#64⟩ rest) ∧
         Q x.to (H x.data (H ⟨8#64, x.n, x.kind, 0#64⟩ rest)))
       (owes : c.pay = H x.to (H x.data (H ⟨8#64, x.n, x.kind, 0#64⟩ rest)))
@@ -371,6 +389,12 @@ inductive Step : Nat → Cx → Left → Cx → Prop where
         (chain H (solRec k what ⟨1#64, l + n, 0#64, 0#64⟩)) c.acc acc') (hd : Q back what) :
       Step 18 c { deposits := [⟨k, n, kAccount, carried H back what⟩], acts := 1 }
         { c with acc := acc', inbox := c.inbox + 1#64, vault := c.vault + n }
+  /-- An entry of tokens goes back whole: the book keeps no asset of the layer above but lamports. `kind` is `kToken` with the mint's decimals in its second byte, and
+  `mint` the mint's address. -/
+  | tokens (c : Cx) (k back mint : Dg) (n kind : Word) (token : kind &&& 0xff#64 = kToken) (low : kind.toNat < 2 ^ 16) (idle : c.op = 0#64)
+      (room : c.inbox + 1#64 ≠ 0#64) (hd : Q back mint) :
+      Step 19 c { deposits := [⟨k, n, kind, carried H back mint⟩], exits := [⟨back, n, kind, mint⟩], acts := 1 }
+        { c with inbox := c.inbox + 1#64 }
   /-- An account of a key, at the address of what it is made of (`homeOf`). `l` lamports are there already, or nothing is. -/
   | create (c : Cx) (k vk fl cm acc' r : Dg) (floored there : Bool) (number l : Word) (idle : c.op = 0#64) (some_ : vk ≠ Dg.zero)
       (plain : floored = false → fl = Dg.zero) (known : Put H Q (slotOf vk) vk vk c.reg r)
@@ -808,14 +832,18 @@ def tagM (t : W .u64) : SemM (W .mask) := do
   pure y
 
 /-- What every entry does beside its account: the queue's count, the digest of the entries taken in, the number of actions. -/
-def queueM (c : CW) (k data : DW) (n kind zero one : W .u64) : SemM (W .u64 × DW × W .u64) := do
-  amountM n
+def takeM (c : CW) (k data : DW) (n kind zero one : W .u64) : SemM (W .u64 × DW × W .u64) := do
   let inbox ← c.inbox +w one
   let ok ← neZeroW inbox
   requireW ok
   let deposits ← chainM c.deposits [k, data, ⟨one, n, kind, zero⟩]
   let acts ← c.acts +w one
   pure (inbox, deposits, acts)
+
+/-- The same of an entry of lamports. -/
+def queueM (c : CW) (k data : DW) (n kind zero one : W .u64) : SemM (W .u64 × DW × W .u64) := do
+  amountM n
+  takeM c k data n kind zero one
 
 /-- `5`: the record, then `(amount, siblings)`, `_`, the entry's data. -/
 def depositProg : SemM (W .u64) := do
@@ -1056,6 +1084,12 @@ def exitProg : SemM (W .u64) := do
   let back ← kind === three
   let own ← ~w back
   requireW own
+  let byte ← constW 0xff#64
+  let low ← kind &&w byte
+  let five ← constW 5#64
+  let token ← low === five
+  let plain ← ~w token
+  requireW plain
   let fn ← c.fn +w n
   smallM fn
   let vault ← c.vault -w n
@@ -1361,6 +1395,33 @@ def arriveProg : SemM (W .u64) := do
   let q ← addKW p 8#64
   jumpM q { c with acc, inbox, vault, deposits, acts }
 
+/-- `19`: whom tokens were for; who has them back; the mint; `(amount, kind)`. -/
+def tokensProg : SemM (W .u64) := do
+  let p ← arg0W
+  let c := cw
+  let zero ← constW 0#64
+  let one ← constW 1#64
+  let two ← constW 2#64
+  requireEqW c.op zero
+  let k ← readD p
+  let p₁ ← addKW p 2#64
+  let back ← readD p₁
+  let p₂ ← addKW p 4#64
+  let mint ← readD p₂
+  let p₃ ← addKW p 6#64
+  let (n, kind) ← consReadW p₃.toConsPtr
+  let byte ← constW 0xff#64
+  let low ← kind &&w byte
+  let five ← constW 5#64
+  requireEqW low five
+  let top ← constW 0x10000#64
+  requireLtW kind top
+  let data ← hashD back mint
+  let (inbox, deposits, acts) ← takeM c k data n kind zero one
+  let exits ← chainM c.exits [back, mint, ⟨two, n, kind, zero⟩]
+  let q ← addKW p 8#64
+  jumpM q { c with inbox, deposits, exits, acts }
+
 /-- `14`: the key; its floor; its commitment; `(siblings of the place, of the key in the registry)`, `(whether it has a floor, its maker's number)`,
 `(whether lamports are there, how many)`. The address is made here (`homeOf`). -/
 def createProg : SemM (W .u64) := do
@@ -1473,14 +1534,15 @@ def registerSrc : SemSrc := SemM.regionC 15 "ssq_register" 1 ncarry registerProg
 def callSrc : SemSrc := SemM.regionC 16 "ssq_call" 1 ncarry callProg
 def bounceSrc : SemSrc := SemM.regionC 17 "ssq_bounce" 1 ncarry bounceProg
 def arriveSrc : SemSrc := SemM.regionC 18 "ssq_arrive" 1 ncarry arriveProg
+def tokensSrc : SemSrc := SemM.regionC 19 "ssq_tokens" 1 ncarry tokensProg
 
 /-- **The SolanaSquared step book.** -/
 def solanaSquaredStepBook : SemBook where
-  name := "solana_squared_step_v5"
+  name := "solana_squared_step_v6"
   hashKind := .turboShake12
   rootMode := .arenaHashPtr
   srcs := [entrySrc, climbSrc, sigSrc, haltSrc, tickSrc, depositSrc, beginSrc, writeSrc, legSrc, exitSrc, finishSrc, upgradeSrc,
-    creditSrc, refundSrc, createSrc, registerSrc, callSrc, bounceSrc, arriveSrc]
+    creditSrc, refundSrc, createSrc, registerSrc, callSrc, bounceSrc, arriveSrc, tokensSrc]
 
 /-- Four public argument words, the instance; thirteen public outputs, `Ac.words`. -/
 def stepAbi : StateAbi := ⟨4, 13⟩

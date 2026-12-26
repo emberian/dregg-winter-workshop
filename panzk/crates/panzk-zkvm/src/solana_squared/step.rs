@@ -18,7 +18,7 @@
 //!   check (Lean `Meaning`). [`BatchZk::claims`] lists them, and a [`claims::ClaimBundle`] shows them to a receiver: the
 //!   evidence of a Solana transaction, the proof of a leg under a key the program does not read, a consent, a floor.
 //! * A deposit is never in the way. It goes to a key's account, to a Solana account, to a new one where the place is
-//!   free, and where it is not, back to its own address as an exit ([`Batch::deposit`]; Lean `deposit_never_blocks`).
+//!   free, and where it is not, back to its own address as an exit ([`Batch::deposit`]; Lean `deposit_never_blocks`). An entry of tokens goes back whole ([`Batch::tokens_back`]).
 //! * A transaction's digest names its exits ([`tx_of`]), so whoever signs a leg of it signs who is paid (Lean `step_pays`).
 //! * A mint is registered by its entry, whose first word is its asset's id ([`asset_of`]). The registry has one place for all
 //!   entries of one id, so no two mints share an asset (Lean `one_mint_an_asset`).
@@ -723,6 +723,23 @@ impl Batch {
         Ok(())
     }
 
+    /// Take in the next entry made above, `amount` tokens of the mint at `mint` for `to`, and give them back whole to `back`. Nothing is asked of the accounts here and nothing is
+    /// claimed, so no such entry holds up the queue (Lean `Step.tokens`, `tokens_never_block`). `to` is whom the entry names; it may have an account here or none.
+    pub fn tokens_back(&mut self, to: Root, amount: u64, back: Root, mint: Root, decimals: u8) -> Result<(), StepError> {
+        if self.exits.len() >= dsig_solana_wire::bridge_vault::MAX_EXITS {
+            return Err(StepError::Shape("more exits than a settlement records"));
+        }
+        let x = Crossing::token_back(back, amount, decimals, mint);
+        self.tag(19);
+        self.tape.extend([to, back, mint].concat());
+        self.tape.extend([amount, x.kind, 0, 0]);
+        self.exits.push(x);
+        self.ledger.inbox += 1;
+        self.deposits.push(Crossing { to, data: carried(&back, &mint), ..x });
+        self.acts += 1;
+        Ok(())
+    }
+
     /// Take in the next entry made above, a call: its lamports go to `to`, which pays for the message, and the message's transaction `t` runs.
     /// On an error the batch is as it was.
     pub fn call(&mut self, to: Root, lamports: u64, back: Root, t: &Transaction) -> Result<(), StepError> {
@@ -873,10 +890,15 @@ impl Batch {
         if self.exits.len().saturating_add(t.exits.len()) > dsig_solana_wire::bridge_vault::MAX_EXITS {
             return Err(StepError::Shape("more exits than a settlement records"));
         }
-        // More than a payment is beside evidence (Lean `Step.exit`, `told`).
-        if t.exits.iter().any(|x| x.kind == wire::BACK || (x.kind != wire::VALUE && t.writes.is_empty())) {
+        // More than a payment is beside evidence, and an entry's return and tokens are no transaction's to pay (Lean `Step.exit`: `told`, `own`, `plain`).
+        if t.exits.iter().any(|x| x.kind == wire::BACK || x.is_token() || (x.kind != wire::VALUE && t.writes.is_empty())) {
             return Err(StepError::Shape("an exit that is not a transaction's to make"));
         }
+        self.lay(t, ordered)
+    }
+
+    /// The items of [`Self::perform`], whatever kinds the exits are of.
+    fn lay(&mut self, t: &Transaction, ordered: bool) -> Result<(), StepError> {
         // What is owed before each exit, then nothing. Keep the full digest
         // for both the transaction and its header.
         let mut suffix = vec![ZERO; t.exits.len() + 1];
@@ -975,7 +997,8 @@ impl Batch {
     }
 
     /// The tape as the L1 program reads it, item by item: [`ledger_run`]'s bytes, a signature in as many items
-    /// as `shown` values at a time make. `None` when the batch leaves a claim, which L1 has nobody to check for it.
+    /// as `shown` values at a time make. `None` when the batch leaves a claim, which L1 has nobody to check for it, or takes in tokens: a vault that settles by such runs has no
+    /// entry of them.
     pub fn l1_items(&self, shown: usize) -> Option<Vec<Vec<u8>>> {
         use dsig_solana_wire::ledger_run as l1;
         let le = |w: &[u64]| w.iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<u8>>();
@@ -1340,7 +1363,7 @@ impl HiddenBatch {
     pub fn verify_in(
         &self, room: &'static CondSClkEnvelope, actions: u64, inst: &Root, pre: &Root, deposits: &[Crossing], exits: &[Crossing], profile: BinZkProfile,
     ) -> Result<(), SemVmError> {
-        if deposits.iter().chain(exits).any(|x| x.n >= LIMIT) {
+        if deposits.iter().chain(exits).any(|x| x.lamports() >= LIMIT) {
             return Err(SemVmError::InvalidStatement("an amount the program does not take".into()));
         }
         let fuel = room.resolved_fuel_bucket(step_book()).fuel_envelope;
@@ -1356,7 +1379,7 @@ impl HiddenBatch {
 pub fn verify_batch_zk(
     inst: &Root, pre: &Root, deposits: &[Crossing], exits: &[Crossing], profile: BinZkProfile, b: &BatchZk,
 ) -> Result<(), SemVmError> {
-    if deposits.iter().chain(exits).any(|x| x.n >= LIMIT) {
+    if deposits.iter().chain(exits).any(|x| x.lamports() >= LIMIT) {
         return Err(SemVmError::InvalidStatement("an amount the program does not take".into()));
     }
     let statement = b.statement(inst, pre, deposits, exits).ok_or(SemVmError::InvalidStatement("a claim the program does not make".into()))?;

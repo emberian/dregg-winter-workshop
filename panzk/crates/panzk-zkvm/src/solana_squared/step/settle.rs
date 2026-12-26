@@ -13,7 +13,7 @@ use dsig_solana_wire::keccak::HostKeccak256;
 use super::super::batch::{Availability, BatchError, Place, exit_tree, light_header, publish};
 use super::super::evidence::{Exit, StepChain, World};
 use super::super::operator::{Certificate, Step};
-use super::super::{Account, Deposit, Digest, NATIVE};
+use super::super::{Account, Deposit, Digest};
 use super::claims::ClaimBundle;
 use super::{Batch, BatchZk, DEPTH, FUEL, Ledger, Root, ZERO, chain, h, narrow, place, record, step_book, wide};
 
@@ -37,9 +37,9 @@ pub struct Settled {
     pub availability: Availability,
 }
 
-/// The entries of lamports as a step ledger's digests have them.
+/// The entries as a step ledger's digests have them.
 pub fn crossings(deposits: &[Deposit]) -> Result<Vec<Crossing>, BatchError> {
-    deposits.iter().map(|d| d.crossing().filter(|_| d.asset == NATIVE).ok_or(BatchError::Deposits)).collect()
+    deposits.iter().map(|d| d.taken().ok_or(BatchError::Deposits)).collect()
 }
 
 /// The header of a batch that takes the ledger `pre`, whose first untaken deposit is number `inbox`, to `post`.
@@ -63,7 +63,8 @@ pub fn header_of(
         inbox: inbox + deposits.len() as u64,
         inbox_chain: link,
         exits_root: exit_tree(&at.instance, at.seq, exits).0,
-        exits_total: exits.iter().try_fold(0u64, |s, e| s.checked_add(e.amount)).ok_or(BatchError::Exits)?,
+        // Lamports alone: tokens leave from their own reserves.
+        exits_total: exits.iter().try_fold(0u64, |s, e| s.checked_add(e.lamports())).ok_or(BatchError::Exits)?,
         tip: at.tip,
         trail: at.trail,
     })

@@ -458,7 +458,7 @@ pub struct Deposit {
     pub kind: u64,
     /// Whose address above has the lamports back if it does not stay.
     pub back: [u8; 32],
-    /// The salt of a call's message, or the marked digest of an account ([`dsig_solana_wire::crossing::marked`]); zero with lamports alone.
+    /// The salt of a call's message, or the marked digest of an account ([`dsig_solana_wire::crossing::marked`]), or the mint of tokens; zero with lamports alone.
     pub what: step::Root,
 }
 
@@ -503,7 +503,13 @@ impl Deposit {
         (self.to[32..] == [0; 18]).then(|| Crossing { to: dg(&self.to), n: self.amount, kind: self.kind, data: self.data() })
     }
 
-    /// The same, for `back` to have back.
+    /// The same of an entry that a step ledger takes: lamports with what they bring, or tokens, which go back. An amount of another asset that is not said to be
+    /// tokens is neither.
+    pub fn taken(&self) -> Option<Crossing> {
+        self.crossing().filter(|x| x.is_token() || self.asset == NATIVE)
+    }
+
+    /// Lamports alone for `to`, for `back` to have back.
     pub fn value_back(amount: u64, to: Key, back: [u8; 32]) -> Self {
         Deposit { asset: NATIVE, amount, to, kind: VALUE, back, what: step::ZERO }
     }

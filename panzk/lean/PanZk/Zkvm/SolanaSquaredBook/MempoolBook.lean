@@ -49,6 +49,9 @@ theorem not_back {i : Word} {es : List Crossing} (h : BackFrom (i.toNat + 1) es)
   simp only [Dg.mk.injEq, and_true] at e
   subst e; omega
 
+theorem no_back {es : List Crossing} (h : ∀ e ∈ es, e.kind ≠ kBack) (i : Word) : wentBack es i = false :=
+  List.any_eq_false.2 fun e m q => by simp only [Bool.and_eq_true, beq_iff_eq] at q; exact h e m q.1
+
 theorem wentBack_append (a b : List Crossing) (i : Word) : wentBack (a ++ b) i = (wentBack a i || wentBack b i) := List.any_append
 
 theorem next_word {i : Word} (room : i + 1#64 ≠ 0#64) : (i + 1#64).toNat = i.toNat + 1 := by
@@ -95,13 +98,11 @@ theorem acts_at_least {k : Nat} {c : Cx} {x : Left} {r : Dg} (run : Run H Q k c 
       rw [ei] at hb hf ha
       refine ⟨fun e m k => (List.mem_append.1 m).elim (fun m => absurd k (he e m)) fun m => hb e m k, by simpa [Left.add, hd] using hf, ?_⟩
       simp only [Left.add, hd, List.nil_append]
-      have none_ : ∀ j, wentBack x.exits j = false := fun j => List.any_eq_false.2 fun e m q => by
-        simp only [Bool.and_eq_true, beq_iff_eq] at q; exact he e m q.1
-      rw [owes_skip hf fun j _ => none_ j]
+      rw [owes_skip hf fun j _ => no_back he j]
       omega
     -- An item that is an entry, and is done with it or, a call, goes on.
     have entry : ∀ (d : Crossing), c.op = 0#64 → c.inbox + 1#64 ≠ 0#64 → c'.inbox = c.inbox + 1#64 → x.deposits = [d] → x.acts = 1 →
-        (x.exits = [] ∧ (d.kind = kCall → c'.op ≠ 0#64) ∨ (∃ b n, x.exits = [givenBack b n c.inbox]) ∧ c'.op = 0#64) → Least c (x.add y) :=
+        ((∀ e ∈ x.exits, e.kind ≠ kBack) ∧ (d.kind = kCall → c'.op ≠ 0#64) ∨ (∃ b n, x.exits = [givenBack b n c.inbox]) ∧ c'.op = 0#64) → Least c (x.add y) :=
       fun d idle room ei hd hn how => by
         have en := next_word room
         rw [ei] at hb hf ha
@@ -112,19 +113,19 @@ theorem acts_at_least {k : Nat} {c : Cx} {x : Left} {r : Dg} (run : Run H Q k c 
         · intro e m k
           rcases List.mem_append.1 m with m | m
           · rcases how with ⟨z, _⟩ | ⟨⟨b, n, z⟩, _⟩
-            · rw [z] at m; cases m
+            · exact absurd k (z e m)
             · rw [z] at m; rw [List.mem_singleton.1 m]; exact ⟨_, rfl, Nat.le_refl _⟩
           · exact (hb.mono (Nat.le_succ _)) e m k
         · simp only [Left.add, hd, hn, List.cons_append, List.nil_append, idle, ite_true, Nat.add_zero, owes]
           have skip : owes (x.exits ++ y.exits) (c.inbox + 1#64) y.deposits = owes y.exits (c.inbox + 1#64) y.deposits :=
             owes_skip hf fun j g => by
               rcases how with ⟨z, _⟩ | ⟨⟨b, n, z⟩, _⟩
-              · rw [z]; rfl
+              · exact no_back z j
               · rw [z, back_word]
                 exact decide_eq_false fun q => by rw [← q, en] at g; omega
           rw [skip, wentBack_append, none_, Bool.or_false]
           rcases how with ⟨z, call⟩ | ⟨⟨b, n, z⟩, _⟩
-          · rw [z]
+          · rw [no_back z]
             by_cases kd : d.kind = kCall
             · rw [ite_eq_right (call kd)] at ha
               split <;> omega
@@ -138,12 +139,15 @@ theorem acts_at_least {k : Nat} {c : Cx} {x : Left} {r : Dg} (run : Run H Q k c 
     | leg _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ opened => exact plain rfl rfl (fun _ m => nomatch m) (by simp [opened])
     | exit _ e _ opened _ _ _ _ own => exact plain rfl rfl (fun _ m => by rw [List.mem_singleton.1 m]; exact own) (by simp [opened])
     | finish _ _ _ opened => exact plain rfl rfl (fun _ m => nomatch m) (by simp [opened])
-    | deposit _ _ _ _ _ _ _ _ _ _ _ idle room => exact entry _ idle room rfl rfl rfl (.inl ⟨rfl, fun e => absurd e (show kValue ≠ kCall by decide)⟩)
-    | credit _ _ _ _ _ _ _ _ idle room => exact entry _ idle room rfl rfl rfl (.inl ⟨rfl, fun e => absurd e (show kValue ≠ kCall by decide)⟩)
+    | deposit _ _ _ _ _ _ _ _ _ _ _ idle room => exact entry _ idle room rfl rfl rfl (.inl ⟨(fun _ m => nomatch m), fun e => absurd e (show kValue ≠ kCall by decide)⟩)
+    | credit _ _ _ _ _ _ _ _ idle room => exact entry _ idle room rfl rfl rfl (.inl ⟨(fun _ m => nomatch m), fun e => absurd e (show kValue ≠ kCall by decide)⟩)
     | refund _ _ _ _ _ _ _ _ _ back _ n idle room => exact entry _ idle room rfl rfl rfl (.inr ⟨⟨back, n, rfl⟩, idle⟩)
-    | arrive _ _ _ _ _ _ _ _ idle room => exact entry _ idle room rfl rfl rfl (.inl ⟨rfl, fun e => absurd e (show kAccount ≠ kCall by decide)⟩)
+    | arrive _ _ _ _ _ _ _ _ idle room => exact entry _ idle room rfl rfl rfl (.inl ⟨(fun _ m => nomatch m), fun e => absurd e (show kAccount ≠ kCall by decide)⟩)
+    | tokens _ _ _ _ _ kind token _ idle room =>
+      exact entry _ idle room rfl rfl rfl (.inl ⟨fun _ m => by rw [List.mem_singleton.1 m]; exact fun e : kind = kBack => absurd (e ▸ token) (by decide),
+        fun e : kind = kCall => absurd (e ▸ token) (by decide)⟩)
     | bounce _ _ back _ n _ _ idle room => exact entry _ idle room rfl rfl rfl (.inr ⟨⟨back, n, rfl⟩, idle⟩)
-    | call _ _ _ _ _ _ _ _ _ _ _ idle room => exact entry _ idle room rfl rfl rfl (.inl ⟨rfl, fun _ => show (1#64 : Word) ≠ 0#64 by decide⟩)
+    | call _ _ _ _ _ _ _ _ _ _ _ idle room => exact entry _ idle room rfl rfl rfl (.inl ⟨(fun _ m => nomatch m), fun _ => show (1#64 : Word) ≠ 0#64 by decide⟩)
 
 /-- What L1 or a member sees as an entry that does not stay is one: in the state with that root no account can take it, or it is a call that `law` has nothing for.
 
@@ -186,7 +190,7 @@ theorem Ends.before {s t : L2State} {n : Nat} {r : Dg} (h : Ends H Q cfg be law 
 /-- The equality passes to the rest of the run. -/
 theorem owes_rest {c c' : Cx} {x y : Left} (l : Least c' y) (d : Crossing) (_idle : c.op = 0#64) (room : c.inbox + 1#64 ≠ 0#64)
     (ei : c'.inbox = c.inbox + 1#64) (hd : x.deposits = [d]) (hn : x.acts = 1)
-    (he : x.exits = [] ∨ ∃ b n, x.exits = [givenBack b n c.inbox])
+    (he : x.exits = [] ∨ (∃ b n, x.exits = [givenBack b n c.inbox]) ∨ (∀ e ∈ x.exits, e.kind ≠ kBack) ∧ d.kind ≠ kCall)
     (exact_ : (x.add y).acts = owes (x.add y).exits c.inbox (x.add y).deposits) :
     y.acts = owes y.exits c'.inbox y.deposits + (if d.kind = kCall ∧ x.exits = [] then 1 else 0) := by
   have en := next_word room
@@ -194,18 +198,20 @@ theorem owes_rest {c c' : Cx} {x y : Left} (l : Least c' y) (d : Crossing) (_idl
   have none_ : wentBack y.exits c.inbox = false := not_back (by have := l.back; rwa [ei, en] at this)
   simp only [Left.add, hd, hn, List.cons_append, List.nil_append, owes] at exact_
   rw [← ei, owes_skip hf fun j g => by
-    rcases he with z | ⟨b, n, z⟩
+    rcases he with z | ⟨b, n, z⟩ | ⟨z, _⟩
     · rw [z]; rfl
     · rw [z, back_word]
-      exact decide_eq_false fun q => by rw [← q, ei, en] at g; omega] at exact_
+      exact decide_eq_false fun q => by rw [← q, ei, en] at g; omega
+    · exact no_back z j] at exact_
   rw [wentBack_append, none_, Bool.or_false] at exact_
-  rcases he with z | ⟨b, n, z⟩
+  rcases he with z | ⟨b, n, z⟩ | ⟨_, kd⟩
   · rw [z] at exact_ ⊢
     by_cases kd : d.kind = kCall
     · simp only [kd, wentBack, List.any_nil, and_self, ite_true] at exact_ ⊢; omega
     · simp only [kd, false_and, ite_false] at exact_ ⊢; omega
   · rw [z, back_word, ite_eq_right (by simp)] at exact_
     rw [z, ite_eq_right (by simp)]; omega
+  · simp only [kd, false_and, ite_false] at exact_ ⊢; omega
 
 /-- **A run that has just as many actions as its entries come to is of entries alone.** -/
 theorem run_entries [Nonempty P] (nb : ¬ Broken H Q) (bc : BookCfg H Q cfg) (honest : Honest H Q cfg be law) {inst : Dg} (sigs : TakesSigs H Q be inst)
@@ -268,7 +274,7 @@ theorem run_entries [Nonempty P] (nb : ¬ Broken H Q) (bc : BookCfg H Q cfg) (ho
           · cases q
           · cases q
         · cases this
-      have e' := owes_rest least _ idle room rfl rfl rfl (.inr ⟨_, _, rfl⟩) e
+      have e' := owes_rest least _ idle room rfl rfl rfl (.inr (.inl ⟨_, _, rfl⟩)) e
       have ei : t.inbox = s.inbox + 1 := by rw [h'.inbox, succ_word room, ← h.inbox]
       exact (go t idle (by simpa using e') h' (by rw [ei]; exact nd)).before ei fun _ _ took => ⟨_, .refund _ first rfl why ap took⟩
     | arrive _ k acc' back what l n there idle room amount fresh total held_ old new put hd =>
@@ -280,11 +286,23 @@ theorem run_entries [Nonempty P] (nb : ¬ Broken H Q) (bc : BookCfg H Q cfg) (ho
       have e' := owes_rest least _ idle room rfl rfl rfl (.inl rfl) e
       have ei : t.inbox = s.inbox + 1 := by rw [h'.inbox, succ_word room, ← h.inbox]
       exact (go t idle (by simpa [show kAccount ≠ kCall by decide] using e') h' (by rw [ei]; exact nd)).before ei fun _ _ took => ⟨_, .value _ first rfl ap took⟩
+    | tokens _ k back mint n kind token low idle room hd =>
+      obtain ⟨go, _⟩ := ih rfl hy
+      refine ⟨fun s _ e h nd => ?_, fun _ _ _ _ _ _ _ h _ _ _ => absurd idle h.busy⟩
+      obtain ⟨⟨d, first, is⟩, nd⟩ := NextDeposits.tail nd
+      rw [is.tokens nb token hd] at first
+      obtain ⟨t, ap, h'⟩ := tokens_refines (be := be) bc h room first
+      have why : credit cfg s ⟨mintAsset mint, n.toNat, wide k, none, none⟩ = none := by simp [credit, credited, bc.unbridged]
+      have call : kind ≠ kCall := fun e => by rw [e] at token; exact absurd token (by decide)
+      have back_ : kind ≠ kBack := fun e => by rw [e] at token; exact absurd token (by decide)
+      have e' := owes_rest least _ idle room rfl rfl rfl (.inr (.inr ⟨fun _ m => by rw [List.mem_singleton.1 m]; exact back_, call⟩)) e
+      have ei : t.inbox = s.inbox + 1 := by rw [h'.inbox, succ_word room, ← h.inbox]
+      exact (go t idle (by simpa [call] using e') h' (by rw [ei]; exact nd)).before ei fun _ _ took => ⟨_, .refund _ first rfl why ap took⟩
     | bounce _ k back s₀ n kind more idle room amount hd h₁ h₂ hs =>
       obtain ⟨go, _⟩ := ih rfl hy
       refine ⟨fun s _ e h nd => ?_, fun _ _ _ _ _ _ _ h _ _ _ => absurd idle h.busy⟩
       obtain ⟨⟨d, first, is⟩, next⟩ := NextDeposits.tail nd
-      have e' := owes_rest least _ idle room rfl rfl rfl (.inr ⟨_, _, rfl⟩) e
+      have e' := owes_rest least _ idle room rfl rfl rfl (.inr (.inl ⟨_, _, rfl⟩)) e
       obtain ⟨p, hp⟩ := stuck_held (held_list nb hs (hx _ (List.mem_singleton.2 rfl)))
       rw [← h.root] at hp
       have stays := fun v => honest s v _ p h.good h.within (h.rootIn h₁ h₂) hp
@@ -330,7 +348,7 @@ theorem run_entries [Nonempty P] (nb : ¬ Broken H Q) (bc : BookCfg H Q cfg) (ho
       refine ⟨fun _ idle _ _ _ => absurd idle opened, fun s salt items gs l₁ l e h mem w nd => ?_⟩
       obtain ⟨it, g, l', _, h'⟩ := leg_refines nb h sigs later tag room moved lamports flow old new put hl hn he sig hx
       exact go s salt _ _ _ _ (by simpa [Left.add] using e) h' (List.mem_append_left _ mem) w nd
-    | exit _ z rest_ opened amount small held_ told own hp owed_ he =>
+    | exit _ z rest_ opened amount small held_ told own _ hp owed_ he =>
       obtain ⟨_, go⟩ := ih rfl hy
       refine ⟨fun _ idle _ _ _ => absurd idle opened, fun s salt items gs l₁ l e h mem w nd => ?_⟩
       refine go s salt _ _ _ _ ?_ (exit_refines h amount small held_ he) (List.mem_append_left _ mem) w nd

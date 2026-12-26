@@ -329,7 +329,7 @@ theorem runs_settle {cfg : Config} (bc : BookCfg H Q cfg) {inst pre post : Dg} {
     (h : Runs H Q Says inst pre post (n :: (Dg.zero.words ++ ((chain H (inBlocks ds)).words ++ (chain H (outBlocks es)).words))))
     {s : L2State} (g : Good s) (w : StateIn H Q s) (ri : RootIn H Q s) (e : rootOf H s = pre) (nd : NextDeposits H Q cfg s.inbox ds) :
     Book.Broken H Q ∨ ∃ (acts : List (Action Unit)) (s' : L2State), applyAll cfg (insideBackend H Q Says inst) s acts = some s' ∧ Good s' ∧ StateIn H Q s' ∧ RootIn H Q s' ∧
-      rootOf H s' = post ∧ acts.length < 2 ^ 64 ∧ acts.length = n.toNat ∧ w64 acts.length = n ∧ acts.flatMap exitsOf = es.map fun e => (native, e.n.toNat) :=
+      rootOf H s' = post ∧ acts.length < 2 ^ 64 ∧ acts.length = n.toNat ∧ w64 acts.length = n ∧ acts.flatMap exitsOf = es.map fun e => e.pays :=
   closing_settles (cl := []) bc (insideBackend_sigs inst) (fun _ m => m.held) trivial (fun _ m => absurd m List.not_mem_nil) hd he h.unfold g w ri e nd
 
 open Classical in
@@ -386,7 +386,7 @@ theorem TakesSigs.more {P : Type} {be : Backend P} (T : Digest → LegStatement 
 /-- Flattening a traversal of a span accounts for all its actions and exits, in order. -/
 theorem passes_totals {P : Type} {cfg : Config} {be : Backend P} :
     ∀ {ps : List Part} {as : List (List (Action P))} {s t : L2State}, Passes H cfg be s ps as t →
-      as.flatten.length = (total ps).acts ∧ as.flatten.flatMap exitsOf = (total ps).exits.map fun e => (native, e.n.toNat)
+      as.flatten.length = (total ps).acts ∧ as.flatten.flatMap exitsOf = (total ps).exits.map fun e => e.pays
   | [], [], _, _, _ => ⟨rfl, rfl⟩
   | p :: ps, a :: as, _, _, h => by
     obtain ⟨_, _, _, _, len, ex, rest⟩ := h
@@ -415,7 +415,7 @@ theorem root_settles_on_l1 {M : Type} {cfg : Config} (bc : BookCfg H Q cfg) (N :
         ∃ (as : List (List (Action (Seen M)))) (s' : L2State), Passes H cfg (withLegs (l1Backend H Q N inst) (Shows H Q Says inst)) s ps as s' ∧
           applyAll cfg (withLegs (l1Backend H Q N inst) (Shows H Q Says inst)) s as.flatten = some s' ∧ Good s' ∧ rootOf H s' = post ∧
           as.flatten.length < 2 ^ 64 ∧ as.flatten.length = acts.toNat ∧ w64 as.flatten.length = acts ∧
-          as.flatten.flatMap exitsOf = es.map fun e => (native, e.n.toNat) := by
+          as.flatten.flatMap exitsOf = es.map fun e => e.pays := by
   haveI : Nonempty (Seen M) := ⟨.oneTime default []⟩
   by_cases nb : Book.Broken H Q
   · exact .inl nb

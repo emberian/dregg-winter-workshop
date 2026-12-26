@@ -7,7 +7,8 @@ import PanZk.Zkvm.SolanaSquaredBook.Sound
 `deposit_never_blocks`: from any state the book keeps whose lamports the vault backs, the next deposit of L1's queue is an item
 of the book, for whatever address it is: `deposit` where the address is a key's, `credit` where it is a Solana account's, a
 mint's or nobody's, `refund` where another address has its place. The siblings and the records are the state's own, so an
-operator that has the state has the item. `backed_stays` keeps the hypothesis over any batch.
+operator that has the state has the item. `backed_stays` keeps the hypothesis over any batch. `tokens_never_block`: an entry of tokens is an item from every such
+state, and `tokens_go_back` says that what a batch pays in tokens is what it took in, entry by entry.
 
 The amount is below `lim`, `2^62` lamports, and the vault's balance with it: there are fewer lamports than that.
 -/
@@ -219,6 +220,86 @@ theorem call_never_blocks {c : Cx} (idle : c.op = 0#64) (room : c.inbox + 1#64 �
       x.exits = [givenBack back n c.inbox] ∧ x.claims = [chain H (stuckOf (chain H (topBlocks H c)) k s n kind)] :=
   ⟨_, .bounce c k back s n kind more idle room amount trivial (chainIn_all _ _) (chainIn_all _ _) (chainIn_all _ _), rfl, rfl, rfl⟩
 
+/-- **Nor are tokens**, of any mint and any amount, for any address: nothing is asked of the ledger's accounts, and no claim is made. They leave again in the same batch. -/
+theorem tokens_never_block {c : Cx} (idle : c.op = 0#64) (room : c.inbox + 1#64 ≠ 0#64) (k back mint : Dg) (n : Word) {kind : Word}
+    (token : kind &&& 0xff#64 = kToken) (low : kind.toNat < 2 ^ 16) :
+    ∃ x, Step H All 19 c x { c with inbox := c.inbox + 1#64 } ∧ x.deposits = [⟨k, n, kind, carried H back mint⟩] ∧ x.exits = [⟨back, n, kind, mint⟩] ∧ x.claims = [] :=
+  ⟨_, .tokens c k back mint n kind token low idle room trivial, rfl, rfl, rfl⟩
+
+/-! ### Tokens leave as they came -/
+
+/-- The exit `e` gives back what the entry `d` brought: as many tokens, of the mint and to the address that the entry's data is of. -/
+structure GivesBack (H : Comp) (Q : Asked) (d e : Crossing) : Prop where
+  amount : e.n = d.n
+  kind : e.kind = d.kind
+  asked : Q e.to e.data
+  data : d.data = carried H e.to e.data
+
+/-- One exit for each entry, in their order. -/
+inductive EachBack (H : Comp) (Q : Asked) : List Crossing → List Crossing → Prop where
+  | nil : EachBack H Q [] []
+  | cons {d e : Crossing} {ds es : List Crossing} (one : GivesBack H Q d e) (rest : EachBack H Q ds es) : EachBack H Q (d :: ds) (e :: es)
+
+theorem EachBack.mem {ds es : List Crossing} (h : EachBack H Q ds es) : ∀ e ∈ es, ∃ d ∈ ds, GivesBack H Q d e := by
+  induction h with
+  | nil => exact fun _ m => nomatch m
+  | @cons d _ _ _ one _ ih =>
+    intro x m
+    rcases List.mem_cons.1 m with rfl | m
+    · exact ⟨d, List.mem_cons_self, one⟩
+    · obtain ⟨d', m', g⟩ := ih x m
+      exact ⟨d', List.mem_cons_of_mem _ m', g⟩
+
+theorem run_tokens {k : Nat} {c : Cx} {x : Left} {r : Dg} (run : Run H Q k c x r) :
+    EachBack H Q (x.deposits.filter Crossing.token) (x.exits.filter Crossing.token) := by
+  induction run with
+  | halt => exact .nil
+  | @more k k' c c' x y r step rest ih =>
+    have plain : x.deposits.filter Crossing.token = [] → x.exits.filter Crossing.token = [] →
+        EachBack H Q ((x.add y).deposits.filter Crossing.token) ((x.add y).exits.filter Crossing.token) := fun a b => by
+      simp only [Left.add, List.filter_append, a, b, List.nil_append]; exact ih
+    have no : ∀ {z : Crossing}, z.kind &&& 0xff#64 ≠ kToken → [z].filter Crossing.token = [] := fun {z} h =>
+      List.filter_eq_nil_iff.2 fun a m t => h (by rw [List.mem_singleton.1 m] at t; exact Crossing.token_iff.1 t)
+    cases step with
+    | tokens _ k back mint n kind token _ _ _ hd =>
+      have t : ∀ a b, Crossing.token ⟨a, n, kind, b⟩ = true := fun _ _ => Crossing.token_iff.2 token
+      simp only [Left.add, List.cons_append, List.nil_append, List.filter_cons, t, ite_true]
+      exact .cons ⟨rfl, rfl, hd, rfl⟩ ih
+    | exit _ _ _ _ _ _ _ _ _ p => exact plain rfl (no p)
+    | bounce _ _ _ _ _ kind more =>
+      have k : kind &&& 0xff#64 ≠ kToken := by
+        rcases more with rfl | rfl
+        · exact (show kCall &&& 0xff#64 ≠ kToken by decide)
+        · exact (show kAccount &&& 0xff#64 ≠ kToken by decide)
+      exact plain (no k) (no (show kBack &&& 0xff#64 ≠ kToken by decide))
+    | refund => exact plain (no (show kValue &&& 0xff#64 ≠ kToken by decide)) (no (show kBack &&& 0xff#64 ≠ kToken by decide))
+    | deposit | credit => exact plain (no (show kValue &&& 0xff#64 ≠ kToken by decide)) rfl
+    | call => exact plain (no (show kCall &&& 0xff#64 ≠ kToken by decide)) rfl
+    | arrive => exact plain (no (show kAccount &&& 0xff#64 ≠ kToken by decide)) rfl
+    | _ => exact plain rfl rfl
+
+/-- **Every token that a batch pays out came in with it.** Its exits of tokens are, one for one and in their order, the entries of tokens that it took: as many, of the
+same mint, to whom the entry names. So no transaction pays tokens, whatever its evidence says, and nobody is paid tokens out of what others brought. -/
+theorem tokens_go_back {pre inst post : Dg} {x : Left} (h : BookStep H Q pre inst post x) :
+    EachBack H Q (x.deposits.filter Crossing.token) (x.exits.filter Crossing.token) := by
+  obtain ⟨_, _, _, _, _, _, _, run⟩ := h
+  exact run_tokens run
+
+/-- **An exit of tokens has its entry** in the same batch. -/
+theorem token_exit_came_in {pre inst post : Dg} {x : Left} (h : BookStep H Q pre inst post x) {e : Crossing} (m : e ∈ x.exits) (t : e.token = true) :
+    ∃ d ∈ x.deposits, GivesBack H Q d e := by
+  obtain ⟨d, m', g⟩ := (tokens_go_back h).mem e (List.mem_filter.2 ⟨m, t⟩)
+  exact ⟨d, (List.mem_filter.1 m').1, g⟩
+
+/-- **A transaction's exit is never of tokens**: whatever a transaction owes, the book does not let such an exit out. -/
+#tooth tooth_a_transaction_pays_tokens : ∀ {c c' : Cx} {x : Left}, Step H Q 9 c x c' → ∀ e ∈ x.exits, e.token = false := by
+  intro c c' x step
+  cases step with
+  | exit _ z _ _ _ _ _ _ _ plain =>
+    intro e m
+    rw [List.mem_singleton.1 m]
+    exact Bool.eq_false_iff.2 fun t => plain (Crossing.token_iff.1 t)
+
 /-- **A deposit made to be in the way is paid back**: with an account of another address at the place of `k`, the book takes the
 deposit to `k` and pays it back above, to whom it names. That address's account, and every other, is as it was. -/
 #tooth tooth_a_griefing_deposit_is_paid_back : ¬ Broken H Q → ∀ {c c' : Cx} {x : Left} {s : L2State}, Rel H Q c s → Step H Q 13 c x c' →
@@ -234,6 +315,7 @@ deposit to `k` and pays it back above, to whom it names. That address's account,
     obtain ⟨⟨e, me, ej, pl⟩, none_⟩ := taken_by nb h.good.ledger h.within.ledger.records leaf rfl (path_opens nb ht p p' hr).2.1.symm
     exact ⟨k, n, back, what, rfl, rfl, rfl, rfl, rfl, rfl, none_ other, e, me, fun q => other (wide_inj (ej.symm.trans q)), pl⟩
 
-#assert_std_axioms path_of put_of lamports_le backed_stays deposit_never_blocks call_never_blocks tooth_a_griefing_deposit_is_paid_back
+#assert_std_axioms path_of put_of lamports_le backed_stays deposit_never_blocks call_never_blocks tokens_never_block run_tokens tokens_go_back token_exit_came_in
+  tooth_a_transaction_pays_tokens tooth_a_griefing_deposit_is_paid_back
 
 end PanZk.Zkvm.SolanaSquared.Book

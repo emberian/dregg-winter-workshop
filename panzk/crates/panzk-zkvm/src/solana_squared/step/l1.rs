@@ -71,6 +71,8 @@ pub struct Room {
     /// Accounts that come down, and calls or accounts given back.
     pub arrivals: usize,
     pub bounces: usize,
+    /// Entries of tokens, which go back.
+    pub tokens: usize,
     /// Calls that run. In a room without transactions they have the exits and the writes between them, else one write each.
     pub calls: usize,
     pub registers: usize,
@@ -88,7 +90,7 @@ pub struct Room {
     pub upgrades: usize,
 }
 
-const NONE: Room = Room { ticks: 0, deposits: 0, credits: 0, refunds: 0, arrivals: 0, bounces: 0, calls: 0, registers: 0, creates: 0, transactions: 0, legs: 0, exits: 0, writes: 0, mints: 0, floors: 0, upgrades: 0 };
+const NONE: Room = Room { ticks: 0, deposits: 0, credits: 0, refunds: 0, arrivals: 0, bounces: 0, tokens: 0, calls: 0, registers: 0, creates: 0, transactions: 0, legs: 0, exits: 0, writes: 0, mints: 0, floors: 0, upgrades: 0 };
 
 /// The rooms with programs beside the crate, the smallest first. `large` is the largest whose tables are no longer than `2^13` lanes,
 /// and `huge` the largest at `2^15`: a hundred transactions of 127 signed legs between them.
@@ -103,13 +105,13 @@ pub const ROOMS: [(&str, Room); 7] = [
     ("small", Room { ticks: 1, deposits: 1, transactions: 2, legs: 3, exits: 1, ..NONE }),
     ("large", Room { ticks: 4, deposits: 4, transactions: 20, legs: 31, exits: 16, ..NONE }),
     ("huge", Room { ticks: 4, deposits: 4, transactions: 100, legs: 127, exits: 64, ..NONE }),
-    ("open", Room { ticks: 4, deposits: 4, credits: 4, refunds: 4, arrivals: 4, bounces: 4, registers: 2, creates: 2, upgrades: 2, transactions: 20, legs: 31, exits: 16, ..NONE }),
+    ("open", Room { ticks: 4, deposits: 4, credits: 4, refunds: 4, arrivals: 4, bounces: 4, tokens: 4, registers: 2, creates: 2, upgrades: 2, transactions: 20, legs: 31, exits: 16, ..NONE }),
     ("claims", Room {
-        ticks: 4, deposits: 4, credits: 4, refunds: 4, arrivals: 4, bounces: 4, calls: 4, registers: 4, creates: 4, transactions: 8, legs: 15, exits: 8, writes: 16, mints: 2,
+        ticks: 4, deposits: 4, credits: 4, refunds: 4, arrivals: 4, bounces: 4, tokens: 4, calls: 4, registers: 4, creates: 4, transactions: 8, legs: 15, exits: 8, writes: 16, mints: 2,
         floors: 2, upgrades: 2,
     }),
     ("span", Room { ticks: 16, deposits: 16, transactions: 1_000, legs: 1_023, exits: 128, ..NONE }),
-    ("queue", Room { deposits: 2, credits: 8, refunds: 2, arrivals: 2, bounces: 8, calls: 8, exits: 16, writes: 32, ..NONE }),
+    ("queue", Room { deposits: 2, credits: 8, refunds: 2, arrivals: 2, bounces: 8, tokens: 2, calls: 8, exits: 16, writes: 32, ..NONE }),
 ];
 
 /// What the keys of a room are made of.
@@ -188,6 +190,7 @@ impl Room {
         (0..self.refunds).try_for_each(|_| b.deposit([1, 1, 0, 0], 1))?;
         (0..self.arrivals as u64).try_for_each(|i| b.arrive([1 << 24 | i, 0, 0, 0], 1, ZERO, [5; 4]))?;
         (0..self.bounces).try_for_each(|_| b.send_back([1 << 24, 0, 0, 0], 1, ZERO, [5; 4]))?;
+        (0..self.tokens).try_for_each(|_| b.tokens_back(who(0), 1, ZERO, [5; 4], 6))?;
         for i in 0..self.calls {
             let alone = self.transactions == 0;
             let (n, exits) = (if alone { self.writes / self.calls } else { 1 }, if alone && i == 0 { self.exits } else { 0 });

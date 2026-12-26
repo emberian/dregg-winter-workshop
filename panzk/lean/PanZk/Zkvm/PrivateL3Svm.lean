@@ -207,7 +207,7 @@ theorem told_settle {D : Asked} (nb : ¬ Broken turbo D) {inst post claims : Dg}
     (outs : (zeroAc.after turbo x).words = n :: (claims.words ++ ((chain turbo (inBlocks ds)).words ++ (chain turbo (outBlocks es)).words)))
     (nd : NextDeposits turbo D (bookCfg turbo D deposits) s.inbox ds) :
     ∃ acts t, applyAll (bookCfg turbo D deposits) (withJudge judge (sigBackend turbo D inst)) s acts = some t ∧ Good t ∧ rootOf turbo t = post ∧
-      t.inbox = s.inbox + ds.length ∧ w64 acts.length = n ∧ acts.flatMap exitsOf = es.map fun e => (native, e.n.toNat) := by
+      t.inbox = s.inbox + ds.length ∧ w64 acts.length = n ∧ acts.flatMap exitsOf = es.map fun e => e.pays := by
   have same : (told.map (Told.discharge (Sig × List Dg))).map (Discharge.claim turbo inst) = told.map Told.claim := by
     simp only [List.map_map]; rfl
   have hc' := hc.split.1.chain
@@ -253,7 +253,7 @@ theorem private_l3_svm_settles_on_public_l2 {R : Type} [LawfulField R] [Decidabl
       (∀ b ∈ toldInputs told, (dig b.1, dig b.2) ∈ askedBlocks asks) ∧
       (NextDeposits turbo D cfg s.inbox ds →
         (∃ acts t, applyAll cfg (withJudge judge (sigBackend turbo D inst)) s acts = some t ∧ Good t ∧ rootOf turbo t = post ∧
-            t.inbox = s.inbox + ds.length ∧ w64 acts.length = n ∧ acts.flatMap exitsOf = es.map fun e => (native, e.n.toNat)) ∨
+            t.inbox = s.inbox + ds.length ∧ w64 acts.length = n ∧ acts.flatMap exitsOf = es.map fun e => e.pays) ∨
         Few S Qopen cs (totalBound R G T rows) bank A)) ∨
     (∃ T ∈ Ts, Crash K T.spongeRel TH.spongeRel known ∨ ∃ c ∈ T.checks (R := R) sparseCallBook, c.Small S) ∨
     Slip S rt (dig (answered inst claims roots)) run TH TR := by

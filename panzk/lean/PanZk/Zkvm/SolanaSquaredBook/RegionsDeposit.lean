@@ -241,6 +241,45 @@ theorem bounce_region (hs : IsComp H Q sponge) :
 theorem arrive_region (hs : IsComp H Q sponge) :
     RegionSatisfiesContract solanaSquaredStepBook sponge (stepContracts H Q) arriveSrc := arrive_paid hs none
 
-#assert_std_axioms credit_region call_region refund_region bounce_region arrive_region
+theorem tokens_region (hs : IsComp H Q sponge) :
+    RegionSatisfiesContract solanaSquaredStepBook sponge (stepContracts H Q) tokensSrc := by
+  refine item_region _ _ (by decide) fun mem V es => ?_
+  unfold tokensProg
+  (try dsimp only)
+  bstep p hp
+  bstep zero h0
+  bstep one h1
+  bstep two h2
+  bstep u h3
+  bfrag readD_bwp (by wlt) with k h4
+  bstep p1 h5
+  bfrag readD_bwp (by wlt) with back h6
+  bstep p2 h7
+  bfrag readD_bwp (by wlt) with mint h8
+  bstep p3 h9
+  bstep n h10
+  bstep byte h11
+  bstep low h12
+  bstep five h13
+  bstep u h14
+  bstep top h15
+  bstep u h16
+  bfrag hashD_bwp hs (by dlt) (by dlt) with data h17
+  refine SemBWP.step (takeM_bwp hs (cw_lt (by omega)) (by dlt) (by dlt) (by wlt) (by wlt) (by wlt) (by wlt) h0 h1) ?_
+  intro ⟨inbox, deposits, acts⟩ _ _ _ ⟨_, ⟨_, _, _⟩, ⟨h33, h34, h35⟩, h36, h37⟩
+  dsimp only at *
+  bfrag chainM_bwp hs _ (by dlt) (by dall) with exits h38
+  bstep q h39
+  bjump next_ next
+  rw [h0] at h3
+  rw [h12, h11, h13] at h14
+  rw [h15] at h16
+  rw [h17.1] at h36 h37
+  simp only [List.map_cons, List.map_nil, dwv, h0, h2] at h38
+  refine next.next' (.tokens (cw.cx V) (k.v V) (back.v V) (mint.v V) (V n.1.id) (V n.2.id) h14 h16 h3 h33 h17.2) ?_ ?_ ⟨trivial, h37, h38.2⟩
+  · simp only [CW.cx, h34]
+  · simp only [CW.ac, h35, h36, h38.1]; rfl
+
+#assert_std_axioms credit_region call_region refund_region bounce_region arrive_region tokens_region
 
 end PanZk.Zkvm.SolanaSquared.Book

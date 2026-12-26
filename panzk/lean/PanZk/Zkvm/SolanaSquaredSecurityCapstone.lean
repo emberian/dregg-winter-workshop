@@ -968,7 +968,7 @@ def ValidConservingBatch (H : Comp) (Q : Asked) (P : Permutation)
     applyAll cfg be preState acts = some s' ∧
     rootOf H s' = postRoot ∧
     w64 acts.length = nActs ∧
-    acts.flatMap PanZk.Zkvm.SolanaSquared.Book.exitsOf = es.map (fun e => (native, e.n.toNat)) ∧
+    acts.flatMap PanZk.Zkvm.SolanaSquared.Book.exitsOf = es.map (fun e => e.pays) ∧
     Ideal.Run (fun st a k => Agreed cfg be st k a) L2State.ideal cfg be preState acts s' ∧
     AllHomed cfg be s' ∧
     ∀ asset : Asset, supply s' asset - supply preState asset = net s'.vault asset - net preState.vault asset

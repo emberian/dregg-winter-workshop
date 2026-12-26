@@ -77,7 +77,7 @@ theorem settled_batch_is_the_runtimes {cfg : Config} {env : ExecEnv} {r : Readin
     PanZk.Zkvm.SolanaSquared.Book.Broken H Q ∨
       ∃ (acts : List (Action (Seen M ⊕ List (BookRun K)))) (s' : L2State), applyAll cfg (l1WithRuns K env r H Q N inst) s acts = some s' ∧
         Good s' ∧ StateIn H Q s' ∧ RootIn H Q s' ∧ rootOf H s' = post ∧ s'.inbox = s.inbox + ds.length ∧
-        acts.flatMap exitsOf = es.map (fun e => (native, e.n.toNat)) ∧
+        acts.flatMap exitsOf = es.map (fun e => e.pays) ∧
         (∀ a, supply s' a - supply s a = net s'.vault a - net s.vault a) ∧ (Backed s → Backed s') ∧
         (∀ before e after, acts = before ++ .exec e :: after → e.writes ≠ [] →
           (∃ m, applyAll cfg (l1WithRuns K env r H Q N inst) s before = some m) ∧
@@ -144,7 +144,7 @@ theorem settled_batch_is_ideal {cfg : Config} {env : ExecEnv} {r : Reading} {N :
     (homed : PanZk.Zkvm.SolanaSquared.AllHomed cfg (l1WithRuns K env r H Q N inst) s) :
     PanZk.Zkvm.SolanaSquared.Book.Broken H Q ∨ ∃ (acts : List (Action (Seen M ⊕ List (BookRun K)))) (s' : L2State), rootOf H s' = post ∧ Good s' ∧
       PanZk.Zkvm.SolanaSquared.Ideal.Run (fun s a k => PanZk.Zkvm.SolanaSquared.Agreed cfg (l1WithRuns K env r H Q N inst) s k a) L2State.ideal cfg (l1WithRuns K env r H Q N inst) s acts s' ∧
-      PanZk.Zkvm.SolanaSquared.AllHomed cfg (l1WithRuns K env r H Q N inst) s' ∧ acts.flatMap exitsOf = es.map (fun e => (native, e.n.toNat)) ∧
+      PanZk.Zkvm.SolanaSquared.AllHomed cfg (l1WithRuns K env r H Q N inst) s' ∧ acts.flatMap exitsOf = es.map (fun e => e.pays) ∧
       ∀ a, supply s' a - supply s a = net s'.vault a - net s.vault a := by
   refine (settled_batch_is_the_runtimes bc checks g w ri e nd).imp id ?_
   rintro ⟨acts, s', run, g', _, _, e', _, ex, _⟩
@@ -307,9 +307,9 @@ variable {M : Type} {K : SbpfWordSem.Dig → SbpfWordSem.Dig → SbpfWordSem.Dig
 
 open PanZk.Zkvm.SolanaSquared.Book (Moves still windout_solvent every_vk_account_can_escape_frozen_vault no_permanent_lock_under_dead_committee amt_append)
 
-/-- The first entries of the queue `cfg` has are the deposits the vault recorded: lamports, as many. -/
+/-- The first entries of the queue `cfg` has are the deposits the vault recorded, each of as many lamports: none, where it brings tokens. -/
 def Recorded (cfg : Config) (v : Vault) : Prop :=
-  ∀ (i : Nat) (to : Dg) (n : Nat), v.deposits[i]? = some (to, n) → ∃ d : PanZk.Zkvm.SolanaSquared.Deposit, cfg.deposits[i]? = some d ∧ d.asset = native ∧ d.amount = n
+  ∀ (i : Nat) (to : Dg) (n : Nat), v.deposits[i]? = some (to, n) → ∃ d : PanZk.Zkvm.SolanaSquared.Deposit, cfg.deposits[i]? = some d ∧ (if d.asset = native then d.amount else 0) = n
 
 /-- A vault opened over an empty ledger, and moved by checked batches and by the other instructions. -/
 inductive Settled (K : SbpfWordSem.Dig → SbpfWordSem.Dig → SbpfWordSem.Dig) (env : ExecEnv) (r : Reading) (H : Comp) (Q : Asked) (N : Native M) (vault inst : Dg) (cfg : Config) :
@@ -318,9 +318,9 @@ inductive Settled (K : SbpfWordSem.Dig → SbpfWordSem.Dig → SbpfWordSem.Dig) 
       Settled K env r H Q N vault inst cfg ⟨[], 0, [], rootOf H s, now, lease, wind, false, [], [], [], [], 0, []⟩
   | batch {v : Vault} {post : Dg} {ds es : List Crossing} (now : Nat) (h : Settled K env r H Q N vault inst cfg v) (live : v.frozen = false)
       (checks : Checks K env r H Q N inst v.root post ds es) (nd : NextDeposits H Q cfg v.inbox ds) (queue : Recorded cfg v) (recorded : v.inbox + ds.length ≤ v.deposits.length)
-      (covered : amt (v.exits ++ es.map fun e => (e.to, e.n.toNat)) ≤ amt (v.deposits.take (v.inbox + ds.length))) :
+      (covered : amt (v.exits ++ es.map fun e => (e.to, e.lamports)) ≤ amt (v.deposits.take (v.inbox + ds.length))) :
       Settled K env r H Q N vault inst cfg
-        { v with inbox := v.inbox + ds.length, exits := v.exits ++ es.map fun e => (e.to, e.n.toNat), root := post, settledAt := now }
+        { v with inbox := v.inbox + ds.length, exits := v.exits ++ es.map fun e => (e.to, e.lamports), root := post, settledAt := now }
   | other {v v' : Vault} {ps : List (Dg × Nat)} (now : Nat) (h : Settled K env r H Q N vault inst cfg v) (m : Moves H Q N vault now v ps v')
       (no_batch : v'.root = v.root ∧ v'.inbox = v.inbox ∧ v'.exits = v.exits) : Settled K env r H Q N vault inst cfg v'
 
@@ -336,20 +336,26 @@ theorem paidIn_recorded {v : Vault} (q : Recorded cfg v) : ∀ (j i : Nat), i + 
   | 0, i, _ => by rw [Nat.add_zero, PanZk.Zkvm.PrivateL3.paidIn_self]; omega
   | j + 1, i, le => by
     have is : v.deposits[i]? = some v.deposits[i] := List.getElem?_eq_getElem (by omega)
-    obtain ⟨d, at_, asset, amount⟩ := q i v.deposits[i].1 v.deposits[i].2 is
+    obtain ⟨d, at_, amount⟩ := q i v.deposits[i].1 v.deposits[i].2 is
     have ih := paidIn_recorded q j (i + 1) (by omega)
-    rw [show i + (j + 1) = i + 1 + j by omega, PanZk.Zkvm.PrivateL3.paidIn_next at_ (by omega), ih, asset, ite_eq_left rfl, amount]
+    have brings : (if d.asset = native then (d.amount : Int) else 0) = v.deposits[i].2 := by rw [← amount]; split <;> rfl
+    rw [show i + (j + 1) = i + 1 + j by omega, PanZk.Zkvm.PrivateL3.paidIn_next at_ (by omega), ih, brings]
     have : amt (v.deposits.take (i + 1)) = amt (v.deposits.take i) + v.deposits[i].2 := by
       rw [List.take_add_one, is, amt_append]; simp [amt]
     omega
 
 theorem exits_amt : ∀ es : List Crossing,
-    net (PanZk.Zkvm.SolanaSquared.amounts (es.map fun e => (native, e.n.toNat))) native = (amt (es.map fun e => (e.to, e.n.toNat)) : Int)
+    net (PanZk.Zkvm.SolanaSquared.amounts (es.map fun e => e.pays)) native = (amt (es.map fun e => (e.to, e.lamports)) : Int)
   | [] => rfl
   | e :: es => by
     have ih := exits_amt es
-    simp only [PanZk.Zkvm.SolanaSquared.amounts, amt, List.map_cons, List.sum_cons, net, ite_true] at ih ⊢
-    omega
+    by_cases t : e.kind &&& 0xff#64 = PanZk.Zkvm.SolanaSquared.Book.kToken
+    · simp only [PanZk.Zkvm.SolanaSquared.amounts, amt, List.map_cons, List.sum_cons, PanZk.Zkvm.SolanaSquared.Book.Crossing.pays_token t,
+        PanZk.Zkvm.SolanaSquared.Book.Crossing.lamports_token t, net, ite_eq_right (PanZk.Zkvm.SolanaSquared.Book.mintAsset_ne_native e.data)] at ih ⊢
+      omega
+    · simp only [PanZk.Zkvm.SolanaSquared.amounts, amt, List.map_cons, List.sum_cons, PanZk.Zkvm.SolanaSquared.Book.Crossing.pays_of t,
+        PanZk.Zkvm.SolanaSquared.Book.Crossing.lamports_of t, net, ite_true] at ih ⊢
+      omega
 
 /-- **There is a ledger under the root of every such vault**, with the entries it took, whose own vault is what they brought less what was paid, and which holds no more. -/
 theorem settled_under (nb : ¬ PanZk.Zkvm.SolanaSquared.Book.Broken H Q) (bc : BookCfg H Q cfg) {v : Vault} (h : Settled K env r H Q N vault inst cfg v) :

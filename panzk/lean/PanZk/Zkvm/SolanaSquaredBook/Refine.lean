@@ -118,35 +118,78 @@ def exitsOf : Action P → List (Asset × Nat)
   | .refund d => [(d.asset, d.amount)]
   | _ => []
 
+/-- What the kernel calls the asset of a mint of the layer above. Its highest bit is set, so it is never lamports, whatever the mint's address is. -/
+def mintAsset (mint : Dg) : Asset := mint.a ||| (1#64 <<< 63)
+
+theorem mintAsset_ne_native (mint : Dg) : mintAsset mint ≠ native := by
+  intro h
+  have hbit := congrArg (fun x : BitVec 64 => x.getLsbD 63) h
+  simp only [mintAsset, BitVec.getLsbD_or, show (1#64 <<< 63 : BitVec 64).getLsbD 63 = true by decide, Bool.or_true,
+    show native.getLsbD 63 = false by decide] at hbit
+  cases hbit
+
+/-- No configuration of the book bridges it. -/
+theorem BookCfg.unbridged {cfg : Config} (bc : BookCfg H Q cfg) (mint : Dg) : cfg.bridged (mintAsset mint) = false := by
+  rw [bc.bridged]; exact beq_eq_false_iff_ne.2 (mintAsset_ne_native mint)
+
+/-- What an exit pays: lamports, or tokens of the mint that its data is. -/
+def Crossing.pays (x : Crossing) : Asset × Nat := (if x.token then mintAsset x.data else native, x.n.toNat)
+
+theorem Crossing.pays_of {x : Crossing} (h : x.kind &&& 0xff#64 ≠ kToken) : x.pays = (native, x.n.toNat) := by
+  unfold Crossing.pays; rw [ite_eq_right fun t => h (token_iff.1 t)]
+
+theorem Crossing.pays_token {x : Crossing} (h : x.kind &&& 0xff#64 = kToken) : x.pays = (mintAsset x.data, x.n.toNat) := by
+  unfold Crossing.pays; rw [ite_eq_left (token_iff.2 h)]
+
+/-- An entry given back is paid in lamports. -/
+theorem givenBack_pays (back : Dg) (n i : Word) : (givenBack back n i).pays = (native, n.toNat) :=
+  Crossing.pays_of (show kBack &&& 0xff#64 ≠ kToken by decide)
+
 /-- What a run from the state `s` comes to, with `xs` of exits already asked for. -/
 def Reaches (H : Comp) (Q : Asked) (cfg : Config) (be : Backend P) (s : L2State) (xs : List (Asset × Nat)) (x : Left) (r : Dg) : Prop :=
   ∃ (acts : List (Action P)) (s' : L2State), applyAll cfg be s acts = some s' ∧ Good s' ∧ StateIn H Q s' ∧ RootIn H Q s' ∧ rootOf H s' = r ∧
-    acts.length = x.acts ∧ acts.flatMap exitsOf = xs ++ x.exits.map fun e => (native, e.n.toNat)
+    acts.length = x.acts ∧ acts.flatMap exitsOf = xs ++ x.exits.map fun e => e.pays
 
-/-- The deposit `d` of L1's queue is the entry `x`: lamports alone, or with the message its data has, or the account. -/
+/-- The deposit `d` of L1's queue is the entry `x`: lamports alone, or with the message its data has, or the account; or tokens, of an asset that the ledger does not
+bridge (`BookCfg.unbridged`). -/
 def EntryIs (H : Comp) (Q : Asked) (d : Deposit) (x : Crossing) : Prop :=
   (x.kind = kValue ∧ d = ⟨native, x.n.toNat, wide x.to, none, none⟩) ∨
     (x.kind = kCall ∧ ∃ back m, Q back m ∧ x.data = carried H back m ∧ d = ⟨native, x.n.toNat, wide x.to, some (wide m), none⟩) ∨
-    (x.kind = kAccount ∧ ∃ back a, Q back a ∧ x.data = carried H back a ∧ d = ⟨native, x.n.toNat, wide x.to, none, some (wide a)⟩)
+    (x.kind = kAccount ∧ ∃ back a, Q back a ∧ x.data = carried H back a ∧ d = ⟨native, x.n.toNat, wide x.to, none, some (wide a)⟩) ∨
+    (x.kind &&& 0xff#64 = kToken ∧ ∃ back mint, Q back mint ∧ x.data = carried H back mint ∧ d = ⟨mintAsset mint, x.n.toNat, wide x.to, none, none⟩)
 
 theorem EntryIs.value {k data : Dg} {n : Word} {d : Deposit} (h : EntryIs H Q d ⟨k, n, kValue, data⟩) : d = ⟨native, n.toNat, wide k, none, none⟩ := by
-  rcases h with ⟨_, e⟩ | ⟨e, _⟩ | ⟨e, _⟩
+  rcases h with ⟨_, e⟩ | ⟨e, _⟩ | ⟨e, _⟩ | ⟨e, _⟩
   · exact e
   · exact absurd (show kValue = kCall from e) (by decide)
   · exact absurd (show kValue = kAccount from e) (by decide)
+  · exact absurd (show kValue &&& 0xff#64 = kToken from e) (by decide)
 
 theorem EntryIs.call (nb : ¬ Broken H Q) {k back m : Dg} {n : Word} {d : Deposit} (h : EntryIs H Q d ⟨k, n, kCall, carried H back m⟩) (hq : Q back m) :
     d = ⟨native, n.toNat, wide k, some (wide m), none⟩ := by
-  rcases h with ⟨e, _⟩ | ⟨_, b, m', q, e, h⟩ | ⟨e, _⟩
+  rcases h with ⟨e, _⟩ | ⟨_, b, m', q, e, h⟩ | ⟨e, _⟩ | ⟨e, _⟩
   · exact absurd (show kCall = kValue from e) (by decide)
   · obtain ⟨_, rfl⟩ := block_inj nb hq q e; exact h
   · exact absurd (show kCall = kAccount from e) (by decide)
+  · exact absurd (show kCall &&& 0xff#64 = kToken from e) (by decide)
 
 theorem EntryIs.account (nb : ¬ Broken H Q) {k back a : Dg} {n : Word} {d : Deposit} (h : EntryIs H Q d ⟨k, n, kAccount, carried H back a⟩) (hq : Q back a) :
     d = ⟨native, n.toNat, wide k, none, some (wide a)⟩ := by
-  rcases h with ⟨e, _⟩ | ⟨e, _⟩ | ⟨_, b, a', q, e, h⟩
+  rcases h with ⟨e, _⟩ | ⟨e, _⟩ | ⟨_, b, a', q, e, h⟩ | ⟨e, _⟩
   · exact absurd (show kAccount = kValue from e) (by decide)
   · exact absurd (show kAccount = kCall from e) (by decide)
+  · obtain ⟨_, rfl⟩ := block_inj nb hq q e; exact h
+  · exact absurd (show kAccount &&& 0xff#64 = kToken from e) (by decide)
+
+theorem EntryIs.tokens (nb : ¬ Broken H Q) {k back mint : Dg} {n kind : Word} {d : Deposit} (h : EntryIs H Q d ⟨k, n, kind, carried H back mint⟩)
+    (token : kind &&& 0xff#64 = kToken) (hq : Q back mint) : d = ⟨mintAsset mint, n.toNat, wide k, none, none⟩ := by
+  rcases h with ⟨e, _⟩ | ⟨e, _⟩ | ⟨e, _⟩ | ⟨_, b, m', q, e, h⟩
+  · have e : kind = kValue := e
+    rw [e] at token; exact absurd token (by decide)
+  · have e : kind = kCall := e
+    rw [e] at token; exact absurd token (by decide)
+  · have e : kind = kAccount := e
+    rw [e] at token; exact absurd token (by decide)
   · obtain ⟨_, rfl⟩ := block_inj nb hq q e; exact h
 
 /-- The entries `ds` are the next of L1's queue after the first `n`. -/
@@ -164,7 +207,7 @@ theorem applyAll_one {cfg : Config} {be : Backend P} {s m : L2State} {a : Action
 
 /-- After an action, the rest. -/
 theorem Reaches.after {cfg : Config} {be : Backend P} {s m : L2State} {a : Action P} {xs : List (Asset × Nat)} {x y : Left} {r : Dg}
-    (h : apply cfg be s a = some m) (ha : exitsOf a = xs ++ x.exits.map fun e => (native, e.n.toNat)) (hn : x.acts = 1)
+    (h : apply cfg be s a = some m) (ha : exitsOf a = xs ++ x.exits.map fun e => e.pays) (hn : x.acts = 1)
     (hr : Reaches H Q cfg be m [] y r) : Reaches H Q cfg be s xs (x.add y) r := by
   obtain ⟨acts, s', run, g, i, j, e, len, ex⟩ := hr
   refine ⟨a :: acts, s', by rw [applyAll_one h]; exact run, g, i, j, e, by simp only [List.length_cons, len, Left.add, hn]; omega, ?_⟩
@@ -172,7 +215,7 @@ theorem Reaches.after {cfg : Config} {be : Backend P} {s m : L2State} {a : Actio
 
 /-- An item inside an execution asks for its exits; the action comes later. -/
 theorem Reaches.skip {cfg : Config} {be : Backend P} {s : L2State} {xs xs' : List (Asset × Nat)} {x y : Left} {r : Dg}
-    (hr : Reaches H Q cfg be s xs' y r) (hn : x.acts = 0) (e : xs' = xs ++ x.exits.map fun e => (native, e.n.toNat)) :
+    (hr : Reaches H Q cfg be s xs' y r) (hn : x.acts = 0) (e : xs' = xs ++ x.exits.map fun e => e.pays) :
     Reaches H Q cfg be s xs (x.add y) r := by
   obtain ⟨acts, s', run, g, i, j, er, len, ex⟩ := hr
   exact ⟨acts, s', run, g, i, j, er, by rw [len, Left.add, hn, Nat.zero_add], by rw [ex, e]; simp [Left.add]⟩
@@ -400,6 +443,12 @@ theorem refund_refines (nb : ¬ Broken H Q) (bc : BookCfg H Q cfg) {c : Cx} {s :
       rw [bc.place, bc.place, slot_wide, pl] at this; simp at this⟩
   exact back_rel h room next (.inl un)
 
+/-- **Tokens paid back**: the ledger does not bridge the asset, so the kernel credits nobody and lets the entry leave. -/
+theorem tokens_refines (bc : BookCfg H Q cfg) {c : Cx} {s : L2State} (h : Rel H Q c s) {k mint : Dg} {n : Word} (room : c.inbox + 1#64 ≠ 0#64)
+    (next : cfg.deposits[s.inbox]? = some ⟨mintAsset mint, n.toNat, wide k, none, none⟩) :
+    ∃ t, apply cfg be s (.refund ⟨mintAsset mint, n.toNat, wide k, none, none⟩) = some t ∧ Rel H Q { c with inbox := c.inbox + 1#64 } t :=
+  back_rel h room next (.inl (by simp [credited, bc.unbridged]))
+
 theorem register_refines (nb : ¬ Broken H Q) {c : Cx} {s : L2State} (h : Rel H Q c s) {vk reg' : Dg} (some_ : vk.a ≠ 0#64)
     (put_ : Put H Q (slotOf vk) Dg.zero vk c.reg reg') :
     ∃ t, apply cfg be s (.register (wide vk)) = some t ∧ Rel H Q { c with reg := reg' } t := by
@@ -535,7 +584,7 @@ theorem upgrade_refines (nb : ¬ Broken H Q) (bc : BookCfg H Q cfg) {c : Cx} {s 
   · exact ⟨⟨gl, fresh.2.1, h.good.registry, h.good.vault, h.good.fees, h.good.inbox, h.good.slot, h.good.bond⟩,
       ⟨li, fresh.2.2.1, h.within.registry, h.within.mints.put fun _ _ _ _ e => by cases e⟩, ha, fresh.2.2.2, h.reg, h.vault, h.fees, h.inbox, h.slot, h.bond⟩
 
-#assert_std_axioms Wrote.all tick_refines deposit_refines credit_refines arrive_refines refund_refines register_refines create_refines upgrade_refines
+#assert_std_axioms Wrote.all tick_refines deposit_refines credit_refines arrive_refines refund_refines tokens_refines BookCfg.unbridged EntryIs.tokens register_refines create_refines upgrade_refines
   Rel.root
 
 end PanZk.Zkvm.SolanaSquared.Book

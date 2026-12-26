@@ -81,6 +81,8 @@ theorem Run.same {k : Nat} {c : Cx} {x : Left} {r : Dg} (h : Run H Q k c x r) : 
     | arrive _ k acc' back what l n there _ room amount fresh total held old new put hd =>
       exact .more (.arrive _ k acc' back what l n there rfl room amount fresh total held old new put hd)
         (ih ⟨idle, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩)
+    | tokens _ k back mint n kind token low _ room hd =>
+      exact .more (.tokens _ k back mint n kind token low rfl room hd) (ih ⟨idle, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩)
     | create _ k vk fl cm acc' r floored there number l _ some_ plain known home at_ old new put hf =>
       exact .more (.create _ k vk fl cm acc' r floored there number l rfl some_ plain known home at_ old new put hf)
         (ih ⟨idle, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩)
@@ -168,7 +170,7 @@ each batch paying its own exits. -/
 def Passes (H : Comp) {P : Type} (cfg : Config) (be : Backend P) : L2State → List Part → List (List (Action P)) → L2State → Prop
   | s, [], [], s' => s = s'
   | s, p :: ps, a :: as, s' => ∃ m, applyAll cfg be s a = some m ∧ Good m ∧ rootOf H m = p.post ∧ a.length = p.left.acts ∧
-      a.flatMap exitsOf = (p.left.exits.map fun e => (native, e.n.toNat)) ∧ Passes H cfg be m ps as s'
+      a.flatMap exitsOf = (p.left.exits.map fun e => e.pays) ∧ Passes H cfg be m ps as s'
   | _, _, _, _ => False
 
 theorem NextDeposits.append {cfg : Config} : ∀ {a b : List Crossing} {n : Nat}, NextDeposits H Q cfg n (a ++ b) →
@@ -245,7 +247,7 @@ theorem span_settles_on_l1 (bc : BookCfg H Q cfg) (N : Native M) {state pre inst
     {s : L2State} (g : Good s) (w : StateIn H Q s) (ri : RootIn H Q s) (e : rootOf H s = state) (nd : NextDeposits H Q cfg s.inbox ds) :
     Broken H Q ∨
       (∃ (acts : List (Action (Seen M))) (s' : L2State), applyAll cfg (l1Backend H Q N inst) s acts = some s' ∧ Good s' ∧ rootOf H s' = post ∧
-        w64 acts.length = n ∧ acts.flatMap exitsOf = es.map fun e => (native, e.n.toNat)) ∧
+        w64 acts.length = n ∧ acts.flatMap exitsOf = es.map fun e => e.pays) ∧
       ∀ ps : List Part, Linked H Q inst pre ps → lastRoot pre ps = post → ChainIn H Q Dg.zero (total ps).claims →
         chain H (total ps).claims = claims → (total ps).deposits = ds →
         ∃ (as : List (List (Action (Seen M)))) (s' : L2State), Passes H cfg (l1Backend H Q N inst) s ps as s' ∧

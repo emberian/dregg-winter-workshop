@@ -36,7 +36,7 @@ fn words_of(tag: u64) -> Option<usize> {
         6 => 12,
         7 => 24,
         8 | 11 => 36,
-        9 | 17 | 18 => 16,
+        9 | 17 | 18 | 19 => 16,
         10 => 4,
         12 | 14 => 20,
         13 => 40,
@@ -80,7 +80,7 @@ impl Ledger {
                     tx = w.root(24);
                 }
                 // An entry that goes back is taken in and paid at once.
-                13 | 17 => self.inbox += 1,
+                13 | 17 | 19 => self.inbox += 1,
                 18 => {
                     let (to, lamports) = (w.root(0), w.0[4]);
                     let was = match self.get(&to) {
@@ -193,6 +193,7 @@ mod tests {
         b.arrive(other, 40, sol, DATA).unwrap();
         b.send_back(sol, 30, other, DATA).unwrap();
         b.bounce(sol, 20, other, [8; 4]).unwrap();
+        b.tokens_back(key, u64::MAX, other, [9; 4], 6).unwrap();
         b.register(mint_entry(&mint)).unwrap();
         let next = Keys::new([4; 32]).vk();
         b.register(next).unwrap();
@@ -221,7 +222,7 @@ mod tests {
             }
             seen
         };
-        assert_eq!(tags, (4..=18).collect(), "every kind of item but the end is in this tape");
+        assert_eq!(tags, (4..=19).collect(), "every kind of item but the end is in this tape");
         let mut l = pre.clone();
         l.replay(&b.published()).unwrap();
         assert_eq!((l.root(), l.accounts().collect::<Vec<_>>()), (b.ledger().root(), b.ledger().accounts().collect()));

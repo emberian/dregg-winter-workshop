@@ -606,7 +606,8 @@ theorem toNat_add_small {a b : Word} (ha : a.toNat < lim) (hb : b.toNat < lim) :
   have : lim = 2 ^ 62 := rfl
   rw [BitVec.toNat_add]; omega
 
-theorem total_cons (x : Crossing) (l : List Crossing) : total' (x :: l) = x.n.toNat + total' l := rfl
+theorem total_cons {x : Crossing} (h : x.kind = kValue) (l : List Crossing) : total' (x :: l) = x.n.toNat + total' l := by
+  rw [← Crossing.lamports_of (x := x) (by rw [h]; decide)]; rfl
 
 /-- **The lanes of entries.** -/
 theorem entered_bwp (hs : IsComp H Q sponge) {a0 a1 : Word} {cs : List Word} {es : ESt} (hv : ∀ i < 5, V (2 + i) = cs.getD i 0#64) :
@@ -687,7 +688,7 @@ theorem entered_bwp (hs : IsComp H Q sponge) {a0 a1 : Word} {cs : List Word} {es
     change _ = ((V s'.id).toNat : Int) + total' l at sum
     rw [x8] at qs out
     refine ⟨X :: l, List.forall_mem_cons.2 ⟨rfl, kinds⟩, by rw [cons]; exact ChainIn.append.2 ⟨y8, qs⟩, by rw [cons, chainFrom_append]; exact out, ?_, few⟩
-    rw [sum, xs, total_cons]; show _ = _ + (((V x.b.id).toNat : Int) + _); omega
+    rw [sum, xs, total_cons (x := X) rfl]; show _ = _ + (((V x.b.id).toNat : Int) + _); omega
 
 set_option maxHeartbeats 1000000 in
 /-- **The lanes of exits.** -/
@@ -818,7 +819,7 @@ theorem exited_bwp (hs : IsComp H Q sponge) {a0 a1 : Word} {cs : List Word} {es 
     rw [eightv] at u1 v1
     rw [lx] at k11 k13
     refine ⟨X :: l, List.forall_mem_cons.2 ⟨rfl, kinds⟩, by rw [cons]; exact ChainIn.append.2 ⟨y8, qs⟩, by rw [cons, chainFrom_append]; exact out, ?_, few, ?_⟩
-    · rw [sum, xs, total_cons]; show _ = _ + (((V x.b.id).toNat : Int) + _); omega
+    · rw [sum, xs, total_cons (x := X) rfl]; show _ = _ + (((V x.b.id).toNat : Int) + _); omega
     by_cases hl : X.lands = true
     · rw [hl] at k13
       have k13 : nx.v V = DW.v V (dwAt 7) := k13
@@ -1537,7 +1538,7 @@ theorem closing_settles {E : Type} [Nonempty E] {cfg : Config} {be : Backend E} 
     (h : ClosedBy H Q By inst pre post (n :: ((chain H cl).words ++ ((chain H (inBlocks ds)).words ++ (chain H (outBlocks es)).words))))
     {s : L2State} (g : Good s) (w : StateIn H Q s) (ri : RootIn H Q s) (e : rootOf H s = pre) (nd : NextDeposits H Q cfg s.inbox ds) :
     Book.Broken H Q ∨ ∃ (acts : List (Action E)) (s' : L2State), applyAll cfg be s acts = some s' ∧ Good s' ∧ StateIn H Q s' ∧ RootIn H Q s' ∧
-      rootOf H s' = post ∧ acts.length < 2 ^ 64 ∧ acts.length = n.toNat ∧ w64 acts.length = n ∧ acts.flatMap exitsOf = es.map fun e => (native, e.n.toNat) := by
+      rootOf H s' = post ∧ acts.length < 2 ^ 64 ∧ acts.length = n.toNat ∧ w64 acts.length = n ∧ acts.flatMap exitsOf = es.map fun e => e.pays := by
   by_cases nb : Book.Broken H Q
   · exact .inl nb
   obtain ⟨ps, along⟩ := h

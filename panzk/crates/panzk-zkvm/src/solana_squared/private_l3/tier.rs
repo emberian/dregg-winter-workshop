@@ -70,7 +70,7 @@ const HALT: usize = 3;
 ///
 /// What a transaction of two programs takes is what `tests/solana_squared_private_l3.rs` prints. The runtime's run is by far the largest, and grows with the accounts that are opened whole, those of an
 /// invocation. So the small tier holds two such transactions on accounts of 512 bytes, the medium one two on 4 KiB, and the large one holds one on 64 KiB.
-const BATCH: [usize; 19] = [0, 11, 9, 0, 4, 4, 4, 6, 6, 4, 4, 2, 2, 2, 2, 2, 3, 2, 2];
+const BATCH: [usize; 20] = [0, 11, 9, 0, 4, 4, 4, 6, 6, 4, 4, 2, 2, 2, 2, 2, 3, 2, 2, 2];
 const RUN: [usize; 24] = [0, 12, 10, 5, 8, 11, 11, 10, 11, 10, 8, 5, 5, 6, 8, 7, 6, 5, 5, 6, 8, 12, 5, 10];
 const RUNTIME: [usize; 24] = [0, 17, 15, 12, 13, 16, 13, 11, 15, 15, 8, 9, 9, 10, 6, 9, 12, 11, 9, 7, 10, 13, 8, 13];
 const HOST: [usize; 5] = [0, 11, 8, 11, 8];

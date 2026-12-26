@@ -53,14 +53,14 @@ pub fn closed_book() -> &'static SemVmProgram {
 /// Lean `feeW`.
 pub const FEE: u64 = 5_000;
 /// Lean `rEnd`, `rSent`, `rPaid`, `rConsent`, `rFloor`, `rLeg`, `rAgreed`; and `rProg`, the lane of the first program.
-const END: u64 = 20;
-const SENT: u64 = 21;
-const PAID: u64 = 22;
-const CONSENT: u64 = 23;
-const LISTED: u64 = 24;
-const LEG: u64 = 25;
-const AGREED: u64 = 26;
-const PROGRAM: u64 = 28;
+const END: u64 = 21;
+const SENT: u64 = 22;
+const PAID: u64 = 23;
+const CONSENT: u64 = 24;
+const LISTED: u64 = 25;
+const LEG: u64 = 26;
+const AGREED: u64 = 27;
+const PROGRAM: u64 = 29;
 /// Lean `listDepth`.
 pub const LIST_DEPTH: usize = 10;
 /// The words of the header that have where the claims' tape is and where the instance's opening: cell `9`.
@@ -545,7 +545,7 @@ impl ClosedZk {
     /// Check that a batch of the instance `inst` takes the ledger under `pre` to one under `self.post`, taking in `deposits` and paying `exits`, in order.
     /// Nothing is left to be checked (Lean `closed_settles`).
     pub fn verify(&self, inst: &Root, pre: &Root, deposits: &[Crossing], exits: &[Crossing], profile: BinZkProfile) -> Result<(), SemVmError> {
-        if deposits.iter().chain(exits).any(|x| x.n >= LIMIT) {
+        if deposits.iter().chain(exits).any(|x| x.lamports() >= LIMIT) {
             return Err(SemVmError::InvalidStatement("an amount the program does not take".into()));
         }
         let st = batch_statement(inst, pre, &self.post, self.acts, &ZERO, [deposits, exits], [super::FUEL, self.ret0, self.fuel_out]);

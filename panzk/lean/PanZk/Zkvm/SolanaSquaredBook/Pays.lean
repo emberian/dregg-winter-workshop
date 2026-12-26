@@ -5,7 +5,7 @@ import PanZk.Zkvm.SolanaSquaredBook.Sound
 # Who a batch pays
 
 A transaction's digest is of its salt, its exits and its accounts, and every leg's statement begins with that digest. So the
-exits of a run are of two kinds alone: a deposit paid back to the address it was for, and the exits a transaction's digest
+exits of a run are of two kinds alone: a deposit paid back to the address it was for, lamports or tokens, and the exits a transaction's digest
 names, all of them, in its order (`step_pays`). A digest names one list of exits (`names_one`): who orders the batch cannot pay
 another, or another amount, on a signature given for this one.
 -/
@@ -48,7 +48,7 @@ theorem names_one (nb : ¬ Broken H Q) {tx : Dg} {xs ys : List Crossing} (h : Pa
 
 /-- What is paid at one stroke: an entry given back to whom it names, or all that a transaction names. -/
 def PaidBy (H : Comp) (Q : Asked) (ds : List Crossing) (xs : List Crossing) : Prop :=
-  (∃ e ∈ ds, ∃ back what i, Q back what ∧ e.data = carried H back what ∧ xs = [givenBack back e.n i]) ∨ ∃ tx, Pays H Q tx xs
+  (∃ e ∈ ds, ∃ back what i, Q back what ∧ e.data = carried H back what ∧ (xs = [givenBack back e.n i] ∨ e.token = true ∧ xs = [⟨back, e.n, e.kind, what⟩])) ∨ ∃ tx, Pays H Q tx xs
 
 theorem PaidBy.mono {ds ds' xs : List Crossing} (h : PaidBy H Q ds xs) (sub : ∀ e ∈ ds, e ∈ ds') : PaidBy H Q ds' xs :=
   h.imp (fun ⟨e, m, q⟩ => ⟨e, sub e m, q⟩) id
@@ -90,7 +90,14 @@ theorem run_pays {k : Nat} {c : Cx} {x : Left} {r : Dg} (run : Run H Q k c x r) 
       obtain ⟨ps, h, all⟩ := ih.1 idle
       refine ⟨[givenBack back n c.inbox] :: ps, by simp only [Left.add, h, List.flatten_cons], fun xs m => ?_⟩
       rcases List.mem_cons.1 m with rfl | m
-      · exact .inl ⟨_, List.mem_append_left _ List.mem_cons_self, back, what, _, hd, rfl, rfl⟩
+      · exact .inl ⟨_, List.mem_append_left _ List.mem_cons_self, back, what, c.inbox, hd, rfl, .inl rfl⟩
+      · exact up (all xs m)
+    | tokens _ k back mint n kind token _ idle _ hd =>
+      refine ⟨fun _ => ?_, fun b => absurd idle b⟩
+      obtain ⟨ps, h, all⟩ := ih.1 idle
+      refine ⟨[⟨back, n, kind, mint⟩] :: ps, by simp only [Left.add, h, List.flatten_cons], fun xs m => ?_⟩
+      rcases List.mem_cons.1 m with rfl | m
+      · exact .inl ⟨_, List.mem_append_left _ List.mem_cons_self, back, mint, c.inbox, hd, rfl, .inr ⟨Crossing.token_iff.2 token, rfl⟩⟩
       · exact up (all xs m)
     | call _ _ _ _ _ _ s tx pay _ _ idle _ _ _ _ _ _ _ _ _ _ hs hn _ =>
       refine ⟨fun _ => ?_, fun b => absurd idle b⟩
@@ -115,7 +122,7 @@ theorem run_pays {k : Nat} {c : Cx} {x : Left} {r : Dg} (run : Run H Q k c x r) 
       exact ⟨fun o => absurd o b, fun _ => inside (ks' := [k]) b rfl rfl rfl rfl ⟨hn, trivial⟩⟩
     | leg _ k _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ opened _ _ _ _ _ _ _ _ _ _ _ hn =>
       exact ⟨fun o => absurd o opened, fun _ => inside (ks' := [k]) (by simp) rfl rfl rfl rfl ⟨hn, trivial⟩⟩
-    | exit _ e rest opened _ _ _ _ _ hp owes _ =>
+    | exit _ e rest opened _ _ _ _ _ _ hp owes _ =>
       refine ⟨fun o => absurd o opened, fun _ => ?_⟩
       obtain ⟨left, ks, ps, h₁, h₂, h₃, h₄, h₅, all⟩ := ih.2 opened
       simp only at h₁
@@ -178,6 +185,8 @@ theorem run_answers {k : Nat} {c : Cx} {x : Left} {r : Dg} (run : Run H Q k c x 
       exact ⟨none_ (fun _ m => by rw [List.mem_singleton.1 m]; exact show kValue ≠ kCall by decide), fun b => absurd idle b⟩
     | arrive _ _ _ _ _ _ _ _ idle =>
       exact ⟨none_ (fun _ m => by rw [List.mem_singleton.1 m]; exact show kAccount ≠ kCall by decide), fun b => absurd idle b⟩
+    | tokens _ _ _ _ _ kind token _ idle =>
+      exact ⟨none_ (fun _ m => by rw [List.mem_singleton.1 m]; exact fun e : kind = kCall => absurd (e ▸ token) (by decide)), fun b => absurd idle b⟩
     | bounce _ k back s n _ _ idle _ _ hd _ _ _ =>
       refine ⟨fun e m kd => ?_, fun b => absurd idle b⟩
       rcases List.mem_cons.1 m with rfl | m

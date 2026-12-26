@@ -375,7 +375,7 @@ theorem closed_settles [Nonempty E] (bc : BookCfg H Q cfg) {pre inst post : Dg} 
     (h : ClosedStep H Q P pre inst post (n :: (Dg.zero.words ++ ((chain H (inBlocks ds)).words ++ (chain H (outBlocks es)).words))))
     {s : L2State} (g : Good s) (w : StateIn H Q s) (ri : RootIn H Q s) (e : rootOf H s = pre) (nd : NextDeposits H Q cfg s.inbox ds) :
     Broken H Q ∨ ∃ (acts : List (Action E)) (s' : L2State), applyAll cfg be s acts = some s' ∧ Good s' ∧ StateIn H Q s' ∧ RootIn H Q s' ∧
-      rootOf H s' = post ∧ w64 acts.length = n ∧ acts.flatMap exitsOf = es.map fun e => (native, e.n.toNat) := by
+      rootOf H s' = post ∧ w64 acts.length = n ∧ acts.flatMap exitsOf = es.map fun e => e.pays := by
   by_cases nb : Broken H Q
   · exact .inl nb
   obtain ⟨x, step, hin, ⟨here, names, cl, all, hc, ec⟩, outs⟩ := h
@@ -537,7 +537,7 @@ theorem closed_settles_on_l1 (bc : BookCfg H Q cfg) {pre inst post : Dg} {n : Wo
     (h : ClosedStep H Q P pre inst post (n :: (Dg.zero.words ++ ((chain H (inBlocks ds)).words ++ (chain H (outBlocks es)).words))))
     {s : L2State} (g : Good s) (w : StateIn H Q s) (ri : RootIn H Q s) (e : rootOf H s = pre) (nd : NextDeposits H Q cfg s.inbox ds) :
     Broken H Q ∨ ∃ (acts : List (Action Seal)) (s' : L2State), applyAll cfg (closedBackend H Q P inst) s acts = some s' ∧
-      rootOf H s' = post ∧ w64 acts.length = n ∧ acts.flatMap exitsOf = es.map (fun e => (native, e.n.toNat)) ∧
+      rootOf H s' = post ∧ w64 acts.length = n ∧ acts.flatMap exitsOf = es.map (fun e => e.pays) ∧
       ∀ before x after, acts = before ++ .exec x :: after → x.writes ≠ [] →
         ∃ m t, applyAll cfg (closedBackend H Q P inst) s before = some m ∧ RanAt H P cfg inst m x t := by
   haveI : Nonempty Seal := ⟨none⟩
