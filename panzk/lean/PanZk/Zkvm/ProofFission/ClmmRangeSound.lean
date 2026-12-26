@@ -115,11 +115,26 @@ def Ranged.collect (s : Ranged) (l : List Range) (r : Range) (m : List Range) : 
   { s with reserves := { s.reserves with fees := s.reserves.fees - r.lamports, withheld := s.reserves.withheld - r.tokens },
            ranges := l ++ left_ r ++ m }
 
+/-- Ranges with liquidity that a pool has at once. -/
+def mostRanges : Nat := 256
+/-- The liquidity of one range is below this. -/
+def mostLiquidity : Nat := lim / mostRanges
+
+/-- How many have liquidity. -/
+def crowd : List Range → Nat
+  | [] => 0
+  | r :: l => (if 0 < r.liq then 1 else 0) + crowd l
+
+theorem crowd_append : ∀ l m : List Range, crowd (l ++ m) = crowd l + crowd m
+  | [], m => by simp [crowd]
+  | r :: l, m => by simp only [List.cons_append, crowd, crowd_append l m]; omega
+
 /-- One act, and the lamports and tokens it moves into the account. Who may do it is the receiver's to check: a range is its owner's. -/
 inductive Step (t : Terms) : Ranged → Int × Int → Ranged → Prop
   | trade (s : Ranged) (o : ClmmOrder) (live : s.Live) :
       Step t s (-(gained o.sell o.amount (s.trade t o).2).1, -(gained o.sell o.amount (s.trade t o).2).2) (s.trade t o).1
   | mint (s : Ranged) (owner lo hi liq x y : Nat) (above : bottom < lo) (some_ : lo < hi) (under : hi < top) (pos : 0 < liq)
+      (free : crowd s.ranges < mostRanges) (small : liq < mostLiquidity)
       (few : load (·.liq) s.ranges + liq < lim) (enough : (needs liq lo hi s.price).1 ≤ x ∧ (needs liq lo hi s.price).2 ≤ y)
       (fits : s.reserves.sol.held + x < lim ∧ s.reserves.token.held + y < lim) :
       Step t s (x, y) (s.mint owner lo hi liq x y)
@@ -774,7 +789,7 @@ theorem collect_good {s : Ranged} (g : Good s) {l m : List Range} {r : Range} (t
 theorem Step.good {t : Terms} (ht : t.Ok) {s u : Ranged} {a : Int × Int} (h : Step t s a u) (g : Good s) : Good u := by
   cases h with
   | trade o live => exact (trade_keeps ht g live o).1
-  | mint owner lo hi liq x y above some_ under _ few enough fits => exact mint_good g above some_ under few enough fits
+  | mint owner lo hi liq x y above some_ under _ _ _ few enough fits => exact mint_good g above some_ under few enough fits
   | burn l m r d there le => exact burn_good g there le
   | collect l m r there => exact collect_good g there
 
@@ -796,7 +811,7 @@ theorem Step.moves {t : Terms} (ht : t.Ok) {s u : Ranged} {a : Int × Int} (h : 
     have a : ((s.trade t o).1.reserves.sol.held : Int) = s.reserves.sol.held - (gained o.sell o.amount (s.trade t o).2).1 := m.1
     have b : ((s.trade t o).1.reserves.token.held : Int) = s.reserves.token.held - (gained o.sell o.amount (s.trade t o).2).2 := m.2
     exact ⟨by rw [a]; exact Int.sub_eq_add_neg, by rw [b]; exact Int.sub_eq_add_neg⟩
-  | mint owner lo hi liq x y _ _ _ _ _ enough _ =>
+  | mint owner lo hi liq x y _ _ _ _ _ _ _ enough _ =>
     simp only [Ranged.mint, Pool.sol, Pool.token, Half.held]; omega
   | burn l m r d there le =>
     obtain ⟨a, b⟩ := comes_le g there le
@@ -845,20 +860,6 @@ theorem every_range_leaves {t : Terms} (ht : t.Ok) {p : Nat} (lo : bottom ≤ p)
 
 /-! ### Who has a place -/
 
-/-- Ranges with liquidity that a pool has at once. -/
-def mostRanges : Nat := 256
-/-- The liquidity of one range is below this. -/
-def mostLiquidity : Nat := lim / mostRanges
-
-/-- How many have liquidity. -/
-def crowd : List Range → Nat
-  | [] => 0
-  | r :: l => (if 0 < r.liq then 1 else 0) + crowd l
-
-theorem crowd_append : ∀ l m : List Range, crowd (l ++ m) = crowd l + crowd m
-  | [], m => by simp [crowd]
-  | r :: l, m => by simp only [List.cons_append, crowd, crowd_append l m]; omega
-
 /-- What liquidity between two prices comes to now, in lamports. -/
 def Ranged.value (s : Ranged) (liq lo hi : Nat) : Nat := (comes liq lo hi s.price).1 + s.price * s.price * (comes liq lo hi s.price).2 / (Q * Q)
 
@@ -866,6 +867,57 @@ def Ranged.value (s : Ranged) (liq lo hi : Nat) : Nat := (comes liq lo hi s.pric
 structure Seated (rs : List Range) : Prop where
   few : crowd rs ≤ mostRanges
   small : ∀ r ∈ rs, r.liq < mostLiquidity
+
+/-- Burning part of a range or clearing its dues can only decrease its load. -/
+theorem Seated.replace {l m : List Range} {r q : Range} (h : Seated (l ++ r :: m)) (le : q.liq ≤ r.liq) :
+    Seated (l ++ q :: m) := by
+  have k := h.few
+  rw [crowd_append, crowd] at k
+  refine ⟨?_, fun x hx => ?_⟩
+  · rw [crowd_append, crowd]
+    split <;> split at k <;> omega
+  · rcases List.mem_append.1 hx with hx | hx
+    · exact h.small x (List.mem_append_left _ hx)
+    · rcases List.mem_cons.1 hx with rfl | hx
+      · exact Nat.lt_of_le_of_lt le (h.small r (List.mem_append_right _ List.mem_cons_self))
+      · exact h.small x (List.mem_append_right _ (List.mem_cons_of_mem _ hx))
+
+/-- Every mint needs a free place and fits the individual limit. A trade leaves all
+ranges intact. Burns and collections can release places but cannot take new ones. -/
+theorem Step.seated {t : Terms} {s u : Ranged} {a : Int × Int} (h : Step t s a u) (g : Seated s.ranges) : Seated u.ranges := by
+  cases h with
+  | trade o live =>
+    simp only [Ranged.trade]
+    split <;> exact g
+  | mint owner lo hi liq x y _ _ _ _ free small =>
+    unfold Ranged.mint
+    dsimp only
+    refine ⟨?_, fun q hq => ?_⟩
+    · rw [crowd_append]; simp only [crowd]; split <;> omega
+    · rcases List.mem_append.1 hq with hq | hq
+      · exact g.small q hq
+      · rw [List.mem_singleton.1 hq]; exact small
+  | burn l m r d there le =>
+    rw [there] at g
+    exact g.replace (q := burnt s.cells s.price d r) (Nat.sub_le _ _)
+  | collect l m r there =>
+    rw [there] at g
+    show Seated (l ++ left_ r ++ m)
+    unfold left_
+    split
+    · rw [List.append_nil]
+      have k := g.few
+      rw [crowd_append, crowd] at k
+      refine ⟨by rw [crowd_append]; omega, fun q hq => g.small q ?_⟩
+      exact (List.mem_append.1 hq).elim (List.mem_append_left _) fun hm => List.mem_append_right _ (List.mem_cons_of_mem _ hm)
+    · rw [List.append_assoc, List.singleton_append]
+      exact g.replace (Nat.le_refl _)
+
+/-- Both limits hold after every history from an empty pool. -/
+theorem Runs.seated {t : Terms} {p : Nat} {u : Ranged} {a : Int × Int} (h : Runs t (start p) a u) : Seated u.ranges := by
+  induction h with
+  | refl => exact ⟨Nat.zero_le _, fun _ m => absurd m List.not_mem_nil⟩
+  | step _ k ih => exact k.seated ih
 
 /-- So their liquidity together has room below the limit of amounts, whatever each has. -/
 theorem crowd_load : ∀ {rs : List Range}, (∀ r ∈ rs, r.liq < mostLiquidity) → load (·.liq) rs ≤ crowd rs * (mostLiquidity - 1)
@@ -887,12 +939,13 @@ inductive Enter (t : Terms) (s : Ranged) (owner lo hi liq x y : Nat) : Ranged �
 /-- **There is a place for whoever brings more.** After any run, whatever ranges strangers made: a range with something between two prices, less liquidity than the most of one, and enough paid in, comes in,
 unless every place is had by a range that is worth as much at the price or more. The places are as many as before, and whoever left one is owed all that its range came to (`burnt`), covered like
 everybody's (`Runs.good`). -/
-theorem a_place_for_more {t : Terms} (ht : t.Ok) {p : Nat} (lo_ : bottom ≤ p) (hi_ : p < top) {s : Ranged} {a : Int × Int} (h : Runs t (start p) a s) (seats : Seated s.ranges)
+theorem a_place_for_more {t : Terms} (ht : t.Ok) {p : Nat} (lo_ : bottom ≤ p) (hi_ : p < top) {s : Ranged} {a : Int × Int} (h : Runs t (start p) a s)
     {owner lo hi liq x y : Nat} (above : bottom < lo) (some_ : lo < hi) (under : hi < top) (pos : 0 < liq) (small : liq < mostLiquidity)
     (enough : (needs liq lo hi s.price).1 ≤ x ∧ (needs liq lo hi s.price).2 ≤ y) (fits : s.reserves.sol.held + x < lim ∧ s.reserves.token.held + y < lim)
     (brings : crowd s.ranges < mostRanges ∨ ∃ r ∈ s.ranges, 0 < r.liq ∧ s.value r.liq r.lo r.hi < s.value liq lo hi) :
     ∃ u, Enter t s owner lo hi liq x y u ∧ Seated u.ranges ∧ ∃ r ∈ u.ranges, r.owner = owner ∧ r.liq = liq ∧ r.lo = lo ∧ r.hi = hi := by
   have g := h.good ht (start_good lo_ hi_)
+  have seats := h.seated
   have sum : ∀ {rs : List Range}, (∀ r ∈ rs, r.liq < mostLiquidity) → crowd rs < mostRanges → load (·.liq) rs + liq < lim := fun {rs} sm fw => by
     have k := crowd_load sm
     have k' : crowd rs * (mostLiquidity - 1) ≤ (mostRanges - 1) * (mostLiquidity - 1) := Nat.mul_le_mul_right _ (by omega)
@@ -905,7 +958,7 @@ theorem a_place_for_more {t : Terms} (ht : t.Ok) {p : Nat} (lo_ : bottom ≤ p) 
       · exact sm r m
       · rw [List.mem_singleton.1 m, e]; exact small
   by_cases free : crowd s.ranges < mostRanges
-  · exact ⟨_, .room free (.mint s owner lo hi liq x y above some_ under pos (sum seats.small free) enough fits), seated _ rfl seats.small free,
+  · exact ⟨_, .room free (.mint s owner lo hi liq x y above some_ under pos free small (sum seats.small free) enough fits), seated _ rfl seats.small free,
       _, List.mem_append_right _ List.mem_cons_self, rfl, rfl, rfl, rfl⟩
   · obtain ⟨r, m, has, less⟩ := brings.resolve_left free
     obtain ⟨l, n, there⟩ := List.append_of_mem m
@@ -926,7 +979,7 @@ theorem a_place_for_more {t : Terms} (ht : t.Ok) {p : Nat} (lo_ : bottom ≤ p) 
       rw [crowd_append]
       simp only [crowd, ite_eq_left has] at k
       simp only [crowd, gone, Nat.lt_irrefl, ite_false]; omega
-    refine ⟨_, .place l n r there less out (.mint _ owner lo hi liq x y above some_ under pos (sum sm fw) enough ⟨?_, ?_⟩), seated _ rfl sm fw,
+    refine ⟨_, .place l n r there less out (.mint _ owner lo hi liq x y above some_ under pos fw small (sum sm fw) enough ⟨?_, ?_⟩), seated _ rfl sm fw,
       _, List.mem_append_right _ List.mem_cons_self, rfl, rfl, rfl, rfl⟩
     · have := still.1; have := fits.1; omega
     · have := still.2; have := fits.2; omega
@@ -956,6 +1009,32 @@ def two_ : Ranged := ((start 18446744073709551616).mint 1 18262276632972456099 1
 theorem two_pool : two_.pool.spot = ⟨18446744073709551616, 3000000000, 2⟩ ∧ two_.ranges.map (fun r => (r.lamports, r.tokens)) =
     [(9999999, 10099009), (9999999, 10049751)] ∧ two_.pool.ticks.map (·.net) = [0, 1000000000, 2000000000, -2000000000, -1000000000, 0] := by kernel_decide
 
+/-- A real mint is admitted. A mint at the individual limit is unreachable
+even where the aggregate load would still fit. -/
+#tooth tooth_mint_capacity :
+    let p := 18446744073709551616
+    let s := start p
+    let lo := 18262276632972456099
+    let hi := 18631211514446647132
+    (Step terms s (20000000, 20000000) (s.mint 1 lo hi 1000000000 20000000 20000000)) ∧
+    mostLiquidity < lim ∧
+    ∀ a x y, ¬ Runs terms s a (s.mint 1 lo hi mostLiquidity x y) := by
+  intro p s lo hi
+  refine ⟨.mint s 1 lo hi 1000000000 20000000 20000000 ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_, ?_, ?_⟩
+  · decide
+  · decide
+  · decide
+  · decide
+  · decide
+  · decide
+  · decide
+  · decide
+  · decide
+  · decide
+  · intro a x y h
+    have k := h.seated.small _ (List.mem_append_right _ List.mem_cons_self)
+    exact Nat.lt_irrefl mostLiquidity k
+
 /-- A sale that goes on past the inner range, and what each has earned by it: the outer one in both lanes, the inner in one. -/
 theorem sale : ((two_.trade terms ⟨true, 16000000, 1, none⟩).2 ≠ 0) ∧
     (two_.trade terms ⟨true, 16000000, 1, none⟩).1.ranges.map (earned (two_.trade terms ⟨true, 16000000, 1, none⟩).1.cells) = [17727, 29999] ∧
@@ -973,6 +1052,6 @@ liquidity taken out, since its net is zero, the lower would have the fees that w
 end RangeExample
 
 #assert_std_axioms start_good Good.pool_ok trade_keeps mint_good burn_good collect_good Runs.good port_is_moves fees_to_who_was_there dues_credit
-  every_range_leaves crowd_load a_place_for_more trades_pool RangeExample.two_pool RangeExample.sale RangeExample.tooth_a_net_of_zero_is_not_nobody
+  every_range_leaves Seated.replace Step.seated Runs.seated crowd_load a_place_for_more trades_pool RangeExample.tooth_mint_capacity RangeExample.two_pool RangeExample.sale RangeExample.tooth_a_net_of_zero_is_not_nobody
 
 end PanZk.Zkvm.ProofFission.Clmm

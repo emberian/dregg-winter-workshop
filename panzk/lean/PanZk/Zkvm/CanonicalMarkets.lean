@@ -2,6 +2,7 @@
 import PanZk.Zkvm.PartitionMarket
 import PanZk.Zkvm.ScoringDealer
 import Dsig.Tactics.StdAxioms
+import Dsig.Tooth
 
 /-!
 # A market over knots, and the dealer in it
@@ -85,9 +86,9 @@ theorem pays_is_a_state (spec : NurbsSpec) {lo hi : Nat} (step : Nat) (hStep : 0
     obtain ⟨i, hi', e, _⟩ := outcome_is_told_apart step hStep h x
     exact List.mem_append_left _ (List.mem_map.2 ⟨i, List.mem_range.2 hi', by rw [pays, e]⟩)
 
-/-- **A dealer loses at most what it was founded with, at every number there is and when nobody could say**, whatever trades it took: each kept its potential (`hmono`,
-`ScoringDealer.potential_life`), and every outcome is one of the states of that potential. -/
-theorem loss_at_every_outcome (b : Nat) (spec : NurbsSpec) {lo hi : Nat} (step : Nat) (hStep : 0 < step) (h : lo ≤ hi) (fail : List Nat) (deposit cash : Int) (inventory : List Nat)
+/-- The potential bounds loss by the cost of founding the dealer, even before
+comparing that cost with the cash actually deposited. -/
+theorem loss_le_grid_subsidy (b : Nat) (spec : NurbsSpec) {lo hi : Nat} (step : Nat) (hStep : 0 < step) (h : lo ≤ hi) (fail : List Nat) (deposit cash : Int) (inventory : List Nat)
     (hmono : deposit + hullLmsrValue b (states spec lo hi step fail) (List.replicate spec.numLegs 0) ≤ cash + hullLmsrValue b (states spec lo hi step fail) inventory)
     (ω : Outcome Nat) :
     deposit - (cash + (stateInventory (pays spec lo hi step fail ω) inventory : Int)) ≤ (subsidyOf b (count lo hi step + 1) : Int) := by
@@ -95,6 +96,35 @@ theorem loss_at_every_outcome (b : Nat) (spec : NurbsSpec) {lo hi : Nat} (step :
   have := hull_bounded_loss b _ deposit spec.numLegs inventory cash hmono m hm
   rwa [e, states_length] at this
 
-#assert_std_axioms total_valueAt legs_total outcome_is_told_apart pays_is_a_state loss_at_every_outcome
+/-- When the sponsor funds the full grid, including the failure state, its
+actual deposit covers every outcome. The remainder is nonnegative even if the
+cash balance alone is negative. -/
+theorem loss_at_every_outcome (b : Nat) (spec : NurbsSpec) {lo hi : Nat} (step : Nat)
+    (hStep : 0 < step) (h : lo ≤ hi) (fail : List Nat) (deposit cash : Int) (inventory : List Nat)
+    (funded : (subsidyOf b (count lo hi step + 1) : Int) ≤ deposit)
+    (hmono : deposit + hullLmsrValue b (states spec lo hi step fail) (List.replicate spec.numLegs 0) ≤
+      cash + hullLmsrValue b (states spec lo hi step fail) inventory)
+    (ω : Outcome Nat) :
+    let wealth := cash + (stateInventory (pays spec lo hi step fail ω) inventory : Int)
+    deposit - wealth ≤ deposit ∧ 0 ≤ wealth := by
+  have bound := loss_le_grid_subsidy b spec step hStep h fail deposit cash inventory hmono ω
+  dsimp only
+  omega
+
+/-- Zero funding can satisfy potential monotonicity and still leave the dealer
+one unit short on failure. The two outcomes pay different legs. -/
+#tooth tooth_unfunded_loss :
+    let spec : NurbsSpec := ⟨0, [0, 1, 2], [1, 1]⟩
+    let fail := [0, one]
+    let grid := states spec 0 0 1 fail
+    spec.valid = true ∧
+    0 < subsidyOf 2 (count 0 0 1 + 1) ∧
+    (0 : Int) + hullLmsrValue 2 grid (List.replicate spec.numLegs 0) ≤
+      -1 + hullLmsrValue 2 grid [8, 0] ∧
+    -1 + (stateInventory (pays spec 0 0 1 fail .failure) [8, 0] : Int) < 0 := by
+  kernel_decide
+
+#assert_std_axioms total_valueAt legs_total outcome_is_told_apart pays_is_a_state
+  loss_le_grid_subsidy loss_at_every_outcome tooth_unfunded_loss
 
 end PanZk.Zkvm.CanonicalMarkets

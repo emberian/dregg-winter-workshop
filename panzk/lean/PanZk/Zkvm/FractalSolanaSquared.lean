@@ -379,12 +379,61 @@ theorem Kids.registered_backed : ∀ (l : List Inst), (∀ k ∈ l, k.Backed) �
 theorem Inst.registered_backed (free : Amounts) {l : List Inst} (h : ∀ k ∈ l, k.Backed) : (Inst.live free (Kids.registered l)).Backed :=
   Kids.registered_backed l h
 
-/-- **A rollup that registers children under other keys is backed**: each port holds what its child reports when it is registered. -/
-theorem Inst.registered_foreign_backed (free : Amounts) (reports : List Amounts) :
-    (Inst.live free (Kids.registered (reports.map Inst.foreign))).Backed :=
-  Inst.registered_backed free fun k hk => by
+/-- Reserve the sum over slots, counting repeated reports separately. -/
+def foreignCost (reports : List Amounts) (a : Asset) : Nat :=
+  (reports.map fun report => report a).sum
+
+/-- Debit the parent's existing accounts for the ports it opens. The budget test below
+is essential because subtraction of natural numbers truncates. -/
+def Inst.registerForeign (funds : Amounts) (reports : List Amounts) : Inst :=
+  .live (fun a => funds a - foreignCost reports a) (Kids.registered (reports.map Inst.foreign))
+
+theorem Kids.foreign_ports (reports : List Amounts) (a : Asset) :
+    let ks := Kids.registered (reports.map Inst.foreign)
+    ks.ports a = foreignCost reports a ∧ ks.foreignEscrow a = foreignCost reports a := by
+  induction reports with
+  | nil => exact ⟨rfl, rfl⟩
+  | cons r rs ih =>
+    simp only [List.map_cons, Kids.registered, Kids.ports, Kids.foreignEscrow, Inst.isLive,
+      Inst.total, Bool.false_eq_true, ↓reduceIte, foreignCost, List.sum_cons] at ih ⊢
+    exact ⟨congrArg (r a + ·) ih.1, congrArg (r a + ·) ih.2⟩
+
+/-- The parent can register the requested amounts without changing supply exactly when
+its pre-registration balances suffice across all the requested slots together. -/
+theorem Inst.foreign_budget_iff (funds : Amounts) (reports : List Amounts) :
+    (∀ a, (Inst.registerForeign funds reports).total a = funds a) ↔
+      ∀ a, foreignCost reports a ≤ funds a := by
+  constructor <;> intro h a <;> specialize h a
+  · rw [Inst.registerForeign, Inst.total, (Kids.foreign_ports reports a).1] at h
+    omega
+  · rw [Inst.registerForeign, Inst.total, (Kids.foreign_ports reports a).1]
+    omega
+
+/-- Registration escrows the full reported amounts out of independently available funds.
+After any subsequent run, even with arbitrary new reports, the remaining escrow and
+live balances still account for exactly those original funds. -/
+theorem Inst.registered_foreign_backed (funds : Amounts) (reports : List Amounts)
+    (funded : ∀ a, foreignCost reports a ≤ funds a) :
+    let t := Inst.registerForeign funds reports
+    t.Backed ∧ (∀ a, t.foreignEscrow a = foreignCost reports a ∧ t.total a = funds a) ∧
+      ∀ es a, (t.run es).liveFree a + (t.run es).foreignEscrow a = funds a := by
+  intro t
+  have backed : t.Backed := Inst.registered_backed _ fun k hk => by
     obtain ⟨c, _, rfl⟩ := List.mem_map.1 hk
     trivial
+  have budget := (Inst.foreign_budget_iff funds reports).mpr funded
+  refine ⟨backed, fun a => ⟨(Kids.foreign_ports reports a).2, budget a⟩, fun es a => ?_⟩
+  obtain ⟨live, total, keeps⟩ := Inst.run_preserves es t
+  exact (Inst.decompose _ (live.trans rfl) (keeps backed) a).trans ((total a).trans (budget a))
+
+/-- Both reports fit on their own. Charging both against the same ten would mint two. -/
+#tooth tooth_foreign_registration_cannot_reuse_funds :
+    let funds : Amounts := fun _ => 10
+    let report : Amounts := fun _ => 6
+    (∀ a, (Inst.registerForeign funds [report]).total a = funds a) ∧
+      (Inst.registerForeign funds [report, report]).total 0 = 12 ∧
+      ¬ (∀ a, foreignCost [report, report] a ≤ funds a) := by
+  exact ⟨fun _ => rfl, rfl, fun h => absurd (h 0) (by decide)⟩
 
 /-- **Conservation at every depth.** Start from a live root whose live children are backed by
 their ports (the root's `total` is the L1 supply of each asset). After any run of deposits,
@@ -445,6 +494,7 @@ end Hierarchy
 
 #assert_std_axioms Inst.decompose
   Inst.apply_preserves Inst.run_preserves fractal_conservation_all_depths
+  Kids.foreign_ports Inst.foreign_budget_iff Inst.registered_foreign_backed tooth_foreign_registration_cannot_reuse_funds
   tooth_trusting_self_reported_supply_mints tooth_trusting_self_report_double_sells
 
 /-! ## 3. The 144-byte ZODA header: availability and the stage-0 opening -/

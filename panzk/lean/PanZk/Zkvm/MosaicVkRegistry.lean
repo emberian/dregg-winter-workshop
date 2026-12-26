@@ -323,20 +323,40 @@ Appending new `(Mosaic/SLBC, SLRN)` programs `extra` to `reg` never alters verif
 theorem mosaicDynamicBackend_append_preserves {P : Type}
     (reg extra : MosaicDynamicRegistry) (adviceOf : P → List (BitVec 64)) (base : Backend P)
     (vk : Digest) (st : LegStatement) (prf : P)
-    (hFresh : ∀ q ∈ extra, q.vkDigest ≠ vk) :
+    (stable : (∃ p, lookupMosaicProgram reg vk = some p) ∨ (∀ q ∈ extra, q.vkDigest ≠ vk)) :
     (mosaicDynamicBackend (reg ++ extra) adviceOf base).leg vk st prf =
       (mosaicDynamicBackend reg adviceOf base).leg vk st prf := by
   dsimp only [mosaicDynamicBackend, lookupMosaicProgram]
   rw [List.find?_append]
-  cases List.find? (fun p => p.vkDigest == vk) reg with
+  cases found : List.find? (fun p => p.vkDigest == vk) reg with
   | some _ => rfl
   | none =>
+    have hFresh := stable.resolve_left (by
+      rintro ⟨p, hp⟩
+      unfold lookupMosaicProgram at hp
+      rw [found] at hp
+      contradiction)
     dsimp only [Option.or]
     have hNone : List.find? (fun p => p.vkDigest == vk) extra = none := by
       rw [List.find?_eq_none]
       intro q hq hBeq
       exact hFresh q hq (beq_iff_eq.mp hBeq)
     rw [hNone]
+
+/-- Even a second entry with the very same key cannot replace the first match.
+Here suffix freshness is false, so the registered-key case is essential. -/
+#tooth tooth_duplicate_registration_preserves :
+    ∀ {P : Type} (p q : MosaicRegisteredProgram) (adviceOf : P → List (BitVec 64)) (base : Backend P)
+    (st : LegStatement) (prf : P), q.vkDigest = p.vkDigest →
+    (¬ ∀ r ∈ [q], r.vkDigest ≠ p.vkDigest) ∧
+    (mosaicDynamicBackend [p, q] adviceOf base).leg p.vkDigest st prf =
+      p.verifyLeg st (adviceOf prf) := by
+  intro P p q adviceOf base st prf same
+  have first : lookupMosaicProgram [p] p.vkDigest = some p := by
+    simp [lookupMosaicProgram]
+  refine ⟨fun fresh => fresh q List.mem_cons_self same, ?_⟩
+  exact (mosaicDynamicBackend_append_preserves [p] [q] adviceOf base p.vkDigest st prf
+    (.inl ⟨p, first⟩)).trans (by simp only [mosaicDynamicBackend, first])
 
 /-- **Accepted `SSQMOSVK1` Leg Soundness & Deterministic Witness Synthesis
 (`mosaicVkAccount_leg_sound`)**:
@@ -468,6 +488,7 @@ theorem mosaicVkRegistry_solanaSquared_witness :
   mosaicVkToDigest50_inj
   checkBaseSat_eq_true_iff
   mosaicDynamicBackend_append_preserves
+  tooth_duplicate_registration_preserves
   mosaicVkAccount_leg_sound
   mosaicBackend_forged_after_rejected_tooth
   mosaicVkRegistry_solanaSquared_witness
