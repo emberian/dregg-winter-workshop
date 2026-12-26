@@ -28,10 +28,24 @@ pub fn kept<T>(
     read: impl Fn(&[u8]) -> Option<T>,
     make: impl FnOnce() -> Result<Vec<u8>, String>,
 ) -> Result<(T, Option<Duration>), String> {
+    let (_, item, took) = kept_with_bytes(dir, (stem, kind), of, read, make)?;
+    Ok((item, took))
+}
+
+// Keep ownership of the exact bytes that passed the receiver's check, on both cache paths.
+fn kept_with_bytes<T>(
+    dir: Option<&Path>,
+    (stem, kind): (&str, &str),
+    of: &[&[u8]],
+    read: impl Fn(&[u8]) -> Option<T>,
+    make: impl FnOnce() -> Result<Vec<u8>, String>,
+) -> Result<(Vec<u8>, T, Option<Duration>), String> {
     let name: String = digest50_framed(b"panzk/kept/v1", of)[..8].iter().map(|b| format!("{b:02x}")).collect();
     let file = dir.map(|d| d.join(format!("{stem}-{name}.{kind}")));
-    if let Some(t) = file.as_ref().and_then(|f| std::fs::read(f).ok()).and_then(|b| read(&b)) {
-        return Ok((t, None));
+    if let Some(bytes) = file.as_ref().and_then(|f| std::fs::read(f).ok())
+        && let Some(t) = read(&bytes)
+    {
+        return Ok((bytes, t, None));
     }
     let start = Instant::now();
     let bytes = make().map_err(|e| format!("{stem}: {e}"))?;
@@ -45,7 +59,18 @@ pub fn kept<T>(
             eprintln!("{} is not kept: {e}", f.display());
         }
     }
-    Ok((made, Some(took)))
+    Ok((bytes, made, Some(took)))
+}
+
+// Consume the witness so it is released before encoding and checking a newly made certificate.
+fn prove_bytes(env: &HolographicEnv, wit: ZoleanWitness, profile: BinZkProfile, padded: bool, seed: [u8; 32]) -> Result<Vec<u8>, String> {
+    if u16::try_from(wit.exprs.len()).is_err() {
+        return Err(format!("{} expressions exceed the book's u16 limit of {}", wit.exprs.len(), u16::MAX));
+    }
+    let prove = if padded { ZoleanCert::prove_zklean_zk_padded } else { ZoleanCert::prove_zklean_zk };
+    let cert = prove(env, &wit, profile, seed).map_err(|e| format!("{e:?}"))?;
+    drop(wit);
+    Ok(cert.to_bytes())
 }
 
 /// A hiding certificate of the statement whose private Lean proof is `tables` (a `.zlwit` file), in the environment `env`.
@@ -58,22 +83,22 @@ pub fn certificate(
     padded: bool,
     seed: [u8; 32],
 ) -> Result<(Vec<u8>, Option<Duration>), String> {
-    let wit = ZkLeanTables::parse(tables).map_err(|e| format!("{stem}: {e:?}"))?;
-    let wit = ZoleanWitness::from_zlwit_in_env(&wit, env, &Default::default()).map_err(|e| format!("{stem}: {e:?}"))?;
+    let wit = {
+        let raw = ZkLeanTables::parse(tables).map_err(|e| format!("{stem}: {e:?}"))?;
+        ZoleanWitness::from_zlwit_in_env(&raw, env, &Default::default()).map_err(|e| format!("{stem}: {e:?}"))?
+    };
     let goal = wit.compute_goal_hash().map_err(|e| format!("{stem}: {e:?}"))?;
     let form = [profile.id(), u8::from(padded)];
-    kept(
+    let (bytes, (), took) = kept_with_bytes(
         dir,
         (stem, "zolean"),
         &[tables.as_bytes(), &env.env_root, zklean_semvm_program().book_digest(), &form],
         |b| {
             let cert = ZoleanCert::from_bytes(b)?;
             cert.verify_closed(&env.env_root, &goal, profile, BinTarget::Qrom128).ok()?;
-            Some(b.to_vec())
+            Some(())
         },
-        || {
-            let prove = if padded { ZoleanCert::prove_zklean_zk_padded } else { ZoleanCert::prove_zklean_zk };
-            Ok(prove(env, &wit, profile, seed).map_err(|e| format!("{e:?}"))?.to_bytes())
-        },
-    )
+        move || prove_bytes(env, wit, profile, padded, seed),
+    )?;
+    Ok((bytes, took))
 }
