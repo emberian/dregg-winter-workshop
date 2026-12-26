@@ -1071,7 +1071,9 @@ impl<'a, E: ChallengeField> RowProver<'a, E> {
     ) -> Self {
         let (vars, d) = (tau.len(), alpha.len());
         #[cfg(feature = "vulkan")]
-        let on_device = crate::gpu::takes_table(1 << vars);
+        let gpu_plan = crate::gpu::preflight_pointer_link_row_gpu::<E>(vars, d, en_all_one);
+        #[cfg(feature = "vulkan")]
+        let on_device = gpu_plan.is_some();
         #[cfg(not(feature = "vulkan"))]
         let on_device = false;
         let over = (rows_together.next_power_of_two().trailing_zeros() as usize).saturating_sub(ROW_TABLE_VARS);
@@ -1102,16 +1104,34 @@ impl<'a, E: ChallengeField> RowProver<'a, E> {
             p.write_tables();
         }
         #[cfg(feature = "vulkan")]
-        if vars >= 2 {
-            p.gpu_row = crate::gpu::maybe_start_pointer_link_row_gpu(
+        if let Some(plan) = gpu_plan {
+            p.gpu_row = crate::gpu::start_pointer_link_row_gpu(
+                plan,
                 &p.v_scaled,
                 &p.chunks,
                 &p.mirrors,
                 if en_all_one { None } else { Some(&p.en[..]) },
                 &tau[1..],
             );
+            if p.gpu_row.is_some() {
+                // Tables now reside in VRAM; drop the host copy immediately instead of holding
+                // gigabytes of dense tables in RAM alongside the device buffers.
+                p.clear_host_tables();
+            }
         }
         p
+    }
+
+    #[cfg(feature = "vulkan")]
+    fn clear_host_tables(&mut self) {
+        self.en = Vec::new();
+        self.v_scaled = Vec::new();
+        for c in &mut self.chunks {
+            *c = Vec::new();
+        }
+        for m in &mut self.mirrors {
+            *m = Vec::new();
+        }
     }
 
     fn vars(&self) -> usize {
@@ -1121,9 +1141,10 @@ impl<'a, E: ChallengeField> RowProver<'a, E> {
     /// The tables that the challenges so far leave.
     fn write_tables(&mut self) {
         let (vars, d) = (self.tau.len(), self.alpha.len());
-        let (fill, lambda2, bound) = (self.fill, self.lambda2, &self.point[..]);
+        let (fill, lambda2, bound, en_all_one) = (self.fill, self.lambda2, &self.point[..], self.en_all_one);
         let len = 1usize << (vars - bound.len());
-        let mut cols: Vec<Vec<E>> = (0..2 + 2 * d).map(|_| par::fill_vec(len, E::ZERO, 1 << 12, |_, _| {})).collect();
+        let num_cols = (if en_all_one { 1 } else { 2 }) + 2 * d;
+        let mut cols: Vec<Vec<E>> = (0..num_cols).map(|_| par::fill_vec(len, E::ZERO, 1 << 12, |_, _| {})).collect();
         let outs: Vec<tile::Out<'_, E>> = cols.iter_mut().map(|c| tile::Out::new(c)).collect();
         let run = (1usize << 12).min(len);
         dsig_field::traffic::stream(0, outs.len() * len * E::BYTES);
@@ -1134,20 +1155,30 @@ impl<'a, E: ChallengeField> RowProver<'a, E> {
             |(mut cols, mut spare), i| {
                 cols.resize(run << bound.len());
                 row_entries(fill, lambda2, i * run, bound, &mut cols, &mut spare);
-                let made = [&cols.en, &cols.v].into_iter().chain(&cols.chunks).chain(&cols.mirrors);
-                for (out, col) in outs.iter().zip(made) {
+                let mut col_idx = 0usize;
+                if !en_all_one {
                     // SAFETY: run `i` alone writes its entries of every column.
-                    unsafe { out.range(i * run, run) }.copy_from_slice(col);
+                    unsafe { outs[col_idx].range(i * run, run) }.copy_from_slice(&cols.en);
+                    col_idx += 1;
+                }
+                // SAFETY: run `i` alone writes its entries of every column.
+                unsafe { outs[col_idx].range(i * run, run) }.copy_from_slice(&cols.v);
+                col_idx += 1;
+                for col in cols.chunks.iter().chain(&cols.mirrors) {
+                    // SAFETY: run `i` alone writes its entries of every column.
+                    unsafe { outs[col_idx].range(i * run, run) }.copy_from_slice(col);
+                    col_idx += 1;
                 }
                 (cols, spare)
             },
             |a, _| a,
         );
         drop(outs);
-        self.mirrors = cols.split_off(2 + d);
-        self.chunks = cols.split_off(2);
+        let base = if en_all_one { 1 } else { 2 };
+        self.mirrors = cols.split_off(base + d);
+        self.chunks = cols.split_off(base);
         self.v_scaled = cols.pop().expect("the v column");
-        self.en = cols.pop().expect("the en column");
+        self.en = if en_all_one { Vec::new() } else { cols.pop().expect("the en column") };
     }
 
     /// The sums of the round after `self.point`: the summand without `eq` at the nodes, and each
@@ -1412,21 +1443,13 @@ impl<'a, E: ChallengeField> RowProver<'a, E> {
                         self.en = en_tail;
                     }
                 }
-                Err(_) if auto => {
+                Err(e) if auto => {
+                    if crate::slab::trace_enabled() {
+                        eprintln!("[slab] pointer_link row GPU bind fallback at round {round}: {e}");
+                    }
                     crate::gpu::record_cpu_fallback();
                     crate::gpu::record_pointer_link_row_stats(sess.stats());
-                    for &prev_r in &self.point {
-                        if !self.en_all_one {
-                            self.en = fold(&self.en, prev_r);
-                        }
-                        self.v_scaled = fold(&self.v_scaled, prev_r);
-                        for c in &mut self.chunks {
-                            *c = fold(c, prev_r);
-                        }
-                        for m in &mut self.mirrors {
-                            *m = fold(m, prev_r);
-                        }
-                    }
+                    self.write_tables();
                 }
                 Err(e) => panic!(
                     "Vulkan PointerLinkCo row sumcheck bind failed inside try_with_gpu scope: {e}"

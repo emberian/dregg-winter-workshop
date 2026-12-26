@@ -21,8 +21,48 @@ use crate::{Buffer, Device, Error, Step, Wide, copy_bytes_to_exts, exts_as_bytes
 /// Default GPU-to-CPU handoff threshold (`512` rows = `256` pairs; minimum `64` so `lo_bits >= 5`).
 pub const POINTER_LINK_ROW_CPU_TAIL: usize = 512;
 
-/// Maximum pointer chunk count supported by `pointer_link_row.comp` (`d <= 6` covers `w <= 24`).
+/// Maximum pointer chunk count supported by `pointer_link_row.comp` (`d <= 6` covers `w <= 20`).
 pub const MAX_POINTER_LINK_CHUNKS: usize = 6;
+
+/// Exact device-buffer sizes `(t_cur_bytes, total_bucket_bytes)` that
+/// [`GpuPointerLinkRowSumcheck::start_with_threshold`] allocates on `info` for `rows` rows, `d`
+/// pointer chunks, and `en_all_one`. Returns `None` when the shape is outside kernel limits or
+/// any single buffer exceeds `info.max_storage_buffer_range`.
+pub fn row_session_bytes<E: ChallengeField>(
+    info: &crate::DeviceInfo,
+    rows: usize,
+    d: usize,
+    en_all_one: bool,
+) -> Option<(u64, u64)> {
+    if d == 0 || d > MAX_POINTER_LINK_CHUNKS || !rows.is_power_of_two() || rows < 64 || u32::try_from(rows).is_err() {
+        return None;
+    }
+    let num_tables = (if en_all_one { 1usize } else { 2 }) + 2 * d;
+    let table_bytes = (rows as u64).checked_mul(E::BYTES as u64)?;
+    let cur_bytes = (num_tables as u64).checked_mul(table_bytes)?;
+    let limit = info.max_storage_buffer_range as u64;
+    if cur_bytes > limit {
+        return None;
+    }
+    let next_bytes = cur_bytes / 2;
+    let pairs = rows / 2;
+    let rem = pairs.trailing_zeros() as usize;
+    let lo_bits = (rem / 2).max(5).min(rem);
+    let eq_elems = (1u64.checked_shl(lo_bits as u32)?).checked_add(1u64.checked_shl((rem - lo_bits) as u32)?)?;
+    let eq_bytes = eq_elems.checked_mul(E::BYTES as u64)?;
+    if eq_bytes > limit {
+        return None;
+    }
+    let params_bytes = E::BYTES as u64;
+    let acc_bytes = ((d + 2 + 3 * d) as u64).checked_mul(E::BYTES as u64)?;
+    let b = |n: u64| crate::buffer_bytes(info, n);
+    let total = b(cur_bytes)
+        .checked_add(b(next_bytes))?
+        .checked_add(b(eq_bytes))?
+        .checked_add(b(params_bytes))?
+        .checked_add(b(acc_bytes))?;
+    Some((cur_bytes, total))
+}
 
 const MODE_EVAL_MIRROR: u32 = 0;
 const MODE_EVAL_LOOKUP: u32 = 1;

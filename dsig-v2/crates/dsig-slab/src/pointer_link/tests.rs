@@ -1382,3 +1382,75 @@ fn lane_gathers_match_the_bits_batch() {
     lane_gathers_match_the_bits_batch_at::<BinExt>();
     lane_gathers_match_the_bits_batch_at::<dsig_binfield::BinExt192>();
 }
+
+#[cfg(feature = "vulkan")]
+mod gpu {
+    use super::*;
+    use dsig_binfield::gf64::GF2_64;
+    use dsig_field::rng::SplitMix64;
+    use dsig_vulkan::service::{GpuService, PhaseBytes};
+
+    const VARS: usize = 13;
+
+    /// The messages and the final values of a row sum-check over `2^VARS` random rows, and whether its prover began
+    /// with the tables of all the rows in host memory.
+    fn rows(chunks: usize, en_all_one: bool) -> (Vec<Vec<BinExt>>, (BinExt, BinExt, Vec<BinExt>, Vec<BinExt>), bool) {
+        fn ext(rng: &mut SplitMix64) -> BinExt {
+            BinExt(core::array::from_fn(|_| GF2_64(rng.next_u64())))
+        }
+        let mut coins = SplitMix64::new(0x9077 + chunks as u64);
+        let mut draw = |n: usize| -> Vec<BinExt> { (0..n).map(|_| ext(&mut coins)).collect() };
+        let (tau, alpha, scalars, challenges) = (draw(VARS), draw(chunks), draw(3), draw(VARS));
+        let fill = move |first: usize, cols: &mut RowCols<BinExt>| {
+            for i in 0..cols.v.len() {
+                let mut rng = SplitMix64::new((first + i) as u64 ^ 0x5eed_0000_0000);
+                cols.v[i] = ext(&mut rng);
+                cols.en[i] = if en_all_one { BinExt::ONE } else { ext(&mut rng) };
+                for c in cols.chunks.iter_mut().chain(&mut cols.mirrors) {
+                    c[i] = ext(&mut rng);
+                }
+            }
+        };
+        let mut p = RowProver::new(1 << VARS, &tau, scalars[0], scalars[1], scalars[2], &alpha, en_all_one, &fill);
+        let tables = !p.v_scaled.is_empty();
+        let messages = challenges
+            .iter()
+            .map(|&r| {
+                let m = p.message();
+                p.bind(r);
+                m
+            })
+            .collect();
+        (messages, p.finals(), tables)
+    }
+
+    /// The host's rounds, the device's, and those of a device that has no room for the tables are the same; and where the
+    /// device refuses, the host starts as it does without one, with no table of all the rows.
+    #[test]
+    fn rows_that_the_device_refuses_are_proved_without_tables() {
+        let service = match GpuService::start() {
+            Ok(s) => s,
+            Err(e) => {
+                assert!(std::env::var_os("DSIG_VULKAN_ALLOW_SKIP").is_some(), "no Vulkan GPU (DSIG_VULKAN_ALLOW_SKIP=1 passes over it): {e}");
+                return;
+            }
+        };
+        let client = service.client();
+        for (chunks, en_all_one) in [(1, true), (2, false), (3, true), (3, false)] {
+            let (messages, finals, tables) = rows(chunks, en_all_one);
+            assert!(!tables, "the host alone starts without tables");
+
+            let (on_device, stats) = crate::gpu::try_with_gpu(&client, || rows(chunks, en_all_one)).unwrap();
+            assert_eq!((stats.pointer_link_row_sessions, stats.tables_too_long), (1, 0), "{chunks} chunks: {stats:?}");
+            assert!(!on_device.2, "the host's copy is dropped once the device has the tables");
+            assert!(on_device.0 == messages && on_device.1 == finals, "{chunks} chunks, en_all_one {en_all_one}: the device's rounds");
+
+            let small = client.reserve(PhaseBytes { phase: "a small phase", own: 1 << 16, shared: Vec::new() }).unwrap();
+            let (refused, stats) = crate::gpu::try_with_gpu(&client, || rows(chunks, en_all_one)).unwrap();
+            drop(small);
+            assert_eq!((stats.pointer_link_row_sessions, stats.tables_too_long), (0, 1), "{chunks} chunks: {stats:?}");
+            assert!(!refused.2, "no table of all the rows where the device refuses");
+            assert!(refused.0 == messages && refused.1 == finals, "{chunks} chunks, en_all_one {en_all_one}: the rounds after a refusal");
+        }
+    }
+}

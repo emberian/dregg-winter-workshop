@@ -68,8 +68,8 @@ pub struct GpuScopeStats {
     /// Outer-zerocheck regions whose dense rounds ran on the GPU, and their kernel time.
     pub zerocheck_regions: usize,
     pub zerocheck_gpu_kernel_ms: f64,
-    /// Sum-checks and zerocheck regions with a table longer than any buffer of the device ([`device_holds`]): the
-    /// host ran them.
+    /// Sum-checks and zerocheck regions with a table longer than any buffer of the device ([`device_holds`]), and
+    /// lookup rows that pass that or the room left on it ([`check_pointer_link_row_limits`]): the host ran them.
     pub tables_too_long: usize,
     /// Regions whose rows the device evaluated from the resident table, and segments whose lanes it folded.
     pub lane_row_regions: usize,
@@ -201,11 +201,6 @@ fn attached(rows: usize) -> Option<Backend> {
         return None;
     }
     auto_client().map(|client| Backend { client, tail_threshold: CHIMERA_CPU_TAIL_ELEMS, auto: true })
-}
-
-/// Whether a sum-check over `rows` rows starts on a device here ([`backend_for`]).
-pub(crate) fn takes_table(rows: usize) -> bool {
-    attached(rows).is_some_and(|b| device_holds(&b.client, rows))
 }
 
 pub(crate) fn record_cpu_fallback() {
@@ -789,34 +784,152 @@ pub(crate) fn maybe_start_pointer_link_batch_gpu<E: ChallengeField>(w: &[E], m: 
 /// The device's session of a `PointerLinkCo` row sum-check.
 pub(crate) type RowSession<E> = ServicePointerLinkRowSumcheck<E>;
 
-/// Start a GPU `PointerLinkCo` Gruen row-sumcheck session (fusing upload + round 0 eval).
-pub(crate) fn maybe_start_pointer_link_row_gpu<E: ChallengeField>(
+/// Why the GPU declined a `PointerLinkCo` row sum-check before dense host tables were allocated.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum RowGpuRefusal {
+    TooFewVars { vars: usize },
+    TooFewRows { rows: usize, min_rows: usize },
+    WithinCpuTail { rows: usize, eff_tail: usize },
+    UnsupportedChunks { chunks: usize, max_chunks: usize },
+    MissingSubgroup32,
+    RowsExceedU32 { rows: usize },
+    BufferExceedsDeviceLimit { cur_bytes: u64, limit: u64 },
+    InsufficientVram { need_bytes: u64, available_bytes: u64 },
+}
+
+impl core::fmt::Display for RowGpuRefusal {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match *self {
+            Self::TooFewVars { vars } => write!(f, "row_vars={vars} < 2"),
+            Self::TooFewRows { rows, min_rows } => write!(f, "rows={rows} < min {min_rows}"),
+            Self::WithinCpuTail { rows, eff_tail } => write!(f, "rows={rows} <= cpu tail {eff_tail}"),
+            Self::UnsupportedChunks { chunks, max_chunks } => write!(f, "chunks={chunks} outside 1..={max_chunks}"),
+            Self::MissingSubgroup32 => write!(f, "device lacks VK_EXT_subgroup_size_control (subgroup size 32)"),
+            Self::RowsExceedU32 { rows } => write!(f, "rows={rows} exceeds u32"),
+            Self::BufferExceedsDeviceLimit { cur_bytes, limit } => {
+                write!(f, "packed row buffer {cur_bytes} B exceeds max_storage_buffer_range {limit} B")
+            }
+            Self::InsufficientVram { need_bytes, available_bytes } => {
+                write!(f, "session needs {need_bytes} B VRAM, only {available_bytes} B available")
+            }
+        }
+    }
+}
+
+/// Pure pre-flight eligibility check matching `GpuPointerLinkRowSumcheck::start_with_threshold`
+/// exactly: returns the effective CPU handoff tail on acceptance, or the exact refusal reason.
+pub(crate) fn check_pointer_link_row_limits<E: ChallengeField>(
+    info: &dsig_vulkan::DeviceInfo,
+    available_bytes: u64,
+    tail_threshold: usize,
+    vars: usize,
+    chunks: usize,
+    en_all_one: bool,
+) -> Result<usize, RowGpuRefusal> {
+    if vars < 2 {
+        return Err(RowGpuRefusal::TooFewVars { vars });
+    }
+    if chunks == 0 || chunks > MAX_POINTER_LINK_CHUNKS {
+        return Err(RowGpuRefusal::UnsupportedChunks { chunks, max_chunks: MAX_POINTER_LINK_CHUNKS });
+    }
+    if !info.has_subgroup_size_control_32 {
+        return Err(RowGpuRefusal::MissingSubgroup32);
+    }
+    let Some(rows) = 1usize.checked_shl(vars as u32) else {
+        return Err(RowGpuRefusal::RowsExceedU32 { rows: usize::MAX });
+    };
+    if rows < POINTER_LINK_ROW_MIN_ROWS {
+        return Err(RowGpuRefusal::TooFewRows { rows, min_rows: POINTER_LINK_ROW_MIN_ROWS });
+    }
+    let eff_tail = tail_threshold.max(POINTER_LINK_ROW_CPU_TAIL).max(64);
+    if rows <= eff_tail {
+        return Err(RowGpuRefusal::WithinCpuTail { rows, eff_tail });
+    }
+    if u32::try_from(rows).is_err() {
+        return Err(RowGpuRefusal::RowsExceedU32 { rows });
+    }
+    let num_tables = (if en_all_one { 1usize } else { 2 }) + 2 * chunks;
+    let limit = info.max_storage_buffer_range as u64;
+    let cur_bytes = (num_tables as u64)
+        .checked_mul(rows as u64)
+        .and_then(|n| n.checked_mul(E::BYTES as u64))
+        .unwrap_or(u64::MAX);
+    let Some((_, total_bytes)) = dsig_vulkan::pointer_link::row_session_bytes::<E>(info, rows, chunks, en_all_one) else {
+        return Err(RowGpuRefusal::BufferExceedsDeviceLimit { cur_bytes, limit });
+    };
+    if total_bytes > available_bytes {
+        return Err(RowGpuRefusal::InsufficientVram { need_bytes: total_bytes, available_bytes });
+    }
+    Ok(eff_tail)
+}
+
+/// Pre-flight approved GPU backend for a `PointerLinkCo` row sum-check.
+pub(crate) struct RowGpuPlan {
+    client: GpuClient,
+    eff_tail: usize,
+    auto: bool,
+}
+
+/// Exact pre-flight check for a `PointerLinkCo` row sum-check (`2^vars` rows, `chunks` chunks,
+/// `en_all_one`) called **before** `RowProver::new` materializes dense row tables on the host.
+/// Logs explicit refusal reasons under `DSIG_SLAB_TRACE=1`.
+pub(crate) fn preflight_pointer_link_row_gpu<E: ChallengeField>(
+    vars: usize,
+    chunks: usize,
+    en_all_one: bool,
+) -> Option<RowGpuPlan> {
+    let rows = 1usize.checked_shl(vars as u32)?;
+    let Backend { client, tail_threshold, auto } = attached(rows)?;
+    let avail = client.available_bytes();
+    match check_pointer_link_row_limits::<E>(client.info(), avail, tail_threshold, vars, chunks, en_all_one) {
+        Ok(eff_tail) => Some(RowGpuPlan { client, eff_tail, auto }),
+        Err(why) => {
+            if matches!(
+                why,
+                RowGpuRefusal::BufferExceedsDeviceLimit { .. }
+                    | RowGpuRefusal::InsufficientVram { .. }
+                    | RowGpuRefusal::RowsExceedU32 { .. }
+            ) {
+                record(|s| s.tables_too_long += 1);
+            }
+            if crate::slab::trace_enabled() {
+                eprintln!(
+                    "[slab] pointer_link row GPU refused (vars={vars}, rows={rows}, chunks={chunks}, en_all_one={en_all_one}, field_bytes={}, auto={auto}): {why}",
+                    E::BYTES
+                );
+            }
+            None
+        }
+    }
+}
+
+/// Start a pre-flighted GPU `PointerLinkCo` Gruen row-sumcheck session (fusing upload + round 0 eval).
+pub(crate) fn start_pointer_link_row_gpu<E: ChallengeField>(
+    plan: RowGpuPlan,
     v_scaled: &[E],
     chunks: &[Vec<E>],
     mirrors: &[Vec<E>],
     en: Option<&[E]>,
     tau_rest_round0: &[E],
 ) -> Option<(ServicePointerLinkRowSumcheck<E>, bool)> {
-    let rows = v_scaled.len();
-    if rows < POINTER_LINK_ROW_MIN_ROWS || chunks.is_empty() || chunks.len() > MAX_POINTER_LINK_CHUNKS {
-        return None;
-    }
-    let Backend { client, tail_threshold, auto } = backend_for(rows)?;
-    let eff_tail = tail_threshold.max(POINTER_LINK_ROW_CPU_TAIL);
-    if rows <= eff_tail {
-        return None;
-    }
     let session = match ServicePointerLinkRowSumcheck::start_with_threshold(
-        &client,
+        &plan.client,
         v_scaled,
         chunks,
         mirrors,
         en,
         tau_rest_round0,
-        eff_tail,
+        plan.eff_tail,
     ) {
         Ok(session) => session,
-        Err(_) if auto => {
+        Err(e) if plan.auto => {
+            if crate::slab::trace_enabled() {
+                eprintln!(
+                    "[slab] pointer_link row GPU start fallback (rows={}, chunks={}): {e}",
+                    v_scaled.len(),
+                    chunks.len()
+                );
+            }
             record_cpu_fallback();
             return None;
         }
@@ -825,7 +938,7 @@ pub(crate) fn maybe_start_pointer_link_row_gpu<E: ChallengeField>(
         ),
     };
     record(|s| s.pointer_link_row_sessions += 1);
-    Some((session, auto))
+    Some((session, plan.auto))
 }
 
 pub(crate) fn record_pointer_link_row_stats(session_stats: PointerLinkRowStats) {
@@ -873,7 +986,45 @@ pub(crate) fn reserve_proof(phase: &'static str) -> Option<ProofReservation> {
 mod tests {
     use super::*;
     use crate::word_ops::{MaskCode, ShiftOp, WordLin, WordSystem};
+    use dsig_binfield::BinExt;
     use dsig_field::rng::SplitMix64;
+
+    /// What a lookup's row sum-check asks of a device, on one described here: the packed tables fit one buffer or the
+    /// host proves, and the session fits the room that is left.
+    #[test]
+    fn a_row_session_is_refused_by_the_limit_it_passes() {
+        let info = dsig_vulkan::DeviceInfo {
+            name: String::new(),
+            api_version: (1, 3, 0),
+            driver_version: 0,
+            vendor_id: 0,
+            device_id: 0,
+            pipeline_cache_uuid: [0; 16],
+            device_type: "described",
+            timestamp_period_ns: None,
+            max_compute_shared_memory: 1 << 15,
+            max_storage_buffer_range: u32::MAX,
+            max_work_group_count_x: 1 << 16,
+            device_local_bytes: 32 << 30,
+            has_subgroup_size_control_32: true,
+            has_coopmat_int8: false,
+            loader: String::new(),
+        };
+        let check = |info: &dsig_vulkan::DeviceInfo, room, vars, chunks, en_all_one| check_pointer_link_row_limits::<BinExt>(info, room, 1024, vars, chunks, en_all_one);
+        // Three chunks at 2^23 rows: seven tables of 40-byte elements are 2.3 GB, at 2^24 4.7 GB.
+        assert_eq!(check(&info, u64::MAX, 23, 3, true), Ok(1024));
+        assert_eq!(check(&info, u64::MAX, 24, 3, true), Err(RowGpuRefusal::BufferExceedsDeviceLimit { cur_bytes: 7 * 40 << 24, limit: u32::MAX as u64 }));
+        // The `en` column counts: 2 + 2 * 6 tables pass a limit that 1 + 2 * 6 keep.
+        let tight = dsig_vulkan::DeviceInfo { max_storage_buffer_range: 13 * 40 << 20, ..info.clone() };
+        assert_eq!(check(&tight, u64::MAX, 20, 6, true), Ok(1024));
+        assert!(matches!(check(&tight, u64::MAX, 20, 6, false), Err(RowGpuRefusal::BufferExceedsDeviceLimit { .. })));
+        // The room is asked to the byte.
+        let (_, need) = dsig_vulkan::pointer_link::row_session_bytes::<BinExt>(&info, 1 << 20, 3, false).unwrap();
+        assert_eq!(check(&info, need, 20, 3, false), Ok(1024));
+        assert_eq!(check(&info, need - 1, 20, 3, false), Err(RowGpuRefusal::InsufficientVram { need_bytes: need, available_bytes: need - 1 }));
+        assert_eq!(check(&info, u64::MAX, 11, 3, true), Err(RowGpuRefusal::TooFewRows { rows: 1 << 11, min_rows: POINTER_LINK_ROW_MIN_ROWS }));
+        assert!(matches!(check(&info, u64::MAX, 20, MAX_POINTER_LINK_CHUNKS + 1, true), Err(RowGpuRefusal::UnsupportedChunks { .. })));
+    }
 
     /// The device's lane rows are the host's, on random programs over every kind of operation and
     /// its edge amounts, from a table's range and at lane counts on both sides of a workgroup.

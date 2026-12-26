@@ -487,6 +487,20 @@ impl GpuClient {
         self.call(true, |s| s.dev.last_kernel_ms())
     }
 
+    /// Device bytes immediately available for new allocations by this client: the remaining room
+    /// of the active reservation this handle/thread is charged to, or the device's unreserved
+    /// headroom outside any reservation.
+    pub fn available_bytes(&self) -> u64 {
+        let (bound, thread) = (self.account, ACCOUNT.with(Cell::get));
+        self.call(true, move |s| {
+            let id = if bound != 0 && s.dev.account(bound).is_some() { bound } else { thread };
+            match s.dev.account(id) {
+                Some(a) => a.estimate.saturating_sub(a.used),
+                None => s.dev.headroom(),
+            }
+        })
+    }
+
     /// Where the service's time and device memory went so far ([`ServiceStats`]).
     pub fn service_stats(&self) -> ServiceStats {
         self.call(true, |s| {
