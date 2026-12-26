@@ -11,7 +11,7 @@ fn main() {
         return;
     }
     let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
-    for name in ["vc_sdjwt.slcl", "vc_sdjwt.slrn", "vc_mdl.slcl", "vc_mdl.slrn"] {
+    for name in ["vc_sdjwt.slcl", "vc_sdjwt.slrn", "vc_sdjwt_kb.slcl", "vc_sdjwt_kb.slrn", "vc_mdl.slcl", "vc_mdl.slrn"] {
         let path = format!("../../../../panzk/crates/panzk-zkvm/descriptors/{name}");
         println!("cargo:rerun-if-changed={path}");
         let bytes = fs::read(path).expect("run scripts/emit-all for the credential descriptors");

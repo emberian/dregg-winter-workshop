@@ -562,6 +562,9 @@ pub enum HolderMessage {
     /// writes `sd_hash` into it, a digest of the credential: **whoever sees two of these can tell that they are of one, and its issuer whose**. So no
     /// presentation in the scope of zeros takes it.
     DcApiSdJwt { origin: String, signed: String },
+    /// A trade shows only the KB-JWT template. The circuit hashes the actual
+    /// signed bytes and links that private digest to the holder signature.
+    PrivateSdJwt { origin: String, template: String },
 }
 
 /// How a page asked for an mdoc through the Digital Credentials API, and the P-256 key it asked to have the answer encrypted to. Both are in what the device signs.
@@ -720,6 +723,7 @@ impl HolderMessage {
             Self::DcApiMdoc { origin, handover, doc_type } => {
                 is_origin(origin).then(|| device_digest(&handover.session_transcript(origin, challenge), doc_type))
             }
+            Self::PrivateSdJwt { .. } => None,
             Self::DcApiSdJwt { origin, signed } => {
                 // RFC 9901 §4.3 and OpenID4VP 1.0 B.3.6: whom it is for is the page's origin. That specification writes it with and without a slash at its end.
                 let (header, payload) = signed.split_once('.')?;
@@ -743,6 +747,9 @@ impl HolderMessage {
     /// `DcApiSdJwt` embeds a static credential-identifying `sd_hash`, and `WebAuthn` broadcasts
     /// plaintext `authenticator_data` (including monotonic `signCount`) on the wire.
     pub fn check_scope(&self, scope: &[u8; 32]) -> Result<(), StandardVcError> {
+        if *scope != [0; 32] && matches!(self, Self::PrivateSdJwt { .. }) {
+            return Err(StandardVcError::Statement("a private key binding requires zero scope"));
+        }
         if *scope == [0; 32] {
             match self {
                 Self::DcApiSdJwt { .. } => {
@@ -755,7 +762,7 @@ impl HolderMessage {
                         "a WebAuthn assertion carries authenticator data and sign count, and this scope requires unlinkability",
                     ));
                 }
-                Self::KeyBindingJwt { .. } | Self::MdocDevice { .. } | Self::DcApiMdoc { .. } => {}
+                Self::KeyBindingJwt { .. } | Self::MdocDevice { .. } | Self::DcApiMdoc { .. } | Self::PrivateSdJwt { .. } => {}
             }
         }
         Ok(())
@@ -959,6 +966,82 @@ pub fn project_slcl_pub_io(slcl: &[u8], drop_range: core::ops::Range<u32>) -> Re
     Ok(out)
 }
 
+// The private holder statement fixes all of the signed text except the
+// base64url SHA-256 value. The verifier builds the same form independently.
+// In particular the prover cannot move the hole over the nonce or audience.
+const KB: Shape = Shape { k: 8, q: 24, r: 9, v: 0, gb: 0 };
+const KB_HOLE: &str = "###########################################";
+const KB_WORDS: usize = 16 + 72 + 5 + 3 + 1;
+
+struct KeyBinding {
+    header: Vec<u8>,
+    form: Form,
+    offset: usize,
+    payload: Vec<u8>,
+}
+
+impl KeyBinding {
+    fn parse(origin: &str, signed: &str, nonce: &[u8; 32], private: bool) -> Option<Self> {
+        let (head, body) = signed.split_once('.')?;
+        let header = format!("{head}.").into_bytes();
+        let payload = base64url_decode(body.as_bytes())?;
+        let fields = flat_json(&payload)?;
+        if header.len() >= 64 || flat_json(&base64url_decode(head.as_bytes())?)?.len() != 2
+            || fields.len() != 4 || !fields.iter().any(|(k, v)| k == "iat" && v.is_none())
+        {
+            return None;
+        }
+        let msg = HolderMessage::DcApiSdJwt { origin: origin.into(), signed: signed.into() };
+        msg.digest(nonce)?;
+        let value = fields.iter().find(|(k, _)| k == "sd_hash")?.1.as_ref()?;
+        if private {
+            if value != KB_HOLE { return None; }
+        } else if base64url_decode(value.as_bytes())?.len() != 32 {
+            return None;
+        }
+        let needle = format!(r#""{value}""#);
+        let mut occurrences = payload.windows(needle.len()).enumerate().filter(|(_, w)| *w == needle.as_bytes());
+        let offset = occurrences.next()?.0 + 1;
+        if occurrences.next().is_some() { return None; }
+        let form = Form::new().lit(&payload[..offset]).text("sd_hash", 43).lit(&payload[offset + 43..]);
+        Some(Self { header, form, offset, payload })
+    }
+
+    fn showing(&self, origin: &str, profile: &Profile, credential: &Credential) -> Result<HolderMessage, StandardVcError> {
+        // RFC 9901 §4.3.1 hashes the exact disclosure order, including
+        // the last tilde. The two requested claims may be the same claim.
+        let jwt = [&profile.header[..], base64url(&credential.doc).as_bytes(), b".", base64url(&credential.signature).as_bytes(), b"~"].concat();
+        let [a, b] = &credential.disclosures;
+        let matches = |a: &[u8], b: &[u8]| {
+            let mut shown = jwt.clone();
+            shown.extend(a);
+            shown.push(b'~');
+            if a != b { shown.extend(b); shown.push(b'~'); }
+            base64url(&sha256(&shown)).as_bytes() == &self.payload[self.offset..self.offset + 43]
+        };
+        if !matches(a, b) && !matches(b, a) {
+            return Err(StandardVcError::Statement("the key binding names another credential or disclosure"));
+        }
+        let mut body = self.payload.clone();
+        body[self.offset..self.offset + 43].copy_from_slice(KB_HOLE.as_bytes());
+        let template = format!("{}{}", std::str::from_utf8(&self.header).unwrap(), base64url(&body));
+        Ok(HolderMessage::PrivateSdJwt { origin: origin.into(), template })
+    }
+
+    fn sheet(&self, c: &StandardVcCircuit) -> Result<Vec<u64>, StandardVcError> {
+        let mut words = pack_lits(&self.header.iter().copied().map(Some).collect::<Vec<_>>(), 16);
+        words.extend(c.sheet(KB, &self.form, self.header.len(), 0)?.concat());
+        words.push(self.offset as u64);
+        Ok(words)
+    }
+
+    fn project(&self, c: &StandardVcCircuit, io: &mut Vec<u64>) -> Result<(), StandardVcError> {
+        io.truncate(io.len() - 8); // R 40, still linked to the holder signature
+        io.extend(self.sheet(c)?);
+        Ok(())
+    }
+}
+
 /// A pinned credential circuit.
 pub struct StandardVcCircuit {
     circuit: LoadedSlabCircuit,
@@ -978,6 +1061,10 @@ impl StandardVcCircuit {
     }
 
     fn for_scope(format: Format, trade: bool) -> Result<&'static Self, StandardVcError> {
+        Self::select(format, trade, false)
+    }
+
+    fn select(format: Format, trade: bool, kb: bool) -> Result<&'static Self, StandardVcError> {
         // The standalone browser prover packs its private copy in build.rs.
         // Both loaders supply precisely the same SLCL and SLRN to Self::load.
         macro_rules! descriptor {
@@ -990,6 +1077,22 @@ impl StandardVcCircuit {
                     BYTES.get_or_init(|| crate::descriptor::unpack(include_bytes!(concat!(env!("OUT_DIR"), "/", $file)), $file)).as_slice()
                 }
             }};
+        }
+        if kb {
+            if !trade || format != Format::SdJwt {
+                return Err(StandardVcError::Statement("private key binding requires an SD-JWT trade"));
+            }
+            static BOUND: OnceLock<Result<StandardVcCircuit, StandardVcError>> = OnceLock::new();
+            return BOUND.get_or_init(|| {
+                let map = Self::for_scope(format, true)?.map.clone();
+                let circuit = LoadedSlabCircuit::from_slcl_bytes(descriptor!("vc_sdjwt_kb.slcl"))
+                    .map_err(|_| StandardVcError::Descriptor("private SD-JWT holder circuit"))?;
+                let visible = (0..map.region(34)).chain(map.region(35)..map.region(40)).chain(map.words..map.words + KB_WORDS);
+                if circuit.pub_io_words().iter().copied().ne(visible) {
+                    return Err(StandardVcError::Descriptor("unexpected private holder words"));
+                }
+                Ok(Self { circuit, run: descriptor!("vc_sdjwt_kb.slrn"), map })
+            }).as_ref().map_err(Clone::clone);
         }
         static SD_TRADE: OnceLock<Result<StandardVcCircuit, StandardVcError>> = OnceLock::new();
         static MDL_TRADE: OnceLock<Result<StandardVcCircuit, StandardVcError>> = OnceLock::new();
@@ -1474,9 +1577,21 @@ impl<'a> Pending<'a> {
 
     /// Prove, with the device's signature on `holder`.
     pub fn prove(self, holder: HolderMessage, signature: &[u8; 64], tier: BinZkProfile, rng: &mut XofRng) -> Result<Presentation, StandardVcError> {
-        holder.check_scope(&self.request.scope)?;
-        let digest = cred(holder.digest(&holder.challenge(self.profile.as_ref(), self.request.as_ref(), &self.outputs)?), "the holder's message does not carry the challenge")?;
-        let (c, m) = (self.circuit, &self.circuit.map);
+        let (holder, digest, binding) = match holder {
+            HolderMessage::DcApiSdJwt { origin, signed } if self.request.scope == [0; 32] => {
+                let nonce = session_challenge(&self.profile, &self.request);
+                let kb = KeyBinding::parse(&origin, &signed, &nonce, false)
+                    .ok_or(StandardVcError::Statement("invalid private SD-JWT key binding"))?;
+                (kb.showing(&origin, &self.profile, &self.credential)?, sha256(signed.as_bytes()), Some(kb))
+            }
+            _ => {
+                let challenge = holder.challenge(&self.profile, &self.request, &self.outputs)?;
+                let digest = cred(holder.digest(&challenge), "the holder's message does not carry the challenge")?;
+                (holder, digest, None)
+            }
+        };
+        let c = if binding.is_some() { StandardVcCircuit::select(self.profile.format, true, true)? } else { self.circuit };
+        let m = &c.map;
         let mut pub_io = c.pub_io(self.profile.as_ref(), self.request.as_ref(), &self.outputs, &digest)?;
         let masks: [[u128; REPS]; 2] = core::array::from_fn(|_| {
             core::array::from_fn(|_| {
@@ -1504,9 +1619,15 @@ impl<'a> Pending<'a> {
         if values.len() != pub_io.len() + m.inputs {
             return Err(StandardVcError::Descriptor("the inputs are not this circuit's"));
         }
+        if let Some(kb) = &binding {
+            values.extend(kb.sheet(c)?);
+            let filled = cred(kb.form.fill(&kb.payload), "private binding form")?;
+            values.extend(c.text_inputs(KB, &kb.form, &filled, &kb.payload, 0, &kb.header));
+        }
         let prove_err = |e: SlabCircuitError| StandardVcError::Prove(format!("{e:?}"));
         let witness = c.circuit.run(c.run, &values).map_err(prove_err)?;
         c.presentation_words(&self.outputs, &mut pub_io)?;
+        if let Some(kb) = &binding { kb.project(c, &mut pub_io)?; }
         let split = |s: &[u8; 64]| -> ([u8; 32], [u8; 32]) { (s[..32].try_into().unwrap(), s[32..].try_into().unwrap()) };
         let sigs = [split(&self.credential.signature), split(signature)];
         let sides = [(self.profile.issuer.0, self.profile.issuer.1, self.e), (self.key.0, self.key.1, digest)];
@@ -1573,17 +1694,24 @@ impl<'a> Pending<'a> {
 /// Verify a presentation of a credential of `profile` for `request` at `tier`, and return its outputs.
 pub fn verify(profile: &Profile, request: &Request, tier: BinZkProfile, p: &Presentation) -> Result<Outputs, StandardVcError> {
     p.holder.check_scope(&request.scope)?;
-    let c = StandardVcCircuit::for_scope(profile.format, request.scope == [0; 32])?;
+    let binding = if let HolderMessage::PrivateSdJwt { origin, template } = &p.holder {
+        Some(KeyBinding::parse(origin, template, &session_challenge(profile, request), true)
+            .ok_or(StandardVcError::Statement("invalid private SD-JWT template"))?)
+    } else { None };
+    let c = StandardVcCircuit::select(profile.format, request.scope == [0; 32], binding.is_some())?;
     if p.tier != tier {
         return Err(StandardVcError::Rejected("tier", "not the tier asked for".into()));
     }
     let outputs = request.outputs(profile, p.scope_tag, p.bus_port_commit);
-    let digest = p
-        .holder
-        .digest(&p.holder.challenge(profile, request, &outputs)?)
-        .ok_or(StandardVcError::Rejected("holder", "the message does not carry the challenge".into()))?;
+    let digest = if binding.is_some() {
+        [0; 32] // the private digest is projected out below
+    } else {
+        p.holder.digest(&p.holder.challenge(profile, request, &outputs)?)
+            .ok_or(StandardVcError::Rejected("holder", "the message does not carry the challenge".into()))?
+    };
     let mut pub_io = c.pub_io(profile, request, &outputs, &digest)?;
     c.presentation_words(&outputs, &mut pub_io)?;
+    if let Some(kb) = &binding { kb.project(c, &mut pub_io)?; }
     let root = p.proof.opening.commitment_root();
     let mut links = [([0u8; 40], [0u128; REPS]); 2];
     for (i, side) in ["issuer signature", "holder signature"].into_iter().enumerate() {
@@ -2167,6 +2295,11 @@ impl HolderMessage {
                 }
                 w.blob(doc_type.as_bytes());
             }
+            HolderMessage::PrivateSdJwt { origin, template } => {
+                w.u8(5);
+                w.blob(origin.as_bytes());
+                w.blob(template.as_bytes());
+            }
             HolderMessage::DcApiSdJwt { origin, signed } => {
                 w.u8(4);
                 w.blob(origin.as_bytes());
@@ -2198,6 +2331,7 @@ impl HolderMessage {
                 };
                 Ok(HolderMessage::DcApiMdoc { origin, handover, doc_type: text(r)? })
             }
+            5 => Ok(HolderMessage::PrivateSdJwt { origin: text(r)?, template: text(r)? }),
             4 => Ok(HolderMessage::DcApiSdJwt { origin: text(r)?, signed: text(r)? }),
             _ => Err(bad("a holder's message")),
         }

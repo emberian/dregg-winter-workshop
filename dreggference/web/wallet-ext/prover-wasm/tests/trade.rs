@@ -86,7 +86,7 @@ fn trade_job_refuses_identifying_holder_messages() {
     let challenge: [u8; 32] = prove(&job(0)).unwrap().try_into().unwrap();
     let origin = "https://solsqrd.example";
 
-    // Zero-scope DcApiSdJwt leaks static `sd_hash` on the wire and must be refused.
+    // A signed binding with an unrelated sd_hash must be refused.
     let session = standard_vc::session_challenge(&profile, &request);
     let payload = format!(
         r#"{{"iat":1766500000,"aud":"origin:{origin}","nonce":"{}","sd_hash":"{}"}}"#,
@@ -106,7 +106,7 @@ fn trade_job_refuses_identifying_holder_messages() {
     dc_sdjwt.put_wire(&mut w);
     w.raw(&holder.sign(&dc_sdjwt.digest(&session).unwrap(), &mut rng));
     finish_sdjwt.extend(w.finish());
-    assert!(prove(&finish_sdjwt).is_err(), "zero-scope SSQVCJ01 must refuse DcApiSdJwt");
+    assert!(prove(&finish_sdjwt).is_err(), "SSQVCJ01 must refuse a mismatched sd_hash");
 
     // Zero-scope WebAuthn leaks plaintext authenticator_data / monotonic signCount and must be refused.
     let mut auth_data = Vec::with_capacity(37);
@@ -183,4 +183,55 @@ fn dovetail_uses_svp3_for_scoped_and_unlinkable_jobs() {
     let proof = standard_vc::DovetailBlindPresentation::from_bytes(&shown.proof, shown.scope_tag, shown.bus_port_commit).unwrap();
     let key = dsig_realcrypto::mldsa65_dovetail::KeyData::new(pk.as_slice()).unwrap();
     standard_vc::verify_dovetail_blind(&profile, &key, &request, BinZkProfile::Everyday80, &proof).unwrap();
+}
+
+#[test]
+fn trade_job_proves_a_private_dc_api_key_binding() {
+    use dsig_realcrypto::sha256::sha256;
+    use standard_vc::{base64url, session_challenge, verify, Presentation};
+    let mut rng = XofRng::from_seed([0x58; 32]);
+    let issuer = issuers::Key::new(&mut rng);
+    let (profile, mut request, c, holder) = issuers::sd_jwt(&mut rng, &issuer, issuers::ADA);
+    request.scope = [0; 32];
+    let session = session_challenge(&profile, &request);
+    let origin = "https://solsqrd.example";
+    let shown = [&profile.header[..], base64url(&c.doc).as_bytes(), b".", base64url(&c.signature).as_bytes(),
+        b"~", &c.disclosures[1], b"~", &c.disclosures[0], b"~"].concat();
+    let hash = base64url(&sha256(&shown));
+    let payload = format!(r#"{{"iat":1766500000,"aud":"origin:{origin}","nonce":"{}","sd_hash":"{hash}"}}"#, base64url(&session));
+    let signed = format!("{}.{}", base64url(br#"{"alg":"ES256","typ":"kb+jwt"}"#), base64url(payload.as_bytes()));
+    let msg = HolderMessage::DcApiSdJwt { origin: origin.into(), signed: signed.clone() };
+    let digest = msg.digest(&session).unwrap();
+    let mut w = WireWriter::new();
+    w.raw(b"SSQVCJ01");
+    w.flag(true);
+    w.raw(&[0x47; 32]);
+    profile.put_wire(&mut w);
+    request.put_wire(&mut w);
+    w.u8(BinZkProfile::Everyday80.id());
+    w.blob(&c.doc);
+    w.raw(&c.signature);
+    for d in &c.disclosures { w.blob(d); }
+    w.flag(false);
+    msg.put_wire(&mut w);
+    w.raw(&holder.sign(&digest, &mut rng));
+    let mut job = w.finish();
+    let bytes = prove(&job).unwrap();
+    let admission = Admission::from_bytes(&bytes).unwrap();
+    let solana2_prover::credentials::Presentation::StandardSdJwt(proof) = admission.presentation else { panic!("expected SD-JWT") };
+    assert_eq!(proof.scope_tag, [0; 32]);
+    let mut p = Presentation::from_bytes(&proof.proof, proof.scope_tag, proof.bus_port_commit).unwrap();
+    let tier = BinZkProfile::Everyday80;
+    verify(&profile, &request, tier, &p).unwrap();
+    assert!(matches!(p.holder, HolderMessage::PrivateSdJwt { .. }));
+    for secret in [signed.as_bytes(), hash.as_bytes(), &digest, &c.signature, &c.disclosures[0]] {
+        assert!(!bytes.windows(secret.len()).any(|w| w == secret));
+    }
+    let mut changed = request.clone();
+    changed.context.push(1);
+    assert!(verify(&profile, &changed, tier, &p).is_err());
+    p.holder = msg;
+    assert!(verify(&profile, &request, tier, &p).is_err());
+    *job.last_mut().unwrap() ^= 1;
+    assert!(prove(&job).is_err());
 }

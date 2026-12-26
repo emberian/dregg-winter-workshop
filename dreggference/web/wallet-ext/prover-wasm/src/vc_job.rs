@@ -111,7 +111,8 @@ fn read(bytes: &[u8], trade: bool) -> Result<Vec<u8>, Box<dyn std::error::Error>
     let holder = HolderMessage::get_wire(&mut tail)?;
     let sig = tail.arr()?;
     tail.end()?;
-    holder.check_scope(&pending.request().scope).map_err(error)?;
+    // Pending checks the scope after converting a raw SD-JWT binding
+    // to its private form. The raw JWT never goes into the admission.
 
     let format = pending.profile().format;
     let (profile, request) = (pending.profile().clone(), pending.request().clone());
