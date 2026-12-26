@@ -253,13 +253,8 @@ for n, d in crates().items():
 
 text = git("grep", "-I", "-l", "-E", r"include_(bytes|str)!", rev, "--", "*.rs")
 files = [x.split(":", 1)[1] for x in text.splitlines()]
-blobs = subprocess.run(["git", "cat-file", "--batch"], input="".join(f"{rev}:{f}\n" for f in files).encode(), capture_output=True).stdout
-at = 0
-for f in files:
-    end = blobs.index(b"\n", at)
-    size = int(blobs[at:end].split()[-1])
-    src, at = blobs[end + 1:end + 1 + size].decode(errors="replace"), end + size + 2
-    src = plain(src)
+for f in files:                                    # one request at a time: a list of all of them, written at once, hangs when pipes are short
+    src = source(f)
     for m in inc.finditer(src):
         bad += [f"{f}: includes {p}, which is neither tracked nor written by a job" for p in paths(src, m, f) if not there(p)]
 
