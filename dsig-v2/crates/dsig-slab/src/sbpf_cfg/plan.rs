@@ -66,12 +66,12 @@ impl Public {
 }
 
 impl<'a> Plan<'a> {
-    pub fn new(
+    pub fn prepare(
         vk: &'a SbpfCfgVerifyingKey,
         s: &SbpfStatement,
         shape: &SbpfCfgShape,
         mode: SbpfCfgMode,
-    ) -> Result<Self> {
+    ) -> Result<(Self, Image)> {
         let image = s.image()?;
         let cap = shape.memory;
         let hiding = matches!(mode, SbpfCfgMode::Hiding(_));
@@ -157,17 +157,7 @@ impl<'a> Plan<'a> {
                 row
             }),
         );
-        let allowed = fixed.table(
-            &mut tables,
-            shape.accesses.iter().filter_map(|&(va, n, write)| {
-                (matches!(n, 1 | 2 | 4 | 8) && s.allows(va, n, write)).then_some([
-                    1,
-                    va,
-                    n,
-                    write as u64,
-                ])
-            }),
-        );
+        let allowed = fixed.table(&mut tables, s.access_rows(shape));
         // Permissions apply to the original byte range. A last aligned
         // cell can contain a partial word and unmapped bytes.
         let valid_cell = |a: u64| {
@@ -465,7 +455,7 @@ impl<'a> Plan<'a> {
         )
         .map_err(backend)?;
         let statement = s.statement(vk, shape, mode, &desc);
-        Ok(Self {
+        let plan = Self {
             book: Book {
                 tag: b"dsig-slab/sbpf-cfg/v1",
                 magic: b"SBPCFGP1",
@@ -483,6 +473,7 @@ impl<'a> Plan<'a> {
             order: order.id,
             end: end.id,
             spans,
-        })
+        };
+        Ok((plan, image))
     }
 }

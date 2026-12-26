@@ -41,6 +41,7 @@ const R0: usize = 8;
 const STATE: usize = 19;
 
 type State = [usize; STATE];
+type Image = BTreeMap<u64, [u64; 2]>;
 struct Region {
     kind: usize,
     pc: u64,
@@ -534,7 +535,7 @@ impl SbpfStatement {
 
     // Unaligned starts and ends may share an aligned cell. Merge their
     // disjoint byte masks, and leave every unmapped byte at zero.
-    fn image(&self) -> Result<BTreeMap<u64, [u64; 2]>> {
+    fn image(&self) -> Result<Image> {
         if self.cu_used > self.budget
             || self.budget >= 1 << 63
             || self.heap_size > 1 << 32
@@ -579,17 +580,112 @@ impl SbpfStatement {
         }
         Ok(image)
     }
+
+    // image() has checked that mappings are ordered and disjoint. Only the
+    // last mapping starting at or before va can cover a nonempty access.
+    // The witness and syscall tapes are chronological, so seek per access.
     fn allows(&self, va: u64, n: u64, write: bool) -> bool {
+        let i = if va >> 32 == 4 {
+            self.accounts.partition_point(|a| a.va <= va)
+        } else {
+            0
+        };
+        self.allows_in(va, n, write, self.accounts[..i].last())
+    }
+
+    fn allows_in(&self, va: u64, n: u64, write: bool, mapping: Option<&MappedRegion>) -> bool {
         let Some(end) = va.checked_add(n) else {
             return false;
         };
         match va >> 32 {
             2 => end <= STACK + STACK_SIZE,
             3 => end <= HEAP + self.heap_size,
-            4 => self.accounts.iter().any(|a| {
+            4 => mapping.is_some_and(|a| {
                 va >= a.va && end <= a.va + a.before.len() as u64 && (!write || a.writable)
             }),
             _ => false,
         }
+    }
+
+    // The public cover is ordered by address. Advance through each mapping
+    // once, even when several lengths and permissions share the same start.
+    fn access_rows(&self, shape: &SbpfCfgShape) -> impl Iterator<Item = [u64; 4]> {
+        let mut i = 0;
+        shape.accesses.iter().filter_map(move |&(va, n, write)| {
+            while i < self.accounts.len() && self.accounts[i].va <= va {
+                i += 1;
+            }
+            (matches!(n, 1 | 2 | 4 | 8) && self.allows_in(va, n, write, self.accounts[..i].last()))
+                .then_some([1, va, n, write as u64])
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sbpf_cfg_memory_calls_sweep_matches_byte_ranges() {
+        let region = |offset: u64, writable, bytes: &[u8]| MappedRegion {
+            va: INPUT + offset,
+            writable,
+            before: bytes.to_vec(),
+            after: bytes.to_vec(),
+        };
+        let mut s = SbpfStatement {
+            budget: 10,
+            cu_used: 1,
+            exit_code: 0,
+            heap_size: 12,
+            initial_r2: 0,
+            ix_data: vec![],
+            accounts: vec![
+                region(2, false, &[1, 2, 3]),
+                region(5, false, &[]),
+                region(5, true, &[4, 5, 6, 7]),
+                region(11, true, &[8, 9]),
+            ],
+            calls: vec![],
+        };
+        s.accounts[2].after[0] = 10;
+        let image = s.image().unwrap();
+        assert_eq!(image[&INPUT], [0x0605040302010000, 0x06050a0302010000]);
+        assert_eq!(image[&(INPUT + 8)], [0x0908000007; 2]);
+        let mut shape = SbpfCfgShape {
+            lanes: vec![],
+            memory: 1,
+            accesses: BTreeSet::new(),
+            cells: BTreeSet::new(),
+        };
+        let mut expected = vec![];
+        for va in [STACK, STACK + STACK_SIZE - 2, HEAP + 8]
+            .into_iter()
+            .chain(INPUT..INPUT + 16)
+            .chain([u64::MAX])
+        {
+            for n in [1, 2, 3, 4, 8, u64::MAX] {
+                for write in [false, true] {
+                    shape.accesses.insert((va, n, write));
+                    let allowed = va.checked_add(n).is_some_and(|end| match va >> 32 {
+                        2 => end <= STACK + STACK_SIZE,
+                        3 => end <= HEAP + s.heap_size,
+                        4 => s.accounts.iter().any(|a| {
+                            a.va <= va
+                                && end <= a.va + a.before.len() as u64
+                                && (!write || a.writable)
+                        }),
+                        _ => false,
+                    });
+                    assert_eq!(s.allows(va, n, write), allowed);
+                    if matches!(n, 1 | 2 | 4 | 8) && allowed {
+                        expected.push([1, va, n, write as u64]);
+                    }
+                }
+            }
+        }
+        assert_eq!(s.access_rows(&shape).collect::<Vec<_>>(), expected);
+        s.accounts[2].va -= 1;
+        assert!(matches!(s.image(), Err(SbpfCfgError::Memory)));
     }
 }

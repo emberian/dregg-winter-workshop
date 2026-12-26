@@ -79,10 +79,8 @@ impl SbpfCfgVerifyingKey {
         shape: &SbpfCfgShape,
         mode: SbpfCfgMode,
     ) -> Result<usize> {
-        Ok(Plan::new(self, s, shape, mode)?
-            .book
-            .layout
-            .committed_words())
+        let (plan, _) = Plan::prepare(self, s, shape, mode)?;
+        Ok(plan.book.layout.committed_words())
     }
     /// Use fresh randomness. The public statement is returned independently
     /// of the proof bytes so applications can compare it with expected I/O.
@@ -94,8 +92,19 @@ impl SbpfCfgVerifyingKey {
         rng: &mut XofRng,
     ) -> Result<(SbpfStatement, Vec<u8>)> {
         let w = Witness::decode(self, witness).ok_or(SbpfCfgError::Witness)?;
-        let plan = Plan::new(self, &w.public, shape, mode)?;
-        let proof = plan.book.prove(|r| plan.fill(self, &w, shape, r), mode, rng)?;
+        let (plan, image) = Plan::prepare(self, &w.public, shape, mode)?;
+        if w.ops.len() / 24 > shape.memory
+            || w.groups
+                .iter()
+                .enumerate()
+                .any(|(i, g)| g.len() / (8 * self.regions[i].circuit.num_words()) > shape.lanes[i])
+        {
+            return Err(SbpfCfgError::Capacity);
+        }
+        check_memory(w.ops, &shape.cells, image)?;
+        let proof = plan
+            .book
+            .prove(|r| plan.fill(self, &w, shape, r), mode, rng)?;
         Ok((w.public, proof))
     }
     pub fn verify(
@@ -105,8 +114,27 @@ impl SbpfCfgVerifyingKey {
         mode: SbpfCfgMode,
         proof: &[u8],
     ) -> Result<()> {
-        Plan::new(self, s, shape, mode)?.book.verify(proof, mode)
+        let (plan, _) = Plan::prepare(self, s, shape, mode)?;
+        plan.book.verify(proof, mode)
     }
+}
+
+// Consume the planner's validated image once, before the hiding prover
+// can replay fill. Every replay reads the same immutable witness tape.
+fn check_memory(ops: &[u8], cells: &BTreeSet<u64>, mut image: Image) -> Result<()> {
+    for op in ops.chunks_exact(24) {
+        let [addr, old, new] =
+            std::array::from_fn(|i| u64::from_le_bytes(op[8 * i..8 * i + 8].try_into().unwrap()));
+        let cell = image.entry(addr).or_default();
+        if !cells.contains(&addr) || cell[0] != old {
+            return Err(SbpfCfgError::Memory);
+        }
+        cell[0] = new;
+    }
+    if image.range(INPUT..).any(|(_, &[old, new])| old != new) {
+        return Err(SbpfCfgError::Memory);
+    }
+    Ok(())
 }
 
 impl Plan<'_> {
@@ -128,33 +156,12 @@ impl Plan<'_> {
                 data[slice.start_bit / 64 + i * slice.stride_words] = v;
             }
         }
-        if w.ops.len() / 24 > shape.memory
-            || w.groups
-                .iter()
-                .enumerate()
-                .any(|(i, g)| g.len() / (8 * vk.regions[i].circuit.num_words()) > shape.lanes[i])
-        {
-            return Err(SbpfCfgError::Capacity);
-        }
         data[at(self.end) + 5] = (w.steps - 1) as u64;
-        let mut image = w.public.image()?;
         for (j, op) in w.ops.chunks_exact(24).enumerate() {
             let start = at(self.memory) + 8 * j + 2;
             for (x, v) in data[start..start + 3].iter_mut().zip(words(op)) {
                 *x = v;
             }
-            let addr = data[start];
-            let cell = image.entry(addr).or_default();
-            if !shape.cells.contains(&addr) || cell[0] != data[start + 1] {
-                return Err(SbpfCfgError::Memory);
-            }
-            cell[0] = data[start + 2];
-        }
-        if image
-            .iter()
-            .any(|(&a, &[old, new])| a >= INPUT && old != new)
-        {
-            return Err(SbpfCfgError::Memory);
         }
         let mut path = vec![None; w.steps];
         for g in &self.groups {
@@ -326,4 +333,30 @@ impl Plan<'_> {
         }
         Ok(data)
     }
+}
+
+#[test]
+fn sbpf_cfg_memory_calls_replay_checks_initial_chain_and_final_words() {
+    let image = Image::from([(INPUT, [11, 13]), (INPUT + 8, [21, 21])]);
+    let cells = BTreeSet::from([INPUT, STACK]);
+    let ops: Vec<_> = [INPUT, 11, 12, STACK, 0, 33, INPUT, 12, 13]
+        .into_iter()
+        .flat_map(u64::to_le_bytes)
+        .collect();
+    check_memory(&ops, &cells, image.clone()).unwrap();
+    for i in [0, 1, 2, 4, 7, 8] {
+        let mut bad = ops.clone();
+        bad[8 * i] ^= 1;
+        assert!(matches!(
+            check_memory(&bad, &cells, image.clone()),
+            Err(SbpfCfgError::Memory)
+        ));
+    }
+    // An untouched mapped word still has to match its public final value.
+    let mut changed = image;
+    changed.get_mut(&(INPUT + 8)).unwrap()[1] ^= 1;
+    assert!(matches!(
+        check_memory(&ops, &cells, changed),
+        Err(SbpfCfgError::Memory)
+    ));
 }
