@@ -233,18 +233,18 @@ impl<'a> Parser<'a> {
             self.pos += 1;
             return Ok(());
         }
-        let mut keys: Vec<Range<usize>> = Vec::new();
+        let doc = self.doc;
+        let mut keys = std::collections::BTreeSet::new();
         loop {
             self.skip_whitespace()?;
-            let key = self.string(true)?;
-            if keys.iter().any(|k| self.doc[k.clone()] == self.doc[key.clone()]) {
+            let key = &doc[self.string(true)?];
+            if !keys.insert(key) {
                 return json("an object repeats a key");
             }
             let child = match path {
-                Some([JsonPathSegment::Key(wanted), rest @ ..]) if *wanted == &self.doc[key.clone()] => Some(rest),
+                Some([JsonPathSegment::Key(wanted), rest @ ..]) if *wanted == key => Some(rest),
                 _ => None,
             };
-            keys.push(key);
             self.skip_whitespace()?;
             self.expect(b':')?;
             self.skip_whitespace()?;
@@ -371,6 +371,20 @@ mod tests {
         assert_eq!(get(doc, &[Key(b"price_e6")]).unwrap(), b"187");
         let nested = br#"{"meta":{"price_e6":999999},"price_e6":187}"#;
         assert_eq!(get(nested, &[Key(b"price_e6")]).unwrap(), b"187");
+    }
+
+    #[test]
+    fn wide_object_keeps_spans_and_rejects_a_late_duplicate() {
+        let mut doc = String::from("{");
+        for i in 0..512 {
+            doc.push_str(&format!(r#""member{i:03}":{i},"#));
+        }
+        let end = doc.len();
+        doc.push_str(r#""last":0}"#);
+        assert_eq!(get(doc.as_bytes(), &[Key(b"member511")]).unwrap(), b"511");
+        doc.truncate(end);
+        doc.push_str(r#""member000":0}"#);
+        assert!(get(doc.as_bytes(), &[Key(b"member511")]).is_err());
     }
 
     #[test]

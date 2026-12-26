@@ -279,13 +279,14 @@ impl ZkPasskeySystem {
     fn from_binary_and_claims(binary: BinaryHalf, claims: Vec<(Lin, bool)>) -> Result<Self, PasskeyError> {
         let c = binary.circuit();
         let mut rows = dsig_field::par::map_range(c.rows().len(), 1 << 12, |k| c.rows()[k].clone());
-        rows.reserve_exact(claims.len());
+        let spine_claim_count = claims.len();
+        rows.reserve_exact(spine_claim_count);
         let base_wires = c.wires();
-        for (k, (l, _)) in claims.iter().enumerate() {
+        for (k, (l, _)) in claims.into_iter().enumerate() {
             rows.push(Row {
                 out: (base_wires + k) as u32,
                 a: Lin::one(),
-                b: l.clone(),
+                b: l,
                 c: Lin::zero(),
             });
         }
@@ -301,7 +302,7 @@ impl ZkPasskeySystem {
             Layout::new(&[("bin", seg_vars)])
         }
         .map_err(|e| PasskeyError::Artifact(format!("spine passkey layout: {e:?}")))?;
-        Ok(Self { binary, spine_circuit, spine_layout, spine_claim_count: claims.len() })
+        Ok(Self { binary, spine_circuit, spine_layout, spine_claim_count })
     }
 
     /// Build the zero-knowledge proof system for any valid `(cdj_len, prefix_len)` statement shape
