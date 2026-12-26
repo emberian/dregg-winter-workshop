@@ -245,6 +245,35 @@ fn what_became_of_a_transaction_is_asked_later() {
     assert_eq!(fate(&rpc, &tx), Fate::Open);
 }
 
+/// A cluster that limits its callers and then fails is given up on, in whatever order its errors come: it is asked no more than five times in all once it fails otherwise, and eight at the most.
+#[test]
+fn a_call_ends_whatever_order_the_errors_come_in() {
+    // How often a server is asked that says 429 the first `limits` times and 503 from then on.
+    let asked = |limits: usize| {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let count = Arc::new(AtomicUsize::new(0));
+        let seen = count.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let mut stream = stream.unwrap();
+                request(&stream);
+                let status = if seen.fetch_add(1, Ordering::SeqCst) < limits { "429 Too Many Requests" } else { "503 Service Unavailable" };
+                write!(stream, "HTTP/1.1 {status}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
+            }
+        });
+        let (done, ended) = std::sync::mpsc::channel();
+        std::thread::spawn(move || done.send(HttpRpc::new(url).call("getSlot", json!([]))));
+        move || {
+            let e = ended.recv_timeout(Duration::from_secs(60)).expect("the call ends").unwrap_err();
+            (count.load(Ordering::SeqCst), e)
+        }
+    };
+    let all = [0, 2, 4, 5, 6, 7, usize::MAX].map(asked).map(|end| end());
+    assert_eq!(all.each_ref().map(|a| a.0), [5, 5, 5, 6, 7, 8, 8]);
+    assert!(all[..6].iter().all(|a| a.1 == "getSlot: HTTP 503") && all[6].1 == "getSlot: HTTP 429", "{all:?}");
+}
+
 #[test]
 fn a_providers_key_is_in_no_error() {
     let key = "0123abcd-secret";

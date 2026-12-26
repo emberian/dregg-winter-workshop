@@ -2351,6 +2351,8 @@ const LOOK_EVERY: Duration = Duration::from_millis(100);
 const AT_ONCE: usize = 32;
 /// Signatures that one call asks after.
 const STATUSES: usize = 256;
+/// The longest that a call waits before it is made again.
+const LONGEST_WAIT: Duration = Duration::from_secs(5);
 /// How long a node may be behind the one that said a transaction landed.
 const BEHIND: Duration = Duration::from_secs(5);
 /// How often a vault is read again whose queue moved while its entries were read, and how long after.
@@ -2532,7 +2534,8 @@ impl HttpRpc {
         host_of(&self.rpc_url).is_some_and(|h| h.ends_with(PROVIDER))
     }
 
-    /// One call: its result, or the cluster's error. A call the cluster did not answer, or had no room for, is made again.
+    /// One call: its result, or the cluster's error. A call the cluster did not answer, or had no room for, is made again: five times in all, or eight while what it says is that it was
+    /// asked too often. Whatever order its failures come in, it ends.
     pub fn call(&self, method: &str, params: Value) -> Result<Value, String> {
         let id = self.id.fetch_add(1, Ordering::Relaxed);
         let body = json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params });
@@ -2571,11 +2574,11 @@ impl HttpRpc {
                 },
             };
             tried += 1;
-            if !self.retry || tried == most {
+            if !self.retry || tried >= most {
                 return Err(format!("{method}: {why}"));
             }
             std::thread::sleep(wait);
-            wait *= 2;
+            wait = (2 * wait).min(LONGEST_WAIT);
         }
     }
 
