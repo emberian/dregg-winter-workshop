@@ -712,6 +712,8 @@ struct FlowSwapRequest {
     spend: String,
     #[serde(alias = "flow_ciphertext")]
     flow_ciphertext: String,
+    #[serde(alias = "flow_admit", alias = "flow_admit_hex")]
+    flow_admit: String,
     payout: WalletRecord,
     #[serde(default)]
     change: Option<WalletRecord>,
@@ -859,6 +861,7 @@ fn swap_action(r: FlowSwapRequest) -> MempoolAction {
         until: r.until.0,
         spend_wire_hex: r.spend,
         flow_ciphertext_wire_hex: r.flow_ciphertext,
+        flow_admit_hex: Some(r.flow_admit),
         payout: r.payout.into(),
         change: r.change.map(Into::into),
         keeper_cap_hex: r.keeper_cap,
@@ -2259,6 +2262,21 @@ pub async fn run_daemon(role_cfg: RoleConfig, manifest: NetworkManifest) -> Resu
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn flow_admission_is_required_even_with_a_credential_and_a_keeper() {
+        let mut body = json!({
+            "until": "1", "spend": "00", "flowCiphertext": "01", "keeperCap": "02", "admission": "03",
+            "payout": { "commitment": "04", "leafIndex": "0", "ciphertext": "05", "body": "06" }
+        });
+        let read = |v: &Value| admitted(v.to_string().as_bytes(), |b| parse(b).map(swap_action));
+        assert!(read(&body).is_err());
+        body["flowAdmit"] = json!("07");
+        let MempoolAction::FlowCurveOrder { flow_admit_hex, admission_hex, keeper_cap_hex, .. } = read(&body).unwrap() else { panic!() };
+        assert_eq!(flow_admit_hex.as_deref(), Some("07"));
+        assert_eq!(admission_hex.as_deref(), Some("03"));
+        assert_eq!(keeper_cap_hex.as_deref(), Some("02"));
+    }
 
     /// What was said to a peer long ago is not sent before what is said now.
     #[test]

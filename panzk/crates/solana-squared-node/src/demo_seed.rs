@@ -271,7 +271,7 @@ fn load_or_create_key(path: &Path) -> Result<[u8; 32], String> {
 
 /// The wallet field flowAdmit is decoded as FlowCurveOrder.flow_admit_hex.
 /// Both the maker and the CLI journey prove the exact ciphertext sent to /swap.
-pub(crate) fn admitted_order(
+pub fn admitted_order(
     pool: &crate::book::PoolEnv,
     key: &FlowEpochKey,
     cap: &KeeperFillCap,

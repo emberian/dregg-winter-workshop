@@ -10,7 +10,7 @@
 use dreggference_wire::pool5::{DrgPool5Note, pool5_pk_prf};
 use dsig_realcrypto::mlkem_diversified::{Address, Wallet};
 use panzk_zkvm::solana_squared::NATIVE;
-use panzk_zkvm::solana_squared::flow_curve::{FlowOrderSpec, FlowSide, encrypt_flow_limit_order};
+use panzk_zkvm::solana_squared::flow_curve::{FlowOrderSpec, FlowSide};
 use panzk_zkvm::solana_squared::flow_keeper::{FlowClear, FlowPayee, KeeperFillCap};
 use panzk_zkvm::solana_squared::shielded_amm::{self as amm, NoteRecord, Op, Owned};
 use panzk_zkvm::solana_squared::shielded_note::flow_ciphertext_digest;
@@ -99,15 +99,16 @@ impl ProofTrader {
         salt[0] ^= 1;
         let none = DrgPool5Note::standard(change.asset_id, 0, change.owner_root, salt);
         let key = pool.flow_key.as_ref().expect("proof-settled network has flow epoch key");
-        let (ct, _) = encrypt_flow_limit_order(key, venue_id, spec, collateral_per_lot, escrow, payee, &[m ^ 0x55; 32]).unwrap();
+        let (ct, admission) = solana_squared_node::demo_seed::admitted_order(pool, key, &cap, env.profile()).unwrap();
         let until = s.slot() + 40;
         let notes = s.sequencer().unwrap().head().unwrap().notes.as_ref().unwrap();
-        let spend = notes.escrow(&owned, [escrow, change, none], until, flow_ciphertext_digest(&ct.to_bytes()), env.profile(), [m; 32]).unwrap().spend;
+        let spend = notes.escrow(&owned, [escrow, change, none], until, flow_ciphertext_digest(&ct), env.profile(), [m; 32]).unwrap().spend;
         let action = MempoolAction::FlowCurveOrder {
             venue_id_hex: hex::encode(venue_id),
             until,
             spend_wire_hex: hex::encode(spend.to_bytes()),
-            flow_ciphertext_wire_hex: hex::encode(ct.to_bytes()),
+            flow_ciphertext_wire_hex: hex::encode(ct),
+            flow_admit_hex: Some(admission),
             payout: wired(&payout),
             change: Some(wired(&kept)),
             keeper_cap_hex: Some(hex::encode(cap.to_bytes())),

@@ -2335,6 +2335,10 @@ pub enum MempoolAction {
         until: u64,
         spend_wire_hex: String,
         flow_ciphertext_wire_hex: String,
+        /// Required at admission and before a committee sums this order.
+        /// Decode older records without confusing this proof with a venue credential.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        flow_admit_hex: Option<String>,
         payout: ShieldedRecordWire,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         change: Option<ShieldedRecordWire>,

@@ -33,7 +33,7 @@ use panzk_zkvm::solana_squared::private_l3::{self, Pays};
 use panzk_zkvm::solana_squared::routed_nullifiers::ObliviousSync;
 use panzk_zkvm::solana_squared::self_upgrade::{Candidates, Treasury, interface};
 use panzk_zkvm::solana_squared::shielded_amm::{self as amm, Buy, NoteRecord, Opening, Owned, Spending};
-use panzk_zkvm::solana_squared::flow_curve::{FlowEpochKey, FlowOrderSpec, FlowSide, encrypt_flow_limit_order};
+use panzk_zkvm::solana_squared::flow_curve::{FlowEpochKey, FlowOrderSpec, FlowSide};
 use panzk_zkvm::solana_squared::flow_keeper::{FlowLadder, FlowPayee, KeeperFillCap};
 use panzk_zkvm::solana_squared::shielded_note::{exit_binding, exit_notes, flow_order_binding};
 use panzk_zkvm::solana_squared::slot_encrypt::{Setup, SingleUseTicketColumn, TicketSlab, seal_single_use_ticket, verify_all_ticket_columns};
@@ -896,11 +896,11 @@ fn order(n: &Net, network: &Value, w: &Notes, state: &Value, (at, note): &(u32, 
     let mut salt = left.salt;
     salt[0] ^= 1;
     let none = DrgPool5Note::standard(left.asset_id, 0, left.owner_root, salt);
-    let ct = encrypt_flow_limit_order(&key, venue, spec, collateral_per_lot, escrow, payee, &[payees[0] ^ 0x55; 32]).unwrap().0.to_bytes();
+    let (ct, admission) = solana_squared_node::demo_seed::admitted_order(&env, &key, &cap, n.m().bin_profile()).unwrap();
     let last = num(&state["slot"]) + 40;
     let spend = Spending::new(scope, flow_order_binding(&scope, &venue, last, &ct), note, *at, tree, [escrow, left, none], 0).unwrap().prove_for(n.m().bin_profile(), [payees[0]; 32], env.shielded.on_l1()).unwrap();
     let body = json!({
-        "venueId": hex::encode(venue), "until": last.to_string(), "spend": hex::encode(spend.to_bytes()), "flowCiphertext": hex::encode(ct),
+        "venueId": hex::encode(venue), "until": last.to_string(), "spend": hex::encode(spend.to_bytes()), "flowCiphertext": hex::encode(ct), "flowAdmit": admission,
         "payout": record(&payout), "change": record(&change), "keeperCap": hex::encode(cap.to_bytes()),
     });
     (body, left)

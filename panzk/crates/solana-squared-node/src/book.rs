@@ -3349,6 +3349,7 @@ impl Draft {
             until,
             spend_wire_hex,
             flow_ciphertext_wire_hex,
+            flow_admit_hex,
             payout,
             change,
             admission_hex,
@@ -3398,6 +3399,7 @@ impl Draft {
         } else if let Some((cap, _)) = env.flow_caps.get(&spend.made[0]) {
             validate_flow_cap(p, &venue_id, &spend.made[0], cap)?;
         }
+        env.checked(|| crate::inputs::check_flow_admission(env, &ciphertext, flow_admit_hex.as_deref()))?;
         recorded(change.as_ref(), &spend.made[1])?;
         fresh(env, &self.w, notes, &spend, 0, &flow_order_binding(&notes.scope(), &venue_id, *until, &wire))?;
         let clean = self.w.passes(env, &spend, admission_hex.as_deref(), true)?;
@@ -4983,7 +4985,7 @@ mod tests {
         /// Confidential Hint-MLWE `FlowCurveOrder` (`0` plaintext `(sell, amount, least, owner, salt)` on the wire!):
         /// returns `(MempoolAction::FlowCurveOrder, Spend, FlowOrderCiphertext)`.
         fn offer(&mut self, t: &Two, sell: bool, amount: u64, limit_tick: u64, until: u64) -> (MempoolAction, Spend) {
-            use panzk_zkvm::solana_squared::flow_curve::{FlowOrderSpec, FlowSide, encrypt_flow_limit_order};
+            use panzk_zkvm::solana_squared::flow_curve::{FlowOrderSpec, FlowSide};
             use panzk_zkvm::solana_squared::flow_keeper::FlowPayee;
             let usd = t.member.pool.as_ref().unwrap().shielded.asset;
             let gives = if sell { usd } else { NATIVE };
@@ -5007,18 +5009,19 @@ mod tests {
             zero_salt[0] ^= 1;
             let zero_note = DrgPool5Note::standard(change.asset_id, 0, change.owner_root, zero_salt);
             let made = [escrow, change, zero_note];
-            let (ct, _) = encrypt_flow_limit_order(key, venue_id, spec, collateral_per_lot, escrow, payee, &[m ^ 0x55; 32]).unwrap();
+            let (ct, admission) = crate::demo_seed::admitted_order(t.member.pool.as_ref().unwrap(), key, &cap, t.member.profile()).unwrap();
             let notes = t.state.notes.as_ref().unwrap();
-            let spend = notes.escrow(&owned, made, until, flow_ciphertext_digest(&ct.to_bytes()), t.member.profile(), [m; 32]).unwrap().spend;
+            let spend = notes.escrow(&owned, made, until, flow_ciphertext_digest(&ct), t.member.profile(), [m; 32]).unwrap().spend;
             assert_eq!(spend.made[0], escrow.commitment());
             assert_eq!(spend.made[1], change.commitment());
             self.last = Some((owned, made, until, [m; 32]));
-            self.binding = flow_order_binding(&notes.scope(), &venue_id, until, &ct.to_bytes());
+            self.binding = flow_order_binding(&notes.scope(), &venue_id, until, &ct);
             let action = MempoolAction::FlowCurveOrder {
                 venue_id_hex: hex::encode(venue_id),
                 until,
                 spend_wire_hex: hex::encode(spend.to_bytes()),
-                flow_ciphertext_wire_hex: hex::encode(ct.to_bytes()),
+                flow_ciphertext_wire_hex: hex::encode(ct),
+                flow_admit_hex: Some(admission),
                 payout: wired(&payout_rec),
                 change: Some(wired(&kept)),
                 keeper_cap_hex: Some(hex::encode(cap.to_bytes())),
@@ -5216,8 +5219,26 @@ mod tests {
             *flow_ciphertext_wire_hex = hex::encode(bytes);
         }
 
+        // A valid keeper capability cannot stand in for a proof. Nor can
+        // the proof of another funded order, including at a voting seat.
+        let mut missing = template.clone();
+        let mut wrong = template.clone();
+        if let MempoolAction::FlowCurveOrder { flow_admit_hex, .. } = &mut missing {
+            *flow_admit_hex = None;
+        }
+        if let (MempoolAction::FlowCurveOrder { flow_admit_hex, .. }, MempoolAction::FlowCurveOrder { flow_admit_hex: other, .. }) = (&mut wrong, &honest_buy) {
+            *flow_admit_hex = other.clone();
+        }
+        for bad in [&missing, &wrong] {
+            let batch = PublicPart {
+                items: vec![bad.clone().into(), honest_sell.clone().into()],
+                flow_items: vec![0, 1],
+                ..Default::default()
+            };
+            assert!(crate::inputs::sum_of(&t.member, &batch).is_err());
+        }
         let mut draft = Draft::new(&mut t.sequencer, &t.state, &[]).unwrap();
-        for bad in [&bad_payout_cm, &bad_payout_sealed, &bad_cap_bytes, &bad_cap_escrow, &bad_ct_with_good_cap] {
+        for bad in [&missing, &wrong, &bad_payout_cm, &bad_payout_sealed, &bad_cap_bytes, &bad_cap_escrow, &bad_ct_with_good_cap] {
             assert!(draft.offer(&mut t.sequencer, bad.clone().into()).is_err(), "tampered order must fail at ingress");
             assert!(!t.sequencer.flow_caps.contains_key(&template_spend.made[0]), "rejected order must not pollute flow_caps");
         }

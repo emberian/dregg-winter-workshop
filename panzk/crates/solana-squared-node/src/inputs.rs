@@ -16,9 +16,10 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use dsig_field::keccak::digest50_framed;
 use dsig_solana_wire::finality::AnchorSeal;
-use panzk_zkvm::solana_squared::Digest;
+use panzk_zkvm::solana_squared::{Digest, NATIVE};
+use panzk_zkvm::solana_squared::flow_admit::{AdmitStatement, FLOW_ADMIT_MAX_LOTS, FlowAdmissionProof, verify_flow_admission};
 use panzk_zkvm::solana_squared::flow_curve::{FlowBatchAccumulator, FlowBatchAggregate, FlowOrderCiphertext};
-use panzk_zkvm::solana_squared::shielded_amm::{Hash, flow_venue};
+use panzk_zkvm::solana_squared::shielded_amm::{Hash, flow_venue, note_asset};
 use panzk_zkvm::solana_squared::slot_encrypt::SingleUseTicketEnvelope;
 use serde::{Deserialize, Serialize};
 
@@ -41,6 +42,36 @@ pub struct Inputs {
     pub envelopes: Vec<SingleUseTicketEnvelope>,
 }
 
+fn admission_proof(encoded: Option<&str>) -> Result<FlowAdmissionProof, String> {
+    let encoded = encoded.ok_or("missing flow_admit_hex")?;
+    let bytes = hex::decode(encoded).map_err(|_| "invalid flow_admit_hex")?;
+    FlowAdmissionProof::from_bytes(&bytes).ok_or_else(|| "malformed Flow admission proof".into())
+}
+
+/// Both the sequencer and a seat asked to sign a sum check the same public statement.
+/// Use the pool's pinned key and ladder even if a wallet also sent a key.
+pub(crate) fn check_flow_admission(env: &Env, order: &FlowOrderCiphertext, encoded: Option<&str>) -> Result<(), String> {
+    let pool = env.pool.as_ref().ok_or("no shielded account")?;
+    let key = pool.flow_key.as_ref().ok_or("no Flow epoch key")?;
+    let statement = AdmitStatement {
+        venue: flow_venue(&pool.shielded),
+        money: note_asset(NATIVE),
+        goods: note_asset(pool.shielded.asset),
+        ladder: pool.ladder,
+        most: FLOW_ADMIT_MAX_LOTS,
+    };
+    let proof = admission_proof(encoded)?;
+    verify_flow_admission(&statement, &order.escrow_note_cm, key, order, &proof, env.profile())
+        .map_err(|e| format!("Flow admission failed: {e}"))
+}
+
+#[test]
+fn flow_admission_rejects_absent_and_malformed_proofs() {
+    for proof in [None, Some(""), Some("xx"), Some("00010203")] {
+        assert!(admission_proof(proof).is_err());
+    }
+}
+
 /// The sum of the orders that `p` names, and their escrow notes.
 pub fn sum_of(env: &Env, p: &PublicPart) -> Result<Option<(FlowBatchAggregate, Vec<Hash>)>, String> {
     if p.flow_items.is_empty() {
@@ -55,9 +86,10 @@ pub fn sum_of(env: &Env, p: &PublicPart) -> Result<Option<(FlowBatchAggregate, V
     let mut notes = Vec::with_capacity(p.flow_items.len());
     for i in &p.flow_items {
         let a = &p.items.get(*i as usize).ok_or("an order that is not in the batch")?.action;
-        let MempoolAction::FlowCurveOrder { flow_ciphertext_wire_hex: x, .. } = a else { return Err("something else than an order in the sum".to_string()) };
+        let MempoolAction::FlowCurveOrder { flow_ciphertext_wire_hex: x, flow_admit_hex, .. } = a else { return Err("something else than an order in the sum".to_string()) };
         let c = FlowOrderCiphertext::from_bytes(&hex::decode(x).map_err(|e| e.to_string())?).map_err(|e| format!("an order's ciphertext: {e:?}"))?;
         let note = intent_of(a).filter(|n| *n == c.escrow_note_cm && c.venue_id == venue).ok_or("a ciphertext of another order")?;
+        check_flow_admission(env, &c, flow_admit_hex.as_deref())?;
         sum.push(&c).map_err(|e| format!("the orders' sum: {e:?}"))?;
         notes.push(note);
     }
