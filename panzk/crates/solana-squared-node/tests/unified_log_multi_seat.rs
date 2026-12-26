@@ -17,7 +17,7 @@
 //! 3. **Confidential `FlowCurveOrder` batch summation + `SingleUseTicketEnvelope` `S2` + dual-verifier `TAKE_DECIDER (100)` / `SETTLE (34)` + `trampoline.so`**:
 //!    - 7-seat `FlowKeyDeal` + 5-NTT `Pool5Spend` escrow witnesses + `4,096 B` `FlowBatchShare` partial decrypts -> `AggregateExcessDemand`
 //!      with `0` individual orders decrypted;
-//!    - `SingleUseTicketEnvelope` `S2` leave-out secrecy (`N = 27` `2,062 B` compact header and `N = 7`) + ticketless `L1_FORCED_SLAB_ID` `SEAL (84)`;
+//!    - `SingleUseTicketEnvelope` `S2` leave-out secrecy (`N = 27` `2,062 B` compact header and `N = 7`) + a position-free L1 epoch envelope;
 //!    - Real LiteSVM dual-verifier settlement (`[100, 1]` `SSQBDEC1` for pure crossing AND 4-account non-racy `SSQULOG1` prefix + `[100]` `SSQLAST1`),
 //!      `CLAIM (35)`, stateless `trampoline.so` (`TRAMPOLINE_OP 81`, `SSQTRAMP` -> `CLAIM 35` -> System CPI + reentrancy refusal), and
 //!      `DEPOSIT_CLOSE (66)` rent refunds for both `SSQDEPST` and `SSQULOG1`.
@@ -62,8 +62,8 @@ use panzk_zkvm::solana_squared::flow_curve::{
 use panzk_zkvm::solana_squared::flow_keeper::{FlowPayee, flow_terms};
 use panzk_zkvm::solana_squared::slot_encrypt::{
     GGM_COMPACT_WRAP_BYTES, GGM_SHARED_C1_BYTES, GgmEnvelopeError, GgmTicketMaster,
-    L1_FORCED_SLAB_ID, Setup, SingleUseTicketEnvelope, TicketSlabTree, open_single_use_ticket,
-    seal_for_l1_forced_seq, seal_single_use_ticket, verify_all_ticket_columns,
+    L1EpochPublicKey, Setup, SingleUseTicketEnvelope, TicketSlabTree, open_single_use_ticket,
+    seal_l1_epoch_envelope, seal_single_use_ticket, verify_all_ticket_columns,
 };
 use panzk_zkvm::solana_squared::solana_key;
 use serde_json::{Value, json};
@@ -1174,15 +1174,6 @@ fn confidential_flow_curve_ggm_s2_decider_settle_and_trampoline_exit() {
         Err(GgmEnvelopeError::TooFewReleases { got: 2, need: 5 })
     ));
 
-    // Ticketless L1 forced slab envelope (`L1_FORCED_SLAB_ID`) ready for single-tx `SEAL (84)`!
-    let forced_trees: Vec<TicketSlabTree> = masters7.iter().map(|m| m.build_slab_tree(&setup7, L1_FORCED_SLAB_ID, 2).unwrap()).collect();
-    let forced_roots: Vec<_> = forced_trees.iter().map(TicketSlabTree::root).collect();
-    let forced_cols0: Vec<_> = forced_trees.iter().map(|t| t.open_column(0).unwrap()).collect();
-    let forced_u0 = verify_all_ticket_columns(&setup7, 1, L1_FORCED_SLAB_ID, 0, 2, &forced_roots, &forced_cols0).unwrap();
-    let (forced_env, _) = seal_for_l1_forced_seq(&setup7, 1, 0, 5, &forced_u0, b"l1-censorship-free-order", &[0xDD; 32]).unwrap();
-    let forced_wire = forced_env.to_bytes();
-    assert!(forced_wire.len() <= MAX_DIRECT_SEAL_ENVELOPE, "forced L1 envelope must fit single-tx SEAL (84): {} B", forced_wire.len());
-
     // 3. Real LiteSVM `vault_node.so` Dual-Verifier (`SSQBDEC1` `[100, 1]` + `SSQLAST1` `[100]`) -> `FLOWS (49)` ->
     //    `CHECK_SETTLE (50)` -> `SETTLE (34)` -> `CLAIM (35)` + stateless `trampoline.so` (`TRAMPOLINE_OP 81`, `SSQTRAMP`) + `DEPOSIT_CLOSE (66)`!
     let mut seat_kps: Vec<(Keypair, SigningKey, u64)> = SEAT_STAKES
@@ -1217,6 +1208,11 @@ fn confidential_flow_curve_ggm_s2_decider_settle_and_trampoline_exit() {
     let dep1_pk = [0x22; 32];
     let dep0_rec = env.deposit(5_000_000, &dep0_pk, &dep0_pk);
     let dep1_rec = env.deposit(6_000_000, &dep1_pk, &dep1_pk);
+    // The sender encrypts to the vault and epoch key before L1 assigns a number.
+    let (pk, _) = L1EpochPublicKey::deal(1, 5, &[1; 7], &[0x55; 32]).unwrap();
+    let forced_env = seal_l1_epoch_envelope(&pk, env.vault.as_array(), b"l1-censorship-free-order", &[0xDD; 32]).unwrap();
+    let forced_wire = forced_env.to_bytes();
+    assert!(forced_wire.len() <= MAX_DIRECT_SEAL_ENVELOPE);
     let forced_commit = H.keccak256(&forced_wire);
     let ulog0_rec = env.seal_ulog(0, &sender, &forced_commit, &forced_wire).unwrap();
     let seal_u1 = AnchorSeal { vault: *env.vault.as_array(), log_seq: 1, inputs_root: [0xF1; 32], zoda_da_root: [0xF2; 32] };

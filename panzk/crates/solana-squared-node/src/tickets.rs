@@ -767,6 +767,10 @@ mod tests {
         let word = SlabKeys::from_bytes(&second.words[2]).unwrap();
         let [one, two] = [1, 2].map(|i| seats0[i].verifying_key().to_bytes());
         assert!(word.is_of(&r0, &two) && !word.is_of(&r0, &one));
+        // Even the last slab number belongs to the off-chain roster.
+        let last = SlabKeys::sign(&seats0[2], &r0, u32::MAX, 2, 8, [5; 32]);
+        assert!(last.is_of(&r0, &two));
+        assert_eq!(place(number((last.slab, 7))), (u32::MAX, 7));
         assert!(!SlabKeys::sign(&staker, &r0, 1, 2, 8, [5; 32]).is_of(&r0, &two) && !SlabKeys::sign(&seats0[2], &r0, SLAB, 2, 8, [5; 32]).is_of(&r0, &two));
         for bent in [SlabKeys { member: 1, ..word.clone() }, SlabKeys { slab: 2, ..word.clone() }, SlabKeys { tickets: 16, ..word.clone() }, SlabKeys { root: [5; 32], ..word.clone() }] {
             assert!(!bent.is_of(&r0, &two));

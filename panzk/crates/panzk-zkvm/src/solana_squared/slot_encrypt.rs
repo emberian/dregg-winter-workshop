@@ -62,6 +62,8 @@ pub mod dirfree;
 mod field;
 #[path = "slot_encrypt/ggm_envelope.rs"]
 pub mod ggm_envelope;
+#[path = "slot_encrypt/l1_epoch_envelope.rs"]
+pub mod l1_epoch_envelope;
 #[path = "slot_encrypt/index.rs"]
 mod index;
 #[path = "slot_encrypt/proof.rs"]
@@ -91,15 +93,19 @@ pub use ggm_envelope::{
 pub use ggm_envelope::{
     BlindTicketToken, CombinatorialLeg, DomainCapError, DomainCapPolicy, DomainCapSummary,
     GGM_AEAD_TAG_BYTES, GGM_COMPACT_WRAP_BYTES, GGM_SHARED_C1_BYTES, GGM_SMALL_WRAP_BYTES,
-    GGM_TAPE_BYTES, GgmEnvelopeError, GgmTicketMaster, GgmWrapProfile, L1_FORCED_SLAB_ID, PreFetchedTicket,
+    GGM_TAPE_BYTES, GgmEnvelopeError, GgmTicketMaster, GgmWrapProfile, PreFetchedTicket,
     SealedPayload, SeatFailureDomain, SeatTeeVendor, SingleUseTicketColumn,
     SingleUseTicketEnvelope, SpentTicketSerialSet, TicketSlab, TicketSlabTree, canonical_ggm_tape,
-    open_l1_forced_envelope, open_single_use_ticket, reopen_single_use_ticket, seal_for_l1_forced_seq,
-    seal_single_use_ticket, verify_l1_forced_envelope,
+    open_single_use_ticket, reopen_single_use_ticket,
+    seal_single_use_ticket,
     seat_attestation_report_data, single_use_ticket_id, verify_all_ticket_columns,
     verify_single_use_column,
 };
 pub use index::ChallengeCode;
+pub use l1_epoch_envelope::{
+    L1EnvelopeError, L1EpochEnvelope, L1EpochHints, L1EpochPublicKey, L1EpochSeatShare, L1InboxDecryptionShare,
+    combine_l1_inbox_opening, partial_decrypt_l1_inbox_entry, seal_l1_epoch_envelope,
+};
 use ring::{D, Poly, Ring};
 use sha3::{
     Shake256,
