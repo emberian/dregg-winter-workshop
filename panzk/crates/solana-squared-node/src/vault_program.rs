@@ -50,24 +50,25 @@ pub fn decider_of(named: Option<&Path>) -> Result<Option<Vec<u8>>, String> {
     load(named, DECIDER_SO_ENV, artifact("decider.so"))
 }
 
-/// Use the same verifier for embedded clusters and deployment bundles.
-/// An installed decider alone must not change an existing LastProof network.
-pub(crate) fn custody_verifier() -> Result<(&'static str, Vec<u8>), String> {
-    let configured = |var| std::env::var_os(var).is_some_and(|path| !path.is_empty());
-    if configured(DECIDER_SO_ENV) {
-        if configured(LAST_PROOF_SO_ENV) {
-            return Err(format!("set only one of {DECIDER_SO_ENV} and {LAST_PROOF_SO_ENV}"));
-        }
-        Ok(("decider.so", decider_of(None)?.ok_or("missing decider.so")?))
-    } else {
-        let so = last_proof_of(None)?.ok_or_else(|| format!("set {LAST_PROOF_SO_ENV} or {DECIDER_SO_ENV} to the network verifier"))?;
-        Ok(("last_proof.so", so))
+/// The four-row decider verifies a relation over the public frame. Its
+/// receipt alone does not certify ledger execution. Refuse this executable
+/// for every key, including both demonstration circuits. ProgramData can
+/// have trailing space after the ELF.
+pub(crate) fn check_network_verifier(so: &[u8]) -> Result<(), String> {
+    let decider = include_bytes!("../../../../dsig-v2/crates/crossing-counter-sbf/artifacts/decider.so");
+    if so.starts_with(decider) {
+        return Err("the four-row SSQBDEC1 program cannot authorize a network vault by itself".into());
     }
+    Ok(())
 }
 
 /// Only a verifier for this network's circuit can be used here.
 pub fn last_proof_of(named: Option<&Path>) -> Result<Option<Vec<u8>>, String> {
-    load(named, LAST_PROOF_SO_ENV, Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../dsig-v2/crates/dsig-lastproof/artifacts/last_proof.so"))
+    let bytes = load(named, LAST_PROOF_SO_ENV, Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../dsig-v2/crates/dsig-lastproof/artifacts/last_proof.so"))?;
+    if let Some(so) = &bytes {
+        check_network_verifier(so)?;
+    }
+    Ok(bytes)
 }
 
 /// The instructions that Lean's program has.
@@ -161,6 +162,20 @@ pub fn of_other_sources(so: &[u8]) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn four_row_decider_cannot_be_the_network_verifier() {
+        let mut so = decider_of(Some(&artifact("decider.so"))).unwrap().unwrap();
+        assert!(check_network_verifier(&so).unwrap_err().contains("SSQBDEC1"));
+        so.extend([0; 64]);
+        assert!(check_network_verifier(&so).is_err());
+        let dir = tempfile::tempdir().unwrap();
+        let renamed = dir.path().join("last_proof.so");
+        std::fs::write(&renamed, so).unwrap();
+        assert!(last_proof_of(Some(&renamed)).is_err());
+        let wired = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../dsig-v2/crates/dsig-lastproof/artifacts/wired-9.so");
+        assert!(last_proof_of(Some(&wired)).unwrap().is_some());
+    }
 
     #[test]
     fn a_program_of_other_sources_is_told_from_ones_own() {

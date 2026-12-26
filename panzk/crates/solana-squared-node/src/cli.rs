@@ -1632,8 +1632,7 @@ pub fn bootstrap_l1(manifest: &NetworkManifest, program: &[u8], keys_dir: &Path)
 }
 
 /// Bootstrap an embedded cluster with a caller-supplied circuit-bound verifier.
-/// Without an override, SOLANA_SQUARED_DECIDER_SO selects SSQBDEC1.
-/// Otherwise the embedded cluster loads LastProof.
+/// With no override the program comes from SOLANA_SQUARED_LAST_PROOF_SO.
 #[cfg(feature = "litesvm-backend")]
 pub fn bootstrap_l1_with_verifier(manifest: &NetworkManifest, program: &[u8], keys_dir: &Path, verifier: Option<&[u8]>) -> Result<crate::l1::InMemoryLiteSvmL1, String> {
     use crate::config::load_solana_keypair;

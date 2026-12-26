@@ -120,12 +120,13 @@ pub fn bootstrap(dir: &Path, funder: &Path, payer_lamports: u64, faucet_lamports
     }
     if let Some(p) = &m.custody {
         let tramp = m.trampoline_program_id()?.ok_or("missing trampoline program ID")?;
-        for (id, name) in [(tramp, "trampoline.so"), (p.stake, "stake.so"), (p.decider, "the configured verifier (last_proof.so or decider.so)")] {
+        for (id, name) in [(tramp, "trampoline.so"), (p.stake, "stake.so"), (p.decider, "last_proof.so")] {
             let key = Pubkey::new_from_array(id);
             if !l1.account(&key)?.is_some_and(|a| a.executable) {
                 return Err(format!("deploy {name} at {key} before opening the vault"));
             }
         }
+        crate::vault_program::check_network_verifier(&l1.program_bytes(&p.decider.into())?)?;
     } else if let Some(tramp) = m.trampoline_program_id()? {
         let tramp_pk = Pubkey::new_from_array(tramp);
         if !l1.account(&tramp_pk)?.is_some_and(|a| a.executable) {
