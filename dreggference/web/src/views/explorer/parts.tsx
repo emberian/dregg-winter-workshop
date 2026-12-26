@@ -5,11 +5,12 @@ import type { Item, Step } from "../../batch";
 import type { Chain } from "../../chain";
 import { type Act, clock } from "../../explorer";
 import { ago, base58, count, decimal, money, short, sol } from "../../format";
+import { called } from "../../objects";
 import { Copy } from "../../ui";
 import { Seen } from "../links";
 
-/** An account of the ledger, by its 32 bytes in hex. */
-export const Who = (p: { of: string; whole?: boolean }) => <a class="who" href={"#/ledger/account/" + base58(p.of)} title={base58(p.of)}>{p.whole ? base58(p.of) : short(base58(p.of), 5, 4)}</a>;
+/** An account of the ledger, by its 32 bytes in hex: by what it is called, where it is a pool, a book, a market or another thing of the network. */
+export const Who = (p: { of: string; whole?: boolean }) => <a classList={{ who: !called(p.of) }} href={"#/ledger/account/" + base58(p.of)} title={base58(p.of)}>{called(p.of) ?? (p.whole ? base58(p.of) : short(base58(p.of), 5, 4))}</a>;
 /** An address on Solana, as Solana writes it. */
 export const Above = (p: { chain: Chain; of: string }) => <Seen chain={p.chain} of={p.of} is="address"><span class="who" title={p.of}>{short(p.of, 5, 4)}</span></Seen>;
 /** A transaction on Solana, by what it is called here. */

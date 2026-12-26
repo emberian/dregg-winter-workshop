@@ -4,6 +4,7 @@ import { For, Match, Show, Switch, createEffect, createSignal, on } from "solid-
 import type { Chain } from "../chain";
 import { type Act, type Found, explore } from "../explorer";
 import { said } from "../format";
+import { directory } from "../objects";
 import type { Session } from "../session";
 import { Go, doing } from "../ui";
 import { Account } from "./explorer/account";
@@ -11,19 +12,23 @@ import { Batch, Transaction } from "./explorer/batch";
 import { Batches } from "./explorer/batches";
 import { Moves } from "./explorer/moves";
 import { Sent, acted } from "./explorer/parts";
+import { Things } from "./explorer/things";
 import { Vault } from "./explorer/vault";
 import { SealedOrders } from "./producers";
 
-const PAGES = [["", "Batches"], ["moves", "Deposits and withdrawals"], ["vault", "Vault"]] as const;
+const PAGES = [["", "Batches"], ["objects", "Objects"], ["moves", "Deposits and withdrawals"], ["vault", "Vault"]] as const;
 
 export function Ledger(p: { chain: Chain; session: Session; at: string }) {
   const { chain } = p, page = () => PAGES.find(x => x[0] === p.at)?.[0];
+  // Every page of the explorer names accounts by what they are.
+  directory(chain);
   return <>
     <Show when={page() !== undefined}><h1>Explorer</h1></Show>
     <Search chain={chain} small={page() === undefined} at={p.at} />
     <Show when={page() !== undefined}><nav class="tabs" aria-label="Explorer"><For each={PAGES}>{([at, name]) => <a href={"#/ledger" + (at && "/" + at)} aria-current={p.at === at ? "page" : undefined}>{name}</a>}</For></nav></Show>
     <Switch fallback={<p class="empty">The explorer has no page {p.at}.</p>}>
       <Match when={p.at === ""}><Batches chain={chain} /><Show when={chain.status()?.sealed}>{s => <SealedOrders of={s()} now={chain.round()} many={!!chain.producers()} />}</Show></Match>
+      <Match when={p.at === "objects"}><Things chain={chain} /></Match>
       <Match when={p.at === "moves"}><Moves chain={chain} /></Match>
       <Match when={p.at === "vault"}><Vault chain={chain} /></Match>
       <Match when={/^\d+$/.test(p.at) && p.at}>{at => <Batch chain={chain} seq={Number(at())} />}</Match>

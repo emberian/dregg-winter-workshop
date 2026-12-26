@@ -6,10 +6,12 @@ import { rule } from "../../batch";
 import { type Chain, checker } from "../../chain";
 import { type AccountAt, live, revive } from "../../explorer";
 import { base58, count, money, said, short, size, sol, some } from "../../format";
+import { KINDS, directory, nameOf } from "../../objects";
 import type { Session } from "../../session";
 import { Copy, type Fact, Facts, Panel } from "../../ui";
 import { Seen } from "../links";
 import { Above, Change, Key, Sent, When, seconds, seenBy } from "./parts";
+import { Held, What } from "./things";
 
 type Shown = { seq: string; lamports: string; asset: string; tokens: string; nonce: string | null; commitment: string | null; held: { owner: string; data: string; number: string } | null };
 
@@ -26,7 +28,8 @@ export function Account(p: { chain: Chain; session: Session; address: string }) 
   const [side] = createResource(() => chain.network() && key() ? p.address : undefined, at => p.session.crossing(at));
   const at = live<AccountAt>(chain, () => key() && "/account/" + key()), pool = () => chain.state()?.of?.asset ?? null;
   const history = () => (at.value()?.history ?? []).map(h => ({ ...h, ...seenBy(revive(h.step), key()!) }));
-  const own = () => key() === chain.state()?.of?.account ? "The shielded account: every private note is in it." : key() === chain.state()?.of?.pool.slice(0, 64) ? "The public pool." : undefined;
+  const things = directory(chain), thing = () => key() === undefined ? undefined : things.at(key()!);
+  const own = () => { const t = thing(); return t ? t.kind === "claims" ? `${KINDS.claims.one}: ${nameOf(t)}` : nameOf(t) : key() !== undefined && key() === things.house() ? "The house: the account that this network makes its markets with." : undefined; };
   const latest = () => got.error || got.latest?.key !== key() ? undefined : got.latest, a = () => latest()?.account ?? undefined;
   /** Who can move it, by what its last update shows. */
   const kind = (): string => {
@@ -51,6 +54,8 @@ export function Account(p: { chain: Chain; session: Session; address: string }) 
               <Show when={a().shown.held?.data}>{d => <pre class="data">{d().slice(0, 2048).match(/.{1,64}/g)!.join("\n")}{d().length > 2048 ? "\n…" : ""}</pre>}</Show></>}</Match>
             <Match when={latest()}><p class="empty">There is no account at this address on {chain.network()!.name}. The node says so, and this page cannot prove it.{at.value()?.crossed.length ? " It has paid in or been paid from Solana, below." : ""}</p></Match>
           </Switch></Panel>
+        <What chain={chain} address={key()!} />
+        <Held chain={chain} address={key()!} />
         <Show when={history().length}><Panel title="History" side={<small>{some(at.value()!.times, "transaction")}{at.value()!.times > history().length ? `, the newest ${history().length} here` : ""}</small>}>
           <table class="stacks"><thead><tr><th scope="col">When</th><th scope="col">What</th><th scope="col" class="n">Change</th><th scope="col">Batch</th><th scope="col">Transaction</th></tr></thead>
             <tbody><For each={history()}>{h => <tr><td class="n"><When at={h.made_at} /></td><td>{h.what}</td><td class="n"><Change of={h.lamports} /></td>
