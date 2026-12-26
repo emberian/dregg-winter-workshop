@@ -2501,6 +2501,51 @@ mod tests {
     /// A product by a constant is a coefficient: `s1 = k s0` and `s3 = s0 * k' s2` take no row of
     /// their own for the constants. A witness that drops a coefficient (`s1 = s0`) is refused; with
     /// the coefficients replaced by `1` on both sides (the check removed) the same witness proves.
+    /// A stored row has the value of the three forms it was made from, summed as they were written: terms in any order,
+    /// on one slot twice, cancelling, with a zero coefficient, on the last slot, or none at all.
+    #[test]
+    fn rows_have_the_values_of_the_forms_they_were_made_from() {
+        let mut rng = XofRng::from_seed([0x5d; 32]);
+        let mut sys = BinExtSystem::new(4);
+        let last = sys.num_slots() - 1;
+        let slots: Vec<BinExt> = (0..=last).map(|_| rand_ext(&mut rng)).collect();
+        let mut seg = vec![0; sys.num_slots() * SLOT_WORD_STRIDE];
+        for (s, &v) in slots.iter().enumerate() {
+            BinExtSystem::write_slot(&mut seg, s, v);
+        }
+        let mut forms = Vec::new();
+        for i in 0..96 {
+            forms.push([0, 1, 2].map(|side| {
+                let mut lin = BinExtLin::constant(if rng.next_u64() & 1 == 0 { BinExt::ZERO } else { rand_ext(&mut rng) });
+                for _ in 0..(i + side) % 7 {
+                    let r = rng.next_u64();
+                    let coef = match r >> 62 {
+                        0 => BinExt::ONE,
+                        1 => BinExt::ZERO,
+                        _ => rand_ext(&mut rng),
+                    };
+                    // Few keys, so that they repeat, and always some on the last slot.
+                    lin = lin.with_scaled_term([0, 5, last as u32][r as usize % 3], [0, 1, 319, 320][(r >> 8) as usize % 4], coef);
+                }
+                // A term written twice is no term.
+                match lin.terms.first().copied() {
+                    Some(t) if i % 5 == 0 => lin.with_scaled_term(t.slot, t.frob, t.coef),
+                    _ => lin,
+                }
+            }));
+        }
+        for [a, b, c] in &forms {
+            sys.push_mul_eq(a.clone(), b.clone(), c.clone());
+        }
+        assert!(forms.iter().flatten().any(|f| f.terms.is_empty()));
+        assert!(sys.num_terms() < forms.iter().flatten().map(|f| f.terms.len()).sum::<usize>());
+        for (row, f) in forms.iter().enumerate() {
+            let want = [0, 1, 2].map(|side| f[side].eval_slots(&slots));
+            assert_eq!(sys.eval_row_with(row, |s| BinExtSystem::read_slot::<BinExt>(&seg, s)), want, "row {row}");
+            assert_eq!(sys.eval_row_slots(row, &slots), want, "row {row}");
+        }
+    }
+
     #[test]
     fn coefficients_cost_no_row_and_are_load_bearing() {
         let mut rng = XofRng::from_seed([0x3e; 32]);
