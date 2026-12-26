@@ -995,7 +995,10 @@ def joint(v, req, src, at, res, t0):
     for i in req["with"]:
         x = v.parent / f"dwwcheck-{i}"
         with contextlib.suppress(OSError, ValueError):
-            all_[i] = (x, json.loads((x / "req.json").read_text()))
+            r, own = json.loads((x / "req.json").read_text()), v / f"with-{i}"
+            own.mkdir(exist_ok=True)                          # a ticket that has its answer removes its directory, and its files are still to be taken out of the tree
+            shutil.copyfile(x / "files.tar", own / "files.tar")
+            all_[i] = (own, r)
 
     def tell(i, status, said=""):
         ans = {"status": status, "said": said, "secs": round(time.time() - t0), "peak": 0, "commit": at, "rc": int(status != "green")}
