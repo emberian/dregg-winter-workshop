@@ -2107,8 +2107,12 @@ def send(req, data):
     if any(can_move(req, h) for h in THERE if h != host):
         threading.Thread(target=look_elsewhere, daemon=True).start()
     try:
-        p.stdin.write(json.dumps(req | {"tar": len(data)}).encode() + b"\n" + data)
-        p.stdin.flush()
+        try:
+            p.stdin.write(json.dumps(req | {"tar": len(data)}).encode() + b"\n" + data)
+            p.stdin.flush()
+        except BrokenPipeError:                                 # the connection dropped before the question was over there: ssh ends with 255, and it is asked again below
+            with contextlib.suppress(BrokenPipeError):
+                p.stdin.close()
         for l in iter(p.stdout.readline, b""):
             if l.startswith(b"\x1elost "):
                 lost = json.loads(l[6:])
