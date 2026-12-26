@@ -139,10 +139,18 @@ pub(super) struct Running<'a> {
     control: PathBuf,
     /// Everything that went wrong, with where to read of it.
     pub wrong: Mutex<Vec<String>>,
+    /// Who the checker was told is down.
+    down: Mutex<BTreeSet<String>>,
 }
 
 impl Running<'_> {
     fn tell(&self, line: &str) -> Result<(), String> {
+        let mut down = self.down.lock().unwrap_or_else(|e| e.into_inner());
+        match line.split_once(' ') {
+            Some(("down", n)) => drop(down.insert(n.into())),
+            Some(("up", n)) => drop(down.remove(n)),
+            _ => {}
+        }
         let mut f = fs::OpenOptions::new().create(true).append(true).open(&self.control).map_err(|e| format!("{}: {e}", self.control.display()))?;
         f.write_all(format!("{} {line}\n", now().as_millis()).as_bytes()).map_err(|e| format!("{}: {e}", self.control.display()))
     }
@@ -250,24 +258,33 @@ fn get(url: &str) -> Result<Value, String> {
 /// How long a machine may leave a connection to its `ssh` open before it counts as away, in seconds.
 const MACHINE_ANSWERS: u64 = 3;
 
-/// When a machine did not answer at all, until `done`: a node on it that is silent then is not the one to ask why.
-fn machines_away(p: &Plan, done: &AtomicBool) -> Vec<Value> {
+/// When a machine did not answer at all, until `done`. No node of it can then, whatever it does, so the checker is told that they are cut off, as in [`Fault::Cut`], and that they are back when each can do
+/// its work again. What they owe afterwards they owe as before.
+fn machines_away(r: &Running<'_>, done: &AtomicBool) -> Vec<Value> {
     let (mut away, mut since) = (vec![], BTreeMap::new());
+    let told = |e: Result<(), String>| e.unwrap_or_else(|e| r.fails(format!("a machine that did not answer: {e}")));
     while !done.load(Ordering::SeqCst) {
-        for m in &p.machines {
+        for m in &r.p.machines {
+            // One that a fault has down is that fault's to bring back.
+            let nodes = || m.runs.iter().filter(|n| r.net.urls.contains_key(*n) && !r.down.lock().unwrap_or_else(|e| e.into_inner()).contains(*n)).cloned().collect::<Vec<String>>();
             let there = std::net::TcpStream::connect_timeout(&SocketAddr::new(m.addr, 22), Duration::from_secs(MACHINE_ANSWERS)).is_ok();
             match (there, since.contains_key(&m.name)) {
-                (false, false) => drop(since.insert(&m.name, now().as_secs() - MACHINE_ANSWERS)),
+                (false, false) => {
+                    let cut = nodes();
+                    cut.iter().for_each(|n| told(r.tell(&format!("down {n}"))));
+                    since.insert(&m.name, (now().as_secs() - MACHINE_ANSWERS, cut));
+                }
                 (true, true) => {
-                    let from = since.remove(&m.name).unwrap_or_default();
+                    let (from, cut) = since.remove(&m.name).unwrap_or_default();
                     away.push(json!({ "machine": m.name, "from": from, "seconds": now().as_secs() - from }));
+                    cut.iter().for_each(|n| told(r.back(n).map(drop)));
                 }
                 _ => {}
             }
         }
         std::thread::sleep(Duration::from_secs(1));
     }
-    away.extend(since.into_iter().map(|(m, from)| json!({ "machine": m, "from": from, "seconds": now().as_secs() - from })));
+    away.extend(since.into_iter().map(|(m, (from, _))| json!({ "machine": m, "from": from, "seconds": now().as_secs() - from })));
     away
 }
 
@@ -399,7 +416,7 @@ fn used(p: &Plan, a: &RunArgs, seed: u64, net: Net) -> Result<(), String> {
     let front = p.on("front").map(|m| SocketAddr::new(m.addr, p.port(FRONT)).to_string()).ok_or("people come by the front, and the plan has none")?;
     let control = steps.dir.join("watch.control");
     let mut watcher = Watcher::start(&net, a.within, &control, &steps.dir)?;
-    let r = Running { p, net, control, wrong: Mutex::default() };
+    let r = Running { p, net, control, wrong: Mutex::default(), down: Mutex::default() };
     let plan = if a.calm { vec![] } else { faults(p, seed, a.minutes) };
     let text = serde_json::to_string_pretty(&plan).map_err(|e| e.to_string())?;
     fs::write(steps.dir.join("faults.json"), text).map_err(|e| e.to_string())?;
@@ -417,16 +434,17 @@ fn used(p: &Plan, a: &RunArgs, seed: u64, net: Net) -> Result<(), String> {
     let (first, done, been) = (r.settled()?, AtomicBool::new(false), Mutex::new(Been::default()));
     let (mut happened, mut away) = (vec![], vec![]);
     let went: Result<(), String> = steps.step(&format!("{} minutes of use, {} people at a time, seed {seed}", a.minutes, a.people), || {
+        let all_gone = AtomicBool::new(false);
         std::thread::scope(|s| {
-            for (n, payer) in purses.iter().enumerate() {
+            let lines: Vec<_> = purses.iter().enumerate().map(|(n, payer)| {
                 let (r, front, people, done, been) = (&r, &front, &people, &done, &been);
                 s.spawn(move || {
                     if let Err(e) = line(r, n as u32, front, people, payer, done, been) {
                         r.fails(format!("line {n} of people: {e}"));
                     }
-                });
-            }
-            let machines = s.spawn(|| machines_away(p, &done));
+                })
+            }).collect();
+            let machines = s.spawn(|| machines_away(&r, &all_gone));
             let begun = Instant::now();
             let over = || begun.elapsed() > Duration::from_secs(60 * a.minutes);
             let mut next = plan.iter();
@@ -449,6 +467,9 @@ fn used(p: &Plan, a: &RunArgs, seed: u64, net: Net) -> Result<(), String> {
                 }
             }
             done.store(true, Ordering::SeqCst);
+            // Whoever is on the way goes it to the end, and the checker looks on for as long.
+            lines.into_iter().for_each(|l| drop(l.join()));
+            all_gone.store(true, Ordering::SeqCst);
             away = machines.join().unwrap_or_default();
         });
         Ok(())

@@ -9,6 +9,8 @@ use crate::config::NetworkManifest;
 const LATE: u64 = 2_000_000;
 /// Slots past the last one at which the vault may not be frozen yet.
 const PAST: u64 = 100;
+/// How many leave at a time, each lot with a payer of its own: what a call has no room for goes through an account of the payer's.
+const LEAVE_AT_ONCE: usize = 8;
 
 /// This program, as a stranger gives it a command: what it says.
 fn tool(args: &[&str]) -> Result<String, String> {
@@ -90,21 +92,44 @@ impl Running<'_> {
             return Err(format!("{late} paid {LATE} lamports in that no batch took, and has not got them back"));
         }
         let instance = NetworkManifest::load(&kept)?.step_chain()?.instance();
-        let (mut left, mut owed) = (0u32, 0u64);
-        for key in keys_of(people)? {
-            let account = crate::holder::Holder::load(&key, &instance)?.account;
+        let went: Mutex<(u32, u64)> = Mutex::default();
+        // Whether whoever has `key` had anything, and has left with it.
+        let payers = (0..LEAVE_AT_ONCE).map(|i| {
+            let path = people.join(format!("leaves-{i}.json"));
+            crate::bootstrap::pay(&self.net.manifest, &deployer, &solana_key(&path)?, PURSE)?;
+            Ok(path.to_string_lossy().into_owned())
+        }).collect::<Result<Vec<_>, String>>()?;
+        let leaves = |key: &PathBuf, payer: &str| -> Result<(), String> {
+            let account = crate::holder::Holder::load(key, &instance)?.account;
             let shown = get(&format!("{follower}/light/account/{}", hex::encode(crate::book::address_of(&account))))?;
             let lamports = shown.get("lamports").filter(|l| !l.is_null()).map(number).transpose()?.unwrap_or(0);
             if lamports == 0 {
-                continue;
+                return Ok(());
             }
             let address = Pubkey::new_from_array(crate::book::address_of(&account)).to_string();
-            let r = calls("escape", &["--address", &address, "--one-time-key", &key.to_string_lossy(), "--to", &Pubkey::new_from_array(home).to_string(), "--from", &follower]);
-            match r {
-                Ok(_) => (left, owed) = (left + 1, owed + lamports),
+            match tool(&["escape", "--manifest", &kept_, "--payer-key", payer, "--address", &address, "--one-time-key", &key.to_string_lossy(), "--to", &Pubkey::new_from_array(home).to_string(), "--from", &follower]) {
+                Ok(_) => {
+                    let mut w = went.lock().unwrap_or_else(|e| e.into_inner());
+                    *w = (w.0 + 1, w.1 + lamports);
+                }
                 Err(e) => self.fails(format!("{address} has {lamports} lamports and cannot leave: {e}")),
             }
-        }
+            Ok(())
+        };
+        // Nobody waits for another to have left.
+        let (keys, next) = (keys_of(people)?, std::sync::atomic::AtomicUsize::new(0));
+        std::thread::scope(|s| {
+            let (keys, next, leaves) = (&keys, &next, &leaves);
+            let one = |payer: &str| {
+                while let Some(key) = keys.get(next.fetch_add(1, Ordering::Relaxed)) {
+                    leaves(key, payer)?;
+                }
+                Ok(())
+            };
+            let all: Vec<_> = payers.iter().map(|p| s.spawn(move || one(p))).collect();
+            all.into_iter().map(|t| t.join().unwrap_or_else(|_| Err("a thread in which somebody left panicked".into()))).collect::<Result<(), String>>()
+        })?;
+        let (left, owed) = went.into_inner().unwrap_or_else(|e| e.into_inner());
         let (got, after) = (l1.balance(&home)? - had, vault()?);
         if got != owed {
             self.fails(format!("those who left had {owed} lamports, and {got} came"));
