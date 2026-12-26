@@ -72,7 +72,7 @@
 //! The other exports are the entry's phases, which the tests run one at a time.
 
 use crate::lean_bytes::OpeningBytes;
-use crate::merkle::{BinDigest, BinMerkleHash, DigestWidth};
+use crate::merkle::{BIN_DIGEST_BYTES, BinDigest, BinMerkleHash, DigestWidth, MerkleKind};
 use crate::pcs::{BinCommitment, BinPcsError, BinPcsParams, Binding, FiberWire, OpeningEncoding, WordClaim};
 use crate::{BinExt, BinPcsProof, BinTranscript, GF2_64};
 
@@ -101,6 +101,25 @@ const LOW: u64 = 0xffff_ffff;
 /// bits), so a word the compiled code computes never names the entry its low bits do.
 fn at(i: u64) -> usize {
     usize::try_from(i).unwrap_or(usize::MAX)
+}
+
+/// Addressed field-leaf hash matching `BinPcsVerify.hashLeaf` / `leafAddr` on every `u64`
+/// `(tree, idx)` without panicking across the `extern "C"` boundary (`(tree << 56) | idx` for
+/// TurboSHAKE, full big-endian `(tree, 0, idx)` header for Keccak).
+fn hash_field_leaf<F: dsig_field::Field>(suite: BinMerkleHash, tree: u64, idx: u64, vals: &[F]) -> BinDigest {
+    match suite.kind {
+        MerkleKind::TurboShake => {
+            let mut sponge = dsig_field::keccak::Sponge::new(12);
+            for v in vals {
+                v.absorb_bytes(&mut sponge);
+            }
+            sponge.absorb_u64((tree << 56) | idx);
+            let mut out = [0u8; BIN_DIGEST_BYTES];
+            sponge.finalize_into(dsig_field::keccak::DOMAIN_LEAF, &mut out[..suite.width.bytes()]);
+            out
+        }
+        MerkleKind::Keccak => suite.hash_field_leaf(tree, idx, vals),
+    }
 }
 
 /// The state of one evaluation.
@@ -560,7 +579,7 @@ impl<'a> Arena<'a> {
         let base = self.proof.as_ref().map_or_else(Vec::new, |p| p.base(tree, i, n));
         #[cfg(test)]
         { self.hashes += 1; }
-        let d = self.suite().hash_field_leaf(tree, idx, &base);
+        let d = hash_field_leaf(self.suite(), tree, idx, &base);
         self.push_dig(t, Some(d))
     }
 
@@ -572,7 +591,7 @@ impl<'a> Arena<'a> {
         let vals: Vec<BinExt> = hs.into_iter().map(|h| self.value(h)).collect();
         #[cfg(test)]
         { self.hashes += 1; }
-        let d = self.suite().hash_field_leaf(tree, idx, &vals);
+        let d = hash_field_leaf(self.suite(), tree, idx, &vals);
         self.push_dig(t, Some(d))
     }
 
