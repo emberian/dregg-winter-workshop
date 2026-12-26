@@ -64,8 +64,9 @@ def HashFailsAt (d : Nat) (leaves : Pool) (cm : List (BitVec 64)) (idx : Nat) : 
 
 theorem holds_or_fails {d : Nat} {leaves : Pool} {cm : List (BitVec 64)} {idx : Nat}
     (h : SlotResolved d leaves cm idx) : leaves idx = some cm ∨ HashFailsAt d leaves cm idx := by
-  rcases h with ⟨⟨ps, hlen, hwf, hroot, hidx⟩, hcol⟩ | h | h
-  · exact Or.inr (Or.inr ⟨ps, hlen, hroot, hidx, hcol ps hlen hwf hroot hidx⟩)
+  rcases h with c | h | h
+  · obtain ⟨ps, hlen, _, hroot, hidx, hcol⟩ := c.witness
+    exact Or.inr (Or.inr ⟨ps, hlen, hroot, hidx, hcol⟩)
   · exact Or.inr (Or.inl h)
   · exact Or.inl h
 
@@ -1094,6 +1095,9 @@ theorem unlinkable_by_issuer (H : Oracle) (c : Statement) (b b' s : List (BitVec
     fun x => swapAt_elsewhere H _ _ _ (fun h => h2 (Prod.mk.inj h).1) (fun h => h2 (Prod.mk.inj h).1), ?_⟩
   unfold claimWords tagWith swapAt
   rw [ite_eq_left rfl]
+
+#assert_std_axioms length_le_of_nodup_of_subset nodup_map_of_nodup_map enrolled_bound
+  HeldStandard.outputs StandardAct.same acts_split nodup_filterMap tagWith_real
 
 end PanZk.Zkvm.CredentialGate
 

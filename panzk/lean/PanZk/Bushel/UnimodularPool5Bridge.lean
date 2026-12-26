@@ -392,7 +392,7 @@ theorem shown_is_made {W : Seen d scope} {P : Pool} (inv : Inv W P) {w : Shown} 
       · rw [hm, ea, ev, es, Terms.words_inj okm.1 ok.terms same]; exact .inl rfl
       · exact .inr (.inr (.inl ⟨_, okm.2, .inl ⟨_, terms, same, et⟩⟩))
   · exact .inr (.inl c)
-  · exact .inr (.inr (.inr (.inr ⟨_, path, k, root, c w.path ok.depth ok.steps root ok.place⟩)))
+  · exact .inr (.inr (.inr (.inr ⟨_, path, k, root, c.onPath w.path ok.depth ok.steps root ok.place⟩)))
 
 /-- A deposit whose nullifier is not in the list has not left. -/
 theorem still_in {W : Seen d scope} {P : Pool} (inv : Inv W P) {i : Nat} {a : Digest} {v : Word} {s : List Word} {T : Terms}
@@ -935,5 +935,10 @@ private def sampleCm : Digest := longHash note5Tag (Made.deposit (rep 4 10) 11 (
 
 #assert_std_axioms enc_inj Terms.words_inj settleNullifier_bytes shown_is_made nullifier_tells_exits one_opening Audited.checked step_sim
   run_sim audited_run_conserves settled_within_limit
+
+#assert_std_axioms Terms.words_length empty_inv made_kept Made.cm_length still_in distinct_place
+  StageOf.isOpen StageOf.grow place_eq lookup_abs abs_at of_batch Inv.grow Inv.leave Inv.spend
+  Step.grows Runs.grows Broken.grow Seen.join_left Seen.join_right Seen.has_self run_sim_from
+  empty_of
 
 end PanZk.Bushel.UnimodularPool5

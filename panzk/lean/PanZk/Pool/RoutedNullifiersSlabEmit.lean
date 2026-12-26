@@ -1208,8 +1208,7 @@ a path to the table's root every such path of which has two colliding node calls
 def BlockResolved (R g dc : Nat) (closed : Pool) (key : List (BitVec 64)) (b : Block) : Prop :=
   ∃ (root : List (BitVec 64)) (o : Opening (List (BitVec 64))),
     (closed (b.level * 2 ^ R + b.run) = some root ∨
-      (QuadMemberAt dc (pool5Root dc closed) root (b.level * 2 ^ R + b.run) ∧
-        PathsCollide dc closed root (b.level * 2 ^ R + b.run))) ∧
+      PathsCollide dc closed root (b.level * 2 ^ R + b.run)) ∧
     o.check gapHLeaf gapHNode g root
       (val4 (routedNf key (BitVec.ofNat 64 b.level) (BitVec.ofNat 64 b.run))) = true
 
@@ -1233,8 +1232,7 @@ def InputResolved (P : Params) (notes closed : Pool) {scope txAsset : List (BitV
     (v : ValidRoutedInput P (pool5Root P.d notes) scope (pool5Root P.dc closed) txAsset h pubNow
       pubNext inVal) : Prop :=
   (v.isDummy = false → notes v.leafIdx.toNat = some v.cm ∨
-    (QuadMemberAt P.d (pool5Root P.d notes) v.cm v.leafIdx.toNat ∧
-      PathsCollide P.d notes v.cm v.leafIdx.toNat)) ∧
+    PathsCollide P.d notes v.cm v.leafIdx.toNat) ∧
   ∃ bs : List Block, Chain v.born.toNat h.toNat bs ∧
     ∀ b ∈ bs, b.level ≤ P.L ∧ b.run < 2 ^ P.R ∧ BlockResolved P.R P.g P.dc closed v.key b
 
@@ -1335,8 +1333,7 @@ theorem cover_meets_history (P : Params) {MAX : Nat} {closed : Pool} {hist : His
     {e : Nat} (hmem : (val4 key, e) ∈ hist) (hbe : born ≤ e) (heh : e < h) :
     Nonempty (MerkleCollision gapHLeaf gapHNode) ∨
       ∃ b ∈ bs, ∃ root,
-        QuadMemberAt P.dc (pool5Root P.dc closed) root (b.level * 2 ^ P.R + b.run) ∧
-          PathsCollide P.dc closed root (b.level * 2 ^ P.R + b.run) := by
+        PathsCollide P.dc closed root (b.level * 2 ^ P.R + b.run) := by
   obtain ⟨b, hb, hce⟩ := (hch.mem_iff e).2 ⟨hbe, heh⟩
   obtain ⟨hl, _, root, o, hroot, ho⟩ := hres b hb
   have hstop : b.stop ≤ V.cur := Nat.le_trans (hch.start_ge b hb).2 hh
@@ -1485,6 +1482,12 @@ def emitRoutedSpend (P : Params) (stem : String) : IO Unit := do
   IO.FS.writeBinFile (stem ++ ".slbc") bytes
   IO.FS.writeBinFile (stem ++ ".slrn") run
   IO.println s!"routed-spend L={P.L} K={P.K} R={P.R} d={P.d} g={P.g} dc={P.dc}: words={c.numWords} pubIo={c.pubIoWords.length} flatAndRows={c.andRows.length} bank={totalSlots P} inputs={ins.length} slbc={bytes.size} slrn={run.size}"
+
+#assert_std_axioms ladderVals_length shr63_lt shr63_bits shr63_bit0 lt256_of_carries
+  assertLt256_pubIoRev assertEqWords_pubIoRev eqWords_of_rows assertEqWords_sound merkleEvalPath_top
+  binMerkleStepSlotW_pubIoRev binMerkleStepSlotW_sound ofNat_toNat64 shl_toNat mul_pow_lt chain_snoc
+  slotW_pubIoRev ladderW_pubIoRev routedInputW_pubIoRev allocRoutedPub_pubSound
+  routedSpendBody_pubIoRev routedSpendBody_fst blockResolved_of_opened inputResolved nfN_val4
 
 end PanZk.Pool.RoutedNullifiersSlab
 

@@ -136,21 +136,37 @@ def QuadMemberAt (d : Nat) (root leaf : List (BitVec 64)) (idx : Nat) : Prop :=
 def pool5Root (d : Nat) (leaves : Pool) : List (BitVec 64) :=
   treeNode (poolLeaf leaves) d 0
 
-/-- Every depth-`d` authentication path `ps` from `cm` that reaches `pool5Root d leaves` at slot
-`idx` has two colliding calls among its own `2 * d` node calls (`pathQueries`: at each level, the
-message the path hashes and the message the tree hashes at that position). Applied to the path a
-satisfying trace carries, it names a colliding pair among that trace's calls. -/
-def PathsCollide (d : Nat) (leaves : Pool) (cm : List (BitVec 64)) (idx : Nat) : Prop :=
-  ∀ ps : List QuadStep, ps.length = d → (∀ s ∈ ps, StepWF s) →
+/-- A well-formed path actually reaches this slot and exhibits a collision. Every other
+opening of the same commitment at the same slot (including the trace's own path) also
+exhibits a collision among its own node calls. -/
+structure PathsCollide (d : Nat) (leaves : Pool) (cm : List (BitVec 64)) (idx : Nat) : Prop where
+  lt : idx < 4 ^ d
+  witness : ∃ ps : List QuadStep, ps.length = d ∧ (∀ s ∈ ps, StepWF s) ∧
+    pathRoot ps cm = pool5Root d leaves ∧ pathIdx ps 0 = idx ∧
+    TraceCollision (pathQueries (poolLeaf leaves) ps cm 0)
+  onPath : ∀ ps : List QuadStep, ps.length = d → (∀ s ∈ ps, StepWF s) →
     pathRoot ps cm = pool5Root d leaves → pathIdx ps 0 = idx →
       TraceCollision (pathQueries (poolLeaf leaves) ps cm 0)
+
+/-- In particular the first slot past the tree cannot witness a collision. -/
+theorem not_pathsCollide_of_ge {d : Nat} {leaves : Pool} {cm : List (BitVec 64)} {idx : Nat}
+    (h : 4 ^ d ≤ idx) : ¬ PathsCollide d leaves cm idx :=
+  fun c => Nat.not_lt_of_ge h c.lt
+
+/-- At depth zero even the in-range slot has no node calls. -/
+theorem not_pathsCollide_zero (leaves : Pool) (cm : List (BitVec 64)) (idx : Nat) :
+    ¬ PathsCollide 0 leaves cm idx := by
+  intro c
+  obtain ⟨ps, len, _, _, _, col⟩ := c.witness
+  obtain rfl := List.eq_nil_of_length_eq_zero len
+  exact PanZk.Pool.PoolSpend.not_traceCollision_nil col
 
 /-- The outcome of authenticating commitment `cm` at slot `idx` against the pool `leaves`:
 some depth-`d` path from `cm` reaches the root at `idx` and every such path (the trace's own
 included) has two colliding node calls; or `cm` is the all-zero empty leaf; or the slot holds
 `cm`. -/
 def SlotResolved (d : Nat) (leaves : Pool) (cm : List (BitVec 64)) (idx : Nat) : Prop :=
-  (QuadMemberAt d (pool5Root d leaves) cm idx ∧ PathsCollide d leaves cm idx) ∨
+  PathsCollide d leaves cm idx ∨
     cm = emptyLeaf ∨ leaves idx = some cm
 
 /-- Depth-`d` membership of `cm` at `idx` under `pool5Root d leaves` resolves the slot. -/
@@ -167,7 +183,11 @@ theorem slotResolved_of_member (d : Nat) (leaves : Pool)
     | some leaf =>
       rw [hj] at hl
       exact Or.inr (Or.inr (hj.trans (congrArg some hl.symm)))
-  · exact Or.inl ⟨hm, paths_collide_of_ne (poolLeaf leaves) (poolLeaf_length leaves hleaves) hcm hl⟩
+  · obtain ⟨ps, len, wf, root, pos⟩ := hm
+    have bound := pathIdx_lt ps 0 wf
+    rw [len, pos, Nat.one_mul] at bound
+    have all := paths_collide_of_ne (d := d) (poolLeaf leaves) (poolLeaf_length leaves hleaves) hcm hl
+    exact Or.inl ⟨bound, ⟨ps, len, wf, root, pos, all ps len wf root pos⟩, all⟩
 
 /-- Given an explicit path `ps` from `cm` to the root at `idx` with no collision among its own
 node calls, and a non-empty commitment, a resolved slot is occupied. -/
@@ -177,8 +197,8 @@ theorem SlotResolved.occupied {d : Nat} {leaves : Pool} {cm : List (BitVec 64)} 
     (hidx : pathIdx ps 0 = idx)
     (hnc : ¬ TraceCollision (pathQueries (poolLeaf leaves) ps cm 0))
     (hne : cm ≠ emptyLeaf) : leaves idx = some cm := by
-  rcases h with ⟨-, hc⟩ | he | hs
-  · exact absurd (hc ps hlen hwf hroot hidx) hnc
+  rcases h with hc | he | hs
+  · exact absurd (hc.onPath ps hlen hwf hroot hidx) hnc
   · exact absurd he hne
   · exact hs
 
@@ -1085,6 +1105,11 @@ theorem decode_input5 (w : Nat → BitVec 64) (d i : Nat) (hd : 2 * d < 64)
   obtain ⟨v, cm, idx, _⟩ := decode_input5_traced w d i hd h
   exact ⟨v, cm, idx⟩
 
+/-- The note message actually absorbed for output slot `j` of a spend trace. -/
+def outputWords5 (w : Nat → BitVec 64) (d j : Nat) : List (BitVec 64) :=
+  let o := outB d j
+  note5Words (w4 w 37) (w o) (w4 w (o + 1)) (w4 w (o + 5)) (w3 w (o + 9))
+
 def decode_output5 (w : Nat → BitVec 64) (d j : Nat) (h : ∀ r ∈ output5Rows d j, r.Sat w) :
     ValidOutput5 (w4 w 37) (w4 w (16 + 4 * j)) (w (outB d j)) := by
   let o := outB d j
@@ -1112,7 +1137,7 @@ Every satisfying trace of `pool5SpendCircuit d` (`2 * d < 64`) proves:
   `poolRoot`; or dummy with amount `0`, contributing `0`, whose leaf index is at or above
   `2 ^ 63`), input `i` being the trace's own opening: its
   commitment is the trace's words `w4 w (inB d i + 972)` and its leaf index `w (inB d i + 21)`,
-* three valid 135-byte output notes over `txAsset`,
+* three valid 135-byte output notes over `txAsset` with the trace’s messages (`outputWords5`),
 * **exact natural-number conservation** `effIn0 + effIn1 = out0 + out1 + out2 + pubOut`
   over the naturals, and
 * `pubOut ≠ 0 → pubAsset = txAsset`, and `pubOut = 0 → pubAsset = 0`: the public-flow mask, word
@@ -1134,9 +1159,12 @@ theorem pool5SpendCircuit_sat_implies_traced (d : Nat) (hd : 2 * d < 64)
         v0.cm = w4 w (inB d 0 + 972) ∧ v0.leafIdx = w (inB d 0 + 21) ∧ v0.AtWords w 0) ∧
       (∃ v1 : ValidInput5 d poolRoot poolScope nf1 txAsset eff1,
         v1.cm = w4 w (inB d 1 + 972) ∧ v1.leafIdx = w (inB d 1 + 21) ∧ v1.AtWords w 1) ∧
-      Nonempty (ValidOutput5 txAsset cmOut0 o0) ∧
-      Nonempty (ValidOutput5 txAsset cmOut1 o1) ∧
-      Nonempty (ValidOutput5 txAsset cmOut2 o2) ∧
+      (∃ v : ValidOutput5 txAsset cmOut0 o0,
+        note5Words txAsset o0 v.owner v.appTag v.salt = outputWords5 w d 0) ∧
+      (∃ v : ValidOutput5 txAsset cmOut1 o1,
+        note5Words txAsset o1 v.owner v.appTag v.salt = outputWords5 w d 1) ∧
+      (∃ v : ValidOutput5 txAsset cmOut2 o2,
+        note5Words txAsset o2 v.owner v.appTag v.salt = outputWords5 w d 2) ∧
       eff0.toNat + eff1.toNat = o0.toNat + o1.toNat + o2.toNat + pubOut.toNat ∧
       (pubOut ≠ 0#64 → pubAsset = txAsset) ∧
       nf0 ≠ nf1 ∧
@@ -1203,7 +1231,8 @@ theorem pool5SpendCircuit_sat_implies_traced (d : Nat) (hd : 2 * d < 64)
     · exact .inl (hPubNz he)
   rw [hRootEq, hScopeEq, hNf0Eq, hNf1Eq, hCm0Eq, hCm1Eq, hCm2Eq, hPubAEq, hpo]
   exact ⟨w4 w 37, w 42, w 43, w (outB d 0), w (outB d 1), w (outB d 2),
-    rfl, dIn0, dIn1, ⟨dOut0⟩, ⟨dOut1⟩, ⟨dOut2⟩, hBal, hPubNz, hNfNeq, hPubCases, hPubZ⟩
+    rfl, dIn0, dIn1, ⟨dOut0, rfl⟩, ⟨dOut1, rfl⟩, ⟨dOut2, rfl⟩,
+    hBal, hPubNz, hNfNeq, hPubCases, hPubZ⟩
 
 theorem pool5SpendCircuit_sat_implies_valid (d : Nat) (hd : 2 * d < 64)
     (poolRoot poolScope nf0 nf1 cmOut0 cmOut1 cmOut2 pubAsset binding : List (BitVec 64))
@@ -1230,10 +1259,11 @@ theorem pool5SpendCircuit_sat_implies_valid (d : Nat) (hd : 2 * d < 64)
       nf0 ≠ nf1 ∧
       (pubAsset = txAsset ∨ pubAsset = List.replicate 4 0#64) ∧
       (pubOut = 0#64 → pubAsset = List.replicate 4 0#64) := by
-  obtain ⟨a, e, f, x, y, z, ha, ⟨u, hu, iu, _⟩, ⟨v, hv, iv, _⟩, rest⟩ :=
+  obtain ⟨a, e, f, x, y, z, ha, ⟨u, hu, iu, _⟩, ⟨v, hv, iv, _⟩,
+      ⟨o0, _⟩, ⟨o1, _⟩, ⟨o2, _⟩, rest⟩ :=
     pool5SpendCircuit_sat_implies_traced d hd poolRoot poolScope nf0 nf1 cmOut0 cmOut1 cmOut2
       pubAsset binding pubOut hRoot hScope hNf0 hNf1 hCm0 hCm1 hCm2 hPubA _hBind w h
-  exact ⟨a, e, f, x, y, z, ha, ⟨u, hu, iu⟩, ⟨v, hv, iv⟩, rest⟩
+  exact ⟨a, e, f, x, y, z, ha, ⟨u, hu, iu⟩, ⟨v, hv, iv⟩, ⟨o0⟩, ⟨o1⟩, ⟨o2⟩, rest⟩
 
 /-- A non-dummy `ValidInput5` witness against `pool5Root d leaves` resolves its slot. -/
 theorem validInput5_extract_slot (d : Nat) (leaves : Pool)
@@ -1417,6 +1447,18 @@ theorem tooth_spend_duplicate_nullifier_unsat (d : Nat) (hd : 2 * d < 64)
       cmOut0 cmOut1 cmOut2 pubAsset binding pubOut
       hRoot hScope hNf hNf hCm0 hCm1 hCm2 hPubA hBind w hsat
   exact hneq rfl
+
+#assert_std_axioms not_pathsCollide_of_ge not_pathsCollide_zero SlotResolved.occupied
+  SlabAt.wordsAt_length SlabAt.wordsAt_congr SlabAt.allocRangeWords_vals SlabAt.SlabSound.at
+  SlabAt.SlabSoundAt.bind SlabAt.SlabM.run_soundAt SlabAt.allocPrivWord_run SlabAt.allocPrivVec_run
+  SlabAt.Adv.of_run SlabAt.Adv.pure SlabAt.Adv.bind SlabAt.Adv.congr SlabAt.Adv.run_bind
+  SlabAt.allocPrivWord_adv SlabAt.allocPrivVec_adv SlabAt.emitRow_adv SlabAt.emitRows_adv
+  SlabAt.turboShake1BlockW_adv SlabAt.foldRangeM_adv SlabAt.run_bind_fst SlabAt.foldRangeM_soundAt
+  w4_length leafIdx_shift_cases assertLeafIdxW_pubIoRev zero_mask_of_carry_eq sar63_cases
+  nonzero_mask_of_carry neqNfRows_sound strict_onehot_cases bit_mask_zero_iff pathIdx_shift
+  pathIdx_cons_zero four_pow_eq_two_pow digit4_of_two_bits mod_next_four_pow sel5Row_sel
+  childWords5_map level5_step cur_path5 decode_input5_traced decode_input5
+  pool5SpendCircuit_sat_implies_traced validInput5_extract_slot
 
 end PanZk.Pool.Pool5Spend
 

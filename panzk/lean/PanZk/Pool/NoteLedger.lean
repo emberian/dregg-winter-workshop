@@ -212,7 +212,7 @@ theorem Good.opened_at {Q : Asked} {L : Notes} (g : Good Q d scope L) {a : List 
     L.made[i]? = some n ∨ Collide Q ∨ ∃ k, a = pool5Root d (leavesOf (L.made.take k)) ∧ PathsCollide d (leavesOf (L.made.take k)) n.cm i := by
   obtain ⟨k, root⟩ := g.roots _ known
   have slot : SlotResolved d (leavesOf (L.made.take k)) n.cm i := slotResolved_of_member d _ (leaves_length _) rfl (member_of root path)
-  rcases slot with ⟨_, c⟩ | e | at_
+  rcases slot with c | e | at_
   · exact .inr (.inr ⟨k, root, c⟩)
   · exact .inr (.inl (.inr ⟨_, _, qn, e⟩))
   · -- The slot has the commitment, so its note is this one.
@@ -416,5 +416,8 @@ forgotten in between it is accepted. -/
   · cases hA
 
 #assert_std_axioms Note.cm_inj Good.opened_at input_unspent Good.grow consume_ok spendAll_ok act_ok live_covered tooth_double_spend
+
+#assert_std_axioms Collide.or Note.block_inj Input.shaped total_append liveFrom_append liveFrom_skip
+  liveFrom_spend Good.used_lt leaves_length pk_length member_of
 
 end PanZk.Pool.NoteLedger
