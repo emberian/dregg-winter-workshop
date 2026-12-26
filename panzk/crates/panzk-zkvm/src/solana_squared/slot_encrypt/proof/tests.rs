@@ -470,8 +470,12 @@ fn every_passing_view_comes_from_exactly_one_choice_of_coins() {
         let (w1, g1, exact) = ctx.respond(&cols, &committed, &alpha, &gamma);
         assert!(exact);
         assert!(w1 == w && g1 == g);
-        for (&p, column) in picks.iter().zip(&columns) {
-            assert_eq!(&ctx.column(&committed, p), column);
+        let proof = ctx.assemble(committed, &coins, &[], &[], &picks);
+        let bytes = packed_len(m_wit + BLIND, f.bits);
+        let opening = bytes + SALT + 32 * n.trailing_zeros() as usize;
+        assert_eq!(proof.len(), 32 + picks.len() * opening);
+        for (raw, column) in proof[32..].chunks_exact(opening).zip(&columns) {
+            assert_eq!(&unpack(&raw[..bytes], m_wit + BLIND, f).unwrap(), column);
         }
     }
 }

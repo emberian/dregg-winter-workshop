@@ -41,7 +41,7 @@ use super::{
     dirfree::check_release_against_u,
     field::interpolate,
     read, vectors,
-    wire::{compress, decompress, pack, unpack},
+    wire::{compress, decompress, pack, pack_into, unpack},
     xof,
 };
 
@@ -276,6 +276,68 @@ impl GgmTicketMaster {
         hit
     }
 
+    const MAX_SLAB_HEIGHT: usize = 16;
+
+    fn check_slab(&self, setup: &Setup, tickets_per_slab: u32) -> Result<(), GgmEnvelopeError> {
+        if self.member >= setup.n
+            || !tickets_per_slab.is_power_of_two()
+            || tickets_per_slab > (1 << Self::MAX_SLAB_HEIGHT)
+        {
+            return Err(GgmEnvelopeError::Parameters);
+        }
+        Ok(())
+    }
+
+    fn slab_leaf(
+        &self,
+        setup: &Setup,
+        slab_id: u32,
+        j: u32,
+        packed: &mut Vec<u8>,
+    ) -> Result<Hash, GgmEnvelopeError> {
+        let leaf_seed = self.derive_leaf(slab_id, j)?;
+        let (mut x, mut x_err) = sample_single_use_short_pair(
+            setup,
+            self.epoch,
+            self.member,
+            slab_id,
+            j,
+            &leaf_seed,
+        );
+        let u = setup.product_plus(&x, &x_err, true);
+        for p in &mut x {
+            p.zeroize();
+        }
+        for p in &mut x_err {
+            p.zeroize();
+        }
+        pack_into(u.as_flattened().iter().copied(), setup.bits, packed);
+        Ok(ticket_u_leaf(self.epoch, self.member, slab_id, j, packed))
+    }
+
+    /// The manifest needs just the root. Reuse one column and retain at most one
+    /// completed left subtree per height, without puncturing the master.
+    pub fn build_slab_root(
+        &self,
+        setup: &Setup,
+        slab_id: u32,
+        tickets_per_slab: u32,
+    ) -> Result<Hash, GgmEnvelopeError> {
+        self.check_slab(setup, tickets_per_slab)?;
+        let mut pending = [[0; 32]; Self::MAX_SLAB_HEIGHT + 1];
+        let mut packed = Vec::new();
+        for j in 0..tickets_per_slab {
+            let mut hash = self.slab_leaf(setup, slab_id, j, &mut packed)?;
+            // The set bits of j mark the pending subtrees before leaf j.
+            let height = j.trailing_ones() as usize;
+            for left in &pending[..height] {
+                hash = ticket_tree_node(left, &hash);
+            }
+            pending[height] = hash;
+        }
+        Ok(pending[tickets_per_slab.trailing_zeros() as usize])
+    }
+
     /// Build the public [`TicketSlabTree`] of single-use columns `u_{i, 0..M}` for `slab_id`
     /// without puncturing any leaves.
     pub fn build_slab_tree(
@@ -284,37 +346,14 @@ impl GgmTicketMaster {
         slab_id: u32,
         tickets_per_slab: u32,
     ) -> Result<TicketSlabTree, GgmEnvelopeError> {
-        if self.member >= setup.n
-            || tickets_per_slab == 0
-            || !tickets_per_slab.is_power_of_two()
-            || tickets_per_slab > (1 << 16)
-        {
-            return Err(GgmEnvelopeError::Parameters);
-        }
+        self.check_slab(setup, tickets_per_slab)?;
         let m = tickets_per_slab as usize;
         let mut columns_packed = Vec::with_capacity(m);
         let mut tree_nodes = vec![[0u8; 32]; 2 * m];
 
         for j in 0..tickets_per_slab {
-            let leaf_seed = self.derive_leaf(slab_id, j)?;
-            let (mut x, mut x_err) = sample_single_use_short_pair(
-                setup,
-                self.epoch,
-                self.member,
-                slab_id,
-                j,
-                &leaf_seed,
-            );
-            let u = setup.product_plus(&x, &x_err, true);
-            for p in &mut x {
-                p.zeroize();
-            }
-            for p in &mut x_err {
-                p.zeroize();
-            }
-            let packed = pack(u.into_iter().flatten(), setup.bits);
-            tree_nodes[m + j as usize] =
-                ticket_u_leaf(self.epoch, self.member, slab_id, j, &packed);
+            let mut packed = Vec::new();
+            tree_nodes[m + j as usize] = self.slab_leaf(setup, slab_id, j, &mut packed)?;
             columns_packed.push(packed);
         }
         for idx in (1..m).rev() {
@@ -1925,6 +1964,24 @@ impl SealedPayload {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn streamed_slab_roots_match_opening_trees() {
+        let setup = Setup::new_single_use([0x23; 32], 64).unwrap();
+        let mut master = GgmTicketMaster::from_seed(17, 9, [0x42; 32]);
+        for count in [1, 2, 4, 64, 256] {
+            let tree = master.build_slab_tree(&setup, 3, count).unwrap();
+            assert_eq!(master.build_slab_root(&setup, 3, count), Ok(tree.root()));
+        }
+        for count in [0, 3, 1 << 17] {
+            assert_eq!(master.build_slab_root(&setup, 3, count), Err(GgmEnvelopeError::Parameters));
+        }
+        assert!(master.puncture_excluded(3, 2));
+        assert_eq!(
+            master.build_slab_root(&setup, 3, 4),
+            Err(GgmEnvelopeError::TicketAlreadyPunctured { slab_id: 3, ticket_j: 2 })
+        );
+    }
 
     #[test]
     fn ggm_single_use_envelopes_work_at_n4_n27_2062b_and_n64_2432b_with_strict_leave_out_secrecy() {

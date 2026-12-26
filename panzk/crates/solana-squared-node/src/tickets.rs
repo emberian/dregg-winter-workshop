@@ -105,11 +105,13 @@ pub fn takes(r: &Handoff) -> bool {
 /// Make the slab of `tickets` tickets of the members whose secrets these are.
 pub fn keygen(r: &Handoff, secrets: &[[u8; 32]], seed: Hash, tickets: u32) -> Result<SlabConfig, String> {
     let setup = Setup::new_single_use(seed, secrets.len()).map_err(|e| format!("tickets: {e:?}"))?;
-    let roots = std::thread::scope(|s| {
-        let work: Vec<_> = (0..).zip(secrets).map(|(i, x)| (i, x, &setup)).map(|(i, x, setup)| s.spawn(move || master(r, i, x).build_slab_tree(setup, SLAB, tickets).map(|t| t.root()))).collect();
-        work.into_iter().map(|w| w.join().map_err(|_| "a member's tickets".to_string())?.map_err(bad)).collect::<Result<Vec<_>, _>>()
-    })?;
-    Ok(SlabConfig { seed_hex: hex::encode(seed), epoch: r.epoch, tickets, threshold: r.committee_size - r.fault_bound, roots_hex: roots.iter().map(hex::encode).collect() })
+    // The shared pool bounds active members by the configured thread budget and preserves roster order.
+    let roots = std::panic::catch_unwind(|| {
+        dsig_field::par::map_range(secrets.len(), 1, |i| master(r, i as u32, &secrets[i]).build_slab_root(&setup, SLAB, tickets))
+    })
+    .map_err(|_| "a member's tickets".to_string())?;
+    let roots_hex = roots.into_iter().map(|root| root.map(hex::encode).map_err(bad)).collect::<Result<_, _>>()?;
+    Ok(SlabConfig { seed_hex: hex::encode(seed), epoch: r.epoch, tickets, threshold: r.committee_size - r.fault_bound, roots_hex })
 }
 
 /// A member's word of its keys of a slab after the manifest's (Lean `EpochKeyReplenishment.Registration`): their root, for the roster of the slab's epoch.

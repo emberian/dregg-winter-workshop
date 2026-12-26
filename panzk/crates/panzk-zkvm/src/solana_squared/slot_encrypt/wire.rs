@@ -1,8 +1,14 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! Little-endian fixed-width streams. Every caller packs whole bytes.
 pub fn pack(values: impl IntoIterator<Item = i32>, bits: usize) -> Vec<u8> {
+    let mut out = Vec::new();
+    pack_into(values, bits, &mut out);
+    out
+}
+pub(super) fn pack_into(values: impl IntoIterator<Item = i32>, bits: usize, out: &mut Vec<u8>) {
     let it = values.into_iter();
-    let mut out = Vec::with_capacity(it.size_hint().0 * bits / 8);
+    out.clear();
+    out.reserve(it.size_hint().0 * bits / 8);
     let (mut buf, mut len) = (0u64, 0);
     for v in it {
         debug_assert!((0..1 << bits).contains(&v));
@@ -15,7 +21,6 @@ pub fn pack(values: impl IntoIterator<Item = i32>, bits: usize) -> Vec<u8> {
         }
     }
     assert_eq!(len, 0);
-    out
 }
 pub fn unpack(raw: &[u8], bits: usize) -> impl Iterator<Item = i32> + '_ {
     let mut bytes = raw.iter();

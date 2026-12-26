@@ -127,7 +127,13 @@ impl Shape {
 
 /// Zero-padded to a whole byte, little-endian.
 fn pack(values: impl IntoIterator<Item = u32>, bits: usize) -> Vec<u8> {
-    let mut out = vec![];
+    let values = values.into_iter();
+    let mut out = Vec::with_capacity(packed_len(values.size_hint().0, bits));
+    append_packed(&mut out, values, bits);
+    out
+}
+
+fn append_packed(out: &mut Vec<u8>, values: impl IntoIterator<Item = u32>, bits: usize) {
     let (mut buf, mut len) = (0u64, 0);
     for v in values {
         buf |= (v as u64) << len;
@@ -141,7 +147,6 @@ fn pack(values: impl IntoIterator<Item = u32>, bits: usize) -> Vec<u8> {
     if len > 0 {
         out.push(buf as u8);
     }
-    out
 }
 fn packed_len(count: usize, bits: usize) -> usize {
     (count * bits).div_ceil(8)
@@ -201,7 +206,8 @@ pub(crate) struct Randomness {
 
 struct Committed {
     coef: Vec<Vec<u32>>,
-    evals: Vec<Vec<u32>>,
+    /// One coset, row-major. Commit leaves coset zero here for the cubic sum.
+    evals: Vec<u32>,
     /// Heap order, leaves at n...
     nodes: Vec<Hash>,
 }
@@ -246,9 +252,15 @@ impl<'s> Ctx<'s> {
         let f = self.f();
         f.sub(f.mul(f.mul(x, x), x), x)
     }
-    fn leaf(&self, salt: &[u8; SALT], column: impl IntoIterator<Item = u32>) -> Hash {
-        let packed = pack(column, self.f().bits);
-        read(&mut xof(&[b"srpw/1/keyproof/leaf", salt, &packed]))
+    fn leaf(salt: &[u8; SALT], packed: &[u8]) -> Hash {
+        read(&mut xof(&[b"srpw/1/keyproof/leaf", salt, packed]))
+    }
+
+    fn evaluate_coset(&self, coef: &[Vec<u32>], coset: usize, evals: &mut [u32]) {
+        let shift = self.shift(coset);
+        for (c, row) in coef.iter().zip(evals.chunks_exact_mut(self.shape.h)) {
+            self.big.evaluate_into(self.f(), c, shift, row);
+        }
     }
 
     pub fn draw(&self, rng: &mut impl XofReader) -> Randomness {
@@ -264,12 +276,11 @@ impl<'s> Ctx<'s> {
         let (f, sh) = (self.f(), self.shape);
         let mut coef = Vec::with_capacity(self.m_wit + BLIND);
         for r in 0..self.m_wit {
-            let mut row = vec![0; sh.ell];
-            for (slot, x) in row.iter_mut().zip(xs) {
+            let mut row = vec![0; sh.k()];
+            for (slot, x) in row[..sh.ell].iter_mut().zip(xs) {
                 *slot = x[r];
             }
-            self.small.transform(f, &mut row, true);
-            row.resize(sh.k(), 0);
+            self.small.transform(f, &mut row[..sh.ell], true);
             // Add (X^ell - 1) rho.
             for (d, &c) in rand.rho[r].iter().enumerate() {
                 row[d] = f.sub(row[d], c);
@@ -278,18 +289,29 @@ impl<'s> Ctx<'s> {
             coef.push(row);
         }
         coef.extend(rand.blind.iter().cloned());
-        let evals: Vec<Vec<u32>> = coef
-            .iter()
-            .map(|c| {
-                (0..sh.cosets)
-                    .flat_map(|i| self.big.evaluate(f, c, self.shift(i)))
-                    .collect()
-            })
-            .collect();
-        let n = sh.n();
+        let (n, h, rows) = (sh.n(), sh.h, coef.len());
         let mut nodes = vec![[0; 32]; 2 * n];
-        for p in 0..n {
-            nodes[n + p] = self.leaf(&rand.salts[p], evals.iter().map(|row| row[p]));
+        let mut evals = vec![0; rows * h];
+        let mut packed = Vec::with_capacity(packed_len(rows, f.bits));
+        // Read adjacent values of each row together, then pack contiguous columns.
+        // Visit coset zero last so respond and the first openings can reuse it.
+        let width = h.min(64);
+        let mut tile = vec![0; rows * width];
+        for coset in (0..sh.cosets).rev() {
+            self.evaluate_coset(&coef, coset, &mut evals);
+            for start in (0..h).step_by(width) {
+                for (r, row) in evals.chunks_exact(h).enumerate() {
+                    for (j, &value) in row[start..start + width].iter().enumerate() {
+                        tile[j * rows + r] = value;
+                    }
+                }
+                for (j, col) in tile.chunks_exact(rows).enumerate() {
+                    let p = coset * h + start + j;
+                    packed.clear();
+                    append_packed(&mut packed, col.iter().copied(), f.bits);
+                    nodes[n + p] = Self::leaf(&rand.salts[p], &packed);
+                }
+            }
         }
         for i in (1..n).rev() {
             nodes[i] = node(&nodes[2 * i], &nodes[2 * i + 1]);
@@ -372,7 +394,7 @@ impl<'s> Ctx<'s> {
         let mut acc = vec![[0u64; EXT]; h];
         for r in 0..m_wit {
             for j in 0..h {
-                let u_cube = self.cube(c.evals[r][j]) as u64;
+                let u_cube = self.cube(c.evals[r * h + j]) as u64;
                 for l in 0..EXT {
                     acc[j][l] += gamma[r][l] as u64 * u_cube;
                 }
@@ -386,9 +408,11 @@ impl<'s> Ctx<'s> {
         for x in acc.as_flattened_mut() {
             *x = f.red(*x) as u64;
         }
+        let (mut ea, mut eb) = (vec![0; h], vec![0; h]);
+        let shift = self.shift(0);
         for r in 0..m {
-            let ea = self.big.evaluate(f, &err_a[r], self.shift(0));
-            let eb = self.big.evaluate(f, &err_b[r], self.shift(0));
+            self.big.evaluate_into(f, &err_a[r], shift, &mut ea);
+            self.big.evaluate_into(f, &err_b[r], shift, &mut eb);
             for j in 0..h {
                 let (ca, cb) = (self.cube(ea[j]) as u64, self.cube(eb[j]) as u64);
                 for l in 0..EXT {
@@ -553,24 +577,29 @@ impl<'s> Ctx<'s> {
         picks
     }
 
-    fn column(&self, c: &Committed, p: usize) -> Vec<u32> {
-        c.evals.iter().map(|row| row[p]).collect()
-    }
-
     fn assemble(
         &self,
-        c: &Committed,
+        mut c: Committed,
         rand: &Randomness,
         w: &[u8],
         g: &[u8],
         picks: &[usize],
     ) -> Vec<u8> {
-        let n = self.shape.n();
-        let mut out = c.nodes[1].to_vec();
+        let (n, h, bits) = (self.shape.n(), self.shape.h, self.f().bits);
+        let opening = packed_len(c.coef.len(), bits) + SALT + 32 * n.trailing_zeros() as usize;
+        let mut out = Vec::with_capacity(32 + w.len() + g.len() + opening * picks.len());
+        out.extend_from_slice(&c.nodes[1]);
         out.extend_from_slice(w);
         out.extend_from_slice(g);
+        // The second challenge lists positions in ascending order. Each other
+        // queried coset needs at most one more transform per row.
+        let mut coset = 0;
         for &p in picks {
-            out.extend(pack(self.column(c, p), self.f().bits));
+            if p / h != coset {
+                coset = p / h;
+                self.evaluate_coset(&c.coef, coset, &mut c.evals);
+            }
+            append_packed(&mut out, c.evals.chunks_exact(h).map(|row| row[p % h]), bits);
             out.extend(rand.salts[p]);
             let mut i = n + p;
             while i > 1 {
@@ -613,7 +642,7 @@ impl<'s> Ctx<'s> {
         let (mut w, mut g) = (pack_ext(&w, bits), pack_ext(&g, bits));
         adjust(&mut w, &mut g);
         let picks = self.second(&ch, &w, &g);
-        (self.assemble(&c, &rand, &w, &g, &picks), exact)
+        (self.assemble(c, &rand, &w, &g, &picks), exact)
     }
 
     pub fn verify(&self, statement: &Hash, cols: &[Vec<u32>], proof: &[u8]) -> bool {
@@ -632,13 +661,10 @@ impl<'s> Ctx<'s> {
         let (ch, alpha, gamma) = self.first(statement, &root);
         let depth = sh.n().trailing_zeros() as usize;
         for p in self.second(&ch, w_raw, g_raw) {
-            let column = unpack(
-                take(packed_len(self.m_wit + BLIND, f.bits))?,
-                self.m_wit + BLIND,
-                f,
-            )?;
+            let packed = take(packed_len(self.m_wit + BLIND, f.bits))?;
+            let column = unpack(packed, self.m_wit + BLIND, f)?;
             let salt: [u8; SALT] = take(SALT)?.try_into().unwrap();
-            let mut hash = self.leaf(&salt, column.iter().copied());
+            let mut hash = Self::leaf(&salt, packed);
             for level in 0..depth {
                 let sibling: Hash = take(32)?.try_into().unwrap();
                 hash = if (p >> level) & 1 == 0 {

@@ -270,14 +270,22 @@ impl Domain {
     /// Values of a polynomial (any length) on shift * subgroup.
     pub fn evaluate(&self, f: &Field, coeffs: &[u32], shift: u32) -> Vec<u32> {
         let mut out = vec![0; self.n];
-        let mut s = 1;
-        for (j, &c) in coeffs.iter().enumerate() {
-            let slot = &mut out[j % self.n];
-            *slot = f.add(*slot, f.mul(c, s));
-            s = f.mul(s, shift);
-        }
-        self.transform(f, &mut out, false);
+        self.evaluate_into(f, coeffs, shift, &mut out);
         out
+    }
+
+    /// As in `evaluate`, replacing the contents of a domain-sized buffer.
+    pub fn evaluate_into(&self, f: &Field, coeffs: &[u32], shift: u32, out: &mut [u32]) {
+        assert_eq!(out.len(), self.n);
+        out.fill(0);
+        let mut s = 1;
+        for chunk in coeffs.chunks(self.n) {
+            for (slot, &c) in out.iter_mut().zip(chunk) {
+                *slot = f.add(*slot, f.mul(c, s));
+                s = f.mul(s, shift);
+            }
+        }
+        self.transform(f, out, false);
     }
 
     /// The polynomial of degree below n with these values on shift * subgroup.
@@ -325,7 +333,8 @@ mod tests {
             let mut rng = xof(&[b"zq test"]);
             let coeffs: Vec<u32> = (0..80).map(|_| f.sample(&mut rng)).collect();
             let shift = f.generator;
-            let values = d.evaluate(&f, &coeffs, shift);
+            let mut values = vec![u32::MAX; 64];
+            d.evaluate_into(&f, &coeffs, shift, &mut values);
             for (j, &v) in values.iter().enumerate() {
                 let x = f.mul(shift, d.w[j]);
                 let direct = coeffs
