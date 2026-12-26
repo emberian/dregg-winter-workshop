@@ -153,6 +153,9 @@ theorem same_record {b : BoxState} {r s : Record} (hr : Matches b r) (hs : Match
   simp only at kc mc cm se
   rw [kc, mc, cm, se]
 
+theorem Matches.land {b : BoxState} {r : Record} (ok : Matches b r) : LandNote b b.note (some r) :=
+  ⟨rfl, .inr ⟨r, rfl, ok⟩⟩
+
 /-- A named landing checks the record with the same fields that the box reads. -/
 theorem landNote_accepts {x : NamedInvoice} {home : BoxState → Book.Dg} {sent : Option Record}
     (land : LandNote x.state x.noteCm sent) : (x.box home).accepts sent := by
@@ -166,15 +169,22 @@ theorem landing_publishes_record
     {Q : Asked} {d : Nat} {scope : List PanZk.Pool.NoteLedger.Word} {x : NamedInvoice}
     {home : BoxState → Book.Dg} {S T : Boxed} {incoming : Nat} {wanted : Record} (required : x.memoDigest ≠ Vector.replicate 32 0)
     (original : Matches x.state wanted) (step : Lands Q d scope (x.box home) incoming 1 S T) :
-    ∃ r, T.published = S.published ++ [(S.notes.made.length, r)] ∧ Matches x.state r ∧
-      LandNote x.state x.noteCm (some r) ∧ (r = wanted ∨ Clash [r.preimage] [wanted.preimage]) := by
+    (∃ r, T.published = S.published ++ [(S.notes.made.length, r)] ∧
+      Matches x.state r ∧ LandNote x.state x.noteCm (some r)) ∧
+    ∀ r, T.published[S.published.length]? = some (S.notes.made.length, r) →
+      r = wanted ∨ Clash [r.preimage] [wanted.preimage] := by
   cases step with
   | land _ _ _ _ _ _ _ _ _ _ sent publication =>
     rcases publication with z | ⟨r, rfl, cm, ordinary, digest⟩
     · exact absurd z.1 required
     have matchesRecord : Matches x.state r :=
       ⟨Dreggference.Tactics.vector_eq_of_toList_eq cm, ordinary, digest⟩
-    exact ⟨r, rfl, matchesRecord, ⟨rfl, .inr ⟨r, rfl, matchesRecord⟩⟩, same_record matchesRecord original⟩
+    refine ⟨⟨r, rfl, matchesRecord, matchesRecord.land⟩, fun sent read => ?_⟩
+    have stored : (S.published ++ [(S.notes.made.length, r)])[S.published.length]? =
+        some (S.notes.made.length, sent) := read
+    rw [List.getElem?_concat_length] at stored
+    obtain rfl := (Prod.mk.inj (Option.some.inj stored)).2
+    exact same_record matchesRecord original
 
 /-- A replacement presented for this payment must itself have been issued for the
 pinned principal and payment id. Even an unsigned relayer spending the funded address
@@ -370,7 +380,7 @@ theorem named_crosschain_fill_atomic_or_refund
             ∀ p t' j, (k, .filled p t' j) ∉ v'.records) := by
   have takes : (x.deposit home).amount.toNat = x.lamports + x.fee := by
     simp only [NamedInvoice.deposit, BitVec.toNat_ofNat, Nat.mod_eq_of_lt plan.fits]
-  have land : LandNote x.state x.noteCm (some r) := ⟨rfl, .inr ⟨r, rfl, record⟩⟩
+  have land : LandNote x.state x.noteCm (some r) := record.land
   have h := keyless_box_onboarding (b := x.box home) (d := d) (scope := scope)
     o was tracked dep hG new hist means tm op desk plan.invoice hashed plan.note rfl takes shaped asked native named worth
     (sent := some r) (landNote_accepts land)
@@ -382,7 +392,7 @@ theorem named_crosschain_fill_atomic_or_refund
       (tooth_unbound_landnote_record_strips_recipient_discovery x.state review.required).2, lands⟩⟩
   · exact ⟨w1, k, closed, once, order, .inr back⟩
 
-#assert_std_axioms reviewed_landing_agrees landNote_accepts directory_payment_current pre_rotation_record_refused landing_publishes_record
+#assert_std_axioms Matches.land reviewed_landing_agrees landNote_accepts directory_payment_current pre_rotation_record_refused landing_publishes_record
 #assert_std_axioms tooth_unbound_landnote_record_strips_recipient_discovery same_record compiled_order_binds_box
   named_invoice_prevents_recipient_and_memo_substitution named_crosschain_fill_atomic_or_refund
 
