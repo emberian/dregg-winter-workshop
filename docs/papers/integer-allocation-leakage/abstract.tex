@@ -1,11 +1,12 @@
-A budget of $B$ units is divided into $B-d$ positive integer parts before the amounts owed to $r$ recipients
-are known. A randomized assignment must realize every ordered vector of nonnegative integer demands summing
-to $B$. We ask how much a recipient's expected number of parts must vary when its own amount stays fixed. We
-present a lower bound of $d/(2\lceil(B-r)/(r-2)\rceil)$ parts for every multiset and every assignment rule,
-for $r\ge3$ and $B>r$. Systematic rounding with one uniform offset assigns $d$ twos and $B-2d$ ones,
-attaining the bound when $r-2$ divides $B-r$ and $2d\le B-r$, and when $r$ is even, $r-2$ divides $B-r+1$
-and $2d\le B-r+1$. The optimum is the same for the 1-Wasserstein distance between count distributions. With
-five recipients and nine units the optimum is $2d/7$ for $d=1,2$. For three recipients and ten units in six
-parts, a rule using a three attains $2/7$, whereas every rule using only twos and ones incurs at least
-$1/2$. Lean~4 checks the results for rational probabilities. The proofs for arbitrary probabilities are
-given on paper. Exact linear programming gives the mean optima in 75 cases with positive $d$.
+A budget of $B$ units is cut into $B - d$ positive integer parts before the amounts owed to $r$ recipients are
+known; each part then goes whole to one recipient, and every vector of non-negative integer amounts summing to $B$
+must be paid exactly. With $d > 0$, the number of parts a recipient receives depends on the amounts owed to
+others. The variation of a randomized assignment rule is the largest difference, over a recipient and two demand
+vectors that agree in its amount, between its expected numbers of parts. We prove that for $r \ge 3$ and $B > r$
+every such multiset and rule have variation at least $d / (2\lceil (B-r)/(r-2) \rceil)$. We present a rule,
+systematic sampling with one uniform offset over $d$ twos and $B - 2d$ ones, that attains this bound when $r - 2$
+divides $B - r$ and $2d \le B - r$, and when $r$ is even, $r - 2$ divides $B - r + 1$ and $2d \le B - r + 1$; the
+same value is optimal in 1-Wasserstein distance between laws of the part count. Outside these families the bound
+can be unattainable ($r = 5$, $B = 9$) and parts of size three necessary ($r = 3$, $B = 10$). The results are
+machine-checked in Lean~4 for rational probabilities and proved here for all rules; exact linear programming
+gives the optimum in 75 cases with $r \le 6$, $B \le 13$.

@@ -14,9 +14,9 @@
 \usepackage[hyphens]{url}
 \definecolor{linkc}{rgb}{0.0,0.36,0.52}
 \usepackage[colorlinks=true,linkcolor=linkc,citecolor=linkc,urlcolor=linkc,
-  pdftitle={How Much Must a Recipient's Part Count Vary? Exact Minimax Bounds for Randomized Integer Allocations},
+  pdftitle={Randomized Integer Allocations and Minimax Part-Count Variation},
   pdfauthor={Ember Arlynx},
-  pdfsubject={Version 1 (2026-12-26)}]{hyperref}
+  pdfsubject={Draft (2026-12-26)}]{hyperref}
 \input{figures/preamble}
 
 \titleformat{\section}{\Large\bfseries}{\thesection}{0.8em}{}
@@ -56,9 +56,7 @@
 
 \twocolumn[{%
 \begin{center}
-{\LARGE\bfseries How Much Must a Recipient's Part Count Vary?\par}
-\vspace{0.6ex}
-{\large Exact Minimax Bounds for Randomized Integer Allocations\par}
+{\LARGE\bfseries Randomized Integer Allocations and\\[0.25ex] Minimax Part-Count Variation\par}
 \vspace{1.6ex}
 {\large Ember Arlynx\par}
 \vspace{0.3ex}
@@ -116,7 +114,9 @@ have, and answer as follows.
 For three recipients the first family is every $B \ge 4$, and the optimum is $d/(2(B-3))$ whenever
 $2d \le B - 3$: with a budget of seven, saving one part costs a variation of $1/8$ and saving two costs $1/4$.
 The statements of Sections~\ref{sec:lower} to~\ref{sec:beyond} are machine-checked in Lean~4~\cite{demoura2021lean4};
-Section~\ref{sec:proved} lists them with their assumptions and scope, and Appendix~\ref{app:lp} gives the mean optima for all feasible $d$ at selected pairs $(r,B)$ through $B=13$.
+Section~\ref{sec:proved} lists them with their assumptions and scope, and Appendix~\ref{app:lp} gives the optimum
+for every admissible $d$, computed by exact linear programming, for three recipients up to $B = 13$ and for four
+to six recipients in smaller ranges.
 
 \section{Model and minimax objective}\label{sec:model}
 
@@ -135,7 +135,7 @@ generating for $r$ recipients if and only if
 \end{equation}
 which is the characterization of Patt-Shamir, Tsiounis and Frankel~\cite{pattshamir2000exact} for $r - 1$ exact
 payments from a set of coins, the last recipient taking what remains. We use two consequences. A generating
-multiset with a part larger than one has at least $r - 1$ parts of size one. For $d>0$, $d$ parts of size two with
+multiset with a part larger than one has at least $r - 1$ parts of size one. And $d$ parts of size two with
 $B - 2d$ of size one are generating exactly when $2d \le B - r + 1$. In the example, $\{2, 1, 1\}$ satisfies
 \eqref{eq:criterion} for $r = 3$ because $2 \cdot (2 - 1) \le 1 + 1$, and no multiset of two parts does.
 
@@ -579,7 +579,7 @@ $1/2$ in~(a): they do in~(c), and for $r = 5$, $B = 6$ they have variation $2/3$
   $x \sim_i x'$, that is $\eps(\rho) \le \delta/N$.
 \item \emph{1-Wasserstein distance.} A coupling of two lists of $D$ counts is a list of pairs whose two
   projections are, up to order, each list repeated $k$ times, for some $k \ge 1$; \lean{OptimalCost} says that
-  one coupling with $k = 1$ has the stated cost and that none has a smaller cost per copy. Couplings with irrational
+  one coupling with $k = 1$ has the stated cost and that none, for any $k$, has less. Couplings with irrational
   weights are not quantified over in Lean. They cannot have less either: the cost of every coupling is at least
   the difference of the means, and the coupling by a common offset attains exactly that difference.
 \item \emph{Optimum.} \lean{Exact B r d w D} says that every rule of the above form for every list of $B - d$
@@ -596,10 +596,9 @@ $1/2$ in~(a): they do in~(c), and for $r = 5$, $B = 6$ they have variation $2/3$
 Cutting a budget into fewer parts than units makes a recipient's part count depend on what the others are owed,
 and randomization bounds the dependence without removing it. For $B - d$ parts the expected count has to vary by
 $d / (2\ce{(B-r)/(r-2)})$, and in two families of parameters twos and ones with one random offset achieve
-exactly this, for the whole law of the count in 1-Wasserstein distance. For four units the half-part gap of the opening example is optimal. At ten units with six parts the same obstruction applies to twos and ones, yet a three permits a gap of $2/7$.
-
-Three questions remain open. The first is
-the optimum for the remaining pairs $(r, B)$ at low compression, where the example with five recipients and nine units uses three recipients to strengthen the lower bound. The second is the optimum beyond the reach of twos and
+exactly this, for the whole law of the count in 1-Wasserstein distance. Three questions remain open. The first is
+the optimum for the remaining pairs $(r, B)$ at low compression, where the case $r = 5$, $B = 9$ shows that more
+than two recipients have to be played against each other. The second is the optimum beyond the reach of twos and
 ones: for three recipients it is $d/(2(B-3))$ at some compressions and $1/2$ at all others up to $B = 13$, and we
 know neither which compressions are of the first kind nor whether $1/2$ is the largest value for every $B$. The
 third is a richer observation: the model gives each recipient its own count, and two recipients who pool what
