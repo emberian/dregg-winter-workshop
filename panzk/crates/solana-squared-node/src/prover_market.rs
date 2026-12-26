@@ -612,17 +612,41 @@ mod tests {
 
     #[test]
     fn the_settled_tree_is_independent_of_arrival_order() {
-        for order in [[0, 1, 2], [0, 2, 1], [1, 0, 2], [1, 2, 0], [2, 0, 1], [2, 1, 0]] {
+        let root = Task::Root { first: 0, last: 1 };
+        let tasks = [Task::Child(0), Task::Child(1), Task::Fold { first: 0, mid: 1, last: 1 }, root, Task::Alone(0), Task::Alone(1)];
+        let paid = |i, units| (who(i).unwrap(), units);
+        // Choose each successive task from those left, in all 6! orders. Its maker is fixed.
+        for mut rank in 0..720 {
             let mut a = Attribution::default();
-            prove(&mut a, 2, 3, |_| who(2));
-            for i in order {
-                match i {
-                    0 => prove(&mut a, 0, 1, |_| who(0)),
-                    n => a.proved(Task::Alone(n - 1), who(1)),
-                }
+            prove(&mut a, 2, 3, |_| who(6));
+            let mut left = [0, 1, 2, 3, 4, 5];
+            for n in (1..=left.len()).rev() {
+                left.swap(rank % n, n - 1);
+                rank /= n;
+                let i = left[n - 1];
+                a.apply(Event::Proved { task: tasks[i], by: who(i as u64) });
             }
-            assert_eq!(work(a.settled(2)), [(who(0).unwrap(), pool(2))]);
-            assert_eq!(work(a.settled(4)), [(who(2).unwrap(), pool(2))]);
+            let tree = [paid(0, 2), paid(1, 2), paid(2, 8), paid(3, 8)];
+            assert_eq!(work(a.clone().settled(2)), tree);
+            a.apply(Event::Selected { task: root });
+            let mut together = journaled(&a);
+            assert_eq!(work(together.settled(2)), tree);
+            assert_eq!(work(together.settled(4)), [paid(6, pool(2))]);
+
+            // The frontier can also advance by two single settlements between observations.
+            let mut singles = a.clone();
+            singles.apply(Event::Selected { task: Task::Alone(0) });
+            assert_eq!(work(journaled(&singles).settled(2)), [paid(4, 1), paid(5, 1)]);
+            a.apply(Event::GivenUp { first: 0, last: 1 });
+            assert_eq!(work(journaled(&a).settled(2)), [paid(4, 1), paid(5, 1)]);
+
+            // Seeing only the first settle retires the crossing root and fold, even after restart.
+            assert_eq!(work(singles.settled(1)), [paid(4, 1)]);
+            let mut rest = journaled(&singles);
+            assert!(rest.of.keys().all(|t| t.first() >= 1));
+            assert_eq!(rest.of[&Task::Child(1)], who(1));
+            assert_eq!(work(rest.settled(2)), [paid(5, 1)]);
+            assert_eq!(work(rest.settled(4)), [paid(6, pool(2))]);
         }
     }
 
