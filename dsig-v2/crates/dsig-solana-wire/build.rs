@@ -118,6 +118,41 @@ fn coset_windows() -> [[u32; 80]; 20] {
     windows
 }
 
+/// A digest of what the programs on Solana and their clients are both made of: the lines of this crate and of the programs, without those that are comments or empty, by the files' names. It is
+/// FNV-1a and tells accidents apart, and nobody who wants two sources to look alike.
+fn sources() -> u128 {
+    // What a host alone has.
+    const HOST: [&str; 3] = ["prover", "prover.rs", "packets.rs"];
+    fn files(dir: &Path, all: &mut Vec<std::path::PathBuf>) {
+        let Ok(there) = fs::read_dir(dir) else { return };
+        for e in there.map(|e| e.expect("an entry of a directory").path()) {
+            let name = e.file_name().and_then(|n| n.to_str()).unwrap_or_default();
+            if HOST.contains(&name) || name.ends_with("tests.rs") {
+                continue;
+            }
+            if e.is_dir() { files(&e, all) } else if name.ends_with(".rs") { all.push(e) }
+        }
+    }
+    let mut h: u128 = 0x6c62272e07bb014262b821756295c58d;
+    for of in ["dsig-solana-wire", "dsig-solana-accounts", "dsig-solana-sbf", "solana-squared-sbf"] {
+        let dir = Path::new("..").join(of).join("src");
+        println!("cargo:rerun-if-changed={}", dir.display());
+        let mut all = vec![];
+        files(&dir, &mut all);
+        all.sort();
+        for f in all {
+            let text = fs::read_to_string(&f).expect("a source");
+            let lines = text.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with("//"));
+            for l in std::iter::once(f.to_str().expect("a name")).chain(lines) {
+                for b in l.bytes().chain([b'\n']) {
+                    h = (h ^ u128::from(b)).wrapping_mul(0x0000000001000000000000000000013B);
+                }
+            }
+        }
+    }
+    h
+}
+
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     let out_dir = env::var("OUT_DIR").expect("OUT_DIR set");
@@ -127,6 +162,8 @@ fn main() {
         out_path.join("coset_windows.rs"),
         format!("static COSET_WINDOWS: [[u32; 80]; 20] = {:?};", coset_windows()),
     ).expect("write coset_windows.rs");
+    let marked: Vec<u8> = b"SSQ/1 SOURCES OF".iter().copied().chain(sources().to_be_bytes()).collect();
+    fs::write(out_path.join("sources.rs"), format!("/// See [`sources_in`].\npub static SOURCES: [u8; 32] = {marked:?};\n")).expect("write sources.rs");
     let generator = find_primitive_t4_for_x3();
     let mut base_exp = [0u16; ORDER];
     let mut log16 = vec![0u16; 65536];

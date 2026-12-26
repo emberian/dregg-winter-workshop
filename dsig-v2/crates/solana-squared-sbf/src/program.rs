@@ -20,6 +20,8 @@ use pinocchio::{AccountView, Address, ProgramResult, error::ProgramError};
 
 pub fn process(id: &Address, accounts: &mut [AccountView], ix: &[u8]) -> ProgramResult {
     let (&op, data) = ix.split_first().ok_or(BAD)?;
+    // In the program because it is named here.
+    core::hint::black_box(&crate::SOURCES);
     match op {
         op::STAKER_BOND..=op::CERTIFY | op::STAKER_SHARE => staking::process(id, accounts, op, data),
         op::OPEN..=op::RUN_CLOSE | op::WIND_OUT..=op::ESCAPE_CONSENT | op::DEPOSIT_CLOSE | op::POST..=op::ESCAPE_BELOW | op::ESCAPE_UNMADE => bridge::process(id, accounts, op, data),

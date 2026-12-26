@@ -119,9 +119,34 @@ pub fn of(m: &NetworkManifest, named: Option<&Path>) -> Result<Cow<'static, [u8]
     Err(format!("the vault program that Lean writes has no instructions for {}: name solana_squared_sbf.so with --program or $SOLANA_SQUARED_SBF_SO", said(&lacks)))
 }
 
+/// What is wrong with the program `so` for this node, if it is known: it was built from other sources, so a batch may come whose kind it does not know, and then nothing settles any more.
+pub fn of_other_sources(so: &[u8]) -> Option<String> {
+    let own = &dsig_solana_wire::SOURCES[16..];
+    // Lean's says nothing of itself, and is compared whole.
+    if so.starts_with(LEAN) {
+        return None;
+    }
+    match dsig_solana_wire::sources_in(so) {
+        Some(s) if s == own => None,
+        Some(s) => Some(format!("is built from the sources {}, and this program from {}: the network stands at the first batch of a kind that has changed between them. Build both from one commit", hex::encode(s), hex::encode(own))),
+        None => Some("does not say from which sources it is built: it is of a commit before 26 December 2026, or somebody else's. The network stands at the first batch of a kind that it does not know".into()),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_program_of_other_sources_is_told_from_ones_own() {
+        let own = [&[7; 100][..], &dsig_solana_wire::SOURCES, &[9; 50]].concat();
+        assert_eq!(of_other_sources(&own), None);
+        assert_eq!(of_other_sources(&[LEAN, &[0; 64]].concat()), None, "an account has room for more than the program");
+        let mut other = own.clone();
+        other[120] ^= 1;
+        assert!(of_other_sources(&other).unwrap().contains("from one commit"));
+        assert!(of_other_sources(&own[..110]).unwrap().contains("does not say"));
+    }
     use crate::cli::{KeygenOptions, generate_cluster_configs};
 
     fn manifest(f: impl FnOnce(&mut KeygenOptions)) -> NetworkManifest {

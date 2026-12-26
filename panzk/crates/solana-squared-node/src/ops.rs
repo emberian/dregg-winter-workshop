@@ -562,6 +562,15 @@ fn on_l1(c: &RoleConfig, m: &NetworkManifest) -> Vec<(Found, String)> {
     if !s.roster.to_handoff().is_ok_and(|h| m.is_with(&h)) {
         out.push((Found::Bad, "the vault is with another committee than the manifest's".into()));
     }
+    let programs = m.program_id().map(|p| ("the vault's", p)).into_iter().chain(
+        m.genesis_pool.as_ref().filter(|p| p.shown_to_l1).and_then(|p| Some(("the proofs'", decode_hex_exact("exit_verifier_hex", &p.exit_verifier_hex).ok()?))),
+    );
+    for (whose, id) in programs {
+        match l1.program_bytes(&Pubkey::new_from_array(id)) {
+            Ok(so) => out.extend(crate::vault_program::of_other_sources(&so).map(|e| (Found::Odd, format!("{whose} program {} {e}", Pubkey::new_from_array(id))))),
+            Err(e) => out.push((Found::Bad, format!("{whose} program: {e}"))),
+        }
+    }
     if s.frozen {
         out.push((Found::Bad, "the vault is frozen: this network has ended".into()));
     } else if s.bonded == 0 {

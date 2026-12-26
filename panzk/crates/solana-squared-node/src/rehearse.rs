@@ -609,6 +609,13 @@ fn up(p: &Plan) -> Result<Net, String> {
     let made = steps.step("the network's keys", || generate_cluster_configs(&p.keygen(&net, &programs)?))?;
     steps.step("the vault's programs", || {
         let at = format!("{}/solana", p.root(chain));
+        for (named, what) in [(p.solana.vault.as_ref(), "vault"), (Some(&p.solana.verifier), "verifier")] {
+            let Some(f) = named else { continue };
+            let bytes = fs::read(f).map_err(|e| format!("{}: {e}", f.display()))?;
+            if let Some(e) = crate::vault_program::of_other_sources(&bytes) {
+                return Err(format!("{what} = {}: it {e}", f.display()));
+            }
+        }
         let so = net.join("vault.so");
         fs::write(&so, crate::vault_program::of(&made.manifest, p.solana.vault.as_deref())?).map_err(|e| format!("{}: {e}", so.display()))?;
         let check = net.join("verifier.so");

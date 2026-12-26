@@ -1178,6 +1178,15 @@ impl<R: L1Rpc> VaultClient<R> {
         Ok(self.rpc.accounts(std::slice::from_ref(key))?.pop().flatten())
     }
 
+    /// The bytes of the program at `id`, with whatever is behind them in its account. One that can be replaced names the account with them (the state `Program` of Solana's loader), where they are
+    /// behind 45 others.
+    pub(crate) fn program_bytes(&self, id: &Pubkey) -> Result<Vec<u8>, String> {
+        let a = self.account(id)?.filter(|a| a.executable).ok_or_else(|| format!("there is none at {id}"))?;
+        let Some(at) = a.data.strip_prefix(&2u32.to_le_bytes()).and_then(|at| <[u8; 32]>::try_from(at).ok()) else { return Ok(a.data) };
+        let held = self.account(&Pubkey::new_from_array(at))?.ok_or_else(|| format!("{id} is closed"))?;
+        Ok(held.data.get(45..).unwrap_or_default().to_vec())
+    }
+
     fn vault_data(&self) -> Result<Vec<u8>, String> {
         self.of_vault(self.account(&self.vault())?)
     }

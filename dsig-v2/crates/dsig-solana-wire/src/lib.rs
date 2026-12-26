@@ -38,3 +38,12 @@ pub mod wind_out;
 
 #[cfg(feature = "std")]
 pub mod packets;
+
+include!(concat!(env!("OUT_DIR"), "/sources.rs"));
+
+/// The digest of the sources that a program was built from, where its bytes have it: a mark of 16 bytes, and the digest. Both programs have [`SOURCES`] in them. A program and a client of the same
+/// sources know the same kinds of batch; of others nobody can say.
+pub fn sources_in(program: &[u8]) -> Option<&[u8]> {
+    let at = program.windows(16).position(|w| w == &SOURCES[..16])?;
+    program.get(at + 16..at + 32)
+}

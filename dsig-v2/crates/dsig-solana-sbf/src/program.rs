@@ -74,6 +74,8 @@ fn read_verified_stage(
 
 pub fn process(id: &Address, accounts: &mut [AccountView], ix: &[u8]) -> ProgramResult {
     let (&op, data) = ix.split_first().ok_or(BAD)?;
+    // In the program because it is named here.
+    core::hint::black_box(&dsig_solana_wire::SOURCES);
     match (op, accounts) {
         // OP_INIT_STAGE: [salt:32][statements_root:32][batch_count:u16][tier:u8][proof_len:u32][optional compact layout:u8]
         // accounts = [writer (signer), vk_pda (ro), stage_pda (mut), system_program]
