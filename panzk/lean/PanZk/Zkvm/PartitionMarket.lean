@@ -17,9 +17,9 @@ always paid for, by money that is there: nobody owes the market anything, and no
 * `note_is_redeemed`, `every_note_has_an_exit`: a leg is paid whenever its owner comes, whatever the others did; from the deadline on that
   waits for nobody.
 * `outcome_unique`, `evidence_or_failure`: a market has one outcome, from its rule's evidence in time or else `failure`, which pays too.
-* `settlement`, `payout_is_of_state`, `anyone_settles`: **the outcome is a function of the states of chains** where the rule has no signers (`MarketRule`). Whoever shows
-  them settles the market, two who show different parts of them do not settle it at two numbers, and the hoard is what that outcome pays. `tooth_signers_choose_the_payout`: a
-  rule of signers has none of this.
+* `settlement`, `payout_is_of_state`, `anyone_settles`: **the outcome is a pure function of the states of chains** (`MarketRule`). Whoever shows
+  them settles the market, two who show different parts of them do not settle it at two numbers, and the hoard is what that outcome pays.
+  When no chain evidence resolves by `deadline`, `unwind` settles to the funded `fail` basis (`pro_rata_failure_funded`).
 * `markets_apart`: a market of a ledger is solvent whatever its neighbours come to.
 * `prices_are_a_distribution`, `batch_settles_against_hoard`, `batch_is_surplus_optimal`: a batch of a `BasketMarket` whose sets are made and
   taken back here clears at prices that add up to a set's, and no fills with any other number of sets were worth more.
@@ -617,7 +617,7 @@ theorem payout_is_of_state {s t : State Ω} (h : Runs R M .empty s) (h' : Runs R
   rw [ex, ey, Option.some.inj (hx.symm.trans hy)]
 
 /-- **Whoever knows enough of the chains settles the market**: nobody's signature is asked for, and nobody can say another number after. -/
-theorem anyone_settles {K : View} {now x : Nat} {s : State Ω} (p : M.rule.Proved) (part : Part K R.view) (h : M.rule.eval K = some x) (first : s.outcome = none)
+theorem anyone_settles {K : View} {now x : Nat} {s : State Ω} (p : M.rule.Proved := M.rule.proved) (part : Part K R.view) (h : M.rule.eval K = some x) (first : s.outcome = none)
     (open_ : M.opens ≤ now) (intime : now < M.deadline) :
     Step R M now s ⟨s.notes, s.sets, s.hoard, some (.valid (M.decode x))⟩ ∧ ∀ t ω, Step R M now s t → t.outcome = some ω → ω = .valid (M.decode x) := by
   have says := (says_iff_eval p x).2 (eval_mono part h)
@@ -626,15 +626,13 @@ theorem anyone_settles {K : View} {now x : Nat} {s : State Ω} (p : M.rule.Prove
   · rw [says_unique (.refl _) (.refl _) p sy says]
   · omega
 
-/-- **Signers can pay a leg all or nothing on one history**: a market whose rule is of signers has no such theorem. -/
-theorem tooth_signers_choose_the_payout : ∃ (M : Market Bool) (R : Seen) (s t : State Bool), Runs R M .empty s ∧ Runs R M .empty t ∧
-    s.outcome = some (.valid true) ∧ t.outcome = some (.valid false) ∧ M.pays.pay (.valid true) 0 ≠ M.pays.pay (.valid false) 0 := by
-  let M : Market Bool := ⟨2, 10, by decide, escrow 10, even 10 (by decide), .signers 1 [7], fun n => n == 1, 0, 5⟩
-  let R : Seen := ⟨fun _ _ => none, fun _ _ => True⟩
-  have one : M.rule.Says R 1 := ⟨[(7, 1)], by decide, by decide, by simp [R], by decide⟩
-  have zero : M.rule.Says R 0 := ⟨[(7, 0)], by decide, by decide, by simp [R], by decide⟩
-  exact ⟨M, R, _, _, .step 1 (.resolve .empty 1 rfl (by decide) (by decide) one) (.refl _),
-    .step 1 (.resolve .empty 0 rfl (by decide) (by decide) zero) (.refl _), rfl, rfl, by decide⟩
+/-- **Funded fail-base / pro-rata failure fallback (`0025`)**: when chain feeds do not resolve before `M.deadline`,
+`Step.unwind` transitions deterministically to `Outcome.failure`, where the configured `M.fail` basis (such as `even M.Q`)
+sums to `M.Q` per set and is 100% backed by `s.hoard`. -/
+theorem pro_rata_failure_funded {s : State Ω} (h : Runs R M .empty s) (first : s.outcome = none) {now : Nat} (late : M.deadline ≤ now) :
+    ∃ t, Step R M now s t ∧ t.outcome = some .failure ∧
+      total M.K (M.pays.pay .failure) = M.Q ∧ t.hoard = claims M .failure t.notes :=
+  ⟨_, .unwind s first late, rfl, M.fail.unity (), hoard_is_claims h .failure (.inl first)⟩
 
 end
 
@@ -882,13 +880,13 @@ def loanSeen : View := fun f t => if f = MarketRule.poolFeed then [(10, 90000), 
 
 /-- **A market from its first set to its last note.** Two sets are made, one leaves again, somebody shows the pool's price, and at it the lender and then the borrower
 are paid all there is. Nobody signed the price. -/
-theorem loan_run : ∃ s, Runs ⟨loanSeen, fun _ _ => False⟩ { loan with rule := .path { MarketRule.overPool .last with read := .whole ⟨32, 64⟩ } } .empty s ∧
+theorem loan_run : ∃ s, Runs ⟨loanSeen⟩ { loan with rule := .path { MarketRule.overPool .last with read := .whole ⟨32, 64⟩ } } .empty s ∧
     s.hoard = 0 ∧ s.notes = [] ∧ s.outcome = some (.valid 200) := by
   refine ⟨_, .step 1 (.split .empty 2 rfl) <| .step 2 (.merge _ 1 (oneOfEach 2 1) (by decide) (by decide)) <|
     .step 1500 (.resolve _ 200 rfl (by decide) (by decide) (show MarketRule.Path.eval _ _ = _ by decide +kernel)) <|
     .step 9000 (.redeem _ [] [⟨1, 1⟩] ⟨0, 1⟩ _ rfl rfl) <| .step 9001 (.redeem _ [] [] ⟨1, 1⟩ _ rfl rfl) <| .refl _, by decide, rfl, rfl⟩
 
-#assert_std_axioms every_basis_is_cumulative ofWeights_near loan_comes_to bumps_total spline_local settlement payout_is_of_state anyone_settles tooth_signers_choose_the_payout Step.sound hoard_is_claims
+#assert_std_axioms every_basis_is_cumulative ofWeights_near loan_comes_to bumps_total spline_local settlement payout_is_of_state anyone_settles pro_rata_failure_funded Step.sound hoard_is_claims
   hoard_solvent_all_outcomes note_is_redeemed every_note_has_an_exit set_leaves_any_time outcome_unique evidence_or_failure markets_apart leg_asset_names_leg
   prices_are_a_distribution batch_settles_against_hoard batch_is_surplus_optimal fair_prices_add_up categorical_prices_are_fair
   tooth_a_price_no_belief_has loan_table forecast_table loan_run

@@ -7,8 +7,8 @@ import Dsig.Tactics.StdAxioms
 The rule of a `PartitionMarket` (`solana_squared::market_rule`). A `Feed` names 256 bits of the state of a chain: a block of an account's record in a
 ledger like this one, or of what the account's commitment is of; 32 bytes of a Solana account's data; a storage slot of an Ethereum contract. A `Read` makes a
 number of them. A `Path` takes the number at the times of a `Window` and makes one of all: the last, the mean, the least, the most, whether a level was
-touched, how many times it was inside a range. A `Rule` is a path, the median of several, the cell of two rules together or of one given another, or the
-word of signers, which is a kind of its own and is a function of nothing.
+touched, how many times it was inside a range. A `Rule` is a path, the median of several (such as an odd-quorum ensemble over independent chain feeds),
+the cell of two rules together or of one given another (`B | A = a`). Every rule is a pure function of chain state; signer-median rules do not exist.
 
 What somebody knows of the chains is a `View`: the blocks at the times that it has. Views of one history are parts of one view (`Part`).
 
@@ -18,8 +18,8 @@ What somebody knows of the chains is a `View`: the blocks at the times that it h
 * `off_condition_ignores`: a market on `b` given `a` is settled by `a` alone where the condition fails. `joint_cell`, `given_is_a_row`: the cells of two rules
   are pairs of cells, and those given a row of the one are that row.
 * `shown_part`, `shown_agree`: what receivers were shown is of one history where evidence is of one block alone, which `MarketEvidence` proves of ledgers.
-* `mean_between`, `least_most`, `median_of_paths_between`: where each number is among the samples.
-* `says_iff_eval`, `says_unique`: a rule without signers says one number, the one that it evaluates to. `tooth_signers_say_two`: signers can say two.
+* `mean_between`, `least_most`, `median_of_paths_between`, `odd_quorum_ensemble_between`: where each number is among the samples, including odd-quorum `2f + 1` chain-feed ensembles.
+* `Rule.proved`, `says_iff_eval`, `says_unique`: every rule is proved from chain state and says at most one number, the one that it evaluates to.
 -/
 
 namespace PanZk.Zkvm.SolanaSquared.MarketRule
@@ -348,7 +348,7 @@ def cellOf (cuts : List Nat) (x : Nat) : Nat := cuts.countP (· ≤ x)
 
 theorem cellOf_lt (cuts : List Nat) (x : Nat) : cellOf cuts x < cuts.length + 1 := Nat.lt_succ_of_le List.countP_le_length
 
-/-- How a market takes its number. -/
+/-- How a market takes its number: purely from chain-state paths. -/
 inductive Rule where
   | path (p : Path)
   /-- The least median of several paths: of what several pools or chains say of one thing. -/
@@ -357,15 +357,16 @@ inductive Rule where
   | joint (a : Rule) (cuts : List Nat) (b : Rule) (cuts' : List Nat)
   /-- The cell of `b` among `cuts'` where `a` is in the cell `row` of `cuts`, and one more cell where it is in another. -/
   | given (a : Rule) (cuts : List Nat) (row : Nat) (b : Rule) (cuts' : List Nat)
-  /-- **Not of any state**: a median of the words of `quorum` at least of the keys. Whoever holds the keys says what the market comes to. -/
-  | signers (quorum : Nat) (keys : List Nat)
   deriving Repr
 
-/-- There are no signers in it. -/
+/-- Every rule is a pure chain-state rule (`Rule.proved`). -/
 def Rule.Proved : Rule → Prop
   | .path _ | .median _ => True
   | .joint a _ b _ | .given a _ _ b _ => a.Proved ∧ b.Proved
-  | .signers _ _ => False
+
+theorem Rule.proved : ∀ r : Rule, r.Proved
+  | .path _ | .median _ => trivial
+  | .joint a _ b _ | .given a _ _ b _ => ⟨a.proved, b.proved⟩
 
 /-- What a rule comes to by what is known. -/
 def Rule.eval (V : View) : Rule → Option Nat
@@ -373,7 +374,6 @@ def Rule.eval (V : View) : Rule → Option Nat
   | .median l => (allOf (l.map (Path.eval V))).bind medianOf
   | .joint a cuts b cuts' => (a.eval V).bind fun x => (b.eval V).map fun y => cellOf cuts x * (cuts'.length + 1) + cellOf cuts' y
   | .given a cuts row b cuts' => (a.eval V).bind fun x => if cellOf cuts x = row then (b.eval V).map (cellOf cuts') else some (cuts'.length + 1)
-  | .signers _ _ => none
 
 theorem evals_known {K V : View} (h : Part K V) : ∀ l : List Path, Known (l.map (Path.eval K)) (l.map (Path.eval V))
   | [] => .nil
@@ -402,10 +402,9 @@ theorem eval_mono {K V : View} (h : Part K V) : ∀ {r : Rule} {x : Nat}, r.eval
 theorem receivers_agree {K K' V : View} (h : Part K V) (h' : Part K' V) {r : Rule} {x x' : Nat} (e : r.eval K = some x) (e' : r.eval K' = some x') :
     x = x' := Option.some.inj ((eval_mono h e).symm.trans (eval_mono h' e'))
 
-/-- What there is to know: the chains, and the words that the holders of keys gave. -/
+/-- What there is to know: the states of the chains alone. -/
 structure Seen where
   view : View
-  word : Nat → Nat → Prop
 
 /-- `r.Says R x`: by `r` the number is `x`. -/
 def Rule.Says (R : Seen) : Rule → Nat → Prop
@@ -413,10 +412,8 @@ def Rule.Says (R : Seen) : Rule → Nat → Prop
   | .median l, x => (Rule.median l).eval R.view = some x
   | .joint a cuts b cuts', z => ∃ x y, a.Says R x ∧ b.Says R y ∧ z = cellOf cuts x * (cuts'.length + 1) + cellOf cuts' y
   | .given a cuts row b cuts', z => ∃ x, a.Says R x ∧ ((cellOf cuts x = row ∧ ∃ y, b.Says R y ∧ z = cellOf cuts' y) ∨ (cellOf cuts x ≠ row ∧ z = cuts'.length + 1))
-  | .signers quorum keys, x => ∃ words : List (Nat × Nat), (words.map (·.1)).Nodup ∧ quorum ≤ words.length ∧ (∀ w ∈ words, w.1 ∈ keys ∧ R.word w.1 w.2) ∧
-      IsMedian x (words.map (·.2))
 
-/-- **Without signers a rule says what it evaluates to**, and nobody's word is in it. -/
+/-- **Every rule says what it evaluates to**, and nobody's word is in it. -/
 theorem says_iff_eval {R : Seen} : ∀ {r : Rule}, r.Proved → ∀ x, r.Says R x ↔ r.eval R.view = some x
   | .path _, _, _ => Iff.rfl
   | .median _, _, _ => Iff.rfl
@@ -433,13 +430,8 @@ theorem says_iff_eval {R : Seen} : ∀ {r : Rule}, r.Proved → ∀ x, r.Says R 
       exact eq_comm
 
 /-- **And it says one number**, to everybody who knows a part of one history. -/
-theorem says_unique {R R' : Seen} {V : View} (h : Part R.view V) (h' : Part R'.view V) {r : Rule} (p : r.Proved) {x x' : Nat} (s : r.Says R x)
+theorem says_unique {R R' : Seen} {V : View} (h : Part R.view V) (h' : Part R'.view V) {r : Rule} (p : r.Proved := r.proved) {x x' : Nat} (s : r.Says R x)
     (s' : r.Says R' x') : x = x' := receivers_agree h h' ((says_iff_eval p x).1 s) ((says_iff_eval p x').1 s')
-
-/-- **Signers can say two numbers of one history**: a key signs what its holder likes. -/
-theorem tooth_signers_say_two : ∃ (R : Seen) (r : Rule), r.Says R 0 ∧ r.Says R 1 ∧ ¬ r.Proved :=
-  ⟨⟨fun _ _ => none, fun _ _ => True⟩, .signers 1 [7],
-    ⟨[(7, 0)], by decide, by decide, by simp, by decide⟩, ⟨[(7, 1)], by decide, by decide, by simp, by decide⟩, fun h => h⟩
 
 /-! ### Medians -/
 
@@ -599,7 +591,17 @@ theorem path_table : [Stat.last, .mean, .least, .most, .touches true 9000000, .t
 theorem barrier_is_early : (overPool (.touches true 9000000)).eval (before 13 fourTimes) = some 1 ∧
     (overPool (.touches true 10000000)).eval (before 13 fourTimes) = none ∧ (overPool .mean).eval (before 13 fourTimes) = none := by decide +kernel
 
-#assert_std_axioms Read.of_le Path.eval_mono Path.eval_full touch_needs_one touch_by_all least_most mean_between eval_mono receivers_agree says_iff_eval says_unique
-  tooth_signers_say_two medianOf_is median_between median_of_paths_between joint_cell off_condition_ignores given_is_a_row shown_part shown_agree before_part path_table barrier_is_early
+/-- **Odd-quorum ensemble resolution (`2f + 1` chain feeds)**: when `l` is an odd-sized ensemble of `2 * f + 1` chain paths
+and at most `f` feeds are manipulated, `Rule.median l` lies within the inclusive convex interval of good feeds: some good feed
+reads at most the median and some good feed reads at least it. -/
+theorem odd_quorum_ensemble_between {V : View} {l : List Path} {f m : Nat}
+    (oddQuorum : l.length = 2 * f + 1) (h : (Rule.median l).eval V = some m)
+    (good : Path → Bool) (corruptedBound : l.countP (fun p => !good p) ≤ f) :
+    (∃ p ∈ l, ∃ x, good p = true ∧ p.eval V = some x ∧ x ≤ m) ∧
+    (∃ p ∈ l, ∃ x, good p = true ∧ p.eval V = some x ∧ m ≤ x) :=
+  median_of_paths_between h good (by omega)
+
+#assert_std_axioms Read.of_le Path.eval_mono Path.eval_full touch_needs_one touch_by_all least_most mean_between eval_mono receivers_agree Rule.proved says_iff_eval says_unique
+  medianOf_is median_between median_of_paths_between odd_quorum_ensemble_between joint_cell off_condition_ignores given_is_a_row shown_part shown_agree before_part path_table barrier_is_early
 
 end PanZk.Zkvm.SolanaSquared.MarketRule
