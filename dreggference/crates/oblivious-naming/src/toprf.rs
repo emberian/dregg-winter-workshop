@@ -11,6 +11,8 @@
 //! and new directory records. Old keys do not open v3 records. Provision
 //! only the issuer verification pin at each seat and keep its spent log.
 //! The private credential includes a signing seed. Never send it to a seat.
+//! Test keys only. The current evaluation scheme has an unresolved
+//! key confidentiality issue. Do not enable it on a public listener.
 //! A request is up to 14,830,443 bytes before transport framing.
 use crate::{
     clamp_digest50_open_domain, ct_eq_32, fresh_random_bytes, tshake32, tshake50, tshake_into, NamingError,
@@ -41,6 +43,9 @@ pub const TOPRF_MAX_SEATS: usize = 10;
 pub type Signed = [i64; TOPRF_RING_D];
 pub type Blocks = Box<[RingPoly256; 2 * TOPRF_RANK]>;
 pub(crate) const EXACT_BYTES: usize = request::BYTES;
+/// Isolated v3 test traffic, including the largest delegated ticket.
+/// Tag, epoch, six ciphertexts, challenge and fifteen response polynomials.
+pub const MAX_REQUEST_BYTES: usize = 16 + 22 * TOPRF_RING_D * 8 + EXACT_BYTES + BoundRateToken::MAX_BYTES;
 pub(crate) const VK_COMMIT_TAG: &[u8] = b"DRGTOPRF/VK-COMMIT/v3";
 const H_BOUND: i64 = (1 << 20) - 1;
 const SMUDGE_BOUND: i64 = 4096;
@@ -533,6 +538,21 @@ impl ToprfSeat {
         seats: &[u16],
         admission: &mut RateTokenAdmission,
     ) -> Result<ToprfSeatShare, ToprfError> {
+        self.evaluate_metered(p, req, seats, admission, |_| Ok(()))
+    }
+
+    /// After authenticating the exact bytes, durably charge the credential
+    /// before the expensive circuit check. A persistence failure must stop
+    /// service until the operator reopens the log. Invalid signed circuits
+    /// consume the allowance just like valid ones.
+    pub fn evaluate_metered(
+        &self,
+        p: &ToprfPublicParams,
+        req: &ToprfBlindRequest,
+        seats: &[u16],
+        admission: &mut RateTokenAdmission,
+        persist: impl FnOnce(&BoundRateToken) -> Result<(), ToprfError>,
+    ) -> Result<ToprfSeatShare, ToprfError> {
         let (quorum, weights) = p.canonical_quorum_weights(seats)?;
         if self.pin != p.toprf_key_commit || !weights.contains_key(&self.id) {
             return Err(ToprfError::InvalidQuorum("unprovisioned committee or seat"));
@@ -553,14 +573,12 @@ impl ToprfSeat {
         }
         let linear = proof_digest(&st, &req.proof);
         let digest = digest(&linear, &req.exact);
-        let mut next = admission.clone();
-        next.spend(&req.rate_token, self.id, quorum, digest)?;
+        admission.spend(&req.rate_token, self.id, quorum, digest)?;
+        persist(&req.rate_token)?;
         if !request::verify(p, &req.b, &linear, &req.exact) {
             return Err(bad);
         }
-        let share = self.answer(p, quorum, &req.b, &digest)?;
-        *admission = next;
-        Ok(share)
+        self.answer(p, quorum, &req.b, &digest)
     }
 
     fn answer(

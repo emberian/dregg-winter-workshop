@@ -5,13 +5,16 @@
 //! # Isolated test deployment
 //!
 //! Bind the wallet listener to loopback, set a nonempty role auth token
-//! and set `SSQ_EXPERIMENTAL_NAMES=loopback-test`. Use fresh test keys.
+//! and set `SSQ_NAMES_V2=enabled`. Use fresh test keys only. This does
+//! not enable the experimental TOPRF on an external interface.
 //! Keep the directory under the role WAL private. Provision one seat per
 //! process. The host supplies its own exclusively held scheduled-release
 //! seat to [`crate::net::spawn_daemon_with_release_seat`]. Preserve its WAL
 //! and checkpoint when restarting. A test blind seat needs `seat.bin`
 //! from `ToprfSeat::export_private`, `rate.json` decoded by [`PrivateSeat`]
-//! and a pre-created append-only `spent.bin` in `names-v2/`. Never reset
+//! and a pre-created append-only `spent.bin` in `names-v2/`. Put
+//! `ToprfPublicParams::to_bytes()` in `params.bin` and its 50-byte
+//! commitment in `committee.pin`. Never reset
 //! the ticket log under an existing issuer. Do not retain master seeds.
 //! Use fresh v3 credentials. Store the public issuer pin in rate.json.
 //! Each spent record is a u32 little-endian length and a bound v3 token.
@@ -31,7 +34,7 @@
 //!   verifier once, including on a rejected response. The verified reply
 //!   includes the sidecar. No request carries a record or blob digest.
 //! * GET `toprf` returns the public committee. POST a metered request to
-//!   `toprf/<toprfKeyCommit>` at each seat. All path digests are hex.
+//!   `toprf/<toprfKeyCommit>/<dirStateCommit>` at each seat. All path digests are hex.
 //! * GET `escrow/<tag>` for the lock JSON (including the encrypted
 //!   seed). GET `approval/<nullifier>` for the raw approval digest.
 //!   These lookups disclose their identifiers to the serving node.
@@ -93,6 +96,7 @@ fn snapshot(v: &Value) -> Result<Hash, String> {
 struct PrivateSeat {
     /// RateIssuer::issuer_pin(), the public verification key commitment.
     issuer: Hash,
+    /// Allowed seats. Each signed grant selects a threshold subset.
     quorum: Vec<u16>,
     #[serde(default)]
     paywords: Vec<(Hash, Hash, u64)>,
@@ -111,6 +115,7 @@ impl BlindSeat {
     /// Never replace a missing or damaged log with a fresh allowance.
     fn open(dir: &Path, params: ToprfPublicParams) -> Result<Self, String> {
         let cfg: PrivateSeat = serde_json::from_slice(&fs::read(dir.join("rate.json")).map_err(err)?).map_err(err)?;
+        if cfg.issuer == [0; 32] { return Err("empty ticket issuer pin".into()); }
         let mut private = fs::read(dir.join("seat.bin")).map_err(err)?;
         let seat = ToprfSeat::from_private(&params, &private);
         private.fill(0);
@@ -118,7 +123,11 @@ impl BlindSeat {
         params.canonical_quorum_weights(&cfg.quorum).map_err(err)?;
         if !cfg.quorum.contains(&seat.seat_id()) { return Err("seat outside configured quorum".into()); }
         let mut meter = RateTokenAdmission::new(params.epoch, cfg.issuer);
-        for (id, tip, n) in cfg.paywords { meter.enroll_payword_chain(id, tip, n); }
+        let mut ids = std::collections::BTreeSet::new();
+        for (id, tip, n) in cfg.paywords {
+            if n == 0 || !ids.insert(id) { return Err("invalid PayWord enrollment".into()); }
+            meter.enroll_payword_chain(id, tip, n);
+        }
         let mut spent = File::options().read(true).append(true).open(dir.join("spent.bin")).map_err(err)?;
         spent.try_lock().map_err(err)?;
         let mut size = [0; 4];
@@ -129,22 +138,31 @@ impl BlindSeat {
             let mut b = vec![0; len];
             spent.read_exact(&mut b).map_err(err)?;
             let token = BoundRateToken::from_bytes(&b).ok_or("invalid ticket log")?;
-            meter.restore(&token, seat.seat_id(), &cfg.quorum).map_err(err)?;
+            let seats = token.seats();
+            if seats.len() < usize::from(params.threshold) || seats.iter().any(|s| !cfg.quorum.contains(s)) {
+                return Err("ticket log has another seat set".into());
+            }
+            meter.restore(&token, seat.seat_id(), &seats).map_err(err)?;
         }
         Ok(Self { seat, params, quorum: cfg.quorum, meter, spent: Some(spent) })
     }
 
     fn evaluate(&mut self, b: &[u8]) -> Result<Vec<u8>, String> {
         let req = ToprfBlindRequest::from_bytes(b).ok_or("bad blind request")?;
-        let mut next = self.meter.clone();
-        let share = self.seat.evaluate_blind(&self.params, &req, &self.quorum, &mut next).map_err(err)?;
-        let token = req.rate_token.to_bytes();
-        let mut file = self.spent.take().ok_or("reopen the ticket log")?;
-        file.write_all(&u32::try_from(token.len()).map_err(err)?.to_le_bytes()).map_err(err)?;
-        file.write_all(&token).map_err(err)?;
-        file.sync_all().map_err(err)?;
-        self.spent = Some(file);
-        self.meter = next;
+        if self.spent.is_none() { return Err("reopen the ticket log".into()); }
+        let seats = req.rate_token.seats();
+        if seats.iter().any(|s| !self.quorum.contains(s)) { return Err("seat outside configured quorum".into()); }
+        let share = self.seat.evaluate_metered(&self.params, &req, &seats, &mut self.meter, |token| {
+            // A failed or partial write fences this responder until restart.
+            let failed = ToprfError::RateLimitRejected("ticket log unavailable");
+            let mut file = self.spent.take().ok_or_else(|| failed.clone())?;
+            let token = token.to_bytes();
+            let size = (token.len() as u32).to_le_bytes();
+            file.write_all(&size).and_then(|_| file.write_all(&token))
+                .and_then(|_| file.sync_all()).map_err(|_| failed)?;
+            self.spent = Some(file);
+            Ok(())
+        }).map_err(err)?;
         Ok(share.to_bytes())
     }
 }
@@ -177,6 +195,10 @@ impl Share {
 struct Complaint { key: String, share: Share }
 
 pub struct Local {
+    provision: Option<(Hash, [u8; 50])>,
+    // Serialize admission before collecting a proof body. Otherwise the
+    // transport can buffer a full frame for every connection to one seat.
+    pub(crate) evaluation: std::sync::Arc<tokio::sync::Semaphore>,
     dir: std::path::PathBuf,
     mirror: Mutex<Option<Mirror>>,
     blind: Mutex<Option<BlindSeat>>,
@@ -185,7 +207,33 @@ pub struct Local {
 
 impl Local {
     pub fn new(dir: &Path, seat: Option<SilentPreOnboardSeat>) -> Self {
-        Self { dir: dir.to_owned(), mirror: Mutex::default(), blind: Mutex::default(), release: Mutex::new(seat) }
+        Self { provision: None, evaluation: std::sync::Arc::new(tokio::sync::Semaphore::new(1)), dir: dir.to_owned(), mirror: Mutex::default(), blind: Mutex::default(), release: Mutex::new(seat) }
+    }
+
+    /// Verify the private subshares and replay the exclusively locked log
+    /// before starting the listener. The certified account must independently
+    /// name this same committee on every subsequent request.
+    pub(crate) fn provisioned(dir: &Path, scope: Hash, seat: Option<SilentPreOnboardSeat>) -> Result<Self, String> {
+        let pin: [u8; 50] = fs::read(dir.join("committee.pin")).map_err(err)?.try_into()
+            .map_err(|_| "wrong committee pin length")?;
+        let params = ToprfPublicParams::from_pinned_bytes(&fs::read(dir.join("params.bin")).map_err(err)?, &pin)
+            .ok_or("invalid provisioned committee")?;
+        if params.threshold < 2 { return Err("a provisioned directory needs multiple seats".into()); }
+        let blind = BlindSeat::open(dir, params)?;
+        let mut local = Self::new(dir, seat);
+        local.provision = Some((scope, pin));
+        local.blind = Mutex::new(Some(blind));
+        Ok(local)
+    }
+
+    /// GetNames reads a single certified view. Bind the descriptor, account
+    /// preimage and committee to the letters chain in that same view.
+    pub(crate) fn check_view(&self, view: &Value) -> Result<(), String> {
+        let Some((scope, pin)) = self.provision else { return Ok(()) };
+        if view["account"].is_null() { return Err("missing directory opening".into()); }
+        let pins = crate::names::v2::Pins::read(&view["v2"], &scope, &field(view, "letters_chain_hex")?)?;
+        if pins.committee != pin { return Err("another directory committee".into()); }
+        Ok(())
     }
 
     pub fn cached(&self, v: &Value) -> bool {
@@ -249,18 +297,39 @@ impl Local {
             let value = v["approvalDigests"][hex::encode(nf)].as_str().ok_or("no such approval")?;
             return Ok(bytes::<32>(value)?.to_vec());
         }
-        if path.starts_with("toprf") || path.starts_with("release/") || path.starts_with("blame/") {
+        if path.starts_with("release/") || path.starts_with("blame/") {
             let setup: Setup = serde_json::from_value(v["setup"].clone()).map_err(err)?;
-            if !path.starts_with("toprf") { return self.mode_e(v, &setup, path, body); }
-            let params = setup.committee()?.ok_or("no committee")?;
-            if params.toprf_key_commit != field(v, "toprfKeyCommit")? { return Err("uncommitted committee".into()); }
-            if path == "toprf" { return Ok(params.to_bytes()); }
+            return self.mode_e(v, &setup, path, body);
+        }
+        if path == "toprf" || path.starts_with("toprf/") {
+            let committee = field(v, "toprfKeyCommit")?;
+            if let Some((_, pin)) = self.provision {
+                if committee != pin { return Err("another TOPRF epoch".into()); }
+                if path == "toprf" {
+                    return Ok(lock(&self.blind).as_ref().ok_or("missing seat")?.params.to_bytes());
+                }
+            } else if path == "toprf" {
+                let setup: Setup = serde_json::from_value(v["setup"].clone()).map_err(err)?;
+                let params = setup.committee()?.ok_or("no committee")?;
+                if params.toprf_key_commit != committee { return Err("uncommitted committee".into()); }
+                return Ok(params.to_bytes());
+            }
             let pin = path.strip_prefix("toprf/").ok_or("missing commitment")?;
-            if bytes::<50>(pin)? != params.toprf_key_commit { return Err("wrong TOPRF commitment".into()); }
+            let pin = if self.provision.is_some() {
+                let (pin, state) = pin.split_once('/').ok_or("missing directory pin")?;
+                if bytes::<50>(state)? != field(v, "dirStateCommit")? { return Err("stale directory".into()); }
+                pin
+            } else { pin };
+            if bytes::<50>(pin)? != committee { return Err("wrong TOPRF commitment".into()); }
             let mut blind = lock(&self.blind);
-            if blind.is_none() { *blind = Some(BlindSeat::open(&self.dir, params.clone())?); }
-            let seat = blind.as_mut().unwrap();
-            if seat.params != params { return Err("another TOPRF epoch".into()); }
+            if blind.is_none() {
+                let setup: Setup = serde_json::from_value(v["setup"].clone()).map_err(err)?;
+                let params = setup.committee()?.ok_or("no committee")?;
+                if params.toprf_key_commit != committee { return Err("uncommitted committee".into()); }
+                *blind = Some(BlindSeat::open(&self.dir, params)?);
+            }
+            let seat = blind.as_mut().ok_or("missing seat")?;
+            if seat.params.toprf_key_commit != committee { return Err("another TOPRF epoch".into()); }
             return seat.evaluate(body);
         }
         let mut guard = lock(&self.mirror);

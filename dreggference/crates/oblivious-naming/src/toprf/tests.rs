@@ -11,13 +11,21 @@ fn rank_three_request_and_seat() {
     let ticket = issuer.issue(7, &quorum, [7; 32]).unwrap();
     let (req, state) = ToprfClient::blind_deterministic(p, b"GLOBAL", b"alice", ticket, &[3; 32]).unwrap();
     let mut wire = req.to_bytes();
-    assert!(wire.len() < 16 << 20);
+    assert_eq!(wire.len(), MAX_REQUEST_BYTES - 8 * 2420);
+    assert_eq!(req.rate_token.seats(), quorum);
     assert!(ToprfBlindRequest::from_bytes(&wire[..wire.len() - 1]).is_none());
     wire[7] = b'2';
     assert!(ToprfBlindRequest::from_bytes(&wire).is_none());
     wire[7] = b'3';
     let mut req = ToprfBlindRequest::from_bytes(&wire).unwrap();
     let seat = &setup.seats[0];
+    let mut fenced = RateTokenAdmission::new(7, issuer.issuer_pin());
+    let failure = ToprfError::RateLimitRejected("no durable log");
+    assert_eq!(
+        seat.evaluate_metered(p, &req, &quorum, &mut fenced, |_| Err(failure.clone())),
+        Err(failure)
+    );
+    assert!(fenced.restore(&req.rate_token, 0, &quorum).is_err());
     for scale in [1 << 20, 1 << 40] {
         let original = req.b[0].clone();
         req.b[0] = original.scale_signed(scale);
@@ -36,15 +44,16 @@ fn rank_three_request_and_seat() {
     req.proof.responses[0][0] = original;
 
     // A fresh valid delegation for a damaged circuit proof must still fail
-    // before evaluation, without burning the nullifier.
+    // before evaluation. The credential pays for the failed verification.
     req.exact[0] ^= 1;
     let altered = digest(&proof_digest(&statement(p, &req.b), &req.proof), &req.exact);
-    let other = issuer.issue(7, &quorum, [7; 32]).unwrap().bind(7, altered).unwrap();
+    let other = issuer.issue(7, &quorum, [8; 32]).unwrap().bind(7, altered).unwrap();
     let token = std::mem::replace(&mut req.rate_token, other);
     assert!(matches!(
         seat.evaluate_blind(p, &req, &quorum, &mut admission),
         Err(ToprfError::InvalidBlindRequest(_))
     ));
+    assert!(admission.restore(&req.rate_token, 0, &quorum).is_err());
     req.rate_token = token;
     req.exact[0] ^= 1;
     let mut shares = Vec::new();
@@ -224,5 +233,5 @@ fn valid_linear_proof_alone_does_not_authorize_evaluation() {
         setup.seats[0].evaluate_blind(p, &req, &[0], &mut admission),
         Err(ToprfError::InvalidBlindRequest("invalid request proof"))
     ));
-    admission.spend(&req.rate_token, 0, 1, hash).unwrap();
+    assert!(admission.spend(&req.rate_token, 0, 1, hash).is_err());
 }

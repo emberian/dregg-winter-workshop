@@ -124,7 +124,9 @@ pub struct Opening {
 }
 
 impl Opening {
-    pub(super) fn apply(&self, state: &mut State) -> Result<(), String> {
+    /// Reconstruct the state to sign from this opening and the original
+    /// wallet state. Check its commitment against the certified account.
+    pub fn apply(&self, state: &mut State) -> Result<(), String> {
         state.keys = self.devices.read()?;
         state.key_epoch = self.key_epoch;
         state.freeze_epoch = self.freeze_epoch;

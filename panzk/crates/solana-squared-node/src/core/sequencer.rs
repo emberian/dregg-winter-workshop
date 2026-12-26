@@ -128,6 +128,7 @@ fn desks(a: &MempoolAction) -> bool {
             | MempoolAction::ShieldedConsolidate { .. }
             | MempoolAction::Market { .. }
             | MempoolAction::Door { .. }
+            | MempoolAction::WalletAuthority { .. }
     )
 }
 

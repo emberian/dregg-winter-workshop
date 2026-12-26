@@ -1397,7 +1397,7 @@ impl Server {
         }
     }
 
-    async fn names_v2(&self, method: &Method, path: &str, body: Vec<u8>) -> Result<Reply, Reply> {
+    async fn names_v2(&self, method: &Method, path: &str, body: Vec<u8>, permit: Option<tokio::sync::OwnedSemaphorePermit>) -> Result<Reply, Reply> {
         let Some(local) = self.local_names.clone() else {
             return Err(refuse(StatusCode::NOT_FOUND, "experimental naming is disabled"));
         };
@@ -1405,16 +1405,19 @@ impl Server {
         if (post && method != Method::POST) || (!post && method != Method::GET) {
             return Err(refuse(StatusCode::METHOD_NOT_ALLOWED, "wrong directory method"));
         }
-        let limit = if path.starts_with("toprf/") { MAX_BODY } else { crate::names_desk::MOST_ASK };
-        if body.len() > limit {
-            return Err(refuse(StatusCode::PAYLOAD_TOO_LARGE, "oversized query"));
-        }
-        let mut value = self.directory(false).await?.0;
+        let full = matches!(path.split('/').next(), Some("release" | "blame" | "escrow" | "approval"));
+        let mirror = matches!(path.split('/').next(), Some("snapshot" | "tables" | "ask" | "query"));
+        let mut value = self.directory(full).await?.0;
+        if mirror && !local.cached(&value["v2"]) { value = self.directory(true).await?.0; }
+        local.check_view(&value).map_err(|e| refuse(StatusCode::CONFLICT, &e))?;
         if path.is_empty() { return Ok(answer(RpcResponse::Ok(value))); }
-        let full = matches!(path.split('/').next(), Some("toprf" | "release" | "blame" | "escrow" | "approval"));
-        if full || !local.cached(&value["v2"]) { value = self.directory(true).await?.0; }
         let path = path.to_owned();
-        let served = aside(move || local.serve(&value["v2"], &path, &body)).await?;
+        let served = aside(move || {
+            // A disconnected client must not release capacity while its
+            // blocking verification still holds a request and the seat log.
+            let _permit = permit;
+            local.serve(&value["v2"], &path, &body)
+        }).await?;
         served.map(octets).map_err(|e| refuse(StatusCode::BAD_REQUEST, &e))
     }
 
@@ -1562,7 +1565,7 @@ impl Server {
         }
     }
 
-    async fn route(&self, method: &Method, path: &str, q: Option<&str>, body: Vec<u8>) -> Reply {
+    async fn route(&self, method: &Method, path: &str, q: Option<&str>, body: Vec<u8>, permit: Option<tokio::sync::OwnedSemaphorePermit>) -> Reply {
         let bad = |e: String| refuse(StatusCode::BAD_REQUEST, &e);
         if path == "/names/v2" || path.starts_with("/names/v2/") {
             let sub = path.strip_prefix("/names/v2/").unwrap_or("");
@@ -1578,7 +1581,7 @@ impl Server {
                     })
                 }).await;
             }
-            return self.names_v2(method, sub, body).await.unwrap_or_else(|r| r);
+            return self.names_v2(method, sub, body, permit).await.unwrap_or_else(|r| r);
         }
         if path == "/layers" || path.starts_with("/layers/") {
             let Some(at) = &self.layers else { return refuse(StatusCode::NOT_FOUND, "nothing shows the layers of this network") };
@@ -1781,7 +1784,7 @@ impl Server {
                 Err(r) => r,
             };
         }
-        self.route(&method, path, q, r.body).await
+        self.route(&method, path, q, r.body, None).await
     }
 
     async fn serve(&self, mut req: Request<Incoming>) -> Reply {
@@ -1816,12 +1819,29 @@ impl Server {
         } else {
             None
         };
-        let most = if path == "/peer" || prover { MAX_PEER_BODY } else { MAX_BODY };
-        let too_large = || refuse(StatusCode::PAYLOAD_TOO_LARGE, &format!("a body of more than {} MiB", most >> 20));
+        let most = if path == "/peer" || prover {
+            MAX_PEER_BODY
+        } else if let Some(sub) = path.strip_prefix("/names/v2/") {
+            match sub.split('/').next() {
+                Some("submit") => oblivious_naming::MAX_TX_BYTES,
+                Some("toprf") if sub.starts_with("toprf/") => oblivious_naming::toprf::MAX_REQUEST_BYTES,
+                Some("ask" | "query") => crate::names_desk::MOST_ASK,
+                Some("release") => dsig_realcrypto::mldsa65::SIG_BYTES,
+                Some("blame") => 128 << 10,
+                _ => 0,
+            }
+        } else if path == "/names/v2" { 0 } else { MAX_BODY };
+        let too_large = || refuse(StatusCode::PAYLOAD_TOO_LARGE, &format!("a body of more than {most} bytes"));
         let length = req.headers().get(header::CONTENT_LENGTH).and_then(|v| v.to_str().ok()).and_then(|v| v.parse::<u64>().ok());
         if length.is_some_and(|n| n > most as u64) {
             return too_large();
         }
+        let admission = if path.starts_with("/names/v2/toprf/") {
+            match self.local_names.as_ref().and_then(|local| local.evaluation.clone().try_acquire_owned().ok()) {
+                Some(permit) => Some(permit),
+                None => return refuse(StatusCode::TOO_MANY_REQUESTS, "directory seat busy"),
+            }
+        } else { None };
         let (parts, body) = req.into_parts();
         let body = match tokio::time::timeout(BODY_TIMEOUT, Limited::new(body, most).collect()).await {
             Ok(Ok(b)) => b.to_bytes().to_vec(),
@@ -1835,7 +1855,7 @@ impl Server {
         match asker {
             Some(by) if parts.method == Method::GET => self.lease(by, parts.uri.query()).await,
             Some(by) => self.proved(by, &body).await,
-            None => self.route(&parts.method, &path, parts.uri.query(), body).await,
+            None => self.route(&parts.method, &path, parts.uri.query(), body, admission).await,
         }
     }
 }
@@ -1995,6 +2015,24 @@ pub async fn spawn_daemon_with_release_seat(
     cfg: RoleConfig, manifest: NetworkManifest,
     seat: Option<oblivious_naming::silent_preonboard::SilentPreOnboardSeat>,
 ) -> Result<Daemon, String> {
+    let enabled = std::env::var("SSQ_NAMES_V2").as_deref() == Ok("enabled");
+    start_daemon(cfg, manifest, seat, enabled).await
+}
+
+/// Explicit opt-in for an embedded responder. Enforces the same provisioning
+/// and loopback restrictions as SSQ_NAMES_V2=enabled without mutating the
+/// process environment shared with other daemons.
+pub async fn spawn_daemon_with_local_names(
+    cfg: RoleConfig, manifest: NetworkManifest,
+    seat: Option<oblivious_naming::silent_preonboard::SilentPreOnboardSeat>,
+) -> Result<Daemon, String> {
+    start_daemon(cfg, manifest, seat, true).await
+}
+
+async fn start_daemon(
+    cfg: RoleConfig, manifest: NetworkManifest,
+    seat: Option<oblivious_naming::silent_preonboard::SilentPreOnboardSeat>, enabled: bool,
+) -> Result<Daemon, String> {
     let role = cfg.role;
     // Before anybody can reach it: that this program makes the network's ledger, and the proofs that its vault takes.
     let name = crate::l1::execution_name(&manifest)?;
@@ -2015,13 +2053,13 @@ pub async fn spawn_daemon_with_release_seat(
     let heard = Mutex::<peers::Heard>::default();
     let listener = TcpListener::bind(&cfg.bind_addr).await.map_err(|e| format!("{}: {e}", cfg.bind_addr))?;
     let addr = listener.local_addr().map_err(|e| e.to_string())?;
-    let local_names = if std::env::var("SSQ_EXPERIMENTAL_NAMES").as_deref() == Ok("loopback-test") {
-        if !addr.ip().is_loopback() || cfg.auth_token.as_deref().is_none_or(str::is_empty) || cfg.outside {
+    let local_names = if enabled {
+        if !addr.ip().is_loopback() || cfg.auth_token.as_deref().is_none_or(|s| s.trim().is_empty()) || cfg.outside {
             return Err("experimental names require an authenticated loopback test node".into());
         }
         let dir = cfg.wal_dir.join("names-v2");
-        std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-        Some(Arc::new(crate::names_desk::v2::Local::new(&dir, seat)))
+        let scope = crate::names::Names::scope(&manifest.step_chain()?.instance());
+        Some(Arc::new(crate::names_desk::v2::Local::provisioned(&dir, scope, seat)?))
     } else {
         if seat.is_some() { return Err("release seat supplied to a disabled responder".into()); }
         None

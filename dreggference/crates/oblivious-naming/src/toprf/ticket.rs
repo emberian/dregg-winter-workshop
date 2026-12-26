@@ -169,6 +169,13 @@ impl RateToken {
 pub struct BoundRateToken(Vec<u8>);
 
 impl BoundRateToken {
+    /// Routing hint only. Admission verifies both the mask and the
+    /// signature specific to the receiving seat before accepting it.
+    pub fn seats(&self) -> Vec<u16> {
+        let mask = u16::from_le_bytes([self.0[13], self.0[14]]);
+        (0..TOPRF_MAX_SEATS as u16).filter(|i| mask & (1 << i) != 0).collect()
+    }
+
     pub const MAX_BYTES: usize = 15 + 2 * VK + 64 + (1 + TOPRF_MAX_SEATS) * SIG;
     pub fn to_bytes(&self) -> Vec<u8> {
         self.0.clone()
