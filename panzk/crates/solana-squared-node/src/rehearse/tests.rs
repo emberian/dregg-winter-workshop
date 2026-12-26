@@ -352,6 +352,31 @@ fn a_node_is_killed_amid_each_part_of_a_batch() {
     }
 }
 
+/// A plan with a liar in a place where it cannot lie, or with more of them than the protocol bears, would say of the network what is not so.
+#[test]
+fn liars_are_as_many_as_the_protocol_bears() {
+    let dir = tempfile::tempdir().unwrap();
+    let with = |nodes: &str| plan(dir.path(), &PLAN.replace("[solana]", &format!("[liars]\nprogram = \"liar\"\nnodes = {{ {nodes} }}\n\n[solana]")));
+    let l = with("committee-3 = \"silent\", sequencer = \"two-statements\"").unwrap().liars.unwrap();
+    assert!(l.program.is_absolute() && l.nodes.len() == 2);
+    for (nodes, why) in [
+        ("committee-2 = \"silent\", committee-3 = \"bends\"", "more than the protocol bears"),
+        ("committee-3 = \"two-statements\"", "a producer's"),
+        ("sequencer = \"silent\"", "a member's"),
+        ("committee-9 = \"silent\"", "runs on a machine"),
+        ("committee-3 = \"votes\"", "votes"),
+    ] {
+        let e = with(nodes).unwrap_err();
+        assert!(e.contains(why), "{nodes}: {e}");
+    }
+}
+
+/// What makes a node lie is in no build but one that says so.
+#[test]
+fn a_build_says_whether_its_nodes_can_lie() {
+    assert_eq!(crate::BUILD == crate::LIAR, cfg!(feature = "liars"));
+}
+
 /// The front is told who asks by the door alone: what a visitor writes there itself is taken out.
 #[test]
 fn a_door_says_whose_it_is() {

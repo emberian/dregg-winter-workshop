@@ -139,13 +139,31 @@ This makes the network, has it used, breaks it and takes it down, whatever happe
 
 `rehearse use`, with the same options, does all of this to a network that `up` made and leaves it there. A network that was ended is of no more use.
 
+## With members that lie
+
+A plan may have some of the nodes not follow the protocol, with the network's own keys:
+
+```toml
+[liars]
+program = "solana-squared-liar"
+nodes = { committee-4 = "silent", producer-4 = "two-statements" }
+```
+
+| Lie | Whose | |
+|---|---|---|
+| `silent` | a member's | It votes, and gives nothing after that: no share, no key of anything sealed, no signature of a header |
+| `bends` | a member's | It signs shares and keys that are wrong |
+| `two-statements` | a producer's | It signs another statement for each number, and sends that one to half of the others. In the end its stake has to be gone from L1, and nobody else's |
+
+`program` is this one built with the feature `liars` (`cargo build --release -p solana-squared-node --features liars`). No release has the feature, and a build that has it says so in place of its commit; `rehearse` takes no other for a liar's, and everybody else runs the program that you give the command to. More lying members than the network bears are refused. Where that many lie the network needs everybody else, so give such a run `--calm`: a fault that takes an honest member away stops it, and rightly.
+
 ## Results
 
 `<out>/results/<time>/` stays after `down`, with a directory `use-<n>` in it for each time that the network was used:
 
 | File | |
 |---|---|
-| `result.json` | The build, the kind of network, the seed, batches, people and in which batch each step of each of them was, each fault and how long until the node was ready, when a whole machine did not answer, the end, and all that went wrong |
+| `result.json` | The build, the kind of network, who lied and what that cost them, the seed, batches, people and in which batch each step of each of them was, each fault and how long until the node was ready, when a whole machine did not answer, the end, and all that went wrong |
 | `steps.jsonl` | What the machines were like before, and how long each step took |
 | `faults.json`, `watch.json`, `watch.control` | What was to be broken, what the checker found, and what it was told |
 | `logs-<machine>.tar.gz`, `rollout-<machine>.log`, `people/` | The logs, at most 20 MB of each process |

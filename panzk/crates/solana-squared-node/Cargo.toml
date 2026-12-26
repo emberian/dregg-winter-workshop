@@ -109,3 +109,5 @@ vulkan = ["panzk-zkvm/vulkan", "dsig-slab/vulkan"]
 # Settling by a last proof (`l1::last_proof`), whose circuit the vault's key names: of a room's whole circuit it says that the batch's proof is good, of another's nothing.
 # Its vault program is built with the same feature, and the one that is deployed is not.
 last-proof = ["dep:dsig-lastproof"]
+# A node that lies, for a rehearsal with one (`liar`). No release is built with it, and a build that is says so in its version.
+liars = []

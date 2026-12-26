@@ -171,6 +171,9 @@ pub struct Plan {
     /// The built web app that the front serves.
     #[serde(default)]
     pub page: Option<PathBuf>,
+    /// Members and producers that do not follow the protocol.
+    #[serde(default)]
+    pub liars: Option<Liars>,
     pub solana: Solana,
     #[serde(rename = "machine")]
     pub machines: Vec<Machine>,
@@ -188,6 +191,19 @@ fn first_epoch() -> u64 {
 fn max_seqs() -> u64 {
     1_024
 }
+
+/// Who lies, with a program of its own: everybody else runs the program that this command is.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Liars {
+    /// `solana-squared` built with the feature `liars`, which no release has.
+    pub program: PathBuf,
+    /// The lie of each: `silent` or `bends` of a member, `two-statements` of a producer.
+    pub nodes: BTreeMap<String, String>,
+}
+
+/// The lie by which a staker loses its stake.
+pub(crate) const TWICE: &str = "two-statements";
 
 /// The validator, and the programs that are deployed to it. Without `tools` it is `l1-server`, the embedded L1 of a localnet, whose slots pass when they are told to.
 #[derive(Clone, Debug, Deserialize)]
@@ -281,6 +297,9 @@ impl Plan {
         p.out = Some(beside.join(p.out.as_deref().unwrap_or(Path::new(&p.name))));
         at(&mut p.solana.verifier);
         [&mut p.page, &mut p.solana.vault, &mut p.solana.features_off].into_iter().flatten().for_each(at);
+        if let Some(l) = &mut p.liars {
+            at(&mut l.program);
+        }
         for m in &mut p.machines {
             m.dir = m.dir.trim_end_matches('/').into();
             m.runs = m.runs.iter().map(|w| names(w)).collect::<Result<Vec<_>, _>>()?.concat();
@@ -339,6 +358,22 @@ impl Plan {
             }
             if r.strip_prefix(FOLLOWER).is_some_and(|i| i.parse::<u16>().ok().is_none_or(|i| i >= MOST_FOLLOWERS)) {
                 return Err(format!("{r}: followers are numbered from 0, and there are at most {MOST_FOLLOWERS}"));
+            }
+        }
+        if let Some(l) = &self.liars {
+            for (node, lie) in &l.nodes {
+                let can = match lie.as_str() {
+                    "silent" | "bends" => node.starts_with("committee-"),
+                    TWICE => node == "sequencer" || node.starts_with("producer-"),
+                    _ => false,
+                };
+                if !can || self.on(node).is_none() {
+                    return Err(format!("liars: {node} = {lie:?}: `silent` and `bends` are a member's, `{TWICE}` a producer's, and the node runs on a machine"));
+                }
+            }
+            let (members, wrong) = (self.of("committee-"), l.nodes.keys().filter(|n| n.starts_with("committee-")).count() as u32);
+            if wrong > self.fault_bound.unwrap_or(members.saturating_sub(1) / 3) {
+                return Err(format!("liars: {wrong} members of {members} are more than the protocol bears"));
             }
         }
         if (self.kind == Kind::Samasika) == self.producers.is_empty() {
@@ -744,25 +779,41 @@ fn up(p: &Plan) -> Result<Net, String> {
     })?;
 
     // The script takes one node after another so that a committee that runs keeps its quorum. This one does not run yet, and no machine waits for the other's.
+    if let Some(l) = &p.liars {
+        let o = Command::new(&l.program).arg("--version").output().map_err(|e| format!("{}: {e}", l.program.display()))?;
+        if !String::from_utf8_lossy(&o.stdout).contains(crate::LIAR) {
+            return Err(format!("{}: it is not built with the feature `liars`, and would follow the protocol", l.program.display()));
+        }
+        // A node's environment is read from this file when it starts, whichever way it is started.
+        for (node, lie) in &l.nodes {
+            let m = p.on(node).ok_or("a liar that is on no machine")?;
+            m.sh(&format!("umask 077; mkdir -p '{0}/{node}/etc'; echo 'SSQ_LIES={lie}' > '{0}/{node}/etc/node.env'", p.root(m)))?;
+        }
+    }
+    let lies = |n: &str| p.liars.as_ref().is_some_and(|l| l.nodes.contains_key(n));
     steps.step("the nodes, on every machine at once", || {
         whole(each(p, |m| {
-            let own: Vec<&str> = nodes.iter().map(|n| n.unit_name.as_str()).filter(|n| m.runs.iter().any(|r| r == n)).collect();
+          for (program, liars) in [(Some(&me), false), (p.liars.as_ref().map(|l| &l.program), true)] {
+            let Some(program) = program else { continue };
+            let own: Vec<&str> = nodes.iter().map(|n| n.unit_name.as_str()).filter(|n| m.runs.iter().any(|r| r == n) && lies(n) == liars).collect();
             if own.is_empty() {
-                return Ok(());
+                continue;
             }
-            let log = steps.dir.join(format!("rollout-{}.log", m.name));
+            let log = steps.dir.join(format!("rollout-{}{}.log", m.name, if liars { "-liars" } else { "" }));
             let to = fs::File::create(&log).map_err(|e| format!("{}: {e}", log.display()))?;
             let too = to.try_clone().map_err(|e| e.to_string())?;
             let mut c = Command::new("bash");
-            c.arg(rollout.join("rollout.sh")).args(own).env("KEYS_DIR", &made.keys_dir).env("BINARY", &me).stdin(Stdio::null()).stdout(to).stderr(too);
+            c.arg(rollout.join("rollout.sh")).args(own).env("KEYS_DIR", &made.keys_dir).env("BINARY", program).stdin(Stdio::null()).stdout(to).stderr(too);
             // What this command was given for its own requests is not the nodes'.
             c.env_remove(crate::l1::RPC_URL).env_remove(crate::l1::PROVIDER_KEY_FILE);
             if c.status().map_err(|e| format!("rollout.sh: {e}"))?.success() {
-                return Ok(());
+                continue;
             }
             let text = fs::read_to_string(&log).unwrap_or_default();
             let lines: Vec<&str> = text.lines().collect();
-            Err(format!("{}\n({})", lines[lines.len().saturating_sub(20)..].join("\n"), log.display()))
+            return Err(format!("{}\n({})", lines[lines.len().saturating_sub(20)..].join("\n"), log.display()));
+          }
+          Ok(())
         }))
     })?;
     if p.machines.iter().flat_map(|m| &m.runs).any(|r| beside_them(r)) {

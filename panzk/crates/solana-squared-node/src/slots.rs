@@ -444,6 +444,8 @@ impl Given {
 
     /// The member's answer for the locked batch `b`, signed.
     pub fn sign(key: &SigningKey, b: &BlindBatch, member: u32, release: Option<Vec<u8>>, slot_keys: Option<Vec<u8>>, opens: Option<Vec<u8>>) -> Self {
+        #[cfg(feature = "liars")]
+        let [release, slot_keys, opens] = [release, slot_keys, opens].map(|g| crate::liar::bent(crate::liar::of_this_process(), g));
         let signature = key.sign(&Self::message(b, member, release.as_deref(), slot_keys.as_deref(), opens.as_deref())).to_bytes();
         Given { member, release, slot_keys, opens, signature }
     }

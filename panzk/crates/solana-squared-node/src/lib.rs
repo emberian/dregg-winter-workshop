@@ -80,6 +80,8 @@ pub mod peers;
 pub mod prove;
 pub mod prover_market;
 pub mod purse;
+#[cfg(feature = "liars")]
+pub mod liar;
 pub mod rehearse;
 pub mod seats;
 pub mod slots;
@@ -93,7 +95,10 @@ pub mod watch;
 pub mod wire;
 
 /// Of which commit this program is, as whoever built it said (`SSQ_COMMIT`).
-pub const BUILD: &str = match option_env!("SSQ_COMMIT") {
-    Some(commit) => commit,
-    None => "a build that names no commit",
+pub const BUILD: &str = match (option_env!("SSQ_COMMIT"), cfg!(feature = "liars")) {
+    (_, true) => LIAR,
+    (Some(commit), _) => commit,
+    (None, _) => "a build that names no commit",
 };
+/// What a build says of itself whose node can lie. No commit is beside it, so nobody takes it for that commit's.
+pub(crate) const LIAR: &str = "a build with the feature `liars`, for rehearsals alone";

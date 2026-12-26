@@ -254,6 +254,30 @@ impl Running<'_> {
         Err(format!("nobody was met in the middle of a batch that L1 had not settled: {tries:?}"))
     }
 
+    /// The stakes that L1 has, by their keys, without those that are convicted.
+    fn stakes(&self) -> Result<BTreeMap<[u8; 32], u64>, String> {
+        use crate::l1::L1Adapter as _;
+        let l1 = crate::l1::SolanaRpcL1Client::from_manifest(&crate::config::NetworkManifest::load(&self.net.manifest)?, None, None)?;
+        Ok(l1.observe_vault()?.stakers.into_iter().map(|s| (s.key, s.bonded)).collect())
+    }
+
+    /// Whoever signed two statements of one number has lost its stake, and nobody else has lost any: what the liars had `before`, if there are such.
+    fn liars_lost(&self, before: &BTreeMap<[u8; 32], u64>) -> Result<Value, String> {
+        let twice = self.p.liars.iter().flat_map(|l| &l.nodes).filter(|(_, lie)| *lie == TWICE).map(|(node, _)| {
+            let name = if node == "sequencer" { "operator".into() } else { node.clone() };
+            Ok(crate::config::load_ed25519_signing_key(self.p.out().join(format!("net/keys/{name}.key")))?.verifying_key().to_bytes())
+        }).collect::<Result<BTreeSet<_>, String>>()?;
+        if twice.is_empty() {
+            return Ok(Value::Null);
+        }
+        let (mut honest, now) = (before.clone(), self.stakes()?);
+        let had: Vec<u64> = twice.iter().map(|k| honest.remove(k).ok_or("a liar without a stake at the beginning")).collect::<Result<_, _>>()?;
+        if now != honest {
+            return Err(format!("the stakes on L1 are not those of the honest alone. Before: {before:?}. Now: {now:?}. Who signed twice: {twice:?}"));
+        }
+        Ok(json!({ "signed_twice": twice.len(), "lost": had }))
+    }
+
     /// Do it, and undo it: what there is to say of it.
     fn breaks(&self, f: &Fault) -> Result<Value, String> {
         let begun = self.settled().ok();
@@ -525,6 +549,10 @@ fn used(p: &Plan, a: &RunArgs, seed: u64, net: Net) -> Result<(), String> {
             Ok(path)
         }).collect::<Result<Vec<_>, String>>()
     })?;
+    let stakes = if p.liars.is_some() { r.stakes()? } else { BTreeMap::new() };
+    if p.liars.iter().flat_map(|l| l.nodes.values()).any(|l| l == TWICE) {
+        r.tell("expect conviction")?;
+    }
     let (first, done, been) = (r.settled()?, AtomicBool::new(false), Mutex::new(Been::default()));
     let (mut happened, mut away) = (vec![], vec![]);
     let went: Result<(), String> = steps.step(&format!("{} minutes of use, {} people at a time, seed {seed}", a.minutes, a.people), || {
@@ -570,6 +598,7 @@ fn used(p: &Plan, a: &RunArgs, seed: u64, net: Net) -> Result<(), String> {
     });
     went?;
     let last = r.settled();
+    let liars = r.liars_lost(&stakes).map_err(|e| r.fails(e)).ok();
     let end = if a.to_the_end { steps.step("the end of the network", || r.ends(&people)).map_err(|e| r.fails(e)).ok() } else { None };
     let (_, stopped) = (r.tell("stop"), watcher.verdict());
     if let Err(e) = stopped {
@@ -584,6 +613,7 @@ fn used(p: &Plan, a: &RunArgs, seed: u64, net: Net) -> Result<(), String> {
         "build": crate::BUILD, "plan": p.name, "seed": seed, "minutes": a.minutes, "batches": batches,
         "people": { "good": b.good.len(), "failed": b.failed, "median_s": took.get(took.len() / 2).map(|t| t.round()), "longest_s": took.last().map(|t| t.round()), "each": b.each },
         "kind": p.kind, "settled_by": p.settled_by, "producers": p.producers, "private_orders": !a.no_private_orders,
+        "liars": p.liars.as_ref().map(|l| &l.nodes), "liars_lost": liars,
         "faults": happened, "machines_away": away, "end": end, "wrong": wrong,
     });
     fs::write(steps.dir.join("result.json"), serde_json::to_string_pretty(&summary).map_err(|e| e.to_string())? + "\n").map_err(|e| e.to_string())?;

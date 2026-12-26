@@ -121,6 +121,9 @@ enum CoreCmd {
 /// What [`NodeEffect`]s are carried out with. Proofs wait for local storage.
 struct Effects {
     role: RoleKind,
+    /// The key that this node's stake signs with.
+    #[cfg(feature = "liars")]
+    stakes_key: Option<SigningKey>,
     me: PeerId,
     committee: Vec<u32>,
     producers: u32,
@@ -195,6 +198,14 @@ impl Effects {
     }
 
     fn send(&self, to: PeerId, msg: WireMsg) {
+        #[cfg(feature = "liars")]
+        if let Some(other) = crate::liar::second(crate::liar::of_this_process(), self.stakes_key.as_ref(), to, &msg) {
+            self.queue(to, other);
+        }
+        self.queue(to, msg);
+    }
+
+    fn queue(&self, to: PeerId, msg: WireMsg) {
         match self.outboxes.get(&to) {
             Some(q) => {
                 if q.tx.try_send((Instant::now(), msg)).is_err() {
@@ -210,6 +221,8 @@ impl Effects {
         let mut answers = Vec::new();
         for e in effects {
             match e {
+                #[cfg(feature = "liars")]
+                NodeEffect::Send { msg, .. } if crate::liar::keeps(crate::liar::of_this_process(), &msg) => {}
                 NodeEffect::Send { to, msg } => {
                     let of = part_of(&msg);
                     if Some(to) == asker { answers.push(msg) } else { self.send(to, msg) }
@@ -2279,6 +2292,8 @@ async fn start_daemon(
         let members = core_manifest.members.iter().map(|m| m.index);
         let mut fx = Effects {
             role,
+            #[cfg(feature = "liars")]
+            stakes_key: core_cfg.secret_key_file.as_ref().and_then(|p| crate::config::load_ed25519_signing_key(p).ok()),
             me,
             committee: if core_cfg.outside { members.filter(|i| PeerId::Committee(*i) != me).take(1).collect() } else { members.collect() },
             seats: Seated { first: outboxes.clone(), at: HashMap::new(), known: core_known, opens: Opens { http: to_strangers, ..opens }, local, rt },
