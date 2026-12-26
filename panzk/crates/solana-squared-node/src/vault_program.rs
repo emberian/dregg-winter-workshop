@@ -20,8 +20,27 @@ pub const DECIDER_SO_ENV: &str = "SOLANA_SQUARED_DECIDER_SO";
 pub const LAST_PROOF_SO_ENV: &str = "SOLANA_SQUARED_LAST_PROOF_SO";
 pub const VAULT_OPS: [u8; 7] = v::VAULT_NODE_OPCODES;
 pub const STAKE_OPS: [u8; 4] = v::STAKE_OPCODES;
-/// What is sent to the program that has the accounts of other programs while they are in the ledger: a proof vault has no instruction for them.
-pub const CROSSING_OPS: [u8; 9] = [x::TAKE, x::SEAL, x::LAND, x::BACK, x::ESCAPE, x::RECLAIM, x::MOVER, x::SEND_TOKEN, x::FETCH_TOKEN];
+/// The instructions of the program that has the accounts of other programs while they are in a proof vault's ledger (`crossing.so`): the vault has none for them.
+pub const CROSSING_OPS: [u8; 10] = x::BESIDE;
+
+/// What the users of a proof network whose programs' accounts cross send to its crossing program, by what it is for.
+pub fn crossing_asks(m: &NetworkManifest) -> Vec<(&'static str, Vec<u8>)> {
+    if !crosses(m) || !matches!(m.execution, L1ExecutionKind::L1ZkProof { .. }) {
+        return vec![];
+    }
+    vec![
+        ("accounts of programs that cross", vec![x::MOVER, x::OPEN, x::TAKE, x::SEAL, x::SEND, x::LAND, x::FILL, x::BACK, x::ESCAPE, x::RECLAIM]),
+        ("token accounts that cross", vec![x::SEND_TOKEN, x::FETCH_TOKEN]),
+    ]
+}
+
+/// What of it the crossing program has not.
+pub fn crossing_lacks(m: &NetworkManifest) -> Vec<(&'static str, Vec<u8>)> {
+    let mut l = crossing_asks(m);
+    l.iter_mut().for_each(|(_, ops)| ops.retain(|o| !CROSSING_OPS.contains(o)));
+    l.retain(|(_, ops)| !ops.is_empty());
+    l
+}
 
 fn artifact(file: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../dsig-v2/crates/crossing-counter-sbf/artifacts").join(file)
@@ -172,7 +191,9 @@ pub fn lacks(m: &NetworkManifest) -> Vec<(&'static str, Vec<u8>)> {
 pub fn note(m: &NetworkManifest) -> Option<String> {
     let lacks = lacks(m);
     if lacks.is_empty() {
-        return None;
+        // The vault is enough. What the program beside it cannot do yet is said, and the network starts without it.
+        let beside = crossing_lacks(m);
+        return (!beside.is_empty()).then(|| format!("the crossing program, crossing.so, has no instructions for {}: on this network they stay on Solana", said(&beside)));
     }
     // A proof network has no other vault program to turn to: what it lacks is the program beside the vault.
     if matches!(m.execution, L1ExecutionKind::L1ZkProof { .. }) {
@@ -316,7 +337,7 @@ mod tests {
         for m in [&proofs_small_with_spl, &seats_with_spl] {
             assert!(crosses(m) && m.custody.is_none());
             let asked: Vec<u8> = asks(m).into_iter().flat_map(|(_, ops)| ops).collect();
-            assert!(CROSSING_OPS.iter().all(|op| asked.contains(op)), "{asked:?}");
+            assert!([x::MOVER, x::TAKE, x::SEAL, x::LAND, x::BACK, x::ESCAPE, x::RECLAIM, x::SEND_TOKEN, x::FETCH_TOKEN].iter().all(|op| asked.contains(op)), "{asked:?}");
             let said = note(m).unwrap();
             assert!(said.contains("names no crossing program") && said.contains("(76, 70, 71, 72, 73, 74, 75)") && !said.contains("solana_squared_sbf"), "{said}");
             assert!(of(m, None).unwrap_err().contains("names no crossing program"));
@@ -325,7 +346,13 @@ mod tests {
             let custody = crate::l1::clean::Programs { stake: [1; 32], decider: [2; 32], batch_circuit: [3; 32], escape_circuit: [4; 32], epoch_key_hash: [5; 32], force_window: 1, crossing: Some([6; 32]) };
             let beside = NetworkManifest { custody: Some(custody.clone()), ..m.clone() };
             assert_eq!(asks(&beside), [("proof-settled vault", VAULT_OPS.to_vec())]);
-            assert!(note(&beside).is_none());
+            // The program beside it takes the accounts of programs, and says that it takes no token account yet.
+            assert!(lacks(&beside).is_empty());
+            assert_eq!(crossing_lacks(&beside), [("token accounts that cross", vec![x::SEND_TOKEN, x::FETCH_TOKEN])]);
+            let said = note(&beside).unwrap();
+            assert!(said.contains("crossing.so") && said.contains("token accounts that cross (77, 78)"), "{said}");
+            let sent: Vec<u8> = crossing_asks(&beside).into_iter().flat_map(|(_, ops)| ops).collect();
+            assert!(CROSSING_OPS.iter().all(|op| sent.contains(op)), "{sent:?}");
             assert!(matches!(of(&beside, None), Ok(Cow::Borrowed(bytes)) if bytes == LEAN));
             assert_eq!(crossing_id(&beside), Ok(Some([6; 32])));
             // Custody that names none is the same refusal.
