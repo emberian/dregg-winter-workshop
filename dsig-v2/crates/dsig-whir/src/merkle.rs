@@ -19,7 +19,7 @@ use std::fmt::Debug;
 pub use dsig_field::keccak::{DIGEST_BYTES, Digest};
 pub use dsig_field::merkle::{MerkleTree, hash_leaves, root_from_opening};
 
-use dsig_field::keccak::{DOMAIN_LEAF, Sponge, keccak256};
+use dsig_field::keccak::{DOMAIN_LEAF, RATE, Sponge, keccak256, keccak256_padded_batch};
 use dsig_field::merkle::{hash_field_leaf, octopus_open, octopus_root_from_opening};
 use dsig_field::{Ext5, Fp, par};
 
@@ -187,6 +187,30 @@ pub fn keccak_node(left: &Digest32, right: &Digest32) -> Digest32 {
     keccak256(&buf)
 }
 
+/// Each parent hashes one 64-byte message with legacy Keccak padding.
+/// The last few levels can have fewer parents than a vector batch.
+fn keccak_parents(children: &[Digest32], parents: &mut [Digest32]) {
+    debug_assert_eq!(children.len(), 2 * parents.len());
+    let mut blocks = [[0u8; RATE]; 8];
+    for (pairs, dst) in children.chunks(16).zip(parents.chunks_mut(8)) {
+        if dst.len() == 1 {
+            dst[0] = keccak_node(&pairs[0], &pairs[1]);
+            continue;
+        }
+        for (block, pair) in blocks.iter_mut().zip(pairs.chunks_exact(2)) {
+            block[..64].copy_from_slice(pair.as_flattened());
+            block[64] = 1;
+            block[RATE - 1] = 0x80;
+        }
+        let hashes = keccak256_padded_batch(blocks[..dst.len()].as_flattened(), RATE);
+        for (digest, words) in dst.iter_mut().zip(hashes) {
+            for (bytes, word) in digest.as_chunks_mut::<8>().0.iter_mut().zip(words) {
+                *bytes = word.to_le_bytes();
+            }
+        }
+    }
+}
+
 /// Heap-ordered Keccak-256 Merkle tree (`nodes[1]` the root, children of `i` at `2i, 2i + 1`),
 /// opened with the same level-by-level, left-to-right sibling order as [`MerkleTree::open`].
 #[derive(Clone)]
@@ -205,10 +229,7 @@ impl KeccakTree {
             let (upper, lower) = nodes.split_at_mut(width);
             let children = &lower[..width];
             par::for_each_chunk_mut(&mut upper[half..width], 512, |off, chunk| {
-                for (k, parent) in chunk.iter_mut().enumerate() {
-                    let j = off + k;
-                    *parent = keccak_node(&children[2 * j], &children[2 * j + 1]);
-                }
+                keccak_parents(&children[2 * off..2 * (off + chunk.len())], chunk);
             });
             width = half;
         }
@@ -293,17 +314,49 @@ impl WhirHash for Keccak256 {
 /// Leaf digests of `count` leaves `leaf(j)`, in parallel.
 pub fn hash_leaves_with<H: WhirHash>(count: usize, leaf: impl Fn(usize) -> H::Digest + Sync) -> Vec<H::Digest> {
     let mut out = vec![H::zero(); count];
-    par::for_each_chunk_mut(&mut out, 256, |off, chunk| {
+    fill_leaves::<H>(&mut out, leaf);
+    out
+}
+
+/// Hash straight into the leaf half of the final heap, in leaf-index order.
+pub(crate) fn tree_from_leaves_with<H: WhirHash>(count: usize, leaf: impl Fn(usize) -> H::Digest + Sync) -> H::Tree {
+    assert!(count.is_power_of_two());
+    let mut nodes = vec![H::zero(); 2 * count];
+    fill_leaves::<H>(&mut nodes[count..], leaf);
+    H::tree_from_heap_nodes(nodes)
+}
+
+fn fill_leaves<H: WhirHash>(out: &mut [H::Digest], leaf: impl Fn(usize) -> H::Digest + Sync) {
+    par::for_each_chunk_mut(out, 256, |off, chunk| {
         for (k, d) in chunk.iter_mut().enumerate() {
             *d = leaf(off + k);
         }
     });
-    out
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn direct_heap_matches_scalar_parents_and_openings() {
+        fn check<H: WhirHash>(n: usize) {
+            let leaf = |i| H::leaf0(None, None, &[Fp::new(i as u64)], None);
+            let tree = tree_from_leaves_with::<H>(n, leaf);
+            let leaves = hash_leaves_with::<H>(n, leaf);
+            let mut reference = leaves.clone();
+            while reference.len() > 1 {
+                reference = reference.chunks_exact(2).map(|p| H::node(&p[0], &p[1])).collect();
+            }
+            assert_eq!(H::root(&tree), reference[0]);
+            let idx: Vec<_> = (0..n).step_by(3).collect();
+            assert_eq!(H::open(&tree, &idx), H::open(&H::tree(leaves), &idx));
+        }
+        for n in [1, 2, 4, 8, 16, 32, 2048] {
+            check::<TurboShake400>(n);
+            check::<Keccak256>(n);
+        }
+    }
 
     #[test]
     fn keccak_tree_openings_round_trip_and_reject_tampering() {

@@ -45,7 +45,7 @@ use dsig_field::poly::eq_table;
 use dsig_field::{Ext5, Fp, WordChannel, par};
 
 use crate::domain::{bit_reverse, encode, fiber_base, fold_fiber, for_each_block_mut, mobius, mono_entries, pow_point};
-use crate::merkle::{TurboShake400, WhirHash, hash_leaves_with};
+use crate::merkle::{TurboShake400, WhirHash, tree_from_leaves_with};
 use crate::params::WhirParams;
 use crate::proof::{Opening, Reader, RoundProof, WhirError, WhirProof, Writer};
 use crate::prover::{Round0, eval_base_polys, finish_rounds, padded_zeta, residue};
@@ -403,8 +403,7 @@ pub fn commit_owned<T: WordChannel, H: WhirHash>(
             }
         });
     }
-    let digests = hash_leaves_with::<H>(1 << bits, |j| H::leaf0(None, None, &leaves[j * leaf..(j + 1) * leaf], None));
-    let tree = H::tree(digests);
+    let tree = tree_from_leaves_with::<H>(1 << bits, |j| H::leaf0(None, None, &leaves[j * leaf..(j + 1) * leaf], None));
     let root = H::root(&tree);
     let alphas = draw_points::<T, H>(params, &root, t);
     let mut deep = vec![Ext5::ZERO; alphas.len() * m];
@@ -823,7 +822,7 @@ mod tests {
                 *v = rng.fp();
             }
         }
-        let digests = hash_leaves_with::<TurboShake400>(fibers, |j| {
+        let digests = crate::merkle::hash_leaves_with::<TurboShake400>(fibers, |j| {
             TurboShake400::leaf0(None, None, &i.state.leaves[j * leaf..(j + 1) * leaf], None)
         });
         i.state.tree = TurboShake400::tree(digests);

@@ -14,7 +14,7 @@ use crate::domain::{
     bit_reverse, compress_folded_leaf, encode, encode_block, encode_blocks, fiber_base, fiber_point,
     into_fibers, mobius, mono_entries, mono_table, pow_point, zeta,
 };
-use crate::merkle::{TurboShake400, WhirHash, hash_leaves_with};
+use crate::merkle::{TurboShake400, WhirHash, tree_from_leaves_with};
 use crate::params::WhirParams;
 use crate::proof::{Commitment, Opening, RoundProof, WhirError, WhirProof};
 use crate::sumcheck::{
@@ -205,14 +205,14 @@ fn commit_inner<H: WhirHash>(
             None => Vec::new(),
         };
         let width = 1 << r0.fold_vars;
-        let digests = hash_leaves_with::<H>(fibers, |j| {
+        let tree = tree_from_leaves_with::<H>(fibers, |j| {
             let values = &leaves[j * width..(j + 1) * width];
             match &blinding {
                 Some(b) => H::leaf0(Some(&b.tree_nonce), Some(&b.salts[j]), values, Some(mask_values[j])),
                 None => H::leaf0(None, None, values, None),
             }
         });
-        (Initial::Stored { leaves, masks: mask_values }, H::tree(digests))
+        (Initial::Stored { leaves, masks: mask_values }, tree)
     };
     let commitment = Commitment { root: H::root(&tree), tree_nonce: blinding.as_ref().map(|b| b.tree_nonce) };
     let state = ProverState { params: params.clone(), commitment, coeffs, initial, blinding, tree };
