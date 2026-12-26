@@ -26,6 +26,9 @@ use dsig_solana_wire::wire::OP_INIT_VK;
 pub const STAKE_PROGRAM: Address = Address::new_from_array([96; 32]);
 pub const DECIDER_PROGRAM: Address = Address::new_from_array([95; 32]);
 pub const TRAMPOLINE_PROGRAM: Address = Address::new_from_array([98; 32]);
+/// The program whose receipts let value out of a frozen vault. It is another than the settlement's:
+/// a last-proof program is of one circuit, and `escape_vk_hash` names this one.
+pub const ESCAPE_PROGRAM: Address = Address::new_from_array([94; 32]);
 const CIRCUIT_KEY_ID: [u8; 32] = [0xC1; 32];
 const ESCAPE_CIRCUIT_KEY_ID: [u8; 32] = [0xE1; 32];
 
@@ -130,7 +133,7 @@ pub fn init_clean_vault(
     let authority = b.payer.pubkey();
     let vault = at(&[v::VAULT_SEED, authority.as_ref(), &ns]);
     let vk_hash = v::settle_vk_hash_v3(&H, DECIDER_PROGRAM.as_array(), &CIRCUIT_KEY_ID, vault.as_array());
-    let esc_vk_hash = v::escape_vk_hash_v3(&H, DECIDER_PROGRAM.as_array(), &ESCAPE_CIRCUIT_KEY_ID, vault.as_array());
+    let esc_vk_hash = v::escape_vk_hash_v3(&H, ESCAPE_PROGRAM.as_array(), &ESCAPE_CIRCUIT_KEY_ID, vault.as_array());
     let ix = v::encode_init_vault_v3(
         &ns,
         DECIDER_PROGRAM.as_array(),
@@ -524,6 +527,17 @@ fn vault_v3_sol_lifecycle_settle_lag_force_window_and_outbox_close() {
         ),
         Err(Some(318))
     );
+    // A self-proposal names no committee, so it hands the vault over to nobody (check 338): its receipt
+    // would open a successor of the settler's own choosing.
+    let (their_committee, their_key) = ([0x66u8; 32], [0x67u8; 32]);
+    let hijack = v::SettleStatementV3 { next_committee_or_enc_update: v::rotation_update_hash_v3(&H, &their_committee, &their_key), ..self_prop_stmt };
+    b.put(receipt_pk, DECIDER_PROGRAM, 10_000_000, hijack.to_verified_receipt(&CIRCUIT_KEY_ID, &[1; 32], &[2; 32], opener.as_array()).to_vec());
+    assert_eq!(
+        send_lean(&mut b, PROGRAM, &[], settle_b2_accts.clone(), v::encode_settle_rotation_v3(&their_committee, &their_key).to_vec(), &[]),
+        Err(Some(338))
+    );
+    let kept = v::VaultV3::from_bytes(&b.get(&vault).data).unwrap();
+    assert_eq!((kept.committee_root, kept.epoch_enc_key_hash, kept.epoch), (v_b1.committee_root, v_b1.epoch_enc_key_hash, v_b1.epoch));
     b.put(receipt_pk, DECIDER_PROGRAM, 10_000_000, self_prop_stmt.to_verified_receipt(&CIRCUIT_KEY_ID, &[1; 32], &[2; 32], opener.as_array()).to_vec());
     send_lean(&mut b, PROGRAM, &[], settle_b2_accts, vec![v::OP_SETTLE], &[]).unwrap();
     let advanced = v::VaultV3::from_bytes(&b.get(&vault).data).unwrap();
@@ -963,27 +977,34 @@ fn vault_v3_wind_out_reclaim_unconsumed_and_escape_frozen_sol_and_spl() {
     )
     .unwrap();
 
-    // Before `last_settle_slot (100) + wind_slots (200) = 300`, reclaim is refused (check 16).
+    // Before `last_settle_slot (100) + wind_slots (200) = 300`, reclaim is refused (check 16),
+    // and no call is recovered from a vault that is not frozen (check 428).
     b.clock(300, 1_300);
-    assert_eq!(send_lean(&mut b, PROGRAM, &[], to(alice), claim(0), &[]), Err(Some(16)));
-    assert_eq!(send_lean(&mut b, PROGRAM, &[], to(opener), claim(1), &[]), Err(Some(16)));
+    assert_eq!(send_lean(&mut b, PROGRAM, &[], to(alice), claim(0), &[]), Err(Some(428)));
+    assert_eq!(send_lean(&mut b, PROGRAM, &[], to(opener), claim(1), &[]), Err(Some(428)));
     let reclaim_sol_accts = metas(&v::reclaim_unconsumed_sol_v3_accounts(*vault.as_array(), *inbox_2.as_array(), *alice.as_array()));
     assert_eq!(send_lean(&mut b, PROGRAM, &[], reclaim_sol_accts.clone(), vec![v::OP_RECLAIM_UNCONSUMED_INBOX], &[]), Err(Some(16)));
 
-    // At slot `301 > 300`, `OP_RECLAIM_UNCONSUMED_INBOX (6)` latches `frozen = 1`, refunds 2.5M SOL + rent, and closes `inbox_2`!
+    // At slot `301 > 300` the deadline has passed and the vault still lives: it may settle again, so its calls
+    // stay with the trampoline, to the committed recipient too.
     b.clock(301, 1_301);
-    assert_eq!(send_lean(&mut b, PROGRAM, &[], to(opener), claim(0), &[]), Err(Some(426)));
     let before = b.get(&alice).lamports;
-    send_lean(&mut b, PROGRAM, &[], to(alice), claim(0), &[]).unwrap();
-    assert_eq!(b.get(&alice).lamports - before, call.amount);
+    assert_eq!(send_lean(&mut b, PROGRAM, &[], to(alice), claim(0), &[]), Err(Some(428)));
+    assert_eq!(b.get(&alice).lamports, before);
     assert!(!v::VaultV3::from_bytes(&b.get(&vault).data).unwrap().frozen);
-    assert_eq!(send_lean(&mut b, PROGRAM, &[], to(alice), claim(0), &[]), Err(Some(412)));
+    // `OP_RECLAIM_UNCONSUMED_INBOX (6)` latches `frozen = 1`, refunds 2.5M SOL + rent, and closes `inbox_2`!
     let alice_pre = b.get(&alice).lamports;
     let inbox2_rent = b.get(&inbox_2).lamports;
     send_lean(&mut b, PROGRAM, &[], reclaim_sol_accts.clone(), vec![v::OP_RECLAIM_UNCONSUMED_INBOX], &[]).unwrap();
     assert!(v::VaultV3::from_bytes(&b.get(&vault).data).unwrap().frozen);
     assert_eq!(b.get(&alice).lamports - alice_pre, 2_500_000 + inbox2_rent);
     assert!(b.lean.get_account(&inbox_2).is_none());
+    // Out of the frozen vault a call's lamports go to its committed recipient alone, once.
+    assert_eq!(send_lean(&mut b, PROGRAM, &[], to(opener), claim(0), &[]), Err(Some(426)));
+    let before = b.get(&alice).lamports;
+    send_lean(&mut b, PROGRAM, &[], to(alice), claim(0), &[]).unwrap();
+    assert_eq!(b.get(&alice).lamports - before, call.amount);
+    assert_eq!(send_lean(&mut b, PROGRAM, &[], to(alice), claim(0), &[]), Err(Some(412)));
     let rent = b.get(&outbox).lamports;
     let before = b.get(&opener).lamports;
     assert_eq!(send_lean(&mut b, PROGRAM, &[], to(alice), claim(1), &[]), Err(Some(426)));
@@ -1053,8 +1074,15 @@ fn vault_v3_wind_out_reclaim_unconsumed_and_escape_frozen_sol_and_spl() {
         decimals: 0,
         amount: 6_000_000,
     };
-    b.put(esc_rcpt_sol, DECIDER_PROGRAM, 10_000_000, esc_sol_stmt.to_verified_receipt(&ESCAPE_CIRCUIT_KEY_ID, &[1; 32], &[2; 32], me.as_array()).to_vec());
+    let esc_sol_receipt = esc_sol_stmt.to_verified_receipt(&ESCAPE_CIRCUIT_KEY_ID, &[1; 32], &[2; 32], me.as_array()).to_vec();
     let esc_sol_accts = metas(&v::escape_frozen_sol_v3_accounts(*me.as_array(), *vault.as_array(), *esc_rcpt_sol.as_array(), *null_sol.as_array(), *alice.as_array(), *SYSTEM.as_array()));
+    // The receipt is the escape program's. The same bytes under the vault program's own name (check 706),
+    // or under the settlement's program, which `escape_vk_hash` does not name (check 711), open nothing.
+    b.put(esc_rcpt_sol, PROGRAM, 10_000_000, esc_sol_receipt.clone());
+    assert_eq!(send_lean(&mut b, PROGRAM, &[], esc_sol_accts.clone(), vec![v::OP_ESCAPE_FROZEN], &[]), Err(Some(706)));
+    b.put(esc_rcpt_sol, DECIDER_PROGRAM, 10_000_000, esc_sol_receipt.clone());
+    assert_eq!(send_lean(&mut b, PROGRAM, &[], esc_sol_accts.clone(), vec![v::OP_ESCAPE_FROZEN], &[]), Err(Some(711)));
+    b.put(esc_rcpt_sol, ESCAPE_PROGRAM, 10_000_000, esc_sol_receipt);
     let alice_pre_esc = b.get(&alice).lamports;
     send_lean(&mut b, PROGRAM, &[], esc_sol_accts.clone(), vec![v::OP_ESCAPE_FROZEN], &[]).unwrap();
     assert_eq!(b.get(&alice).lamports - alice_pre_esc, 6_000_000);
@@ -1074,7 +1102,7 @@ fn vault_v3_wind_out_reclaim_unconsumed_and_escape_frozen_sol_and_spl() {
         decimals: 6,
         amount: 40_000,
     };
-    b.put(esc_rcpt_spl, DECIDER_PROGRAM, 10_000_000, esc_spl_stmt.to_verified_receipt(&ESCAPE_CIRCUIT_KEY_ID, &[1; 32], &[2; 32], me.as_array()).to_vec());
+    b.put(esc_rcpt_spl, ESCAPE_PROGRAM, 10_000_000, esc_spl_stmt.to_verified_receipt(&ESCAPE_CIRCUIT_KEY_ID, &[1; 32], &[2; 32], me.as_array()).to_vec());
     send_lean(
         &mut b,
         PROGRAM,

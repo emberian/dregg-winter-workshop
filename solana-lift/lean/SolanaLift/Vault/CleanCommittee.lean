@@ -14,7 +14,8 @@ A receipt names a committee at bytes 312 to 344 of its data and a successor at 2
 * the named committee is the one the vault holds, or it is zero (the branch of the force window);
 * where the receipt carries no successor, the instruction is one byte and the vault keeps its
   committee, its key and its epoch;
-* where it carries one, the instruction is 65 bytes, its bytes 1 to 33 are not zero, the receipt's
+* where it carries one, the receipt names a committee, so the vault's (a settlement of the force
+  window hands nothing over), the instruction is 65 bytes, its bytes 1 to 33 are not zero, the receipt's
   32 bytes are the hash of `SSQROT01` and the 64 bytes of the instruction, the vault's committee
   and key are those 64 bytes after the run, and its epoch is one more and did not wrap.
 
@@ -57,6 +58,8 @@ structure Stays (g m : GuestMem) (A : Nat → Nat) (l : Nat) : Prop where
 /-- The receipt carries a successor: the instruction opens it, and the vault has both halves and the next epoch. -/
 structure Rotates (K : List UInt8 → Nat → UInt64) (g m : GuestMem) (A : Nat → Nat) (D l : Nat) : Prop where
   named : Some32 g (A 2) (aData + 232)
+  /-- The receipt names a committee: it is not one of the force window. -/
+  seated : Some32 g (A 2) (aData + 312)
   long : l = settleRotIxLen
   committee : Same32 g D 1 m (A 1) (aData + v3CommitteeRoot)
   key : Same32 g D 33 m (A 1) (aData + v3EpochEncKey)
@@ -85,6 +88,7 @@ def sliceWords (D : Nat) : List (UInt64 × UInt64) :=
 
 /-- The branch that installs a successor. -/
 def install : Stm := .all [
+  must 338 (ne (any32 (acct 2) (aData + 312)) 0),
   must 328 (eq ixl (lit settleRotIxLen)),
   must 329 (ne (vf (acct 1) v3Epoch) (.lit 0xffffffffffffffff)),
   nonzero 330 32 ixd 1,
@@ -310,6 +314,7 @@ theorem slice_words {w : GuestMem} (P : Points u dataAt (.ofNat D)) (F : Flat u)
 /-- The checks of the installing branch, of the memory it began with. -/
 theorem installed (T : Tidy S) (H : Hashes S K) (B : Began u u 7 A L D l)
     (e : install.eval S statements (n + 1) d u = .ok m) :
+    Some32 u (A 2) (aData + 312) ∧
     l = settleRotIxLen ∧
     (∃ x, wd u (A 1 + (aData + v3Epoch)) = some x ∧ x ≠ 0xffffffffffffffff) ∧
     Some32 u D 1 ∧
@@ -321,6 +326,7 @@ theorem installed (T : Tidy S) (H : Hashes S K) (B : Began u u 7 A L D l)
   have lo := B.walked.low
   have hi := B.walked.high
   unfold install at e
+  obtain ⟨seated, e⟩ := must_next e
   obtain ⟨len, e⟩ := must_next e
   obtain ⟨below, e⟩ := must_next e
   obtain ⟨m₃, e₃, e⟩ := all_ok e
@@ -350,7 +356,10 @@ theorem installed (T : Tidy S) (H : Hashes S K) (B : Began u u 7 A L D l)
     simp only [sliceWords, List.flatMap_cons, List.flatMap_nil, List.append_nil, UInt64.reduceToNat,
       domain, rotationBytes, List.append_assoc]
     rw [read 1 (by decide), read 33 (by decide)]
-  refine ⟨?_, ?_, ?_, fun j hj => ?_⟩
+  refine ⟨?_, ?_, ?_, ?_, fun j hj => ?_⟩
+  · obtain ⟨x, y, hx, hy, ne⟩ := ne_held seated
+    cases hy
+    exact any32_some p (by decide) hx ne
   · obtain ⟨x, h1, h2⟩ := eq_held len
     cases h2
     exact len_is B.walked h1 (by decide)
@@ -565,7 +574,7 @@ theorem settled_committee {S : Runtime} {K : List UInt8 → Nat → UInt64} {g0 
     cases hy
     obtain ⟨jn, hjn, xn, hxn, nzn⟩ := any32_some p (by decide) hx nz
     obtain ⟨u', ei, -⟩ := all_cut (a := install) (l := remaining) remaining_some r
-    obtain ⟨long, ⟨e, he, notMax⟩, ⟨ji, hji, xi, hxi, nzi⟩, opens⟩ := installed T.tidy H Bu ei
+    obtain ⟨⟨js, hjs, xs, hxs, nzs⟩, long, ⟨e, he, notMax⟩, ⟨ji, hji, xi, hxi, nzi⟩, opens⟩ := installed T.tidy H Bu ei
     obtain ⟨who, σ, ε, q, eb, e0, Hm, ok⟩ := ran install_inl moved_everywhere T Y Bu ne r
     obtain ⟨words, epoch⟩ := Bool.and_eq_true_iff.mp ok
     have word := fun j (hj : j < 4) =>
@@ -576,9 +585,11 @@ theorem settled_committee {S : Runtime} {K : List UInt8 → Nat → UInt64} {g0 
       unfold rotationBytes
       rw [Found.bytes f (a := .ofNat (D + 1)) (n := 32) ⟨by rw [lit_toNat (by omega)]; omega, by rw [lit_toNat (by omega)]; omega⟩,
         Found.bytes f (a := .ofNat (D + 33)) (n := 32) ⟨by rw [lit_toNat (by omega)]; omega, by rw [lit_toNat (by omega)]; omega⟩]
-    refine ⟨⟨jn, hjn, xn, ?_, nzn⟩, long, fun j hj => ?_, fun j hj => ?_, ⟨ji, hji, xi, ?_, nzi⟩, ?_, fun j hj => ?_⟩
+    refine ⟨⟨jn, hjn, xn, ?_, nzn⟩, ⟨js, hjs, xs, ?_, nzs⟩, long, fun j hj => ?_, fun j hj => ?_, ⟨ji, hji, xi, ?_, nzi⟩, ?_, fun j hj => ?_⟩
     · rw [← k 2 (by decide) _ (by omega)]
       exact hxn
+    · rw [← k 2 (by decide) _ (by omega)]
+      exact hxs
     · obtain ⟨y, hy⟩ := ix (1 + 8 * j) (by omega)
       obtain ⟨x, -, hu⟩ := vw (aData + v3CommitteeRoot + 8 * j) (by simp only [aData, v3CommitteeRoot, v3BatchSeq]; omega)
       exact ⟨y, hy, ix_word q eb e0 Hm (by simp only [aData, v3CommitteeRoot, growth]; omega)
@@ -631,6 +642,18 @@ theorem Committee.rotates {K : List UInt8 → Nat → UInt64} {g m : GuestMem} {
     (h : Committee K g m A D l) (some_ : ¬ Zero32 g (A 2) (aData + 232)) : Rotates K g m A D l :=
   h.handover.resolve_left fun s => some_ s.silent
 
+/-- **A rotation is the vault's committee's.** A settlement that installs a successor names the committee
+the vault holds: after the force window anybody may settle, and nobody may hand the vault over. -/
+theorem Committee.handed_by {K : List UInt8 → Nat → UInt64} {g m : GuestMem} {A : Nat → Nat} {D l : Nat}
+    (h : Committee K g m A D l) (some_ : ¬ Zero32 g (A 2) (aData + 232)) :
+    Same32 g (A 2) (aData + 312) g (A 1) (aData + v3CommitteeRoot) :=
+  h.named fun z => z.not_some (h.rotates some_).seated
+
+/-- A settlement that names no committee leaves the vault's committee, key and epoch as they were. -/
+theorem Committee.forced_stays {K : List UInt8 → Nat → UInt64} {g m : GuestMem} {A : Nat → Nat} {D l : Nat}
+    (h : Committee K g m A D l) (forced : Zero32 g (A 2) (aData + 312)) : Stays g m A l :=
+  h.handover.resolve_right fun r => forced.not_some r.seated
+
 /-- The epoch after a rotation is the next one, as a number: it did not wrap. -/
 theorem Rotates.advances {K : List UInt8 → Nat → UInt64} {g m : GuestMem} {A : Nat → Nat} {D l : Nat}
     (h : Rotates K g m A D l) :
@@ -661,17 +684,15 @@ theorem Rotates.then_named {K : List UInt8 → Nat → UInt64} {g m g' m' : Gues
 
 open PanZk.Zkvm.QAxAnchorQuorum PanZk.Zkvm.Samasika.Finality in
 /-- **A vault of a QAx roster.** Let the vault's committee be the commitment of the roster `T`
-with the epoch keys `key`, as the runtime's Keccak gives it. A settlement whose receipt names a
-committee names that commitment, with no signature in the transaction. If the receipt carries a
-successor, the 65 bytes of the instruction open it, the vault holds both halves after the run
-and its epoch is the next. -/
+with the epoch keys `key`, as the runtime's Keccak gives it. A settlement whose receipt carries a
+successor names that commitment, with no signature in the transaction; the 65 bytes of the
+instruction open the successor, the vault holds both halves after the run and its epoch is the next. -/
 theorem qax_clean_settle_atomic_rotation_sound {ι : Type} {T : Table ι} {key : ι → List UInt8}
     {S : Runtime} {K : List UInt8 → Nat → UInt64} {g0 g m : GuestMem}
     {A L : Nat → Nat} {n d c D l : Nat}
     (T' : Tidy' S) (Y : SystemDoes S) (H : Hashes S K) (B : Began g0 g c A L D l)
     (r : settle.eval S statements (n + 1) d g = .ok m)
     (pinned : ∀ j, j < 4 → wd g (A 1 + (aData + v3CommitteeRoot + 8 * j)) = some (K (qaxRosterBytes T key) j))
-    (some_ : ¬ Zero32 g (A 2) (aData + 312))
     (next : ¬ Zero32 g (A 2) (aData + 232)) :
     (∀ j, j < 4 → wd g (A 2 + (aData + 312 + 8 * j)) = some (K (qaxRosterBytes T key) j)) ∧
     Rotates K g m A D l ∧
@@ -679,9 +700,10 @@ theorem qax_clean_settle_atomic_rotation_sound {ι : Type} {T : Table ι} {key :
       e'.toNat = e.toNat + 1 := by
   obtain ⟨-, C⟩ := settled_committee T' Y H B r
   refine ⟨fun j hj => ?_, C.rotates next, (C.rotates next).advances⟩
-  obtain ⟨x, hr, hv⟩ := C.named some_ j hj
+  obtain ⟨x, hr, hv⟩ := C.handed_by next j hj
   rw [hr, ← pinned j hj, hv]
 
-#assert_std_axioms settled_committee accepted_committee Committee.named Committee.rotates Rotates.advances Rotates.then_named
+#assert_std_axioms settled_committee accepted_committee Committee.named Committee.rotates Committee.handed_by Committee.forced_stays
+  Rotates.advances Rotates.then_named
   qax_clean_settle_atomic_rotation_sound
 end SolanaLift.Vault.Clean

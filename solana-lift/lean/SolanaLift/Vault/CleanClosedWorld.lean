@@ -129,6 +129,28 @@ theorem claim_call_full_path_invokes_nobody {S : Runtime} (K : LaysOut S) {n d :
   have := invokes_only K (fun f hf b e => all_only claim_call_alone.1 f hf b e) claim_call_full_alone F i
   cases this
 
+theorem claim_call_has_gate : Clean.claimCallGate ∈ Clean.claimCallBranch.flat := by decide +kernel
+
+/-- **A call is recovered from a frozen vault alone.** A claim of a call exit with four accounts, which pays
+the exit's lamports and runs nobody, read the vault's frozen byte as 1 and left memory as it was. A vault past
+its wind deadline that nobody froze may settle again, and its calls still go through the trampoline. -/
+theorem call_recovery_needs_frozen {S : Runtime} {n d : Nat} {g m : GuestMem}
+    (four : (at_ countAt).val g = some 4)
+    (r : Clean.claimCallGate.eval S Clean.statements (n + 1) d g = .ok m) :
+    (w1 (at_ Clean.cVault) (aData + Clean.v3Frozen)).val g = some 1 ∧ m = g := by
+  have c : (eq (at_ countAt) 4).val g = some true := by
+    show ((at_ countAt).val g).bind (fun a => (some (4 : UInt64)).map (evalJcc64 .eq a)) = some true
+    rw [four]; rfl
+  change (match (eq (at_ countAt) 4).val g with
+    | none => Res.no
+    | some true => (must 428 (eq (w1 (at_ Clean.cVault) (aData + Clean.v3Frozen)) 1)).eval S Clean.statements (n + 1) d g
+    | some false => _) = _ at r
+  rw [c] at r
+  obtain ⟨t, back⟩ := must_ok r
+  obtain ⟨x, hx, one⟩ := eq_held t
+  cases one
+  exact ⟨hx, back⟩
+
 /-! ## 3. Call-Stack Non-Reentrancy (`never_within_itself` & `never_within_itself'`) -/
 
 /-- `vault_node.so` (`Clean.build`) invokes `q` in some accepting run. -/
@@ -1941,6 +1963,7 @@ theorem no_immediate_receipt_replay {preRoot postRoot vaultRoot : List UInt64}
   ⟨fun h => hAdvance h.symm, fun h => hAdvance (hMatch.trans h).symm⟩
 
 #assert_std_axioms
+  call_recovery_needs_frozen
   clean_opcodes_eq
   stake_opcodes_eq
   clean_only_system_or_token_cpi

@@ -869,7 +869,7 @@ impl<R: L1Rpc> VaultClient<R> {
         claim_for_record(&self.vault_address, self.record(OUTBOX, seq).to_bytes(), tree, index, &record)
     }
 
-    /// For a call, recover only its SOL after wind-out. Live calls use `invoke_exit`.
+    /// For a call, recover only its SOL, from a frozen vault. Calls of a vault that may still settle use `invoke_exit`.
     pub fn claim_exit(&self, seq: u64, exits: &[ExitLeaf], index: usize, destination: Option<Address>) -> Result<u64, String> {
         let tree = self.tree_for_exit(seq, exits, index)?;
         self.claim_prepared_exit(&tree, index, destination)
@@ -879,8 +879,8 @@ impl<R: L1Rpc> VaultClient<R> {
     pub fn claim_prepared_exit(&self, tree: &ExitTreeV3<'_>, index: usize, destination: Option<Address>) -> Result<u64, String> {
         let (mut accounts, data) = self.claim_parts(tree, index)?;
         let x = &tree.exits()[index];
-        if x.call_hash != [0; 32] && (x.mint != [0; 32] || x.decimals != 0 || !self.head()?.can_wind_out()) {
-            return Err("only native call exits after wind-out can bypass the trampoline".into());
+        if x.call_hash != [0; 32] && (x.mint != [0; 32] || x.decimals != 0 || !self.head()?.frozen) {
+            return Err("only native call exits of a frozen vault can bypass the trampoline".into());
         }
         if x.mint != [0; 32] {
             let t = self.token(&x.mint)?;

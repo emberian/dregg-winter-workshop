@@ -1002,7 +1002,8 @@ pub const INBOX_KIND_FORCED_EPOCH_ENVELOPE: u32 = 3;
 /// Fixed account & instruction byte sizes for clean v3 programs.
 pub const VAULT_V3_LEN: usize = 416;
 pub const INBOX_V3_HEADER_LEN: usize = 200;
-pub const MAX_INBOX_V3_PAYLOAD: usize = 2560;
+/// A sealed body of about 1.6 kB with its envelope: the enqueue then fits one 4,096-byte transaction.
+pub const MAX_INBOX_V3_PAYLOAD: usize = 3584;
 pub const OUTBOX_V3_LEN: usize = 344;
 pub const EXIT_V3_DEPTH: usize = 11;
 pub const MAX_EXITS_V3: usize = 1 << EXIT_V3_DEPTH;
@@ -1221,7 +1222,7 @@ impl VaultV3 {
     }
 }
 
-/// Clean 200-byte `InboxRecord` header (`[b"SSQINBOX", vault, seq_le8]`), followed by `0..=2560` payload bytes.
+/// Clean 200-byte `InboxRecord` header (`[b"SSQINBOX", vault, seq_le8]`), followed by `0..=3584` payload bytes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct InboxRecordV3 {
     pub seq: u64,
@@ -1812,7 +1813,7 @@ pub fn init_vault_v3_accounts(
     ]
 }
 
-/// Encode the fixed 113-byte header of `OP_ENQUEUE (2)` (followed by `payload[0..=2560]`).
+/// Encode the fixed 113-byte header of `OP_ENQUEUE (2)` (followed by `payload[0..=3584]`).
 pub fn encode_enqueue_v3_header(
     mint: &[u8; 32],
     amount: u64,

@@ -1139,6 +1139,8 @@ fn confidential_flow_curve_ggm_s2_decider_settle_and_trampoline_exit() {
     l.warp_slots(1).unwrap();
     let expired = l.head().unwrap();
     assert!(expired.can_wind_out() && expired.can_self_propose() && !expired.frozen);
+    // Past the deadline the vault may still settle, so its call stays with the trampoline until somebody freezes it.
+    assert!(l.claim_exit(forced.batch, &refused, 1, None).is_err());
     let before = l.balance(&alice).unwrap();
     l.reclaim(6, None).unwrap();
     assert!(l.balance(&alice).unwrap() >= before + 4_000_000);

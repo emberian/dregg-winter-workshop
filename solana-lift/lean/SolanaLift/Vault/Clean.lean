@@ -15,16 +15,17 @@ Implements the 7-opcode non-reentrant Solana² L1 custody vault (`[1, 2, 3, 4, 5
    `owner == vault.decider_program`, `vk == vault.vk_hash`), monotonic non-suicidal `l1_ref_slot`
    (`last_l1_ref_slot <= l1_ref_slot <= Clock::slot` and `< next_record.posted_slot + lag_slots`),
    Stage-2 `force_window` permissionless self-propose (`proved_committee_root == [0; 32]`), optional
-   `SSQROT01` committee/epoch-key rotation, and creates `BatchOutbox` `[b"SSQOUTBX", vault, batch_seq_le8]`.
+   `SSQROT01` committee/epoch-key rotation (only of a settlement that names the vault's committee), and creates
+   `BatchOutbox` `[b"SSQOUTBX", vault, batch_seq_le8]`.
 4. `OP_CLAIM_EXIT (4)` — Verifies an 11-level `SSQEXIT3`/`SSQENOD3` Keccak Merkle path against
    `BatchOutbox.exits_merkle_root`, marks bit `exit_idx` claimed FIRST, pays SOL / SPL `TransferChecked`
    (with exact reserve delta `pre - post == amount`) / zero-CPI `[b"SSQTRAMP", vault]` signer check
-   on call exits (or direct recovery after wind-out), and closes `BatchOutbox` to `opener` once `claimed_count == exits_count`.
+   on call exits (or direct recovery from a frozen vault), and closes `BatchOutbox` to `opener` once `claimed_count == exits_count`.
 5. `OP_CLOSE_CONSUMED_INBOX (5)` — Refunds `InboxRecord` rent to `refund_to` once `seq < vault.consumed_seq`.
 6. `OP_RECLAIM_UNCONSUMED_INBOX (6)` — Freezes `vault` once `Clock::slot > last_settle_slot + wind_slots`
    (or when already frozen), refunds SOL or SPL `TransferChecked` for `seq >= consumed_seq`, and closes `InboxRecord`.
 7. `OP_ESCAPE_FROZEN (7)` — Freezes `vault` past `wind_slots` (or when already frozen), verifies an
-   external `EscapeReceipt` (`SSQEVK01`, `vault.escape_vk_hash`, `vault.state_root`), creates the
+   external `EscapeReceipt` (of the program that `vault.escape_vk_hash` names under `SSQEVK01`, at `vault.state_root`), creates the
    16-byte `[b"SSQESCAP", vault, escape_item_id]` nullifier PDA FIRST, and pays SOL or SPL `TransferChecked`.
 -/
 
@@ -45,7 +46,8 @@ def opEscapeFrozen : Nat := 7
 
 def vaultV3Len : Nat := 416
 def inboxHeaderLen : Nat := 200
-def maxPayloadLen : Nat := 2560
+/-- A sealed body of about 1.6 kB and its envelope, in one 4,096-byte transaction. -/
+def maxPayloadLen : Nat := 3584
 def outboxLen : Nat := 344
 def exitDepth : Nat := 11
 def maxExits : Nat := 2048
@@ -204,7 +206,7 @@ def isLiveCleanVault (v : E) : Stm := .all [
   must 13 (eq (w1 v (aData + v3Frozen)) 0),
   must 13 (ne (w1 v aWritable) 0)]
 
-/-- A call may be recovered past the wind deadline without freezing the vault. -/
+/-- Frozen, or past the wind deadline. -/
 def checkFrozenOrPastWind (v : E) : Stm := .all [
   must 14 (le (w1 v (aData + v3Frozen)) 1),
   .unless (eq (w1 v (aData + v3Frozen)) 1) <| .all [
@@ -546,6 +548,8 @@ def settle : Stm :=
     .ite (eq (any32 rcpt (aData + 232)) 0)
       (must 327 (eq ixl 1))
       (.all [
+        -- Only a settlement that names the vault's committee hands over: one of the force window names none.
+        must 338 (ne (any32 rcpt (aData + 312)) 0),
         must 328 (eq ixl (lit settleRotIxLen)),
         must 329 (ne (vf v v3Epoch) (.lit 0xffffffffffffffff)),
         nonzero 330 32 ixd 1,
@@ -582,23 +586,28 @@ def settle : Stm :=
 
 /-! ## 4. `OP_CLAIM_EXIT (4)` -/
 
-/-- Live calls require the trampoline signer. A four-account claim after wind-out
-pays only the committed SOL recipient and never runs the target. -/
+/-- Who may claim a call: the vault's trampoline, which signs and then runs the target; or, with four accounts,
+anybody, of a frozen vault alone. So nobody skips a call of a vault that may settle again. -/
+def claimCallGate : Stm :=
+  let v := at_ cVault
+  .ite (eq (at_ countAt) 4)
+    (must 428 (eq (w1 v (aData + v3Frozen)) 1))
+    (.all [
+      must 420 (eq (at_ countAt) 5),
+      nonzero 423 32 v (aData + v3Trampoline),
+      signer 424 (acct 4),
+      putName 0 "SSQTRAMP",
+      Life.findPdaBy (v + lit (aData + v3Trampoline)) [(lit (nameAt 0), 8), (v + lit aKey, 32)],
+      isPda 425 (acct 4)])
+
+/-- A call exit pays only the committed SOL recipient, whoever claims it. -/
 def claimCallBranch : Stm :=
   let v := at_ cVault
   let dest := at_ cDest
   .all [
     allZero 421 32 ixd cxMint,
     must 422 (eq (at_ cDecimals) 0),
-    .ite (eq (at_ countAt) 4)
-      (checkFrozenOrPastWind v)
-      (.all [
-        must 420 (eq (at_ countAt) 5),
-        nonzero 423 32 v (aData + v3Trampoline),
-        signer 424 (acct 4),
-        putName 0 "SSQTRAMP",
-        Life.findPdaBy (v + lit (aData + v3Trampoline)) [(lit (nameAt 0), 8), (v + lit aKey, 32)],
-        isPda 425 (acct 4)]),
+    claimCallGate,
     same 426 32 dest (lit cEffRecip) aKey 0,
     paySolFromVault 427 v dest (at_ cAmount)]
 
@@ -765,8 +774,9 @@ def escapeFrozen : Stm :=
     ensureFrozenOrPastWind v,
     must 704 (ne (w1 dest aWritable) 0),
     Crossing.apart 705 [(0, 1), (0, 3), (1, 3), (1, 4), (3, 4)],
-    -- Verify external `EscapeReceipt` (`len >= 448`, `owner == vault.decider_program`, `status == 2`, `SSQEVK01`).
-    same 706 32 rcpt v aOwner (aData + v3Decider),
+    -- Verify external `EscapeReceipt` (`len >= 448`, `status == 2`). Its owner is the program that `escape_vk_hash`
+    -- names under `SSQEVK01`, which need not be the settlement's; it is never this program.
+    notOurs 706 rcpt,
     must 707 (.mk .ge (w8 rcpt aLen) (lit receiptMinLen)),
     must 708 (eq (w8 rcpt aData) 2),
     allZero 709 56 rcpt (aData + 392),
