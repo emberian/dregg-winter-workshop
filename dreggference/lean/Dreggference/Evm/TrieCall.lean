@@ -29,26 +29,37 @@ def updateCalls (U : Update) : Option Circuit := liftKeccak (updateCircuit U)
 /-- `acctCircuit U` with every Keccak-f slot a coprocessor call. -/
 def acctCalls (U : AcctUpdate) : Option Circuit := liftKeccak (acctCircuit U)
 
-/-- `TrieCircuit.update_proved` for the circuit with calls. Who discharges `hc`: the emitter,
-which writes `c` only when `updateCalls U` returns it; `hU` as in `TrieCircuit`. -/
+/-- `TrieCircuit.update_proved` for the circuit with calls: the path is the one spelled by the
+witness of `updateCircuit U` that `w` stands for (`KeccakCall.liftW`). Who discharges `hc`: the
+emitter, which writes `c` only when `updateCalls U` returns it; `hU` as in `TrieCircuit`. -/
 theorem update_proved (U : Update) (hU : U.ok = true) {c : Circuit} (hc : updateCalls U = some c)
     {pubIo : List (BitVec 64)} {w : Nat → BitVec 64} (hsat : c.Sat pubIo w) :
-    ∃ P P' : Node, Wf true P ∧ P.isStub = false ∧ rootOf P = pubBytes pubIo 0 ∧
+    ∃ P P' : Node, P = updPath U (liftW (updateCircuit U) w) (Sym.pubNat pubIo 2) ∧
+      Wf true P ∧ P.isStub = false ∧ rootOf P = pubBytes pubIo 0 ∧
       P.get U.key = some (some (rlpBytes (beBytes (Sym.pubNat pubIo 2)))) ∧
       P.storeAll [(U.key, Sym.pubNat pubIo 3)] = some P' ∧ rootOf P' = pubBytes pubIo 1 :=
-  liftKeccak_carries _ c hc pubIo _ (fun _ h => TrieCircuit.update_proved U hU h) w hsat
+  liftKeccak_carriesW _ c hc pubIo (fun w0 => ∃ P P' : Node, P = updPath U w0 (Sym.pubNat pubIo 2) ∧
+      Wf true P ∧ P.isStub = false ∧ rootOf P = pubBytes pubIo 0 ∧
+      P.get U.key = some (some (rlpBytes (beBytes (Sym.pubNat pubIo 2)))) ∧
+      P.storeAll [(U.key, Sym.pubNat pubIo 3)] = some P' ∧ rootOf P' = pubBytes pubIo 1)
+    (fun _ h => TrieCircuit.update_proved U hU h) w hsat
 
 /-- `TrieCircuit.update_root` for the circuit with calls: an accepted write moves the storage
-root as Ethereum does, or two of the nodes that the opened path and the trie hash collide. -/
+root as Ethereum does, or two of the nodes that the witness's path and the trie hash collide. -/
 theorem update_root (U : Update) (hU : U.ok = true) (hk : U.key.length = 64) (hkn : Nibs U.key)
     {c : Circuit} (hc : updateCalls U = some c)
     {pubIo : List (BitVec 64)} {w : Nat → BitVec 64} (hsat : c.Sat pubIo w)
     (T : Node) (hT : CanonRoot 64 T) (hv : Vals T) (hroot : rootOf T = pubBytes pubIo 0) :
-    ∃ P : Node, Wf true P ∧ rootOf P = pubBytes pubIo 0 ∧ (Clash (P.nodes ++ T.nodes) ∨
+    ∃ P : Node, P = updPath U (liftW (updateCircuit U) w) (Sym.pubNat pubIo 2) ∧ Wf true P ∧
+      rootOf P = pubBytes pubIo 0 ∧ (Clash (P.nodes ++ T.nodes) ∨
       (T.get U.key = some (some (rlpBytes (beBytes (Sym.pubNat pubIo 2)))) ∧
       ∀ V, CanonRoot 64 V → (∀ k, k.length = 64 → V.get k = readAfter [(U.key, Sym.pubNat pubIo 3)] T.get k) →
         rootOf V = pubBytes pubIo 1)) :=
-  liftKeccak_carries _ c hc pubIo _
+  liftKeccak_carriesW _ c hc pubIo (fun w0 => ∃ P : Node, P = updPath U w0 (Sym.pubNat pubIo 2) ∧ Wf true P ∧
+      rootOf P = pubBytes pubIo 0 ∧ (Clash (P.nodes ++ T.nodes) ∨
+      (T.get U.key = some (some (rlpBytes (beBytes (Sym.pubNat pubIo 2)))) ∧
+      ∀ V, CanonRoot 64 V → (∀ k, k.length = 64 → V.get k = readAfter [(U.key, Sym.pubNat pubIo 3)] T.get k) →
+        rootOf V = pubBytes pubIo 1)))
     (fun _ h => TrieCircuit.update_root U hU hk hkn h T hT hv hroot) w hsat
 
 /-- `TrieCircuit.acct_root` for the circuit with calls. -/
@@ -56,12 +67,18 @@ theorem acct_root (U : AcctUpdate) (hU : U.ok = true) (hk : U.key.length = 64) (
     {c : Circuit} (hc : acctCalls U = some c)
     {pubIo : List (BitVec 64)} {w : Nat → BitVec 64} (hsat : c.Sat pubIo w)
     (T : Node) (hT : CanonRoot 64 T) (hv : Vals T) (hroot : rootOf T = pubBytes pubIo 0) :
-    ∃ P : Node, Wf true P ∧ rootOf P = pubBytes pubIo 0 ∧ (Clash (P.nodes ++ T.nodes) ∨
+    ∃ P : Node, P = acctPath U (liftW (acctCircuit U) w) (pubBytes pubIo 2) ∧ Wf true P ∧
+      rootOf P = pubBytes pubIo 0 ∧ (Clash (P.nodes ++ T.nodes) ∨
       (T.get U.key = some (some (acctRLP U.acct (pubBytes pubIo 2))) ∧
       ∀ V, CanonRoot 64 V → (∀ k, k.length = 64 → V.get k =
           if k = U.key then some (some (acctRLP U.acct (pubBytes pubIo 3))) else T.get k) →
         rootOf V = pubBytes pubIo 1)) :=
-  liftKeccak_carries _ c hc pubIo _
+  liftKeccak_carriesW _ c hc pubIo (fun w0 => ∃ P : Node, P = acctPath U w0 (pubBytes pubIo 2) ∧ Wf true P ∧
+      rootOf P = pubBytes pubIo 0 ∧ (Clash (P.nodes ++ T.nodes) ∨
+      (T.get U.key = some (some (acctRLP U.acct (pubBytes pubIo 2))) ∧
+      ∀ V, CanonRoot 64 V → (∀ k, k.length = 64 → V.get k =
+          if k = U.key then some (some (acctRLP U.acct (pubBytes pubIo 3))) else T.get k) →
+        rootOf V = pubBytes pubIo 1)))
     (fun _ h => TrieCircuit.acct_root U hU hk hkn h T hT hv hroot) w hsat
 
 /-- `update_proved` for the storage write as a piece (`Circuit.toPiece`, the form a
@@ -80,7 +97,9 @@ theorem update_piece (U : Update) (hU : U.ok = true) {c : Circuit} (hc : updateC
     show ((updateCircuit U).mulRows.isEmpty && (updateCircuit U).shoutReads.isEmpty &&
       (updateCircuit U).blocks.isEmpty) = true
     rw [TrieCircuit.updateCircuit_mulRows]; rfl) v seg x _
-    (fun _ h => TrieCircuit.update_proved U hU h) hw hcl hp⟩
+    (fun _ h => by
+      obtain ⟨P, P', _, hrest⟩ := TrieCircuit.update_proved U hU h
+      exact ⟨P, P', hrest⟩) hw hcl hp⟩
 
 #assert_std_axioms update_proved update_root acct_root update_piece
 

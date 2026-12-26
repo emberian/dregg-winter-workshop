@@ -162,6 +162,42 @@ theorem liftKeccak_carries (c : SlabCircuit) (c' : Circuit) (h : liftKeccak c = 
     exact compact_carries c1 c' h pubIo Spec
       (fun w1 h1 => lift_carries gadget (slotBases c) c c1 hl pubIo Spec hspec w1 h1) w hs
 
+/-- The witness of `c` that a witness `w` of `liftKeccak c` stands for: each kept word read back at
+its rank, and the interior of every Keccak-f slot filled by the permutation from its ports. -/
+def liftW (c : SlabCircuit) (w : Nat → BitVec 64) : Nat → BitVec 64 :=
+  match liftFast (slotBases c) c with
+  | some c1 => fillW gadget.toSlot (slotBases c) (fun i => w (c1.rank.getD i 0))
+  | none => w
+
+/-- **A witness of the lifted circuit gives a witness of the circuit**, the one `liftW` reads off
+it. Who discharges `h`: the emitter, as in `liftKeccak_carries`. -/
+theorem liftKeccak_sound (c : SlabCircuit) (c' : Circuit) (h : liftKeccak c = some c')
+    (pubIo : List (BitVec 64)) (w : Nat → BitVec 64) (hs : c'.Sat pubIo w) :
+    c.Sat pubIo (liftW c w) := by
+  unfold liftKeccak at h
+  unfold liftW
+  cases hl0 : liftFast (slotBases c) c with
+  | none => simp [hl0] at h
+  | some c1 =>
+    rw [hl0] at h
+    simp only [Option.bind_some] at h
+    unfold Circuit.compact at h
+    by_cases hok : c1.compactOk = true
+    · simp only [hok, ↓reduceIte, Option.some.injEq] at h
+      subst h
+      unfold Circuit.compactOk at hok
+      simp only [Bool.and_eq_true] at hok
+      exact (lift_sound gadget (slotBases c) c c1 (liftFast_eq hl0) pubIo _
+        (rename_sound _ _ c1 hok.1 pubIo w hs)).1
+    · simp [hok] at h
+
+/-- `liftKeccak_carries` for a statement about the witness: it holds of the witness of `c` that
+the lifted circuit's witness stands for (`liftW`). -/
+theorem liftKeccak_carriesW (c : SlabCircuit) (c' : Circuit) (h : liftKeccak c = some c')
+    (pubIo : List (BitVec 64)) (Spec : (Nat → BitVec 64) → Prop) (hspec : ∀ w, c.Sat pubIo w → Spec w)
+    (w : Nat → BitVec 64) (hs : c'.Sat pubIo w) : Spec (liftW c w) :=
+  hspec _ (liftKeccak_sound c c' h pubIo w hs)
+
 /-- `liftKeccak c` together with, for each of its words, the word of `c` it is
 (`liftKeccakWith_complete`: a witness of `c` restricted to those words satisfies it). -/
 def liftKeccakWith (c : SlabCircuit) : Option (Circuit × Array Nat) :=

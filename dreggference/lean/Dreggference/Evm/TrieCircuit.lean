@@ -1030,6 +1030,22 @@ def UpdateConcl (U : Update) (w : Nat → BitVec 64) (pub : List WWord) : Prop :
     P.storeAll [(U.key, PanZk.Zkvm.Word256.linsVal w (Sym.chunk pub 3))] = some P' ∧
     rootOf P' = wordBytes w (((pub.drop 4).take 4).map (·.idx))
 
+/-- `UpdateConcl` with the opened path named: the path the witness spells above the leaf of the
+value before, its stub digests read from the words at `sb`. -/
+def UpdateConclAt (U : Update) (w : Nat → BitVec 64) (sb : Nat) (pub : List WWord) : Prop :=
+  ∃ P P' : Node, P = build w sb 0 U.levels (leafNode U.leaf (PanZk.Zkvm.Word256.linsVal w (Sym.chunk pub 2))) ∧
+    Wf true P ∧ P.isStub = false ∧
+    rootOf P = wordBytes w ((pub.take 4).map (·.idx)) ∧
+    P.get U.key = some (some (rlpBytes (beBytes (PanZk.Zkvm.Word256.linsVal w (Sym.chunk pub 2))))) ∧
+    P.storeAll [(U.key, PanZk.Zkvm.Word256.linsVal w (Sym.chunk pub 3))] = some P' ∧
+    rootOf P' = wordBytes w (((pub.drop 4).take 4).map (·.idx))
+
+/-- Without levels the path is its leaf, wherever its stubs would be read. -/
+theorem UpdateConclAt.levels_nil {U : Update} {w : Nat → BitVec 64} (a b : Nat) (pub : List WWord)
+    (hn : U.levels = []) : UpdateConclAt U w a pub ↔ UpdateConclAt U w b pub := by
+  unfold UpdateConclAt
+  rw [hn]; rfl
+
 theorem leaf_digest (w : Nat → BitVec 64) (U : Update) (L : Nat) (hL : lenOk U.leaf L = true)
     (vb : List WWord) (hvb : vb.length = 4) (x : Jaune.U256) (hx : wordBytes w (vb.map (·.idx)) = x.toBytes)
     (hv : ValOk x.toBytes L) :
@@ -1108,9 +1124,9 @@ theorem updateCircuit_mulRows (U : Update) : (updateCircuit U).mulRows = [] :=
   Sym.NoMul.build (Sym.NoMul.bind (fun _ => rfl) fun _ => Sym.NoMul.bind (fun _ => rfl) fun _ =>
     Sym.NoMul.bind (updateBody_noMul U _ _) fun _ => Sym.NoMul.pure _)
 
-theorem updateBody_sound (w : Nat → BitVec 64) (U : Update) (hU : U.ok = true) (pub : WVec 16)
+theorem updateBody_soundAt (w : Nat → BitVec 64) (U : Update) (hU : U.ok = true) (pub : WVec 16)
     (st : WVec (64 * U.levels.length)) :
-    SlabSound w (updateBody U pub st) (fun _ => UpdateConcl U w pub.words) := by
+    SlabSound w (updateBody U pub st) (fun _ => UpdateConclAt U w (st.words.headD default).idx pub.words) := by
   simp only [Update.ok, Bool.and_eq_true, List.all_eq_true, decide_eq_true_eq] at hU
   obtain ⟨⟨⟨⟨⟨⟨hlv, hleaf⟩, hll⟩, hL⟩, hL'⟩, hc⟩, hc'⟩ := hU
   have hpl : pub.words.length = 16 := pub.len_eq
@@ -1148,9 +1164,9 @@ theorem updateBody_sound (w : Nat → BitVec 64) (U : Update) (hU : U.ok = true)
     simp [beBytes, Jaune.U256.length_toBytes] at hl
     have := (hlenOk _ hL').1; omega
   have hlv' : ∀ l ∈ U.levels, l.ok = true := hlv
-  generalize (st.words.headD default).idx = sb at hrp hrq
+  generalize (st.words.headD default).idx = sb at hrp hrq ⊢
   refine ⟨build w sb 0 U.levels (leafNode U.leaf x.toNat), build w sb 0 U.levels (leafNode U.leaf x'.toNat),
-    wf_build w sb _ hwf U.levels 0 hlv', build_not_stub w sb 0 U.levels _ rfl, ?_, ?_, ?_, ?_⟩
+    by rw [hxv], wf_build w sb _ hwf U.levels 0 hlv', build_not_stub w sb 0 U.levels _ rfl, ?_, ?_, ?_, ?_⟩
   · unfold Digest at hrp; unfold rootOf
     rw [← hrp, wordBytes_vals, wordBytes_idx, WVec.vals, e1]
   · rw [hxv, Update.key, get_build w _ _ _ U.levels 0 hlv']
@@ -1163,6 +1179,29 @@ theorem updateBody_sound (w : Nat → BitVec 64) (U : Update) (hU : U.ok = true)
   · unfold Digest at hrq; unfold rootOf
     rw [← hrq, wordBytes_vals, wordBytes_idx, WVec.vals, e2]
 
+theorem updateBody_sound (w : Nat → BitVec 64) (U : Update) (hU : U.ok = true) (pub : WVec 16)
+    (st : WVec (64 * U.levels.length)) :
+    SlabSound w (updateBody U pub st) (fun _ => UpdateConcl U w pub.words) :=
+  (updateBody_soundAt w U hU pub st).weaken fun _ ⟨P, P', _, h⟩ => ⟨P, P', h⟩
+
+/-- The first word of a private vector is the next word of the state it is allocated on. -/
+theorem allocPrivVec_head {n : Nat} (hn : n ≠ 0) (s : SlabSt) :
+    (((allocPrivVec n).run s).1.words.headD default).idx = s.nextWord := by
+  obtain ⟨k, rfl⟩ : ∃ k, n = k + 1 := ⟨n - 1, by omega⟩
+  rfl
+
+/-- **The stubs sit 16 words after the public words.** On every state, the update circuit's
+path is the one its witness spells with stub digests from the words that follow the 16 public
+ones. -/
+theorem updateM_path (w : Nat → BitVec 64) (U : Update) (hU : U.ok = true) :
+    SlabSound w (updateM U) (fun pub => UpdateConclAt U w ((pub.words.headD default).idx + 16) pub.words) := by
+  refine ⟨fun s hrows => ?_⟩
+  simp only [updateM, SlabM.run_bind, SlabM.run_pure] at hrows ⊢
+  have h := (updateBody_soundAt w U hU _ _).hold _ hrows
+  by_cases hn : U.levels = []
+  · exact (UpdateConclAt.levels_nil _ _ _ hn).mp h
+  · rw [allocPrivVec_head (by intro h0; exact hn (List.eq_nil_of_length_eq_zero (by omega)))] at h
+    exact h
 
 theorem updateM_sound (w : Nat → BitVec 64) (U : Update) (hU : U.ok = true) :
     SlabSoundPub w (updateM U) (fun pub => pub.vals w) (fun pub => UpdateConcl U w pub.words) := by
@@ -1179,8 +1218,19 @@ theorem updateM_sound (w : Nat → BitVec 64) (U : Update) (hU : U.ok = true) :
 /-- The 32 bytes of a digest published as words `4 i ..< 4 i + 4`. -/
 def pubBytes (vs : List (BitVec 64)) (i : Nat) : Raw := ((vs.drop (4 * i)).take 4).flatMap le8
 
-/-- **An accepted update circuit gives an opened path and its update.** If a witness satisfies
-`updateCircuit U` with public words `pubIo`, there is an opened Merkle-Patricia path `P`
+/-- The opened path the update circuit's witness `w` spells above the leaf holding `v`: its stub
+digests are the words from 16 on, after the public words. -/
+def updPath (U : Update) (w : Nat → BitVec 64) (v : Nat) : Node :=
+  build w 16 0 U.levels (leafNode U.leaf v)
+
+/-- The update circuit with its path named (`UpdateConclAt`), and its public words. -/
+theorem updateM_soundAt (w : Nat → BitVec 64) (U : Update) (hU : U.ok = true) :
+    SlabSoundPub w (updateM U) (fun pub => pub.vals w)
+      (fun pub => UpdateConclAt U w ((pub.words.headD default).idx + 16) pub.words) :=
+  ⟨(updateM_sound w U hU).pub_map, updateM_path w U hU⟩
+
+/-- **An accepted update circuit gives an opened path and its update.** If a witness `w` satisfies
+`updateCircuit U` with public words `pubIo`, the path it spells (`updPath`) is an opened Merkle-Patricia path `P`
 (well formed, stubs holding 32-byte digests) whose root is the published pre-state root
 (`pubBytes pubIo 0`), which holds the published value before (`pubNat pubIo 2`, in its minimal
 big-endian bytes) at the key `U.key`, and on which writing the published value after
@@ -1188,17 +1238,21 @@ big-endian bytes) at the key `U.key`, and on which writing the published value a
 (`pubBytes pubIo 1`). Who discharges `U.ok`: `decide` on the concrete update shape. -/
 theorem update_proved (U : Update) (hU : U.ok = true) {pubIo : List (BitVec 64)} {w : Nat → BitVec 64}
     (hsat : (updateCircuit U).Sat pubIo w) :
-    ∃ P P' : Node, Wf true P ∧ P.isStub = false ∧ rootOf P = pubBytes pubIo 0 ∧
+    ∃ P P' : Node, P = updPath U w (Sym.pubNat pubIo 2) ∧ Wf true P ∧ P.isStub = false ∧
+      rootOf P = pubBytes pubIo 0 ∧
       P.get U.key = some (some (rlpBytes (beBytes (Sym.pubNat pubIo 2)))) ∧
       P.storeAll [(U.key, Sym.pubNat pubIo 3)] = some P' ∧ rootOf P' = pubBytes pubIo 1 := by
-  obtain ⟨hpub, P, P', hwf, hst, hr, hg, hs, hr'⟩ := SlabM.run_sound (updateM_sound w U hU) hsat
-  generalize ((updateM U).run SlabSt.empty).1 = pub at hpub hwf hst hr hg hs hr'
+  obtain ⟨hpub, P, P', hP, hwf, hst, hr, hg, hs, hr'⟩ := SlabM.run_sound (updateM_soundAt w U hU) hsat
+  have h0 : (((updateM U).run SlabSt.empty).1.words.headD default).idx = 0 := by
+    simp only [updateM, SlabM.run_bind, SlabM.run_pure]; rfl
+  rw [h0] at hP
+  generalize ((updateM U).run SlabSt.empty).1 = pub at hpub hP hwf hst hr hg hs hr'
   have hch : ∀ i, PanZk.Zkvm.Word256.linsVal w (Sym.chunk pub.words i) = Sym.pubNat pubIo i := by
     intro i; rw [Sym.linsVal_chunk, hpub]; rfl
   have hb : ∀ i, wordBytes w (((pub.words.drop (4 * i)).take 4).map (·.idx)) = pubBytes pubIo i := by
     intro i; rw [wordBytes_idx, pubBytes, hpub, WVec.vals, List.map_take, List.map_drop]
-  rw [hch] at hg hs
-  refine ⟨P, P', hwf, hst, ?_, hg, hs, ?_⟩
+  rw [hch] at hg hs hP
+  refine ⟨P, P', hP, hwf, hst, ?_, hg, hs, ?_⟩
   · rw [hr, ← hb 0]; simp
   · rw [hr', ← hb 1]
 
@@ -1250,18 +1304,21 @@ under the published root before; either two of the nodes that `P` and `T` hash h
 Keccak-256 digest, or `T` holds the published value before at `U.key`, and the
 published post-state root is the root of every trie in that shape holding `T`'s contents with
 the published value after written at `U.key`: the storage root Ethereum assigns after the write.
+The path is the one the witness spells (`updPath`), so the collision is among nodes of the
+witness's path and of `T`.
 Who discharges the hypotheses: `CanonRoot 64 T`, `Vals T` and `rootOf T = pubBytes pubIo 0` are
 facts about the chain's state that the verifier checks the pre-state root against; `U.ok` and
 the key's shape are `decide` on the concrete update. -/
 theorem update_root (U : Update) (hU : U.ok = true) (hk : U.key.length = 64) (hkn : Nibs U.key)
     {pubIo : List (BitVec 64)} {w : Nat → BitVec 64} (hsat : (updateCircuit U).Sat pubIo w)
     (T : Node) (hT : CanonRoot 64 T) (hv : Vals T) (hroot : rootOf T = pubBytes pubIo 0) :
-    ∃ P : Node, Wf true P ∧ rootOf P = pubBytes pubIo 0 ∧ (Clash (P.nodes ++ T.nodes) ∨
+    ∃ P : Node, P = updPath U w (Sym.pubNat pubIo 2) ∧ Wf true P ∧ rootOf P = pubBytes pubIo 0 ∧
+      (Clash (P.nodes ++ T.nodes) ∨
       (T.get U.key = some (some (rlpBytes (beBytes (Sym.pubNat pubIo 2)))) ∧
       ∀ V, CanonRoot 64 V → (∀ k, k.length = 64 → V.get k = readAfter [(U.key, Sym.pubNat pubIo 3)] T.get k) →
         rootOf V = pubBytes pubIo 1)) := by
-  obtain ⟨P, P', hwf, hst, hr, hg, hs, hr'⟩ := update_proved U hU hsat
-  refine ⟨P, hwf, hr, ?_⟩
+  obtain ⟨P, P', hP, hwf, hst, hr, hg, hs, hr'⟩ := update_proved U hU hsat
+  refine ⟨P, hP, hwf, hr, ?_⟩
   rw [← hr']
   exact write_root hwf hst hT hv (hr.trans hroot.symm) hk hkn hg hs
 
@@ -1385,6 +1442,22 @@ def AcctConcl (U : AcctUpdate) (w : Nat → BitVec 64) (pub : List WWord) : Prop
     P.put U.key (acctRLP U.acct (wordBytes w (((pub.drop 12).take 4).map (·.idx)))) = some P' ∧
     rootOf P' = wordBytes w (((pub.drop 4).take 4).map (·.idx))
 
+/-- `AcctConcl` with the opened path named: the path the witness spells above the account leaf
+before, its stub digests read from the words at `sb`. -/
+def AcctConclAt (U : AcctUpdate) (w : Nat → BitVec 64) (sb : Nat) (pub : List WWord) : Prop :=
+  ∃ P P' : Node,
+    P = build w sb 0 U.levels (acctNode U.leaf U.acct (wordBytes w (((pub.drop 8).take 4).map (·.idx)))) ∧
+    Wf true P ∧ P.isStub = false ∧ P'.isStub = false ∧
+    rootOf P = wordBytes w ((pub.take 4).map (·.idx)) ∧
+    P.get U.key = some (some (acctRLP U.acct (wordBytes w (((pub.drop 8).take 4).map (·.idx))))) ∧
+    P.put U.key (acctRLP U.acct (wordBytes w (((pub.drop 12).take 4).map (·.idx)))) = some P' ∧
+    rootOf P' = wordBytes w (((pub.drop 4).take 4).map (·.idx))
+
+theorem AcctConclAt.levels_nil {U : AcctUpdate} {w : Nat → BitVec 64} (a b : Nat) (pub : List WWord)
+    (hn : U.levels = []) : AcctConclAt U w a pub ↔ AcctConclAt U w b pub := by
+  unfold AcctConclAt
+  rw [hn]; rfl
+
 theorem acctNode_inner (p : List Nat) (A : AcctConst) (s : Raw) : (acctNode p A s).inner = true := rfl
 
 theorem acct_put (p : List Nat) (A : AcctConst) (s s' : Raw) :
@@ -1417,9 +1490,9 @@ theorem acctBodyW_noPub (U : AcctUpdate) (pub : WVec 16) (st : WVec (64 * U.leve
   refine Sym.NoPub.bind (Sym.NoPub.of fun _ => rfl) fun _ => ?_
   exact Sym.NoPub.of fun _ => rfl
 
-theorem acctBodyW_sound (w : Nat → BitVec 64) (U : AcctUpdate) (hU : U.ok = true) (pub : WVec 16)
+theorem acctBodyW_soundAt (w : Nat → BitVec 64) (U : AcctUpdate) (hU : U.ok = true) (pub : WVec 16)
     (st : WVec (64 * U.levels.length)) :
-    SlabSound w (acctBodyW U pub st) (fun _ => AcctConcl U w pub.words) := by
+    SlabSound w (acctBodyW U pub st) (fun _ => AcctConclAt U w (st.words.headD default).idx pub.words) := by
   simp only [AcctUpdate.ok, Bool.and_eq_true, List.all_eq_true, decide_eq_true_eq, beq_iff_eq] at hU
   obtain ⟨⟨⟨⟨⟨⟨hlv, hleaf⟩, hll⟩, hn⟩, hb⟩, hcode⟩, hc⟩ := hU
   have hpl : pub.words.length = 16 := pub.len_eq
@@ -1435,7 +1508,7 @@ theorem acctBodyW_sound (w : Nat → BitVec 64) (U : AcctUpdate) (hU : U.ok = tr
   have e1 := eqRows_vals w _ _ (by simp [rp.len_eq, hpl]) hr1
   have e2 := eqRows_vals w _ _ (by simp [rq.len_eq, hpl]) hr2
   have hlv' : ∀ l ∈ U.levels, l.ok = true := hlv
-  generalize (st.words.headD default).idx = sb at hrp hrq
+  generalize (st.words.headD default).idx = sb at hrp hrq ⊢
   have hwf : Wf true (acctNode U.leaf U.acct (wordBytes w (((pub.words.drop 8).take 4).map (·.idx)))) := by
     exact .leaf (fun a ha => hleaf a ha) hll
       (acctRLP_small _ _ hn hb hcode (by rw [wordBytes_length, h4 8 (by decide)]))
@@ -1443,7 +1516,7 @@ theorem acctBodyW_sound (w : Nat → BitVec 64) (U : AcctUpdate) (hU : U.ok = tr
       (acctNode U.leaf U.acct (wordBytes w (((pub.words.drop 8).take 4).map (·.idx))))) :=
     wf_build w sb _ hwf U.levels 0 hlv'
   refine ⟨_, build w sb 0 U.levels (acctNode U.leaf U.acct (wordBytes w (((pub.words.drop 12).take 4).map (·.idx)))),
-    hW, ?_, ?_, ?_, ?_, ?_, ?_⟩
+    rfl, hW, ?_, ?_, ?_, ?_, ?_, ?_⟩
   · exact build_not_stub w sb 0 U.levels _ (acctNode_inner _ _ _)
   · exact build_not_stub w sb 0 U.levels _ (acctNode_inner _ _ _)
   · unfold Digest at hrp; unfold rootOf
@@ -1454,6 +1527,21 @@ theorem acctBodyW_sound (w : Nat → BitVec 64) (U : AcctUpdate) (hU : U.ok = tr
     exact put_build w sb U.leaf _ _ _ (acct_put U.leaf U.acct _ _) U.levels 0 hlv'
   · unfold Digest at hrq; unfold rootOf
     rw [← hrq, wordBytes_vals, wordBytes_idx, WVec.vals, e2]
+theorem acctBodyW_sound (w : Nat → BitVec 64) (U : AcctUpdate) (hU : U.ok = true) (pub : WVec 16)
+    (st : WVec (64 * U.levels.length)) :
+    SlabSound w (acctBodyW U pub st) (fun _ => AcctConcl U w pub.words) :=
+  (acctBodyW_soundAt w U hU pub st).weaken fun _ ⟨P, P', _, h⟩ => ⟨P, P', h⟩
+
+/-- The account circuit's path, with stub digests from the words that follow the 16 public ones. -/
+theorem acctM_path (w : Nat → BitVec 64) (U : AcctUpdate) (hU : U.ok = true) :
+    SlabSound w (acctM U) (fun pub => AcctConclAt U w ((pub.words.headD default).idx + 16) pub.words) := by
+  refine ⟨fun s hrows => ?_⟩
+  simp only [acctM, SlabM.run_bind, SlabM.run_pure] at hrows ⊢
+  have h := (acctBodyW_soundAt w U hU _ _).hold _ hrows
+  by_cases hn : U.levels = []
+  · exact (AcctConclAt.levels_nil _ _ _ hn).mp h
+  · rw [allocPrivVec_head (by intro h0; exact hn (List.eq_nil_of_length_eq_zero (by omega)))] at h
+    exact h
 
 theorem acctM_sound (w : Nat → BitVec 64) (U : AcctUpdate) (hU : U.ok = true) :
     SlabSoundPub w (acctM U) (fun pub => pub.vals w) (fun pub => AcctConcl U w pub.words) := by
@@ -1503,9 +1591,19 @@ theorem put_root {P P' T : Node} (hwf : Wf true P) (hst : P.isStub = false) (hst
 
 #assert_std_axioms put_root
 
+/-- The opened path the account circuit's witness `w` spells above the account leaf with storage
+root `s`: its stub digests are the words from 16 on. -/
+def acctPath (U : AcctUpdate) (w : Nat → BitVec 64) (s : Raw) : Node :=
+  build w 16 0 U.levels (acctNode U.leaf U.acct s)
+
+theorem acctM_soundAt (w : Nat → BitVec 64) (U : AcctUpdate) (hU : U.ok = true) :
+    SlabSoundPub w (acctM U) (fun pub => pub.vals w)
+      (fun pub => AcctConclAt U w ((pub.words.headD default).idx + 16) pub.words) :=
+  ⟨(acctM_sound w U hU).pub_map, acctM_path w U hU⟩
+
 /-- **An accepted account update moves the state root.** For every state trie `T` in Ethereum's
 shape (keys of 64 nibbles, values shorter than `2 ^ 32` bytes) whose root is the published
-state root before: the witness opens a path `P` under that root, and either two of the nodes that
+state root before: the witness opens a path `P` under that root (the one it spells, `acctPath`), and either two of the nodes that
 `P` and `T` hash have one Keccak-256 digest, or `T` holds at
 `U.key` the account with the kept nonce, balance and code hash and the published storage root
 before, and the published state root after is the root of every trie in that shape holding
@@ -1515,21 +1613,25 @@ chain's state; `U.ok` and the key's shape are `decide` on the concrete update. -
 theorem acct_root (U : AcctUpdate) (hU : U.ok = true) (hk : U.key.length = 64) (hkn : Nibs U.key)
     {pubIo : List (BitVec 64)} {w : Nat → BitVec 64} (hsat : (acctCircuit U).Sat pubIo w)
     (T : Node) (hT : CanonRoot 64 T) (hv : Vals T) (hroot : rootOf T = pubBytes pubIo 0) :
-    ∃ P : Node, Wf true P ∧ rootOf P = pubBytes pubIo 0 ∧ (Clash (P.nodes ++ T.nodes) ∨
+    ∃ P : Node, P = acctPath U w (pubBytes pubIo 2) ∧ Wf true P ∧ rootOf P = pubBytes pubIo 0 ∧
+      (Clash (P.nodes ++ T.nodes) ∨
       (T.get U.key = some (some (acctRLP U.acct (pubBytes pubIo 2))) ∧
       ∀ V, CanonRoot 64 V → (∀ k, k.length = 64 → V.get k =
           if k = U.key then some (some (acctRLP U.acct (pubBytes pubIo 3))) else T.get k) →
         rootOf V = pubBytes pubIo 1)) := by
-  obtain ⟨hpub, P, P', hwf, hst, hst', hr, hg, hs, hr'⟩ := SlabM.run_sound (acctM_sound w U hU) hsat
-  generalize ((acctM U).run SlabSt.empty).1 = pub at hpub hwf hst hst' hr hg hs hr'
+  obtain ⟨hpub, P, P', hP, hwf, hst, hst', hr, hg, hs, hr'⟩ := SlabM.run_sound (acctM_soundAt w U hU) hsat
+  have h0 : (((acctM U).run SlabSt.empty).1.words.headD default).idx = 0 := by
+    simp only [acctM, SlabM.run_bind, SlabM.run_pure]; rfl
+  rw [h0] at hP
+  generalize ((acctM U).run SlabSt.empty).1 = pub at hpub hP hwf hst hst' hr hg hs hr'
   have hb : ∀ i, wordBytes w (((pub.words.drop (4 * i)).take 4).map (·.idx)) = pubBytes pubIo i := by
     intro i; rw [wordBytes_idx, pubBytes, hpub, WVec.vals, List.map_take, List.map_drop]
   have hb2 := hb 2; have hb3 := hb 3
   simp only [show 4 * 2 = 8 by rfl, show 4 * 3 = 12 by rfl] at hb2 hb3
-  rw [hb2] at hg; rw [hb3] at hs
+  rw [hb2] at hg hP; rw [hb3] at hs
   have hr0 : rootOf P = pubBytes pubIo 0 := by rw [hr, ← hb 0]; simp
   have hr1 : rootOf P' = pubBytes pubIo 1 := by rw [hr', ← hb 1]
-  refine ⟨P, hwf, hr0, ?_⟩
+  refine ⟨P, hP, hwf, hr0, ?_⟩
   rw [← hr1]
   exact put_root hwf hst hst' hT hv (hr0.trans hroot.symm) hk hkn hg hs
 
