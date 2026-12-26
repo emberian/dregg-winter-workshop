@@ -51,7 +51,8 @@ def numCranks : Nat := 4
 /-- Queries verified per crank transaction (`33` full witness + structure BaseFold trajectories). -/
 def crankQueries : Nat := 33
 
-/-- Total BaseFold query trajectories verified before `status = 2` (`4 * 33 = 132`, `< 2^{-120}` error). -/
+/-- The four cranks check 132 trajectories. At agreement at most 17/32,
+132 independent samples give an error below 2⁻¹²⁰. -/
 def numQueries : Nat := numCranks * crankQueries
 
 /-- Number of BaseFold folding stages for Witness (`5` stages × `1` variable/stage = `5` variables). -/
@@ -370,16 +371,57 @@ def verifyBatchCommitments (payload : List UInt8) : Bool :=
 
 /-! ## Transcript Replay, Algebraic Checks & Complete `deciderAcceptsPayload` -/
 
-/-- Replay the full Fiat–Shamir transcript on `payload` (`payload.length == payloadBytes`),
-returning `(algebraOk, deciderKeyId, witChals, structChals, finalWit, finalStruct, dQuery0)`. -/
-def replayTranscriptAndAlgebra (payload : List UInt8) :
-    Bool × List UInt8 × List K192 × List K192 × K192 × K192 × List UInt8 :=
-  let mosvkDescRaw := (payload.drop offMosvkDesc).take mosvkDescBytesLen
-  let gbfRoot := (payload.drop offGbfRoot).take 32
-  let descValid := mosvkDescRaw == expectedMosvkDescBytes
-  let deciderKeyId := deriveDeciderKeyId mosvkDescRaw gbfRoot
+/-- A, B, C and the constant column. -/
+structure Projections where
+  a : K192
+  b : K192
+  c : K192
+  d : K192
+  deriving DecidableEq
 
-  -- Initial transcript state absorbs (deciderKeyId || payload[0..400))
+def Projections.combine (v : Projections) (g : K192) : K192 :=
+  add v.a (mul g (add v.b (mul g (add v.c (mul g v.d)))))
+
+def Projections.gate (v : Projections) : K192 :=
+  add (mul v.a v.b) (add v.c v.d)
+
+def Projections.inner (m : Projections) (g z : K192) : K192 :=
+  add (mul (add m.a (mul g (add m.b (mul g m.c)))) z) (mul (mul (mul g g) g) m.d)
+
+def Projections.select (m : Projections) (rs : List K192) : K192 :=
+  mleEvalPoly [m.a, m.b, m.c, m.d] rs
+
+/-- Retain the actual Fiat–Shamir points and endpoints for the acceptance theorem. -/
+structure Replay where
+  tau : List K192
+  rx : List K192
+  ry0 : K192
+  tailPoint : List K192
+  rs : List K192
+  gamma : K192
+  outerClaim : K192
+  innerClaim : K192
+  gates : Projections
+  matrices : Projections
+  witness : K192
+  querySeed : List UInt8
+
+def Replay.matrixPoint (r : Replay) : List K192 := r.rx ++ (r.ry0 :: r.tailPoint)
+
+def Replay.algebra (r : Replay) (frame : List UInt8) : Bool :=
+  decide (mul (eqPolyEval r.tau r.rx) r.gates.gate = r.outerClaim) &&
+  decide (r.matrices.inner r.gamma
+    (evalCombinedStateZ r.ry0 r.witness (evalFramePubAt frame r.tailPoint)) = r.innerClaim)
+
+def Replay.queries (r : Replay) (payload : List UInt8) : Bool :=
+  (verifyQueryRange payload r.tailPoint (r.matrixPoint ++ r.rs) r.witness
+    (r.matrices.select r.rs) numQueries 0 r.querySeed).1
+
+def payloadDeciderKeyId (payload : List UInt8) : List UInt8 :=
+  deriveDeciderKeyId ((payload.drop offMosvkDesc).take mosvkDescBytesLen) ((payload.drop offGbfRoot).take 32)
+
+def replay (payload : List UInt8) : Replay :=
+  let deciderKeyId := payloadDeciderKeyId payload
   let dInit := Dsig.Sha256.sha256 (deciderKeyId ++ payload.take 400)
   let dTau0 := Dsig.Sha256.sha256 dInit
   let tau0 := challengeOfDigest dTau0
@@ -401,14 +443,11 @@ def replayTranscriptAndAlgebra (payload : List UInt8) :
   let vB := elemAt payload 600
   let vC := elemAt payload 624
   let vK := elemAt payload 648
-  let eqVal := eqPolyEval [tau0, tau1] [rx0, rx1]
-  let gateVal := add (mul vA vB) (add vC vK)
-  let outerOk := decide (mul eqVal gateVal = outClaim2)
-
+  let gates : Projections := ⟨vA, vB, vC, vK⟩
   -- Absorb (v_A, v_B, v_C, v_K) and squeeze combiner gamma
   let dGamma := Dsig.Sha256.sha256 (dAfterSR1 ++ (payload.drop offGateClaims).take 96)
   let gamma := challengeOfDigest dGamma
-  let inClaim0 := add vA (mul gamma (add vB (mul gamma (add vC (mul gamma vK)))))
+  let inClaim0 := gates.combine gamma
 
   -- Phase 2: 6-round degree-2 inner sumcheck interleaved in lockstep with BaseFold roots
   let dIn0 := Dsig.Sha256.sha256 (dGamma ++ (payload.drop offInnerR0).take 48)
@@ -447,23 +486,21 @@ def replayTranscriptAndAlgebra (payload : List UInt8) :
   let finalMC  := elemAt payload 1256
   let finalMD  := elemAt payload 1280
 
-  let witChals := [ry1, ry2, ry3, ry4, ry5]
-  let xPubEval := evalFramePubAt payload witChals
-  let zEval := evalCombinedStateZ ry0 finalWit xPubEval
-  let mComb := add finalMA (mul gamma (add finalMB (mul gamma finalMC)))
-  let gamma2 := mul gamma gamma
-  let gamma3 := mul gamma2 gamma
-  let innerLhs := add (mul mComb zEval) (mul gamma3 finalMD)
-  let innerOk := decide (innerLhs = inClaim6)
-
   let dRs0 := Dsig.Sha256.sha256 (dAfterR5 ++ (payload.drop offFinals).take 120)
   let rs0 := challengeOfDigest dRs0
   let dRs1 := Dsig.Sha256.sha256 dRs0
   let rs1 := challengeOfDigest dRs1
-  let finalStruct := mleEvalPoly [finalMA, finalMB, finalMC, finalMD] [rs0, rs1]
-  let structChals := [rx0, rx1, ry0, ry1, ry2, ry3, ry4, ry5, rs0, rs1]
+  ⟨[tau0,tau1], [rx0,rx1], ry0, [ry1,ry2,ry3,ry4,ry5], [rs0,rs1], gamma,
+   outClaim2, inClaim6, gates, ⟨finalMA,finalMB,finalMC,finalMD⟩, finalWit, dRs1⟩
 
-  (descValid && outerOk && innerOk, deciderKeyId, witChals, structChals, finalWit, finalStruct, dRs1)
+def canonicalDescriptor (payload : List UInt8) : Bool :=
+  (payload.drop offMosvkDesc).take mosvkDescBytesLen == expectedMosvkDescBytes
+
+def replayTranscriptAndAlgebra (payload : List UInt8) :
+    Bool × List UInt8 × List K192 × List K192 × K192 × K192 × List UInt8 :=
+  let r := replay payload
+  (canonicalDescriptor payload && r.algebra (payload.take frameBytes), payloadDeciderKeyId payload,
+   r.tailPoint, r.matrixPoint ++ r.rs, r.witness, r.matrices.select r.rs, r.querySeed)
 
 /-- **Pure Lean Circuit-Bound Root Binary Decider Predicate (`deciderAcceptsPayload`)**:
 Holds iff `payload` has exact length `392,152`, carries canonical `MOSDESC1` subcube descriptor,
@@ -474,21 +511,14 @@ BaseFold query trajectories at rate `1/16`. -/
 def deciderAcceptsPayload (payload : List UInt8) : Bool :=
   if payload.length != payloadBytes then false
   else
-    let (algOk, _, witChals, structChals, finalWit, finalStruct, dQ0) :=
-      replayTranscriptAndAlgebra payload
-    let batchesOk := verifyBatchCommitments payload
-    let (queriesOk, _) :=
-      verifyQueryRange payload witChals structChals finalWit finalStruct numQueries 0 dQ0
-    algOk && batchesOk && queriesOk
+    let r := replay payload
+    canonicalDescriptor payload && r.algebra (payload.take frameBytes) &&
+      verifyBatchCommitments payload && r.queries payload
 
 /-- Header commitment stored at `state[72..104)` (`SHA-256(payload[0..1432))`, binding `RootPublicFrame`,
 `.mosvk`, all BaseFold oracle roots, sumcheck messages, and all 4 query-batch SHA-256 digests). -/
 def payloadHeaderSha256 (payload : List UInt8) : List UInt8 :=
   Dsig.Sha256.sha256 (payload.take headerPrefixBytes)
-
-/-- Extract the circuit-pinned `decider_key_id` from `payload`. -/
-def payloadDeciderKeyId (payload : List UInt8) : List UInt8 :=
-  deriveDeciderKeyId ((payload.drop offMosvkDesc).take mosvkDescBytesLen) ((payload.drop offGbfRoot).take 32)
 
 /-- **Pure Lean `SSQBDEC1` 448-Byte State-Account Contract (`ValidDecidedStateAccount`)**:
 Preserves the exact 448-byte `SSQBDEC1` state-account layout consumed by `OP_SETTLE (3)`,

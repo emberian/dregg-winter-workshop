@@ -6,10 +6,11 @@
 //! that a ledger ran.
 
 use super::super::{
-    FUEL, ProvingTape, Root, StepError, batch_statement, chain, flows,
+    FUEL, ProvingTape, Root, StepError, chain, flows,
     fold::{Child, FoldBook, Keys, Told, fold_book},
     l1::{L1Proof, Opening1},
 };
+use crate::sem_vm::{SemOutcome, SemVmStatement};
 use dsig_binfield::{
     BinExt192 as E, BinTranscript, GF2_64,
     mosaic_gbf2::{
@@ -78,19 +79,51 @@ struct Boundary {
     shape: Root,
 }
 
-impl Boundary {
-    fn of(t: &Told, shape: Root) -> Self {
-        Self {
-            words: [
-                t.inst.as_slice(),
-                &t.pre,
-                &t.post,
-                &[t.acts],
-                &chain(&t.claims),
-                &flows(1, &t.deposits),
-                &flows(2, &t.exits),
-            ]
-            .concat(),
+/// Fixed public input to the receiver. The action count and the three
+/// ordered digests are the fold book's outputs. Exit count and total must
+/// come from the receiver's own accounting of the exit list. The book
+/// authenticates the digest of that list, not these two aggregates.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RootStatement {
+    pub inst: Root,
+    pub pre: Root,
+    pub post: Root,
+    pub acts: u64,
+    pub claims: Root,
+    pub inputs: Root,
+    pub exits: Root,
+    pub exits_count: u64,
+    pub exits_total: u64,
+}
+
+impl RootStatement {
+    /// Form once when recording the ordered lists. A caller still has to
+    /// discharge the claims named by the claims digest.
+    pub fn from_told(t: &Told) -> Result<Self> {
+        Ok(Self {
+            inst: t.inst,
+            pre: t.pre,
+            post: t.post,
+            acts: t.acts,
+            claims: chain(&t.claims),
+            inputs: flows(1, &t.deposits),
+            exits: flows(2, &t.exits),
+            exits_count: t.exits.len() as u64,
+            exits_total: t
+                .exits
+                .iter()
+                .try_fold(0u64, |a, x| a.checked_add(x.n))
+                .ok_or(StepError::Refused)?,
+        })
+    }
+
+    fn outputs(&self) -> Vec<u64> {
+        [&[self.acts][..], &self.claims, &self.inputs, &self.exits].concat()
+    }
+
+    fn boundary(&self, shape: Root) -> Boundary {
+        Boundary {
+            words: [self.inst.as_slice(), &self.pre, &self.post, &self.outputs()].concat(),
             shape,
         }
     }
@@ -157,10 +190,13 @@ impl Pair {
 
     // The two public tables of each child are available in full. Open the
     // actual subcubes at the verifier's x points, even at internal nodes.
-    fn check(self, proof: &Gbf2BatchFoldProof<E>, root: bool) -> Result<[Wire; 8]> {
-        let mut state = DeferredAccState::new();
+    fn check(
+        self,
+        proof: &Gbf2BatchFoldProof<E>,
+        state: &mut DeferredAccState<E>,
+    ) -> Result<[Wire; 8]> {
         let mut tr = self.tr;
-        verify_gbf2_batch_fold(&mut tr, &mut state, &self.claims, proof)
+        verify_gbf2_batch_fold(&mut tr, state, &self.claims, proof)
             .map_err(|_| StepError::Refused)?;
         let [ob] = state.pending_reduced.as_slice() else {
             return Err(StepError::Refused);
@@ -194,12 +230,25 @@ impl Pair {
         state
             .discharge_next_reduced_fold(&e, &s)
             .map_err(|_| StepError::Refused)?;
-        if !state.decider_checks_pass()
-            || (root && (!state.decide_root_flush() || !state.is_flushed()))
-        {
+        if !state.decider_checks_pass() {
             return Err(StepError::Refused);
         }
         Ok(w.map(wire))
+    }
+
+    // A single decision promotes all accumulated child claims. At the
+    // receiver LastProof already authenticates the folded statement,
+    // so only its final pair needs to be replayed.
+    fn finish(
+        self,
+        proof: &Gbf2BatchFoldProof<E>,
+        state: &mut DeferredAccState<E>,
+    ) -> Result<[Wire; 8]> {
+        let w = self.check(proof, state)?;
+        if !state.decide_root_flush() || !state.is_flushed() {
+            return Err(StepError::Refused);
+        }
+        Ok(w)
     }
 }
 
@@ -241,27 +290,22 @@ pub fn registration() -> MosaicVkArtifact {
 
 /// The expected frame comes from the receiver. Check every ledger field
 /// against the proved statement and the ordered lists it names.
-fn root_pair(t: &Told, registry: Root, frame: &Frame) -> Result<Pair> {
+fn root_pair(t: &RootStatement, registry: Root, frame: &Frame) -> Result<Pair> {
     let words: [u64; 32] =
         std::array::from_fn(|i| u64::from_le_bytes(frame[8 * i..8 * i + 8].try_into().unwrap()));
     let (inst, f, _, _) = RootPublicFrame::from_decider_words(&words);
-    let total = t
-        .exits
-        .iter()
-        .try_fold(0u64, |a, x| a.checked_add(x.n))
-        .ok_or(StepError::Refused)?;
     if inst != t.inst
         || f.pre_root != t.pre
         || f.post_root != t.post
-        || f.inputs_chain != flows(1, &t.deposits)
-        || f.exits_root != flows(2, &t.exits)
-        || f.exits_count != t.exits.len() as u64
-        || f.exits_total != total
+        || f.inputs_chain != t.inputs
+        || f.exits_root != t.exits
+        || f.exits_count != t.exits_count
+        || f.exits_total != t.exits_total
     {
         return Err(StepError::Refused);
     }
     Ok(Pair::new([
-        Boundary::of(t, registry),
+        t.boundary(registry),
         Boundary {
             words: words.to_vec(),
             shape: f.roster_or_qax_root,
@@ -284,10 +328,15 @@ pub struct Reduction {
 }
 
 impl Reduction {
-    fn prove(t: &Told, registry: Root, frame: &Frame) -> Result<Self> {
+    fn prove(
+        t: &RootStatement,
+        registry: Root,
+        frame: &Frame,
+        state: &mut DeferredAccState<E>,
+    ) -> Result<Self> {
         let pair = root_pair(t, registry, frame)?;
         let fold = pair.prove()?;
-        let w = assignment(frame, pair.check(&fold, true)?);
+        let w = assignment(frame, pair.finish(&fold, state)?);
         let c = circuit();
         let payload = c
             .prove(sha, c.key_id(sha), frame, &w)
@@ -295,13 +344,13 @@ impl Reduction {
         Ok(Self { fold, payload })
     }
 
-    fn check(&self, t: &Told, registry: Root, frame: &Frame, mosvk: &[u8]) -> Result<()> {
+    fn check(&self, t: &RootStatement, registry: Root, frame: &Frame, mosvk: &[u8]) -> Result<()> {
         if MosaicVkArtifact::from_mosvk_bytes(mosvk) != Some(registration()) {
             return Err(StepError::Refused);
         }
         let w = assignment(
             frame,
-            root_pair(t, registry, frame)?.check(&self.fold, true)?,
+            root_pair(t, registry, frame)?.finish(&self.fold, &mut DeferredAccState::new())?,
         );
         let opened = ssqbdec1::verify(sha, circuit().key_id(sha), frame, &self.payload)
             .map_err(|_| StepError::Refused)?;
@@ -319,6 +368,7 @@ struct Node<T> {
 }
 
 fn merge<T>(
+    state: &mut DeferredAccState<E>,
     l: Node<T>,
     r: Node<T>,
     prove: impl FnOnce(&Told, T, T) -> Result<(Root, T)>,
@@ -328,11 +378,11 @@ fn merge<T>(
         .then(&r.told)
         .ok_or(StepError::Shape("discontinuous or oversized span"))?;
     let pair = Pair::new([
-        Boundary::of(&l.told, l.shape),
-        Boundary::of(&r.told, r.shape),
+        RootStatement::from_told(&l.told)?.boundary(l.shape),
+        RootStatement::from_told(&r.told)?.boundary(r.shape),
     ]);
     let fold = pair.prove()?;
-    pair.check(&fold, false)?;
+    pair.check(&fold, state)?;
     let (shape, proof) = prove(&told, l.proof, r.proof)?;
     Ok(Node { told, shape, proof })
 }
@@ -364,8 +414,9 @@ impl Settlement {
         let leaves = leaves
             .into_iter()
             .map(|(t, name)| node(t.told()?, t.prove_child(name, seed.borrow_mut()())?));
+        let mut state = DeferredAccState::new();
         let tree = dyadic(leaves, |l, r| {
-            merge(l, r, |t, a, b| {
+            merge(&mut state, l, r, |t, a, b| {
                 let proof =
                     fold_book().prove_child(&t.inst, keys, &[&a, &b], seed.borrow_mut()())?;
                 Ok((
@@ -376,7 +427,8 @@ impl Settlement {
         })?;
         let told = tree.told;
         let last = root.prove_l1(&told.inst, keys, &tree.proof, opening, entropy())?;
-        let reduction = Reduction::prove(&told, keys.digest(), frame)?;
+        let statement = RootStatement::from_told(&told)?;
+        let reduction = Reduction::prove(&statement, keys.digest(), frame, &mut state)?;
         Ok((Self { last, reduction }, told))
     }
 
@@ -391,17 +443,36 @@ impl Settlement {
         frame: &Frame,
         mosvk: &[u8],
     ) -> Result<()> {
+        let statement = RootStatement::from_told(t)?;
+        self.verify_root(root, keys, opening, &statement, frame, mosvk)
+    }
+
+    /// Verify against the receiver's own fixed-size statement and frame.
+    /// This path has no access to the list of batches, claims, deposits,
+    /// exits or the prover's accumulator.
+    pub fn verify_root(
+        &self,
+        root: &FoldBook,
+        keys: &Keys,
+        opening: Opening1,
+        t: &RootStatement,
+        frame: &Frame,
+        mosvk: &[u8],
+    ) -> Result<()> {
         let s = &self.last.statement;
-        let mut expected = batch_statement(
-            &t.inst,
-            &t.pre,
-            &t.post,
-            t.acts,
-            &chain(&t.claims),
-            [&t.deposits, &t.exits],
-            [FUEL, s.ret0, s.fuel_out],
-        );
-        expected.entry_region = 9;
+        let expected = SemVmStatement {
+            entry_region: 9,
+            arg0: 0,
+            arg1: 0,
+            fuel_limit: FUEL,
+            pre_root: t.pre,
+            ret0: s.ret0,
+            fuel_out: s.fuel_out,
+            outcome: SemOutcome::Ok,
+            settled_root: t.post,
+            args: t.inst.to_vec(),
+            outs: t.outputs(),
+        };
         if expected != *s
             || self.last.opening != opening
             || root.root_registry() != Some(keys.digest())
@@ -481,16 +552,23 @@ mod tests {
         assert_eq!(shapes.len(), 3);
         let start = std::time::Instant::now();
         let registry = chain(&shapes.into_iter().collect::<Vec<_>>());
+        let mut state = DeferredAccState::new();
         let tree = dyadic(nodes, |l, r| {
-            merge(l, r, |_, a, b| Ok((registry, a.max(b) + 1)))
+            merge(&mut state, l, r, |_, a, b| Ok((registry, a.max(b) + 1)))
         })
         .unwrap();
         assert_eq!(tree.proof, 3);
-        let t = tree.told;
+        assert_eq!(state.claims_root.len(), 8);
+        assert!(state.pending_reduced.is_empty());
+        assert!(state.decided.is_empty());
+        assert_eq!(state.last_decider_verdict, None);
+        let t = RootStatement::from_told(&tree.told).unwrap();
         assert_eq!((t.pre, t.post), (pre, at.root()));
-        let mut wrong = t.clone();
+        let mut wrong = t;
         wrong.pre[0] ^= 1;
-        assert!(wrong.then(&wrong).is_none());
+        let mut discontinuous = tree.told;
+        discontinuous.pre = wrong.pre;
+        assert!(discontinuous.then(&discontinuous).is_none());
         let frame: Frame = bytes(
             &RootPublicFrame {
                 pre_root: pre,
@@ -501,7 +579,11 @@ mod tests {
         )
         .try_into()
         .unwrap();
-        let mut p = Reduction::prove(&t, registry, &frame).unwrap();
+        let mut p = Reduction::prove(&t, registry, &frame, &mut state).unwrap();
+        assert!(state.is_flushed());
+        assert_eq!(state.last_decider_verdict, Some(true));
+        assert_eq!(state.decided.len(), 10);
+        assert_eq!(state.phase_count, 10);
         let elapsed = start.elapsed();
         let mut key = registration().to_mosvk_bytes();
         let started = std::time::Instant::now();
@@ -524,6 +606,95 @@ mod tests {
         p.fold.final_struct_val += E::ONE;
         p.fold.final_eval_val += E::ONE;
         assert!(p.check(&t, registry, &frame, &key).is_err());
+    }
+
+    // Run the exact root payload of this span through the emitted program.
+    // The frame and registry are already checked by Settlement::verify.
+    fn crank_root(payload: &[u8], frame: &Frame) {
+        use litesvm::LiteSVM;
+        use solana_account::Account;
+        use solana_address::Address;
+        use solana_instruction::{AccountMeta, Instruction};
+        use solana_keypair::Keypair;
+        use solana_signer::Signer;
+        use solana_transaction::Transaction;
+
+        let [program, proof, state] = [174, 175, 176].map(|b| Address::new_from_array([b; 32]));
+        let budget = Address::from_str_const("ComputeBudget111111111111111111111111111111");
+        let mut svm = LiteSVM::new();
+        let payer = Keypair::new();
+        svm.airdrop(&payer.pubkey(), 10_000_000_000).unwrap();
+        svm.add_program_from_file(
+            program,
+            concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../../../dsig-v2/crates/crossing-counter-sbf/artifacts/decider.so"
+            ),
+        )
+        .unwrap();
+        let account = |owner, data| Account {
+            lamports: 4_000_000_000,
+            owner,
+            data,
+            ..Account::default()
+        };
+        svm.set_account(state, account(program, vec![0; 448]))
+            .unwrap();
+        svm.set_account(
+            proof,
+            account(
+                Address::default(),
+                [&[0; ssqbdec1::PROOF_PREFIX][..], payload].concat(),
+            ),
+        )
+        .unwrap();
+        let mut cu = Vec::new();
+        let mut sizes = Vec::new();
+        for (i, status) in [3u64, 4, 5, 2].into_iter().enumerate() {
+            let mut accounts = vec![
+                AccountMeta::new_readonly(proof, false),
+                AccountMeta::new(state, false),
+            ];
+            if i == 0 {
+                accounts.push(AccountMeta::new_readonly(payer.pubkey(), true));
+            }
+            let ixs = [
+                Instruction {
+                    program_id: budget,
+                    accounts: vec![],
+                    data: [&[2u8][..], &1_400_000u32.to_le_bytes()].concat(),
+                },
+                Instruction {
+                    program_id: program,
+                    accounts,
+                    data: vec![if i == 0 { 1 } else { 3 }],
+                },
+            ];
+            svm.expire_blockhash();
+            let tx = Transaction::new_signed_with_payer(
+                &ixs,
+                Some(&payer.pubkey()),
+                &[&payer],
+                svm.latest_blockhash(),
+            );
+            // One single-byte short_vec count, one signature and the message.
+            assert_eq!(tx.signatures.len(), 1);
+            sizes.push(65 + tx.message_data().len());
+            cu.push(svm.send_transaction(tx).unwrap().compute_units_consumed);
+            let data = svm.get_account(&state).unwrap().data;
+            assert_eq!(data[..8], status.to_le_bytes());
+            assert_eq!(data[8..40], circuit().key_id(sha));
+            assert_eq!(data[72..104], sha(&payload[..ssqbdec1::HEADER]));
+            if status == 2 {
+                assert_eq!(data[136..392], *frame);
+                assert_eq!(data[392..], [0; 56]);
+            }
+        }
+        assert!(sizes.iter().all(|&n| n <= 4096));
+        eprintln!(
+            "recursive root crank CU {cu:?}, total {}, signed transaction bytes {sizes:?}",
+            cu.iter().sum::<u64>()
+        );
     }
 
     /// The full fixed-room path. Five proofs, four joins and one L1 proof.
@@ -583,6 +754,19 @@ mod tests {
             start.elapsed(),
             receipt.last.proof.to_bytes().len()
         );
+        let mut compact = RootStatement::from_told(&t).unwrap();
+        let start = std::time::Instant::now();
+        receipt
+            .verify_root(root, &keys, opening, &compact, &frame, &key)
+            .unwrap();
+        eprintln!("fixed statement check {:?}", start.elapsed());
+        compact.claims[0] ^= 1;
+        assert!(
+            receipt
+                .verify_root(root, &keys, opening, &compact, &frame, &key)
+                .is_err()
+        );
+        crank_root(&receipt.reduction.payload, &frame);
         receipt.last.statement.outs[0] ^= 1;
         assert!(
             receipt

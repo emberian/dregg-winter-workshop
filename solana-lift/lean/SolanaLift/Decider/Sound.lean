@@ -1269,6 +1269,144 @@ theorem combinerGamma_badChallenges_le_three
   exact ⟨schwartzZippel_roots_le_deg 3 p K192.elems K192.nodup_elems (Nat.le_refl 4) hNz,
          K192.length_elems⟩
 
+/-- The exact leaf commitment for the 32-word assignment, before any challenges. -/
+def assignmentRoot (w : List K192) : List UInt8 :=
+  buildMerkleRootOfLeaves (pairFiberPayloads (basefoldEncode 0 pubWitVars w)) 8
+
+def gateProjections (C : DeciderCircuit) (z rx : List K192) : Projections :=
+  let atRows := fun f => mleEvalPoly ((List.range 4).map f) rx
+  ⟨atRows (evalGateLin C.mA z), atRows (evalGateLin C.mB z),
+   atRows (evalGateLin C.mC z), atRows (evalGateConst C.mD)⟩
+
+def matrixProjections (C : DeciderCircuit) (point : List K192) : Projections :=
+  ⟨mleEvalPoly C.mA point, mleEvalPoly C.mB point,
+   mleEvalPoly C.mC point, mleEvalPoly C.mD point⟩
+
+/-- Local equality events at the actual challenges. These distinguish
+the two sumcheck endpoints, gate compression, matrix selection and
+the two codeword evaluations. Bounding their joint probability requires
+a separate proximity and public-coin argument. -/
+def Replay.algebraicError (r : Replay) (C : DeciderCircuit)
+    (frame : List UInt8) (w : List K192) : Prop :=
+  let z := interleaveTables w (framePubTable frame)
+  let gates := gateProjections C z r.rx
+  let matrices := matrixProjections C r.matrixPoint
+  let defects := gateDefectTable C frame w
+  let weighted := mleEvalPoly defects r.tau
+  ((∃ i < 4, defects.getD i zero ≠ zero) ∧ weighted = zero) ∨
+  (weighted ≠ zero ∧ mul (eqPolyEval r.tau r.rx) gates.gate = r.outerClaim) ∨
+  (r.gates ≠ gates ∧ r.gates.combine r.gamma = gates.combine r.gamma) ∨
+  (r.gates.combine r.gamma ≠ gates.combine r.gamma ∧
+    matrices.inner r.gamma (mleEvalPoly z (r.ry0 :: r.tailPoint)) = r.innerClaim) ∨
+  (r.matrices ≠ matrices ∧ r.matrices.select r.rs = matrices.select r.rs) ∨
+  (r.witness ≠ mleEvalPoly w r.tailPoint ∨ r.matrices.select r.rs ≠ matrices.select r.rs)
+
+theorem replay_satisfaction_or_error (r : Replay) (C : DeciderCircuit)
+    (frame : List UInt8) (w : List K192) (hf : frame.length = frameBytes)
+    (hw : w.length = 32) (ok : r.algebra frame = true) :
+    circuitSatisfied C frame w ∨ r.algebraicError C frame w := by
+  by_cases sat : circuitSatisfied C frame w
+  · exact .inl sat
+  right
+  unfold Replay.algebra at ok
+  simp only [Bool.and_eq_true, decide_eq_true_eq] at ok
+  obtain ⟨outer, inner⟩ := ok
+  unfold Replay.algebraicError
+  dsimp only
+  let z := interleaveTables w (framePubTable frame)
+  let g := gateProjections C z r.rx
+  let m := matrixProjections C r.matrixPoint
+  by_cases weight : mleEvalPoly (gateDefectTable C frame w) r.tau = zero
+  · exact .inl ⟨not_circuitSatisfied_exists_nonzero_gate C frame w hf hw sat, weight⟩
+  right
+  by_cases hg : r.gates = g
+  · rw [hg] at outer
+    exact .inl ⟨weight, outer⟩
+  right
+  by_cases mix : r.gates.combine r.gamma = g.combine r.gamma
+  · exact .inl ⟨hg, mix⟩
+  right
+  by_cases hm : r.matrices = m
+  · by_cases he : r.witness = mleEvalPoly w r.tailPoint
+    · rw [hm, he] at inner
+      have hlen : w.length = (framePubTable frame).length := by
+        simp [framePubTable, hw]
+      left
+      refine ⟨mix, ?_⟩
+      rw [mleEvalPoly_interleave_eq1 _ _ _ _ hlen (by omega)]
+      exact inner
+    · exact .inr (.inr (.inl he))
+  · by_cases hsel : r.matrices.select r.rs = m.select r.rs
+    · exact .inr (.inl ⟨hm, hsel⟩)
+    · exact .inr (.inr (.inr hsel))
+
+def KeyCollision (C : DeciderCircuit) (p : List UInt8) : Prop :=
+  CollisionIn Dsig.Sha256.sha256
+    [deciderKeyDomainBytes ++ (expectedMosvkDescBytes ++ C.gbfRoot),
+     deciderKeyDomainBytes ++ (expectedMosvkDescBytes ++ (p.drop offGbfRoot).take 32)]
+
+/-- Specification-level acceptance with a supplied opening of the initial
+witness root. The key is fixed outside the proof. Every event is about
+the *replayed* transcript, including its two equality challenges.
+This lemma neither extracts an opening nor assumes a probability for it. -/
+theorem decider_sound_binds_frame_and_mosvk
+    {state proof opener p : List UInt8}
+    (valid : ValidDecidedStateAccount state proof opener p)
+    (C : DeciderCircuit) (pin : (state.drop 8).take 32 = C.deciderKeyId)
+    (w : List K192) (hw : w.length = 32)
+    (opened : (p.drop offWitRoot0).take 32 = assignmentRoot w) :
+    let frame := (state.drop 136).take 256
+    frame = p.take frameBytes ∧ p.length = payloadBytes ∧
+    canonicalDescriptor p = true ∧ verifyBatchCommitments p = true ∧
+    (replay p).algebra frame = true ∧ (replay p).queries p = true ∧
+    (KeyCollision C p ∨
+      ((p.drop offGbfRoot).take 32 = C.gbfRoot ∧
+       (p.drop offWitRoot0).take 32 = assignmentRoot w ∧
+       (circuitSatisfied C frame w ∨ (replay p).algebraicError C frame w))) := by
+  intro frame
+  have acc := valid.deciderSound
+  unfold deciderAcceptsPayload at acc
+  by_cases bad : p.length != payloadBytes
+  · rw [ite_eq_left bad] at acc
+    contradiction
+  rw [ite_eq_right bad] at acc
+  have len : p.length = payloadBytes := by simpa using bad
+  simp only [Bool.and_eq_true] at acc
+  obtain ⟨⟨⟨desc, alg⟩, batches⟩, queries⟩ := acc
+  have f : frame = p.take frameBytes := valid.frameEq
+  rw [f]
+  refine ⟨rfl, len, desc, batches, alg, queries, ?_⟩
+  have hk := pin.symm.trans valid.keyIdEq
+  have hd : (p.drop offMosvkDesc).take mosvkDescBytesLen = expectedMosvkDescBytes :=
+    beq_iff_eq.mp desc
+  unfold DeciderCircuit.deciderKeyId payloadDeciderKeyId at hk
+  rw [hd] at hk
+  rcases deriveDeciderKeyId_eq_or_collisionIn
+      canonicalDeciderMosaicDesc_valid.2.1 canonicalDeciderMosaicDesc_valid.2.1 hk with h | h
+  · have hf : (p.take frameBytes).length = frameBytes := by
+      rw [List.length_take, len]
+      decide
+    exact .inr ⟨h.2.symm, opened, replay_satisfaction_or_error _ C _ w hf hw alg⟩
+  · exact .inl h
+
+/-- Refusal for any new transcript and any replacement frame without
+a satisfying opened assignment, outside the listed local events. -/
+#tooth decider_forged_frame_without_witness_rejected_tooth :
+    ∀ {state proof opener p : List UInt8} (C : DeciderCircuit) (w : List K192),
+      (state.drop 8).take 32 = C.deciderKeyId →
+      w.length = 32 → (p.drop offWitRoot0).take 32 = assignmentRoot w →
+      ¬ KeyCollision C p →
+      ¬ (replay p).algebraicError C ((state.drop 136).take 256) w →
+      ¬ circuitSatisfied C ((state.drop 136).take 256) w →
+      ¬ ValidDecidedStateAccount state proof opener p := by
+  intro state proof opener p C w pin hw opened nc ne ns valid
+  obtain ⟨_, _, _, _, _, _, conclusion⟩ :=
+    decider_sound_binds_frame_and_mosvk valid C pin w hw opened
+  rcases conclusion with coll | ⟨_, _, sat | err⟩
+  · exact nc coll
+  · exact ns sat
+  · exact ne err
+
 /-! ## Examples and account invariants -/
 
 /-- Non-zero frame-word weight $\alpha_i = \mathrm{val3}(i + 1, 1, 0) \neq 0$ for each of the 32
@@ -1593,6 +1731,9 @@ theorem buildDecidedStateAccount_valid {proofPubkey openerPubkey payload : List 
   decider_120bit_unique_decoding_query_bound
   decider_120bit_cwyz26_proximity_bound
   combinerGamma_badChallenges_le_three
+  replay_satisfaction_or_error
+  decider_sound_binds_frame_and_mosvk
+  decider_forged_frame_without_witness_rejected_tooth
   canonicalSettlementDemoCircuit_sat_sample
   decider_zero_witness_forgery_impossible_tooth
   decider_half_cranked_rejected_tooth

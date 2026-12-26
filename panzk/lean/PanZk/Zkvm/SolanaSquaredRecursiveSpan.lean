@@ -46,6 +46,7 @@ theorem discharge_iff (p : PendingReducedFold E) :
     discharge p = true ↔ p.witness.holds ∧ p.matrix.holds := by
   simp [discharge, ReducedPair.holds]
 
+omit [DecidableEq E] in
 theorem reducedPair_equation (p : ReducedPair E) :
     p.holds ↔ add p.left (mul p.selector (sub p.right p.left)) = p.target := Iff.rfl
 
@@ -94,6 +95,7 @@ variable {H : Comp} {Q : Asked} {inst a b : Dg} {o : List Word}
   {registered : Dg → Dg → Dg → List Word → Prop}
   {ks : List Dg} {ps : List (PendingReducedFold E)}
 
+omit [CommRingOps E] [DecidableEq E] in
 theorem spanTree_folded
     (leafSound : ∀ key u v w, registered key u v w → IsRun H Q inst u v w)
     (tree : SpanTree H Q inst registered ks a b o ps) :
@@ -138,7 +140,75 @@ theorem heterogeneous_span_settles
     · exact (discharge_iff _).mp (List.all_eq_true.mp all _ h)
   · contradiction
 
+/-- A verified two-child transcript contributes two weighted claims
+and one pair of reduced checks. The claim points and the opening points
+can differ, as in the batch sumcheck. -/
+structure PairRecord (E : Type) where
+  left : E × OuterAccClaim E
+  right : E × OuterAccClaim E
+  pending : PendingReducedFold E
+
+def pairClaims (records : List (PairRecord E)) : List (E × OuterAccClaim E) :=
+  records.flatMap fun r => [r.left, r.right]
+
+omit [CommRingOps E] [DecidableEq E] in
+private theorem pairClaims_length (records : List (PairRecord E)) :
+    (pairClaims records).length = 2 * records.length := by
+  induction records with
+  | nil => rfl
+  | cons r rs ih =>
+    change (r.left :: r.right :: pairClaims rs).length = 2 * (r :: rs).length
+    simp only [List.length_cons, ih]
+    omega
+
+/-- Each of the n−1 joins and the last frame pair records two claims.
+In the worker's postorder the unreleased accumulator contains exactly
+these 2n entries. Successful discharge followed by the single root
+decision promotes those same entries in order, with no earlier decision. -/
+theorem span_claims_single_decision
+    (nb : ¬ Book.Broken H Q)
+    (leafSound : ∀ key u v w, registered key u v w → IsRun H Q inst u v w)
+    (joins : List (PairRecord E)) (root : PairRecord E)
+    (tree : SpanTree H Q inst registered ks a b o (joins.map PairRecord.pending))
+    (out : DeferredAccState E) :
+    let batch := pairClaims (joins ++ [root])
+    let ops := buildBatchFoldOps batch
+    let waiting := runAccOps (emptyDeferredAccState E) ops
+    settle (joins.map PairRecord.pending) waiting root.pending = some out →
+      IsRun H Q inst a b o ∧
+      countDeciderOps ops = 0 ∧ waiting.decided = [] ∧
+      waiting.claimsRoot = batch ∧ waiting.phaseCount = 2 * ks.length ∧
+      (∀ q ∈ root.pending :: joins.map PairRecord.pending, q.witness.holds ∧ q.matrix.holds) ∧
+      out = stepAccOp waiting .decideRoot ∧ IsFlushedAccState out ∧
+      out.lastDeciderVerdict = some true ∧
+      out.decided = batch.map Prod.snd ∧ out.decided.length = 2 * ks.length := by
+  intro batch ops waiting ok
+  obtain ⟨run, n, checked, empty, verdict, promoted⟩ :=
+    heterogeneous_span_settles nb leafSound tree ok
+  obtain ⟨cost, undecided, entries, count, _⟩ :=
+    batchFoldOps_zero_deciderCost batch (emptyDeferredAccState E) rfl rfl
+  have size : batch.length = 2 * ks.length := by
+    rw [List.length_map] at n
+    simp only [batch, pairClaims_length, List.length_append, List.length_singleton, n]
+  have pre : waiting.decided = [] := undecided
+  have pending : waiting.claimsRoot = batch := entries
+  have phases : waiting.phaseCount = 2 * ks.length := by
+    change waiting.phaseCount = 0 + batch.length at count
+    rw [Nat.zero_add, size] at count
+    exact count
+  rw [pre, pending, List.nil_append] at promoted
+  refine ⟨run, cost, pre, pending, phases, checked, ?_, empty, verdict, promoted, ?_⟩
+  · unfold settle at ok
+    split at ok
+    · unfold decidePending at ok
+      split at ok
+      · exact (Option.some.inj ok).symm
+      · contradiction
+    · contradiction
+  · rw [promoted, List.length_map, size]
+
 #assert_std_axioms
+  span_claims_single_decision
   discharge_iff
   reducedPair_equation
   decidePending_spec
