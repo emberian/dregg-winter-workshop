@@ -41,7 +41,8 @@ module() { # NAME TARGET FEATURES LINK CARGO_FEATURES EXPORTS
   # What a browser fetches (`scripts/pack.mjs`). Building dsig-slab for size takes a tenth off it, and a quarter more time a proof.
   packed="$(node -e 'const z = require("node:zlib"), { constants: c } = z; console.log(z.brotliCompressSync(require("node:fs").readFileSync(process.argv[1]), { params: { [c.BROTLI_PARAM_LGWIN]: 24 } }).length)' "$OUT/$1")"
   [ "$packed" -lt 1600000 ] || { echo "$1 is $packed bytes under Brotli, over 1,600,000" >&2; exit 1; }
-  ! grep -qa -e "$HOME" "$OUT/$1" || { echo "$1 names $HOME" >&2; exit 1; }
+  # A bare /root also matches the protocol label whir/root on a root build.
+  ! LC_ALL=C grep -aFq -- "${HOME%/}/" "$OUT/$1" || { echo "$1 names $HOME" >&2; exit 1; }
   echo "$OUT/$1 $size bytes, $packed under Brotli"
 }
 

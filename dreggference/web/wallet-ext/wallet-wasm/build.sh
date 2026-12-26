@@ -33,5 +33,6 @@ SIZE="$(wc -c < "$OUT/wallet.wasm" | tr -d ' ')"
 # Every visitor fetches it, packed (`scripts/pack.mjs`), before the page can sign anything.
 PACKED="$(node -e 'const z = require("node:zlib"), { constants: c } = z; console.log(z.brotliCompressSync(require("node:fs").readFileSync(process.argv[1]), { params: { [c.BROTLI_PARAM_LGWIN]: 24 } }).length)' "$OUT/wallet.wasm")"
 [ "$PACKED" -lt 340000 ] || { echo "wallet.wasm is $PACKED bytes under Brotli, over 340,000" >&2; exit 1; }
-! grep -qa -e "$HOME" "$OUT/wallet.wasm" || { echo "wallet.wasm names $HOME" >&2; exit 1; }
+# A bare /root also matches the protocol label whir/root on a root build.
+! LC_ALL=C grep -aFq -- "${HOME%/}/" "$OUT/wallet.wasm" || { echo "wallet.wasm names $HOME" >&2; exit 1; }
 echo "$OUT/wallet.wasm $SIZE bytes, $PACKED under Brotli"

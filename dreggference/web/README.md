@@ -19,13 +19,24 @@ each published byte is one the header commits to. Accounts are opened under the 
 
 ## Run it
 
-The wallet builds the Rust standard library with immediate abort so a panic traps in WebAssembly.
-Install the pinned toolchain once. Other modules use the repository toolchain.
+Start in the repository root with Node.js 22.12 or newer, npm, rustup, the repository's
+Lean toolchains and Binaryen 133 (`wasm-opt` and `wasm-metadce`) on PATH.
+The wallet builds its standard library with immediate abort. The other modules use
+the repository's Rust toolchain.
 
+    rustup target add wasm32-unknown-unknown wasm32-wasip1-threads
     rustup toolchain install nightly-2026-09-17 --profile minimal --component rust-src
+    scripts/emit-all --for solana2-wallet --for solana2-prover --for solana2-names \
+      --for solana2-art --for panzk-passkey-wasm --for dregg-action-gate
+    cd dreggference/web
     npm ci
-    npm run build:wasm        # Rust for wasm32-unknown-unknown and wasm32-wasip1-threads, the Lean toolchain of dsig-v2/lean, Binaryen
+    npm run build:wasm
     npm run dev               # http://127.0.0.1:5173
+
+`emit-all` makes the Rust inputs, including the descriptors and guest programs.
+Run it again when their emitters change. `build:wasm` links the browser modules,
+checks their size budgets and copies the recorded receipts. Run it again after
+changing Rust sources or their inputs.
 
 A network on this machine, from the repository's root:
 
@@ -41,7 +52,20 @@ others from such a checkout. A tree without a repository of its own names one wi
 
 ## Check it
 
-    npm run check && npm run build
+From `dreggference/web`, after emission and `npm ci`, the heavy gate
+`node --test scripts/check-build.mjs` builds fresh modules and a production page
+in a separate directory. It checks all eleven WebAssembly assets, their Brotli
+copies, the wallet interface and the thread entry points. Set `PLAYWRIGHT` to the
+absolute path of Playwright's `index.mjs` to run the Chromium shell checks too.
+
+To keep a build for use and check its offline navigation with Playwright installed,
+run the following after `npm run build:wasm`.
+
+    npm run build
+    node scripts/shell-check.mjs
+
+To check a live network with the local node binary, use this command.
+
     NODE_PATH=~/tools/playwright/node_modules npm run test:live -- --bin target/release/solana-squared
 
 `scripts/live-check.mjs` starts a network of processes with a shielded pool and works the built page in Chromium as two users, one with the wallet in the page and
