@@ -227,6 +227,8 @@ choice! {
         Directory,
         /// The note that an envelope says, if it was sealed to [`Call::Directory`].
         Discover { envelope: json::Bytes },
+        /// The public key that a ticket is asked for under ([`keys::Keys::ticket_owner`]), of a nonce that the page made for that ticket.
+        TicketOwner { nonce: Hex<32> },
         /// What the wallet's credentials are sealed under where they are stored. It is for the wallet's own store.
         StoreKey,
         /// The unspent notes of this wallet, and which of them `sets` take.
@@ -326,6 +328,7 @@ pub fn call(request: &[u8], blob: &[u8]) -> Result<Value, String> {
         Call::PrfSalt { rp } => out(Hex(keys::prf_salt(&rp)?)),
         Call::Directory => with_keys(|k| out(k.directory()?)),
         Call::Discover { envelope } => with_keys(|k| out(k.discover(&envelope.0)?)),
+        Call::TicketOwner { nonce } => with_keys(|k| out(Hex(k.ticket_owner(&nonce.0).verifying_key().to_bytes()))),
         Call::StoreKey => with_keys(|k| out(Hex(*k.store_key()))),
         Call::Disclosable { of, pins, sets } => with_keys(|k| out(disclose::disclosable(&of, &pins, &sets, k.notes())?)),
         Call::DiscloseReview { request, pins } => with_keys(|k| out(request.review(&pins, k.notes())?)),

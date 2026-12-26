@@ -84,9 +84,9 @@ With the pool and Flow enabled, `solana-squared journey` sends two crossing orde
 
 Where `/network` has `tickets`, whatever you would post to `/submit` or as an `order`, a `quote` or a `basket` to `/market` can go in an envelope (`SealedGgEnvelope`) that nobody opens before more than two thirds of the committee have signed the inputs of its batch.
 
-1. `GET /ggm/ticket` gives a ticket that is used once, and each member's key of it.
-2. Check the digest of its `slab` against `tickets` in `/network`, or of a later slab that its committee signed it (`tickets::told_slab`), and each key against its member's root (`verify_all_ticket_columns`). The ticket is good until the slab's epoch ends.
-3. Seal the action's JSON as `/submit` takes it (`seal_single_use_ticket`). An act for `/market` is `{"kind": "market", "act": {"act": "order", …}}` there. Post `{"kind": "sealed_gg_envelope", "envelope_wire_hex": …}` to `/submit`.
+1. Make an Ed25519 key for this one envelope. `GET /ggm/ticket?owner=<its public key in hex>` gives a ticket that is used once, each member's key of it, and the members' word that the ticket is your key's (`lease`).
+2. Check the digest of its `slab` against `tickets` in `/network`, or of a later slab that its committee signed it (`tickets::told_slab`), and each key against its member's root (`verify_all_ticket_columns`). Check that as many members as open an envelope signed the lease to your key (`tickets::given` does all of this). Without that, seal nothing: the node could have given the ticket to somebody else too, and would read your envelope by having theirs opened. The ticket is good until the slab's epoch ends.
+3. Seal the action's JSON as `/submit` takes it and sign the envelope with your key (`Given::seal`). An act for `/market` is `{"kind": "market", "act": {"act": "order", …}}` there. Post `{"kind": "sealed_gg_envelope", "envelope_wire_hex": …}` to `/submit`.
 
 The answer comes when the batch is certified. An envelope that the batch left out is never opened, so take another ticket and send again. When a member's key of the ticket is missing at the sequencer, the envelope is in no batch until that comes, and after a minute you are told; that ticket is still good. A private order goes to `/swap` and not into an envelope. On a network that settles by proof an envelope holds only what such a network takes without one.
 

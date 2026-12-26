@@ -2298,8 +2298,8 @@ impl NodeCore {
                 Role::Sequencer(s) => s.slot_columns(c),
                 _ => Err("the sequencer knows the next batch".into()),
             },
-            RpcRequest::GetTicket => match &mut self.of {
-                Role::Sequencer(s) => return s.give_ticket(c, &mut self.wal, req_id),
+            RpcRequest::GetTicket { owner_hex } => match &mut self.of {
+                Role::Sequencer(s) => return s.give_ticket(c, &mut self.wal, req_id, &owner_hex),
                 _ => Err("the sequencer gives the tickets".into()),
             },
             RpcRequest::ReportPreconf { instance_hex, slot, seq, digest_hex, signature_hex } => match &mut self.of {

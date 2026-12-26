@@ -108,7 +108,7 @@ pub use l1_epoch_envelope::{
     L1EnvelopeError, L1EpochEnvelope, L1EpochHints, L1EpochPublicKey, L1EpochSeatShare, L1InboxDecryptionShare,
     combine_l1_inbox_opening, partial_decrypt_l1_inbox_entry, seal_l1_epoch_envelope,
 };
-pub use ticket_lease::{Owned, TicketLease, TicketName, quorum_of};
+pub use ticket_lease::{Owned, Signed, TicketLease, TicketName, quorum_of};
 use ring::{D, Poly, Ring};
 use sha3::{
     Shake256,

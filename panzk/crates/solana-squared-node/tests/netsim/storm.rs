@@ -13,7 +13,7 @@ use solana_squared_node::core::MAY_HAVE_RUN;
 use solana_squared_node::wire::ShieldedRecordWire;
 
 use super::scenario::{self, Came, Family, Kind, MOST, Receipts, Scenario, Sealed, Step, Told, UNIT, Way, World};
-use super::trader::Trader;
+use super::trader::{Trader, asks_ticket};
 use super::*;
 
 // --- What becomes of messages, transactions and clocks ---
@@ -738,7 +738,7 @@ impl World for Storm {
             Step::Envelope(u) => {
                 let user = one(ENVELOPES, *u);
                 if self.idle(user) {
-                    let a = self.ask(RpcRequest::GetTicket);
+                    let a = self.ask(asks_ticket());
                     self.doing.push((user, Doing::Ticket, a));
                 }
             }

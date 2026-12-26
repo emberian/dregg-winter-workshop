@@ -39,6 +39,7 @@ use zeroize::{Zeroize, Zeroizing};
 use super::{
     D, FullRelease, GGM_RANK, Hash, Release, Setup, Vector, adaptive,
     dirfree::check_release_against_u,
+    ticket_lease::{Owned, Signed, TicketLease, TicketName},
     field::interpolate,
     read, vectors,
     wire::{compress, decompress, pack, pack_into, unpack},
@@ -867,6 +868,9 @@ pub struct SingleUseTicketEnvelope {
     pub blind_token: Option<PreFetchedTicket>,
     /// `header (1,792 + N * wrap_bytes) || ChaCha20-Poly1305(SealedPayload, 16 B tag)`.
     pub ciphertext: Vec<u8>,
+    /// Whose the ticket is, and its owner's word on this envelope ([`Self::is_owned`]). The members' keys of a ticket open every envelope under it, so one without this is opened for
+    /// nobody: whoever gave the ticket could have given it to two, and read the first by having the second opened.
+    pub owned: Option<Owned>,
 }
 
 impl SingleUseTicketEnvelope {
@@ -879,7 +883,35 @@ impl SingleUseTicketEnvelope {
         self.blind_token.as_ref().map_or([0; 32], |token| token.serial)
     }
 
+    /// The ticket that it is sealed under, in the network of `vault`.
+    pub fn name(&self, vault: Hash) -> TicketName {
+        TicketName { vault, epoch: self.epoch, slab_id: self.slab_id, ticket_j: self.ticket_j }
+    }
+
+    /// Its bytes without the owner's part: what the owner of its ticket signs ([`TicketName::envelope_word`]).
+    pub fn bare_bytes(&self) -> Vec<u8> {
+        self.bytes(None)
+    }
+
+    /// The same envelope as the owner of its ticket signs it: `lease` is the members' word that the ticket is the owner's, and `sign` signs with the owner's key. One envelope a
+    /// ticket: the members' keys of it open every other.
+    pub fn owned_by(mut self, vault: Hash, lease: TicketLease, sign: impl FnOnce(&[u8]) -> [u8; 64]) -> Self {
+        let signature = sign(&self.name(vault).envelope_word(&self.bare_bytes()));
+        self.owned = Some(Owned { lease, signature });
+        self
+    }
+
+    /// Whether it is the envelope that the owner of its ticket sealed, in the network of `vault` whose seats `members` have: `quorum` of them signed that the ticket is the owner's
+    /// ([`super::quorum_of`]), and the owner signed these bytes. Nothing else is opened under a ticket.
+    pub fn is_owned(&self, vault: Hash, members: &[Hash], quorum: usize, signed: Signed<'_>) -> bool {
+        self.owned.as_ref().is_some_and(|o| o.is_of(&self.name(vault), &self.bare_bytes(), members, quorum, signed))
+    }
+
     pub fn to_bytes(&self) -> Vec<u8> {
+        self.bytes(self.owned.as_ref())
+    }
+
+    fn bytes(&self, owned: Option<&Owned>) -> Vec<u8> {
         let tok_bytes = self
             .blind_token
             .as_ref()
@@ -889,14 +921,14 @@ impl SingleUseTicketEnvelope {
         out.extend_from_slice(&self.epoch.to_le_bytes());
         out.extend_from_slice(&self.slab_id.to_le_bytes());
         out.extend_from_slice(&self.ticket_j.to_le_bytes());
-        if self.blind_token.is_some() {
-            out.push(1);
-            out.extend_from_slice(&tok_bytes);
-        } else {
-            out.push(0);
-        }
+        // Bit 0: a token. Bit 1: the owner's part, after the ciphertext.
+        out.push(u8::from(self.blind_token.is_some()) | u8::from(owned.is_some()) << 1);
+        out.extend_from_slice(&tok_bytes);
         out.extend_from_slice(&(self.ciphertext.len() as u32).to_le_bytes());
         out.extend_from_slice(&self.ciphertext);
+        if let Some(o) = owned {
+            out.extend_from_slice(&o.to_bytes());
+        }
         out
     }
 
@@ -907,34 +939,39 @@ impl SingleUseTicketEnvelope {
         let epoch = u64::from_le_bytes(bytes[8..16].try_into().unwrap());
         let slab_id = u32::from_le_bytes(bytes[16..20].try_into().unwrap());
         let ticket_j = u32::from_le_bytes(bytes[20..24].try_into().unwrap());
-        let has_tok = bytes[24];
+        let flags = bytes[24];
         let mut at = 25usize;
-        let blind_token = match has_tok {
-            0 => None,
-            1 => {
-                if bytes.len() < at + PreFetchedTicket::WIRE_BYTES + 4 {
-                    return Err(GgmEnvelopeError::MalformedWireBytes);
-                }
-                let tok = PreFetchedTicket::from_bytes(&bytes[at..at + PreFetchedTicket::WIRE_BYTES])?;
-                at += PreFetchedTicket::WIRE_BYTES;
-                Some(tok)
+        if flags > 3 {
+            return Err(GgmEnvelopeError::MalformedWireBytes);
+        }
+        let blind_token = if flags & 1 == 1 {
+            if bytes.len() < at + PreFetchedTicket::WIRE_BYTES + 4 {
+                return Err(GgmEnvelopeError::MalformedWireBytes);
             }
-            _ => return Err(GgmEnvelopeError::MalformedWireBytes),
+            let tok = PreFetchedTicket::from_bytes(&bytes[at..at + PreFetchedTicket::WIRE_BYTES])?;
+            at += PreFetchedTicket::WIRE_BYTES;
+            Some(tok)
+        } else {
+            None
         };
         if bytes.len() < at + 4 {
             return Err(GgmEnvelopeError::MalformedWireBytes);
         }
         let ct_len = u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap()) as usize;
         at += 4;
-        if bytes.len() != at + ct_len {
-            return Err(GgmEnvelopeError::MalformedWireBytes);
-        }
+        let (ciphertext, rest) = bytes[at..].split_at_checked(ct_len).ok_or(GgmEnvelopeError::MalformedWireBytes)?;
+        let owned = match flags & 2 {
+            0 if rest.is_empty() => None,
+            2 => Some(Owned::from_bytes(rest).ok_or(GgmEnvelopeError::MalformedWireBytes)?),
+            _ => return Err(GgmEnvelopeError::MalformedWireBytes),
+        };
         Ok(Self {
             epoch,
             slab_id,
             ticket_j,
             blind_token,
-            ciphertext: bytes[at..].to_vec(),
+            ciphertext: ciphertext.to_vec(),
+            owned,
         })
     }
 }
@@ -1010,6 +1047,7 @@ pub fn seal_single_use_ticket(
             ticket_j,
             blind_token,
             ciphertext: ct,
+            owned: None,
         },
         tape,
     ))
@@ -2021,6 +2059,63 @@ mod tests {
             master.build_slab_root(&setup, 3, 4),
             Err(GgmEnvelopeError::TicketAlreadyPunctured { slab_id: 3, ticket_j: 2 })
         );
+    }
+
+    /// An envelope brings its ticket's lease and its owner's word, after its ciphertext. The owner signs the bytes without that part, so the part changes nothing of what is signed;
+    /// the same lease on another envelope, or another key's word on this one, makes it nobody's.
+    #[test]
+    fn an_envelope_brings_its_tickets_owner() {
+        use ed25519_dalek::{Signer as _, SigningKey};
+        let signed = |key: &Hash, word: &[u8], s: &[u8; 64]| {
+            ed25519_dalek::VerifyingKey::from_bytes(key).is_ok_and(|k| k.verify_strict(word, &ed25519_dalek::Signature::from_bytes(s)).is_ok())
+        };
+        let (n, t, j, vault) = (4usize, 3usize, 5u32, [0x77; 32]);
+        let setup = Setup::new_single_use([0x61; 32], n).unwrap();
+        let seats: Vec<SigningKey> = (1..=n as u8).map(|i| SigningKey::from_bytes(&[i; 32])).collect();
+        let members: Vec<Hash> = seats.iter().map(|k| k.verifying_key().to_bytes()).collect();
+        let mut masters: Vec<_> = (0..n).map(|i| GgmTicketMaster::from_seed(i, 2, [i as u8 + 7; 32])).collect();
+        let trees: Vec<_> = masters.iter_mut().map(|m| m.build_slab_tree(&setup, 1, 8).unwrap()).collect();
+        let roots: Vec<Hash> = trees.iter().map(TicketSlabTree::root).collect();
+        let columns: Vec<_> = trees.iter().map(|t| t.open_column(j).unwrap()).collect();
+        let keys = verify_all_ticket_columns(&setup, 2, 1, j, 8, &roots, &columns).unwrap();
+        let sealed = |what: &[u8], tape: u8| seal_single_use_ticket(&setup, 2, 1, j, t, &keys, None, what, &[tape; 32]).unwrap().0;
+        let name = TicketName { vault, epoch: 2, slab_id: 1, ticket_j: j };
+        let lease = |to: &SigningKey, who: std::ops::Range<usize>| {
+            let owner = to.verifying_key().to_bytes();
+            TicketLease { owner, signatures: who.map(|i| (i as u32, seats[i].sign(&name.lease_word(&owner)).to_bytes())).collect() }
+        };
+        let (alice, front) = (SigningKey::from_bytes(&[0xa1; 32]), SigningKey::from_bytes(&[0xf0; 32]));
+
+        let bare = sealed(b"an order", 1);
+        assert_eq!((bare.name(vault), bare.owned.as_ref(), bare.bare_bytes()), (name, None, bare.to_bytes()));
+        assert_eq!(SingleUseTicketEnvelope::from_bytes(&bare.to_bytes()), Ok(bare.clone()));
+        assert!(!bare.is_owned(vault, &members, 3, &signed));
+        let mine = bare.clone().owned_by(vault, lease(&alice, 0..3), |w| alice.sign(w).to_bytes());
+        assert!(mine.is_owned(vault, &members, 3, &signed));
+        assert_eq!((mine.bare_bytes(), SingleUseTicketEnvelope::from_bytes(&mine.to_bytes())), (bare.to_bytes(), Ok(mine.clone())));
+        // In another network, under another ticket, with one seat more asked for, or for another roster, it is not.
+        assert!(!mine.is_owned([0x78; 32], &members, 3, &signed) && !mine.is_owned(vault, &members, 4, &signed) && !mine.is_owned(vault, &members[1..], 3, &signed));
+        assert!(!SingleUseTicketEnvelope { ticket_j: j + 1, ..mine.clone() }.is_owned(vault, &members, 3, &signed));
+
+        // Another envelope under the ticket: with the owner's part moved onto it, with the owner's lease and another key's word, and with the one seat that signs for a second key.
+        let dummy = sealed(b"a dummy", 2);
+        let moved = SingleUseTicketEnvelope { owned: mine.owned.clone(), ..dummy.clone() };
+        let taken = dummy.clone().owned_by(vault, lease(&alice, 0..3), |w| front.sign(w).to_bytes());
+        let alone = dummy.clone().owned_by(vault, lease(&front, 3..4), |w| front.sign(w).to_bytes());
+        assert!([&moved, &taken, &alone].iter().all(|e| !e.is_owned(vault, &members, 3, &signed)));
+
+        // The bytes: a flag that says more than is there or less, and anything after the owner's part.
+        let wire = mine.to_bytes();
+        assert_eq!(wire[24], 2);
+        let mut flag = wire.clone();
+        flag[24] = 0;
+        assert_eq!(SingleUseTicketEnvelope::from_bytes(&flag), Err(GgmEnvelopeError::MalformedWireBytes));
+        flag = bare.to_bytes();
+        flag[24] = 2;
+        assert_eq!(SingleUseTicketEnvelope::from_bytes(&flag), Err(GgmEnvelopeError::MalformedWireBytes));
+        flag[24] = 4;
+        assert_eq!(SingleUseTicketEnvelope::from_bytes(&flag), Err(GgmEnvelopeError::MalformedWireBytes));
+        assert!(SingleUseTicketEnvelope::from_bytes(&[&wire[..], &[0]].concat()).is_err() && SingleUseTicketEnvelope::from_bytes(&wire[..wire.len() - 1]).is_err());
     }
 
     /// A slab that is made without some seats. An envelope under it is as long as one for all seats, has no share for those without keys, and is opened by as many of the others as open any

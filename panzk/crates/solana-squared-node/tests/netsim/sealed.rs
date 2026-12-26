@@ -13,7 +13,7 @@ use solana_squared_node::slots::{Given, encode_opens};
 use solana_squared_node::tickets;
 use solana_squared_node::wire::ShieldedRecordWire;
 
-use super::trader::{Trader, envelope, usd};
+use super::trader::{Trader, asks_ticket, envelope, usd};
 use super::*;
 
 impl Sim {
@@ -57,7 +57,7 @@ impl Sim {
 
     /// Seal `plain` under a ticket of the sequencer's.
     fn envelope(&mut self, plain: &[u8]) -> (u32, MempoolAction) {
-        let id = self.ask(SEQ, RpcRequest::GetTicket);
+        let id = self.ask(SEQ, asks_ticket());
         let v = self.told(id).unwrap();
         self.enclose(&v, plain)
     }
@@ -344,7 +344,7 @@ fn an_envelope_is_read_by_nobody_while_a_quorum_can_still_seal_it_again() {
     let c = cluster((4, 1), |_| ());
     let mut s = Sim::new(&c, 59, 0, None);
     s.until("a first batch", 30_000, |s| s.open().is_some());
-    let id = s.ask(SEQ, RpcRequest::GetTicket);
+    let id = s.ask(SEQ, asks_ticket());
     let v = s.told(id).unwrap();
     let pay = serde_json::to_vec(&s.pay(&user(0), recipient(0xA1), SOL, 0)).unwrap();
     let (ticket, sealed) = s.enclose(&v, &pay);
@@ -476,7 +476,7 @@ fn the_lock_opens_a_batch_for_whoever_shows_it_and_nothing_does_before() {
     let (buy, _) = buyer.offer(s.sequencer().unwrap(), FlowSide::Buy, SOL, 80);
     let (sell, _) = seller.offer(s.sequencer().unwrap(), FlowSide::Sell, 200_000_000, 50);
     let (third, _) = buyer.offer(s.sequencer().unwrap(), FlowSide::Buy, SOL, 70);
-    let id = s.ask(SEQ, RpcRequest::GetTicket);
+    let id = s.ask(SEQ, asks_ticket());
     let told = s.told(id).unwrap();
     let pay = serde_json::to_vec(&s.pay(&user(0), recipient(0xA1), SOL, 0)).unwrap();
     let (ticket, sealed) = s.enclose(&told, &pay);
@@ -641,7 +641,7 @@ fn slabs(s: &Sim) -> Vec<(u64, bool)> {
 
 /// An envelope that pays from `u`, sealed and sent. The ticket, and the request.
 fn sends_sealed(s: &mut Sim, u: usize) -> (Value, u64) {
-    let id = s.ask(SEQ, RpcRequest::GetTicket);
+    let id = s.ask(SEQ, asks_ticket());
     let v = s.told(id).unwrap();
     let pay = serde_json::to_vec(&s.pay(&user(u), recipient(0xB0 + u as u8), SOL, 0)).unwrap();
     let (_, sealed) = s.enclose(&v, &pay);
@@ -668,7 +668,7 @@ fn envelopes_open_in_every_epoch_whoever_starts_again() {
     let mut s = Sim::new(&c, 41, 0, None);
     s.until("a first batch", 30_000, |s| s.open().is_some());
     // A ticket of the first epoch that nobody uses in it.
-    let id = s.ask(SEQ, RpcRequest::GetTicket);
+    let id = s.ask(SEQ, asks_ticket());
     let unused = s.told(id).unwrap();
     for epoch in 1..=2u64 {
         comes_to(&mut s, &c, epoch);
@@ -718,7 +718,7 @@ fn slabs_of(s: &Sim) -> Vec<(u64, Vec<u64>, bool)> {
 /// A ticket of the sequencer's, with how often it had none before: the members' keys of a slab may be on their way. It has one within a minute.
 fn ticket(s: &mut Sim) -> (Value, u32) {
     for refused in 0..120 {
-        let id = s.ask(SEQ, RpcRequest::GetTicket);
+        let id = s.ask(SEQ, asks_ticket());
         match s.told(id) {
             Ok(v) => return (v, refused),
             Err(e) => assert!(e.contains("until they have") || e.contains("just registered") || e.contains("ask again"), "{e}"),
@@ -819,7 +819,7 @@ fn tickets_do_not_run_out_within_an_epoch() {
     let (mut had, mut refused) = (BTreeSet::new(), 0);
     while had.len() < 40 {
         assert!(refused < 200, "{} tickets, and then none: {}", had.len(), s.sequencer().unwrap().status()["ticket_slabs"]);
-        let id = s.ask(SEQ, RpcRequest::GetTicket);
+        let id = s.ask(SEQ, asks_ticket());
         match s.told(id) {
             Ok(v) => assert!(had.insert((v["slab"]["slab"].as_u64().unwrap(), v["ticket"].as_u64().unwrap()))),
             Err(e) => {

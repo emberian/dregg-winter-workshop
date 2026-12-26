@@ -11,7 +11,7 @@ use dsig_solana_wire::bridge_vault::{Handoff, Header, cert_message, members_root
 use dsig_solana_wire::keccak::HostKeccak256 as H;
 use ed25519_dalek::{Signer as _, SigningKey};
 use serde_json::{Value, json};
-use solana2_wallet::engine::operator::{Certificate, Step};
+use solana2_wallet::engine::operator::{Certificate, Step, signed_by};
 use solana2_wallet::json::hex;
 use solana2_wallet::light::{Package, settled, verify};
 use solana2_wallet::sealed::slab_word;
@@ -22,8 +22,8 @@ use solana2_wallet::engine::shielded_note::{CIRCUITS, Job, flow_order_binding, n
 use solana2_wallet::engine::sealed_order::{Lane, Payload, slot_ticket};
 use solana2_wallet::engine::slot_encrypt::seal::{Sealers, batch_id};
 use solana2_wallet::engine::slot_encrypt::{
-    Admitted, EPOCH_SLOTS, Epoch, EpochTree, GgmTicketMaster, PreFetchedTicket, Release, SealedPayload, Secret, Setup, SingleUseTicketEnvelope, TicketSlab, open_single_use_ticket,
-    verify_all_ticket_columns,
+    Admitted, EPOCH_SLOTS, Epoch, EpochTree, GgmTicketMaster, PreFetchedTicket, Release, SealedPayload, Secret, Setup, SingleUseTicketEnvelope, TicketName, TicketSlab,
+    open_single_use_ticket, verify_all_ticket_columns,
 };
 use solana2_wallet::engine::step::short;
 use solana2_wallet::{call, lock, open, take_job};
@@ -1688,16 +1688,34 @@ fn a_sealed_order_is_read_by_the_seats_alone() {
     assert!(got.unwrap_err().contains("not those of the network's committee"));
 }
 
-/// Four seats with a slab of eight tickets, of which `ticket` is given out, and the pins of a network that has them.
+/// What these tests make the wallet's key for a ticket of.
+const NONCE: [u8; 32] = [0x4e; 32];
+
+/// The word of the seats `who` of the committee `seats`, which `handoffs` lead to, that the ticket `name` is the key's that the open wallet makes of [`NONCE`].
+fn lease(seats: &[SigningKey], name: &TicketName, handoffs: &[u8], who: &[usize]) -> Value {
+    let owner: [u8; 32] = un(&ask1("ticketOwner", json!({ "nonce": hex(&NONCE) })).unwrap()).try_into().unwrap();
+    let word = name.lease_word(&owner);
+    json!({
+        "owner": hex(&owner), "handoffs": hex(handoffs), "members": seats.iter().map(|k| hex(k.verifying_key().as_bytes())).collect::<Vec<_>>(),
+        "signatures": who.iter().map(|&i| json!({ "member": i, "signature": hex(&seats[i].sign(&word).to_bytes()) })).collect::<Vec<_>>(),
+    })
+}
+
+/// Four seats with a slab of eight tickets, of which `ticket` is given out to the open wallet by three of them, and the pins of a network that has them.
 fn slab(ticket: u32) -> (Setup, TicketSlab, Vec<GgmTicketMaster>, Value, Value) {
     let setup = Setup::new_single_use([5; 32], 4).unwrap();
     let masters: Vec<_> = (0..4).map(|i| GgmTicketMaster::from_seed(i, 3, [i as u8 + 1; 32])).collect();
     let trees: Vec<_> = masters.iter().map(|m| m.build_slab_tree(&setup, 9, 8).unwrap()).collect();
     let slab = TicketSlab { seed: [5; 32], epoch: 3, slab_id: 9, tickets: 8, threshold: 3, roots: trees.iter().map(|t| t.root()).collect() };
     let columns: Vec<_> = trees.iter().map(|t| t.open_column(ticket).unwrap()).map(|c| json!({ "member": c.member, "key": hex(&c.u_bytes), "path": hex(c.path.as_flattened()) })).collect();
-    let told = json!({ "ticket": ticket, "columns": columns, "slab": { "seed": hex(&slab.seed), "epoch": "3", "slab": 9, "tickets": 8, "threshold": 3, "roots": slab.roots.iter().map(|r| hex(r)).collect::<Vec<_>>() } });
+    let mut told = json!({ "ticket": ticket, "columns": columns, "slab": { "seed": hex(&slab.seed), "epoch": "3", "slab": 9, "tickets": 8, "threshold": 3, "roots": slab.roots.iter().map(|r| hex(r)).collect::<Vec<_>>() } });
     let mut pins = pins();
     pins["tickets"] = json!(hex(&slab.digest()));
+    // The pinned committee is the slab's: no hand-over leads to it.
+    let (seats, entry) = (committee(30), roster(&committee(30), 3, [0; 32], [0; 32]));
+    pins["anchor"] = json!(hex(&entry.to_bytes()));
+    told["lease"] = lease(&seats, &TicketName { vault: entry.instance, epoch: 3, slab_id: 9, ticket_j: ticket }, &[0], &[0, 1, 2]);
+    told["nonce"] = json!(hex(&NONCE));
     (setup, slab, masters, told, pins)
 }
 
@@ -1717,7 +1735,7 @@ fn an_envelope_under_a_ticket_is_opened_by_the_seats_alone() {
     let leg = |lots: &str| json!({ "market": hex(&[1; 32]), "outcome": 2, "lots": lots, "limit": (1u64 << 61).to_string() });
     let cases = [
         (json!({ "combinatorial": { "escrow": hex(&[4; 32]), "most": "5000000000", "leastFill": 2500, "until": "77", "legs": [leg("3"), leg("-4")] } }), None,
-            vec!["Pays at most: 5 SOL", "Buys: 3 lots of outcome 2", "at most 0.500000", "Sells: 4 lots", "at least 0.500000", "25.00% of every order", "4 seats, of which 3 together open it"]),
+            vec!["Pays at most: 5 SOL", "Buys: 3 lots of outcome 2", "at most 0.500000", "Sells: 4 lots", "at least 0.500000", "25.00% of every order", "4 seats, of which 3 together open it", "this wallet's alone by the word of 3 seats"]),
         (json!({ "improvement": { "contract": hex(&[2; 32]), "finder": hex(&[3; 32]), "cost": "812", "circuit": hex(b"SLBC!"), "order": hex(b"SLRN!"), "certificate": hex(&[9; 40]) } }), Some(&token),
             vec!["5 bytes, of cost 812, with a certificate of 40 bytes", "The prize goes to: "]),
         (json!({ "letter": { "agent": hex(&[8; 32]), "number": "6", "words": ["1", "18446744073709551615"] } }), None, vec!["Letter: 2 words", "everybody reads it"]),
@@ -1737,6 +1755,10 @@ fn an_envelope_under_a_ticket_is_opened_by_the_seats_alone() {
         let bytes = un(&make(&v).unwrap()["envelope"]);
         let e = SingleUseTicketEnvelope::from_bytes(&bytes).unwrap();
         assert_eq!((e.epoch, e.slab_id, e.ticket_j, e.blind_token.as_ref(), e.to_bytes()), (3, 9, 5, *token, bytes));
+        // The seats open it as its ticket's owner's: three of them say that the ticket is the key's that signed it, and without that signature it is nobody's.
+        let members: Vec<[u8; 32]> = committee(30).iter().map(|k| k.verifying_key().to_bytes()).collect();
+        assert!(e.is_owned([8; 32], &members, 3, &signed_by) && !e.is_owned([9; 32], &members, 3, &signed_by) && !e.is_owned([8; 32], &members, 4, &signed_by));
+        assert!(!SingleUseTicketEnvelope { ciphertext: [&e.ciphertext[..], &[0]].concat(), ..e.clone() }.is_owned([8; 32], &members, 3, &signed_by));
         assert!(open_single_use_ticket(&setup, 3, &keys, &e, &releases[..2]).is_err());
         let (_, open) = open_single_use_ticket(&setup, 3, &keys, &e, &releases).unwrap();
         held.push(SealedPayload::from_bytes(&open).unwrap());
@@ -1762,12 +1784,52 @@ fn an_envelope_under_a_ticket_is_opened_by_the_seats_alone() {
     assert!(but("ticket", json!(8)).contains("does not have") && but("holds/combinatorial/leastFill", json!(10_001)).contains("more than the whole"));
     assert!(but("token", json!(hex(&PreFetchedTicket { slab_id: 8, ..token.clone() }.to_bytes()))).contains("another slab"));
     assert!(!review(&first)["refused"].is_null(), "nobody is pinned");
+    // A ticket that the node gives without the seats' word that it is this wallet's: with two seats' word, with three seats' word of another ticket or for another key, with
+    // one seat's word three times, under a committee that the pinned one does not lead to, or with none. The node could give such a ticket to another too, and read this envelope
+    // by having the other's opened: nothing is sealed.
+    let (seats, of_ticket) = (committee(30), |j: u32| TicketName { vault: [8; 32], epoch: 3, slab_id: 9, ticket_j: j });
+    let stranger = SigningKey::from_bytes(&[0x66; 32]);
+    let for_another = {
+        let word = of_ticket(5).lease_word(&stranger.verifying_key().to_bytes());
+        let mut l = lease(&seats, &of_ticket(5), &[0], &[0, 1, 2]);
+        l["owner"] = json!(hex(stranger.verifying_key().as_bytes()));
+        (0..3).for_each(|i| l["signatures"][i]["signature"] = json!(hex(&seats[i].sign(&word).to_bytes())));
+        l
+    };
+    let thrice = {
+        let mut l = lease(&seats, &of_ticket(5), &[0], &[0, 1, 2]);
+        (1..3).for_each(|i| l["signatures"][i]["signature"] = l["signatures"][0]["signature"].clone());
+        l
+    };
+    let mut others = lease(&committee(20), &of_ticket(5), &[0], &[0, 1, 2]);
+    for (what, l) in [
+        ("two seats", lease(&seats, &of_ticket(5), &[0], &[1, 3])), ("another ticket", lease(&seats, &of_ticket(4), &[0], &[0, 1, 2])), ("one seat thrice", thrice),
+        ("seats out of order", lease(&seats, &of_ticket(5), &[0], &[2, 1, 0])), ("another committee", others.clone()), ("no hand-overs", lease(&seats, &of_ticket(5), &[], &[0, 1, 2])),
+    ] {
+        assert!(but("lease", l).contains("given to this wallet alone"), "{what}");
+    }
+    others["members"] = first["submitSealedEnvelope"]["lease"]["members"].clone();
+    assert!(but("lease", others).contains("given to this wallet alone"));
+    // Three seats' word that it is another key's is a ticket, and not this wallet's: it is shown, and nothing is sealed under it. Nor with another nonce than the key was made of.
+    let mut theirs = first.clone();
+    theirs["submitSealedEnvelope"]["lease"] = for_another;
+    assert!(look(&theirs)["refused"].is_null() && make(&theirs).unwrap_err().contains("another key than this wallet's"));
+    let mut renonced = first.clone();
+    renonced["submitSealedEnvelope"]["nonce"] = json!(hex(&[0x4f; 32]));
+    assert!(make(&renonced).unwrap_err().contains("another key than this wallet's"));
     // Keys that are not under the pinned roots, one seat's twice, or those of another ticket.
-    for spoil in [|v: &mut Value| v["columns"][0]["key"] = v["columns"][1]["key"].clone(), |v: &mut Value| v["columns"][0] = v["columns"][1].clone(), |v: &mut Value| v["ticket"] = json!(4)] {
+    let of_fourth = lease(&seats, &of_ticket(4), &[0], &[0, 1, 2]);
+    for spoil in [
+        |v: &mut Value, _: &Value| v["columns"][0]["key"] = v["columns"][1]["key"].clone(),
+        |v: &mut Value, _: &Value| v["columns"][0] = v["columns"][1].clone(),
+        |v: &mut Value, l: &Value| (v["ticket"], v["lease"]) = (json!(4), l.clone()),
+    ] {
         let mut v = first.clone();
-        spoil(&mut v["submitSealedEnvelope"]);
+        spoil(&mut v["submitSealedEnvelope"], &of_fourth);
         assert!(make(&v).unwrap_err().contains("not those of the network's committee"));
     }
+    // The keys and the seats' word of one ticket under the number of another: the word is of another ticket.
+    assert!(but("ticket", json!(4)).contains("given to this wallet alone"));
     // What was shown is what is sealed.
     let other = sealed(json!({ "letter": { "agent": hex(&[8; 32]), "number": "7", "words": ["1"] } }), None);
     assert!(ask1("authorize", json!({ "request": other, "pins": pins, "shown": look(&first)["shown"], "random": hex(&[3; 32]) })).unwrap_err().contains("not the one that was shown"));
@@ -1829,6 +1891,9 @@ fn a_later_slab_is_its_committees_by_their_signatures() {
     v["columns"] = trees.iter().map(|t| t.open_column(3).unwrap()).map(|c| json!({ "member": c.member, "key": hex(&c.u_bytes), "path": hex(c.path.as_flattened()) })).collect();
     v["slab"] = json!({ "seed": hex(&first.seed), "epoch": "2", "slab": 12, "tickets": 8, "threshold": 3, "roots": trees.iter().map(|t| hex(&t.root())).collect::<Vec<_>>() });
     v["by"] = json!({ "first": told["slab"], "handoffs": hex(&handoffs), "members": seats.iter().map(|k| hex(k.verifying_key().as_bytes())).collect::<Vec<_>>(), "signatures": signatures });
+    // The ticket is this wallet's by the word of three seats of the same committee, the one that the hand-overs lead to.
+    let name = TicketName { vault: now.instance, epoch: 2, slab_id: 12, ticket_j: 3 };
+    (v["lease"], v["nonce"]) = (lease(&seats, &name, &handoffs, &[0, 2, 3]), json!(hex(&NONCE)));
     let look = |v: &Value| ask1("review", json!({ "request": { "submitSealedEnvelope": v }, "pins": pins })).unwrap();
     let r = look(&v);
     assert_eq!(r["refused"], Value::Null, "{r}");
@@ -1871,6 +1936,14 @@ fn a_later_slab_is_its_committees_by_their_signatures() {
         let mut bent = v.clone();
         *bent.pointer_mut(&format!("/{at}")).unwrap() = x;
         assert!(look(&bent)["refused"].as_str().is_some_and(|w| w.contains("could read it now")), "{at}");
+    }
+    // The seats' word of the ticket is of the slab's committee: that of the pinned one, of the one between, or of the slab's committee for a ticket of the first slab, is none.
+    let of_pinned = lease(&committee(10), &name, &[0], &[0, 1, 2]);
+    let of_first_slab = lease(&seats, &TicketName { slab_id: 9, epoch: 3, ..name }, &handoffs, &[0, 2, 3]);
+    for (what, l) in [("the pinned committee", of_pinned), ("another slab", of_first_slab), ("two seats", lease(&seats, &name, &handoffs, &[0, 3]))] {
+        let mut bent = v.clone();
+        bent["lease"] = l;
+        assert!(look(&bent)["refused"].as_str().is_some_and(|w| w.contains("given to this wallet alone")), "{what}");
     }
     // What a member signs is what the node has it sign (`tickets::tests::a_word_is_what_the_wallet_reads`).
     let of = Handoff { instance: [7; 32], epoch: 5, prev_entry: [2; 32], prev_closing_batch: [3; 32], members_root: [1; 32], committee_size: 4, fault_bound: 1, quorum: 3 };

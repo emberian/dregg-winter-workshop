@@ -3,17 +3,17 @@
 
 use dreggference_wire::pool5::{DrgPool5Note, pool5_pk_prf};
 use dsig_realcrypto::mlkem_diversified::{Address, Wallet};
+use ed25519_dalek::{Signer as _, SigningKey};
 use panzk_zkvm::solana_squared::NATIVE;
 use panzk_zkvm::solana_squared::flow_curve::{FlowOrderSpec, FlowSide};
 use panzk_zkvm::solana_squared::flow_keeper::{FlowPayee, KeeperFillCap};
 use panzk_zkvm::solana_squared::shielded_amm::{self as amm, NoteRecord, Op, Owned};
 use panzk_zkvm::solana_squared::shielded_note::flow_ciphertext_digest;
-use panzk_zkvm::solana_squared::slot_encrypt::{Setup, SingleUseTicketColumn, seal_single_use_ticket, verify_all_ticket_columns};
 use serde_json::Value;
 use solana_squared_node::config::{NetworkManifest, decode_hex_exact};
 use solana_squared_node::core::NodeCore;
-use solana_squared_node::tickets::told_slab;
-use solana_squared_node::wire::{MempoolAction, ShieldedRecordWire};
+use solana_squared_node::tickets::given;
+use solana_squared_node::wire::{MempoolAction, RpcRequest, ShieldedRecordWire};
 
 /// The asset that the pool trades for lamports.
 pub fn usd(n: &NodeCore) -> u64 {
@@ -24,19 +24,23 @@ fn slot(n: &NodeCore) -> u64 {
     n.head().unwrap().ledger.slot + 1
 }
 
-/// Seal `plain` under the ticket that a node answered with, as a wallet does that has the manifest and trusts the node for nothing: a slab after the manifest's is its members' by their signatures.
+/// The key that these tests ask for tickets under and sign their envelopes with. A wallet makes one for each ticket.
+pub fn owner() -> SigningKey {
+    SigningKey::from_bytes(&[0x0e; 32])
+}
+
+/// `GET /ggm/ticket` under that key.
+pub fn asks_ticket() -> RpcRequest {
+    RpcRequest::GetTicket { owner_hex: hex::encode(owner().verifying_key().to_bytes()) }
+}
+
+/// Seal `plain` under the ticket that a node answered with, as a wallet does that has the manifest and trusts the node for nothing: a slab after the manifest's is its members' by their
+/// signatures, and the ticket is the asker's by the word of as many members as open an envelope. The envelope is signed with the key that the ticket was asked for under.
 pub fn envelope(m: &NetworkManifest, told: &Value, plain: &[u8]) -> (u32, MempoolAction) {
-    let slab = told_slab(&m.ticket_slab.as_ref().unwrap().slab().unwrap(), &m.handoff().unwrap(), told).unwrap();
-    let setup = Setup::new_single_use(slab.seed, slab.roots.len()).unwrap();
-    let ticket = told["ticket"].as_u64().unwrap() as u32;
-    let raw = |x: &Value| hex::decode(x.as_str().unwrap()).unwrap();
-    let column = |c: &Value| SingleUseTicketColumn {
-        member: c["member"].as_u64().unwrap() as usize, slab_id: slab.slab_id, ticket_j: ticket, u_bytes: raw(&c["key"]), path: raw(&c["path"]).as_chunks::<32>().0.to_vec(),
-    };
-    let columns: Vec<_> = told["columns"].as_array().unwrap().iter().map(column).collect();
-    let keys = verify_all_ticket_columns(&setup, slab.epoch, slab.slab_id, ticket, slab.tickets, &slab.roots, &columns).unwrap();
-    let (e, _) = seal_single_use_ticket(&setup, slab.epoch, slab.slab_id, ticket, slab.threshold as usize, &keys, None, plain, &[ticket as u8 + 1; 32]).unwrap();
-    (ticket, MempoolAction::SealedGgEnvelope { envelope_wire_hex: hex::encode(e.to_bytes()), payer_pubkey_hex: None, fee: 0, fee_signature_hex: None })
+    let key = owner();
+    let given = given(&m.ticket_slab.as_ref().unwrap().slab().unwrap(), &m.handoff().unwrap(), told, &key.verifying_key().to_bytes()).unwrap();
+    let e = given.seal(None, plain, &[given.ticket as u8 + 1; 32], |word| key.sign(word).to_bytes()).unwrap();
+    (given.ticket, MempoolAction::SealedGgEnvelope { envelope_wire_hex: hex::encode(e.to_bytes()), payer_pubkey_hex: None, fee: 0, fee_signature_hex: None })
 }
 
 fn wired(r: &NoteRecord) -> ShieldedRecordWire {

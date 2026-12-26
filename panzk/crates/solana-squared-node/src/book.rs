@@ -5025,7 +5025,7 @@ mod tests {
         let pre = DeskState::genesis(&env, &manifest).unwrap();
         let mut draft = Draft::new(&mut env, &pre, &[]).unwrap();
         for ticket_j in 0..1000 {
-            let e = SingleUseTicketEnvelope { epoch: 1, slab_id: 2, ticket_j, blind_token: None, ciphertext: vec![42; 2471] };
+            let e = SingleUseTicketEnvelope { epoch: 1, slab_id: 2, ticket_j, blind_token: None, ciphertext: vec![42; 2471], owned: None };
             let bytes = e.to_bytes();
             assert_eq!(bytes.len(), 2500);
             let item = MempoolAction::SealedGgEnvelope {
@@ -5049,7 +5049,7 @@ mod tests {
     #[test]
     fn ticket_receipts_and_json_lengths_match_the_wire_oracles() {
         let envelope = |slab_id, ticket_j| {
-            let e = SingleUseTicketEnvelope { epoch: 1, slab_id, ticket_j, blind_token: None, ciphertext: vec![42; 32] };
+            let e = SingleUseTicketEnvelope { epoch: 1, slab_id, ticket_j, blind_token: None, ciphertext: vec![42; 32], owned: None };
             PublicItem::from(MempoolAction::SealedGgEnvelope {
                 envelope_wire_hex: hex::encode(e.to_bytes()), payer_pubkey_hex: None, fee: 0, fee_signature_hex: None,
             })

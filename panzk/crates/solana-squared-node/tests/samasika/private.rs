@@ -9,7 +9,7 @@ use serde_json::json;
 use solana_squared_node::book::PublicPart;
 use solana_squared_node::note_history::Told;
 
-use super::trader::{Trader, envelope, usd};
+use super::trader::{Trader, asks_ticket, envelope, usd};
 use super::*;
 
 /// The stakes of the public network, in least bonds.
@@ -106,7 +106,7 @@ impl Sim {
     /// `u` pays in an envelope: the ticket is of one producer, and another gets the envelope.
     fn sealed_pay(&mut self, u: &SigningKey, [from, to]: [PeerId; 2]) -> (u32, MempoolAction, u64) {
         self.until("a batch to pay in", 60_000, Sim::agree);
-        let id = self.ask(from, RpcRequest::GetTicket);
+        let id = self.ask(from, asks_ticket());
         let told = self.told(id).unwrap();
         self.until("the next batch", 60_000, Sim::agree);
         let pay = self.pay(u, [0x77; 32], 2_000_000, 0);

@@ -125,8 +125,14 @@ impl Inputs {
         let (sum, orders) = sum_of(env, &p)?.map_or((None, vec![]), |(s, o)| (Some(Box::new(s)), o));
         let (epoch, mut under) = (env.shares.epoch_of(seq), BTreeMap::<u64, SingleUseTicketEnvelope>::new());
         if let Some(t) = tickets {
-            // Of two under one ticket the first counts. The other is never opened, though the keys that open the first open it as well: who sends it has a ticket that is another's.
-            p.envelopes()?.into_iter().filter(|e| t.names(e, epoch)).for_each(|e| drop(under.entry(number(ticket_of(&e))).or_insert(e)));
+            // The keys that open one envelope under a ticket open every other. So an envelope counts only as its ticket's owner's ([`Tickets::owned`]), and inputs that have another one under a
+            // ticket of this epoch are no inputs: nobody gives a share or a key for them, votes for their batch, or takes it as opened. Of two that the owner signed the first counts.
+            for e in p.envelopes()?.into_iter().filter(|e| t.names(e, epoch)) {
+                if !t.owned(&e) {
+                    return Err(format!("the envelope under ticket {} is not its owner's: whoever gave the ticket could read another under it", e.ticket_j));
+                }
+                under.entry(number(ticket_of(&e))).or_insert(e);
+            }
         }
         let envelopes = p.open_tickets.iter().map(|j| under.remove(j).ok_or_else(|| format!("no envelope under ticket {j}, or one that is opened twice"))).collect::<Result<_, _>>()?;
         Ok((Inputs { seal: batch_seal(&env.instance, seq, bytes)?, sum, orders, envelopes }, p))

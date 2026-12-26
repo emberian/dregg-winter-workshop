@@ -7,14 +7,18 @@
 //!
 //! Look for public Word64 kernels on `/bounties`, or in `/state` under `contracts` and `brains`.
 //! Each has `slbc`, `slrn` (hex), `given`, `reward`, `bounty` and `weights`. Other contracts
-//! are passed over. Only a checked offer worth sending needs a ticket from `/ggm/ticket`.
+//! are passed over. Only a checked offer worth sending needs a ticket from `/ggm/ticket`. It is asked
+//! for under a key that is made for that offer alone and signs its envelope: the members' keys of a
+//! ticket open every envelope under it, and they are given for the one that the ticket's owner signed.
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use panzk_zkvm::solana_squared::bounty_hunter::{Circuit, Cost, HuntError, Order, Ticket, Upgrade, Weights, check, encode_passes, seal, supercompile_for_bounty, supercompile_slbc_slrn};
-use panzk_zkvm::solana_squared::slot_encrypt::{Setup, SingleUseTicketColumn, SingleUseTicketEnvelope, TicketSlab, Vector, verify_all_ticket_columns};
+use dsig_solana_wire::bridge_vault::Handoff;
+use ed25519_dalek::{Signer as _, SigningKey};
+use panzk_zkvm::solana_squared::slot_encrypt::{Setup, SingleUseTicketEnvelope, TicketLease, TicketSlab, Vector};
 use serde_json::{Value, json};
 
 use crate::book::unhex;
@@ -77,12 +81,16 @@ pub struct Place {
     pub index: u32,
     pub threshold: usize,
     pub keys: Vec<Vector>,
+    /// The network's instance, and the members' word that the ticket is the key's that asked for it.
+    pub vault: [u8; 32],
+    pub lease: TicketLease,
 }
 
 /// Where bounties are listed and offers handed in.
 pub trait Board {
     fn listings(&self) -> Result<Vec<Listing>, String>;
-    fn place(&self) -> Result<Place, String>;
+    /// A ticket for whoever asks under the key `owner`, which is its alone by the members' word.
+    fn place(&self, owner: &[u8; 32]) -> Result<Place, String>;
     fn hand_in(&self, envelope: &SingleUseTicketEnvelope) -> Result<(), String>;
 }
 
@@ -164,10 +172,13 @@ impl<B: Board> BountyHunterService<B> {
         if prize < self.least {
             return Ok(Found::TooLittle { address, prize });
         }
-        let p = self.board.place()?;
+        // The ticket is asked for under a key that is made for this offer and signs its envelope: nothing else is opened under the ticket, whoever gave it.
+        let owner = SigningKey::from_bytes(&fresh_secret()?);
+        let p = self.board.place(&owner.verifying_key().to_bytes())?;
         let ticket = Ticket { setup: &p.setup, epoch: p.epoch, slab: p.slab, index: p.index, threshold: p.threshold, keys: &p.keys, token: None };
         let seed = fresh_secret()?;
         let envelope = seal(&up, (&l.slbc, &l.slrn), address, self.finder, &l.weights, ticket, &seed).map_err(|e| format!("{e:?}"))?;
+        let envelope = envelope.owned_by(p.vault, p.lease, |word| owner.sign(word).to_bytes());
         self.board.hand_in(&envelope)?;
         Ok(Found::Offered { address, before: up.before, after: up.after, prize, bytes: envelope.to_bytes().len() })
     }
@@ -179,66 +190,15 @@ fn checked(l: &Listing, up: &Upgrade, finder: &[u8; 32]) -> Result<[u128; 2], Hu
     check(old, (&up.slbc, &up.slrn), &up.certificate(old.0, old.1, finder), finder, &l.weights, l.given)
 }
 
-/// Parse the live `/ggm/ticket` response (`crate::tickets::Tickets::told`) against the pinned
-/// `/network` `"tickets"` slab digest (and optional manifest pin), verifying every committee
-/// member's Merkle column proof via [`verify_all_ticket_columns`].
-pub(crate) fn parse_ticket_place(network: &Value, told: &Value, manifest_pin: Option<[u8; 32]>) -> Result<Place, String> {
-    let net_pin: [u8; 32] = decode_hex_exact("network.tickets", text(network, "tickets")?)?;
-    if let Some(expected) = manifest_pin
-        && expected != net_pin
-    {
-        return Err("the node's /network ticket slab digest does not match the manifest".into());
+/// The ticket that a node answered whoever asked under the key `owner`, for a hunter that has the manifest: its slab `first`, which `/network` names too, and its committee's
+/// entry. The slab is the network's, the keys are its members', and as many members as open an envelope say that the ticket is `owner`'s ([`crate::tickets::given`]): without that
+/// the node could have given the ticket to another as well, and would read the offer by having the other's envelope opened.
+pub(crate) fn parse_ticket_place(network: &Value, told: &Value, first: &TicketSlab, entry: &Handoff, pin: [u8; 32], owner: &[u8; 32]) -> Result<Place, String> {
+    if decode_hex_exact::<32>("network.tickets", text(network, "tickets")?)? != pin || first.digest() != pin {
+        return Err("the network ticket slab differs from the manifest".into());
     }
-    let slab_v = &told["slab"];
-    if !slab_v.is_object() {
-        return Err("no slab in /ggm/ticket response".into());
-    }
-    let roots_arr = slab_v["roots"].as_array().ok_or("no slab.roots in /ggm/ticket response")?;
-    let roots: Vec<[u8; 32]> = roots_arr
-        .iter()
-        .map(|r| decode_hex_exact("slab.roots", r.as_str().ok_or("non-string root")?))
-        .collect::<Result<_, _>>()?;
-    let slab = TicketSlab {
-        seed: decode_hex_exact("slab.seed", text(slab_v, "seed")?)?,
-        epoch: num(slab_v, "epoch")?,
-        slab_id: u32::try_from(num(slab_v, "slab")?).map_err(|e| e.to_string())?,
-        tickets: u32::try_from(num(slab_v, "tickets")?).map_err(|e| e.to_string())?,
-        threshold: u32::try_from(num(slab_v, "threshold")?).map_err(|e| e.to_string())?,
-        roots,
-    };
-    if slab.digest() != net_pin {
-        return Err("ticket slab does not match /network pinned digest".into());
-    }
-    place_from_slab(slab, told)
-}
-
-fn place_from_slab(slab: TicketSlab, told: &Value) -> Result<Place, String> {
-    let ticket = u32::try_from(num(told, "ticket")?).map_err(|e| e.to_string())?;
-    let cols_arr = told["columns"].as_array().ok_or("no columns in /ggm/ticket response")?;
-    let columns: Vec<SingleUseTicketColumn> = cols_arr
-        .iter()
-        .map(|c| {
-            let member = usize::try_from(num(c, "member")?).map_err(|e| e.to_string())?;
-            let u_bytes = unhex("column.key", text(c, "key")?)?;
-            let path_bytes = unhex("column.path", text(c, "path")?)?;
-            let (path, rest) = path_bytes.as_chunks::<32>();
-            if !rest.is_empty() {
-                return Err("column.path length is not a multiple of 32 bytes".into());
-            }
-            Ok(SingleUseTicketColumn { member, slab_id: slab.slab_id, ticket_j: ticket, u_bytes, path: path.to_vec() })
-        })
-        .collect::<Result<_, String>>()?;
-    let setup = Setup::new_single_use(slab.seed, slab.roots.len()).map_err(|e| format!("a ticket's committee: {e:?}"))?;
-    let keys = verify_all_ticket_columns(&setup, slab.epoch, slab.slab_id, ticket, slab.tickets, &slab.roots, &columns)
-        .map_err(|e| format!("ticket column verification failed: {e:?}"))?;
-    Ok(Place {
-        setup,
-        epoch: slab.epoch,
-        slab: slab.slab_id,
-        index: ticket,
-        threshold: slab.threshold as usize,
-        keys,
-    })
+    let g = crate::tickets::given(first, entry, told, owner)?;
+    Ok(Place { epoch: g.slab.epoch, slab: g.slab.slab_id, index: g.ticket, threshold: g.slab.threshold as usize, setup: g.setup, keys: g.keys, vault: g.vault, lease: g.lease })
 }
 
 /// A node of a network.
@@ -279,20 +239,12 @@ impl Board for Node {
         discover(|path| self.0.ask(path, None))
     }
 
-    fn place(&self) -> Result<Place, String> {
+    fn place(&self, owner: &[u8; 32]) -> Result<Place, String> {
         let net = self.0.ask("/network", None).map_err(|e| format!("no /network setup for tickets: {e}"))?;
-        let v = self.0.ask("/ggm/ticket", None).map_err(|e| format!("no envelope to be had, and an offer in the open is anybody's: {e}"))?;
+        let v = self.0.ask(&format!("/ggm/ticket?owner={}", hex::encode(owner)), None).map_err(|e| format!("no envelope to be had, and an offer in the open is anybody's: {e}"))?;
         let pin = self.0.tickets.ok_or("the manifest has no ticket slab")?;
-        if num(&v["slab"], "slab")? == u64::from(crate::tickets::SLAB) {
-            return parse_ticket_place(&net, &v, Some(pin));
-        }
         let first = self.1.ticket_slab.as_ref().ok_or("the manifest has no ticket slab")?.slab()?;
-        if decode_hex_exact::<32>("network.tickets", text(&net, "tickets")?)? != pin || first.digest() != pin {
-            return Err("the network ticket slab differs from the manifest".into());
-        }
-        let entry = self.1.handoff()?;
-        let slab = crate::tickets::told_slab(&first, &entry, &v)?;
-        place_from_slab(slab, &v)
+        parse_ticket_place(&net, &v, &first, &self.1.handoff()?, pin, owner)
     }
 
     fn hand_in(&self, envelope: &SingleUseTicketEnvelope) -> Result<(), String> {
@@ -383,7 +335,8 @@ pub fn run(a: HuntArgs) -> Result<(), String> {
 mod tests {
     use std::cell::{Cell, RefCell};
 
-    use panzk_zkvm::solana_squared::slot_encrypt::{GgmTicketMaster, Release, SealedPayload, open_single_use_ticket, verify_all_ticket_columns};
+    use panzk_zkvm::solana_squared::operator::signed_by;
+    use panzk_zkvm::solana_squared::slot_encrypt::{GgmTicketMaster, Release, SealedPayload, SingleUseTicketColumn, TicketName, open_single_use_ticket, verify_all_ticket_columns};
 
     use super::*;
 
@@ -412,6 +365,7 @@ mod tests {
     }
 
     const SEATS: usize = 4;
+    const VAULT: [u8; 32] = [0x76; 32];
 
     impl Hall {
         fn new(open: bool) -> Self {
@@ -422,6 +376,10 @@ mod tests {
         }
         fn setup() -> Setup {
             Setup::new_single_use([5; 32], SEATS).unwrap()
+        }
+        /// The members' keys of their seats: three of them say whose a ticket is.
+        fn seats() -> Vec<SigningKey> {
+            (0..SEATS as u8).map(|i| SigningKey::from_bytes(&[i + 0x31; 32])).collect()
         }
         fn keys(&self, j: u32) -> Vec<Vector> {
             let s = Self::setup();
@@ -435,15 +393,22 @@ mod tests {
         fn listings(&self) -> Result<Vec<Listing>, String> {
             Ok(vec![self.listing.borrow().clone()])
         }
-        fn place(&self) -> Result<Place, String> {
+        fn place(&self, owner: &[u8; 32]) -> Result<Place, String> {
             if !self.open {
                 return Err("no tickets".into());
             }
             let j = self.next.get();
-            Ok(Place { setup: Hall::setup(), epoch: 1, slab: 0, index: j, threshold: 3, keys: self.keys(j) })
+            let word = TicketName { vault: VAULT, epoch: 1, slab_id: 0, ticket_j: j }.lease_word(owner);
+            let lease = TicketLease { owner: *owner, signatures: (0..3).zip(Hall::seats()).map(|(i, k)| (i, k.sign(&word).to_bytes())).collect() };
+            Ok(Place { setup: Hall::setup(), epoch: 1, slab: 0, index: j, threshold: 3, keys: self.keys(j), vault: VAULT, lease })
         }
         fn hand_in(&self, e: &SingleUseTicketEnvelope) -> Result<(), String> {
             let (s, j) = (Hall::setup(), e.ticket_j);
+            // The committee opens what the owner of the ticket signed, and nothing else.
+            let members: Vec<[u8; 32]> = Hall::seats().iter().map(|k| k.verifying_key().to_bytes()).collect();
+            if !e.is_owned(VAULT, &members, 3, &signed_by) {
+                return Err("an envelope that the owner of its ticket did not sign".into());
+            }
             let keys = self.keys(j);
             let releases: Vec<Release> = self.masters.borrow_mut().iter_mut().take(3).map(|m| m.release_and_puncture(&s, 0, j).unwrap().into_release()).collect();
             let (_, open) = open_single_use_ticket(&s, 3, &keys, e, &releases).map_err(|e| format!("{e:?}"))?;
@@ -576,8 +541,8 @@ mod tests {
             let l = self.0.listing.borrow().clone();
             Ok(vec![Listing { address: [1; 32], ..l.clone() }, l])
         }
-        fn place(&self) -> Result<Place, String> {
-            self.0.place()
+        fn place(&self, owner: &[u8; 32]) -> Result<Place, String> {
+            self.0.place(owner)
         }
         fn hand_in(&self, e: &SingleUseTicketEnvelope) -> Result<(), String> {
             if self.1.replace(self.1.get() + 1) % 2 == 0 { Err("an envelope that is too long".into()) } else { self.0.hand_in(e) }
@@ -593,15 +558,16 @@ mod tests {
         assert_eq!(hall.paid.borrow().len(), 1);
     }
 
-    /// Integration check against the actual `crate::tickets::Tickets::told` `/ggm/ticket` JSON wire
-    /// format and `/network` `"tickets"` slab digest pin, verifying Merkle column proofs end-to-end.
+    /// What a node answers at `/ggm/ticket` ([`crate::tickets::Tickets::told_to`]), as the hunter takes it: the slab that `/network` and the manifest name, every key by its path to its
+    /// member's root, and the members' word that the ticket is the hunter's key's. What it seals and signs under it the members open; a ticket without that word, or with it for another
+    /// key, it seals nothing under.
     #[test]
     fn parse_ticket_place_verifies_real_tickets_told_json_and_rejects_tampering() {
         use std::collections::BTreeSet;
         use crate::tickets::{Keys, Opening, Tickets, keygen};
 
         let dir = tempfile::tempdir().unwrap();
-        let mut manifest = crate::cli::generate_cluster_configs(&crate::cli::KeygenOptions {
+        let made = crate::cli::generate_cluster_configs(&crate::cli::KeygenOptions {
             max_seqs: 1,
             max_rounds: 1,
             ticket_bits: 0,
@@ -609,9 +575,11 @@ mod tests {
             pool: false,
             ..crate::cli::KeygenOptions::new(dir.path().join("n"))
         })
-        .unwrap()
-        .manifest;
+        .unwrap();
+        let mut manifest = made.manifest;
         let roster = manifest.handoff().unwrap();
+        let seats: Vec<SigningKey> = (0..4).map(|i| crate::config::load_ed25519_signing_key(made.keys_dir.join(format!("committee-{i}.ed25519.key"))).unwrap()).collect();
+        assert_eq!(manifest.member_pubkeys().unwrap(), seats.iter().map(|k| k.verifying_key().to_bytes()).collect::<Vec<_>>());
         let secrets = [[1; 32], [2; 32], [3; 32], [4; 32]];
         let cfg = keygen(&roster, &secrets, [0x99; 32], 8).unwrap();
         let slab = cfg.slab().unwrap();
@@ -619,19 +587,27 @@ mod tests {
         let network_json = json!({ "tickets": hex::encode(pin) });
         manifest.ticket_slab = Some(cfg);
         let tickets = Tickets::of(&manifest).unwrap().unwrap();
+        let at = (crate::tickets::SLAB, 2);
         let mut member_keys: Vec<Keys> = (0u32..4).zip(&secrets).map(|(i, s)| Keys::open(&tickets, &roster, i, s, &BTreeSet::new()).unwrap()).collect();
-        let cols: Vec<SingleUseTicketColumn> = member_keys.iter().map(|k| k.column((crate::tickets::SLAB, 2)).unwrap()).collect();
-        let told = tickets.told((crate::tickets::SLAB, 2), &cols, &[]).unwrap();
+        let cols: Vec<SingleUseTicketColumn> = member_keys.iter().map(|k| k.column(at).unwrap()).collect();
+        let owner = SigningKey::from_bytes(&[0x0e; 32]);
+        let key = owner.verifying_key().to_bytes();
+        let signatures: Vec<_> = (0u32..3).map(|i| (i, member_keys[i as usize].give_to(&tickets, &seats[i as usize], at, key, || Ok(())).unwrap())).collect();
+        let lease = TicketLease { owner: key, signatures };
+        let told = tickets.told_to(at, &cols, &[], &lease).unwrap();
+        let parse = |told: &Value, pin: [u8; 32], owner: &[u8; 32]| parse_ticket_place(&network_json, told, &slab, &roster, pin, owner).map(|p| (p.epoch, p.slab, p.index, p.threshold, p.keys.len()));
 
-        // Happy path: real `Tickets::told` JSON parses, verifies every Merkle proof, seals, and opens via `Tickets::open`.
-        let place = parse_ticket_place(&network_json, &told, Some(pin)).unwrap();
-        assert_eq!((place.epoch, place.slab, place.index, place.threshold, place.keys.len()), (roster.epoch, 0, 2, 3, 4));
+        // What the node answers is taken, sealed under, signed and opened.
+        let place = parse_ticket_place(&network_json, &told, &slab, &roster, pin, &key).unwrap();
+        assert_eq!((place.epoch, place.slab, place.index, place.threshold, place.keys.len(), place.vault), (roster.epoch, 0, 2, 3, 4, roster.instance));
         let [slbc, slrn] = two_products();
         let weights = Weights::default();
         let up = supercompile_slbc_slrn(&slbc, &slrn, &weights).unwrap().unwrap();
         let t = Ticket { setup: &place.setup, epoch: place.epoch, slab: place.slab, index: place.index, threshold: place.threshold, keys: &place.keys, token: None };
-        let env = seal(&up, (&slbc, &slrn), [0xaa; 32], [0xbb; 32], &weights, t, &[0x44; 32]).unwrap();
-        let releases: Vec<Release> = member_keys[..3].iter_mut().flat_map(|k| k.give(&tickets, &[(crate::tickets::SLAB, 2)]).unwrap()).collect();
+        let bare = seal(&up, (&slbc, &slrn), [0xaa; 32], [0xbb; 32], &weights, t, &[0x44; 32]).unwrap();
+        let env = bare.clone().owned_by(place.vault, place.lease.clone(), |w| owner.sign(w).to_bytes());
+        assert!(tickets.owned(&env) && !tickets.owned(&bare));
+        let releases: Vec<Release> = member_keys[..3].iter_mut().flat_map(|k| k.give(&tickets, &[at]).unwrap()).collect();
         let open = tickets.open(&env, &Opening { columns: cols, releases }).unwrap().unwrap();
         let SealedPayload::ZoleanSupercompilerBounty { submitter_owner, slbc_bytes, slrn_bytes, ratchet_cert_bytes, .. } = SealedPayload::from_bytes(&open).unwrap() else {
             panic!("expected ZoleanSupercompilerBounty");
@@ -639,24 +615,29 @@ mod tests {
         assert_eq!(submitter_owner, [0xbb; 32]);
         assert!(check((&slbc, &slrn), (&slbc_bytes, &slrn_bytes), &ratchet_cert_bytes, &submitter_owner, &weights, 3).is_ok());
 
-        // Tampered column key is refused by Merkle column verification.
-        let mut bad_key = told.clone();
-        let k0 = bad_key["columns"][0]["key"].as_str().unwrap().to_string();
-        let flipped = format!("{:02x}{}", u8::from_str_radix(&k0[..2], 16).unwrap() ^ 0xff, &k0[2..]);
-        bad_key["columns"][0]["key"] = Value::String(flipped);
-        assert!(parse_ticket_place(&network_json, &bad_key, Some(pin)).err().expect("expected refusal").contains("column verification"));
-
-        // Tampered Merkle path is refused.
-        let mut bad_path = told.clone();
-        let p0 = bad_path["columns"][0]["path"].as_str().unwrap().to_string();
-        let flipped_p = format!("{:02x}{}", u8::from_str_radix(&p0[..2], 16).unwrap() ^ 0xff, &p0[2..]);
-        bad_path["columns"][0]["path"] = Value::String(flipped_p);
-        assert!(parse_ticket_place(&network_json, &bad_path, Some(pin)).err().expect("expected refusal").contains("column verification"));
-
-        // Lying slab root mismatched against `/network["tickets"]` pin is refused.
+        // A key or a path that is not the member's, a root that the manifest does not have, or another slab than `/network` names.
+        for at in ["key", "path"] {
+            let mut bent = told.clone();
+            let was = bent["columns"][0][at].as_str().unwrap().to_string();
+            bent["columns"][0][at] = Value::String(format!("{:02x}{}", u8::from_str_radix(&was[..2], 16).unwrap() ^ 0xff, &was[2..]));
+            assert!(parse(&bent, pin, &key).unwrap_err().contains("not the members' keys"), "{at}");
+        }
         let mut bad_root = told.clone();
         bad_root["slab"]["roots"][0] = Value::String(hex::encode([0xffu8; 32]));
-        assert!(parse_ticket_place(&network_json, &bad_root, Some(pin)).err().expect("expected refusal").contains("pinned digest"));
-        assert!(parse_ticket_place(&network_json, &told, Some([0x11; 32])).err().expect("expected refusal").contains("manifest"));
+        assert!(parse(&bad_root, pin, &key).unwrap_err().contains("another first slab"));
+        assert!(parse(&told, [0x11; 32], &key).unwrap_err().contains("manifest"));
+
+        // The members' word that the ticket is another key's, two members' word, or the word of others than the committee: the hunter seals nothing.
+        let other = SigningKey::from_bytes(&[0x0f; 32]).verifying_key().to_bytes();
+        assert!(parse(&told, pin, &other).unwrap_err().contains("fewer members"));
+        let mut two = told.clone();
+        two["lease"]["signatures"].as_array_mut().unwrap().pop();
+        assert!(parse(&two, pin, &key).unwrap_err().contains("fewer members"));
+        let mut others = told.clone();
+        others["lease"]["members"][3] = json!(hex::encode(other));
+        assert!(parse(&others, pin, &key).unwrap_err().contains("others than the committee"));
+        let mut none = told.clone();
+        none.as_object_mut().unwrap().remove("lease");
+        assert!(parse(&none, pin, &key).is_err() && parse(&tickets.told(at, &[], &[]).unwrap(), pin, &key).is_err());
     }
 }

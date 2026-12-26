@@ -1357,8 +1357,12 @@ export class Ledger {
   /** `holds` in an envelope that the seats open once its place in the ledger is fixed. The wallet checks their keys against the slab that it has pinned, or a later one that its committee signed. Letters to agents and
    *  improvements of contracts are not sent so: they need a signature of whoever sends them, which such an envelope has no room for. */
   async #sealed(node: Node, holds: Record<string, unknown>): Promise<Record<string, unknown>> {
-    const { slab, ticket, columns, by } = await node.ticket();
-    const { envelope } = await this.wallet.approve({ submitSealedEnvelope: { holds, slab, by: by ?? null, ticket, columns, token: null } });
+    // The ticket is asked for under a key that the wallet makes of a fresh nonce. The seats sign that the ticket is that key's and open only what it signs under the ticket, so the node
+    // that gives tickets cannot give this one to another and read the envelope by having the other's opened.
+    const nonce = [...crypto.getRandomValues(new Uint8Array(32))].map(x => x.toString(16).padStart(2, "0")).join("");
+    const owner = this.wallet.core.call<string>({ ticketOwner: { nonce } });
+    const { slab, ticket, columns, by, lease } = await node.ticket(owner);
+    const { envelope } = await this.wallet.approve({ submitSealedEnvelope: { holds, slab, by: by ?? null, ticket, columns, token: null, lease, nonce } });
     return { kind: "sealed_gg_envelope", envelope_wire_hex: envelope };
   }
 

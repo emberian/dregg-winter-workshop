@@ -36,7 +36,7 @@ use panzk_zkvm::solana_squared::shielded_amm::{self as amm, Buy, NoteRecord, Ope
 use panzk_zkvm::solana_squared::flow_curve::{FlowEpochKey, FlowOrderSpec, FlowSide};
 use panzk_zkvm::solana_squared::flow_keeper::{FlowLadder, FlowPayee, KeeperFillCap};
 use panzk_zkvm::solana_squared::shielded_note::{exit_binding, exit_notes, flow_order_binding};
-use panzk_zkvm::solana_squared::slot_encrypt::{Setup, SingleUseTicketColumn, TicketSlab, seal_single_use_ticket, verify_all_ticket_columns};
+use panzk_zkvm::solana_squared::slot_encrypt::SingleUseTicketEnvelope;
 use panzk_zkvm::solana_squared::step::claims::{Claim, ClaimBundle, consent_digest, key_of, vk_of};
 use panzk_zkvm::solana_squared::step::l1_claims::escape_message;
 use panzk_zkvm::solana_squared::step::settle::{LightProof, Opening as AccountOpening, Settled, light_verify};
@@ -55,6 +55,7 @@ use solana_squared_node::book::{
 use solana_squared_node::cli::{GeneratedCluster, KeygenOptions, LocalnetHandle, LocalnetOptions, generate_cluster_configs, localnet_up};
 use solana_squared_node::config::{L1ExecutionKind, NetworkManifest, ProgramEntry, RoleConfig, load_ed25519_signing_key, load_secret_32};
 use solana_squared_node::l1::{L1Action, L1Adapter as _, L1Rpc as _, L1VaultSnapshot, SolanaRpcL1Client};
+use solana_squared_node::tickets::given;
 use solana_squared_node::watch::{Watcher, Word};
 use solana_squared_node::wire::{
     BinReader, BinWriter, MempoolAction, PeerId, Sequencing, WireMsg, WsEvent, decode_availability, decode_ticket_key, decode_vote, encode_availability,
@@ -933,19 +934,22 @@ fn orders_cross_by_their_sum(n: &Net, network: &Value, w: &Notes, state: &impl F
 
 /// A ticket and an envelope under it, by HTTP: the slab is the one that `/network` names, and what holds nothing is opened and says so.
 fn an_envelope_is_opened(n: &Net, network: &Value) {
-    let v = ask("GET", &format!("{}/ggm/ticket", n.gateway), None).unwrap();
-    let (s, at) = (&v["slab"], |x: &Value| x.as_u64().unwrap() as u32);
-    let roots: Vec<[u8; 32]> = s["roots"].as_array().unwrap().iter().map(|r| unhex(r).try_into().unwrap()).collect();
-    let slab = TicketSlab { seed: unhex(&s["seed"]).try_into().unwrap(), epoch: num(&s["epoch"]), slab_id: at(&s["slab"]), tickets: at(&s["tickets"]), threshold: at(&s["threshold"]), roots };
-    assert_eq!(hex::encode(slab.digest()), text(&network["tickets"]));
-    let (setup, ticket) = (Setup::new_single_use(slab.seed, slab.roots.len()).unwrap(), at(&v["ticket"]));
-    let column = |c: &Value| SingleUseTicketColumn { member: at(&c["member"]) as usize, slab_id: slab.slab_id, ticket_j: ticket, u_bytes: unhex(&c["key"]), path: unhex(&c["path"]).as_chunks::<32>().0.to_vec() };
-    let columns: Vec<_> = v["columns"].as_array().unwrap().iter().map(column).collect();
-    let keys = verify_all_ticket_columns(&setup, slab.epoch, slab.slab_id, ticket, slab.tickets, &slab.roots, &columns).unwrap();
-    let (e, _) = seal_single_use_ticket(&setup, slab.epoch, slab.slab_id, ticket, slab.threshold as usize, &keys, None, b"", &[0x71; 32]).unwrap();
-    let act = json!({ "kind": "sealed_gg_envelope", "envelope_wire_hex": hex::encode(e.to_bytes()) });
-    assert!(n.post("/submit", &act).unwrap_err().contains("holds nothing"));
-    assert!(n.post("/submit", &act).unwrap_err().contains("was used"));
+    // The ticket is asked for under a key, and is that key's by the members' word: the gateway passes the key on, and gives nobody a ticket without one.
+    assert!(ask("GET", &format!("{}/ggm/ticket", n.gateway), None).is_err());
+    let owner = SigningKey::from_bytes(&[0x71; 32]);
+    let key = owner.verifying_key().to_bytes();
+    let v = ask("GET", &format!("{}/ggm/ticket?owner={}", n.gateway, hex::encode(key)), None).unwrap();
+    let first = n.m().ticket_slab.as_ref().unwrap().slab().unwrap();
+    assert_eq!(hex::encode(first.digest()), text(&network["tickets"]));
+    let given = given(&first, &n.m().handoff().unwrap(), &v, &key).unwrap();
+    let bare = given.seal(None, b"", &[0x71; 32], |_| [0; 64]).unwrap();
+    let e = given.seal(None, b"", &[0x71; 32], |word| owner.sign(word).to_bytes()).unwrap();
+    let act = |e: &SingleUseTicketEnvelope| json!({ "kind": "sealed_gg_envelope", "envelope_wire_hex": hex::encode(e.to_bytes()) });
+    // What the ticket's owner did not sign is taken by nobody, with the members' word or without.
+    assert!(n.post("/submit", &act(&bare)).unwrap_err().contains("not signed by the key"));
+    assert!(n.post("/submit", &act(&SingleUseTicketEnvelope { owned: None, ..bare.clone() })).unwrap_err().contains("not signed by the key"));
+    assert!(n.post("/submit", &act(&e)).unwrap_err().contains("holds nothing"));
+    assert!(n.post("/submit", &act(&e)).unwrap_err().contains("was used"));
 }
 
 /// The wallet's way, at the gateway: two notes from the faucet, an order that crosses another's where the network takes such orders, and an exit.

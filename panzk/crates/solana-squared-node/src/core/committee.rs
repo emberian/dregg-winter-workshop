@@ -218,10 +218,10 @@ impl Seat {
         }
         // Its keys of the tickets are of the epochs whose secrets it has: whoever starts again in a later one has that one's.
         if c.tickets.is_some() {
-            seat.tickets = Some(Keys::new(index, &seat.said.ggm_used));
+            seat.tickets = Some(Keys::new(index, &seat.said.ggm_used).with_owners(&seat.said.ggm_owners));
             // The manifest's are its own, or it does not start. Those of later slabs are made when it runs.
             if let Some(t) = c.tickets.as_ref().filter(|_| seat.first_secret.exists() && first) {
-                seat.tickets = Some(Keys::open(&t.first(), &c.env.roster, index, &load_secret_32(&seat.first_secret)?, &seat.said.ggm_used)?);
+                seat.tickets = Some(Keys::open(&t.first(), &c.env.roster, index, &load_secret_32(&seat.first_secret)?, &seat.said.ggm_used)?.with_owners(&seat.said.ggm_owners));
             }
         }
         if seat.first_secret.exists() && first {
@@ -890,6 +890,31 @@ impl Seat {
         Ok((gave, lacks))
     }
 
+    /// Sign that the ticket `at` is the key `owner`'s, for who makes batches and was asked for a ticket under that key. The log has the owner before the signature leaves, and one a
+    /// ticket: so two keys never both have the word of as many members as open an envelope (Lean `TicketLease.one_owner`), and what this member's keys of the ticket open is the one
+    /// envelope that the key signed ([`Inputs::read`]).
+    fn lease(&mut self, c: &Common, wal: &mut Wal, from: PeerId, at: tickets::Ticket, owner: &str) -> Result<Effects, String> {
+        if !matches!((from, &c.chain), (PeerId::Sequencer, None) | (PeerId::Producer(_), Some(_))) {
+            return Err("a ticket's owner from somebody who gives no tickets".into());
+        }
+        let owner = <[u8; 32]>::try_from(unhex("a ticket's owner", owner)?).map_err(|_| "a ticket's owner is a key of 32 bytes")?;
+        let (keys, t) = self.tickets.as_mut().zip(c.tickets.as_deref()).ok_or("this member has no tickets")?;
+        // Where there are many, each asks for the tickets that are its own to give. Another's it could only have signed over to keys that nobody seals with, until the slab had none left.
+        if let (PeerId::Producer(i), Some(k)) = (from, &c.chain)
+            && tickets::maker_of(t.slab.tickets, k.producer_keys().len() as u32, at.1) != i
+        {
+            return Err(format!("ticket {} of slab {} is another producer's to give", at.1, at.0));
+        }
+        let said = &mut self.said;
+        let signature = keys.give_to(t, &self.key, at, owner, || {
+            let r = WalRecord::GgmTicketOwners { owners: vec![(at.0, at.1, owner)] };
+            wal.append(&r).map_err(|e| e.to_string())?;
+            said.apply(&r);
+            Ok(())
+        })?;
+        Ok(vec![send(from, WireMsg::TicketLeased { slab: at.0, ticket: at.1, member: self.index, owner_hex: hex::encode(owner), signature_hex: hex::encode(signature) })])
+    }
+
     /// See to it that this member's release of `batch`, which `lock` locks, is in the log. `false`: where there are many producers it does not see on its chain that the batch is locked.
     fn release_locked(&mut self, c: &mut Common, wal: &mut Wal, batch: &BlindBatch, lock: &BlindCert) -> Result<bool, String> {
         let (seq, root) = (batch.lane.seq, batch.root());
@@ -1110,6 +1135,11 @@ impl Seat {
         if !s.ggm_used.is_empty() {
             all.push(WalRecord::GgmTicketsUsed { runs: crate::wal::runs_of(&s.ggm_used) });
         }
+        // Whose a ticket is, while this member has its keys: it signs for no other key, however often the log is written anew.
+        let owners = self.tickets.as_ref().map(Keys::owners).unwrap_or_default();
+        if !owners.is_empty() {
+            all.push(WalRecord::GgmTicketOwners { owners });
+        }
         for (&log_seq, &(batch_digest, ref tickets, ref tickets_wire)) in &s.ggm_ticket_releases {
             all.push(WalRecord::GgmTicketRelease {
                 log_seq,
@@ -1311,6 +1341,7 @@ impl Seat {
             WireMsg::FetchTicketColumn { slab, ticket } => {
                 Ok(vec![send(from, tickets::column_msg(&self.tickets.as_ref().ok_or("this member has no tickets")?.column((slab, ticket))?))])
             }
+            WireMsg::LeaseTicket { slab, ticket, owner_hex } => self.lease(c, wal, from, (slab, ticket), &owner_hex),
             _ => Err("not a message for a member of the committee".into()),
         }
     }

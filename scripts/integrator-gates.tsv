@@ -1078,4 +1078,7 @@ q2-pass2	solana-squared-node	test:chaos_netsim	-	strangers_have_few_proofs_check
 q2-pass2	solana-squared-node	lib	-	room_for_accounts_is_taken_for_so_many_calls	light	-	-
 q2-pass2	solana-squared-node	test:chaos_netsim	-	a_seat_sends_no_member_after_batches_that_nobody_made	light	-	--nocapture
 ssq-ticket-lease	panzk-zkvm	lib	-	solana_squared::slot_encrypt::ticket_lease::	light	-	-
+ssq-ticket-lease-envelope	panzk-zkvm	lib	-	an_envelope_brings_its_tickets_owner	light	-	-
+ssq-ticket-lease-node	solana-squared-node	lib	-	a_front_that_gives_a_ticket_to_two_reads_neither a_committee_that_could_lease_a_ticket_twice parse_ticket_place_verifies hunt_bounties_takes_a_prize	light	-	-
+ssq-ticket-lease-sim	solana-squared-node	test:chaos_netsim	-	sealed::	heavy	-	-
 bounty-contract	solana-squared-node	test:multi_node_e2e	-	bounty::hunt_bounties_discovers_a_kernel_and_pays_the_finder_on_l1	heavy	-	--nocapture --test-threads=1

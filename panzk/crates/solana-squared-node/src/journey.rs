@@ -14,7 +14,7 @@ use dsig_realcrypto::mlkem_diversified::{Address as Payee, Wallet};
 use dsig_solana_wire::bridge_vault::{HANDOFF_BYTES, HEADER_BYTES, Handoff, Header, V_LAST_BATCH, V_SEQ, V_STATE, cert_message};
 use dsig_solana_wire::keccak::HostKeccak256;
 use dsig_solana_wire::ledger_run::Crossing;
-use ed25519_dalek::SigningKey;
+use ed25519_dalek::{Signer as _, SigningKey};
 use panzk_zkvm::solana_squared::batch::Availability;
 use panzk_zkvm::solana_squared::evidence::Exit;
 use panzk_zkvm::solana_squared::flow_curve::{FlowEpochKey, FlowOrderSpec, FlowSide};
@@ -23,7 +23,6 @@ use panzk_zkvm::solana_squared::operator::{Certificate, Step, certified, follow}
 use panzk_zkvm::solana_squared::routed_nullifiers::ObliviousSync;
 use panzk_zkvm::solana_squared::shielded_amm::{self as amm, NoteRecord, Owned, Spending};
 use panzk_zkvm::solana_squared::shielded_note::flow_order_binding;
-use panzk_zkvm::solana_squared::slot_encrypt::{Setup, SingleUseTicketColumn, seal_single_use_ticket, verify_all_ticket_columns};
 use panzk_zkvm::solana_squared::step::claims::{Claim, key_of};
 use panzk_zkvm::solana_squared::step::settle::{LightProof, Opening, light_verify};
 use panzk_zkvm::solana_squared::step::{Moves, Root, narrow, tx_of, wide};
@@ -37,7 +36,7 @@ use crate::config::{NetworkManifest, decode_hex_exact, load_secret_32, write_sec
 use crate::holder::Holder;
 use crate::l1::{L1Action, L1Adapter as _, SolanaRpcL1Client};
 use crate::note_history::{History, Told};
-use crate::tickets::told_slab;
+use crate::tickets::given;
 use crate::wire::{BinReader, MempoolAction, decode_availability, read_op_cert};
 
 /// Lamports paid in, paid on, and taken out.
@@ -553,35 +552,17 @@ impl Journey {
             if asked.is_some() && self.holds(bob)? == bob_before + GGM_PAY {
                 return Ok(asked.take());
             }
-            let v = self.ask("/ggm/ticket", None)?;
-            let at = |x: &Value| num(x).map(|n| n as u32);
-            // The manifest pins its slab. A later one is that of the committee which the hand-overs lead to, by its members' signatures.
-            let slab = told_slab(&pinned_slab, &self.m.handoff()?, &v)?;
-            let ticket = at(&v["ticket"])?;
-            let setup = Setup::new_single_use(slab.seed, slab.roots.len()).map_err(|e| format!("ggm setup: {e:?}"))?;
-            let cols_raw = v["columns"].as_array().ok_or("ggm/ticket missing columns")?;
-            let mut columns = Vec::with_capacity(cols_raw.len());
-            for c in cols_raw {
-                let path_bytes = unhex(&c["path"])?;
-                let (chunks, rem) = path_bytes.as_chunks::<32>();
-                if !rem.is_empty() {
-                    return Err("ggm/ticket column path length is not a multiple of 32".into());
-                }
-                columns.push(SingleUseTicketColumn {
-                    member: at(&c["member"])? as usize,
-                    slab_id: slab.slab_id,
-                    ticket_j: ticket,
-                    u_bytes: unhex(&c["key"])?,
-                    path: chunks.to_vec(),
-                });
-            }
-            let keys = verify_all_ticket_columns(&setup, slab.epoch, slab.slab_id, ticket, slab.tickets, &slab.roots, &columns)
-                .map_err(|e| format!("ggm column verification failed: {e:?}"))?;
+            // The ticket is asked for under a key that is made for it alone, and is that key's by the word of as many members as open an envelope: the manifest pins the first slab, and
+            // a later one is that of the committee which the hand-overs lead to. Without that word nothing is sealed, since whoever gave the ticket could have given it to another too.
+            let owner = SigningKey::from_bytes(&fresh_secret()?);
+            let key = owner.verifying_key().to_bytes();
+            let v = self.ask(&format!("/ggm/ticket?owner={}", hex::encode(key)), None)?;
+            let given = given(&pinned_slab, &self.m.handoff()?, &v, &key)?;
+            let ticket = given.ticket;
             let salt = [0x6767, u64::from_le_bytes(fresh_secret()?[..8].try_into().expect("8 bytes")), 0, 0];
             let inner = self.pays(salt, alice, Some(bob), GGM_PAY, slot)?;
             let plain = serde_json::to_vec(&inner).map_err(|e| e.to_string())?;
-            let (env, _) = seal_single_use_ticket(&setup, slab.epoch, slab.slab_id, ticket, slab.threshold as usize, &keys, None, &plain, &fresh_secret()?)
-                .map_err(|e| format!("ggm seal: {e:?}"))?;
+            let env = given.seal(None, &plain, &fresh_secret()?, |word| owner.sign(word).to_bytes())?;
             let action = MempoolAction::SealedGgEnvelope {
                 envelope_wire_hex: hex::encode(env.to_bytes()),
                 payer_pubkey_hex: None,
@@ -918,7 +899,6 @@ mod tests {
     use super::*;
     use dsig_solana_wire::bridge_vault::{VAULT_LEN, members_root};
     use dsig_solana_wire::samasika::{TIP_BYTES, Tip};
-    use ed25519_dalek::Signer as _;
     use panzk_zkvm::solana_squared::batch::publish;
     use panzk_zkvm::solana_squared::step::Ledger;
 

@@ -171,6 +171,12 @@ impl Keys {
         Ok(Directory { dir_id: Hex(e.dir_id), pk_prf: Hex(e.pk_prf), ek_1024: Bytes(e.ek_1024.to_vec()) })
     }
 
+    /// The key that a ticket is asked for under, and that signs the one envelope sealed under it ([`crate::sealed::Envelope`]). It is made of `nonce`, which the page makes anew
+    /// before it asks for each ticket: so it names neither the wallet nor another of its tickets, and the wallet can make it again when it seals.
+    pub fn ticket_owner(&self, nonce: &[u8; 32]) -> SigningKey {
+        SigningKey::from_bytes(&self.notes.secret(b"ticket-owner", &[nonce]))
+    }
+
     /// What `envelope` says, a `DRGDISC2` that was sealed to this wallet's entry in the directory. Of one for somebody else, nothing.
     pub fn discover(&self, envelope: &[u8]) -> Result<Option<Bytes>, String> {
         let e = NoteDiscoveryEnvelope::decode(envelope).map_err(|_| "Not a sealed note.")?;
@@ -235,7 +241,7 @@ impl Keys {
             ])),
             Signs::Several(l) => Ok(answer([("signatures", l.iter().map(|d| Hex(self.ed.sign(d).to_bytes())).collect::<Vec<_>>().write())])),
             Signs::Sealed(b, _) => Ok(b.seal(pins, &account, &|m| self.ed.sign(m).to_bytes(), &self.notes.secret(b"sealed-order", &[random, shown]))?.write()),
-            Signs::Envelope(e, _) => Ok(e.seal(pins, &self.notes.secret(b"sealed-envelope", &[random, shown]))?.write()),
+            Signs::Envelope(e, _) => Ok(e.seal(pins, &self.ticket_owner(&e.nonce.0), &self.notes.secret(b"sealed-envelope", &[random, shown]))?.write()),
             Signs::Update(u) => Ok(u.sign(pins, self, random, &self.notes)?.write()),
             Signs::Name(name, _) => {
                 crate::leave_job(Zeroizing::new(name.job(pins, self, random)?.to_bytes()));

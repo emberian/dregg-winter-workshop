@@ -11,6 +11,7 @@
 use dsig_field::keccak::digest50_framed as digest50;
 use dsig_solana_wire::bridge_vault::{Handoff, members_root};
 use dsig_solana_wire::keccak::HostKeccak256;
+use ed25519_dalek::{Signer as _, SigningKey};
 use panzk_unimodular_clearing::ticket;
 
 use crate::engine::operator::signed_by;
@@ -19,7 +20,8 @@ use crate::engine::sealed_order::{Lane, Payload, SealedOrder, slot_ticket};
 use crate::engine::slot_encrypt::dirfree::SilentColumn;
 use crate::engine::slot_encrypt::seal::{Place, Sealers, seal};
 use crate::engine::slot_encrypt::{
-    CombinatorialLeg, EPOCH_SLOTS, NO_TICKET_KEYS, PreFetchedTicket, SealedPayload, Setup, SingleUseTicketColumn, TicketSlab, seal_single_use_ticket, verify_all_ticket_columns,
+    CombinatorialLeg, EPOCH_SLOTS, NO_TICKET_KEYS, PreFetchedTicket, SealedPayload, Setup, SingleUseTicketColumn, TicketLease, TicketName, TicketSlab, quorum_of, seal_single_use_ticket,
+    verify_all_ticket_columns,
 };
 use crate::engine::step;
 use crate::engine::{Digest, NATIVE, solana_key};
@@ -259,6 +261,27 @@ choice! {
 }
 
 record! {
+    /// A seat's signature that a ticket is its owner's.
+    #[derive(Clone, Debug)]
+    pub struct Gift {
+        pub member: u32,
+        pub signature: Hex<64>,
+    }
+}
+
+record! {
+    /// Whose a ticket is (`slot_encrypt::ticket_lease`): the key that it was asked for under, and the seats' signatures that it is that key's. A seat signs for one key a ticket,
+    /// so as many of them as open an envelope sign for one key alone. `handoffs` lead from the pinned committee to the one of the slab's epoch, whose seats `members` have.
+    #[derive(Clone, Debug)]
+    pub struct Lease {
+        pub owner: H32,
+        pub handoffs: Bytes,
+        pub members: Vec<H32>,
+        pub signatures: Vec<Gift>,
+    }
+}
+
+record! {
     #[derive(Clone, Debug)]
     pub struct Envelope {
         pub holds: Holds,
@@ -270,6 +293,11 @@ record! {
         pub columns: Vec<Column>,
         /// A token that was paid for before (`PreFetchedTicket::to_bytes`). It does not say who paid.
         pub token: Option<Bytes>,
+        /// The seats' word that the ticket is this wallet's. Their keys of a ticket open every envelope under it: without this, whoever gave the ticket could give it to another too and
+        /// read this envelope by having the other's opened.
+        pub lease: Lease,
+        /// What the wallet's key for this ticket is made of (`Keys::ticket_owner`): the page makes it anew for each ticket, before it asks for one.
+        pub nonce: H32,
     }
 }
 
@@ -403,6 +431,22 @@ impl Envelope {
         Ok(slab)
     }
 
+    /// The ticket as the seats name it, and their word that it is the key's that it was asked for under: as many seats of the committee of the slab's epoch as open an envelope
+    /// signed that, each once. The committee is the one that the hand-overs lead to from the pinned one, by its own numbers.
+    fn leased(&self, pins: &Pins, slab: &TicketSlab) -> Result<([u8; 32], TicketLease), String> {
+        let untold = "the node does not show that this ticket is given to this wallet alone: whoever gave it could read what is sealed under it. Nothing was sent";
+        let (l, roster) = (&self.lease, leads_to(&pinned(pins.anchor, "committee's entry")?.0, &self.lease.handoffs.0).map_err(|_| untold)?);
+        let members: Vec<[u8; 32]> = l.members.iter().map(|m| m.0).collect();
+        let quorum = quorum_of(roster.committee_size as usize, roster.fault_bound as usize).filter(|q| *q == slab.threshold as usize);
+        let lease = TicketLease { owner: l.owner.0, signatures: l.signatures.iter().map(|g| (g.member, g.signature.0)).collect() };
+        let name = TicketName { vault: roster.instance, epoch: slab.epoch, slab_id: slab.slab_id, ticket_j: self.ticket };
+        let of_the_slab = roster.epoch == slab.epoch && members.len() == roster.committee_size as usize && members_root(&HostKeccak256, members.as_flattened()) == roster.members_root;
+        match quorum {
+            Some(q) if of_the_slab && lease.holds(&name, &members, q, &signed_by) => Ok((roster.instance, lease)),
+            _ => Err(untold.into()),
+        }
+    }
+
     fn token(&self) -> Result<Option<PreFetchedTicket>, String> {
         let token = self.token.as_ref().map(|t| PreFetchedTicket::from_bytes(&t.0)).transpose().map_err(|_| "not a ticket's token")?;
         if token.as_ref().is_some_and(|t| (t.epoch, t.slab_id) != (self.slab.epoch.0, self.slab.slab)) {
@@ -414,19 +458,27 @@ impl Envelope {
     pub fn read(&self, pins: &Pins, me: &Account) -> Result<(String, Vec<Effect>, Digest), String> {
         let (slab, holds) = (self.slab(pins)?, self.holds.payload()?.to_bytes());
         self.token()?;
+        let (_, lease) = self.leased(pins, &slab)?;
         let (title, mut effects) = self.holds.effects(me)?;
         effects.extend([
             info("Sealed to", format!("{} seats, of which {} together open it. They give out their keys for its ticket once its place in the ledger is fixed", self.columns.len(), slab.threshold)),
+            info("Its ticket", format!("is this wallet's alone by the word of {} seats, who open nothing else under it", lease.signatures.len())),
             danger("Then everybody reads it", "an envelope hides what it holds until nothing can come before it, and no longer"),
             info("Fee", "none"),
         ]);
-        let shown = digest50(b"solana2-wallet.sealed-envelope/v1", &[&holds, &slab.digest(), &self.ticket.to_le_bytes(), self.token.as_ref().map_or(&[], |t| &t.0)]);
+        let token = self.token.as_ref().map_or(&[][..], |t| &t.0[..]);
+        let shown = digest50(b"solana2-wallet.sealed-envelope/v1", &[&holds, &slab.digest(), &self.ticket.to_le_bytes(), token, &lease.owner, &self.nonce.0]);
         Ok((format!("{title}, sealed"), effects, shown))
     }
 
-    /// Seal it. `tape`: 32 bytes that nobody else knows and nothing else is sealed with.
-    pub fn seal(&self, pins: &Pins, tape: &[u8; 32]) -> Result<Enveloped, String> {
+    /// Seal it, and sign the envelope with `owner`, the wallet's key for this ticket: the seats open nothing else under the ticket. `tape`: 32 bytes that nobody else knows and
+    /// nothing else is sealed with.
+    pub fn seal(&self, pins: &Pins, owner: &SigningKey, tape: &[u8; 32]) -> Result<Enveloped, String> {
         let slab = self.slab(pins)?;
+        let (vault, lease) = self.leased(pins, &slab)?;
+        if lease.owner != owner.verifying_key().to_bytes() {
+            return Err("the ticket is given to another key than this wallet's for it: whoever holds that key could have its own envelope opened under the ticket and read this one. Nothing was sent".into());
+        }
         let setup = Setup::new_single_use(slab.seed, slab.roots.len()).map_err(|_| "a committee of a size that nobody seals to")?;
         let columns: Vec<_> = self.columns.iter().map(|c| SingleUseTicketColumn {
             member: c.member, slab_id: slab.slab_id, ticket_j: self.ticket, u_bytes: c.key.0.clone(), path: c.path.0.as_chunks::<32>().0.to_vec(),
@@ -436,6 +488,7 @@ impl Envelope {
         let holds = self.holds.payload()?.to_bytes();
         let (envelope, _) = seal_single_use_ticket(&setup, slab.epoch, slab.slab_id, self.ticket, slab.threshold as usize, &keys, self.token()?, &holds, tape)
             .map_err(|_| "Nobody seals to such a committee. Nothing was sent.")?;
+        let envelope = envelope.owned_by(vault, lease, |word| owner.sign(word).to_bytes());
         Ok(Enveloped { envelope: Bytes(envelope.to_bytes()) })
     }
 }

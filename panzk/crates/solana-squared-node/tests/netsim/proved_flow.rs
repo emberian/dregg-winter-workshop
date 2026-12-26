@@ -14,7 +14,6 @@ use panzk_zkvm::solana_squared::flow_curve::{FlowOrderSpec, FlowSide};
 use panzk_zkvm::solana_squared::flow_keeper::{FlowClear, FlowPayee, KeeperFillCap};
 use panzk_zkvm::solana_squared::shielded_amm::{self as amm, NoteRecord, Op, Owned};
 use panzk_zkvm::solana_squared::shielded_note::flow_ciphertext_digest;
-use panzk_zkvm::solana_squared::slot_encrypt::{Setup, SingleUseTicketColumn, seal_single_use_ticket, verify_all_ticket_columns};
 use panzk_zkvm::solana_squared::step::{Moves, tx_of, wide};
 use solana_squared_node::config::{L1ExecutionKind, decode_hex_exact};
 use solana_squared_node::wire::{PaidNote, ShieldedRecordWire};
@@ -129,24 +128,10 @@ impl ProofTrader {
 }
 
 fn single_use_envelope(s: &mut Sim, plain: &[u8]) -> (u32, MempoolAction) {
-    let id = s.ask(SEQ, RpcRequest::GetTicket);
+    let id = s.ask(SEQ, super::trader::asks_ticket());
     s.until("ticket reply", 60_000, |s| s.replies.contains_key(&id));
     let v = s.replies[&id].clone().unwrap();
-    let slab = s.c.manifest.ticket_slab.as_ref().expect("proof-settled network has ticket slab").slab().unwrap();
-    let setup = Setup::new_single_use(slab.seed, slab.roots.len()).unwrap();
-    let ticket = v["ticket"].as_u64().unwrap() as u32;
-    let raw = |x: &Value| hex::decode(x.as_str().unwrap()).unwrap();
-    let column = |c: &Value| SingleUseTicketColumn {
-        member: c["member"].as_u64().unwrap() as usize,
-        slab_id: slab.slab_id,
-        ticket_j: ticket,
-        u_bytes: raw(&c["key"]),
-        path: raw(&c["path"]).as_chunks::<32>().0.to_vec(),
-    };
-    let columns: Vec<_> = v["columns"].as_array().unwrap().iter().map(column).collect();
-    let keys = verify_all_ticket_columns(&setup, slab.epoch, slab.slab_id, ticket, slab.tickets, &slab.roots, &columns).unwrap();
-    let (e, _) = seal_single_use_ticket(&setup, slab.epoch, slab.slab_id, ticket, slab.threshold as usize, &keys, None, plain, &[ticket as u8 + 1; 32]).unwrap();
-    (ticket, MempoolAction::SealedGgEnvelope { envelope_wire_hex: hex::encode(e.to_bytes()), payer_pubkey_hex: None, fee: 0, fee_signature_hex: None })
+    super::trader::envelope(&s.c.manifest, &v, plain)
 }
 
 fn reply_of(s: &mut Sim, id: u64) -> Result<Value, String> {

@@ -158,6 +158,11 @@ pub enum WalRecord {
     GgmTicketsUsed {
         runs: Vec<(u32, u32, u32)>,
     },
+    /// Tickets, by slab and place, each with the key that this member signed it to be the ticket of ([`crate::tickets::Keys::give_to`]): written before the signature leaves, since it
+    /// signs for one key a ticket (Lean `TicketLease.SignsOnce`). In a log that was written anew, those of all tickets whose keys it still has.
+    GgmTicketOwners {
+        owners: Vec<(u32, u32, [u8; 32])>,
+    },
     /// The same of the orders of a flow curve that were in a sum it gave a share of, each by its escrow note.
     FlowOrdersOpened {
         orders: Vec<[u8; 32]>,
@@ -379,6 +384,10 @@ impl WalRecord {
                 out.push(15);
                 put_bytes(&mut out, orders.as_flattened());
             }
+            WalRecord::GgmTicketOwners { owners } => {
+                out.push(18);
+                put_bytes(&mut out, &owners.iter().flat_map(|(slab, j, owner)| slab.to_le_bytes().into_iter().chain(j.to_le_bytes()).chain(*owner)).collect::<Vec<u8>>());
+            }
             WalRecord::TicketsReserved { seq, by } => {
                 out.push(17);
                 put_u64(&mut out, *seq);
@@ -506,6 +515,15 @@ impl WalRecord {
                 WalRecord::TicketsReserved { seq, by: all.iter().map(|x| (x[..32].try_into().expect("32 bytes"), x[32..].try_into().expect("64 bytes"))).collect() }
             }
             16 => WalRecord::FlowOrderTaken { order: take_vec(&mut b)? },
+            18 => {
+                let v = take_vec(&mut b)?;
+                let (all, rest) = v.as_chunks::<40>();
+                if !rest.is_empty() {
+                    return None;
+                }
+                let word = |r: &[u8; 40], i: usize| u32::from_le_bytes([r[i], r[i + 1], r[i + 2], r[i + 3]]);
+                WalRecord::GgmTicketOwners { owners: all.iter().map(|r| (word(r, 0), word(r, 4), r[8..].try_into().expect("32 bytes"))).collect() }
+            }
             _ => return None,
         };
         b.is_empty().then_some(rec)
@@ -578,6 +596,8 @@ pub struct ReplayState {
     pub ggm_ticket_releases: BTreeMap<u64, ([u8; 32], Vec<(u32, u32)>, Vec<u8>)>,
     /// Every ticket whose keys were given out, by slab and place. A floor takes none of them away.
     pub ggm_used: BTreeSet<(u32, u32)>,
+    /// The key that this member signed each ticket to be the ticket of, by slab and place: the first that its log has. A floor takes none of them away.
+    pub ggm_owners: BTreeMap<(u32, u32), [u8; 32]>,
     /// Every order of a flow curve that was in a sum this node gave a share of, by its escrow note. A floor takes none of them away: two sums that differ in one order say what it is.
     pub flow_opened: BTreeSet<[u8; 32]>,
     /// The orders of a flow curve that a sequencer proposed batches with.
@@ -684,6 +704,11 @@ impl ReplayState {
             }
             WalRecord::GgmTicketsUsed { runs } => self.ggm_used.extend(runs.iter().flat_map(|&(slab, first, last)| (first..=last).map(move |j| (slab, j)))),
             WalRecord::FlowOrdersOpened { orders } => self.flow_opened.extend(orders),
+            WalRecord::GgmTicketOwners { owners } => {
+                for (slab, j, owner) in owners {
+                    self.ggm_owners.entry((*slab, *j)).or_insert(*owner);
+                }
+            }
             WalRecord::TicketsReserved { seq, by } => self.reserved = Some((*seq, by.clone())),
             WalRecord::FlowOrderTaken { order } => self.flow_taken.push(order.clone()),
         }
@@ -1081,6 +1106,7 @@ mod tests {
             WalRecord::TicketsReserved { seq: 65, by: vec![([0x48; 32], [0x49; 64]), ([0x4a; 32], [0x4b; 64])] },
             WalRecord::GgmTicketRelease { log_seq: 65, batch_digest: [0x51; 32], tickets: vec![(0, 7), (3, u32::MAX)], tickets_wire: vec![0x52; 96] },
             WalRecord::GgmTicketsUsed { runs: vec![(0, 7, 7), (3, 9, 12)] },
+            WalRecord::GgmTicketOwners { owners: vec![(0, 7, [0x53; 32]), (3, u32::MAX, [0x54; 32])] },
         ]
     }
 

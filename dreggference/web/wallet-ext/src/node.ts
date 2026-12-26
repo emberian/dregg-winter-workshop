@@ -187,7 +187,9 @@ export type Receipt = { seq: number; promised: boolean };
 /** A ticket that nobody else gets, and the seats' keys for it: what one envelope is sealed with (`wallet-wasm/src/sealed.rs` `Envelope`). */
 export type Ticket = { slab: { seed: string; epoch: string; slab: number; tickets: number; threshold: number; roots: string[] }; ticket: number; columns: { member: number; key: string; path: string }[];
   /** What shows whose a slab after the network's first is (`sealed::By`). */
-  by?: Record<string, unknown> };
+  by?: Record<string, unknown>;
+  /** The seats' word that the ticket is the key's that asked for it (`sealed::Lease`): they open no other envelope under it. */
+  lease: { owner: string; handoffs: string; members: string[]; signatures: { member: number; signature: string }[] } };
 export type NodeBatch = Published & { seq: string; settled: boolean; exits: { recipient_hex: string; lamports: string; tokens?: string | null; kind: number; what_hex: string }[] };
 export type NodeAccount = { seq?: string; lamports?: string; nonce?: string | null; account_hex?: string; opening_hex?: string; package_hex: string; owner_hex: string | null; data_hex: string | null; number: string | null; escape: Record<string, string | null> };
 
@@ -257,7 +259,8 @@ export class Node {
   /** What an order is sealed with for the batch that is being made. An error while a batch is with the committee. */
   slotKeys(): Promise<SlotKeys> { return this.#ask("/slot-keys"); }
   /** One more ticket of the epoch's slab. An error when they are all given out. */
-  ticket(): Promise<Ticket> { return this.#ask("/ggm/ticket"); }
+  /** A ticket for the key `owner` (32 bytes in hex), which whoever asks made for this ticket alone and signs the envelope with. */
+  ticket(owner: string): Promise<Ticket> { return this.#ask(`/ggm/ticket?owner=${owner}`); }
   /** Something on a venue, answered when its batch is certified. */
   market<T>(act: Record<string, unknown>): Promise<T> { return this.#ask("/market", actionJson(act)); }
   /** `/faucet`, `/swap`, `/flow-settle`, `/renew` and `/exit`, answered when the batch is certified. */

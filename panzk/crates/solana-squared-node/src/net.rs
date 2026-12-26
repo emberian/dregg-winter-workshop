@@ -1685,11 +1685,16 @@ impl Server {
                 }
                 "/slot-keys" => self.asked(RpcRequest::GetSlotColumns).await,
                 // The same: each member's key is checked against the root that the wallet pinned.
-                "/ggm/ticket" if self.gateway() => {
-                    let (status, b) = self.forward(Method::GET, "/ggm/ticket", Vec::new()).await;
-                    reply(status, b, true)
-                }
-                "/ggm/ticket" => self.asked(RpcRequest::GetTicket).await,
+                "/ggm/ticket" => match query(q, "owner").map(str::to_string) {
+                    // The key is its sender's for this ticket alone, and the members' word of it is checked by whoever seals.
+                    Ok(owner_hex) if owner_hex.len() != 64 || !owner_hex.bytes().all(|b| b.is_ascii_hexdigit()) => bad(format!("owner: 32 bytes in hex, and not {owner_hex:?}")),
+                    Ok(owner_hex) if self.gateway() => {
+                        let (status, b) = self.forward(Method::GET, &format!("/ggm/ticket?owner={owner_hex}"), Vec::new()).await;
+                        reply(status, b, true)
+                    }
+                    Ok(owner_hex) => self.asked(RpcRequest::GetTicket { owner_hex }).await,
+                    Err(_) => bad("a ticket is given to a key: ask with ?owner=<32 bytes in hex>, a key made for this ticket alone, and sign the envelope with it".to_string()),
+                },
                 "/ticket-keys" => {
                     let read = || Ok::<_, String>((query_num(q, "seq")?, query_num(q, "round")?, query_num(q, "ticket")?));
                     match read() {

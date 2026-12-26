@@ -156,9 +156,9 @@ On a [network you started](localnet.md#start-it), run `solana-squared journey --
 
 For what somebody could copy or get ahead of: a name that is free, the certificate for a bounty, a payment that others wait for. On a network with `tickets`:
 
-1. Ask `GET /ggm/ticket`. The answer has a ticket that nobody else is given, and each member's public key for it.
-2. Check the keys against the digest that `/network` has as `tickets`, and that you know from elsewhere; keys of a later epoch against the signatures of its committee, which the vault's hand-overs lead to. Then a node that shows other keys gets nothing that it could read.
-3. Seal the action, and post it to `/submit` as `sealed_gg_envelope`. The header is 1,888 bytes for 4 seats, 2,062 for 27 and 2,432 for 64. Without an optional token, allow another 29 bytes of framing and 16 bytes of authentication plus the contents.
+1. Make a signing key for this one envelope and ask `GET /ggm/ticket?owner=<its public key>`. The answer has a ticket that nobody else is given, each member's public key for it, and the members' signatures that the ticket is your key's.
+2. Check the keys against the digest that `/network` has as `tickets`, and that you know from elsewhere; keys of a later epoch against the signatures of its committee, which the vault's hand-overs lead to. Then a node that shows other keys gets nothing that it could read. Check that as many members as open an envelope signed the ticket over to your key. A member signs for one key a ticket, so then the node cannot have given the same ticket to somebody else and read your envelope by having theirs opened.
+3. Seal the action, sign the envelope with your key, and post it to `/submit` as `sealed_gg_envelope`. The wallet does steps 1 to 3 for you. The header is 1,888 bytes for 4 seats, 2,062 for 27 and 2,432 for 64. Without an optional token, allow another 29 bytes of framing and 16 bytes of authentication plus the contents.
 4. More than two thirds of the committee sign the batch's inputs. Then members release their keys of the tickets in it, once, and delete them. The contents run in that same batch.
 
 **If it is left out, it stays shut**: honest members never release a ticket's key for a batch that does not have it (`excluded_single_use_ticket_stays_sealed`, under the hardness of the lattice problem and fewer corrupt members than it takes to open). Whoever makes the batch can still leave it out. Take a new ticket and send it again.

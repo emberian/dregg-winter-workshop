@@ -252,6 +252,11 @@ fn asked_for(path: &str, query: Option<&str>) -> Option<String> {
         "/pool/buckets" => numbers(&["from", "to"]),
         // All of it is an answer to any question about it.
         "/state" | "/light/notes" => Some(numbers(&["leaves", "spent", "records"]).unwrap_or_else(|| path.into())),
+        // A ticket is asked for under a key, which its sender made for that ticket alone, and nothing else.
+        TICKET => {
+            let owner = query?.strip_prefix("owner=").filter(|k| k.len() == 64 && k.bytes().all(|c| c.is_ascii_hexdigit()))?;
+            Some(format!("{path}?owner={owner}"))
+        }
         _ => Some(path.into()),
     }
 }
@@ -669,7 +674,7 @@ impl Front {
     /// A look, asked of the node once for all who want it within [`FRESH`].
     async fn look(&self, path: &str) -> Reply {
         // The slot an action goes into has to be the one there is now, and a ticket is given to nobody else.
-        if matches!(path, "/next" | TICKET) {
+        if path == "/next" || path.split('?').next() == Some(TICKET) {
             let (status, b) = self.ask(Method::GET, path, Bytes::new(), LOOK).await;
             return passed(status, b);
         }
@@ -812,6 +817,7 @@ impl Front {
             Method::GET if looks(path) => match self.admit(who, if path == TICKET { What::Ticket } else { What::Look }) {
                 Ok(()) => match asked_for(path, req.uri().query()) {
                     Some(of) => self.look(&of).await,
+                    None if path == TICKET => refuse(StatusCode::BAD_REQUEST, "owner=<32 bytes in hex>: a ticket is given to a key that its sender made for it alone"),
                     None => refuse(StatusCode::BAD_REQUEST, "from=<epoch>&to=<epoch>"),
                 },
                 Err(r) => r,
@@ -1284,6 +1290,12 @@ mod tests {
             assert_eq!(asked_for("/state", q).as_deref(), Some("/state"));
         }
         assert_eq!(asked_for("/next", Some("leaves=3&spent=4&records=5")).as_deref(), Some("/next"));
+        // A ticket is asked for under a key and nothing else, and no two who ask are answered with one.
+        let key = "5a".repeat(32);
+        assert_eq!(asked_for(TICKET, Some(&format!("owner={key}"))), Some(format!("{TICKET}?owner={key}")));
+        for q in [None, Some(""), Some("owner="), Some("owner=5a"), Some(&format!("owner={key}&x=1")[..]), Some(&format!("owner={}", "zz".repeat(32))[..]), Some(&format!("x=1&owner={key}")[..])] {
+            assert!(asked_for(TICKET, q).is_none(), "{q:?}");
+        }
         for p in ["/explore", "/explore/vault", "/explore/moves", "/explore/moves/12", "/explore/batches/9", "/explore/batch/0", &format!("/explore/account/{k}"), "/explore/find/39nDt8LX"] {
             assert!(looks(p), "{p}");
         }
@@ -1475,6 +1487,8 @@ mod tests {
         }
         assert!(shared);
         let (a, b) = both(TICKET).await;
+        assert_ne!(a, b);
+        let (a, b) = both(&format!("{TICKET}?owner={}", "5a".repeat(32))).await;
         assert_ne!(a, b);
         let (l, now, mut k) = (Limits { actions: 2, ..Limits::default() }, Instant::now(), Known::default());
         assert_eq!((0..5).filter(|_| k.admit(&l, ours, What::Ticket, now).is_ok()).count(), 2);

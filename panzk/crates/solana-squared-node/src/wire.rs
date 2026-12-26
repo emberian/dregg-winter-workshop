@@ -3247,6 +3247,23 @@ pub enum WireMsg {
         ticket: u32,
         column_hex: String,
     },
+    /// Who makes batches asks a member to sign that a ticket is the key `owner_hex`'s, for whoever asked for a ticket under that key ([`crate::tickets::Keys::give_to`]). A member signs
+    /// for one key a ticket.
+    LeaseTicket {
+        #[serde(default)]
+        slab: u32,
+        ticket: u32,
+        owner_hex: String,
+    },
+    /// The member's signature of that ([`panzk_zkvm::solana_squared::slot_encrypt::TicketName::lease_word`]).
+    TicketLeased {
+        #[serde(default)]
+        slab: u32,
+        ticket: u32,
+        member: u32,
+        owner_hex: String,
+        signature_hex: String,
+    },
 }
 
 impl WireMsg {
@@ -3496,8 +3513,12 @@ pub enum RpcRequest {
     GetTicketKeys { seq: u64, round: u8, ticket: u32 },
     /// The members' keys of slot encryption for the next batch, each with its path to the member's root in the manifest.
     GetSlotColumns,
-    /// `GET /ggm/ticket`: a ticket that nobody else is given, with every member's key of it ([`crate::tickets::Tickets::told`]).
-    GetTicket,
+    /// `GET /ggm/ticket?owner=<key>`: a ticket that nobody else is given, with the members' keys of it and their word that it is the key `owner_hex`'s, which whoever asks made for this
+    /// ticket alone ([`crate::tickets::Tickets::told_to`]). The envelope under it is signed with that key, and nothing else is opened under the ticket.
+    GetTicket {
+        #[serde(default)]
+        owner_hex: String,
+    },
     /// Fetch verified `step::settle::LightProof` (handoffs + header + committee cert + 144 B ZODA sample + Merkle `Opening`) for `account_key`.
     GetAccountLightProof { account_key: Root },
     /// `GET /child/<number>`: a child of this ledger with all of its state ([`crate::child::Kept::told`]).

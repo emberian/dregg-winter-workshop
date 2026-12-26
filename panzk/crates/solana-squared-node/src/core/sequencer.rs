@@ -36,7 +36,7 @@ use panzk_zkvm::solana_squared::focil::FocilInclusionList;
 use panzk_zkvm::solana_squared::flow_curve::{FlowBatchShare, flow_share_signing_message, reconstruct_excess_demand};
 use dsig_solana_wire::finality::AnchorSeal;
 use panzk_zkvm::solana_squared::samasika::Win;
-use panzk_zkvm::solana_squared::slot_encrypt::{Release, SingleUseTicketColumn, SingleUseTicketEnvelope};
+use panzk_zkvm::solana_squared::slot_encrypt::{Release, SingleUseTicketColumn, SingleUseTicketEnvelope, TicketLease};
 use pqtr_sched::{PublishedTicketKey, TicketRelease};
 use serde_json::to_value;
 
@@ -648,7 +648,10 @@ pub(super) struct Sequencer {
     /// The tickets that it gives, the members' keys of those asked for, and who asked when.
     stock: Stock,
     columns: BTreeMap<Ticket, BTreeMap<usize, SingleUseTicketColumn>>,
-    ticket_asks: Vec<(u64, Ticket, u64)>,
+    /// Who asked for which ticket when, and the key that it asked under: the ticket is that key's, by the members' word ([`Self::leases`]).
+    ticket_asks: Vec<(u64, Ticket, u64, [u8; 32])>,
+    /// The members' signatures that a ticket which was asked for is its asker's, as they come. With as many as open an envelope the ticket is answered.
+    leases: BTreeMap<Ticket, TicketLease>,
     /// Requests that may have run where this node does not see it, and why it does not. One that it takes into a draft has not, by the state that the draft is of.
     unsure: BTreeMap<u64, String>,
 }
@@ -948,6 +951,7 @@ impl Sequencer {
             columns: BTreeMap::new(),
             unsure: BTreeMap::new(),
             ticket_asks: vec![],
+            leases: BTreeMap::new(),
         })
     }
 
@@ -1391,6 +1395,10 @@ impl Sequencer {
             if !t.names(&e, epoch) || self.opened_tickets.contains(&at) || self.draft.as_ref().is_some_and(|d| d.has_offered_ticket(at)) {
                 return Err("an envelope under a ticket that is not of this network, or that was used".into());
             }
+            // The members' keys of a ticket open every envelope under it, so they are given for the one that the ticket's owner signed, and no member reads a batch that has another.
+            if !t.owned(&e) {
+                return Err(format!("the envelope under ticket {} is not signed by the key that the ticket was given to: ask for a ticket under a key of your own (GET /ggm/ticket?owner=<key>) and sign the envelope with it", e.ticket_j));
+            }
         }
         match (&action, crate::book::spent_nullifiers(&action)) {
             (MempoolAction::FlowCurveOrder { .. } | MempoolAction::FissionOrder { .. }, _) => self.put_window(c, |_| true)?,
@@ -1508,9 +1516,11 @@ impl Sequencer {
             }
             let (late, asks): (Vec<_>, Vec<_>) = std::mem::take(&mut self.ticket_asks).into_iter().partition(|a| c.now_ms.saturating_sub(a.2) >= MOST_ASKED_MS);
             self.ticket_asks = asks;
-            out.extend(late.into_iter().map(|a| reply(a.0, Err("a member did not send its key of this ticket: try again".into()))));
-            for at in self.ticket_asks.iter().map(|a| a.1).collect::<Vec<_>>() {
+            late.iter().for_each(|a| drop(self.leases.remove(&a.1)));
+            out.extend(late.into_iter().map(|a| reply(a.0, Err("too few members sent their key of this ticket, or their word that it is yours: try again".into()))));
+            for (at, owner) in self.ticket_asks.iter().map(|a| (a.1, a.3)).collect::<Vec<_>>() {
                 out.extend(self.ask_columns(c, at));
+                out.extend(self.ask_lease(c, at, &owner));
                 out.extend(self.answer_tickets(c, at));
             }
             // Those that it gives next, so that nobody waits for a member that is away.
@@ -2021,9 +2031,12 @@ impl Sequencer {
 
     // --- Tickets that are used once ---
 
-    pub(super) fn give_ticket(&mut self, c: &Common, wal: &mut Wal, req_id: u64) -> Result<Effects, String> {
+    /// Give whoever asks under the key `owner` a ticket. It is answered when the key of it of every member that has one is here, and the word of as many members as open an envelope
+    /// that the ticket is that key's ([`Self::answer_tickets`]): without it nobody seals, since whoever gives tickets could give one to two and read the first envelope by the second.
+    pub(super) fn give_ticket(&mut self, c: &Common, wal: &mut Wal, req_id: u64, owner: &str) -> Result<Effects, String> {
         let r = (|| {
             let t = c.tickets.as_ref().ok_or("this network takes no envelopes under tickets that are used once")?;
+            let owner: [u8; 32] = decode_hex_exact("owner", owner).map_err(|_| "a ticket is given to a key: ask with the key that will sign the envelope, 32 bytes in hex, made for this ticket alone")?;
             if self.ticket_asks.len() >= MOST_WAITING {
                 return Err("too many ask for tickets: try again".to_string());
             }
@@ -2038,12 +2051,13 @@ impl Sequencer {
                 wal.append(&WalRecord::GgmTicketsUsed { runs: vec![run] }).map_err(|e| e.to_string())?;
                 self.stock.has(run);
             }
-            self.stock.take(t, epoch, seq)?.ok_or_else(|| "no ticket".to_string())
+            Ok((self.stock.take(t, epoch, seq)?.ok_or_else(|| "no ticket".to_string())?, owner))
         })();
         Ok(match r {
-            Ok(at) => {
-                self.ticket_asks.push((req_id, at, c.now_ms));
+            Ok((at, owner)) => {
+                self.ticket_asks.push((req_id, at, c.now_ms, owner));
                 let mut out = self.ask_columns(c, at);
+                out.extend(self.ask_lease(c, at, &owner));
                 out.extend(self.answer_tickets(c, at));
                 out
             }
@@ -2076,6 +2090,35 @@ impl Sequencer {
         let (have, t) = (self.columns.get(&at), c.tickets.as_ref());
         let seats = t.into_iter().flat_map(|t| t.seats(at.0));
         seats.filter(|m| have.is_none_or(|h| !h.contains_key(m))).map(|m| send(PeerId::Committee(m as u32), WireMsg::FetchTicketColumn { slab: at.0, ticket: at.1 })).collect()
+    }
+
+    /// Ask the members that the tickets of the slab are sealed to for their word that `at` is the key `owner`'s, those that have not given it.
+    fn ask_lease(&self, c: &Common, at: Ticket, owner: &[u8; 32]) -> Effects {
+        let have = self.leases.get(&at).filter(|l| l.owner == *owner);
+        let seats = c.tickets.iter().flat_map(|t| t.seats(at.0));
+        let lacks = seats.filter(|m| have.is_none_or(|l| !l.signatures.iter().any(|s| s.0 as usize == *m)));
+        lacks.map(|m| send(PeerId::Committee(m as u32), WireMsg::LeaseTicket { slab: at.0, ticket: at.1, owner_hex: hex::encode(owner) })).collect()
+    }
+
+    /// A member's word that the ticket `at` is the key's that asked for it here.
+    fn on_leased(&mut self, c: &Common, from: PeerId, at: Ticket, member: u32, owner: &str, signature: &str) -> Result<Effects, String> {
+        let t = c.tickets.as_ref().ok_or("no tickets here")?;
+        let (owner, signature): ([u8; 32], [u8; 64]) = (decode_hex_exact("a ticket's owner", owner)?, decode_hex_exact("a member's word of a ticket", signature)?);
+        if from != PeerId::Committee(member) {
+            return Err("a member's word of a ticket from somebody else".into());
+        }
+        // One that nobody waits for any more, or of another key than was asked for here.
+        if !self.ticket_asks.iter().any(|a| (a.1, a.3) == (at, owner)) {
+            return Ok(vec![]);
+        }
+        if !t.is_gift(at, &owner, member, &signature) {
+            return Err("not the member's word that the ticket is the key's that asked for it".into());
+        }
+        let lease = self.leases.entry(at).or_insert_with(|| TicketLease { owner, signatures: vec![] });
+        if let Err(place) = lease.signatures.binary_search_by_key(&member, |s| s.0) {
+            lease.signatures.insert(place, (member, signature));
+        }
+        Ok(self.answer_tickets(c, at))
     }
 
     /// The same for an envelope that is to be opened. Another producer may have given its ticket, and have what a member that is away cannot send.
@@ -2145,6 +2188,9 @@ impl Sequencer {
             if !self.ticket_asks.iter().any(|a| a.1 == at) {
                 return out;
             }
+            // As many members as open an envelope say that the ticket is its asker's: before that it is told to nobody, since nobody would seal under it.
+            let Some(lease) = self.leases.get(&at).filter(|l| t.leased(at, l)).cloned() else { return out };
+            self.leases.remove(&at);
             let all: Vec<_> = all.values().cloned().collect();
             let (now, wait): (Vec<_>, Vec<_>) = std::mem::take(&mut self.ticket_asks).into_iter().partition(|a| a.1 == at);
             self.ticket_asks = wait;
@@ -2152,7 +2198,7 @@ impl Sequencer {
                 // Any of the others may be the one that opens what is sealed with it.
                 out.extend(all.iter().map(|k| to_all(BroadcastTarget::AllProducers, tickets::column_msg(k))));
             }
-            out.extend(now.into_iter().map(|a| reply(a.0, t.told(at, &all, c.walk(epoch)))));
+            out.extend(now.into_iter().map(|a| reply(a.0, t.told_to(at, &all, c.walk(epoch), &lease))));
         }
         out
     }
@@ -3768,6 +3814,7 @@ impl Sequencer {
             WireMsg::FetchTicketColumn { slab, ticket } => Ok(self.columns.get(&(slab, ticket)).into_iter().flat_map(|k| k.values()).map(|k| send(from, tickets::column_msg(k))).collect()),
             WireMsg::AnchorOpened { seq, member, flow_share_hex, flow_proof_hex, tickets_hex } => self.on_opened(c, wal, from, seq, member, flow_share_hex.as_deref(), flow_proof_hex.as_deref(), tickets_hex.as_deref()),
             WireMsg::TicketColumn { slab, ticket, column_hex } => self.on_column(c, wal, from, (slab, ticket), &unhex("a ticket's key", &column_hex)?),
+            WireMsg::TicketLeased { slab, ticket, member, owner_hex, signature_hex } => self.on_leased(c, from, (slab, ticket), member, &owner_hex, &signature_hex),
             WireMsg::PublishDaStrip { .. } if self.turn.is_some() => {
                 let s = Strip::read(&msg)?;
                 let seq = s.header.seq;
