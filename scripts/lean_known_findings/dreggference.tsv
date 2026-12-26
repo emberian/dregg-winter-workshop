@@ -181,5 +181,5 @@ premise never established	Dreggference.VaultInvariants.BondState.Withdrawable	ru
 premise never established	Dreggference.VaultInvariants.RewardCapped	meant: the cap any future reward on tab volume must obey
 proof[unused-hypothesis]	Dreggference.Evm.Erc8551.Verifier.digestE_ev	excess
 proof[unused-hypothesis]	Dreggference.Evm.Erc8551.Verifier.opened_states	excess
-shape[restates-premise]	Dreggference.Evm.Sym.NoPub.of	unread
+shape[restates-premise]	Dreggference.Evm.Sym.NoPub.of	meant: NoPub from its definition
 shape[unlocated-collision]	Dreggference.Evm.NamedCollisions.probeConcludes	meant: the probe that the check itself has to refuse

@@ -215,7 +215,7 @@
     {
       "package": "dsig-v2/lean",
       "known": "scripts/lean_known_findings/dsig.tsv",
-      "unread": 200,
+      "unread": 0,
       "args": [
         "Dsig.+"
       ]
@@ -223,7 +223,7 @@
     {
       "package": "panzk/lean",
       "known": "scripts/lean_known_findings/panzk.tsv",
-      "unread": 382,
+      "unread": 0,
       "args": [
         "--scope",
         "PanZk",
@@ -242,7 +242,7 @@
     {
       "package": "solana-lift/lean",
       "known": "scripts/lean_known_findings/solana-lift.tsv",
-      "unread": 19,
+      "unread": 0,
       "args": [
         "--scope",
         "SolanaLift",
@@ -260,7 +260,7 @@
     {
       "package": "dreggference/lean",
       "known": "scripts/lean_known_findings/dreggference.tsv",
-      "unread": 172,
+      "unread": 0,
       "args": [
         "--scope",
         "Dreggference",
@@ -278,7 +278,7 @@
     {
       "package": "rvlift/lean",
       "known": "scripts/lean_known_findings/rvlift.tsv",
-      "unread": 3,
+      "unread": 0,
       "args": [
         "--scope",
         "RvLift",

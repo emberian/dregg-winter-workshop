@@ -16,4 +16,4 @@ premise never established	SolanaLift.Refine.CallsTo	run: how Svm.exec resolves t
 premise never established	SolanaLift.Refine.Lands	run: the jump target is a nonnegative pc
 premise never established	SolanaLift.SbpfZkExec.FramesRel	meant: the frame correspondence of the refinement
 premise never established	SolanaLift.Transfer.Input	run: the loader serializes state and instruction into the buffer
-proof[definitional-claim]	SolanaLift.SbpfZkExec.sext16_refines	unread
+proof[definitional-claim]	SolanaLift.SbpfZkExec.sext16_refines	meant: the interpreter's sign extension and signExtend unfold to one term

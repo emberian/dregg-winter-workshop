@@ -499,33 +499,33 @@ proof[unused-hypothesis]	PanZk.Zkvm.SolanaSquared.Book.credited_rel	excess
 proof[unused-hypothesis]	PanZk.Zkvm.SolanaSquared.Book.taken_or_returned	excess: it says what t is
 proof[unused-hypothesis]	PanZk.Zkvm.Word256.sextNat_lt	excess
 proof[unused-hypothesis]	Solana.Step.ordered_of	excess
-shape[constant-checker]	PanZk.Zkvm.BinaryCircuit.toothPin	unread
-shape[constant-checker]	Solana.SlotLeaf.noShell	unread
-shape[dead-quantifier]	PanZk.Bushel.ProtocolClass.PromiseStreamAgent.State.padOk_pack	unread
-shape[dead-quantifier]	PanZk.Bushel.ProtocolClass.TokenHookEscrow.State.padOk_pack	unread
-shape[dead-quantifier]	PanZk.HolMeta.opLift_congr	unread
-shape[dead-quantifier]	PanZk.ZkLean.ReflectiveTacticBooks.Pair32.padOk_pack	unread
-shape[dead-quantifier]	PanZk.Zkvm.EqSatAndCfgBooks.CfgRuleWord.padOk_pack	unread
-shape[dead-quantifier]	PanZk.Zkvm.EqSatAndCfgBooks.EqStepArg.padOk_pack	unread
-shape[dead-quantifier]	PanZk.Zkvm.EqSatAndCfgBooks.LcrsLoopCtx.padOk_pack	unread
-shape[dead-quantifier]	PanZk.Zkvm.EqSatAndCfgBooks.LcrsMeta0.padOk_pack	unread
-shape[dead-quantifier]	PanZk.Zkvm.EqSatAndCfgBooks.LcrsMeta1.padOk_pack	unread
-shape[dead-quantifier]	PanZk.Zkvm.EqSatAndCfgBooks.LcrsNodeLink.padOk_pack	unread
-shape[dead-quantifier]	PanZk.Zkvm.EqSatAndCfgBooks.ProofStepHdr.padOk_pack	unread
-shape[dead-quantifier]	PanZk.Zkvm.KeyWeightCSound.sel4_eq	unread
-shape[dead-quantifier]	PanZk.Zkvm.KeyWeightCSound.sel8_eq	unread
-shape[restates-premise]	PanZk.Bushel.BushelSpec.confluent_iconfluent	unread
-shape[restates-premise]	PanZk.Pancake.Compile.state_rel_locals	unread
+shape[constant-checker]	PanZk.Zkvm.BinaryCircuit.toothPin	meant: the fixed pin of the tooth circuit
+shape[constant-checker]	Solana.SlotLeaf.noShell	meant: no Step shells, for a registration whose Step digest names no key
+shape[dead-quantifier]	PanZk.Bushel.ProtocolClass.PromiseStreamAgent.State.padOk_pack	meant: the generated pad check of a record whose fields fill its words, which has nothing to check
+shape[dead-quantifier]	PanZk.Bushel.ProtocolClass.TokenHookEscrow.State.padOk_pack	meant: the generated pad check of a record whose fields fill its words, which has nothing to check
+shape[dead-quantifier]	PanZk.HolMeta.opLift_congr	meant: opLift reads a name the same at every provenance, as the module says
+shape[dead-quantifier]	PanZk.ZkLean.ReflectiveTacticBooks.Pair32.padOk_pack	meant: the generated pad check of a record whose fields fill its words, which has nothing to check
+shape[dead-quantifier]	PanZk.Zkvm.EqSatAndCfgBooks.CfgRuleWord.padOk_pack	meant: the generated pad check of a record whose fields fill its words, which has nothing to check
+shape[dead-quantifier]	PanZk.Zkvm.EqSatAndCfgBooks.EqStepArg.padOk_pack	meant: the generated pad check of a record whose fields fill its words, which has nothing to check
+shape[dead-quantifier]	PanZk.Zkvm.EqSatAndCfgBooks.LcrsLoopCtx.padOk_pack	meant: the generated pad check of a record whose fields fill its words, which has nothing to check
+shape[dead-quantifier]	PanZk.Zkvm.EqSatAndCfgBooks.LcrsMeta0.padOk_pack	meant: the generated pad check of a record whose fields fill its words, which has nothing to check
+shape[dead-quantifier]	PanZk.Zkvm.EqSatAndCfgBooks.LcrsMeta1.padOk_pack	meant: the generated pad check of a record whose fields fill its words, which has nothing to check
+shape[dead-quantifier]	PanZk.Zkvm.EqSatAndCfgBooks.LcrsNodeLink.padOk_pack	meant: the generated pad check of a record whose fields fill its words, which has nothing to check
+shape[dead-quantifier]	PanZk.Zkvm.EqSatAndCfgBooks.ProofStepHdr.padOk_pack	meant: the generated pad check of a record whose fields fill its words, which has nothing to check
+shape[dead-quantifier]	PanZk.Zkvm.KeyWeightCSound.sel4_eq	meant: a selection identity at every model; neither side reads the model beyond its carrier
+shape[dead-quantifier]	PanZk.Zkvm.KeyWeightCSound.sel8_eq	meant: a selection identity at every model; neither side reads the model beyond its carrier
+shape[restates-premise]	PanZk.Bushel.BushelSpec.confluent_iconfluent	meant: names the proof that the bushel's ConfluentClass carries
+shape[restates-premise]	PanZk.Pancake.Compile.state_rel_locals	meant: state_rel does not relate the locals, and proofs replace them through this
 shape[restates-premise]	PanZk.ZkLean.LowEq.refl	meant: names a constructor of a wrapper
-shape[restates-premise]	PanZk.ZkLean.VkRefinement.Proofs.andL	unread
-shape[restates-premise]	PanZk.ZkLean.VkRefinement.Proofs.andR	unread
-shape[trivial-predicate]	PanZk.Bushel.ProtocolClass.PromiseStreamAgent.State.padOk	unread
-shape[trivial-predicate]	PanZk.Bushel.ProtocolClass.TokenHookEscrow.State.padOk	unread
-shape[trivial-predicate]	PanZk.ZkLean.ReflectiveTacticBooks.Pair32.padOk	unread
-shape[trivial-predicate]	PanZk.Zkvm.EqSatAndCfgBooks.CfgRuleWord.padOk	unread
-shape[trivial-predicate]	PanZk.Zkvm.EqSatAndCfgBooks.EqStepArg.padOk	unread
-shape[trivial-predicate]	PanZk.Zkvm.EqSatAndCfgBooks.LcrsLoopCtx.padOk	unread
-shape[trivial-predicate]	PanZk.Zkvm.EqSatAndCfgBooks.LcrsMeta0.padOk	unread
-shape[trivial-predicate]	PanZk.Zkvm.EqSatAndCfgBooks.LcrsMeta1.padOk	unread
-shape[trivial-predicate]	PanZk.Zkvm.EqSatAndCfgBooks.LcrsNodeLink.padOk	unread
-shape[trivial-predicate]	PanZk.Zkvm.EqSatAndCfgBooks.ProofStepHdr.padOk	unread
+shape[restates-premise]	PanZk.ZkLean.VkRefinement.Proofs.andL	meant: And's left projection as an And.rec term
+shape[restates-premise]	PanZk.ZkLean.VkRefinement.Proofs.andR	meant: And's right projection as an And.rec term
+shape[trivial-predicate]	PanZk.Bushel.ProtocolClass.PromiseStreamAgent.State.padOk	meant: the generated pad check of a record whose fields fill its words, which has nothing to check
+shape[trivial-predicate]	PanZk.Bushel.ProtocolClass.TokenHookEscrow.State.padOk	meant: the generated pad check of a record whose fields fill its words, which has nothing to check
+shape[trivial-predicate]	PanZk.ZkLean.ReflectiveTacticBooks.Pair32.padOk	meant: the generated pad check of a record whose fields fill its words, which has nothing to check
+shape[trivial-predicate]	PanZk.Zkvm.EqSatAndCfgBooks.CfgRuleWord.padOk	meant: the generated pad check of a record whose fields fill its words, which has nothing to check
+shape[trivial-predicate]	PanZk.Zkvm.EqSatAndCfgBooks.EqStepArg.padOk	meant: the generated pad check of a record whose fields fill its words, which has nothing to check
+shape[trivial-predicate]	PanZk.Zkvm.EqSatAndCfgBooks.LcrsLoopCtx.padOk	meant: the generated pad check of a record whose fields fill its words, which has nothing to check
+shape[trivial-predicate]	PanZk.Zkvm.EqSatAndCfgBooks.LcrsMeta0.padOk	meant: the generated pad check of a record whose fields fill its words, which has nothing to check
+shape[trivial-predicate]	PanZk.Zkvm.EqSatAndCfgBooks.LcrsMeta1.padOk	meant: the generated pad check of a record whose fields fill its words, which has nothing to check
+shape[trivial-predicate]	PanZk.Zkvm.EqSatAndCfgBooks.LcrsNodeLink.padOk	meant: the generated pad check of a record whose fields fill its words, which has nothing to check
+shape[trivial-predicate]	PanZk.Zkvm.EqSatAndCfgBooks.ProofStepHdr.padOk	meant: the generated pad check of a record whose fields fill its words, which has nothing to check

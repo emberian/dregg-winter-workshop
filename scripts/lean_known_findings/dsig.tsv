@@ -277,18 +277,18 @@ proof[unused-hypothesis]	Dsig.Verifier.WhirCModel.openCheck_model	excess
 proof[unused-hypothesis]	Dsig.Verifier.WhirCModel.shiftTerms_model	excess
 proof[unused-hypothesis]	Dsig.Verifier.WordRowsCRun.constStage	excess
 proof[unused-hypothesis]	Dsig.Verifier.WordRowsCRun.constStageL	excess
-shape[constant-checker]	Dsig.Compiler.SlabMerge.noFns	unread
-shape[constant-checker]	Dsig.Crypto.OpeningMask.noRows	unread
-shape[constant-checker]	Dsig.Horn.Linear.noPre	unread
-shape[constant-checker]	Dsig.Horn.Linear.stepPub	unread
-shape[constant-checker]	Dsig.Piop.PointerLink.attackM	unread
-shape[constant-checker]	Dsig.Spine.Circuit.falsifierPin	unread
-shape[constant-checker]	Dsig.Verifier.ArxCConst.x0	unread
-shape[constant-function]	Dsig.Compiler.RegionDescriptor.oneIns_lt	unread
-shape[dead-quantifier]	Dsig.Compiler.RegionDescriptor.oneIns_lt	unread
-shape[dead-quantifier]	Dsig.Verifier.WiringCRecord.itemWidthAt_hom	unread
-shape[restates-premise]	Dsig.Spine.SlabOuterMask.GF4.all1	unread
+shape[constant-checker]	Dsig.Compiler.SlabMerge.noFns	meant: the classifier of a circuit that treats no coprocessor as a function
+shape[constant-checker]	Dsig.Crypto.OpeningMask.noRows	meant: the mask layout with no uniform rows
+shape[constant-checker]	Dsig.Horn.Linear.noPre	meant: a table kind with no preprocessed columns
+shape[constant-checker]	Dsig.Horn.Linear.stepPub	meant: the step table has no public columns
+shape[constant-checker]	Dsig.Piop.PointerLink.attackM	meant: the all-ones multiplicity of the attack the lookup refuses (attack_lookup_false)
+shape[constant-checker]	Dsig.Spine.Circuit.falsifierPin	meant: the fixed pin of the falsifier circuit
+shape[constant-checker]	Dsig.Verifier.ArxCConst.x0	meant: the zero slot
+shape[constant-function]	Dsig.Compiler.RegionDescriptor.oneIns_lt	meant: the bound compileRegionW_sound asks of every input, at the constant fixture inputs
+shape[dead-quantifier]	Dsig.Compiler.RegionDescriptor.oneIns_lt	meant: the bound compileRegionW_sound asks of every input, at the constant fixture inputs
+shape[dead-quantifier]	Dsig.Verifier.WiringCRecord.itemWidthAt_hom	meant: itemWidthAt keeps the header signature of itemCountAt and itemVarsAt and does not read o8
+shape[restates-premise]	Dsig.Spine.SlabOuterMask.GF4.all1	meant: case analysis on the two coordinates of GF4
 shape[restates-premise]	Dsig.Tactics.AxiomAudit.vacuous_conj_extract	meant
 shape[restates-premise]	Dsig.Tactics.AxiomAudit.vacuous_disguised_p_to_p	meant
 shape[restates-premise]	Dsig.Tactics.AxiomAudit.vacuous_p_to_p	meant
-shape[restates-premise]	Dsig.Verifier.UnifiedCDyn.At.eq	unread
+shape[restates-premise]	Dsig.Verifier.UnifiedCDyn.At.eq	meant: the unfolding of At, which is kept from omega
