@@ -274,6 +274,39 @@ uniformity is a property of the hash, outside this relation. -/
 def equations {X : Type} (A : Mat) (H : X → Vec) (B : Vec) (w : Opening X) : Prop :=
   ∀ i c, B i c = (apply A w.r i c + w.e i c + H w.x i c) % (q : Int)
 
+/-- The canonical request, with each coefficient represented in [0,q). -/
+def render {X : Type} (A : Mat) (H : X → Vec) (w : Opening X) : Vec :=
+  fun i c => (apply A w.r i c + w.e i c + H w.x i c) % (q : Int)
+
+/-- Compare the received representatives at all 12 × 256 coordinates.
+The shortness checks on the opening are separate. -/
+def checkCoeffs {X : Type} (A : Mat) (H : X → Vec) (B : Vec) (w : Opening X) : Bool :=
+  (List.finRange 12).all fun i =>
+    (List.finRange 256).all fun c => decide (B i c = render A H w i c)
+
+theorem equations_of_check {X : Type} {A : Mat} {H : X → Vec} {B : Vec} {w : Opening X}
+    (h : checkCoeffs A H B w = true) : equations A H B w := by
+  intro i c
+  have row := List.all_eq_true.mp h i (List.mem_finRange i)
+  exact of_decide_eq_true (List.all_eq_true.mp row c (List.mem_finRange c))
+
+theorem checkCoeffs_iff {X : Type} (A : Mat) (H : X → Vec) (B : Vec) (w : Opening X) :
+    checkCoeffs A H B w = true ↔ B = render A H w := by
+  constructor
+  · intro h
+    funext i c
+    exact equations_of_check h i c
+  · rintro rfl
+    exact List.all_eq_true.mpr fun i _ => List.all_eq_true.mpr fun c _ => decide_eq_true rfl
+
+/-- Changing even the final coefficient prevents acceptance. -/
+#tooth tooth_last_coefficient : ∀ {X : Type} (A : Mat) (H : X → Vec) (B : Vec) (w : Opening X),
+    B 11 255 ≠ render A H w 11 255 → checkCoeffs A H B w = false := by
+  intro X A H B w diff
+  exact Bool.eq_false_iff.mpr fun h => diff (equations_of_check h 11 255)
+
+#assert_std_axioms equations_of_check checkCoeffs_iff tooth_last_coefficient
+
 def valid {X : Type} (A : Mat) (H : X → Vec) (B : Vec) (w : Opening X) : Prop :=
   (∀ j, short (w.r j) 1) ∧ (∀ i, short (w.e i) 1) ∧ equations A H B w
 
