@@ -615,7 +615,11 @@ ssq-node	solana-squared-node	lib	-	finals:: slots::	light	-	-
 ssq-ports	solana-squared-node	test:layers	-	concurrent_localnets_reserve_disjoint_ports	light	-	--nocapture
 ssq-ports	solana-squared-node	test:multi_node_e2e	-	the_ports_of_a_network	light	-	--nocapture
 ssq-rehearse	solana-squared-node	lib	-	rehearse::	light	-	--nocapture
-ssq-rehearse	solana-squared-node	test:multi_node_e2e	-	rehearsal::	heavy	SOLANA_SQUARED_SBF_SO=/home/ember/mdpool/dww-integ/sbf/current/solana_squared_sbf.so DSIG_SOLANA_SBF_SO=/home/ember/mdpool/dww-integ/sbf/current/dsig_solana_sbf.so GATE_GB=10	--nocapture --test-threads=1
+ssq-rehearse	solana-squared-node	test:multi_node_e2e	-	rehearsal::a_network_is_used_broken_and_ended	heavy	SOLANA_SQUARED_SBF_SO=/home/ember/mdpool/dww-integ/sbf/current/solana_squared_sbf.so DSIG_SOLANA_SBF_SO=/home/ember/mdpool/dww-integ/sbf/current/dsig_solana_sbf.so GATE_GB=10	--nocapture --test-threads=1
+ssq-cohort	solana-squared-node	lib	-	demo_seed::cohort::	light	-	--nocapture
+ssq-cohort	solana-squared-node	test:multi_node_e2e	-	rehearsal::rich_cohort_settles_by_proof	heavy	SOLANA_SQUARED_SBF_SO=/home/ember/mdpool/dww-integ/sbf/current/solana_squared_sbf.so DSIG_SOLANA_SBF_SO=/home/ember/mdpool/dww-integ/sbf/current/dsig_solana_sbf.so GATE_GB=10	--nocapture --test-threads=1
+ssq-cohort	solana-squared-node	test:multi_node_e2e	-	rehearsal::rich_cohort_with_committee_settlement	heavy	SOLANA_SQUARED_SBF_SO=/home/ember/mdpool/dww-integ/sbf/current/solana_squared_sbf.so DSIG_SOLANA_SBF_SO=/home/ember/mdpool/dww-integ/sbf/current/dsig_solana_sbf.so GATE_GB=10	--nocapture --test-threads=1
+ssq-custody	solana-squared-node	test:multi_node_e2e	-	rehearsal::custody_opens_under_the_two_named_circuits	heavy	SOLANA_SQUARED_SBF_SO=/home/ember/mdpool/dww-integ/sbf/current/solana_squared_sbf.so DSIG_SOLANA_SBF_SO=/home/ember/mdpool/dww-integ/sbf/current/dsig_solana_sbf.so GATE_GB=10	--nocapture --test-threads=1
 watch	solana-squared-node	lib	-	watch::tests	light	-	-
 watch	solana-squared-node	test:multi_node_e2e	-	watched::	heavy	-	--nocapture --test-threads=1
 chain-heads	solana-squared-node	lib	-	chain_relayer:: chains:: cohort_feeds::	light	-	-
