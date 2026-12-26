@@ -22,7 +22,7 @@ const server = await createServer({
       if (id === "\0test-chain") return 'export const checker = async () => ({}), walletBytes = () => {}, HOME = "/";';
       if (id === "\0test-embedded") return `
         export const extension = () => undefined;
-        export const installEmbedded = ({ network }) => ({
+        export const prepareEmbedded = ({ network }) => () => ({
           keeper: { exists: async () => true, ofPasskey: async () => undefined, pageLists: () => ({}), remove: async () => {},
             closeNaming: scope => window.closedNames.push(scope) },
           wallet: { features: {
@@ -123,7 +123,7 @@ try {
       market: { goods: [{ name: "First" }, { name: "Second" }], most: "10", levels: 100, level: "1000000" } };
     chain.node = () => ({ markets: async () => {
       if (batches() === 2) throw Error("offline");
-      return batches() === 4 ? null : { hall, slot: "1", gives: { to: ["here"] } };
+      return batches() === 4 ? null : { hall, slot: "1", claims: [], books: [], clmm: { address: "ef", ticks: [], ranges: [] }, gives: { to: ["here"], lamports: "3", tokens: "4" } };
     } });
     calls.length = 0;
     dispose = render(() => Markets({ chain, session, kind: "hall", address: hall.address, at: "", tools: () => null }), root); await tick();
@@ -139,7 +139,8 @@ try {
       calls.every(([, , , levels, lots]) => levels === 70n && lots === 3n));
     for (const n of [2, 3, 4]) {
       advance(n); await tick();
-      check("market error, recovery and null at batch " + n, !!form() === (n === 3));
+      // A read that fails keeps the draft and pauses it. A node without markets ends it.
+      check("market error, recovery and null at batch " + n, n === 4 ? !form() : !!form().closest("[inert]") === (n === 2) && root.innerText.includes("Orders are paused") === (n === 2));
     }
     dispose();
 
@@ -332,9 +333,9 @@ try {
     };
     const [snapshot, connect] = createSignal();
     window.testChain = { ...chain, node: () => node, network: () => net2, link: () => ({ is: "up" }), state: snapshot,
-      runs: () => ({ credentials: true, markets: true }), restarted: () => false,
+      runs: () => ({ credentials: true, markets: true, agents: true }), restarted: () => false, light: () => undefined, networks: () => [],
       status: () => ({ proving: [work], ticket_slabs: stock, vault: { seq: 4 }, settled_by: "proof" }) };
-    window.testSession = { ...session, view: () => undefined, me: () => undefined, moved() {}, resume() {}, waits: () => false,
+    window.testSession = { ...session, view: () => undefined, me: () => undefined, moved() {}, resume() {}, waits: () => false, passkeys: () => "no", opening: () => false,
       credentials: { handed: () => undefined }, crossing: async () => ({}) };
     const wait = async (test, message) => {
       for (let n = 0; n < 120; n++) { if (test()) return; await new Promise(r => setTimeout(r, 50)); }
@@ -363,14 +364,14 @@ try {
     location.hash = "#/apps/agent";
     await wait(() => root.innerText.includes("Spending limits"), "agent");
     check("agent inbox, budget, brain and account evidence", location.hash === "#/apps/agent/" + base58(agent.address) &&
-      root.innerText.includes("1 letter waiting") && root.textContent.includes("Epoch limit") &&
+      root.innerText.includes("1 letter waiting") && root.textContent.includes("Epoch allowance spent0.000000002 SOL of 0.00000002 SOL") &&
       root.textContent.includes("The vault checks a batch proof") && !root.textContent.includes("accepts the committee certificate") &&
       el('a[href$="/agents/brain/' + b + '"]') && el('a[href$="/light/agent/' + agent.address + '"]'));
     location.hash = "#/apps/credentials/pool";
-    await wait(() => root.innerText.includes("Clean set root"), "pool policy");
-    check("gated pool policy and both roots", root.innerText.includes("Standard128") && root.innerText.includes("Bad set gap root"));
+    await wait(() => root.textContent.includes("Clean set root"), "pool policy");
+    check("gated pool policy and both roots", root.innerText.includes("Standard128") && root.textContent.includes("Bad set gap root"));
     el('a[href="#/apps/credentials/era/3"]').click();
-    await wait(() => root.innerText.includes("Credential root"), "issuer era");
+    await wait(() => root.textContent.includes("Credential root"), "issuer era");
     const search = async (q, hash) => {
       el(".search-trigger").click();
       input(el(".lookup input"), q);
