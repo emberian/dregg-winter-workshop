@@ -1,4 +1,5 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
+import Dsig.Tooth
 import Dsig.Compiler.SlabSupercompile
 import PanZk.Zkvm.SovereignAgent
 
@@ -13,20 +14,21 @@ thought is proved, so a brain with fewer rows costs its keepers less. The agent 
    less. The offer names its finder in the statement that is proved, and the prize goes there;
 3. the agent chooses the brain in force by its own act `become`, and `Terms.delay` slots after that cut anybody puts it in (`Move.adopt`).
 
-`self_optimizing_agent_ratchet_converges_and_preserves_floor` is about any number of these turns, by anybody, in any order: each accepted offer
-makes the brain lighter, so their number is bounded by the first brain's weight; the prizes are at most what was in escrow and what the agent posted;
-the treasury never goes below its reserve and no epoch over its cap; and every brain, the one in force and the one the agent thinks with, answers as
-the first did. `settles`: a sequence of turns without end changes the brain finitely often.
+`self_optimizing_agent_ratchet_converges_and_preserves_floor` covers any number of turns. Each accepted offer makes
+the brain lighter, so the first brain's weight bounds their number. Prizes stay within the initial escrow plus what
+the agent posted. The treasury stays at or above the lesser of its initial balance and the reserve, and spending
+stays within each epoch's cap. The brain in force and the one the agent thinks with both answer as the first did.
+`settles` shows that even an unending sequence of turns changes the brain only finitely often.
 
 **What a brain must have beside the right answers.** `Same` says that a witness exists. It is there too for a circuit that asks for the factors
 of a number, and only its author would have it. `Brain.runs` closes that: the order of the circuit reaches every word from words of the prompt
 (`Circuit.runOkFast`), so whoever has the prompt has the witness (`anybody_runs_it`). The inputs are among the first `given` public words: a brain
 that took its own answer as an input would be one that nobody can run.
 
-**What naming the finder does.** An offer copied with another name is refused, since its proof is of a statement with the first name in it
-(`front_run_refused`), the prize is credited to the finder named and to nobody else (`finder_is_paid`), and an offer that was taken cannot be made again (`no_second_prize`). It does not stop somebody who reads the new
-circuit in time from proving the same thing under their own name: the checker's proof is a list of passes, which anybody can write
-down again. Offers are therefore sent sealed until their place in the ledger is fixed.
+**What naming the finder does.** A fixed proof names one finder (`front_run_refused`). Only that finder is
+credited (`finder_is_paid`), and a successful offer cannot be taken again (`no_second_prize`). A replay proof contains
+a claim and a public list of passes. A second finder can put their name into a new proof using the same passes
+(`tooth_replay_fixes_finder`). Keeping offers sealed until their place in the ledger is fixed lies outside this model.
 
 **What this does not say.** That the agent's brain names only the brain in force is a condition of `Turn.act`: a mind is its own choice, and
 nothing in the ledger holds it to its bounty. The bounds on money hold without it (`reserve_never_touched`).
@@ -414,7 +416,8 @@ private theorem nomination_source {H : Host M} {T : Terms} {a b : Agent M} {d : 
         exact .inr ⟨a, mid, slot, c, beacon, shown, th, .nil _, one, rest, cut, draw, think, act, stored, htime⟩
     · exact .inr ⟨s, t, atSlot, c, beacon, shown, th, .cons one pre, details⟩
 
-/-- **A brain goes in only after its delay in sight of everybody**: it is the brain in force, the agent named it by its own act, and the slot from which it may be put in has come. -/
+/-- From an empty schedule, adopting the current brain requires an earlier episode
+that named its key. The delay runs from the cut of that episode. -/
 theorem adopted_in_its_time {slot : Nat} {x : Mind M} {t : Agent M}
     (history : Turns S v u) (empty : v.agent.next = none)
     (one : step S.host S.terms slot u.agent (.adopt x) = some t)
@@ -443,6 +446,22 @@ theorem adopted_in_its_time {slot : Nat} {x : Mind M} {t : Agent M}
       · exact ⟨mind, s, r, atSlot, c, beacon, shown, th, pre, crank, post, cut, draw, thought, act, next, stored, ok.2⟩
     · cases one
   · cases one
+
+/-- A fabricated entry dated zero admits immediate adoption under the account rule.
+With a positive delay no run from an empty schedule can have left this entry. -/
+#tooth tooth_fabricated_schedule :
+    ∀ (S : Setting M P) (u : World M), u.agent.next = none → 0 < S.terms.delay →
+    let f : World M := { u with agent := { u.agent with cut := none, next := some (S.key u.brain, 0) } }
+    (∃ t, step S.host S.terms 0 f.agent (.adopt (.vk (S.key f.brain))) = some t) ∧ ¬ Turns S u f := by
+  intro S u empty delay f
+  have accepted : step S.host S.terms 0 f.agent (.adopt (.vk (S.key f.brain))) =
+      some { f.agent with mind := .vk (S.key f.brain), next := none } := by
+    simp [step, f, S.names]
+  refine ⟨⟨_, accepted⟩, ?_⟩
+  intro history
+  obtain ⟨_, _, _, _, c, _, _, _, _, _, _, _, _, _, _, _, _, time⟩ :=
+    adopted_in_its_time history empty accepted rfl
+  omega
 
 /-! ## The membrane -/
 
@@ -538,7 +557,8 @@ theorem earned_by_an_offer (h : Turn S u v) {k : Key} (more : v.earned k ≠ u.e
     · subst e; exact ⟨x, takes, takes.owner, rfl, by simp [World.after]⟩
     · exact absurd (by simp [World.after, e]) more
 
-/-- **An offer sent under another name is refused**: the same statement and proof in an envelope of somebody else are not taken. -/
+/-- A fixed proof determines the claim and the recipient across all accepting worlds.
+Changing the envelope owner and claim finder together still fails. -/
 theorem front_run_refused {x : Offer P} (accepted : Takes S w x) :
     (∀ c, S.checker.accepts c x.proof = true → c = x.claim) ∧
     (∀ y : Offer P, y.proof = x.proof → Takes S v y → y.owner = x.owner ∧ y.claim.finder = x.claim.finder) ∧
@@ -600,6 +620,25 @@ def demoAsks : Asks := ⟨⟨16, 4, 1, 8⟩, 5, 3⟩
 
 def demoProof : ReplayProof := ⟨⟨twoProducts, oneProduct, 7#400⟩, factored⟩
 
+/-- A copied proof is refused after a finder edit. The passes are public, so
+changing the proof's own goal as well lets a second finder replay them. -/
+#tooth tooth_replay_fixes_finder :
+    ∀ (A : Asks) (p : ReplayProof), (replays A).accepts p.goal p = true →
+    ∀ thief, thief ≠ p.goal.finder →
+    let changed := { p.goal with finder := thief }
+    (replays A).accepts changed p = false ∧
+      (replays A).accepts changed { p with goal := changed } = true := by
+  intro A p valid thief ne changed
+  have diff : p.goal ≠ changed := fun e => ne (congrArg Claim.finder e).symm
+  unfold Checker.accepts at valid
+  rw [Bool.and_eq_true] at valid
+  constructor
+  · unfold Checker.accepts
+    rw [show (replays A).goal p = p.goal from rfl, decide_eq_false diff, Bool.false_and]
+  · unfold Checker.accepts
+    rw [Bool.and_eq_true]
+    exact ⟨decide_eq_true rfl, valid.2⟩
+
 #guard (replays demoAsks).accepts ⟨twoProducts, oneProduct, 7#400⟩ demoProof
 #guard !(replays demoAsks).accepts ⟨twoProducts, oneProduct, 8#400⟩ demoProof
 #guard costOf twoProducts.whole == ⟨2, 1, 7, 0⟩ && costOf oneProduct.whole == ⟨1, 1, 7, 0⟩ && oneProduct.circuit.numWords == 6
@@ -607,6 +646,7 @@ def demoProof : ReplayProof := ⟨⟨twoProducts, oneProduct, 7#400⟩, factored
 #guard !(replays demoAsks).accepts ⟨oneProduct, twoProducts, 7#400⟩ ⟨⟨oneProduct, twoProducts, 7#400⟩, []⟩
 #guard !({ oneProduct with inputs := [0, 1, 2, 5] } : Brain).runs demoAsks.given
 
+#assert_std_axioms tooth_fabricated_schedule tooth_replay_fixes_finder
 #assert_std_axioms Checker.checked_goal Checker.sound nomination_source Turn.agent Kept.refl Kept.trans Turn.kept Turn.thinks
 #assert_std_axioms anybody_runs_it one_thought Turns.append Turns.agent Turns.kept mind_changes Turns.thinks adopted_in_its_time IsMembrane.of_same IsMembrane.gives
   self_optimizing_agent_ratchet_converges_and_preserves_floor settles finder_is_paid earned_by_an_offer front_run_refused no_second_prize no_ransom
