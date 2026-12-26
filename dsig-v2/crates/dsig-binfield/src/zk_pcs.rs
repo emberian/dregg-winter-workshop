@@ -227,10 +227,10 @@ fn affine_ntt(coeffs: &[BinExt], d: usize, dom: &AffineDomain, first: usize) -> 
     cur
 }
 
-fn fold_code(code: &[BinExt], step: usize, r: BinExt, dom: &AffineDomain) -> Vec<BinExt> {
+fn fold_code(len: usize, at: impl Fn(usize) -> BinExt + Sync, step: usize, r: BinExt, dom: &AffineDomain) -> Vec<BinExt> {
     let lut = dom.byte_luts(step);
-    par::map_range(code.len() / 2, 1 << 11, |j| {
-        let (lo, hi) = (code[2 * j], code[2 * j + 1]);
+    par::map_range(len / 2, 1 << 11, |j| {
+        let (lo, hi) = (at(2 * j), at(2 * j + 1));
         let jb = (j as u32).to_le_bytes();
         let tw = lut[0][jb[0] as usize] ^ lut[1][jb[1] as usize] ^ lut[2][jb[2] as usize] ^ lut[3][jb[3] as usize];
         lo ^ ((BinExt::from_gf64(tw) ^ r) * (lo ^ hi))
@@ -620,7 +620,7 @@ pub fn open_structured(state: ZkProverState, queries: &[Query], t: &mut BinTrans
     // `T'(x, x_l) = T(x) (1 + x_l)` is identically zero on the top half (`x_l = 1`) for every
     // folding round `step < l` (and `total = v - FINAL_VARS = l + 1 - 6 < l`), so `w_hyp` stays
     // at half length `1 << (l - step)` throughout BaseFold.
-    let mut code: Vec<BinExt> = par::map_range(f1.len(), 1 << 12, |i| (alpha * f1[i]) ^ f2[i]);
+    let combined = |i: usize| (alpha * f1[i]) ^ f2[i];
     let dom = AffineDomain::new(params.d0(), v);
 
     let mut fold_sumcheck = Vec::with_capacity(v - FINAL_VARS);
@@ -628,6 +628,10 @@ pub fn open_structured(state: ZkProverState, queries: &[Query], t: &mut BinTrans
     let mut inner_codes: Vec<(Vec<BinExt>, BinMerkleTree, usize)> = Vec::new();
     let mut step = 0usize;
     for (stage, &k_fold) in params.fold_schedule.iter().enumerate() {
+        // Read the combined symbols directly on the first fold. Later stages borrow
+        // the previous tree's codeword until their first fold produces a new buffer.
+        let mut code = inner_codes.last().map(|(v, _, _)| std::borrow::Cow::Borrowed(v.as_slice()));
+        let next_fold = params.fold_schedule.get(stage + 1);
         for _ in 0..k_fold {
             let msg = if w_hyp.len() < g_hyp.len() {
                 // Top half of `T'` is zero: only the first `w_hyp.len()` entries contribute.
@@ -645,16 +649,27 @@ pub fn open_structured(state: ZkProverState, queries: &[Query], t: &mut BinTrans
                 // `step == l` boundary (only reachable if `FINAL_VARS == 0`): `w_hyp = [w0, 0]`.
                 w_hyp[0] *= BinExt::ONE ^ r;
             }
-            code = fold_code(&code, step, r, &dom);
+            // Only a subsequent tree consumes the folded code. The final coefficients
+            // below come from g_hyp, including all the last stage's sumcheck rounds.
+            if next_fold.is_some() {
+                code = Some(std::borrow::Cow::Owned(match code.as_deref() {
+                    None => fold_code(f1.len(), combined, step, r, &dom),
+                    Some(src) => fold_code(src.len(), |i| src[i], step, r, &dom),
+                }));
+            }
             step += 1;
         }
-        if stage + 1 < params.fold_schedule.len() {
-            let w = 1usize << params.fold_schedule[stage + 1];
+        if let Some(&k) = next_fold {
+            let code = match code {
+                Some(v) => v.into_owned(),
+                None => par::map_range(f1.len(), 1 << 12, combined), // zero folds before this tree
+            };
+            let w = 1usize << k;
             let tree_id = (stage + 1) as u64;
             let tree_inner = BinMerkleTree::new(tree_id, hash_leaves_ext_batch(tree_id, &code, w));
             t.absorb_digest(b"zkpcs/inner-root", &tree_inner.root());
             inner_roots.push(tree_inner.root());
-            inner_codes.push((code.clone(), tree_inner, params.fold_schedule[stage + 1]));
+            inner_codes.push((code, tree_inner, k));
         }
     }
     drop(w_hyp);
