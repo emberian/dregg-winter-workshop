@@ -27,6 +27,7 @@ use solana_squared_node::cli::{GeneratedCluster, KeygenOptions, bootstrap_l1, ge
 use solana_squared_node::config::{NetworkManifest, RoleConfig, load_ed25519_signing_key, load_solana_keypair};
 use solana_squared_node::core::{Block, BroadcastTarget, NodeCore, NodeEffect, NodeIn, execute_prover_job, vrf_secret};
 use solana_squared_node::l1::{InMemoryLiteSvmL1, L1Action, L1Adapter, L1VaultSnapshot, table_of};
+use solana_squared_node::net::{MAX_PEER_BODY, PeerEnvelope};
 use panzk_zkvm::solana_squared::slot_encrypt::{Release, VoidProof};
 use solana_squared_node::slots::{Asks, Given, Payer, SlotSender, decode_part, encode_part, encode_slot_keys, slot_fees};
 use solana_squared_node::wire::{BinWriter, MempoolAction, PeerId, ProverOutput, RpcRequest, RpcResponse, WireMsg, WsEvent, decode_blind_batch, write_sealed_order};
@@ -164,6 +165,13 @@ struct Sim {
     /// The longest delay of a message, if a scenario says it, and what else that does to the network.
     delay: Option<u64>,
     weather: Weather,
+    /// The bytes of the longest message that was sent.
+    longest: usize,
+    /// Who does not follow the protocol, and how, beside the three above.
+    wrong: BTreeMap<PeerId, scenario::Wrong>,
+    hands: BTreeMap<PeerId, scenario::Hands>,
+    /// Who signed two blocks of a slot or two statements of a number when nothing was lost, so that whoever watches has both.
+    signed_two: BTreeSet<[u8; 32]>,
 }
 
 impl Sim {
@@ -220,7 +228,7 @@ impl Sim {
             made, manifest, dir, l1, nodes: BTreeMap::new(), apart: BTreeSet::new(), queue: BTreeMap::new(), count: 0, now: 0, replies: BTreeMap::new(), asked: 0,
             alerts: vec![], acts: vec![], proposed: BTreeMap::new(), rng: 1, lost: 0, twice: 0, jumps: None, doubles: None, sign_twice: None, split: BTreeSet::new(), locked: BTreeMap::new(), locks: BTreeMap::new(), cast: BTreeMap::new(), slot_proofs: vec![], hold: false, held: vec![], together: BTreeSet::new(),
             keep: false, silent: BTreeSet::new(), letters: vec![], heard: BTreeMap::new(), picks: vec![], frames: None, refused: vec![], evidence_lost: 0, seals: private::Seals::default(),
-            delay: None, weather: Weather::default(),
+            delay: None, weather: Weather::default(), longest: 0, wrong: BTreeMap::new(), hands: BTreeMap::new(), signed_two: BTreeSet::new(),
         };
         let t = Instant::now();
         let n = stakes.len() as u32;
@@ -242,7 +250,7 @@ impl Sim {
         let node = NodeCore::open(&cfg, &self.manifest).unwrap_or_else(|e| panic!("{p:?} does not come up: {e}"));
         assert_eq!(node.peer_id, p);
         self.nodes.insert(p, Some(node));
-        self.weather.born.insert(p, self.now);
+        self.weather.starts(p, self.now);
         let l1 = self.seen(p);
         self.feed(p, NodeIn::L1Observed(l1));
     }
@@ -347,14 +355,30 @@ impl Sim {
         if self.silent.contains(&from) {
             return self.letters.push((from, to, msg));
         }
+        let members = self.nodes.keys().filter(|p| matches!(p, PeerId::Committee(_))).count() as u32;
+        if self.weather.keeps(from) && matches!(msg, WireMsg::TicketReleaseReply { .. }) {
+            return;
+        }
+        let msg = match self.wrong.get(&from).copied() {
+            Some(w) => match w.sends(self.hands.get(&from), to, members, msg) {
+                Some(m) => m,
+                None => return,
+            },
+            None => msg,
+        };
         let framed = self.frames.filter(|_| to == PeerId::Committee(0)).and_then(|t| Self::framed(t, &msg));
         self.frames = self.frames.filter(|_| framed.is_none());
-        let msg = framed.unwrap_or(msg);
+        // As the daemons send it: a message that does not fit, or does not read, arrives nowhere.
+        let body = serde_json::to_vec(&PeerEnvelope { from, msg: framed.unwrap_or(msg) }).unwrap();
+        assert!(body.len() <= MAX_PEER_BODY, "a message of {from:?} to {to:?} has {} bytes, and no peer takes it: {}", body.len(), String::from_utf8_lossy(&body[..300]));
+        let msg = serde_json::from_slice::<PeerEnvelope>(&body).unwrap_or_else(|e| panic!("a message of {from:?} to {to:?} does not read: {e}")).msg;
+        self.longest = self.longest.max(body.len());
         if self.below(100) < self.lost {
             return;
         }
         for _ in 0..1 + u64::from(self.below(100) < self.twice) {
-            let when = self.now + 1 + self.weather.slowness(to) + self.below(self.delay.unwrap_or(20 + 4 * self.lost));
+            let reaches = self.now + 1 + self.weather.slowness(to) + self.below(self.delay.unwrap_or(20 + 4 * self.lost));
+            let when = self.weather.read(to, reaches, body.len());
             self.at(when, Event::Packet { from, to, msg: msg.clone() });
         }
     }
@@ -408,8 +432,15 @@ impl Sim {
                     to.iter().for_each(|q| self.send(p, *q, ahead.clone()));
                 }
                 let other = self.sign_twice.as_ref().and_then(|k| second_statement(k, &msg));
+                if self.lost == 0 && other.is_some() {
+                    self.signed_two.extend(self.sign_twice.as_ref().map(address));
+                }
                 other.into_iter().for_each(|m| to.iter().step_by(2).for_each(|q| self.send(p, *q, m.clone())));
                 let rival = self.doubles.clone().and_then(|k| self.rival(p, &k, &msg));
+                if self.lost == 0 && matches!(target, BroadcastTarget::AllCommittee) {
+                    let key = if rival.is_some() { self.doubles.as_ref() } else { None };
+                    self.signed_two.extend(key.map(address));
+                }
                 to.iter().for_each(|q| self.send(p, *q, msg.clone()));
                 rival.into_iter().for_each(|m| to.iter().for_each(|q| self.send(p, *q, m.clone())));
                 if self.seals.told(p, &msg) {
@@ -501,7 +532,10 @@ impl Sim {
                         if let (PeerId::Committee(m), Some(Some(_))) = (to, self.nodes.get(&to)) {
                             self.hears(m, &msg);
                         }
-                        self.feed(to, NodeIn::Net { from, msg });
+                        self.hands.get_mut(&to).into_iter().for_each(|h| h.hears(&msg));
+                        if self.wrong.get(&to).is_none_or(|w| w.reads(&msg)) {
+                            self.feed(to, NodeIn::Net { from, msg });
+                        }
                     }
                     Event::Give(p, input) => self.feed(p, input),
                     Event::Down(p, torn, ms) => self.falls(p, torn, ms),

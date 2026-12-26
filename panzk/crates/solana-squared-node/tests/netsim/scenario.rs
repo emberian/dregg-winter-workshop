@@ -20,15 +20,19 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::time::Instant;
 
+use ed25519_dalek::SigningKey;
+use panzk_zkvm::solana_squared::blind_seq::BlindBatch;
+use panzk_zkvm::solana_squared::flow_curve::{FLOW_RANK, FlowBatchAggregate, FlowBatchShare, FlowSeatSecret};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use solana_squared_node::core::MAY_HAVE_RUN;
 use solana_squared_node::l1::L1VaultSnapshot;
 use solana_squared_node::wal::Wal;
-use solana_squared_node::wire::PeerId;
+use solana_squared_node::slots::{Given, encode_opens};
+use solana_squared_node::wire::{PeerId, WireMsg, decode_blind_batch};
 
 /// Milliseconds between two looks at the network.
-const TICK: u64 = 50;
+pub const TICK: u64 = 50;
 
 pub struct Rng(pub u64);
 
@@ -62,6 +66,8 @@ pub enum Kind {
     Four,
     /// With seven, of whom two may.
     Seven,
+    /// With seven, who hand over after six batches: what two of them give after that has no proof, and the others find it out by what opens.
+    SevenHandOver,
     /// With four, who hand over after three batches and then after every four.
     HandsOver,
     /// With four, and an operator who settles little for nothing.
@@ -76,9 +82,14 @@ impl Kind {
     pub fn members(self) -> u32 {
         match self {
             Kind::Four | Kind::HandsOver | Kind::Purse => 4,
-            Kind::Seven => 7,
+            Kind::Seven | Kind::SevenHandOver => 7,
             Kind::Producers | Kind::Seats => self.stakes().len() as u32,
         }
+    }
+
+    /// How many members may fail in any way with the network going on: one of four, two of seven. Among stakers it is by their stake.
+    pub fn bears(self) -> u32 {
+        (self.members() - 1) / 3
     }
 
     /// Slots of the vault's lease, which is its window too. Of two kinds it is shorter than some are away, so that a prover settles what a sequencer does not; of the others longer.
@@ -126,8 +137,15 @@ pub enum Step {
     Blind(u64),
     /// A payment in an envelope under a ticket that opens once.
     Envelope(u64),
-    /// An order of the flow curve from private notes, which is in no batch but by a sum of two or more.
-    Order { user: u64, sell: bool },
+    /// An order of the flow curve from private notes, which is in no batch but by a sum of two or more. It is good for `lasts` of the ledger's slots; 0: for longer than any scenario.
+    Order {
+        user: u64,
+        sell: bool,
+        #[serde(default)]
+        lasts: u64,
+    },
+    /// So many people offer a private order in the same instant, half of them to buy and half to sell.
+    Rush(u64),
     Deposit { user: u64, lamports: u64 },
     /// All of these at once, `after` milliseconds from now, for `ms`.
     Down { who: Vec<PeerId>, torn: bool, after: u64, ms: u64 },
@@ -148,24 +166,132 @@ pub enum Step {
     L1 { lost: u64, unanswered: u64, late: u64, slots: u64 },
     /// A node sees L1 as it was so many slots ago.
     Behind { who: PeerId, slots: u64 },
+    /// None of these gives anything that opens a locked batch, for `ms`: more of them than the network bears stop it at that batch, and nothing of the number after it is locked until they give.
+    Keeps { who: Vec<PeerId>, ms: u64 },
+    /// From now on a node takes a millisecond for so many bytes of what it is sent, one message after another: it checks what it reads, and has one queue. 0: no time at all.
+    Reads(u64),
+}
+
+/// What a node does that is not the protocol's, for as long as a scenario lasts. Its node is an honest one, and what that sends is bent or lost on its way out.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub enum Wrong {
+    /// A member votes, and gives nothing after that: nothing that opens a locked batch, and no signature of a header.
+    Silent,
+    /// A member gives nothing that opens a locked batch, and all else as it should.
+    Withholds,
+    /// A member gives a share of another sum and other keys than its own, and signs that it does.
+    Bends,
+    /// A maker whose proposals reach all members but one, another one each time.
+    ShowsSome,
+    /// A sequencer that shows the members a quorum's prevotes, or the lock of the batch before, as the lock of the batch that it proposes, to read what is sealed in it before it is locked.
+    AsksEarly,
+    /// A producer that takes nobody's orders and actions but those that are sent to it alone, so that they are in none of its blocks.
+    LeavesOut,
+    /// A producer that asks for votes for each of its blocks in a round far ahead as well.
+    Jumps,
+    /// A producer that signs another block for each slot it wins.
+    TwoBlocks,
+    /// A staker that signs another statement for each number it signs, and sends that one to half of the others.
+    TwoStatements,
+}
+
+/// What somebody has who gives something else than its node does: the member's key, its share of the flow key, and the batches whose lock it was shown.
+pub struct Hands {
+    pub key: SigningKey,
+    pub flow: Option<Box<FlowSeatSecret>>,
+    pub shown: BTreeMap<u64, BlindBatch>,
+}
+
+impl Hands {
+    pub fn new(key: SigningKey, flow: Option<Vec<u8>>) -> Self {
+        Hands { key, flow: flow.map(|b| Box::new(FlowSeatSecret::from_bytes(&b).unwrap())), shown: BTreeMap::new() }
+    }
+
+    /// Something is sent to it.
+    pub fn hears(&mut self, msg: &WireMsg) {
+        if let WireMsg::RequestTicketRelease { batch_wire_hex, .. } = msg {
+            let b = decode_blind_batch(&hex::decode(batch_wire_hex).unwrap()).unwrap();
+            self.shown.insert(b.lane.seq, b);
+        }
+    }
+
+    /// The answer to a lock with another share and other keys in it. Its signatures are the member's, so whoever gets it cannot tell by those.
+    fn bends(&self, msg: WireMsg) -> WireMsg {
+        let WireMsg::TicketReleaseReply { member, seq, round, release_wire_hex, slot_key_hex, flow_share_hex, flow_proof_hex, tickets_hex, seal_vote_hex, .. } = msg else { unreachable!() };
+        // The byte in the middle is another: what it is of is as long as before.
+        let bent = |h: String| {
+            let mut b = hex::decode(&h).unwrap();
+            let at = b.len() / 2;
+            b.get_mut(at).into_iter().for_each(|x| *x ^= 4);
+            b
+        };
+        let share = flow_share_hex.map(|h| {
+            let was = FlowBatchShare::from_bytes(&hex::decode(&h).unwrap()).unwrap();
+            // Its own signed share, of a sum that nobody asked for.
+            let mut sum = FlowBatchAggregate { venue_id: was.venue_id, order_count: 2, u_sum: [was.d_share; FLOW_RANK], w_sum: was.d_share };
+            sum.u_sum[0][0] = [1, 1];
+            self.flow.as_ref().expect("a member with a share").partial_decrypt(&sum, seq).unwrap().to_bytes()
+        });
+        let (release, slots, tickets) = (release_wire_hex.map(bent), slot_key_hex.map(bent), tickets_hex.map(bent));
+        let given = Given::sign(&self.key, &self.shown[&seq], member, release, slots, encode_opens(share.as_deref(), tickets.as_deref()));
+        WireMsg::TicketReleaseReply {
+            member, seq, round, flow_proof_hex, seal_vote_hex, signature_hex: Some(hex::encode(given.signature)), release_wire_hex: given.release.map(hex::encode), slot_key_hex: given.slot_keys.map(hex::encode),
+            flow_share_hex: share.map(hex::encode), tickets_hex: tickets.map(hex::encode),
+        }
+    }
+}
+
+impl Wrong {
+    /// What a message of somebody who is so becomes on its way to `to`, in a network of `members`. `None`: it is never sent.
+    pub fn sends(self, by: Option<&Hands>, to: PeerId, members: u32, msg: WireMsg) -> Option<WireMsg> {
+        use WireMsg::{HeaderSignatureReply, ProposeBlind, ProposeBlock, TicketReleaseReply};
+        match (self, msg) {
+            (Wrong::Silent, TicketReleaseReply { .. } | HeaderSignatureReply { .. }) | (Wrong::Withholds, TicketReleaseReply { .. }) => None,
+            (Wrong::Bends, m @ TicketReleaseReply { .. }) => Some(by.expect("whose hands").bends(m)),
+            (Wrong::ShowsSome, m @ (ProposeBlind { .. } | ProposeBlock { .. })) => {
+                // By what it begins with, which is its number and its round: every member is left out of some.
+                let said = serde_json::to_vec(&m).unwrap();
+                let out = u32::from(blake3::hash(&said[..said.len().min(160)]).as_bytes()[0]) % members;
+                Some(m).filter(|_| to != PeerId::Committee(out))
+            }
+            (_, m) => Some(m),
+        }
+    }
+
+    /// Whether somebody who is so reads `msg` at all.
+    pub fn reads(self, msg: &WireMsg) -> bool {
+        self != Wrong::LeavesOut || !matches!(msg, WireMsg::GossipAction { .. })
+    }
 }
 
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 pub struct Scenario {
     pub seed: u64,
     pub kind: Kind,
-    /// How many members cheat.
+    /// How many members cheat: the last ones.
     pub corrupt: u32,
+    /// Who else does not follow the protocol, and how.
+    #[serde(default)]
+    pub wrong: Vec<(PeerId, Wrong)>,
     /// By how many thousandths each node's clock is fast.
     pub drift: Vec<(PeerId, i64)>,
     /// How long it goes on, before the network is left alone.
     pub storm: u64,
     pub steps: Vec<(u64, Step)>,
+    /// (Kept scenarios alone: none is drawn so.) When the storm is over more members than the network bears are gone for good. No batch comes any more, the vault is frozen when its time is over, and everybody leaves by their own keys.
+    #[serde(default)]
+    pub ends: bool,
 }
 
 impl fmt::Display for Scenario {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         writeln!(f, "seed {}: {:?}, {} cheat, {} ms, {} steps", self.seed, self.kind, self.corrupt, self.storm, self.steps.len())?;
+        if self.ends {
+            writeln!(f, "  then the committee is gone for good, and everybody leaves")?;
+        }
+        if !self.wrong.is_empty() {
+            writeln!(f, "  not as the protocol says: {:?}", self.wrong)?;
+        }
         let fast: Vec<_> = self.drift.iter().filter(|d| d.1 != 0).map(|(p, d)| format!("{p:?} {d:+}")).collect();
         if !fast.is_empty() {
             writeln!(f, "  clocks, in thousandths: {}", fast.join(", "))?;
@@ -200,7 +326,8 @@ impl Scenario {
             (Family::Producers, 0..14) => Kind::Producers,
             (Family::Producers, _) => Kind::Seats,
             (_, 0..9) => Kind::Four,
-            (_, 9..11) => Kind::Seven,
+            (_, 9) => Kind::Seven,
+            (_, 10) => Kind::SevenHandOver,
             (_, 11..16) => Kind::HandsOver,
             _ => Kind::Purse,
         };
@@ -212,6 +339,7 @@ impl Scenario {
         };
         let most = r.one(&[0, 1, 20, 200]);
         let drift = all.iter().map(|p| (*p, r.below(2 * most + 1) as i64 - most as i64)).collect();
+        let wrong = Self::wrong(&mut of("who does not follow the protocol"), kind, corrupt);
         // Now and then somebody is away for more batches than anybody keeps with their proofs.
         let far = matches!(kind, Kind::Four | Kind::Producers) && r.below(24) == 0;
         let storm = if far { 200_000 } else if r.below(10) == 0 { r.between(60_000, 110_000) } else { r.between(12_000, 40_000) };
@@ -257,9 +385,19 @@ impl Scenario {
         let mut at = often(r, 16);
         at.sort_unstable();
         // One and then the other side, so that most of them meet somebody.
+        // Some are good for less than a storm takes: one that waits alone expires, and its note is its owner's as before.
+        let life = &mut of("how long an order is good");
         for (n, at) in at.into_iter().enumerate() {
-            steps.push((at, Step::Order { user: n as u64, sell: (n % 2 == 1) != r.percent(10) }));
+            let lasts = if life.percent(25) { life.between(150, 600) } else { 0 };
+            steps.push((at, Step::Order { user: n as u64, sell: (n % 2 == 1) != r.percent(10), lasts }));
         }
+        // Their proofs are megabytes and take seconds to make, so one storm in seven has such.
+        let r = &mut of("many orders at once");
+        if r.percent(15) {
+            steps.push((storm / 4 + r.below(storm / 2), Step::Rush(r.one(&[8, 8, 16]))));
+        }
+        let r = &mut of("reading");
+        steps.push((0, Step::Reads(r.one(&[0, 0, 4_000, 10_000, 40_000]))));
         let r = &mut of("deposits");
         for at in often(r, 12) {
             steps.push((at, Step::Deposit { user: user(r), lamports: r.one(&[1, 1_000, 1_000_000_000]) }));
@@ -327,6 +465,13 @@ impl Scenario {
             let (delay, drop, double) = r.one(&level);
             steps.push((at, Step::Net { delay, drop, double }));
         }
+        // One more than the network bears.
+        let r = &mut of("members that keep what opens a batch");
+        for at in often(r, 3) {
+            let first = r.below(u64::from(kind.members())) as u32;
+            let who = (0..=kind.bears()).map(|i| PeerId::Committee((first + i) % kind.members())).collect();
+            steps.push((at, Step::Keeps { who, ms: r.between(1_500, 12_000) }));
+        }
         let r = &mut of("L1");
         for at in often(r, 5) {
             let (lost, unanswered, late, slots) = r.one(&[(0, 0, 0, 1), (30, 0, 0, 1), (0, 50, 0, 1), (10, 20, 50, 30), (60, 0, 20, 8)]);
@@ -337,7 +482,35 @@ impl Scenario {
             steps.push((at, Step::Behind { who: r.one(&all), slots: r.one(&[0, 1, 3, 10, 40]) }));
         }
         steps.sort_by_key(|s| s.0);
-        Scenario { seed, kind, corrupt, drift, storm, steps }
+        Scenario { seed, kind, corrupt, wrong, drift, storm, steps, ends: false }
+    }
+
+    /// No more of them than the network bears with those that cheat: one member of four and two of seven, and among stakers less than a third of the stake.
+    fn wrong(r: &mut Rng, kind: Kind, corrupt: u32) -> Vec<(PeerId, Wrong)> {
+        let mut wrong = vec![];
+        if kind.family() == Family::Committee {
+            if let Some(w) = r.one(&[None, None, Some(Wrong::ShowsSome), Some(Wrong::AsksEarly)]) {
+                wrong.push((PeerId::Sequencer, w));
+            }
+            for i in corrupt..kind.bears() {
+                if r.percent(30) {
+                    wrong.push((PeerId::Committee(kind.members() - 1 - i), r.one(&[Wrong::Silent, Wrong::Withholds, Wrong::Bends])));
+                }
+            }
+            return wrong;
+        }
+        let (stakes, mut held, mut taken) = (kind.stakes(), 0, BTreeSet::new());
+        for _ in 0..3 {
+            let i = r.below(stakes.len() as u64) as usize;
+            let (seat, makes) = (r.one(&[None, Some(Wrong::Silent), Some(Wrong::Withholds), Some(Wrong::Bends)]), r.one(&[None, Some(Wrong::Jumps), Some(Wrong::TwoBlocks), Some(Wrong::TwoStatements), Some(Wrong::ShowsSome), Some(Wrong::LeavesOut)]));
+            if r.percent(60) || 3 * (held + stakes[i]) >= stakes.iter().sum::<u64>() || !taken.insert(i) {
+                continue;
+            }
+            held += stakes[i];
+            wrong.extend(seat.map(|w| (PeerId::Committee(i as u32), w)));
+            wrong.extend(makes.map(|w| (PeerId::Producer(i as u32), w)));
+        }
+        wrong
     }
 }
 
@@ -362,6 +535,8 @@ pub struct Weather {
     unanswered: u64,
     late: u64,
     slots: u64,
+    /// Who gives nothing that opens a locked batch, and until when.
+    keeps: Vec<(BTreeSet<PeerId>, u64)>,
     /// How many slots ago a node sees L1, and L1 as it was in the last slots.
     behind: BTreeMap<PeerId, usize>,
     views: VecDeque<L1VaultSnapshot>,
@@ -369,6 +544,9 @@ pub struct Weather {
     pub drift: Option<BTreeMap<PeerId, i64>>,
     /// When each node last started.
     pub born: BTreeMap<PeerId, u64>,
+    /// Bytes that a node reads in a millisecond (0: any number), and until when each is at what it was sent before.
+    reads: u64,
+    busy: BTreeMap<PeerId, u64>,
 }
 
 /// What becomes of one transaction.
@@ -388,6 +566,8 @@ impl Weather {
             Step::Slow { who, by, ms } => self.slow.push((who.iter().copied().collect(), *by, self.now + ms)),
             Step::L1 { lost, unanswered, late, slots } => (self.lost, self.unanswered, self.late, self.slots) = (*lost, *unanswered, *late, *slots),
             Step::Behind { who, slots } => drop(self.behind.insert(*who, *slots as usize)),
+            Step::Keeps { who, ms } => self.keeps.push((who.iter().copied().collect(), self.now + ms)),
+            Step::Reads(bytes) => self.reads = *bytes,
             _ => return false,
         }
         true
@@ -396,6 +576,27 @@ impl Weather {
     /// How much later than it would `p` gets what is sent to it now.
     pub fn slowness(&self, p: PeerId) -> u64 {
         self.slow.iter().filter(|s| s.2 > self.now && s.0.contains(&p)).map(|s| s.1).max().unwrap_or(0)
+    }
+
+    /// When `to` has read a message of `bytes` that reaches it at `at`: after all that it was sent before. A node that starts again reads nothing of before ([`Weather::starts`]).
+    pub fn read(&mut self, to: PeerId, at: u64, bytes: usize) -> u64 {
+        if self.reads == 0 {
+            return at;
+        }
+        let done = at.max(self.busy.get(&to).copied().unwrap_or(0)) + bytes as u64 / self.reads;
+        self.busy.insert(to, done);
+        done
+    }
+
+    /// Node `p` starts at `now`.
+    pub fn starts(&mut self, p: PeerId, now: u64) {
+        self.born.insert(p, now);
+        self.busy.remove(&p);
+    }
+
+    /// The longest that somebody takes for a message of `bytes`.
+    pub fn takes_for(&self, bytes: usize) -> u64 {
+        if self.reads == 0 { 0 } else { bytes as u64 / self.reads }
     }
 
     /// Whoever is slower than `most` is not any more: the network does not say that it goes on with such.
@@ -412,8 +613,18 @@ impl Weather {
     pub fn clears(&mut self) {
         self.slow.retain(|s| s.2 >= ALWAYS);
         self.walls.clear();
+        self.keeps.clear();
+        // Batches with private orders are megabytes, and are sent again before a node that takes four in a second has read the first: such a network need not go on (`docs/guide/consensus.md`, a block
+        // reaches everybody within four slots).
+        self.reads = 0;
+        self.busy.clear();
         self.behind.clear();
         (self.lost, self.unanswered, self.late) = (0, 0, 0);
+    }
+
+    /// Whether `p` keeps what opens a locked batch to itself now.
+    pub fn keeps(&self, p: PeerId) -> bool {
+        self.keeps.iter().any(|k| k.1 > self.now && k.0.contains(&p))
     }
 
     pub fn parts(&self, from: PeerId, to: PeerId) -> bool {
@@ -680,15 +891,20 @@ pub fn drive<W: World>(family: Family, all: Vec<Scenario>) -> Told {
     sum
 }
 
-/// What failed once, as it was or with the steps that it did not need left out: `kept.tsv` has for each the commit that it failed at, why, and the scenario.
-pub fn kept(family: Family) -> Vec<Scenario> {
+/// The scenarios of a list: each line has the commit that it failed at, why, and the scenario.
+fn listed(lines: &str, family: Family) -> Vec<Scenario> {
     let of = |l: &str| {
         let f: Vec<&str> = l.split('\t').collect();
         assert_eq!(f.len(), 3, "a commit, why, and a scenario: {l}");
-        serde_json::from_str::<Scenario>(f[2]).unwrap()
+        serde_json::from_str::<Scenario>(f[2]).unwrap_or_else(|e| panic!("{e}: {l}"))
     };
-    let all = include_str!("kept.tsv").lines().filter(|l| !l.is_empty() && !l.starts_with('#')).map(of);
+    let all = lines.lines().filter(|l| !l.is_empty() && !l.starts_with('#')).map(of);
     all.filter(|s| s.kind.family() == family).collect()
+}
+
+/// What failed once, as it was or with the steps that it did not need left out (`kept.tsv`).
+pub fn kept(family: Family) -> Vec<Scenario> {
+    listed(include_str!("kept.tsv"), family)
 }
 
 /// `n` scenarios that are other ones whenever the code is another: their seeds are drawn from the bytes of this very program.
@@ -730,7 +946,7 @@ fn every_kind_of_step_is_drawn() {
             }
         };
     }
-    coverage!(Pay, Stale, Again, Trade, Blind, Envelope, Order, Deposit, Down, Wall, Slow, Net, L1, Behind; Gone, Dies, Rival);
+    coverage!(Pay, Stale, Again, Trade, Blind, Envelope, Order, Rush, Deposit, Down, Wall, Slow, Net, L1, Behind, Keeps, Reads; Gone, Dies, Rival);
 
     for family in [Family::Committee, Family::Producers] {
         let all: Vec<Scenario> = (0..2_000).map(|n| Scenario::draw(n, family)).collect();

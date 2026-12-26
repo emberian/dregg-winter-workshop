@@ -169,6 +169,8 @@ struct Audit {
     sealed: Vec<(u32, u64)>,
     shares: Vec<(u32, u64)>,
     tickets: Vec<(u32, u64)>,
+    /// Who gave what opens a batch before the sequencer had shown anybody a lock of it.
+    early: BTreeSet<(u32, u64)>,
     /// The public parts that the sequencer proposed batches with.
     words: Vec<String>,
     /// The public parts of the batches that the members were asked to sign.
@@ -201,6 +203,9 @@ impl Audit {
                 self.releases.extend(release_wire_hex.iter().map(|r| (*member, *seq, decode_ticket_release(&raw(r)).unwrap())));
                 // What a member gives of a locked batch's sum and envelopes, and its signature of the batch's inputs with it. It is asked again until it has answered, so each may be here more than once.
                 self.sealed.extend(seal_vote_hex.iter().map(|_| (*member, *seq)));
+                if (flow_share_hex.is_some() || tickets_hex.is_some()) && self.locks.iter().all(|l| l.0.lane.seq != *seq) {
+                    self.early.insert((*member, *seq));
+                }
                 self.shares.extend(flow_share_hex.iter().map(|_| (*member, *seq)));
                 self.tickets.extend(tickets_hex.iter().map(|_| (*member, *seq)));
             }
@@ -365,6 +370,11 @@ struct Sim {
     leaves: BTreeSet<PeerId>,
     /// What a scenario does to the network.
     weather: Weather,
+    /// Who does not follow the protocol, and how, beside those that cheat.
+    wrong: BTreeMap<PeerId, scenario::Wrong>,
+    hands: BTreeMap<PeerId, scenario::Hands>,
+    /// The batch that such a sequencer proposed last, and its public part.
+    shows: Option<(String, Option<String>)>,
     /// Lamports a million bits, where the sequencer shares fees among outside provers.
     shares_fees: Option<u64>,
     /// What nodes said of proofs, as their tills would write it down.
@@ -442,6 +452,9 @@ impl Sim {
             parts: BTreeMap::new(),
             leaves: BTreeSet::new(),
             weather: Weather::default(),
+            wrong: BTreeMap::new(),
+            hands: BTreeMap::new(),
+            shows: None,
             shares_fees: None,
             proofs: vec![],
         };
@@ -470,7 +483,7 @@ impl Sim {
         assert_eq!(node.peer_id, p);
         node.check_beside();
         self.nodes.insert(p, Some(node));
-        self.weather.born.insert(p, self.now);
+        self.weather.starts(p, self.now);
         // A daemon looks at L1 when it starts.
         let l1 = self.seen(p);
         self.feed(p, NodeIn::L1Observed(l1));
@@ -502,12 +515,25 @@ impl Sim {
         if let WireMsg::StatePart { part, .. } = &msg {
             self.parts.entry(to).or_default().push(*part);
         }
+        // The auditor reads what the node signed, and the others get what its owner makes of that.
         self.audit.see(&self.com, from, &msg);
+        if self.weather.keeps(from) && matches!(msg, WireMsg::TicketReleaseReply { .. }) {
+            return;
+        }
+        self.asks_early(from, to, &msg);
+        let msg = match self.wrong.get(&from).copied() {
+            Some(w) => match w.sends(self.hands.get(&from), to, self.com.roster.committee_size, msg) {
+                Some(m) => m,
+                None => return,
+            },
+            None => msg,
+        };
         if self.cuts.iter().any(|c| c(from, to, &msg)) || self.weather.parts(from, to) || self.rng.percent(self.faults.drop) {
             return;
         }
         for _ in 0..1 + u64::from(self.rng.percent(self.faults.double)) {
-            let when = self.now + 1 + self.weather.slowness(to) + self.rng.below(self.faults.delay);
+            let reaches = self.now + 1 + self.weather.slowness(to) + self.rng.below(self.faults.delay);
+            let when = self.weather.read(to, reaches, body.len());
             self.at(when, Event::Packet { from, to, msg: msg.clone() });
         }
     }
@@ -542,6 +568,27 @@ impl Sim {
             assert!(covered, "the desk promised more than its bond is good for");
         }
         self.carry(p, effects);
+    }
+
+    /// A sequencer that wants to read what is sealed before the batch is locked: it shows each member what it has, the quorum's prevotes or the lock of the batch before, as the lock of the batch that
+    /// it proposes. The auditor hears nothing of it: these are no locks.
+    fn asks_early(&mut self, from: PeerId, to: PeerId, msg: &WireMsg) {
+        if self.wrong.get(&from) != Some(&scenario::Wrong::AsksEarly) || !matches!(to, PeerId::Committee(_)) {
+            return;
+        }
+        let batch = |b: &BlindBatch| hex::encode(encode_blind_batch(b));
+        let ask = match msg {
+            WireMsg::ProposeBlind { batch_wire_hex, public_hex, .. } => {
+                self.shows = Some((batch_wire_hex.clone(), public_hex.clone()));
+                self.audit.locks.last().map(|l| hex::encode(encode_blind_cert(&l.1).unwrap()))
+            }
+            WireMsg::PolkaReached { polka_cert_hex } => Some(polka_cert_hex.clone()),
+            _ => None,
+        };
+        let Some(((batch_wire_hex, public_hex), lock_cert_hex)) = self.shows.clone().zip(ask) else { return };
+        debug_assert!(self.audit.proposals.values().any(|b| batch(b) == batch_wire_hex));
+        let when = self.now + 1 + self.rng.below(self.faults.delay);
+        self.at(when, Event::Packet { from, to, msg: WireMsg::RequestTicketRelease { batch_wire_hex, lock_cert_hex, public_hex } });
     }
 
     fn moment(e: &NodeEffect) -> Option<Moment> {
@@ -693,6 +740,7 @@ impl Sim {
                                 self.cheat(i, &msg);
                             }
                         }
+                        self.hands.get_mut(&to).into_iter().for_each(|h| h.hears(&msg));
                         self.feed(to, NodeIn::Net { from, msg });
                     }
                     Event::Proved { by, output } => self.feed(by, NodeIn::ProverCompleted(output)),

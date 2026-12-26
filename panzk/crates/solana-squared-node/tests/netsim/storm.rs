@@ -9,10 +9,12 @@ use panzk_zkvm::solana_squared::NATIVE;
 use panzk_zkvm::solana_squared::flow_curve::FlowSide;
 use panzk_zkvm::solana_squared::shielded_amm::{Owned, note_asset};
 use solana_squared_node::book::{PublicPart, intent_of};
+use dsig_solana_wire::wind_out;
+use panzk_zkvm::solana_squared::step::l1_claims::escape_message;
 use solana_squared_node::core::MAY_HAVE_RUN;
 use solana_squared_node::wire::ShieldedRecordWire;
 
-use super::scenario::{self, Came, Family, Kind, MOST, Receipts, Scenario, Sealed, Step, Told, UNIT, Way, World};
+use super::scenario::{self, Came, Family, Kind, MOST, Receipts, Scenario, Sealed, Step, Told, UNIT, Way, World, Hands, Wrong};
 use super::trader::{Trader, asks_ticket};
 use super::*;
 
@@ -45,9 +47,10 @@ impl Sim {
         self.nodes.get(&p).is_some_and(Option::is_some)
     }
 
-    /// Whether those are up, and reach each other, without whom no batch is made and settled: the sequencer, a quorum and a prover.
+    /// Whether those are up, and reach each other, without whom no batch is made and settled: the sequencer, a quorum and a prover. A member that does not follow the protocol is as good as
+    /// down for that: the network goes on with as many of them as it bears, and with one more that is away it need not.
     pub(super) fn could_go_on(&self) -> bool {
-        let meets = |p: &PeerId| self.is_up(*p) && !self.weather.parts(*p, SEQ) && !self.weather.parts(SEQ, *p);
+        let meets = |p: &PeerId| self.is_up(*p) && !self.wrong.contains_key(p) && !self.weather.keeps(*p) && !self.weather.parts(*p, SEQ) && !self.weather.parts(SEQ, *p);
         let there = |of: fn(&PeerId) -> bool| self.nodes.keys().filter(|p| of(p) && meets(p)).count();
         // Who was away when one committee handed over to the next may have no vote in it for a while.
         let need = if self.c.manifest.first_epoch_seqs.is_some() { self.c.manifest.members.len() } else { self.com.roster.quorum as usize };
@@ -89,10 +92,12 @@ struct Blind {
     asked: Asked,
 }
 
-/// People with private notes, and how often one looks at what became of its order.
+/// People with private notes where no step asks for more of them, and how often one looks at what became of its order.
 const PEOPLE: usize = 4;
 const LOOKS: u64 = 500;
-/// Slots that an order of theirs is good for: longer than any scenario takes to come to it.
+/// What somebody hears who sends an order again that was in a sum.
+const SUMMED: &str = "in a sum that was opened";
+/// Slots that an order of theirs is good for that says no time: longer than any scenario takes to come to it.
 const LASTS: u64 = 3_000;
 
 /// Somebody with private notes, who has one order out at a time, and the first request for a note of the faucet's.
@@ -108,11 +113,15 @@ struct Offer {
     intent: [u8; 32],
     note: Owned,
     nullifiers: [[u8; 32]; 2],
+    sell: bool,
     asked: Asked,
-    /// How long it has waited beside another while nothing was in the way of a batch, and how long it is neither in the window nor paid.
+    /// How long it has waited beside another while nothing was in the way of a batch.
     waited: u64,
-    gone: u64,
+    /// The last of the ledger's slots that it is good in.
+    until: u64,
     over: bool,
+    /// It ran out with nothing done, and its note is to be its owner's as before.
+    expired: bool,
 }
 
 /// What a user is at that takes several steps.
@@ -132,8 +141,8 @@ struct Storm {
     trades: Vec<(usize, Asked)>,
     doing: Vec<(usize, Doing, Asked)>,
     people: Vec<Person>,
-    /// Who wants to offer something as soon as it can, and which side.
-    wants: Vec<(usize, bool)>,
+    /// Who wants to offer something as soon as it can: which side, and for how many slots.
+    wants: Vec<(usize, bool, u64)>,
     offers: Vec<Offer>,
     /// The records of notes that everybody has read, in the life of the sequencer that they are of.
     read: (u64, usize),
@@ -142,14 +151,17 @@ struct Storm {
     /// The slowest that somebody was, and what bad weather adds to every bound: transactions that L1 never has and messages that are lost are sent again after some rounds.
     slowest: u64,
     rough: u64,
-    /// When something was last in the way of the members' opening what they sealed.
+    /// When something was last in the way of a batch or of its settlement, and whether the vault's window has run out.
     trouble: u64,
-    /// How many alerts were read.
-    alerts: usize,
+    over: bool,
     /// The provers that were up, and what each node last said of L1, in which life.
     provers: BTreeSet<PeerId>,
     views: BTreeMap<PeerId, (u64, u64, u64)>,
     given: BTreeMap<usize, u64>,
+    /// Each deposit's number in L1's queue, whose it is and its lamports.
+    queued: Vec<(u64, usize, u64)>,
+    /// How long each request for a ticket has waited while nothing was in the way of a batch.
+    tickets: BTreeMap<u64, u64>,
     told: Told,
     receipts: Receipts,
     /// Since when nothing is in anybody's way, and how many batches L1 had then.
@@ -164,12 +176,13 @@ struct Storm {
 
 /// A cluster of each kind.
 #[derive(Default)]
-struct Made([OnceLock<Arc<Cluster>>; 4]);
+struct Made([OnceLock<Arc<Cluster>>; 5]);
 
 impl Made {
     fn of(&self, kind: Kind) -> Arc<Cluster> {
         let (n, of, first, most) = match kind {
             Kind::Seven => (1, (7, 2), None, 96),
+            Kind::SevenHandOver => (4, (7, 2), Some(6), 90),
             Kind::HandsOver => (2, (4, 1), Some(3), 4),
             Kind::Purse => (3, (4, 1), None, 192),
             _ => (0, (4, 1), None, 192),
@@ -344,7 +357,12 @@ impl Storm {
         }
         // Whoever will want to offer something has notes for it from the start.
         if self.s.now >= LOOKS && self.people.iter().all(|p| p.funded.is_none()) && self.s.sequencer().is_some_and(|q| q.head().is_some_and(|h| h.seq > 0)) {
-            let who: BTreeSet<usize> = self.of.steps.iter().filter_map(|t| if let Step::Order { user, .. } = &t.1 { Some(*user as usize % PEOPLE) } else { None }).collect();
+            let who = |t: &(u64, Step)| match &t.1 {
+                Step::Order { user, .. } => *user as usize % PEOPLE..*user as usize % PEOPLE + 1,
+                Step::Rush(n) => 0..*n as usize,
+                _ => 0..0,
+            };
+            let who: BTreeSet<usize> = self.of.steps.iter().flat_map(who).collect();
             who.into_iter().for_each(|i| self.fund(i));
         }
         if self.wants.is_empty() && self.offers.iter().all(|o| o.over) {
@@ -376,7 +394,9 @@ impl Storm {
     }
 
     /// What became of each order that is not over. A good one is in a batch that opens its sum, or its owner is told why it is in none; and that does not take for ever, however slow the members are.
+    /// Nobody is told that an order was opened and lost: it is in a locked batch that opens its sum, or it waits, or it ran out and spent nothing.
     fn follow(&mut self, spent: &BTreeSet<String>, window: &BTreeMap<String, bool>) {
+        let slot = self.s.sequencer().and_then(|q| q.head()).map_or(0, |h| h.ledger.slot);
         let mut waits = vec![];
         for i in 0..self.offers.len() {
             let (o, answer) = (&self.offers[i], self.answer(self.offers[i].asked));
@@ -386,6 +406,11 @@ impl Storm {
             let (intent, lost) = (hex::encode(o.intent), o.asked.life != self.life && !self.s.replies.contains_key(&o.asked.id));
             let end = if o.nullifiers.iter().any(|n| spent.contains(&hex::encode(n))) {
                 Some("private orders paid")
+            } else if let Some(sum) = self.opened(&o.intent).filter(|_| window.get(&intent) == Some(&true) || matches!(&answer, Some(Ok(v)) if v["waits"] == false) || matches!(&answer, Some(Err(e)) if e.contains(SUMMED))).filter(|sum| !self.offers.iter().any(|x| x.sell != o.sell && sum.contains(&x.intent)) || answer.as_ref().is_some_and(Result::is_ok)) {
+                // What people read is certified, and that comes after the opening. Until then the order waits.
+                // Every buyer here takes a higher price than any seller asks for.
+                assert!(!self.offers.iter().any(|x| x.sell != o.sell && sum.contains(&x.intent)), "a private order was in a sum with one of the other side that takes its price, and it is not paid: its owner heard {answer:?}");
+                Some("private orders that met no price")
             } else {
                 match &answer {
                     None => None,
@@ -398,30 +423,30 @@ impl Storm {
                         self.count("private orders sent again");
                         None
                     }
-                    Some(Err(e)) if e.contains("in a sum that was opened") => Some("private orders shut, and their owners were told"),
+                    // Whoever lost the answer and sent it again hears so, and that it is paid is certified a moment later.
+                    Some(Err(e)) if e.contains(SUMMED) && self.opened(&o.intent).is_some() => None,
+                    Some(Err(e)) if e.contains(SUMMED) => Some("private orders shut, and their owners were told"),
                     Some(Err(e)) => {
                         if std::env::var_os("CHAOS_LOG").is_some() {
                             println!("{:>7} an order is refused: {e}", self.s.now);
                         }
                         Some("private orders refused")
                     }
-                    Some(Ok(v)) if v["waits"] == false && v["why"].is_string() => Some("private orders shut, and their owners were told"),
                     Some(Ok(v)) if v["waits"] == false => Some("private orders that met no price"),
-                    Some(Ok(_)) if self.opened(&o.intent) => Some("private orders that met no price"),
-                    Some(Ok(v)) => {
-                        assert!(o.gone < 20_000, "an order left the window, it is not paid, no batch opened it, and nobody told its owner: it heard {v}");
-                        self.offers[i].gone += LOOKS;
-                        continue;
-                    }
+                    // No batch of a later slot takes it.
+                    Some(Ok(_)) if slot > o.until => Some("private orders that ran out"),
+                    // It is in a batch that is locked, and that opens when enough members give.
+                    Some(Ok(_)) => None,
                 }
             };
             match end {
                 Some(name) => {
                     let o = &mut self.offers[i];
-                    o.over = true;
-                    // Nobody is told so of whose order a quorum could have opened: that takes 30 seconds at the most, and the batch some more.
-                    let peace = self.s.now - self.trouble;
-                    assert!(!name.contains("shut") || peace < 40_000 + 10 * self.slowest, "an order was sealed and never opened, and nothing was in the way of it for {peace} ms");
+                    (o.over, o.expired) = (true, name == "private orders that ran out");
+                    if std::env::var_os("CHAOS_LOG").is_some() {
+                        println!("{:>7} {name}: {} of person {}, and its owner heard {answer:?}", self.s.now, if o.sell { "to sell" } else { "to buy" }, o.who);
+                    }
+                    assert!(!name.contains("shut"), "a private order was opened, and no batch has it: its owner heard {answer:?}");
                     if name == "private orders paid" {
                         let used = o.note.note.commitment();
                         self.people[o.who].of.notes.retain(|n| n.note.commitment() != used);
@@ -442,11 +467,12 @@ impl Storm {
         }
     }
 
-    /// Whether a batch opened a sum that `intent` is in.
-    fn opened(&self, intent: &[u8; 32]) -> bool {
-        self.s.audit.publics.values().any(|p| {
+    /// The orders of the sum that `intent` is in, if a batch opened one.
+    fn opened(&self, intent: &[u8; 32]) -> Option<BTreeSet<[u8; 32]>> {
+        self.s.audit.publics.values().find_map(|p| {
             let p = PublicPart::from_bytes(&hex::decode(p).unwrap()).unwrap();
-            !p.flow_shares_hex.is_empty() && p.flow_items.iter().any(|i| intent_of(&p.items[*i as usize].action) == Some(*intent))
+            let of: BTreeSet<_> = p.flow_items.iter().filter_map(|i| intent_of(&p.items[*i as usize].action)).collect();
+            (!p.flow_shares_hex.is_empty() && of.contains(intent)).then_some(of)
         })
     }
 
@@ -458,11 +484,12 @@ impl Storm {
 
     /// Whoever wants to offer something and has nothing out does, or asks the faucet for something first.
     fn offer(&mut self) {
-        for (who, sell) in std::mem::take(&mut self.wants) {
+        for (who, sell, lasts) in std::mem::take(&mut self.wants) {
             if self.offers.iter().any(|o| o.who == who && !o.over) {
                 self.count("private orders that nobody made: one is out");
                 continue;
             }
+            let lasts = if lasts == 0 { LASTS } else { lasts };
             // One lot at least, and a price that most of the others meet.
             let (side, gives, amount, tick) = if sell { (FlowSide::Sell, super::trader::usd(self.s.sequencer().unwrap()), 200_000_000, 50) } else { (FlowSide::Buy, NATIVE, SOL, 80) };
             let note = self.people[who].of.notes.iter().filter(|o| o.note.asset_id == note_asset(gives) && o.note.amount >= amount).max_by_key(|o| o.note.amount).copied();
@@ -470,14 +497,39 @@ impl Storm {
                 if self.people[who].funded.is_none_or(|a| !self.waits(&a)) {
                     self.fund(who);
                 }
-                self.wants.push((who, sell));
+                self.wants.push((who, sell, lasts));
                 continue;
             };
-            let (action, _, nullifiers) = self.people[who].of.offer_of(self.s.nodes[&SEQ].as_ref().unwrap(), side, &note, amount, tick, LASTS);
-            let intent = intent_of(&action).unwrap();
+            let (action, _, nullifiers) = self.people[who].of.offer_of(self.s.nodes[&SEQ].as_ref().unwrap(), side, &note, amount, tick, lasts);
+            let (intent, until) = (intent_of(&action).unwrap(), self.s.slot() + lasts);
             let asked = self.submit(action.clone());
-            self.offers.push(Offer { who, action, intent, note, nullifiers, asked, waited: 0, gone: 0, over: false });
+            self.offers.push(Offer { who, action, intent, note, nullifiers, sell, asked, waited: 0, until, over: false, expired: false });
             self.count("private orders");
+        }
+    }
+
+    /// An order that ran out with nothing done has spent nothing: its owner spends the note again. Whoever made another order of the same note since has shown as much.
+    fn ran_out(&mut self) {
+        for i in 0..self.offers.len() {
+            let (who, note, expired) = (self.offers[i].who, self.offers[i].note, self.offers[i].expired);
+            let used = move |n: &Owned| n.note.commitment() == note.note.commitment();
+            if !expired || self.offers[i + 1..].iter().any(|l| l.who == who && used(&l.note)) || !self.people[who].of.notes.iter().any(used) {
+                continue;
+            }
+            let mut ran = None;
+            for _ in 0..5 {
+                let action = self.people[who].of.renew(self.s.nodes[&SEQ].as_ref().unwrap(), &note);
+                let a = self.submit(action);
+                self.rests("with a note of an order that ran out");
+                ran = self.answer(a);
+                // One that is made for a batch that closed meanwhile is refused.
+                if matches!(ran, Some(Ok(_))) {
+                    break;
+                }
+            }
+            assert!(matches!(ran, Some(Ok(_))), "a private order ran out in no batch, and its owner cannot spend the note again: {ran:?}");
+            self.people[who].of.notes.retain(|n| !used(n));
+            self.count("notes of orders that ran out, spent again");
         }
     }
 
@@ -543,7 +595,9 @@ impl Storm {
     fn due(&self, had: u64, seq: u64) -> u64 {
         let (round, shares) = (1_500, self.s.c.manifest.shares());
         let hands = shares.epoch_of(seq + 1) - shares.epoch_of(had.min(seq));
-        (20 * round).max(30_000) + 4 * round + (seq + 1).saturating_sub(had) * (3 * round + 12 * self.slowest) + hands * 24 * round + 20 * self.slowest
+        // Whoever leaves with the next job it is given may be given that in the calm.
+        let leaves = self.of.steps.iter().filter(|t| matches!(t.1, Step::Gone(_))).count() as u64;
+        (1 + leaves) * (20 * round).max(30_000) + 4 * round + (seq + 1).saturating_sub(had) * (3 * round + 12 * self.slowest) + hands * 24 * round + 20 * self.slowest
     }
 
     /// Hold every receipt to its time.
@@ -589,7 +643,7 @@ impl Storm {
         let (mut still, mut moved, mut at) = (0, self.s.now, (0, 0));
         let (v, made) = (self.s.vault(), self.s.status("next_seq").unwrap_or(0) + 1);
         let most = made.max(v.seq) + v.deposits_total_count - v.inbox + (self.waiting() + 3 * self.doing.len() + 6 * self.offers.iter().filter(|o| !o.over).count()) as u64 + 8;
-        while still < 4 {
+        while still < 4 && !self.over {
             let (what, v) = (self.owes(), self.s.vault());
             still = if what.is_none() { still + 1 } else { 0 };
             if at != (v.seq, v.inbox) {
@@ -607,6 +661,56 @@ impl Storm {
         let had = 100 * SOL + self.given.get(&user).copied().unwrap_or(0);
         let has = u64::try_from(net(&a.port, 0)).unwrap();
         (a.nonce, had.checked_sub(has).unwrap_or_else(|| panic!("user {user} has {has} lamports and was given {had}")))
+    }
+
+    /// More members than the network bears are gone. What is certified settles, and no batch comes after that. The watchtower freezes the vault when its time is over, and then each account of the last
+    /// settled state leaves by its own key: with all that it has there to the lamport, once, and what L1's queue still has goes back to whoever sent it.
+    fn everybody_leaves(mut self) -> Told {
+        let (n, m) = (self.s.com.roster.committee_size, self.s.c.manifest.clone());
+        for p in (0..=self.of.kind.bears()).map(|i| PeerId::Committee(n - 1 - i)) {
+            self.s.leaves.insert(p);
+            self.s.down(p, false);
+        }
+        self.s.run(self.lease());
+        let v = self.s.vault();
+        self.s.run(30_000);
+        assert_eq!((self.s.vault().seq, v.frozen), (v.seq, false), "a batch without a quorum, or a vault that is frozen before its time");
+        let has = |n: &NodeCore| n.head().filter(|h| h.ledger.commitment()[..] == v.state[..]).map(|h| h.ledger.clone());
+        let last = self.s.nodes.values().flatten().find_map(has).expect("nobody has the last settled state, and nobody can leave without it");
+        self.s.l1.warp_slots(m.lease_slots + m.wind_slots + 1).unwrap();
+        self.s.run(5_000);
+        assert!(self.s.vault().frozen, "the watchtower does not freeze a vault whose committee is gone: {:?}", self.s.acts.iter().rev().take(5).collect::<Vec<_>>());
+        let (l1, vault, mut out) = (&self.s.l1, m.vault_address().unwrap(), 0);
+        for i in 0..USERS {
+            let (u, home) = (super::user(i), [0xC0 + i as u8; 32]);
+            let (pk, key) = (address(&u), key_of(&address(&u)));
+            let Some(has) = last.get(&key).map(|a| u64::try_from(net(&a.as_vk().unwrap().port, 0)).unwrap()).filter(|l| *l > 0) else { continue };
+            let leave = |to: [u8; 32], by: &SigningKey| {
+                let message = escape_message(&vault, &key, &to).to_vec();
+                l1.execute_action(&L1Action::EscapeAccount {
+                    key: dsig_solana_wire::ledger_run::bytes(&key), recipient: to, escape_data: last.escape(&key, wind_out::SIGNER).unwrap(), onetime_consent_run: None,
+                    ed25519_consent: Some(((address(by), by.sign(&message).to_bytes(), message), vec![])),
+                })
+            };
+            assert!(leave([0xBF; 32], &super::user((i + 1) % USERS)).is_err(), "somebody else's key took user {i}'s {has} lamports");
+            leave(home, &u).unwrap_or_else(|e| panic!("user {i} has {has} lamports in the last settled state and cannot leave: {e}"));
+            assert_eq!(l1.balance(&home).unwrap(), has, "user {i} left with something else than it had: {}", hex::encode(pk));
+            assert!(leave(home, &u).is_err(), "user {i} left twice");
+            out += has;
+            *self.told.entry("accounts that left a dead network").or_default() += 1;
+        }
+        for (index, user, lamports) in self.queued.iter().copied().filter(|q| q.0 >= v.inbox) {
+            // What takes less than an account's rent goes to one that is there.
+            let home = [0xE0 + user as u8; 32];
+            l1.airdrop(&home, 1_000_000).unwrap();
+            let had = l1.balance(&home).unwrap();
+            let r = l1.execute_action(&L1Action::ReclaimDeposit { index, recipient: home });
+            assert_eq!((r.as_ref().err(), l1.balance(&home).unwrap()), (None, had + lamports), "a deposit of user {user} that no batch took does not go back");
+            *self.told.entry("deposits that went back").or_default() += 1;
+        }
+        assert_eq!(l1.observe_vault().unwrap().escaped, out);
+        self.signed();
+        self.told
     }
 
     fn accounts(&mut self) {
@@ -666,6 +770,9 @@ impl Storm {
                 assert!(b.tickets().contains(&t), "member {m} gave its keys of ticket {t} of batch {seq}, which has no order under it");
             }
         }
+        // Nobody who keeps to the protocol gives a share of a sum or a key of an envelope but for a batch that is locked.
+        let early: Vec<_> = a.early.iter().filter(|g| g.0 < honest).collect();
+        assert!(early.is_empty(), "members gave what opens batches that no lock was shown of: {early:?}");
         // A ticket that is used once is, and an order is in one sum.
         let (mut opened, mut summed) = (BTreeMap::new(), BTreeMap::new());
         for (seq, public) in &a.publics {
@@ -688,8 +795,14 @@ impl World for Storm {
         let purse = (of.kind == Kind::Purse).then_some(PurseToml { burst: 2, every_ms: 6_000, settle_lamports: 1_000_000 });
         let mut s = Sim::with_purse(&c, of.seed, of.corrupt, Some(worth(&c, 1_000 * SOL)), purse);
         s.weather.drift = Some(of.drift.iter().copied().collect());
+        s.wrong = of.wrong.iter().copied().collect();
+        for i in of.wrong.iter().filter_map(|w| if let (PeerId::Committee(i), Wrong::Bends) = w { Some(*i) } else { None }) {
+            let key = load_ed25519_signing_key(c.key(&format!("committee-{i}.ed25519.key"))).unwrap();
+            s.hands.insert(PeerId::Committee(i), Hands::new(key, std::fs::read(c.key(&format!("committee-{i}.flow.key"))).ok()));
+        }
+        let people = of.steps.iter().filter_map(|t| if let Step::Rush(n) = t.1 { Some(n as usize) } else { None }).max().unwrap_or(0).max(PEOPLE);
         Storm {
-            s, of: of.clone(), life: 0, paid: vec![], blind: vec![], trades: vec![], doing: vec![], people: (0..PEOPLE).map(|i| Person { of: Trader::new(i as u8), funded: None }).collect(), wants: vec![], offers: vec![], read: (0, 0), newest: 0, slowest: 0, rough: 0, trouble: 0, alerts: 0, provers: BTreeSet::new(), views: BTreeMap::new(), given: BTreeMap::new(), told: Told::new(), receipts: Receipts::default(), calm: None, rivals: vec![], looked: 0, moved: 0, at: (0, 0),
+            s, of: of.clone(), life: 0, paid: vec![], blind: vec![], trades: vec![], doing: vec![], people: (0..people).map(|i| Person { of: Trader::new(i as u8), funded: None }).collect(), wants: vec![], offers: vec![], read: (0, 0), newest: 0, slowest: 0, rough: 0, trouble: 0, over: false, provers: BTreeSet::new(), views: BTreeMap::new(), given: BTreeMap::new(), queued: vec![], tickets: BTreeMap::new(), told: Told::new(), receipts: Receipts::default(), calm: None, rivals: vec![], looked: 0, moved: 0, at: (0, 0),
         }
     }
 
@@ -707,7 +820,7 @@ impl World for Storm {
         // Users see the ledger at the sequencer, and wait while there is none.
         let ledger = self.s.sequencer().is_some_and(|q| q.head().is_some_and(|h| h.ledger.get(&key_of(&address(&super::user(0)))).is_some()));
         match step {
-            Step::Pay(_) | Step::Stale(_) | Step::Again(_) | Step::Trade { .. } | Step::Blind(_) | Step::Envelope(_) | Step::Order { .. } if !ledger => self.count("nobody to ask"),
+            Step::Pay(_) | Step::Stale(_) | Step::Again(_) | Step::Trade { .. } | Step::Blind(_) | Step::Envelope(_) | Step::Order { .. } | Step::Rush(_) if !ledger => self.count("nobody to ask"),
             Step::Pay(u) => self.pay(one(PAYERS, *u), false),
             Step::Stale(u) => self.pay(one(PAYERS, *u), true),
             Step::Again(n) => {
@@ -743,10 +856,16 @@ impl World for Storm {
                     self.doing.push((user, Doing::Ticket, a));
                 }
             }
-            Step::Order { user, sell } => self.wants.push((*user as usize % PEOPLE, *sell)),
+            Step::Order { user, sell, lasts } => self.wants.push((*user as usize % PEOPLE, *sell, *lasts)),
+            Step::Rush(n) => {
+                self.wants.extend((0..*n as usize).map(|i| (i, i % 2 == 1, 0)));
+                self.count("rushes of private orders");
+            }
             Step::Deposit { user, lamports } => {
                 let user = one(PAYERS, *user);
-                self.s.l1.deposit(*lamports, &solana_key(&address(&super::user(user))), None).unwrap();
+                let index = self.s.vault().deposits_total_count;
+                self.s.l1.deposit(*lamports, &solana_key(&address(&super::user(user))), Some([0xE0 + user as u8; 32])).unwrap();
+                self.queued.push((index, user, *lamports));
                 *self.given.entry(user).or_default() += lamports;
                 self.count("deposits");
             }
@@ -768,7 +887,7 @@ impl World for Storm {
                 self.s.weather.takes(step);
                 self.count("somebody is slow");
             }
-            Step::Wall { .. } | Step::L1 { .. } | Step::Behind { .. } => {
+            Step::Wall { .. } | Step::L1 { .. } | Step::Behind { .. } | Step::Reads(_) | Step::Keeps { .. } => {
                 self.s.weather.takes(step);
                 self.count("walls and L1");
             }
@@ -787,6 +906,15 @@ impl World for Storm {
                 }
             }
         }
+        // Whoever asks for a ticket has one while a quorum is up, whoever is away.
+        if self.fair() {
+            let most = 60_000 + 30 * self.slowest + self.rough;
+            for a in self.doing.iter().filter(|d| matches!(d.1, Doing::Ticket)).map(|d| d.2) {
+                let waited = self.tickets.entry(a.id).or_default();
+                *waited += scenario::TICK;
+                assert!(*waited <= most, "somebody asks for a ticket and has none after {most} ms in which nothing was in the way of a batch{}", self.report());
+            }
+        }
         if let Some(n) = self.rivals.pop() {
             let back: BTreeSet<u32> = self.s.weather.born.iter().filter(|b| *b.1 > self.looked).filter_map(|b| if let PeerId::Committee(m) = b.0 { Some(*m) } else { None }).collect();
             if !self.rival(n, |m| back.contains(&m)) {
@@ -798,15 +926,14 @@ impl World for Storm {
         if !self.s.weather.is_fair_to_l1() || self.s.faults.drop > 10 || self.s.faults.delay > 200 {
             self.rough = 90_000;
         }
-        if !self.fair() || self.s.faults.drop > 10 || self.s.weather.born[&SEQ] + TICK >= self.s.now {
-            self.trouble = self.s.now;
-        }
-        // Whoever sealed is asked again every six seconds at the least, and answers at once. Where committees hand over, envelopes wait for tickets that a member has no more.
-        let shut = self.s.alerts[self.alerts..].iter().any(|a| a.0 == SEQ && a.1 == "inputs_not_opened");
-        self.alerts = self.s.alerts.len();
-        let peace = self.s.now - self.trouble;
-        assert!(!shut || self.of.kind == Kind::HandsOver || peace < 10_000 + 3 * self.slowest, "what a quorum sealed was given up, and nothing was in the way of opening it for {peace} ms");
         if self.s.now % LOOKS == 0 {
+            // Nobody can make another batch in the place of one that L1 did not get in time, so a storm that kept it from L1 for a window ends there. A network that nothing was in the way of for as long
+            // stopped by itself.
+            if !self.over && self.is_over() {
+                let peace = self.s.now - self.trouble;
+                assert!(peace < self.s.c.manifest.lease_slots * SLOT, "L1's queue waited for longer than the vault's window, and nothing was in the way of it for {peace} ms{}", self.report());
+                self.over = true;
+            }
             self.sees();
             self.looks();
         }
@@ -821,6 +948,9 @@ impl World for Storm {
         if !owed || fell || !self.fair() {
             self.moved = self.s.now;
         }
+        if fell || !self.s.could_go_on() || !self.s.weather.is_fair_to_l1() || self.s.faults.drop > 10 || self.s.weather.slowest() > 1_000 {
+            self.trouble = self.s.now;
+        }
         assert!(self.s.now - self.moved <= self.lease(), "with a quorum, a prover and the sequencer up nothing came to L1 for a lease{}", self.report());
     }
 
@@ -833,6 +963,9 @@ impl World for Storm {
         self.s.queue.retain(|_, e| !matches!(e, Event::Down(..)));
         self.watch();
         let calm = self.s.now;
+        if self.of.ends {
+            return self.everybody_leaves();
+        }
         if self.is_over() {
             self.count("stopped by the window");
             self.signed();
@@ -841,6 +974,12 @@ impl World for Storm {
         self.wants.clear();
         self.calm = Some((calm, self.s.vault().seq));
         self.rests("in the calm after the storm");
+        // The window of a storm that kept L1's queue waiting may run out only now.
+        if self.over {
+            self.count("stopped by the window");
+            self.signed();
+            return self.told;
+        }
         *self.told.entry("ms to rest").or_default() += self.s.now - calm;
 
         // It goes on.
@@ -865,6 +1004,10 @@ impl World for Storm {
         assert_eq!(self.s.wallet_check() + 1, v.seq, "what the light client has for wallets");
         self.accounts();
         self.signed();
+        // The last batches are of later slots than all before them: what ran out by then is out of every state.
+        self.looks();
+        self.ran_out();
+        let v = self.s.vault();
 
         assert!(self.s.acts.iter().all(|a| !a.1.starts_with("slash") && a.1 != "wind out"), "{:?}", self.s.acts);
         assert!(!v.convicted && !v.frozen && v.bonded == self.s.c.manifest.min_bond, "the bond is {}, convicted {}, frozen {}", v.bonded, v.convicted, v.frozen);
