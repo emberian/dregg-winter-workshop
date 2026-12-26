@@ -8402,6 +8402,7 @@ dependencies = [
  "bs58",
  "bytes",
  "clap",
+ "dregg-belt",
  "dregg-onion",
  "dreggference-eth-decision",
  "dreggference-sync-bls",
@@ -8449,6 +8450,7 @@ dependencies = [
  "tokio-tungstenite",
  "toml",
  "ureq",
+ "wallet-authority",
 ]
 
 [[package]]

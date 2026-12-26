@@ -38,7 +38,9 @@ dreggference-wire = { workspace = true, features = ["std"] }
 # A step of Ethereum's light client (`chain_heads`): the signature, and the decision compiled from Lean.
 dreggference-eth-decision = { path = "../../../dreggference/crates/dreggference-eth-decision" }
 dreggference-sync-bls = { path = "../../../dreggference/crates/dreggference-sync-bls" }
-oblivious-naming = { workspace = true }
+oblivious-naming = { workspace = true, features = ["silent-preonboard"] }
+wallet-authority = { workspace = true }
+dregg-belt = { workspace = true, features = ["std"] }
 pqtr-sched = { git = "https://github.com/emberian/pqtr", rev = "756c413fcb9c4c6eb1c6316c92536dfdeed498f9" }
 pqtr-core = { git = "https://github.com/emberian/pqtr", rev = "756c413fcb9c4c6eb1c6316c92536dfdeed498f9" }
 
