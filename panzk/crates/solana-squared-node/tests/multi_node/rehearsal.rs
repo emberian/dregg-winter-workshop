@@ -8,8 +8,8 @@ use std::process::Command;
 use super::*;
 
 /// Its faults are one of each kind but the member that is away for longer than the others keep, which takes more minutes than these: `rehearse::tests::the_gate_has_its_faults` says so.
-const SEED: &str = "10572";
-const MINUTES: &str = "3";
+const SEED: &str = "1032";
+const MINUTES: &str = "4";
 
 /// The ports of a rehearsal, all of them free, below those of the other networks here.
 fn ports() -> u16 {
@@ -47,7 +47,7 @@ fn a_network_is_used_broken_and_ended() {
     let plan = dir.path().join("rehearsal.toml");
     std::fs::write(&plan, text).unwrap();
     let done = Command::new(env!("CARGO_BIN_EXE_solana-squared"))
-        .args(["rehearse", "run", "--minutes", MINUTES, "--people", "2", "--seed", SEED, "--to-the-end", "--plan"])
+        .args(["rehearse", "run", "--minutes", MINUTES, "--people", "2", "--seed", SEED, "--every-fault", "--to-the-end", "--plan"])
         .arg(&plan)
         .status()
         .unwrap();
@@ -60,7 +60,7 @@ fn a_network_is_used_broken_and_ended() {
     let r: Value = serde_json::from_slice(&std::fs::read(one.join("use-1/result.json")).unwrap()).unwrap();
     println!("{r}");
     // A rehearsal in which nobody got through, or nothing was broken, shows nothing.
-    assert!(num(&r["people"]["good"]) >= 2 && r["faults"].as_array().unwrap().len() >= 5, "{r}");
+    assert!(num(&r["people"]["good"]) >= 2 && r["faults"].as_array().unwrap().len() >= 6, "{r}");
     assert!(num(&r["end"]["people_who_left"]) >= 2 && num(&r["batches"]) > 0, "{r}");
     assert!(["one", "two"].iter().all(|m| std::fs::read_dir(dir.path().join(m)).unwrap().next().is_none()), "`down` leaves nothing");
 }

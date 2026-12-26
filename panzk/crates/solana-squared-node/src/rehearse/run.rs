@@ -32,6 +32,9 @@ pub struct RunArgs {
     /// Nothing is broken on purpose.
     #[arg(long)]
     calm: bool,
+    /// It goes on past its minutes until every fault of the seed has been there. How many are is then no matter of how busy the machines were.
+    #[arg(long)]
+    every_fault: bool,
     /// Then the operator is gone for good: the slots pass, a stranger freezes the vault, and everybody leaves with what `follower-0` kept.
     #[arg(long)]
     to_the_end: bool,
@@ -448,8 +451,8 @@ fn used(p: &Plan, a: &RunArgs, seed: u64, net: Net) -> Result<(), String> {
             let machines = s.spawn(|| machines_away(&r, &all_gone));
             let begun = Instant::now();
             let over = || begun.elapsed() > Duration::from_secs(60 * a.minutes);
-            let mut next = plan.iter();
-            while !over() {
+            let mut next = plan.iter().peekable();
+            while !over() || a.every_fault && next.peek().is_some() {
                 if watcher.ended() {
                     r.fails("the checker ended before the network did".into());
                     break;

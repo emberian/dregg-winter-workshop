@@ -272,7 +272,7 @@ fn a_plan_may_be_of_this_machine_alone() {
     assert_eq!(fs::read_to_string(format!("{to}/a file")).unwrap(), "of it");
 }
 
-/// The rehearsal that is a gate breaks something of every kind that has room in its minutes. A change of [`run::faults`] or of its plan asks for another seed there.
+/// The rehearsal that is a gate breaks something of every kind that has room in its minutes, and it is the node that people ask which begins again with nothing. A change of [`run::faults`] or of its plan asks for another seed there.
 #[test]
 fn the_gate_has_its_faults() {
     use run::{Fault, faults};
@@ -288,12 +288,12 @@ fn the_gate_has_its_faults() {
         !has(&long)
             && has(&|f| matches!(f, Fault::Cut { .. }))
             && has(&|f| matches!(f, Fault::Far { .. }))
-            && has(&|f| matches!(f, Fault::Blank { .. }))
+            && has(&|f| matches!(f, Fault::Blank { node } if node == "light-client"))
             && has(&|f| matches!(f, Fault::Behind { .. }))
             && has(&|f| matches!(f, Fault::Away { node, .. } if node == "sequencer"))
             && has(&|f| matches!(f, Fault::Away { node, .. } if node.starts_with("committee-")))
     };
-    assert!(every(of("SEED")), "{:?}: the first seeds that have them are {:?}", faults(&p, of("SEED"), of("MINUTES")), (0..20_000).filter(|s| every(*s)).take(5).collect::<Vec<_>>());
+    assert!(every(of("SEED")), "{:?}: the first seeds that have them are {:?}", faults(&p, of("SEED"), of("MINUTES")), (0..200_000).filter(|s| every(*s)).take(5).collect::<Vec<_>>());
 }
 
 /// The front is told who asks by the door alone: what a visitor writes there itself is taken out.
