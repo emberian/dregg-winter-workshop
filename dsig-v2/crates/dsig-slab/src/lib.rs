@@ -78,6 +78,7 @@ pub mod piop;
 pub mod quad;
 pub mod pointer_link;
 pub mod rv_cfg;
+pub mod sbpf_cfg;
 pub mod skip;
 pub mod slab;
 pub mod slab_circuit;
