@@ -216,6 +216,11 @@ fn lookup<'a>(root: Word, key: &[u8], proof: &[Item<'a>]) -> Check<Option<&'a [u
     let mut at = 0;
     let end = 2 * key.len();
     let value = loop {
+        // The encoding of the empty string is the whole of an empty trie, under which every key is absent. Only a root can be it:
+        // a hashed child has 32 bytes or more and an inline one is a list (Lean `Trie.inspect`, `Trie.empty_absent`).
+        if !node.list && node.body.is_empty() {
+            break None;
+        }
         let fields = node.items(17)?;
         let next = match fields.as_slice() {
             [path, child] => {

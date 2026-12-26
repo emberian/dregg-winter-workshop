@@ -1,5 +1,6 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
 import Dreggference.Finality.Osaka
+import Dsig.Tactics.StdAxioms
 
 /-!
 Bounded Ethereum Merkle-Patricia lookups for the existing fill and
@@ -35,7 +36,7 @@ def blob (raw : Raw) : Option Raw := do
   guard (!item.list && item.rest.isEmpty)
   return item.body
 
-private def parts : Nat → Raw → Option (List Raw)
+def parts : Nat → Raw → Option (List Raw)
   | 0, body => if body.isEmpty then some [] else none
   | fuel + 1, body => do
     if body.isEmpty then return []
@@ -91,7 +92,7 @@ inductive Action where
   | follow (child : Ref) (suffix : Raw)
   deriving DecidableEq, Repr
 
-private def pair (path child key : Raw) : Option Action := do
+def pair (path child key : Raw) : Option Action := do
   let encoded ← blob path
   let flag :: low :: more := nibbles encoded | none
   guard (flag ≤ 3)
@@ -106,7 +107,7 @@ private def pair (path child key : Raw) : Option Action := do
     else return .stop none
   return .follow (← reference child) suffix
 
-private def branch (children : List Raw) (key : Raw) : Option Action := do
+def branch (children : List Raw) (key : Raw) : Option Action := do
   match key with
   | [] =>
     let value ← blob (← children[16]?)
@@ -118,8 +119,11 @@ private def branch (children : List Raw) (key : Raw) : Option Action := do
     return .follow (← reference child) rest
 
 /-- Inspect the focused route only. Never turn a failed proof-node load
-    into evidence of absence. -/
+    into evidence of absence. The encoding of the empty string is the whole
+    of an empty trie, under which every key is absent. Only a root can be
+    it: a hashed child has 32 bytes or more and an embedded one is a list. -/
 def inspect (raw key : Raw) : Option Action := do
+  if raw = [0x80] then return .stop none
   let xs ← items 17 raw
   match xs with
   | [p, child] => pair p child key
@@ -253,11 +257,13 @@ private theorem pair_shorter {path child suffix : Raw}
 theorem inspect_shorter {suffix : Raw}
     (ok : inspect raw key = some (.follow ref suffix)) : suffix.length < key.length := by
   unfold inspect at ok
-  obtain ⟨children, _, hit⟩ := Option.bind_eq_some_iff.mp ok
-  split at hit
-  · exact pair_shorter hit
-  · obtain ⟨_, _, branchOK⟩ := Option.bind_eq_some_iff.mp hit
-    exact branch_shorter branchOK
+  split at ok
+  · cases ok
+  · obtain ⟨children, _, hit⟩ := Option.bind_eq_some_iff.mp ok
+    split at hit
+    · exact pair_shorter hit
+    · obtain ⟨_, _, branchOK⟩ := Option.bind_eq_some_iff.mp hit
+      exact branch_shorter branchOK
 
 /-- A valid focused path without fuel. Its terminal consumes exactly the
     remaining proof, and every child is specified by the preceding node.
@@ -332,6 +338,18 @@ theorem membership_excludes_absence {value : Raw}
     (missing : lookup root key q = some none) (bind : Binds p q) : False := by
   cases lookup_unique present missing bind
 
+/-- The digest of the empty trie: of the encoding of the empty string. -/
+def emptyRoot : Nat := Osaka.keccak [0x80]
+
+/-- **Under the root of the empty trie every key is absent**, by the one node `[0x80]`. -/
+theorem empty_absent (small : key.length ≤ 32) : lookup emptyRoot key [[0x80]] = some none := by
+  have budget : key.length ≤ 32 ∧ ([[0x80]] : List Raw).length ≤ 65 := ⟨small, by decide⟩
+  have opened : load (.root emptyRoot) [[0x80]] = some ([0x80], []) := by simp [load, emptyRoot]
+  have absent : inspect [0x80] (nibbles key) = some (.stop none) := by simp [inspect]
+  unfold lookup
+  rw [ite_eq_left budget]
+  exact (Path.stop opened absent).complete (by rw [nibbles_length]; omega)
+
 /-- A short extension for nibble 1 embeds a branch whose slot 2 embeds an
     empty-suffix leaf holding byte 42. Slot 3 is vacant. Neither opening
     requires a detached child. -/
@@ -343,5 +361,7 @@ theorem embedded_value :
 
 theorem embedded_absence :
     walk 3 (.embedded inlineExample) [1, 3] [] = some none := by decide
+
+#assert_std_axioms empty_absent
 
 end Dreggference.Finality.Trie

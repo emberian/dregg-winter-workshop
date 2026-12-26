@@ -28,7 +28,8 @@ fn nodes<'a>(proof: &'a [Vec<u8>]) -> Vec<Item<'a>> {
 }
 
 /// The word at `slot` in the storage of `account` under the state root `state`, big-endian. An account that is not there, and a slot nobody wrote, have zero, as the machine
-/// reads them. `account_proof` and `storage_proof` are the nodes `eth_getProof` gives, from the root down; the second is empty where the account has no storage.
+/// reads them. `account_proof` and `storage_proof` are the nodes `eth_getProof` gives, from the root down; where the account has no storage the second is empty, or the one node `0x80` of the empty trie.
+/// A state without accounts has that node for its root too, and every word in it is zero.
 pub fn storage_word(state: &Word, account: &[u8; 20], slot: &Word, account_proof: &[Vec<u8>], storage_proof: &[Vec<u8>]) -> Check<Word> {
     /// Keccak-256 of the empty trie.
     const EMPTY: Word = [
@@ -45,7 +46,7 @@ pub fn storage_word(state: &Word, account: &[u8; 20], slot: &Word, account_proof
     let [_, _, storage, _] = Item::parse(leaf)?.fields()?;
     let storage: Word = array(storage.bytes()?)?;
     if storage == EMPTY {
-        return nothing(storage_proof);
+        return nothing(if matches!(storage_proof, [n] if n[..] == [0x80]) { &[] } else { storage_proof });
     }
     let Some(value) = lookup(storage, &keccak256_hash(slot), &nodes(storage_proof))? else {
         return Ok([0; 32]);
@@ -58,4 +59,63 @@ pub fn storage_word(state: &Word, account: &[u8; 20], slot: &Word, account_proof
     let mut word = [0; 32];
     word[32 - n.len()..].copy_from_slice(n);
     Ok(word)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn unhex(s: &str) -> Word {
+        core::array::from_fn(|i| u8::from_str_radix(&s[2 * i..2 * i + 2], 16).unwrap())
+    }
+
+    /// An RLP string or list of `body`, which has 56 to 255 bytes.
+    fn long(list: bool, body: &[u8]) -> Vec<u8> {
+        [&[if list { 0xf8 } else { 0xb8 }, body.len() as u8][..], body].concat()
+    }
+
+    /// Lean `Solana.MarketAccount.evmKeccak_known`, `emptyTrieRoot_known`.
+    #[test]
+    fn keccak_known_answers() {
+        assert_eq!(keccak256_hash(&[]), unhex("c5d2460186f7233c927e7db2dcc703c0e500b653ca82273b7bfad8045d85a470"));
+        assert_eq!(keccak256_hash(b"abc"), unhex("4e03657aea45a94fc7d47ba826c8d667c0d1e6e33a64a036ec44f58fa12d6c45"));
+        assert_eq!(keccak256_hash(&[0x80]), unhex("56e81f171bcc55a6ff8345e692c0f86e5b48e01b996cadc001622fb5e363b421"));
+    }
+
+    /// Lean `Trie.empty_absent`, `Evm.MarketEvidence.empty_state_word`.
+    #[test]
+    fn a_state_without_accounts_reads_zero() {
+        let empty = keccak256_hash(&[0x80]);
+        let (account, slot, node) = ([7; 20], [9; 32], [0x80].to_vec());
+        assert_eq!(storage_word(&empty, &account, &slot, &[node.clone()], &[]), Ok([0; 32]));
+        // No node, a node too many, a storage under an account that is not there, another node, and another root.
+        assert!(storage_word(&empty, &account, &slot, &[], &[]).is_err());
+        assert!(storage_word(&empty, &account, &slot, &[node.clone(), node.clone()], &[]).is_err());
+        assert!(storage_word(&empty, &account, &slot, &[node.clone()], &[node.clone()]).is_err());
+        assert!(storage_word(&empty, &account, &slot, &[[0x81, 0x80].to_vec()], &[]).is_err());
+        assert!(storage_word(&keccak256_hash(&[]), &account, &slot, &[node], &[]).is_err());
+    }
+
+    /// Lean `Solana.MarketAccount.evmStorage_no_storage`: a state of one account, whose storage root is that of the empty trie.
+    #[test]
+    fn an_account_without_storage_reads_zero() {
+        let empty = keccak256_hash(&[0x80]);
+        let (account, slot) = ([7; 20], [9; 32]);
+        // Nonce 1, no balance, no storage, some code.
+        let record = long(true, &[&[1, 0x80, 0xa0][..], &empty, &[0xa0], &[5; 32]].concat());
+        // A leaf at the whole key: the flag of a leaf with an even path, then the key.
+        let path = [&[0xa1, 0x20][..], &keccak256_hash(&account)].concat();
+        let leaf = long(true, &[path, long(false, &record)].concat());
+        let state = keccak256_hash(&leaf);
+        let node = [0x80].to_vec();
+        for storage in [&[][..], &[node.clone()]] {
+            assert_eq!(storage_word(&state, &account, &slot, &[leaf.clone()], storage), Ok([0; 32]));
+        }
+        // Two nodes of the empty trie, and a node that is not it.
+        assert!(storage_word(&state, &account, &slot, &[leaf.clone()], &[node.clone(), node.clone()]).is_err());
+        assert!(storage_word(&state, &account, &slot, &[leaf.clone()], &[[0xc0].to_vec()]).is_err());
+        // Another account is not in that state, and has no storage to show.
+        assert_eq!(storage_word(&state, &[8; 20], &slot, &[leaf.clone()], &[]), Ok([0; 32]));
+        assert!(storage_word(&state, &[8; 20], &slot, &[leaf], &[node]).is_err());
+    }
 }

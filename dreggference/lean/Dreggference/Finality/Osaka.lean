@@ -37,7 +37,7 @@ structure Item where
   body : Raw
   rest : Raw
 
-private def splitItem (list : Bool) (n : Nat) (tail : Raw) : Option Item := do
+def splitItem (list : Bool) (n : Nat) (tail : Raw) : Option Item := do
   let (body, rest) := tail.splitAt n
   guard (body.length == n)
   guard (list || n != 1 || (body.headD 0).toNat ≥ 128)

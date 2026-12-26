@@ -153,16 +153,14 @@ fn rules_of_two_paths() {
     assert_eq!(number(&given(0, last()), &shown[2..3], &INST, &seen).unwrap(), 3);
     let median = Rule::Median(vec![path(Stat::Last), path(Stat::Least), path(Stat::Most)]);
     assert_eq!(number(&median, &shown[..4], &INST, &seen).unwrap(), 4_000_000);
-    for r in [joint, given(1, last()), median, Rule::Signers { signers: vec![[1; 32], [2; 32]], quorum: 2 }] {
+    for r in [joint, given(1, last()), median] {
         let mut b = vec![];
         r.write(&mut b);
         assert!(r.sound());
         assert_eq!(Rule::read(&mut &b[..]).unwrap(), r);
     }
-    // Signers are in no rule with anything else.
-    let signers = || Box::new(Rule::Signers { signers: vec![[1; 32]], quorum: 1 });
-    assert!(!Rule::Joint { a: signers(), cuts: vec![1], b: last(), then: vec![] }.sound());
-    assert!(number(&signers(), &[], &INST, &seen).is_err());
+    // There is no other kind of rule than these.
+    assert!((4..=u8::MAX).all(|kind| Rule::read(&mut &[kind; 512][..]).is_none()));
 }
 
 /// What a read makes of its bits, at their ends.
@@ -323,4 +321,105 @@ fn a_price_of_ethereums_mainnet() {
     shown[1].write(&mut b);
     println!("a block of Ethereum is shown in {} bytes", b.len());
     assert_eq!(Shown::read(&mut &b[..]).unwrap(), shown[1]);
+}
+
+/// Zero-signer multi-chain (`Rule::Joint` & `Rule::Given` over `.evm` + `.ledger`) resolution anchored directly to a
+/// finalized `EthStep` 92-word public I/O vector (`MarketBridge.ethStep_to_market_evidence`, `Solana.MarketAccount.accounts_agree`).
+#[test]
+fn beacon_eth_step_anchors_multichain_evm_and_ledger_market() {
+    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../consensus/ethcap/mainnet/26651203");
+    let mut all = HashMap::new();
+    for f in ["pre.nodes", "post.nodes"] {
+        let b = std::fs::read(dir.join(f)).unwrap();
+        let mut at = 0;
+        while at < b.len() {
+            let n = rlp(&b[at..]).2;
+            all.insert(keccak256_hash(&b[at..at + n]), b[at..at + n].to_vec());
+            at += n;
+        }
+    }
+    let block = std::fs::read_to_string(dir.join("block.json")).unwrap();
+    let strings = |name: &str| -> Vec<Vec<u8>> {
+        let from = &block[block.find(&format!("\"{name}\":")).unwrap() + name.len() + 3..];
+        let end = if from.trim_start().starts_with('[') { from.find(']') } else { from.find(',') };
+        from[..end.unwrap()].split('"').filter(|x| x.starts_with("0x")).map(unhex).collect()
+    };
+    let headers: Vec<Vec<u8>> = strings("headers").into_iter().rev().take(5).collect();
+    let tip_state_root: [u8; 32] = rlp(&items(&headers[0])[3]).1.try_into().unwrap();
+
+    // Pack finalized sOut.stateRoot into EthStep's 92-word public I/O vector (words 67..75, big-endian u32 limbs).
+    let mut step_pub_io = vec![0u64; ETH_STEP_PUB_IO_WORDS];
+    for i in 0..8 {
+        let limb = u32::from_be_bytes(tip_state_root[4 * i..4 * i + 4].try_into().unwrap());
+        step_pub_io[ETH_STEP_OUT_STATE_ROOT_OFFSET + i] = u64::from(limb);
+    }
+    assert_eq!(eth_step_out_state_root(&step_pub_io).unwrap(), tip_state_root);
+
+    // Anchor tip + 4 parent headers via EthStep public I/O (no pre-trusted block hash required).
+    let mut blocks = Blocks::default();
+    let tip_num = blocks.anchor_eth_step_io(&step_pub_io, &headers[0], &headers[1..]).unwrap();
+    assert_eq!(tip_num, 26_651_203);
+    assert_eq!(blocks.state_root(26_651_203), Some(&tip_state_root));
+    assert_eq!(blocks.0.keys().copied().collect::<Vec<_>>(), (26_651_199..=26_651_203).collect::<Vec<_>>());
+
+    // Negative tamper checks on EthStep & Beacon state-root anchoring.
+    assert!(eth_step_out_state_root(&step_pub_io[..91]).is_err());
+    let mut over_u32 = step_pub_io.clone();
+    over_u32[ETH_STEP_OUT_STATE_ROOT_OFFSET] = 1u64 << 32;
+    assert!(Blocks::default().anchor_eth_step_io(&over_u32, &headers[0], &[]).is_err());
+    let mut wrong_sr = step_pub_io.clone();
+    wrong_sr[ETH_STEP_OUT_STATE_ROOT_OFFSET] ^= 1;
+    assert!(Blocks::default().anchor_eth_step_io(&wrong_sr, &headers[0], &[]).is_err());
+    let mut gapped = headers[1..].to_vec();
+    gapped.remove(0);
+    assert!(Blocks::default().anchor_eth_step_io(&step_pub_io, &headers[0], &gapped).is_err());
+    let mut bad_root = tip_state_root;
+    bad_root[0] ^= 0xff;
+    assert!(blocks.anchor_state_root(26_651_203, bad_root).is_err());
+
+    // Combine finalized Ethereum mainnet Uniswap V3 slot0 (.evm) with a settled Solana² ledger pool (.ledger) in zero-signer Joint & Given rules.
+    let (mut seen, ledger_shown) = history();
+    seen.evm.insert(1, blocks.clone());
+
+    let account: [u8; 20] = unhex("88e6a0c2ddd26feeb64f039a2c41296fcb3f5640").try_into().unwrap();
+    let evm_feed = Feed::Evm { chain: 1, account, slot: [0; 32] };
+    let evm_shown: Vec<Shown> = (26_651_202..=26_651_203u64)
+        .map(|time| {
+            let (a, leaf) = walk(&all, blocks.0[&time], &keccak256_hash(&account));
+            let storage = rlp(&items(&leaf)[2]).1.try_into().unwrap();
+            let (s, _) = walk(&all, storage, &keccak256_hash(&[0; 32]));
+            Shown::Evm { feed: evm_feed.clone(), time, account: a, storage: s }
+        })
+        .collect();
+
+    let evm_price_path = Path {
+        feed: evm_feed,
+        read: Read::Inverse { a: Bits { lo: 0, n: 160 }, cut: 80, shift: 32, unit: 1_000_000_000_000_000_000 },
+        window: Window { start: 26_651_202, every: 1, count: 2 },
+        stat: Stat::Mean,
+    };
+    let evm_mean = number(&Rule::Path(evm_price_path.clone()), &evm_shown, &INST, &seen).unwrap();
+    assert!(evm_mean > 100_000_000);
+
+    // Multi-chain Joint rule: cell row from Ethereum mainnet Uniswap V3 TWAP mean, column from Solana² ledger max price (9_000_000).
+    let multichain_joint = Rule::Joint {
+        a: Box::new(Rule::Path(evm_price_path.clone())),
+        cuts: vec![evm_mean],
+        b: Box::new(Rule::Path(path(Stat::Most))),
+        then: vec![5_000_000, 10_000_000],
+    };
+    let mut combined_shown = evm_shown.clone();
+    combined_shown.extend_from_slice(&ledger_shown[..4]);
+    // evm_mean >= cuts[0] -> row 1 of 2; ledger Most = 9_000_000 in [5_000_000, 10_000_000) -> col 1 of 3 -> cell 1 * 3 + 1 = 4.
+    assert_eq!(number(&multichain_joint, &combined_shown, &INST, &seen).unwrap(), 4);
+
+    // Multi-chain Given rule: off-condition branch settles immediately from Ethereum L1 evidence alone without needing ledger openings.
+    let multichain_given_off = Rule::Given {
+        a: Box::new(Rule::Path(evm_price_path)),
+        cuts: vec![evm_mean],
+        row: 0,
+        b: Box::new(Rule::Path(path(Stat::Last))),
+        then: vec![1_000_000, 3_000_000],
+    };
+    assert_eq!(number(&multichain_given_off, &evm_shown, &INST, &seen).unwrap(), 3);
 }

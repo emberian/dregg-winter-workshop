@@ -7,12 +7,13 @@
 //! * **a ledger** (Lean `PanZk.Zkvm.MarketEvidence`): a record of the state under its root ([`dsig_solana_wire::wind_out::account`]), and a way down from one of its blocks, to a word of
 //!   what the account's commitment is of. The state at a slot is that after its last batch, so a slot is read when a later one is settled;
 //! * **Solana** (Lean `Solana.MarketAccount`): the account as the last slot that wrote it left it, opened in that slot's bank step, and for every slot since that it wrote no such account;
-//! * **Ethereum** (Lean `Dreggference.Evm.MarketEvidence`): a path in the state trie and one in the account's storage.
+//! * **Ethereum** (Lean `Solana.MarketAccount`, `Dreggference.Finality.MarketBridge`, `Dreggference.Evm.MarketEvidence`): an execution state root anchored by a finalized Beacon / `EthStep` light-client store (or RLP header ancestry), a path in the state trie, and one in the account's storage.
 
 use std::collections::BTreeMap;
 
 use dreggference_wire::solana_fill::evidence::state::{Header, header, storage_word};
 use dsig_solana_wire::claim_run::Reader;
+use dsig_solana_wire::keccak::{HostKeccak256, Keccak256Oracle};
 use dsig_solana_wire::ledger_run::{compress, wide};
 use dsig_solana_wire::wind_out;
 
@@ -85,17 +86,86 @@ impl Slots {
     }
 }
 
+/// Number of public I/O words of `Dreggference.Finality.EthStep.stepCircuit` (`List.range 92`).
+pub const ETH_STEP_PUB_IO_WORDS: usize = 92;
+
+/// Start index of `sOut.stateRoot` (`sOut = 58`, `srootG sOut = 67..75`, 8 big-endian `u32` words) in `EthStep` public I/O.
+pub const ETH_STEP_OUT_STATE_ROOT_OFFSET: usize = 67;
+
+/// Extract the finalized 32-byte execution `stateRoot` from a verified `EthStep` 92-word public I/O vector (`EthStep.be32`).
+pub fn eth_step_out_state_root(step_pub_io: &[u64]) -> Result<[u8; 32], String> {
+    if step_pub_io.len() != ETH_STEP_PUB_IO_WORDS {
+        return Err("unexpected EthStep public I/O length".into());
+    }
+    let mut out = [0u8; 32];
+    for (i, &w) in step_pub_io[ETH_STEP_OUT_STATE_ROOT_OFFSET..ETH_STEP_OUT_STATE_ROOT_OFFSET + 8].iter().enumerate() {
+        let limb = u32::try_from(w).map_err(|_| "EthStep stateRoot word exceeds u32")?;
+        out[4 * i..4 * i + 4].copy_from_slice(&limb.to_be_bytes());
+    }
+    Ok(out)
+}
+
 /// State roots of consecutive blocks of an Ethereum chain, by number.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Blocks(BTreeMap<u64, [u8; 32]>);
 
 impl Blocks {
+    /// Look up the anchored execution state root at `block_number`.
+    pub fn state_root(&self, block_number: u64) -> Option<&[u8; 32]> {
+        self.0.get(&block_number)
+    }
+
+    /// Anchor a finalized execution `state_root` directly at `block_number` (e.g. from `LightHeader.execution` / `MarketBridge.followedWithBeacon`).
+    pub fn anchor_state_root(&mut self, block_number: u64, state_root: [u8; 32]) -> Result<(), String> {
+        if self.0.get(&block_number).is_some_and(|r| *r != state_root) {
+            return Err("conflicting finalized state root for block".into());
+        }
+        self.0.insert(block_number, state_root);
+        Ok(())
+    }
+
+    /// Anchor `tip_header` against a Beacon-finalized execution `expected_state_root` and walk contiguous `parent_headers` backwards.
+    pub fn follow_from_state_root(
+        &mut self,
+        expected_state_root: &[u8; 32],
+        tip_header: &[u8],
+        parent_headers: &[Vec<u8>],
+    ) -> Result<u64, String> {
+        let tip_hash = HostKeccak256.keccak256(tip_header);
+        let tip = header(tip_header, &tip_hash)?;
+        if tip.state != *expected_state_root {
+            return Err("header state root does not match finalized Beacon state root".into());
+        }
+        self.anchor_state_root(tip.number, tip.state)?;
+        let (mut hash, mut child) = (tip.parent, tip);
+        for raw in parent_headers {
+            let h = header(raw, &hash)?;
+            if h.number.checked_add(1) != Some(child.number) {
+                return Err("a header of another chain".into());
+            }
+            self.anchor_state_root(h.number, h.state)?;
+            (hash, child) = (h.parent, h);
+        }
+        Ok(tip.number)
+    }
+
+    /// Anchor `tip_header` (and optional `parent_headers`) directly from a verified 92-word `EthStep` public I/O vector.
+    pub fn anchor_eth_step_io(
+        &mut self,
+        step_pub_io: &[u64],
+        tip_header: &[u8],
+        parent_headers: &[Vec<u8>],
+    ) -> Result<u64, String> {
+        let sr = eth_step_out_state_root(step_pub_io)?;
+        self.follow_from_state_root(&sr, tip_header, parent_headers)
+    }
+
     /// The blocks under the final block `head`: its header, its parent's and so on.
     pub fn follow(&mut self, head: &[u8; 32], headers: &[Vec<u8>]) -> Result<(), String> {
         let (mut hash, mut child): ([u8; 32], Option<Header>) = (*head, None);
         for raw in headers {
             let h = header(raw, &hash)?;
-            if child.is_some_and(|c| c.number != h.number + 1) || self.0.get(&h.number).is_some_and(|r| *r != h.state) {
+            if child.is_some_and(|c| h.number.checked_add(1) != Some(c.number)) || self.0.get(&h.number).is_some_and(|r| *r != h.state) {
                 return Err("a header of another chain".into());
             }
             self.0.insert(h.number, h.state);

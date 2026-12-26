@@ -8,7 +8,7 @@ import Dsig.Tactics.StdAxioms
 
 What `solana_squared::market_evidence` takes as evidence of a `Feed.evm`: a path in the state trie of a block and one in the account's storage trie
 (`dreggference_wire::solana_fill::evidence::state::storage_word`). The state roots are those of blocks under a head that the receiver takes for final. An account that is not there and a slot
-that nobody wrote have zero, as the machine reads them.
+that nobody wrote have zero, as the machine reads them. So has every slot under the root of the empty trie (`empty_state_word`).
 
 * `word_unique`: under one state root a slot has one word, or two of the nodes that were hashed have one Keccak-256 digest.
 * `words_agree`: two receivers with one history of state roots never come to two numbers by a rule on Ethereum, or a collision is at hand.
@@ -18,16 +18,13 @@ namespace Dreggference.Evm.MarketEvidence
 
 open Dreggference.Finality
 open Dreggference.Finality.History (Raw)
-open Dreggference.Finality.Trie (lookup lookup_unique Binds blob items hash)
+open Dreggference.Finality.Trie (lookup lookup_unique Binds blob items hash emptyRoot empty_absent)
 open PanZk.Zkvm.SolanaSquared.MarketRule (Feed Shown Rule shown_agree)
 
 set_option autoImplicit false
 
 /-- `n` as `len` bytes, the highest first. -/
 def be (len n : Nat) : Raw := (List.range len).reverse.map fun i => UInt8.ofNat (n / 256 ^ i)
-
-/-- The digest of the empty trie. -/
-def emptyRoot : Nat := Osaka.keccak [0x80]
 
 /-- The storage root in an account's leaf. -/
 def storageOf (leaf : Raw) : Option Nat := do
@@ -42,12 +39,13 @@ def wordOf (leaf : Raw) : Option Nat := do
   guard (0 < n.length ∧ n.length ≤ 32 ∧ n.head? ≠ some 0)
   return Osaka.big n
 
-/-- The word at `slot` in the storage of `account` under the state root `root`, by the nodes of two paths. -/
+/-- The word at `slot` in the storage of `account` under the state root `root`, by the nodes of two paths. An account without storage has the root of the empty trie:
+its path is nothing, or the one node `[0x80]` that `eth_getProof` may give for it. -/
 def storageWord (root account slot : Nat) (ap sp : List Raw) : Option Nat :=
   (lookup root (hash (be 20 account)) ap).bind fun
     | none => if sp = [] then some 0 else none
     | some leaf => (storageOf leaf).bind fun s =>
-      if s = emptyRoot then (if sp = [] then some 0 else none) else
+      if s = emptyRoot then (if sp = [] ∨ sp = [[0x80]] then some 0 else none) else
       (lookup s (hash (be 32 slot)) sp).bind fun
         | none => some 0
         | some v => wordOf v
@@ -108,6 +106,11 @@ theorem words_agree {N : Raw → Prop} {S : Nat → Nat → Option Nat} {l l' : 
 
 theorem be_example : be 4 0x01020304 = [1, 2, 3, 4] := by decide
 
-#assert_std_axioms word_unique evidence_unique words_agree be_example
+/-- **A state without accounts reads zero everywhere**: under the root of the empty trie the node `[0x80]` shows any account absent. -/
+theorem empty_state_word (account slot : Nat) : storageWord emptyRoot account slot [[0x80]] [] = some 0 := by
+  have small : (Trie.hash (be 20 account)).length ≤ 32 := by simp [Trie.hash, Trie.word]
+  simp [storageWord, empty_absent small]
+
+#assert_std_axioms word_unique evidence_unique words_agree be_example empty_state_word
 
 end Dreggference.Evm.MarketEvidence
