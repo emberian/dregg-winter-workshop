@@ -14,9 +14,10 @@ handover over `R_q = ℤ_q[X]/(X^256 + 1)` (`Q0 * Q1` 122-bit 2-prime NTT CRT, m
    - Every odd exponent `k ∈ (ℤ/512ℤ)×` (in particular `k_v = 5^v mod 512`, order-128 injective
      subgroup derived deterministically from `venue_id`) induces `σ_k(f)(X) = f(X^k) mod (X^256 + 1)`
      as a signed monomial permutation of the 256 coefficients.
-   - `automorphism_ring_hom`: `σ_k` is a bijective ring automorphism over both `ℤ[X]/(X^256 + 1)`
-     and `R_{Q0} × R_{Q1}` (`σ_k(a + b) = σ_k(a) + σ_k(b)`, `σ_k(a ⋆ b) = σ_k(a) ⋆ σ_k(b)`,
-     `σ_{k⁻¹}(σ_k(f)) = f`).
+   - `automorphism_ring_hom`: `σ_k` respects sums and products of `R_{Q0} × R_{Q1}`, and `σ_{k⁻¹}`
+     undoes it on canonical residues; `galoisAutoInt_add`, `galoisAutoInt_mul`, `galoisAutoInt_one`
+     and `galoisAutoInt_inv` say so over `ℤ[X]/(X^256 + 1)`.
+   - `venue_automorphisms_distinct`: the 128 venue exponents act differently, already on `X`.
    - `automorphism_preserves_norm_bound`: `σ_k` preserves both `ℓ_∞` shortness bounds
      (`IntNormLe B (σ_k e) ↔ IntNormLe B e`) and exact `ℓ_2^2` norm (`l2NormSqInt (σ_k e) = l2NormSqInt e`).
 2. **Exact NTT Intertwining & Multi-Venue `FlowEpochKey` Derivation**:
@@ -34,13 +35,14 @@ handover over `R_q = ℤ_q[X]/(X^256 + 1)` (`Q0 * Q1` 122-bit 2-prime NTT CRT, m
      forward with zero interaction, entering seats `E` post asynchronous V3S deals before `ROLL`,
      and exiting seats `X` subtract out (`b_{e+1} = b_e + ∑_{j ∈ E} b_j - ∑_{k ∈ X} b_k = Aᵀ s_{e+1} + e_{e+1}`).
    - `proactive_zero_sum_refresh_preserves_key`: adding any list of zero-constant degree-`d`
-     refresh polynomials `Z_r(X)` (`Z_r(0) = 0`) preserves the aggregate secret `S(0)` while
-     re-randomizing every seat's Shamir share and keeping `2f`-collusion view-hiding intact.
-   - `zero_downtime_under_offline_continuing_seats`: an online `t_e`-quorum `Q ⊆ R_e` reshares
-     EVERY continuing seat `c ∈ C` (including up to `f_e` offline continuing seats `C_offline`)
-     directly to degree `d_{e+1}` on `R_{e+1}` without reconstructing `s_c`, enabling immediate
-     batch-0 clearing in epoch `e + 1` with `0` downtime and constructive `2f_{e+1}`-collusion
-     view-hiding (`handover_2f_collusion_hiding_preserved`).
+     refresh polynomials `Z_r(X)` (`Z_r(0) = 0`) preserves the aggregate secret `S(0)` and adds
+     `∑_r Z_r(α)` to the share at `α`.
+   - `zero_downtime_under_offline_continuing_seats`: from the shares that one old quorum has of
+     every continuing seat's secret, resharing to degree `d_{e+1}` gives shares of the next epoch's
+     secret, which any new quorum reconstructs. No other seat's share is in the formula, so a
+     continuing seat may be offline.
+   - `handover_2f_collusion_hiding_preserved`: the refreshed aggregate shares of `2f_{e+1}` seats
+     are the same for any two secrets, under a bijection of the randomness before the refresh.
 -/
 
 namespace PanZk.Pool.FlowSilentHandover
@@ -1778,9 +1780,8 @@ theorem shamirShareMod_add {q : Nat} (hq : 0 < q) (d s1 s2 : Nat)
 /-- **Proactive Zero-Sum Share Refresh Preserves Aggregate Key (`proactive_zero_sum_refresh_preserves_key`)**:
     Adding any list of zero-constant degree-`d` (`2f`) refresh polynomials `Z_r(X)` (`Z_r(0) = 0`)
     to a Shamir sharing of `s`:
-    1. Leaves the secret at `α = 0` identically `s % q`,
-    2. Adds `∑_{r} Z_r(α)` to every seat `α`'s share modulo `q`, and
-    3. Preserves the constructive `2f`-collusion view-hiding bijection identically! -/
+    1. Leaves the secret at `α = 0` identically `s % q`, and
+    2. Adds `∑_{r} Z_r(α)` to every seat `α`'s share modulo `q`. -/
 theorem proactive_zero_sum_refresh_preserves_key
     {q : Nat} (hq : 1 < q) (d s : Nat)
     (rand : Fin d → Fin q)
@@ -1819,6 +1820,12 @@ structure LagrangeMomentsAtZero (q d : Nat) (pairs : List (Nat × Nat)) : Prop w
   sum_weights : (pairs.map (fun p => p.2)).sum % q = 1 % q
   vanish_powers : ∀ e : Nat, 1 ≤ e → e ≤ d →
     (pairs.map (fun p => (p.2 * npowMod p.1 e q) % q)).sum % q = 0
+
+/-- Three seats at `1, 2, 3` and sharing of degree 2: `P(0) = 3 P(1) - 3 P(2) + P(3)`. -/
+theorem three_seats_have_moments : LagrangeMomentsAtZero q0 2 [(1, 3), (2, q0 - 3), (3, 1)] where
+  sum_weights := by decide +kernel
+  vanish_powers e lo hi := by
+    rcases (by omega : e = 1 ∨ e = 2) with rfl | rfl <;> decide +kernel
 
 private theorem mem_zipIdx_bounds : ∀ (l : List Nat) (k : Nat) (ic : Nat × Nat),
     ic ∈ l.zipIdx k → k ≤ ic.2 ∧ ic.2 < k + l.length
@@ -1963,26 +1970,21 @@ theorem shamirShareMod_sum_list {q : Nat} (hq : 0 < q) (d : Nat)
 /-- **Zero-Downtime Handover Under Offline Continuing Seats (`zero_downtime_under_offline_continuing_seats`)**:
     Suppose the committee transitions from epoch `e` (degree `d_old`, threshold `t_old = d_old + 1`)
     to epoch `e + 1` (degree `d_new`, threshold `t_new = d_new + 1`):
-    - Continuing seats `continuing = contOnline ++ contOffline` (up to `f_old` continuing seats
-      `contOffline` are completely offline across both pre-`ROLL` handover and epoch-`e+1` batch 0!).
-    - An online old quorum `quorumOld` satisfying `LagrangeMomentsAtZero q d_old quorumOld` holds
-      old backup shares `P_c^{(e)}(α_m)` of EVERY continuing seat `c ∈ continuing` (including all
-      offline seats `c ∈ contOffline`!).
-    - Each online old seat `m ∈ quorumOld` deals a degree-`d_new` resharing polynomial
+    - An old quorum `quorumOld`, abscissas and weights with `LagrangeMomentsAtZero q d_old quorumOld`,
+      holds old backup shares `P_c^{(e)}(α_m)` of EVERY continuing seat `c ∈ continuing`.
+    - Each old seat `m ∈ quorumOld` deals a degree-`d_new` resharing polynomial
       `H_{c,m}(X)` with constant term `λ_m · P_c^{(e)}(α_m)` and randomness `reshareRand c m`.
     - Each entering seat `j ∈ entering` asynchronously posts a degree-`d_new` backup polynomial
       with secret `sOf j` and randomness `enterRand j`.
     - Any list of zero-sum proactive refresh polynomials `refreshes` (`Z_r(0) = 0`) is folded in.
 
     Then:
-    1. Every new seat `α'` computes its aggregate epoch-`e+1` Shamir share purely from the online
-       resharings, entering posts, and zero-sum refreshes — **requiring ZERO messages from
-       `contOffline` or any exiting seat**!
-    2. That aggregate share is an exact degree-`d_new` Shamir sharing of the exact next-epoch
-       secret `s_{e+1} = ∑_{c ∈ continuing} s_c + ∑_{j ∈ entering} s_j`!
-    3. Any online epoch-`e+1` quorum `quorumNew` satisfying `LagrangeMomentsAtZero q d_new quorumNew`
-       (even while all of `contOffline` stays offline at batch 0!) reconstructs `s_{e+1} mod q`
-       with **zero downtime**! -/
+    1. `newShareAt α'`, the sum of the resharings, entering posts and refreshes that seat `α'` got, is
+       its share in a degree-`d_new` Shamir sharing of the next epoch's secret
+       `s_{e+1} = ∑_{c ∈ continuing} s_c + ∑_{j ∈ entering} s_j`. Its formula has old shares at the
+       abscissas of `quorumOld` alone: a seat outside of it, continuing or exiting, sends nothing.
+    2. Any `quorumNew` with `LagrangeMomentsAtZero q d_new quorumNew` reconstructs `s_{e+1} mod q`,
+       whichever new seats are offline. -/
 theorem zero_downtime_under_offline_continuing_seats
     {q : Nat} (hq : 1 < q) (dOld dNew : Nat)
     (sOf : SeatId → Nat)
@@ -2104,25 +2106,36 @@ theorem zero_downtime_under_offline_continuing_seats
   exact lagrange_reconstruct_shamir hq dNew newSecret aggRandRefreshed quorumNew hNewMom
 
 /-- **Post-Handover `2f_{e+1}`-Collusion Hiding Preservation (`handover_2f_collusion_hiding_preserved`)**:
-    For any coalition of `m ≤ 2 f_{e+1}` corrupt seats in the new roster `R_{e+1}`, the refreshed
-    epoch-`e+1` sharing enjoys an exact constructive two-sided view-hiding bijection
-    (`0 Classical.choice`) mapping any candidate next-epoch secret `s₀ ↔ s₁` while leaving every
-    corrupt seat's share unchanged. -/
+    The aggregate shares of epoch `e+1` are those of `newSecret` under `refreshShamirRand` of a base
+    randomness (`zero_downtime_under_offline_continuing_seats`). For at most `2 f_{e+1}` seats, whatever
+    the refreshes are and also when the seats know them, a bijection of the base randomness takes the
+    refreshed sharing of `s₀` to one of `s₁` with the same shares at all of these seats. -/
 theorem handover_2f_collusion_hiding_preserved
     {q : Nat} (hq : 1 < q) (fNew : Nat)
     (alphas invs : List Nat)
     (hlen_eq : alphas.length = invs.length)
     (hcorrupt_le : invs.length ≤ 2 * fNew)
     (hinv_pairs : ∀ p ∈ alphas.zip invs, (p.2 * p.1) % q = 1)
-    (s0 s1 : Nat) :
+    (s0 s1 : Nat)
+    (refreshes : List (Fin (2 * fNew) → Fin q)) :
+    let refreshed (rand : Fin (2 * fNew) → Fin q) := refreshShamirRand q (by omega) rand refreshes
     let fwd := shiftShamirRand q hq (d := 2 * fNew) invs s0 s1
     let bwd := shiftShamirRand q hq (d := 2 * fNew) invs s1 s0
     Function.LeftInverse bwd fwd ∧
     Function.RightInverse bwd fwd ∧
     (∀ (rand : Fin (2 * fNew) → Fin q) (alpha : Nat), alpha ∈ alphas →
-      shamirShareMod q (2 * fNew) s1 (fwd rand) alpha =
-        shamirShareMod q (2 * fNew) s0 rand alpha) :=
-  flow_2f_collusion_view_hiding_bijection hq fNew alphas invs hlen_eq hcorrupt_le hinv_pairs s0 s1
+      shamirShareMod q (2 * fNew) s1 (refreshed (fwd rand)) alpha =
+        shamirShareMod q (2 * fNew) s0 (refreshed rand) alpha) := by
+  intro refreshed fwd bwd
+  have base := flow_2f_collusion_view_hiding_bijection hq fNew alphas invs hlen_eq hcorrupt_le hinv_pairs s0 s1
+  refine ⟨base.1, base.2.1, fun rand alpha h => ?_⟩
+  have old : shamirShareMod q (2 * fNew) s0 (refreshed rand) alpha = _ :=
+    (proactive_zero_sum_refresh_preserves_key hq (2 * fNew) s0 rand refreshes).2 alpha
+  have new : shamirShareMod q (2 * fNew) s1 (refreshed (fwd rand)) alpha = _ :=
+    (proactive_zero_sum_refresh_preserves_key hq (2 * fNew) s1 (fwd rand) refreshes).2 alpha
+  have same : shamirShareMod q (2 * fNew) s1 (fwd rand) alpha = shamirShareMod q (2 * fNew) s0 rand alpha :=
+    base.2.2 rand alpha h
+  rw [new, old, same]
 
 /-! ## 6. Concrete Rust-Lean KATs & `#tooth` Refusal Theorems -/
 
@@ -2139,17 +2152,24 @@ theorem rust_galois_kat_agreement :
     (galoisNttPerm 5 ⟨1, by decide⟩).val = 65 := by
   decide
 
-/-- `#tooth` theorem: distinct venue exponents `5^1` and `5^2` act distinctly on the base monomial
-    `X`, proving multi-venue derivation does not collapse distinct venues to the same key. -/
-theorem tooth_distinct_venue_exponents_separate_keys :
-    let monoX : Fin 256 → Int := fun i => if i.val = 1 then 1 else 0
-    galoisAutoInt (venueGaloisExp 1) monoX ≠ galoisAutoInt (venueGaloisExp 2) monoX := by
-  intro monoX h
-  have h5 := congrFun h ⟨5, by decide⟩
-  have hne : galoisAutoInt (venueGaloisExp 1) monoX ⟨5, by decide⟩ ≠
-      galoisAutoInt (venueGaloisExp 2) monoX ⟨5, by decide⟩ := by
-    decide
-  exact hne h5
+/-- No two of the 128 venue exponents give the same automorphism: they differ on the monomial `X`. -/
+theorem venue_automorphisms_distinct (v1 v2 : Fin 128)
+    (h : galoisAutoInt (venueGaloisExp v1.val) (fun u => if u = ⟨1, by decide⟩ then 1 else 0) =
+      galoisAutoInt (venueGaloisExp v2.val) (fun u => if u = ⟨1, by decide⟩ then 1 else 0)) : v1 = v2 := by
+  apply venueGaloisExp_inj_128
+  have h1 := galoisAutoInt_monomial (venueGaloisExp v1.val) (venueGaloisExp_odd _) ⟨1, by decide⟩
+  have h2 := galoisAutoInt_monomial (venueGaloisExp v2.val) (venueGaloisExp_odd _) ⟨1, by decide⟩
+  have lt1 := venueGaloisExp_lt v1.val
+  have lt2 := venueGaloisExp_lt v2.val
+  have hx := congrFun (h1.symm.trans (h.trans h2)) (galoisIdx (venueGaloisExp v1.val) ⟨1, by decide⟩)
+  generalize venueGaloisExp v1.val = a at hx lt1 ⊢
+  generalize venueGaloisExp v2.val = b at hx lt2 ⊢
+  by_cases he : galoisIdx a ⟨1, by decide⟩ = galoisIdx b ⟨1, by decide⟩
+  · have hm : (1 * a) % 256 = (1 * b) % 256 := congrArg Fin.val he
+    by_cases ha : (1 * a) % 512 < 256 <;> by_cases hb : (1 * b) % 512 < 256 <;>
+      simp only [he, ha, hb, ite_true, ite_false] at hx <;> omega
+  · simp only [he, ite_true, ite_false] at hx
+    split at hx <;> omega
 
 /-- `#tooth` theorem: omitting an exiting seat's nonzero contribution `b_exit` from
     `applyEpochHandoverPubKey` produces a strictly different epoch key (no vacuous no-op handover). -/
@@ -2202,7 +2222,8 @@ theorem handover_rank_and_dimension (A : Fin flowRank → CrtVecFlow) (s : CrtVe
   zero_downtime_under_offline_continuing_seats
   handover_2f_collusion_hiding_preserved
   rust_galois_kat_agreement
-  tooth_distinct_venue_exponents_separate_keys
+  venue_automorphisms_distinct
+  three_seats_have_moments
   tooth_omitting_exiting_subtraction_changes_key
   handover_rank_and_dimension
 

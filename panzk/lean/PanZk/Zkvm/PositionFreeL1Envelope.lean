@@ -8,7 +8,8 @@ The vault numbers an entry *after* encryption. Its payload digest, vault and
 assigned number index release authority. The number never selects a key or
 enters re-encryption. This models the kind-3 inbox, including arbitrary wire
 bytes. Ring correctness for an honest quorum, authenticated decryption of
-honest bodies, and the wire round trip are explicit interfaces below.
+honest bodies, and the wire round trip are explicit interfaces below;
+`scheme_exists` has one instance of all three together.
 -/
 
 namespace PanZk.Zkvm.PositionFreeL1Envelope
@@ -57,6 +58,48 @@ structure Scheme where
     (encode e).length = 1992 + m.length ∧ parse (encode e) = some e
   quorum : ∀ k a r, pinned k → recover k a (encapsulate k a r).1 (encapsulate k a r).2 = r
   body : ∀ k a r (m : Bytes), pinned k → m.length ≤ 568 → authenticate k a r (protect k a r m).1 (protect k a r m).2 = some m
+
+private def bits (r : Digest) : Bytes := (List.finRange 256).map fun i => if r.getLsbD i.val then 1 else 0
+
+private theorem bits_inj {a b : Digest} (h : bits a = bits b) : a = b := by
+  apply BitVec.eq_of_getLsbD_eq
+  intro i hi
+  have at_ := List.map_inj_left.1 h ⟨i, hi⟩ (List.mem_finRange _)
+  cases ha : a.getLsbD i <;> cases hb : b.getLsbD i <;> simp_all
+
+open Classical in
+/-- The interfaces of `Scheme` hold together, for any one pinned key: here of a
+    scheme that hides nothing. -/
+theorem scheme_exists (k : EpochKey) : ∃ s : Scheme, s.pinned k := by
+  refine ⟨{
+    pinned := fun k' => k' = k
+    encode := fun e => e.u ++ (List.replicate 1736 0 ++ e.ciphertext)
+    parse := fun raw => some ⟨k, raw.take 256, [], raw.drop 1992, 0⟩
+    hash := fun _ => 0
+    encapsulate := fun _ _ r => (bits r, [])
+    recover := fun _ _ u _ => if h : ∃ r, bits r = u then h.choose else 0
+    protect := fun _ _ _ m => (m, 0)
+    authenticate := fun _ _ _ c _ => some c
+    wire := ?_
+    quorum := ?_
+    body := fun _ _ _ _ _ _ => rfl }, rfl⟩
+  · intro k' a r m same _
+    subst same
+    have len : (bits r).length = 256 := by simp [bits]
+    have pad : (List.replicate 1736 (0 : UInt8)).length = 1736 := List.length_replicate
+    generalize List.replicate 1736 (0 : UInt8) = z at pad ⊢
+    have u : (bits r ++ (z ++ m)).take 256 = bits r := List.take_left' len
+    have c : (bits r ++ (z ++ m)).drop 1992 = m := by
+      rw [← List.append_assoc]
+      exact List.drop_left' (by rw [List.length_append, len, pad])
+    refine ⟨by simp only [List.length_append, len, pad]; omega, ?_⟩
+    show some (⟨k', (bits r ++ (z ++ m)).take 256, [], (bits r ++ (z ++ m)).drop 1992, 0⟩ : L1EpochEnvelope) = _
+    rw [u, c]
+  · intro k' a r _
+    have h : ∃ r', bits r' = bits r := ⟨r, rfl⟩
+    show (if h : ∃ r', bits r' = bits r then h.choose else 0) = r
+    rw [dite_eq_left h]
+    exact bits_inj h.choose_spec
 
 def seal_l1_epoch_envelope (s : Scheme) (k : EpochKey) (a r : Digest) (m : Bytes) :
     L1EpochEnvelope :=
@@ -222,6 +265,7 @@ theorem forward_erasure_after_lag_drain (s : Scheme) (keys : KeyStore) (log : Li
   simp [Settleable, HonestSeatReleases, erase, ne]
 
 #assert_std_axioms
+  scheme_exists
   assigned_entry_opens
   position_free_concurrent_submission_collision_free
   unfinalized_envelope_zero_honest_shares

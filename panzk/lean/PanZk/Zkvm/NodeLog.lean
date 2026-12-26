@@ -10,7 +10,8 @@ the disk whole, and of that one any blocks may be missing, in the middle too: th
 
 What it takes of the disk is that it writes in blocks no shorter than a header, 24 bytes, each of which arrives or does not (`Left.of_blocks`; a sector has 512). With single bytes missing it is false:
 `tooth_single_bytes`. The other thing that it takes is `Unforged`: that no damaged frame passes for a whole one, at its beginning or, with a later number, inside. That is what the checksum is for. It has no key, so a stranger
-whose bytes are in a frame can make the second half false; the reader may then call the log damaged. Even if a damaged length reaches or passes the end of the file, a whole later frame rules out truncation.
+whose bytes are in a frame can make the second half false; the reader may then call the log damaged. Wherever a whole later frame begins,
+also behind a damaged length that reaches or passes the end of the file, the reader does not end the log before it (`a_later_frame_is_not_cut_off`).
 What a payload says is not modelled: here every payload is a record.
 -/
 
@@ -298,6 +299,31 @@ theorem reads_after_a_power_cut {l : List Bytes} {p r : Bytes} (small : ∀ q �
     simp only [log, List.append_nil] at one
     exact Or.inr (by rw [same, one]; rfl)
   · exact Or.inl (by rw [none]; simp)
+
+theorem scan_goes_on {n : Nat} {r : Bytes} (g : GoesOn C r n) : scan C n r ≠ some [] := by
+  have long : ¬ r.length < 24 := by
+    obtain ⟨i, _, _, w, _⟩ := g
+    have := w.2.1
+    rw [List.length_drop] at this; omega
+  rw [scan, dite_eq_right long]
+  split
+  · simp [g]
+  split
+  · simp
+  split
+  · simp [g]
+  split
+  · simp [g]
+  split <;> simp
+
+/-- **A record is not cut off with what is damaged before it.** Where a whole frame of a later number begins anywhere in what follows the records `l`, the log does not read as `l`: it is damaged, or it goes on. -/
+theorem a_later_frame_is_not_cut_off {l : List Bytes} {r : Bytes} (small : ∀ p ∈ l, p.length ≤ most) (few : l.length ≤ 2 ^ 64)
+    (g : GoesOn C r l.length) : scan C 0 (log C 0 l ++ r) ≠ some l := by
+  rw [scan_log l 0 r small (by omega), Nat.zero_add]
+  intro h
+  obtain ⟨t, e, same⟩ := Option.map_eq_some_iff.1 h
+  have none : t = [] := by simpa using same
+  exact scan_goes_on g (none ▸ e)
 
 /-- Where not even the header arrived nothing can pass for a frame, whatever the checksum is. -/
 theorem unforged_short {n : Nat} {r : Bytes} (short : r.length < 24) : Unforged C n r :=
