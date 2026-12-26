@@ -33,6 +33,9 @@ use crate::solana_squared::atomic::panel;
 use crate::solana_squared::evidence::{StepChain, step_account};
 use crate::solana_squared::{Account, Digest, VkAccount};
 
+#[path = "mosaic.rs"]
+pub mod mosaic;
+
 #[path = "closed_program.rs"]
 pub mod program;
 
@@ -233,6 +236,8 @@ impl KeyList {
 /// What shows a claim to the program.
 #[derive(Clone, Debug)]
 pub enum Shown {
+    /// A proof of the registered venue relation and the private inputs for the closed book.
+    Mosaic(Box<mosaic::Presentation>),
     /// Evidence of writes: the message that an entry of the queue ordered.
     Order(Order),
     /// A change of key: the one-time signature of the account's present key, of [`consent_of`].
@@ -375,6 +380,7 @@ impl Lanes {
 /// A batch whose every claim the program checks.
 #[derive(Clone)]
 pub struct Closed {
+    mosaic: bool,
     batch: Batch,
     names: Opening,
     /// The claims' tape, for a batch whose own ends at a multiple of two cells; the digests it points to, which come after it; and its words that point.
@@ -461,12 +467,17 @@ impl Closed {
         }
         let mut lanes = Lanes::default();
         for (i, (c, s)) in batch.claims.iter().zip(shown).enumerate() {
+            if let Shown::Mosaic(presentation) = s {
+                presentation.append(&batch.inst, c, &mut lanes.tape).map_err(|e| format!("claim {i}: {e}"))?;
+                continue;
+            }
             let what = "a transfer that the queue ordered, a leg or a change of key that the key says, a leg that the program its key is takes, or a key that the floor lists";
             lanes.claim(c, s, &names).ok_or_else(|| format!("claim {i} is not one that the program checks: {what}"))?;
         }
         lanes.tape.extend([END, 0, 0, 0]);
         let Lanes { tape, far, refs, cells, to_cells, from_cells } = lanes;
-        Ok(Closed { batch, names, tape, far, refs, cells, to_cells, from_cells })
+        let mosaic = shown.iter().any(|s| matches!(s, Shown::Mosaic(_)));
+        Ok(Closed { mosaic, batch, names, tape, far, refs, cells, to_cells, from_cells })
     }
 
     pub fn ledger(&self) -> &Ledger {
@@ -475,6 +486,11 @@ impl Closed {
 
     pub fn batch(&self) -> &Batch {
         &self.batch
+    }
+
+    /// The book whose key and activation counts this batch needs for L1.
+    pub fn program(&self) -> &'static SemVmProgram {
+        if self.mosaic { mosaic::book() } else { closed_book() }
     }
 
     fn arena(&self) -> Vec<u64> {
@@ -498,7 +514,7 @@ impl Closed {
     }
 
     fn execute(&self, arena: Vec<u64>) -> Result<SemExecution, StepError> {
-        let exec = closed_book().execute_with_args(0, 0, 0, &self.batch.inst, FUEL, self.batch.pre, arena)?;
+        let exec = self.program().execute_with_args(0, 0, 0, &self.batch.inst, FUEL, self.batch.pre, arena)?;
         if exec.statement.outcome != SemOutcome::Ok {
             return Err(StepError::Refused);
         }
@@ -519,19 +535,21 @@ impl Closed {
     pub fn prove(self, profile: BinZkProfile, entropy: [u8; 32]) -> Result<(ClosedZk, Ledger), StepError> {
         let exec = self.run()?;
         let s = &exec.statement;
-        let proof = closed_book().prove(&exec, &SemProveOptions::new(SemHidingPolicy::new(profile, Destination::Offchain), entropy))?;
-        Ok((ClosedZk { post: s.settled_root, acts: s.outs[0], ret0: s.ret0, fuel_out: s.fuel_out, proof }, self.batch.ledger))
+        let proof = self.program().prove(&exec, &SemProveOptions::new(SemHidingPolicy::new(profile, Destination::Offchain), entropy))?;
+        Ok((ClosedZk { mosaic: self.mosaic, post: s.settled_root, acts: s.outs[0], ret0: s.ret0, fuel_out: s.fuel_out, proof }, self.batch.ledger))
     }
 
     /// Close the batch with a proof for L1 in a room of the counts `room`, and the ledger after it. The proof names no claim.
     pub fn prove_l1(self, opening: Opening1, room: &SemTileCounts, entropy: [u8; 32]) -> Result<(L1Proof, Ledger), StepError> {
-        Ok((L1Proof::of(closed_book(), self.run()?, opening, room, entropy)?, self.batch.ledger))
+        Ok((L1Proof::of(self.program(), self.run()?, opening, room, entropy)?, self.batch.ledger))
     }
 }
 
 /// A closed batch, proved ([`Closed::prove`]).
 #[derive(Clone, Debug)]
 pub struct ClosedZk {
+    /// Select one of the two fixed book keys.
+    pub mosaic: bool,
     /// The ledger's root after.
     pub post: Root,
     /// How many actions it has.
@@ -543,13 +561,14 @@ pub struct ClosedZk {
 
 impl ClosedZk {
     /// Check that a batch of the instance `inst` takes the ledger under `pre` to one under `self.post`, taking in `deposits` and paying `exits`, in order.
-    /// Nothing is left to be checked (Lean `closed_settles`).
+    /// The base book has Lean theorem `closed_settles`. The venue extension also checks the registered SLBC rows.
     pub fn verify(&self, inst: &Root, pre: &Root, deposits: &[Crossing], exits: &[Crossing], profile: BinZkProfile) -> Result<(), SemVmError> {
         if deposits.iter().chain(exits).any(|x| x.lamports() >= LIMIT) {
             return Err(SemVmError::InvalidStatement("an amount the program does not take".into()));
         }
         let st = batch_statement(inst, pre, &self.post, self.acts, &ZERO, [deposits, exits], [super::FUEL, self.ret0, self.fuel_out]);
-        closed_book().verify(&st, &self.proof, &SemHidingPolicy::new(profile, Destination::Offchain))
+        let program = if self.mosaic { mosaic::book() } else { closed_book() };
+        program.verify(&st, &self.proof, &SemHidingPolicy::new(profile, Destination::Offchain))
     }
 }
 

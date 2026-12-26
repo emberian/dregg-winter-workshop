@@ -1,0 +1,454 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//! Venue accounts for the Mosaic closed step book.
+//!
+//! A registration names one exact Lean circuit. A prover supplies its SLRN inputs and a
+//! proof bound to the instance and leg. The batch maker verifies the proof and places the
+//! expanded witness on the private tape. The L1 book checks the circuit rows itself.
+//! No extra verifier result or committee key is an input to the book.
+
+use std::sync::OnceLock;
+
+use dsig_binfield::{BinZkProfile, Destination};
+use dsig_field::rng::XofRng;
+use dsig_slab::mosaic_vk::MosaicVkArtifact;
+use dsig_slab::slab_circuit::{LoadedSlabCircuit, SlabCircuitProof, prove_slab_circuit, verify_slab_circuit};
+
+use super::{Claim, Digest, Moves, Root, SemVmProgram, Shown, StateAbi, ZERO, chain, h, wide};
+use crate::solana_squared::bounty::{KernelLeg, Paid, pays_finder};
+use crate::solana_squared::step::short;
+use crate::solana_squared::LegStatement;
+use crate::solana_squared::scoring_dealer::{DealerMove, ScoringDealerLeg, FEE_BPS_DENOM, dealer_leg_sub_asset};
+use crate::solana_squared::dark_ladder::{DarkLadderClearPublicInputs, DarkLadderLeg, DarkLadderMove};
+
+const PROFILE: BinZkProfile = BinZkProfile::Standard128;
+const LIMIT: u64 = 1 << 62;
+
+pub fn book() -> &'static SemVmProgram {
+    static BOOK: OnceLock<SemVmProgram> = OnceLock::new();
+    BOOK.get_or_init(|| {
+        let bytes = include_bytes!("../../../artifacts/polytope_margin/mosaic.semstate");
+        let program = SemVmProgram::from_lean_state_book_bytes(bytes).expect("Lean venue book");
+        assert_eq!(program.state_abi(), Some(StateAbi { nargs: 4, nouts: 13 }));
+        program
+    })
+}
+
+/// The order of the appended regions in Lean `Book.Mosaic.circuits`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum Venue {
+    ScoringDealer,
+    DarkLadder,
+    PolytopeMargin,
+    KernelBounty,
+}
+
+pub struct Registration {
+    venue: Venue,
+    circuit: LoadedSlabCircuit,
+    order: &'static [u8],
+    artifact: MosaicVkArtifact,
+}
+
+impl Venue {
+    pub fn registration(self) -> &'static Registration {
+        static ENTRIES: [OnceLock<Registration>; 4] = [const { OnceLock::new() }; 4];
+        ENTRIES[self as usize].get_or_init(|| {
+            macro_rules! pair {
+                ($name:literal) => {
+                    (
+                        include_bytes!(concat!("../../../artifacts/polytope_margin/", $name, ".slbc")).as_slice(),
+                        include_bytes!(concat!("../../../artifacts/polytope_margin/", $name, ".slrn")).as_slice(),
+                    )
+                };
+            }
+            let (bytes, order) = match self {
+                Self::ScoringDealer => pair!("dealer"),
+                Self::DarkLadder => pair!("ladder"),
+                Self::PolytopeMargin => pair!("bands4"),
+                Self::KernelBounty => pair!("bounty"),
+            };
+            let circuit = LoadedSlabCircuit::from_slbc_bytes(bytes).expect("Lean SLBC");
+            let artifact = MosaicVkArtifact::from_circuit(&circuit);
+            Registration { venue: self, circuit, order, artifact }
+        })
+    }
+
+    /// Accept only the canonical artifact for the requested relation, including its GBF root.
+    pub fn register(self, bytes: &[u8]) -> Result<&'static Registration, String> {
+        let entry = self.registration();
+        if MosaicVkArtifact::from_mosvk_bytes(bytes).as_ref() != Some(&entry.artifact) || bytes != entry.mosvk() {
+            return Err("unregistered SSQMOSVK1 program".into());
+        }
+        Ok(entry)
+    }
+}
+
+impl Registration {
+    pub fn mosvk(&self) -> Vec<u8> {
+        self.artifact.to_mosvk_bytes()
+    }
+
+    /// Lean `MosaicVkRegistry.mosaicVkToDigest50`.
+    pub fn digest(&self) -> Digest {
+        let mut d = [0; 50];
+        d[..9].copy_from_slice(b"SSQMOSVK1");
+        d[16..48].copy_from_slice(&self.artifact.vk);
+        d
+    }
+
+    /// The step ledger has four words. Keep all 32 bytes of the program key.
+    pub fn step_key(&self) -> Root {
+        std::array::from_fn(|i| u64::from_le_bytes(self.artifact.vk[8*i..8*i+8].try_into().unwrap()))
+    }
+
+    fn prepare(&self, inputs: &[u64], asset: u64, aux: [Root; 3]) -> Result<Transition, String> {
+        let w = self.circuit.run(self.order, inputs).map_err(|e| format!("venue order: {e:?}"))?;
+        let public: Vec<_> = self.circuit.pub_io_words().iter().map(|&i| w[i]).collect();
+        self.circuit.check_witness(&public, &w).map_err(|e| format!("venue witness: {e:?}"))?;
+        let dg = |j| -> Root { w[j..j+4].try_into().unwrap() };
+        let (before, after, moves) = match self.venue {
+            Venue::ScoringDealer if asset != 0 && [15, 20, 17, 22].iter().all(|&j| w[j] < LIMIT) && w[18..20] == w[23..25] => {
+                let terms = chain(&[dg(8), dg(31), dg(35), [w[39], asset, 0, 0]]);
+                let moves = Moves { lamports: w[20] as i64 - w[15] as i64, asset, amount: w[22] as i64 - w[17] as i64 };
+                (h(terms, dg(0)), h(terms, dg(4)), moves)
+            }
+            Venue::DarkLadder if asset != 0 && aux[0][0] <= 4 && aux[0][1] < LIMIT && w[6] < LIMIT => {
+                let [cursor, quote, ..] = aux[0];
+                let terms = h(dg(0), [asset, w[8], w[9], 0]);
+                let moves = Moves { lamports: w[6] as i64 - quote as i64, asset, amount: cursor as i64 - w[4] as i64 };
+                (h(terms, aux[0]), h(terms, [w[4], w[6], 0, 0]), moves)
+            }
+            Venue::PolytopeMargin if w[0] < LIMIT => {
+                let prior = dg(307);
+                (prior, h(prior, [w[0], 1, 0, 0]), Moves::lamports(w[0] as i64))
+            }
+            Venue::KernelBounty if w[4] < LIMIT => {
+                let prior = chain(&[aux[0], aux[1], aux[2], [w[0], w[1], w[3], w[4]]]);
+                (prior, h(aux[1], [w[1], w[5], 0, 0]), Moves::lamports(-(w[6] as i64)))
+            }
+            _ => return Err("unsupported venue balance or asset".into()),
+        };
+        Ok(Transition { venue: self.venue, before, after, moves, aux, public, witness: w })
+    }
+}
+
+/// Private prover data. Only the commitments, key and movements are needed to construct the transaction.
+#[derive(Clone)]
+pub struct Transition {
+    venue: Venue,
+    before: Root,
+    after: Root,
+    moves: Moves,
+    aux: [Root; 3],
+    public: Vec<u64>,
+    witness: Vec<u64>,
+}
+
+impl Transition {
+    /// The three-outcome market relation. Column zero trades on this asset.
+    pub fn dealer(asset: u64, inputs: &[u64; 85]) -> Result<Self, String> {
+        Venue::ScoringDealer.registration().prepare(inputs, asset, [ZERO; 3])
+    }
+
+    /// Four unit lots. The prior balance is the prefix at the previous cursor.
+    pub fn ladder(asset: u64, cursor: usize, inputs: &[u64; 14]) -> Result<Self, String> {
+        let prices = inputs[10..].get(..cursor).ok_or("previous cursor")?;
+        let quote = prices.iter().try_fold(0u64, |a, b| a.checked_add(*b)).ok_or("previous quote")?;
+        Venue::DarkLadder.registration().prepare(inputs, asset, [[cursor as u64, quote, 0, 0], ZERO, ZERO])
+    }
+
+    /// Check that a native market trade and the market witness describe the same change.
+    /// The resulting account is registered under the Mosaic key, with the circuit commitments.
+    pub fn dealer_leg(home: &Digest, leg: &ScoringDealerLeg, inputs: &[u64; 85]) -> Result<Self, String> {
+        let DealerMove::Trade { fill } = &leg.action else { return Err("expected a dealer fill".into()) };
+        let (after, gain) = leg.step()?;
+        let prior = &leg.before;
+        let asset = dealer_leg_sub_asset(home, 0);
+        let t = Self::dealer(asset, inputs)?;
+        let physical = leg.claims_moved(home);
+        let shift = i128::from(inputs[15]).checked_sub(prior.cash).ok_or("dealer offset")?;
+        if prior.states.len() != 3 || prior.states.iter().any(|s| s.len() != 3)
+            || !prior.states.iter().flatten().eq(&inputs[31..40])
+            || inputs[8..12] != [prior.b, prior.kappa_bps, prior.kappa_prime_bps, FEE_BPS_DENOM]
+            || inputs[14] != fill.fee || inputs[17..20] != prior.inventory || inputs[22..25] != after.inventory
+            || after.cash.checked_add(shift) != Some(i128::from(inputs[20]))
+            || i128::from(t.moves.lamports) != gain
+            || (if t.moves.amount == 0 { !physical.is_empty() } else { physical != [(asset, i128::from(t.moves.amount))] })
+        {
+            return Err("dealer witness does not describe the fill".into());
+        }
+        Ok(t)
+    }
+
+    /// A sweep of a backed four-lot vault. Both balances come from the same fixed book.
+    pub fn ladder_leg(leg: &DarkLadderLeg) -> Result<Self, String> {
+        if leg.key.lot_size != 1 || leg.before.book.len() != 4 || !matches!(leg.action, DarkLadderMove::Sweep { .. }) {
+            return Err("expected a sweep of four unit lots".into());
+        }
+        let (after, cash, tokens, result) = leg.step()?;
+        let public = DarkLadderClearPublicInputs::from_clear_result(&after, &result.ok_or("no sweep")?, 0, 4);
+        let mut inputs = [0; 14];
+        inputs[..10].copy_from_slice(&public.to_words());
+        for (price, lot) in inputs[10..].iter_mut().zip(&leg.before.book) { *price = lot.price; }
+        let t = Self::ladder(leg.key.asset, leg.before.cursor, &inputs)?;
+        if (cash, tokens) != (i128::from(t.moves.lamports), i128::from(t.moves.amount)) {
+            return Err("sweep balances disagree".into());
+        }
+        Ok(t)
+    }
+
+    /// Post coverage of four committed bands.
+    pub fn margin(sets: u64, sizes: [u64; 4], salt: [u64; 2]) -> Result<Self, String> {
+        let [a, b, c, d] = sizes;
+        Venue::PolytopeMargin.registration().prepare(&[sets, a, b, c, d, salt[0], salt[1]], 0, [ZERO; 3])
+    }
+
+    /// Provision a single approved improvement. Validate the certificate and payout before
+    /// registration. The book enforces the committed pair, transaction and capped saving.
+    pub fn bounty(leg: &KernelLeg, key: Root, tx: Root) -> Result<Self, String> {
+        if !leg.terms.fits() {
+            return Err("invalid kernel terms".into());
+        }
+        let (after, _, paid) = leg.before.after(&leg.terms, &leg.action)?;
+        let Paid::Finder(finder, prize) = paid else { return Err("expected a kernel improvement".into()) };
+        let old = u64::try_from(leg.before.weight(&leg.terms)?).map_err(|_| "old weight too large")?;
+        let new = u64::try_from(after.weight(&leg.terms)?).map_err(|_| "new weight too large")?;
+        let prior = leg.before.commitment(&leg.terms)?;
+        let next = after.commitment(&leg.terms)?;
+        let st = LegStatement { tx: wide(&tx), key: wide(&key), nonce: 0, slot: 0, before: prior, after: next, deltas: vec![] };
+        pays_finder(&leg.salt, leg.payout, &st, &finder, prize)?;
+        let inputs = [old, new, old.checked_sub(new).ok_or("no saving")?, leg.terms.reward, leg.before.bounty, after.bounty, prize];
+        Venue::KernelBounty.registration().prepare(&inputs, 0, [short(&prior), short(&next), tx])
+    }
+
+    pub fn before(&self) -> Root {
+        self.before
+    }
+
+    pub fn after(&self) -> Root {
+        self.after
+    }
+
+    pub fn moves(&self) -> Moves {
+        self.moves
+    }
+
+    pub fn vk(&self) -> Root {
+        self.venue.registration().step_key()
+    }
+
+    fn context(&self, inst: &Root, claim: &Claim) -> Result<Vec<u8>, String> {
+        let Claim::Leg { commitment, before, vk, moves, nonce, tx, .. } = claim else { return Err("expected a leg".into()) };
+        if *commitment != self.after || *before != self.before || *vk != self.vk() || *moves != self.moves
+            || (matches!(self.venue, Venue::PolytopeMargin | Venue::KernelBounty) && *nonce != 0)
+            || (self.venue == Venue::KernelBounty && *tx != self.aux[2])
+        {
+            return Err("wrong venue leg".into());
+        }
+        let mut bytes = b"SSQ/MOSAIC/LEG/v1".to_vec();
+        bytes.extend(self.venue.registration().digest());
+        bytes.extend(wide(&claim.digest(inst).ok_or("leg digest")?));
+        Ok(bytes)
+    }
+
+    pub fn prove(&self, inst: &Root, claim: &Claim, rng: &mut XofRng) -> Result<SlabCircuitProof, String> {
+        let binding = self.context(inst, claim)?;
+        prove_slab_circuit(&self.venue.registration().circuit, &self.public, &self.witness, &binding, PROFILE, Destination::Offchain, rng)
+            .map_err(|e| format!("venue proof: {e:?}"))
+    }
+
+    pub fn verify(&self, inst: &Root, claim: &Claim, proof: &SlabCircuitProof) -> Result<(), String> {
+        let binding = self.context(inst, claim)?;
+        verify_slab_circuit(&self.venue.registration().circuit, &self.public, &binding, PROFILE, Destination::Offchain, proof)
+            .map_err(|e| format!("venue verification: {e:?}"))
+    }
+
+    pub fn show(self, proof: SlabCircuitProof) -> Shown {
+        Shown::Mosaic(Box::new(Presentation { transition: self, proof }))
+    }
+}
+
+#[derive(Clone)]
+pub struct Presentation {
+    transition: Transition,
+    proof: SlabCircuitProof,
+}
+
+impl std::fmt::Debug for Presentation {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Presentation").field("venue", &self.transition.venue).finish_non_exhaustive()
+    }
+}
+
+impl Presentation {
+    pub(super) fn append(&self, inst: &Root, claim: &Claim, tape: &mut Vec<u64>) -> Result<(), String> {
+        let t = &self.transition;
+        t.verify(inst, claim, &self.proof)?;
+        let Claim::Leg { tx, key, commitment, moves, before, vk, nonce, slot } = claim else { return Err("expected a leg".into()) };
+        tape.extend([super::PROGRAM + super::program::programs().len() as u64 + t.venue as u64, 0, 0, 0]);
+        tape.extend([*tx, *key, *commitment, moves.words(), *before, *vk, [*nonce, *slot, 0, 0]].as_flattened());
+        tape.extend(t.aux.as_flattened());
+        tape.extend_from_slice(&t.witness);
+        tape.resize(tape.len().next_multiple_of(4), 0);
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use super::super::{Auth, Batch, Closed, Keys, Ledger, Opening, StepLeg, Transaction, tx_of};
+    use crate::solana_squared::{dark_ladder::dark_ladder_book_commit, scoring_dealer::scoring_dealer_state_commit, step::{account, l1, l1_claims}};
+
+    const NAMES: Opening = Opening { id: [0xA5; 50], chain: [41; 50] };
+    const KEY: Root = [301, 2, 3, 4];
+    const PAYER: Root = [302, 2, 3, 4];
+
+    #[test]
+    fn only_the_exact_registered_circuit_is_accepted() {
+        for venue in [Venue::ScoringDealer, Venue::DarkLadder, Venue::PolytopeMargin, Venue::KernelBounty] {
+            let mut bytes = venue.registration().mosvk();
+            let reg = venue.register(&bytes).unwrap();
+            assert_eq!(&reg.digest()[..9], b"SSQMOSVK1");
+            assert_eq!(&reg.digest()[16..48], &wide(&reg.step_key())[..32]);
+            assert!(venue.register(&bytes[..bytes.len()-1]).is_err());
+            *bytes.last_mut().unwrap() ^= 1;
+            assert!(venue.register(&bytes).is_err());
+        }
+        assert!(Venue::ScoringDealer.register(&Venue::DarkLadder.registration().mosvk()).is_err());
+    }
+
+    fn dealer() -> Transition {
+        let q = 1 << 62;
+        let mut inputs = [0; 85];
+        inputs[..4].copy_from_slice(&scoring_dealer_state_commit(10, 2, &[0; 3]));
+        inputs[4..8].copy_from_slice(&scoring_dealer_state_commit(11, 2, &[0; 3]));
+        inputs[8..15].copy_from_slice(&[1, 0, 0, 10_000, 0, 1, 0]);
+        inputs[15..17].copy_from_slice(&[10, 2]);
+        inputs[20..22].copy_from_slice(&[11, 2]);
+        inputs[25..31].copy_from_slice(&[q, 0, 0, 1, 1, 1]);
+        for j in [31, 34, 37] { inputs[j] = q; }
+        inputs[40] = 9999;
+        for j in [52, 63, 74] {
+            inputs[j..j+11].copy_from_slice(&[0, 0, 0, q/4, 3, 0, u64::MAX, 0, 0, 0, 0]);
+        }
+        Transition::dealer(7, &inputs).unwrap()
+    }
+
+    fn ladder() -> Transition {
+        let mut inputs = [0; 14];
+        inputs[..4].copy_from_slice(&dark_ladder_book_commit(&[10, 20, 30, 40]));
+        inputs[4..].copy_from_slice(&[2, 2, 30, 25, 0, 4, 10, 20, 30, 40]);
+        Transition::ladder(7, 1, &inputs).unwrap()
+    }
+
+    fn check(t: Transition) {
+        let inst = NAMES.instance();
+        let mut claim = Claim::Leg { tx: [8; 4], key: KEY, commitment: t.after, moves: t.moves, before: t.before, vk: t.vk(), nonce: 0, slot: 7 };
+        let proof = t.prove(&inst, &claim, &mut XofRng::from_seed([132; 32])).unwrap();
+        t.verify(&inst, &claim, &proof).unwrap();
+        assert!(t.verify(&ZERO, &claim, &proof).is_err());
+        if let Claim::Leg { slot, .. } = &mut claim { *slot += 1; }
+        assert!(t.verify(&inst, &claim, &proof).is_err());
+        if let Claim::Leg { moves, .. } = &mut claim { moves.lamports += 1; }
+        assert!(t.context(&inst, &claim).is_err());
+    }
+
+    #[test]
+    fn dealer_leg_proof() { check(dealer()); }
+
+    #[test]
+    fn ladder_leg_proof() {
+        use crate::solana_squared::dark_ladder::{DarkLadderKey, DarkLadderVault, LadderLot};
+        let book = [10, 20, 30, 40].map(|price| LadderLot { owner: [2; 32], bin_id: price, price }).to_vec();
+        let leg = DarkLadderLeg {
+            key: DarkLadderKey { asset: 7, lot_size: 1, number: 0 },
+            before: DarkLadderVault::new(book, 1).unwrap(),
+            action: DarkLadderMove::Sweep { delta_lots: 1 },
+            signature: None,
+        };
+        let t = Transition::ladder_leg(&leg).unwrap();
+        assert_eq!(t.before(), ladder().before());
+        assert_eq!(t.after(), ladder().after());
+        check(t);
+    }
+
+    #[test]
+    fn kernel_improvement_is_strict_and_reward_capped() {
+        let reg = Venue::KernelBounty.registration();
+        let aux = [[6; 4], [7; 4], [8; 4]];
+        check(reg.prepare(&[5, 4, 1, 100, 80, 0, 80], 0, aux).unwrap());
+        assert!(reg.prepare(&[5, 5, 0, 100, 80, 80, 0], 0, aux).is_err());
+        assert!(reg.prepare(&[5, 4, 1, 100, 80, 1, 79], 0, aux).is_err());
+        assert!(reg.prepare(&[5, 4, 1, 5, 80, 70, 10], 0, aux).is_err());
+    }
+
+    fn make_batch(t: Transition) -> (Batch, Shown) {
+        let payer = Keys::new([31; 32]);
+        let mut venue = account(&t.vk(), &t.before);
+        if t.moves.amount < 0 {
+            let crate::solana_squared::Account::Vk(a) = &mut venue else { unreachable!() };
+            a.port.push((t.moves.asset, -i128::from(t.moves.amount)));
+        }
+        let genesis = Ledger::genesis(vec![(KEY, venue), (PAYER, account(&payer.vk(), &ZERO))], &[]).unwrap();
+        let mut batch = Batch::new(NAMES.instance(), &genesis);
+        batch.deposit(PAYER, 1000).unwrap();
+        if t.moves.lamports < 0 {
+            batch.deposit(KEY, t.moves.lamports.unsigned_abs()).unwrap();
+        }
+        let salt = [7; 4];
+        let tx = tx_of(&salt, &[], [KEY, PAYER].into_iter());
+        let payment = Moves { lamports: -t.moves.lamports - 5, asset: t.moves.asset, amount: -t.moves.amount };
+        let sign = payer.sign(0, &batch.leg_digest(&tx, &PAYER, &ZERO, &payment).unwrap()).unwrap();
+        let legs = vec![
+            StepLeg { key: KEY, commitment: t.after, moves: t.moves, auth: Auth::Claimed },
+            StepLeg { key: PAYER, commitment: ZERO, moves: payment, auth: Auth::Signed(sign) },
+        ];
+        batch.transaction(&Transaction { salt, legs, fee: 5, ..Transaction::default() }).unwrap();
+        let proof = t.prove(batch.instance(), &batch.claims()[0], &mut XofRng::from_seed([4; 32])).unwrap();
+        (batch, t.show(proof))
+    }
+
+    fn posting() -> (Batch, Shown) {
+        make_batch(Transition::margin(20, [12, 13, 20, 9], [8, 9]).unwrap())
+    }
+
+    #[test]
+    fn venue_book_checks_the_other_three_lanes() {
+        let tx = tx_of(&[7; 4], &[], [KEY, PAYER].into_iter());
+        let bounty = Venue::KernelBounty.registration().prepare(&[5, 4, 1, 100, 80, 0, 80], 0, [[6; 4], [7; 4], tx]).unwrap();
+        for t in [bounty, ladder(), dealer()] {
+            let venue = t.venue;
+            let (batch, shown) = make_batch(t);
+            let mut closed = Closed::of(batch, NAMES, &[shown]).unwrap();
+            let run = closed.run().unwrap_or_else(|e| panic!("{venue:?}: {e:?}"));
+            assert_eq!(run.statement.outs[1..5], ZERO);
+            closed.tape[44] ^= 1;
+            assert!(closed.run().is_err(), "{venue:?}");
+        }
+    }
+
+    #[test]
+    fn closed_book_checks_rows_even_after_host_verification() {
+        let (batch, shown) = posting();
+        assert!(Closed::of(batch.clone(), NAMES, &[]).is_err());
+        let closed = Closed::of(batch, NAMES, &[shown]).unwrap();
+        assert_eq!(closed.run().unwrap().statement.outs[1..5], ZERO);
+        for i in [4 + 20, 4 + 24, 44 + 1, 44 + 307] {
+            let mut bad = closed.clone();
+            bad.tape[i] ^= 1;
+            assert!(bad.run().is_err(), "accepted changed tape word {i}");
+        }
+    }
+
+    #[test]
+    fn l1_discharges_a_margin_posting() {
+        let (batch, shown) = posting();
+        let (proof, ledger) = l1_claims::prove_mosaic(batch, NAMES, &[shown], l1::Opening1::EVERYDAY, [9; 32]).unwrap();
+        assert_eq!(proof.statement.settled_root, ledger.root());
+        assert_eq!(proof.statement.outs[1..5], ZERO);
+        assert_eq!(proof.program.book_digest(), book().book_digest());
+        proof.verify().unwrap();
+    }
+}
