@@ -2283,7 +2283,7 @@ def batch_of(c, wide, asked, alone):
                            for n, x in json.loads((d / "census.json").read_text())["crates"].items() if x["tests"]}
         except (OSError, ValueError, KeyError):          # the step above is red then, and names its log
             pass
-        S["findings"] = dict(Counter(l.split("\t")[-1].partition(":")[0] for f in (src / "scripts/lean_known_findings").glob("*.tsv") for l in f.read_text().splitlines()))
+        S["findings"] = dict(Counter(l.split("\t")[-1].partition(":")[0].partition(" [")[0] for f in (src / "scripts/lean_known_findings").glob("*.tsv") for l in f.read_text().splitlines()))
     together, single = {}, []
     for g in light:
         together.setdefault((g["sha"], g["env"]), []).append(g) if mergeable(g) else single.append([g])
