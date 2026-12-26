@@ -126,12 +126,25 @@ def read(p):
     return cat.stdout.read(size + 1)[:-1].decode(errors="replace")
 toml = functools.cache(lambda p: tomllib.loads(read(p)) if p in tracked else {})
 
+# One immutable revision per invocation. A file can be reached from many
+# crate roots. Only path resolution depends on the current roots and seen set.
+@functools.cache
+def source(f):
+    return plain(read(f))
+
+@functools.cache
+def module_decls(f):
+    src = source(f)
+    if not re.search(r"mod\s+\w+\s*;", src):  # leaf module, no attribute scan needed
+        return ()
+    return re.findall(r"((?:#\[[^\n]*\]\s*)*)(?:pub(?:\([^)]*\))?\s+)?mod\s+(\w+)\s*;", src)
+
 def modules(f, seen, roots):
     """The file and all that its `mod` lines name, but for tests."""
     if f in seen or f not in tracked:
         return seen
     seen.add(f)
-    for attrs, m in re.findall(r"((?:#\[[^\n]*\]\s*)*)(?:pub(?:\([^)]*\))?\s+)?mod\s+(\w+)\s*;", plain(read(f))):
+    for attrs, m in module_decls(f):
         if "cfg(test)" in attrs:
             continue
         here, named = os.path.dirname(f), re.search(r'#\[path = "([^"]+)"\]', attrs)
@@ -142,6 +155,7 @@ def modules(f, seen, roots):
         modules(f"{inner}/{m}.rs", seen, roots), modules(f"{inner}/{m}/mod.rs", seen, roots)
     return seen
 
+@functools.cache
 def of_crate(x):
     """The sources of the crate in `x`, but for tests."""
     d, more = x
@@ -162,7 +176,7 @@ def crate_reads(d, more):
                 deps.append(os.path.normpath(os.path.join(under, s["path"])))
     found = set()
     for f in of_crate((d, more)):
-        src = re.split(r"#\[cfg\(test\)\]\s*mod \w+ \{", plain(read(f)))[0]
+        src = re.split(r"#\[cfg\(test\)\]\s*mod \w+ \{", source(f))[0]
         found |= {made(p) for m in inc.finditer(src) for p in paths(src, m, f) if p not in tracked} - {None}
     return found, deps
 
