@@ -689,14 +689,35 @@ structure PoolTerms where
   bound : ∀ t out, (binding t out).length = 4
   gate : Option Gate
 
+/-- What a leg shows a pool's gate beside its spend: a presentation, and the public words of a JoinSplit proof of the spend's nullifier: the root it is under,
+its second nullifier, its two commitments, its asset, what it withdraws and its fee, its route and its two links. -/
+structure GateWords where
+  p : Presentation
+  root : List (BitVec 64)
+  nf : List (BitVec 64)
+  cm₀ : List (BitVec 64)
+  cm₁ : List (BitVec 64)
+  asset : List (BitVec 64)
+  withdraw : BitVec 64
+  fee : BitVec 64
+  recipient : List (BitVec 64)
+  relayer : List (BitVec 64)
+  chain : List (BitVec 64)
+  link₀ : List (BitVec 64)
+  link₁ : List (BitVec 64)
+
+/-- The JoinSplit's binding word with the presentation's port as its memo. -/
+def GateWords.binding (g : GateWords) : List (BitVec 64) := joinSplitBinding g.recipient g.relayer g.fee g.withdraw g.chain g.p.admitted.busPortCommit
+
 /-- What a leg of the shielded account carries: the roots that notes may be spent under, the nullifiers there are and the commitments made, the spend's public
-words, and what it takes out of the notes. -/
+words, what it takes out of the notes, and what it shows the gate (read where the pool has one). -/
 structure PoolLeg where
   anchors : List (List (BitVec 64))
   spent : List (List (BitVec 64))
   made : List (List (BitVec 64))
   spend : SpendPub
   out : BitVec 64
+  shown : GateWords
 
 def PoolTerms.words (Z : PoolTerms) (tx : Digest) (x : PoolLeg) : List (BitVec 64) :=
   x.spend.anchor ++ Z.scope ++ x.spend.nf₀ ++ x.spend.nf₁ ++ x.spend.intent ++ x.spend.keep₀ ++ x.spend.keep₁ ++ noteAsset Z.asset ++ [x.out] ++
@@ -706,14 +727,14 @@ def PoolLeg.made' (x : PoolLeg) : List (List (BitVec 64)) := x.made ++ [x.spend.
 
 /-- What the gate checks beside the spend: a JoinSplit proof of the spend's nullifier whose memo is the `DRGLINK/BUS/v1` port of a presentation that the door
 lets in, with its proofs. No public word of these says who the holder is. -/
-structure GateShown (Z : PoolTerms) (G : Gate) (st : LegStatement) (x : PoolLeg) (p : Presentation) (root nf cm₀ cm₁ asset : List (BitVec 64))
-    (withdraw fee : BitVec 64) (recipient relayer chain link₀ link₁ : List (BitVec 64)) : Prop where
-  admits : G.door.Admits G.era G.scope (BitVec.ofNat 64 st.slot) (G.challenge st.tx) p
-  proved : G.door.Proved G.pack p
-  port : p.admitted.busPortCommit.length = 4
-  shaped : root.length = 4 ∧ nf.length = 4 ∧ cm₀.length = 4 ∧ cm₁.length = 4 ∧ asset.length = 4 ∧ link₀.length = 4 ∧ link₁.length = 4
-  sat : ∃ w, (pool5JoinSplitCircuit Z.d).Sat (mkJoinSplitPubIo root Z.scope x.spend.nf₀ nf cm₀ cm₁ asset withdraw fee
-    (joinSplitBinding recipient relayer fee withdraw chain p.admitted.busPortCommit) link₀ link₁) w
+structure GateShown (Z : PoolTerms) (G : Gate) (st : LegStatement) (x : PoolLeg) : Prop where
+  admits : G.door.Admits G.era G.scope (BitVec.ofNat 64 st.slot) (G.challenge st.tx) x.shown.p
+  proved : G.door.Proved G.pack x.shown.p
+  port : x.shown.p.admitted.busPortCommit.length = 4
+  shaped : x.shown.root.length = 4 ∧ x.shown.nf.length = 4 ∧ x.shown.cm₀.length = 4 ∧ x.shown.cm₁.length = 4 ∧ x.shown.asset.length = 4 ∧
+    x.shown.link₀.length = 4 ∧ x.shown.link₁.length = 4
+  sat : ∃ w, (pool5JoinSplitCircuit Z.d).Sat (mkJoinSplitPubIo x.shown.root Z.scope x.spend.nf₀ x.shown.nf x.shown.cm₀ x.shown.cm₁ x.shown.asset
+    x.shown.withdraw x.shown.fee x.shown.binding x.shown.link₀ x.shown.link₁) w
 
 /-- **What the shielded account's verifier checks**: the state before and after, a kept root, new nullifiers, the spend's proof, bound to the transaction, and
 that the account pays what the spend takes out. With a gate, what `GateShown` says too. -/
@@ -726,8 +747,7 @@ structure PoolShown (Z : PoolTerms) (st : LegStatement) (x : PoolLeg) : Prop whe
   known : x.spend.anchor ∈ x.anchors
   fresh : x.spend.nf₀ ∉ x.spent ∧ x.spend.nf₁ ∉ x.spent
   sat : ∃ w, (pool5SpendCircuit Z.d).Sat (Z.words st.tx x) w
-  gated : ∀ G, Z.gate = some G → ∃ p root nf cm₀ cm₁ asset withdraw fee recipient relayer chain link₀ link₁,
-    GateShown Z G st x p root nf cm₀ cm₁ asset withdraw fee recipient relayer chain link₀ link₁
+  gated : ∀ G, Z.gate = some G → GateShown Z G st x
 
 /-- **What the pool pays comes out of notes**: two inputs of the asset, opened with their keys, are worth what leaves and what three new notes take. -/
 theorem pool_leg_pays {Z : PoolTerms} {st : LegStatement} {x : PoolLeg} (h : PoolShown Z st x) :
@@ -742,30 +762,34 @@ theorem pool_leg_pays {Z : PoolTerms} {st : LegStatement} {x : PoolLeg} (h : Poo
   obtain rfl := pub (fun e => by have := h.small.1; rw [e] at this; exact absurd this (by decide))
   exact ⟨e₀, e₁, o₀, o₁, o₂, v₀, v₁, bal, ne⟩
 
-/-- **Notes of a regulated asset are taken out by who has a credential.** Whoever made the presentation holds a credential that the door takes, with a tag
-that is not revoked. The JoinSplit's own memo is the presentation's port. And the note that the spend takes and the JoinSplit's input are one note
-under one key: so the note's owner named that credential. Each exception is a pair of calls of a hash that collide. -/
+/-- **Notes of a regulated asset are taken out by who has a credential.** Whoever made the presentation the leg shows holds a credential that the door
+takes, with a tag that is not revoked. The spend has an opening of the note it takes and the JoinSplit has an opening; every opening of the JoinSplit
+has the presentation's port as its own memo, and the key and place of every opening of the spend's note are its input's: so the note's owner named
+that credential. Each exception is a pair of calls of a hash that collide, at those openings and the words the leg shows. -/
 theorem gated_note_is_a_credential_holders (hG : Dsig.Curves.P256.GroupLaw) {Z : PoolTerms} {st : LegStatement} {x : PoolLeg} (h : PoolShown Z st x)
     {G : Gate} (gate : Z.gate = some G) :
-    ∃ (p : Presentation) (a : DoorAct G.door G.credentials G.scope), G.door.takes a.kind = true ∧ a.tag = p.admitted.scopeTag ∧ a.tag ∉ G.era.revoked ∧
-      ∃ (root nf cm₀ cm₁ asset recipient relayer chain link₀ link₁ : List (BitVec 64)) (withdraw fee e₀ : BitVec 64)
-        (v : ValidInput5 Z.d x.spend.anchor Z.scope x.spend.nf₀ (noteAsset Z.asset) e₀)
-        (V : ValidPool5JoinSplit Z.d root Z.scope x.spend.nf₀ nf cm₀ cm₁ asset withdraw fee
-          (joinSplitBinding recipient relayer fee withdraw chain p.admitted.busPortCommit) link₀ link₁),
-        (V.memoHash = p.admitted.busPortCommit ∨ TraceCollision
-          [(jsBindTag, joinSplitRouteHash V.recipient V.relayer V.targetChainScope ++ [fee, withdraw] ++ V.memoHash),
-           (jsBindTag, joinSplitRouteHash recipient relayer chain ++ [fee, withdraw] ++ p.admitted.busPortCommit)]) ∧
-        (v.skSpend = V.in0.skSpend ∧ v.leafIdx = V.in0.leafIdx ∨ TraceCollision (nullifierCalls v V.in0)) := by
-  obtain ⟨p, root, nf, cm₀, cm₁, asset, withdraw, fee, recipient, relayer, chain, link₀, link₁, g⟩ := h.gated G gate
+    ∃ a : DoorAct G.door G.credentials G.scope, G.door.takes a.kind = true ∧ a.tag = x.shown.p.admitted.scopeTag ∧ a.tag ∉ G.era.revoked ∧
+      (∃ e₀, Nonempty (ValidInput5 Z.d x.spend.anchor Z.scope x.spend.nf₀ (noteAsset Z.asset) e₀)) ∧
+      Nonempty (ValidPool5JoinSplit Z.d x.shown.root Z.scope x.spend.nf₀ x.shown.nf x.shown.cm₀ x.shown.cm₁ x.shown.asset x.shown.withdraw x.shown.fee
+        x.shown.binding x.shown.link₀ x.shown.link₁) ∧
+      ∀ V : ValidPool5JoinSplit Z.d x.shown.root Z.scope x.spend.nf₀ x.shown.nf x.shown.cm₀ x.shown.cm₁ x.shown.asset x.shown.withdraw x.shown.fee
+          x.shown.binding x.shown.link₀ x.shown.link₁,
+        (V.memoHash = x.shown.p.admitted.busPortCommit ∨ TraceCollision
+          [(jsBindTag, joinSplitRouteHash V.recipient V.relayer V.targetChainScope ++ [x.shown.fee, x.shown.withdraw] ++ V.memoHash),
+           (jsBindTag, joinSplitRouteHash x.shown.recipient x.shown.relayer x.shown.chain ++ [x.shown.fee, x.shown.withdraw] ++
+             x.shown.p.admitted.busPortCommit)]) ∧
+        ∀ (e₀ : BitVec 64) (v : ValidInput5 Z.d x.spend.anchor Z.scope x.spend.nf₀ (noteAsset Z.asset) e₀),
+          v.skSpend = V.in0.skSpend ∧ v.leafIdx = V.in0.leafIdx ∨ TraceCollision (nullifierCalls v V.in0) := by
+  have g := h.gated G gate
   obtain ⟨a, takes, tag, live, _⟩ := door_sound hG G.pack G.packs G.door G.shallow.1 G.shallow.2 G.credentials G.grants G.leaves.1 G.leaves.2 G.era
-    G.roots.1 G.roots.2 G.scope _ _ p g.admits g.proved
+    G.roots.1 G.roots.2 G.scope _ _ x.shown.p g.admits g.proved
   obtain ⟨e₀, _, _, _, _, v, _, _, _⟩ := pool_leg_pays h
   obtain ⟨w, sat⟩ := g.sat
   obtain ⟨s1, s2, s3, s4, s5, s6, s7⟩ := g.shaped
-  obtain ⟨V, _⟩ := pool5JoinSplitCircuit_sat_implies_valid Z.d Z.shallow root Z.scope x.spend.nf₀ nf cm₀ cm₁ asset withdraw fee _ link₀ link₁ s1 Z.scope4
-    h.shaped.nf₀ s2 s3 s4 s5 rfl s6 s7 w sat
-  refine ⟨p, a, takes, tag, live, root, nf, cm₀, cm₁, asset, recipient, relayer, chain, link₀, link₁, withdraw, fee, e₀, v, V,
-    joinSplit_names_port V recipient relayer chain _ g.port rfl, ?_⟩
+  obtain ⟨V, _⟩ := pool5JoinSplitCircuit_sat_implies_valid Z.d Z.shallow x.shown.root Z.scope x.spend.nf₀ x.shown.nf x.shown.cm₀ x.shown.cm₁
+    x.shown.asset x.shown.withdraw x.shown.fee _ x.shown.link₀ x.shown.link₁ s1 Z.scope4 h.shaped.nf₀ s2 s3 s4 s5 rfl s6 s7 w sat
+  refine ⟨a, takes, tag, live, ⟨e₀, ⟨v⟩⟩, ⟨V⟩, fun V => ⟨joinSplit_names_port V x.shown.recipient x.shown.relayer x.shown.chain _ g.port rfl,
+    fun _ v => ?_⟩⟩
   exact (same_nullifier_same_note Z.scope4 v V.in0).imp_left fun h => ⟨h.1, h.2.2⟩
 
 end

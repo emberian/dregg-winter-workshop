@@ -93,6 +93,7 @@ premise never established	Dreggference.Evm.Seg.SegChain	run: the receiver's chec
 premise never established	Dreggference.Evm.SegStack.Plain	run: a shape test of the template (no blocks, no lookups)
 premise never established	Dreggference.Evm.SolanaSquaredEvmAccount.ChecksRun	trust: the verifier of Solana's side, at the proof shown: an accepted one means the transfer program ran (SvmRan)
 premise never established	Dreggference.Evm.SolanaSquaredEvmAccount.LeavingShown	run: what the vault checks of a holder's showing: the nodes' hashes from the frozen commitment and the holder's signature
+premise never established	Dreggference.Evm.SolanaSquaredEvmAccount.PoolShown	run: what the shielded account's verifier checks of a leg, with the gate's checks of the presentation the leg shows (CredentialGate.Door.Admits and Door.Proved, run premises of panzk)
 premise never established	Dreggference.Evm.SolanaSquaredEvmAccount.SignedBy	run: the leaving holder's own secp256k1 signature, made with its key
 premise never established	Dreggference.Evm.StateHolds.AcctHeld	run: the account's trie value from its fields and storage root
 premise never established	Dreggference.Evm.StateSuffixRel	meant: the stack-suffix relation of the compile proof

@@ -16,8 +16,8 @@ the proof system argues for:
   that is owed in the statement: `Backed` of the very words whose proof the pinned verifier accepted in this call. It is
   no hypothesis on all proofs, since an argument system has accepting proofs without a trace and only makes them
   hard to find: such a hypothesis would hold of no verifier;
-* `under_batch`: a claim with a path to a settled batch's root is one of the eight, or its path and the tree hold two
-  blocks with one hash, or a block that hashes to zero.
+* `under_batch`: a claim with a path to the root of a batch screened with given openings is one of those eight, or that path
+  and their tree hold two blocks with one hash, or a block that hashes to zero.
 -/
 
 namespace Dreggference.Evm.Erc8551.Verifier
@@ -309,15 +309,17 @@ theorem open_batch {d : Nat} {ds : Nat → Nat} (hd : d < 2 ^ 256) (hds : ∀ k,
         · exact .inr (.inl ⟨_, List.mem_cons_self, _, List.mem_cons_self, c⟩)
   exact key spareLevels p hw hh h
 
-/-- **A claim read by its path is one of the settled eight**, whose verdicts one accepted proof was about. -/
-theorem under_batch {p : Params} {ctx : CallContext} {w : World} {d root : Nat} (hd : d < 2 ^ 256) (u : Under d (batchLog + spareLevels) root)
-    (h : BatchScreened p ctx w root) : ∃ (os : Nat → Opening) (envelope : Bytes) (path : Path), (∀ k, k < 2 ^ batchLog → (os k).Ok) ∧
-      Accepted p ctx w p.batchVk (rootOf (blockBytes (batchPairs p os))) envelope ∧
-      ((∃ k, k < 2 ^ batchLog ∧ d = ((os k).claim p.model p.policy).digest) ∨
-        Clash (path.blocks d) (batchBlocks fun k => ((os k).claim p.model p.policy).digest)) := by
-  obtain ⟨os, envelope, ok, hr, ha⟩ := h
-  obtain ⟨path, h1, h2, h3⟩ := under_path u
-  exact ⟨os, envelope, path, ok, ha, open_batch hd (fun _ => keccak_lt _) path h1 h2 (h3.trans hr)⟩
+/-- **A claim read by its path is one of the screened eight**, and its verdict is the policy's if the batch's circuit has a trace with their
+words; or the path's blocks and the openings' tree hold two blocks with one hash, or one that hashes to zero. The openings are the ones the batch
+was screened with (`BatchScreened`, `settled_batch_means` name them) and the path is the one the claim was read by, so the clash is among the
+blocks of these two. -/
+theorem under_batch {p : Params} {d root : Nat} {os : Nat → Opening} (hd : d < 2 ^ 256) (ok : ∀ k, k < 2 ^ batchLog → (os k).Ok)
+    (hr : root = batchRoot fun k => ((os k).claim p.model p.policy).digest) (path : Path) (hw : path.Words)
+    (hh : path.height = batchLog + spareLevels) (hv : path.value d = root) :
+    (∃ k, k < 2 ^ batchLog ∧ d = ((os k).claim p.model p.policy).digest ∧
+        (Backed (batchCircuit policy batchLog) (batchPairs p os) → (os k).verdict = verdict policy (os k).withdrawal)) ∨
+      Clash (path.blocks d) (batchBlocks fun k => ((os k).claim p.model p.policy).digest) :=
+  (open_batch hd (fun _ => keccak_lt _) path hw hh (hv.trans hr)).imp_left fun ⟨k, hk, e⟩ => ⟨k, hk, e, fun hb => batch_means ok hb k hk⟩
 
 #assert_std_axioms settled_claim_means settled_batch_means under_batch screened_means batch_means step_means refuted_means honest_not_refuted open_batch publicPairs_words batchPairs_words stepPairs_words
 
