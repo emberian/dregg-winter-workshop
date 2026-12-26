@@ -152,6 +152,12 @@ impl Svm {
         Some(L1Account { lamports: a.lamports, owner: a.owner.to_bytes(), executable: a.executable, data: a.data })
     }
 
+    fn receipts(&self, program: &Pubkey, vault: &Address) -> Vec<(Pubkey, L1Account)> {
+        self.svm.get_program_accounts(program).into_iter()
+            .filter(|(_, a)| a.data.get(136..168) == Some(vault.as_slice()))
+            .filter_map(|(k, _)| Some((k, self.account(&k)?))).collect()
+    }
+
     fn owned(&self, program: &Pubkey, len: usize) -> Vec<(Pubkey, L1Account)> {
         let all = self.svm.get_program_accounts(program).into_iter().filter(|a| a.1.data.len() == len);
         all.filter_map(|(k, _)| Some((k, self.account(&k)?))).collect()
@@ -189,9 +195,29 @@ impl LiteSvmRpc {
 
     /// The cluster of a manifest: the vault program `so`, and each program that the ledger runs, fixed for good at its address.
     pub fn of_manifest(m: &NetworkManifest, so: &[u8]) -> Result<Self, String> {
+        Self::with_verifier(m, so, None)
+    }
+
+    fn with_verifier(m: &NetworkManifest, so: &[u8], verifier: Option<&[u8]>) -> Result<Self, String> {
         let rpc = Self::new(&m.program_id()?, so)?;
         for p in &m.programs {
             rpc.add_program(&crate::config::decode_hex_exact("programs.address_hex", &p.address_hex)?, &p.elf()?)?;
+        }
+        if let Some(p) = &m.custody {
+            use crate::vault_program::{last_proof_of, stake_of, trampoline_of};
+            let tramp = m.trampoline_program_id()?.ok_or("missing trampoline program ID")?;
+            rpc.add_program(&tramp, &trampoline_of(None)?.ok_or("emit solift/vault-trampoline or set SOLANA_SQUARED_TRAMPOLINE_SO")?)?;
+            rpc.add_program(&p.stake, &stake_of(None)?.ok_or("emit solift/stake or set SOLANA_SQUARED_STAKE_SO")?)?;
+            let bytes;
+            let verifier = match verifier {
+                Some(so) => so,
+                None => {
+                    bytes = last_proof_of(None)?.ok_or("set SOLANA_SQUARED_LAST_PROOF_SO to the circuit-bound verifier")?;
+                    &bytes
+                }
+            };
+            rpc.add_program(&p.decider, verifier)?;
+            return Ok(rpc);
         }
         if let Some(tramp_id) = m.trampoline_program_id()?
             && let Some(tramp_so) = crate::vault_program::trampoline_of(None)?
@@ -279,7 +305,11 @@ impl LiteSvmRpc {
         // Six decimals, and initialized.
         (mint_data[44], mint_data[45]) = (6, 1);
         let holds = |owner: Address, amount: u64| holding(&mint, &owner, amount);
-        let mut accounts = vec![(mint, mint_data), (m.bond_account()?, holds(m.vault_address()?, 0)), (m.finder_tokens()?, holds(m.finder_pubkey()?, 0))];
+        let vault = m.vault_address()?;
+        let mut accounts = vec![(mint, mint_data), (m.finder_tokens()?, holds(m.finder_pubkey()?, 0))];
+        if m.custody.is_none() {
+            accounts.push((m.bond_account()?, holds(vault, 0)));
+        }
         accounts.extend(holders.iter().map(|(k, n)| (associated_token_address(k, &mint), holds(*k, *n))));
         let mut l = self.lock()?;
         for (key, data) in accounts {
@@ -295,6 +325,10 @@ impl L1Rpc for LiteSvmRpc {
     fn accounts(&self, keys: &[Pubkey]) -> Result<Vec<Option<L1Account>>, String> {
         let l = self.lock()?;
         Ok(keys.iter().map(|k| l.account(k)).collect())
+    }
+
+    fn receipts(&self, program: &Pubkey, vault: &Address) -> Result<Vec<(Pubkey, L1Account)>, String> {
+        Ok(self.lock()?.receipts(program, vault))
     }
 
     fn owned(&self, program: &Pubkey, len: usize) -> Result<Vec<(Pubkey, L1Account)>, String> {
@@ -332,7 +366,11 @@ pub type InMemoryLiteSvmL1 = VaultClient<LiteSvmRpc>;
 impl VaultClient<LiteSvmRpc> {
     /// A new L1 with the program `so_bytes`, the manifest's `$DREGG` and its vault, opened in the genesis state, the operator bonded.
     pub fn open_from_manifest(manifest: &NetworkManifest, so_bytes: &[u8], authority: Keypair, payer: Keypair, operator: Keypair) -> Result<Self, String> {
-        let rpc = LiteSvmRpc::of_manifest(manifest, so_bytes)?;
+        Self::open_with_verifier(manifest, so_bytes, authority, payer, operator, None)
+    }
+
+    pub(crate) fn open_with_verifier(manifest: &NetworkManifest, so_bytes: &[u8], authority: Keypair, payer: Keypair, operator: Keypair, verifier: Option<&[u8]>) -> Result<Self, String> {
+        let rpc = LiteSvmRpc::with_verifier(manifest, so_bytes, verifier)?;
         for k in [&payer, &operator, &authority] {
             rpc.airdrop(&k.pubkey().to_bytes(), PURSE)?;
         }
@@ -416,11 +454,16 @@ impl LiteSvmRpc {
             "getBalance" => with(json!(l.account(&key_of(&p[0])?).map_or(0, |a| a.lamports))),
             "getMinimumBalanceForRentExemption" => Ok(json!(l.svm.minimum_balance_for_rent_exemption(number(&p[0])? as usize))),
             "getAccountInfo" => with(account_json(l.account(&key_of(&p[0])?), &p[1])?),
-            // Of the filters, the length alone.
             "getProgramAccounts" => {
-                let len = number(&p[1]["filters"][0]["dataSize"])? as usize;
+                let program = key_of(&p[0])?;
+                let filter = &p[1]["filters"][0];
+                let found = if filter["memcmp"]["offset"] == 136 {
+                    l.receipts(&program, key_of(&filter["memcmp"]["bytes"])?.as_array())
+                } else {
+                    l.owned(&program, number(&filter["dataSize"])? as usize)
+                };
                 let one = |(k, a): (Pubkey, L1Account)| Ok(json!({ "pubkey": k.to_string(), "account": account_json(Some(a), &p[1])? }));
-                Ok(l.owned(&key_of(&p[0])?, len).into_iter().map(one).collect::<Result<Vec<_>, (i64, String)>>()?.into())
+                Ok(found.into_iter().map(one).collect::<Result<Vec<_>, (i64, String)>>()?.into())
             }
             "getMultipleAccounts" => {
                 let keys = p[0].as_array().filter(|k| k.len() <= MOST_ACCOUNTS).ok_or_else(|| bad("a list of at most 100 addresses"))?;

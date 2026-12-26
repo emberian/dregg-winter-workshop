@@ -861,7 +861,10 @@ fn a_strangers_message_does_not_stop_a_vault_of_proofs() {
     let dir = tempfile::tempdir().unwrap();
     let execution = L1ExecutionKind::in_room("open");
     let options = KeygenOptions { max_seqs: 8, max_rounds: 1, ticket_bits: 1, slot_len: 1, pool: false, execution, ..KeygenOptions::new(dir.path().join("net")) };
-    let made = generate_cluster_configs(&options).unwrap();
+    let mut made = generate_cluster_configs(&options).unwrap();
+    // This test exercises the legacy verifier and its claims protocol.
+    made.manifest.custody = None;
+    made.manifest.bond_account_hex = hex::encode(associated_token_address(&made.manifest.vault_address().unwrap(), &made.manifest.dregg_mint().unwrap()));
     let committee = (0..4).map(|i| load_ed25519_signing_key(made.keys_dir.join(format!("committee-{i}.ed25519.key"))).unwrap()).collect();
     let n = Net { keys: made.keys_dir, manifest: made.manifest, committee, _dir: dir };
     let (tokens, operator) = (n.manifest.operator_tokens().unwrap(), load_solana_keypair(n.keys.join("operator.key")).unwrap());
@@ -996,7 +999,10 @@ fn accounts_and_private_notes_settle_by_proofs() {
     let dir = tempfile::tempdir().unwrap();
     let execution = L1ExecutionKind::in_room("open");
     let options = KeygenOptions { max_seqs: 8, max_rounds: 1, ticket_bits: 1, slot_len: 1, execution, ..KeygenOptions::new(dir.path().join("net")) };
-    let made = generate_cluster_configs(&options).unwrap();
+    let mut made = generate_cluster_configs(&options).unwrap();
+    // This test exercises the legacy verifier and its claims protocol.
+    made.manifest.custody = None;
+    made.manifest.bond_account_hex = hex::encode(associated_token_address(&made.manifest.vault_address().unwrap(), &made.manifest.dregg_mint().unwrap()));
     let committee = (0..4).map(|i| load_ed25519_signing_key(made.keys_dir.join(format!("committee-{i}.ed25519.key"))).unwrap()).collect();
     let n = Net { keys: made.keys_dir, manifest: made.manifest, committee, _dir: dir };
     let t = std::time::Instant::now();
@@ -2038,15 +2044,37 @@ fn many_producers_open_their_vault_however_it_settles() {
             producers: vec![30, 25, 25, 20], committee_size: 4, fault_bound: 1, slot_orders: true, seats: 5, relays: Some(0), max_seqs: 4, max_rounds: 1, ticket_bits: 0, pool: false, execution,
             ..KeygenOptions::new(dir.path().join("net"))
         };
-        let made = generate_cluster_configs(&options).unwrap();
-        let lean = crate::vault_program::lacks(&made.manifest).is_empty();
-        let so = if lean { crate::vault_program::LEAN.to_vec() } else { program() };
-        if !lean && so == crate::vault_program::LEAN {
-            continue;
-        }
-        let l = crate::cli::bootstrap_l1(&made.manifest, &so, &made.keys_dir).unwrap();
+        let mut made = generate_cluster_configs(&options).unwrap();
+        let l = if let Some(p) = &mut made.manifest.custody {
+            // Only bootstrap runs here. The separate transport test uses the
+            // program's actual circuit name and a checked proof.
+            p.batch_circuit = [1; 32];
+            p.escape_circuit = [2; 32];
+            let verifier = std::fs::read(workshop().join("dsig-v2/crates/dsig-lastproof/artifacts/wired-9.so")).unwrap();
+            let so = crate::vault_program::of(&made.manifest, None).unwrap();
+            crate::cli::bootstrap_l1_with_verifier(&made.manifest, &so, &made.keys_dir, Some(&verifier)).unwrap()
+        } else {
+            crate::cli::bootstrap_l1(&made.manifest, &program(), &made.keys_dir).unwrap()
+        };
         let s = l.observe_vault().unwrap();
         assert!(s.seq == 0 && !s.frozen && made.manifest.is_with(&s.roster.to_handoff().unwrap()), "{s:?}");
+        if made.manifest.custody.is_some() {
+            use crate::book::{DeskState, Env, PublicPart, assemble};
+            l.deposit(1_500_000, &solana_key(&A), None).unwrap();
+            let record = l.inbox_record(0).unwrap();
+            let chain = record.chain;
+            let deposit = record.wire().to_entry().unwrap();
+            let public = PublicPart { slot: 1, inbox: 0, deposits: vec![hex::encode(deposit.to_bytes())], prices: [1, 1, 1_000], ..PublicPart::default() };
+            let mut env = Env::new(&made.manifest, None, &made.keys_dir).unwrap();
+            let pre = DeskState::genesis(&env, &made.manifest).unwrap();
+            let mut batch = assemble(&mut env, &pre, &public, &[], false).unwrap();
+            let frame = batch.root_public_frame(&l, None).unwrap();
+            assert_eq!(frame.statement.consumed_to, 1);
+            assert_eq!(frame.statement.consumed_inbox_chain, chain);
+            assert_eq!(frame.statement.post_root, batch.header.post_state[..32]);
+            batch.deposits[0].amount += 1;
+            assert!(batch.root_public_frame(&l, None).is_err());
+        }
     }
 }
 

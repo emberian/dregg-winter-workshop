@@ -1006,7 +1006,7 @@ impl Common {
 
     /// How many batches this network's vault settles at once.
     fn most_at_once(&self) -> usize {
-        if !self.manifest.execution.takes_roots() {
+        if self.manifest.custody.is_some() || !self.manifest.execution.takes_roots() {
             return 1;
         }
         // Where the stake certifies, its word is there before.
@@ -1020,6 +1020,9 @@ impl Common {
 
     /// By what batch `seq` settles on L1: `None` where its stakers have to certify it first.
     fn warrant(&self, seq: u64, cert: &Certificate) -> Option<Warrant> {
+        // A custody receipt attests to the committee. There is no separate
+        // certificate account on the vault to wait for.
+        if self.manifest.custody.is_some() { return Some(Warrant::Committee(cert.clone())); }
         let Some(f) = &self.finals else { return Some(Warrant::Committee(cert.clone())) };
         let c = f.certified(seq + 1).filter(|_| self.final_on_l1().is_some_and(|l| l.number > seq))?;
         Some(Warrant::Stake { block: c.named.block })
@@ -1968,9 +1971,18 @@ impl NodeCore {
                 let lacks = c.chain.as_mut().map(|k| k.observe(&l1)).transpose();
                 c.sees_tables();
                 let lacks = lacks?.flatten();
+                // A prover may already have published a checked prefix, even
+                // if no new signed header ever arrived here. Poll once a slot.
+                let self_propose = matches!(self.of, Role::Prover(_) | Role::Sequencer(_))
+                    && c.manifest.custody.as_ref().is_some_and(|p| l1.slot.saturating_sub(l1.last_settled_slot) > p.force_window)
+                    && !l1.frozen && l1.inbox < l1.deposits_total_count
+                    && c.l1.as_ref().is_none_or(|old| old.slot != l1.slot);
                 c.l1 = Some(l1);
                 let ask = |root| [send(c.maker(c.now_ms / c.retry_ms()), WireMsg::FetchStakes { root }), to_all(BroadcastTarget::AllCommittee, WireMsg::FetchStakes { root })];
                 let mut out: Effects = lacks.into_iter().flat_map(ask).collect();
+                if self_propose {
+                    out.push(NodeEffect::SubmitL1(L1Action::SettlePending));
+                }
                 c.let_go();
                 out.extend(match &mut self.of {
                     Role::Sequencer(s) => s.on_l1(c, wal)?,

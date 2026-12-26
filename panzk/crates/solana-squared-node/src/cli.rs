@@ -1352,6 +1352,7 @@ pub fn generate_cluster_configs(o: &KeygenOptions) -> Result<GeneratedCluster, S
         name: o.name.clone(),
         program_id_hex: hex::encode(program_id),
         trampoline_program_id_hex: hex::encode(trampoline_program_id),
+        custody: None,
         qax_roster_root_hex: hex::encode(roster.members_root),
         vault_address_hex: hex::encode(vault),
         authority_pubkey_hex: hex::encode(authority),
@@ -1453,6 +1454,30 @@ pub fn generate_cluster_configs(o: &KeygenOptions) -> Result<GeneratedCluster, S
             (None, None)
         };
         manifest.execution = L1ExecutionKind::L1ZkProof { room: named, root, tree };
+    }
+    if matches!(manifest.execution, L1ExecutionKind::L1ZkProof { .. }) {
+        // The verifier names a compiled circuit. Its name is distinct from the
+        // step ledger key, even when that circuit verifies the step ledger.
+        let pin = |var: &str| -> Result<[u8; 32], String> {
+            std::env::var(var).ok().map(|s| crate::config::decode_hex_exact(var, &s)).transpose().map(Option::unwrap_or_default)
+        };
+        let program = |var: &str, file: &str| -> Result<[u8; 32], String> {
+            match std::env::var(var) {
+                Ok(s) => Pubkey::try_from(s.as_str()).map(|p| p.to_bytes()).map_err(|e| format!("{var}: {e}")),
+                Err(std::env::VarError::NotPresent) => Ok(public(&secret(file)?)),
+                Err(e) => Err(format!("{var}: {e}")),
+            }
+        };
+        let programs = crate::l1::clean::Programs {
+            stake: program("SOLANA_SQUARED_STAKE_PROGRAM_ID", "stake.key")?,
+            decider: program("SOLANA_SQUARED_DECIDER_PROGRAM_ID", "decider.key")?,
+            batch_circuit: pin("SOLANA_SQUARED_BATCH_CIRCUIT")?,
+            escape_circuit: pin("SOLANA_SQUARED_ESCAPE_CIRCUIT")?,
+            epoch_key_hash: pin("SOLANA_SQUARED_EPOCH_KEY_HASH")?,
+            force_window: manifest.lease_slots.min(manifest.wind_slots / 2).max(1),
+        };
+        manifest.bond_account_hex = hex::encode(programs.bonds(&vault, &mint).to_bytes());
+        manifest.custody = Some(programs);
     }
 
     // The seat after the first is behind one relay and the next behind the other: the first is the operator's own where producers are many. Two seats beside the operator there have to be.
@@ -1564,12 +1589,19 @@ const NODE_PURSE: u64 = 1_000_000_000_000;
 /// lamports of the genesis pool and faucet deposited for the first batch to take in.
 #[cfg(feature = "litesvm-backend")]
 pub fn bootstrap_l1(manifest: &NetworkManifest, program: &[u8], keys_dir: &Path) -> Result<crate::l1::InMemoryLiteSvmL1, String> {
+    bootstrap_l1_with_verifier(manifest, program, keys_dir, None)
+}
+
+/// Bootstrap an embedded cluster with a caller-supplied circuit-bound verifier.
+/// With no override the program comes from SOLANA_SQUARED_LAST_PROOF_SO.
+#[cfg(feature = "litesvm-backend")]
+pub fn bootstrap_l1_with_verifier(manifest: &NetworkManifest, program: &[u8], keys_dir: &Path, verifier: Option<&[u8]>) -> Result<crate::l1::InMemoryLiteSvmL1, String> {
     use crate::config::load_solana_keypair;
     use crate::l1::L1Adapter as _;
     use solana_signer::Signer as _;
 
     let key = |name: &str| load_solana_keypair(keys_dir.join(name));
-    let l1 = crate::l1::InMemoryLiteSvmL1::open_from_manifest(manifest, program, key("authority.key")?, key("payer.key")?, key("operator.key")?)?;
+    let l1 = crate::l1::InMemoryLiteSvmL1::open_with_verifier(manifest, program, key("authority.key")?, key("payer.key")?, key("operator.key")?, verifier)?;
     l1.airdrop(&manifest.finder_pubkey()?, NODE_PURSE)?;
     for j in 0.. {
         let name = format!("prover-{j}.key");
@@ -1587,7 +1619,9 @@ pub fn bootstrap_l1(manifest: &NetworkManifest, program: &[u8], keys_dir: &Path)
         l1.warp_slots(v.genesis.saturating_sub(v.slot))?;
     }
     if let Some(p) = &manifest.genesis_pool {
-        crate::l1::VaultClient::new(l1.rpc.clone(), manifest, Some(key("authority.key")?.into()), None)?.seal_circuits(manifest)?;
+        if manifest.custody.is_none() {
+            crate::l1::VaultClient::new(l1.rpc.clone(), manifest, Some(key("authority.key")?.into()), None)?.seal_circuits(manifest)?;
+        }
         for (to, lamports) in p.deposits()? {
             l1.deposit(lamports, &to, None)?;
         }

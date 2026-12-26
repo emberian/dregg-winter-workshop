@@ -1,28 +1,40 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
-import SolanaLift.Vault.Emitted
+import SolanaLift.Vault.Clean
 import SolanaLift.Vault.Invoke
 
 /-!
 # Stateless external call-exit trampoline (`trampoline.so`)
 
-`SolanaLift.Vault.Trampoline` executes `kCall` exits outside `vault_node.so` so `vault_node.so` has zero self-CPI and zero
-arbitrary external program CPI:
+`SolanaLift.Vault.Trampoline` executes call exits (`call_hash != [0; 32]`) outside `vault_node.so` so `vault_node.so`
+has zero self-CPI and zero arbitrary external program CPI:
 
-1. Checks that `acct 5` (`vault_program`) is distinct from `pid` (`trampoline.so`), owns `acct 0` (`vault`), and pins `pid` at
-   `vault.vTrampoline`, and that `acct 6` (`target_program`) is distinct from both `pid` and `acct 5` (no reentrancy into either).
-2. Verifies the `solana-squared.call/v1` framed preimage `(from, call_bytes)` against `cWhat`.
-3. Derives `[SSQTRAMP, vault]` under `pid`, checks `acct 4`, and CPIs `acct 5` (`vault_node.so`) at `Life.opClaim` (`35`) with
-   the 5 claim accounts signed by `[SSQTRAMP, vault, bump]` to debit and mark the `kCall` exit claimed once.
+1. Checks that `acct 5` (`vault_program`) is distinct from `pid` (`trampoline.so`), owns `acct 0` (`vault`, `416` bytes),
+   and pins `pid` at `vault.trampoline_program` (offset `104`), and that `acct 6` (`target_program`) is distinct from
+   both `pid` and `acct 5` (no reentrancy into either).
+2. Verifies `mint == [0; 32]`, `decimals == 0`, `call_hash != [0; 32]`, and the `solana-squared.call/v1` framed preimage
+   `(from, call_bytes)` against `call_hash`.
+3. Derives `[SSQTRAMP, vault]` under `pid`, checks `acct 4`, and CPIs `acct 5` (`vault_node.so`) at `Clean.opClaimExit` (`4`)
+   with the 5 claim accounts and 481-byte claim payload signed by `[SSQTRAMP, vault, bump]` to verify the 11-level Merkle
+   path, set bit `exit_idx` claimed FIRST, and transfer any attached native SOL.
 4. Derives `[SSQCALLR, vault, from]` under `pid`, marks only matching call accounts as signers (never `vault`), appends the
    64-byte `SSQCALL1` origin trailer when `told = 1`, and CPIs `acct 6` (`target_program`).
 -/
 
 namespace SolanaLift.Vault.Trampoline
-open Trjitt Trjitt.Sbpf SolanaLift.Asm SolanaLift.Vault Kit Crossing Invoke
+open Trjitt Trjitt.Sbpf SolanaLift.Asm SolanaLift.Vault Kit Crossing Clean
 
 set_option autoImplicit false
 
 def opTrampoline : Nat := Invoke.opTrampoline
+def maxCallAccounts : Nat := Invoke.maxCallAccounts
+def maxCallData : Nat := Invoke.maxCallData
+def before : Nat := Invoke.before
+
+def iFrom : Nat := claimExitIxLen
+def iProgram : Nat := iFrom + 32
+def iTold : Nat := iProgram + 32
+def iCount : Nat := iTold + 1
+def iAccounts : Nat := iCount + 1
 
 def vI := own + 4096
 def vGiven := own + 4104
@@ -34,7 +46,7 @@ def vMetas := own + 4160
 def vInfos := vMetas + 16 * maxCallAccounts
 def vSay := vInfos + 56 * maxCallAccounts
 def vClaimBuf := vSay + maxCallData + 64
-example : vClaimBuf + claimLen + 16 ≤ heap + 32768 := by decide
+example : vClaimBuf + claimExitIxLen + 16 ≤ heap + 32768 := by decide
 
 def count : E := w1 ixd iCount
 
@@ -52,28 +64,28 @@ def calls (program n data len : E) (seeds : Nat) : Stm := .all [
   put ixAt program, put (ixAt + 8) (lit vMetas), put (ixAt + 16) n, put (ixAt + 24) data, put (ixAt + 32) len,
   put signersAt (lit slices), put (signersAt + 8) (lit (seeds + 1)), .sys sysInvoke [lit ixAt, lit vInfos, n, lit signersAt, 1]]
 
-/-- Execute a `kCall` exit via `vault_node.so`'s `CLAIM (35)` followed by external target CPI. -/
+/-- Execute a call exit via `vault_node.so`'s `OP_CLAIM_EXIT (4)` followed by external target CPI. -/
 def execute : Stm := .all [
   note [(xVault, 0), (xBatch, 1), (xKey, 2), (xSponsor, 3)],
   must 874 (le (lit iAccounts) ixl), must 875 (le (w1 ixd iTold) 1), must 875 (le count (lit maxCallAccounts)),
   put vLen (lit iAccounts + count * 33), must 875 (le (at_ vLen) ixl),
   put vData (ixd + at_ vLen), put vLen (ixl - at_ vLen), must 875 (le (at_ vLen) (lit maxCallData)),
   must 876 (eq (at_ countAt) (count + lit before)),
-  -- Non-reentrancy & vault binding: `acct 5` is `vault_node.so` (!= pid), owns `vault`, and pins `pid` at `vTrampoline`;
-  -- `acct 6` is the external target program (!= pid and != `acct 5`).
+  -- Non-reentrancy & 416-byte Vault v3 binding: `acct 5` (`vault_node.so`) != `pid`, owns `vault`, and pins `pid` at `v3Trampoline` (offset 104);
+  -- `acct 6` (`target_program`) != `pid` and != `acct 5`.
   differ 877 32 (acct 5) pid aKey 0,
-  must 877 (.mk .ge (w8 vault aLen) (lit vaultLen)), must 877 (eq (w8 vault aData) (.lit (word "SSQVAULT"))),
-  same 877 32 vault (acct 5) aOwner aKey, same 882 32 vault pid (aData + vTrampoline) 0,
+  must 877 (eq (w8 vault aLen) (lit vaultV3Len)), must 877 (eq (w8 vault aData) (.lit (word "SSQVAULT"))),
+  same 877 32 vault (acct 5) aOwner aKey, same 882 32 vault pid (aData + v3Trampoline) 0,
   same 878 32 (acct 6) ixd aKey iProgram, differ 883 32 (acct 6) pid aKey 0, otherKey 884 (acct 6) (acct 5),
-  -- Verify `kCall` kind and `solana-squared.call/v1` framed preimage against `cWhat`.
-  must 872 (eq (w8 ixd cKind) (lit kCall)),
+  -- Verify native SOL (`mint == [0; 32]`, `decimals == 0`), nonzero `call_hash`, and `solana-squared.call/v1` framed preimage.
+  allZero 872 32 ixd cxMint, must 872 (eq (w8 ixd cxDecimals) 0), nonzero 872 32 ixd cxCallHash,
   begin fAbsorb "solana-squared.call/v1", part fAbsorb (ixd + lit iFrom) 32, part fAbsorb (ixd + lit iProgram) (ixl - lit iProgram), finish fPermute,
-  same 879 32 (lit lanes) ixd 0 cWhat,
-  -- Step 1: CPI `vault_node.so` `CLAIM (35)` signed by `[SSQTRAMP, vault]` to debit and mark the `kCall` exit claimed once.
+  same 879 32 (lit lanes) ixd 0 cxCallHash,
+  -- Step 1: CPI `vault_node.so` `OP_CLAIM_EXIT (4)` (5 accounts, 481 bytes) signed by `[SSQTRAMP, vault]` to mark claimed FIRST and pay SOL.
   putName 0 Life.trampolineTag, findPda [(lit (nameAt 0), 8), (vault + lit aKey, 32)], isPda 871 (acct 4),
-  .st .b1 (lit vClaimBuf) 0 (lit Life.opClaim), copyN (lit (vClaimBuf + 1)) (ixd + 1) (lit (claimLen - 1)),
+  .st .b1 (lit vClaimBuf) 0 (lit opClaimExit), copyN (lit (vClaimBuf + 1)) (ixd + 1) (lit (claimExitIxLen - 1)),
   .all <| (List.range 5).map fun i => account (lit i) (acct i) (if i = 4 then 0 else 1) (if i = 4 then 1 else 0),
-  calls (acct 5 + lit aKey) 5 (lit vClaimBuf) (lit claimLen) 2,
+  calls (acct 5 + lit aKey) 5 (lit vClaimBuf) (lit claimExitIxLen) 2,
   -- Step 2: CPI external target program `acct 6` signed for `[SSQCALLR, vault, from]`, never for `vault`.
   putName 0 "SSQCALLR", findPda [(lit (nameAt 0), 8), (vault + lit aKey, 32), (ixd + lit iFrom, 32)],
   put vI 0, .unless (eq count 0) <| .loop (
@@ -86,7 +98,7 @@ def execute : Stm := .all [
   copyN (lit vSay) (at_ vData) (at_ vLen),
   .unless (ne (w1 ixd iTold) 1) <|
     let o := lit vSay + at_ vLen
-    .all [.st .b8 o 0 (.lit (word "SSQCALL1")), .st .b8 o 8 (w8 ixd cSeq), .st .b8 o 16 (w4 ixd cIndex), .st .b8 o 24 (w8 ixd cAmount), copy 32 o ixd 32 iFrom, put vLen (at_ vLen + 64)],
+    .all [.st .b8 o 0 (.lit (word "SSQCALL1")), .st .b8 o 8 (w8 ixd cxBatchSeq), .st .b8 o 16 (w8 ixd cxExitIdx), .st .b8 o 24 (w8 ixd cxAmount), copy 32 o ixd 32 iFrom, put vLen (at_ vLen + 64)],
   calls (acct 6 + lit aKey) count (lit vSay) (at_ vLen) 3]
 
 def fExecute : Nat := 4

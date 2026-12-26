@@ -37,7 +37,7 @@ fn shell() -> Address {
 
 /// Alice has 100, in an account that has 500 lamports more than it needs.
 pub fn new(program: [u8; 32]) -> Both {
-    let mut b = node::both();
+    let mut b = node::legacy();
     let token = Address::new_from_array(program);
     let mut mint = vec![0; MINT_LEN];
     mint[0] = 1;

@@ -73,6 +73,8 @@ That starts thirteen processes:
 | `--name`, `--public-url` | | What the network calls itself, and where wallets reach it from outside |
 | `--credentials`, `--gated-pool` | off | [Credentials](credentials.md) for tests: an issuer, a poll and a faucet; and the shielded pool takes a trade only from whoever has one |
 | `--demo` | off | Enables test credentials and runs `solana-squared seed-demo` right after startup (demo credential enrollment, funded keyless `SovereignAgent`, and resting `FlowCurve` counterparty liquidity) |
+| `--demo-cohort` | off | Start with cross-chain markets and credentials for the demonstration. |
+| `--eth-rpc-url`, `--eth-beacon-url`, `--base-rpc-url`, `--robinhood-rpc-url`, `--solana-anchors-url` | none | Endpoints for the demo cohort's chain relayer. |
 | `--gpu` | off | Provers use a graphics card, in a build with `--features vulkan` |
 | `--on-cluster` | off | Solana is the cluster that the directory's network names. Start the nodes alone |
 
@@ -119,29 +121,39 @@ The modules took half an hour to build on the same machine, the first time.
 
 ## A network that stays
 
-Here Solana is `solana-test-validator`, which keeps its ledger on disk, and every batch settles by a proof, as on the public network. You may stop all of it and go on. These are the steps of [a public network](operating.md), which says what each choice means; on a validator of your own they cost nothing and take a minute.
+A local Solana validator keeps its ledger on disk across restarts. For a proof network, first obtain the verifier for your batch and escape circuits. Set `SOLANA_SQUARED_LAST_PROOF_SO` to its path. Export the two 32-byte circuit names in hex as `SOLANA_SQUARED_BATCH_CIRCUIT` and `SOLANA_SQUARED_ESCAPE_CIRCUIT`. The name is the value the verifier writes at receipt offset 8. The sample circuits in `solift/last-proof` check arithmetic and cannot establish the validity of a ledger batch.
+
+For encrypted inbox entries, also export the first epoch public key digest in hex as `SOLANA_SQUARED_EPOCH_KEY_HASH`. The network stores these values in `network.toml` during key generation. For an embedded L1, omit `--program` and let the node load the four programs. You can override the emitted stake and trampoline files with `SOLANA_SQUARED_STAKE_SO` and `SOLANA_SQUARED_TRAMPOLINE_SO`.
+
+For a persistent validator, deploy all four before bootstrap.
 
 ```sh
 S=$PWD/target/release/solana-squared
 U=http://127.0.0.1:8899
-
-solana-test-validator --quiet --ledger chain &       # the same command goes on after a stop
-until solana -u $U slot 2> /dev/null; do sleep 1; done
+A=dsig-v2/crates/crossing-counter-sbf/artifacts
+solana-test-validator --quiet --ledger chain &
+until solana -u "$U" slot 2> /dev/null; do sleep 1; done
 solana-keygen new -s --no-bip39-passphrase -o deployer.json
-solana-keygen new -s --no-bip39-passphrase -o program.json
-solana -u $U -k deployer.json airdrop 100
+solana -u "$U" -k deployer.json airdrop 100
+deploy_program() {
+  solana-keygen new -s --no-bip39-passphrase -o "$1.json" &&
+  solana -u "$U" -k deployer.json program deploy --program-id "$1.json" "$2"
+}
+deploy_program vault "$A/vault_node.so"
+deploy_program stake "$A/stake.so"
+deploy_program trampoline "$A/trampoline.so"
+deploy_program verifier "$SOLANA_SQUARED_LAST_PROOF_SO"
 
-solana -u $U -k deployer.json program deploy --program-id program.json \
-  dsig-v2/crates/solana-squared-sbf/target/deploy/solana_squared_sbf.so
-$S keygen --out-dir mine --l1-rpc-url $U --program-id $(solana-keygen pubkey program.json) \
+export SOLANA_SQUARED_STAKE_PROGRAM_ID=$(solana-keygen pubkey stake.json)
+export SOLANA_SQUARED_DECIDER_PROGRAM_ID=$(solana-keygen pubkey verifier.json)
+$S keygen --out-dir mine --l1-rpc-url "$U" --program-id "$(solana-keygen pubkey vault.json)" \
+  --trampoline-program-id "$(solana-keygen pubkey trampoline.json)" \
   --execution l1-proof --no-pool --provers 1 --ticket-bits 0
 $S bootstrap --dir mine --funder-key deployer.json --faucet-lamports 2000000000
-
 $S localnet up --dir mine --on-cluster
-$S journey --dir mine --payer-key mine/keys/payer.key
 ```
 
-Solana may go on while the nodes are away: for a day, until a deposit that waits is too old for the vault (`--lease-slots`), and a month more until anybody may close it (`--wind-slots`).
+A prover supplies a checked receipt for each batch. After `force_window` slots of silence any prover can advance the pending inbox with a zero committee root. The lag limit applies to the slot chosen before proving. After `--wind-slots` without settlement, depositors can reclaim unconsumed entries and holders can escape with proofs against the frozen state.
 
 `localnet down` stops the nodes, and `localnet up --on-cluster` starts them again from their logs. If only some have ended, the same command starts those and leaves the others alone.
 
