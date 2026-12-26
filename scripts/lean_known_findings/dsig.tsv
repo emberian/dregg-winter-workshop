@@ -74,7 +74,6 @@ premise never established	Dsig.Crypto.SecGatedRelease.SharingAccepts	run: verify
 premise never established	Dsig.Crypto.SmallWood.ExtractFail	meant: the extraction-failure event the counting bound measures
 premise never established	Dsig.Crypto.SmallWood.Wrong	meant: the wrong-answer event the team bound splits on
 premise never established	Dsig.Crypto.UniformZkWholeProofHvzk.DisjointPadRow	meant: a layout whose pad and data rows are disjoint
-premise never established	Dsig.Crypto.Whir.CodeBounds	to prove: of each shipped schedule's codes, from the list and mutual-agreement bounds that its regime cites
 premise never established	Dsig.Crypto.Whir.GoodFold	run
 premise never established	Dsig.Crypto.ZkBitPcs.Spans	run: blinding_spans decides it at run time
 premise never established	Dsig.Curves.Circuits.CurveCircuit.Sat	run: the circuit's rows and 320-bit sum rows on the trace
