@@ -30,8 +30,8 @@ How a question is answered, the first that fits:
              main goes to the integrator on forge, which runs it at the tip.
   shared     Somebody's identical question is waiting or running: one run, both read it.
   together   Several lanes wait for a check or for tests of the same crate and target, and their files do not contradict:
-             one build with all of them, all their filters, and each lane's verdict from its own tests. When it does not
-             compile, those whose files the errors name are taken out and go by themselves.
+             one build with all of them, all their filters, and each lane's green from its own tests; one with a red test
+             runs again by itself. When it does not compile, those whose files the errors name are taken out and go by themselves.
   run        In a private copy-on-write view of the newest snapshot, in turn. Four places are for questions of up to two
              minutes, three for up to ten (four when no short one waits), three for longer ones, by what the question took before; one that outgrows its
              place leaves it to the next and goes on with less of the machine. In each line the shorter go first, the
@@ -679,7 +679,7 @@ def wait_turn(v, req, lock):
                 plain(req, f"check: {res['status']} in {res['secs']} s against {res['commit'][:9]}, by ticket {lead}")
                 return finish(req, res | {"quiet": True}, "shared")
             if why == "together":
-                print("check: together it did not compile, in files you may share the blame for: yours goes by itself now", flush=True)
+                print("check: together it did not compile, or a test of yours failed, perhaps for another's files: yours goes by itself now", flush=True)
             req["leader"], req["alone"] = None, req["alone"] or why == "together"
             put(v, req)
             continue
@@ -904,6 +904,7 @@ def work(v):
     os.environ.clear()
     os.environ.update(tool_env() | threads(req["jobs"]) | {"TMPDIR": str(v / "tmp")})
     src, t0, at = W / req["kind"] / "src", time.time(), req["info"]["commit"]
+    SNAPSHOT[:] = req["info"]["layers"] if POOL else [req["gen"]]
     res = {"status": "red", "rc": 1, "commit": at, "peak": 0, "secs": 0, "laid": 0}
 
     def tip():
@@ -1039,8 +1040,8 @@ def joint(v, req, src, at, res, t0):
             for i, (_, r) in here.items():
                 ran = {n: e for n, e in end.items() if any(f in n for f in r["filters"]) and e != "ignored"}
                 bad = [n for n, e in ran.items() if e == "FAILED"]
-                if not ran or rc and not bad and any(e == "FAILED" for e in end.values()) is False:
-                    continue                                  # nothing of its own ended, or the run broke: by itself
+                if not ran or bad and len(here) > 1 or rc and not bad and any(e == "FAILED" for e in end.values()) is False:
+                    continue                                  # nothing of its own ended, the run broke, or a test failed that another's files may have broken: by itself
                 done |= tell(i, "red" if bad else "green", f"{len(ran) - len(bad)} of {len(ran)} of your tests passed" + "".join(f"\nFAILED {n}\n{out.get(n, '')[-2500:]}" for n in bad[:6]))
             break
         named = {m for b in re.split(r"\n(?=error|warning)", "\n" + text) if b.startswith("error") for m in re.findall(r"--> ([^\s:]+):\d+", b)}
@@ -1091,13 +1092,17 @@ def restore(v, req, src, at):
                 (src / q).parent.mkdir(parents=True, exist_ok=True)
                 (src / q).unlink(missing_ok=True)
                 (src / q).symlink_to(blob.decode()) if link else (src / q).write_bytes(blob)
-        if not I.oid(at, p) and (src / p).is_file() and not emitted(p):
-            (src / p).unlink()
+        if not I.oid(at, p) and not I.git("ls-tree", "-r", "--name-only", at, "--", p).strip():      # new, or generated, which Git does not hold
+            was = next((x for g in SNAPSHOT if (x := Path(g) / "src" / p).is_file()), None)
+            if was and (not (src / p).is_file() or (src / p).read_bytes() != was.read_bytes()):
+                (src / p).parent.mkdir(parents=True, exist_ok=True)
+                (src / p).unlink(missing_ok=True)
+                (src / p).write_bytes(was.read_bytes())
+            elif not was and (src / p).is_file():
+                (src / p).unlink()
 
 
-def emitted(p):
-    """A generated artifact: Git does not hold it, so the caller's copy stays."""
-    return subprocess.run(["grep", "-qxF", p, str(I.LOOP / "outputs")]).returncode == 0
+SNAPSHOT = []                                                 # where the view's tree lies as it was before any question's files: its generated files are taken from there
 
 
 # ---------------------------------------------------------------------------------------------
