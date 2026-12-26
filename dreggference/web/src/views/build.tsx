@@ -45,6 +45,7 @@ cargo run --release -p solana-squared-node --bin solana-squared -- localnet up -
 const PROVE = "cargo run --release -p solana-squared-node --bin solana-squared -- prove --key-file prover.key --sequencer ";
 const PRODUCERS = "cargo run --release -p solana-squared-node --bin solana-squared -- localnet up --profile samasika --dir net4 --program dsig-v2/crates/solana-squared-sbf/target/deploy/solana_squared_sbf.so";
 const PRODUCE = "cargo run --release -p solana-squared-node --bin solana-squared -- keygen --out-dir net --producers 40,25,20,10,5";
+const ONION = "cargo run --release -p solana-squared-node --bin solana-squared -- onion-gateway --network net/network.toml --bind-addr 127.0.0.1:18990";
 
 export function Build(p: { chain: Chain; session: Session }) {
   const { chain, session } = p, n = () => chain.network()!, [address, setAddress] = createSignal(""), [found, setFound] = createSignal<Said>();
@@ -73,15 +74,19 @@ export function Build(p: { chain: Chain; session: Session }) {
     </Panel>
     <Panel title="Read the network over HTTP" note="The node answers JSON with the evidence, so that you can check it instead of trusting it. This site's own Explorer does.">
       <table class="plain-table"><thead><tr><th scope="col">Request</th><th scope="col">Answer</th></tr></thead><tbody>
-        <For each={[["/network", "What a client pins: the vault, the program, the committee"], ["/state", "The last batch's header, its signatures and a sample of its data"], ["/light/batch/0", "One batch with all of its data"], ["/status", "What is certified, what Solana has settled, what the vault holds, who makes batches, what became of sealed orders"]] as const}>{([at, what]) => <tr><td><a href={chain.url() + at} target="_blank" rel="noopener" class="mono">{at}</a></td><td>{what}</td></tr>}</For>
-        <tr><td class="mono">/light/account/&lt;hex&gt;</td><td>An account, with its path under the last batch</td></tr></tbody></table>
+        <For each={[["/network", "What a client pins: the vault, the program, the committee, relays, and ticket slab root"], ["/state", "The last batch's header, its signatures and a sample of its data"], ["/light/batch/0", "One batch with all of its data"], ["/status", "What is certified, what Solana has settled, what the vault holds, who makes batches, what became of sealed orders"], ["/ggm/ticket", "One single-use ~2 kB common-matrix GGM ticket with committee columns for SealedGgEnvelope"], ["/v1/oblivious/l1-snapshot", "Identical vault and recent payout snapshot for relay-backed wallets without naming an address"]] as const}>{([at, what]) => <tr><td><a href={chain.url() + at} target="_blank" rel="noopener" class="mono">{at}</a></td><td>{what}</td></tr>}</For>
+        <tr><td class="mono">/light/account/&lt;hex&gt;</td><td>An account, with its path under the last batch</td></tr>
+        <tr><td class="mono">POST /swap</td><td>Hint-MLWE encrypted <code>FlowCurveOrder</code> cleared by homomorphic batch summation</td></tr></tbody></table>
       <p class="fine"><a href="#/docs/http-api">Every request and action</a></p>
     </Panel>
     <Panel title="Run a network or a prover" note="You need your own machine with Rust and Lean 4. Start with the source:">
       <Code text={CLONE} what="the command" />
       <h3>Your own network</h3>
-      <p class="fine">All of it on one machine, with a Solana of its own. Your copy of this site then reads it at 127.0.0.1.</p>
+      <p class="fine">All of it on one machine, with a Solana of its own and two local <code>dregg-onion</code> relays beside the light client. Omit <code>--program</code> to use the Lean-emitted sBPF vault program when it supports the network's instructions. Your copy of this site then reads it at 127.0.0.1.</p>
       <Code text={LOCAL} what="the commands" />
+      <h3>Private access through relays</h3>
+      <p class="fine">Routes wallet reads, submissions, and Solana RPC calls through two committee-vouched <code>dregg-onion</code> relays with fixed padding sizes (<a href="#/docs/privacy">privacy model</a>):</p>
+      <Code text={ONION} what="the command" />
       <h3>A prover</h3>
       <p class="fine">It asks a network's operator for batches and proves them, on the processor, or on a graphics card if you build it with <code>--features vulkan</code> and add <code>--gpu</code>. A batch takes one to two seconds on a desktop graphics card. {chain.runs().provers ? "This network takes proofs from anybody. Your prover makes a key for itself, and nobody has to register it. Its batches settle sooner by it, and go on without it." : "This network accepts no outside provers."}</p>
       <Code text={PROVE + (chain.runs().provers ? chain.url() : "<a network's address>")} what="the command" />

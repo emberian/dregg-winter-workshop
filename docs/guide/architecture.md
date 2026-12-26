@@ -46,6 +46,9 @@ A third mode, `step-ledger-run`, has Solana run the batch's items itself. It nee
 | An entry sent on Solana is taken in or can be had back, by a slot known when it is sent | `SolanaSquaredBook/Boundary.taken_or_returned` | the vault's model |
 | A frozen vault has the lamports of everybody | `SolanaSquaredBook/WindOut.windout_solvent` | the vault's model |
 | At every moment since its deployment each vault of the program that Lean emits is one that the model reaches, and its records say so | `SolanaLift/Vault/ProgramWorld` (`every_handler`, `the_closed_world`) | the emitted sBPF file, handed its accounts in one copied buffer |
+| The node's compiled honest voter, committee `SignsOnce` WAL, and one-time-key holder guards match their specifications on every 64-bit input | `PanZk.Zkvm.HonestCoresCSound` (`recordOnce_is_answer`) | `HonestCoresC` linked into `solana-squared-node` via `lean-c-link` |
+| The opening verifier's compiled proof byte parser accepts exactly what `decodeProof` decodes and reads each limb/digest in bounds | `Dsig.Verifier.BinPcsBytesCSound` (`parse_iff`, `parse_reads`) | `BinPcsBytesC` linked into `dsig-binfield` via `lean-c-link` |
+| Surface programs compile soundly and completely to `(SLBC, SLRN)` slab circuits checked by `SlbcCheckC` | `SolanaLift.Surface` | emitted circuit artifacts (`solana-lift-surface emit-slab`) |
 
 ### The vault that Lean emits
 
@@ -61,13 +64,14 @@ A batch's proof is cheap to make and dear to check on Solana, because one produc
 
 ## What is hidden, and by what
 
-A proof shows that something happened by the rules. Three separate mechanisms keep something secret:
+A proof shows that something happened by the rules. Four separate mechanisms keep something secret:
 
 * **Zero-knowledge proofs** hide what a spend of a shielded note opens. The batch's own proof hides nothing: a batch's data is public.
-* **Sealed orders** hide an order until its place is fixed. An order is sealed to a round of the committee, and the members give out the keys only for a batch that a quorum has locked. If a ciphertext does not open, the batch says so with the keys or with a proof of them, and the sender pays for the bytes (`SlotEncryption.honest_never_voided`, `SuccinctOpening.succinct_void_never_convicts_valid`).
-* **Consensus** decides which batch is locked. Until two votes of a quorum have ended a fork, no key of it is out.
+* **Hint-MLWE homomorphic flow curves (`FlowCurveOrder` at `POST /swap`)** encrypt multi-tick limit-order step-deltas so committee nodes sum the batch homomorphically and release only one 4 kB `FlowBatchShare` partial decryption of `AggregateExcessDemand` — no node ever decrypts an individual flow order (`PanZk.Pool.FlowCurve`, `FlowKeeperSettle`, `AmbientFlowPrivacy`).
+* **Sealed orders and single-use GGM ticket envelopes** hide an order or envelope until its batch is locked. With single-use ~2 kB common-matrix GGM envelopes (`SealedGgEnvelope`, `GET /ggm/ticket`), honest members release and puncture keys only for tickets included in the locked batch, keeping excluded orders sealed (`excluded_single_use_ticket_stays_sealed`). Legacy batch-wide slot encryption (`Construction S`) seals to a round and proves void ciphertexts without convicting honest senders (`SlotEncryption.honest_never_voided`, `SuccinctOpening.succinct_void_never_convicts_valid`), though excluded orders open with the batch's keys.
+* **Consensus** decides which batch is locked. Until two votes of a quorum have ended a fork, no key or flow-batch share of it is out.
 
-The consensus rule is Ouroboros Samasika with certificates of the stake on top. Orders are sealed with Construction S. See [Producers and committee](consensus.md).
+The consensus rule is Ouroboros Samasika with certificates of the stake on top. See [Producers and committee](consensus.md) and [Privacy, path by path](privacy.md).
 
 ## What you keep when everybody is gone
 
@@ -86,8 +90,9 @@ If no batch settles for the lease and the wind time after it, anybody may freeze
 | An account under an Ed25519 or one-time key in a ledger inside the network, up to three ledgers deep | `solana-squared escape --below <account>/<account> --to … --signer-key` or `--one-time-key`: the key signs for the ledger that the account is in | works. The state of the first ledger on the way, which has all those inside it, comes from a node or from a file (`--below-state`) |
 | Lamports at a Solana address in such a ledger, where no account was made | the same command without a key: they go to that address | works |
 | An account there under a book's key, or with a program's data and made there | | no way out of a frozen vault: bring it up into the ledger while batches settle |
-| An account under ML-DSA device keys or a guarded wallet | | no way out: Solana checks neither signature |
-| What is in an order book, a pool, a market, a contract with a bounty, an agent, or a step between ledgers | | no way out: take it back into an account of a key while batches settle |
+| An account under ML-DSA device keys or a guarded wallet | Option B `WalletBook` (`PanZk.Bushel.PqQuorumWalletBook`): places the wallet policy and device keyset in the account commitment under a book key so a device quorum or guardian recovery escapes a frozen vault with zero L1 vault changes (`mldsa_wallet_escapes_frozen_vault_zero_l1_change`, `recovered_wallet_escapes_frozen_vault`, `mldsa_wallet_no_quorum_pays_nothing`); live wallets migrate via `PqQuorumWalletMove` | **Proved** in Lean and mirrored in `wallet_book.rs`; the proving book program itself is not emitted yet, so existing key-digest wallets cannot escape a frozen vault yet |
+| `DRGRIGHT/v1` bearer sub-assets | issuer-scoped bearer sub-assets (`SolanaSquaredL2.subAsset_sole_issuer_backed`) and constructive pocket-to-pocket `Rights.BearerSeries` claims (`RightsOnLedger.claim_is_delivered`) | **Proved** in Lean; not yet wired into browser escape UI |
+| What is in an order book, a public pool, a market hall, a contract with a bounty, an agent, or a step between ledgers | | no way out of a frozen vault: take it back into an account of a key while batches settle |
 
 Each way that works was run to its payment on the vault program that Lean writes; [which test runs which](../notes/solana-squared-closed-world.md#the-ways-out-run-to-their-end-on-the-program-that-lean-writes).
 
@@ -103,7 +108,7 @@ The lamports of a public pool have no holder that the vault knows, and stay in i
 
 ## What you still trust
 
-* **The Rust around the proofs.** The node, the deployed vault, the wallet, the front and the web app are Rust and TypeScript. They follow the Lean and are tested against it. Where compiled Lean runs, [the list of what it takes from Rust](../notes/compiled-lean-trust.md) is generated and checked. It does not run where a member or a wallet checks the opening of one of the Devnet network's proofs: compiled Lean checks openings over the field of 320 bits, and those are over the one of 192, which Rust checks.
+* **The Rust around the compiled Lean cores.** Critical state-machine and verifier cores are compiled from Lean 4 to runtime-free C via `lean-c-link` and proved against their specs — including the node's honest voter, committee `SignsOnce` WAL, and one-time-key holder guards (`HonestCoresC`), the opening verifier and its proof byte parser (`BinPcsC`, `BinPcsBytesC`), and the slab/wiring/intmul/claim-batch/seal/WHIR verifiers — and [the complete list of what compiled Lean takes from Rust](../notes/compiled-lean-trust.md) is generated and checked. The networked HTTP/P2P daemon, the deployed Devnet vault (earlier Rust build; new networks default to Lean's `SolanaLift/Vault` sBPF), the wallet, the front, and the web app around those cores are Rust and TypeScript, tested against the Lean and not proved. Compiled Lean does not run where a member or a wallet checks the opening of one of the Devnet network's proofs: compiled Lean checks openings over the field of 320 bits, and those are over the one of 192, which Rust checks.
 * **The proof system.** No theorem goes from an accepted proof to a run of its program. The table above begins at the run. That a proof is accepted only when there is one is proved in parts, for a verifier that draws its challenges at random: the sum-checks, the multiplier, the memory, and the opening under named proximity bounds. That the parts together do it, with the challenges drawn from a hash, is argued and not proved. The random oracle is Keccak-256 in the proofs that settle on Solana, which computes it natively, and TurboSHAKE256 in those that the committee, members and wallets check. The Devnet network's proofs target 80 bits: a chance of at most 2^-80 for somebody who makes 2^40 quantum queries to the hash, and at most 2^-104 with 2^64 classical ones. The step from the proof system's rounds to quantum queries is a formula from a paper ([CDHZ25](https://eprint.iacr.org/2025/2166)), which Lean evaluates and does not prove.
 * **Solana.** Its runtime does what its interface says.
 * **The operator, on the Devnet network.** One operator holds the sequencer, all four committee keys and the key that can upgrade the vault program. It cannot settle a batch that breaks the rules while the program stays what it is. It can leave a payment out, stop, or replace the program.

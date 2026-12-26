@@ -30,8 +30,9 @@ What that gives is proved in Lean:
 | `touch_needs_one` | That a level was touched takes one slot, before the window is over. That it was not takes all of them |
 | `off_condition_ignores` | When a condition fails, nothing of the other question is asked or waited for |
 | `readings_agree`, `accounts_agree`, `words_agree` | One place of one root has one value, for ledgers, Solana and Ethereum, or two of the strings that were hashed on the way have one hash |
+| `MarketBridge.beacon_finalized_markets_agree` | Verified Ethereum Beacon light-client receipts (`receipt_to_market_evidence`, `ethStep_to_market_evidence`) bridge directly into `Solana.MarketAccount.Evidence`, so two receivers evaluating any multi-chain rule across `.evm`, `.solana`, and `.ledger` feeds settle on one 256-bit number, or exhibit an explicit collision |
 
-A market can also be under the word of signers. That is a rule of its own kind, and it cannot be mixed with the others. None of the theorems above holds of it: `tooth_signers_choose_the_payout` is a market whose signers pay a leg all or nothing on one and the same history.
+There is no other kind of rule (`Rule.signers` was removed). No key says what a market comes to, so these theorems hold of every market.
 
 ## On this network
 
@@ -51,16 +52,21 @@ Every market on this network has a hall of its own, in the same account as its h
 * **Nobody has to sell.** What buyers of different legs pay together makes new sets. A lender and a borrower who never met each pay for their own leg, and the market makes the loan. Whoever sells every leg of a set gets the set's price, and the market takes the set back.
 * **The prices are a forecast.** The legs' prices of a batch add up to what a set costs (`PartitionHall.prices_add_up`), so each is the share of a set that people paid for that outcome.
 * **What an order holds.** To buy is to pay in the most that it may cost, and to sell is to spend notes of the legs into the order. What it comes to waits in the hall until its owner takes it out: lamports, and notes that say nothing of whose they are.
-* **What nobody would have.** A limit of 101 hundredths of a set is at any price: the order pays the whole of a set at most and is filled for certain. When nobody then takes the other legs even for nothing, the market keeps them. At the outcome they are paid to the address that the market's key names, which is the house's here.
+* **What nobody would have.** A limit of 101 hundredths of a set is at any price: the order pays the whole of a set at most and is filled for certain. When nobody then takes the other legs even for nothing, they are stranded in the market. At the outcome they are burned: the lamports that they would have been paid stay in the account for good. Nobody receives them, whoever opened the market (`PartitionHall.stranded_residual_burned`, `no_founder_sweep_option`).
 * **The end.** With the outcome the hall closes. An order that still waits goes back as it came, ten slots after its batch.
 
-The account has at every moment what its notes, its hall's deposits and the legs it kept are paid, to the lamport (`port_is_everybodys`), and every deposit can leave without anybody else (`every_deposit_leaves`).
+The account has at every moment what its notes, its hall's deposits and its stranded legs are paid, and what was burned, to the lamport (`port_is_everybodys`), and every deposit can leave without anybody else (`every_deposit_leaves`).
 
 ## Several markets at once
 
 A *program* is what somebody wants to be paid: claims, their sums, differences and multiples, over several markets. It is held as claims alone, over just as many whole sets as its shortest leg needs, so what it can lose is paid in at the start (`Portfolio.held_worth`, `never_below`).
 
 One transaction makes the sets in all of its markets, for one signature. One transaction redeems its claims in all of them, for one payee. The ledger does the whole of a transaction or none of it.
+
+**Cross-market polytope margin netting (proved in Lean, not yet active on Devnet).** `PanZk.Zkvm.PolytopePortfolioVault` extends per-market separable cover to a single collateral vault across markets that read shared `MarketRule` feeds:
+
+* **Joint outcomes with explicit failure rows (`JointAttainable`).** Every market may settle to its rule's value on a shared chain history *or* to `failure` (if nobody supplies evidence before deadline), so long legs hedge short legs only through their failure-row floor while mutually exclusive short legs net directly.
+* **Zero liquidation & unilateral holder exit.** Along every valid run, collateral covers every remaining joint outcome with no margin calls or liquidation steps (`polytope_vault_zero_liquidation`), every claim holder can exit alone (`polytope_holder_unilateral_exit`), and multi-strike portfolios strictly beat separable cover (`polytope_strictly_beats_separable_cover` — e.g. four bands over one price require one set instead of four when failure pays sold legs nothing).
 
 ## From a program
 
@@ -85,7 +91,7 @@ An act is posted to `/market` as `{"act": "claims", "of": {"do": …}}`. It answ
 | `take` | Takes out what an order came to | The signature of the order's key on the transaction, a proof that the notes are those legs, and the signature of the account that has the lamports |
 | `open` | Makes a new market on the pool's price. The first slot that it asks for has to be ahead | Nothing |
 
-The types are `claims::Act` and `ClaimsConfig` in `panzk/crates/solana-squared-node/src/claims.rs`. A network has 64 markets at once. One that is over, and whose sets are all paid, gives its place to the next that somebody opens. A market here looks at 64 batches at most.
+The types are `claims::Act` and `ClaimsConfig` in `panzk/crates/solana-squared-node/src/claims.rs`. A network has 64 markets at once. One that is over, and whose account has only what was burned, gives its place to the next that somebody opens. A market here looks at 64 batches at most.
 
 ## What is seen
 

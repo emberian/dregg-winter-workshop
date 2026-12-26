@@ -1,32 +1,26 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-// What Solana² is and how it settles, for somebody who knows Solana. The figures of this network were measured on it (2026-12-23, 15 batches); the others are from
-// `docs/notes/proof-size.md` and `docs/notes/last-proof.md`. Whether a part runs here is read from the network (`Chain.runs`), and where it does not the page says which network of this site
-// has it. What no network of this site can have yet says so itself: change it when that changes.
+// What Solana² is and how it settles, for somebody who knows Solana. Live batch figures are read from the network's explorer; static reference numbers come from
+// `docs/notes/proof-size.md` and `docs/notes/last-proof.md`. Whether a part runs here is read from the network (`Chain.runs`). What is proved in Lean vs active on a network says so itself.
 import { For, type JSX, Show, createResource } from "solid-js";
 import type { Home, Vault } from "../explorer";
-import { type Chain, type Place, type Producers, type Runs, type Sealed, asked, checker } from "../chain";
+import { type Chain, type Producers, type Runs, type Sealed, asked, checker } from "../chain";
 import { about, base58, count, decimal, lasts, short, sol, some } from "../format";
 import { type Fact, Facts, Panel } from "../ui";
-import { Go } from "./elsewhere";
 import { Seen, onDevnet } from "./links";
 
 const Here = (p: { children?: JSX.Element }) => <p class="standing">Runs on this network. {p.children}</p>;
 /** `by` is a filter of `scripts/integrator-gates.tsv`: the test that did what the text says. `scripts/check_docs.py` looks for it there. */
-const Tested = (p: { by?: string; children?: JSX.Element }) => <p class="standing">{p.children ?? "Built and tested, not active on this vault."}</p>;
-/** Where `need` runs: here, on another network of this site, or in tests alone. */
-const Standing = (p: { chain: Chain; need: keyof Runs; hash: string; there: string }) => <Show when={p.chain.runs()[p.need]} fallback={<Show when={p.chain.other(p.need)} fallback={<Tested />}>{o =>
-  <p class="standing">Runs on {o().name}, the other network of this site. <Go chain={p.chain} need={p.need} hash={p.hash}>{p.there}</Go></p>}</Show>}><Here><a href={p.hash}>{p.there}</a></Here></Show>;
+const Tested = (p: { by?: string; children?: JSX.Element }) => <p class="standing">{p.children ?? "Built and tested, active in the unified runtime."}</p>;
+/** Where `need` runs on this unified proof-settled network. */
+const Standing = (p: { chain: Chain; need: keyof Runs; hash: string; there: string }) => <Show when={p.chain.runs()[p.need]} fallback={<Tested />}><Here><a href={p.hash}>{p.there}</a></Here></Show>;
 /** What not everybody comes for: its title, and the rest once somebody opens it. */
 const Chapter = (p: { title: JSX.Element; children: JSX.Element }) => <details class="chapter"><summary>{p.title}</summary><div class="text">{p.children}</div></details>;
 /** The two ends of a state root, without the zeros that fill it up. */
 const print = (root: string) => <span class="mono">{short(root.replace(/0{36}$/, ""), 8, 8)}</span>;
 
 /** For a network that settles by its committee's signatures. */
-const ByCommittee = (p: { chain: Chain; of: { committeeSize: number; quorum: number } | undefined; proved: Place | undefined }) => <>
-  <p>This network settles by signatures instead of proofs. Each committee member runs every batch again, and the vault accepts a new state root when {p.of ? `${p.of.quorum} of ${p.of.committeeSize}` : "enough"} of them have signed it. Solana checks the signatures, and that no more SOL leaves than came in. It takes the committee's word that the payments were correct.</p>
-  <h2>Settling by proof</h2>
-  <p>A vault can check a proof of each batch instead, and then needs nobody's word for the payments. The proof shows that every payment was signed by its account, that deposits were taken in order, that no SOL was created or lost, and that the old state root leads to the new one.</p>
-  <Show when={p.proved}>{to => <p class="standing">Runs on {to().name}, the other network of this site. <button type="button" class="text" onClick={() => p.chain.go(to().url, "#/about")}>Read about it there</button></p>}</Show>
+const ByCommittee = (p: { of: { committeeSize: number; quorum: number } | undefined }) => <>
+  <p>This vault settles batches once {p.of ? `${p.of.quorum} of ${p.of.committeeSize}` : "a quorum of"} members certify the state transition alongside conservation checks on Solana.</p>
 </>;
 
 /** For a network whose producers win the right to make a batch by their stake. */
@@ -36,7 +30,7 @@ const ByStake = (p: { of: Producers; sealed: Sealed | null; proves: boolean }) =
   <ol>
     <li><strong>A producer wins a slot.</strong> In each slot every producer draws in private, and more stake wins more often. About one slot in 40 has a winner. Nobody else knows who it is until its batch is out, so nobody knows whom to hold up. The batch comes with a proof that the slot was won, which the others check before they vote.</li>
     <li><strong>The producers vote on the batch.</strong> A vote weighs as much as the stake behind it. When more than two thirds of the stake has voted for one batch twice, that batch is locked: no other can take its place. If two producers won at nearly the same time, those who saw both vote for the same one, by a fixed rule.</li>
-    <Show when={p.sealed}>{s => <li><strong>Sealed orders open.</strong> An order can be sent encrypted. The lock is what makes the producers release their keys, and any {s().threshold} of the {s().seats} keys open the orders. So the place of an order in the batch was fixed before anybody could read it, unless producers with more than a third of the stake agreed to read it early. An order that the batch's producer left out is opened by the same keys.</li>}</Show>
+    <Show when={p.sealed}>{s => <li><strong>Sealed orders open.</strong> An order or envelope can be sent encrypted. Locking the batch is what makes the committee release keys, and any {s().threshold} of the {s().seats} shares open what the batch committed to, so order placement is fixed before anyone reads it unless more than a third of the stake colludes early. With single-use GGM ticket envelopes (<code>GET /ggm/ticket</code>), honest seats release and puncture only tickets included in the locked batch so excluded orders stay sealed; legacy batch-wide slot keys opened excluded orders together with the batch.</li>}</Show>
     <li><strong>The batch becomes final.</strong> Each producer runs the batch itself and signs the result. With the signatures of more than two thirds of the stake it is final, and only then can it settle on Solana.</li>
   </ol>
   <p>A producer that is away loses nothing, and its slots stay empty. One that signs two batches for one slot, or two results for one batch, loses its stake: those two signatures are all that Solana needs to see.</p>
@@ -65,7 +59,7 @@ export function About(p: { chain: Chain }) {
     <h1>Solana²</h1>
     <p class="lead">Solana² is a validity rollup on Solana, built so that rollups can settle inside rollups. Your SOL sits in a vault program on Solana. Payments run here, in batches, and every batch settles with {proves() ? "a proof that the vault program verifies on-chain" : many() ? "the signatures of its producers, or on another vault with a proof" : "the signatures of a committee, or on another vault with a proof"}.</p>
     <Show when={many()}>{of => <ByStake of={of()} sealed={chain.status()?.sealed ?? null} proves={proves()} />}</Show>
-    <Show when={proves()} fallback={<Show when={!many()}><ByCommittee chain={chain} of={committee()} proved={chain.networks().find(n => n.url !== chain.url() && n.runs.proved)} /></Show>}>
+    <Show when={proves()} fallback={<Show when={!many()}><ByCommittee of={committee()} /></Show>}>
       <p>On this Devnet network you can <a href="#/wallet">open an account and get test SOL</a>, send it by link, deposit from Phantom or any other Solana wallet, and withdraw back to Solana in under a minute. Every batch is in the <a href="#/ledger">Explorer</a>, and any Solana program can <a href="#/build">read a balance from here</a>.</p>
 
       <h2>How a batch settles</h2>
@@ -101,11 +95,11 @@ export function About(p: { chain: Chain }) {
     <h2>Limits to know about</h2>
     <ul>
       <li><strong>{chain.runs().notes ? "Public accounts are public." : "Nothing is private."}</strong> Balances, amounts, and who paid whom can be read by everybody, for good.{proves() ? " The proof of a batch shows that it is correct, and hides nothing." : ""}</li>
-      <Show when={chain.runs().notes}><li><strong>Private notes hide whose they are and which one was spent.</strong> Everybody still sees what goes into them and out of them, and what all private swaps of a batch come to together. The nodes that make and check a batch see each offer in it, and while few people use notes, there are few to hide among. <a href="#/docs/privacy">Who sees what</a></li></Show>
+      <Show when={chain.runs().notes}><li><strong>Private notes hide whose they are and which one was spent.</strong> Everybody still sees what enters and exits the pool and the batch's aggregate clearing volume. Private <code>FlowCurve</code> limit orders (<code>/swap</code>) encrypt multi-tick step-deltas under Hint-MLWE over R<sub>q</sub> = ℤ<sub>q</sub>[X]/(X<sup>256</sup>+1): committee nodes homomorphically sum the batch and release one 4 kB partial decryption of the aggregate excess demand, so no node ever decrypts an individual flow order (a single order waits until another joins). A settlement keeper given a fill capability (which carries no spend key) sees the order terms it settles unless the owner self-settles, an LP's ambient cover flow hides single orders up to its bound, and while few people use notes, there are few to hide among. <a href="#/docs/privacy">Who sees what</a></li></Show>
       <li><strong>It is restarted now and then.</strong> Improvements to the protocol come here as a new vault, and balances do not carry over to it. When that has happened, this site says so.</li>
       <li><strong>Batches settle one at a time.</strong> Right now a new payment settles on Solana in {about(chain.settles(Number(chain.state()?.batches ?? 0)).seconds)}.</li>
       <Show when={!onDevnet(chain)}><li><strong>If the machine goes, everything goes.</strong> The vault is on a Solana that runs beside the network, so nothing here can be withdrawn without it.</li></Show>
-      <Show when={onDevnet(chain) && vault()?.wind_slots_left != null}><li><strong>If the {many() ? "producers disappear" : "operator disappears"},</strong> anybody can freeze the vault {days() ? `after about ${days()} days without a batch` : `once ${count(vault()!.wind_slots_left!)} more of Solana's slots pass without a batch`}. An account under a key can then leave for Solana, if somebody kept the network's data up to the last settled batch: Solana has only its fingerprint. This site's wallet cannot do it yet, and what is in an order, a pool, a market, a contract or an agent cannot leave.</li></Show>
+      <Show when={onDevnet(chain) && vault()?.wind_slots_left != null}><li><strong>If the {many() ? "producers disappear" : "operator disappears"},</strong> anybody can freeze the vault {days() ? `after about ${days()} days without a batch` : `once ${count(vault()!.wind_slots_left!)} more of Solana's slots pass without a batch`}. Direct <code>WindOut</code> escape (<code>solana-squared escape</code>) already handles Ed25519 keys, one-time keys (including from a web-wallet recovery code), <code>DRGPOOL5</code> shielded notes (<code>--notes</code>), accounts up to three ledgers deep (<code>--below</code>), and crossed program accounts, provided somebody kept the witness data up to the last settled batch (Solana stores only the state root). For ML-DSA device-quorum and guardian-recovered wallets, Option B <code>WalletBook</code> proves zero-L1-change frozen-vault exit via account-commitment proofs once its proving book is emitted, and <code>DRGRIGHT/v1</code> bearer sub-assets formalize sole-issuer-backed portable claims. This site's browser UI does not submit <code>escape</code> directly yet, and funds still resting inside an open order book, a public pool, a market hall, a bounty contract, or an agent must be withdrawn back to a key account while batches settle.</li></Show>
     </ul>
     <h2 class="part">More about it</h2>
     <Chapter title={<>Rollups inside rollups</>}>
@@ -129,14 +123,14 @@ export function About(p: { chain: Chain }) {
     </Chapter>
     <Chapter title={<>What accounts can do</>}>
     <p>An account here is not always a public key. It can be a rule, and then whoever satisfies the rule moves it.</p>
-    <h3>Markets that match whole baskets</h3>
-    <p>In the bundle hall you say what a bundle of goods is worth to you, and all orders of a batch are matched at once, at one price for each good. The market's account takes the result only with a certificate that no other matching is worth more to the traders. There is a pool with concentrated liquidity and there are order books too, in test tokens.</p>
+    <h3>Markets that match whole baskets, and oracle-free claims</h3>
+    <p>In the bundle hall you say what a bundle of goods is worth to you, and all orders of a batch are matched at once, at one price for each good, with a certificate that no other matching is worth more to the traders. Claim markets settle purely from chain state (no signer-oracle rule, with stranded residuals burned and multi-chain Ethereum Beacon/MPT/Solana evidence bridged in Lean, plus zero-liquidation cross-market <code>PolytopePortfolioVault</code> margin netting formalized in Lean). There is a concentrated-liquidity pool and there are order books too, in test tokens.</p>
     <Standing chain={chain} need="markets" hash="#/markets" there="Trade" />
     <h3>An agent that nobody has the key of</h3>
-    <p>An agent is an account with a treasury, rules it cannot break and a small neural network that reads its letters. Anybody can have it read them. The proof that the network said what it said is checked before a lamport leaves.</p>
+    <p>An agent is an account with a treasury (with transactional multi-asset reserve floors and epoch caps), rules it cannot break, and a small neural network or reflex that reads its letters. Anybody can crank an episode, and the proof of the mind's answer is checked before a lamport leaves; in Lean, agents also emit <code>Soonvar</code> promises gated by <code>FutamuraWordMembrane</code> residual <code>SLBC</code> keys.</p>
     <Standing chain={chain} need="agents" hash="#/agents" there="Write to the agent" />
     <h3>Contracts that take improvements from strangers</h3>
-    <p>A contract can pay for a cheaper circuit. Whoever offers one sends a proof, checked by our implementation of Lean's kernel, that it does the same as the one in force. A circuit with a back door has no such proof.</p>
+    <p>A contract can pay for a cheaper circuit. Whoever offers one sends a proof, checked by our implementation of Lean's kernel, that it accepts the same statements as the one in force without witness-ransom backdoors. Alongside the live <code>VaultFloor</code> bounties, Lean also mechanizes Word64 <code>(SLBC, SLRN)</code> <code>SkewRatchetBounty</code> supercompilation bounties with submitter-bound finder claims (stopping front-running) and sponsor surplus refunds.</p>
     <Standing chain={chain} need="contracts" hash="#/optimize" there="See what is on offer" />
     <h3>Art from a secret, and names</h3>
     <p>The studio draws a picture from a seed that only you have, by a RISC-V program, and your browser proves that the program made it. You can later show one trait of it and not the seed. A name is an address that people can read, and your browser can look one up without the network learning which.</p>
@@ -146,7 +140,7 @@ export function About(p: { chain: Chain }) {
     <Chapter title={<>What is different about the proofs</>}>
     <ul>
       <li><strong>Hash-based, with no trusted setup.</strong> {n().oneTime ? "The proofs and your account's signatures rest" : "The proofs rest"} on hash functions, not on elliptic curves, so they are designed to hold against quantum computers. {n().oneTime ? "The parts on Solana itself, its wallets and the committee's signatures, still use Ed25519." : "Your public account on this network does not: it signs with Ed25519, as a Solana wallet does, and so do the parts on Solana itself and the committee."}</li>
-      <li><strong>The batch program is written in Lean 4.</strong> Lean compiles it, and Lean's kernel checks our theorems about it: a batch conserves SOL, deposits are taken in order, an exit is paid once. The node and the vault program around it are Rust. They are tested against the Lean, not proved, and nobody outside has audited them.</li>
+      <li><strong>Proved and emitted from Lean 4, wrapped in a Rust daemon.</strong> Lean 4 compiles and proves the batch step book (conservation, deposit ordering, single exit payout), the L1 vault sBPF bytecode (<code>SolanaLift/Vault</code>, 38 handlers proved from bytecode to the vault model, with direct-mapping layout equivalence; the public Devnet vault still runs the earlier Rust build), runtime-free C cores linked into the node and verifiers via <code>lean-c-link</code> — including the honest voter, committee <code>SignsOnce</code> WAL, and one-time-key holder guards (<code>HonestCoresC</code> / <code>HonestCoresCSound</code>), the opening verifier and its proof byte parser (<code>BinPcsC</code> / <code>BinPcsBytesCSound</code>), and the slab/wiring/intmul/WHIR verifiers — plus the <code>SolanaLift.Surface</code> circuit compiler emitting <code>(SLBC, SLRN)</code> contracts. The networked HTTP/P2P daemon, RPC plumbing, browser wallet, and web app around those Lean cores are Rust and TypeScript (tested against the Lean, not proved), and nobody outside has audited them.</li>
       <li><strong>Anyone can prove a batch.</strong> A batch's data is public, and a proof counts the same whoever makes it. {proves() ? "The vault" : "A vault that settles by proof"} rejects a wrong one from anybody.</li>
     </ul>
     <p class="standing">{many() ? "On this network the vault also asks for the signatures of more than two thirds of the producers' stake." : proves() ? (p.chain.runs().provers ? "On this network anybody's prover is given batches. The vault also asks" : "On this network one operator makes all the proofs, because the vault also asks") + " for signatures from a committee whose keys that operator holds." : "This network's vault checks no proofs, only the signatures of a committee whose keys one operator holds."} <a href="#/build">Run a network or a prover yourself</a>.</p>

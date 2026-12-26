@@ -52,6 +52,7 @@ def main():
         for d in LEAN_NAME.findall(t):
             in_lean.update(d.split("."))
         in_lean.update(LEAN_PART.findall(t))          # fields and constructors begin a line
+        in_lean.update(re.findall(r"@\[[^\]]*\bexport\s+([A-Za-z_][\w']*)", t))  # C-ABI @[export name] symbols
         in_lean.update(re.findall(r'"([A-Za-z_][\w.]*)"', t))   # notations, and the names of regions
         in_lean.update(name[:-5].split("/"))          # modules
     for name, t in rust.items():

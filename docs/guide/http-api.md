@@ -176,6 +176,8 @@ solana-squared agent show    --network net/network.toml
 
 An agent can also offer money for a call of a service outside. That part is a library so far: no mind that `agent create` makes asks for a call, no command writes the file `call.bin` (`agent::call::Call::to_bytes`), and nobody runs a public notary. With an agent and a call that you made in Rust, `agent offers --agent <address> --key keeper.seed --call call.bin` prints each offer for that call with a `context`. Have a pqtlsn notary watch the call in a session with that context, and hand in the receipt with `agent fulfil`. The context names the agent, the offer and your account, so the receipt pays you and nobody else, once (`receipt_pays_once`).
 
+In Lean (`PanZk.Zkvm.SovereignAgent`, `SovereignSpend`, `PanZk.Bushel.Soonvar`), agents additionally support transactional all-or-nothing multi-asset `DeltaVec` reserve floors and epoch caps (`AssetCap`, `epoch_vec_run`), and `SoonPortHeader` promises (`soonPortHeader_binding_or_collision`, unified with Rust `soonvar::SoonPortHeader::payload_words`) gated by `FutamuraWordMembrane` residual `SLBC` verifier keys (`admitted_soons_whitelisted`, `admits_soon_eq_gate`, `futamuraSoonGate_two_owners`).
+
 ## Provers and peers
 
 `GET /v1/prover/lease` and `POST /v1/prover/submit` are in [Provers](provers.md#the-requests). The front passes these two, signed by the prover, where its configuration names the sequencer. `POST /peer` is between the nodes of a network, with the network's `auth_token`. `POST /rpc` takes the same requests as the paths above as one JSON object with a `method` (`RpcRequest`). The front passes neither of those two.

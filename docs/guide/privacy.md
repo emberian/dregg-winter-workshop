@@ -7,8 +7,8 @@ Solana² does not have one privacy setting. What a payment shows depends on the 
 | Path | Everybody sees | Hidden from everybody | Who sees more |
 |---|---|---|---|
 | Public account | balance, amounts, who paid whom, when | nothing | |
-| Shielded pool, `DRGPOOL5` notes | that the pool moved, when, the nullifiers and new commitments, what went to or from the public pool | the owner, the amount of a note, which note was spent | whoever makes or checks a batch of offers sees the offers, and what each was paid |
-| Sealed order | who sent it, its fees, its size, the round it is for | what it asks, until its batch is locked | nobody before `t` members release their keys |
+| Shielded pool, `DRGPOOL5` notes & `FlowCurveOrder` swaps | that the pool moved, when, the nullifiers and new commitments, what went to or from the public pool, and the batch's aggregate clearing curve | the owner, note amounts, which note was spent, and individual `FlowCurveOrder` step-deltas | no node ever decrypts an individual flow order (only the batch sum opens via 4 kB `FlowBatchShare` partial decryptions); a settlement keeper given `KeeperFillCap` sees the order terms it settles unless the owner self-settles |
+| Sealed order / `SealedGgEnvelope` | who sent it (for open-account slot orders), its size, and the batch or ticket slab | what it asks, until its batch is locked | nobody before a quorum releases shares; single-use `GET /ggm/ticket` envelopes keep excluded orders sealed (`excluded_single_use_ticket_stays_sealed`), whereas legacy batch-wide slot keys open excluded orders with the batch |
 | Child ledger with a private leg | that its parent account moved, and by how much; and which of three sizes its batch was padded to. Two batches of a size look the same, whatever ran in them and for how long | its accounts, payments and programs | whoever runs the child. Nobody else has its state, so your money there leaves only while that one helps, of a frozen vault too |
 | Handle, `@name` | the digest of the name, that an entry exists | the name in the transaction | anybody who guesses the name can test the guess |
 | Generative piece | its picture or an encryption of it, digests, that it was minted or changed hands, when | the seed, the rules, the holder, the traits | the holder: the picture and the traits. A former holder keeps them |
@@ -27,8 +27,9 @@ A shielded account holds `DRGPOOL5` notes. Its balance is public and the split a
 
 Things to know:
 
-* **A swap shows its net amount.** Offers cross with each other at one price, and the rest goes to the public pool as one order. A single offer in a batch is therefore visible in the pool's reserves.
-* **Every node that makes or checks batches learns the offers**: how much, which way, the limit and the salts. The sequencer has an offer when it comes, and the committee's members with its batch. With many producers all of them have it at once. They keep it on their disks with the batch, also one that was never filled. None can take from it (`ShieldedPublicLiquidity.every_owner_is_paid`).
+* **Private swaps open only as a batch sum (`FlowCurveOrder` at `POST /swap`).** Each order encrypts its multi-tick buy/sell step-deltas under Hint-MLWE over `R_q = Z_q[X]/(X^256 + 1)` using the 122-bit 2-prime NTT CRT (`PanZk.Pool.FlowCurve`, `solana_squared::flow_curve`). Committee members sign the batch inputs first, sum the ciphertexts homomorphically, and each releases one 4 kB `FlowBatchShare` partial decryption (`homomorphic_batch_sum_decrypt_linear`, `roundDelta_exact_of_noise_lt_half`), yielding only `AggregateExcessDemand`. **No node ever decrypts an individual flow order**, and a single order waits until another joins (a member refuses to open a one-order sum or replay an order across two sums). Up to `2f` colluding seats learn nothing beyond their shares (`flow_2f_collusion_view_hiding_bijection`).
+* **Settlement keepers and ambient cover flow.** Paying each cleared order mints two uniform notes (money and goods, whether filled, partially filled, or refunded; `PanZk.Pool.FlowKeeperSettle`, `uniform_two_note_batch_timing_hiding`). An owner that wants hands-off settlement gives a keeper its escrow opening (`KeeperFillCap`), which carries no spend key and cannot redirect funds (`keeper_zero_theft_authority`), though that keeper sees the order terms it settles (an owner can self-settle instead). In a quiet batch, liquidity providers adding independent random cover curves hide an individual trade up to the cover bound (`PanZk.Pool.AmbientFlowPrivacy`, `advantage`, `coverers_apart`; a symmetric buy/sell cover leaks the net order: `mirrored_reveals`).
+* **A swap still shows the batch aggregate.** Everybody sees the aggregate demand/supply curve opened for the batch, the number of ciphertexts in it, and any net trade against the public pool.
 * **An exit names its address and amount** on Solana. Solana pays it when somebody asks, and shows who asked beside it. If your own wallet asks, everybody sees that the note was yours. Let whoever is paid ask, or the network where it does.
 * **A note begins in the open.** Everybody sees which public account paid for a note and how much is in it, or that the faucet made it. What is hidden is when it is spent, and where that goes.
 * **Few users hide little.** The set you hide in is the notes of the account.
@@ -48,14 +49,16 @@ The wallet of the web app reads every note's record and every nullifier from `GE
 
 That two addresses of one wallet cannot be linked rests on Module-LWE and is an argument on paper, not a theorem here.
 
-## Sealed orders
+## Sealed orders and single-use GGM envelopes
 
-The order is encrypted to a round of the whole committee. The members release the keys of a batch once a quorum has locked it, so whoever orders the batch fixed its order without reading it.
+Two sealed-submission mechanisms exist on `main`:
 
-* An order that its batch left out is opened by that batch's keys all the same.
-* With fewer than 85 members, one honest member's key may by chance fit an order that was sealed to a failed round. At four members that is about one in 90,000 a failed round. `/status` says so under `sealed_across_rounds`.
-* The sender's identity and fees are in the clear, since somebody has to pay for an order that does not open.
-* A network that settles by proof takes no sealed orders.
+* **Single-use GGM ticket envelopes (`SealedGgEnvelope`, `GET /ggm/ticket`, `slot_encrypt::ggm_envelope`).** Each committee member derives per-ticket keys from a puncturable 64-bit GGM tree over a common public matrix (headers are 1,888 bytes for 4 seats, 2,062 for 27, and 2,432 for 64). After more than two thirds of the committee seal the batch's inputs, honest members release and immediately puncture keys **only for tickets included in the locked batch**, and puncture excluded tickets without releasing them. An order left out of the batch therefore stays sealed (`excluded_single_use_ticket_stays_sealed`), and the scheme works down to small committees (`N >= 4`) without the 256-batch epoch limit.
+* **Legacy batch-wide slot encryption (`submit_blind_order`, `GET /slot-keys`).** An order is encrypted to a round of the whole committee. The members release the keys of a batch once a quorum has locked it, so whoever orders the batch fixed its order without reading it:
+  * An order that its batch left out is opened by that batch's keys all the same.
+  * With fewer than 85 members, one honest member's key may by chance fit an order that was sealed to a failed round. At four members that is about one in 90,000 a failed round. `/status` says so under `sealed_across_rounds`.
+  * The sender's identity and fees are in the clear, since somebody has to pay for an order that does not open.
+  * A network that settles by proof takes no legacy slot-encrypted orders.
 
 An order in the bundle hall can be sealed too. The hall's batch gathers orders over several slots, so the wallet sends a sealed one in the last of them: when it opens, no other order can come into its batch. One that opens earlier is not run.
 
@@ -77,6 +80,24 @@ A presentation shows the attributes that the venue asks to see, a tag for the ve
 
 ## What the network layer shows
 
-Without further steps, a node sees your IP address beside your request. `onion-gateway` sends requests through two relays: the first knows you and not the request, the second knows the node and not you. Somebody who watches both can match requests by time. Nobody runs such relays for the Devnet network, so its operator sees your IP address.
+Without further steps, a node sees your IP address beside your request, and Solana's RPC sees it beside your wallet's Solana address. `solana-squared onion-gateway` on your machine hides both, on a network that [names two relays](operating.md#hide-who-asks). Nobody runs relays for the Devnet network, so its operator sees your IP address, and so does `api.devnet.solana.com`.
 
-The relays carry requests to a node and nothing else. The wallet asks Solana's RPC itself: for the balance of its own Solana address and the state of the vault, about once a batch while its page is open. So `api.devnet.solana.com` sees your IP address beside your wallet's Solana address, with a gateway or without one. A VPN or Tor hides the IP address from it.
+| | Your IP address | What you ask |
+|---|---|---|
+| The first relay | yes | no |
+| The second relay | no | no: it sees which node is asked |
+| The node | no | yes |
+| Solana's RPC | no: it sees the node's | the balances, blockhashes and transactions that the node asks for |
+
+* **Two seats vouch for the relays.** The manifest names both, each with the signature of another member of the committee, and the node's own key with the operator's. The gateway takes no way on which one key vouches for two of the three, or on which two of them are on one host (`onion::OnionRoute::of`). It cannot see whether two seats are one person. If they are, that person can put your address beside your request's time and size.
+* **Lengths say little.** A request and its answer are each filled up to 512 KiB, or to 2, 8 or 32 MiB if they are longer. The proof and the curve of a private trade, a sealed envelope, and the question for the pool's nullifiers all fit the first size. An answer that has the whole state of a busy pool does not, and shows that it was one of the long ones.
+* **Times say more.** A look is answered at once, and a trade when its batch is certified. So the first relay can tell that you probably traded, though not what. Somebody who watches both relays can match requests by time.
+* **A browser cannot do it alone.** The gateway is a program on your machine, and the page is pointed at its address.
+
+### Solana, asked by the node
+
+A wallet behind a gateway asks no server but the gateway. When the gateway does not answer, the wallet waits and does not go around it.
+
+* **The vault and the payouts are one answer for everybody**, `GET /v1/oblivious/l1-snapshot`: the vault's account, whole, and the records of what its last 99 batches pay. The wallet looks for its own in it, so it names neither its address nor the batch that pays it. For a payout older than that it has to ask Solana, by the node, for the records of the batch.
+* **The wallet checks the vault it is shown.** The account has the state that Solana settled last and the trail of all batches up to there. With it comes that batch's header, which has both, and which a quorum of the committee that your wallet pinned has signed (`light::settled`). A node can still show an old vault, or show a certified batch as settled before it is. Then Solana refuses the transaction that you make by it. It can also leave out the record of a payout, and your wallet then takes that for paid: ask again without the gateway, or another node.
+* **Your own balance on Solana is asked for by name.** The node makes the call, so it and the RPC see that Solana address, and neither sees your address on the internet. The same goes for a transaction that you send there.
