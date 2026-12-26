@@ -11,7 +11,7 @@ export { evidence } from "../wallet-ext/src/tape";
 
 /** `GET /light/batch/<seq>`. */
 export type RawBatch = { seq: string; handoffs_hex: string; header_hex: string; cert_hex: string; data_hex: string; availability_hex: string; settled: boolean;
-  exits: { recipient_hex: string; lamports: string; kind: number; what_hex: string }[]; accounts: { address_hex: string; owner_hex: string; data_hex: string }[] } & Made;
+  exits: { recipient_hex: string; lamports: string; tokens?: string | null; kind: number; what_hex: string }[]; accounts: { address_hex: string; owner_hex: string; data_hex: string }[] } & Made;
 
 export type Header = { instance: string; epoch: bigint; seq: bigint; prevState: string; postState: string; zoda: string; inbox: bigint; inboxChain: string; exitsRoot: string; exitsTotal: bigint };
 /** `bridge_vault::Header`. */
@@ -23,6 +23,7 @@ export function header(hex: string): Header {
 export type Item =
   | { is: "deposit"; to: string; lamports: bigint; made: boolean }
   | { is: "returned"; lamports: bigint }
+  | { is: "tokens"; to: string; back: string; mint: string; amount: bigint; decimals: number }
   | { is: "arrival"; account: string; lamports: bigint }
   | { is: "call"; from: string; lamports: bigint }
   | { is: "account"; account: string; was: Holds; now: Holds }
@@ -119,6 +120,7 @@ export function steps(data: string, at: (key: string) => string): Step[] {
       case 16: out.push(open = { digest: root(i + 24), items: [{ is: "call", from: root(i), lamports: w(i + 12) }] }); break;
       case 17: put({ is: "returned", lamports: w(i + 12) }); break;
       case 18: put({ is: "arrival", account: root(i), lamports: w(i + 4) }); break;
+      case 19: put({ is: "tokens", to: root(i), back: root(i + 4), mint: root(i + 8), amount: w(i + 12), decimals: Number(w(i + 13) >> 8n) }); break;
     }
     t = i + length;
   }

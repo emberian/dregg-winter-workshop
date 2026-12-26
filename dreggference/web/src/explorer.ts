@@ -24,7 +24,7 @@ export type AccountAt = { times: number; history: { seq: number; made_at: number
 export type Act = { is: string; [k: string]: unknown };
 export type Vault = { read: false } | { read: true; vault: string; program: string; settles_by: "proof" | "committee" | "run"; room: { name: string; deposits: number; transactions: number; exits: number; accounts: number } | null;
   slot: number; slot_ms: number | null; at: number | null; state: string; next_batch: number; last_batch: string; held_lamports: string; deposits: number; taken: number;
-  waiting: { index: number; lamports: string; to: string; back: string; what: string | null; signature: string | null; slot: number | null; at: number | null; due_slot: number | null }[];
+  waiting: { index: number; lamports: string; mint: string | null; tokens: string | null; decimals: number; to: string; back: string; what: string | null; signature: string | null; slot: number | null; at: number | null; due_slot: number | null }[];
   last_settled_slot: number; lease_slots: number; wind_slots: number; frozen: boolean; freezes_slot: number | null; freezes_at: number | null; reclaimed: string; escaped: string;
   committee: { epoch: number; size: number; quorum: number; fault_bound: number; members_root: string; members: { key: string; signed: number }[]; counted: number } | null;
   staked: string; min_bond: string; stakers: { key: string; bonded: string; unbonding: string; release_slot: number; convicted: boolean; behind: string }[];

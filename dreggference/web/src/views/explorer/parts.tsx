@@ -70,6 +70,7 @@ function Summary(p: { step: Step }) {
   if (first?.is === "created") return <>{first.account ? <Who of={first.account} /> : "An account"} was opened</>;
   if (first?.is === "returned") return <>{sol(first.lamports)} went back to Solana</>;
   if (first?.is === "arrival") return <><Who of={first.account} /> arrived from Solana</>;
+  if (first?.is === "tokens") return <>{decimal(first.amount, first.decimals)} of a Solana token went back to Solana</>;
   return <>{count(p.step.items.length)} changes</>;
 }
 
@@ -102,6 +103,7 @@ function Line(p: { of: Item; pool: string | null; chain: Chain; from?: (i: Item)
     case "arrival": return <li><b>In</b><span>Solana account <Who of={i.account} /> arrives with {sol(i.lamports)}{p.from?.(i)}</span></li>;
     case "call": return <li><b>In</b><span>Message from Solana, paid for by <Who of={i.from} /> with {sol(i.lamports)}{p.from?.(i)}</span></li>;
     case "returned": return <li><b>Back</b><span>{sol(i.lamports)} that could not be taken in returns to Solana{p.paid?.(i)}</span></li>;
+    case "tokens": return <li><b>Back</b><span>{decimal(i.amount, i.decimals)} of token <Above chain={p.chain} of={base58(i.mint)} /> returns to <Above chain={p.chain} of={base58(i.back)} /> on Solana: this ledger holds SOL and its own tokens{p.paid?.(i)}</span></li>;
     case "account": return <li><b>Account</b><span><Who of={i.account} /> {has(i.was)} → {has(i.now)}</span></li>;
     case "leg": return <li><b>Update</b><span><Who of={i.account} /> {i.lamports !== 0n && <span data-tone={i.lamports > 0n ? "good" : undefined}>{i.lamports > 0n ? "+" : ""}{sol(i.lamports)}</span>}{i.amount !== 0n && <> {i.amount > 0n ? "+" : "−"}{money(i.asset, abs(i.amount), p.pool)}</>}{i.lamports === 0n && i.amount === 0n && "new state"}
       <small class="under">For number {count(i.nonce)} of this account, authorized by {i.signed ? p.chain.status()?.settled_by === "proof" ? "a one-time signature that the proof checks" : "a one-time signature that the network's members checked" : "a signature or proof that the network's members checked"}{i.floor && ", under its fixed minimum rule"}</small></span></li>;

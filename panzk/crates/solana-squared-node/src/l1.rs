@@ -136,18 +136,35 @@ pub struct L1DepositWire {
     pub brings_hex: String,
     /// The slot that its waiting is counted from.
     pub since: u64,
+    /// The mint of a deposit of tokens, and its decimals; zero with lamports. What an entry is of is read here, and never from `asset`, which is short enough for two mints, or a mint and
+    /// lamports, to have in common.
+    #[serde(default)]
+    pub mint: [u8; 32],
+    #[serde(default)]
+    pub decimals: u8,
 }
 
 impl L1DepositWire {
+    pub fn is_token(&self) -> bool {
+        self.mint != [0; 32]
+    }
+
+    /// The lamports of the entry: none with tokens.
+    pub fn lamports(&self) -> u64 {
+        if self.is_token() { 0 } else { self.amount }
+    }
+
+    /// Tokens are an entry of tokens whatever they came with: nothing of it runs, and they go back whole (`Batch::tokens_back`).
     pub fn to_entry(&self) -> Result<Entry, String> {
         let brings = hex::decode(&self.brings_hex).map_err(|e| format!("what an entry brings: {e}"))?;
         let of = Deposit {
             asset: self.asset,
             amount: self.amount,
             to: crate::config::decode_hex_exact::<50>("deposit.to_hex", &self.to_hex)?,
-            kind: self.kind,
+            kind: if self.is_token() { ledger_run::token_kind(self.decimals) } else { self.kind },
             back: self.back_pubkey,
             what: match self.kind {
+                _ if self.is_token() => dsig_solana_wire::claim_run::dg(&self.mint),
                 ledger_run::CALL => vault::message_salt(&brings),
                 ledger_run::ACCOUNT => {
                     let (owner, data) = brings.split_first_chunk().ok_or("an account without its owner")?;
@@ -1298,6 +1315,8 @@ impl<R: L1Rpc> VaultClient<R> {
                     kind,
                     brings_hex: hex::encode(&r[vault::DEPOSIT_LEN..]),
                     since: u64_at(&r, vault::D_SLOT)?,
+                    mint: [0; 32],
+                    decimals: 0,
                 });
             }
         }

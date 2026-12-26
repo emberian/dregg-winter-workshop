@@ -31,18 +31,24 @@ const le = (x: bigint) => {
   return b;
 };
 
+/** The first byte of an exit's kind says that it is tokens, and the second has the mint's decimals (`ledger_run::TOKEN`). */
+const isToken = (e: { kind: number }) => (e.kind & 0xff) === 5;
+
 /** Convert the node's published native exits to the V3 tree. A call can be a
  * sibling of a value exit. Only the supplied value is claimed, after WASM
  * checks the path against Solana. Empty subtrees are shared at each level. */
 export function nativeExitProof(vault: string, batch: bigint, exits: NodeBatch["exits"], index: number): ExitProof {
   const x = exits[index];
-  if (!x || x.kind === 1 || exits.length > 2048) throw new Error("No native value exit at this index.");
+  if (!x || x.kind === 1 || isToken(x) || exits.length > 2048) throw new Error("No native value exit at this index.");
   const settler = hex(tag("SSQ exit to whoever settled this"));
   const to = (e: typeof x) => e.kind === 0 && e.recipient_hex === settler ? "ff".repeat(32) : e.recipient_hex;
   const leaf = concat([tag("SSQEXIT3"), unhex(vault)]), zero = unhex(SOL);
+  const leafOf = (i: number, mint: Uint8Array, amount: bigint, decimals: bigint, to: Uint8Array, call: Uint8Array) => keccak_256(concat([leaf, le(BigInt(i)), mint, le(amount), le(decimals), to, call]));
   let layer = exits.map((e, i) => {
-    // l1_clean::leaves pays every non-call as lamports, including returned entries.
-    return keccak_256(concat([leaf, le(BigInt(i)), zero, le(BigInt(e.lamports)), le(0n), unhex(to(e)), e.kind === 1 ? unhex(e.what_hex) : zero]));
+    // l1_clean::leaves: tokens leave from their mint's reserve, to whom their entry named.
+    if (isToken(e)) return leafOf(i, unhex(e.what_hex), BigInt(e.tokens!), BigInt(e.kind >> 8), unhex(e.recipient_hex), zero);
+    // Every other but a call is lamports, returned entries included.
+    return leafOf(i, zero, BigInt(e.lamports), 0n, unhex(to(e)), e.kind === 1 ? unhex(e.what_hex) : zero);
   });
   const node = tag("SSQENOD3"), parent = (a: Uint8Array, b: Uint8Array) => keccak_256(concat([node, a, b]));
   const siblings = [];

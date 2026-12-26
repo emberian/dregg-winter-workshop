@@ -3,7 +3,7 @@
 import { For, Show, createSignal } from "solid-js";
 import type { Chain } from "../../chain";
 import { type Move, type Vault, apart, explore, live } from "../../explorer";
-import { count, some, sol } from "../../format";
+import { count, decimal, some, sol } from "../../format";
 import { Go, Panel, TheoremChip, doing } from "../../ui";
 import { Above, Reference, Sent, When, Who, seconds } from "./parts";
 
@@ -12,7 +12,7 @@ function Queue(p: { chain: Chain; of: Vault & { read: true } }) {
   return <Panel title="Waiting on Solana" note={v().frozen ? "The vault is frozen, so no batch will take these. Each goes back to whoever is named beside it, and anybody can have Solana send it."
     : "These entries have reached Solana and await inclusion in a batch."}>
     <table class="stacks"><thead><tr><th scope="col">Entry</th><th scope="col">Since</th><th scope="col" class="n">Amount</th><th scope="col">For</th><th scope="col">Deadline</th></tr></thead>
-      <tbody><For each={v().waiting}>{w => <tr><td class="n" data-name="Entry">{count(w.index)}</td><td data-name="Since"><Show when={w.signature} fallback={<When at={seconds(w.at)} />}>{s => <Sent chain={p.chain} of={s()}><When at={seconds(w.at)} /></Sent>}</Show></td><td class="n" data-name="Amount">{sol(w.lamports)}</td>
+      <tbody><For each={v().waiting}>{w => <tr><td class="n" data-name="Entry">{count(w.index)}</td><td data-name="Since"><Show when={w.signature} fallback={<When at={seconds(w.at)} />}>{s => <Sent chain={p.chain} of={s()}><When at={seconds(w.at)} /></Sent>}</Show></td><td class="n" data-name="Amount">{w.tokens != null ? <>{decimal(BigInt(w.tokens), w.decimals)} of <Above chain={p.chain} of={w.mint!} /></> : sol(w.lamports)}</td>
         <td data-name="For">{w.what && w.what !== "lamports" ? "A " + w.what : <Who of={w.to} />}</td><td data-name="Deadline">{v().frozen ? <>Goes back to <Above chain={p.chain} of={w.back} /></> : w.due_slot === null ? "–" : slot() >= w.due_slot ? "Overdue: no batch settles without it" : apart(slot(), w.due_slot, v().slot_ms)}</td></tr>}</For></tbody></table>
   </Panel>;
 }

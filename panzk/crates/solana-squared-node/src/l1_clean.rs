@@ -87,6 +87,8 @@ impl Record {
             kind,
             brings_hex: hex::encode(self.payload),
             since: self.posted_slot,
+            mint: self.mint,
+            decimals: self.decimals,
         }
     }
 
@@ -119,11 +121,15 @@ impl Record {
 
 /// The custody leaf of each exit, in order. The ledger debited lamports for every one of them, whatever came along,
 /// so every one has a leaf: a batch with an exit that had none could never settle, and no batch after it.
+/// Tokens leave from their mint's reserve, and those are the ones an entry of the same batch brought (Lean `tokens_go_back`).
 /// A call keeps its preimage's digest. An entry given back and an account that leaves are paid as lamports.
 pub fn leaves(exits: &[Exit]) -> Result<Vec<ExitLeaf>, String> {
     Ok(exits
         .iter()
         .map(|x| {
+            if ledger_run::is_token(x.kind) {
+                return ExitLeaf { mint: ledger_run::bytes(&x.data), amount: x.amount, decimals: x.kind >> 8, recipient: x.recipient, call_hash: [0; 32] };
+            }
             let call_hash = if x.kind == ledger_run::CALL { ledger_run::bytes(&x.data) } else { [0; 32] };
             let recipient =
                 if x.recipient == vault::SETTLER && x.kind == ledger_run::VALUE { vault::SETTLER_SENTINEL_V3 } else { x.recipient };
@@ -1188,13 +1194,17 @@ mod tests {
         let call = Exit { recipient: to, amount: 5, kind: ledger_run::CALL, data: [1, 2, 3, 4] };
         let account = Exit { recipient: to, amount: 6, kind: ledger_run::ACCOUNT, data: [5, 6, 7, 8] };
         let settler = Exit::pay(vault::SETTLER, 3);
-        let l = leaves(&[given_back, call, account, settler, Exit::pay(to, 2)]).unwrap();
+        let mint = [0x4d; 32];
+        let tokens = Exit::of(&Crossing::token_back(dsig_solana_wire::claim_run::dg(&vault::SETTLER), 70_000, 6, dsig_solana_wire::claim_run::dg(&mint)));
+        let l = leaves(&[given_back, call, account, settler, Exit::pay(to, 2), tokens]).unwrap();
         // What the place of another key sent back is lamports for whom the entry named.
         assert_eq!(l[0], ExitLeaf { mint: [0; 32], amount: 1_000, decimals: 0, recipient: back, call_hash: [0; 32] });
         assert_eq!(l[1].call_hash, ledger_run::bytes(&[1, 2, 3, 4]));
         assert_eq!(l[2], ExitLeaf { mint: [0; 32], amount: 6, decimals: 0, recipient: to, call_hash: [0; 32] });
         assert_eq!(l[3].recipient, vault::SETTLER_SENTINEL_V3);
-        // The settlement's lamports are the sum over all of them, and the tree has them all.
+        // Tokens are for whom the entry named, whoever that is.
+        assert_eq!(l[5], ExitLeaf { mint, amount: 70_000, decimals: 6, recipient: vault::SETTLER, call_hash: [0; 32] });
+        // The settlement's lamports are the sum over all of them but the tokens, and the tree has them all.
         let head = Head {
             state: [1; 32],
             committee: [2; 32],
@@ -1215,7 +1225,7 @@ mod tests {
             slot: 55,
         };
         let f = head.frame([3; 32], [4; 32], &l, 7, [0; 32], None, None).unwrap();
-        assert_eq!((f.statement.exits_count, f.statement.exits_sol_total), (5, 1_016));
+        assert_eq!((f.statement.exits_count, f.statement.exits_sol_total), (6, 1_016));
         assert_eq!(f.statement.exits_merkle_root, root(&[3; 32], &l).unwrap());
         // The tree is the same whichever batch settles it: a proof cannot know L1's counter.
         let later = Head { batch: 6, ..head }.frame([3; 32], [4; 32], &l, 7, [0; 32], None, None).unwrap();
@@ -1234,3 +1244,7 @@ mod tests {
         assert!(call_accounts(&call, [3; 32], vec![]).is_err());
     }
 }
+
+#[cfg(all(test, feature = "litesvm-backend"))]
+#[path = "l1_clean_tokens.rs"]
+mod token_entries;

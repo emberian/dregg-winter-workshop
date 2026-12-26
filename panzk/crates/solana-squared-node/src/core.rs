@@ -470,7 +470,7 @@ impl Headed<'_> {
         Ok(json!({
             "seq": self.header.seq.to_string(), "handoffs_hex": hex::encode(packed_walk(self.walk)?), "header_hex": hex::encode(self.header.to_bytes()), "cert_hex": cert_to_hex(self.cert), "data_hex": hex::encode(data),
             "availability_hex": hex::encode(encode_availability(self.availability)), "settled": settled,
-            "exits": exits.iter().map(|e| json!({ "recipient_hex": hex::encode(e.recipient), "lamports": e.amount.to_string(), "kind": e.kind, "what_hex": hex::encode(wide(&e.data).split_at(32).0) })).collect::<Vec<_>>(),
+            "exits": exits.iter().map(|e| json!({ "recipient_hex": hex::encode(e.recipient), "lamports": e.lamports().to_string(), "tokens": e.crossing().is_token().then(|| e.amount.to_string()), "kind": e.kind, "what_hex": hex::encode(wide(&e.data).split_at(32).0) })).collect::<Vec<_>>(),
             "accounts": accounts.iter().map(|(k, h)| json!({ "address_hex": hex::encode(k), "owner_hex": hex::encode(h.owner), "data_hex": hex::encode(&h.data) })).collect::<Vec<_>>(),
         }))
     }
@@ -504,7 +504,7 @@ pub(crate) fn vault_json(l: &L1VaultSnapshot, now: u64, settled: Option<&Ledger>
     let held = l.vault_lamports.saturating_sub(l.rent_exempt_minimum);
     // Exits that nobody has claimed yet are held beside these.
     let owed = settled.filter(|s| s.commitment()[..] == l.state[..]).map(|s| {
-        let waiting: u64 = l.pending_deposits.iter().map(|d| d.amount).sum();
+        let waiting: u64 = l.pending_deposits.iter().map(|d| d.lamports()).sum();
         s.vault.saturating_sub(l.escaped).saturating_add(waiting)
     });
     let left = |at: u64| at.saturating_sub(now);

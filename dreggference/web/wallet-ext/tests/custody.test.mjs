@@ -143,6 +143,11 @@ test("the published batch includes call siblings and the settler sentinel in the
   const mixed = nativeExitProof(n.vault, 6n, [returned, crossing, ...exits], 0);
   assert.equal(mixed.recipient, returned.recipient_hex);
   assert.equal(mixed.siblings[0], hex(leaf(1, 13, 21, 0)));
+  // Tokens beside it are a leaf of their mint, with its decimals, and no lamports. Whoever they go back to has them whole, the settler's name included.
+  const tokens = { kind: 5 + 256 * 6, recipient_hex: exits[0].recipient_hex, lamports: "0", tokens: "70000", what_hex: hex(key(77)) };
+  const beside = nativeExitProof(n.vault, 6n, [returned, tokens], 0);
+  assert.equal(beside.siblings[0], hex(hash(Buffer.from("SSQEXIT3"), vault, le(1), key(77), le(70000), le(6), Buffer.from("SSQ exit to whoever settled this"), key(0))));
+  assert.throws(() => nativeExitProof(n.vault, 6n, [returned, tokens], 1), /native value/);
 });
 
 test("SOL and token payouts sign only the pinned vault, outbox, refund or checked receipt", { skip: !process.env.WALLET_WASM }, async t => {

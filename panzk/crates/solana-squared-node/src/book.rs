@@ -26,7 +26,7 @@ use panzk_zkvm::solana_squared::slot_encrypt::{
 };
 use dsig_solana_wire::samasika::Tip;
 use dsig_solana_wire::crossing::marked;
-use dsig_solana_wire::ledger_run::{ACCOUNT, CALL, Crossing, EMPTY_DATA, VALUE, carried};
+use dsig_solana_wire::ledger_run::{ACCOUNT, CALL, Crossing, EMPTY_DATA, VALUE, carried, is_token};
 use std::cell::RefCell;
 pub mod custody;
 
@@ -2068,12 +2068,16 @@ impl Work {
     /// Take in L1's entry number `index`. One that is not what L1's chain has is no entry; one that cannot be here goes back, with what shows that.
     fn take_in(&mut self, env: &mut Env, index: u64, e: &Entry) -> Result<(), String> {
         let (d, brings) = (&e.of, &e.brings);
-        // This step ledger's deposit_back takes lamports. An SPL entry must
-        // stay available to the token-aware prover, never become native SOL.
-        if d.asset != NATIVE {
-            return Err("a token inbox entry requires a token settlement proof".into());
-        }
         let (to, back) = (narrow(&d.to).ok_or("a deposit to no key")?, key_of(&d.back));
+        // The ledger keeps no asset of L1 but lamports. Tokens go back whole, whoever they are for and whatever they came with, so nobody's deposit of a mint holds up the queue. That an
+        // entry is one of tokens is said by its kind, and the kind by the mint's 32 bytes ([`crate::l1::L1DepositWire::to_entry`]).
+        if is_token(d.kind) {
+            let decimals = u8::try_from(d.kind >> 8).map_err(|_| "tokens of more than 255 decimals")?;
+            return self.batch.tokens_back(to, d.amount, back, d.what, decimals).map_err(why);
+        }
+        if d.asset != NATIVE {
+            return Err("an entry of an asset that this ledger does not have".into());
+        }
         match d.kind {
             CALL => {
                 if message_salt(brings) != d.what {
@@ -4615,6 +4619,12 @@ fn told_of(data: &[u8]) -> Option<Told> {
             }
             17 => {
                 back(entry(0, 12, *w.get(13)?, [0; 4])?, 4)?;
+                16
+            }
+            19 => {
+                let (back, mint, x) = (root(w, 4)?, root(w, 8)?, entry(0, 12, *w.get(13)?, [0; 4])?);
+                exits.push(Exit::of(&Crossing { to: back, data: mint, ..x }));
+                deposits.push(Crossing { data: carried(&back, &mint), ..x });
                 16
             }
             18 => {

@@ -8,7 +8,7 @@
 //!
 //! What it read it writes down, one line of JSON after another in a file named after the vault, so that it reads nothing from L1 twice. The file may be deleted.
 
-mod items;
+pub(crate) mod items;
 pub(crate) mod solana;
 
 use std::collections::{BTreeMap, HashMap};
@@ -227,7 +227,7 @@ impl Index {
                 "opened": count(&|i| matches!(i, Item::Created { .. })),
                 "keys": count(&|i| matches!(i, Item::Upgrade { .. })),
                 "exits": count(&|i| matches!(i, Item::Exit { .. })),
-                "returned": count(&|i| matches!(i, Item::Returned { .. })),
+                "returned": count(&|i| matches!(i, Item::Returned { .. } | Item::Tokens { .. })),
                 "lamports_in": sum(&|i| match i { Item::Deposit { lamports, .. } | Item::Arrival { lamports, .. } | Item::Call { lamports, .. } => Some(lamports), _ => None }),
                 "lamports_out": sum(&|i| i.pays().map(|p| p.1)),
             },
@@ -324,7 +324,7 @@ impl Index {
             let e = self.entries.get(d.index as usize);
             // The vault settles no batch after this that leaves the entry behind.
             let due = d.since + s.window;
-            json!({ "index": d.index, "lamports": d.amount.to_string(), "to": d.to_hex.get(..64), "back": bs58::encode(d.back_pubkey).into_string(), "what": e.map(|e| &e.what), "signature": e.map(|e| &e.signature), "slot": e.map(|e| e.slot), "at": e.and_then(|e| e.at), "due_slot": due })
+            json!({ "index": d.index, "lamports": d.lamports().to_string(), "mint": d.is_token().then(|| bs58::encode(d.mint).into_string()), "tokens": d.is_token().then(|| d.amount.to_string()), "decimals": d.decimals, "to": d.to_hex.get(..64), "back": bs58::encode(d.back_pubkey).into_string(), "what": e.map(|e| &e.what), "signature": e.map(|e| &e.signature), "slot": e.map(|e| e.slot), "at": e.and_then(|e| e.at), "due_slot": due })
         }).collect();
         let freezes = (s.wind_slots != 0 && !s.frozen).then(|| s.last_settled_slot + s.lease_slots + s.wind_slots);
         json!({

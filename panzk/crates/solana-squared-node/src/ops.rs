@@ -11,7 +11,7 @@ use clap::Subcommand;
 use dsig_solana_wire::bridge_vault::{Header, SETTLER};
 use dsig_solana_wire::claim_run::dg;
 use dsig_solana_wire::crossing::{SHELL_SEED, name_along};
-use dsig_solana_wire::ledger_run::{ACCOUNT, BACK, CALL, VALUE};
+use dsig_solana_wire::ledger_run::{ACCOUNT, BACK, CALL, VALUE, bytes, is_token};
 use dsig_solana_wire::samasika::Staker;
 use dsig_solana_wire::wind_out;
 use ed25519_dalek::{Signer as _, SigningKey};
@@ -306,7 +306,7 @@ pub fn run(ops: Ops) -> Result<(), String> {
         Ops::Vault { manifest } => {
             let m = NetworkManifest::load(manifest)?;
             let s = SolanaRpcL1Client::from_manifest(&m, None, None)?.observe_vault()?;
-            let waiting: u64 = s.pending_deposits.iter().map(|d| d.amount).sum();
+            let waiting: u64 = s.pending_deposits.iter().map(|d| d.lamports()).sum();
             print_json(&json!({
                 "vault": Pubkey::new_from_array(m.vault_address()?).to_string(), "slot": s.slot, "next_batch": s.seq, "state_hex": hex::encode(&s.state),
                 "trail_hex": hex::encode(s.trail), "frozen": s.frozen, "lamports": s.vault_lamports, "rent": s.rent_exempt_minimum,
@@ -766,7 +766,7 @@ pub(crate) fn pay_exits<R: L1Rpc>(l1: &VaultClient<R>, all: &Payout, accounts: &
     let name = if all.last == first { format!("batch {first} pays") } else { format!("batches {first} to {}, which settled at once, pay", all.last) };
     println!("{name} {} and {} of them are still to be claimed", exits.len(), left.len());
     // The largest first: it may open an address for the others.
-    left.sort_by_key(|i| std::cmp::Reverse(exits[*i].amount));
+    left.sort_by_key(|i| std::cmp::Reverse(exits[*i].lamports()));
     let mut there = BTreeMap::new();
     for some in left.chunks(MOST_ACCOUNTS) {
         let keys: Vec<Pubkey> = some.iter().map(|i| Pubkey::new_from_array(exits[*i].recipient)).collect();
@@ -777,6 +777,12 @@ pub(crate) fn pay_exits<R: L1Rpc>(l1: &VaultClient<R>, all: &Payout, accounts: &
     each(left, |index| {
         let e = &exits[index];
         let to = Pubkey::new_from_array(e.recipient);
+        if is_token(e.kind) {
+            let mint = Pubkey::new_from_array(bytes(&e.data));
+            let units = l1.execute_action(&L1Action::ClaimExit { first, exits: exits.clone(), index })
+                .map_err(|err| format!("exit {index}, {} units of the token {mint}: {err}. {to} has them at its associated token account, which has to be open", e.amount))?;
+            return Ok(format!("exit {index}: {} units of the token {mint}, to the token account of {to} ({units} units)", e.amount));
+        }
         let (has, shell) = there[&to];
         let (action, what) = if let Some(a) = accounts.get(&e.recipient).filter(|_| e.kind == ACCOUNT) {
             (L1Action::LandAccount { first, exits: exits.clone(), index, owner: a.owner, data: a.data.clone() }, "the account")
@@ -927,11 +933,12 @@ fn reclaim(by: &Payer, only: Option<u64>) -> Result<(), String> {
     each(waiting, |d| {
         // An account's record names its shell, and the shell has where it was.
         let to = if d.kind == ACCOUNT { l1.shell_address(&d.back_pubkey)? } else { d.back_pubkey };
-        if d.kind != ACCOUNT {
+        if d.kind != ACCOUNT && !d.is_token() {
             has_room(&l1, &to, d.amount).map_err(|e| format!("entry {}: {e}", d.index))?;
         }
         let units = l1.execute_action(&L1Action::ReclaimDeposit { index: d.index, recipient: to }).map_err(|e| format!("entry {}: {e}", d.index))?;
-        Ok(format!("entry {}: {} lamports, back to {} ({units} units)", d.index, d.amount, Pubkey::new_from_array(to)))
+        let of = if d.is_token() { format!("units of the token {}", Pubkey::new_from_array(d.mint)) } else { "lamports".into() };
+        Ok(format!("entry {}: {} {of}, back to {} ({units} units)", d.index, d.amount, Pubkey::new_from_array(to)))
     })
 }
 

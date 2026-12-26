@@ -24,7 +24,7 @@ This page describes a fresh proof network on Solana Devnet. Before applying it t
 | Opcode | Instruction | Effect |
 |---|---|---|
 | 1 | `INIT_VAULT` | Pin the initial state, committee, encryption key digest, trampoline, external verifier, batch and escape circuit digests and time windows |
-| 2 | `ENQUEUE` | Append an inbox record for a deposit, forced request, Flow order or epoch-key envelope. An action can carry zero funds |
+| 2 | `ENQUEUE` | Append an inbox record for a deposit, forced request, Flow order or epoch-key envelope. An action can carry zero funds. The ledger credits SOL alone: the batch that comes to a deposit of an SPL Token or Token-2022 mint sends all of it back to the record's refund address as an exit, whatever else the record asks for |
 | 3 | `SETTLE` | Consume a verified batch receipt, advance the state and inbox prefix and commit the exit root in one transaction. No loop pays all recipients here |
 | 4 | `CLAIM_EXIT` | Pull one exit with its leaf and 11 Merkle siblings. The outbox bitmap prevents a second claim. SOL goes to the recorded recipient. SPL Token and Token-2022 use `TransferChecked` with an exact reserve balance change |
 | 5 | `CLOSE_CONSUMED_INBOX` | Close a consumed record and return its rent |

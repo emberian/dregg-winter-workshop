@@ -182,7 +182,7 @@ export type Receipt = { seq: number; promised: boolean };
 export type Ticket = { slab: { seed: string; epoch: string; slab: number; tickets: number; threshold: number; roots: string[] }; ticket: number; columns: { member: number; key: string; path: string }[];
   /** What shows whose a slab after the network's first is (`sealed::By`). */
   by?: Record<string, unknown> };
-export type NodeBatch = Published & { seq: string; settled: boolean; exits: { recipient_hex: string; lamports: string; kind: number; what_hex: string }[] };
+export type NodeBatch = Published & { seq: string; settled: boolean; exits: { recipient_hex: string; lamports: string; tokens?: string | null; kind: number; what_hex: string }[] };
 export type NodeAccount = { seq?: string; lamports?: string; nonce?: string | null; account_hex?: string; opening_hex?: string; package_hex: string; owner_hex: string | null; data_hex: string | null; number: string | null; escape: Record<string, string | null> };
 
 /** The directory of names after the last certified batch: its root, and the account whose state that is (`solana_squared_node::names`). */

@@ -1472,9 +1472,11 @@ export class Ledger {
 
   /** The numbers of the exits of `b` that pay `to`. */
   async #paying(b: NodeBatch, to: string): Promise<number[]> {
-    return this.wallet.core.call({ exits: { pins: await this.wallet.pins(), of: this.#exits(b), to } });
+    // An exit of tokens is no lamports to anybody.
+    const paying = this.wallet.core.call<number[]>({ exits: { pins: await this.wallet.pins(), of: this.#exits(b), to } });
+    return paying.filter(i => b.exits[i]!.tokens == null);
   }
-  #exits(b: NodeBatch) { return { header: b.header_hex, exits: b.exits.map(x => ({ to: x.recipient_hex, lamports: x.lamports, kind: String(x.kind), data: x.what_hex })) }; }
+  #exits(b: NodeBatch) { return { header: b.header_hex, exits: b.exits.map(x => ({ to: x.recipient_hex, lamports: x.tokens ?? x.lamports, kind: String(x.kind), data: x.what_hex })) }; }
 
   /** The records at batch `seq` and at those before it, `count` in all and the nearest first, of the node's answer that names no batch. `undefined` where the wallet asks Solana itself, or the batch is
    *  older than that answer goes: then Solana is asked for those, by the relays if there are any. */
