@@ -2,6 +2,8 @@
 import SolanaLift.Surface.Artifact
 import SolanaLift.Surface.Examples.Finance14
 import SolanaLift.Surface.Examples.Kernels
+import SolanaLift.Surface.Examples.Circuits
+import Dsig.Verifier.SlbcCheckC
 
 /-!
 # Programs of `SolanaLift.Surface` as files
@@ -10,6 +12,12 @@ import SolanaLift.Surface.Examples.Kernels
 evaluates the meaning of a program, and of its term after each pass, on every `EVERY`-th line of a file of recorded
 calls, one of `name|instruction data|owner:signer:writable:lamports:account data|account data after, or !`, and counts
 the lines on which each is wrong.
+
+`solana-lift-surface emit-slab OUT_DIR [NAME...]` writes the same programs as circuits (`SolanaLift.Surface.Circuits.examples`):
+`NAME.slbc`, and `NAME.slrn`, the order in which a prover computes the words from the first public ones. Before it
+writes, it runs each circuit's calls: the words of the order have to pass the compiled check on the circuit's bytes
+(`SlbcCheckC`), with the state after the call that the meaning gives, and the check has to refuse them with any bit of that
+state changed. It also writes `NAME.calls`, the public words of each call, for the Rust tests.
 -/
 
 open SolanaLift.Surface Trjitt Trjitt.Sbpf
@@ -61,6 +69,52 @@ def check (p : Program) (h : Hints) (file : String) (every : Nat) : IO Unit := d
         bad := bad.modify (k + 1) (· + 1)
   IO.println s!"  {n} cases of {file}; wrong in the statement and after each pass: {bad}"
 
+/-- The compiled check on a circuit's bytes, a witness and public words. -/
+def slbcCheck (bytes : ByteArray) (w pub : Array UInt64) : Bool :=
+  let _ : Dsig.Verifier.SlbcCheckC.Src Unit :=
+    ⟨fun p => if h : p.toNat < bytes.size then bytes[p.toNat].toUInt64 else 0, fun i => w.getD i.toNat 0, fun k => pub.getD k.toNat 0⟩
+  Dsig.Verifier.SlbcCheckC.check Unit (.ofNat bytes.size) (.ofNat pub.size)
+
+/-- The words of `slabRun`, each computed once and kept: as a function, `slabRun` computes a word again for each that reads
+it. The check decides whether they satisfy the circuit. -/
+def runWords (c : Dsig.Compiler.SlabCall.Circuit) (ds : List Dsig.Compiler.SlabCall.Def) (inputs : List (BitVec 64)) : Array (BitVec 64) :=
+  let start := (inputs ++ List.replicate (c.base.numWords - inputs.length) 0#64).toArray
+  match c.steps (fun _ => none) ds with
+  | none => start
+  | some ss => ss.foldl (fun a s =>
+      let new := s.dsts.map fun i => (i, s.exec (fun j => a.getD j 0#64) i)
+      new.foldl (fun a (i, v) => a.setIfInBounds i v) a) start
+
+/-- A program as a circuit, or what is wrong with it. -/
+def emitSlab (out : String) (e : Circuits.Example) : IO Bool := do
+  match e.program.compileSlab e.rounds e.layout with
+  | .error m => IO.eprintln s!"{e.name}: {m}"; return false
+  | .ok (c, ds) =>
+    let bytes := Dsig.Compiler.SlabCircuit.encodeSlabCircuitSlbc c.base
+    let ins := (List.range (e.layout.args + e.layout.states)).map fun i => (i, i)
+    let mut lines := #[]
+    let mut refused := 0
+    for (as, pre) in e.calls do
+      -- the state after the call, by the program's meaning
+      let some after := e.program.evalWords e.rounds (e.layout.words as pre) | IO.eprintln s!"{e.name}: a call is refused"; return false
+      let post := ((e.layout.zip after).filter fun (c, _) => c == .state).map (·.2)
+      let w := (runWords c ds (as ++ pre)).map UInt64.ofBitVec
+      let words (post : List (BitVec 64)) : Array UInt64 := ((as ++ pre ++ post).map UInt64.ofBitVec).toArray
+      unless e.layout.words as post == after && slbcCheck bytes w (words post) do IO.eprintln s!"{e.name}: the check refuses a call"; return false
+      for i in [0:post.length] do
+        for bit in [0, 17, 63] do
+          let bad := words (post.modify i (· ^^^ 1#64 <<< bit))
+          -- with the honest words, and with the public ones moved into them
+          let w' := (c.base.pubIoWords.toArray.zip bad).foldl (fun w (k, x) => w.setIfInBounds k x) w
+          if slbcCheck bytes w bad || slbcCheck bytes w' bad then IO.eprintln s!"{e.name}: the check admits another state"; return false
+          refused := refused + 2
+      lines := lines.push (" ".intercalate ((words post).toList.map toString))
+    IO.FS.writeBinFile s!"{out}/{e.name}.slbc" bytes
+    IO.FS.writeBinFile s!"{out}/{e.name}.slrn" (Dsig.Compiler.SlabCall.encodeRun c ins ds)
+    IO.FS.writeFile s!"{out}/{e.name}.calls" ("\n".intercalate lines.toList ++ "\n")
+    IO.println s!"{e.name}: {c.base.numWords} words, {c.base.andRows.length} AND rows, {c.base.mulRows.length} products, {bytes.size} bytes; {e.calls.length} calls pass, {refused} changed ones are refused"
+    return true
+
 def main (args : List String) : IO UInt32 := do
   match args with
   | "emit" :: out :: names =>
@@ -72,9 +126,14 @@ def main (args : List String) : IO UInt32 := do
         IO.FS.writeBinFile s!"{out}/{n}.so" c.elf
         IO.println s!"{n}: {c.elf.size} bytes, {c.slots.length} slots; {c.note}"
     return 0
+  | "emit-slab" :: out :: names =>
+    for e in Circuits.examples do
+      if !names.isEmpty && !names.contains e.name then continue
+      unless ← emitSlab out e do return 1
+    return 0
   | ["check", name, file, every] =>
     let some (_, p) := programs.find? (·.1 == name) | IO.eprintln s!"no program {name}"; return 1
     match p.compile with
     | .error e => IO.eprintln s!"{name}: {e}"; return 1
     | .ok c => check p c.hints file (every.toNat?.getD 1); return 0
-  | _ => IO.eprintln "solana-lift-surface emit OUT_DIR [NAME...] | check NAME CASES EVERY"; return 1
+  | _ => IO.eprintln "solana-lift-surface emit OUT_DIR [NAME...] | emit-slab OUT_DIR [NAME...] | check NAME CASES EVERY"; return 1

@@ -589,6 +589,7 @@ agile-machine	panzk-zkvm	lib	-	agile_verifier::	light	-	-
 agile-account	panzk-zkvm	lib	-	solana_squared::agile::	light	-	-
 #cannot-run	agile-account	solana-squared-node	test:multi_node_e2e	agile::an_account_outlives_its_verifiers	its eight certificates passed 22.7 GB of memory without one run finishing: the admission of the chain's verifier has 262,144 rows of facts, that of the two-round protocol 524,288
 structured	dsig-slab	test:structured_kernels	-	-	light	-	-
+surface	dsig-slab	test:surface_programs	-	-	light	-	-
 structured	dsig-catena	test:slab_kernels	-	-	light	DSIGC_BIN=/tank/lanes/dww-integ-loop/src/dsig-v2/lean/.lake/build/bin/dsigc	--nocapture
 structured	dsig-catena	test:wregion_exact64	-	-	light	DSIGC_BIN=/tank/lanes/dww-integ-loop/src/dsig-v2/lean/.lake/build/bin/dsigc	-
 structured	dsig-catena	test:device_memory	-	-	light	DSIGC_BIN=/tank/lanes/dww-integ-loop/src/dsig-v2/lean/.lake/build/bin/dsigc	-
