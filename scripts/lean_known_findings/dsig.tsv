@@ -49,7 +49,6 @@ premise never established	Dsig.ConcreteSecurity.HRS16_Thm1_AvgSearch	trust: HRS1
 premise never established	Dsig.ConcreteSecurity.TweakableHashReduction	trust: SPHINCS+/WOTS+C forgery reduction loss, cited (2022/346, 2022/778)
 premise never established	Dsig.Crypto.BeltLatch.Covers	meant: the latch's invariant, carried by Next.covers
 premise never established	Dsig.Crypto.BinaryGkrDovetail.holds	run: a decidable layer claim, checked at the last layer
-premise never established	Dsig.Crypto.BitzZkBridge.LeafHonest	to prove: completeness of the leaf prover's round polynomials
 premise never established	Dsig.Crypto.ConfTransferSound.Bit	run: a bit constraint the circuit checks of the witness
 premise never established	Dsig.Crypto.ConfTransferSound.Opens	run: the decryption relation the proof's witness satisfies
 premise never established	Dsig.Crypto.DualHashCombiner.BlockInjective	run
