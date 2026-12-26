@@ -453,27 +453,26 @@ impl Roots {
         seq
     }
 
-    /// Where the joined same-epoch span containing `seq` is permanently bounded (`e > seq`), or [`OPEN`] when later batches may still extend it.
-    fn ends(&self, mut seq: u64) -> u64 {
+    /// The last joined batch reached and the exclusive bound on this span. The bound may still be [`OPEN`] beyond the last joined batch.
+    fn ends(&self, mut seq: u64) -> (u64, u64) {
         let epoch = self.batches.get(&seq).map(|b| b.epoch);
         let tip = self.batches.last_key_value().map_or(seq, |(&k, _)| k);
         while let Some(next) = seq.checked_add(1) {
             let Some(b) = self.batches.get(&next) else {
-                return if next < tip { next } else { OPEN };
+                return (seq, if next < tip { next } else { OPEN });
             };
             if self.is_under(next) || Some(b.epoch) != epoch || b.how == How::Alone {
-                return next;
+                return (seq, next);
             }
             if b.how == How::Open {
-                return OPEN;
+                return (seq, OPEN);
             }
             seq = next;
         }
-        OPEN
+        (seq, OPEN)
     }
 
-    fn span_bounds(&self, a: u64, last: u64, start: u64) -> (u64, u64) {
-        let end = self.ends(last);
+    fn span_bounds(&self, a: u64, start: u64, end: u64) -> (u64, u64) {
         match self.goal {
             Some(e) if a < e => (start, e.min(end)),
             Some(e) => (start.max(e), end),
@@ -485,6 +484,7 @@ impl Roots {
     /// matter to what provers have in hand which of them others take.
     fn folds(&self) -> Vec<Task> {
         let mut prior = None;
+        let mut suffix = None;
         let mut all: Vec<Task> = self
             .parts
             .values()
@@ -493,7 +493,17 @@ impl Roots {
                 let (a, mid, b) = (p.first, q.first, q.last + 1);
                 let start = self.begins(a, prior);
                 prior = Some((a, start));
-                let (lo, hi) = self.span_bounds(a, q.last, start);
+                // Parts are disjoint and in order. Reuse a walk only through the last joined
+                // batch it saw, even when an undecided batch left the bound open.
+                let end = match suffix {
+                    Some((through, end)) if q.last <= through => end,
+                    _ => {
+                        let span = self.ends(q.last);
+                        suffix = Some(span);
+                        span.1
+                    }
+                };
+                let (lo, hi) = self.span_bounds(a, start, end);
                 is_node(lo, hi, a, b) && split(a, b) == mid && p.adjacent(q, self.most) && p.told.plan().then(&q.told).is_some()
             })
             .map(|(p, q)| Task::Fold { first: p.first, mid: q.first, last: q.last })
@@ -531,7 +541,7 @@ impl Roots {
             return None;
         }
         let start = self.begins(first, None);
-        let (lo, hi) = self.span_bounds(first, last, start);
+        let (lo, hi) = self.span_bounds(first, start, self.ends(last).1);
         (is_node(lo, hi, first, last + 1) && split(first, last + 1) == mid)
             .then_some(Halves([(&a.told, &a.child), (&b.told, &b.child)]))
     }
