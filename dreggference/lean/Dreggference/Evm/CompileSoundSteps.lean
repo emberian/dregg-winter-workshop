@@ -66,12 +66,40 @@ theorem jaune_run_step_spawn_run_ok {r : Jaune.Frame.Running} {child : Jaune.Fra
   (Jaune.Frame.run_iff r _).mp
     ⟨.callRan hs he (Jaune.Frame.Run.canonical cr) hr (Jaune.Frame.Run.canonical ⟨pc', r.context, s'⟩)⟩
 
+/-- A finite execution prefix of one frame. A call steps over a child only by
+entering it, running it when necessary, settling and resuming the suspended caller.
+Thus the endpoint can serve as a witness to a read in the compiled execution. -/
+inductive RunPrefix : Jaune.Frame.Running → Jaune.Frame.Running → Prop where
+  | refl {r} : RunPrefix r r
+  | trans {r t u} : RunPrefix r t → RunPrefix t u → RunPrefix r u
+  | next {r pc s} (step : Jaune.step r = .ok (.next pc s)) :
+      RunPrefix r ⟨pc, r.context, s⟩
+  | callDone {r child pending pc res s}
+      (step : Jaune.step r = .ok (.spawn child pending pc))
+      (enter : Jaune.enter child = .done res)
+      (resume : Jaune.resumeCaller r.context.block.rules child pending res = .ok s) :
+      RunPrefix r ⟨pc, r.context, s⟩
+  | callRan {r child pending pc cr s}
+      (step : Jaune.step r = .ok (.spawn child pending pc))
+      (enter : Jaune.enter child = .run cr)
+      (resume : Jaune.resumeCaller r.context.block.rules child pending
+        (Jaune.Frame.run cr >>= Jaune.settle child) = .ok s) :
+      RunPrefix r ⟨pc, r.context, s⟩
+
+theorem RunPrefix.run_eq {r t} (h : RunPrefix r t) : Jaune.Frame.run r = Jaune.Frame.run t := by
+  induction h with
+  | refl => rfl
+  | trans _ _ h₁ h₂ => exact h₁.trans h₂
+  | next h => exact jaune_run_step_next h
+  | callDone hs he hr => exact jaune_run_step_spawn_done_ok hs he hr
+  | callRan hs he hr => exact jaune_run_step_spawn_run_ok hs he hr
+
 /-- Exact reduction of `Jaune.Frame.run` at any `Jaune.NextOp` (plain, push, or multi-frame call). -/
 theorem jaune_run_at_nextOp {ctx : Jaune.CallContext} {pc : Nat} {s : Jaune.Frame.State}
     {n : Jaune.NextOp} (hOp : Jaune.ByteArray.getOp ctx.code pc = some (.next n)) :
     match runNextOpAt pc ctx s n with
     | .halt out => Jaune.Frame.run ⟨pc, ctx, s⟩ = out
-    | .cont s' => Jaune.Frame.run ⟨pc, ctx, s⟩ = Jaune.Frame.run ⟨pc + n.size, ctx, s'⟩ := by
+    | .cont s' => RunPrefix ⟨pc, ctx, s⟩ ⟨pc + n.size, ctx, s'⟩ := by
   have hStepEq : Jaune.step ⟨pc, ctx, s⟩ = .ok (Jaune.NextOp.step ⟨pc, ctx, s⟩ n) := by
     unfold Jaune.step Jaune.Frame.Running.getOp
     simp only [hOp]
@@ -89,7 +117,7 @@ theorem jaune_run_at_nextOp {ctx : Jaune.CallContext} {pc : Nat} {s : Jaune.Fram
       all_goals rfl
     subst hPcEq
     rw [hN] at hStepEq
-    exact jaune_run_step_next hStepEq
+    exact RunPrefix.next hStepEq
   | spawn child pending pc' =>
     have hPcEq : pc' = pc + n.size := by
       unfold Jaune.NextOp.step at hN
@@ -105,13 +133,13 @@ theorem jaune_run_at_nextOp {ctx : Jaune.CallContext} {pc : Nat} {s : Jaune.Fram
       rw [hEnt]; dsimp only
       cases hr : Jaune.resumeCaller ctx.block.rules child pending res with
       | error out => dsimp only; exact jaune_run_step_spawn_done_err hStepEq hEnt hr
-      | ok s' => dsimp only; exact jaune_run_step_spawn_done_ok hStepEq hEnt hr
+      | ok s' => dsimp only; exact RunPrefix.callDone hStepEq hEnt hr
     | run cr =>
       dsimp only
       rw [hEnt]; dsimp only
       cases hr : Jaune.resumeCaller ctx.block.rules child pending (Jaune.Frame.run cr >>= Jaune.settle child) with
       | error out => dsimp only; exact jaune_run_step_spawn_run_err hStepEq hEnt hr
-      | ok s' => dsimp only; exact jaune_run_step_spawn_run_ok hStepEq hEnt hr
+      | ok s' => dsimp only; exact RunPrefix.callRan hStepEq hEnt hr
 
 /-- Exact reduction of `Jaune.Frame.run` at any terminal `HaltOp` (`STOP`, `RETURN`, `REVERT`, `INVALID`). -/
 theorem jaune_run_at_haltOp {ctx : Jaune.CallContext} {pc : Nat} {s : Jaune.Frame.State}
@@ -146,7 +174,7 @@ theorem jaune_run_at_iszero {ctx : Jaune.CallContext} {pc : Nat} {s : Jaune.Fram
     {rest : List UInt8} (hAt : CodeAt ctx.code pc (0x15 :: rest)) :
     match stepGlueIszero ctx s with
     | .error e => Jaune.Frame.run ⟨pc, ctx, s⟩ = .ok e
-    | .ok s' => Jaune.Frame.run ⟨pc, ctx, s⟩ = Jaune.Frame.run ⟨pc + 1, ctx, s'⟩ := by
+    | .ok s' => RunPrefix ⟨pc, ctx, s⟩ ⟨pc + 1, ctx, s'⟩ := by
   have hStep : Jaune.step ⟨pc, ctx, s⟩ = .ok (Jaune.Step.ofHalt (pc + 1) (Jaune.PlainOp.stepCore pc ctx s .iszero)) := by
     unfold Jaune.step Jaune.Frame.Running.getOp
     rw [hAt.getOp_iszero]
@@ -160,7 +188,7 @@ theorem jaune_run_at_iszero {ctx : Jaune.CallContext} {pc : Nat} {s : Jaune.Fram
     exact jaune_run_step_exit hStep
   | ok s' =>
     rw [hC] at hStep
-    exact jaune_run_step_next hStep
+    exact RunPrefix.next hStep
 
 /-- Exact reduction of `Jaune.Frame.run` at `PUSH2 target` (`0x61 hi lo`) for `target < 65536`. -/
 theorem jaune_run_at_push2 {ctx : Jaune.CallContext} {pc target : Nat} {s : Jaune.Frame.State}
@@ -168,7 +196,7 @@ theorem jaune_run_at_push2 {ctx : Jaune.CallContext} {pc target : Nat} {s : Jaun
     (hLt : target < 65536) :
     match stepGluePush2 s (Jaune.Nat.toU256 target) with
     | .error e => Jaune.Frame.run ⟨pc, ctx, s⟩ = .ok e
-    | .ok s' => Jaune.Frame.run ⟨pc, ctx, s⟩ = Jaune.Frame.run ⟨pc + 3, ctx, s'⟩ := by
+    | .ok s' => RunPrefix ⟨pc, ctx, s⟩ ⟨pc + 3, ctx, s'⟩ := by
   have hStep : Jaune.step ⟨pc, ctx, s⟩ =
       .ok (Jaune.Step.ofHalt (pc + 3)
         (s.liftMachine ((Jaune.NextOp.pushRow [UInt8.ofNat ((target / 256) % 256), UInt8.ofNat (target % 256)]).step
@@ -207,14 +235,14 @@ theorem jaune_run_at_push2 {ctx : Jaune.CallContext} {pc target : Nat} {s : Jaun
       exact jaune_run_step_exit hStep
     | ok s2 =>
       rw [hp] at hStep
-      exact jaune_run_step_next hStep
+      exact RunPrefix.next hStep
 
 /-- Exact reduction of `Jaune.Frame.run` at `0x5b` (`JUMPDEST`). -/
 theorem jaune_run_at_jumpdest {ctx : Jaune.CallContext} {pc : Nat} {s : Jaune.Frame.State}
     {rest : List UInt8} (hAt : CodeAt ctx.code pc (0x5b :: rest)) :
     match stepGlueJumpdest s with
     | .error e => Jaune.Frame.run ⟨pc, ctx, s⟩ = .ok e
-    | .ok s' => Jaune.Frame.run ⟨pc, ctx, s⟩ = Jaune.Frame.run ⟨pc + 1, ctx, s'⟩ := by
+    | .ok s' => RunPrefix ⟨pc, ctx, s⟩ ⟨pc + 1, ctx, s'⟩ := by
   have hStep : Jaune.step ⟨pc, ctx, s⟩ = .ok (Jaune.Step.ofJump (Jaune.JumpOp.step ⟨pc, ctx, s⟩ .jumpdest)) := by
     unfold Jaune.step Jaune.Frame.Running.getOp; rw [hAt.getOp_jumpdest]
   unfold Jaune.JumpOp.step Jaune.JumpOp.stepCore at hStep
@@ -222,7 +250,7 @@ theorem jaune_run_at_jumpdest {ctx : Jaune.CallContext} {pc : Nat} {s : Jaune.Fr
   unfold stepGlueJumpdest
   cases hc : s.chargeGas Jaune.Gas.jumpdest with
   | error e => rcases e with ⟨r, t⟩; rw [hc] at hStep; exact jaune_run_step_exit hStep
-  | ok s' => rw [hc] at hStep; exact jaune_run_step_next hStep
+  | ok s' => rw [hc] at hStep; exact RunPrefix.next hStep
 
 /-- Exact reduction of `Jaune.Frame.run` at `0x56` (`JUMP`) to a valid `JUMPDEST` target `< 65536`. -/
 theorem jaune_run_at_jump {ctx : Jaune.CallContext} {pc dest : Nat} {base : Jaune.Frame.State}
@@ -231,8 +259,8 @@ theorem jaune_run_at_jump {ctx : Jaune.CallContext} {pc dest : Nat} {base : Jaun
     (hLt : dest < 65536) (hJmp : Jaune.jumpable ctx.code dest = true) :
     match stepGlueJump (setStateStack base (Jaune.Nat.toU256 dest :: restStk)) with
     | .error e => Jaune.Frame.run ⟨pc, ctx, setStateStack base (Jaune.Nat.toU256 dest :: restStk)⟩ = .ok e
-    | .ok s' => Jaune.Frame.run ⟨pc, ctx, setStateStack base (Jaune.Nat.toU256 dest :: restStk)⟩ =
-        Jaune.Frame.run ⟨dest, ctx, s'⟩ := by
+    | .ok s' => RunPrefix ⟨pc, ctx, setStateStack base (Jaune.Nat.toU256 dest :: restStk)⟩
+        ⟨dest, ctx, s'⟩ := by
   have hStep : Jaune.step ⟨pc, ctx, setStateStack base (Jaune.Nat.toU256 dest :: restStk)⟩ =
       .ok (Jaune.Step.ofJump (Jaune.JumpOp.step ⟨pc, ctx, setStateStack base (Jaune.Nat.toU256 dest :: restStk)⟩ .jump)) := by
     unfold Jaune.step Jaune.Frame.Running.getOp; rw [hAt.getOp_jump]
@@ -243,7 +271,7 @@ theorem jaune_run_at_jump {ctx : Jaune.CallContext} {pc dest : Nat} {base : Jaun
   simp only [state_pop_setStateStack]
   cases hc : (setStateStack base restStk).chargeGas Jaune.Gas.mid with
   | error e => rcases e with ⟨r, t⟩; rw [hc] at hStep; exact jaune_run_step_exit hStep
-  | ok s' => rw [hc] at hStep; exact jaune_run_step_next hStep
+  | ok s' => rw [hc] at hStep; exact RunPrefix.next hStep
 
 /-- Exact reduction of `Jaune.Frame.run` at `0x57` (`JUMPI`) with a valid `JUMPDEST` target `< 65536`. -/
 theorem jaune_run_at_jumpi {ctx : Jaune.CallContext} {pc dest : Nat} {base : Jaune.Frame.State}
@@ -254,8 +282,8 @@ theorem jaune_run_at_jumpi {ctx : Jaune.CallContext} {pc dest : Nat} {base : Jau
     | .error e => Jaune.Frame.run ⟨pc, ctx, setStateStack base (Jaune.Nat.toU256 dest :: cond :: restStk)⟩ = .ok e
     | .ok (c, s') =>
         c = cond ∧
-        Jaune.Frame.run ⟨pc, ctx, setStateStack base (Jaune.Nat.toU256 dest :: cond :: restStk)⟩ =
-          Jaune.Frame.run ⟨if cond = 0 then pc + 1 else dest, ctx, s'⟩ := by
+        RunPrefix ⟨pc, ctx, setStateStack base (Jaune.Nat.toU256 dest :: cond :: restStk)⟩
+          ⟨if cond = 0 then pc + 1 else dest, ctx, s'⟩ := by
   have hStep : Jaune.step ⟨pc, ctx, setStateStack base (Jaune.Nat.toU256 dest :: cond :: restStk)⟩ =
       .ok (Jaune.Step.ofJump (Jaune.JumpOp.step ⟨pc, ctx, setStateStack base (Jaune.Nat.toU256 dest :: cond :: restStk)⟩ .jumpi)) := by
     unfold Jaune.step Jaune.Frame.Running.getOp; rw [hAt.getOp_jumpi]
@@ -270,9 +298,9 @@ theorem jaune_run_at_jumpi {ctx : Jaune.CallContext} {pc dest : Nat} {base : Jau
     rw [hc] at hStep
     by_cases hz : cond = 0
     · simp only [hz, ↓reduceIte] at hStep ⊢
-      exact ⟨trivial, jaune_run_step_next hStep⟩
+      exact ⟨trivial, RunPrefix.next hStep⟩
     · simp only [hz, ↓reduceIte] at hStep ⊢
-      exact ⟨trivial, jaune_run_step_next hStep⟩
+      exact ⟨trivial, RunPrefix.next hStep⟩
 
 /-! ## 2. Subroutine Placement Invariant (`FnsAt`) & Compiler Layout Lemmas -/
 

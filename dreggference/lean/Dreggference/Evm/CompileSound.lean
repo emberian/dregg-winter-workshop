@@ -100,7 +100,8 @@ private theorem evalWhileLoop_fuel_irrel (ctx : Jaune.CallContext)
 /-! ## 2. Statement Simulation Against `Jaune.Frame.run` (`emitStmt_correct_jaune`) -/
 
 /-- Exact statement-level simulation predicate relating `Jaune.Frame.run` on compiled code with
-    `evalStmt` on the structured IR. -/
+    `evalStmt` on the structured IR. Continuation exhibits a Jaune execution prefix
+    reaching the compiled next instruction with the simulated state and the saved stack. -/
 def StmtSim (ctx : Jaune.CallContext) (basePc byteLen : Nat) (out : Option Nat)
     (below : List Jaune.U256) (sReal : Jaune.Frame.State) (specRes : StmtResult) : Prop :=
   match specRes with
@@ -108,8 +109,8 @@ def StmtSim (ctx : Jaune.CallContext) (basePc byteLen : Nat) (out : Option Nat)
   | .cont sSpec' =>
       ∃ (hOut : Nat) (loc' : List Jaune.U256) (base' : Jaune.Frame.State),
         out = some hOut ∧ loc'.length = hOut ∧ sSpec' = setStateStack base' loc' ∧
-        Jaune.Frame.run ⟨basePc, ctx, sReal⟩ =
-          Jaune.Frame.run ⟨basePc + byteLen, ctx, setStateStack base' (loc' ++ below)⟩
+        RunPrefix ⟨basePc, ctx, sReal⟩
+          ⟨basePc + byteLen, ctx, setStateStack base' (loc' ++ below)⟩
 
 private theorem wfCode_emitStmt_of_check {fnOffsets : Array Nat} {rank h : Nat}
     {stmt : EvmStmt} {out : Option Nat} (hChk : checkStmtStack rank stmt h = .ok out) (pc : Nat) :
@@ -140,7 +141,7 @@ theorem emitStmt_correct_jaune (fns : Array EvmFn) (fnOffsets : Array Nat) (ctx 
       simp only [checkStmtStack, Except.ok.injEq] at hChk
       subst hChk
       unfold evalStmt; dsimp only [StmtSim]
-      exact ⟨hIn, loc, base, rfl, hLoc, rfl, by simp [stmtByteSize]⟩
+      exact ⟨hIn, loc, base, rfl, hLoc, rfl, RunPrefix.refl⟩
     | prim p =>
       intro hIn out hChk basePc hAt base loc below hLoc
       unfold checkStmtStack at hChk
@@ -179,8 +180,10 @@ theorem emitStmt_correct_jaune (fns : Array EvmFn) (fnOffsets : Array Nat) (ctx 
             rcases hSuf with ⟨loc', hLen', base', hEq1, hEq2⟩
             subst hEq1; subst hEq2
             refine ⟨hNext, loc', base', rfl, hLen', stripHiddenStack_setStateStack base' loc' below.length, ?_⟩
-            rw [hRunStep, hSizeEq]
-            rfl
+            refine RunPrefix.trans hRunStep ?_
+            rw [hSizeEq]
+            exact RunPrefix.refl
+
     | halt hop =>
       intro hIn out hChk basePc hAt base loc below hLoc
       unfold checkStmtStack at hChk
@@ -233,15 +236,18 @@ theorem emitStmt_correct_jaune (fns : Array EvmFn) (fnOffsets : Array Nat) (ctx 
             | halt res =>
               rw [hEv2] at hSim2
               dsimp only [StmtSim] at hSim2 ⊢
-              rw [hRun1]
+              rw [RunPrefix.run_eq hRun1]
               exact hSim2
             | cont sEnd =>
               rw [hEv2] at hSim2
               rcases hSim2 with ⟨hOut, locEnd, baseEnd, hOutEq, hLenEnd, hSpecEnd, hRun2⟩
               dsimp only [StmtSim]
               refine ⟨hOut, locEnd, baseEnd, hOutEq, hLenEnd, hSpecEnd, ?_⟩
-              rw [hRun1, hRun2]
+              refine RunPrefix.trans hRun1 ?_
+              refine RunPrefix.trans hRun2 ?_
               simp only [stmtByteSize, Nat.add_assoc]
+              exact RunPrefix.refl
+
     | ifNz thenS elseS ihThen ihElse =>
       intro hIn out hChk basePc hAt base loc below hLoc
       unfold checkStmtStack at hChk
@@ -355,7 +361,7 @@ theorem emitStmt_correct_jaune (fns : Array EvmFn) (fnOffsets : Array Nat) (ctx 
                     rw [hP21] at hRunP2 hSufP2
                     cases hP22 : stepGluePush2 (setStateStack bIz ((Jaune.U256.eqCheck condWord 0 :: locRest) ++ List.replicate below.length 0)) 0 with
                     | ok _ => rw [hP22] at hSufP2; exact False.elim hSufP2
-                    | error e2 => rw [hP22] at hSufP2; dsimp only [StmtSim]; rw [hRunIz, hRunP2]; exact hSufP2
+                    | error e2 => rw [hP22] at hSufP2; dsimp only [StmtSim]; rw [RunPrefix.run_eq hRunIz, hRunP2]; exact hSufP2
                   | ok sP21 =>
                     rw [hP21] at hRunP2 hSufP2
                     cases hP22 : stepGluePush2 (setStateStack bIz ((Jaune.U256.eqCheck condWord 0 :: locRest) ++ List.replicate below.length 0)) 0 with
@@ -376,7 +382,7 @@ theorem emitStmt_correct_jaune (fns : Array EvmFn) (fnOffsets : Array Nat) (ctx 
                         rw [hJi1] at hRunJi hSufJi
                         cases hJi2 : stepGlueJumpi (setStateStack bP2 (0 :: Jaune.U256.eqCheck condWord 0 :: (locRest ++ List.replicate below.length 0))) with
                         | ok _ => rw [hJi2] at hSufJi; exact False.elim hSufJi
-                        | error e2 => rw [hJi2] at hSufJi; dsimp only [StmtSim]; rw [hRunIz, hRunP2, hRunJi]; exact hSufJi
+                        | error e2 => rw [hJi2] at hSufJi; dsimp only [StmtSim]; rw [RunPrefix.run_eq hRunIz, RunPrefix.run_eq hRunP2, hRunJi]; exact hSufJi
                       | ok pair1 =>
                         rcases pair1 with ⟨c1, sJi1⟩
                         rw [hJi1] at hRunJi hSufJi
@@ -399,7 +405,7 @@ theorem emitStmt_correct_jaune (fns : Array EvmFn) (fnOffsets : Array Nat) (ctx 
                             | halt res =>
                               rw [hEvT] at hSimT
                               dsimp only [StmtSim] at hSimT ⊢
-                              rw [hRunIz, hRunP2, hRunJiEq]
+                              rw [RunPrefix.run_eq hRunIz, RunPrefix.run_eq hRunP2, RunPrefix.run_eq hRunJiEq]
                               exact hSimT
                             | cont sThen =>
                               rw [hEvT] at hSimT
@@ -427,7 +433,7 @@ theorem emitStmt_correct_jaune (fns : Array EvmFn) (fnOffsets : Array Nat) (ctx 
                                 | ok _ => rw [hJp2] at hSufP2J; exact False.elim hSufP2J
                                 | error e2 =>
                                   rw [hJp2] at hSufP2J; dsimp only [StmtSim]
-                                  rw [hRunIz, hRunP2, hRunJiEq, hRunT, hRunP2J]; exact hSufP2J
+                                  rw [RunPrefix.run_eq hRunIz, RunPrefix.run_eq hRunP2, RunPrefix.run_eq hRunJiEq, RunPrefix.run_eq hRunT, hRunP2J]; exact hSufP2J
                               | ok sJp1 =>
                                 rw [hJp1] at hRunP2J hSufP2J
                                 cases hJp2 : stepGluePush2 (setStateStack bT (locT ++ List.replicate below.length 0)) 0 with
@@ -448,7 +454,7 @@ theorem emitStmt_correct_jaune (fns : Array EvmFn) (fnOffsets : Array Nat) (ctx 
                                     | ok _ => rw [hJ2] at hSufJ; exact False.elim hSufJ
                                     | error e2 =>
                                       rw [hJ2] at hSufJ; dsimp only [StmtSim]
-                                      rw [hRunIz, hRunP2, hRunJiEq, hRunT, hRunP2J, hRunJ]; exact hSufJ
+                                      rw [RunPrefix.run_eq hRunIz, RunPrefix.run_eq hRunP2, RunPrefix.run_eq hRunJiEq, RunPrefix.run_eq hRunT, RunPrefix.run_eq hRunP2J, hRunJ]; exact hSufJ
                                   | ok sJ1 =>
                                     rw [hJ1] at hRunJ hSufJ
                                     cases hJ2 : stepGlueJump (setStateStack bJp (0 :: (locT ++ List.replicate below.length 0))) with
@@ -466,7 +472,7 @@ theorem emitStmt_correct_jaune (fns : Array EvmFn) (fnOffsets : Array Nat) (ctx 
                                         | ok _ => rw [hJd2] at hSufJd; exact False.elim hSufJd
                                         | error e2 =>
                                           rw [hJd2] at hSufJd; dsimp only [StmtSim]
-                                          rw [hRunIz, hRunP2, hRunJiEq, hRunT, hRunP2J, hRunJ, hRunJd]; exact hSufJd
+                                          rw [RunPrefix.run_eq hRunIz, RunPrefix.run_eq hRunP2, RunPrefix.run_eq hRunJiEq, RunPrefix.run_eq hRunT, RunPrefix.run_eq hRunP2J, RunPrefix.run_eq hRunJ, hRunJd]; exact hSufJd
                                       | ok sJd1 =>
                                         rw [hJd1] at hRunJd hSufJd
                                         cases hJd2 : stepGlueJumpdest (setStateStack bJ (locT ++ List.replicate below.length 0)) with
@@ -478,7 +484,15 @@ theorem emitStmt_correct_jaune (fns : Array EvmFn) (fnOffsets : Array Nat) (ctx 
                                             simp [joinPc, stmtByteSize, lThen, lElse]; omega
                                           refine ⟨ht, locT, bJoin, hOutT, hLenT,
                                             stripHiddenStack_setStateStack bJoin locT below.length, ?_⟩
-                                          rw [hRunIz, hRunP2, hRunJiEq, hRunT, hRunP2J, hRunJ, hRunJd, hEndPc]
+                                          refine RunPrefix.trans hRunIz ?_
+                                          refine RunPrefix.trans hRunP2 ?_
+                                          refine RunPrefix.trans hRunJiEq ?_
+                                          refine RunPrefix.trans hRunT ?_
+                                          refine RunPrefix.trans hRunP2J ?_
+                                          refine RunPrefix.trans hRunJ ?_
+                                          refine RunPrefix.trans hRunJd ?_
+                                          rw [hEndPc]
+                                          exact RunPrefix.refl
                           · -- ELSE branch!
                             simp only [hz, ↓reduceIte] at hRunJiEq ⊢
                             have hRunEJd := jaune_run_at_jumpdest (s := setStateStack bJi (locRest ++ below)) hAtElseJd
@@ -490,7 +504,7 @@ theorem emitStmt_correct_jaune (fns : Array EvmFn) (fnOffsets : Array Nat) (ctx 
                               | ok _ => rw [hE02] at hSufEJd; exact False.elim hSufEJd
                               | error e2 =>
                                 rw [hE02] at hSufEJd; dsimp only [StmtSim]
-                                rw [hRunIz, hRunP2, hRunJiEq, hRunEJd]; exact hSufEJd
+                                rw [RunPrefix.run_eq hRunIz, RunPrefix.run_eq hRunP2, RunPrefix.run_eq hRunJiEq, hRunEJd]; exact hSufEJd
                             | ok sE01 =>
                               rw [hE01] at hRunEJd hSufEJd
                               cases hE02 : stepGlueJumpdest (setStateStack bJi (locRest ++ List.replicate below.length 0)) with
@@ -505,7 +519,7 @@ theorem emitStmt_correct_jaune (fns : Array EvmFn) (fnOffsets : Array Nat) (ctx 
                                 | halt res =>
                                   rw [hEvE] at hSimE
                                   dsimp only [StmtSim] at hSimE ⊢
-                                  rw [hRunIz, hRunP2, hRunJiEq, hRunEJd]
+                                  rw [RunPrefix.run_eq hRunIz, RunPrefix.run_eq hRunP2, RunPrefix.run_eq hRunJiEq, RunPrefix.run_eq hRunEJd]
                                   exact hSimE
                                 | cont sE1 =>
                                   rw [hEvE] at hSimE
@@ -534,7 +548,7 @@ theorem emitStmt_correct_jaune (fns : Array EvmFn) (fnOffsets : Array Nat) (ctx 
                                     | ok _ => rw [hJd2] at hSufJd; exact False.elim hSufJd
                                     | error e2 =>
                                       rw [hJd2] at hSufJd; dsimp only [StmtSim]
-                                      rw [hRunIz, hRunP2, hRunJiEq, hRunEJd, hRunE, hJoinPcEq, hRunJd]; exact hSufJd
+                                      rw [RunPrefix.run_eq hRunIz, RunPrefix.run_eq hRunP2, RunPrefix.run_eq hRunJiEq, RunPrefix.run_eq hRunEJd, RunPrefix.run_eq hRunE, hJoinPcEq, hRunJd]; exact hSufJd
                                   | ok sJd1 =>
                                     rw [hJd1] at hRunJd hSufJd
                                     cases hJd2 : stepGlueJumpdest (setStateStack bE1 (locE ++ List.replicate below.length 0)) with
@@ -546,7 +560,15 @@ theorem emitStmt_correct_jaune (fns : Array EvmFn) (fnOffsets : Array Nat) (ctx 
                                         simp [joinPc, stmtByteSize, lThen, lElse]; omega
                                       refine ⟨he, locE, bJoin, hOutE, hLenE,
                                         stripHiddenStack_setStateStack bJoin locE below.length, ?_⟩
-                                      rw [hRunIz, hRunP2, hRunJiEq, hRunEJd, hRunE, hJoinPcEq, hRunJd, hEndPc]
+                                      refine RunPrefix.trans hRunIz ?_
+                                      refine RunPrefix.trans hRunP2 ?_
+                                      refine RunPrefix.trans hRunJiEq ?_
+                                      refine RunPrefix.trans hRunEJd ?_
+                                      refine RunPrefix.trans hRunE ?_
+                                      rw [hJoinPcEq]
+                                      refine RunPrefix.trans hRunJd ?_
+                                      rw [hEndPc]
+                                      exact RunPrefix.refl
     | whileNz condS bodyS ihCond ihBody =>
       intro hIn out hChk basePc hAt base loc below hLoc
       unfold checkStmtStack at hChk
@@ -689,7 +711,7 @@ theorem emitStmt_correct_jaune (fns : Array EvmFn) (fnOffsets : Array Nat) (ctx 
                       have hSimC := ihCond hIn (some (hIn + 1)) hChkC (basePc + 1) hAtCond bJd loc0 below hLoc0
                       cases hEvC : evalStmt fns ctx rank condS below.length (setStateStack bJd loc0) with
                       | halt res =>
-                        rw [hEvC] at hSimC; dsimp only [StmtSim] at hSimC ⊢; rw [hRunJd]; exact hSimC
+                        rw [hEvC] at hSimC; dsimp only [StmtSim] at hSimC ⊢; rw [RunPrefix.run_eq hRunJd]; exact hSimC
                       | cont sC =>
                         rw [hEvC] at hSimC
                         have g2 := evalStmt_gasMeasure_le fns ctx rank condS below.length _ _ hEvC
@@ -711,7 +733,7 @@ theorem emitStmt_correct_jaune (fns : Array EvmFn) (fnOffsets : Array Nat) (ctx 
                             | ok _ => rw [hIz2] at hSufIz; exact False.elim hSufIz
                             | error e2 =>
                               rw [hIz2] at hSufIz; dsimp only [StmtSim]
-                              rw [hRunJd, hRunC, hRunIz]; exact hSufIz
+                              rw [RunPrefix.run_eq hRunJd, RunPrefix.run_eq hRunC, hRunIz]; exact hSufIz
                           | ok sIz1 =>
                             rw [hIz1] at hRunIz hSufIz
                             cases hIz2 : stepGlueIszero ctx (setStateStack bC ((cw :: locCRest) ++ List.replicate below.length 0)) with
@@ -733,7 +755,7 @@ theorem emitStmt_correct_jaune (fns : Array EvmFn) (fnOffsets : Array Nat) (ctx 
                                 | ok _ => rw [hP22] at hSufP2; exact False.elim hSufP2
                                 | error e2 =>
                                   rw [hP22] at hSufP2; dsimp only [StmtSim]
-                                  rw [hRunJd, hRunC, hRunIz, hPcP2, hRunP2]; exact hSufP2
+                                  rw [RunPrefix.run_eq hRunJd, RunPrefix.run_eq hRunC, RunPrefix.run_eq hRunIz, hPcP2, hRunP2]; exact hSufP2
                               | ok sP21 =>
                                 rw [hP21] at hRunP2 hSufP2
                                 cases hP22 : stepGluePush2 (setStateStack bIz ((Jaune.U256.eqCheck cw 0 :: locCRest) ++ List.replicate below.length 0)) 0 with
@@ -756,7 +778,7 @@ theorem emitStmt_correct_jaune (fns : Array EvmFn) (fnOffsets : Array Nat) (ctx 
                                     | ok _ => rw [hJi2] at hSufJi; exact False.elim hSufJi
                                     | error e2 =>
                                       rw [hJi2] at hSufJi; dsimp only [StmtSim]
-                                      rw [hRunJd, hRunC, hRunIz, hPcP2, hRunP2, hPcJi, hRunJi]; exact hSufJi
+                                      rw [RunPrefix.run_eq hRunJd, RunPrefix.run_eq hRunC, RunPrefix.run_eq hRunIz, hPcP2, RunPrefix.run_eq hRunP2, hPcJi, hRunJi]; exact hSufJi
                                   | ok pair1 =>
                                     rcases pair1 with ⟨c1, sJi1⟩
                                     rw [hJi1] at hRunJi hSufJi
@@ -778,7 +800,7 @@ theorem emitStmt_correct_jaune (fns : Array EvmFn) (fnOffsets : Array Nat) (ctx 
                                         cases hEvB : evalStmt fns ctx rank bodyS below.length (setStateStack bJi locCRest) with
                                         | halt res =>
                                           rw [hEvB] at hSimB; dsimp only [StmtSim] at hSimB ⊢
-                                          rw [hRunJd, hRunC, hRunIz, hPcP2, hRunP2, hPcJi, hRunJiEq, hPcB]; exact hSimB
+                                          rw [RunPrefix.run_eq hRunJd, RunPrefix.run_eq hRunC, RunPrefix.run_eq hRunIz, hPcP2, RunPrefix.run_eq hRunP2, hPcJi, RunPrefix.run_eq hRunJiEq, hPcB]; exact hSimB
                                         | cont sAfter =>
                                           rw [hEvB] at hSimB
                                           have g6 := evalStmt_gasMeasure_le fns ctx rank bodyS below.length _ _ hEvB
@@ -802,7 +824,7 @@ theorem emitStmt_correct_jaune (fns : Array EvmFn) (fnOffsets : Array Nat) (ctx 
                                             | ok _ => rw [hBp2] at hSufBP2; exact False.elim hSufBP2
                                             | error e2 =>
                                               rw [hBp2] at hSufBP2; dsimp only [StmtSim]
-                                              rw [hRunJd, hRunC, hRunIz, hPcP2, hRunP2, hPcJi, hRunJiEq, hPcB, hRunB, hRunBP2]
+                                              rw [RunPrefix.run_eq hRunJd, RunPrefix.run_eq hRunC, RunPrefix.run_eq hRunIz, hPcP2, RunPrefix.run_eq hRunP2, hPcJi, RunPrefix.run_eq hRunJiEq, hPcB, RunPrefix.run_eq hRunB, hRunBP2]
                                               exact hSufBP2
                                           | ok sBp1 =>
                                             rw [hBp1] at hRunBP2 hSufBP2
@@ -826,7 +848,7 @@ theorem emitStmt_correct_jaune (fns : Array EvmFn) (fnOffsets : Array Nat) (ctx 
                                                 | ok _ => rw [hBj2] at hSufBJ; exact False.elim hSufBJ
                                                 | error e2 =>
                                                   rw [hBj2] at hSufBJ; dsimp only [StmtSim]
-                                                  rw [hRunJd, hRunC, hRunIz, hPcP2, hRunP2, hPcJi, hRunJiEq, hPcB, hRunB, hRunBP2, hPcBJ, hRunBJ]
+                                                  rw [RunPrefix.run_eq hRunJd, RunPrefix.run_eq hRunC, RunPrefix.run_eq hRunIz, hPcP2, RunPrefix.run_eq hRunP2, hPcJi, RunPrefix.run_eq hRunJiEq, hPcB, RunPrefix.run_eq hRunB, RunPrefix.run_eq hRunBP2, hPcBJ, hRunBJ]
                                                   exact hSufBJ
                                               | ok sBj1 =>
                                                 rw [hBj1] at hRunBJ hSufBJ
@@ -844,13 +866,26 @@ theorem emitStmt_correct_jaune (fns : Array EvmFn) (fnOffsets : Array Nat) (ctx 
                                                       (evalStmt fns ctx rank bodyS below.length) below.length fuel (setStateStack bBack locB) with
                                                   | halt res =>
                                                     rw [hEvRec] at hRec; dsimp only [StmtSim] at hRec ⊢
-                                                    rw [hRunJd, hRunC, hRunIz, hPcP2, hRunP2, hPcJi, hRunJiEq, hPcB, hRunB, hRunBP2, hPcBJ, hRunBJ]
+                                                    rw [RunPrefix.run_eq hRunJd, RunPrefix.run_eq hRunC, RunPrefix.run_eq hRunIz, hPcP2, RunPrefix.run_eq hRunP2, hPcJi, RunPrefix.run_eq hRunJiEq, hPcB, RunPrefix.run_eq hRunB, RunPrefix.run_eq hRunBP2, hPcBJ, RunPrefix.run_eq hRunBJ]
                                                     exact hRec
                                                   | cont sEnd =>
                                                     rw [hEvRec] at hRec
                                                     rcases hRec with ⟨hOut, locEnd, bEnd, hOutE, hLenE, hSpecE, hRunRec⟩
                                                     refine ⟨hOut, locEnd, bEnd, hOutE, hLenE, hSpecE, ?_⟩
-                                                    rw [hRunJd, hRunC, hRunIz, hPcP2, hRunP2, hPcJi, hRunJiEq, hPcB, hRunB, hRunBP2, hPcBJ, hRunBJ, hRunRec]
+                                                    refine RunPrefix.trans hRunJd ?_
+                                                    refine RunPrefix.trans hRunC ?_
+                                                    refine RunPrefix.trans hRunIz ?_
+                                                    rw [hPcP2]
+                                                    refine RunPrefix.trans hRunP2 ?_
+                                                    rw [hPcJi]
+                                                    refine RunPrefix.trans hRunJiEq ?_
+                                                    rw [hPcB]
+                                                    refine RunPrefix.trans hRunB ?_
+                                                    refine RunPrefix.trans hRunBP2 ?_
+                                                    rw [hPcBJ]
+                                                    refine RunPrefix.trans hRunBJ ?_
+                                                    refine RunPrefix.trans hRunRec ?_
+                                                    exact RunPrefix.refl
                                       · -- Loop exits to `exitPc`!
                                         simp only [hz, ↓reduceIte] at hRunJiEq ⊢
                                         have hRunEx := jaune_run_at_jumpdest (s := setStateStack bJi (locCRest ++ below)) hAtExitJd
@@ -862,7 +897,7 @@ theorem emitStmt_correct_jaune (fns : Array EvmFn) (fnOffsets : Array Nat) (ctx 
                                           | ok _ => rw [hEx2] at hSufEx; exact False.elim hSufEx
                                           | error e2 =>
                                             rw [hEx2] at hSufEx; dsimp only [StmtSim]
-                                            rw [hRunJd, hRunC, hRunIz, hPcP2, hRunP2, hPcJi, hRunJiEq, hRunEx]; exact hSufEx
+                                            rw [RunPrefix.run_eq hRunJd, RunPrefix.run_eq hRunC, RunPrefix.run_eq hRunIz, hPcP2, RunPrefix.run_eq hRunP2, hPcJi, RunPrefix.run_eq hRunJiEq, hRunEx]; exact hSufEx
                                         | ok sEx1 =>
                                           rw [hEx1] at hRunEx hSufEx
                                           cases hEx2 : stepGlueJumpdest (setStateStack bJi (locCRest ++ List.replicate below.length 0)) with
@@ -874,7 +909,16 @@ theorem emitStmt_correct_jaune (fns : Array EvmFn) (fnOffsets : Array Nat) (ctx 
                                               simp [exitPc, stmtByteSize, lCond, lBody]; omega
                                             refine ⟨hIn, locCRest, bEx, hOutEq, hCRestLen,
                                               stripHiddenStack_setStateStack bEx locCRest below.length, ?_⟩
-                                            rw [hRunJd, hRunC, hRunIz, hPcP2, hRunP2, hPcJi, hRunJiEq, hRunEx, hEndPc]
+                                            refine RunPrefix.trans hRunJd ?_
+                                            refine RunPrefix.trans hRunC ?_
+                                            refine RunPrefix.trans hRunIz ?_
+                                            rw [hPcP2]
+                                            refine RunPrefix.trans hRunP2 ?_
+                                            rw [hPcJi]
+                                            refine RunPrefix.trans hRunJiEq ?_
+                                            refine RunPrefix.trans hRunEx ?_
+                                            rw [hEndPc]
+                                            exact RunPrefix.refl
               unfold evalStmt
               exact hLoop ((setStateStack base loc).machine.gasMeasure + 1) base loc hLoc (Nat.lt_succ_self _)
     | callFn idx =>
@@ -962,7 +1006,7 @@ theorem emitStmt_correct_jaune (fns : Array EvmFn) (fnOffsets : Array Nat) (ctx 
                 rw [hp2a] at hRun2 hSuf2
                 cases hp2b : stepGluePush2 (setStateStack b1 (0 :: (loc ++ List.replicate below.length 0))) 0 with
                 | ok _ => rw [hp2b] at hSuf2; exact False.elim hSuf2
-                | error e2 => rw [hp2b] at hSuf2; dsimp only [StmtSim]; rw [hRun1, hRun2]; exact hSuf2
+                | error e2 => rw [hp2b] at hSuf2; dsimp only [StmtSim]; rw [RunPrefix.run_eq hRun1, hRun2]; exact hSuf2
               | ok s2a =>
                 rw [hp2a] at hRun2 hSuf2
                 cases hp2b : stepGluePush2 (setStateStack b1 (0 :: (loc ++ List.replicate below.length 0))) 0 with
@@ -984,7 +1028,7 @@ theorem emitStmt_correct_jaune (fns : Array EvmFn) (fnOffsets : Array Nat) (ctx 
                     rw [hj3a] at hRun3 hSuf3
                     cases hj3b : stepGlueJump (setStateStack b2 (0 :: 0 :: (loc ++ List.replicate below.length 0))) with
                     | ok _ => rw [hj3b] at hSuf3; exact False.elim hSuf3
-                    | error e2 => rw [hj3b] at hSuf3; dsimp only [StmtSim]; rw [hRun1, hRun2, hRun3]; exact hSuf3
+                    | error e2 => rw [hj3b] at hSuf3; dsimp only [StmtSim]; rw [RunPrefix.run_eq hRun1, RunPrefix.run_eq hRun2, hRun3]; exact hSuf3
                   | ok s3a =>
                     rw [hj3a] at hRun3 hSuf3
                     cases hj3b : stepGlueJump (setStateStack b2 (0 :: 0 :: (loc ++ List.replicate below.length 0))) with
@@ -996,8 +1040,8 @@ theorem emitStmt_correct_jaune (fns : Array EvmFn) (fnOffsets : Array Nat) (ctx 
                       have hRun4 := jaune_run_at_jumpdest (s := setStateStack b3 (Jaune.Nat.toU256 retPc :: (loc ++ below))) hAtFnJd
                       change match stepGlueJumpdest (setStateStack b3 (Jaune.Nat.toU256 retPc :: (loc ++ below))) with
                         | .error e => Jaune.Frame.run ⟨fnOffsets.getD idx 0, ctx, setStateStack b3 (Jaune.Nat.toU256 retPc :: (loc ++ below))⟩ = .ok e
-                        | .ok s' => Jaune.Frame.run ⟨fnOffsets.getD idx 0, ctx, setStateStack b3 (Jaune.Nat.toU256 retPc :: (loc ++ below))⟩ =
-                            Jaune.Frame.run ⟨fnPc + 1, ctx, s'⟩ at hRun4
+                        | .ok s' => RunPrefix ⟨fnOffsets.getD idx 0, ctx, setStateStack b3 (Jaune.Nat.toU256 retPc :: (loc ++ below))⟩
+                            ⟨fnPc + 1, ctx, s'⟩ at hRun4
                       have hSuf4 := stepGlueJumpdest_suffix b3 []
                         (Jaune.Nat.toU256 retPc :: (loc ++ below))
                         (0 :: (loc ++ List.replicate below.length 0))
@@ -1007,7 +1051,7 @@ theorem emitStmt_correct_jaune (fns : Array EvmFn) (fnOffsets : Array Nat) (ctx 
                         rw [hjd4a] at hRun4 hSuf4
                         cases hjd4b : stepGlueJumpdest (setStateStack b3 (0 :: (loc ++ List.replicate below.length 0))) with
                         | ok _ => rw [hjd4b] at hSuf4; exact False.elim hSuf4
-                        | error e2 => rw [hjd4b] at hSuf4; dsimp only [StmtSim]; rw [hRun1, hRun2, hRun3, hRun4]; exact hSuf4
+                        | error e2 => rw [hjd4b] at hSuf4; dsimp only [StmtSim]; rw [RunPrefix.run_eq hRun1, RunPrefix.run_eq hRun2, RunPrefix.run_eq hRun3, hRun4]; exact hSuf4
                       | ok s4a =>
                         rw [hjd4a] at hRun4 hSuf4
                         cases hjd4b : stepGlueJumpdest (setStateStack b3 (0 :: (loc ++ List.replicate below.length 0))) with
@@ -1027,7 +1071,7 @@ theorem emitStmt_correct_jaune (fns : Array EvmFn) (fnOffsets : Array Nat) (ctx 
                           cases hEvB : evalStmt fns ctx idx fn.body (below.length + 1 + loc.length) (setStateStack b4 []) with
                           | halt res =>
                             rw [hEvB] at hSimBody; dsimp only [StmtSim] at hSimBody ⊢
-                            rw [hRun1, hRun2, hRun3, hRun4]
+                            rw [RunPrefix.run_eq hRun1, RunPrefix.run_eq hRun2, RunPrefix.run_eq hRun3, RunPrefix.run_eq hRun4]
                             exact hSimBody
                           | cont sRet =>
                             rw [hEvB] at hSimBody
@@ -1060,7 +1104,7 @@ theorem emitStmt_correct_jaune (fns : Array EvmFn) (fnOffsets : Array Nat) (ctx 
                               | ok _ => rw [hj5b] at hSuf5; exact False.elim hSuf5
                               | error e2 =>
                                 rw [hj5b] at hSuf5; dsimp only [StmtSim]
-                                rw [hRun1, hRun2, hRun3, hRun4, hRunBody, hRun5]; exact hSuf5
+                                rw [RunPrefix.run_eq hRun1, RunPrefix.run_eq hRun2, RunPrefix.run_eq hRun3, RunPrefix.run_eq hRun4, RunPrefix.run_eq hRunBody, hRun5]; exact hSuf5
                             | ok s5a =>
                               rw [hj5a] at hRun5 hSuf5
                               cases hj5b : stepGlueJump (setStateStack bRet (0 :: List.replicate (below.length + loc.length) 0)) with
@@ -1081,7 +1125,7 @@ theorem emitStmt_correct_jaune (fns : Array EvmFn) (fnOffsets : Array Nat) (ctx 
                                   | ok _ => rw [hjd6b] at hSuf6; exact False.elim hSuf6
                                   | error e2 =>
                                     rw [hjd6b] at hSuf6; dsimp only [StmtSim]
-                                    rw [hRun1, hRun2, hRun3, hRun4, hRunBody, hRun5, hRun6]; exact hSuf6
+                                    rw [RunPrefix.run_eq hRun1, RunPrefix.run_eq hRun2, RunPrefix.run_eq hRun3, RunPrefix.run_eq hRun4, RunPrefix.run_eq hRunBody, RunPrefix.run_eq hRun5, hRun6]; exact hSuf6
                                 | ok s6a =>
                                   rw [hjd6a] at hRun6 hSuf6
                                   cases hjd6b : stepGlueJumpdest (setStateStack b5 (List.replicate (below.length + loc.length) 0)) with
@@ -1091,8 +1135,15 @@ theorem emitStmt_correct_jaune (fns : Array EvmFn) (fnOffsets : Array Nat) (ctx 
                                     rcases hSuf6 with ⟨b6, rfl, rfl⟩
                                     dsimp only [StmtSim]
                                     refine ⟨hIn, loc, b6, rfl, hLoc, rfl, ?_⟩
-                                    rw [hRun1, hRun2, hRun3, hRun4, hRunBody, hRun5, hRun6]
-                                    rfl
+                                    refine RunPrefix.trans hRun1 ?_
+                                    refine RunPrefix.trans hRun2 ?_
+                                    refine RunPrefix.trans hRun3 ?_
+                                    refine RunPrefix.trans hRun4 ?_
+                                    refine RunPrefix.trans hRunBody ?_
+                                    refine RunPrefix.trans hRun5 ?_
+                                    refine RunPrefix.trans hRun6 ?_
+                                    exact RunPrefix.refl
+
       · simp [hLtRank] at hChk
 
 /-! ## 3. Programs -/
@@ -1139,7 +1190,7 @@ theorem evmCompile_sound_jaune_exit (prog : EvmProg) (code : ByteArray)
     rcases hSim with ⟨_, loc', base', _, _, hSpecEq, hRunEq⟩
     subst hSpecEq
     simp only [List.append_nil, Nat.zero_add] at hRunEq
-    rw [hRunEq]
+    rw [RunPrefix.run_eq hRunEq]
     have hStopAt' : CodeAt ctx.code (stmtByteSize prog.main) (encodeHaltOp .stop ++ []) := hStopAt
     rw [jaune_run_at_haltOp hStopAt']
     exact ExitObsEq.refl _
