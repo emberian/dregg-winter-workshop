@@ -608,6 +608,63 @@ mod tests {
         assert!(p.check(&t, registry, &frame, &key).is_err());
     }
 
+    /// The registered four-row circuit has a witness for every frame: rows 0
+    /// and 1 hold at zero and rows 2 and 3 restate the frame, so SSQBDEC1
+    /// under `circuit().key_id` accepts a proof for 256 bytes that no ledger
+    /// produced. A receipt of that verifier under this key is therefore no
+    /// evidence of a settlement: the fold that `Reduction::check` replays to
+    /// recompute the witness, and the last proof, are.
+    #[test]
+    fn a_receipt_under_this_key_binds_no_ledger() {
+        let at = Ledger::genesis(vec![], &[]).unwrap();
+        let inst = [9, 2, 3, 7];
+        let mut b = Batch::new(inst, &at);
+        b.tick();
+        let t = RootStatement::from_told(&b.proving_tape().told().unwrap()).unwrap();
+        let frame: Frame = bytes(
+            &RootPublicFrame {
+                pre_root: t.pre,
+                post_root: t.post,
+                ..Default::default()
+            }
+            .to_decider_words(inst, 0, [0; 6]),
+        )
+        .try_into()
+        .unwrap();
+        let registry = [5, 6, 7, 8];
+        let mosvk = registration().to_mosvk_bytes();
+        let mut r = Reduction::prove(&t, registry, &frame, &mut DeferredAccState::new()).unwrap();
+        r.check(&t, registry, &frame, &mosvk).unwrap();
+        let honest = std::mem::take(&mut r.payload);
+
+        // What anybody can make for a frame: no fold, no ledger, no last proof.
+        let c = circuit();
+        let id = c.key_id(sha);
+        let bare = |frame: &Frame| {
+            let w = assignment(frame, [Wire::ZERO; 8]);
+            let payload = c.prove(sha, id, frame, &w).unwrap();
+            let opened = ssqbdec1::verify(sha, id, frame, &payload).unwrap();
+            assert_eq!(opened.witness_root, ssqbdec1::witness_root(sha, &w));
+            (payload, opened.witness_root)
+        };
+        let unrelated: Frame = std::array::from_fn(|i| (i * 29 + 7) as u8);
+        let (forged, _) = bare(&unrelated);
+        let (hollow, zero) = bare(&frame);
+        let real = ssqbdec1::verify(sha, id, &frame, &honest).unwrap();
+        assert_ne!(real.witness_root, zero);
+
+        // The receiver of a settlement takes neither: the first is of a frame
+        // the statement does not have, the second of a witness the fold does
+        // not give.
+        r.payload = forged;
+        assert!(r.check(&t, registry, &unrelated, &mosvk).is_err());
+        assert!(r.check(&t, registry, &frame, &mosvk).is_err());
+        r.payload = hollow;
+        assert!(r.check(&t, registry, &frame, &mosvk).is_err());
+        r.payload = honest;
+        r.check(&t, registry, &frame, &mosvk).unwrap();
+    }
+
     // Run the exact root payload of this span through the emitted program.
     // The frame and registry are already checked by Settlement::verify.
     fn crank_root(payload: &[u8], frame: &Frame) {
