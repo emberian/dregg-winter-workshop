@@ -250,7 +250,17 @@ theorem stepCore_reState {pc : Nat} {ctx : CallContext} {s : Frame.State} {op : 
       · simp only [reStateX, reState_withMachine]
         rw [applyStoreTouch_transient_reState _ _ _ S _ (hn.2 m t rfl)]
 
-#assert_std_axioms acctSame_of_view rdSame_of_view stepCore_reState
+/-- Substitute a world using only the published read and code separation
+at the account the instruction actually accesses. A slot read needs only
+agreement of that slot's value. -/
+theorem stepCore_of_view {pc : Nat} {ctx : CallContext} {s : Frame.State} {op : PlainOp}
+    (S : State) (hop : op ≠ .sstore)
+    (hc : ∀ a, rdKey ctx op s.machine.stack = some (.acct a) → CodesApart S s.world.state a)
+    (hv : ∀ k, rdKey ctx op s.machine.stack = some k → view S k = view s.world.state k) :
+    PlainOp.stepCore pc ctx (reState S s) op = reStateX S (PlainOp.stepCore pc ctx s op) :=
+  stepCore_reState S hop (rdSame_of_view hc hv)
+
+#assert_std_axioms acctSame_of_view rdSame_of_view stepCore_reState stepCore_of_view
 
 /-! ## `SSTORE` -/
 

@@ -929,7 +929,19 @@ theorem state_proved (B : BlockS) (hB : B.ok = true) {pubIo : List (BitVec 64)} 
   obtain ⟨hpub, h⟩ := SlabM.run_sound (stateM_sound w B hB hL) hflat
   rw [hpub]; exact h
 
-#assert_std_axioms state_proved
+/-- The very tries and account log reconstructed from the accepted witness
+satisfy both sides of the state transition, with no choice of a second log. -/
+theorem StateOk.openings {B : BlockS} {w : Nat → BitVec 64} {pubIo : List (BitVec 64)}
+    (h : StateOk B w pubIo) :
+    Opened (pubBytes pubIo 0) (B.openB w) (B.openLog w) ∧
+    Closed (B.openB w) (B.openA w) (B.openLog w) ∧
+    rootOf (B.openA w) = pubBytes pubIo 1 ∧
+    before (B.openLog w) = (B.log w).flatMap entBefore ∧
+    after (B.openLog w) = (B.log w).flatMap entAfter := by
+  obtain ⟨_, _, _, rfl, rfl, rfl, ho, hc, hr, hb, ha, _⟩ := h
+  exact ⟨ho, hc, hr, hb, ha⟩
+
+#assert_std_axioms state_proved StateOk.openings
 
 /-- **A block between two state roots, its state access one circuit.** For every accepted
 witness of the block's state circuit, every parent state held by a trie whose root is the
@@ -962,11 +974,11 @@ theorem block_state (B : BlockS) (hB : B.ok = true) {pubIo : List (BitVec 64)} {
         ss.seenAlong (Body.Prefix.init parent.state)) ∨
       ∃ q, Block.runBody fork parent blk = .ok q ∧ (∃ T', Holds T' q.state) ∧
         ∀ U, Holds U q.state → rootOf U = pubBytes pubIo 1) := by
-  obtain ⟨L, P, P', hL, hP, _, ho, hcl, hr', hbe, haf, _⟩ := state_proved B hB hsat
+  obtain ⟨ho, hcl, hr', hbe, haf⟩ := (state_proved B hB hsat).openings
   rw [← hbe] at hfit hlast
   rw [← haf] at hlast
-  refine ⟨L, P, hL, hP, ho, ?_⟩
-  rcases block_root hdec ss P0 L hfit hP0 hlast ho hcl T0 hT0 hr0 hR hI with hc | ⟨q, T', hq, hH, _, hU⟩
+  refine ⟨B.openLog w, B.openB w, rfl, rfl, ho, ?_⟩
+  rcases block_root hdec ss P0 (B.openLog w) hfit hP0 hlast ho hcl T0 hT0 hr0 hR hI with hc | ⟨q, T', hq, hH, _, hU⟩
   · exact .inl hc
   · exact .inr ⟨q, hq, ⟨T', hH⟩, fun U hU' => (hU U hU').trans hr'⟩
 

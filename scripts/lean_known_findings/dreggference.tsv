@@ -2,13 +2,11 @@ premise never established	Dreggference.D12LedgerCircuit.AllVerified	trust: the p
 premise never established	Dreggference.D12LedgerCircuit.Verified	trust: the proof system, at the append's proof shown
 premise never established	Dreggference.Evm.BlockKeys.FrameIn	run: the frame's circuits are lanes of the block's members
 premise never established	Dreggference.Evm.BlockKeys.KeccakRel	meant: the node's relation table names keccak-f1600 as Keccak-f
-premise never established	Dreggference.Evm.BlockKeys.Proved	trust: the proof system, at each lane's proof shown
 premise never established	Dreggference.Evm.BlockKeys.TreeIn	run: every frame of the call tree is among the members' lanes
 premise never established	Dreggference.Evm.BlockKeys.TreesIn	run: every frame of the call trees is among the members' lanes
 premise never established	Dreggference.Evm.BlockLog.Source	run: the read's source entry in the log (the block plan)
 premise never established	Dreggference.Evm.BlockLog.Stmts.Wired	run: the block plan gives every read a source and chains pre/post
 premise never established	Dreggference.Evm.BlockLog.WdOk	size: no withdrawal credit wraps a balance (ether supply far below 2^256)
-premise never established	Dreggference.Evm.BlockTrie.Closed	run: what the block circuit checks of the touched accounts after the block: storage writes, emptied roots, the state trie written
 premise never established	Dreggference.Evm.Erc8551.Verifier.Backed	trust: the proof system, at the proof shown
 premise never established	Dreggference.Evm.Erc8551.Verifier.Clash	trust: no keccak collision between the two lists' blocks, nor one to zero (located)
 premise never established	Dreggference.Evm.ForcedInclusionInbox.Bad	meant: two given byte strings with one Keccak-256 hash; only its growth along the port (Bad.grows) assumes it
@@ -113,7 +111,6 @@ premise never established	Dreggference.Evm.Sym.KeyTree.LinkedAt	run: the stateme
 premise never established	Dreggference.Evm.Sym.MemShape.Ok	run: each named word sits at its named offset mod 32
 premise never established	Dreggference.Evm.Sym.ObsLink	run: the observed word from the word its key holds, checked with the code table
 premise never established	Dreggference.Evm.Sym.PathHyp	run: what the published words claim of the environment, checked on the receiver
-premise never established	Dreggference.Evm.Sym.RdSame	trust: the states agree where an instruction reads, by rdSame_of_view from the views and CodesApart there
 premise never established	Dreggference.Evm.Sym.StageOk	run: what stage s checks of its bases and outputs
 premise never established	Dreggference.Evm.Sym.Tree.Conds	run: every guard of the tree holds in the environment, as its circuit checks
 premise never established	Dreggference.Evm.Sym.Tree.GasMatch	run: the gas words the frame circuit publishes, read along the run

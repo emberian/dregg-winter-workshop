@@ -214,6 +214,26 @@ theorem block_members {R : SlabKey.Rels} (hR : KeccakRel R) {Proof Pt Val : Type
     rw [ht] at this
     exact this
 
+/-- Every member's lanes have witnesses outside the exceptional event for the
+keys actually computed by the receiver. Backend soundness is still required,
+but the exceptional event need only be excluded on this batch and proof. -/
+theorem proved_of_verified {R : SlabKey.Rels} (hR : KeccakRel R) {Proof Pt Val : Type}
+    {Bad : List (SlabKey.Key × List (BitVec 64)) → Proof → Prop}
+    {wiring : SlabKey.Key → Pt → Val} {points : List (List (BitVec 64)) → Proof → List Pt}
+    {check : List (List (BitVec 64)) → Proof → List Val → Prop}
+    (sound : ∀ (items : List (SlabKey.Key × List (BitVec 64))) π,
+      check (items.map (·.2)) π
+        (List.zipWith (fun it x => wiring it.1 x) items (points (items.map (·.2)) π)) →
+      Bad items π ∨ ∀ it ∈ items, it.1.proves R it.2)
+    {cls : Members} {π : Proof} {vs : List Val}
+    (hlen : (points (cls.map (·.2)) π).length = cls.length)
+    (hval : List.zipWith (fun cl x => SlabKey.expand (blockCanon R hR) wiring cl.1 x) cls
+      (points (cls.map (·.2)) π) = vs.map some)
+    (hcheck : check (cls.map (·.2)) π vs)
+    (good : ¬ ∃ items, SlabKey.KeysOf (blockCanon R hR) items cls ∧ Bad items π) :
+    Proved cls :=
+  (block_members hR sound hlen hval hcheck).resolve_left good
+
 /-! ## Frames and call trees -/
 
 /-- A frame's circuits are lanes of the block's members: its path's public words, or each
@@ -273,8 +293,10 @@ theorem block_trees {R : SlabKey.Rels} (hR : KeccakRel R) {Proof Pt Val : Type}
     (hval : List.zipWith (fun cl x => SlabKey.expand (blockCanon R hR) wiring cl.1 x) cls
       (points (cls.map (·.2)) π) = vs.map some)
     (hcheck : check (cls.map (·.2)) π vs) :
-    (∃ items, SlabKey.KeysOf (blockCanon R hR) items cls ∧ Bad items π) ∨ ∀ T : KeyTree, TreeIn cls T → T.Accepted :=
-  (block_members hR sound hlen hval hcheck).imp (fun b => b) fun hp T hT => tree_accepted hp T hT
+    (∃ items, SlabKey.KeysOf (blockCanon R hR) items cls ∧ Bad items π) ∨ ∀ T : KeyTree, TreeIn cls T → T.Accepted := by
+  by_cases bad : ∃ items, SlabKey.KeysOf (blockCanon R hR) items cls ∧ Bad items π
+  · exact .inl bad
+  · exact .inr fun T hT => tree_accepted (proved_of_verified hR sound hlen hval hcheck bad) T hT
 
 /-- **And every such call tree's statements are sound for Jaune's run** (`CallTree.Sound`: each
 frame's statement, where it applies, agrees with `Frame.run`). -/
@@ -295,7 +317,7 @@ theorem block_trees_sound {R : SlabKey.Rels} (hR : KeccakRel R) {Proof Pt Val : 
   (block_trees hR sound hlen hval hcheck).imp (fun b => b) fun h T hT => KeyTree.sound T (h T hT)
 
 #assert_std_axioms laneKey_proves
-#assert_std_axioms block_members
+#assert_std_axioms block_members proved_of_verified
 #assert_std_axioms block_trees
 #assert_std_axioms block_trees_sound
 
