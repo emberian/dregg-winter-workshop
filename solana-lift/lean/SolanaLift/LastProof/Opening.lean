@@ -1,6 +1,7 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
 import Dsig.LastProof.Opens
-import SolanaLift.LastProof.Plan
+import Dsig.LastProof.Ext
+import SolanaLift.LastProof.Verifier
 import Dsig.ConcreteSecurity.Whir
 import Dsig.Tooth
 
@@ -43,9 +44,11 @@ claim true of a table the word is close to, or drew a bad coin, or the trees had
 * `query_term`: where a word agrees with no close table on more than the Johnson fraction of places, the query coins that
   pass the proof of work and land every place in the agreement are at most `2^-128` of all, from `queriesOk` alone.
 * `plans_terms` supplies one list parameter for all three checks in each supported round.
-  `plans_phase_counts` applies these checks to the actual counts allowed by `PhaseBound`.
+  `msOf` computes the first common witness. `phase_count` applies all three checks to
+  the actual challenge space, enumerating each element of the field exactly once.
 * `opened_of_opening`: with the hypothesis and an oracle-accepted opening of the combined claim `combine γ (valuesH …)` with the
-  weight `weightH`, `AcceptsH`'s `opened` holds of a close table, or a bad coin was drawn, or there was a collision.
+  weight `weightH`, `AcceptsH`'s `opened` holds of a close table, or a bad coin was drawn.
+  This oracle result uses the actual field and plan, independently of Merkle binding.
 
 **What is assumed, and why.** The fold and separation bounds are Reed–Solomon list and correlated-agreement statements on
 these codes over `E` in the Johnson regime (list of at most `m/ρ` words within agreement `√ρ (1 + 1/(2m))`, ePrint
@@ -69,7 +72,7 @@ variable {E : Type} [LawfulIntegralDomain E] [DecidableEq E]
 /-- `(y, y^2, y^4, …)`, `n` coordinates. -/
 def powPt (y : E) : Nat → List E
   | 0 => []
-  | n + 1 => y :: powPt (mul y y) n
+  | n + 1 => y :: powPt (CommRingOps.mul y y) n
 
 /-- Symbol `b` of a row: word `b` of the table `T` of `k + dim` variables at `y`. -/
 def encRow (T : Nat → E) (k dim : Nat) (y : E) : List E :=
@@ -78,19 +81,19 @@ def encRow (T : Nat → E) (k dim : Nat) (y : E) : List E :=
 /-- `Π_i ((1 - x_i) + y^(2^i) (2 x_i - 1))`: `eq` of `x` and the powers of `y`, the weight at `x` of a value at `y`. -/
 def eqPow (y : E) : List E → E
   | [] => one
-  | x :: xs => mul (add (sub one x) (mul y (sub (add x x) one))) (eqPow (mul y y) xs)
+  | x :: xs => CommRingOps.mul (CommRingOps.add (CommRingOps.sub one x) (CommRingOps.mul y (CommRingOps.sub (CommRingOps.add x x) one))) (eqPow (CommRingOps.mul y y) xs)
 
 /-- Monomial `j` at `x`: `Π_i (bit i of j ? x_i : 1)`. -/
 def mono : List E → Nat → E
   | [], _ => one
-  | x :: xs, j => mul (if j % 2 = 1 then x else one) (mono xs (j / 2))
+  | x :: xs, j => CommRingOps.mul (if j % 2 = 1 then x else one) (mono xs (j / 2))
 
 /-- The claim after a round sent as `(c0, c2)`: `c1 = claim - c0 - c0 - c2`, then `(c2 r + c1) r + c0` (`roundF 2`). -/
 def step2 (claim c0 c2 r : E) : E :=
-  add (mul (add (mul c2 r) (sub (sub (sub claim c0) c0) c2)) r) c0
+  CommRingOps.add (CommRingOps.mul (CommRingOps.add (CommRingOps.mul c2 r) (CommRingOps.sub (CommRingOps.sub (CommRingOps.sub claim c0) c0) c2)) r) c0
 
 /-- What a batch adds: `((Σ_q g^q w_q) g + y) g` (`openingG`, and the same of the weights in `closingG`). -/
-def batchTerm (g : E) (ws : List E) (y : E) : E := mul (add (mul (UniPoly.evalCoeffs ws g) g) y) g
+def batchTerm (g : E) (ws : List E) (y : E) : E := CommRingOps.mul (CommRingOps.add (CommRingOps.mul (UniPoly.evalCoeffs ws g) g) y) g
 
 inductive Phase where
   | fold (i j : Nat)
@@ -150,7 +153,7 @@ def vstep (p : Plan) (root : Nat → E) (st : VSt E) : Phase → Msg E → Coin 
     let last := decide (i + 1 = p.rounds.length)
     let a := (st.alpha.drop (p.bound i)).take r.k
     let rowOk := places.all fun x => decide (x < 2 ^ r.D) && decide ((st.word x).length = 2 ^ r.k)
-    let vals := places.map fun x => sumTo (fun b => mul (eqTab a b) ((st.word x).getD b zero)) (2 ^ r.k)
+    let vals := places.map fun x => sumTo (fun b => CommRingOps.mul (eqTab a b) ((st.word x).getD b zero)) (2 ^ r.k)
     let pts := places.map fun x => ringPow (root r.D) x
     let shape := decide (w = 0) && decide (places.length = r.t) && rowOk
     match last, m with
@@ -162,7 +165,7 @@ def vstep (p : Plan) (root : Nat → E) (st : VSt E) : Phase → Msg E → Coin 
     | _, _ => { st with ok := false }
   | .gam i, .none, .fe g =>
     let bs := st.batches ++ [(g, st.zeta, st.pts, p.bound (i + 1))]
-    { st with claim := add st.claim (batchTerm g st.vals st.oodv), word := st.next, batches := bs }
+    { st with claim := CommRingOps.add st.claim (batchTerm g st.vals st.oodv), word := st.next, batches := bs }
   | _, _, _ => { st with ok := false }
 
 open SolanaLift.LastProof in
@@ -172,10 +175,10 @@ def accepts (p : Plan) (root : Nat → E) (f0 : Nat → List E) (W : Nat → E) 
   let st0 : VSt E := ⟨v, [], f0, fun _ => [], zero, zero, [], [], [], [], true⟩
   let st := ((phases p).zip tr).foldl (fun st pm => vstep p root st pm.1 pm.2.1 pm.2.2) st0
   let x := st.alpha
-  let sent := sumTo (fun j => mul (st.table.getD j zero) (mono (x.drop (p.bound p.rounds.length)) j)) (2 ^ p.fin)
-  let weight := st.batches.foldl (fun w bt => add w (batchTerm bt.1 (bt.2.2.1.map fun y => eqPow y (x.drop bt.2.2.2))
+  let sent := sumTo (fun j => CommRingOps.mul (st.table.getD j zero) (mono (x.drop (p.bound p.rounds.length)) j)) (2 ^ p.fin)
+  let weight := st.batches.foldl (fun w bt => CommRingOps.add w (batchTerm bt.1 (bt.2.2.1.map fun y => eqPow y (x.drop bt.2.2.2))
     (eqPow bt.2.1 (x.drop bt.2.2.2)))) (mle W x)
-  st.ok && decide (tr.length = (phases p).length) && decide (x.length = p.n) && decide (mul sent weight = st.claim)
+  st.ok && decide (tr.length = (phases p).length) && decide (x.length = p.n) && decide (CommRingOps.mul sent weight = st.claim)
 
 open SolanaLift.LastProof in
 /-- **The table `T` is close to the first word `f0`**: on at least the Johnson fraction `√ρ (1 + 1/(2m))` of the first
@@ -292,20 +295,49 @@ theorem separation_bound_of_separateOk (dim e m t : Nat) (h : separateOk dim e m
     2 ^ 128 * ((m * 2 ^ e) ^ 2 * 2 ^ dim + m * 2 ^ e * (t + 2)) ≤ prime ^ 6 := by
   simpa [separateOk] using h
 
-open SolanaLift.LastProof in
-/-- **Every round of every plan has a list parameter at which its three terms are within `2^-128`.** -/
+private def candidate (p : Plan) (i j : Nat) : Bool :=
+  let m := j + 3
+  let r := p.rounds[i]!
+  queriesOk (roundE p i) m r.t p.grind && foldOk r.D (roundE p i) m &&
+    separateOk (p.n - p.bound (i + 1) + r.k) (roundE p i) m r.t
+
+/-- The first common witness of the plan's three tests, in the same order as
+`Plan.roundOk`. The fallback is unreachable for every phase of a supported plan. -/
+def msOf (p : Plan) (i : Nat) : Nat :=
+  ((List.range 60).find? (candidate p i)).getD 0 + 3
+
+/-- Each supported round has all three bounds at the *same computed* parameter. -/
+theorem msOf_spec (p : Plan) (hp : p ∈ plans) (i : Nat) (hi : i < p.rounds.length) :
+    3 ≤ msOf p i ∧ msOf p i ≤ 62 ∧
+      queriesOk (roundE p i) (msOf p i) (p.rounds[i]!).t p.grind = true ∧
+      foldOk (p.rounds[i]!).D (roundE p i) (msOf p i) = true ∧
+      separateOk (p.n - p.bound (i + 1) + (p.rounds[i]!).k) (roundE p i) (msOf p i) (p.rounds[i]!).t = true := by
+  have hs : p.sound = true := List.all_eq_true.mp plans_sound p hp
+  simp only [Plan.sound, Bool.and_eq_true, List.all_eq_true] at hs
+  have hw := hs.2 i (List.mem_range.mpr hi)
+  simp only [Plan.roundOk, Bool.and_eq_true] at hw
+  have hr : (List.range 60).any (candidate p i) = true := hw.2
+  unfold msOf
+  cases h : (List.range 60).find? (candidate p i) with
+  | none =>
+    obtain ⟨j, hj, good⟩ := List.any_eq_true.mp hr
+    have := List.find?_eq_none.mp h j hj
+    simp [good] at this
+  | some j =>
+    have hj := List.mem_range.mp (List.mem_of_find?_eq_some h)
+    have good := List.find?_some h
+    simp only [candidate, Bool.and_eq_true] at good
+    simp only [Option.getD_some]
+    exact ⟨by omega, by omega, good.1.1, good.1.2, good.2⟩
+
+/-- Every supported round has a common witness for its three tests. -/
 theorem plans_terms (p : Plan) (hp : p ∈ plans) (i : Nat) (hi : i < p.rounds.length) :
     ∃ m, 3 ≤ m ∧ queriesOk ((p.rounds[i]!).D - (p.n - p.bound (i + 1))) m (p.rounds[i]!).t p.grind = true ∧
       foldOk (p.rounds[i]!).D ((p.rounds[i]!).D - (p.n - p.bound (i + 1))) m = true ∧
       separateOk (p.n - p.bound (i + 1) + (p.rounds[i]!).k) ((p.rounds[i]!).D - (p.n - p.bound (i + 1))) m
         (p.rounds[i]!).t = true := by
-  have hs : p.sound = true := List.all_eq_true.mp plans_sound p hp
-  unfold Plan.sound at hs
-  rw [Bool.and_eq_true, List.all_eq_true] at hs
-  have hr := hs.2 i (List.mem_range.mpr hi)
-  simp only [Plan.roundOk, Bool.and_eq_true, List.any_eq_true, List.mem_range] at hr
-  obtain ⟨_, j, hj, h⟩ := hr
-  exact ⟨j + 3, by omega, h.1.1, h.1.2, h.2⟩
+  obtain ⟨hm, _, h⟩ := msOf_spec p hp i hi
+  exact ⟨msOf p i, hm, h⟩
 
 /-- A single list parameter for the query test, the number of bad fold coins
 and the *sum* of the bad out-of-domain and batching coin counts. The two
@@ -330,6 +362,125 @@ theorem plans_phase_counts {E : Type} (p : Plan) (hp : p ∈ plans) (i : Nat)
     simp only [PhaseBound, he] at ho hg
     exact Nat.le_trans (Nat.mul_le_mul_left _ (Nat.add_le_add ho hg)) h
 
+/-! ## The actual challenge space -/
+
+section Alphabet
+open Dsig.LastProof.Ext (Fp Ext elems length_elems mem_elems nodup_elems)
+
+private structure Enumeration (α : Type) (n : Nat) where
+  items : List α
+  count : items.length = n
+  once : items.Nodup
+  full : ∀ a, a ∈ items
+
+private noncomputable def prependFp {α : Type} {n : Nat} (s : Enumeration α n) :
+    Enumeration (Fp × α) (prime * n) where
+  items := elems.flatMap fun x => s.items.map (Prod.mk x)
+  count := by
+    have aux (L : List Fp) : (L.flatMap fun x => s.items.map (Prod.mk x)).length = L.length * n := by
+      induction L with
+      | nil => simp
+      | cons x xs ih => simp only [List.flatMap_cons, List.length_append, List.length_map,
+          s.count, ih, List.length_cons, Nat.add_mul, Nat.one_mul, Nat.add_comm]
+    rw [aux, length_elems]
+    rfl
+  once := by
+    refine List.pairwise_flatMap.mpr ⟨fun x _ => ?_, ?_⟩
+    · exact List.pairwise_map.mpr (s.once.imp fun h e => h (congrArg Prod.snd e))
+    · refine nodup_elems.imp fun h u hu v hv e => ?_
+      obtain ⟨_, _, rfl⟩ := List.mem_map.mp hu
+      obtain ⟨_, _, rfl⟩ := List.mem_map.mp hv
+      exact h (congrArg Prod.fst e)
+  full := fun x => List.mem_flatMap.mpr ⟨x.1, mem_elems _, List.mem_map.mpr ⟨x.2, s.full _, rfl⟩⟩
+
+private noncomputable def sextuples :
+    Enumeration (Fp × Fp × Fp × Fp × Fp × Fp) (prime ^ 6) :=
+  prependFp (prependFp (prependFp (prependFp (prependFp
+    (⟨elems, length_elems, nodup_elems, mem_elems⟩ : Enumeration Fp prime)))))
+
+private def asExt (x : Fp × Fp × Fp × Fp × Fp × Fp) : Ext :=
+  ⟨x.1, x.2.1, x.2.2.1, x.2.2.2.1, x.2.2.2.2.1, x.2.2.2.2.2⟩
+
+/-- The full field, with each coefficient ranging over the prime residues once. -/
+noncomputable def alphabet : List Ext := sextuples.items.map asExt
+
+theorem alphabet_length : alphabet.length = prime ^ 6 := by
+  rw [alphabet, List.length_map, sextuples.count]
+
+theorem alphabet_nodup : alphabet.Nodup := by
+  apply List.pairwise_map.mpr
+  exact sextuples.once.imp fun h e => h (congrArg (fun a : Ext => (a.c0, a.c1, a.c2, a.c3, a.c4, a.c5)) e)
+
+theorem mem_alphabet (x : Ext) : x ∈ alphabet :=
+  List.mem_map.mpr ⟨(x.c0, x.c1, x.c2, x.c3, x.c4, x.c5), sextuples.full _, rfl⟩
+
+private theorem grind_bound (p : Plan) (hp : p ∈ plans) : p.grind ≤ 128 :=
+  of_decide_eq_true (List.all_eq_true.mp
+    (show plans.all (fun q => decide (q.grind ≤ 128)) = true by decide +kernel) p hp)
+
+private theorem round_phase_count (p : Plan) (hp : p ∈ plans) (i : Nat) (hi : i < p.rounds.length)
+    (ph : Phase) (hph : (∃ j, ph = .fold i j) ∨ ph = .ood i ∨ ph = .query i ∨ ph = .gam i)
+    (bad : Coin Ext → Bool) (hb : PhaseBound p alphabet (msOf p) ph bad) :
+    2 ^ 128 * (coinsOf p alphabet ph).countP bad ≤ (coinsOf p alphabet ph).length := by
+  obtain ⟨hm, _, hq, hf, hs⟩ := msOf_spec p hp i hi
+  have sep := separation_bound_of_separateOk _ _ _ _ hs
+  rcases hph with ⟨j, rfl⟩ | rfl | rfl | rfl
+  · have fold := fold_bound_of_foldOk _ _ _ hf
+    simp only [PhaseBound, coinsOf] at hb
+    simp only [coinsOf, List.length_map, alphabet_length]
+    have := Nat.le_trans (Nat.mul_le_mul_left (2 ^ 128) hb) fold
+    omega
+  · simp only [PhaseBound, coinsOf] at hb
+    simp only [coinsOf, List.length_map, alphabet_length]
+    exact Nat.le_trans (Nat.mul_le_mul_left _ (Nat.le_trans hb (Nat.le_add_right _ _))) sep
+  · obtain ⟨good, a, ha, hj, hbad⟩ := hb
+    have bound := query_term (p.rounds[i]!).D _ _ _ _ a good (by omega) (grind_bound p hp) hq ha hj
+    rw [Nat.mul_comm]
+    simp only [coinsOf, List.countP_map, List.length_map]
+    refine Nat.le_trans (Nat.mul_le_mul_right _ (List.countP_mono_left ?_)) bound
+    intro c _ hc
+    obtain ⟨hw, hgood⟩ := hbad c.1 c.2 hc
+    simp [hw, hgood]
+  · simp only [PhaseBound, coinsOf] at hb
+    simp only [coinsOf, List.length_map, alphabet_length]
+    exact Nat.le_trans (Nat.mul_le_mul_left _ (Nat.le_trans hb (Nat.le_add_left _ _))) sep
+
+/-- For every phase the designated bad set takes at most a `2^-128`
+fraction of the actual challenge space. This is a count for uniform
+public coins, with no distributional assertion about hashes. -/
+theorem phase_count (p : Plan) (hp : p ∈ plans) (ph : Phase) (hph : ph ∈ phases p)
+    (bad : Coin Ext → Bool) (hb : PhaseBound p alphabet (msOf p) ph bad) :
+    2 ^ 128 * (coinsOf p alphabet ph).countP bad ≤ (coinsOf p alphabet ph).length := by
+  rcases List.mem_append.mp hph with h | h
+  · obtain ⟨i, hi, h⟩ := List.mem_flatMap.mp h
+    refine round_phase_count p hp i (List.mem_range.mp hi) ph ?_ bad hb
+    rcases List.mem_append.mp h with h | h
+    · obtain ⟨j, _, rfl⟩ := List.mem_map.mp h
+      exact .inl ⟨j, rfl⟩
+    · right
+      split at h <;> simp only [List.mem_cons, List.not_mem_nil, or_false] at h
+      · exact h
+      · exact .inr (.inl h)
+  · obtain ⟨j, _, rfl⟩ := List.mem_map.mp h
+    simp only [PhaseBound, coinsOf] at hb
+    simp only [coinsOf, List.length_map, alphabet_length]
+    exact Nat.le_trans (Nat.mul_le_mul_left _ hb) (by decide +kernel)
+
+/-- A set marking every coin as bad cannot satisfy the bound at any phase. -/
+#tooth tooth_all_bad : ∀ (p : Plan), p ∈ plans → ∀ ph ∈ phases p,
+    ¬ PhaseBound p alphabet (msOf p) ph (fun _ => true) := by
+  intro p hp ph hph h
+  have hc := phase_count p hp ph hph _ h
+  rw [List.countP_true] at hc
+  have pos : 0 < (coinsOf p alphabet ph).length := by
+    cases ph <;> simp only [coinsOf, List.length_map, alphabet_length,
+      Dsig.ConcreteSecurity.Whir.groundChallenges_length, Dsig.ConcreteSecurity.length_words]
+    all_goals first | exact Nat.mul_pos (Nat.pow_pos (by decide)) (Nat.pow_pos (Nat.pow_pos (by decide)))
+                    | exact Nat.pow_pos (by decide)
+  omega
+
+end Alphabet
+
 /-! ## What the opening gives `AcceptsH` -/
 
 section Use
@@ -341,7 +492,7 @@ open SolanaLift.LastProof in
 `AcceptsH`'s `opened` of a close table, a bad coin on that same transcript or
 a collision. A machine application must first identify the word and decode
 an accepting transcript from the verifier input. -/
-theorem opened_of_opening (p : Plan) (S : List E) (root : Nat → E) (ms : Nat → Nat) (collision : Prop)
+theorem opening_reduction (p : Plan) (S : List E) (root : Nat → E) (ms : Nat → Nat) (collision : Prop)
     (H : OpeningSound p S root ms collision) {k nch : Nat} {pub : Nat → Limbs} {cols : Option (Nat × Nat)} {c : CoinsH E}
     (sent : SentH E) (hf : Fits k nch cols c) (hn : p.n = 11 + k) (f0 : Nat → List E) :
     collision ∨ ∃ bad : Nat → List (Msg E × Coin E) → Msg E → Coin E → Bool,
@@ -377,8 +528,43 @@ theorem opened_of_opening (p : Plan) (S : List E) (root : Nat → E) (ms : Nat �
 
 end Use
 
+open Dsig.LastProof.Ext (Ext)
+
+/-- The field generators used by the emitted verifier. -/
+def generators (d : Nat) : Ext := natToRing (root d)
+
+/-- A supported plan's oracle opening, with the field, roots and all list
+parameters fixed. At this layer the oracle supplies the very words opened,
+so WHIR has no Merkle escape clause. SHA-256 collisions are handled where
+the byte-level openings are bound to these words. The bad sets are chosen
+before the transcript, and the count is for every prefix and message. -/
+theorem opened_of_opening (p : Plan) (hp : p ∈ plans)
+    (H : OpeningSound p alphabet generators (msOf p) False)
+    {pub : Nat → Limbs} {c : CoinsH Ext} (sent : SentH Ext) (hf : Fits p.k p.nch p.cols c)
+    (f0 : Nat → List Ext) :
+    ∃ bad : Nat → List (Msg Ext × Coin Ext) → Msg Ext → Coin Ext → Bool,
+      (∀ i pre m, i < (phases p).length →
+        let cs := coinsOf p alphabet ((phases p)[i]!)
+        PhaseBound p alphabet (msOf p) ((phases p)[i]!) (bad i pre m) ∧
+          2 ^ 128 * cs.countP (bad i pre m) ≤ cs.length) ∧
+      ∀ tr, accepts p generators f0 (weightH p.k p.nch p.cols c)
+        (combine c.gamma (valuesH p.nch pub p.cols c sent)) tr = true →
+        (∃ T, Close p generators (msOf p 0) f0 T ∧
+          combine c.gamma (valuesH p.nch pub p.cols c sent) = combine c.gamma (truthsH p.k p.nch T p.cols c)) ∨
+        ∃ i, ∃ h : i < tr.length, bad i (tr.take i) (tr[i]'h).1 (tr[i]'h).2 = true := by
+  obtain ⟨bad, hb, ha⟩ := (opening_reduction (pub := pub) p alphabet generators (msOf p) False
+    H sent hf rfl f0).resolve_left id
+  refine ⟨bad, fun i pre m hi => ⟨hb i pre m hi, ?_⟩, ha⟩
+  apply phase_count p hp _ _ _ (hb i pre m hi)
+  rw [getElem!_def, List.getElem?_eq_getElem hi]
+  exact List.getElem_mem hi
+
 end SolanaLift.LastProof.Opening
 
 #assert_std_axioms SolanaLift.LastProof.Opening.query_term SolanaLift.LastProof.Opening.fold_bound_of_foldOk
   SolanaLift.LastProof.Opening.separation_bound_of_separateOk SolanaLift.LastProof.Opening.plans_terms SolanaLift.LastProof.Opening.opened_of_opening
   SolanaLift.LastProof.Opening.plans_phase_counts SolanaLift.LastProof.Opening.tooth_extra_phase
+#assert_std_axioms SolanaLift.LastProof.Opening.msOf_spec SolanaLift.LastProof.Opening.alphabet_length
+  SolanaLift.LastProof.Opening.alphabet_nodup SolanaLift.LastProof.Opening.mem_alphabet
+  SolanaLift.LastProof.Opening.phase_count SolanaLift.LastProof.Opening.tooth_all_bad
+  SolanaLift.LastProof.Opening.opening_reduction
