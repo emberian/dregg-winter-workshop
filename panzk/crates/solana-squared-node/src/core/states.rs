@@ -236,9 +236,11 @@ impl Common {
     pub(super) fn begin_taking(&mut self, s: &Strip, me: Option<u32>) -> Result<Effects, String> {
         let (now, retry, n) = (self.now_ms, self.retry_ms(), self.roster.len() as u64);
         let Some(states) = self.states.as_mut().filter(|s| s.taking.is_none()) else { return Ok(vec![]) };
-        if !std::mem::take(&mut self.wants_whole) || s.after.whole.is_none() {
+        // A batch without one, published meanwhile, is no answer.
+        if !self.wants_whole || s.after.whole.is_none() {
             return Ok(vec![]);
         }
+        self.wants_whole = false;
         let t = states.taking.insert(Taking::begin(states.dir.join("taking"), s.clone())?);
         Ok(t.ask(now, retry, n, me))
     }

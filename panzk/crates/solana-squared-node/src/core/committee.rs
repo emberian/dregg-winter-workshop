@@ -1134,7 +1134,7 @@ impl Seat {
 
     fn strip(&mut self, c: &mut Common, from: PeerId, msg: &WireMsg) -> Result<Effects, String> {
         let mut s = Strip::read(msg)?;
-        if c.knows(s.header.seq) {
+        if c.knows(&s) {
             return Ok(vec![]);
         }
         if let Some(own) = self.shows.remove(&s.header.seq) {

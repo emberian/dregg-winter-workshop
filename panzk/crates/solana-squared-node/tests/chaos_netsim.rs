@@ -1250,6 +1250,47 @@ fn a_state_longer_than_any_message_is_followed_and_joined() {
     println!("a state of {bytes} bytes in {parts} parts; {} and {} parts sent", came(&s, light), came(&s, member));
 }
 
+/// A member comes back while batches go on, and nobody has the script of the next one it lacks any more. The batch whose state the others offer it was published while it was here, so it has that batch and
+/// not the state, and takes the state all the same.
+#[test]
+fn a_member_takes_the_state_after_a_batch_that_it_has() {
+    const EVERY: u64 = 4;
+    let c = cluster((4, 1), |m| m.whole_every = EVERY.try_into().unwrap());
+    let mut s = Sim::new(&c, 12, 0, None);
+    let member = PeerId::Committee(3);
+    let batch = |s: &mut Sim, n: usize| {
+        let seq = s.vault().seq;
+        s.until("an open batch", 60_000, |s| s.open().is_some_and(|o| o >= seq));
+        let a = s.pay(&user(n), recipient(n as u8), 1_000, 0);
+        let id = s.submit(a);
+        s.until("a batch", 60_000, |s| s.replies.contains_key(&id) && s.vault().seq > seq);
+    };
+    let at = |s: &Sim, p: PeerId| s.nodes[&p].as_ref().and_then(|n| n.view().map(|v| (v.state.seq, v.state.ledger.commitment())));
+    s.until("the deposits", 60_000, |s| s.vault().seq >= 1 && s.vault().pending_deposits.is_empty() && at(s, member).is_some_and(|v| v.0 == s.vault().seq));
+    let lacks = s.vault().seq;
+    assert!(lacks < EVERY, "the member has a state that the others keep");
+    s.down(member, false);
+    let mut n = 0;
+    while s.vault().seq < EVERY + 1 {
+        batch(&mut s, n);
+        n += 1;
+    }
+    // Published batches reach it, and nothing that it asks for.
+    s.up(member);
+    s.cuts.push(Box::new(move |from, _, m| from == member && matches!(m, WireMsg::SampleDa { .. } | WireMsg::FetchWhole { .. })));
+    while s.vault().seq < 2 * EVERY + 1 {
+        batch(&mut s, n);
+        n += 1;
+    }
+    s.run(1_000);
+    assert_eq!(at(&s, member).map_or(0, |v| v.0), lacks);
+    assert!(s.vault().seq - lacks <= 2 * EVERY, "it asks for the next batch first");
+    s.cuts.clear();
+    let there = |s: &Sim| s.sequencer().and_then(NodeCore::view).map(|v| (v.state.seq, v.state.ledger.commitment()));
+    s.until("the state", 30_000, |s| at(s, member).is_some() && at(s, member) == there(s));
+    assert!(s.parts.contains_key(&member), "it was not taken whole");
+}
+
 // --- One committee after another ---
 
 /// Epochs of three batches, then of four, on a network that loses, doubles and reorders. A member is away for the first hand-over, and its late keys make the quorum of the second; the sequencer goes down

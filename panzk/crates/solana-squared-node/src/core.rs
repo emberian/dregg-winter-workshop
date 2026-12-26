@@ -1324,9 +1324,11 @@ impl Common {
         self.views.last_key_value().map_or(0, |v| v.0 + 1)
     }
 
-    /// Whether another copy of batch `seq` says nothing new here.
-    fn knows(&self, seq: u64) -> bool {
-        self.shelf.as_ref().is_some_and(|f| f.has(seq) && (seq < self.wants() || f.has_script(seq)))
+    /// Whether another copy of the batch of `s` says nothing new here. While this node asks for a whole state, one with the root of a state does: it says which state the others have, and that batch may
+    /// have come here when it was published.
+    fn knows(&self, s: &Strip) -> bool {
+        let seq = s.header.seq;
+        !(self.wants_whole && s.after.whole.is_some()) && self.shelf.as_ref().is_some_and(|f| f.has(seq) && (seq < self.wants() || f.has_script(seq)))
     }
 
     /// Take a checked batch and keep it, and make the states after it and after those that go on from it, as far as they are here. The numbers of the batches whose states are new.

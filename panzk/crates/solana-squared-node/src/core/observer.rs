@@ -577,6 +577,7 @@ impl Follower {
             out.extend(self.next(c, c.maker(now / c.retry_ms()), true, me));
             return Ok(out);
         }
+        c.wants_whole = false;
         let Some(settled) = c.last_settled() else { return Ok(vec![]) };
         let (at, lowest) = self.pass.unwrap_or((settled, None));
         let lacks = |seq: &u64| c.shelf.as_ref().is_some_and(|s| !s.has(*seq));
@@ -646,7 +647,7 @@ impl Follower {
         match &msg {
             WireMsg::PublishDaStrip { .. } => {
                 let s = Strip::read(&msg)?;
-                if c.knows(s.header.seq) {
+                if c.knows(&s) {
                     return Ok(vec![]);
                 }
                 c.check_strip(&s)?;
