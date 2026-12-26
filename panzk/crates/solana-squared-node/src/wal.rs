@@ -3,7 +3,8 @@
 //!
 //! A promise, a vote, a release of ticket keys or a signature is on the disk before it is sent, so a node that starts again never contradicts what it said. What a
 //! crash left of a record at the end is cut off, also where the file has its new length and zeros for what did not arrive; damage before the end is an error. One process at a
-//! time has the log. That it reads whatever a power cut left of the last append, and has every record before it, is `reads_after_a_power_cut` in Lean's `NodeLog`.
+//! time has the log. That it reads whatever a power cut left of the last append, and has every record before it, is `reads_after_a_power_cut` in Lean's `NodeLog`;
+//! that a node which goes by it says one thing at each place, through any number of power cuts, floors and logs written anew, is `says_one_thing` in `NodeLogSigns`.
 
 use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
@@ -35,6 +36,9 @@ pub enum WalError {
     Foreign { seq: u64 },
     #[error("{0}: another process of this node has the log")]
     Held(PathBuf),
+    /// A write failed, and so did taking it back.
+    #[error("what this log has on the disk is not known since a write to it failed: nothing more is written, so nothing more is signed, until the node is started again and reads it")]
+    Unsure,
     #[error("wal frame payload too large ({0} bytes)")]
     TooLarge(usize),
 }
@@ -578,6 +582,19 @@ fn scan(raw: &[u8]) -> Result<(Vec<WalRecord>, usize), WalError> {
     Ok((records, offset))
 }
 
+/// Where a write can fail: what [`Wal::append`] and [`Wal::compact`] have done by then.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Point {
+    /// The frame is in the file, and not durable.
+    Appended,
+    /// The file has its old length again.
+    TakenBack,
+    /// The new log is durable beside the old one.
+    Beside,
+    /// It has the old one's name.
+    Renamed,
+}
+
 /// An open log.
 pub struct Wal {
     dir: PathBuf,
@@ -585,6 +602,10 @@ pub struct Wal {
     file: File,
     next_seq: u64,
     truncated_torn_bytes: u64,
+    /// See [`WalError::Unsure`].
+    unsure: bool,
+    /// Where it fails, for tests.
+    fails: Vec<Point>,
     /// Held locked while the log is open.
     _held: File,
 }
@@ -604,17 +625,12 @@ impl Wal {
             Err(fs::TryLockError::Error(source)) => return Err(WalError::Io { path: lock_path, source }),
         }
         let path = dir.join(WAL_FILENAME);
-        let existed = path.exists();
         let mut file = OpenOptions::new()
             .create(true)
             .read(true)
             .write(true)
             .open(&path)
             .map_err(|source| WalError::Io { path: path.clone(), source })?;
-        if !existed {
-            file.sync_all().map_err(|source| WalError::Io { path: path.clone(), source })?;
-            sync_dir(&dir)?;
-        }
 
         let mut raw = Vec::new();
         file.seek(SeekFrom::Start(0)).map_err(|source| WalError::Io { path: path.clone(), source })?;
@@ -625,7 +641,13 @@ impl Wal {
 
         if truncated_torn_bytes > 0 {
             file.set_len(offset as u64).map_err(|source| WalError::Io { path: path.clone(), source })?;
-            file.sync_all().map_err(|source| WalError::Io { path: path.clone(), source })?;
+        }
+        // A process that was killed may have left a record, or the name of a new log, that is read here and that the disk does not have. What it says is said again, so it is durable first
+        // (Lean `tooth_what_is_read_must_be_durable`).
+        file.sync_all().map_err(|source| WalError::Io { path: path.clone(), source })?;
+        sync_dir(&dir)?;
+        if let Some(above) = dir.parent().filter(|p| !p.as_os_str().is_empty()) {
+            sync_dir(above)?;
         }
         file.seek(SeekFrom::End(0)).map_err(|source| WalError::Io { path: path.clone(), source })?;
 
@@ -636,6 +658,8 @@ impl Wal {
                 file,
                 next_seq: expected_seq,
                 truncated_torn_bytes,
+                unsure: false,
+                fails: vec![],
                 _held: held,
             },
             records,
@@ -675,8 +699,15 @@ impl Wal {
         self.truncated_torn_bytes
     }
 
+    fn done(&self, step: Point) -> std::io::Result<()> {
+        if self.fails.contains(&step) { Err(std::io::Error::other(format!("failed at {step:?}"))) } else { Ok(()) }
+    }
+
     /// Append `record` and immediately `fsync` to stable storage before returning its frame sequence number.
     pub fn append(&mut self, record: &WalRecord) -> Result<u64, WalError> {
+        if self.unsure {
+            return Err(WalError::Unsure);
+        }
         let payload = record.to_bytes();
         if payload.len() > MAX_FRAME_PAYLOAD {
             return Err(WalError::TooLarge(payload.len()));
@@ -691,9 +722,9 @@ impl Wal {
         frame.extend_from_slice(&payload);
 
         let start_pos = self.file.seek(SeekFrom::End(0)).map_err(|source| WalError::Io { path: self.path.clone(), source })?;
-        if let Err(source) = self.file.write_all(&frame).and_then(|()| self.file.sync_all()) {
-            // Roll back any partial write so in-process file length stays aligned to committed frames.
-            let _ = self.file.set_len(start_pos);
+        if let Err(source) = self.file.write_all(&frame).and_then(|()| self.done(Point::Appended)).and_then(|()| self.file.sync_all()) {
+            // Whoever asked is told that it was not written, and may write another in its place: so it is gone, also from the disk, or this log is not written to again.
+            self.unsure = self.file.set_len(start_pos).and_then(|()| self.done(Point::TakenBack)).and_then(|()| self.file.sync_all()).is_err();
             return Err(WalError::Io { path: self.path.clone(), source });
         }
         self.next_seq += 1;
@@ -702,6 +733,9 @@ impl Wal {
 
     /// Atomically compact the WAL into `retained` records via temp-file write + `fsync` + atomic `rename` + dir `fsync`.
     pub fn compact(&mut self, retained: &[WalRecord]) -> Result<(), WalError> {
+        if self.unsure {
+            return Err(WalError::Unsure);
+        }
         let tmp_path = self.dir.join("node.wal.tmp");
         {
             let mut tmp = OpenOptions::new()
@@ -725,7 +759,11 @@ impl Wal {
             }
             tmp.sync_all().map_err(|source| WalError::Io { path: tmp_path.clone(), source })?;
         }
+        self.done(Point::Beside).map_err(|source| WalError::Io { path: tmp_path.clone(), source })?;
+        // From here on the open file may be one without a name, and what is appended to it nobody would read.
+        self.unsure = true;
         fs::rename(&tmp_path, &self.path).map_err(|source| WalError::Io { path: self.path.clone(), source })?;
+        self.done(Point::Renamed).map_err(|source| WalError::Io { path: self.path.clone(), source })?;
         sync_dir(&self.dir)?;
         self.file = OpenOptions::new()
             .read(true)
@@ -735,6 +773,7 @@ impl Wal {
         self.file.seek(SeekFrom::End(0)).map_err(|source| WalError::Io { path: self.path.clone(), source })?;
         self.next_seq = retained.len() as u64;
         self.truncated_torn_bytes = 0;
+        self.unsure = false;
         Ok(())
     }
 }
@@ -902,6 +941,50 @@ mod tests {
         mid_corrupt[FRAME_HEADER_BYTES + 2] ^= 0x01;
         fs::write(&wal_path, &mid_corrupt).unwrap();
         assert!(matches!(Wal::open(tmp.path()), Err(WalError::Corrupt { .. })));
+    }
+
+    /// An append that failed is not there, and one that could not be taken back is the last that this process tries: it does not know whether the next life will read it.
+    #[test]
+    fn a_write_that_failed_is_taken_back_or_the_last() {
+        let all = sample_records();
+        for fails in [vec![Point::Appended], vec![Point::Appended, Point::TakenBack]] {
+            let dir = tempfile::tempdir().unwrap();
+            let (mut wal, _) = Wal::open(dir.path()).unwrap();
+            wal.append(&all[0]).unwrap();
+            let before = wal.bytes();
+            wal.fails = fails.clone();
+            assert!(matches!(wal.append(&all[1]), Err(WalError::Io { .. })));
+            wal.fails.clear();
+            assert_eq!(wal.bytes(), before);
+            let sure = fails.len() == 1;
+            match wal.append(&all[2]) {
+                Ok(n) => assert!(sure && n == 1),
+                Err(e) => assert!(!sure && matches!(e, WalError::Unsure) && matches!(wal.compact(&all[..1]), Err(WalError::Unsure))),
+            }
+            drop(wal);
+            let (mut wal, read) = Wal::open(dir.path()).unwrap();
+            assert_eq!(read, if sure { vec![all[0].clone(), all[2].clone()] } else { vec![all[0].clone()] });
+            wal.append(&all[3]).unwrap();
+        }
+    }
+
+    /// Wherever a log that is written anew stops, there is the old one or the new one, whole; and no record goes to a file that has lost its name.
+    #[test]
+    fn a_log_written_anew_is_the_old_one_or_the_new_one() {
+        let all = sample_records();
+        for (step, renamed) in [(Point::Beside, false), (Point::Renamed, true)] {
+            let dir = tempfile::tempdir().unwrap();
+            let (mut wal, _) = Wal::open(dir.path()).unwrap();
+            all[..3].iter().for_each(|r| drop(wal.append(r).unwrap()));
+            wal.fails = vec![step];
+            assert!(matches!(wal.compact(&all[1..2]), Err(WalError::Io { .. })));
+            wal.fails.clear();
+            let next = wal.append(&all[3]);
+            assert_eq!(next.is_err(), renamed, "{next:?}");
+            drop(wal);
+            let want = if renamed { all[1..2].to_vec() } else { all[..4].to_vec() };
+            assert_eq!(Wal::open(dir.path()).unwrap().1, want, "{step:?}");
+        }
     }
 
     /// A record that is whole and that this program does not know is another version's, and the log is left as it is.

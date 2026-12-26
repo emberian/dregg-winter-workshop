@@ -755,6 +755,8 @@ pub(crate) struct Server {
     /// [`RoleConfig::outside`], and whose signatures are taken.
     outside: bool,
     known: Known,
+    /// The signed messages it took.
+    heard: Mutex<peers::Heard>,
     provers: Outsiders,
     profile: String,
     /// Who takes what a gateway passes on: the first that answers.
@@ -967,7 +969,12 @@ impl Server {
         let from = match by {
             Speaker::Own => from,
             Speaker::Signed(s) if !s.sent(body) => return no("another body than the one that is signed"),
-            Speaker::Signed(s) if s.from == from => from,
+            Speaker::Signed(s) if s.from == from => match self.heard.lock().unwrap_or_else(|e| e.into_inner()).take(&s) {
+                Ok(()) => from,
+                // Who brings another's message once more has a stranger's word: what everybody may ask is answered as to anybody, and nothing else is done or told again.
+                Err(_) if peers::is_open(&msg) => PeerId::LightClient(u32::MAX),
+                Err(why) => return reply(StatusCode::CONFLICT, json!({ "error": why }).to_string().into_bytes(), false),
+            },
             Speaker::Signed(_) => return no("signed for another peer than it says it is of"),
             // Nobody's place in the network: the answer goes back by this connection and no other.
             Speaker::Nobody if peers::is_open(&msg) => PeerId::LightClient(u32::MAX),
@@ -1643,6 +1650,8 @@ pub async fn spawn_daemon_with_shutdown(cfg: RoleConfig, manifest: NetworkManife
     if role == RoleKind::Prover && manifest.execution.takes_roots() {
         crate::core::folds_slowly().inspect(|s| eprintln!("[prover] {s}"));
     }
+    // Before anybody can have sent this life of the node something.
+    let heard = Mutex::<peers::Heard>::default();
     let listener = TcpListener::bind(&cfg.bind_addr).await.map_err(|e| format!("{}: {e}", cfg.bind_addr))?;
     let addr = listener.local_addr().map_err(|e| e.to_string())?;
     let onion = match (&cfg.onion_bind_addr, &cfg.onion_key_file) {
@@ -1868,7 +1877,7 @@ pub async fn spawn_daemon_with_shutdown(cfg: RoleConfig, manifest: NetworkManife
     let proofs = Arc::new(Proofs::new(cfg.wal_dir.join("pieces")));
     let issuer = credentials.clone();
     let shown = serde_json::to_vec(&json!({ "ok": manifest.for_strangers() })).map_err(|e| e.to_string())?;
-    let server = Arc::new(Server { role, me, vault: manifest.vault_address()?, token: cfg.auth_token, outside: cfg.outside, known, provers, profile: manifest.profile.clone(), sequencers, manifest: shown, layers: manifest.layers_url.clone(), explorer: manifest.explorer_url.clone(), http, core: core_tx.clone(), ws, l1: l1_watch, alarms, stop: stopping.clone(), names: Arc::default(), private_from: cfg.private_names_from, proofs, credentials });
+    let server = Arc::new(Server { heard, role, me, vault: manifest.vault_address()?, token: cfg.auth_token, outside: cfg.outside, known, provers, profile: manifest.profile.clone(), sequencers, manifest: shown, layers: manifest.layers_url.clone(), explorer: manifest.explorer_url.clone(), http, core: core_tx.clone(), ws, l1: l1_watch, alarms, stop: stopping.clone(), names: Arc::default(), private_from: cfg.private_names_from, proofs, credentials });
     if let Some((listener, key)) = onion {
         tasks.spawn(crate::onion::serve(listener, key, server.clone(), stopping.clone()));
     }

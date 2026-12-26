@@ -5,10 +5,13 @@
 //! key of its seat, and the sequencer signs what it sends to such a member with the operator's key, as every member does with its own. A node takes a signed message for what it says when the key is one that the
 //! state names ([`crate::seats::Sitting`]), and as that seat's alone.
 //!
-//! A signature is of one vault, sender, receiver, body and time, so nobody who sees a message can bring it to another node.
+//! A signature is of one vault, sender, receiver, body and time, so nobody who sees a message can bring it to another node, and the node that had it takes it once ([`Heard`]). Whoever sends the same again
+//! signs it again.
 //!
 //! What is asked for without a signature a node outside answers only where everybody may ask it ([`is_open`]): published batches, states and hand-overs, all of which the front shows to strangers as well.
 
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use dsig_field::keccak::digest50_framed;
@@ -20,8 +23,10 @@ use crate::config::decode_hex_exact;
 use crate::wire::{PeerId, WireMsg};
 
 pub const SCHEME: &str = "SolanaSquared-Peer ";
-/// How far two clocks may be apart.
-const SKEW_MS: u64 = 60_000;
+/// How far two clocks may be apart, in microseconds, as all times here.
+const SKEW: u64 = 60_000_000;
+/// The messages of one peer that a node remembers one by one.
+const REMEMBERED: usize = 4_096;
 
 /// The body of `POST /peer` as it is sent.
 #[derive(Serialize)]
@@ -32,16 +37,24 @@ pub(crate) struct Out<'a> {
 
 fn message(vault: &[u8; 32], from: PeerId, to: PeerId, at: u64, body: &[u8; 32]) -> [u8; 50] {
     let name = |p: PeerId| format!("{p:?}");
-    digest50_framed(b"solana-squared.peer/v1", &[vault, name(from).as_bytes(), name(to).as_bytes(), &at.to_le_bytes(), body])
+    digest50_framed(b"solana-squared.peer/v2", &[vault, name(from).as_bytes(), name(to).as_bytes(), &at.to_le_bytes(), body])
 }
 
-fn now_ms() -> u64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64)
+fn now() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_micros() as u64)
+}
+
+/// The time to sign with: later than every one before it in this process, so what is sent twice is two messages.
+fn stamp() -> u64 {
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    let now = now();
+    let last = LAST.try_update(Ordering::Relaxed, Ordering::Relaxed, |last| Some(now.max(last + 1))).expect("always some");
+    now.max(last + 1)
 }
 
 /// The `Authorization` of `body`, which `from` sends to `to`.
 pub fn sign(key: &SigningKey, vault: &[u8; 32], from: PeerId, to: PeerId, body: &[u8]) -> String {
-    sign_at(key, vault, from, to, body, now_ms())
+    sign_at(key, vault, from, to, body, stamp())
 }
 
 fn sign_at(key: &SigningKey, vault: &[u8; 32], from: PeerId, to: PeerId, body: &[u8], at: u64) -> String {
@@ -54,6 +67,8 @@ fn sign_at(key: &SigningKey, vault: &[u8; 32], from: PeerId, to: PeerId, body: &
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Signed {
     pub from: PeerId,
+    key: [u8; 32],
+    at: u64,
     body: [u8; 32],
 }
 
@@ -65,22 +80,92 @@ impl Signed {
 
 /// Whose signature `authorization` is, of those in `known`: read before the body is. A key may have a seat now and another later, and the signature says which it speaks for.
 pub fn signer(known: &[(PeerId, [u8; 32])], vault: &[u8; 32], me: PeerId, authorization: &str) -> Result<Signed, String> {
-    signer_at(known, vault, me, authorization, now_ms())
+    signer_at(known, vault, me, authorization, now())
 }
 
 fn signer_at(known: &[(PeerId, [u8; 32])], vault: &[u8; 32], me: PeerId, authorization: &str, now: u64) -> Result<Signed, String> {
     let parts: Vec<&str> = authorization.strip_prefix(SCHEME).ok_or("a peer signs its messages")?.split(':').collect();
     let [key, at, body, sig] = parts[..] else { return Err("not a peer's signature".into()) };
     let (key, at) = (decode_hex_exact::<32>("the key", key)?, at.parse::<u64>().map_err(|_| "not a time")?);
-    if now.abs_diff(at) > SKEW_MS {
-        return Err(format!("signed {} s away from this clock", now.abs_diff(at) / 1_000));
+    if now.abs_diff(at) > SKEW {
+        return Err(format!("signed {} s away from this clock", now.abs_diff(at) / 1_000_000));
     }
     let (body, sig) = (decode_hex_exact("the body's digest", body)?, decode_hex_exact("the signature", sig)?);
     let mut of = known.iter().filter(|k| k.1 == key).peekable();
     if of.peek().is_none() {
         return Err("no peer of this network has this key, in this epoch or the two that come".into());
     }
-    of.find(|k| signed_by(&key, &message(vault, k.0, me, at, &body), &sig)).map(|k| Signed { from: k.0, body }).ok_or_else(|| "not the key's signature of this message to this node".into())
+    of.find(|k| signed_by(&key, &message(vault, k.0, me, at, &body), &sig)).map(|k| Signed { from: k.0, key, at, body }).ok_or_else(|| "not the key's signature of this message to this node".into())
+}
+
+/// The signed messages that a node has taken, so that it takes none twice.
+///
+/// Of each peer it remembers the last [`REMEMBERED`] by their times, and one time (`floor`) before which it takes nothing: whatever is forgotten, because it is old or because there are too many, is at or before it. So a
+/// message that was taken is remembered or too early, whatever the clocks do and however many a peer sends, and a peer that signs many shuts out nobody's but its own.
+///
+/// It is not on the disk. A node that starts takes nothing that was signed before it did, by its clock. What a peer whose clock is ahead had sent just before that can be brought once more; what such a message makes a
+/// member sign is in its log, which has it once.
+#[derive(Debug)]
+pub struct Heard {
+    since: u64,
+    /// By the key too: who has a seat next does not wait for the times of who had it.
+    of: BTreeMap<(PeerId, [u8; 32]), Window>,
+}
+
+#[derive(Debug, Default)]
+struct Window {
+    floor: u64,
+    seen: BTreeSet<(u64, [u8; 32])>,
+}
+
+impl Default for Heard {
+    fn default() -> Self {
+        Heard::since(now())
+    }
+}
+
+impl Heard {
+    fn since(since: u64) -> Self {
+        Heard { since, of: BTreeMap::new() }
+    }
+
+    /// Take `s`, whose body has come and is the one that is signed. An error when it was taken before, or may have been.
+    pub fn take(&mut self, s: &Signed) -> Result<(), &'static str> {
+        self.take_at(s, now())
+    }
+
+    fn take_at(&mut self, s: &Signed, now: u64) -> Result<(), &'static str> {
+        // What is older than this the clock refuses by itself.
+        let old = now.saturating_sub(SKEW);
+        let since = &mut self.since;
+        self.of.retain(|_, w| {
+            while let Some(first) = w.seen.first().filter(|m| m.0 < old) {
+                w.floor = w.floor.max(first.0);
+                w.seen.pop_first();
+            }
+            let stays = !w.seen.is_empty() || w.floor >= old;
+            if !stays {
+                *since = (*since).max(w.floor);
+            }
+            stays
+        });
+        if s.at <= *since {
+            return Err("signed before this node began to listen: sign it again");
+        }
+        let w = self.of.entry((s.from, s.key)).or_default();
+        if s.at <= w.floor {
+            return Err("signed before others of this peer that are forgotten already: sign it again");
+        }
+        if !w.seen.insert((s.at, s.body)) {
+            return Err("this message was taken already: sign it again to send it again");
+        }
+        if w.seen.len() > REMEMBERED
+            && let Some(first) = w.seen.pop_first()
+        {
+            w.floor = first.0;
+        }
+        Ok(())
+    }
 }
 
 /// What a node outside answers to anybody, signed or not: all of it is public.
@@ -116,24 +201,85 @@ mod tests {
 
     #[test]
     fn a_message_is_its_seats_to_one_node() {
-        let (key, vault, now) = (SigningKey::from_bytes(&[7; 32]), [3; 32], 1_000_000);
+        let (key, vault, now) = (SigningKey::from_bytes(&[7; 32]), [3; 32], 1_000_000_000);
         let me = key.verifying_key().to_bytes();
         // It has seat 2 now and seat 1 in an epoch that comes.
         let known = [(PeerId::Sequencer, [9; 32]), (PeerId::Committee(2), me), (PeerId::Committee(1), me)];
         for i in [1, 2] {
             let a = sign_at(&key, &vault, PeerId::Committee(i), PeerId::Sequencer, b"vote", now);
-            let s = signer_at(&known, &vault, PeerId::Sequencer, &a, now + SKEW_MS).unwrap();
+            let s = signer_at(&known, &vault, PeerId::Sequencer, &a, now + SKEW).unwrap();
             assert!(s.from == PeerId::Committee(i) && s.sent(b"vote") && !s.sent(b"other"));
             let no = |k: &[(PeerId, [u8; 32])], v, to, now| signer_at(k, v, to, &a, now).unwrap_err();
             assert!(no(&known, &vault, PeerId::LightClient(0), now).contains("to this node"));
             assert!(no(&known, &[4; 32], PeerId::Sequencer, now).contains("signature"));
-            assert!(no(&known, &vault, PeerId::Sequencer, now + SKEW_MS + 1).contains("clock"));
+            assert!(no(&known, &vault, PeerId::Sequencer, now + SKEW + 1).contains("clock"));
             assert!(no(&known[..1], &vault, PeerId::Sequencer, now).contains("no peer"));
         }
         // Another's seat, or the sequencer's word, it cannot speak for.
         for from in [PeerId::Committee(0), PeerId::Sequencer] {
             let a = sign_at(&key, &vault, from, PeerId::Sequencer, b"vote", now);
             assert!(signer_at(&known, &vault, PeerId::Sequencer, &a, now).is_err());
+        }
+    }
+
+    #[test]
+    fn a_message_is_taken_once() {
+        const S: u64 = 1_000_000;
+        let (key, start) = ([1; 32], 1_000 * S);
+        let of = |from, key, at, body| Signed { from, key, at, body: [body; 32] };
+        let (a, b) = (PeerId::Committee(0), PeerId::Committee(1));
+        let mut h = Heard::since(start);
+        let m = of(a, key, start + 5, 1);
+        h.take_at(&m, start + 5).unwrap();
+        // For as long as its signature is good, and when the clock is put back.
+        for now in [start + 5, start + 30 * S, start + 5 + SKEW, start, start + 5 + 3 * SKEW, start + 5] {
+            assert!(h.take_at(&m, now).is_err(), "{now}");
+        }
+        assert!(h.of.is_empty(), "nothing is remembered of who has been silent");
+        let mut h = Heard::since(start);
+        h.take_at(&m, start + 5).unwrap();
+        // Another body, time, seat or key is another message, also when it comes later than one that was signed after it.
+        for other in [of(a, key, start + 5, 2), of(a, key, start + 9, 1), of(a, key, start + 7, 1), of(b, key, start + 5, 1), of(a, [2; 32], start + 5, 1)] {
+            h.take_at(&other, start + 9).unwrap();
+            assert!(h.take_at(&other, start + 9).is_err());
+        }
+        // Signed before the node was there: it does not know whether the life before took it.
+        assert!(h.take_at(&of(a, key, start, 3), start + 9).is_err());
+    }
+
+    /// A peer that signs without end has no more of a node's memory than any other, brings none of its messages twice, and takes nobody else's place.
+    #[test]
+    fn a_flood_shuts_out_its_sender_alone() {
+        let start = 1_000_000_000;
+        let of = |from, at| Signed { from, key: [1; 32], at, body: [7; 32] };
+        let (loud, quiet) = (PeerId::Committee(0), PeerId::Committee(1));
+        let mut h = Heard::since(start);
+        h.take_at(&of(quiet, start + 1), start).unwrap();
+        let most = 3 * REMEMBERED as u64;
+        // The later half comes first.
+        for i in (most / 2..most).chain(0..most / 2) {
+            let taken = h.take_at(&of(loud, start + 1 + i), start).is_ok();
+            assert!(taken || i < most / 2);
+            assert!(h.of[&(loud, [1; 32])].seen.len() <= REMEMBERED);
+        }
+        for i in 0..most {
+            assert!(h.take_at(&of(loud, start + 1 + i), start).is_err(), "{i}");
+        }
+        h.take_at(&of(loud, start + 1 + most), start).unwrap();
+        assert!(h.take_at(&of(quiet, start + 1), start).is_err());
+        h.take_at(&of(quiet, start + 2), start).unwrap();
+    }
+
+    #[test]
+    fn what_is_sent_twice_is_signed_twice() {
+        let (key, vault) = (SigningKey::from_bytes(&[7; 32]), [3; 32]);
+        let known = [(PeerId::Committee(2), key.verifying_key().to_bytes())];
+        let mut h = Heard::since(now() - 1);
+        for _ in 0..100 {
+            let a = sign(&key, &vault, PeerId::Committee(2), PeerId::Sequencer, b"the same");
+            let s = signer(&known, &vault, PeerId::Sequencer, &a).unwrap();
+            h.take(&s).unwrap();
+            assert!(h.take(&s).is_err());
         }
     }
 
