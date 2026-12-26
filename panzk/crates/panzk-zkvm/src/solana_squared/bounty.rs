@@ -708,6 +708,74 @@ mod kernel_tests {
         KernelTerms { owner: [1; 32], sponsor: [2; 32], reward: 100, given: 2, weights: Weights::default(), max_steps: 8, max_nodes: 64, number: 0 }
     }
 
+    /// The four buffers and both cost vectors are checked in Lean by the guards in this same source.
+    #[test]
+    fn slab_supercompile_codec_replay_parity() {
+        use bounty_hunter::{Cost, HuntError, check_measured, decode_passes, encode_passes, replay, run_ok};
+
+        // Restrict the comparison to the common decoder, replay and execution-order checks.
+        fn shared([old, new, ord, passes]: &[Vec<u8>; 4]) -> Option<(Vec<u8>, Vec<u64>)> {
+            let a = Circuit::decode(old).ok()?;
+            let b = Circuit::decode(new).ok()?;
+            let d = replay(&a, &decode_passes(passes).ok()?)?;
+            if d != b || !run_ok(&b, &Order::decode(ord).ok()?) {
+                return None;
+            }
+            let coordinates = |c: Cost| [c.mul_rows, c.and_rows, c.shifted_terms, c.shout_lookups];
+            Some((d.encode(), [a.cost(), b.cost()].into_iter().flat_map(coordinates).collect()))
+        }
+
+        const KAT: &str = include_str!("../../../../../dsig-v2/lean/Dsig/Compiler/SlabSupercompileKat.lean");
+        let samples = KAT.split_once("private def samples").unwrap().1.split_once("private def coordinates").unwrap().0;
+        let arrays: Vec<Vec<u8>> = samples.split("#[").skip(1).map(|array| {
+            let (values, _) = array.split_once(']').unwrap();
+            values.split(',').map(|value| value.trim().parse().unwrap()).collect()
+        }).collect();
+        assert_eq!(arrays.len(), 3 * 6);
+        for sample in arrays.chunks_exact(6) {
+            let [costs, old, was, new, ord, passes] = sample else { unreachable!() };
+            let input = [old.clone(), new.clone(), ord.clone(), passes.clone()];
+            let expected = (new.clone(), costs.iter().copied().map(u64::from).collect::<Vec<_>>());
+            assert_eq!(shared(&input).unwrap(), expected);
+
+            // Check the actual search output and the receiver used for a bounty, including the two weights.
+            let weights = Weights::default();
+            let finder = [9; 32];
+            let up = supercompile_slbc_slrn(old, was, &weights).unwrap().unwrap();
+            assert_eq!((&up.slbc, &up.slrn, &encode_passes(&up.passes)), (new, ord, passes));
+            let before = KernelInput::new(old, was);
+            let certificate = up.certificate(old, was, &finder);
+            let measured = check_measured(&before, (new, ord), &certificate, &finder, &weights, 2).unwrap();
+            assert_eq!(measured.weights, [up.before.weigh(&weights), up.after.weigh(&weights)]);
+
+            // The first prompt position is outside the common check. Rebind the certificate so the
+            // refusal tests the prompt rule itself, independently of the certificate digest.
+            let mut other = input.clone();
+            other[2][16] = 1;
+            assert_eq!(shared(&other).unwrap(), expected);
+            let changed = bounty_hunter::Upgrade { slrn: other[2].clone(), ..up };
+            let cert = changed.certificate(old, was, &finder);
+            let refused = check_measured(&before, (new, &changed.slrn), &cert, &finder, &weights, 2);
+            assert!(matches!(refused, Err(HuntError::Refused("an input that is not of the prompt"))));
+
+            // Mutations in SlabSupercompileKat.rejects. First change one decoded value in each
+            // buffer, then check complete consumption and truncation independently of replay.
+            for (i, at, value) in [(0, 32, 1), (1, 32, 1), (2, ord.len() - 8, 0), (3, 12, 2)] {
+                let mut bad = input.clone();
+                bad[i][at] = value;
+                assert!(shared(&bad).is_none(), "field in buffer {i}");
+                bad[i] = input[i].clone();
+                bad[i].push(0);
+                assert!(shared(&bad).is_none(), "trailing byte in buffer {i}");
+                bad[i].truncate(input[i].len() - 1);
+                assert!(shared(&bad).is_none(), "truncated buffer {i}");
+            }
+            other = input;
+            other[3] = encode_passes(&[]);
+            assert!(shared(&other).is_none());
+        }
+    }
+
     /// Lean `Leg`: an improvement pays the finder that its certificate names and nobody else, out of the bounty; a refund takes what no prize can reach; and neither
     /// touches the principal.
     #[test]
