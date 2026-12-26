@@ -4,6 +4,7 @@
 //   NODE_PATH=~/tools/playwright/node_modules node scripts/notes-check.mjs --site https://HOST [--shots DIR] [--minutes 10] [--keep FILE] [--browser webkit|firefox]
 // --keep writes the recovery code to a file of a test network's, for `solana-squared escape --notes`.
 import assert from "node:assert/strict";
+import { openDialogs, optionalLine } from "./demo-checks.mjs";
 import { generateKeyPairSync } from "node:crypto";
 import { mkdir, writeFile } from "node:fs/promises";
 import { createRequire } from "node:module";
@@ -26,14 +27,18 @@ const browser = await playwright[arg("--browser") ?? "chromium"].launch(), error
 async function person(who) {
   const page = await (await browser.newContext({ viewport: { width: 1280, height: 900 } })).newPage();
   page.setDefaultTimeout(60_000);
+  await page.addInitScript(openDialogs);
   page.on("pageerror", e => errors.push(who + ": " + e));
-  page.on("console", m => { if (m.type() === "error") errors.push(who + ": " + m.text()); });
+  page.on("console", m => {
+    if (m.type() === "error" && !optionalLine(m)) errors.push(who + ": " + m.text());
+  });
   const press = name => page.getByRole("button", { name, exact: true }).first().click();
-  const go = async view => { await page.evaluate(v => { location.hash = v; }, "#/" + view); await page.waitForTimeout(300); };
+  const go = view => page.goto(SITE + "/#/you/" + view);
   /** What the page says failed, whenever it says so. */
   const well = async () => { const no = page.locator(".outcome[data-is=failed]:not(:empty)"); if (await no.count()) throw new Error(`${who}: the page says: ${await no.first().innerText()}`); };
   const shot = async name => { if (shots) await page.screenshot({ path: `${shots}/notes-${who}-${name}.png`, fullPage: true }); };
-  await page.goto(SITE + "/");
+  await page.goto(SITE + "/#/you/pay");
+  await press("Open an account");
   /** Her unspent notes, as the page lists them. */
   const notes = () => page.locator("ul.notes > li:not([data-spent]) strong").allInnerTexts();
   const has = (what, f) => until(`${who} to have ${what}`, async () => { await well(); return f(await notes()); });
@@ -41,37 +46,57 @@ async function person(who) {
 }
 const sum = (all, of) => all.filter(t => t.endsWith(of)).reduce((n, t) => n + Math.round(parseFloat(t.replace(/,/g, "")) * 1e6), 0);
 
-const ana = await person("ana");
-await ana.press("Open an account"); await ana.press("Open an account here");
-await until("the faucet", async () => (await ana.page.locator(".balance").innerText().catch(() => "")).startsWith("0.02"));
-await ana.page.getByText("Wallet settings").click(); await ana.press("Show the recovery code");
-const code = await until("a recovery code", async () => (await ana.page.locator("main").innerText()).match(/\b(?:[0-9a-f]{6}[-\s]){11}[0-9a-f]{6}\b/)?.[0]);
-if (arg("--keep")) await writeFile(arg("--keep"), code + "\n", { mode: 0o600 });
-step("ana has an account and its recovery code");
+try {
+  const ana = await person("ana");
+  await ana.press("Open an account here");
+  await until("the faucet", async () => (await ana.page.locator(".balance").innerText().catch(() => "")).startsWith("0.02"));
+  await ana.go("keys"); await ana.press("Show the recovery code");
+  const code = await until("a recovery code", async () => (await ana.page.locator("main").innerText()).match(/\b(?:[0-9a-f]{6}[-\s]){11}[0-9a-f]{6}\b/)?.[0]);
+  if (arg("--keep")) await writeFile(arg("--keep"), code + "\n", { mode: 0o600 });
+  step("ana has an account and its recovery code");
 
-await ana.go("cash"); await ana.press("Add"); await ana.page.getByLabel("Amount").first().fill("0.015"); await ana.press("Add to your private balance");
-await ana.has("a note of what she paid in", all => sum(all, "SOL") === 15_000);
-await ana.shot("1-paid-in"); step("ana paid 0.015 SOL into a note, which her wallet found");
-assert.equal((await ask("/state")).of.recordsWhole, true, "the node has every payment");
+  await ana.go("notes"); await ana.press("Add SOL"); await ana.page.getByLabel("Amount").first().fill("0.015"); await ana.press("Add to your private balance");
+  await ana.has("a note of what she paid in", all => sum(all, "SOL") === 15_000);
+  await ana.shot("1-paid-in"); step("ana paid 0.015 SOL into a note, which her wallet found");
+  assert.equal((await ask("/state")).of.recordsWhole, true, "the node has every payment");
 
-await ana.press("Swap"); await ana.page.getByLabel("Give", { exact: true }).fill("0.004");
-await until("a price", async () => { await ana.well(); return (await ana.page.getByText(/^1 SOL = /).count()) > 0; });
-await ana.page.locator(".form").getByRole("button", { name: "Swap", exact: true }).click();
-await ana.has("test dollars", all => sum(all, "tUSD") > 0);
-await ana.shot("2-swapped"); step(`ana swapped 0.004 SOL in private for ${(await ana.notes()).find(t => t.endsWith("tUSD"))}`);
+  await ana.page.getByRole("link", { name: "Trade with private notes" }).click();
+  const trade = ana.page.getByRole("region", { name: "Private order" });
+  await trade.getByLabel("Give", { exact: true }).fill("0.004");
+  await until("a price", async () => { await ana.well(); return (await ana.page.getByText(/^1 SOL = /).count()) > 0; });
+  await trade.locator(".go").getByRole("button", { name: "Swap", exact: true }).click();
+  const dialog = ana.page.locator("dialog main");
+  await until("the wallet to show the order", async () => { await ana.well(); return dialog.isVisible(); });
+  const review = await dialog.innerText();
+  assert.match(review, /^Submit a shielded flow order/);
+  assert.match(review, /Gives at most\s+0\.004 SOL, of a shielded note/);
+  await ana.press("Approve");
+  await until("the private order receipt", async () => {
+    await ana.well();
+    return trade.locator(".outcome[data-is=done]").count();
+  });
+  await ana.go("notes");
+  const collect = ana.page.getByRole("button", { name: "Collect payout", exact: true });
+  await until("the payout or an offer ready to collect", async () => {
+    await ana.well();
+    return sum(await ana.notes(), "tUSD") > 0 || await collect.isVisible();
+  });
+  if (await collect.isVisible()) await collect.click();
+  await ana.has("test dollars", all => sum(all, "tUSD") > 0);
+  await ana.shot("2-swapped"); step(`ana swapped 0.004 SOL in private for ${(await ana.notes()).find(t => t.endsWith("tUSD"))}`);
 
-const to = base58(Buffer.from(generateKeyPairSync("ed25519").publicKey.export({ format: "jwk" }).x, "base64url")), before = sum(await ana.notes(), "SOL");
-await ana.press("Send"); await ana.page.getByLabel("Amount").first().fill("0.003"); await ana.page.getByLabel("To the Solana address").fill(to); await ana.press("Send to Solana");
-await ana.has("less", all => sum(all, "SOL") <= before - 3_000);
-await until("Solana to pay the address", async () => { await ana.well(); return (await rpc("getBalance", to, { commitment: "confirmed" })).value === 3_000_000; });
-await ana.shot("3-sent"); step("an address on Solana has 0.003 SOL out of ana's notes, and nobody asked for it");
+  const to = base58(Buffer.from(generateKeyPairSync("ed25519").publicKey.export({ format: "jwk" }).x, "base64url")), before = sum(await ana.notes(), "SOL");
+  await ana.press("Send to Solana"); await ana.page.getByLabel("Amount").first().fill("0.003"); await ana.page.getByLabel("To the Solana address").fill(to); await ana.page.locator(".card .go").getByRole("button", { name: "Send to Solana", exact: true }).click();
+  await ana.has("less", all => sum(all, "SOL") <= before - 3_000);
+  await until("Solana to pay the address", async () => { await ana.well(); return (await rpc("getBalance", to, { commitment: "confirmed" })).value === 3_000_000; });
+  await ana.shot("3-sent"); step("an address on Solana has 0.003 SOL out of ana's notes, and nobody asked for it");
 
-const left = await ana.notes(), again = await person("ana-elsewhere");
-await again.press("Open an account"); await again.press("I have a recovery code"); await again.page.getByLabel("Recovery code").fill(code); await again.press("Open it");
-await until("her account", async () => (await again.page.locator(".balance").count()) > 0);
-await again.go("cash"); await again.press("Show my notes");
-await again.has("the same notes", all => all.length === left.length && sum(all, "SOL") === sum(left, "SOL") && sum(all, "tUSD") === sum(left, "tUSD"));
-await again.shot("1-found"); step(`another browser with the recovery code found the same: ${left.join(", ")}`);
-await browser.close();
+  const left = await ana.notes(), again = await person("ana-elsewhere");
+  await again.press("I have a recovery code"); await again.page.getByLabel("Recovery code").fill(code); await again.press("Open it");
+  await until("her account", async () => (await again.page.locator(".balance").count()) > 0);
+  await again.go("notes");
+  await again.has("the same notes", all => all.length === left.length && sum(all, "SOL") === sum(left, "SOL") && sum(all, "tUSD") === sum(left, "tUSD"));
+  await again.shot("1-found"); step(`another browser with the recovery code found the same: ${left.join(", ")}`);
+} finally { await browser.close(); }
 assert.deepEqual(errors, [], "no error in either page");
 step("good");

@@ -10,6 +10,33 @@ export async function getJson(url, init) {
   return body.ok ?? body.result ?? body;
 }
 
+// A page asks its server for the site's networks, and a node at an address of this machine whether it is a relay gateway.
+// A node or a front that is neither says 404, and Chromium writes each such answer to the console as well.
+export function optionalLook(url) {
+  try { const path = new URL(url).pathname; return path === "/networks" || path.endsWith("/relays"); } catch { return false; }
+}
+// The console's own line for such an answer. Any status but 404 is still seen as a response.
+export const optionalLine = m => /^Failed to load resource/.test(m.text()) && optionalLook(m.location().url);
+
+/** Every answer of a page's servers that refuses something, as "path status: what it said", without the looks that may find nothing. */
+export function refusals(page) {
+  const all = [];
+  page.on("response", async r => {
+    if (r.status() < 400 || (r.status() === 404 && optionalLook(r.url()))) return;
+    all.push(`${new URL(r.url()).pathname} ${r.status()}: ${(await r.text().catch(() => "")).slice(0, 300)}`);
+  });
+  return all;
+}
+/** What a node may refuse and the wallet then does again by itself: a signature is for one batch and one state of the account, and others may close that batch first; one address
+ *  may ask too much at once; a light client may be a batch behind. */
+export const doneAgain = refusal => /\/market 400: .*(signature|closed|a nullifier's insertion)|\/submit 400: .*(not the lane of batch|locked without it: seal it for the next)| 429: .*sending too much at once| 400: .*does not have the state of this ledger yet: ask again/.test(refusal);
+
+/** For `addInitScript`: the wallet in the page asks in a dialog under a closed shadow root, which a script has to read and answer as the visitor does. */
+export function openDialogs() {
+  const attach = Element.prototype.attachShadow;
+  Element.prototype.attachShadow = function (o) { return attach.call(this, { ...o, mode: "open" }); };
+}
+
 async function poll(label, timeout, query) {
   const end = Date.now() + timeout;
   let last;

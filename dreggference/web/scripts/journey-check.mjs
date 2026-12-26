@@ -9,8 +9,10 @@
 //         reload and after signing out, and nothing that her browser keeps opens it.
 // Each part runs beside the others. What the page says is held against the node and Solana's RPC. The Solana wallet is a stand-in made here that speaks the Wallet Standard as Phantom does.
 //   NODE_PATH=~/tools/playwright/node_modules node scripts/journey-check.mjs --site https://HOST [--shots DIR] [--minutes 40] [--browser webkit|firefox]
+// HOST is a name: a passkey is of a domain, and none is made for a numeric address (localhost will do).
 // Only Chromium lets a script simulate a passkey authenticator, so in the others eva leaves the link that dora made for her.
 import assert from "node:assert/strict";
+import { optionalLine, optionalLook } from "./demo-checks.mjs";
 import { createPrivateKey, generateKeyPairSync, sign } from "node:crypto";
 import { mkdir } from "node:fs/promises";
 import { createRequire } from "node:module";
@@ -65,17 +67,19 @@ async function person(who, at, key, phone = false) {
   }
   await context.addInitScript(() => { if (navigator.clipboard) navigator.clipboard.writeText = async t => { window.copied = t; }; });
   const page = await context.newPage();
-  page.on("console", m => { if (m.type() === "error" || m.type() === "warning") errors.push(who + ": " + m.text()); });
-  page.on("response", async r => { if (r.status() >= 400 && r.status() !== 429 && r.url().startsWith(SITE)) refused.push({ who, what: `${r.request().method()} ${new URL(r.url()).pathname} ${r.status()}`, said: (await r.text().catch(() => "")).slice(0, 300) }); });
+  page.on("console", m => {
+    if ((m.type() === "error" || m.type() === "warning") && !optionalLine(m)) errors.push(who + ": " + m.text());
+  });
+  page.on("response", async r => { if (r.status() >= 400 && !(r.status() === 404 && optionalLook(r.url())) && r.status() !== 429 && r.url().startsWith(SITE)) refused.push({ who, what: `${r.request().method()} ${new URL(r.url()).pathname} ${r.status()}`, said: (await r.text().catch(() => "")).slice(0, 300) }); });
   page.on("pageerror", e => errors.push(who + ": " + e));
   const press = (name, in_ = page) => in_.getByRole("button", { name, exact: true }).first().click();
   const shot = async name => { if (shots) await page.screenshot({ path: `${shots}/${who}-${name}.png`, fullPage: true }); };
   // What the page shows of it: in the browser's store the list is sealed.
   const activity = () => page.locator("ul.activity > li").evaluateAll(all => all.map(li => ({ title: li.querySelector("span").textContent, status: li.dataset.is, detail: li.querySelectorAll("small")[1]?.textContent ?? "",
-    seq: li.querySelector('a[href^="#/ledger/"]')?.getAttribute("href").split("/").pop(), signature: li.querySelector('a[href*="/tx/"]')?.href.match(/\/tx\/([1-9A-HJ-NP-Za-km-z]+)/)?.[1] })));
+    seq: li.querySelector('a[href^="#/network/batch/"]')?.getAttribute("href").split("/").pop(), signature: li.querySelector('a[href*="/tx/"]')?.href.match(/\/tx\/([1-9A-HJ-NP-Za-km-z]+)/)?.[1] })));
   const did = (title, status = "done", within = PATIENCE) => until(`${who}: ${title}`, async () => { const e = (await activity()).find(e => e.title === title); if (e?.status === "failed" && status === "done") throw new Error(`${who}: ${title}: ${e.detail}`); return e?.status === status && e; }, within);
   // Nothing, while there is no account yet: who waits for a balance says how long.
-  const holds = () => page.locator(".balance").innerText({ timeout: 1_000 }).then(t => t.replace(/\s*SOL$/, ""), () => undefined);
+  const holds = () => page.locator(".balance").first().innerText({ timeout: 1_000 }).then(t => t.replace(/\s*SOL$/, ""), () => undefined);
   const holding = (n, within = Math.min(PATIENCE, 90_000)) => until(`${who} to hold ${n}`, async () => await holds() === n, within);
   const copied = async name => { await press(name); return until("a copy", () => page.evaluate(() => window.copied)); };
   await page.goto(at);
@@ -87,6 +91,7 @@ async function person(who, at, key, phone = false) {
   return { who, titled, page, press, shot, activity, did, holds, holding, copied, signed };
 }
 
+const payments = SITE + "/#/you/pay";
 const did = [], hers = solanaKey(), cleos = solanaKey();
 const status = () => ask("/status");
 /** A public RPC takes so many calls of one address, and the pages here make theirs from the same one. */
@@ -107,8 +112,8 @@ async function withdraws(u, amount, address) {
 }
 
 async function withAWallet() {
-  const ana = await person("ana", SITE + "/", hers);
-  await ana.page.getByRole("heading", { level: 1, name: "Send SOL with a link" }).waitFor();
+  const ana = await person("ana", payments, hers);
+  await ana.page.getByRole("heading", { level: 1, name: network.names ? "Send SOL" : "Send SOL with a link", exact: true }).waitFor();
   await ana.shot("1-arrives");
   await ana.press("Open an account"); await ana.press("Continue with Stand-in");
   await ana.holding("0.02", PATIENCE);
@@ -116,7 +121,7 @@ async function withAWallet() {
   did.push(["the faucet's payment", (await ana.did("Test SOL from the faucet")).signature]);
   await ana.shot("2-has-an-account");
   step("ana has an account and test SOL, by one signature of her Solana wallet");
-  const again = await person("ana-elsewhere", SITE + "/", hers);
+  const again = await person("ana-elsewhere", payments, hers);
   await again.press("Open an account"); await again.press("Continue with Stand-in");
   await again.holding("0.02");
   assert.equal((await again.activity()).length, 0, "nothing was opened again");
@@ -141,7 +146,7 @@ async function withAWallet() {
 }
 
 async function withNothing() {
-  const dora = await person("dora", SITE + "/");
+  const dora = await person("dora", payments);
   // She says what she wants to send before she has an account, and it is still there when she has one.
   await dora.page.getByLabel("Amount").fill("0.005"); await dora.press("Open an account"); await dora.press("Open an account here");
   await dora.holding("0.02", PATIENCE);
@@ -169,16 +174,16 @@ async function withNothing() {
   await ben.page.getByRole("link", { name: "Open your account" }).click();
   await ben.holding("0.005");
   await ben.page.reload(); await ben.holding("0.005");
-  await ben.page.getByText("Wallet settings").click(); await ben.press("Show the recovery code");
+  await ben.page.goto(SITE + "/#/you/keys"); await ben.press("Show the recovery code");
   const code = await ben.copied("Copy"), wrong = (code[0] === "0" ? "1" : "0") + code.slice(1);
   assert.match(code, /^([0-9a-f]{6}-){11}[0-9a-f]{6}$/);
-  await ben.press("Hide"); await ben.press("Sign out of this browser"); await ben.page.getByLabel("I have saved the recovery code").check(); await ben.press("Sign out");
-  await ben.press("Open an account"); await ben.press("I have a recovery code"); await ben.page.getByLabel("Recovery code").fill(wrong); await ben.press("Open it");
+  await ben.press("Hide"); await ben.press("Sign out of this browser"); await ben.page.getByLabel("I have saved the recovery code").check(); await ben.press("Sign out"); await ben.page.getByText(/No wallet is open/).waitFor();
+  await ben.page.goto(payments); await ben.press("Open an account"); await ben.press("I have a recovery code"); await ben.page.getByLabel("Recovery code").fill(wrong); await ben.press("Open it");
   await ben.page.getByText("The recovery code has a mistake in it.").waitFor();
   await ben.page.getByLabel("Recovery code").fill(code); await ben.press("Open it");
   await ben.holding("0.005");
   step("ben signed out, and came back by his recovery code");
-  await ben.press("Request"); await ben.page.getByLabel("Amount, if you want to set one").fill("0.002");
+  await ben.page.goto(payments); await ben.press("Request"); await ben.page.getByLabel("Amount, if you want to set one").fill("0.002");
   const request = await ben.copied("Copy the link");
   assert.match(request, /#\/ask\/[1-9A-HJ-NP-Za-km-z]{32,44}\/0\.002\/[0-9a-f]{8}$/);
   await ben.shot("3-asks");
@@ -216,11 +221,12 @@ async function withAPasskey(dora) {
   const kept = await eva.page.evaluate(() => localStorage.getItem("solana2-cipherclerk/2/vault"));
   assert.deepEqual(Object.keys(JSON.parse(kept)), ["v", "kdf", "passkey"], "her browser keeps no key");
   await eva.page.getByRole("link", { name: "Open your account" }).click(); await eva.holding("0.002");
-  await eva.page.reload(); await eva.page.getByRole("heading", { level: 1, name: "Welcome back" }).waitFor(); await eva.shot("3-comes-back");
+  await eva.page.goto(payments); await eva.page.reload(); await eva.page.getByRole("heading", { level: 1, name: "Welcome back" }).waitFor(); await eva.shot("3-comes-back");
   await eva.press("Open your account"); await eva.press("Open my account"); await eva.holding("0.002");
-  await eva.page.getByText("Wallet settings").click(); await eva.page.getByText(/There is no recovery code/).waitFor(); await eva.shot("4-settings");
+  await eva.page.goto(SITE + "/#/you/keys"); await eva.page.getByText(/There is no recovery code/).waitFor(); await eva.shot("4-settings");
   await eva.press("Sign out of this browser"); await eva.press("Sign out");
-  await eva.page.getByRole("heading", { level: 1, name: "Send SOL with a link" }).waitFor();
+  await eva.page.getByText(/No wallet is open/).waitFor(); await eva.page.goto(payments);
+  await eva.page.getByRole("heading", { level: 1, name: network.names ? "Send SOL" : "Send SOL with a link", exact: true }).waitFor();
   await eva.press("Open an account"); await eva.press("I have a passkey here"); await eva.holding("0.002");
   step("eva came back to her account after a reload and after signing out, by her passkey alone");
   await eva.press("Send"); await eva.page.getByLabel("Amount").fill("0.001"); await eva.press("Make the link"); await eva.holding("0.000995");
@@ -232,12 +238,12 @@ try {
   await until("all of it to settle", async () => { const s = await status(); return s.vault.seq > s.certified_seq; }, PATIENCE, 1_000);
   // The Solana of a network on one machine is a stand-in, and has not the calls that this asks a cluster by.
   if (/devnet/.test(network.rpc)) {
-    await ana.page.goto(SITE + "/#/build"); await ana.press("Use my account"); await ana.press("Ask Solana");
+    await ana.page.goto(SITE + "/#/docs/build"); await ana.press("Use my account"); await ana.press("Ask Solana");
     assert.match(await ana.page.locator(".answer").innerText(), /0\.013995 SOL/, "Solana's program says what the account holds");
     await ana.shot("4-asks-solana");
     step("Solana's program says what ana's account holds");
   }
-  await ana.page.goto(SITE + "/#/ledger"); await until("every batch to check", async () => await ana.page.locator("table.batches tbody tr").count() > 4 && !(await ana.page.locator("tr[data-bad]").count()));
+  await ana.page.goto(SITE + "/#/network/batches"); await until("every batch to check", async () => await ana.page.locator("table.batches tbody tr").count() > 4 && !(await ana.page.locator("tr[data-bad], main [role=alert]").count()));
   await ana.shot("5-explorer");
   for (const [what, s] of did) {
     // The page links to an explorer of Solana's, and a chain on one machine has none.
