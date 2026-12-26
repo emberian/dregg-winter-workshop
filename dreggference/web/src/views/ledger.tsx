@@ -2,7 +2,7 @@
 // Network inventory and navigation. Search spans all six sections and only indexes public data.
 import { For, Match, Show, Switch, createEffect, createSignal, on, onCleanup } from "solid-js";
 import { address32 } from "../../wallet-ext/src/wire";
-import type { Chain, Status } from "../chain";
+import type { Chain } from "../chain";
 import { type Act, type Found, type Home, explore, live } from "../explorer";
 import { count, said, sol, some } from "../format";
 import { KINDS, PLACES, RECORDS, directory, label, nameOf, objectHref } from "../objects";
@@ -47,7 +47,9 @@ export function NetworkTabs(p: { at: string }) {
 
 function NetworkList(p: { chain: Chain }) {
   const { chain } = p, home = live<Home>(chain, () => "");
-  const reading = (id: Page, s: Status) => {
+  const reading = (id: Page) => {
+    const s = chain.status();
+    if (!s) return "Loading…";
     const h = home.value(), v = s.vault;
     switch (id) {
       case "batches": return s.certified_seq == null ? "None certified" :
@@ -69,7 +71,7 @@ function NetworkList(p: { chain: Chain }) {
       <thead><tr><th scope="col">Section</th><th scope="col">Records</th><th scope="col">Current state</th></tr></thead>
       <tbody><For each={PAGES}>{([id, name, description]) => <tr>
         <td><a href={network(id)}>{name}</a></td><td>{description}</td>
-        <td data-name="State"><Show when={chain.status()} fallback="Loading…">{s => reading(id, s())}</Show></td>
+        <td data-name="State">{reading(id)}</td>
       </tr>}</For></tbody>
     </table>
   </>;

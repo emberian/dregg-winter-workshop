@@ -29,6 +29,7 @@ const server = await createServer({
       // Expose the editor and Solid runtime to this test only.
       if (id.endsWith("/views/trade_cash.tsx")) return code +
         '\nexport { FlowCurveInstrument, createSignal }; export { render } from "solid-js/web";';
+      if (id.endsWith("/views/ledger.tsx")) return code + "\nexport { NetworkList };";
       if (id.endsWith("/views/gate.tsx")) return code + "\nexport { Window };";
     },
   }],
@@ -58,15 +59,15 @@ try {
     const net = { flow: { size: "4096", base: "4096", step: "4096" }, rpc: "devnet", sealers: "aa" };
     const [batches, advance] = createSignal(1);
     const chain = {
-      state: () => ({ of: {}, batches: String(batches()) }), url: () => origin, network: () => net, status: () => ({}),
+      state: () => ({ of: {}, batches: String(batches()) }), url: () => location.origin, network: () => net, status: () => ({}),
       runs: () => ({ markets: true }), settles: n => ({ done: n < 5, seconds: 1 }),
     };
     const calls = [];
     let reply, ledger;
     const session = {
-      me: () => ({ address: "here" }), asset: () => "1", accountKey: async () => "here",
+      me: () => ({ address: "here" }), elsewhere: () => undefined, asset: () => "1", accountKey: async () => "here",
       ledger: () => ledger, actEntry: run => run(ledger), act: run => run(ledger),
-      view: () => ({ account: { lamports: "1", tokens: "1" }, activity: [] }),
+      view: () => ({ account: { mine: true, lamports: "1", tokens: "1" }, activity: [] }),
     };
     const record = kind => async (...args) => { calls.push([kind, ...args]); return kind; };
     ledger = {
@@ -118,7 +119,7 @@ try {
       return batches() === 4 ? null : { hall, slot: "1", gives: { to: ["here"] } };
     } });
     calls.length = 0;
-    dispose = render(() => Markets({ chain, session }), root); await tick();
+    dispose = render(() => Markets({ chain, session, kind: "hall", address: hall.address, at: "", tools: () => null }), root); await tick();
     const form = () => el('[aria-label="Place an order"]'), place = () => form().querySelector(".go button");
     const [quantity, price] = form().querySelectorAll("input");
     input(quantity, "1.5"); place().click();
@@ -132,6 +133,26 @@ try {
     for (const n of [2, 3, 4]) {
       advance(n); await tick();
       check("market error, recovery and null at batch " + n, !!form() === (n === 3));
+    }
+    dispose();
+
+    // Start with no indexed home so the test needs no external service.
+    const { NetworkList } = await import("/src/views/ledger.tsx");
+    const [status, setStatus] = createSignal();
+    const explorer = { ...chain, network: () => undefined, link: () => ({ is: "up" }), status,
+      settles: seq => ({ done: status().vault?.seq > seq }) };
+    dispose = render(() => NetworkList({ chain: explorer }), root);
+    const update = (certified_seq, seq) => setStatus({ certified_seq, settled_by: "proof", role: "client",
+      vault: seq == null ? null : { seq, held_lamports: "0", deposits_waiting: 0 } });
+    update(100, 97);
+    check("certified 100, settled 96", root.innerText.includes("Certified · awaiting settlement") &&
+      el('a[href="#/network/batch/96"]') && el('a[href="#/network/batch/100"]'));
+    update(101, 102);
+    check("react to a second status", !root.innerText.includes("awaiting settlement") &&
+      root.querySelectorAll('a[href="#/network/batch/101"]').length === 2);
+    for (const seq of [0, null]) {
+      update(101, seq);
+      check("no settled batch for vault sequence " + seq, !root.innerText.includes("Settled through"));
     }
     dispose();
 
