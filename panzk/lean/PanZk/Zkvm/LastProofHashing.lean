@@ -404,8 +404,8 @@ def emit (dir : String) (said : Option Shown := none) : IO Unit := do
   let { verifier, places, words, .. } ← Fold.shape bin192 dir
   let shown := said.getD (.all words)
   unless shown.order.length ≤ 39 do throw (IO.userError s!"{shown.order.length} words are more than the public rows hold")
-  unless (shown.order ++ shown.fixed.map (·.1)).all (· < words) do
-    throw (IO.userError s!"the statement has {words} words, and not those that are to be shown or fixed")
+  unless shown.covers words do
+    throw (IO.userError s!"the statement has {words} words, and those that are to be shown, fixed or left to the proof are {shown.names}")
   let runs := verifier.steps.map (·.prog)
   let sh ← openingShape dir
   let start := verifier.openStart

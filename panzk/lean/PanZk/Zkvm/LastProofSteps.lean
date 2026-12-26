@@ -1325,9 +1325,26 @@ structure Shown where
   order : List Nat
   /-- Statement words that are not shown and are held to a constant. -/
   fixed : List (Nat × Nat) := []
+  /-- Statement words that nobody is told: they are neither shown nor held, and whoever makes the proof has them as they come. -/
+  own : List Nat := []
 
 /-- All of a statement of `words` words, as it is. -/
-def Shown.all (words : Nat) : Shown := ⟨List.range words, []⟩
+def Shown.all (words : Nat) : Shown := { order := List.range words }
+
+/-- The words that it says anything of. -/
+def Shown.names (s : Shown) : List Nat := s.order ++ s.fixed.map (·.1) ++ s.own
+
+/-- It is of statements of `words` words: every one of them is shown, held or named as the proof's own, and there are no others. -/
+def Shown.covers (s : Shown) (words : Nat) : Bool := (List.range words).all (s.names.contains ·) && s.names.all (· < words)
+
+/-- **No word of a statement is left out in silence.** -/
+theorem Shown.covers_says {s : Shown} {words : Nat} (h : s.covers words = true) {i : Nat} (hi : i < words) :
+    i ∈ s.order ∨ i ∈ s.fixed.map (·.1) ∨ i ∈ s.own := by
+  simp only [Shown.covers, Shown.names, Bool.and_eq_true, List.all_eq_true, List.mem_range, List.contains_iff_mem, List.mem_append] at h
+  exact or_assoc.mp (h.1 i hi)
+
+theorem Shown.all_covers (words : Nat) : (Shown.all words).covers words = true := by
+  simp [Shown.covers, Shown.names, Shown.all]
 
 /-- The program that holds the fixed words of a statement at `header` in stream 0 to their constants. -/
 def Shown.prog (s : Shown) (header : Nat) : List (VOp bin192) :=
@@ -1340,12 +1357,21 @@ two words of the run that are left, its result and its fuel at the end, are the 
 def Shown.custody : Shown where
   order := [15, 16, 17, 18, 4, 5, 6, 7, 11, 12, 13, 14] ++ (List.range 20).map (19 + ·)
   fixed := [(0, 0), (1, 0), (2, 0), (3, 2 ^ 32), (10, 0)]
+  own := [8, 9]
 
 /-- The custody vault's 32 words are of 32 places, and with the constants they are all of the statement but the run's two. -/
 theorem Shown.custody_covers : Shown.custody.order.length = 32 ∧ Shown.custody.order.Nodup ∧
     (∀ i, i < 39 → i ∈ Shown.custody.order ∨ i ∈ Shown.custody.fixed.map (·.1) ∨ i = 8 ∨ i = 9) ∧
     ∀ i ∈ Shown.custody.order, i < 39 ∧ i ∉ Shown.custody.fixed.map (·.1) ∧ i ≠ 8 ∧ i ≠ 9 := by
   decide
+
+/-- **They are of statements of 39 words and of no others**: a book that says a word more is not emitted with that word left to its prover. -/
+theorem Shown.custody_words (words : Nat) : Shown.custody.covers words = true ↔ words = 39 := by
+  refine ⟨fun h => ?_, fun h => h ▸ by decide⟩
+  have few : ¬ 39 < words := fun hw => absurd (Shown.covers_says h hw) (by decide)
+  simp only [Shown.covers, Bool.and_eq_true, List.all_eq_true, decide_eq_true_eq] at h
+  have := h.2 38 (by decide)
+  omega
 
 /-- The rows of the programs, of a statement of `words` words at `header` in stream 0 whose words `shown` are the public ones, and of the words the wiring run has again, for streams
 laid out as `L` says with `after` rows after the programs'; and how many words of each stream are read. The words that are read and that `L`
@@ -1520,6 +1546,6 @@ def Circuit.inOrder (C : Circuit) : Bool :=
     let g := C.gate r
     r == 0 || [g.a0, g.a1, g.a2, g.a3].all fun a => let q := a / 32; q < r || (16 ≤ q && q < 32) || C.base ≤ q
 
-#assert_std_axioms Circuit.check_ok Circuit.check_size Circuit.check_stmt Circuit.check_sound Circuit.check_zero Circuit.check_lanes Shown.custody_covers compile
+#assert_std_axioms Circuit.check_ok Circuit.check_size Circuit.check_stmt Circuit.check_sound Circuit.check_zero Circuit.check_lanes Shown.covers_says Shown.all_covers Shown.custody_covers Shown.custody_words compile
 
 end PanZk.Zkvm.LastProofSteps
