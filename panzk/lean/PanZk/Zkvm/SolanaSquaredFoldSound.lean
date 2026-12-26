@@ -892,9 +892,58 @@ theorem kid_proof (fixed : Option Dg) (n : Nat) {mem : Heap} {dom : UInt8} {inst
       ∃ S : Streams, IsProof c S ∧ ∀ j w, c.stated[j]? = some w → kidStream mem i (nameWords + j) = S 0 w :=
   called_proof (foldBook_is fixed n) h.even h.low h.call (h.name.trans hname) c hD
 
+/-! ## A tree of runs of the emitted books is a fold of runs
+
+`IsRun` and `Folded` are stated of statements. Here they are had of runs: a run of the step book states a run (`isRun_of_semantics`), and a tree whose leaves are runs of the step book and
+whose nodes are runs of a fold's book over their children (`BookRuns`) is `Folded` (`BookRuns.folded`), so its root states one run of the book (`BookRuns.is_run`). The tree is of runs, not of
+proofs: that a child proof which a fold's run checked has a run is the extraction (`StraightlineTreeReduction`), as for `SolanaSquaredClosingTree.Proofs`, whose batches and folds these are. -/
+
+/-- **An accepted run of the step book states a run** (`Sound.solanaSquaredStepBook_semantics`): for the instance its carry names, from the root it carries to the root it returns, with the
+thirteen words it returns as its outputs. -/
+theorem isRun_of_semantics (hs : IsComp H Q sponge) (mem : Heap) (r : SRec) (sem : BookSem solanaSquaredStepBook mem sponge r)
+    (entry : r.region = 0#64) (ok : r.status = 0#64) :
+    IsRun H Q (dgAt r.carry 4) (dgAt r.carry 0) (recAt mem (mem r.ret).1) ((List.range 13).map (spineWord mem (mem r.ret).2)) := by
+  obtain ⟨x, step, hin, hw⟩ := solanaSquaredStepBook_semantics hs mem r sem entry ok
+  exact ⟨x, step, hin, hw.symm⟩
+
+/-- **A tree of runs of the emitted books** for the instance `inst`, as what its root states: a run of the step book; or a run of a fold's book over `n` children, each such a tree with the
+statement that the fold's heap has of it. -/
+inductive BookRuns (sponge : SpongeRel) (inst : Dg) : Dg → Dg → List Word → Prop
+  | batch (mem : Heap) (r : SRec) : BookSem solanaSquaredStepBook mem sponge r → r.region = 0#64 → r.status = 0#64 → dgAt r.carry 4 = inst →
+      BookRuns sponge inst (dgAt r.carry 0) (recAt mem (mem r.ret).1) ((List.range 13).map (spineWord mem (mem r.ret).2))
+  | fold (fixed : Option Dg) (n : Nat) (mem : Heap) (r : SRec) : 0 < n → BookSem (foldBook fixed n) mem sponge r → r.region = BitVec.ofNat 64 entryId → r.status = 0#64 →
+      dgAt r.carry 4 = inst → (∀ i < n, BookRuns sponge inst (kidAt mem i).pre (kidAt mem i).post (kidAt mem i).outs) →
+      BookRuns sponge inst (dgAt r.carry 0) (recAt mem (mem r.ret).1) ((List.range 13).map (spineWord mem (mem r.ret).2))
+
+/-- **A tree of runs of the emitted books is a fold of runs**: its leaves state runs (`isRun_of_semantics`), and a fold's run checks of its children what `Folded.fold` asks
+(`foldBook_run`). -/
+theorem BookRuns.folded (hs : IsComp H Q sponge) {inst pre post : Dg} {outs : List Word} (t : BookRuns sponge inst pre post outs) :
+    Folded H Q inst pre post outs := by
+  induction t with
+  | batch mem r sem entry ok hi =>
+    subst hi
+    exact .leaf (isRun_of_semantics hs mem r sem entry ok)
+  | fold fixed n mem r hn hder hreg hst hi _ ih =>
+    subst hi
+    have run := foldBook_run hs fixed n mem r hder hreg hst
+    rw [run.post, run.outs]
+    refine .fold _ (fun e => ?_) run.linked fun k hk => ?_
+    · have := congrArg List.length e
+      simp at this
+      omega
+    · obtain ⟨i, hi, rfl⟩ := List.mem_map.mp hk
+      exact ih i (List.mem_range.mp hi)
+
+/-- **The root of a tree of runs of the emitted books states one run of the step book**, from the first batch's root to the last's, leaving what all the batches leave; or two blocks that
+were hashed collide. -/
+theorem BookRuns.is_run (hs : IsComp H Q sponge) (nb : ¬ Book.Broken H Q) {inst pre post : Dg} {outs : List Word} (t : BookRuns sponge inst pre post outs) :
+    IsRun H Q inst pre post outs :=
+  folded_is_run nb (t.folded hs)
+
 end Regions
 
 #assert_std_axioms kids_linked fold_is_run folded_is_run chain_region childM_bwp keyM_bwp keysM_bwp itemsM_bwp statementM_bwp
   items_of_chained kidM_bwp kidsM_bwp foldProg_bwp fold_entry_run foldBook_is foldBook_run called_proof kid_proof
+  isRun_of_semantics BookRuns.folded BookRuns.is_run
 
 end PanZk.Zkvm.SolanaSquared.Fold
