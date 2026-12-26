@@ -21,8 +21,10 @@ pub mod refresh;
 
 #[cfg(feature = "alloc")]
 use alloc::boxed::Box;
-#[cfg(feature = "alloc")]
-use alloc::collections::BTreeMap;
+#[cfg(all(feature = "alloc", not(target_has_atomic = "ptr")))]
+use alloc::rc::Rc as Shared;
+#[cfg(all(feature = "alloc", target_has_atomic = "ptr"))]
+use alloc::sync::Arc as Shared;
 #[cfg(feature = "alloc")]
 use alloc::vec::Vec;
 
@@ -1079,13 +1081,50 @@ impl Pool5AssetVault {
 // Sparse Host `DRGPOOL5` Tree & Single-Source `pool5SpendCircuit` Witness Builder (`alloc`)
 // -------------------------------------------------------------------------------------------------
 
+/// One row of four child hashes. At height one the hashes are commitments
+/// themselves. Only populated, non-leaf children need their own row.
+#[cfg(feature = "alloc")]
+#[derive(Clone, Debug)]
+struct Pool5Branch {
+    hashes: [[u8; 32]; 4],
+    children: [Option<Shared<Pool5Branch>>; 4],
+}
+
+#[cfg(feature = "alloc")]
+impl Pool5Branch {
+    fn append(
+        slot: &mut Option<Shared<Self>>,
+        height: usize,
+        index: u32,
+        cm: [u8; 32],
+    ) -> [u8; 32] {
+        let level = height - 1;
+        let branch = Shared::make_mut(slot.get_or_insert_with(|| {
+            Shared::new(Self {
+                hashes: [POOL5_QUAD_ZERO_HASHES[level]; 4],
+                children: Default::default(),
+            })
+        }));
+        let child = ((index >> (2 * level)) & 3) as usize;
+        branch.hashes[child] = if level == 0 {
+            cm
+        } else {
+            Self::append(&mut branch.children[child], level, index, cm)
+        };
+        quad_node_hash(&branch.hashes)
+    }
+}
+
 /// Sparse host mirror of a `DRGPOOL5` 4-ary `TurboSHAKE256` tree (`depth` in `1..=12`).
+/// Snapshots share their root. An append copies at most one row per level,
+/// retaining every untouched subtree and updating unique rows in place.
 #[cfg(feature = "alloc")]
 #[derive(Clone, Debug)]
 pub struct SparsePool5Tree {
     depth: usize,
     next_leaf_index: u32,
-    nodes: BTreeMap<(usize, u32), [u8; 32]>,
+    root: [u8; 32],
+    branch: Option<Shared<Pool5Branch>>,
 }
 
 #[cfg(feature = "alloc")]
@@ -1097,7 +1136,8 @@ impl SparsePool5Tree {
         Some(Self {
             depth,
             next_leaf_index: 0,
-            nodes: BTreeMap::new(),
+            root: POOL5_QUAD_ZERO_HASHES[depth],
+            branch: None,
         })
     }
 
@@ -1114,14 +1154,21 @@ impl SparsePool5Tree {
     }
 
     fn node(&self, level: usize, index: u32) -> [u8; 32] {
-        self.nodes
-            .get(&(level, index))
-            .copied()
-            .unwrap_or(POOL5_QUAD_ZERO_HASHES[level])
+        if level == self.depth {
+            return self.root;
+        }
+        let mut branch = self.branch.as_deref();
+        for digit in (1..self.depth - level).rev() {
+            let child = ((index >> (2 * digit)) & 3) as usize;
+            branch = branch.and_then(|row| row.children[child].as_deref());
+        }
+        branch.map_or(POOL5_QUAD_ZERO_HASHES[level], |row| {
+            row.hashes[(index & 3) as usize]
+        })
     }
 
     pub fn root(&self) -> [u8; 32] {
-        self.node(self.depth, 0)
+        self.root
     }
 
     pub fn insert(&mut self, cm: [u8; 32]) -> Option<(u32, [u8; 32])> {
@@ -1130,17 +1177,8 @@ impl SparsePool5Tree {
         }
         let idx = self.next_leaf_index;
         self.next_leaf_index += 1;
-        let mut pos = idx;
-        let mut cur = cm;
-        self.nodes.insert((0, pos), cur);
-        for lvl in 0..self.depth {
-            let group = pos >> 2;
-            let children = core::array::from_fn(|i| self.node(lvl, group * 4 + i as u32));
-            cur = quad_node_hash(&children);
-            pos = group;
-            self.nodes.insert((lvl + 1, pos), cur);
-        }
-        Some((idx, cur))
+        self.root = Pool5Branch::append(&mut self.branch, self.depth, idx, cm);
+        Some((idx, self.root))
     }
 
     fn node_at_prefix(&self, prefix_len: u32, level: usize, index: u32) -> [u8; 32] {
@@ -1150,7 +1188,7 @@ impl SparsePool5Tree {
             return POOL5_QUAD_ZERO_HASHES[level];
         }
         let end = (u64::from(index) + 1) << (2 * level);
-        if end <= p {
+        if end <= p || prefix_len == self.next_leaf_index {
             return self.node(level, index);
         }
         let children =
@@ -1949,6 +1987,76 @@ mod tests {
             assert_eq!(root_a, root_b);
             assert!(onchain.is_known_root(&root_a));
         }
+    }
+
+    #[test]
+    fn sparse_pool5_snapshots_preserve_roots_and_historical_openings() {
+        // Pool4 uses the same node hash and the original flat node map.
+        // Extend its paths with empty siblings for the two extra Pool5 levels.
+        use crate::pool_spend::{quad_path_root, SparseQuadPoolTree};
+        for depth in [1, 2, 4, POOL5_QUAD_DEPTH] {
+            let common = depth.min(POOL_QUAD_DEPTH);
+            let mut reference = SparseQuadPoolTree::new(common).unwrap();
+            let mut tree = SparsePool5Tree::new(depth).unwrap();
+            let mut leaves = Vec::new();
+            let n = 259.min(1u32 << (2 * depth));
+            for i in 0..n {
+                let mut cm = [7; 32];
+                cm[..4].copy_from_slice(&i.to_le_bytes());
+                leaves.push(cm);
+                let (pos, mut root) = reference.insert(cm).unwrap();
+                for &zero in &POOL5_QUAD_ZERO_HASHES[common..depth] {
+                    root = quad_node_hash(&[root, zero, zero, zero]);
+                }
+                assert_eq!(tree.insert(cm), Some((pos, root)));
+            }
+            let before = tree.clone();
+            assert!(Shared::ptr_eq(
+                before.branch.as_ref().unwrap(),
+                tree.branch.as_ref().unwrap()
+            ));
+            assert_eq!(tree.insert([0; 32]), None);
+            if n == 1 << (2 * depth) {
+                assert_eq!(tree.insert([1; 32]), None);
+            } else {
+                tree.insert([1; 32]).unwrap();
+                assert_ne!(tree.root(), before.root());
+            }
+            assert_eq!(before.len(), n);
+            assert_eq!(before.opening(n), None);
+            assert_eq!(before.opening_at(0, n + 1), None);
+            for prefix in (1..=n).filter(|&p| p <= 18 || p == n || p % 64 <= 1) {
+                for index in [0, prefix / 2, prefix - 1] {
+                    let (mut path, _) = reference.opening_at(index, prefix).unwrap();
+                    for &zero in &POOL5_QUAD_ZERO_HASHES[common..depth] {
+                        path.push(QuadStep { position: 0, siblings: [zero; 3] });
+                    }
+                    let expected = Some((path.clone(), quad_path_root(&leaves[index as usize], &path)));
+                    assert_eq!(before.opening_at(index, prefix), expected);
+                    assert_eq!(tree.opening_at(index, prefix), expected);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn sparse_pool5_branches_share_only_untouched_rows() {
+        let mut tree = SparsePool5Tree::new(2).unwrap();
+        for i in 1..=5 {
+            tree.insert([i; 32]).unwrap();
+        }
+        let mut draft = tree.clone();
+        draft.insert([6; 32]).unwrap();
+        let original = &tree.branch.as_ref().unwrap().children;
+        let changed = &draft.branch.as_ref().unwrap().children;
+        let shared = |i: usize| {
+            Shared::ptr_eq(original[i].as_ref().unwrap(), changed[i].as_ref().unwrap())
+        };
+        assert!(shared(0));
+        assert!(!shared(1));
+        assert_eq!(tree.node(0, 5), [0; 32]);
+        assert_eq!(draft.node(0, 5), [6; 32]);
+        assert_eq!(draft.opening_at(4, 5), tree.opening(4));
     }
 
     #[test]

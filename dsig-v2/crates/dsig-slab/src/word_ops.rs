@@ -39,7 +39,7 @@ use dsig_field::par;
 use dsig_field::rng::XofRng;
 use dsig_field::sumcheck::encode_round_evals;
 
-use crate::hidden::{self, Algebra, Coprocessor, HiddenShape, Plain, PublicHeader, Tx};
+use crate::hidden::{self, Algebra, Coprocessor, HiddenShape, Plain, PublicHeader, Tx, Val};
 use crate::intmul::MulField;
 use crate::layout::{Layout, SegId};
 use crate::skip::rows::{QUADS, quad_sums, second_round, two_rounds};
@@ -5776,27 +5776,23 @@ fn verify_ragged_inner_in<E: MulField, A: Algebra<E>>(
         return Err(WordOpsError::ProofShape);
     }
     let g3 = gamma * gamma * gamma;
-    let mut scales = Vec::with_capacity(word_vars.len());
-    let mut target = A::V::from(E::ZERO);
-    for claim in targets {
-        let scale = scales.last().map_or(E::ONE, |s: &E| *s * g3);
-        target = target + claim * scale;
-        scales.push(scale);
-    }
+    let mut scales: Vec<E> = core::iter::successors(Some(E::ONE), |s| Some(*s * g3)).take(targets.len()).collect();
+    let target = A::V::weighted_sum(targets.iter(), scales.iter().copied());
+    drop(targets);
     let (rho, f_inner) = hidden::verify_quad_rounds(a, t, LABEL_RAGGED_INNER, target, rounds, vars).ok_or(WordOpsError::ProofShape)?;
     // `chi[j] = prod_(j <= q < vars) (1 + rho_q)`.
     let mut chi = vec![E::ONE; vars + 1];
     for j in (0..vars).rev() {
         chi[j] = chi[j + 1] * (E::ONE ^ rho[j]);
     }
-    let mut left = A::V::from(E::ZERO);
     let mut vals = Vec::with_capacity(word_vars.len());
     for (m, (&wv, seg_val)) in word_vars.iter().zip(seg_vals).enumerate() {
         let val = a.recv(t, LABEL_RAGGED_VAL, core::slice::from_ref(seg_val)).pop().expect("one value received");
         let n = BIT_VARS + wv;
-        left = left + val.clone() * (weight(m, &rho[..n])? * scales[m] * chi[n]);
+        scales[m] *= weight(m, &rho[..n])? * chi[n];
         vals.push(val);
     }
+    let left = A::V::weighted_sum(vals.iter(), scales.into_iter());
     if !a.zero(f_inner + left) {
         return Err(WordOpsError::InnerFinal);
     }
@@ -6220,10 +6216,9 @@ impl<E: MulField> Coprocessor<E> for RaggedSimdWordAndCo<'_, E> {
         }
         // Note: `eq(tau[..w_m], r_outer[..w_m]) * prod_{j = w_m .. W - 1} eq(tau[j], r_outer[j]) == eq(tau, r_outer)`.
         let eq_tau_rho = eq_eval(&tau, &r_outer);
-        let mut weighted_gate_sum = A::V::from(E::ZERO);
-        for ((r, gate), &weight) in self.regions.iter().zip(gates).zip(&alpha_pow) {
-            weighted_gate_sum = weighted_gate_sum + gate * (weight * suf_chi[r.outer_vars()]);
-        }
+        let weights = self.regions.iter().zip(&alpha_pow).map(|(r, &weight)| weight * suf_chi[r.outer_vars()]);
+        let weighted_gate_sum = A::V::weighted_sum(gates.iter(), weights);
+        drop(gates);
         if !a.zero(f_outer + weighted_gate_sum * eq_tau_rho) {
             return Err(WordOpsError::OuterFinal);
         }

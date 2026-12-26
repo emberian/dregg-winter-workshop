@@ -19,7 +19,7 @@ use panzk_zkvm::solana_squared::step::Root;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::book::PoolEnv;
+use crate::book::{NoteLog, PoolEnv};
 use crate::wire::{BinReader, ShieldedRecordWire};
 
 type Hash = [u8; 32];
@@ -70,7 +70,7 @@ fn hashes(l: &[String]) -> Result<Vec<Hash>, String> {
 
 impl Told {
     /// Of the account `s` after `seq` batches, without the first `had` of its notes, nullifiers and payments.
-    pub fn of<'a>(seq: u64, s: &Shielded, leaves: &[Hash], spent: &[(Hash, u64)], records: impl Iterator<Item = &'a ShieldedRecordWire>, had: [usize; 3]) -> Self {
+    pub fn of<'a>(seq: u64, s: &Shielded, leaves: &NoteLog<Hash>, spent: &NoteLog<(Hash, u64)>, records: impl Iterator<Item = &'a ShieldedRecordWire>, had: [usize; 3]) -> Self {
         Told {
             seq,
             epoch: s.nullifiers().epoch(),

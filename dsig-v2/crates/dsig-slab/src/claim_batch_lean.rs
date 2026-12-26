@@ -35,7 +35,7 @@ use dsig_binfield::{BinExt, BinTranscript, ChallengeField};
 
 #[cfg(test)]
 use crate::hidden::Plain;
-use crate::hidden::{Algebra, Hid, lagrange_at};
+use crate::hidden::{Algebra, Hid};
 use crate::intmul::MulField;
 use crate::intmul_lean::{Arena, Labels, ONE_H, ZERO_H};
 
@@ -167,15 +167,7 @@ impl<E: ChallengeField> Algebra<E> for Padded<E> {
     }
 
     fn reduce_round(&mut self, claim: Hid<E>, msg: &[Hid<E>], degree: usize, r: E) -> Option<Hid<E>> {
-        if msg.len() != degree || degree == 0 {
-            return None;
-        }
-        let w = lagrange_at(degree, r);
-        let mut acc = msg[0].clone() * w[0] + (claim + msg[0].clone()) * w[1];
-        for (m, &wj) in msg[1..].iter().zip(&w[2..]) {
-            acc = acc + m.clone() * wj;
-        }
-        Some(acc)
+        claim.reduce_round(msg, degree, r)
     }
 
     fn zero(&mut self, x: Hid<E>) -> bool {

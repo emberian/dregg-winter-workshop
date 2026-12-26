@@ -50,8 +50,8 @@
 //! `dsig_solana_wire::note_out` says, pays what the spend moves out, and keeps the two nullifiers.
 
 use dsig_solana_wire::ledger_run::Crossing;
-use std::collections::{BTreeMap, HashMap};
-use std::sync::OnceLock;
+use std::collections::BTreeMap;
+use std::sync::{Arc, OnceLock};
 
 use dreggference_wire::pool_spend::{QuadStep, quad_node_hash};
 use dreggference_wire::pool5::{DrgPool5Note, POOL5_QUAD_DEPTH, POOL5_QUAD_ZERO_HASHES, Pool5InputWitness, Pool5SpendWitness, SparsePool5Tree, pool5_nullifier};
@@ -1752,6 +1752,56 @@ impl OnL1 {
 
 // --- The operator's side ---
 
+/// The first leaf for each commitment. Split a full bucket by successive
+/// nibbles of the commitment itself. The full keys stay in the buckets, so
+/// common prefixes and duplicate notes never change which leaf is returned.
+/// A snapshot shares the root, and an append detaches only one path.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum NotePositions {
+    Bucket(Arc<Vec<(Hash, u32)>>),
+    Branch(Arc<[Option<Self>; 16]>),
+}
+
+impl NotePositions {
+    fn new() -> Self {
+        Self::Bucket(Arc::default())
+    }
+
+    fn digit(cm: &Hash, depth: usize) -> usize {
+        usize::from((cm[depth / 2] >> (4 * (depth % 2))) & 15)
+    }
+
+    fn get(&self, cm: &Hash, depth: usize) -> Option<u32> {
+        match self {
+            Self::Bucket(entries) => entries.iter().find(|(key, _)| key == cm).map(|&(_, at)| at),
+            Self::Branch(children) => children[Self::digit(cm, depth)].as_ref()?.get(cm, depth + 1),
+        }
+    }
+
+    fn record(&mut self, cm: Hash, at: u32, depth: usize) {
+        if let Self::Bucket(entries) = self {
+            if entries.iter().any(|(key, _)| key == &cm) {
+                return;
+            }
+            if entries.len() < 32 {
+                Arc::make_mut(entries).push((cm, at));
+                return;
+            }
+            // Distinct keys in an overflowing bucket differ in at least
+            // one remaining nibble, so splitting stops before depth 64.
+            let mut split = Self::Branch(Arc::default());
+            for &(key, pos) in entries.iter() {
+                split.record(key, pos, depth);
+            }
+            *self = split;
+        }
+        if let Self::Branch(children) = self {
+            let child = &mut Arc::make_mut(children)[Self::digit(&cm, depth)];
+            child.get_or_insert_with(Self::new).record(cm, at, depth + 1);
+        }
+    }
+}
+
 /// A shielded account as its operator holds it. Every note's commitment is public, so anyone can.
 #[derive(Clone, Debug)]
 pub struct Shielded {
@@ -1760,8 +1810,8 @@ pub struct Shielded {
     address: Root,
     tree: SparsePool5Tree,
     /// The first position for each commitment. The tree retains every occurrence.
-    first: HashMap<Hash, u32>,
-    view: View,
+    first: NotePositions,
+    view: Arc<View>,
     /// Every nullifier block's full tree, for the openings and insertions of legs.
     archive: RoutedArchive,
 }
@@ -1788,7 +1838,7 @@ impl Shielded {
         let mut view = View::new(born);
         view.close();
         let tree = SparsePool5Tree::new(POOL5_QUAD_DEPTH).expect("the pool's depth");
-        Shielded { key, inst, address, tree, first: HashMap::new(), view, archive: RoutedArchive::starting(LADDER, born) }
+        Shielded { key, inst, address, tree, first: NotePositions::new(), view: Arc::new(view), archive: RoutedArchive::starting(LADDER, born) }
     }
 
     /// The current note root from the append frontier, including the empty tree.
@@ -1813,16 +1863,17 @@ impl Shielded {
         }
         let mut s = Self::new(key, inst, address, slot);
         s.add_notes(leaves)?;
-        s.view.anchors = anchors;
-        let born = s.view.nullifiers.start();
+        let view = Arc::make_mut(&mut s.view);
+        view.anchors = anchors;
+        let born = view.nullifiers.start();
         for (nf, at) in spent {
-            s.view.advance(*at)?;
+            view.advance(*at)?;
             s.archive.advance_to(*at);
             let tx = s.archive.spend(nf, born, *at).ok_or("a note spent before")?;
             let inserts = s.archive.insert(&tx).map_err(|e| format!("a nullifier's insertion: {e:?}"))?;
-            s.view.spend(&[*nf], &[Routed { inserts, tx }])?;
+            view.spend(&[*nf], &[Routed { inserts, tx }])?;
         }
-        s.view.advance(epoch)?;
+        view.advance(epoch)?;
         s.archive.advance_to(epoch);
         Ok(s)
     }
@@ -1839,7 +1890,7 @@ impl Shielded {
 
     /// Restore pending cleared flow escrows after [`Self::restore`].
     pub fn restore_pending(&mut self, pending: BTreeMap<Hash, FlowClear>) {
-        self.view.pending = pending;
+        Arc::make_mut(&mut self.view).pending = pending;
     }
 
     /// Every nullifier block's full tree.
@@ -1872,15 +1923,14 @@ impl Shielded {
 
     /// Where the note with this commitment is.
     pub fn find(&self, cm: &Hash) -> Option<u32> {
-        self.first.get(cm).copied()
+        self.first.get(cm, 0)
     }
 
     fn add_notes(&mut self, cms: &[Hash]) -> Result<(), String> {
-        self.view.add(cms.iter().copied())?;
-        self.first.reserve(cms.len());
+        Arc::make_mut(&mut self.view).add(cms.iter().copied())?;
         for &cm in cms {
             let (at, _) = self.tree.insert(cm).ok_or("a note the tree does not take")?;
-            self.first.entry(cm).or_insert(at);
+            self.first.record(cm, at, 0);
         }
         debug_assert_eq!(self.tree.root(), self.view.notes.root());
         Ok(())
@@ -1918,18 +1968,18 @@ impl Shielded {
     /// Close every nullifier epoch before the one of `slot`.
     fn advance(&mut self, slot: u64) -> Result<(), String> {
         let epoch = self.key.epoch(slot);
-        self.view.advance(epoch)?;
+        Arc::make_mut(&mut self.view).advance(epoch)?;
         self.archive.advance_to(epoch);
         Ok(())
     }
 
     /// Advance and record the spends once, retaining both their witnesses and the resulting state.
     fn stage(&self, nfs: &[Hash], slot: u64) -> Result<(Self, Vec<Routed>, Vec<Block>), String> {
-        let (mut view, mut archive) = (self.view.clone(), self.archive.clone());
-        let epoch = self.key.epoch(slot);
-        let mut blocks = closing(LADDER.levels, self.view.nullifiers.epoch(), epoch);
-        view.advance(epoch)?;
-        archive.advance_to(epoch);
+        let mut next = self.clone();
+        let mut blocks = closing(LADDER.levels, self.view.nullifiers.epoch(), self.key.epoch(slot));
+        next.advance(slot)?;
+        let view = Arc::make_mut(&mut next.view);
+        let archive = &mut next.archive;
         let (born, now) = (view.nullifiers.start(), view.nullifiers.epoch());
         // Every locally generated spend has the same birth and horizon.
         if !nfs.is_empty() {
@@ -1943,16 +1993,6 @@ impl Shielded {
             view.nullifiers.commit(&tx, &inserts).map_err(|e| format!("a nullifier's insertion: {e:?}"))?;
             out.push(Routed { inserts, tx });
         }
-        // Copy the note state only once all spends have succeeded.
-        let next = Self {
-            key: self.key,
-            inst: self.inst,
-            address: self.address,
-            tree: self.tree.clone(),
-            first: self.first.clone(),
-            view,
-            archive,
-        };
         Ok((next, out, blocks))
     }
 
@@ -1966,18 +2006,18 @@ impl Shielded {
         let (nfs, cms) = op.changes();
         let mut next = self.clone();
         next.advance(slot)?;
-        next.view.spend(&nfs, routed)?;
+        Arc::make_mut(&mut next.view).spend(&nfs, routed)?;
         for r in routed {
             next.archive.insert(&r.tx).map_err(|e| format!("a nullifier's insertion: {e:?}"))?;
         }
         let mut after = next.finish(&cms)?;
-        op.apply_pending(&mut after.view)?;
+        op.apply_pending(Arc::make_mut(&mut after.view))?;
         Ok(after)
     }
 
     fn finish(mut self, cms: &[Hash]) -> Result<Self, String> {
         self.add_notes(cms)?;
-        self.view.close();
+        Arc::make_mut(&mut self.view).close();
         Ok(self)
     }
 
@@ -1985,7 +2025,7 @@ impl Shielded {
         let (nfs, cms) = op.changes();
         let (next, routed, blocks) = self.stage(&nfs, slot)?;
         let mut after = next.finish(&cms)?;
-        op.apply_pending(&mut after.view)?;
+        op.apply_pending(Arc::make_mut(&mut after.view))?;
         Ok(Made { after, leg: ShieldedLeg { key: self.key, before: self.part(&blocks), op, routed }, moved })
     }
 
@@ -2348,6 +2388,46 @@ mod tests {
     }
 
     #[test]
+    fn note_snapshots_keep_their_openings_after_forks_and_failed_appends() {
+        // Even a long common prefix must split correctly, and a duplicate
+        // on either side of a split must leave the first index unchanged.
+        let cm = |i: u32| {
+            let mut h = [0x42; 32];
+            h[28..].copy_from_slice(&i.to_be_bytes());
+            h
+        };
+        let mut leaves: Vec<_> = (0..257).map(cm).collect();
+        leaves[30] = cm(2);
+        leaves[255] = cm(2);
+        let s = account().finish(&leaves).unwrap();
+        let before = (s.view.to_bytes(), s.commitment(), s.tree.root(), s.anchors().to_vec());
+        let opening = s.tree.opening(256).unwrap();
+        let sibling = s.clone();
+        assert!(Arc::ptr_eq(&s.view, &sibling.view));
+        let (NotePositions::Branch(left), NotePositions::Branch(right)) = (&s.first, &sibling.first) else { panic!("the bucket should split") };
+        assert!(Arc::ptr_eq(left, right));
+
+        let fork = sibling.finish(&[cm(257), cm(2)]).unwrap();
+        assert_eq!(fork.tree.opening_at(256, 257), Some(opening.clone()));
+        assert_eq!(fork.find(&cm(257)), Some(257));
+        assert!(s.clone().finish(&[cm(258), [0; 32]]).is_err());
+        let other = s.clone().finish(&[cm(259)]).unwrap();
+        assert_eq!(other.tree.opening_at(256, 257), Some(opening.clone()));
+        assert_eq!(other.find(&cm(259)), Some(257));
+        assert_ne!(fork.note_root(), other.note_root());
+        assert_eq!(s.tree.opening(256), Some(opening));
+        assert_eq!((s.view.to_bytes(), s.commitment(), s.tree.root(), s.anchors().to_vec()), before);
+        for branch in [&s, &fork, &other] {
+            for (at, key) in leaves.iter().enumerate() {
+                assert_eq!(branch.find(key), Some(if *key == cm(2) { 2 } else { at as u32 }));
+            }
+            assert!(branch.find(&cm(258)).is_none());
+        }
+        assert!(s.find(&cm(257)).is_none() && other.find(&cm(257)).is_none());
+        assert!(s.find(&cm(259)).is_none() && fork.find(&cm(259)).is_none());
+    }
+
+    #[test]
     fn note_index_keeps_the_first_position_through_replay_and_restore() {
         let before = account();
         let (a, b) = (note(NATIVE, 7, 1), note(NATIVE, 11, 2));
@@ -2384,7 +2464,7 @@ mod tests {
         part.spend(nfs, &routed).unwrap();
         let mut next = s.clone();
         next.advance(slot).unwrap();
-        next.view.spend(nfs, &routed).unwrap();
+        Arc::make_mut(&mut next.view).spend(nfs, &routed).unwrap();
         routed.iter().for_each(|r| drop(next.archive.insert(&r.tx).unwrap()));
         assert_eq!(part.nullifiers.commitment(), next.view.nullifiers.commitment(), "the leg's part ends where the account does");
         next
@@ -2425,8 +2505,8 @@ mod tests {
         let old: [Hash; 5] = [[0x11; 32], [0x12; 32], [0x13; 32], [0x14; 32], [0x15; 32]];
         for (i, (nfs, slot)) in [(&old[..2], 0), (&old[2..3], 3), (&old[3..4], 6), (&old[4..], 23)].into_iter().enumerate() {
             s = spent(&s, nfs, slot);
-            s.view.add([[0x60 + i as u8; 32]]).unwrap();
-            s.view.close();
+            Arc::make_mut(&mut s.view).add([[0x60 + i as u8; 32]]).unwrap();
+            Arc::make_mut(&mut s.view).close();
         }
         assert_eq!((s.view.nullifiers.start(), s.view.nullifiers.epoch(), s.anchors().len()), (0, 11, 5));
         let (state, record) = settled(&s, 1_000);
@@ -2520,8 +2600,8 @@ mod tests {
         for i in 0..=ANCHORS as u32 {
             let mut cm = [0x60; 32];
             cm[..4].copy_from_slice(&i.to_le_bytes());
-            s.view.add([cm]).unwrap();
-            s.view.close();
+            Arc::make_mut(&mut s.view).add([cm]).unwrap();
+            Arc::make_mut(&mut s.view).close();
             roots.push(s.view.notes.root());
         }
         assert_eq!(s.anchors(), &roots[1..]);
@@ -2640,8 +2720,8 @@ mod tests {
         for (i, slot) in [0u64, 1, 3, 6, 7, 23].into_iter().enumerate() {
             let nfs = [[0x20 + 2 * i as u8; 32], [0x21 + 2 * i as u8; 32]];
             s = spent(&s, &nfs, slot);
-            s.view.add([[0x60 + i as u8; 32]]).unwrap();
-            s.view.close();
+            Arc::make_mut(&mut s.view).add([[0x60 + i as u8; 32]]).unwrap();
+            Arc::make_mut(&mut s.view).close();
             epochs.resize(s.key.epoch(slot) as usize + 1, vec![]);
             epochs.last_mut().unwrap().extend(nfs);
             // Slots 0 and 1, and 6 and 7, are one epoch: the wallet asks for that one again.
@@ -2697,7 +2777,7 @@ mod tests {
         s3.advance(6).unwrap();
         assert_eq!((s3.view.nullifiers.epoch(), s3.view.nullifiers.footprint().active_values), (3, 0));
         assert!(s3.history(&[a], 6).unwrap_err().contains("a note spent before"));
-        let mut v = s3.view.clone();
+        let mut v = (*s3.view).clone();
         // another note's openings under this nullifier
         let (mut forged, _) = s3.history(&[[0x44; 32]], 6).unwrap();
         forged[0].tx.nk = a;
@@ -3081,8 +3161,8 @@ mod tests {
             let mut s = Shielded::new(account().key, inst, [5, 6, 7, 8], 0);
             for (i, slot) in [0, 3, 6, 23 + 40 * turn].into_iter().enumerate() {
                 s = spent(&s, &[[0x11 + i as u8; 32], [0x21 + i as u8; 32]], slot);
-                s.view.add([[0x60 + i as u8; 32]]).unwrap();
-                s.view.close();
+                Arc::make_mut(&mut s.view).add([[0x60 + i as u8; 32]]).unwrap();
+                Arc::make_mut(&mut s.view).close();
             }
             let (state, record) = settled(&s, 1_000);
             v[..8].copy_from_slice(VAULT_SEED);

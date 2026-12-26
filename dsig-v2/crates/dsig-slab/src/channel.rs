@@ -1134,11 +1134,7 @@ fn verify_ragged_grand_product_in<A: Algebra>(
 
     let kappa = n_ports.next_power_of_two().trailing_zeros() as usize;
     let mut sigma = t.challenge_exts(kappa);
-    let eq_sigma_init = eq_table(&sigma);
-    let mut claim = A::V::from(BinExt::ZERO);
-    for u in 0..n_ports {
-        claim = claim + outputs[u].clone() * eq_sigma_init[u];
-    }
+    let mut claim = A::V::weighted_sum(outputs.iter(), eq_table(&sigma).into_iter());
     let mut rho: Vec<BinExt> = Vec::with_capacity(n_max);
 
     for (layer_idx, layer) in proof.layers.iter().enumerate() {
@@ -1177,11 +1173,7 @@ fn verify_ragged_grand_product_in<A: Algebra>(
     }
 
     let leaves = a.recv(t, label, &proof.padded_leaf_evals);
-    let eq_sigma_final = eq_table(&sigma);
-    let mut interp = A::V::from(BinExt::ZERO);
-    for u in 0..n_ports {
-        interp = interp + leaves[u].clone() * eq_sigma_final[u];
-    }
+    let interp = A::V::weighted_sum(leaves.iter(), eq_table(&sigma).into_iter());
     if !a.zero(interp + claim) {
         return Err(ChannelError::Gkr);
     }

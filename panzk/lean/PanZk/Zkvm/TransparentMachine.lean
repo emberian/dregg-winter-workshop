@@ -125,7 +125,10 @@ def place (g : Gate) (st : LSt) : Nat × LSt :=
     if g' = g then some r else none
   match hit with
   | some r => (r, st)
-  | none => (st.next, { next := st.next + 1, out := st.out.push (st.next, g), memo := st.memo.insert g st.out.size })
+  | none =>
+    -- Read the old size before pushing, so the push can reuse the gate array.
+    let i := st.out.size
+    (st.next, { next := st.next + 1, out := st.out.push (st.next, g), memo := st.memo.insert g i })
 
 /-- A form as a gate. One that names four registers takes a gate for its sum first. -/
 def toGate (f : Form) (st : LSt) : Gate × LSt :=
@@ -207,7 +210,10 @@ structure Loads (F : ChallengeField) where
   at_ : Std.HashMap (Nat × Nat × List Nat) Nat := {}
 
 def Loads.add (ls : Loads F) (l : Load F) : Loads F :=
-  if ls.at_.contains l.key then ls else ⟨ls.loads.push l, ls.at_.insert l.key ls.loads.size⟩
+  let k := l.key
+  if ls.at_.contains k then ls else
+    let i := ls.loads.size
+    ⟨ls.loads.push l, ls.at_.insert k i⟩
 
 /-- The register `l` is loaded in. -/
 def Loads.find (ls : Loads F) (l : Load F) : Option Nat := do
@@ -254,7 +260,9 @@ def addTerm (ls : Loads F) (env : Array Form) (p : Form × LSt) (t : Nat × F.E)
     let (q, st) := mulForm f k p.2
     addForm p.1 q st
 
-def Low.value (w : Low) (uses : Array Nat) (p : Form × LSt) : Low :=
+-- Inlining lets the linear and product cases consume `w.st` as they build its
+-- replacement. Keeping the old `w` alive here would share the gate array and memo.
+@[inline] def Low.value (w : Low) (uses : Array Nat) (p : Form × LSt) : Low :=
   let (f, st) := settle (uses.getD w.env.size 0) p.1 p.2
   { w with env := w.env.push f, st }
 

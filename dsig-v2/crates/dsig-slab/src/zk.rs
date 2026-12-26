@@ -805,6 +805,19 @@ impl Drop for SecretWords {
     }
 }
 
+/// Fill the logical table once on the live stream, then hand its allocation to the
+/// first commitment. Large commitments and general-position retries can request
+/// the same words again. Only the fill replays its coins, so the live stream still
+/// draws fresh masks for every attempt. `fill` must be deterministic.
+pub(crate) fn replay_table<Err: core::fmt::Debug, F: Fn(&mut XofRng) -> Result<Vec<u64>, Err>>(
+    rng: &mut XofRng,
+    fill: F,
+) -> Result<impl Fn() -> Vec<u64> + use<Err, F>, Err> {
+    let before = rng.again();
+    let first = core::cell::Cell::new(Some(fill(rng)?));
+    Ok(move || first.take().unwrap_or_else(|| fill(&mut before.again()).expect("the same table was filled once")))
+}
+
 /// The hiding slab prover over the challenge field `E`: the masks, the claims, the claim batch and
 /// the opening are `E`'s.
 pub struct ZkSlabProver<E: ChallengeField = BinExt> {
@@ -876,7 +889,7 @@ impl ZkSlabProver {
         rng: &mut XofRng,
         t: &mut BinTranscript,
     ) -> Result<Self, ZkSlabError<core::convert::Infallible>> {
-        Self::commit_with_backend(layout, SecretWords(data), Some(refill), shapes, statement, profile, choice, rng, t, UniformBackend::Coset)
+        Self::commit_uniform_owned_at(layout, data, refill, shapes, statement, profile, choice, rng, t)
     }
 
     /// Experimental Quarter row commitment. Requires the pinned schedule and
@@ -917,6 +930,22 @@ impl<E: MulField> ZkSlabProver<E> {
         t: &mut BinTranscript,
     ) -> Result<Self, ZkSlabError<core::convert::Infallible>> {
         Self::commit_with_backend(layout, SecretWords::copied(data), None, shapes, statement, profile, choice, rng, t, UniformBackend::Coset)
+    }
+
+    /// [`ZkSlabProver::commit_uniform_owned`] with masks over the challenge field `E`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn commit_uniform_owned_at(
+        layout: Layout,
+        data: Vec<u64>,
+        refill: &dyn Fn() -> Vec<u64>,
+        shapes: &[Vec<Vec<usize>>],
+        statement: &[u8],
+        profile: BinZkProfile,
+        choice: &PlanChoice,
+        rng: &mut XofRng,
+        t: &mut BinTranscript,
+    ) -> Result<Self, ZkSlabError<core::convert::Infallible>> {
+        Self::commit_with_backend(layout, SecretWords(data), Some(refill), shapes, statement, profile, choice, rng, t, UniformBackend::Coset)
     }
 
     fn commit_with_backend(
@@ -1504,6 +1533,43 @@ crate::impl_hiding_proof!(
 mod tests {
     use super::*;
     use crate::hidden::{Recorder, Tx};
+
+    #[test]
+    fn owned_table_replays_only_the_fill_across_retries() {
+        let layout = Layout::new(&[("a", 10)]).unwrap();
+        let shapes = [vec![vec![2usize; 4]]];
+        let (profile, choice) = (BinZkProfile::Everyday80, PlanChoice::Table(Destination::Offchain));
+        let mut rng = XofRng::from_seed([0x69; 32]);
+        rng.next_u64();
+        let mut reference = rng.again();
+        let mut data = vec![0; layout.words()];
+        reference.fill_words(&mut data[..16]);
+        let filled = core::cell::Cell::new(core::ptr::null());
+        let table = replay_table(&mut rng, |r| {
+            let mut words = vec![0; layout.words()];
+            r.fill_words(&mut words[..16]);
+            filled.set(words.as_ptr());
+            Ok::<_, ()>(words)
+        }).unwrap();
+        let mut last = None;
+        for _ in 0..3 {
+            let mut a = BinTranscript::new(b"retry");
+            let mut b = a.clone();
+            let owned = ZkSlabProver::commit_uniform_owned(
+                layout.clone(), table(), &table, &shapes, b"s", profile, &choice, &mut rng, &mut a,
+            ).unwrap();
+            let borrowed = ZkSlabProver::commit_uniform(
+                layout.clone(), &data, &shapes, b"s", profile, &choice, &mut reference, &mut b,
+            ).unwrap();
+            assert_eq!(owned.data_words.as_ptr(), filled.get());
+            assert_eq!(&*owned.data_words, &data[..]);
+            assert_eq!(owned.commitment_root(), borrowed.commitment_root());
+            assert_eq!(owned.bank.values, borrowed.bank.values);
+            assert_eq!(rng.position(), reference.position());
+            assert_eq!(a.challenge_ext(), b.challenge_ext());
+            assert_ne!(last.replace(owned.commitment_root()), Some(owned.commitment_root()));
+        }
+    }
 
     /// The committed words in code order are the same from the logical table, the bank and the generator
     /// (the commitment) as from the committed table reordered in place (the opening), and word `c` is the

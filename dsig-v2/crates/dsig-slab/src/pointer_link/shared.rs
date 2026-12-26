@@ -151,12 +151,18 @@ pub(super) fn verify<E: ChallengeField, A: Algebra<E>>(
     let mut mixes = vec![E::ZERO; segs.len()];
     let mut point = Vec::with_capacity(n);
     let mut claim = A::V::from(E::ZERO);
+    let mut entering = Vec::new();
     for i in 0..=n {
         for ((s, &c), mix) in segs.iter().zip(&coins).zip(&mut mixes) {
             if n - s.free_vars() == i {
                 *mix = t.challenge_field();
-                claim = claim + s.target(c) * *mix;
+                entering.push((s.target(c), *mix));
             }
+        }
+        // Each segment's mix is drawn only at its first round. Batch only that round's arrivals.
+        if !entering.is_empty() {
+            claim = claim + A::V::weighted_sum(entering.iter().map(|(v, _)| v), entering.iter().map(|(_, w)| *w));
+            entering.clear();
         }
         if i == n {
             break;
@@ -171,9 +177,10 @@ pub(super) fn verify<E: ChallengeField, A: Algebra<E>>(
         claim = a.reduce_round(claim, &recv, 2, r).ok_or(PointerLinkError::ProofShape)?;
     }
     let recv = a.recv(t, LABEL_BATCH_FINAL, values);
-    for (((s, &c), mix), v) in segs.iter().zip(&coins).zip(mixes).zip(recv) {
+    let weights = segs.iter().zip(&coins).zip(mixes).map(|((s, &c), mix)| mix * s.weight_eval(c, &point[n - s.free_vars()..]));
+    claim = claim + A::V::weighted_sum(recv.iter(), weights);
+    for (s, v) in segs.iter().zip(recv) {
         let x = &point[n - s.free_vars()..];
-        claim = claim + v.clone() * (mix * s.weight_eval(c, x));
         claims.push((s.lift(layout, x), v));
     }
     if !a.zero(claim) {
