@@ -3,6 +3,7 @@
 // One key opens the wallet on every network of this site, so nothing takes it out of the browser but the panel below.
 import { For, Show, createResource, createSignal } from "solid-js";
 import type { Chain } from "../chain";
+import { recoveryStatement } from "../lib/venue";
 import { sol, some } from "../format";
 import type { Session } from "../session";
 import { Copy, CopyButton, Sheet, Facts, Field, Go, Panel, doing } from "../ui";
@@ -99,5 +100,21 @@ export function Keys(p: { chain: Chain; session: Session }) {
       </Panel>
       <IfItStops session={session} />
     </>}</Show>
+    <GuardianReview />
   </div>;
+}
+
+function GuardianReview() {
+  const [raw, setRaw] = createSignal(""), [statement, show] = createSignal<ReturnType<typeof recoveryStatement>>();
+  const inspect = doing(async () => { show(recoveryStatement(raw().trim())); });
+  return <details><summary>Inspect an anonymous guardian request</summary>
+    <p class="fine">Paste only the public WalletAuthority statement. Keep guardian keys, openings and recovery codes private. This local check reads the fields and rejects duplicate nullifiers. It cannot verify the proof or authorize recovery.</p>
+    <Field name="Public statement (hex)" area value={raw()} set={v => { show(undefined); inspect.clear(); setRaw(v); }} />
+    <Go of={inspect} name="Read statement" quiet disabled={!raw().trim()} />
+    <Show when={statement()}>{s => <Facts of={[
+      ["Charter", <Copy text={s().charterDigest} what="charter digest" />],
+      ["Guardian policy", <Copy text={s().guardianPolicyRoot} what="policy root" />],
+      ["Recovery attempt", String(s().attempt)], ["Distinct nullifiers", s().nullifiers.length],
+    ]} />}</Show>
+  </details>;
 }

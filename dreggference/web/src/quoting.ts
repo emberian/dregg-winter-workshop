@@ -209,7 +209,7 @@ export function boundedDealerLoss(bAtoms: bigint, legs: number): bigint {
 }
 
 /** Canonicalize non-negative weights so they sum identically to `targetSum` (`Q62`). */
-function normalizeToSum(weights: readonly bigint[], targetSum: bigint): bigint[] {
+function normalizeToSum(weights: readonly bigint[], targetSum: bigint, remainderIndex?: number): bigint[] {
   const n = weights.length;
   if (n === 0) return [];
   let total = 0n;
@@ -234,7 +234,8 @@ function normalizeToSum(weights: readonly bigint[], targetSum: bigint): bigint[]
       bestIdx = i;
     }
   }
-  out[bestIdx] = out[bestIdx]! + (targetSum - acc);
+  const index = remainderIndex ?? bestIdx;
+  out[index] = out[index]! + (targetSum - acc);
   return out;
 }
 
@@ -312,7 +313,8 @@ export function evalBSplineBasisQ62(
     basis = next;
   }
 
-  return normalizeToSum(basis.slice(0, kCount), Q62);
+  // Rust's normalize_to_q62 puts any remainder in coordinate zero.
+  return normalizeToSum(basis.slice(0, kCount), Q62, 0);
 }
 
 // --- Outcome states, the dealer's potential over them, and the hull of what they pay ---

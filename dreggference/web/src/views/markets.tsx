@@ -11,6 +11,7 @@ import type { HallOrder, HallResult, Markets as All } from "../../wallet-ext/src
 import { AgentIntentHook, Bar, Choice, TheoremChip, Facts, Field, Go, Lines, Panel, Rows, Sum, Turn, bad, doing, good } from "../ui";
 import { Ranges, priceOf, rootOf } from "./ranges";
 import { ClaimsView } from "./claims";
+import { MarketInstruments } from "./market_instruments";
 
 type Hall = All["hall"];
 
@@ -98,6 +99,10 @@ export function Markets(p: {
               book={x().books.find(b => b.address === address)!} />
           </Match>
         </Switch>
+        <Show when={kind === "claims" || kind === "book" || kind === "clmm" || kind === "hall"}>
+          <MarketInstruments chain={chain} all={x()}
+            claim={kind === "claims" ? address : undefined} refresh={() => void refetch()} />
+        </Show>
         {p.tools(x)}
         </div>
       </>}</Match>

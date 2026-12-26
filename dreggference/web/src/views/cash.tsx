@@ -5,6 +5,7 @@ import type { Chain } from "../chain";
 import { TOKEN, ago, base58, decimal, dial, money, plainly, size, sol, some, token, units } from "../format";
 import type { Session } from "../session";
 import type { Cleared } from "../../wallet-ext/src/node";
+import { InvoiceDrawer } from "./named_invoice";
 import { Unsaved } from "./keys";
 import { To, addressed } from "./names";
 import { ByPasskey, Locked } from "./passkey";
@@ -79,7 +80,10 @@ export function Cash(p: { chain: Chain; session: Session; kind: "notes" | "pool"
           <Match when={way() === "order"}><Trade chain={chain} session={session} hand={hand} is="order" /></Match>
           <Match when={way() === "add"}><Add session={session} /></Match>
           <Match when={way() === "send"}><Send session={session} hand={hand} /></Match>
-          <Match when={way() === "receive"}><Receive session={session} asset={proved() ? null : asset()} hand={hand} /></Match>
+          <Match when={way() === "receive"}>
+            <Receive session={session} asset={proved() ? null : asset()} hand={hand} />
+            <InvoiceDrawer session={session} chain={chain} />
+          </Match>
         </Switch>
       </Show>
     </section>

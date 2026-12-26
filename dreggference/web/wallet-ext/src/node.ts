@@ -91,6 +91,8 @@ export type Markets = {
   clmm: { address: string; reserves: { lamports: string; tokens: string }; sqrtPrice: string; liquidity: string; tick: number; ticks: { sqrtPrice: string; net: string }[]; ranges: PoolRange[] };
   books: { address: string; house: boolean; makers: string[]; slots: { maker: number; ask: boolean; price: string; qty: string; owed: string; seq: string }[] }[];
   claims: ClaimMarket[];
+  darkLadder?: DarkLadder;
+  polytopeCovers?: PolytopeCover[];
   hall: {
     address: string; stores: string[]; market: { goods: { asset: string; name: string }[]; level: string; levels: number; most: string; start: string; open: string; clear: string };
     batch: string; closes: string; quotes: HallOrder[]; waiting: (HallOrder & { deposit: string; batch: string; owner: string; house: boolean })[];
@@ -100,6 +102,33 @@ export type Markets = {
 /** The seats' keys for one batch, whose slot is `slot`, and what an order sealed with them pays by. `hall_bits` is what every order of the hall asks for. */
 export type SlotKeys = { lane_hex: string; anchor_hex: string; pair: number; columns: { member: number; key_hex: string; path_hex: string }[]; slot: number; hall_bits: number | null;
   sealers: { seed: string; roots: string[]; threshold: number }; prices: { byte: number; bit: number; margin: number } };
+/** Newer nodes include these views in /markets. The decimal strings can exceed 53 bits. */
+export type ScoringDealer = {
+  address: string; keyless: true; b: string; cash: string; subsidy: string; potential: string; inventory: string[];
+  kappaBps: string; kappaPrimeBps: string; stateCount: number; trades: string; feesCollected: string;
+  pricesQ62: string[]; rawSimplexQ62: string[]; hullAtoms: { world: string; weight: string }[];
+  hullMass: string | null; dutchBookFree: boolean;
+  nurbsDensity: { x: string; basisQ62: string[]; densityQ62: string }[];
+};
+export type LadderClear = {
+  cursorBefore: number; cursorAfter: number; netBaseOut: string; netQuoteIntoVault: string;
+  boundaryPrice: string; cost: string; discount: string; certValid: boolean;
+};
+export type DarkLadder = {
+  address: string; asset: string; lotSize: string; cursor: number; totalLots: number;
+  baseLots: string; quoteLamports: string; backed: boolean; boundaryPrice: string;
+  bins: { price: string; filledLots: string; openLots: string; totalLots: string }[];
+  lastClear: (LadderClear & { seq: string }) | null;
+};
+export type PolytopeCover = {
+  owner: string; escrow: string; markets: string[]; posted: string; separableCollateral: string;
+  savings: string; bandsSets: string | null; bands4Proven: boolean; certDigest: string;
+  // Settlement-aware nodes retain the original posted amount after release.
+  positionHex?: string; lockedLamports?: string; settled?: boolean; needsOpening?: boolean;
+  liabilityOwed?: string | null; excessCollateralRefund?: string | null; extraLamportsReturned?: string;
+};
+export type ClaimsSnapshot = { slot: string; claims: ClaimMarket[]; polytopeCovers: PolytopeCover[] };
+
 /** What each leg of a market of claims is paid, by the number it comes to (`solana_squared::partition_key::Basis`). */
 export type ClaimShape = { ranges: { cuts: string[] } } | { tranches: { attach: string[] } } | { loan: { unit: string; owed: string[] } } | { forecast: { cells: number; width: string; degree: number } }
   | { curve: { degree: number; knots: string[]; step: string } };
@@ -110,6 +139,7 @@ export type ClaimWatch = { from: string; every: string; count: number; until: st
 export type ClaimQuestion = ClaimWatch & { taken: number; given: { watch: ClaimWatch; taken: number; cuts: string[]; row: number } | null };
 /** A market whose claims add up to what a set of them costs. `of` is what its account in the ledger is under. */
 export type ClaimMarket = {
+  dealer?: ScoringDealer | null;
   /** `rule`: another question than the pool's price, whose number is not known before it is settled. */
   name: string; reads: "tokens_for_sol" | "lamports_for_token" | "rule"; sets: string; now: string | null; watch: ClaimQuestion; notes: number; outcome: { number: string | null; pays: string[] } | null;
   of: { address: string; shape: ClaimShape; legs: string[]; q: string; opens: string; deadline: string; epochSlots: string; rule: string; profile: string;
@@ -207,8 +237,10 @@ export class Node {
   quote(sell: boolean, amount: bigint): Promise<{ pays: string }> { return this.#ask("/quote", JSON.stringify(encode({ sell, amount })), LOOK); }
   /** `null` where the network has no such venues. */
   markets(): Promise<Markets | null> { return this.#ask("/markets"); }
+  claims(): Promise<ClaimsSnapshot | null> { return this.#ask("/claims"); }
+  chains(): Promise<{ followed_hex: string } | null> { return this.#ask("/chains"); }
   /** What an order would come to now, if nobody else came. */
-  marketQuote<T>(of: Record<string, unknown>): Promise<T> { return this.#ask("/markets/quote", JSON.stringify(of), LOOK); }
+  marketQuote<T>(of: Record<string, unknown>): Promise<T> { return this.#ask("/markets/quote", actionJson(of), LOOK); }
   /** What an order is sealed with for the batch that is being made. An error while a batch is with the committee. */
   slotKeys(): Promise<SlotKeys> { return this.#ask("/slot-keys"); }
   /** One more ticket of the epoch's slab. An error when they are all given out. */
