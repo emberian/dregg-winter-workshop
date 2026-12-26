@@ -550,6 +550,8 @@ struct Common {
     shown: Option<(u64, u64, Option<u64>)>,
     /// The keys of the committee that this node works on, in the roster's order.
     roster: Vec<[u8; 32]>,
+    /// Optional `QAx` epoch parameters and per-seat public keys for `> 27`-seat proof-metadata anchor seals.
+    qax: Option<crate::anchor::QAxEpochConfig>,
     genesis: DeskState,
     l1: Option<L1VaultSnapshot>,
     l1_slot: u64,
@@ -604,16 +606,25 @@ impl Common {
     }
 
     /// Active raw unmasked stake roster for `< 150 ms` Alpenglow `ANCHOR (41)` Witness `Seal`s
-    /// and smooth-weighted leader rotation.
+    /// (`<= 27` seats) and `QAx` proof-metadata seals (`> 27` seats), plus smooth-weighted leader rotation.
     fn anchor_roster(&self) -> crate::anchor::AnchorRoster {
-        if let Some(p) = &self.manifest.producers {
+        let base = if let Some(p) = &self.manifest.producers {
             let entries = p.list.iter().filter_map(|e| {
                 let pk = crate::config::decode_hex_exact::<32>("producer ed25519", &e.ed25519_pubkey_hex).ok()?;
                 Some((pk, e.stake))
             });
-            return crate::anchor::AnchorRoster::from_ed25519_stakes(entries);
+            crate::anchor::AnchorRoster::from_ed25519_stakes(entries)
+        } else {
+            crate::anchor::AnchorRoster::from_ed25519_stakes(self.roster.iter().map(|pk| (*pk, 1)))
+        };
+        match &self.qax {
+            Some(q) => base.with_qax_keys(&q.pubkeys),
+            None => base,
         }
-        crate::anchor::AnchorRoster::from_ed25519_stakes(self.roster.iter().map(|pk| (*pk, 1)))
+    }
+
+    fn qax_anchor_params(&self) -> Option<(dsig_agg::qax::Params, dsig_agg::qax::Kinds)> {
+        self.qax.as_ref().map(|q| (q.params, q.kinds))
     }
 
     /// Where a producer or the one sequencer takes messages, by a number that goes round.
@@ -1677,6 +1688,7 @@ impl NodeCore {
             shown: None,
             chain: manifest.producers.as_ref().map(|p| Chain::open(p, (handoff.instance, handoff.epoch), manifest.bin_profile(), cfg.wal_dir.join("blocks"))).transpose()?,
             roster,
+            qax: None,
             genesis,
             l1: None,
             l1_slot: 0,
@@ -2074,6 +2086,20 @@ impl NodeCore {
             v.extend(more);
         }
         v
+    }
+
+    /// Active raw unmasked stake roster (with `QAx` keys when configured for `> 27` seats).
+    pub fn anchor_roster(&self) -> crate::anchor::AnchorRoster {
+        self.common.anchor_roster()
+    }
+
+    /// Install the active epoch `QAx` anchor parameters/pubkeys (for `> 27`-seat automatic `WitnessSeal::QAx` switching)
+    /// and, on a committee seat, its local `QAx` one-time hash signer.
+    pub fn configure_qax_anchor(&mut self, cfg: crate::anchor::QAxEpochConfig, seat_signer: Option<crate::anchor::SeatQAxSigner>) {
+        self.common.qax = Some(cfg);
+        if let (Role::Committee(seat), Some(signer)) = (&mut self.of, seat_signer) {
+            seat.set_qax_signer(signer);
+        }
     }
 
     /// The chain of blocks, in a network of many producers.

@@ -4,6 +4,8 @@
 //! `SignsOnce` WAL-before-sign enforcement, self-proving `DoubleSeal` slash extraction, and the
 //! running unified-log `inputs_chain` bound into [`RootPublicFrame`].
 
+use std::collections::BTreeMap;
+
 use dsig_agg::qax::{self, CertStatement, CertificateProof, Kinds, Params, Roster as QAxRoster};
 use dsig_binfield::{BinTarget, Destination};
 use dsig_solana_wire::bridge_vault::{
@@ -71,25 +73,196 @@ pub fn batch_seal(instance: &[u8; 32], seq: u64, inputs: &[u8]) -> Result<Anchor
     })
 }
 
-/// A quorum's signatures of a batch's inputs, by the wire.
+/// Compact wire encoding of `(CertStatement, CertificateProof)` for `SealWire::QAx`.
+fn encode_qax_cert(stmt: &CertStatement, proof: &CertificateProof) -> Vec<u8> {
+    let sb = stmt.to_bytes();
+    let pb = proof.to_bytes();
+    let mut out = Vec::with_capacity(8 + 8 + sb.len() + pb.len());
+    out.extend_from_slice(b"SSQQAXC1");
+    out.extend_from_slice(&(sb.len() as u32).to_le_bytes());
+    out.extend_from_slice(&sb);
+    out.extend_from_slice(&(pb.len() as u32).to_le_bytes());
+    out.extend_from_slice(&pb);
+    out
+}
+
+fn decode_qax_cert(bytes: &[u8]) -> Option<(CertStatement, CertificateProof)> {
+    let mut rest = bytes.strip_prefix(b"SSQQAXC1")?;
+    let take = |rest: &mut &[u8], n: usize| -> Option<&[u8]> {
+        let (h, t) = rest.split_at_checked(n)?;
+        *rest = t;
+        Some(h)
+    };
+    let s_len = u32::from_le_bytes(take(&mut rest, 4)?.try_into().ok()?) as usize;
+    let stmt = CertStatement::from_bytes(take(&mut rest, s_len)?)?;
+    let p_len = u32::from_le_bytes(take(&mut rest, 4)?.try_into().ok()?) as usize;
+    let proof = CertificateProof::from_bytes(take(&mut rest, p_len)?, BinTarget::Common128)?;
+    rest.is_empty().then_some((stmt, proof))
+}
+
+/// A quorum's seal of a batch's inputs on the wire:
+/// - `Ed25519` (`N <= 27` seats): direct `SSQRTFY1` signatures verified against the roster and eligible for L1 `ANCHOR (41)`.
+/// - `QAx` (`N > 27` seats, `28..1,024+`): succinct post-quantum `QAx` [`CertificateProof`] bound to
+///   [`RootPublicFrame::roster_or_qax_root`], carried in batch metadata with zero L1 `ANCHOR (41)` signature bytes.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SealWire {
-    /// `(seat, key, signature)`, the seats ascending.
-    pub signers: Vec<(u16, String, String)>,
+#[serde(untagged)]
+pub enum SealWire {
+    QAx {
+        qax_cert_hex: String,
+        roster_or_qax_root_hex: String,
+        signed_stake: u64,
+        active_stake: u64,
+    },
+    Ed25519 {
+        /// `(seat, key, signature)`, the seats ascending.
+        signers: Vec<(u16, String, String)>,
+    },
 }
 
 impl SealWire {
     pub fn of(seal: &WitnessSeal) -> Option<Self> {
-        let WitnessSeal::Ed25519 { signers, .. } = seal else { return None };
-        Some(SealWire { signers: signers.iter().map(|(s, k, sig)| (*s, hex::encode(k), hex::encode(sig))).collect() })
+        match seal {
+            WitnessSeal::Ed25519 { signers, .. } => Some(SealWire::Ed25519 {
+                signers: signers.iter().map(|(s, k, sig)| (*s, hex::encode(k), hex::encode(sig))).collect(),
+            }),
+            WitnessSeal::QAx { stmt, proof, signed_stake, active_stake } => Some(SealWire::QAx {
+                qax_cert_hex: hex::encode(encode_qax_cert(stmt, proof)),
+                roster_or_qax_root_hex: hex::encode(stmt.roster),
+                signed_stake: *signed_stake,
+                active_stake: *active_stake,
+            }),
+        }
     }
 
-    /// That more than two thirds of `roster` signed `seal`.
+    pub fn is_qax(&self) -> bool {
+        matches!(self, SealWire::QAx { .. })
+    }
+
+    /// Return the L1 `ANCHOR (41)` Ed25519 signers iff this seal is eligible for L1 `ANCHOR (41)` (`<= 27` seats).
+    /// Returns `Ok(None)` for `SealWire::QAx` so `N > 27` rosters never submit unsigned L1 `ANCHOR (41)` transactions.
+    pub fn l1_anchor_signers(&self) -> Result<Option<Vec<(u16, [u8; 32], [u8; 64])>>, String> {
+        match self {
+            SealWire::QAx { .. } => Ok(None),
+            SealWire::Ed25519 { signers } => {
+                let decoded = signers
+                    .iter()
+                    .map(|(s, k, sig)| {
+                        Ok((
+                            *s,
+                            crate::config::decode_hex_exact("a seat's key", k)?,
+                            crate::config::decode_hex_exact("a seat's signature", sig)?,
+                        ))
+                    })
+                    .collect::<Result<Vec<_>, String>>()?;
+                Ok(Some(decoded))
+            }
+        }
+    }
+
+    /// Decode this wire seal into a typed [`WitnessSeal`].
+    pub fn to_witness_seal(&self, roster: &AnchorRoster) -> Result<WitnessSeal, String> {
+        match self {
+            SealWire::Ed25519 { signers } => {
+                let signers = signers
+                    .iter()
+                    .map(|(s, k, sig)| {
+                        Ok((
+                            *s,
+                            crate::config::decode_hex_exact("a seat's key", k)?,
+                            crate::config::decode_hex_exact("a seat's signature", sig)?,
+                        ))
+                    })
+                    .collect::<Result<Vec<_>, String>>()?;
+                let signed_stake = signers
+                    .iter()
+                    .filter_map(|s| roster.seats.get(usize::from(s.0)))
+                    .fold(0u64, |n, s| n.saturating_add(s.stake));
+                Ok(WitnessSeal::Ed25519 { signers, signed_stake, active_stake: roster.active_stake() })
+            }
+            SealWire::QAx { qax_cert_hex, roster_or_qax_root_hex, signed_stake, active_stake } => {
+                let pinned: [u8; 32] = crate::config::decode_hex_exact("roster_or_qax_root_hex", roster_or_qax_root_hex)?;
+                if pinned != roster.roster_or_qax_root() {
+                    return Err("QAx seal roster_or_qax_root does not match active roster".into());
+                }
+                let raw = hex::decode(qax_cert_hex.trim()).map_err(|e| format!("qax_cert_hex: {e}"))?;
+                let (stmt, proof) = decode_qax_cert(&raw).ok_or("malformed QAx certificate wire bytes")?;
+                if stmt.roster != pinned {
+                    return Err("QAx statement roster root disagrees with roster_or_qax_root_hex".into());
+                }
+                Ok(WitnessSeal::QAx {
+                    stmt,
+                    proof,
+                    signed_stake: *signed_stake,
+                    active_stake: *active_stake,
+                })
+            }
+        }
+    }
+
+    /// Verify that more than two thirds of `roster` signed `seal`, enforcing Option 1:
+    /// rosters with `> 27` seats (`roster.uses_qax()`) strictly require [`SealWire::QAx`].
     pub fn check(&self, seal: &AnchorSeal, roster: &AnchorRoster) -> Result<(), String> {
-        let signers = self.signers.iter().map(|(s, k, sig)| Ok((*s, crate::config::decode_hex_exact("a seat's key", k)?, crate::config::decode_hex_exact("a seat's signature", sig)?)));
-        let signers = signers.collect::<Result<Vec<_>, String>>()?;
-        let signed_stake = signers.iter().filter_map(|s| roster.seats.get(usize::from(s.0))).fold(0u64, |n, s| n.saturating_add(s.stake));
-        WitnessSeal::Ed25519 { signers, signed_stake, active_stake: roster.active_stake() }.verify(seal, roster).map_err(|e| e.to_string())
+        if roster.uses_qax() && !self.is_qax() {
+            return Err(format!(
+                "roster with {} seats (> {MAX_L1_ANCHOR_SEATS}) requires a QAx witness seal, not Ed25519",
+                roster.seats.len()
+            ));
+        }
+        self.to_witness_seal(roster)?.verify(seal, roster).map_err(|e| e.to_string())
+    }
+}
+
+/// Active epoch `QAx` parameters and per-seat public keys for `> 27`-seat proof-metadata anchor seals.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct QAxEpochConfig {
+    pub params: Params,
+    pub kinds: Kinds,
+    pub pubkeys: Vec<Vec<u8>>,
+}
+
+/// One committee seat's epoch `QAx` one-time hash signer (keypair + cached authentication tree).
+#[derive(Clone, Debug)]
+pub struct SeatQAxSigner {
+    pub keypair: qax::KeyPair,
+    pub pubkey: Vec<u8>,
+    pub tree: Vec<Vec<Vec<u8>>>,
+}
+
+impl SeatQAxSigner {
+    pub fn new(keypair: qax::KeyPair) -> Self {
+        let (pubkey, tree) = keypair.key_and_tree();
+        SeatQAxSigner { keypair, pubkey, tree }
+    }
+
+    /// Deterministically derive a seat's `QAx` epoch keypair from its 32-byte epoch master seed.
+    pub fn from_seed(params: Params, kinds: Kinds, seat: u32, master_seed: &[u8; 32]) -> Self {
+        let mut sk_in = [0u8; 36];
+        sk_in[..32].copy_from_slice(master_seed);
+        sk_in[32..36].copy_from_slice(&seat.to_le_bytes());
+        let sk_full = blake3::derive_key("solana-squared/qax-anchor-sk/v1", &sk_in);
+        let seed_full = blake3::derive_key("solana-squared/qax-anchor-seed/v1", &sk_in);
+        let kp = qax::KeyPair {
+            params,
+            kinds,
+            sk: sk_full[..params.n].to_vec(),
+            seed: seed_full[..params.n].to_vec(),
+        };
+        Self::new(kp)
+    }
+
+    /// Sign an `< 150 ms` `ANCHOR` micro-batch under `SignsOnce` (WAL-before-sign).
+    pub fn sign_once(
+        &self,
+        wal: &mut Wal,
+        replay: &mut ReplayState,
+        seat: u16,
+        seal: &AnchorSeal,
+    ) -> Result<AnchorVote, String> {
+        let leaf = self.keypair.params.leaf_of(seal.log_seq, u64::from(QAX_ANCHOR_KIND));
+        let root = &self.pubkey[self.keypair.params.n..];
+        let path = qax::KeyPair::path_of(&self.tree, leaf);
+        sign_anchor_qax_once(wal, replay, &self.keypair, root, &path, seat, seal, QAX_DEFAULT_GRIND_BOUND)?
+            .ok_or_else(|| format!("QAx grind exhausted for seat {seat} at log_seq {}", seal.log_seq))
     }
 }
 
@@ -272,6 +445,38 @@ impl AnchorRoster {
             })
             .collect();
         AnchorRoster { seats }
+    }
+
+    /// Construct a `QAx`-capable epoch roster from `(voter_ed25519, stake, qax_pubkey)` triples.
+    pub fn from_qax_stakes(entries: impl IntoIterator<Item = ([u8; 32], u64, Vec<u8>)>) -> Self {
+        let seats = entries
+            .into_iter()
+            .enumerate()
+            .map(|(i, (voter_ed25519, stake, qax_key))| AnchorSeat {
+                seat: i as u16,
+                stake,
+                voter_ed25519,
+                qax_key: Some(qax_key),
+            })
+            .collect();
+        AnchorRoster { seats }
+    }
+
+    /// Attach per-seat `QAx` epoch public keys to an existing roster when counts match.
+    pub fn with_qax_keys(mut self, pubkeys: &[Vec<u8>]) -> Self {
+        if self.seats.len() == pubkeys.len() {
+            for (seat, key) in self.seats.iter_mut().zip(pubkeys) {
+                seat.qax_key = Some(key.clone());
+            }
+        }
+        self
+    }
+
+    /// Option 1 regime switch: rosters with `<= 27` seats use L1 Ed25519 `ANCHOR (41)`;
+    /// rosters with `> 27` seats (`28..1,024+`) automatically switch to `WitnessSeal::QAx`
+    /// carried in batch metadata bound to `RootPublicFrame.roster_or_qax_root`.
+    pub fn uses_qax(&self) -> bool {
+        self.seats.len() > MAX_L1_ANCHOR_SEATS
     }
 
     pub fn active_stake(&self) -> u64 {
@@ -557,8 +762,12 @@ impl WitnessSeal {
         let raw_votes: Vec<(usize, Vec<u8>)> = votes
             .iter()
             .filter_map(|v| match v {
-                AnchorVote::QAx { seat, sig } => Some((*seat as usize, sig.clone())),
-                AnchorVote::Ed25519 { .. } => None,
+                AnchorVote::QAx { seat, sig }
+                    if roster.seats.get(usize::from(*seat)).is_some_and(|s| s.stake > 0) =>
+                {
+                    Some((*seat as usize, sig.clone()))
+                }
+                _ => None,
             })
             .collect();
         let payload = qax_anchor_payload(seal);
@@ -579,6 +788,35 @@ impl WitnessSeal {
             signed_stake,
             active_stake,
         })
+    }
+
+    /// Automatic Option 1 assembly: selects `WitnessSeal::QAx` whenever `roster.uses_qax()` (`N > 27`)
+    /// and `WitnessSeal::Ed25519` whenever `N <= 27`.
+    pub fn assemble_auto(
+        seal: &AnchorSeal,
+        roster: &AnchorRoster,
+        qax_params: Option<(Params, Kinds)>,
+        votes: &[AnchorVote],
+    ) -> Result<Self, AnchorError> {
+        if roster.uses_qax() {
+            let (params, kinds) = qax_params.ok_or(AnchorError::MissingQAxKey { seat: 0 })?;
+            Self::assemble_qax(seal, roster, params, kinds, votes)
+        } else {
+            Self::assemble_ed25519(seal, roster, votes)
+        }
+    }
+
+    pub fn is_qax(&self) -> bool {
+        matches!(self, WitnessSeal::QAx { .. })
+    }
+
+    /// L1 `ANCHOR (41)` Ed25519 signers iff eligible (`N <= 27`). Returns `None` for `WitnessSeal::QAx`
+    /// so `> 27`-seat rosters never emit unsigned L1 `ANCHOR (41)` transactions.
+    pub fn l1_anchor_signers(&self) -> Option<&[(u16, [u8; 32], [u8; 64])]> {
+        match self {
+            WitnessSeal::Ed25519 { signers, .. } => Some(signers.as_slice()),
+            WitnessSeal::QAx { .. } => None,
+        }
     }
 
     pub fn signed_stake(&self) -> u64 {
@@ -691,6 +929,160 @@ impl DoubleSealEvidence {
             second_msg,
             second_sig: *second.1,
         })
+    }
+}
+
+mod seal_msg_hex {
+    use dsig_solana_wire::bridge_vault::ANCHOR_SEAL_BYTES;
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    pub fn serialize<S: Serializer>(msg: &[u8; ANCHOR_SEAL_BYTES], s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_str(&hex::encode(msg))
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<[u8; ANCHOR_SEAL_BYTES], D::Error> {
+        let hex_str = String::deserialize(d)?;
+        let raw = hex::decode(&hex_str).map_err(serde::de::Error::custom)?;
+        raw.try_into()
+            .map_err(|_| serde::de::Error::custom("expected 112-byte SSQRTFY1 anchor seal message"))
+    }
+}
+
+/// Self-proving `DoubleQAxSeal` equivocation evidence for `QAx` one-time hash votes:
+/// two distinct `SSQRTFY1` [`AnchorSeal`]s at the same `(vault, log_seq)` with distinct
+/// `(inputs_root, zoda_da_root)` payloads, both validly verified under the same seat's
+/// pinned `QAx` epoch public key at leaf `params.leaf_of(log_seq, QAX_ANCHOR_KIND)`.
+/// Can never convict an honest validator running `SignsOnce` ([`sign_anchor_qax_once`]).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DoubleQAxSeal {
+    pub seat: u16,
+    pub voter_ed25519: [u8; 32],
+    pub qax_key: Vec<u8>,
+    pub roster_or_qax_root: [u8; 32],
+    #[serde(with = "seal_msg_hex")]
+    pub first_msg: [u8; ANCHOR_SEAL_BYTES],
+    pub first_sig: Vec<u8>,
+    #[serde(with = "seal_msg_hex")]
+    pub second_msg: [u8; ANCHOR_SEAL_BYTES],
+    pub second_sig: Vec<u8>,
+}
+
+impl DoubleQAxSeal {
+    /// Extract self-proving `DoubleQAxSeal` evidence from two conflicting `QAx` anchor votes by `seat`.
+    pub fn extract(
+        seat: u16,
+        roster: &AnchorRoster,
+        params: Params,
+        kinds: Kinds,
+        first: (&AnchorSeal, &[u8]),
+        second: (&AnchorSeal, &[u8]),
+    ) -> Option<Self> {
+        let first_msg = first.0.to_bytes();
+        let second_msg = second.0.to_bytes();
+        if !conflicts_double_seal(&first_msg, &second_msg) {
+            return None;
+        }
+        let p1 = qax_anchor_payload(first.0);
+        let p2 = qax_anchor_payload(second.0);
+        if p1 == p2 {
+            return None;
+        }
+        let entry = roster.seats.get(usize::from(seat)).filter(|s| s.seat == seat)?;
+        let qax_key = entry.qax_key.as_ref()?;
+        let m1 = qax::message(QAX_ANCHOR_KIND, first.0.log_seq, &p1);
+        let m2 = qax::message(QAX_ANCHOR_KIND, second.0.log_seq, &p2);
+        if !qax::verify(&params, &kinds, &m1, qax_key, first.1)
+            || !qax::verify(&params, &kinds, &m2, qax_key, second.1)
+        {
+            return None;
+        }
+        Some(DoubleQAxSeal {
+            seat,
+            voter_ed25519: entry.voter_ed25519,
+            qax_key: qax_key.clone(),
+            roster_or_qax_root: roster.roster_or_qax_root(),
+            first_msg,
+            first_sig: first.1.to_vec(),
+            second_msg,
+            second_sig: second.1.to_vec(),
+        })
+    }
+
+    /// Independently re-verify this self-proving `DoubleQAxSeal` against `roster` and `(params, kinds)`.
+    pub fn verify(&self, roster: &AnchorRoster, params: Params, kinds: Kinds) -> bool {
+        if self.roster_or_qax_root != roster.roster_or_qax_root() {
+            return false;
+        }
+        let Some(first_seal) = AnchorSeal::from_bytes(&self.first_msg) else {
+            return false;
+        };
+        let Some(second_seal) = AnchorSeal::from_bytes(&self.second_msg) else {
+            return false;
+        };
+        Self::extract(
+            self.seat,
+            roster,
+            params,
+            kinds,
+            (&first_seal, &self.first_sig),
+            (&second_seal, &self.second_sig),
+        )
+        .is_some_and(|ev| ev.voter_ed25519 == self.voter_ed25519 && ev.qax_key == self.qax_key)
+    }
+}
+
+/// Window bounds for [`SeenQAxAnchorSeals`] (self-contained across `QAx` watchtower instances).
+const QAX_SEALS_BEHIND: u64 = 1024;
+const QAX_SEALS_AHEAD: u64 = 64;
+const QAX_MOST_SEALS: usize = 1 << 16;
+
+/// Bounded watchtower tracker for `QAx` anchor votes, analogous to [`SeenAnchorSeals`]:
+/// remembers the first valid `QAx` vote per `(log_seq, seat)` and extracts [`DoubleQAxSeal`] on conflict.
+#[derive(Clone, Debug, Default)]
+pub struct SeenQAxAnchorSeals {
+    of: BTreeMap<(u64, u16), (AnchorSeal, Vec<u8>)>,
+}
+
+impl SeenQAxAnchorSeals {
+    #[allow(clippy::too_many_arguments)]
+    pub fn see(
+        &mut self,
+        next: u64,
+        roster: &AnchorRoster,
+        params: Params,
+        kinds: Kinds,
+        seat: u16,
+        seal: AnchorSeal,
+        sig: Vec<u8>,
+    ) -> Option<DoubleQAxSeal> {
+        let from = next.saturating_sub(QAX_SEALS_BEHIND);
+        if self.of.first_key_value().is_some_and(|e| e.0.0 < from) {
+            self.of = self.of.split_off(&(from, 0));
+        }
+        if !(from..=next.saturating_add(QAX_SEALS_AHEAD)).contains(&seal.log_seq) {
+            return None;
+        }
+        if let Some((was, by)) = self.of.get(&(seal.log_seq, seat)) {
+            return DoubleQAxSeal::extract(seat, roster, params, kinds, (was, by), (&seal, &sig));
+        }
+        let key = roster.seats.get(usize::from(seat)).filter(|s| s.seat == seat)?.qax_key.as_ref()?;
+        let msg = qax::message(QAX_ANCHOR_KIND, seal.log_seq, &qax_anchor_payload(&seal));
+        if !qax::verify(&params, &kinds, &msg, key, &sig) {
+            return None;
+        }
+        if self.of.len() >= QAX_MOST_SEALS {
+            self.of.pop_first();
+        }
+        self.of.insert((seal.log_seq, seat), (seal, sig));
+        None
+    }
+
+    pub fn len(&self) -> usize {
+        self.of.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.of.is_empty()
     }
 }
 
@@ -928,5 +1320,211 @@ mod tests {
         let frame = chain.into_root_public_frame(&[1; 32], &[2; 32], &[3; 32], 500, 1, &roster.roster_or_qax_root());
         assert_eq!(words4_to_bytes32(&frame.inputs_chain), chain.chain);
         assert_eq!(words4_to_bytes32(&frame.roster_or_qax_root), roster.roster_or_qax_root());
+    }
+
+    /// Build a deterministic `N`-seat unequal-stake `QAx` roster and per-seat signers.
+    fn unequal_qax_fixture(stakes: &[u64]) -> (Params, Kinds, AnchorRoster, Vec<SeatQAxSigner>) {
+        let params = Params { epoch_slots: 1024, height: 4, ..qax::tiny() };
+        let kinds = Kinds { zero_bit: 0 };
+        let mut signers = Vec::with_capacity(stakes.len());
+        let mut entries = Vec::with_capacity(stakes.len());
+        for (i, &stake) in stakes.iter().enumerate() {
+            let mut master = [0u8; 32];
+            master[..4].copy_from_slice(&(i as u32 + 1).to_le_bytes());
+            master[4..8].copy_from_slice(&(stakes.len() as u32).to_le_bytes());
+            let signer = SeatQAxSigner::from_seed(params, kinds, i as u32, &master);
+            let mut ed_pk = [0u8; 32];
+            ed_pk[..2].copy_from_slice(&(i as u16 + 1).to_le_bytes());
+            entries.push((ed_pk, stake, signer.pubkey.clone()));
+            signers.push(signer);
+        }
+        let roster = AnchorRoster::from_qax_stakes(entries);
+        (params, kinds, roster, signers)
+    }
+
+    /// Verify Option 1 automatic `N > 27` switch to `WitnessSeal::QAx` + `SealWire::QAx`,
+    /// strict `> 2/3` raw-stake threshold (rejecting `< 2/3` and exact `2/3`), zero L1 `ANCHOR (41)`
+    /// signers, `RootPublicFrame.roster_or_qax_root` binding, and `DoubleQAxSeal` extraction across
+    /// 64 unequal-stake seats (matching `PanZk.Zkvm.QAxAnchorQuorum.table64`).
+    #[test]
+    fn qax_auto_switch_and_double_qax_seal_64_unequal_stake_seats() {
+        // Boundary: 27 seats stays Ed25519; 28+ seats switches automatically to QAx.
+        let roster27 = AnchorRoster::from_ed25519_stakes((0..27u8).map(|i| ([i + 1; 32], 10)));
+        assert!(!roster27.uses_qax());
+        let roster28 = AnchorRoster::from_ed25519_stakes((0..28u8).map(|i| ([i + 1; 32], 10)));
+        assert!(roster28.uses_qax());
+
+        // 64 unequal-stake seats totaling exactly 3,000 (mirrors Lean `QAxAnchorQuorum.stake64`):
+        // 0..16 -> 100 (1600), 16..32 -> 50 (800), 32..48 -> 25 (400), 48..63 -> 12 (180), 63 -> 20.
+        let stakes: Vec<u64> = (0..64usize)
+            .map(|i| if i < 16 { 100 } else if i < 32 { 50 } else if i < 48 { 25 } else if i < 63 { 12 } else { 20 })
+            .collect();
+        assert_eq!(stakes.iter().sum::<u64>(), 3000);
+        let (params, kinds, roster, signers) = unequal_qax_fixture(&stakes);
+        assert!(roster.uses_qax());
+
+        let seal_a = AnchorSeal {
+            vault: [0x64; 32],
+            log_seq: 7,
+            inputs_root: [0x11; 32],
+            zoda_da_root: [0x22; 32],
+        };
+        let seal_b = AnchorSeal {
+            zoda_da_root: [0x33; 32],
+            ..seal_a
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut wals: Vec<(Wal, ReplayState)> = (0..26)
+            .map(|i| {
+                let (w, recs) = Wal::open(dir.path().join(format!("s64_{i}.wal"))).unwrap();
+                (w, ReplayState::from_records(&recs))
+            })
+            .collect();
+        let mut votes = Vec::with_capacity(25);
+        for i in 0..25usize {
+            let (wal, replay) = &mut wals[i];
+            let vote = signers[i].sign_once(wal, replay, i as u16, &seal_a).unwrap();
+            votes.push(vote);
+        }
+
+        // Honest SignsOnce WAL: idempotent replay succeeds, conflicting seal at same log_seq is refused.
+        let replay_v0 = signers[0].sign_once(&mut wals[0].0, &mut wals[0].1, 0, &seal_a).unwrap();
+        assert_eq!(replay_v0, votes[0]);
+        assert!(signers[0].sign_once(&mut wals[0].0, &mut wals[0].1, 0, &seal_b).unwrap_err().contains("SignsOnce"));
+
+        // Sub-2/3 (seats 0..23 -> 1,950 / 3,000) and exact 2/3 (seats 0..24 -> 2,000 / 3,000) MUST FAIL.
+        assert!(WitnessSeal::assemble_auto(&seal_a, &roster, Some((params, kinds)), &votes[..23]).is_err());
+        assert!(matches!(
+            WitnessSeal::assemble_auto(&seal_a, &roster, Some((params, kinds)), &votes[..24]),
+            Err(AnchorError::InsufficientStake { signed_stake: 2000, active_stake: 3000 })
+        ));
+
+        // Strictly > 2/3 (seats 0..25 -> 2,050 / 3,000): automatically switches to WitnessSeal::QAx.
+        let cert = WitnessSeal::assemble_auto(&seal_a, &roster, Some((params, kinds)), &votes[..25]).unwrap();
+        assert!(cert.is_qax());
+        assert!(cert.l1_anchor_signers().is_none(), "N > 27 QAx seals must never send L1 ANCHOR (41)");
+        assert_eq!((cert.signed_stake(), cert.active_stake()), (2050, 3000));
+        cert.verify(&seal_a, &roster).unwrap();
+
+        // SealWire::QAx JSON roundtrip + Option 1 check + tamper rejections.
+        let wire = SealWire::of(&cert).expect("SealWire::QAx");
+        assert!(wire.is_qax());
+        assert!(wire.l1_anchor_signers().unwrap().is_none());
+        let json = serde_json::to_string(&wire).unwrap();
+        let decoded: SealWire = serde_json::from_str(&json).unwrap();
+        assert_eq!(decoded, wire);
+        decoded.check(&seal_a, &roster).unwrap();
+        assert!(decoded.check(&seal_b, &roster).is_err());
+
+        // Ed25519 wire seal is rejected on N = 64 > 27 roster.
+        let bogus_ed = SealWire::Ed25519 { signers: vec![] };
+        assert!(bogus_ed.check(&seal_a, &roster).unwrap_err().contains("QAx"));
+
+        // Tampered roster_or_qax_root_hex is rejected.
+        let mut bad_root = wire.clone();
+        if let SealWire::QAx { roster_or_qax_root_hex, .. } = &mut bad_root {
+            *roster_or_qax_root_hex = hex::encode([0xffu8; 32]);
+        }
+        assert!(bad_root.check(&seal_a, &roster).is_err());
+
+        // Dishonest seat 25 bypasses WAL and signs both seal_a and seal_b -> DoubleQAxSeal extracted.
+        let leaf = params.leaf_of(seal_a.log_seq, u64::from(QAX_ANCHOR_KIND));
+        let root25 = &signers[25].pubkey[params.n..];
+        let path25 = qax::KeyPair::path_of(&signers[25].tree, leaf);
+        let sig_a = signers[25]
+            .keypair
+            .sign_with_path(root25, &path25, QAX_ANCHOR_KIND, seal_a.log_seq, &qax_anchor_payload(&seal_a), QAX_DEFAULT_GRIND_BOUND)
+            .unwrap();
+        let sig_b = signers[25]
+            .keypair
+            .sign_with_path(root25, &path25, QAX_ANCHOR_KIND, seal_b.log_seq, &qax_anchor_payload(&seal_b), QAX_DEFAULT_GRIND_BOUND)
+            .unwrap();
+        assert!(DoubleQAxSeal::extract(25, &roster, params, kinds, (&seal_a, &sig_a), (&seal_a, &sig_a)).is_none());
+        let ev = DoubleQAxSeal::extract(25, &roster, params, kinds, (&seal_a, &sig_a), (&seal_b, &sig_b)).unwrap();
+        assert_eq!(ev.seat, 25);
+        assert!(ev.verify(&roster, params, kinds));
+
+        let mut tracker = SeenQAxAnchorSeals::default();
+        assert!(tracker.see(seal_a.log_seq, &roster, params, kinds, 25, seal_a, sig_a.clone()).is_none());
+        assert!(tracker.see(seal_a.log_seq, &roster, params, kinds, 25, seal_a, sig_a).is_none());
+        let caught = tracker.see(seal_b.log_seq, &roster, params, kinds, 25, seal_b, sig_b).unwrap();
+        assert_eq!(caught, ev);
+    }
+
+    /// Verify Option 1 automatic `N > 27` switch, `> 2/3` vs `< 2/3` raw-stake threshold,
+    /// `SealWire::QAx` roundtrip + `RootPublicFrame.roster_or_qax_root` binding, and `DoubleQAxSeal`
+    /// extraction on a 256-seat unequal-stake roster.
+    #[test]
+    fn qax_auto_switch_and_double_qax_seal_256_unequal_stake_seats() {
+        // 256 unequal-stake seats:
+        // 0..32 -> 250 (8000), 32..96 -> 100 (6400), 96..176 -> 40 (3200), 176..256 -> 5 (400) => total = 18,000 (2/3 = 12,000).
+        let stakes: Vec<u64> = (0..256usize)
+            .map(|i| if i < 32 { 250 } else if i < 96 { 100 } else if i < 176 { 40 } else { 5 })
+            .collect();
+        assert_eq!(stakes.iter().sum::<u64>(), 18_000);
+        let (params, kinds, roster, signers) = unequal_qax_fixture(&stakes);
+        assert!(roster.uses_qax());
+
+        let seal_a = AnchorSeal {
+            vault: [0xaa; 32],
+            log_seq: 11,
+            inputs_root: [0x51; 32],
+            zoda_da_root: [0x52; 32],
+        };
+        let seal_b = AnchorSeal {
+            inputs_root: [0x53; 32],
+            ..seal_a
+        };
+
+        // Seats 0..72 hold 32*250 + 40*100 = 8,000 + 4,000 = 12,000 (exact 2/3 -> rejected);
+        // seats 0..73 hold 12,100 > 12,000 (strictly > 2/3 -> accepted across 73 seats > 27!).
+        let dir = tempfile::tempdir().unwrap();
+        let mut votes = Vec::with_capacity(73);
+        for i in 0..73usize {
+            let (mut wal, recs) = Wal::open(dir.path().join(format!("s256_{i}.wal"))).unwrap();
+            let mut replay = ReplayState::from_records(&recs);
+            votes.push(signers[i].sign_once(&mut wal, &mut replay, i as u16, &seal_a).unwrap());
+        }
+
+        // Sub-2/3 (71 seats = 11,900) and exact 2/3 (72 seats = 12,000) rejected.
+        assert!(WitnessSeal::assemble_auto(&seal_a, &roster, Some((params, kinds)), &votes[..71]).is_err());
+        assert!(matches!(
+            WitnessSeal::assemble_auto(&seal_a, &roster, Some((params, kinds)), &votes[..72]),
+            Err(AnchorError::InsufficientStake { signed_stake: 12_000, active_stake: 18_000 })
+        ));
+
+        // 73 unequal-stake seats (12,100 / 18,000 > 2/3) accepted via automatic WitnessSeal::QAx.
+        let cert = WitnessSeal::assemble_auto(&seal_a, &roster, Some((params, kinds)), &votes[..73]).unwrap();
+        assert!(cert.is_qax());
+        assert!(cert.l1_anchor_signers().is_none());
+        assert_eq!((cert.signed_stake(), cert.active_stake()), (12_100, 18_000));
+        cert.verify(&seal_a, &roster).unwrap();
+
+        let wire = SealWire::of(&cert).unwrap();
+        let decoded: SealWire = serde_json::from_str(&serde_json::to_string(&wire).unwrap()).unwrap();
+        decoded.check(&seal_a, &roster).unwrap();
+
+        // Bind into RootPublicFrame.roster_or_qax_root.
+        let mut chain = UnifiedInputsChain::genesis();
+        chain.append_anchor(&seal_a.inputs_root, &seal_a.zoda_da_root);
+        let frame = chain.into_root_public_frame(&[1; 32], &[2; 32], &[3; 32], 0, 0, &roster.roster_or_qax_root());
+        assert_eq!(words4_to_bytes32(&frame.roster_or_qax_root), roster.roster_or_qax_root());
+
+        // Dishonest seat 200 double-seals at log_seq 11 -> DoubleQAxSeal extracted & verified.
+        let leaf = params.leaf_of(seal_a.log_seq, u64::from(QAX_ANCHOR_KIND));
+        let root200 = &signers[200].pubkey[params.n..];
+        let path200 = qax::KeyPair::path_of(&signers[200].tree, leaf);
+        let sig_a = signers[200]
+            .keypair
+            .sign_with_path(root200, &path200, QAX_ANCHOR_KIND, seal_a.log_seq, &qax_anchor_payload(&seal_a), QAX_DEFAULT_GRIND_BOUND)
+            .unwrap();
+        let sig_b = signers[200]
+            .keypair
+            .sign_with_path(root200, &path200, QAX_ANCHOR_KIND, seal_b.log_seq, &qax_anchor_payload(&seal_b), QAX_DEFAULT_GRIND_BOUND)
+            .unwrap();
+        let ev = DoubleQAxSeal::extract(200, &roster, params, kinds, (&seal_a, &sig_a), (&seal_b, &sig_b)).unwrap();
+        assert_eq!(ev.seat, 200);
+        assert!(ev.verify(&roster, params, kinds));
     }
 }

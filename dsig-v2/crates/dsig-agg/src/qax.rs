@@ -28,7 +28,7 @@
 //! zero knowledge: the hints reveal each full vote's digest. The stake tally is the verifier's,
 //! over the public roster, not a statement inside the proof.
 
-use dsig_binfield::{BinTarget, BinTranscript, Destination};
+use dsig_binfield::{BIN_EXT_BYTES, BinExt, BinTarget, BinTranscript, Destination};
 use dsig_field::keccak::{RATE, State, hash_leaf, keccak_f, keccak_p12, keccak256};
 use dsig_keccak_gkr::{BatchCommitProof, Variant, prove_committed_with, verify_committed_with};
 
@@ -607,6 +607,99 @@ impl CertStatement {
         b
     }
 
+    /// Canonical binary wire encoding of [`CertStatement`].
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let p = &self.params;
+        let bit_bytes = self.bits.len().div_ceil(8);
+        let mut out = Vec::with_capacity(8 + 1 + 5 * 4 + 5 * 8 + 1 + 4 + self.payload.len() + 4 + bit_bytes + 32);
+        out.extend_from_slice(b"QAXSTMT1");
+        out.push(match p.hash {
+            Hash::Keccak256 => 0,
+            Hash::TurboShake256 => 1,
+        });
+        for x in [p.n as u32, p.log_w, p.v as u32, p.target as u32, p.height as u32] {
+            out.extend_from_slice(&x.to_le_bytes());
+        }
+        for x in [p.epoch_slots, p.keys_per_slot, self.kinds.zero_bit, self.slot] {
+            out.extend_from_slice(&x.to_le_bytes());
+        }
+        out.push(self.kind);
+        out.extend_from_slice(&(self.payload.len() as u32).to_le_bytes());
+        out.extend_from_slice(&self.payload);
+        out.extend_from_slice(&(self.bits.len() as u32).to_le_bytes());
+        let mut packed = vec![0u8; bit_bytes];
+        for (i, &b) in self.bits.iter().enumerate() {
+            if b {
+                packed[i / 8] |= 1u8 << (i % 8);
+            }
+        }
+        out.extend_from_slice(&packed);
+        out.extend_from_slice(&self.roster);
+        out.extend_from_slice(&self.num.to_le_bytes());
+        out.extend_from_slice(&self.den.to_le_bytes());
+        out
+    }
+
+    /// Decode [`CertStatement::to_bytes`], rejecting trailing bytes or non-zero padding bits.
+    pub fn from_bytes(bytes: &[u8]) -> Option<Self> {
+        let mut rest = bytes.strip_prefix(b"QAXSTMT1")?;
+        fn take<'a>(rest: &mut &'a [u8], n: usize) -> Option<&'a [u8]> {
+            let (head, tail) = rest.split_at_checked(n)?;
+            *rest = tail;
+            Some(head)
+        }
+        fn read_u32(rest: &mut &[u8]) -> Option<u32> {
+            Some(u32::from_le_bytes(take(rest, 4)?.try_into().unwrap()))
+        }
+        fn read_u64(rest: &mut &[u8]) -> Option<u64> {
+            Some(u64::from_le_bytes(take(rest, 8)?.try_into().unwrap()))
+        }
+        let hash = match take(&mut rest, 1)?[0] {
+            0 => Hash::Keccak256,
+            1 => Hash::TurboShake256,
+            _ => return None,
+        };
+        let n = read_u32(&mut rest)? as usize;
+        let log_w = read_u32(&mut rest)?;
+        let v = read_u32(&mut rest)? as usize;
+        let target = read_u32(&mut rest)? as usize;
+        let height = read_u32(&mut rest)? as usize;
+        let epoch_slots = read_u64(&mut rest)?;
+        let keys_per_slot = read_u64(&mut rest)?;
+        let zero_bit = read_u64(&mut rest)?;
+        let slot = read_u64(&mut rest)?;
+        let kind = take(&mut rest, 1)?[0];
+        let payload_len = read_u32(&mut rest)? as usize;
+        let payload = take(&mut rest, payload_len)?.to_vec();
+        let bit_len = read_u32(&mut rest)? as usize;
+        if bit_len > 65_536 {
+            return None;
+        }
+        let packed = take(&mut rest, bit_len.div_ceil(8))?;
+        let extra = bit_len % 8;
+        if extra != 0 && (packed[packed.len() - 1] >> extra) != 0 {
+            return None;
+        }
+        let bits = (0..bit_len).map(|i| (packed[i / 8] >> (i % 8)) & 1 == 1).collect();
+        let roster: [u8; 32] = take(&mut rest, 32)?.try_into().unwrap();
+        let num = read_u64(&mut rest)?;
+        let den = read_u64(&mut rest)?;
+        if !rest.is_empty() {
+            return None;
+        }
+        Some(CertStatement {
+            params: Params { hash, n, log_w, v, target, height, epoch_slots, keys_per_slot },
+            kinds: Kinds { zero_bit },
+            slot,
+            kind,
+            payload,
+            bits,
+            roster,
+            num,
+            den,
+        })
+    }
+
     /// The ranks of the included voters.
     pub fn signers(&self) -> Vec<usize> {
         self.bits.iter().enumerate().filter(|&(_, &b)| b).map(|(i, _)| i).collect()
@@ -718,6 +811,86 @@ impl CertificateProof {
         let gkr = self.batch.gkr_size_bytes();
         let hints = self.hints.iter().map(|h| h.map_or(0, |d| d.len())).sum();
         ProofBytes { hints, gkr, pcs: batch - gkr, wiring: self.wiring.byte_len() }
+    }
+
+    /// Canonical binary wire encoding of [`CertificateProof`] (hints, committed `Keccak-GKR` + `BinPcs` proof, and wiring sumcheck).
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let batch = self.batch.to_bytes();
+        let mut out = Vec::with_capacity(8 + 20 + self.hints.len() * 33 + batch.len() + self.wiring.byte_len());
+        let put = |out: &mut Vec<u8>, x: usize| out.extend_from_slice(&(x as u32).to_le_bytes());
+        out.extend_from_slice(b"QAXPRF1\0");
+        put(&mut out, self.hints.len());
+        for h in &self.hints {
+            match h {
+                None => out.push(0),
+                Some(d) => {
+                    out.push(1);
+                    out.extend_from_slice(d);
+                }
+            }
+        }
+        put(&mut out, batch.len());
+        out.extend_from_slice(&batch);
+        put(&mut out, self.wiring.hi_rounds.len());
+        put(&mut out, self.wiring.family_evals.len());
+        put(&mut out, self.wiring.lo_rounds.len());
+        let w = &self.wiring;
+        let elements = w
+            .hi_rounds
+            .iter()
+            .flatten()
+            .chain(&w.family_evals)
+            .chain(w.lo_rounds.iter().flatten())
+            .chain([&w.table_eval]);
+        elements.for_each(|e| out.extend_from_slice(&e.to_bytes()));
+        out
+    }
+
+    /// Decode [`CertificateProof::to_bytes`] at `target`'s digest width.
+    pub fn from_bytes(bytes: &[u8], target: BinTarget) -> Option<Self> {
+        let mut rest = bytes.strip_prefix(b"QAXPRF1\0")?;
+        fn take<'a>(rest: &mut &'a [u8], n: usize) -> Option<&'a [u8]> {
+            let (head, tail) = rest.split_at_checked(n)?;
+            *rest = tail;
+            Some(head)
+        }
+        fn count(rest: &mut &[u8]) -> Option<usize> {
+            Some(u32::from_le_bytes(take(rest, 4)?.try_into().unwrap()) as usize)
+        }
+        fn ext(rest: &mut &[u8]) -> Option<BinExt> {
+            Some(BinExt::from_bytes(take(rest, BIN_EXT_BYTES)?.try_into().unwrap()))
+        }
+        fn pairs(rest: &mut &[u8], n: usize) -> Option<Vec<[BinExt; 2]>> {
+            (0..n).map(|_| Some([ext(rest)?, ext(rest)?])).collect()
+        }
+        let n_hints = count(&mut rest)?;
+        if n_hints > 65_536 {
+            return None;
+        }
+        let mut hints = Vec::with_capacity(n_hints);
+        for _ in 0..n_hints {
+            match take(&mut rest, 1)?[0] {
+                0 => hints.push(None),
+                1 => hints.push(Some(take(&mut rest, 32)?.try_into().unwrap())),
+                _ => return None,
+            }
+        }
+        let batch_len = count(&mut rest)?;
+        let batch = BatchCommitProof::from_bytes(take(&mut rest, batch_len)?, target.digest_width())?;
+        let (hi, families, lo) = (count(&mut rest)?, count(&mut rest)?, count(&mut rest)?);
+        let elems = 2usize
+            .checked_mul(hi)?
+            .checked_add(families)?
+            .checked_add(2usize.checked_mul(lo)?)?
+            .checked_add(1)?;
+        if rest.len() != BIN_EXT_BYTES.checked_mul(elems)? {
+            return None;
+        }
+        let hi_rounds = pairs(&mut rest, hi)?;
+        let family_evals = (0..families).map(|_| ext(&mut rest)).collect::<Option<_>>()?;
+        let lo_rounds = pairs(&mut rest, lo)?;
+        let table_eval = ext(&mut rest)?;
+        Some(Self { hints, batch, wiring: WiringProof { hi_rounds, family_evals, lo_rounds, table_eval } })
     }
 }
 

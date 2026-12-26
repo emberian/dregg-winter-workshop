@@ -1365,11 +1365,22 @@ impl Sequencer {
         if from != PeerId::Committee(u32::from(vote.seat())) {
             return Err("a seal of another member".into());
         }
-        vote.verify(&s.of.seal, &roster, None).map_err(|e| e.to_string())?;
+        let uses_qax = roster.uses_qax();
+        if uses_qax != matches!(vote, AnchorVote::QAx { .. }) {
+            return Err(if uses_qax {
+                "roster with > 27 seats requires QAx anchor votes".into()
+            } else {
+                "roster with <= 27 seats uses Ed25519 anchor votes".into()
+            });
+        }
+        let qax_params = uses_qax
+            .then(|| c.qax_anchor_params().ok_or_else(|| "missing QAx parameters for > 27-seat roster".to_string()))
+            .transpose()?;
+        vote.verify(&s.of.seal, &roster, qax_params).map_err(|e| e.to_string())?;
         if s.votes.iter().all(|v| v.seat() != vote.seat()) {
             s.votes.push(vote);
         }
-        let Ok(cert) = WitnessSeal::assemble_ed25519(&s.of.seal, &roster, &s.votes) else { return Ok(vec![]) };
+        let Ok(cert) = WitnessSeal::assemble_auto(&s.of.seal, &roster, qax_params, &s.votes) else { return Ok(vec![]) };
         let seal = SealWire::of(&cert).ok_or("a seal of another kind")?;
         self.seals = (self.seals.0 + 1, c.now_ms.saturating_sub(s.since_ms));
         // From here on any member may open them. They are in no other sum, and under no other seal, also after a restart.

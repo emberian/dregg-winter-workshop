@@ -485,6 +485,7 @@ import PanZk.Zkvm.Samasika.CertifiedRule
 import PanZk.Zkvm.Samasika.EpochTables
 import PanZk.Zkvm.NodeLog
 import PanZk.Zkvm.NodeLogSigns
+import PanZk.Zkvm.QAxAnchorQuorum
 import PanZk.Zkvm.HonestCoresC
 import PanZk.Zkvm.HonestCoresCSound
 import PanZk.Zkvm.SolanaSquaredIdeal

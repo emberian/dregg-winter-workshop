@@ -26,7 +26,7 @@ use super::{
     keep, lane_of_hex, send, unhex, why,
 };
 use crate::again::After;
-use crate::anchor::{SealWire, sign_anchor_ed25519_once};
+use crate::anchor::{SealWire, SeatQAxSigner, sign_anchor_ed25519_once};
 use crate::book::{PublicPart, assemble};
 use crate::config::{RoleConfig, load_secret_32};
 use crate::durable::forget;
@@ -78,6 +78,8 @@ pub(super) struct Seat {
     /// Its keys of the tickets that are used once, and its share of the key that orders of the flow curve are encrypted to.
     tickets: Option<Keys>,
     flow: Option<FlowSeatSecret>,
+    /// Optional epoch `QAx` one-time hash signer used automatically whenever the active roster exceeds 27 seats.
+    qax: Option<SeatQAxSigner>,
     /// Votes it was asked for where there are many producers: another block may still come that everybody takes.
     calls: Vec<Call>,
     /// The number and the time of its last prevote there.
@@ -154,7 +156,7 @@ impl Seat {
         let closed = c.terms.is_some().then(|| Closed::open(&c.dir)).transpose()?;
         let mut seat = Seat {
             index, members: BTreeMap::new(), first_secret, closed, over: false, making: None, told_ms: 0, forgot: 0, key, said, unwritten: BTreeMap::new(), tickets_unwritten: BTreeMap::new(), sealed: BTreeMap::new(), locked: BTreeMap::new(),
-            shows: BTreeMap::new(), follows: Follower::default(), slots: vec![], tickets: None, flow: None, calls: vec![], voted: None, tip: None, asked_ms: 0, ballots: 0,
+            shows: BTreeMap::new(), follows: Follower::default(), slots: vec![], tickets: None, flow: None, qax: None, calls: vec![], voted: None, tip: None, asked_ms: 0, ballots: 0,
         };
         // The keys of the epoch it was in are made before it says anything. An epoch that it closed has no secret any more.
         let now = c.com.roster.epoch;
@@ -186,6 +188,12 @@ impl Seat {
                     return Err(format!("{}: not this member's share of the network's flow key", f.display()));
                 }
                 seat.flow = Some(of);
+            }
+            if let Some(q) = &c.qax {
+                let candidate = SeatQAxSigner::from_seed(q.params, q.kinds, index, &load_secret_32(&seat.first_secret)?);
+                if q.pubkeys.get(index as usize) == Some(&candidate.pubkey) {
+                    seat.qax = Some(candidate);
+                }
             }
         }
         let (said, slots) = (&seat.said, &mut seat.slots);
@@ -857,6 +865,10 @@ impl Seat {
         all
     }
 
+    pub(super) fn set_qax_signer(&mut self, signer: SeatQAxSigner) {
+        self.qax = Some(signer);
+    }
+
     /// Sign all that batch `seq` takes in, before anything of it is opened. It signs one such thing of a batch, whatever it is shown later and however often it starts, and only what it could open.
     fn seal_inputs(&mut self, c: &Common, wal: &mut Wal, from: PeerId, seq: u64, inputs: Vec<u8>) -> Result<Effects, String> {
         if from != PeerId::Sequencer || c.chain.is_some() {
@@ -876,7 +888,13 @@ impl Seat {
                 return Err(format!("ticket {} was used before", e.ticket_j));
             }
         }
-        let vote = sign_anchor_ed25519_once(wal, &mut self.said, &self.key, self.index as u16, &mine.seal)?;
+        let roster = c.anchor_roster();
+        let vote = if roster.uses_qax() {
+            let qax = self.qax.as_ref().ok_or("roster with > 27 seats requires a QAx seat signer")?;
+            qax.sign_once(wal, &mut self.said, self.index as u16, &mine.seal)?
+        } else {
+            sign_anchor_ed25519_once(wal, &mut self.said, &self.key, self.index as u16, &mine.seal)?
+        };
         keep(&mut self.sealed, seq, mine);
         Ok(vec![send(from, WireMsg::CastAnchorVote { seq, vote_wire_hex: hex::encode(vote.to_bytes()) })])
     }
