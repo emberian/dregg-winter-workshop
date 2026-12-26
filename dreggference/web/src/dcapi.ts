@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // A credential from the wallet of this device's system, by the browser's Digital Credentials API: an ISO/IEC 18013-5 mdoc or an SD-JWT, shown to nobody.
 //
-// The ephemeral P-256 HPKE reader key is generated and held strictly inside the dedicated wallet worker (`clerk-host.ts` via `dcapiBegin`).
+// The ephemeral P-256 reader key is generated and held strictly inside the dedicated wallet worker (`clerk-host.ts` via `dcapiBegin`).
 // Only the public reader key and session nonce cross into `Window` for `navigator.credentials.get` (`ask`). The raw encrypted `DigitalCredential`
-// response is passed directly into the worker (`dcapiPresent`), where `hpkeOpen`, CBOR/JWT parsing, witness proving, and buffer zeroization run
-// without ever exposing decrypted mDL PII to the main page's V8 heap.
+// response is passed directly into the worker (`dcapiPresent`), where HPKE/JWE decryption, CBOR/JWT parsing, witness proving, and buffer zeroization run
+// without exposing decrypted credentials to the main page.
 import {
   type Answer,
   type Asked,
@@ -39,7 +39,7 @@ export async function ask(s: PublicSession, w: Wanted, signal?: AbortSignal): Pr
   need(location.origin === s.origin, "The question is another page's.");
   const got = await navigator.credentials.get({ mediation: "required", digital: { requests: requests(s, w, has.protocols) }, ...(signal ? { signal } : {}) } as CredentialRequestOptions) as unknown as Answer | null;
   need(got, "The wallet gave nothing.");
-  return { protocol: got.protocol, data: typeof got.data === "string" ? JSON.parse(got.data) : got.data };
+  return { protocol: got.protocol, data: got.data };
 }
 
 /** The provers on this device (`session.credentials`). */
@@ -53,9 +53,8 @@ export type Provers = {
 };
 
 /** The whole way: generate the HPKE reader secret in the dedicated worker, ask the device's wallet via `Window` using only the public handover,
- *  and send the encrypted response straight into the worker for HPKE decryption, witness proving, and immediate zeroization. */
+ *  and send the encrypted response straight into the worker for HPKE or JWE decryption, witness proving, and immediate zeroization. */
 export async function present(kind: "trade" | "door", a: Asked, w: Wanted, provers: Provers, signal?: AbortSignal): Promise<Uint8Array> {
-  need(kind === "door" || (w.mdoc && !w.sdJwt), "A private trade asks for an mdoc.");
   const { id, session: pub } = await provers.dcapiBegin(sessionChallenge(a.profile, a.request), location.origin);
   let consumed = false;
   try {
