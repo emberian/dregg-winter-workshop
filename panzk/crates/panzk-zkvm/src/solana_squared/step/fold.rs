@@ -50,16 +50,22 @@ pub(super) const CLOSING_KEY: usize = 1;
 pub(super) const ORDERS_KEY: usize = 2;
 const FIRST_ROOM: usize = 3;
 
+/// Lean's `chainProg` consumes one lane per block and a final lane even on an empty list.
+/// `foldProg` calls it once for the keys and `kidM` three times per child (claims, deposits, exits).
+const CHAIN_LANES: usize = 1_024;
+const TERMINALS: usize = 1 + 3 * CHILDREN;
+const PAYLOAD_BLOCKS: usize = CHAIN_LANES - TERMINALS - SHAPES.len() - ROOMS.len();
+
 /// The room `name` of [`ROOMS`].
 pub fn room(name: &str) -> Option<Room> {
     L1_ROOMS.iter().find(|r| r.0 == name && ROOMS.contains(&name)).map(|r| r.1)
 }
 
-/// The counts that every fold's proof is padded to when it is to be a child. They hold a fold of any two children: of most regions two closings take the most,
-/// `[2, 35_044, 4_608, 7_214, 42, 51_622, 218_144, 2_628, 6, 1, 18]` lanes and 2,915,340 words (`the_room_holds_any_two_children`).
-/// A lane of the last region hashes one block of the children's claims, deposits, exits or keys. The table has `2^32` bits.
+/// The counts that every fold's proof is padded to when it is to be a child. `the_room_holds_any_two_children`
+/// measures the verifier lanes for each pair of shapes. The heap adds 40 words for the header and keys and four per payload block to the two child blocks.
+/// The last region has room for 1,012 payload blocks, five keys and seven terminal lanes. The table has `2^32` bits.
 pub fn fold_room() -> SemTileCounts {
-    SemTileCounts { activations: vec![2, 40_960, 5_120, 7_680, 48, 53_248, 229_376, 4_096, 6, 1, 1_024], arena_words: 3 << 20, hash_ops: 2_048 }
+    SemTileCounts { activations: vec![2, 40_960, 5_120, 7_680, 48, 53_248, 229_376, 4_096, 6, 1, CHAIN_LANES], arena_words: 3 << 20, hash_ops: 2_048 }
 }
 
 /// The counts of a root's proof, which is of one child and is no child itself: half as much of all that checks a child, so half the time and half the memory. They hold any child
@@ -153,11 +159,8 @@ pub struct Told {
     pub exits: Vec<Crossing>,
 }
 
-/// Blocks of claims, deposits, exits and keys that a fold has lanes for ([`fold_room`]).
-const LISTED: usize = 1_024;
-
 /// The part of a prefix needed to decide whether a further batch fits.
-/// The keys occupy one fixed set of blocks for the whole fold.
+/// Count payload only. Keys and terminal lanes are reserved once for the whole fold.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FoldPlan {
     inst: Root,
@@ -181,7 +184,7 @@ impl FoldPlan {
             blocks: self.blocks.checked_add(n.blocks)?,
             exits: self.exits.checked_add(n.exits)?,
         };
-        (both.blocks <= LISTED - FIRST_ROOM - ROOMS.len() && both.exits <= dsig_solana_wire::bridge_vault::MAX_EXITS).then_some(both)
+        (both.blocks <= PAYLOAD_BLOCKS && both.exits <= dsig_solana_wire::bridge_vault::MAX_EXITS).then_some(both)
     }
 }
 
@@ -733,7 +736,7 @@ mod tests {
         assert_eq!(exec.statement.args[4..], keys.digest());
     }
 
-    /// The room of folds holds a fold of any two children: batches of the two rooms in each order, folds and closings. So every proof of the tree has a proof above it, whatever is beside it.
+    /// Exercise the verifier regions for each pairing of child shapes within the list budget.
     #[test]
     fn the_room_holds_any_two_children() {
         let (book, keys, room) = (fold_book(), keys(), fold_room());
@@ -769,6 +772,86 @@ mod tests {
         }
     }
 
+    #[test]
+    fn fold_plan_reserves_each_terminal_and_checks_exit_count() {
+        // Fill the room exactly with one deposit plus claims, then exceed each independent bound.
+        let batch = Told { inst: INST, pre: A, post: A, acts: 1, claims: vec![B], deposits: vec![], exits: vec![] };
+        let mut prefix = Told { claims: vec![], deposits: vec![Crossing::value(L1, 1)], ..batch.clone() };
+        let mut plan = prefix.plan();
+        for _ in 0..1_012 - 3 {
+            plan = plan.then(&batch).unwrap();
+        }
+        prefix.claims.resize(1_012 - 4, B);
+        prefix.acts += prefix.claims.len() as u64;
+        assert_eq!(plan, prefix.then(&batch).unwrap().plan());
+        assert_eq!(plan.blocks, 1_012);
+        assert!(plan.then(&batch).is_none());
+        for blocks in 1_013..=1_019 {
+            let tail = Told { claims: vec![B; blocks - 1_011], ..batch.clone() };
+            assert!(prefix.then(&tail).is_none(), "{blocks} payload blocks");
+        }
+        let mut exits = Told { exits: vec![Crossing::value(L1, 1); dsig_solana_wire::bridge_vault::MAX_EXITS], ..batch.clone() };
+        let full = exits.plan();
+        assert!(full.then(&batch).is_some());
+        exits.exits.truncate(1);
+        assert!(full.then(&exits).is_none());
+        assert!(batch.plan().then(&Told { acts: u64::MAX, ..batch.clone() }).is_none());
+        assert!(batch.plan().then(&Told { inst: B, ..batch.clone() }).is_none());
+    }
+
+    /// Compare the planner with the actual emitted fold, including an execution one lane too large to prove.
+    #[test]
+    fn the_room_holds_any_two_children_up_to_the_payload_limit() {
+        let (book, keys, room) = (fold_book(), keys(), fold_room());
+        let (signers, mut at) = setup();
+        // Eight open batches of 126 blocks each: 16 deposits, 20 exits, 18 claims.
+        let mut prefix = None::<(Told, Child)>;
+        for i in 0..8 {
+            let mut b = Batch::new(INST, &at);
+            for j in 0..4 {
+                let n = 4 * i + j;
+                b.deposit(A, 16).unwrap();
+                b.deposit([100 + n, 0, 0, 0], 1).unwrap();
+                b.arrive([200 + n, 0, 0, 0], 1, ZERO, [5; 4]).unwrap();
+                b.send_back(A, 1, ZERO, [5; 4]).unwrap();
+                transact(&mut b, &signers, [73, n], &[(0, -5), (1, 1)], vec![Crossing::value(L1, 1); 4], 0, false);
+            }
+            for j in 0..3 {
+                transact(&mut b, &signers, [75, 3 * i + j], &[(0, -1), (1, 1)], vec![], 0, false);
+            }
+            let t = b.proving_tape().told().unwrap();
+            assert_eq!((t.deposits.len(), t.exits.len(), t.claims.len()), (16, 20, 18));
+            let (child, post) = b.prove_child("open", [70 + i as u8; 32]).unwrap();
+            at = post;
+            prefix = Some(match prefix {
+                None => (t, child),
+                Some((prev, left)) => (prev.then(&t).unwrap(), book.prove_child(&INST, &keys, &[&left, &child], [80 + i as u8; 32]).unwrap()),
+            });
+        }
+        let (prev, left) = prefix.unwrap();
+        assert_eq!(prev.plan().blocks, 1_008);
+        // A deposit and zero, one or two claims. The last child's empty lists still need their final lanes.
+        for (blocks, legs, fee) in [(1_011, vec![], 0), (1_012, vec![(0, -1)], 1), (1_013, vec![(0, -1), (1, 1)], 0)] {
+            let mut b = Batch::new(INST, &at);
+            b.deposit(A, 1).unwrap();
+            if !legs.is_empty() {
+                transact(&mut b, &signers, [74, blocks as u64], &legs, vec![], fee, false);
+            }
+            let tail = b.proving_tape().told().unwrap();
+            assert_eq!(prev.plan().blocks + tail.plan().blocks, blocks);
+            let (right, _) = b.prove_child("small", [90 + legs.len() as u8; 32]).unwrap();
+            let actual = SemTileCounts::of(&book.run(&INST, &keys, &[&left, &right]).unwrap());
+            println!("{blocks} payload blocks: {actual:?}");
+            assert_eq!(actual.activations.last().copied(), Some(blocks + 12));
+            assert_eq!(actual.fits(&room), blocks <= 1_012);
+            assert_eq!(prev.plan().then(&tail).is_some(), actual.fits(&room));
+            assert_eq!(prev.then(&tail).is_some(), actual.fits(&room));
+            let mut extra_lane = room.clone();
+            *extra_lane.activations.last_mut().unwrap() += 1;
+            assert!(actual.fits(&extra_lane));
+        }
+    }
+
     /// A child goes from who proves it to who folds it as bytes, and is read as what the reader knows that it has to say. Of two batches it is what two children of one each say, folded or proved
     /// as one. One that says another thing, or that is of another key, holds no more.
     #[test]
@@ -782,24 +865,6 @@ mod tests {
         assert!(next.told().unwrap().then(&both.told().unwrap()).is_none(), "the other way round they do not go on");
         both.push(next).unwrap();
         assert_eq!(both.told().unwrap(), told);
-        // Fill the room exactly with one deposit plus claims, then exceed each independent bound.
-        let batch = Told { inst: INST, pre: A, post: A, acts: 1, claims: vec![B], deposits: vec![], exits: vec![] };
-        let mut prefix = Told { claims: vec![], deposits: vec![Crossing::value(L1, 1)], ..batch.clone() };
-        let mut plan = prefix.plan();
-        for _ in 0..LISTED - FIRST_ROOM - ROOMS.len() - 3 {
-            plan = plan.then(&batch).unwrap();
-        }
-        prefix.claims.resize(LISTED - FIRST_ROOM - ROOMS.len() - 4, B);
-        prefix.acts += prefix.claims.len() as u64;
-        assert_eq!(plan, prefix.then(&batch).unwrap().plan());
-        assert!(plan.then(&batch).is_none());
-        let mut exits = Told { exits: vec![Crossing::value(L1, 1); dsig_solana_wire::bridge_vault::MAX_EXITS], ..batch.clone() };
-        let full = exits.plan();
-        assert!(full.then(&batch).is_some());
-        exits.exits.truncate(1);
-        assert!(full.then(&exits).is_none());
-        assert!(batch.plan().then(&Told { acts: u64::MAX, ..batch.clone() }).is_none());
-        assert!(batch.plan().then(&Told { inst: B, ..batch.clone() }).is_none());
         let made = both.prove_child("open", [9; 32]).unwrap();
         let bytes = made.to_bytes();
         let read = Child::read(&bytes, &keys, &told).unwrap();
