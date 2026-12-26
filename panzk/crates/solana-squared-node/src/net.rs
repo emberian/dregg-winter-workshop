@@ -2,7 +2,7 @@
 //! HTTP/JSON-RPC and WebSocket transport that drives a [`NodeCore`].
 //!
 //! The state machine runs on a thread of its own and takes events from one bounded queue, so no lock is held while a batch is
-//! checked. Prover attribution is committed on this thread. Messages go by one ordered queue a peer, L1 transactions and
+//! checked. Prover attribution is committed on this thread. Messages go by two ordered queues a peer ([`is_bulk`]), L1 transactions and
 //! observations by one L1 thread (so a snapshot is never older than the one before it), proofs by one prover thread. Proofs that others sent are
 //! checked by threads of their own ([`panzk_zkvm::checked`]), each once: what they are in waits for that, and votes and ticks do not. How much one address
 //! may have in line is counted at the front ([`crate::front`]) or, for a member outside, here at its socket.
@@ -80,7 +80,7 @@ const LEASE_POLL: Duration = Duration::from_millis(250);
 const CHECKERS: usize = 4;
 /// Events that wait for the state machine before senders wait.
 const CORE_QUEUE: usize = 1_024;
-/// Messages that wait for one peer. More are dropped, as a network would: the protocol's timers send again.
+/// Messages that wait in one queue of a peer. More are dropped, as a network would: the protocol's timers send again.
 const PEER_QUEUE: usize = 1_024;
 /// A message that waited so long for the ones before it is not sent. What it says is of a round that is over, and one to a peer that is away is lost sooner: whoever lacks something asks for it.
 const STALE: Duration = Duration::from_secs(10);
@@ -145,7 +145,11 @@ struct Effects {
 }
 
 /// A message to one peer or to several, which share it. The first that sends it writes it, and from then on only what was written is kept.
-struct Said(Mutex<Body>);
+struct Said {
+    /// [`is_bulk`].
+    bulk: bool,
+    body: Mutex<Body>,
+}
 
 enum Body {
     Msg(WireMsg),
@@ -154,12 +158,12 @@ enum Body {
 
 impl Said {
     fn new(msg: WireMsg) -> Arc<Self> {
-        Arc::new(Said(Mutex::new(Body::Msg(msg))))
+        Arc::new(Said { bulk: is_bulk(&msg), body: Mutex::new(Body::Msg(msg)) })
     }
 
     /// The body of `POST /peer`. Its signature is another for each peer, and is no part of it.
     fn body(&self, from: PeerId) -> Result<Bytes, String> {
-        let mut b = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let mut b = self.body.lock().unwrap_or_else(|e| e.into_inner());
         let written = match &*b {
             Body::Written(w) => return w.clone(),
             Body::Msg(msg) => serde_json::to_vec(&peers::Out { from, msg }).map(Bytes::from).map_err(|e| e.to_string()),
@@ -169,11 +173,34 @@ impl Said {
     }
 }
 
-/// What waits to be sent to a peer, each with when it was said, and how many did not fit.
+/// What waits to be sent to a peer, each with when it was said, and how many did not fit: what a round is made of, and what [`is_bulk`].
 #[derive(Clone)]
 struct Queue {
-    tx: mpsc::Sender<(Instant, Arc<Said>)>,
-    lost: Arc<AtomicU64>,
+    tx: [mpsc::Sender<(Instant, Arc<Said>)>; 2],
+    lost: Arc<[AtomicU64; 2]>,
+}
+
+impl Queue {
+    fn put(&self, at: Instant, msg: Arc<Said>) {
+        let of = usize::from(msg.bulk);
+        if self.tx[of].try_send((at, msg)).is_err() {
+            self.lost[of].fetch_add(1, Ordering::Relaxed);
+        }
+    }
+}
+
+/// What no round waits for and takes long: it is large, or its answer is, or a peer answers it when it has checked its proofs, or it is one of thousands, as the questions for tickets' keys
+/// are that a member answers when it has made them. It has a queue of its own, or a vote behind it would come when its round is over. A proposal is none, however large: a certificate that overtook what it is of would have its member ask for the chain.
+/// Nor is a request to open a batch, which would wait here for the batch before it to be settled.
+fn is_bulk(m: &WireMsg) -> bool {
+    use WireMsg::*;
+    matches!(
+        m,
+        CertifySettledBatch { .. } | PublishDaStrip { .. } | SampleDa { .. } | DaSampleReply { .. } | OpenedBatch { .. } | FetchOpened { .. } | GossipAction { .. }
+            | ChainBlocks { .. } | FetchChain { .. } | BatchBody { .. } | FetchBody { .. } | FetchWhole { .. } | StatePart { .. } | FetchStatePart { .. }
+            | Statements { .. } | FetchStatements { .. } | Handoffs { .. } | FetchHandoffs { .. } | AdmissionReply { .. } | FetchAdmission { .. }
+            | ProverJobAssigned { .. } | SubmitProverOutput { .. } | PollProverJob { .. } | FetchTicketColumn { .. } | TicketColumn { .. }
+    )
 }
 
 /// Where the members' nodes are, and who speaks for them.
@@ -238,11 +265,7 @@ impl Effects {
 
     fn queue(&self, to: PeerId, msg: Arc<Said>) {
         match self.outboxes.get(&to) {
-            Some(q) => {
-                if q.tx.try_send((Instant::now(), msg)).is_err() {
-                    q.lost.fetch_add(1, Ordering::Relaxed);
-                }
-            }
+            Some(q) => q.put(Instant::now(), msg),
             None => eprintln!("[{}] no address for {to:?}: a message to it is dropped", self.role.as_str()),
         }
     }
@@ -663,14 +686,14 @@ struct Opens {
 }
 
 impl Opens {
-    /// The queue of what is sent to `to`, until the node stops or the queue is dropped.
+    /// The queues of what is sent to `to`, until the node stops or they are dropped.
     fn outbox(&self, rt: &tokio::runtime::Handle, to: PeerId, way: Way) -> Queue {
-        let (tx, rx) = mpsc::channel(PEER_QUEUE);
-        let q = Queue { tx, lost: Arc::default() };
+        let ((round, rounds), (bulk, bulks)) = (mpsc::channel(PEER_QUEUE), mpsc::channel(PEER_QUEUE));
+        let q = Queue { tx: [round, bulk], lost: Arc::default() };
         let lost = q.lost.clone();
         let (out, mut stopping) = (Outbox { to, way, by: self.clone() }, self.stop.clone());
         rt.spawn(async move {
-            tokio::select! { () = set(&mut stopping) => {}, () = out.run(rx, &lost) => {} }
+            tokio::select! { () = set(&mut stopping) => {}, _ = async { tokio::join!(out.run(rounds, &lost[0]), out.run(bulks, &lost[1])) } => {} }
         });
         q
     }
@@ -683,8 +706,8 @@ struct Outbox {
 }
 
 impl Outbox {
-    /// Send a peer its messages in order, and take what it answers.
-    async fn run(self, mut rx: mpsc::Receiver<(Instant, Arc<Said>)>, lost: &AtomicU64) {
+    /// Send a peer the messages of one queue in order, and take what it answers.
+    async fn run(&self, mut rx: mpsc::Receiver<(Instant, Arc<Said>)>, lost: &AtomicU64) {
         let (mut stale, mut said, mut last) = (0u64, None::<Instant>, None::<(usize, String, Duration)>);
         while let Some((at, msg)) = rx.recv().await {
             let waited = at.elapsed();
@@ -2029,7 +2052,7 @@ struct MemberDoor {
 
 /// Open questions (`peers::is_open`) fit even with full-width numbers and the JSON envelope.
 const QUESTION: usize = 1024;
-/// A peer sends in order, with room for concurrent retries and catch-up.
+/// A peer sends from two queues, each in order, with room for the connections of one that began again.
 const PER_SEAT: usize = 4;
 
 impl MemberDoor {
@@ -2654,7 +2677,6 @@ mod tests {
         assert_eq!(keeper_cap_hex.as_deref(), Some("02"));
     }
 
-    /// What was said to a peer long ago is not sent before what is said now.
     #[test]
     fn a_message_to_several_peers_is_written_once_and_kept_once() {
         let msg = WireMsg::Handoffs { steps_hex: "ab".repeat(1 << 10) };
@@ -2662,47 +2684,98 @@ mod tests {
         let said = Said::new(msg);
         let bodies: Vec<Bytes> = (0..3).map(|_| said.body(PeerId::Sequencer).unwrap()).collect();
         assert!(bodies.iter().all(|b| *b == plain && b.as_ptr() == bodies[0].as_ptr()));
-        assert!(matches!(&*said.0.lock().unwrap(), Body::Written(Ok(_))), "the message is not kept beside its bytes");
+        assert!(matches!(&*said.body.lock().unwrap(), Body::Written(Ok(_))), "the message is not kept beside its bytes");
     }
 
-    #[test]
-    fn a_peer_that_was_behind_is_told_what_is_said_now() {
+    /// A peer that reads what comes and tells of it. It answers blocks of the chain when `lets` says so.
+    fn listens(rt: &tokio::runtime::Runtime, lets: std_mpsc::Receiver<()>) -> (Queue, std_mpsc::Receiver<String>, watch::Sender<bool>) {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}/peer", listener.local_addr().unwrap());
         let (got_tx, got) = std_mpsc::channel::<String>();
+        let lets = Arc::new(Mutex::new(lets));
         std::thread::spawn(move || {
             use std::io::{BufRead as _, Read as _, Write as _};
             for conn in listener.incoming() {
-                let mut r = std::io::BufReader::new(conn.unwrap());
-                let mut len = 0;
-                loop {
-                    let mut l = String::new();
-                    if r.read_line(&mut l).unwrap() == 0 || l == "\r\n" {
-                        break;
+                let (got_tx, lets) = (got_tx.clone(), lets.clone());
+                std::thread::spawn(move || {
+                    let mut r = std::io::BufReader::new(conn.unwrap());
+                    let mut len = 0;
+                    loop {
+                        let mut l = String::new();
+                        if r.read_line(&mut l).unwrap() == 0 || l == "\r\n" {
+                            break;
+                        }
+                        if let Some(n) = l.to_ascii_lowercase().strip_prefix("content-length:") {
+                            len = n.trim().parse().unwrap();
+                        }
                     }
-                    if let Some(n) = l.to_ascii_lowercase().strip_prefix("content-length:") {
-                        len = n.trim().parse().unwrap();
+                    let mut b = vec![0; len];
+                    r.read_exact(&mut b).unwrap();
+                    let said = String::from_utf8(b).unwrap();
+                    let waits = said.contains("chain_blocks");
+                    let _ = got_tx.send(said);
+                    if waits {
+                        let _ = lets.lock().unwrap().recv();
                     }
-                }
-                let mut b = vec![0; len];
-                r.read_exact(&mut b).unwrap();
-                r.get_mut().write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 9\r\nconnection: close\r\n\r\n{\"ok\":[]}").unwrap();
-                let _ = got_tx.send(String::from_utf8(b).unwrap());
+                    let _ = r.get_mut().write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 9\r\nconnection: close\r\n\r\n{\"ok\":[]}");
+                });
             }
         });
-        let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build().unwrap();
         let (core, _cmds) = mpsc::channel(1);
-        let (_stop, stop) = watch::channel(false);
+        let (stops, stop) = watch::channel(false);
         let opens = Opens { me: PeerId::Sequencer, vault: [0; 32], token: None, key: None, http: reqwest::Client::new(), core, stop };
-        let q = opens.outbox(rt.handle(), PeerId::Committee(0), Way { url, is: PeerId::Committee(0), own: false });
+        (opens.outbox(rt.handle(), PeerId::Committee(0), Way { url, is: PeerId::Committee(0), own: false }), got, stops)
+    }
+
+    fn one_worker() -> tokio::runtime::Runtime {
+        tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build().unwrap()
+    }
+
+    /// What was said to a peer long ago is not sent before what is said now.
+    #[test]
+    fn a_peer_that_was_behind_is_told_what_is_said_now() {
+        let (rt, (_lets, waits)) = (one_worker(), std_mpsc::channel());
+        let (q, got, _stops) = listens(&rt, waits);
         let long_ago = Instant::now().checked_sub(2 * STALE).unwrap();
         for i in 0..40 {
-            q.tx.blocking_send((long_ago, Said::new(WireMsg::FetchHandoffs { from: i }))).unwrap();
+            q.put(long_ago, Said::new(WireMsg::FetchHandoffs { from: i }));
         }
-        q.tx.blocking_send((Instant::now(), Said::new(WireMsg::FetchHandoffs { from: 40 }))).unwrap();
+        q.put(Instant::now(), Said::new(WireMsg::FetchHandoffs { from: 40 }));
         let first = got.recv_timeout(Duration::from_secs(20)).unwrap();
         assert!(first.contains("fetch_handoffs") && first.contains("40"), "{first}");
         assert!(got.recv_timeout(Duration::from_millis(300)).is_err());
+    }
+
+    /// Neither blocks of four megabytes that a peer does not answer nor thousands of questions hold up a vote, what is behind them waits its turn, and a certificate stays behind the proposal that it is of.
+    #[test]
+    fn votes_do_not_wait_for_what_is_large() {
+        let (rt, (lets, waits)) = (one_worker(), std_mpsc::channel());
+        let (q, got, _stops) = listens(&rt, waits);
+        let next = || got.recv_timeout(Duration::from_secs(20)).expect("a message");
+        let blocks = |begins| WireMsg::ChainBlocks { blocks_hex: vec!["ab".repeat(2 << 20)], locks_hex: vec![], begins };
+        q.put(Instant::now(), Said::new(blocks(false)));
+        q.put(Instant::now(), Said::new(blocks(true)));
+        assert!(next().contains("chain_blocks"));
+        // The peer has the first and is silent, and more is asked of it than there is room for.
+        for ticket in 0..2 * PEER_QUEUE as u32 {
+            q.put(Instant::now(), Said::new(WireMsg::FetchTicketColumn { slab: 0, ticket }));
+        }
+        let block_hex = "cd".repeat(1 << 20);
+        q.put(Instant::now(), Said::new(WireMsg::ProposeBlock { number: 7, round: 0, block_hex, body: None, polka_hex: None }));
+        q.put(Instant::now(), Said::new(WireMsg::PolkaReached { polka_cert_hex: "ef".into() }));
+        for i in 0..100 {
+            q.put(Instant::now(), Said::new(WireMsg::CastVote { vote_wire_hex: format!("{i:04x}") }));
+        }
+        assert!(next().contains("propose_block"));
+        assert!(next().contains("polka_reached"));
+        for i in 0..100 {
+            let vote = next();
+            assert!(vote.contains("cast_vote") && vote.contains(&format!("{i:04x}")), "{}", &vote[..vote.len().min(200)]);
+        }
+        assert!(got.try_recv().is_err(), "the second blocks went before the first were answered");
+        lets.send(()).unwrap();
+        assert!(next().contains("chain_blocks"));
+        assert_eq!(q.lost[0].load(Ordering::Relaxed), 0);
     }
 
     /// A node whose prover, or whoever makes its keys or its slots, is gone answers everything and does nothing. So a thread that panics ends the node, and whoever runs it starts it again.
