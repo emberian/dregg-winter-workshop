@@ -358,10 +358,7 @@ These are no assumptions that are meant to stay. Until a theorem gives them, who
 | `Dreggference.Evm.SysStmt.SysEnd.Rest` | for a frame whose selected path makes a message call; CallTree.published gives the output of a path that makes none |
 | `Dreggference.Evm.TxSig.RecoverAgrees` | proved as DsigReal.Secp256k1Recover.recoverAgrees in lean-real, not imported |
 | `Dreggference.Evm.TxTreeStmt.RootEnd.Rest` | for a frame whose selected path makes a message call, whose logs are its own and those of its children; CallTree.published gives the logs of a path that makes none |
-| `Dsig.Bls12381.EndoG1` | proved as DsigReal.Bls12381Group.endoG1 in lean-real, not imported here |
 | `Dsig.Crypto.UniformZkWholeProofHvzk.PadKernelReachesCoupling` | of the shipped claim coupling at the coins of an opening; shippedCoupling_of_eliminate takes the lifted kernel columns and their five pivots as premises, and the prover computes no rank of the coupling |
-| `Dsig.Curves.P256.GroupLaw` | proved as DsigReal.P256Group.groupLaw in lean-real, not imported here |
-| `Dsig.Curves.Secp256k1.GroupLaw` | proved as DsigReal.Secp256k1Group.groupLaw in lean-real, not imported here |
 | `PanZk.Zkvm.BlindSequencing.Recombines` | of the envelope that runs (blind_seq, ML-KEM wraps); Packed.envelope_recombines gives it for Shamir shares in the clear |
 | `PanZk.Zkvm.SlotEncryption.Reads` | of the cipher that runs (slot_encrypt); Packed.cipher_reads gives it for a body masked by a field element |
 | `PanZk.Zkvm.SlotEncryption.Recovers` | of the cipher that runs (slot_encrypt, module-LWE wraps of a Shamir sharing of the tape, correct within its noise bounds); Packed.cipher_recovers gives it for shares masked by exact field keys |

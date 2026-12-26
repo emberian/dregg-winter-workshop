@@ -1,7 +1,6 @@
 premise never established	Dsig.Automata.EncodingAwareNonExfil	run: what the output guard checks of the emitted bytes
 premise never established	Dsig.Automata.FinTransducer.WF	meant: a transducer's tables stay inside its state and alphabet counts
 premise never established	Dsig.Automata.Regex.Re.Respects	meant: the chosen alphabet map reads every letter set alike
-premise never established	Dsig.Bls12381.EndoG1	to prove: proved as DsigReal.Bls12381Group.endoG1 in lean-real, not imported here
 premise never established	Dsig.CallTree.Authorization.Authorized	trust [PROOF-EXTRACTION]: that the call tree's circuit has a witness (`proof`); its other fields are what the verifier decodes and checks
 premise never established	Dsig.CallTree.Authorization.viewColumns	run: the table columns the prover lays from the view
 premise never established	Dsig.Certs.RankedReasonsZk.WordAndRowSat	run: the AND-row constraint the circuit checks
@@ -82,8 +81,6 @@ premise never established	Dsig.Crypto.ZkBitPcs.Spans	run: blinding_spans decides
 premise never established	Dsig.Curves.Circuits.CurveCircuit.Sat	run: the circuit's rows and 320-bit sum rows on the trace
 premise never established	Dsig.Curves.Ed25519.Accepts	trust [PROOF-EXTRACTION]: the slab proof system, at the proof shown, gives a satisfying trace
 premise never established	Dsig.Curves.HashCircuit.Accepts	trust [PROOF-EXTRACTION]: the slab proof system, at the proof shown, gives a satisfying trace
-premise never established	Dsig.Curves.P256.GroupLaw	to prove: proved as DsigReal.P256Group.groupLaw in lean-real, not imported here
-premise never established	Dsig.Curves.Secp256k1.GroupLaw	to prove: proved as DsigReal.Secp256k1Group.groupLaw in lean-real, not imported here
 premise never established	Dsig.DarkCoord.DarkFbaSound.FeasibleRat	run: box bounds and volume balance of a fill vector, decidable
 premise never established	Dsig.DarkCoord.Fba.BatchSpec	run: what an accepted auction tape certifies (FbaBatchSound.lean:1348 gives it)
 premise never established	Dsig.DarkCoord.Fba.FbaStmt.Canon	run: the loader's canonical-statement and width checks
