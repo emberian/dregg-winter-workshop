@@ -2,12 +2,13 @@
 
 Solana² is a validity rollup on Solana, built so that rollups can settle inside rollups. [Ledgers inside ledgers](ledgers.md) says how that works and how to run one. A vault program on Solana holds the funds and one state root. Batches of actions run off Solana, and the vault takes the state after a batch on a proof that it checks, or on the signatures of a quorum, as the vault was opened.
 
-These pages are for people who run a part of a network, write programs against one, or want to know what is proved. To use the public Devnet network you need a browser: [solsqrd.dregg.pro](https://solsqrd.dregg.pro/). The same text is in the web app at `#/docs`.
+[Using Solana²](user-manual.md) is for whoever has money here or thinks about it. The other pages are for people who run a part of a network, write programs against one, or want to know what is proved. To use the public Devnet network you need a browser: [solsqrd.dregg.pro](https://solsqrd.dregg.pro/). The same text is in the web app at `#/docs`.
 
 ## Start here
 
 | You want to | Read |
 |---|---|
+| Use it: hold SOL, trade, earn, and leave, with little or a lot | [Using Solana² (for traders, whales and participants)](user-manual.md) |
 | Know what is proved and what you still trust | [Architecture and trust](architecture.md) |
 | Know who sees what | [Privacy, path by path](privacy.md) |
 | Run a whole network on one machine, for an hour or to stay | [A local network](localnet.md) |

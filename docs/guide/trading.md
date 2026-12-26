@@ -1,6 +1,6 @@
 # Trade from a program
 
-A committee's network can begin with four places to trade, and with [markets of claims](markets.md). All of them are for test tokens. `GET /network` says `"markets": true` where they are, and `GET /markets` shows them.
+A committee's network can begin with these places to trade, and with [markets of claims](markets.md). All of them are for test tokens. `GET /network` says `"markets": true` where they are, and `GET /markets` shows them.
 
 | Place | How an order is filled | Request |
 |---|---|---|
@@ -8,6 +8,7 @@ A committee's network can begin with four places to trade, and with [markets of 
 | The concentrated pool | Whole, at your least or better, or not at all | `order` at `/market` |
 | An order book | The same, against the offers of that one book | `order` at `/market` |
 | The hall | Together with every order of its batch, at one price a good | `basket` at `/market` |
+| The shielded pool | With the other private orders of its batch, at one price, out of a private note | [`/swap`](#a-private-order) |
 
 An order goes to the one place that it names. Nothing compares the places for you: ask `/markets/quote` at each.
 
@@ -48,7 +49,36 @@ A batch of the hall takes 256 orders that buy and 256 that sell. When its side i
 
 **Sell a bundle.** `{"act": "basket", "sell": true, "basket": [0, 2], "lots": 3, "signatures": [a, b, c], …}` offers three bundles of the first three goods. You have each good in an account of its own, whose number is the good's `asset` in `GET /markets`, and each account pays in by a transaction of its own: so there are three signatures. What is not sold comes back when you `collect`.
 
-**An order that nobody can read yet.** Where `/network` has `sealers`, an order of the hall can be sent encrypted to the committee: `submit_blind_order` at `/submit`, made with what `/slot-keys` says. It is opened with its batch of the ledger, so send it in the last slot of the hall's batch, when no order can follow it. `call` brings the ledger there. Everybody sees who sent one, and after the batch what it was. Whoever makes that batch can [leave it out and read it all the same](consensus.md#sealed-orders).
+**An order that nobody can read yet.** An order can be sent sealed in two ways. Where `/network` has `tickets`, use [an envelope under a ticket](#an-order-under-a-ticket): if its batch leaves it out, it stays sealed. Where `/network` has `sealers`, an order of the hall can be encrypted to the whole committee: `submit_blind_order` at `/submit`, made with what `/slot-keys` says. It is opened with its batch of the ledger, so send it in the last slot of the hall's batch, when no order can follow it. `call` brings the ledger there. Everybody sees who sent one, and after the batch what it was. Whoever makes that batch can [leave it out and read it all the same](consensus.md#sealed-orders).
+
+## A private order
+
+Where `/network` has `flow`, `POST /swap` takes an order that a private note pays for. The committee opens the sum of a batch's orders and never one of them. [Using Solana²](user-manual.md#what-a-private-order-is) says what happens to it step by step, and who sees what.
+
+| Field | |
+|---|---|
+| `venueId` | The shielded pool, 32 bytes in hex |
+| `until` | The last slot that the order is good in |
+| `spend` | The proof that spends your note into the escrow note (`Spend::to_bytes`) |
+| `flowCiphertext` | The order, encrypted to `flow.epochKey`: 16,968 bytes (`FlowOrderCiphertext`) |
+| `payout`, `change` | The sealed records by which the wallet finds its notes |
+| `keeperCap` | What settles the order (`KeeperFillCap`): its side, its lots, its limit and who is paid. **The sequencer reads it**, and refuses an order without it |
+
+* **The prices.** `flow` has `base`, `step` and `size`. Tick `t`, from 0 to 127, is `base + step * t` lamports for a grain of `size` units of the token, and a lot is 256 grains. The escrow holds what all the lots cost at your limit.
+* **The answer.** `{"waits": true}` until there is a second order. When the batch clears, `money` and `goods` are the two notes that you were paid, with `clearing_tick`, `price` and `size`. `{"waits": false, "met": false}` says that the sum was opened and no price served both sides: offer it anew. No order is in two sums, and its note is not spent.
+* **One limit.** The ciphertext can hold a step at each price. The capability has one side, one size and one limit, so that is what an order is.
+
+`solana-squared journey` sends two that cross and checks what they were paid. Its `build_flow_order` in `panzk/crates/solana-squared-node/src/journey.rs` makes each field. The request `submitFlowOrder` is the wallet's name for it in work that is not on `main` yet.
+
+## An order under a ticket
+
+Where `/network` has `tickets`, whatever you would post to `/submit` or as an `order`, a `quote` or a `basket` to `/market` can go in an envelope (`SealedGgEnvelope`) that nobody opens before more than two thirds of the committee have signed the inputs of its batch.
+
+1. `GET /ggm/ticket` gives a ticket that is used once, and each member's key of it.
+2. Check the digest of its `slab` against `tickets` in `/network`, and each key against its member's root (`verify_all_ticket_columns`).
+3. Seal the action's JSON as `/submit` takes it (`seal_single_use_ticket`). An act for `/market` is `{"kind": "market", "act": {"act": "order", …}}` there. Post `{"kind": "sealed_gg_envelope", "envelope_wire_hex": …}` to `/submit`.
+
+The answer comes when the batch is certified. An envelope that the batch left out is never opened, so take another ticket and send again. A private order goes to `/swap` and not into an envelope. On a network that settles by proof an envelope holds only what such a network takes without one.
 
 ## Limits
 

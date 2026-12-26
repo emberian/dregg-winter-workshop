@@ -8,6 +8,7 @@ const FILES = import.meta.glob<string>("../../../../docs/guide/*.md", { query: "
 const REPOSITORY = "https://github.com/emberian/dregg-winter-workshop/blob/main/";
 /** The pages in the order they are read, under what they are for. A file that is not named here is not shown. */
 const PARTS = [
+  ["Use it", ["user-manual"]],
   ["Protocol", ["README", "architecture", "privacy"]],
   ["Run a network", ["localnet", "operating", "consensus", "provers", "ledgers", "following", "monitoring"]],
   ["Build", ["solana-programs", "ethereum-orders", "replaceable-verifiers", "private-programs", "credentials", "trading", "markets", "http-api"]],
