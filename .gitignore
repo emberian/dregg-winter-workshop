@@ -1003,6 +1003,10 @@ dreggference/web/public/*.wasm
 /panzk/crates/panzk-zkvm/artifacts/gate_settle.wprg
 /panzk/crates/panzk-zkvm/artifacts/agent_mind/letters.slbc
 /panzk/crates/panzk-zkvm/artifacts/agent_mind/letters.slrn
+/panzk/crates/panzk-zkvm/artifacts/private_defi/flow_order_admit.kept
+/panzk/crates/panzk-zkvm/artifacts/private_defi/flow_order_admit.slbc
+/panzk/crates/panzk-zkvm/artifacts/private_defi/flow_self_settle.kept
+/panzk/crates/panzk-zkvm/artifacts/private_defi/flow_self_settle.slbc
 /panzk/crates/panzk-zkvm/artifacts/private_defi/flow_settle_16.kept
 /panzk/crates/panzk-zkvm/artifacts/private_defi/flow_settle_16.slbc
 /panzk/crates/panzk-zkvm/artifacts/private_defi/flow_settle_4.kept

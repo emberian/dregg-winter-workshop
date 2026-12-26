@@ -1,5 +1,7 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
 import PanZk.Pool.FlowKeeperSettle
+import PanZk.Pool.FlowSelfSettle
+import PanZk.Pool.FlowOrderAdmission
 import PanZk.Pool.SwapClearSlabEmit
 import PanZk.Zkvm.DispatchCircuit
 import PanZk.Zkvm.PartitionSplit
@@ -7,6 +9,8 @@ import PanZk.Zkvm.PartitionSplit
 /-! `private-defi-emit clear N OUT.slbc OUT.kept`: `PanZk.Pool.SwapClear.clearKey N`, and for each of its words the word of
 `clearCircuit N` it is (`u32`, little-endian).
 `private-defi-emit settle N OUT.slbc OUT.kept`: the same of `PanZk.Pool.FlowKeeperSettle.settleKey N` and `settleCircuit N`.
+`private-defi-emit self-settle OUT.slbc OUT.kept`: the same of `PanZk.Pool.FlowSelfSettle.selfKey` and `selfCircuit`.
+`private-defi-emit flow-order-admit OUT.slbc OUT.kept`: the same of `PanZk.Pool.FlowOrderAdmission.admitKey` and `admitCircuit`.
 `private-defi-emit dispatch DIR`: `PanZk.Zkvm.SolanaSquared.ShieldedDispatch.planCircuit` and `sumCircuit` of each of `planShapes` and `sumShapes`,
 `DIR/dispatch_plan_TxB_P.slbc` and `DIR/dispatch_sum_CxM.slbc`.
 `private-defi-emit split DIR`: `PanZk.Zkvm.SolanaSquared.PartitionMarket.Split.splitCircuit` of each of its `sizes`, `DIR/split_N.slbc`. -/
@@ -29,6 +33,14 @@ def main (args : List String) : IO UInt32 := do
     let some (key, kept) := PanZk.Pool.FlowKeeperSettle.settleKey n | throw (IO.userError "the settlement's linear words do not eliminate")
     IO.FS.writeBinFile words (kept.foldl Dsig.Compiler.SlabCircuit.pushU32LE ByteArray.empty)
     emit s!"flow-settle {n}" out key
+  | ["self-settle", out, words] =>
+    let some (key, kept) := PanZk.Pool.FlowSelfSettle.selfKey | throw (IO.userError "the self-settlement's linear words do not eliminate")
+    IO.FS.writeBinFile words (kept.foldl Dsig.Compiler.SlabCircuit.pushU32LE ByteArray.empty)
+    emit "flow-self-settle" out key
+  | ["flow-order-admit", out, words] =>
+    let some (key, kept) := PanZk.Pool.FlowOrderAdmission.admitKey | throw (IO.userError "the flow admission circuit's linear words do not eliminate")
+    IO.FS.writeBinFile words (kept.foldl Dsig.Compiler.SlabCircuit.pushU32LE ByteArray.empty)
+    emit "flow-order-admit" out key
   | ["dispatch", dir] =>
     for (s, p) in PanZk.Zkvm.SolanaSquared.ShieldedDispatch.planShapes do
       let name := s!"dispatch_plan_{s.T}x{s.B}_{p}"
@@ -41,4 +53,4 @@ def main (args : List String) : IO UInt32 := do
     for n in PanZk.Zkvm.SolanaSquared.PartitionMarket.Split.sizes do
       let _ ← emit s!"split {n}" s!"{dir}/split_{n}.slbc" (PanZk.Zkvm.SolanaSquared.PartitionMarket.Split.splitCircuit n)
     return 0
-  | _ => throw (IO.userError "usage: private-defi-emit clear N OUT KEPT | settle N OUT KEPT | dispatch DIR | split DIR")
+  | _ => throw (IO.userError "usage: private-defi-emit clear N OUT KEPT | settle N OUT KEPT | self-settle OUT KEPT | flow-order-admit OUT KEPT | dispatch DIR | split DIR")

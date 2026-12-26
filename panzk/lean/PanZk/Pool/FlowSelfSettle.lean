@@ -212,12 +212,60 @@ theorem deferred_order_zero_plaintext_observer_leak (m : Market) (c : Clear) {A 
     simp only [selfPublics, List.length_append, len o, len o']
   · simpa only [total, Nat.add_zero] using h.even
 
+/-! ## The circuit that is proved -/
+
+/-- Eliminate linear words of any `SlabCircuit`, keeping the index map back to its original words. -/
+def elimKey (c : SlabCircuit) : Option (SlabCircuit × Array Nat) :=
+  match Dsig.Compiler.SlabLinElim.elimCompact [] ⟨c, []⟩ with
+  | some (k, kept) => if k.calls.isEmpty then some (k.base, kept) else none
+  | none => none
+
+theorem elimKey_spec {c key : SlabCircuit} {kept : Array Nat} (h : elimKey c = some (key, kept)) :
+    Dsig.Compiler.SlabLinElim.elimCompact [] ⟨c, []⟩ = some (⟨key, []⟩, kept) := by
+  unfold elimKey at h
+  split at h
+  · next k ks e =>
+    split at h
+    · next hc =>
+      simp only [Option.some.injEq, Prod.mk.injEq] at h
+      obtain ⟨rfl, rfl⟩ := h
+      obtain ⟨base, calls⟩ := k
+      obtain rfl : calls = [] := by simpa using hc
+      exact e
+    · exact absurd h (by simp)
+  · exact absurd h (by simp)
+
+/-- `selfCircuit` without the words that are linear in others, and for each of its words the word of `selfCircuit` it is. -/
+def selfKey : Option (SlabCircuit × Array Nat) := elimKey selfCircuit
+
+theorem selfKey_spec {key : SlabCircuit} {kept : Array Nat} (h : selfKey = some (key, kept)) :
+    Dsig.Compiler.SlabLinElim.elimCompact [] ⟨selfCircuit, []⟩ = some (⟨key, []⟩, kept) :=
+  elimKey_spec h
+
+theorem selfKey_sound {key : SlabCircuit} {kept : Array Nat} (h : selfKey = some (key, kept)) {pubIo : List Word} {w : Nat → Word}
+    (sat : key.Sat pubIo w) : ∃ v, selfCircuit.Sat pubIo v :=
+  ⟨_, (Dsig.Compiler.SlabLinElim.elimCompact_sound (selfKey_spec h) pubIo w ⟨sat, by simp⟩).1⟩
+
+/-- A trace of `selfCircuit`, read at the kept words, satisfies the key: what the prover does. -/
+theorem selfKey_complete {key : SlabCircuit} {kept : Array Nat} (h : selfKey = some (key, kept)) {pubIo : List Word}
+    {w : Nat → Word} (sat : selfCircuit.Sat pubIo w) : key.Sat pubIo fun k => w (kept.getD k 0) :=
+  (Dsig.Compiler.SlabLinElim.elimCompact_complete (selfKey_spec h) pubIo w ⟨sat, by simp⟩).1
+
+/-- **An accepted key's trace settles that escrow at that clearing.** -/
+theorem selfKey_settles {key : SlabCircuit} {kept : Array Nat} (h : selfKey = some (key, kept)) {m : Market} {c : Clear}
+    {s : Slot} (hm : m.Shaped) (hs : Slot.Shaped s) {w : Nat → Word}
+    (sat : key.Sat (selfPublics m c s) w) : SelfOk m c s :=
+  let ⟨_, v⟩ := selfKey_sound h sat
+  selfCircuit_sound hm hs v
+
 end PanZk.Pool.FlowSelfSettle
 
 #assert_std_axioms
   PanZk.Pool.FlowSelfSettle.clearing_invariant
   PanZk.Pool.FlowSelfSettle.Hybrid.crossed
   PanZk.Pool.FlowSelfSettle.selfCircuit_sound
+  PanZk.Pool.FlowSelfSettle.selfKey_settles
+  PanZk.Pool.FlowSelfSettle.selfKey_complete
   PanZk.Pool.FlowSelfSettle.self_settle_payout_eq_keeper_payout
   PanZk.Pool.FlowSelfSettle.self_settle_nullifier_prevents_double_claim
   PanZk.Pool.FlowSelfSettle.deferred_order_zero_plaintext_observer_leak

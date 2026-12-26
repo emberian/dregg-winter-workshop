@@ -354,6 +354,7 @@ import PanZk.Pool.SwapClearBest
 import PanZk.Pool.FlowCurve
 import PanZk.Pool.FlowKeeperSettle
 import PanZk.Pool.FlowSelfSettle
+import PanZk.Pool.FlowOrderAdmission
 import PanZk.Pool.FlowOrderCombine
 import PanZk.Pool.NoteLedger
 import PanZk.Pool.Pool5ConsolidateSlabEmit
