@@ -96,6 +96,7 @@ panzk-zkvm = { workspace = true, features = ["deterministic-testing"] }
 blst = "0.3.16"
 
 [features]
+slot-receipts = ["panzk-zkvm/lean-native"]
 default = ["litesvm-backend"]
 litesvm-backend = [
     "dep:litesvm",

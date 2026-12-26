@@ -44,6 +44,11 @@ pub struct Args {
     /// Process the inbox once. Return failure if any file was refused.
     #[arg(long)]
     pub once: bool,
+    /// Require Solana account proofs under a Standard128 receipt stream.
+    /// Without this, use the operator's finalized Solana RPC.
+    #[cfg(feature = "slot-receipts")]
+    #[arg(long)]
+    pub slot_receipts: Option<PathBuf>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -144,6 +149,7 @@ struct Solver {
     evm: Evm,
     route: Route,
     wprg: Vec<u8>,
+    openings: Option<PathBuf>,
 }
 
 fn io(e: std::io::Error) -> String { e.to_string() }
@@ -179,7 +185,29 @@ impl Solver {
         if dsig_solana_wire::prover::encode_vk_payload(&wprg, &[], &[]).1 != cfg.vk_digest {
             return Err("unrecognized records circuit".into());
         }
-        Ok(Self { cfg, payer, l1, node, evm, route, wprg })
+        Ok(Self { cfg, payer, l1, node, evm, route, wprg, openings: None })
+    }
+
+    /// A record is immutable and a deposit key is unique to one order.
+    /// An old inclusion of either suffices only for that order. The current
+    /// finalized account must agree, including the exact balance.
+    fn included(&self, seen: &Seen, address: Word, account: &crate::l1::L1Account, batch: Option<&Opening>) -> Result<(), String> {
+        let Some(dir) = &self.openings else { return Ok(()) };
+        let path = dir.join(format!("{}.acctproof", hex::encode(address)));
+        if fs::metadata(&path).map_err(io)?.len() > 32 << 20 { return Err("oversized account proof".into()); }
+        let proof = panzk_zkvm::solana_slot::account_proof::AccountInfoProof::from_bytes(&fs::read(path).map_err(io)?)?;
+        let anchor = seen.solana.get(&self.route.genesis).and_then(|s| s.iter().find(|a| a.slot == proof.slot))
+            .ok_or("waiting for verified slot receipt")?;
+        if batch.is_some_and(|b| b.seq != anchor.slot || b.bank_hash != anchor.bank_hash) {
+            return Err("gate batch and account proof name different banks".into());
+        }
+        let a = proof.verify(anchor)?;
+        if a.pubkey != address || a.owner != account.owner || a.executable || account.executable
+            || a.lamports != account.lamports || a.data != account.data
+        {
+            return Err("account proof does not match the order".into());
+        }
+        Ok(())
     }
 
     fn path(&self, id: &Word, step: &str) -> PathBuf {
@@ -194,9 +222,9 @@ impl Solver {
         fs::File::open(&self.cfg.state).and_then(|d| d.sync_all()).map_err(io)
     }
 
-    fn submit(&self, action: MempoolAction) -> Result<u64, String> {
+    fn submit(&self, action: MempoolAction) -> Result<Value, String> {
         let body = serde_json::to_value(action).map_err(|e| e.to_string())?;
-        num(&self.node.ask("/submit", Some(&body))?, "seq")
+        self.node.ask("/submit", Some(&body))
     }
 
     fn fill(&self, seen: &Seen, plan: Plan, note: PaidNote, record: ShieldedRecordWire, opening: Option<Box<Opening>>) -> Result<String, String> {
@@ -266,23 +294,28 @@ impl Solver {
             self.l1.send(&[ix], &[&self.payer], 1_000_000)?;
             return Ok(format!("filled {} at {at}", hex::encode(id)));
         };
+        self.included(seen, at.to_bytes(), &a, opening.as_deref())?;
         let outcome = plan.record(&self.route.program, &a.owner, &a.data).map_err(|e| format!("record: {e:?}"))?;
         if outcome.payer != validator.payer || outcome.payee != c.payee {
             return Err("order expired or filled by a competitor".into());
         }
-        if !self.path(&id, "land").exists() {
+        // LandNote returns a preconfirmation. Only the published note
+        // and matching discovery material complete this step.
+        let cm = hex::encode(n.commitment());
+        let state = self.node.ask("/state", None)?;
+        let of = &state["of"];
+        if !of["leaves"].as_array().is_some_and(|l| l.iter().any(|s| s == &cm)) {
             let fee = plan.invoice.amount - note.amount;
-            let cm = hex::encode(n.commitment());
-            let state = self.node.ask("/state", None)?;
-            let exists = state["of"]["leaves"].as_array().is_some_and(|l| l.iter().any(|s| s == &cm));
-            if !exists {
-                let seq = self.submit(MempoolAction::LandNote {
-                    salt: shield_salt(&[n], 0), memo: plan.memo, note, fee, record: Some(record),
-                })?;
-                self.save(&id, "land", json!({"seq":seq, "commitment":cm}))?;
-            } else {
-                self.save(&id, "land", json!({"commitment":cm}))?;
-            }
+            let v = self.submit(MempoolAction::LandNote {
+                salt: shield_salt(&[n], 0), memo: plan.memo, note, fee, record: Some(record),
+            })?;
+            return Ok(format!("waiting for note in batch {}", num(&v, "seq")?));
+        }
+        if !of["records"].as_array().is_some_and(|l| l.iter().any(|v| {
+            v["commitment"] == cm && v["ciphertext"] == record.ciphertext_hex
+                && v["body"] == record.body_hex && v["sealed"].is_null()
+        })) {
+            return Err("note lacks its discovery record".into());
         }
         let Some(b) = opening else { return Ok("note landed, waiting for record path".into()) };
         let settle = escrow::settle(&plan.terms().map_err(|e| format!("{e:?}"))?, &self.route.program, &c.genesis, &at.to_bytes(), &outcome);
@@ -303,10 +336,32 @@ impl Solver {
             if !evm.marked(gate, "anchored(bytes32)", batch.anchor)? {
                 return Ok("waiting for anchor authority".into());
             }
-            let proof = batch.prove(&self.route.program, &c.genesis, &self.wprg, c.vk_digest)?;
-            let preview = evm.preview(verifier, proof.preview())?;
-            let (stage, admit) = proof.transactions(&preview)?;
-            evm.send(verifier, &stage, 0, GAS_LIMIT)?;
+            // A fresh proof has fresh randomness. Keep the packet to
+            // reuse the paid marker on restart between the two calls.
+            let key = H.keccak256_slices(&[
+                b"DRGXC/STAGED/v1", &word(c.chain_id), &gate, &verifier, &c.vk_digest,
+                &batch.root, &batch.anchor, &batch.bank_hash, &word(batch.seq),
+            ]);
+            let cache = self.path(&key, "calls");
+            let (stage, admit) = if cache.exists() {
+                let [a, b]: [String; 2] = read(&cache)?;
+                (hex::decode(a).map_err(|e| e.to_string())?, hex::decode(b).map_err(|e| e.to_string())?)
+            } else {
+                let proof = batch.prove(&self.route.program, &c.genesis, &self.wprg, c.vk_digest)?;
+                let preview = evm.preview(verifier, proof.preview())?;
+                let (stage, admit) = proof.transactions(&preview)?;
+                self.save(&key, "calls", json!([hex::encode(&stage), hex::encode(&admit)]))?;
+                (stage, admit)
+            };
+            // KeccakSlab.Sound.Crank.marker: key, statement, digest and
+            // the PCS selector, 64 state words and offset.
+            let marker = H.keccak256_slices(&[
+                stage.get(4..68).ok_or("truncated stage")?, stage.get(100..132).ok_or("missing digest")?,
+                admit.get(164..164 + 4 + 65 * 32).ok_or("truncated packet")?,
+            ]);
+            if evm.latest(verifier, marker)? != word(1) {
+                evm.send(verifier, &stage, 0, GAS_LIMIT)?;
+            }
             evm.send(gate, &admit, 0, GAS_LIMIT)?;
         }
         let leaf = H.keccak256(&witness.settle[escrow::FUND_CALL..]);
@@ -343,19 +398,27 @@ impl Solver {
         let slot = H.keccak256_slices(&[&addr(c.payee), &id]);
         let terms = [addr(c.token), addr(recipient), word(amount)];
         let expected = H.keccak256(terms.as_flattened());
-        self.save(&id, "quote", json!({"deposit":address.to_string(), "order":hex::encode(id), "slot":hex::encode(slot)}))?;
+        if self.path(&id, "delivered").exists() {
+            return Ok(format!("delivered {}", hex::encode(id)));
+        }
         let receipt = self.evm.proven(seen, c.delivery, slot)?;
-        let balance = self.l1.rpc.finalized_accounts(&[address])?.remove(0)
-            .filter(|a| a.owner == [0; 32] && a.data.is_empty()).map_or(0, |a| a.lamports);
+        let account = self.l1.rpc.finalized_accounts(&[address])?.remove(0)
+            .filter(|a| a.owner == [0; 32] && !a.executable && a.data.is_empty());
+        if let Some(a) = &account { self.included(seen, address.to_bytes(), a, None)?; }
+        let balance = account.map_or(0, |a| a.lamports);
         if receipt == expected {
-            if balance > 0 {
-                let ix = solana_system_interface::instruction::transfer(&address, &self.payer.pubkey(), balance);
+            if balance >= lamports {
+                let ix = solana_system_interface::instruction::transfer(&address, &self.payer.pubkey(), lamports);
                 self.l1.send(&[ix], &[&self.payer, &deposit], 30_000)?;
             }
+            self.save(&id, "delivered", json!({"order":hex::encode(id), "slot":hex::encode(slot)}))?;
             return Ok(format!("delivered {}", hex::encode(id)));
         }
         if receipt != word(0) {
             return Err("different delivery under this order".into());
+        }
+        if !self.path(&id, "quote").exists() {
+            self.save(&id, "quote", json!({"deposit":address.to_string(), "order":hex::encode(id), "slot":hex::encode(slot)}))?;
         }
         if balance < lamports {
             return Ok(format!("waiting for {lamports} lamports at {address}"));
@@ -372,7 +435,41 @@ impl Solver {
         let seq = if journal.exists() {
             read::<u64>(&journal)?
         } else {
-            let seq = self.submit(action)?;
+            // The certified desk reply contains the amount, not a batch
+            // number. Save the lower bound *before* submission. A lost
+            // reply is recoverable without making another withdrawal.
+            let cursor = self.path(&id, "search");
+            let state = self.node.ask("/state", None)?;
+            let end = num(&state, "batches")?;
+            let start = if cursor.exists() { read::<u64>(&cursor)? } else {
+                self.save(&id, "search", json!(end))?;
+                end
+            };
+            let MempoolAction::ShieldedExit { spend_wire_hex, .. } = &action else { return Err("not an exit".into()) };
+            let bytes = hex::decode(spend_wire_hex).map_err(|e| e.to_string())?;
+            let spend = panzk_zkvm::solana_squared::shielded_amm::Spend::from_bytes(&bytes).ok_or("invalid exit proof")?;
+            let spent = state["of"]["spent"].as_array().ok_or("no spent notes")?;
+            if !spend.nullifiers.iter().all(|nf| {
+                let h = hex::encode(nf);
+                spent.iter().any(|s| s == &h)
+            }) {
+                self.submit(action)?;
+                return Ok("waiting for exit to be published".into());
+            }
+            let last = end.min(start.saturating_add(32));
+            let mut found = None;
+            for n in start..last {
+                let v = self.node.ask(&format!("/light/batch/{n}"), None)?;
+                let raw = hex::decode(v["data_hex"].as_str().ok_or("missing batch")?).map_err(|e| e.to_string())?;
+                if flows_of(&raw).ok_or("malformed batch")?.1.iter().any(|x| x.recipient == to && x.lamports() == lamports) {
+                    found = Some(n);
+                    break;
+                }
+            }
+            let Some(seq) = found else {
+                if last > start { self.save(&id, "search", json!(last))?; }
+                return Ok("waiting for the exit batch".into());
+            };
             self.save(&id, "exit", json!(seq))?;
             seq
         };
@@ -414,6 +511,18 @@ impl Solver {
 
 pub fn run(args: Args) -> Result<(), String> {
     let solver = Solver::open(read(&args.config)?)?;
+    #[cfg(feature = "slot-receipts")]
+    let (solver, mut stream) = {
+        let mut solver = solver;
+        let stream = args.slot_receipts.as_deref().map(|p| super::receipts::Stream::open(p, solver.cfg.genesis)).transpose()?;
+        if let Some(s) = &stream {
+            if !solver.cfg.relayer.solana.is_empty() {
+                return Err("choose one source of Solana finality for the solver".into());
+            }
+            solver.openings = Some(s.directory.clone());
+        }
+        (solver, stream)
+    };
     let cfg = &solver.cfg;
     fs::create_dir_all(&cfg.state).map_err(io)?;
     let lock = fs::File::create(cfg.state.join("solver.lock")).map_err(io)?;
@@ -427,8 +536,16 @@ pub fn run(args: Args) -> Result<(), String> {
         for (chain, e) in &tick.refused {
             eprintln!("{chain:?}: {e}");
         }
-        view.held.borrow().seen(&mut seen);
         let mut failed = false;
+        #[cfg(feature = "slot-receipts")]
+        if let Some(stream) = &mut stream {
+            let mut held = view.held.borrow_mut();
+            if let Err(e) = stream.tick(held.solana.entry(cfg.genesis).or_default()) {
+                failed = true;
+                eprintln!("Solana receipt: {e}");
+            }
+        }
+        view.held.borrow().seen(&mut seen);
         for entry in fs::read_dir(&cfg.orders).map_err(io)? {
             let path = entry.map_err(io)?.path();
             if path.extension().is_none_or(|x| x != "json") || !path.is_file() { continue }

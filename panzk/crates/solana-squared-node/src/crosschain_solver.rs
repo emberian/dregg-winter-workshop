@@ -9,3 +9,6 @@ type Address = [u8; 20];
 
 mod evm;
 pub mod service;
+
+#[cfg(feature = "slot-receipts")]
+mod receipts;
