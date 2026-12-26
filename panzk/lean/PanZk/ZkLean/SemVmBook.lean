@@ -75,18 +75,25 @@ a run and its statement, this is an explicit witnessable collision, never counti
 def CollisionAmong (H : Sponge64) (Q : Block64 → Prop) : Prop :=
   ∃ b₁ b₂ : Block64, Q b₁ ∧ Q b₂ ∧ b₁ ≠ b₂ ∧ H b₁ = H b₂
 
+/-- **Where no two queried blocks collide, the sponge is injective on them.** `SpongeInjOn H Q` is the absence of
+`CollisionAmong H Q` and nothing else, so a theorem that takes it asks only that the located event did not occur. The
+whole-book theorems take neither: they conclude the event or the goal (`collisionAmong_or_injOn`). -/
+theorem SpongeInjOn.of_not_collisionAmong {H : Sponge64} {Q : Block64 → Prop} (h : ¬ CollisionAmong H Q) :
+    SpongeInjOn H Q :=
+  fun b₁ b₂ h₁ h₂ e => Classical.byContradiction fun ne => h ⟨b₁, b₂, h₁, h₂, ne, e⟩
+
+/-- Injectivity on `Q` refutes every collision among `Q`. -/
+theorem SpongeInjOn.not_collisionAmong {H : Sponge64} {Q : Block64 → Prop} (h : SpongeInjOn H Q) :
+    ¬ CollisionAmong H Q :=
+  fun ⟨b₁, b₂, h₁, h₂, ne, e⟩ => ne (h b₁ b₂ h₁ h₂ e)
+
+theorem spongeInjOn_iff_not_collisionAmong {H : Sponge64} {Q : Block64 → Prop} :
+    SpongeInjOn H Q ↔ ¬ CollisionAmong H Q :=
+  ⟨SpongeInjOn.not_collisionAmong, SpongeInjOn.of_not_collisionAmong⟩
+
 theorem collisionAmong_or_injOn (H : Sponge64) (Q : Block64 → Prop) :
-    CollisionAmong H Q ∨ SpongeInjOn H Q := by
-  by_cases h : SpongeInjOn H Q
-  · exact Or.inr h
-  · refine Or.inl ?_
-    unfold SpongeInjOn at h
-    have ⟨b₁, hb₁⟩ := Classical.not_forall.mp h
-    have ⟨b₂, hb₂⟩ := Classical.not_forall.mp hb₁
-    have ⟨hq₁, h₁⟩ := Classical.not_imp.mp hb₂
-    have ⟨hq₂, h₂⟩ := Classical.not_imp.mp h₁
-    have ⟨heq, hne⟩ := Classical.not_imp.mp h₂
-    exact ⟨b₁, b₂, hq₁, hq₂, hne, heq⟩
+    CollisionAmong H Q ∨ SpongeInjOn H Q :=
+  (Classical.em (CollisionAmong H Q)).imp id SpongeInjOn.of_not_collisionAmong
 
 /-- Monotonicity: a collision among a smaller set is one among any larger set. -/
 theorem CollisionAmong.mono {H : Sponge64} {Q Q' : Block64 → Prop}
@@ -3648,6 +3655,7 @@ end PanZk.ZkLean.SemVmBook
 #assert_std_axioms PanZk.ZkLean.SemVmBook.tooth_defn_const_code_reflect_rejected
 #assert_std_axioms PanZk.ZkLean.SemVmBook.collisionAmong_or_injOn
 #assert_std_axioms PanZk.ZkLean.SemVmBook.SpongeInjOn.hashPair_inj
+#assert_std_axioms PanZk.ZkLean.SemVmBook.SpongeInjOn.of_not_collisionAmong PanZk.ZkLean.SemVmBook.collisionAmong_or_injOn
 #assert_std_axioms PanZk.ZkLean.SemVmBook.drglinkBusCommit48_inj_on
 #assert_std_axioms PanZk.ZkLean.SemVmBook.drglinkBusCommit48_or_collision
 #assert_std_axioms PanZk.ZkLean.SemVmBook.rankedTable_sound
