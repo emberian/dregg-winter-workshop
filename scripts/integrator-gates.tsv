@@ -845,6 +845,7 @@ census	dreggference-sdk	test:stage_packets	-	compact_prelude_grows_the_full_stag
 census	dreggference-sdk	test:uniform_meter	-	distinct_rate_and_state_addresses	light	-	-
 web-wallet	tree:dreggference/web	tsc	-	-	light	-	-
 web-wallet	tree:dreggference/web	node	-	scripts/order-quotes.test.mjs	light	-	-
+web-wallet	tree:dreggference/web	node	-	scripts/q3-protocols.test.mjs	light	-	-
 web-wallet	tree:dreggference/web	node	-	scripts/naming.test.mjs	light	-	-
 web-wallet	tree:dreggference/web	node	-	scripts/demo-checks.test.mjs	light	-	-
 census	bonsai-model	lib	-	algebraic_mpc:: four_russians_sumcheck:: tests::	light	-	-
