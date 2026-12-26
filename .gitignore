@@ -1053,6 +1053,13 @@ dreggference/web/public/*.wasm
 /panzk/crates/panzk-zkvm/artifacts/gate_settle.wprg
 /panzk/crates/panzk-zkvm/artifacts/polytope_margin/bands4.slbc
 /panzk/crates/panzk-zkvm/artifacts/polytope_margin/bands4.slrn
+/panzk/crates/panzk-zkvm/artifacts/polytope_margin/dealer.slbc
+/panzk/crates/panzk-zkvm/artifacts/polytope_margin/dealer.slrn
+/panzk/crates/panzk-zkvm/artifacts/polytope_margin/ladder.slbc
+/panzk/crates/panzk-zkvm/artifacts/polytope_margin/ladder.slrn
+/panzk/crates/panzk-zkvm/artifacts/polytope_margin/bounty.slbc
+/panzk/crates/panzk-zkvm/artifacts/polytope_margin/bounty.slrn
+/panzk/crates/panzk-zkvm/artifacts/polytope_margin/mosaic.semstate
 /panzk/crates/panzk-zkvm/artifacts/agent_mind/letters.slbc
 /panzk/crates/panzk-zkvm/artifacts/agent_mind/letters.slrn
 /panzk/crates/panzk-zkvm/artifacts/private_defi/combinatorial_2x2.slbc
@@ -1480,6 +1487,8 @@ dreggference/web/public/*.wasm
 /panzk/crates/panzk-zkvm/descriptors/vc_sdjwt_trade.slcl
 /panzk/crates/panzk-zkvm/descriptors/vc_sdjwt.slrn
 /panzk/crates/panzk-zkvm/descriptors/vc_sdjwt.map
+/panzk/crates/panzk-zkvm/descriptors/vc_sdjwt_kb.slcl
+/panzk/crates/panzk-zkvm/descriptors/vc_sdjwt_kb.slrn
 /panzk/crates/panzk-zkvm/descriptors/vc_mdl.slcl
 /panzk/crates/panzk-zkvm/descriptors/vc_mdl_trade.slcl
 /panzk/crates/panzk-zkvm/descriptors/vc_mdl.slrn
