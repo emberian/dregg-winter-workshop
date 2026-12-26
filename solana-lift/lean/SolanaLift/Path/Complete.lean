@@ -8,10 +8,13 @@ import Dsig.Compiler.SlabRun
 converse, `pathCircuit_complete` (`SolanaLift.Path.LowerComplete`), is built from one judgment per
 gadget, stated and proved here.
 
-`SlabComp m Pre Post`: from any state whose rows read only words below its next word
-(`StScoped`) and hold under `w`, with `Pre` of that next word and `w`, some `w'` that agrees with
-`w` below the next word (`Agree`) makes every row and every multiplication row of the resulting
-state hold, the result is scoped, and `Post` holds of the result. A gadget that commits words
+`SlabComp V m Pre Post`: from any state whose rows read only words below its next word
+(`StScoped`) and, if `V`, hold under `w`, with `Pre` of that next word and `w`, the resulting state
+is scoped, and some `w'` that agrees with `w` below the next word (`Agree`) has `Post` of the result
+and, if `V`, makes every row and every multiplication row hold. `V` is the proposition that the
+values are good: what a precondition asks of values it asks if `V`. At `True` the judgment
+completes a builder; at `False` it says that whatever the builder is given, it reads only words that
+were committed (`pathCircuit_scoped`), by the same proof. A gadget that commits words
 sets each to the value its defining row gives: the carries of a sum (`carryWord`,
 `carryRow_holds`), an AND, the halves of a product (`mulL_comp`), and the quotient and remainder
 of a division (`divW_comp`, the advice `Dsig.Compiler.SlabCall.Def.div` computes); a product by a
@@ -114,12 +117,14 @@ theorem rowsSat_agree {s : SlabSt} {w w' : Nat → BitVec 64} (hs : StScoped s)
 
 /-! ## The judgment -/
 
-/-- `m` can be completed (module docs). -/
-def SlabComp {α : Type} (m : SlabM α) (Pre : Nat → (Nat → BitVec 64) → Prop)
+/-- `m` can be completed, if `V` (module docs). -/
+def SlabComp (V : Prop) {α : Type} (m : SlabM α) (Pre : Nat → (Nat → BitVec 64) → Prop)
     (Post : Nat → (Nat → BitVec 64) → α → Prop) : Prop :=
-  ∀ s w, StScoped s → s.RowsSat w → Pre s.nextWord w →
-    StScoped (m.run s).2 ∧ ∃ w', Agree s.nextWord w w' ∧ (m.run s).2.RowsSat w' ∧
+  ∀ s w, StScoped s → (V → s.RowsSat w) → Pre s.nextWord w →
+    StScoped (m.run s).2 ∧ ∃ w', Agree s.nextWord w w' ∧ (V → (m.run s).2.RowsSat w') ∧
       Post (m.run s).2.nextWord w' (m.run s).1
+
+variable {V : Prop}
 
 /-- A fact about the words below `n` that later words do not change. -/
 def Stable (F : Nat → (Nat → BitVec 64) → Prop) : Prop :=
@@ -127,16 +132,16 @@ def Stable (F : Nat → (Nat → BitVec 64) → Prop) : Prop :=
 
 theorem SlabComp.pure' {α : Type} (a : α) {Pre : Nat → (Nat → BitVec 64) → Prop}
     {Post : Nat → (Nat → BitVec 64) → α → Prop} (h : ∀ n w, Pre n w → Post n w a) :
-    SlabComp (Pure.pure a : SlabM α) Pre Post :=
+    SlabComp V (Pure.pure a : SlabM α) Pre Post :=
   fun _ w hs hr hp => ⟨hs, w, Agree.refl _ w, hr, h _ _ hp⟩
 
 /-- Sequencing, with a fact `Q` of the first result that does not depend on the witness. -/
 theorem SlabComp.bindS {α β : Type} {m : SlabM α} {k : α → SlabM β}
     {Pre : Nat → (Nat → BitVec 64) → Prop} {Q : α → Prop}
     {Mid : Nat → (Nat → BitVec 64) → α → Prop} {Post : Nat → (Nat → BitVec 64) → β → Prop}
-    (hm : SlabComp m Pre (fun n w a => Q a ∧ Mid n w a))
-    (hk : ∀ a, Q a → SlabComp (k a) (fun n w => Mid n w a) Post) :
-    SlabComp (m >>= k) Pre Post := by
+    (hm : SlabComp V m Pre (fun n w a => Q a ∧ Mid n w a))
+    (hk : ∀ a, Q a → SlabComp V (k a) (fun n w => Mid n w a) Post) :
+    SlabComp V (m >>= k) Pre Post := by
   intro s w hs hr hp
   obtain ⟨hs1, w1, ha1, hr1, hq, hm1⟩ := hm s w hs hr hp
   obtain ⟨hs2, w2, ha2, hr2, hk2⟩ := hk _ hq _ w1 hs1 hr1 hm1
@@ -146,43 +151,44 @@ theorem SlabComp.bindS {α β : Type} {m : SlabM α} {k : α → SlabM β}
 theorem SlabComp.bind' {α β : Type} {m : SlabM α} {k : α → SlabM β}
     {Pre : Nat → (Nat → BitVec 64) → Prop}
     {Mid : Nat → (Nat → BitVec 64) → α → Prop} {Post : Nat → (Nat → BitVec 64) → β → Prop}
-    (hm : SlabComp m Pre Mid) (hk : ∀ a, SlabComp (k a) (fun n w => Mid n w a) Post) :
-    SlabComp (m >>= k) Pre Post :=
+    (hm : SlabComp V m Pre Mid) (hk : ∀ a, SlabComp V (k a) (fun n w => Mid n w a) Post) :
+    SlabComp V (m >>= k) Pre Post :=
   SlabComp.bindS (Q := fun _ => True) (fun s w hs hr hp => by
     obtain ⟨h1, w', h2, h3, h4⟩ := hm s w hs hr hp
     exact ⟨h1, w', h2, h3, trivial, h4⟩) fun a _ => hk a
 
 theorem SlabComp.weaken {α : Type} {m : SlabM α} {Pre : Nat → (Nat → BitVec 64) → Prop}
-    {Post Post' : Nat → (Nat → BitVec 64) → α → Prop} (h : SlabComp m Pre Post)
-    (himp : ∀ n w a, Post n w a → Post' n w a) : SlabComp m Pre Post' := by
+    {Post Post' : Nat → (Nat → BitVec 64) → α → Prop} (h : SlabComp V m Pre Post)
+    (himp : ∀ n w a, Post n w a → Post' n w a) : SlabComp V m Pre Post' := by
   intro s w hs hr hp
   obtain ⟨h1, w', h2, h3, h4⟩ := h s w hs hr hp
   exact ⟨h1, w', h2, h3, himp _ _ _ h4⟩
 
 theorem SlabComp.pre {α : Type} {m : SlabM α} {Pre Pre' : Nat → (Nat → BitVec 64) → Prop}
-    {Post : Nat → (Nat → BitVec 64) → α → Prop} (h : SlabComp m Pre Post)
-    (himp : ∀ n w, Pre' n w → Pre n w) : SlabComp m Pre' Post :=
+    {Post : Nat → (Nat → BitVec 64) → α → Prop} (h : SlabComp V m Pre Post)
+    (himp : ∀ n w, Pre' n w → Pre n w) : SlabComp V m Pre' Post :=
   fun s w hs hr hp => h s w hs hr (himp _ _ hp)
 
 /-- A stable fact holds through any completed builder. -/
 theorem SlabComp.frame {α : Type} {m : SlabM α} {Pre : Nat → (Nat → BitVec 64) → Prop}
     {Post : Nat → (Nat → BitVec 64) → α → Prop} {F : Nat → (Nat → BitVec 64) → Prop}
-    (h : SlabComp m Pre Post) (hF : Stable F) :
-    SlabComp m (fun n w => Pre n w ∧ F n w) (fun n w a => Post n w a ∧ F n w) := by
+    (h : SlabComp V m Pre Post) (hF : Stable F) :
+    SlabComp V m (fun n w => Pre n w ∧ F n w) (fun n w a => Post n w a ∧ F n w) := by
   intro s w hs hr ⟨hp, hf⟩
   obtain ⟨h1, w', h2, h3, h4⟩ := h s w hs hr hp
   exact ⟨h1, w', h2, h3, h4, hF _ _ _ _ (m.lawful s).next_le h2 hf⟩
 
-/-- What the soundness lemma of the builder says of its result holds of the completed witness:
-its rows hold. `F` (stable) carries the soundness lemma's hypotheses to that witness. -/
+/-- What the soundness lemma of the builder says of its result holds of the completed witness, if
+`V`: its rows hold. `F` (stable) carries the soundness lemma's hypotheses to that witness. -/
 theorem SlabComp.andSound {α : Type} {m : SlabM α} {Pre : Nat → (Nat → BitVec 64) → Prop}
     {Post : Nat → (Nat → BitVec 64) → α → Prop} {F : Nat → (Nat → BitVec 64) → Prop}
     {P : (Nat → BitVec 64) → α → Prop}
-    (hm : SlabComp m Pre Post) (hF : Stable F) (hs : ∀ n w, F n w → SlabSound w m (P w)) :
-    SlabComp m (fun n w => Pre n w ∧ F n w) (fun n w a => Post n w a ∧ P w a) := by
+    (hm : SlabComp V m Pre Post) (hF : Stable F) (hs : V → ∀ n w, F n w → SlabSound w m (P w)) :
+    SlabComp V m (fun n w => Pre n w ∧ F n w) (fun n w a => Post n w a ∧ (V → P w a)) := by
   intro s w hsc hr ⟨hp, hf⟩
   obtain ⟨hs1, w1, ha, hr1, hq⟩ := hm s w hsc hr hp
-  exact ⟨hs1, w1, ha, hr1, hq, (hs _ w1 (hF _ _ _ _ (m.lawful s).next_le ha hf)).hold s hr1⟩
+  exact ⟨hs1, w1, ha, hr1, hq,
+    fun v => (hs v _ w1 (hF _ _ _ _ (m.lawful s).next_le ha hf)).hold s (hr1 v)⟩
 
 theorem stable_true : Stable (fun _ _ => True) := fun _ _ _ _ _ _ _ => trivial
 
@@ -207,35 +213,35 @@ theorem SlabComp.alloc {β : Type} {m : SlabM β} (rows : Nat → List SlabAndRo
     (val : (Nat → BitVec 64) → BitVec 64)
     {Pre : Nat → (Nat → BitVec 64) → Prop} {Post : Nat → (Nat → BitVec 64) → β → Prop}
     (hscope : ∀ n w, Pre n w → ∀ r ∈ rows n, ∀ i ∈ rowWords r, i < n + 1)
-    (hrows : ∀ n w, Pre n w → ∀ r ∈ rows n, r.Sat (upd w n (val w)))
+    (hrows : ∀ n w, Pre n w → V → ∀ r ∈ rows n, r.Sat (upd w n (val w)))
     (hpost : ∀ n w, Pre n w → Post (n + 1) (upd w n (val w)) (ret n)) :
-    SlabComp m Pre Post := by
+    SlabComp V m Pre Post := by
   intro s w hs hr hp
   rw [hm s]
   have ha := agree_upd s.nextWord w (val w)
-  have hr' := rowsSat_agree hs ha hr
+  have hr' := fun v => rowsSat_agree hs ha (hr v)
   refine ⟨⟨fun r hr1 i hi => ?_, fun r hr1 i hi => Nat.lt_succ_of_lt (hs.2 r hr1 i hi)⟩,
-    upd w s.nextWord (val w), ha, ⟨fun r hr1 => ?_, hr'.2⟩, hpost _ _ hp⟩
+    upd w s.nextWord (val w), ha, fun v => ⟨fun r hr1 => ?_, (hr' v).2⟩, hpost _ _ hp⟩
   · rcases List.mem_append.1 hr1 with h | h
     · exact hscope _ _ hp r (List.mem_reverse.1 h) i hi
     · exact Nat.lt_succ_of_lt (hs.1 r h i hi)
   · rcases List.mem_append.1 hr1 with h | h
-    · exact hrows _ _ hp r (List.mem_reverse.1 h)
-    · exact hr'.1 r h
+    · exact hrows _ _ hp v r (List.mem_reverse.1 h)
+    · exact (hr' v).1 r h
 
 /-- One row that holds of the words below the next one. -/
 theorem SlabComp.row (r : SlabAndRow) {Pre : Nat → (Nat → BitVec 64) → Prop}
     {Post : Nat → (Nat → BitVec 64) → Unit → Prop}
-    (hscope : ∀ n w, Pre n w → ∀ i ∈ rowWords r, i < n) (hsat : ∀ n w, Pre n w → r.Sat w)
-    (hpost : ∀ n w, Pre n w → Post n w ()) : SlabComp (emitRow r) Pre Post := by
+    (hscope : ∀ n w, Pre n w → ∀ i ∈ rowWords r, i < n) (hsat : ∀ n w, Pre n w → V → r.Sat w)
+    (hpost : ∀ n w, Pre n w → Post n w ()) : SlabComp V (emitRow r) Pre Post := by
   intro s w hs hr hp
-  refine ⟨⟨fun r' hr' i hi => ?_, hs.2⟩, w, Agree.refl _ w, ⟨fun r' hr' => ?_, hr.2⟩, hpost _ _ hp⟩
+  refine ⟨⟨fun r' hr' i hi => ?_, hs.2⟩, w, Agree.refl _ w, fun v => ⟨fun r' hr' => ?_, (hr v).2⟩, hpost _ _ hp⟩
   · rcases List.mem_cons.1 hr' with rfl | h
     · exact hscope _ _ hp i hi
     · exact hs.1 r' h i hi
   · rcases List.mem_cons.1 hr' with rfl | h
-    · exact hsat _ _ hp
-    · exact hr.1 r' h
+    · exact hsat _ _ hp v
+    · exact (hr v).1 r' h
 
 /-! ## The carry row holds of the carries -/
 
@@ -322,29 +328,29 @@ theorem one_cin : ∀ w : Nat → BitVec 64, ∀ i, 0 < i →
 
 theorem addL_comp (a b cin : SlabLin)
     (hci : ∀ w : Nat → BitVec 64, ∀ i, 0 < i → (cin.eval w).getLsbD i = false) :
-    SlabComp (addL a b cin) (fun n _ => LinLt n a ∧ LinLt n b ∧ LinLt n cin)
+    SlabComp V (addL a b cin) (fun n _ => LinLt n a ∧ LinLt n b ∧ LinLt n cin)
       (fun n _ r => LinLt n r.1) :=
   SlabComp.alloc (fun c => [carryRow a b cin c]) (fun c => ((a.xor b).xor ((sl1 c).xor cin), c))
     (fun _ => rfl) (fun w => carryWord (a.eval w) (b.eval w) ((cin.eval w).getLsbD 0))
     (fun n _ h r hr => by
       rw [List.mem_singleton.1 hr]; exact carryRow_lt h.1 h.2.1 h.2.2)
-    (fun n w h r hr => by
+    (fun n w h _ r hr => by
       rw [List.mem_singleton.1 hr]; exact carryRow_upd w h.1 h.2.1 h.2.2 hci)
     (fun n _ h => ((h.1.mono (by omega)).xor (h.2.1.mono (by omega))).xor
       ((LinLt.shift _ (Nat.lt_succ_self n)).xor (h.2.2.mono (by omega))))
 
 theorem add64_comp (a b : SlabLin) :
-    SlabComp (add64 a b) (fun n _ => LinLt n a ∧ LinLt n b) (fun n _ r => LinLt n r) :=
+    SlabComp V (add64 a b) (fun n _ => LinLt n a ∧ LinLt n b) (fun n _ r => LinLt n r) :=
   ((addL_comp a b SlabLin.zero zero_cin).pre fun n _ h => ⟨h.1, h.2, LinLt.zero n⟩).bind'
     fun _ => SlabComp.pure' _ fun _ _ h => h
 
 theorem sub64_comp (a b : SlabLin) :
-    SlabComp (sub64 a b) (fun n _ => LinLt n a ∧ LinLt n b) (fun n _ r => LinLt n r) :=
+    SlabComp V (sub64 a b) (fun n _ => LinLt n a ∧ LinLt n b) (fun n _ r => LinLt n r) :=
   ((addL_comp a b.not (SlabLin.const 1#64) one_cin).pre
     fun n _ h => ⟨h.1, h.2.not, LinLt.const n _⟩).bind' fun _ => SlabComp.pure' _ fun _ _ h => h
 
 theorem andL_comp (a b : SlabLin) :
-    SlabComp (andL a b) (fun n _ => LinLt n a ∧ LinLt n b) (fun n _ r => LinLt n r) := by
+    SlabComp V (andL a b) (fun n _ => LinLt n a ∧ LinLt n b) (fun n _ r => LinLt n r) := by
   unfold andL
   split
   · rename_i l hl
@@ -359,7 +365,7 @@ theorem andL_comp (a b : SlabLin) :
     (fun n _ h r hr => by
       rw [List.mem_singleton.1 hr]
       exact rowWords_lt (h.1.mono (by omega)) (h.2.mono (by omega)) (LinLt.word (by omega)))
-    (fun n w h r hr => by
+    (fun n w h _ r hr => by
       rw [List.mem_singleton.1 hr]
       have hag := agree_upd n w (a.eval w &&& b.eval w)
       show (a.eval _ &&& b.eval _) ^^^ (SlabLin.word n).eval _ = 0#64
@@ -369,7 +375,7 @@ theorem andL_comp (a b : SlabLin) :
 
 /-- `x ≠ 0`: the carry out of `x + (2^64 - 1)` is set. -/
 theorem assertNonZeroL_comp (l : SlabLin) :
-    SlabComp (assertNonZeroL l) (fun n w => LinLt n l ∧ l.eval w ≠ 0#64) (fun _ _ _ => True) :=
+    SlabComp V (assertNonZeroL l) (fun n w => LinLt n l ∧ (V → l.eval w ≠ 0#64)) (fun _ _ _ => True) :=
   SlabComp.alloc
     (fun c => [carryRow l (SlabLin.const (BitVec.allOnes 64)) SlabLin.zero c, topBitRow .always c 1#64])
     (fun _ => ()) (fun _ => rfl)
@@ -381,7 +387,7 @@ theorem assertNonZeroL_comp (l : SlabLin) :
       · exact carryRow_lt h.1 (LinLt.const n _) (LinLt.zero n)
       · exact rowWords_lt (LinLt.zero _) (LinLt.zero _)
           ((LinLt.shift _ (Nat.lt_succ_self n)).xor (LinLt.const _ _)))
-    (fun n w h r hr => by
+    (fun n w h hv r hr => by
       simp only [List.mem_cons, List.not_mem_nil, or_false] at hr
       rcases hr with rfl | rfl
       · exact carryRow_upd w h.1 (LinLt.const n _) (LinLt.zero n) zero_cin
@@ -389,7 +395,7 @@ theorem assertNonZeroL_comp (l : SlabLin) :
         apply BitVec.eq_of_toNat_eq
         simp only [upd, ↓reduceIte]
         rw [carryWord_top, eval_const, eval_zero, BitVec.toNat_allOnes]
-        have : (l.eval w).toNat ≠ 0 := fun h0 => h.2 (BitVec.eq_of_toNat_eq h0)
+        have : (l.eval w).toNat ≠ 0 := fun h0 => h.2 hv (BitVec.eq_of_toNat_eq h0)
         have : 2 ^ 64 ≤ (l.eval w).toNat + (2 ^ 64 - 1) + ((0#64).getLsbD 0).toNat := by
           simp; omega
         rw [ite_eq_left_iff.2 fun h => absurd this h]; rfl)
@@ -397,8 +403,8 @@ theorem assertNonZeroL_comp (l : SlabLin) :
 
 /-- `(x < y) = lt`: the carry out of `x + ¬y + 1` is clear exactly when `x < y`. -/
 theorem assertLtL_comp (x y : SlabLin) (lt : Bool) :
-    SlabComp (assertLtL x y lt)
-      (fun n w => LinLt n x ∧ LinLt n y ∧ decide ((x.eval w).toNat < (y.eval w).toNat) = lt)
+    SlabComp V (assertLtL x y lt)
+      (fun n w => LinLt n x ∧ LinLt n y ∧ (V → decide ((x.eval w).toNat < (y.eval w).toNat) = lt))
       (fun _ _ _ => True) :=
   SlabComp.alloc
     (fun c => [carryRow x y.not (SlabLin.const 1#64) c, topBitRow .always c (if lt then 0#64 else 1#64)])
@@ -410,7 +416,7 @@ theorem assertLtL_comp (x y : SlabLin) (lt : Bool) :
       · exact carryRow_lt h.1 h.2.1.not (LinLt.const n _)
       · exact rowWords_lt (LinLt.zero _) (LinLt.zero _)
           ((LinLt.shift _ (Nat.lt_succ_self n)).xor (LinLt.const _ _)))
-    (fun n w h r hr => by
+    (fun n w h hv r hr => by
       simp only [List.mem_cons, List.not_mem_nil, or_false] at hr
       rcases hr with rfl | rfl
       · exact carryRow_upd w h.1 h.2.1.not (LinLt.const n _) one_cin
@@ -421,7 +427,7 @@ theorem assertLtL_comp (x y : SlabLin) (lt : Bool) :
           show ((1#64).getLsbD 0).toNat = 1 from rfl]
         have hx := (x.eval w).isLt
         have hy := (y.eval w).isLt
-        have hl := h.2.2
+        have hl := h.2.2 hv
         cases lt
         · have : ¬ (x.eval w).toNat < (y.eval w).toNat := by simpa using hl
           have : 2 ^ 64 ≤ (x.eval w).toNat + (2 ^ 64 - 1 - (y.eval w).toNat) + 1 := by omega
@@ -432,33 +438,33 @@ theorem assertLtL_comp (x y : SlabLin) (lt : Bool) :
     (fun _ _ _ => trivial)
 
 theorem assertEqL_comp (x y : SlabLin) (eq : Bool) :
-    SlabComp (assertEqL x y eq)
-      (fun n w => LinLt n x ∧ LinLt n y ∧ decide (x.eval w = y.eval w) = eq)
+    SlabComp V (assertEqL x y eq)
+      (fun n w => LinLt n x ∧ LinLt n y ∧ (V → decide (x.eval w = y.eval w) = eq))
       (fun _ _ _ => True) := by
   unfold assertEqL
   cases eq
   · refine (assertNonZeroL_comp _).pre fun n w h => ⟨h.1.xor h.2.1, ?_⟩
     rw [eval_xor]
-    intro hz
-    have := h.2.2
+    intro hv hz
+    have := h.2.2 hv
     simp only [decide_eq_false_iff_not] at this
     exact this (BitVec.xor_eq_zero_iff.1 hz)
   · exact SlabComp.row _ (fun n _ h => rowWords_lt (LinLt.zero _) (LinLt.zero _) (h.1.xor h.2.1))
-      (fun n w h => (eqLin_sat_iff w x y).2 (by simpa using h.2.2)) fun _ _ _ => trivial
+      (fun n w h hv => (eqLin_sat_iff w x y).2 (by simpa using h.2.2 hv)) fun _ _ _ => trivial
 
 theorem assertAndL_comp (x y : SlabLin) (nz : Bool) :
-    SlabComp (assertAndL x y nz)
-      (fun n w => LinLt n x ∧ LinLt n y ∧ decide (x.eval w &&& y.eval w ≠ 0#64) = nz)
+    SlabComp V (assertAndL x y nz)
+      (fun n w => LinLt n x ∧ LinLt n y ∧ (V → decide (x.eval w &&& y.eval w ≠ 0#64) = nz))
       (fun _ _ _ => True) := by
   unfold assertAndL
   cases nz
   · exact SlabComp.row _ (fun n _ h => rowWords_lt h.1 h.2.1 (LinLt.zero _))
-      (fun n w h => (andZero_sat_iff w x y).2 (by simpa using h.2.2)) fun _ _ _ => trivial
-  · have h1 := ((andL_comp x y).andSound (F := fun _ _ => True) stable_true
-        (fun _ w _ => andL_sound w x y)).frame (stable_lin2 x y fun a b => a &&& b ≠ 0#64)
+      (fun n w h hv => (andZero_sat_iff w x y).2 (by simpa using h.2.2 hv)) fun _ _ _ => trivial
+  · have h1 := ((andL_comp (V := V) x y).andSound (F := fun _ _ => True) stable_true
+        (fun _ _ w _ => andL_sound w x y)).frame (stable_lin2 x y fun a b => V → a &&& b ≠ 0#64)
     refine SlabComp.bind' (h1.pre fun n w h => ⟨⟨⟨h.1, h.2.1⟩, trivial⟩, h.1, h.2.1,
-      by simpa using h.2.2⟩) fun v => ?_
-    exact (assertNonZeroL_comp v).pre fun n w h => ⟨h.1.1, by rw [h.1.2]; exact h.2.2.2⟩
+      fun hv => by simpa using h.2.2 hv⟩) fun v => ?_
+    exact (assertNonZeroL_comp v).pre fun n w h => ⟨h.1.1, fun hv => by rw [h.1.2 hv]; exact h.2.2.2 hv⟩
 
 theorem dec_of {p q : Prop} [Decidable p] [Decidable q] {t : Bool} (h : decide p = t)
     (hpq : p ↔ q) : decide q = t :=
@@ -473,60 +479,71 @@ theorem LinLt.flip {n : Nat} {l : SlabLin} (h : LinLt n l) : LinLt n (flipL l) :
 
 /-- A 64-bit condition that holds of the operands' values: the rows `jcc64W` asserts hold. -/
 theorem jcc64W_comp (c : JmpCond) (x y : SlabLin) (a b : UInt64) (t : Bool)
-    (ht : evalJcc64 c a b = t) :
-    SlabComp (jcc64W c x y t)
-      (fun n w => LinLt n x ∧ LinLt n y ∧ x.eval w = a.toBitVec ∧ y.eval w = b.toBitVec)
+    (ht : V → evalJcc64 c a b = t) :
+    SlabComp V (jcc64W c x y t)
+      (fun n w => LinLt n x ∧ LinLt n y ∧ (V → x.eval w = a.toBitVec) ∧ (V → y.eval w = b.toBitVec))
       (fun _ _ _ => True) := by
   have hab : a < b ↔ a.toNat < b.toNat := UInt64.lt_iff_toNat_lt
   have hba : b < a ↔ b.toNat < a.toNat := UInt64.lt_iff_toNat_lt
   cases c with
   | eq =>
-    refine (assertEqL_comp x y t).pre fun n w h => ⟨h.1, h.2.1, ?_⟩
-    rw [h.2.2.1, h.2.2.2, ← beq_dec]; exact ht
+    refine (assertEqL_comp x y t).pre fun n w h => ⟨h.1, h.2.1, fun hv => ?_⟩
+    have ht := ht hv
+    rw [h.2.2.1 hv, h.2.2.2 hv, ← beq_dec]; exact ht
   | ne =>
-    refine (assertEqL_comp x y _).pre fun n w h => ⟨h.1, h.2.1, ?_⟩
+    refine (assertEqL_comp x y _).pre fun n w h => ⟨h.1, h.2.1, fun hv => ?_⟩
+    have ht := ht hv
     simp only [evalJcc64, bne_eq_not_beq] at ht
-    rw [h.2.2.1, h.2.2.2, ← beq_dec, ← ht, Bool.not_not]
+    rw [h.2.2.1 hv, h.2.2.2 hv, ← beq_dec, ← ht, Bool.not_not]
   | lt =>
-    refine (assertLtL_comp x y t).pre fun n w h => ⟨h.1, h.2.1, ?_⟩
+    refine (assertLtL_comp x y t).pre fun n w h => ⟨h.1, h.2.1, fun hv => ?_⟩
+    have ht := ht hv
     simp only [evalJcc64] at ht
-    rw [h.2.2.1, h.2.2.2, toNat_bv, toNat_bv]; exact dec_of ht hab
+    rw [h.2.2.1 hv, h.2.2.2 hv, toNat_bv, toNat_bv]; exact dec_of ht hab
   | ge =>
-    refine (assertLtL_comp x y _).pre fun n w h => ⟨h.1, h.2.1, ?_⟩
+    refine (assertLtL_comp x y _).pre fun n w h => ⟨h.1, h.2.1, fun hv => ?_⟩
+    have ht := ht hv
     simp only [evalJcc64] at ht
-    rw [h.2.2.1, h.2.2.2, toNat_bv, toNat_bv]
+    rw [h.2.2.1 hv, h.2.2.2 hv, toNat_bv, toNat_bv]
     exact dec_of_not ht (by rw [GE.ge, UInt64.not_le]; exact hab.symm)
   | gt =>
-    refine (assertLtL_comp y x t).pre fun n w h => ⟨h.2.1, h.1, ?_⟩
+    refine (assertLtL_comp y x t).pre fun n w h => ⟨h.2.1, h.1, fun hv => ?_⟩
+    have ht := ht hv
     simp only [evalJcc64] at ht
-    rw [h.2.2.1, h.2.2.2, toNat_bv, toNat_bv]; exact dec_of ht hba
+    rw [h.2.2.1 hv, h.2.2.2 hv, toNat_bv, toNat_bv]; exact dec_of ht hba
   | le =>
-    refine (assertLtL_comp y x _).pre fun n w h => ⟨h.2.1, h.1, ?_⟩
+    refine (assertLtL_comp y x _).pre fun n w h => ⟨h.2.1, h.1, fun hv => ?_⟩
+    have ht := ht hv
     simp only [evalJcc64] at ht
-    rw [h.2.2.1, h.2.2.2, toNat_bv, toNat_bv]
+    rw [h.2.2.1 hv, h.2.2.2 hv, toNat_bv, toNat_bv]
     exact dec_of_not ht (by rw [UInt64.not_le]; exact hba.symm)
   | slt =>
-    refine (assertLtL_comp _ _ t).pre fun n w h => ⟨h.1.flip, h.2.1.flip, ?_⟩
+    refine (assertLtL_comp _ _ t).pre fun n w h => ⟨h.1.flip, h.2.1.flip, fun hv => ?_⟩
+    have ht := ht hv
     simp only [evalJcc64] at ht
-    rw [eval_flipL, eval_flipL, h.2.2.1, h.2.2.2]; exact dec_of ht (ilt a b)
+    rw [eval_flipL, eval_flipL, h.2.2.1 hv, h.2.2.2 hv]; exact dec_of ht (ilt a b)
   | sge =>
-    refine (assertLtL_comp _ _ _).pre fun n w h => ⟨h.1.flip, h.2.1.flip, ?_⟩
+    refine (assertLtL_comp _ _ _).pre fun n w h => ⟨h.1.flip, h.2.1.flip, fun hv => ?_⟩
+    have ht := ht hv
     simp only [evalJcc64] at ht
-    rw [eval_flipL, eval_flipL, h.2.2.1, h.2.2.2]
+    rw [eval_flipL, eval_flipL, h.2.2.1 hv, h.2.2.2 hv]
     exact dec_of_not ht (by rw [GE.ge, ile b a, Decidable.not_not])
   | sgt =>
-    refine (assertLtL_comp _ _ t).pre fun n w h => ⟨h.2.1.flip, h.1.flip, ?_⟩
+    refine (assertLtL_comp _ _ t).pre fun n w h => ⟨h.2.1.flip, h.1.flip, fun hv => ?_⟩
+    have ht := ht hv
     simp only [evalJcc64] at ht
-    rw [eval_flipL, eval_flipL, h.2.2.1, h.2.2.2]; exact dec_of ht (ilt b a)
+    rw [eval_flipL, eval_flipL, h.2.2.1 hv, h.2.2.2 hv]; exact dec_of ht (ilt b a)
   | sle =>
-    refine (assertLtL_comp _ _ _).pre fun n w h => ⟨h.2.1.flip, h.1.flip, ?_⟩
+    refine (assertLtL_comp _ _ _).pre fun n w h => ⟨h.2.1.flip, h.1.flip, fun hv => ?_⟩
+    have ht := ht hv
     simp only [evalJcc64] at ht
-    rw [eval_flipL, eval_flipL, h.2.2.1, h.2.2.2]
+    rw [eval_flipL, eval_flipL, h.2.2.1 hv, h.2.2.2 hv]
     exact dec_of_not ht (by rw [ile a b, Decidable.not_not])
   | set =>
-    refine (assertAndL_comp x y t).pre fun n w h => ⟨h.1, h.2.1, ?_⟩
+    refine (assertAndL_comp x y t).pre fun n w h => ⟨h.1, h.2.1, fun hv => ?_⟩
+    have ht := ht hv
     simp only [evalJcc64] at ht
-    rw [h.2.2.1, h.2.2.2, ← UInt64.toBitVec_and, ← bne0]; exact ht
+    rw [h.2.2.1 hv, h.2.2.2 hv, ← UInt64.toBitVec_and, ← bne0]; exact ht
 
 
 theorem stable_linLt (l : SlabLin) : Stable (fun n _ => LinLt n l) :=
@@ -552,15 +569,15 @@ theorem SlabComp.block {β : Type} {m : SlabM β} (K : Nat) (rows : Nat → List
       ∀ r ∈ muls n, ∀ i ∈ mulWords r, i < n + K)
     (hrows : ∀ n w, Pre n w → (∀ r ∈ rows n, r.Sat (ext n w)) ∧ ∀ r ∈ muls n, r.Sat (ext n w))
     (hpost : ∀ n w, Pre n w → Post (n + K) (ext n w) (ret n)) :
-    SlabComp m Pre Post := by
+    SlabComp V m Pre Post := by
   intro s w hs hr hp
   rw [hm s]
   have ha := hag _ _ hp
-  have hr' := rowsSat_agree hs ha hr
+  have hr' := fun v => rowsSat_agree hs ha (hr v)
   obtain ⟨hsr, hsm⟩ := hscope _ _ hp
   obtain ⟨hrr, hrm⟩ := hrows _ _ hp
   refine ⟨⟨fun r h i hi => ?_, fun r h i hi => ?_⟩, ext s.nextWord w, ha,
-    ⟨fun r h => ?_, fun r h => ?_⟩, hpost _ _ hp⟩
+    fun v => ⟨fun r h => ?_, fun r h => ?_⟩, hpost _ _ hp⟩
   · rcases List.mem_append.1 h with h | h
     · exact hsr r h i hi
     · exact Nat.lt_of_lt_of_le (hs.1 r h i hi) (Nat.le_add_right _ _)
@@ -569,10 +586,10 @@ theorem SlabComp.block {β : Type} {m : SlabM β} (K : Nat) (rows : Nat → List
     · exact Nat.lt_of_lt_of_le (hs.2 r h i hi) (Nat.le_add_right _ _)
   · rcases List.mem_append.1 h with h | h
     · exact hrr r h
-    · exact hr'.1 r h
+    · exact (hr' v).1 r h
   · rcases List.mem_append.1 h with h | h
     · exact hrm r h
-    · exact hr'.2 r h
+    · exact (hr' v).2 r h
 
 theorem upd_lt {n : Nat} {w : Nat → BitVec 64} {k : Nat} {v : BitVec 64} (h : n ≤ k) :
     Agree n w (upd w k v) := fun i hi => by simp [upd, show i ≠ k by omega]
@@ -586,17 +603,17 @@ theorem upd_ne (w : Nat → BitVec 64) {i k : Nat} (v : BitVec 64) (h : i ≠ k)
 /-! ## Committing a form as a word -/
 
 theorem matWordW_comp (l : SlabLin) :
-    SlabComp (asWordW.matWordW l) (fun n _ => LinLt n l) (fun n _ i => i < n) :=
+    SlabComp V (asWordW.matWordW l) (fun n _ => LinLt n l) (fun n _ i => i < n) :=
   SlabComp.alloc (fun x => [SlabAndRow.eqLin (SlabLin.word x) l]) (fun x => x) (fun _ => rfl)
     (fun w => l.eval w)
     (fun n _ h r hr => by
       rw [List.mem_singleton.1 hr]; exact eqLin_words (LinLt.word (by omega)) (h.mono (by omega)))
-    (fun n w h r hr => by
+    (fun n w h _ r hr => by
       rw [List.mem_singleton.1 hr, eqLin_sat_iff, eval_word, upd_self, h.eval_eq (agree_upd n w _)])
     (fun n _ _ => by omega)
 
 theorem asWordW_comp (l : SlabLin) :
-    SlabComp (asWordW l) (fun n _ => LinLt n l) (fun n _ i => i < n) := by
+    SlabComp V (asWordW l) (fun n _ => LinLt n l) (fun n _ i => i < n) := by
   unfold asWordW
   split
   · rename_i c i
@@ -613,7 +630,7 @@ theorem LinLt.shiftBy {n : Nat} {l : SlabLin} (op : SlabShiftOp) (h : LinLt n l)
   exact h t.1 (List.mem_map.2 ⟨t, ht, rfl⟩)
 
 theorem shiftW_comp (op : SlabShiftOp) (l : SlabLin) :
-    SlabComp (shiftW op l) (fun n _ => LinLt n l) (fun n _ r => LinLt n r) := by
+    SlabComp V (shiftW op l) (fun n _ => LinLt n l) (fun n _ r => LinLt n r) := by
   unfold shiftW
   split
   · exact SlabComp.pure' _ fun _ _ h => h.shiftBy op
@@ -624,7 +641,7 @@ theorem shiftW_comp (op : SlabShiftOp) (l : SlabLin) :
         SlabComp.pure' _ fun _ _ h => LinLt.shift op h
 
 theorem orL_comp (a b : SlabLin) :
-    SlabComp (orL a b) (fun n _ => LinLt n a ∧ LinLt n b) (fun n _ r => LinLt n r) :=
+    SlabComp V (orL a b) (fun n _ => LinLt n a ∧ LinLt n b) (fun n _ r => LinLt n r) :=
   SlabComp.bind' (((andL_comp a b).frame (Stable.and (stable_linLt a) (stable_linLt b))).pre
     fun _ _ h => ⟨h, h⟩)
     fun v => SlabComp.pure' _ fun _ _ h => (h.2.1.xor h.2.2).xor h.1
@@ -632,7 +649,7 @@ theorem orL_comp (a b : SlabLin) :
 /-! ## Products -/
 
 theorem mulL_comp (a b : SlabLin) :
-    SlabComp (mulL a b) (fun n _ => LinLt n a ∧ LinLt n b)
+    SlabComp V (mulL a b) (fun n _ => LinLt n a ∧ LinLt n b)
       (fun n _ r => LinLt n r.1 ∧ LinLt n r.2) := by
   unfold mulL
   refine SlabComp.bind' (((asWordW_comp a).frame (stable_linLt b)).pre fun _ _ h => h) fun i => ?_
@@ -667,28 +684,28 @@ theorem mulL_comp (a b : SlabLin) :
 /-! ## Products by a constant -/
 
 theorem bareW_comp (x : SlabLin) :
-    SlabComp (bareW x) (fun n _ => LinLt n x) (fun n _ r => LinLt n r) := by
+    SlabComp V (bareW x) (fun n _ => LinLt n x) (fun n _ r => LinLt n r) := by
   unfold bareW
   split
   · exact SlabComp.pure' _ fun _ _ h => h
   · exact SlabComp.bind' (asWordW_comp x) fun _ => SlabComp.pure' _ fun _ _ h => LinLt.word h
 
 theorem shlW_comp (s : Nat) (x : SlabLin) :
-    SlabComp (shlW s x) (fun n _ => LinLt n x) (fun n _ r => LinLt n r) := by
+    SlabComp V (shlW s x) (fun n _ => LinLt n x) (fun n _ r => LinLt n r) := by
   unfold shlW
   split
   · exact SlabComp.pure' _ fun _ _ h => h
   · exact shiftW_comp _ x
 
 theorem addSubW_comp (p : Bool) (acc t : SlabLin) :
-    SlabComp (addSubW p acc t) (fun n _ => LinLt n acc ∧ LinLt n t) (fun n _ r => LinLt n r) := by
+    SlabComp V (addSubW p acc t) (fun n _ => LinLt n acc ∧ LinLt n t) (fun n _ r => LinLt n r) := by
   unfold addSubW
   split
   · exact add64_comp acc t
   · exact sub64_comp acc t
 
 theorem signW_comp (p : Bool) (t : SlabLin) :
-    SlabComp (signW p t) (fun n _ => LinLt n t) (fun n _ r => LinLt n r) := by
+    SlabComp V (signW p t) (fun n _ => LinLt n t) (fun n _ r => LinLt n r) := by
   unfold signW
   split
   · exact SlabComp.pure' _ fun _ _ h => h
@@ -696,7 +713,7 @@ theorem signW_comp (p : Bool) (t : SlabLin) :
 
 theorem accDigits_comp (x : SlabLin) :
     ∀ (acc : SlabLin) (ds : List (Nat × Bool)),
-    SlabComp (accDigits x acc ds) (fun n _ => LinLt n x ∧ LinLt n acc) (fun n _ r => LinLt n r)
+    SlabComp V (accDigits x acc ds) (fun n _ => LinLt n x ∧ LinLt n acc) (fun n _ r => LinLt n r)
   | acc, [] => SlabComp.pure' _ fun _ _ h => h.2
   | acc, (s, p) :: ds => by
     unfold accDigits
@@ -708,7 +725,7 @@ theorem accDigits_comp (x : SlabLin) :
 
 theorem sumDigits_comp (x : SlabLin) :
     ∀ (ds : List (Nat × Bool)),
-    SlabComp (sumDigits x ds) (fun n _ => LinLt n x) (fun n _ r => LinLt n r)
+    SlabComp V (sumDigits x ds) (fun n _ => LinLt n x) (fun n _ r => LinLt n r)
   | [] => SlabComp.pure' _ fun n _ _ => LinLt.zero n
   | (s, p) :: ds => by
     unfold sumDigits
@@ -719,7 +736,7 @@ theorem sumDigits_comp (x : SlabLin) :
     exact (accDigits_comp x a ds).pre fun _ _ h => ⟨h.2, h.1⟩
 
 theorem mulDigitsW_comp (x : SlabLin) (ds : List (Nat × Bool)) :
-    SlabComp (mulDigitsW x ds) (fun n _ => LinLt n x) (fun n _ r => LinLt n r) := by
+    SlabComp V (mulDigitsW x ds) (fun n _ => LinLt n x) (fun n _ r => LinLt n r) := by
   unfold mulDigitsW
   refine SlabComp.bind' ?_ fun b => sumDigits_comp b ds
   unfold baseW
@@ -729,7 +746,7 @@ theorem mulDigitsW_comp (x : SlabLin) (ds : List (Nat × Bool)) :
 
 /-- A product `mulOpW` lowers is completed for every value of its operands. -/
 theorem mulOpW_comp (n : Nat) (x y : SlabLin) (ak bk : Option UInt64) :
-    SlabComp (mulOpW n x y ak bk) (fun n _ => LinLt n x ∧ LinLt n y) (fun n _ r => LinLt n r) := by
+    SlabComp V (mulOpW n x y ak bk) (fun n _ => LinLt n x ∧ LinLt n y) (fun n _ r => LinLt n r) := by
   unfold mulOpW
   split
   · exact (mulDigitsW_comp x _).pre fun _ _ h => h.1
@@ -787,7 +804,7 @@ theorem qd_le (N D : BitVec 64) : (N / D).toNat * D.toNat ≤ N.toNat := by
   rw [BitVec.toNat_udiv]; exact Nat.div_mul_le_self _ _
 
 theorem divW_comp (n d : Nat) :
-    SlabComp (divW n d) (fun k _ => n < k ∧ d < k) (fun k _ r => r.1 < k ∧ r.2 < k) := by
+    SlabComp V (divW n d) (fun k _ => n < k ∧ d < k) (fun k _ r => r.1 < k ∧ r.2 < k) := by
   refine SlabComp.block 8 (divRows n d) (fun k => [divMul d k]) (fun k => (k + 2, k + 3))
     (divW_run_eq n d) (divExt n d) (fun k w _ i hi => divExt_lt hi) ?_ ?_
     (fun k _ _ => ⟨by omega, by omega⟩)
@@ -906,7 +923,7 @@ theorem divW_comp (n d : Nat) :
 end Div
 
 theorem divMod1_comp (x d : SlabLin) :
-    SlabComp (divMod1 x d) (fun n _ => LinLt n x ∧ LinLt n d)
+    SlabComp V (divMod1 x d) (fun n _ => LinLt n x ∧ LinLt n d)
       (fun n _ r => LinLt n r.1 ∧ LinLt n r.2) := by
   unfold divMod1
   refine SlabComp.bind' (((asWordW_comp x).frame (stable_linLt d)).pre fun _ _ h => h) fun i => ?_
@@ -918,11 +935,11 @@ theorem divMod1_comp (x d : SlabLin) :
 /-! ## 32-bit forms -/
 
 theorem zextL_comp (t : SlabLin) :
-    SlabComp (zextL t) (fun n _ => LinLt n t) (fun n _ r => LinLt n r) :=
+    SlabComp V (zextL t) (fun n _ => LinLt n t) (fun n _ r => LinLt n r) :=
   (andL_comp t _).pre fun n _ h => ⟨h, LinLt.const n _⟩
 
 theorem sextL_comp (t : SlabLin) :
-    SlabComp (sextL t) (fun n _ => LinLt n t) (fun n _ r => LinLt n r) := by
+    SlabComp V (sextL t) (fun n _ => LinLt n t) (fun n _ r => LinLt n r) := by
   unfold sextL
   split
   · rename_i l hl
@@ -931,14 +948,14 @@ theorem sextL_comp (t : SlabLin) :
     SlabComp.pure' _ fun _ _ h => LinLt.shift _ h
 
 theorem ext32L_comp (signed : Bool) (t : SlabLin) :
-    SlabComp (ext32L signed t) (fun n _ => LinLt n t) (fun n _ r => LinLt n r) := by
+    SlabComp V (ext32L signed t) (fun n _ => LinLt n t) (fun n _ r => LinLt n r) := by
   unfold ext32L
   split
   · exact sextL_comp t
   · exact zextL_comp t
 
 theorem zextIf_comp (c : Bool) (y : SlabLin) :
-    SlabComp (zextIf c y) (fun n _ => LinLt n y) (fun n _ r => LinLt n r) := by
+    SlabComp V (zextIf c y) (fun n _ => LinLt n y) (fun n _ r => LinLt n r) := by
   unfold zextIf
   split
   · exact zextL_comp y
@@ -947,7 +964,7 @@ theorem zextIf_comp (c : Bool) (y : SlabLin) :
 /-! ## Shifts by a value -/
 
 theorem stageW_comp (op : SlabShiftOp) (m x : SlabLin) :
-    SlabComp (stageW op m x) (fun n _ => LinLt n m ∧ LinLt n x) (fun n _ r => LinLt n r) := by
+    SlabComp V (stageW op m x) (fun n _ => LinLt n m ∧ LinLt n x) (fun n _ r => LinLt n r) := by
   unfold stageW
   refine SlabComp.bind' (((shiftW_comp op x).frame
     (Stable.and (stable_linLt m) (stable_linLt x))).pre fun _ _ h => ⟨h.2, h⟩) fun u => ?_
@@ -956,7 +973,7 @@ theorem stageW_comp (op : SlabShiftOp) (m x : SlabLin) :
   exact SlabComp.pure' _ fun _ _ h => h.2.xor h.1
 
 theorem stagesW_comp (sh : Nat → SlabShiftOp) (y : SlabLin) : ∀ (k : Nat) (x : SlabLin),
-    SlabComp (stagesW sh y k x) (fun n _ => LinLt n y ∧ LinLt n x) (fun n _ r => LinLt n r)
+    SlabComp V (stagesW sh y k x) (fun n _ => LinLt n y ∧ LinLt n x) (fun n _ r => LinLt n r)
   | 0, _ => SlabComp.pure' _ fun _ _ h => h.2
   | k + 1, x => by
     unfold stagesW
@@ -967,14 +984,14 @@ theorem stagesW_comp (sh : Nat → SlabShiftOp) (y : SlabLin) : ∀ (k : Nat) (x
     exact (stageW_comp _ m x').pre fun _ _ h => ⟨h.1, h.2.2⟩
 
 theorem amountW_comp (y : SlabLin) :
-    SlabComp (amountW y) (fun n _ => LinLt n y) (fun n _ r => LinLt n r) := by
+    SlabComp V (amountW y) (fun n _ => LinLt n y) (fun n _ r => LinLt n r) := by
   unfold amountW
   split
   · exact SlabComp.pure' _ fun _ _ h => h
   · exact bareW_comp y
 
 theorem shiftAmtW_comp (sh : Nat → SlabShiftOp) (k : Nat) (bk : Option UInt64) (x y : SlabLin) :
-    SlabComp (shiftAmtW sh k bk x y) (fun n _ => LinLt n x ∧ LinLt n y) (fun n _ r => LinLt n r) := by
+    SlabComp V (shiftAmtW sh k bk x y) (fun n _ => LinLt n x ∧ LinLt n y) (fun n _ r => LinLt n r) := by
   cases bk with
   | some c => exact (shiftW_comp _ x).pre fun _ _ h => h.1
   | none =>
@@ -991,14 +1008,14 @@ read, scoped. -/
 theorem SlabComp.then2 {α β : Type} {m : SlabM α} {k : α → SlabM β} {x : SlabLin}
     {Pre : Nat → (Nat → BitVec 64) → Prop} {Mid : Nat → (Nat → BitVec 64) → α → Prop}
     {Post : Nat → (Nat → BitVec 64) → β → Prop}
-    (hm : SlabComp m Pre Mid)
-    (hk : ∀ a, SlabComp (k a) (fun n w => Mid n w a ∧ LinLt n x) Post) :
-    SlabComp (m >>= k) (fun n w => Pre n w ∧ LinLt n x) Post :=
+    (hm : SlabComp V m Pre Mid)
+    (hk : ∀ a, SlabComp V (k a) (fun n w => Mid n w a ∧ LinLt n x) Post) :
+    SlabComp V (m >>= k) (fun n w => Pre n w ∧ LinLt n x) Post :=
   SlabComp.bind' (hm.frame (stable_linLt x)) hk
 
 theorem alu64W_comp (ver : Version) (imm : Bool) (op : AluOp) (x y : SlabLin)
     (ak bk : Option UInt64) :
-    SlabComp (alu64W ver imm op x y ak bk) (fun n _ => LinLt n x ∧ LinLt n y)
+    SlabComp V (alu64W ver imm op x y ak bk) (fun n _ => LinLt n x ∧ LinLt n y)
       (fun n _ r => LinLt n r) := by
   cases op <;> simp only [alu64W]
   · exact add64_comp x y
@@ -1031,7 +1048,7 @@ theorem alu64W_comp (ver : Version) (imm : Bool) (op : AluOp) (x y : SlabLin)
 
 theorem alu32W_comp (ver : Version) (imm : Bool) (op : AluOp) (x y : SlabLin)
     (ak bk : Option UInt64) :
-    SlabComp (alu32W ver imm op x y ak bk) (fun n _ => LinLt n x ∧ LinLt n y)
+    SlabComp V (alu32W ver imm op x y ak bk) (fun n _ => LinLt n x ∧ LinLt n y)
       (fun n _ r => LinLt n r) := by
   cases op <;> simp only [alu32W]
   · exact SlabComp.bind' (add64_comp x y) fun t => ext32L_comp _ t
@@ -1071,7 +1088,7 @@ theorem alu32W_comp (ver : Version) (imm : Bool) (op : AluOp) (x y : SlabLin)
 /-! ## Bytes -/
 
 theorem partW_comp (k : Nat) (p : SlabLin × Bool) :
-    SlabComp (partW k p) (fun n _ => LinLt n p.1) (fun n _ r => LinLt n r) := by
+    SlabComp V (partW k p) (fun n _ => LinLt n p.1) (fun n _ r => LinLt n r) := by
   unfold partW
   split
   · exact SlabComp.pure' _ fun n _ _ => LinLt.const n _
@@ -1081,7 +1098,7 @@ theorem partW_comp (k : Nat) (p : SlabLin × Bool) :
       ⟨h, LinLt.const n _⟩
 
 theorem catW_comp : ∀ (k : Nat) (ps : List (SlabLin × Bool)),
-    SlabComp (catW k ps) (fun n _ => ∀ p ∈ ps, LinLt n p.1) (fun n _ r => LinLt n r)
+    SlabComp V (catW k ps) (fun n _ => ∀ p ∈ ps, LinLt n p.1) (fun n _ r => LinLt n r)
   | _, [] => SlabComp.pure' _ fun n _ _ => LinLt.zero n
   | k, p :: ps => by
     unfold catW
@@ -1094,7 +1111,7 @@ theorem catW_comp : ∀ (k : Nat) (ps : List (SlabLin × Bool)),
     exact SlabComp.pure' _ fun _ _ h => h.2.xor h.1
 
 theorem bselW_comp (i : Nat) (x : SlabLin) :
-    SlabComp (bselW i x) (fun n _ => LinLt n x) (fun n _ r => LinLt n r) := by
+    SlabComp V (bselW i x) (fun n _ => LinLt n x) (fun n _ r => LinLt n r) := by
   unfold bselW
   exact SlabComp.bind' (shiftW_comp _ x) fun u => (andL_comp u _).pre fun n _ h =>
     ⟨h, LinLt.const n _⟩
@@ -1106,12 +1123,12 @@ theorem LinLt.xorShifts {n : Nat} {b : SlabLin} (h : LinLt n b) :
   | op :: ops, _, ha => LinLt.xorShifts h ops _ (ha.xor (h.shiftBy op))
 
 theorem swapW_comp (k : Nat) (x : SlabLin) :
-    SlabComp (swapW k x) (fun n _ => LinLt n x) (fun n _ r => LinLt n r) :=
+    SlabComp V (swapW k x) (fun n _ => LinLt n x) (fun n _ r => LinLt n r) :=
   SlabComp.bind' (bareW_comp x) fun _ =>
     SlabComp.pure' _ fun n _ h => LinLt.xorShifts h _ _ (LinLt.zero n)
 
 theorem endianW_comp (k : EndianKind) (x : SlabLin) :
-    SlabComp (endianW k x) (fun n _ => LinLt n x) (fun n _ r => LinLt n r) := by
+    SlabComp V (endianW k x) (fun n _ => LinLt n x) (fun n _ r => LinLt n r) := by
   cases k
   · exact (andL_comp x _).pre fun n _ h => ⟨h, LinLt.const n _⟩
   · exact (andL_comp x _).pre fun n _ h => ⟨h, LinLt.const n _⟩
@@ -1122,8 +1139,8 @@ theorem endianW_comp (k : EndianKind) (x : SlabLin) :
 
 theorem whenW_comp (c : Prop) [Decidable c] {m : SlabM SlabLin}
     {Pre : Nat → (Nat → BitVec 64) → Prop}
-    (hm : c → SlabComp m Pre (fun n _ r => LinLt n r)) :
-    SlabComp (whenW c m) Pre (fun n _ r => LinLt n r) := by
+    (hm : c → SlabComp V m Pre (fun n _ r => LinLt n r)) :
+    SlabComp V (whenW c m) Pre (fun n _ r => LinLt n r) := by
   unfold whenW
   split
   · exact hm (by assumption)

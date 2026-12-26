@@ -187,7 +187,8 @@ theorem lane_run_sat {P : PathSpec} {c L : SlabCircuit} (hc : pathCircuit? P = s
     L.Sat (pathPub P ρ ++ [1#64])
       ((Dsig.Compiler.SlabCall.Circuit.mk L []).run (fun _ => none) (laneDefs L P.atoms.length) w0) := by
   simp only [laneOk, Bool.and_eq_true] at hok
-  obtain ⟨w, hsat, hsc, _⟩ := pathCircuit_complete hc ρ hver hconds
+  obtain ⟨w, hsat⟩ := pathCircuit_complete hc ρ hver hconds
+  have hsc := (pathCircuit_scoped hc).1
   obtain ⟨w', hL'⟩ := hL.complete hsc hsat
   have hfn : Dsig.Compiler.SlabCall.FnOk (Dsig.Compiler.SlabCall.Circuit.mk L []) (fun _ => none) :=
     fun _ _ _ _ h => by cases h
