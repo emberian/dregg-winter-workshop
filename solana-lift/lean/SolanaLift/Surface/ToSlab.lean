@@ -1,4 +1,5 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
+import Std.Data.TreeSet.Lemmas
 import SolanaLift.Surface.Artifact
 import SolanaLift.Surface.Cells
 import Dsig.Compiler.SlabWide
@@ -386,119 +387,202 @@ def stepOf (B : List SlabLin) (N : Nat) : S → Nat → Step B
   | .accept, _ => acceptX
   | .reject _, _ => refuseX
 
-/-! Compile a liveness transfer and a code builder together. Applying the transfer
-at a sequence or loop boundary no longer revisits the entire child statement. -/
+/-! Plan once from the leaves. A transfer records the variables read before any
+assignment, and which later uses an assignment hides. Both sets are sparse:
+assigning variable `x` need not allocate a bit vector of length `x + 1`.
+The code builder receives the following transfer, so sequence and loop
+boundaries do not have to revisit the statements that follow them. -/
+
+private abbrev Vars := Std.TreeSet Nat
+private def singletonVar (x : Var) : Vars := (∅ : Vars).insert x
+
+private def exprVars : E → Vars
+  | .lit _ => ∅
+  | .var x | .ld _ x _ => singletonVar x
+  | .bin _ a b | .min a b | .max a b => exprVars a ∪ exprVars b
+  | .md _ a b d => exprVars a ∪ exprVars b ∪ exprVars d
+
+private def condVars : C → Vars
+  | .cmp _ a b => exprVars a ∪ exprVars b
+  | .and a b | .or a b => condVars a ∪ condVars b
+
+private def Represents (xs : Vars) (v : Nat) := ∀ i, xs.contains i = v.testBit i
+
+private theorem one_rep (x : Var) : Represents (singletonVar x) (1 <<< x) := by
+  intro i
+  rw [Nat.shiftLeft_eq, Nat.one_mul, Nat.testBit_two_pow, Bool.eq_iff_iff]
+  simp [singletonVar, Nat.compare_eq_eq]
+
+private theorem expr_rep (e : E) : Represents (exprVars e) e.reads := by
+  intro i
+  induction e <;> simp only [exprVars, E.reads, Std.TreeSet.contains_emptyc, Nat.zero_testBit,
+    Std.TreeSet.contains_union, Nat.testBit_or, one_rep _ i, *]
+
+private theorem cond_rep (c : C) : Represents (condVars c) c.reads := by
+  intro i
+  induction c <;> simp [condVars, C.reads, expr_rep _ i, *]
 
 private structure Live where
-  gen : Nat
-  kill : Option Nat  -- none cuts off all following uses (a terminating statement)
+  gen : Vars
+  kill : Option Vars  -- none discards all later uses (a terminating statement)
 
-private def Live.run (t : Live) (out : Nat) : Nat :=
+private def Live.need (t : Live) (out : Var → Bool) (i : Var) : Bool :=
   match t.kill with
-  | none => t.gen
-  | some k => (out ^^^ (out &&& k)) ||| t.gen
+  | none => t.gen.contains i
+  | some k => (out i && !k.contains i) || t.gen.contains i
 
-private def Live.add (x : Nat) : Live := ⟨x, some 0⟩
+private def Live.add (xs : Vars) : Live := ⟨xs, some ∅⟩
 
 private def Live.seq (a b : Live) : Live :=
-  ⟨a.run b.gen, a.kill.bind fun k => b.kill.map (k ||| ·)⟩
+  match a.kill with
+  | none => a
+  | some k => ⟨(b.gen \ k) ∪ a.gen, b.kill.map (k ∪ ·)⟩
 
 private def Live.join (a b : Live) : Live :=
-  ⟨a.gen ||| b.gen, match a.kill, b.kill with
-    | some x, some y => some (x &&& y)
+  ⟨a.gen ∪ b.gen, match a.kill, b.kill with
+    | some x, some y => some (x ∩ y)
     | none, k | k, none => k⟩
 
-private theorem Live.run_add (x out : Nat) : (Live.add x).run out = out ||| x := by
-  simp [Live.add, Live.run]
+private def Live.Spec (a : Live) (f : Nat → Nat) :=
+  ∀ v : Nat, a.need v.testBit = (f v).testBit
 
-private theorem Live.run_seq (a b : Live) (out : Nat) :
-    (a.seq b).run out = a.run (b.run out) := by
-  obtain ⟨x, _ | k⟩ := a <;> obtain ⟨y, _ | l⟩ := b <;> simp [Live.seq, Live.run]
-  apply Nat.eq_of_testBit_eq
-  intro i
-  simp only [Nat.testBit_xor, Nat.testBit_and, Nat.testBit_or]
-  cases out.testBit i <;> cases k.testBit i <;> cases l.testBit i <;> cases y.testBit i <;> rfl
+private theorem Live.Spec.seq {a b : Live} {f g : Nat → Nat} (ha : a.Spec f) (hb : b.Spec g) :
+    (a.seq b).Spec (fun v => f (g v)) := by
+  intro v
+  rw [← ha (g v), ← hb v]
+  funext i
+  obtain ⟨x, _ | k⟩ := a <;> obtain ⟨y, _ | l⟩ := b <;> simp [Live.seq, Live.need]
+  cases v.testBit i <;> cases k.contains i <;> cases l.contains i <;> cases y.contains i <;> rfl
 
-private theorem Live.run_join (a b : Live) (out : Nat) :
-    (a.join b).run out = a.run out ||| b.run out := by
-  obtain ⟨x, _ | k⟩ := a <;> obtain ⟨y, _ | l⟩ := b <;>
-    apply Nat.eq_of_testBit_eq <;> intro i <;> simp [Live.join, Live.run] <;>
-    cases out.testBit i <;> cases x.testBit i <;> cases y.testBit i <;>
-    (try cases k.testBit i) <;> (try cases l.testBit i) <;> rfl
+private theorem Live.Spec.join {a b : Live} {f g : Nat → Nat} (ha : a.Spec f) (hb : b.Spec g) :
+    (a.join b).Spec (fun v => f v ||| g v) := by
+  intro v
+  funext i
+  rw [Nat.testBit_or, ← ha v, ← hb v]
+  obtain ⟨x, _ | k⟩ := a <;> obtain ⟨y, _ | l⟩ := b <;> simp [Live.join, Live.need] <;>
+    cases v.testBit i <;> cases x.contains i <;> cases y.contains i <;>
+    (try cases k.contains i) <;> (try cases l.contains i) <;> rfl
 
-private theorem Live.run_set (x v out : Nat) :
-    (Live.mk v (some (1 <<< x))).run out =
-      (if out.testBit x then out ^^^ (1 <<< x) else out) ||| v := by
-  have h : out &&& (1 <<< x) = if out.testBit x then 1 <<< x else 0 := by
-    apply Nat.eq_of_testBit_eq
-    intro i
-    by_cases hi : i = x
-    · subst i; cases e : out.testBit x <;> simp [e]
-    · have hz : (1 <<< x : Nat).testBit i = false := by
-        rw [Nat.shiftLeft_eq, Nat.one_mul, Nat.testBit_two_pow]
-        simp [Ne.symm hi]
-      split <;> simp only [Nat.testBit_and, hz, Bool.and_false, Nat.zero_testBit]
-  simp only [Live.run, h]
-  split <;> simp
+private theorem add_spec {xs : Vars} {x : Nat} (h : Represents xs x) :
+    (Live.add xs).Spec (fun v => v ||| x) := by
+  intro v
+  funext i
+  simp [Live.need, Live.add, h i]
 
-private theorem args_live (as : List E) (out : Nat) :
-    as.foldl (fun n a => n ||| a.reads) out = out ||| as.foldl (fun n a => n ||| a.reads) 0 := by
-  induction as generalizing out with
-  | nil => simp
-  | cons a as ih =>
-    rw [List.foldl_cons, List.foldl_cons, ih (out ||| a.reads), Nat.zero_or, ih a.reads, Nat.or_assoc]
+private theorem empty_spec : (Live.add ∅).Spec id := by
+  intro v
+  funext i
+  simp [Live.need, Live.add]
 
-private def planSteps (B : List SlabLin) (N : Nat) : S → Live × (Nat → Step B)
-  | .skip => (.add 0, fun _ => skipX)
-  | .set x a => (⟨a.reads, some (1 <<< x)⟩, fun _ => setX x a)
-  | .st w b o a => (.add (1 <<< b ||| a.reads), fun _ => storeX w b o a)
-  | .req c _ => (.add c.reads, fun _ => requireX c)
+private theorem set_spec (x : Var) (e : E) :
+    (Live.mk (exprVars e) (some (singletonVar x))).Spec (S.set x e).live := by
+  intro v
+  funext i
+  simp only [Live.need, S.live, expr_rep _ i, one_rep x i, Nat.testBit_or]
+  split <;> simp only [Nat.testBit_xor, Nat.shiftLeft_eq, Nat.one_mul, Nat.testBit_two_pow] <;>
+    by_cases he : x = i <;> simp_all
+
+private def argsLive : List E → Live
+  | [] => .add ∅
+  | a :: as => (argsLive as).seq (.add (exprVars a))
+
+private theorem args_spec (as : List E) :
+    (argsLive as).Spec (fun v => as.foldl (fun n a => n ||| a.reads) v) := by
+  induction as with
+  | nil => exact empty_spec
+  | cons a as ih => exact ih.seq (add_spec (expr_rep a))
+
+private def planSteps (B : List SlabLin) (N : Nat) : S → Live × (Live → Nat → Step B)
+  | .skip => (.add ∅, fun _ _ => skipX)
+  | .set x a => (⟨exprVars a, some (singletonVar x)⟩, fun _ _ => setX x a)
+  | .st w b o a => ((Live.add (exprVars a)).seq (.add (singletonVar b)), fun _ _ => storeX w b o a)
+  | .req c _ => (.add (condVars c), fun _ _ => requireX c)
   | .seq a b =>
     let x := planSteps B N a
     let y := planSteps B N b
-    (x.1.seq y.1, fun out => seqX (x.2 (y.1.run out)) (y.2 out))
+    (x.1.seq y.1, fun l v => seqX (x.2 (y.1.seq l) v) (y.2 l v))
   | .ite c t e =>
     let x := planSteps B N t
     let y := planSteps B N e
-    ((Live.add c.reads).seq (x.1.join y.1), fun out => iteX out.testBit c (x.2 out) (y.2 out))
+    (((Live.mk (condVars c) none).join x.1).join y.1, fun l v =>
+      iteX (l.need v.testBit) c (x.2 l v) (y.2 l v))
   | .while c b =>
     let y := planSteps B N b
-    let x := Live.add c.reads
+    let x := Live.add (condVars c)
     let x := x.join (y.1.seq x)
-    let l := x.join (y.1.seq x)
-    (l, fun out => whileX out.testBit c (y.2 (l.run out)) N)
+    let loop := x.join (y.1.seq x)
+    (loop, fun l v => whileX (l.need v.testBit) c (y.2 (loop.seq l) v) N)
   | .repeat b c =>
     let y := planSteps B N b
-    let x := Live.add c.reads
-    let x := x.join (y.1.seq x)
-    let l := y.1.seq (x.join (y.1.seq x))
-    (l, fun out => repeatX out.testBit (y.2 (out ||| c.reads ||| l.run out)) c N)
-  | .sys _ f as => (.add (as.foldl (fun n a => n ||| a.reads) 0), fun _ _ _ _ => .error s!"function {f} of the runtime")
-  | .accept => (⟨0, none⟩, fun _ => acceptX)
-  | .reject _ => (⟨0, none⟩, fun _ => refuseX)
+    let first := Live.add (condVars c)
+    let x := first.join (y.1.seq first)
+    let loop := y.1.seq (x.join (y.1.seq x))
+    (loop, fun l v => repeatX (l.need v.testBit) (y.2 ((first.join loop).seq l) v) c N)
+  | .sys _ f as => (argsLive as, fun _ _ _ _ _ => .error s!"function {f} of the runtime")
+  | .accept => (⟨∅, none⟩, fun _ _ => acceptX)
+  | .reject _ => (⟨∅, none⟩, fun _ _ => refuseX)
 
+/-- Applying a plan to any suffix with the stated liveness produces the original program. -/
 private theorem planSteps_eq (B : List SlabLin) (N : Nat) (s : S) :
-    (∀ out, (planSteps B N s).1.run out = s.live out) ∧
-    (∀ out, (planSteps B N s).2 out = stepOf B N s out) := by
+    (planSteps B N s).1.Spec s.live ∧
+    ∀ {l : Live} {f : Nat → Nat}, l.Spec f → ∀ v,
+      (planSteps B N s).2 l v = stepOf B N s (f v) := by
   induction s with
-  | sys _ _ as => exact ⟨fun out => (Live.run_add _ out).trans (args_live as out).symm, fun _ => rfl⟩
+  | sys _ _ as => exact ⟨args_spec as, fun _ _ => rfl⟩
   | ite c t e ht he =>
-    simp only [planSteps, Live.run_seq, Live.run_join, Live.run_add, ht.1, ht.2, he.1, he.2, S.live, stepOf]
-    exact ⟨fun _ => (Nat.or_comm _ _).trans (Nat.or_assoc _ _ _).symm, fun _ => trivial⟩
+    have hc : (Live.mk (condVars c) none).Spec (fun _ => c.reads) :=
+      fun _ => funext (cond_rep c)
+    refine ⟨(hc.join ht.1).join he.1, ?_⟩
+    intro l f hl v
+    simp only [planSteps, stepOf, hl v, ht.2 hl v, he.2 hl v]
   | seq a b ha hb =>
-    simp only [planSteps, Live.run_seq, ha.1, ha.2, hb.1, hb.2, S.live, stepOf, implies_true, and_self]
-  | «while» c b hb | «repeat» b c hb =>
-    simp only [planSteps, Live.run_seq, Live.run_join, Live.run_add, hb.1, hb.2, stepOf, S.live, implies_true, and_self]
-  | set x a => exact ⟨fun out => Live.run_set x a.reads out, fun _ => rfl⟩
-  | st => simp [planSteps, Live.run_add, S.live, stepOf, Nat.or_assoc]
-  | skip | req => simp [planSteps, Live.run_add, S.live, stepOf]
-  | accept | reject => exact ⟨fun _ => rfl, fun _ => rfl⟩
+    refine ⟨ha.1.seq hb.1, ?_⟩
+    intro l f hl v
+    simp only [planSteps, stepOf, ha.2 (hb.1.seq hl) v, hb.2 hl v]
+  | «while» c b hb =>
+    have x := add_spec (cond_rep c)
+    have y := x.join (hb.1.seq x)
+    have loop := y.join (hb.1.seq y)
+    refine ⟨loop, ?_⟩
+    intro l f hl v
+    simp only [planSteps, stepOf, S.live, hl v, hb.2 (loop.seq hl) v]
+  | «repeat» b c hb =>
+    have x := add_spec (cond_rep c)
+    have y := x.join (hb.1.seq x)
+    have loop := hb.1.seq (y.join (hb.1.seq y))
+    refine ⟨loop, ?_⟩
+    intro l f hl v
+    simp only [planSteps, stepOf, S.live, hl v, hb.2 ((x.join loop).seq hl) v]
+  | set x a => exact ⟨set_spec x a, fun _ _ => rfl⟩
+  | st w b o a => exact ⟨(add_spec (expr_rep a)).seq (add_spec (one_rep b)), fun _ _ => rfl⟩
+  | skip => exact ⟨empty_spec, fun _ _ => rfl⟩
+  | req c _ => exact ⟨add_spec (cond_rep c), fun _ _ => rfl⟩
+  | accept | reject =>
+    refine ⟨?_, fun _ _ => rfl⟩
+    intro v
+    funext i
+    simp [planSteps, Live.need, S.live]
 
-private def plannedSteps (B : List SlabLin) (N : Nat) (s : S) := (planSteps B N s).2
+private def plannedSteps (B : List SlabLin) (N : Nat) (s : S) := (planSteps B N s).2 (.add ∅)
 
 @[csimp] private theorem stepOf_eq_planned : stepOf = plannedSteps := by
   funext B N s out
-  exact ((planSteps_eq B N s).2 out).symm
+  exact ((planSteps_eq B N s).2 empty_spec out).symm
+
+#assert_std_axioms stepOf_eq_planned
+
+-- A large variable number costs one set entry. The second case combines
+-- a read of the overwritten variable with a terminating arm and a loop.
+#guard Id.run do
+  let p := (planSteps [] 1 (.set 0 (.var 1000000000))).1
+  unless p.gen.size == 1 && p.gen.contains 1000000000 do return false
+  let c := C.cmp .eq (.var 1) (.lit 0)
+  let s := S.seq (.set 4 (.var 4)) (.repeat (.ite c .accept (.set 7 (.var 4))) c)
+  let suffix := Live.add (singletonVar 2)
+  let plan := (planSteps [] 1 s).1.seq suffix
+  return (List.range 256).all fun v =>
+    let want := s.live (v ||| (1 <<< 2))
+    (List.range 8).all fun i => plan.need v.testBit i == want.testBit i
 
 /-! ## The circuit -/
 
