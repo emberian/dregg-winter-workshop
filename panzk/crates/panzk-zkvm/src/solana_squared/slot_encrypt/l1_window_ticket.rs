@@ -33,7 +33,7 @@ use super::{
     ggm_envelope::{
         CheckedTicketRelease, GGM_AEAD_TAG_BYTES, GGM_TAPE_BYTES, GgmEnvelopeError, GgmTicketMaster, GgmTicketVerdict, GgmWrapProfile, NO_TICKET_KEYS,
         SingleUseTicketColumn, SingleUseTicketEnvelope, check_ticket_release, ggm_aad, ggm_aead_key, ggm_ticket_domain, sealing_tape, seals_to,
-        single_use_envelope_seats, single_use_ticket_id, ticket_tree_node, ticket_u_leaf, ticket_verdict, verify_single_use_column, verify_ticket_merkle,
+        single_use_envelope_seats, single_use_ticket_id, ticket_u_leaf, ticket_verdict, verify_single_use_column, verify_ticket_merkle,
     },
     read, vectors,
     wire::{pack, unpack},
@@ -235,20 +235,12 @@ impl L1WindowSeatTree {
             return Err(GgmEnvelopeError::Parameters);
         }
         let tickets = 1u32 << tickets_log2;
-        master.check_slab(setup, tickets)?;
-        let (m, count) = (tickets as usize, 1usize << slabs_log2);
-        let mut packed = Vec::new();
+        let count = 1usize << slabs_log2;
         let mut slabs = Vec::with_capacity(count);
         let mut top = vec![[0u8; 32]; 2 * count];
         for s in 0..count {
             let slab_id = L1_WINDOW_SLAB_FLAG | (first_slab + s as u32);
-            let mut nodes = vec![[0u8; 32]; 2 * m];
-            for j in 0..tickets {
-                nodes[m + j as usize] = master.slab_leaf(setup, slab_id, j, &mut packed)?;
-            }
-            for idx in (1..m).rev() {
-                nodes[idx] = ticket_tree_node(&nodes[2 * idx], &nodes[2 * idx + 1]);
-            }
+            let nodes = master.slab_hashes(setup, slab_id, tickets, None)?;
             top[count + s] = nodes[1];
             slabs.push(nodes);
         }
@@ -299,8 +291,7 @@ impl L1WindowSeatTree {
         if master.member() != self.member || master.epoch() != self.epoch {
             return Err(GgmEnvelopeError::Parameters);
         }
-        let mut u_bytes = Vec::new();
-        master.slab_leaf(setup, slab_id, ticket_j, &mut u_bytes)?;
+        let u_bytes = master.column_bytes(setup, slab_id, ticket_j)?;
         Ok(SingleUseTicketColumn { member: self.member, slab_id, ticket_j, u_bytes, path: self.path(window)? })
     }
 

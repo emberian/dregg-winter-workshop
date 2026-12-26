@@ -2,12 +2,11 @@
 //! Little-endian fixed-width streams. Every caller packs whole bytes.
 pub fn pack(values: impl IntoIterator<Item = i32>, bits: usize) -> Vec<u8> {
     let mut out = Vec::new();
-    pack_into(values, bits, &mut out);
+    append_packed(values, bits, &mut out);
     out
 }
-pub(super) fn pack_into(values: impl IntoIterator<Item = i32>, bits: usize, out: &mut Vec<u8>) {
+pub(super) fn append_packed(values: impl IntoIterator<Item = i32>, bits: usize, out: &mut Vec<u8>) {
     let it = values.into_iter();
-    out.clear();
     out.reserve(it.size_hint().0 * bits / 8);
     let (mut buf, mut len) = (0u64, 0);
     for v in it {

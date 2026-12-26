@@ -48,7 +48,7 @@ use super::{
     ticket_lease::{Owned, Signed, TicketLease, TicketName},
     field::interpolate,
     read, vectors,
-    wire::{compress, decompress, pack, pack_into, unpack},
+    wire::{append_packed, compress, decompress, pack, unpack},
     xof,
 };
 
@@ -140,7 +140,14 @@ const fn prefix_agrees(a: u64, b: u64, bits: u8) -> bool {
     (a ^ b) & prefix_mask(bits) == 0
 }
 
+#[cfg(test)]
+std::thread_local! {
+    static TREE_STEPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 fn ggm_children(parent: &[u8; 32]) -> [Zeroizing<[u8; 32]>; 2] {
+    #[cfg(test)]
+    TREE_STEPS.with(|steps| steps.set(steps.get() + 1));
     let mut raw = Zeroizing::new([0u8; 64]);
     xof(&[b"ssq/ggm-ticket/tree-step/v1", parent]).read(&mut *raw);
     let mut left = Zeroizing::new([0u8; 32]);
@@ -236,13 +243,19 @@ impl GgmTicketMaster {
     }
 
     fn derive_leaf(&self, slab_id: u32, ticket_j: u32) -> Result<Zeroizing<[u8; 32]>, GgmEnvelopeError> {
+        self.subtree(slab_id, ticket_j, 64).map(|(_, seed)| seed)
+    }
+
+    // A prior puncture may leave only a smaller subtree starting at this ticket.
+    fn subtree(&self, slab_id: u32, ticket_j: u32, depth: u8) -> Result<(u8, Zeroizing<Hash>), GgmEnvelopeError> {
         let path = ticket_path(slab_id, ticket_j);
         let node = self
             .nodes
             .iter()
             .find(|n| n.bits <= 64 && prefix_agrees(n.prefix, path, n.bits))
             .ok_or(GgmEnvelopeError::TicketAlreadyPunctured { slab_id, ticket_j })?;
-        Ok(ggm_descend(&node.value, path, node.bits, 64))
+        let depth = depth.max(node.bits);
+        Ok((depth, ggm_descend(&node.value, path, node.bits, depth)))
     }
 
     /// Puncture a prefix of length `target_bits` (`64` for one ticket, `32` for an entire retired slab).
@@ -288,7 +301,7 @@ impl GgmTicketMaster {
 
     const MAX_SLAB_HEIGHT: usize = 16;
 
-    pub(super) fn check_slab(&self, setup: &Setup, tickets_per_slab: u32) -> Result<(), GgmEnvelopeError> {
+    fn check_slab(&self, setup: &Setup, tickets_per_slab: u32) -> Result<(), GgmEnvelopeError> {
         if self.member >= setup.n
             || !tickets_per_slab.is_power_of_two()
             || tickets_per_slab > (1 << Self::MAX_SLAB_HEIGHT)
@@ -298,21 +311,14 @@ impl GgmTicketMaster {
         Ok(())
     }
 
-    pub(super) fn slab_leaf(
-        &self,
-        setup: &Setup,
-        slab_id: u32,
-        j: u32,
-        packed: &mut Vec<u8>,
-    ) -> Result<Hash, GgmEnvelopeError> {
-        let leaf_seed = self.derive_leaf(slab_id, j)?;
+    fn append_column(&self, setup: &Setup, slab_id: u32, j: u32, leaf_seed: &Hash, packed: &mut Vec<u8>) {
         let (mut x, mut x_err) = sample_single_use_short_pair(
             setup,
             self.epoch,
             self.member,
             slab_id,
             j,
-            &leaf_seed,
+            leaf_seed,
         );
         let u = setup.product_plus(&x, &x_err, true);
         for p in &mut x {
@@ -321,8 +327,52 @@ impl GgmTicketMaster {
         for p in &mut x_err {
             p.zeroize();
         }
-        pack_into(u.as_flattened().iter().copied(), setup.bits, packed);
-        Ok(ticket_u_leaf(self.epoch, self.member, slab_id, j, packed))
+        append_packed(u.as_flattened().iter().copied(), setup.bits, packed);
+    }
+
+    pub(super) fn column_bytes(&self, setup: &Setup, slab_id: u32, j: u32) -> Result<Vec<u8>, GgmEnvelopeError> {
+        let seed = self.derive_leaf(slab_id, j)?;
+        let mut packed = Vec::new();
+        self.append_column(setup, slab_id, j, &seed, &mut packed);
+        Ok(packed)
+    }
+
+    // Walk the requested low tickets in order. Each split saves just the right
+    // child. When that stack empties, the next ticket needs a new retained
+    // prefix, or is the first missing ticket in a partially punctured slab.
+    fn visit_slab(
+        &self,
+        setup: &Setup,
+        slab_id: u32,
+        tickets: u32,
+        columns: Option<&mut Vec<u8>>,
+        mut visit: impl FnMut(u32, Hash),
+    ) -> Result<(), GgmEnvelopeError> {
+        self.check_slab(setup, tickets)?;
+        let height = tickets.trailing_zeros() as u8;
+        let mut right = Vec::with_capacity(height as usize);
+        let keep = columns.is_some();
+        let mut scratch = Vec::new();
+        let packed = columns.unwrap_or(&mut scratch);
+        for j in 0..tickets {
+            let (mut depth, mut seed) = match right.pop() {
+                Some(next) => next,
+                None => self.subtree(slab_id, j, 64 - height)?,
+            };
+            while depth < 64 {
+                let [l, r] = ggm_children(&seed);
+                depth += 1;
+                right.push((depth, r));
+                seed = l;
+            }
+            if !keep {
+                packed.clear();
+            }
+            let start = packed.len();
+            self.append_column(setup, slab_id, j, &seed, packed);
+            visit(j, ticket_u_leaf(self.epoch, self.member, slab_id, j, &packed[start..]));
+        }
+        Ok(())
     }
 
     /// The manifest needs just the root. Reuse one column and retain at most one
@@ -333,19 +383,34 @@ impl GgmTicketMaster {
         slab_id: u32,
         tickets_per_slab: u32,
     ) -> Result<Hash, GgmEnvelopeError> {
-        self.check_slab(setup, tickets_per_slab)?;
         let mut pending = [[0; 32]; Self::MAX_SLAB_HEIGHT + 1];
-        let mut packed = Vec::new();
-        for j in 0..tickets_per_slab {
-            let mut hash = self.slab_leaf(setup, slab_id, j, &mut packed)?;
+        self.visit_slab(setup, slab_id, tickets_per_slab, None, |j, mut hash| {
             // The set bits of j mark the pending subtrees before leaf j.
             let height = j.trailing_ones() as usize;
             for left in &pending[..height] {
                 hash = ticket_tree_node(left, &hash);
             }
             pending[height] = hash;
-        }
+        })?;
         Ok(pending[tickets_per_slab.trailing_zeros() as usize])
+    }
+
+    /// Window proofs keep the Merkle heap but regenerate individual columns.
+    pub(super) fn slab_hashes(
+        &self,
+        setup: &Setup,
+        slab_id: u32,
+        tickets: u32,
+        columns: Option<&mut Vec<u8>>,
+    ) -> Result<Vec<Hash>, GgmEnvelopeError> {
+        self.check_slab(setup, tickets)?;
+        let m = tickets as usize;
+        let mut nodes = vec![[0; 32]; 2 * m];
+        self.visit_slab(setup, slab_id, tickets, columns, |j, hash| nodes[m + j as usize] = hash)?;
+        for idx in (1..m).rev() {
+            nodes[idx] = ticket_tree_node(&nodes[2 * idx], &nodes[2 * idx + 1]);
+        }
+        Ok(nodes)
     }
 
     /// Build the public [`TicketSlabTree`] of single-use columns `u_{i, 0..M}` for `slab_id`
@@ -357,24 +422,15 @@ impl GgmTicketMaster {
         tickets_per_slab: u32,
     ) -> Result<TicketSlabTree, GgmEnvelopeError> {
         self.check_slab(setup, tickets_per_slab)?;
-        let m = tickets_per_slab as usize;
-        let mut columns_packed = Vec::with_capacity(m);
-        let mut tree_nodes = vec![[0u8; 32]; 2 * m];
-
-        for j in 0..tickets_per_slab {
-            let mut packed = Vec::new();
-            tree_nodes[m + j as usize] = self.slab_leaf(setup, slab_id, j, &mut packed)?;
-            columns_packed.push(packed);
-        }
-        for idx in (1..m).rev() {
-            tree_nodes[idx] = ticket_tree_node(&tree_nodes[2 * idx], &tree_nodes[2 * idx + 1]);
-        }
+        let stride = setup.k * D * setup.bits / 8;
+        let mut columns_packed = Vec::with_capacity(tickets_per_slab as usize * stride);
+        let tree_nodes = self.slab_hashes(setup, slab_id, tickets_per_slab, Some(&mut columns_packed))?;
         Ok(TicketSlabTree {
             epoch: self.epoch,
             member: self.member,
             slab_id,
             tickets_per_slab,
-            bits: setup.bits,
+            stride,
             columns_packed,
             tree_nodes,
         })
@@ -473,8 +529,8 @@ pub struct TicketSlabTree {
     member: usize,
     slab_id: u32,
     tickets_per_slab: u32,
-    bits: usize,
-    columns_packed: Vec<Vec<u8>>,
+    stride: usize,
+    columns_packed: Vec<u8>,
     tree_nodes: Vec<Hash>,
 }
 
@@ -513,12 +569,12 @@ impl TicketSlabTree {
             path.push(self.tree_nodes[idx ^ 1]);
             idx >>= 1;
         }
-        let _ = self.bits;
+        let start = ticket_j as usize * self.stride;
         Ok(SingleUseTicketColumn {
             member: self.member,
             slab_id: self.slab_id,
             ticket_j,
-            u_bytes: self.columns_packed[ticket_j as usize].clone(),
+            u_bytes: self.columns_packed[start..start + self.stride].to_vec(),
             path,
         })
     }
@@ -2239,9 +2295,29 @@ mod tests {
     fn streamed_slab_roots_match_opening_trees() {
         let setup = Setup::new_single_use([0x23; 32], 64).unwrap();
         let mut master = GgmTicketMaster::from_seed(17, 9, [0x42; 32]);
-        for count in [1, 2, 4, 64, 256] {
-            let tree = master.build_slab_tree(&setup, 3, count).unwrap();
-            assert_eq!(master.build_slab_root(&setup, 3, count), Ok(tree.root()));
+        assert!(master.puncture_excluded(2, 7));
+        for setup in [&setup, &Setup::new([0x23; 32], 64).unwrap()] {
+            for (slab, count) in [(0, 1), (3, 2), (3, 4), (u32::MAX, 8), (3, 64)] {
+                let tree = master.build_slab_tree(setup, slab, count).unwrap();
+                assert_eq!(master.build_slab_root(setup, slab, count), Ok(tree.root()));
+                assert_eq!(tree.columns_packed.len(), count as usize * setup.k * D * setup.bits / 8);
+                for j in 0..count {
+                    let opened = tree.open_column(j).unwrap();
+                    let bytes = master.column_bytes(setup, slab, j).unwrap();
+                    assert_eq!(opened.u_bytes, bytes);
+                    let leaf = ticket_u_leaf(9, 17, slab, j, &bytes);
+                    assert_eq!(verify_ticket_merkle(leaf, j as usize, &opened.path), tree.root());
+                }
+            }
+        }
+        let fresh = GgmTicketMaster::from_seed(17, 9, [0x42; 32]);
+        for count in [1u32, 8, 256] {
+            let expected = 64 - count.trailing_zeros() as usize + count as usize - 1;
+            TREE_STEPS.with(|steps| steps.set(0));
+            let tree = fresh.build_slab_tree(&setup, 3, count).unwrap();
+            TREE_STEPS.with(|steps| assert_eq!(steps.replace(0), expected));
+            assert_eq!(fresh.build_slab_root(&setup, 3, count), Ok(tree.root()));
+            TREE_STEPS.with(|steps| assert_eq!(steps.get(), expected));
         }
         for count in [0, 3, 1 << 17] {
             assert_eq!(master.build_slab_root(&setup, 3, count), Err(GgmEnvelopeError::Parameters));
