@@ -11,7 +11,8 @@ of the sBPF entry region takes 20 seconds and 2 GB, and the fixed-point verifier
 does not survive one. The compiler only names words it has allocated, so the property is a theorem.
 
 * `Below M st`: every word the compiler's state `st` names (its values, its memoized and enable
-  words, all operands of its AND and multiplication rows, the running `ok`, `status` and `fuel`, the ports of its effects) is below `M`.
+  words, all operands of its AND and multiplication rows, the running `ok`, `status` and `fuel`, and
+  the words named by its effects) is below `M`.
 * `below_stepOp`, `below_fold`: an operation keeps it when the words it leaves allocated are below
   `M` and the field slots' words are too (`SlotsIn`: a field value names allocated slots only).
 * `tidyOp`: what an operation carries itself: a static read is at a shift or at row 0, a hosted
@@ -77,16 +78,21 @@ theorem lb_bare {l : WordLin} {i : Nat} (h : bareWord? l = some i) (hl : LB M l)
 
 /-! ## 2. States -/
 
-/-- The words of an effect's ports. -/
+/-- The lane words named by an effect, including its ports. Field rows and slots
+are separate indices, with the slot layout handled in `below_stepX`. -/
 def portWordsOf : Effect → List Nat
   | .call p => p.vals
   | .read en a f s => [en, a, f, s]
-  | .alloc en _ cells => en :: cells.flatMap fun c => [c.1, c.2.1, c.2.2]
+  | .alloc en ptr cells => en :: ptr :: cells.flatMap fun c => [c.1, c.2.1, c.2.2]
   | .hash en ins outs => en :: (ins ++ outs)
   | .hashAl ins outs => ins ++ outs
   | .look p => p.portVals
   | .tread p => p.portVals
-  | _ => []
+  | .mul a b lo hi => [a, b, lo, hi]
+  | .block _ ins outs => ins ++ outs
+  | .twistRd _ cell en a => [en, a, twInc cell, twOh cell, twRv cell, twT cell]
+  | .twistWr cell v => [v, twInc cell, twOh cell, twRv cell, twT cell]
+  | .field .. => []
 
 /-- A fixed row is row 0. -/
 def rowZ : StaticAt → Bool
@@ -191,6 +197,19 @@ structure Below (M : Nat) (st : RSt) : Prop where
     ¬ Below M { st with muls := ⟨WordLin.zero, WordLin.zero, WordLin.zero, WordLin.word M⟩ :: st.muls } := by
   intro st h
   exact Nat.lt_irrefl M ((lb_word _).mp (h.muls _ List.mem_cons_self).2.2.2)
+
+/-- An effect alone cannot name a product operand outside the lane, even if
+the multiplication row list is unchanged. -/
+#tooth tooth_mul_effect : ∀ {st : RSt} {b lo hi : Nat},
+    ¬ Below M { st with effects := [.mul M b lo hi] } := by
+  intro st b lo hi h
+  exact Nat.lt_irrefl M ((h.eff _ List.mem_cons_self).1 M List.mem_cons_self)
+
+/-- The allocation pointer must fit even when the cell list is empty. -/
+#tooth tooth_alloc_pointer : ∀ {st : RSt} {en : Nat},
+    ¬ Below M { st with effects := [.alloc en M []] } := by
+  intro st en h
+  exact Nat.lt_irrefl M ((h.eff _ List.mem_cons_self).1 M (List.mem_cons_of_mem _ List.mem_cons_self))
 
 /-- A state that only adds values, effects and rows keeps it. -/
 theorem Below.add {s s' : RSt} (h : Below M s) (es : List WordLin) (fx : List Effect) (he : s'.env = s.env ++ es)
@@ -639,7 +658,7 @@ theorem below_stepOp {st : RSt} (h : Below M st) (op : SOp) (hop : tidyOp M op =
         · exact ⟨(lb_word _).mpr ea, (lb_word _).mpr eb, (lb_word _).mpr (by omega), (lb_word _).mpr (by omega)⟩
         · exact h2.muls r hr)
       (by simp; omega)
-      (by simp [portWordsOf, rowOk])
+      (by simp [portWordsOf, rowOk]; omega)
   | ltu a b =>
     obtain ⟨h1, hx⟩ := below_gate h .bor (val st a) (val st b) (V a) (V b) hM
     exact below_push h1 ((lb_shift _ _).mpr hx)
@@ -735,8 +754,9 @@ theorem below_stepOp {st : RSt} (h : Below M st) (op : SOp) (hop : tidyOp M op =
     refine ⟨fun x hx => ?_, trivial⟩
     simp only [portWordsOf, List.flatMap_cons, List.flatMap_nil, List.append_nil, List.cons_append, List.nil_append,
       List.mem_cons, List.not_mem_nil, or_false] at hx
-    rcases hx with rfl | rfl | rfl | rfl | rfl | rfl | rfl
+    rcases hx with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl
     · exact e1
+    · omega
     · omega
     · exact hd 0
     · exact hd 1
@@ -872,14 +892,20 @@ theorem below_stepOp {st : RSt} (h : Below M st) (op : SOp) (hop : tidyOp M op =
         | none => show 0 < M; omega
         | some x => exact e1 x (List.mem_of_getElem? hk)
       · omega
+    have out : ∀ x ∈ (List.range c.val.outputWords).map
+        (fun j => blockWord c.val r.1 r.2.next (c.val.outputOffset + j)), x < M := by
+      intro x hx
+      obtain ⟨j, hj, rfl⟩ := List.mem_map.mp hx
+      have := List.mem_range.mp hj
+      exact bounded _ (by omega)
     refine b1.add _ [_] rfl rfl rfl rfl rfl rfl rfl rfl (.append ?_ b1.rows) b1.muls
-      (lb_words fun x hx => ?_) (by simp [portWordsOf, rowOk])
+      (lb_words out) ?_
     · intro row hr
       obtain ⟨orig, ho, rfl⟩ := List.mem_map.mp (List.mem_reverse.mp hr)
       exact tidyRow_rename (List.all_eq_true.mp hrows orig ho) bounded
-    · obtain ⟨j, hj, rfl⟩ := List.mem_map.mp hx
-      have := List.mem_range.mp hj
-      exact bounded _ (by omega)
+    · intro e he
+      rw [List.mem_singleton.mp he]
+      exact ⟨fun x hx => (List.mem_append.mp hx).elim (e1 x) (out x), trivial⟩
   | twistRd p cell c a =>
     have hT : twT cell < M := of_decide_eq_true hop
     have hv : twRv cell < M := Nat.lt_trans (Nat.lt_succ_self _) hT
@@ -890,7 +916,7 @@ theorem below_stepOp {st : RSt} (h : Below M st) (op : SOp) (hop : tidyOp M op =
       (.cons ⟨(lb_shift _ _).mpr ee, (lb_word _).mpr ea,
           lb_xor ((lb_word _).mpr hT) (lb_shiftLinId (lb_not ((lb_word _).mpr ee)) _)⟩
         (.cons (row_pin en hv lb_zero) b2.rows)) b2.muls
-      (by simp [hv]) (by simp [portWordsOf, rowOk])
+      (by simp [hv]) (by unfold twT at hT; simp [portWordsOf, rowOk, twInc, twOh, twRv, twT]; omega)
   | twistWr cell v =>
     have hT : twT cell < M := of_decide_eq_true hop
     have hv : twRv cell < M := by unfold twRv; unfold twT at hT; omega
@@ -899,7 +925,7 @@ theorem below_stepOp {st : RSt} (h : Below M st) (op : SOp) (hop : tidyOp M op =
     exact b1.add [] [_] (List.append_nil _).symm rfl rfl rfl rfl rfl rfl rfl
       (.cons ⟨lb_not ((lb_shift _ _).mpr hT), lb_xor ((lb_word _).mpr hv) ((lb_word _).mpr ev),
         (lb_word _).mpr hi⟩ b1.rows) b1.muls
-      (by simp) (by simp [portWordsOf, rowOk])
+      (by simp) (by unfold twT at hT; simp [portWordsOf, rowOk, twInc, twOh, twRv, twT]; omega)
   | reserve n => exact h.add [] [] (List.append_nil _).symm rfl rfl rfl rfl rfl rfl rfl h.rows h.muls (by simp) (by simp)
   | extLin _ _ => exact h
   | extMul _ _ => exact h
@@ -1243,8 +1269,10 @@ theorem region_fits (src : SemSrc) (hops : src.ops.all (tidyOp (compile src).cir
       · cases ha; exact List.mem_cons_of_mem _ List.mem_cons_self
     · obtain ⟨c, hc, rfl⟩ := List.mem_map.mp hp
       refine ⟨Or.inr List.mem_cons_self, fun x hx => ?_, fun a ha => ?_⟩
-      · exact List.mem_cons_of_mem _ (List.mem_flatMap.mpr ⟨c, hc, List.mem_cons_of_mem _ hx⟩)
-      · cases ha; exact List.mem_cons_of_mem _ (List.mem_flatMap.mpr ⟨c, hc, List.mem_cons_self⟩)
+      · exact List.mem_cons_of_mem _ (List.mem_cons_of_mem _
+          (List.mem_flatMap.mpr ⟨c, hc, List.mem_cons_of_mem _ hx⟩))
+      · cases ha; exact List.mem_cons_of_mem _ (List.mem_cons_of_mem _
+          (List.mem_flatMap.mpr ⟨c, hc, List.mem_cons_self⟩))
   have p3 := port Effect.lookupHashPorts fun e p hp => by
     cases e <;> simp only [Effect.lookupHashPorts, List.not_mem_nil] at hp
     rw [List.mem_singleton.mp hp]
@@ -1293,6 +1321,7 @@ theorem region_fits (src : SemSrc) (hops : src.ops.all (tidyOp (compile src).cir
       · obtain ⟨tg, _, rfl⟩ := Option.map_eq_some_iff.mp hkp; rfl
     | _ => simp [staticPortOf] at hkp
 
+#assert_std_axioms tooth_mul_effect tooth_alloc_pointer
 #assert_std_axioms tooth_cache_operand tooth_row_operand tooth_high_limb tidyRow_rename row_gate row_stop
 #assert_std_axioms floor_le tidy_mono tidySrc_sound below_stepOp below_stepX below_fold compile_below region_fits
 

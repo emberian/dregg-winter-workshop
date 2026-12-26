@@ -268,6 +268,33 @@ theorem room_observations {r : Room} {T U : Trace} {d : Dig} {rounds : Nat} {dom
 section
 variable {R : Type}
 
+/-- Two accepted traces opening the same root describe the same touched words,
+calls, exit and units outside the stated exceptions, even across different rooms. -/
+theorem same_of_checked_root [LawfulIntegralDomain R] [DecidableEq R] (S : List R) (hS : S.Nodup) {rounds : Nat} {dom : UInt8} {T P : Trace} {d : Dig}
+    (hT : Checked sparseCallBook rounds dom T d) (hP : Checked sparseCallBook rounds dom P d) {st st' : Stmt} (sized : st.Sized) (sized' : st'.Sized) {salt salt' : Dig}
+    (e : d = sparseRoot st (spongeH rounds dom) salt) (e' : d = sparseRoot st' (spongeH rounds dom) salt') :
+    (st.Proves ∧ st'.Proves ∧ Same st st') ∨
+      (Clash (spongeH rounds dom) T.spongeRel (sparseBlocks st (spongeH rounds dom) salt) ∨ Clash (spongeH rounds dom) P.spongeRel (sparseBlocks st' (spongeH rounds dom) salt') ∨
+        Clash (spongeH rounds dom) P.spongeRel (sparseBlocks st (spongeH rounds dom) salt)) ∨
+      (∃ c ∈ T.checks (R := R) sparseCallBook, c.Small S) ∨ ∃ c ∈ P.checks (R := R) sparseCallBook, c.Small S := by
+  rcases sparseCallBook_trace_sound S hS T hT.sat rounds dom hT.tab hT.comp hT.perm hT.plain hT.mode hT.entry hT.copy hT.en hT.region hT.status hT.fuel st sized salt
+    (hT.root.trans e) with ok | bad | few
+  rotate_left
+  · exact .inr (.inl (.inl bad))
+  · exact .inr (.inr (.inl few))
+  rcases sparseCallBook_trace_sound S hS P hP.sat rounds dom hP.tab hP.comp hP.perm hP.plain hP.mode hP.entry hP.copy hP.en hP.region hP.status hP.fuel st' sized' salt'
+    (hP.root.trans e') with ok' | bad | few
+  rotate_left
+  · exact .inr (.inl (.inr (.inl bad)))
+  · exact .inr (.inr (.inr few))
+  rcases trace_runs sparseCallBook sparseCallBook_linksWF sparseCallBook_costs S hS P hP.sat rounds dom hP.tab hP.comp hP.perm hP.plain hP.mode hP.entry
+    hP.copy hP.en hP.region hP.status with ⟨hrec, hroot, hH⟩ | few
+  · rcases one_run hH hP.fuel hrec sized sized' (hroot.trans (hP.root.trans e)) (hroot.trans (hP.root.trans e')) with same | bad | bad
+    · exact .inl ⟨ok, ok', same⟩
+    · exact .inr (.inl (.inr (.inr bad)))
+    · exact .inr (.inl (.inr (.inl bad)))
+  · exact .inr (.inr (.inr few))
+
 /-- The padded proof preserves the pinned entry, its fuel bound and the ordered
 enabled records. Its table layout is computed from the room. Outside the stated
 exceptions both proofs establish the same touched words, calls, exit and units. -/
@@ -287,23 +314,7 @@ theorem padding_is_inert [LawfulIntegralDomain R] [DecidableEq R] (S : List R) (
   refine ⟨pinP, pinP.2.trans pin.2.symm, ?_, full.layout hP.mode hP.plain pinP.1, fuel_within pinP hP.entry, ?_⟩
   · rw [extension]
     exact pad_enabled fun t ht w hw => (idle t ht w hw).1
-  rcases sparseCallBook_trace_sound S hS T hT.sat rounds dom hT.tab hT.comp hT.perm hT.plain hT.mode hT.entry hT.copy hT.en hT.region hT.status hT.fuel st sized salt
-    (hT.root.trans e) with ok | bad | few
-  rotate_left
-  · exact .inr (.inl (.inl bad))
-  · exact .inr (.inr (.inl few))
-  rcases sparseCallBook_trace_sound S hS P hP.sat rounds dom hP.tab hP.comp hP.perm hP.plain hP.mode hP.entry hP.copy hP.en hP.region hP.status hP.fuel st' sized' salt'
-    (hP.root.trans e') with ok' | bad | few
-  rotate_left
-  · exact .inr (.inl (.inr (.inl bad)))
-  · exact .inr (.inr (.inr few))
-  rcases trace_runs sparseCallBook sparseCallBook_linksWF sparseCallBook_costs S hS P hP.sat rounds dom hP.tab hP.comp hP.perm hP.plain hP.mode hP.entry
-    hP.copy hP.en hP.region hP.status with ⟨hrec, hroot, hH⟩ | few
-  · rcases one_run hH hP.fuel hrec sized sized' (hroot.trans (hP.root.trans e)) (hroot.trans (hP.root.trans e')) with same | bad | bad
-    · exact .inl ⟨ok, ok', same⟩
-    · exact .inr (.inl (.inr (.inr bad)))
-    · exact .inr (.inl (.inr (.inl bad)))
-  · exact .inr (.inr (.inr few))
+  exact same_of_checked_root S hS hT hP sized sized' e e'
 
 end
 
@@ -342,5 +353,6 @@ end PanZk.Zkvm.PrivateTier
   PanZk.Zkvm.PrivateTier.fills_read
   PanZk.Zkvm.PrivateTier.Fills.layout
   PanZk.Zkvm.PrivateTier.room_observations
+  PanZk.Zkvm.PrivateTier.same_of_checked_root
   PanZk.Zkvm.PrivateTier.padding_is_inert
   PanZk.Zkvm.PrivateTier.tooth_extra_lane_changes_room
