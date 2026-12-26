@@ -1,6 +1,7 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
 import Dsig.Compiler.SlabLinElim
 import Dsig.Tactics.StdAxioms
+import Dsig.Tooth
 
 /-!
 # Passes whose cuts do not line up, and arms run before their branch
@@ -194,68 +195,209 @@ def elimSplit {keep : List Nat} {c c' : SlabCall.Circuit} {kept : Array Nat}
 
 /-! ## A pass of witnesses as a skew pass
 
-For a statement `x`, the witnesses of a relation are the states of a computation in which a run goes from any
-witness to any other (`witnesses`): a pass of witnesses has no states between its ends. A `Split` is then a skew
-pass whose states are the target's witnesses, read in the source by `extract`, entered and left at every one
-(`Split.toSkew`). It can be left from every entrance whatever the target has run to, and entered from every
-exit whatever the source has run to, because `complete` lifts each source witness (`observable_toSkew`,
-`realizable_toSkew`). Linear elimination has both (`observable_elim`, `realizable_elim`), and so does a chain of
-two of them composed as skew passes (`observable_elim_comp`, `realizable_elim_comp`). -/
+For each public statement we can submit satisfying witnesses in batches. States record
+the witnesses already delivered in order. Runs record *how they were batched*. Thus two
+runs between the same endpoints may differ, and no run can rewind or rewrite a delivery.
+At an entrance the pass has just lifted a source submission. At an exit it has just
+extracted a target submission. We keep the original of each submission, since elimination
+can discard unused words and extracting after lifting need not return the same function.
+-/
 
-/-- The witnesses of `R` at `x`, any one reaching any other. -/
-def witnesses {X W : Type} (R : X → W → Prop) (x : X) : Comp where
-  Ob := {w // R x w}
-  Hom _ _ := Unit
-  id _ := ()
-  comp _ _ := ()
-  id_comp _ := rfl
-  comp_id _ := rfl
-  assoc _ _ _ := rfl
+/-- The ordered batches sent between two histories. -/
+def Delivery {A : Type} (old new : List A) := {bs : List (List A) // old ++ bs.flatten = new}
+
+def deliveries (A : Type) : Comp where
+  Ob := List A
+  Hom := Delivery
+  id _ := ⟨[], List.append_nil _⟩
+  comp f g := ⟨f.val ++ g.val, by rw [List.flatten_append, ← List.append_assoc, f.property, g.property]⟩
+  id_comp _ := Subtype.ext (List.nil_append _)
+  comp_id _ := Subtype.ext (List.append_nil _)
+  assoc _ _ _ := Subtype.ext (List.append_assoc ..)
+
+abbrev witnesses {X W : Type} (R : X → W → Prop) (x : X) : Comp :=
+  deliveries {w // R x w}
+
+namespace Delivery
+
+variable {A B : Type}
+
+/-- Past submissions retain their side of origin. The latest one is still available in batches. -/
+abbrev Entry (A B : Type) := List (A ⊕ B) × List (List A)
+abbrev Exit (A B : Type) := List (A ⊕ B) × List (List B)
+abbrev State (A B : Type) := Entry A B ⊕ Exit A B
+
+def history : State A B → List (A ⊕ B)
+  | .inl (past, bs) => past ++ bs.flatten.map Sum.inl
+  | .inr (past, bs) => past ++ bs.flatten.map Sum.inr
+
+/-- A handover archives the previous submission before processing the next one.
+An empty submission changes direction without changing either history. -/
+inductive Transfer (A B : Type) : State A B → State A B → Type where
+  | observe (e : Entry A B) (bs : List (List B)) :
+    Transfer A B (.inl e) (.inr (history (.inl e), bs))
+  | realize (l : Exit A B) (bs : List (List A)) :
+    Transfer A B (.inr l) (.inl (history (.inr l), bs))
+
+def read (get : B → A) (s : State A B) := (history s).map (Sum.elim id get)
+def write (put : A → B) (s : State A B) := (history s).map (Sum.elim put id)
+
+/-- Project each new batch in the direction prescribed by its origin. -/
+def source (get : B → A) {s t : State A B} (h : Transfer A B s t) : Delivery (read get s) (read get t) := by
+  cases h with
+  | observe e bs =>
+    exact ⟨bs.map (List.map get), by
+      simp only [read, history, List.map_append, List.map_map, Function.comp_def, Sum.elim_inr,
+        ← List.map_flatten]⟩
+  | realize l bs =>
+    exact ⟨bs, by simp [read, history, List.map_map, Function.comp_def]⟩
+
+def target (put : A → B) {s t : State A B} (h : Transfer A B s t) : Delivery (write put s) (write put t) := by
+  cases h with
+  | observe e bs =>
+    exact ⟨bs, by simp [write, history, List.map_map, Function.comp_def]⟩
+  | realize l bs =>
+    exact ⟨bs.map (List.map put), by
+      simp only [write, history, List.map_append, List.map_map, Function.comp_def, Sum.elim_inl,
+        ← List.map_flatten]⟩
+
+def pass (put : A → B) (get : B → A) : Skew (deliveries A) (deliveries B) where
+  Ob := State A B
+  Hom := Transfer A B
+  absOb := read get
+  conOb := write put
+  abs := source get
+  con := target put
+  Enter := Entry A B
+  Leave := Exit A B
+  enter := Sum.inl
+  leave := Sum.inr
+
+end Delivery
+
+/-- Visit exactly the reached target state. The connecting run must be the identity. -/
+def ExactObservable {A C : Comp} (P : Skew A C) : Prop :=
+  ∀ (e : P.Enter) {z : C.Ob} (f : C.Hom (P.conOb (P.enter e)) z),
+    ∃ (l : P.Leave) (g : P.Hom (P.enter e) (P.leave l)) (k : C.Hom z (P.conOb (P.leave l))),
+      P.con g = C.comp f k ∧ z = P.conOb (P.leave l) ∧ HEq k (C.id z)
+
+/-- Visit exactly the reached source state, even for a lossy compiler pass. -/
+def ExactRealizable {A C : Comp} (P : Skew A C) : Prop :=
+  ∀ (l : P.Leave) {z : A.Ob} (f : A.Hom (P.absOb (P.leave l)) z),
+    ∃ (e : P.Enter) (g : P.Hom (P.leave l) (P.enter e)) (k : A.Hom z (P.absOb (P.enter e))),
+      P.abs g = A.comp f k ∧ z = P.absOb (P.enter e) ∧ HEq k (A.id z)
+
+section
+variable {A M C : Comp} {P : Skew A C} {U : Skew A M} {L : Skew M C}
+
+theorem ExactObservable.observable (h : ExactObservable P) : Observable P := by
+  intro e z f
+  obtain ⟨l, g, k, hk, _⟩ := h e f
+  exact ⟨l, g, k, hk⟩
+
+theorem ExactRealizable.realizable (h : ExactRealizable P) : Realizable P := by
+  intro l z f
+  obtain ⟨e, g, k, hk, _⟩ := h l f
+  exact ⟨e, g, k, hk⟩
+
+theorem ExactObservable.comp (hU : ExactObservable U) (hL : ExactObservable L) :
+    ExactObservable (Skew.comp U L) := by
+  rintro ⟨eu, el, fl⟩ z f
+  obtain ⟨ll, g, k, hk⟩ := hL el f
+  obtain ⟨lu, h, d, hd, _⟩ := hU eu (M.comp fl (L.abs g))
+  exact ⟨⟨lu, ll, d⟩, ofRoundTrip fl d h g hd.symm, k, hk⟩
+
+theorem ExactRealizable.comp (hU : ExactRealizable U) (hL : ExactRealizable L) :
+    ExactRealizable (Skew.comp U L) := by
+  rintro ⟨lu, ll, dr⟩ z f
+  obtain ⟨eu, g, k, hk⟩ := hU lu f
+  obtain ⟨el, h, fl, hf, _⟩ := hL ll (M.comp dr (U.con g))
+  exact ⟨⟨eu, el, fl⟩, ofReturnTrip dr fl g h hf.symm, k, hk⟩
+end
 
 section
 variable {X W V : Type} {R : X → W → Prop} {S : X → V → Prop}
 
-/-- A pass of witnesses at `x` as a skew pass: a state is a witness of the target, read in the source by `extract`. -/
-def Split.toSkew (p : Split R S) (x : X) : Skew (witnesses R x) (witnesses S x) where
-  Ob := {v // S x v}
-  Hom _ _ := Unit
-  absOb v := ⟨p.extract x v.1, p.sound x v.1 v.2⟩
-  conOb v := v
-  abs _ := ()
-  con _ := ()
-  Enter := {v // S x v}
-  Leave := {v // S x v}
-  enter v := v
-  leave v := v
+def Split.toSkew (p : Split R S) (x : X) : Skew (witnesses R x) (witnesses S x) :=
+  Delivery.pass (fun w => ⟨p.lift x w.1, p.complete x w.1 w.2⟩)
+    (fun v => ⟨p.extract x v.1, p.sound x v.1 v.2⟩)
 
-theorem observable_toSkew (p : Split R S) (x : X) : Observable (p.toSkew x) :=
-  fun _ {z} _ => ⟨z, (), (), rfl⟩
+theorem observable_toSkew (p : Split R S) (x : X) : ExactObservable (p.toSkew x) := by
+  intro e z f
+  obtain ⟨bs, h⟩ := f
+  let out := (Delivery.history (.inl e), bs)
+  let g : (p.toSkew x).Hom ((p.toSkew x).enter e) ((p.toSkew x).leave out) :=
+    Delivery.Transfer.observe e bs
+  have hz : z = (p.toSkew x).conOb ((p.toSkew x).leave out) :=
+    h.symm.trans ((p.toSkew x).con g).property
+  subst hz
+  exact ⟨out, g, (witnesses S x).id _, ((witnesses S x).comp_id ((p.toSkew x).con g)).symm, rfl, HEq.rfl⟩
 
-theorem realizable_toSkew (p : Split R S) (x : X) : Realizable (p.toSkew x) :=
-  fun _ {z} _ => ⟨⟨p.lift x z.1, p.complete x z.1 z.2⟩, (), (), rfl⟩
+theorem realizable_toSkew (p : Split R S) (x : X) : ExactRealizable (p.toSkew x) := by
+  intro l z f
+  obtain ⟨bs, h⟩ := f
+  let out := (Delivery.history (.inr l), bs)
+  let g : (p.toSkew x).Hom ((p.toSkew x).leave l) ((p.toSkew x).enter out) :=
+    Delivery.Transfer.realize l bs
+  have hz : z = (p.toSkew x).absOb ((p.toSkew x).enter out) :=
+    h.symm.trans ((p.toSkew x).abs g).property
+  subst hz
+  exact ⟨out, g, (witnesses R x).id _, ((witnesses R x).comp_id ((p.toSkew x).abs g)).symm, rfl, HEq.rfl⟩
 end
+
+/-- The two schedules have the same endpoints. A replacement by one big batch
+would lose the intermediate boundary and violate the coherence equation. -/
+#tooth delivery_batch_boundaries :
+    ∃ f g : (deliveries Nat).Hom [] [1, 2], f ≠ g := by
+  refine ⟨⟨[[1], [2]], rfl⟩, ⟨[[1, 2]], rfl⟩, ?_⟩
+  intro h
+  have bad : [[1], [2]] = [[1, 2]] := congrArg Subtype.val h
+  contradiction
+
+#tooth delivery_cannot_rewrite :
+    ¬ Nonempty ((deliveries Nat).Hom [1] [2]) := by
+  rintro ⟨bs, h⟩
+  simp at h
+
+/-- A pair of identity passes agrees on the entire delivered history. The
+composition still rejects merging two batches on just one side. -/
+#tooth skew_rejects_rebatch :
+    let U := Delivery.pass (id : Nat → Nat) id
+    let e : U.Ob := .inl ([], [])
+    let a : U.Ob := .inr ([], [[1], [2]])
+    let b : U.Ob := .inr ([], [[1, 2]])
+    let u : U.Hom e a := Delivery.Transfer.observe ([], []) [[1], [2]]
+    let l : U.Hom e b := Delivery.Transfer.observe ([], []) [[1, 2]]
+    let f : (deliveries Nat).Hom (U.conOb e) (U.absOb e) := ⟨[], rfl⟩
+    let d : (deliveries Nat).Hom (U.absOb b) (U.conOb a) := ⟨[], rfl⟩
+    ¬ ∃ g : JoinedHom U U (flushed U U (u := e) (l := e) f) (drained U U (u := a) (l := b) d),
+      g.u = u ∧ g.l = l := by
+  intro U e a b u l f d h
+  have bad : [[1, 2]] = [[1], [2]] :=
+    congrArg Subtype.val ((companion_conjoint (U := U) (L := U) f d u l).mp h)
+  contradiction
 
 section
 variable {keep keep' : List Nat} {c c' c'' : SlabCall.Circuit} {kept kept' : Array Nat}
 
 theorem observable_elim (h : SlabLinElim.elimCompact keep c = some (c', kept)) (pub : List (BitVec 64)) :
-    Observable ((elimSplit h).toSkew pub) :=
+    ExactObservable ((elimSplit h).toSkew pub) :=
   observable_toSkew _ pub
 
 theorem realizable_elim (h : SlabLinElim.elimCompact keep c = some (c', kept)) (pub : List (BitVec 64)) :
-    Realizable ((elimSplit h).toSkew pub) :=
+    ExactRealizable ((elimSplit h).toSkew pub) :=
   realizable_toSkew _ pub
 
 /-- Two eliminations, the second on what the first left, composed as skew passes, can be left as one. -/
 theorem observable_elim_comp (h : SlabLinElim.elimCompact keep c = some (c', kept))
     (h' : SlabLinElim.elimCompact keep' c' = some (c'', kept')) (pub : List (BitVec 64)) :
-    Observable (Skew.comp ((elimSplit h).toSkew pub) ((elimSplit h').toSkew pub)) :=
-  observable_comp (observable_toSkew _ pub) (observable_toSkew _ pub)
+    ExactObservable (Skew.comp ((elimSplit h).toSkew pub) ((elimSplit h').toSkew pub)) :=
+  ExactObservable.comp (observable_toSkew _ pub) (observable_toSkew _ pub)
 
 theorem realizable_elim_comp (h : SlabLinElim.elimCompact keep c = some (c', kept))
     (h' : SlabLinElim.elimCompact keep' c' = some (c'', kept')) (pub : List (BitVec 64)) :
-    Realizable (Skew.comp ((elimSplit h).toSkew pub) ((elimSplit h').toSkew pub)) :=
-  realizable_comp (realizable_toSkew _ pub) (realizable_toSkew _ pub)
+    ExactRealizable (Skew.comp ((elimSplit h).toSkew pub) ((elimSplit h').toSkew pub)) :=
+  ExactRealizable.comp (realizable_toSkew _ pub) (realizable_toSkew _ pub)
 end
 
 /-! ## Arms before their branch -/
@@ -336,7 +478,8 @@ theorem alias_refuted {a : Cell} {v w : Val} (h : v ≠ w) : put (fun _ => w) a 
 end
 
 #assert_std_axioms companion_conjoint observable_comp realizable_comp Split.iff elimSplit observable_elim_comp realizable_elim_comp
-  spec_sound spec_isSome spec_eq
+  ExactObservable.observable ExactRealizable.realizable observable_toSkew realizable_toSkew observable_elim realizable_elim
+  delivery_batch_boundaries delivery_cannot_rewrite skew_rejects_rebatch spec_sound spec_isSome spec_eq
   trap_refuted load_before_store alias_refuted
 
 end Dsig.Compiler.SkewPass
