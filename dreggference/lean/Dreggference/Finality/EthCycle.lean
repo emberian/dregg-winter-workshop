@@ -63,6 +63,17 @@ def Claimed (agg : Aggregate) (x : List (BitVec 64)) : Prop :=
 def Publishes (n : Network) (p : Update × Committee) (q : Entry) : Prop :=
   p.2.root sha = signerOf q.pub ∧ p.1.bits = bitsOfPub q.pub ∧ p.1.signingRoot n = msgOf q.pub
 
+/-- The signed message is checked in bytes by the step circuit. Transport
+that equality back to the public word alongside the signer and bitmap. -/
+theorem publishes_of_signature_bytes {n : Network} {p : Update × Committee} {q : Entry}
+    (root : p.2.root sha = signerOf q.pub)
+    (bits : bitsOfPub q.pub = p.1.bits)
+    (signed : (p.1.signingRoot n).toList = (msgOf q.pub).toList) :
+    Publishes n p q :=
+  ⟨root, bits.symm, Vector.toList_inj.1 signed⟩
+
+#assert_std_axioms publishes_of_signature_bytes
+
 /-- Reconstruct the ordered list of public claims from the updates in the receipt. -/
 theorem claimed_fields {n : Network} {ps : List (Update × Committee)} {es : List Entry}
     (h : Jaune.List.Forall₂ (Publishes n) ps es) :
@@ -223,7 +234,7 @@ theorem registered_step (agg : Aggregate) (n : Network) (dom : Word) (e0 : Nat)
   have msg := stepBlocked_sound (fun bytes _ _ => bytes = (msgOf x).toList)
     n dom e0 hdom he0 h _ w hc (c := cm) (σ := σ) (hroot.trans hsig)
     (congrArg Vector.toList hmsg.symm)
-  exact ⟨_, _, st, hroot, hbits.symm, Vector.toList_inj.1 msg.signed.2⟩
+  exact ⟨_, _, st, publishes_of_signature_bytes hroot hbits msg.signed.2⟩
 
 /-! ## Applications from the bootstrap's store are a `Receipt` -/
 
