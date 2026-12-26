@@ -177,7 +177,41 @@ def begin_ (H : H_) (m : Mind Reflex) : World :=
     made.getD (start m)
   else start m
 
-instance : Hashable World := ⟨fun w => mixHash (hash w.s.bytes) (mixHash (hash w.slot) (mixHash (hash w.port) (hash (reprStr w.first, w.robbed, w.paid.map fun r => r.map (·.toNat)))))⟩
+-- The search sees only 64-bit fingerprints. Keep those exact, but start the
+-- byte fold at the hash of the shared mind instead of copying its encoding
+-- through every append in Agent.bytes for every successor.
+private def stateHash (s : S) : UInt64 := hash s.bytes
+
+private def mindHash (m : Mind Reflex) : UInt64 :=
+  if m = mind then hash mind.bytes
+  else if m = .vk brain then hash (Mind.vk (R := Reflex) brain).bytes
+  else if m = .vk asker then hash (Mind.vk (R := Reflex) asker).bytes
+  else hash m.bytes
+
+private def stateHashFast (s : S) : UInt64 :=
+  let fields := [listed w s.memory, w s.episode, listed Letter.bytes s.inbox, maybe Cut.bytes s.cut,
+    w s.treasury, w s.epoch, w s.spent, maybe w s.wakeAt, listed Due.bytes s.dues,
+    maybe (fun (d, n) => key d ++ w n) s.next, listed AssetVault.bytes s.assetVaults, listed AssetDue.bytes s.assetDues]
+  fields.foldl (fun h bs => bs.foldl (fun h b => mixHash h (hash b)) h) (mindHash s.mind)
+
+@[csimp] private theorem stateHash_eq_fast : stateHash = stateHashFast := by
+  funext s
+  have prefixEq : mindHash s.mind = hash s.mind.bytes := by
+    unfold mindHash
+    split
+    · rename_i h; rw [h]
+    split
+    · rename_i h; rw [h]
+    split
+    · rename_i h; rw [h]
+    · rfl
+  unfold stateHashFast
+  rw [prefixEq]
+  change s.bytes.foldl (fun h b => mixHash h (hash b)) 7 = _
+  simp only [Agent.bytes, List.foldl_append, List.foldl_cons, List.foldl_nil]
+  rfl
+
+instance : Hashable World := ⟨fun w => mixHash (stateHash w.s) (mixHash (hash w.slot) (mixHash (hash w.port) (hash (reprStr w.first, w.robbed, w.paid.map fun r => r.map (·.toNat)))))⟩
 
 def tell : Act_ → String
   | .wait => "a block"
