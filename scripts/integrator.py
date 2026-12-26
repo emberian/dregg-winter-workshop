@@ -1604,7 +1604,8 @@ def run_gate(src, g, exes, mem, limit, lg, who, threads, sbf=SBF / "current", vi
     if tree and not on:
         cmd = enter(tree, cmd, src / g["dir"])
     if on:                                           # a directory of AWAY_AT/run with the executables and Solana programs. A mount shows all at the paths of this machine
-        go = (f"exec bwrap --unshare-pid --dev-bind / / --proc /proc --tmpfs /home --bind /home/ember /home/ember --dir {GATE} --bind {AWAY_AT}/trees/{tree.name}/src {GATE}/src --bind {AWAY_AT}/trees/{tree.name}/debug {GATE}/target/debug --bind {AWAY_AT}/run {HEAVY_BINS} "
+        # Each has a network of its own, loopback alone: two gates of the node's process tests took one port, and one was red for that.
+        go = (f"exec bwrap --unshare-pid --unshare-net --dev-bind / / --proc /proc --tmpfs /home --bind /home/ember /home/ember --dir {GATE} --bind {AWAY_AT}/trees/{tree.name}/src {GATE}/src --bind {AWAY_AT}/trees/{tree.name}/debug {GATE}/target/debug --bind {AWAY_AT}/run {HEAVY_BINS} "
               f"--bind {AWAY_AT}/admissions {ROOT}/admissions --die-with-parent --chdir {shlex.quote(str(src / g['dir']))} env TMPDIR={AWAY_AT}/tmp "
               + " ".join(shlex.quote(f"{k}={v}") for k, v in env.items()) + f" bash -c {shlex.quote(cmd)}\n")
         away(f"cat > {AWAY_AT}/run/{on}/go.sh", go)
