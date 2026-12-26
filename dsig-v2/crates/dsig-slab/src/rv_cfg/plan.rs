@@ -1,104 +1,12 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 use super::*;
+use crate::cfg_slab::{Book, Table, Tables, record};
 use crate::twist::mem_port::{MemAccess, MemPortCo, digits_vars};
 use crate::{
-    IntMulCo, Layout, LinkHost, LinkTarget, MulShape, PointerLinkCo, RaggedRegionSpec,
-    RaggedSimdWordAndCo, SegId, TargetPart, Wiring,
+    IntMulCo, LinkHost, LinkTarget, MulShape, PointerLinkCo, RaggedRegionSpec, RaggedSimdWordAndCo,
+    SegId, Wiring,
 };
-use dsig_binfield::mosaic_gbf2::MosaicSubcubeDesc;
 use dsig_field::rng::XofRng;
-
-#[derive(Default)]
-struct Tables(Vec<(String, usize)>);
-
-fn log(n: usize) -> usize {
-    n.trailing_zeros() as usize
-}
-
-impl Tables {
-    fn add(&mut self, vars: usize) -> SegId {
-        let k = self.0.len();
-        self.0.push((format!("cfg{k}"), vars));
-        SegId(k)
-    }
-
-    fn layout(&self) -> Result<(Layout, MosaicSubcubeDesc)> {
-        let names: Vec<_> = self.0.iter().map(|(name, k)| (name.as_str(), *k)).collect();
-        let layout = Layout::new(&names).map_err(backend)?;
-        let sizes: Vec<_> = self
-            .0
-            .iter()
-            .enumerate()
-            .map(|(i, (_, k))| (i as u32, *k as u32))
-            .collect();
-        let desc = MosaicSubcubeDesc::pack_layout(&sizes);
-        // The slab and Mosaic both pack largest-first, breaking ties by ID.
-        // Check actual offsets before using any suffix selector.
-        if layout.bit_vars() > 30
-            || desc
-                .slots
-                .iter()
-                .any(|s| layout.segment(SegId(s.table_id as usize)).offset as u64 != s.base_offset)
-        {
-            return Err(RvCfgError::Capacity);
-        }
-        Ok((layout, desc))
-    }
-}
-
-#[derive(Clone, Copy)]
-struct Table {
-    id: SegId,
-    lanes: usize,
-    stride: usize,
-}
-
-impl Table {
-    fn new(t: &mut Tables, count: usize, width: usize) -> Self {
-        let lanes = log(count);
-        let stride = 6 + log(width);
-        Self {
-            id: t.add(lanes + stride),
-            lanes,
-            stride,
-        }
-    }
-
-    fn part(self, n: usize) -> TargetPart {
-        TargetPart {
-            seg: self.id,
-            entry_vars: self.lanes,
-            slot_vars: self.stride,
-            columns: (0..n).map(|i| i * 64).collect(),
-        }
-    }
-
-    fn target(self, n: usize, indexed: bool) -> LinkTarget {
-        LinkTarget {
-            parts: vec![self.part(n)],
-            indexed,
-        }
-    }
-
-    fn host(self, t: &mut Tables, ports: Vec<LinkPort>) -> LinkHost {
-        let ptr_seg = t.add(6 + self.lanes + log(ports.len().next_power_of_two()));
-        LinkHost {
-            seg: self.id,
-            lane_vars: self.lanes,
-            stride_vars: self.stride,
-            ptr_seg,
-            ports,
-        }
-    }
-}
-
-fn record(en_word: usize, vals: impl IntoIterator<Item = usize>) -> LinkPort {
-    LinkPort {
-        en_word,
-        addr_word: None,
-        val_words: vals.into_iter().collect(),
-    }
-}
 
 struct LaneGroup {
     region: usize,
@@ -108,13 +16,7 @@ struct LaneGroup {
 }
 
 pub(super) struct Plan<'a> {
-    pub layout: Layout,
-    pub rows: RaggedSimdWordAndCo<'a>,
-    pub mul: Vec<IntMulCo>,
-    pub links: Vec<PointerLinkCo>,
-    pub ram: MemPortCo,
-    pub wiring: Wiring,
-    pub statement: Vec<u8>,
+    pub book: Book<'a>,
     groups: Vec<LaneGroup>,
     first_cell: u64,
     root: SegId,
@@ -353,13 +255,17 @@ impl<'a> Plan<'a> {
         statement.extend_from_slice(&(output.len() as u64).to_le_bytes());
         statement.extend_from_slice(output);
         Ok(Self {
-            layout,
-            rows,
-            mul,
-            links,
-            ram,
-            wiring,
-            statement,
+            book: Book {
+                tag: b"dsig-slab/rv-cfg/v1",
+                magic: b"RVCFGP01",
+                layout,
+                rows,
+                mul,
+                links,
+                ram,
+                wiring,
+                statement,
+            },
             groups,
             first_cell: shape.pages.address(0),
             root: root.id,
@@ -377,12 +283,12 @@ impl<'a> Plan<'a> {
         w: &Witness<'_>,
         rng: &mut XofRng,
     ) -> Result<Vec<u64>> {
-        let range = |s| self.layout.word_range(s);
-        let mut data = vec![0; self.layout.words()];
-        for &(i, x) in &self.wiring.fixed_words {
+        let range = |s| self.book.layout.word_range(s);
+        let mut data = vec![0; self.book.layout.words()];
+        for &(i, x) in &self.book.wiring.fixed_words {
             data[i] = x;
         }
-        for slice in &self.wiring.fixed_word_slices {
+        for slice in &self.book.wiring.fixed_word_slices {
             for (i, &x) in slice.values.iter().enumerate() {
                 data[slice.start_bit / 64 + i * slice.stride_words] = x;
             }
@@ -511,15 +417,16 @@ impl<'a> Plan<'a> {
         if clocks[0] != w.mem.len() / 24 || clocks[2] != w.output.len() {
             return Err(RvCfgError::Io);
         }
-        for link in &self.links {
-            link.fill_pointers(&self.layout, &mut data);
+        for link in &self.book.links {
+            link.fill_pointers(&self.book.layout, &mut data);
         }
-        self.ram
-            .fill(&self.layout, &mut data)
+        self.book
+            .ram
+            .fill(&self.book.layout, &mut data)
             .map_err(|_| RvCfgError::Memory)?;
-        rng.rebind(b"rv-cfg/prover/v1", &[&self.statement], &[&data]);
-        for m in &self.mul {
-            m.fill_mask(&self.layout, &mut data, rng);
+        rng.rebind(b"rv-cfg/prover/v1", &[&self.book.statement], &[&data]);
+        for m in &self.book.mul {
+            m.fill_mask(&self.book.layout, &mut data, rng);
         }
         Ok(data)
     }

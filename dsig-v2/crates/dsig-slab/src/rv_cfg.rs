@@ -34,26 +34,8 @@ use crate::{LinkPort, LoadedSlabCircuit};
 use dsig_binfield::mosaic_gbf2::MosaicSubcubeDesc;
 use dsig_field::keccak::{DOMAIN_IDEAL_ORACLE, turboshake256};
 
-pub use proof::RvCfgMode;
-
-type Result<T> = std::result::Result<T, RvCfgError>;
-
-#[derive(Debug, PartialEq, Eq)]
-pub enum RvCfgError {
-    Key,
-    Witness,
-    Capacity,
-    Transition,
-    Memory,
-    Io,
-    Region(usize),
-    Proof,
-    Backend(String),
-}
-
-fn backend(e: impl std::fmt::Debug) -> RvCfgError {
-    RvCfgError::Backend(format!("{e:?}"))
-}
+pub use crate::cfg_slab::{CfgError as RvCfgError, CfgMode as RvCfgMode};
+use crate::cfg_slab::{Result, backend};
 
 const PREFIX: usize = 81;
 const STEP: usize = 33;

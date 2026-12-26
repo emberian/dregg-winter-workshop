@@ -52,6 +52,7 @@ pub mod binext_mul;
 mod bit_stream;
 pub mod blinded_port;
 pub mod carried_public;
+mod cfg_slab;
 pub mod channel;
 pub mod claim_batch;
 mod claim_batch_lean;
