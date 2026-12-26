@@ -1092,8 +1092,11 @@ pub struct LoadedSlabCircuit {
     shout_batches: Vec<ShoutTableBatch>,
     /// A projection word fixed to `1`, every read port's enable (when there are reads).
     one: Option<usize>,
-    /// The v2 blocks as written (templates, not instances).
-    blocks: Vec<RowBlock>,
+    /// SLRN names blocks in file order. Only nonempty AND templates with instances enter the system.
+    raw_to_system_block: Vec<Option<usize>>,
+    /// Flat rows that SLRN can address, excluding projections, and the start of the flat reads.
+    flat_rows: usize,
+    block_reads: usize,
     /// The arx call blocks (none for an `SLBC` circuit).
     arx: Vec<SlabArxBlock>,
     /// The `SLCL` call blocks other than arx ones.
@@ -1401,7 +1404,9 @@ impl LoadedSlabCircuit {
             reads: Vec::new(),
             shout_batches: Vec::new(),
             one: None,
-            blocks: Vec::new(),
+            raw_to_system_block: Vec::with_capacity(n_blocks),
+            flat_rows: n_and,
+            block_reads: 0,
             arx: Vec::new(),
             calls: Vec::new(),
             call_index: Vec::new(),
@@ -1411,9 +1416,12 @@ impl LoadedSlabCircuit {
         };
         // Keep v2 block AND templates compact inside `WordSystem` (zero unrolling of block AND rows).
         for b in &blocks {
-            if !b.and_rows.is_empty() && b.count > 0 {
+            let index = (!b.and_rows.is_empty() && b.count > 0).then(|| {
+                let index = c.system.blocks.len();
                 c.system.push_block(b.to_word_block());
-            }
+                index
+            });
+            c.raw_to_system_block.push(index);
         }
         for [a, b, lin_c] in &and_rows {
             c.system.push_lin(a, b, lin_c);
@@ -1429,7 +1437,7 @@ impl LoadedSlabCircuit {
         for (i, rd) in instance_reads.chain(reads).enumerate() {
             c.lower_read(i, rd)?;
         }
-        c.blocks = blocks;
+        c.block_reads = c.reads.len() - n_reads;
         if !c.reads.is_empty() {
             c.one = Some(c.slot(WordLin::from_const(1)));
         }
@@ -1561,9 +1569,12 @@ impl LoadedSlabCircuit {
     /// module docs) in order. Input `k` of the file takes `values[source_k]`. The result is not
     /// checked here: [`Self::check_witness`] decides whether it satisfies the circuit.
     pub fn run(&self, slrn: &[u8], values: &[u64]) -> Result<Vec<u64>, SlabCircuitError> {
-        let block_reads: usize = self.blocks.iter().map(|b| b.count * b.reads.len()).sum();
-        let block_rows: usize = self.blocks.iter().map(|b| b.count * b.and_rows.len()).sum();
-        let flat_rows = self.and_rows - block_rows;
+        let flat_rows = self.flat_rows;
+        let run_block = |block: usize| {
+            self.raw_to_system_block.get(block).copied().flatten()
+                .and_then(|k| self.system.blocks.get(k))
+                .ok_or(SlabCircuitError::Malformed("run block out of range"))
+        };
         let mut r = Reader { bytes: slrn, pos: 0 };
         if &r.take::<4>()? != SLRN_MAGIC || r.u32()? != SLRN_V1 {
             return Err(SlabCircuitError::Malformed("magic or version"));
@@ -1599,9 +1610,7 @@ impl LoadedSlabCircuit {
                 }
                 kind @ (3 | 4) => {
                     let (dst, block, instance, row) = (r.u32()?, r.u32()?, r.u32()?, r.u32()?);
-                    let Some(blk) = self.system.blocks.get(block) else {
-                        return Err(SlabCircuitError::Malformed("run block out of range"));
-                    };
+                    let blk = run_block(block)?;
                     if dst >= self.num_words || instance >= blk.count || row >= blk.template_rows() {
                         return Err(SlabCircuitError::Malformed("run block definition out of range"));
                     }
@@ -1629,9 +1638,7 @@ impl LoadedSlabCircuit {
                         self.system.eval_flat_row(idx, &w)
                     } else {
                         let (block, instance, row) = (r.u32()?, r.u32()?, r.u32()?);
-                        let Some(blk) = self.system.blocks.get(block) else {
-                            return Err(SlabCircuitError::Malformed("run block out of range"));
-                        };
+                        let blk = run_block(block)?;
                         if instance >= blk.count || row >= blk.template_rows() {
                             return Err(SlabCircuitError::Malformed("run block definition out of range"));
                         }
@@ -1656,9 +1663,7 @@ impl LoadedSlabCircuit {
                         self.system.eval_flat_row(idx, &w)
                     } else {
                         let (block, instance, row) = (r.u32()?, r.u32()?, r.u32()?);
-                        let Some(blk) = self.system.blocks.get(block) else {
-                            return Err(SlabCircuitError::Malformed("run block out of range"));
-                        };
+                        let blk = run_block(block)?;
                         if instance >= blk.count || row >= blk.template_rows() {
                             return Err(SlabCircuitError::Malformed("run block definition out of range"));
                         }
@@ -1684,9 +1689,7 @@ impl LoadedSlabCircuit {
                         (self.system.eval_flat_row(idx, &w), self.system.eval_flat_row(midx, &w))
                     } else {
                         let (block, instance, row, mrow) = (r.u32()?, r.u32()?, r.u32()?, r.u32()?);
-                        let Some(blk) = self.system.blocks.get(block) else {
-                            return Err(SlabCircuitError::Malformed("run block out of range"));
-                        };
+                        let blk = run_block(block)?;
                         if instance >= blk.count || row >= blk.template_rows() || mrow >= blk.template_rows() {
                             return Err(SlabCircuitError::Malformed("run block definition out of range"));
                         }
@@ -1725,7 +1728,7 @@ impl LoadedSlabCircuit {
                 }
                 11 => {
                     let (dst, idx) = (r.u32()?, r.u32()?);
-                    let Some(rd) = self.reads.get(block_reads.saturating_add(idx)) else {
+                    let Some(rd) = self.reads.get(self.block_reads.saturating_add(idx)) else {
                         return Err(SlabCircuitError::Malformed("run read out of range"));
                     };
                     let table = &self.tables[rd.table];
@@ -1923,7 +1926,7 @@ impl LoadedSlabCircuit {
 
     /// The number of v2 blocks (`0` for a v1 circuit).
     pub fn block_count(&self) -> usize {
-        self.blocks.len()
+        self.raw_to_system_block.len()
     }
 
     /// The word of the extended system holding `lin`: the witness word itself when `lin` is one
@@ -5790,6 +5793,38 @@ mod tests {
         w[16] = w[0] & w[1];
         w[17] = w[13];
         (vec![w[16]], w)
+    }
+
+    #[test]
+    fn slab_circuit_v2_run_uses_file_block_numbers() {
+        let blocks = [
+            block_bytes(4, 4, &block_refs(), &[], &[template_read()]),
+            block_bytes(4, 4, &block_refs(), &[template_and()], &[]),
+            block_bytes(0, 4, &block_refs(), &[template_and()], &[]),
+        ];
+        let c = LoadedSlabCircuit::from_slbc_bytes(&slbc(&blocks, &[flat_and()], &[flat_read()])).unwrap();
+        assert_eq!((c.block_count(), c.system.blocks.len()), (3, 1));
+        let (io, expected) = blocked_witness();
+        // Supply the even words, addresses, table and flat read. Define the four odd words and flat AND.
+        let plan = |block| {
+            let mut bytes = b"SLRN".to_vec();
+            bytes.extend(u32s(&[1, 13]));
+            for i in (0..8).step_by(2).chain(8..16).chain([17]) {
+                bytes.extend(u32s(&[i, i]));
+            }
+            bytes.extend(u32s(&[5]));
+            for i in 0..4 {
+                bytes.extend(u32s(&[3, 2 * i + 1, block, i, 0]));
+            }
+            bytes.extend(u32s(&[0, 16, 0]));
+            bytes
+        };
+        let w = c.run(&plan(1), &expected).unwrap();
+        assert_eq!(w, expected);
+        for block in [0, 2, 3] {
+            assert_eq!(c.run(&plan(block), &expected), Err(SlabCircuitError::Malformed("run block out of range")));
+        }
+        c.check_witness(&io, &w).unwrap();
     }
 
     #[test]
