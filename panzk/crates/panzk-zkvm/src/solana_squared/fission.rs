@@ -19,9 +19,11 @@ use std::sync::OnceLock;
 use dsig_binfield::{BinZkProfile, Destination};
 
 use super::basket_market::Store;
+use super::fission_child::ProvedPool;
 use super::fission_clmm::ranges::OrdersLeg;
 use super::fission_lob::{LobLeg, MakerFilled};
-use super::step::{LIMIT, Root, chain, h, narrow, wide};
+use super::step::claims::leg_usage;
+use super::step::{LIMIT, Root, chain, h, narrow, orders, wide};
 use super::{Asset, Delta, Digest, Key, LegStatement, NATIVE};
 use crate::bushel_host::digest50;
 use crate::sem_vm::{SemExecution, SemHidingPolicy, SemOutcome, SemProveOptions, SemVmError, SemVmProgram, SemVmStatement, SemVmZkProof, StateAbi};
@@ -403,6 +405,9 @@ pub struct Book {
     pub(super) flow: RefCell<Option<std::sync::Arc<super::shielded_amm::OpenedFlow>>>,
     filled: RefCell<BTreeMap<Place, Slips>>,
     venues: RefCell<BTreeMap<Place, Proved>>,
+    /// How many of a place's orders one-time keys signed ([`Self::ordered`]), and the venues whose proof another proof takes in ([`Self::proved`]).
+    ordered: RefCell<BTreeMap<Place, u64>>,
+    taken: RefCell<BTreeSet<Place>>,
     /// The makers whose quotes were seen: the number each quote names, and the account whose leg it is.
     makers: RefCell<Vec<(Place, u64, Key)>>,
     /// What private children pay for their orders, less what was delivered for them: by transaction and order, the lamports of each.
@@ -425,6 +430,21 @@ impl Book {
     /// Check the leg of an owner's account, but for what [`Self::settle`] checks.
     pub(super) fn filled(&self, ledger: &Digest, st: &LegStatement, f: &Filled) -> Result<(), String> {
         self.owners(st, f, None, &f.order.digest(ledger, &st.key, st.nonce))
+    }
+
+    /// Check the leg of an account under one-time keys by an order that its holder signed, but for what [`Self::settle`] checks.
+    pub(super) fn ordered(&self, inst: &Root, vk: &Digest, st: &LegStatement, f: &orders::Filled) -> Result<(), String> {
+        let claim = narrow(&st.tx).and_then(|tx| f.claim(&tx)?.digest(inst)).ok_or("an order that is not paid so")?;
+        if wide(&claim) != leg_usage(inst, vk, st) {
+            return Err("another leg than the order's".into());
+        }
+        if !f.good(inst) {
+            return Err("an order that its owner did not sign, or past its last slot".into());
+        }
+        let at = (st.tx, wide(&f.order.market), f.order.asset);
+        *self.ordered.borrow_mut().entry(at).or_default() += 1;
+        self.add(at, vec![f.slip()]);
+        Ok(())
     }
 
     /// [`Self::filled`] for an order with a limit.
@@ -532,6 +552,13 @@ impl Book {
         self.venue(st, p.key.asset, Proved { orders: p.orders, fills: p.fills, makers: Vec::new() })
     }
 
+    /// [`Self::pool`] for a market whose proof another takes in, of the shape called `shape`.
+    pub(super) fn proved(&self, st: &LegStatement, p: &ProvedPool, shape: &Root) -> Result<(), String> {
+        p.verify_leg(st, shape)?;
+        self.taken.borrow_mut().insert((st.tx, st.key, p.key.asset));
+        self.venue(st, p.key.asset, Proved { orders: p.orders, fills: p.fills, makers: Vec::new() })
+    }
+
     /// [`Self::pool`] for a concentrated-liquidity pool.
     pub(super) fn clmm(&self, st: &LegStatement, p: &OrdersLeg, profile: BinZkProfile) -> Result<(), String> {
         p.verify_leg(st, profile)?;
@@ -553,7 +580,7 @@ impl Book {
     }
 
     /// Check that the legs by orders are the orders of the venues' proofs, all of them, in the proofs' order (Lean `batch_fills`,
-    /// `clmm_batch_fills`, `lob_batch_fills`), and that every quote is of the account its book's ring has under the maker's number.
+    /// `clmm_batch_fills`, `lob_batch_fills`), each signed in the way that its venue's proof goes with, and that every quote is of the account its book's ring has under the maker's number.
     /// Every order a private child pays for is delivered, once. The stores of a market of baskets move what its leg leaves to them (Lean
     /// `stores_are_the_port`). Whoever a house was called by signed the transaction.
     pub fn settle(&self) -> Result<(), String> {
@@ -588,6 +615,11 @@ impl Book {
         let same = |((a, l), (b, p)): ((&Place, &Slips), (&Place, &Proved))| a == b && l.orders == p.orders && chain(&l.blocks) == p.fills;
         if filled.len() != venues.len() || !filled.iter().copied().zip(venues.iter()).all(same) {
             return Err("the orders of a pool's proof are not the legs'".into());
+        }
+        // A proof of a batch takes a pool's proof in with the orders that one-time keys signed, and with no others; and it takes in no such order without its pool's.
+        let (ordered, taken) = (self.ordered.borrow(), self.taken.borrow());
+        if filled.iter().copied().any(|(at, l)| ordered.get(at).copied().unwrap_or(0) != if taken.contains(at) { l.orders } else { 0 }) {
+            return Err("orders of another kind than their pool's proof goes with".into());
         }
         let ringed = |(at, n, key): &(Place, u64, Key)| {
             venues.get(at).and_then(|p| p.makers.get(usize::try_from(n.checked_sub(1)?).ok()?)).is_some_and(|k| k == key)

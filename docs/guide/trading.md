@@ -12,6 +12,15 @@ A committee's network can begin with these places to trade, and with [markets of
 
 An order goes to the one place that it names. Nothing compares the places for you: ask `/markets/quote` at each.
 
+## Where L1 checks proofs
+
+A network whose `/network` says `"settledBy": "proof"` has none of the places above for a public account: Solana takes nobody's word for an order's leg, and their proofs are ones that it cannot be shown. Where such a network settles [many batches by one proof](provers.md#when-more-batches-come-than-solana-takes-one-by-one), it begins with a plain pool of its own for public accounts, which `GET /state` shows as `provedPool` with its account, its fee and its reserves. The prover of a batch takes the proof of that pool's orders into the proof of the batch, so Solana checks one proof and is shown nothing of the orders. A network whose `/state` has no `provedPool` takes the orders of private notes alone.
+
+- **Whose orders it takes.** Those of accounts under one-time keys. Send `fission_order` with `signer_pubkey_hex` empty, and in `signature_hex` the one-time signature, for the account's present number, of `orders::Order::said` in `panzk/crates/panzk-zkvm/src/solana_squared/step/orders.rs`. The order names the pool's account.
+- **How it is filled.** At the pool's price, in the next batch, or not at all where that is less than your `least`. The `fee` is paid either way, and the account's number is used up either way. The answer has `paid`, which is `"0"` for an order that was not filled.
+- **How many.** Eight in a batch. The ninth is told to come with the next.
+- **What is refused.** An order that an Ed25519 key signed, and all that `/market` takes: the concentrated pool, the books, the hall and the markets of claims have proofs that a batch's proof does not read. A batch with one of them would never settle.
+
 ## Who is on the other side
 
 **The house** is a key that the network's operator has. It made the first liquidity, it has the offers of the first book, and it answers every batch of the hall in which somebody else has an order. It gives the test money too. A batch's orders are public before the batch is made, so whoever has that key could trade against orders it has seen. It is for test networks.

@@ -52,12 +52,14 @@ use panzk_zkvm::solana_squared::shielded_amm::{
     Buy, Consolidation, FlowBatch, FlowSelfSettle, HidingKey, HidingLeg, Op as ShieldedOp, Opening as TxOpening, Proven, Routed, SLOTS, ShieldedKey, ShieldedLeg, Spend, Swap as ShieldedSwap, View as ShieldedView, WayOut,
 };
 use panzk_zkvm::solana_squared::step::stuck::StuckProof;
+use panzk_zkvm::solana_squared::fission_child::ProvedPool;
 use panzk_zkvm::solana_squared::step::child::{ChildLeg, Code, Settles};
+use panzk_zkvm::solana_squared::step::orders::{Filled as OrderFilled, Order as ProvedOrder};
 use panzk_zkvm::solana_squared::polytope_margin::settlement::{Cover, Destination, Position};
 use panzk_zkvm::solana_squared::step::claims::{Claim, ClaimBundle, EvItem};
 use panzk_zkvm::solana_squared::step::fold::Told;
 use panzk_zkvm::solana_squared::step::{
-    BatchZk, HiddenBatch, Moves, ProvingTape, Root,
+    BatchZk, HiddenBatch, Moves, ProvingTape, Root, Signature,
 };
 use panzk_zkvm::solana_squared::vault::{FloorSpec, VaultProof};
 use panzk_zkvm::solana_squared::{Account, Deposit};
@@ -1260,6 +1262,9 @@ fn room_for_accounts_is_taken_for_so_many_calls_and_written_one_way() {
 const MESSAGE: u8 = 7;
 /// The tag of the leg of a ledger below.
 const CHILD: u8 = 41;
+/// The tags of the leg of a pool whose proof a batch's proof takes in, and of the leg of one of its orders.
+const PROVED_POOL: u8 = 42;
+const ORDERED: u8 = 43;
 const BROUGHT: u8 = 14;
 const PANEL: u8 = 44;
 /// The tag of what shows that a call does not run.
@@ -1496,6 +1501,20 @@ pub fn write_claim_proof(w: &mut BinWriter, p: &Proof) -> Result<(), String> {
         Proof::Child(l) => {
             w.u8(CHILD);
             write_child_leg(w, l);
+        }
+        Proof::ProvedPool(l) => {
+            w.u8(PROVED_POOL);
+            write_pool_key(w, &l.key);
+            w.root(&l.shape);
+            w.u64(l.orders);
+            w.root(&l.fills);
+            w.u64(l.ret0);
+            w.u64(l.fuel_out);
+            w.bytes(&l.proof);
+        }
+        Proof::Ordered(f) => {
+            w.u8(ORDERED);
+            write_ordered(w, f);
         }
         Proof::Step(p) => {
             w.u8(13);
@@ -1895,16 +1914,18 @@ fn read_child_leg(r: &mut BinReader<'_>) -> Option<ChildLeg> {
     })
 }
 
-/// A leg of a ledger inside this one, as a prover's job has it.
-pub fn encode_child_leg(l: &ChildLeg) -> Vec<u8> {
-    let mut w = BinWriter::new();
-    write_child_leg(&mut w, l);
-    w.finish()
+/// An order that a one-time key signed, and what it was paid.
+fn write_ordered(w: &mut BinWriter, f: &OrderFilled) {
+    [&f.key, &f.commitment, &f.vk, &f.order.market].into_iter().for_each(|k| w.root(k));
+    w.bool(f.order.sell);
+    [f.order.asset, f.order.amount, f.order.least, f.order.fee, f.order.last, f.paid, f.slot].into_iter().for_each(|n| w.u64(n));
+    w.bytes(&f.signature.to_bytes());
 }
 
-pub fn decode_child_leg(b: &[u8]) -> Option<ChildLeg> {
-    let mut r = BinReader::new(b);
-    read_child_leg(&mut r).filter(|_| r.is_empty())
+fn read_ordered(r: &mut BinReader<'_>) -> Option<OrderFilled> {
+    let (key, commitment, vk, market, sell) = (r.root()?, r.root()?, r.root()?, r.root()?, r.bool()?);
+    let order = ProvedOrder { market, sell, asset: r.u64()?, amount: r.u64()?, least: r.u64()?, fee: r.u64()?, last: r.u64()? };
+    Some(OrderFilled { key, commitment, vk, order, paid: r.u64()?, slot: r.u64()?, signature: Signature::from_bytes(r.slice(1 << 16)?)? })
 }
 
 #[test]
@@ -1945,6 +1966,16 @@ pub fn decode_claim_proof(b: &[u8]) -> Option<Proof> {
 pub fn read_claim_proof(r: &mut BinReader<'_>) -> Option<Proof> {
     Some(match r.u8()? {
         CHILD => Proof::Child(Box::new(read_child_leg(r)?)),
+        PROVED_POOL => Proof::ProvedPool(Box::new(ProvedPool {
+            key: read_pool_key(r)?,
+            shape: r.root()?,
+            orders: r.u64()?,
+            fills: r.root()?,
+            ret0: r.u64()?,
+            fuel_out: r.u64()?,
+            proof: Arc::new(r.vec(MOST_SPAN)?),
+        })),
+        ORDERED => Proof::Ordered(Box::new(read_ordered(r)?)),
         13 => {
             let (chain, message) = (r.fixed()?, r.vec(65_536)?);
             let called = (0..r.u32().filter(|n| *n <= 64)?).map(|_| r.root()).collect::<Option<_>>()?;
@@ -2430,7 +2461,8 @@ pub enum MempoolAction {
         lane_hex: String,
         order_wire_hex: String,
     },
-    /// Submit a signed `ProofFission` public AMM swap order (`cpmmFissionBook`).
+    /// Submit a signed `ProofFission` public AMM swap order (`cpmmFissionBook`). With an Ed25519 signature it is for the first pool, where a committee checks its leg. With `signer_pubkey_hex`
+    /// empty, `signature_hex` is the one-time signature of [`panzk_zkvm::solana_squared::step::orders::Order::said`], for the pool whose orders a batch's proof takes in ([`crate::book::ProvedPoolEnv`]).
     FissionOrder {
         owner_key: Root,
         signer_pubkey_hex: String,
@@ -3313,7 +3345,7 @@ pub enum ProverJob {
         seq: u64,
         room_name: String,
         tape_wire_hex: String,
-        /// The claims that are legs of ledgers inside, by their places, and what shows each ([`encode_child_leg`]): the proof takes those in, and does not leave them.
+        /// The claims that the proof takes in and does not leave, by their places, and what shows each ([`encode_claim_proof`]): the legs of ledgers inside, and those of a pool and its orders.
         #[serde(default)]
         inside: Vec<(u32, String)>,
     },

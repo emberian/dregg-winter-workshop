@@ -10,7 +10,8 @@
 //! * a leg of the account of private notes and of the pool that it trades with ([`claim_run::shielded`]). The program carries the account's rule out itself, in some tens of
 //!   calls, and the owners' proofs are checked beside it, each in an account of the verifier's program that the account's key names ([`SlabCheck`]).
 //!
-//! A leg of a ledger inside this one ([`crate::below`]) is none of them: the proof that L1 is given has taken in the proof that shows it.
+//! A leg of a ledger inside this one ([`crate::below`]) is none of them, nor is that of a pool whose key names the shape of its proofs, with the legs of its orders
+//! ([`crate::book::ProvedPoolEnv`]): the proof that L1 is given has taken in the proofs that show them ([`crate::core::inside`]).
 
 use dsig_solana_wire::bridge_vault::{CLAIMS_CONSENT, CLAIMS_LEG, CLAIMS_NOTES, CLAIMS_NOTES_GO, CLAIMS_POOL, CLAIMS_SPENT, CLAIMS_STUCK, CLAIMS_WRITE};
 use dsig_solana_wire::claim_run::{self, Head, Refused, shielded, stuck};
@@ -83,7 +84,8 @@ impl Shown {
         if claims.len() != proofs.len() {
             return Err(format!("{} proofs of {} claims", proofs.len(), claims.len()));
         }
-        let (claims, proofs): (Vec<Claim>, Vec<Proof>) = claims.iter().zip(proofs).filter(|c| !matches!(c.1, Proof::Child(_))).map(|(c, p)| (c.clone(), p.clone())).unzip();
+        crate::core::inside(&crate::core::taken_in(proofs).collect::<Vec<_>>())?;
+        let (claims, proofs): (Vec<Claim>, Vec<Proof>) = claims.iter().zip(proofs).filter(|c| !crate::core::is_taken_in(c.1)).map(|(c, p)| (c.clone(), p.clone())).unzip();
         if claims.is_empty() {
             return Ok(None);
         }

@@ -89,7 +89,8 @@ impl Filled {
         self.slot <= self.order.last && sig_ok(&self.vk, self.signature.nonce, &self.order.said(inst, &self.key, self.signature.nonce), &self.signature)
     }
 
-    fn slip(&self) -> Root {
+    /// The order with what it was paid, as the market's proof has it.
+    pub(in super::super) fn slip(&self) -> Root {
         [self.order.sell as u64, self.order.amount, self.order.least, self.paid]
     }
 }

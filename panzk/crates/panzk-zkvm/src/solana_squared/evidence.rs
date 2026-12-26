@@ -56,6 +56,8 @@
 //! * what a party gives in a step across instances, and the book in which an instance records its word for others ([`atomic`](super::atomic));
 //! * a pool's terms ([`fission`]), in a step ledger: one leg is a proof of all the orders a transaction brings to the pool. The
 //!   legs of the orders' owners ([`Proof::Filled`]) show their signed orders, and the orders are the proof's;
+//! * the shape of the proofs of such a pool's orders and its terms ([`fission_child`]), in a step ledger: the proof of the batch takes this one in, and that of the owners' legs, whose
+//!   orders are signed with one-time keys ([`Proof::Ordered`]). So it settles where no committee's word is taken;
 //! * a concentrated-liquidity pool's terms ([`fission_clmm`](super::fission_clmm)) or an order book's, with its ring of makers
 //!   ([`fission_lob`](super::fission_lob)), in the same way: an order for either may have a price limit ([`Proof::Limited`]), and a leg of
 //!   a maker's account shows its signed quote ([`Proof::LobMaker`]);
@@ -88,6 +90,7 @@ use super::bounty::{BountyLeg, KernelLeg, KernelTerms, Ratchets, Terms};
 use super::dark_ladder::{DarkLadderKey, DarkLadderLeg};
 use super::evm_vk_account::{self, EvmAccountLeg};
 use super::fission::{self, Filled, Limited, PoolKey, PoolLeg};
+use super::fission_child::{self, ProvedPool};
 use super::fission_clmm::ClmmKey;
 use super::fission_clmm::ranges::{OrdersLeg, RangeLeg};
 use super::fission_lob::{LobKey, LobLeg, MakerFilled};
@@ -560,6 +563,10 @@ pub enum Proof {
     FissionedClmm(Box<OrdersLeg>),
     /// A range of a concentrated pool that is made, or that its owner takes something out of.
     ClmmRange(Box<RangeLeg>),
+    /// The orders that a pool took, by a proof that the proof of the batch takes in.
+    ProvedPool(Box<ProvedPool>),
+    /// The leg of an account under one-time keys by an order that its holder signed, which goes in with the pool's.
+    Ordered(Box<step::orders::Filled>),
     /// The operations an order book took.
     FissionedOrderbook(Box<LobLeg>),
     /// [`Proof::Filled`] by an order with a price limit.
@@ -1545,6 +1552,8 @@ pub struct World {
     pub steps: BTreeMap<Digest, StepChain>,
     /// The keys of the proofs that show what ledgers inside a ledger did ([`child`]).
     pub tree: Option<Arc<super::step::fold::Keys>>,
+    /// The name of the shape of the proofs of markets' orders that a batch's proof takes in ([`fission_child`]).
+    pub market: Option<Root>,
     /// The wallets' device keys.
     pub devices: DeviceKeys,
     /// The digest of the sealed key of the wallets' book, whose steps this receiver makes itself.
@@ -1995,6 +2004,10 @@ impl Backend<Proof> for Verifier<'_> {
             },
             Proof::QwenGate(p) => self.check_qwen_gate(vk, st, p),
             Proof::FissionedPool(p) if self.name(&p.key.digest()) == *vk => self.step_ledger().and_then(|of| self.orders.pool(st, p, of.profile)),
+            Proof::ProvedPool(p) if step::wide(&fission_child::key_of(&p.key, p.shape).vk()) == *vk => {
+                self.step_ledger().and_then(|_| self.orders.proved(st, p, self.world.market.as_ref().ok_or("no shape of the proofs of a market's orders")?))
+            }
+            Proof::Ordered(f) if step::wide(&f.vk) == *vk => self.step_ledger().and_then(|of| self.orders.ordered(&of.instance(), vk, st, f)),
             Proof::FissionedClmm(p) if self.name(&p.proof.key.digest()) == *vk => self.step_ledger().and_then(|of| self.orders.clmm(st, p, of.profile)),
             Proof::ClmmRange(p) if self.name(&p.key.digest()) == *vk => self.step_ledger().and_then(|of| p.verify(&step::wide(&of.instance()), st)),
             Proof::FissionedOrderbook(p) if self.name(&p.key.digest()) == *vk => {

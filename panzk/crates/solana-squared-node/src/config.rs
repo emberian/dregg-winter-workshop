@@ -141,6 +141,20 @@ pub struct GenesisPoolConfig {
     /// That program checks every spend and clearing, and L1 is shown each leg of the shielded account: where the vault settles by proofs.
     #[serde(default)]
     pub shown_to_l1: bool,
+    /// The pool of public accounts, where L1 takes one proof of many: [`ProvedPoolConfig`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proved: Option<ProvedPoolConfig>,
+}
+
+/// A second pool, of the same token and terms, that trades with accounts under one-time keys. Its account's key names the shape of the proofs of its orders
+/// ([`panzk_zkvm::solana_squared::fission_child`]), so the proof of a batch takes them in and L1 is shown nothing of them.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProvedPoolConfig {
+    pub address_hex: String,
+    /// The name of the shape ([`crate::core::proved_pool_shape`]).
+    pub shape_hex: String,
+    pub lamports: u64,
+    pub tokens: u64,
 }
 
 impl GenesisPoolConfig {
@@ -162,10 +176,10 @@ impl GenesisPoolConfig {
         }
     }
 
-    /// What the network's first deposits are: the lamports of the faucet and of the pool, each at its address in the ledger.
+    /// What the network's first deposits are: the lamports of the faucet and of the pools, each at its address in the ledger.
     pub fn deposits(&self) -> Result<Vec<([u8; 50], u64)>, String> {
         let of = [(&self.faucet_pubkey_hex, self.faucet_lamports), (&self.pool_address_hex, self.pool_lamports)];
-        of.into_iter().filter(|d| d.1 != 0).map(|(to, n)| Ok((solana_key(&decode_hex_exact("genesis_pool address", to)?), n))).collect()
+        of.into_iter().chain(self.proved.iter().map(|p| (&p.address_hex, p.lamports))).filter(|d| d.1 != 0).map(|(to, n)| Ok((solana_key(&decode_hex_exact("genesis_pool address", to)?), n))).collect()
     }
 
     /// How a note of the shielded account leaves when the vault is frozen.

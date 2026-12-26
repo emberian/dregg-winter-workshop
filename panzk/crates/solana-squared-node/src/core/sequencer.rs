@@ -71,7 +71,6 @@ use crate::wire::{
     encode_blind_batch, encode_blind_cert, encode_ticket_key, encode_ticket_release,
 };
 use panzk_zkvm::solana_squared::evidence::Proof;
-use panzk_zkvm::solana_squared::step::child::ChildLeg;
 use panzk_zkvm::solana_squared::step::fold::{Child, Told};
 use panzk_zkvm::solana_squared::step::{Root, narrow};
 use panzk_zkvm::solana_squared::Account;
@@ -559,15 +558,15 @@ fn proving_part(prices: &Prices, seat_bps: u16, bytes: usize, acts: u64, inside:
 }
 
 impl Sequenced {
-    /// The claims that are legs of ledgers inside, by their places among the batch's, with what shows each.
-    fn inside(&self) -> impl Iterator<Item = (usize, &ChildLeg)> {
-        self.a.proofs.iter().enumerate().filter_map(|(i, p)| if let Proof::Child(l) = p { Some((i, &**l)) } else { None })
+    /// The claims that the batch's proof takes in, by their places among the batch's, with what shows each.
+    fn inside(&self) -> impl Iterator<Item = (usize, &Proof)> {
+        super::taken_in(&self.a.proofs)
     }
 
     /// What the batch's proof says once it has taken in the proofs of those: that they are not among its claims.
     fn told(&self) -> Result<Told, String> {
         let mut t = self.a.tape.told().map_err(why)?;
-        retain_external(&mut t.claims, self.a.proofs.iter().map(|p| matches!(p, Proof::Child(_))));
+        retain_external(&mut t.claims, self.a.proofs.iter().map(super::is_taken_in));
         Ok(t)
     }
 
@@ -3307,7 +3306,7 @@ impl Sequencer {
             Task::Committee(_) => q.job.clone(),
             Task::Alone(_) => ProverJob::L1TransparentSpan { job_id: job_id ^ 1, first_seq: seq, last_seq: seq, room_name: room.clone(), tape_wire_hex: tape_wire_hex.clone() },
             Task::Child(_) => {
-                let inside = q.inside().map(|(at, l)| (at as u32, hex::encode(wire::encode_child_leg(l)))).collect();
+                let inside = q.inside().map(|(at, p)| Some((at as u32, hex::encode(wire::encode_claim_proof(p).ok()?)))).collect::<Option<_>>()?;
                 ProverJob::Child { job_id: id(1), seq, room_name: super::SPAN_ROOM.into(), tape_wire_hex: tape_wire_hex.clone(), inside }
             }
             Task::Fold { first, mid, last } => {

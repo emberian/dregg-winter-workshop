@@ -83,9 +83,9 @@ pub const ROOT: &str = "root";
 /// The file of its key beside its verifier, for a network of `Everyday80` ([`FoldBook::root_key`]).
 pub const KEY_FILE: &str = "key.words";
 
-/// The files that folds and roots are made with ([`Keys::read`], [`FoldBook::read_root`]), in the directory of all programs.
+/// The files that folds, closings and roots are made with ([`Keys::read`], [`FoldBook::read_root`], and the shape of the proofs of a market's orders), in the directory of all programs.
 pub fn files() -> Vec<std::path::PathBuf> {
-    SHAPES.iter().chain(&ROOMS).map(|r| std::path::Path::new("verifier").join(r).join("verifier.desc")).chain([ROOT_BOOK.into()]).collect()
+    SHAPES.iter().chain(&ROOMS).chain([&super::closing::MARKET]).map(|r| std::path::Path::new("verifier").join(r).join("verifier.desc")).chain([ROOT_BOOK.into()]).collect()
 }
 const ROOT_BOOK: &str = "solana_squared_root.semstate";
 
@@ -307,6 +307,11 @@ impl Keys {
     /// Those that Lean emitted, from the directory of all (`artifacts/sem_vm/verifier`).
     pub fn read(dir: &std::path::Path) -> Result<Self, String> {
         Ok(Keys(SHAPES.iter().chain(&ROOMS).map(|name| super::closing::descriptor(dir, name)).collect::<Result<_, _>>()?))
+    }
+
+    /// The descriptor of the proofs of orders ([`super::orders`]).
+    pub fn orders(&self) -> &Descriptor {
+        &self.0[ORDERS_KEY]
     }
 
     pub(super) fn names(&self) -> Vec<Root> {

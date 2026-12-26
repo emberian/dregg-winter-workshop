@@ -26,11 +26,12 @@ use solana_address::Address as Pubkey;
 
 use crate::onion::{Door, Place, Relay, RelayPath, public_hex, vouch};
 use crate::slots::Seating;
+use crate::book::PoolEnv;
 use crate::markets::MarketsConfig;
 use crate::config::{
     ledger_code,
     load_secret_32,
-    ClusterManifest, ClusterNodeSpec, GenesisPoolConfig, L1ExecutionKind, MemberManifestEntry, NetworkManifest, ProgramEntry, RelayHost, RelayHosts, RoleConfig, RoleKind, write_secret_0600,
+    ClusterManifest, ClusterNodeSpec, GenesisPoolConfig, L1ExecutionKind, MemberManifestEntry, NetworkManifest, ProgramEntry, ProvedPoolConfig, RelayHost, RelayHosts, RoleConfig, RoleKind, write_secret_0600,
 };
 use crate::core::{ProducerEntry, ProducersConfig, vrf_pubkey_hex, vrf_secret};
 use crate::deploy::role_config;
@@ -1003,6 +1004,9 @@ const MIN_BOND: u64 = 1_000_000_000_000;
 /// The web desk's pool, shielded account and token, so that a wallet meets the same ledger on either.
 const POOL: [u8; 32] = [0xb0; 32];
 const NOTES: [u8; 32] = [0xc5; 32];
+/// The pool whose orders a batch's proof takes in, and what part of the first pool's reserves it begins with.
+const PROVED_POOL: [u8; 32] = [0xb1; 32];
+const PROVED_PART: u64 = 4;
 const USD: u64 = 7_777;
 const POOL_LAMPORTS: u64 = 400_000_000_000;
 const POOL_TOKENS: u64 = 90_000_000_000;
@@ -1280,6 +1284,10 @@ fn genesis_pool(pool: &GenesisPoolConfig, markets: Option<&MarketsConfig>, fauce
         (key_of(&POOL), account(&VkDesc::FissionedPool(PoolKey { terms, asset: pool.usd_asset }), start.commitment(), start.tokens)),
         (key_of(&NOTES), account(&VkDesc::Shielded(key), notes.commitment(), 0)),
     ];
+    if let Some(m) = PoolEnv::proved_of(pool)? {
+        let account = VkAccount { vk: wide(&m.vk()), floor: None, commitment: wide(&m.begins.commitment()), port: vec![(NATIVE, 0), (pool.usd_asset, i128::from(m.begins.tokens))], nonce: 0 };
+        accounts.push((m.at, Account::Vk(account)));
+    }
     accounts.extend(markets.map(MarketsConfig::accounts).transpose()?.into_iter().flatten());
     Ok(accounts)
 }
@@ -1448,6 +1456,7 @@ pub(crate) fn generate_network(o: &KeygenOptions, rich: bool) -> Result<Generate
         exit_verifier_hex: hex::encode(exit_verifier),
         exit_tier: 1,
         shown_to_l1: proved,
+        proved: None,
     };
     let issuer = (o.credentials || o.demo_cohort).then(|| crate::credentials::issuer_key(&keys_dir.join("issuer.key"))).transpose()?;
     let mut manifest = NetworkManifest {
@@ -1515,7 +1524,15 @@ pub(crate) fn generate_network(o: &KeygenOptions, rich: bool) -> Result<Generate
     let chain = manifest.name_ledger()?;
     // L1 is shown what private notes and their pool do where it checks proofs, and nobody shows it where it runs the batches itself. A vault can be frozen, and then an
     // account leaves by its holder's word: a pool and a shielded account have no holder, so what is in them then stays.
-    let pool = has_pool.then_some(pool);
+    let mut pool = has_pool.then_some(pool);
+    // A pool whose orders a batch's proof takes in, where the vault takes roots: L1 has no other way to know of them.
+    if let (Some(p), L1ExecutionKind::L1ZkProof { room, tree, .. }) = (&mut pool, &o.execution)
+        && if room.contains(':') { tree.is_some() } else { crate::core::has_roots(manifest.bin_profile()) }
+    {
+        let shape = crate::core::proved_pool_shape()?.digest();
+        let of = |n: u64| n / PROVED_PART;
+        p.proved = Some(ProvedPoolConfig { address_hex: hex::encode(PROVED_POOL), shape_hex: hex::encode(crate::book::address_of(&shape)), lamports: of(p.pool_lamports), tokens: of(p.pool_tokens) });
+    }
     // A rich rehearsal also commits the opening books where they can only be quoted.
     let markets = match pool.as_ref().filter(|p| rich || !p.shown_to_l1) {
         Some(p) if rich => Some(MarketsConfig::demo_cohort(p.usd_asset, [p.pool_lamports, p.pool_tokens], house)?.rich(&mint)?),

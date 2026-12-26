@@ -24,7 +24,7 @@ use hyper::body::Incoming;
 use hyper::{Method, Request, StatusCode};
 use dsig_solana_wire::wind_out::MAX_WAY;
 use panzk_zkvm::solana_squared::evidence::StepChain;
-use panzk_zkvm::solana_squared::step::child::{self, ChildLeg, Code, Settles};
+use panzk_zkvm::solana_squared::step::child::{self, Code, Settles};
 use panzk_zkvm::solana_squared::step::claims::{Claim, key_of};
 use panzk_zkvm::solana_squared::step::{Batch, Ledger, Moves, Root, home_of, narrow, tx_of, wide};
 use panzk_zkvm::solana_squared::evidence::Proof;
@@ -552,7 +552,7 @@ impl Operator {
         if let Some((id, _)) = join {
             self.says(*id, Joined::Proving);
         }
-        let inside: Vec<(usize, ChildLeg)> = next.shown.iter().enumerate().filter_map(|(i, p)| if let Proof::Child(l) = p { Some((i, (**l).clone())) } else { None }).collect();
+        let inside: Vec<(usize, &Proof)> = crate::core::taken_in(&next.shown).collect();
         let span = crate::core::prove_span(&next.batch.proving_tape(), crate::core::SPAN_ROOM, &inside, self.gpu)?;
         // What this proof has taken in goes no further.
         let count = all.len();

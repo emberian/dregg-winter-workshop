@@ -186,6 +186,30 @@ fn invalid_terms_or_overlimit_pool_are_refused_without_panic() {
     }
 }
 
+/// The orders of a pool whose proof another proof takes in are those that one-time keys signed, all of them, and no other pool's are: a proof of a batch takes in nothing else, so a
+/// batch with either would never settle.
+#[test]
+fn a_pools_orders_are_of_the_kind_that_its_proof_goes_with() {
+    let at: Place = ([1; 50], [2; 50], 7);
+    let slip = [0, 10, 1, 5];
+    let settles = |ordered: u64, taken: bool| {
+        let b = Book::default();
+        b.add(at, vec![slip]);
+        b.venues.borrow_mut().insert(at, Proved { orders: 1, fills: chain(&[slip]), makers: Vec::new() });
+        if ordered > 0 {
+            b.ordered.borrow_mut().insert(at, ordered);
+        }
+        if taken {
+            b.taken.borrow_mut().insert(at);
+        }
+        b.settle()
+    };
+    settles(0, false).unwrap();
+    settles(1, true).unwrap();
+    assert!(settles(0, true).unwrap_err().contains("another kind"), "a signer's order with a pool whose proof is taken in");
+    assert!(settles(1, false).unwrap_err().contains("another kind"), "a one-time key's order with a pool that shows its own leg");
+}
+
 /// What a batch of a flow curve's orders does not have of each other crosses with the account's pool, whose proof shows the order, or with a self-funding venue, whose trade in the
 /// same transaction does (Lean `VenueFlowCrossing`): it took the tokens of a sale and gave what the order was paid, or gave the tokens of a purchase for no more lamports than the
 /// order has. Any other trade shows nothing, and an order that is no batch's residual is its pool's to show.

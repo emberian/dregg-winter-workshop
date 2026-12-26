@@ -55,16 +55,20 @@ use panzk_zkvm::checked::{self, Job};
 use panzk_zkvm::sem_vm::SemTileCounts;
 use panzk_zkvm::solana_squared::batch::{Availability, Place};
 use panzk_zkvm::solana_squared::blind_seq::{BlindBatch, Certificate as BlindCert, Committee, Lane, Registration, Weights};
+use panzk_zkvm::solana_squared::evidence::Proof;
+use panzk_zkvm::solana_squared::fission_child::ProvedPool;
 use panzk_zkvm::solana_squared::operator::{Certificate, Step, certified, signed_by};
 use panzk_zkvm::solana_squared::samasika::{Header as SlotHeader, SlotProof};
 use panzk_zkvm::solana_squared::shielded_amm::{self as amm, Hash, Offer};
 use panzk_zkvm::solana_squared::step::claims::{Claim, ClaimBundle};
 use panzk_zkvm::solana_squared::step::child::ChildLeg;
-use panzk_zkvm::solana_squared::step::closing;
+use panzk_zkvm::solana_squared::step::closing::{self, OrdersLegs, Shown as Closes};
 use panzk_zkvm::solana_squared::step::fold::{self, Told};
 use panzk_zkvm::solana_squared::step::l1::{Opening1, Programs, ROOMS};
 use panzk_zkvm::solana_squared::step::settle::{LightProof, Settled, light_verify};
-use panzk_zkvm::solana_squared::step::{Batch, BatchZk, Ledger, ProvingTape, Root, prove_published_da_l1, verify_batch_zk, wide};
+use panzk_zkvm::solana_squared::step::orders::{self as signed_orders, Filled as OrderFilled};
+use panzk_zkvm::solana_squared::step::{Batch, BatchZk, Ledger, ProvingTape, Root, chain, prove_published_da_l1, verify_batch_zk, wide};
+use panzk_zkvm::verifier_machine::Descriptor;
 use panzk_zkvm::solana_squared::{Deposit, Digest, NATIVE, net};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
@@ -1651,6 +1655,10 @@ impl Common {
             "light": self.view().and_then(|v| v.package(self.walk(v.header.epoch)).ok()).map_or(String::new(), hex::encode), "of": of,
             "agents": s.agents.iter().map(|(k, a)| crate::agent::shown(k, a, s.ledger.slot + 1)).collect::<Vec<_>>(),
             "pool": self.env.pool.as_ref().zip(s.pool).map(|(k, p)| json!({ "lamports": dec(p.lamports), "tokens": dec(p.tokens), "fees": dec(p.fees), "withheld": dec(p.withheld), "feeParts": dec(k.amm.terms.fee.parts) })),
+            // The pool that takes orders signed with one-time keys: its account, which an order names, and its reserves.
+            "provedPool": self.env.pool.as_ref().and_then(|p| p.proved.as_ref()).zip(s.proved_pool).map(|(e, p)| {
+                json!({ "account": hex::encode(crate::book::address_of(&e.at)), "asset": dec(e.key.asset), "feeParts": dec(e.key.terms.fee.parts), "lamports": dec(p.lamports), "tokens": dec(p.tokens) })
+            }),
             "contracts": s.contracts.iter().map(|(k, (t, c))| contract(k, t, c))
                 .chain(s.kernel_contracts.iter().map(|(k, (t, c))| kernel_contract(k, t, c)))
                 .collect::<Vec<_>>(),
@@ -2537,6 +2545,7 @@ fn root_book() -> Result<&'static fold::FoldBook, String> {
 /// What folds and roots are made with, out of the directory `programs`, which has [`fold::files`].
 fn folding_in(programs: &std::path::Path) -> Result<(fold::Keys, &'static fold::FoldBook), String> {
     let keys = fold::Keys::read(&programs.join("verifier"))?;
+    closing::descriptor(&programs.join("verifier"), closing::MARKET)?;
     let root = fold::FoldBook::read_root(programs, &keys)?;
     Ok((keys, root))
 }
@@ -2550,22 +2559,92 @@ pub(crate) fn folding() -> Result<(), String> {
 /// The room of a proof of a batch that is folded, or of what a ledger inside another did.
 pub(crate) const SPAN_ROOM: &str = fold::ROOMS[1];
 
-/// Prove a batch for a fold or for the ledger above. Take the proofs in `inside` in order, as many
-/// per closing as fit together. The other claims keep their places relative to each other.
-pub(crate) fn prove_span(tape: &ProvingTape, room: &str, inside: &[(usize, ChildLeg)], gpu: bool) -> Result<fold::Child, String> {
+/// The shape of the proofs of a pool's orders that a batch's proof takes in ([`panzk_zkvm::solana_squared::fission_child`]).
+pub(crate) fn proved_pool_shape() -> Result<Arc<Descriptor>, String> {
+    static READ: Mutex<Option<Arc<Descriptor>>> = Mutex::new(None);
+    let mut read = READ.lock().map_err(why)?;
+    if let Some(d) = &*read {
+        return Ok(d.clone());
+    }
+    Ok(read.insert(Arc::new(closing::descriptor(&sem_vm_dir()?.join("verifier"), closing::MARKET)?)).clone())
+}
+
+/// Whether the proof of a batch takes in what shows a claim, and leaves L1 nothing of it.
+pub(crate) fn is_taken_in(p: &Proof) -> bool {
+    matches!(p, Proof::Child(_) | Proof::Ordered(_) | Proof::ProvedPool(_))
+}
+
+/// Those of `proofs`, with the places of the claims they show.
+pub(crate) fn taken_in(proofs: &[Proof]) -> impl Iterator<Item = (usize, &Proof)> {
+    proofs.iter().enumerate().filter(|p| is_taken_in(p.1))
+}
+
+/// What a batch's proof takes in at once.
+pub(crate) enum Inside<'a> {
+    /// The leg of a ledger inside, whose claim is at this place.
+    Below(usize, &'a ChildLeg),
+    /// The leg of a pool, and those of its orders at the places before it.
+    Traded { first: usize, orders: Vec<OrderFilled>, pool: &'a ProvedPool },
+}
+
+/// What the proofs `shown` are, by the places of their claims. A pool's leg goes in with the legs of its orders, which are the claims just before it: with any of them elsewhere nobody could prove the batch for L1.
+pub(crate) fn inside<'a>(shown: &[(usize, &'a Proof)]) -> Result<Vec<Inside<'a>>, String> {
+    let (mut all, mut orders, mut first) = (Vec::new(), Vec::new(), 0);
+    for &(at, p) in shown {
+        if !orders.is_empty() && at != first + orders.len() {
+            return Err("orders that no pool's leg follows".into());
+        }
+        match p {
+            Proof::Ordered(f) => {
+                if orders.is_empty() {
+                    first = at;
+                }
+                orders.push((**f).clone());
+            }
+            Proof::ProvedPool(pool) if !orders.is_empty() => all.push(Inside::Traded { first, orders: std::mem::take(&mut orders), pool }),
+            Proof::Child(l) if orders.is_empty() => all.push(Inside::Below(at, l)),
+            Proof::ProvedPool(_) => return Err("a pool's leg without its orders".into()),
+            _ => return Err("a claim that a batch's proof does not take in here".into()),
+        }
+    }
+    if orders.is_empty() { Ok(all) } else { Err("orders that no pool's leg follows".into()) }
+}
+
+/// Prove a batch for a fold or for the ledger above. `shown` has what shows those of its claims that the proof takes in ([`inside`]), by their places. A pool's leg goes in first, with those of
+/// its orders, in a closing of their own over the batch's proof as it was made; then the legs of ledgers inside in their order, as many per closing as fit together. The other claims keep
+/// their places relative to each other.
+pub(crate) fn prove_span(tape: &ProvingTape, room: &str, shown: &[(usize, &Proof)], gpu: bool) -> Result<fold::Child, String> {
     let seed = child_seeds(wire::encode_proving_tape(tape));
     let mut span = on_device(gpu, || tape.prove_child(room, seed(0)))?.map_err(why)?;
+    let inside = inside(shown)?;
     if inside.is_empty() {
         return Ok(span);
     }
     let keys = tree_keys()?;
     let mut left: Vec<usize> = (0..tape.claims.len()).collect();
+    let claim = |at: usize| tape.claims.get(at).ok_or("no such claim");
+    let below: Vec<(usize, &ChildLeg)> = inside.iter().filter_map(|x| if let Inside::Below(at, leg) = x { Some((*at, *leg)) } else { None }).collect();
+    let traded = inside.iter().filter_map(|x| if let Inside::Traded { first, orders, pool } = x { Some((*first, orders, *pool)) } else { None });
+    for (n, (first, orders, pool)) in traded.enumerate() {
+        let places = first..=first + orders.len();
+        let last = claim(*places.end())?;
+        let Claim::Leg { tx, .. } = last else { return Err("a claim that is no pool's leg".into()) };
+        let leg = pool.proven(&*proved_pool_shape()?, last)?;
+        // The proof of the orders says where their claims are among those that the span still has.
+        let before = left.iter().take_while(|i| **i < first).map(|i| claim(*i)?.digest(&tape.inst).ok_or("a claim without a digest")).collect::<Result<Vec<_>, _>>()?;
+        let proof = on_device(gpu, || signed_orders::prove(&tape.inst, tx, &chain(&before), orders, seed(below.len() + 2 + 2 * n)))?.map_err(why)?;
+        let by = OrdersLegs { shape: keys.orders().clone(), proof };
+        let closes: Vec<Closes<'_>> =
+            left.iter().filter(|i| !places.contains(*i) || **i == first).map(|i| if *i == first { Closes::Traded(&by, last, &leg) } else { Closes::Left }).collect();
+        span = on_device(gpu, || closing::closing_book().prove_child(&tape.inst, &keys, &span, &closes, seed(below.len() + 1 + 2 * n)))?.map_err(why)?;
+        left.retain(|i| !places.contains(i));
+    }
     let mut pending = Vec::with_capacity(closing::MAX_BELOW);
     let mut done = 0;
-    while done < inside.len() {
+    while done < below.len() {
         // Keep any overflow ready for the next closing. Decode and verify each proof only once.
-        for (at, leg) in &inside[done + pending.len()..inside.len().min(done + closing::MAX_BELOW)] {
-            let claim = tape.claims.get(*at).ok_or("no such claim")?;
+        for (at, leg) in &below[done + pending.len()..below.len().min(done + closing::MAX_BELOW)] {
+            let claim = claim(*at)?;
             let by = leg.below(&keys, &tape.inst, claim)?;
             by.span.holds()?;
             pending.push((*at, claim, by));
@@ -2619,6 +2698,11 @@ pub fn proves_for(manifest: &NetworkManifest) -> Result<(), String> {
         folding().map_err(|e| format!("this machine cannot fold the proofs of batches that wait, for which it needs {} beside {}: {e}", fold::files().iter().map(|f| f.display().to_string()).collect::<Vec<_>>().join(", "), rooms_dir().display()))?;
         if manifest.execution.tree()? != Some(tree_keys()?.digest()) {
             return Err("this program folds under other keys than the network's: prove with a build of the network's own commit (docs/guide/operating.md, Upgrade)".into());
+        }
+        if let Some(p) = manifest.genesis_pool.as_ref().and_then(|p| p.proved.as_ref())
+            && decode_hex_exact::<32>("shape_hex", &p.shape_hex)? != crate::book::address_of(&proved_pool_shape()?.digest())
+        {
+            return Err("this program proves a pool's orders in another shape than the network's pool names: prove with a build of the network's own commit (docs/guide/operating.md, Upgrade)".into());
         }
     }
     Ok(())
@@ -2764,8 +2848,8 @@ pub fn execute_prover_job(job: &ProverJob, profile: BinZkProfile, prover_id: u32
         }
         ProverJob::Child { job_id, seq, room_name, tape_wire_hex, inside } => {
             let tape = wire::decode_proving_tape(&unhex("a tape", tape_wire_hex)?).ok_or("not a tape")?;
-            let inside = inside.iter().map(|(at, leg)| Ok((*at as usize, wire::decode_child_leg(&unhex("a ledger's leg", leg)?).ok_or("not a ledger's leg")?))).collect::<Result<Vec<_>, String>>()?;
-            let c = prove_span(&tape, room_name, &inside, gpu)?;
+            let inside = inside.iter().map(|(at, p)| Ok((*at as usize, wire::decode_claim_proof(&unhex("a claim's proof", p)?).ok_or("not a claim's proof")?))).collect::<Result<Vec<_>, String>>()?;
+            let c = prove_span(&tape, room_name, &inside.iter().map(|(at, p)| (*at, p)).collect::<Vec<_>>(), gpu)?;
             c.holds()?;
             Ok(ProverOutput::Folded { job_id: *job_id, prover_id, first_seq: *seq, mid_seq: *seq, last_seq: *seq, child: c.to_bytes() })
         }

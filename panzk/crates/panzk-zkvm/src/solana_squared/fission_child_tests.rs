@@ -61,3 +61,88 @@ fn every_message_of_the_products_is_checked() {
         assert!(changed[..OWN].iter().any(|x| *x != E::ZERO), "the value at word {}", i - first);
     }
 }
+
+/// Whoever has a batch and no proof of it checks the leg of a pool and those of its orders by themselves, and to the same end as a proof that takes them in: the orders are those that their owners signed, in the
+/// pool's order, and each was paid what the pool's proof says. An order that the pool does not fill moves its fee alone.
+#[test]
+fn a_receiver_takes_a_pools_leg_with_the_orders_that_it_filled() {
+    use super::super::evidence::{Proof, StepChain, World};
+    use super::super::step::claims::stripped;
+    use super::super::step::orders::{Filled, Order};
+    use super::super::step::{Auth, Batch, Keys, Ledger, Moves, StepLeg, Transaction, ZERO, account};
+    use super::super::{Account, NATIVE};
+
+    let of = StepChain { id: [7; 50], profile: dsig_binfield::BinZkProfile::Everyday80, solana: None, floors: None };
+    // What a receiver knows of the shape is its name.
+    let (inst, shape, market) = (of.instance(), [5, 6, 7, 8], [1, 0, 0, 0]);
+    let world = World { market: Some(shape), ..World::default() };
+    let owners = [Keys::new([1; 32]), Keys::new([2; 32])];
+    let at = [[2, 0, 0, 0], [3, 0, 0, 0]];
+    let holding = |a: Account, n: u64| match a {
+        Account::Vk(mut v) => {
+            v.port = vec![(NATIVE, 0), (key().asset, i128::from(n))];
+            Account::Vk(v)
+        }
+        a => a,
+    };
+    let [lamports, tokens] = POOL.holds();
+    let accounts = vec![
+        (market, holding(account(&key_of(&key(), shape).vk(), &POOL.commitment()), tokens)),
+        (at[0], account(&owners[0].vk(), &ZERO)),
+        (at[1], holding(account(&owners[1].vk(), &ZERO), 9_000)),
+    ];
+    let mut first = Batch::new(inst, &Ledger::genesis(accounts, &[]).unwrap());
+    for (k, n) in [(market, lamports), (at[0], 50_000), (at[1], 50_000)] {
+        first.deposit(k, n).unwrap();
+    }
+    let mut b = Batch::new(inst, first.ledger());
+    let asks = [Ask { sell: false, amount: 10_000, least: 1 }, Ask { sell: true, amount: 9_000, least: LIMIT - 1 }];
+    let (out, leg) = ProvedPool::prove(&key(), shape, &POOL, &asks, [7; 32]).unwrap();
+    assert!(out.paid[0] > 0 && out.paid[1] == 0);
+    let filled: Vec<Filled> = (0..2)
+        .map(|i| {
+            let order = Order { market, asset: key().asset, sell: asks[i].sell, amount: asks[i].amount, least: asks[i].least, fee: 25, last: 9 };
+            let signature = owners[i].sign(0, &order.said(&inst, &at[i], 0)).unwrap();
+            Filled { key: at[i], commitment: ZERO, vk: owners[i].vk(), order, paid: out.paid[i], slot: b.ledger().slot, signature }
+        })
+        .collect();
+    let claimed = |key, commitment, moves| StepLeg { key, commitment, moves, auth: Auth::Claimed };
+    let mut legs: Vec<StepLeg> = filled.iter().map(|f| claimed(f.key, f.commitment, f.order.moves(f.paid).unwrap())).collect();
+    legs.push(claimed(market, out.after.commitment(), Moves { lamports: out.gained[0], asset: key().asset, amount: out.gained[1] }));
+    b.transaction(&Transaction { salt: [9, 0, 0, 0], legs, fee: 50, ..Transaction::default() }).unwrap();
+
+    let shown = |f: &[Filled], l: &ProvedPool| -> Vec<Proof> { f.iter().map(|f| Proof::Ordered(Box::new(f.clone()))).chain([Proof::ProvedPool(Box::new(l.clone()))]).collect() };
+    let takes = |w: &World, p: &[Proof]| stripped(w, &of, b.claims(), p).map(|left| assert!(left.is_empty()));
+    takes(&world, &shown(&filled, &leg)).unwrap();
+
+    let refused = |what: &str, w: &World, p: Vec<Proof>| {
+        let why = takes(w, &p).expect_err(what);
+        assert_eq!(takes(w, &p).unwrap_err(), why, "{what}: whoever asks is told the same");
+        println!("{what}: {why}");
+    };
+    let bent = |i: usize, f: &dyn Fn(&mut Filled)| {
+        let mut l = filled.clone();
+        f(&mut l[i]);
+        shown(&l, &leg)
+    };
+    refused("an order paid otherwise", &world, bent(0, &|f| f.paid -= 1));
+    refused("an order that was filled and says it was not", &world, bent(0, &|f| f.paid = 0));
+    refused("another limit than was signed", &world, bent(0, &|f| f.order.least = 2));
+    refused("a signature that is changed", &world, bent(0, &|f| f.signature.salt ^= 1));
+    refused("another pool than was signed for", &world, bent(0, &|f| f.order.market = at[1]));
+    let of_leg = |f: &dyn Fn(&mut ProvedPool)| {
+        let mut l = leg.clone();
+        f(&mut l);
+        shown(&filled, &l)
+    };
+    refused("other orders than the proof is of", &world, of_leg(&|l| l.fills[0] ^= 1));
+    refused("a proof with a changed byte", &world, of_leg(&|l| { let mut b = l.proof.to_vec(); let n = b.len() / 2; b[n] ^= 1; l.proof = Arc::new(b); }));
+    refused("a proof cut short", &world, of_leg(&|l| l.proof = Arc::new(l.proof[..l.proof.len() - 1].to_vec())));
+    // A good proof of a run that ends in the same state, by an order with another limit: nobody signed that one.
+    let (same, other) = ProvedPool::prove(&key(), shape, &POOL, &[Ask { least: 2, ..asks[0] }, asks[1]], [8; 32]).unwrap();
+    assert_eq!(same.after, out.after);
+    refused("the pool's proof of an order that nobody signed", &world, shown(&filled, &other));
+    // A key may name any shape. The leg is no use to who cannot take such a proof in.
+    refused("a shape that the receiver does not know", &World { market: Some([5, 6, 7, 9]), ..World::default() }, shown(&filled, &leg));
+    refused("a receiver that knows no shape", &World::default(), shown(&filled, &leg));
+}
