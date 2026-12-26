@@ -338,7 +338,6 @@ fn a_step_that_was_left_out_is_said() {
     assert!(run::did("L1 paid bob\n", true).is_err());
 }
 
-<<<<<<< /Users/ember/claude-tmp/opus-qual-gate/w/panzk/crates/solana-squared-node/src/rehearse/tests.rs
 /// The faults of a seed are those it had, and a node is killed amid each part of a batch beside them, though the seed has fewer faults than there are parts.
 #[test]
 fn a_node_is_killed_amid_each_part_of_a_batch() {
@@ -353,8 +352,6 @@ fn a_node_is_killed_amid_each_part_of_a_batch() {
     }
 }
 
-=======
->>>>>>> /Users/ember/claude-tmp/opus-qual-gate/m.new
 /// The front is told who asks by the door alone: what a visitor writes there itself is taken out.
 #[test]
 fn a_door_says_whose_it_is() {
