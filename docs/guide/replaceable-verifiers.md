@@ -115,13 +115,14 @@ solana-squared bounty show    --network net/network.toml
 
 ### Word64 supercompilation bounties (`SkewRatchetBounty`)
 
-For general 64-bit word circuits (`SLBC` with deterministic witness run order `SLRN`), Lean mechanizes a stronger bounty model that lifts both limitations of the earlier `VaultFloor` bounties above (no witness-ransom lockouts, no unclaimed surplus lock-in, and no front-running):
+For general 64-bit word circuits (`SLBC` with deterministic witness run order `SLRN`), Lean mechanizes a stronger bounty model that lifts both limitations of the earlier `VaultFloor` bounties above (no witness-ransom lockouts and no unclaimed surplus lock-in):
 
 * **Bit-exact Word64 supercompilation (`Dsig.Compiler.SlabSupercompile`).** Proved passes — power-of-two shift splitting, carry-chain addition fusion, common-factor product hoisting, substitution, deduplication, and dead-row pruning — preserve `SlabCall.Circuit` satisfaction and deterministic witness runnability.
 * **Representation-changing ratchets (`PanZk.ZkLean.SkewRatchetBounty`).** `SkewParetoRatchet` and syntactically WCET/AST-bounded `ReifiedSkewRatchetCert` admit circuits with different wire layouts and counts whenever they satisfy `Kernel.direct` (`owner_runs`: the holder computes the unique witness in one pass from the given public inputs; `lockedPay_never_direct`: trial-division witness-ransom circuits are refused).
-* **Sponsor surplus refunds and submitter-bound finder claims.** Sponsors can reclaim bounty funds no prize can reach without altering future payouts (`refund_leaves_prizes`), and a receiver checks a certificate of `ClaimedSkewRatchets` naming the finder so whoever sees the certificate in flight cannot submit it as their own (`front_run_refused`).
+* **Sponsor surplus refunds.** Sponsors can reclaim bounty funds no prize can reach without altering future payouts (`refund_leaves_prizes`).
+* **Front-running (`PanZk.ZkLean.SealedBounty`).** A certificate names its finder, and that does not protect an improvement that others can read: they write the same passes under their own name, and if they are ahead they have the prize (`open_offer_is_front_run`). So send an improvement sealed under a committee ticket, as `solana-squared hunt-bounties` does. The batch that opens the envelope runs it, and its inputs are locked before any seat gives its key. A front-runner with fewer than the threshold of seats is then paid no more often than ahead of a decoy, and after the batch a copy earns nothing (`sealed_offer_is_paid`). That the envelope hides its content is a premise there. An improvement sent in the clear is anybody's.
 
-**Status:** proved in Lean (`Dsig.Compiler.SlabSupercompile`, `PanZk.ZkLean.SkewRatchetBounty`); `solana-squared bounty` still runs the `VaultFloor` / `ParetoBountyAccount` flow documented above.
+**Status:** proved in Lean (`Dsig.Compiler.SlabSupercompile`, `PanZk.ZkLean.SkewRatchetBounty`, `PanZk.ZkLean.SealedBounty`); `solana-squared bounty` still runs the `VaultFloor` / `ParetoBountyAccount` flow documented above.
 
 ## Write a certificate
 
