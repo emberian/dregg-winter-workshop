@@ -65,8 +65,8 @@ premise never established	Dsig.Crypto.OuterLabSound.HCommitMsg.shapeOk	run: the 
 premise never established	Dsig.Crypto.OuterLabSound.TCommitMsg.shapeOk	run: the verifier checks the message's lengths
 premise never established	Dsig.Crypto.Phi71LnpLiteZk.chal	run: the challenge sampler's range (nonzero, at most cmax)
 premise never established	Dsig.Crypto.PikkuFoldSound.Opens	run: the commitment equation A w = t mod q
+premise never established	Dsig.Crypto.PqMultiKeyFmd.ExpandPseudorandom	trust: the PRF assumption on the key derivation from the root, a bound for the given tapes and one test that also sees the payment, sender seed and a fresh key (coalition_key_isolation asks it at two tests; PrfExpand and PrfExpandOthers are those instances)
 premise never established	Dsig.Crypto.PqMultiKeyFmd.FlagHidden	trust: to the coalition a flag is a uniform tag conditioned on its mirrors accepting, a bound for the given tapes and test (header and outside shares pseudorandom; not derived from a lattice problem)
-premise never established	Dsig.Crypto.PqMultiKeyFmd.PrfExpandOthers	trust: the root's expansion is pseudorandom with one mirror's key and error already replaced, a bound for the given tapes and distinguisher
 premise never established	Dsig.Crypto.PqSequentialBeacon.Broken	trust: no collision among the inputs Q hashed (located)
 premise never established	Dsig.Crypto.QromSigAgg.QuorumWitnessValid	run: what QromBatchSigAggregator enforces of the shown witness
 premise never established	Dsig.Crypto.QromSigAgg.StrictlyAscending	run: signer indices checked ascending

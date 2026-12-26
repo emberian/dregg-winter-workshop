@@ -25,8 +25,9 @@ and `wire_test` carries the first sections over. Over that scheme:
   mask oracle's answers at this key's M points.
 * `coalition_key_isolation`: the view of the mirrors in J, with the public key and a
   flag, changes by at most the sum of four losses when the key of a mirror outside
-  J is replaced by a fresh one. The losses are the hypotheses `PrfExpand`,
-  `PrfExpandOthers` and `DecisionRingLwe` (twice).
+  J is replaced by a fresh one. The losses are `ExpandPseudorandom`, the PRF
+  assumption on the key derivation at two tests (`PrfExpand` and `PrfExpandOthers`
+  are those two instances), and `DecisionRingLwe` (twice).
 * `detection_ambiguity_cpa`: the advantage in the experiment (t,d)-DA-CPA of
   ePrint 2025/2072, section 3.1, played over `Suite.send` and `Suite.test`. The
   hypothesis `FlagHidden` is stated once per recipient.
@@ -697,6 +698,59 @@ def PrfExpandOthers (loss : Nat) : Prop :=
   natAbsDiff ((transcript suite tapes J (fun d => replaceKey (derived suite g d) m d)).mass D)
     ((transcript suite tapes J (fun d => replaceKey d.independent m d)).mass D) ≤ loss
 
+/-! Both substitutions are one experiment on the root's expansion, asked at two tests. -/
+
+/-- What a test of the root's expansion sees besides the master: the payment, the sender seed and
+the fresh key and error that replace one mirror's. Neither the root nor the independent master. -/
+structure Side (n : Nat) where
+  payment : Seed
+  sender : Seed
+  freshSeed : Seed
+  freshSecret : Vec n
+  freshError : Vec n
+
+def Draw.side (d : Draw n M) : Side n :=
+  ⟨d.payment, d.sender, d.freshSeed, d.freshSecret, d.freshError⟩
+
+/-- A master on each tape, with the tape's other coins. -/
+def expansion (master : Draw n M → Master n M) : Dist T (Master n M × Side n) := fun i =>
+  (master (tapes i), (tapes i).side)
+
+/-- Pseudorandomness of the key derivation from the root, for one test that also sees the coins of
+`Side`: on the given tapes, the test passes as often on the derived master as on the independent
+one, up to the loss. The PRF assumption on `Suite.keys`, at that test; nothing here derives it. -/
+def ExpandPseudorandom (E : Master n M × Side n → Bool) (loss : Nat) : Prop :=
+  natAbsDiff ((expansion tapes (derived suite g)).mass E)
+    ((expansion tapes Draw.independent).mass E) ≤ loss
+
+/-- Build the public key and the flag from a master and ask `D` of the coalition's view. -/
+def viewTest (x : Master n M × Side n) : Bool :=
+  D (observe suite J x.1 (wireKey (publicKey suite.matrix x.1)) x.2.payment x.2.sender)
+
+/-- `replaceKey` over the coins it reads. -/
+def withFresh (k : Master n M) (s : Side n) : Master n M :=
+  { k with
+    dk := fun j => if j = m then ⟨s.freshSeed, s.freshSecret, (k.dk j).gamma⟩ else k.dk j
+    error := fun j => if j = m then s.freshError else k.error j }
+
+theorem replaceKey_eq_withFresh (k : Master n M) (d : Draw n M) :
+    replaceKey k m d = withFresh m k d.side := rfl
+
+/-- Replace mirror m's key and error by the fresh ones, then build the view. -/
+def replacedTest (x : Master n M × Side n) : Bool :=
+  viewTest suite J D (withFresh m x.1 x.2, x.2)
+
+/-- `PrfExpand` is the expansion experiment at `viewTest`. -/
+theorem prfExpand_of_expand {loss : Nat}
+    (h : ExpandPseudorandom suite tapes g (viewTest suite J D) loss) :
+    PrfExpand suite tapes g J D loss := h
+
+/-- `PrfExpandOthers` is the same experiment at `replacedTest`: replacing mirror m's key is part of
+the test, so it asks nothing of the derivation that `PrfExpand` does not. -/
+theorem prfExpandOthers_of_expand {loss : Nat}
+    (h : ExpandPseudorandom suite tapes g (replacedTest suite J m D) loss) :
+    PrfExpandOthers suite tapes g J m D loss := h
+
 /-- The decision Ring-LWE challenge for the row of mirror m under the given keys: that row of the
 public key is replaced by uniform words, and the directory digest, coins, pads and flag are
 recomputed from the challenge key. -/
@@ -734,15 +788,18 @@ theorem uniformRow_replaceKey (hidden : J m = false) (master : Draw n M → Mast
 /-- Isolate a key from an arbitrary coalition omitting that mirror. Both endpoints use the public
 key and the flag that the scheme computes, for the derived keys and for the derived keys with
 mirror m's key replaced by a fresh one. The two Ring-LWE hypotheses are each the challenge for its
-own keys; `uniformRow_replaceKey` identifies the two challenges. -/
+own keys; `uniformRow_replaceKey` identifies the two challenges. The derivation is assumed
+pseudorandom once, at the two tests `viewTest` and `replacedTest`. -/
 theorem coalition_key_isolation (hidden : J m = false) {p a b p' : Nat}
-    (prf : PrfExpand suite tapes g J D p)
+    (expand : ExpandPseudorandom suite tapes g (viewTest suite J D) p)
     (left : DecisionRingLwe suite tapes J m D Draw.independent a)
     (right : DecisionRingLwe suite tapes J m D (fun d => replaceKey d.independent m d) b)
-    (prfRest : PrfExpandOthers suite tapes g J m D p') :
+    (expandRest : ExpandPseudorandom suite tapes g (replacedTest suite J m D) p') :
     natAbsDiff ((transcript suite tapes J (derived suite g)).mass D)
       ((transcript suite tapes J (fun d => replaceKey (derived suite g d) m d)).mass D) ≤
         p + a + b + p' := by
+  have prf := prfExpand_of_expand suite tapes g J D expand
+  have prfRest := prfExpandOthers_of_expand suite tapes g J m D expandRest
   have l := left hidden
   have r := right hidden
   rw [uniformRow_replaceKey suite tapes J m hidden Draw.independent] at r
@@ -751,7 +808,8 @@ theorem coalition_key_isolation (hidden : J m = false) {p a b p' : Nat}
   unfold natAbsDiff at *
   omega
 
-#assert_std_axioms withRow_replaceKey observe_keys uniformRow_replaceKey coalition_key_isolation
+#assert_std_axioms withRow_replaceKey observe_keys replaceKey_eq_withFresh prfExpand_of_expand
+  prfExpandOthers_of_expand uniformRow_replaceKey coalition_key_isolation
 
 /-! ## One mirror's residual -/
 
