@@ -1,0 +1,257 @@
+-- SPDX-License-Identifier: AGPL-3.0-or-later
+import Dreggference.Evm.ShieldedIntentOnboarding
+import Dreggference.Tactics
+import Dsig.Tooth
+
+/-!
+# A named request for a deposit to a note box
+
+The payer pins a directory key and billing principal independently. The signature covers
+the whole request including a fresh payment nullifier. The issuer can sign other bills
+for the same name. Signature soundness below is local to the presented bill.
+
+The escrow closes on the vault's record. After a fill, anyone with the opening and
+the signed discovery record can land the note once the box receives the deposit.
+The gate's bank interpretation and the hash exceptions are those of the escrow proof.
+-/
+
+namespace Dreggference.NamedCrosschainInvoice
+
+open Jaune Dreggference.Evm Dreggference.Evm.Wp Dreggference.Evm.Erc8551 Dreggference.Evm.Erc8551.Gate
+open Dreggference.Evm.ShieldedIntentOnboarding
+open Dreggference.Evm.OrderEscrow (at_ orderId maker amount payee)
+open Dreggference.Evm.WhirOrderGate (Deployed)
+open PanZk.Zkvm.SolanaSquared (Book.Dg Book.Comp Book.Asked Book.Native Book.Then Book.Opened
+  Book.Invoice Book.Desk' Book.Names Book.ChainIn Book.Broken Book.program)
+open PanZk.Pool.NoteLedger (Note Asked leavesOf)
+open PanZk.Pool.Pool5Spend (note5Tag)
+
+set_option autoImplicit false
+attribute [local irreducible] Jaune.Bytes.keccak
+
+abbrev Digest50 := Vector UInt8 50
+abbrev Bytes32 := Vector UInt8 32
+abbrev Bytes20 := Vector UInt8 20
+
+structure NamedInvoice where
+  nameKey : Digest50
+  principalPin : Bytes32
+  minRecordSeq : Nat
+  srcChainId : Nat
+  token : Bytes20
+  amount : Nat -- wei
+  noteCm : Bytes32
+  memoDigest : Bytes32
+  expiry : Nat
+  nullifier : Bytes32
+  notes : Book.Dg
+  lamports : Nat
+  fee : Nat
+  vaultScope : Book.Dg
+  back : Book.Dg
+  gate : Bytes20
+  escrow : Bytes20
+  payer : Bytes20
+
+/-- A local verification judgement for the billing signature on all fields.
+The payer supplies the name, pin, minimum sequence and payment identifier. -/
+structure Reviewed (verify : Bytes32 → NamedInvoice → Bytes → Prop)
+    (key : Digest50) (pin : Bytes32) (floor : Nat) (id : Bytes32) (x : NamedInvoice) : Prop where
+  name : x.nameKey = key
+  signer : x.principalPin = pin
+  current : floor ≤ x.minRecordSeq
+  payment : x.nullifier = id
+  signature : ∃ sig, verify x.principalPin x sig
+  required : x.memoDigest ≠ Vector.replicate 32 0
+
+/-- Fields consumed by discovery. The node assigns the leaf index itself. -/
+structure Record where
+  cm : Bytes32
+  kem : Vector UInt8 1584
+  body : Vector UInt8 40
+  sealed : Option Bytes
+
+/-- The exact preimage of evm_onboarding::memo_digest for a diversified payment. -/
+def Record.preimage (r : Record) : Bytes :=
+  "DRGXC/MEMO/v1".toUTF8.data.toList ++ (be 4 1584 ++ (r.kem.toList ++ r.body.toList))
+
+/-- The initial state committed by the box address, including the memo. -/
+structure BoxState where
+  notes : Book.Dg
+  note : Bytes32
+  lamports : Nat
+  fee : Nat
+  memo : Bytes32
+
+def NamedInvoice.state (x : NamedInvoice) : BoxState :=
+  ⟨x.notes, x.noteCm, x.lamports, x.fee, x.memoDigest⟩
+
+def NamedInvoice.box (x : NamedInvoice) : ShieldedIntentOnboarding.Box :=
+  ⟨x.noteCm.toList, x.lamports, x.fee⟩
+
+def Matches (b : BoxState) (r : Record) : Prop :=
+  r.cm = b.note ∧ r.sealed = none ∧ keccakNat r.preimage = Bytes.toNat b.memo.toList
+
+/-- The record gate after decoding and checking the note opening. A zero memo
+keeps the legacy optional record convention. Swap metadata changes the opener. -/
+def LandNote (b : BoxState) (cm : Bytes32) (r : Option Record) : Prop :=
+  cm = b.note ∧ ((b.memo = Vector.replicate 32 0 ∧ ∀ a, r = some a → a.cm = b.note) ∨
+    ∃ a, r = some a ∧ Matches b a)
+
+/-- The weakened gate checks a record only when supplied. -/
+def Unbound (b : BoxState) (cm : Bytes32) (r : Option Record) : Prop :=
+  cm = b.note ∧ ∀ a, r = some a → Matches b a
+
+#tooth tooth_unbound_landnote_record_strips_recipient_discovery :
+    ∀ b : BoxState, b.memo ≠ Vector.replicate 32 0 →
+      Unbound b b.note none ∧ ¬ LandNote b b.note none := by
+  intro b bound
+  exact ⟨⟨rfl, fun _ e => by cases e⟩, fun h => h.2.elim
+    (fun z => bound z.1) (fun ⟨_, e, _⟩ => by cases e)⟩
+
+theorem same_record {b : BoxState} {r s : Record} (hr : Matches b r) (hs : Matches b s) :
+    r = s ∨ Clash [r.preimage] [s.preimage] := by
+  refine (same_or List.mem_cons_self List.mem_cons_self (hr.2.2.trans hs.2.2.symm)).imp_left ?_
+  intro h
+  unfold Record.preimage at h
+  obtain ⟨-, h⟩ := List.append_inj h rfl
+  obtain ⟨-, h⟩ := List.append_inj h rfl
+  obtain ⟨k, m⟩ := List.append_inj h (by simp)
+  have kc := Dreggference.Tactics.vector_eq_of_toList_eq k
+  have mc := Dreggference.Tactics.vector_eq_of_toList_eq m
+  have cm := hr.1.trans hs.1.symm
+  have se := hr.2.1.trans hs.2.1.symm
+  cases r; cases s
+  simp only at kc mc cm se
+  rw [kc, mc, cm, se]
+
+/-- A replacement presented for this payment must itself have been issued for the
+pinned principal and payment id. Even an unsigned relayer spending the funded address
+must publish the exact regular record, up to a box address or memo hash collision. -/
+theorem named_invoice_prevents_recipient_and_memo_substitution
+    {verify : Bytes32 → NamedInvoice → Bytes → Prop} {issued : Bytes32 → NamedInvoice → Prop}
+    {key : Digest50} {pin id : Bytes32} {floor : Nat} {bill shown : NamedInvoice}
+    (review : Reviewed verify key pin floor id shown)
+    (authentic : ∀ sig, verify pin shown sig → issued pin shown)
+    (unique : ∀ x, issued pin x → x.nameKey = key → x.nullifier = id → x = bill)
+    {home : BoxState → Book.Dg} {b : BoxState} (funded : home b = home shown.state)
+    {cm : Bytes32} {wanted : Record} {sent : Option Record}
+    (original : Matches bill.state wanted) (land : LandNote b cm sent) :
+    shown = bill ∧ ((cm = bill.noteCm ∧ sent = some wanted) ∨
+      (b ≠ bill.state ∧ home b = home bill.state) ∨
+      ∃ r, sent = some r ∧ Clash [r.preimage] [wanted.preimage]) := by
+  obtain ⟨sig, ok⟩ := review.signature
+  rw [review.signer] at ok
+  have eq := unique shown (authentic sig ok) review.name review.payment
+  subst shown
+  refine ⟨rfl, ?_⟩
+  by_cases e : b = bill.state
+  · subst b
+    rcases land.2 with z | ⟨r, hr, valid⟩
+    · exact absurd z.1 review.required
+    rcases same_record valid original with rfl | clash
+    · exact .inl ⟨land.1, hr⟩
+    · exact .inr (.inr ⟨r, hr, clash⟩)
+  · exact .inr (.inl ⟨e, funded⟩)
+
+/-- The payment address is the 32-byte home widened to the vault's 50 bytes. -/
+def NamedInvoice.deposit (x : NamedInvoice) (home : BoxState → Book.Dg) : Book.Invoice :=
+  ⟨x.vaultScope, BitVec.ofNat 64 (x.lamports + x.fee), home x.state, x.back⟩
+
+def NamedInvoice.planInput (x : NamedInvoice) (home : BoxState → Book.Dg) : Bytes :=
+  planBytes x.noteCm.toList x.memoDigest.toList
+    (raw (home x.state) ++ List.replicate 18 0) x.nullifier.toList
+
+/-- Compilation checked at the escrow calldata offsets. The gate, domain,
+destination vault and refund address are fixed before funding. -/
+structure Compiled (H : Book.Comp) (pe : OrderEscrow.Params) (ctx : CallContext)
+    (home : BoxState → Book.Dg) (x : NamedInvoice) : Prop where
+  chain : ctx.block.chainId.toNat = x.srcChainId
+  contract : ctx.recipient.toU256.toNat = Bytes.toNat x.escrow.toList
+  gate : pe.gate = Bytes.toNat x.gate.toList
+  origin : at_ ctx 18 = pe.origin
+  target : at_ ctx 50 = pe.target
+  native : x.token = Vector.replicate 20 0 ∧ at_ ctx 114 = 0 ∧ at_ ctx 162 = 0
+  wei : amount ctx = x.amount
+  from_ : maker ctx = Bytes.toNat x.payer.toList
+  expiry : OrderEscrow.expiry ctx = x.expiry
+  nullifier : nullifierOf ctx = x.nullifier.toList
+  note : x.noteCm.toList = noteOf ctx
+  nonce : nonceOf ctx = keccakNat (x.planInput home)
+  fits : x.lamports + x.fee < 2 ^ 64
+  invoice : Book.Names H (asks (cdRange ctx 18 376)) (x.deposit home)
+
+/-- Even two genuinely signed invoices cannot give the same escrow order
+different landing instructions without a clash in the terms or the nonce. -/
+theorem compiled_order_binds_box {H : Book.Comp} {pe : OrderEscrow.Params}
+    {ctx ctx' : CallContext} {home : BoxState → Book.Dg} {x y : NamedInvoice}
+    (a : Compiled H pe ctx home x) (b : Compiled H pe ctx' home y)
+    (same : orderId ctx = orderId ctx') :
+    (x.noteCm = y.noteCm ∧ x.memoDigest = y.memoDigest ∧ home x.state = home y.state) ∨
+    Clash [cdRange ctx 4 390] [cdRange ctx' 4 390] ∨ Clash [x.planInput home] [y.planInput home] := by
+  rcases one_note_an_order same with ⟨_, _, nonce⟩ | clash
+  · have h := one_plan_an_order (ctx := ctx)
+      (note := x.noteCm.toList) (note' := y.noteCm.toList)
+      (memo := x.memoDigest.toList) (memo' := y.memoDigest.toList)
+      (account := raw (home x.state) ++ List.replicate 18 0)
+      (account' := raw (home y.state) ++ List.replicate 18 0)
+      (nf := x.nullifier.toList) (nf' := y.nullifier.toList)
+      (by simp) (by simp) (by simp [raw_length]) a.nonce (nonce.trans b.nonce)
+    rcases h with ⟨cm, memo, address, _⟩ | clash
+    · exact .inl ⟨Dreggference.Tactics.vector_eq_of_toList_eq cm,
+        Dreggference.Tactics.vector_eq_of_toList_eq memo,
+        raw_inj (List.append_inj address (by rw [raw_length, raw_length])).1⟩
+    · exact .inr (.inr clash)
+  · exact .inr (.inl clash)
+
+/-- A completed settlement closes the order. The solver gets the signed amount
+only for a deposit to the signed box. In every good ledger with that balance
+the authenticated record lets the note land unspent. A refund to the maker
+excludes a fill in every continuation of the same vault. -/
+theorem named_crosschain_fill_atomic_or_refund
+    {pg : WhirOrderGate.Params} {pe : OrderEscrow.Params} {ctx c : CallContext}
+    {w₀ w w' : World} {log : List CallContext} {v a : Book.Desk'}
+    {bank : Nat → Nat → Option Entry} {said : Book.Dg → Bytes} {H : Book.Comp} {q : Book.Asked}
+    {M : Type} {N : Book.Native M} {vault here : Book.Dg} {home : BoxState → Book.Dg}
+    {verify : Bytes32 → NamedInvoice → Bytes → Prop} {key : Digest50} {pin id : Bytes32}
+    {floor : Nat} {x : NamedInvoice} {r : Record}
+    (review : Reviewed verify key pin floor id x) (plan : Compiled H pe ctx home x)
+    (record : Matches x.state r)
+    (o : OrderEscrow.Outcome pe ctx w w') (was : slot ctx w (orderId ctx) = 1)
+    (dep : Deployed pg ctx w pe.gate) (hG : c.recipient = (Nat.toU256 pe.gate).toAddress)
+    (new : ∀ k, slot c w₀ k = 0) (hist : Calls pg c w₀ log w)
+    (means : Means pg pe v.records bank log) (tm : Terms said v.records)
+    (op : Book.Opened a) (desk : Book.Then H q N vault here (fun k => asks (said k)) (Book.program H) a v)
+    (hashed : Book.ChainIn H q Book.Dg.zero (x.deposit home).blocks)
+    {Q : Asked} {d : Nat} {scope : List PanZk.Pool.NoteLedger.Word} {n : Note}
+    (shaped : n.Shaped) (asked : Q note5Tag n.block) (native : n.asset = List.replicate 4 0#64)
+    (named : cmBytes n = x.noteCm.toList) (worth : n.amount.toNat = x.lamports) :
+    Broke pe bank said log ctx ∨ Book.Broken H q ∨
+    ∃ (w1 : World) (k : Book.Dg), slot ctx w1 (orderId ctx) = 2 ∧ Bytes.toNat (raw k) = orderId ctx ∧
+      ((∃ p t j, Ran ctx false w1 w' (payee ctx) x.amount [] [] ∧
+          payee ctx = Bytes.toNat ((raw p).take 20) ∧ (k, .filled p t j) ∈ v.records ∧
+          (j, x.deposit home) ∈ v.made ∧ v.v.deposits[j]? = some (x.back, x.lamports + x.fee) ∧
+          LandNote x.state x.noteCm (some r) ∧ ¬ LandNote x.state x.noteCm none ∧
+          ∀ S : Boxed, PanZk.Pool.NoteLedger.Good Q d scope S.notes → x.lamports + x.fee ≤ S.has →
+            ∃ L, Lands Q d scope x.box 0 1 S ⟨S.has - (x.lamports + x.fee), L⟩ ∧
+              L.made[S.notes.made.length]? = some n ∧ cmBytes n = x.noteCm.toList ∧
+              S.notes.made.length ∉ L.used ∧ PanZk.Pool.Pool5Spend.pool5Root d (leavesOf L.made) ∈ L.anchors) ∨
+        ∃ t, Ran ctx false w1 w' (Bytes.toNat x.payer.toList) x.amount [] [] ∧ (k, .expired t) ∈ v.records ∧
+          ∀ v', Book.Then H q N vault here (fun k => asks (said k)) (Book.program H) v v' →
+            ∀ p t' j, (k, .filled p t' j) ∉ v'.records) := by
+  have takes : (x.deposit home).amount.toNat = x.lamports + x.fee := by
+    simp only [NamedInvoice.deposit, BitVec.toNat_ofNat, Nat.mod_eq_of_lt plan.fits]
+  have h := keyless_box_onboarding (b := x.box) (d := d) (scope := scope)
+    o was dep hG new hist means tm op desk plan.invoice hashed plan.note takes shaped asked native named worth
+  rw [takes, plan.wei, plan.from_, ← plan.note] at h
+  refine h.imp_right (Or.imp_right ?_)
+  rintro ⟨w1, k, closed, order, ⟨p, t, j, paid, py, mem, made, dp, lands⟩ | back⟩
+  · exact ⟨w1, k, closed, order, .inl ⟨p, t, j, paid, py, mem, made, dp,
+      ⟨rfl, .inr ⟨r, rfl, record⟩⟩,
+      (tooth_unbound_landnote_record_strips_recipient_discovery x.state review.required).2, lands⟩⟩
+  · exact ⟨w1, k, closed, order, .inr back⟩
+
+#assert_std_axioms tooth_unbound_landnote_record_strips_recipient_discovery same_record compiled_order_binds_box
+  named_invoice_prevents_recipient_and_memo_substitution named_crosschain_fill_atomic_or_refund
+
+end Dreggference.NamedCrosschainInvoice

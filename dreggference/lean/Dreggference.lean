@@ -36,6 +36,7 @@ import Dreggference.Evm.KeccakSlabConstraints
 import Dreggference.Evm.Erc8551Envelope
 import Dreggference.Evm.KeccakSlabSound
 import Dreggference.Evm.ShieldedIntentOnboarding
+import Dreggference.NamedCrosschainInvoice
 
 /-!
 # Formal invariants for `dreggference`
