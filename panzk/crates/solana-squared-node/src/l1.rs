@@ -2195,9 +2195,23 @@ fn meaning(code: u32) -> Option<String> {
         .or_else(|| (wire::ERR_OUTER_SUMCHECK..wire::ERR_NOT_VERIFIED).contains(&code).then(|| "a proof that does not check".into()))
 }
 
+/// Solana's own program for accounts and lamports, whose numbers are others than the vault's.
+const BY_SYSTEM: &str = "Program 11111111111111111111111111111111 failed: ";
+
+/// Which programs failed in the transaction that the error `e` of `sendTransaction` is about, and what they said just before: the end of its log.
+fn who_refused(e: &Value) -> String {
+    let log: Vec<&str> = e["data"]["logs"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+    let Some(first) = log.iter().position(|l| l.contains(" failed: ")) else { return String::new() };
+    let end: String = log[first.saturating_sub(2)..].join("; ").chars().take(600).collect();
+    format!(" [{end}]")
+}
+
 /// Solana's reason `e`, and what its number stands for: `{"Custom":301}` where a transaction ran, and `custom program error: 0x12d` where it was tried before.
 fn explained(e: String) -> String {
     let digits = |from: &str, radix| e.split_once(from).and_then(|(_, r)| u32::from_str_radix(&r[..r.find(|c: char| !c.is_digit(radix)).unwrap_or(r.len())], radix).ok());
+    if e.contains(BY_SYSTEM) {
+        return e;
+    }
     match digits("\"Custom\":", 10).or_else(|| digits("custom program error: 0x", 16)).and_then(meaning) {
         Some(m) => format!("{e} ({m})"),
         None => e,
@@ -2255,7 +2269,7 @@ impl HttpRpc {
                         let text = e["message"].as_str().map_or_else(|| e.to_string(), str::to_owned);
                         // A Solana from before the transactions of 4,096 bytes says only that one is too large.
                         let old = if text.contains("too large") && text.contains("1232") { ". This Solana does not take transactions of 4,096 bytes, which the vault needs: Agave 4.5 does" } else { "" };
-                        return Err(format!("{method}: {text} ({}){old}", e["code"]));
+                        return Err(format!("{method}: {text}{} ({}){old}", who_refused(e), e["code"]));
                     }
                     return reply.get_mut("result").map(Value::take).ok_or_else(|| format!("{method}: a reply without a result"));
                 }

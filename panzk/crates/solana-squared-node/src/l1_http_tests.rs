@@ -174,6 +174,19 @@ fn only_the_provider_is_sent_its_key() {
     assert!(is_local("http://127.0.0.1:8899/") && is_local("http://[::1]:1") && !is_local("https://api.devnet.solana.com") && !is_local("http://127.0.0.1@example.org"));
 }
 
+/// A refusal has the end of the transaction's log, and a number of Solana's own program is not read as one of the vault's.
+#[test]
+fn a_refusal_says_which_program_it_is_of() {
+    let failed = |by: &str| json!({ "code": -32002, "message": "Transaction simulation failed: Error processing Instruction 0: custom program error: 0x1", "data": { "logs": [
+        "Program Vau1t invoke [1]", "Program 11111111111111111111111111111111 invoke [2]", "Transfer: insufficient lamports 5, need 890880", format!("Program {by} failed: custom program error: 0x1"),
+    ] } });
+    let said = |e: &Value| explained(format!("sendTransaction: {}{} (-32002)", e["message"].as_str().unwrap(), who_refused(e)));
+    let system = said(&failed("11111111111111111111111111111111"));
+    assert!(system.contains("insufficient lamports 5, need 890880") && system.ends_with("(-32002)") && ran_and_failed(&system), "{system}");
+    assert!(said(&failed("Vau1t")).ends_with("(a key that is none)"));
+    assert_eq!(who_refused(&json!({ "code": -32002, "message": "Blockhash not found" })), "");
+}
+
 /// A number that a program fails with is said in words too, and no two kinds of refusal share one.
 #[test]
 fn a_refusal_says_what_its_number_stands_for() {
