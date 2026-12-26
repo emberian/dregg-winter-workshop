@@ -251,6 +251,15 @@ def landRecipient (g : GuestMem) (A : Nat → Nat) (D : Nat) : Dg :=
   rw [landRecipient, ite_eq_left back]
   exact distinct
 
+/-- Payouts that do not return to the shell must credit the account itself. -/
+#tooth cannot_redirect_nonreturn :
+    wAt g (.ofNat (D + cKind)) ≠ .ofNat kBack →
+    dgOf g (.ofNat (A 4 + aKey)) ≠ dgOf g (.ofNat (A 5 + aKey)) →
+    landRecipient g A D ≠ dgOf g (.ofNat (A 5 + aKey)) := by
+  intro other distinct
+  rw [landRecipient, ite_eq_right other]
+  exact distinct
+
 /-- **An account that lands is the model's claim**, or two things that were hashed have one digest (`Collides`). The premise is that of `claim_acts`,
 and what there is to say of the batch's record is said as there. Whatever accounts are given: those that may not be the same the program refuses. -/
 theorem land_acts (T : Tidy' S) (Y : SystemDoes S) (hK : Hashes S K) (B : Began g0 g c A L D l) (Wh : Whole g D l) (h : Crossing.land.eval S statements (n + 1) d g = .ok g') (c6 : 6 ≤ c)
@@ -605,5 +614,5 @@ theorem land_acts (T : Tidy' S) (Y : SystemDoes S) (hK : Hashes S K) (B : Began 
     have t3 := tag_off kb K1.flat (tag_input fun w hw' => by cases List.mem_singleton.1 hw'; simp only; omega) t t2
     exact tag_run K' mem.1 e0' lt' t t3
 
-#assert_std_axioms cannot_redirect_return land_acts
+#assert_std_axioms cannot_redirect_return cannot_redirect_nonreturn land_acts
 end SolanaLift.Vault
