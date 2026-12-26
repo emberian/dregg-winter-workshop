@@ -170,11 +170,11 @@ theorem land_kept (T : Tidy' S) (Y : SystemDoes S) (hK : Hashes S K) : Kept H N 
   have p1 := placeIn (who := who) (Ks := Ks) B e0 eb (lt 1 (by decide)) (by decide) w1
   have p2 := placeIn (who := who) (Ks := Ks) B e0 eb c2 (by decide) w2
   let seq := wAt g (.ofNat (D + cSeq))
-  obtain ⟨i, to, ⟨ours, place, is⟩, whom, z⟩ := land_acts (H := H) (Q := Q) (N := N) (vault := vault) (now := now) (first := before Bs seq.toNat) (es := Bs[seq.toNat]?.getD []) T Y hK B st.whole r c6 hV seat.claimed
+  obtain ⟨ours, place, whom, z⟩ := land_acts (H := H) (Q := Q) (N := N) (vault := vault) (now := now) (first := before Bs seq.toNat) (es := Bs[seq.toNat]?.getD []) T Y hK B st.whole r c6 hV seat.claimed
     (by have := reached_kept (port_reached since); exact this) fun ours place => (batch_there st.whole B c2 (right 2 c2) ours place).2.2.2.2.2
   obtain ⟨a, own, tag, len, at_, -⟩ := batch_there st.whole B c2 (right 2 c2) ours place
   rcases z with bad | ⟨m, -, ⟨hi, -⟩, acts, held, paid, rec, same⟩
-  · exact .inl ⟨_, to, at_, .inl (whom.elim (fun e => ⟨4, lt 4 (by decide), e⟩) fun e => ⟨5, lt 5 (by decide), e⟩), by rw [is] at bad; exact bad⟩
+  · exact .inl ⟨_, landRecipient g A D, at_, .inl (whom.elim (fun e => ⟨4, lt 4 (by decide), e⟩) fun e => ⟨5, lt 5 (by decide), e⟩), bad⟩
   obtain ⟨new, did⟩ := batch_claimed (Tx := Tx) (Q := Q) st.whole B st.addresses nz H' e0 eb p2 bk a own tag len at_ (rec.imp And.left And.left) (fun z => rec.elim (fun r => absurd own (owner_gone r.2 z nz)) (·.2))
   have isr : ∀ {j : Nat} {o : Trail}, (j + 1 == 3 && batchKept (j + 1) o) = true → j = 2 := fun s => by rw [Bool.and_eq_true] at s; have := eq_of_beq s.1; omega
   refine .inr ⟨_, Bs, _, .inr (acts.wait more), mine, held, Seat.paid (P := P) H' e0 p1.there p1.base si paid rfl rfl seat, same,

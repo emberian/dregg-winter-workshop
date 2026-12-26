@@ -1,6 +1,7 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
 import SolanaLift.Vault.Resolves
 import SolanaLift.Vault.Posted
+import Dsig.Tooth
 
 /-!
 # An account that lands is an exit that is claimed
@@ -43,7 +44,10 @@ def landJ (who : Nat → Nat) : List Join :=
 /-- Up to the path: only the heap is written, the batch's record is this program's at the address of the claim's number, the exit has a place in it, and it is for the account or its shell. -/
 def landLooks (who : Nat → Nat) (o : Trail) : Bool :=
   o.at_.sym.cells.all Cell.inHeap && (landPs who).all (fun x => Sym.look .b8 0 (x.1 - heap) o.at_.sym.cells = some (.ptr x.2 0)) &&
-  (Sym.look .b8 0 (xTo - heap) o.at_.sym.cells = some (.ptr (who 4 + 1) aKey) || Sym.look .b8 0 (xTo - heap) o.at_.sym.cells = some (.ptr 6 aKey)) &&
+  (Sym.look .b8 0 (xTo - heap) o.at_.sym.cells = some (.ptr (who 4 + 1) aKey) &&
+      [⟨.ne, .old .b8 rData cKind, .lit (.ofNat kBack), true⟩] ∈ o.at_.sym.facts ||
+    Sym.look .b8 0 (xTo - heap) o.at_.sym.cells = some (.ptr 6 aKey) &&
+      [⟨.ne, .old .b8 rData cKind, .lit (.ofNat kBack), false⟩] ∈ o.at_.sym.facts) &&
   [⟨.lt, .old .b4 rData cIndex, .lit 256, true⟩] ∈ o.at_.sym.facts && tagFree o.at_ && (List.range 4).all (fun j => [⟨.eq, .old .b8 3 (aOwner + 8 * j), .old .b8 rProg (8 * j), true⟩] ∈ o.at_.sym.facts) &&
   o.at_.log.any fun c => findsAt c "SSQBATCH" 2 rData cSeq 8 && (List.range 4).all fun j => [⟨.eq, .old .b8 3 (aKey + 8 * j), .new (c.given + j), true⟩] ∈ o.at_.sym.facts
 
@@ -234,6 +238,19 @@ theorem pay_runs_5 : payRuns (whoAt Ks [0, 1, 2, 0, 0, 5]) = true := by decide +
 
 variable {M : Type} {H : Comp} {Q : Asked} {N : Native M} {vault : Dg} {S : Runtime} {K : List UInt8 → Nat → UInt64} {g0 g g' : GuestMem} {c D l n d : Nat} {A L : Nat → Nat}
 
+/-- The destination is fixed by the input kind before checking the exit path. -/
+def landRecipient (g : GuestMem) (A : Nat → Nat) (D : Nat) : Dg :=
+  if wAt g (.ofNat (D + cKind)) = .ofNat kBack then dgOf g (.ofNat (A 5 + aKey))
+  else dgOf g (.ofNat (A 4 + aKey))
+
+#tooth cannot_redirect_return :
+    wAt g (.ofNat (D + cKind)) = .ofNat kBack →
+    dgOf g (.ofNat (A 5 + aKey)) ≠ dgOf g (.ofNat (A 4 + aKey)) →
+    landRecipient g A D ≠ dgOf g (.ofNat (A 4 + aKey)) := by
+  intro back distinct
+  rw [landRecipient, ite_eq_left back]
+  exact distinct
+
 /-- **An account that lands is the model's claim**, or two things that were hashed have one digest (`Collides`). The premise is that of `claim_acts`,
 and what there is to say of the batch's record is said as there. Whatever accounts are given: those that may not be the same the program refuses. -/
 theorem land_acts (T : Tidy' S) (Y : SystemDoes S) (hK : Hashes S K) (B : Began g0 g c A L D l) (Wh : Whole g D l) (h : Crossing.land.eval S statements (n + 1) d g = .ok g') (c6 : 6 ≤ c)
@@ -241,9 +258,10 @@ theorem land_acts (T : Tidy' S) (Y : SystemDoes S) (hK : Hashes S K) (B : Began 
     (hrec : (∀ j, j < 4 → ∀ x, wd g (A 2 + (aOwner + 8 * j)) = some x → ∀ y, wd g (D + l + 8 * j) = some y → x = y) →
       Derived S (dgOf g (.ofNat (D + l))) [tagB "SSQBATCH", dgB (dgOf g (.ofNat (A 1 + aKey))), leB 8 (wAt g (.ofNat (D + cSeq)))] (dgOf g (.ofNat (A 2 + aKey))) →
       IsBatch K P g (A 2) (dgOf g (.ofNat (A 1 + aKey))) (wAt g (.ofNat (D + cSeq))) first es) :
-    ∃ i to, ((∀ j, j < 4 → ∀ x, wd g (A 2 + (aOwner + 8 * j)) = some x → ∀ y, wd g (D + l + 8 * j) = some y → x = y) ∧
-        Derived S (dgOf g (.ofNat (D + l))) [tagB "SSQBATCH", dgB (dgOf g (.ofNat (A 1 + aKey))), leB 8 (wAt g (.ofNat (D + cSeq)))] (dgOf g (.ofNat (A 2 + aKey))) ∧
-        i = ((g.load .b4 (.ofNat (D + cIndex))).getD 0).toNat) ∧
+    let i := ((g.load .b4 (.ofNat (D + cIndex))).getD 0).toNat
+    let to := landRecipient g A D
+    (∀ j, j < 4 → ∀ x, wd g (A 2 + (aOwner + 8 * j)) = some x → ∀ y, wd g (D + l + 8 * j) = some y → x = y) ∧
+      Derived S (dgOf g (.ofNat (D + l))) [tagB "SSQBATCH", dgB (dgOf g (.ofNat (A 1 + aKey))), leB 8 (wAt g (.ofNat (D + cSeq)))] (dgOf g (.ofNat (A 2 + aKey))) ∧
       (to = dgOf g (.ofNat (A 4 + aKey)) ∨ to = dgOf g (.ofNat (A 5 + aKey))) ∧ (Collides K (dgOf g (.ofNat (A 1 + aKey))) (wAt g (.ofNat (D + cSeq))) es (sibsOf g D) i (claimExit g D to) ∨
       ∃ m, P.v.exits[first + i]? = some (to, m) ∧ (i < es.length ∧ first + i ∉ P.v.claimed) ∧ Acts H Q N vault now P [(to, m)] (claimedPort P (first + i) m) ∧ Held (claimedPort P (first + i) m) rent g' (A 1) ∧
         Paid (claimedPort P (first + i) m) g' (A 1) ∧
@@ -339,10 +357,22 @@ theorem land_acts (T : Tidy' S) (Y : SystemDoes S) (hK : Hashes S K) (B : Began 
     simp only [Fact.holds, evalJcc64, beq_iff_eq] at this
     rwa [old b3 hx, old bp hy] at this) place
   -- Whom it is for, and the path.
-  obtain ⟨t, ht, hto⟩ : ∃ t, (t = A 4 ∨ t = A 5) ∧ wd m xTo = some (.ofNat (t + aKey)) := by
-    rcases tw with e | e
-    · exact ⟨A 4, .inl rfl, by rw [say (by decide) (by decide) e]; show some (UInt64.ofNat (ε.base (who 4 + 1) + aKey)) = _; rw [b5]⟩
-    · exact ⟨A 5, .inr rfl, by rw [say (by decide) (by decide) e]; show some (UInt64.ofNat (ε.base 6 + aKey)) = _; rw [b6]⟩
+  obtain ⟨kind, hk⟩ := there (w := .b8) (p := D + cKind) (by omega) (by simp only [size, cKind]; omega)
+  obtain ⟨t, ht, hto, dest⟩ : ∃ t, (t = A 4 ∨ t = A 5) ∧ wd m xTo = some (.ofNat (t + aKey)) ∧
+      landRecipient g A D = dgOf g (.ofNat (t + aKey)) := by
+    rcases tw with ⟨e, tag⟩ | ⟨e, tag⟩
+    · refine ⟨A 4, .inl rfl, ?_, ?_⟩
+      · rw [say (by decide) (by decide) e]; show some (UInt64.ofNat (ε.base (who 4 + 1) + aKey)) = _; rw [b5]
+      · have different := Kh.fact tag
+        simp only [Fact.holds, evalJcc64, bne_iff_ne, old bd hk] at different
+        change kind ≠ UInt64.ofNat kBack at different
+        rw [landRecipient, wAt_load F hk, ite_eq_right different]
+    · refine ⟨A 5, .inr rfl, ?_, ?_⟩
+      · rw [say (by decide) (by decide) e]; show some (UInt64.ofNat (ε.base 6 + aKey)) = _; rw [b6]
+      · have back := Kh.fact tag
+        simp only [Fact.holds, evalJcc64, bne_eq_false_iff_eq, old bd hk] at back
+        change kind = UInt64.ofNat kBack at back
+        rw [landRecipient, wAt_load F hk, ite_eq_left back]
   have tr : input ≤ t ∧ t + 10328 ≤ D := by rcases ht with rfl | rfl <;> assumption
   have ka : aKey = 8 := rfl
   have wV := note (xVault, 2) (by simp [landPs]); have wD := note (dataAt, rData) (by simp [landPs])
@@ -378,7 +408,9 @@ theorem land_acts (T : Tidy' S) (Y : SystemDoes S) (hK : Hashes S K) (B : Began 
     rw [ofNat_off _ (by omega), Nat.zero_add] at h1; rw [ofNat_off _ (by omega)] at h2
     show wAt m1 (_ + _) = wAt m1 (_ + _)
     rw [ofNat_add, ofNat_add, wAt_load K1.flat h1, Nat.add_assoc, wAt_load K1.flat h2]
-  refine ⟨ix.toNat, dgOf g (.ofNat (t + aKey)), ⟨fun j hj x hx y hy => ?_, place, by rw [hix]; rfl⟩, by rcases ht with rfl | rfl <;> simp, ?_⟩
+  dsimp only
+  rw [hix, dest]
+  refine ⟨fun j hj x hx y hy => ?_, place, by rcases ht with rfl | rfl <;> simp, ?_⟩
   · have := Kh.fact (fo j hj)
     simp only [Fact.holds, evalJcc64, beq_iff_eq] at this
     rwa [old b3 hx, old bp hy] at this
@@ -573,5 +605,5 @@ theorem land_acts (T : Tidy' S) (Y : SystemDoes S) (hK : Hashes S K) (B : Began 
     have t3 := tag_off kb K1.flat (tag_input fun w hw' => by cases List.mem_singleton.1 hw'; simp only; omega) t t2
     exact tag_run K' mem.1 e0' lt' t t3
 
-#assert_std_axioms land_acts
+#assert_std_axioms cannot_redirect_return land_acts
 end SolanaLift.Vault
