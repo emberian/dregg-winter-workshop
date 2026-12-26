@@ -267,13 +267,13 @@ pub fn dark_ladder_mosaic_vk(slbc: &[u8], slrn: &[u8]) -> [u8; 50] {
 /// Maximum resting unit lots permitted in one serialized `DarkLadder` vault.
 pub const MAX_LADDER_LOTS: usize = 4_096;
 
-/// Nonzero 63-bit owner. The low bit of a bin's sub-asset kind is reserved for the side.
+/// Legacy 63-bit bin number for imported positions. Only the full key authorizes tap-out.
 pub fn owner_id_of(pubkey: &[u8; 32]) -> u64 {
     let d = digest50(b"solana-squared.dark-ladder.owner/v1", &[pubkey]);
-    (u64::from_le_bytes(d[..8].try_into().expect("8 bytes")) & 0x7FFF_FFFF_FFFF_FFFF).max(1)
+    (u64::from_le_bytes(d[..8].try_into().expect("8 bytes")) & MAX_BIN_ID).max(1)
 }
 
-/// Insert `lots` unit [`LadderLot`]s for `owner_id` at `price` while preserving non-decreasing
+/// Insert `lots` unit [`LadderLot`]s for `owner` in a fresh bin at `price` while preserving non-decreasing
 /// price sort order and exact vault backing (`base_x = book.len() - cursor`,
 /// `quote_y = sum_{i < cursor} book[i].price`).
 ///
@@ -283,7 +283,7 @@ pub fn owner_id_of(pubkey: &[u8; 32]) -> u64 {
 /// - Otherwise: enters as open (`EntrySide::Base`), depositing `lots` base lots and leaving `cursor` unchanged.
 pub fn post_bin(
     vault: &mut DarkLadderVault,
-    owner_id: u64,
+    owner: [u8; 32],
     price: u64,
     lots: u64,
 ) -> Result<(u64, u64), DarkLadderError> {
@@ -292,7 +292,9 @@ pub fn post_bin(
     if n == 0 || vault.book.len().saturating_add(n) > MAX_LADDER_LOTS {
         return Err(DarkLadderError::ArithmeticOverflow);
     }
-    let lot = LadderLot { owner: owner_id, price };
+    // One right per post, even when earlier lots of this LP have already left.
+    let bin_id = vault.last_bin_id.checked_add(1).filter(|&id| id <= MAX_BIN_ID).ok_or(DarkLadderError::InvalidBin)?;
+    let lot = LadderLot { owner, bin_id, price };
     if vault.cursor > 0 && price < vault.book[vault.cursor - 1].price {
         let quote_in = price.checked_mul(lots).ok_or(DarkLadderError::ArithmeticOverflow)?;
         let next_quote = vault.quote_y.checked_add(quote_in).ok_or(DarkLadderError::ArithmeticOverflow)?;
@@ -300,6 +302,7 @@ pub fn post_bin(
         vault.book.splice(pos..pos, std::iter::repeat_n(lot, n));
         vault.cursor += n;
         vault.quote_y = next_quote;
+        vault.last_bin_id = bin_id;
         vault.assert_backed()?;
         Ok((quote_in, 0))
     } else {
@@ -308,6 +311,7 @@ pub fn post_bin(
         let pos = vault.cursor + offset;
         vault.book.splice(pos..pos, std::iter::repeat_n(lot, n));
         vault.base_x = next_base;
+        vault.last_bin_id = bin_id;
         vault.assert_backed()?;
         Ok((0, lots))
     }
@@ -355,16 +359,9 @@ impl DarkLadderKey {
 
 /// Canonical commitment of a [`DarkLadderVault`] stored in its ledger account.
 pub fn vault_commitment(vault: &DarkLadderVault) -> Digest {
-    let mut raw = Vec::with_capacity(32 + vault.book.len() * 16);
-    raw.extend_from_slice(&(vault.book.len() as u64).to_le_bytes());
-    raw.extend_from_slice(&(vault.cursor as u64).to_le_bytes());
-    raw.extend_from_slice(&vault.base_x.to_le_bytes());
-    raw.extend_from_slice(&vault.quote_y.to_le_bytes());
-    for lot in &vault.book {
-        raw.extend_from_slice(&lot.owner.to_le_bytes());
-        raw.extend_from_slice(&lot.price.to_le_bytes());
-    }
-    digest50(b"solana-squared.dark-ladder.state/v1", &[&raw])
+    let mut raw = Vec::with_capacity(36 + vault.book.len() * 48);
+    write_ladder_vault(&mut raw, vault);
+    digest50(b"solana-squared.dark-ladder.state/v2", &[&raw])
 }
 
 /// Transition of a `DarkLadder` ledger account.
@@ -405,20 +402,19 @@ impl DarkLadderLeg {
         let lot_size = i128::from(self.key.lot_size);
         match &self.action {
             DarkLadderMove::PostBin { owner, price, lots } => {
-                let (quote_in, base_in) = post_bin(&mut after, owner_id_of(owner), *price, *lots)
+                let (quote_in, base_in) = post_bin(&mut after, *owner, *price, *lots)
                     .map_err(|e| format!("dark ladder post_bin failed: {e:?}"))?;
                 let tokens_in = i128::from(base_in).checked_mul(lot_size).ok_or("dark ladder token overflow")?;
                 Ok((after, i128::from(quote_in), tokens_in, None))
             }
             DarkLadderMove::TapOut { owner, price } => {
-                let oid = owner_id_of(owner);
                 let (base_out, quote_out) = match price {
                     Some(p) => {
-                        let s = after.tap_out(oid, *p).map_err(|e| format!("dark ladder tap_out failed: {e:?}"))?;
+                        let s = after.tap_out(*owner, *p).map_err(|e| format!("dark ladder tap_out failed: {e:?}"))?;
                         (s.base_out, s.quote_out)
                     }
                     None => {
-                        let s = after.leave_all(oid).map_err(|e| format!("dark ladder leave_all failed: {e:?}"))?;
+                        let s = after.leave_all(*owner).map_err(|e| format!("dark ladder leave_all failed: {e:?}"))?;
                         (s.base_out, s.quote_out)
                     }
                 };
@@ -576,17 +572,26 @@ impl DarkLadderLeg {
 }
 
 pub fn write_ladder_vault(out: &mut Vec<u8>, v: &DarkLadderVault) {
+    // The previous format only recorded a truncated identifier. It cannot establish
+    // the signing key, so never decode an old lot as an authenticated position.
+    out.extend_from_slice(b"DLV2");
+    out.extend_from_slice(&v.last_bin_id.to_le_bytes());
     out.extend_from_slice(&(v.book.len() as u32).to_le_bytes());
     out.extend_from_slice(&(v.cursor as u32).to_le_bytes());
     out.extend_from_slice(&v.base_x.to_le_bytes());
     out.extend_from_slice(&v.quote_y.to_le_bytes());
     for lot in &v.book {
-        out.extend_from_slice(&lot.owner.to_le_bytes());
+        out.extend_from_slice(&lot.owner);
+        out.extend_from_slice(&lot.bin_id.to_le_bytes());
         out.extend_from_slice(&lot.price.to_le_bytes());
     }
 }
 
 pub fn read_ladder_vault(b: &mut &[u8]) -> Option<DarkLadderVault> {
+    if dl_fixed::<4>(b)? != *b"DLV2" {
+        return None;
+    }
+    let last_bin_id = dl_u64(b)?;
     let n = dl_u32(b)? as usize;
     if n > MAX_LADDER_LOTS {
         return None;
@@ -596,9 +601,9 @@ pub fn read_ladder_vault(b: &mut &[u8]) -> Option<DarkLadderVault> {
     let quote_y = dl_u64(b)?;
     let mut book = Vec::with_capacity(n);
     for _ in 0..n {
-        book.push(LadderLot { owner: dl_u64(b)?, price: dl_u64(b)? });
+        book.push(LadderLot { owner: dl_fixed::<32>(b)?, bin_id: dl_u64(b)?, price: dl_u64(b)? });
     }
-    let v = DarkLadderVault { book, cursor, base_x, quote_y };
+    let v = DarkLadderVault { book, last_bin_id, cursor, base_x, quote_y };
     v.is_backed().then_some(v)
 }
 
@@ -642,13 +647,70 @@ mod tests {
     fn high_bit_owner_survives_frozen_unwind() {
         use super::super::frozen_subasset_unwind::Worth;
         let pk = (0..=255).map(|n| [n; 32]).find(|p| digest50(b"solana-squared.dark-ladder.owner/v1", &[p])[7] & 128 != 0).unwrap();
-        let owner = owner_id_of(&pk);
-        let vault = DarkLadderVault::new(vec![LadderLot { owner, price: 37 }], 1).unwrap();
+        let bin_id = owner_id_of(&pk);
+        let vault = DarkLadderVault::new(vec![LadderLot { owner: pk, bin_id, price: 37 }], 1).unwrap();
         for side in [EntrySide::Base, EntrySide::Quote] {
-            let kind = bin_sub_asset_kind(owner, side);
-            assert_eq!(kind >> 1, owner);
+            let kind = bin_sub_asset_kind(bin_id, side);
+            assert_eq!(kind >> 1, bin_id);
             assert_eq!(Worth::Ladder(&vault).rate(kind), Ok(37));
         }
+    }
+
+    #[test]
+    fn a_bin_number_never_authorizes_a_tap_out() {
+        let signer = SigningKey::from_bytes(&[11; 32]);
+        let pk = signer.verifying_key().to_bytes();
+        let mut other = pk;
+        other[31] ^= 1;
+        let bin_id = owner_id_of(&pk);
+        let key = DarkLadderKey { asset: 7, lot_size: 1, number: 0 };
+        let before = DarkLadderVault::new(vec![LadderLot { owner: other, bin_id, price: 37 }], 1).unwrap();
+        let mut changed = before.clone();
+        changed.book[0].owner = pk;
+        assert_ne!(vault_commitment(&before), vault_commitment(&changed));
+        for price in [None, Some(37)] {
+            let mut tap = DarkLadderLeg {
+                key, before: before.clone(), action: DarkLadderMove::TapOut { owner: pk, price }, signature: None,
+            };
+            assert!(tap.step().is_err());
+            tap.action = DarkLadderMove::TapOut { owner: other, price };
+            let after = tap.step().unwrap().0;
+            let st = LegStatement {
+                tx: [0; 50], key: [0; 50], nonce: 0, slot: 1, before: vault_commitment(&before),
+                after: vault_commitment(&after), deltas: vec![Delta { asset: NATIVE, delta: -37 }],
+            };
+            tap.signature = Some(signer.sign(&st.digest()).to_bytes());
+            assert!(tap.check(&|d| *d, &st, &st.digest()).unwrap_err().contains("signature"));
+        }
+    }
+
+    #[test]
+    fn bin_numbers_survive_exits_roundtrips_and_exhaustion() {
+        let owner = [9; 32];
+        let mut v = DarkLadderVault::new(vec![], 0).unwrap();
+        let initial = vault_commitment(&v);
+        post_bin(&mut v, owner, 22, 2).unwrap();
+        assert_eq!(v.book.iter().map(|l| l.bin_id).collect::<Vec<_>>(), [1, 1]);
+        v.leave_all(owner).unwrap();
+        assert_ne!(vault_commitment(&v), initial);
+        let mut raw = vec![];
+        write_ladder_vault(&mut raw, &v);
+        let mut v = read_ladder_vault(&mut raw.as_slice()).unwrap();
+        post_bin(&mut v, owner, 22, 1).unwrap();
+        assert_eq!(v.book[0].bin_id, 2);
+        v.last_bin_id = MAX_BIN_ID - 1;
+        post_bin(&mut v, owner, 10, 1).unwrap();
+        assert_eq!(bin_sub_asset_kind(v.book[0].bin_id, EntrySide::Quote), u64::MAX);
+        let full = v.clone();
+        assert_eq!(post_bin(&mut v, owner, 8, 1), Err(DarkLadderError::InvalidBin));
+        assert_eq!(v, full);
+        for invalid in [0, MAX_BIN_ID + 1] {
+            v.last_bin_id = invalid;
+            let mut bytes = vec![];
+            write_ladder_vault(&mut bytes, &v);
+            assert!(read_ladder_vault(&mut bytes.as_slice()).is_none());
+        }
+        assert!(read_ladder_vault(&mut &[0; 24][..]).is_none());
     }
 
     #[test]
@@ -737,10 +799,10 @@ mod tests {
 
         // 1. DarkLadder clearing against AggregateExcessDemand
         let book = vec![
-            LadderLot { owner: 1, price: 10 },
-            LadderLot { owner: 2, price: 15 },
-            LadderLot { owner: 3, price: 25 },
-            LadderLot { owner: 4, price: 35 },
+            LadderLot { owner: [1; 32], bin_id: 1, price: 10 },
+            LadderLot { owner: [2; 32], bin_id: 2, price: 15 },
+            LadderLot { owner: [3; 32], bin_id: 3, price: 25 },
+            LadderLot { owner: [4; 32], bin_id: 4, price: 35 },
         ];
         let mut vault = DarkLadderVault::new(book, 0).unwrap();
         let res = clear_ladder_against_flow_curve(&mut vault, &curve, &tick_prices_u64).unwrap();

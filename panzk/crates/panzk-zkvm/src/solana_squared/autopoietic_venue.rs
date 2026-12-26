@@ -26,7 +26,7 @@ use std::collections::BTreeSet;
 
 use super::bounty::{KernelContract, KernelMove, KernelPayout, KernelTerms, Paid, pays_finder};
 use super::bounty_hunter::Weights;
-use super::market_evidence::{Known, Seen, Shown};
+use super::market_evidence::{Seen, Shown};
 use super::market_rule::{Bits, Block, Feed, Path, Read, Rule, Stat, Window};
 use super::scoring_dealer::{
     FEE_BPS_DENOM, Q62_BITS, Q62_ONE, ScoringDealerFill, ScoringDealerState, derive_drg_right_sub_asset, dispersion_fee, hull_lmsr_value, read_dealer_fill, subsidy_of, write_dealer_fill,
@@ -149,7 +149,7 @@ pub struct WatchedFeed {
 }
 
 impl WatchedFeed {
-    /// What news of `blocks` blocks earns where the last is `stale` slots old: the quote that it takes away. News in parts earns the same (Lean `relay_in_parts`).
+    /// What news of `blocks` blocks earns where the last is `stale` slots old: the quote that it takes away. At a fixed slot these differences telescope (Lean `relay_in_parts`).
     pub fn pay(&self, stale: u64, blocks: u64) -> u64 {
         self.curve.quote(stale) - self.curve.quote(stale.saturating_sub(blocks.saturating_mul(self.slots_per_block)))
     }
@@ -650,7 +650,7 @@ pub enum AutopoieticMove {
     /// Shares of an epoch that is over, for what they have.
     BurnShieldedLp { epoch: u64, shares: u64 },
     TradeWithFeeSplit { route: Route },
-    /// `shown`: the feed's word after `block`, which is newer than the last one known.
+    /// Evidence of the current finalized tip of the feed, strictly newer than its last paid block.
     ClaimRelayerBounty { feed: u32, block: u64, shown: Box<Shown> },
     /// A lighter circuit in force ([`KernelMove::Improve`]). The prize is the finder's that the certificate names.
     ClaimSupercompileUpgrade { slbc: Vec<u8>, slrn: Vec<u8>, certificate: Vec<u8>, finder: [u8; 32], salt: Root, payout: KernelPayout },
@@ -746,13 +746,13 @@ impl AutopoieticVenue {
         Ok((fill.fee, std::iter::once((key.quote, -fill.debit)).chain(moved).collect()))
     }
 
-    /// The venue after `action` at `slot`, where `view` checks evidence (Lean `Venue.step`). Whom a prize goes to is not looked at.
-    pub fn step(&self, key: &VenueKey, slot: u64, action: &AutopoieticMove, view: &dyn Fn(&Shown, &Rule) -> Result<Known, String>) -> Result<Stepped, String> {
-        self.step_at(key.home(), key, slot, action, view)
+    /// The venue after `action` at `slot`, with finality and evidence checked against the same receiver view (Lean `Venue.step`). Whom a prize goes to is not looked at.
+    pub fn step(&self, key: &VenueKey, slot: u64, action: &AutopoieticMove, here: &Root, seen: &Seen) -> Result<Stepped, String> {
+        self.step_at(key.home(), key, slot, action, here, seen)
     }
 
     /// Use the issuer's ledger address when deriving bearer rights.
-    pub fn step_at(&self, home: Key, key: &VenueKey, slot: u64, action: &AutopoieticMove, view: &dyn Fn(&Shown, &Rule) -> Result<Known, String>) -> Result<Stepped, String> {
+    pub fn step_at(&self, home: Key, key: &VenueKey, slot: u64, action: &AutopoieticMove, here: &Root, seen: &Seen) -> Result<Stepped, String> {
         let mut s = self.clone();
         s.touch(key, slot)?;
         let mut moved = Balances::new();
@@ -802,14 +802,18 @@ impl AutopoieticVenue {
                 let i = *feed as usize;
                 let (f, h) = key.feeds.get(i).zip(s.gauge.heads.get(i).copied()).ok_or("no such feed")?;
                 let blocks = block.checked_sub(h.block).filter(|n| *n != 0).ok_or("no newer than what is known")?;
+                let tip = seen.finalized_tip(&f.feed, here).ok_or("this receiver does not have a finalized tip for the feed")?;
+                if *block != tip {
+                    return Err("not the feed's current finalized tip".into());
+                }
                 let rule = Rule::Path(Path { feed: f.feed.clone(), read: Read::Whole(Bits::word(0)), window: Window::at(*block), stat: Stat::Last });
                 if !rule.sound() {
                     return Err("a block that no rule asks".into());
                 }
-                let value = *view(shown, &rule)?.get(&(f.feed.clone(), *block)).ok_or("evidence of another block")?;
+                let value = *shown.shows(&rule, here, seen)?.get(&(f.feed.clone(), *block)).ok_or("evidence of another block")?;
                 let pay = f.pay(slot.saturating_sub(h.clock), blocks).min(s.gauge.room(key));
                 s.gauge.give(pay)?;
-                s.gauge.heads[i] = Head { block: *block, clock: h.clock.saturating_add(blocks.saturating_mul(f.slots_per_block)).min(slot), value };
+                s.gauge.heads[i] = Head { block: *block, clock: slot, value };
                 bump(&mut moved, key.reward, -i128::from(pay));
             }
             AutopoieticMove::ClaimSupercompileUpgrade { slbc, slrn, certificate, finder: who, .. } => {
@@ -927,7 +931,7 @@ impl AutopoieticLeg {
         if name(&self.before.commitment()) != st.before {
             return Err("not the venue as it is now".into());
         }
-        let done = self.before.step_at(home, key, st.slot, &self.action, &|shown, rule| shown.shows(rule, here, seen))?;
+        let done = self.before.step_at(home, key, st.slot, &self.action, here, seen)?;
         if name(&done.after.commitment()) != st.after {
             return Err("the venue after it is another".into());
         }

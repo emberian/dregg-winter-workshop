@@ -13,15 +13,15 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use dsig_binfield::BinZkProfile;
-use dsig_field::keccak::TurboShake256;
 use panzk_unimodular_clearing::dark_ladder::DarkLadderVault;
 use panzk_unimodular_clearing::scoring_dealer::derive_drg_right_sub_asset;
 
+use super::dark_ladder::vault_commitment;
 use super::partition_key::MarketKey;
 use super::partition_market::State as MarketState;
 use super::shielded_note::{Hash, bytes, note_asset, words};
 use super::shielded_spend::Spend;
-use super::step::{Root, chain, wide};
+use super::step::{Root, chain, short, wide};
 use super::{Asset, NATIVE};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -92,23 +92,11 @@ pub enum Worth<'a> {
     Market { key: &'a MarketKey, state: &'a MarketState },
 }
 
-/// The digest of a ladder's prices (Lean `turboShake1Block32 darkLadderCommitTag`).
-fn book_commitment(v: &DarkLadderVault) -> Root {
-    let mut ts = TurboShake256::new(0x1F);
-    ts.absorb(b"DRGLADDER1");
-    for lot in &v.book {
-        ts.absorb(&lot.price.to_le_bytes());
-    }
-    let mut out: Hash = [0; 32];
-    ts.squeeze(&mut out);
-    words(&out)
-}
-
 impl Worth<'_> {
-    /// The commitment of the state it is read from. A ladder's is of its prices, and of its cursor and what it holds (Lean `LadderCheck.state`).
+    /// Bind the bin assignment used by the rate to the same state as the venue account.
     pub fn state(&self) -> Root {
         match self {
-            Worth::Ladder(v) => chain(&[book_commitment(v), [v.cursor as u64, v.base_x, v.quote_y, 0]]),
+            Worth::Ladder(v) => short(&vault_commitment(v)),
             Worth::Market { state, .. } => words(state.commitment().first_chunk().expect("a digest has 50 bytes")),
         }
     }
@@ -121,7 +109,7 @@ impl Worth<'_> {
                     return Err(Refused::State);
                 }
                 let bin = kind >> 1;
-                v.book[..v.cursor].iter().filter(|lot| lot.owner == bin).try_fold(0u64, |a, lot| a.checked_add(lot.price)).ok_or(Refused::Overflow)?
+                v.book[..v.cursor].iter().filter(|lot| lot.bin_id == bin).try_fold(0u64, |a, lot| a.checked_add(lot.price)).ok_or(Refused::Overflow)?
             }
             Worth::Market { key, state } => {
                 let outcome = state.outcome.as_ref().ok_or(Refused::Worthless)?;
@@ -287,7 +275,7 @@ mod tests {
 
     /// Bins 7, 8 and 9 at 10, 20 and 30, the cursor after the second.
     fn ladder() -> DarkLadderVault {
-        DarkLadderVault::new([(7, 10), (8, 20), (9, 30)].map(|(owner, price)| LadderLot { owner, price }).to_vec(), 2).unwrap()
+        DarkLadderVault::new([(7, 10), (8, 20), (9, 30)].map(|(bin_id, price)| LadderLot { owner: [bin_id as u8; 32], bin_id, price }).to_vec(), 2).unwrap()
     }
 
     fn kind(bin: u64) -> u64 {
@@ -404,12 +392,18 @@ mod tests {
         let mut v = ladder();
         let w = Worth::Ladder(&v);
         assert_eq!([7, 8, 9, 10].map(|b| w.rate(kind(b))), [Ok(10), Ok(20), Err(Refused::Worthless), Err(Refused::Worthless)]);
-        v.leave_all(7).unwrap();
+        v.leave_all([7; 32]).unwrap();
         assert_eq!(Worth::Ladder(&v).rate(kind(8)), Ok(20));
+        // A price-only commitment would let a different bin claim the paid prefix.
+        let mut swapped = ladder();
+        swapped.book[0].bin_id = 9;
+        swapped.book[2].bin_id = 7;
+        let at = Worth::Ladder(&ladder()).state();
+        assert_eq!(Worth::Ladder(&swapped).rate(kind(9)), Ok(10));
+        assert_eq!(FrozenSubAssetUnwind::claim(POOLS[0], LADDER, &at, [9; 4], [[1; 4], [2; 4]], kind(9), 1, &Worth::Ladder(&swapped)), Err(Refused::State));
         // The same prices with another cursor are another state.
         let mut moved = ladder();
         moved.move_cursor(3).unwrap();
-        let at = Worth::Ladder(&ladder()).state();
         assert_ne!(Worth::Ladder(&moved).state(), at);
         assert_eq!(FrozenSubAssetUnwind::claim(POOLS[0], LADDER, &at, [9; 4], [[1; 4], [2; 4]], kind(9), 1, &Worth::Ladder(&moved)), Err(Refused::State));
     }

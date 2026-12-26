@@ -202,12 +202,12 @@ impl MarketsConfig {
     /// Four resting base-backed bins of the `DarkLadder` around the initial pool price (cursor = 0).
     fn dark_ladder(&self) -> Result<DarkLadderVault, String> {
         let house = decode_hex_exact("house_pubkey_hex", &self.house_pubkey_hex)?;
-        let oid = owner_id_of(&house);
+        let bin_id = owner_id_of(&house);
         let lot_size = self.dark_ladder_lot_size.max(1);
         let mid = (u128::from(self.price[0]).saturating_mul(u128::from(lot_size)) / u128::from(self.price[1].max(1))).max(100) as u64;
         let book: Vec<LadderLot> = [95u64, 100, 105, 110]
             .into_iter()
-            .map(|pct| LadderLot { owner: oid, price: (u128::from(mid) * u128::from(pct) / 100).max(1) as u64 })
+            .map(|pct| LadderLot { owner: house, bin_id, price: (u128::from(mid) * u128::from(pct) / 100).max(1) as u64 })
             .collect();
         DarkLadderVault::new(book, 0).map_err(|e| format!("genesis dark ladder: {e:?}"))
     }

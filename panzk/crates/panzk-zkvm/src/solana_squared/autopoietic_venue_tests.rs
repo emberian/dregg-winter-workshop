@@ -115,10 +115,6 @@ fn key() -> VenueKey {
     }
 }
 
-fn no_view(_: &Shown, _: &Rule) -> Result<Known, String> {
-    Err("no chain here".into())
-}
-
 /// The books of everybody: what each has of each asset. The venue may owe its own shares, and nobody else may owe anything.
 struct World {
     key: VenueKey,
@@ -166,9 +162,7 @@ impl World {
 
     /// `who` does `action` at `slot`: the leg is checked as a receiver does, in its bytes too, and the books are kept.
     fn run(&mut self, who: &'static str, slot: u64, action: AutopoieticMove) -> Result<Stepped, String> {
-        let seen = std::mem::take(&mut self.seen);
-        let done = self.venue.step(&self.key, slot, &action, &|s, r| s.shows(r, &HERE, &seen));
-        let done = done.inspect_err(|_| self.seen = seen.clone())?;
+        let done = self.venue.step(&self.key, slot, &action, &HERE, &self.seen)?;
         let tx = match &action {
             AutopoieticMove::ClaimSupercompileUpgrade { salt, payout: KernelPayout::Here(to), .. } => wide(&tx_of(salt, &[], [short(&self.key.home()), *to].into_iter())),
             _ => [9; 50],
@@ -176,14 +170,13 @@ impl World {
         let st = self.statement(slot, tx, &done);
         let leg = AutopoieticLeg { key: self.key.clone(), before: self.venue.clone(), action };
         assert_eq!(AutopoieticLeg::from_bytes(&leg.to_bytes()).as_ref(), Some(&leg));
-        leg.check(&|d| *d, &st, &HERE, &seen).unwrap();
+        leg.check(&|d| *d, &st, &HERE, &self.seen).unwrap();
         // Any atom more or less is another leg.
         for i in 0..st.deltas.len() {
             let mut other = st.clone();
             other.deltas[i].delta += 1;
-            assert!(leg.check(&|d| *d, &other, &HERE, &seen).is_err());
+            assert!(leg.check(&|d| *d, &other, &HERE, &self.seen).is_err());
         }
-        self.seen = seen;
         let supply = self.supply();
         for (a, n) in &done.moved {
             self.give(VENUE, *a, *n);
@@ -395,13 +388,46 @@ fn what_is_missing_most_pays_most_and_parts_pay_the_whole() {
         assert_eq!(f.pay(stale, a) + f.pay(stale - a * 5, b), f.pay(stale, a + b), "{stale} {a} {b}");
     }
     assert_eq!(f.pay(300, 60), f.curve.quote(300));
-    // One new block after a long silence takes away five slots of it, and no more is paid or forgotten.
+    // A tip only one block newer earns at most five slots but resets the freshness clock.
     let mut w = funded(k);
-    w.seen = follows(&[101, 180]);
+    w.seen = follows(&[101]);
     w.run("relayer", START + 400, relay(101)).unwrap();
-    assert_eq!((w.of("relayer", DREGG), w.venue.gauge.heads[0].clock), (10_000, START + 5));
-    w.run("relayer", START + 400, relay(180)).unwrap();
+    assert_eq!((w.of("relayer", DREGG), w.venue.gauge.heads[0].clock), (10_000, START + 400));
+}
+
+#[test]
+fn only_the_current_finalized_tip_pays_across_slots() {
+    let mut w = funded(key());
+    let before = w.venue.clone();
+    let old = relay(101);
+    let then = before.step(&w.key, START + 100, &old, &HERE, &follows(&[101])).unwrap();
+    let st = w.statement(START + 100, [9; 50], &then);
+    let leg = AutopoieticLeg { key: w.key.clone(), before: before.clone(), action: old };
+    w.seen = follows(&(101..=180).collect::<Vec<_>>());
+    assert!(leg.check(&|d| *d, &st, &HERE, &w.seen).unwrap_err().contains("finalized tip"));
+    for block in 101..180 {
+        assert!(w.run("relayer", START + block, relay(block)).unwrap_err().contains("finalized tip"));
+    }
+    assert_eq!(w.venue, before);
+    let once = before.step(&w.key, START + 400, &relay(180), &HERE, &w.seen).unwrap();
+    assert_eq!(w.run("relayer", START + 400, relay(180)).unwrap(), once);
+    assert!(w.run("relayer", START + EPOCH, relay(180)).is_err());
     assert_eq!(w.of("relayer", DREGG), 760_000);
+    w.seen = follows(&[180, 181]);
+    w.run("relayer", START + 430, relay(181)).unwrap();
+    assert_eq!(w.of("relayer", DREGG), 770_000);
+}
+
+#[test]
+fn a_ledger_feed_closes_only_before_the_last_batch_slot() {
+    let mut seen = Seen::default();
+    let feed = |inst| Feed::Ledger { inst, key: [1; 4], block: 0, way: vec![] };
+    seen.ledgers.entry(HERE).or_default().push(20, [1; 4]).unwrap();
+    assert_eq!(seen.finalized_tip(&feed(Feed::HERE), &HERE), None);
+    seen.ledgers.get_mut(&HERE).unwrap().push(27, [2; 4]).unwrap();
+    assert_eq!(seen.finalized_tip(&feed(Feed::HERE), &HERE), Some(26));
+    assert_eq!(seen.finalized_tip(&feed(HERE), &[5; 4]), Some(26));
+    assert_eq!(seen.finalized_tip(&feed([5; 4]), &HERE), None);
 }
 
 /// The cap of an epoch and the floor, against somebody who claims whatever there is.
@@ -474,7 +500,7 @@ fn shares_stay_through_their_epoch() {
 fn the_pool_is_so_many_ladders() {
     let mut w = funded(key());
     w.run("alice", START, open(300, 4)).unwrap();
-    let book: Vec<LadderLot> = w.key.prices.iter().map(|p| LadderLot { owner: 1, price: *p }).collect();
+    let book: Vec<LadderLot> = w.key.prices.iter().map(|p| LadderLot { owner: [1; 32], bin_id: 1, price: *p }).collect();
     let mut one = DarkLadderVault::new(book, 4).unwrap();
     let mut other = w.venue.clone();
     for (i, bins) in [3i64, 9, -14, 2, 16, -5].into_iter().enumerate() {
@@ -482,7 +508,7 @@ fn the_pool_is_so_many_ladders() {
         // In two parts, of which one ends inside a bin.
         w.run("trader", START + i as u64, sweep(bins * 300 - 137)).unwrap();
         w.run("trader", START + i as u64, sweep(137)).unwrap();
-        other = other.step(&w.key, START + i as u64, &sweep(bins * 300), &no_view).unwrap().after;
+        other = other.step(&w.key, START + i as u64, &sweep(bins * 300), &HERE, &Seen::default()).unwrap().after;
         let v = &w.venue.vault;
         assert_eq!((v.cursor as usize, v.sold, v.base_lots, v.quote), (one.cursor, 0, 300 * one.base_x, 300 * one.quote_y));
         assert_eq!((v.base_lots, v.quote), (other.vault.base_lots, other.vault.quote));
@@ -508,7 +534,7 @@ fn the_dealer_is_shared_in_kind() {
     assert!(fill.debit > 0 && fill.fee > 0);
     let trade = AutopoieticMove::TradeWithFeeSplit { route: Route::Dealer { fill: fill.clone() } };
     // The leg that moves the cash and leaves out the claims.
-    let done = w.venue.step(&w.key, START + 1, &trade, &no_view).unwrap();
+    let done = w.venue.step(&w.key, START + 1, &trade, &HERE, &Seen::default()).unwrap();
     let mut st = w.statement(START + 1, [9; 50], &done);
     let leg = AutopoieticLeg { key: w.key.clone(), before: w.venue.clone(), action: trade.clone() };
     leg.check(&|d| *d, &st, &HERE, &Seen::default()).unwrap();
@@ -559,7 +585,7 @@ fn any_moves_keep_the_books() {
                 None => continue,
             },
             2 | 3 => ("trader", sweep(roll(40_001) as i64 - 20_000)),
-            4 => ("relayer", relay(101 + roll(119))),
+            4 => ("relayer", relay(219)),
             _ => ("patron", AutopoieticMove::Endow { amount: roll(1_000_000) }),
         };
         // Nobody burns another's shares.
@@ -584,7 +610,7 @@ fn a_venue_begins_with_nobodys_shares() {
     let v = k.genesis(slbc.clone(), slrn.clone()).unwrap();
     assert!(k.genesis(slbc, vec![]).is_err());
     let action = AutopoieticMove::Endow { amount: 5 };
-    let done = v.step(&k, START, &action, &no_view).unwrap();
+    let done = v.step(&k, START, &action, &HERE, &Seen::default()).unwrap();
     let w = World::new(k.clone());
     let st = w.statement(START, [9; 50], &done);
     let leg = AutopoieticLeg { key: k.clone(), before: v, action };
@@ -667,7 +693,7 @@ fn kernel_dealer_and_venue_issue_only_registered_home_rights() {
 
     let World { key, venue, .. } = World::new(key());
     let action = open(10, 5);
-    let done = venue.step_at(key.kernel_home(), &key, START, &action, &no_view).unwrap();
+    let done = venue.step_at(key.kernel_home(), &key, START, &action, &HERE, &Seen::default()).unwrap();
     let kind = lp_kind(START / key.epoch_slots);
     let leg = AutopoieticLeg { key, before: venue, action };
     apply(leg.key.digest(), leg.before.commitment(), done.after.commitment(), Proof::AutopoieticVenue(Box::new(leg)), done.moved, kind, 10);

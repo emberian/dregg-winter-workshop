@@ -34,6 +34,22 @@ pub struct Seen {
     pub evm: BTreeMap<u64, Blocks>,
 }
 
+impl Seen {
+    /// Highest time at which a receiver can authenticate this feed. A ledger batch at
+    /// slot n closes slots through n - 1, since another batch may still land at n.
+    pub fn finalized_tip(&self, feed: &Feed, here: &Root) -> Option<u64> {
+        match feed {
+            Feed::Evm { chain, .. } => Some(*self.evm.get(chain)?.0.last_key_value()?.0),
+            Feed::Solana { chain, .. } => Some(self.solana.get(chain)?.span()?.1),
+            Feed::Ledger { inst, .. } => {
+                let settled = self.ledgers.get(if *inst == Feed::HERE { here } else { inst })?;
+                let tip = settled.0.last_key_value()?.0.checked_sub(1)?;
+                settled.at(tip).map(|_| tip)
+            }
+        }
+    }
+}
+
 /// The roots of a ledger as it was settled, without a gap from the first on.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Settled(BTreeMap<u64, Root>);

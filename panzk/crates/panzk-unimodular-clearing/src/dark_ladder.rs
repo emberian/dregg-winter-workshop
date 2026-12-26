@@ -20,9 +20,11 @@ pub enum DarkLadderError {
     /// Cursor exceeds `book.len()`.
     CursorOutOfRange { cursor: usize, len: usize },
     /// Requested `(owner, price)` lot is not present in the book.
-    LotNotFound { owner: u64, price: u64 },
+    LotNotFound { owner: [u8; 32], price: u64 },
     /// Owner has no active lots in the book (`DarkLadderVenue.Step.exit` active guard / `cannot_exit_again`).
-    OwnerNotFound { owner: u64 },
+    OwnerNotFound { owner: [u8; 32] },
+    /// A bin cannot be encoded with its side, is ahead of the counter, or names two owners.
+    InvalidBin,
     /// Vault balances do not match the canonical prefix backing invariant.
     UnbackedVault {
         base_x: u64,
@@ -48,8 +50,12 @@ pub enum EntrySide {
     Quote = 1,
 }
 
+/// Largest bin number that leaves room for the entry side.
+pub const MAX_BIN_ID: u64 = u64::MAX >> 1;
+
 /// Canonical 64-bit `kind` tag for a `(bin_id, entry_side)` bearer sub-asset: `(bin_id << 1) | side`.
 pub const fn bin_sub_asset_kind(bin_id: u64, side: EntrySide) -> u64 {
+    assert!(bin_id <= MAX_BIN_ID, "bin number exceeds 63 bits");
     (bin_id << 1) | (side as u64)
 }
 
@@ -62,7 +68,10 @@ pub fn bin_sub_asset(venue_home: &[u8; 50], bin_id: u64, side: EntrySide) -> u64
 /// Single unit-lot LP order sitting at a discrete tick `price` (`DarkLadderVenue.Lot`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct LadderLot {
-    pub owner: u64,
+    /// Only this full LP key can authorize removal of the lot.
+    pub owner: [u8; 32],
+    /// Bearer right shared by the unit lots of a post. It confers no signing authority.
+    pub bin_id: u64,
     pub price: u64,
 }
 
@@ -161,7 +170,7 @@ pub struct TapOutSettlement {
 /// enforcing `cannot_exit_again` and `adjacent_exits`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct OwnerExitSettlement {
-    pub owner: u64,
+    pub owner: [u8; 32],
     pub filled_lots_removed: usize,
     pub open_lots_removed: usize,
     pub base_out: u64,
@@ -185,6 +194,8 @@ pub struct LadderFlowClearResult {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DarkLadderVault {
     pub book: Vec<LadderLot>,
+    /// Highest bin ever issued, including bins that have since left.
+    pub last_bin_id: u64,
     pub cursor: usize,
     pub base_x: u64,
     pub quote_y: u64,
@@ -220,13 +231,30 @@ impl DarkLadderVault {
         Ok(())
     }
 
-    /// Construct a backed `DarkLadderVault` from a non-decreasing book and initial cursor.
+    fn check_bins(book: &[LadderLot], last: u64) -> Result<(), DarkLadderError> {
+        if last > MAX_BIN_ID {
+            return Err(DarkLadderError::InvalidBin);
+        }
+        let mut owners = std::collections::BTreeMap::new();
+        for lot in book {
+            if lot.bin_id > last || owners.insert(lot.bin_id, lot.owner).is_some_and(|old| old != lot.owner) {
+                return Err(DarkLadderError::InvalidBin);
+            }
+        }
+        Ok(())
+    }
+
+    /// Construct a genesis vault from initial lots. Restore live snapshots from the wire
+    /// with their committed `last_bin_id`, since the largest issued bin may have left.
     pub fn new(book: Vec<LadderLot>, cursor: usize) -> Result<Self, DarkLadderError> {
         Self::check_sorted(&book)?;
+        let last_bin_id = book.iter().map(|lot| lot.bin_id).max().unwrap_or(0);
+        Self::check_bins(&book, last_bin_id)?;
         let quote_y = Self::prefix_cost(&book, cursor)?;
         let base_x = (book.len() - cursor) as u64;
         Ok(Self {
             book,
+            last_bin_id,
             cursor,
             base_x,
             quote_y,
@@ -241,6 +269,7 @@ impl DarkLadderVault {
     /// Check book order, cursor and both backing balances.
     pub fn assert_backed(&self) -> Result<(), DarkLadderError> {
         Self::check_sorted(&self.book)?;
+        Self::check_bins(&self.book, self.last_bin_id)?;
         let cost = Self::prefix_cost(&self.book, self.cursor)?;
         if self.base_x != (self.book.len() - self.cursor) as u64 || self.quote_y != cost {
             return Err(DarkLadderError::UnbackedVault {
@@ -284,7 +313,7 @@ impl DarkLadderVault {
     ///
     /// Matches Lean `DarkLadderVenue.leave` definition-by-definition: preserves `is_backed()`,
     /// commutes across distinct owners (`adjacent_exits`), and satisfies `tap_out_only_observation`.
-    pub fn leave_all(&mut self, owner: u64) -> Result<OwnerExitSettlement, DarkLadderError> {
+    pub fn leave_all(&mut self, owner: [u8; 32]) -> Result<OwnerExitSettlement, DarkLadderError> {
         self.assert_backed()?;
         let mut filled_removed = 0usize;
         let mut open_removed = 0usize;
@@ -328,15 +357,13 @@ impl DarkLadderVault {
         })
     }
 
-    /// Tap out a single bearer lot `(owner, price)` (coincides with Lean `DarkLadderVenue.leave`
-    /// when each lot carries a unique bearer bin-share ID as its `owner`; for multi-lot owner exit
-    /// matching Lean `leave` / `cannot_exit_again`, use [`Self::leave_all`]):
+    /// Tap out the first lot matching the full owner key and price. Use [`Self::leave_all`] for all of an LP's lots.
     /// - If the lot sits at `pos < cursor`: pays `(base = 0, quote = price)` and decrements `cursor`.
     /// - If the lot sits at `pos >= cursor`: pays `(base = 1, quote = 0)` and leaves `cursor` unchanged.
     ///
     /// Preserves `is_backed()` and satisfies tap-out-only observation: the LP sees only its exit
     /// payout determined by `cursor` at exit time, never intermediate cursor trajectories.
-    pub fn tap_out(&mut self, owner: u64, price: u64) -> Result<TapOutSettlement, DarkLadderError> {
+    pub fn tap_out(&mut self, owner: [u8; 32], price: u64) -> Result<TapOutSettlement, DarkLadderError> {
         self.assert_backed()?;
         let pos = self
             .book
@@ -566,7 +593,7 @@ mod tests {
     #[test]
     fn a_discount_overflow_leaves_both_clears_uncommitted() {
         let high = (1u64 << 63) + 2;
-        let book = [1, 1, high].into_iter().map(|price| LadderLot { owner: 1, price }).collect();
+        let book = [1, 1, high].into_iter().map(|price| LadderLot { owner: [1; 32], bin_id: 1, price }).collect();
         let mut vault = DarkLadderVault::new(book, 0).unwrap();
         let before = vault.clone();
         assert_eq!(vault.clear_against_net_demand(3, 0), Err(DarkLadderError::ArithmeticOverflow));
@@ -582,11 +609,11 @@ mod tests {
         // Exact vector from `docs/notes/DarkLadder.lean` / `DarkLadderVenue.lean`:
         // 5 lots at prices `[10, 12, 12, 15, 20]`.
         let book = vec![
-            LadderLot { owner: 1, price: 10 },
-            LadderLot { owner: 2, price: 12 },
-            LadderLot { owner: 3, price: 12 },
-            LadderLot { owner: 4, price: 15 },
-            LadderLot { owner: 5, price: 20 },
+            LadderLot { owner: [1; 32], bin_id: 1, price: 10 },
+            LadderLot { owner: [2; 32], bin_id: 2, price: 12 },
+            LadderLot { owner: [3; 32], bin_id: 3, price: 12 },
+            LadderLot { owner: [4; 32], bin_id: 4, price: 15 },
+            LadderLot { owner: [5; 32], bin_id: 5, price: 20 },
         ];
         let mut v = DarkLadderVault::new(book.clone(), 0).unwrap();
         assert!(v.is_backed());
@@ -630,10 +657,10 @@ mod tests {
         // Tap-out-only LP observation: two trajectories ending at the same cursor `k = 2`
         // produce byte-identical tap-out settlements for every LP!
         let book = vec![
-            LadderLot { owner: 10, price: 100 },
-            LadderLot { owner: 20, price: 105 },
-            LadderLot { owner: 30, price: 110 },
-            LadderLot { owner: 40, price: 120 },
+            LadderLot { owner: [10; 32], bin_id: 10, price: 100 },
+            LadderLot { owner: [20; 32], bin_id: 20, price: 105 },
+            LadderLot { owner: [30; 32], bin_id: 30, price: 110 },
+            LadderLot { owner: [40; 32], bin_id: 40, price: 120 },
         ];
         let mut v_direct = DarkLadderVault::new(book.clone(), 0).unwrap();
         v_direct.move_cursor(2).unwrap();
@@ -644,8 +671,8 @@ mod tests {
         v_oscillate.move_cursor(3).unwrap();
         v_oscillate.move_cursor(2).unwrap();
 
-        let s1 = v_direct.tap_out(20, 105).unwrap();
-        let s2 = v_oscillate.tap_out(20, 105).unwrap();
+        let s1 = v_direct.tap_out([20; 32], 105).unwrap();
+        let s2 = v_oscillate.tap_out([20; 32], 105).unwrap();
         assert_eq!(s1, s2);
         assert!(s1.tapped_as_quote);
         assert_eq!((s1.base_out, s1.quote_out, s1.post_cursor), (0, 105, 1));
@@ -654,10 +681,10 @@ mod tests {
         // Adjacent exits commute (exiting `(10, 100)` then `(30, 110)` == reverse order)
         let mut a_v = v_direct.clone();
         let mut b_v = v_direct.clone();
-        let a1 = a_v.tap_out(10, 100).unwrap();
-        let a2 = a_v.tap_out(30, 110).unwrap();
-        let b2 = b_v.tap_out(30, 110).unwrap();
-        let b1 = b_v.tap_out(10, 100).unwrap();
+        let a1 = a_v.tap_out([10; 32], 100).unwrap();
+        let a2 = a_v.tap_out([30; 32], 110).unwrap();
+        let b2 = b_v.tap_out([30; 32], 110).unwrap();
+        let b1 = b_v.tap_out([10; 32], 100).unwrap();
         assert_eq!(a1.quote_out + a2.quote_out, b1.quote_out + b2.quote_out);
         assert_eq!(a1.base_out + a2.base_out, b1.base_out + b2.base_out);
         assert_eq!(a_v, b_v);
@@ -674,10 +701,10 @@ mod tests {
         assert_ne!(b0_base & (1u64 << 63), 0);
 
         let book = vec![
-            LadderLot { owner: 1, price: 10 },
-            LadderLot { owner: 2, price: 20 },
-            LadderLot { owner: 3, price: 30 },
-            LadderLot { owner: 4, price: 40 },
+            LadderLot { owner: [1; 32], bin_id: 1, price: 10 },
+            LadderLot { owner: [2; 32], bin_id: 2, price: 20 },
+            LadderLot { owner: [3; 32], bin_id: 3, price: 30 },
+            LadderLot { owner: [4; 32], bin_id: 4, price: 40 },
         ];
         let mut v = DarkLadderVault::new(book, 1).unwrap();
         // Tick prices [10, 20, 30, 40]: 3 buyers at price 30, 1 seller at price 20 ->
@@ -694,7 +721,7 @@ mod tests {
         // Surplus-maximizing unified bid/ask merge: book [1], cursor 0, bid 10, ask 9 ->
         // matching bid 10 against open lot 1 gains surplus 9 (advancing cursor to 1), strictly
         // dominating peer-to-peer 10 vs 9 (surplus 1).
-        let mut v2 = DarkLadderVault::new(vec![LadderLot { owner: 7, price: 1 }], 0).unwrap();
+        let mut v2 = DarkLadderVault::new(vec![LadderLot { owner: [7; 32], bin_id: 7, price: 1 }], 0).unwrap();
         let r2 = v2
             .clear_against_excess_demand_ticks(&[0, 1], &[1, 0], &[9, 10])
             .unwrap();
@@ -709,14 +736,14 @@ mod tests {
         // Exact Lean `DarkLadderVenue.demo`: owner 0 holds lots at prices [2, 4, 6, 9],
         // owner 1 holds lots at prices [1, 3, 7, 8], cursor = 3 (`[1, 2, 3]` filled).
         let demo = vec![
-            LadderLot { owner: 1, price: 1 },
-            LadderLot { owner: 0, price: 2 },
-            LadderLot { owner: 1, price: 3 },
-            LadderLot { owner: 0, price: 4 },
-            LadderLot { owner: 0, price: 6 },
-            LadderLot { owner: 1, price: 7 },
-            LadderLot { owner: 1, price: 8 },
-            LadderLot { owner: 0, price: 9 },
+            LadderLot { owner: [1; 32], bin_id: 1, price: 1 },
+            LadderLot { owner: [0; 32], bin_id: 0, price: 2 },
+            LadderLot { owner: [1; 32], bin_id: 1, price: 3 },
+            LadderLot { owner: [0; 32], bin_id: 0, price: 4 },
+            LadderLot { owner: [0; 32], bin_id: 0, price: 6 },
+            LadderLot { owner: [1; 32], bin_id: 1, price: 7 },
+            LadderLot { owner: [1; 32], bin_id: 1, price: 8 },
+            LadderLot { owner: [0; 32], bin_id: 0, price: 9 },
         ];
         let mut v_a = DarkLadderVault::new(demo.clone(), 0).unwrap();
         v_a.move_cursor(3).unwrap();
@@ -727,28 +754,28 @@ mod tests {
         v_osc.move_cursor(5).unwrap();
         v_osc.move_cursor(3).unwrap();
 
-        let exit0 = v_a.leave_all(0).unwrap();
-        let exit0_osc = v_osc.leave_all(0).unwrap();
+        let exit0 = v_a.leave_all([0; 32]).unwrap();
+        let exit0_osc = v_osc.leave_all([0; 32]).unwrap();
         assert_eq!(exit0, exit0_osc);
         // Lean `payout 0 demo 3 = (3, 2)` (3 open base lots at 4,6,9; 1 filled quote lot at 2)
         assert_eq!((exit0.base_out, exit0.quote_out, exit0.post_cursor), (3, 2, 2));
         assert!(v_a.is_backed());
-        // `cannot_exit_again`: second `leave_all(0)` must fail with `OwnerNotFound { owner: 0 }`!
+        // `cannot_exit_again`: second `leave_all(0)` must fail with `OwnerNotFound { owner: [0; 32] }`!
         assert_eq!(
-            v_a.leave_all(0),
-            Err(DarkLadderError::OwnerNotFound { owner: 0 })
+            v_a.leave_all([0; 32]),
+            Err(DarkLadderError::OwnerNotFound { owner: [0; 32] })
         );
 
         // `adjacent_exits`: exiting owner 0 then owner 1 == exiting owner 1 then owner 0!
         let mut v_b = DarkLadderVault::new(demo, 3).unwrap();
-        let exit1_first = v_b.leave_all(1).unwrap();
+        let exit1_first = v_b.leave_all([1; 32]).unwrap();
         // Lean `payout 1 demo 3 = (2, 4)` (2 open base lots at 7,8; 2 filled quote lots at 1+3=4)
         assert_eq!(
             (exit1_first.base_out, exit1_first.quote_out, exit1_first.post_cursor),
             (2, 4, 1)
         );
-        let exit0_second = v_b.leave_all(0).unwrap();
-        let exit1_second = v_a.leave_all(1).unwrap();
+        let exit0_second = v_b.leave_all([0; 32]).unwrap();
+        let exit1_second = v_a.leave_all([1; 32]).unwrap();
         assert_eq!(exit0.base_out, exit0_second.base_out);
         assert_eq!(exit0.quote_out, exit0_second.quote_out);
         assert_eq!(exit1_first.base_out, exit1_second.base_out);

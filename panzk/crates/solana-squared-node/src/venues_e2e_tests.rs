@@ -341,7 +341,7 @@ fn dark_ladder_post_sweep_tap_out_and_flow_curve_residual_clearing() {
     assert_eq!(tapped[0]["tokensOut"], json!((2 * lot_size).to_string()));
     assert_eq!(tapped[0]["quoteOut"], json!("0"));
     assert_eq!(n.m().dark_ladder.book.len(), 4);
-    assert!(n.m().dark_ladder.book.iter().all(|l| l.owner != owner_id_of(&lp.pk())));
+    assert!(n.m().dark_ladder.book.iter().all(|l| l.owner != lp.pk()));
     assert!(n.m().dark_ladder.is_backed());
 }
 

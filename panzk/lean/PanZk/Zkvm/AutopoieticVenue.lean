@@ -27,8 +27,8 @@ news of other chains; a cheaper circuit, out of a part of the fees; and batches 
 
 * What leaves the endowment in an epoch is within `epochCap`, and `floor` stays (`autopoietic_endowment_conservation_and_reserve_floor`).
 * More of a thing missing is a higher reward, and none missing is none (`autopoietic_deficit_monotone_incentive`).
-* News is paid by the staleness that it takes away. To bring it in parts pays the same (`relay_in_parts`), and a block that is not much newer
-  pays little and leaves the rest to be earned.
+* Only a new finalized tip earns a reward. While the tip stands, any sequence of attempts pays at most one
+  tip relay, even across slots and epochs (`relay_no_drip`).
 * A batch is paid at most what of its own fee did not go to the shares, so trading with oneself earns nothing (`own_trade_never_profits`).
 
 **What is a parameter.** `Terms.swap` says which trades of the reserves are taken. The ladder's are `Ladder.swap`, whose backing lasts through
@@ -555,7 +555,7 @@ structure Feed where
 /-- What news of `blocks` blocks earns where the last is `stale` slots old: the quote that it takes away. -/
 def Feed.pay (f : Feed) (stale blocks : Nat) : Nat := f.curve.quote stale - f.curve.quote (stale - blocks * f.slotsPerBlock)
 
-/-- **News in parts pays what it pays at once**, so nobody holds back a part or sends one ahead. -/
+/-- At a fixed slot the quote differences telescope. This identity alone says nothing about later slots. -/
 theorem relay_in_parts (f : Feed) (stale a b : Nat) : f.pay stale a + f.pay (stale - a * f.slotsPerBlock) b = f.pay stale (a + b) := by
   unfold Feed.pay
   rw [Nat.add_mul, ← Nat.sub_sub]
@@ -613,6 +613,8 @@ structure Terms (P E : Type) where
   keeper : Curve
   asks : Asks
   checker : Checker asks P
+  /-- The highest finalized block of each feed in the receiver's current view. -/
+  tip : Nat → Option Nat
   /-- Evidence of a block of a feed. -/
   displays : Nat → Nat → E → Bool
   /-- The trades of the reserves that are taken, at a fee. -/
@@ -723,12 +725,12 @@ def Venue.act [DecidableEq Key] (T : Terms P E) (slot : Nat) (s : Venue) : Move 
   | .relay i block ev =>
     match T.feeds[i]?, s.heads[i]? with
     | some f, some h =>
-      if h.block < block ∧ T.displays i block ev = true then
+      if h.block < block ∧ T.tip i = some block ∧ T.displays i block ev = true then
         some ({ s with
             endowment := s.endowment - s.relayPay T slot f h block
             spent := s.spent + s.relayPay T slot f h block
             paidOut := s.paidOut + s.relayPay T slot f h block
-            heads := s.heads.set i ⟨block, min slot (h.clock + (block - h.block) * f.slotsPerBlock)⟩ },
+            heads := s.heads.set i ⟨block, slot⟩ },
           [(T.reward, -(s.relayPay T slot f h block : Int))])
       else none
     | _, _ => none
@@ -740,6 +742,72 @@ def Venue.act [DecidableEq Key] (T : Terms P E) (slot : Nat) (s : Venue) : Move 
 
 def Venue.step [DecidableEq Key] (T : Terms P E) (slot : Nat) (s : Venue) (m : Move P E) : Option (Venue × Balances) :=
   if s.lastSlot ≤ slot then (s.touch T slot).act T slot m else none
+
+/-- A successful relay consumes exactly the receiver's tip and records its arrival slot. -/
+theorem relay_step_tip [DecidableEq Key] {T : Terms P E} {s t : Venue} {i slot block : Nat} {ev : E} {d : Balances}
+    (ok : s.step T slot (.relay i block ev) = some (t, d)) :
+    T.tip i = some block ∧ (∃ h, s.heads[i]? = some h ∧ h.block < block) ∧ t.heads[i]? = some ⟨block, slot⟩ := by
+  unfold Venue.step at ok
+  split at ok <;> try contradiction
+  simp only [Venue.act, show (s.touch T slot).heads = s.heads from rfl] at ok
+  split at ok
+  · rename_i f h hf hh
+    split at ok
+    · rename_i guard
+      obtain ⟨rfl, rfl⟩ := Prod.mk.inj (Option.some.inj ok)
+      refine ⟨guard.2.1, ⟨h, hh, guard.1⟩, ?_⟩
+      have hi := (List.getElem?_eq_some_iff.mp hh).choose
+      simp [List.getElem?_set, hi, Venue.touch]
+    · contradiction
+  · contradiction
+
+/-- Sum the actual outgoing reward legs of relay attempts on one feed. A refused transaction
+leaves the venue untouched, including the stream that would have been paid by `touch`. -/
+def relayTotal [DecidableEq Key] (T : Terms P E) (i : Nat) (s : Venue) : List (Nat × Nat × E) → Nat
+  | [] => 0
+  | (slot, block, ev) :: rest =>
+    match s.step T slot (.relay i block ev) with
+    | none => relayTotal T i s rest
+    | some (t, d) => (-net d T.reward).toNat + relayTotal T i t rest
+
+theorem relay_after_tip [DecidableEq Key] {T : Terms P E} {i tip clock : Nat} {s : Venue}
+    (view : T.tip i = some tip) (head : s.heads[i]? = some ⟨tip, clock⟩) (xs : List (Nat × Nat × E)) :
+    relayTotal T i s xs = 0 := by
+  induction xs with
+  | nil => rfl
+  | cons x xs ih =>
+    obtain ⟨slot, block, ev⟩ := x
+    rw [relayTotal]
+    split
+    · exact ih
+    · rename_i t d ok
+      obtain ⟨hv, ⟨h, hh, lt⟩, _⟩ := relay_step_tip ok
+      cases Option.some.inj (view.symm.trans hv)
+      cases Option.some.inj (head.symm.trans hh)
+      exact absurd lt (Nat.lt_irrefl _)
+
+/-- At a fixed finalized tip, even attempts at arbitrary different slots and across epoch
+boundaries earn either zero or exactly what one tip relay from the original state earns at
+its acceptance slot. Earlier blocks, bad proofs and replays cannot increase that payment. -/
+theorem relay_no_drip [DecidableEq Key] {T : Terms P E} {i tip : Nat} (view : T.tip i = some tip)
+    (s : Venue) (xs : List (Nat × Nat × E)) :
+    relayTotal T i s xs = 0 ∨ ∃ slot ev, (slot, tip, ev) ∈ xs ∧
+      relayTotal T i s xs = relayTotal T i s [(slot, tip, ev)] := by
+  induction xs with
+  | nil => exact Or.inl rfl
+  | cons x xs ih =>
+    obtain ⟨slot, block, ev⟩ := x
+    cases ok : s.step T slot (.relay i block ev) with
+    | none =>
+      simp only [relayTotal, ok]
+      rcases ih with zero | ⟨atSlot, e, mem, eq⟩
+      · exact Or.inl zero
+      · exact Or.inr ⟨atSlot, e, List.mem_cons_of_mem _ mem, eq⟩
+    | some result =>
+      obtain ⟨t, d⟩ := result
+      obtain ⟨hv, _, head⟩ := relay_step_tip ok
+      cases Option.some.inj (view.symm.trans hv)
+      exact Or.inr ⟨slot, ev, List.mem_cons_self, by simp only [relayTotal, ok, relay_after_tip view head xs]⟩
 
 /-- What the account holds. Of its own shares it holds less than nothing: those that are out (`SolanaSquared.portSolvent`). -/
 def issuedOf (share : Nat → Asset) (cs : List Cohort) : Balances := cs.map fun c => (share c.epoch, -(c.shares : Int))
@@ -1159,6 +1227,7 @@ def demo : Terms (List Pass) Bool where
   keeper := ⟨2, 1, 5⟩
   asks := demoAsks
   checker := replays demoAsks
+  tip := fun i => if i = 0 then some 6 else none
   displays := fun _ _ ev => ev
   swap := fun cur next fee => cur.getD 0 0 * 3 + cur.getD 1 0 == next.getD 0 0 * 3 + next.getD 1 0 && decide (10 ≤ fee)
   opens := fun n o => o == [n, 0]
@@ -1180,6 +1249,7 @@ def demoMoves : List (Nat × Move (List Pass) Bool) :=
 -- Shares of the epoch that is not over, a trade below its fee, evidence that is not, news that is old, and more shares than there are.
 #guard (play demo demoStart (demoMoves.take 4 ++ [(5, .burn 0 1)])).isNone
 #guard (play demo demoStart (demoMoves.take 3 ++ [(3, .trade [25, 15] 9)])).isNone
+#guard (play demo demoStart (demoMoves.take 4 ++ [(5, .relay 0 5 true)])).isNone
 #guard (play demo demoStart (demoMoves.take 4 ++ [(6, .relay 0 6 false)])).isNone
 #guard (play demo demoStart (demoMoves.take 5 ++ [(7, .relay 0 6 true)])).isNone
 #guard (play demo demoStart (demoMoves.take 6 ++ [(11, .burn 0 31)])).isNone
@@ -1189,7 +1259,7 @@ def demoMoves : List (Nat × Move (List Pass) Bool) :=
   atLeast_map zipWith_map_self join_scale exit_scale join_depth exit_depth shielded_lp_no_dilution_on_join_or_exit round_trip_never_profits
   tooth_unindexed_join_steals_prior_fees rescale_holds ladder_survives_join ladder_survives_exit pool_is_vaults Ladder.swap.holds
   ladder_forgets_the_way dealer_floor_survives_fee_split Curve.mono Curve.strict Curve.healthy DepthCurve.mono DepthCurve.strict DepthCurve.healthy
-  relay_in_parts relay_whole lpKind_inj lpSubAsset_msg_inj lpSubAsset_ne_native Good.genesis net_column_add net_column_split net_issue net_retire
+  relay_in_parts relay_whole relay_step_tip relay_after_tip relay_no_drip lpKind_inj lpSubAsset_msg_inj lpSubAsset_ne_native Good.genesis net_column_add net_column_split net_issue net_retire
   Kept.refl Kept.trans stream_le touch_kept parts_le parts_sum own_trade_never_profits act_kept step_kept Run.kept
   autopoietic_endowment_conservation_and_reserve_floor shielded_lp_vault_always_solvent net_issuedOf lp_holders_have_the_shares
   shielded_lp_tap_out_only_privacy autopoietic_deficit_monotone_incentive zero_waste_at_healthy_steady_state

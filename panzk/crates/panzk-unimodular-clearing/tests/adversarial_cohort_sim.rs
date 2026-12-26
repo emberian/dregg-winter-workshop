@@ -409,15 +409,15 @@ fn a_price_outside_the_hull_has_no_certificate() {
 // --- A ladder ---
 
 fn ladder(r: &mut Draw, most: u64) -> DarkLadderVault {
-    let mut book: Vec<LadderLot> = (0..r.from(1, most)).map(|_| LadderLot { owner: r.from(1, 4), price: 5 * r.from(1, 12) }).collect();
+    let mut book: Vec<LadderLot> = (0..r.from(1, most)).map(|bin_id| LadderLot { owner: [r.from(1, 4) as u8; 32], bin_id, price: 5 * r.from(1, 12) }).collect();
     book.sort_by_key(|l| l.price);
     let at = r.below(book.len() as u64 + 1) as usize;
     DarkLadderVault::new(book, at).unwrap()
 }
 
 /// What each owner would have if all of its lots left now, whatever the order.
-fn comes_to(v: &DarkLadderVault) -> BTreeMap<u64, (u64, u64)> {
-    let mut all: BTreeMap<u64, (u64, u64)> = BTreeMap::new();
+fn comes_to(v: &DarkLadderVault) -> BTreeMap<[u8; 32], (u64, u64)> {
+    let mut all: BTreeMap<[u8; 32], (u64, u64)> = BTreeMap::new();
     for (i, l) in v.book.iter().enumerate() {
         let x = all.entry(l.owner).or_default();
         if i < v.cursor { x.1 += l.price } else { x.0 += 1 }
@@ -460,7 +460,7 @@ fn a_ladder_owes_what_it_holds_whoever_comes_and_goes() {
                 for (who, had) in &before {
                     let has = after.get(who).copied().unwrap_or_default();
                     let took = if *who == a.owner { (out.base_out, out.quote_out) } else { (0, 0) };
-                    assert_eq!((has.0 + took.0, has.1 + took.1), *had, "owner {who}");
+                    assert_eq!((has.0 + took.0, has.1 + took.1), *had, "owner {who:?}");
                 }
                 left += 1;
             }
@@ -484,13 +484,13 @@ fn a_ladder_owes_what_it_holds_whoever_comes_and_goes() {
         }
         let len = v.book.len();
         assert_eq!(v.move_cursor(len + 1), Err(E::CursorOutOfRange { cursor: len + 1, len }));
-        assert_eq!(v.tap_out(9, 5), Err(E::LotNotFound { owner: 9, price: 5 }));
+        assert_eq!(v.tap_out([9; 32], 5), Err(E::LotNotFound { owner: [9; 32], price: 5 }));
         // One that has a unit less than its lots are moves nothing and pays nobody.
         for take in [|v: &mut DarkLadderVault| v.base_x += 1, |v: &mut DarkLadderVault| v.quote_y += 1] {
             let mut w = v.clone();
             take(&mut w);
             let e = E::UnbackedVault { base_x: w.base_x, cursor: w.cursor, book_len: len, quote_y: w.quote_y, cost: v.quote_y };
-            assert_eq!((w.move_cursor(0), w.tap_out(1, 5).map(drop)), (Err(e.clone()), Err(e)));
+            assert_eq!((w.move_cursor(0), w.tap_out([1; 32], 5).map(drop)), (Err(e.clone()), Err(e)));
         }
         if let Some(i) = (1..len).find(|i| v.book[i - 1].price < v.book[*i].price) {
             let mut book = v.book.clone();
