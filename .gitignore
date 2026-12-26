@@ -1017,6 +1017,10 @@ dreggference/web/public/*.wasm
 /panzk/crates/panzk-zkvm/artifacts/polytope_margin/bands4.slrn
 /panzk/crates/panzk-zkvm/artifacts/agent_mind/letters.slbc
 /panzk/crates/panzk-zkvm/artifacts/agent_mind/letters.slrn
+/panzk/crates/panzk-zkvm/artifacts/private_defi/combinatorial_2x2.slbc
+/panzk/crates/panzk-zkvm/artifacts/private_defi/combinatorial_2x2.slrn
+/panzk/crates/panzk-zkvm/artifacts/private_defi/flow_dealer.slbc
+/panzk/crates/panzk-zkvm/artifacts/private_defi/root_admission.slbc
 /panzk/crates/panzk-zkvm/artifacts/private_defi/flow_order_admit.kept
 /panzk/crates/panzk-zkvm/artifacts/private_defi/flow_order_admit.slbc
 /panzk/crates/panzk-zkvm/artifacts/private_defi/flow_self_settle.kept

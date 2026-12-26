@@ -5465,6 +5465,7 @@ dependencies = [
  "dreggference-wire",
  "dsig-binfield",
  "dsig-calltree",
+ "dsig-certs",
  "dsig-compress",
  "dsig-dark-coord",
  "dsig-field",

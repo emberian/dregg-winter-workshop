@@ -66,6 +66,83 @@ impl Tape {
         Some(q)
     }
 
+    /// `Dealer.subNoUnderflowW`: `a - b` with no underflow (`b <= a`).
+    pub fn sub_no_underflow(&mut self, a: u64, b: u64) -> Option<u64> {
+        let diff = a.checked_sub(b)?;
+        let c = carries(a, !b, 1).1;
+        self.words([c, diff]);
+        Some(diff)
+    }
+
+    /// `Dealer.mulNoOverflowW`: `a * b` with `hi = 0`.
+    pub fn mul_no_overflow(&mut self, a: u64, b: u64) -> Option<u64> {
+        let prod = a.checked_mul(b)?;
+        self.words([prod, 0]);
+        Some(prod)
+    }
+
+    /// `carryRow bit allOnes 0`: turns `{0, 1}` into `{0, u64::MAX}`.
+    pub fn bit_mask(&mut self, bit: u64) -> u64 {
+        let m = carries(bit, u64::MAX, 0).1;
+        self.word(m)
+    }
+
+    /// `Dealer.divModW` (backed by `SlabDivWide`): `(⌊x * n / d⌋, (x * n) % d)`.
+    pub fn div_mod_wide(&mut self, x: u64, n: u64, d: u64) -> Option<(u64, u64)> {
+        if d == 0 {
+            return None;
+        }
+        let p = u128::from(x) * u128::from(n);
+        let lo = p as u64;
+        let hi = (p >> 64) as u64;
+        if hi >= d {
+            return None;
+        }
+        let q = (p / u128::from(d)) as u64;
+        let r = (p % u128::from(d)) as u64;
+        let s = u128::from(q) * u128::from(d);
+        let s_lo = s as u64;
+        let s_hi = (s >> 64) as u64;
+        let b0 = carries(hi, !d, 1).1;
+        let b5 = carries(s_lo, r, 0).1;
+        let b6 = carries(s_hi, 0, b5 >> 63).1;
+        let b7 = carries(r, !d, 1).1;
+        self.words([lo, hi, b0, q, r, s_lo, s_hi, b5, b6, b7]);
+        Some((q, r))
+    }
+
+    /// `Dealer.turboShakeWordsW`: emits `blocks * 325` bank state words for word-aligned `(pfx ++ words)`.
+    pub fn sponge_words_bank(&mut self, pfx: &[u64], words: &[u64]) -> [u64; 4] {
+        let total = pfx.len() + words.len();
+        let blocks = total / 17 + 1;
+        let mut st: State = [0; 25];
+        for b in 0..blocks {
+            for j in 0..17 {
+                let idx = b * 17 + j;
+                let mut w = if idx < pfx.len() {
+                    pfx[idx]
+                } else if idx < total {
+                    words[idx - pfx.len()]
+                } else {
+                    0
+                };
+                if idx == total {
+                    w ^= 0x1f;
+                }
+                if b + 1 == blocks && j == 16 {
+                    w ^= 0x8000_0000_0000_0000;
+                }
+                st[j] ^= w;
+            }
+            self.words(st);
+            for rc in RC12 {
+                round(&mut st, rc);
+                self.words(st);
+            }
+        }
+        [st[0], st[1], st[2], st[3]]
+    }
+
     /// `turboShake1BlockW`: the state after `tag` and `words` are absorbed, and after each round.
     pub fn sponge(&mut self, tag: &[u8], words: &[u64]) -> [u64; 4] {
         let mut block = tag.to_vec();

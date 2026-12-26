@@ -1,8 +1,10 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
+import PanZk.Pool.RootFlowAdmission
 import PanZk.Pool.FlowKeeperSettle
 import PanZk.Pool.FlowSelfSettle
 import PanZk.Pool.FlowOrderAdmission
 import PanZk.Pool.SwapClearSlabEmit
+import PanZk.Zkvm.BlindCombinatorialClearing
 import PanZk.Zkvm.DispatchCircuit
 import PanZk.Zkvm.PartitionSplit
 
@@ -55,8 +57,30 @@ private def packAdmission (b : ByteArray) : ByteArray := Id.run do
   if start < b.size then out := header (header out (b.size - start)) 0 ++ b.extract start b.size
   return out
 
+-- Build the chosen circuit only after mode dispatch. A closed circuit value would
+-- otherwise initialize both production circuits even for a tiny clearing or split.
+@[noinline] private def emitBank {α : Type} (name out : String)
+    (body : Dsig.Compiler.SlabDsl.WVec 4 → Dsig.Compiler.SlabDsl.SlabM α)
+    (base blocks : Nat) : IO UInt32 :=
+  emit name out (Dsig.Compiler.SlabHashBank.withBank 4 body base blocks)
+
+open PanZk.Zkvm.BlindCombinatorialClearing
+open PanZk.Pool
+
 def main (args : List String) : IO UInt32 := do
   match args with
+  | ["root-admission", out] =>
+    emitBank "root order admission" out RootFlowAdmission.relationBodyM RootFlowAdmission.admitBankBase RootFlowAdmission.admitBankBlocks
+  | ["flow-dealer", out] =>
+    emitBank "flow dealer" out Dealer.relationBodyM Dealer.dealerBankBase Dealer.dealerBankBlocks
+  | ["combinatorial", n, k, circuit, order] =>
+    let some n := n.toNat? | throw (IO.userError "expected an order count")
+    let some k := k.toNat? | throw (IO.userError "expected a good count")
+    if n == 0 || k == 0 then throw (IO.userError "empty clearing shape")
+    let s : PanZk.Zkvm.BlindCombinatorialClearing.Shape := ⟨n, k⟩
+    let some (c, ds) := s.compile | throw (IO.userError "incomplete clearing run order")
+    IO.FS.writeBinFile order (Dsig.Compiler.SlabCall.encodeRun c (s.inputs.map fun i => (i, i)) ds)
+    emit s!"combinatorial {n} by {k}" circuit c.base
   | ["clear", n, out, words] =>
     let some n := n.toNat? | throw (IO.userError "expected a number of intents")
     let some (key, kept) := PanZk.Pool.SwapClear.clearKey n | throw (IO.userError "the clearing's linear words do not eliminate")
@@ -98,4 +122,4 @@ def main (args : List String) : IO UInt32 := do
     for n in PanZk.Zkvm.SolanaSquared.PartitionMarket.Split.sizes do
       let _ ← emit s!"split {n}" s!"{dir}/split_{n}.slbc" (PanZk.Zkvm.SolanaSquared.PartitionMarket.Split.splitCircuit n)
     return 0
-  | _ => throw (IO.userError "usage: private-defi-emit clear N OUT KEPT | settle N OUT KEPT | self-settle OUT KEPT | flow-order-admit OUT KEPT | flow-order-admit-raw OUT KEPT | dispatch DIR | split DIR")
+  | _ => throw (IO.userError "usage: private-defi-emit root-admission OUT.slbc | flow-dealer OUT.slbc | combinatorial ORDERS GOODS OUT.slbc OUT.slrn | clear N OUT KEPT | settle N OUT KEPT | self-settle OUT KEPT | flow-order-admit OUT KEPT | flow-order-admit-raw OUT KEPT | dispatch DIR | split DIR")

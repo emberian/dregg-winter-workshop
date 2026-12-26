@@ -78,6 +78,7 @@ pub mod atomic;
 pub mod autopoietic_venue;
 pub mod basket_market;
 pub mod batch;
+pub mod blind_combinatorial;
 pub mod blind_seq;
 pub mod bounty;
 pub mod bounty_hunter;

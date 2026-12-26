@@ -50,6 +50,7 @@ dsig-sheetpan = { workspace = true }
 dsig-twist = { workspace = true }
 dsig-hypergraph = { workspace = true }
 dsig-dark-coord = { workspace = true, optional = true }
+dsig-certs = { workspace = true, optional = true }
 dark-pouw = { workspace = true, optional = true }
 dregg-authmesh = { workspace = true, optional = true }
 dregg-tab = { workspace = true, features = ["alloc"], optional = true }
@@ -109,6 +110,7 @@ solana-transaction = { version = "4.1.5", features = ["wincode"], optional = tru
 getrandom = { workspace = true, features = ["custom"] }
 
 [dev-dependencies]
+tee-verify-core = { workspace = true, features = ["insecure-synthetic-pki"] }
 # The light client's updates with their BLS aggregates proved (eth_light_bls): the sidecar prover
 # and blst's hash to G2 for the receiver's own H.
 dsig-sidecar = { workspace = true }
@@ -152,6 +154,7 @@ full = [
     "dep:dsig-calltree",
     "dep:dark-pouw",
     "dep:dsig-dark-coord",
+    "dep:dsig-certs",
     "dep:dregg-authmesh",
     "dep:dregg-tab",
     "dep:dreggference-wire",
