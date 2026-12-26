@@ -143,6 +143,7 @@ dreggference/web/public/*.wasm
 /consensus/ethcap/mainnet/26664665/
 
 # emit-all (small): written by scripts/emit-all, listed in scripts/artifacts.tsv
+/rvlift/guests/elf/rv64/cfg_torture
 /rvlift/guests/elf/rv64/fib
 /rvlift/guests/elf/rv64/sha2chain
 /rvlift/guests/elf/rv64/keccakchain
