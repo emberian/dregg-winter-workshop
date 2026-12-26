@@ -228,17 +228,32 @@ def coTerms (n : Nat) : List CoTerm :=
 Each row at its own query count, grinding and schedule: `Everyday80`'s four sets at `GF(2^192)`,
 the `Classical128` hiding rows at `GF(2^256)`. Every row keeps its query count. -/
 
-set_option maxRecDepth 16384 in
-set_option maxHeartbeats 8000000 in
+/-- At the checked width the row file has already proved the level bound.
+Only the width projection needs to be evaluated for each row. -/
+private theorem levelsAtTarget {rs : List Row} {b : Nat}
+    (checked : rs.all (fun r => r.meets && r.tight) = true)
+    (width : rs.all (fun r => r.target.fieldBits == b) = true) :
+    rs.all (levelOkAt b) = true := by
+  apply List.all_eq_true.mpr
+  intro r hr
+  have hw : r.target.fieldBits = b := eq_of_beq (List.all_eq_true.mp width r hr)
+  rw [← hw, levelOkAt_fieldBits]
+  have hm := (Bool.and_eq_true_iff.mp (List.all_eq_true.mp checked r hr)).1
+  exact (Bool.and_eq_true_iff.mp hm).2
+
 theorem everyday80_chain_192 :
     (everydayChainRows ++ everydayHidingChainRows).all (levelOkAt 192) = true := by
-  decide +kernel
+  apply levelsAtTarget
+  · rw [List.all_append, everydayChainRows_check, everydayHidingChainRows_check]
+    rfl
+  · decide +kernel
 
-set_option maxRecDepth 16384 in
-set_option maxHeartbeats 8000000 in
 theorem everyday80_offchain_192 :
     (everydayOffchainRows ++ everydayHidingOffchainRows).all (levelOkAt 192) = true := by
-  decide +kernel
+  apply levelsAtTarget
+  · rw [List.all_append, everydayOffchainRows_check, everydayHidingOffchainRows_check]
+    rfl
+  · decide +kernel
 
 /-- At `180` bits some `Everyday80` chain row misses its level: the rows' least widths are `181`
 to `186` bits. -/
