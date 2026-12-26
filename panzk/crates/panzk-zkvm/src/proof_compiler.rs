@@ -152,7 +152,22 @@ impl ProofCompiler {
         let exprs_before = wit.exprs.len();
         let facts_before = wit.facts.len();
 
+        if wit.goal_fact_idx >= facts_before {
+            return Err(ZoleanError::InvalidWitness("goal_fact_idx out of bounds".into()));
+        }
         let mut work = wit.clone();
+        // Validate the exact slots the passes will index, including context ids
+        // and optional premises, before any cut can append a new fact at that id.
+        for fact in &mut work.facts {
+            let mut valid = true;
+            remap_fact_premise_refs(fact, |p| {
+                valid &= p < facts_before;
+                p
+            });
+            if !valid {
+                return Err(ZoleanError::InvalidWitness("fact premise out of bounds".into()));
+            }
+        }
         let mut scaffolding_elims = 0usize;
         let mut cert_cuts_applied = 0usize;
         let mut prop_dag_merges = 0usize;
@@ -177,8 +192,8 @@ impl ProofCompiler {
         scaffolding_elims += eliminate_fact_scaffolding(&mut work);
 
         // ----------------------------------------------------------------------------------------
-        // Step 4 (Pass 2): `Prop`-irrelevant minimum-cost sub-DAG quotienting (`quotientPropDag`)
-        // + exact fact-tuple deduplication across multiple rounds (collapsing multi-level trees!)
+        // Step 4 (Pass 2): quotient Prop derivations and exact duplicates.
+        // Stop at a fixed point or when the four-round optimization budget is exhausted.
         // ----------------------------------------------------------------------------------------
         for _ in 0..4 {
             extend_meta(&mut meta, &work.levels, &work.exprs)?;
@@ -1133,25 +1148,29 @@ fn quotient_prop_and_duplicate_facts(
         (f.cls, f.n3_or_cut, f.op_tag, f.g_ctx, f.c_field, term, f.b_expr, f.f3_lo, f.f3_hi)
     };
     let mut exact_best = HashMap::with_capacity(nf);
+    let mut has_duplicates = false;
     for (i, f) in wit.facts.iter().enumerate() {
         if f.cls != 2 {
             let best = exact_best.entry(exact_key(f, f.a_expr)).or_insert(i);
+            has_duplicates |= *best != i;
             if costs[i] < costs[*best] {
                 *best = i;
             }
         }
     }
-    let exact_rep: Vec<_> = wit.facts.iter().enumerate().map(|(i, f)| {
-        if f.cls == 2 { i } else { exact_best[&exact_key(f, f.a_expr)] }
-    }).collect();
-    // Duplicates stay in the table until pruning. Only a changed reference is progress.
-    for fact in &mut wit.facts {
-        remap_fact_premise_refs(fact, |p| {
-            progress.redirects += usize::from(exact_rep[p] != p);
-            exact_rep[p]
-        });
+    if has_duplicates {
+        let exact_rep: Vec<_> = wit.facts.iter().enumerate().map(|(i, f)| {
+            if f.cls == 2 { i } else { exact_best[&exact_key(f, f.a_expr)] }
+        }).collect();
+        // Duplicates stay in the table until pruning. Only a changed reference is progress.
+        for fact in &mut wit.facts {
+            remap_fact_premise_refs(fact, |p| {
+                progress.redirects += usize::from(exact_rep[p] != p);
+                exact_rep[p]
+            });
+        }
+        wit.goal_fact_idx = exact_rep[old_goal];
     }
-    wit.goal_fact_idx = exact_rep[old_goal];
 
     // 2B. Identify certified `Prop` expressions (`HasType g_ctx Q (.sort .zero)` — NEVER `Sort(0)` itself!):
     let prop_sorts: BTreeSet<u32> = wit
@@ -3211,6 +3230,48 @@ mod tests {
             reflect: None,
         };
         (env, wit, 10)
+    }
+
+    #[test]
+    fn proof_compiler_checks_fact_handles_before_rewriting() {
+        let (env, mut wit, _) = build_multibranch_unoptimized_witness();
+        let compiler = ProofCompiler::new();
+        wit.goal_fact_idx = wit.facts.len();
+        assert!(matches!(compiler.compile(&env, &wit), Err(ZoleanError::InvalidWitness(_))));
+        wit.goal_fact_idx = 0;
+        wit.facts.truncate(1);
+        wit.facts[0].rule = ZoleanFactRule::EqStruct { sub: 0, p1: Some(1), p2: None };
+        assert!(matches!(compiler.compile(&env, &wit), Err(ZoleanError::InvalidWitness(_))));
+    }
+
+    #[test]
+    fn proof_compiler_reuses_copy_on_write_facts() {
+        let (env, mut wit, q) = build_multibranch_unoptimized_witness();
+        let hash = compute_expr_meta(&wit.levels, &wit.exprs).unwrap()[q as usize].expr_hash;
+        let compiler = ProofCompiler::new().with_cert_cut(
+            move |_, _, h| h == hash,
+            CertCutTarget::EnvTheorem { const_id: 25, decl_kind: ZoleanDeclKind::Axiom, env_idx: 7 },
+        );
+        let mut ids = hash_cons_levels_and_exprs(&mut wit);
+        let mut meta = CompilerMeta::default();
+        extend_meta(&mut meta, &wit.levels, &wit.exprs).unwrap();
+        compiler.apply_cert_cuts(&env, &mut wit, &meta.exprs, &mut ids).unwrap();
+        eliminate_fact_scaffolding(&mut wit);
+        let mut emitted = 0;
+        for _ in 0..4 {
+            extend_meta(&mut meta, &wit.levels, &wit.exprs).unwrap();
+            let progress = quotient_prop_and_duplicate_facts(&mut wit, &meta.exprs, &mut ids);
+            emitted += progress.emitted;
+            if !progress.changed() {
+                break;
+            }
+            eliminate_fact_scaffolding(&mut wit);
+        }
+        assert!(emitted > 0, "the cut must change a non-dependent application");
+        let before = (wit.facts.len(), wit.exprs.len(), wit.goal_fact_idx);
+        extend_meta(&mut meta, &wit.levels, &wit.exprs).unwrap();
+        assert!(!quotient_prop_and_duplicate_facts(&mut wit, &meta.exprs, &mut ids).changed());
+        assert_eq!(before, (wit.facts.len(), wit.exprs.len(), wit.goal_fact_idx));
     }
 
     #[test]
