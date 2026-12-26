@@ -911,7 +911,9 @@ theorem rejects_freivalds_z256_half_error :
 
 /-- **Counterexample (Bilinear `u^T D v` vs one-sided `D v`)**: Bilinear errs `(2p - 1) / p^2`, not `1/p`! -/
 theorem rejects_freivalds_bilinear_251 :
-    pairCount 251 (fun u v => (u * 1 * v) % 251 == 0) = 2 * 251 - 1 := by decide +kernel
+    pairCount 251 (fun u v => (u * 1 * v) % 251 == 0) = 2 * 251 - 1 := by
+  simp only [Nat.mul_one]
+  exact rejects_prime251_naive_zero_bias.1
 
 def lwePhase (q a b s : Int) : Int := (b - a * s) % q
 def lweDec (q delta a b s : Int) : Int := (lwePhase q a b s + delta / 2) / delta
