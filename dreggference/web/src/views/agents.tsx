@@ -5,7 +5,7 @@ import { type Agent, type AgentAct, type AgentLetter, U64 } from "../../wallet-e
 import type { Chain } from "../chain";
 import { base58, count, decimal, money, short, size, sol, some, units } from "../format";
 import type { Session } from "../session";
-import { AgentIntentHook, Copy, Facts, Field, Go, Panel, TheoremChip, doing } from "../ui";
+import { AgentIntentHook, Bar, Copy, Facts, Field, Go, Panel, TheoremChip, doing } from "../ui";
 import { Locked } from "./passkey";
 
 /** Bytes of text that the network reads: fourteen words after the `1` and the lamports. */
@@ -57,7 +57,7 @@ function Letters(p: { of: readonly AgentLetter[]; me: string | undefined; became
       return <tr>
         <td data-name="From">{l.from === p.me ? "You" : <a class="who" href={"#/network/account/" + base58(l.from)}>{short(base58(l.from))}</a>}</td>
         <td data-name="Requested" class="n">{r ? sol(r.asks) : "–"}</td>
-        <td data-name="Letter">{r ? r.text || "No text" : l.words.join(" ")}</td>
+        <td data-name="Letter">{r ? r.text || "No text" : <details><summary>Program message</summary><code>{l.words.join(" ")}</code></details>}</td>
         <Show when={p.became}>{b => <td data-name="Result" data-tone={b()[i()] === "paid" ? "good" : undefined}>{BECAME[b()[i()]!]}</td>}</Show>
       </tr>;
     }}</For></tbody>
@@ -109,10 +109,11 @@ function WireLetter(p: { agent: Agent; ask: bigint; text: string }) {
 
 /** The reserve and the epoch cap are independent ceilings on a single grant.
  * They cannot predict what a model will do or what earlier letters will spend. */
-function budget(a: Agent, balance: Pick<Agent, "treasury" | "epoch_cap" | "reserve" | "spent"> = a) {
+function budget(a: Agent, balance: Balance = a) {
   const spent = a.spent_epoch === a.epoch ? BigInt(balance.spent) : 0n;
   const above = BigInt(balance.treasury) - BigInt(balance.reserve);
-  const left = BigInt(balance.epoch_cap) - spent;
+  const cap = BigInt(balance.epoch_cap);
+  const left = spent < cap ? cap - spent : 0n;
   const limit = above < left ? above : left;
   return { spent, left, above, limit: limit > 0n ? limit : 0n };
 }
@@ -145,6 +146,104 @@ function CheckPrompt(p: { a: Agent }) {
       <p class="outcome" role="status">{result()}</p>
     </div>
   </details>;
+}
+
+type Balance = Pick<Agent, "treasury" | "epoch_cap" | "reserve" | "spent">;
+
+function EpochBudget(p: { agent: Agent; asset: string; balance: Balance; pool: string | undefined }) {
+  const b = () => budget(p.agent, p.balance);
+  const cap = () => BigInt(p.balance.epoch_cap);
+  const amount = (n: bigint | string) => money(p.asset, n, p.pool);
+  return <div>
+    <h3>{p.asset === "0" ? "SOL" : p.asset === p.pool ? "tUSD" : "Asset " + p.asset}</h3>
+    <p class="fine">{amount(b().spent)} spent of {amount(cap())}</p>
+    <div class="budget-track">
+      <Show when={cap() > 0n && b().spent > 0n}>
+        <Bar of={Number(b().spent) / Number(cap())} />
+      </Show>
+    </div>
+    <Facts of={[
+      ["Treasury", amount(p.balance.treasury)],
+      ["Reserve", amount(p.balance.reserve)],
+      ["Most per payment", amount(b().limit)],
+    ]} />
+  </div>;
+}
+
+function Circuit(p: { a: Agent }) {
+  const kind = () => {
+    const m = p.a.mind;
+    return m.is === "reflex" ? "Rules run by each node" : m.name === "letters" ? "Letter model with a proof" : "Custom program with a proof";
+  };
+  return <Panel title="Decision circuit">
+    <Facts of={[
+      ["Running", kind()],
+      ["Next change", p.a.next_mind ? "Eligible from slot " + p.a.next_mind.from_slot : "None scheduled"],
+      ["Last episode proof", p.a.last?.proof_bytes ? size(p.a.last.proof_bytes) : "None reported"],
+      ["Self-optimization", "No measurements reported"],
+    ]} />
+    <p class="fine">No one holds a spending key. The agent can schedule a new program. Its spending limits still apply.</p>
+    <details><summary>Program identifiers</summary>
+      <Facts of={[["Active", <Copy text={p.a.mind.digest} what="active mind digest" />]]} />
+      <Show when={p.a.next_mind}>{m => <Copy text={m().mind} what="scheduled mind digest" />}</Show>
+    </details>
+  </Panel>;
+}
+
+function Bindings(p: { a: Agent }) {
+  return <Panel title="Promise permissions" note="Soonvar binds each promise to an allowed policy. A commitment records what the agent promised. It cannot guarantee delivery.">
+    <Show when={p.a.soon_ports} fallback={<p class="empty">This node does not report permissions.</p>}>
+      <For each={p.a.soon_ports} fallback={<p class="empty">No promise policies configured.</p>}>{(x, i) => <div>
+        <h3>{x.name || "Policy " + (i() + 1)}</h3>
+        <Show when={x.last} fallback={<p class="fine">No promise under this policy in the last episode.</p>}>
+          {v => <Facts of={[
+            ["Promise", v().id], ["Binding", v().mode === "arg" ? "Argument" : "Called program"],
+            ["Opening era", v().from_era], ["Expiry era", v().to_era],
+          ]} />}
+        </Show>
+        <details><summary>Policy and commitment</summary>
+          <Copy text={x.key} what="policy key" />
+          <Show when={x.last}>{v => <p><Copy text={v().header} what="promise commitment" /></p>}</Show>
+        </details>
+      </div>}</For>
+    </Show>
+  </Panel>;
+}
+
+function EpisodeLog(p: { episode: NonNullable<Agent["last"]>; pool: string | undefined }) {
+  const e = () => p.episode;
+  const action = (x: AgentAct) => {
+    switch (x.is) {
+      case "pay assets": return "Pay " + (x.deltas?.map(d => money(d.asset, d.amount, p.pool)).join(" and ") || "multiple assets");
+      case "promise": return "Promise under " + (x.promise?.name || "a permitted policy");
+      case "become": return "Schedule a program change";
+      case "wake": return "Schedule a wake-up";
+      case "pay": return "Pay " + sol(x.lamports);
+      case "send": return "Send " + sol(x.lamports) + " to Solana";
+      case "write": return "Send a letter for " + sol(x.lamports);
+      case "ask": return "Request a call for " + sol(x.lamports);
+    }
+  };
+  return <>
+    <ol>
+      <li>{e().woke ? "Scheduled wake-up" : "Inbox closed"} with {some(e().letters.length, "letter")}.</li>
+      <li>The next block supplied the draw. {e().proof_bytes ? "The node reports a " + size(e().proof_bytes) + " proof." : "No separate proof was reported."}</li>
+      <li>Terms applied. {count(e().done.length)} accepted, {count(e().refused.length)} blocked.</li>
+    </ol>
+    <For each={[true, false]}>{approved =>
+      <ul class="rows-plain"><For each={approved ? e().done : e().refused}>{x =>
+        <li><strong>{approved ? "Accepted" : "Blocked"}</strong> {action(x)}
+          <Show when={x.to && ["pay", "pay assets", "send", "write"].includes(x.is) && x.to}>
+            {to => <> to <Copy text={base58(to())} what="recipient address" /></>}
+          </Show>
+        </li>
+      }</For></ul>
+    }</For>
+    <details><summary>Replaying this decision</summary>
+      <p class="fine">With the same starting state, letters and draw, the built-in rules and letter model give one answer. A custom program can admit several. The node groups accepted and blocked actions separately.</p>
+      <Copy text={e().seed} what="episode seed" />
+    </details>
+  </>;
 }
 
 function One(p: { chain: Chain; session: Session; a: Agent; address: string }) {
@@ -202,6 +301,7 @@ function One(p: { chain: Chain; session: Session; a: Agent; address: string }) {
   const slot = () => BigInt(chain.state()?.slot ?? 0), last = () => a().last;
   const of = (asset: string, n: bigint | string) => money(asset, n, chain.state()?.of?.asset);
   const b = createMemo(() => budget(a()));
+  const pool = () => chain.state()?.of?.asset;
   const now = (): JSX.Element => {
     const c = a().cut;
     if (c && a().next === "pass") return <><p>The deadline passed without a proof. End this episode so the agent can read new letters.</p><Go of={pass} name="End the episode" busy="Sending…" /></>;
@@ -248,19 +348,21 @@ function One(p: { chain: Chain; session: Session; a: Agent; address: string }) {
       </Panel>
       <div class="stack">
         <Panel title="Next episode">{now()}</Panel>
-        <Panel title="Spending limits">
-          <Facts of={[
-            ["Treasury", sol(a().treasury)],
-            ["Epoch length", count(BigInt(a().epoch_slots)) + " blocks"],
-            ["Current limit", sol(b().limit)],
-          ]} />
-          <p class="fine">The reserve and remaining epoch budget limit what the agent can pay. Funds left here are lost if the vault freezes.</p>
-          <CheckPrompt a={a()} />
-        </Panel>
+        <Circuit a={a()} />
       </div>
     </div>
+    <div class="columns found">
+      <Panel title="Spending limits" note={`Epoch ${a().epoch} lasts ${count(BigInt(a().epoch_slots))} slots. Each bar shows the share of its cap already spent.`}>
+        <EpochBudget agent={a()} asset="0" balance={a()} pool={pool()} />
+        <For each={a().asset_treasury}>{x => <EpochBudget agent={a()} asset={x.asset} balance={x} pool={pool()} />}</For>
+        <p class="fine">Each asset must stay within budget and leave its reserve intact. Earlier letters can reduce these limits. Funds left here are lost if the vault freezes.</p>
+        <CheckPrompt a={a()} />
+      </Panel>
+      <Bindings a={a()} />
+    </div>
     <Show when={last()}>{e => <Panel title={`Episode ${e().episode}`} side={<small>Keeper reward {sol(e().reward)}</small>}>
-      <Show when={e().letters.length} fallback={<p class="empty">No letters in this episode.</p>}>
+      <EpisodeLog episode={e()} pool={pool()} />
+      <Show when={e().letters.length}>
         <Letters of={e().letters} me={mine()} became={answers(e().letters, e().done, e().refused, e().proof_bytes ? e().places : undefined)} />
       </Show>
       <Show when={e().refused.length}><p class="fine">The rules can block a payment even when the model approves it. The reserve and spending cap still apply.</p></Show>
@@ -282,31 +384,12 @@ function One(p: { chain: Chain; session: Session; a: Agent; address: string }) {
         </Show>
       </Show>
     </Panel></Show>
-    <Show when={a().asset_treasury?.length}><Panel title="Other assets" note="Each asset has its own reserve and spending cap.">
-      <div class="scroll"><table class="stacks">
-        <thead><tr><th scope="col" class="n">Treasury</th><th scope="col" class="n">Reserve</th><th scope="col" class="n">Epoch cap</th><th scope="col" class="n">Current limit</th></tr></thead>
-        <tbody><For each={a().asset_treasury}>{x => <tr>
-          <td data-name="Treasury" class="n">{of(x.asset, x.treasury)}</td>
-          <td data-name="Reserve" class="n">{of(x.asset, x.reserve)}</td>
-          <td data-name="Epoch cap" class="n">{of(x.asset, x.epoch_cap)}</td>
-          <td data-name="Current limit" class="n">{of(x.asset, budget(a(), x).limit)}</td>
-        </tr>}</For></tbody>
-      </table></div>
-      <Show when={a().asset_dues?.length}><h3>Pending payments</h3><ul class="rows-plain"><For each={a().asset_dues}>{d => <li>
+    <Show when={a().asset_dues?.length}><Panel title="Pending asset payments">
+      <ul class="rows-plain"><For each={a().asset_dues}>{d => <li>
         {d.deltas.map(x => of(x.asset, x.amount)).join(" and ")} for {d.to === mine() ? "you" : <Copy text={base58(d.to)} what="the address" />}, {count(BigInt(d.last_slot) > slot() ? BigInt(d.last_slot) - slot() : 0n)} blocks left
       </li>}</For></ul>
-        <p class="fine">Use <code>solana-squared agent collect-asset</code> for a single asset. The wallet cannot collect these payments. A payment of two assets together lapses.</p>
-      </Show>
-    </Panel></Show>
-    <Show when={a().soon_ports?.length}><Panel title="Promises" note="The agent can promise only under these policies. A promise records a commitment. The ledger does not enforce it.">
-      <div class="scroll"><table class="stacks">
-        <thead><tr><th scope="col">Policy</th><th scope="col">Key</th><th scope="col">Last episode</th></tr></thead>
-        <tbody><For each={a().soon_ports}>{x => <tr>
-          <td data-name="Policy">{x.name ?? "Unnamed"}</td>
-          <td data-name="Key"><Copy text={x.key} what="the policy key" /></td>
-          <td data-name="Last episode">{x.last ? <>Promise {x.last.id} <Copy text={x.last.header} what="the promise’s commitment" /></> : "No promise"}</td>
-        </tr>}</For></tbody>
-      </table></div>
+      <p class="fine">This wallet cannot collect these payments. A payment of two assets together lapses.</p>
+      <details><summary>Collect a single asset in a terminal</summary><code>solana-squared agent collect-asset</code></details>
     </Panel></Show>
     <details class="chapter">
       <summary>How this agent decides and what an episode proves</summary>
