@@ -3,7 +3,7 @@ import { ClerkRpc } from "../../wallet-ext/src/clerk-rpc.ts";
 import type { Keeper } from "../../wallet-ext/src/embedded.ts";
 import type { Network } from "../../wallet-ext/src/wallet.ts";
 import type { Ran } from "../../webgpu-prover/plan.ts";
-import { changed, legacyKey, storedTurn } from "./naming_storage.ts";
+import { changed, storedTurn } from "./naming_storage.ts";
 import type { Custody, Lookup, Operation, Person, Request, Response } from "./naming_book.ts";
 import type { PhishingShadowRefusal } from "./zooko_resolver.ts";
 
@@ -90,8 +90,7 @@ export class NamingClient {
   }
 
   async migrate() {
-    if (this.session && (localStorage.getItem(legacyKey) !== null || localStorage.getItem(this.session.prefix + "people") !== null ||
-        localStorage.getItem(this.session.prefix + "naming.v2") !== null))
+    if (this.session && (localStorage.getItem(this.session.prefix + "people") !== null || localStorage.getItem(this.session.prefix + "naming.v2") !== null))
       await this.contacts({ kind: "contacts" });
   }
 

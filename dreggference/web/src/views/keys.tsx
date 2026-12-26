@@ -43,7 +43,7 @@ export function SignOut(p: { chain: Chain; session: Session }) {
   return <><h3>Sign out</h3>
     <Show when={leaving()} fallback={<button type="button" onClick={() => setLeaving(true)}>Sign out of this browser</button>}>
       <Show when={!session.hasExtension()} fallback={<p class="fine">This site forgets the extension's account until you connect it again. The keys stay in the extension.</p>}>
-        <p class="fine">Signing out removes your wallet key, activity and payment links from this browser for <Networks chain={chain} />. The browser keeps your account address and a record of used one-time keys to prevent signing twice.</p>
+        <p class="fine">Signing out removes your wallet key, saved contacts, activity and payment links from this browser for <Networks chain={chain} />. The browser keeps your account address and a record of used one-time keys to prevent signing twice.</p>
         <Show when={needs()} fallback={<p class="fine">{passkey() ? "Your passkey opens it again." : "Continue with the same Solana wallet to come back."}</p>}>
           <p class="fine">The recovery code is the only way back. Without it, everything this wallet holds is lost.</p>
           <Show when={code.state === "ready" && code()} fallback={<p class="outcome" data-is={code.error ? "failed" : "busy"} role="status">{code.error ? "The code cannot be read, so this page does not sign you out." : "Reading the code…"}</p>}>

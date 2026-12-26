@@ -9,7 +9,8 @@ import { contactRoots, type ContactRoots } from "./naming_storage.ts";
 import type { Exchange, ExchangeResult, LivingReader } from "./naming_v2.ts";
 
 type Saved = { book: Book; edges: EdgeName[] };
-export type StorageInput = { sealed: string | null; previous: string | null; legacy: string | null };
+/** `witness` is the sealed anchor of the last turn. The page keeps it apart from the wallet's database. */
+export type StorageInput = { sealed: string | null; previous: string | null; witness: string | null };
 export type Contact = Pick<Pin, "name" | "owner">;
 type Reviewed = Pick<Found, "name" | "owner" | "changes">;
 export type Person = Found & { saved: boolean; via: "LocalPetname" | "EdgeName" | "DirectoryName"; slot?: "pay" | "sol" };
@@ -26,15 +27,16 @@ export type Operation =
   | { kind: "remove"; owner: string }
   | { kind: "lookup"; text: string }
   | { kind: "seal"; payment: string; seed: string };
-export type Request = { op: Operation; storage?: StorageInput };
-export type Response = { result: Lookup | ExchangeResult | { kind: "contacts"; contacts: Contact[] } | { kind: "sealed"; envelope: string }; migrated?: boolean };
+/** `seen` is the witness that the Cipherclerk worker holds in memory. It outlives a naming worker. */
+export type Request = { op: Operation; storage?: StorageInput; seen?: string };
+export type Response = { result: Lookup | ExchangeResult | { kind: "contacts"; contacts: Contact[] } | { kind: "sealed"; envelope: string }; migrated?: boolean; witness?: string };
 export type Custody = { key: CryptoKey; scope: string };
 
 const damaged = "Saved contacts could not be opened. Check the wallet and network before looking anyone up.";
 
 type Anchor = { book_epoch: number; book_digest: string };
 type Root = Anchor & { saved: Saved; sources: string[] };
-const rollback = "ContactsRolledBack: the wallet's saved contacts changed or are missing. Reopen the current contact store.";
+const rollback = "ContactsRolledBack: the wallet's saved contacts are missing or older than the last ones it used. Nobody was looked up. If this browser cleared them, sign out and in again to start a new list.";
 
 async function digest(value: unknown) {
   const bytes = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(JSON.stringify(value)));
@@ -43,8 +45,12 @@ async function digest(value: unknown) {
 
 // The epoch is authenticated both in the envelope's associated data and
 // inside the worker's root. Keep the book, edge cache and anchor atomic.
-// A restore of the entire browser profile across restarts needs an external
-// checkpoint to detect. The page's localStorage alone is never that checkpoint.
+//
+// Three floors stop an older or missing root: this worker's memory, the witness
+// in the Cipherclerk worker's memory, and the sealed witness in localStorage.
+// The witness is written after the root, so a crash leaves it behind and never
+// ahead. A script of this origin that clears or restores both stores and then
+// restarts the wallet is not detected. That needs a checkpoint off this browser.
 async function sealRoot({ key, scope }: Custody, root: Root) {
   const { saved, ...anchor } = root;
   if (!Number.isSafeInteger(anchor.book_epoch) || anchor.book_epoch < 1) throw new Error(damaged);
@@ -63,8 +69,19 @@ async function openRoot({ key, scope }: Custody, value: string): Promise<Root> {
   return { ...anchor, saved };
 }
 
+const witnessOf = (scope: string) => "names/witness/v3/" + scope;
+
+async function openWitness({ key, scope }: Custody, value: string): Promise<Anchor> {
+  const { book_epoch, book_digest }: Anchor = JSON.parse(await openText(key, witnessOf(scope), JSON.parse(value)));
+  if (!Number.isSafeInteger(book_epoch) || book_epoch < 1 || typeof book_digest !== "string") throw new Error(damaged);
+  return { book_epoch, book_digest };
+}
+
+const same = (a: Anchor | undefined, b: Anchor) => a?.book_epoch === b.book_epoch && a.book_digest === b.book_digest;
+const reaches = (root: Anchor | undefined, floor: Anchor) => root !== undefined && (root.book_epoch > floor.book_epoch || same(root, floor));
+
 async function sources(input: StorageInput) {
-  const values = [input.sealed, input.previous, input.legacy];
+  const values = [input.sealed, input.previous];
   return Promise.all(values.flatMap((value, i) => value === null ? [] : [digest([i, value])]));
 }
 
@@ -80,9 +97,8 @@ async function restore(custody: Custody, input: StorageInput): Promise<Saved | u
   let saved = input.sealed === null ? undefined : await decryptBook(custody, input.sealed);
   // Import only the real Book format. Require WASM to verify the digest and rebuild
   // its indexes before acknowledging migration. A crash between write and wipe is safe.
-  for (const raw of [input.previous, input.legacy]) {
-    if (raw === null) continue;
-    const parsed = JSON.parse(raw);
+  if (input.previous !== null) {
+    const parsed = JSON.parse(input.previous);
     if (typeof parsed?.ciphertext !== "string" || typeof parsed.iv !== "string") throw new Error(damaged);
     const old = JSON.parse(await openText(custody.key, "people", parsed));
     const book: Book = old?.book ?? old;
@@ -96,6 +112,7 @@ async function restore(custody: Custody, input: StorageInput): Promise<Saved | u
 
 type Read = (name: string) => Promise<(Found & { edge_label?: string | null }) | null | undefined>;
 type Desk = Pick<Names, "open" | "pin" | "pins" | "unpin" | "seal" | "looks" | "names">;
+const allowed = (label: string) => { try { return checkPetname(label) === label; } catch { return false; } };
 const refused = (source: PhishingShadowRefusal["source"]): PhishingShadowRefusal =>
   ({ kind: "PhishingShadowRefusal", source, match: "principal" });
 
@@ -119,7 +136,7 @@ export class NamingBook {
     this.custody = custody;
   }
 
-  async handle({ op, storage }: Request): Promise<Response> {
+  async handle({ op, storage, seen }: Request): Promise<Response> {
     const { desk, custody } = this;
     if (op.kind === "seal") {
       try { return { result: { kind: "sealed", envelope: await desk.seal(op.payment, op.seed) } }; }
@@ -127,16 +144,16 @@ export class NamingBook {
     }
     if (Boolean(custody) !== Boolean(storage) || (!custody && op.kind !== "lookup" && op.kind !== "v2")) throw new Error("Open your wallet first.");
     let saved: Saved | undefined, pins: Pin[], prior: string | undefined, root: Root | undefined;
-    let imports: string[] = [];
+    let imports: string[] = [], witness: Anchor | undefined;
     try {
       if (custody && storage) {
         prior = await this.roots.read(custody.scope);
         if (prior !== undefined) root = await openRoot(custody, prior);
-        const seen = this.anchor;
-        if (seen && (!root || root.book_epoch < seen.book_epoch ||
-            (root.book_epoch === seen.book_epoch && root.book_digest !== seen.book_digest))) throw new Error(rollback);
+        if (storage.witness !== null) witness = await openWitness(custody, storage.witness);
+        for (const floor of [this.anchor, witness, seen === undefined ? undefined : await openWitness(custody, seen)])
+          if (floor && !reaches(root, floor)) throw new Error(rollback);
         if (root) {
-          if (seen?.book_epoch !== root.book_epoch) this.last = undefined;
+          if (this.anchor?.book_epoch !== root.book_epoch) this.last = undefined;
           this.anchor = { book_epoch: root.book_epoch, book_digest: root.book_digest };
         }
         imports = await sources(storage);
@@ -146,14 +163,15 @@ export class NamingBook {
         saved = root ? root.saved : await restore(custody, storage);
       }
       pins = custody ? (await desk.open(saved?.book)).pins : [];
-      for (const p of pins) checkPetname(p.petname);
-      for (const e of saved?.edges ?? []) checkPetname(e.label);
     } catch (error) {
       this.last = undefined;
       throw new Error(error instanceof Error && error.message === rollback ? rollback : damaged);
     }
-    const edges = saved?.edges ?? [];
-    let dirty = !root;
+    // Older books can hold labels that `checkPetname` now refuses. No query selects
+    // such a label, for `parseNameLocator` applies the same rule. Keep the pin: its
+    // owner still vetoes. A cached edge is only a hint, so drop it.
+    const edges = (saved?.edges ?? []).filter(e => allowed(e.label));
+    let dirty = !root || edges.length !== root.saved.edges.length;
     const finish = async (result: Response["result"]): Promise<Response> => {
       if (!custody) return { result };
       try {
@@ -166,10 +184,12 @@ export class NamingBook {
           next = await sealRoot(custody, anchor);
         }
         if (!anchor || next === undefined) throw new Error(damaged);
+        const kept = same(witness, anchor) ? storage!.witness! : JSON.stringify(await sealText(custody.key, witnessOf(custody.scope),
+          JSON.stringify({ book_epoch: anchor.book_epoch, book_digest: anchor.book_digest } satisfies Anchor)));
         // Recheck even on a read-only turn, before returning any endpoint.
         await this.roots.commit(custody.scope, prior, next);
         this.anchor = { book_epoch: anchor.book_epoch, book_digest: anchor.book_digest };
-        return { result, migrated: imports.length > 0 };
+        return { result, migrated: imports.length > 0, witness: kept };
       } catch {
         this.last = undefined;
         throw new Error("Could not commit the contact list. Reload contacts.");
@@ -208,10 +228,7 @@ export class NamingBook {
       if (found.name !== name || found.warning || pins.some(p => p.name === name && p.owner !== owner)) return finish(refused("DirectoryName"));
       if ((route.kind === "EdgeName" || route.kind === "LocalPetname") && route.owner !== owner)
         return finish(refused(route.kind === "EdgeName" ? "EdgeName" : "DirectoryName"));
-      if (edge_label != null) {
-        try { if (checkPetname(edge_label) !== edge_label) return finish(refused("EdgeName")); }
-        catch { return finish(refused("EdgeName")); }
-      }
+      if (edge_label != null && !allowed(edge_label)) return finish(refused("EdgeName"));
       const conflict = shadow(pins, "DirectoryName", name, owner) || (edge_label && shadow(pins, "EdgeName", edge_label, owner));
       if (conflict) return finish(conflict);
       // Only a verified record can populate the cache. A v1 record carries no edge.

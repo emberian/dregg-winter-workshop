@@ -10,6 +10,7 @@ import { type CredentialProver, type Keeper, extension, installEmbedded } from "
 import { type Crossing, type Entry, Ledger, type Overview, type Party, stillIn } from "../wallet-ext/src/ledger";
 import { NamingClient } from "./lib/naming_client";
 import type { Person } from "./lib/naming_book";
+import { forgetContacts } from "./lib/naming_storage";
 import type { Held, Pieces, Proved, Secret } from "../wallet-ext/src/pieces";
 import { Node } from "../wallet-ext/src/node";
 import { type Support, support } from "../wallet-ext/src/passkey";
@@ -61,6 +62,13 @@ const LISTS = /^solana2\/([0-9a-f]{16})\/([^/]+)\//;
 const placeOf = (vault: string, address: string) => `solana2/${vault.slice(0, 16)}/${address}/`;
 /** Take the lists of `address` out of this browser, on every network; or of everybody. */
 function forget(address?: string): void { for (const k of Object.keys(localStorage)) { const m = LISTS.exec(k); if (m && (address === undefined || m[2] === address)) localStorage.removeItem(k); } }
+/** The same with the saved contacts of `address`, for whoever signs out. Nothing else removes them: a browser that lost its lists alone still knows who was saved. */
+async function forgetAll(address: string): Promise<void> {
+  forget(address);
+  // A contact turn of another tab may be under way. It writes the witness of a book that goes here, so both go once it has ended.
+  const contacts = async () => { forget(address); await forgetContacts(address); };
+  await (navigator.locks ? navigator.locks.request("solana2/naming", contacts) : contacts());
+}
 
 /** The lists that the page keeps at `at`, sealed under `key`. Nothing is written once the wallet is gone (`still`). */
 function listsAt(at: string, key: CryptoKey, still: () => boolean): Store {
@@ -438,7 +446,7 @@ export function createSession(chain: Chain) {
       const mine = me()?.address;
       if (keeper) { await keeper.remove(); localStorage.removeItem(SIGNED_FOR); localStorage.removeItem(SAVED); setSaved(null); } else await wallet?.features["standard:disconnect"].disconnect();
       setWaits(false); left(); solana.leave();
-      if (mine) forget(mine);
+      if (mine) await forgetAll(mine);
     },
     /** An address for one payment to this wallet. */
     address: () => { mine(); return wallet!.features["solanasquared:receive"].address(crypto.getRandomValues(new BigUint64Array(1))[0]!).then(a => hex(a.address)); },

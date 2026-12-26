@@ -12,6 +12,8 @@ import { provers } from "./provers";
 self.onmessage = ({ data }: MessageEvent<StartClerk>) => {
   self.onmessage = null;
   let directory: (ReturnType<typeof openDirectory> & { scope: string; anchor: string }) | undefined;
+  // The last contact witness of each scope. The page can stop a naming worker, and with it that worker's own floor, but not this map.
+  const seen = new Map<string, string>();
   const tell = (m: Proving) => self.postMessage(m);
   serveClerk(data, async job => {
     let ran: Ran | null = null;
@@ -41,6 +43,10 @@ self.onmessage = ({ data }: MessageEvent<StartClerk>) => {
       const key = await wallet.storeKey();
       directory = { ...openDirectory({ network, custody: { scope, key } }), scope, anchor: network.anchor };
     }
-    return directory.call(request);
+    // What the page says in `seen` is not taken.
+    const { seen: _, ...asked } = request, floor = seen.get(scope);
+    const answer = await directory.call({ ...asked, ...(floor === undefined ? {} : { seen: floor }) });
+    if (answer.witness !== undefined) seen.set(scope, answer.witness);
+    return answer;
   });
 };

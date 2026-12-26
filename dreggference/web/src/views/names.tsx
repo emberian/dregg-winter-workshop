@@ -110,6 +110,10 @@ export function addressed(session: Session, want: "payment" | "solana") {
       const query = text().trim(), shown = found();
       if (named()) {
         if (!shown?.solana) throw new Error("Look up a Solana address first.");
+        // As it is now: the user may have looked some time ago.
+        const now = await session.find("@" + shown.name);
+        if (query !== text().trim() || now?.owner !== shown.owner || now.solana !== shown.solana)
+          throw new Error("The Solana address of @" + shown.name + " changed. Look it up again.");
         return base58(shown.solana);
       }
       const direct = await session.resolve(query);
@@ -357,7 +361,7 @@ function NameDirectory(p: { chain: Chain; session: Session; initial: string }) {
           <ul class="rows"><For each={session.view()?.letters}>{letter => <Waits session={session} of={letter} />}</For></ul>
         </Panel></Show>
         <Show when={good(session.view()?.account)} fallback={<Panel title="Take a name"><p class="empty">Register a name for your account so people can pay you by name. Anyone who guesses it can find your Solana² account and Solana address.</p><a href="#/you">Open your account</a></Panel>}><YourName chain={p.chain} session={session} /></Show>
-        <Show when={session.me()}><Panel title="People you saved" note="Your private names stay encrypted in this browser. Only public handles appear here."><People session={session} pick={pick} pay="Look up" /></Panel></Show>
+        <Show when={session.me()}><Panel title="People you saved" note={session.hasExtension() ? "Your private names stay encrypted in this browser, under a key that this site can use. Only public handles appear here." : "Your private names stay encrypted in this browser. Only public handles appear here."}><People session={session} pick={pick} pay="Look up" /></Panel></Show>
       </div>
     </div>;
 }
