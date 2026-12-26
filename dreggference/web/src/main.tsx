@@ -250,21 +250,29 @@ function AppDeck(p: { chain: Chain }) {
   return <section class="deck-section">
     <header><h2>Apps and infrastructure</h2><a href="#/apps">All apps →</a></header>
     <div class="app-grid">
-      <Destination mark="bounty" title="PrAOD bounties" href={bounties().length === 1 ? objectHref(bounties()[0]!) : bounties().length ? "#/apps" : "#/apps/contract/new"}
+      <Show when={chain.runs().contracts}>
+        <Destination mark="bounty" title="PrAOD bounties" href={bounties().length === 1 ? objectHref(bounties()[0]!) : bounties().length ? "#/apps" : "#/apps/contract/new"}
         value={bounties().length ? sol(bounties().reduce((n, t) => n + BigInt(t.of.bounty), 0n)) + " left" : dir.read() ? "No open bounties" : "Loading…"}
         note={costs() ? "Supercompiler, " + costs() : "Reduce circuit rows or kernel weight"} />
-      <Destination mark="agent" title="Autonomous agents" href={agents()?.length ? "#/apps/agent" : "#/apps/agent/new"}
+      </Show>
+      <Show when={chain.runs().agents}>
+        <Destination mark="agent" title="Autonomous agents" href={agents()?.length ? "#/apps/agent" : "#/apps/agent/new"}
         value={agents() ? some(agents()!.length, "agent") : availability(chain.runs().agents)}
         note={agents()?.length ? count(agents()!.reduce((n, a) => n + a.inbox.length, 0)) + " letters waiting" : "Create an agent"} />
-      <Destination mark="names" title="@Handle directory" href="#/apps/names"
+      </Show>
+      <Show when={chain.runs().names}>
+        <Destination mark="names" title="@Handle directory" href="#/apps/names"
         value={listing()?.names ? some(listing()!.names!.names, "name") : availability(chain.runs().names)}
         note="Oblivious name lookup" />
+      </Show>
       <Destination mark="credential" title="Zero-PII credentials" href="#/apps/credentials"
         value={dir.issuer() ? count(dir.issuer()!.enrolled) + " enrolled" : !chain.runs().credentials ? "Device only" : dir.issuerLoading() ? "Loading…" : "Unavailable"}
         note="Prove eligibility without personal details" />
-      <Destination mark="studio" title="Studio" href="#/apps/studio"
+      <Show when={chain.runs().studio}>
+        <Destination mark="studio" title="Studio" href="#/apps/studio"
         value={listing()?.studio ? some(listing()!.studio!.pieces, "piece") : availability(chain.runs().studio)}
         note="Browse or mint a piece" />
+      </Show>
       <Destination mark="chains" title="Interchain" href="#/network/chains"
         value={followed() ? some(followed()!.length, "followed chain") : heads.loading ? "Loading…" : "Chains unavailable"}
         note={dir.evm()?.accounts.length ? some(dir.evm()!.accounts.length, "EVM account") : "Inspect chain heads and finality"} />
@@ -467,6 +475,9 @@ function App() {
           </Tagged>
         </Match>
         <Match when={place() === "apps" && kind() === "names"}><Names chain={chain} session={session} at={address()} /></Match>
+        <Match when={place() === "markets" && at() === "new" && !chain.runs().markets}>
+          <h1>Claim markets are unavailable on this network</h1>
+        </Match>
         <Match when={place() === "markets" && at() === "new"}><h1>Open a claim market</h1><TradeCash chain={chain} session={session} kind="new" address="" /></Match>
         <Match when={place() === "markets" && ["pool", "proved", "notes"].includes(kind()) && dir.read() && !dir.all().some(t => t.kind === kind())}>
           <h1>No active pool on this network</h1><a href="#/markets">View markets</a>
@@ -477,7 +488,9 @@ function App() {
         </Match>
         <Match when={place() === "apps" && ["evm", "kernel"].includes(kind()) && (address() === "new" ||
           !address() && dir.read() && !dir.all().some(t => t.kind === kind()))}>
-          <KernelEvm chain={chain} kind={kind()} />
+          <Show when={chain.runs().contracts} fallback={<h1>Contracts are unavailable on this network</h1>}>
+            <KernelEvm chain={chain} kind={kind()} />
+          </Show>
         </Match>
         <Match when={place() === "apps" && (at() === "ledgers" || at() === "child" && dir.read() && !dir.all().some(t => t.kind === "child"))}>
           <h1>Child ledgers</h1><LedgerState chain={chain} />
@@ -515,9 +528,13 @@ function App() {
             </ul>
           </Show>
           <Show when={place() === "apps"}><nav class="actions">
-            <a href="#/apps/new">Create an app account</a><a href="#/apps/treasury/open">Open treasury</a>
-            <a href="#/apps/ledgers">Child ledgers</a><a href="#/apps/across/new">Transfer across instances</a>
-            <a href="#/apps/kernel/new">Create kernel bounty</a><a href="#/apps/evm/new">Create EVM account</a>
+            <Show when={chain.runs().agents || chain.runs().contracts}><a href="#/apps/new">Create an app account</a></Show>
+            <a href="#/apps/treasury/open">Open treasury</a>
+            <a href="#/apps/ledgers">Child ledgers</a>
+            <Show when={chain.runs().contracts}>
+              <a href="#/apps/across/new">Transfer across instances</a>
+              <a href="#/apps/kernel/new">Create kernel bounty</a><a href="#/apps/evm/new">Create EVM account</a>
+            </Show>
           </nav></Show>
           <Show when={place() === "apps"}><ul class="app-links"><AppLinks chain={chain} /></ul></Show>
           <Show when={place()} keyed>{family => <Things chain={chain} kind={kind()} place={family as "apps" | "markets"} />}</Show>

@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 import { For, Index, Match, Show, Switch, createSignal } from "solid-js";
+import { type Receipt, unconfirmed } from "../../wallet-ext/src/node";
+import { available, directNode } from "../lib/action_outcome";
 import type { Chain } from "../chain";
 import { base58, said, size, sol } from "../format";
 import { type Action, type Draft, type Target, prepare, titles } from "../lib/protocol_actions";
@@ -118,21 +120,15 @@ function Review(p: { chain: Chain; request: Request; draft: Draft; available: st
   const node = p.chain.url(), network = p.chain.network();
   const file = kind + ".json";
   const command = 'curl -fsS -H "Content-Type: application/json" --data-binary @' + file + ' "$NODE' + path + '"';
-  const [busy, setBusy] = createSignal(false), [receipt, setReceipt] = createSignal<number>(), [error, setError] = createSignal("");
-  const ready = () => network && network === p.chain.network() && node === p.chain.url() && funds === p.available && p.chain.link().is === "up" && !p.chain.status()?.vault?.frozen;
+  const [busy, setBusy] = createSignal(false), [receipt, setReceipt] = createSignal<Receipt>(), [error, setError] = createSignal(""), [pending, setPending] = createSignal(false);
+  const ready = () => (!direct || directNode(p.chain)) && available(p.chain, kind) && network && network === p.chain.network() && node === p.chain.url() && funds === p.available && p.chain.link().is === "up" && !p.chain.status()?.vault?.frozen;
   async function send() {
     if (!ready() || busy() || receipt() !== undefined) return;
     setBusy(true); setError("");
     try {
-      // One attempt, exactly the reviewed bytes. /improve accepts the two
-      // public settlements, which Node.submit otherwise routes to /submit.
-      const r = await fetch(node + path, { method: "POST", body, headers: { "content-type": "application/json" }, redirect: "error",
-        credentials: "omit", referrerPolicy: "no-referrer", signal: AbortSignal.timeout(300_000) });
-      const v = await r.json().catch(() => { throw new Error("No readable node receipt (HTTP " + r.status + ")."); }) as { error?: string; ok?: { seq: number } };
-      if (v.error) throw new Error(v.error);
-      if (!r.ok || !v.ok || !Number.isSafeInteger(v.ok.seq)) throw new Error("The node did not return a receipt.");
-      setReceipt(v.ok.seq);
-    } catch (e) { setError(said(e) + " Check the account history before retrying."); }
+      const result = await p.chain.node().reviewed(path, body);
+      if (network === p.chain.network() && node === p.chain.url()) setReceipt(result);
+    } catch (e) { setPending(unconfirmed(e)); setError(said(e)); }
     finally { setBusy(false); }
   }
   return <section class="form" aria-label="Review request">
@@ -150,29 +146,31 @@ function Review(p: { chain: Chain; request: Request; draft: Draft; available: st
       <CopyButton text={command} name="Copy curl command" />
       <button type="button" class="text" disabled={busy()} onClick={p.edit}>Edit request</button>
     </div>
-    <Show when={ready()} fallback={<p class="fine">Check the connection and current balance, then review again to send.</p>}>
-      <p class="fine">Destination <code>{node + path}</code></p>
-      <Show when={receipt() === undefined} fallback={<p role="status">The node queued this request for batch {receipt()}. Check the batch for inclusion.</p>}>
+    <Show when={!receipt() && (!direct || directNode(p.chain))}>
+      <Show when={ready()} fallback={<p class="fine">Check the connection and current balance, then review again to send.</p>}>
+        <p class="fine">Destination <code>{node + path}</code></p>
         <div><button type="button" class="primary" disabled={busy() || !!error()} onClick={() => void send()}>{busy() ? "Sending…" : "Send to node"}</button></div>
       </Show>
     </Show>
-    <Show when={error()}><p class="banner" role="alert">{error()}</p></Show>
+    <Show when={receipt()}>{r => <p role="status">The node queued this request for batch {r().seq}. {r().promised ? "Operator promise received." : "No operator promise."} <a href={"#/network/batch/" + r().seq}>Check inclusion and settlement</a></p>}</Show>
+    <Show when={error()}><p class="banner" role={pending() ? "status" : "alert"}>{error()}</p></Show>
   </section>;
 }
 
 export function ActionForm(p: { chain: Chain; kind: Action; target?: Target; initial?: Draft }) {
   const { kind } = p;
-  const defaults = Object.fromEntries(inputs[kind].map(([k, , type]) => [k, type === "json" ? "[]" : k === "number" || k === "at" ? "0" : k === "fee" ? kind === "settle_below" ? "200000" : "0" : ""]));
+  const defaults = Object.fromEntries(inputs[kind].map(([k, , type]) => [k, type === "json" ? "[]" : k === "fee" && kind === "settle_below" ? "200000" : type === "number" ? "0" : ""]));
   const [draft, setDraft] = createSignal<Draft>({ ...defaults, ...p.initial });
   const [request, setRequest] = createSignal<Request>(), [error, setError] = createSignal("");
   const set = (key: string, value: string) => { setError(""); setDraft(d => ({ ...d, [key]: value })); };
   const waiting = () => !!p.target && p.target.available === undefined;
   function review() {
-    if (waiting()) return;
+    if (waiting() || !available(p.chain, kind)) return;
     try { setRequest(prepare(kind, draft(), p.target)); }
     catch (e) { setError(said(e)); }
   }
-  return <div class="form" data-action={kind}>
+  return <Show when={available(p.chain, kind)} fallback={<p class="empty">This action is unavailable on this network.</p>}>
+    <div class="form" data-action={kind}>
     <Show when={p.target}>{t => <p class="fine">Account <Copy text={base58(t().address)} what="account" />
       <Show when={t().available}>{a => <> Available {sol(a())}</>}</Show></p>}</Show>
     <Show when={kind === "treasury_upgrade"}><p class="note">The current floor remains in force. The new owner can authorize payments and future upgrades.</p></Show>
@@ -190,7 +188,7 @@ export function ActionForm(p: { chain: Chain; kind: Action; target?: Target; ini
     </div>
     <Show when={request()} keyed>{r => <Review chain={p.chain} request={r} draft={draft()} available={p.target?.available} edit={() => setRequest(undefined)}
       descriptor={kind === "treasury_create" || kind === "treasury_upgrade" ? vaultDescriptor(draft()) : undefined} />}</Show>
-  </div>;
+  </div></Show>;
 }
 
 const create = { agent: "agent_create", identity: "agile_create", contract: "bounty_create", treasury: "treasury_create", across: "across_instances" } as const;
@@ -208,7 +206,7 @@ export function NewApp(p: { chain: Chain; kind: string }) {
       <Show when={action() && p.kind !== "across"}><a href="#/apps/new">New account</a></Show>
     </nav>
     <h1>{action() ? titles[action()!] : "Create an app account"}</h1>
-    <Show when={action()} keyed fallback={<ul class="rows-plain"><For each={Object.entries(create).filter(([k]) => k !== "across")}>{([k, a]) =>
+    <Show when={action()} keyed fallback={<ul class="rows-plain"><For each={Object.entries(create).filter(([k, a]) => k !== "across" && available(p.chain, a))}>{([k, a]) =>
       <li><a href={"#/apps/" + k + "/new"}>{titles[a]}</a><p class="fine">{descriptions[a]}</p></li>
     }</For></ul>}>{kind => <Panel title="Prepare request" note="Use the public bytes from your program or prover. Never paste a private key.">
       <ActionForm chain={p.chain} kind={kind} />
@@ -217,7 +215,7 @@ export function NewApp(p: { chain: Chain; kind: string }) {
 }
 
 export function ObjectActions(p: { chain: Chain; kind: string; target: Target }) {
-  const forms = (actions: Action[]) => <For each={actions}>{kind =>
+  const forms = (actions: Action[]) => <For each={actions.filter(a => available(p.chain, a))}>{kind =>
     <details class="chapter"><summary>{titles[kind]}</summary>
       <ActionForm chain={p.chain} kind={kind} target={p.target}
         initial={kind === "treasury_upgrade" && p.target.descriptor ? { next_floor_hex: p.target.descriptor.slice(2, 102), owner_pubkey_hex: p.target.descriptor.slice(202) } : {}} />

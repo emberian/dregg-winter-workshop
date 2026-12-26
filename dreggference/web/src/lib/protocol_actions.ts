@@ -278,6 +278,6 @@ export function prepare(kind: Action, draft: Draft, target?: Target) {
   const payload = fields(kind, draft, target);
   const body = actionJson({ kind, ...payload });
   if (body.length > 16 << 20) fail("The request exceeds the node’s 16 MiB limit.");
-  const path = ["agile_create", "settle_child", "settle_below"].includes(kind) ? "/improve" : "/submit";
+  const path: "/improve" | "/submit" = ["agile_create", "settle_child", "settle_below"].includes(kind) ? "/improve" : "/submit";
   return { kind, path, body, direct: path === "/submit" && (kind !== "agent_create" || !!payload.brain || body.length > 2 << 20) };
 }

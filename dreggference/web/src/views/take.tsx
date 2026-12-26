@@ -2,11 +2,12 @@
 // The two pages that people send each other: a payment that waits for whoever opens it, and a request to be paid from Solana.
 import { Match, Show, Switch, createEffect, createResource, createSignal, on } from "solid-js";
 import { address32 } from "../../wallet-ext/src/wire";
-import { type Chain, asked, checker } from "../chain";
+import { type Chain, asked } from "../chain";
 import { said, short, sol, units } from "../format";
 import type { Session } from "../session";
 import { Code2D, Facts, Field, Go, doing } from "../ui";
 import { Seen, askedFor, onDevnet, payCode } from "./links";
+import { verifiedAccount } from "./explorer/account";
 import { ByPasskey } from "./passkey";
 import { Connected, DevnetFirst, PickWallet, onPhone, payable, rentAt, solanaBalance, solanaRent, toPayIn } from "./outside";
 
@@ -19,11 +20,16 @@ export function Take(p: { chain: Chain; session: Session; seed: string }) {
   const elsewhere = () => chain.networks().find(n => n.url !== chain.url());
   const [taken, setTaken] = createSignal<string>();
   const take = async (from: "new" | "solana" | "passkey" | "my passkey") => {
-    const n = there();
+    const seed = p.seed, network = chain.network();
+    if (!there() || !enabled()) throw new Error("Check the payment and the connection before claiming it.");
     if (!session.me()) await session.start(from);
-    await session.act(x => x.take(p.seed));
-    setTaken(n); void refetch();
+    if (seed !== p.seed || network !== chain.network() || !enabled()) throw new Error("Review the payment again on this network.");
+    const entry = await session.actEntry(x => x.take(seed), true);
+    if (seed !== p.seed || network !== chain.network()) return;
+    if (entry.status === "done" && entry.moved) setTaken(entry.moved);
+    void refetch();
   };
+  const enabled = () => chain.link().is === "up" && !chain.status()?.vault?.frozen && !session.elsewhere();
   const go = doing(() => take("new"));
   /** Where the device holds passkeys, that is the way to take it that leaves nothing to write down. */
   const byPasskey = () => !session.me() && !session.opening() && !session.hasExtension() && session.passkeys() !== "no", first = () => byPasskey() && (session.waits() || session.passkeys() === "yes");
@@ -31,8 +37,9 @@ export function Take(p: { chain: Chain; session: Session; seed: string }) {
   return <div class="narrow alone">
     <Switch fallback={<><h1>A payment for you</h1><p class="empty" role="status">Looking it up…</p></>}>
       <Match when={!ok()}><h1>This link is incomplete</h1><p class="lead">Ask the sender for the complete link.</p></Match>
-      <Match when={taken()}>{n => <><h1>You received {sol(n())}</h1><p class="lead">{chain.network()?.oneTime ? "You can send it on or withdraw it to Solana." : "It is in your wallet’s second account, for payments and apps. Your accounts shows its balance and sends it to Solana."}</p><p><a class="button primary" href="#/you">Open your account</a></p>
+      <Match when={taken()}>{n => <><h1>You received {sol(n())}</h1><p class="lead">{chain.network()?.oneTime ? "You can send it on or withdraw it to Solana." : "It is in your wallet’s second account, for payments and apps. Open your accounts to check the balance or withdraw it to Solana."}</p><p><a class="button primary" href="#/you">Open your account</a></p>
         <Show when={!session.hasExtension() && ofPasskey() !== undefined}><p class="fine">{ofPasskey() ? "Use the same passkey to reopen your account." : "Save the recovery code in Keys and recovery before clearing this browser’s data."}</p></Show></>}</Match>
+      <Match when={there() && !enabled()}><h1>A payment for you</h1><p role="status">Connect an account on this network while the vault is open to claim it.</p></Match>
       <Match when={there()}>{n => <><h1>Somebody sent you {sol(n())}</h1>
         <p class="lead">{session.me() || session.waits() ? `Claim this payment on ${chain.network()?.name}.` : "You can claim this payment without a wallet. Choose how to open your account."}</p>
         <Show when={first()}><ByPasskey session={session} name={`Take ${sol(n())} with ${session.waits() ? "your" : "a"} passkey`} busy="Claiming payment…" then={take} />
@@ -71,18 +78,27 @@ export function Ask(p: { chain: Chain; session: Session; at: string }) {
   const rent = solanaRent(chain), most = () => { const b = balance(), r = rent(); return b !== undefined && r ? payable(b, r) : undefined; };
   // The page checks for itself that somebody has the account, before anybody pays into it.
   const [there, { refetch: retry }] = createResource(() => asked() && chain.state() ? asked()!.address : undefined, async address => {
-    try { address32(address); await checker(); return { ok: (await chain.node().account(address32(address))) !== null }; } catch (e) { return { error: said(e) }; }
+    try {
+      const { account } = await verifiedAccount(chain, address32(address), chain.network()!.anchor);
+      return { ok: account?.shown.nonce != null };
+    } catch (e) { return { error: said(e) }; }
   });
+  const enabled = () => chain.link().is === "up" && !chain.status()?.vault?.frozen;
   const go = doing(async () => {
+    const network = chain.network(), link = p.at, address = asked()!.address;
     const n = toPayIn(lamports() ?? units(typed(), 9), await now(), await rentAt(chain.network()!));
-    setPaid({ n, signature: await session.payIn(asked()!.address, n) }); void refetch();
+    if (!enabled() || network !== chain.network() || link !== p.at) throw new Error("Review the payment again on this network.");
+    const signature = await session.payIn(address, n);
+    if (network === chain.network() && link === p.at) setPaid({ n, signature });
+    void refetch();
   });
   return <div class="narrow alone">
     <Switch fallback={<><h1>A request for SOL</h1><p class="empty" role="status">Looking up the account…</p></>}>
       <Match when={!asked()}><h1>This link is incomplete</h1><p class="lead">Ask the sender for the complete link.</p></Match>
       <Match when={paid()}>{x => <><h1>You paid {sol(x().n)}</h1><p class="lead">Your deposit is on Solana. A batch credits the recipient’s account. <Show when={onDevnet(chain)}><Seen chain={chain} of={x().signature} is="tx">See the transaction</Seen></Show></p></>}</Match>
       <Match when={there.latest && "error" in there.latest && there.latest.error}>{e => <><h1>Couldn’t check the account</h1><p class="banner" role="alert">{e()}</p><button type="button" onClick={() => void retry()}>Try again</button></>}</Match>
-      <Match when={there.latest && "ok" in there.latest && !there.latest.ok}><h1>Nobody has this account on {chain.network()?.name}</h1><p class="lead">SOL sent to it would be lost, so this page does not send any. Ask for a new link.</p></Match>
+      <Match when={there.latest && "ok" in there.latest && !there.latest.ok}><h1>This account cannot receive a deposit on {chain.network()?.name}</h1><p class="lead">Ask for a link to an open payment account.</p></Match>
+      <Match when={there.latest && !enabled()}><h1>A request for SOL</h1><p role="status">Payments are unavailable while the vault is closed or the network is offline.</p></Match>
       <Match when={there.latest}>
         <h1>Pay {lamports() ? sol(lamports()!) : "SOL"} to {short(asked()!.address, 4, 4)}</h1>
         <p class="lead">Check the recipient before paying from your Solana wallet.</p>

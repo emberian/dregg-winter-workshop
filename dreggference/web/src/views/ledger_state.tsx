@@ -3,6 +3,7 @@ import { For, Match, Show, Switch, createResource, createSignal } from "solid-js
 import { type Chain, asked } from "../chain";
 import { base58, count, said, size, sol } from "../format";
 import { type Ledger, childPath, ledgerPath, readLedger, recognizeTreasury } from "../lib/ledger_objects";
+import { available } from "../lib/action_outcome";
 import { type Action, address, titles } from "../lib/protocol_actions";
 import { type Child, directory, objectHref } from "../objects";
 import { Copy, Facts, Field, Go, Panel, doing } from "../ui";
@@ -54,10 +55,12 @@ export function LedgerState(p: { chain: Chain; child?: Child }) {
   const actions: Action[] = ["settle_child", "settle_below", "private_l3_settle", "across_instances"];
   return <>
     <Panel title="Ledger state" side={<Show when={selected()}><button type="button" disabled={state.loading} onClick={() => void refetch()}>Refresh</button></Show>}>
+      <Show when={p.chain.network()?.solana}>
       <Show when={p.child} fallback={<div class="form">
         <Field name="Child number" value={number()} set={setNumber} numeric help="Numbered children run Solana messages." />
         <div><button type="button" onClick={() => find(() => childPath(number()))}>Read child</button></div>
       </div>}>{c => <Show when={!child()}><button type="button" class="text" onClick={() => find(() => childPath(String(c().number)), c().address)}>Return to child {c().number}</button></Show>}</Show>
+      </Show>
       <details class="settings" open={!p.child}>
         <summary>Look up a nested ledger</summary>
         <div class="form">
@@ -93,7 +96,7 @@ export function LedgerState(p: { chain: Chain; child?: Child }) {
         }}</Match>
       </Switch>
     </Panel>
-    <For each={actions}>{kind => <details class="chapter"><summary>{titles[kind]}</summary>
+    <For each={actions.filter(a => available(p.chain, a))}>{kind => <details class="chapter"><summary>{titles[kind]}</summary>
       <Show when={selected()?.path ?? "manual"} keyed>{key => <ActionForm chain={p.chain} kind={kind}
         initial={kind === "settle_child" && child() ? { child: child()! } :
           kind === "settle_below" && key.startsWith("/ledger/") ? { account: key.split("/")[2]! } : {}} />}</Show>
