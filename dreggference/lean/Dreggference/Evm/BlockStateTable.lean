@@ -54,7 +54,7 @@ circuit's entries before as its initial entries and after as its final ones), st
 block body whose reads are among their operation's records and whose writes are its written
 records, chained from `P0`, and every parent state held by a trie with the circuit's public root
 before: the witness spells the openings `P` of the touched accounts and slots, with their log
-`L`, and either two of the byte strings the block's statements hash collide (`BlockTrie.blockSeen`,
+`L` (`BlockS.openB`, `BlockS.openLog`: what its words spell), and either two of the byte strings the block's statements hash collide (`BlockTrie.blockSeen`,
 `Stmts.seenAlong`), or Jaune's `Block.runBody` succeeds, a trie holds the state after it, and every trie holding that state has the circuit's
 public root after.
 
@@ -79,13 +79,14 @@ theorem block_state_table (B : BlockS) (hB : B.ok = true) {pubIo : List (BitVec 
     (T0 : Node) (hT0 : Holds T0 parent.state) (hr0 : rootOf T0 = pubBytes pubIo 0)
     (hR : StateInv.Rules (initBlockContext fork parent blk.header).rules)
     (hI : StateInv.StateOk X parent.state) :
-    ∃ (L : List BlockTrie.AcctLog) (P : Node), BlockTrie.Opened (pubBytes pubIo 0) P L ∧
+    ∃ (L : List BlockTrie.AcctLog) (P : Node), L = B.openLog w ∧ P = B.openB w ∧
+      BlockTrie.Opened (pubBytes pubIo 0) P L ∧
       (Clash (BlockTrie.blockSeen L P T0 parent.state (BlockTrie.bodyState fork parent blk) ++
         ss.seenAlong (Body.Prefix.init parent.state)) ∨
       ∃ q, Block.runBody fork parent blk = .ok q ∧ (∃ T', Holds T' q.state) ∧
         ∀ U, Holds U q.state → rootOf U = pubBytes pubIo 1) := by
   have hb : (((B.log w).flatMap entBefore).map (·.1)).Nodup := by
-    obtain ⟨L, P, P', ho, _, _, hbe, _⟩ := state_proved B hB hsat
+    obtain ⟨L, P, P', _, _, _, ho, _, _, hbe, _⟩ := state_proved B hB hsat
     rw [← hbe]; exact Dreggference.Evm.BlockTrie.before_keys_nodup ho.addrs ho.slots
   obtain ⟨hmv, hlastT⟩ := memValid_of_valid _ _ ops hb hv
   have hfit : ss.Fits ((B.log w).flatMap entBefore) P0 :=
@@ -120,7 +121,8 @@ theorem block_state_table_bytes (bs : ByteArray) {B : BlockS} {L : List NodeTmpl
     (T0 : Node) (hT0 : Holds T0 parent.state) (hr0 : rootOf T0 = pubBytes pubIo 0)
     (hR : StateInv.Rules (initBlockContext fork parent blk.header).rules)
     (hI : StateInv.StateOk X parent.state) :
-    ∃ (L : List BlockTrie.AcctLog) (P : Node), BlockTrie.Opened (pubBytes pubIo 0) P L ∧
+    ∃ (L : List BlockTrie.AcctLog) (P : Node), L = B.openLog w ∧ P = B.openB w ∧
+      BlockTrie.Opened (pubBytes pubIo 0) P L ∧
       (Clash (BlockTrie.blockSeen L P T0 parent.state (BlockTrie.bodyState fork parent blk) ++
         ss.seenAlong (Body.Prefix.init parent.state)) ∨
       ∃ q, Block.runBody fork parent blk = .ok q ∧ (∃ T', Holds T' q.state) ∧

@@ -80,8 +80,8 @@ block output's words and chain (`c : OutStmts … OutW.init … e`), operations'
 read/write table checks (`hv`, the state circuit's entries before and after as its first and last
 entries) and of which each statement's reads and writes are part (`hops`), and every parent state a
 trie with the circuit's public root before holds: the witness spells the openings `P` of the
-touched accounts and slots under the root before, with their log `L`, and either two of the byte
-strings the block's statements hash have one Keccak-256 digest (`BlockTrie.blockSeen` of the
+touched accounts and slots under the root before, with their log `L` (`BlockS.openB`,
+`BlockS.openLog`: what its words spell), and either two of the byte strings the block's statements hash have one Keccak-256 digest (`BlockTrie.blockSeen` of the
 parent's state and of the state after the body, and what the operations' statements hash along
 Jaune's fold, `Stmts.seenAlong`: the codes each compares with words), or Jaune's
 `Block.runBody` succeeds, a trie holds the state after it, every
@@ -192,14 +192,14 @@ theorem block_flat (B : BlockS) (hB : B.ok = true) {pubIo : List (BitVec 64)} {w
     (T0 : Node) (hT0 : Holds T0 parent.state) (hr0 : rootOf T0 = pubBytes pubIo 0)
     (hR : StateInv.Rules (initBlockContext fork parent blk.header).rules)
     (hI : StateInv.StateOk X parent.state) :
-    ∃ (L : List AcctLog) (P : Node), Opened (pubBytes pubIo 0) P L ∧
+    ∃ (L : List AcctLog) (P : Node), L = B.openLog w ∧ P = B.openB w ∧ Opened (pubBytes pubIo 0) P L ∧
       (Clash (blockSeen L P T0 parent.state (bodyState fork parent blk) ++
         c.stmts.seenAlong (Body.Prefix.init parent.state)) ∨
       ∃ q, Block.runBody fork parent blk = .ok q ∧ (∃ T', Holds T' q.state) ∧
         (∀ U, Holds U q.state → rootOf U = pubBytes pubIo 1) ∧ e.Holds q.toBlockOutput ∧
         StateInv.StateOk X q.state) := by
-  obtain ⟨L, P, P', ho, hcl, hr', hbe, haf, _⟩ := state_proved B hB hsat
-  refine ⟨L, P, ho, ?_⟩
+  obtain ⟨L, P, P', hL, hP, _, ho, hcl, hr', hbe, haf, _⟩ := state_proved B hB hsat
+  refine ⟨L, P, hL, hP, ho, ?_⟩
   by_cases hc : Clash (blockSeen L P T0 parent.state (bodyState fork parent blk) ++
     c.stmts.seenAlong (Body.Prefix.init parent.state))
   · exact .inl hc

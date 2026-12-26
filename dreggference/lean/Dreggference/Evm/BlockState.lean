@@ -36,7 +36,8 @@ state trie before to the one after and that each key reads as the account's word
 `state_proved`: every accepted witness (its template blocks give `NodeTmpl.LanesHold`,
 `lanesHold_of_blocks`) gives an access log `L` whose entries before and after
 are the input words' (`BlockS.log`) and opened tries with `BlockTrie.Opened` under the public
-root before and `BlockTrie.Closed` with the public root after.
+root before and `BlockTrie.Closed` with the public root after; the log and the tries are the
+ones the witness's words spell (`BlockS.openLog`, `BlockS.openB`, `BlockS.openA`).
 `block_state`: with `BlockTrie.block_root`, for every parent state held by a trie with the
 public root before and statements for the block's operations that fit the log, Jaune's
 `Block.runBody` succeeds and every trie holding the state after has the public root after; or
@@ -308,6 +309,21 @@ def AcctS.nA (A : AcctS) (w : Nat → BitVec 64) (ins : List WWord) : Nat := val
 def AcctS.bA (A : AcctS) (w : Nat → BitVec 64) (ins : List WWord) : Nat := valOf w (A.b' ins)
 def AcctS.cA (A : AcctS) (w : Nat → BitVec 64) (ins : List WWord) : Raw := bytesOf w (A.c' ins)
 
+/-- An account's storage root before, as its words spell it: the root of the storage trie they
+spell when its slots are touched, its witness word when it is present, the empty trie's root
+otherwise. -/
+def AcctS.sRootB (A : AcctS) (w : Nat → BitVec 64) (ins : List WWord) : Raw :=
+  match A.sto with
+  | some T => rootOf (T.SB w ins)
+  | none => if A.pre.isSome then wordBytes w (A.s ins).indices else kec [0x80]
+
+/-- An account's storage root after: the root of the storage trie after when its slots are
+touched, the root before otherwise. -/
+def AcctS.sRootA (A : AcctS) (w : Nat → BitVec 64) (ins : List WWord) : Raw :=
+  match A.sto with
+  | some T => rootOf (T.SA w ins)
+  | none => A.sRootB w ins
+
 /-- What one account's piece says. -/
 def AcctFacts (w : Nat → BitVec 64) (A : AcctS) (pB pA : List Nat) (ins : List WWord) (o : AOut) : Prop :=
   (A.extra = true → A.pre.isSome = true ∧
@@ -328,7 +344,8 @@ def AcctFacts (w : Nat → BitVec 64) (A : AcctS) (pB pA : List Nat) (ins : List
 theorem acctW_sound (w : Nat → BitVec 64) (L : List Entry) (hL : LanesHold w L) (A : AcctS) (pB pA : List Nat)
     (hA : A.ok = true) (hpB : Nibs pB) (hpA : Nibs pA)
     (ins : List WWord) (ec er : WVec 4) (hec : wordBytes w ec.indices = kec []) (her : wordBytes w er.indices = kec [0x80]) :
-    SlabSound w (acctW L A pB pA ins ec er) (fun o => AcctFacts w A pB pA ins o) := by
+    SlabSound w (acctW L A pB pA ins ec er) (fun o => AcctFacts w A pB pA ins o ∧
+      wordBytes w o.sB.indices = A.sRootB w ins ∧ wordBytes w o.sA.indices = A.sRootA w ins) := by
   simp only [AcctS.ok, Bool.and_eq_true, decide_eq_true_eq, Bool.or_eq_true, Bool.not_eq_true'] at hA
   obtain ⟨⟨⟨hk, hext⟩, hsto⟩, hemp⟩ := hA
   have h4 : ∀ ws : List WWord, ws.length = 4 → (ws.map (·.idx)).length = 4 := fun ws h => by simp [h]
@@ -338,17 +355,23 @@ theorem acctW_sound (w : Nat → BitVec 64) (L : List Entry) (hL : LanesHold w L
     unfold touchedW
     apply (akeyUse_sound w L hL _ _ _ (in4_length _ _) hk).step; intro _ ⟨_, hto, hkey⟩
     -- the storage roots
-    apply (show SlabSound w (storRootsW L A ins er) (fun ss => match A.sto with
+    apply (show SlabSound w (storRootsW L A ins er) (fun ss => (match A.sto with
         | some T => StorFacts w T ins ss.1 ss.2
-        | none => ss.2 = ss.1 ∧ (A.pre = none → wordBytes w ss.1.indices = kec [0x80])) by
+        | none => ss.2 = ss.1 ∧ (A.pre = none → wordBytes w ss.1.indices = kec [0x80])) ∧
+        wordBytes w ss.1.indices = A.sRootB w ins ∧ wordBytes w ss.2.indices = A.sRootA w ins) by
       unfold storRootsW
       cases hs : A.sto with
       | some T =>
         simp only [hs, Bool.and_eq_true] at hsto
-        exact storW_sound w L hL T hsto.1 ins er her
+        refine (storW_sound w L hL T hsto.1 ins er her).weaken fun r hr => ⟨hr, ?_, ?_⟩
+        · unfold AcctS.sRootB; rw [hs]; exact hr.2.2.1.symm
+        · unfold AcctS.sRootA; rw [hs]; exact hr.2.2.2.1.symm
       | none =>
-        refine SlabSound.pure w _ ⟨rfl, fun h => ?_⟩
-        simp [AcctS.sB0, h, her]).step
+        have hb : wordBytes w (A.sB0 ins er).indices = A.sRootB w ins := by
+          unfold AcctS.sRootB AcctS.sB0; rw [hs]
+          by_cases hp : A.pre.isSome = true <;> simp [hp, her]
+        exact SlabSound.pure w _ ⟨⟨rfl, fun h => by simp [AcctS.sB0, h, her]⟩, hb,
+          by unfold AcctS.sRootA; rw [hs]; exact hb⟩).step
     intro ss hss
     -- before
     apply (show SlabSound w (preLeafW L A pB ins ss.1 ec) (fun dB =>
@@ -386,15 +409,21 @@ theorem acctW_sound (w : Nat → BitVec 64) (L : List Entry) (hL : LanesHold w L
           (WVec.indices_length _) (h4 _ (in4_length _ _)) hpA).weaken fun d hd =>
             ⟨fun h => by simp at h, fun _ => ⟨hne, hd⟩⟩).step
     intro dA hdA
-    refine SlabSound.pure w _ ⟨(fun h => by rw [hx] at h; cases h), fun _ => ⟨hto, hkey, hdB.1, hdB.2, hdA.1, hdA.2, ?_⟩⟩
+    refine SlabSound.pure w _ ⟨⟨(fun h => by rw [hx] at h; cases h), fun _ => ⟨hto, hkey, hdB.1, hdB.2, hdA.1, hdA.2, ?_⟩⟩,
+      hss.2⟩
     cases hs : A.sto with
-    | some T => simpa [hs] using hss
-    | none => simpa [hs] using hss
+    | some T => simpa [hs] using hss.1
+    | none => simpa [hs] using hss.1
   · simp only [ite_true]
-    obtain ⟨hps, _⟩ : A.pre.isSome = true ∧ A.sto.isNone = true := by
+    obtain ⟨hps, hsn⟩ : A.pre.isSome = true ∧ A.sto.isNone = true := by
       rcases hext with h | h
       · rw [hx] at h; cases h
       · exact h
+    have hsn' : A.sto = none := Option.isNone_iff_eq_none.mp hsn
+    have hrB : wordBytes w (A.s ins).indices = A.sRootB w ins := by
+      unfold AcctS.sRootB; rw [hsn']; simp [hps]
+    have hrA : wordBytes w (A.s ins).indices = A.sRootA w ins := by
+      unfold AcctS.sRootA; rw [hsn']; exact hrB
     unfold extraW
     cases hp : A.pre with
     | none => simp [hp] at hps
@@ -407,12 +436,12 @@ theorem acctW_sound (w : Nat → BitVec 64) (L : List Entry) (hL : LanesHold w L
       · next he =>
         have he : pA = pB := by simpa using he
         apply (SlabSound.pure w dB (P := fun d => d = dB) rfl).step; intro dA hdA; subst hdA
-        refine SlabSound.pure w _ ⟨fun _ => ⟨by simp [hp], hdB, ?_⟩, (fun h => by rw [hx] at h; cases h)⟩
+        refine SlabSound.pure w _ ⟨⟨fun _ => ⟨by simp [hp], hdB, ?_⟩, (fun h => by rw [hx] at h; cases h)⟩, hrB, hrA⟩
         show Hashed w dA _
         rw [he]; exact hdB
       · apply (aleafUse_sound w L hL _ pA cn cb _ _ _ _ (in4_length _ _) (in4_length _ _)
           (WVec.indices_length _) (h4 _ (in4_length _ _)) hpA).step; intro dA hdA
-        exact SlabSound.pure w _ ⟨fun _ => ⟨by simp [hp], hdB, hdA⟩, (fun h => by rw [hx] at h; cases h)⟩
+        exact SlabSound.pure w _ ⟨⟨fun _ => ⟨by simp [hp], hdB, hdA⟩, (fun h => by rw [hx] at h; cases h)⟩, hrB, hrA⟩
 
 #assert_std_axioms acctW_sound
 
@@ -421,7 +450,8 @@ theorem acctsW_sound (w : Nat → BitVec 64) (B : BlockS) (L : List Entry) (hL :
     ∀ (i : Nat) (As : List AcctS), (∀ (k : Nat) (A : AcctS), As[k]? = some A → A.ok = true) →
       SlabSound w (acctsW B L ins ec er i As) (fun r => r.length = As.length ∧
         ∀ (k : Nat) (A : AcctS) (o : AOut), As[k]? = some A → r[k]? = some o →
-          AcctFacts w A (B.pB (i + k)) (B.pA (i + k)) ins o)
+          AcctFacts w A (B.pB (i + k)) (B.pA (i + k)) ins o ∧
+            wordBytes w o.sB.indices = A.sRootB w ins ∧ wordBytes w o.sA.indices = A.sRootA w ins)
   | _, [], _ => SlabSound.pure w _ ⟨rfl, fun _ _ _ h => by simp at h⟩
   | i, A :: As, hA => by
     unfold acctsW
@@ -461,6 +491,48 @@ def BlockS.log (B : BlockS) (w : Nat → BitVec 64) : List Ent :=
      (B.acct i).slotsOf w (insOf B.nIns),
      ⟨(B.acct i).nA w (insOf B.nIns), (B.acct i).bA w (insOf B.nIns), (B.acct i).cA w (insOf B.nIns)⟩)
 
+/-- Account `i`'s leaf value before, as the witness's words spell it (its storage root
+`AcctS.sRootB`). -/
+def BlockS.valBW (B : BlockS) (w : Nat → BitVec 64) (i : Nat) : Raw :=
+  acctVal ((B.acct i).nB w (insOf B.nIns)) ((B.acct i).bB w (insOf B.nIns)) ((B.acct i).sRootB w (insOf B.nIns))
+    ((B.acct i).cB w (insOf B.nIns))
+
+/-- Account `i`'s leaf value after: a kept leaf's value before, a touched account's words after
+with its storage root after (`AcctS.sRootA`). -/
+def BlockS.valAW (B : BlockS) (w : Nat → BitVec 64) (i : Nat) : Raw :=
+  if (B.acct i).extra then B.valBW w i else
+    acctVal ((B.acct i).nA w (insOf B.nIns)) ((B.acct i).bA w (insOf B.nIns)) ((B.acct i).sRootA w (insOf B.nIns))
+      ((B.acct i).cA w (insOf B.nIns))
+
+/-- **The state trie the witness opens before**: the shape's tree before, its holes the
+references in the witness's words (`TrieOpen.holeRef`), its leaves the accounts' values before
+(`BlockS.valBW`). -/
+def BlockS.openB (B : BlockS) (w : Nat → BitVec 64) : Node :=
+  B.tB.build (holeRef w) fun i => .leaf (B.pB i) (B.valBW w i)
+
+/-- The state trie the witness opens after: the shape's tree after with the same hole references,
+its leaves the accounts' values after (`BlockS.valAW`). -/
+def BlockS.openA (B : BlockS) (w : Nat → BitVec 64) : Node :=
+  B.tA.build (holeRef w) fun i => .leaf (B.pA i) (B.valAW w i)
+
+/-- Account `i`'s entry of the log the witness opens: its address, its words before (with the
+storage root `AcctS.sRootB`) when it was present, its touched slots, its words after, and the
+storage tries before and after that its words spell (`StorS.SB`, `StorS.SA`). -/
+def BlockS.logW (B : BlockS) (w : Nat → BitVec 64) (i : Nat) : AcctLog :=
+  { addr := addrOf w ((B.acct i).a (insOf B.nIns))
+    pre := if (B.acct i).pre.isSome then
+      some ((B.acct i).nB w (insOf B.nIns), (B.acct i).bB w (insOf B.nIns), (B.acct i).sRootB w (insOf B.nIns),
+        (B.acct i).cB w (insOf B.nIns))
+      else none
+    slots := (B.acct i).slotsOf w (insOf B.nIns)
+    post := ⟨(B.acct i).nA w (insOf B.nIns), (B.acct i).bA w (insOf B.nIns), (B.acct i).cA w (insOf B.nIns)⟩
+    sto := match (B.acct i).sto with
+      | some T => some (T.SB w (insOf B.nIns), T.SA w (insOf B.nIns))
+      | none => none }
+
+/-- **The log the witness opens**: each touched account's entry (`BlockS.logW`), in order. -/
+def BlockS.openLog (B : BlockS) (w : Nat → BitVec 64) : List AcctLog := B.touched.map (B.logW w)
+
 /-- **The openings spell the shape.** The state trie before and after are the shape's trees with
 hole references `hr` and leaves `lfB`, `lfA` (`OT.build`), and each touched account's storage tries
 before and after are its storage shape's trees with the same hole references (`optBuild`). -/
@@ -470,10 +542,12 @@ def BlockS.Spells (B : BlockS) (L : List AcctLog) (P P' : Node) : Prop :=
     L.map (·.sto) = B.touched.map fun i =>
       (B.acct i).sto.map fun T => (optBuild hr (sB T) T.tB, optBuild hr (sA T) T.tA)
 
-/-- What an accepted state circuit says of its public words: the openings, which spell the shape
+/-- What an accepted state circuit says of its public words: the openings, which are the ones
+its witness spells (`BlockS.openLog`, `BlockS.openB`, `BlockS.openA`) and spell the shape
 (`BlockS.Spells`), and their log. -/
 def StateOk (B : BlockS) (w : Nat → BitVec 64) (pubIo : List (BitVec 64)) : Prop :=
-  ∃ (L : List AcctLog) (P P' : Node), Opened (pubBytes pubIo 0) P L ∧ Closed P P' L ∧
+  ∃ (L : List AcctLog) (P P' : Node), L = B.openLog w ∧ P = B.openB w ∧ P' = B.openA w ∧
+    Opened (pubBytes pubIo 0) P L ∧ Closed P P' L ∧
     rootOf P' = pubBytes pubIo 1 ∧ before L = (B.log w).flatMap entBefore ∧
     after L = (B.log w).flatMap entAfter ∧ B.Spells L P P'
 
@@ -492,6 +566,27 @@ theorem flatMap_congr' {α β : Type} : ∀ {l : List α} {f g : α → List β}
   | [], _, _, _ => rfl
   | a :: l, f, g, h => by
     simp only [List.flatMap_cons, h a (by simp), flatMap_congr' (l := l) (fun x hx => h x (by simp [hx]))]
+
+mutual
+/-- An opened trie spells one node from two leaf maps that agree on its bottom nodes. -/
+theorem otBuild_congr (st : Nat → Raw) {f g : Nat → Node} :
+    ∀ t : OT, (∀ i ∈ t.bots, f i = g i) → t.build st f = t.build st g
+  | .leaf i, h => h i (by simp [OT.bots])
+  | .hole _, _ => rfl
+  | .ext _ _ c, h => by
+    simp only [OT.build]
+    rw [otBuild_congr st c fun i hi => h i (by simpa [OT.bots] using hi)]
+  | .br _ kids, h => by
+    simp only [OT.build]
+    rw [okidsBuild_congr st kids fun i hi => h i (by simpa [OT.bots] using hi)]
+theorem okidsBuild_congr (st : Nat → Raw) {f g : Nat → Node} :
+    ∀ kids : OKids, (∀ i ∈ kids.bots, f i = g i) → kids.build st f = kids.build st g
+  | .nil, _ => rfl
+  | .cons _ t rest, h => by
+    simp only [OKids.build]
+    rw [otBuild_congr st t fun i hi => h i (by simp [OKids.bots, hi]),
+      okidsBuild_congr st rest fun i hi => h i (by simp [OKids.bots, hi])]
+end
 
 theorem stateBody_sound (w : Nat → BitVec 64) (B : BlockS) (hB : B.ok = true) (L : List Entry) (hL : LanesHold w L)
     (pub : WVec 8) : SlabSound w (stateBody B L pub) (fun _ => StateOk B w (pub.words.map (·.val w))) := by
@@ -514,10 +609,14 @@ theorem stateBody_sound (w : Nat → BitVec 64) (B : BlockS) (hB : B.ok = true) 
   let oAt : Nat → AOut := fun i => (r[i]?).getD AOut.dflt
   have hro : ∀ i, i < B.accts.length → r[i]? = some (oAt i) := fun i hi => by
     simp only [oAt]; rw [List.getElem?_eq_getElem (by omega)]; rfl
-  have hfo : ∀ i, i < B.accts.length → AcctFacts w (B.acct i) (B.pB i) (B.pA i) ins (oAt i) := by
+  have hfo' : ∀ i, i < B.accts.length → AcctFacts w (B.acct i) (B.pB i) (B.pA i) ins (oAt i) ∧
+      wordBytes w (oAt i).sB.indices = (B.acct i).sRootB w ins ∧
+      wordBytes w (oAt i).sA.indices = (B.acct i).sRootA w ins := by
     intro i hi
     have h1 : B.accts[i]? = some (B.acct i) := by simp [BlockS.acct, List.getD_eq_getElem?_getD, hi]
     simpa using hr i (B.acct i) (oAt i) h1 (hro i hi)
+  have hfo : ∀ i, i < B.accts.length → AcctFacts w (B.acct i) (B.pB i) (B.pA i) ins (oAt i) :=
+    fun i hi => (hfo' i hi).1
   have hk4 : ∀ i, i < B.accts.length → (B.acct i).key.length = 4 := fun i hi => by
     have := hacc i hi; simp only [AcctS.ok, Bool.and_eq_true, decide_eq_true_eq] at this; exact this.1.1.1
   let valB : Nat → Raw := fun i => acctVal ((B.acct i).nB w ins) ((B.acct i).bB w ins)
@@ -631,7 +730,24 @@ theorem stateBody_sound (w : Nat → BitVec 64) (B : BlockS) (hB : B.ok = true) 
     | none => obtain ⟨a, b, c⟩ := h3 hp; simp [emptyW, a, b, c]
   have hmemL : ∀ A ∈ B.touched.map logAt, ∃ i ∈ B.touched, A = logAt i := fun A hA => by
     obtain ⟨i, hi, rfl⟩ := List.mem_map.mp hA; exact ⟨i, hi, rfl⟩
-  refine ⟨B.touched.map logAt, B.tB.build (holeRef w) lfB, B.tA.build (holeRef w) lfA, ?_, ?_, ?_, ?_, ?_, ?_⟩
+  -- the openings are the witness's: what the pieces returned is what the words spell
+  have hpinL : B.touched.map logAt = B.openLog w := by
+    apply List.map_congr_left
+    intro i hi
+    have h := (hfo' i (touched_mem hi).1).2.1
+    simp only [logAt, BlockS.logW, h] <;> rfl
+  have hpinB : B.tB.build (holeRef w) lfB = B.openB w := by
+    refine otBuild_congr (holeRef w) B.tB fun i hi => ?_
+    have h := hbB i hi
+    simp only [Bool.and_eq_true, decide_eq_true_eq] at h
+    simp only [lfB, valB, BlockS.valBW, (hfo' i h.1).2.1] <;> rfl
+  have hpinA : B.tA.build (holeRef w) lfA = B.openA w := by
+    refine otBuild_congr (holeRef w) B.tA fun i hi => ?_
+    have h := hbA i hi
+    simp only [Bool.and_eq_true, decide_eq_true_eq] at h
+    simp only [lfA, valA, valB, BlockS.valAW, BlockS.valBW, (hfo' i h.1).2.1, (hfo' i h.1).2.2] <;> rfl
+  refine ⟨B.touched.map logAt, B.tB.build (holeRef w) lfB, B.tA.build (holeRef w) lfA, hpinL, hpinB, hpinA,
+    ?_, ?_, ?_, ?_, ?_, ?_⟩
   · -- the openings
     refine ⟨?_, OT.build_not_stub _ lfB (fun _ => rfl) B.tB hhB, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
     · refine OT.wf_build _ lfB (holeRef_wf w) B.tB hnB fun i hi => .leaf ?_ ?_ ?_
@@ -820,8 +936,8 @@ witness of the block's state circuit, every parent state held by a trie whose ro
 circuit's public root before, and statements for every operation of the block body that fit the
 log the circuit's input words name (`BlockS.log`) from its entries before, whose writes end at
 its entries after: the witness spells the openings `P` of the touched accounts and slots under
-the public root before, with their log `L`, and either two of the byte strings the block's
-statements hash have one Keccak-256 digest (`BlockTrie.blockSeen` of the parent's state and the
+the public root before, with their log `L` (`BlockS.openB`, `BlockS.openLog`: what its words
+spell), and either two of the byte strings the block's statements hash have one Keccak-256 digest (`BlockTrie.blockSeen` of the parent's state and the
 state after the body, and what the operations' statements hash along the fold), or Jaune's
 `Block.runBody` succeeds, a trie holds the state after it, and every trie holding that state has
 the circuit's public root after.
@@ -841,15 +957,15 @@ theorem block_state (B : BlockS) (hB : B.ok = true) {pubIo : List (BitVec 64)} {
     (T0 : Node) (hT0 : Holds T0 parent.state) (hr0 : rootOf T0 = pubBytes pubIo 0)
     (hR : StateInv.Rules (initBlockContext fork parent blk.header).rules)
     (hI : StateInv.StateOk X parent.state) :
-    ∃ (L : List AcctLog) (P : Node), Opened (pubBytes pubIo 0) P L ∧
+    ∃ (L : List AcctLog) (P : Node), L = B.openLog w ∧ P = B.openB w ∧ Opened (pubBytes pubIo 0) P L ∧
       (Clash (BlockTrie.blockSeen L P T0 parent.state (BlockTrie.bodyState fork parent blk) ++
         ss.seenAlong (Body.Prefix.init parent.state)) ∨
       ∃ q, Block.runBody fork parent blk = .ok q ∧ (∃ T', Holds T' q.state) ∧
         ∀ U, Holds U q.state → rootOf U = pubBytes pubIo 1) := by
-  obtain ⟨L, P, P', ho, hcl, hr', hbe, haf, _⟩ := state_proved B hB hsat
+  obtain ⟨L, P, P', hL, hP, _, ho, hcl, hr', hbe, haf, _⟩ := state_proved B hB hsat
   rw [← hbe] at hfit hlast
   rw [← haf] at hlast
-  refine ⟨L, P, ho, ?_⟩
+  refine ⟨L, P, hL, hP, ho, ?_⟩
   rcases block_root hdec ss P0 L hfit hP0 hlast ho hcl T0 hT0 hr0 hR hI with hc | ⟨q, T', hq, hH, _, hU⟩
   · exact .inl hc
   · exact .inr ⟨q, hq, ⟨T', hH⟩, fun U hU' => (hU U hU').trans hr'⟩

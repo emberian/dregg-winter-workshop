@@ -605,7 +605,9 @@ theorem evm_leg_runs {K : Terms} {st : LegStatement} {x : EvmLeg} (h : EvmShown 
   · exact .inl (.inl c)
   subst hq
   obtain ⟨w, sat⟩ := h.sat
-  obtain ⟨P, L, hrc, f, m, n, Lg, Pb, Pa, hp, hd, _, ho, _, _, hsp, hall⟩ := batch_state x.shape h.keyed sat
+  obtain ⟨P, L, hrc, hkc⟩ := batchKey_ok h.keyed
+  rw [hkc] at sat
+  obtain ⟨f, m, n, Lg, Pb, Pa, _, _, _, _, _, _, hp, hd, _, ho, _, _, hsp, hall⟩ := batch_state x.shape hrc sat
   have ht : (Sym.pubNat x.pub 2).toAddress = K.token := by rw [h.token, toAddress_toNat]
   rw [ht] at hall
   by_cases nb : Clash (stepSeen K x S f m n Lg Pb)
