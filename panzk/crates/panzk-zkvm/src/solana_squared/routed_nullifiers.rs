@@ -284,8 +284,9 @@ pub struct RoutedVerifier {
     /// The first epoch: no block closed before it.
     start: u64,
     cur: u64,
-    prev: Vec<Digest50>,
-    current: Vec<Digest50>,
+    // A note-only leg leaves both active windows untouched.
+    prev: Arc<Vec<Digest50>>,
+    current: Arc<Vec<Digest50>>,
     open: Vec<OpenRun>,
     closed: Trie,
     genesis_root: Digest50,
@@ -324,7 +325,7 @@ impl RoutedVerifier {
         assert!(params.levels < 62 && params.depth < 63, "a ladder whose blocks and trees fit in 64-bit indices");
         let genesis_root = SortedGapTree::new(params.depth).expect("tree depth").root();
         let open = (0..=params.levels).map(|l| OpenRun { run: epoch >> l, root: genesis_root, next: 1 }).collect();
-        Self { params, start: epoch, cur: epoch, prev: Vec::new(), current: Vec::new(), open, closed: Trie::default(), genesis_root }
+        Self { params, start: epoch, cur: epoch, prev: Arc::default(), current: Arc::default(), open, closed: Trie::default(), genesis_root }
     }
 
     pub fn params(&self) -> RoutedParams {
@@ -467,7 +468,7 @@ impl RoutedVerifier {
             run.next = next;
         }
         let at = self.current.binary_search_by(|y| cmp_digest50(y, &vals[0])).err().ok_or(Refusal::ActiveWindow(self.cur))?;
-        self.current.insert(at, vals[0]);
+        Arc::make_mut(&mut self.current).insert(at, vals[0]);
         self.open = next_open;
         Ok(())
     }
@@ -565,7 +566,8 @@ pub struct RoutedArchive {
     params: RoutedParams,
     cur: u64,
     start: u64,
-    trees: HashMap<Block, Arc<SortedGapTree>>,
+    // Share even the directory until a spend needs a mutable block.
+    trees: Arc<HashMap<Block, Arc<SortedGapTree>>>,
 }
 
 impl RoutedArchive {
@@ -575,12 +577,12 @@ impl RoutedArchive {
 
     pub fn starting(params: RoutedParams, epoch: u64) -> Self {
         assert!(params.levels < 62 && params.depth < 63, "a ladder whose blocks and trees fit in 64-bit indices");
-        Self { params, cur: epoch, start: epoch, trees: HashMap::new() }
+        Self { params, cur: epoch, start: epoch, trees: Arc::default() }
     }
 
     fn tree(&mut self, b: Block) -> &mut Arc<SortedGapTree> {
         let depth = self.params.depth;
-        self.trees.entry(b).or_insert_with(|| Arc::new(SortedGapTree::new(depth).expect("tree depth")))
+        Arc::make_mut(&mut self.trees).entry(b).or_insert_with(|| Arc::new(SortedGapTree::new(depth).expect("tree depth")))
     }
 
     /// Insert a spend mined now into its open blocks; the witnesses of levels `0..=L`. Nothing changes
@@ -898,7 +900,7 @@ impl RoutedVerifier {
             return None;
         }
         let genesis_root = SortedGapTree::new(params.depth).ok()?.root();
-        Some(Self { params, start, cur, prev, current, open, closed: Trie::from_bytes(b.0)?, genesis_root })
+        Some(Self { params, start, cur, prev: Arc::new(prev), current: Arc::new(current), open, closed: Trie::from_bytes(b.0)?, genesis_root })
     }
 }
 
@@ -976,11 +978,12 @@ mod tests {
         let key = nk(64);
         let opening = archive.open_now(&key).unwrap();
         let mut next = archive.clone();
+        assert!(Arc::ptr_eq(&archive.trees, &next.trees));
         let tx = next.spend(&key, 0, next.epoch()).unwrap();
         next.insert(&tx).unwrap();
         assert_eq!(archive.open_now(&key), Some(opening));
         assert!(next.open_now(&key).is_none());
-        for (b, old) in &archive.trees {
+        for (b, old) in archive.trees.iter() {
             let new = &next.trees[b];
             assert_eq!(Arc::ptr_eq(old, new), b.stop() <= archive.epoch(), "{b:?}");
             assert_eq!(old.root() == new.root(), b.stop() <= archive.epoch(), "{b:?}");
@@ -1133,10 +1136,10 @@ mod tests {
                 next += 1;
             }
             let now = Block { level: 0, run: c };
-            assert_eq!((values(lg.a.tree(now)), lg.a.tree(now).root()), (lg.v.current.clone(), *lg.v.open_root()));
+            assert_eq!((values(lg.a.tree(now)), lg.a.tree(now).root()), ((*lg.v.current).clone(), *lg.v.open_root()));
             if c > 0 {
                 let last = Block { level: 0, run: c - 1 };
-                assert_eq!(values(lg.a.tree(last)), lg.v.prev);
+                assert_eq!(values(lg.a.tree(last)), *lg.v.prev);
                 assert_eq!(lg.v.closed_value(&last), Some(Some(value_hash(&lg.a.tree(last).root()))));
             }
             let fresh = nk(1 << 30 | c);
