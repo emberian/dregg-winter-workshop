@@ -148,14 +148,20 @@ def AgreeAt (opc : UInt8) : Prop :=
 set_option maxRecDepth 4000 in
 set_option maxHeartbeats 4000000 in
 theorem agree_bytes : BytesBelow (fun opc => special opc = true ∨ AgreeAt opc) 256 := by
+  -- Rewrite the field reads once in the predicate shared by all 256 opcodes.
+  conv =>
+    enter [1, opc, 2]
+    unfold AgreeAt
+    ext v numSlots pc raw raw2 text d s o i p hf hr
+    rw [Sbpf.decodeAtWithMode, SbpfWordSem.decode, hf, hr]
   repeat' apply And.intro
   all_goals first
     | exact trivial
     | exact Or.inl rfl
     | (refine Or.inr ?_
        intro v numSlots pc raw raw2 text d s o i p hf hr
-       rw [Sbpf.decodeAtWithMode, SbpfWordSem.decode, hf, hr]
-       cases v <;> refine ⟨rfl, ?_⟩ <;> first
+       -- Invalid and unconditional opcodes agree for arbitrary versions.
+       (first | refine ⟨rfl, ?_⟩ | cases v <;> refine ⟨rfl, ?_⟩) <;> first
          | exact trivial
          | exact Plain.one rfl rfl
          | exact Plain.two rfl rfl
