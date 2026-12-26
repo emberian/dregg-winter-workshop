@@ -507,7 +507,7 @@ fn claim_batches<E: MulField>(rng: &mut XofRng) {
             let [rust, lean] = BY.map(|by| {
                 let (mut alg, mut tx) = (Trace::default(), start());
                 let r = match by {
-                    Receivers::Rust => super::flat::claim_batch(&mut alg, &mut tx, words, &points, values.clone(), deferred, sent),
+                    Receivers::Rust => super::flat::claim_batch(&mut alg, &mut tx, words, &points, values.iter(), deferred, sent),
                     Receivers::Lean => crate::claim_batch_lean::receive(&mut alg, &mut tx, words, &points, values.clone(), deferred, sent),
                 };
                 let r = r.map(|r| (r.point, r.value, r.weight, r.initial));
@@ -520,7 +520,7 @@ fn claim_batches<E: MulField>(rng: &mut XofRng) {
         let [rust, lean] = BY.map(|by| {
             let (mut alg, mut tx) = (Padded::new(100), start());
             let r = match by {
-                Receivers::Rust => super::flat::claim_batch(&mut alg, &mut tx, words, &points, carried.clone(), None, &sent),
+                Receivers::Rust => super::flat::claim_batch(&mut alg, &mut tx, words, &points, carried.iter(), None, &sent),
                 Receivers::Lean => crate::claim_batch_lean::receive(&mut alg, &mut tx, words, &points, carried.clone(), None, &sent),
             }
             .expect("a run whose check is a query");

@@ -367,7 +367,7 @@ fn claim_batch<E: MulField, A: Algebra<E>>(
     sent: &[E],
 ) -> Option<Received<A::V, E>> {
     match by {
-        Receivers::Rust => crate::native::flat::claim_batch(alg, tx, words, points, values, None, sent),
+        Receivers::Rust => crate::native::flat::claim_batch(alg, tx, words, points, values.iter(), None, sent),
         Receivers::Lean => crate::claim_batch_lean::receive(alg, tx, words, points, values, None, sent),
     }
 }

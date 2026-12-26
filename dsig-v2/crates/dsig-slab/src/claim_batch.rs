@@ -58,7 +58,7 @@ use dsig_field::par;
 
 use crate::bit_stream::ByteLut;
 use crate::claim_batch_lean::Padded;
-use crate::hidden::{Hid, Plain, Tx};
+use crate::hidden::{Hid, Plain, Tx, Val};
 use crate::intmul::MulField;
 
 /// `m~(point) = value` on a packed bit table (`point[i]` binds index bit `i`), over the challenge
@@ -640,10 +640,7 @@ pub fn prove_claim_batch_hidden<V: ClaimView + ?Sized, E: ChallengeField>(
     t.absorb_ext(LABEL_FINAL, &[value]);
     // K(r) already came out of the same folds as M(r). The verifier
     // independently reconstructs K(r) from the authenticated claims.
-    let mut hid_claim = claims
-        .iter()
-        .zip(&gammas)
-        .fold(Hid::from(E::ZERO), |acc, ((_, h), &g)| acc + h.clone() * g);
+    let mut hid_claim = Hid::weighted_sum(claims.iter().map(|(_, h)| h), gammas.into_iter());
     for (j, (&sent, &r)) in rounds.iter().zip(&point).enumerate() {
         let m0 = Hid::padded(sent[0], batch_base + 2 * j);
         let m2 = Hid::padded(sent[1], batch_base + 2 * j + 1);
@@ -690,7 +687,7 @@ pub fn verify_claim_batch_hidden_with_weights<V: ClaimView + ?Sized, E: MulField
     let words = shaped(view, n, claims.iter().map(|(z, _)| z.len()), proof)?;
     let points: Vec<&[E]> = claims.iter().map(|(z, _)| z.as_slice()).collect();
     let mut alg = Padded::new(batch_base);
-    let r = crate::native::flat::claim_batch(&mut alg, t, &words, &points, claims.iter().map(|(_, h)| h.clone()).collect(), None, &sent(proof))
+    let r = crate::native::flat::claim_batch(&mut alg, t, &words, &points, claims.iter().map(|(_, h)| h), None, &sent(proof))
         .ok_or(ClaimBatchError::FinalCheck)?;
     if alg.bad() || alg.queries.len() > 1 {
         return Err(ClaimBatchError::FinalCheck);
@@ -1101,7 +1098,7 @@ pub fn verify_claim_batch_bound_in<V: ClaimView + ?Sized, E: MulField>(
     let n = shape(claims)?;
     let words = shaped(view, n, claims.iter().map(|(z, _)| z.len()), proof)?;
     let points: Vec<&[E]> = claims.iter().map(|(z, _)| z.as_slice()).collect();
-    let r = crate::native::flat::claim_batch(&mut Plain, t, &words, &points, claims.iter().map(|(_, v)| *v).collect(), None, &sent(proof))
+    let r = crate::native::flat::claim_batch(&mut Plain, t, &words, &points, claims.iter().map(|(_, v)| v), None, &sent(proof))
         .ok_or(ClaimBatchError::FinalCheck)?;
     Ok((r.point, r.value))
 }
@@ -1170,7 +1167,7 @@ pub fn verify_claim_batch_bound_deferred(
         t,
         &words,
         &points,
-        claims.iter().map(|(_, v)| *v).collect(),
+        claims.iter().map(|(_, v)| v),
         Some(tiling_vals),
         &sent(proof),
     )
@@ -1248,7 +1245,7 @@ pub fn verify_claim_batch_linear<E: MulField>(
     let points: Vec<&[E]> = claims.iter().map(|(z, _)| z.as_slice()).chain(linear.iter().map(|_| zero.as_slice())).collect();
     let values: Vec<E> = claims.iter().map(|(_, v)| *v).chain(linear.iter().map(|(_, v)| *v)).collect();
     let words = [1, nc as u64, nc as u64, 0, 0, 0];
-    let r = crate::native::flat::claim_batch(&mut Plain, t, &words, &points, values, Some(weights), &sent(proof)).ok_or(ClaimBatchError::FinalCheck)?;
+    let r = crate::native::flat::claim_batch(&mut Plain, t, &words, &points, values.iter(), Some(weights), &sent(proof)).ok_or(ClaimBatchError::FinalCheck)?;
     let own = claims.iter().map(|(z, _)| Some(dsig_binfield::poly::eq_eval(z, &r.point))).chain(linear.iter().map(|(w, _)| w(&r.point)));
     if own.zip(weights).any(|(o, &w)| o != Some(w)) {
         return Err(ClaimBatchError::FinalCheck);

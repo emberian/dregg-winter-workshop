@@ -12,7 +12,7 @@ use dsig_binfield::{BinTranscript, ChallengeField};
 
 use super::{eq_at, eq_below, eq_points, quad_next};
 use crate::claim_batch_lean::{LABELS, Received};
-use crate::hidden::Algebra;
+use crate::hidden::{Algebra, Hid, Val};
 use crate::intmul::MulField;
 use crate::intmul_lean::Arena;
 
@@ -171,16 +171,18 @@ pub(crate) fn tiling_weights<E: ChallengeField>(words: &[u64], rho: &[E], points
 
 /// `ClaimBatchC.receive`, with the arguments, the refusals and the result of the compiled one
 /// ([`crate::claim_batch_lean::receive`]).
-pub(crate) fn claim_batch<E: MulField, A: Algebra<E>>(
+pub(crate) fn claim_batch<'a, E: MulField, A: Algebra<E>>(
     alg: &mut A,
     tx: &mut BinTranscript,
     words: &[u64],
     points: &[&[E]],
-    values: Vec<A::V>,
+    values: impl ExactSizeIterator<Item = &'a A::V> + Clone,
     deferred: Option<&[E]>,
     sent: &[E],
-) -> Option<Received<A::V, E>> {
-    use crate::hidden::Val;
+) -> Option<Received<A::V, E>>
+where
+    A::V: 'a,
+{
     let view = View::new(words)?;
     let k = points.len();
     if k == 0 || k >= 1 << 24 || values.len() != k || points.iter().any(|z| z.len() != view.n) || deferred.is_some_and(|d| d.len() != k) {
@@ -188,15 +190,10 @@ pub(crate) fn claim_batch<E: MulField, A: Algebra<E>>(
     }
     tx.absorb_word(crate::claim_batch::LABEL_HEAD, k as u64);
     let mut arena = Arena::new_native(alg, tx, LABELS, sent);
-    values.iter().for_each(|v| arena.bind(1, v.public_part()));
+    values.clone().for_each(|v| arena.bind(1, v.public_part()));
     let gamma = arena.challenge();
-    let mut pw = E::ONE;
-    let mut batched = |v: A::V, x: A::V| {
-        let y = v + x * pw;
-        pw *= gamma;
-        y
-    };
-    let initial = values.into_iter().fold(A::V::from(E::ZERO), &mut batched);
+    let powers = core::iter::successors(Some(E::ONE), |p| Some(*p * gamma));
+    let initial = A::V::weighted_sum(values, powers);
     let mut claim = initial.clone();
     let mut point = Vec::with_capacity(view.nc);
     for _ in 0..view.nc {
@@ -223,23 +220,8 @@ pub(crate) fn fold<E: ChallengeField>(t: &mut BinTranscript, queries: &[SparseQu
         return Some(None);
     }
     let lambda = t.challenge_field::<E>();
-    let mut pw = E::ONE;
-    let mut value = E::ZERO;
-    let mut terms: Vec<(usize, E)> = Vec::with_capacity(queries.iter().map(|q| q.terms.len()).sum());
-    for q in queries {
-        value ^= pw * q.value;
-        terms.extend(q.terms.iter().map(|&(slot, x)| (slot, pw * x)));
-        pw *= lambda;
-    }
-    terms.sort_by_key(|&(slot, _)| slot);
-    terms.dedup_by(|x, into| {
-        let same = x.0 == into.0;
-        if same {
-            into.1 ^= x.1;
-        }
-        same
-    });
-    terms.retain(|&(_, x)| x != E::ZERO);
+    let powers = core::iter::successors(Some(E::ONE), |p| Some(*p * lambda));
+    let Hid { c: value, terms } = Hid::weighted_parts(queries.iter().map(|q| (q.value, q.terms.as_slice())), powers);
     match terms.is_empty() {
         true => (value == E::ZERO).then_some(None),
         false => Some(Some(SparseQuery { terms, value })),

@@ -63,6 +63,15 @@ pub trait Val<E: ChallengeField = BinExt>: Clone + From<E> + core::ops::Add<Outp
     /// What the transcript binds of the value: the value itself in the clear, the public constant
     /// part of a carried one (the claim batch absorbs its claims' values so).
     fn public_part(&self) -> E;
+
+    /// Sum the pairwise products in `values.zip(weights)`. Carried values can gather all
+    /// their bank terms before combining slots, avoiding a merge of every prefix.
+    fn weighted_sum<'a>(values: impl Iterator<Item = &'a Self> + Clone, weights: impl Iterator<Item = E>) -> Self
+    where
+        Self: 'a,
+    {
+        values.zip(weights).fold(Self::from(E::ZERO), |acc, (v, w)| acc + v.clone() * w)
+    }
 }
 
 impl<E: ChallengeField> Val<E> for E {
@@ -193,6 +202,44 @@ impl<E: ChallengeField> Hid<E> {
     pub fn eval(&self, bank: impl Fn(usize) -> E) -> E {
         self.terms.iter().fold(self.c, |acc, &(s, k)| acc + k * bank(s))
     }
+
+    /// The same sparse sum serves both carried claims and bank queries. Allocate once for
+    /// all input terms, then sort and coalesce in place. Equal slots can be added in any
+    /// order in the field. Only drop zeros after the whole run of equal slots is combined.
+    pub(crate) fn weighted_parts<'a>(
+        values: impl Iterator<Item = (E, &'a [(usize, E)])> + Clone,
+        weights: impl Iterator<Item = E>,
+    ) -> Self {
+        let mut terms = Vec::with_capacity(values.clone().map(|(_, xs)| xs.len()).sum());
+        let mut c = E::ZERO;
+        for ((v, xs), w) in values.zip(weights) {
+            c += v * w;
+            terms.extend(xs.iter().map(|&(slot, x)| (slot, x * w)));
+        }
+        terms.sort_unstable_by_key(|&(slot, _)| slot);
+        terms.dedup_by(|x, into| {
+            if x.0 != into.0 {
+                return false;
+            }
+            into.1 += x.1;
+            true
+        });
+        terms.retain(|&(_, x)| x != E::ZERO);
+        Self { c, terms }
+    }
+
+    pub(crate) fn reduce_round(self, msg: &[Self], degree: usize, r: E) -> Option<Self> {
+        if msg.len() != degree || degree == 0 {
+            return None;
+        }
+        // p(1) = claim + p(0), so the first two weights on [claim, p(0), p(2), ...]
+        // are L_1(r) and L_0(r) + L_1(r).
+        let mut w = lagrange_at(degree, r);
+        let (l0, l1) = (w[0], w[1]);
+        w[0] = l1;
+        w[1] = l0 + l1;
+        Some(Self::weighted_sum(core::iter::once(&self).chain(msg), w.into_iter()))
+    }
 }
 
 impl<E: ChallengeField> From<E> for Hid<E> {
@@ -240,6 +287,13 @@ impl<E: ChallengeField> core::ops::Mul<E> for Hid<E> {
 impl<E: ChallengeField> Val<E> for Hid<E> {
     fn public_part(&self) -> E {
         self.c
+    }
+
+    fn weighted_sum<'a>(values: impl Iterator<Item = &'a Self> + Clone, weights: impl Iterator<Item = E>) -> Self
+    where
+        Self: 'a,
+    {
+        Self::weighted_parts(values.map(|v| (v.c, v.terms.as_slice())), weights)
     }
 }
 
@@ -1869,16 +1923,7 @@ impl<E: crate::intmul::MulField> Algebra<E> for Recorder<'_, E> {
     }
 
     fn reduce_round(&mut self, claim: Hid<E>, msg: &[Hid<E>], degree: usize, r: E) -> Option<Hid<E>> {
-        if msg.len() != degree || degree == 0 {
-            return None;
-        }
-        // `p(1) = claim - p(0)`, then `p(r) = sum_j L_j(r) p(node_j)`.
-        let w = lagrange_at(degree, r);
-        let mut acc = msg[0].clone() * w[0] + (claim + msg[0].clone()) * w[1];
-        for (m, &wj) in msg[1..].iter().zip(&w[2..]) {
-            acc = acc + m.clone() * wj;
-        }
-        Some(acc)
+        claim.reduce_round(msg, degree, r)
     }
 
     fn zero(&mut self, x: Hid<E>) -> bool {
@@ -1924,6 +1969,23 @@ mod tests {
 
     fn ext(rng: &mut XofRng) -> BinExt {
         BinExt(core::array::from_fn(|_| GF2_64(rng.next_u64())))
+    }
+
+    #[test]
+    fn weighted_claims_match_every_slot_of_the_pairwise_sum() {
+        let mut rng = XofRng::from_seed([0x54; 32]);
+        let disjoint: Vec<_> = (0..257).rev().map(|i| Hid::padded(ext(&mut rng), i * 17)).collect();
+        let repeated: Vec<_> = (0..257)
+            .map(|i| Hid::padded(ext(&mut rng), i % 13) + Hid::slot(19) * ext(&mut rng))
+            .collect();
+        let cancel = vec![repeated[0].clone(), repeated[1].clone(), repeated[0].clone(), repeated[1].clone()];
+        for values in [vec![], vec![Hid::from(ext(&mut rng))], disjoint, repeated, cancel] {
+            for gamma in [BinExt::ZERO, BinExt::ONE, ext(&mut rng)] {
+                let weights = core::iter::successors(Some(BinExt::ONE), |p| Some(*p * gamma));
+                let expected = values.iter().zip(weights.clone()).fold(Hid::from(BinExt::ZERO), |s, (v, w)| s + v.clone() * w);
+                assert_eq!(Hid::weighted_sum(values.iter(), weights), expected);
+            }
+        }
     }
 
     #[test]
