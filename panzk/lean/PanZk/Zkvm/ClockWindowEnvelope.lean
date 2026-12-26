@@ -1,5 +1,6 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
 import Dsig.Tactics.StdAxioms
+import Dsig.Tooth
 
 /-!
 # Forced entries sealed to a window of L1's clock
@@ -309,6 +310,23 @@ structure Checked (R : Reading Key Col Tape Head Share) (cols : Nat → Col) (ke
   seated : ∀ p ∈ keys, p.1 < R.seats
   admitted : ∀ p ∈ keys, R.admits (cols p.1) p.2
 
+/-- Count seats, not distinct (seat, key) pairs. A column can admit
+more than one key for a single seat. -/
+def checkKeys (R : Reading Key Col Tape Head Share) [∀ c k, Decidable (R.admits c k)]
+    (cols : Nat → Col) (keys : List (Nat × Key)) : Bool :=
+  decide (keys.length = R.threshold) && decide (keys.map Prod.fst).Nodup &&
+    keys.all fun p => decide (p.1 < R.seats) && decide (R.admits (cols p.1) p.2)
+
+theorem checkKeys_iff (R : Reading Key Col Tape Head Share) [∀ c k, Decidable (R.admits c k)]
+    (cols : Nat → Col) (keys : List (Nat × Key)) :
+    checkKeys R cols keys = true ↔ Checked R cols keys := by
+  simp only [checkKeys, Bool.and_eq_true, decide_eq_true_eq, List.all_eq_true]
+  constructor
+  · rintro ⟨⟨count, distinct⟩, ok⟩
+    exact ⟨distinct, count, fun p hp => (ok p hp).1, fun p hp => (ok p hp).2⟩
+  · intro h
+    exact ⟨⟨h.count, h.distinct⟩, fun p hp => ⟨h.seated p hp, h.admitted p hp⟩⟩
+
 /-- The tape that keys find in a header. -/
 def Reading.found (R : Reading Key Col Tape Head Share) (h : Head) (keys : List (Nat × Key)) : Tape :=
   R.through (keys.map fun p => (p.1, R.reads p.1 p.2 h))
@@ -367,6 +385,26 @@ theorem one_verdict [DecidableEq Head] (R : Reading Key Col Tape Head Share) (B 
     · rw [R.found_eq mb ca] at ma
       exact absurd mb ma
     · rw [ite_eq_right_of_eq_false _ _ (eq_false ma), ite_eq_right_of_eq_false _ _ (eq_false mb)]
+
+/-- A failed quorum check gives no verdict. A checked quorum can return
+a verdict of void for the envelope. -/
+def readChecked [DecidableEq Head] (R : Reading Key Col Tape Head Share)
+    [∀ c k, Decidable (R.admits c k)] (B : Body Tape Aad Sealed) (cols : Nat → Col)
+    (aad : Aad) (h : Head) (body : Sealed) (keys : List (Nat × Key)) : Option Verdict :=
+  if checkKeys R cols keys then some (verdict R B cols aad h body keys) else none
+
+theorem readChecked_unique [DecidableEq Head] (R : Reading Key Col Tape Head Share)
+    [∀ c k, Decidable (R.admits c k)] (B : Body Tape Aad Sealed) (cols : Nat → Col)
+    (aad : Aad) (h : Head) (body : Sealed) {a b : List (Nat × Key)} {v w : Verdict}
+    (left : readChecked R B cols aad h body a = some v)
+    (right : readChecked R B cols aad h body b = some w) : v = w := by
+  unfold readChecked at left right
+  split at left <;> try contradiction
+  split at right <;> try contradiction
+  cases left
+  cases right
+  exact one_verdict R B cols aad h body ((checkKeys_iff R cols a).mp (by assumption))
+    ((checkKeys_iff R cols b).mp (by assumption))
 
 /-- What a sender sealed is read, by every quorum. -/
 theorem sealed_is_read [DecidableEq Head] (R : Reading Key Col Tape Head Share) (B : Body Tape Aad Sealed)
@@ -528,6 +566,20 @@ def bodyA : (Int × Int) × Bound × Bytes := (plain (Int × Int) Bound).close (
 def readA (aad : Bound) (h : List Int) (keys : List (Nat × Int)) : Verdict :=
   verdict line (plain (Int × Int) Bound) cols3 aad h bodyA keys
 
+private def checkedA (h : List Int) (keys : List (Nat × Int)) : Option Verdict :=
+  letI : ∀ c k, Decidable (line.admits c k) := fun c k => inferInstanceAs (Decidable (k / 4 = c))
+  readChecked line (plain (Int × Int) Bound) cols3 entryA h bodyA keys
+
+/-- Two different keys admitted by seat zero still give one seat.
+Seat three is outside the roster even with its default column's key. -/
+#tooth tooth_quorum_or_void :
+    checkedA headA [(0, 40), (2, 123)] = some (.valid [1, 2, 3]) ∧
+    checkedA [21, 37, 54] [(0, 40), (1, 80)] = some .void ∧
+    checkedA headA [(0, 40), (0, 43)] = none ∧
+    checkedA headA [(0, 40), (3, 0)] = none ∧
+    checkedA headA [(0, 40), (1, 84)] = none ∧
+    checkedA headA [(0, 40)] = none := by decide +kernel
+
 /-- Every two seats read the envelope, with whichever of their columns' keys, in either order. -/
 theorem every_two_seats_read_it :
     readA entryA headA [(0, 40), (1, 83)] = .valid [1, 2, 3] ∧
@@ -572,6 +624,9 @@ theorem a_seat_gives_the_key_of_a_due_window_once :
   later_entry_is_of_a_later_window
   released_once
   one_verdict
+  checkKeys_iff
+  readChecked_unique
+  tooth_quorum_or_void
   sealed_is_read
   under_another_entry_void
   copied_entry_void
