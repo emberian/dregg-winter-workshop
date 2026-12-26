@@ -177,8 +177,9 @@ def typeset(work):
         if proc.returncode or (args[0] == "bibtex" and "Warning--" in proc.stdout):
             raise RuntimeError(proc.stdout[-4000:])
 
+    # Both illustrations are TikZ. Avoid loading an external EPS converter.
     tex = ["pdflatex", "-interaction=nonstopmode", "-halt-on-error",
-           "-no-shell-escape", "main.tex"]
+           "-no-shell-escape", "-jobname=main", r"\def\DoNotLoadEpstopdf{}\input{main.tex}"]
     run(*tex)
     if r"\bibdata" in (work / "main.aux").read_text():
         run("bibtex", "main")
