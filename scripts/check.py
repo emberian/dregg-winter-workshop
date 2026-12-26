@@ -1560,14 +1560,14 @@ def quote(line):
 def can_move(req):
     """What the second machine can answer. A desktop: a question of cargo's with a modest cap (a limit given out of caution is cut to half an hour
     there). A server of our own: every question on this repository but one for a GPU, and of the scripts those that only call cargo and Lake,
-    because another may read what is on hbox alone."""
+    because another may read what is on hbox alone, as may one that names a toolchain."""
     if req["repo"] or req["at"] or req["mem"] > THERE.get("mem", 16):
         return False
     if "here" not in THERE:
         return req["do"] in ("cargo", "test")
     if "vulkan" in " ".join([*req["args"], *req["crate"], req["cmd"]]).lower():
         return False
-    return req["do"] != "run" or not re.search(r"/tank|/home/|/srv/|~|\$[({H]|`|\b(sudo|ssh|git|curl)\b", req["cmd"]) \
+    return req["do"] != "run" or not re.search(r"/tank|/home/|/srv/|~|\$[({H]|`|\b(cargo|lake) \+|\b(sudo|ssh|git|curl)\b", req["cmd"]) \
         and all(re.match(r"(cd|cargo|lake|echo|set|grep|tail|head)\b", x.strip()) for x in re.split(r"&&|\|\||[;|\n]", req["cmd"]) if x.strip())
 
 
