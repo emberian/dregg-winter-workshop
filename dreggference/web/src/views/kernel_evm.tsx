@@ -7,6 +7,7 @@ import { accountKey, decodeAccount, mptLookup } from "../interchain_atomic";
 import { type EvmAccount, type KernelAct, evmCreate, evmStep, evmTerms, kernelAction, kernelCreate, kernelTerms, refundLimit } from "../lib/kernel_evm";
 import { type KernelContract, directory } from "../objects";
 import { Choice, Copy, Facts, Panel, type Fact } from "../ui";
+import { KernelDesk, KernelPreview } from "./optimize";
 import { Dispatch, Input, SaltFee } from "./dispatch";
 
 const key = (s: string) => <Copy text={s} what="hex value" />;
@@ -19,7 +20,7 @@ const Authorization = () => <>
   <Input name="signer_pubkey_hex" label="Signer public key" help="Leave blank for a one-time signature." />
   <Input name="auth_hex" label="Account authorization in hex" area />
 </>;
-function Kernel(p: { chain: Chain; contract: KernelContract }) {
+function Kernel(p: { chain: Chain; contract: KernelContract; floor: string | null | undefined }) {
   const c = () => p.contract, limit = () => refundLimit(c());
   const [act, select] = createSignal<KernelAct>("kernel_bounty_fund"), [local, setLocal] = createSignal(false);
   const titles = { kernel_bounty_fund: "funding", kernel_bounty_improve: "improvement", kernel_bounty_pay: "payment", kernel_bounty_refund: "refund" };
@@ -31,7 +32,9 @@ function Kernel(p: { chain: Chain; contract: KernelContract }) {
     else facts.push(["Finder", address(request.finder_hex)], ["Payout", request.to ? "Local account" : "Solana"]);
     return { request, facts };
   };
-  return <div class="columns">
+  return <>
+    <KernelDesk contract={p.contract} floor={p.floor} />
+    <div class="columns">
     <Panel title="Kernel actions">
       <Choice name="Kernel action" of={[["kernel_bounty_fund", "Fund"], ["kernel_bounty_pay", "Pay"], ["kernel_bounty_refund", "Refund"], ["kernel_bounty_improve", "Improve"]]}
         value={act()} set={a => { select(a); setLocal(false); }} />
@@ -75,7 +78,7 @@ function Kernel(p: { chain: Chain; contract: KernelContract }) {
       <For each={[["Circuit", c().slbc], ["Execution order", c().slrn]] as const}>{([name, data]) =>
         <Show when={data}><p>{name} ({size(data.length / 2)}) {key(data)}</p></Show>}</For>
     </Panel>
-  </div>;
+  </div></>;
 }
 
 function Create(p: { chain: Chain; evm: boolean }) {
@@ -186,7 +189,7 @@ function Step(p: { chain: Chain; account: EvmAccount }) {
   </div>;
 }
 
-export function KernelEvm(p: { chain: Chain; kind: string; address?: string }) {
+export function KernelEvm(p: { chain: Chain; kind: string; address?: string; floor?: string | null | undefined }) {
   const dir = directory(p.chain), evm = () => p.kind === "evm";
   const item = () => p.address ? dir.at(p.address) : undefined;
   const contract = () => { const t = item(); return t?.kind === "kernel" ? t.of : undefined; };
@@ -194,12 +197,13 @@ export function KernelEvm(p: { chain: Chain; kind: string; address?: string }) {
   return <>
     <Show when={!p.address}><nav class="crumbs"><a href="#/apps">Apps</a></nav>
       <h1>{evm() ? "Create EVM account" : "Create kernel bounty"}</h1></Show>
+    <Show when={!evm() && !p.address}><KernelPreview /></Show>
     <Show when={!evm()}><p class="note">Kernel actions require a direct node. The public front refuses them. Use external signatures in hex and keep private keys out of these fields. <a href="#/network/node">Check node</a></p></Show>
     <Switch>
       <Match when={evm() && dir.evm() === undefined}><p role="status">Reading EVM accounts…</p></Match>
       <Match when={evm() && dir.evm() === null}><p role="alert">EVM account data unavailable. <button type="button" onClick={() => void dir.refreshEvm()}>Retry</button></p></Match>
       <Match when={account()}>{a => <Step chain={p.chain} account={a()} />}</Match>
-      <Match when={contract()}>{c => <Kernel chain={p.chain} contract={c()} />}</Match>
+      <Match when={contract()}>{c => <Kernel chain={p.chain} contract={c()} floor={p.floor} />}</Match>
       <Match when={!p.address && !evm() && !p.chain.runs().contracts}><p role="status">Kernel bounties are inactive on this network.</p></Match>
       <Match when={!p.address}><Create chain={p.chain} evm={evm()} /></Match>
     </Switch>

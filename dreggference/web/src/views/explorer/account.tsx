@@ -25,7 +25,7 @@ export async function verifiedAccount(chain: Chain, key: string, anchor: string)
 }
 
 /** The page owns identity, evidence, related accounts and history. Only the action form depends on the family. */
-export function ObjectPage(p: { chain: Chain; session: Session; address: string; actions: (t: Thing, available?: () => string | undefined) => JSX.Element }) {
+export function ObjectPage(p: { chain: Chain; session: Session; address: string; actions: (t: Thing, available?: () => string | undefined, floor?: () => string | null | undefined) => JSX.Element }) {
   const { chain } = p, key = () => { try { return address32(p.address); } catch { return undefined; } };
   const [got, { refetch }] = createResource(() => chain.network() && key() ? { key: key()!, batches: chain.state()?.batches, anchor: chain.network()!.anchor } : undefined, async ({ key, anchor, batches }) => {
     return { ...await verifiedAccount(chain, key, anchor), anchor, batches };
@@ -64,7 +64,8 @@ export function ObjectPage(p: { chain: Chain; session: Session; address: string;
       {/* Replacing a snapshot of the same object must not discard an order being typed. */}
       <Show when={item()?.address} keyed>{_address => {
         const t = item()!;
-        if (t.kind !== "treasury") return <div class="object-actions">{p.actions(t)}</div>;
+        if (t.kind !== "treasury") return <div class="object-actions">{p.actions(t, undefined,
+          () => got.loading || latest()?.batches !== chain.state()?.batches ? undefined : a()?.rule?.floor)}</div>;
         return <div class="object-actions"><Show when={a()}>{verified =>
           <Show when={verified().rule?.key === t.of.key && verified().rule?.floor === t.of.floor.slice(0, 64)}
             fallback={<p class="banner" role="alert">The active key has changed. <a href="#/apps/treasury/open">Open the current descriptor</a>.</p>}>

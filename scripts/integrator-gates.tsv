@@ -866,6 +866,7 @@ web-wallet	tree:dreggference/web	node	-	scripts/order-quotes.test.mjs	light	-	-
 web-wallet	tree:dreggference/web	node	-	scripts/quoting-check.mjs	light	-	-
 web-wallet	tree:dreggference/web	node	-	scripts/q3-protocols.test.mjs	light	-	-
 web-wallet	tree:dreggference/web	node	-	scripts/naming.test.mjs	light	-	-
+web-wallet	tree:dreggference/web	node	-	scripts/proof-desk.test.mjs	light	-	-
 web-wallet	tree:dreggference/web	node	-	scripts/demo-checks.test.mjs	light	-	-
 census	bonsai-model	lib	-	algebraic_mpc:: four_russians_sumcheck:: tests::	light	-	-
 census	bonsai-model	lib	-	algebraic:: argmax:: attn_rns:: co_stapled_mpc:: fast_lm_head:: hadamard:: layer:: layer_rns:: model_full:: provision:: rms_certificate::	light	-	-

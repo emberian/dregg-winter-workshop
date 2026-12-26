@@ -6,10 +6,14 @@ import { hex, unhex } from "../../wallet-ext/src/wire";
 import type { Chain } from "../chain";
 import { base58, count, said, size, sol, units } from "../format";
 import type { Session } from "../session";
-import { AgentIntentHook, Badge, ByteFlipperVerifier, Copy, Facts, Field, Go, Outcome, Panel, TheoremChip, doing, good } from "../ui";
+import { AgentIntentHook, Badge, Copy, bad, Facts, Field, Go, Outcome, Panel, TheoremChip, doing, good } from "../ui";
+import type { KernelContract } from "../objects";
+import { activeKernel, buildSubmission, limbExample, measure, rewardPool } from "../lib/praod";
+import { scheduleSpecimen } from "../lib/byte_flipper";
+import { ProofLenses } from "./proof_inspector";
 import { Locked } from "./passkey";
 
-type Page = { chain: Chain; session: Session };
+type Page = { chain: Chain; session: Session; floor?: string | null | undefined };
 type Circuit = { circuit: string; cost: string };
 type Offer = Circuit & { name: string; certificate: string; local?: File };
 
@@ -371,10 +375,30 @@ function Fund(p: Page & { contract: Contract }) {
 
 function ContractView(p: Page & { contract: Contract }) {
   const c = () => p.contract, [input, setInput] = createSignal("");
-  const [inspect, setInspect] = createSignal(false);
   const cost = () => BigInt(c().cost);
   const saved = () => /^\d{1,40}$/.test(input().trim()) ? BigInt(input()) : undefined;
   return <>
+    <Panel title="PrAOD · Proof-Authenticated Optimizing DAO" side={<Badge kind="local">Circuit bounty</Badge>}>
+      <ProofLenses packet="zolean" verify={<KernelMath />} wire={<>
+        <Facts of={[["Address", <Copy text={c().address} what="contract address" />],
+          ["Check", "POST /improve/check · address, circuit, certificate"],
+          ["Certificate", "Ratchets · no finder field"]]} />
+        <p class="fine">Use a <a href="#/apps/kernel">Word64 kernel bounty</a> for sealed finder offers.</p>
+      </>}>
+        <div class="columns">
+          <Facts of={[
+            ["Fixed payment limit", sol(BigInt(c().unit) * BigInt(c().count))],
+            ["floorDigest · ledger pin", p.floor ? <Copy text={p.floor} what="verified floor commitment" /> : "Unconfirmed"],
+            ["Active cost", count(cost()) + " rows"],
+          ]} />
+          <Facts of={[
+            ["Pool remaining", sol(c().bounty)], ["Per row saved", sol(c().reward)],
+            ["Witness", "Direct from payment counts · required"],
+          ]} />
+        </div>
+        <p class="fine">This account accepts ordinary .zolean offers. A <a href="#/apps/kernel">kernel bounty</a> supports sealed finder claims.</p>
+      </ProofLenses>
+    </Panel>
     <div class="columns">
       <div class="stack">
         <Offers {...p} />
@@ -403,9 +427,7 @@ function ContractView(p: Page & { contract: Contract }) {
           <TheoremChip name="keeps_floor" path="panzk/lean/PanZk/ZkLean/ParetoBountyAccount.lean" />
           <TheoremChip name="surplus_stays" path="panzk/lean/PanZk/ZkLean/ParetoBountyAccount.lean" />
         </div>
-        <details class="settings" onToggle={e => { if (e.currentTarget.open) setInspect(true); }}><summary>Inspect sample certificate bytes</summary>
-          <p class="fine">This example compares bytes locally. Use Check certificate above to ask the node about a real offer.</p>
-          <Show when={inspect()}><ByteFlipperVerifier initialKind="zolean_ratchet" compact /></Show></details>
+
       </div>
     </details>
     <details class="chapter">
@@ -422,6 +444,18 @@ function ContractView(p: Page & { contract: Contract }) {
 function Verifiers(p: Page & { cell: Evolving }) {
   const [progs, { refetch }] = createResource(programs);
   return <>
+    <Panel title="Verifier upgrades">
+      <ProofLenses packet="zolean" verify={<Deferral />} wire={<Facts of={[
+        ["Address", <Copy text={p.cell.address} what="verifier account" />],
+        ["Check", "POST /verifier/check"],
+      ]} />}>
+        <Facts of={[
+          ["Verifier", <Copy text={p.cell.by.digest} what="active verifier digest" />],
+          ["State", p.cell.store], ["Pool remaining", sol(p.cell.bounty)],
+        ]} />
+        <Deferral />
+      </ProofLenses>
+    </Panel>
     <Show when={!p.cell.state}>
       <p class="note">This account has a committed state. The browser can check offers but needs an open state to install one. <a href="#/docs/replaceable-verifiers/who-may-replace-a-verifier">How to improve a committed account</a></p>
     </Show>
@@ -465,11 +499,172 @@ export function Optimize(p: Page & { at: string; embedded?: boolean }) {
       <Show when={p.at} keyed fallback={<a href="#/apps">View apps</a>}>
         {address => <Switch fallback={<p class="empty" role="status">No bounty account at this address. <a href="#/apps">View apps</a></p>}>
           <Match when={p.chain.state()?.contracts?.find(c => c.address === address)}>{c =>
-            <ContractView chain={p.chain} session={p.session} contract={c()} />}</Match>
+            <ContractView chain={p.chain} session={p.session} contract={c()} floor={p.floor} />}</Match>
           <Match when={p.chain.state()?.cells?.find(c => c.address === address)}>{c =>
             <Verifiers chain={p.chain} session={p.session} cell={c()} />}</Match>
         </Switch>}
       </Show>
     </Show>
   </>;
+}
+
+const theorem = (file: string, name: string) =>
+  <TheoremChip name={name} path={"panzk/lean/PanZk/ZkLean/" + file + ".lean"} />;
+
+function Deferral() {
+  return <details class="chapter">
+    <summary>AgileVerifier · 8-shard .zolean deferral</summary>
+    <p class="fine">Chain → tree escrow example. The state root stays put until the holder migrates.</p>
+    <Facts of={[
+      ["1–2 · Admits", "The tree respects the floor and exit"],
+      ["3–7 · Pareto", "Translate proofs both ways for fewer steps"],
+      ["8 · Migrates", "Carry the old state into the new layout"],
+    ]} />
+    <div class="theorem-chips">{theorem("AgileVerifierShards", "agileShards_pareto_true")}
+      {theorem("AgileVerifierShards", "agileShards_migrates_true")}</div>
+  </details>;
+}
+
+const vector = (m: ReturnType<typeof measure>) => {
+  const { mulRows, andRows, shiftedTerms, lookups } = m.cost;
+  return <code>({[mulRows, andRows, shiftedTerms, lookups].map(count).join(", ")})</code>;
+};
+
+function KernelMath() {
+  const run = (compact: boolean) => {
+    const { slbc, slrn } = limbExample(compact);
+    return measure(slbc, slrn, 6n);
+  };
+  const a = run(false), b = run(true);
+  return <>
+    <h3>SkewRatchetBounty · limb example</h3>
+    <Facts of={[
+      ["Six inputs", <>{vector(a)} → {vector(b)}</>],
+      ["SlabRun", a.steps + " → " + b.steps + " definitions"],
+      ["Prize", "min(pool, reward × weight saved)"],
+    ]} />
+    <div class="theorem-chips">{theorem("SkewRatchetBounty", "ransom_free_exit")}
+      {theorem("AutonomousBountyLoop", "finder_is_paid")}
+      {theorem("SealedBounty", "sealed_offer_is_paid")}</div>
+    <Deferral />
+  </>;
+}
+
+export function KernelPreview() {
+  const [rate, setRate] = createSignal("3"), [pool, setPool] = createSignal("20");
+  const quote = createMemo(() => {
+    if (![rate(), pool()].every(v => /^\d{1,19}$/.test(v))) return;
+    const cost = (compact: boolean) => {
+      const x = limbExample(compact);
+      return BigInt(measure(x.slbc, x.slrn, 6n).cost.andRows) * 4n;
+    };
+    return rewardPool(BigInt(rate()), BigInt(pool()), cost(false), cost(true));
+  });
+  return <Panel title="PrAOD · Proof-Authenticated Optimizing DAO" side={<Badge kind="local">Example</Badge>}>
+    <ProofLenses packet="schedule" verify={<KernelMath />} wire={<Deferral />}>
+      <p class="fine">Six input words · 6 → 3 AND rows · weight 4 per row. Try the capped reward in lamports.</p>
+      <div class="pair">
+        <Field name="Reward per unit saved" value={rate()} set={setRate} numeric />
+        <Field name="Pool" value={pool()} set={setPool} numeric />
+      </div>
+      <Show when={quote()} fallback={<p role="status">Enter up to 19 digits per amount.</p>}>
+        {q => <p class="quote" role="status">{count(q().delta)} saved · {count(q().prize)} paid · {count(q().remaining)} left</p>}
+      </Show>
+    </ProofLenses>
+  </Panel>;
+}
+
+function Finder(p: { contract: KernelContract }) {
+  const [finder, setFinder] = createSignal("");
+  const [result, setResult] = createSignal<ReturnType<typeof buildSubmission>>();
+  const [files, choose] = createSignal<File[]>([]);
+  const scope = () => JSON.stringify([p.contract, finder()]);
+  let revision = 0;
+  const clear = () => { revision++; setResult(); build.clear(); };
+  const build = doing(async () => {
+    const id = revision, current = scope(), key = finder().trim(), input = files();
+    const read = async (ext: string) => {
+      const matches = input.filter(f => f.name.endsWith(ext));
+      if (matches.length !== 1 || !matches[0]!.size || matches[0]!.size > 16 << 20)
+        throw new Error("Select one nonempty " + ext + " file up to 16 MiB.");
+      return new Uint8Array(await matches[0]!.arrayBuffer());
+    };
+    const [code, order, passes] = await Promise.all([read(".slbc"), read(".slrn"), read(".passes")]);
+    if (id !== revision || current !== scope()) throw new Error("The offer changed. Build it again.");
+    setResult(buildSubmission(p.contract, key, code, order, passes));
+  });
+  const download = () => {
+    const r = result();
+    if (!r) return;
+    const a = document.createElement("a");
+    a.href = URL.createObjectURL(new Blob([r.payload]));
+    a.download = "private-bounty-input.bin";
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+  };
+  return <details class="chapter"><summary>Build a finder-bound offer</summary>
+    <div class="proof-offer">
+      <Field name="Finder public key (32 bytes, hex)" value={finder()} set={v => { clear(); setFinder(v); }} />
+      <Show when={/^[0-9a-f]{64}$/i.test(finder().trim()) && !/^0+$/.test(finder().trim())}>
+        <p class="fine">Search this network and submit qualifying improvements under a single-use committee ticket.</p>
+        <pre>{`solana-squared hunt-bounties --network net/network.toml --finder ${finder().trim()}`}</pre>
+      </Show>
+      <label class="field"><span>Local candidate · .slbc + .slrn + .passes</span>
+        <input type="file" multiple accept=".slbc,.slrn,.passes" disabled={build.state().is === "busy"}
+          onChange={e => { clear(); choose(Array.from(e.currentTarget.files ?? [])); }} />
+      </label>
+      <Go of={build} name="Build private payload" busy="Reading…" disabled={!finder().trim() || !files().length} />
+      <Show when={result()}>{r => <>
+        <Facts of={[
+          ["Finder", <Copy text={base58(finder().trim())} what="finder address" />],
+          ["Cost vector", <>{vector(r().before)} → {vector(r().after)}</>],
+          ["Weighted saving", count(r().delta)], ["Prize if accepted", sol(r().prize)],
+          ["Pool after", sol(r().remaining)], ["SLPASS01", count(r().count) + " passes · replay pending"],
+        ]} />
+        <p class="before">Unsealed. Keep this file private. Another finder can rebind visible passes. A ticket sealer must hide them until batch lock.</p>
+        <button type="button" onClick={download}>Save private sealer input · {size(r().payload.length)}</button>
+      </>}</Show>
+    </div>
+  </details>;
+}
+
+// Kernel accounts have SLBC/SLRN pairs. Ordinary VaultFloor offers
+// use CircuitDesc and .zolean instead, and cannot bind a finder.
+export function KernelDesk(p: { contract: KernelContract; floor?: string | null | undefined }) {
+  const status = createMemo(() => {
+    try {
+      const m = activeKernel(p.contract);
+      return { ...m, source: scheduleSpecimen(unhex(p.contract.slbc), unhex(p.contract.slrn), BigInt(p.contract.given)) };
+    } catch (e) { return { error: said(e) }; }
+  });
+  const active = () => good(status());
+  const mismatch = () => p.floor !== undefined && p.floor !== active()?.floorDigest.slice(0, 64);
+  return <Panel title="PrAOD · Proof-Authenticated Optimizing DAO" side={<Badge kind="local">Word64</Badge>}>
+    <ProofLenses packet="schedule" source={active()?.source} verify={<KernelMath />} wire={
+      <Facts of={[
+        ["Account", <Copy text={p.contract.address} what="kernel account" />],
+        ["ZoleanSupercompilerBounty", "SSQPLD01 · variant 2"],
+        ["SLPASS01", "Finder + old and new BLAKE3 digests + passes"],
+        ["Sealed path", "hunt-bounties · single-use ticket"],
+      ]} />}>
+      <Show when={active()} fallback={<p class="fine" role="status">Local preflight unavailable · {bad(status())}</p>}>{m => <>
+        <div class="columns">
+          <Facts of={[
+            ["Fixed floorDigest", <Copy text={m().floorDigest} what="kernel floor digest" head={10} tail={8} />],
+            ["Ledger pin", p.floor === undefined ? "Unconfirmed" : mismatch() ? "Floor mismatch" : "Matches verified opening"],
+            ["FloorLive", "Required · no separate attestation in /state"],
+            ["SlabRun · runOkFast", count(m().steps) + " definitions · all " + count(m().words) + " words reached", "good"],
+          ]} />
+          <Facts of={[
+            ["Cost vector", vector(m())], ["Weighted cost", count(m().weight)],
+            ["Pool remaining", sol(p.contract.bounty)], ["Reward per unit saved", sol(p.contract.reward)],
+          ]} />
+        </div>
+        <p class="fine">mulRows · andRows · shiftedTerms · lookups. Weight must fall. The holder computes the witness from the given words.</p>
+        <Show when={!mismatch()} fallback={<p class="banner" role="alert">The verified floor differs from these terms.</p>}>
+          <Show when={JSON.stringify(p.contract)} keyed>{_key => <Finder contract={p.contract} />}</Show>
+        </Show>
+      </>}</Show>
+    </ProofLenses>
+  </Panel>;
 }

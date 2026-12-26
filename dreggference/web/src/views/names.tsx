@@ -5,6 +5,8 @@ import type { Letter } from "../../wallet-ext/src/ledger";
 import type { Chain } from "../chain";
 import { base58, count, said, size } from "../format";
 import { directory, objectHref } from "../objects";
+import { registrations } from "../lib/naming_status";
+import { ProofLenses } from "./proof_inspector";
 import { ShadowError } from "../lib/naming_client";
 import type { Exchange, ExchangeResult, Start } from "../lib/naming_v2";
 import type { Lookup } from "../lib/naming_book";
@@ -287,6 +289,7 @@ function LivingExchange(p: { session: Session; mode: Mode; text: string; clearSe
       <button type="button" onClick={download}>Download {step() === "sealed" ? "sealed record" : step() === "blind" ? "blind request for the test committee" : "vPIR query for the test mirror"}</button>
     </Show>
     <Show when={step() === "blind"}><p class="fine">The blind request includes a signature from your single-use ticket. Use it only with your test committee. Keep this tab open until its replies arrive.</p></Show>
+    <Show when={step() === "query"}><p class="fine">One reply for gap, header and blob. A failed probe retires this query.</p></Show>
     <Show when={step() === "absent"}><p>No matching record in this snapshot.</p></Show>
     <Show when={opened()} keyed>{r => <>
       <p>{r.pinned ? "Checked against the pinned snapshot." : "The record opened. Its owner and freshness have no ledger confirmation."}</p>
@@ -349,6 +352,7 @@ function NameDirectory(p: { chain: Chain; session: Session; initial: string }) {
         </div>}</Show>
       </Panel>
       <div class="stack">
+        <DirectoryProofs chain={p.chain} />
         <Show when={session.view()?.letters.length}><Panel title="Payments to your names">
           <ul class="rows"><For each={session.view()?.letters}>{letter => <Waits session={session} of={letter} />}</For></ul>
         </Panel></Show>
@@ -356,4 +360,52 @@ function NameDirectory(p: { chain: Chain; session: Session; initial: string }) {
         <Show when={session.me()}><Panel title="People you saved" note="Your private names stay encrypted in this browser. Only public handles appear here."><People session={session} pick={pick} pay="Look up" /></Panel></Show>
       </div>
     </div>;
+}
+
+/** An upload ID is a local filter. A name or a private ticket never enters
+ * the request. chain.batch checks the certificate and published data. */
+export function DirectoryProofs(p: { chain: Chain }) {
+  const [seq, setSeq] = createSignal(""), [id, setId] = createSignal("");
+  const [checked, setChecked] = createSignal<{ seq: number; url: string; anchor: string | undefined; receipts: ReturnType<typeof registrations> }>();
+  const result = () => {
+    const c = checked();
+    return c && c.url === p.chain.url() && c.anchor === p.chain.network()?.anchor ? c : undefined;
+  };
+  const query = doing(async () => {
+    const input = seq(), n = input.trim() || p.chain.state()?.batches || "";
+    if (!/^[1-9]\d*$/.test(n) || !Number.isSafeInteger(Number(n))) throw new Error("Choose a positive batch number.");
+    const url = p.chain.url(), anchor = p.chain.network()?.anchor;
+    setChecked();
+    const batch = await p.chain.batch(Number(n));
+    if (input !== seq()) return;
+    if (url !== p.chain.url() || anchor !== p.chain.network()?.anchor) throw new Error("Network changed. Check the batch again.");
+    setChecked({ seq: batch.seq, url, anchor, receipts: registrations(batch.raw.data_hex) });
+  });
+  const filtered = () => result()?.receipts.filter(r => !id().trim() || r.id === id().trim().toLowerCase());
+  return <Panel title="Oblivious naming v2">
+    <ProofLenses packet="vpir" verify={<p class="fine">Each secret sketch checks four field projections before decryption. Any failure consumes all three sketches.</p>}
+      wire={<Facts of={[["Snapshot", "DRGACT04"], ["Blind request", "DRGBLD03 · ticket signature"], ["Reply order", "Gap → header → blob"]]} />}>
+      <Facts of={[
+        ["Committee", "Rank-3 TOPRF · bounded proof of knowledge"],
+        ["Private lookup", "3-table vPIR · 4 secret probes each"],
+        ["Silent pre-onboarding", "Mode E · one claim per authenticated slot"],
+      ]} />
+      <details class="chapter"><summary>L1 forced inbox · registration status</summary>
+        <p class="fine">Manifest first, then up to 64 parts in any order within 512 slots. The final part runs before batch actions.</p>
+        <div class="form">
+          <Field name="Batch number" value={seq()} set={v => { setSeq(v); setChecked(); query.clear(); }}
+            placeholder={p.chain.state()?.batches ?? "Latest"} numeric />
+          <Field name="Upload ID (optional, local only)" value={id()} set={setId} />
+          <Go of={query} name="Check batch" busy="Checking…" quiet
+            disabled={!!id().trim() && !/^[a-f0-9]{64}$/i.test(id().trim())} />
+          <Show when={result()}>{r => <>
+            <a href={"#/network/batch/" + r().seq}>Checked batch {r().seq}</a>
+            <For each={filtered()} fallback={<p role="status">No matching outcome in this batch.</p>}>
+              {item => <div class="lens-head"><Copy text={item.id} what="upload ID" /><strong>{item.status}</strong></div>}
+            </For>
+          </>}</Show>
+        </div>
+      </details>
+    </ProofLenses>
+  </Panel>;
 }

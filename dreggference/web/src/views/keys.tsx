@@ -3,7 +3,9 @@
 // One key opens the wallet on every network of this site, so nothing takes it out of the browser but the panel below.
 import { For, Show, createResource, createSignal } from "solid-js";
 import type { Chain } from "../chain";
-import { recoveryStatement } from "../lib/venue";
+import { unhex } from "../../wallet-ext/src/wire";
+import { guardianSpecimen, pqtr16 } from "../lib/byte_flipper";
+import { ProofLenses } from "./proof_inspector";
 import { sol, some } from "../format";
 import type { Session } from "../session";
 import { Copy, CopyButton, Sheet, Facts, Field, Go, Panel, doing } from "../ui";
@@ -104,17 +106,33 @@ export function Keys(p: { chain: Chain; session: Session }) {
   </div>;
 }
 
-function GuardianReview() {
-  const [raw, setRaw] = createSignal(""), [statement, show] = createSignal<ReturnType<typeof recoveryStatement>>();
-  const inspect = doing(async () => { show(recoveryStatement(raw().trim())); });
-  return <details><summary>Inspect an anonymous guardian request</summary>
-    <p class="fine">Paste only the public WalletAuthority statement. Keep guardian keys, openings and recovery codes private. This local check reads the fields and rejects duplicate nullifiers. It cannot verify the proof or authorize recovery.</p>
-    <Field name="Public statement (hex)" area value={raw()} set={v => { show(undefined); inspect.clear(); setRaw(v); }} />
-    <Go of={inspect} name="Read statement" quiet disabled={!raw().trim()} />
-    <Show when={statement()}>{s => <Facts of={[
-      ["Charter", <Copy text={s().charterDigest} what="charter digest" />],
-      ["Guardian policy", <Copy text={s().guardianPolicyRoot} what="policy root" />],
-      ["Recovery attempt", String(s().attempt)], ["Distinct nullifiers", s().nullifiers.length],
-    ]} />}</Show>
-  </details>;
+export function GuardianReview() {
+  const [raw, setRaw] = createSignal("");
+  const [statement, show] = createSignal<{ fields: ReturnType<typeof pqtr16>; source: ReturnType<typeof guardianSpecimen> }>();
+  const inspect = doing(async () => {
+    const value = raw().trim().toLowerCase();
+    if (value.length !== 240) throw new Error("PQTR16 public word width != 15. Enter 120 bytes in hex.");
+    const bytes = unhex(value);
+    show({ fields: pqtr16(bytes), source: guardianSpecimen(bytes) });
+  });
+  return <Panel title="Anonymous guardian recovery" side={<code>PQTR16</code>}>
+    <ProofLenses packet="pqtr16" source={statement()?.source} verify={
+      <Facts of={[["Words 0–6", "Guardian policy root"], ["Words 7–13", "Charter digest"], ["Word 14", "Recovery lane"]]} />
+    } wire={<Facts of={[
+      ["Wire", "SLP1 proof only"], ["Guardian identities", "0"], ["Guardian nullifiers", "0"],
+      ["Replay controls", "Single open claim, timelock and seat counters"],
+    ]} />}>
+      <Facts of={[["Public inputs", "15 words reconstructed locally"], ["On wire", "0 guardian identities · 0 per-guardian nullifiers"]]} />
+      <details class="chapter"><summary>Inspect an anonymous guardian request</summary>
+        <p class="fine">Paste only the reconstructed public words. Keep recovery codes and guardian keys private. This check cannot authorize recovery.</p>
+        <Field name="15 public words (little-endian hex)" area value={raw()} set={v => { show(undefined); inspect.clear(); setRaw(v); }} />
+        <Go of={inspect} name="Read statement" quiet disabled={!raw().trim()} />
+        <Show when={statement()}>{s => <Facts of={[
+          ["Guardian policy", <Copy text={s().fields.guardianPolicyRoot} what="policy root" />],
+          ["Charter", <Copy text={s().fields.charterDigest} what="charter digest" />],
+          ["Lane", String(s().fields.lane)],
+        ]} />}</Show>
+      </details>
+    </ProofLenses>
+  </Panel>;
 }

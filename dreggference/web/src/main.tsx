@@ -146,10 +146,10 @@ function AppLinks(p: { chain: Chain }) {
   </>;
 }
 
-function Actions(p: Context & { item: Thing; at: string; available?: (() => string | undefined) | undefined }) {
+function Actions(p: Context & { item: Thing; at: string; floor?: string | null | undefined; available?: (() => string | undefined) | undefined }) {
   const { chain, session, item } = p;
   switch (item.kind) {
-    case "kernel": case "evm": return <KernelEvm chain={chain} kind={item.kind} address={item.address} />;
+    case "kernel": case "evm": return <KernelEvm chain={chain} floor={p.floor} kind={item.kind} address={item.address} />;
     case "dark-ladder": case "scoring-dealer": case "polytope-margin":
       return <Clearing chain={chain} kind={item.kind} address={item.address} />;
     case "treasury": return <ObjectActions chain={chain} kind={item.kind} target={{ address: item.address, descriptor: item.of.descriptor, get available() { return p.available?.(); } }} />;
@@ -159,7 +159,7 @@ function Actions(p: Context & { item: Thing; at: string; available?: (() => stri
       return <>
         <nav class="actions"><a href={"#/apps/" + item.kind + "/new"}>{item.kind === "agent" ? "Create an agent" : item.kind === "identity" ? "Create a replaceable verifier" : "Create a circuit bounty"}</a></nav>
         <Show when={item.kind === "contract"}><ObjectActions chain={chain} kind="contract" target={{ address: item.address, available: principal() }} /></Show>
-        {item.kind === "agent" ? <Agents chain={chain} session={session} at={item.address} embedded /> : <Optimize chain={chain} session={session} at={item.address} embedded />}
+        {item.kind === "agent" ? <Agents chain={chain} session={session} at={item.address} embedded /> : <Optimize chain={chain} floor={p.floor} session={session} at={item.address} embedded />}
       </>;
     }
     case "directory": return <nav class="actions"><Show when={chain.runs().names}><a href="#/apps/names">Look up or take a name</a></Show><Show when={chain.runs().studio}><a href="#/apps/studio">Browse or mint pieces</a></Show></nav>;
@@ -309,7 +309,7 @@ function App() {
                 <a href={"#/network/account/" + id}>Look up the account</a>
               </Show></>
           }>
-            <ObjectPage chain={chain} session={session} address={id} actions={(t, available) => <Actions available={available} chain={chain} session={session} item={t} at={route().child} />} />
+            <ObjectPage chain={chain} session={session} address={id} actions={(t, available, floor) => <Actions floor={floor?.()} available={available} chain={chain} session={session} item={t} at={route().child} />} />
           </Show>
         }</Match>
         <Match when={catalog() && (!at() || registered() && !address())}>
