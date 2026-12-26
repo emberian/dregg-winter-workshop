@@ -253,14 +253,12 @@ impl Scenario {
         for at in often(r, 12) {
             steps.push((at, Step::Envelope(user(r))));
         }
-        if family == Family::Committee {
-            let r = &mut of("private orders");
-            let mut at = often(r, 16);
-            at.sort_unstable();
-            // One and then the other side, so that most of them meet somebody.
-            for (n, at) in at.into_iter().enumerate() {
-                steps.push((at, Step::Order { user: n as u64, sell: (n % 2 == 1) != r.percent(10) }));
-            }
+        let r = &mut of("private orders");
+        let mut at = often(r, 16);
+        at.sort_unstable();
+        // One and then the other side, so that most of them meet somebody.
+        for (n, at) in at.into_iter().enumerate() {
+            steps.push((at, Step::Order { user: n as u64, sell: (n % 2 == 1) != r.percent(10) }));
         }
         let r = &mut of("deposits");
         for at in often(r, 12) {

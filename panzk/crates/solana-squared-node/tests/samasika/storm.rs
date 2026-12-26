@@ -8,6 +8,12 @@ use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
 use super::scenario::{self, Came, Family, Kind, MOST, Receipts, Scenario, Sealed, Step, Told, UNIT, Way, World};
+use panzk_zkvm::solana_squared::flow_curve::FlowSide;
+use panzk_zkvm::solana_squared::shielded_amm::{Owned, note_asset};
+use solana_squared_node::book::intent_of;
+use solana_squared_node::note_history::Told as History;
+
+use super::trader::{Trader, usd};
 use super::*;
 
 /// The slots of the producers that go by without a winner less than once in 2^40 times, when all the stake is there: one is won with a chance of 1 in 40, and (39/40)^1096 is less than that.
@@ -134,7 +140,29 @@ impl Made {
     }
 }
 
+/// People with private notes, how often one looks at what became of its order, and for how many of the ledger's slots an order is good.
+const PEOPLE: usize = 4;
+const LOOKS: u64 = 500;
+const LASTS: u64 = 3_000;
+
+/// An order of the flow curve from private notes, which is in no batch but by a sum of two or more.
+struct Offer {
+    who: usize,
+    sell: bool,
+    intent: [u8; 32],
+    note: Owned,
+    nullifiers: [[u8; 32]; 2],
+    asked: Asked,
+    at: u64,
+    over: bool,
+}
+
 struct Storm {
+    /// Whether the scenario has private orders.
+    trades: bool,
+    people: Vec<(Trader, Option<Asked>)>,
+    wants: Vec<(usize, bool)>,
+    offers: Vec<Offer>,
     s: Sim,
     sender: SlotSender,
     paid: Vec<Payment>,
@@ -225,6 +253,100 @@ impl Storm {
         let asked = self.ask(to, RpcRequest::SubmitAction { action });
         self.blind.push(Blind { number, fees, asked });
         self.count("sealed orders");
+    }
+
+    // --- Private orders ---
+
+    /// Everybody looks at the ledger as a wallet does, at the producer that has the most batches: which notes are theirs, and what is spent and what waits.
+    fn looks(&mut self) {
+        let Some(best) = self.best().filter(|_| self.trades && self.s.now % LOOKS == 0) else { return };
+        if self.node(best).head().is_none_or(|h| h.seq == 0) {
+            return;
+        }
+        let operator = PeerId::Producer(0);
+        for i in 0..PEOPLE {
+            let none = self.people[i].1.is_none_or(|a| !self.waits(&a) && !matches!(self.s.replies.get(&a.id), Some(Ok(_))));
+            if none && self.s.nodes[&operator].as_ref().is_some_and(|n| n.head().is_some_and(|h| h.seq > 0)) {
+                let to = self.people[i].0.address();
+                self.people[i].1 = Some(self.ask(operator, RpcRequest::SubmitAction { action: MempoolAction::ShieldedFaucet { payment_address_hex: hex::encode(to.0) } }));
+            }
+        }
+        let (a, b) = (self.ask(best, RpcRequest::GetNoteHistory { had: [0; 3] }), self.ask(best, RpcRequest::GetDeskState));
+        // A node that is behind L1 answers later.
+        let (Some(Ok(notes)), Some(Ok(desk))) = (self.s.replies.remove(&a.id), self.s.replies.remove(&b.id)) else { return };
+        let t: History = serde_json::from_value(notes).unwrap();
+        let node = self.s.nodes[&best].as_ref().unwrap();
+        self.people.iter_mut().for_each(|p| p.0.look(node, &t.records));
+        let texts = |v: &Value| v.as_array().into_iter().flatten().filter_map(|x| x.as_str().map(str::to_string)).collect::<BTreeSet<_>>();
+        let spent = texts(&desk["of"]["spent"]);
+        let window: BTreeMap<String, bool> = desk["window"].as_array().into_iter().flatten().map(|w| (w["intent"].as_str().unwrap_or_default().to_string(), w["shut"].is_string())).collect();
+        for i in 0..self.offers.len() {
+            let o = &self.offers[i];
+            if o.over {
+                continue;
+            }
+            let end = if o.nullifiers.iter().any(|n| spent.contains(&hex::encode(n))) {
+                "private orders paid"
+            } else if window.get(&hex::encode(o.intent)) == Some(&true) {
+                "private orders opened and in no batch"
+            } else {
+                match self.s.replies.get(&o.asked.id) {
+                    Some(Err(e)) if e.contains("in a sum that was opened") => "private orders opened and in no batch",
+                    Some(Err(e)) if e.starts_with(solana_squared_node::core::MAY_HAVE_RUN) => "private orders of which nobody knows",
+                    Some(Err(e)) => {
+                        println!("{:>7} an order is refused: {e}", self.s.now);
+                        "private orders refused"
+                    }
+                    None if !self.waits(&o.asked) => "private orders of which nobody knows",
+                    _ => continue,
+                }
+            };
+            let (who, used) = (o.who, o.note.note.commitment());
+            self.offers[i].over = true;
+            if end == "private orders paid" {
+                self.people[who].0.notes.retain(|n| n.note.commitment() != used);
+            }
+            self.count(end);
+        }
+        for (who, sell) in std::mem::take(&mut self.wants) {
+            if self.offers.iter().any(|o| o.who == who && !o.over) {
+                self.count("private orders not made: one is out");
+                continue;
+            }
+            let (side, gives, amount, tick) = if sell { (FlowSide::Sell, usd(self.node(best)), 200_000_000, 50) } else { (FlowSide::Buy, NATIVE, SOL, 80) };
+            let note = self.people[who].0.notes.iter().filter(|o| o.note.asset_id == note_asset(gives) && o.note.amount >= amount).max_by_key(|o| o.note.amount).copied();
+            let Some((note, to)) = note.zip(self.someone()) else {
+                self.wants.push((who, sell));
+                continue;
+            };
+            let (action, _, nullifiers) = self.people[who].0.offer_of(self.s.nodes[&best].as_ref().unwrap(), side, &note, amount, tick, LASTS);
+            let intent = intent_of(&action).unwrap();
+            let asked = self.ask(to, RpcRequest::SubmitAction { action });
+            self.offers.push(Offer { who, sell, intent, note, nullifiers, asked, at: self.s.now, over: false });
+            self.count("private orders");
+        }
+    }
+
+    /// Whether a buyer and a seller wait.
+    fn could_meet(&self) -> bool {
+        [true, false].iter().all(|side| self.offers.iter().any(|o| !o.over && o.sell == *side))
+    }
+
+    /// What is left of the private orders in the calm. For many producers the seal of a batch's inputs and their opening share one round, and what is opened for a block that nobody locks is lost: this
+    /// says how often, and holds the network to nothing.
+    fn meets(&mut self) {
+        let begun = self.s.now;
+        while self.could_meet() && self.s.now < begun + 120_000 {
+            self.s.run(TICK);
+            self.watch();
+        }
+        if self.could_meet() {
+            for o in self.offers.iter().filter(|o| !o.over) {
+                println!("  an order {} of {} ms waits beside another: {:?}", if o.sell { "to sell" } else { "to buy" }, o.at, self.s.replies.get(&o.asked.id));
+            }
+            self.count("storms that end with two orders that would meet");
+        }
+        *self.told.entry("private orders that wait alone").or_default() += self.offers.iter().filter(|o| !o.over).count() as u64 * u64::from(!self.could_meet());
     }
 
     /// Whether the vault is stopped for good by its window.
@@ -318,7 +440,7 @@ impl World for Storm {
         s.rng = of.seed.wrapping_mul(7_919).wrapping_add(3);
         s.weather.drift = Some(of.drift.iter().copied().collect());
         let v = s.l1.observe_vault().unwrap();
-        Storm { sender: SlotSender::new(&s.manifest).unwrap(), bonds: v.staked + v.unbonding, s, paid: vec![], blind: vec![], given: BTreeMap::new(), told: Told::new(), receipts: Receipts::default(), calm: None }
+        Storm { trades: of.steps.iter().any(|t| matches!(t.1, Step::Order { .. })), people: (1..=PEOPLE as u8).map(|i| (Trader::new(i), None)).collect(), wants: vec![], offers: vec![], sender: SlotSender::new(&s.manifest).unwrap(), bonds: v.staked + v.unbonding, s, paid: vec![], blind: vec![], given: BTreeMap::new(), told: Told::new(), receipts: Receipts::default(), calm: None }
     }
 
     fn now(&self) -> u64 {
@@ -357,7 +479,8 @@ impl World for Storm {
             }
             Step::Net { delay, drop, double } => (self.s.delay, self.s.lost, self.s.twice) = (Some(*delay), *drop, *double),
             // The tests of these are the other network's: here nobody gives a ticket, and one round is one producer's try.
-            Step::Trade { .. } | Step::Envelope(_) | Step::Order { .. } | Step::Dies { .. } | Step::Gone(_) | Step::Rival(_) => {}
+            Step::Order { user, sell } => self.wants.push((*user as usize % PEOPLE, *sell)),
+            Step::Trade { .. } | Step::Envelope(_) | Step::Dies { .. } | Step::Gone(_) | Step::Rival(_) => {}
             Step::Wall { .. } | Step::Slow { .. } | Step::L1 { .. } | Step::Behind { .. } => {
                 self.s.weather.takes(step);
                 self.count("walls and L1");
@@ -367,6 +490,7 @@ impl World for Storm {
 
     fn watch(&mut self) {
         self.s.weather.now = self.s.now;
+        self.looks();
         self.receive();
     }
 
@@ -386,6 +510,7 @@ impl World for Storm {
         self.calm = Some(calm);
         self.rests("in the calm after the storm");
         *self.told.entry("ms to rest").or_default() += self.s.now - calm;
+        self.meets();
 
         // It goes on.
         let mut ran = false;
