@@ -1,4 +1,5 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
+import Dsig.Tooth
 import SolanaLift.LastProof.Sim
 
 /-!
@@ -147,6 +148,25 @@ def InputRead (E : Env) (I J : Bytes) (σ : VSt) : Step → Prop
   | .queries _ i cap at_ _ _ second => QueryReads E.p i cap at_ second I J (viewMem I σ) (viewMem J σ)
   | _ => True
 
+/-- Compare bytes only at the primitive's actual addresses. For queries the
+pool is variable length, so its read contract follows the verifier's tree walk. -/
+theorem InputRead.of_bytes {E : Env} {I J : Bytes} {σ : VSt} {st : Step}
+    (word : ∀ d a k, st = .word d a k → ∀ j : UInt64, j < 8 → I (adr a + j) = J (adr a + j))
+    (take : ∀ a n, st = .take a n → ∀ j, j < n → I (adr a + UInt64.ofNat j) = J (adr a + UInt64.ofNat j))
+    (canon : ∀ a n, st = .canon a n → ∀ x, a ≤ x → x < a + 24 * n → (x - a) % 24 = 0 →
+      ∀ i, i < 6 → ∀ j : UInt64, j < 4 → I (adr x + cOf i + j) = J (adr x + cOf i + j))
+    (end_ : st = .poolEnd → ∀ j : UInt64, j < 8 → I (adr accountData - 8 + j) = J (adr accountData - 8 + j))
+    (query : ∀ f i cap at_ final w second, st = .queries f i cap at_ final w second →
+      QueryReads E.p i cap at_ second I J (viewMem I σ) (viewMem J σ)) :
+    InputRead E I J σ st := by
+  cases st
+  case word d a k => exact get64_congr (word d a k rfl)
+  case take a n => exact bytesAt_congr (take a n rfl)
+  case canon a n => exact fun x hx lt align => eltAt_congr (canon a n rfl x hx lt align)
+  case poolEnd => exact get64_congr (end_ rfl)
+  case queries f i cap at_ final w second => exact query f i cap at_ final w second rfl
+  all_goals trivial
+
 theorem InputRead.eq {E : Env} {I J : Bytes} {σ : VSt} {st : Step} (h : InputRead E I J σ st) :
     Step.val1 E I st σ = Step.val1 E J st σ := by
   cases st
@@ -179,6 +199,17 @@ def SameReads (f : VSt → Step → VSt) (P : VSt → Step → Prop) : VSt → L
   | _, [] => True
   | σ, st :: l => P σ st ∧ SameReads f P (f σ st) l
 
+/-- At each position check the state obtained by executing the preceding steps.
+This permits repeated occurrences of one instruction with different live inputs. -/
+theorem SameReads.of_path {f : VSt → Step → VSt} {P : VSt → Step → Prop} {σ : VSt} {l : List Step}
+    (at_step : ∀ before st after, l = before ++ st :: after → P (before.foldl f σ) st) :
+    SameReads f P σ l := by
+  induction l generalizing σ with
+  | nil => trivial
+  | cons st l ih =>
+    exact ⟨at_step [] st l rfl, ih (σ := f σ st) (fun pre x post eq =>
+      at_step (st :: pre) x post (congrArg (List.cons st) eq))⟩
+
 theorem SameReads.eq {f g : VSt → Step → VSt} {P : VSt → Step → Prop}
     (e : ∀ σ st, P σ st → f σ st = g σ st) :
     ∀ {σ l}, SameReads f P σ l → List.foldl f σ l = List.foldl g σ l
@@ -190,6 +221,24 @@ theorem SameReads.eq {f g : VSt → Step → VSt} {P : VSt → Step → Prop}
 def BodyReads (E : Env) (I J : Bytes) (σ : VSt) : Step → Prop
   | .part _ body => SameReads (fun s st => Step.val1 E I st s) (InputRead E I J) σ body
   | st => InputRead E I J σ st
+
+/-- A separately assembled body runs primitive steps from its entry state. -/
+theorem BodyReads.part {E : Env} {I J : Bytes} {σ : VSt} {f : Nat} {body : List Step}
+    (reads : ∀ before st after, body = before ++ st :: after →
+      InputRead E I J (before.foldl (fun s x => Step.val1 E I x s) σ) st) :
+    BodyReads E I J σ (.part f body) :=
+  SameReads.of_path reads
+
+/-- Cover both direct instructions and separately assembled bodies. The state
+of a primitive inside a part is derived by running its preceding primitives. -/
+theorem BodyReads.of_steps {E : Env} {I J : Bytes} {σ : VSt} {st : Step}
+    (plain : st.isPart = false → InputRead E I J σ st)
+    (parts : ∀ f body, st = .part f body → ∀ before x after, body = before ++ x :: after →
+      InputRead E I J (before.foldl (fun s step => Step.val1 E I step s) σ) x) :
+    BodyReads E I J σ st := by
+  cases st
+  case part f body => exact BodyReads.part (parts f body rfl)
+  all_goals exact plain rfl
 
 theorem BodyReads.eq {E : Env} {I J : Bytes} {σ : VSt} {st : Step} (h : BodyReads E I J σ st) :
     Step.val E I st σ = Step.val E J st σ := by
@@ -204,11 +253,25 @@ theorem BodyReads.eq {E : Env} {I J : Bytes} {σ : VSt} {st : Step} (h : BodyRea
 def SliceReads (E : Env) (I J : Bytes) (σ : VSt) (l : List Step) : Prop :=
   SameReads (fun s st => Step.val E I st s) (BodyReads E I J) σ l
 
+/-- The live state for each body is the result of its own slice prefix. -/
+theorem SliceReads.of_path {E : Env} {I J : Bytes} {σ : VSt} {l : List Step}
+    (reads : ∀ before st after, l = before ++ st :: after → BodyReads E I J (runV E I before σ) st) :
+    SliceReads E I J σ l :=
+  SameReads.of_path reads
+
+/-- A changed word cannot be hidden in the body of a separately assembled function. -/
+#tooth changed_body_word : ∀ (E : Env) (I J : Bytes) (σ : VSt) (f d a k : Nat) (body tail : List Step),
+    get64 I (adr a) ≠ get64 J (adr a) →
+    ¬ SliceReads E I J σ (.part f (.word d a k :: body) :: tail) := by
+  intro E I J σ f d a k body tail different reads
+  exact different reads.1.1
+
 theorem SliceReads.eq {E : Env} {I J : Bytes} {σ : VSt} {l : List Step}
     (h : SliceReads E I J σ l) : runV E I l σ = runV E J l σ :=
   SameReads.eq (f := fun s st => Step.val E I st s) (g := fun s st => Step.val E J st s)
     (P := BodyReads E I J) (fun _ _ e => e.eq) h
 
-#assert_std_axioms SolanaLift.LastProof.QueryReads.values SolanaLift.LastProof.SliceReads.eq
+#assert_std_axioms QueryReads.values InputRead.of_bytes SameReads.of_path BodyReads.part BodyReads.of_steps SliceReads.of_path
+  changed_body_word SliceReads.eq
 
 end SolanaLift.LastProof
