@@ -133,7 +133,9 @@ mesh-market	dreggference-lease	bin:model-status	-	status_is_one_uncached_snapsho
 mesh-market	dreggference-wire	lib	-	a_route_is_the_same_as_text_and_as_entries entry_lists_are_framed_exactly	light	-	-
 mesh-finality	path:consensus	lib	-	bank:: delta:: ethereum:: footer:: paid:: votor::	light	-	-
 mesh-finality	path:consensus	test:relay	-	authenticated_post_expiry_absence checked_tip_serves cold_restart conflicting_histories strict_weight	light	-	-
-mesh-finality	path:consensus	bin:policy-history	-	tests:: tree::	light	-	-
+mesh-finality	path:consensus	bin:policy-history	-	tests:: tree::seal_is_lossless	light	-	-
+retention-tree	path:consensus	bin:policy-history	-	tree::retention_tree_agrees_and_refuses_invalid_captures	light	DWW_RETENTION_TREE=/tank/lanes/dww-integ-loop/src/consensus/.lake/build/bin/retention-tree	--ignored --exact --nocapture
+dispute58	hfhss-wire	test:dispute58_rounds	-	clipped_rounds_match_lean	light	DISPUTE58_ROUNDS=/tank/lanes/dww-integ-loop/src/dreggference/lean/.lake/build/bin/dispute58-rounds	--ignored --exact --nocapture
 mesh-finality	path:consensus	bin:receipt-retention	-	history::	light	-	-
 mesh-finality	path:consensus	bin:route-compare	-	stable_receiver_identity	light	-	-
 mesh-finality	path:consensus	bin:run10-headers	-	tests::	light	-	-
