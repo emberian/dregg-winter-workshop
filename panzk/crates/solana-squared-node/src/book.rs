@@ -4559,6 +4559,16 @@ impl Assembled {
         l1: &crate::l1::VaultClient<R>,
         certified: Option<&crate::l1::clean::Certified>,
     ) -> Result<crate::l1::clean::Frame, String> {
+        self.frame_of(l1, Some(certified))
+    }
+
+    /// The settlement of this batch that the members of a committee sign whose word the proof carries ([`crate::quorum_seat`]), with the successors that the batch's inputs name.
+    pub fn settlement_to_sign<R: crate::l1::L1Rpc>(&self, l1: &crate::l1::VaultClient<R>) -> Result<crate::l1::clean::Frame, String> {
+        self.frame_of(l1, None)
+    }
+
+    /// `by`: the certificate that is shown for the committee, if any; `None` where the members are to sign what comes back.
+    fn frame_of<R: crate::l1::L1Rpc>(&self, l1: &crate::l1::VaultClient<R>, by: Option<Option<&crate::l1::clean::Certified>>) -> Result<crate::l1::clean::Frame, String> {
         use crate::l1::clean::leaves;
         let h = &self.header;
         if h.instance != l1.vault_address {
@@ -4567,10 +4577,11 @@ impl Assembled {
         let public = PublicPart::from_bytes(&self.script.public)?;
         let post = *h.post_state.first_chunk::<32>().expect("state");
         let head = l1.head()?;
-        match certified {
-            None if public.rotation.is_some() => return Err("a batch that hands over needs the certificate of its committee".into()),
+        match by {
             None => {}
-            Some(c) => {
+            Some(None) if public.rotation.is_some() => return Err("a batch that hands over needs the certificate of its committee".into()),
+            Some(None) => {}
+            Some(Some(c)) => {
                 if *c.seal() != batch_seal(&h.instance, h.seq, &public.inputs())? || c.rotation() != public.rotation {
                     return Err("the certificate is of other inputs".into());
                 }
@@ -4588,7 +4599,11 @@ impl Assembled {
                 return Err(format!("entry {seq} differs from the posted inbox record"));
             }
         }
-        let f = l1.frame_at(&head, post, &leaves(&self.exits)?, h.inbox, certified)?;
+        let exits = leaves(&self.exits)?;
+        let f = match by {
+            Some(certified) => l1.frame_at(&head, post, &exits, h.inbox, certified)?,
+            None => l1.frame_to_sign(&head, post, &exits, h.inbox, public.rotation)?,
+        };
         if f.statement.pre_root != h.prev_state[..32] || f.statement.exits_sol_total != h.exits_total || f.batch != h.seq {
             return Err("batch does not follow the settled state".into());
         }

@@ -5,6 +5,7 @@
 //! * [`net`]: its HTTP and WebSocket; [`wire`]: the encodings; [`onion`]: wallets' requests through two relays; [`slots`]: orders sealed to a slot; [`health`]: readiness and metrics;
 //! * [`inclusion`]: what the members have the sequencer take in;
 //! * [`names`]: the directory of handles in the ledger; [`names_desk`]: looking one up without saying which;
+//! * [`quorum_seat`]: the one-time keys of a committee whose word a proof carries to the vault;
 //! * [`terms`]: the committees of a vault one after another, [`handover`]: the end of a member's epoch, [`durable`]: records that no stop loses;
 //! * [`l1`]: the vault on Solana, over JSON-RPC or in this process; [`l1_proof`]: its check of a proof, here; [`prove`]: provers outside the network, and [`till`]: what they are paid;
 //! * [`vault_program`]: the program that the vault runs on, Lean's where that is enough;
@@ -56,6 +57,7 @@ pub mod handover;
 pub mod health;
 pub mod holder;
 pub mod honest_cores;
+pub mod quorum_seat;
 pub mod inclusion;
 pub mod inputs;
 pub mod journey;

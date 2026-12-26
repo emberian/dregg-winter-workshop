@@ -1496,6 +1496,7 @@ pub(crate) fn generate_network(o: &KeygenOptions, rich: bool) -> Result<Generate
                 ed25519_pubkey_hex: hex::encode(addresses[i as usize]),
                 endpoint: url(ports.of(RoleKind::Committee, i)),
                 registration_hex: hex::encode(crate::wire::encode_registration(&registrations[i as usize])),
+                step_key_hex: String::new(),
             })
             .collect(),
         genesis_pool: None,
@@ -1590,6 +1591,17 @@ pub(crate) fn generate_network(o: &KeygenOptions, rich: bool) -> Result<Generate
         };
         manifest.bond_account_hex = hex::encode(programs.bonds(&vault, &mint).to_bytes());
         manifest.custody = Some(programs);
+        // The vault holds the committee as the key of several that the batch's program reads its word by.
+        let most = crate::quorum_seat::MOST_BATCHES;
+        if o.max_seqs.max(o.first_epoch.unwrap_or(0)) > most {
+            return Err(format!("an epoch of a custody network has at most {most} batches: its members sign each settlement with a one-time key of the epoch"));
+        }
+        for i in 0..n {
+            let name = format!("committee-{i}.step.key");
+            let mut keys = crate::quorum_seat::SeatKeys::create(&keys_dir.join(&name), &fresh(&name)?, &chain.instance())?;
+            manifest.members[i as usize].step_key_hex = hex::encode(dsig_solana_wire::claim_run::bytes(&keys.vk(0)));
+        }
+        manifest.qax_roster_root_hex = hex::encode(manifest.step_quorum()?.ok_or("a committee without keys")?.root());
     }
 
     // The seat after the first is behind one relay and the next behind the other: the first is the operator's own where producers are many. Two seats beside the operator there have to be.

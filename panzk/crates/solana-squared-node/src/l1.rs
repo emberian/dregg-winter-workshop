@@ -975,6 +975,7 @@ impl<R: L1Rpc> VaultClient<R> {
             Some(p) => Some(clean::Settings {
                 programs: p.clone(),
                 handoff: if manifest.producers.is_some() { Handoff::from_body(manifest.vault_address()?, &[0; vault::HANDOFF_BODY]) } else { manifest.handoff()? },
+                committee: manifest.roster_or_qax_root()?,
                 unbond: manifest.unbond_slots,
                 minimum: manifest.min_bond,
                 producers: manifest.producers.as_ref().map(|p| p.keys()).transpose()?.unwrap_or_default(),

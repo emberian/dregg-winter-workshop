@@ -417,10 +417,28 @@ impl Head {
     }
 }
 
+impl Head {
+    /// The settlement that this vault's committee signs, where a proof carries its word ([`crate::quorum_seat`]): it names the committee that the vault has, also past the force window, and hands over to
+    /// `rotation`. It settles by a proof whose program has read a quorum's signatures of these very words, so nothing is shown for it here.
+    #[allow(clippy::too_many_arguments)]
+    pub fn to_sign(&self, vault: Address, post: Address, exits: &[ExitLeaf], consumed_to: u64, consumed_chain: Address, next_slot: Option<u64>, rotation: Option<Rotation>) -> Result<Frame, String> {
+        if self.committee == [0; 32] || rotation.is_some_and(|r| self.epoch == u64::MAX || r.committee == [0; 32]) {
+            return Err("no committee, or an exhausted vault epoch".into());
+        }
+        let mut f = self.frame(vault, post, exits, consumed_to, consumed_chain, next_slot, None)?;
+        f.rotation = rotation;
+        f.statement.next_committee_or_enc_update = rotation.map_or([0; 32], |r| r.commitment());
+        f.statement.proved_committee_root = self.committee;
+        Ok(f)
+    }
+}
+
 #[derive(Clone, Debug)]
 pub(super) struct Settings {
     pub programs: Programs,
     pub handoff: Handoff,
+    /// The committee that the vault opened with, as its 32 bytes there: the roster of `handoff`, or a key of the same members ([`crate::quorum_seat`]).
+    pub committee: Address,
     pub unbond: u64,
     pub minimum: u64,
     pub producers: Vec<Address>,
@@ -664,6 +682,18 @@ impl<R: L1Rpc> VaultClient<R> {
     }
 
     pub(crate) fn frame_at(&self, h: &Head, post: Address, exits: &[ExitLeaf], to: u64, certified: Option<&Certified>) -> Result<Frame, String> {
+        let (chain, next) = self.prefix(h, to)?;
+        h.frame(self.vault_address, post, exits, to, chain, next, certified)
+    }
+
+    /// [`Head::to_sign`] over the inbox as L1 has it.
+    pub(crate) fn frame_to_sign(&self, h: &Head, post: Address, exits: &[ExitLeaf], to: u64, rotation: Option<Rotation>) -> Result<Frame, String> {
+        let (chain, next) = self.prefix(h, to)?;
+        h.to_sign(self.vault_address, post, exits, to, chain, next, rotation)
+    }
+
+    /// The inbox's chain at the entry before `to`, zero where the vault has taken that already, and the slot of the entry at `to`.
+    fn prefix(&self, h: &Head, to: u64) -> Result<(Address, Option<u64>), String> {
         if !(h.consumed..=h.total).contains(&to) {
             return Err("invalid settlement prefix".into());
         }
@@ -675,7 +705,7 @@ impl<R: L1Rpc> VaultClient<R> {
             self.inbox_record(to - 1)?.chain
         };
         let next = if to < h.total { Some(self.inbox_record(to)?.posted_slot) } else { None };
-        h.frame(self.vault_address, post, exits, to, chain, next, certified)
+        Ok((chain, next))
     }
 
     fn receipt(&self, at: Address, escape: bool, head: &Head) -> Result<Vec<u8>, String> {
@@ -1118,7 +1148,10 @@ impl<R: L1Rpc> VaultClient<R> {
             let mut handoff = settings.handoff;
             if self.stakers.is_none() {
                 handoff.epoch = h.epoch;
-                handoff.members_root = h.committee;
+                // Another key of the same members is the same roster to who goes by that.
+                if h.committee != settings.committee {
+                    handoff.members_root = h.committee;
+                }
             }
             // v3 keeps no header history, epoch tables or separate certified tip.
             return Ok(L1VaultSnapshot {
@@ -1543,3 +1576,7 @@ mod token_entries;
 #[cfg(all(test, feature = "litesvm-backend"))]
 #[path = "l1_clean_qax_tests.rs"]
 mod qax_tests;
+
+#[cfg(all(test, feature = "litesvm-backend"))]
+#[path = "l1_clean_quorum_tests.rs"]
+mod quorum_tests;

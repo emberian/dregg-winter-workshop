@@ -105,6 +105,9 @@ pub struct MemberManifestEntry {
     pub ed25519_pubkey_hex: String,
     pub endpoint: String,
     pub registration_hex: String,
+    /// The member's key of the ledger's own one-time keys in the first epoch, where the committee's word is proved to the vault ([`crate::quorum_seat`]).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub step_key_hex: String,
 }
 
 /// Genesis parameters for the public `ProofFission` pool, `ShieldedAmm` (`DRGPOOL5`) account, and devnet faucet.
@@ -439,6 +442,19 @@ impl NetworkManifest {
         }
     }
 
+    /// The committee of the first epoch as a proof names it to the vault. `None`: the members have no keys for that.
+    pub fn step_quorum(&self) -> Result<Option<crate::quorum_seat::Quorum>, String> {
+        if self.members.iter().all(|m| m.step_key_hex.is_empty()) {
+            return Ok(None);
+        }
+        let keys = self.members.iter().map(|m| decode_hex_exact("step_key_hex", &m.step_key_hex).map(|k: [u8; 32]| dsig_solana_wire::claim_run::dg(&k))).collect::<Result<_, _>>()?;
+        match &self.producers {
+            Some(p) => crate::quorum_seat::Quorum::by_stake(keys, &p.list.iter().map(|e| e.stake).collect::<Vec<_>>()),
+            None => crate::quorum_seat::Quorum::each(keys, self.handoff()?.quorum.into()),
+        }
+        .map(Some)
+    }
+
     pub fn vault_address(&self) -> Result<[u8; 32], String> {
         decode_hex_exact("vault_address_hex", &self.vault_address_hex)
     }
@@ -535,6 +551,11 @@ impl NetworkManifest {
             Some(_) => Shares { first: u64::MAX, each: 1 },
             None => Shares { first: self.first_epoch_seqs.unwrap_or(self.max_seqs_per_epoch), each: self.max_seqs_per_epoch },
         }
+    }
+
+    /// Which batches each epoch of a custody vault has, whose committee signs each settlement with a one-time key of the epoch: also where the producers' stake votes, and the ledger has one epoch.
+    pub fn vault_shares(&self) -> Shares {
+        Shares { first: self.first_epoch_seqs.unwrap_or(self.max_seqs_per_epoch), each: self.max_seqs_per_epoch }
     }
 
     /// Whether `held`, which the vault on L1 has, is this network's committee, in whatever epoch it is. Its seats may have gone to others since the first.
@@ -807,6 +828,9 @@ pub struct RoleConfig {
     /// A member's share of the key that orders of the flow curve are encrypted to (`FlowSeatSecret::to_bytes`), where the network has one.
     #[serde(default)]
     pub flow_secret_file: Option<PathBuf>,
+    /// A member's secret of the one-time keys by which it signs settlements for a custody vault. What they signed is beside it, in `<file>.signed` ([`crate::quorum_seat::SeatKeys`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub step_key_file: Option<PathBuf>,
     /// Prover worker identifier `0..M` (used when `role == Prover`).
     #[serde(default)]
     pub prover_id: Option<u32>,
@@ -893,6 +917,7 @@ impl RoleConfig {
             member_index: None,
             member_master_seed_file: None,
             flow_secret_file: None,
+            step_key_file: None,
             prover_id: None,
             producer_index: None,
             gpu: false,

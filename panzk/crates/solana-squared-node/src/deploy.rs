@@ -31,6 +31,8 @@ pub(crate) struct RoleKeys {
     pub payer: Option<String>,
     /// A committee member's 32-byte schedule secret.
     pub master: Option<String>,
+    /// Its secret of the one-time keys that sign settlements for a custody vault. What they signed is beside it.
+    pub step: Option<String>,
     /// Beside the secret key: the sequencer's faucet, on a network that has one, and a member's share of the flow key.
     pub beside: Option<String>,
 }
@@ -38,7 +40,7 @@ pub(crate) struct RoleKeys {
 impl RoleKeys {
     pub(crate) fn of(role: RoleKind, index: u32) -> Self {
         let named = |s: String| Some(s);
-        let none = RoleKeys { secret: None, payer: None, master: None, beside: None };
+        let none = RoleKeys { secret: None, payer: None, master: None, step: None, beside: None };
         match role {
             // A producer beside the first pays for its transactions itself.
             RoleKind::Sequencer if index > 0 => {
@@ -50,6 +52,7 @@ impl RoleKeys {
             RoleKind::Committee => RoleKeys {
                 secret: named(format!("committee-{index}.ed25519.key")),
                 master: named(format!("committee-{index}.master.key")),
+                step: named(format!("committee-{index}.step.key")),
                 beside: named(format!("committee-{index}.flow.key")),
                 ..none
             },
@@ -70,6 +73,7 @@ pub(crate) fn role_config(role: RoleKind, index: u32, bind_addr: String, keys: &
         member_index: (role == RoleKind::Committee).then_some(index),
         member_master_seed_file: at(files.master),
         flow_secret_file: at(files.beside).filter(|f| role == RoleKind::Committee && f.is_file()),
+        step_key_file: at(files.step).filter(|f| f.is_file()),
         prover_id: (role == RoleKind::Prover).then_some(index),
         producer_index: (role == RoleKind::Sequencer).then_some(index),
         gpu,
@@ -157,8 +161,9 @@ struct Remote {
     keys: BTreeSet<String>,
     /// Keys it uses if they are there.
     optional: BTreeSet<String>,
-    /// The seed of a member's first epoch. The member erases it when the epoch is over, so a host whose node has run is not sent it again.
-    first: Option<String>,
+    /// The seed of a member's first epoch. The member erases it when the epoch is over, so a host whose node has run is not sent it again. After it the member's secret of one-time keys with the
+    /// record of what they signed, on a custody network: the record that is here is of nothing, and over the host's own it would have a key sign twice.
+    first: Vec<String>,
     /// What it writes to, by path.
     writes: Vec<String>,
 }
@@ -177,7 +182,8 @@ impl Remote {
         let key_dir = if n.role == RoleKind::Sequencer && network.producers.is_some() { OWN } else { READ };
         let secret = files.secret.as_ref().map(|f| format!("{key_dir}/{f}"));
         let payer = files.payer.as_ref().map(|f| if files.payer == files.secret { format!("{key_dir}/{f}") } else { format!("{READ}/{f}") });
-        let first = files.master.as_ref().map(|f| format!("{OWN}/{f}"));
+        let step = files.step.as_ref().filter(|_| network.members.iter().any(|m| !m.step_key_hex.is_empty())).map(|f| format!("{OWN}/{f}"));
+        let master = files.master.as_ref().map(|f| format!("{OWN}/{f}"));
         let place = |f: &Option<String>| f.as_ref().map(|f| at.join(f));
         let mut keys: BTreeSet<String> = [&secret, &payer].into_iter().flatten().cloned().collect();
         let made = role_config(n.role, n.index(), n.bind_addr.clone(), &at.join(READ), at.join("wal"), at.join("etc/network.toml"), n.gpu);
@@ -196,7 +202,9 @@ impl Remote {
                 .on_l1(&network.l1_rpc_url)
             }
         };
-        (config.secret_key_file, config.payer_key_file, config.member_master_seed_file) = (place(&secret), place(&payer), place(&first));
+        (config.secret_key_file, config.payer_key_file, config.member_master_seed_file) = (place(&secret), place(&payer), place(&master));
+        config.step_key_file = place(&step);
+        let first = master.into_iter().chain(step.into_iter().flat_map(|f| [f.clone(), format!("{f}.signed")])).collect();
         // A network without such a key has no file of it.
         config.flow_secret_file = files.beside.as_ref().filter(|_| n.role == RoleKind::Committee && network.genesis_pool.as_ref().is_some_and(|p| p.flow_epoch_key_hex.is_some())).map(|f| at.join(READ).join(f));
         config.certs_dir = Some(at.join("etc/artifacts"));
@@ -566,7 +574,7 @@ has() {
     || { echo "$3 has no ${4##*/}: set KEYS_DIR, or put it at $2/$4 on $1" >&2; return 1; }
 }
 
-# deploy <unit> <target> <remote dir> <url of /ready> <keys, comma separated> <keys that may be absent> <the seed of a first epoch>
+# deploy <unit> <target> <remote dir> <url of /ready> <keys, comma separated> <keys that may be absent> <the seed of a first epoch, and what else goes only to a host that never ran>
 deploy() {
   local name="$1" target="$2" dir="$3" ready="$4" needed="$5" optional="$6" seed="$7" unit="@UNIT@" key sent=""
   wanted "$name" || return 0
@@ -585,9 +593,11 @@ deploy() {
   for key in ${needed//,/ }; do has "$target" "$dir" "$name" "$key" || return 1; done
   # A node that has run has a log. Its seed is there, or it has erased it and must not get it back.
   if [ -n "$seed" ] && ssh "${SSH_OPTS[@]}" "$target" "test -z \"\$(ls -A '$dir/wal')\""; then
-    send_key "$target" "$dir" "$seed"
-    has "$target" "$dir" "$name" "$seed" || return 1
-    sent="$seed"
+    for key in ${seed//,/ }; do
+      send_key "$target" "$dir" "$key"
+      has "$target" "$dir" "$name" "$key" || return 1
+    done
+    sent="${seed%%,*}"
   fi
   rsync -e "$RSH" --checksum "$here/units/$unit" "$target:@UNIT_TO@"
   # The directories are the user's alone, so nobody reads a file before this.
@@ -781,7 +791,7 @@ pub fn emit_deployment(manifest: &ClusterManifest, out_dir: &Path, start: Start<
             format!("{local}/ready"),
             list(&r.keys),
             list(&r.optional),
-            r.first.clone().unwrap_or_default(),
+            r.first.join(","),
         ];
         writeln!(rollout, "deploy {}", args.map(|a| quoted(&a)).join(" ")).expect("a string takes text");
         inventory.push(json!({
@@ -1055,6 +1065,32 @@ mod tests {
         }
         let found = crate::ops::check(&h.at("committee-1").join("etc/committee-1.toml"), true);
         assert!(found.iter().all(|f| f.0 != crate::ops::Found::Bad), "{found:?}");
+    }
+
+    /// The record of what a member's one-time keys signed goes to its host with them, once: a later rollout from the machine that made them does not lay the empty one over it.
+    #[cfg(unix)]
+    #[test]
+    fn a_record_of_signatures_is_not_written_over() {
+        let h = Hosts::new(|o| o);
+        // Its members as a custody network's: that one's files need the programs of its circuits, which are not what is looked at here.
+        let mut network = NetworkManifest::load(&h.m.network_manifest).unwrap();
+        let (inst, keys_dir) = (network.name_ledger().unwrap().instance(), h.m.network_manifest.with_file_name("keys"));
+        for (i, m) in network.members.iter_mut().enumerate() {
+            let vk = crate::quorum_seat::SeatKeys::create(&keys_dir.join(format!("committee-{i}.step.key")), &[i as u8 + 1; 32], &inst).unwrap().vk(0);
+            m.step_key_hex = hex::encode(dsig_solana_wire::claim_run::bytes(&vk));
+        }
+        network.save(&h.m.network_manifest).unwrap();
+        emit_systemd_deployment(&h.m, &h.path("out")).unwrap();
+        let (ok, calls) = h.rollout(true, "committee-1");
+        assert!(ok, "{calls}");
+        let c = h.config("committee-1");
+        let file = c.step_key_file.clone().expect("a member's step_key_file");
+        assert!(file.starts_with(h.at("committee-1").join(OWN)));
+        drop(crate::wal::Wal::open(&c.wal_dir).unwrap());
+        crate::quorum_seat::SeatKeys::open(&file, &inst).unwrap().sign(0, &[1; 4]).unwrap();
+        let (ok, calls) = h.rollout(true, "committee-1");
+        assert!(ok, "{calls}");
+        assert!(crate::quorum_seat::SeatKeys::open(&file, &inst).unwrap().sign(0, &[2; 4]).unwrap_err().contains("another settlement"));
     }
 
     /// Producers keep what they signed beside their keys, every committee seat receives its flow-key share and single-use GGM ticket keys, and two seat-vouched relays roll out cleanly.

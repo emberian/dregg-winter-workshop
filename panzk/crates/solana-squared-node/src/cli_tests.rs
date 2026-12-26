@@ -509,6 +509,51 @@ fn a_proof_network_without_its_circuits_is_not_opened() {
     assert!(e.contains("SOLANA_SQUARED_BATCH_CIRCUIT"), "{e}");
 }
 
+/// The members of a custody network have their one-time keys from keygen, each with its record beside it, and the vault on L1 opens with the committee that they are.
+#[test]
+fn a_custody_vault_opens_with_the_seats_quorum_key() {
+    use crate::quorum_seat::{MOST_BATCHES, Quorum, SeatKeys};
+    let tmp = tempfile::tempdir().unwrap();
+    let options = |dir: &str| KeygenOptions {
+        custody: true,
+        pool: false,
+        execution: L1ExecutionKind::in_room(format!("open:{}", hex::encode([7; 32]))),
+        max_rounds: 1,
+        max_seqs: 4,
+        ticket_bits: 0,
+        tickets: 0,
+        relays: Some(0),
+        ..KeygenOptions::new(tmp.path().join(dir))
+    };
+    let mut made = generate_cluster_configs(&options("net")).unwrap();
+    let inst = made.manifest.clone().name_ledger().unwrap().instance();
+    let mut keys = vec![];
+    for (i, path) in made.committee.iter().enumerate() {
+        let file = RoleConfig::load(path).unwrap().step_key_file.expect("a member's step_key_file");
+        assert_eq!(file, made.keys_dir.join(format!("committee-{i}.step.key")));
+        keys.push(SeatKeys::open(&file, &inst).unwrap().vk(0));
+    }
+    let quorum = made.manifest.handoff().unwrap().quorum;
+    let root = Quorum::each(keys, quorum.into()).unwrap().root();
+    assert_eq!((made.manifest.step_quorum().unwrap().unwrap().root(), made.manifest.roster_or_qax_root().unwrap()), (root, root));
+    assert!([&made.sequencer, &made.light_client].iter().all(|c| RoleConfig::load(c).unwrap().step_key_file.is_none()));
+    assert_eq!(NetworkManifest::load(&made.network).unwrap(), made.manifest);
+
+    let p = made.manifest.custody.as_mut().unwrap();
+    (p.batch_circuit, p.escape_circuit) = ([1; 32], [2; 32]);
+    let l = crate::cli::bootstrap_l1_with_verifier(&made.manifest, crate::vault_program::LEAN, &made.keys_dir, Some(crate::vault_program::LEAN)).unwrap();
+    assert_eq!(l.head().unwrap().committee, root);
+    // The nodes go by the roster of those members, and see that it has the vault.
+    let held = crate::l1::L1Adapter::observe_vault(&l).unwrap().roster.to_handoff().unwrap();
+    assert!(held == made.manifest.handoff().unwrap() && made.manifest.is_with(&held));
+
+    // More batches in an epoch than its members have numbers for, and a network without such a vault.
+    let e = generate_cluster_configs(&KeygenOptions { max_seqs: MOST_BATCHES + 1, ..options("long") }).unwrap_err();
+    assert!(e.contains("one-time key"), "{e}");
+    let plain = generate_cluster_configs(&small(tmp.path().join("plain"))).unwrap();
+    assert!(plain.manifest.step_quorum().unwrap().is_none() && RoleConfig::load(&plain.committee[0]).unwrap().step_key_file.is_none());
+}
+
 fn workshop() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..")
 }
