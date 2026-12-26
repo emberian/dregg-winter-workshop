@@ -2268,6 +2268,13 @@ fn draws(env: &mut Env, state: &mut DeskState) -> Result<(), String> {
     Ok(())
 }
 
+static DRAFT_RUNS_BEGUN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Total number of [`Draft::new`] batch runs begun across the process (used to verify bounded binary-search queue handling).
+pub fn draft_runs_begun() -> usize {
+    DRAFT_RUNS_BEGUN.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 #[cfg(test)]
 thread_local! {
     /// How many drafts this thread has begun, each a run of a batch.
@@ -2277,6 +2284,7 @@ thread_local! {
 impl Draft {
     /// Begin the batch after `state`, with L1's next `entries`.
     pub fn new(env: &mut Env, state: &DeskState, entries: &[Entry]) -> Result<Self, String> {
+        DRAFT_RUNS_BEGUN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         #[cfg(test)]
         BEGUN.set(BEGUN.get() + 1);
         let mut batch = Batch::new(env.inst, &state.ledger);

@@ -497,6 +497,7 @@ bounded-state	solana-squared-node	lib	-	again::tests core::states::tests	light	-
 bounded-state	solana-squared-node	test:chaos_netsim	-	a_state_longer_than_any_message	light	-	--nocapture
 bounded-state	panzk-zkvm	lib	-	checked::tests	light	-	-
 ssq-node-on-lean	solana-squared-node	lib	-	vault_program::	light	SOLANA_SQUARED_SBF_SO=../../../dsig-v2/crates/crossing-counter-sbf/artifacts/vault_node.so LEAN_TRAMPOLINE_SO=../../../dsig-v2/crates/crossing-counter-sbf/artifacts/trampoline.so	--nocapture
+ssq-node-on-lean	solana-squared-node	test:unified_log_multi_seat	-	multi_seat_swrr_anchor_qax_double_seal_and_signed_peer_auth direct_l1_unified_log_and_240_deposit_anti_dos_flood confidential_flow_curve_ggm_s2_decider_settle_and_trampoline_exit	light	LEAN_NODE_VAULT_SO=../../../dsig-v2/crates/crossing-counter-sbf/artifacts/vault_node.so LEAN_TRAMPOLINE_SO=../../../dsig-v2/crates/crossing-counter-sbf/artifacts/trampoline.so	--nocapture
 explorer	solana-squared-node	lib	-	explorer:: l1::tests::a_committee_vault_over_http l1::tests::a_vault_that_checks_proofs_settles_by_one	light	-	--nocapture
 fi-demo	solana-squared-node	lib	-	front::tests faucet::tests confine::tests	light	-	-
 ssq-crossing	panzk-zkvm	test:solana_squared_crossing	-	the_deployed it_gives a_program an_account a_holder_makes the_rent a_search token	light	-	--nocapture
