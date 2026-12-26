@@ -1,4 +1,4 @@
-# How Much Must a Recipient's Part Count Vary? Exact Minimax Bounds for Randomized Integer Allocations
+# Randomized Integer Allocations and Minimax Part-Count Variation
 
 The article studies the number of parts received by **one named recipient** as other demands change. The parts are fixed before the demand vector is known. The rule can randomize separately for every ordered vector, including vectors with zero entries.
 
