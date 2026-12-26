@@ -478,7 +478,7 @@ private theorem bytePorts_of_check {bytes : List UInt8} {v : Nat → Word}
   split at h <;> simp only [Bool.or_eq_true, beq_iff_eq, Option.map_eq_some_iff,
     Bool.false_eq_true] at h
   intro he
-  obtain ⟨b, hb, hvb⟩ := h.resolve_left he
+  obtain ⟨b, hb, hvb⟩ := h.resolve_left fun h0 => absurd (he.symm.trans h0) (by decide)
   exact ⟨b, hb, hvb.symm⟩
 
 private def checkLane (book : CfgBook) (input output : List UInt8)
@@ -537,32 +537,30 @@ theorem cfgProofValid_of_checksCfgFrames {book : CfgBook} {input output : List U
       split at hl
       · rename_i hi
         simp only [Bool.and_eq_true, List.all_eq_true, beq_iff_eq] at hl
-        obtain ⟨⟨⟨⟨⟨⟨⟨⟨_, hv⟩, hen⟩, ht⟩, hr⟩, hmem⟩, hi'⟩, ho⟩, htags⟩ := hl
+        obtain ⟨⟨⟨⟨⟨⟨⟨⟨_, hv⟩, hen⟩, ht⟩, hr⟩, hmem⟩, hi'⟩, ho⟩, _⟩ := hl
         have hsize := hv
         simp only [Net.valid, Bool.and_eq_true, beq_iff_eq] at hsize
-        refine ⟨hi, hsize.1.1, hen, Net.valid_sat hv, ?_, ?_, ?_, ?_, ?_, ?_⟩
+        refine ⟨hi, hsize.1.1, hen, Net.valid_sat hv, ?_, ?_, ?_, ?_, ?_⟩
         · intro q hq
           specialize ht q hq
           unfold checkTextPort at ht
           split at ht <;> simp only [Bool.or_eq_true, beq_iff_eq, List.any_eq_true,
             Bool.and_eq_true, Bool.false_eq_true] at ht
-          · exact fun he => ht.resolve_left he
+          · exact fun he => ht.resolve_left fun h0 => absurd (he.symm.trans h0) (by decide)
         · intro q hq
           specialize hr q hq
           unfold checkRomPort at hr
           split at hr <;> simp only [Bool.or_eq_true, beq_iff_eq, List.any_eq_true,
             Bool.and_eq_true, Bool.false_eq_true] at hr
-          · exact fun he => hr.resolve_left he
+          · exact fun he => hr.resolve_left fun h0 => absurd (he.symm.trans h0) (by decide)
         · intro q hq
           specialize hmem q hq
           unfold checkMemPort at hmem
           split at hmem <;> simp only [Bool.or_eq_true, beq_iff_eq, decide_eq_true_eq,
             Bool.false_eq_true] at hmem
-          · exact fun he => hmem.resolve_left he
+          · exact fun he => hmem.resolve_left fun h0 => absurd (he.symm.trans h0) (by decide)
         · exact bytePorts_of_check hi'
         · exact bytePorts_of_check ho
-        · intro en tail he
-          simpa only [Bool.or_eq_true, beq_iff_eq] using htags (en :: tail) he
       · contradiction
   · contradiction
 

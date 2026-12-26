@@ -1849,11 +1849,13 @@ theorem oneOf_spec (ms : Array Wire) (os : List Op)
 
 /-! ## 4. Memory & ROM Port Soundness (`Ports.lean`) -/
 
-/-- Port link obligations for a `Net`'s `rom` lines against `elfRomTable e`. -/
+/-- Port link obligations for a `Net`'s `rom` lines against `elfRomTable e`. The lookup is asked
+only of an enable word that is one: a link whose ports fire on bit 0 of the enable word says
+nothing of a word that is two. -/
 def RomPortsOk (e : Elf) (v : Nat → Word) (lines : List (List Wire)) : Prop :=
   ∀ p ∈ lines, match p with
     | [enW, tagW, baseW, rdW] =>
-      v enW ≠ 0#64 → ∃ entry ∈ elfRomTable e,
+      v enW = 1#64 → ∃ entry ∈ elfRomTable e,
         v tagW = 1#64 ∧ v baseW = entry.base ∧ v rdW = entry.word
     | _ => False
 
@@ -1861,20 +1863,20 @@ def RomPortsOk (e : Elf) (v : Nat → Word) (lines : List (List Wire)) : Prop :=
 def MemPortsOk (memOps : List Arx.PW) (v : Nat → Word) (lines : List (List Wire)) : Prop :=
   ∀ p ∈ lines, match p with
     | [enW, clkW, baseW, rdW, wrW] =>
-      v enW ≠ 0#64 → memOps[(v clkW).toNat]? = some ⟨v baseW, v rdW, v wrW⟩
+      v enW = 1#64 → memOps[(v clkW).toNat]? = some ⟨v baseW, v rdW, v wrW⟩
     | _ => False
 
 theorem romPortsOk_disabled (e : Elf) :
     RomPortsOk e (fun _ => 0#64) [[0, 1, 2, 3]] := by
   intro p hp
   rcases List.mem_singleton.1 hp with rfl
-  intro h; exact absurd rfl h
+  intro h; exact absurd h (by decide)
 
 theorem memPortsOk_disabled (op : Arx.PW) :
     MemPortsOk [op] (fun _ => 0#64) [[0, 1, 2, 3, 4]] := by
   intro p hp
   rcases List.mem_singleton.1 hp with rfl
-  intro h; exact absurd rfl h
+  intro h; exact absurd h (by decide)
 
 theorem RomPortsOk.mono {e : Elf} {v : Nat → Word} {l₀ l₁ : List (List Wire)}
     (hpre : l₀ <+: l₁) (hok : RomPortsOk e v l₁) : RomPortsOk e v l₀ := by
@@ -2044,7 +2046,7 @@ theorem cell_spec (active store base bits payload : Wire) (g : Net) :
       have hc' : (v next).toNat = (v g.clock).toNat := by rw [hnext_nat, hram0]; rfl
       have hrom_mem : [rom, Gate.en, base, rd] ∈ g14.rom.toList := by
         rw [hs14.rom_eq]; simp [g13, Array.toList_push]
-      have hrom_nz : v rom ≠ 0#64 := by rw [hrom]; decide
+      have hrom_nz : v rom = 1#64 := hrom
       obtain ⟨entry, hentry, _, hbase_eq, hrd_eq⟩ := hRomOk [rom, Gate.en, base, rd] hrom_mem hrom_nz
       obtain ⟨hal, hpkF, hword⟩ := elfRomTable_mem_spec hentry
       have hrun_pre := portRun_take (v g.clock).toNat hrun
@@ -2059,7 +2061,7 @@ theorem cell_spec (active store base bits payload : Wire) (g : Net) :
       have hc' : (v next).toNat = (v g.clock).toNat + 1 := by rw [hnext_nat, hram1]; rfl
       have hmem_in : [ram, g11.clock, base, rd, wr] ∈ g14.mem.toList := by
         rw [hs14.mem_eq]; simp [g13, Array.toList_push]
-      have hram_nz : v ram ≠ 0#64 := by rw [hram1]; decide
+      have hram_nz : v ram = 1#64 := hram1
       have hget : memOps[(v g.clock).toNat]? = some ⟨v base, v rd, v wr⟩ := by
         rw [← hclk11]
         exact hMemOk [ram, g11.clock, base, rd, wr] hmem_in hram_nz

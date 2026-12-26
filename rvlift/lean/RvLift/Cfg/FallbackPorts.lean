@@ -221,7 +221,7 @@ theorem fbPhase1_spec (book : CfgBook) :
   have henv : WireEnv v := hv0 v sg0 hen
   have htx_in : [Gate.en, Gate.en, 1, w1, w2, w3, w4, w5, w6] ∈ b8.text.toList := by
     rw [hPost7.text_eq]; simp [a7, Array.toList_push]
-  have hen_nz : v Gate.en ≠ 0#64 := by rw [hen]; decide
+  have hen_nz : v Gate.en = 1#64 := hen
   obtain ⟨t, ht_mem, _, hwords⟩ := hText [Gate.en, Gate.en, 1, w1, w2, w3, w4, w5, w6] htx_in hen_nz
   let f := unpack t.ins
   have hw_idx : ∀ k < 7, #[v 1, v w1, v w2, v w3, v w4, v w5, v w6][k]! = t.words[k]! :=
@@ -490,7 +490,7 @@ theorem fbPhase2_spec (ms : Array Wire) (g : Net) :
     have hlt64 : (v 35).toNat + 1 < 2 ^ 64 := by
       have := (v nextIn).isLt; rw [hnextIn_nat', if_pos htkT] at this; exact this
     have hin_mem : [takeIn, 35, byte] ∈ g38.ins.toList := by simp [g38, Array.toList_push]
-    have htk_nz : v takeIn ≠ 0#64 := by rw [hv_takeIn, htkT]; decide
+    have htk_nz : v takeIn = 1#64 := by rw [hv_takeIn, htkT] <;> decide
     exact ⟨hlt64, hIn [takeIn, 35, byte] hin_mem htk_nz⟩
   exact ⟨hno_ebk, hsys_cases, hrd_a0, hwr_a0, h37_zero, hv_halt, hv_rd, hv_wr, hv_mark,
     hv_takeIn, hv_putOut, hv_io, hdone_nat', by rw [hdone_bv, hv_io], ⟨moreB, hv_more, rfl⟩, hin_port⟩
@@ -763,7 +763,7 @@ theorem fbPhase3_spec (ms : Array Wire) (takeIn putOut io addr byte y : Wire) (g
       exact he v s9
     have hout_mem : [putOut, 36, outW] ∈ g11.outs.toList := by
       rw [hs11.outs_eq]; simp [g10, Array.toList_push]
-    have hpo_nz : v putOut ≠ 0#64 := by rw [hpo, hpoT]; decide
+    have hpo_nz : v putOut = 1#64 := by rw [hpo, hpoT] <;> decide
     obtain ⟨b, hb_get, hb_val⟩ := hOut [putOut, 36, outW] hout_mem hpo_nz
     have hb_eq : b.toBitVec = (Arx.portMem e.imageByte (memOps.take (v g.clock).toNat)) (v (Gate.reg 11) + v 37) := by
       have h64 : b.toBitVec.setWidth 64 = ((Arx.portMem e.imageByte (memOps.take (v g.clock).toNat)) (v (Gate.reg 11) + v 37)).setWidth 64 :=

@@ -26,7 +26,7 @@ set_option linter.unusedSimpArgs false
 def TextPortsOk (book : CfgBook) (v : Nat → Word) (lines : List (List Wire)) : Prop :=
   ∀ p ∈ lines, match p with
     | [enW, tagW, pcW, opW, rdW, rs1W, rs2W, immW, lenW] =>
-      v enW ≠ 0#64 → ∃ t ∈ book.text,
+      v enW = 1#64 → ∃ t ∈ book.text,
         v tagW = 1#64 ∧
         #[v pcW, v opW, v rdW, v rs1W, v rs2W, v immW, v lenW] = t.words
     | _ => False
@@ -35,7 +35,7 @@ def TextPortsOk (book : CfgBook) (v : Nat → Word) (lines : List (List Wire)) :
 def InPortsOk (input : List UInt8) (v : Nat → Word) (lines : List (List Wire)) : Prop :=
   ∀ p ∈ lines, match p with
     | [enW, posW, byteW] =>
-      v enW ≠ 0#64 → ∃ b : UInt8,
+      v enW = 1#64 → ∃ b : UInt8,
         input[(v posW).toNat]? = some b ∧ v byteW = b.toBitVec.setWidth 64
     | _ => False
 
@@ -43,21 +43,21 @@ def InPortsOk (input : List UInt8) (v : Nat → Word) (lines : List (List Wire))
 def OutPortsOk (output : List UInt8) (v : Nat → Word) (lines : List (List Wire)) : Prop :=
   ∀ p ∈ lines, match p with
     | [enW, posW, outW] =>
-      v enW ≠ 0#64 → ∃ b : UInt8,
+      v enW = 1#64 → ∃ b : UInt8,
         output[(v posW).toNat]? = some b ∧ v outW = b.toBitVec.setWidth 64
     | _ => False
 
 theorem textPortsOk_disabled (book : CfgBook) :
     TextPortsOk book (fun _ => 0#64) [[0, 1, 2, 3, 4, 5, 6, 7, 8]] := by
-  intro p hp; rcases List.mem_singleton.1 hp with rfl; intro h; exact absurd rfl h
+  intro p hp; rcases List.mem_singleton.1 hp with rfl; intro h; exact absurd h (by decide)
 
 theorem inPortsOk_disabled (b : UInt8) :
     InPortsOk [b] (fun _ => 0#64) [[0, 1, 2]] := by
-  intro p hp; rcases List.mem_singleton.1 hp with rfl; intro h; exact absurd rfl h
+  intro p hp; rcases List.mem_singleton.1 hp with rfl; intro h; exact absurd h (by decide)
 
 theorem outPortsOk_disabled (b : UInt8) :
     OutPortsOk [b] (fun _ => 0#64) [[0, 1, 2]] := by
-  intro p hp; rcases List.mem_singleton.1 hp with rfl; intro h; exact absurd rfl h
+  intro p hp; rcases List.mem_singleton.1 hp with rfl; intro h; exact absurd h (by decide)
 
 /-! ## 2. Alignment, `decode16` / `decodeWord` Properties & `textOf` Fetch Soundness -/
 

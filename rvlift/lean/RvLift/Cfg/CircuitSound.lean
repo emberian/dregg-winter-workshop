@@ -18,7 +18,11 @@ set_option autoImplicit false
 
 /-- Receiver obligations on the ordered sequence of enabled lanes. The
 private input table can extend beyond the initial length. The read gate
-selects the logical prefix. Memory and output records carry a live tag. -/
+selects the logical prefix. A port's lookup is asked only of an enable word
+that is one (`TextPortsOk` and its four neighbours), which is what a link
+that fires on bit 0 of the enable word establishes; nothing is asked of the
+other values of an enable word. `RvLift.Cfg.Received` derives the order from
+the receiver's unordered lookups. -/
 def CfgProofValid (book : CfgBook) (input output : List UInt8)
     (frames : List (Nat × Array Word)) : Prop :=
   ∃ (hNe : frames ≠ []) (memOps : List Arx.PW) (padding : List UInt8),
@@ -43,8 +47,7 @@ def CfgProofValid (book : CfgBook) (input output : List UInt8)
         RomPortsOk book.elf v g.rom.toList ∧
         MemPortsOk memOps v g.mem.toList ∧
         InPortsOk (input ++ padding) v g.ins.toList ∧
-        OutPortsOk output v g.outs.toList ∧
-        ∀ en tail, en :: tail ∈ g.mem.toList ++ g.outs.toList → v en = 0#64 ∨ v en = 1#64
+        OutPortsOk output v g.outs.toList
 
 private theorem readBytes_succ_append (m : Mem) (a : Word) :
     ∀ k : Nat, m.readBytes a (k + 1) = m.readBytes a k ++ [m (a + BitVec.ofNat 64 k)]
@@ -836,7 +839,7 @@ theorem runFrom_of_cfgProofValid {e : Elf} {book : CfgBook} {input output : List
   have hCur0 := initial_frameCursor (memOps := memOps) (output := output) he hInFit hRoot
   exact frames_chain_sound (padding := padding) he hrun frames hNe (e.initState (input.map UInt8.toBitVec))
     (chainLinked_of_indexed frames hLink) hHalt hOutLast hExit (fun p hp => by
-      obtain ⟨hi, hs, hen, hsat, ht, hr, hm, hin, hout, _⟩ := hPer p hp
+      obtain ⟨hi, hs, hen, hsat, ht, hr, hm, hin, hout⟩ := hPer p hp
       exact ⟨hi, hs, hen, hsat, ht, hr, hm, hin, hout⟩) hCur0
 
 #assert_std_axioms runFrom_of_cfgProofValid

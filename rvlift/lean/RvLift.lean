@@ -41,4 +41,5 @@ import RvLift.Cfg.FallbackPorts
 import RvLift.Cfg.FallbackSound
 import RvLift.Cfg.CircuitSound
 import RvLift.Cfg.Sound
+import RvLift.Cfg.Received
 import RvLift.Cfg.Examples
