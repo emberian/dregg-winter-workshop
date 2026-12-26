@@ -5,6 +5,8 @@ import type { Book, Found, Look, Names, Pin } from "../../wallet-ext/src/names.t
 import { openText, sealText } from "../../wallet-ext/src/vault.ts";
 import { checkPetname, resolveZooko, shadow, type EdgeName, type PhishingShadowRefusal, type Route } from "./zooko_resolver.ts";
 
+import type { Exchange, ExchangeResult, LivingReader } from "./naming_v2.ts";
+
 type Saved = { book: Book; edges: EdgeName[] };
 export type StorageInput = { sealed: string | null; previous: string | null; legacy: string | null };
 export type Contact = Pick<Pin, "name" | "owner">;
@@ -17,13 +19,14 @@ export type Lookup =
   | { kind: "ScopedSecret"; depth: number };
 
 export type Operation =
+  | { kind: "v2"; input: Exchange }
   | { kind: "contacts" }
   | { kind: "save"; label: string; reviewed: Reviewed }
   | { kind: "remove"; owner: string }
   | { kind: "lookup"; text: string }
   | { kind: "seal"; payment: string; seed: string };
 export type Request = { op: Operation; storage?: StorageInput };
-export type Response = { result: Lookup | { kind: "contacts"; contacts: Contact[] } | { kind: "sealed"; envelope: string }; write?: string };
+export type Response = { result: Lookup | ExchangeResult | { kind: "contacts"; contacts: Contact[] } | { kind: "sealed"; envelope: string }; write?: string };
 export type Custody = { key: CryptoKey; scope: string };
 
 const damaged = "Saved contacts could not be opened. Check the wallet and network before looking anyone up.";
@@ -70,7 +73,10 @@ export class NamingBook {
   private readonly read: Read;
   private readonly custody: Custody | undefined;
 
-  constructor(desk: Desk, read: Read, custody?: Custody) {
+  private readonly living: LivingReader | undefined;
+
+  constructor(desk: Desk, read: Read, custody?: Custody, living?: LivingReader) {
+    this.living = living;
     this.desk = desk;
     this.read = read;
     this.custody = custody;
@@ -82,12 +88,17 @@ export class NamingBook {
       try { return { result: { kind: "sealed", envelope: await desk.seal(op.payment, op.seed) } }; }
       catch { throw new Error("Could not seal the payment."); }
     }
-    if (Boolean(custody) !== Boolean(storage) || (!custody && op.kind !== "lookup")) throw new Error("Open your wallet first.");
+    if (Boolean(custody) !== Boolean(storage) || (!custody && op.kind !== "lookup" && op.kind !== "v2")) throw new Error("Open your wallet first.");
     let saved: Saved | undefined, pins: Pin[];
     try {
       if (custody && storage) saved = await restore(custody, storage);
       pins = saved ? (await desk.open(saved.book)).pins : [];
     } catch { throw new Error(damaged); }
+    if (op.kind === "v2") {
+      this.last = undefined;
+      if (!this.living) throw new Error("No v2 reader is available.");
+      return { result: await this.living.exchange(op.input, pins) };
+    }
     const edges = saved?.edges ?? [];
     let dirty = !!storage && (storage.previous !== null || storage.legacy !== null);
     const finish = async (result: Response["result"]): Promise<Response> => {

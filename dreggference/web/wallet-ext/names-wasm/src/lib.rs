@@ -7,6 +7,8 @@
 //!
 //! The module imports four calls of a GPU, which take numbers and give numbers (`dreggference/web/webgpu-prover`): what it is given it can send nowhere. A request is JSON beside one blob of bytes, and so is an answer.
 
+mod v2;
+
 use dsig_binfield::BinZkProfile;
 use oblivious_naming::job::Job;
 use oblivious_naming::ledger;
@@ -66,6 +68,7 @@ fn said_of_pin(e: &PetnameError) -> String {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", rename_all_fields = "camelCase", deny_unknown_fields)]
 enum Call {
+    V2(v2::Call),
     /// Take the directory's root: `state` is the state of the ledger's account `account`, as the caller has checked it under a header, and beside the root it is of the letters'
     /// chain and number, of the studio's commitment and of the digest of the doors that take a credential.
     Root { root: String, letters_chain: String, letters: String, studio: String, doors: String, account: String, state: String, instance: String },
@@ -126,6 +129,7 @@ enum Asking {
 
 #[derive(Default)]
 pub struct Desk {
+    v2: v2::Reader,
     root: Option<DirectoryRoot>,
     whole: Option<WholeDirectory>,
     tables: Option<Tables>,
@@ -183,6 +187,7 @@ impl Desk {
     pub fn call(&mut self, request: &[u8], blob: &[u8]) -> Result<Answer, String> {
         let none = Ok((Value::Null, vec![]));
         match serde_json::from_slice(request).map_err(|e| format!("Not a request: {e}"))? {
+            Call::V2(call) => self.v2.call(call, blob),
             Call::Root { root, letters_chain, letters, studio, doors, account, state, instance } => {
                 let lies = "The node's directory of names is not the ledger's.";
                 let r = hex::decode(root).ok().and_then(|b| DirectoryRoot::from_bytes(&b)).filter(|r| r.depth == ledger::DEPTH).ok_or(lies)?;
@@ -320,7 +325,8 @@ mod exports {
     /// The answer to a request and its blob: the length of the JSON in four bytes, the JSON, and the answer's blob.
     #[unsafe(no_mangle)]
     extern "C" fn ssq_call(p: *mut u8, n: usize, blob: *mut u8, blob_n: usize) -> u64 {
-        let (request, blob) = (take(p, n), take(blob, blob_n));
+        let request = zeroize::Zeroizing::new(take(p, n));
+        let blob = zeroize::Zeroizing::new(take(blob, blob_n));
         let (v, b) = match DESK.with_borrow_mut(|d| d.call(&request, &blob)) {
             Ok((v, b)) => (serde_json::json!({ "ok": v }), b),
             Err(e) => (serde_json::json!({ "error": e }), vec![]),

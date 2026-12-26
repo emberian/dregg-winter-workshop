@@ -267,3 +267,69 @@ if (existsSync(wasm)) test("A transferred registration job produces a checked ze
   assert.equal(new TextDecoder().decode(frame.value.made.subarray(0, 8)), "DRGNTX01");
   assert.equal(frame.value.ran.threads, 1);
 });
+
+test("The v2 worker keeps its blind state, uses exact voucher selectors and rejects stale replies", async () => {
+  const { LivingReader } = await import("../src/lib/naming_v2.ts");
+  const calls = [];
+  const reader = new LivingReader(async () => ({ call({ v2 }, blob) {
+    calls.push(v2);
+    const step = v2 === "cancel" ? "closed" : v2.begin ? "blind" : v2 === "unblind" ? "ready" : v2.ask ? "query" : "opened";
+    if (v2 === "finish") assert.deepEqual([...blob], [4]);
+    return { ok: { step, principal: alice }, blob: Uint8Array.of(5) };
+  } }), alice);
+  const open = await reader.exchange({ action: "begin", text: "@alice/sol", chain: "501", scheme: "2",
+    pin: bob, token: "00", goal: "snapshot", descriptor: Uint8Array.of(1) }, []);
+  assert.equal(open.data.step, "blind");
+  assert.equal(calls[1].begin.route, "chain:501:2");
+  assert.deepEqual(calls[1].begin.locator, { kind: "GlobalHandle", handle: "alice" });
+  assert.equal(calls[1].begin.random.length, 64);
+  const reply = { action: "reply", id: open.id, bytes: Uint8Array.of(4) };
+  await assert.rejects(reader.exchange({ ...reply, id: "other" }, []));
+  assert.equal((await reader.exchange(reply, [])).data.step, "query");
+  assert.notEqual(calls[1].begin.random, calls[3].ask.random);
+  assert.equal((await reader.exchange(reply, [])).data.step, "opened");
+  await assert.rejects(reader.exchange(reply, []));
+});
+
+test("A v2 slot cannot expose the endpoint of a lookalike saved handle with a different owner", async () => {
+  const { LivingReader } = await import("../src/lib/naming_v2.ts");
+  const reader = new LivingReader(async () => ({ call({ v2 }) {
+    const step = v2 === "cancel" ? "closed" : v2.begin ? "blind" : v2 === "unblind" ? "ready" : "opened";
+    return { ok: { step, principal: bob }, blob: new Uint8Array() };
+  } }), alice);
+  for (const owner of [alice, bob]) {
+    const pins = [{ ...pin, owner }];
+    const { id } = await reader.exchange({ action: "begin", goal: "open", text: "@a1ice/guard",
+      pin: "cc".repeat(50), token: "00", descriptor: new Uint8Array() }, pins);
+    await reader.exchange({ action: "reply", id, bytes: Uint8Array.of(1) }, pins);
+    const result = reader.exchange({ action: "open", id, bytes: Uint8Array.of(2) }, pins);
+    if (owner === bob) assert.equal((await result).data.principal, bob);
+    else await assert.rejects(result, /Cannot verify/);
+  }
+});
+
+if (existsSync(wasm)) test("A secret record seals and opens in names.wasm without returning its salt, keys or labels", async t => {
+  const port = await namingWorker(t, { network: { instance: bob, sequencer: "https://example.invalid" } });
+  let id = 0;
+  const send = async input => {
+    port.postMessage({ id: ++id, method: "directory", args: [{ op: { kind: "v2", input } }] });
+    const [frame] = await once(port, "message");
+    assert.equal(frame.reply, id);
+    assert.equal(frame.error, undefined);
+    assert.ok(!JSON.stringify(frame).includes(alice));
+    return frame.value.result;
+  };
+  const begin = { action: "begin", text: "secret:" + alice + "/private", pin: "", token: "", descriptor: new Uint8Array() };
+  const start = await send({ ...begin, goal: "seal" });
+  assert.equal(start.data.step, "ready");
+  const record = Buffer.concat([Buffer.from("DRGLPR02"), Buffer.from([1,0,0,0,0,0,0,0]), Buffer.alloc(32, 9),
+    Buffer.from([5]), Buffer.from("Molly"), Buffer.from([0,0])]);
+  const sealed = await send({ action: "seal", id: start.id, slot: "0", expiry: "99", bytes: new Uint8Array(record) });
+  assert.equal(sealed.bytes.length, 340);
+  const next = await send({ ...begin, goal: "open" });
+  const opened = await send({ action: "open", id: next.id, bytes: sealed.bytes });
+  assert.equal(opened.data.principal, "09".repeat(32));
+  assert.equal(opened.data.pinned, false);
+  assert.ok(!JSON.stringify(opened).includes("Molly"));
+  assert.equal(opened.bytes.length, 0);
+});

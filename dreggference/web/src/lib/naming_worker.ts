@@ -9,6 +9,7 @@ import { browserKey } from "../../wallet-ext/src/vault";
 import { alone, compiled, run, timed } from "../../webgpu-prover/run";
 import { provers } from "../provers";
 import walletModule from "../wasm/wallet.wasm?url";
+import { LivingReader } from "./naming_v2";
 import { NamingBook, type Request } from "./naming_book";
 import type { Registration, StartNaming } from "./naming_client";
 
@@ -25,14 +26,16 @@ async function register(job: Uint8Array, stopped: string): Promise<Registration>
 
 async function directory({ network, custody }: Extract<StartNaming, { network: unknown }>) {
   const node = new Node(network.sequencer);
-  const names = new Names(() => compiled(provers.names).then(alone).then(Desk.of));
+  let desk: Promise<Desk> | undefined;
+  const load = () => desk ??= compiled(provers.names).then(alone).then(Desk.of).catch(e => { desk = undefined; throw e; });
+  const names = new Names(load);
   let core: Promise<Core> | undefined;
   return new NamingBook(names, async name => {
     // Names verifies the account against the pinned header and checks the root.
     // Both PIR rounds, reader keys, whole-directory fallback and retries stay here.
     core ??= fetched(walletModule).then(Core.load).catch(error => { core = undefined; throw error; });
     return names.find(name, await core, node, network);
-  }, custody && ("key" in custody ? custody : { scope: custody.scope, key: await browserKey() }));
+  }, custody && ("key" in custody ? custody : { scope: custody.scope, key: await browserKey() }), new LivingReader(load, network.instance));
 }
 
 self.onmessage = ({ data }: MessageEvent<StartNaming>) => {

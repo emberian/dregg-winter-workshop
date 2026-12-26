@@ -7,6 +7,8 @@ import { changed, legacyKey, storedTurn } from "./naming_storage.ts";
 import type { Custody, Lookup, Operation, Person, Request, Response } from "./naming_book.ts";
 import type { PhishingShadowRefusal } from "./zooko_resolver.ts";
 
+import type { Exchange } from "./naming_v2.ts";
+
 type Directory = { network: Network; custody?: Custody | { scope: string } };
 export type StartNaming = { port: MessagePort } & (Directory | { stopped: string });
 export type Registration = { made: Uint8Array; ran: Ran };
@@ -98,9 +100,15 @@ export class NamingClient {
     return answer.contacts;
   }
 
+  async exchange(input: Exchange) {
+    const answer = await this.call({ kind: "v2", input });
+    if (answer.kind !== "v2") throw new Error("Unexpected v2 response.");
+    return answer;
+  }
+
   async resolve(text: string): Promise<Lookup> {
     const answer = await this.call({ kind: "lookup", text });
-    if (answer.kind === "contacts" || answer.kind === "sealed") throw new Error("Unexpected lookup response.");
+    if (answer.kind === "contacts" || answer.kind === "sealed" || answer.kind === "v2") throw new Error("Unexpected lookup response.");
     return answer;
   }
 

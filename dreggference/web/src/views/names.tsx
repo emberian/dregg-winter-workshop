@@ -1,11 +1,12 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Names: looking somebody up, paying them by theirs, taking one, and what the user calls people. Who a name is of is looked up in this page against the certified ledger.
-import { For, type JSX, Match, Show, Switch, createResource, createSignal, onMount } from "solid-js";
+import { For, type JSX, Match, Show, Switch, createResource, createSignal, onCleanup, onMount } from "solid-js";
 import type { Letter } from "../../wallet-ext/src/ledger";
 import type { Chain } from "../chain";
 import { base58, count, said, size } from "../format";
 import { directory, objectHref } from "../objects";
 import { ShadowError } from "../lib/naming_client";
+import type { Exchange, ExchangeResult, Start } from "../lib/naming_v2";
 import type { Lookup } from "../lib/naming_book";
 import { parseNameLocator } from "../lib/zooko_resolver";
 import type { Session } from "../session";
@@ -163,17 +164,17 @@ const modes = [["handle", "@handle"], ["slot", "@owner/slot"], ["secret", "secre
 type Mode = typeof modes[number][0];
 const hints = {
   handle: ["@alice", "Enter a handle, a saved name with ~, or a hex or base58 address."],
-  slot: ["@alice/pay", "Look up /pay or /sol. Preview /custody, /evm, /agent, /guard or a longer path."],
-  secret: ["secret:…/label", "Use a 64-digit hex secret. This checks the format locally and clears the field."],
-  web: ["github:alice", "Preview a recipient before they join. You can also enter @alice.bsky.social or web:site/handle."],
+  slot: ["@alice/pay", "Test v2 for /pay, /custody, /evm, /sol, /agent, /guard or /sub/name. A 64-digit owner root works without a committee."],
+  secret: ["secret:…/label", "Use a test secret with 64 hex digits and a path. The secret stays in this browser."],
+  web: ["github:alice", "You can also enter @alice.bsky.social or web:site/handle."],
 } as const;
 
 function Answer(p: { result: Lookup; session: Session; again: () => void; handle: string }) {
   const result = p.result;
   switch (result.kind) {
-    case "WebAttested": return <p>Pre-onboarding preview for <strong>{result.handle}</strong> on <strong>{result.origin}</strong>. Ownership is unverified. No payment or invitation was sent.</p>;
+    case "WebAttested": return <p>A committee is required for <strong>{result.handle}</strong> on <strong>{result.origin}</strong>. Ownership is unverified. No payment or invitation was sent.</p>;
     case "ScopedSecret": return <p>Rendezvous format accepted ({result.depth} path segments). Secret lookup is unavailable on this directory. Nothing was sent.</p>;
-    case "ScopedPublic": return <p>Capability preview for <strong>@{result.owner}/{result.path.join("/")}</strong>. This directory has no verified route for this path.</p>;
+    case "ScopedPublic": return <p>Use a v2 record for <strong>@{result.owner}/{result.path.join("/")}</strong>. This directory has no verified route for this path.</p>;
     case "Direct": return <><p>Direct address. No directory identity was checked.</p><Copy text={result.hex} what="the address in hex" /></>;
     case "PhishingShadowRefusal": return <p class="banner" role="alert">{new ShadowError(result).message}</p>;
     case "Lookup": return <><Switch>
@@ -184,12 +185,135 @@ function Answer(p: { result: Lookup; session: Session; again: () => void; handle
   }
 }
 
+/** Binary exchanges work with a pinned snapshot or a record from a contact.
+ * Nothing is uploaded here. A committee and a record mirror each answer a file. */
+function LivingExchange(p: { session: Session; mode: Mode; text: string; clearSecret: () => void }) {
+  const [goal, setGoal] = createSignal<Start["goal"]>(p.mode === "secret" ? "open" : "snapshot");
+  const [pin, setPin] = createSignal(""), [ticket, setTicket] = createSignal("");
+  const [chain, setChain] = createSignal(""), [scheme, setScheme] = createSignal("");
+  const [slot, setSlot] = createSignal("0"), [expiry, setExpiry] = createSignal("");
+  let picker: HTMLInputElement | undefined;
+  const [answer, setAnswer] = createSignal<ExchangeResult>();
+  const step = () => answer()?.data.step;
+  const committee = () => p.mode === "web" || p.mode === "handle" || (p.mode === "slot" && !/^@[0-9a-f]{64}\//i.test(p.text.trim()));
+  const voucher = () => p.mode === "slot" && /\/(evm|sol)$/i.test(p.text.trim());
+  let revision = 0;
+  function reset() {
+    revision++;
+    const current = answer();
+    if (current) void p.session.nameExchange({ action: "cancel", id: current.id }).catch(() => {});
+    if (picker) picker.value = "";
+    setAnswer(undefined); setTicket("");
+    run.clear();
+  }
+  onCleanup(reset);
+  const file = async (max: number) => {
+    const f = picker?.files?.[0];
+    if (!f || !f.size || f.size > max) throw new Error("Choose a nonempty file of the expected size.");
+    return new Uint8Array(await f.arrayBuffer());
+  };
+  const run: Doing = doing(async () => {
+    const current = answer(), rev = revision;
+    let request: Exchange;
+    if (!current) {
+      const text = p.text, loc = parseNameLocator(text);
+      const mode = loc.kind === "WebAttested" ? "web" : loc.kind === "ScopedPublic" ? "slot" :
+        loc.kind === "ScopedSecret" ? "secret" : loc.kind === "GlobalHandle" ? "handle" : undefined;
+      if (mode !== p.mode) throw new Error("Enter a name in the selected format.");
+      const need = committee(), snapshot = goal() === "snapshot";
+      if ((snapshot || need) && !new RegExp("^[a-f0-9]{" + (snapshot ? 64 : 100) + "}$", "i").test(pin()))
+        throw new Error("Enter the pin you obtained separately.");
+      if (need && !/^(00[\da-f]{144}|01[\da-f]{160})$/i.test(ticket())) throw new Error("Enter a PayWord or GGM ticket in hex.");
+      request = { action: "begin", text, goal: goal(), pin: pin(), token: ticket(), chain: chain(), scheme: scheme(),
+        descriptor: snapshot || need ? await file(64 << 20) : new Uint8Array() };
+    } else if (step() === "ready" && goal() === "seal") {
+      request = { action: "seal", id: current.id, bytes: await file(16 << 10), slot: slot(), expiry: expiry() };
+    } else {
+      request = { action: step() === "ready" ? "open" : "reply", id: current.id, bytes: await file(128 << 10) };
+    }
+    try {
+      // Reading a file can outlive its tab. Never clear a newer locator or
+      // hand a stale request to the worker. Wipe the file even on this return.
+      if (rev !== revision) return;
+      if (request.action === "begin") {
+        if (p.mode === "secret") p.clearSecret();
+        setTicket("");
+      }
+      const result = await p.session.nameExchange(request);
+      if (rev === revision) setAnswer(result);
+      else void p.session.nameExchange({ action: "cancel", id: result.id }).catch(() => {});
+    } catch (error) {
+      if (rev === revision) { setAnswer(undefined); throw error; }
+    } finally { if (request.action === "seal") request.bytes.fill(0); }
+  });
+  const download = () => {
+    const a = document.createElement("a");
+    a.href = URL.createObjectURL(new Blob([answer()!.bytes.slice()]));
+    a.download = "names-" + step() + ".bin";
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+  };
+  const next = () => step() === "blind" ? "Committee replies" : step() === "query" ? "Mirror reply"
+    : step() === "ready" ? goal() === "seal" ? "Living record (DRGLPR02)" : "Sealed record"
+    : goal() === "snapshot" ? "Directory snapshot" : committee() ? "Committee parameters" : "";
+  const opened = () => { const data = answer()?.data; return data?.step === "opened" ? data : undefined; };
+  return <div class="stack">
+    <p class="note"><strong>Local v2 test only.</strong> Use sample records and test tickets. Keep real secrets, payments and recovery details out of these files.</p>
+    <Show when={!answer()}>
+      <label class="field"><span>Record action</span>
+        <select value={goal()} onChange={e => { reset(); setPin(""); setGoal(e.currentTarget.value as Start["goal"]); }}>
+          <option value="snapshot">Query a pinned snapshot</option>
+          <option value="open">Open a sealed record</option>
+          <option value="seal">Seal a record</option>
+        </select>
+      </label>
+      <Show when={goal() === "snapshot" || committee()}>
+        <Field name={goal() === "snapshot" ? "Snapshot SHA-256" : "Committee commitment"} value={pin()} set={setPin}
+          help="Use a trusted pin obtained separately from the file." />
+      </Show>
+      <Show when={committee()}>
+        <label class="field"><span>Single-use rate ticket</span><span class="box"><input type="password" autocomplete="off" value={ticket()} onInput={e => setTicket(e.currentTarget.value)} /></span></label>
+      </Show>
+      <Show when={voucher()}>
+        <Field name="Voucher chain ID" value={chain()} set={setChain} numeric />
+        <Field name="Scheme number" value={scheme()} set={setScheme} numeric />
+      </Show>
+    </Show>
+    <Show when={step() === "ready" && goal() === "seal"}>
+      <Field name="Directory slot" value={slot()} set={setSlot} numeric />
+      <Field name="Lease expiry epoch" value={expiry()} set={setExpiry} numeric />
+    </Show>
+    <Show when={answer()?.bytes.length}>
+      <button type="button" onClick={download}>Download {step() === "sealed" ? "sealed record" : step() === "blind" ? "blind request for the test committee" : "vPIR query for the test mirror"}</button>
+    </Show>
+    <Show when={step() === "blind"}><p class="fine">The blind request includes your single-use ticket. Use it only with your test committee. Keep this tab open until its replies arrive.</p></Show>
+    <Show when={step() === "absent"}><p>No matching record in this snapshot.</p></Show>
+    <Show when={opened()} keyed>{r => <>
+      <p>{r.pinned ? "Checked against the pinned snapshot." : "The record opened. Its owner and freshness have no ledger confirmation."}</p>
+      <Facts of={[
+        ["Principal", <Copy text={r.principal} what="the principal" />],
+        ["Sequence", r.sequence], ["Lease ends", r.expiry], ["Routes", r.routes.join(", ") || "None"],
+        ...Object.entries(r.endpoint ?? {}).map(([key, value]): Fact => [key, <Copy text={value} what={key} />]),
+      ]} />
+    </>}</Show>
+    <Show when={!answer() || step() === "ready" || step() === "blind" || step() === "query"}>
+      <Show when={next()} keyed>{name => <label class="field"><span>{name}</span><input type="file" ref={picker} disabled={run.state().is === "busy"} /></label>}</Show>
+      <Go of={run} name={!answer() ? "Start local test" : step() === "ready" ? goal() === "seal" ? "Seal record" : "Open record" : "Check reply"} busy="Checking…" />
+    </Show>
+    <Show when={answer()}><button type="button" class="text" onClick={reset}>Start over</button></Show>
+    <p class="fine">The worker processes these files locally. No request is sent automatically. A snapshot needs a mirror reply. Handles and web identities also need committee replies.</p>
+  </div>;
+}
+
 // Only a public @handle can arrive by URL. Private labels and secrets never go into links.
 function NameDirectory(p: { chain: Chain; session: Session; initial: string }) {
   const { session } = p, [mode, setMode] = createSignal<Mode>("handle");
   const [text, setText] = createSignal(""), [found, setFound] = createSignal<{ result: Lookup; handle: string }>();
+  const [useFiles, setFiles] = createSignal(false);
+  const files = () => mode() === "secret" || mode() === "web" || useFiles();
+  const [turn, changeTurn] = createSignal(1);
   let revision = 0;
-  const edit = (v: string) => { ++revision; setText(v); setFound(undefined); go.clear(); };
+  const edit = (v: string) => { ++revision; changeTurn(n => n + 1); setText(v); setFound(undefined); go.clear(); };
   const go: Doing = doing(async () => {
     const query = text(), current = revision;
     setFound(undefined);
@@ -205,17 +329,21 @@ function NameDirectory(p: { chain: Chain; session: Session; initial: string }) {
     if (loc.kind === "LocalPetname" && result.kind === "Lookup" && result.of) setText("");
     setFound({ result, handle: result.kind === "Lookup" && result.of === null ? handle : "" });
   });
-  const pick = (name: string) => { setMode("handle"); edit("@" + name); void go.start(); };
+  const pick = (name: string) => { setFiles(false); setMode("handle"); edit("@" + name); void go.start(); };
   onMount(() => { if (/^[a-z0-9][a-z0-9-]{1,61}[a-z0-9]$/i.test(p.initial)) pick(p.initial); });
   return <div class="columns">
       <Panel title="Look somebody up" note="Directory lookups hide the name from the node. The node can see when you search.">
-        <Tabs name="Name format" of={modes} value={mode()} set={v => { setMode(v); edit(""); }} />
-        <form class="form" onSubmit={e => { e.preventDefault(); void go.start(); }}>
+        <Tabs name="Name format" of={modes} value={mode()} set={v => { setMode(v); setFiles(false); edit(""); }} />
+        <form class="form" onSubmit={e => { e.preventDefault(); if (!files()) void go.start(); }}>
           <Show when={mode() === "secret"} fallback={<Field name="Name" value={text()} set={edit} placeholder={hints[mode()][0]} help={hints[mode()][1]} />}>
             <label class="field"><span>Secret rendezvous</span><span class="box"><input type="password" autocomplete="off" spellcheck={false} placeholder={hints.secret[0]} value={text()} onInput={e => edit(e.currentTarget.value)} /></span><small>{hints.secret[1]}</small></label>
           </Show>
-          <Go of={go} name={mode() === "web" ? "Preview recipient" : mode() === "secret" ? "Check format" : "Look it up"} busy="Checking…" />
+          <Show when={mode() === "handle" || mode() === "slot"}>
+            <label><input type="checkbox" checked={useFiles()} onChange={e => { setFiles(e.currentTarget.checked); edit(text()); }} /> Test a v2 record or snapshot</label>
+          </Show>
+          <Show when={!files()}><Go of={go} name="Look it up" busy="Checking…" /></Show>
         </form>
+        <Show when={files() && turn()} keyed>{_turn => <LivingExchange session={session} mode={mode()} text={text()} clearSecret={() => setText("")} />}</Show>
         <Show when={found()} keyed>{f => <div class="found" aria-live="polite">
           <Answer result={f.result} handle={f.handle} session={session} again={() => { if (f.result.kind === "Lookup" && f.result.of) pick(f.result.of.name); }} />
         </div>}</Show>

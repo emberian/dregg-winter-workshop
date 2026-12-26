@@ -393,6 +393,7 @@ export function createSession(chain: Chain) {
     pieces, mint, handOn,
     find: (text: string) => directory().person(text),
     resolve: (text: string) => directory().resolve(text),
+    nameExchange: (input: Parameters<NamingClient["exchange"]>[0]) => directory().exchange(input),
     people: async () => directory().contacts({ kind: "contacts" }),
     save: (label: string, { name, owner, changes }: Person) => directory().contacts({ kind: "save", label, reviewed: { name, owner, changes } }),
     forget: (owner: string) => directory().contacts({ kind: "remove", owner }),
