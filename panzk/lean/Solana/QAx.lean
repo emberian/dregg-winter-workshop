@@ -1,5 +1,6 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
 import Solana.Consensus
+import Dsig.Tactics.StdAxioms
 import Dsig.Emit.Keccak256
 import Dsig.Emit.TurboShake
 
@@ -33,7 +34,8 @@ form; validators that cache the one-time keys drop the path on the wire, as Ax d
 and 19 (the examples after the presets).
 
 What is proved here: the uniform step count, the call counts, and that the certificate regime is
-`Solana.Consensus.signed` over this scheme, so its safety is `signed_safe` (`certificate_safe`).
+`Solana.Consensus.signed` over this scheme. Its two vote lists give the individual
+case of `StakeEvidence` used in `certificate_safe` and in receipt binding.
 What `HonestSigners` asks of qAx (among the signatures shown, an honest key verifies at most one
 hash per slot) holds when an honest validator uses each leaf once and the one-time signature is
 unforgeable for a single use; the reduction of the latter to the hash is not stated here yet.
@@ -41,7 +43,7 @@ unforgeable for a single use; the reduction of the latter to the hash is not sta
 
 namespace Solana.QAx
 
-open Solana.Consensus (Scheme Regime signed signed_safe HonestSigners)
+open Solana.Consensus (Scheme Regime signed HonestSigners)
 open Votor (Voter Schedule weight select ranks)
 
 set_option autoImplicit false
@@ -362,6 +364,18 @@ def certificate (p : Params) (ks : Kinds) (key : Voter → Bytes) (votesFor : By
     (num den : Nat) : Regime :=
   signed (scheme p ks) key votesFor num den
 
+/-- The stake evidence for the two qAx vote lists, including those extracted
+from a pair of wired certificate tables by `proved_safe_of_table`. The same
+evidence can be used directly with `Consensus.finalized_binds_of_stake`. -/
+theorem certificate_stake {p : Params} {ks : Kinds} {key : Voter → Bytes}
+    {votesFor : Bytes → Nat → Bytes → Prop} {num den : Nat} {s : Schedule} {e e' : Consensus.Votes}
+    (bad : Voter → Bool)
+    (faults : den * weight ((ranks s).filter bad) + den * weight (ranks s) < 2 * num * weight (ranks s))
+    (honest : HonestSigners (scheme p ks) key votesFor s bad (e.signed ++ e'.signed)) :
+    Consensus.StakeEvidence (certificate p ks key votesFor num den) s e e' :=
+  Consensus.StakeEvidence.individual (scheme := scheme p ks) (key := key) (votesFor := votesFor)
+    (num := num) (den := den) (s := s) (e := e) (e' := e') bad faults honest
+
 /-- **Safety of qAx certificates**: two qAx certificates for one slot finalize one hash when the
 faulty stake is below `(2 num - den)/den` of the table (20% for `3 5`) and, among their votes,
 honest voters' keys verify one hash per slot. `honest` is the consensus assumption with qAx's
@@ -372,7 +386,11 @@ theorem certificate_safe {p : Params} {ks : Kinds} {key : Voter → Bytes}
     (faults : den * weight ((ranks s).filter bad) + den * weight (ranks s) < 2 * num * weight (ranks s))
     (honest : HonestSigners (scheme p ks) key votesFor s bad (e.signed ++ e'.signed)) :
     (certificate p ks key votesFor num den).Agree s e e' :=
-  signed_safe bad faults honest
+  Consensus.StakeEvidence.agree
+    (certificate_stake (p := p) (ks := ks) (key := key) (votesFor := votesFor)
+      (num := num) (den := den) (s := s) (e := e) (e' := e') bad faults honest)
+
+#assert_std_axioms certificate_stake certificate_safe
 
 /-- A certificate carried as a proof: the evidence is a receipt `r` for the statement
 `(slot, hash, bits)`; `accepts` is the receipt verifier. -/
