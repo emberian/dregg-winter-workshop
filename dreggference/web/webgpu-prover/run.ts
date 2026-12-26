@@ -2,6 +2,7 @@
 // A prover's module with what the browser has: its cores, and its GPU. The proof is the same bytes with any of them. For a worker of a page.
 import { type Gpu, GpuError, openGpu } from "./bridge.js";
 import device from "./device.js?worker&url";
+import { type Ran, cores, wantsGpuFor } from "./plan";
 import { withThreads } from "./threads";
 
 /** Where the two builds of a module are: for one thread, and for shared memory. A page fetches one of them. */
@@ -16,18 +17,9 @@ export type RunOptions = {
   warm?: boolean;
 };
 
-/** More threads than this wait for each other. */
-const MOST = 8;
 type Calls = ReturnType<Gpu["imports"]>;
 const none = () => { throw new Error("There is no GPU here."); };
 const NO_GPU: Calls = { code_and_tree: none, multiply: none, factor: none, grind: none };
-
-/** Threads need shared memory, which a browser gives a page that is served apart from all others (`solana-squared front`). */
-const cores = () => globalThis.crossOriginIsolated ? Math.min(navigator.hardwareConcurrency || 1, MOST) : 1;
-
-/** Decide whether to open WebGPU for `threads` worker threads under `policy`. */
-const wantsGpuFor = (threads: number, policy: "auto" | boolean = "auto"): boolean =>
-  policy === "auto" ? threads <= 2 : policy;
 
 /** Fetched and compiled once per URL in this context. */
 const compiledByUrl = new Map<string, Promise<Compiled>>();
@@ -52,6 +44,13 @@ export const compiled = (b: Built): Promise<Compiled> => {
 const isBuilt = (s: Built | Compiled): s is Built => "one" in s;
 
 export type Used = { gpu: Gpu | undefined; threads: number };
+
+/** Call `prove`, and say what it ran on. A session that is kept has a GPU whose count of jobs goes on from proof to proof. */
+export function timed<T>({ gpu, threads }: Used, prove: () => T): { made: T; ran: Ran } {
+  const jobs = gpu?.spent.jobs ?? 0, from = performance.now(), made = prove(), ms = performance.now() - from, a = gpu?.adapter;
+  const name = a && gpu.spent.jobs > jobs ? a.description || [a.vendor, a.architecture].filter(Boolean).join(" ") || "WebGPU" : null;
+  return { made, ran: { ms, threads, gpu: name } };
+}
 
 export interface WarmProverSession {
   readonly compiled: Compiled;

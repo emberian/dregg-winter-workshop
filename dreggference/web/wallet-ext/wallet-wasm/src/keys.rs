@@ -238,6 +238,7 @@ impl Keys {
             ])),
             Signs::Several(l) => Ok(answer([("signatures", l.iter().map(|d| Hex(self.ed.sign(d).to_bytes())).collect::<Vec<_>>().write())])),
             Signs::Sealed(b, _) => Ok(b.seal(pins, &account, &|m| self.ed.sign(m).to_bytes(), &self.notes.secret(b"sealed-order", &[random, shown]))?.write()),
+            Signs::Envelope(e, _) => Ok(e.seal(pins, &self.notes.secret(b"sealed-envelope", &[random, shown]))?.write()),
             Signs::Update(u) => Ok(u.sign(pins, self, random, &self.notes)?.write()),
             Signs::Name(name, _) => {
                 crate::leave_job(Zeroizing::new(name.job(pins, self, random)?.to_bytes()));

@@ -93,7 +93,7 @@ pub use ggm_envelope::{
     GGM_AEAD_TAG_BYTES, GGM_COMPACT_WRAP_BYTES, GGM_SHARED_C1_BYTES, GGM_SMALL_WRAP_BYTES,
     GGM_TAPE_BYTES, GgmEnvelopeError, GgmTicketMaster, GgmWrapProfile, PreFetchedTicket,
     SealedPayload, SeatFailureDomain, SeatTeeVendor, SingleUseTicketColumn,
-    SingleUseTicketEnvelope, SpentTicketSerialSet, TicketSlabTree, canonical_ggm_tape,
+    SingleUseTicketEnvelope, SpentTicketSerialSet, TicketSlab, TicketSlabTree, canonical_ggm_tape,
     open_single_use_ticket, reopen_single_use_ticket, seal_single_use_ticket,
     seat_attestation_report_data, single_use_ticket_id, verify_all_ticket_columns,
     verify_single_use_column,
@@ -112,7 +112,7 @@ pub use succinct::{
 use wire::{pack, unpack};
 
 pub type Hash = [u8; 32];
-type Vector = Vec<Poly>;
+pub type Vector = Vec<Poly>;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Error {

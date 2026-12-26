@@ -473,6 +473,36 @@ impl TicketSlabTree {
     }
 }
 
+/// Whom the envelopes of a slab are sealed to.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TicketSlab {
+    /// Of the committee's [`Setup::new_single_use`].
+    pub seed: Hash,
+    pub epoch: u64,
+    pub slab_id: u32,
+    pub tickets: u32,
+    /// Seats that open an envelope.
+    pub threshold: u32,
+    /// [`TicketSlabTree::root`] by seat.
+    pub roots: Vec<Hash>,
+}
+
+impl TicketSlab {
+    /// What a wallet pins of it: whoever names other seats, other keys, or fewer seats that open an envelope, has another digest.
+    pub fn digest(&self) -> Hash {
+        read(&mut xof(&[
+            b"ssq/ggm-ticket/slab/v1",
+            &self.seed,
+            &self.epoch.to_le_bytes(),
+            &self.slab_id.to_le_bytes(),
+            &self.tickets.to_le_bytes(),
+            &self.threshold.to_le_bytes(),
+            &(self.roots.len() as u32).to_le_bytes(),
+            self.roots.as_flattened(),
+        ]))
+    }
+}
+
 /// Verify an opened [`SingleUseTicketColumn`] against `slab_root` and decode `u_{i,j} \in R_q^5`.
 pub fn verify_single_use_column(
     setup: &Setup,

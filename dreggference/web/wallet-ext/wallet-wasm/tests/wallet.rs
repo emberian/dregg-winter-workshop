@@ -14,7 +14,10 @@ use solana2_wallet::light::{Package, verify};
 use solana2_wallet::engine::shielded_note::{CIRCUITS, Job, Offer, back_salt, note_asset, renew_binding, scope, seal_paid, swap_binding, told_paid};
 use solana2_wallet::engine::sealed_order::{Lane, Payload, slot_ticket};
 use solana2_wallet::engine::slot_encrypt::seal::{Sealers, batch_id};
-use solana2_wallet::engine::slot_encrypt::{Admitted, EPOCH_SLOTS, Epoch, EpochTree, Release, Secret, Setup};
+use solana2_wallet::engine::slot_encrypt::{
+    Admitted, EPOCH_SLOTS, Epoch, EpochTree, GgmTicketMaster, PreFetchedTicket, Release, SealedPayload, Secret, Setup, SingleUseTicketEnvelope, TicketSlab, open_single_use_ticket,
+    verify_all_ticket_columns,
+};
 use solana2_wallet::engine::step::short;
 use solana2_wallet::{call, lock, open, take_job};
 
@@ -1296,6 +1299,91 @@ fn a_sealed_order_is_read_by_the_seats_alone() {
     let r = look(&v, &s.pins);
     let got = ask1("authorize", json!({ "request": v, "pins": s.pins, "shown": r["shown"], "random": hex(&[1; 32]) }));
     assert!(got.unwrap_err().contains("not those of the network's committee"));
+}
+
+/// Four seats with a slab of eight tickets, of which `ticket` is given out, and the pins of a network that has them.
+fn slab(ticket: u32) -> (Setup, TicketSlab, Vec<GgmTicketMaster>, Value, Value) {
+    let setup = Setup::new_single_use([5; 32], 4).unwrap();
+    let masters: Vec<_> = (0..4).map(|i| GgmTicketMaster::from_seed(i, 3, [i as u8 + 1; 32])).collect();
+    let trees: Vec<_> = masters.iter().map(|m| m.build_slab_tree(&setup, 9, 8).unwrap()).collect();
+    let slab = TicketSlab { seed: [5; 32], epoch: 3, slab_id: 9, tickets: 8, threshold: 3, roots: trees.iter().map(|t| t.root()).collect() };
+    let columns: Vec<_> = trees.iter().map(|t| t.open_column(ticket).unwrap()).map(|c| json!({ "member": c.member, "key": hex(&c.u_bytes), "path": hex(c.path.as_flattened()) })).collect();
+    let told = json!({ "ticket": ticket, "columns": columns, "slab": { "seed": hex(&slab.seed), "epoch": "3", "slab": 9, "tickets": 8, "threshold": 3, "roots": slab.roots.iter().map(|r| hex(r)).collect::<Vec<_>>() } });
+    let mut pins = pins();
+    pins["tickets"] = json!(hex(&slab.digest()));
+    (setup, slab, masters, told, pins)
+}
+
+/// What a wallet puts in an envelope is read by the seats together, once they give out their keys for its ticket, and is what the ledger's own reader makes of the bytes.
+#[test]
+fn an_envelope_under_a_ticket_is_opened_by_the_seats_alone() {
+    me();
+    let (setup, of, mut masters, told, pins) = slab(5);
+    let sealed = |holds: Value, token: Option<&PreFetchedTicket>| {
+        let mut v = told.clone();
+        (v["holds"], v["token"]) = (holds, token.map_or(Value::Null, |t| json!(hex(&t.to_bytes()))));
+        json!({ "submitSealedEnvelope": v })
+    };
+    let look = |v: &Value| ask1("review", json!({ "request": v, "pins": pins })).unwrap();
+    let make = |v: &Value| ask1("authorize", json!({ "request": v, "pins": pins, "shown": look(v)["shown"], "random": hex(&[3; 32]) }));
+    let token = PreFetchedTicket { epoch: 3, slab_id: 9, serial: [6; 32], voprf_evaluation: [7; 32] };
+    let leg = |lots: &str| json!({ "market": hex(&[1; 32]), "outcome": 2, "lots": lots, "limit": (1u64 << 61).to_string() });
+    let cases = [
+        (json!({ "combinatorial": { "escrow": hex(&[4; 32]), "most": "5000000000", "leastFill": 2500, "until": "77", "legs": [leg("3"), leg("-4")] } }), None,
+            vec!["Pays at most: 5 SOL", "Buys: 3 lots of outcome 2", "at most 0.500000", "Sells: 4 lots", "at least 0.500000", "25.00% of every order", "4 seats, of which 3 together open it"]),
+        (json!({ "improvement": { "contract": hex(&[2; 32]), "finder": hex(&[3; 32]), "cost": "812", "circuit": hex(b"SLBC!"), "order": hex(b"SLRN!"), "certificate": hex(&[9; 40]) } }), Some(&token),
+            vec!["5 bytes, of cost 812, with a certificate of 40 bytes", "The prize goes to: "]),
+        (json!({ "letter": { "agent": hex(&[8; 32]), "number": "6", "words": ["1", "18446744073709551615"] } }), None, vec!["Letter: 2 words", "everybody reads it"]),
+        (json!({ "name": { "transaction": hex(&[0xaa; 70]) } }), None, vec!["a proof of 70 bytes that takes a name"]),
+    ];
+    let releases: Vec<Release> = masters[1..].iter_mut().map(|m| m.release_and_puncture(&setup, 9, 5).unwrap().into_release()).collect();
+    let keys = {
+        let columns: Vec<_> = (0..4).map(|i| GgmTicketMaster::from_seed(i, 3, [i as u8 + 1; 32]).build_slab_tree(&setup, 9, 8).unwrap().open_column(5).unwrap()).collect();
+        verify_all_ticket_columns(&setup, 3, 9, 5, 8, &of.roots, &columns).unwrap()
+    };
+    let mut held = vec![];
+    for (holds, token, says) in &cases {
+        let v = sealed(holds.clone(), *token);
+        let r = look(&v);
+        assert_eq!(r["refused"], Value::Null, "{r}");
+        for s in says { assert!(text_of(&r).contains(s) || text_of(&r).to_lowercase().contains(s), "{s}: {}", text_of(&r)) }
+        let bytes = un(&make(&v).unwrap()["envelope"]);
+        let e = SingleUseTicketEnvelope::from_bytes(&bytes).unwrap();
+        assert_eq!((e.epoch, e.slab_id, e.ticket_j, e.blind_token.as_ref(), e.to_bytes()), (3, 9, 5, *token, bytes));
+        assert!(open_single_use_ticket(&setup, 3, &keys, &e, &releases[..2]).is_err());
+        let (_, open) = open_single_use_ticket(&setup, 3, &keys, &e, &releases).unwrap();
+        held.push(SealedPayload::from_bytes(&open).unwrap());
+    }
+    let SealedPayload::CombinatorialIntent { escrow_note_cm: [4, ..], max_total_debit: 5_000_000_000, min_fill_bps: 2500, expiry_log_seq: 77, legs } = &held[0] else { panic!("{:?}", held[0]) };
+    assert_eq!(legs.iter().map(|l| (l.market_id, l.outcome_or_bin, l.signed_lots, l.limit_price_q62)).collect::<Vec<_>>(), [([1; 32], 2, 3, 1 << 61), ([1; 32], 2, -4, 1 << 61)]);
+    assert_eq!(held[1], SealedPayload::ZoleanSupercompilerBounty {
+        bounty_account: [2; 32], submitter_owner: [3; 32], claimed_wcet_cycles: 812, slbc_bytes: b"SLBC!".into(), slrn_bytes: b"SLRN!".into(), ratchet_cert_bytes: vec![9; 40],
+    });
+    // The node reads a letter's words from their bytes, eight at a time.
+    let SealedPayload::SovereignAgentTurn { agent_key, episode_nonce: 6, message_bytes, .. } = &held[2] else { panic!("{:?}", held[2]) };
+    assert_eq!((*agent_key, message_bytes.as_chunks::<8>().0.iter().map(|c| u64::from_le_bytes(*c)).collect::<Vec<_>>()), ([8; 32], vec![1, u64::MAX]));
+    // Whoever opens the envelope of a name learns no owner from what is beside the transaction.
+    let SealedPayload::ObliviousHandleClaim { owner_root, claim_witness, .. } = &held[3] else { panic!("{:?}", held[3]) };
+    assert_eq!((*owner_root, claim_witness), ([0; 32], &vec![0xaa; 70]));
+
+    // Fewer seats that open it, other seats, another slab, a ticket beyond it, a token of another slab, or no pinned committee: refused before anything is sealed.
+    let first = sealed(cases[0].0.clone(), None);
+    let but = |at: &str, x: Value| { let mut v = first.clone(); *v.pointer_mut(&format!("/submitSealedEnvelope/{at}")).unwrap() = x; look(&v)["refused"].as_str().unwrap_or_else(|| panic!("{at}")).to_string() };
+    for (at, x) in [("slab/threshold", json!(2)), ("slab/seed", json!(hex(&[4; 32]))), ("slab/slab", json!(8)), ("slab/tickets", json!(16)), ("slab/roots/0", json!(hex(&[1; 32])))] {
+        assert!(but(at, x).contains("could read it now"), "{at}");
+    }
+    assert!(but("ticket", json!(8)).contains("does not have") && but("holds/combinatorial/leastFill", json!(10_001)).contains("more than the whole"));
+    assert!(but("token", json!(hex(&PreFetchedTicket { slab_id: 8, ..token.clone() }.to_bytes()))).contains("another slab"));
+    assert!(!review(&first)["refused"].is_null(), "nobody is pinned");
+    // Keys that are not under the pinned roots, one seat's twice, or those of another ticket.
+    for spoil in [|v: &mut Value| v["columns"][0]["key"] = v["columns"][1]["key"].clone(), |v: &mut Value| v["columns"][0] = v["columns"][1].clone(), |v: &mut Value| v["ticket"] = json!(4)] {
+        let mut v = first.clone();
+        spoil(&mut v["submitSealedEnvelope"]);
+        assert!(make(&v).unwrap_err().contains("not those of the network's committee"));
+    }
+    // What was shown is what is sealed.
+    let other = sealed(json!({ "letter": { "agent": hex(&[8; 32]), "number": "7", "words": ["1"] } }), None);
+    assert!(ask1("authorize", json!({ "request": other, "pins": pins, "shown": look(&first)["shown"], "random": hex(&[3; 32]) })).unwrap_err().contains("not the one that was shown"));
 }
 
 /// The least prices at which one bundle of two goods meets a seller of each, checked as a page checks it.

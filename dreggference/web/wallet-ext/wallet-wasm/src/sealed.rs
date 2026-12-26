@@ -1,5 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! An order of the hall that nobody reads until no other order can come into its batch.
+//! What nobody reads until its place in the ledger is fixed: an order of the hall ([`SealedBasket`]), and under a ticket that is used once something that
+//! the ledger takes from anybody ([`Envelope`]).
+//!
+//! # An order of the hall
 //!
 //! The wallet signs the order for its accounts, fills it up to the length that every such order has, seals it to those whose digest it pinned
 //! ([`Sealers::digest`]), and signs the two fees, one of which the ledger takes: what it pays, and what it would pay if the order did not open.
@@ -12,14 +15,16 @@ use crate::engine::price::{Prices, sealed_fees};
 use crate::engine::sealed_order::{Lane, Payload, SealedOrder, slot_ticket};
 use crate::engine::slot_encrypt::dirfree::SilentColumn;
 use crate::engine::slot_encrypt::seal::{Place, Sealers, seal};
-use crate::engine::slot_encrypt::{EPOCH_SLOTS, Setup};
+use crate::engine::slot_encrypt::{
+    CombinatorialLeg, EPOCH_SLOTS, PreFetchedTicket, SealedPayload, Setup, SingleUseTicketColumn, TicketSlab, seal_single_use_ticket, verify_all_ticket_columns,
+};
 use crate::engine::step;
-use crate::engine::{Digest, NATIVE};
-use crate::intent::{Effect, Level, Pins, effect, info, pinned, warn};
-use crate::json::{Bytes, Hex, Json, Num, Value};
+use crate::engine::{Digest, NATIVE, solana_key};
+use crate::intent::{Effect, Level, Pins, danger, effect, info, pinned, warn};
+use crate::json::{Bytes, Hex, Int, Json, Num, Value};
 use crate::keys::Account;
 use crate::market::{Basket, holding, leg};
-use crate::solana::sol;
+use crate::solana::{account, sol};
 
 type H32 = Hex<32>;
 
@@ -192,5 +197,196 @@ impl SealedBasket {
         let mut o = SealedOrder { ticket, payer: *payer, ciphertext, bits: self.bits.0, tip: 0, fee, fee_signature, void: Some(void), signature: [0; 64] };
         o.signature = sign(&o.digest(&lane));
         Ok(Sealed { lane: self.lane, order: Bytes(o.to_bytes()), deposit: Hex(d.commitment(&m)) })
+    }
+}
+
+// --- Envelopes under tickets that are used once ---
+
+record! {
+    /// Whom a node says envelopes are sealed to: the seats of an epoch, and the root of the keys that each made for a slab of tickets.
+    #[derive(Clone, Debug)]
+    pub struct Slab {
+        pub seed: H32,
+        pub epoch: Num,
+        pub slab: u32,
+        /// How many tickets it has.
+        pub tickets: u32,
+        pub threshold: u32,
+        pub roots: Vec<H32>,
+    }
+}
+
+record! {
+    /// An order for some lots of one outcome, which holds with the others of its intent or not at all.
+    #[derive(Clone, Debug)]
+    pub struct Lots {
+        pub market: H32,
+        pub outcome: u32,
+        /// Bought, or sold where it is negative.
+        pub lots: Int,
+        /// In units of 2^-62.
+        pub limit: Num,
+    }
+}
+
+choice! {
+    /// What an envelope holds ([`SealedPayload`]).
+    #[derive(Clone, Debug)]
+    pub enum Holds {
+        Combinatorial { escrow: H32, most: Num, least_fill: u32, until: Num, legs: Vec<Lots> },
+        /// A cheaper circuit for a contract that pays for one, whose certificate names `finder`.
+        Improvement { contract: H32, finder: H32, cost: Num, circuit: Bytes, order: Bytes, certificate: Bytes },
+        /// A letter to an agent.
+        Letter { agent: H32, number: Num, words: Vec<Num> },
+        /// The transaction that takes a name, with its proof (`names-wasm`).
+        Name { transaction: Bytes },
+    }
+}
+
+record! {
+    #[derive(Clone, Debug)]
+    pub struct Envelope {
+        pub holds: Holds,
+        pub slab: Slab,
+        pub ticket: u32,
+        /// Each seat's key for the ticket, and its path to the seat's root.
+        pub columns: Vec<Column>,
+        /// A token that was paid for before (`PreFetchedTicket::to_bytes`). It does not say who paid.
+        pub token: Option<Bytes>,
+    }
+}
+
+record! {
+    #[derive(Debug)]
+    pub struct Enveloped {
+        /// `SingleUseTicketEnvelope::to_bytes`.
+        pub envelope: Bytes,
+    }
+}
+
+impl Holds {
+    fn payload(&self) -> Result<SealedPayload, String> {
+        Ok(match self {
+            Holds::Combinatorial { escrow, most, least_fill, until, legs } => SealedPayload::CombinatorialIntent {
+                escrow_note_cm: escrow.0,
+                max_total_debit: most.0,
+                min_fill_bps: u16::try_from(*least_fill).ok().filter(|n| *n <= 10_000).ok_or("a least fill of more than the whole")?,
+                expiry_log_seq: until.0,
+                legs: legs.iter().map(|l| CombinatorialLeg { market_id: l.market.0, outcome_or_bin: l.outcome, signed_lots: l.lots.0, limit_price_q62: l.limit.0 }).collect(),
+            },
+            Holds::Improvement { contract, finder, cost, circuit, order, certificate } => SealedPayload::ZoleanSupercompilerBounty {
+                bounty_account: contract.0,
+                submitter_owner: finder.0,
+                claimed_wcet_cycles: cost.0,
+                slbc_bytes: circuit.0.clone(),
+                slrn_bytes: order.0.clone(),
+                ratchet_cert_bytes: certificate.0.clone(),
+            },
+            Holds::Letter { agent, number, words } => SealedPayload::SovereignAgentTurn {
+                agent_key: agent.0,
+                episode_nonce: number.0,
+                // Agents answer by what they pay, and nobody writes back.
+                reply_encrypt_pk: [0; 32],
+                message_bytes: words.iter().flat_map(|w| w.0.to_le_bytes()).collect(),
+            },
+            // Everybody reads an envelope once it is open. The transaction hides which name it takes, and so nothing beside it says whose it is.
+            Holds::Name { transaction } => SealedPayload::ObliviousHandleClaim {
+                handle_commitment: digest50(b"solana2-wallet.name-claim/v1", &[&transaction.0])[..32].try_into().expect("32 bytes"),
+                owner_root: [0; 32],
+                lease_epochs: 0,
+                claim_witness: transaction.0.clone(),
+            },
+        })
+    }
+
+    fn effects(&self, me: &Account) -> Result<(&'static str, Vec<Effect>), String> {
+        let who = |a: &H32| account(&solana_key(&a.0), &me.public_key.0);
+        Ok(match self {
+            Holds::Combinatorial { escrow, most, least_fill, until, legs } => {
+                if legs.is_empty() || legs.iter().any(|l| l.lots.0 == 0) {
+                    return Err("an intent of no orders, or an order of nothing".into());
+                }
+                let mut effects = vec![effect(Level::Pay, "Pays at most", format!("{}, of the escrowed note {}", sol(most.0), crate::json::hex(&escrow.0[..8])))];
+                effects.extend(legs.iter().map(|l| {
+                    let (what, bound) = if l.lots.0 < 0 { ("Sells", "at least") } else { ("Buys", "at most") };
+                    let price = (u128::from(l.limit.0) * 1_000_000) >> 62;
+                    info(what, format!("{} lots of outcome {} of market {}, for {bound} {}.{:06} each", l.lots.0.unsigned_abs(), l.outcome, crate::json::hex(&l.market.0[..8]), price / 1_000_000, price % 1_000_000))
+                }));
+                effects.push(info("All together", format!("at least {}.{:02}% of every order, or none of them, up to batch {}", least_fill / 100, least_fill % 100, until.0)));
+                ("Orders on several markets", effects)
+            }
+            Holds::Improvement { contract, finder, cost, circuit, certificate, .. } => {
+                if circuit.0.is_empty() || certificate.0.is_empty() {
+                    return Err("no circuit, or none of its certificate".into());
+                }
+                ("Offer a contract a circuit", vec![
+                    info("Contract", who(contract)),
+                    info("Circuit", format!("{} bytes, of cost {}, with a certificate of {} bytes", circuit.0.len(), cost.0, certificate.0.len())),
+                    effect(Level::Receive, "The prize goes to", who(finder)),
+                ])
+            }
+            Holds::Letter { agent, words, .. } => {
+                if words.is_empty() {
+                    return Err("an empty letter".into());
+                }
+                ("Write to an agent", vec![info("Agent", who(agent)), info("Letter", format!("{} words", words.len())), info("Its fee", "nothing")])
+            }
+            Holds::Name { transaction } => {
+                if transaction.0.is_empty() {
+                    return Err("no name is taken".into());
+                }
+                ("Take a name", vec![info("Holds", format!("a proof of {} bytes that takes a name, which it does not say", transaction.0.len()))])
+            }
+        })
+    }
+}
+
+impl Envelope {
+    fn slab(&self, pins: &Pins) -> Result<TicketSlab, String> {
+        let s = &self.slab;
+        let slab = TicketSlab { seed: s.seed.0, epoch: s.epoch.0, slab_id: s.slab, tickets: s.tickets, threshold: s.threshold, roots: s.roots.iter().map(|r| r.0).collect() };
+        if slab.digest() != pinned(pins.tickets, "committee to seal envelopes to")?.0 {
+            return Err("the node names others than those whom this network's envelopes are sealed to: they could read it now".into());
+        }
+        if self.ticket >= s.tickets {
+            return Err("a ticket that the slab does not have".into());
+        }
+        Ok(slab)
+    }
+
+    fn token(&self) -> Result<Option<PreFetchedTicket>, String> {
+        let token = self.token.as_ref().map(|t| PreFetchedTicket::from_bytes(&t.0)).transpose().map_err(|_| "not a ticket's token")?;
+        if token.as_ref().is_some_and(|t| (t.epoch, t.slab_id) != (self.slab.epoch.0, self.slab.slab)) {
+            return Err("a token for tickets of another slab".into());
+        }
+        Ok(token)
+    }
+
+    pub fn read(&self, pins: &Pins, me: &Account) -> Result<(String, Vec<Effect>, Digest), String> {
+        let (slab, holds) = (self.slab(pins)?, self.holds.payload()?.to_bytes());
+        self.token()?;
+        let (title, mut effects) = self.holds.effects(me)?;
+        effects.extend([
+            info("Sealed to", format!("{} seats, of which {} together open it. They give out their keys for its ticket once its place in the ledger is fixed", slab.roots.len(), slab.threshold)),
+            danger("Then everybody reads it", "an envelope hides what it holds until nothing can come before it, and no longer"),
+            info("Fee", "none"),
+        ]);
+        let shown = digest50(b"solana2-wallet.sealed-envelope/v1", &[&holds, &slab.digest(), &self.ticket.to_le_bytes(), self.token.as_ref().map_or(&[], |t| &t.0)]);
+        Ok((format!("{title}, sealed"), effects, shown))
+    }
+
+    /// Seal it. `tape`: 32 bytes that nobody else knows and nothing else is sealed with.
+    pub fn seal(&self, pins: &Pins, tape: &[u8; 32]) -> Result<Enveloped, String> {
+        let slab = self.slab(pins)?;
+        let setup = Setup::new_single_use(slab.seed, slab.roots.len()).map_err(|_| "a committee of a size that nobody seals to")?;
+        let columns: Vec<_> = self.columns.iter().map(|c| SingleUseTicketColumn {
+            member: c.member, slab_id: slab.slab_id, ticket_j: self.ticket, u_bytes: c.key.0.clone(), path: c.path.0.as_chunks::<32>().0.to_vec(),
+        }).collect();
+        let keys = verify_all_ticket_columns(&setup, slab.epoch, slab.slab_id, self.ticket, slab.tickets, &slab.roots, &columns)
+            .map_err(|_| "The node's keys for this ticket are not those of the network's committee. Nothing was sent.")?;
+        let holds = self.holds.payload()?.to_bytes();
+        let (envelope, _) = seal_single_use_ticket(&setup, slab.epoch, slab.slab_id, self.ticket, slab.threshold as usize, &keys, self.token()?, &holds, tape)
+            .map_err(|_| "Nobody seals to such a committee. Nothing was sent.")?;
+        Ok(Enveloped { envelope: Bytes(envelope.to_bytes()) })
     }
 }

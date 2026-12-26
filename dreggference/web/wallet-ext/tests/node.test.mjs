@@ -35,11 +35,11 @@ test("a node is on https or this machine", () => {
 test("a pin has the ledger's programs, or was made before there were any", () => {
   const h = n => "11".repeat(n), old = { name: "n", rpc: "https://rpc.example", sequencer: "https://node.example", bridge: h(32), vault: h(32), chain: h(50), instance: h(32), anchor: h(156) };
   assert.deepEqual([readNetwork(old).solana, readNetwork(old).programs], [null, []]);
-  assert.deepEqual(readNetwork({ ...old, solana: h(50), programs: [h(32)], more: 1 }), { ...old, solana: h(50), programs: [h(32)], oneTime: false, notes: true, sealers: null });
-  assert.equal(readNetwork({ ...old, sealers: h(32) }).sealers, h(32));
+  assert.deepEqual(readNetwork({ ...old, solana: h(50), programs: [h(32)], more: 1 }), { ...old, solana: h(50), programs: [h(32)], oneTime: false, notes: true, sealers: null, tickets: null });
+  assert.deepEqual(["sealers", "tickets"].map(k => readNetwork({ ...old, [k]: h(32) })[k]), [h(32), h(32)]);
   // A network of one-time keys has private notes only where its pin says so.
   assert.deepEqual([{}, { notes: true }].map(x => readNetwork({ ...old, oneTime: true, ...x })).map(n => [n.oneTime, n.notes]), [[true, false], [true, true]]);
-  for (const bad of [{ programs: [h(32)] }, { solana: h(50), programs: [h(31)] }, { solana: h(32) }, { solana: h(50), programs: {} }, { oneTime: "yes" }, { sealers: h(50) }, { sealers: true }]) assert.throws(() => readNetwork({ ...old, ...bad }));
+  for (const bad of [{ programs: [h(32)] }, { solana: h(50), programs: [h(31)] }, { solana: h(32) }, { solana: h(50), programs: {} }, { oneTime: "yes" }, { sealers: h(50) }, { sealers: true }, { tickets: h(50) }]) assert.throws(() => readNetwork({ ...old, ...bad }));
 });
 
 test("the wallet keeps which one-time keys signed, in each vault, before it gives a signature", async () => {
