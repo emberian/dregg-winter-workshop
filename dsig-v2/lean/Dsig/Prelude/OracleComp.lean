@@ -33,7 +33,7 @@ Handlers interpret syntax trees directly into finite coin-indexed distributions 
   (`eufCmaReduction_advantage_bound`);
 * `decisionRule_exposure_lt_threshold`, `voteRule_exposure_lt_threshold`, and `kemReleaseReduction`:
   adaptive-corruption BFT share-exposure invariants `f + e < k` (with the six-round natural-rule
-  refuter `tooth_naturalRule_six_round_all_shares_leaked`) composed with the exact `M`-slot to
+  refuter `tooth_naturalRule_six_round_all_shares_leaked`) and the separate exact `M`-slot to
   single-key `IND-CCA` KEM advantage reduction (`kemReleaseReduction_advantage_eq`).
 -/
 
@@ -1851,56 +1851,151 @@ theorem decisionRule_exposure_lt_threshold {n : Nat} {Slot Block : Type}
   rw [st.advShares_eq_corrupt_add_exposure s, hZeroExp]
   omega
 
-/-- **Vote-Rule Exposure Bound (`voteRule_exposure_lt_threshold`, Result 3(ii) of `pqtr`).**
-Under state-local locking C2 (if more than `f` still-honest validators cast a locked vote for index
-`idx = (h, r, v)`, every honest decision at height `h` equals `v`), adaptive corruption budget
-`corruptCount ≤ f`, and threshold `k = 2 * f + 1`, in every state where a still-honest validator
-has decided a conflicting block `w ≠ v`, `honestExposure ≤ f` and `advShares ≤ 2 * f < k`. -/
-theorem voteRule_exposure_lt_threshold {n : Nat} {Round Block : Type} [DecidableEq Block]
+/-- Count distinct still-honest locked voters, independently of any publications. -/
+def honestVotes {n : Nat} {Round Block : Type} (isCorrupt : Fin n → Bool)
+    (voted : Fin n → Round → Block → Bool) (r : Round) (u : Block) : Nat :=
+  countBadFin n (fun v => !isCorrupt v && voted v r u)
+
+/-- Each honest publisher must be among the locked voters for this very round and block.
+A validator can vote without publishing. -/
+theorem ShareExposureState.honestExposure_le_honestVotes {n : Nat} {Round Block : Type}
+    (st : ShareExposureState n (Round × Block)) (voted : Fin n → Round → Block → Bool)
+    (hRule : ∀ v r u, st.isCorrupt v = false → st.published v (r, u) = true → voted v r u = true)
+    (r : Round) (u : Block) :
+    st.honestExposure (r, u) ≤ honestVotes st.isCorrupt voted r u := by
+  unfold honestExposure honestVotes countBadFin countBad
+  apply qsum_le_qsum
+  intro v
+  dsimp only [id_eq]
+  by_cases hc : st.isCorrupt v = true
+  · simp [hc]
+  by_cases hp : st.published v (r, u) = true
+  · simp [hc, hp, hRule v r u (Bool.eq_false_iff.mpr hc) hp]
+  · simp [hp]
+
+/-- **Vote-rule exposure bound** (Result 3(ii) of `pqtr`). C2 is a property of votes
+and decisions alone. The release rule ties a publication to the sender's locked vote
+at the same height, round and block. Only seats still honest in this state count
+towards C2, even when they published before a corruption. -/
+theorem voteRule_exposure_lt_threshold {n : Nat} {Round Block : Type}
     (st : ShareExposureState n (Round × Block))
     (decided : Fin n → Option Block)
+    (voted : Fin n → Round → Block → Bool)
     (f : Nat)
     (hCorrupt : st.corruptCount ≤ f)
-    (hLockC2 : ∀ r u, f < st.honestExposure (r, u) →
+    (hRule : ∀ v r u, st.isCorrupt v = false → st.published v (r, u) = true → voted v r u = true)
+    (hLockC2 : ∀ r u, f < honestVotes st.isCorrupt voted r u →
       ∀ v b, st.isCorrupt v = false → decided v = some b → b = u)
     (r : Round) (u w : Block) (hConflict : u ≠ w)
     (vDec : Fin n) (hHonestDec : st.isCorrupt vDec = false) (hDecW : decided vDec = some w) :
     st.honestExposure (r, u) ≤ f ∧ st.advShares (r, u) < 2 * f + 1 := by
-  have hExpLe : st.honestExposure (r, u) ≤ f := by
-    by_cases hGt : f < st.honestExposure (r, u)
-    · have hEq := hLockC2 r u hGt vDec w hHonestDec hDecW
-      exact absurd hEq.symm hConflict
-    · omega
+  have hv : honestVotes st.isCorrupt voted r u ≤ f := Nat.le_of_not_lt fun hGt =>
+    hConflict (hLockC2 r u hGt vDec w hHonestDec hDecW).symm
+  have he := Nat.le_trans (st.honestExposure_le_honestVotes voted hRule r u) hv
   rw [st.advShares_eq_corrupt_add_exposure (r, u)]
   omega
 
-/-- **Six-Round Natural-Rule Attack `#tooth` (`tooth_naturalRule_six_round_all_shares_leaked`).**
-Mechanizes Result 1 / Table 1 row 1 of `pqtr` at `f = 1, n = 4`: validators `0, 1, 2` (honest) lock
-and precommit `u` one by one in rounds `0, 2, 4` while validator `3` is corrupt, and validators
-`0, 1, 3` lawfully relock and decide `w` in round `5`. When shares are indexed by `(h, a)` without
-the round, all `4` shares of `u` leak (`advShares = 4`), violating `advShares < k` for every
-`k ≤ 4`! -/
+/-! ### A six-round replay at one height
+
+The strict guards and trace are those of `Tendermint_Model.thy` in
+`docs/papers/consensus-release/isabelle/coupling`. We restrict to synchronous
+batches of sends, with the proposal supplied externally and validator 3 corrupt.
+All three honest validators send one prevote and one precommit per round. An
+omitted honest sender sends nil, so both timeout guards (three distinct senders)
+hold. Only the non-nil votes below can count towards a lock or a decision.
+Validator 0 receives the first decision quorum. -/
+
+namespace VoteReplay
+
+def corrupt (v : Fin 4) : Bool := v == 3
+
+structure Round where
+  block : Bool
+  validRound : Option Nat
+  prevotes : List (Fin 4)
+  precommits : List (Fin 4)
+
+def quorum (senders : List (Fin 4)) : Bool :=
+  decide (3 ≤ countBadFin 4 senders.contains)
+
+structure State where
+  history : List Round := []
+  decision : Option (Nat × Bool) := none
+
+/-- The latest non-nil precommit determines the validator's lock. -/
+def State.lock (s : State) (v : Fin 4) : Option (Nat × Bool) :=
+  (s.history.zipIdx.reverse.find? (fun p => p.1.precommits.contains v)).map
+    (fun p => (p.2, p.1.block))
+
+/-- A valid round must precede this round and certify this proposal. Changing
+the locked block also requires that the certificate be at least as new as the lock. -/
+def mayPrevote (s : State) (r : Round) (v : Fin 4) : Bool :=
+  let compatible := match s.lock v with
+    | none => true
+    | some (j, b) => b == r.block || r.validRound.any (fun i => decide (j ≤ i))
+  corrupt v || (compatible && match r.validRound with
+    | none => true
+    | some i => s.history[i]?.any (fun old => old.block == r.block && quorum old.prevotes))
+
+/-- Only a quorum of this round's prevotes licenses an honest non-nil precommit.
+The decision is computed from precommits, never supplied by the trace. -/
+def advance (s : State) (r : Round) : Option State :=
+  if s.decision.isNone && decide r.prevotes.Nodup && decide r.precommits.Nodup &&
+      r.prevotes.all (mayPrevote s r) && (r.precommits.all corrupt || quorum r.prevotes) then
+    some ⟨s.history ++ [r], if quorum r.precommits then some (s.history.length, r.block) else none⟩
+  else none
+
+def replay (rs : List Round) : Option State := rs.foldlM advance {}
+
+def six : List Round := [
+  ⟨false, none,   [0,1,3], [0]⟩,
+  ⟨true,  none,   [1,2,3], []⟩,
+  ⟨false, some 0, [0,1,3], [1]⟩,
+  ⟨true,  some 1, [0,2,3], []⟩,
+  ⟨false, some 2, [0,1,3], [2]⟩,
+  ⟨true,  some 3, [0,1,3], [0,1,3]⟩]
+
+def State.voted (s : State) (v : Fin 4) (i : Fin 6) (b : Bool) : Bool :=
+  s.history[i.val]?.any (fun r => r.block == b && r.precommits.contains v)
+
+def State.decided (s : State) (v : Fin 4) : Option Bool :=
+  if v == 0 then s.decision.map Prod.snd else none
+
+def State.byRound (s : State) : ShareExposureState 4 (Fin 6 × Bool) :=
+  ⟨corrupt, fun v slot => s.voted v slot.1 slot.2⟩
+
+def State.byBlock (s : State) : ShareExposureState 4 Bool :=
+  ⟨corrupt, fun v b => s.history.any (fun r => r.block == b && r.precommits.contains v)⟩
+
+/-- In round 5, the older certificate from round 1 cannot move validator 1's
+round-2 lock. Removing the third prevote in round 0 also invalidates the replay. -/
+#tooth tooth_replay_guards :
+    replay (six.take 5 ++ [⟨true, some 1, [0,1,3], [0,1,3]⟩]) = none ∧
+    replay (⟨false, none, [0,1], [0]⟩ :: six.tail) = none := by
+  exact ⟨rfl, rfl⟩
+
+end VoteReplay
+
+open VoteReplay in
+/-- The same checked execution has all four shares for the losing block when
+rounds are pooled, but stays below three for every separate losing slot. -/
 #tooth tooth_naturalRule_six_round_all_shares_leaked :
-    let st : ShareExposureState 4 Bool := {
-      isCorrupt := fun v => v.val == 3
-      published := fun v slotIsU =>
-        if slotIsU then (v.val == 0 || v.val == 1 || v.val == 2)
-        else (v.val == 0 || v.val == 1)
-    }
-    st.corruptCount = 1 ∧
-    st.honestExposure true = 3 ∧
-    st.advShares true = 4 ∧
-    (∀ k : Nat, k ≤ 4 → ¬ (st.advShares true < k)) := by
-  dsimp only
-  have h1 : (ShareExposureState.mk (n := 4) (Slot := Bool) (fun v => v.val == 3)
-    (fun v s => if s then (v.val == 0 || v.val == 1 || v.val == 2) else (v.val == 0 || v.val == 1))).corruptCount = 1 := by decide
-  have h2 : (ShareExposureState.mk (n := 4) (Slot := Bool) (fun v => v.val == 3)
-    (fun v s => if s then (v.val == 0 || v.val == 1 || v.val == 2) else (v.val == 0 || v.val == 1))).honestExposure true = 3 := by decide
-  have h3 : (ShareExposureState.mk (n := 4) (Slot := Bool) (fun v => v.val == 3)
-    (fun v s => if s then (v.val == 0 || v.val == 1 || v.val == 2) else (v.val == 0 || v.val == 1))).advShares true = 4 := by decide
-  refine ⟨h1, h2, h3, fun k hk hlt => ?_⟩
-  rw [h3] at hlt
-  omega
+    ∃ s, replay six = some s ∧ s.history.length = 6 ∧
+      s.decision = some (5, true) ∧ s.decided 0 = some true ∧
+      s.voted 0 0 false = true ∧ s.voted 1 2 false = true ∧ s.voted 2 4 false = true ∧
+      s.byBlock.corruptCount = 1 ∧ s.byBlock.honestExposure false = 3 ∧
+      s.byBlock.advShares false = 4 ∧
+      (∀ k : Nat, k ≤ 4 → ¬ (s.byBlock.advShares false < k)) ∧
+      (∀ r : Fin 6, s.byRound.honestExposure (r, false) ≤ 1 ∧
+        s.byRound.advShares (r, false) < 3) := by
+  let s : State := ⟨six, some (5, true)⟩
+  have hfour : s.byBlock.advShares false = 4 := by decide
+  refine ⟨s, rfl, rfl, rfl, rfl, rfl, rfl, rfl, by decide, by decide, hfour, ?_, ?_⟩
+  · intro k hk hlt
+    omega
+  · intro r
+    exact voteRule_exposure_lt_threshold s.byRound s.decided s.voted 1 (by decide)
+      (fun _ _ _ _ h => h) (by decide) r false true (by decide) 0 rfl rfl
 
 /-! ### Multi-Slot Threshold Key-Release Game → Single-Key `IND-CCA` KEM Reduction -/
 
@@ -3102,7 +3197,9 @@ end Dsig.Prelude.OracleComp
   Dsig.Prelude.OracleComp.eufCmaReduction_advantage_bound
   Dsig.Prelude.OracleComp.ShareExposureState.advShares_eq_corrupt_add_exposure
   Dsig.Prelude.OracleComp.decisionRule_exposure_lt_threshold
+  Dsig.Prelude.OracleComp.ShareExposureState.honestExposure_le_honestVotes
   Dsig.Prelude.OracleComp.voteRule_exposure_lt_threshold
+  Dsig.Prelude.OracleComp.VoteReplay.tooth_replay_guards
   Dsig.Prelude.OracleComp.tooth_naturalRule_six_round_all_shares_leaked
   Dsig.Prelude.OracleComp.kemReleaseReduction_advantage_eq
   Dsig.Prelude.OracleComp.tooth_overBudget_adversary_refused
