@@ -7,6 +7,7 @@ import PanZk.ZkLean.HolographicVault
 import PanZk.ZkLean.ParetoRatchetFloor
 import PanZk.ZkLean.UpgradeFloor
 import PanZk.ZkLean.VkRefinement
+import PanZk.ZkLean.WordRatchetFloor
 
 /-! `zolean-genesis-emit [--check] OUTDIR`: the environment roots and goal hashes that receivers of `.zolean` proofs pin, computed by
 `PanZk.ZkLean.HolographicEnv` (TurboSHAKE over the Lean definitions of `Env` and `Expr`).
