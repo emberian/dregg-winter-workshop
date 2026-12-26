@@ -386,6 +386,120 @@ def stepOf (B : List SlabLin) (N : Nat) : S → Nat → Step B
   | .accept, _ => acceptX
   | .reject _, _ => refuseX
 
+/-! Compile a liveness transfer and a code builder together. Applying the transfer
+at a sequence or loop boundary no longer revisits the entire child statement. -/
+
+private structure Live where
+  gen : Nat
+  kill : Option Nat  -- none cuts off all following uses (a terminating statement)
+
+private def Live.run (t : Live) (out : Nat) : Nat :=
+  match t.kill with
+  | none => t.gen
+  | some k => (out ^^^ (out &&& k)) ||| t.gen
+
+private def Live.add (x : Nat) : Live := ⟨x, some 0⟩
+
+private def Live.seq (a b : Live) : Live :=
+  ⟨a.run b.gen, a.kill.bind fun k => b.kill.map (k ||| ·)⟩
+
+private def Live.join (a b : Live) : Live :=
+  ⟨a.gen ||| b.gen, match a.kill, b.kill with
+    | some x, some y => some (x &&& y)
+    | none, k | k, none => k⟩
+
+private theorem Live.run_add (x out : Nat) : (Live.add x).run out = out ||| x := by
+  simp [Live.add, Live.run]
+
+private theorem Live.run_seq (a b : Live) (out : Nat) :
+    (a.seq b).run out = a.run (b.run out) := by
+  obtain ⟨x, _ | k⟩ := a <;> obtain ⟨y, _ | l⟩ := b <;> simp [Live.seq, Live.run]
+  apply Nat.eq_of_testBit_eq
+  intro i
+  simp only [Nat.testBit_xor, Nat.testBit_and, Nat.testBit_or]
+  cases out.testBit i <;> cases k.testBit i <;> cases l.testBit i <;> cases y.testBit i <;> rfl
+
+private theorem Live.run_join (a b : Live) (out : Nat) :
+    (a.join b).run out = a.run out ||| b.run out := by
+  obtain ⟨x, _ | k⟩ := a <;> obtain ⟨y, _ | l⟩ := b <;>
+    apply Nat.eq_of_testBit_eq <;> intro i <;> simp [Live.join, Live.run] <;>
+    cases out.testBit i <;> cases x.testBit i <;> cases y.testBit i <;>
+    (try cases k.testBit i) <;> (try cases l.testBit i) <;> rfl
+
+private theorem Live.run_set (x v out : Nat) :
+    (Live.mk v (some (1 <<< x))).run out =
+      (if out.testBit x then out ^^^ (1 <<< x) else out) ||| v := by
+  have h : out &&& (1 <<< x) = if out.testBit x then 1 <<< x else 0 := by
+    apply Nat.eq_of_testBit_eq
+    intro i
+    by_cases hi : i = x
+    · subst i; cases e : out.testBit x <;> simp [e]
+    · have hz : (1 <<< x : Nat).testBit i = false := by
+        rw [Nat.shiftLeft_eq, Nat.one_mul, Nat.testBit_two_pow]
+        simp [Ne.symm hi]
+      split <;> simp only [Nat.testBit_and, hz, Bool.and_false, Nat.zero_testBit]
+  simp only [Live.run, h]
+  split <;> simp
+
+private theorem args_live (as : List E) (out : Nat) :
+    as.foldl (fun n a => n ||| a.reads) out = out ||| as.foldl (fun n a => n ||| a.reads) 0 := by
+  induction as generalizing out with
+  | nil => simp
+  | cons a as ih =>
+    rw [List.foldl_cons, List.foldl_cons, ih (out ||| a.reads), Nat.zero_or, ih a.reads, Nat.or_assoc]
+
+private def planSteps (B : List SlabLin) (N : Nat) : S → Live × (Nat → Step B)
+  | .skip => (.add 0, fun _ => skipX)
+  | .set x a => (⟨a.reads, some (1 <<< x)⟩, fun _ => setX x a)
+  | .st w b o a => (.add (1 <<< b ||| a.reads), fun _ => storeX w b o a)
+  | .req c _ => (.add c.reads, fun _ => requireX c)
+  | .seq a b =>
+    let x := planSteps B N a
+    let y := planSteps B N b
+    (x.1.seq y.1, fun out => seqX (x.2 (y.1.run out)) (y.2 out))
+  | .ite c t e =>
+    let x := planSteps B N t
+    let y := planSteps B N e
+    ((Live.add c.reads).seq (x.1.join y.1), fun out => iteX out.testBit c (x.2 out) (y.2 out))
+  | .while c b =>
+    let y := planSteps B N b
+    let x := Live.add c.reads
+    let x := x.join (y.1.seq x)
+    let l := x.join (y.1.seq x)
+    (l, fun out => whileX out.testBit c (y.2 (l.run out)) N)
+  | .repeat b c =>
+    let y := planSteps B N b
+    let x := Live.add c.reads
+    let x := x.join (y.1.seq x)
+    let l := y.1.seq (x.join (y.1.seq x))
+    (l, fun out => repeatX out.testBit (y.2 (out ||| c.reads ||| l.run out)) c N)
+  | .sys _ f as => (.add (as.foldl (fun n a => n ||| a.reads) 0), fun _ _ _ _ => .error s!"function {f} of the runtime")
+  | .accept => (⟨0, none⟩, fun _ => acceptX)
+  | .reject _ => (⟨0, none⟩, fun _ => refuseX)
+
+private theorem planSteps_eq (B : List SlabLin) (N : Nat) (s : S) :
+    (∀ out, (planSteps B N s).1.run out = s.live out) ∧
+    (∀ out, (planSteps B N s).2 out = stepOf B N s out) := by
+  induction s with
+  | sys _ _ as => exact ⟨fun out => (Live.run_add _ out).trans (args_live as out).symm, fun _ => rfl⟩
+  | ite c t e ht he =>
+    simp only [planSteps, Live.run_seq, Live.run_join, Live.run_add, ht.1, ht.2, he.1, he.2, S.live, stepOf]
+    exact ⟨fun _ => (Nat.or_comm _ _).trans (Nat.or_assoc _ _ _).symm, fun _ => trivial⟩
+  | seq a b ha hb =>
+    simp only [planSteps, Live.run_seq, ha.1, ha.2, hb.1, hb.2, S.live, stepOf, implies_true, and_self]
+  | «while» c b hb | «repeat» b c hb =>
+    simp only [planSteps, Live.run_seq, Live.run_join, Live.run_add, hb.1, hb.2, stepOf, S.live, implies_true, and_self]
+  | set x a => exact ⟨fun out => Live.run_set x a.reads out, fun _ => rfl⟩
+  | st => simp [planSteps, Live.run_add, S.live, stepOf, Nat.or_assoc]
+  | skip | req => simp [planSteps, Live.run_add, S.live, stepOf]
+  | accept | reject => exact ⟨fun _ => rfl, fun _ => rfl⟩
+
+private def plannedSteps (B : List SlabLin) (N : Nat) (s : S) := (planSteps B N s).2
+
+@[csimp] private theorem stepOf_eq_planned : stepOf = plannedSteps := by
+  funext B N s out
+  exact ((planSteps_eq B N s).2 out).symm
+
 /-! ## The circuit -/
 
 /-- The region's words before: argument `i` and what follows it from word `i` on, the state from word `j` on. -/
