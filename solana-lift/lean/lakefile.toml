@@ -200,3 +200,8 @@ root = "SolanaCfgWitMain"
 [[lean_exe]]
 name = "solana-cfg-mapped-test"
 root = "SolanaCfgMappedTest"
+
+# Check owner and length certificates for token CPIs on both input layouts.
+[[lean_exe]]
+name = "solana-token-frames"
+root = "SolanaTokenFrames"
