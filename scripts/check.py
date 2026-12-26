@@ -1186,14 +1186,16 @@ def artifacts(src):
     yet, as a caller sent it."""
     with I.stored(read=True):
         has = set((I.LOOP / "outputs").read_text().split("\n"))
-        for f in (W / "extra").rglob("*"):
+        sent = [f for f in (W / "extra").rglob("*") if f.is_file()]
+        # A file that has been committed since a caller sent it is Git's: the old copy was laid over it in every tree (rollup_anchors.txt, 2026-12-26).
+        kept = set(I.git("ls-files", "-z", "--", *(str(f.relative_to(W / "extra")) for f in sent), tree=src).split("\0")) if sent else set()
+        for f in sent:
             r = str(f.relative_to(W / "extra"))
-            if f.is_file():
-                if r in has or any(r.startswith(x) for x in has if x.endswith("/")) and (I.ARTS / r).exists():
-                    f.unlink()
-                elif not (src / r).exists() or (src / r).read_bytes() != f.read_bytes():
-                    (src / r).parent.mkdir(parents=True, exist_ok=True)
-                    shutil.copyfile(f, src / r)
+            if r in kept or r in has or any(r.startswith(x) for x in has if x.endswith("/")) and (I.ARTS / r).exists():
+                f.unlink()
+            elif not (src / r).exists() or (src / r).read_bytes() != f.read_bytes():
+                (src / r).parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(f, src / r)
         mark, now = src.parent / "emitted.json", (I.LOOP / "emitted.json").read_text()
         if not mark.exists() or mark.read_text() != now:
             I.copy_new(I.LOOP / "outputs", I.ARTS, src, json.loads(mark.read_text()).get("rev") if mark.exists() else None)

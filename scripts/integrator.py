@@ -898,7 +898,9 @@ def followed():
         S["unbuilt"] = [p for p in lean_projects(LEAN / "src") if f"lean:{p}" not in got]
 
 
-CHECK_STEPS = ("cargo:standalone", "cargo:wasm", "cargo:features") if LIGHT_PART else ("cargo:vulkan",)
+# `cargo:vulkan` is checked on the server that has the light gates, in a thread beside its tests. In the emission's loop it ran only when main had not moved
+# during an emission, which on 2026-12-26 was never: a red of 09:26 was not looked at again all day. A machine that does all of hbox's part still has it there.
+CHECK_STEPS = ("cargo:standalone", "cargo:wasm", "cargo:features", *(["cargo:vulkan"] if LIGHT_BOX else [])) if LIGHT_PART else () if BOX or GPU else ("cargo:vulkan",)
 CHECK_ROOT = GATE if LIGHT_PART else LEAN                 # the tree they read: its src is at the commit
 CHECK_TARGET = GATE / "target-checks" if LIGHT_PART else ROOT / "target-head"
 
@@ -2946,7 +2948,7 @@ def run():
     S["role"] = ROLE
     if BOX:
         (LEAN / "logs").mkdir(parents=True, exist_ok=True)
-        S["lean"] = {k: x for k, x in S["lean"].items() if k == "cargo:vulkan"}      # the rest is told by hbox, where the desk's machines bring what they built
+        S["lean"] = {}                                   # told by hbox, where the desk's machines bring what they built
     if GPU:
         S["emit"] = {}
     if BOX or GPU:                                       # what the other of the two runs from now on is not told, queued or run here
@@ -2958,7 +2960,7 @@ def run():
         c = (d / "rev").read_text().split()[1]
         note({n: g for n, g in steps_of(d, c).items() if S["lean"].get(n, {}).get("log") != g["log"]}, c)
     S["wide"] = S["wide"] or {}
-    for k in [k for k in S["lean"] if not LIGHT_PART and not re.match(r"cargo:(workspace$|vulkan)|lean:|read:", k)]:      # the light part's
+    for k in [k for k in S["lean"] if not LIGHT_PART and not re.match(r"cargo:workspace$|lean:|read:" if BOX or GPU else r"cargo:(workspace$|vulkan)|lean:|read:", k)]:      # the light part's
         del S["lean"][k]
     (LOOP / "rustc-leaf").write_text(LEAF_RUSTC)
     (LOOP / "rustc-leaf").chmod(0o755)
