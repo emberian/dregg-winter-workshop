@@ -30,7 +30,10 @@ layout(push_constant) uniform Push {
     uint in_off;
     uint out_off;
     uint pad0;
+    layout(offset = 32) uint dispatchGroups;
 } pc;
+
+#include "include/dispatch.glsl"
 
 void layer(uint th) {
     uint xk[FP_LIMBS];
@@ -82,8 +85,9 @@ void layer(uint th) {
 }
 
 void main() {
-    uint stride = gl_NumWorkGroups.x * 64u;
-    for (uint th = gl_GlobalInvocationID.x; th < pc.threads; th += stride) {
+    if (dsigGroupID() >= pc.dispatchGroups) return;
+    uint stride = pc.dispatchGroups * 64u;
+    for (uint th = dsigGlobalX(); th < pc.threads; th += stride) {
         layer(th);
     }
 }

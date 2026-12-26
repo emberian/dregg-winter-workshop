@@ -1,4 +1,5 @@
 #version 460
+#extension GL_GOOGLE_include_directive : require
 #extension GL_ARB_gpu_shader_int64 : require
 
 // C = A*B, A0*B0 + A0*B1 + A1*B0, or X1*A + X2*B modulo 2^61 - 1.
@@ -18,7 +19,10 @@ layout(push_constant) uniform Push {
     uint n;
     uint k;
     uint mode; // 0: single, 1: replicated three-term, 2: independent two-term; bit 2: transposed B
+    layout(offset = 32) uint dispatchGroups;
 } pc;
+
+#include "include/dispatch.glsl"
 
 const uint MODE_REPLICATED = 1u;
 const uint MODE_SUM2 = 2u;
@@ -78,9 +82,10 @@ uint right_index(uint bcol, uint kidx) {
 }
 
 void main() {
+    if (dsigGroupID() >= pc.dispatchGroups) return;
     uint tiles_x = (pc.n + 15u) / 16u;
-    uint tile_x = gl_WorkGroupID.x % tiles_x;
-    uint tile_y = gl_WorkGroupID.x / tiles_x;
+    uint tile_x = dsigGroupID() % tiles_x;
+    uint tile_y = dsigGroupID() / tiles_x;
     uint row = tile_y * 16u + gl_LocalInvocationID.y;
     uint col = tile_x * 16u + gl_LocalInvocationID.x;
     uint lane = gl_LocalInvocationID.y;

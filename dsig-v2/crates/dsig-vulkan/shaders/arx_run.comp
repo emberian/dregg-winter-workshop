@@ -1,4 +1,5 @@
 #version 460
+#extension GL_GOOGLE_include_directive : require
 #extension GL_ARB_gpu_shader_int64 : require
 #extension GL_EXT_control_flow_attributes : require
 
@@ -53,7 +54,10 @@ layout(push_constant) uniform Push {
     uint pad0;
     uint pad1;
     uint pad2;
+    layout(offset = 32) uint dispatchGroups;
 } pc;
+
+#include "include/dispatch.glsl"
 
 shared uint64_t sh_slot[MAX_SLOTS * LANES];
 
@@ -89,15 +93,15 @@ void put(uint p, uint64_t x) {
     bool in_b = (pl >> 31) != 0u;
     uint bit = pl & 0x7FFFFFFFu;
     for (uint h = 0u; h < per; ++h) {
-        uint i = g * per + h;
-        uint at = (i << (in_b ? sb : sa)) + bit;
-        uint word = (in_b ? pc.seg_b_at : pc.seg_a_at) + (at >> 6u);
+        // Keep bit addresses wide until converted to a word index.
+        uint64_t at = ((uint64_t(g) * per + h) << (in_b ? sb : sa)) + bit;
+        uint word = (in_b ? pc.seg_b_at : pc.seg_a_at) + uint(at >> 6u);
         uint64_t v = (x >> (h * w)) & lo;
         if (w == 64u) {
             table[2u * word] = uint(v);
             table[2u * word + 1u] = uint(v >> 32);
         } else {
-            table[2u * word + ((at >> 5u) & 1u)] = uint(v);
+            table[2u * word + uint((at >> 5u) & 1ul)] = uint(v);
         }
     }
 }
@@ -140,7 +144,8 @@ void add_in(uint64_t x, uint64_t y, uint64_t cin, uint64_t top, out uint64_t sum
 }
 
 void main() {
-    g = gl_GlobalInvocationID.x;
+    if (dsigGroupID() >= pc.dispatchGroups) return;
+    g = dsigGlobalX();
     lane = gl_LocalInvocationID.x;
     if (g >= pc.groups) return;
     w = prog[0];

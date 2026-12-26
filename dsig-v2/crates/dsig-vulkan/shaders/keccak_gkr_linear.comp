@@ -17,15 +17,19 @@ layout(std430, set = 0, binding = 2) writeonly buffer U { uint64_t u[]; };
 layout(push_constant) uniform Push {
     uint layers;
     uint layer;
+    layout(offset = 32) uint dispatchGroups;
 } pc;
+
+#include "include/dispatch.glsl"
 
 #include "include/keccak_gkr.glsl"
 
 shared uint64_t par[320];
 
 void main() {
+    if (dsigGroupID() >= pc.dispatchGroups) return;
     uint tid = gl_LocalInvocationID.x;
-    uint b = gl_WorkGroupID.x;
+    uint b = dsigGroupID();
     uint base = (b * pc.layers + pc.layer) * 1600u;
     par[tid] = trace[base + tid] ^ trace[base + tid + 320u] ^ trace[base + tid + 640u] ^ trace[base + tid + 960u]
         ^ trace[base + tid + 1280u];

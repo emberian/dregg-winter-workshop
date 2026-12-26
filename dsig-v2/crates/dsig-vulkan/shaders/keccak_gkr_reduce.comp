@@ -1,4 +1,5 @@
 #version 460
+#extension GL_GOOGLE_include_directive : require
 
 // XOR of the per-range partial sums of keccak_gkr_grid: out[i] = XOR_r partial[r n + i].
 
@@ -10,10 +11,14 @@ layout(std430, set = 0, binding = 1) writeonly buffer Out { uint out_w[]; };
 layout(push_constant) uniform Push {
     uint n;
     uint ranges;
+    layout(offset = 32) uint dispatchGroups;
 } pc;
 
+#include "include/dispatch.glsl"
+
 void main() {
-    uint i = gl_GlobalInvocationID.x;
+    if (dsigGroupID() >= pc.dispatchGroups) return;
+    uint i = dsigGlobalX();
     if (i >= pc.n) {
         return;
     }

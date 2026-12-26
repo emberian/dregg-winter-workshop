@@ -27,18 +27,22 @@ layout(push_constant) uniform Push {
     uint leaf_words;
     uint domain;
     uint pad;
+    layout(offset = 32) uint dispatchGroups;
 } pc;
+
+#include "include/dispatch.glsl"
 
 #ifndef TREE_SALTED
 shared uint64_t sh_rows[64 * 17];
 #endif
 
 void main() {
+    if (dsigGroupID() >= pc.dispatchGroups) return;
 #ifdef TREE_SALTED
-    uint j = gl_GlobalInvocationID.x;
+    uint j = dsigGlobalX();
 #else
     uint t = gl_LocalInvocationID.x;
-    uint wg = gl_WorkGroupID.x;
+    uint wg = dsigGroupID();
     uint j = wg * 64u + t;
 
     if (pc.leaf_words <= 16u && (wg + 1u) * 64u <= pc.leaves) {

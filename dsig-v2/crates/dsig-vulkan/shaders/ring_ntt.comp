@@ -27,7 +27,10 @@ layout(push_constant) uniform Push {
     uint pad0;
     uint pad1;
     uint pad2;
+    layout(offset = 32) uint dispatchGroups;
 } pc;
+
+#include "include/dispatch.glsl"
 
 shared uint64_t raw[70];
 shared uint64_t lo[128];
@@ -124,8 +127,9 @@ void transform(uint t, uint ring) {
 }
 
 void main() {
+    if (dsigGroupID() >= pc.dispatchGroups) return;
     uint t = gl_LocalInvocationID.x;
-    for (uint ring = gl_WorkGroupID.x; ring < pc.rings; ring += gl_NumWorkGroups.x) {
+    for (uint ring = dsigGroupID(); ring < pc.rings; ring += pc.dispatchGroups) {
         transform(t, ring);
         barrier();
     }

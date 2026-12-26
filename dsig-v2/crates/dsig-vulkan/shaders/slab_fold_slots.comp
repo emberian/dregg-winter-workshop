@@ -35,16 +35,20 @@ layout(push_constant) uniform Push {
     uint slot_words;
     uint at;
     uint per;
+    layout(offset = 32) uint dispatchGroups;
 } pc;
+
+#include "include/dispatch.glsl"
 
 shared uint tab[256u * BX_U32];
 shared uint w_lo[256];
 shared uint w_hi[256];
 
 void main() {
+    if (dsigGroupID() >= pc.dispatchGroups) return;
     uint t = gl_LocalInvocationID.x;
     uint qs = (pc.slot_words + 3u) >> 2u;
-    uint g = gl_WorkGroupID.x;
+    uint g = dsigGroupID();
     uint q0 = 4u * (g % qs);
     uint first = (g / qs) * pc.per;
     uint end = min(first + pc.per, pc.n);

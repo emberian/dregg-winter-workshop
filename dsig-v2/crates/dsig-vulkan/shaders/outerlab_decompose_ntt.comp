@@ -27,7 +27,10 @@ layout(push_constant) uniform Push {
     uint n_col;
     uint pad0;
     uint pad1;
+    layout(offset = 32) uint dispatchGroups;
 } pc;
+
+#include "include/dispatch.glsl"
 
 const uint LIMBS = 6u;
 const int64_t HALF_P = int64_t((FP_P - 1ul) / 2ul);
@@ -137,8 +140,9 @@ void transform(uint t, uint q) {
 }
 
 void main() {
+    if (dsigGroupID() >= pc.dispatchGroups) return;
     uint t = gl_LocalInvocationID.x;
-    for (uint q = gl_WorkGroupID.x; q < pc.rings; q += gl_NumWorkGroups.x) {
+    for (uint q = dsigGroupID(); q < pc.rings; q += pc.dispatchGroups) {
         transform(t, q);
         barrier();
     }

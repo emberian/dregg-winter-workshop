@@ -1,4 +1,5 @@
 #version 460
+#extension GL_GOOGLE_include_directive : require
 #extension GL_ARB_gpu_shader_int64 : require
 #extension GL_EXT_control_flow_attributes : require
 
@@ -37,7 +38,10 @@ layout(push_constant) uniform Push {
     uint seg_b_at;
     uint out_b_at;
     uint pad0;
+    layout(offset = 32) uint dispatchGroups;
 } pc;
+
+#include "include/dispatch.glsl"
 
 shared uint64_t sh_slot[MAX_SLOTS * LANES];
 
@@ -56,7 +60,7 @@ uint64_t word64(uint at) {
 
 // The first segment word of instance g per + h's sub-slot A or B.
 uint seg_word(bool in_b, uint h) {
-    return (in_b ? pc.seg_b_at : 0u) + (((g * per + h) << (in_b ? sb : sa)) >> 6);
+    return (in_b ? pc.seg_b_at : 0u) + uint(((uint64_t(g) * per + h) << (in_b ? sb : sa)) >> 6);
 }
 
 // Slot word k of group g's instances as a row word, gathered at once (any width).
@@ -66,9 +70,10 @@ uint64_t gather(uint k) {
     uint bit = pl & 0x7FFFFFFFu;
     uint64_t v = 0ul;
     for (uint h = 0u; h < per; ++h) {
-        uint at = ((g * per + h) << (in_b ? sb : sa)) + bit;
-        uint64_t word = segs[(in_b ? pc.seg_b_at : 0u) + (at >> 6)];
-        v |= ((word >> (at & 63u)) & lo) << (h * w);
+        // A legal storage buffer can span more than 2^32 bits.
+        uint64_t at = ((uint64_t(g) * per + h) << (in_b ? sb : sa)) + bit;
+        uint64_t word = segs[(in_b ? pc.seg_b_at : 0u) + uint(at >> 6)];
+        v |= ((word >> uint(at & 63ul)) & lo) << (h * w);
     }
     return v;
 }
@@ -172,7 +177,8 @@ void run_op(uint rec, uint64_t adv, uint64_t shl1, uint64_t top, uint64_t one, u
 }
 
 void main() {
-    g = gl_GlobalInvocationID.x;
+    if (dsigGroupID() >= pc.dispatchGroups) return;
+    g = dsigGlobalX();
     lane = gl_LocalInvocationID.x;
     if (g >= pc.groups) return;
     w = prog[0];
@@ -192,8 +198,8 @@ void main() {
     uint places = inputs + prog[2];
     uint out_g = g * kp;
 
-    if (per > 2u || sa < 6u || (sb != 0u && sb < 6u)) {
-        // Narrow words or sub-slots: each op gathers its advice word when it runs.
+    if (prog[2] == 0u || per > 2u || sa < 6u || (sb != 0u && sb < 6u)) {
+        // No advice to prefetch, or narrow words or sub-slots. Gather only for ops with advice.
         for (uint k = 0u; k < inputs; ++k) {
             uint sl = prog[16u + places + k];
             if (sl != NONE) sh_slot[sl * LANES + lane] = gather(k);

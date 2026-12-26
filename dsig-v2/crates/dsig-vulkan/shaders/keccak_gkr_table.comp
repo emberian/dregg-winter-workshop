@@ -24,7 +24,10 @@ layout(push_constant) uniform Push {
     uint offset;
     uint pshift;
     uint blocks;
+    layout(offset = 32) uint dispatchGroups;
 } pc;
+
+#include "include/dispatch.glsl"
 
 uint64_t word(uint blk, uint j) {
     return blk < pc.blocks ? src[blk * pc.stride + pc.offset + j] : 0ul;
@@ -38,9 +41,10 @@ uint gather4(uint64_t w) {
 }
 
 void main() {
+    if (dsigGroupID() >= pc.dispatchGroups) return;
     uint tid = gl_LocalInvocationID.x;
-    uint row = gl_WorkGroupID.x / 5u;
-    uint part = gl_WorkGroupID.x - 5u * row;
+    uint row = dsigGroupID() / 5u;
+    uint part = dsigGroupID() - 5u * row;
     uint i = row & ((1u << pc.pshift) - 1u);
     uint r = row >> pc.pshift;
     uint j = 320u * part + tid;

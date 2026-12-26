@@ -70,7 +70,10 @@ layout(push_constant) uniform Push {
     uint p5; // Mode 0: n_bgroups
     uint p6; // Mode 0: the first claim of the dispatch
     uint p7; // Mode 0: the entry of `scales` that is block 0 of claim 0
+    layout(offset = 32) uint dispatchGroups;
 } pc;
+
+#include "include/dispatch.glsl"
 
 shared uint64_t sh_w[2048];
 shared uint64_t sh_pw[64 * BX_L];
@@ -111,6 +114,7 @@ uint lut_word(uint i) {
 }
 
 void main() {
+    if (dsigGroupID() >= pc.dispatchGroups) return;
     uint tid = gl_LocalInvocationID.x;
     uint stride = pc.p2;
 
@@ -120,8 +124,8 @@ void main() {
         uint q_groups = pc.p4;
         uint n_bgroups = pc.p5;
         uint per_claim = q_groups * n_bgroups;
-        uint wg_claim = gl_WorkGroupID.x / per_claim;
-        uint wg = gl_WorkGroupID.x - wg_claim * per_claim;
+        uint wg_claim = dsigGroupID() / per_claim;
+        uint wg = dsigGroupID() - wg_claim * per_claim;
         uint claim = pc.p6 + wg_claim;
         uint qg = wg % q_groups;
         uint bg = wg / q_groups;
@@ -219,7 +223,7 @@ void main() {
         uint n_blocks = pc.p4;
         uint claims = pc.p5;
         uint span = min(1024u, lo_len);
-        uint h0 = gl_WorkGroupID.x * span;
+        uint h0 = dsigGroupID() * span;
         uint blk = h0 / lo_len;
         uint64_t acc[4][BX_L];
         uint64_t y[4][BX_L];
@@ -310,7 +314,7 @@ void main() {
         uint n_rows = pc.p1;
         uint from = pc.p3;
         uint n_tiles = (n_rows + 511u) >> 9u;
-        for (uint tile = gl_WorkGroupID.x; tile < n_tiles; tile += gl_NumWorkGroups.x) {
+        for (uint tile = dsigGroupID(); tile < n_tiles; tile += pc.dispatchGroups) {
             uint h0 = tile << 9u;
             uint64_t acc[2][BX_L];
             [[unroll]] for (uint hh = 0u; hh < 2u; ++hh) {
@@ -378,7 +382,7 @@ void main() {
         uint n_rows = pc.p1;
         uint lg_pairs = pc.p3;
         uint total = (n_rows + 255u) & ~255u;
-        for (uint h = gl_GlobalInvocationID.x; h < total; h += gl_NumWorkGroups.x * 256u) {
+        for (uint h = dsigGlobalX(); h < total; h += pc.dispatchGroups * 256u) {
             bool act = h < n_rows && h != 0u;
             uint r = act ? findLSB(h) : 0u;
             uint ia = act ? h - 1u : 0u;
@@ -414,7 +418,7 @@ void main() {
             b_hi[c] = scales[2u * c + 1u];
         }
         uint total = (n_rows + 255u) & ~255u;
-        for (uint h = gl_GlobalInvocationID.x; h < total; h += gl_NumWorkGroups.x * 256u) {
+        for (uint h = dsigGlobalX(); h < total; h += pc.dispatchGroups * 256u) {
             bool act = h < n_rows;
             uint t_lo[BX_L], t_hi[BX_L];
             [[unroll]] for (uint c = 0u; c < BX_LU; ++c) {
@@ -437,7 +441,7 @@ void main() {
     if (pc.mode == 5u) {
         uint len = pc.p2;
         uint total = pc.p1 * len;
-        for (uint g = gl_GlobalInvocationID.x; g < total; g += gl_NumWorkGroups.x * 256u) {
+        for (uint g = dsigGlobalX(); g < total; g += pc.dispatchGroups * 256u) {
             uint i = g / len;
             uint at = scales[i] * len + (g - i * len);
             out_buf[g] = pc.p3 == 0u ? tab[at] : uint(words[at >> 1u] >> (32u * (at & 1u)));
@@ -451,9 +455,9 @@ void main() {
         uint n_a = pc.p1;
         uint n_b = pc.p2;
         uint b_groups = (n_b + 31u) >> 5u;
-        uint a = gl_WorkGroupID.x / b_groups;
-        uint b = ((gl_WorkGroupID.x - a * b_groups) << 5u) + gl_SubgroupInvocationID;
-        uint s = tid >> 5u;
+        uint a = dsigGroupID() / b_groups;
+        uint b = ((dsigGroupID() - a * b_groups) << 5u) + gl_SubgroupInvocationID;
+        uint s = gl_SubgroupID;
         bool act = b < n_b;
         uint e_at = (a / pc.p3) * n_b + b;
         uint e_lo[BX_L], e_hi[BX_L];
@@ -500,7 +504,7 @@ void main() {
         if (tid < 32u * BX_LU) {
             uint bl = tid / BX_LU;
             uint c = tid - BX_LU * bl;
-            uint bo = ((gl_WorkGroupID.x - a * b_groups) << 5u) + bl;
+            uint bo = ((dsigGroupID() - a * b_groups) << 5u) + bl;
             uint64_t v = 0ul;
             [[unroll]] for (uint q = 0u; q < 8u; ++q) {
                 v ^= sh_w[(q * 32u + bl) * BX_LU + c];

@@ -31,7 +31,10 @@ layout(push_constant) uniform Push {
     uint fold_k;
     uint flags; // bit 0: 0 = Fp input, 1 = Ext5 input; bit 1: validate canonical < P
     uint pad;
+    layout(offset = 32) uint dispatchGroups;
 } pc;
+
+#include "include/dispatch.glsl"
 
 shared uint64_t sh[128 * 5];
 shared uint64_t zt[64];   // zeta_inv^i for i < half0 (twiddle table; replaces per-stage fp_pow)
@@ -39,12 +42,13 @@ shared uint64_t x0[64];   // w_inv^f for each local fiber f < fibers_per_wg
 shared uint64_t x0g;      // w_inv^wg_first_leaf (group base of the chirp)
 
 void main() {
+    if (dsigGroupID() >= pc.dispatchGroups) return;
     uint t = gl_LocalInvocationID.x;
     uint k = pc.fold_k;
     uint width = 1u << k;
     uint half0 = 1u << (k - 1u);
     uint fibers_per_wg = 64u / half0;
-    uint wg_first_leaf = gl_WorkGroupID.x * fibers_per_wg;
+    uint wg_first_leaf = dsigGroupID() * fibers_per_wg;
     if (wg_first_leaf >= pc.leaves) {
         return;
     }

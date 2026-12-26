@@ -1,4 +1,5 @@
 #version 460
+#extension GL_GOOGLE_include_directive : require
 #extension GL_ARB_gpu_shader_int64 : require
 #extension GL_EXT_control_flow_attributes : require
 #extension GL_KHR_shader_subgroup_basic : require
@@ -43,7 +44,10 @@ layout(push_constant) uniform Push {
     uint b_at;
     uint pad0;
     uint pad1;
+    layout(offset = 32) uint dispatchGroups;
 } pc;
+
+#include "include/dispatch.glsl"
 
 shared uint sh_lde[2u * 16u * 32u];
 shared uint64_t sh_iota[256];
@@ -112,9 +116,10 @@ uint64_t times_x4(uint64_t l) {
 }
 
 void main() {
+    if (dsigGroupID() >= pc.dispatchGroups) return;
     uint tid = gl_LocalInvocationID.x;
     uint u = gl_SubgroupInvocationID;
-    uint s = tid >> 5u;
+    uint s = gl_SubgroupID;
 
     for (uint i = tid; i < 1024u; i += 256u) sh_lde[i] = tables[i];
     sh_iota[tid] = uint64_t(tables[1024u + 2u * tid]) | (uint64_t(tables[1024u + 2u * tid + 1u]) << 32);
@@ -126,7 +131,7 @@ void main() {
     uint64_t acc[5];
     [[unroll]] for (uint m = 0u; m < 5u; ++m) acc[m] = 0ul;
 
-    for (uint g = gl_WorkGroupID.x; g < pc.blocks; g += gl_NumWorkGroups.x) {
+    for (uint g = dsigGroupID(); g < pc.blocks; g += pc.dispatchGroups) {
         // The tables of eq_hi[g]'s limbs: entry (m, k, x) = (x X^{4k}) e_m.
         for (uint e = tid; e < 1280u; e += 256u) {
             uint m = e >> 8u;

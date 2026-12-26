@@ -1,4 +1,5 @@
 #version 460
+#extension GL_GOOGLE_include_directive : require
 #extension GL_ARB_gpu_shader_int64 : require
 #extension GL_EXT_control_flow_attributes : require
 
@@ -20,7 +21,10 @@ layout(push_constant) uniform Push {
     uint K;
     uint N;
     uint mode; // 0 = q_45 (L = 6), 1 = q_49 (L = 7)
+    layout(offset = 32) uint dispatchGroups;
 } pc;
+
+#include "include/dispatch.glsl"
 
 const uint64_t Q45 = 35184372088241ul;
 const uint64_t Q45_C = 591ul;
@@ -54,12 +58,13 @@ int sbyte(uint word, uint byte_idx) {
 }
 
 void main() {
+    if (dsigGroupID() >= pc.dispatchGroups) return;
     uint tid = gl_LocalInvocationID.x;
     uint tr = tid >> 3u; // 0..7 -> rows tr*4 .. tr*4+3
     uint tc = tid & 7u;  // 0..7 -> cols tc*4 .. tc*4+3 (1 uint word in N!)
 
     uint tiles_n = pc.N >> 5u;
-    uint wg = gl_WorkGroupID.x;
+    uint wg = dsigGroupID();
     uint m0 = (wg / tiles_n) << 5u;
     uint n0 = (wg % tiles_n) << 5u;
     if (m0 >= pc.M || n0 >= pc.N) {

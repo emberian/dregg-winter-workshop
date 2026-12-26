@@ -22,14 +22,18 @@ layout(push_constant) uniform Push {
     uint shift;
     uint n_split;
     uint pad;
+    layout(offset = 32) uint dispatchGroups;
 } pc;
 
+#include "include/dispatch.glsl"
+
 void main() {
-    uint stride = gl_NumWorkGroups.x * 64u;
+    if (dsigGroupID() >= pc.dispatchGroups) return;
+    uint stride = pc.dispatchGroups * 64u;
     uint n_items = items[0];
     uint n_slots = items[1];
     uint base = 2u + 4u * n_items;
-    for (uint t = gl_GlobalInvocationID.x; t < pc.copies * pc.n_split; t += stride) {
+    for (uint t = dsigGlobalX(); t < pc.copies * pc.n_split; t += stride) {
         uint c = t / pc.n_split;
         uint h = base + 3u * (t % pc.n_split);
         uint acc[FP_LIMBS];

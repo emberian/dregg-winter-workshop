@@ -25,14 +25,18 @@ layout(push_constant) uniform Push {
     uint n; // words of a tile
     uint w_lo;
     uint w_hi;
+    layout(offset = 32) uint dispatchGroups;
 } pc;
+
+#include "include/dispatch.glsl"
 
 shared uint64_t split[256];
 
 void main() {
-    uint stride = gl_NumWorkGroups.x * 256u;
+    if (dsigGroupID() >= pc.dispatchGroups) return;
+    uint stride = pc.dispatchGroups * 256u;
     if (pc.mode == 0u) {
-        for (uint i = gl_GlobalInvocationID.x; i < pc.n; i += stride) {
+        for (uint i = dsigGlobalX(); i < pc.n; i += stride) {
             hi[i] ^= lo[i];
         }
         return;
@@ -49,7 +53,7 @@ void main() {
         split[t] = v;
     }
     barrier();
-    for (uint i = gl_GlobalInvocationID.x; i < pc.n; i += stride) {
+    for (uint i = dsigGlobalX(); i < pc.n; i += stride) {
         uint64_t o = hi[i];
         uint64_t e = lo[i];
         [[unroll]] for (uint p = 0u; p < 16u; ++p) {

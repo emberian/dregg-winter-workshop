@@ -21,15 +21,19 @@ layout(push_constant) uniform Push {
     uint n;
     uint row;
     uint xi;
+    layout(offset = 32) uint dispatchGroups;
 } pc;
 
+#include "include/dispatch.glsl"
+
 void main() {
+    if (dsigGroupID() >= pc.dispatchGroups) return;
     uint64_t x[BX_L];
     [[unroll]] for (uint c = 0u; c < BX_LU; ++c) {
         x[c] = xs[BX_LU * pc.xi + c];
     }
     bxc_build(x);
-    uint e = gl_GlobalInvocationID.x;
+    uint e = dsigGlobalX();
     if (e >= pc.n) {
         return;
     }

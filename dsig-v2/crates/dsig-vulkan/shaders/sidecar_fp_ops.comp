@@ -24,7 +24,10 @@ layout(push_constant) uniform Push {
     uint op;
     uint iters;
     uint pad;
+    layout(offset = 32) uint dispatchGroups;
 } pc;
+
+#include "include/dispatch.glsl"
 
 void op(uint i) {
     uint x[FP_LIMBS];
@@ -57,8 +60,9 @@ void op(uint i) {
 
 // Grid-stride: the dispatch may be capped below one thread per item.
 void main() {
-    uint stride = gl_NumWorkGroups.x * 64u;
-    for (uint i = gl_GlobalInvocationID.x; i < pc.n; i += stride) {
+    if (dsigGroupID() >= pc.dispatchGroups) return;
+    uint stride = pc.dispatchGroups * 64u;
+    for (uint i = dsigGlobalX(); i < pc.n; i += stride) {
         op(i);
     }
 }

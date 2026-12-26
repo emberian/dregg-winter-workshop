@@ -1,4 +1,4 @@
-//! Raw Vulkan 1.2 compute FFI over `dlopen`, adapted from an earlier runtime (struct layouts
+//! Raw Vulkan 1.2 compute FFI over the system loader, adapted from an earlier runtime (struct layouts
 //! with their size assertions, loader policy, memory-type selection), reduced to what a
 //! synchronous storage-buffer compute job needs. Every `unsafe` call of the crate lives here.
 
@@ -8,14 +8,51 @@ use core::ptr::{null, null_mut};
 
 use crate::VulkanError;
 
-const RTLD_NOW: i32 = 2;
-const RTLD_LOCAL: i32 = 0;
-
+#[cfg(not(windows))]
 #[cfg_attr(target_os = "linux", link(name = "dl"))]
 unsafe extern "C" {
     fn dlopen(filename: *const c_char, flags: i32) -> *mut c_void;
-    fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
-    fn dlclose(handle: *mut c_void) -> i32;
+    #[link_name = "dlsym"]
+    fn loader_symbol(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
+    #[link_name = "dlclose"]
+    fn close_loader(handle: *mut c_void) -> i32;
+}
+
+#[cfg(not(windows))]
+unsafe fn open_loader(path: &std::ffi::OsStr) -> *mut c_void {
+    const RTLD_NOW: i32 = 2;
+    let Ok(name) = std::ffi::CString::new(path.as_encoded_bytes()) else { return null_mut() };
+    // SAFETY: the name is NUL-terminated and lives through the call.
+    unsafe { dlopen(name.as_ptr(), RTLD_NOW) }
+}
+
+#[cfg(windows)]
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    #[link_name = "LoadLibraryExW"]
+    fn load_library(name: *const u16, file: *mut c_void, flags: u32) -> *mut c_void;
+    #[link_name = "GetProcAddress"]
+    fn loader_symbol(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
+    #[link_name = "FreeLibrary"]
+    fn close_loader(handle: *mut c_void) -> i32;
+}
+
+#[cfg(windows)]
+unsafe fn open_loader(path: &std::ffi::OsStr) -> *mut c_void {
+    use std::os::windows::ffi::OsStrExt;
+    const LOAD_LIBRARY_SEARCH_SYSTEM32: u32 = 0x800;
+    const LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR: u32 = 0x100;
+    // Search only System32 for the stock loader. An absolute override can have sibling DLLs.
+    let mut flags = LOAD_LIBRARY_SEARCH_SYSTEM32;
+    if std::path::Path::new(path).is_absolute() {
+        flags |= LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR;
+    }
+    let name: Vec<u16> = path.encode_wide().chain([0]).collect();
+    // SAFETY: paths originate in the environment or literals and have no interior NUL.
+    unsafe { load_library(name.as_ptr(), null_mut(), flags) }
+}
+
+unsafe extern "C" {
     fn atexit(f: extern "C" fn()) -> i32;
 }
 
@@ -66,6 +103,7 @@ const VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO: u32 = 2;
 const VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO: u32 = 3;
 const VK_STRUCTURE_TYPE_SUBMIT_INFO: u32 = 4;
 const VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO: u32 = 5;
+const VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE: u32 = 6;
 const VK_STRUCTURE_TYPE_FENCE_CREATE_INFO: u32 = 8;
 const VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO: u32 = 11;
 const VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO: u32 = 12;
@@ -86,11 +124,16 @@ const VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES: u32 = 51;
 const VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2: u32 = 1_000_059_000;
 const VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2: u32 = 1_000_059_001;
 const VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_3_PROPERTIES: u32 = 1_000_168_000;
+const VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES: u32 = 1_000_094_000;
 const VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_PROPERTIES: u32 = 1_000_225_000;
 const VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_REQUIRED_SUBGROUP_SIZE_CREATE_INFO: u32 = 1_000_225_001;
 const VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_FEATURES_EXT: u32 = 1_000_225_002;
 const VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_FEATURES_KHR: u32 = 1_000_506_000;
 const VK_STRUCTURE_TYPE_COOPERATIVE_MATRIX_PROPERTIES_KHR: u32 = 1_000_506_001;
+const VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_PROPERTIES_KHR: u32 = 1_000_506_002;
+
+// All subgroup kernels together use BASIC, VOTE, ARITHMETIC, BALLOT and SHUFFLE.
+const SUBGROUP_OPS: u32 = 0x01 | 0x02 | 0x04 | 0x08 | 0x10;
 
 const VK_PIPELINE_SHADER_STAGE_CREATE_REQUIRE_FULL_SUBGROUPS_BIT: u32 = 2;
 const VK_COMPONENT_TYPE_SINT8_KHR: u32 = 3;
@@ -108,6 +151,7 @@ const VK_MEMORY_HEAP_DEVICE_LOCAL_BIT: u32 = 1;
 const VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT: u32 = 2;
 const VK_MEMORY_PROPERTY_HOST_COHERENT_BIT: u32 = 4;
 const VK_MEMORY_PROPERTY_HOST_CACHED_BIT: u32 = 8;
+const VK_MEMORY_PROPERTY_DEVICE_COHERENT_BIT_AMD: u32 = 64;
 const VK_MEMORY_PROPERTY_DEVICE_UNCACHED_BIT_AMD: u32 = 128;
 
 const VK_BUFFER_USAGE_TRANSFER_SRC_BIT: u32 = 1;
@@ -123,7 +167,6 @@ const VK_QUERY_TYPE_TIMESTAMP: u32 = 2;
 const VK_QUERY_RESULT_64_BIT: u32 = 1;
 const VK_QUERY_RESULT_WAIT_BIT: u32 = 2;
 
-const VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT: u32 = 1;
 const VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT: u32 = 2048;
 const VK_PIPELINE_STAGE_TRANSFER_BIT: u32 = 4096;
 const VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT: u32 = 8192;
@@ -141,6 +184,31 @@ pub(crate) const MAX_BINDINGS: usize = 8;
 /// (`minStorageBufferOffsetAlignment` is at most 256).
 pub(crate) const BINDING_ALIGN: u64 = 256;
 pub(crate) const PUSH_BYTES: usize = 32;
+
+/// The existing eight kernel words followed by the logical group count at byte 32.
+/// The GLSL declaration has an explicit offset, including in shorter push blocks.
+#[repr(C)]
+struct DispatchPush {
+    args: [u8; PUSH_BYTES],
+    groups: u32,
+}
+const _: () = assert!(size_of::<DispatchPush>() == 36);
+
+/// A row-major grid for shaders/include/dispatch.glsl. Bound both axes by the
+/// Vulkan portable minimum so even the last padding group's index fits in u32.
+/// Use the fewest rows, then the narrowest width that holds all real groups.
+fn dispatch_grid(groups: u32, max_x: u32, max_y: u32) -> Result<(u32, u32), VulkanError> {
+    let width = max_x.min(65_535);
+    let limit = width * max_y.min(65_535);
+    if groups == 0 {
+        return Ok((0, 1));
+    }
+    if groups > limit {
+        return Err(VulkanError::TooLarge { bytes: groups.into(), limit: limit.into() });
+    }
+    let y = groups.div_ceil(width);
+    Ok((groups.div_ceil(y), y))
+}
 
 type VkInstance = *mut c_void;
 type VkPhysicalDevice = *mut c_void;
@@ -246,9 +314,8 @@ struct VkPhysicalDeviceVulkan12Features {
     s_type: u32,
     _pad0: u32,
     p_next: *mut c_void,
-    // 48 `VkBool32` flags at offsets 16..208:
+    // 47 `VkBool32` flags followed by a padding word at offsets 16..208:
     //   idx 2  (off 24): storageBuffer8BitAccess
-    //   idx 3  (off 28): uniformAndStorageBuffer8BitAccess
     //   idx 8  (off 48): shaderInt8
     //   idx 41 (off 180): vulkanMemoryModel
     //   idx 42 (off 184): vulkanMemoryModelDeviceScope
@@ -257,7 +324,6 @@ struct VkPhysicalDeviceVulkan12Features {
 const _: () = assert!(size_of::<VkPhysicalDeviceVulkan12Features>() == 208);
 
 const VK12_STORAGE_BUFFER_8BIT: usize = 2;
-const VK12_UNIFORM_STORAGE_BUFFER_8BIT: usize = 3;
 const VK12_SHADER_INT8: usize = 8;
 const VK12_VULKAN_MEMORY_MODEL: usize = 41;
 const VK12_VULKAN_MEMORY_MODEL_DEVICE_SCOPE: usize = 42;
@@ -291,6 +357,28 @@ struct VkPhysicalDeviceMaintenance3Properties {
     max_memory_allocation_size: u64,
 }
 const _: () = assert!(size_of::<VkPhysicalDeviceMaintenance3Properties>() == 32);
+
+#[repr(C)]
+struct VkPhysicalDeviceSubgroupProperties {
+    s_type: u32,
+    _pad0: u32,
+    p_next: *mut c_void,
+    subgroup_size: u32,
+    supported_stages: u32,
+    supported_operations: u32,
+    quad_operations_in_all_stages: u32,
+}
+const _: () = assert!(size_of::<VkPhysicalDeviceSubgroupProperties>() == 32);
+
+#[repr(C)]
+struct VkPhysicalDeviceCooperativeMatrixPropertiesKHR {
+    s_type: u32,
+    _pad0: u32,
+    p_next: *mut c_void,
+    cooperative_matrix_supported_stages: u32,
+    _pad1: u32,
+}
+const _: () = assert!(size_of::<VkPhysicalDeviceCooperativeMatrixPropertiesKHR>() == 24);
 
 #[repr(C)]
 struct VkPhysicalDeviceSubgroupSizeControlProperties {
@@ -608,6 +696,16 @@ struct VkBufferCopy {
 }
 
 #[repr(C)]
+struct VkMappedMemoryRange {
+    s_type: u32,
+    p_next: *const c_void,
+    memory: VkDeviceMemory,
+    offset: u64,
+    size: u64,
+}
+const _: () = assert!(size_of::<VkMappedMemoryRange>() == 40);
+
+#[repr(C)]
 struct VkMemoryBarrier {
     s_type: u32,
     p_next: *const c_void,
@@ -648,10 +746,10 @@ struct VkSubmitInfo {
 }
 const _: () = assert!(size_of::<VkSubmitInfo>() == 72);
 
-type PfnVoid = Option<unsafe extern "C" fn()>;
-type PfnGetInstanceProcAddr = unsafe extern "C" fn(VkInstance, *const c_char) -> PfnVoid;
-type PfnGetDeviceProcAddr = unsafe extern "C" fn(VkDevice, *const c_char) -> PfnVoid;
-type PfnDestroyInstance = unsafe extern "C" fn(VkInstance, *const c_void);
+type PfnVoid = Option<unsafe extern "system" fn()>;
+type PfnGetInstanceProcAddr = unsafe extern "system" fn(VkInstance, *const c_char) -> PfnVoid;
+type PfnGetDeviceProcAddr = unsafe extern "system" fn(VkDevice, *const c_char) -> PfnVoid;
+type PfnDestroyInstance = unsafe extern "system" fn(VkInstance, *const c_void);
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -663,7 +761,7 @@ struct ExtensionProperties {
 macro_rules! device_fns {
     ($($field:ident : $name:literal => fn($($arg:ty),*) $(-> $ret:ty)?;)*) => {
         struct DeviceFns {
-            $($field: unsafe extern "C" fn($($arg),*) $(-> $ret)?,)*
+            $($field: unsafe extern "system" fn($($arg),*) $(-> $ret)?,)*
         }
         impl DeviceFns {
             unsafe fn load(gdpa: PfnGetDeviceProcAddr, device: VkDevice) -> Result<Self, VulkanError> {
@@ -683,6 +781,8 @@ device_fns! {
     free_memory: c"vkFreeMemory" => fn(VkDevice, VkDeviceMemory, *const c_void);
     map_memory: c"vkMapMemory" => fn(VkDevice, VkDeviceMemory, u64, u64, u32, *mut *mut c_void) -> i32;
     unmap_memory: c"vkUnmapMemory" => fn(VkDevice, VkDeviceMemory);
+    flush_mapped: c"vkFlushMappedMemoryRanges" => fn(VkDevice, u32, *const VkMappedMemoryRange) -> i32;
+    invalidate_mapped: c"vkInvalidateMappedMemoryRanges" => fn(VkDevice, u32, *const VkMappedMemoryRange) -> i32;
     bind_buffer_memory: c"vkBindBufferMemory" => fn(VkDevice, VkBuffer, VkDeviceMemory, u64) -> i32;
     create_shader_module: c"vkCreateShaderModule" => fn(VkDevice, *const VkShaderModuleCreateInfo, *const c_void, *mut VkShaderModule) -> i32;
     destroy_shader_module: c"vkDestroyShaderModule" => fn(VkDevice, VkShaderModule, *const c_void);
@@ -730,8 +830,8 @@ device_fns! {
 unsafe fn load_fn<F: Copy>(get: impl Fn(*const c_char) -> PfnVoid, name: &'static core::ffi::CStr) -> Result<F, VulkanError> {
     match get(name.as_ptr()) {
         Some(ptr) => {
-            assert_eq!(size_of::<F>(), size_of::<unsafe extern "C" fn()>());
-            // SAFETY: `F` is an `extern "C"` function pointer type with the signature the
+            assert_eq!(size_of::<F>(), size_of::<unsafe extern "system" fn()>());
+            // SAFETY: `F` is an `extern "system"` function pointer type with the signature the
             // Vulkan registry gives `name`; both are pointer-sized.
             Ok(unsafe { core::mem::transmute_copy(&ptr) })
         }
@@ -748,8 +848,15 @@ fn find_memory_type(props: &VkPhysicalDeviceMemoryProperties, bits: u32, require
     let ok = |i: usize, want: u32| {
         bits & (1 << i) != 0
             && props.memory_types[i].property_flags & want == want
-            && props.memory_types[i].property_flags & VK_MEMORY_PROPERTY_DEVICE_UNCACHED_BIT_AMD == 0
+            // The deviceCoherentMemory feature is not enabled on this device.
+            && props.memory_types[i].property_flags & (VK_MEMORY_PROPERTY_DEVICE_COHERENT_BIT_AMD | VK_MEMORY_PROPERTY_DEVICE_UNCACHED_BIT_AMD) == 0
     };
+    // Readback prefers cached + coherent, then cached (with explicit cache management).
+    if required == VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT
+        && let Some(i) = (0..count).find(|&i| ok(i, required | preferred | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT))
+    {
+        return Some(i as u32);
+    }
     (0..count)
         .find(|&i| ok(i, required | preferred))
         .or_else(|| (0..count).find(|&i| ok(i, required)))
@@ -774,10 +881,18 @@ pub struct DeviceInfo {
     /// A longer table is several buffers ([`crate::tiles`]).
     pub max_storage_buffer_range: u32,
     pub max_work_group_count_x: u32,
+    pub max_work_group_count_y: u32,
+    pub max_work_group_count_z: u32,
+    /// The default size. Kernels requiring full subgroups request exactly 32.
+    pub subgroup_size: u32,
+    pub min_subgroup_size: u32,
+    pub max_subgroup_size: u32,
+    /// Zero if neither core nor extension size control is available.
+    pub max_compute_workgroup_subgroups: u32,
     /// Bytes of the largest device-local memory heap (the card's VRAM).
     pub device_local_bytes: u64,
-    /// True iff the device supports `VK_EXT_subgroup_size_control` with compute subgroup size 32
-    /// and full subgroups.
+    /// The device supports the subgroup operations and full 32-lane groups required here,
+    /// through core Vulkan 1.3 or `VK_EXT_subgroup_size_control`.
     pub has_subgroup_size_control_32: bool,
     /// True iff the device supports `VK_KHR_cooperative_matrix` `16x16x16` `s8 x s8 -> s32`
     /// non-saturating subgroup WMMA with `shaderInt8`, `storageBuffer8BitAccess`, and size-32
@@ -794,6 +909,76 @@ pub(crate) struct KernelSpec<'a> {
     pub required_subgroup_size: Option<u32>,
     pub requires_subgroup_size_32: bool,
     pub requires_coopmat_int8: bool,
+}
+
+/// Our Vulkan 1.2 modules each have a single entry point with a literal LocalSize.
+fn local_size(words: &[u32]) -> Option<[u32; 3]> {
+    let mut code = words.get(5..)?;
+    while let Some(&header) = code.first() {
+        let count = (header >> 16) as usize;
+        if count == 0 {
+            return None;
+        }
+        let instruction = code.get(..count)?;
+        if header & 0xffff == 16 && count == 6 && instruction[2] == 17 {
+            // OpExecutionMode %main LocalSize x y z
+            return Some([instruction[3], instruction[4], instruction[5]]);
+        }
+        code = &code[count..];
+    }
+    None
+}
+
+/// Aggregate the actual modules before considering a device. VUID 02757 concerns X alone.
+/// VUID 02756 caps the total number of invocations by size times maxComputeWorkgroupSubgroups.
+#[derive(Default)]
+struct KernelLimits {
+    dims: [u32; 3],
+    invocations: u32,
+    subgroups: u32,
+    bindings: u32,
+}
+
+impl KernelLimits {
+    fn include(&mut self, spec: &KernelSpec<'_>) -> Option<()> {
+        let [x, y, z] = local_size(spec.words)?;
+        let n = x.checked_mul(y)?.checked_mul(z)?;
+        if n == 0 || !(1..=MAX_BINDINGS).contains(&spec.bindings) || spec.required_subgroup_size != spec.requires_subgroup_size_32.then_some(32) {
+            return None;
+        }
+        if spec.requires_subgroup_size_32 {
+            if !x.is_multiple_of(32) {
+                return None;
+            }
+            self.subgroups = self.subgroups.max(n / 32);
+        }
+        self.invocations = self.invocations.max(n);
+        self.bindings = self.bindings.max(spec.bindings as u32);
+        for (limit, dim) in self.dims.iter_mut().zip([x, y, z]) {
+            *limit = (*limit).max(dim);
+        }
+        Some(())
+    }
+
+    fn fits(&self, props: &VkPhysicalDeviceProperties) -> bool {
+        // sidecar_ecfft_tile_fp25519 holds 1024 eight-limb values in workgroup memory.
+        props.max_compute_shared_memory() >= 32 * 1024
+            && props.limit_u32(32) >= size_of::<DispatchPush>() as u32 // maxPushConstantsSize
+            && props.limit_u32(76) >= self.bindings // maxPerStageDescriptorStorageBuffers
+            && props.limit_u32(108) >= self.bindings // maxDescriptorSetStorageBuffers
+            && props.limit_u32(232) >= self.invocations // maxComputeWorkGroupInvocations
+            && self.dims.iter().enumerate().all(|(i, &d)| props.limit_u32(236 + 4 * i) >= d)
+    }
+}
+
+#[derive(Default)]
+struct SubgroupSupport {
+    size: u32,
+    min: u32,
+    max: u32,
+    max_groups: u32,
+    enable_ext: bool,
+    full_32: bool,
 }
 
 /// A compiled compute kernel: its pipeline and the number of storage-buffer bindings.
@@ -974,6 +1159,7 @@ struct Staging {
     memory: VkDeviceMemory,
     size: u64,
     mapped: *mut u8,
+    coherent: bool,
     /// Bytes `[0, dirty)` of the mapping may still hold a job's uploads or downloads.
     dirty: u64,
 }
@@ -988,19 +1174,39 @@ fn host_copy(src: &[u8], dst: &mut [u8]) {
 }
 
 impl Staging {
+    const EMPTY: Self = Self { buffer: 0, memory: 0, size: 0, mapped: null_mut(), coherent: true, dirty: 0 };
+
+    // The mapping owns a dedicated allocation. A whole-allocation range is valid for
+    // every nonCoherentAtomSize and cannot overlap the concurrently read upload ring.
+    fn range(&self) -> VkMappedMemoryRange {
+        VkMappedMemoryRange { s_type: VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE, p_next: null(), memory: self.memory, offset: 0, size: VK_WHOLE_SIZE }
+    }
+
+    /// # Safety
+    /// This dedicated allocation is mapped on `d` and idle on the device.
+    unsafe fn flush(&self, d: VkDevice, f: &DeviceFns) -> Result<(), VulkanError> {
+        if !self.coherent && self.dirty != 0 {
+            check("vkFlushMappedMemoryRanges", unsafe { (f.flush_mapped)(d, 1, &self.range()) })?;
+        }
+        Ok(())
+    }
+
     /// Zero the bytes a job left in the host-visible mapping (uploaded witness words, downloaded
     /// results), so they do not outlive the job that needed them.
     ///
     /// # Safety
     /// No submission may be using the staging buffer, and no slice into it may be live.
-    unsafe fn wipe(&mut self) {
+    unsafe fn wipe(&mut self, d: VkDevice, f: &DeviceFns) -> Result<(), VulkanError> {
         if self.dirty > 0 && !self.mapped.is_null() {
-            // SAFETY: `mapped` covers `size >= dirty` bytes of host-coherent memory owned by us.
+            // SAFETY: `mapped` covers `size >= dirty` bytes of host-visible memory owned by us.
             let dirty = unsafe { core::slice::from_raw_parts_mut(self.mapped, self.dirty.min(self.size) as usize) };
             dsig_field::par::for_each_chunk_mut(dirty, HOST_COPY_CHUNK, |_, chunk| chunk.fill(0));
             core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
+            // Unmapping does not flush a non-coherent allocation.
+            unsafe { self.flush(d, f)? };
         }
         self.dirty = 0;
+        Ok(())
     }
 }
 
@@ -1085,6 +1291,7 @@ pub(crate) struct Engine {
     fns: DeviceFns,
     queue: VkQueue,
     mem_props: VkPhysicalDeviceMemoryProperties,
+    max_allocation: u64,
     dsl: [VkDescriptorSetLayout; MAX_BINDINGS + 1],
     pipelines: Vec<Pipeline>,
     desc_pool: VkDescriptorPool,
@@ -1092,6 +1299,8 @@ pub(crate) struct Engine {
     cmd: VkCommandBuffer,
     fence: VkFence,
     query_pool: VkQueryPool,
+    /// Mask elapsed ticks to the selected queue family's timestampValidBits.
+    timestamp_mask: u64,
     /// Whether jobs time each dispatch ([`PROFILE`]).
     prof: bool,
     pool: core::cell::RefCell<BufferPool>,
@@ -1134,21 +1343,25 @@ fn device_type_name(t: u32) -> &'static str {
     }
 }
 
-fn loader_candidates() -> Result<(Vec<std::ffi::CString>, bool), VulkanError> {
-    let mut out = Vec::new();
+fn loader_candidates() -> Result<(Vec<std::ffi::OsString>, bool), VulkanError> {
+    if cfg!(target_endian = "big") || size_of::<usize>() != 8 {
+        return Err(VulkanError::UnsupportedPlatform("the Vulkan runtime requires a 64-bit little-endian host"));
+    }
     if let Some(p) = std::env::var_os("DSIG_VULKAN_LOADER") {
-        let s = p.to_string_lossy().into_owned();
-        out.push(std::ffi::CString::new(s).map_err(|_| VulkanError::LoaderUnavailable { tried: vec!["DSIG_VULKAN_LOADER".into()] })?);
-        return Ok((out, cfg!(target_os = "macos")));
+        return Ok((vec![p], cfg!(target_os = "macos")));
+    }
+    if cfg!(windows) {
+        return Ok((vec!["vulkan-1.dll".into()], false));
     }
     if cfg!(target_os = "macos") {
         return Err(VulkanError::UnsupportedPlatform(
             "macOS has no system Vulkan loader; set DSIG_VULKAN_LOADER to a MoltenVK-backed libvulkan to try one",
         ));
     }
-    if !cfg!(target_os = "linux") || cfg!(target_endian = "big") || size_of::<usize>() != 8 {
-        return Err(VulkanError::UnsupportedPlatform("only 64-bit little-endian Linux (or an explicit DSIG_VULKAN_LOADER) is supported"));
+    if !cfg!(target_os = "linux") {
+        return Err(VulkanError::UnsupportedPlatform("set DSIG_VULKAN_LOADER outside Linux and Windows"));
     }
+    let mut out = Vec::new();
     for p in [
         "/usr/lib/x86_64-linux-gnu/libvulkan.so.1",
         "/usr/lib/aarch64-linux-gnu/libvulkan.so.1",
@@ -1156,7 +1369,7 @@ fn loader_candidates() -> Result<(Vec<std::ffi::CString>, bool), VulkanError> {
         "/usr/lib/libvulkan.so.1",
         "libvulkan.so.1",
     ] {
-        out.push(std::ffi::CString::new(p).expect("no interior NUL"));
+        out.push(p.into());
     }
     Ok((out, false))
 }
@@ -1229,6 +1442,12 @@ fn pipeline_cache_dir() -> Option<std::path::PathBuf> {
             return None;
         }
         return Some(std::path::PathBuf::from(dir));
+    }
+    #[cfg(windows)]
+    if let Some(local) = std::env::var_os("LOCALAPPDATA")
+        && !local.is_empty()
+    {
+        return Some(std::path::PathBuf::from(local).join("dsig-vulkan"));
     }
     if let Some(xdg) = std::env::var_os("XDG_CACHE_HOME")
         && !xdg.is_empty()
@@ -1375,8 +1594,8 @@ impl Engine {
         let mut lib = null_mut();
         let mut loader = String::new();
         for c in &candidates {
-            // SAFETY: `c` is a NUL-terminated path; dlopen has no other preconditions.
-            let h = unsafe { dlopen(c.as_ptr(), RTLD_NOW | RTLD_LOCAL) };
+            // SAFETY: the system loader or the user's explicit override is trusted code.
+            let h = unsafe { open_loader(c) };
             if !h.is_null() {
                 lib = h;
                 loader = c.to_string_lossy().into_owned();
@@ -1386,11 +1605,11 @@ impl Engine {
         if lib.is_null() {
             return Err(VulkanError::LoaderUnavailable { tried: candidates.iter().map(|c| c.to_string_lossy().into_owned()).collect() });
         }
-        // SAFETY: `lib` is a live dlopen handle; on error it is closed exactly once.
+        // SAFETY: `lib` is a live loader handle; on error it is closed exactly once.
         match unsafe { Self::open_with_lib(lib, portability, loader, spirv, cache_dir) } {
             Ok(e) => Ok(e),
             Err(e) => {
-                unsafe { dlclose(lib) };
+                unsafe { close_loader(lib) };
                 Err(e)
             }
         }
@@ -1403,7 +1622,7 @@ impl Engine {
         spirv: &[KernelSpec<'_>],
         cache_dir: Option<&std::path::Path>,
     ) -> Result<Self, VulkanError> {
-        let gipa_raw = unsafe { dlsym(lib, c"vkGetInstanceProcAddr".as_ptr()) };
+        let gipa_raw = unsafe { loader_symbol(lib, c"vkGetInstanceProcAddr".as_ptr()) };
         if gipa_raw.is_null() {
             return Err(VulkanError::SymbolMissing("vkGetInstanceProcAddr"));
         }
@@ -1411,8 +1630,8 @@ impl Engine {
         let gipa: PfnGetInstanceProcAddr = unsafe { core::mem::transmute(gipa_raw) };
         let global = |n: *const c_char| unsafe { gipa(null_mut(), n) };
 
-        type CreateInstance = unsafe extern "C" fn(*const VkInstanceCreateInfo, *const c_void, *mut VkInstance) -> i32;
-        type EnumVersion = unsafe extern "C" fn(*mut u32) -> i32;
+        type CreateInstance = unsafe extern "system" fn(*const VkInstanceCreateInfo, *const c_void, *mut VkInstance) -> i32;
+        type EnumVersion = unsafe extern "system" fn(*mut u32) -> i32;
         let create_instance: CreateInstance = unsafe { load_fn(global, c"vkCreateInstance")? };
         let mut api = VK_API_VERSION_1_2;
         if let Ok(ev) = unsafe { load_fn::<EnumVersion>(global, c"vkEnumerateInstanceVersion") } {
@@ -1449,7 +1668,7 @@ impl Engine {
         check("vkCreateInstance", rc)?;
         let inst_fn = |n: *const c_char| unsafe { gipa(instance, n) };
         let destroy_instance: PfnDestroyInstance = unsafe { load_fn(inst_fn, c"vkDestroyInstance") }?;
-        let res = unsafe { Self::open_with_instance(lib, instance, destroy_instance, gipa, loader, spirv, cache_dir) };
+        let res = unsafe { Self::open_with_instance(lib, instance, destroy_instance, gipa, api, loader, spirv, cache_dir) };
         if res.is_err() {
             unsafe { destroy_instance(instance, null()) };
         }
@@ -1461,21 +1680,22 @@ impl Engine {
         instance: VkInstance,
         destroy_instance: PfnDestroyInstance,
         gipa: PfnGetInstanceProcAddr,
+        api: u32,
         loader: String,
         spirv: &[KernelSpec<'_>],
         cache_dir: Option<&std::path::Path>,
     ) -> Result<Self, VulkanError> {
         let f = |n: *const c_char| unsafe { gipa(instance, n) };
-        type EnumDevs = unsafe extern "C" fn(VkInstance, *mut u32, *mut VkPhysicalDevice) -> i32;
-        type GetProps = unsafe extern "C" fn(VkPhysicalDevice, *mut VkPhysicalDeviceProperties);
-        type GetProps2 = unsafe extern "C" fn(VkPhysicalDevice, *mut VkPhysicalDeviceProperties2);
-        type GetFeats = unsafe extern "C" fn(VkPhysicalDevice, *mut VkPhysicalDeviceFeatures);
-        type GetFeats2 = unsafe extern "C" fn(VkPhysicalDevice, *mut VkPhysicalDeviceFeatures2);
-        type GetCoopProps = unsafe extern "C" fn(VkPhysicalDevice, *mut u32, *mut VkCooperativeMatrixPropertiesKHR) -> i32;
-        type GetMem = unsafe extern "C" fn(VkPhysicalDevice, *mut VkPhysicalDeviceMemoryProperties);
-        type GetQueues = unsafe extern "C" fn(VkPhysicalDevice, *mut u32, *mut VkQueueFamilyProperties);
-        type CreateDevice = unsafe extern "C" fn(VkPhysicalDevice, *const VkDeviceCreateInfo, *const c_void, *mut VkDevice) -> i32;
-        type EnumDevExts = unsafe extern "C" fn(VkPhysicalDevice, *const c_char, *mut u32, *mut ExtensionProperties) -> i32;
+        type EnumDevs = unsafe extern "system" fn(VkInstance, *mut u32, *mut VkPhysicalDevice) -> i32;
+        type GetProps = unsafe extern "system" fn(VkPhysicalDevice, *mut VkPhysicalDeviceProperties);
+        type GetProps2 = unsafe extern "system" fn(VkPhysicalDevice, *mut VkPhysicalDeviceProperties2);
+        type GetFeats = unsafe extern "system" fn(VkPhysicalDevice, *mut VkPhysicalDeviceFeatures);
+        type GetFeats2 = unsafe extern "system" fn(VkPhysicalDevice, *mut VkPhysicalDeviceFeatures2);
+        type GetCoopProps = unsafe extern "system" fn(VkPhysicalDevice, *mut u32, *mut VkCooperativeMatrixPropertiesKHR) -> i32;
+        type GetMem = unsafe extern "system" fn(VkPhysicalDevice, *mut VkPhysicalDeviceMemoryProperties);
+        type GetQueues = unsafe extern "system" fn(VkPhysicalDevice, *mut u32, *mut VkQueueFamilyProperties);
+        type CreateDevice = unsafe extern "system" fn(VkPhysicalDevice, *const VkDeviceCreateInfo, *const c_void, *mut VkDevice) -> i32;
+        type EnumDevExts = unsafe extern "system" fn(VkPhysicalDevice, *const c_char, *mut u32, *mut ExtensionProperties) -> i32;
         let enum_devs: EnumDevs = unsafe { load_fn(f, c"vkEnumeratePhysicalDevices")? };
         let get_props: GetProps = unsafe { load_fn(f, c"vkGetPhysicalDeviceProperties")? };
         let get_props2: Option<GetProps2> = unsafe { load_fn(f, c"vkGetPhysicalDeviceProperties2").ok() };
@@ -1496,6 +1716,7 @@ impl Engine {
             devs = vec![null_mut(); n as usize];
             let rc = unsafe { enum_devs(instance, &mut n, devs.as_mut_ptr()) };
             if rc == VK_INCOMPLETE {
+                devs.clear();
                 continue;
             }
             check("vkEnumeratePhysicalDevices", rc)?;
@@ -1504,8 +1725,13 @@ impl Engine {
         }
         let name_filter = std::env::var("DSIG_VULKAN_DEVICE").ok();
         let mut seen = Vec::new();
-        // (rank, device, props, queue family, timestamp bits, portability_subset, has_coopmat_int8, has_sg_ext)
-        let mut best: Option<(u32, VkPhysicalDevice, VkPhysicalDeviceProperties, u32, u32, bool, bool, bool)> = None;
+        let mut required = KernelLimits::default();
+        for (i, spec) in spirv.iter().enumerate() {
+            if required.include(spec).is_none() {
+                return Err(VulkanError::NoSuitableDevice(format!("invalid workgroup or subgroup size in kernel {i}")));
+            }
+        }
+        let mut best: Option<(u32, VkPhysicalDevice, VkPhysicalDeviceProperties, u32, u32, bool, bool, SubgroupSupport)> = None;
         for &pd in &devs {
             let mut props: VkPhysicalDeviceProperties = unsafe { MaybeUninit::zeroed().assume_init() };
             let mut feats = VkPhysicalDeviceFeatures { flags: [0; 55] };
@@ -1526,6 +1752,10 @@ impl Engine {
             };
             if rank == 0 {
                 seen.push(format!("{name} ({kind}): rejected, not a hardware GPU"));
+                continue;
+            }
+            if props.api_version < VK_API_VERSION_1_2 || !required.fits(&props) {
+                seen.push(format!("{name} ({kind}): rejected, requires Vulkan 1.2 and sufficient compute, storage and shared memory limits"));
                 continue;
             }
             if feats.flags[FEATURE_SHADER_INT64_INDEX] == 0 {
@@ -1567,28 +1797,61 @@ impl Engine {
                     }
                 }
             }
-            let mut has_subgroup_size_control_32 = false;
+            let mut sg = SubgroupSupport::default();
             let mut has_coopmat_int8 = false;
-            if ext_sg_ctrl && props.api_version >= VK_API_VERSION_1_2 {
-                if let (Some(gf2), Some(gp2)) = (get_feats2, get_props2) {
-                    let mut sg_p = VkPhysicalDeviceSubgroupSizeControlProperties {
-                        s_type: VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_PROPERTIES,
-                        _pad0: 0,
-                        p_next: null_mut(),
-                        min_subgroup_size: 0,
-                        max_subgroup_size: 0,
-                        max_compute_workgroup_subgroups: 0,
-                        required_subgroup_size_stages: 0,
-                    };
-                    let mut p2 = VkPhysicalDeviceProperties2 {
-                        s_type: VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2,
-                        _pad0: 0,
-                        p_next: (&mut sg_p as *mut VkPhysicalDeviceSubgroupSizeControlProperties).cast(),
-                        properties: unsafe { MaybeUninit::zeroed().assume_init() },
-                    };
-                    unsafe { gp2(pd, &mut p2) };
-                    let sg32_prop_ok = sg_p.min_subgroup_size <= 32
-                        && sg_p.max_subgroup_size >= 32
+            let core_sg = api.min(props.api_version) >= VK_API_VERSION_1_3;
+            if let (Some(gf2), Some(gp2)) = (get_feats2, get_props2) {
+                let mut cm_p = VkPhysicalDeviceCooperativeMatrixPropertiesKHR {
+                    s_type: VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_PROPERTIES_KHR,
+                    _pad0: 0,
+                    p_next: null_mut(),
+                    cooperative_matrix_supported_stages: 0,
+                    _pad1: 0,
+                };
+                let mut sg_p = VkPhysicalDeviceSubgroupSizeControlProperties {
+                    s_type: VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_PROPERTIES,
+                    _pad0: 0,
+                    p_next: if ext_coopmat {
+                        (&mut cm_p as *mut VkPhysicalDeviceCooperativeMatrixPropertiesKHR).cast()
+                    } else {
+                        null_mut()
+                    },
+                    min_subgroup_size: 0,
+                    max_subgroup_size: 0,
+                    max_compute_workgroup_subgroups: 0,
+                    required_subgroup_size_stages: 0,
+                };
+                let mut base = VkPhysicalDeviceSubgroupProperties {
+                    s_type: VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES,
+                    _pad0: 0,
+                    p_next: if core_sg || ext_sg_ctrl {
+                        (&mut sg_p as *mut VkPhysicalDeviceSubgroupSizeControlProperties).cast()
+                    } else {
+                        null_mut()
+                    },
+                    subgroup_size: 0,
+                    supported_stages: 0,
+                    supported_operations: 0,
+                    quad_operations_in_all_stages: 0,
+                };
+                let mut p2 = VkPhysicalDeviceProperties2 {
+                    s_type: VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2,
+                    _pad0: 0,
+                    p_next: (&mut base as *mut VkPhysicalDeviceSubgroupProperties).cast(),
+                    properties: unsafe { MaybeUninit::zeroed().assume_init() },
+                };
+                unsafe { gp2(pd, &mut p2) };
+                sg.size = base.subgroup_size;
+                sg.min = sg.size;
+                sg.max = sg.size;
+                if core_sg || ext_sg_ctrl {
+                    sg.min = sg_p.min_subgroup_size;
+                    sg.max = sg_p.max_subgroup_size;
+                    sg.max_groups = sg_p.max_compute_workgroup_subgroups;
+                    let sg32_prop_ok = (sg.min..=sg.max).contains(&32)
+                        && sg.max_groups >= required.subgroups
+                        && (base.supported_stages & VK_SHADER_STAGE_COMPUTE_BIT) != 0
+                        && (base.supported_operations & SUBGROUP_OPS) == SUBGROUP_OPS
                         && (sg_p.required_subgroup_size_stages & VK_SHADER_STAGE_COMPUTE_BIT) != 0;
 
                     let mut cm_f = VkPhysicalDeviceCooperativeMatrixFeaturesKHR {
@@ -1623,9 +1886,9 @@ impl Engine {
                         _pad1: 0,
                     };
                     unsafe { gf2(pd, &mut f2) };
-                    has_subgroup_size_control_32 =
-                        sg32_prop_ok && sg_f.subgroup_size_control != 0 && sg_f.compute_full_subgroups != 0;
-                    if ext_coopmat && has_subgroup_size_control_32 {
+                    sg.full_32 = sg32_prop_ok && sg_f.subgroup_size_control != 0 && sg_f.compute_full_subgroups != 0;
+                    sg.enable_ext = !core_sg && sg.full_32;
+                    if ext_coopmat && sg.full_32 && (cm_p.cooperative_matrix_supported_stages & VK_SHADER_STAGE_COMPUTE_BIT) != 0 {
                         if let Some(gcp) = get_coop_props {
                             let feats_ok = cm_f.cooperative_matrix != 0
                                 && vk12_f.flags[VK12_STORAGE_BUFFER_8BIT] != 0
@@ -1672,7 +1935,9 @@ impl Engine {
                     }
                 }
             }
-            seen.push(format!("{name} ({kind}): eligible (sg32={has_subgroup_size_control_32}, coopmat_int8={has_coopmat_int8})"));
+            seen.push(format!("{name} ({kind}): eligible (sg32={}, coopmat_int8={has_coopmat_int8})", sg.full_32));
+            // Prefer a prover-capable device even when a second device has a higher hardware rank.
+            let rank = rank + if sg.full_32 && required.subgroups != 0 { 4 } else { 0 };
             if best.as_ref().is_none_or(|b| rank > b.0) {
                 best = Some((
                     rank,
@@ -1682,13 +1947,14 @@ impl Engine {
                     qs[qfi].timestamp_valid_bits,
                     portability_subset,
                     has_coopmat_int8,
-                    has_subgroup_size_control_32,
+                    sg,
                 ));
             }
         }
-        let Some((_, pd, props, qfi, ts_bits, portability_subset, has_coopmat_int8, has_subgroup_size_control_32)) = best else {
+        let Some((_, pd, props, qfi, ts_bits, portability_subset, has_coopmat_int8, sg)) = best else {
             return Err(VulkanError::NoSuitableDevice(if seen.is_empty() { "no physical devices".into() } else { seen.join("; ") }));
         };
+        let has_subgroup_size_control_32 = sg.full_32;
         let mut mem_props: VkPhysicalDeviceMemoryProperties = unsafe { MaybeUninit::zeroed().assume_init() };
         unsafe { get_mem(pd, &mut mem_props) };
 
@@ -1732,14 +1998,13 @@ impl Engine {
             flags: [0; 48],
         };
         vk12_enable.flags[VK12_STORAGE_BUFFER_8BIT] = 1;
-        vk12_enable.flags[VK12_UNIFORM_STORAGE_BUFFER_8BIT] = 1;
         vk12_enable.flags[VK12_SHADER_INT8] = 1;
         vk12_enable.flags[VK12_VULKAN_MEMORY_MODEL] = 1;
         vk12_enable.flags[VK12_VULKAN_MEMORY_MODEL_DEVICE_SCOPE] = 1;
         if has_coopmat_int8 {
             enabled_exts.push(c"VK_KHR_cooperative_matrix".as_ptr());
         }
-        if has_subgroup_size_control_32 || has_coopmat_int8 {
+        if sg.enable_ext {
             enabled_exts.push(c"VK_EXT_subgroup_size_control".as_ptr());
         }
         let dci = VkDeviceCreateInfo {
@@ -1766,14 +2031,14 @@ impl Engine {
             Ok(f) => f,
             Err(e) => {
                 // vkDestroyDevice is resolvable from the instance too.
-                if let Ok(dd) = unsafe { load_fn::<unsafe extern "C" fn(VkDevice, *const c_void)>(f, c"vkDestroyDevice") } {
+                if let Ok(dd) = unsafe { load_fn::<unsafe extern "system" fn(VkDevice, *const c_void)>(f, c"vkDestroyDevice") } {
                     unsafe { dd(device, null()) };
                 }
                 return Err(e);
             }
         };
         // Core since Vulkan 1.1; the specification has every device allow 2^30 bytes.
-        let mut max_allocation = u64::MAX;
+        let mut max_allocation = 1 << 30;
         if let Some(gp2) = get_props2.filter(|_| props.api_version >= VK_API_VERSION_1_2) {
             let mut m3 = VkPhysicalDeviceMaintenance3Properties {
                 s_type: VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_3_PROPERTIES,
@@ -1790,7 +2055,7 @@ impl Engine {
                 properties: unsafe { MaybeUninit::zeroed().assume_init() },
             };
             unsafe { gp2(pd, &mut p2) };
-            max_allocation = m3.max_memory_allocation_size.max(1 << 30);
+            max_allocation = m3.max_memory_allocation_size;
         }
         let (maj, min, pat) = ((props.api_version >> 22) & 0x7f, (props.api_version >> 12) & 0x3ff, props.api_version & 0xfff);
         let ts_ok = ts_bits > 0;
@@ -1806,6 +2071,12 @@ impl Engine {
             max_compute_shared_memory: props.max_compute_shared_memory(),
             max_storage_buffer_range: (props.max_storage_buffer_range() as u64).min(max_allocation) as u32,
             max_work_group_count_x: props.max_compute_work_group_count_x(),
+            max_work_group_count_y: props.limit_u32(224),
+            max_work_group_count_z: props.limit_u32(228),
+            subgroup_size: sg.size,
+            min_subgroup_size: sg.min,
+            max_subgroup_size: sg.max,
+            max_compute_workgroup_subgroups: sg.max_groups,
             device_local_bytes: mem_props.memory_heaps[..(mem_props.memory_heap_count as usize).min(16)]
                 .iter()
                 .filter(|h| h.flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT != 0)
@@ -1824,6 +2095,7 @@ impl Engine {
             fns,
             queue: null_mut(),
             mem_props,
+            max_allocation,
             dsl: [0; MAX_BINDINGS + 1],
             pipelines: Vec::new(),
             desc_pool: 0,
@@ -1831,11 +2103,12 @@ impl Engine {
             cmd: null_mut(),
             fence: 0,
             query_pool: 0,
+            timestamp_mask: 1u64.checked_shl(ts_bits).unwrap_or(0).wrapping_sub(1),
             prof: profiling_enabled(),
             pool: core::cell::RefCell::new(BufferPool { free: Vec::new(), free_bytes: 0 }),
             caches: core::cell::RefCell::new(Vec::new()),
             budget: core::cell::RefCell::new(Budget { trace: vram_trace_enabled().then(Default::default), ..Default::default() }),
-            staging: core::cell::RefCell::new(Staging { buffer: 0, memory: 0, size: 0, mapped: null_mut(), dirty: 0 }),
+            staging: core::cell::RefCell::new(Staging::EMPTY),
             ring: core::cell::RefCell::new(Ring::EMPTY),
             meter: core::cell::Cell::new(EngineMeter::default()),
             first_submit: core::cell::Cell::new(None),
@@ -1854,7 +2127,7 @@ impl Engine {
         let d = self.device;
         let fns = &self.fns;
         unsafe { (fns.get_device_queue)(d, qfi, 0, &mut self.queue) };
-        for n in 1..=MAX_BINDINGS {
+        for n in 1..=spirv.iter().map(|spec| spec.bindings).max().unwrap_or(0) {
             let bindings: Vec<VkDescriptorSetLayoutBinding> = (0..n as u32)
                 .map(|b| VkDescriptorSetLayoutBinding {
                     binding: b,
@@ -1944,7 +2217,7 @@ impl Engine {
             if rc != VK_SUCCESS {
                 return Err(VulkanError::Vk { op: "vkCreateShaderModule", code: rc });
             }
-            let range = VkPushConstantRange { stage_flags: VK_SHADER_STAGE_COMPUTE_BIT, offset: 0, size: PUSH_BYTES as u32 };
+            let range = VkPushConstantRange { stage_flags: VK_SHADER_STAGE_COMPUTE_BIT, offset: 0, size: size_of::<DispatchPush>() as u32 };
             let lci = VkPipelineLayoutCreateInfo {
                 s_type: VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
                 p_next: null(),
@@ -2059,8 +2332,11 @@ impl Engine {
         Ok(())
     }
 
-    fn alloc(&self, size: u64, usage: u32, required: u32, preferred: u32) -> Result<(VkBuffer, VkDeviceMemory, u64), VulkanError> {
-        let size = size.max(16).next_multiple_of(16);
+    fn alloc(&self, size: u64, usage: u32, required: u32, preferred: u32) -> Result<(VkBuffer, VkDeviceMemory, u64, u32), VulkanError> {
+        let size = size.max(16).checked_next_multiple_of(16).ok_or(VulkanError::OutOfBounds)?;
+        if size > self.max_allocation {
+            return Err(VulkanError::TooLarge { bytes: size, limit: self.max_allocation });
+        }
         let bci = VkBufferCreateInfo {
             s_type: VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
             p_next: null(),
@@ -2081,6 +2357,13 @@ impl Engine {
                 (self.fns.destroy_buffer)(self.device, buffer, null());
                 return Err(VulkanError::NoMemoryType);
             };
+            // The implementation may pad the allocation beyond the buffer's requested size.
+            let heap = self.mem_props.memory_types[mt as usize].heap_index as usize;
+            let limit = self.max_allocation.min(self.mem_props.memory_heaps[heap].size);
+            if req.size > limit {
+                (self.fns.destroy_buffer)(self.device, buffer, null());
+                return Err(VulkanError::TooLarge { bytes: req.size, limit });
+            }
             let mai = VkMemoryAllocateInfo { s_type: VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, p_next: null(), allocation_size: req.size, memory_type_index: mt };
             let mut memory = 0;
             let rc = (self.fns.allocate_memory)(self.device, &mai, null(), &mut memory);
@@ -2094,7 +2377,7 @@ impl Engine {
                 (self.fns.free_memory)(self.device, memory, null());
                 return Err(VulkanError::Vk { op: "vkBindBufferMemory", code: rc });
             }
-            Ok((buffer, memory, size))
+            Ok((buffer, memory, size, self.mem_props.memory_types[mt as usize].property_flags))
         }
     }
 
@@ -2103,7 +2386,7 @@ impl Engine {
             return Err(VulkanError::TooLarge { bytes: size, limit: self.info.max_storage_buffer_range as u64 });
         }
         let usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
-        let (buffer, memory, size) = self.alloc(size, usage, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, 0)?;
+        let (buffer, memory, size, _) = self.alloc(size, usage, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, 0)?;
         let mut m = self.meter.get();
         m.vram_bytes += size;
         m.vram_peak = m.vram_peak.max(m.vram_bytes);
@@ -2425,6 +2708,37 @@ impl Engine {
         }
     }
 
+    /// Order buffer accesses on our single queue, including earlier submissions. A fence
+    /// permits host-side reuse of the command pool but does not replace this dependency.
+    ///
+    /// # Safety
+    /// `cmd` is recording on this engine's compute queue family.
+    unsafe fn device_barrier(&self, cmd: VkCommandBuffer) {
+        let stages = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT;
+        let barrier = VkMemoryBarrier {
+            s_type: VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+            p_next: null(),
+            src_access_mask: VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT,
+            dst_access_mask: VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT,
+        };
+        unsafe { (self.fns.cmd_pipeline_barrier)(cmd, stages, stages, 0, 1, &barrier, 0, null(), 0, null()) };
+    }
+
+    /// Keep each fill within 256 MiB. Large single fills can leave an unwritten
+    /// tail on RADV 24.2.8, including when clearing a buffer before release.
+    ///
+    /// # Safety
+    /// The buffer must be live and the range in bounds and four-byte aligned.
+    /// The caller records on this queue with any previous accesses ordered.
+    unsafe fn fill(&self, cmd: VkCommandBuffer, buffer: VkBuffer, mut offset: u64, mut size: u64, value: u32) {
+        while size != 0 {
+            let n = size.min(256 << 20);
+            unsafe { (self.fns.cmd_fill_buffer)(cmd, buffer, offset, n, value) };
+            size -= n;
+            offset += n;
+        }
+    }
+
     fn fill_zero(&self, bufs: &[RawBuffer]) -> Result<(), VulkanError> {
         if bufs.is_empty() {
             return Ok(());
@@ -2442,8 +2756,9 @@ impl Engine {
                 p_inheritance_info: null(),
             };
             check("vkBeginCommandBuffer", (f.begin_command_buffer)(cmd, &bi))?;
+            self.device_barrier(cmd);
             for b in bufs {
-                (f.cmd_fill_buffer)(cmd, b.buffer, 0, VK_WHOLE_SIZE, 0);
+                self.fill(cmd, b.buffer, 0, b.size, 0);
             }
             check("vkEndCommandBuffer", (f.end_command_buffer)(cmd))?;
             let si = VkSubmitInfo {
@@ -2494,18 +2809,21 @@ impl Engine {
         if st.buffer != 0 {
             // SAFETY: no submission is in flight between jobs.
             unsafe {
-                st.wipe();
+                st.wipe(self.device, &self.fns)?;
                 (self.fns.unmap_memory)(self.device, st.memory);
                 (self.fns.destroy_buffer)(self.device, st.buffer, null());
                 (self.fns.free_memory)(self.device, st.memory, null());
             }
-            *st = Staging { buffer: 0, memory: 0, size: 0, mapped: null_mut(), dirty: 0 };
+            *st = Staging::EMPTY;
         }
-        let want = size.next_power_of_two().max(1 << 20);
-        let (buffer, memory, got) = self.alloc(
+        if size > self.max_allocation {
+            return Err(VulkanError::TooLarge { bytes: size, limit: self.max_allocation });
+        }
+        let want = size.checked_next_power_of_two().ok_or(VulkanError::OutOfBounds)?.max(1 << 20).min(self.max_allocation);
+        let (buffer, memory, got, flags) = self.alloc(
             want,
             VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
-            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT,
             VK_MEMORY_PROPERTY_HOST_CACHED_BIT,
         )?;
         let mut ptr: *mut c_void = null_mut();
@@ -2518,7 +2836,8 @@ impl Engine {
             }
             return Err(VulkanError::Vk { op: "vkMapMemory", code: rc });
         }
-        *st = Staging { buffer, memory, size: got, mapped: ptr.cast(), dirty: 0 };
+        let coherent = flags & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT != 0;
+        *st = Staging { buffer, memory, size: got, mapped: ptr.cast(), coherent, dirty: 0 };
         Ok(())
     }
 
@@ -2553,7 +2872,7 @@ impl Engine {
                 }
             }
         }
-        let (buffer, memory, _) = self.alloc(
+        let (buffer, memory, _, _) = self.alloc(
             RING_SLOTS as u64 * RING_SLOT_BYTES,
             VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
             VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
@@ -2627,6 +2946,8 @@ impl Engine {
                 check("vkBeginCommandBuffer", (f.begin_command_buffer)(cmd, &bi))?;
                 for (dst, region) in &regions {
                     if region.size > 0 {
+                        // Leading UploadAt operations can overlap within a slot or across submissions.
+                        self.device_barrier(cmd);
                         (f.cmd_copy_buffer)(cmd, r.buffer, dst.buffer, 1, region);
                     }
                 }
@@ -2687,6 +3008,9 @@ impl Engine {
                 Op::Copy { src, src_offset, dst, dst_offset, size } => {
                     src.check_range(*src_offset, *size)?;
                     dst.check_range(*dst_offset, *size)?;
+                    if src.buffer == dst.buffer && src_offset.abs_diff(*dst_offset) < *size {
+                        return Err(VulkanError::OutOfBounds);
+                    }
                     0
                 }
                 Op::Download { src, offset, len } => {
@@ -2694,6 +3018,9 @@ impl Engine {
                     *len
                 }
                 Op::DownloadGather { src, offsets, elem_len } => {
+                    if offsets.len() > u32::MAX as usize {
+                        return Err(VulkanError::OutOfBounds);
+                    }
                     for &off in *offsets {
                         src.check_range(off, *elem_len)?;
                     }
@@ -2702,7 +3029,13 @@ impl Engine {
                 Op::Dispatch { buffers, .. } => {
                     for &(b, offset, len) in buffers {
                         b.check_range(offset, len)?;
-                        if !offset.is_multiple_of(BINDING_ALIGN) {
+                        // An unused zero-byte view still binds one byte of physical padding.
+                        // Empty dummy inputs still need a legal one-byte descriptor.
+                        let limit = self.info.max_storage_buffer_range as u64;
+                        if len.max(1) > limit {
+                            return Err(VulkanError::TooLarge { bytes: len.max(1), limit });
+                        }
+                        if !offset.is_multiple_of(BINDING_ALIGN) || offset >= b.size {
                             return Err(VulkanError::OutOfBounds);
                         }
                     }
@@ -2737,24 +3070,27 @@ impl Engine {
         } else {
             (ops, None)
         };
-        let streamed = ring_guard.is_some();
         self.ensure_staging(staging_need.max(256))?;
         // RAII guard ensures mapped host-visible staging memory is zeroized even if command
         // recording, submission, wait, or `map_out` returns early with `?` or unwinds.
-        struct StagingWipeGuard<'a>(std::cell::RefMut<'a, Staging>);
+        struct StagingWipeGuard<'a> {
+            staging: std::cell::RefMut<'a, Staging>,
+            device: VkDevice,
+            fns: &'a DeviceFns,
+        }
         impl Drop for StagingWipeGuard<'_> {
             fn drop(&mut self) {
                 // SAFETY: every exit path either never submitted the command buffer or waited
                 // for fence/device idle before dropping this guard.
                 unsafe {
-                    self.0.wipe();
+                    let _ = self.staging.wipe(self.device, self.fns);
                 }
             }
         }
-        let mut st_guard = StagingWipeGuard(self.staging.borrow_mut());
-        let st = &mut *st_guard.0;
         let d = self.device;
         let f = &self.fns;
+        let mut st_guard = StagingWipeGuard { staging: self.staging.borrow_mut(), device: d, fns: f };
+        let st = &mut *st_guard.staging;
         let cmd = self.cmd;
         let mut downloads_at: Vec<(u64, u64)> = Vec::new();
         let mut uses_ts = false;
@@ -2776,20 +3112,10 @@ impl Engine {
             }
             let profiling = self.prof && self.query_pool != 0;
             let mut profiled: Vec<(usize, u32)> = Vec::new();
-            let barrier = VkMemoryBarrier {
-                s_type: VK_STRUCTURE_TYPE_MEMORY_BARRIER,
-                p_next: null(),
-                src_access_mask: VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT,
-                dst_access_mask: VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_HOST_READ_BIT,
-            };
-            let stages = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT;
             let mut cursor = 0u64;
-            for (k, op) in ops.iter().enumerate() {
-                // After streamed uploads the first operation waits for their transfers too (the
-                // ring's submissions come before this one on the queue).
-                if k > 0 || streamed {
-                    (f.cmd_pipeline_barrier)(cmd, stages, stages | VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &barrier, 0, null(), 0, null());
-                }
+            for op in ops {
+                // The first operation also consumes writes from prior jobs and ring slots.
+                self.device_barrier(cmd);
                 match op {
                     Op::Upload { dst, offset, data } => {
                         host_copy(data, core::slice::from_raw_parts_mut(st.mapped.add(cursor as usize), data.len()));
@@ -2801,7 +3127,7 @@ impl Engine {
                         cursor += align(data.len() as u64);
                     }
                     Op::Fill { dst, offset, size, value } => {
-                        (f.cmd_fill_buffer)(cmd, dst.buffer, *offset, *size, *value);
+                        self.fill(cmd, dst.buffer, *offset, *size, *value);
                     }
                     Op::Copy { src, src_offset, dst, dst_offset, size } => {
                         if *size > 0 {
@@ -2841,9 +3167,7 @@ impl Engine {
                         if buffers.len() != p.bindings {
                             return Err(VulkanError::BindingMismatch { expected: p.bindings, got: buffers.len() });
                         }
-                        if *groups > self.info.max_work_group_count_x {
-                            return Err(VulkanError::TooLarge { bytes: *groups as u64, limit: self.info.max_work_group_count_x as u64 });
-                        }
+                        let (x, y) = dispatch_grid(*groups, self.info.max_work_group_count_x, self.info.max_work_group_count_y)?;
                         let dsai = VkDescriptorSetAllocateInfo {
                             s_type: VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
                             p_next: null(),
@@ -2874,33 +3198,48 @@ impl Engine {
                         (f.update_descriptor_sets)(d, writes.len() as u32, writes.as_ptr(), 0, null());
                         (f.cmd_bind_pipeline)(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, p.pipeline);
                         (f.cmd_bind_descriptor_sets)(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, p.layout, 0, 1, &set, 0, null());
-                        (f.cmd_push_constants)(cmd, p.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, PUSH_BYTES as u32, push.as_ptr().cast());
+                        let params = DispatchPush { args: *push, groups: *groups };
+                        (f.cmd_push_constants)(cmd, p.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, size_of::<DispatchPush>() as u32, core::ptr::from_ref(&params).cast());
                         let prof_at = (profiling && *groups > 0 && profiled.len() < PROF_DISPATCHES as usize).then(|| 2 + 2 * profiled.len() as u32);
                         if let Some(q) = prof_at {
                             (f.cmd_write_timestamp)(cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, self.query_pool, q);
                         }
                         if *groups > 0 {
-                            (f.cmd_dispatch)(cmd, *groups, 1, 1);
+                            (f.cmd_dispatch)(cmd, x, y, 1);
                         }
                         if let Some(q) = prof_at {
                             (f.cmd_write_timestamp)(cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, self.query_pool, q + 1);
                             profiled.push((*kernel, u32::from_le_bytes([push[0], push[1], push[2], push[3]])));
                         }
                     }
-                    Op::TimestampBegin => {
+                    Op::TimestampBegin | Op::TimestampEnd => {
                         if self.query_pool != 0 {
-                            (f.cmd_write_timestamp)(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, self.query_pool, 0);
-                            uses_ts = true;
-                        }
-                    }
-                    Op::TimestampEnd => {
-                        if self.query_pool != 0 {
-                            (f.cmd_write_timestamp)(cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, self.query_pool, 1);
+                            // Both boundaries must drain earlier work, including the upload
+                            // before the first timestamp. Keep later compute and readback
+                            // from overlapping the timestamp operation itself.
+                            let index = u32::from(matches!(op, Op::TimestampEnd));
+                            (f.cmd_write_timestamp)(cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, self.query_pool, index);
+                            let next = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT;
+                            (f.cmd_pipeline_barrier)(cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, next, 0, 0, null(), 0, null(), 0, null());
+                            uses_ts |= index == 0;
                         }
                     }
                 }
             }
+            let readback = downloads_at.iter().any(|&(_, len)| len != 0);
+            if readback {
+                // In particular this must follow a job's LAST download.
+                let barrier = VkMemoryBarrier {
+                    s_type: VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+                    p_next: null(),
+                    src_access_mask: VK_ACCESS_TRANSFER_WRITE_BIT,
+                    dst_access_mask: VK_ACCESS_HOST_READ_BIT,
+                };
+                (f.cmd_pipeline_barrier)(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &barrier, 0, null(), 0, null());
+            }
             check("vkEndCommandBuffer", (f.end_command_buffer)(cmd))?;
+            // Queue submission publishes host writes after non-coherent caches are flushed.
+            st.flush(d, f)?;
             st.dirty = st.dirty.max(cursor);
             let si = VkSubmitInfo {
                 s_type: VK_STRUCTURE_TYPE_SUBMIT_INFO,
@@ -2923,12 +3262,15 @@ impl Engine {
                 let _ = (f.device_wait_idle)(d);
                 return Err(VulkanError::Vk { op: "vkWaitForFences", code: rc });
             }
+            if readback && !st.coherent {
+                check("vkInvalidateMappedMemoryRanges", (f.invalidate_mapped)(d, 1, &st.range()))?;
+            }
             let mut kernel_ns = None;
             if uses_ts && let Some(period) = self.info.timestamp_period_ns {
                 let mut ts = [0u64; 2];
                 let rc = (f.get_query_pool_results)(d, self.query_pool, 0, 2, 16, ts.as_mut_ptr().cast(), 8, VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT);
                 check("vkGetQueryPoolResults", rc)?;
-                kernel_ns = Some(ts[1].wrapping_sub(ts[0]) as f64 * period);
+                kernel_ns = Some((ts[1].wrapping_sub(ts[0]) & self.timestamp_mask) as f64 * period);
             }
             if let Some(period) = self.info.timestamp_period_ns
                 && !profiled.is_empty()
@@ -2950,7 +3292,7 @@ impl Engine {
                 for (i, key) in profiled.iter().enumerate() {
                     let e = m.entry(*key).or_insert((0, 0.0));
                     e.0 += 1;
-                    e.1 += ts[2 * i + 1].wrapping_sub(ts[2 * i]) as f64 * period / 1e6;
+                    e.1 += (ts[2 * i + 1].wrapping_sub(ts[2 * i]) & self.timestamp_mask) as f64 * period / 1e6;
                 }
             }
             let out = {
@@ -2960,6 +3302,7 @@ impl Engine {
                     .collect();
                 map_out(&borrowed, kernel_ns)
             };
+            st.wipe(d, f)?;
             drop(st_guard);
             drop(ring_guard.take());
             Ok(out)
@@ -2996,7 +3339,7 @@ impl Drop for Engine {
             }
             let st = self.staging.get_mut();
             if st.buffer != 0 {
-                st.wipe();
+                let _ = st.wipe(d, f);
                 (f.unmap_memory)(d, st.memory);
                 (f.destroy_buffer)(d, st.buffer, null());
                 (f.free_memory)(d, st.memory, null());
@@ -3032,7 +3375,7 @@ impl Drop for Engine {
             (f.destroy_device)(d, null());
             if self.owns_instance {
                 (self.destroy_instance)(self.instance, null());
-                dlclose(self.lib);
+                close_loader(self.lib);
             }
         }
     }
@@ -3043,12 +3386,97 @@ mod tests {
     use super::*;
 
     #[test]
+    fn embedded_workgroup_limits() {
+        let mut limits = KernelLimits::default();
+        for (i, &(bytes, bindings, required_subgroup_size, requires_subgroup_size_32, requires_coopmat_int8))
+            in crate::KERNELS.iter().enumerate()
+        {
+            let words = crate::spirv_words(bytes);
+            let spec = KernelSpec { words: &words, bindings, required_subgroup_size, requires_subgroup_size_32, requires_coopmat_int8 };
+            assert!(limits.include(&spec).is_some(), "kernel {i} has an invalid local or required subgroup size");
+        }
+        assert_eq!(limits.dims, [972, 16, 1]);
+        assert_eq!(limits.invocations, 972);
+        assert_eq!(limits.subgroups, 8);
+        assert_eq!(limits.bindings, 7);
+
+        // Total 32 is insufficient when X itself is only 16.
+        let mut words = [0, 0, 0, 0, 0, (6 << 16) | 16, 1, 17, 16, 2, 1];
+        let check = |words: &[u32]| KernelLimits::default().include(&KernelSpec {
+            words, bindings: 1, required_subgroup_size: Some(32), requires_subgroup_size_32: true, requires_coopmat_int8: false,
+        });
+        assert_eq!(check(&words), None);
+        words[8] = 32;
+        assert_eq!(check(&words), Some(()));
+    }
+
+    #[test]
+    fn dispatch_grid_covers_exactly_the_logical_groups() {
+        assert_eq!(dispatch_grid(0, 7, 3).unwrap(), (0, 1));
+        assert_eq!(dispatch_grid(65_535, 65_535, 65_535).unwrap(), (65_535, 1));
+        assert_eq!(dispatch_grid(65_536, u32::MAX, 65_535).unwrap(), (32_768, 2));
+        for groups in 1..=21 {
+            let (x, y) = dispatch_grid(groups, 7, 3).unwrap();
+            assert!(x <= 7 && y <= 3);
+            let ids = (0..y).flat_map(|row| (0..x).map(move |col| row * x + col));
+            assert!(ids.filter(|&id| id < groups).eq(0..groups));
+        }
+        for groups in [65_537, 1 << 24, 1 << 30, 65_535 * 65_535] {
+            let (x, y) = dispatch_grid(groups, 65_535, 65_535).unwrap();
+            assert!(x <= 65_535 && y <= 65_535 && groups <= x * y && x * y - groups < y);
+        }
+        assert!(dispatch_grid(22, 7, 3).is_err());
+        assert!(dispatch_grid(1, 0, 3).is_err());
+        assert!(dispatch_grid(1, 7, 0).is_err());
+        assert!(dispatch_grid(u32::MAX, u32::MAX, u32::MAX).is_err());
+    }
+
+    #[test]
     fn pooled_capacity_does_not_extend_the_logical_range() {
         let raw = RawBuffer { buffer: 0, memory: 0, size: 4096, logical_size: 48, owner: 0, site: core::panic::Location::caller() };
         assert!(raw.check_range(32, 16).is_ok());
         for (offset, length) in [(32, 17), (49, 0), (u64::MAX, 2)] {
             assert!(matches!(raw.check_range(offset, length), Err(VulkanError::OutOfBounds)));
         }
+    }
+
+    #[test]
+    fn staging_ring_and_readback_preserve_operation_order() {
+        use crate::{Device, Error, Step};
+        let dev = match Device::open() {
+            Ok(dev) => dev,
+            Err(e) => {
+                assert!(std::env::var_os("DSIG_VULKAN_REQUIRE_GPU").is_none(), "Vulkan GPU required: {e}");
+                eprintln!("skipped: no Vulkan device ({e})");
+                return;
+            }
+        };
+        let buf = dev.buffer(RING_SLOT_BYTES).unwrap();
+        let data = vec![1u8; RING_SLOT_BYTES as usize];
+        // Overwrite across slots and within one slot. End the job without a consumer.
+        dev.run_with(
+            &[Step::Upload(&buf, &data), Step::UploadAt(&buf, 4, &[2; 8]), Step::UploadAt(&buf, 8, &[3; 4])],
+            |_| (),
+        ).unwrap();
+
+        // Force the cache management path even if the selected type is coherent.
+        dev.eng.staging.borrow_mut().coherent = false;
+        dev.run_with(
+            &[
+                Step::Copy(&buf, 0, &buf, 16, 12),
+                Step::ZeroAt(&buf, 12, 0),
+                Step::UploadAt(&buf, 0, &[4; 4]),
+                Step::Download(&buf, 0, 4),
+                Step::Download(&buf, buf.size(), 0),
+                Step::DownloadGather(&buf, &[24, 16, 20, 24], 4),
+            ],
+            |out| {
+                assert_eq!(out[0], &[4; 4]);
+                assert!(out[1].is_empty());
+                assert_eq!(out[2], &[3, 3, 3, 3, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3]);
+            },
+        ).unwrap();
+        assert_eq!(dev.run_with(&[Step::Copy(&buf, 0, &buf, 4, 8)], |_| ()), Err(Error::Vulkan(VulkanError::OutOfBounds)));
     }
 
     #[test]

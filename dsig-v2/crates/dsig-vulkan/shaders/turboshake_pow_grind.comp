@@ -32,12 +32,16 @@ layout(push_constant) uniform Push {
     uint nonce_word;
     uint first_round;
     uint pad7;
+    layout(offset = 32) uint dispatchGroups;
 } pc;
+
+#include "include/dispatch.glsl"
 
 shared uint sh_min;
 shared uint sh_stop;
 
 void main() {
+    if (dsigGroupID() >= pc.dispatchGroups) return;
     uint tid = gl_LocalInvocationID.x;
     if (tid == 0u) {
         sh_min = 0xFFFFFFFFu;
@@ -48,8 +52,8 @@ void main() {
     uint64_t base_nonce = uint64_t(pc.base_lo) | (uint64_t(pc.base_hi) << 32);
     uint64_t mask = uint64_t(pc.mask_lo) | (uint64_t(pc.mask_hi) << 32);
 
-    uint wg_base_gid = gl_WorkGroupID.x * 64u;
-    uint total_threads = gl_NumWorkGroups.x * 64u;
+    uint wg_base_gid = dsigGroupID() * 64u;
+    uint total_threads = pc.dispatchGroups * 64u;
     bool found = false;
 
     for (uint chunk_base = 0u; chunk_base < pc.batch_size; chunk_base += total_threads) {

@@ -41,7 +41,10 @@ layout(push_constant) uniform Push {
     uint mode;
     uint param;
     uint flags;
+    layout(offset = 32) uint dispatchGroups;
 } pc;
+
+#include "include/dispatch.glsl"
 
 shared uint shRed[4u * 3u * BX_U32];
 
@@ -110,7 +113,7 @@ void commit_triple(uint off, BxAcc c0, BxAcc c1, BxAcc c2) {
     bx_reduce(c1, s[1]);
     bx_reduce(c2, s[2]);
     uint lid = gl_SubgroupInvocationID;
-    uint sg = gl_LocalInvocationID.x >> 5u;
+    uint sg = gl_SubgroupID;
     [[unroll]] for (uint t = 0u; t < 3u; ++t) {
         [[unroll]] for (uint c = 0u; c < BX_LU; ++c) {
             uvec2 v = subgroupXor(unpackUint2x32(s[t][c]));
@@ -131,10 +134,11 @@ void commit_triple(uint off, BxAcc c0, BxAcc c1, BxAcc c2) {
 }
 
 void main() {
+    if (dsigGroupID() >= pc.dispatchGroups) return;
     uint tid = gl_LocalInvocationID.x;
     uint lid = gl_SubgroupInvocationID;
-    uint sg_global = gl_WorkGroupID.x * 4u + (tid >> 5u);
-    uint sg_stride = gl_NumWorkGroups.x * 4u;
+    uint sg_global = dsigGroupID() * 4u + gl_SubgroupID;
+    uint sg_stride = pc.dispatchGroups * 4u;
     uint total_sg = (pc.count + 31u) >> 5u;
     bool skip_c1 = (pc.flags & 2u) != 0u;
 

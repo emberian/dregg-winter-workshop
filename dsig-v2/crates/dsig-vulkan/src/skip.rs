@@ -248,7 +248,9 @@ pub fn arx_run(
     live: usize,
 ) -> Result<(Vec<u32>, f64), Error> {
     let (inputs, outputs) = (*program.get(1).unwrap_or(&0) as usize, *program.get(5).unwrap_or(&0) as usize);
-    if program.len() < 20 || codes_in.len() != instances * inputs || codes_out.len() != instances * outputs || live > instances {
+    if program.len() < 20 || program[4] as usize > ARX_OPERAND_SLOTS || !matches!(program[0], 32 | 64)
+        || instances.checked_mul(inputs) != Some(codes_in.len()) || instances.checked_mul(outputs) != Some(codes_out.len()) || live > instances
+    {
         return Err(Error::Shape(format!("an ARX run of {instances} instances: {} input and {} output codes", codes_in.len(), codes_out.len())));
     }
     let prog = dev.buffer((program.len() * 4) as u64)?;

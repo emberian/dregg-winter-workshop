@@ -41,7 +41,10 @@ layout(push_constant) uniform Push {
     uint digest_words;
     uint first_leaf;
     uint first_entry;
+    layout(offset = 32) uint dispatchGroups;
 } pc;
+
+#include "include/dispatch.glsl"
 
 const uint64_t BIN_DOMAIN_LEAF = 0x1Aul;
 const uint64_t BIN_PAD_END = 0x8000000000000000ul;
@@ -110,13 +113,14 @@ void absorb_last_and_store(inout uint64_t a[25], uint leaf_idx, uint branch) {
 }
 
 void main() {
+    if (dsigGroupID() >= pc.dispatchGroups) return;
     uint t = gl_LocalInvocationID.x;
     uint total_wgs = (pc.leaves + 63u) >> 6u;
     uint blocks = message_blocks();
 
     if (pc.row_stride != 0u) {
         // Row-major layout: rows[k * row_stride + j], coalesced across j.
-        for (uint wg = gl_WorkGroupID.x; wg < total_wgs; wg += gl_NumWorkGroups.x) {
+        for (uint wg = dsigGroupID(); wg < total_wgs; wg += pc.dispatchGroups) {
             uint j = wg * 64u + t;
             if (j >= pc.leaves) {
                 continue;
@@ -146,7 +150,7 @@ void main() {
     }
 
     // Contiguous fiber-major layout: each block's 17 words of 64 leaves staged through LDS.
-    for (uint wg = gl_WorkGroupID.x; wg < total_wgs; wg += gl_NumWorkGroups.x) {
+    for (uint wg = dsigGroupID(); wg < total_wgs; wg += pc.dispatchGroups) {
         uint wg_base = wg * 64u;
         uint j = wg_base + t;
         for (uint branch = 0u; branch < branches(); ++branch) {

@@ -1,4 +1,6 @@
 #version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_shader_subgroup_basic : require
 #extension GL_ARB_gpu_shader_int64 : require
 #extension GL_KHR_memory_scope_semantics : require
 #extension GL_KHR_cooperative_matrix : require
@@ -34,7 +36,10 @@ layout(push_constant) uniform Push {
     uint K;
     uint N;
     uint mode; // 0 = q_45 (L = 6), 1 = q_49 (L = 7)
+    layout(offset = 32) uint dispatchGroups;
 } pc;
+
+#include "include/dispatch.glsl"
 
 const uint64_t Q45 = 35184372088241ul;
 const uint64_t Q45_C = 591ul;
@@ -72,13 +77,14 @@ uint64_t reduce_q49(uint64_t x) {
 }
 
 void main() {
+    if (dsigGroupID() >= pc.dispatchGroups) return;
     uint tid = gl_LocalInvocationID.x;
-    uint sg = tid >> 5u;      // 0..7 (8 wave32 subgroups, 2 x 4)
+    uint sg = gl_SubgroupID;      // 0..7 (8 wave32 subgroups, 2 x 4)
     uint sg_m = sg >> 2u;     // 0..1
     uint sg_n = sg & 3u;      // 0..3
 
     uint tiles_n = pc.N >> 6u;
-    uint wg = gl_WorkGroupID.x;
+    uint wg = dsigGroupID();
     uint m0 = (wg / tiles_n) << 5u;
     uint n0 = (wg % tiles_n) << 6u;
     if (m0 >= pc.M || n0 >= pc.N) {

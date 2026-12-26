@@ -36,7 +36,10 @@ layout(push_constant) uniform Push {
     uint pad5;
     uint pad6;
     uint pad7;
+    layout(offset = 32) uint dispatchGroups;
 } pc;
+
+#include "include/dispatch.glsl"
 
 shared uint sh_ext[128 * (2 * BX_L)];
 
@@ -63,14 +66,17 @@ void load_coin(uint t, out uint a_lo[BX_L], out uint a_hi[BX_L], out uint b_lo[B
 }
 
 void main() {
-    uint tid = gl_LocalInvocationID.x;
+    if (dsigGroupID() >= pc.dispatchGroups) return;
+    // An active group of 32 for a bit transpose must be a physical subgroup.
+    // Vulkan gives no mapping between LocalInvocationID and subgroup lanes.
+    uint tid = gl_SubgroupID * 32u + gl_SubgroupInvocationID;
     uint k = pc.k_fold;
     uint pairs0 = 1u << (k - 1u);
     uint pairs0_mask = pairs0 - 1u;
     uint fibers_per_wg = 128u >> (k - 1u);
     uint total_wgs = (pc.n_out + fibers_per_wg - 1u) / fibers_per_wg;
 
-    for (uint wg = gl_WorkGroupID.x; wg < total_wgs; wg += gl_NumWorkGroups.x) {
+    for (uint wg = dsigGroupID(); wg < total_wgs; wg += pc.dispatchGroups) {
         uint o_base = wg * fibers_per_wg;
 
         // Step t = 0: all 128 threads active (4 full wave32s).

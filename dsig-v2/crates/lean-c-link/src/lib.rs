@@ -94,7 +94,28 @@ pub fn link(project: &Path, module: &str, exports: &[(&str, &str)], lib_name: &s
         panic!("{module}: the code its exports reach calls the Lean runtime or uses boxed values: {calls:?}");
     }
 
-    let mut shim = format!("#include \"{c}\"\n");
+    let msvc = env::var("CARGO_CFG_TARGET_ENV").is_ok_and(|e| e == "msvc");
+    let mut shim = if msvc {
+        // COFF has no equivalent of our relocatable ld --gc-sections step. Make the
+        // generated helpers private so clang can discard the unused boxed wrappers and
+        // initializer before linking. Keep the exact same C bodies and prototype checks.
+        let mut text = String::with_capacity(source.len());
+        for line in source.split_inclusive('\n') {
+            if let Some(decl) = line.strip_prefix("LEAN_EXPORT ") {
+                let name = decl.split_once('(').and_then(|(head, _)| head.rsplit([' ', '*']).next());
+                if !exports.iter().any(|&(export, _)| Some(export) == name) {
+                    text.push_str("static ");
+                }
+                text.push_str(decl);
+            } else {
+                text.push_str(line);
+            }
+        }
+        text.push('\n');
+        text
+    } else {
+        format!("#include \"{c}\"\n")
+    };
     for (name, prototype) in exports {
         shim.push_str("extern ");
         shim.push_str(&prototype.replace('%', name));
@@ -127,6 +148,18 @@ pub fn link(project: &Path, module: &str, exports: &[(&str, &str)], lib_name: &s
         if env::var("TARGET").unwrap().ends_with("-threads") {
             clang.args(["-matomics", "-mbulk-memory"]);
         }
+        (clang, root.join("bin/llvm-ar"), None)
+    } else if msvc {
+        // leanc and ar default to the host ABI. Use the pinned toolchain's clang
+        // and freestanding headers to produce a COFF object for Cargo's target.
+        let root = lean_prefix();
+        let mut clang = Command::new(root.join("bin/clang"));
+        clang
+            .arg(format!("--target={}", env::var("TARGET").unwrap()))
+            .args(["-ffreestanding", "-nostdinc", "-DNDEBUG", "-isystem"])
+            .arg(root.join("include/clang"))
+            .arg("-I")
+            .arg(root.join("include"));
         (clang, root.join("bin/llvm-ar"), None)
     } else if os == "solana" {
         // The platform-tools clang of the rustc cargo-build-sbf runs, with Lean's headers and no
@@ -178,15 +211,15 @@ pub fn link(project: &Path, module: &str, exports: &[(&str, &str)], lib_name: &s
         }
         None => object,
     };
-    let archive = out.join(format!("lib{lib_name}.a"));
+    let archive = out.join(if msvc { format!("{lib_name}.lib") } else { format!("lib{lib_name}.a") });
     if archive.exists() {
         fs::remove_file(&archive).unwrap();
     }
-    run(Command::new(ar)
-        .current_dir(&out)
-        .arg("rcs")
-        .arg(&archive)
-        .arg(&object));
+    let mut ar = Command::new(ar);
+    if msvc {
+        ar.arg("--format=coff");
+    }
+    run(ar.current_dir(&out).arg("rcs").arg(&archive).arg(&object));
     println!("cargo:rustc-link-search=native={}", out.display());
     println!("cargo:rustc-link-lib=static={lib_name}");
 }

@@ -64,7 +64,10 @@ layout(push_constant) uniform Push {
     uint block_log;
     uint n_blocks;
     uint mode;
+    layout(offset = 32) uint dispatchGroups;
 } pc;
+
+#include "include/dispatch.glsl"
 
 void load_table(uint idx, bool live, out uint lo[BX_L], out uint hi[BX_L]) {
     uint at = idx * BX_U32;
@@ -75,8 +78,8 @@ void load_table(uint idx, bool live, out uint lo[BX_L], out uint hi[BX_L]) {
 }
 
 void scatter_points() {
-    uint stride = gl_NumWorkGroups.x * gl_WorkGroupSize.x;
-    for (uint i = gl_GlobalInvocationID.x; i < pc.n; i += stride) {
+    uint stride = pc.dispatchGroups * gl_WorkGroupSize.x;
+    for (uint i = dsigGlobalX(); i < pc.n; i += stride) {
         uint limb = i % BX_U32;
         atomicXor(w_out[desc[i / BX_U32] * BX_U32 + limb], tables[i]);
     }
@@ -95,8 +98,8 @@ uint group_of(uint k) {
 
 void block_weights() {
     uint lid = gl_SubgroupInvocationID;
-    uint sg_global = gl_WorkGroupID.x * 4u + (gl_LocalInvocationID.x >> 5u);
-    uint sg_stride = gl_NumWorkGroups.x * 4u;
+    uint sg_global = dsigGroupID() * 4u + gl_SubgroupID;
+    uint sg_stride = pc.dispatchGroups * 4u;
     uint total_sg = (pc.n + 31u) >> 5u;
     uint scales_at = pc.n_blocks + pc.block_log + 1u;
     uint k_first = routes[pc.n_blocks];
@@ -154,8 +157,8 @@ void flush_cross(uint g, inout uint c0l[BX_L], inout uint c0h[BX_L], inout uint 
 
 void cross_sums() {
     uint lid = gl_SubgroupInvocationID;
-    uint sg_global = gl_WorkGroupID.x * 4u + (gl_LocalInvocationID.x >> 5u);
-    uint sg_stride = gl_NumWorkGroups.x * 4u;
+    uint sg_global = dsigGroupID() * 4u + gl_SubgroupID;
+    uint sg_stride = pc.dispatchGroups * 4u;
     uint spans = (pc.n + CROSS_SPAN - 1u) / CROSS_SPAN;
     uint k_first = routes[pc.n_blocks];
     for (uint sp = sg_global; sp < spans; sp += sg_stride) {
@@ -214,6 +217,7 @@ void cross_sums() {
 }
 
 void main() {
+    if (dsigGroupID() >= pc.dispatchGroups) return;
     if (pc.mode == 3u) {
         cross_sums();
         return;
@@ -227,8 +231,8 @@ void main() {
         return;
     }
     uint lid = gl_SubgroupInvocationID;
-    uint sg_global = gl_WorkGroupID.x * 4u + (gl_LocalInvocationID.x >> 5u);
-    uint sg_stride = gl_NumWorkGroups.x * 4u;
+    uint sg_global = dsigGroupID() * 4u + gl_SubgroupID;
+    uint sg_stride = pc.dispatchGroups * 4u;
     uint total_sg = (pc.n + 31u) >> 5u;
     for (uint g = sg_global; g < total_sg; g += sg_stride) {
         uint y = (g << 5u) + lid;

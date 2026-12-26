@@ -35,7 +35,10 @@ layout(push_constant) uniform Push {
     uint mode;
     uint param;
     uint flags;
+    layout(offset = 32) uint dispatchGroups;
 } pc;
+
+#include "include/dispatch.glsl"
 
 shared uint shStage[4u * 640u];
 shared uint shEq[32u * 10u];
@@ -170,12 +173,13 @@ uint load_packed_bits(uint elem_idx, uint k) {
 }
 
 void main() {
+    if (dsigGroupID() >= pc.dispatchGroups) return;
     uint tid = gl_LocalInvocationID.x;
     uint lid = gl_SubgroupInvocationID;
-    uint sg_local = tid >> 5u;
+    uint sg_local = gl_SubgroupID;
     uint sb = sg_local * 640u;
-    uint sg_global = gl_WorkGroupID.x * 4u + sg_local;
-    uint sg_stride = gl_NumWorkGroups.x * 4u;
+    uint sg_global = dsigGroupID() * 4u + sg_local;
+    uint sg_stride = pc.dispatchGroups * 4u;
 
     if (pc.mode == 0u) {
         // Mode 0: SumCATS BDT-2 round 0 (ZERO multiplies, 100%-coalesced w_in loads!).

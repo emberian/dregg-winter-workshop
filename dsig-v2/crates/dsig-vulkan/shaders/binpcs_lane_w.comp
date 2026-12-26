@@ -39,7 +39,10 @@ layout(push_constant) uniform Push {
     uint pad5;
     uint pad6;
     uint pad7;
+    layout(offset = 32) uint dispatchGroups;
 } pc;
+
+#include "include/dispatch.glsl"
 
 shared uint64_t sh_w[64];
 
@@ -95,14 +98,15 @@ uint deposit_bits(uint idx, uint mask) {
 }
 
 void main() {
+    if (dsigGroupID() >= pc.dispatchGroups) return;
     uint tid = gl_LocalInvocationID.x;
-    uint sg = tid >> 5u;
+    uint sg = gl_SubgroupID;
     uint lid = gl_SubgroupInvocationID;
 
     if (pc.mode == 0u) {
         uint n_blocks = pc.p1;
         uint lo_len = pc.p2;
-        for (uint blk = gl_WorkGroupID.x; blk < n_blocks; blk += gl_NumWorkGroups.x) {
+        for (uint blk = dsigGroupID(); blk < n_blocks; blk += pc.dispatchGroups) {
             uint sc_lo[BX_L], sc_hi[BX_L];
             uint sc_any = 0u;
             uint sc_base = blk * BX_U32;
@@ -155,8 +159,8 @@ void main() {
         uint lo_len = 1u << lo_vars;
         uint lo_mask = lo_len - 1u;
         uint total_sgs = (n_words + 31u) >> 5u;
-        uint stride_sgs = gl_NumWorkGroups.x * 2u;
-        for (uint g_sg = gl_WorkGroupID.x * 2u + sg; g_sg < total_sgs; g_sg += stride_sgs) {
+        uint stride_sgs = pc.dispatchGroups * 2u;
+        for (uint g_sg = dsigGroupID() * 2u + sg; g_sg < total_sgs; g_sg += stride_sgs) {
             uint idx = (g_sg << 5u) + lid;
             bool act = (idx < n_words);
             uint eq_i = act ? (idx & lo_mask) : 0u;
@@ -213,8 +217,8 @@ void main() {
 
     if (pc.mode == 3u) {
         uint n_words = pc.p1;
-        uint stride = gl_NumWorkGroups.x * 64u;
-        for (uint idx = gl_GlobalInvocationID.x; idx < n_words; idx += stride) {
+        uint stride = pc.dispatchGroups * 64u;
+        for (uint idx = dsigGlobalX(); idx < n_words; idx += stride) {
             uint base = idx * BX_U32;
             uint vl[BX_L], vh[BX_L], rl[BX_L], rh[BX_L];
             [[unroll]] for (uint c = 0u; c < BX_LU; ++c) {
@@ -234,8 +238,8 @@ void main() {
         uint wd_len = pc.p1;
         uint mask = pc.p2;
         uint row_off = pc.p3;
-        uint stride = gl_NumWorkGroups.x * 64u;
-        for (uint idx = gl_GlobalInvocationID.x; idx < wd_len; idx += stride) {
+        uint stride = pc.dispatchGroups * 64u;
+        for (uint idx = dsigGlobalX(); idx < wd_len; idx += stride) {
             uint dst_elem = row_off + deposit_bits(idx, mask);
             uint dst_base = dst_elem * BX_U32;
             uint src_base = idx * BX_U32;

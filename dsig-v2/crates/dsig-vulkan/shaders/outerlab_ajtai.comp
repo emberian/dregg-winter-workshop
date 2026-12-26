@@ -24,14 +24,18 @@ layout(push_constant) uniform Push {
     uint cols;
     uint rank;
     uint groups_per_row;
+    layout(offset = 32) uint dispatchGroups;
 } pc;
+
+#include "include/dispatch.glsl"
 
 const uint CRT_LEN = 144u;
 const uint RANKS_PER_WG = 2u;
 
 void main() {
+    if (dsigGroupID() >= pc.dispatchGroups) return;
     uint t = gl_LocalInvocationID.x;
-    uint wg = gl_WorkGroupID.x;
+    uint wg = dsigGroupID();
     uint chunk = wg % 3u;
     uint rg = wg / 3u;
     uint row = rg / pc.groups_per_row;

@@ -44,7 +44,10 @@ layout(push_constant) uniform Push {
     uint slots;
     uint symmetric;
     uint pad;
+    layout(offset = 32) uint dispatchGroups;
 } pc;
+
+#include "include/dispatch.glsl"
 
 #define VECS (FP_LIMBS / 4)
 
@@ -79,9 +82,10 @@ void tw_load(uint l, uint g, bool second, out uint x[FP_LIMBS]) {
 }
 
 void main() {
+    if (dsigGroupID() >= pc.dispatchGroups) return;
     uint tid = gl_LocalInvocationID.x;
     uint tile_scalars = TILE_ELEMS / pc.slots;
-    for (uint tile = gl_WorkGroupID.x; tile < pc.tiles; tile += gl_NumWorkGroups.x) {
+    for (uint tile = dsigGroupID(); tile < pc.tiles; tile += pc.dispatchGroups) {
         uint base = tile * TILE_ELEMS;
         for (uint e = tid; e < TILE_ELEMS; e += THREADS) {
             [[unroll]] for (int v = 0; v < VECS; ++v) {

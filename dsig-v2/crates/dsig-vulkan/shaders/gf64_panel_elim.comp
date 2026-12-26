@@ -1,4 +1,5 @@
 #version 460
+#extension GL_GOOGLE_include_directive : require
 #extension GL_ARB_gpu_shader_int64 : require
 #extension GL_EXT_control_flow_attributes : require
 
@@ -37,7 +38,10 @@ layout(push_constant) uniform Push {
     uint pad5;
     uint pad6;
     uint pad7;
+    layout(offset = 32) uint dispatchGroups;
 } pc;
+
+#include "include/dispatch.glsl"
 
 // Slot 0: the pivot's table; slot 1 + r: row r of the tile's.
 shared uint64_t sh_tab[(1u + TR) * 16u];
@@ -90,6 +94,7 @@ uint64_t tab_mul(uint s, uint64_t b) {
 }
 
 void main() {
+    if (dsigGroupID() >= pc.dispatchGroups) return;
     uint tid = gl_LocalInvocationID.x;
     uint c = pc.c;
     uint next = c == NONE ? 0u : c + 1u;
@@ -99,7 +104,7 @@ void main() {
 
     if (upd) {
         if (tid < 16u) tab_entry(0u, tid, mat[p * pc.cols + c]);
-        if (gl_WorkGroupID.x == 0u && tid == 0u) used[p] = 1u;
+        if (dsigGroupID() == 0u && tid == 0u) used[p] = 1u;
     }
 
     uint ri = tid / TC;
@@ -107,7 +112,7 @@ void main() {
     uint width = pc.n - next;
     uint row_tiles = (pc.rows + TR - 1u) / TR;
     uint col_tiles = (width + TC - 1u) / TC;
-    for (uint tile = gl_WorkGroupID.x; tile < row_tiles * col_tiles; tile += gl_NumWorkGroups.x) {
+    for (uint tile = dsigGroupID(); tile < row_tiles * col_tiles; tile += pc.dispatchGroups) {
         uint i = (tile / col_tiles) * TR + ri;
         uint j = next + (tile % col_tiles) * TC + cj;
         bool live = i < pc.rows && i != p && used[i] == 0u;

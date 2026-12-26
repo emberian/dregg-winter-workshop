@@ -1,4 +1,5 @@
 #version 460
+#extension GL_GOOGLE_include_directive : require
 #extension GL_EXT_control_flow_attributes : require
 
 // The committed (code) order of a UniformPlan's table (dsig_binfield::pcs::uniform::UniformPlan::
@@ -21,10 +22,14 @@ layout(push_constant) uniform Push {
     uint f0;
     uint row_bits;
     uint first;
+    layout(offset = 32) uint dispatchGroups;
 } pc;
 
+#include "include/dispatch.glsl"
+
 void main() {
-    uint at = gl_GlobalInvocationID.x * 8u;
+    if (dsigGroupID() >= pc.dispatchGroups) return;
+    uint at = dsigGlobalX() * 8u;
     uint rows = (1u << pc.f0) - 1u;
     [[unroll]] for (uint k = 0u; k < 8u; ++k) {
         if (at + k < pc.n) {

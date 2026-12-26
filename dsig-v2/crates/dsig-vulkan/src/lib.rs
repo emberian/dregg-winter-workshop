@@ -1,5 +1,5 @@
-//! `dsig-vulkan`: a zero-external-dependency Vulkan compute runtime (raw `dlopen` FFI of
-//! `libvulkan.so.1`) with a persistent VRAM buffer pool, cached device CRS/tables, zero-copy
+//! `dsig-vulkan`: a zero-external-dependency Vulkan compute runtime (dynamic loader FFI for
+//! Unix and Windows) with a persistent VRAM buffer pool, cached device CRS/tables, zero-copy
 //! little-endian host transfers, and GPU kernels that reproduce dsig-v2 prover work bit for bit:
 //!
 //! * [`keccak`]: batched `Keccak-p[1600]` traces (natural per-round states and VRAM-resident
@@ -69,7 +69,7 @@ pub fn buffer_bytes(info: &DeviceInfo, need: u64) -> u64 {
 pub enum VulkanError {
     /// This platform has no supported Vulkan loader.
     UnsupportedPlatform(&'static str),
-    /// No candidate loader library could be `dlopen`ed.
+    /// No candidate loader library could be opened.
     LoaderUnavailable { tried: Vec<String> },
     /// A required entry point is missing.
     SymbolMissing(&'static str),
@@ -425,7 +425,7 @@ const KERNELS: [(&[u8], usize, Option<u32>, bool, bool); 104] = [
     (spirv!("sidecar_xof"), 3, None, false, false),
     (spirv!("sidecar_ecfft_radix8_fp25519"), 5, None, false, false),
     (spirv!("sidecar_ecfft_radix8_bls381"), 5, None, false, false),
-    (spirv!("wiring_entries"), 4, Some(32), true, false),
+    (spirv!("wiring_entries"), 4, None, false, false),
     (spirv!("sidecar_gkr_combine_fp25519"), 3, None, false, false),
     (spirv!("sidecar_gkr_combine_bls381"), 3, None, false, false),
     (spirv!("sidecar_axpy_fp25519"), 3, None, false, false),
@@ -441,7 +441,7 @@ const KERNELS: [(&[u8], usize, Option<u32>, bool, bool); 104] = [
     (spirv!("duplex_round"), 4, None, false, false),
     (spirv!("duplex_round_192"), 4, None, false, false),
     (spirv!("binpcs_code_order"), 2, None, false, false),
-    (spirv!("word_lane_rows"), 3, Some(32), true, false),
+    (spirv!("word_lane_rows"), 3, None, false, false),
     (spirv!("zoda_transpose"), 2, None, false, false),
     (spirv!("outerlab_bits_ntt"), 3, None, false, false),
     (spirv!("slab_sumcheck_192"), 5, Some(32), true, false),
@@ -1112,6 +1112,37 @@ mod tests {
             assert_eq!(found, (0..*bindings).collect::<Vec<_>>(), "kernel {kernel}: its KERNELS row declares {bindings} bindings");
             assert!((1..=ffi::MAX_BINDINGS).contains(bindings), "kernel {kernel}: {bindings} bindings");
         }
+    }
+
+    /// One range makes the grid reduction a copy. Supply an extra workgroup
+    /// of valid input and output so a padded group that runs would be visible.
+    #[test]
+    fn dispatch_grid_gpu_writes_the_second_row_and_skips_padding() {
+        let dev = match Device::open() {
+            Ok(dev) => dev,
+            Err(e) if std::env::var_os("DSIG_VULKAN_REQUIRE_GPU").is_none() => {
+                eprintln!("skipped: no Vulkan device ({e})");
+                return;
+            }
+            Err(e) => panic!("dispatch grid needs a Vulkan device: {e}"),
+        };
+        const GROUPS: u32 = 65_537;
+        const N: u32 = (GROUPS + 1) * 64;
+        const BYTES: u64 = 4 * N as u64;
+        let src = dev.buffer(BYTES).unwrap();
+        let dst = dev.buffer(BYTES).unwrap();
+        let tail = BYTES - 512;
+        let steps = [
+            Step::Zero(&src, BYTES),
+            Step::Zero(&dst, BYTES),
+            Step::UploadAt(&src, tail, &[0xab; 512]),
+            Step::Dispatch(Kernel::KeccakGkrReduce, vec![&src, &dst], [N, 1, 0, 0], GROUPS),
+            Step::Download(&dst, tail, 512),
+        ];
+        dev.run_with(&steps, |data| {
+            assert_eq!(&data[0][..256], &[0xab; 256]);
+            assert_eq!(&data[0][256..], &[0; 256]);
+        }).unwrap();
     }
 
     #[test]

@@ -39,7 +39,10 @@ layout(push_constant) uniform Push {
     uint in_stride;  // elements per table in t_in (= 2 * pairs)
     uint param;      // chunk index i in EVAL_MIRROR
     uint num_tables; // (en_all_one ? 1 : 2) + 2*d
+    layout(offset = 32) uint dispatchGroups;
 } pc;
+
+#include "include/dispatch.glsl"
 
 // Per-subgroup sums of EVAL_LOOKUP (2 subgroups x 8 u-slots x BX_U32 u32s).
 shared uint sh_e[2u * 8u * BX_U32];
@@ -126,12 +129,13 @@ void commit_slot(uint slot, BxAcc acc) {
 }
 
 void main() {
+    if (dsigGroupID() >= pc.dispatchGroups) return;
     uint tid = gl_LocalInvocationID.x;
-    uint sg = tid >> 5u;
+    uint sg = gl_SubgroupID;
     uint lid = gl_SubgroupInvocationID;
     uint total_sgs = (pc.pairs + 31u) >> 5u;
-    uint stride_sgs = gl_NumWorkGroups.x * 2u;
-    uint first_sg = gl_WorkGroupID.x * 2u + sg;
+    uint stride_sgs = pc.dispatchGroups * 2u;
+    uint first_sg = dsigGroupID() * 2u + sg;
 
     // ----------------------------------------------------------------------------------------
     // Mode 0: EVAL_MIRROR (weighted pair products [p0, p1, pinf] for chunk `pc.param`)

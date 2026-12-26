@@ -20,7 +20,10 @@ layout(push_constant) uniform Push {
     uint log_lo;
     uint terms;
     uint hi_len;
+    layout(offset = 32) uint dispatchGroups;
 } pc;
+
+#include "include/dispatch.glsl"
 
 void entry(uint i) {
     uint lo_len = 1u << pc.log_lo;
@@ -40,8 +43,9 @@ void entry(uint i) {
 }
 
 void main() {
-    uint stride = gl_NumWorkGroups.x * 64u;
-    for (uint i = gl_GlobalInvocationID.x; i < pc.n; i += stride) {
+    if (dsigGroupID() >= pc.dispatchGroups) return;
+    uint stride = pc.dispatchGroups * 64u;
+    for (uint i = dsigGlobalX(); i < pc.n; i += stride) {
         entry(i);
     }
 }

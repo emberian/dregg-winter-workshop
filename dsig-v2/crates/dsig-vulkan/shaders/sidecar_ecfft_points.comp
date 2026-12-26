@@ -34,7 +34,10 @@ layout(push_constant) uniform Push {
     uint pad0;
     uint pad1;
     uint pad2;
+    layout(offset = 32) uint dispatchGroups;
 } pc;
+
+#include "include/dispatch.glsl"
 
 void add_step(uint th) {
     uint sx[FP_LIMBS];
@@ -105,14 +108,15 @@ void emit(uint i) {
 }
 
 void main() {
-    uint stride = gl_NumWorkGroups.x * 64u;
+    if (dsigGroupID() >= pc.dispatchGroups) return;
+    uint stride = pc.dispatchGroups * 64u;
     if (pc.mode == 0u) {
-        for (uint th = gl_GlobalInvocationID.x; th < pc.threads; th += stride) {
+        for (uint th = dsigGlobalX(); th < pc.threads; th += stride) {
             add_step(th);
         }
     } else {
         uint n = 1u << pc.count;
-        for (uint i = gl_GlobalInvocationID.x; i < n; i += stride) {
+        for (uint i = dsigGlobalX(); i < n; i += stride) {
             emit(i);
         }
     }

@@ -38,7 +38,10 @@ layout(push_constant) uniform Push {
     uint coset;
     uint pad6;
     uint pad7;
+    layout(offset = 32) uint dispatchGroups;
 } pc;
+
+#include "include/dispatch.glsl"
 
 // Two 1024-word tile buffers (ping-pong at 0 and 1024).
 shared uint64_t sh[2048];
@@ -66,6 +69,7 @@ uint64_t basis_sum_lane(uint s, uint x) {
 }
 
 void main() {
+    if (dsigGroupID() >= pc.dispatchGroups) return;
     uint sg = gl_SubgroupID;
     uint lid = gl_SubgroupInvocationID;
     uint t = (sg << 5u) | lid;
@@ -79,7 +83,7 @@ void main() {
     uint pairs = tile_len >> 1u;
     uint n_it = (pairs + 127u) >> 7u;
 
-    for (uint tile = gl_WorkGroupID.x; tile < total_tiles; tile += gl_NumWorkGroups.x) {
+    for (uint tile = dsigGroupID(); tile < total_tiles; tile += pc.dispatchGroups) {
         uint row = tile >> row_tile_bits;
         uint g = tile & (tiles_per_row - 1u);
         uint tile_in_row = (row_tile_bits == 0u) ? 0u : (bitfieldReverse(g) >> (32u - row_tile_bits));

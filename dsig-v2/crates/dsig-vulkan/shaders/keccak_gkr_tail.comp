@@ -28,7 +28,10 @@ layout(std430, set = 0, binding = 3) writeonly buffer Out { uint64_t out_w[]; };
 
 layout(push_constant) uniform Push {
     uint need_one;
+    layout(offset = 32) uint dispatchGroups;
 } pc;
+
+#include "include/dispatch.glsl"
 
 void load(uint e, out uint64_t x[BX_L]) {
     [[unroll]] for (uint c = 0u; c < BX_LU; ++c) {
@@ -37,9 +40,10 @@ void load(uint e, out uint64_t x[BX_L]) {
 }
 
 void main() {
+    if (dsigGroupID() >= pc.dispatchGroups) return;
     uint lid = gl_LocalInvocationID.x;
-    uint a = gl_WorkGroupID.x / 5u;
-    uint s = gl_WorkGroupID.x - 5u * a;
+    uint a = dsigGroupID() / 5u;
+    uint s = dsigGroupID() - 5u * a;
     uint b0 = 2u * a * 1600u;
     uint b1 = b0 + 1600u;
     bool one = pc.need_one != 0u;
@@ -94,7 +98,7 @@ void main() {
     bx_reduce(z, rz);
     bx_reduce(o, ro);
     bx_reduce(i, ri);
-    uint base = 3u * BX_LU * gl_WorkGroupID.x;
+    uint base = 3u * BX_LU * dsigGroupID();
     [[unroll]] for (uint c = 0u; c < BX_LU; ++c) {
         uvec2 sz = subgroupXor(unpackUint2x32(rz[c]));
         uvec2 so = subgroupXor(unpackUint2x32(ro[c]));

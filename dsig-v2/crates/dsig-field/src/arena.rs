@@ -129,6 +129,12 @@ fn retain_limit() -> usize {
     set.unwrap_or(if crate::huge_alloc::installed() { 8192 } else { 1024 }).saturating_mul(1 << 20)
 }
 
+/// The portable allocator immediately returns every block to the system.
+#[cfg(all(test, not(any(target_os = "linux", target_os = "macos"))))]
+fn retain_limit() -> usize {
+    0
+}
+
 /// The block size a buffer of `bytes` takes: from [`HUGE`] on, whole huge pages. Panics when that is
 /// more than a `usize`, which no [`Layout`]'s size reaches (it is at most `isize::MAX`).
 pub(crate) fn capacity(bytes: usize) -> usize {

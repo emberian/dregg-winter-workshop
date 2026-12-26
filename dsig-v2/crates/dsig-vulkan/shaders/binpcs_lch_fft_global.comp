@@ -40,7 +40,10 @@ layout(push_constant) uniform Push {
     uint coset;
     uint pad6;
     uint pad7;
+    layout(offset = 32) uint dispatchGroups;
 } pc;
+
+#include "include/dispatch.glsl"
 
 #define GF64_TAB_LANES 128u
 #include "include/gf64_tab.glsl"
@@ -66,6 +69,7 @@ uint64_t basis_sum_lane(uint s, uint x) {
 
 
 void main() {
+    if (dsigGroupID() >= pc.dispatchGroups) return;
     uint sg = gl_SubgroupID;
     uint lid = gl_SubgroupInvocationID;
     uint t = (sg << 5u) | lid;
@@ -88,7 +92,7 @@ void main() {
     uint64_t lane1 = (g >= 2u) ? (tw_buf[(s - 1u) * 32u] ^ basis_sum_uniform(s - 1u, c0 << 1u) ^ basis_sum_lane(s - 1u, lid << 1u)) : 0ul;
     uint64_t lane2 = (g >= 3u) ? (tw_buf[(s - 2u) * 32u] ^ basis_sum_uniform(s - 2u, c0 << 2u) ^ basis_sum_lane(s - 2u, lid << 2u)) : 0ul;
 
-    for (uint ch = gl_WorkGroupID.x * 4u + sg; ch < total_chunks; ch += gl_NumWorkGroups.x * 4u) {
+    for (uint ch = dsigGroupID() * 4u + sg; ch < total_chunks; ch += pc.dispatchGroups * 4u) {
         uint row = ch >> row_shift;
         uint p_base = (ch & chunk_mask) << 5u;
         uint grp = p_base >> h_bits;

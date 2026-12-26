@@ -31,7 +31,10 @@ layout(std430, set = 0, binding = 3) writeonly buffer Partial { uint partial[]; 
 layout(push_constant) uniform Push {
     uint groups;
     uint gpw;
+    layout(offset = 32) uint dispatchGroups;
 } pc;
+
+#include "include/dispatch.glsl"
 
 #include "include/keccak_gkr.glsl"
 #include "include/bx_width.glsl"
@@ -114,9 +117,10 @@ uint fetch_half(uint tid, uint g, uint j0) {
 }
 
 void main() {
+    if (dsigGroupID() >= pc.dispatchGroups) return;
     uint tid = gl_LocalInvocationID.x;
-    uint part = gl_WorkGroupID.x % (81u / PTS);
-    uint range = gl_WorkGroupID.x / (81u / PTS);
+    uint part = dsigGroupID() % (81u / PTS);
+    uint range = dsigGroupID() / (81u / PTS);
     uint tl = tid / 12u;
     uint q = tid - 12u * tl;
     uint g_lo = range * pc.gpw;

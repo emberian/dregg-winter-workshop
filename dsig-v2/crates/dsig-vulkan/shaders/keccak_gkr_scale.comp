@@ -17,8 +17,15 @@ layout(std430, set = 0, binding = 0) readonly buffer W { uint64_t w[]; };
 layout(std430, set = 0, binding = 1) readonly buffer Eq { uint64_t eq_hi[]; };
 layout(std430, set = 0, binding = 2) writeonly buffer Out { uint64_t out_w[]; };
 
+layout(push_constant) uniform Push {
+    layout(offset = 32) uint dispatchGroups;
+} pc;
+
+#include "include/dispatch.glsl"
+
 void main() {
-    uint g = gl_WorkGroupID.x;
+    if (dsigGroupID() >= pc.dispatchGroups) return;
+    uint g = dsigGroupID();
     uint64_t e[BX_L], x[BX_L], o[BX_L];
     [[unroll]] for (uint c = 0u; c < BX_LU; ++c) {
         e[c] = eq_hi[BX_LU * g + c];

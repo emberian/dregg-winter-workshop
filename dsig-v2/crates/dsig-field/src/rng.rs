@@ -111,12 +111,31 @@ impl XofRng {
         Self { seed_words, counter: 0, buf: [0; XOF_BUF_BYTES], used: XOF_BUF_BYTES }
     }
 
-    /// Seeded from `/dev/urandom`.
+    /// Seeded from the operating system's random number generator.
     #[cfg(feature = "std")]
     pub fn from_os() -> std::io::Result<Self> {
-        use std::io::Read;
         let mut seed = [0u8; 32];
-        std::fs::File::open("/dev/urandom")?.read_exact(&mut seed)?;
+        #[cfg(not(windows))]
+        {
+            use std::io::Read;
+            std::fs::File::open("/dev/urandom")?.read_exact(&mut seed)?;
+        }
+        #[cfg(windows)]
+        {
+            #[link(name = "bcrypt")]
+            unsafe extern "system" {
+                #[link_name = "BCryptGenRandom"]
+                fn gen_random(provider: *mut core::ffi::c_void, buf: *mut u8, len: u32, flags: u32) -> i32;
+            }
+            const BCRYPT_USE_SYSTEM_PREFERRED_RNG: u32 = 2;
+            // SAFETY: the system provider takes a null handle and a writable 32-byte buffer.
+            let status = unsafe {
+                gen_random(core::ptr::null_mut(), seed.as_mut_ptr(), seed.len() as u32, BCRYPT_USE_SYSTEM_PREFERRED_RNG)
+            };
+            if status < 0 {
+                return Err(std::io::Error::other(format!("BCryptGenRandom returned NTSTATUS {status:#010x}")));
+            }
+        }
         Ok(Self::from_seed(seed))
     }
 

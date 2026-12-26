@@ -55,6 +55,10 @@ fn i8_as_u8_slice(xs: &[i8]) -> &[u8] {
     unsafe { core::slice::from_raw_parts(xs.as_ptr().cast::<u8>(), xs.len()) }
 }
 
+// Signed 8-bit products accumulate in i32 in both packed and cooperative kernels.
+// Match dsig_lattice_pcs::radix8_ajtai::MAX_NO_OVERFLOW_K_INT8.
+const MAX_K: usize = 130_000;
+
 impl Device {
     /// Upload pre-sliced balanced `INT8` CRS planes `[L][n_sis][k_dim]` to VRAM once.
     /// Requires `n_sis % 32 == 0` and `k_dim % 64 == 0` (always true for `256`-aligned rings).
@@ -66,9 +70,9 @@ impl Device {
         a_planes: &[i8],
     ) -> Result<GpuRadix8Crs, Error> {
         let num_planes = modulus.planes();
-        if n_sis == 0 || !n_sis.is_multiple_of(32) || k_dim == 0 || !k_dim.is_multiple_of(64) {
+        if n_sis == 0 || !n_sis.is_multiple_of(32) || k_dim == 0 || k_dim > MAX_K || !k_dim.is_multiple_of(64) {
             return Err(Error::Shape(format!(
-                "Radix8-Ajtai requires n_sis ({n_sis}) % 32 == 0 and k_dim ({k_dim}) % 64 == 0"
+                "Radix8-Ajtai requires n_sis ({n_sis}) % 32 == 0 and k_dim ({k_dim}) a positive multiple of 64 up to {MAX_K}"
             )));
         }
         let expected = num_planes
@@ -99,9 +103,9 @@ impl Device {
         n_cols: usize,
         w_row_major: &[i8],
     ) -> Result<GpuRadix8Weights, Error> {
-        if k_dim == 0 || !k_dim.is_multiple_of(64) || n_cols == 0 || !n_cols.is_multiple_of(32) {
+        if k_dim == 0 || k_dim > MAX_K || !k_dim.is_multiple_of(64) || n_cols == 0 || !n_cols.is_multiple_of(32) {
             return Err(Error::Shape(format!(
-                "Radix8 weights require k_dim ({k_dim}) % 64 == 0 and n_cols ({n_cols}) % 32 == 0"
+                "Radix8 weights require k_dim ({k_dim}) a positive multiple of 64 up to {MAX_K} and n_cols ({n_cols}) % 32 == 0"
             )));
         }
         let expected = k_dim
@@ -249,3 +253,6 @@ impl Device {
         self.run_with(&[Step::Download(buf, 0, buf.size())], |slices| copy_bytes_to_words(slices[0]))
     }
 }
+
+#[cfg(test)]
+const _: () = assert!(MAX_K == dsig_lattice_pcs::radix8_ajtai::MAX_NO_OVERFLOW_K_INT8);

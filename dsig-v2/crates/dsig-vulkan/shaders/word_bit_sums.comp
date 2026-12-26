@@ -42,7 +42,10 @@ layout(push_constant) uniform Push {
     uint lo_log;
     uint flags;
     uint unused;
+    layout(offset = 32) uint dispatchGroups;
 } pc;
+
+#include "include/dispatch.glsl"
 
 const uint TERN = 729u;
 
@@ -62,9 +65,10 @@ bool live_row(uint row) {
 }
 
 void main() {
+    if (dsigGroupID() >= pc.dispatchGroups) return;
     uint t = gl_LocalInvocationID.x;
     uint lid = gl_SubgroupInvocationID;
-    uint sg = t >> 5u;
+    uint sg = gl_SubgroupID;
     uint lo_len = 1u << pc.lo_log;
     uint lo_mask = lo_len - 1u;
     uint n_hi = pc.rows >> pc.lo_log;
@@ -85,7 +89,7 @@ void main() {
         free_bits[i] = f;
     }
 
-    for (uint h = gl_WorkGroupID.x; h < n_hi; h += gl_NumWorkGroups.x) {
+    for (uint h = dsigGroupID(); h < n_hi; h += pc.dispatchGroups) {
         uint acc[3][BX_U32];
         [[unroll]] for (uint i = 0u; i < 3u; ++i) {
             [[unroll]] for (uint c = 0u; c < BX_U32; ++c) acc[i][c] = 0u;

@@ -21,10 +21,19 @@ layout(std430, set = 0, binding = 2) writeonly buffer BufOut { uint o_w[]; };
 layout(push_constant) uniform Push {
     uint reps;
     uint mode;
+    layout(offset = 32) uint dispatchGroups;
 } pc;
 
+#include "dispatch.glsl"
+
 void main() {
-    uint e = gl_GlobalInvocationID.x;
+    if (dsigGroupID() >= pc.dispatchGroups) return;
+#ifdef BENCH_NATURAL
+    uint e = dsigGlobalX();
+#else
+    // In mode 1 the bit of k for e is selected by the lane in the bit transpose.
+    uint e = dsigGroupID() * gl_WorkGroupSize.x + gl_SubgroupID * 32u + gl_SubgroupInvocationID;
+#endif
     uint al[5], ah[5], bl[5], bh[5], ol[5], oh[5];
     [[unroll]] for (uint c = 0u; c < 5u; ++c) {
         al[c] = a_w[10u * e + 2u * c];

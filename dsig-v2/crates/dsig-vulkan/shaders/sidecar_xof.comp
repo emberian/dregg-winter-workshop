@@ -27,7 +27,10 @@ layout(push_constant) uniform Push {
     uint pad0;
     uint pad1;
     uint pad2;
+    layout(offset = 32) uint dispatchGroups;
 } pc;
+
+#include "include/dispatch.glsl"
 
 const uint64_t DOMAIN_RNG = 0x1Dul;
 
@@ -56,8 +59,9 @@ void shift(uint w) {
 }
 
 void main() {
-    uint stride = gl_NumWorkGroups.x * 64u;
-    for (uint i = gl_GlobalInvocationID.x; i < pc.count; i += stride) {
+    if (dsigGroupID() >= pc.dispatchGroups) return;
+    uint stride = pc.dispatchGroups * 64u;
+    for (uint i = dsigGlobalX(); i < pc.count; i += stride) {
         if (pc.mode == 0u) {
             block(i);
         } else {

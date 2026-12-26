@@ -25,10 +25,14 @@ layout(push_constant) uniform Push {
     uint width;
     uint domain;
     uint pad;
+    layout(offset = 32) uint dispatchGroups;
 } pc;
 
+#include "include/dispatch.glsl"
+
 void main() {
-    uint k = gl_GlobalInvocationID.x;
+    if (dsigGroupID() >= pc.dispatchGroups) return;
+    uint k = dsigGlobalX();
     if (k >= pc.width) {
         return;
     }

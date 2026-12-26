@@ -28,7 +28,10 @@ layout(push_constant) uniform Push {
     uint len2;
     uint pad0;
     uint pad1;
+    layout(offset = 32) uint dispatchGroups;
 } pc;
+
+#include "include/dispatch.glsl"
 
 shared uint sh[3 * FP_LIMBS * 64];
 
@@ -49,8 +52,9 @@ void fold_one(uint i, uint r[FP_LIMBS], out uint fo[FP_LIMBS], out uint vo[FP_LI
 }
 
 void main() {
+    if (dsigGroupID() >= pc.dispatchGroups) return;
     uint tid = gl_LocalInvocationID.x;
-    uint stride = gl_NumWorkGroups.x * 64u;
+    uint stride = pc.dispatchGroups * 64u;
     uint r[FP_LIMBS];
     if (pc.mode == 1u) {
         FP_LOAD(rr, 0u, r);
@@ -62,7 +66,7 @@ void main() {
     fp_zero(s1);
     fp_zero(s2);
     if (pc.mode == 1u && pc.len2 == 1u) {
-        if (gl_GlobalInvocationID.x == 0u) {
+        if (dsigGlobalX() == 0u) {
             uint fo[FP_LIMBS];
             uint vo[FP_LIMBS];
             fold_one(0u, r, fo, vo);
@@ -71,7 +75,7 @@ void main() {
         }
         return;
     }
-    for (uint i = gl_GlobalInvocationID.x; i < pc.len2 / 2u; i += stride) {
+    for (uint i = dsigGlobalX(); i < pc.len2 / 2u; i += stride) {
         uint f0[FP_LIMBS];
         uint f1[FP_LIMBS];
         uint v0[FP_LIMBS];
@@ -132,7 +136,7 @@ void main() {
             [[unroll]] for (int k = 0; k < FP_LIMBS; ++k) {
                 a[k] = sh[(s * FP_LIMBS + uint(k)) * 64u];
             }
-            FP_STORE(partials, 3u * gl_WorkGroupID.x + s, a);
+            FP_STORE(partials, 3u * dsigGroupID() + s, a);
         }
     }
 }

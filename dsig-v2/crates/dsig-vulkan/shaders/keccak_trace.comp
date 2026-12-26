@@ -26,7 +26,10 @@ layout(push_constant) uniform Push {
     uint rounds;
     uint rc_start;
     uint flags;
+    layout(offset = 32) uint dispatchGroups;
 } pc;
+
+#include "include/dispatch.glsl"
 
 shared uint64_t sh[64 * 25];
 
@@ -43,7 +46,7 @@ void emit_both(uint layer, uint t, uint inst, bool live, uint64_t a[25]) {
             sh[t * 25u + w] = a[w];
         }
         barrier();
-        uint block = gl_WorkGroupID.x;
+        uint block = dsigGroupID();
         uint out_base = (block * layers + layer) * 1600u;
         for (uint w = 0u; w < 25u; ++w) {
             uint64_t word = 0ul;
@@ -141,8 +144,9 @@ void run_bitsliced_only(uint t, uint block, uint inst, bool live) {
 }
 
 void main() {
+    if (dsigGroupID() >= pc.dispatchGroups) return;
     uint t = gl_LocalInvocationID.x;
-    uint block = gl_WorkGroupID.x;
+    uint block = dsigGroupID();
     uint inst = block * 64u + t;
     bool live = inst < pc.count;
     if ((pc.flags & 3u) == 2u) {

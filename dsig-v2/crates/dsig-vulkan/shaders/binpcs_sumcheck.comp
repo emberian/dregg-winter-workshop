@@ -44,7 +44,10 @@ layout(push_constant) uniform Push {
     uint pad5;
     uint pad6;
     uint pad7;
+    layout(offset = 32) uint dispatchGroups;
 } pc;
+
+#include "include/dispatch.glsl"
 
 void load_ext_p(uint idx, out uint lo[BX_L], out uint hi[BX_L]) {
     uint base = idx * BX_U32;
@@ -144,12 +147,12 @@ void times_y_odd_ext_bs(uint x, bool act, out uint tl[BX_L], out uint th[BX_L]) 
 }
 
 void main() {
-    uint tid = gl_LocalInvocationID.x;
-    uint sg = tid >> 5u;
+    if (dsigGroupID() >= pc.dispatchGroups) return;
+    uint sg = gl_SubgroupID;
     uint lid = gl_SubgroupInvocationID;
     uint total_sgs = (pc.pairs + 31u) >> 5u;
-    uint stride_sgs = gl_NumWorkGroups.x * 4u;
-    uint first_sg = gl_WorkGroupID.x * 4u + sg;
+    uint stride_sgs = pc.dispatchGroups * 4u;
+    uint first_sg = dsigGroupID() * 4u + sg;
 
     // --------------------------------------------------------------------------------------------
     // Mode 0: MSG_GF64 (`c0 = <pe, ws>`, `c2 = <po, we>`, `e0 = <t, ws>`, `e1 = <t, we>`)

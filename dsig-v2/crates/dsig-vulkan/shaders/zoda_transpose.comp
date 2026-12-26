@@ -1,4 +1,5 @@
 #version 460
+#extension GL_GOOGLE_include_directive : require
 #extension GL_ARB_gpu_shader_int64 : require
 
 // Transpose of a row-major `rows x cols` matrix of GF(2^64) words:
@@ -24,17 +25,21 @@ layout(push_constant) uniform Push {
     uint pad5;
     uint pad6;
     uint pad7;
+    layout(offset = 32) uint dispatchGroups;
 } pc;
+
+#include "include/dispatch.glsl"
 
 shared uint64_t tile[32][33];
 
 void main() {
+    if (dsigGroupID() >= pc.dispatchGroups) return;
     uint tx = gl_LocalInvocationID.x;
     uint ty = gl_LocalInvocationID.y;
     uint tiles_c = (pc.cols + 31u) >> 5u;
     uint tiles_r = (pc.rows + 31u) >> 5u;
     uint total = tiles_c * tiles_r;
-    for (uint t = gl_WorkGroupID.x; t < total; t += gl_NumWorkGroups.x) {
+    for (uint t = dsigGroupID(); t < total; t += pc.dispatchGroups) {
         uint tr = t / tiles_c;
         uint tc = t - tr * tiles_c;
         uint r0 = tr << 5u;

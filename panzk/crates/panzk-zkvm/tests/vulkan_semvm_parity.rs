@@ -19,14 +19,19 @@ use panzk_zkvm::zolean::{ZoleanCert, ZoleanWitness, zklean_semvm_program};
 use panzk_zkvm::sem_vm::{SemBinPcsPolicy, SemHidingPolicy, SemProveOptions};
 
 fn gpu(test: &str) -> Option<GpuService> {
+    // Explicit scopes below still use the service. Keep the CPU reference on the host
+    // even if a workshop machine has DSIG_SLAB_GPU=auto in its environment.
+    dsig_slab::gpu::set_gpu_policy(dsig_slab::gpu::GpuPolicy::Off);
     match GpuService::start() {
         Ok(service) => {
-            eprintln!("{test}: running on {} (Vulkan {:?})", service.info().name, service.info().api_version);
+            let info = service.info();
+            eprintln!("{test}: {} Vulkan {:?} driver {:#x} subgroup {} ({}..={})",
+                info.name, info.api_version, info.driver_version, info.subgroup_size, info.min_subgroup_size, info.max_subgroup_size);
             Some(service)
         }
         Err(e) => {
             assert!(
-                std::env::var_os("DSIG_VULKAN_ALLOW_SKIP").is_some(),
+                std::env::var_os("DSIG_VULKAN_REQUIRE_GPU").is_none() && std::env::var_os("DSIG_VULKAN_ALLOW_SKIP").is_some(),
                 "{test}: no Vulkan GPU (DSIG_VULKAN_ALLOW_SKIP=1 passes over it): {e}"
             );
             eprintln!("{test}: skipped: no Vulkan device with subgroup-32 compute ({e})");
@@ -237,6 +242,7 @@ fn twist_port_books_made_on_the_gpu_have_the_cpu_bytes() {
             let gpu_ms = t.elapsed().as_secs_f64() * 1e3;
             let stats = on_gpu.vulkan_stats().expect("Vulkan options");
             assert_eq!(stats.cpu_fallbacks, 0, "{name} {target:?}");
+            assert!(stats.binpcs_commits > 0 && stats.binpcs_opens > 0, "{name} {target:?} missing GPU PCS work: {stats:?}");
             assert_eq!(gpu.inner.twists.len(), cpu.inner.twists.len());
             assert!(gpu.to_bytes() == cpu.to_bytes(), "{name} {target:?}: the GPU's proof bytes differ");
             prog.verify(&exec.statement, &gpu, &policy()).expect("the receiver accepts the GPU's proof");
@@ -259,6 +265,7 @@ fn twist_port_books_made_on_the_gpu_have_the_cpu_bytes() {
             let gpu_ms = t.elapsed().as_secs_f64() * 1e3;
             let stats = on_gpu.vulkan_stats().expect("Vulkan options");
             assert_eq!(stats.cpu_fallbacks, 0, "{name} {profile:?}");
+            assert!(stats.binpcs_commits > 0 && stats.binpcs_opens > 0, "{name} {profile:?} missing GPU PCS work: {stats:?}");
             assert!(gpu.to_bytes() == cpu.to_bytes(), "{name} {profile:?}: the GPU's proof bytes differ");
             prog.verify(&exec.statement, &gpu, &policy()).expect("the receiver accepts the GPU's proof");
             eprintln!(

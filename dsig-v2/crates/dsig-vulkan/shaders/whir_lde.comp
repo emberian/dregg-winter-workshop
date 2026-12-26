@@ -29,7 +29,10 @@ layout(push_constant) uniform Push {
     uint p1;
     uint p2;
     uint mode;
+    layout(offset = 32) uint dispatchGroups;
 } pc;
+
+#include "include/dispatch.glsl"
 
 shared uint64_t sh[512];
 shared uint64_t sh_tw[256];
@@ -43,7 +46,7 @@ void run_spread() {
     uint log_block = pc.p1;
     uint n_coeffs = pc.p2;
     uint total = 1u << log_domain;
-    uint idx = gl_GlobalInvocationID.x;
+    uint idx = dsigGlobalX();
     if (idx >= total) {
         return;
     }
@@ -77,7 +80,7 @@ void run_global_dif() {
     uint n = 1u << pc.p0;
     uint log_len = pc.p1;
     uint stages = pc.p2;
-    uint tid = gl_GlobalInvocationID.x;
+    uint tid = dsigGlobalX();
     uint groups = n >> stages;
     if (tid >= groups) {
         return;
@@ -159,7 +162,7 @@ void run_shared_tail() {
     uint tail_len = 1u << log_tail;
     uint half_max = tail_len >> 1;
     uint t = gl_LocalInvocationID.x;
-    uint wg_base = gl_WorkGroupID.x * tail_len;
+    uint wg_base = dsigGroupID() * tail_len;
     if (wg_base >= n) {
         return;
     }
@@ -197,7 +200,7 @@ void run_to_fibers() {
     uint log_domain = pc.p0;
     uint k = pc.p1;
     uint n = 1u << log_domain;
-    uint idx = gl_GlobalInvocationID.x;
+    uint idx = dsigGlobalX();
     if (idx >= n) {
         return;
     }
@@ -208,6 +211,7 @@ void run_to_fibers() {
 }
 
 void main() {
+    if (dsigGroupID() >= pc.dispatchGroups) return;
     if (pc.mode == 0u) {
         run_spread();
     } else if (pc.mode == 1u) {
