@@ -238,7 +238,7 @@ fn resolve_discovery(
     assert!(stale.open_living(blob, &read_key, scope).is_err());
     let opened = row.open_living(blob, &read_key, scope).unwrap();
     let mut resolver = ZookoNameResolver::new();
-    resolver.register_directory_record("@alice", opened).unwrap();
+    resolver.register_directory_record("@alice", row.owner_principal_commit, opened).unwrap();
     let endpoint = resolver.resolve_hierarchical_slot("@alice/pay", 0).unwrap();
     assert_eq!(endpoint.leaf_principal, pin);
     let RoutedCapSlot::ShieldedPay { mlkem1024_ek_digest, fmd_detect_tag, pool_home } = endpoint.slot else {

@@ -114,11 +114,19 @@ fn forced_registration_and_both_active_readers_use_the_sealed_root() {
     assert!(compact::read(&descriptor, &pin, &pins.root, &[0; 50]).is_none());
     let path = format!("query/{}", hex::encode(pin));
     let (q, pending) = records.ask(&key, &[31; 32]).unwrap();
-    let raw = pending.finish(&local.serve(&meta, &path, &q).unwrap()).unwrap().unwrap();
-    let header = CompactRecordHeaderRow::from_bytes(&raw[..COMPACT_RECORD_ROW_BYTES]).unwrap();
-    let blob = local.serve(&meta, &format!("blob/{}", hex::encode(header.blob_digest)), &[]).unwrap();
-    assert_eq!(&raw[COMPACT_RECORD_ROW_BYTES..], blob);
-    assert_eq!(header.open_living(&blob, &[6; 32], &scope).unwrap().slots, slots);
+    let reply = local.serve(&meta, &path, &q).unwrap();
+    let raw = pending.finish(&reply).unwrap().unwrap();
+    let (header, blob) = raw.split_at(COMPACT_RECORD_ROW_BYTES);
+    let header = CompactRecordHeaderRow::from_bytes(header).unwrap();
+    assert!(!blob.is_empty());
+    assert_eq!(header.open_living(blob, &[6; 32], &scope).unwrap().slots, slots);
+
+    // The same endpoint answers an absent name with the same message sizes.
+    let records = compact::read(&descriptor, &pin, &pins.root, &pins.directory).unwrap();
+    let (miss, pending) = records.ask(&[18; 50], &[32; 32]).unwrap();
+    let absent = local.serve(&meta, &path, &miss).unwrap();
+    assert_eq!((q.len(), reply.len()), (miss.len(), absent.len()));
+    assert!(pending.finish(&absent).unwrap().is_none());
     let snapshot = local.serve(&meta, "snapshot", &[]).unwrap();
     let (q, pending) = Records::read(&snapshot, &pin, &scope).unwrap().ask(&key, &[33; 32]).unwrap();
     let answer = local.serve(&meta, &format!("ask/{}", hex::encode(pin)), &q).unwrap();

@@ -28,8 +28,8 @@
 //! * Both clients send one binary request for the gap, header and padded
 //!   sidecar tables to POST `/names/v2/ask/<snapshot>`. The native aliases
 //!   are `tables` and `query/<snapshot>`. The client consumes the pending
-//!   verifier once, including on a rejected response. A separate GET to
-//!   `blob/<digest>` reveals the digest to that mirror.
+//!   verifier once, including on a rejected response. The verified reply
+//!   includes the sidecar. No request carries a record or blob digest.
 //! * GET `toprf` returns the public committee. POST a metered request to
 //!   `toprf/<toprfKeyCommit>` at each seat. All path digests are hex.
 //! * GET `escrow/<tag>` for the lock JSON (including the encrypted
@@ -54,37 +54,29 @@ use oblivious_naming::remote::compact::CompactServer;
 use oblivious_naming::vpir::VpirSnapshot;
 use oblivious_naming::silent_preonboard::*;
 use oblivious_naming::toprf::*;
-use oblivious_naming::vpir::{COMPACT_RECORD_ROW_BYTES, CapabilityBlobStore};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use super::{Mutex, lock};
-use crate::names::v2::{Approval, Hash, Lock, Setup, bytes, err, header};
+use crate::names::v2::{Approval, Hash, Lock, Setup, bytes, err};
 
 struct Mirror {
     pins: Hash,
     native: CompactServer,
-    blobs: CapabilityBlobStore,
 }
 
 impl Mirror {
     fn build(v: &Value, setup: &Setup) -> Result<Self, String> {
         let scope = field(v, "scope")?;
         let state = field(v, "dirStateCommit")?;
-        let mut blobs = CapabilityBlobStore::new();
         let rows = v["records"].as_array().ok_or("no records")?.iter().map(|e| {
-            let raw = hex::decode(e.as_str().ok_or("not a record")?).map_err(err)?;
-            let h = header(&raw)?;
-            if raw.len() > COMPACT_RECORD_ROW_BYTES && blobs.put(raw[COMPACT_RECORD_ROW_BYTES..].to_vec()) != h.blob_digest {
-                return Err("wrong capability blob".into());
-            }
-            Ok(raw)
+            hex::decode(e.as_str().ok_or("not a record")?).map_err(err)
         }).collect::<Result<Vec<_>, String>>()?;
         let data = VpirSnapshot::from_account(scope, &field(v, "preimage")?, rows).map_err(err)?;
         if data.dir_state_commit().map_err(err)? != state { return Err("wrong directory state".into()); }
         let native = CompactServer::from_snapshot(&data, setup.committee()?.as_ref()).map_err(err)?;
         let pins = sha256(&native.descriptor);
         if pins != snapshot(v)? { return Err("mirror disagrees with the certified snapshot".into()); }
-        Ok(Self { pins, native, blobs })
+        Ok(Self { pins, native })
     }
 }
 
@@ -284,7 +276,6 @@ impl Local {
                 let (kind, digest) = path.split_once('/').ok_or("missing digest")?;
                 let pin: Hash = bytes(digest)?;
                 match kind {
-                    "blob" => m.blobs.get_verified(&pin).map(<[u8]>::to_vec).map_err(err),
                     "ask" | "query" if pin == pins => m.native.answer(body).map_err(err),
                     _ => Err("unknown or stale snapshot".into()),
                 }
