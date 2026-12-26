@@ -49,7 +49,7 @@ use dsig_solana_wire::semvm::last_proof::{
     self, CHECK_WORDS, CHECKED, S_DIGEST, S_NAME, S_OPENER, S_PROOF, S_STATEMENT, S_WORK, TAKE,
     TAKE_DECIDER_MODE, decider_key,
 };
-use dsig_solana_wire::semvm::machine::STATEMENT_WORDS;
+use dsig_solana_wire::semvm::machine::{STATEMENT_WORDS, bytes as statement_bytes};
 use dsig_solana_wire::semvm::settle::{self as wire_settle, DEPOSIT as FLOW_DEPOSIT, EXIT as FLOW_EXIT};
 use ed25519_dalek::{Signer as _, SigningKey};
 use litesvm::LiteSVM;
@@ -294,7 +294,8 @@ struct LeanVaultSvm {
 
 impl LeanVaultSvm {
     fn new(namespace: [u8; 32], initial_roster_root: [u8; 32], initial_state_root: [u64; 4]) -> Self {
-        let mut svm = add_ed25519(LiteSVM::new());
+        let mut svm = LiteSVM::new();
+        add_ed25519(&mut svm);
         svm.add_program(VAULT_PROG, &load_vault_node_so()).unwrap();
         svm.add_program(TRAMPOLINE_PROG, &load_trampoline_so()).unwrap();
 
@@ -1240,7 +1241,7 @@ fn confidential_flow_curve_ggm_s2_decider_settle_and_trampoline_exit() {
         s_data[S_PROOF..S_DIGEST].copy_from_slice(&[0x11; 32]);
         s_data[S_DIGEST..S_OPENER].copy_from_slice(&[0x22; 32]);
         s_data[S_OPENER..S_STATEMENT].copy_from_slice(env.payer.pubkey().as_ref());
-        s_data[S_STATEMENT..S_STATEMENT + 8 * STATEMENT_WORDS].copy_from_slice(&word_bytes(words32));
+        s_data[S_STATEMENT..S_STATEMENT + 8 * STATEMENT_WORDS].copy_from_slice(statement_bytes(words32));
         env.svm.set_account(s_pk, SvmAccount { lamports: 10_000_000, data: s_data, owner: DECIDER_PROG, executable: false, rent_epoch: 0 }).unwrap();
         env.svm.set_account(c_pk, SvmAccount { lamports: 10_000_000, data: vec![0u8; 8 * CHECK_WORDS], owner: VAULT_PROG, executable: false, rent_epoch: 0 }).unwrap();
         (s_pk, c_pk)
@@ -1539,7 +1540,7 @@ fn confidential_flow_curve_ggm_s2_decider_settle_and_trampoline_exit() {
     lp_s_data[0..8].copy_from_slice(&CHECKED.to_le_bytes());
     lp_s_data[S_NAME..S_PROOF].copy_from_slice(&[0xEF; 32]);
     lp_s_data[S_OPENER..S_STATEMENT].copy_from_slice(payer_pk.as_ref());
-    lp_s_data[S_STATEMENT..S_STATEMENT + 8 * STATEMENT_WORDS].copy_from_slice(&word_bytes(&lp_stmt));
+    lp_s_data[S_STATEMENT..S_STATEMENT + 8 * STATEMENT_WORDS].copy_from_slice(statement_bytes(&lp_stmt));
     env.svm.set_account(lp_s_pk, SvmAccount { lamports: 10_000_000, data: lp_s_data, owner: LAST_PROOF_PROG, executable: false, rent_epoch: 0 }).unwrap();
     env.svm.set_account(lp_chk, SvmAccount { lamports: 10_000_000, data: vec![0u8; 8 * CHECK_WORDS], owner: VAULT_PROG, executable: false, rent_epoch: 0 }).unwrap();
 

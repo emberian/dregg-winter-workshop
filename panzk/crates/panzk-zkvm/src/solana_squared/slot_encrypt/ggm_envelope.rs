@@ -24,6 +24,16 @@
 //!   and puncture excluded/expired tickets without releasing. What `f` corrupt seats then hold of an excluded ticket
 //!   hides it for `f < t` under the 24-byte wrap, and for `f <= t - 8` under the 10-byte one, whose shares are a ramp:
 //!   each past `t - 16` gives 16 of the seed's 256 bits ([`super::adaptive`]).
+//!
+//! ### The vault's slab
+//! The slabs below [`L1_FORCED_SLAB_ID`] are the off-chain path's: a sender comes by a ticket there, with a
+//! [`PreFetchedTicket`] or without, from whoever runs that path. The last slab is the vault's
+//! (`PanZk.Zkvm.TicketlessL1Seal`): its ticket `j` belongs to the entry that the vault's log of sealed entries numbers
+//! `j`, and the seats commit its [`TicketSlabTree::root`] on the vault when they take their seats. A sender that the
+//! off-chain path turns away reads the vault's next number, seals with [`seal_for_l1_forced_seq`] and shows no token.
+//! The off-chain path refuses that slab ([`GgmEnvelopeError::ReservedL1ForcedSlab`]), so nothing it does spends or
+//! punctures a ticket of the log. One ticket opens for whoever sealed to it: an order sealed to a number that another
+//! entry took opens with that entry, and its sender seals again, with a fresh seed, to the next number.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -54,6 +64,9 @@ pub const GGM_SMALL_WRAP_BYTES: usize = adaptive::COMPACT_HINT_BYTES + 16;
 pub const GGM_AEAD_TAG_BYTES: usize = 16;
 /// Deterministic seed tape length (`32 B`).
 pub const GGM_TAPE_BYTES: usize = 32;
+/// The slab whose tickets the vault's log numbers: ticket `j` is the entry that the log of sealed entries numbers `j`
+/// (`PanZk.Zkvm.TicketlessL1Seal.L1_FORCED_SLAB`). No [`PreFetchedTicket`] is of it.
+pub const L1_FORCED_SLAB_ID: u32 = u32::MAX;
 
 const _: () = {
     assert!(GGM_SHARED_C1_BYTES == 1_792);
@@ -81,6 +94,14 @@ pub enum GgmEnvelopeError {
     BlindTokenInvalid,
     BlindTokenSerialReused([u8; 32]),
     BlindTokenSlabMismatch { expected: u32, got: u32 },
+    /// The off-chain path was asked for the vault's slab ([`L1_FORCED_SLAB_ID`]), or an envelope of that slab shows a token.
+    ReservedL1ForcedSlab,
+    /// The vault's path was given an envelope of another slab.
+    NotL1ForcedSlab { slab_id: u32 },
+    /// The envelope is of another epoch than the one whose columns the vault holds.
+    L1ForcedEpochMismatch { expected: u64, got: u64 },
+    /// The envelope is sealed to another number than the one the vault's log gave its entry.
+    L1ForcedSeqMismatch { expected: u32, got: u32 },
 }
 
 struct GgmPrefixNode {
@@ -777,6 +798,21 @@ fn ggm_aad(domain: &Hash, id: &Hash, header: &[u8], extra_aad: &[u8]) -> Hash {
     ]))
 }
 
+/// What an envelope's seal covers besides its ticket: the serial of the token it shows; on the vault's slab, where none is
+/// shown, that it came by the vault and under which number; and nothing otherwise.
+fn envelope_extra_aad(epoch: u64, slab_id: u32, ticket_j: u32, blind_token: Option<&PreFetchedTicket>) -> [u8; 32] {
+    match blind_token {
+        Some(tok) => tok.serial,
+        None if slab_id == L1_FORCED_SLAB_ID => read(&mut xof(&[
+            b"ssq/ggm-ticket/l1-forced-seal/v1",
+            &epoch.to_le_bytes(),
+            &slab_id.to_le_bytes(),
+            &ticket_j.to_le_bytes(),
+        ])),
+        None => [0u8; 32],
+    }
+}
+
 /// Canonical `2.1–2.4 kB` single-use GGM ticket envelope ready for L1 `SEAL` or off-chain submission.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SingleUseTicketEnvelope {
@@ -796,10 +832,15 @@ impl SingleUseTicketEnvelope {
     }
 
     pub fn token_aad(&self) -> [u8; 32] {
-        match &self.blind_token {
-            Some(tok) => tok.serial,
-            None => [0u8; 32],
+        envelope_extra_aad(self.epoch, self.slab_id, self.ticket_j, self.blind_token.as_ref())
+    }
+
+    /// An envelope of the vault's slab shows no token.
+    fn reserved_slab_shows_no_token(&self) -> Result<(), GgmEnvelopeError> {
+        if self.slab_id == L1_FORCED_SLAB_ID && self.blind_token.is_some() {
+            return Err(GgmEnvelopeError::ReservedL1ForcedSlab);
         }
+        Ok(())
     }
 
     pub fn to_bytes(&self) -> Vec<u8> {
@@ -844,6 +885,9 @@ impl SingleUseTicketEnvelope {
             }
             _ => return Err(GgmEnvelopeError::MalformedWireBytes),
         };
+        if slab_id == L1_FORCED_SLAB_ID && blind_token.is_some() {
+            return Err(GgmEnvelopeError::ReservedL1ForcedSlab);
+        }
         if bytes.len() < at + 4 {
             return Err(GgmEnvelopeError::MalformedWireBytes);
         }
@@ -886,7 +930,75 @@ pub fn canonical_ggm_tape(
 
 /// Seal `plaintext` (typically [`SealedPayload::to_bytes`]) to single-use ticket `(slab_id, ticket_j)`
 /// for ANY committee size `N >= 4` and threshold `2 <= t <= N` (`Setup` rank 4 or 5).
+/// The vault's slab is not sealed to here, with a token or without ([`seal_for_l1_forced_seq`]).
 pub fn seal_single_use_ticket(
+    setup: &Setup,
+    epoch: u64,
+    slab_id: u32,
+    ticket_j: u32,
+    t: usize,
+    u_keys: &[Vector],
+    blind_token: Option<PreFetchedTicket>,
+    plaintext: &[u8],
+    raw_seed: &[u8; GGM_TAPE_BYTES],
+) -> Result<(SingleUseTicketEnvelope, [u8; GGM_TAPE_BYTES]), GgmEnvelopeError> {
+    if slab_id == L1_FORCED_SLAB_ID || blind_token.as_ref().is_some_and(|tok| tok.slab_id == L1_FORCED_SLAB_ID) {
+        return Err(GgmEnvelopeError::ReservedL1ForcedSlab);
+    }
+    seal_ticket(setup, epoch, slab_id, ticket_j, t, u_keys, blind_token, plaintext, raw_seed)
+}
+
+/// Seal `plaintext` to the ticket `l1_seal_seq` of the vault's slab: the number that the vault's log of sealed entries
+/// gives next, which anyone reads from the vault. No token is asked for and none is shown, and what the seal covers
+/// names the number, so the envelope opens as that entry of the log and as no other
+/// (`PanZk.Zkvm.TicketlessL1Seal.zero_ticket_server_trust`). `u_keys` are the seats' columns of that ticket
+/// ([`verify_all_ticket_columns`] against the roots the seats committed on the vault).
+pub fn seal_for_l1_forced_seq(
+    setup: &Setup,
+    epoch: u64,
+    l1_seal_seq: u32,
+    t: usize,
+    u_keys: &[Vector],
+    plaintext: &[u8],
+    raw_seed: &[u8; GGM_TAPE_BYTES],
+) -> Result<(SingleUseTicketEnvelope, [u8; GGM_TAPE_BYTES]), GgmEnvelopeError> {
+    seal_ticket(setup, epoch, L1_FORCED_SLAB_ID, l1_seal_seq, t, u_keys, None, plaintext, raw_seed)
+}
+
+/// Seal for direct L1 transport, including the tokenless GGMSEAL1 frame in the byte limit.
+/// Use [`seal_for_l1_forced_seq`] for transports that support larger envelopes.
+#[cfg(feature = "full")]
+pub fn seal_direct_l1_forced_seq(
+    setup: &Setup,
+    epoch: u64,
+    l1_seal_seq: u32,
+    t: usize,
+    u_keys: &[Vector],
+    plaintext: &[u8],
+    raw_seed: &[u8; GGM_TAPE_BYTES],
+) -> Result<(SingleUseTicketEnvelope, [u8; GGM_TAPE_BYTES]), GgmEnvelopeError> {
+    const FRAME: usize = 8 + 8 + 4 + 4 + 1 + 4;
+    if !(4..=5).contains(&setup.k) || setup.n != u_keys.len() {
+        return Err(GgmEnvelopeError::Parameters);
+    }
+
+    let header = GgmWrapProfile::for_threshold(t)
+        .header_bytes_for_rank(setup.k, setup.n);
+
+    let room = dsig_solana_wire::sealed::MAX_DIRECT_SEAL_ENVELOPE
+        .checked_sub(FRAME + GGM_AEAD_TAG_BYTES + header)
+        .ok_or(GgmEnvelopeError::Parameters)?;
+
+    if plaintext.len() > room {
+        return Err(GgmEnvelopeError::Parameters);
+    }
+
+    seal_for_l1_forced_seq(
+        setup, epoch, l1_seal_seq, t, u_keys, plaintext, raw_seed,
+    )
+}
+
+fn seal_ticket(
     setup: &Setup,
     epoch: u64,
     slab_id: u32,
@@ -913,7 +1025,7 @@ pub fn seal_single_use_ticket(
     let domain = ggm_ticket_domain(setup, epoch, slab_id, ticket_j, t, profile, u_keys);
     let tape = canonical_ggm_tape(setup, epoch, slab_id, ticket_j, t, u_keys, raw_seed);
     let mut ct = build_ggm_header(setup, &domain, &id, t, profile, u_keys, &tape);
-    let extra_aad = blind_token.as_ref().map_or([0u8; 32], |tok| tok.serial);
+    let extra_aad = envelope_extra_aad(epoch, slab_id, ticket_j, blind_token.as_ref());
     let aead = ChaCha20Poly1305::new((&ggm_aead_key(&domain, &id, &tape)).into());
     let body = aead
         .encrypt(
@@ -954,6 +1066,7 @@ pub fn reopen_single_use_ticket(
     if env.ciphertext.len() < hdr_len + GGM_AEAD_TAG_BYTES {
         return Err(GgmEnvelopeError::Ciphertext);
     }
+    env.reserved_slab_shows_no_token()?;
     let id = single_use_ticket_id(setup, env.epoch, env.slab_id, env.ticket_j);
     let domain = ggm_ticket_domain(
         setup,
@@ -997,6 +1110,7 @@ pub fn open_single_use_ticket(
     if env.ciphertext.len() < hdr_len + GGM_AEAD_TAG_BYTES {
         return Err(GgmEnvelopeError::Ciphertext);
     }
+    env.reserved_slab_shows_no_token()?;
 
     let mut seen = vec![false; setup.n];
     let mut keys = Vec::with_capacity(t);
@@ -1085,6 +1199,58 @@ pub fn open_single_use_ticket(
     Ok((tape, pt))
 }
 
+/// Whether `env` is what the vault's path takes as the entry that the vault's log numbers `l1_seal_seq`: of this epoch,
+/// sealed to that ticket of the vault's slab, among the `window` tickets whose columns the seats committed, showing no
+/// token, and no shorter than an envelope to these seats is (`PanZk.Zkvm.TicketlessL1Seal.l1Accepts`). Nobody's leave is
+/// asked. The log gives a number to one entry, so two entries that pass are of two tickets
+/// (`l1_monotonic_log_assigns_unique_single_use_column`).
+pub fn verify_l1_forced_envelope(
+    setup: &Setup,
+    epoch: u64,
+    l1_seal_seq: u32,
+    t: usize,
+    window: u32,
+    env: &SingleUseTicketEnvelope,
+) -> Result<(), GgmEnvelopeError> {
+    if !(4..=5).contains(&setup.k) || setup.n < 4 || t < 2 || t > setup.n {
+        return Err(GgmEnvelopeError::Parameters);
+    }
+    if env.slab_id != L1_FORCED_SLAB_ID {
+        return Err(GgmEnvelopeError::NotL1ForcedSlab { slab_id: env.slab_id });
+    }
+    env.reserved_slab_shows_no_token()?;
+    if env.epoch != epoch {
+        return Err(GgmEnvelopeError::L1ForcedEpochMismatch { expected: epoch, got: env.epoch });
+    }
+    if env.ticket_j != l1_seal_seq {
+        return Err(GgmEnvelopeError::L1ForcedSeqMismatch { expected: l1_seal_seq, got: env.ticket_j });
+    }
+    if l1_seal_seq >= window {
+        return Err(GgmEnvelopeError::TicketOutOfSlabRange { ticket_j: l1_seal_seq, tickets_per_slab: window });
+    }
+    let hdr_len = GgmWrapProfile::for_threshold(t).header_bytes_for_rank(setup.k, setup.n);
+    if env.ciphertext.len() < hdr_len + GGM_AEAD_TAG_BYTES {
+        return Err(GgmEnvelopeError::Ciphertext);
+    }
+    Ok(())
+}
+
+/// Open the entry that the vault's log numbers `l1_seal_seq` with `t` of the seats' releases of that ticket
+/// ([`GgmTicketMaster::release_and_puncture`] of `(L1_FORCED_SLAB_ID, l1_seal_seq)`, which a seat gives once).
+pub fn open_l1_forced_envelope(
+    setup: &Setup,
+    epoch: u64,
+    l1_seal_seq: u32,
+    t: usize,
+    window: u32,
+    u_keys: &[Vector],
+    env: &SingleUseTicketEnvelope,
+    releases: &[Release],
+) -> Result<([u8; GGM_TAPE_BYTES], Vec<u8>), GgmEnvelopeError> {
+    verify_l1_forced_envelope(setup, epoch, l1_seal_seq, t, window, env)?;
+    open_single_use_ticket(setup, t, u_keys, env, releases)
+}
+
 // ============================================================================
 // 3. Chaumian Blinded Pre-Fetched Ticket Token (RFC 9497 Ristretto255 VOPRF)
 // ============================================================================
@@ -1123,6 +1289,9 @@ impl PreFetchedTicket {
         }
         let epoch = u64::from_le_bytes(bytes[8..16].try_into().unwrap());
         let slab_id = u32::from_le_bytes(bytes[16..20].try_into().unwrap());
+        if slab_id == L1_FORCED_SLAB_ID {
+            return Err(GgmEnvelopeError::ReservedL1ForcedSlab);
+        }
         let serial: [u8; 32] = bytes[20..52].try_into().unwrap();
         let voprf_evaluation: [u8; 32] = bytes[52..84].try_into().unwrap();
         Ok(Self {
@@ -1167,7 +1336,7 @@ pub mod chaumian_voprf {
     };
     use zeroize::Zeroize;
 
-    use super::{GgmEnvelopeError, PreFetchedTicket, SpentTicketSerialSet, read, xof};
+    use super::{GgmEnvelopeError, L1_FORCED_SLAB_ID, PreFetchedTicket, SpentTicketSerialSet, read, xof};
 
     /// Public verification key `Y = k * G` of the Chaumian ticket mint (`32 B` Ristretto255).
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1272,6 +1441,9 @@ pub mod chaumian_voprf {
             req: &BlindTicketRequest,
             nonce_seed: &[u8; 32],
         ) -> Result<BlindTicketResponse, GgmEnvelopeError> {
+            if req.slab_id == L1_FORCED_SLAB_ID {
+                return Err(GgmEnvelopeError::ReservedL1ForcedSlab);
+            }
             let b_pt = CompressedRistretto(req.blinded_point)
                 .decompress()
                 .ok_or(GgmEnvelopeError::BlindTokenInvalid)?;
@@ -1309,6 +1481,9 @@ pub mod chaumian_voprf {
             token: &PreFetchedTicket,
             spent: &mut SpentTicketSerialSet,
         ) -> Result<(), GgmEnvelopeError> {
+            if slab_id == L1_FORCED_SLAB_ID || token.slab_id == L1_FORCED_SLAB_ID {
+                return Err(GgmEnvelopeError::ReservedL1ForcedSlab);
+            }
             if token.epoch != epoch || token.slab_id != slab_id {
                 return Err(GgmEnvelopeError::BlindTokenSlabMismatch {
                     expected: slab_id,
@@ -1359,6 +1534,9 @@ pub mod chaumian_voprf {
         client: BlindTicketClientState,
         resp: &BlindTicketResponse,
     ) -> Result<PreFetchedTicket, GgmEnvelopeError> {
+        if client.slab_id == L1_FORCED_SLAB_ID {
+            return Err(GgmEnvelopeError::ReservedL1ForcedSlab);
+        }
         let y_pt = CompressedRistretto(mint_pk.0)
             .decompress()
             .ok_or(GgmEnvelopeError::BlindTokenInvalid)?;
@@ -2206,5 +2384,198 @@ mod tests {
             policy.verify_roster(7, &cloud_cartel),
             Err(DomainCapError::OperatorCapExceeded { .. })
         ));
+    }
+
+    /// A committee's seats, and the columns of the vault's slab that they committed.
+    fn l1_forced_committee(n: usize, epoch: u64, window: u32) -> (Setup, Vec<GgmTicketMaster>, Vec<TicketSlabTree>, Vec<Hash>) {
+        let setup = Setup::new_single_use([0x51; 32], n).unwrap();
+        let masters: Vec<GgmTicketMaster> = (0..n)
+            .map(|i| {
+                let mut s = [0x1F; 32];
+                s[0] = i as u8;
+                s[1] = n as u8;
+                GgmTicketMaster::from_seed(i, epoch, s)
+            })
+            .collect();
+        let trees: Vec<TicketSlabTree> =
+            masters.iter().map(|m| m.build_slab_tree(&setup, L1_FORCED_SLAB_ID, window).unwrap()).collect();
+        let roots = trees.iter().map(TicketSlabTree::root).collect();
+        (setup, masters, trees, roots)
+    }
+
+    /// The seats' columns of the ticket `seq` of the vault's slab, checked against the committed roots.
+    fn l1_forced_columns(setup: &Setup, epoch: u64, seq: u32, window: u32, trees: &[TicketSlabTree], roots: &[Hash]) -> Vec<Vector> {
+        let cols: Vec<_> = trees.iter().map(|tr| tr.open_column(seq).unwrap()).collect();
+        verify_all_ticket_columns(setup, epoch, L1_FORCED_SLAB_ID, seq, window, roots, &cols).unwrap()
+    }
+
+    #[test]
+    fn l1_forced_seq_seals_and_opens_with_no_blind_ticket_token() {
+        let (epoch, window, seq) = (7u64, 8u32, 5u32);
+        for (n, t) in [(4usize, 3usize), (27, 19), (64, 43)] {
+            let (setup, mut masters, trees, roots) = l1_forced_committee(n, epoch, window);
+            let u = l1_forced_columns(&setup, epoch, seq, window, &trees, &roots);
+            let order = SealedPayload::CombinatorialIntent {
+                escrow_note_cm: [1; 32],
+                max_total_debit: 500_000,
+                min_fill_bps: 10_000,
+                expiry_log_seq: 99,
+                legs: vec![CombinatorialLeg { market_id: [2; 32], outcome_or_bin: 0, signed_lots: 100, limit_price_q62: 1 << 61 }],
+            }
+            .to_bytes();
+
+            // The sender holds no token and asks nobody: the number and the columns are read from the vault.
+            let (env, tape) = seal_for_l1_forced_seq(&setup, epoch, seq, t, &u, &order, &[0x77; 32]).unwrap();
+            assert_eq!((env.slab_id, env.ticket_j, &env.blind_token), (L1_FORCED_SLAB_ID, seq, &None));
+            let header = env.ciphertext.len() - GGM_AEAD_TAG_BYTES - order.len();
+            assert_eq!(header, SingleUseTicketEnvelope::header_bytes_for(n, t));
+            if (n, t) == (27, 19) {
+                assert_eq!(header, 2_062);
+            }
+            assert_eq!(SingleUseTicketEnvelope::from_bytes(&env.to_bytes()).unwrap(), env);
+            assert_eq!(verify_l1_forced_envelope(&setup, epoch, seq, t, window, &env), Ok(()));
+
+            // Another number, another epoch, a number past the window, another slab.
+            assert_eq!(
+                verify_l1_forced_envelope(&setup, epoch, seq + 1, t, window, &env),
+                Err(GgmEnvelopeError::L1ForcedSeqMismatch { expected: seq + 1, got: seq })
+            );
+            assert_eq!(
+                verify_l1_forced_envelope(&setup, epoch + 1, seq, t, window, &env),
+                Err(GgmEnvelopeError::L1ForcedEpochMismatch { expected: epoch + 1, got: epoch })
+            );
+            assert_eq!(
+                verify_l1_forced_envelope(&setup, epoch, seq, t, seq, &env),
+                Err(GgmEnvelopeError::TicketOutOfSlabRange { ticket_j: seq, tickets_per_slab: seq })
+            );
+            let mut elsewhere = env.clone();
+            elsewhere.slab_id = 3;
+            assert_eq!(
+                verify_l1_forced_envelope(&setup, epoch, seq, t, window, &elsewhere),
+                Err(GgmEnvelopeError::NotL1ForcedSlab { slab_id: 3 })
+            );
+
+            // Any `t` seats open it, each releasing the ticket of that number; one fewer do not.
+            let releases: Vec<Release> = masters
+                .iter_mut()
+                .skip(n - t)
+                .map(|m| m.release_and_puncture(&setup, L1_FORCED_SLAB_ID, seq).unwrap().into_release())
+                .collect();
+            let (got_tape, got) = open_l1_forced_envelope(&setup, epoch, seq, t, window, &u, &env, &releases).unwrap();
+            assert_eq!((got_tape, &got), (tape, &order));
+            assert_eq!(reopen_single_use_ticket(&setup, t, &u, &env, &tape).unwrap(), order);
+            assert!(matches!(
+                open_l1_forced_envelope(&setup, epoch, seq, t, window, &u, &env, &releases[..t - 1]),
+                Err(GgmEnvelopeError::TooFewReleases { .. })
+            ));
+
+            // The number is in what the seal covers: the same bytes under the next number do not open.
+            let mut moved = env.clone();
+            moved.ticket_j = seq + 1;
+            assert_ne!(env.token_aad(), [0u8; 32]);
+            assert_ne!(env.token_aad(), moved.token_aad());
+            assert_eq!(reopen_single_use_ticket(&setup, t, &u, &moved, &tape), Err(GgmEnvelopeError::Ciphertext));
+        }
+    }
+
+    #[test]
+    fn blind_ticket_tokens_on_the_l1_forced_slab_are_refused() {
+        let (epoch, window, seq, t) = (7u64, 8u32, 2u32, 3usize);
+        let (setup, _masters, trees, roots) = l1_forced_committee(4, epoch, window);
+        let u = l1_forced_columns(&setup, epoch, seq, window, &trees, &roots);
+        let token = PreFetchedTicket { epoch, slab_id: L1_FORCED_SLAB_ID, serial: [0xFA; 32], voprf_evaluation: [0xEE; 32] };
+        let reserved = Err(GgmEnvelopeError::ReservedL1ForcedSlab);
+
+        // The off-chain path seals nothing to the vault's slab, and takes no token of it for another slab.
+        assert_eq!(
+            seal_single_use_ticket(&setup, epoch, L1_FORCED_SLAB_ID, seq, t, &u, Some(token.clone()), b"order", &[9; 32]),
+            reserved
+        );
+        assert_eq!(seal_single_use_ticket(&setup, epoch, L1_FORCED_SLAB_ID, seq, t, &u, None, b"order", &[9; 32]), reserved);
+        assert_eq!(seal_single_use_ticket(&setup, epoch, 3, seq, t, &u, Some(token.clone()), b"order", &[9; 32]), reserved);
+        assert_eq!(PreFetchedTicket::from_bytes(&token.to_bytes()), Err(GgmEnvelopeError::ReservedL1ForcedSlab));
+
+        // An envelope of the vault's slab that shows a token, of whatever slab, is not read, taken or opened.
+        let (env, tape) = seal_for_l1_forced_seq(&setup, epoch, seq, t, &u, b"order", &[9; 32]).unwrap();
+        let mut forged = env.clone();
+        forged.blind_token = Some(PreFetchedTicket { slab_id: 3, ..token });
+        assert_eq!(SingleUseTicketEnvelope::from_bytes(&forged.to_bytes()), Err(GgmEnvelopeError::ReservedL1ForcedSlab));
+        assert_eq!(verify_l1_forced_envelope(&setup, epoch, seq, t, window, &forged), Err(GgmEnvelopeError::ReservedL1ForcedSlab));
+        assert_eq!(reopen_single_use_ticket(&setup, t, &u, &forged, &tape), Err(GgmEnvelopeError::ReservedL1ForcedSlab));
+        assert_eq!(open_single_use_ticket(&setup, t, &u, &forged, &[]), Err(GgmEnvelopeError::ReservedL1ForcedSlab));
+        assert_eq!(reopen_single_use_ticket(&setup, t, &u, &env, &tape).unwrap(), b"order");
+    }
+
+    #[cfg(feature = "full")]
+    #[test]
+    fn ticket_mint_neither_issues_nor_redeems_on_the_l1_forced_slab() {
+        use super::chaumian_voprf::{TicketMintKeypair, create_blind_ticket_request, finalize_blind_ticket};
+
+        let mint = TicketMintKeypair::from_seed(&[0xC1; 32]);
+        let (req, client) = create_blind_ticket_request(12, L1_FORCED_SLAB_ID, [0xFA; 32], &[0x91; 32]);
+        assert_eq!(mint.issue_blind_ticket(&req, &[0x92; 32]), Err(GgmEnvelopeError::ReservedL1ForcedSlab));
+
+        // A client does not take a token of the vault's slab from a mint that signs one all the same.
+        let (req_below, _) = create_blind_ticket_request(12, 4, [0xFA; 32], &[0x91; 32]);
+        let resp = mint.issue_blind_ticket(&req_below, &[0x92; 32]).unwrap();
+        assert_eq!(finalize_blind_ticket(&mint.pk, client, &resp), Err(GgmEnvelopeError::ReservedL1ForcedSlab));
+
+        let token = PreFetchedTicket { epoch: 12, slab_id: L1_FORCED_SLAB_ID, serial: [0xFA; 32], voprf_evaluation: [0; 32] };
+        let mut spent = SpentTicketSerialSet::new();
+        assert_eq!(mint.verify_and_redeem(12, L1_FORCED_SLAB_ID, &token, &mut spent), Err(GgmEnvelopeError::ReservedL1ForcedSlab));
+        assert_eq!(mint.verify_and_redeem(12, 4, &token, &mut spent), Err(GgmEnvelopeError::ReservedL1ForcedSlab));
+        assert!(spent.is_empty());
+    }
+
+    #[test]
+    fn l1_forced_seq_is_released_once_and_the_next_number_opens() {
+        let (epoch, window, seq, n, t) = (7u64, 8u32, 5u32, 4usize, 3usize);
+        let (setup, mut masters, trees, roots) = l1_forced_committee(n, epoch, window);
+        let u = l1_forced_columns(&setup, epoch, seq, window, &trees, &roots);
+        let u_next = l1_forced_columns(&setup, epoch, seq + 1, window, &trees, &roots);
+        let (env, _) = seal_for_l1_forced_seq(&setup, epoch, seq, t, &u, b"first", &[1; 32]).unwrap();
+        let (env_next, _) = seal_for_l1_forced_seq(&setup, epoch, seq + 1, t, &u_next, b"second", &[2; 32]).unwrap();
+
+        let mut releases = Vec::with_capacity(n);
+        for m in &mut masters {
+            // A ticket of the off-chain path spent, and a whole slab of it retired: the log's tickets are as they were.
+            assert!(m.puncture_excluded(3, seq));
+            assert!(m.puncture_slab(4));
+            assert!(!m.is_punctured(L1_FORCED_SLAB_ID, seq));
+
+            releases.push(m.release_and_puncture(&setup, L1_FORCED_SLAB_ID, seq).unwrap().into_release());
+            // A seat releases the ticket of a number once, and has nothing left of it to puncture.
+            assert_eq!(
+                m.release_and_puncture(&setup, L1_FORCED_SLAB_ID, seq),
+                Err(GgmEnvelopeError::TicketAlreadyPunctured { slab_id: L1_FORCED_SLAB_ID, ticket_j: seq })
+            );
+            assert!(!m.puncture_excluded(L1_FORCED_SLAB_ID, seq));
+            assert!(m.is_punctured(L1_FORCED_SLAB_ID, seq));
+            // The next number's ticket, and tickets below the vault's slab, are as they were.
+            assert!(!m.is_punctured(L1_FORCED_SLAB_ID, seq + 1));
+            assert!(!m.is_punctured(3, seq + 1));
+            assert!(!m.is_punctured(0, 0));
+        }
+        assert_eq!(open_l1_forced_envelope(&setup, epoch, seq, t, window, &u, &env, &releases[..t]).unwrap().1, b"first");
+
+        // What was released for one number opens nothing under the next: neither the next entry, nor the first sent again.
+        assert!(matches!(
+            open_l1_forced_envelope(&setup, epoch, seq + 1, t, window, &u_next, &env_next, &releases[..t]),
+            Err(GgmEnvelopeError::InvalidRelease(_))
+        ));
+        assert_eq!(
+            open_l1_forced_envelope(&setup, epoch, seq + 1, t, window, &u_next, &env, &releases[..t]),
+            Err(GgmEnvelopeError::L1ForcedSeqMismatch { expected: seq + 1, got: seq })
+        );
+
+        // The next number opens with its own releases.
+        let next: Vec<Release> = masters
+            .iter_mut()
+            .map(|m| m.release_and_puncture(&setup, L1_FORCED_SLAB_ID, seq + 1).unwrap().into_release())
+            .collect();
+        assert_eq!(
+            open_l1_forced_envelope(&setup, epoch, seq + 1, t, window, &u_next, &env_next, &next[n - t..]).unwrap().1,
+            b"second"
+        );
     }
 }

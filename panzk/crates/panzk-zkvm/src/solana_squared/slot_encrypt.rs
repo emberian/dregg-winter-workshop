@@ -91,10 +91,11 @@ pub use ggm_envelope::{
 pub use ggm_envelope::{
     BlindTicketToken, CombinatorialLeg, DomainCapError, DomainCapPolicy, DomainCapSummary,
     GGM_AEAD_TAG_BYTES, GGM_COMPACT_WRAP_BYTES, GGM_SHARED_C1_BYTES, GGM_SMALL_WRAP_BYTES,
-    GGM_TAPE_BYTES, GgmEnvelopeError, GgmTicketMaster, GgmWrapProfile, PreFetchedTicket,
+    GGM_TAPE_BYTES, GgmEnvelopeError, GgmTicketMaster, GgmWrapProfile, L1_FORCED_SLAB_ID, PreFetchedTicket,
     SealedPayload, SeatFailureDomain, SeatTeeVendor, SingleUseTicketColumn,
     SingleUseTicketEnvelope, SpentTicketSerialSet, TicketSlab, TicketSlabTree, canonical_ggm_tape,
-    open_single_use_ticket, reopen_single_use_ticket, seal_single_use_ticket,
+    open_l1_forced_envelope, open_single_use_ticket, reopen_single_use_ticket, seal_for_l1_forced_seq,
+    seal_single_use_ticket, verify_l1_forced_envelope,
     seat_attestation_report_data, single_use_ticket_id, verify_all_ticket_columns,
     verify_single_use_column,
 };
