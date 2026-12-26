@@ -457,36 +457,21 @@ fn prove_deg2_sumcheck<E: ChallengeField>(
     mut a: Vec<E>,
     mut b: Vec<E>,
     vars: usize,
-) -> (Vec<(E, E)>, Vec<E>, E) {
+) -> (Vec<(E, E)>, E) {
     debug_assert_eq!(a.len(), 1usize << vars);
     debug_assert_eq!(b.len(), 1usize << vars);
     let mut rounds = Vec::with_capacity(vars);
-    let mut r_out = Vec::with_capacity(vars);
     for _ in 0..vars {
-        let half = a.len() / 2;
-        let mut c0 = E::ZERO;
-        let mut c2 = E::ZERO;
-        for j in 0..half {
-            let (a0, a1) = (a[2 * j], a[2 * j + 1]);
-            let (b0, b1) = (b[2 * j], b[2 * j + 1]);
-            c0 += a0 * b0;
-            c2 += (a0 + a1) * (b0 + b1);
-        }
+        let [c0, c2] = dsig_field::sumcheck::quadratic_message(&a, &b);
         tr.absorb_ext(b"sc_round", &[c0, c2]);
         let r: E = tr.challenge_field();
         rounds.push((c0, c2));
-        r_out.push(r);
-        let mut next_a = Vec::with_capacity(half);
-        let mut next_b = Vec::with_capacity(half);
-        for j in 0..half {
-            next_a.push(a[2 * j] + r * (a[2 * j + 1] + a[2 * j]));
-            next_b.push(b[2 * j] + r * (b[2 * j + 1] + b[2 * j]));
-        }
-        a = next_a;
-        b = next_b;
+        // Release each input before allocating the other folded table.
+        a = crate::poly::fold(&a, r);
+        b = crate::poly::fold(&b, r);
     }
     tr.absorb_ext(b"sc_final", &a[..1]);
-    (rounds, r_out, a[0])
+    (rounds, a[0])
 }
 
 /// Replay and verify a characteristic-2 degree-2 `(c0, c2)` sumcheck against initial `claim`.
@@ -547,40 +532,23 @@ pub fn prove_gbf2_batch_fold<E: ChallengeField>(
 
     let gammas: Vec<E> = tr.challenge_fields(claims.len());
 
-    // Build combined eq kernel E_eval(x) = sum_k gamma_k * eq(r_k, x) and combined witness table
-    // (or when folding into one accumulated claim, sum_k gamma_k * <T_k, eq(r_k, .)> via direct
-    // folded table sum or diagonal eq kernel; for heterogeneous tables T_k, we prove the batched
-    // inner product over the stacked/folded evaluation kernel):
-    // Wait: sum_k gamma_k * T_k(r_k) = sum_{x in {0,1}^n} sum_k gamma_k * T_k(x) * eq(r_k, x).
-    // When the child claims share a frozen batch or each T_k is folded with gamma_k along its own
-    // eq(r_k, x), let's support general distinct T_k AND distinct r_k by folding over the `(k, x)`
-    // hypercube `{0,1}^{ceil_log2(K) + vars}`!
+    // Stack x in the low bits and the child index in the high bits. Consume
+    // the evaluation stack before allocating the structure stack.
     let k_vars = ceil_log2_u64(claims.len() as u64) as usize;
-    let k_pad = 1usize << k_vars;
-
-    let mut stacked_eval_t = vec![E::ZERO; k_pad * eval_len];
-    let mut stacked_eval_eq = vec![E::ZERO; k_pad * eval_len];
-    let mut stacked_struct_t = vec![E::ZERO; k_pad * struct_len];
-    let mut stacked_struct_eq = vec![E::ZERO; k_pad * struct_len];
-
-    for (k, cl) in claims.iter().enumerate() {
-        let g = gammas[k];
-        let eq_e = eq_table(&cl.eval_point);
-        let eq_s = eq_table(&cl.struct_point);
-        stacked_eval_t[k * eval_len..(k + 1) * eval_len].copy_from_slice(&eval_tables[k]);
-        for j in 0..eval_len {
-            stacked_eval_eq[k * eval_len + j] = g * eq_e[j];
+    let mut prove_stack = |tables: &[Vec<E>], vars: usize, point: fn(&OuterAccClaim<E>) -> &[E]| {
+        let len = 1usize << vars;
+        let padded = len << k_vars;
+        let mut values = Vec::with_capacity(padded);
+        let mut weights = vec![E::ZERO; padded];
+        for (k, cl) in claims.iter().enumerate() {
+            values.extend_from_slice(&tables[k]);
+            E::scale_into(gammas[k], &eq_table(point(cl)), &mut weights[k * len..(k + 1) * len]);
         }
-        stacked_struct_t[k * struct_len..(k + 1) * struct_len].copy_from_slice(&struct_tables[k]);
-        for j in 0..struct_len {
-            stacked_struct_eq[k * struct_len + j] = g * eq_s[j];
-        }
-    }
-
-    let (eval_sumcheck, _r_eval, final_eval_val) =
-        prove_deg2_sumcheck(tr, stacked_eval_t, stacked_eval_eq, eval_vars + k_vars);
-    let (struct_sumcheck, _r_struct, final_struct_val) =
-        prove_deg2_sumcheck(tr, stacked_struct_t, stacked_struct_eq, struct_vars + k_vars);
+        values.resize(padded, E::ZERO);
+        prove_deg2_sumcheck(tr, values, weights, vars + k_vars)
+    };
+    let (eval_sumcheck, final_eval_val) = prove_stack(eval_tables, eval_vars, |c| &c.eval_point);
+    let (struct_sumcheck, final_struct_val) = prove_stack(struct_tables, struct_vars, |c| &c.struct_point);
 
     Ok((
         Gbf2BatchFoldProof {

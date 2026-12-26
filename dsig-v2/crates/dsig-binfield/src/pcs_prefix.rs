@@ -1196,6 +1196,116 @@ pub fn open_prefix_hiding_from_accelerated_coeffs(
     Ok((proof, coins))
 }
 
+// With just the high row live, only c2 is nonzero. Keep the weight
+// differences in bounded scratch so we still do just one product per cell.
+fn high_row_dot<T>(
+    p: &[T], w0: &[BinExt], w1: &[BinExt],
+    dot_row: impl Fn(&[BinExt], &[T]) -> BinExt,
+) -> BinExt {
+    const BLOCK: usize = 128;
+    let mut diff = [BinExt::ZERO; BLOCK];
+    let mut sum = BinExt::ZERO;
+    for ((x, a), b) in p.chunks(BLOCK).zip(w0.chunks(BLOCK)).zip(w1.chunks(BLOCK)) {
+        for i in 0..x.len() {
+            diff[i] = a[i] ^ b[i];
+        }
+        sum ^= dot_row(&diff[..x.len()], x);
+    }
+    sum
+}
+
+/// Bind the low row bits before the first codeword fold. Transparent and
+/// hiding openings differ here only in the two masks added before each draw.
+fn prove_stage0(
+    plan: &PrefixBinPcs,
+    row_coeffs: &[Vec<GF2_64>],
+    mut weights: Vec<Vec<BinExt>>,
+    mut claim: BinExt,
+    mask: impl Fn(usize) -> [BinExt; 2],
+    t: &mut BinTranscript,
+) -> (Vec<[BinExt; 2]>, Vec<BinExt>, BinExt, Vec<BinExt>, Vec<BinExt>) {
+    use crate::ext::{fold_pair_gf64_slice, fold_pair_slice, mul_gf64_add_slice, pair_dot_diff, pair_dot_diff_gf64};
+
+    let rw = plan.row_words();
+    let mut base = vec![None; plan.total_rows()];
+    for (i, &u) in plan.active_rows.iter().enumerate() {
+        base[u] = Some(row_coeffs[i].as_slice());
+    }
+    let mut rows: Vec<Option<Vec<BinExt>>> = Vec::new();
+    let mut messages = Vec::with_capacity(plan.f0());
+    let mut challenges = Vec::with_capacity(plan.f0());
+    for round in 0..plan.f0() {
+        let pairs = weights.len() / 2;
+        let parts = par::map_range(pairs, 1, |u| {
+            let i = 2 * u;
+            let (w0, w1) = (&weights[i], &weights[i + 1]);
+            if round == 0 {
+                match (base[i], base[i + 1]) {
+                    (None, None) => [BinExt::ZERO; 2],
+                    (Some(p), None) => {
+                        let c0 = dot_gf64(w0, p);
+                        [c0, c0 ^ dot_gf64(w1, p)]
+                    }
+                    (None, Some(p)) => [BinExt::ZERO, high_row_dot(p, w0, w1, dot_gf64)],
+                    (Some(a), Some(b)) => pair_dot_diff_gf64(w0, w1, a, b),
+                }
+            } else {
+                match (rows[i].as_deref(), rows[i + 1].as_deref()) {
+                    (None, None) => [BinExt::ZERO; 2],
+                    (Some(p), None) => {
+                        let [a, b] = dot2_shared_lhs(p, w0, w1);
+                        [a, a ^ b]
+                    }
+                    (None, Some(p)) => [BinExt::ZERO, high_row_dot(p, w0, w1, dot)],
+                    (Some(a), Some(b)) => pair_dot_diff(a, b, w0, w1),
+                }
+            }
+        });
+        let msg = parts.into_iter().fold(mask(round), |[a, b], [x, y]| [a ^ x, b ^ y]);
+        messages.push(msg);
+        let r = sumcheck_challenge(t, &mut claim, msg);
+        challenges.push(r);
+
+        rows = par::map_range(pairs, 1, |u| {
+            let i = 2 * u;
+            if round == 0 {
+                let pair = (base[i], base[i + 1]);
+                if pair == (None, None) {
+                    return None;
+                }
+                let mut out = vec![BinExt::ZERO; rw];
+                match pair {
+                    (Some(a), Some(b)) => fold_pair_gf64_slice(a, b, r, &mut out),
+                    (Some(a), None) => mul_gf64_add_slice(BinExt::ONE ^ r, a, &mut out),
+                    (None, Some(b)) => mul_gf64_add_slice(r, b, &mut out),
+                    _ => unreachable!(),
+                }
+                Some(out)
+            } else {
+                let pair = (rows[i].as_deref(), rows[i + 1].as_deref());
+                if pair == (None, None) {
+                    return None;
+                }
+                let mut out = vec![BinExt::ZERO; rw];
+                match pair {
+                    (Some(a), Some(b)) => fold_pair_slice(a, b, r, &mut out),
+                    (Some(a), None) => scale_slice(BinExt::ONE ^ r, a, &mut out),
+                    (None, Some(b)) => scale_slice(r, b, &mut out),
+                    _ => unreachable!(),
+                }
+                Some(out)
+            }
+        });
+        weights = par::map_range(pairs, 1, |u| {
+            let mut out = vec![BinExt::ZERO; rw];
+            fold_pair_slice(&weights[2 * u], &weights[2 * u + 1], r, &mut out);
+            out
+        });
+    }
+    let p = rows.pop().flatten().unwrap_or_else(|| vec![BinExt::ZERO; rw]);
+    (messages, challenges, claim, p, weights.pop().expect("one folded weight row"))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn open_prefix_core(
     plan: &PrefixBinPcs,
@@ -1206,10 +1316,7 @@ fn open_prefix_core(
     words: Option<&WordClaim>,
     t: &mut BinTranscript,
 ) -> Result<(PrefixBinPcsProof, PrefixOpeningCoins), BinPcsError> {
-    let f0 = plan.f0();
     let m = plan.row_word_vars();
-    let rw = plan.row_words();
-    let total_rows = plan.total_rows();
 
     // 1. Ring-switching lane evaluations (computed over live rows ONLY!).
     let mut lane_evals = Vec::with_capacity(claims.len());
@@ -1249,157 +1356,9 @@ fn open_prefix_core(
     }
 
     // 2. Stage-0 pure multilinear row-binding sumcheck (`f0` rounds, skipping dead row pairs!).
-    let mut w_rows = build_stage0_weights(plan, claims, &eta_pows, &phi, words.map(|wc| (wc, cur_eta)));
-    let mut row_slot: Vec<Option<usize>> = vec![None; total_rows];
-    for (r_idx, &u) in plan.active_rows.iter().enumerate() {
-        row_slot[u] = Some(r_idx);
-    }
-
-    let mut claim = sigma;
-    let mut stage0_sumcheck = Vec::with_capacity(f0);
-    let mut r_row = Vec::with_capacity(f0);
-    let mut p_ext_rows: Vec<Option<Vec<BinExt>>> = Vec::new();
-
-    for round in 0..f0 {
-        let pairs = 1usize << (f0 - 1 - round);
-        let (c0, c2) = if round == 0 {
-            let pair_msgs: Vec<[BinExt; 2]> = par::map_range(pairs, 1, |u| {
-                let s0 = row_slot[2 * u];
-                let s1 = row_slot[2 * u + 1];
-                match (s0, s1) {
-                    (None, None) => [BinExt::ZERO; 2],
-                    (Some(i0), None) => {
-                        let p0 = &row_coeffs[i0];
-                        let w0 = &w_rows[2 * u];
-                        let w1 = &w_rows[2 * u + 1];
-                        let c0 = dot_gf64(w0, p0);
-                        let wd: Vec<BinExt> = w0.iter().zip(w1).map(|(&a, &b)| a ^ b).collect();
-                        let c2 = dot_gf64(&wd, p0);
-                        [c0, c2]
-                    }
-                    (None, Some(i1)) => {
-                        let p1 = &row_coeffs[i1];
-                        let w0 = &w_rows[2 * u];
-                        let w1 = &w_rows[2 * u + 1];
-                        let wd: Vec<BinExt> = w0.iter().zip(w1).map(|(&a, &b)| a ^ b).collect();
-                        let c2 = dot_gf64(&wd, p1);
-                        [BinExt::ZERO, c2]
-                    }
-                    (Some(i0), Some(i1)) => {
-                        let p0 = &row_coeffs[i0];
-                        let p1 = &row_coeffs[i1];
-                        let w0 = &w_rows[2 * u];
-                        let w1 = &w_rows[2 * u + 1];
-                        let c0 = dot_gf64(w0, p0);
-                        let pd: Vec<GF2_64> = p0.iter().zip(p1).map(|(&a, &b)| a ^ b).collect();
-                        let wd: Vec<BinExt> = w0.iter().zip(w1).map(|(&a, &b)| a ^ b).collect();
-                        let c2 = dot_gf64(&wd, &pd);
-                        [c0, c2]
-                    }
-                }
-            });
-            pair_msgs
-                .into_iter()
-                .fold((BinExt::ZERO, BinExt::ZERO), |(a0, a2), [b0, b2]| (a0 ^ b0, a2 ^ b2))
-        } else {
-            let pair_msgs: Vec<[BinExt; 2]> = par::map_range(pairs, 1, |u| {
-                match (&p_ext_rows[2 * u], &p_ext_rows[2 * u + 1]) {
-                    (None, None) => [BinExt::ZERO; 2],
-                    (Some(p0), None) => {
-                        let w0 = &w_rows[2 * u];
-                        let w1 = &w_rows[2 * u + 1];
-                        let c0 = dot(p0, w0);
-                        let wd: Vec<BinExt> = w0.iter().zip(w1).map(|(&a, &b)| a ^ b).collect();
-                        let c2 = dot(p0, &wd);
-                        [c0, c2]
-                    }
-                    (None, Some(p1)) => {
-                        let w0 = &w_rows[2 * u];
-                        let w1 = &w_rows[2 * u + 1];
-                        let wd: Vec<BinExt> = w0.iter().zip(w1).map(|(&a, &b)| a ^ b).collect();
-                        let c2 = dot(p1, &wd);
-                        [BinExt::ZERO, c2]
-                    }
-                    (Some(p0), Some(p1)) => {
-                        let w0 = &w_rows[2 * u];
-                        let w1 = &w_rows[2 * u + 1];
-                        let c0 = dot(p0, w0);
-                        let pd: Vec<BinExt> = p0.iter().zip(p1).map(|(&a, &b)| a ^ b).collect();
-                        let wd: Vec<BinExt> = w0.iter().zip(w1).map(|(&a, &b)| a ^ b).collect();
-                        let c2 = dot(&pd, &wd);
-                        [c0, c2]
-                    }
-                }
-            });
-            pair_msgs
-                .into_iter()
-                .fold((BinExt::ZERO, BinExt::ZERO), |(a0, a2), [b0, b2]| (a0 ^ b0, a2 ^ b2))
-        };
-
-        let msg = [c0, c2];
-        stage0_sumcheck.push(msg);
-        let r = sumcheck_challenge(t, &mut claim, msg);
-        r_row.push(r);
-        let one_r = BinExt::ONE ^ r;
-
-        // Fold `p` (active pairs ONLY!) and `w` in parallel.
-        let next_p: Vec<Option<Vec<BinExt>>> = if round == 0 {
-            par::map_range(pairs, 1, |u| match (row_slot[2 * u], row_slot[2 * u + 1]) {
-                (None, None) => None,
-                (Some(i0), None) => {
-                    let p0 = &row_coeffs[i0];
-                    Some(p0.iter().map(|&v| one_r.mul_gf64(v)).collect())
-                }
-                (None, Some(i1)) => {
-                    let p1 = &row_coeffs[i1];
-                    Some(p1.iter().map(|&v| r.mul_gf64(v)).collect())
-                }
-                (Some(i0), Some(i1)) => {
-                    let p0 = &row_coeffs[i0];
-                    let p1 = &row_coeffs[i1];
-                    Some(
-                        p0.iter()
-                            .zip(p1)
-                            .map(|(&a, &b)| BinExt::from_gf64(a) ^ r.mul_gf64(a ^ b))
-                            .collect(),
-                    )
-                }
-            })
-        } else {
-            par::map_range(pairs, 1, |u| match (&p_ext_rows[2 * u], &p_ext_rows[2 * u + 1]) {
-                (None, None) => None,
-                (Some(p0), None) => {
-                    let mut out = vec![BinExt::ZERO; rw];
-                    scale_slice(one_r, p0, &mut out);
-                    Some(out)
-                }
-                (None, Some(p1)) => {
-                    let mut out = vec![BinExt::ZERO; rw];
-                    scale_slice(r, p1, &mut out);
-                    Some(out)
-                }
-                (Some(p0), Some(p1)) => {
-                    let mut out = p0.clone();
-                    let diff: Vec<BinExt> = p0.iter().zip(p1).map(|(&a, &b)| a ^ b).collect();
-                    mul_add_slice(r, &diff, &mut out);
-                    Some(out)
-                }
-            })
-        };
-        let next_w: Vec<Vec<BinExt>> = par::map_range(pairs, 1, |u| {
-            let w0 = &w_rows[2 * u];
-            let w1 = &w_rows[2 * u + 1];
-            let mut out = w0.clone();
-            let diff: Vec<BinExt> = w0.iter().zip(w1).map(|(&a, &b)| a ^ b).collect();
-            mul_add_slice(r, &diff, &mut out);
-            out
-        });
-        p_ext_rows = next_p;
-        w_rows = next_w;
-    }
-
-    let p_cur = p_ext_rows.pop().flatten().unwrap_or_else(|| vec![BinExt::ZERO; rw]);
-    let w_table = w_rows.pop().expect("one folded weight row");
+    let w_rows = build_stage0_weights(plan, claims, &eta_pows, &phi, words.map(|wc| (wc, cur_eta)));
+    let (stage0_sumcheck, r_row, claim, p_cur, w_table) =
+        prove_stage0(plan, row_coeffs, w_rows, sigma, |_| [BinExt::ZERO; 2], t);
 
     finish_stage1_from_folded(
         plan,
@@ -2528,10 +2487,7 @@ fn open_prefix_hiding_core(
     tape: &mut dyn FnMut() -> u64,
     t: &mut BinTranscript,
 ) -> Result<(PrefixBinPcsProof, PrefixOpeningCoins), BinPcsError> {
-    let f0 = plan.f0();
     let m = plan.row_word_vars();
-    let rw = plan.row_words();
-    let total_rows = plan.total_rows();
 
     let mut blind = HidingBlindProver::sample(plan, claims.len(), tape);
 
@@ -2575,157 +2531,9 @@ fn open_prefix_hiding_core(
         sigma ^= cur_eta * wc.value;
     }
 
-    let mut w_rows = build_stage0_weights(plan, claims, &eta_pows, &phi, words.map(|wc| (wc, cur_eta)));
-    let mut row_slot: Vec<Option<usize>> = vec![None; total_rows];
-    for (r_idx, &u) in plan.active_rows.iter().enumerate() {
-        row_slot[u] = Some(r_idx);
-    }
-
-    let mut claim = sigma;
-    let mut stage0_sumcheck = Vec::with_capacity(f0);
-    let mut r_row = Vec::with_capacity(f0);
-    let mut p_ext_rows: Vec<Option<Vec<BinExt>>> = Vec::new();
-
-    for round in 0..f0 {
-        let pairs = 1usize << (f0 - 1 - round);
-        let (c0, c2) = if round == 0 {
-            let pair_msgs: Vec<[BinExt; 2]> = par::map_range(pairs, 1, |u| {
-                let s0 = row_slot[2 * u];
-                let s1 = row_slot[2 * u + 1];
-                match (s0, s1) {
-                    (None, None) => [BinExt::ZERO; 2],
-                    (Some(i0), None) => {
-                        let p0 = &row_coeffs[i0];
-                        let w0 = &w_rows[2 * u];
-                        let w1 = &w_rows[2 * u + 1];
-                        let c0 = dot_gf64(w0, p0);
-                        let wd: Vec<BinExt> = w0.iter().zip(w1).map(|(&a, &b)| a ^ b).collect();
-                        let c2 = dot_gf64(&wd, p0);
-                        [c0, c2]
-                    }
-                    (None, Some(i1)) => {
-                        let p1 = &row_coeffs[i1];
-                        let w0 = &w_rows[2 * u];
-                        let w1 = &w_rows[2 * u + 1];
-                        let wd: Vec<BinExt> = w0.iter().zip(w1).map(|(&a, &b)| a ^ b).collect();
-                        let c2 = dot_gf64(&wd, p1);
-                        [BinExt::ZERO, c2]
-                    }
-                    (Some(i0), Some(i1)) => {
-                        let p0 = &row_coeffs[i0];
-                        let p1 = &row_coeffs[i1];
-                        let w0 = &w_rows[2 * u];
-                        let w1 = &w_rows[2 * u + 1];
-                        let c0 = dot_gf64(w0, p0);
-                        let pd: Vec<GF2_64> = p0.iter().zip(p1).map(|(&a, &b)| a ^ b).collect();
-                        let wd: Vec<BinExt> = w0.iter().zip(w1).map(|(&a, &b)| a ^ b).collect();
-                        let c2 = dot_gf64(&wd, &pd);
-                        [c0, c2]
-                    }
-                }
-            });
-            pair_msgs
-                .into_iter()
-                .fold((BinExt::ZERO, BinExt::ZERO), |(a0, a2), [b0, b2]| (a0 ^ b0, a2 ^ b2))
-        } else {
-            let pair_msgs: Vec<[BinExt; 2]> = par::map_range(pairs, 1, |u| {
-                match (&p_ext_rows[2 * u], &p_ext_rows[2 * u + 1]) {
-                    (None, None) => [BinExt::ZERO; 2],
-                    (Some(p0), None) => {
-                        let w0 = &w_rows[2 * u];
-                        let w1 = &w_rows[2 * u + 1];
-                        let c0 = dot(p0, w0);
-                        let wd: Vec<BinExt> = w0.iter().zip(w1).map(|(&a, &b)| a ^ b).collect();
-                        let c2 = dot(p0, &wd);
-                        [c0, c2]
-                    }
-                    (None, Some(p1)) => {
-                        let w0 = &w_rows[2 * u];
-                        let w1 = &w_rows[2 * u + 1];
-                        let wd: Vec<BinExt> = w0.iter().zip(w1).map(|(&a, &b)| a ^ b).collect();
-                        let c2 = dot(p1, &wd);
-                        [BinExt::ZERO, c2]
-                    }
-                    (Some(p0), Some(p1)) => {
-                        let w0 = &w_rows[2 * u];
-                        let w1 = &w_rows[2 * u + 1];
-                        let c0 = dot(p0, w0);
-                        let pd: Vec<BinExt> = p0.iter().zip(p1).map(|(&a, &b)| a ^ b).collect();
-                        let wd: Vec<BinExt> = w0.iter().zip(w1).map(|(&a, &b)| a ^ b).collect();
-                        let c2 = dot(&pd, &wd);
-                        [c0, c2]
-                    }
-                }
-            });
-            pair_msgs
-                .into_iter()
-                .fold((BinExt::ZERO, BinExt::ZERO), |(a0, a2), [b0, b2]| (a0 ^ b0, a2 ^ b2))
-        };
-
-        let [mu0, mu2] = blind.stage0_round_mask(round);
-        let msg = [c0 ^ mu0, c2 ^ mu2];
-        stage0_sumcheck.push(msg);
-        let r = sumcheck_challenge(t, &mut claim, msg);
-        r_row.push(r);
-        let one_r = BinExt::ONE ^ r;
-
-        let next_p: Vec<Option<Vec<BinExt>>> = if round == 0 {
-            par::map_range(pairs, 1, |u| match (row_slot[2 * u], row_slot[2 * u + 1]) {
-                (None, None) => None,
-                (Some(i0), None) => {
-                    let p0 = &row_coeffs[i0];
-                    Some(p0.iter().map(|&v| one_r.mul_gf64(v)).collect())
-                }
-                (None, Some(i1)) => {
-                    let p1 = &row_coeffs[i1];
-                    Some(p1.iter().map(|&v| r.mul_gf64(v)).collect())
-                }
-                (Some(i0), Some(i1)) => {
-                    let p0 = &row_coeffs[i0];
-                    let p1 = &row_coeffs[i1];
-                    Some(
-                        p0.iter()
-                            .zip(p1)
-                            .map(|(&a, &b)| BinExt::from_gf64(a) ^ r.mul_gf64(a ^ b))
-                            .collect(),
-                    )
-                }
-            })
-        } else {
-            par::map_range(pairs, 1, |u| match (&p_ext_rows[2 * u], &p_ext_rows[2 * u + 1]) {
-                (None, None) => None,
-                (Some(p0), None) => {
-                    let mut out = vec![BinExt::ZERO; rw];
-                    scale_slice(one_r, p0, &mut out);
-                    Some(out)
-                }
-                (None, Some(p1)) => {
-                    let mut out = vec![BinExt::ZERO; rw];
-                    scale_slice(r, p1, &mut out);
-                    Some(out)
-                }
-                (Some(p0), Some(p1)) => {
-                    let mut out = p0.clone();
-                    let diff: Vec<BinExt> = p0.iter().zip(p1).map(|(&a, &b)| a ^ b).collect();
-                    mul_add_slice(r, &diff, &mut out);
-                    Some(out)
-                }
-            })
-        };
-        let next_w: Vec<Vec<BinExt>> = par::map_range(pairs, 1, |u| {
-            let w0 = &w_rows[2 * u];
-            let w1 = &w_rows[2 * u + 1];
-            let mut out = w0.clone();
-            let diff: Vec<BinExt> = w0.iter().zip(w1).map(|(&a, &b)| a ^ b).collect();
-            mul_add_slice(r, &diff, &mut out);
-            out
-        });
-        p_ext_rows = next_p;
-        w_rows = next_w;
-    }
-
-    let p_data = p_ext_rows.pop().flatten().unwrap_or_else(|| vec![BinExt::ZERO; rw]);
-    let w_data = w_rows.pop().expect("one folded weight row");
+    let w_rows = build_stage0_weights(plan, claims, &eta_pows, &phi, words.map(|wc| (wc, cur_eta)));
+    let (stage0_sumcheck, r_row, claim, p_data, w_data) =
+        prove_stage0(plan, row_coeffs, w_rows, sigma, |round| blind.stage0_round_mask(round), t);
 
     blind.finish_stage1(
         plan,
@@ -3330,6 +3138,48 @@ mod tests {
         assert_eq!(trees.len(), plan.params().fold_schedule.len());
         assert!(verify_prefix(&native, &comm, &claims, &proof, &mut tx()).is_err());
         assert_eq!(commit_prefix_streaming(&plan, |_| unreachable!()), Err(BinPcsError::Shape));
+    }
+
+    #[test]
+    fn stage0_matches_dense_scalar_rounds() {
+        let mut rng = SplitMix64::new(7341);
+        let mut plan = PrefixBinPcs::for_target(16, 4, BinTarget::Classical128).unwrap();
+        // Include both lone sides, dead pairs and a dense pair.
+        plan.active_rows = vec![0, 1, 4, 11];
+        let width = plan.row_words();
+        let coeffs: Vec<Vec<_>> = plan.active_rows.iter()
+            .map(|_| (0..width).map(|_| GF2_64(rng.next_u64())).collect()).collect();
+        let mut w: Vec<Vec<_>> = (0..plan.total_rows())
+            .map(|_| (0..width).map(|_| rand_ext(&mut rng)).collect()).collect();
+        let mut p = vec![vec![BinExt::ZERO; width]; plan.total_rows()];
+        for (&u, row) in plan.active_rows.iter().zip(&coeffs) {
+            for (dst, &x) in p[u].iter_mut().zip(row) {
+                *dst = BinExt::from_gf64(x);
+            }
+        }
+        let masks: Vec<_> = (0..plan.f0()).map(|_| [rand_ext(&mut rng), rand_ext(&mut rng)]).collect();
+        let mut claim = rand_ext(&mut rng);
+        let mut tp = BinTranscript::new(b"stage0");
+        let mut tv = BinTranscript::new(b"stage0");
+        let (messages, draws, end, a, b) = prove_stage0(&plan, &coeffs, w.clone(), claim, |i| masks[i], &mut tp);
+        for (round, mut msg) in masks.into_iter().enumerate() {
+            for (ps, ws) in p.chunks_exact(2).zip(w.chunks_exact(2)) {
+                for i in 0..width {
+                    msg[0] ^= ps[0][i] * ws[0][i];
+                    msg[1] ^= (ps[0][i] ^ ps[1][i]) * (ws[0][i] ^ ws[1][i]);
+                }
+            }
+            assert_eq!(messages[round], msg);
+            let r = sumcheck_challenge(&mut tv, &mut claim, msg);
+            assert_eq!(r, draws[round]);
+            for rows in [&mut p, &mut w] {
+                *rows = rows.chunks_exact(2).map(|pair| {
+                    (0..width).map(|i| pair[0][i] ^ r * (pair[0][i] ^ pair[1][i])).collect()
+                }).collect();
+            }
+        }
+        assert_eq!((a, b, end), (p.remove(0), w.remove(0), claim));
+        assert_eq!(tp.challenge_ext(), tv.challenge_ext());
     }
 
     #[test]
