@@ -28,6 +28,7 @@ mod setup;
 #[cfg(test)]
 mod tests;
 mod ticket;
+pub mod v4;
 
 pub use linear::LinearProof;
 use linear::{bounded, Relation};
