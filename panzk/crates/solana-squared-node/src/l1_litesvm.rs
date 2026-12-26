@@ -204,10 +204,13 @@ impl LiteSvmRpc {
             rpc.add_program(&crate::config::decode_hex_exact("programs.address_hex", &p.address_hex)?, &p.elf()?)?;
         }
         if let Some(p) = &m.custody {
-            use crate::vault_program::{last_proof_of, stake_of, trampoline_of};
+            use crate::vault_program::{crossing_id, crossing_of, last_proof_of, stake_of, trampoline_of};
             let tramp = m.trampoline_program_id()?.ok_or("missing trampoline program ID")?;
             rpc.add_program(&tramp, &trampoline_of(None)?.ok_or("emit solift/vault-trampoline or set SOLANA_SQUARED_TRAMPOLINE_SO")?)?;
             rpc.add_program(&p.stake, &stake_of(None)?.ok_or("emit solift/stake or set SOLANA_SQUARED_STAKE_SO")?)?;
+            if let Some(crossing) = crossing_id(m)? {
+                rpc.add_program(&crossing, &crossing_of(None)?.ok_or("emit solift/crossing or set SOLANA_SQUARED_CROSSING_SO")?)?;
+            }
             let bytes;
             let verifier = match verifier {
                 Some(so) => so,

@@ -451,13 +451,17 @@ fn artifacts(network: &NetworkManifest, out: &Path, written: &mut Vec<PathBuf>) 
         }
     }
     if network.custody.is_some() {
-        use crate::vault_program::{of, stake_of, trampoline_of, last_proof_of};
-        let programs = [
+        use crate::vault_program::{crossing_id, crossing_of, last_proof_of, of, stake_of, trampoline_of};
+        let mut programs = vec![
             ("vault_node.so", Some(of(network, None)?.into_owned())),
             ("stake.so", stake_of(None)?),
             ("trampoline.so", trampoline_of(None)?),
             ("last_proof.so", last_proof_of(None)?),
         ];
+        // Where programs of Solana have accounts in the ledger, the program that takes them goes out with the vault.
+        if crossing_id(network)?.is_some() {
+            programs.push(("crossing.so", crossing_of(None)?));
+        }
         let dir = out.join("artifacts");
         fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
         for (name, bytes) in programs {

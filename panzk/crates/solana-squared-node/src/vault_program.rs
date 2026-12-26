@@ -15,10 +15,13 @@ static OPCODES: &str = include_str!("../../../../dsig-v2/crates/crossing-counter
 
 pub const STAKE_SO_ENV: &str = "SOLANA_SQUARED_STAKE_SO";
 pub const TRAMPOLINE_SO_ENV: &str = "SOLANA_SQUARED_TRAMPOLINE_SO";
+pub const CROSSING_SO_ENV: &str = "SOLANA_SQUARED_CROSSING_SO";
 pub const DECIDER_SO_ENV: &str = "SOLANA_SQUARED_DECIDER_SO";
 pub const LAST_PROOF_SO_ENV: &str = "SOLANA_SQUARED_LAST_PROOF_SO";
 pub const VAULT_OPS: [u8; 7] = v::VAULT_NODE_OPCODES;
 pub const STAKE_OPS: [u8; 4] = v::STAKE_OPCODES;
+/// What is sent to the program that has the accounts of other programs while they are in the ledger: a proof vault has no instruction for them.
+pub const CROSSING_OPS: [u8; 9] = [x::TAKE, x::SEAL, x::LAND, x::BACK, x::ESCAPE, x::RECLAIM, x::MOVER, x::SEND_TOKEN, x::FETCH_TOKEN];
 
 fn artifact(file: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../dsig-v2/crates/crossing-counter-sbf/artifacts").join(file)
@@ -44,6 +47,27 @@ pub fn trampoline_of(named: Option<&Path>) -> Result<Option<Vec<u8>>, String> {
 pub fn stake_of(named: Option<&Path>) -> Result<Option<Vec<u8>>, String> {
     load(named, STAKE_SO_ENV, artifact("stake.so"))
 }
+
+/// The program of `scripts/emit-all solift/crossing`, which a proof network needs when programs of Solana have accounts in its ledger.
+pub fn crossing_of(named: Option<&Path>) -> Result<Option<Vec<u8>>, String> {
+    load(named, CROSSING_SO_ENV, artifact("crossing.so"))
+}
+
+/// Whether accounts of Solana's programs cross into the ledger of this network.
+pub fn crosses(m: &NetworkManifest) -> bool {
+    !m.programs.is_empty()
+}
+
+/// The address of the crossing program of a proof network whose programs' accounts cross, and `None` where none do. A network that has such
+/// programs and names no crossing program is refused: its vault has seven instructions and none of them moves an account.
+pub fn crossing_id(m: &NetworkManifest) -> Result<Option<[u8; 32]>, String> {
+    if !crosses(m) || !matches!(m.execution, L1ExecutionKind::L1ZkProof { .. }) {
+        return Ok(None);
+    }
+    m.custody.as_ref().and_then(|p| p.crossing).map(Some).ok_or_else(|| NO_CROSSING.to_string())
+}
+
+const NO_CROSSING: &str = "the ledger of this proof network runs programs of Solana, whose accounts cross, and the network names no crossing program: set custody.crossing (keygen does, from $SOLANA_SQUARED_CROSSING_PROGRAM_ID or crossing.key) and emit solift/crossing";
 
 /// Load the four-crank verifier emitted by `scripts/emit-all solift/decider`.
 pub fn decider_of(named: Option<&Path>) -> Result<Option<Vec<u8>>, String> {
@@ -80,7 +104,14 @@ pub fn has() -> impl Iterator<Item = u8> {
 /// there is added here, and one that is no longer sent is taken out, or a network is started on a vault that refuses its nodes.
 pub fn asks(m: &NetworkManifest) -> Vec<(&'static str, Vec<u8>)> {
     if matches!(m.execution, L1ExecutionKind::L1ZkProof { .. }) {
-        return vec![("proof-settled vault", VAULT_OPS.to_vec())];
+        let mut l = vec![("proof-settled vault", VAULT_OPS.to_vec())];
+        // With a crossing program these go to it, and the vault is asked for none of them. Without one they are asked of the vault, which has none: the
+        // network is refused, and not started on a vault that its programs' accounts can never enter.
+        if crosses(m) && m.custody.as_ref().is_none_or(|p| p.crossing.is_none()) {
+            l.push(("accounts of programs that cross", vec![x::MOVER, x::TAKE, x::SEAL, x::LAND, x::BACK, x::ESCAPE, x::RECLAIM]));
+            l.push(("token accounts that cross", vec![x::SEND_TOKEN, x::FETCH_TOKEN]));
+        }
+        return l;
     }
     let mut l = vec![
         ("the vault's life", vec![v::OPEN, v::DEPOSIT, v::POST, v::SETTLE, v::CLAIM, v::DEPOSIT_CLOSE]),
@@ -123,7 +154,14 @@ pub fn lacks(m: &NetworkManifest) -> Vec<(&'static str, Vec<u8>)> {
 /// What to know of the vault's program before one is deployed for this network, where Lean's is not enough.
 pub fn note(m: &NetworkManifest) -> Option<String> {
     let lacks = lacks(m);
-    (!lacks.is_empty()).then(|| format!("this network needs the Rust vault program, solana_squared_sbf.so: the one that Lean writes has no instructions for {}", said(&lacks)))
+    if lacks.is_empty() {
+        return None;
+    }
+    // A proof network has no other vault program to turn to: what it lacks is the program beside the vault.
+    if matches!(m.execution, L1ExecutionKind::L1ZkProof { .. }) {
+        return Some(format!("{NO_CROSSING}: the vault has no instructions for {}", said(&lacks)));
+    }
+    Some(format!("this network needs the Rust vault program, solana_squared_sbf.so: the one that Lean writes has no instructions for {}", said(&lacks)))
 }
 
 fn said(lacks: &[(&'static str, Vec<u8>)]) -> String {
@@ -141,6 +179,9 @@ pub fn of(m: &NetworkManifest, named: Option<&Path>) -> Result<Cow<'static, [u8]
     let lacks = lacks(m);
     if lacks.is_empty() {
         return Ok(Cow::Borrowed(LEAN));
+    }
+    if matches!(m.execution, L1ExecutionKind::L1ZkProof { .. }) {
+        return Err(format!("{NO_CROSSING}: the vault has no instructions for {}", said(&lacks)));
     }
     Err(format!("the vault program that Lean writes has no instructions for {}: name solana_squared_sbf.so with --program or $SOLANA_SQUARED_SBF_SO", said(&lacks)))
 }
@@ -213,11 +254,34 @@ mod tests {
         let (seats_open, seats_with_spl) = (staked(&proofs_open), staked(&proofs_small_with_spl));
         let with_pool = NetworkManifest { execution: L1ExecutionKind::in_room("small"), ..manifest(|o| o.pool = true) };
         assert!(with_pool.genesis_pool.is_some());
-        for m in [&proofs_open, &proofs_small_with_spl, &seats_open, &seats_with_spl, &with_pool, &staked(&with_pool)] {
+        for m in [&proofs_open, &seats_open, &with_pool, &staked(&with_pool)] {
             assert_eq!(asks(m), [("proof-settled vault", VAULT_OPS.to_vec())]);
             assert!(note(m).is_none());
             assert!(matches!(of(m, None), Ok(Cow::Borrowed(bytes)) if bytes == LEAN));
+            assert_eq!(crossing_id(m), Ok(None));
         }
+        // Programs whose accounts cross, and nothing that takes them: the seven instructions are not enough, and the network is refused.
+        for m in [&proofs_small_with_spl, &seats_with_spl] {
+            assert!(crosses(m) && m.custody.is_none());
+            let asked: Vec<u8> = asks(m).into_iter().flat_map(|(_, ops)| ops).collect();
+            assert!(CROSSING_OPS.iter().all(|op| asked.contains(op)), "{asked:?}");
+            let said = note(m).unwrap();
+            assert!(said.contains("names no crossing program") && said.contains("(76, 70, 71, 72, 73, 74, 75)") && !said.contains("solana_squared_sbf"), "{said}");
+            assert!(of(m, None).unwrap_err().contains("names no crossing program"));
+            assert!(crossing_id(m).unwrap_err().contains("custody.crossing"));
+            // With a crossing program beside it, the vault is asked for its own seven and is Lean's.
+            let custody = crate::l1::clean::Programs { stake: [1; 32], decider: [2; 32], batch_circuit: [3; 32], escape_circuit: [4; 32], epoch_key_hash: [5; 32], force_window: 1, crossing: Some([6; 32]) };
+            let beside = NetworkManifest { custody: Some(custody.clone()), ..m.clone() };
+            assert_eq!(asks(&beside), [("proof-settled vault", VAULT_OPS.to_vec())]);
+            assert!(note(&beside).is_none());
+            assert!(matches!(of(&beside, None), Ok(Cow::Borrowed(bytes)) if bytes == LEAN));
+            assert_eq!(crossing_id(&beside), Ok(Some([6; 32])));
+            // Custody that names none is the same refusal.
+            let without = NetworkManifest { custody: Some(crate::l1::clean::Programs { crossing: None, ..custody }), ..m.clone() };
+            assert!(note(&without).is_some() && of(&without, None).is_err() && crossing_id(&without).is_err());
+        }
+        // A committee's network asks its own vault program for them, as before.
+        assert_eq!(crossing_id(&NetworkManifest { programs: proofs_small_with_spl.programs.clone(), ..legacy_committee.clone() }), Ok(None));
         assert!(note(&legacy_committee).unwrap().contains("(36)"));
         let runs = note(&manifest(|o| o.execution = L1ExecutionKind::StepLedgerRun)).unwrap();
         assert!(runs.contains("a batch that L1 runs (42)"), "{runs}");

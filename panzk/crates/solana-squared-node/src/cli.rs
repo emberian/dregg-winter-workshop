@@ -1525,6 +1525,7 @@ pub fn generate_cluster_configs(o: &KeygenOptions) -> Result<GeneratedCluster, S
             escape_circuit: pin("SOLANA_SQUARED_ESCAPE_CIRCUIT")?,
             epoch_key_hash: pin("SOLANA_SQUARED_EPOCH_KEY_HASH")?,
             force_window: manifest.lease_slots.min(manifest.wind_slots / 2).max(1),
+            crossing: if manifest.programs.is_empty() { None } else { Some(program("SOLANA_SQUARED_CROSSING_PROGRAM_ID", "crossing.key")?) },
         };
         manifest.bond_account_hex = hex::encode(programs.bonds(&vault, &mint).to_bytes());
         manifest.custody = Some(programs);

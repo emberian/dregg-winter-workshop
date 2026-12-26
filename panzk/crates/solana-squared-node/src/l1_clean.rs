@@ -23,6 +23,10 @@ pub struct Programs {
     pub escape_circuit: Address,
     pub epoch_key_hash: Address,
     pub force_window: u64,
+    /// The program that has the accounts of Solana's programs while they are in the ledger (`crossing.so`). The vault has no
+    /// instruction for them. `None` where the ledger runs no program of Solana.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub crossing: Option<Address>,
 }
 
 impl Programs {
