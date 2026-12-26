@@ -88,8 +88,7 @@ pub fn certificate(
         let raw = ZkLeanTables::parse(tables).map_err(|e| format!("{stem}: {e:?}"))?;
         ZoleanWitness::from_zlwit_in_env(&raw, env, &Default::default()).map_err(|e| format!("{stem}: {e:?}"))?
     };
-    let (wit, _) = ProofCompiler::new().compile(env, &input).map_err(|e| format!("{stem}: {e:?}"))?;
-    drop(input);
+    let (wit, _) = ProofCompiler::new().compile_owned(env, input).map_err(|e| format!("{stem}: {e:?}"))?;
     let goal = wit.compute_goal_hash().map_err(|e| format!("{stem}: {e:?}"))?;
     let form = [profile.id(), u8::from(padded)];
     let (bytes, (), took) = kept_with_bytes(

@@ -167,6 +167,23 @@ impl ProofCompiler {
         env: &HolographicEnv,
         wit: &ZoleanWitness,
     ) -> Result<(ZoleanWitness, ProofCompileStats), ZoleanError> {
+        self.compile_input(env, std::borrow::Cow::Borrowed(wit))
+    }
+
+    /// Keep an owned witness in its original buffers through the start of the compiler passes.
+    pub(crate) fn compile_owned(
+        &self,
+        env: &HolographicEnv,
+        wit: ZoleanWitness,
+    ) -> Result<(ZoleanWitness, ProofCompileStats), ZoleanError> {
+        self.compile_input(env, std::borrow::Cow::Owned(wit))
+    }
+
+    fn compile_input(
+        &self,
+        env: &HolographicEnv,
+        wit: std::borrow::Cow<'_, ZoleanWitness>,
+    ) -> Result<(ZoleanWitness, ProofCompileStats), ZoleanError> {
         let levels_before = wit.levels.len();
         let exprs_before = wit.exprs.len();
         let facts_before = wit.facts.len();
@@ -174,7 +191,7 @@ impl ProofCompiler {
         if wit.goal_fact_idx >= facts_before {
             return Err(ZoleanError::InvalidWitness("goal_fact_idx out of bounds".into()));
         }
-        let mut work = wit.clone();
+        let mut work = wit.into_owned();
         // Validate the exact slots the passes will index, including context ids
         // and optional premises, before any cut can append a new fact at that id.
         for fact in &mut work.facts {
