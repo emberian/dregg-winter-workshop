@@ -4500,17 +4500,14 @@ fn prove_word_inner_factored<E: ChallengeField>(
     // words (on a GPU the device expands them, `8 B` a word over the bus).
     if eq_rho_lane.is_none() {
         phase.lap("word inner: word tables");
-        let (mut word_rounds, mut word_point) = (Vec::with_capacity(wv), Vec::with_capacity(wv));
         let start = tx.round_start(seg_words.len().trailing_zeros() as usize);
         let (_, seg_val) = crate::quad::c02_rounds_on_words(w_word, seg_words, &eq_j, start, |msg| {
-            word_rounds.push(tx.send_pair(label, msg));
+            rounds.push(tx.send_pair(label, msg));
             let r = tx.draw_challenge();
-            word_point.push(r);
+            point.push(r);
             r
         });
         phase.lap("word inner: word rounds");
-        rounds.extend(word_rounds);
-        point.extend(word_point);
         return (rounds, point, seg_val);
     }
     let m_word = inner.word_values(&eq_j, seg_words, eq_rho_lane, wv);
@@ -4531,8 +4528,7 @@ struct WordInner<E: ChallengeField> {
     factored: FactoredWordWeights<E>,
     /// The segment folded over its lanes on the device that holds it, when it did.
     folded: Option<Vec<E>>,
-    /// By shift: the weight's bit profile and the segment's, each bound to the challenges so far.
-    p_vecs: Vec<Vec<E>>,
+    /// Each segment profile's length is also the live prefix of its weight in `factored.p_ops`.
     s_ops: Vec<Vec<E>>,
 }
 
@@ -4616,15 +4612,14 @@ impl<E: ChallengeField> WordInner<E> {
         };
 
         phase.lap("word inner: bit profiles");
-        let p_vecs = factored.p_ops.iter().map(|p| p.to_vec()).collect();
-        Self { factored, folded, p_vecs, s_ops }
+        Self { factored, folded, s_ops }
     }
 
     /// The message of the next round over a bit of the word.
     fn bit_message(&self) -> [E; 2] {
         let mut msg = [E::ZERO; 2];
-        for (p, s) in self.p_vecs.iter().zip(&self.s_ops) {
-            let [c0, c2] = pair_products_c02(p, s);
+        for (p, s) in self.factored.p_ops.iter().zip(&self.s_ops) {
+            let [c0, c2] = pair_products_c02(&p[..s.len()], s);
             msg[0] ^= c0;
             msg[1] ^= c2;
         }
@@ -4633,18 +4628,23 @@ impl<E: ChallengeField> WordInner<E> {
 
     /// Bind that bit to `r`.
     fn bind_bit(&mut self, r: E) {
-        for p in &mut self.p_vecs {
-            *p = fold(p, r);
-        }
-        for s in &mut self.s_ops {
-            *s = fold(s, r);
+        // Keep the batched field kernel. Its largest output here is half a word.
+        let mut scratch = [E::ZERO; 32];
+        for (p, s) in self.factored.p_ops.iter_mut().zip(&mut self.s_ops) {
+            let n = s.len();
+            let out = &mut scratch[..n / 2];
+            dsig_field::poly::fold_into(&p[..n], r, out);
+            p[..out.len()].copy_from_slice(out);
+            dsig_field::poly::fold_into(s, r, out);
+            s.truncate(out.len());
+            s.copy_from_slice(out);
         }
     }
 
     /// After the six bits: the step weight by word.
     fn word_weights(&self, num_words: usize) -> Vec<E> {
         par::fill_vec(num_words, E::ZERO, 1 << 12, |off, chunk| {
-            for (oi, pv) in self.p_vecs.iter().enumerate() {
+            for (oi, pv) in self.factored.p_ops.iter().enumerate() {
                 let p0 = pv[0];
                 if p0 != E::ZERO {
                     self.factored.q_ops[oi].add_scaled_at(p0, off, chunk);

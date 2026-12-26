@@ -3133,6 +3133,13 @@ pub fn lane_evals_strided<E: ChallengeField>(
 /// [`lane_evals_strided`] with the row weights of `eq_hi` (`eq(z_hi, .)`, or the monomials
 /// `z_hi^c` for rows of coefficients).
 fn lane_evals_by<E: ChallengeField>(n_rows: usize, stride: usize, word: impl Fn(usize) -> u64 + Sync, eq_hi: &StreamingEq<E>) -> Vec<[E; 64]> {
+    // One word per row and one low block: every group of 64 weights is used
+    // just once. There is no high factor, for either eq or monomial weights.
+    if stride == 1 && n_rows >= 8 && n_rows == eq_hi.total_len() && n_rows == eq_hi.lo_len() {
+        dsig_field::traffic::stream(n_rows * core::mem::size_of::<u64>(), 0);
+        let lo = eq_hi.lo_table();
+        return vec![crate::poly::bit_column_sums(n_rows, |at, out| out.copy_from_slice(&lo[at..at + out.len()]), word)];
+    }
     lane_evals_multi(n_rows, stride, word, &[eq_hi]).pop().expect("one weight")
 }
 

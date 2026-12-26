@@ -283,9 +283,14 @@ impl Big {
         }
         // The top 64 bits as a float, then the shift.
         let shift = b.saturating_sub(64);
-        let top = self.divrem(&Big::pow2(shift)).0;
-        let t = top.0.first().copied().unwrap_or(0) as f64;
-        t.log2() + shift as f64
+        // The window crosses at most one limb boundary. Avoid long division by 2^shift.
+        let i = (shift / 64) as usize;
+        let offset = shift % 64;
+        let mut top = self.0[i] >> offset;
+        if offset != 0 {
+            top |= self.0[i + 1] << (64 - offset);
+        }
+        (top as f64).log2() + shift as f64
     }
 
     /// The value, if it fits in a `u128`.

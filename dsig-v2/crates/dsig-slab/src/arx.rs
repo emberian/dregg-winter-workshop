@@ -1710,13 +1710,20 @@ fn positions_on_bits(
         };
         let trace = |x: BinExt| gammas.iter().flat_map(|g| (0..half).map(move |i| (g, i))).fold(BinExt::ZERO, |acc, (g, i)| acc ^ bound(g, x, i, i));
         let r = send(&[trace(BinExt::ZERO), trace(node2)]);
-        gammas = gammas.iter().map(|g| (0..half * half).map(|k| bound(g, r, k / half, k % half)).collect()).collect();
+        // The first source of output k is at least 2*k, so writing the prefix
+        // in order cannot clobber a later 2-by-2 block.
+        for g in &mut gammas {
+            for k in 0..half * half {
+                g[k] = bound(g, r, k / half, k % half);
+            }
+            g.truncate(half * half);
+        }
         point.push(r);
     }
     let eq = eq_table(&point);
     let looked: [[BinExt; 16]; BLOCK / 4] =
         core::array::from_fn(|n| core::array::from_fn(|v| (0..4).filter(|b| v >> b & 1 == 1).fold(BinExt::ZERO, |acc, b| acc ^ eq[4 * n + b])));
-    let folded: Vec<[Vec<BinExt>; 2]> = products
+    let mut folded: Vec<[Vec<BinExt>; 2]> = products
         .into_iter()
         .map(|(w, bits)| {
             let blocks = w.len() / BLOCK;
@@ -1731,9 +1738,8 @@ fn positions_on_bits(
             [weights, values]
         })
         .collect();
-    let tables: Vec<Vec<BinExt>> = folded.iter().map(|[_, x]| x.clone()).collect();
-    point.extend(positions_sumcheck(folded, vars - LOG_BLOCK, send));
-    let at = tables.iter().map(|x| dot(x, &eq_table(&point[LOG_BLOCK..LOG_BLOCK + x.len().trailing_zeros() as usize]))).collect();
+    point.extend(fold_positions(&mut folded, vars - LOG_BLOCK, send));
+    let at = folded.iter().map(|[_, x]| x[0]).collect();
     (point, at)
 }
 
@@ -1744,16 +1750,16 @@ fn positions_on_bits(
 /// held with its lowest unbound variable as its top index bit (bit-reversed once), so a round's
 /// sums are dot products of contiguous halves and its fold one pass, and a zero-extended table is
 /// never padded (once bound to one entry `v` it pairs with zero: `v (1 + X)` along the round).
-fn positions_sumcheck(products: Vec<[Vec<BinExt>; 2]>, vars: usize, mut send: impl FnMut(&[BinExt]) -> BinExt) -> Vec<BinExt> {
-    let reversed = |t: Vec<BinExt>| -> Vec<BinExt> {
-        let v = t.len().trailing_zeros();
-        assert!(t.len().is_power_of_two() && v as usize <= vars, "a table of at most 2^vars entries");
-        if v == 0 {
-            return t;
-        }
-        (0..t.len()).map(|i| t[i.reverse_bits() >> (usize::BITS - v)]).collect()
-    };
-    let mut products: Vec<[Vec<BinExt>; 2]> = products.into_iter().map(|[w, x]| [reversed(w), reversed(x)]).collect();
+fn positions_sumcheck(mut products: Vec<[Vec<BinExt>; 2]>, vars: usize, send: impl FnMut(&[BinExt]) -> BinExt) -> Vec<BinExt> {
+    fold_positions(&mut products, vars, send)
+}
+
+/// Leave each X at its own point, before zero extension, for the values sent after the rounds.
+fn fold_positions(products: &mut [[Vec<BinExt>; 2]], vars: usize, mut send: impl FnMut(&[BinExt]) -> BinExt) -> Vec<BinExt> {
+    for t in products.iter_mut().flatten() {
+        assert!(t.len().is_power_of_two() && t.len().trailing_zeros() as usize <= vars, "a table of at most 2^vars entries");
+        dsig_field::fp::bit_reverse_permute(t);
+    }
     use dsig_field::field::Field as _;
     let node2 = BinExt::domain_node(2);
     let one2 = BinExt::ONE ^ node2;
@@ -1761,7 +1767,7 @@ fn positions_sumcheck(products: Vec<[Vec<BinExt>; 2]>, vars: usize, mut send: im
     let mut point = Vec::with_capacity(vars);
     for _ in 0..vars {
         let (mut s0, mut s2) = (BinExt::ZERO, BinExt::ZERO);
-        for [w, x] in &products {
+        for [w, x] in products.iter() {
             let half = w.len() / 2;
             if half == 0 {
                 let p = w[0] * x[0];
@@ -1777,11 +1783,20 @@ fn positions_sumcheck(products: Vec<[Vec<BinExt>; 2]>, vars: usize, mut send: im
                 || (BinExt::ZERO, BinExt::ZERO),
                 |(a, b), c| {
                     let r = c * CHUNK..(c * CHUNK + CHUNK).min(half);
-                    let at2 = |lo: &[BinExt], hi: &[BinExt]| -> Vec<BinExt> {
-                        lo.iter().zip(hi).map(|(&l, &h)| l ^ (l ^ h).mul_node(2)).collect()
-                    };
-                    let (wa, xa) = (at2(&w0[r.clone()], &w1[r.clone()]), at2(&x0[r.clone()], &x1[r.clone()]));
-                    (a ^ dot(&w0[r.clone()], &x0[r]), b ^ dot(&wa, &xa))
+                    // A small tile keeps both evaluations in L1, including on a short final round.
+                    const TILE: usize = 64;
+                    let (mut wa, mut xa) = ([BinExt::ZERO; TILE], [BinExt::ZERO; TILE]);
+                    let mut b = b;
+                    for start in r.clone().step_by(TILE) {
+                        let len = TILE.min(r.end - start);
+                        for j in 0..len {
+                            let i = start + j;
+                            wa[j] = w0[i] ^ (w0[i] ^ w1[i]).mul_node(2);
+                            xa[j] = x0[i] ^ (x0[i] ^ x1[i]).mul_node(2);
+                        }
+                        b ^= dot(&wa[..len], &xa[..len]);
+                    }
+                    (a ^ dot(&w0[r.clone()], &x0[r]), b)
                 },
                 |p, q| (p.0 ^ q.0, p.1 ^ q.1),
             );
@@ -1789,18 +1804,22 @@ fn positions_sumcheck(products: Vec<[Vec<BinExt>; 2]>, vars: usize, mut send: im
             s2 ^= b;
         }
         let r = send(&[s0, s2]);
-        for t in products.iter_mut().flatten() {
-            let half = t.len() / 2;
-            if half == 0 {
-                t[0] *= BinExt::ONE ^ r;
+        for pair in products.iter_mut() {
+            if pair[0].len() == 1 {
+                // Both zero-extended factors gain (1 + r). Carry both factors
+                // on W so X stays at its own point, even when r = 1.
+                pair[0][0] *= (BinExt::ONE ^ r).square();
                 continue;
             }
-            let (lo, hi) = t.split_at_mut(half);
-            par::for_each_chunk_mut(lo, CHUNK, |off, part| {
-                let d: Vec<BinExt> = part.iter().zip(&hi[off..off + part.len()]).map(|(&l, &h)| l ^ h).collect();
-                dsig_binfield::ext::mul_add_slice(r, &d, part);
-            });
-            t.truncate(half);
+            for t in pair {
+                let n = t.len();
+                par::for_each_block_pair_mut(t, n, CHUNK, |_, lo, hi| {
+                    // The upper half is dead after the fold. Use it for the differences.
+                    hi.iter_mut().zip(lo.iter()).for_each(|(h, &l)| *h ^= l);
+                    mul_add_slice(r, hi, lo);
+                });
+                t.truncate(n / 2);
+            }
         }
         point.push(r);
     }
