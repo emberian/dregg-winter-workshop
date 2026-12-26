@@ -378,3 +378,28 @@ fn two_input_gated_spend_checks_innocence_of_both_notes() {
             .contains("bad set")
     );
 }
+
+#[test]
+fn standard_policy_binds_names_claims_and_revocations() {
+    let mut rng = XofRng::from_seed([19; 32]);
+    let issuer = Issuer::new([3; 32], SCHEMA, TODAY).unwrap();
+    let mut original = open_to_all(&issuer, &issuers::Key::new(&mut rng), &mut rng);
+    let policy = original.sd_jwt.as_mut().unwrap();
+    policy.profile.doc = standard_vc::Form::new().text("name", 8);
+    policy.claims[0].form = standard_vc::Form::new().digits("age", 2);
+    let changed = |edit: fn(&mut StandardPolicy)| {
+        let mut venue = original.clone();
+        let other = venue.sd_jwt.as_mut().unwrap();
+        edit(other);
+        let base = original.sd_jwt.as_ref().unwrap();
+        assert_ne!(base.digest(), other.digest());
+        assert_ne!(original.digest(), venue.digest());
+    };
+    changed(|p| { p.revoked.insert([8; 32]); });
+    changed(|p| p.profile.digests.push("another".into()));
+    changed(|p| p.profile.key_x.push('x'));
+    changed(|p| p.profile.key_y.push('y'));
+    changed(|p| p.profile.doc = standard_vc::Form::new().text("alias", 8));
+    changed(|p| p.claims[0].form = standard_vc::Form::new().digits("years", 2));
+    changed(|p| p.claims[1].num.lo ^= 1);
+}

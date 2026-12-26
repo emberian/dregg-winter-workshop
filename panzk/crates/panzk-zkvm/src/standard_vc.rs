@@ -55,7 +55,7 @@ pub const SLOTS: usize = 64;
 pub const NUM_WINDOW: usize = 20;
 
 const LINEAR_LABELS: [&[u8]; 3] = [b"panzk-zkvm/standard-vc/link", b"panzk-zkvm/standard-vc/link/round", b"panzk-zkvm/standard-vc/link/value"];
-const CHALLENGE_TAG: &[u8] = b"panzk-zkvm/standard-vc/holder-challenge/v1";
+const CHALLENGE_TAG: &[u8] = b"panzk-zkvm/standard-vc/holder-challenge/v2";
 const CONTEXT_TAG: &[u8] = b"panzk-zkvm/standard-vc/context/v1";
 /// Lean `credSecretTag`.
 const CRED_SECRET_TAG: &[u8] = b"DRGVC/CSEC/v1";
@@ -403,6 +403,14 @@ pub enum Format {
 }
 
 impl Profile {
+    /// All profile fields, including disclosure names, holder coordinates and named form cells.
+    pub fn digest(&self) -> [u8; 32] {
+        let mut w = WireWriter::new();
+        w.raw(b"DRGVC/PROFILE/v1");
+        self.put_wire(&mut w);
+        shake32(&w.finish())
+    }
+
     /// A 32-byte name of the issuer's key, as `issuer_pk_digest` of the outputs.
     pub fn issuer_pk_digest(&self) -> [u8; 32] {
         let mut m = Vec::with_capacity(80);
@@ -491,10 +499,6 @@ impl Num {
         [self.off as u64, self.lo, self.hi]
     }
 
-    /// Its place, its range and which bytes are its digits.
-    pub(crate) fn to_bytes(&self) -> Vec<u8> {
-        self.words().iter().flat_map(|w| w.to_le_bytes()).chain((0..NUM_WINDOW).map(|p| self.act(p) as u8)).collect()
-    }
 }
 
 /// A claim to open: the form of its disclosure and the range of its number. A claim whose value is
@@ -1337,18 +1341,14 @@ pub struct Pending<'a> {
 fn holder_challenge(p: &Profile, r: &Request, o: &Outputs) -> [u8; 32] {
     let mut m = CHALLENGE_TAG.to_vec();
     m.extend_from_slice(&o.issuer_pk_digest);
-    m.extend_from_slice(&p.schema_id(&r.claims[0].form).to_le_bytes());
-    m.extend_from_slice(&p.schema_id(&r.claims[1].form).to_le_bytes());
-    for n in r.nums.iter().chain(r.claims.iter().map(|c| &c.num)) {
-        m.extend(n.to_bytes());
-    }
+    // The session covers the complete profile and request, including the venue in context.
+    m.extend_from_slice(&session_challenge(p, r));
     for w in [o.schema_id, o.issuer_epoch, o.eff_budget, o.eff_ops, o.bus_schema] {
         m.extend_from_slice(&w.to_le_bytes());
     }
     for b in [&o.scope, &o.scope_tag, &o.leaf_holder, &o.bus_port_commit] {
         m.extend_from_slice(b);
     }
-    m.extend_from_slice(&r.context);
     shake32(&m)
 }
 

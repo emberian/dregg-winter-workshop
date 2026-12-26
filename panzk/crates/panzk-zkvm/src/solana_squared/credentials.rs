@@ -244,10 +244,25 @@ impl StandardPolicy {
         })
     }
 
-    fn digest(&self) -> Digest {
-        let claims: Vec<u8> = self.claims.iter().flat_map(|c| [&self.profile.schema_id(&c.form).to_le_bytes()[..], &c.num.to_bytes()].concat()).collect();
-        let cells: Vec<u8> = [&self.salt, &self.until, self.from.as_ref().unwrap_or(&String::new())].iter().flat_map(|n| [n.as_bytes(), &[0]].concat()).collect();
-        digest50(b"solana-squared.standard-policy/v1", &[&claims, &cells])
+    /// Bind the full profile, claim forms, validity cells and sorted revocations.
+    pub fn digest(&self) -> Digest {
+        let mut w = crate::wire::WireWriter::new();
+        w.raw(&self.profile.digest());
+        for claim in &self.claims {
+            claim.form.put_wire(&mut w);
+            claim.num.put_wire(&mut w);
+        }
+        w.blob(self.salt.as_bytes());
+        w.blob(self.until.as_bytes());
+        w.flag(self.from.is_some());
+        if let Some(from) = &self.from {
+            w.blob(from.as_bytes());
+        }
+        w.u64(self.revoked.len() as u64);
+        for tag in &self.revoked {
+            w.raw(tag);
+        }
+        digest50(b"solana-squared.standard-policy/v2", &[&w.finish()])
     }
 }
 
