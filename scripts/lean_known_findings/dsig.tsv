@@ -65,6 +65,8 @@ premise never established	Dsig.Crypto.OuterLabSound.HCommitMsg.shapeOk	run: the 
 premise never established	Dsig.Crypto.OuterLabSound.TCommitMsg.shapeOk	run: the verifier checks the message's lengths
 premise never established	Dsig.Crypto.Phi71LnpLiteZk.chal	run: the challenge sampler's range (nonzero, at most cmax)
 premise never established	Dsig.Crypto.PikkuFoldSound.Opens	run: the commitment equation A w = t mod q
+premise never established	Dsig.Crypto.PqMultiKeyFmd.FlagHidden	trust: to the coalition a flag is a uniform tag conditioned on its mirrors accepting, a bound for the given tapes and test (header and outside shares pseudorandom; not derived from a lattice problem)
+premise never established	Dsig.Crypto.PqMultiKeyFmd.PrfExpandOthers	trust: the root's expansion is pseudorandom with one mirror's key and error already replaced, a bound for the given tapes and distinguisher
 premise never established	Dsig.Crypto.PqSequentialBeacon.Broken	trust: no collision among the inputs Q hashed (located)
 premise never established	Dsig.Crypto.QromSigAgg.QuorumWitnessValid	run: what QromBatchSigAggregator enforces of the shown witness
 premise never established	Dsig.Crypto.QromSigAgg.StrictlyAscending	run: signer indices checked ascending
@@ -176,8 +178,6 @@ premise never established	Dsig.Verifier.FlatCHidEnd.ReceiverSound	trust: Rust's 
 premise never established	Dsig.Verifier.FlatCHidEnd.RunSound	trust: Rust's operations under the compiled hiding verifier
 premise never established	Dsig.Verifier.FlatCModel.Accepts	run: the compiled flat verifier accepts, draws from the duplex
 premise never established	Dsig.Verifier.FlatCStmt.BindingIs	run: flat_lean::statement writes the binding words
-premise never established	Dsig.Verifier.HidArena.Prod	trust: Rust's operations under the compiled hiding verifier
-premise never established	Dsig.Verifier.HidArena.Zero	trust: Rust's operations under the compiled hiding verifier
 premise never established	Dsig.Verifier.IntMulCEnd.Inv	meant: the invariant tying Rust's scratch list to the model, step by step
 premise never established	Dsig.Verifier.LeafLay.TranscriptHolds	run: the duplex draws over the absorbed words are the draw slots
 premise never established	Dsig.Verifier.SealCEnd.Inv	run

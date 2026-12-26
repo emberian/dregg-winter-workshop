@@ -16,6 +16,10 @@ is the arithmetic those runs use, over `GF(2)`: a handle is a word that spells w
 * `addW`, `mulW prods`: the sum, and the product: by a public value the value or zero, of two
   carried values the wire that the list `prods` gives for them. `eval_addW`, `eval_mulW`: they name
   the sum and the product at every bank, the second where `prods`' wires are products.
+* `prod_mulW`, `zero_zeroOk`: that product and a check that passed are what `HidArena.Prod` and
+  `HidArena.Zero` say an arena's calls do; `eval_mulW` and `zero_of_ok`, which every clause of the
+  worked runs about a product or a check goes through, are those two read at a bank at which the
+  arena holds (`Prod.at`, `Zero.at`).
 * `wireW v o`: the handle of the received value `v` with the slot `o` (`eval_wireW`).
 
 `kernel_rfl` proves an equation of a run by the kernel's evaluation alone, the goal's free
@@ -186,29 +190,44 @@ def mulOk (l : List (UInt64 × UInt64 × UInt64)) (x y : UInt64) : Bool :=
 def prodsOf (l : List (UInt64 × UInt64 × UInt64)) : List (BH GF2 × BH GF2 × BH GF2) :=
   l.map fun p => (carry p.1, carry p.2.1, carry p.2.2)
 
-/-- **The product names the product**, at a bank at which the list's wires are products. -/
-theorem eval_mulW (b : Nat → GF2) (l : List (UInt64 × UInt64 × UInt64))
-    (hl : ∀ p, p ∈ prodsOf l → p.2.2.eval b = mul (p.1.eval b) (p.2.1.eval b)) (x y : UInt64)
-    (hok : mulOk l x y = true) :
-    (carry (mulW l x y)).eval b = mul ((carry x).eval b) ((carry y).eval b) := by
-  have h0 : (carry 0).eval b = (zero : GF2) := rfl
+/-- **A product of this arithmetic is one the arena makes** (`HidArena.Prod`), in any arena whose handles are read
+by `carry` and whose products are the list's: with a public operand it names the product at every bank, and of two
+carried operands it is the wire the list has for them. -/
+theorem prod_mulW (l : List (UInt64 × UInt64 × UInt64)) (scr : List UInt64) (ok : Bool) (qs : List (BH GF2))
+    (x y : UInt64) (hok : mulOk l x y = true) :
+    Prod (⟨carry, scr, ok, prodsOf l, qs⟩ : HArena GF2) x y (mulW l x y) := by
+  have h0 : ∀ b : Nat → GF2, (carry 0).eval b = (zero : GF2) := fun _ => rfl
   unfold mulW
   cases hx : car x
-  · simp only [Bool.false_eq_true, ↓reduceIte, eval_pubW b x hx]
+  · refine Or.inl fun b => ?_
+    show (carry _).eval b = mul ((carry x).eval b) ((carry y).eval b)
+    simp only [Bool.false_eq_true, ↓reduceIte, eval_pubW b x hx]
     by_cases h : bb (cst x) = true
     · rw [ite_eq_left h, bb_true h, one_mul]
     · rw [ite_eq_right h, bb_false h, zero_mul, h0]
   · cases hy : car y
-    · simp only [Bool.false_eq_true, ↓reduceIte, eval_pubW b y hy]
+    · refine Or.inl fun b => ?_
+      show (carry _).eval b = mul ((carry x).eval b) ((carry y).eval b)
+      simp only [Bool.false_eq_true, ↓reduceIte, eval_pubW b y hy]
       by_cases h : bb (cst y) = true
       · rw [ite_eq_left h, bb_true h, mul_one]
       · rw [ite_eq_right h, bb_false h, mul_zero, h0]
-    · simp only [↓reduceIte]
+    · refine Or.inr ?_
+      show (carry x, carry y, carry _) ∈ prodsOf l
+      simp only [↓reduceIte]
       unfold mulOk at hok
       rw [hx, hy] at hok
       obtain ⟨w, hw⟩ := Option.isSome_iff_exists.1 (by simpa using hok)
       rw [hw]
-      exact hl _ (List.mem_map.2 ⟨_, look_mem hw, rfl⟩)
+      exact List.mem_map.2 ⟨_, look_mem hw, rfl⟩
+
+/-- **The product names the product**, at a bank at which the list's wires are products: `prod_mulW` read at the
+bank (`Prod.at`). -/
+theorem eval_mulW (b : Nat → GF2) (l : List (UInt64 × UInt64 × UInt64))
+    (hl : ∀ p, p ∈ prodsOf l → p.2.2.eval b = mul (p.1.eval b) (p.2.1.eval b)) (x y : UInt64)
+    (hok : mulOk l x y = true) :
+    (carry (mulW l x y)).eval b = mul ((carry x).eval b) ((carry y).eval b) :=
+  (prod_mulW l [] true [] x y hok).at (b := b) ⟨hl, fun _ hq => (List.not_mem_nil hq).elim⟩
 
 /-- The handle of a received value: padded by its slot, or public. -/
 def wireW (p : GF2 × Option Nat) : UInt64 :=
@@ -320,13 +339,21 @@ theorem isZ_zero (b : Nat → GF2) (h : UInt64) (hz : isZ h = true) : (carry h).
 /-- A check that did not fail the evaluation: of a public zero, or of a query kept. -/
 def zeroOk (D : Data) (h : UInt64) : Bool := isZ h || D.qs.contains h
 
-theorem zero_of_ok {D : Data} {h : UInt64} (hk : zeroOk D h = true) {b : Nat → GF2} (hb : D.arena.Holds b) :
-    (carry h).eval b = zero := by
+/-- **A check that passed is one the arena makes** (`HidArena.Zero`): of a public zero, zero at every bank, or of
+a query the arena kept. -/
+theorem zero_zeroOk {D : Data} {h : UInt64} (hk : zeroOk D h = true) : Zero D.arena h := by
   unfold zeroOk at hk
   rw [Bool.or_eq_true] at hk
   rcases hk with hk | hk
-  · exact isZ_zero b h hk
-  · exact hb.qs _ (List.mem_map.2 ⟨h, by simpa using hk, rfl⟩)
+  · exact Or.inl fun b => isZ_zero b h hk
+  · exact Or.inr (List.mem_map.2 ⟨h, by simpa using hk, rfl⟩)
+
+/-- **A product the evaluation has is one its arena makes** (`prod_mulW` at the evaluation's arena). -/
+theorem prod_mulOk {D : Data} {x y : UInt64} (hok : mulOk D.prods x y = true) : Prod D.arena x y (mulW D.prods x y) :=
+  prod_mulW D.prods D.scr true (D.qs.map carry) x y hok
+
+theorem zero_of_ok {D : Data} {h : UInt64} (hk : zeroOk D h = true) {b : Nat → GF2} (hb : D.arena.Holds b) :
+    (carry h).eval b = zero := (zero_zeroOk hk).at hb
 
 /-- A token small enough that the arithmetic on it is exact. -/
 def small (t : UInt64) : Bool := decide (t.toNat < 2 ^ 62)
@@ -407,6 +434,6 @@ padded ones have at the bank `b`. -/
 def Data.clear (D : Data) (b : Nat → GF2) : Data :=
   { D with Ph := fun c tag => (D.Ph c tag).map fun p => (padv b p, none), scr := [], prods := [], qs := [] }
 
-#assert_std_axioms eval_addW eval_mulW eval_wireW zeroB_pub zero_of_ok recv_of_ok
+#assert_std_axioms eval_addW prod_mulW eval_mulW eval_wireW zeroB_pub zero_zeroOk prod_mulOk zero_of_ok recv_of_ok
 
 end Dsig.Verifier.WorkedForms
